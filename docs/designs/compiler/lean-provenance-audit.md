@@ -1,6 +1,6 @@
-# Lean 4 Proof Provenance Audit & 3-Tier Ratchet
+# Lean 4 Proof Provenance Audit & Ratchet
 
-This document defines Alien's canonical 3-tier Lean 4 proof provenance policy, toolchain pin, reusable `.pins` compatibility checker, and audit across [`bench/verify/`](../../../bench/verify/) and [`lib/`](../../../lib/). The [snapshot](#snapshot-inventory-summary) reports live counts separately from the original 318-file baseline.
+This document defines how Alien records where each Lean 4 proof gets its definitions from, and which checks back that record. It covers the toolchain pin, the reusable `.pins` checker, the provenance tiers, the ratchet, and an inventory of the files under [`bench/verify/`](../../../bench/verify/) and [`lib/`](../../../lib/). The tag in each file is the source of truth. The lists below give the evidence behind it.
 
 ## Toolchain Pin & Enforcement Tooling
 
@@ -16,39 +16,143 @@ This document defines Alien's canonical 3-tier Lean 4 proof provenance policy, t
   - Check all 11 manifests, including [Control](../../../bench/verify/ml_mobile/MlMobileControlProofs.pins),
     [Vision](../../../bench/verify/ml_mobile/MlMobileVisionTypedProofs.pins), `AlienOSModel.pins` and
     `verify_touch_theorems.pins`: `build/alien-run --lib-dir lib bench/verify/check-lean-pins.aln --all --require-lean`
-  - Run the 183 positive and negative self-tests:
+  - Run the 208 positive and negative self-tests:
     `build/alien-run --lib-dir lib bench/verify/check-lean-pins.aln --self-test`
   - Fail closed when no `lean` binary is installed: pass `--require-lean` (default emits an explicit `[SKIP]` line when `lean` is absent while still verifying `lean-toolchain`)
-- **3-tier provenance checker, auditor, and ratchet**: [`bench/verify/run_verify.aln`](../../../bench/verify/run_verify.aln) (implemented in [`bench/verify/rv_provenance.aln`](../../../bench/verify/rv_provenance.aln)) provides:
+- **Provenance checker, auditor, and ratchet**: [`bench/verify/run_verify.aln`](../../../bench/verify/run_verify.aln) (implemented in [`bench/verify/rv_provenance.aln`](../../../bench/verify/rv_provenance.aln)) provides:
   - Single-file fail-closed check: `build/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-check <file.lean>`
   - Full repo human + JSON audit: `build/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-audit`
   - Git-diff ratchet with raw-blob `GIT_DIR/info/attributes` + `git read-tree` / `checkout-index` `--head` snapshot, global wiring invalidation (including deleted extraction scripts), and complete `O(P + F)` reverse dependency index: `build/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-ratchet origin/main [--head HEAD]`
-  - Run the 694 provenance checks:
-    `build/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-selftest`
+  - Built-in positive and negative unit tests: `build/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-selftest`
   - Refresh generated debt: a generated `debt:spec-input` file may change only below its last theorem or axiom audit, inside its own namespace, and only while `check-lean-extraction.aln` and `run_verify.aln` each regenerate it from exactly one row, at the base and at the head.
   - Prune debt: a change may only remove whole theorems, definitions and queries, so everything kept stays in order with its exact text, except that a plain proof may be repaired without unproved words, options, literals or new declarations.
-  - Dedicated Make gate: `make verify-provenance` (runs `check-lean-pins --all --require-lean`, `--provenance-audit`, and [`tests/tooling/lean_provenance_test.aln`](../../../tests/tooling/lean_provenance_test.aln))
+  - Statement links, decided by Lean: `build/alien-run --lib-dir lib bench/verify/run_verify.aln --statement-links <all|unverified|file.lean> [--update]`
+  - Dedicated Make gate: `make verify-provenance` (runs `check-lean-pins --all --require-lean`, `--provenance-audit`, `--statement-links unverified`, and [`tests/tooling/lean_provenance_test.aln`](../../../tests/tooling/lean_provenance_test.aln))
 
-## 3-Tier Proof Provenance Specification
+## Proof Provenance Specification
 
-Every non-generated, non-negative-fixture `.lean` proof file under `bench/verify/` or `lib/` must carry exactly one `-- @alien-proof:` header in lines 1..30 (outside block comments, guillemets, and string/raw-string/char literals, with zero duplicate or late tags anywhere in the file).
+Every `.lean` file under `bench/verify/` or `lib/` has one class. Only the first three are bound to code:
 
-Once wired into `check_pre_push.aln` via `--provenance-ratchet`, all newly added `.lean` files (including renames/copies/type-changes), modified tagged proofs, and modified/deleted evidence or pinned source files (`.pins`, diff harnesses, extraction checks, pinned `.h`/`.aln` sources, and imported `*Extracted*.lean` modules) are gated fail-closed while domains burn down legacy untagged files:
+- **`extracted-typed`, `extracted-boxed`:** generated files. The audit reads the class from the banner that opens the file, so nobody edits generated output.
+- **`proof-of-extracted`:** handwritten proofs over definitions extracted from shipped code. Old name: `extracted`.
+- **`pinned-model`:** a handwritten model with checked pins or a wired harness that compares it with the live code. It covers the pinned values and the tested inputs, nothing else.
+- **`proof-of-unshipped`:** handwritten proofs over definitions extracted from code that does not ship.
+- **`design-model-only`:** an abstract model that nothing binds to shipped `.aln`. Old name: `design-spec`.
 
-- **`-- @alien-proof: extracted` (Tier 1: Mechanically Extracted Code Proofs)**
-  - Must import at least one existing `*Extracted*.lean` module in Lean's top import section (resolved strictly within the proof's subsystem root) OR carry balanced top-level `-- BEGIN EXTRACTED` / `-- END EXTRACTED` markers outside strings and block comments.
+Old names get the same checks as the new ones, with two differences. Only the new names require the notice below. An `extracted` file whose source does not ship is counted as `proof-of-unshipped`, while `proof-of-extracted` is refused there. New files use the new names, and a file that has a new name keeps it.
+
+A handwritten proof carries exactly one `-- @alien-proof:` header in lines 1..30, outside block comments, guillemets and literals, with no duplicate or late tag anywhere in the file.
+
+**A `design-model-only` or `proof-of-unshipped` tag must be followed, on the next line, by one of two exact notices.** The first is for a file in which no theorem is over shipped code:
+
+```lean
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
+```
+
+The second is for a file that also holds theorems over shipped code. The checker requires the one that fits:
+
+```lean
+-- Only some theorems in this file detect regressions in shipped .aln code.
+```
+
+**A file that mixes bound and unbound claims takes the weaker class** and says so in its header. It keeps its `extract:*` role in the lockfile, so its extraction links and freshness wiring stay checked. A public lemma about the prelude, `AlienSModel` or a reference spec does not make a file mixed when the file states nothing about hand-written copies of shipped behavior. When it is unclear whether a proof detects a regression in shipped code, it is not bound.
+
+### What Counts as Shipped
+
+A module comes from the files that its extraction reads. The checker takes them from the rows of the two gates that extract it again, [`run_verify.aln`](../../../bench/verify/run_verify.aln) and [`check-lean-extraction.aln`](../../../bench/verify/check-lean-extraction.aln). There is no second list.
+
+- **What the extractor reads decides.** An Alien-S row reads the files in its arguments, so its source field only has to agree. A `roots` suite reads the file that its roots file names.
+- **Everything that either gate reads counts, and every source has to be a file of the tree.** When a file is missing, or an entry contradicts itself, the source is not established, and no extracted tag passes.
+- **Only plain text counts:** paths spelled in full, without `.` or `..` segments, and the few expressions the registries use.
+- **An inline `-- BEGIN EXTRACTED` block** comes from everything that its own check names. A new one says where it comes from in an `-- @alien-source: <path>` line, and a wired `check-*-extraction.aln` must name that path and the proof file. A proof has exactly one block, and its marker lines occur nowhere else, not even in a comment, because a check finds the block by that text.
+- **Sources of indirect imports count**, through handwritten modules too.
+- **One source that does not ship is enough to exclude the whole file.**
+
+Typed Alien-S files may end in `.als`. Every rule treats them like `.aln` files. When a source is renamed, its registration must name the new path in the same change. Its lockfile row and pin clauses then carry over. A copy under the other extension beside the old file does not count as a rename.
+
+- **Shipped:** `.aln` files under `src/`, `ext/` and `tools/`, and a module under `lib/` that shipped code imports or that is public library API for users. The `*_checked` codecs, `f32_math.aln` and the `lib/db/` feature modules are public API.
+- **Public API that no other shipped module imports** still ships, but say so: tests may import it, but a proof over it covers nothing that Alien itself runs.
+- **Not shipped:** `bench/`, `tests/`, fixtures, self-tests and spec mirrors.
+- **Not shipped: `examples/`.** An example shows how to use Alien. Users copy it, but no release package contains it. That holds for deployed examples such as the playground too. A proof over an example detects regressions in that example only.
+- **Not shipped: reference models, mirrors and proof kernels, wherever they live.** Some modules under `lib/` restate or model other code so that `alien-lean` can extract it, and no other shipped module imports them. Changing the code they restate does not change them. The checker lists them in `mirror-manifest`. Drop a line there once shipped code imports the module.
+
+### Ratchet
+
+[`proof_value.lock`](../../../bench/verify/proof_value.lock) and the trusted-base comparison already reject new, renamed and swapped debt, new untagged files, and any change to a debt file other than pruning. The classes add these rules:
+
+- **No new abstract models.** No new file can start as `design-model-only` under any lockfile role. Retiring one does not buy room for another. An untagged file may be classified once.
+- **Wrong tags can be corrected.** A file may move to a weaker class when nothing below its opening `--` lines changes. After that it is frozen like any other file of its class.
+- **A header cannot promote.** An abstract model becomes `proof-of-extracted` only when it has an `extract:*` role and every public theorem is about extracted code. Any proof becomes `pinned-model` only with a `pinned:*` role and evidence that did not exist before.
+- **A mixed file can shrink.** It may drop its unbound theorems or make them `private`, and becomes bound once none is left. Its bound theorems stay.
+- **No new unbound claims.** Every public theorem of a new extracted proof must be about extracted code. So must every public theorem added to an existing one, to a mixed file or to an audit driver. A driver or benchmark proof without a tag may not gain one at all, except in a part that `check-lean-extraction.aln` generates again. Make helper lemmas `private`.
+- **Everything extracted has its own check.** Each imported extracted module and each inline block needs live freshness wiring. One never vouches for another. `check-lean-extraction.aln` names every proof, so being named there is no check of a block.
+- **Imports resolve in the whole tree.** An import that matches no single file is an error, and a hand-written module that is only named like an extracted one counts as hand-written. A change to any module that a proof reaches through its imports rechecks the proof.
+- **New files use the new tag names.**
+- **Evidence lines stay.** An `@alien-pins`, `@alien-diff-harness` or `@alien-extraction-check` line may go only with a role change, or when the file it names is gone and another line of its kind remains.
+- **Only the header of a debt file may change.** Its opening `--` comment lines are free. Every other byte must match, or the change must be a pruning.
+- **No conjunct disappears.** When a public statement changes in place, each old conjunct must still be there, or a changed one of its own must have all its names. A conjunct whose names also occur in the others counts too. A side of `<->` only stands for a side of `<->`. The same holds for the conjuncts of a local predicate behind the statement.
+- **A support file only grows, unless a gate generates it again.** Nothing else compares it with code. A public theorem in a `support:*` file, except `support:negative`, may gain conjuncts and lose premises. In an equation, a string or a number other than 0 and 1 may take a new value, such as a new digest. The local definitions behind a statement stay as they are, apart from string constants. A file that `run_verify.aln` or `check-lean-extraction.aln` writes and compares as a whole follows the rules for bound proofs instead, whatever its role. In a file whose first part is generated, that holds for the first part.
+- **A support file is deleted or moved only with a record.** Without one, nothing would remember what it said, and a weaker file could take its name in the next push. Only `support:generated` modules may go freely, because their extraction writes them.
+- **Generated files fail closed.** The check fails when the banner names no known extraction mode, when it is not the first line, or when a tag contradicts it.
+
+The trusted gate runs the checker from the base commit. A push that changes the checker and then relies on the change needs two pushes.
+
+#### Changing a Statement on Purpose
+
+When the ratchet refuses an honest change, the push declares it in [`changed_statements.txt`](../../../bench/verify/provenance/changed_statements.txt).
+
+1. A record has three lines: `@ path name`, `- old text` and `+ new text`. The refusal prints the lines to add, and they are accepted as printed.
+2. A record names what changed: the theorem, each local definition behind it whose text differs, and `(context)` when an `import`, `open`, `variable` or similar command differs. For a deleted support file it is `@ path (file)`, `- kept`, `+ deleted`.
+3. The ratchet needs a record for each of these changes. A record without its change, a repeated one and a malformed one all fail.
+4. A record allows its change once. Records that are already on main allow nothing and may be removed. To make the same change again, remove the old record in an earlier push.
+5. No record excuses a dropped theorem or one that became trivial. The reviewer compares the two texts.
+
+### Lean Decides What a Statement Is About
+
+The text scan is only a fast early screen. It has been misled by qualified theorem names, constructors, fields and bound variables, and no list of such cases is ever complete. The answer that counts comes from Lean.
+
+`--statement-links` loads the compiled module and takes each public theorem of a file that has an extracted tag or an `extract:*` role. It asks whether the statement reaches a definition of an extracted module that the file imports, directly or not, or of the inline block, following hand-written definitions. Extracted types, instances and proofs do not count.
+
+- **Each file needs at least one linked theorem.** Helper facts are allowed, but only the ones listed in `bench/verify/provenance/unlinked_theorems.txt`. The list must match what Lean says, line for line, and no line may be repeated. Until the tree has that file, the check only reports them.
+- **The list only shrinks.** The ratchet rejects a line that the trusted base does not have, unless the theorem moved with its file. So a new public theorem is linked, or it is made `private`.
+- **No file is left out.** `--verify-acr-file` runs the check on the module it has just compiled. `make verify-provenance` judges every other proof: all those for which [`rv_mk_wiring.aln`](../../../bench/verify/rv_mk_wiring.aln) finds no such call that always runs. When it is unsure, the proof is judged again. The ratchet fails when that line is missing from the Makefile.
+- **Every proof over extracted code is compiled in full.** `unverified` leaves out the proofs that a command of `make verify` surely passes to `--verify-acr-file`, by name or on the list of `tests/crypto/run_verify_crypto.aln`. It compiles all others with their proofs, and Lean must find no `sorry` and no axiom beyond its three standard ones. So a forgotten Makefile line cannot hide a false theorem. Only the generated theorems of extracted modules are skipped (`debug.proofAsSorry`). Abstract and pinned models are not compiled here.
+- **A forged list is caught late.** The ratchet has no Lean and trusts the list. `make verify` catches a wrong one.
+
+To check one file, pass its path. After removing or binding a listed theorem, run `--statement-links all --update`, or the same with one path.
+
+### What the Checker Cannot Decide
+
+Lean can show that a statement never reaches extracted code, but not that a statement which reaches it depends on it. These cases need a mutation or a reader, and a dispute about one is settled by a reproduction, not by another text rule:
+
+- **A gratuitous mention.** `demoVal = demoVal /\ handStep n > n` names extracted code and says nothing about it. Mutate the shipped source, extract it again and see whether Lean rejects the theorem.
+- **A mixed file that was tagged before these rules.** The checker does not compare existing theorems with each other. Two files that their owner has not corrected yet are listed in `overclaimed-manifest` and counted as abstract models.
+- **A changed statement of a bound proof.** Shipped code changes, and its theorems change with it. A new bound, value or premise with the same names is accepted, and a reviewer has to compare the two statements.
+- **A mirror under `lib/` that is not on the list.** Whether a module is a model or public API is a judgment. A listed mirror stays one under either extension and in any topic folder. When it moves elsewhere, its line moves in the same push, and a line without its file fails.
+- **A source that a check hides.** The checker reads the paths that an extraction script names. A script that builds a path at run time can read another file, and only running it shows that.
+
+### Checks per Tier
+
+- **`-- @alien-proof: proof-of-extracted`, or `extracted`**
+  - Must import at least one existing `*Extracted*.lean` module (resolved strictly within the proof's subsystem root) OR carry balanced top-level `-- BEGIN EXTRACTED` / `-- END EXTRACTED` markers outside strings and block comments. All checks share one import parser, which reads several imports on one line, `import all` and imports split over lines.
+  - Every extraction source must ship, and at least one public theorem must be about an extracted definition.
   - Must be covered by a live extraction freshness check (`check-*-extraction.aln`, `os_spec_extract.aln`, `run_verify.aln`, or an explicit repo-contained wired `-- @alien-extraction-check: <path>` `.aln` script referencing the module by exact repo-relative path).
-- **`-- @alien-proof: pinned-model` (Tier 2: Live-Pinned & Differentially Checked Model Proofs)**
+- **`-- @alien-proof: proof-of-unshipped`**
+  - The same checks, except that the opening comment lines must hold the notice and name every source that does not ship.
+- **`-- @alien-proof: pinned-model`**
   - Used for runtime, hardware, C11, or GPU models where pure `.aln` extraction is not applicable.
   - Must pass live execution of trusted [`check-lean-pins.aln`](../../../bench/verify/check-lean-pins.aln) on every referenced (`-- @alien-pins: <path>`) or sibling `<stem>.pins` manifest (verifying `--expect-lean-file <this-proof>` with `>= 1` non-tautological proof-binding clause beyond `lean-version`), and/or:
   - reference a dedicated repo-contained `.aln`/`.lean` differential harness (`-- @alien-diff-harness: <path>`, never self, `Makefile`, or `run_verify.aln`) wired in `Makefile` / `run_verify.aln` / `verif_targets.aln` that references this proof by exact repo-relative path (for `.aln` harnesses) or resides in the same directory and executes `import <Stem>` (for `.lean` harnesses).
-- **`-- @alien-proof: design-spec` (Tier 3: Abstract Protocol, Math, or Architecture Specifications)**
+- **`-- @alien-proof: design-model-only`, or `design-spec`**
   - Used for abstract protocol theorems, mathematical reference specs imported by extracted proofs, or machine-model comparison benchmarks.
-  - Must never contain `-- BEGIN EXTRACTED` blocks or mechanical extraction generator headers (negated prose explaining a model is not extracted is allowed).
+  - Must never carry a mechanical extraction generator header (negated prose explaining a model is not extracted is allowed), or a `-- BEGIN EXTRACTED` block outside an `extract:*` role.
+  - Must match its registered lockfile row exactly. Any extracted module it imports needs live freshness wiring, and any evidence line it carries is still run.
 - **Strict exemption rules (zero basename wildcards)**:
   - Generated files either belong to the static prelude/contract manifest or carry a verified mechanical generator
     header in lines 1..10 and are wired into live extraction runners. Files with inline `-- BEGIN EXTRACTED` blocks
-    are not generated-file exemptions.
+    are not generated-file exemptions. Preludes and certificates are counted
+    apart because they hold no extracted definitions.
   - Negative fixtures (`14` files): strictly enumerated by exact repo-relative path in the 14-file negative-fixture manifest inside [`bench/verify/rv_provenance.aln`](../../../bench/verify/rv_provenance.aln) (new files named `*Neg.lean` or `*_neg_*.lean` cannot bypass provenance checks).
   - Invalid, duplicate, or misplaced (`> line 30`) `-- @alien-proof:` headers fail closed even on exempt files.
 

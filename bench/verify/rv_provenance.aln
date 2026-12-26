@@ -1,10 +1,11 @@
 ;;; bench/verify/rv_provenance.aln -- Hardened 3-Tier Lean 4 Proof Provenance Checker, Auditor & Ratchet
 ;;; Sibling module imported by `bench/verify/run_verify.aln`.
-;;; Enforces `-- @alien-proof: extracted | pinned-model | design-spec` via a single-pass lexical scanner,
+;;; Enforces the `-- @alien-proof:` classes of docs/designs/compiler/lean-provenance-audit.md via a lexical scanner,
 ;;; fail-closed trusted tool resolution, O(W + P) tokenized exact-path wiring, symlink-safe traversal,
 ;;; faithful `git read-tree` + `checkout-index` `--head` snapshots, and a complete O(P + F) reverse index.
 
 (module rv_provenance
+  (import devtools.mod_path :as mp)
   (import str :as s)
   (import sh :as sh)
   (import crypto :as crypto)
@@ -12,12 +13,14 @@
   (import rv_mk_wiring :as mkw)
   (import rv_proof_value :as pv)
   (import rv_harness :as rvh)
-  (import devtools.mod_path :as mp)
   (import rv_collateral :as rvc)
   (export check-provenance-file
           run-provenance-check
           run-provenance-audit
           run-provenance-ratchet
+          run-statement-links
+          link-plan
+          link-check
           run-provenance-selftest)
 
   ;; Normalize CRLF ("\r\n") to LF ("\n") in O(N).
@@ -58,7 +61,7 @@
       (skip-non-path txt (fx+ i 1) n)
       i))
 
-  ;; Tokenize all path-like tokens (containing '/' or ending in .lean/.aln/.pins) in O(W) into a hash set.
+  ;; Tokenize all path-like tokens (containing '/' or ending in .lean/.aln/.als/.pins) in O(W) into a hash set.
   (def- tokenize-paths-loop ((txt str) (i i64) (n i64) (pset (map str bool))) -> (map str bool)
     (let ((st (skip-non-path txt i n)))
       (if (fx>= st n)
@@ -68,7 +71,7 @@
                (tok (if (s/starts-with raw-tok "./") (sub raw-tok 2 (len raw-tok)) raw-tok))
                (keep (or (s/contains tok "/")
                          (s/ends-with tok ".lean")
-                         (s/ends-with tok ".aln")
+                         (pv/code-path-p tok)
                          (s/ends-with tok ".pins"))))
           (tokenize-paths-loop txt ed n (if keep (put pset tok t) pset))))))
 
@@ -218,26 +221,30 @@
           "bench/verify/tv/TvMutantsNeg.lean"
           "bench/verify/tv/x86/X64MutantsNeg.lean"))
 
-  ;; Explicit repo-relative manifest of static preludes, emitted certificates, and mechanical contract outputs.
-  (def- generated-static-manifest () -> (list str)
+  ;; Emitted preludes and certificates: generated files that hold no extracted definitions.
+  (def- generated-support-manifest () -> (list str)
     (list "bench/verify/AlienPrelude.lean"
-          "bench/verify/alien_extracted.lean"
           "bench/verify/alien_s/AlienSModel.lean"
           "bench/verify/audio_rt/AdspCertificates.lean"
-          "bench/verify/contracts/contracts_demo.lean"
           "bench/verify/os/AlienOsAccessCert.lean"
           "bench/verify/os/AlienOsBootCert.lean"
           "bench/verify/os/ui/AlienOsDesktopCert.lean"
           "bench/verify/os/AlienOsDevCert.lean"
           "bench/verify/os/net/AlienOsNetCert.lean"
           "bench/verify/os/AlienOsWholeSystemCert.lean"
-          "bench/verify/os/extract/ExtractedOsNetFreestanding.lean"
-          "bench/verify/os/extract/ExtractedS1.lean"
-          "bench/verify/os/extract/ExtractedUnified.lean"
-          "bench/verify/privacy/AlienPicPrivacyCert.lean"
-          "bench/verify/vault/OsVaultExtExtracted.lean"
-          "bench/verify/vault/OsVaultSmExtracted.lean"
-          "bench/verify/vault/OsVaultV2SmExtracted.lean"))
+          "bench/verify/privacy/AlienPicPrivacyCert.lean"))
+
+  ;; Explicit repo-relative manifest of static preludes, emitted certificates, and mechanical contract outputs.
+  (def- generated-static-manifest () -> (list str)
+    (append (generated-support-manifest)
+      (list "bench/verify/alien_extracted.lean"
+            "bench/verify/contracts/contracts_demo.lean"
+            "bench/verify/os/extract/ExtractedOsNetFreestanding.lean"
+            "bench/verify/os/extract/ExtractedS1.lean"
+            "bench/verify/os/extract/ExtractedUnified.lean"
+            "bench/verify/vault/OsVaultExtExtracted.lean"
+            "bench/verify/vault/OsVaultSmExtracted.lean"
+            "bench/verify/vault/OsVaultV2SmExtracted.lean")))
 
   ;; Explicit repo-relative manifest of static shared support libraries and proof-only tactic packs.
   (def- support-lib-manifest () -> (list str)
@@ -356,8 +363,9 @@
                   (nl2 (if (fx< nl 0) line (fx+ line 1)))
                   (ca2 (if (fx< nl 0) code-acc (cons "\n" code-acc))))
              (scan-lean-loop txt nxt n nl2 0 0 0 ca2 pt2 pn2 dh2 ec2 bg2 en2 gb2)))
+          ;; `/--` and `/-!` are three-byte tokens for Lean, so `/--/` stays open.
           ((and (fx= c 47) (fx= c1 45))
-           (scan-lean-loop txt (fx+ i 2) n line 1 0 0 (cons " " code-acc) proof-tags pin-tags dh-tags ec-tags begins ends gen-ban))
+           (scan-lean-loop txt (fx+ i (let ((c2 (if (fx< (fx+ i 2) n) (byte txt (fx+ i 2)) 0))) (if (or (fx= c2 45) (fx= c2 33)) 3 2))) n line 1 0 0 (cons " " code-acc) proof-tags pin-tags dh-tags ec-tags begins ends gen-ban))
           ((and (fx= c 194) (fx= c1 171))
            (scan-lean-loop txt (fx+ i 2) n line 0 4 0 code-acc proof-tags pin-tags dh-tags ec-tags begins ends gen-ban))
           ((and (fx= c 114)
@@ -374,18 +382,6 @@
            (scan-lean-loop txt (fx+ i 1) n (fx+ line 1) 0 0 0 (cons "\n" code-acc) proof-tags pin-tags dh-tags ec-tags begins ends gen-ban))
           (t
            (scan-lean-loop txt (fx+ i 1) n line 0 0 0 (cons (sub txt i (fx+ i 1)) code-acc) proof-tags pin-tags dh-tags ec-tags begins ends gen-ban))))))
-
-  ;; Extract top-section `import <Mod>` statements only (stops at first non-blank, non-import code line).
-  (def- collect-top-imports ((lines (list str)) (acc (list str))) -> (list str)
-    (if (null lines)
-      (reverse acc)
-      (let ((ln (s/trim (car lines))))
-        (cond
-          ((fx= (len ln) 0) (collect-top-imports (cdr lines) acc))
-          ((s/starts-with ln "import ")
-           (let ((toks (s/split-ws (s/trim (sub ln 7 (len ln))))))
-             (collect-top-imports (cdr lines) (if (pairp toks) (cons (car toks) acc) acc))))
-          (t (reverse acc))))))
 
   ;; Build persistent vector of 1-based code lines from comment-stripped Lean code string.
   (def- lines-to-pvec ((lines (list str)) (pv any))
@@ -408,21 +404,63 @@
       ((not (span-has-code-p cvec (fx+ (car begins) 1) (car ends))) nil)
       (t (balanced-extracted-pairs-p (cdr begins) (cdr ends) cvec t))))
 
-  ;; Scan LF-normalized Lean text into #(proof-tags pin-tags dh-tags ec-tags begins ends top-imports gen-banner-p inline-ok).
+  ;; Line required right below a `design-model-only` or `proof-of-unshipped` tag.
+  (def- design-notice () -> str "-- This file does not detect regressions in shipped .aln code.")
+
+  ;; The same line for a file that also holds theorems over shipped code.
+  (def- mixed-notice () -> str "-- Only some theorems in this file detect regressions in shipped .aln code.")
+
+  ;; Which notice line ln is: `plain`, `mixed`, or nil.
+  (def- notice-kind ((ln str)) -> any
+    (cond ((equal ln (design-notice)) 'plain) ((equal ln (mixed-notice)) 'mixed) (t nil)))
+
+  ;; Scan LF-normalized Lean text into
+  ;; #(proof-tags pin-tags dh-tags ec-tags begins ends imports gen-banner-p inline-ok notice-kind). The line below a
+  ;; line comment is never inside a block comment or string, so matching its text is enough for notice-kind.
   (def- scan-lean-file ((norm str)) -> (vec any)
     (let* ((sc (scan-lean-loop norm 0 (len norm) 1 0 0 0 nil nil nil nil nil nil nil nil))
            (clines (s/split-lines (at sc 6)))
-           (imps (collect-top-imports clines nil))
+           (imps (pv/import-names norm))
            (begins (at sc 4))
            (ends (at sc 5))
            (inl-ok (if (pairp begins)
                      (balanced-extracted-pairs-p begins ends (lines-to-pvec clines (pvec-empty)) nil)
                      nil)))
-      (vec (at sc 0) (at sc 1) (at sc 2) (at sc 3) begins ends imps (at sc 7) inl-ok)))
+      (vec (at sc 0) (at sc 1) (at sc 2) (at sc 3) begins ends imps (at sc 7) inl-ok
+           (if (pairp (at sc 0)) (notice-kind (or (nth (car (car (at sc 0))) (s/split-lines norm)) "")) nil))))
 
-  ;; True iff tier is one of the 3 canonical provenance tiers.
+  ;; Canonical name of a tier. `extracted` and `design-spec` are the old names of two tiers.
+  (def- canon-tier ((tier str)) -> str
+    (cond ((equal tier "extracted") "proof-of-extracted") ((equal tier "design-spec") "design-model-only") (t tier)))
+
+  ;; True iff tier is a canonical provenance tier.
   (def- valid-tier-p ((tier str)) -> bool
-    (or (equal tier "extracted") (equal tier "pinned-model") (equal tier "design-spec")))
+    (not (null (member tier (list "extracted-typed" "extracted-boxed" "proof-of-extracted" "proof-of-unshipped" "pinned-model" "design-model-only")))))
+
+  ;; Tag of a scanned file as written, or "" when it has none.
+  (def- raw-tag ((sc (vec any))) -> str (if (pairp (at sc 0)) (cdr (car (at sc 0))) ""))
+
+  ;; True iff tier claims to state facts about extracted definitions.
+  (def- extracted-tier-p ((tier str)) -> bool (or (equal tier "proof-of-extracted") (equal tier "proof-of-unshipped")))
+
+  ;; Class of a generated file from the banner that opens it, `generated-support` for preludes and certificates, or an
+  ;; error when the banner does not say how it was extracted or a tag contradicts it. Typed Alien-S is typed too.
+  (def- generated-class ((rel str) (norm str) (tag-r any))
+    (let* ((opens (lambda ((b str)) -> bool (s/starts-with norm b)))
+           (cls (cond
+                  ((not (null (member rel (generated-support-manifest)))) "generated-support")
+                  ((or (opens "-- Mechanically extracted from pure Alien by alien-lean --typed (")
+                       (opens "-- Generated by alien-lean --alien-s (")
+                       (opens "/-\nGENERATED by tools/os_unified_extract.aln ")
+                       (opens "/-\nGENERATED by tools/os_lean_extract.aln "))
+                   "extracted-typed")
+                  ((opens "-- Mechanically extracted from pure Alien by alien-lean (") "extracted-boxed")
+                  (t ""))))
+      (cond
+        ((equal cls "") (cons 'err (cat rel ": generator banner does not tell extracted-typed from extracted-boxed")))
+        ((and (eq (car tag-r) 'ok) (not (equal (cdr tag-r) cls)))
+         (cons 'err (cat rel ": generated file is " cls " but is tagged " (cdr tag-r))))
+        (t (cons 'ok cls)))))
 
   ;; Validate evidence tag list `(line . val)` has zero entries after line 30; return ('ok . vals) or ('err . msg).
   (def- validate-evidence-tags ((tags (list (pair i64 str))) (label str) (rel str) (acc (list str)))
@@ -434,7 +472,7 @@
           (cons 'err (cat rel ": '" label "' at line " (str ln) " must appear in lines 1..30"))
           (validate-evidence-tags (cdr tags) label rel (cons v acc))))))
 
-  ;; Validate all `-- @alien-proof:` and evidence tags across the entire file.
+  ;; Validate all `-- @alien-proof:` and evidence tags across the entire file; returns ('ok . canonical-tier).
   (def- validate-all-headers ((sc (vec any)) (rel str))
     (let ((tags (at sc 0))
           (ep (validate-evidence-tags (at sc 1) "-- @alien-pins:" rel nil))
@@ -450,13 +488,15 @@
                          (str (car (car tags))) " and " (str (car (car (cdr tags)))) ")")))
         (t
          (let ((ln (car (car tags)))
-               (tier (cdr (car tags))))
+               (tier (canon-tier (cdr (car tags)))))
            (cond
              ((fx> ln 30)
               (cons 'err (cat rel ": '-- @alien-proof:' at line " (str ln) " must appear in lines 1..30")))
              ((not (valid-tier-p tier))
               (cons 'err (cat rel ": invalid '-- @alien-proof:' tier '" tier
-                              "' (expected extracted, pinned-model, or design-spec)")))
+                              "' (expected proof-of-extracted, proof-of-unshipped, pinned-model, or design-model-only)")))
+             ((and (or (equal (raw-tag sc) "design-model-only") (equal tier "proof-of-unshipped")) (null (at sc 9)))
+              (cons 'err (cat rel ": the line below '" tier "' must be '" (design-notice) "' or, beside theorems over shipped code, '" (mixed-notice) "'")))
              (t (cons 'ok tier))))))))
 
   ;; Strip comments and read file if present, returning empty string when absent.
@@ -482,28 +522,27 @@
                (collect-wired-extract-scripts root-rp abs-dir rel-pfx (cdr entries) wset depth
                  (collect-wired-extract-scripts root-rp crp crel (sys-readdir crp) wset (fx+ depth 1) acc))
                (collect-wired-extract-scripts root-rp abs-dir rel-pfx (cdr entries) wset depth acc))))
-          ((and (or (and (s/starts-with e "check-") (s/ends-with e "-extraction.aln"))
-                    (equal e "os_spec_extract.aln"))
+          ((and (or (and (s/starts-with e "check-") (s/ends-with (pv/as-aln e) "-extraction.aln"))
+                    (equal (pv/as-aln e) "os_spec_extract.aln"))
                 (has-path-tok wset crel))
            (collect-wired-extract-scripts root-rp abs-dir rel-pfx (cdr entries) wset depth
              (cons (cons crel (read-stripped-if-file cabs 59)) acc)))
           (t (collect-wired-extract-scripts root-rp abs-dir rel-pfx (cdr entries) wset depth acc))))))
 
-  ;; Read wired test-runner scripts whose exact repo-relative paths appear in base-wset, returning `(path . body)` pairs.
+  ;; Read wired test-runner scripts whose exact repo-relative paths, under either extension, appear in base-wset, returning
+  ;; `(path . body)` pairs.
   (def- read-wired-runners ((root str) (rels (list str)) (base-wset (map str bool)) (acc (list (pair str str)))) -> (list (pair str str)) !fs-ro
     (if (null rels)
       (reverse acc)
-      (let ((r (car rels)))
-        (if (has-path-tok base-wset r)
-          (read-wired-runners root (cdr rels) base-wset
-            (cons (cons r (read-stripped-if-file (sh/path-join root r) 59)) acc))
-          (read-wired-runners root (cdr rels) base-wset acc)))))
+      (let ((r (if (has-path-tok base-wset (car rels)) (car rels) (pv/twin-path (car rels)))))
+        (read-wired-runners root (cdr rels) base-wset
+          (if (has-path-tok base-wset r) (cons (cons r (read-stripped-if-file (sh/path-join root r) 59)) acc) acc)))))
 
   ;; Filter allowlisted Make command segments strictly to genuine extractor invocations (never plain `lean ...`).
   (def- filter-mk-extract-lines ((segs (list str)) (acc (list str))) -> (list str)
     (if (null segs)
       (reverse acc)
-      (let* ((seg (car segs))
+      (let* ((seg (s/replace-all (car segs) ".als" ".aln"))
              (cmd (mkw/mkw-first-exec-cmd (s/split-ws seg)))
              (c (if (s/starts-with cmd "./") (sub cmd 2 (len cmd)) cmd))
              (is-ext (or (equal c "alien-lean") (equal c "build/alien-lean") (equal c "$(ALIEN_LEAN)")
@@ -515,7 +554,7 @@
                          (and (s/contains seg "run_verify.aln")
                               (or (s/contains seg "--crypto-extract")
                                   (s/contains seg "--check-crypto-extraction"))))))
-        (filter-mk-extract-lines (cdr segs) (if is-ext (cons seg acc) acc)))))
+        (filter-mk-extract-lines (cdr segs) (if is-ext (cons (car segs) acc) acc)))))
 
   ;; Explicit allowlist of the live top-level extraction registry defs in bench/verify/run_verify.aln (never arbitrary unused defs).
   (def- rv-live-registry-defs () -> (list sym)
@@ -547,16 +586,81 @@
       ((null (cdr xs)) (car xs))
       (t (last-form (cdr xs)))))
 
+  ;; Comma-separated paths in the source field x of a registry entry. Only the spellings the registry uses are read: a
+  ;; string, `(cat ...)` of strings, and `(at (def) n)` for a field of another entry. Anything else is an unknown source.
+  (def- source-paths ((x any) (defs (map str any))) -> str
+    (cond
+      ((stringp x) x)
+      ((null x) "")
+      ((and (pairp x) (eq (car x) 'cat) (all-strings-p (cdr x))) (string-join (cdr x) ""))
+      ((and (pairp x) (eq (car x) 'at) (fx= (length x) 3) (pairp (cadr x)) (null (cdr (cadr x))) (has defs (str (car (cadr x)))))
+       (let ((e (get defs (str (car (cadr x))))) (n (nth 2 x)))
+         (if (and (pairp e) (eq (car e) 'vec) (fixnump n) (fx>= n 0) (fx< (fx+ n 1) (length e))) (source-paths (nth (fx+ n 1) e) (map)) (unread-source))))
+      (t (unread-source))))
+
+  ;; Stands for a source expression that the checker cannot read. It never ships.
+  (def- unread-source () -> str "(unreadable source expression)")
+
+  ;; True iff every element of xs is a string.
+  (def- all-strings-p ((xs any)) -> bool
+    (or (null xs) (and (pairp xs) (stringp (car xs)) (all-strings-p (cdr xs)))))
+
+  ;; Comma-separated sources that the extractor reads for a row of this kind whose fields after the path are rest. Most
+  ;; rows read their source field. Alien-S rows read the files in their arguments, and the freestanding network row a fixed
+  ;; one, so there the field is only a label and has to agree.
+  (def- row-source ((kind sym) (rest any) (defs (map str any))) -> str
+    (let ((field (if (pairp rest) (source-paths (car rest) defs) "")) (args (if (and (pairp rest) (pairp (cdr rest))) (cadr rest) nil)))
+      (cond
+        ((eq kind 'alien-s-extracted)
+         (let ((as (if (and (pairp args) (eq (car args) 'list) (all-strings-p (cdr args))) (arg-sources (cdr args) nil) (list (unread-source)))))
+           (if (same-strs-p (flat-paths (s/split-char field 44) nil) (flat-paths as nil)) field (label-mismatch "its source field names" field "its arguments" (string-join as " and ")))))
+        ((equal args "os-net-freestanding")
+         (if (member (module-id field) (list "lib/os/net_freestanding.aln" "lib/os_net_freestanding.aln"))
+           field
+           (label-mismatch "its source field names" field "its extractor" "lib/os/net_freestanding.aln")))
+        (t field))))
+
+  ;; Source files among extractor arguments: every one that names an Alien file, up to a `:` that starts a list of names.
+  (def- arg-sources ((as (list str)) (acc (list str))) -> (list str)
+    (if (null as)
+      (reverse acc)
+      (let* ((c (bytes-find-byte (car as) 0 58)) (p (if (fx< c 0) (car as) (sub (car as) 0 c))))
+        (arg-sources (cdr as) (if (pv/code-path-p p) (cons p acc) acc)))))
+
+  ;; ps with the topic folder of each library file left out, because it is no part of the name of a module.
+  (def- flat-paths ((ps (list str)) (acc (list str))) -> (list str) (if (null ps) (reverse acc) (flat-paths (cdr ps) (cons (mp/flat-path (car ps)) acc))))
+
+  ;; Paths xs that name another file than all of ys.
+  (def- missing-files ((xs (list str)) (ys (list str))) -> (list str) (missing-from (flat-paths xs nil) (str-set (flat-paths ys nil) (map)) nil))
+
+  ;; Where the tree has the library file p, which may be in a topic folder now. Any other path stays.
+  (def- placed ((root str) (p str)) -> str !fs-ro
+    (if (and (s/starts-with p "lib/") (pv/code-path-p p) (not (sh/file-p (sh/path-join root p))))
+      (let ((q (mp/locate root (mp/flat-path p))))
+        (cond
+          ((equal (pv/as-aln q) q) (if (equal (pv/as-aln p) p) q p))
+          ((equal (pv/as-aln p) p) p)
+          (t q)))
+      p))
+
+  ;; True iff xs and ys hold the same strings.
+  (def- same-strs-p ((xs (list str)) (ys (list str))) -> bool
+    (and (null (missing-from xs (str-set ys (map)) nil)) (null (missing-from ys (str-set xs (map)) nil))))
+
+  ;; Stands for a source that two registrations disagree about. Like every text with a `(`, it is no path and never ships.
+  (def- label-mismatch ((a str) (x str) (b str) (y str)) -> str
+    (cat "(" a " " (s/replace-all x "," " and ") " but " b " " (s/replace-all y "," " and ") ")"))
+
   ;; Walk direct arguments of `(list ...)`, `(append ...)`, or `(cons ...)` flat literal registry constructors.
-  (def- collect-rv-flat-list ((xs any) (defs (map str any)) (live (list sym)) (vis (map str bool)) (m (map str bool))) -> (map str bool)
+  (def- collect-rv-flat-list ((xs any) (defs (map str any)) (live (list sym)) (vis (map str bool)) (m (map str str))) -> (map str str)
     (if (not (pairp xs))
       m
       (collect-rv-flat-list (cdr xs) defs live vis (collect-rv-flat-expr (car xs) defs live vis m))))
 
   ;; Walk ONLY flat literal registry constructors `(vec ...)`, `(list ...)`, `(append ...)`, `(cons ...)`
   ;; and 0-arg calls `(callee)` into allowlisted `rv-live-registry-defs` reachable from `rv-crypto-modules`
-  ;; (NEVER dead code like `(if nil ...)` or uncalled registry defs!).
-  (def- collect-rv-flat-expr ((node any) (defs (map str any)) (live (list sym)) (vis (map str bool)) (m (map str bool))) -> (map str bool)
+  ;; (NEVER dead code like `(if nil ...)` or uncalled registry defs!). Maps each module path to its sources.
+  (def- collect-rv-flat-expr ((node any) (defs (map str any)) (live (list sym)) (vis (map str bool)) (m (map str str))) -> (map str str)
     (if (not (pairp node))
       m
       (let ((hd (car node)))
@@ -571,7 +675,7 @@
                            (not (null (member (car (cdr kf)) '(extracted extracted-typed alien-s-extracted prelude alien-s-prelude))))))
                     (pairp (cdr (cdr (cdr node))))
                     (stringp (car (cdr (cdr (cdr node))))))
-             (put m (car (cdr (cdr (cdr node)))) t)
+             (put m (car (cdr (cdr (cdr node)))) (row-source (car (cdr (car (cdr (cdr node))))) (cdr (cdr (cdr (cdr node)))) defs))
              m))
           ((or (eq hd 'list) (eq hd 'append) (eq hd 'cons))
            (collect-rv-flat-list (cdr node) defs live vis m))
@@ -598,8 +702,9 @@
           (index-rv-registry-defs (cdr forms) allowed (put defs (str (car (cdr f))) (last-form (cdr (cdr (cdr f))))))
           (index-rv-registry-defs (cdr forms) allowed defs)))))
 
-  ;; Parse Alien S-expressions from run_verify.aln and return exact-path set reachable from live `rv-crypto-modules`.
-  (def- parse-rv-extract-set ((rv-txt str)) -> (map str bool)
+  ;; Parse Alien S-expressions from run_verify.aln and return the exact paths reachable from live `rv-crypto-modules`, each
+  ;; with the `.aln` sources it is extracted from.
+  (def- parse-rv-extract-set ((rv-txt str)) -> (map str str)
     (if (fx= (len (s/trim rv-txt)) 0)
       (map)
       (let ((pr (try-parse-lisp rv-txt)))
@@ -711,24 +816,35 @@
   (def- mentions-of ((xs any) (acc (list any))) -> (list any)
     (if (pairp xs) (mentions-of (cdr xs) (mention-claims (car xs) acc)) acc))
 
-  ;; Every claim below node, following lists and calls of constant functions as the gate itself does. ce tells which gate.
-  (def- claims-below ((node any) (names (map str any)) (ce bool) (acc (list any))) -> (list any)
+  ;; Every row form below node, or 'unread for a part that is not plain data, following lists and calls of constant functions
+  ;; as the gate itself does. ce tells which gate.
+  (def- rows-below ((node any) (names (map str any)) (ce bool) (acc (list any))) -> (list any)
     (let ((hd (if (pairp node) (car node) nil)))
       (cond
         ((null node) acc)
-        ((member hd '(list append cons)) (claims-in-all (cdr node) names ce acc))
-        ((and (not ce) (eq hd 'vec)) (cons (vec-claim node) acc))
-        ((and ce (eq hd 'rv-entry)) (cons (row-claim (form-at node 2) (form-at node 3) t) acc))
-        ((and ce (eq hd 'direct-entry)) (cons (row-claim (form-at node 3) (form-at node 4) t) acc))
-        ((and ce (member hd '(suite-entry direct-prefix-entry))) (mention-claims (form-at node 4) acc))
-        ((and ce (member hd '(script-entry make-checkentry))) (mention-claims (form-at node 3) (mention-claims (form-at node 4) acc)))
+        ((member hd '(list append cons)) (rows-in-all (cdr node) names ce acc))
+        ((if ce (member hd '(rv-entry direct-entry suite-entry direct-prefix-entry script-entry make-checkentry)) (eq hd 'vec)) (cons node acc))
         ((and (symbolp hd) (null (cdr node)) (constant-body (str hd) names))
-         (claims-below (car (constant-body (str hd) names)) (del names (str hd)) ce acc))
+         (rows-below (car (constant-body (str hd) names)) (del names (str hd)) ce acc))
         (t (cons 'unread acc)))))
 
-  ;; Claims of every form in xs.
-  (def- claims-in-all ((xs any) (names (map str any)) (ce bool) (acc (list any))) -> (list any)
-    (if (pairp xs) (claims-in-all (cdr xs) names ce (claims-below (car xs) names ce acc)) acc))
+  ;; Claims of the rows rs, before acc.
+  (def- claims-of ((rs (list any)) (acc (list any))) -> (list any)
+    (if (null rs)
+      acc
+      (let* ((r (car rs)) (hd (if (pairp r) (car r) nil)))
+        (claims-of (cdr rs)
+          (cond
+            ((null hd) (cons 'unread acc))
+            ((eq hd 'vec) (cons (vec-claim r) acc))
+            ((eq hd 'rv-entry) (cons (row-claim (form-at r 2) (form-at r 3) t) acc))
+            ((eq hd 'direct-entry) (cons (row-claim (form-at r 3) (form-at r 4) t) acc))
+            ((member hd '(suite-entry direct-prefix-entry)) (mention-claims (form-at r 4) acc))
+            (t (mention-claims (form-at r 3) (mention-claims (form-at r 4) acc))))))))
+
+  ;; Rows of every form in xs.
+  (def- rows-in-all ((xs any) (names (map str any)) (ce bool) (acc (list any))) -> (list any)
+    (if (pairp xs) (rows-in-all (cdr xs) names ce (rows-below (car xs) names ce acc)) acc))
 
   ;; Result expression, in a list, of the 0-arg function n, or nil when n is anything else.
   (def- constant-body ((n str) (names (map str any))) -> (list any)
@@ -736,9 +852,17 @@
       (if (and (pairp f) (or (eq (car f) 'def) (eq (car f) 'def-)) (symbolp (form-at f 1)) (pairp (cddr f)) (null (form-at f 2)) (pairp (cdr (cddr f)))) (list (last-form f)) nil)))
 
   ;; Claims of the gate source raw, starting at its function root.
-  (def- gate-claims ((raw (? str)) (root sym) (ce bool)) -> (list any)
-    (let* ((pr (if (null raw) (vec 'none nil) (try-parse-lisp raw))) (names (if (eq (at pr 0) 'ok) (gate-names (at pr 1) (map)) 'unread)))
-      (if (or (eq names 'unread) (not (plain-gate-p names ce))) (list 'unread) (claims-below (list root) names ce nil))))
+  (def- gate-claims ((raw (? str)) (root sym) (ce bool)) -> (list any) (claims-of (gate-rows raw root ce) nil))
+
+  ;; Rows of the gate source raw, starting at its function root.
+  (def- gate-rows ((raw (? str)) (root sym) (ce bool)) -> (list any) (car (read-gate raw root ce)))
+
+  ;; (rows . names) of the gate source raw, read once: its rows from the function root on, and its top-level names, which are
+  ;; empty when any part is unread.
+  (def- read-gate ((raw (? str)) (root sym) (ce bool)) -> any
+    (let* ((pr (if (null raw) (vec 'none nil) (try-parse-lisp raw))) (names (if (eq (at pr 0) 'ok) (gate-names (at pr 1) (map)) 'unread))
+           (rows (if (or (eq names 'unread) (not (plain-gate-p names ce))) (list 'unread) (rows-below (list root) names ce nil))))
+      (cons rows (if (member 'unread rows) (map) names))))
 
   ;; True iff exactly one row names mod or p, and it owns both. A gate looks a module up by name and takes the first row, so
   ;; any other one, even with the same names, could redirect the check or change its source.
@@ -763,7 +887,11 @@
   (def- add-pair-cars-set ((ps (list (pair str str))) (m (map str bool))) -> (map str bool)
     (if (null ps) m (add-pair-cars-set (cdr ps) (put m (car (car ps)) t))))
 
-  ;; Build cached repository context ONCE per audit/ratchet run: #(root-rp wiring-set ext-set global-wiring-files rv-ext-set).
+  ;; Build cached repository context ONCE per audit/ratchet run: #(root-rp wiring-set ext-set global-wiring-files
+  ;; rv-ext-set recipe-lines shared-debt lock base-lock module-index extraction-scripts unlinked base-unlinked callers
+  ;; origins live generated-parts). origins maps each generated file to its sources, and live is nil for the registrations of
+  ;; the base, whose files are not in the tree.
+  ;; The ratchet fills shared-debt, base-lock and base-unlinked, and the audit fills callers.
   ;; rv-ext-set is parsed strictly from run_verify.aln live registry defs; ext-set adds positively validated Make extractor wiring.
   (def- load-repo-ctx ((root str)) (!fs-ro !exec)
     (let* ((root-rp (sh/realpath root))
@@ -805,13 +933,24 @@
                           "bench/verify/verif_targets.aln" t)
                      "bench/verify/check-lean-extraction.aln" t))
            (gw0b (put gw0 "bench/verify/extraction_manifest.txt" t))
-           (gw1 (add-pair-cars-set sc-pairs (add-pair-cars-set r-pairs gw0b))))
-      (vec root-rp wset ext-set gw1 rv-ext-set mk-rec-lines (map)
-           (lay/old-layout-p (let ((lp (sh/path-join root (pv/lock-path)))) (if (sh/file-p lp) (read-file lp) nil))))))
+           (gw1 (add-pair-cars-set sc-pairs (add-pair-cars-set r-pairs gw0b)))
+           (lp (sh/path-join root (pv/lock-path)))
+           (reg (if (sh/file-p lp) (pv/parse-lock-text (read-file lp)) nil)) (gate (extraction-gate root "")) (mi (mirror-set root)))
+      (vec root-rp wset ext-set gw1 rv-ext-set mk-rec-lines (map) (if (null reg) (map) reg) (map)
+           (module-index (collect-all-lean-files root root-rp) (map)) sc-pairs (load-unlinked root) (map) (map) (origins root "" rv-ext-set gate mi) t (generated-parts (car gate) (map)) mi (map)
+           (lay/old-layout-p (let ((lk (sh/path-join root (pv/lock-path)))) (if (sh/file-p lk) (read-file lk) nil))))))
+
+  ;; check-lean-extraction.aln in the tree root, or at commit sha, as `read-gate` returns it.
+  (def- extraction-gate ((root str) (sha str)) -> any (!fs-ro !exec)
+    (read-gate (text-at root sha "bench/verify/check-lean-extraction.aln") 'full-manifest t))
+
+  ;; ctx with the registrations of the base commit bsha, whose run_verify.aln registers base-rv. Only changed proofs need it.
+  (def- base-ctx ((ctx (vec any)) (root str) (bsha str) (base-rv (map str str)) (modded (list str))) -> (vec any) (!fs-ro !exec)
+    (put (put (put ctx 4 base-rv) 14 (if (null modded) (map) (origins root bsha base-rv (extraction-gate root bsha) (at ctx 17)))) 15 nil))
 
   ;; True iff rel is a genuine mechanically generated extraction output, prelude, or emitted certificate:
   ;; strictly in generated-static-manifest OR registered via run_verify.aln S-expr `(vec _ 'extracted|'alien-s-extracted|'prelude rel ...)` + top-level banner.
-  (def- generated-lean-p ((rel str) (gen-ban bool) (begins any) (rv-ext-set (map str bool)) (old-ok bool)) -> bool
+  (def- generated-lean-p ((rel str) (gen-ban bool) (begins any) (rv-ext-set (map str str)) (old-ok bool)) -> bool
     (cond
       ((pairp begins) nil)
       ((generated-static-p rel old-ok) t)
@@ -863,17 +1002,414 @@
   (def- resolve-mod-rel ((root str) (root-rp (? str)) (dirs (list str)) (mrel str)) -> (? str) (!fs-ro !exec)
     (first-safe-path root root-rp (scoped-paths dirs mrel)))
 
+  ;; ---- Where extracted code comes from ----
+
+  ;; Reference models, mirrors and proof kernels that live in lib/. They restate code that lives elsewhere, so a proof
+  ;; about them says nothing about that code. Remove a line once a shipped module calls the file. A file keeps its place on
+  ;; the list under either extension and in any topic folder. After any other move, change its line in the same push.
+  (def- mirror-manifest () -> (list str)
+    (list "lib/audio_rt/voice_alloc.aln" "lib/browser/render_math.aln" "lib/game/agmp_v2_guard.aln" "lib/game/android_jni_guard.aln" "lib/game/audio_guard.aln"
+          "lib/game/cam3d_guard.aln" "lib/game/depth3d_guard.aln" "lib/game/lockstep_guard.aln" "lib/game/metal_depth_guard.aln"
+          "lib/game/net_frame_guard.aln" "lib/game/ptw_ipa_guard.aln" "lib/game/remote_agmp_guard.aln" "lib/game/studio_replay_guard.aln"
+          "lib/game/wasm_f64x2_guard.aln" "lib/game/wasm_frame_elision_guard.aln" "lib/game/wasm_iv32_guard.aln"
+          "lib/os/net_freestanding.aln" "lib/os/ui_comp_sm.aln" "lib/os/ui_hw_sm.aln" "lib/os/vault_ext_access.aln" "lib/os/vault_sm.aln"
+          "lib/os/vault_v2_sm.aln" "lib/os/whole_wl_v4_access.aln" "lib/touch/layout_v2.aln"))
+
+  ;; Name of the library module in file p, whatever its extension and topic folder.
+  (def- module-id ((p str)) -> str (pv/as-aln (mp/flat-path p)))
+
+  ;; `mirror-manifest` as the checker of the tree root spells it, or nil when that has no plain list.
+  (def- tree-mirrors ((root str)) -> (list str) !fs-ro
+    (let* ((q (sh/path-join root "bench/verify/rv_provenance.aln")) (x (if (sh/file-p q) (read-file q) "")) (i (string-find x "(def- mirror-manifest ()" 0))
+           (e (if (fx< i 0) -1 (string-find x "\n\n" i))) (pr (if (fx< e 0) (vec 'none nil) (try-parse-lisp (sub x i e)))))
+      (if (eq (at pr 0) 'ok) (or (car (lists-of 'mirror-manifest (at pr 1) nil)) nil) nil)))
+
+  ;; Modules on the list of this checker or on that of the tree root. A line that only the tree has can only weaken a class,
+  ;; so a mirror and its line can move in one push.
+  (def- mirror-set ((root str)) -> (map str bool) !fs-ro (module-ids (append (mirror-manifest) (tree-mirrors root)) (map)))
+
+  ;; `module-id` of each of ps, added to m.
+  (def- module-ids ((ps (list str)) (m (map str bool))) -> (map str bool) (if (null ps) m (module-ids (cdr ps) (put m (module-id (car ps)) t))))
+
+  ;; Proofs that hold hand-written models beside extracted ones while their header, which has another owner, still says
+  ;; extracted. They count as abstract models. A line is dead once the header says so itself.
+  (def- overclaimed-manifest () -> (list str)
+    (list "bench/verify/os/OsCapstoneBridge.lean" "bench/verify/os/OsNetWlV4CompSafety.lean"))
+
+  ;; True iff every segment of path p names something, so that no two spellings mean one file.
+  (def- plain-segments-p ((segs (list str))) -> bool
+    (or (null segs) (and (null (member (car segs) (list "" "." ".."))) (plain-segments-p (cdr segs)))))
+
+  ;; True iff p is code that ships: the library, the runtime and compiler, extensions and tools, but no test, fixture,
+  ;; benchmark, example or mirror, which mi lists. Only a canonical path counts.
+  (def- shipped-source-p ((p str) (mi (map str bool))) -> bool
+    (and (pv/code-path-p p) (not (s/contains p "(")) (plain-segments-p (s/split-char p 47))
+         (or (s/starts-with p "lib/") (s/starts-with p "src/") (s/starts-with p "ext/") (s/starts-with p "tools/"))
+         (not (or (s/contains p "/test") (s/contains p "/bench") (s/contains p "_test.") (s/contains p "fixture") (s/contains p "selftest")))
+         (not (has mi (module-id p)))))
+
+  ;; Non-empty strings of xs.
+  (def- non-empty ((xs (list str)) (acc (list str))) -> (list str)
+    (cond ((null xs) (reverse acc)) ((equal (car xs) "") (non-empty (cdr xs) acc)) (t (non-empty (cdr xs) (cons (car xs) acc)))))
+
+  ;; Value of the `-- @alien-source:` line in the opening comment lines of raw, for an inline block, or "".
+  (def- declared-source ((lines (list str))) -> str
+    (cond
+      ((null lines) "")
+      ((s/starts-with (car lines) "-- @alien-source: ") (s/trim (sub (car lines) 18 (len (car lines)))))
+      (t (declared-source (cdr lines)))))
+
+  ;; Sources of the extracted text in file q, or labels that say why one is not established. declared is what a proof says
+  ;; about its own inline block. The registration decides, and the declaration has to agree. One that does not ship
+  ;; stands for the rest, because it can only weaken the class. A block that no gate
+  ;; registers comes from everything that its own extraction checks read.
+  (def- sources-of ((root str) (q str) (declared str) (ctx (vec any))) -> (list str) !fs-ro
+    (let* ((reg (names-at (at ctx 14) q)) (own (if (pairp reg) nil (script-sources (checks-naming (at ctx 10) q nil) (map))))
+           (srcs (cond
+                   ((null reg) (if (equal declared "") nil (existing root (cons declared (missing-from own (str-set (list declared) (map)) nil)) (at ctx 15) nil)))
+                   ((equal declared "") reg)
+                   ((null (missing-files (list declared) reg)) (if (shipped-source-p declared (at ctx 17)) reg (list declared)))
+                   (t (cons (label-mismatch "its @alien-source line names" declared "its extraction check reads" (string-join reg " and ")) reg)))))
+      (if (null srcs) (list (cat q " (no known source)")) srcs)))
+
+  ;; Paths ps, with a label in place of each one that is no regular file of the tree. Without live they are taken as they are.
+  (def- existing ((root str) (ps (list str)) (live bool) (acc (list str))) -> (list str) !fs-ro
+    (if (null ps)
+      (reverse acc)
+      (existing root (cdr ps) live
+        (let ((p (if live (placed root (car ps)) (car ps))))
+          (cons (if (or (not live) (s/contains p "(") (pv/regular-no-symlink-p root p)) p (cat p " (no such file)")) acc)))))
+
+  ;; Alien files other than the scripts themselves and the two gates that the `(path . text)` scripts name.
+  (def- script-sources ((scripts (list any)) (m (map str bool))) -> (list str)
+    (if (null scripts)
+      (s/sort-strings (map-keys m))
+      (script-sources (cdr scripts) (add-sources (map-keys (tokenize-paths (cdr (car scripts)))) (car (car scripts)) m))))
+
+  ;; Add the Alien files among the path tokens ts of script self.
+  (def- add-sources ((ts (list str)) (self str) (m (map str bool))) -> (map str bool)
+    (cond
+      ((null ts) m)
+      ((and (pv/code-path-p (car ts)) (s/contains (car ts) "/") (not (s/starts-with (car ts) "/"))
+            (null (member (car ts) (list self "bench/verify/run_verify.aln" "bench/verify/check-lean-extraction.aln"))))
+       (add-sources (cdr ts) self (put m (car ts) t)))
+      (t (add-sources (cdr ts) self m))))
+
+  ;; Text of file p in the tree root, or at commit sha when that is not empty, or nil.
+  (def- text-at ((root str) (sha str) (p str)) -> (? str) (!fs-ro !exec)
+    (cond ((not (equal sha "")) (blob-at root sha p)) ((pv/regular-no-symlink-p root p) (read-file (sh/path-join root p))) (t nil)))
+
+  ;; Generated file -> its sources, from the rows of both extraction gates: reg holds those of run_verify.aln, and
+  ;; what check-lean-extraction.aln reads is added. At a commit sha only what the rows themselves say is used.
+  ;; gate is that script as `read-gate` returns it.
+  (def- origins ((root str) (sha str) (reg (map str str)) (gate any) (mi (map str bool))) -> (map str (list str)) (!fs-ro !exec)
+    (let ((m (add-rows (car gate) root sha (cdr gate) reg mi (script-watch (car gate) (cdr gate) (map)) (reg-sources (map-keys reg) reg (map)))))
+      (if (equal sha "") (existing-all (map-keys m) root m) m)))
+
+  ;; Sources of the run_verify.aln rows.
+  (def- reg-sources ((ks (list str)) (reg (map str str)) (m (map str (list str)))) -> (map str (list str))
+    (if (null ks) m (reg-sources (cdr ks) reg (put m (car ks) (non-empty (s/split-char (get reg (car ks)) 44) nil)))))
+
+  ;; Replace every source in m that is no file of the tree by a label.
+  (def- existing-all ((ks (list str)) (root str) (m (map str (list str)))) -> (map str (list str)) !fs-ro
+    (if (null ks) m (existing-all (cdr ks) root (put m (car ks) (existing root (get m (car ks)) t nil)))))
+
+  ;; Add what each row of check-lean-extraction.aln says about the files it outputs.
+  (def- add-rows ((rows (list any)) (root str) (sha str) (names (map str any)) (reg (map str str)) (mi (map str bool)) (sw (map str (list str))) (m (map str (list str)))) -> (map str (list str)) (!fs-ro !exec)
+    (if (null rows)
+      m
+      (let* ((r (car rows)) (hd (if (pairp r) (car r) nil)))
+        (add-rows (cdr rows) root sha names reg mi sw
+          (cond
+            ((null hd) m)
+            ((eq hd 'rv-entry) (watch-source m (list (str (form-at r 3))) (strings-in (form-at r 4) names) reg mi nil ""))
+            ((member hd '(direct-entry direct-prefix-entry)) (join-source m (str (form-at r 4)) (list (str (form-at r 2)))))
+            ((eq hd 'suite-entry) (if (equal sha "") (join-suite m root (str (form-at r 1)) (strings-in (form-at r 4) names)) m))
+            (t (let* ((sc (if (eq hd 'script-entry) (str (form-at r 2)) "")) (txt (if (or (equal sha "") (equal sc "")) (text-at root sha (if (equal sc "") "-" sc)) nil)))
+                 (watch-source m (strings-in (form-at r 4) names) (strings-in (form-at r 5) names) reg mi
+                   (if (null txt) nil (without-helpers (files-of root (own-names (script-sources (list (cons sc (strip-line-comments txt 59 0 (len txt) 0 nil))) (map)) (str-set (strings-in (form-at r 5) names) (map)) (str-set (names-at sw sc) (map)) nil) nil) txt mi nil)) (or txt "")))))))))
+
+  ;; Extraction script -> everything that its rows watch.
+  (def- script-watch ((rows (list any)) (names (map str any)) (m (map str (list str)))) -> (map str (list str))
+    (if (null rows)
+      m
+      (let* ((r (car rows)) (sc (if (and (pairp r) (eq (car r) 'script-entry)) (str (form-at r 2)) "")))
+        (script-watch (cdr rows) names (if (equal sc "") m (put m sc (append (strings-in (form-at r 5) names) (names-at m sc))))))))
+
+  ;; Paths ps that a script names, for a row that watches the set own. One script can serve several rows, so a path that only
+  ;; another one of them watches, which any holds, belongs to that row. A test that the script runs is no source either.
+  (def- own-names ((ps (list str)) (own (map str bool)) (any (map str bool)) (acc (list str))) -> (list str)
+    (cond
+      ((null ps) (reverse acc))
+      ((or (has own (car ps)) (not (or (has any (car ps)) (s/ends-with (pv/as-aln (car ps)) "_test.aln")))) (own-names (cdr ps) own any (cons (car ps) acc)))
+      (t (own-names (cdr ps) own any acc))))
+
+  ;; Files of the tree among ps. A script may name a path that it only tries.
+  (def- files-of ((root str) (ps (list str)) (acc (list str))) -> (list str) !fs-ro
+    (if (null ps) acc (let ((p (placed root (car ps)))) (files-of root (cdr ps) (if (pv/regular-no-symlink-p root p) (cons p acc) acc)))))
+
+  ;; ps without the modules that the extraction script txt imports, by file name or by path below the first directory: those
+  ;; are parts of the extractor. That holds for shipped modules, and for gate code in bench/verify that txt does not
+  ;; name by its path. Any other file that does not ship stays, so an import cannot hide one.
+  (def- without-helpers ((ps (list str)) (txt str) (mi (map str bool)) (acc (list str))) -> (list str)
+    (if (null ps)
+      (reverse acc)
+      (let* ((p (car ps)) (b (sh/basename p)) (stem (if (pv/code-path-p b) (sub b 0 (fx- (len b) 4)) b)) (d (bytes-find-byte p 0 47))
+             (f (mp/flat-path p)) (dotted (if (and (fx>= d 0) (pv/code-path-p p)) (s/replace-all (sub f (fx+ d 1) (fx- (len f) 4)) "/" ".") stem))
+             (in (lambda ((m str)) -> bool (or (s/contains txt (cat "(import " m " ")) (s/contains txt (cat "(import " m ")"))))))
+        (without-helpers (cdr ps) txt mi (if (and (or (shipped-source-p p mi) (and (s/starts-with p "bench/verify/") (not (path-contains txt p)))) (or (in stem) (in dotted))) acc (cons p acc))))))
+
+  ;; `strings-in` for each of xs, joined.
+  (def- strings-in-all ((xs any) (names (map str any)) (acc (list str))) -> (list str)
+    (if (not (pairp xs)) acc (strings-in-all (cdr xs) names (append acc (strings-in (car xs) names)))))
+
+  ;; Strings of a plain list expression, following `append` and constant functions, or one label when it is anything else.
+  (def- strings-in ((x any) (names (map str any))) -> (list str)
+    (cond
+      ((null x) nil)
+      ((and (pairp x) (eq (car x) 'list) (all-strings-p (cdr x))) (cdr x))
+      ((and (pairp x) (symbolp (car x)) (null (cdr x)) (constant-body (str (car x)) names))
+       (strings-in (car (constant-body (str (car x)) names)) (del names (str (car x)))))
+      ((and (pairp x) (eq (car x) 'append) (not (has names "append"))) (strings-in-all (cdr x) names nil))
+      (t (list (unread-source)))))
+
+  ;; Record that an extraction reads srcs for file q. When both gates extract it, everything that either one reads counts, so
+  ;; one file that does not ship is still enough.
+  (def- join-source ((m (map str (list str))) (q str) (srcs (list str))) -> (map str (list str))
+    (let ((old (names-at m q))) (put m q (append old (missing-from srcs (str-set old (map)) nil)))))
+
+  ;; Files qs of a row that only watches its sources. A module of run_verify.aln must have every source watched, and a
+  ;; file that its script names and that does not ship counts too. Any other file comes from everything that the row watches
+  ;; or its script txt names, except for parts of that script.
+  (def- watch-source ((m (map str (list str))) (qs (list str)) (watched (list str)) (reg (map str str)) (mi (map str bool)) (named (list str)) (txt str)) -> (map str (list str))
+    (if (null qs)
+      m
+      (let* ((q (car qs)) (lost (if (has reg q) (missing-files (names-at m q) watched) nil)))
+        (watch-source
+          (cond
+            ((not (has reg q)) (put m q (s/sort-strings (map-keys (str-set (names-at m q) (str-set named (code-set (without-helpers watched txt mi nil) (map))))))))
+            ((or (null lost) (s/contains (car lost) "(")) (let ((bad (drop-shipped named mi nil))) (if (null bad) m (join-source m q bad))))
+            (t (put m q (cons (cat "(check-lean-extraction.aln does not watch " (car lost) ")") (names-at m q)))))
+          (cdr qs) watched reg mi named txt))))
+
+  ;; Alien files among ps, as a set.
+  (def- code-set ((ps (list str)) (m (map str bool))) -> (map str bool)
+    (cond ((null ps) m) ((or (pv/code-path-p (car ps)) (s/contains (car ps) "(")) (code-set (cdr ps) (put m (car ps) t))) (t (code-set (cdr ps) m))))
+
+  ;; Sources of the outputs qs of suite id, from its row of extraction_manifest.txt and the roots file that row names.
+  (def- join-suite ((m (map str (list str))) (root str) (id str) (qs (list str))) -> (map str (list str)) (!fs-ro !exec)
+    (let* ((row (keyed-row (s/split-lines (or (text-at root "" "bench/verify/extraction_manifest.txt") "")) 0 id))
+           (spec (if (fx= (length row) 4) (s/split-lines (or (text-at root "" (nth 2 row)) "")) nil)))
+      (join-roots m root qs spec (equal (or (nth 1 row) "") "imports"))))
+
+  ;; Fields of the first `a|b|...` line whose field k is x, or nil.
+  (def- keyed-row ((lines (list str)) (k i64) (x str)) -> (list str)
+    (if (null lines)
+      nil
+      (let ((f (s/split-char (car lines) 124))) (if (and (not (s/starts-with (car lines) "#")) (equal (or (nth k f) "") x)) f (keyed-row (cdr lines) k x)))))
+
+  ;; Join the source that the roots file gives for each of qs. In a suite of imports it lists library modules.
+  (def- join-roots ((m (map str (list str))) (root str) (qs (list str)) (spec (list str)) (imports bool)) -> (map str (list str)) !fs-ro
+    (if (null qs)
+      m
+      (let* ((row (keyed-row spec 1 (car qs))) (src (or (nth 2 row) "")))
+        (join-roots
+          (join-source m (car qs)
+            (cond
+              ((equal src "") (list (cat "(no roots file has a row for " (car qs) ")")))
+              (imports (module-sources root (s/split-char src 44) nil))
+              (t (list src))))
+          root (cdr qs) spec imports))))
+
+  ;; Library files of the modules ms. A name that both extensions offer is no plain source.
+  (def- module-sources ((root str) (ms (list str)) (acc (list str))) -> (list str) !fs-ro
+    (if (null ms)
+      (reverse acc)
+      (let* ((p (mp/locate root (cat "lib/" (s/replace-all (car ms) "." "/") ".aln"))) (q (pv/twin-path p)) (a (sh/file-p (sh/path-join root p))) (b (sh/file-p (sh/path-join root q))))
+        (module-sources root (cdr ms) (cons (cond ((and a b) (cat "(module " (car ms) " is both .aln and .als)")) (b q) (t p)) acc)))))
+
+  ;; Path -> marker line for the files whose part above that line check-lean-extraction.aln generates again.
+  (def- generated-parts ((rows (list any)) (m (map str str))) -> (map str str)
+    (if (null rows)
+      m
+      (let ((r (car rows)))
+        (generated-parts (cdr rows) (if (and (pairp r) (eq (car r) 'direct-prefix-entry)) (put m (str (form-at r 4)) (str (form-at r 3))) m)))))
+
+  ;; Remove shipped sources.
+  (def- drop-shipped ((srcs (list str)) (mi (map str bool)) (acc (list str))) -> (list str)
+    (cond ((null srcs) (reverse acc)) ((shipped-source-p (car srcs) mi) (drop-shipped (cdr srcs) mi acc)) (t (drop-shipped (cdr srcs) mi (cons (car srcs) acc)))))
+
+  ;; Every extraction source behind proof rel: its own block, then each extracted module that it reaches through its imports.
+  (def- extraction-sources ((root str) (rel str) (sc (vec any)) (raw str) (ctx (vec any))) -> (list str) !fs-ro
+    (append (if (pairp (at sc 4)) (sources-of root rel (declared-source (s/split-lines (pv/header-of raw))) ctx) nil)
+            (all-sources root (at (reach-modules root rel (at sc 6) ctx) 0) ctx nil)))
+
+  ;; Sources of each extracted module in qs.
+  (def- all-sources ((root str) (qs (list str)) (ctx (vec any)) (acc (list str))) -> (list str) !fs-ro
+    (if (null qs) acc (all-sources root (cdr qs) ctx (append (sources-of root (car qs) "" ctx) acc))))
+
+  ;; First of srcs that is no path but says why the source is not established, or nil.
+  (def- broken-source ((srcs (list str))) -> (? str)
+    (cond ((null srcs) nil) ((s/contains (car srcs) "(") (car srcs)) (t (broken-source (cdr srcs)))))
+
+  ;; Every extraction source behind proof rel that is not shipped code. One of them is enough to exclude the whole file.
+  (def- unshipped-sources ((root str) (rel str) (sc (vec any)) (raw str) (ctx (vec any))) -> (list str) !fs-ro
+    (drop-shipped (extraction-sources root rel sc raw ctx) (at ctx 17) nil))
+
+  ;; Why the notice below the tag of proof rel is the wrong one, or nil. A file that holds theorems over shipped code beside
+  ;; others must not say that nothing in it detects a regression. Files with an old tag name carry no notice.
+  (def- notice-error ((root str) (rel str) (sc (vec any)) (raw str) (ctx (vec any))) -> (? str) !fs-ro
+    (let* ((srcs (if (or (extracted-tier-p (canon-tier (raw-tag sc))) (s/starts-with (role-in (at ctx 7) rel) "extract:"))
+                   (extraction-sources root rel sc raw ctx)
+                   nil))
+           (some (fx< (length (drop-shipped srcs (at ctx 17) nil)) (length srcs))))
+      (cond
+        ((null (at sc 9)) nil)
+        ((and some (eq (at sc 9) 'plain)) (cat "some theorems here are over shipped code, so the line below the tag must be '" (mixed-notice) "'"))
+        ((and (not some) (eq (at sc 9) 'mixed)) (cat "no theorem here is over shipped code, so the line below the tag must be '" (design-notice) "'"))
+        (t nil))))
+
+  ;; First path in srcs that header does not name, or nil.
+  (def- undisclosed ((srcs (list str)) (header str)) -> (? str)
+    (cond
+      ((null srcs) nil)
+      ((let ((p (car (s/split-ws (car srcs))))) (or (s/contains header p) (s/contains header (mp/flat-path p)))) (undisclosed (cdr srcs) header))
+      (t (car srcs))))
+
+  ;; Class of a tagged file after the checks a header cannot vouch for: the old tag `extracted` over code that is not
+  ;; shipped, and a proof that is listed as holding hand-written models. "" for an untagged file.
+  (def- effective-tier ((root str) (rel str) (sc (vec any)) (raw str) (ctx (vec any))) -> str !fs-ro
+    (let ((tier (canon-tier (raw-tag sc))))
+      (cond
+        ((not (extracted-tier-p tier)) tier)
+        ((manifest-has-p (overclaimed-manifest) rel t) "design-model-only")
+        ((pairp (unshipped-sources root rel sc raw ctx)) "proof-of-unshipped")
+        (t tier))))
+
+  ;; ---- What a proof imports ----
+
+  ;; True iff p is a prelude or tactic library, whose names no proof can confuse with extracted ones.
+  (def- shared-library-p ((p str)) -> bool
+    (or (support-lib-p p) (not (null (member p (generated-support-manifest))))))
+
+  ;; Module files by base name, so that an import finds its file wherever it lives, as the Lean gate does.
+  (def- module-index ((files (list str)) (m (map str (list str)))) -> (map str (list str))
+    (if (null files)
+      m
+      (let ((b (sh/basename (car files)))) (module-index (cdr files) (put m b (cons (car files) (if (has m b) (get m b) nil)))))))
+
+  ;; Paths among ps that end in the module file f.
+  (def- module-files ((ps (list str)) (f str) (acc (list str))) -> (list str)
+    (cond
+      ((null ps) acc)
+      ((or (equal (car ps) f) (s/ends-with (car ps) (cat "/" f))) (module-files (cdr ps) f (cons (car ps) acc)))
+      (t (module-files (cdr ps) f acc))))
+
+  ;; The file of module mod for the importing file rel: the one beside it, else the only one, else nil.
+  (def- find-module ((idx (map str (list str))) (rel str) (mod str)) -> (? str)
+    (let* ((f (mod-file mod)) (b (sh/basename f)) (ps (if (has idx b) (module-files (get idx b) f nil) nil)) (q (cat (sh/dirname rel) "/" f)))
+      (cond ((member q ps) q) ((and (pairp ps) (null (cdr ps))) (car ps)) (t nil))))
+
+  ;; True iff mod comes with Lean itself.
+  (def- core-module-p ((mod str)) -> bool
+    (not (null (member (car (s/split-char mod 46)) (list "Init" "Std" "Lean")))))
+
+  ;; First import that is neither part of Lean nor exactly one file of the tree, or nil.
+  (def- unresolved-import ((idx (map str (list str))) (rel str) (imps (list str))) -> (? str)
+    (cond
+      ((null imps) nil)
+      ((or (core-module-p (car imps)) (find-module idx rel (car imps))) (unresolved-import idx rel (cdr imps)))
+      (t (car imps))))
+
+  ;; True iff file q is an extracted module by its registration, not by its name alone.
+  (def- extraction-p ((q str) (rv-ext-set (map str str))) -> bool
+    (and (extracted-mod-name-p (lean-stem q)) (or (has rv-ext-set q) (generated-static-p q t))))
+
+  ;; Texts that decide where the names of proof rel with imports imps come from: #(extracted-modules hand-written-modules).
+  ;; Both hold everything it can see through its imports, except the shared libraries.
+  (def- link-texts ((root str) (rel str) (imps (list str)) (ctx (vec any))) -> (vec any) !fs-ro
+    (let ((r (reach-modules root rel imps ctx))) (vec (read-all root (at r 0) nil) (at r 1))))
+
+  ;; Texts of the files ps.
+  (def- read-all ((root str) (ps (list str)) (acc (list str))) -> (list str) !fs-ro
+    (if (null ps) acc (read-all root (cdr ps) (cons (read-file (sh/path-join root (car ps))) acc))))
+
+  ;; #(paths-of-extracted-modules texts-of-hand-written-ones) that file rel with imports imps reaches.
+  (def- reach-modules ((root str) (rel str) (imps (list str)) (ctx (vec any))) -> (vec any) !fs-ro
+    (walk-modules root (resolved-imports (at ctx 9) rel imps nil) ctx (map) nil nil))
+
+  ;; Paths of the imports imps of file rel that exist, before acc.
+  (def- resolved-imports ((idx (map str (list str))) (rel str) (imps (list str)) (acc (list str))) -> (list str)
+    (if (null imps)
+      acc
+      (let ((q (find-module idx rel (car imps)))) (resolved-imports idx rel (cdr imps) (if (null q) acc (cons q acc))))))
+
+  ;; Follow the hand-written modules on the worklist wl. An extracted module ends the walk.
+  (def- walk-modules ((root str) (wl (list str)) (ctx (vec any)) (seen (map str bool)) (ext (list str)) (acc (list str))) -> (vec any) !fs-ro
+    (cond
+      ((null wl) (vec ext acc))
+      ((or (has seen (car wl)) (shared-library-p (car wl))) (walk-modules root (cdr wl) ctx seen ext acc))
+      ((extraction-p (car wl) (at ctx 4)) (walk-modules root (cdr wl) ctx (put seen (car wl) t) (cons (car wl) ext) acc))
+      (t
+       (let ((txt (read-file (sh/path-join root (car wl)))))
+         (walk-modules root (resolved-imports (at ctx 9) (car wl) (pv/import-names txt) (cdr wl)) ctx (put seen (car wl) t) ext (cons txt acc))))))
+
+  ;; Why the inline block of proof rel has no freshness check of its own, or nil. A check of an imported module does not
+  ;; count, and neither does a check that reads the declared source but never names this file.
+  (def- inline-check-error ((root str) (rel str) (sc (vec any)) (raw str) (ctx (vec any))) -> (? str) (!fs-ro !exec)
+    (let* ((ec (tag-vals (at sc 3) nil)) (src (declared-source (s/split-lines (pv/header-of raw)))) (own (checks-naming (at ctx 10) rel nil))
+           (one (block-error (s/split-lines raw) (car (at sc 4)) (sc-end sc) 1 0 0))
+           (ex (if (pairp ec) (verify-explicit-extract-checks root (at ctx 0) ec rel (at ctx 1) (at ctx 4)) (cons 'ok nil))))
+      (cond
+        ((not (null one)) one)
+        ((not (eq (car ex) 'ok)) (cdr ex))
+        ((pairp (names-at (at ctx 14) rel)) (if (has-path-tok (at ctx 2) rel) nil (no-inline-check)))
+        ((null own) (no-inline-check))
+        ((and (not (equal src "")) (null (checks-naming own src nil))) (cat "no wired extraction check of this file reads the declared source: " src))
+        (t nil))))
+
+  ;; Line of the first block end, or 0.
+  (def- sc-end ((sc (vec any))) -> i64 (if (pairp (at sc 5)) (car (at sc 5)) 0))
+
+  ;; Why the markers of a file do not delimit exactly the text that its extraction check compares, or nil. A check looks for
+  ;; the marker text itself, so a second marker line counts even inside a comment or a string. b and e are the lines
+  ;; of the first block, ln is the line number, and nb and ne count the marker lines so far.
+  (def- block-error ((lines (list str)) (b i64) (e i64) (ln i64) (nb i64) (ne i64)) -> (? str)
+    (if (null lines)
+      (if (and (fx= nb 1) (fx= ne 1)) nil "a proof has exactly one inline extracted block, and its BEGIN and END marker lines occur nowhere else")
+      (let* ((x (car lines)) (i (s/last-index-of x "BEGIN EXTRACTED")) (bg (and (fx>= i 0) (label-text-p x (fx+ i 15)))) (en (and (fx>= ln b) (s/contains x "END EXTRACTED"))))
+        (cond
+          ((and bg (not (fx= ln b))) (cat "a second -- BEGIN EXTRACTED marker on line " (str ln) "; a proof has exactly one inline extracted block"))
+          ((and en (not (fx= ln e))) (cat "a second -- END EXTRACTED marker on line " (str ln) "; a proof has exactly one inline extracted block"))
+          (t (block-error (cdr lines) b e (fx+ ln 1) (if bg (fx+ nb 1) nb) (if en (fx+ ne 1) ne)))))))
+
+  ;; True iff x holds nothing but a label from byte i on.
+  (def- label-text-p ((x str) (i i64)) -> bool
+    (or (fx>= i (len x)) (let ((c (byte x i))) (and (or (id-byte-p c) (fx= c 32) (fx= c 45) (fx= c 9) (fx= c 13)) (label-text-p x (fx+ i 1))))))
+
+  ;; Message for an inline block that nothing extracts again.
+  (def- no-inline-check () -> str "extracted tier inline block has no exact-path live extraction check wiring")
+
+  ;; Pairs `(path . body)` of scripts whose body names path p. check-lean-extraction.aln names every proof, so it is no check
+  ;; of any one of them.
+  (def- checks-naming ((scripts (list any)) (p str) (acc (list any))) -> (list any)
+    (cond
+      ((null scripts) (reverse acc))
+      ((and (not (equal (pv/as-aln (car (car scripts))) "bench/verify/check-lean-extraction.aln")) (path-contains (cdr (car scripts)) p))
+       (checks-naming (cdr scripts) p (cons (car scripts) acc)))
+      (t (checks-naming (cdr scripts) p acc))))
+
   ;; Validate explicit `-- @alien-extraction-check:` paths (must be wired `.aln` script referencing exact target-rel;
   ;; for `run_verify.aln`, strictly checks S-expr parsed `rv-ext-set` of `'extracted`/`'alien-s-extracted`/`'prelude` entries).
-  (def- verify-explicit-extract-checks ((root str) (root-rp (? str)) (checks (list str)) (target-rel str) (wset (map str bool)) (rv-ext-set (map str bool))) (!fs-ro !exec)
+  (def- verify-explicit-extract-checks ((root str) (root-rp (? str)) (checks (list str)) (target-rel str) (wset (map str bool)) (rv-ext-set (map str str))) (!fs-ro !exec)
     (if (null checks)
       (cons 'ok nil)
       (let* ((p (car checks))
-             (base (sh/basename p))
+             (base (pv/as-aln (sh/basename p)))
              (sp (safe-repo-path-rp root root-rp p)))
         (cond
           ((not (eq (car sp) 'ok)) (cons 'err (cat "-- @alien-extraction-check: " (cdr sp))))
-          ((not (s/ends-with p ".aln"))
+          ((not (pv/code-path-p p))
            (cons 'err (cat "-- @alien-extraction-check: must be an .aln extraction script: " p)))
           ((not (or (equal p "bench/verify/run_verify.aln")
                     (equal base "os_spec_extract.aln")
@@ -893,7 +1429,7 @@
                (cons 'err (cat "-- @alien-extraction-check: " p " does not reference exact path '" target-rel "'")))))))))
 
   ;; Verify every imported `*Extracted*` module exists in subsystem scope and has exact-path live wiring.
-  (def- verify-extracted-imports ((root str) (root-rp (? str)) (rel str) (mods (list str)) (ec-vals (list str)) (wset (map str bool)) (ext-set (map str bool)) (rv-ext-set (map str bool)) (old-ok bool)) (!fs-ro !exec)
+  (def- verify-extracted-imports ((root str) (root-rp (? str)) (rel str) (mods (list str)) (ec-vals (list str)) (wset (map str bool)) (ext-set (map str bool)) (rv-ext-set (map str str)) (old-ok bool)) (!fs-ro !exec)
     (if (null mods)
       (cons 'ok nil)
       (let* ((m (car mods))
@@ -902,6 +1438,8 @@
         (cond
           ((null found)
            (cons 'err (cat "extracted tier imports module outside subsystem or missing: " m)))
+          ((not (extraction-p found rv-ext-set))
+           (cons 'err (cat "extracted module '" found "' has no exact-path live extraction check wiring")))
           ((pairp ec-vals)
            (let ((r (verify-explicit-extract-checks root root-rp ec-vals found wset rv-ext-set)))
              (if (eq (car r) 'ok) (verify-extracted-imports root root-rp rel (cdr mods) ec-vals wset ext-set rv-ext-set old-ok) r)))
@@ -981,8 +1519,8 @@
            (cons 'err (cat "-- @alien-diff-harness: must be a dedicated harness, not " p)))
           ((equal p rel)
            (cons 'err (cat "-- @alien-diff-harness: proof file cannot be its own diff-harness: " p)))
-          ((not (or (s/ends-with p ".aln") is-lean))
-           (cons 'err (cat "-- @alien-diff-harness: must be a .aln or .lean file: " p)))
+          ((not (or (pv/code-path-p p) is-lean))
+           (cons 'err (cat "-- @alien-diff-harness: must be a .aln, .als or .lean file: " p)))
           ((not (eq (car sp) 'ok)) (cons 'err (cat "-- @alien-diff-harness: " (cdr sp))))
           ((not (sh/file-p (sh/path-join root "Makefile")))
            (cons 'err (cat "-- @alien-diff-harness: Makefile is required to verify wiring: " p)))
@@ -1017,6 +1555,9 @@
                      (cons 'err (cat "-- @alien-diff-harness: " p " is a no-op: nothing reachable from xa-cli-main reads or runs and compares '" rel "'")))
                     (t (verify-diff-harness-tags root root-rp rel (cdr dhs) mk-lines))))))))))))
 
+  ;; Path p, or its other extension when the tree only has that.
+  (def- held-path ((root str) (p str)) -> str !fs-ro (if (moved-p root p) (pv/twin-path p) p))
+
   ;; Check whether an untagged legacy file has a live sibling `.pins` or wired differential/manifest harness.
   (def- legacy-pinned-p ((root str) (root-rp (? str)) (rel str) (wset (map str bool))) -> bool (!fs-ro !exec)
     (let* ((dir (sh/dirname rel))
@@ -1024,10 +1565,10 @@
            (stem (if (s/ends-with base ".lean") (sub base 0 (fx- (len base) 5)) base))
            (stem-pins (if (s/ends-with rel ".lean") (cat (sub rel 0 (fx- (len rel) 5)) ".pins") ""))
            (dpc (cat dir "/diff_planner_check.lean"))
-           (vlm-c (cat dir "/check_vlm_conformance.aln"))
-           (mlm-c (cat dir "/check_manifest.aln"))
+           (vlm-c (held-path root (cat dir "/check_vlm_conformance.aln")))
+           (mlm-c (held-path root (cat dir "/check_manifest.aln")))
            (mlm-t (cat dir "/theorems.txt"))
-           (fj-c (cat dir "/run_flash_journal_model_check.aln")))
+           (fj-c (held-path root (cat dir "/run_flash_journal_model_check.aln"))))
       (or (and (fx> (len stem-pins) 0) (eq (car (safe-repo-path-rp root root-rp stem-pins)) 'ok))
           (equal base "diff_planner_check.lean")
           (and (eq (car (safe-repo-path-rp root root-rp dpc)) 'ok)
@@ -1048,6 +1589,22 @@
   (def- tag-vals ((pairs (list (pair i64 str))) (acc (list str))) -> (list str)
     (if (null pairs) (reverse acc) (tag-vals (cdr pairs) (cons (cdr (car pairs)) acc))))
 
+  ;; Why an extracted tier is refused to a proof that states nothing about what it extracts.
+  (def- no-link-msg () -> str
+    "no public theorem statement uses an extracted definition; an unused import is not a link, and neither is a name that a hand-written module declares first")
+
+  ;; Freshness wiring of everything extracted that proof rel uses. Each imported module and the inline block need their own;
+  ;; one never vouches for the other. Every other import must be one file of the tree, or a name could hide in it.
+  (def- extraction-wiring ((root str) (rel str) (sc (vec any)) (raw str) (ctx (vec any))) (!fs-ro !exec)
+    (let* ((block (pairp (at sc 4))) (coupled (or (extracted-tier-p (canon-tier (raw-tag sc))) (s/starts-with (role-in (at ctx 7) rel) "extract:")))
+           (r (verify-extracted-imports root (at ctx 0) rel (filter-extracted-imports (at sc 6) nil) (if block nil (tag-vals (at sc 3) nil)) (at ctx 1) (at ctx 2) (at ctx 4) (at ctx 19)))
+           (b (if block (inline-check-error root rel sc raw ctx) nil)) (u (if coupled (unresolved-import (at ctx 9) rel (at sc 6)) nil)))
+      (cond
+        ((not (eq (car r) 'ok)) r)
+        ((not (null b)) (cons 'err b))
+        ((not (null u)) (cons 'err (cat "import resolves to no single file of the tree: " u)))
+        (t (cons 'ok nil)))))
+
   ;; Verify tier-specific invariants using pre-scanned metadata `sc` and cached repo context `ctx`.
   (def- verify-tier-invariants ((root str) (rel str) (tier str) (sc (vec any)) (ctx (vec any))) (!fs-ro !exec)
     (let ((root-rp (at ctx 0))
@@ -1063,25 +1620,25 @@
           (gen-ban (at sc 7))
           (inline-ok (at sc 8)))
       (cond
-        ((equal tier "extracted")
-         (let ((ext-imps (filter-extracted-imports imps nil)))
+        ((extracted-tier-p tier)
+         (let* ((ext-imps (filter-extracted-imports imps nil)) (raw (read-file (sh/path-join root rel))) (srcs (extraction-sources root rel sc raw ctx)) (bad (drop-shipped srcs (at ctx 17) nil)) (tx (link-texts root rel imps ctx)) (note (notice-error root rel sc raw ctx)))
            (cond
              ((and (or (pairp begins) (pairp ends)) (not inline-ok))
               (cons 'err "extracted tier has unbalanced or empty/comment-only -- BEGIN/END EXTRACTED block"))
              ((and (null ext-imps) (not inline-ok))
               (cons 'err "extracted tier requires a top-section *Extracted*.lean import or balanced non-empty -- BEGIN/END EXTRACTED code block"))
-             ((pairp ext-imps)
-              (let ((r (verify-extracted-imports root root-rp rel ext-imps ec-vals wset ext-set rv-ext-set (at ctx 7))))
-                (if (eq (car r) 'ok) (cons 'ok "extracted") r)))
+             ((and (pairp bad) (equal (raw-tag sc) "proof-of-extracted"))
+              (cons 'err (cat "proof-of-extracted needs a shipped extraction source, and " (car bad) " is not one; use proof-of-unshipped")))
+             ((broken-source srcs) (cons 'err (cat "the extraction source is not established: " (or (broken-source srcs) ""))))
+             ((and (equal tier "proof-of-unshipped") (undisclosed bad (pv/header-of raw)))
+              (cons 'err (cat "proof-of-unshipped must name its extraction source in the opening comment lines: " (or (undisclosed bad (pv/header-of raw)) ""))))
+             ((not (null note)) (cons 'err note))
              (t
-              (let ((r
-                      (cond
-                        ((pairp ec-vals)
-                         (verify-explicit-extract-checks root root-rp ec-vals rel wset rv-ext-set))
-                        ((has-path-tok ext-set rel) (cons 'ok nil))
-                        (t
-                         (cons 'err "extracted tier inline block has no exact-path live extraction check wiring")))))
-                (if (eq (car r) 'ok) (cons 'ok "extracted (inline)") r))))))
+              (let ((r (extraction-wiring root rel sc raw ctx)))
+                (cond
+                  ((not (eq (car r) 'ok)) r)
+                  ((pv/mentions-extracted-p raw (at tx 0) (at tx 1) (if inline-ok begins nil) (if inline-ok ends nil)) (cons 'ok tier))
+                  (t (cons 'err (no-link-msg)))))))))
         ((equal tier "pinned-model")
          (let* ((stem-pins (if (s/ends-with rel ".lean") (cat (sub rel 0 (fx- (len rel) 5)) ".pins") ""))
                 (sib-pins (if (and (null pin-vals) (fx> (len stem-pins) 0)
@@ -1097,16 +1654,21 @@
              ((and (null all-pins) (null dh-vals))
               (cons 'err "pinned-model tier requires a verified .pins manifest (-- @alien-pins: or sibling <stem>.pins) or wired -- @alien-diff-harness:"))
              (t (cons 'ok "pinned-model")))))
-        ((equal tier "design-spec")
+        ((equal tier "design-model-only")
          (cond
-           ((pairp begins)
-            (cons 'err "design-spec tier must not contain '-- BEGIN EXTRACTED' generated blocks"))
+           ((and (pairp begins) (not (s/starts-with (role-in (at ctx 7) rel) "extract:")))
+            (cons 'err "design-model-only tier must not contain '-- BEGIN EXTRACTED' generated blocks outside an extract:* role"))
            (gen-ban
-            (cons 'err "design-spec tier must not carry a mechanical extraction generator header"))
+            (cons 'err "design-model-only tier must not carry a mechanical extraction generator header"))
            ((not (pv/registered-design-spec-p root rel (read-file (sh/path-join root rel))))
-            (cons 'err "design-spec requires the unchanged registered legacy obligation"))
-           (t (cons 'ok "design-spec"))))
-        (t (cons 'err (cat "invalid provenance tier: " tier))))))
+            (cons 'err "design-model-only or design-spec requires the unchanged registered legacy obligation"))
+           ((and (s/starts-with (role-in (at ctx 7) rel) "extract:") (broken-source (extraction-sources root rel sc (read-file (sh/path-join root rel)) ctx)))
+            (cons 'err (cat "the extraction source is not established: " (or (broken-source (extraction-sources root rel sc (read-file (sh/path-join root rel)) ctx)) ""))))
+           (t (let ((r (extraction-wiring root rel sc (read-file (sh/path-join root rel)) ctx))
+                    (p-ok (verify-all-pins-tags root root-rp rel pin-vals)) (d-ok (verify-diff-harness-tags root root-rp rel dh-vals (at ctx 5))))
+                (cond ((not (eq (car r) 'ok)) r) ((not (eq (car p-ok) 'ok)) p-ok) ((not (eq (car d-ok) 'ok)) d-ok)
+                      (t (let ((note (notice-error root rel sc (read-file (sh/path-join root rel)) ctx))) (if (null note) (cons 'ok tier) (cons 'err note)))))))))
+        (t (cons 'err (cat tier " is only for generated files"))))))
 
   ;; Validate one Lean file's provenance header and tier invariants using cached repo context `ctx`.
   (def- check-provenance-with-ctx ((root str) (file-arg str) (ctx (vec any))) (!fs-ro !exec)
@@ -1120,15 +1682,15 @@
                (tag-r (validate-all-headers sc rel)))
           (cond
             ((eq (car tag-r) 'err) tag-r)
-            ((negative-fixture-p rel (at ctx 7)) (cons 'ok "exempt:negative-fixture"))
+            ((negative-fixture-p rel (at ctx 19)) (cons 'ok "exempt:negative-fixture"))
             ((support-lib-p rel) (cons 'ok "exempt:support-lib"))
-            ((generated-lean-p rel (at sc 7) (at sc 4) (at ctx 4) (at ctx 7)) (cons 'ok "exempt:generated"))
+            ((generated-lean-p rel (at sc 7) (at sc 4) (at ctx 4) (at ctx 19)) (generated-class rel norm tag-r))
             ((eq (car tag-r) 'none)
-             (cons 'err (cat rel ": missing '-- @alien-proof: extracted | pinned-model | design-spec' header in lines 1..30")))
+             (cons 'err (cat rel ": missing '-- @alien-proof: proof-of-extracted | proof-of-unshipped | pinned-model | design-model-only' header in lines 1..30")))
             (t
              (let ((inv (verify-tier-invariants root rel (cdr tag-r) sc ctx)))
                (if (eq (car inv) 'ok)
-                 (cons 'ok (cdr tag-r))
+                 (cons 'ok (effective-tier root rel sc norm ctx))
                  (cons 'err (cat rel ": " (cdr inv)))))))))))
 
   ;; Validate one Lean file's `-- @alien-proof:` header and tier invariants; returns ('ok . status) or ('err . msg).
@@ -1183,7 +1745,7 @@
           (ext-imps (filter-extracted-imports (at sc 6) nil))
           (inline-ok (at sc 8)))
       (cond
-        ((and (pairp ext-imps) (eq (car (verify-extracted-imports root root-rp rel ext-imps nil wset ext-set rv-ext-set (at ctx 7))) 'ok))
+        ((and (pairp ext-imps) (eq (car (verify-extracted-imports root root-rp rel ext-imps nil wset ext-set rv-ext-set (at ctx 19))) 'ok))
          "legacy-extracted")
         ((and inline-ok (has-path-tok ext-set rel)) "legacy-extracted")
         ((legacy-pinned-p root root-rp rel wset) "legacy-pinned-model")
@@ -1197,6 +1759,17 @@
   (def- bump-count ((m (map str i64)) (k str)) -> (map str i64)
     (put m k (fx+ (map-count m k) 1)))
 
+  ;; Lockfile role of p in reg, or "".
+  (def- role-in ((reg (map str any)) (p str)) -> str (if (has reg p) (pv/entry-role (get reg p)) ""))
+
+  ;; Count one tagged proof and its public theorems. A file counts as bound to shipped code only under an `extract:*` role;
+  ;; `support:*` and `debt:*` files with that tag are kept apart as `support-proof`.
+  (def- count-class ((cnts (map str i64)) (rel str) (raw str) (tier str) (ctx (vec any))) -> (map str i64)
+    (let* ((role (role-in (at ctx 7) rel))
+           (k (if (and (equal tier "proof-of-extracted") (or (s/starts-with role "support:") (s/starts-with role "debt:"))) "support-proof" tier))
+           (n (cat "theorems:" k)))
+      (put (bump-count cnts k) n (fx+ (map-count cnts n) (pv/public-theorem-count raw)))))
+
   ;; Audit all Lean files with cached O(W+P) repo context `ctx`, accumulating counts and invalid-tag errors.
   (def- audit-files-loop ((root str) (files (list str)) (ctx (vec any)) (cnts (map str i64)) (errs (list str))) (!fs-ro !exec)
     (if (null files)
@@ -1209,12 +1782,15 @@
         (cond
           ((eq (car tag-r) 'err)
            (audit-files-loop root (cdr files) ctx (bump-count cnts "invalid-tag") (cons (cdr tag-r) errs)))
-          ((negative-fixture-p rel (at ctx 7))
+          ((negative-fixture-p rel (at ctx 19))
            (audit-files-loop root (cdr files) ctx (bump-count cnts "negative-fixture") errs))
           ((support-lib-p rel)
            (audit-files-loop root (cdr files) ctx (bump-count cnts "support-lib") errs))
-          ((generated-lean-p rel (at sc 7) (at sc 4) (at ctx 4) (at ctx 7))
-           (audit-files-loop root (cdr files) ctx (bump-count cnts "generated") errs))
+          ((generated-lean-p rel (at sc 7) (at sc 4) (at ctx 4) (at ctx 19))
+           (let ((g (generated-class rel norm tag-r)))
+             (if (eq (car g) 'ok)
+               (audit-files-loop root (cdr files) ctx (bump-count (bump-count cnts "generated") (cdr g)) errs)
+               (audit-files-loop root (cdr files) ctx (bump-count cnts "invalid-tag") (cons (cdr g) errs)))))
           ((eq (car tag-r) 'none)
            (let* ((lk (classify-legacy-kind root rel sc ctx))
                   (c1 (bump-count (bump-count cnts "untagged-legacy") lk)))
@@ -1222,7 +1798,7 @@
           (t
            (let ((inv (verify-tier-invariants root rel (cdr tag-r) sc ctx)))
              (if (eq (car inv) 'ok)
-               (audit-files-loop root (cdr files) ctx (bump-count cnts (cdr tag-r)) errs)
+               (audit-files-loop root (cdr files) ctx (count-class cnts rel norm (effective-tier root rel sc norm ctx) ctx) errs)
                (audit-files-loop root (cdr files) ctx (bump-count cnts "invalid-tag")
                  (cons (cat rel ": " (cdr inv)) errs)))))))))
 
@@ -1230,20 +1806,32 @@
   (def- print-errs-loop ((errs (list str))) -> i64 !io
     (if (null errs) 0 (progn (print-err (cat "  [ERR] " (car errs))) (print-errs-loop (cdr errs)))))
 
+  ;; Complaints about the lines ls of `mirror-manifest` whose module is not among those in have.
+  (def- dead-mirrors ((ls (list str)) (have (map str bool)) (acc (list str))) -> (list str)
+    (cond
+      ((null ls) (reverse acc))
+      ((has have (module-id (car ls))) (dead-mirrors (cdr ls) have acc))
+      (t (dead-mirrors (cdr ls) have (cons (cat "mirror-manifest in rv_provenance.aln lists " (car ls) ", which does not exist. Change the line if the file moved, or remove it") acc)))))
+
   ;; CLI entry for `--provenance-audit`: scans bench/verify/ and lib/, emits human + JSON summary.
   (def run-provenance-audit ((root str)) -> i64 (!io !fs-ro !exec)
-    (let* ((ctx (load-repo-ctx root))
+    (let* ((ctx (load-repo-ctx root)) (code (split-nul (at (sh/exec-cmd (list "git" "-C" root "ls-files" "-z" "--" "lib" "ext" "src" "tools") "") 1)))
            (files (collect-all-lean-files root (at ctx 0)))
            (res (audit-files-loop root files ctx (map) nil))
            (cnts (car res))
-           (errs (cdr res))
+           (le (tree-list-error root)) (errs (append (cdr res) (append (if (sh/file-p (sh/path-join root "docs/designs/compiler/lean-provenance-audit.md")) (dead-mirrors (tree-mirrors root) (module-ids code (map)) nil) nil) (append (if (null le) nil (list (str le))) (unlinked-errors root (map-keys (at ctx 11)) (at ctx 11) nil)))))
            (tot (length files))
            (gen (map-count cnts "generated"))
            (sup (map-count cnts "support-lib"))
            (neg (map-count cnts "negative-fixture"))
-           (t-ext (map-count cnts "extracted"))
+           (t-ext (map-count cnts "proof-of-extracted"))
+           (t-uns (map-count cnts "proof-of-unshipped"))
+           (t-sup (map-count cnts "support-proof"))
+           (thm (lambda ((k str)) -> str (str (map-count cnts (cat "theorems:" k)))))
+           (g-typ (map-count cnts "extracted-typed"))
+           (g-box (map-count cnts "extracted-boxed"))
            (t-pin (map-count cnts "pinned-model"))
-           (t-dsn (map-count cnts "design-spec"))
+           (t-dsn (map-count cnts "design-model-only"))
            (ul (map-count cnts "untagged-legacy"))
            (ul-ext (map-count cnts "legacy-extracted"))
            (ul-pin (map-count cnts "legacy-pinned-model"))
@@ -1253,22 +1841,28 @@
       (progn
         (print "=== Alien Lean 4 Proof Provenance Audit ===")
         (print (cat "  total .lean files:       " (str tot)))
-        (print (cat "  generated / preludes:    " (str gen)))
+        (print (cat "  generated / preludes:    " (str gen) " (extracted-typed=" (str g-typ) ", extracted-boxed=" (str g-box) ")"))
         (print (cat "  support libs / tactics:  " (str sup)))
         (print (cat "  negative test fixtures:  " (str neg)))
         (print (cat "  proof files audited:     " (str proofs)))
-        (print (cat "  tagged extracted:        " (str t-ext)))
-        (print (cat "  tagged pinned-model:     " (str t-pin)))
-        (print (cat "  tagged design-spec:      " (str t-dsn)))
+        (print (cat "  proof-of-extracted:      " (str t-ext) " (" (thm "proof-of-extracted") " public theorems, bound to shipped code)"))
+        (print (cat "  proof-of-unshipped:      " (str t-uns) " (" (thm "proof-of-unshipped") " public theorems)"))
+        (print (cat "  support proofs:          " (str t-sup) " (" (thm "support-proof") " public theorems)"))
+        (print (cat "  pinned-model:            " (str t-pin) " (" (thm "pinned-model") " public theorems)"))
+        (print (cat "  design-model-only:       " (str t-dsn) " (" (thm "design-model-only") " public theorems)"))
         (print (cat "  untagged-legacy:         " (str ul)
                     " (extracted=" (str ul-ext) ", pinned-model=" (str ul-pin) ", unpinned=" (str ul-unp) ")"))
         (print (cat "  invalid / broken tags:   " (str inv)))
         (print (cat "PROVENANCE_AUDIT_JSON={\"total\":" (str tot)
                     ",\"generated\":" (str gen)
+                    ",\"extracted_typed\":" (str g-typ)
+                    ",\"extracted_boxed\":" (str g-box)
                     ",\"support_libs\":" (str sup)
                     ",\"negative_fixtures\":" (str neg)
                     ",\"proof_files\":" (str proofs)
                     ",\"extracted\":" (str t-ext)
+                    ",\"extracted_unshipped\":" (str t-uns)
+                    ",\"support_proofs\":" (str t-sup)
                     ",\"pinned_model\":" (str t-pin)
                     ",\"design_spec\":" (str t-dsn)
                     ",\"untagged_legacy\":" (str ul)
@@ -1276,7 +1870,7 @@
                     ",\"legacy_pinned_model\":" (str ul-pin)
                     ",\"legacy_unpinned\":" (str ul-unp)
                     ",\"invalid_tags\":" (str inv) "}"))
-        (if (fx> inv 0) (progn (print-errs-loop errs) 1) 0))))
+        (if (pairp errs) (progn (print-errs-loop errs) 1) 0))))
 
   ;; The range gate also covers drivers, benchmarks and new roots outside the legacy audit (case-insensitive).
   (def- tracked-lean-path-p ((rel str)) -> bool
@@ -1392,15 +1986,26 @@
           "lib/db_mobile/admit.aln"
           "bench/verify/db_mobile/check-db-mobile-vectors.aln"))
 
-  ;; Source and harness paths named by one `.pins` manifest.
+  ;; Source and harness paths named by one `.pins` manifest, each under both extensions, so that a renamed source still
+  ;; reaches its proof.
   (def- pins-text-deps ((raw str)) -> (list str)
     (let* ((pr (try-parse-lisp raw))
            (hd (if (and (eq (at pr 0) 'ok) (pairp (at pr 1)) (pairp (car (at pr 1)))) (car (car (at pr 1))) nil)))
-      (cond
-        ((eq hd 'db-mobile-pin) (db-mobile-pin-deps))
-        ((or (eq hd 'lean-pins) (eq hd 'ml-mobile-pin) (eq hd 'pure-aln-gpu-sm90a-pin))
-         (extract-sexp-pins-deps (cdr (car (at pr 1))) nil))
-        (t (extract-kv-pins-deps (s/split-lines (norm-lf raw)) nil)))))
+      (with-twins
+        (cond
+          ((eq hd 'db-mobile-pin) (db-mobile-pin-deps))
+          ((or (eq hd 'lean-pins) (eq hd 'ml-mobile-pin) (eq hd 'pure-aln-gpu-sm90a-pin)) (extract-sexp-pins-deps (cdr (car (at pr 1))) nil))
+          (t (extract-kv-pins-deps (s/split-lines (norm-lf raw)) nil)))
+        nil)))
+
+  ;; Paths ps, each Alien source also under its other extension.
+  (def- with-twins ((ps (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null ps) (reverse acc))
+      (t
+       ;; A source that is gone still names its path first.
+       (let ((x (or (car (s/split-ws (car ps))) "")))
+         (with-twins (cdr ps) (if (pv/code-path-p x) (cons (pv/twin-path x) (cons x acc)) (cons (car ps) acc)))))))
 
   ;; Extract all transitive source/harness paths referenced inside `.pins` manifests, caching parses in pcache.
   (def- collect-pins-source-deps ((snap str) (root-rp (? str)) (pins-rels (list str)) (pcache (map str (list str))) (acc (list str))) (!fs-ro !exec)
@@ -1416,15 +2021,28 @@
                 (collect-pins-source-deps snap root-rp (cdr pins-rels) (put pcache pr-rel sub-deps)
                   (append sub-deps acc)))))))))
 
-  ;; Resolve imported `*Extracted*` module paths for reverse dependency indexing (falls back to all scoped candidates if deleted!).
-  (def- collect-ext-import-deps ((snap str) (root-rp (? str)) (rel str) (mods (list str)) (acc (list str))) -> (list str) (!fs-ro !exec)
-    (if (null mods)
-      acc
-      (let* ((mrel (cat (s/replace-all (car mods) "." "/") ".lean"))
-             (dirs (scoped-search-dirs rel))
-             (found (resolve-mod-rel snap root-rp dirs mrel)))
-        (collect-ext-import-deps snap root-rp rel (cdr mods)
-          (if (null found) (append (scoped-paths dirs mrel) acc) (cons found acc))))))
+  ;; Scan of every file in leans, as (path . scan).
+  (def- scan-all ((snap str) (leans (list str)) (acc (list any))) -> (list any) !fs-ro
+    (if (null leans) (reverse acc) (scan-all snap (cdr leans) (cons (cons (car leans) (scan-lean-file (norm-lf (read-file (sh/path-join snap (car leans)))))) acc))))
+
+  ;; Module file name -> module file names that it imports. Names stand for files that are gone, too.
+  (def- import-graph ((scans (list any)) (m (map str (list str)))) -> (map str (list str))
+    (if (null scans)
+      m
+      (let ((b (sh/basename (car (car scans)))))
+        (import-graph (cdr scans) (put m b (mod-bases (at (cdr (car scans)) 6) (if (has m b) (get m b) nil)))))))
+
+  ;; File names of the modules imps, before acc.
+  (def- mod-bases ((imps (list str)) (acc (list str))) -> (list str)
+    (if (null imps) acc (mod-bases (cdr imps) (cons (sh/basename (mod-file (car imps))) acc))))
+
+  ;; Every module file name reachable from the worklist wl. A change to any of them can change what a proof is about: a
+  ;; hand-written module can start to declare a name that the proof took from an extracted one.
+  (def- import-closure ((wl (list str)) (g (map str (list str))) (seen (map str bool)) (acc (list str))) -> (list str)
+    (cond
+      ((null wl) acc)
+      ((has seen (car wl)) (import-closure (cdr wl) g seen acc))
+      (t (import-closure (append (if (has g (car wl)) (get g (car wl)) nil) (cdr wl)) g (put seen (car wl) t) (cons (car wl) acc)))))
 
   ;; Add proof-rel to reverse dependency map rev[ev-path] -> (list proof-rel) in O(1) per edge via seen-edges map.
   (def- add-rev-deps ((rev (map str (list str))) (seen (map str bool)) (ev-paths (list str)) (proof-rel str))
@@ -1437,20 +2055,21 @@
           (let ((cur (if (has rev k) (get rev k) nil)))
             (add-rev-deps (put rev k (cons proof-rel cur)) (put seen ek t) (cdr ev-paths) proof-rel))))))
 
-  ;; Build complete O(P + F) reverse index + tagged-proof list using cached `.pins` parses: #(rev tagged-proofs).
-  (def- build-reverse-dep-index ((snap str) (root-rp (? str)) (leans (list str)) (rev (map str (list str))) (seen (map str bool)) (pcache (map str (list str))) (tagged (list str))) (!fs-ro !exec)
+  ;; Build complete reverse index + tagged-proof list using cached `.pins` parses: #(rev tagged-proofs). g is the import
+  ;; graph. Imported modules are indexed by file name, everything else by path, extraction sources included
+  ;; when code says that an Alien file changed.
+  (def- build-reverse-dep-index ((snap str) (root-rp (? str)) (leans (list any)) (g (map str (list str))) (rev (map str (list str))) (seen (map str bool)) (pcache (map str (list str))) (tagged (list str)) (ctx (vec any)) (code bool)) (!fs-ro !exec)
     (if (null leans)
       (vec rev (reverse tagged))
-      (let* ((rel (car leans))
-             (abs (sh/path-join snap rel))
-             (sc (scan-lean-file (norm-lf (read-file abs))))
+      (let* ((rel (car (car leans)))
+             (sc (cdr (car leans)))
              (tags (at sc 0)))
         (if (null tags)
-          (build-reverse-dep-index snap root-rp (cdr leans) rev seen pcache tagged)
+          (build-reverse-dep-index snap root-rp (cdr leans) g rev seen pcache tagged ctx code)
           (let* ((pin-vals (tag-vals (at sc 1) nil))
                  (dh-vals (tag-vals (at sc 2) nil))
                  (ec-vals (tag-vals (at sc 3) nil))
-                 (tier (cdr (car tags)))
+                 (tier (canon-tier (cdr (car tags))))
                  (stem-pins (if (and (equal tier "pinned-model") (null pin-vals) (s/ends-with rel ".lean"))
                               (list (cat (sub rel 0 (fx- (len rel) 5)) ".pins"))
                               nil))
@@ -1458,12 +2077,12 @@
                  (ps-res (collect-pins-source-deps snap root-rp all-pins pcache nil))
                  (pin-srcs (at ps-res 0))
                  (pc2 (at ps-res 1))
-                 (ext-deps (if (equal tier "extracted")
-                             (collect-ext-import-deps snap root-rp rel (filter-extracted-imports (at sc 6) nil) nil)
+                 (ext-deps (if (or (extracted-tier-p tier) (equal tier "design-model-only"))
+                             (append (if code (with-twins (extraction-sources snap rel sc (read-file (sh/path-join snap rel)) ctx) nil) nil) (import-closure (mod-bases (at sc 6) nil) g (map) nil))
                              nil))
                  (deps (append all-pins (append pin-srcs (append dh-vals (append ec-vals ext-deps)))))
                  (r2 (add-rev-deps rev seen deps rel)))
-            (build-reverse-dep-index snap root-rp (cdr leans) (at r2 0) (at r2 1) pc2 (cons rel tagged)))))))
+            (build-reverse-dep-index snap root-rp (cdr leans) g (at r2 0) (at r2 1) pc2 (cons rel tagged) ctx code))))))
 
   ;; True iff any path in chg-all is a global wiring file OR any added/modified/deleted extraction script.
   (def- any-global-wiring-changed-p ((chg-all (list str)) (gw-set (map str bool))) -> bool
@@ -1474,8 +2093,8 @@
                 (s/starts-with p ".github/workflows/")
                 (s/starts-with p "tools/ci/")
                 (equal p "lean-toolchain")
-                (and (s/ends-with p ".aln") (s/contains p "extraction"))
-                (equal (sh/basename p) "os_spec_extract.aln"))
+                (and (pv/code-path-p p) (s/contains p "extraction"))
+                (equal (pv/as-aln (sh/basename p)) "os_spec_extract.aln"))
           t
           (any-global-wiring-changed-p (cdr chg-all) gw-set)))))
 
@@ -1486,19 +2105,189 @@
       (let ((p (car proofs)))
         (filter-unchecked (cdr proofs) checked (if (has checked p) acc (cons p acc))))))
 
+  ;; Why a path may not join the abstract models. An untagged file may still be classified as one.
+  (def- design-growth () -> str "design-model-only can only shrink: this path was not an abstract model at the trusted base")
+
+  ;; ---- Moves between classes ----
+
+  ;; Strength of a class. A file may move down only as a correction and up only with new evidence.
+  (def- tier-rank ((tier str)) -> i64
+    (cond ((equal tier "design-model-only") 0) ((equal tier "proof-of-unshipped") 1) (t 2)))
+
+  ;; First evidence line of the old scan that the new one lost, as text, or nil. A line may go only when the file it names
+  ;; is gone and another line of its kind remains.
+  (def- lost-evidence ((snap str) (old-sc (vec any)) (new-sc (vec any)) (kinds (list any))) -> (? str) !fs-ro
+    (if (null kinds)
+      nil
+      (let* ((k (car kinds)) (new (tag-vals (at new-sc (cdr k)) nil))
+             (gone (first-lost snap (tag-vals (at old-sc (cdr k)) nil) new)))
+        (if (null gone) (lost-evidence snap old-sc new-sc (cdr kinds)) (cat "-- @alien-" (car k) ": " gone)))))
+
+  ;; First of the old paths that is neither in new nor replaced after its file was removed.
+  (def- first-lost ((snap str) (old (list str)) (new (list str))) -> (? str) !fs-ro
+    (cond
+      ((null old) nil)
+      ((or (not (null (member (car old) new))) (and (pairp new) (not (sh/file-p (sh/path-join snap (car old)))))) (first-lost snap (cdr old) new))
+      (t (car old))))
+
+  ;; Public theorems of p in raw, other than those known-raw has, that name nothing from the extracted code p imports or
+  ;; holds.
+  (def- unlinked-in ((snap str) (ctx (vec any)) (p str) (raw str) (sc (vec any)) (known-raw (? str))) -> (list str) !fs-ro
+    (let ((tx (link-texts snap p (at sc 6) ctx)))
+      (pv/unlinked-theorems raw (at tx 0) (at tx 1) (if (at sc 8) (at sc 4) nil) (if (at sc 8) (at sc 5) nil) known-raw)))
+
+  ;; File of declared changes: public statements and support definitions that a push changes on purpose although the ratchet
+  ;; would refuse it. A record is `@ path name`, `- old text` and `+ new text`.
+  (def- records-path () -> str "bench/verify/provenance/changed_statements.txt")
+
+  ;; Key of one record.
+  (def- record-key ((p str) (nm str) (old str) (new str)) -> str (cat p " " nm "\n" old "\n" new))
+
+  ;; Keys of the records in lines, added to m, or what is wrong with the first bad one.
+  (def- record-keys ((lines (list str)) (m (map str bool))) -> any
+    (if (null lines)
+      m
+      (let ((a (car lines)) (b (or (nth 1 lines) "")) (c (or (nth 2 lines) "")))
+        (cond
+          ((or (equal a "") (equal a "#") (s/starts-with a "# ")) (record-keys (cdr lines) m))
+          ((and (s/starts-with a "@ ") (fx= (length (s/split-char a 32)) 3) (s/starts-with b "- ") (s/starts-with c "+ "))
+           (let ((k (cat (sub a 2 (len a)) "\n" (sub b 2 (len b)) "\n" (sub c 2 (len c)))))
+             (if (has m k)
+               (cat "repeated record: " a ". A record allows its change once. To make the same change again, remove the old record in an earlier push")
+               (record-keys (cdr (cddr lines)) (put m k t)))))
+          (t (cat "malformed record: " a))))))
+
+  ;; Records of the tree snap that base, the text of that file in the base commit, does not have. Only those count: a record
+  ;; allows its change once.
+  (def- new-records ((snap str) (base (? str))) -> (map str bool) !fs-ro
+    (let* ((q (sh/path-join snap (records-path)))
+           (h (if (sh/file-p q) (record-keys (s/split-lines (norm-lf (read-file q))) (map)) nil))
+           (b (if (null base) nil (record-keys (s/split-lines (norm-lf base)) (map)))))
+      (cond
+        ((or (null h) (stringp h)) (map))
+        ((or (null b) (stringp b)) h)
+        (t (without-keys (map-keys b) h)))))
+
+  (def- without-keys ((ks (list str)) (m (map str bool))) -> (map str bool) (if (null ks) m (without-keys (cdr ks) (del m (car ks)))))
+
+  ;; Why the update of file p may not pass, or nil: what `pv/changes` finds, except for declared changes. A mixed file may
+  ;; also drop theorems that never reach extracted code.
+  (def- refusal ((snap str) (ctx (vec any)) (p str) (old-raw str) (new-raw str) (gen bool) (grow bool)) -> (? str) !fs-ro
+    (part-refusal snap ctx p old-raw new-raw old-raw new-raw gen grow))
+
+  ;; The same for a part old-raw -> new-raw of the whole texts old-all -> new-all, which the records quote.
+  (def- part-refusal ((snap str) (ctx (vec any)) (p str) (old-all str) (new-all str) (old-raw str) (new-raw str) (gen bool) (grow bool)) -> (? str) !fs-ro
+    (let* ((c (pv/changes old-raw new-raw gen nil grow))
+           (c2 (if (eq c 'lost)
+                 (let ((sc (scan-lean-file (norm-lf old-raw))) (role (role-in (at ctx 8) p)))
+                   (if (and (s/starts-with role "extract:") (equal role (role-in (at ctx 7) p)) (equal (canon-tier (raw-tag sc)) "design-model-only"))
+                     (pv/changes old-raw new-raw gen (if (pairp (map-keys (at ctx 12))) (names-at (at ctx 12) p) (unlinked-in snap ctx p old-raw sc nil)) grow)
+                     c))
+                 c)))
+      (if (eq c2 'lost)
+        "a theorem or its audit is gone, or a statement became trivial"
+        (let ((u (if (null c2) nil (undeclared c2 (pv/declaration-texts old-all c2) (pv/declaration-texts new-all c2) p (at ctx 18) nil))))
+          (cond
+            ((null u) nil)
+            ((not (s/starts-with (car u) "@ "))
+             (cat (car u) " says something else now, but neither its text nor a local definition nor the context of the file shows how, so no record can allow it. State the new fact under a new name"))
+            (t (cat "to change this on purpose, add to " (records-path) ":\n" (string-join u "\n"))))))))
+
+  ;; Records for the names nms of file p, with their old and new texts, that decl does not have. A name that no record can
+  ;; carry comes first, alone.
+  (def- undeclared ((nms (list str)) (olds (list str)) (news (list str)) (p str) (decl (map str bool)) (acc (list str))) -> (list str)
+    (cond
+      ((null nms) (reverse acc))
+      ((or (s/starts-with (car nms) "?") (s/contains (car nms) " ")) (list (s/replace-all (car nms) "?" "")))
+      ((has decl (record-key p (car nms) (car olds) (car news))) (undeclared (cdr nms) (cdr olds) (cdr news) p decl acc))
+      (t (undeclared (cdr nms) (cdr olds) (cdr news) p decl (cons (cat "@ " p " " (car nms) "\n- " (car olds) "\n+ " (car news)) acc)))))
+
+  ;; Check the file of declared changes: it reads, and each new record ks names a change that this range really makes.
+  (def- check-records ((root str) (snap str) (bsha str) (ks (list str))) -> i64 (!io !fs-ro !exec)
+    (let* ((q (sh/path-join snap (records-path))) (m (if (sh/file-p q) (record-keys (s/split-lines (norm-lf (read-file q))) (map)) (map))))
+      (if (stringp m) (range-fail (cat (records-path) ": " m)) (check-each-record root snap bsha ks 0))))
+
+  (def- check-each-record ((root str) (snap str) (bsha str) (ks (list str)) (fails i64)) -> i64 (!io !fs-ro !exec)
+    (if (null ks)
+      fails
+      (let* ((f (s/split-lines (car ks))) (h (s/split-char (car f) 32)) (p (car h)) (nm (cadr h)) (o (or (nth 1 f) "")) (n (or (nth 2 f) ""))
+             (old (blob-at root bsha p)) (q (sh/path-join snap p)) (new (if (sh/file-p q) (read-file q) nil))
+             (ok (cond
+                   ((equal nm "(file)") (and old (null new) (equal o "kept") (equal n "deleted")))
+                   (t (and old new (not (equal o n)) (equal (pv/declaration-texts old (list nm)) (list o)) (equal (pv/declaration-texts new (list nm)) (list n)))))))
+        (check-each-record root snap bsha (cdr ks)
+          (if ok
+            (progn (print (cat "  [OK] declared change: " p " " nm)) fails)
+            (fx+ fails (range-fail (cat (records-path) " declares a change of " p " " nm " that this range does not make"))))))))
+
+  ;; Message for unlinked theorems ns, or nil when there are none.
+  (def- unlinked-msg ((what str) (ns (list str))) -> (? str)
+    (if (null ns)
+      nil
+      (cat what " names no extracted definition: " (string-join (first-n ns 3) ", ") "; prove it about one, or make a helper lemma private")))
+
+  ;; First n strings.
+  (def- first-n ((xs (list str)) (n i64)) -> (list str)
+    (if (or (null xs) (fx<= n 0)) nil (cons (car xs) (first-n (cdr xs) (fx- n 1)))))
+
+  ;; Why the edit of tagged proof p from old-raw to new-raw may not change its class or grow, or nil. ot and nt are the
+  ;; effective classes before and after, "" for an untagged file. Untagged debt is an abstract model without a header.
+  (def- move-error ((snap str) (ctx (vec any)) (p str) (old-raw str) (new-raw str) (old-sc (vec any)) (new-sc (vec any)) (ot0 str) (nt str)) -> (? str) !fs-ro
+    (let* ((b-role (role-in (at ctx 8) p)) (h-role (role-in (at ctx 7) p)) (kept (equal b-role h-role)) (debt (s/starts-with b-role "debt:"))
+           (ot (if (and debt (equal ot0 "")) "design-model-only" ot0))
+           (same (equal (pv/after-header (norm-lf old-raw)) (pv/after-header (norm-lf new-raw))))
+           (old-name (lambda ((x str)) -> bool (or (equal x "extracted") (equal x "design-spec"))))
+           (lost (if kept (lost-evidence snap old-sc new-sc (list (cons "pins" 1) (cons "diff-harness" 2) (cons "extraction-check" 3))) nil)))
+      (cond
+        ((null (member nt (list "proof-of-extracted" "proof-of-unshipped" "pinned-model" "design-model-only"))) nil)
+        ((and (old-name (raw-tag new-sc)) (not (old-name (raw-tag old-sc))) (not (equal ot0 "")))
+         (cat "the old tag name '" (raw-tag new-sc) "' may not replace '" (raw-tag old-sc) "'"))
+        ((not (null lost)) (cat "a header edit may not remove evidence: " lost))
+        ((and (not (equal ot "")) (fx< (tier-rank nt) (tier-rank ot)))
+         (if same nil (cat "a proof may move from " ot " to " nt " only as a correction that leaves everything below its header alone")))
+        ((and (equal ot "design-model-only") (not (equal nt "design-model-only")))
+         (cond
+           ((and same kept (or (equal nt "pinned-model") (not (s/starts-with h-role "extract:")))) (cat "a header edit cannot turn an abstract model into " nt))
+           ((equal nt "pinned-model") (if kept "an abstract model becomes pinned-model only with a pinned:* role and new evidence" nil))
+           (t (unlinked-msg "an abstract model cannot become extracted while one of its theorems"
+                (or (names-at (at ctx 11) p) (unlinked-in snap ctx p new-raw new-sc nil))))))
+        ((or (s/starts-with h-role "extract:") (s/starts-with h-role "support:"))
+         (unlinked-msg "a new public theorem" (unlinked-in snap ctx p new-raw new-sc old-raw)))
+        (t nil))))
+
+  ;; True iff p is debt, or a proof that rv_layout.aln moves, and has the lock entry of a base file that the snapshot no
+  ;; longer has. It keeps its header, because the range check only lets it move with the same bytes.
+  (def- moved-proof-p ((snap str) (ctx (vec any)) (p str)) -> bool !fs-ro
+    (let ((o (lay/old-home p)))
+      (or (and (not (equal o p)) (has (at ctx 7) p) (gone-twin-p snap (list o) (at ctx 8) (get (at ctx 7) p)))
+          (and (s/starts-with (role-in (at ctx 7) p) "debt:") (gone-twin-p snap (map-keys (at ctx 8)) (at ctx 8) (get (at ctx 7) p))))))
+
+  ;; True iff base row reg[k] of some k in ks that snap no longer has equals ent.
+  (def- gone-twin-p ((snap str) (ks (list str)) (reg (map str any)) (ent any)) -> bool !fs-ro
+    (and (pairp ks)
+         (or (and (has reg (car ks)) (equal (get reg (car ks)) ent) (not (sh/exists-p (sh/path-join snap (car ks))))) (gone-twin-p snap (cdr ks) reg ent))))
+
   ;; Check every newly added/copied/type-changed `.lean` file in snap, tracking already-checked paths in checked map.
   (def- ratchet-check-added ((snap str) (paths (list str)) (ctx (vec any)) (checked (map str bool)) (fails i64)) (!io !fs-ro !exec)
     (if (null paths)
       (vec fails checked)
       (let* ((p (car paths))
-             (r (check-provenance-with-ctx snap p ctx))
+             (r0 (check-provenance-with-ctx snap p ctx))
+             (r (cond
+                  ((and (eq (car r0) 'ok) (moved-proof-p snap ctx p)) r0)
+                  ((equal r0 (cons 'ok "design-model-only")) (cons 'err (cat p ": " (design-growth))))
+                  ((and (equal r0 (cons 'ok "proof-of-unshipped")) (equal (raw-tag (scan-lean-file (norm-lf (read-file (sh/path-join snap p))))) "extracted"))
+                   (cons 'err (cat p ": its extraction source is not shipped code; use proof-of-unshipped and name the source")))
+                  ((and (eq (car r0) 'ok) (member (raw-tag (scan-lean-file (norm-lf (read-file (sh/path-join snap p))))) (list "extracted" "design-spec")))
+                   (cons 'err (cat p ": a new file uses the new tag names, such as proof-of-extracted")))
+                  (t r0)))
              (ck2 (put checked p t)))
         (if (eq (car r) 'ok)
           (progn (print (cat "  [OK] added " p " (" (cdr r) ")")) (ratchet-check-added snap (cdr paths) ctx ck2 fails))
           (progn (print-err (cat "  [FAIL] added " (cdr r))) (ratchet-check-added snap (cdr paths) ctx ck2 (fx+ fails 1)))))))
 
   ;; Load base-sha's OWN S-expr run_verify.aln extracted/prelude set (never head's wiring!).
-  (def- load-base-rv-ext-set ((git-root str) (base-sha str)) -> (map str bool) !exec
+  (def- load-base-rv-ext-set ((git-root str) (base-sha str)) -> (map str str) !exec
     (let ((r (sh/exec-cmd (list "git" "-C" git-root "show" (cat base-sha ":bench/verify/run_verify.aln")) "")))
       (if (fx= (at r 0) 0) (parse-rv-extract-set (at r 1)) (map))))
 
@@ -1516,8 +2305,15 @@
                 acc)))
           (parse-rename-pairs (cdr toks) acc)))))
 
+  ;; `move-error` for proof p between the base text old-raw and the snapshot. The base text is judged by the registrations
+  ;; of the base, in bctx.
+  (def- move-of ((snap str) (ctx (vec any)) (p str) (old-raw str) (old-sc (vec any)) (new-sc (vec any)) (bctx (vec any))) -> (? str) !fs-ro
+    (let ((new-raw (read-file (sh/path-join snap p))))
+      (move-error snap ctx p old-raw new-raw old-sc new-sc
+        (effective-tier snap p old-sc (norm-lf old-raw) bctx) (effective-tier snap p new-sc (norm-lf new-raw) ctx))))
+
   ;; Fail closed if any `git mv old.lean new.lean` converts an existing non-generated base proof into exempt:generated at head.
-  (def- ratchet-check-renames ((git-root str) (snap str) (base-sha str) (base-rv-ext (map str bool)) (renames (list (pair str str))) (ctx (vec any)) (checked (map str bool)) (fails i64)) (!io !fs-ro !exec)
+  (def- ratchet-check-renames ((git-root str) (snap str) (base-sha str) (base-rv-ext (map str str)) (renames (list (pair str str))) (ctx (vec any)) (checked (map str bool)) (fails i64)) (!io !fs-ro !exec)
     (if (null renames)
       (vec fails checked)
       (let* ((oldp (car (car renames)))
@@ -1526,13 +2322,13 @@
         (if (not (sh/file-p abs))
           (ratchet-check-renames git-root snap base-sha base-rv-ext (cdr renames) ctx checked fails)
           (let* ((cur-sc (scan-lean-file (norm-lf (read-file abs))))
-                 (cur-gen (generated-lean-p newp (at cur-sc 7) (at cur-sc 4) (at ctx 4) (at ctx 7)))
+                 (cur-gen (generated-lean-p newp (at cur-sc 7) (at cur-sc 4) (at ctx 4) (at ctx 19)))
                  (old-r (sh/exec-cmd (list "git" "-C" git-root "show" (cat base-sha ":" oldp)) "")))
             (if (not (fx= (at old-r 0) 0))
               (ratchet-check-renames git-root snap base-sha base-rv-ext (cdr renames) ctx checked fails)
               (let* ((old-sc (scan-lean-file (norm-lf (at old-r 1))))
-                     (old-gen (generated-lean-p oldp (at old-sc 7) (at old-sc 4) base-rv-ext (at ctx 7))))
-                (if (and (not old-gen) (not (negative-fixture-p oldp (at ctx 7))) cur-gen)
+                     (old-gen (generated-lean-p oldp (at old-sc 7) (at old-sc 4) base-rv-ext (at ctx 19))))
+                (if (and (not old-gen) (not (negative-fixture-p oldp (at ctx 19))) cur-gen)
                   (progn
                     (print-err (cat "  [FAIL] renamed " oldp " -> " newp ": cannot convert an existing non-generated proof into an exempt generated output"))
                     (ratchet-check-renames git-root snap base-sha base-rv-ext (cdr renames) ctx (put checked newp t) (fx+ fails 1)))
@@ -1540,7 +2336,7 @@
 
   ;; Fail closed if bench/verify/run_verify.aln newly registers a `.lean` file that ALREADY existed at base-sha
   ;; as a non-generated proof (even when the `.lean` file itself was untouched!).
-  (def- ratchet-check-rv-reclass ((git-root str) (base-sha str) (base-rv-ext (map str bool)) (old-ok bool) (head-keys (list str)) (checked (map str bool)) (fails i64)) (!io !exec)
+  (def- ratchet-check-rv-reclass ((git-root str) (base-sha str) (base-rv-ext (map str str)) (old-ok bool) (head-keys (list str)) (checked (map str bool)) (fails i64)) (!io !exec)
     (if (null head-keys)
       (vec fails checked)
       (let ((p (car head-keys)))
@@ -1564,7 +2360,7 @@
                       (ratchet-check-rv-reclass git-root base-sha base-rv-ext old-ok (cdr head-keys) checked fails)))))))))))
 
   ;; Check every modified `.lean` file that currently has a tag OR had one at base-sha, AND reject non-generated -> exempt:generated conversion using base's OWN wiring.
-  (def- ratchet-check-modified ((git-root str) (snap str) (base-sha str) (base-rv-ext (map str bool)) (paths (list str)) (ctx (vec any)) (checked (map str bool)) (fails i64)) (!io !fs-ro !exec)
+  (def- ratchet-check-modified ((git-root str) (snap str) (base-sha str) (bctx (vec any)) (paths (list str)) (ctx (vec any)) (checked (map str bool)) (fails i64)) (!io !fs-ro !exec)
     (if (null paths)
       (vec fails checked)
       (let* ((p (car paths))
@@ -1572,43 +2368,48 @@
         (if (not (sh/file-p abs))
           (progn
             (print-err (cat "  [FAIL] modified " p ": missing from target snapshot"))
-            (ratchet-check-modified git-root snap base-sha base-rv-ext (cdr paths) ctx (put checked p t) (fx+ fails 1)))
+            (ratchet-check-modified git-root snap base-sha bctx (cdr paths) ctx (put checked p t) (fx+ fails 1)))
           (let* ((cur-sc (scan-lean-file (norm-lf (read-file abs))))
                  (cur-tagged (pairp (at cur-sc 0)))
-                 (cur-gen (generated-lean-p p (at cur-sc 7) (at cur-sc 4) (at ctx 4) (at ctx 7)))
+                 (cur-gen (generated-lean-p p (at cur-sc 7) (at cur-sc 4) (at ctx 4) (at ctx 19)))
                  (old-r (sh/exec-cmd (list "git" "-C" git-root "show" (cat base-sha ":" p)) "")))
             (if (not (fx= (at old-r 0) 0))
               (progn
                 (print-err (cat "  [FAIL] modified " p ": cannot read base blob at " base-sha))
-                (ratchet-check-modified git-root snap base-sha base-rv-ext (cdr paths) ctx (put checked p t) (fx+ fails 1)))
+                (ratchet-check-modified git-root snap base-sha bctx (cdr paths) ctx (put checked p t) (fx+ fails 1)))
               (let* ((old-sc (scan-lean-file (norm-lf (at old-r 1))))
                      (old-tagged (pairp (at old-sc 0)))
-                     (old-gen (generated-lean-p p (at old-sc 7) (at old-sc 4) base-rv-ext (at ctx 7))))
+                     (old-gen (generated-lean-p p (at old-sc 7) (at old-sc 4) (at bctx 4) (at ctx 19)))
+                     (mv (if (or cur-gen (negative-fixture-p p (at ctx 19)) (support-lib-p p)) nil (move-of snap ctx p (at old-r 1) old-sc cur-sc bctx))))
                 (cond
-                  ((and (not old-gen) (not (negative-fixture-p p (at ctx 7))) cur-gen)
+                  ((and (not old-gen) (not (negative-fixture-p p (at ctx 19))) cur-gen)
                    (progn
                      (print-err (cat "  [FAIL] modified " p ": cannot convert an existing non-generated proof into an exempt generated output"))
-                     (ratchet-check-modified git-root snap base-sha base-rv-ext (cdr paths) ctx (put checked p t) (fx+ fails 1))))
-                  ((and (not (negative-fixture-p p (at ctx 7)))
+                     (ratchet-check-modified git-root snap base-sha bctx (cdr paths) ctx (put checked p t) (fx+ fails 1))))
+                  ((and (not (negative-fixture-p p (at ctx 19)))
                         (let ((old-raw (at old-r 1))
                               (new-raw (read-file abs)))
-                          (or (not (or (pv/obligations-preserved-p old-raw new-raw cur-gen)
+                          (or (not (or (null (refusal snap ctx p old-raw new-raw cur-gen nil))
                                        (and (has (at ctx 6) p) (pv/debt-prune-p old-raw new-raw))))
                               (not (pv/sites-monotonic-p (cons "m" (cons "" (pv/surface old-raw)))
                                                          (cons "m" (cons "" (pv/surface new-raw))))))))
                    (progn
                      (print-err (cat "  [FAIL] modified " p ": dropped/weakened obligation or increased/invalid resource limit"))
-                     (ratchet-check-modified git-root snap base-sha base-rv-ext (cdr paths) ctx (put checked p t) (fx+ fails 1))))
+                     (ratchet-check-modified git-root snap base-sha bctx (cdr paths) ctx (put checked p t) (fx+ fails 1))))
+                  ((not (null mv))
+                   (progn
+                     (print-err (cat "  [FAIL] modified " p ": " (str mv)))
+                     (ratchet-check-modified git-root snap base-sha bctx (cdr paths) ctx (put checked p t) (fx+ fails 1))))
                   ((not (or cur-tagged old-tagged))
-                   (ratchet-check-modified git-root snap base-sha base-rv-ext (cdr paths) ctx checked fails))
+                   (ratchet-check-modified git-root snap base-sha bctx (cdr paths) ctx checked fails))
                   (t
                    (let ((r (check-provenance-with-ctx snap p ctx))
                          (ck2 (put checked p t)))
                      (if (eq (car r) 'ok)
                        (progn (print (cat "  [OK] modified " p " (" (cdr r) ")"))
-                              (ratchet-check-modified git-root snap base-sha base-rv-ext (cdr paths) ctx ck2 fails))
+                              (ratchet-check-modified git-root snap base-sha bctx (cdr paths) ctx ck2 fails))
                        (progn (print-err (cat "  [FAIL] modified " (cdr r)))
-                              (ratchet-check-modified git-root snap base-sha base-rv-ext (cdr paths) ctx ck2 (fx+ fails 1))))))))))))))
+                              (ratchet-check-modified git-root snap base-sha bctx (cdr paths) ctx ck2 (fx+ fails 1))))))))))))))
 
   ;; Pins name a module of lib/ without its topic folder. A script such as a harness keeps its exact path.
   (def- pinned-name ((p str)) -> str (if (s/starts-with p "lib/") (mp/flat-path p) p))
@@ -1617,8 +2418,9 @@
   (def- collect-affected-proofs ((changed-all (list str)) (rev (map str (list str))) (checked (map str bool)) (seen (map str bool)) (acc (list str))) -> (list str)
     (if (null changed-all)
       (s/sort-strings acc)
-      (let* ((ev (car changed-all)) (name (pinned-name ev))
-             (ps (append (get-or rev ev nil) (if (equal name ev) nil (get-or rev name nil)))))
+      (let* ((ev (car changed-all)) (name (pinned-name ev)) (b (sh/basename ev))
+             (ps (append (get-or rev ev nil)
+                   (append (if (equal name ev) nil (get-or rev name nil)) (if (and (s/ends-with ev ".lean") (not (equal b ev))) (get-or rev b nil) nil)))))
         (collect-affected-proofs-inner ps (cdr changed-all) rev checked seen acc))))
 
   ;; Inner helper accumulating unseen dependent proofs for one evidence path.
@@ -2023,6 +2825,7 @@
          (not (null (member "build/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-audit" lines)))
          (not (null (member "build/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-ratchet \"$$PRE_PUSH_BASE\" --head HEAD" lines)))
          (not (null (member "build/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-ratchet HEAD" lines)))
+         (not (null (member "build/alien-run --lib-dir lib bench/verify/run_verify.aln --statement-links unverified" lines)))
          (not (null (member "build/alien-run --lib-dir lib bench/verify/audit_proof_value.aln --self-test" lines)))
          (not (null (member "build/alien-run --lib-dir lib tests/lean_provenance_test.aln" lines)))
          (ci-workflows-wired-p snap)))
@@ -2037,7 +2840,7 @@
   ;; Verify provenance tier matches the lockfile role prefix (`extract:*` or `pinned:*`).
   (def- tier-matches-role-p ((role str) (tier str)) -> bool
     (cond
-      ((s/starts-with role "extract:") (or (equal tier "extracted") (equal tier "extracted (inline)")))
+      ((s/starts-with role "extract:") (extracted-tier-p tier))
       ((s/starts-with role "pinned:") (equal tier "pinned-model"))
       (t nil)))
 
@@ -2046,9 +2849,9 @@
     (let* ((raw (read-file (sh/path-join snap p)))
            (sc (scan-lean-file (norm-lf raw))))
       (cond
-        ((equal role "support:generated") (generated-lean-p p (at sc 7) (at sc 4) (at ctx 4) (at ctx 7)))
+        ((equal role "support:generated") (generated-lean-p p (at sc 7) (at sc 4) (at ctx 4) (at ctx 19)))
         ((equal role "support:foundation") (support-lib-p p))
-        ((equal role "support:negative") (negative-fixture-p p (at ctx 7)))
+        ((equal role "support:negative") (negative-fixture-p p (at ctx 19)))
         ((or (equal role "support:driver") (equal role "support:benchmark") (equal role "support:certificate-input"))
          (has-path-tok (at ctx 1) p))
         (t nil))))
@@ -2148,12 +2951,13 @@
     (let* ((norm (norm-lf raw))
            (sc (scan-lean-file norm))
            (want (role-arg role))
-           (m (find-import (filter-extracted-imports (pv/import-names norm) nil) want)))
+           (m (find-import (filter-extracted-imports (at sc 6) nil) want))
+           (hand (at (link-texts (at tr 1) p (at sc 6) (tr-ctx tr)) 1)))
       (cond
         (m (let ((src (load-first tr at-base (scoped-paths (scoped-search-dirs p) (mod-file m)))))
-             (if (null src) -1 (pv/link-count norm src))))
+             (if (null src) -1 (pv/link-count norm src hand))))
         ((and (at sc 8) (any-label-p (s/split-lines norm) (at sc 4) want))
-         (pv/link-count-inline norm (at sc 4) (at sc 5)))
+         (pv/link-count-inline norm (at sc 4) (at sc 5) hand))
         (t -1))))
 
   ;; First readable file among the paths, from the trusted base or the candidate snapshot.
@@ -2332,7 +3136,9 @@
               (debt-moves root snap bsha (cdr ks) gone base-reg head-reg (put moves p q) (put kept q (get base-reg q)) loaded2)))))))
 
   ;; Debt is frozen: identical, with equal or lower limits, pruned to a strict subset of its theorems, a generated spec
-  ;; input refreshed by its extractor, or moved to a new path with the same bytes and the same lock entry.
+  ;; input refreshed by its extractor, or moved to a new path with the same bytes and the same lock entry. In place, its
+  ;; opening comment lines, which hold the provenance header, are free, and it may name a renamed Alien source by its new
+  ;; extension.
   (def- check-debt-entry ((tr (vec any)) (p str) (b-ent any) (h-ent any) (new-raw str)) -> i64 (!io !fs-ro !exec)
     (let ((h-role (car h-ent)))
       (cond
@@ -2345,16 +3151,20 @@
          (let ((old-raw (blob-at (at tr 0) (at tr 2) p)))
            (cond
              ((null old-raw) (range-fail (cat "cannot read base blob for " p)))
+             ((and (pv/sites-monotonic-p b-ent h-ent) (equal (pv/after-header (renamed-text (at tr 1) old-raw 0 0 nil)) (pv/after-header new-raw))) 0)
              ((and (pv/sites-monotonic-p b-ent h-ent) (pv/debt-prune-p old-raw new-raw))
               (progn (print (cat "  [OK] pruned Debt: " p " (" h-role ")")) 0))
              ((generated-refresh-p tr p b-ent h-ent old-raw new-raw)
               (progn (print (cat "  [OK] refreshed generated Debt: " p " (" h-role ")")) 0))
              (t (range-fail (cat "Debt obligation surface modified: " p)))))))))
 
-  ;; Provenance check of a Tier-A file against the tier its role claims.
+  ;; Provenance check of a Tier-A file against the tier its role claims. A file that also states facts about hand-written
+  ;; models carries the weaker tag, unless it is new; its extraction links stay checked by role.
   (def- check-tier ((tr (vec any)) (p str) (role str) (what str)) -> i64 (!io !fs-ro !exec)
     (let ((pr (check-provenance-with-ctx (at tr 1) p (tr-ctx tr))))
-      (if (and (eq (car pr) 'ok) (tier-matches-role-p role (cdr pr)))
+      (if (and (eq (car pr) 'ok)
+               (or (tier-matches-role-p role (cdr pr))
+                   (and (not (equal what "new")) (s/starts-with role "extract:") (equal (cdr pr) "design-model-only"))))
         0
         (range-fail (cat what " " role " failed provenance check: " p ": " (cdr pr))))))
 
@@ -2365,8 +3175,14 @@
         ((pairp (pv/entry-sites h-ent)) (range-fail (cat "new Tier-A proof may not add resource overrides: " p)))
         ((pv/has-weak-theorem-p new-raw) (range-fail (cat "new Tier-A proof has weakened theorem (True/False ->): " p)))
         ((not (fx= (check-tier tr p h-role "new") 0)) 1)
-        ((s/starts-with h-role "extract:") (check-extract-link tr p h-role new-raw))
+        ((s/starts-with h-role "extract:")
+         (let ((e (check-extract-link tr p h-role new-raw))) (if (fx= e 0) (check-all-linked tr p new-raw) e)))
         (t 0))))
+
+  ;; Every public theorem of a new proof must be about its extracted code. One real link does not vouch for the rest.
+  (def- check-all-linked ((tr (vec any)) (p str) (raw str)) -> i64 (!io !fs-ro)
+    (let* ((norm (norm-lf raw)) (msg (unlinked-msg "a public theorem" (unlinked-in (at tr 1) (tr-ctx tr) p norm (scan-lean-file norm) nil))))
+      (if (null msg) 0 (range-fail (cat p ": " msg)))))
 
   ;; An unchanged-role Tier-A update keeps its coupling, and never drops an existing extraction link.
   (def- check-kept-tier-a ((tr (vec any)) (p str) (h-role str) (old-raw str) (new-raw str)) -> i64 (!io !fs-ro !exec)
@@ -2397,14 +3213,14 @@
              ((null old-raw) (range-fail (cat "cannot read base blob for " p)))
              ((not (pv/sites-monotonic-p b-ent h-ent))
               (range-fail (cat "increased, new, moved or restored resource limit in " p)))
-             ((not (pv/obligations-preserved-p old-raw new-raw nil))
-              (range-fail (cat "dropped/renamed obligation, weakened theorem or replaced statement in " p)))
+             ((refusal (at tr 1) (tr-ctx tr) p old-raw new-raw nil nil)
+              (range-fail (cat "dropped/renamed obligation, weakened theorem or replaced statement in " p "; " (str (refusal (at tr 1) (tr-ctx tr) p old-raw new-raw nil nil)))))
              ((s/starts-with b-role "debt:")
               (let ((e (check-tier tr p h-role "debt upgrade to")))
                 (if (fx= e 0) (check-upgrade tr p b-role h-role old-raw new-raw) e)))
              ((not (equal b-role h-role))
               (let ((e (check-tier tr p h-role "relabeled")))
-                (cond ((not (fx= e 0)) e) ((s/starts-with h-role "extract:") (check-extract-link tr p h-role new-raw)) (t 0))))
+                (cond ((not (fx= e 0)) e) ((s/starts-with h-role "extract:") (check-extract-link tr p h-role new-raw)) (t (check-upgrade tr p b-role h-role old-raw new-raw)))))
              (t (check-kept-tier-a tr p h-role old-raw new-raw))))))))
 
   ;; Support files: new ones must be wired, existing ones keep their exact role.
@@ -2416,6 +3232,7 @@
            ((pairp (pv/entry-sites h-ent)) (range-fail (cat "new support file may not add resource overrides: " p)))
            ((not (valid-new-support-p (at tr 1) p h-role (tr-ctx tr))) (range-fail (cat "new " h-role " file is not wired support: " p)))
            ((and (not neg) (pv/has-weak-theorem-p new-raw)) (range-fail (cat "new support file has weakened theorem: " p)))
+           ((extracted-tier-p (canon-tier (raw-tag (scan-lean-file (norm-lf new-raw))))) (check-all-linked tr p new-raw))
            (t 0)))
         ((not (s/starts-with b-role "support:")) (range-fail (cat "cannot downgrade " b-role " into " h-role ": " p)))
         ((not (equal b-role h-role)) (range-fail (cat "cannot relabel " b-role " as " h-role ": " p)))
@@ -2426,18 +3243,78 @@
              ((null old-raw) (range-fail (cat "cannot read base blob for " p)))
              ((not (pv/sites-monotonic-p b-ent h-ent))
               (range-fail (cat "increased, new, moved or restored resource limit in " p)))
-             ((and (not neg) (not (pv/obligations-preserved-p old-raw new-raw (equal h-role "support:generated"))))
-              (range-fail (cat "dropped/weakened obligation in " p)))
+             ((and (not neg) (support-refusal tr p h-role old-raw new-raw))
+              (range-fail (cat "dropped/weakened obligation in " p "; " (str (support-refusal tr p h-role old-raw new-raw)))))
+             ((or (equal h-role "support:driver") (equal h-role "support:benchmark"))
+              (let ((g (gained-theorem (tr-ctx tr) p old-raw new-raw)))
+                (if (null g) 0 (range-fail (cat "an untagged " h-role " file may not gain the public theorem " g ", which belongs in a tagged proof: " p)))))
              (t 0)))))))
+
+  ;; Why the update of support file p may not pass, or nil. A gate that generates the whole file again, in the base and in the
+  ;; head, vouches for it, so its statements may change like those of a bound proof. In a file whose first part is
+  ;; generated that holds for the first part. Nothing vouches for the rest, so there statements may only grow.
+  (def- support-refusal ((tr (vec any)) (p str) (role str) (old-raw str) (new-raw str)) -> (? str) (!fs-ro !exec)
+    (let* ((ctx (tr-ctx tr)) (snap (at tr 1)) (gate (if (has (at ctx 14) p) (extraction-gate (at tr 0) (at tr 2)) (cons nil (map))))
+           (parts (generated-parts (car gate) (map))) (mk (if (and (has (at ctx 16) p) (has parts p) (equal (get parts p) (get (at ctx 16) p))) (get parts p) ""))
+           (whole (and (not (has (at ctx 16) p)) (not (has parts p)) (has (add-rows (car gate) (at tr 0) (at tr 2) (cdr gate) (map) (at ctx 17) (map) (map)) p))))
+      (cond
+        ((equal role "support:generated") (refusal snap ctx p old-raw new-raw t nil))
+        (whole (refusal snap ctx p old-raw new-raw nil nil))
+        ((equal mk "") (refusal snap ctx p old-raw new-raw nil t))
+        (t (or (refusal snap ctx p old-raw new-raw nil nil) (part-refusal snap ctx p old-raw new-raw (hand-part old-raw mk) (hand-part new-raw mk) nil t))))))
+
+  ;; Public theorem that p gained although it has no tag, or nil. Generated files are free.
+  (def- gained-theorem ((ctx (vec any)) (p str) (old-raw str) (new-raw str)) -> (? str)
+    (let ((sc (scan-lean-file (norm-lf new-raw))))
+      (if (or (pairp (at sc 0)) (generated-lean-p p (at sc 7) (at sc 4) (at ctx 4) (at ctx 19)))
+        nil
+        (let ((mk (if (has (at ctx 16) p) (get (at ctx 16) p) ""))) (first-gained (pv/public-theorem-names (hand-part old-raw mk)) (pv/public-theorem-names (hand-part new-raw mk)))))))
+
+  ;; Text of raw below the first marker, or all of it without one. check-lean-extraction.aln generates the part above again
+  ;; and compares it. A banner alone frees nothing.
+  (def- hand-part ((raw str) (marker str)) -> str
+    (let ((i (if (equal marker "") -1 (string-find raw marker 0)))) (if (fx< i 0) raw (sub raw (fx+ i (len marker)) (len raw)))))
+
+  ;; First name in the sorted list new that the sorted list old lacks. No name of old is missing from new.
+  (def- first-gained ((old (list str)) (new (list str))) -> (? str)
+    (cond
+      ((null new) nil)
+      ((and (pairp old) (equal (car old) (car new))) (first-gained (cdr old) (cdr new)))
+      (t (car new))))
 
   ;; Changed collateral keeps every base clause and statement unless the proof it belongs to is debt that this range
   ;; retires. New collateral has nothing to keep.
   (def- check-collateral-entry ((tr (vec any)) (p str) (b-ent any) (h-ent any) (new-raw str)) -> i64 (!io !fs-ro !exec)
     (if (or (null b-ent) (equal b-ent h-ent) (retired-collateral-p p (at tr 3) (at tr 8)))
       0
-      (let* ((old-raw (blob-at (at tr 0) (at tr 2) p))
-             (lost (if (null old-raw) "cannot read base blob" (rvc/lost-obligation p old-raw new-raw))))
+      (let* ((old-raw (or (blob-at (at tr 0) (at tr 2) p) (blob-at (at tr 0) (at tr 2) (pv/twin-path p))))
+             (lost (if (null old-raw) "cannot read base blob" (rvc/lost-obligation p (renamed-text (at tr 1) old-raw 0 0 nil) new-raw))))
         (if (null lost) 0 (range-fail (cat "proof collateral weakened: " p ": " lost))))))
+
+  ;; txt from byte p on, scanned from byte i, with the other extension in every path of an Alien source that the candidate
+  ;; tree only has under that extension. A clause about a renamed source is the same clause.
+  (def- renamed-text ((snap str) (txt str) (i i64) (p i64) (acc (list str))) -> str !fs-ro
+    (let* ((n (len txt)) (b (skip-non-path txt i n)) (e0 (scan-path-end txt b n)) (e (if (and (fx> e0 (fx+ b 1)) (fx= (byte txt (fx- e0 1)) 46)) (fx- e0 1) e0)))
+      (if (fx>= b n)
+        (bytes-concat (reverse (cons (sub txt p n) acc)))
+        (let ((k (sub txt b e)))
+          (if (and (pv/code-path-p k) (moved-p snap k)) (renamed-text snap txt e e (cons (pv/twin-path k) (cons (sub txt p b) acc))) (renamed-text snap txt e p acc))))))
+
+  ;; True iff the tree has the Alien source p only under its other extension.
+  (def- moved-p ((snap str) (p str)) -> bool !fs-ro
+    (and (pv/code-path-p p) (not (sh/file-p (sh/path-join snap p))) (sh/file-p (sh/path-join snap (pv/twin-path p)))))
+
+  ;; Base lockfile reg with the rows ks of renamed Alien sources under their new extension, so that a rename keeps every
+  ;; rule of the row. A copy beside the old file is no rename.
+  (def- renamed-rows ((snap str) (ks (list str)) (reg (map str any)) (head-reg (map str any))) -> (map str any) !fs-ro
+    (if (null ks)
+      reg
+      (let* ((k (car ks)) (w (pv/twin-path k)))
+        (renamed-rows snap (cdr ks)
+          (if (and (not (has head-reg k)) (has head-reg w) (not (has reg w)) (moved-p snap k)) (put (del reg k) w (get reg k)) reg) head-reg))))
+
+  ;; `renamed-rows` for all rows of reg.
+  (def- renamed-all ((snap str) (reg (map str any)) (head-reg (map str any))) -> (map str any) !fs-ro (renamed-rows snap (map-keys reg) reg head-reg))
 
   ;; Validate one head lockfile entry against the trusted base lockfile entry (fail-closed).
   (def- check-head-entry ((tr (vec any)) (p str)) -> i64 (!io !fs-ro !exec)
@@ -2481,18 +3358,23 @@
     (all-retired-p (collateral-proofs p) base-reg head-reg nil))
 
   ;; Check rows of the trusted base lockfile that the candidate drops. Debt may retire, together with its own collateral.
-  ;; Every other collateral row and every coupled proof must stay. head-reg also holds the old rows of moved debt, whose
-  ;; collateral stays too.
-  (def- check-deleted-entries-loop ((ks (list str)) (base-reg (map str any)) (head-reg (map str any)) (fails i64)) -> i64 !io
+  ;; Every other collateral row and coupled proof must stay, and so must a support file whose deletion is not declared:
+  ;; nothing would remember it, and a weaker one could take its name in the next push. Generated modules may go, because their extraction writes them.
+  ;; head-reg also holds the old rows of moved debt, whose collateral stays too.
+  (def- check-deleted-entries-loop ((ks (list str)) (base-reg (map str any)) (head-reg (map str any)) (decl (map str bool)) (fails i64)) -> i64 !io
     (if (null ks)
       fails
       (let* ((p (car ks)) (b-role (car (get base-reg p))))
-        (check-deleted-entries-loop (cdr ks) base-reg head-reg
+        (check-deleted-entries-loop (cdr ks) base-reg head-reg decl
           (cond
             ((has head-reg p) fails)
             ((s/starts-with b-role "debt:") (progn (print (cat "  [OK] retired Debt: " p " (" b-role ")")) fails))
             ((or (s/starts-with b-role "extract:") (s/starts-with b-role "pinned:"))
              (fx+ fails (range-fail (cat "cannot delete coupled Tier-A proof: " p))))
+            ((and (s/starts-with b-role "support:") (not (equal b-role "support:generated")))
+             (if (has decl (record-key p "(file)" "kept" "deleted"))
+               fails
+               (fx+ fails (range-fail (cat "cannot delete " b-role " file: " p "; to do it on purpose, add to " (records-path) ":\n@ " p " (file)\n- kept\n+ deleted")))))
             ((and (equal b-role "contract:domain") (not (retired-collateral-p p base-reg head-reg)))
              (fx+ fails (range-fail (cat "cannot delete proof collateral: " p))))
             (t fails))))))
@@ -2513,7 +3395,7 @@
                  (range-fail (cat "Debt increased (" (str b-debt) " -> " (str h-debt) ")"))
                  0))
            (f1 (check-head-entries-loop tr head-sorted f0)))
-      (check-deleted-entries-loop base-sorted base-reg (at mv 1) f1)))
+      (check-deleted-entries-loop base-sorted base-reg (at mv 1) (at ctx 18) f1)))
 
   ;; Every Git-tracked `.lean` path in any letter case must be registered. This is the only inventory that sees files
   ;; tracked below ignored build directories, which the filesystem walk skips.
@@ -2535,14 +3417,17 @@
             (put m k t)
             m)))))
 
-  ;; Extend the repo context with the debt files shared by both lockfiles (slot 6).
+  ;; Extend the repo context with the debt files shared by both lockfiles (slot 6), the base lockfile (slot 8) and the
+  ;; declared changes that only the head has (slot 18).
   (def- with-shared-debt ((ctx (vec any)) (root str) (snap str) (bsha str)) -> (vec any) (!fs-ro !exec)
     (let* ((lp (sh/path-join snap (pv/lock-path)))
            (b (blob-at root bsha (pv/lock-path)))
            (br (if (null b) nil (pv/parse-lock-text b)))
            (hr (if (sh/file-p lp) (pv/parse-lock-text (read-file lp)) nil))
            (m (if (or (null br) (null hr)) (map) (shared-debt (map-keys br) br hr (map)))))
-      (vec (at ctx 0) (at ctx 1) (at ctx 2) (at ctx 3) (at ctx 4) (at ctx 5) m (lay/old-layout-p b))))
+      (vec (at ctx 0) (at ctx 1) (at ctx 2) (at ctx 3) (at ctx 4) (at ctx 5) m (at ctx 7) (if (null br) (map) br)
+           (at ctx 9) (at ctx 10) (at ctx 11) (parse-unlinked (or (blob-at root bsha (unlinked-path)) "")) (at ctx 13)
+           (at ctx 14) (at ctx 15) (at ctx 16) (at ctx 17) (new-records snap (blob-at root bsha (records-path))) (lay/old-layout-p b))))
 
   ;; True iff the candidate has path p, as a file or as a lockfile row.
   (def- in-head-p ((snap str) (head-reg (map str any)) (p str)) -> bool !fs-ro
@@ -2555,18 +3440,18 @@
            (equal (get base-reg o) (get head-reg n)) (equal old-raw (read-file abs)))))
 
   ;; True iff run_verify.aln registers p as generator output, or p is exempt as one.
-  (def- counts-generated-p ((p str) (sc (vec any)) (ext (map str bool))) -> bool
+  (def- counts-generated-p ((p str) (sc (vec any)) (ext (map str str))) -> bool
     (or (has ext p) (generated-lean-p p (at sc 7) (at sc 4) ext t)))
 
   ;; True iff a move turns proof o into generator output at n. Its bytes are equal, so only the registration can differ, and
   ;; each side is judged with its own. As for a proof in place, a new registration is enough, with or without a banner.
-  (def- newly-generated-p ((snap str) (ctx (vec any)) (base-ext (map str bool)) (o str) (n str)) -> bool !fs-ro
+  (def- newly-generated-p ((snap str) (ctx (vec any)) (base-ext (map str str)) (o str) (n str)) -> bool !fs-ro
     (let ((sc (scan-lean-file (norm-lf (read-file (sh/path-join snap n))))))
       (and (counts-generated-p n sc (at ctx 4)) (not (counts-generated-p o sc base-ext)))))
 
   ;; Why the candidate may not do what it does with listed proof o, or nil. While the base has the old path, the proof
   ;; stays there under the ordinary rules or moves unchanged, and only debt may retire. After that the old path is closed.
-  (def- listed-move-error ((root str) (snap str) (bsha str) (ctx (vec any)) (base-ext (map str bool)) (base-reg (map str any)) (head-reg (map str any)) (o str)) -> (? str) (!fs-ro !exec)
+  (def- listed-move-error ((root str) (snap str) (bsha str) (ctx (vec any)) (base-ext (map str str)) (base-reg (map str any)) (head-reg (map str any)) (o str)) -> (? str) (!fs-ro !exec)
     (let* ((n (lay/new-home o)) (ho (in-head-p snap head-reg o)) (hn (in-head-p snap head-reg n)))
       (cond
         ((not (has base-reg o)) (if ho (cat "moved proof cannot return to its old path: " o) nil))
@@ -2579,7 +3464,7 @@
         (t (cat "listed proof is missing from both paths: " o " and " n)))))
 
   ;; Judge every listed proof, whatever its role, before the ordinary rules for added and deleted rows.
-  (def- check-listed-moves ((root str) (snap str) (bsha str) (ctx (vec any)) (base-ext (map str bool)) (base-reg (map str any)) (head-reg (map str any)) (os (list str)) (fails i64)) -> i64 (!io !fs-ro !exec)
+  (def- check-listed-moves ((root str) (snap str) (bsha str) (ctx (vec any)) (base-ext (map str str)) (base-reg (map str any)) (head-reg (map str any)) (os (list str)) (fails i64)) -> i64 (!io !fs-ro !exec)
     (if (null os)
       fails
       (let ((e (listed-move-error root snap bsha ctx base-ext base-reg head-reg (car os))))
@@ -2657,7 +3542,7 @@
                     (if (fx> moves 0)
                       moves
                       (check-tracked-inventory new head-reg
-                        (check-lock-transition root snap base (follow-moves (map-keys base-reg) base-reg head-reg (map))
+                        (check-lock-transition root snap base (renamed-all snap (follow-moves (map-keys base-reg) base-reg head-reg (map)) head-reg)
                                                head-reg ctx))))))))))
         (head-has-lock
          (cond
@@ -2684,6 +3569,431 @@
   (def- any-lib-path-p ((ps (list str))) -> bool
     (and (pairp ps) (or (s/starts-with (car ps) "lib/") (any-lib-path-p (cdr ps)))))
 
+  ;; ---- What Lean says a statement is about ----
+
+  ;; Public theorems whose statement never reaches extracted code, as Lean sees it: one `path theorem` per line. It can only
+  ;; shrink.
+  (def- unlinked-path () -> str "bench/verify/provenance/unlinked_theorems.txt")
+
+  ;; Names listed for path p.
+  (def- names-at ((m (map str (list str))) (p str)) -> (list str) (if (has m p) (get m p) nil))
+
+  ;; Parse the list into path -> names. `list-error` reports a line of another shape and a repeated one.
+  (def- parse-unlinked ((txt str)) -> (map str (list str)) (unlinked-rows (s/split-lines (norm-lf txt)) (map)))
+
+  ;; Why txt is no list with one line per theorem, or nil. Every line counts, so none may be repeated or malformed.
+  (def- list-error ((txt str)) -> (? str)
+    (let ((e (row-error (s/split-lines (norm-lf txt)) (map)))) (if (null e) nil (cat (unlinked-path) ": " e))))
+
+  ;; First repeated or malformed line, as text, or nil.
+  (def- row-error ((lines (list str)) (seen (map str bool))) -> (? str)
+    (cond
+      ((null lines) nil)
+      ((or (equal (car lines) "") (s/starts-with (car lines) "# ")) (row-error (cdr lines) seen))
+      ((has seen (car lines)) (cat "repeated line: " (car lines)))
+      ((not (row-p (s/split-char (car lines) 32))) (cat "malformed line: " (car lines)))
+      (t (row-error (cdr lines) (put seen (car lines) t)))))
+
+  ;; True iff f holds the path of a Lean file and a name.
+  (def- row-p ((f (list str))) -> bool (and (fx= (length f) 2) (pv/lean-path-p (car f)) (fx> (len (cadr f)) 0)))
+
+  ;; list-error for the list of the tree in root, nil when it has none.
+  (def- tree-list-error ((root str)) -> (? str) !fs-ro
+    (let ((q (sh/path-join root (unlinked-path)))) (if (sh/file-p q) (list-error (read-file q)) nil)))
+
+  ;; Add one line at a time.
+  (def- unlinked-rows ((lines (list str)) (m (map str (list str)))) -> (map str (list str))
+    (cond
+      ((null lines) m)
+      ((or (equal (car lines) "") (s/starts-with (car lines) "# ")) (unlinked-rows (cdr lines) m))
+      (t
+       (let* ((f (s/split-char (car lines) 32)) (ok (fx= (length f) 2)) (k (if ok (car f) (car lines))))
+         (unlinked-rows (cdr lines) (put m k (if ok (cons (cadr f) (names-at m k)) nil)))))))
+
+  ;; True until the tree in root has its first list. Statement links are only reported then.
+  (def- no-list-p ((root str)) -> bool !fs-ro (not (sh/file-p (sh/path-join root (unlinked-path)))))
+
+  ;; The list of the tree in root, empty when it has none.
+  (def- load-unlinked ((root str)) -> (map str (list str)) !fs-ro
+    (let ((p (sh/path-join root (unlinked-path)))) (if (sh/file-p p) (parse-unlinked (read-file p)) (map))))
+
+  ;; Text of the list, sorted.
+  (def- unlinked-text ((m (map str (list str)))) -> str
+    (cat "# Public theorems whose statement never reaches extracted code, as Lean sees it. Written by run_verify.aln\n"
+         "# --statement-links all --update. Lines may only go: a new theorem must be about extracted code, or be private.\n"
+         (string-join (unlinked-lines (s/sort-strings (map-keys m)) m nil) "")))
+
+  ;; Lines for the paths ks.
+  (def- unlinked-lines ((ks (list str)) (m (map str (list str))) (acc (list str))) -> (list str)
+    (if (null ks) (reverse acc) (unlinked-lines (cdr ks) m (row-lines (car ks) (s/sort-strings (get m (car ks))) acc))))
+
+  ;; Push one line per name of path p.
+  (def- row-lines ((p str) (ns (list str)) (acc (list str))) -> (list str)
+    (if (null ns) acc (row-lines p (cdr ns) (cons (cat p " " (car ns) "\n") acc))))
+
+  ;; Strings of xs that are not in ys.
+  (def- missing-from ((xs (list str)) (ys (map str bool)) (acc (list str))) -> (list str)
+    (cond ((null xs) (reverse acc)) ((has ys (car xs)) (missing-from (cdr xs) ys acc)) (t (missing-from (cdr xs) ys (cons (car xs) acc)))))
+
+  ;; Errors for listed paths ks that are no proof of the tree, or whose names are no public theorems of it.
+  (def- unlinked-errors ((root str) (ks (list str)) (m (map str (list str))) (acc (list str))) -> (list str) !fs-ro
+    (if (null ks)
+      (reverse acc)
+      (let* ((p (car ks)) (ok (and (pv/lean-path-p p) (pv/regular-no-symlink-p root p) (pairp (get m p))))
+             (bad (if ok (missing-from (get m p) (str-set (pv/public-theorem-names (read-file (sh/path-join root p))) (map)) nil) (list p))))
+        (unlinked-errors root (cdr ks) m
+          (if (null bad) acc (cons (cat (unlinked-path) ": stale line for " (if ok (cat p " " (car bad)) p)) acc))))))
+
+  ;; Reject a list with a repeated or malformed line, and lines that the trusted base does not have, unless the theorem moved
+  ;; with its file. The first list is free.
+  (def- check-unlinked-range ((root str) (snap str) (bsha str) (ctx (vec any))) -> i64 (!io !fs-ro !exec)
+    (let ((e (tree-list-error snap)) (old (blob-at root bsha (unlinked-path))))
+      (cond
+        ((not (null e)) (range-fail (str e)))
+        ((null old) 0)
+        ((not (sh/file-p (sh/path-join snap (unlinked-path)))) (range-fail (cat "cannot delete " (unlinked-path))))
+        (t (check-unlinked-paths (s/sort-strings (map-keys (at ctx 11))) (at ctx 11) (at ctx 12) (gone-names snap (map-keys (at ctx 12)) (at ctx 12) (map)) 0)))))
+
+  ;; Judge the lines of each path in ks against those of the base. gone holds the names of removed files by file name.
+  (def- check-unlinked-paths ((ks (list str)) (head (map str (list str))) (base (map str (list str))) (gone (map str (list str))) (fails i64)) -> i64 !io
+    (if (null ks)
+      fails
+      (let* ((p (car ks)) (new (missing-from (get head p) (str-set (names-at gone (sh/basename p)) (str-set (names-at base p) (map))) nil)))
+        (check-unlinked-paths (cdr ks) head base gone
+          (if (null new)
+            fails
+            (fx+ fails (range-fail (cat "new line in " (unlinked-path) ": " p " " (car new) "; prove it about extracted code, or make a helper lemma private"))))))))
+
+  ;; File name -> names listed at the base for files of that name that are gone, so that a theorem can move with its file.
+  (def- gone-names ((snap str) (ks (list str)) (base (map str (list str))) (m (map str (list str)))) -> (map str (list str)) !fs-ro
+    (cond
+      ((null ks) m)
+      ((sh/file-p (sh/path-join snap (car ks))) (gone-names snap (cdr ks) base m))
+      (t (let ((b (sh/basename (car ks)))) (gone-names snap (cdr ks) base (put m b (append (get base (car ks)) (names-at m b))))))))
+
+  ;; Lean program that judges compiled modules. Each argument is `module|extracted,modules|begin-end,lines`. It prints
+  ;; `L theorem definition` when a statement reaches an extracted definition through hand-written ones, else `U theorem`.
+  (def- links-program () -> str
+    (string-join
+      (list "import Lean.Class" "import Lean.DeclarationRange" "import Lean.ProjFns" "import Lean.Util.FoldConsts" "open Lean"
+            "structure Job where" "  env : Environment" "  mod : Name" "  ext : Array Name" "  blocks : Array (Prod Nat Nat)"
+            "def Job.modOf (j : Job) (n : Name) : Name :="
+            "  match j.env.getModuleIdxFor? n with"
+            "  | some i => j.env.header.moduleNames[i.toNat]!"
+            "  | none => .anonymous"
+            "def Job.lineOf (j : Job) (n : Name) : Option Nat := (declRangeExt.find? j.env n).map (fun r => r.range.pos.line)"
+            "def Job.isInstance (j : Job) (t : Expr) : Bool :="
+            "  match t.getForallBody.getAppFn with"
+            "  | .const k _ => isClass j.env k"
+            "  | _ => false"
+            "-- A written, non-instance `def` of an extracted module or block. Types and what Lean derives do not count."
+            "def Job.isTarget (j : Job) (n : Name) : Bool := Id.run do"
+            "  let some (.defnInfo d) := j.env.find? n | return false"
+            "  let some l := j.lineOf n | return false"
+            "  if j.isInstance d.type || j.env.isProjectionFn n then return false"
+            "  let m := j.modOf n"
+            "  return j.ext.contains m || (m == j.mod && j.blocks.any fun (b, e) => b < l && l < e)"
+            "-- What the meaning of a hand-written constant rests on. Proofs are not followed."
+            "def Job.next (j : Job) (n : Name) : Array Name :="
+            "  let m := j.modOf n"
+            "  if m.getRoot == `Init || j.ext.contains m then #[] else"
+            "  match j.env.find? n with"
+            "  | some (.defnInfo d) => d.type.getUsedConstants ++ d.value.getUsedConstants"
+            "  | some (.opaqueInfo d) => d.type.getUsedConstants ++ d.value.getUsedConstants"
+            "  | some (.inductInfo d) => d.type.getUsedConstants ++ d.ctors.toArray.flatMap fun k =>"
+            "      ((j.env.find? k).map (fun c => c.type.getUsedConstants)).getD #[]"
+            "  | some (.ctorInfo d) => #[d.induct]"
+            "  | some (.recInfo d) => d.all.toArray"
+            "  | _ => #[]"
+            "partial def Job.reach (j : Job) (wl : List Name) (seen : NameSet) : Option Name :="
+            "  match wl with"
+            "  | [] => none"
+            "  | n :: r =>"
+            "    if seen.contains n then j.reach r seen"
+            "    else if j.isTarget n then some n"
+            "    else j.reach ((j.next n).toList ++ r) (seen.insert n)"
+            "-- What the proof of a constant rests on. Extracted modules are compiled without their proofs and are not followed."
+            "def Job.parts (j : Job) (c : ConstantInfo) : Array Name :="
+            "  let v := ((c.value? (allowOpaque := true)).map (fun e => e.getUsedConstants)).getD #[]"
+            "  let k := match c with"
+            "    | .inductInfo d => d.ctors.toArray.flatMap fun k => ((j.env.find? k).map (fun c => c.type.getUsedConstants)).getD #[]"
+            "    | _ => #[]"
+            "  c.type.getUsedConstants ++ v ++ k"
+            "partial def Job.unproved (j : Job) (wl : List Name) (seen : NameSet) : Prod (Option Name) NameSet :="
+            "  match wl with"
+            "  | [] => (none, seen)"
+            "  | n :: r =>"
+            "    if seen.contains n then j.unproved r seen"
+            "    else if [`sorryAx, `Lean.ofReduceBool, `Lean.ofReduceNat, `Lean.trustCompiler].contains n then (some n, seen)"
+            "    else"
+            "      let m := j.modOf n"
+            "      if [`Init, `Std, `Lean].contains m.getRoot || j.ext.contains m then j.unproved r (seen.insert n)"
+            "      else match j.env.find? n with"
+            "        | some (.axiomInfo _) => (some n, seen)"
+            "        | some c => j.unproved ((j.parts c).toList ++ r) (seen.insert n)"
+            "        | none => j.unproved r (seen.insert n)"
+            "def bad {a : Type} (s : String) : IO a := throw (IO.userError s)"
+            "def judge (line : String) : IO Unit := do"
+            "  let [m, ext, blocks] := line.splitOn \"|\" | bad s!\"bad job: {line}\""
+            "  let parts (s : String) := ((s.splitOn \",\").filter (fun x => x != \"\")).toArray"
+            "  let bs <- (parts blocks).mapM fun p => match (p.splitOn \"-\").map String.toNat? with"
+            "    | [some x, some y] => pure (x, y)"
+            "    | _ => bad s!\"bad range: {p}\""
+            "  let env <- importModules #[{ module := m.toName }] {} 0"
+            "  let j : Job := { env, mod := m.toName, ext := (parts ext).map String.toName, blocks := bs }"
+            "  for e in j.ext do"
+            "    if (env.getModuleIdx? e).isNone then bad s!\"{m} does not import {e}\""
+            "  let some idx := env.getModuleIdx? j.mod | bad s!\"no module {m}\""
+            "  IO.println s!\"M {m}\""
+            "  let mut seen : NameSet := {}"
+            "  for n in env.header.moduleData[idx.toNat]!.constNames do"
+            "    if let some (.thmInfo t) := env.find? n then"
+            "      if !isPrivateName n && !n.isInternalDetail && !env.isProjectionFn n && (j.lineOf n).isSome then"
+            "        match j.reach t.type.getUsedConstants.toList {} with"
+            "        | some d => IO.println s!\"L {n} {d}\""
+            "        | none => IO.println s!\"U {n}\""
+            "        let (a, s) := j.unproved [n] seen"
+            "        seen := s"
+            "        if let some a := a then IO.println s!\"A {n} {a}\""
+            "  IO.println s!\"E {m}\""
+            "def main (jobs : List String) : IO UInt32 := do"
+            "  initSearchPath (<- findSysroot)"
+            "  jobs.forM judge"
+            "  return 0"
+            "")
+      "\n"))
+
+  ;; True iff Lean must judge the theorems of file rel: it claims to be about extracted code, or holds some of it.
+  (def- judged-p ((rel str) (sc (vec any)) (role str)) -> bool
+    (or (extracted-tier-p (canon-tier (raw-tag sc))) (s/starts-with role "extract:")))
+
+  ;; Names of the extracted modules that file rel with imports imps reaches, as Lean knows them when all modules lie side by
+  ;; side.
+  (def- extracted-modules ((root str) (rel str) (imps (list str)) (ctx (vec any))) -> (list str) !fs-ro
+    (stems (at (reach-modules root rel imps ctx) 0) nil))
+
+  ;; Module names of the files ps.
+  (def- stems ((ps (list str)) (acc (list str))) -> (list str) (if (null ps) acc (stems (cdr ps) (cons (lean-stem (car ps)) acc))))
+
+  ;; `begin-end` ranges of the inline blocks.
+  (def- block-ranges ((bs (list i64)) (es (list i64)) (acc (list str))) -> (list str)
+    (if (or (null bs) (null es)) (reverse acc) (block-ranges (cdr bs) (cdr es) (cons (cat (str (car bs)) "-" (str (car es))) acc))))
+
+  ;; Argument of the Lean program for proof rel compiled as module mod.
+  (def- link-job ((root str) (rel str) (mod str) (sc (vec any)) (ctx (vec any))) -> str !fs-ro
+    (cat mod "|" (string-join (extracted-modules root rel (at sc 6) ctx) ",") "|" (string-join (block-ranges (at sc 4) (at sc 5) nil) ",")))
+
+  ;; Lean output -> module name -> (linked . unlinked) theorem names, for each part that ends in `E module`. `<module> axiom`
+  ;; maps to a theorem whose proof is missing or rests on an axiom, and that axiom.
+  (def- judged-names ((lines (list str)) (mod str) (l (list str)) (u (list str)) (m (map str any))) -> (map str any)
+    (if (null lines)
+      m
+      (let* ((x (car lines)) (k (if (fx> (len x) 2) (sub x 0 2) "")) (f (if (equal k "") nil (s/split-char x 32))))
+        (cond
+          ((equal k "M ") (judged-names (cdr lines) (cadr f) nil nil m))
+          ((equal k "L ") (judged-names (cdr lines) mod (cons (cadr f) l) u m))
+          ((equal k "U ") (judged-names (cdr lines) mod l (cons (cadr f) u) m))
+          ((equal k "A ") (judged-names (cdr lines) mod l u (put m (cat mod " axiom") (cat (cadr f) " rests on " (nth 2 f)))))
+          ((and (equal k "E ") (equal (cadr f) mod)) (judged-names (cdr lines) "" nil nil (put m mod (cons l u))))
+          (t (judged-names (cdr lines) mod l u m))))))
+
+  ;; Why proof rel fails, or nil. j holds what Lean said about it, (linked . unlinked), and listed its names in the unlinked
+  ;; list. ax is the theorem that Lean found unproved, or nil.
+  (def- link-error ((rel str) (raw str) (j any) (ax any) (listed (list str))) -> (? str)
+    (if (or (null j) ax)
+      (cat rel ": " (if ax (cat "no complete proof: " (str ax)) "Lean did not judge it"))
+      (let* ((un (s/sort-strings (cdr j))) (has-l (s/sort-strings listed)) (new (missing-from un (str-set listed (map)) nil)) (stale (missing-from has-l (str-set un (map)) nil)))
+        (cond
+          ((not (equal (s/sort-strings (append (car j) un)) (pv/public-theorem-names raw))) (cat rel ": Lean and the text scan see different public theorems"))
+          ((null (car j)) (cat rel ": no public theorem statement reaches an extracted definition"))
+          ((pairp new)
+           (cat rel ": " (str (length new)) " public theorem(s) never reach extracted code and are not in " (unlinked-path) ": " (string-join (first-n new 3) ", ")
+                "; prove them about it, or make a helper lemma private"))
+          ((pairp stale) (cat rel ": " (car stale) " reaches extracted code now; remove its line from " (unlinked-path)))
+          ((not (equal un has-l)) (cat rel ": a line is repeated in " (unlinked-path)))
+          (t nil)))))
+
+  ;; Whether --verify-acr-file must judge the statements of file path: #(rel scan ctx no-list list-error root), or nil for a file that makes no claim
+  ;; about extracted code, or that is no file of a whole tree with a proof_value.lock.
+  (def link-plan ((root (? str)) (path str)) -> any (!fs-ro !exec)
+    (let* ((rp (if (null root) nil (sh/realpath root))) (ap (if (null rp) nil (sh/realpath path))) (rel (if (null ap) nil (canonical-rel rp ap))))
+      (if (or (null rel) (not (pv/lean-path-p rel)))
+        nil
+        (let* ((sc (scan-lean-file (norm-lf (read-file path)))) (lp (sh/path-join (or root "") (pv/lock-path))) (reg (if (sh/file-p lp) (pv/parse-lock-text (read-file lp)) nil)))
+          (if (and (not (null reg)) (judged-p rel sc (role-in reg rel))) (vec rel sc (load-repo-ctx (or root "")) (no-list-p (or root "")) (tree-list-error (or root "")) (or root "")) nil)))))
+
+  ;; Judge the proof of plan, compiled from raw to <dir>/<mod>.olean beside its imports: ('ok . summary) or ('err . why).
+  (def link-check ((plan (vec any)) (raw str) (dir str) (mod str) (lean-bin str) (tsecs i64)) (!fs !exec)
+    (let* ((src (sh/path-join dir "alien_statement_links.lean")) (_w (write-file src (links-program))) (rel (at plan 0))
+           (r (sh/exec-timeout tsecs (list (cons "LEAN_PATH" dir)) (list lean-bin "--run" src (link-job (at plan 5) rel mod (at plan 1) (at plan 2))) ""))
+           (js (judged-names (s/split-lines (at r 1)) "" nil nil (map))) (j (if (has js mod) (get js mod) nil)) (ax (let ((k (cat mod " axiom"))) (if (has js k) (get js k) nil))))
+      (if (not (fx= (at r 0) 0))
+        (cons 'err (cat rel ": statement link check failed: " (s/trim (cat (at r 1) (at r 2)))))
+        (let ((e (or (at plan 4) (link-error rel raw j ax (if (and (at plan 3) j) (cdr j) (names-at (at (at plan 2) 11) rel))))))
+          (if (null e) (cons 'ok (link-summary rel j)) (cons 'err e))))))
+
+  ;; One line for a proof that passed.
+  (def- link-summary ((rel str) (j any)) -> str
+    (cat rel ": " (str (length (car j))) " statement(s) reach extracted code, " (str (length (cdr j))) " listed as unlinked"))
+
+  ;; Proofs that `verify` always passes to --verify-acr-file by name. That run judges their statements. segs are the
+  ;; commands that rv_mk_wiring.aln finds to run unconditionally. Any other spelling only means that the proof is judged again.
+  (def- acr-verified ((segs (list str)) (m (map str bool))) -> (map str bool)
+    (if (null segs)
+      m
+      (let* ((x (s/trim (car segs))) (cmd "./bench/verify/run_verify.aln ") (f (or (acr-operand x (cat cmd "--lean \"$$LEAN_BIN\" ")) (acr-operand x cmd))))
+        (acr-verified (cdr segs) (if (null f) m (put m f t))))))
+
+  ;; The same with the files that the cryptography gate, run by one of the commands segs, passes on. It requires every path
+  ;; of its list `required-lean-files` and gives each one to --verify-acr-file.
+  (def- full-compiles ((root str) (segs (list str))) -> (map str bool) (!fs-ro !exec)
+    (let* ((p "tests/crypto/run_verify_crypto.aln") (m (acr-verified segs (map))) (raw (if (ends-one-p segs (cat "build/alien-run --lib-dir lib " p)) (text-at root "" p) nil))
+           (pr (if (null raw) (vec 'none nil) (try-parse-lisp raw))) (ls (if (eq (at pr 0) 'ok) (lists-of 'required-lean-files (at pr 1) nil) nil)))
+      (if (fx= (length ls) 1) (str-set (car ls) m) m)))
+
+  ;; Bodies of the functions nm among the top-level forms that are plain lists of strings. Any other body counts as empty.
+  (def- lists-of ((nm sym) (forms any) (acc (list any))) -> (list any)
+    (if (not (pairp forms))
+      acc
+      (let* ((f (car forms)) (x (if (pairp f) (last-form f) nil)))
+        (lists-of nm (cdr forms)
+          (if (and (pairp f) (member (car f) '(def def-)) (eq (form-at f 1) nm))
+            (cons (if (and (null (form-at f 2)) (pairp x) (eq (car x) 'list) (all-strings-p (cdr x))) (cdr x) nil) acc)
+            acc)))))
+
+  ;; True iff one of the commands segs is cmd, also after settings of variables.
+  (def- ends-one-p ((segs (list str)) (cmd str)) -> bool
+    (and (pairp segs) (or (equal (s/trim (car segs)) cmd) (equal (s/trim (car segs)) (cat "PATH=\"$(TOOL_PATH)\" " cmd)) (ends-one-p (cdr segs) cmd))))
+
+  ;; Proof that the whole command x passes to --verify-acr-file after the exact text cmd, or nil.
+  (def- acr-operand ((x str) (cmd str)) -> (? str)
+    (let ((h (cat cmd "--verify-acr-file ")))
+      (if (and (s/starts-with x h) (fx= (scan-path-end x (len h) (len x)) (len x)) (pv/lean-path-p x)) (sub x (len h) (len x)) nil)))
+
+  ;; Judged files among files, as #(rel scan). The paths in skip are left out.
+  (def- judged-files ((root str) (files (list str)) (ctx (vec any)) (skip (map str bool)) (acc (list any))) -> (list any) !fs-ro
+    (if (null files)
+      (reverse acc)
+      (let* ((rel (car files)) (sc (scan-lean-file (norm-lf (read-file (sh/path-join root rel))))))
+        (judged-files root (cdr files) ctx skip
+          (if (and (judged-p rel sc (role-in (at ctx 7) rel)) (not (has skip rel))) (cons (vec rel sc) acc) acc)))))
+
+  ;; Module graph below the files wl: path -> paths it imports. An import that is no single file maps to itself with `?`.
+  (def- module-graph ((root str) (wl (list str)) (idx (map str (list str))) (g (map str (list str)))) -> (map str (list str)) !fs-ro
+    (cond
+      ((null wl) g)
+      ((has g (car wl)) (module-graph root (cdr wl) idx g))
+      ((s/ends-with (car wl) "?") (module-graph root (cdr wl) idx (put g (car wl) (list (car wl)))))
+      (t
+       (let ((ds (module-deps idx (car wl) (pv/import-names (read-file (sh/path-join root (car wl)))) nil)))
+         (module-graph root (append ds (cdr wl)) idx (put g (car wl) ds))))))
+
+  ;; Paths of the imports imps of file rel outside Lean itself.
+  (def- module-deps ((idx (map str (list str))) (rel str) (imps (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null imps) acc)
+      ((core-module-p (car imps)) (module-deps idx rel (cdr imps) acc))
+      (t (module-deps idx rel (cdr imps) (cons (or (find-module idx rel (car imps)) (cat (car imps) "?")) acc)))))
+
+  ;; Paths of todo whose imports are all done, or those that are not.
+  (def- ready-files ((todo (list str)) (g (map str (list str))) (done (map str bool)) (want bool) (acc (list str))) -> (list str)
+    (if (null todo)
+      (reverse acc)
+      (ready-files (cdr todo) g done want (if (eq want (subset-strs-p (get g (car todo)) done)) (cons (car todo) acc) acc))))
+
+  ;; Compile the files todo in import order, jobs at a time, to <dir>/<name>.olean. Returns the first error, or nil.
+  (def- compile-modules ((root str) (dir str) (lean-bin str) (todo (list str)) (g (map str (list str))) (done (map str bool)) (reg (map str str)) (jobs i64) (tsecs i64)) -> (? str) (!io !fs !exec !actors !try)
+    (let ((now (ready-files todo g done t nil)))
+      (cond
+        ((null todo) nil)
+        ((null now) (cat "an import resolves to no single file of the tree, or is circular: " (car todo)))
+        (t
+         (let ((e (first-failure (sh/run-parallel jobs (compile-specs root dir lean-bin now reg tsecs nil)))))
+           (if e e (compile-modules root dir lean-bin (ready-files todo g done nil nil) g (str-set now done) reg jobs tsecs)))))))
+
+  ;; Write each source below dir and describe its compilation. A hand-written module compiles in full, because no target of
+  ;; `verify` is known to do it. An extracted one only lends its definitions, so `debug.proofAsSorry` skips the
+  ;; proofs of its generated theorems. Nothing else ever reads these modules.
+  (def- compile-specs ((root str) (dir str) (lean-bin str) (files (list str)) (reg (map str str)) (tsecs i64) (acc (list any))) -> (list any) !fs
+    (if (null files)
+      (reverse acc)
+      (let* ((p (car files)) (src (sh/path-join dir (sh/basename p))) (_w (write-file src (read-file (sh/path-join root p)))))
+        (compile-specs root dir lean-bin (cdr files) reg tsecs
+          (cons (vec p (append (list lean-bin "--tstack=8192") (append (if (extraction-p p reg) (list "-Ddebug.proofAsSorry=true") nil) (list "-R" dir "-o" (cat (sub src 0 (fx- (len src) 5)) ".olean") src))) (list (cons "LEAN_PATH" dir)) nil tsecs) acc)))))
+
+  ;; First failed result #(id rc out err ms), as text, or nil.
+  (def- first-failure ((rs (list any))) -> (? str)
+    (cond ((null rs) nil) ((fx= (at (car rs) 1) 0) (first-failure (cdr rs))) (t (cat (at (car rs) 0) ": lean exited " (str (at (car rs) 1)) ": " (s/trim (cat (at (car rs) 2) (at (car rs) 3)))))))
+
+  ;; Split fs into chunks of n and describe one run of the Lean program for each.
+  (def- judge-specs ((root str) (fs (list any)) (ctx (vec any)) (n i64) (argv (list str)) (dir str) (tsecs i64) (acc (list any))) -> (list any) !fs-ro
+    (if (null fs)
+      (reverse acc)
+      (judge-specs root (drop-n fs n) ctx n argv dir tsecs
+        (cons (vec (at (car fs) 0) (append argv (chunk-jobs root fs n ctx nil)) (list (cons "LEAN_PATH" dir)) nil tsecs) acc))))
+
+  ;; Arguments for the first n files.
+  (def- chunk-jobs ((root str) (fs (list any)) (n i64) (ctx (vec any)) (acc (list str))) -> (list str) !fs-ro
+    (if (or (null fs) (fx<= n 0)) (reverse acc) (chunk-jobs root (cdr fs) (fx- n 1) ctx (cons (link-job root (at (car fs) 0) (lean-stem (at (car fs) 0)) (at (car fs) 1) ctx) acc))))
+
+  ;; xs without its first n elements.
+  (def- drop-n ((xs (list any)) (n i64)) -> (list any) (if (or (null xs) (fx<= n 0)) xs (drop-n (cdr xs) (fx- n 1))))
+
+  ;; Output lines of every result.
+  (def- output-lines ((rs (list any)) (acc (list str))) -> (list str)
+    (if (null rs) acc (output-lines (cdr rs) (append (s/split-lines (at (car rs) 2)) acc))))
+
+  ;; Report each file by what Lean said in js, or with update rewrite its names in m. Returns (failures . m).
+  (def- report-links ((root str) (fs (list any)) (js (map str any)) (m (map str (list str))) (update bool) (fails i64)) (!io !fs-ro)
+    (if (null fs)
+      (cons fails m)
+      (let* ((rel (at (car fs) 0)) (mod (lean-stem rel)) (raw (read-file (sh/path-join root rel))) (j (if (has js mod) (get js mod) nil)) (un (if (null j) nil (cdr j)))
+             (ax (let ((k (cat mod " axiom"))) (if (has js k) (get js k) nil))) (e (link-error rel raw j ax (if (or update (no-list-p root)) un (names-at m rel)))))
+        (progn
+          (if (null e) (print (cat "  [OK] " (link-summary rel j))) (print-err (cat "  [FAIL] " e)))
+          (report-links root (cdr fs) js (if (and update (null e)) (if (null un) (del m rel) (put m rel un)) m) update (if (null e) fails (fx+ fails 1)))))))
+
+  ;; Compile the judged files that scope selects and ask Lean what their statements are about. scope is `all`, a path, or
+  ;; `unverified`: every one that `verify` does not plainly pass to --verify-acr-file. With update the list is rewritten.
+  (def run-statement-links ((root str) (scope str) (update bool) (lean-bin (? str)) (jobs i64) (tsecs i64)) -> i64 (!io !fs !exec !actors !try)
+    (let* ((ctx (load-repo-ctx root)) (all (collect-all-lean-files root (at ctx 0))) (sel (or (equal scope "all") (equal scope "unverified")))
+           (le (if update nil (tree-list-error root)))
+           (fs (judged-files root (if sel all (if (member scope all) (list scope) nil)) ctx (if (equal scope "unverified") (full-compiles root (at ctx 5)) (map)) nil))
+           (dir (if (or (null fs) (null lean-bin)) nil (sh/mktemp-dir "statement_links"))))
+      (cond
+        ((null fs) (progn (print-err (cat "[FAIL] statement-links: no proof over extracted code in " scope)) 1))
+        ((not (null le)) (progn (print-err (cat "[FAIL] statement-links: " (str le))) 1))
+        ((null lean-bin) (progn (print-err "[FAIL] statement-links: lean not found") 1))
+        ((null dir) (progn (print-err "[FAIL] statement-links: cannot create a temporary directory") 1))
+        (t (let ((rc (judge-in root dir fs ctx (str lean-bin) update jobs tsecs))) (progn (sh/rm-rf dir) rc))))))
+
+  ;; First path of ps whose file name an earlier one has, or nil. All modules compile into one directory.
+  (def- same-name ((ps (list str)) (seen (map str bool))) -> (? str)
+    (cond ((null ps) nil) ((has seen (sh/basename (car ps))) (car ps)) (t (same-name (cdr ps) (put seen (sh/basename (car ps)) t)))))
+
+  ;; Paths of the judged files fs.
+  (def- first-fields ((fs (list any)) (acc (list str))) -> (list str)
+    (if (null fs) acc (first-fields (cdr fs) (cons (at (car fs) 0) acc))))
+
+  ;; run-statement-links for the files fs inside the scratch directory dir.
+  (def- judge-in ((root str) (dir str) (fs (list any)) (ctx (vec any)) (lean-bin str) (update bool) (jobs i64) (tsecs i64)) -> i64 (!io !fs !exec !actors !try)
+    (let* ((t0 (sys-time-ns)) (g (module-graph root (first-fields fs nil) (at ctx 9) (map)))
+           (twin (same-name (map-keys g) (map)))
+           (e0 (if twin (cat "two modules share the name of " twin) (compile-modules root dir lean-bin (s/sort-strings (map-keys g)) g (map) (at ctx 4) jobs tsecs))) (t1 (sys-time-ns)))
+      (if e0
+        (progn (print-err (cat "[FAIL] statement-links: " e0)) 1)
+        (let* ((src (sh/path-join dir "alien_statement_links.lean")) (_w (write-file src (links-program)))
+               (rs (sh/run-parallel jobs (judge-specs root fs ctx (fx+ (fx/ (length fs) (fx* jobs 2)) 1) (list lean-bin "--run" src) dir tsecs nil)))
+               (e1 (first-failure rs)))
+          (if e1
+            (progn (print-err (cat "[FAIL] statement-links: " e1)) 1)
+            (let* ((r (report-links root fs (judged-names (output-lines rs nil) "" nil nil (map)) (at ctx 11) update 0)) (secs (lambda ((a i64) (b i64)) -> str (cat (str (fx/ (fx- b a) 1000000000)) " s"))))
+              (progn
+                (if (and update (fx= (car r) 0)) (write-file (sh/path-join root (unlinked-path)) (unlinked-text (cdr r))) nil)
+                (if (fx= (car r) 0)
+                  (progn (print (cat "[PASS] statement-links: " (str (length fs)) " proof(s), " (str (length (map-keys g))) " module(s) compiled in " (secs t0 t1) ", judged in " (secs t1 (sys-time-ns)))) 0)
+                  (progn (print-err (cat "[FAIL] statement-links: " (str (car r)) " proof(s)")) 1)))))))))
+
   ;; Snapshot the staged index itself, never the working tree or an untracked overlay.
   (def- resolve-head (root ref) !exec
     (cond
@@ -2698,6 +4008,40 @@
     (let* ((base-argv (list "git" "-C" root "-c" "core.quotePath=false" "diff" "-z" "-M20%" "--name-status" "--diff-filter=R" base-sha))
            (mid (if (null head-sha) base-argv (append base-argv (list head-sha)))))
       (sh/exec-cmd (append mid (list "--" "bench/verify" "lib")) "")))
+
+  ;; A mirror that this range moves must stay on the list, or the proof about it would suddenly count as one about shipped
+  ;; code. A move within the module's name needs nothing.
+  (def- check-mirrors ((root str) (snap str) (bsha str) (hsha (? str)) (ctx (vec any))) -> i64 (!io !fs-ro !exec)
+    (let* ((old (module-ids (library-at root bsha) (map))) (new (module-ids (library-at root hsha) (map)))
+           (gone (missing-from (kept-ids (map-keys (at ctx 17)) old nil) new nil)))
+      (if (null gone)
+        0
+        (let ((r (git-diff-renames-z root bsha hsha)))
+          (fx+ (all-fail (dead-mirrors (kept-ids (tree-mirrors snap) old nil) new nil) 0)
+               (all-fail (lost-mirrors (split-nul (at r 1)) (str-set gone (map)) (at ctx 17) nil) 0))))))
+
+  ;; Files below lib/ at commit sha, or in the index.
+  (def- library-at ((root str) (sha (? str))) -> (list str) !exec
+    (split-nul (at (sh/exec-cmd (append (list "git" "-C" root) (if (null sha) (list "ls-files" "-z" "--" "lib") (list "ls-tree" "-r" "-z" "--name-only" (str sha) "--" "lib"))) "") 1)))
+
+  ;; Paths ps whose module is in ids.
+  (def- kept-ids ((ps (list str)) (ids (map str bool)) (acc (list str))) -> (list str)
+    (cond ((null ps) acc) ((has ids (module-id (car ps))) (kept-ids (cdr ps) ids (cons (car ps) acc))) (t (kept-ids (cdr ps) ids acc))))
+
+  ;; Complaints about each rename in the git output toks whose old module is in gone and whose new one is not in mi.
+  (def- lost-mirrors ((toks (list str)) (gone (map str bool)) (mi (map str bool)) (acc (list str))) -> (list str)
+    (cond
+      ((or (null toks) (null (cddr toks))) acc)
+      ((not (s/starts-with (car toks) "R")) (lost-mirrors (cdr toks) gone mi acc))
+      (t
+       (let ((o (cadr toks)) (n (nth 2 toks)))
+         (lost-mirrors (cdr (cddr toks)) gone mi
+           (if (and (has gone (module-id o)) (not (has mi (module-id n))))
+             (cons (cat "the mirror " o " moved to " n ". Put the new path into mirror-manifest in bench/verify/rv_provenance.aln, or proofs about it would count as proofs about shipped code") acc)
+             acc))))))
+
+  ;; Report each message and count them.
+  (def- all-fail ((msgs (list str)) (n i64)) -> i64 !io (if (null msgs) n (all-fail (cdr msgs) (fx+ n (range-fail (car msgs))))))
 
   ;; CLI entry for `--provenance-ratchet <base-ref>` (with optional `--head <head-ref>` immutable snapshot).
   (def run-provenance-ratchet ((root str) (base-ref str) (head-ref (? str))) -> i64 (!io !fs !exec !try)
@@ -2740,11 +4084,12 @@
                                (pins-chg (filter-paths chg-all 'pins (map) nil))
                                (a-res (ratchet-check-added snap added ctx (map) (tree-check root bsha hsha snap ctx modded)))
                                (rn-res (ratchet-check-renames root snap bsha base-rv-ext renames ctx (at a-res 1) (at a-res 0)))
-                               (m-res (ratchet-check-modified root snap bsha base-rv-ext modded ctx (at rn-res 1) (at rn-res 0)))
-                               (rc-res (ratchet-check-rv-reclass root bsha base-rv-ext (at ctx 7) (map-keys (at ctx 4)) (at m-res 1) (at m-res 0)))
+                               (m-res (ratchet-check-modified root snap bsha (base-ctx ctx root bsha base-rv-ext modded) modded ctx (at rn-res 1) (at rn-res 0)))
+                               (rc-res (ratchet-check-rv-reclass root bsha base-rv-ext (at ctx 19) (map-keys (at ctx 4)) (at m-res 1) (at m-res 0)))
                                (rev-res (if (null chg-all)
                                           (vec (map) nil)
-                                          (build-reverse-dep-index snap snap-rp (collect-all-lean-files snap snap-rp) (map) (map) (map) nil)))
+                                          (let ((scans (scan-all snap (collect-all-lean-files snap snap-rp) nil)))
+                                            (build-reverse-dep-index snap snap-rp scans (import-graph scans (map)) (map) (map) (map) nil ctx (pairp (map-keys (code-set chg-all (map))))))))
                                (rev (at rev-res 0))
                                (all-tagged (at rev-res 1))
                                (deps (if (any-global-wiring-changed-p chg-all (at ctx 3))
@@ -2752,7 +4097,7 @@
                                        (collect-affected-proofs chg-all rev (at rc-res 1) (map) nil)))
                                (f2 (ratchet-check-library snap (append (split-nul (at r-add 1)) unt-l) chg-all (at rc-res 0)))
                                (f3 (ratchet-check-dependents snap deps ctx f2))
-                               (f4 (ratchet-check-standalone-pins snap snap-rp pins-chg rev f3)))
+                               (f4 (fx+ (ratchet-check-standalone-pins snap snap-rp pins-chg rev f3) (fx+ (check-unlinked-range root snap bsha ctx) (fx+ (check-records root snap bsha (s/sort-strings (map-keys (at ctx 18)))) (check-mirrors root snap bsha hsha ctx))))))
                           (if (fx= f4 0)
                             (progn
                               (print (cat "[PASS] provenance-ratchet (" base-ref (if (null head-ref) "" (cat ".." head-ref)) "): "
@@ -3629,7 +4974,8 @@
              (f1 (fx+ f0 (harness-control root path (cat ".PHONY: verify verify-ok\nverify:\n" cmd flag "\n") nil "unreachable")))
              (f2 (fx+ f1 (harness-control root path (cat good "verify-ok:\n\t@true\n") nil "overridden")))
              (f3 (fx+ f2 (harness-control root path (cat (mk-ok-hdr) cmd "--self-test\n") nil "self-test only")))
-             (f4 (fx+ f3 (harness-control root path (cat (mk-ok-hdr) cmd flag " || true\n") nil "masked exit"))))
+             (f4 (fx+ f3 (harness-control root path (cat (mk-ok-hdr) cmd flag " || true\n") nil "masked exit")))
+             (f4 (if (equal flag "--require-lean") (fx+ f4 (harness-control root path (cat (mk-ok-hdr) cmd "\n") nil "--require-lean left out")) f4)))
         (fx+ f4 (harness-controls root (cdr cases))))))
 
   ;; Run live-mode controls across all four real pinned harnesses.
@@ -3638,7 +4984,9 @@
       (list (cons "bench/verify/db_mobile/check-db-mobile-vectors.aln" "--check")
             (cons "bench/verify/ml_mobile/check-ml-mobile-vectors.aln" "--check")
             (cons "tests/ml/pure_aln_gpu_sm90a_bridge_test.aln" "--require-lean")
-            (cons "tests/run_os_formal_test.aln" "--require-lean"))))
+            (cons "tests/run_os_formal_test.aln" "--require-lean")
+            (cons "bench/verify/db_mobile/check-db-mobile-vectors.als" "--check --lean \"$$LEAN_BIN\"")
+            (cons "tests/run_os_formal_test.als" "--require-lean"))))
 
   ;; Test mandatory enforcement wiring in gate-wired-p (positive + removing each entry point independently and all together).
   (def- gate-wiring-controls ((root str)) -> i64 (!io !fs !exec)
@@ -3661,7 +5009,8 @@
                                 "build/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-ratchet \"$$PRE_PUSH_BASE\" --head HEAD"
                                 "build/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-ratchet HEAD"
                                 "build/alien-run --lib-dir lib bench/verify/audit_proof_value.aln --self-test"
-                                "build/alien-run --lib-dir lib tests/lean_provenance_test.aln"))
+                                "build/alien-run --lib-dir lib tests/lean_provenance_test.aln"
+                                "build/alien-run --lib-dir lib bench/verify/run_verify.aln --statement-links unverified"))
                (drop-line (lambda ((target str)) -> (list str)
                             (let ((lp (lambda ((self any) (xs (list str)) (acc (list str))) -> (list str)
                                         (if (null xs) (reverse acc)
@@ -3677,6 +5026,7 @@
                (f5 (fx+ f4 (chk "gate-wired-p negative: removing working-tree --provenance-ratchet HEAD fails" (drop-line (nth 4 all-lines)) nil)))
                (f6 (fx+ f5 (chk "gate-wired-p negative: removing audit_proof_value.aln --self-test fails" (drop-line (nth 5 all-lines)) nil)))
                (f7 (fx+ f6 (chk "gate-wired-p negative: removing tests/lean_provenance_test.aln fails" (drop-line (nth 6 all-lines)) nil)))
+               (f7 (fx+ f7 (chk "gate-wired-p negative: removing --statement-links fails" (drop-line (nth 7 all-lines)) nil)))
                (_r1 (sh/rm-rf gh-p))
                (f8 (fx+ f7 (chk "gate-wired-p negative: removing .github/workflows/multi-target.yml fails" all-lines nil)))
                (_y3 (write-file gh-p good-yml))
@@ -3760,6 +5110,21 @@
       (fx+ (top "a row function defined twice" "(def- h () (late))")
       (fx+ (top "an unqualified import" "(import other)")
            (top "a selective import" "(import other :only (vec))")))))))))))))))))))))))))))
+
+  ;; Every extracted module of this tree comes from files that both gates agree on, and a pin clause follows a renamed source.
+  (def- origin-controls ((root str) (tmp str)) -> i64 (!io !fs !exec)
+    (let* ((ctx (load-repo-ctx root)) (d (sh/path-join tmp "lib/os")) (_d (sh/mkdir-p d)) (_a (write-file (sh/path-join d "one.als") "")) (_b (write-file (sh/path-join d "two.aln") "")) (_c (write-file (sh/path-join d "two.als") ""))
+           (bad (unsourced (map-keys (at ctx 14)) ctx nil)) (old "(const \"lib/os/one.aln\" a)(const \"lib/os/two.aln\" b) lib/os/none.aln"))
+      (fx+ (assert-st "every extracted module has an established source" (if (null bad) (cons 'ok "") (cons 'err (string-join bad "; "))) t)
+           (fx+ (assert-bool "renamed source keeps its clause, a copy beside the source does not count" (equal (renamed-text tmp old 0 0 nil) (s/replace-all old "/one.aln" "/one.als")) t)
+                (assert-bool "a clause renamed back" (equal (renamed-text tmp "x lib/os/two.als lib/os/one.als" 0 0 nil) "x lib/os/two.als lib/os/one.als") t)))))
+
+  ;; Extracted modules among ks without a source or with a label in place of one.
+  (def- unsourced ((ks (list str)) (ctx (vec any)) (acc (list str))) -> (list str)
+    (cond
+      ((null ks) acc)
+      ((not (extraction-p (car ks) (at ctx 4))) (unsourced (cdr ks) ctx acc))
+      (t (let ((s0 (names-at (at ctx 14) (car ks)))) (unsourced (cdr ks) ctx (if (or (null s0) (broken-source s0)) (cons (cat (car ks) " " (string-join s0 ", ")) acc) acc))))))
 
   ;; Judge yml after replacing every a with b; a no-op replacement is itself a failure.
   (def- ci-case ((label str) (yml str) (a str) (b str) (want bool)) -> i64 !io
@@ -4272,7 +5637,7 @@
   ;; Enforcement wiring, CI step, base selection, harness liveness and real-theorem controls.
   (def- wave-a-controls ((root str) (tmp str)) -> i64 (!io !fs !exec)
     (fx+ (fx+ (harness-controls-all root) (gate-wiring-controls root))
-         (fx+ (ci-step-controls root) (fx+ (pre-push-base-controls root) (fx+ (gate-claim-controls root) (fx+ (coupling-controls tmp) (witness-controls root)))))))
+         (fx+ (ci-step-controls root) (fx+ (pre-push-base-controls root) (fx+ (gate-claim-controls root) (fx+ (origin-controls root tmp) (fx+ (coupling-controls tmp) (witness-controls root))))))))
 
   ;; Where a listed proof is looked up and which manifests accept it. lean_provenance_test.aln judges whole moves.
   (def- move-path-controls () -> i64 !io
@@ -4337,7 +5702,7 @@
         (progn (print-err "[FAIL] provenance-selftest: failed to create temp dir") 1)
         (let* ((d (sh/path-join tmp "bench/verify/demo"))
                (d2 (sh/path-join tmp "bench/verify/spoof"))
-               (_md (sh/mkdir-p d))
+               (_md (sh/mkdir-p d)) (_ml (sh/mkdir-p (sh/path-join tmp "lib"))) (_ms (write-file (sh/path-join tmp "lib/demo.aln") "; demo\n"))
                (_md2 (sh/mkdir-p d2))
                (_tc (write-file (sh/path-join tmp "lean-toolchain") "leanprover/lean4:v4.36.0\n"))
                (_mk (write-file (sh/path-join tmp "Makefile")
@@ -4370,7 +5735,7 @@
                            "\t./bench/verify/demo/check-demo-extraction.aln\n")))
                (_rv (write-file (sh/path-join tmp "bench/verify/run_verify.aln")
                       (cat "(def rv-crypto-modules () (rv-crypto-modules-core))\n"
-                           "(def rv-crypto-modules-core () (list (vec \"DemoExt\" 'extracted \"bench/verify/demo/DemoExtracted.lean\" nil nil)\n"
+                           "(def rv-crypto-modules-core () (list (vec \"DemoExt\" 'extracted \"bench/verify/demo/DemoExtracted.lean\" \"lib/demo.aln\" nil)\n"
                            "  (vec \"TvSpoof\" 'proof \"bench/verify/demo/TvSpoof.lean\" nil nil)\n"
                            "  (vec \"ExtPathSpoof\" 'proof \"bench/verify/demo/extracted-note.lean\" nil nil)\n"
                            "  (vec \"RvProofOnly\" 'proof \"bench/verify/demo/RvProofOnly.lean\" nil nil)\n"
@@ -4399,7 +5764,7 @@
                            "(def- xx-unused () -> str \"bench/verify/demo/CodecHandProofs.lean bench/verify/demo/HandCert.lean\")\n")))
                (_ec-unw (write-file (sh/path-join d2 "check-fake-extraction.aln")
                           "(def target () -> str \"bench/verify/spoof/DemoExtracted.lean\")\n"))
-               (_ge (write-file (sh/path-join d "DemoExtracted.lean") "-- Generated by alien-lean\n"))
+               (_ge (write-file (sh/path-join d "DemoExtracted.lean") "-- Mechanically extracted from pure Alien by alien-lean (Lean 4 Init only)\ndef demoVal : Nat := 1\n"))
                (_ge-sp (write-file (sh/path-join d2 "DemoExtracted.lean") "-- Generated by alien-lean\n"))
                (_ch (write-file (sh/path-join d "demo.h") "#define DEMO_CAP 64\n"))
                (_pn (write-file (sh/path-join d "DemoPinned.pins")
@@ -4415,7 +5780,7 @@
                (_dhx (write-file (sh/path-join d2 "cross_dir_check.lean")
                        "import BadCrossDiff\nexample : crossVal = 1 := rfl\n"))
                (_p1 (write-file (sh/path-join d "GoodExt.lean")
-                      "-- @alien-proof: extracted\nimport DemoExtracted\ntheorem t : True := trivial\n"))
+                      "-- @alien-proof: extracted\nimport DemoExtracted\ntheorem t : demoVal = 1 := rfl\n"))
                (_p2 (write-file (sh/path-join d "DemoPinned.lean")
                       "-- @alien-proof: pinned-model\n-- @alien-pins: bench/verify/demo/DemoPinned.pins\ndef demoCap : Nat := 64\n"))
                (_p3 (write-file (sh/path-join d "GoodDiff.lean")
@@ -4476,5 +5841,5 @@
                (fails (fx+ (fx+ f25 (wave-a-controls root tmp)) (fx+ (move-path-controls) (move-header-controls tmp))))
                (_rm (sh/rm-rf tmp)))
           (if (fx= fails 0)
-            (progn (print "[PASS] provenance-selftest: 705/705 checks passed") 0)
+            (progn (print "[PASS] provenance-selftest: 722/722 checks passed") 0)
             (progn (print-err (cat "[FAIL] provenance-selftest: " (str fails) " failure(s)")) 1)))))))

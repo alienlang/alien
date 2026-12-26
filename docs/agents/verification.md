@@ -19,11 +19,11 @@ Apply the [proof authoring rules](proof-authoring.md) first. Only Tier A (fresh 
 inline blocks, with per-claim semantic kills), Tier B-TV (checked certificates bound to actual compiler artifacts)
 and Tier B-DIFF (pins **and** live comparison of the proved evaluator with production) qualify. Only Tier A
 can enter production theorem totals. Tier A-QUARANTINED awaits kills. Support must be reachable from a qualifying
-claim. Debt includes uncoupled models and dead lemmas; allow no additions and drive it to zero. The three
+claim. Debt includes uncoupled models and dead lemmas; allow no additions and drive it to zero. The
 [provenance headers](../verification-and-security.md) below are metadata, not evidence grades.
 
-- **`extracted` (`@alien-proof: extracted`):** Mechanically extracted straight from the live `.aln`
-  or Typed Alien-S source via `build/alien-lean` / `alien --lean`, guarded by `make check-lean-extraction`
+- **`proof-of-extracted` (old name `extracted`):** Handwritten proofs over definitions extracted straight from the
+  live `.aln` or Typed Alien-S source via `build/alien-lean` / `alien --lean`, guarded by `make check-lean-extraction`
   ([`bench/verify/check-lean-extraction.aln`](../../bench/verify/check-lean-extraction.aln)) and
   `make verify-provenance` alongside per-suite freshness checks (`check-lean-extraction.aln --suite <name>` over
   `bench/verify/extraction_manifest.txt`, the remaining custom `check-*-extraction.aln` scripts,
@@ -31,10 +31,18 @@ claim. Debt includes uncoupled models and dead lemmas; allow no additions and dr
   `make verify-codec`, `make verify-*-checked`) so any drift between production `.aln` code and checked
   `.lean` fails CI immediately.
 - **`pinned-model`:** Check the live contract against its `.pins` manifest (for example,
-  [web pins](../../bench/verify/web/AlienWebWave7Safety.pins)). Require executable differential vectors and
+  [AlienOS model pins](../../bench/verify/os/AlienOSModel.pins)). Require executable differential vectors and
   semantic mutants. Agreement on those vectors is not a proof of equivalence on other inputs.
-- **`design-spec`:** Legacy inventory only. Do not add uncoupled files or claims. Never count these
-  models as production proofs.
+- **`proof-of-unshipped`:** The same method over a benchmark, test, fixture, example, spec mirror or reference model,
+  wherever it lives. The header names the source. Never count these files as proofs about shipped code.
+- **`design-model-only` (old name `design-spec`):** Legacy inventory only. Do not add uncoupled files or claims.
+  These files do not detect regressions in shipped `.aln` code, and the line below the tag must say so. No new
+  file may join. Never count these models as production proofs.
+- **Rule for authors and reviewers:** claim a code-bound tag only when `run_verify.aln --provenance-check` accepts
+  it and `run_verify.aln --statement-links <file>` passes. The second asks Lean whether each public statement reaches
+  extracted code. The first only reads text. If a file mixes bound and unbound claims, use `design-model-only` with the
+  notice for mixed files, and say why in the header. When you quote a
+  theorem count, say how many are bound to shipped code and how many are not.
 
 ## 3. Reusable Checked Wire Codecs & Checked-Emitter Proof-Split Pattern
 

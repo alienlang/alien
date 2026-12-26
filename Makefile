@@ -5505,6 +5505,7 @@ verify-provenance: build/alien-compiler build/alien build/alien-run
 	build/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-audit; \
 	build/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-ratchet "$$PRE_PUSH_BASE" --head HEAD; \
 	build/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-ratchet HEAD; \
+	build/alien-run --lib-dir lib bench/verify/run_verify.aln --statement-links unverified; \
 	build/alien-run --lib-dir lib bench/verify/audit_proof_value.aln --self-test; \
 	build/alien-run --lib-dir lib tests/lean_provenance_test.aln
 

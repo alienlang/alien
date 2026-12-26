@@ -390,7 +390,7 @@
          ;; 1a. Comment-only candidate manifest mention MUST be rejected (rc != 0) under One-Reader AST parity
          (_r1 (git-in wt (list "reset" "--hard" "-q" base-sha)))
          (nd-rel "bench/verify/wire_checked/NewDemoExtracted.lean")
-         (_wnd (write-file (sh/path-join wt nd-rel) "-- Mechanically extracted from pure Alien by alien-lean\n"))
+         (_wnd (write-file (sh/path-join wt nd-rel) "-- Mechanically extracted from pure Alien by alien-lean (Lean 4 Init only)\n"))
          (rv-p (sh/path-join wt "bench/verify/run_verify.aln"))
          (_wrv (write-file rv-p (cat (sh/read-file-or rv-p "") "\n;; (list \"demo\" 'extracted \"" nd-rel "\")\n")))
          (mf-orig (sh/read-file-or ext-sc ""))
@@ -464,7 +464,7 @@
          (gi0 (sh/read-file-or gi-p ""))
          (_wgi (write-file gi-p (cat gi0 "\nIgnoredFakeExtracted.lean\n")))
          (ign-p (sh/path-join wt "bench/verify/wire_checked/IgnoredFakeExtracted.lean"))
-         (_wign (write-file ign-p "-- Mechanically extracted from pure Alien by alien-lean\n"))
+         (_wign (write-file ign-p "-- Mechanically extracted from pure Alien by alien-lean (Lean 4 Init only)\n"))
          ;; Stage a clean .lean comment so manifest audit actually runs in standalone --staged!
          (prf-rel "bench/verify/wire_checked/WireCheckedExtracted.lean")
          (r-ig1 (gate-run wt no-lean-env runner lib-dir ext-sc (list "--root" wt "--staged" "--files" prf-rel)))
@@ -509,7 +509,7 @@
          (_r9 (git-in wt (list "reset" "--hard" "-q" base-sha)))
          (bc-rel ".build_cache/FakeCacheExtracted.lean")
          (_mkbc (sh/mkdir-p (sh/path-join wt ".build_cache")))
-         (_wbc (write-file (sh/path-join wt bc-rel) "-- Mechanically extracted from pure Alien by alien-lean\n"))
+         (_wbc (write-file (sh/path-join wt bc-rel) "-- Mechanically extracted from pure Alien by alien-lean (Lean 4 Init only)\n"))
          (_sbc (git-in wt (list "add" "--force" bc-rel)))
          (_d2 (write-file (sh/path-join wt "docs/cli-and-tooling.md")
                 (cat (sh/read-file-or (sh/path-join wt "docs/cli-and-tooling.md") "") "\n")))
@@ -527,7 +527,7 @@
                 (cat (sh/read-file-or (sh/path-join wt "docs/cli-and-tooling.md") "") "\n")))
          (r-lt1 (gate-run wt no-lean-env runner lib-dir ext-sc (list "--root" wt "--staged")))
          ;; The pre-push gate also runs the proof ratchet, which takes a new file only as a registered module
-         (_wlt2 (write-file (sh/path-join wt lit-rel) "-- Mechanically extracted from pure Alien by alien-lean\n"))
+         (_wlt2 (write-file (sh/path-join wt lit-rel) "-- Mechanically extracted from pure Alien by alien-lean (Lean 4 Init only)\n"))
          (mf10 (sh/read-file-or ext-sc ""))
          (_wmf10 (write-file ext-sc (add-registration mf10 (cat "(rv-entry \"demo\" \"LiteralNameExtracted\" \"" lit-rel "\" nil nil \"\")"))))
          (_wm10 (wire-module wt "LiteralNameExtracted" lit-rel))
@@ -2120,7 +2120,7 @@
          ;; M2: proof-only Lean output and proof-only check script must never authorize [TRUST-DEFER].
          (orphan "bench/verify/gif_checked/OrphanExtracted.lean")
          (rogue "bench/verify/check-rogue-extraction.aln")
-         (_wo (write-file (sh/path-join wt orphan) "-- Mechanically extracted from pure Alien by alien-lean\n"))
+         (_wo (write-file (sh/path-join wt orphan) "-- Mechanically extracted from pure Alien by alien-lean (Lean 4 Init only)\n"))
          (_wr (write-file (sh/path-join wt rogue) "#!/usr/bin/env alien-run\n(def xa-cli-main () -> i64 0)\n"))
          (gif-prf "\"bench/verify/gif_checked/GifCheckedProof.lean\"")
          (_sc-m2 (write-file sc (replace-once src gif-prf (cat gif-prf " \"" orphan "\" \"" rogue "\""))))
@@ -2135,7 +2135,7 @@
          (anchor "    (suite-entry \"asn1-checked\"")
          (entry (cat "    (suite-entry \"extra\" \"roots\" \"-\"\n      (list \"" out "\")\n"
                      "      (list \"lib/asn1_checked.aln\" \"" spec "\") nil)\n"))
-         (_weo (write-file (sh/path-join wt out) "-- Mechanically extracted from pure Alien by alien-lean\n"))
+         (_weo (write-file (sh/path-join wt out) "-- Mechanically extracted from pure Alien by alien-lean (Lean 4 Init only)\n"))
          (_wes (write-file (sh/path-join wt spec) (cat "ExtraExtracted|" out "|lib/asn1_checked.aln|asn1_checked/get-u8\n")))
          (_sc-m3 (write-file sc (replace-once src anchor (cat entry anchor))))
          (r-m3a (candidate-run root wt env (append trust (list "--check-manifest"))))
@@ -2143,7 +2143,7 @@
          (_rs-m3 (progn (sh/rm-rf (sh/path-join wt out)) (sh/rm-rf (sh/path-join wt spec)) (write-file sc src)))
          ;; L1: shadowed top-level table (public def or different return type) must grant zero deferrals.
          (shd "bench/verify/gif_checked/ShadowExtracted.lean")
-         (_wsh (write-file (sh/path-join wt shd) "-- Mechanically extracted from pure Alien by alien-lean\n"))
+         (_wsh (write-file (sh/path-join wt shd) "-- Mechanically extracted from pure Alien by alien-lean (Lean 4 Init only)\n"))
          (with-reg (add-registration src (cat "(rv-entry \"shadow\" \"ShadowExtracted\" \"" shd "\" nil nil \"\")")))
          (_sc-l1a (write-file sc (cat with-reg "\n(def manifest-formats () -> (list CheckEntry) nil)\n")))
          (r-l1a (candidate-run root wt env (append trust (list "--check-manifest"))))
@@ -2374,7 +2374,7 @@
          (helpers (cat "\n(def- extra-outs () -> (list str) (list \"" out "\"))\n"
                        "(def- extra-watch () -> (list str) (append (list \"lib/asn1_checked.aln\") (list \"" spec "\")))\n"))
          (entry "    (suite-entry \"extra\" \"roots\" \"-\" (extra-outs) (extra-watch) nil)\n")
-         (_weo (write-file (sh/path-join wt out) "-- Mechanically extracted from pure Alien by alien-lean\n"))
+         (_weo (write-file (sh/path-join wt out) "-- Mechanically extracted from pure Alien by alien-lean (Lean 4 Init only)\n"))
          (_wes (write-file (sh/path-join wt spec) (cat "ExtraHelperExtracted|" out "|lib/asn1_checked.aln|asn1_checked/get-u8\n")))
          (_wsc-a (write-file sc (cat (replace-once src anchor (cat entry anchor)) helpers)))
          (r-a-trust (candidate-run root wt env (append trust (list "--files" "bench/verify/check-lean-extraction.aln"))))

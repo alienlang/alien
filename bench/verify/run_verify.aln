@@ -15180,6 +15180,7 @@
 ;; `lean -DwarningAsError=true` on that snapshot under a bounded timeout (`VERIFY_STEP_TIMEOUT`, default 300s).
 ;; When a file declares public theorems without explicit `#print axioms` commands, synthetic `#print axioms _root_.<t>`
 ;; commands are appended to the snapshot so every public theorem's kernel axiom footprint is verified.
+;; For a proof over extracted code, Lean then says which statements reach an extracted definition (`rvprov/link-check`).
 ;; lean-opt is the `--lean` binary to run (nil: the first lean sh/find-lean locates). Returns the process exit code.
 (def rv-run-verify-acr-file (path lean-opt root) (!io !fs !exec !try)
   (let ((rd (rv-read-nonlink-file path)))
@@ -15229,7 +15230,9 @@
                                           nil))
                           (snap-path (sh/path-join snap-dir
                                                    (if (null contract-mod) "snapshot.lean" (cat contract-mod ".lean"))))
-                          (olean-path (if (null contract-mod) nil (sh/path-join snap-dir (cat contract-mod ".olean"))))
+                          (links (rvprov/link-plan root path))
+                          (snap-mod (cond ((not (null contract-mod)) contract-mod) ((null links) nil) (t "snapshot")))
+                          (olean-path (if (null snap-mod) nil (sh/path-join snap-dir (cat snap-mod ".olean"))))
                           (w7-chk (if (equal label "AlienWebWave7Safety.lean") (rv-integrity-check label path raw root lean-bin) (cons 'ok nil)))
                           (wr (if (eq (car w7-chk) 'ok) (rv-try-write-file snap-path snap-bytes) (cons nil "")))
                           (prep (if (and (eq (car w7-chk) 'ok) (car wr)) (rv-crypto-prepare root path raw snap-dir lean-bin) (cons 'ok nil))))
@@ -15268,6 +15271,9 @@
                                       (rv-run-lean-contract-check root contract-rel label contract-mod
                                                                   snap-dir lean-bin (cdr prep) tsecs)
                                       (cons 'ok nil)))
+                              (lchk (if (and (eq (car chk) 'ok) (eq (car kchk) 'ok) (not (null links)))
+                                      (rvprov/link-check links raw snap-dir snap-mod lean-bin tsecs)
+                                      (cons 'ok nil)))
                               (_rm (sh/rm-rf snap-dir)))
                          (cond
                            ((not (eq (car chk) 'ok))
@@ -15282,10 +15288,15 @@
                             (progn
                               (print-err (cat "[REJECT] " (cdr kchk)))
                               1))
+                           ((not (eq (car lchk) 'ok))
+                            (progn
+                              (print-err (cat "[REJECT] " (cdr lchk)))
+                              1))
                            (t
                             (progn
                               (print (cat "[OK] " label ": " (str (length pub)) " public theorem(s), "
                                           (str (cdr chk)) " axiom report(s) verified, lean exit 0"))
+                              (if (null (cdr lchk)) nil (print (cat "[OK] statement links: " (cdr lchk))))
                               0)))))))))))))))))
 
 ;; Run live `build/alien-lean --alien-s ... --check` byte-exact freshness gate on one generated Alien-S Lean entry.
@@ -15415,13 +15426,14 @@
          (pr (get opts "provenance-ratchet"))
          (ps (get opts "provenance-selftest"))
          (hd (get opts "head"))
+         (sl (get opts "statement-links"))
          (pcnt (fx+ (if (not (null pc)) 1 0)
-                    (fx+ (if pa 1 0) (fx+ (if (not (null pr)) 1 0) (if ps 1 0)))))
+                    (fx+ (if pa 1 0) (fx+ (if (not (null pr)) 1 0) (fx+ (if ps 1 0) (if (not (null sl)) 1 0))))))
          (other-mode
           (or (not (null (get opts "audit-lean-file"))) (not (null (get opts "scan-lean-file")))
               (not (null (get opts "verify-acr-file"))) (not (null (get opts "check-crypto-extraction")))
               (not (null (get opts "emit-crypto-extraction"))) (get opts "describe-crypto-extractions")
-              (not (null (get opts "lean"))) (not (null (get opts "lean-selftest-log")))
+              (and (null sl) (not (null (get opts "lean")))) (not (null (get opts "lean-selftest-log")))
               (not (null (get opts "ir-verify-log"))) (get opts "summary-selftest")
               (get opts "gen-w7-vectors") (get opts "gen-w8-vectors") (get opts "check")
               (get opts "crypto-extract") (get opts "alienfs-extract") (get opts "alienhal-extract")
@@ -15432,8 +15444,10 @@
       ((and (not (null pc)) (fx= (len pc) 0)) "ERROR: --provenance-check requires a non-empty file path")
       ((and (not (null pr)) (fx= (len pr) 0)) "ERROR: --provenance-ratchet requires a non-empty git base ref")
       ((and (not (null hd)) (fx= (len hd) 0)) "ERROR: --head requires a non-empty git commit ref")
+      ((and (not (null sl)) (fx= (len sl) 0)) "ERROR: --statement-links requires all, unverified or a file path")
+      ((and (get opts "update") (null sl)) "ERROR: --update may only be used with --statement-links")
       ((and (not (null hd)) (null pr)) "ERROR: --head may only be used with --provenance-ratchet")
-      ((fx> pcnt 1) "ERROR: --provenance-check, --provenance-audit, --provenance-ratchet, and --provenance-selftest are mutually exclusive")
+      ((fx> pcnt 1) "ERROR: --provenance-check, --provenance-audit, --provenance-ratchet, and --provenance-selftest are mutually exclusive, also with --statement-links")
       ((and (fx= pcnt 1) other-mode) "ERROR: --provenance-* flags cannot be combined with other mode flags")
       (t nil))))
 
@@ -15485,7 +15499,7 @@
       (t nil))))
 
 ;; Dispatch single-mode verification and extraction commands out of xa-cli-main.
-(def rv-dispatch-single-mode (self-exe opts audit-file scan-file acr-file lean-opt) (!io !fs !exec !try)
+(def rv-dispatch-single-mode (self-exe opts audit-file scan-file acr-file lean-opt) (!io !fs !exec !actors !try)
   (let ((root (rv-detect-repo-root self-exe (sh/getenv-many (list "ALIEN_ROOT" "ALIEN_SCRIPT_PATH")))))
     (cond
       ((not (null audit-file)) (rv-run-audit-lean-file audit-file nil root))
@@ -15498,6 +15512,9 @@
       ((not (null (get opts "provenance-ratchet")))
        (rvprov/run-provenance-ratchet root (get opts "provenance-ratchet") (get opts "head")))
       ((get opts "provenance-selftest") (rvprov/run-provenance-selftest root))
+      ((not (null (get opts "statement-links")))
+       (rvprov/run-statement-links root (get opts "statement-links") (get opts "update") (if (null lean-opt) (sh/find-lean) lean-opt)
+         (rv-detect-verify-jobs (sh/getenv-many (list "VERIFY_JOBS")) (sh/nproc)) (rv-detect-acr-timeout)))
       ((get opts "alien-s-extract") (rv-run-alien-s-extract root lean-opt))
       ((get opts "gen-w7-vectors") (rv-run-gen-w7-vectors root (get opts "check")))
       ((get opts "gen-w8-vectors") (rv-run-gen-w8-vectors root (get opts "check")))
@@ -15557,6 +15574,8 @@
     (list "provenance-ratchet" 'str nil nil "Compare Lean inventory, obligations, resource sites and provenance against a Git base")
     (list "head" 'str nil nil "Immutable candidate commit or :index for --provenance-ratchet")
     (list "provenance-selftest" 'flag nil nil "Run positive and negative 3-tier provenance-check unit tests")
+    (list "statement-links" 'str nil nil "Ask Lean which statements reach extracted code: `all`, one file, or `unverified` for the proofs that no target of `make verify` passes to --verify-acr-file")
+    (list "update" 'flag nil nil "With --statement-links, rewrite bench/verify/provenance/unlinked_theorems.txt")
     (list "crypto-extract" 'flag nil nil "Regenerate the checked-in extracted crypto bridge modules under bench/verify/crypto from their .aln sources")
     (list "alienfs-extract" 'flag nil nil
           (cat "Regenerate the checked-in extracted AlienOS modules under bench/verify/os/ "
@@ -15589,7 +15608,7 @@
 ;; Option names that consume a following argv token when not written with '='.
 (def- rv-str-opt-names () -> (list str)
   (list "audit-lean-file" "scan-lean-file" "verify-acr-file" "provenance-check"
-        "provenance-ratchet" "head" "check-crypto-extraction" "lean"
+        "provenance-ratchet" "head" "check-crypto-extraction" "lean" "statement-links"
         "lean-selftest-log" "ir-verify-log" "base" "trusted-ref"))
 
 ;; True iff nm is a security-sensitive selector that must never be repeated on the command line.
@@ -15654,7 +15673,7 @@
       (not (null (get opts "check-crypto-extraction"))) (not (null (get opts "emit-crypto-extraction")))
       (get opts "describe-crypto-extractions") (get opts "alien-s-extract")
       (not (null (get opts "provenance-check"))) (get opts "provenance-audit")
-      (not (null (get opts "provenance-ratchet"))) (get opts "provenance-selftest")
+      (not (null (get opts "provenance-ratchet"))) (get opts "provenance-selftest") (not (null (get opts "statement-links")))
       (get opts "crypto-extract") (get opts "alienfs-extract") (get opts "alienhal-extract")
       (get opts "media-extract") (get opts "db-extract") (get opts "db-mobile-extract")
       (get opts "zstd-extract") (get opts "touch-extract") (get opts "touch-kit-extract")

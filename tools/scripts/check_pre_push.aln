@@ -854,7 +854,7 @@
 (def- any-doc-sync-trigger-p ((paths (list str))) -> bool (cond ((null paths) nil)
     ((or (s/ends-with (ascii-lower (car paths)) ".md") (bench-data-doc-p (car paths))) t) (t (any-doc-sync-trigger-p (cdr paths)))))
 ;; True when path p can affect any Lean extraction-drift check or manifest audit.
-(def- lean-extract-trigger-p ((p str)) -> bool (let ((lo (ascii-lower p)))
+(def- lean-extract-trigger-p ((p0 str)) -> bool (let* ((p (if (s/ends-with p0 ".als") (cat (sub p0 0 (fx- (len p0) 4)) ".aln") p0)) (lo (ascii-lower p)))
     (or (s/ends-with lo ".lean") (and (s/contains lo "check") (s/ends-with lo "extraction.aln"))
         (starts-with-any-p p (list "lib/" "bench/verify/" "bench/u64/" "bench/alien_os/" "tools/lean/" "tools/t9c/"
                                    "examples/alien_browser/" "examples/wasm_embedded/" "examples/alien_os/" "examples/alienpic/mvc/" "tests/web/"))
@@ -2325,7 +2325,7 @@
                  (not (any-pure-gpu-trigger-p (list "lib/str.aln" "docs/README.md")))
                  (any-lean-extract-trigger-p (list "lib/wasm_checked.aln")) (any-lean-extract-trigger-p (list "lib/result.aln"))
                  (any-lean-extract-trigger-p (list "tools/scripts/gen-w7-vectors.aln")) (any-lean-extract-trigger-p (list "tools/lean/prelude/xa_lean_prelude.aln"))
-                 (any-lean-extract-trigger-p (list "tools/scripts/os_lean_extract_core.aln"))
+                 (any-lean-extract-trigger-p (list "tools/scripts/os_lean_extract_core.aln")) (any-lean-extract-trigger-p (list "src/xa_air_rt_w1_num.als")) (any-lean-extract-trigger-p (list "tests/alien_s_os_selftest.als")) (not (any-lean-extract-trigger-p (list "tests/x.als")))
                  (any-lean-extract-trigger-p (list "bench/verify/db/AlienDbExtracted.lean"))
                  (not (any-lean-extract-trigger-p (list "docs/cli-and-tooling.md" "tests/regress/x.aln")))
                  (symlink-forbidden-p "bench/verify/db/AlienDbExtracted.lean") (symlink-forbidden-p "bench/verify/Foo.lean")
@@ -2783,7 +2783,7 @@
                         "\tbuild/alien-run --lib-dir lib bench/verify/check-lean-pins.aln --all --require-lean; \\\n"
                         "\tbuild/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-audit; \\\n"
                         "\tbuild/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-ratchet \"$$PRE_PUSH_BASE\" --head HEAD; \\\n"
-                        "\tbuild/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-ratchet HEAD; \\\n"
+                        "\tbuild/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-ratchet HEAD; \\\n" "\tbuild/alien-run --lib-dir lib bench/verify/run_verify.aln --statement-links unverified; \\\n"
                         "\tbuild/alien-run --lib-dir lib bench/verify/audit_proof_value.aln --self-test; \\\n"
                         "\tbuild/alien-run --lib-dir lib tests/lean_provenance_test.aln\n") nil))
            (_lk2 (sh/write-atomic (cat td "/bench/verify/proof_value.lock")

@@ -12,6 +12,9 @@
           registered-p
           registered-design-spec-p
           lean-path-p
+          code-path-p
+          as-aln
+          twin-path
           regular-no-symlink-p
           parse-lock-text
           surface
@@ -21,11 +24,21 @@
           has-untracked-limit-p
           has-limit-sites-p
           obligations-preserved-p
+          obligations-pruned-p
+          obligations-grown-p
+          changes
+          declaration-texts
+          public-theorem-names
           has-weak-theorem-p
           refresh-safe-p
           debt-prune-p
           link-count
           link-count-inline
+          unlinked-theorems
+          mentions-extracted-p
+          public-theorem-count
+          header-of
+          after-header
           harness-uses-p
           import-names
           collateral-path-p
@@ -50,6 +63,16 @@
                   (or (fx= b2 101) (fx= b2 69))
                   (or (fx= b3 97) (fx= b3 65))
                   (or (fx= b4 110) (fx= b4 78)))))))
+
+  ;; True iff p is an Alien source. Typed Alien-S files end in `.als` and follow the same rules as `.aln` ones.
+  (def code-path-p ((p str)) -> bool (or (s/ends-with p ".aln") (s/ends-with p ".als")))
+
+  ;; p with the extension `.aln` in place of `.als`, for comparing names that do not depend on the extension.
+  (def as-aln ((p str)) -> str (if (s/ends-with p ".als") (cat (sub p 0 (fx- (len p) 4)) ".aln") p))
+
+  ;; The same source path under the other extension, or p itself when it is no Alien source.
+  (def twin-path ((p str)) -> str
+    (if (code-path-p p) (cat (sub p 0 (fx- (len p) 4)) (if (s/ends-with p ".aln") ".als" ".aln")) p))
 
   ;; Return t iff path contains a NUL byte.
   (def- has-nul-p ((txt str) (i i64) (n i64)) -> bool
@@ -345,33 +368,184 @@
             m)))))
 
   ;; True iff statement x of new-file preserves one of the statements olds had for the same name in old-file.
-  (def- keeps-one-p ((x any) (olds (list any)) (old-file any) (new-file any)) -> bool
-    (and (pairp olds) (or (st/keeps-obligation-p (car olds) x old-file new-file) (keeps-one-p x (cdr olds) old-file new-file))))
+  (def- keeps-one-p ((x any) (olds (list any)) (old-file any) (new-file any) (grow bool)) -> bool
+    (and (pairp olds) (or (st/keeps-obligation-p (car olds) x old-file new-file grow) (keeps-one-p x (cdr olds) old-file new-file grow))))
 
   ;; True iff every statement in xs preserves an old one.
-  (def- keep-each-p ((xs (list any)) (olds (list any)) (old-file any) (new-file any)) -> bool
-    (or (null xs) (and (keeps-one-p (car xs) olds old-file new-file) (keep-each-p (cdr xs) olds old-file new-file))))
+  (def- keep-each-p ((xs (list any)) (olds (list any)) (old-file any) (new-file any) (grow bool)) -> bool
+    (or (null xs) (and (keeps-one-p (car xs) olds old-file new-file grow) (keep-each-p (cdr xs) olds old-file new-file grow))))
 
-  ;; True iff every theorem name in ks that new still declares keeps saying what old said.
-  (def- statements-kept-p ((ks (list str)) (old (map str any)) (new (map str any)) (old-file any) (new-file any)) -> bool
-    (or (null ks)
-        (and (or (not (has new (car ks))) (keep-each-p (get new (car ks)) (get old (car ks)) old-file new-file))
-             (statements-kept-p (cdr ks) old new old-file new-file))))
+  ;; Theorem names in ks that new still declares and that no longer say what old said.
+  (def- changed-statements ((ks (list str)) (old (map str any)) (new (map str any)) (old-file any) (new-file any) (grow bool) (acc (list str))) -> (list str)
+    (if (null ks)
+      acc
+      (changed-statements (cdr ks) old new old-file new-file grow
+        (if (or (not (has new (car ks))) (keep-each-p (get new (car ks)) (get old (car ks)) old-file new-file grow)) acc (cons (car ks) acc)))))
 
   ;; Verify a retained file keeps every audited name and (unless generated) every public theorem under the same qualified
   ;; name, hides no resource limit, weakens no statement, and (unless generated) replaces none by an unrelated one.
   (def obligations-preserved-p ((old-raw str) (new-raw str) (is-generated bool)) -> bool
+    (null (changes old-raw new-raw is-generated nil nil)))
+
+  ;; The same for a file that no gate generates or compares with code, as `grow` of `changes` describes.
+  (def obligations-grown-p ((old-raw str) (new-raw str)) -> bool (null (changes old-raw new-raw nil nil t)))
+
+  ;; The same, except that the public theorems named in gone may be dropped or made private.
+  (def obligations-pruned-p ((old-raw str) (new-raw str) (is-generated bool) (gone (list str))) -> bool
+    (null (changes old-raw new-raw is-generated gone nil)))
+
+  ;; What new-raw takes back of old-raw: nil when nothing, a list of names whose change the push has to declare, or 'lost when
+  ;; an audited name or theorem is gone, a theorem became weak, or a file cannot be read. With grow a statement only grows or
+  ;; takes a new value, and the local definitions behind it stay as they are. The names say what changed: a theorem, a local
+  ;; definition, or `(context)`. `?name` is a theorem that says something else although none of these did.
+  (def changes ((old-raw str) (new-raw str) (is-generated bool) (gone (list str)) (grow bool)) -> any
     (let ((new (analyze new-raw)) (old (analyze old-raw)))
       (if (or (null new) (null old))
-        nil
+        'lost
         (let* ((nf (meaning-of new)) (of (meaning-of old)) (new-weak (facts-of new nf)))
-          (and (not (null (id-seal (at new 2))))
-               (all-keys-p (at old 2) (str-set (at new 2) (map)))
-               (or is-generated (all-keys-p (map-keys (public-theorems (at old 4) (map))) (public-theorems (at new 4) (map))))
-               (not (newly-weak-p (map-keys new-weak) (facts-of old of) new-weak))
-               (or is-generated
-                   (let ((ss (statements-of (at old 3) (at old 4) (at of 3) (map))))
-                     (statements-kept-p (map-keys ss) ss (statements-of (at new 3) (at new 4) (at nf 3) (map)) of nf))))))))
+          (cond
+            ((not (and (not (null (id-seal (at new 2))))
+                       (all-keys-p (at old 2) (str-set gone (str-set (at new 2) (map))))
+                       (or is-generated (all-keys-p (map-keys (public-theorems (at old 4) (map))) (str-set gone (public-theorems (at new 4) (map)))))
+                       (not (newly-weak-p (map-keys new-weak) (facts-of old of) new-weak))))
+             'lost)
+            (is-generated nil)
+            (t
+             (let ((ss (statements-of (at old 3) (at old 4) (at of 3) (map))))
+               (s/sort-strings
+                 (map-keys
+                   (causes (changed-statements (map-keys ss) ss (statements-of (at new 3) (at new 4) (at nf 3) (map)) of nf grow nil) old new
+                     (str-set (if grow (changed-definitions (reached-definitions old (names-set (public-theorem-list old))) old new nil) nil) (map))))))))))))
+
+  ;; Everything that differs behind the refused theorems ks, added to m: the text of each, the local definitions that it
+  ;; reached or reaches now, and the context. A theorem without any of these gives `?name`.
+  (def- causes ((ks (list str)) (old (vec any)) (new (vec any)) (m (map str bool))) -> (map str bool)
+    (if (null ks)
+      m
+      (let* ((k (car ks)) (one (names-set (list k))) (text (not (equal (texts-in old k) (texts-in new k))))
+             (defs (other-texts (append (reached-definitions old one) (reached-definitions new one)) old new nil))
+             (ctx (not (equal (texts-in old (context-name)) (texts-in new (context-name)))))
+             (m1 (str-set defs (if text (put m k t) m))))
+        (causes (cdr ks) old new (cond (ctx (put m1 (context-name) t)) ((or text (pairp defs)) m1) (t (put m1 (cat "?" k) t)))))))
+
+  ;; Names in ks that old and new spell differently.
+  (def- other-texts ((ks (list str)) (old (vec any)) (new (vec any)) (acc (list str))) -> (list str)
+    (cond
+      ((null ks) acc)
+      ((equal (texts-in old (car ks)) (texts-in new (car ks))) (other-texts (cdr ks) old new acc))
+      (t (other-texts (cdr ks) old new (cons (car ks) acc)))))
+
+  (def- names-set ((xs (list str))) -> (map str bool) (str-set xs (map)))
+
+  (def- public-theorem-list ((a (vec any))) -> (list str) (map-keys (public-theorems (at a 4) (map))))
+
+  ;; Name for the commands that decide what the names of a file mean.
+  (def- context-name () -> str "(context)")
+
+  ;; What raw says under each name of nms, on one line: the statement of a theorem, a whole definition, or the context.
+  ;; "(none)" when it has no such name.
+  (def declaration-texts ((raw str) (nms (list str))) -> (list str)
+    (let ((a (analyze raw))) (texts-each a nms nil)))
+
+  (def- texts-each ((a any) (nms (list str)) (acc (list str))) -> (list str)
+    (if (null nms) (reverse acc) (texts-each a (cdr nms) (cons (if (null a) "(none)" (texts-in a (car nms))) acc))))
+
+  (def- texts-in ((a (vec any)) (nm str)) -> str
+    (let ((xs (texts-of (at a 3) (at a 4) nm nil))) (if (null xs) "(none)" (string-join xs " ;; "))))
+
+  (def- texts-of ((code str) (cmds (list any)) (nm str) (acc (list str))) -> (list str)
+    (if (null cmds)
+      (reverse acc)
+      (let* ((c (car cmds)) (k (ls/cmd-kind c)))
+        (texts-of code (cdr cmds) nm
+          (if (if (equal nm (context-name)) (context-command-p c) (equal (ls/cmd-name c) nm))
+            (cons (string-join (s/split-ws (sub code (ls/cmd-kw c) (if (ls/theorem-kind-p k) (ls/header-end code c) (ls/cmd-end c)))) " ") acc)
+            acc)))))
+
+  ;; True iff c is no named declaration but can change what one means: `import`, `open`, `variable`, a nameless instance, a
+  ;; notation, an attribute and the like.
+  (def- context-command-p ((c any)) -> bool
+    (let ((k (ls/cmd-kind c)))
+      (not (or (s/starts-with k "#") (member k '("namespace" "section" "end" "example" "mutual"))
+               (and (or (ls/theorem-kind-p k) (ls/decl-kind-p k)) (not (equal (ls/cmd-name c) "")))))))
+
+  ;; Names of the definitions of file a that the statements of the theorems in ths reach, also through other definitions. Any
+  ;; definition that a token may stand for counts, because one too many only asks for a second look.
+  (def- reached-definitions ((a (vec any)) (ths (map str bool))) -> (list str)
+    (let ((defs (named-definitions (at a 4) (map))))
+      (map-keys (reach-definitions (at a 3) (theorem-toks (at a 3) (at a 4) ths nil) defs (suffix-index (map-keys defs) (map)) (map)))))
+
+  ;; Name -> commands that define it, apart from theorems.
+  (def- named-definitions ((cmds (list any)) (m (map str any))) -> (map str any)
+    (if (null cmds)
+      m
+      (let* ((c (car cmds)) (nm (ls/cmd-name c)))
+        (named-definitions (cdr cmds)
+          (if (and (ls/decl-kind-p (ls/cmd-kind c)) (not (ls/theorem-kind-p (ls/cmd-kind c))) (not (equal nm ""))) (put m nm (cons c (if (has m nm) (get m nm) nil))) m)))))
+
+  ;; Statement tokens of each public theorem in ths.
+  (def- theorem-toks ((code str) (cmds (list any)) (ths (map str bool)) (acc (list any))) -> (list any)
+    (if (null cmds)
+      acc
+      (theorem-toks code (cdr cmds) ths (if (and (public-theorem-p (car cmds)) (has ths (ls/cmd-name (car cmds)))) (cons (ls/header-toks code (car cmds)) acc) acc))))
+
+  ;; Part of a dotted name -> names that end in it.
+  (def- suffix-index ((nms (list str)) (m (map str (list str)))) -> (map str (list str))
+    (if (null nms) m (suffix-index (cdr nms) (index-suffixes (car nms) (suffixes (car nms) nil) m))))
+
+  (def- index-suffixes ((nm str) (xs (list str)) (m (map str (list str)))) -> (map str (list str))
+    (if (null xs) m (index-suffixes nm (cdr xs) (put m (car xs) (cons nm (if (has m (car xs)) (get m (car xs)) nil))))))
+
+  ;; x and what is left of it after each dot.
+  (def- suffixes ((x str) (acc (list str))) -> (list str)
+    (let ((i (bytes-find-byte x 0 46))) (if (fx< i 0) (cons x acc) (suffixes (sub x (fx+ i 1) (len x)) (cons x acc)))))
+
+  ;; Every run of whole components in the names xs, because a token may go on with fields: `rows.all` stands for `rows`.
+  (def- name-parts ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs)
+      acc
+      (let ((d (s/last-index-of (car xs) "."))) (name-parts (if (fx> d 0) (cons (sub (car xs) 0 d) (cdr xs)) (cdr xs)) (cons (car xs) acc)))))
+
+  ;; Definitions that the token lists tss reach, added to m.
+  (def- reach-definitions ((code str) (tss (list any)) (defs (map str any)) (idx (map str (list str))) (m (map str bool))) -> (map str bool)
+    (cond
+      ((null tss) m)
+      ((null (car tss)) (reach-definitions code (cdr tss) defs idx m))
+      (t
+       (let ((new (if (ls/ident-tok-p (car (car tss))) (unseen-hits (name-parts (suffixes (car (car tss)) nil) nil) idx m nil) nil)))
+         (reach-definitions code (append (bodies-of code new defs nil) (cons (cdr (car tss)) (cdr tss))) defs idx (str-set new m))))))
+
+  ;; Definitions that one of the names xs may stand for and that seen does not have.
+  (def- unseen-hits ((xs (list str)) (idx (map str (list str))) (seen (map str bool)) (acc (list str))) -> (list str)
+    (if (null xs) acc (unseen-hits (cdr xs) idx seen (if (has idx (car xs)) (append (drop-seen (get idx (car xs)) seen nil) acc) acc))))
+
+  (def- drop-seen ((ks (list str)) (seen (map str bool)) (acc (list str))) -> (list str)
+    (cond ((null ks) acc) ((has seen (car ks)) (drop-seen (cdr ks) seen acc)) (t (drop-seen (cdr ks) seen (cons (car ks) acc)))))
+
+  ;; Tokens of all definitions named in ks.
+  (def- bodies-of ((code str) (ks (list str)) (defs (map str any)) (acc (list any))) -> (list any)
+    (if (null ks) acc (bodies-of code (cdr ks) defs (toks-of code (get defs (car ks)) acc))))
+
+  (def- toks-of ((code str) (cs (list any)) (acc (list any))) -> (list any)
+    (if (null cs) acc (toks-of code (cdr cs) (cons (ls/cmd-toks code (car cs)) acc))))
+
+  ;; Names in ks whose definition differs between old and new, apart from the text of a string constant, such as a digest.
+  (def- changed-definitions ((ks (list str)) (old (vec any)) (new (vec any)) (acc (list str))) -> (list str)
+    (if (null ks)
+      acc
+      (changed-definitions (cdr ks) old new
+        (if (equal (definition-toks old (car ks)) (definition-toks new (car ks))) acc (cons (car ks) acc)))))
+
+  ;; Tokens of all definitions nm of a, without the value of `def name : String := "..."`.
+  (def- definition-toks ((a (vec any)) (nm str)) -> (list any)
+    (let ((defs (named-definitions (at a 4) (map)))) (without-strings (if (has defs nm) (toks-of (at a 3) (get defs nm) nil) nil) nil)))
+
+  (def- without-strings ((tss (list any)) (acc (list any))) -> (list any)
+    (if (null tss)
+      acc
+      (let ((ts (car tss)))
+        (without-strings (cdr tss)
+          (cons (if (and (fx= (length ts) 5) (equal (cdr (reverse ts)) (list ":=" "String" ":" (car ts))) (s/starts-with (nth 4 ts) "\"")) (list (car ts)) ts) acc)))))
 
   ;; ---- Debt pruning ----
 
@@ -625,12 +799,120 @@
             (fx+ n 1)
             n)))))
 
-  ;; Number of public theorem statements in proof-raw that use a definition from module source mod-raw.
-  (def link-count ((proof-raw str) (mod-raw str)) -> i64
-    (let ((p (analyze proof-raw)) (m (ls/strip mod-raw)))
-      (if (or (null p) (null m))
-        0
-        (let ((f (meaning-of p))) (count-links (at p 3) (at p 4) (at f 3) f (definitions (ls/commands m) (map)) 0)))))
+  ;; Mark every declaration of the hand-written modules mods as 'foreign. `export N (x)` also declares x where it stands.
+  (def- mark-foreign ((mods (list str)) (m (map str any))) -> (map str any)
+    (if (null mods)
+      m
+      (let ((c (ls/strip (car mods))))
+        (mark-foreign (cdr mods) (if (null c) m (mark-commands c (ls/commands c) m))))))
+
+  ;; Mark the names one command declares or exports.
+  (def- mark-commands ((code str) (cmds (list any)) (m (map str any))) -> (map str any)
+    (if (null cmds)
+      m
+      (let* ((c (car cmds)) (k (ls/cmd-kind c)))
+        (mark-commands code (cdr cmds)
+          (cond
+            ((equal k "export") (mark-names (cdr (ls/cmd-toks code c)) (ls/cmd-path c) m))
+            ((and (ls/decl-kind-p k) (not (equal (ls/cmd-name c) ""))) (put m (ls/cmd-name c) 'foreign))
+            (t m))))))
+
+  ;; Mark the identifiers ts, qualified by path.
+  (def- mark-names ((ts (list str)) (path str) (m (map str any))) -> (map str any)
+    (cond
+      ((null ts) m)
+      ((ls/ident-tok-p (car ts)) (mark-names (cdr ts) path (put m (ls/qualify path (car ts)) 'foreign)))
+      (t (mark-names (cdr ts) path m))))
+
+  ;; Definitions of the extracted modules mods.
+  (def- module-definitions ((mods (list str)) (m (map str any))) -> (map str any)
+    (if (null mods)
+      m
+      (let ((c (ls/strip (car mods)))) (module-definitions (cdr mods) (if (null c) m (definitions (ls/commands c) m))))))
+
+  ;; What a link check of raw needs, #(code commands frames file definitions), or nil: extracted definitions come from the
+  ;; modules mods and the blocks between lines begins and ends, and foreign holds the hand-written modules raw imports.
+  (def- link-context ((raw str) (mods (list str)) (foreign (list str)) (begins (list i64)) (ends (list i64))) -> any
+    (let ((a (analyze raw)))
+      (if (or (null a) (not (all-strip-p foreign)))
+        nil
+        (let* ((code (at a 3)) (cmds (at a 4))
+               (own (if (null begins) (map) (block-definitions code cmds 0 1 begins ends (map))))
+               (f (df/file-of code cmds (drop-keys (map-keys own) (at a 5)))))
+          (vec code cmds (at f 3) f (mark-foreign foreign (module-definitions mods own)))))))
+
+  ;; True iff every text lexes unambiguously.
+  (def- all-strip-p ((xs (list str))) -> bool
+    (or (null xs) (and (not (null (ls/strip (car xs)))) (all-strip-p (cdr xs)))))
+
+  ;; Number of public theorem statements in proof-raw that use a definition from module source mod-raw. Names that the
+  ;; hand-written modules foreign take first do not count.
+  (def link-count ((proof-raw str) (mod-raw str) (foreign (list str))) -> i64
+    (let ((x (link-context proof-raw (list mod-raw) foreign nil nil)))
+      (if (null x) 0 (count-links (at x 0) (at x 1) (at x 2) (at x 3) (at x 4) 0))))
+
+  ;; Public theorems of raw, other than those known-raw has, whose statement names no extracted definition, directly or
+  ;; through local ones, or `@unreadable`. This reads text. `--statement-links` asks Lean.
+  (def unlinked-theorems ((raw str) (mods (list str)) (foreign (list str)) (begins (list i64)) (ends (list i64)) (known-raw (? str))) -> (list str)
+    (let ((x (link-context raw mods foreign begins ends)) (k (if (null known-raw) nil (analyze known-raw))))
+      (if (null x)
+        (list "@unreadable")
+        (unlinked-loop (at x 1) (at x 2) x (declared (at x 1) (map)) (if (null k) (map) (public-theorems (at k 4) (map))) nil nil))))
+
+  ;; Walk commands and their frames for `unlinked-theorems`, or with one set only until the first linked theorem, which is
+  ;; returned as `@linked`.
+  (def- unlinked-loop ((cmds (list any)) (frs (list any)) (x (vec any)) (decls (map str any)) (known (map str any)) (one bool) (acc (list str))) -> (list str)
+    (if (null cmds)
+      (reverse acc)
+      (let* ((c (car cmds)) (judge (and (public-theorem-p c) (not (has known (ls/cmd-name c))))) (linked (and judge (names-extracted-p c (car frs) x decls))))
+        (if (and one linked)
+          (list "@linked")
+          (unlinked-loop (cdr cmds) (cdr frs) x decls known one (if (and judge (not linked)) (cons (ls/cmd-name c) acc) acc))))))
+
+  ;; True iff the statement of theorem c in frame fr names an extracted definition.
+  (def- names-extracted-p ((c any) (fr (vec any)) (x (vec any)) (decls (map str any))) -> bool
+    (let ((sm (df/statement (at x 0) c fr))) (reaches-def-p (st/statement-leaves sm (at x 3)) (at sm 2) (at sm 1) nil x decls (map))))
+
+  ;; True iff some public theorem in raw names an extracted definition. A file that only imports one has none.
+  (def mentions-extracted-p ((raw str) (mods (list str)) (foreign (list str)) (begins (list i64)) (ends (list i64))) -> bool
+    (let ((x (link-context raw mods foreign begins ends)))
+      (and x (equal (unlinked-loop (at x 1) (at x 2) x (declared (at x 1) (map)) (map) t nil) (list "@linked")))))
+
+  ;; True iff an identifier in ts names an extracted definition, or a local definition in decls whose text does. wl holds
+  ;; the local definitions still to read and seen the ones already pushed.
+  (def- reaches-def-p ((ts (list str)) (path str) (opens (list str)) (wl (list any)) (x (vec any)) (decls (map str any)) (seen (map str bool))) -> bool
+    (cond
+      ((null ts)
+       (if (null wl) nil (reaches-def-p (ls/cmd-toks (at x 0) (car wl)) (ls/cmd-path (car wl)) opens (cdr wl) x decls seen)))
+      ((not (ls/ident-tok-p (car ts))) (reaches-def-p (cdr ts) path opens wl x decls seen))
+      ((st/names-def-p (car ts) path opens (at x 4) (at (at x 3) 0) (map)) t)
+      (t
+       (let* ((q0 (df/resolve (car ts) path opens decls)) (q (if (and q0 (has decls q0) (not (has seen q0))) q0 nil)) (d (s/last-index-of (car ts) ".")))
+         ;; `x.field` names x when nothing declares the whole.
+         (reaches-def-p (if (and (null q0) (fx> d 0)) (cons (sub (car ts) 0 d) (cdr ts)) (cdr ts)) path opens (if (and q (ls/def-kind-p (ls/cmd-kind (get decls q)))) (cons (get decls q) wl) wl) x decls
+           (if q (put seen q t) seen))))))
+
+  ;; Sorted names of the public theorems in raw.
+  (def public-theorem-names ((raw str)) -> (list str)
+    (let ((c (ls/strip raw))) (if (null c) nil (s/sort-strings (map-keys (public-theorems (ls/commands c) (map)))))))
+
+  ;; Number of public theorems in raw, or 0 when it cannot be read.
+  (def public-theorem-count ((raw str)) -> i64
+    (let ((c (ls/strip raw))) (if (null c) 0 (count-public (ls/commands c) 0))))
+
+  ;; Count public theorem commands.
+  (def- count-public ((cmds (list any)) (n i64)) -> i64
+    (if (null cmds) n (count-public (cdr cmds) (if (public-theorem-p (car cmds)) (fx+ n 1) n))))
+
+  ;; Text of x after its opening `--` comment lines. Such a line is a comment wherever a file starts with it.
+  (def after-header ((x str)) -> str (let ((i (header-size x 0))) (if (fx= i 0) x (sub x i (len x)))))
+
+  ;; Offset of the first line from line start i that is no complete `--` comment line.
+  (def- header-size ((x str) (i i64)) -> i64
+    (let ((nl (if (string-eq-at x i "--") (bytes-find-byte x i 10) -1))) (if (fx< nl 0) i (header-size x (fx+ nl 1)))))
+
+  ;; The opening `--` comment lines of x.
+  (def header-of ((x str)) -> str (sub x 0 (fx- (len x) (len (after-header x)))))
 
   ;; True iff a Lean harness evaluates or states something about a definition of the proof module it checks.
   (def harness-uses-p ((harness-raw str) (proof-raw str)) -> bool
@@ -652,9 +934,21 @@
                    (t nil))))
         (or (and sm (st/statement-links-p sm f defs)) (any-use-p code (cdr cmds) (cdr frs) f defs)))))
 
-  ;; Module names imported by Lean source, including several on one line.
+  ;; Module names imported by Lean source, including several on one line. The text down to the last `import` and the line
+  ;; of what follows it is enough, unless it does not lex by itself or leaves an `import` without its module.
   (def import-names ((raw str)) -> (list str)
-    (let ((code (ls/strip raw))) (if (null code) nil (imports-of code (ls/commands code) nil))))
+    (let* ((i (s/last-index-of raw "import")) (n (len raw)) (b (if (fx< i 0) n (ls/skip-ws raw (fx+ i 6) n))) (e (if (fx< b n) (bytes-find-byte raw b 10) -1))
+           (top (if (or (fx< i 0) (fx< e 0)) nil (ls/strip (sub raw 0 (fx+ e 1))))) (cmds (if (null top) nil (ls/commands top))))
+      (cond
+        ((fx< i 0) nil)
+        ((and top (not (bare-import-p top cmds))) (imports-of top cmds nil))
+        (t (let ((code (ls/strip raw))) (if (null code) nil (imports-of code (ls/commands code) nil)))))))
+
+  ;; True iff an `import` among cmds has no module yet.
+  (def- bare-import-p ((code str) (cmds (list any))) -> bool
+    (and (pairp cmds)
+         (or (and (equal (ls/cmd-kind (car cmds)) "import") (not (null (member (ls/cmd-toks code (car cmds)) (list nil (list "all"))))))
+             (bare-import-p code (cdr cmds)))))
 
   ;; Collect the argument of each `import` command, skipping the `all` keyword.
   (def- imports-of ((code str) (cmds (list any)) (acc (list str))) -> (list str)
@@ -683,14 +977,9 @@
     (if (null ks) m (drop-keys (cdr ks) (del m (car ks)))))
 
   ;; Same count for definitions inside the file's own extracted blocks, given as 1-based marker lines.
-  (def link-count-inline ((raw str) (begins (list i64)) (ends (list i64))) -> i64
-    (let ((code (ls/strip raw)))
-      (if (or (null code) (has-untracked-limit-p raw))
-        0
-        (let* ((cmds (ls/commands code))
-               (defs (block-definitions code cmds 0 1 begins ends (map)))
-               (f (df/file-of code cmds (drop-keys (map-keys defs) (declared cmds (map))))))
-          (count-links code cmds (at f 3) f defs 0)))))
+  (def link-count-inline ((raw str) (begins (list i64)) (ends (list i64)) (foreign (list str))) -> i64
+    (let ((x (link-context raw nil foreign begins ends)))
+      (if (null x) 0 (count-links (at x 0) (at x 1) (at x 2) (at x 3) (at x 4) 0))))
 
   ;; Proof collateral that must always be registered, derived from the tree rather than from the candidate lockfile.
   (def collateral-path-p ((p str)) -> bool
@@ -804,13 +1093,15 @@
            (has reg rel)
            (let ((o (observe rel raw))) (and o (retained-p (cdr (get reg rel)) (at o 0)))))))
 
-  ;; Verify legacy `design-spec` proof matches its exact registered `debt:*` entry.
+  ;; Verify that an abstract model matches its registered entry exactly: `debt:*`, or `extract:*` for a file that mixes
+  ;; extracted and unbound claims, or `support:driver` for one that only audits such models.
   (def registered-design-spec-p ((root str) (rel str) (raw str)) -> bool !fs-ro
     (let ((reg (registry root)))
       (and reg
            (regular-no-symlink-p root rel)
            (has reg rel)
-           (s/starts-with (car (get reg rel)) "debt:")
+           (or (s/starts-with (car (get reg rel)) "debt:") (s/starts-with (car (get reg rel)) "extract:")
+               (equal (car (get reg rel)) "support:driver"))
            (let ((o (observe rel raw))) (and o (retained-p (cdr (get reg rel)) (at o 0)))))))
 
   ;; Build outputs named in .gitignore. The walk has no Git access, so the range gate separately rejects any tracked
@@ -1399,13 +1690,20 @@
   ;; An extraction link is a public, non-trivial statement about an imported definition.
   (def- cases-links () -> (list any)
     (let* ((m "namespace DemoExtracted\ndef demoVal : Nat := 1\ndef step (n : Nat) : Nat := n + demoVal\nend DemoExtracted\n")
-           (imp "import DemoExtracted\n") (link (lambda ((p str)) (fx= (link-count (cat imp p) m) 1))))
+           (imp "import DemoExtracted\n") (link (lambda ((p str)) (fx= (link-count (cat imp p) m nil) 1))))
       (list (cons "qualified reference" (link "theorem t : DemoExtracted.demoVal = 1 := rfl\n"))
             (cons "opened reference" (link "open DemoExtracted\ntheorem t (n : Nat) : step n = n + 1 := rfl\n"))
             (cons "scoped open" (link "open DemoExtracted in\ntheorem t (n : Nat) : step n = n + 1 := rfl\n"))
             (cons "namespace reference" (link "namespace DemoExtracted\ntheorem t : demoVal = 1 := rfl\nend DemoExtracted\n"))
             (cons "ascribed reference" (link "open DemoExtracted\ntheorem t : (demoVal : Int) = 1 := rfl\n"))
             (cons "imports" (equal (import-names "import A import B.C\nimport all D\n-- import E\n") (list "A" "B.C" "D")))
+            (cons "imports: split, before other text" (equal (import-names "import A\nimport\n\n  B\ntheorem t : A = 1 := x\n") (list "A" "B")))
+            (cons "imports: word inside a comment that goes on" (equal (import-names "import A\n/- to import\nmore\n-/\ntheorem t : A = 1 := x\n") (list "A")))
+            (cons "imports: comment before the module" (equal (import-names "import /- to\n-/ B\ntheorem t : A = 1 := x\n") (list "B")))
+            (cons "imports: line comment before the module" (equal (import-names "import A\nimport -- note\n  B\ntheorem t : A = 1 := x\n") (list "A" "B")))
+            (cons "imports: comment on one line, module on the next" (equal (import-names "import A\nimport /- c -/\nB\ntheorem t : A = 1 := x\n") (list "A" "B")))
+            (cons "imports: all, module on the next line" (equal (import-names "import A\nimport all -- c\n  B\ntheorem t : A = 1 := x\n") (list "A" "B")))
+            (cons "imports: none, and no end of line" (and (null (import-names "theorem t : A = 1 := x\n")) (equal (import-names "import A") (list "A"))))
             (cons "unused import" (not (link "theorem t (n : Nat) : n + 0 = n := Nat.add_zero n\n")))
             (cons "reference in proof only" (not (link "theorem t : 1 = 1 := by have := DemoExtracted.demoVal; rfl\n")))
             (cons "reference in comment" (not (link "theorem t : 1 = /- DemoExtracted.demoVal -/ 1 := rfl\n")))
@@ -1446,8 +1744,76 @@
             (cons "lean harness evaluates" (harness-uses-p "import P\n#eval P.f 1\n" "namespace P\ndef f (n : Nat) := n\nend P\n"))
             (cons "lean harness states" (harness-uses-p "import P\nexample : P.f 1 = 1 := rfl\n" "namespace P\ndef f (n : Nat) := n\nend P\n"))
             (cons "lean harness no-op" (not (harness-uses-p "import P\ntheorem ok : True := trivial\n-- P.f\n" "namespace P\ndef f (n : Nat) := n\nend P\n")))
-            (cons "inline block" (fx= 1 (link-count-inline "-- B\ndef v : Nat := 1\n-- E\ntheorem t : v = 1 := rfl\n" (list 1) (list 3))))
-            (cons "outside inline block" (fx= 0 (link-count-inline "-- B\ndef v : Nat := 1\n-- E\ndef w := 2\ntheorem t : w = 2 := rfl\n" (list 1) (list 3)))))))
+            (cons "inline block" (fx= 1 (link-count-inline "-- B\ndef v : Nat := 1\n-- E\ntheorem t : v = 1 := rfl\n" (list 1) (list 3) nil)))
+            (cons "outside inline block" (fx= 0 (link-count-inline "-- B\ndef v : Nat := 1\n-- E\ndef w := 2\ntheorem t : w = 2 := rfl\n" (list 1) (list 3) nil))))))
+
+  ;; Conjuncts that must stay although others have their names, and statements that may only grow.
+  (def- cases-parts () -> (list any)
+    (let* ((h "import D\nopen D\ntheorem b1 ")
+           (keep (lambda ((a str) (b str)) (obligations-preserved-p (cat h a " := x\n") (cat h b " := x\n") nil)))
+           (grow (lambda ((a str) (b str)) (obligations-grown-p (cat h a " := x\n") (cat h b " := x\n"))))
+           (valid (lambda ((x str)) (cat "def Valid (n : Nat) : Prop := " x "\n"))) (th (lambda ((x str)) (cat "theorem b1 (n : Nat) (h : Lib.ok n = 1) : " x " := x\n"))) (two "def Both (n : Nat) : Prop := Valid n /\\ Lib.b n\n")
+           (what (lambda ((d1 str) (t1 str) (d2 str) (t2 str)) (changes (cat "import Lib\n" d1 t1) (cat "import Lib\n" d2 t2) nil nil nil)))
+           (table (lambda ((x str)) (cat "namespace N\ndef tab : List (Nat x Nat) := [" x "]\nend N\n"))) (rows "theorem b1 : N.tab.all (fun p => Lib.ok p.1 == p.2) = true := x\n") (rows2 "theorem b1 : all2.all (fun p => Lib.ok p.1 == p.2) = true := x\n")
+           (three "(n : Nat) : f n = 2 /\\ f n <= 3 /\\ f 4 = 5") (nest "(n : Nat) : f n = 2 -> exists m : Nat, f m = n /\\ f m < 9 /\\ g m = 1"))
+      (list (cons "parts: conjunct dropped, names stay" (not (keep three "(n : Nat) : f n = 2 /\\ f n <= 3")))
+            (cons "parts: conjunction turned into an iff" (not (keep "(n : Nat) : f n = 3 /\\ g n = 0" "(n : Nat) : f n = 3 <-> g n = 0")))
+            (cons "parts: plain conjunct moved into an iff" (not (keep "(n : Nat) : f n = 3 /\\ g n = 0 /\\ f 4 = 5" "(n : Nat) : f n = 3 /\\ (g n = 0 <-> f 4 = 6)")))
+            (cons "parts: iff turned into a conjunction" (not (keep "(n : Nat) : f n = 3 <-> g n = 1" "(n : Nat) : f n = 4 /\\ g n = 2")))
+            (cons "names: definition and respelled theorem" (equal (what (valid "Lib.a n /\\ Lib.b n") (th "Valid n") (valid "Lib.a n") (th "(Valid n)")) (list "Valid" "b1")))
+            (cons "names: definition with a new outside name only" (equal (what (valid "Lib.a n /\\ n < 9") (th "Valid n") (valid "Lib.low n /\\ n < 9") (th "Valid n")) (list "Valid")))
+            (cons "names: conjunct over core names" (equal (what (valid "n < 9 /\\ n = 1") (th "Valid n") (valid "n < 9") (th "Valid n")) (list "Valid")))
+            (cons "names: definition two steps away" (equal (what (cat (valid "n < 9 /\\ n = 1") two) (th "Both n") (cat (valid "n < 9") two) (th "Both n")) (list "Valid")))
+            (cons "names: weaker new definition in place of the old one" (equal (what (valid "Lib.a n /\\ Lib.b n") (th "Valid n") (cat (valid "Lib.a n /\\ Lib.b n") "def Loose (n : Nat) : Prop := Lib.a n\n") (th "Loose n")) (list "Loose" "b1")))
+            (cons "names: open list" (equal (what "open Lib (a)\n" (th "a n = 1 /\\ Lib.b n") "open Lib (a c)\n" (th "a n = 1 /\\ Lib.b n")) (list "(context)")))
+            (cons "names: longer definition needs none" (null (what (valid "Lib.a n") (th "Valid n") (valid "Lib.a n /\\ Lib.b n") (th "Valid n"))))
+            (cons "parts: conjunct dropped on one side of an iff" (not (keep "(n : Nat) : g n = 1 <-> f n <= 3 /\\ f 4 + f n <= 5" "(n : Nat) : g n = 1 <-> f n <= 3")))
+            (cons "parts: conjunct dropped from a boolean check" (not (keep ": (f 1 == 2 && f 3 == 4) = true" ": (f 1 == 2) = true")))
+            (cons "parts: iff with its sides restated" (keep "(n : Nat) : g n = 1 <-> f n <= 3 /\\ f 4 = 5" "(n : Nat) : 1 = g n <-> f 4 = 5 /\\ f n < 4"))
+            (cons "parts: conjunct doubled in place of another" (not (keep three "(n : Nat) : f n = 2 /\\ f n <= 3 /\\ f n = 2")))
+            (cons "parts: conjunct dropped below exists" (not (keep nest "(n : Nat) : f n = 2 -> exists m : Nat, f m = n /\\ g m = 1")))
+            (cons "parts: conjuncts in another order" (keep three "(n : Nat) : f 4 = 5 /\\ f n <= 3 /\\ f n = 2"))
+            (cons "parts: every conjunct restated" (keep three "(n : Nat) : 2 = f n /\\ f n < 4 /\\ f 4 = 6"))
+            (cons "parts: two facts joined by a new name" (keep "(n : Nat) : f n = 2 /\\ g n = 3" "(n : Nat) : f n = 2 /\\ g n = f n + 1"))
+            (cons "grow: new values" (grow "(n : Nat) : f n = 2 /\\ dig = \"ab\"" "(n : Nat) : f n = 7 /\\ \"cd\" = dig"))
+            (cons "grow: fewer premises, more facts" (grow "(n : Nat) (h : n > 3) : f n = 2" "(n : Nat) : f n = 2 /\\ g n = 1"))
+            (cons "grow: looser bound" (not (grow "(n : Nat) : f n <= 7" "(n : Nat) : f n <= 70")))
+            (cons "grow: verdict 1 turned to 0" (not (grow "(n : Nat) : f n = 1" "(n : Nat) : f n = 0")))
+            (cons "grow: verdict 0 turned to a value" (not (grow "(n : Nat) : f n = 0" "(n : Nat) : f n = 7")))
+            (cons "grow: verdict turned around" (not (grow "(n : Nat) : f n = false" "(n : Nat) : f n = true")))
+            (cons "grow: equation loosened" (not (grow "(n : Nat) : f n = 7" "(n : Nat) : f n <= 7")))
+            (cons "grow: new premise" (not (grow "(n : Nat) : f n = 7" "(n : Nat) (h : f n > 6) : f n = 7")))
+            (cons "grow: conjunct inside decide" (not (grow ": decide (f 1 = 2 /\\ f 3 = 4) = true" ": decide (f 1 = 2) = true")))
+            (cons "grow: definition behind the statement cut down" (not (obligations-grown-p (cat (table "(2, 0), (3, 1)") rows) (cat (table "(2, 0)") rows))))
+            (cons "grow: definition emptied two steps away" (not (obligations-grown-p (cat (table "(2, 0), (3, 1)") "def all2 : List (Nat x Nat) := N.tab ++ N.tab\n" rows2) (cat (table "") "def all2 : List (Nat x Nat) := N.tab ++ N.tab\n" rows2))))
+            (cons "grow: local predicate over core names cut down" (not (obligations-grown-p "def Safe (n : Nat) : Prop := n < 10 /\\ n = 0\ntheorem b1 : Safe 0 := x\n" "def Safe (n : Nat) : Prop := n < 10\ntheorem b1 : Safe 0 := x\n")))
+            (cons "grow: definition that no statement reaches" (obligations-grown-p (cat (table "(2, 0)") "def other : Nat := 1\n" rows) (cat (table "(2, 0)") "def other : Nat := 2\n" rows)))
+            (cons "grow: new digest in a string constant" (obligations-grown-p "def dig : String := \"ab\"\ntheorem b1 : dig = Lib.sha 3 := x\n" "def dig : String := \"cd\"\ntheorem b1 : dig = Lib.sha 3 := x\n"))
+            (cons "grow: respelled" (grow "(n : Nat) : f n = 7 /\\ g n = 1" "(n : Nat) : g n = 1 /\\ f n = 7")))))
+
+  ;; Names that another imported module takes first, abbreviations, and theorems without a link.
+  (def- cases-foreign () -> (list any)
+    (let* ((m "namespace D\ndef demoVal : Nat := 1\nend D\n") (own "namespace N\ndef demoVal := 4\nend N\n")
+           (n (lambda ((p str) (f str)) -> i64 (link-count (cat "import D\nimport Model\n" p) m (list f))))
+           (th "theorem t : demoVal = 1 := rfl\n") (un (lambda ((p str) (f str)) (unlinked-theorems (cat "import D\nopen D\n" p) (list m) (list f) nil nil nil))))
+      (list (cons "foreign name in the current namespace" (fx= 0 (n (cat "open D\nnamespace N\n" th "end N\n") own)))
+            (cons "foreign name opened as well" (fx= 0 (n (cat "open D\nopen N\n" th) own)))
+            (cons "foreign name exported there" (fx= 0 (n (cat "open D\nnamespace N\n" th "end N\n") "namespace M\ndef demoVal := 4\nend M\nnamespace N\nexport M (demoVal)\nend N\n")))
+            (cons "foreign module that cannot be read" (fx= 0 (n (cat "open D\n" th) "/- open")))
+            (cons "foreign name elsewhere" (fx= 1 (n (cat "open D\n" th) own)))
+            (cons "extracted name spelled out" (fx= 1 (n "namespace N\ntheorem t : D.demoVal = 1 := rfl\nend N\n" own)))
+            (cons "unlinked: none" (null (un th own)))
+            (cons "unlinked: through an abbreviation" (null (un "abbrev v := demoVal\ntheorem t : v = 1 := rfl\n" own)))
+            (cons "unlinked: a model beside a link" (equal (un (cat th "def step (n : Nat) := n + 1\ntheorem s (n : Nat) : n < step n := x\n") own) (list "s")))
+            (cons "unlinked: extracted name in a hypothesis" (null (un "theorem s (n : Nat) (h : n < demoVal) : n = 0 := x\n" own)))
+            (cons "unlinked: a field of an extracted value" (null (un "theorem s : demoVal.fooBar = 0 := x\n" own)))
+            (cons "unlinked: a variable of the same name" (equal (un "theorem s (demoVal : Nat) : demoVal < demoVal + 1 := x\n" own) (list "s")))
+            (cons "unlinked: an argument nobody reads" (equal (un "def ign (_ : Nat) (n : Nat) : Nat := n + 1\ntheorem s (n : Nat) : n < ign demoVal n := x\n" own) (list "s")))
+            (cons "unlinked: through a recursive function" (null (un "def run : Nat -> Nat\n  | 0 => demoVal\n  | n + 1 => run n\ntheorem s (n : Nat) : run n < 9 := x\n" own)))
+            (cons "unlinked: private helpers are free" (null (un (cat th "private theorem s (n : Nat) : n + 2 < n + 9 := x\n") own)))
+            (cons "mentions through a local function" (mentions-extracted-p "import D\nopen D\ndef run (n : Nat) := n + demoVal\ntheorem s (n : Nat) : let r := run n; r < 9 := x\n" (list m) nil nil nil))
+            (cons "mentions nothing" (not (mentions-extracted-p "import D\nopen D\ndef run (n : Nat) := n + 1\ntheorem s (n : Nat) : run n < 9 := x\n" (list m) nil nil nil)))
+            (cons "mentions a foreign name" (not (mentions-extracted-p (cat "import D\nopen D\nnamespace N\n" th) (list m) (list own) nil nil))))))
 
   ;; Module and proof text shared by the bypass cases below.
   (def- demo-mod () -> str "namespace D\ndef demoVal : Nat := 1\ndef pair (n : Nat) : Nat * Nat := (n, demoVal)\nend D\n")
@@ -1455,10 +1821,10 @@
   ;; True iff `theorem b1 h` after the declarations pre neither preserves `demoVal = 1` nor counts as a link to it.
   (def- void-p ((pre str) (h str)) -> bool
     (let ((new (cat "import D\nopen D\n" pre "theorem b1 " h " := x\n")))
-      (and (not (obligations-preserved-p "import D\nopen D\ntheorem b1 : demoVal = 1 := rfl\n" new nil)) (fx= (link-count new (demo-mod)) 0))))
+      (and (not (obligations-preserved-p "import D\nopen D\ntheorem b1 : demoVal = 1 := rfl\n" new nil)) (fx= (link-count new (demo-mod) nil) 0))))
 
   ;; Number of links to the shared module in txt.
-  (def- demo-links ((txt str)) -> i64 (link-count (cat "import D\nopen D\n" txt) (demo-mod)))
+  (def- demo-links ((txt str)) -> i64 (link-count (cat "import D\nopen D\n" txt) (demo-mod) nil))
 
   ;; Branches, tuples, matches, structures and combinators that drop the old statement. Lean 4.36.0 accepts the spellings.
   (def- cases-dropped () -> (list any)
@@ -1625,10 +1991,10 @@
             (cons "open dropped, name spelled out" (obligations-preserved-p old "import D\ntheorem b1 : D.demoVal = 1 := rfl\n" nil))
             (cons "further open and import" (obligations-preserved-p old "import D\nimport E\nopen D\nopen E\ntheorem b1 : demoVal = 1 := rfl\n" nil))
             (cons "shared prelude replaced" (obligations-preserved-p (cat "import AlienPrelude\n" old) (cat "import AlienTypedPrelude\n" old) nil))
-            (cons "open hiding" (fx= 0 (link-count (cat "import D\nopen D hiding demoVal\n" up) (demo-mod))))
-            (cons "open with a list" (fx= 1 (link-count "import D\nopen D (demoVal)\ntheorem u : demoVal < 3 := x\n" (demo-mod))))
-            (cons "open renaming" (fx= 1 (link-count "import D\nopen D renaming demoVal -> dv\ntheorem u : dv < 3 := x\n" (demo-mod))))
-            (cons "open of another section" (fx= 0 (link-count (cat "import D\nsection\nopen D\nend\n" up) (demo-mod))))
+            (cons "open hiding" (fx= 0 (link-count (cat "import D\nopen D hiding demoVal\n" up) (demo-mod) nil)))
+            (cons "open with a list" (fx= 1 (link-count "import D\nopen D (demoVal)\ntheorem u : demoVal < 3 := x\n" (demo-mod) nil)))
+            (cons "open renaming" (fx= 1 (link-count "import D\nopen D renaming demoVal -> dv\ntheorem u : dv < 3 := x\n" (demo-mod) nil)))
+            (cons "open of another section" (fx= 0 (link-count (cat "import D\nsection\nopen D\nend\n" up) (demo-mod) nil)))
             (gone "command elaborator attribute" (cat "@[command_elab skipnext] def e : Nat := 1\n" old))
             (gone "command parser attribute" (cat "@[command_parser] def e : Nat := 1\n" old))
             (gone "macro attribute" (cat "@[macro skipnext] def e : Nat := 1\n" old))
@@ -1814,7 +2180,7 @@
 
   ;; Exercise every structural rule and report each failing case by name.
   (def self-test () -> i64 !io
-    (let* ((groups (list (cases-surface) (cases-lexer) (cases-sites) (cases-weak) (cases-wrapped) (cases-reduced) (cases-preserved) (cases-unreal) (cases-hash) (cases-obligations) (cases-prune) (cases-prune-scope) (cases-refresh) (cases-links) (cases-dropped) (cases-assumed) (cases-local) (cases-context) (cases-credit) (cases-trivial) (cases-instances) (cases-simplified) (cases-collections) (cases-hollow) (cases-fields) (cases-witness) (cases-choice) (cases-closed) (cases-regrouped) (cases-chains)))
+    (let* ((groups (list (cases-surface) (cases-lexer) (cases-sites) (cases-weak) (cases-wrapped) (cases-reduced) (cases-preserved) (cases-unreal) (cases-hash) (cases-obligations) (cases-prune) (cases-prune-scope) (cases-refresh) (cases-links) (cases-foreign) (cases-parts) (cases-dropped) (cases-assumed) (cases-local) (cases-context) (cases-credit) (cases-trivial) (cases-instances) (cases-simplified) (cases-collections) (cases-hollow) (cases-fields) (cases-witness) (cases-choice) (cases-closed) (cases-regrouped) (cases-chains)))
            (all (append-all groups nil))
            (bad (failing all 0)))
       (if (fx= bad 0)

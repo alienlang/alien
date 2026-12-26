@@ -40,7 +40,7 @@ A provenance header, a pin alone or an unused import proves no such connection. 
   planted fault to disagree on the proved observable. Report the tested domain, not universal equivalence.
 - **Support:** Keep only foundations actually used by qualifying claims. An import does not qualify a whole file.
 - **Debt:** Uncoupled models, dead lemmas and unsupported claims. Target zero. No additions, even in existing
-  files with a legacy `design-spec` header. Replace with tests unless a stronger coupled claim is justified.
+  files with a `design-model-only` (or old `design-spec`) header. Replace with tests unless a stronger coupled claim is justified.
 
 ## 3. Require Evidence Before Acceptance
 
