@@ -422,7 +422,8 @@
 
   ;; Split a handshaken connection into disjoint read/write state, consuming it through the one-shot
   ;; acr-tls-handoff: afterwards neither conn nor any copy of it can read or write, and a second split of the same
-  ;; connection returns nil. The reader starts with the ciphertext conn had already read ahead. TLSConnection carries
+  ;; connection returns nil. So does a split after conn has read close_notify, which leaves conn live for the caller to
+  ;; close. The reader starts with the ciphertext conn had already read ahead. TLSConnection carries
   ;; two Word64 structs with the high and low lanes at slots 1 and 2; preserve both if the caller has used TLS I/O.
   (def tls-split ((conn tls/TLSConnection)) -> (? (pair h2/H2Transport (pid GrpcTlsCtl))) (!io !actors !try)
     (let ((owned (tls/acr-tls-handoff conn)))

@@ -645,31 +645,39 @@
     (net/acr-tcp-close (car lr))
     (print "  HelloRetryRequest (raw P-256-only ClientHello): PASS") t))
 
-;; Drive one HelloRetryRequest exchange, then send ccs-count compatibility CCS records before a second
-;; ClientHello that carries an X25519 share; returns the first byte of the server's next record, or -1.
-(def- hrr-then-ccs ((ccs-count i64)) -> i64 (!io !fs-ro !actors)
+;; One whole record as framed by its header, or nil.
+(def- raw-read-record ((fd i64)) -> (? str) !io
+  (let ((hdr (raw-read-exact fd 5 "")))
+    (if (null hdr) nil (raw-read-exact fd (fx+ 5 (fxor (fxshl (byte hdr 3) 8) (byte hdr 4))) hdr))))
+
+;; Drive one HelloRetryRequest exchange, then send tail; returns the server's next record and whether acr-tls-accept
+;; refused the connection. tail must be all the server reads, so that its close is orderly.
+(def- after-hrr ((mk-tail (fn (str) str))) -> (pair (? str) bool) (!io !fs-ro !actors)
   (let* ((cert (tls/acr-tls-self-signed-cert))
          (lr (net/acr-tcp-listen 0))
-         (srv (spawn (lambda () (tls/acr-tls-accept (car lr) (car cert) (cdr cert) 5000)) nil))
+         (parent (self))
+         (srv (spawn (lambda () (send parent (list 'srv (null (tls/acr-tls-accept (car lr) (car cert) (cdr cert) 5000))))) nil))
          (fd (require-value "ccs-connect" (net/acr-tcp-connect "127.0.0.1" (cdr lr) 5000)))
          (sid (test-repeat "c" 5))
          (_w (net/acr-tcp-write fd (raw-client-hello sid) 5000))
-         (hdr (require-value "ccs-hrr-header" (raw-read-exact fd 5 "")))
-         (_hrr (require-value "ccs-hrr-body" (raw-read-exact fd (fxor (fxshl (byte hdr 3) 8) (byte hdr 4)) "")))
-         (_ccs (require-value "ccs-hrr-ccs" (raw-read-exact fd 6 "")))
-         (one (cat (bytes-byte 20) (be16 771) (be16 1) (bytes-byte 1)))
-         (_c (net/acr-tcp-write fd (cat (if (fx> ccs-count 1) (cat one one) one) (raw-client-hello-share sid t)) 5000))
-         (next (raw-read-exact fd 6 "")))
+         (_hrr (require-value "ccs-hrr" (raw-read-record fd)))
+         (_ccs (require-value "ccs-hrr-ccs" (raw-read-record fd)))
+         (_c (net/acr-tcp-write fd (funcall mk-tail sid) 5000))
+         (next (raw-read-record fd)))
     (net/acr-tcp-close fd)
     (net/acr-tcp-close (car lr))
-    (if (null next) -1 (byte next 5))))
+    (cons next (recv-match ((list 'srv r) r) ((:after 10000) (error "t21 FAIL: ccs server did not report"))))))
 
-;; One compatibility CCS before the second ClientHello is dropped and the handshake proceeds to a real
-;; ServerHello; a second consecutive CCS is smuggling and aborts the handshake.
+;; One compatibility CCS before the second ClientHello is dropped and the handshake proceeds to a real ServerHello; a second
+;; consecutive CCS is refused with the fatal unexpected_message alert.
 (def- test-ccs-limit-raw () -> bool (!io !fs-ro !actors)
-  (assert-ok "ccs-one-allowed-serverhello" (fx= (hrr-then-ccs 1) 2))
-  (assert-ok "ccs-two-rejected" (fx= (hrr-then-ccs 2) -1))
-  (print "  compatibility CCS limit (one allowed, two rejected): PASS") t)
+  (let* ((ccs (cat (bytes-byte 20) (be16 771) (be16 1) (bytes-byte 1)))
+         (one (require-value "ccs-one-reply" (car (after-hrr (lambda ((sid str)) -> str (cat ccs (raw-client-hello-share sid t)))))))
+         (two (after-hrr (lambda ((_sid str)) -> str (cat ccs ccs)))))
+    (assert-ok "ccs-one-allowed-serverhello" (and (fx= (byte one 0) 22) (fx= (byte one 5) 2)))
+    (assert-ok "ccs-two-alert" (equal (car two) (cat (bytes-byte 21) (be16 771) (be16 2) (bytes-byte 2) (bytes-byte 10))))
+    (assert-ok "ccs-two-refused" (cdr two))
+    (print "  compatibility CCS limit (one allowed, two rejected): PASS") t))
 
 ;; Send one byte every 100 ms until n bytes are sent or the peer goes away.
 (def- trickle-loop ((fd i64) (n i64)) -> bool (!io !actors)
