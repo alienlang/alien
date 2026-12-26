@@ -29,7 +29,6 @@
   (import pdf_enc :as pe)
   (import pdf_afm :as pa)
   (import pdf_filter :as pf)
-
   ;; Model
   ;; A finished page: size, encoded content stream, whether it is Flate-compressed, and its annotations.
   (struct PageOut (w f64) (h f64) (content str) (flate bool) (annots (list Annot)))
@@ -165,16 +164,13 @@
       ((not (writer-open w)) (emit s (add-page (wdoc-pw (writer-doc w)) (wdoc-ph (writer-doc w)) w)))
       ((fx> (fx+ (writer-total w) (len s)) (writer-cap w)) (fail "pdf: output exceeds limit" w))
       (t (with-ops-total w (cons s (writer-ops w)) (fx+ (writer-total w) (len s))))))
-  ;; Appends one formatted real followed by a space to sb.
-  (def- sb-fsp ((sb !strbuf) (x f64)) -> !strbuf (strbuf-push-byte! (po/fmt-real-into! sb x) 32))
   ;; Appends two formatted reals and a 2-byte LE u16 operator (e.g. "m\n" = 2669, "l\n" = 2668).
   (def- sb-xy-u16 ((sb !strbuf) (x f64) (y f64) (op16 i64)) -> !strbuf
-    (strbuf-push-u16! (sb-fsp (sb-fsp sb x) y) op16))
+    (strbuf-push-u16! (po/fmt-real-sp! (po/fmt-real-sp! sb x) y) op16))
   ;; Appends six formatted reals and "c\n" (is-cm=nil) or "cm\n" (is-cm=t).
   (def- sb-6-op ((sb !strbuf) (a f64) (b f64) (c f64) (d f64) (e f64) (f f64) (is-cm bool)) -> !strbuf
-    (let (((s1 !strbuf) (sb-fsp (sb-fsp (sb-fsp (sb-fsp (sb-fsp (sb-fsp sb a) b) c) d) e) f)))
+    (let (((s1 !strbuf) (po/fmt-real-sp! (po/fmt-real-sp! (po/fmt-real-sp! (po/fmt-real-sp! (po/fmt-real-sp! (po/fmt-real-sp! sb a) b) c) d) e) f)))
       (if is-cm (strbuf-push-byte! (strbuf-push-u16! s1 28003) 10) (strbuf-push-u16! s1 2659))))
-
   ;; Pages
   ;; Finishes the open page (content joined, Flate-compressed when enabled); the content counts at its encoded size plus 200 bytes of page framing, and a compressed copy that grew past the output limit records the limit error.
   (def end-page ((w Writer)) -> Writer
@@ -199,14 +195,14 @@
                        (wdoc-with-ph (wdoc-with-pw d pw) ph))))
              (make-writer t (writer-ops w1) (writer-total w1) (writer-cap w1) (writer-err w1)
                           (writer-font w1) (writer-size w1) (f64- ph (wcfg-mt c)) (writer-leading w1) d1))))))
-
   ;; Fonts and text
-  ;; Selects a standard-14 font by name and a size in points (unknown names and sizes that are not positive and finite record an error).
+  ;; Selects a standard-14 font by name and a size in points (O(1) fast path when keeping the current font).
   (def set-font ((name str) (size f64) (w Writer)) -> Writer
-    (let ((i (pa/font-index name)))
+    (let* ((cur (writer-font w))
+           (i (if (equal name (pa/font-name cur)) cur (pa/font-index name))))
       (cond ((fx< i 0) (fail (cat "pdf: not a standard font: " (if (fx> (len name) 40) (sub name 0 40) name)) w))
             ((not (and (f64> size 0.0) (f64< size 1.0e6))) (fail "pdf: invalid font size" w))
-            ((and (fx= i (writer-font w)) (f64= size (writer-size w))) w)
+            ((and (fx= i cur) (f64= size (writer-size w))) w)
             (t (make-writer (writer-open w) (writer-ops w) (writer-total w) (writer-cap w) (writer-err w)
                             i size (writer-y w) (writer-leading w) (writer-doc w))))))
   ;; The 256 code widths (1/1000 em) of a standard font index.
@@ -216,20 +212,16 @@
     (cond ((fx< font 12) (pe/utf8-to-winansi s))
           ((fx= (bytes-find-non-ascii s 0) (len s)) s)
           (t (strbuf-to-str (raw-codes s 0 (strbuf-new (len s)))))))
-
   ;; Code points below 256 as bytes ('?' otherwise).
   (def- raw-codes ((s str) (i i64) (sb !strbuf)) -> !strbuf
     (if (fx>= i (len s)) sb (bind ((cp i64) (j i64)) (pe/utf8-next s i) (raw-codes s j (strbuf-push-byte! sb (if (fx< cp 256) cp 63))))))
-
   ;; Width in points of encoded bytes in a font at a size (codes without a glyph count as zero; n hoisted out of loop).
   (def- bytes-width ((tb i64-vec) (s str) (i i64) (n i64) (acc i64)) -> i64
     (if (fx>= i n) acc (bytes-width tb s (fx+ i 1) n (let ((v (i64-vec-ref tb (byte s i)))) (if (fx> v 0) (fx+ acc v) acc)))))
-
   ;; Width in points of UTF-8 text in a standard font index at a size.
   (def text-width ((font i64) (size f64) (s str) (w Writer)) -> f64
     (let ((enc (winansi font s)))
       (f64/ (f64* (f64 (bytes-width (font-width-table font w) enc 0 (len enc) 0)) size) 1000.0)))
-
   ;; Pushes "BT /F<i+1> " directly into sb via inline u56/byte stores (zero jump table, zero push-str call).
   (def- push-bt-font! ((sb !strbuf) (i i64)) -> !strbuf
     (cond ((and (fx>= i 0) (fx< i 9)) (strbuf-push-u56! sb (fx+ 9060277251232834 (fxshl (fx+ i 1) 40))))
@@ -244,22 +236,22 @@
   ;; The writer with a page open (a default one is added when none is), for builders that check sizes before they build; a failed writer is returned as it is.
   (def- opened ((w Writer)) -> Writer
     (if (or (writer-open w) (fx> (len (writer-err w)) 0)) w (add-page (wdoc-pw (writer-doc w)) (wdoc-ph (writer-doc w)) w)))
-  ;; True when n bytes plus the escaped literal of s fit the output cap: the bounds len+2 and 4*len+2 settle most strings at once, and only those between them are measured up to room with po/literal-len-cap.
-  (def- lit-fits? ((n i64) (s str) (w Writer)) -> bool
-    (let ((room (fx- (fx- (out-cap w) (writer-total w)) n)))
-      (cond ((fx> (fx+ (len s) 2) room) nil) ((fx<= (fx+ (fx* 4 (len s)) 2) room) t) (t (fx<= (po/literal-len-cap s room) room)))))
-  ;; Finishes a text show chunk in sb after validating the escaped literal fits the output cap (zero huge alloc on rejection).
+  ;; Finishes a text show chunk in sb after validating the escaped literal fits the output cap (inlined fast fit + head-font check).
   (def- show-lit-sb ((sb !strbuf) (enc str) (spaced bool) (w Writer)) -> Writer
-    (let ((hlen (strbuf-len sb)) (plen (if spaced 12 7)))
-      (if (not (lit-fits? (fx+ hlen plen) enc w))
+    (let* ((hlen (strbuf-len sb)) (plen (if spaced 12 7)) (elen (len enc))
+           (room (fx- (fx- (writer-cap w) (writer-total w)) (fx+ hlen plen)))
+           (fits (or (fx<= (fx+ (fx* 4 elen) 2) room) (and (fx<= (fx+ elen 2) room) (fx<= (po/literal-len-cap enc room) room)))))
+      (if (not fits)
         (fail "pdf: output exceeds limit" w)
-        (let* (((dst !strbuf) (if (fx<= (len enc) 4096)
+        (let* (((dst !strbuf) (if (fx<= elen 4096)
                                 sb
-                                (let ((cap (fx+ (fx+ hlen (len enc)) (fx+ plen 16))))
+                                (let ((cap (fx+ (fx+ hlen elen) (fx+ plen 16))))
                                   (strbuf-push-str! (strbuf-new (if (fx> cap 67108864) 67108864 cap)) (strbuf-to-str sb)))))
                ((s1 !strbuf) (po/escape-literal-into! dst enc))
-               ((s2 !strbuf) (if spaced (strbuf-push-str! s1 " Tj 0 Tw ET\n") (strbuf-push-u56! s1 2907405640422432))))
-          (emit-open (strbuf-to-str s2) (use-font (writer-font w) w))))))
+               ((s2 !strbuf) (if spaced (strbuf-push-str! s1 " Tj 0 Tw ET\n") (strbuf-push-u56! s1 2907405640422432)))
+               (f (writer-font w)) (fs (wdoc-fonts (writer-doc w)))
+               (w1 (if (and (pairp fs) (fx= (car fs) f)) w (use-font f w))))
+          (emit-open (strbuf-to-str s2) w1)))))
   ;; Shows already-encoded bytes at (x, y) with the current font (bounds-checked before any large strbuf allocation).
   (def text-raw ((x f64) (y f64) (enc str) (w0 Writer)) -> Writer
     (let ((w (opened w0)))
@@ -270,7 +262,7 @@
          (let* ((init-sz (if (fx<= (len enc) 4096) (fx+ (len enc) 64) 64))
                 ((s1 !strbuf) (push-bt-font! (strbuf-new init-sz) (writer-font w)))
                 ((s2 !strbuf) (strbuf-push-u32! (po/fmt-real-into! s1 (writer-size w)) 543577120))
-                ((s3 !strbuf) (strbuf-push-u32! (po/fmt-real-into! (sb-fsp s2 x) y) 543446048)))
+                ((s3 !strbuf) (strbuf-push-u32! (po/fmt-real-into! (po/fmt-real-sp! s2 x) y) 543446048)))
            (show-lit-sb s3 enc nil w))))))
   ;; Shows already-encoded bytes at (x, y) with word spacing tw (Tw, reset to 0 afterwards), for justified lines.
   (def text-spaced ((x f64) (y f64) (enc str) (tw f64) (w0 Writer)) -> Writer
@@ -283,7 +275,7 @@
                 ((s1 !strbuf) (push-bt-font! (strbuf-new init-sz) (writer-font w)))
                 ((s2 !strbuf) (strbuf-push-u32! (po/fmt-real-into! s1 (writer-size w)) 543577120))
                 ((s3 !strbuf) (strbuf-push-u32! (po/fmt-real-into! s2 tw) 544691232))
-                ((s4 !strbuf) (strbuf-push-u32! (po/fmt-real-into! (sb-fsp s3 x) y) 543446048)))
+                ((s4 !strbuf) (strbuf-push-u32! (po/fmt-real-into! (po/fmt-real-sp! s3 x) y) 543446048)))
            (show-lit-sb s4 enc t w))))))
   ;; Shows UTF-8 text at (x, y) (baseline origin) with the current font and size.
   (def text ((x f64) (y f64) (s str) (w Writer)) -> Writer (if (fx> (len (writer-err w)) 0) w (text-raw x y (winansi (writer-font w) s) w)))
@@ -293,11 +285,11 @@
   ;; Emits three clamped RGB components and "rg\n" (op16=26482) or "RG\n" (op16=18258).
   (def- emit-rgb ((rv f64) (gv f64) (bv f64) (op16 i64) (w Writer)) -> Writer
     (if (fx> (len (writer-err w)) 0) w
-      (emit (strbuf-to-str (strbuf-push-byte! (strbuf-push-u16! (sb-fsp (sb-fsp (sb-fsp (strbuf-new 32) (unit rv)) (unit gv)) (unit bv)) op16) 10)) w)))
+      (emit (strbuf-to-str (strbuf-push-byte! (strbuf-push-u16! (po/fmt-real-sp! (po/fmt-real-sp! (po/fmt-real-sp! (strbuf-new 32) (unit rv)) (unit gv)) (unit bv)) op16) 10)) w)))
   ;; Emits one formatted real and a 2-byte LE u16 operator ("g\n"=2663, "G\n"=2631, "w\n"=2679).
   (def- emit-1f ((v f64) (op16 i64) (w Writer)) -> Writer
     (if (fx> (len (writer-err w)) 0) w
-      (emit (strbuf-to-str (strbuf-push-u16! (sb-fsp (strbuf-new 24) v) op16)) w)))
+      (emit (strbuf-to-str (strbuf-push-u16! (po/fmt-real-sp! (strbuf-new 24) v) op16)) w)))
   ;; Fill color in RGB (components 0..1), zero-alloc fast path for black (0 0 0 rg).
   (def set-fill-rgb ((rv f64) (gv f64) (bv f64) (w Writer)) -> Writer
     (if (and (f64= rv 0.0) (f64= gv 0.0) (f64= bv 0.0)) (emit "0 0 0 rg\n" w) (emit-rgb rv gv bv 26482 w)))
@@ -316,7 +308,6 @@
       ((not (f64> lw 0.0)) (emit "0 w\n" w)) ((f64= lw 0.5) (emit "0.5 w\n" w)) ((f64= lw 1.0) (emit "1 w\n" w))
       ((f64= lw 0.25) (emit "0.25 w\n" w)) ((f64= lw 0.75) (emit "0.75 w\n" w)) ((f64= lw 1.5) (emit "1.5 w\n" w))
       ((f64= lw 2.0) (emit "2 w\n" w)) (t (emit-1f lw 2679 w))))
-
   ;; Dash pattern (on/off lengths) and phase; an empty list restores solid lines. A pattern too long for the output cap records the limit error before its text is joined.
   (def set-dash ((pat (list f64)) (phase f64) (w0 Writer)) -> Writer
     (let* ((w (opened w0)) (room (fx- (out-cap w) (writer-total w))))
@@ -325,31 +316,24 @@
             (t (emit (strbuf-to-str
                        (strbuf-push-str! (po/fmt-real-into! (strbuf-push-str! (dash-into pat t (strbuf-push-byte! (strbuf-new 32) 91)) "] ") phase) " d\n"))
                      w)))))
-
   ;; Appends space-separated dash lengths directly into sb.
   (def- dash-into ((xs (list f64)) (first bool) (sb !strbuf)) -> !strbuf
     (if (null xs) sb
       (dash-into (cdr xs) nil (po/fmt-real-into! (if first sb (strbuf-push-byte! sb 32)) (car xs)))))
-
   ;; Bytes of the formatted dash lengths with one separator each, counted until they pass room.
   (def- dash-len ((xs (list f64)) (acc i64) (room i64)) -> i64
     (if (or (null xs) (fx> acc room)) acc (dash-len (cdr xs) (fx+ acc (fx+ (len (po/fmt-real (car xs))) 1)) room)))
-
   ;; Line cap style (0 butt, 1 round, 2 square).
   (def set-line-cap ((c i64) (w Writer)) -> Writer (emit (case (clamp02 c) ((0) "0 J\n") ((1) "1 J\n") (else "2 J\n")) w))
-
   ;; Clamps a cap or join style to 0..2.
   (def- clamp02 ((c i64)) -> i64 (cond ((fx< c 0) 0) ((fx> c 2) 2) (t c)))
-
   ;; Line join style (0 miter, 1 round, 2 bevel).
   (def set-line-join ((j i64) (w Writer)) -> Writer (emit (case (clamp02 j) ((0) "0 j\n") ((1) "1 j\n") (else "2 j\n")) w))
-
   ;; Canonical 16-byte IEEE-754 key for an opacity pair in [0, 1] (-0.0 normalized to +0.0 so f64= pairs match).
   (def- gs-key ((fa f64) (sa f64)) -> str
     (let ((f0 (if (f64= fa 0.0) 0.0 fa))
           (s0 (if (f64= sa 0.0) 0.0 sa)))
       (cat (bytes-u64 (f64->bits f0)) (bytes-u64 (f64->bits s0)))))
-
   ;; Sets fill and stroke opacity (0..1, NaN meaning opaque) through an ExtGState with /ca and /CA; a new state counts its resource entry in the running output size. Deduplicates states in O(1) via wdoc-gs-map.
   (def set-opacity ((fa f64) (sa f64) (w0 Writer)) -> Writer
     (let ((w (opened w0)))
@@ -367,13 +351,10 @@
                        (reserve (len (gs-entry (fx+ idx 1) f s)) w1))
                      w)))
           (emit (cat "/GS" (str (fx+ idx 1)) " gs\n") w2)))))
-
   ;; Saves the graphics state (q).
   (def save-state ((w Writer)) -> Writer (emit "q\n" w))
-
   ;; Restores the graphics state (Q).
   (def restore-state ((w Writer)) -> Writer (emit "Q\n" w))
-
   ;; Concatenates a transformation matrix (cm).
   (def transform ((a f64) (b f64) (c f64) (d f64) (e f64) (f f64) (w Writer)) -> Writer
     (if (fx> (len (writer-err w)) 0) w (emit (strbuf-to-str (sb-6-op (strbuf-new 64) a b c d e f t)) w)))
@@ -391,7 +372,7 @@
   ;; Rectangle subpath.
   (def rect-path ((x f64) (y f64) (rw f64) (rh f64) (w Writer)) -> Writer
     (if (fx> (len (writer-err w)) 0) w
-      (emit (strbuf-to-str (strbuf-push-byte! (strbuf-push-u16! (sb-fsp (sb-fsp (sb-fsp (sb-fsp (strbuf-new 48) x) y) rw) rh) 25970) 10)) w)))
+      (emit (strbuf-to-str (strbuf-push-byte! (strbuf-push-u16! (po/fmt-real-sp! (po/fmt-real-sp! (po/fmt-real-sp! (po/fmt-real-sp! (strbuf-new 48) x) y) rw) rh) 25970) 10)) w)))
   ;; Strokes the path.
   (def stroke ((w Writer)) -> Writer (emit "S\n" w))
   ;; Fills the path (nonzero winding).
@@ -409,7 +390,7 @@
   ;; A rectangle painted with style 'stroke, 'fill or 'both (emitted as one chunk).
   (def rect ((x f64) (y f64) (rw f64) (rh f64) (style sym) (w Writer)) -> Writer
     (if (fx> (len (writer-err w)) 0) w
-      (emit (strbuf-to-str (strbuf-push-byte! (strbuf-push-u32! (sb-fsp (sb-fsp (sb-fsp (sb-fsp (strbuf-new 48) x) y) rw) rh)
+      (emit (strbuf-to-str (strbuf-push-byte! (strbuf-push-u32! (po/fmt-real-sp! (po/fmt-real-sp! (po/fmt-real-sp! (po/fmt-real-sp! (strbuf-new 48) x) y) rw) rh)
                                                 (cond ((eq style 'fill) 1711957362) ((eq style 'both) 1107977586) (t 1393190258))) 10))
             w)))
   ;; Bezier circle constant (4 * (sqrt 2 - 1) / 3).
@@ -475,9 +456,7 @@
   (def bezier ((x0 f64) (y0 f64) (x1 f64) (y1 f64) (x2 f64) (y2 f64) (x3 f64) (y3 f64) (w Writer)) -> Writer
     (if (fx> (len (writer-err w)) 0) w
       (emit (strbuf-to-str (strbuf-push-u16! (sb-6-op (sb-xy-u16 (strbuf-new 80) x0 y0 2669) x1 y1 x2 y2 x3 y3 nil) 2643)) w)))
-
   ;; Images
-
   ;; Adds an image record (name Im<k>) and returns the writer; the image is drawn with draw-image.
   (def- add-img ((img Img) (w Writer)) -> Writer
     (let ((sz (fx+ (fx+ (len (img-data img)) (len (img-smask img))) 300)))
@@ -486,22 +465,17 @@
             (t (let* ((d (writer-doc w))
                       (d1 (wdoc-with-nimages (wdoc-with-images d (cons img (wdoc-images d))) (fx+ (wdoc-nimages d) 1))))
                  (writer-with-total (writer-with-doc w d1) (fx+ (writer-total w) sz)))))))
-
   ;; The resource name the next image will get.
   (def- next-img-name ((w Writer)) -> str (cat "Im" (str (fx+ (wdoc-nimages (writer-doc w)) 1))))
-
   ;; Encodes image samples with Flate when compression is on.
   (def- enc-samples ((data str) (w Writer)) -> str
     (let ((c (w-cfg w))) (if (wcfg-compress c) (pf/flate-encode data (wcfg-level c)) data)))
-
   ;; Adds a raw 8-bit RGB image (3 bytes per pixel, rows top to bottom) with an optional 8-bit alpha plane ("" for none) as a soft mask. Returns the image's resource name and the writer.
   (def image-rgb ((iw i64) (ih i64) (rgb str) (alpha str) (w Writer)) -> (values str Writer)
     (raw-image iw ih rgb alpha 3 "DeviceRGB" w))
-
   ;; Adds a raw 8-bit grayscale image with an optional alpha plane.
   (def image-gray ((iw i64) (ih i64) (gray str) (alpha str) (w Writer)) -> (values str Writer)
     (raw-image iw ih gray alpha 1 "DeviceGray" w))
-
   ;; Validates sample sizes, then records the image.
   (def- raw-image ((iw i64) (ih i64) (data str) (alpha str) (comps i64) (cs str) (w Writer)) -> (values str Writer)
     (let ((nm (next-img-name w)))
@@ -513,13 +487,10 @@
         (t (values nm (add-img (make-img nm iw ih cs 8 (if (wcfg-compress (w-cfg w)) "FlateDecode" "") (enc-samples data w)
                                          (if (fx> (len alpha) 0) (enc-samples alpha w) "") "")
                                w))))))
-
   ;; JPEG frame facts read from a SOF marker: width, height, components, precision, progressive flag and whether an Adobe APP14 marker is present; width -1 when no frame header is found.
   (struct Jpeg (w i64) (h i64) (comps i64) (bits i64) (progressive bool) (adobe bool))
-
   ;; True for start-of-frame markers (C0..CF except C4 DHT, C8 JPG and CC DAC).
   (def- sof? ((m i64)) -> bool (and (fx>= m 192) (fx<= m 207) (not (fx= m 196)) (not (fx= m 200)) (not (fx= m 204))))
-
   ;; Walks JPEG marker segments from offset p until SOS or EOI, capturing the frame header and Adobe APP14 flag.
   (def- jpeg-walk ((s str) (p i64) (found Jpeg) (adobe bool) (k i64)) -> Jpeg
     (let ((n (len s))
@@ -552,7 +523,6 @@
                        (let ((ad (or adobe (and (fx>= seg 7) (string-eq-at s (fx+ p 4) "Adobe")))))
                          (jpeg-walk s nxt found ad (fx+ k 1))))
                       (t (jpeg-walk s nxt found adobe (fx+ k 1))))))))))))
-
   ;; Parses a JPEG's frame header (SOF0, SOF1, SOF2 and the other SOFn markers) directly from its bytes.
   (def jpeg-info ((s str)) -> (r/Result Jpeg str)
     (if (or (fx< (len s) 4) (not (fx= (byte s 0) 255)) (not (fx= (byte s 1) 216))) (r/Err "pdf: not a JPEG file")
@@ -562,7 +532,6 @@
               ((not (or (fx= (jpeg-comps j) 1) (fx= (jpeg-comps j) 3) (fx= (jpeg-comps j) 4))) (r/Err "pdf: unsupported JPEG component count"))
               ((not (fx= (jpeg-bits j) 8)) (r/Err "pdf: unsupported JPEG sample precision"))
               (t (r/Ok j))))))
-
   ;; Adds a JPEG image without recompression (/DCTDecode); Adobe CMYK JPEGs get an inverted /Decode array.
   (def image-jpeg ((data str) (w Writer)) -> (values str Writer)
     (let ((nm (next-img-name w)))
@@ -572,20 +541,16 @@
                                                 (case (jpeg-comps j) ((1) "DeviceGray") ((3) "DeviceRGB") (else "DeviceCMYK"))
                                                 8 "DCTDecode" data "" (if (and (fx= (jpeg-comps j) 4) (jpeg-adobe j)) "[1 0 1 0 1 0 1 0]" ""))
                                       w))))))
-
   ;; Draws an image by resource name scaled to (dw, dh) with its lower-left corner at (x, y); a name no image was added under records an error.
   (def draw-image ((name str) (x f64) (y f64) (dw f64) (dh f64) (w Writer)) -> Writer
     (if (not (image-known? name (wdoc-nimages (writer-doc w)))) (fail "pdf: unknown image name" w)
       (emit (cat "q " (po/fmt-real dw) " 0 0 " (po/fmt-real dh) " " (po/fmt-real x) " " (po/fmt-real y) " cm " (po/escape-name name) " Do Q\n") w)))
-
   ;; True when an image of that resource name was added: images are named Im1 .. Im<k> in order, so the name must be "Im" and a canonical decimal in 1..k (no list walk per draw).
   (def- image-known? ((name str) (k i64)) -> bool
     (let ((n (len name)))
       (and (fx> n 2) (fx< n 21) (string-eq-at name 0 "Im") (not (fx= (byte name 2) 48))
            (let ((v (_cu/digits-loop name 2 n 0))) (and (fx>= v 1) (fx<= v k))))))
-
   ;; Links and bookmarks
-
   ;; Adds a clickable URI link over the rectangle (x, y, width, height) on the open page.
   (def link-uri ((x f64) (y f64) (lw f64) (lh f64) (uri str) (w Writer)) -> Writer
     (let ((w1 (opened w)))
@@ -596,7 +561,6 @@
                    (let ((d (writer-doc w2)))
                      (writer-with-doc w2 (wdoc-with-annots d (cons (make-annot x y (f64+ x lw) (f64+ y lh) uri -1 0.0) (wdoc-annots d)))))
                    w2))))))
-
   ;; Adds an internal link to a page index (top coordinate top) over the rectangle on the open page.
   (def link-page ((x f64) (y f64) (lw f64) (lh f64) (page i64) (top f64) (w Writer)) -> Writer
     (let ((w1 (opened w)))
@@ -606,7 +570,6 @@
             (let ((d (writer-doc w2)))
               (writer-with-doc w2 (wdoc-with-annots d (cons (make-annot x y (f64+ x lw) (f64+ y lh) "" page top) (wdoc-annots d)))))
             w2)))))
-
   ;; Adds an outline (bookmark) entry at a nesting level pointing at the open page's top coordinate top.
   (def bookmark ((title str) (level i64) (top f64) (w Writer)) -> Writer
     (let ((w1 (opened w)))
@@ -618,30 +581,27 @@
             (let ((d (writer-doc w2)))
               (writer-with-doc w2 (wdoc-with-marks d (cons (make-mark title (if (fx< level 0) 0 level) (fx- (writer-page-count w2) 1) top) (wdoc-marks d)))))
             w2)))))
-
   ;; Assembly
-
+  ;; One assembled PDF object: a single string or a zero-copy stream (head + raw data + "\nendstream\nendobj\n").
+  (data ObjPart (OPStr (s str)) (OPStream (head str) (data str)))
   ;; One numbered indirect object.
   (def- obj ((num i64) (body str)) -> str (cat (str num) " 0 obj\n" body "\nendobj\n"))
-
-  ;; A stream object body: dictionary entries (without << >>), then data.
-  (def- stream-body ((entries str) (data str)) -> str
-    (cat "<< " entries "/Length " (str (len data)) " >>\nstream\n" data "\nendstream"))
-
+  ;; Zero-copy stream object part (avoids copying stream data into stream-body and obj before final bytes-concat).
+  (def- stream-part ((num i64) (entries str) (data str)) -> ObjPart
+    (let* (((s0 !strbuf) (strbuf-push-str! (strbuf-push-i64! (strbuf-new (fx+ (len entries) 48)) num) " 0 obj\n<< "))
+           ((s1 !strbuf) (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! (strbuf-push-str! s0 entries) "/Length ") (len data)) " >>\nstream\n")))
+      (OPStream (strbuf-to-str s1) data)))
   ;; Object numbers: 1 catalog, 2 page tree, 3 resources, 4 info, then fonts, images (+ masks), outline items, then per page: page, content, annotations.
   (struct Layout (fonts (list i64)) (font0 i64) (imgs (vec Img)) (img0 (vec i64)) (marks (vec Mark)) (mark0 i64) (pages (vec PageOut))
                  (page0 (vec i64)))
-
   ;; Assigns image object numbers (an image with a soft mask takes two).
   (def- img-nums ((imgs (vec Img)) (i i64) (next i64) (acc (list i64))) -> (values (list i64) i64)
     (if (fx>= i (len imgs)) (values (reverse acc) next)
       (img-nums imgs (fx+ i 1) (fx+ next (if (fx> (len (img-smask (at imgs i))) 0) 2 1)) (cons next acc))))
-
   ;; Assigns page object numbers (page, content, then one per annotation).
   (def- page-nums ((ps (vec PageOut)) (i i64) (next i64) (acc (list i64))) -> (values (list i64) i64)
     (if (fx>= i (len ps)) (values (reverse acc) next)
       (page-nums ps (fx+ i 1) (fx+ next (fx+ 2 (length (pageout-annots (at ps i))))) (cons next acc))))
-
   ;; Computes the object layout of a finished writer; returns it and the total object count plus one (/Size).
   (def- layout ((w Writer)) -> (values Layout i64)
     (let* ((d (writer-doc w))
@@ -651,16 +611,13 @@
         (let ((mark0 after-img) (page-start (fx+ after-img (if (fx> (len marks) 0) (fx+ (len marks) 1) 0))))
           (bind ((pnums (list i64)) (size i64)) (page-nums ps 0 page-start nil)
             (values (make-layout fonts font0 imgs (apply vec inums) marks mark0 ps (apply vec pnums)) size))))))
-
   ;; The /Info dictionary body.
   (def- info-body ((info (list (pair str str)))) -> str
     (cat "<<" (string-join (info-entries (reverse info) nil) "") " >>"))
-
   ;; "/Key (value)" entries with PDF text-string encoding.
   (def- info-entries ((xs (list (pair str str))) (acc (list str))) -> (list str)
     (if (null xs) (reverse acc)
       (info-entries (cdr xs) (cons (cat " " (po/escape-name (car (car xs))) " " (po/escape-literal (pe/encode-text-string (cdr (car xs))))) acc))))
-
   ;; The shared resource dictionary: fonts, image XObjects and opacity states.
   (def- resources-body ((w Writer) (lo Layout)) -> str
     (let ((gs (reverse (wdoc-gstates (writer-doc w)))))
@@ -669,58 +626,47 @@
            (if (fx= (len (layout-imgs lo)) 0) "" (cat " /XObject <<" (string-join (img-refs lo 0 nil) "") " >>"))
            (if (null gs) "" (cat " /ExtGState <<" (string-join (gs-entries gs 1 nil) "") " >>"))
            " >>")))
-
   ;; "/Fk n 0 R" font resource entries.
   (def- font-refs ((fs (list i64)) (num i64) (acc (list str))) -> (list str)
     (if (null fs) (reverse acc) (font-refs (cdr fs) (fx+ num 1) (cons (cat " /F" (str (fx+ (car fs) 1)) " " (str num) " 0 R") acc))))
-
   ;; "/Imk n 0 R" image resource entries.
   (def- img-refs ((lo Layout) (i i64) (acc (list str))) -> (list str)
     (if (fx>= i (len (layout-imgs lo))) (reverse acc)
       (img-refs lo (fx+ i 1) (cons (cat " /" (img-name (at (layout-imgs lo) i)) " " (str (at (layout-img0 lo) i)) " 0 R") acc))))
-
   ;; "/GSk << ... >>" opacity entries.
   (def- gs-entries ((gs (list (pair f64 f64))) (k i64) (acc (list str))) -> (list str)
     (if (null gs) (reverse acc) (gs-entries (cdr gs) (fx+ k 1) (cons (gs-entry k (car (car gs)) (cdr (car gs))) acc))))
-
   ;; One opacity state of the resource dictionary (set-opacity counts its size when the state is added).
   (def- gs-entry ((k i64) (fa f64) (sa f64)) -> str
     (cat " /GS" (str k) " << /Type /ExtGState /ca " (po/fmt-real fa) " /CA " (po/fmt-real sa) " >>"))
-
   ;; A standard-font dictionary (no /Encoding for Symbol and ZapfDingbats).
   (def- font-body ((i i64)) -> str
     (cat "<< /Type /Font /Subtype /Type1 /BaseFont /" (pa/font-name i) (if (fx>= i 12) "" " /Encoding /WinAnsiEncoding") " >>"))
-
-  ;; The image object(s): the image, then its soft mask.
-  (def- img-objs ((img Img) (num i64)) -> (list str)
+  ;; The image object(s): the image, then its soft mask (zero-copy stream parts).
+  (def- img-objs ((img Img) (num i64)) -> (list ObjPart)
     (let* ((filt (if (fx> (len (img-filter img)) 0) (cat "/Filter /" (img-filter img) " ") ""))
            (base (cat "/Type /XObject /Subtype /Image /Width " (str (img-w img)) " /Height " (str (img-h img)) " /BitsPerComponent "
                       (str (img-bpc img)) " ")))
       (if (fx= (len (img-smask img)) 0)
-        (list (obj num (stream-body (cat base "/ColorSpace /" (img-cs img) " " filt (if (fx> (len (img-decode img)) 0) (cat "/Decode " (img-decode img) " ") ""))
-                                    (img-data img))))
-        (list (obj num (stream-body (cat base "/ColorSpace /" (img-cs img) " " filt "/SMask " (str (fx+ num 1)) " 0 R ") (img-data img)))
-              (obj (fx+ num 1) (stream-body (cat base "/ColorSpace /DeviceGray " filt) (img-smask img)))))))
-
+        (list (stream-part num (cat base "/ColorSpace /" (img-cs img) " " filt (if (fx> (len (img-decode img)) 0) (cat "/Decode " (img-decode img) " ") ""))
+                           (img-data img)))
+        (list (stream-part num (cat base "/ColorSpace /" (img-cs img) " " filt "/SMask " (str (fx+ num 1)) " 0 R ") (img-data img))
+              (stream-part (fx+ num 1) (cat base "/ColorSpace /DeviceGray " filt) (img-smask img))))))
   ;; All image objects (acc collects them newest first, so assembly stays linear in the number of images).
-  (def- imgs-objs ((lo Layout) (i i64) (acc (list str))) -> (list str)
+  (def- imgs-objs ((lo Layout) (i i64) (acc (list ObjPart))) -> (list ObjPart)
     (if (fx>= i (len (layout-imgs lo))) (reverse acc)
       (imgs-objs lo (fx+ i 1) (append (reverse (img-objs (at (layout-imgs lo) i) (at (layout-img0 lo) i))) acc))))
-
   ;; Parent index of every outline item (levels clamped so each is at most one deeper than the previous).
   (def- mark-parents ((ms (vec Mark)) (i i64) (stack (list (pair i64 i64))) (acc (list i64)) (lvl i64)) -> (vec i64)
     (if (fx>= i (len ms)) (apply vec (reverse acc))
       (let* ((want (mark-level (at ms i))) (lv (if (fx> want (fx+ lvl 1)) (fx+ lvl 1) want))
              (st (pop-to stack lv)) (parent (if (null st) -1 (cdr (car st)))))
         (mark-parents ms (fx+ i 1) (cons (cons lv i) st) (cons parent acc) lv))))
-
   ;; Drops stack entries at or below level lv (keeps the ancestors with a smaller level).
   (def- pop-to ((st (list (pair i64 i64))) (lv i64)) -> (list (pair i64 i64))
     (if (and (not (null st)) (fx>= (car (car st)) lv)) (pop-to (cdr st) lv) st))
-
   ;; Outline links of items in pre-order, computed in two linear passes over the parent vector: first and last child (slot n stands for the outline root), previous and next sibling (-1 when none) and the descendant count.
   (struct OTree (first i64-vec) (last i64-vec) (prev i64-vec) (next i64-vec) (desc i64-vec))
-
   ;; Links item j and the items after it under their parents (a parent's children appear in order after it).
   (def- link-items ((par (vec i64)) (j i64) (first !i64-vec) (last !i64-vec) (prev !i64-vec) (next !i64-vec)) -> OTree
     (if (fx>= j (len par)) (make-otree first last prev next (count-desc par 0 nil (i64-vec-make (len par) 0)))
@@ -729,7 +675,6 @@
              ((nx !i64-vec) (if (fx>= before 0) (i64-vec-set next before j) next))
              ((fs !i64-vec) (if (fx< (i64-vec-ref first p) 0) (i64-vec-set first p j) first)))
         (link-items par (fx+ j 1) fs (i64-vec-set last p j) pv nx))))
-
   ;; Descendant counts: item j closes every open item that is not its parent (their subtrees end before j).
   (def- count-desc ((par (vec i64)) (j i64) (open (list i64)) (desc !i64-vec)) -> !i64-vec
     (cond
@@ -737,77 +682,81 @@
        (count-desc par j (cdr open) (i64-vec-set desc (car open) (fx- (fx- j (car open)) 1))))
       ((fx>= j (len par)) desc)
       (t (count-desc par (fx+ j 1) (cons j open) desc))))
-
   ;; The outline tree of a parent vector.
   (def- outline-tree ((par (vec i64))) -> OTree
     (let ((n (len par)))
       (link-items par 0 (i64-vec-make (fx+ n 1) -1) (i64-vec-make (fx+ n 1) -1) (i64-vec-make n -1) (i64-vec-make n -1))))
-
   ;; The outline objects: the root, then one per item.
-  (def- outline-objs ((lo Layout) (pnums (vec i64))) -> (list str)
+  (def- outline-objs ((lo Layout) (pnums (vec i64))) -> (list ObjPart)
     (let* ((ms (layout-marks lo)) (n (len ms)) (root (layout-mark0 lo)) (par (mark-parents ms 0 nil nil -1)))
       (if (fx= n 0) nil
         (let ((tr (outline-tree par)))
-          (cons (obj root (cat "<< /Type /Outlines /First " (str (fx+ (fx+ root 1) (at (otree-first tr) n))) " 0 R /Last "
-                               (str (fx+ (fx+ root 1) (at (otree-last tr) n))) " 0 R /Count " (str n) " >>"))
+          (cons (OPStr (obj root (cat "<< /Type /Outlines /First " (str (fx+ (fx+ root 1) (at (otree-first tr) n))) " 0 R /Last "
+                                      (str (fx+ (fx+ root 1) (at (otree-last tr) n))) " 0 R /Count " (str n) " >>")))
                 (mark-objs lo pnums par tr root 0 nil))))))
-
-  ;; One object per outline item.
-  (def- mark-objs ((lo Layout) (pnums (vec i64)) (par (vec i64)) (tr OTree) (root i64) (i i64) (acc (list str))) -> (list str)
+  ;; Appends " /Tag <num> 0 R" into sb.
+  (def- push-tag-ref! ((sb !strbuf) (tag str) (num i64)) -> !strbuf
+    (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! sb tag) num) " 0 R"))
+  ;; One object per outline item, built in a single !strbuf (zero nested cat allocations).
+  (def- mark-objs ((lo Layout) (pnums (vec i64)) (par (vec i64)) (tr OTree) (root i64) (i i64) (acc (list ObjPart))) -> (list ObjPart)
     (if (fx>= i (len par)) (reverse acc)
-      (let* ((m (at (layout-marks lo) i)) (ref (lambda ((k i64)) -> str (cat (str (fx+ (fx+ root 1) k)) " 0 R")))
+      (let* ((m (at (layout-marks lo) i)) (r1 (fx+ root 1))
              (prev (at (otree-prev tr) i)) (next (at (otree-next tr) i)) (first (at (otree-first tr) i)) (last (at (otree-last tr) i))
-             (pg (if (and (fx>= (mark-page m) 0) (fx< (mark-page m) (len pnums))) (mark-page m) 0)))
-        (mark-objs lo pnums par tr root (fx+ i 1)
-                   (cons (obj (fx+ (fx+ root 1) i)
-                              (cat "<< /Title " (po/escape-literal (pe/encode-text-string (mark-title m)))
-                                   " /Parent " (if (fx< (at par i) 0) (cat (str root) " 0 R") (funcall ref (at par i)))
-                                   (if (fx>= prev 0) (cat " /Prev " (funcall ref prev)) "") (if (fx>= next 0) (cat " /Next " (funcall ref next)) "")
-                                   (if (fx>= first 0) (cat " /First " (funcall ref first) " /Last " (funcall ref last) " /Count " (str (at (otree-desc tr) i))) "")
-                                   " /Dest [" (str (at pnums pg)) " 0 R /XYZ 0 " (po/fmt-real (mark-top m)) " null] >>"))
-                         acc)))))
-
-  ;; The objects of one page: page dictionary, content stream and annotations.
-  (def- page-objs ((p PageOut) (num i64) (pnums (vec i64))) -> (list str)
-    (let* ((anns (pageout-annots p)) (k (length anns)))
-      (append
-        (list (obj num (cat "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 " (po/fmt-real (pageout-w p)) " " (po/fmt-real (pageout-h p))
-                            "] /Resources 3 0 R /Contents " (str (fx+ num 1)) " 0 R"
-                            (if (fx= k 0) "" (cat " /Annots [" (string-join (annot-refs (fx+ num 2) k nil) " ") "]")) " >>"))
-              (obj (fx+ num 1) (stream-body (if (pageout-flate p) "/Filter /FlateDecode " "") (pageout-content p))))
-        (annot-objs anns (fx+ num 2) pnums nil))))
-
-  ;; "n 0 R" references for k consecutive annotation objects.
-  (def- annot-refs ((num i64) (k i64) (acc (list str))) -> (list str)
-    (if (fx<= k 0) (reverse acc) (annot-refs (fx+ num 1) (fx- k 1) (cons (cat (str num) " 0 R") acc))))
-
-  ;; Link annotation objects (URI actions or explicit page destinations).
-  (def- annot-objs ((xs (list Annot)) (num i64) (pnums (vec i64)) (acc (list str))) -> (list str)
-    (if (null xs) (reverse acc)
+             (pg (if (and (fx>= (mark-page m) 0) (fx< (mark-page m) (len pnums))) (mark-page m) 0))
+             ((s0 !strbuf) (strbuf-push-str! (strbuf-push-i64! (strbuf-new 160) (fx+ r1 i)) " 0 obj\n<< /Title "))
+             ((s1 !strbuf) (po/escape-literal-into! s0 (pe/encode-text-string (mark-title m))))
+             ((s2 !strbuf) (push-tag-ref! s1 " /Parent " (if (fx< (at par i) 0) root (fx+ r1 (at par i)))))
+             ((s3 !strbuf) (if (fx>= prev 0) (push-tag-ref! s2 " /Prev " (fx+ r1 prev)) s2))
+             ((s4 !strbuf) (if (fx>= next 0) (push-tag-ref! s3 " /Next " (fx+ r1 next)) s3))
+             ((s5 !strbuf) (if (fx>= first 0)
+                             (strbuf-push-i64! (strbuf-push-str! (push-tag-ref! (push-tag-ref! s4 " /First " (fx+ r1 first)) " /Last " (fx+ r1 last)) " /Count ") (at (otree-desc tr) i))
+                             s4))
+             ((s6 !strbuf) (strbuf-push-str! (po/fmt-real-into! (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! s5 " /Dest [") (at pnums pg)) " 0 R /XYZ 0 ") (mark-top m)) " null] >>\nendobj\n")))
+        (mark-objs lo pnums par tr root (fx+ i 1) (cons (OPStr (strbuf-to-str s6)) acc)))))
+  ;; Appends "n 0 R" references for k consecutive annotation objects separated by spaces into sb.
+  (def- push-annot-refs! ((sb !strbuf) (num i64) (k i64) (first bool)) -> !strbuf
+    (if (fx<= k 0) sb
+      (push-annot-refs! (strbuf-push-str! (strbuf-push-i64! (if first sb (strbuf-push-byte! sb 32)) num) " 0 R") (fx+ num 1) (fx- k 1) nil)))
+  ;; Prepends the objects of one page (page dict, zero-copy content stream, annotations) in reverse order onto acc.
+  (def- push-page-objs ((p PageOut) (num i64) (pnums (vec i64)) (acc (list ObjPart))) -> (list ObjPart)
+    (let* ((anns (pageout-annots p)) (k (length anns))
+           ((s0 !strbuf) (strbuf-push-str! (strbuf-push-i64! (strbuf-new 144) num) " 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 "))
+           ((s1 !strbuf) (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! (po/fmt-real-into! (po/fmt-real-sp! s0 (pageout-w p)) (pageout-h p)) "] /Resources 3 0 R /Contents ") (fx+ num 1)) " 0 R"))
+           ((s2 !strbuf) (if (fx= k 0) s1 (strbuf-push-byte! (push-annot-refs! (strbuf-push-str! s1 " /Annots [") (fx+ num 2) k t) 93)))
+           (pdict (OPStr (strbuf-to-str (strbuf-push-str! s2 " >>\nendobj\n"))))
+           (pstm (stream-part (fx+ num 1) (if (pageout-flate p) "/Filter /FlateDecode " "") (pageout-content p)))
+           (acc2 (cons pstm (cons pdict acc))))
+      (if (fx= k 0) acc2 (annot-objs-rev anns (fx+ num 2) pnums acc2))))
+  ;; Prepends link annotation objects onto reversed accumulator acc.
+  (def- annot-objs-rev ((xs (list Annot)) (num i64) (pnums (vec i64)) (acc (list ObjPart))) -> (list ObjPart)
+    (if (null xs) acc
       (let* ((a (car xs))
-             (rect (cat "[" (po/fmt-real (annot-x1 a)) " " (po/fmt-real (annot-y1 a)) " " (po/fmt-real (annot-x2 a)) " " (po/fmt-real (annot-y2 a)) "]"))
-             (target (if (fx> (len (annot-uri a)) 0) (cat " /A << /Type /Action /S /URI /URI " (po/escape-literal (annot-uri a)) " >>")
-                       (let ((pg (if (and (fx>= (annot-page a) 0) (fx< (annot-page a) (len pnums))) (annot-page a) 0)))
-                         (cat " /Dest [" (str (at pnums pg)) " 0 R /XYZ 0 " (po/fmt-real (annot-top a)) " null]")))))
-        (annot-objs (cdr xs) (fx+ num 1) pnums
-                    (cons (obj num (cat "<< /Type /Annot /Subtype /Link /Rect " rect " /Border [0 0 0]" target " >>")) acc)))))
-
-  ;; All page objects in order (acc collects them newest first, so assembly stays linear in the number of pages).
-  (def- pages-objs ((lo Layout) (i i64) (acc (list str))) -> (list str)
+             ((s0 !strbuf) (strbuf-push-str! (strbuf-push-i64! (strbuf-new 160) num) " 0 obj\n<< /Type /Annot /Subtype /Link /Rect ["))
+             ((s1 !strbuf) (strbuf-push-str! (po/fmt-real-into! (po/fmt-real-sp! (po/fmt-real-sp! (po/fmt-real-sp! s0 (annot-x1 a)) (annot-y1 a)) (annot-x2 a)) (annot-y2 a)) "] /Border [0 0 0]"))
+             ((s2 !strbuf) (if (fx> (len (annot-uri a)) 0)
+                             (strbuf-push-str! (po/escape-literal-into! (strbuf-push-str! s1 " /A << /Type /Action /S /URI /URI ") (annot-uri a)) " >>")
+                             (let ((pg (if (and (fx>= (annot-page a) 0) (fx< (annot-page a) (len pnums))) (annot-page a) 0)))
+                               (strbuf-push-str! (po/fmt-real-into! (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! s1 " /Dest [") (at pnums pg)) " 0 R /XYZ 0 ") (annot-top a)) " null]")))))
+        (annot-objs-rev (cdr xs) (fx+ num 1) pnums (cons (OPStr (strbuf-to-str (strbuf-push-str! s2 " >>\nendobj\n"))) acc)))))
+  ;; All page objects in order (accumulated newest first in one linear pass without per-page append/reverse).
+  (def- pages-objs ((lo Layout) (i i64) (acc (list ObjPart))) -> (list ObjPart)
     (if (fx>= i (len (layout-pages lo))) (reverse acc)
-      (pages-objs lo (fx+ i 1) (append (reverse (page-objs (at (layout-pages lo) i) (at (layout-page0 lo) i) (layout-page0 lo))) acc))))
-
-  ;; Byte offsets of the objects given the header length.
-  (def- offsets ((objs (list str)) (pos i64) (acc (list i64))) -> (list i64)
-    (if (null objs) (reverse acc) (offsets (cdr objs) (fx+ pos (len (car objs))) (cons pos acc))))
-
+      (pages-objs lo (fx+ i 1) (push-page-objs (at (layout-pages lo) i) (at (layout-page0 lo) i) (layout-page0 lo) acc))))
+  ;; Exact byte length of one ObjPart.
+  (def- part-len ((op ObjPart)) -> i64
+    (match op ((OPStr s) (len s)) ((OPStream h d) (fx+ (fx+ (len h) (len d)) 18))))
+  ;; Zero-alloc total body byte length across all ObjParts (checked against out-cap before allocating offsets).
+  (def- parts-total-len ((objs (list ObjPart)) (acc i64)) -> i64
+    (if (null objs) acc (parts-total-len (cdr objs) (fx+ acc (part-len (car objs))))))
+  ;; Byte offsets of every ObjPart given the header length.
+  (def- parts-offsets ((objs (list ObjPart)) (pos i64) (acc (list i64))) -> (list i64)
+    (if (null objs) (reverse acc) (parts-offsets (cdr objs) (fx+ pos (part-len (car objs))) (cons pos acc))))
   ;; Packs 4 decimal digits (0..9999) into LE u32 via reciprocal multiplies (zero idiv).
   (def- dec4-u32 ((v i64)) -> i64
     (let* ((h (fxshr (fx* v 5243) 19)) (l (fx- v (fx* h 100)))
            (d0 (fxshr (fx* h 205) 11)) (d1 (fx- h (fx* d0 10)))
            (d2 (fxshr (fx* l 205) 11)) (d3 (fx- l (fx* d2 10))))
       (fxor (fxor (fx+ 48 d0) (fxshl (fx+ 48 d1) 8)) (fxor (fxshl (fx+ 48 d2) 16) (fxshl (fx+ 48 d3) 24)))))
-
   ;; Pushes one 10-digit zero-padded offset and " 00000 n\r\n" directly into sb (zero idiv for offsets < 10^8).
   (def- push-xref-entry! ((sb !strbuf) (off i64)) -> !strbuf
     (let* ((hi (if (fx< off 100000000) 0 (fx/ off 100000000))) (r1 (fx- off (fx* hi 100000000)))
@@ -827,39 +776,46 @@
            ((s3 !strbuf) (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! s2 "trailer\n<< /Size ") size) " /Root 1 0 R /Info 4 0 R /ID [<"))
            ((s4 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! s3 id) "> <") id) ">] >>\nstartxref\n")))
       (strbuf-to-str (strbuf-push-str! (strbuf-push-i64! s4 xref-at) "\n%%EOF\n"))))
-  ;; Sum of string lengths.
-  (def- total-len ((xs (list str)) (acc i64)) -> i64 (if (null xs) acc (total-len (cdr xs) (fx+ acc (len (car xs))))))
-  ;; Builds the document bytes: finishes the open page (an empty writer gets one blank page), lays out objects, checks the exact size against the output limit before concatenating, and appends the xref and trailer.
+  ;; Appends string pieces of the first k ObjParts onto reversed acc (for the document ID digest).
+  (def- first-part-strs ((xs (list ObjPart)) (k i64) (acc (list str))) -> (list str)
+    (if (or (null xs) (fx<= k 0)) (reverse acc)
+      (match (car xs)
+        ((OPStr s) (first-part-strs (cdr xs) (fx- k 1) (cons s acc)))
+        ((OPStream h d) (first-part-strs (cdr xs) (fx- k 1) (cons "\nendstream\nendobj\n" (cons d (cons h acc))))))))
+  ;; Flattens ObjParts into string chunks in reverse onto acc, appending end-tail at the finish (zero stream copies).
+  (def- flat-parts ((xs (list ObjPart)) (end-tail str) (acc (list str))) -> (list str)
+    (if (null xs) (reverse (cons end-tail acc))
+      (match (car xs)
+        ((OPStr s) (flat-parts (cdr xs) end-tail (cons s acc)))
+        ((OPStream h d) (flat-parts (cdr xs) end-tail (cons "\nendstream\nendobj\n" (cons d (cons h acc))))))))
+  ;; Builds the document bytes: finishes the open page, lays out objects, checks exact size against the output limit, and emits xref/trailer with zero-copy stream assembly.
   (def render ((w0 Writer)) -> (r/Result str str)
     (let* ((d0 (writer-doc w0))
            (w (end-page (if (and (null (wdoc-pages d0)) (not (writer-open w0))) (add-page (wdoc-pw d0) (wdoc-ph d0) w0) w0))))
       (if (not (ok? w)) (r/Err (writer-err w))
         (bind ((lo Layout) (size i64)) (layout w)
           (let* ((ps (layout-pages lo))
-                 (kids (string-join (annot-refs-list (layout-page0 lo) 0 nil) " "))
-                 (objs (append (list (obj 1 (cat "<< /Type /Catalog /Pages 2 0 R"
-                                                 (if (fx> (len (layout-marks lo)) 0) (cat " /Outlines " (str (layout-mark0 lo)) " 0 R /PageMode /UseOutlines") "")
-                                                 " >>"))
-                                     (obj 2 (cat "<< /Type /Pages /Kids [" kids "] /Count " (str (len ps)) " >>"))
-                                     (obj 3 (resources-body w lo))
-                                     (obj 4 (info-body (wdoc-info (writer-doc w)))))
+                 (kids (strbuf-to-str (push-page-refs! (strbuf-new (fx+ (fx* 10 (len ps)) 16)) (layout-page0 lo) 0)))
+                 (objs (append (list (OPStr (obj 1 (cat "<< /Type /Catalog /Pages 2 0 R"
+                                                        (if (fx> (len (layout-marks lo)) 0) (cat " /Outlines " (str (layout-mark0 lo)) " 0 R /PageMode /UseOutlines") "")
+                                                        " >>")))
+                                     (OPStr (obj 2 (cat "<< /Type /Pages /Kids [" kids "] /Count " (str (len ps)) " >>")))
+                                     (OPStr (obj 3 (resources-body w lo)))
+                                     (OPStr (obj 4 (info-body (wdoc-info (writer-doc w))))))
                                (font-objs (layout-fonts lo) (layout-font0 lo) nil)
                                (imgs-objs lo 0 nil)
                                (outline-objs lo (layout-page0 lo))
                                (pages-objs lo 0 nil)))
                  (header (cat "%PDF-1.7\n%" (bytes-byte 226) (bytes-byte 227) (bytes-byte 207) (bytes-byte 211) "\n"))
-                 (body-len (total-len objs (len header)))
-                 (est (fx+ body-len (fx+ (fx* 20 size) 256))))
-            (if (fx> est (out-cap w)) (r/Err "pdf: output exceeds limit")
-              (let* ((offs (offsets objs (len header) nil))
-                     (id (sub (po/hex-encode (sha256 (cat (str body-len) (string-join (map-first objs 64 nil) "")))) 1 33)))
-                (r/Ok (bytes-concat (append (cons header objs) (list (tail offs size body-len id))))))))))))
-  ;; The first k objects (for the document ID digest).
-  (def- map-first ((xs (list str)) (k i64) (acc (list str))) -> (list str)
-    (if (or (null xs) (fx<= k 0)) (reverse acc) (map-first (cdr xs) (fx- k 1) (cons (car xs) acc))))
-  ;; "n 0 R" page references.
-  (def- annot-refs-list ((nums (vec i64)) (i i64) (acc (list str))) -> (list str)
-    (if (fx>= i (len nums)) (reverse acc) (annot-refs-list nums (fx+ i 1) (cons (cat (str (at nums i)) " 0 R") acc))))
+                 (body-len (parts-total-len objs (len header))))
+            (if (fx> (fx+ body-len (fx+ (fx* 20 size) 256)) (out-cap w)) (r/Err "pdf: output exceeds limit")
+              (let* ((offs (parts-offsets objs (len header) nil))
+                     (id (sub (po/hex-encode (sha256 (bytes-concat (cons (str body-len) (first-part-strs objs 64 nil))))) 1 33)))
+                (r/Ok (bytes-concat (flat-parts objs (tail offs size body-len id) (list header)))))))))))
+  ;; Appends space-separated "n 0 R" page references into sb.
+  (def- push-page-refs! ((sb !strbuf) (nums (vec i64)) (i i64)) -> !strbuf
+    (if (fx>= i (len nums)) sb
+      (push-page-refs! (strbuf-push-str! (strbuf-push-i64! (if (fx= i 0) sb (strbuf-push-byte! sb 32)) (at nums i)) " 0 R") nums (fx+ i 1))))
   ;; Font objects in first-use order.
-  (def- font-objs ((fs (list i64)) (num i64) (acc (list str))) -> (list str)
-    (if (null fs) (reverse acc) (font-objs (cdr fs) (fx+ num 1) (cons (obj num (font-body (car fs))) acc)))))
+  (def- font-objs ((fs (list i64)) (num i64) (acc (list ObjPart))) -> (list ObjPart)
+    (if (null fs) (reverse acc) (font-objs (cdr fs) (fx+ num 1) (cons (OPStr (obj num (font-body (car fs)))) acc)))))

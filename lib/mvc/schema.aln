@@ -123,11 +123,10 @@
   ;; 256-byte decimal digit pair table ("00".."99" + 56-byte padding) so masked index (fxand idx 254) elides bounds checks.
   (def- DEC-PAIRS () -> str
     "0001020304050607080910111213141516171819202122232425262728293031323334353637383940414243444546474849505152535455565758596061626364656667686970717273747576777879808182838485868788899091929394959697989900000000000000000000000000000000000000000000000000000000")
-  ;; Compact cold helper packing 4 decimal digits (0..9999) into LE u32 via 256-byte DEC-PAIRS (zero hot-path cost).
-  (def- dec4-u32-cold ((v i64)) -> i64
-    (if (fx< v 0) (dec4-u32-cold 0)
-      (let* ((tbl (DEC-PAIRS)) (hi (fxshr (fx* v 5243) 19)) (lo (fx- v (fx* hi 100))))
-        (fxor (bytes-u16-at tbl (fxand (fxshl hi 1) 254)) (fxshl (bytes-u16-at tbl (fxand (fxshl lo 1) 254)) 16)))))
+  ;; Inlineable helper packing 4 decimal digits (0..9999) into LE u32 via 256-byte DEC-PAIRS (zero idiv, zero call).
+  (def- dec4-u32 ((v i64)) -> i64
+    (let* ((tbl (DEC-PAIRS)) (hi (fxshr (fx* v 5243) 19)) (lo (fx- v (fx* hi 100))))
+      (fxor (bytes-u16-at tbl (fxand (fxshl hi 1) 254)) (fxshl (bytes-u16-at tbl (fxand (fxshl lo 1) 254)) 16))))
   ;; Out-of-line decimal i64 emitter for values outside 10^8..10^10-1 (keeps mvc__jv-i64-val! compact for Unix timestamps).
   (def- jv-i64-other! ((sb !strbuf) (v i64)) -> !strbuf
     (cond
@@ -139,16 +138,16 @@
          ((fx< v 1000)
           (let* ((hi (fxshr (fx* v 5243) 19)) (lo (fx- v (fx* hi 100))))
             (strbuf-push-u16! (strbuf-push-byte! sb (fx+ 48 hi)) (bytes-u16-at (DEC-PAIRS) (fxand (fxshl lo 1) 254)))))
-         (t (strbuf-push-u32! sb (dec4-u32-cold v)))))
+         (t (strbuf-push-u32! sb (dec4-u32 v)))))
       ((fx< v 100000000)
        (let* ((hi (fxshr (fx* v 109951163) 40)) (lo (fx- v (fx* hi 10000))))
          (cond
-           ((fx< hi 10) (strbuf-push-u32! (strbuf-push-byte! sb (fx+ 48 hi)) (dec4-u32-cold lo)))
-           ((fx< hi 100) (strbuf-push-u32! (strbuf-push-u16! sb (bytes-u16-at (DEC-PAIRS) (fxand (fxshl hi 1) 254))) (dec4-u32-cold lo)))
+           ((fx< hi 10) (strbuf-push-u32! (strbuf-push-byte! sb (fx+ 48 hi)) (dec4-u32 lo)))
+           ((fx< hi 100) (strbuf-push-u32! (strbuf-push-u16! sb (bytes-u16-at (DEC-PAIRS) (fxand (fxshl hi 1) 254))) (dec4-u32 lo)))
            ((fx< hi 1000)
             (let* ((h1 (fxshr (fx* hi 5243) 19)) (h2 (fx- hi (fx* h1 100))))
-              (strbuf-push-u32! (strbuf-push-u16! (strbuf-push-byte! sb (fx+ 48 h1)) (bytes-u16-at (DEC-PAIRS) (fxand (fxshl h2 1) 254))) (dec4-u32-cold lo))))
-           (t (strbuf-push-u64! sb (u64-or (dec4-u32-cold hi) (u64-shl (dec4-u32-cold lo) 32)))))))
+              (strbuf-push-u32! (strbuf-push-u16! (strbuf-push-byte! sb (fx+ 48 h1)) (bytes-u16-at (DEC-PAIRS) (fxand (fxshl h2 1) 254))) (dec4-u32 lo))))
+           (t (strbuf-push-u64! sb (u64-or (dec4-u32 hi) (u64-shl (dec4-u32 lo) 32)))))))
       (t (strbuf-push-i64! sb v))))
   ;; Internal defschema macro-expansion helper ONLY: compact 9..10-digit decimal emitter (Unix timestamps), tail-calling jv-i64-other!.
   (def mvc__jv-i64-val! ((sb !strbuf) (v i64)) -> !strbuf
@@ -157,7 +156,7 @@
              (mid (fxshr (fx* r1 109951163) 40)) (lo (fx- r1 (fx* mid 10000)))
              ((sb1 !strbuf) (if (fx< hi 10) (strbuf-push-byte! sb (fx+ 48 hi))
                               (strbuf-push-u16! sb (bytes-u16-at (DEC-PAIRS) (fxand (fxshl hi 1) 254))))))
-        (strbuf-push-u64! sb1 (u64-or (dec4-u32-cold mid) (u64-shl (dec4-u32-cold lo) 32))))
+        (strbuf-push-u64! sb1 (u64-or (dec4-u32 mid) (u64-shl (dec4-u32 lo) 32))))
       (jv-i64-other! sb v)))
   ;; Internal defschema macro-expansion helper ONLY: appends prefix and decimal i64 assuming caller already verified the 64 MiB cap.
   (def mvc__jv-i64-fast! ((sb !strbuf) (prefix str) (v i64)) -> !strbuf
@@ -199,10 +198,36 @@
               (let ((bj (byte s j)))
                 (jv-str-slice-loop! (if (fx= bj 34) (strbuf-push-u16! sb1 8796) (push-json-esc-byte! sb1 bj)) s (fx+ j 1) hi))))))))
   ;; Internal defschema macro-expansion helper ONLY: caller pushed clean ASCII s[lo..j0) and guarantees s[j0] is special or non-ASCII.
+  ;; Shared 4..5B quoted-word SWAR fast path (single copy here instead of per-column macro expansion, cutting cfast/jfast size ~50%).
   (def mvc__jv-str-slice-tail! ((sb !strbuf) (s str) (j0 i64) (hi i64)) -> !strbuf
     (let ((bj (byte s j0)))
-      (if (fx>= bj 128) (jv-str-slice-loop! sb s j0 hi)
-        (jv-str-slice-loop! (if (fx= bj 34) (strbuf-push-u16! sb 8796) (push-json-esc-byte! sb bj)) s (fx+ j0 1) hi))))
+      (cond
+        ((fx= bj 34)
+         (let ((nx (fx+ j0 1)) (rm (fx- hi (fx+ j0 1))))
+           (if (fx>= rm 5)
+             (let* ((w (bytes-u32-at s nx))
+                    (m (fxand (fxor (fxor w (fx- w 538976288))
+                                    (fxor (fx- (fxxor w 572662306) 16843009) (fx- (fxxor w 1549556828) 16843009)))
+                              2155905152)))
+               (if (fx= m 0)
+                 (let ((b4 (byte s (fx+ nx 4))))
+                   (cond
+                     ((fx= b4 34)
+                      (let (((s2 !strbuf) (strbuf-push-u64! sb (u64-or (fxor 8796 (fxshl w 16)) (u64-shl 8796 48)))))
+                        (cond
+                          ((fx= rm 5) s2)
+                          ((fx= rm 6)
+                           (let ((b5 (byte s (fx+ nx 5))))
+                             (if (and (fx>= b5 32) (fx< b5 128) (not (fx= b5 34)) (not (fx= b5 92)))
+                               (strbuf-push-byte! s2 b5) (jv-str-slice-loop! s2 s (fx+ nx 5) hi))))
+                          (t (jv-str-slice-loop! s2 s (fx+ nx 5) hi)))))
+                     ((and (fx= rm 6) (fx= (byte s (fx+ nx 5)) 34) (fx>= b4 32) (fx< b4 128) (not (fx= b4 92)))
+                      (strbuf-push-u16! (strbuf-push-u56! sb (fxor (fxor 8796 (fxshl w 16)) (fxshl b4 48))) 8796))
+                     (t (jv-str-slice-loop! (strbuf-push-u16! sb 8796) s nx hi))))
+                 (jv-str-slice-loop! (strbuf-push-u16! sb 8796) s nx hi)))
+             (jv-str-slice-loop! (strbuf-push-u16! sb 8796) s nx hi))))
+        ((fx>= bj 128) (jv-str-slice-loop! sb s j0 hi))
+        (t (jv-str-slice-loop! (push-json-esc-byte! sb bj) s (fx+ j0 1) hi)))))
   ;; Internal defschema macro-expansion helper ONLY: handles a slice s[lo..hi) whose first special/non-ASCII byte is at j0.
   (def mvc__jv-str-slice-esc! ((sb !strbuf) (s str) (lo i64) (hi i64) (j0 i64)) -> !strbuf
     (mvc__jv-str-slice-tail! (if (fx> j0 lo) (strbuf-push-slice! sb s lo j0) sb) s j0 hi))
@@ -221,7 +246,7 @@
     (cond
       ((or (fx> rows 6144) (fx> bytes 1048576)) 1048576)
       ((null cs)
-       (let* ((a (fx+ 64 (fx* 160 rows))) (b (fx+ 64 (fx+ bytes (fx* 32 rows)))) (c (if (fx> b a) b a)))
+       (let* ((a (fx+ 64 (fx* 160 rows))) (b (fx+ 64 (fx+ bytes (fx* 96 rows)))) (c (if (fx> b a) b a)))
          (if (fx> c 1048576) 1048576 c)))
       (t (let ((s (car cs)))
            (if (mvc__chunk-kind2-p s)
@@ -522,11 +547,9 @@
   ;; Positional column readers via mvc__pk-* for fallback schemas whose column 0 is not i64.
   (def- gen-packed-reads (cols s p i)
     (if (null cols) nil
-      (let* ((ty (col-type (car cols)))
-             (rd (cond ((eq ty (quote i64)) (quote mvc.schema/mvc__pk-i64))
-                       ((eq ty (quote str)) (quote mvc.schema/mvc__pk-str))
-                       (t (quote mvc.schema/mvc__pk-bool)))))
-        (cons (list rd s p i) (gen-packed-reads (cdr cols) s p (+ i 1))))))
+      (let ((ty (col-type (car cols))))
+        (cons (list (cond ((eq ty 'i64) 'mvc.schema/mvc__pk-i64) ((eq ty 'str) 'mvc.schema/mvc__pk-str) (t 'mvc.schema/mvc__pk-bool)) s p i)
+              (gen-packed-reads (cdr cols) s p (+ i 1))))))
   ;; Direct field read expressions in O(K) lockstep using already-validated anchor-relative offset expressions.
   (def- gen-packed-direct-reads (cols s exprs i acc)
     (if (null cols) (reverse acc)
@@ -537,9 +560,7 @@
         (gen-packed-direct-reads (cdr cols) s (cdr exprs) (+ i 1) (cons rd acc)))))
   ;; mvc.rowpack column tag digit string (1 int, 3 text, 4 bool), in column order.
   (def- packed-tags (cols)
-    (if (null cols) ""
-      (let ((ty (col-type (car cols))))
-        (cat (cond ((eq ty 'i64) "1") ((eq ty 'str) "3") (t "4")) (packed-tags (cdr cols))))))
+    (if (null cols) "" (let ((ty (col-type (car cols)))) (cat (cond ((eq ty 'i64) "1") ((eq ty 'str) "3") (t "4")) (packed-tags (cdr cols))))))
   ;; Quoted column type symbols, in column order.
   (def- quoted-types (cols) (if (null cols) nil (cons (list 'quote (col-type (car cols))) (quoted-types (cdr cols)))))
   ;; Column name strings, in column order.
@@ -557,62 +578,44 @@
   ;; Value form for column c read from permitted params p (using hoisted map pm when non-nil) with fallback form dflt.
   (def- permitted-read (c p pm dflt)
     (let ((ty (col-type c)) (k (col-str c)))
-      (cond
-        ((eq ty 'i64) `(mvc.schema/mvc__p-i64 ,p ,k ,dflt))
-        ((and (eq ty 'str) (not (null pm))) `(let ((mvc_g (get ,pm ,k))) (if (stringp mvc_g) mvc_g ,dflt)))
-        ((eq ty 'str) `(mvc.core/permitted-get-or ,p ,k ,dflt))
-        (t `(mvc.schema/mvc__p-bool ,p ,k ,dflt)))))
+      (cond ((eq ty 'i64) `(mvc.schema/mvc__p-i64 ,p ,k ,dflt))
+            ((and (eq ty 'str) (not (null pm))) `(let ((mvc_g (get ,pm ,k))) (if (stringp mvc_g) mvc_g ,dflt)))
+            ((eq ty 'str) `(mvc.core/permitted-get-or ,p ,k ,dflt)) (t `(mvc.schema/mvc__p-bool ,p ,k ,dflt)))))
   ;; Constructor argument for column c on create: 0 for an :auto pk, permitted value, hygienic mvc_a_<col>_ parameter, or default.
   (def- create-arg (c p pm)
     (let ((dflt (if (col-has-default c) (col-default c) (type-zero (col-type c)))))
-      (cond
-        ((and (col-pk c) (col-auto c)) 0)
-        ((col-pk c) (mksym "mvc_a_" (col-str c) "_"))
-        ((col-pc c) (permitted-read c p pm dflt))
-        ((col-has-default c) dflt)
-        (t (mksym "mvc_a_" (col-str c) "_")))))
+      (cond ((and (col-pk c) (col-auto c)) 0) ((col-pk c) (mksym "mvc_a_" (col-str c) "_"))
+            ((col-pc c) (permitted-read c p pm dflt)) ((col-has-default c) dflt) (t (mksym "mvc_a_" (col-str c) "_")))))
   ;; Explicit typed parameters of <n>-changeset-create (mvc_a_<col>_ avoids builtins and <schema>-<col> accessors).
   (def- create-params (cols)
-    (cond
-      ((null cols) nil)
-      ((let ((c (car cols)))
-         (or (and (col-pk c) (not (col-auto c))) (and (not (col-pk c)) (not (col-pc c)) (not (col-has-default c)))))
-       (cons (list (mksym "mvc_a_" (col-str (car cols)) "_") (col-type (car cols))) (create-params (cdr cols))))
-      (t (create-params (cdr cols)))))
+    (cond ((null cols) nil)
+          ((let ((c (car cols))) (or (and (col-pk c) (not (col-auto c))) (and (not (col-pk c)) (not (col-pc c)) (not (col-has-default c)))))
+           (cons (list (mksym "mvc_a_" (col-str (car cols)) "_") (col-type (car cols))) (create-params (cdr cols))))
+          (t (create-params (cdr cols)))))
   ;; Validator call forms for column c against changeset symbol cs (reads directly from candidate data mvc_d; fast inline required/length).
   (def- validator-form (n c v cs)
-    (let* ((f (col-str c))
-           (val `(,(mksym n "-" f) mvc_d))
-           (k (car v)))
+    (let* ((f (col-str c)) (val `(,(mksym n "-" f) mvc_d)) (k (car v)))
       (cond
         ((eq k 'required)
          `(let ((mvc_v ,val))
             (cond ((fx= (len mvc_v) 0) (mvc.changeset/cs-add-error ,cs ,f "required" "can't be blank"))
-                  ((fx> (byte mvc_v 0) 32) ,cs)
-                  (t (mvc.changeset/validate-required ,cs ,f mvc_v)))))
+                  ((fx> (byte mvc_v 0) 32) ,cs) (t (mvc.changeset/validate-required ,cs ,f mvc_v)))))
         ((eq k 'length)
          `(let* ((mvc_v ,val) (mvc_n (len mvc_v)) (mvc_lo ,(nth 1 v)) (mvc_hi ,(nth 2 v)))
-            (if (and (fx>= mvc_n mvc_lo) (fx<= mvc_n mvc_hi)) ,cs
-              (mvc.changeset/validate-length ,cs ,f mvc_v mvc_lo mvc_hi))))
+            (if (and (fx>= mvc_n mvc_lo) (fx<= mvc_n mvc_hi)) ,cs (mvc.changeset/validate-length ,cs ,f mvc_v mvc_lo mvc_hi))))
         ((eq k 'utf8-length) `(mvc.changeset/validate-utf8-length ,cs ,f ,val ,(nth 1 v) ,(nth 2 v)))
         ((eq k 'range) `(mvc.changeset/validate-range-i64 ,cs ,f ,val ,(nth 1 v) ,(nth 2 v)))
         ((eq k 'inclusion) `(mvc.changeset/validate-inclusion ,cs ,f ,val (quote ,(cdr v))))
         ((eq k 'format) `(mvc.changeset/validate-format ,cs ,f ,val ,(nth 1 v)))
-        (t `(mvc.changeset/validate-custom ,cs ,f ,(nth 2 v) ,(nth 3 v)
-              (lambda ((mvc_x ,(sym n))) -> bool (,(nth 1 v) (,(mksym n "-" f) mvc_x))))))))
+        (t `(mvc.changeset/validate-custom ,cs ,f ,(nth 2 v) ,(nth 3 v) (lambda ((mvc_x ,(sym n))) -> bool (,(nth 1 v) (,(mksym n "-" f) mvc_x))))))))
   ;; Flat validation steps: (stage-form ...) for type checks of permitted i64/bool columns, then every validator.
   (def- check-steps (n cols p sel)
-    (if (null cols)
-      nil
-      (let* ((c (car cols))
-             (ty (col-type c))
-             (tchk (cond
-                     ((not (col-permits-p c sel)) nil)
-                     ((eq ty 'i64) (list (list 'mvc.schema/mvc__chk-i64 p (col-str c))))
-                     ((eq ty 'bool) (list (list 'mvc.schema/mvc__chk-bool p (col-str c))))
-                     (t nil)))
-             (vs (map-validators n c (col-vals c))))
-        (append tchk (append vs (check-steps n (cdr cols) p sel))))))
+    (if (null cols) nil
+      (let* ((c (car cols)) (ty (col-type c))
+             (tchk (cond ((not (col-permits-p c sel)) nil)
+                         ((eq ty 'i64) (list (list 'mvc.schema/mvc__chk-i64 p (col-str c))))
+                         ((eq ty 'bool) (list (list 'mvc.schema/mvc__chk-bool p (col-str c)))) (t nil))))
+        (append tchk (append (map-validators n c (col-vals c)) (check-steps n (cdr cols) p sel))))))
   ;; Validator step templates for column c (the changeset argument is filled in by thread-steps).
   (def- map-validators (n c vs)
     (if (null vs) nil (cons (cons 'mvc_validator (cons c (car vs))) (map-validators n c (cdr vs)))))
@@ -761,36 +764,13 @@
        (cond ((and (fx>= mvc_iv 0) (fx< mvc_iv 10)) (strbuf-push-byte! mvc_sbp (fx+ 48 mvc_iv)))
              ((and (fx>= mvc_iv 10) (fx< mvc_iv 100)) (strbuf-push-u16! mvc_sbp ,(emit-dec2-expr 'mvc_iv)))
              (t (mvc.schema/mvc__jv-i64-val! mvc_sbp mvc_iv)))))
-  ;; Macro-time helper: emit inline SIMD JSON string scan + push + zero-call 5..6B quoted-tail fast path.
+  ;; Macro-time helper: emit compact inline SIMD JSON string scan + push, delegating escaped tails to mvc__jv-str-slice-tail!.
   (def- emit-inline-str-json (sb-pfx s lo hi)
     `(let* ((mvc_lo ,lo) (mvc_hi ,hi) ((mvc_sbp !strbuf) ,sb-pfx))
        (if (fx= mvc_lo mvc_hi) mvc_sbp
          (let* ((mvc_j0 (bytes-find-json-special ,s mvc_lo mvc_hi))
                 ((mvc_s1 !strbuf) (if (fx> mvc_j0 mvc_lo) (strbuf-push-slice! mvc_sbp ,s mvc_lo mvc_j0) mvc_sbp)))
-           (if (fx>= mvc_j0 mvc_hi) mvc_s1
-             (let ((mvc_nx (fx+ mvc_j0 1)) (mvc_rm (fx- mvc_hi (fx+ mvc_j0 1))))
-               (if (and (fx= (byte ,s mvc_j0) 34) (fx>= mvc_rm 5) (fx<= mvc_rm 6))
-                 (let* ((mvc_w (bytes-u32-at ,s mvc_nx))
-                        (mvc_m (fxand (fxor (fxor mvc_w (fx- mvc_w 538976288))
-                                            (fxor (fx- (fxxor mvc_w 572662306) 16843009) (fx- (fxxor mvc_w 1549556828) 16843009)))
-                                      2155905152)))
-                   (if (fx= mvc_m 0)
-                     (let ((mvc_b4 (byte ,s (fx+ mvc_nx 4))))
-                       (cond
-                         ((fx= mvc_b4 34)
-                          (let (((mvc_s2 !strbuf) (strbuf-push-u64! mvc_s1 (u64-or (fxor 8796 (fxshl mvc_w 16)) (u64-shl 8796 48)))))
-                            (if (fx= mvc_rm 6)
-                              (let ((mvc_b5 (byte ,s (fx+ mvc_nx 5))))
-                                (if (and (fx>= mvc_b5 32) (fx< mvc_b5 128) (not (fx= mvc_b5 34)) (not (fx= mvc_b5 92)))
-                                  (strbuf-push-byte! mvc_s2 mvc_b5)
-                                  (mvc.schema/mvc__jv-str-slice-val! mvc_s2 ,s (fx+ mvc_nx 5) mvc_hi)))
-                              mvc_s2)))
-                         ((and (fx= mvc_rm 6) (fx= (byte ,s (fx+ mvc_nx 5)) 34)
-                               (fx>= mvc_b4 32) (fx< mvc_b4 128) (not (fx= mvc_b4 92)))
-                          (strbuf-push-u16! (strbuf-push-u56! mvc_s1 (fxor (fxor 8796 (fxshl mvc_w 16)) (fxshl mvc_b4 48))) 8796))
-                         (t (mvc.schema/mvc__jv-str-slice-tail! mvc_s1 ,s mvc_j0 mvc_hi))))
-                     (mvc.schema/mvc__jv-str-slice-tail! mvc_s1 ,s mvc_j0 mvc_hi)))
-                 (mvc.schema/mvc__jv-str-slice-tail! mvc_s1 ,s mvc_j0 mvc_hi))))))))
+           (if (fx>= mvc_j0 mvc_hi) mvc_s1 (mvc.schema/mvc__jv-str-slice-tail! mvc_s1 ,s mvc_j0 mvc_hi))))))
   ;; Sum of (len <col>) across exposed str columns of x for single row-level 64 MiB budget pre-check in <n>->json!.
   (def- json-str-len-sum (n cols x)
     (cond
@@ -1255,10 +1235,7 @@
         (def ,(mksym n "-api-secret-names") () -> (list str) (list ,@(cdr p))))))
   ;; Full expansion of (defschema Name clauses...).
   (def- expand-schema (name clauses gs)
-    (let* ((parsed (parse-clauses clauses nil nil nil nil nil))
-           (tid (nth 0 parsed))
-           (pk (nth 2 parsed))
-           (n (str name))
+    (let* ((parsed (parse-clauses clauses nil nil nil nil nil)) (tid (nth 0 parsed)) (pk (nth 2 parsed)) (n (str name))
            (rv (mk-col 'row-ver "row-ver" 'i64 nil nil nil nil nil nil nil 1 t nil))
            (cols (if (null pk) (error "defschema: missing (:pk name i64 ...) clause") (cons pk (append (nth 3 parsed) (list rv)))))
            (fs (col-strs cols)))
@@ -1266,18 +1243,11 @@
         ((not (fixnump tid)) (error "defschema: missing (:table-id N) clause"))
         ((< tid 10) (error "defschema: :table-id must be >= 10 (1..9 are reserved for AlienMVC system tables)"))
         ((not (and (fixnump (nth 1 parsed)) (>= (nth 1 parsed) 1))) (error "defschema: :version must be a positive integer"))
-        (t
-         (progn
-           (check-collisions n fs)
-           (check-uniques (nth 4 parsed) fs)
-           `(progn
-              (struct ,name ,@(gen-fields cols))
-              ,@(gen-meta name n tid (nth 1 parsed) cols (nth 4 parsed) (nth 2 gs) (nth 6 gs) (nth 4 gs) (nth 5 gs) (nth 7 gs))
-              ,@(gen-api n cols)
-              ,@(gen-changesets name n cols)
-              ,@(gen-changeset-only name n cols)
-              ,@(gen-json name n cols (nth 0 gs) (nth 1 gs) (nth 3 gs))))))))
-
+        (t (progn (check-collisions n fs) (check-uniques (nth 4 parsed) fs)
+             `(progn (struct ,name ,@(gen-fields cols))
+                ,@(gen-meta name n tid (nth 1 parsed) cols (nth 4 parsed) (nth 2 gs) (nth 6 gs) (nth 4 gs) (nth 5 gs) (nth 7 gs))
+                ,@(gen-api n cols) ,@(gen-changesets name n cols) ,@(gen-changeset-only name n cols)
+                ,@(gen-json name n cols (nth 0 gs) (nth 1 gs) (nth 3 gs))))))))
   ;; ---------------------------------------------------------------------------
   ;; 4. defschema
   ;; ---------------------------------------------------------------------------
