@@ -2106,16 +2106,16 @@
             -1))
         (aos-coff-find-xqp-off obj sym-base (fx+ (fx+ si 1) aux) nsyms nsec)))))
 
-;; Locate sharded `xa_qs_fix` (`lea rsi,[rip+d]; mov rax,[rbx+16]; add rsi,rax; mov rdx,rsi; lea rdi,[rip+...]`) in ELF `.text`,
+;; Locate sharded `xa_qs_fix` (`lea rsi,[rip+d]; mov rax,[rbx+16]; mov rdx,rsi; add rdx,rax; lea rdi,[rip+...]`) in ELF `.text`,
 ;; returning exact virtual address of `xa_qs_cells` or `-1`.
 (def- aos-elf-find-sh-cells-va ((elf str) (i i64) (lim i64) (tva i64)) -> i64
   (cond
     ((fx> i lim) -1)
     ((and (fx= (byte elf i) 72) (fx= (byte elf (fx+ i 1)) 141) (fx= (byte elf (fx+ i 2)) 53)
           (fx= (byte elf (fx+ i 7)) 72) (fx= (byte elf (fx+ i 8)) 139) (fx= (byte elf (fx+ i 9)) 67)
-          (fx= (byte elf (fx+ i 10)) 16) (fx= (byte elf (fx+ i 11)) 72) (fx= (byte elf (fx+ i 12)) 1)
-          (fx= (byte elf (fx+ i 13)) 198) (fx= (byte elf (fx+ i 14)) 72) (fx= (byte elf (fx+ i 15)) 137)
-          (fx= (byte elf (fx+ i 16)) 242) (fx= (byte elf (fx+ i 17)) 72) (fx= (byte elf (fx+ i 18)) 141)
+          (fx= (byte elf (fx+ i 10)) 16) (fx= (byte elf (fx+ i 11)) 72) (fx= (byte elf (fx+ i 12)) 137)
+          (fx= (byte elf (fx+ i 13)) 242) (fx= (byte elf (fx+ i 14)) 72) (fx= (byte elf (fx+ i 15)) 1)
+          (fx= (byte elf (fx+ i 16)) 194) (fx= (byte elf (fx+ i 17)) 72) (fx= (byte elf (fx+ i 18)) 141)
           (fx= (byte elf (fx+ i 19)) 61))
      (fx+ (fx+ tva (fx+ i 7)) (aos-read-i32 elf (fx+ i 3))))
     (t (aos-elf-find-sh-cells-va elf (fx+ i 1) lim tva))))
@@ -2142,7 +2142,7 @@
       (aos-qs-distinct-roots s3 (fx+ r 1) nr))))
 
 ;; Verify final ELF64 virtual addresses of a multi-shard quote binary: 64B cache-line-aligned `xa_qs_st_0..M-1`
-;; and 4096B page-aligned `xa_qs_cells` + every shard slab `xa_qs_cells + cell_off`.
+;; and 4096B page-aligned `xa_qs_cells` with every shard slab on a 192B (8-cell, 3-line) edge.
 (def- aos-check-qs-shard-align ((tmp str)) -> bool (!io !fs !exec !try)
   (let* ((src (cat tmp "/qs_shard_align.aln"))
          (bin (cat tmp "/qs_shard_align_x64"))
@@ -2164,13 +2164,174 @@
          (st1 (if (and (pairp st-vas) (pairp (cdr st-vas))) (car (cdr st-vas)) -1))
          (off0 (if (fx>= st0 dva) (bytes-u64-at elf (fx+ (fx+ doff (fx- st0 dva)) 16)) -1))
          (off1 (if (fx>= st1 dva) (bytes-u64-at elf (fx+ (fx+ doff (fx- st1 dva)) 16)) -1)))
-    (check-ok "sharded ELF final VAs: xa_qs_st_0/1 64B-aligned, xa_qs_cells & shard-1 slab 4096B-aligned"
+    (check-ok "sharded ELF final VAs: xa_qs_st_0/1 64B-aligned, xa_qs_cells 4096B-aligned, shard-1 slab 192B-aligned"
       (and (= (at c 0) 0)
            (fx>= st0 0) (fx>= st1 0)
            (fx= (fxand st0 63) 0) (fx= (fxand st1 63) 0) (fx= (fx- st1 st0) 64)
            (fx>= cells-va 0) (fx= (fxand cells-va 4095) 0)
-           (fx= off0 0) (fx> off1 0) (fx= (fxand (fx+ cells-va off1) 4095) 0)
+           (fx>= off0 0) (fx> off1 off0) (fx= (mod off0 192) 0) (fx= (mod off1 192) 0)
            (aos-run-eq (list bin "--call" "main") "3260000")))))
+
+;; Append `nr` functions `r0..r{nr-1}`, each returning a quote of 500 own integers plus two 120-integer sublists, the
+;; second of which reappears in the next function's quote (so neighboring shards share cells).
+(def- aos-qs-overlap-fns ((sb strbuf) (r i64) (nr i64)) -> strbuf
+  (if (fx>= r nr)
+    sb
+    (let* ((b (fx+ 200000 (fx* r 500))) (c (fx+ 900000 (fx* r 120)))
+           (s1 (aos-qsv2b-nums (strbuf-push-str! sb (cat "(def r" (str r) " ((i i64)) (if (fx= i 99) nil '(")) b (fx+ b 500)))
+           (s2 (strbuf-push-str! (aos-qsv2b-nums (strbuf-push-str! s1 " (") c (fx+ c 120)) ")"))
+           (s3 (aos-qsv2b-nums (strbuf-push-str! s2 " (") (fx+ c 120) (fx+ c 240))))
+      (aos-qs-overlap-fns (strbuf-push-str! s3 "))))\n") (fx+ r 1) nr))))
+
+;; `cond` arms dispatching on `i` to `r0..r{nr-1}`.
+(def- aos-qs-pick-arms ((r i64) (nr i64)) -> str
+  (if (fx>= r nr) "" (cat " ((fx= i " (str r) ") (r" (str r) " i))" (aos-qs-pick-arms (fx+ r 1) nr))))
+
+;; Exact sum of the integers `aos-qs-overlap-fns` quotes in functions `r..nr-1`.
+(def- aos-qs-overlap-want ((r i64) (nr i64) (acc i64)) -> i64
+  (if (fx>= r nr)
+    acc
+    (aos-qs-overlap-want (fx+ r 1) nr
+      (fx+ acc (fx+ (fx+ (fx* 500 (fx+ 200000 (fx* r 500))) 124750) (fx+ (fx* 240 (fx+ 900000 (fx* r 120))) 28680))))))
+
+;; Run `cmd` `n` times, true when every run exits 0 and prints exactly `want`.
+(def- aos-run-all-eq ((cmd (list str)) (want str) (n i64)) -> bool (!exec !try)
+  (if (fx<= n 0)
+    t
+    (let ((r (sh/exec-cmd cmd "")))
+      (if (and (= (at r 0) 0) (equal (at r 1) want)) (aos-run-all-eq cmd want (fx- n 1)) nil))))
+
+;; Verify quote shards that share cells: each shared cell is stored once (RW .bss bound), eight threads may first-touch
+;; every shard at once, small quotes (symbols, strings, f64, wide and big integers, dotted and nested pairs) are ready
+;; before top-level code, and both survive forced major GC collections under a 64 KiB heap, at -O1/-O2 and on AArch64.
+(def- aos-check-qs-overlap ((tmp str) (q (? str))) -> bool (!io !fs !exec !try)
+  (let* ((src (cat tmp "/qs_overlap.aln")) (b1 (cat tmp "/qs_ov_o1")) (b2 (cat tmp "/qs_ov_o2")) (ba (cat tmp "/qs_ov_a64"))
+         (sb0 (strbuf-push-str! (aos-qsv2b-helpers (strbuf-new 262144) 0 64)
+                (cat "(def deep (x (acc i64)) -> i64\n"
+                     "  (cond ((pairp x) (deep (cdr x) (deep (car x) acc))) ((null x) acc) (t (fx+ acc x))))\n")))
+         (sb1 (aos-qs-overlap-fns sb0 0 24))
+         (sb2 (strbuf-push-str! sb1
+                (cat "(def pick ((i i64)) (cond" (aos-qs-pick-arms 0 24) " (t nil)))\n"
+                     "(def work ((i i64)) -> i64 (deep (pick i) 0))\n"
+                     "(def iota ((i i64) acc) (if (fx< i 0) acc (iota (fx- i 1) (cons i acc))))\n"
+                     "(def sum (xs (acc i64)) -> i64 (if (null xs) acc (sum (cdr xs) (fx+ acc (car xs)))))\n"
+                     "(def churn ((k i64) live (s i64)) -> i64\n"
+                     "  (if (fx<= k 0) s (let ((xs (iota 3000 nil))) (churn (fx- k 1) xs (fx+ s (fx+ (car xs) (car live)))))))\n"
+                     "(def small () (list '(a \"b\") '(1 . 2.5) '(9000000000 x) '(123456789012345678901234567890) '((7) . y) '(200499)))\n"
+                     "(print (str (small)))\n"
+                     "(def main () -> str !actors (cat (str (sum (pmap work (iota 23 nil)) 0)) \" \" (str (small))))\n"
+                     "(def gc-main () -> str !actors\n"
+                     "  (let* ((_ (churn 60 (iota 3000 nil) 0)) (a (sum (pmap work (iota 23 nil)) 0))\n"
+                     "         (_ (churn 60 (iota 3000 nil) 0))) (cat (str a) \" \" (str (small)))))\n")))
+         (_ (write-file src (strbuf-to-str sb2)))
+         (sm "((a \"b\") (1 . 2.5) (9000000000 x) (123456789012345678901234567890) ((7) . y) (200499))")
+         (want (cat sm "\n\"" (str (aos-qs-overlap-want 0 24 0)) " " (s/replace-all sm "\"" "\\\"") "\"\n"))
+         (c1 (sh/exec-cmd (list "./build/alien" "-O1" "--file" src "--bin" b1) ""))
+         (c2 (sh/exec-cmd (list "./build/alien" "-O2" "--file" src "--bin" b2) ""))
+         (e1 (if (= (at c1 0) 0) (read-file b1) ""))
+         (g1 (if (= (at c1 0) 0) (sh/exec-cmd (list "env" "ALIEN_POOL_MAX_WORKERS=8" b1 "--gc-stats" "--gc-size" "65536" "--call" "gc-main") "") (vec 1 "" "")))
+         (g2 (if (= (at c2 0) 0) (sh/exec-cmd (list "env" "ALIEN_POOL_MAX_WORKERS=8" b2 "--gc-stats" "--gc-size" "65536" "--call" "gc-main") "") (vec 1 "" "")))
+         (ok-x (check-ok "24 overlapping quote shards store shared cells once, survive 8-thread first touch & major GC (-O1/-O2, 64 KiB heap)"
+                 (and (= (at c1 0) 0) (= (at c2 0) 0)
+                      (fx> (aos-elf-rw-bss e1) 350000) (fx< (aos-elf-rw-bss e1) 400000)
+                      (aos-run-all-eq (list "env" "ALIEN_POOL_MAX_WORKERS=8" b1 "--call" "main") want 40)
+                      (aos-run-all-eq (list "env" "ALIEN_POOL_MAX_WORKERS=8" b2 "--call" "main") want 40)
+                      (= (at g1 0) 0) (equal (at g1 1) want)
+                      (fx>= (string-find (at g1 2) "MAJOR=" 0) 0) (fx< (string-find (at g1 2) "MAJOR=0 " 0) 0)
+                      (= (at g2 0) 0) (equal (at g2 1) want)
+                      (fx>= (string-find (at g2 2) "MAJOR=" 0) 0) (fx< (string-find (at g2 2) "MAJOR=0 " 0) 0))))
+         (ok-a (if (null q)
+                 (skip-tool "overlapping static quotes on AArch64" "qemu-aarch64")
+                 (let ((ca (sh/exec-cmd (list "./build/alien" "-O1" "--target" "aarch64-linux" "--file" src "--bin" ba) "")))
+                   (check-ok "overlapping static quotes with parallel first touch on AArch64 under qemu-aarch64"
+                     (and (= (at ca 0) 0) (aos-run-all-eq (list "env" "ALIEN_POOL_MAX_WORKERS=8" q ba "--call" "main") want 5)))))))
+    (and ok-x ok-a)))
+
+;; Build string repeating `chunk` `n` times onto `sb`.
+(def- aos-qs-rep ((sb strbuf) (chunk str) (n i64)) -> strbuf
+  (if (fx<= n 0) sb (aos-qs-rep (strbuf-push-str! sb chunk) chunk (fx- n 1))))
+
+;; Append `n` functions `q0..q{n-1}`, each quoting a distinct zero-padded list (`p0` for `i < n-1`, `plast` for `n-1`).
+(def- aos-qs-zpad-fns ((sb strbuf) (i i64) (n i64) (p0 str) (plast str)) -> strbuf
+  (if (fx>= i n)
+    sb
+    (let* ((pref (if (fx< (fx+ i 1) n) p0 plast))
+           (s1 (strbuf-push-str! sb (cat "(def q" (str i) " () '(")))
+           (s2 (strbuf-push-str! (strbuf-push-str! s1 pref) (cat (str (fx+ i 1)) "))\n"))))
+      (aos-qs-zpad-fns s2 (fx+ i 1) n p0 plast))))
+
+;; `cond` arms dispatching on `k` to `q0..q{n-1}`.
+(def- aos-qs-q-arms ((sb strbuf) (i i64) (n i64)) -> strbuf
+  (if (fx>= i n)
+    sb
+    (aos-qs-q-arms (strbuf-push-str! sb (cat " ((fx= k " (str i) ") (q" (str i) "))")) (fx+ i 1) n)))
+
+;; Append `nr` functions `r0..r{nr-1}` with 400 distinct ints + a 20-int shared tail (<256 shared cells, zero small quotes).
+(def- aos-qs-noshare-fns ((sb strbuf) (r i64) (nr i64) (tail str)) -> strbuf
+  (if (fx>= r nr)
+    sb
+    (let* ((b (fx+ 50000 (fx* r 400)))
+           (s1 (aos-qsv2b-nums (strbuf-push-str! sb (cat "(def r" (str r) " ((i i64)) (if (fx= i 99) nil '(")) b (fx+ b 400)))
+           (s2 (strbuf-push-str! (strbuf-push-str! s1 tail) ")))\n")))
+      (aos-qs-noshare-fns s2 (fx+ r 1) nr tail))))
+
+;; Count sharded `xa_qs_st_*` stubs in ELF `.text` (`0` for monolithic fallback, `> 0` for sharded images).
+(def- aos-elf-count-sh-stubs ((elf str)) -> i64
+  (let* ((tva (if (fx>= (len elf) 176) (bytes-u64-at elf 80) 0))
+         (tsz (if (fx>= (len elf) 176) (bytes-u64-at elf 96) 0)))
+    (if (fx> tsz 20) (len (aos-elf-find-sh-st-vas elf 0 (fx- tsz 20) tva nil)) 0)))
+
+;; Verify sharded quote edge cases: (1) `< 256` shared cells with no small quotes (`share-p = nil`, `eager-p = nil`),
+;; (2) crossing the 256-shard threshold (`>= 262,144` cells, `> 256` quotes), and (3) shard padding overflow
+;; (`255*8193 + 7900 = 2,097,115` unique cells, padded `2,098,900 > 2,097,152`) falling back cleanly to monolithic.
+(def- aos-check-qs-edges ((tmp str)) -> bool (!io !fs !exec !try)
+  (let* ((s-ns (cat tmp "/qs_noshare.aln")) (b-ns1 (cat tmp "/qs_ns_o1")) (b-ns2 (cat tmp "/qs_ns_o2"))
+         (tl20 (strbuf-to-str (aos-qsv2b-nums (strbuf-new 256) 90000 90020)))
+         (ns0 (aos-qs-noshare-fns (aos-qsv2b-helpers (strbuf-new 65536) 0 64) 0 12 tl20))
+         (ns1 (strbuf-push-str! ns0
+                (cat "(def len-l (xs (n i64)) -> i64 (if (null xs) n (len-l (cdr xs) (fx+ n 1))))\n"
+                     "(def pick ((i i64)) (cond" (aos-qs-pick-arms 0 12) " (t nil)))\n"
+                     "(def work ((i i64)) -> i64 (len-l (pick i) 0))\n"
+                     "(def iota ((i i64) acc) (if (fx< i 0) acc (iota (fx- i 1) (cons i acc))))\n"
+                     "(def sum (xs (acc i64)) -> i64 (if (null xs) acc (sum (cdr xs) (fx+ acc (car xs)))))\n"
+                     "(def main () -> i64 (!io !actors) (print (str (sum (pmap work (iota 11 nil)) 0))) 0)\n")))
+         (_ (write-file s-ns (strbuf-to-str ns1)))
+         (cns1 (sh/exec-cmd (list "./build/alien" "-O1" "--file" s-ns "--bin" b-ns1) ""))
+         (cns2 (sh/exec-cmd (list "./build/alien" "-O2" "--file" s-ns "--bin" b-ns2) ""))
+         (ens1 (if (= (at cns1 0) 0) (read-file b-ns1) ""))
+         (ok-ns (check-ok "sharded quotes with <256 shared cells and no small quotes (-O1/-O2, 8 workers, GC64K)"
+                  (and (= (at cns1 0) 0) (= (at cns2 0) 0) (fx= (aos-elf-count-sh-stubs ens1) 12)
+                       (aos-run-eq (list "env" "ALIEN_POOL_MAX_WORKERS=8" b-ns1 "--call" "main") "5040")
+                       (aos-run-eq (list "env" "ALIEN_POOL_MAX_WORKERS=8" b-ns2 "--gc-size" "65536" "--call" "main") "5040"))))
+         (s-256 (cat tmp "/qs_256.aln")) (b-256 (cat tmp "/qs_256_o1"))
+         (p1023 (strbuf-to-str (aos-qs-rep (strbuf-new 2048) "0 " 1023)))
+         (sb256 (aos-qs-zpad-fns (strbuf-new 655360) 0 256 p1023 p1023))
+         (sb256b (strbuf-push-str! (aos-qs-q-arms (strbuf-push-str! sb256 "(def pick ((k i64)) (cond") 0 256)
+                   (cat " (t nil)))\n(def len-l (xs (n i64)) -> i64 (if (null xs) n (len-l (cdr xs) (fx+ n 1))))\n"
+                        "(def work ((k i64)) -> i64 (len-l (pick k) 0))\n"
+                        "(def iota ((i i64) acc) (if (fx< i 0) acc (iota (fx- i 1) (cons i acc))))\n"
+                        "(def sum (xs (acc i64)) -> i64 (if (null xs) acc (sum (cdr xs) (fx+ acc (car xs)))))\n"
+                        "(def main () -> i64 (!io !actors) (print (str (sum (pmap work (iota 255 nil)) 0))) 0)\n")))
+         (_ (write-file s-256 (strbuf-to-str sb256b)))
+         (c256 (sh/exec-cmd (list "./build/alien" "-O1" "--file" s-256 "--bin" b-256) ""))
+         (e256 (if (= (at c256 0) 0) (read-file b-256) ""))
+         (ok-256 (check-ok "256 large quotes (262,144 cells) emit all 256 lazy shards and run under 8 workers"
+                   (and (= (at c256 0) 0) (fx= (aos-elf-count-sh-stubs e256) 256)
+                        (aos-run-eq (list "env" "ALIEN_POOL_MAX_WORKERS=8" b-256 "--call" "main") "262144"))))
+         (s-ovf (cat tmp "/qs_ovf.aln")) (b-ovf (cat tmp "/qs_ovf_o1"))
+         (p8192 (strbuf-to-str (aos-qs-rep (strbuf-new 16384) "0 " 8192)))
+         (p7899 (strbuf-to-str (aos-qs-rep (strbuf-new 16384) "0 " 7899)))
+         (sbovf (aos-qs-zpad-fns (strbuf-new 4500000) 0 256 p8192 p7899))
+         (sbovfb (strbuf-push-str! (aos-qs-q-arms (strbuf-push-str! sbovf "(def use-all ((k i64)) (cond") 0 256)
+                   (cat " (t (q0))))\n(def len-l (xs (n i64)) -> i64 (if (null xs) n (len-l (cdr xs) (fx+ n 1))))\n"
+                        "(def main () -> i64 !io (print (str (len-l (use-all 0) 0))) 0)\n")))
+         (_ (write-file s-ovf (strbuf-to-str sbovfb)))
+         (covf (sh/exec-cmd (list "./build/alien" "-O1" "--file" s-ovf "--bin" b-ovf) ""))
+         (eovf (if (= (at covf 0) 0) (read-file b-ovf) ""))
+         (ok-ovf (check-ok "2,097,115-cell shard padding overflow falls back to monolithic layout cleanly (output 8193)"
+                   (and (= (at covf 0) 0) (fx= (aos-elf-count-sh-stubs eovf) 1)
+                        (aos-run-eq (list b-ovf "--call" "main") "8193")))))
+    (and ok-ns ok-256 ok-ovf)))
 
 ;; Append `nr` separate quoted roots `q0..q{nr-1}` sharing an identical 1000-element tail `(100000..100999)` onto `sb`.
 (def- aos-qs-shared-roots ((sb strbuf) (r i64) (nr i64) (tail str)) -> strbuf
@@ -2271,8 +2432,10 @@
                    (check-ok "xqp_all v2b single-root >66K-cell abs16 + abs15 + u24 on AArch64 under qemu-aarch64"
                      (and (= (at ca 0) 0) (aos-run-eq (list q abin "--call" "main") want))))))
          (ok-st (aos-check-qs-shared-tail tmp))
-         (ok-al (aos-check-qs-shard-align tmp)))
-    (and ok-x ok-w ok-wr ok-a ok-st ok-al)))
+         (ok-al (aos-check-qs-shard-align tmp))
+         (ok-ov (aos-check-qs-overlap tmp q))
+         (ok-ed (aos-check-qs-edges tmp)))
+    (and ok-x ok-w ok-wr ok-a ok-st ok-al ok-ov ok-ed)))
 
 ;; Direct MIR regression pinning spilled-dest `l.uge; l.sub; l.select` `(76 "b" 11 g0)` + `(3 5 off 11)` fusion.
 (def- aos-check-satsub-spilled-mir () -> bool (!io !fs-ro !exec !try)

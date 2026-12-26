@@ -1123,7 +1123,8 @@
     (if (and (null (cdr (cdr (cdr ins)))) (eq mode 'u32) (numberp n) (>= n 0) (<= n 4294967295))
       (cons (xa-pk-u32 n) acc)
       (error (cat "data u32 out of range or unknown mode: " (str n) " " (str mode))))))
-;; Encode a checked 4-byte label data word (`'u32` abs `0..2^32-1`, `'rel32` self-relative, or base-label relative) onto `acc`.
+;; Encode a checked 4-byte label data word (`'u32` abs `0..2^32-1`, integer addend `n` for abs `lbl + n`, `'rel32`
+;; self-relative, or base-label relative) onto `acc`.
 (def- xa-push-data-lbl32-raw (ins va lbls acc)
   (let ((lbl (nth 1 ins)) (mode (nth 2 ins)))
     (if (not (null (cdr (cdr (cdr ins)))))
@@ -1131,6 +1132,7 @@
       (let ((dst (xa-lookup-label lbl lbls)))
         (cond ((eq mode 'u32) (if (and (>= dst 0) (<= dst 4294967295)) (cons (xa-pk-u32 dst) acc) (error (cat "data u32 label out of range: " (str lbl)))))
               ((eq mode 'rel32) (cons (xa-pk-u32 (xa-chk-i32-lbl (fx- dst va) lbl)) acc))
+              ((numberp mode) (xa-push-data-u32-raw (list 46 (fx+ dst mode) 'u32) acc))
               ((stringp mode) (cons (xa-pk-u32 (xa-chk-i32-lbl (fx- dst (xa-lookup-label mode lbls)) lbl)) acc))
               (t (error (cat "unknown data lbl32 mode: " (str mode)))))))))
 ;; Render op 46 (`.quad n` or checked 4-byte `(46 n 'u32)` -> `.long n`) to GAS syntax.
@@ -1141,7 +1143,7 @@
       (if (and (null (cdr (cdr (cdr ins)))) (eq mode 'u32) (numberp n) (>= n 0) (<= n 4294967295))
         (xa-cat3 "  .long " (str n) "\n")
         (error (cat "xa-gas-inst: data u32 out of range or unknown mode: " (str n) " " (str mode)))))))
-;; Render op 47 (`.quad lbl` or checked 4-byte `'u32`/`'rel32`/base-label `.long` directive) to GAS syntax.
+;; Render op 47 (`.quad lbl` or checked 4-byte `'u32`/addend/`'rel32`/base-label `.long` directive) to GAS syntax.
 (def xa-gas-data-47 (ins)
   (if (not (pairp (cdr (cdr ins))))
     (xa-cat3 "  .quad " (xa-gas-lbl (nth 1 ins)) "\n")
@@ -1151,6 +1153,7 @@
          (error (cat "xa-gas-inst: malformed data lbl32 directive: " (str lbl))))
         ((eq mode 'u32) (xa-cat3 "  .long " (xa-gas-lbl lbl) "\n"))
         ((eq mode 'rel32) (xa-cat3 "  .long " (xa-gas-lbl lbl) " - .\n"))
+        ((numberp mode) (xa-cat5 "  .long " (xa-gas-lbl lbl) " + " (str mode) "\n"))
         ((stringp mode) (xa-cat5 "  .long " (xa-gas-lbl lbl) " - " (xa-gas-lbl mode) "\n"))
         (t (error (cat "xa-gas-inst: unknown data lbl32 mode: " (str mode))))))))
 ;; Assembler pass 2 core: encode IR at its resolved vaddr; `data-p` zero-fills `align64` (267) in data, while code emits NOPs.

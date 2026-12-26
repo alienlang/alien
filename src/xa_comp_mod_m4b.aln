@@ -291,11 +291,12 @@
 ;; Compile `xa_init_program` for M4b ELF binaries, honoring `rt_opt_sbworker` skip and 16-byte stack alignment.
 (def xa-air-m4b-compile-init-program (cmod top-fn sst)
   (let ((qmod0 (xa-cmod-upd cmod :code nil :cold nil)))
-    (xa-air-m4b-init-program-core qmod0 (reverse (xa-cmod-xcmquos qmod0)) top-fn sst nil)))
+    (xa-air-m4b-init-program-core qmod0 (reverse (xa-cmod-xcmquos qmod0)) top-fn sst nil nil)))
 
 ;; Init program body over the code-reset module `qmod0`, building the emission-ordered quotes `rquos`; the forward
-;; IR `pre-ir` runs right after the prologue, before symbol interning.
-(def xa-air-m4b-init-program-core (qmod0 rquos top-fn sst pre-ir)
+;; IR `pre-ir` runs right after the prologue, before symbol interning, and `post-ir` right after the constant freeze,
+;; before top-level code.
+(def xa-air-m4b-init-program-core (qmod0 rquos top-fn sst pre-ir post-ir)
   (let* ((initregs (list 3 14 15))
          (ctx0 (make-xa-fnctx "" "" nil nil 0 0 nil nil nil nil nil initregs 0 nil)))
     (if (fx>= (xa-list-len rquos) 16)
@@ -314,7 +315,7 @@
              (pbuf3 (xa-init-bigs-buf (reverse (xa-cmod-xcmbigord smod2)) objpfx pbuf2))
              (sst1 (xa-stream-add-ir (xa-peephole-for-mod (reverse pbuf3) smod2) 4194304 sst))
              (sst2 (xa-init-stream-par-quotes wquos rquos totw 0 (xa-cmod-o2-p smod2) smod2 4194304 sst1))
-             (fbuf (xa-asm nil (call "rt_freeze_const_globals")))
+             (fbuf (xa-rev-prepend post-ir (xa-asm nil (call "rt_freeze_const_globals"))))
              (topcode (if (null (xa-cmod-xcmtops smod2)) nil (xa-asm nil (call (cat "xfn_" top-fn)))))
              (tpr (xa-emit-init-topcode topcode t smod2 fbuf))
              (smod2b (cdr tpr))
@@ -336,7 +337,7 @@
                     (if (fx= (len objpfx) 0) "rt_intern_init" "rt_intern_buf") (xa-rev-prepend pre-ir buf)))
              (buf (xa-init-bigs-buf (reverse (xa-cmod-xcmbigord smod2)) objpfx buf))
              (buf (xa-rev-prepend quocode buf))
-             (buf (xa-asm buf (call "rt_freeze_const_globals")))
+             (buf (xa-rev-prepend post-ir (xa-asm buf (call "rt_freeze_const_globals"))))
              (topcode (if (null (xa-cmod-xcmtops smod2)) nil (xa-asm nil (call (cat "xfn_" top-fn)))))
              (tpr (xa-emit-init-topcode topcode t smod2 buf))
              (smod2b (cdr tpr))
