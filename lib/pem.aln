@@ -7,7 +7,8 @@
 
 (module pem
   (import result :as r)
-  (import base64 :only (base64-decode-pem-into! base64-encode-pem-into!))
+  (import base64 :only (base64-decode-pem-into! base64-encode-pem-into! base64-decode-ct base64-encode-ct
+                        pem-secret-label?))
   (export PemLimits make-pemlimits
           pemlimits-max-input-bytes pemlimits-max-blocks pemlimits-max-block-bytes
           pemlimits-max-label-len pemlimits-allow-prose pemlimits-strict-line-len
@@ -410,7 +411,8 @@
            (r/Ok (cons (make-pemblock label "" hdrs) next))
            (let* ((b64 (copy-body-lines (strbuf-new b64-len) s i (bodypreflight-end-pos pf) has-cr
                          (pemlimits-strict-line-len lim)))
-                  (raw (b64-dec-quanta! (strbuf-new (bodypreflight-dec-len pf)) b64 (b64-dec128) 0 (fx- b64-len 4))))
+                  (raw (if (pem-secret-label? label) (base64-decode-ct b64)
+                         (b64-dec-quanta! (strbuf-new (bodypreflight-dec-len pf)) b64 (b64-dec128) 0 (fx- b64-len 4)))))
              (cond
                ((null raw) (r/Err "pem: invalid Base64 payload"))
                ((fx> (len raw) (pemlimits-max-block-bytes lim))
@@ -437,27 +439,29 @@
   ;; Zero-copy LF canonical 64-col PEM body decoder (avoids normalized Base64 copy); falls back cleanly.
   (def- read-body-lf-direct ((s str) (i i64) (n i64) (label str) (ending str) (hdrs (list (pair str str)))
                              (lim PemLimits) (max-b64 i64)) -> (r/Result (pair PemBlock i64) str)
-    (let ((ep (bytes-find-byte s i 45)))
-      (if (or (fx< ep 0) (not (string-eq-at s ep ending)) (and (fx> ep i) (not (fx= (byte s (fx- ep 1)) 10))))
-        (read-body-lf-fallback s i n label ending hdrs lim max-b64)
-        (let* ((eol (line-end-lf s ep n))
-               (strict-end (not (pemlimits-allow-prose lim)))
-               (te (if strict-end eol (rtrim-horiz s ep eol)))
-               (span (fx- ep i)))
-          (if (or (not (fx= (fx- te ep) (len ending))) (fx<= span 0))
-            (read-body-lf-fallback s i n label ending hdrs lim max-b64)
-            (let* ((full (fx/ span 65))
-                   (rem (fx- span (fx* full 65))))
-              (if (or (fx= rem 0) (and (fx>= rem 5) (fx= (fxand (fx- rem 1) 3) 0)))
-                (let* ((b64-len (fx+ (fxshl full 6) (if (fx= rem 0) 0 (fx- rem 1))))
-                       (exact (exact-decoded-len b64-len (byte s (fx- ep 3)) (byte s (fx- ep 2)))))
-                  (if (fx<= exact (pemlimits-max-block-bytes lim))
-                    (let ((raw (base64-decode-pem-into! s i (strbuf-new exact))))
-                      (if (and (not (null raw)) (fx= (len raw) exact))
-                        (r/Ok (cons (make-pemblock label raw hdrs) (after-eol s eol n)))
-                        (read-body-lf-fallback s i n label ending hdrs lim max-b64)))
-                    (read-body-lf-fallback s i n label ending hdrs lim max-b64)))
-                (read-body-lf-fallback s i n label ending hdrs lim max-b64))))))))
+    (if (pem-secret-label? label)
+      (read-body-lf-fallback s i n label ending hdrs lim max-b64)
+      (let ((ep (bytes-find-byte s i 45)))
+        (if (or (fx< ep 0) (not (string-eq-at s ep ending)) (and (fx> ep i) (not (fx= (byte s (fx- ep 1)) 10))))
+          (read-body-lf-fallback s i n label ending hdrs lim max-b64)
+          (let* ((eol (line-end-lf s ep n))
+                 (strict-end (not (pemlimits-allow-prose lim)))
+                 (te (if strict-end eol (rtrim-horiz s ep eol)))
+                 (span (fx- ep i)))
+            (if (or (not (fx= (fx- te ep) (len ending))) (fx<= span 0))
+              (read-body-lf-fallback s i n label ending hdrs lim max-b64)
+              (let* ((full (fx/ span 65))
+                     (rem (fx- span (fx* full 65))))
+                (if (or (fx= rem 0) (and (fx>= rem 5) (fx= (fxand (fx- rem 1) 3) 0)))
+                  (let* ((b64-len (fx+ (fxshl full 6) (if (fx= rem 0) 0 (fx- rem 1))))
+                         (exact (exact-decoded-len b64-len (byte s (fx- ep 3)) (byte s (fx- ep 2)))))
+                    (if (fx<= exact (pemlimits-max-block-bytes lim))
+                      (let ((raw (base64-decode-pem-into! s i (strbuf-new exact))))
+                        (if (and (not (null raw)) (fx= (len raw) exact))
+                          (r/Ok (cons (make-pemblock label raw hdrs) (after-eol s eol n)))
+                          (read-body-lf-fallback s i n label ending hdrs lim max-b64)))
+                      (read-body-lf-fallback s i n label ending hdrs lim max-b64)))
+                  (read-body-lf-fallback s i n label ending hdrs lim max-b64)))))))))
 
   ;; Parse one block starting right after its BEGIN line, bypassing header scan on plain Base64 first lines.
   (def- read-block-after-begin ((s str) (after-begin i64) (n i64) (label str)
@@ -620,13 +624,16 @@
            ((s1 !strbuf) (if is-cert
                            (strbuf-push-str! sb "-----BEGIN CERTIFICATE-----\n")
                            (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb "-----BEGIN ") label) "-----\n")))
-           ((s2 !strbuf) (if (fx= w 64)
-                           (base64-encode-pem-into! raw s1)
+           ((s2 !strbuf) (cond
+                           ((pem-secret-label? label)
+                            (let ((enc (base64-encode-ct raw))) (wrap-b64 s1 enc 0 (len enc) w)))
+                           ((fx= w 64) (base64-encode-pem-into! raw s1))
+                           (t
                            (let* ((n (len raw))
                                   (bl (if (fx= n 0) 0 (fx* 4 (fx/ (fx+ n 2) 3))))
                                   (enc (b64-enc-compact! (strbuf-new bl) raw
                                          "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/" 0 n)))
-                             (wrap-b64 s1 enc 0 bl w)))))
+                             (wrap-b64 s1 enc 0 bl w))))))
       (if is-cert
         (strbuf-push-str! s2 "-----END CERTIFICATE-----\n")
         (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! s2 "-----END ") label) "-----\n"))))

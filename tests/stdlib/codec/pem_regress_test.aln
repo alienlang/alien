@@ -341,6 +341,35 @@
       (err-eq? (pem/pem-decode-one noncanon-3 "TEST") "pem: invalid Base64 payload")
       (err-eq? (pem/pem-decode-one bad-pad-mid "TEST") "pem: invalid Base64 payload"))))
 
+;; Decoding body under label gives the same bytes or the same error text as under a public label.
+(def- label-parity? ((label str) (body str)) -> bool
+  (let ((blk (lambda ((l str)) -> str (cat "-----BEGIN " l "-----\n" body "\n-----END " l "-----\n"))))
+    (match (pem/pem-decode-one (funcall blk label) label)
+      ((r/Ok b) (match (pem/pem-decode-one (funcall blk "PUBLIC KEY") "PUBLIC KEY")
+                  ((r/Ok c) (equal (pem/pemblock-bytes b) (pem/pemblock-bytes c)))
+                  ((r/Err _) nil)))
+      ((r/Err e) (err-eq? (pem/pem-decode-one (funcall blk "PUBLIC KEY") "PUBLIC KEY") e)))))
+
+;; label-parity? on body with each byte value i..255 at position p.. (every position).
+(def- label-byte-sweep ((i i64) (p i64) (label str) (body str)) -> bool
+  (cond ((fx>= p (len body)) t)
+        ((fx>= i 256) (label-byte-sweep 0 (fx+ p 1) label body))
+        (t (and (label-parity? label (cat (sub body 0 p) (bytes-byte i) (sub body (fx+ p 1) (len body))))
+                (label-byte-sweep (fx+ i 1) p label body)))))
+
+;; True when a PRIVATE KEY block with this body is rejected as invalid Base64.
+(def- key-body-rejected? ((body str)) -> bool
+  (err-eq? (pem/pem-decode-one (cat "-----BEGIN PRIVATE KEY-----\n" body "\n-----END PRIVATE KEY-----\n") "PRIVATE KEY")
+           "pem: invalid Base64 payload"))
+
+;; Private keys use another Base64 codec than public blocks: same accepted inputs, bytes and errors.
+(def- private-key-codec-ok? () -> bool
+  (and (key-body-rejected? "QUJDQR==") (key-body-rejected? "QUJDQUJ=") (key-body-rejected? "QUJDQUI") (key-body-rejected? "QUJDQ")
+       (key-body-rejected? "QUI=QUJD") (key-body-rejected? "====")
+       (label-byte-sweep 0 0 "PRIVATE KEY" "QUJDQUJD") (label-byte-sweep 0 0 "RSA PRIVATE KEY" "QUJDQUI=")
+       (label-byte-sweep 0 0 "EC PRIVATE KEY" "QUJDQQ==")
+       (label-parity? "PRIVATE KEY" "") (label-parity? "PRIVATE KEY" "QUJD\nQQ==\n") (label-parity? "PRIVATE KEY" "QUJD\n\nQQ==")))
+
 ;; Run all Wave-7S + Wave-11 PEM regressions; raises on any failure and returns PEM_REGRESS_OK ALL_TESTS_PASSED on zero failures.
 (def main () -> str
   (cond
@@ -354,4 +383,5 @@
     ((not (adversarial-cases-ok?)) (error "FAIL: adversarial-cases-ok?"))
     ((not (wasm-64k-ok?)) (error "FAIL: wasm-64k-ok?"))
     ((not (wave11-hostile-ok?)) (error "FAIL: wave11-hostile-ok?"))
+    ((not (private-key-codec-ok?)) (error "FAIL: private-key-codec-ok?"))
     (t "PEM_REGRESS_OK ALL_TESTS_PASSED")))

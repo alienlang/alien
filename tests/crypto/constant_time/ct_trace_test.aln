@@ -6,11 +6,12 @@
 ;;; public inputs. The emulator logs every executed block, so a difference between two logs is a secret-dependent branch
 ;;; in the shipped machine code: no clock is involved and a noisy host cannot change the verdict. This covers what the
 ;;; static checks leave out: whole ML-KEM decapsulation (re-encryption and implicit rejection), the ML-DSA signing loop,
-;;; RFC 6979 P-256 signing, hex coding of keys, the field VM and modexp behind the trusted runtime summaries, and -Os code.
+;;; RFC 6979 P-256 signing, hex and PEM coding of keys, the field VM and modexp behind the trusted runtime summaries, and
+;;; -Os code.
 ;;;   1. Block traces: every operation at -O2 and -Os with hardware dispatch, and at -O2 with every hardware leaf off.
 ;;;      ML-DSA may differ only in the number of rejected attempts (public by design) and after acceptance: up to the last
 ;;;      bound check, the shorter run must be a prefix of the longer one.
-;;;   2. Register traces (one instruction per block): ML-KEM-512 decapsulation and hex coding must also use the
+;;;   2. Register traces (one instruction per block): ML-KEM-512 decapsulation, hex and PEM key coding must also use the
 ;;;      same load / store addresses and the same divide operands for every secret.
 ;;;   3. Controls that must be caught: an early-exit compare, a secret table index, a secret divisor, and lib/crypto_p256
 ;;;      with its nonce inversion switched to the variable-time field VM opcode (same signatures, so only a CT check sees it).
@@ -240,7 +241,9 @@
         (make-op 28 "Argon2i" "32" "")
         (make-op 29 "PBKDF2-HMAC-SHA256" "40" "")
         (make-op 30 "ML-DSA-44 sign (rejected attempts aside)" "2420" " crypto_mldsa/hints\n")
-        (make-op 31 "hex encode and decode of 45 key bytes" "45" "")))
+        (make-op 31 "hex encode and decode of 45 key bytes" "45" "")
+        (make-op 32 "PEM private key encode and decode" "121" "")
+        (make-op 33 "PKCS #8 Ed25519 key from PEM" "32" "")))
 
 ;; Check every operation of os in one build and dispatch mode.
 (def- check-ops ((qemu str) (bin str) (dir str) (mode str) (portable-p bool) (os (list Op)) (acc (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
@@ -255,6 +258,11 @@
   (let* ((_a (trace qemu bin dir "a" op 1 nil t)) (_b (trace qemu bin dir "b" op 2 nil t))
          (r (cmp-reg-runs (read-file bin) dir "a" "b" 0 0)) (_x (drop dir "a")) (_y (drop dir "b")))
     r))
+
+;; Require equal register traces for op.
+(def- check-regs ((qemu str) (bin str) (dir str) (op i64) (name str) (acc (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
+  (let ((r (regs qemu bin dir op)))
+    (note acc (eq (car r) 'same) (cat "-O2 " name " addresses and divides: " (str (car r)) " over " (str (cdr r)) " instructions"))))
 
 ;; lib/crypto_p256.aln with the nonce inversion program switched to the variable-time opcode variant (f = 0), or "".
 (def- p256-vartime () -> str (!fs-ro !try)
@@ -272,9 +280,9 @@
          (acc (check-ops qemu o2 dir "-O2" nil (ops) acc))
          (acc (check-ops qemu o2 dir "-O2 portable" t (ops) acc))
          (acc (check-ops qemu os dir "-Os" nil (ops) acc))
-         (kem (regs qemu o2 dir 10)) (hex (regs qemu o2 dir 31))
-         (acc (note acc (eq (car hex) 'same) (cat "-O2 hex encode and decode addresses and divides: " (str (car hex)) " over " (str (cdr hex)) " instructions")))
-         (acc (note acc (eq (car kem) 'same) (cat "-O2 ML-KEM-512 decaps addresses and divides: " (str (car kem)) " over " (str (cdr kem)) " instructions")))
+         (acc (check-regs qemu o2 dir 10 "ML-KEM-512 decaps" acc))
+         (acc (check-regs qemu o2 dir 31 "hex encode and decode" acc))
+         (acc (check-regs qemu o2 dir 32 "PEM private key encode and decode" acc))
          (acc (note acc (not (equal (car (op-diff qemu o2 dir 90 3 nil "32" "")) "")) "control: early-exit compare is caught"))
          (acc (note acc (eq (car (regs qemu o2 dir 91)) 'operand) "control: secret table index is caught"))
          (acc (note acc (eq (car (regs qemu o2 dir 92)) 'operand) "control: secret divisor is caught")))

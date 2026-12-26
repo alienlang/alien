@@ -9,7 +9,8 @@
   (import result :as res)
   (export base64-encode base64-decode base64url-encode base64url-decode
           base64url-nopad-encode base64url-nopad-decode
-          base64-encode-pem-into! base64-decode-pem-into!)
+          base64-encode-pem-into! base64-decode-pem-into!
+          base64-encode-ct base64-decode-ct base64-encode-pem-ct-into! pem-secret-label?)
   ;; Local gradual-type cast helper used only where entry length checks guarantee exact bounds.
   (def- (cast a b) ((x a)) -> b (let ((y (if (eq 0 1) 0 x))) y))
   ;; Standard RFC 4648 Section 4 alphabet.
@@ -447,6 +448,105 @@
                          ((out !strbuf) (if (fx>= end 65536) (dec14-fill32 s (cast (build-dec14 t)) (strbuf-new size) 0 lim)
                                           (base64-dec-url-fill32 s (strbuf-new size) 0 lim))))
                     (if (fx< (strbuf-len out) want) (res/Err "base64: invalid base64 character") (decode-loop s tbl lim end pad out))))))))))
+  ;; ---------------------------------------------------------------------------------------------------------------
+  ;; Constant-time standard Base64 for secrets (private keys): no lookup table, no branch on a character. Input length,
+  ;; padding and the overall valid / invalid outcome are public. Slower than the table codecs above, so public data
+  ;; should keep using those.
+  ;; ---------------------------------------------------------------------------------------------------------------
+
+  ;; 0 when lo <= c <= hi, else -1.
+  (def- ct-out ((c i64) (lo i64) (hi i64)) -> i64 (fxshr (fxor (fx- c lo) (fx- hi c)) 60))
+
+  ;; Sextet of an alphabet byte, or -1: each range yields its value inside and -1 outside, so AND keeps the match.
+  (def- ct-val ((c i64)) -> i64
+    (fxand (fxand (fxor (ct-out c 65 90) (fx- c 65)) (fxor (ct-out c 97 122) (fx- c 71)))
+           (fxand (fxor (ct-out c 48 57) (fx+ c 4))
+                  (fxand (fxor (ct-out c 43 43) 62) (fxor (ct-out c 47 47) 63)))))
+
+  ;; Alphabet byte of a sextet: 65 + v, corrected at 26, 52, 62 and 63.
+  (def- ct-ch ((v i64)) -> i64
+    (fx+ (fx+ (fx+ v 65) (fxand (fxshr (fx- 25 v) 60) 6))
+         (fx- (fxand (fxshr (fx- 62 v) 60) 3)
+              (fx+ (fxand (fxshr (fx- 51 v) 60) 75) (fxand (fxshr (fx- 61 v) 60) 15)))))
+
+  ;; Append the four characters of the 24-bit group w.
+  (def- ct-push-chars ((out !strbuf) (w i64)) -> !strbuf
+    (strbuf-push-u32! out (fxor (fxor (ct-ch (fxshr w 18)) (fxshl (ct-ch (fxand (fxshr w 12) 63)) 8))
+                                (fxor (fxshl (ct-ch (fxand (fxshr w 6) 63)) 16) (fxshl (ct-ch (fxand w 63)) 24)))))
+
+  ;; Encode s[i..n) with padding.
+  (def- ct-enc-loop ((out !strbuf) (s str) (i i64) (n i64)) -> !strbuf
+    (let ((rem (fx- n i)))
+      (cond
+        ((fx>= rem 3)
+         (ct-enc-loop (ct-push-chars out (fxor (fxshl (byte s i) 16) (fxor (fxshl (byte s (fx+ i 1)) 8) (byte s (fx+ i 2)))))
+                      s (fx+ i 3) n))
+        ((fx= rem 0) out)
+        (t
+         (let* ((w (fxor (fxshl (byte s i) 16) (if (fx= rem 2) (fxshl (byte s (fx+ i 1)) 8) 0)))
+                ((o1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! out (ct-ch (fxshr w 18))) (ct-ch (fxand (fxshr w 12) 63))))
+                ((o2 !strbuf) (strbuf-push-byte! o1 (if (fx= rem 2) (ct-ch (fxand (fxshr w 6) 63)) 61))))
+           (strbuf-push-byte! o2 61))))))
+
+  ;; Constant-time padded standard Base64 encoding of secret bytes.
+  (def base64-encode-ct ((data str)) -> str
+    (let ((n (len data)))
+      (if (fx> n 50331648) (limit-error)
+        (strbuf-to-str (ct-enc-loop (strbuf-new (fx* 4 (fx/ (fx+ n 2) 3))) data 0 n)))))
+
+  ;; Append b64[i..] to out as 64-column lines.
+  (def- ct-push-lines ((out !strbuf) (b64 str) (i i64)) -> !strbuf
+    (let ((n (len b64)))
+      (if (fx>= i n) out
+        (let ((e (if (fx< (fx+ i 64) n) (fx+ i 64) n)))
+          (ct-push-lines (strbuf-push-byte! (strbuf-push-slice! out b64 i e) 10) b64 e)))))
+
+  ;; Constant-time counterpart of base64-encode-pem-into!: 64-column lines, each ended by LF.
+  (def base64-encode-pem-ct-into! ((s str) (out !strbuf)) -> !strbuf
+    (ct-push-lines out (base64-encode-ct s) 0))
+
+  ;; True when a PEM label marks secret bytes (any private key), so its characters need the constant-time codec.
+  (def pem-secret-label? ((label str)) -> bool
+    (let ((n (len label))) (and (fx>= n 11) (string-eq-at label (fx- n 11) "PRIVATE KEY"))))
+
+  ;; Public facts of a constant-time decoding: the verdict (true when bad is negative) and the number of padding
+  ;; characters that end s (n = its length, at least 4). The static CT check (crypto_ct_audit_test.aln) replaces these two
+  ;; functions and verifies the rest of the decoder.
+  (def- ct-bad? ((bad i64)) -> bool (fx< bad 0))
+  (def- ct-pad ((s str) (n i64)) -> i64
+    (if (fx= (byte s (fx- n 1)) 61) (if (fx= (byte s (fx- n 2)) 61) 2 1) 0))
+
+  ;; Decode the full groups s[i..end), or-ing invalid-character marks into bad, then the last group, which holds `pad`
+  ;; padding characters; nil when any character was invalid or the unused low bits are not zero.
+  (def- ct-dec-loop ((out !strbuf) (s str) (i i64) (end i64) (pad i64) (bad i64)) -> (? str)
+    (let* ((a (ct-val (byte s i))) (b (ct-val (byte s (fx+ i 1))))
+           (c (if (and (fx= i end) (fx= pad 2)) 0 (ct-val (byte s (fx+ i 2)))))
+           (d (if (and (fx= i end) (fx> pad 0)) 0 (ct-val (byte s (fx+ i 3)))))
+           (w (fxor (fxor (fxshl a 18) (fxshl b 12)) (fxor (fxshl c 6) d)))
+           (bad (fxor bad (fxor (fxor a b) (fxor c d)))))
+      (cond
+        ((fx< i end)
+         (ct-dec-loop (strbuf-push-byte! (strbuf-push-u16! out (fxor (fxand (fxshr w 16) 255) (fxand w 65280))) (fxand w 255))
+                      s (fx+ i 4) end pad bad))
+        ((fx= pad 0)
+         (let (((o !strbuf) (strbuf-push-byte! (strbuf-push-u16! out (fxor (fxand (fxshr w 16) 255) (fxand w 65280))) (fxand w 255))))
+           (if (ct-bad? bad) nil (strbuf-to-str o))))
+        ((fx= pad 1)
+         (let (((o !strbuf) (strbuf-push-u16! out (fxor (fxand (fxshr w 16) 255) (fxand w 65280)))))
+           (if (ct-bad? (fxor bad (fx- 0 (fxand w 255)))) nil (strbuf-to-str o))))
+        (t
+         (let (((o !strbuf) (strbuf-push-byte! out (fxand (fxshr w 16) 255))))
+           (if (ct-bad? (fxor bad (fx- 0 (fxand w 65535)))) nil (strbuf-to-str o)))))))
+
+  ;; Constant-time strict decoding of padded standard Base64 (canonical, no whitespace); nil when invalid.
+  (def base64-decode-ct ((s str)) -> (? str)
+    (let ((n (len s)))
+      (cond
+        ((fx= n 0) "")
+        ((not (fx= (fxand n 3) 0)) nil)
+        (t (let ((pad (ct-pad s n)))
+             (ct-dec-loop (strbuf-new (fx- (fx* 3 (fxshr n 2)) pad)) s 0 (fx- n 4) pad 0))))))
+
   ;; Encode raw bytes as canonical padded RFC 4648 Section 4 Base64.
   (def base64-encode ((data str)) -> str (encode-std data))
   ;; Decode strict canonical padded RFC 4648 Section 4 Base64 without accepting whitespace.
