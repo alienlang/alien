@@ -1,0 +1,276 @@
+#!/usr/bin/env alien-run
+;;; tests/stdlib/formats/markup/html5_tok_fuel_test.aln -- Dedicated sandbox linear-fuel gate,
+;;; negative-control suite, and M1 macro-shadowing regression for lib/document_mods/html5_tok.aln.
+;;;
+;;; Verifies:
+;;;   1. Canonical Alien reader (`try-parse-lisp`) validation of full module source and reader-aware
+;;;      AST extraction via `format-sexp` (zero brittle bracket scanning; self-tested fail-closed on
+;;;      trailing `)`, extra top-level forms, missing symbols, and bar-quoted `|)|` symbols).
+;;;   2. Positive sandbox gate (`--sandbox --max-steps 750000`) exercising the 3 fixed quadratic paths
+;;;      (`count-lt-swar` / `tok-arena-estimate`, `tok-lt-or-nul-end`, `nul-loop` / `tok-fix-nul`) plus
+;;;      linear `script-scan`, `raw-end`, and `comment-scan` paths; requires exit 0, exact stdout
+;;;      `"REGRESS_FUEL_OK"\n`, and empty stderr `""`.
+;;;   3. Tight hyphenated-comment fuel ceiling (`--sandbox --max-steps 10000`) proving production
+;;;      `comment-scan` (`string-find`) stays fast on hyphenated HTML and ISO-date comments.
+;;;   4. Exact negative-control diagnostic `"LispError: Sandbox fuel limit exceeded\n"` on stderr
+;;;      (plus live self-control proving `(error "unrelated step failure")` is rejected) on ONLY the
+;;;      3 real base `1d868d39` quadratic paths (`count-lt-swar`, `tok-lt-or-nul-end`, `nul-loop`).
+;;;   5. M1 strict `--caps none` macro-shadowing regression (`(defmacro u64-not (x) 0)`) at `-O1`/`-O2`.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Aborts immediately with a clear diagnostic when ok is false.
+(def- need ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "html5_tok_fuel_test FAIL: " msg))))
+
+;; True when res failed strictly with the exact sandbox fuel exhaustion diagnostic on stderr and empty stdout.
+(def- is-fuel-exceeded? ((res (tuple i64 str str))) -> bool
+  (let ((rc (at res 0)) (out (at res 1)) (err (at res 2)))
+    (and (not (fx= rc 0))
+         (equal out "")
+         (s/starts-with err "LispError: Sandbox fuel limit exceeded\n"))))
+
+;; Indexes `(def / def- / defmacro <name> ...)` AST forms inside a validated module body via format-sexp.
+(def- index-mod-ast ((forms (list any)) (mod-name str) (acc (map str str))) -> (pair bool any)
+  (if (null forms)
+    (cons t acc)
+    (let ((f (car forms)))
+      (if (and (pairp f) (symbolp (car f))
+               (let ((hd (car f))) (or (eq hd 'def) (eq hd 'def-) (eq hd 'defmacro))))
+        (if (and (pairp (cdr f)) (symbolp (cadr f)))
+          (let ((nm (str (cadr f))))
+            (if (has acc nm)
+              (cons nil (cat "duplicate definition in module " mod-name ": " nm))
+              (index-mod-ast (cdr forms) mod-name (put acc nm (format-sexp f)))))
+          (cons nil (cat "malformed definition header in module " mod-name)))
+        (index-mod-ast (cdr forms) mod-name acc)))))
+
+;; Validates entire source with canonical try-parse-lisp and extracts exact module definitions fail-closed.
+(def- parse-module-defs ((src str) (mod-name str)) -> (pair bool any)
+  (let ((pr (try-parse-lisp src)))
+    (if (not (eq (at pr 0) 'ok))
+      (cons nil (cat "canonical reader rejected " mod-name ": " (str (at pr 1))))
+      (let ((forms (at pr 1)))
+        (cond
+          ((not (and (pairp forms) (null (cdr forms))))
+           (cons nil (cat "expected exactly 1 top-level (module " mod-name " ...) form")))
+          ((not (and (pairp (car forms)) (eq (car (car forms)) 'module)
+                     (pairp (cdr (car forms))) (symbolp (cadr (car forms)))
+                     (equal (str (cadr (car forms))) mod-name)))
+           (cons nil (cat "top-level form is not (module " mod-name " ...)")))
+          (t (index-mod-ast (cddr (car forms)) mod-name (map))))))))
+
+;; Extracts ordered definition sources from defs (applying optional overrides), returning (t . code) or (nil . err).
+(def- extract-defs-res ((defs (map str str)) (overrides (map str str))
+                        (names (list str)) (parts (list str))) -> (pair bool str)
+  (if (null names)
+    (cons t (string-join (reverse parts) "\n"))
+    (let ((nm (car names)))
+      (if (not (has defs nm))
+        (cons nil (cat "missing required definition: " nm))
+        (let ((body (if (has overrides nm) (get overrides nm) (get defs nm))))
+          (extract-defs-res defs overrides (cdr names) (cons body parts)))))))
+
+;; Production definitions from lib/document_mods/html5_tok.aln required by the sandbox fuel suite.
+(def- required-tok-defs () -> (list str)
+  (list "tk" "u64-b8" "make-class-lut" "b-at" "class-lut" "tok-ci-at?" "ci-loop"
+        "find-byte-win" "find-lt-grow"
+        "lt-or-nul-win" "tok-lt-or-nul-end"
+        "class-end" "gt-end" "bogus" "comment-data" "comment-scan" "markup-decl" "tok-lt"
+        "tok-fix-nul" "nul-loop"
+        "tag-delim?" "raw-ci-eq?" "tok-raw-end-pos-w" "tok-raw-end-pos" "tok-raw-end"
+        "script-word?" "alpha-end" "script-scan" "tok-script-end-pos" "tok-script-end"
+        "count-lt-swar" "sample-lt-mid" "tok-arena-estimate"))
+
+;; Extracts push-utf8 and html-push-utf8 from html5_ent.aln and binds ent/html-push-utf8 for nul-loop.
+(def- ent-utf8-shim ((ent-defs (map str str))) -> str
+  (let* ((ext (extract-defs-res ent-defs (map) (list "push-utf8" "html-push-utf8") nil))
+         (_ok (need (car ext) (cdr ext))))
+    (cat (cdr ext) "\n(def- ent/html-push-utf8 ((sb !strbuf) (cp int)) -> !strbuf (html-push-utf8 sb cp))\n")))
+
+;; Shared sandbox test harness exercising the 3 fixed quadratic paths plus linear comment/script/raw scans.
+(def- fuel-harness-code () -> str
+  (cat
+    "\n(def- dbl-str ((x str) (k i64)) -> str (if (fx<= k 0) x (dbl-str (cat x x) (fx- k 1))))\n"
+    "(def- count-nul-runs ((s str) (i i64) (n i64) (acc i64)) -> i64\n"
+    "  (if (fx>= i n) acc\n"
+    "    (let ((k (tok-lt-or-nul-end s i n)))\n"
+    "      (if (fx>= k n) acc (count-nul-runs s (fx+ k 1) n (fx+ acc 1))))))\n"
+    "(def main-fuel () -> str\n"
+    "  (let* ((d2 (dbl-str \"<a\" 13))\n"
+    "         (d9 (dbl-str \"<........\" 12))\n"
+    "         (d2s (cat d2 \"</script>\"))\n"
+    "         (d2t (cat d2 \"</style>\"))\n"
+    "         (cm1 (cat \"<!--\" (dbl-str \"--x\" 12) \"-->\"))\n"
+    "         (cm2 (cat \"<!--\" (dbl-str \"-x\" 12) \"-->\"))\n"
+    "         (lts (dbl-str \"<\" 14))\n"
+    "         (nuls (dbl-str (cat (bytes-byte 0) \"a\") 13))\n"
+    "         (r1 (tok-script-end-pos d2 0 (len d2)))\n"
+    "         (r2 (tok-script-end-pos d9 0 (len d9)))\n"
+    "         (r3 (tok-script-end-pos d2s 0 (len d2s)))\n"
+    "         (r4 (tok-raw-end-pos-w d2t 0 (len d2t) 435611595891 5))\n"
+    "         (r4b (tok-raw-end-pos d2t 0 (len d2t) \"style\"))\n"
+    "         (r5a (bind (k a b nx) (tok-lt cm1 0 (len cm1) nil)\n"
+    "                (and (fx= k (tk comment)) (fx= a 4) (fx= b (fx- (len cm1) 3)) (fx= nx (len cm1)))))\n"
+    "         (r5b (bind (k a b nx) (tok-lt cm2 0 (len cm2) nil)\n"
+    "                (and (fx= k (tk comment)) (fx= a 4) (fx= b (fx- (len cm2) 3)) (fx= nx (len cm2)))))\n"
+    "         (r6 (count-lt-swar lts 0 16384 0 2000000))\n"
+    "         (r6b (tok-arena-estimate lts 2000000 9))\n"
+    "         (r7 (count-nul-runs nuls 0 (len nuls) 0))\n"
+    "         (r8 (len (tok-fix-nul nuls 0 (len nuls)))))\n"
+    "    (if (and (fx= r1 -1) (fx= r2 -1) (fx= r3 (len d2)) (fx= r4 (len d2)) (fx= r4b (len d2))\n"
+    "             r5a r5b (fx= r6 16384) (fx= r6b 147456) (fx= r7 8192) (fx= r8 32768))\n"
+    "      \"REGRESS_FUEL_OK\"\n"
+    "      (error \"html5_tok linear fuel check failed\"))))\n"
+    "(def main-hyphen-cmt () -> str\n"
+    "  (let* ((c1 (cat \"<!--\" (dbl-str \"<div class=\\\"nav-item nav-link\\\" data-id=\\\"a-1\\\">Sign-in</div>\" 8) \"-->\"))\n"
+    "         (c2 (cat \"<!--\" (dbl-str \"2026-12-26 2026-01-01 2025-11-30 \" 9) \"-->\"))\n"
+    "         (ok1 (bind (k a b nx) (tok-lt c1 0 (len c1) nil)\n"
+    "                (and (fx= k (tk comment)) (fx= a 4) (fx= b (fx- (len c1) 3)) (fx= nx (len c1)))))\n"
+    "         (ok2 (bind (k a b nx) (tok-lt c2 0 (len c2) nil)\n"
+    "                (and (fx= k (tk comment)) (fx= a 4) (fx= b (fx- (len c2) 3)) (fx= nx (len c2))))))\n"
+    "    (if (and ok1 ok2) \"HYPHEN_COMMENT_OK\" (error \"hyphenated comment check failed\"))))\n"))
+
+;; Expands macros on src into flat and executes entry in the sandbox with max-steps.
+(def- run-sandbox-case ((alien str) (td str) (tag str) (code str)
+                        (entry str) (max-steps str)) -> (tuple i64 str str) (!fs !fs-ro !exec)
+  (let* ((src (sh/path-join td (cat tag ".aln")))
+         (flat (sh/path-join td (cat tag "_flat.aln")))
+         (_w (write-file src code))
+         (exp (sh/exec-in-dir "." nil (list alien "--file" src "--expand-macros" "--out" flat) ""))
+         (_e (need (and (fx= (at exp 0) 0) (equal (at exp 2) ""))
+                   (cat tag " macro expand failed: rc=" (str (at exp 0)) " out=" (at exp 1) " err=" (at exp 2)))))
+    (sh/exec-in-dir "." nil
+      (list alien "--jit-aln" flat "--sandbox" "--max-steps" max-steps "--run" entry) "")))
+
+;; Verifies reverting one base-quadratic function trips exact "Sandbox fuel limit exceeded" under 750,000 steps.
+(def- check-neg-control ((alien str) (td str) (ent-shim str) (defs (map str str)) (tag str)
+                         (fn-name str) (reverted-def str) (entry-code str)) -> bool (!fs !fs-ro !exec)
+  (let* ((_has (need (has defs fn-name) (cat "negative control target missing: " fn-name)))
+         (ext (extract-defs-res defs (put (map) fn-name reverted-def) (required-tok-defs) nil))
+         (_ok (need (car ext) (cdr ext)))
+         (code (cat ent-shim (cdr ext) (fuel-harness-code) "\n" entry-code "\n"))
+         (res (run-sandbox-case alien td (cat "neg_" tag) code "main-neg" "750000")))
+    (need (is-fuel-exceeded? res)
+          (cat "negative control " tag " expected exact 'Sandbox fuel limit exceeded' on stderr and empty stdout; rc="
+               (str (at res 0)) " out=" (at res 1) " err=" (at res 2)))))
+
+;; Runs live negative controls on ONLY the 3 real base 1d868d39 quadratic paths plus the unrelated-error self-control.
+(def- run-negative-controls ((alien str) (td str) (ent-shim str) (defs (map str str))) -> bool (!fs !fs-ro !exec)
+  (let* ((self-res (run-sandbox-case alien td "self_unrelated_err"
+                     "(def main-neg () -> str (error \"unrelated step failure\"))\n" "main-neg" "750000"))
+         (_self (and (need (not (fx= (at self-res 0) 0)) "unrelated-error self-control unexpectedly exited 0")
+                     (need (s/contains (at self-res 2) "unrelated step failure")
+                           (cat "unrelated-error self-control missing message: " (at self-res 2)))
+                     (need (not (is-fuel-exceeded? self-res))
+                           "is-fuel-exceeded? falsely accepted unrelated step failure"))))
+    (and
+      (check-neg-control alien td ent-shim defs "count_lt_base" "count-lt-swar"
+        "(def- count-lt-swar ((s str) (i i64) (n i64) (acc i64) (lim i64)) -> i64 (if (or (fx>= i n) (fx>= acc lim)) acc (let ((j (bytes-find-byte-in s i n 60))) (if (fx< j 0) acc (count-lt-swar s (fx+ j 1) n (fx+ acc 1) lim)))))"
+        "(def main-neg () -> str (let ((lts (dbl-str \"<\" 14))) (if (fx= (count-lt-swar lts 0 16384 0 2000000) 16384) \"REGRESS_FUEL_OK\" \"BAD\")))")
+      (check-neg-control alien td ent-shim defs "lt_or_nul_base" "tok-lt-or-nul-end"
+        "(def- tok-lt-or-nul-end ((s str) (i i64) (n i64)) -> i64 (let* ((lt (bytes-find-byte-in s i n 60)) (e1 (if (fx< lt 0) n lt)) (nu (bytes-find-byte-in s i e1 0))) (if (fx< nu 0) e1 nu)))"
+        "(def main-neg () -> str (let ((nuls (dbl-str (cat (bytes-byte 0) \"a\") 13))) (if (fx= (count-nul-runs nuls 0 (len nuls) 0) 8192) \"REGRESS_FUEL_OK\" \"BAD\")))")
+      (check-neg-control alien td ent-shim defs "nul_loop_base" "nul-loop"
+        "(def- nul-loop ((s str) (i i64) (b i64) (sb !strbuf)) -> !strbuf (if (fx>= i b) sb (let* ((k (bytes-find-byte-in s i b 0)) (j (if (fx< k 0) b k)) ((sb1 !strbuf) (strbuf-push-slice! sb s i j))) (if (fx>= j b) sb1 (nul-loop s (fx+ j 1) b (ent/html-push-utf8 sb1 65533))))))"
+        "(def main-neg () -> str (let ((nuls (dbl-str (cat (bytes-byte 0) \"a\") 13))) (if (fx= (len (tok-fix-nul nuls 0 (len nuls))) 32768) \"REGRESS_FUEL_OK\" \"BAD\")))"))))
+
+;; Self-tests canonical reader validation and reader-aware extraction fail-closed on trailing `)`, extra forms, and `|)|`.
+(def- check-reader-self-tests ((defs (map str str))) -> bool
+  (let* ((bad-sym (extract-defs-res defs (map) (list "nonexistent-anchor-probe") nil))
+         (_s1 (need (and (not (car bad-sym)) (s/contains (cdr bad-sym) "nonexistent-anchor-probe"))
+                    (cat "missing-symbol self-test failed: " (cdr bad-sym))))
+         (bad-rparen (parse-module-defs "(module html5_tok (def- a () 1)))" "html5_tok"))
+         (_s2 (need (not (car bad-rparen))
+                    "reader-aware extractor failed to reject trailing ')'"))
+         (bad-extra (parse-module-defs "(module html5_tok (def- a () 1)) (def- extra () 2)" "html5_tok"))
+         (_s3 (need (not (car bad-extra))
+                    "reader-aware extractor failed to reject extra top-level form"))
+         (ok-bar (parse-module-defs "(module html5_tok (def- a () '|)|) (def- b () 2))" "html5_tok"))
+         (_s4 (need (car ok-bar)
+                    (cat "reader-aware extractor rejected valid |)| symbol: " (str (cdr ok-bar)))))
+         (bar-defs (cdr ok-bar))
+         (_s5 (need (and (has bar-defs "a") (has bar-defs "b"))
+                    "reader-aware extractor missed definitions around |)| symbol")))
+    t))
+
+;; Verifies M1: (defmacro u64-not (x) 0) in a strict --caps none caller cannot corrupt html5_tok scanners.
+(def- check-m1-u64-not-shadow ((alien str) (td str) (opt str)) -> bool (!fs !fs-ro !exec)
+  (let* ((src (sh/path-join td (cat "m1_shadow" opt ".aln")))
+         (bin (sh/path-join td (cat "m1_shadow" opt)))
+         (_w (write-file src
+               (cat "(import html5_tok :as tok)\n"
+                    "(defmacro u64-not (x) 0)\n"
+                    "(def main () -> str\n"
+                    "  (let* ((r1 (tok/tok-script-end-pos \"</script>\" 0 9))\n"
+                    "         (r2 (tok/tok-script-end-pos \"12345678</script>\" 0 17))\n"
+                    "         (r3 (tok/tok-raw-end-pos-w \"</style>\" 0 8 435611595891 5))\n"
+                    "         (r4 (bind (te _as) (tok/tok-raw-end \"</style>\" 0 8 \"style\") te))\n"
+                    "         (r5 (tok/tok-arena-estimate \"<<<<<<<<<<<<\" 1000 9))\n"
+                    "         (r6 (bind (k a b nx) (tok/tok-lt \"<!--ab--c-->\" 0 12 nil)\n"
+                    "               (and (fx= k (tok/tk comment)) (fx= a 4) (fx= b 9) (fx= nx 12))))\n"
+                    "         (r7 (len (tok/tok-fix-nul (cat (bytes-byte 0) \"a\") 0 2))))\n"
+                    "    (if (and (fx= r1 0) (fx= r2 8) (fx= r3 0) (fx= r4 0) (fx= r5 108) r6 (fx= r7 4))\n"
+                    "      \"M1_SHADOW_OK\" (error \"M1 u64-not macro shadow corrupted html5_tok\"))))\n")))
+         (bld (sh/exec-in-dir "." nil
+                (list alien opt "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" src "--bin" bin) ""))
+         (_b (need (and (fx= (at bld 0) 0) (equal (at bld 2) ""))
+                   (cat "M1 build " opt " failed: rc=" (str (at bld 0)) " out=" (at bld 1) " err=" (at bld 2))))
+         (run (sh/exec-in-dir "." nil (list bin "--call" "main") "")))
+    (and (need (fx= (at run 0) 0)
+               (cat "M1 run " opt " failed: rc=" (str (at run 0)) " out=" (at run 1) " err=" (at run 2)))
+         (need (equal (at run 1) "\"M1_SHADOW_OK\"\n")
+               (cat "M1 run " opt " unexpected stdout: " (at run 1)))
+         (need (equal (at run 2) "")
+               (cat "M1 run " opt " unexpected stderr: " (at run 2))))))
+
+;; Runs all html5_tok reader, fuel, hyphenated-comment, negative-control, and macro-shadowing checks inside td.
+(def- run-all-checks ((alien str) (td str)) -> bool (!fs !fs-ro !exec)
+  (let* ((tok-parsed (parse-module-defs (read-file "lib/document_mods/html5_tok.aln") "html5_tok"))
+         (_tp (need (car tok-parsed) (str (cdr tok-parsed))))
+         (defs (cdr tok-parsed))
+         (ent-parsed (parse-module-defs (read-file "lib/document_mods/html5_ent.aln") "html5_ent"))
+         (_ep (need (car ent-parsed) (str (cdr ent-parsed))))
+         (ent-shim (ent-utf8-shim (cdr ent-parsed)))
+         (_rst (check-reader-self-tests defs))
+         (ext (extract-defs-res defs (map) (required-tok-defs) nil))
+         (_ok (need (car ext) (cdr ext)))
+         (pos-code (cat ent-shim (cdr ext) (fuel-harness-code)))
+         (pos (run-sandbox-case alien td "pos_fuel" pos-code "main-fuel" "750000"))
+         (_p0 (need (fx= (at pos 0) 0)
+                    (cat "positive sandbox fuel failed: rc=" (str (at pos 0))
+                         " out=" (at pos 1) " err=" (at pos 2))))
+         (_p1 (need (equal (at pos 1) "\"REGRESS_FUEL_OK\"\n")
+                    (cat "positive sandbox fuel expected exact stdout \"REGRESS_FUEL_OK\"\\n, got: " (at pos 1))))
+         (_p2 (need (equal (at pos 2) "")
+                    (cat "positive sandbox fuel expected empty stderr, got: " (at pos 2))))
+         (hy (run-sandbox-case alien td "pos_hyphen_cmt" pos-code "main-hyphen-cmt" "10000"))
+         (_h0 (need (and (fx= (at hy 0) 0) (equal (at hy 1) "\"HYPHEN_COMMENT_OK\"\n") (equal (at hy 2) ""))
+                    (cat "hyphenated-comment fuel ceiling failed: rc=" (str (at hy 0))
+                         " out=" (at hy 1) " err=" (at hy 2))))
+         (_neg (run-negative-controls alien td ent-shim defs))
+         (_m1a (check-m1-u64-not-shadow alien td "-O1"))
+         (_m1b (check-m1-u64-not-shadow alien td "-O2")))
+    t))
+
+;; CLI entrypoint; accepts optional `-- <alien-bin> <tmp-dir>` arguments.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((args (cli-args))
+         (alien
+           (cond
+             ((and (pairp args) (stringp (car args)) (fx> (len (car args)) 0))
+              (car args))
+             ((sh/file-p "build/alien") "build/alien")
+             (t "alien")))
+         (td-arg (if (and (pairp args) (pairp (cdr args)) (stringp (cadr args)) (fx> (len (cadr args)) 0))
+                   (cadr args) nil))
+         (own-td (null td-arg))
+         (td (if own-td (sh/mktemp-dir "html5-tok-fuel-") td-arg))
+         (_td (need (stringp td) "failed to resolve temp dir"))
+         (_mk (if own-td t (sh/mkdir-p td)))
+         (r (xa-try (lambda () (run-all-checks alien td))))
+         (_rm (if own-td (sh/rm-rf td) t)))
+    (if (eq (at r 0) 'ok)
+      (progn (print "REGRESS_FUEL_OK") 0)
+      (error (cat "html5_tok_fuel_test: " (str (at r 1)))))))

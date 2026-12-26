@@ -136,6 +136,26 @@
                (utf8-valid-at s (bytes-find-non-ascii s j) n lo))))
           (t (utf8-valid-at s (fx+ i d) n lo))))))
 
+  ;; Finds byte ch in s[i..n) in growing windows (win -> 4*win, capped at 16 KiB) so sandbox fuel stays strictly O(N)
+  ;; on inputs dense with rejected candidates while long spans still run at full SIMD speed.
+  (def- find-byte-win ((s str) (i i64) (n i64) (ch i64) (win i64)) -> i64
+    (if (fx>= i n) -1
+      (let* ((end (let ((e (fx+ i win))) (if (fx< e n) e n)))
+             (k (bytes-find-byte-in s i end ch)))
+        (if (fx>= k 0) k
+          (find-byte-win s end n ch (let ((nw (fxshl win 2))) (if (fx> nw 16384) 16384 nw)))))))
+
+  ;; Finds `<` (60) in s[i..n) via 8B u64 SWAR fast path then growing-window SIMD (strictly O(N) sandbox fuel).
+  (def- find-lt-grow ((s str) (i i64) (n i64)) -> i64
+    (cond
+      ((fx>= i n) -1)
+      ((fx<= (fx+ i 8) n)
+       (let* ((x (u64-xor (bytes-u64-at s i) 4340410370284600380))
+              (m8 (u64-or (u64-shl 2155905152 32) 2155905152))
+              (h (u64-and (u64-and (u64- x 72340172838076673) (u64-xor x m8)) m8)))
+         (if (not (u64= h 0)) (fx+ i (fxshr (i64-ctz h) 3)) (find-byte-win s (fx+ i 8) n 60 256))))
+      (t (bytes-find-byte-in s i n 60))))
+
   ;; Copies s[i..n) normalizing CR and CRLF to LF and replacing ill-formed UTF-8 with U+FFFD; run is the start of
   ;; the pending verbatim run, cr the cached next CR (or n) and na0 the cached next non-ASCII byte, searched for again only
   ;; once i has passed it (so input dense in either stays linear).
@@ -201,10 +221,18 @@
       (let* ((lim (let ((e (fx+ i 16))) (if (fx< e n) e n))) (h (data-end-short s i lim)))
         (if (or (fx< h lim) (fx>= lim n)) h (data-end-chunks s lim n)))))
 
-  ;; Finds the first `<` (60) or NUL (0) in s[i..n) for entity-bearing DATA runs via bounded SIMD memchr.
+  ;; Growing-window helper for `<` (60) or NUL (0) so NUL-dense entity runs keep O(N) sandbox fuel.
+  (def- lt-or-nul-win ((s str) (i i64) (n i64) (win i64)) -> i64
+    (if (fx>= i n) n
+      (let* ((end (let ((e (fx+ i win))) (if (fx< e n) e n)))
+             (lt (bytes-find-byte-in s i end 60)) (e1 (if (fx< lt 0) end lt))
+             (nu (bytes-find-byte-in s i e1 0)) (h (if (fx< nu 0) e1 nu)))
+        (if (or (fx< h end) (fx>= end n)) h
+          (lt-or-nul-win s end n (let ((nw (fxshl win 2))) (if (fx> nw 16384) 16384 nw)))))))
+
+  ;; Finds the first `<` (60) or NUL (0) in s[i..n) for entity-bearing DATA runs via growing-window SIMD memchr.
   (def- tok-lt-or-nul-end ((s str) (i i64) (n i64)) -> i64
-    (let* ((lt (bytes-find-byte-in s i n 60)) (e1 (if (fx< lt 0) n lt)) (nu (bytes-find-byte-in s i e1 0)))
-      (if (fx< nu 0) e1 nu)))
+    (lt-or-nul-win s i n 256))
 
   ;; Offset of the first byte of s[i..n) whose class has a bit of mask, or n: 2 ends a tag name, 4 an attribute name and 8 an
   ;; unquoted attribute value (direct byte loads, zero out-of-line b-at calls).
@@ -354,11 +382,10 @@
   (def- tok-fix-nul ((s str) (a i64) (b i64)) -> str
     (strbuf-to-str (nul-loop s a b (strbuf-new (fx+ (fx- b a) 8)))))
 
-  ;; Copies runs between NUL bytes, pushing U+FFFD for each NUL. The search stays inside [i, b), so a call costs
-  ;; O(b - a) even when no NUL follows in the rest of the input (one DOCTYPE identifier per call).
+  ;; Copies runs between NUL bytes, pushing U+FFFD for each NUL. Growing windows keep sandbox fuel O(b - a).
   (def- nul-loop ((s str) (i i64) (b i64) (sb !strbuf)) -> !strbuf
     (if (fx>= i b) sb
-      (let* ((k (bytes-find-byte-in s i b 0))
+      (let* ((k (find-byte-win s i b 0 256))
              (j (if (fx< k 0) b k))
              ((sb1 !strbuf) (strbuf-push-slice! sb s i j)))
         (if (fx>= j b) sb1 (nul-loop s (fx+ j 1) b (ent/html-push-utf8 sb1 65533))))))
@@ -564,25 +591,25 @@
         (t 0))))
 
   ;; Adaptive hybrid carry-free 8B SWAR + SIMD `<` (0x3C) counter over s[i..n):
-  ;; stays in branchless carry-free SWAR on dense tags, jumps sparse spans via SIMD bytes-find-byte-in.
+  ;; stays in branchless carry-free SWAR on dense tags, jumps sparse spans via linear-fuel find-lt-grow.
   (def- count-lt-swar ((s str) (i i64) (n i64) (acc i64) (lim i64)) -> i64
     (cond
       ((fx>= acc lim) lim)
       ((fx<= (fx+ i 8) n)
        (let* ((w (bytes-u64-at s i)) (m7 9187201950435737471)
               (xl (u64-xor w 4340410370284600380))
-              (h (u64-not (u64-or (u64-or (u64+ (u64-and xl m7) m7) xl) m7))))
+              (h (u64-xor (u64-or (u64-or (u64+ (u64-and xl m7) m7) xl) m7) (u64- 0 1))))
          (if (not (u64= h 0))
            (let ((c (u64-b8 (u64-shr (u64* (u64-shr h 7) 72340172838076673) 56))))
              (count-lt-swar s (fx+ i 8) n (fx+ acc c) lim))
            (let ((j (fx+ i 8)))
              (if (fx<= (fx+ j 8) n)
                (let* ((w2 (bytes-u64-at s j)) (xl2 (u64-xor w2 4340410370284600380))
-                      (h2 (u64-not (u64-or (u64-or (u64+ (u64-and xl2 m7) m7) xl2) m7))))
+                      (h2 (u64-xor (u64-or (u64-or (u64+ (u64-and xl2 m7) m7) xl2) m7) (u64- 0 1))))
                  (if (not (u64= h2 0))
                    (let ((c2 (u64-b8 (u64-shr (u64* (u64-shr h2 7) 72340172838076673) 56))))
                      (count-lt-swar s (fx+ j 8) n (fx+ acc c2) lim))
-                   (let ((nx (bytes-find-byte-in s (fx+ j 8) n 60)))
+                   (let ((nx (find-lt-grow s (fx+ j 8) n)))
                      (if (fx< nx 0) acc (count-lt-swar s nx n acc lim)))))
                (count-lt-swar s j n acc lim))))))
       ((fx>= i n) acc)

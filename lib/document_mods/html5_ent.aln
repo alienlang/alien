@@ -1133,10 +1133,30 @@ zscr:1D4CF zwj:200D zwnj:200C")
            (if (or (fx< d 0) (fx>= n 6)) -1 (num-w7 (fxshr w 8) rem (fx+ n 1) (fx+ (fx* acc radix) d) radix)))))))
 
   ;; Numeric reference at j whose bytes from j + 1 are in w7: `(adv << 36) | (ulen << 32) | utf8_le`, or 0 for the cold path.
+  ;; Zero-recursion fast paths for common 2-digit (`&#39;` etc.) and 4-digit (`&#8217;` etc.) decimal directly from w7.
   (def- fast-num-u8 ((s str) (j i64) (b i64) (w7 i64)) -> i64
-    (let* ((hex (fx= (fxand (fxshr w7 8) 223) 88)) (k (if hex 3 2)) (q (fx+ j k))
-           (pk (if (fx> (fx+ q 7) (len s)) -1 (num-w7 (bytes-u56-at s q) (fx- b q) 0 0 (if hex 16 10)))))
-      (if (fx< pk 0) 0 (fxor (fxshl (fx+ k (fxshr pk 24)) 36) (cp->utf8-le-len (fxand pk 16777215))))))
+    (let ((fast
+            (cond
+              ((and (fx<= (fx+ j 5) b) (fx= (fxand (fxshr w7 24) 255) 59))
+               (let ((d0 (fx- (fxand (fxshr w7 8) 255) 48)) (d1 (fx- (fxand (fxshr w7 16) 255) 48)))
+                 (if (and (fx>= d0 0) (fx<= d0 9) (fx>= d1 0) (fx<= d1 9))
+                   (let ((cp (fx+ (fx* d0 10) d1))) (if (fx> cp 0) (fxor (fxshl 5 36) (fxor 4294967296 cp)) -1))
+                   0)))
+              ((and (fx<= (fx+ j 7) b) (fx= (fxand (fxshr w7 40) 255) 59))
+               (let* ((d0 (fx- (fxand (fxshr w7 8) 255) 48)) (d1 (fx- (fxand (fxshr w7 16) 255) 48))
+                      (d2 (fx- (fxand (fxshr w7 24) 255) 48)) (d3 (fx- (fxand (fxshr w7 32) 255) 48)))
+                 (if (and (fx>= d0 0) (fx<= d0 9) (fx>= d1 0) (fx<= d1 9) (fx>= d2 0) (fx<= d2 9) (fx>= d3 0) (fx<= d3 9))
+                   (let ((cp (fx+ (fx* d0 1000) (fx+ (fx* d1 100) (fx+ (fx* d2 10) d3)))))
+                     (if (and (fx> cp 0) (or (fx< cp 128) (fx> cp 159))) (fxor (fxshl 7 36) (cp->utf8-le-len cp)) -1))
+                   0)))
+              (t 0))))
+      (cond
+        ((fx> fast 0) fast)
+        ((fx< fast 0) 0)
+        (t
+         (let* ((hex (fx= (fxand (fxshr w7 8) 223) 88)) (k (if hex 3 2)) (q (fx+ j k))
+                (pk (if (fx> (fx+ q 7) (len s)) -1 (num-w7 (bytes-u56-at s q) (fx- b q) 0 0 (if hex 16 10)))))
+           (if (fx< pk 0) 0 (fxor (fxshl (fx+ k (fxshr pk 24)) 36) (cp->utf8-le-len (fxand pk 16777215)))))))))
 
   ;; Matches a hot named or numeric reference at j that must close before b; needs j + 8 <= len(s). The word it reads may run
   ;; past b, so a match counts only when its advance stays inside.
