@@ -146,18 +146,33 @@
   (if (fx= bits 0) out
     (reverse-bits (fxshr x 1) (fx- bits 1) (fxor (fxshl out 1) (fxand x 1)))))
 
-;; Exercise the verifier's shared z mask at both signs of the strict cutoff.
+;; Exercise the verifier's shared z mask at a single index with all other coefficients zero.
+(def- check-z-bound-at ((gamma1 i64) (beta i64) (count i64) (idx i64)) -> bool
+  (let* ((b (fx- gamma1 beta))
+         (z0 (i64-vec-make count 0)))
+    (and (fx= (n/z-norm-mask (put z0 idx b) count gamma1 beta) -1)
+         (fx= (n/z-norm-mask (put z0 idx (fx- 0 b)) count gamma1 beta) -1)
+         (fx= (n/z-norm-mask (put z0 idx (fx- b 1)) count gamma1 beta) 0)
+         (fx= (n/z-norm-mask (put z0 idx (fx- 1 b)) count gamma1 beta) 0))))
+
+;; Exercise the verifier's shared z mask at both signs of the strict cutoff across boundary indices.
 (def- check-z-bound ((gamma1 i64) (beta i64) (count i64)) -> bool
   (let* ((b (fx- gamma1 beta))
          (good (put (i64-vec-make count (fx- b 1)) 0 (fx- 1 b)))
          (last (fx- count 1)))
     (and (fx= (n/z-norm-mask good count gamma1 beta) 0)
          (fx= (n/z-norm-mask (put good last b) count gamma1 beta) -1)
-         (fx= (n/z-norm-mask (put good last (fx- 0 b)) count gamma1 beta) -1))))
+         (fx= (n/z-norm-mask (put good last (fx- 0 b)) count gamma1 beta) -1)
+         (check-z-bound-at gamma1 beta count 0)
+         (check-z-bound-at gamma1 beta count 1)
+         (check-z-bound-at gamma1 beta count 255)
+         (check-z-bound-at gamma1 beta count 256)
+         (check-z-bound-at gamma1 beta count last))))
 
-;; Test the inclusive hint limit and the strict norm cutoffs in the signing decision itself.
+;; Test the inclusive hint limit and the strict norm cutoffs (at both index 0 and omega) in the signing decision.
 (def- check-reject-mask ((g i64) (gamma1 i64) (beta i64) (omega i64)) -> bool
   (let* ((size (fx+ omega 1))
+         (zeros (i64-vec-make size 0))
          (z (i64-vec-make size (fx- (fx- gamma1 beta) 1)))
          (r0 (i64-vec-make size (fx- (fx- g beta) 1)))
          (ct0 (i64-vec-make size (fx- 1 g)))
@@ -171,9 +186,13 @@
          (fx= (n/reject-mask z bad-r0 ct0 h gamma1 g beta omega) -1)
          (fx= (n/reject-mask z r0 bad-ct0 h gamma1 g beta omega) -1)
          (fx= (n/reject-mask z r0 ct0 bad-h gamma1 g beta omega) -1)
-         (fx= (n/reject-mask bad-z bad-r0 bad-ct0 bad-h gamma1 g beta omega) -1))))
+         (fx= (n/reject-mask bad-z bad-r0 bad-ct0 bad-h gamma1 g beta omega) -1)
+         (fx= (n/reject-mask (put zeros 0 (fx- gamma1 beta)) zeros zeros zeros gamma1 g beta omega) -1)
+         (fx= (n/reject-mask (put zeros 0 (fx- beta gamma1)) zeros zeros zeros gamma1 g beta omega) -1)
+         (fx= (n/reject-mask zeros (put zeros 0 (fx- g beta)) zeros zeros gamma1 g beta omega) -1)
+         (fx= (n/reject-mask zeros zeros (put zeros 0 (fx- 0 g)) zeros gamma1 g beta omega) -1))))
 
-;; Decode FIPS-sized zero-hint fixtures with only the last z value at or near the cutoff.
+;; Decode FIPS-sized zero-hint fixtures with only index 0 or the last z value at or near the cutoff.
 (def- check-decode ((id i64) (count i64) (width i64) (gamma1 i64) (beta i64)
                     (challenge-bytes i64) (omega i64) (rows i64)) -> bool
   (let* ((last (fx- count 1))
@@ -181,14 +200,79 @@
          (z (i64-vec-make count 0))
          (prefix (repeat-byte challenge-bytes 0))
          (h (repeat-byte (fx+ omega rows) 0))
+         (legal0 (n/pack (put z 0 (fx- b 1)) count width -1 gamma1))
+         (pos0 (n/pack (put z 0 b) count width -1 gamma1))
+         (neg0 (n/pack (put z 0 (fx- 0 b)) count width -1 gamma1))
          (legal (n/pack (put z last (fx- 1 b)) count width -1 gamma1))
          (pos (n/pack (put z last b) count width -1 gamma1))
          (neg (n/pack (put z last (fx- 0 b)) count width -1 gamma1))
          (bad-h (cat (repeat-byte omega 0) (bytes-byte (fx+ omega 1)) (repeat-byte (fx- rows 1) 0))))
-    (and (equal (decode-result id (cat prefix legal h)) "ok")
+    (and (equal (decode-result id (cat prefix legal0 h)) "ok")
+         (equal (decode-result id (cat prefix pos0 h)) "mldsa: z out of range")
+         (equal (decode-result id (cat prefix neg0 h)) "mldsa: z out of range")
+         (equal (decode-result id (cat prefix legal h)) "ok")
          (equal (decode-result id (cat prefix pos h)) "mldsa: z out of range")
          (equal (decode-result id (cat prefix neg h)) "mldsa: z out of range")
          (equal (decode-result id (cat prefix legal bad-h)) "mldsa: hint endpoint exceeds omega"))))
+
+;; Repack one modified z coefficient into a valid signature and assert both decode-signature and mldsa-verify reject it.
+(def- sig-norm-rejects ((id i64) (pk str) (vk m/VerifyKey) (msg str) (ctx str) (ch str) (h str)
+                        (z i64-vec) (count i64) (width i64) (gamma1 i64) (idx i64) (val i64)) -> bool
+  (let ((bad (cat ch (n/pack (put z idx val) count width -1 gamma1) h)))
+    (and (equal (decode-result id bad) "mldsa: z out of range")
+         (not (m/mldsa-verify id pk msg ctx bad))
+         (not (m/mldsa-verify-expanded vk msg ctx bad)))))
+
+;; Verify that mutating only z[0] or z[ln-1] to +/-(gamma1 - beta) in a real signature is rejected end to end.
+(def- check-sig-norm-boundaries ((id i64) (count i64) (width i64) (gamma1 i64) (beta i64)
+                                 (cbytes i64) (ctx str)) -> bool
+  (let* ((xi (repeat-byte 32 id))
+         (msg (cat "coeff0-norm-" (bytes-byte id)))
+         (kp (keys (m/mldsa-keygen id xi)))
+         (pk (m/keypair-pk kp))
+         (vk (match (m/mldsa-expand-pk id pk) ((res/Ok v) v) ((res/Err e) (error e))))
+         (s (sig (m/mldsa-sign-deterministic id xi msg ctx)))
+         (z-end (fx+ cbytes (fxshr (fx* count width) 3)))
+         (ch (sub s 0 cbytes))
+         (h (sub s z-end (len s)))
+         (z (n/unpack s cbytes (i64-vec-make count 0) 0 count width -1 gamma1))
+         (b (fx- gamma1 beta))
+         (last (fx- count 1)))
+    (and (m/mldsa-verify id pk msg ctx s)
+         (equal (decode-result id s) "ok")
+         (equal (cat ch (n/pack z count width -1 gamma1) h) s)
+         (sig-norm-rejects id pk vk msg ctx ch h z count width gamma1 0 b)
+         (sig-norm-rejects id pk vk msg ctx ch h z count width gamma1 0 (fx- 0 b))
+         (sig-norm-rejects id pk vk msg ctx ch h z count width gamma1 last b)
+         (sig-norm-rejects id pk vk msg ctx ch h z count width gamma1 last (fx- 0 b)))))
+
+;; Check decompose-ct exact output, mod-q reconstruction, and FIPS 204 r0 range / wrap-around at one r.
+(def- check-decompose-point ((r i64) (g i64) (want-r1 i64) (want-r0 i64)) -> bool
+  (bind ((r1 i64) (r0 i64)) (n/decompose-ct r g)
+    (let ((recon (n/freeze (fx+ (fx* r1 (fxshl g 1)) r0)))
+          (range-ok (if (fx>= r (fx- 8380417 g))
+                      (and (fx= r1 0) (fx= r0 (fx- r 8380417)) (fx>= r0 (fx- 0 g)) (fx< r0 0))
+                      (and (fx> r0 (fx- 0 g)) (fx<= r0 g)))))
+      (and (fx= r1 want-r1)
+           (fx= r0 want-r0)
+           (fx= r1 (n/high-bits r g))
+           (fx= r0 (n/low-bits r g))
+           (fx= recon r)
+           range-ok))))
+
+;; Verify decompose-ct at every critical bucket boundary and wrap-around point for a FIPS 204 gamma2.
+(def- check-decompose-boundaries ((g i64)) -> bool
+  (let ((q 8380417)
+        (m (if (fx= g 95232) 44 16)))
+    (and (check-decompose-point 0 g 0 0)
+         (check-decompose-point 1 g 0 1)
+         (check-decompose-point g g 0 g)
+         (check-decompose-point (fx+ g 1) g 1 (fx- 1 g))
+         (check-decompose-point (fxshl g 1) g 1 0)
+         (check-decompose-point (fx* 3 g) g 1 g)
+         (check-decompose-point (fx- (fx- q g) 1) g (fx- m 1) g)
+         (check-decompose-point (fx- q g) g 0 (fx- 0 g))
+         (check-decompose-point (fx- q 1) g 0 -1))))
 
 ;; True when the allocation-free decompose-ct equals high-bits / low-bits for r = i * step mod q, i in [i, n).
 (def- decompose-ct-agrees ((i i64) (n i64) (step i64) (g i64)) -> bool
@@ -208,6 +292,7 @@
          (fx= (n/parts-hi c0) 0) (fx= (n/parts-lo c0) -1)
          (decompose-ct-agrees 0 4096 2047 95232) (decompose-ct-agrees 0 4096 2047 261888)
          (decompose-ct-agrees 8380000 8380417 1 95232) (decompose-ct-agrees 8380000 8380417 1 261888)
+         (check-decompose-boundaries 95232) (check-decompose-boundaries 261888)
          (fx= (n/use-hint 1 8380416 95232) 43)
          (fx= (n/use-hint 1 8380416 261888) 15)
          (fx= (n/use-hint 1 190464 95232) 0)
@@ -218,6 +303,8 @@
          (check-z-bound 131072 78 1024) (check-z-bound 524288 196 1280) (check-z-bound 524288 120 1792)
          (ball-fixture) (ball-lane-fixture) (small-fixture 2 0) (small-fixture 4 -3)
          (fx= (n/norm-mask (i64-vec-make 2 7) 2 7) -1)
+         (fx= (n/norm-mask (put (i64-vec-make 2 0) 0 7) 2 7) -1)
+         (fx= (n/norm-mask (put (i64-vec-make 2 0) 0 -7) 2 7) -1)
          (fx= (n/norm-mask (i64-vec-make 2 -6) 2 7) 0)
          (not (vec-error (n/hint-unpack (hx "00ff02") 1 2)))
          (vec-error (m/expand-s-poly (repeat-byte 512 255) 2))
@@ -240,6 +327,10 @@
     ((not (and (check-decode 44 1024 18 131072 78 32 80 4)
                (check-decode 65 1280 20 524288 196 48 55 6)
                (check-decode 87 1792 20 524288 120 64 75 8))) (error "ML-DSA signature decoder bounds"))
+    ((not (and (check-sig-norm-boundaries 44 1024 18 131072 78 32 "")
+               (check-sig-norm-boundaries 65 1280 20 524288 196 48 "ctx65")
+               (check-sig-norm-boundaries 87 1792 20 524288 120 64 "ctx87")))
+     (error "ML-DSA signature coeff-0 norm rejection"))
     ((not (and (check-reject-mask 95232 131072 78 80)
                (check-reject-mask 261888 524288 196 55)
                (check-reject-mask 261888 524288 120 75))) (error "ML-DSA signing reject mask"))
