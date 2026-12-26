@@ -7,7 +7,7 @@
 ;;; *_suite.aln that nothing runs, or a differential driver outside openssl_diff/. Its self-test runs first. Later steps
 ;;; only use inventoried files.
 ;;; Steps, in order:
-;;;   1. Every bench/verify/crypto/*.lean proof/extraction file (all 33 required crypto files + 2 shared preludes) through
+;;;   1. Every bench/verify/crypto/*.lean proof/extraction file (all 34 required crypto files + 2 shared preludes) through
 ;;;      `bench/verify/run_verify.aln --verify-acr-file` (static gate, `lean -DwarningAsError=true`, one audited
 ;;;      `#print axioms` per public theorem, 0 sorry), with 10 negative provenance tamper checks on hand-edited
 ;;;      Field25519, ML-DSA, P-256, ChaCha20/GHASH, TLS/QUIC, TLS/QUIC sans-I/O, Noise, SLH-DSA, ASN.1 DER, and
@@ -90,6 +90,7 @@
         "bench/verify/crypto/Scalar25519ExtractedProof.lean"
         "bench/verify/crypto/SlhDsaExtracted.lean"
         "bench/verify/crypto/SlhDsaExtractedProof.lean"
+        "bench/verify/crypto/TlsQuicHelpersExtractedProof.lean"
         "bench/verify/crypto/TlsQuicKeyScheduleExtracted.lean"
         "bench/verify/crypto/TlsQuicKeyScheduleExtractedProof.lean"
         "bench/verify/crypto/TlsSansIoExtracted.lean"

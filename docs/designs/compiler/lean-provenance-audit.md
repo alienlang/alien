@@ -159,17 +159,17 @@ Lean can show that a statement never reaches extracted code, but not that a stat
 
 ## Snapshot Inventory Summary
 
-- **Current `--provenance-audit` snapshot:** `477` files. Print it with
+- **Current `--provenance-audit` snapshot:** `478` files. Print it with
   `build/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-audit`, which fails when counts are stale.
   - `167` generated: `114` `extracted-typed`, `43` `extracted-boxed`, `10` preludes and certificates.
     `2` support libraries. `14` negative fixtures.
-  - `294` proof files: `146` `proof-of-extracted`, `27` `proof-of-unshipped`, `10` `pinned-model`,
+  - `295` proof files: `147` `proof-of-extracted`, `27` `proof-of-unshipped`, `10` `pinned-model`,
     `109` `design-model-only`, `2` support proofs. None is untagged or invalid.
     The counts include files that still use the older names.
   - The two support proofs are `bench/verify/os/net/AlienOsWlCert.lean` and `bench/verify/vault/AlienOsVaultCert.lean`. They check demo policies that are copied by hand, have a `support:*` role, and are not counted as bound.
 - **Theorem counts by class** live in the [verification inventory](../../verification-and-security.md#complete-lean-4-verification-inventory). The same audit fails when they are stale.
-- **[Proof value](../../../bench/verify/audit_proof_value.aln)** covers 477 Lean files, including the U64
-  benchmark and diffusion driver outside those two trees. This structural audit records 188 quarantined
+- **[Proof value](../../../bench/verify/audit_proof_value.aln)** covers 478 Lean files, including the U64
+  benchmark and diffusion driver outside those two trees. This structural audit records 189 quarantined
   extracts and pinned models, 187 support files and 102 debt files. No claims qualify for Tier A, Tier B-TV or Tier B-DIFF.
   It reports 8 resource overrides across 4 files.
 - **[Extraction manifest](../../../bench/verify/check-lean-extraction.aln)**: `--check-manifest` reports
@@ -199,7 +199,7 @@ The original baseline's extracted proofs plus the 7 AlienOS `--typed` suites. Al
   - `bench/verify/tls13_checked/Tls13CheckedProof.lean` (`Tls13CheckedExtracted`; `bench/verify/check-lean-extraction.aln --suite tls13-checked`), `bench/verify/wire_checked/WireCheckedProof.lean` (`WireCheckedExtracted`; `bench/verify/check-lean-extraction.aln --suite wire-checked`); `bench/verify/ws_checked/WsCheckedProof.lean` (`WsCheckedExtracted`; `bench/verify/check-lean-extraction.aln --suite ws-checked`)
   - Checked by `bench/verify/crypto/check-*-extraction.aln` (8 scripts): `bench/verify/crypto/AesCtExtractedProof.lean` (`AesCtExtracted`), `bench/verify/crypto/ChaChaGhashExtractedProof.lean` (`ChaChaGhashExtracted`), `bench/verify/crypto/Field25519ExtractedProof.lean` (`Field25519Extracted`), `bench/verify/crypto/MlDsaNttExtractedProof.lean` (`MlDsaNttExtracted`)
   - `bench/verify/crypto/MlKemNttExtractedProof.lean` (`MlKemNttExtracted`), `bench/verify/crypto/NoiseExtractedProof.lean` (`NoiseExtracted`), `bench/verify/crypto/P256ExtractedProof.lean` (`P256Extracted`), `bench/verify/crypto/Poly1305ExtractedProof.lean` (`Poly1305Extracted`)
-  - `bench/verify/crypto/Scalar25519ExtractedProof.lean` (`Scalar25519Extracted`), `bench/verify/crypto/TlsQuicKeyScheduleExtractedProof.lean` (`TlsQuicKeyScheduleExtracted`), `bench/verify/crypto/TlsSansIoExtractedProof.lean` (`TlsSansIoExtracted`)
+  - `bench/verify/crypto/Scalar25519ExtractedProof.lean` (`Scalar25519Extracted`), `bench/verify/crypto/TlsQuicHelpersExtractedProof.lean` (`TlsQuicKeyScheduleExtracted`), `bench/verify/crypto/TlsQuicKeyScheduleExtractedProof.lean` (`TlsQuicKeyScheduleExtracted`), `bench/verify/crypto/TlsSansIoExtractedProof.lean` (`TlsSansIoExtracted`)
 - **OS/XR** (64 files, all tagged)
   - `bench/verify/audio_rt/AdspHelpers.lean`: inline `-- BEGIN EXTRACTED` / `-- END EXTRACTED` block; check: `Makefile` `verify-audio-rt` (`alien-lean --roots` byte-check)
   - `bench/verify/interlock/EmbeddedKitProofs.lean` (`DspSignalExtracted`, `InterlockExtracted`, `Crc8FrameExtracted`, `PowerBudgetExtracted`); check: `Makefile` `verify-interlock` (`tests/os/run_interlock_verify_test.aln`)

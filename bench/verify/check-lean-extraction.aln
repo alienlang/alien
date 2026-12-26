@@ -112,7 +112,8 @@
       (list "bench/verify/crypto/check-tls-quic-extraction.aln"
             "lib/acr_tls_crypto.aln" "lib/acr_tls_msg.aln" "lib/acr_tls_pqc.aln" "lib/acr_tls.aln"
             "lib/acr_quic_crypto.aln" "lib/acr_quic_wire.aln" "lib/acr_quic_tx.aln")
-      (list "bench/verify/crypto/TlsQuicKeyScheduleExtractedProof.lean")
+      (list "bench/verify/crypto/TlsQuicKeyScheduleExtractedProof.lean"
+            "bench/verify/crypto/TlsQuicHelpersExtractedProof.lean")
       "make crypto-extract")
     (rv-entry "crypto-tls-sansio" "TlsSansIoExtracted"
       "bench/verify/crypto/TlsSansIoExtracted.lean"
