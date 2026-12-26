@@ -18,7 +18,7 @@
 
 (module flac_frame
   (export FrameRec make-framerec framerec-offset framerec-hlen framerec-end framerec-bs framerec-assign
-          framerec-bps framerec-sample parse-header scan-frames scan-frames-bounded scan-seq
+          framerec-bps framerec-sample parse-header scan-frames scan-frames-bounded scan-frames-par scan-seq
           frames-walk-ok? Dres DOk DErr decode-run decode-run-md5 lz-table)
 
   (import result :as res)
@@ -1537,4 +1537,233 @@
           ((res/Ok h)
            (if (not (fx= (framerec-sample h) 0)) (res/Err "flac: first frame does not start at sample 0")
              (seq-loop sc (lz-table) off 0 0 (fxand (byte s (fx+ off 1)) 1) (framerec-bs h) max-frames
-                       "audio: frame count exceeds limit" nil))))))))
+                       "audio: frame count exceeds limit" nil)))))))
+
+  ;; Parallel CRC-8 + CRC-16 frame scanner (byte-partitioned anchor discovery + parallel segment verification).
+
+  ;; Bounded two-byte sync search (0xFF followed by b1) strictly within s[pos .. end - 1) via SIMD bytes-find-byte-in.
+  (def- find-sync-bounded ((s str) (pos i64) (end i64) (b1 i64)) -> i64
+    (if (fx>= pos (fx- end 1)) -1
+      (let ((c (bytes-find-byte-in s pos (fx- end 1) 255)))
+        (cond
+          ((fx< c 0) -1)
+          ((fx= (byte s (fx+ c 1)) b1) c)
+          (t (find-sync-bounded s (fx+ c 1) end b1))))))
+
+  ;; Confirms anchor header h by finding the next consecutive CRC-16 + CRC-8 verified frame header within lim.
+  (def- find-confirm-next ((sc Scan) (h FrameRec) (s0 i64) (crc i64) (lim i64) (strat i64) (want-num i64)) -> bool
+    (let* ((s (scan-src sc)) (tb (scan-tb16 sc))
+           (c (find-sync-bounded s s0 lim (fxor 248 strat))))
+      (if (fx< c 0)
+        nil
+        (let ((cc (fc/crc16-update16 tb crc s (fx- s0 2) (fx- c 2))))
+          (if (and (fx>= (fx- c (framerec-offset h)) (min-frame-bytes (framerec-hlen h) (scan-channels sc) (framerec-bps h)))
+                   (fx= cc (bytes-u16be-at s (fx- c 2))))
+            (match (parse-header s c (scan-rate sc) (scan-channels sc) (scan-bits sc) strat (scan-tb8 sc))
+              ((res/Ok h2)
+               (if (and (fx= (framerec-sample h2) want-num) (fx<= (framerec-bs h2) (scan-max-block sc)))
+                 t
+                 (find-confirm-next sc h (fx+ c 1) (fc/crc16-update16 tb cc s (fx- c 2) (fx- c 1)) lim strat want-num)))
+              ((res/Err _)
+               (find-confirm-next sc h (fx+ c 1) (fc/crc16-update16 tb cc s (fx- c 2) (fx- c 1)) lim strat want-num)))
+            (find-confirm-next sc h (fx+ c 1) (fc/crc16-update16 tb cc s (fx- c 2) (fx- c 1)) lim strat want-num))))))
+
+  ;; Computes per-cut total confirmation byte budget: min(2 * cut_len, 262144).
+  (def- cut-confirm-budget ((lo i64) (hi i64)) -> i64
+    (let ((b2 (fxshl (if (fx> hi lo) (fx- hi lo) 0) 1)))
+      (if (fx< b2 262144) b2 262144)))
+
+  ;; Finds the first doubly-verified anchor frame header in [pos .. lim), spending at most bud confirmation bytes total.
+  (def- find-anchor-loop ((sc Scan) (pos i64) (lim i64) (strat i64) (first-bs i64) (bound i64) (bud i64))
+      -> (list FrameRec)
+    (if (fx<= bud 0)
+      nil
+      (let* ((s (scan-src sc))
+             (c (find-sync-bounded s pos lim (fxor 248 strat))))
+        (if (fx< c 0)
+          nil
+          (match (parse-header s c (scan-rate sc) (scan-channels sc) (scan-bits sc) strat (scan-tb8 sc))
+            ((res/Err _) (find-anchor-loop sc (fx+ c 1) lim strat first-bs bound bud))
+            ((res/Ok h)
+             (let* ((bs (framerec-bs h))
+                    (hl (framerec-hlen h))
+                    (num (framerec-sample h))
+                    (smp-ok (if (fx= strat 0)
+                              (and (fx> num 0) (fx<= num (fx/ bound first-bs)))
+                              (and (fx> num 0) (fx<= num bound))))
+                    (bs-ok (and (fx<= bs (scan-max-block sc)) (fx>= bs (scan-min-block sc))
+                                (or (fx= strat 1) (fx= bs first-bs)))))
+               (if (or (not smp-ok) (not bs-ok))
+                 (find-anchor-loop sc (fx+ c 1) lim strat first-bs bound bud)
+                 (let ((rem1 (fx- bud hl)))
+                   (if (fx<= rem1 0)
+                     nil
+                     (let* ((s0 (fx+ (fx+ c hl) 2))
+                            (cap0 (let ((c2 (fx+ c 262144))) (if (fx< c2 (scan-end sc)) c2 (scan-end sc))))
+                            (cap1 (let ((c3 (fx+ s0 rem1))) (if (fx< c3 cap0) c3 cap0))))
+                       (if (and (fx<= s0 cap1)
+                                (find-confirm-next sc h s0 (fc/crc16-update16 (scan-tb16 sc) 0 s c (fx+ c hl))
+                                                   cap1 strat (if (fx= strat 0) (fx+ num 1) (fx+ num bs))))
+                         (list h)
+                         (find-anchor-loop sc (fx+ c 1) lim strat first-bs bound
+                                           (fx- rem1 (if (fx> cap1 s0) (fx- cap1 s0) 0)))))))))))))))
+
+  ;; Builds interior byte-cut ranges (cut_j . cut_{j+1}) for j in [1 .. k-1].
+  (def- build-anchor-cuts ((off i64) (bytes i64) (k i64) (j i64) (acc (list (pair i64 i64)))) -> (vec (pair i64 i64))
+    (if (fx>= j k)
+      (apply vec (reverse acc))
+      (let ((lo (fx+ off (fx/ (fx* bytes j) k)))
+            (hi (fx+ off (fx/ (fx* bytes (fx+ j 1)) k))))
+        (build-anchor-cuts off bytes k (fx+ j 1) (cons (cons lo hi) acc)))))
+
+  ;; Pads 2..3 cut pairs to length 4 with (-1 . -1) sentinels so pmap-vec forks on T=2..3.
+  (def- pad-cuts ((xs (vec (pair i64 i64)))) -> (vec (pair i64 i64))
+    (let ((n (vec-len xs)))
+      (cond
+        ((fx= n 2) (vec (vec-ref xs 0) (vec-ref xs 1) (cons -1 -1) (cons -1 -1)))
+        ((fx= n 3) (vec (vec-ref xs 0) (vec-ref xs 1) (vec-ref xs 2) (cons -1 -1)))
+        (t xs))))
+
+  ;; Filters discovered anchors into strictly ascending offsets and frame/sample numbers.
+  (def- filter-anchors ((raw (vec (list FrameRec))) (i i64) (prev-off i64) (prev-num i64) (min-gap i64)
+                        (acc (list FrameRec))) -> (list FrameRec)
+    (if (fx>= i (vec-len raw))
+      (reverse acc)
+      (let ((hs (vec-ref raw i)))
+        (if (null hs)
+          (filter-anchors raw (fx+ i 1) prev-off prev-num min-gap acc)
+          (let ((h (car hs)))
+            (if (and (fx>= (fx- (framerec-offset h) prev-off) min-gap)
+                     (fx> (framerec-sample h) prev-num))
+              (filter-anchors raw (fx+ i 1) (framerec-offset h) (framerec-sample h) min-gap (cons h acc))
+              (filter-anchors raw (fx+ i 1) prev-off prev-num min-gap acc)))))))
+
+  ;; Builds segment scan jobs (h_start . (seg_end . want_next_num)) from monotonic anchor list hs.
+  (def- build-seg-jobs ((hs (list FrameRec)) (end i64) (acc (list (pair FrameRec (pair i64 i64)))))
+      -> (vec (pair FrameRec (pair i64 i64)))
+    (if (null hs)
+      (apply vec (reverse acc))
+      (let ((h (car hs)) (tl (cdr hs)))
+        (if (null tl)
+          (apply vec (reverse (cons (cons h (cons end -1)) acc)))
+          (let ((nxt (car tl)))
+            (build-seg-jobs tl end (cons (cons h (cons (framerec-offset nxt) (framerec-sample nxt))) acc)))))))
+
+  ;; Pads 2..3 segment jobs to length 4 with seg_end = -1 sentinels so pmap-vec forks on T=2..3.
+  (def- pad-seg-jobs ((xs (vec (pair FrameRec (pair i64 i64)))) (h0 FrameRec))
+      -> (vec (pair FrameRec (pair i64 i64)))
+    (let ((n (vec-len xs)) (noop (cons h0 (cons -1 -1))))
+      (cond
+        ((fx= n 2) (vec (vec-ref xs 0) (vec-ref xs 1) noop noop))
+        ((fx= n 3) (vec (vec-ref xs 0) (vec-ref xs 1) (vec-ref xs 2) noop))
+        (t xs))))
+
+  ;; Scans one segment [h.offset .. seg-end) verifying every frame's CRC-8, CRC-16, sequence number, and end boundary.
+  (def- scan-seg-loop ((sc Scan) (h FrameRec) (idx i64) (s0 i64) (crc i64) (strat i64) (first-bs i64)
+                       (seg-end i64) (want-next i64) (bound i64) (acc (list FrameRec)))
+      -> (res/Result (list FrameRec) str)
+    (let* ((s (scan-src sc)) (tb (scan-tb16 sc))
+           (c (find-sync-bounded s s0 seg-end (fxor 248 strat))))
+      (if (fx< c 0)
+        (let ((fin (fx- seg-end 2)) (is-last (fx< want-next 0)))
+          (if (or (fx< fin (fx- s0 2)) (not (fx= (fc/crc16-update16 tb crc s (fx- s0 2) fin) (bytes-u16be-at s fin))))
+            (res/Err "retry")
+            (match (close-frame sc h seg-end first-bs strat is-last)
+              ((res/Err _) (res/Err "retry"))
+              ((res/Ok f)
+               (let ((end-smp (fx+ (framerec-sample f) (framerec-bs f)))
+                     (nxt-num (if (fx= strat 0) (fx+ idx 1) (fx+ (framerec-sample f) (framerec-bs f)))))
+                 (if (or (fx> end-smp bound) (and (not is-last) (not (fx= nxt-num want-next))))
+                   (res/Err "retry")
+                   (res/Ok (reverse (cons f acc)))))))))
+        (let ((cc (fc/crc16-update16 tb crc s (fx- s0 2) (fx- c 2))))
+          (if (and (fx>= (fx- c (framerec-offset h)) (min-frame-bytes (framerec-hlen h) (scan-channels sc) (framerec-bps h)))
+                   (fx= cc (bytes-u16be-at s (fx- c 2))))
+            (match (candidate sc c strat (fx+ idx 1) (fx+ (framerec-sample h) (framerec-bs h)))
+              ((res/Ok h2)
+               (match (close-frame sc h c first-bs strat nil)
+                 ((res/Err _) (res/Err "retry"))
+                 ((res/Ok f)
+                  (if (fx> (fx+ (framerec-sample h2) (framerec-bs h2)) bound)
+                    (res/Err "retry")
+                    (scan-seg-loop sc h2 (fx+ idx 1) (fx+ (fx+ c (framerec-hlen h2)) 2)
+                                   (fc/crc16-update16 tb 0 s c (fx+ c (framerec-hlen h2)))
+                                   strat first-bs seg-end want-next bound (cons f acc))))))
+              ((res/Err _)
+               (scan-seg-loop sc h idx (fx+ c 1) (fc/crc16-update16 tb cc s (fx- c 2) (fx- c 1))
+                              strat first-bs seg-end want-next bound acc)))
+            (scan-seg-loop sc h idx (fx+ c 1) (fc/crc16-update16 tb cc s (fx- c 2) (fx- c 1))
+                           strat first-bs seg-end want-next bound acc))))))
+
+  ;; Runs one segment job inside an arena, returning verified FrameRecs for [h_start .. seg_end).
+  (def- scan-seg-run ((sc Scan) (job (pair FrameRec (pair i64 i64))) (strat i64) (first-bs i64) (bound i64))
+      -> (res/Result (list FrameRec) str)
+    (let* ((h (car job)) (seg-end (car (cdr job))) (want-next (cdr (cdr job))))
+      (if (fx< seg-end 0)
+        (res/Ok nil)
+        (with-arena
+          (let* ((raw-num (framerec-sample h))
+                 (idx (if (fx= strat 0) raw-num 0))
+                 (sample (if (fx= strat 0) (fx* raw-num first-bs) raw-num))
+                 (h1 (make-framerec (framerec-offset h) (framerec-hlen h) -1 (framerec-bs h)
+                                    (framerec-assign h) (framerec-bps h) sample)))
+            (if (fx> (fx+ sample (framerec-bs h1)) bound)
+              (res/Err "retry")
+              (scan-seg-loop sc h1 idx (fx+ (fx+ (framerec-offset h1) (framerec-hlen h1)) 2)
+                             (fc/crc16-update16 (scan-tb16 sc) 0 (scan-src sc)
+                                                (framerec-offset h1) (fx+ (framerec-offset h1) (framerec-hlen h1)))
+                             strat first-bs seg-end want-next bound nil)))))))
+
+  ;; Concatenates verified segment frame lists in order, failing on any segment error.
+  (def- join-seg-results ((parts (vec (res/Result (list FrameRec) str))) (i i64) (acc (list FrameRec)))
+      -> (res/Result (list FrameRec) str)
+    (if (fx< i 0)
+      (res/Ok acc)
+      (match (vec-ref parts i)
+        ((res/Err e) (res/Err e))
+        ((res/Ok rs) (join-seg-results parts (fx- i 1) (if (null rs) acc (append rs acc)))))))
+
+  ;; Parallel CRC-8/CRC-16 frame scanner across threads (byte-exact with scan-frames-bounded; falls back cleanly on any error or false-sync anomaly).
+  (def scan-frames-par ((s str) (off i64) (end i64) (rate i64) (channels i64) (bits i64) (min-block i64)
+                        (max-block i64) (bound i64) (msg str) (threads i64)) -> (res/Result (list FrameRec) str)
+    (let ((bytes (fx- end off)))
+      (if (or (fx<= threads 1) (fx< bytes 65536) (fx>= off end))
+        (scan-frames-bounded s off end rate channels bits min-block max-block bound msg)
+        (let ((sc (make-scan s end rate channels bits min-block max-block (fc/crc8-table) (fc/crc16-table16))))
+          (match (parse-header s off rate channels bits -1 (scan-tb8 sc))
+            ((res/Err e) (res/Err e))
+            ((res/Ok h0)
+             (let ((strat (fxand (byte s (fx+ off 1)) 1)) (first-bs (framerec-bs h0)))
+               (cond
+                 ((not (fx= (framerec-sample h0) 0)) (res/Err "flac: first frame does not start at sample 0"))
+                 ((fx> first-bs max-block) (res/Err "flac: frame block size exceeds STREAMINFO maximum"))
+                 ((fx> first-bs bound) (res/Err msg))
+                 (t
+                  (let* ((k0 (let ((q (fx/ bytes 32768))) (if (fx< q threads) q threads)))
+                         (k (if (fx> k0 64) 64 k0)))
+                    (if (fx<= k 1)
+                      (scan-frames-bounded s off end rate channels bits min-block max-block bound msg)
+                      (let* ((cuts (build-anchor-cuts off bytes k 1 nil))
+                             (raw-anc
+                               (if (fx= (vec-len cuts) 1)
+                                 (let ((rg (vec-ref cuts 0)))
+                                   (vec (find-anchor-loop sc (car rg) (cdr rg) strat first-bs bound
+                                                          (cut-confirm-budget (car rg) (cdr rg)))))
+                                 (pmap-vec (lambda ((rg (pair i64 i64))) -> (list FrameRec)
+                                             (if (fx< (car rg) 0) nil
+                                               (with-arena (find-anchor-loop sc (car rg) (cdr rg) strat first-bs bound
+                                                                             (cut-confirm-budget (car rg) (cdr rg))))))
+                                           (pad-cuts cuts))))
+                             (mgap (min-frame-bytes (framerec-hlen h0) channels (framerec-bps h0)))
+                             (anchors (filter-anchors raw-anc 0 off 0 mgap (list h0))))
+                        (if (null (cdr anchors))
+                          (scan-frames-bounded s off end rate channels bits min-block max-block bound msg)
+                          (let* ((jobs (pad-seg-jobs (build-seg-jobs anchors end nil) h0))
+                                 (parts (pmap-vec (lambda ((jb (pair FrameRec (pair i64 i64))))
+                                                      -> (res/Result (list FrameRec) str)
+                                                    (scan-seg-run sc jb strat first-bs bound))
+                                                  jobs)))
+                            (match (join-seg-results parts (fx- (vec-len parts) 1) nil)
+                              ((res/Ok recs) (res/Ok recs))
+                              ((res/Err _)
+                               (scan-frames-bounded s off end rate channels bits min-block max-block bound msg))))))))))))))))))

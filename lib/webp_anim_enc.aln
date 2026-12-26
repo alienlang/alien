@@ -13,7 +13,7 @@
           animencopts-with-max-frames animencopts-with-max-canvas-px animencopts-with-max-cum-px
           animencopts-with-max-output-bytes animencopts-with-max-working-bytes
           animencopts-with-max-work animencopts-with-auto-crop animencopts-with-exact
-          webp-encode-anim)
+          webp-encode-anim webp-encode-anim-par)
 
   (import result :as res)
   (import image :as img)
@@ -837,4 +837,411 @@
                     (st0 (make-animstate opts 0 0 0 44 canvas-bytes mw nil nil nil nil nil)))
                (match (encode-frames-loop st0 frames canvas)
                  ((res/Err e) (res/Err e))
-                 ((res/Ok done) (assemble-container (car done) (cdr done))))))))))))
+                 ((res/Ok done) (assemble-container (car done) (cdr done)))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Parallel wave-bounded animated WebP encoder (-par API)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Clamps parallel worker count to [1, 256].
+  (def- par-clamp-th ((n i64)) -> i64
+    (cond ((fx< n 1) 1) ((fx> n 256) 256) (t n)))
+
+  ;; Pads 2..3 index ranges to length 4 with empty (0 . 0) sentinels so pmap-vec forks on T=2..3.
+  (def- par-pad-ranges ((rs (vec (pair i64 i64)))) -> (vec (pair i64 i64))
+    (let ((n (vec-len rs)))
+      (cond
+        ((fx= n 2) (vec (vec-ref rs 0) (vec-ref rs 1) (cons 0 0) (cons 0 0)))
+        ((fx= n 3) (vec (vec-ref rs 0) (vec-ref rs 1) (vec-ref rs 2) (cons 0 0)))
+        (t rs))))
+
+  ;; Packs 11 prepared-frame metadata fields into an immutable i64-vec (zero new structs).
+  ;; Slots: 0=ex 1=ey 2=ew 3=eh 4=dur 5=fpx 6=crop-work 7=flags(b0=blend,b1=disp,b2=lossy,b3=crop) 8=qual 9=f0-full 10=next-valid.
+  (def- pack-prep-meta ((ex i64) (ey i64) (ew i64) (eh i64) (dur i64) (fpx i64) (cw i64)
+                        (fl i64) (qual i64) (f0f i64) (nv i64)) -> i64-vec
+    (let* (((v0 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 11 0) 0 ex) 1 ey) 2 ew) 3 eh))
+           ((v1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set v0 4 dur) 5 fpx) 6 cw) 7 fl)))
+      (i64-vec-set (i64-vec-set (i64-vec-set v1 8 qual) 9 f0f) 10 nv)))
+
+  ;; Sums encoded pixel weights of prepared wave items pvec[i .. hi).
+  (def- par-sum-px ((pvec (vec (pair img/Image i64-vec))) (i i64) (hi i64) (acc i64)) -> i64
+    (if (fx>= i hi) acc
+      (let ((mt (cdr (vec-ref pvec i))))
+        (par-sum-px pvec (fx+ i 1) hi (fx+ acc (fx* (i64-vec-ref mt 2) (i64-vec-ref mt 3)))))))
+
+  ;; Advances i until cumulative pixel weight reaches target or max-hi (advances by at least 1).
+  (def- par-adv-px ((pvec (vec (pair img/Image i64-vec))) (i i64) (max-hi i64) (acc i64) (target i64)) -> i64
+    (if (fx>= i max-hi) max-hi
+      (let* ((mt (cdr (vec-ref pvec i)))
+             (a1 (fx+ acc (fx* (i64-vec-ref mt 2) (i64-vec-ref mt 3)))))
+        (if (fx>= a1 target) (fx+ i 1) (par-adv-px pvec (fx+ i 1) max-hi a1 target)))))
+
+  ;; Splits [lo .. hi) into at most k contiguous pixel-balanced ranges (returned newest first).
+  (def- par-split-px ((pvec (vec (pair img/Image i64-vec))) (lo i64) (hi i64) (k i64) (ci i64)
+                      (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (or (fx>= ci k) (fx>= lo hi)) acc
+      (let* ((left (fx- k ci))
+             (rem (par-sum-px pvec lo hi 0))
+             (target (fx/ (fx+ rem (fx- left 1)) left))
+             (nhi (if (fx<= left 1) hi (par-adv-px pvec lo (fx- hi (fx- left 1)) 0 target))))
+        (par-split-px pvec nhi hi k (fx+ ci 1) (cons (cons lo nhi) acc)))))
+
+  ;; Encodes one prepared wave item inside an arena using wave-start budgets.
+  (def- par-encode-one ((item (pair img/Image i64-vec)) (opts AnimEncOpts)
+                        (live-mem i64) (rem-work i64) (rem-out i64)) -> (res/Result EncodedChunk str)
+    (let* ((im (car item)) (mt (cdr item))
+           (fl (i64-vec-ref mt 7))
+           (lossy (not (fx= (fxand fl 4) 0))))
+      (if lossy
+        (encode-lossy-frame im (i64-vec-ref mt 8) opts live-mem rem-work rem-out)
+        (encode-lossless-frame im opts live-mem rem-work rem-out (i64-vec-ref mt 6)))))
+
+  ;; Worker loop encoding prepared wave slice pvec[i .. hi) inside per-item arenas.
+  (def- par-worker-loop ((pvec (vec (pair img/Image i64-vec))) (opts AnimEncOpts)
+                         (live-mem i64) (rem-work i64) (rem-out i64) (i i64) (hi i64)
+                         (acc (list (res/Result EncodedChunk str)))) -> (list (res/Result EncodedChunk str))
+    (if (fx>= i hi)
+      (reverse acc)
+      (let ((r (with-arena (par-encode-one (vec-ref pvec i) opts live-mem rem-work rem-out))))
+        (match r
+          ((res/Err _) (reverse (cons r acc)))
+          ((res/Ok _) (par-worker-loop pvec opts live-mem rem-work rem-out (fx+ i 1) hi (cons r acc)))))))
+
+  ;; Flattens wave worker result lists into ascending frame order.
+  (def- par-flatten-res ((parts (vec (list (res/Result EncodedChunk str)))) (i i64)
+                         (acc (list (res/Result EncodedChunk str)))) -> (list (res/Result EncodedChunk str))
+    (if (fx< i 0) acc
+      (let ((xs (vec-ref parts i)))
+        (par-flatten-res parts (fx- i 1) (if (null xs) acc (append xs acc))))))
+
+  ;; Exact sequential working-memory and output-cap admissibility check for a lossless frame against live-mem.
+  (def- ll-mem-ok? ((im img/Image) (opts AnimEncOpts) (live-mem i64) (clen i64)) -> bool
+    (let* ((fw (img/image-width im)) (fh (img/image-height im)) (n (fx* fw fh))
+           (src-bytes (fx* n (fx* (img/image-channels im) (fxshr (img/image-depth im) 3))))
+           (chunk-cnt (if (fx= (img/image-chunk-rows im) 0) 0 (len (img/image-chunks im))))
+           (preset (animencopts-vp8l-preset opts))
+           (max-out (animencopts-max-output-bytes opts))
+           (max-work-b (animencopts-max-working-bytes opts))
+           (rem-work-b (fx- max-work-b live-mem))
+           (p123-peak (wll/webp-encode-peak-mem fw fh n src-bytes chunk-cnt preset 64))
+           (p4-base (ll-p4-base fw fh n src-bytes chunk-cnt preset)))
+      (if (or (fx<= p123-peak 0) (fx< rem-work-b p123-peak) (fx< rem-work-b (fx+ p4-base 196608))
+              (fx> (fxshl n 2) (min2 rem-work-b 67108864)))
+        nil
+        (let* ((out-avail (fx/ (fx- rem-work-b p4-base) 3))
+               (nat-ll-cap (max2 65536 (fx+ (fx* 5 n) 4096)))
+               (outer-cap (min2 67108864 (max2 65536 (fx+ max-out 12))))
+               (eff-ll-out (min2 outer-cap (min2 nat-ll-cap (max2 65536 (prev-pow2 out-avail)))))
+               (final-peak (wll/webp-encode-peak-mem fw fh n src-bytes chunk-cnt preset eff-ll-out)))
+          (and (fx> final-peak 0) (fx<= (fx+ live-mem final-peak) max-work-b)
+               (fx>= (fx- eff-ll-out 21) 64)
+               (fx<= (fx+ clen 13) eff-ll-out))))))
+
+  ;; Exact sequential working-memory and output-cap admissibility check for a lossy VP8 frame against live-mem.
+  (def- vp8-mem-ok? ((im img/Image) (opts AnimEncOpts) (live-mem i64) (clen i64)) -> bool
+    (let* ((fw (img/image-width im)) (fh (img/image-height im))
+           (ch (img/image-channels im))
+           (mb-w (fxshr (fx+ fw 15) 4))
+           (max-out (animencopts-max-output-bytes opts))
+           (rem-work-b (fx- (animencopts-max-working-bytes opts) live-mem))
+           (rgb-b (if (fx= ch 4) (veg/vp8-enc-cap-align (fx* (fx* fw fh) 3)) 0))
+           (rem-b (fx- rem-work-b rgb-b))
+           (strip-b (fx+ (fx* 512 mb-w) 16384))
+           (avail (fx/ (fx- rem-b (fx+ strip-b 262144)) 4))
+           (outer-cap (min2 67108864 (max2 1024 (fx+ max-out 12))))
+           (eff-vp8-out (min2 outer-cap (max2 1024 avail))))
+      (and (fx>= rem-b 65536) (fx>= eff-vp8-out 1024)
+           (fx<= (fx+ clen 12) eff-vp8-out)
+           (fx<= (veg/vp8-enc-working-peak fw eff-vp8-out) (min2 rem-b 268435456)))))
+
+  ;; Conservative peak working bytes for one prepared animation frame item (lossy VP8 or lossless VP8L).
+  (def- par-item-peak ((item (pair img/Image i64-vec)) (opts AnimEncOpts)) -> i64
+    (let* ((im (car item))
+           (mt (cdr item))
+           (fw (img/image-width im))
+           (fh (img/image-height im))
+           (n (fx* fw fh))
+           (ch (img/image-channels im))
+           (lossy (not (fx= (fxand (i64-vec-ref mt 7) 4) 0)))
+           (max-out (animencopts-max-output-bytes opts)))
+      (if lossy
+        (let* ((rgb-b (if (fx= ch 4) (veg/vp8-enc-cap-align (fx* n 3)) 0))
+               (ocap (min2 67108864 (max2 1024 (fx+ max-out 12))))
+               (ecap (min2 ocap (max2 65536 (fx+ (fx* 2 n) 4096))))
+               (pk (fx+ 2097152 (fx+ rgb-b (veg/vp8-enc-working-peak fw ecap)))))
+          (if (fx> pk 65536) pk 65536))
+        (let* ((src-b (fx* n (fx* ch (fxshr (img/image-depth im) 3))))
+               (cc (if (fx= (img/image-chunk-rows im) 0) 0 (len (img/image-chunks im))))
+               (preset (animencopts-vp8l-preset opts))
+               (nat (max2 65536 (fx+ (fx* 5 n) 4096)))
+               (ocap (min2 67108864 (max2 65536 (fx+ max-out 12))))
+               (pk (wll/webp-encode-peak-mem fw fh n src-b cc preset (min2 ocap nat)))
+               (wbase (cond ((fx<= preset 0) 2097152)
+                            ((fx<= preset 2) 6291456)
+                            ((fx= preset 3) 8388608)
+                            (t 11534336)))
+               (wmul (cond ((fx<= preset 0) 16)
+                           ((fx<= preset 2) 32)
+                           (t 44)))
+               (wmin (fx+ wbase (fx* n wmul)))
+               (pk1
+                 (cond
+                   ((fx<= preset 0) (fx+ pk wbase))
+                   ((fx> pk wmin) pk)
+                   (t wmin))))
+          (if (fx> pk1 65536) pk1 65536)))))
+
+  ;; Maximum per-item working peak across prepared wave pvec[i .. n).
+  (def- par-wave-max-peak ((pvec (vec (pair img/Image i64-vec))) (opts AnimEncOpts) (i i64) (n i64) (acc i64)) -> i64
+    (if (fx>= i n) acc
+      (let ((pk (par-item-peak (vec-ref pvec i) opts)))
+        (par-wave-max-peak pvec opts (fx+ i 1) n (if (fx> pk acc) pk acc)))))
+
+  ;; Re-evaluates a prep-time rejection on frame spec against committed AnimState st1 in exact scalar error order.
+  (def- par-recheck-prep-err ((st1 AnimState) (spec AnimFrameSpec) (perr str) (pcneed i64) (pcbytes i64)) -> str
+    (if (fx< pcneed 0)
+      perr
+      (let* ((opts (animstate-opts st1))
+             (im (animframespec-image spec))
+             (fpx (fx* (img/image-width im) (img/image-height im))))
+        (cond
+          ((not (aeg/anim-frame-budget-ok? (animstate-idx st1) (animencopts-max-frames opts)
+                                           (animstate-cum-px st1) fpx (animencopts-max-cum-px opts)
+                                           (animstate-cur-out st1) 24 (animencopts-max-output-bytes opts)))
+           "webp-anim: frame count, pixel, or output budget exceeded")
+          ((and (fx> pcneed 0) (fx< (animstate-rem-work st1) pcneed))
+           "webp-anim: work budget exceeded")
+          ((and (fx> pcbytes 0) (fx> pcbytes (fx- (animencopts-max-working-bytes opts) (animstate-live-mem st1))))
+           "webp-anim: working memory budget exceeded")
+          (t perr)))))
+
+  ;; Prepares up to max-cnt frames (<= 2097152 px = 8 MiB RGBA) sequentially, updating auto-crop canvas and stopping
+  ;; before any error, then tail-calls par-run-wave so affine canvas never leaves top-level parameter position.
+  (def- par-prep-wave ((st AnimState) (frames (list AnimFrameSpec)) (canvas !u8-vec) (th i64)
+                       (idx i64) (cum-dur i64) (cum-px i64) (cur-out i64) (live-mem i64)
+                       (rem-work i64) (cvalid bool) (acc-px i64) (cnt i64) (max-cnt i64)
+                       (acc (list (pair img/Image i64-vec))))
+      -> (res/Result (pair AnimState (list EncodedFrame)) str)
+    (let ((opts (animstate-opts st)))
+      (if (or (null frames) (fx>= cnt max-cnt))
+        (par-run-wave st (reverse acc) frames canvas "" 0 0 th)
+        (let* ((spec (car frames)) (rest (cdr frames)) (im (animframespec-image spec))
+               (cw (animencopts-canvas-w opts)) (ch-h (animencopts-canvas-h opts))
+               (fx (animframespec-x spec)) (fy (animframespec-y spec))
+               (fw (img/image-width im)) (fh (img/image-height im))
+               (dur (animframespec-duration-ms spec))
+               (fpx (if (and (fx> fw 0) (fx> fh 0)) (fx* fw fh) 0)))
+          (cond
+            ((and (fx> cnt 0) (fx> (fx+ acc-px fpx) 2097152))
+             (par-run-wave st (reverse acc) frames canvas "" 0 0 th))
+            ((not (image-valid? im))
+             (par-run-wave st (reverse acc) frames canvas "webp-anim: invalid frame image metadata or backing buffer" -1 -1 th))
+            ((not (aeg/anim-rect-ok? cw ch-h fx fy fw fh))
+             (par-run-wave st (reverse acc) frames canvas "webp-anim: frame rectangle invalid or out of bounds" -1 -1 th))
+            ((not (aeg/anim-duration-ok? dur))
+             (par-run-wave st (reverse acc) frames canvas "webp-anim: frame duration out of range" -1 -1 th))
+            ((not (aeg/anim-cum-dur-ok? cum-dur dur))
+             (par-run-wave st (reverse acc) frames canvas "webp-anim: cumulative duration exceeds INT32_MAX" -1 -1 th))
+            ((not (aeg/anim-frame-budget-ok? idx (animencopts-max-frames opts)
+                                             cum-px fpx (animencopts-max-cum-px opts)
+                                             cur-out 24 (animencopts-max-output-bytes opts)))
+             (par-run-wave st (reverse acc) frames canvas "webp-anim: frame count, pixel, or output budget exceeded" 0 0 th))
+            (t
+             (let* ((blend (animframespec-blend spec)) (disp (animframespec-dispose-bg spec))
+                    (lossy (animframespec-lossy spec)) (qual (animframespec-quality spec))
+                    (is-full (and (fx= fx 0) (fx= fy 0) (fx= fw cw) (fx= fh ch-h)))
+                    (ac (animencopts-auto-crop opts)))
+               (cond
+                 ((and ac (fx> idx 0) (not lossy) (not blend) (not disp) is-full cvalid)
+                  (if (fx< rem-work (fx* cw ch-h))
+                    (if (fx> cnt 0)
+                      (par-run-wave st (reverse acc) frames canvas "" 0 0 th)
+                      (par-run-wave st nil frames canvas "webp-anim: work budget exceeded" -1 -1 th))
+                    (let* (((c1 !u8-vec) (run-autocrop-diff! canvas im cw ch-h))
+                           (box (read-cropbox c1 (fxshl (fx* cw ch-h) 2)))
+                           (crop-w (fx* cw ch-h)))
+                      (if (not (cropbox-has-diff box))
+                        (match (img/image-make 1 1 4 8 (u8-vec-make 4 0))
+                          ((res/Err e) (par-run-wave st (reverse acc) frames c1 e crop-w 0 th))
+                          ((res/Ok noop-im)
+                           (let ((mt (pack-prep-meta 0 0 1 1 dur fpx crop-w 1 0 0 1)))
+                             (par-prep-wave st rest c1 th (fx+ idx 1) (fx+ cum-dur dur) (fx+ cum-px fpx)
+                                            (fx+ cur-out 24) live-mem rem-work t (fx+ acc-px 1) (fx+ cnt 1) max-cnt
+                                            (cons (cons noop-im mt) acc)))))
+                        (let* ((x0e (fxand (cropbox-x0 box) -2)) (y0e (fxand (cropbox-y0 box) -2))
+                               (w1 (fx+ (fx- (cropbox-x1 box) x0e) 1)) (h1 (fx+ (fx- (cropbox-y1 box) y0e) 1))
+                               (cpx (fx* w1 h1)) (cbytes (fxshl cpx 2))
+                               (cneed (fx+ (wll/webp-encode-work-max (animencopts-vp8l-preset opts) cpx)
+                                           (fx+ crop-w (fx+ cpx 24))))
+                               (rem-wb (fx- (animencopts-max-working-bytes opts) live-mem)))
+                          (cond
+                            ((fx< rem-work cneed)
+                             (par-run-wave st (reverse acc) frames c1 "webp-anim: work budget exceeded" cneed cbytes th))
+                            ((fx> cbytes rem-wb)
+                             (par-run-wave st (reverse acc) frames c1 "webp-anim: working memory budget exceeded" cneed cbytes th))
+                            (t (match (img/image-make w1 h1 4 8 (extract-img-crop-rgba8! (u8-vec-make cbytes 0) im x0e y0e w1 h1 0))
+                                 ((res/Err e) (par-run-wave st (reverse acc) frames c1 e cneed cbytes th))
+                                 ((res/Ok cim)
+                                  (let ((mt (pack-prep-meta x0e y0e w1 h1 dur fpx (fx+ crop-w cpx) 8 0 0 1)))
+                                    (par-prep-wave st rest c1 th (fx+ idx 1) (fx+ cum-dur dur) (fx+ cum-px fpx)
+                                                   (fx+ cur-out 24) live-mem rem-work t (fx+ acc-px cpx) (fx+ cnt 1) max-cnt
+                                                   (cons (cons cim mt) acc))))))))))))
+                 (lossy
+                  (let* ((fl (fxor (if blend 1 0) (fxor (if disp 2 0) 4)))
+                         (mt (pack-prep-meta fx fy fw fh dur fpx 0 fl qual (if is-full 1 0) 0)))
+                    (par-prep-wave st rest canvas th (fx+ idx 1) (fx+ cum-dur dur) (fx+ cum-px fpx)
+                                   (fx+ cur-out 24) live-mem rem-work nil (fx+ acc-px fpx) (fx+ cnt 1) max-cnt
+                                   (cons (cons im mt) acc))))
+                 (t
+                  (let* ((can-track (and ac (not blend) (not disp)))
+                         (upd-full (and can-track is-full))
+                         (upd-sub (and can-track (not is-full) (fx> idx 0) cvalid))
+                         (cw1 (if (or upd-full upd-sub) (fx* cw ch-h) 0))
+                         ((c1 !u8-vec)
+                          (cond
+                            (upd-full (copy-img-to-canvas! canvas im cw 0 0 cw ch-h 0))
+                            (upd-sub (copy-img-to-canvas! canvas im cw fx fy fw fh 0))
+                            (t canvas)))
+                         (fl (fxor (if blend 1 0) (if disp 2 0)))
+                         (nv (if (or upd-full upd-sub) 1 0))
+                         (mt (pack-prep-meta fx fy fw fh dur fpx cw1 fl 0 (if is-full 1 0) nv)))
+                    (par-prep-wave st rest c1 th (fx+ idx 1) (fx+ cum-dur dur) (fx+ cum-px fpx)
+                                   (fx+ cur-out 24) live-mem rem-work (or upd-full upd-sub)
+                                   (fx+ acc-px fpx) (fx+ cnt 1) max-cnt (cons (cons im mt) acc))))))))))))
+
+  ;; Commits one wave's parallel results into AnimState in exact sequential order, re-verifying all tight budgets.
+  (def- par-commit-wave ((st AnimState) (pvec (vec (pair img/Image i64-vec))) (i i64) (wlen i64)
+                         (rs (list (res/Result EncodedChunk str)))) -> (res/Result AnimState str)
+    (if (fx>= i wlen)
+      (res/Ok st)
+      (let* ((opts (animstate-opts st))
+             (item (vec-ref pvec i))
+             (im (car item))
+             (mt (cdr item))
+             (ex (i64-vec-ref mt 0))
+             (ey (i64-vec-ref mt 1))
+             (ew (i64-vec-ref mt 2))
+             (eh (i64-vec-ref mt 3))
+             (dur (i64-vec-ref mt 4))
+             (fpx (i64-vec-ref mt 5))
+             (cwork (i64-vec-ref mt 6))
+             (fl (i64-vec-ref mt 7))
+             (qual (i64-vec-ref mt 8))
+             (f0f (not (fx= (i64-vec-ref mt 9) 0)))
+             (nv (not (fx= (i64-vec-ref mt 10) 0)))
+             (eblend (not (fx= (fxand fl 1) 0)))
+             (edisp (not (fx= (fxand fl 2) 0)))
+             (lossy (not (fx= (fxand fl 4) 0)))
+             (is-crop (not (fx= (fxand fl 8) 0)))
+             (rem-out (fx- (fx- (animencopts-max-output-bytes opts) (animstate-cur-out st)) 24))
+             (live-mem (animstate-live-mem st))
+             (rem-work (animstate-rem-work st)))
+        (cond
+          ((not (aeg/anim-frame-budget-ok? (animstate-idx st) (animencopts-max-frames opts)
+                                           (animstate-cum-px st) fpx (animencopts-max-cum-px opts)
+                                           (animstate-cur-out st) 24 (animencopts-max-output-bytes opts)))
+           (res/Err "webp-anim: frame count, pixel, or output budget exceeded"))
+          ((and is-crop
+                (fx< rem-work (fx+ (wll/webp-encode-work-max (animencopts-vp8l-preset opts) (fx* ew eh))
+                                   (fx+ cwork 24))))
+           (res/Err "webp-anim: work budget exceeded"))
+          ((and is-crop (fx> (fxshl (fx* ew eh) 2) (fx- (animencopts-max-working-bytes opts) live-mem)))
+           (res/Err "webp-anim: working memory budget exceeded"))
+          (t
+           (let* ((r0 (if (null rs) (res/Err "retry") (car rs)))
+                  (r-next (if (null rs) nil (cdr rs)))
+                  (ok-fast
+                    (match r0
+                      ((res/Err _) nil)
+                      ((res/Ok enc)
+                       (let ((clen (len (encodedchunk-chunk enc))))
+                         (and (fx<= (encodedchunk-work-used enc) rem-work)
+                              (fx<= clen rem-out)
+                              (if lossy (vp8-mem-ok? im opts live-mem clen) (ll-mem-ok? im opts live-mem clen)))))))
+                  (r-fin
+                    (cond
+                      (ok-fast r0)
+                      (lossy
+                       (encode-lossy-frame im qual opts live-mem rem-work rem-out))
+                      (t
+                       (encode-lossless-frame im opts live-mem rem-work rem-out cwork)))))
+             (match r-fin
+               ((res/Err e) (res/Err e))
+               ((res/Ok enc)
+                (par-commit-wave (finish-frame-step st ex ey ew eh dur eblend edisp fpx
+                                                    (encodedchunk-chunk enc) (encodedchunk-has-alpha enc)
+                                                    (encodedchunk-work-used enc) nv f0f)
+                                 pvec (fx+ i 1) wlen r-next)))))))))
+
+  ;; Encodes one prepared wave in parallel (capping workers to <= 43 MiB est peak), commits in exact order, and continues.
+  (def- par-run-wave ((st AnimState) (prep (list (pair img/Image i64-vec))) (rest (list AnimFrameSpec))
+                      (canvas !u8-vec) (perr str) (pcneed i64) (pcbytes i64) (th i64))
+      -> (res/Result (pair AnimState (list EncodedFrame)) str)
+    (if (null prep)
+      (res/Err perr)
+      (let* ((opts (animstate-opts st))
+             (pvec (apply vec prep)) (wlen (vec-len pvec))
+             (max-pk (par-wave-max-peak pvec opts 0 wlen 65536))
+             (k-mem (let ((q (fx/ 45088768 max-pk))) (if (fx< q 1) 1 q)))
+             (k0 (if (fx< wlen th) wlen th))
+             (k (if (fx< k0 k-mem) k0 k-mem))
+             (lm (animstate-live-mem st)) (rw (animstate-rem-work st))
+             (ro (fx- (fx- (animencopts-max-output-bytes opts) (animstate-cur-out st)) 24))
+             (rs (if (fx<= k 1)
+                   (par-worker-loop pvec opts lm rw ro 0 wlen nil)
+                   (let* ((jobs (par-pad-ranges (apply vec (reverse (par-split-px pvec 0 wlen k 0 nil)))))
+                          (parts (pmap-vec (lambda ((rg (pair i64 i64))) -> (list (res/Result EncodedChunk str))
+                                             (if (fx>= (car rg) (cdr rg)) nil
+                                               (par-worker-loop pvec opts lm rw ro (car rg) (cdr rg) nil)))
+                                           jobs)))
+                     (par-flatten-res parts (fx- (vec-len parts) 1) nil)))))
+        (match (par-commit-wave st pvec 0 wlen rs)
+          ((res/Err e) (res/Err e))
+          ((res/Ok st1)
+           (if (fx> (len perr) 0)
+             (res/Err (if (null rest) perr (par-recheck-prep-err st1 (car rest) perr pcneed pcbytes)))
+             (par-anim-waves st1 rest canvas th)))))))
+
+  ;; Wave loop for parallel animated WebP encoding.
+  (def- par-anim-waves ((st AnimState) (frames (list AnimFrameSpec)) (canvas !u8-vec) (th i64))
+      -> (res/Result (pair AnimState (list EncodedFrame)) str)
+    (if (null frames)
+      (res/Ok (cons st (reverse (animstate-frames st))))
+      (let ((max-c (let ((m (fx* th 4))) (if (fx> m 32) m 32))))
+        (par-prep-wave st frames canvas th (animstate-idx st) (animstate-cum-dur st)
+                       (animstate-cum-px st) (animstate-cur-out st) (animstate-live-mem st)
+                       (animstate-rem-work st) (animstate-canvas-valid st) 0 0 max-c nil))))
+
+  ;; Parallel wave-bounded animated WebP encoder (100% bit-exact with webp-encode-anim, exact first-error order).
+  (def webp-encode-anim-par ((frames (list AnimFrameSpec)) (opts AnimEncOpts) (threads i64)) -> (res/Result str str)
+    (let ((th (par-clamp-th threads)))
+      (if (or (fx<= th 1) (null frames) (null (cdr frames)))
+        (webp-encode-anim frames opts)
+        (let* ((cw (animencopts-canvas-w opts)) (ch-h (animencopts-canvas-h opts))
+               (bg (animencopts-bg-argb opts)) (loops (animencopts-loop-count opts))
+               (preset (animencopts-vp8l-preset opts)) (mf (animencopts-max-frames opts))
+               (mcpx (animencopts-max-canvas-px opts)) (mcum (animencopts-max-cum-px opts))
+               (mob (animencopts-max-output-bytes opts)) (mwb (animencopts-max-working-bytes opts))
+               (mw (animencopts-max-work opts)) (ac (animencopts-auto-crop opts)))
+          (cond
+            ((and ac (not (animencopts-exact opts))) (res/Err "webp-anim: auto-crop requires exact=true"))
+            ((or (fx< loops 0) (fx> loops 65535)) (res/Err "webp-anim: loop-count must be in 0..65535"))
+            ((or (fx< bg 0) (fx> bg 4294967295)) (res/Err "webp-anim: bg-argb must be in 0..4294967295"))
+            ((or (fx< preset 0) (fx> preset 6)) (res/Err "webp-anim: vp8l-preset must be in 0..6"))
+            ((or (fx< mob 1) (fx> mob 67108864)) (res/Err "webp-anim: max-output-bytes must be in 1..67108864"))
+            ((or (fx< mwb 1) (fx> mwb 268435456)) (res/Err "webp-anim: max-working-bytes must be in 1..268435456"))
+            ((fx< mw 1) (res/Err "webp-anim: max-work must be >= 1"))
+            ((or (fx< mf 1) (fx> mf 65536)) (res/Err "webp-anim: max-frames must be in 1..65536"))
+            ((or (fx< mcum 1) (fx> mcum 268435456)) (res/Err "webp-anim: max-cum-px must be in 1..268435456"))
+            ((not (aeg/anim-dims-ok? cw ch-h 16383 16383 mcpx)) (res/Err "webp-anim: canvas dimensions exceed limits"))
+            ((fx> 44 mob) (res/Err "webp-anim: output byte budget exceeded"))
+            (t
+             (let* ((canvas-bytes (if ac (fxshl (fx* cw ch-h) 2) 0))
+                    (canvas-alloc (if ac (fx+ canvas-bytes 20) 0)))
+               (if (or (fx> canvas-alloc mwb) (fx> canvas-alloc 268435456))
+                 (res/Err "webp-anim: working memory budget exceeded")
+                 (let* (((canvas !u8-vec) (u8-vec-make canvas-alloc 0))
+                        (st0 (make-animstate opts 0 0 0 44 canvas-bytes mw nil nil nil nil nil)))
+                   (match (par-anim-waves st0 frames canvas th)
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok done) (assemble-container (car done) (cdr done))))))))))))))
