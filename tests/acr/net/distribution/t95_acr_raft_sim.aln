@@ -1,0 +1,41 @@
+#!/usr/bin/env alien-run
+;;; tests/acr/net/distribution/t95_acr_raft_sim.aln -- Raft safety of the shipped replica actors, on seeded schedules
+;;; Builds acr_raft_actors_program.aln with a copy of lib/acr_raft.aln that exports more names, so that the program can
+;;; start replicas without the router and without clocks and take the place of both. It runs clusters of two to five
+;;; replicas. With an even number, half of the votes or copies is not enough. The program and acr_raft_checks.aln list
+;;; what is checked after every step. One seed fixes one schedule, so a failure repeats.
+;;; Most schedules run with batches of at most 2 entries instead of 128, so that a leader often learns that a majority
+;;; holds an entry of an older term before it holds one of its own.
+;;; usage: alien-run -O2 --lib-dir lib --lib-dir tests/acr tests/acr/net/distribution/t95_acr_raft_sim.aln --
+;;;   ALIEN COMPILER [LIB-DIR]
+
+(import acr_module_copy :as mc)
+
+;; k schedules of about len0 steps with n replicas. least has the least numbers of leaders, commits, cut logs,
+;; snapshots, writes and reads over all of them.
+(def- sim ((n i64) (k i64) (len0 i64) (least (list i64))) -> mc/Run
+  (mc/make-run (cat "(" (str n) " " (str k) " " (str len0) " " (str least) ")")
+    (cat (str n) " replicas: leaders, commits, cut logs, snapshots, writes, reads = ") least))
+
+;; Do the runs rs of the program with the changes es besides the names that it needs.
+(def- run ((es (list mc/Edit)) (rs (list mc/Run))) -> bool (!io !fs !fs-ro !exec !try)
+  (mc/copy-run (mc/script-args)
+    (cons
+      (mc/make-edit "acr_raft.aln" "(module acr_raft\n  (export\n"
+        (cat "(module acr_raft\n  (export\n"
+             "    RaftNodeControl RaftRouterControl RaftReplyControl RaftTickMsg RaftPendWrite RaftPendRead RaftNodeMsg"
+             " RaftRouterMsg RaftReplyMsg RaftRpc RaftResult RaftClientReq RpcVoteReq RpcVoteResp RpcAppendReq"
+             " RpcAppendResp RpcSnapReq RpcSnapResp ClientWrite ClientRead NodeRpc NodeClient NodeInspect NodeCompact"
+             " NodeTick NodeCrash NodeRestart NodeStop RouterRpc RouterRole RouterVoters RaftReply ResState ResBool ResVal"
+             " FastPut make-fastput RaftNodeRt make-raftnodert initial-state node-loop\n"))
+      es)
+    "acr_raft_actors_program" rs))
+
+;; Script entry.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (run (list (mc/make-edit "acr_raft_wire.aln" "(def max-batch () -> i64 128)" "(def max-batch () -> i64 2)"))
+    (list (sim 3 700 800 (list 3000 14000 100 500 6000 2500)) (sim 5 500 1200 (list 2000 6000 100 300 1800 1000))
+          (sim 2 200 500 (list 400 1200 0 1 400 200)) (sim 4 400 1000 (list 1400 5000 30 200 1800 700))))
+  (run nil (list (sim 3 200 800 (list 1000 5000 30 150 2200 900)) (sim 4 100 1000 (list 400 1800 10 60 700 250))))
+  (print "PASS t95_acr_raft_sim")
+  0)

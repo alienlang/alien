@@ -1,0 +1,93 @@
+;;; tests/acr/acr_module_copy.aln -- Build a test program with copies of library modules that differ in one place
+;;; A test that takes the place of a router or of a coordinator's loop needs names that a module of lib/ keeps to
+;;; itself. Each copy differs from the shipped file in one place, its export list or a number, and comes before lib/ in
+;;; the search path. The build stops when that place is not where it was. A run counts only when the program ends with
+;;; status 0 and reports as much work as was asked for. Used by t95_acr_raft_sim.aln and t106_acr_pool_coord.aln.
+
+(module acr_module_copy
+  (export Edit make-edit Run make-run copy-run script-args)
+  (import sh :as sh)
+  (import str :as s)
+
+  ;; In file, the text old, which occurs once, is new instead.
+  (struct Edit (file str) (old str) (new str))
+
+  ;; One run: the arguments of main, how its report begins, and the least value of each number of the report.
+  (struct Run (args str) (title str) (least (list i64)))
+
+  ;; Abort with label unless ok holds.
+  (def- check ((label str) (ok bool)) -> bool
+    (if ok t (error (cat "module copy FAIL: " label))))
+
+  ;; ALIEN COMPILER [LIB-DIR] of the command line.
+  (def script-args () -> (tuple str str str) !io
+    (let* ((av0 (cdr (sys-argv))) (av (if (and (pairp av0) (equal (car av0) "--")) (cdr av0) av0)))
+      (check "usage: ALIEN COMPILER [LIB-DIR]" (and (not (null av)) (not (null (cdr av)))))
+      (vec (car av) (car (cdr av)) (if (null (cdr (cdr av))) "lib" (car (cdr (cdr av)))))))
+
+  ;; Write the changed copies to d.
+  (def- copies ((lib str) (d str) (es (list Edit))) -> bool (!io !fs !fs-ro)
+    (or (null es)
+        (let* ((e (car es)) (src (read-file (cat lib "/" (edit-file e))))
+               (copy (s/replace-all src (edit-old e) (edit-new e))) (more (fx- (len (edit-new e)) (len (edit-old e)))))
+          (check (cat "one place for the change in " (edit-file e))
+            (and (fx> (string-find src (edit-old e) 0) 0) (fx= (len copy) (fx+ (len src) more))))
+          (write-file (cat d "/" (edit-file e)) copy)
+          (copies lib d (cdr es)))))
+
+  ;; True when the words ws are as many numbers as least has, none of them smaller.
+  (def- enough ((ws (list str)) (least (list i64))) -> bool
+    (if (or (null ws) (null least)) (and (null ws) (null least))
+      (let ((n (s/parse-int-strict (car ws))))
+        (and (not (null n)) (fx>= n (car least)) (enough (cdr ws) (cdr least))))))
+
+  ;; True when a program that ended with status and printed out did the work of r. It prints two lines: its report,
+  ;; which is the title and the numbers in parentheses, and 42.
+  (def- done ((r Run) (status i64) (out str)) -> bool
+    (let* ((head (cat (run-title r) "(")) (end (fx- (len out) (len ")\n42\n"))))
+      (and (fx= status 0) (pairp (run-least r)) (s/starts-with out head) (fx> end (len head))
+           (string-eq-at out end ")\n42\n") (enough (s/split-char (sub out (len head) end) " ") (run-least r)))))
+
+  ;; Run argv and give its output when done accepts it, or nil.
+  (def- output ((r Run) (argv (list str))) -> (? str) (!io !fs-ro !exec)
+    (let ((x (sh/exec-timeout 200 (list (cons "ALIEN_ACR_WORKERS" "2")) argv "")))
+      (if (done r (at x 0) (at x 1)) (at x 1)
+        (progn (print-err (cat "status " (str (at x 0)) ": " (at x 1) (at x 2))) nil))))
+
+  ;; Programs that did nothing, too little or failed are refused, one that did its work is not.
+  (def- test-done () -> bool (!io !fs-ro !exec)
+    (let ((one (lambda ((script str)) -> bool
+                 (let ((x (sh/exec-timeout 20 nil (list "/bin/sh" "-c" script) "")))
+                   (done (make-run "()" "work = " (list 3 5)) (at x 0) (at x 1))))))
+      (check "a program that did its work" (one "echo 'work = (3 6)'; echo 42"))
+      (check "a program that fails after its last line" (not (one "echo 'work = (3 6)'; echo 42; exit 73")))
+      (check "a program that a signal ends" (not (one "echo 'work = (3 6)'; echo 42; kill -9 $$")))
+      (check "a program without a report" (not (or (one "echo 42") (one "echo 'work = ()'; echo 42") (one "true"))))
+      (check "a program that did too little" (not (or (one "echo 'work = (3 4)'; echo 42")
+                                                      (one "echo 'work = (3)'; echo 42"))))
+      (check "a program without its last line" (not (or (one "echo 'work = (3 6)'")
+                                                        (one "echo 'work = (3 6)'; echo 421"))))
+      (check "another report" (not (one "echo 'play = (3 6)'; echo 42")))))
+
+  ;; Do every run of rs with main of bin. Gives how many there were.
+  (def- run-all ((bin str) (rs (list Run)) (n i64)) -> i64 (!io !fs-ro !exec)
+    (if (null rs) n
+      (let* ((r (car rs)) (out (output r (list bin "--call" "main" "--args" (run-args r)))))
+        (check (cat "the run " (run-args r)) (not (null out)))
+        (print (s/trim (or out "")))
+        (run-all bin (cdr rs) (fx+ n 1)))))
+
+  ;; Build tests/acr/<program>.aln with the changed copies es and do every run of rs, of which there is at least one.
+  (def copy-run ((args (tuple str str str)) (es (list Edit)) (program str) (rs (list Run))) -> bool
+    (!io !fs !fs-ro !exec !try)
+    (test-done)
+    (sh/with-temp-dir "module-copy"
+      (lambda ((d str)) -> bool
+        (let ((bin (cat d "/program")))
+          (copies (at args 2) d es)
+          (let ((b (sh/exec-timeout 300 nil
+                     (list (at args 0) "--acr" "--strict-types" "--compiler" (at args 1) "-O2" "--lib-dir" d "--lib-dir"
+                       (at args 2) "--lib-dir" "tests/acr" "--file" (cat "tests/acr/" program ".aln") "--bin" bin)
+                     "")))
+            (check (cat "build: " (at b 1) (at b 2)) (fx= (at b 0) 0)))
+          (check (cat "every run of " program) (and (pairp rs) (fx= (run-all bin rs 0) (len rs)))))))))

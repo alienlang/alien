@@ -1,0 +1,328 @@
+;;; tests/acr/acr_raft_actors_program.aln -- Raft safety of the replica actors, on seeded schedules
+;;; Built by t95_acr_raft_sim.aln with a copy of lib/acr_raft.aln that has a longer export list. The replicas are the
+;;; shipped actors for clusters in memory, with their own elections, votes, requests, replies and restarts. This process
+;;; stands in for the router and the clocks: it gets every message that a replica sends, and delivers, repeats, loses or
+;;; keeps it, and it sends the ticks. One seed fixes one schedule. After each message the replica shows its state, which
+;;; acr_raft_checks compares with everything before. Also checked here:
+;;;   1. A request for votes names the candidate's term and the end of its log.
+;;;   2. A follower that takes entries acknowledges exactly the ones that it was sent.
+;;;   3. A leader is announced only in its own term, and a new term starts without a vote.
+;;;   4. A confirmed write is committed, and a read returns the value after every write confirmed before it was asked.
+;;; What this process does not play is the router's own work: partitions, chaos settings and the leader cache (t35).
+
+(import acr_raft :as raft)
+(import acr_raft_wire :as rw)
+(import acr_raft_checks :as ck)
+
+;; One message in flight.
+(struct Item (to i64) (msg raft/RaftNodeMsg))
+
+;; What a client waits for: the value that it writes, or the key that it reads with the commit index at that time.
+(data Ask (Wrote (val str)) (Reads (key str) (top i64)))
+
+;; The checked history, the actors, the messages in flight, open requests of clients, the generator, counters of
+;; requests, confirmed writes and answered reads, and one replica that nobody reaches now, or -1.
+(struct Net
+  (s ck/Sim) (pids (map i64 (pid raft/RaftNodeMsg))) (msgs (list Item)) (asks (map i64 Ask)) (seed i64) (ref i64)
+  (writes i64) (reads i64) (away i64))
+
+;; What a replica sent: a request or reply, its role, a packed acknowledgement, a packed write. What a client got: the
+;; answer to its request.
+(data Sent
+  (OutRpc (from i64) (to i64) (rpc raft/RaftRpc)) (OutRole (id i64) (term i64) (role raft/RaftRole))
+  (OutPack (a i64) (b i64)) (OutPut (a i64) (b i64) (c i64) (key str) (val str)))
+(data Answer (AnsDone (ref i64) (ok bool)) (AnsValue (ref i64) (val (? str))))
+
+;; Replica i of n, as spawn-one-node makes it, without a clock of its own.
+(def- start ((i i64) (n i64) (vs (list i64)) (router (pid raft/RaftRouterMsg)))
+    -> (pid (or raft/RaftNodeControl rw/PackedAppend rw/FastPutAppend raft/FastPut)) !actors
+  (let ((rt (raft/make-raftnodert (raft/initial-state i) n router (make-map) -1 0 (make-map) (make-map) 0 nil nil nil 0
+              (rw/min-election-ticks) nil vs vs 0 nil 0)))
+    (spawn raft/node-loop (list rt))))
+
+;; Replicas i..n-1.
+(def- start-all ((i i64) (n i64) (vs (list i64)) (acc (map i64 (pid raft/RaftNodeMsg))))
+    -> (map i64 (pid raft/RaftNodeMsg)) !actors
+  (let (((me (pid raft/RaftRouterMsg)) (self)))
+    (if (fx= i n) acc (start-all (fx+ i 1) n vs (put acc i (start i n vs me))))))
+
+;; Numbers 0..n-1.
+(def- upto ((n i64) (acc (list i64))) -> (list i64) (if (fx= n 0) acc (upto (fx- n 1) (cons (fx- n 1) acc))))
+
+;; Remember a message that replica from sent, unless one of the two is away.
+(def- post ((w Net) (from i64) (to i64) (m raft/RaftNodeMsg)) -> Net
+  (if (or (fx= from (net-away w)) (fx= to (net-away w))) w (net-with-msgs w (cons (make-item to m) (net-msgs w)))))
+
+;; True when v is what k holds in the committed state of some index from top to the last one.
+(def- readable ((s ck/Sim) (k str) (v (? str)) (top i64)) -> bool
+  (and (fx<= top (ck/sim-top s))
+       (or (equal (get-or (get (ck/sim-kvs s) top) k nil) v) (readable s k v (fx+ top 1)))))
+
+;; True when an entry from k on writes v.
+(def- written ((s ck/Sim) (v str) (k i64)) -> bool
+  (and (fx<= k (ck/sim-top s))
+       (or (equal (at (raft/raftlogentry-cmd (get (ck/sim-done s) k)) 2) v)
+           (equal (at (raft/raftlogentry-cmd (get (ck/sim-done s) k)) 3) v) (written s v (fx+ k 1)))))
+
+;; The answer ok, or the value v, to request ref.
+(def- answered ((w Net) (ref i64) (ok bool) (v (? str))) -> Net
+  (let* ((a (get (net-asks w) ref)) (w1 (net-with-asks w (del (net-asks w) ref))))
+    (if (null a) w1
+      (match a
+        ((Wrote x)
+         (if (not ok) w1
+           (progn (ck/check "a confirmed write is committed" (written (net-s w) x 1))
+                  (net-with-writes w1 (fx+ (net-writes w1) 1)))))
+        ((Reads k top)
+         (if (null v) w1
+           (progn (ck/check "a read sees every write confirmed before it" (readable (net-s w) k v top))
+                  (net-with-reads w1 (fx+ (net-reads w1) 1)))))))))
+
+;; Check message rpc of replica i, which has the state st, and which was sent on the delivery of got.
+(def- check-sent ((i i64) (st raft/RaftNodeState) (rpc raft/RaftRpc)) -> bool
+  (match rpc
+    ((raft/RpcVoteReq term last last-term)
+     (ck/check "a request for votes names the end of the log"
+       (and (fx= term (raft/raftnodestate-term st)) (fx= last (raft/raftnodestate-last-index st))
+            (fx= last-term (raft/raftnodestate-last-term st)) (eq (raft/raftnodestate-role st) 'candidate))))
+    (_ t)))
+
+;; A replica that enters a new term has no vote yet, unless it stands itself or grants the one who just asked. Otherwise
+;; it could not vote for anybody else in that term.
+(def- check-new-term ((old raft/RaftNodeState) (st raft/RaftNodeState) (got (? raft/RaftNodeMsg))) -> bool
+  (let ((v (raft/raftnodestate-voted-for st)))
+    (ck/check "a new term starts without a vote"
+      (or (null v) (fx= (raft/raftnodestate-term st) (raft/raftnodestate-term old)) (fx= v (raft/raftnodestate-id st))
+          (and (not (null got)) (not (rw/fastputappend-p got))
+               (match got
+                 ((raft/NodeRpc from rpc) (match rpc ((raft/RpcVoteReq _ _ _) (fx= from v)) (_ nil)))
+                 (_ nil)))))))
+
+;; An acknowledgement of index idx on the delivery of got.
+(def- check-ack ((got (? raft/RaftNodeMsg)) (ok bool) (idx i64)) -> bool
+  (cond
+    ((or (not ok) (null got)) t)
+    ((rw/fastputappend-p got)
+     (ck/check "a follower acknowledges the write it was sent"
+               (fx= idx (fx+ (rw/fpa-prev (rw/fastputappend-b got)) 1))))
+    (t (match got
+      ((raft/NodeRpc _ rpc)
+       (match rpc
+         ((raft/RpcAppendReq _ prev _ es _ _)
+          (ck/check "a follower acknowledges what it was sent" (fx= idx (fx+ prev (len es)))))
+         (_ t)))
+      (_ t)))))
+
+;; Take everything that replica i sent on the delivery of got, in order, up to its state, which is request ref.
+(def- collect ((w Net) (i i64) (ref i64) (got (? raft/RaftNodeMsg)) (out (list Sent)) (ans (list Answer))
+               (restarted bool)) -> Net !actors
+  (recv-match
+    ((raft/RaftReply r res)
+     (match res
+       ((raft/ResState st)
+        (if (or (null st) (not (fx= r ref)) (not (check-new-term (ck/node (net-s w) i) st got)))
+          (error "raft FAIL: no state")
+          (answers (sent (net-with-s w (ck/settle (net-s w) i st restarted)) i st got (reverse out)) (reverse ans))))
+       ((raft/ResVal v) (collect w i ref got out (cons (AnsValue r v) ans) restarted))
+       ((raft/ResBool ok) (collect w i ref got out (cons (AnsDone r ok) ans) restarted))
+       (_ (collect w i ref got out (cons (AnsDone r nil) ans) restarted))))
+    ((raft/RouterRpc from to rpc) (collect w i ref got (cons (OutRpc from to rpc) out) ans restarted))
+    ((raft/RouterRole id term role) (collect w i ref got (cons (OutRole id term role) out) ans restarted))
+    ((raft/RouterVoters vs) (collect w i ref got out ans restarted))
+    ((rw/FastPutAppend a b c k v) (collect w i ref got (cons (OutPut a b c k v) out) ans restarted))
+    ((cons 'raft-write-ok r) (collect w i ref got out (cons (AnsDone r t) ans) restarted))
+    ((cons a b) (collect w i ref got (cons (OutPack a b) out) ans restarted))
+    ((:after 5000) (error "raft FAIL: a replica does not answer"))))
+
+;; Check and keep the messages ms of replica i.
+(def- sent ((w Net) (i i64) (st raft/RaftNodeState) (got (? raft/RaftNodeMsg)) (ms (list Sent))) -> Net
+  (if (null ms) w
+    (sent
+      (match (car ms)
+        ((OutRpc from to rpc)
+         (ck/check "a replica sends in its own name, and nothing while it is stopped"
+           (and (fx= from i) (raft/raftnodestate-alive st)))
+         (check-sent i st rpc)
+         (match rpc ((raft/RpcAppendResp _ ok idx _) (check-ack got ok idx)) (_ t))
+         (post w i to (raft/NodeRpc from rpc)))
+        ((OutRole id term role)
+         (ck/check "a leader is announced in its own term"
+           (and (fx= id i) (or (not (eq role 'leader)) (equal (get-or (ck/sim-leaders (net-s w)) term nil) i))))
+         w)
+        ((OutPut a b c k v) (post w i (rw/fpa-to a) (rw/make-fastputappend a b c k v)))
+        ((OutPack a b) (check-ack got (rw/packed-ok a) (rw/packed-match b)) (post w i (rw/packed-to a) (cons a b))))
+      i st got (cdr ms))))
+
+;; Give the answers xs to the clients.
+(def- answers ((w Net) (xs (list Answer))) -> Net
+  (if (null xs) w
+    (answers (match (car xs) ((AnsValue r v) (answered w r t v)) ((AnsDone r ok) (answered w r ok nil))) (cdr xs))))
+
+;; Give replica i the message m and look at what it does.
+(def- give ((w Net) (i i64) (m raft/RaftNodeMsg) (restarted bool)) -> Net !actors
+  (let ((p (get (net-pids w) i)) (ref (net-ref w)) ((me (pid raft/RaftReplyMsg)) (self)))
+    (send p m)
+    (send p (raft/NodeInspect me ref))
+    (collect (net-with-ref w (fx+ ref 1)) i ref m nil nil restarted)))
+
+;; k ticks for replica i.
+(def- ticks ((w Net) (i i64) (k i64)) -> Net !actors
+  (if (fx= k 0) w (ticks (give w i (raft/NodeTick) nil) i (fx- k 1))))
+
+;; Give replica i the first k of the messages ms that are for it.
+(def- give-some ((w Net) (i i64) (k i64) (ms (list Item))) -> Net !actors
+  (cond
+    ((or (fx= k 0) (null ms)) w)
+    ((fx= (item-to (car ms)) i) (give-some (give w i (item-msg (car ms)) nil) i (fx- k 1) (cdr ms)))
+    (t (give-some w i k (cdr ms)))))
+
+;; Stop and restart replica i. What reaches it in between it neither answers nor remembers.
+(def- restart ((w Net) (i i64)) -> Net !actors
+  (let* (((me (pid raft/RaftReplyMsg)) (self))
+         (down (give w i (raft/NodeCrash me -1) nil))
+         (w1 (ticks (give-some down i 3 (net-msgs down)) i 1)))
+    (ck/check "a stopped replica stays as it is"
+      (equal (ck/node (net-s w1) i) (ck/node (net-s down) i)))
+    (give w1 i (raft/NodeRestart me -1) t)))
+
+;; A write or a read for replica i, by r. Without a leader there the answer is no.
+(def- client ((w Net) (i i64) (r i64)) -> Net !actors
+  (let* (((me (pid raft/RaftReplyMsg)) (self)) (ref (net-ref w)) (v (str ref)) (k (cat "k" (str (fxmod r 3))))
+         (kind (fxmod (fxshr r 3) 8))
+         (w1 (net-with-ref w (fx+ ref 1))) (kv (raft/raftnodestate-kv (ck/node (net-s w) i)))
+         (ask (lambda ((a Ask)) -> Net (net-with-asks w1 (put (net-asks w1) ref a)))))
+    (cond
+      ((fx< kind 3) (give (ask (Wrote v)) i (raft/make-fastput me ref i k v) nil))
+      ((fx< kind 4) (give (ask (Wrote v)) i (raft/NodeClient me ref (raft/ClientWrite (vec 'put k v ""))) nil))
+      ((fx< kind 5) (give w1 i (raft/NodeClient me ref (raft/ClientWrite (vec 'del k "" ""))) nil))
+      ((fx< kind 6) (give (ask (Wrote v)) i (raft/NodeClient me ref (raft/ClientWrite (vec 'cas k (get-or kv k "") v)))
+                          nil))
+      (t (give (ask (Reads k (ck/sim-top (net-s w)))) i (raft/NodeClient me ref (raft/ClientRead k)) nil)))))
+
+;; ms without the element at i, behind the reversed ones in acc, and that element.
+(def- drop-at ((ms (list Item)) (i i64) (acc (list Item))) -> (list Item)
+  (cond
+    ((null ms) (reverse acc))
+    ((fx= i 0) (append (reverse acc) (cdr ms)))
+    (t (drop-at (cdr ms) (fx- i 1) (cons (car ms) acc)))))
+(def- item-at ((ms (list Item)) (i i64)) -> Item (if (fx= i 0) (car ms) (item-at (cdr ms) (fx- i 1))))
+
+;; One step of the schedule. A delivered message stays in flight one time in eight, and one in twenty is lost. Old
+;; messages are lost when more than 60 wait.
+(def- step ((w0 Net)) -> Net !actors
+  (let* ((r1 (ck/next-seed (net-seed w0))) (r2 (ck/next-seed r1)) (r3 (ck/next-seed r2)) (w (net-with-seed w0 r3))
+         (n (ck/sim-n (net-s w))) (op (ck/pick r1 100)) (i (ck/pick r2 n)) (nm (len (net-msgs w)))
+         ((me (pid raft/RaftReplyMsg)) (self)))
+    (cond
+      ((fx> nm 60) (net-with-msgs w (drop-at (net-msgs w) (fx- nm 1) nil)))
+      ((fx< op 2) (ticks w i 20))
+      ((fx< op 14) (ticks w i 1))
+      ((fx< op 15) (restart w i))
+      ((fx< op 16) (net-with-away w (if (fx< (ck/pick r3 3) 2) i -1)))
+      ((fx< op 18) (give w i (raft/NodeCompact me -1) nil))
+      ((fx< op 32) (client w (get-or (ck/sim-leaders (net-s w)) (raft/raftnodestate-term (ck/node (net-s w) i)) i)
+                           (fxshr r3 9)))
+      ((fx= nm 0) (ticks w i 3))
+      (t
+       (let* ((k (ck/pick r2 nm)) (m (item-at (net-msgs w) k)) (gone (net-with-msgs w (drop-at (net-msgs w) k nil))))
+         (cond
+           ((fx< op 35) gone)
+           ((fx= (ck/pick r3 8) 0) (give w (item-to m) (item-msg m) nil))
+           (t (give gone (item-to m) (item-msg m) nil))))))))
+
+;; k steps, and the replicas stopped.
+(def- steps ((w Net) (k i64)) -> Net !actors
+  (if (fx= k 0) w (steps (step w) (fx- k 1))))
+(def- stop-all ((w Net) (i i64)) -> bool !actors
+  (or (fx= i 0) (progn (send (get (net-pids w) (fx- i 1)) (raft/NodeStop)) (stop-all w (fx- i 1)))))
+
+;; Totals over all schedules: leaders, commits, cut logs, installed snapshots, confirmed writes and answered reads.
+(def- runs ((k i64) (n i64) (len0 i64) (acc (list i64))) -> (list i64) !actors
+  (if (fx= k 0) acc
+    (let* ((w (steps (make-net (ck/sim-new n (ck/fresh 0 n (make-map))) (start-all 0 n (upto n nil) (make-map)) nil
+                               (make-map)
+                       (fx+ (fx* k 7919) n) 1 0 0 -1) len0)) (s (net-s w)))
+      (stop-all w n)
+      (runs (fx- k 1) n len0
+        (sum acc (list (len (ck/sim-leaders s)) (ck/sim-top s) (ck/sim-cuts s) (ck/sim-installs s) (net-writes w)
+                       (net-reads w)))))))
+(def- sum ((a (list i64)) (b (list i64))) -> (list i64)
+  (if (null a) nil (cons (fx+ (car a) (car b)) (sum (cdr a) (cdr b)))))
+
+;; Every total of a reaches the one of b.
+(def- reach ((a (list i64)) (b (list i64))) -> bool (or (null b) (and (fx>= (car a) (car b)) (reach (cdr a) (cdr b)))))
+
+;; A reply to an earlier term of the same leader changes nothing. The follower may have dropped those entries since, and
+;; an index past the leader's own log would count as all of it. Schedules rarely elect one replica twice in this way.
+(def- test-old-replies () -> bool
+  (let* ((e (lambda ((term i64) (i i64)) -> raft/RaftLogEntry (raft/make-raftlogentry term i (vec 'noop "" "" ""))))
+         (st (raft/raft-make-node 0 3 'leader 0 (list (e 1 1) (e 3 2)) 0 0 0)))
+    (ck/check "an acknowledgement from an earlier term commits nothing"
+      (fx= (raft/raftnodestate-commit-index (raft/raft-handle-append-reply st 1 1 t 9 3)) 0))
+    (ck/check "a snapshot reply from an earlier term commits nothing"
+      (fx= (raft/raftnodestate-commit-index (raft/raft-handle-snapshot-reply st 1 1 t 9 3)) 0))
+    (ck/check "the same acknowledgement from this term commits"
+      (fx= (raft/raftnodestate-commit-index (raft/raft-handle-append-reply st 1 3 t 2 3)) 2))))
+
+;; Entries that a follower already has in its snapshot are passed over, but the one at its end must have the snapshot's
+;; own term: nothing after it is taken otherwise. No leader of a schedule sends such entries.
+(def- test-snapshot-end () -> bool
+  (let* ((e (lambda ((term i64) (i i64)) -> raft/RaftLogEntry (raft/make-raftlogentry term i (vec 'noop "" "" ""))))
+         (st (raft/raft-make-node 1 5 'follower nil nil 4 4 3))
+         (try (lambda ((term i64)) -> bool
+                (let ((r (raft/raft-append-entries st 5 2 1 (list (e 2 3) (e term 4) (e 5 5)) 4)))
+                  (if (cdr r) (fx= (raft/raftnodestate-last-index (car r)) 5)
+                    (progn (ck/check "no entry" (fx= (raft/raftnodestate-last-index (car r)) 4)) nil))))))
+    (ck/check "entries over the end of a snapshot" (and (try 3) (not (try 2)) (not (try 4)) (not (try 5))))))
+
+;; A committed entry is never cut off, not even for a leader that sends another one in its place. No shipped
+;; leader does so.
+(def- test-committed-stays () -> bool
+  (let* ((e (lambda ((term i64) (i i64)) -> raft/RaftLogEntry
+              (raft/make-raftlogentry term i (vec 'put "k" (str term) ""))))
+         (st (raft/raft-make-node 1 5 'follower nil (list (e 1 1) (e 1 2) (e 1 3)) 2 0 0))
+         (send-to (lambda ((prev i64) (es (list raft/RaftLogEntry))) -> i64
+                    (let* ((r (raft/raft-append-entries st 5 prev 1 es 0)) (x (get (raft/raftnodestate-log (car r)) 2)))
+                      (if (cdr r) (raft/raftlogentry-term x) (fx- 0 (raft/raftlogentry-term x)))))))
+    (ck/check "a committed entry stays"
+      (and (fx= (send-to 1 (list (e 4 2))) -1) (fx= (send-to 1 (list (e 4 2) (e 4 3))) -1)
+           (fx= (send-to 1 (list (e 1 2) (e 4 3))) 1)
+           (fx= (send-to 2 (list (e 4 3))) 1)))))
+
+;; A follower commits no more than it was sent, whatever the leader has committed. The shipped leader never asks for
+;; more with a single entry.
+(def- test-commit-bound () -> bool
+  (let* ((e (lambda ((i i64)) -> raft/RaftLogEntry (raft/make-raftlogentry 5 i (vec 'put "k" (str i) ""))))
+         (st (raft/raft-make-node 1 5 'follower nil (list (e 1)) 0 0 0))
+         (to (lambda ((es (list raft/RaftLogEntry)) (lc i64)) -> i64
+               (raft/raftnodestate-commit-index (car (raft/raft-append-entries st 5 1 5 es lc))))))
+    (ck/check "a follower commits what it holds"
+      (and (fx= (to (list (e 2)) 9) 2) (fx= (to (list (e 2)) 1) 1) (fx= (to (list (e 2) (e 3)) 9) 3)
+           (fx= (to nil 9) 1)))))
+
+;; A majority is more than half, for all counts up to 12 and for counts whose double does not fit a machine word. Nobody
+;; is a majority of nothing.
+(def- all-majorities ((n i64) (v i64)) -> bool
+  (cond
+    ((fx> n 12) t)
+    ((fx> v 13) (all-majorities (fx+ n 1) -1))
+    (t (ck/check (cat (str v) " of " (str n)) (eq (raft/raft-majority v n) (and (fx> n 0) (fx> (fx* 2 v) n))))
+       (all-majorities n (fx+ v 1)))))
+(def- test-majority () -> bool
+  (let ((m 1152921504606846975))
+    (all-majorities 0 -1)
+    (ck/check "large counts"
+      (and (raft/raft-majority m m) (not (raft/raft-majority (fx/ m 2) m)) (raft/raft-majority (fx+ (fx/ m 2) 1) m)
+           (not (raft/raft-majority 3 m)) (raft/raft-majority m 3)))))
+
+;; Entry point: k schedules of len0 steps on n replicas, which reach at least the totals least, and the single cases.
+(def main ((n i64) (k i64) (len0 i64) (least (list i64))) -> i64 (!io !actors)
+  (test-old-replies)
+  (test-snapshot-end)
+  (test-commit-bound)
+  (test-committed-stays)
+  (test-majority)
+  (let ((a (runs k n len0 (list 0 0 0 0 0 0))))
+    (print (cat (str n) " replicas: leaders, commits, cut logs, snapshots, writes, reads = " (str a)))
+    (ck/check "the schedules reach what the checks are about" (reach a least))
+    42))

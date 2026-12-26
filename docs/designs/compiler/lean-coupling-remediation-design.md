@@ -557,6 +557,32 @@ outcomes instead of pinning unrelated constants. For these records, ACR means `t
   membership sizes, repeated votes, outsiders and configuration changes. Compare decisions to a distinct-voter
   set and reject a tie-accepting implementation. Reopen only for extraction of full distinct-voter quorum
   semantics over the live membership and tally, not the arithmetic predicate.
+- Covered by `t95_acr_raft_sim.aln`, which runs the shipped replica actors on 2,100 seeded schedules of 2, 3, 4 and 5
+  replicas (70 faults, 63 caught). Ready to delete. [The list of its theorems](lean-model-theorems.md) names a test
+  for each or says why it goes. `AcrRaftProof.lean` proves the vote, commit, merge, quorum and membership rules for
+  all inputs. The schedules check that the actors hand them the right values.
+  - Election safety: a second vote in a term, votes counted from an older term or after the election, half as a
+    majority, a term change that keeps the old vote.
+  - Log matching: no check of the previous term, a conflicting entry kept, a stale leader accepted.
+  - Leader completeness: a vote without comparing logs, a matching suffix cut off by a late message.
+  - State machine safety: an entry of an older term committed by counting, a refusal or an old reply counted, a
+    follower that commits more than the leader said or more than it checked, a wrong compare-and-swap.
+  - The test takes the place of the network and the clocks only. Elections, requests, replies and restarts are the
+    shipped ones: before, a candidate that kept old votes, claimed a newer log or forgot its own vote went unnoticed.
+  - Clients: a confirmed write is committed, and a read sees every write confirmed before it was asked.
+  - Majorities: all counts of votes for up to 12 replicas, and counts whose double does not fit. Half of an even
+    cluster passed unnoticed by this test before.
+  - Durability (`committed_durable`): after every step a majority still holds each committed entry, in the log or in a
+    snapshot that includes it. The model keeps the entry in the log for ever. The code compacts, so the model's own
+    statement is not true of it and ends with the model.
+  - Snapshots: past the applied state, with a wrong term, an old one installed, a different suffix kept, entries across
+    the end of a snapshot with another term there.
+  - Not caught, because nothing changes: one of two checks of the entry's term, which imply each other, and dropped
+    entries left in the map behind the last index, where no step reads them. A truncation that keeps the entry which the
+    next step replaces, a voter for itself that stays a candidate, which it is anyway, a vote that a replica counts
+    although it is no candidate (it looks again before it leads), and a write confirmed for an entry of another term
+    (the leader has refused it when it stepped down).
+  - The model has no such case, but the steps handle it: a reply to an earlier term of the same leader.
 - References: `verify-acr`; `docs/acr.md:474`; `docs/verification-and-security.md:706`.
 
 #### 13. `acr/RaftWalMembershipSafety.lean`
@@ -567,6 +593,33 @@ outcomes instead of pinning unrelated constants. For these records, ACR means `t
 - Existing check: `tests/acr/net/distribution/t_w11e_raft_wal_membership.aln`.
 - Snapshot, torn tail and membership tests exist. Cut each byte of a joint-configuration record and restart
   with and without a snapshot; compare committed prefix and active voters to a serial replay log.
+- Covered by `t96_acr_raft_wal.aln` (61 faults, 58 caught), `t_w11e_raft_wal_membership.aln`, `t_w12c_raft_perf.aln`,
+  `t35_acr_raft_kv.aln`, `t77_acr_raft_callers.aln` and `AcrRaftProof.lean`. Keep for now: the proofs and tests are on
+  main, but its 168 theorems have not been gone through one by one.
+  - Log recovery: every cut, three bit flips in every byte, records left out, repeated or moved, and an append after
+    each. Faults: no checksum, no chain, no scan behind a bad record, a torn tail left on disk, a truncation ignored.
+  - Any order: 300 random logs with overlapping batches, gaps, truncations and snapshots give what a table of the last
+    entry for each index gives. Recovery has one path for a single next entry, one for a batch and one for the rest.
+  - Entries of every kind with texts of 0 to 2 bytes, written alone and three at a time: the store has a way of its own
+    for a single one. Dropping and copying a range of the log in memory, for every range of every small table.
+  - Votes: every replica's files hold the term and vote of an election after which nothing is written. A vote that was
+    never saved went unnoticed in some runs before.
+  - Failed writes: with a full disk or a blocked file the store refuses, and the client gets no confirmation. No test
+    noticed a store that reported success.
+  - Snapshots: stopped before, between and after the three files. Faults: wrong order, files written in place, lost
+    entries, voters or checksum chain.
+  - Conflicts: a repaired leader's files equal its log. Faults: no truncation, a wrong index, a tail not written.
+  - Membership: quorums of neighbouring configurations intersect (proved). One change at a time, no voter twice, no
+    stranger removed, the last voter stays, step-down of a removed leader, a removed server that is quiet only once
+    its removal is committed, and the lease (`t_w11e`, `t77`, `t35`: 16 faults, 15 caught). Voters follow appended
+    entries and go back with a truncated one (`t96`: 2, both caught).
+  - Packed replies are exact or not packed (proved). References are unique under contention (`t_w12c`), and a late reply
+    is never taken for the current one (`t35`, which now sends stale ones all the time a request waits, and `t77`).
+  - Not caught: a truncation that keeps one entry which the next record replaces, a truncation past the end of the log,
+    bytes behind the only entry of a record with a good checksum, which no writer makes, and a restarted replica that
+    waits 150 ms before it votes. None changes a guarantee.
+  - The model's documented gap is real: with both header words of a record in the middle overwritten, recovery takes
+    the rest of the file for a torn tail and cuts it off.
 - References: `verify-acr`; `docs/acr.md:474`; `docs/designs/compiler/lean-provenance-audit.md:151`;
   `docs/verification-and-security.md:706`.
 
