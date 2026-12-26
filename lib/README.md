@@ -67,7 +67,7 @@ Hardened, pure RFC 8259 JSON parser and serializer:
 - **Value Helpers**:
   - `json-null`, `json-true`, `json-false`
   - `json-null-p`, `json-true-p`, `json-false-p`, `json-bool-p`
-- **Parallel Batch (`pmap-vec`)**: `parse-batch-par` (`json-parse-batch-par`), `parse-batch-opts-par` (`json-parse-batch-opts-par`), and `stringify-batch-par` (`json-stringify-batch-par`) process vectors of JSON documents across `T = 1..16` workers in byte-bounded `with-arena` waves with exact sequential first-error index order, `T = 2/3` sentinel padding, and `+0 B` scalar `-Os` overhead (warm ~30 MiB scaling: `stringify-batch-par` 1.37x at T2 / 3.47x at T16; boxed `parse-batch-par` 1.07x at T2 / 1.20x at T16 due to decoded AST transfer).
+- **Parallel Batch (`jtools.json_par`, `pmap-vec`)**: `parse-batch-par` (`json-parse-batch-par`), `parse-batch-opts-par` (`json-parse-batch-opts-par`), and `stringify-batch-par` (`json-stringify-batch-par`) in `lib/jtools/json_par.aln` (statically separated from `lib/json.aln` for `--strict-unpriv` targets) process vectors of JSON documents across `T = 1..16` workers in byte-bounded `with-arena` waves with exact sequential first-error index order, `T = 2/3` sentinel padding, and `+0 B` scalar `-Os` overhead (warm ~30 MiB scaling: `stringify-batch-par` 1.37x at T2 / 3.47x at T16; boxed `parse-batch-par` 1.07x at T2 / 1.20x at T16 due to decoded AST transfer).
 
 ### `path` (`lib/path.aln`)
 Pure lexical path manipulation and workspace confinement:

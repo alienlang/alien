@@ -10,7 +10,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - **AArch64 API/ELF emitter and terminator fast paths:** Optimize AArch64 ELF branch-relaxation/layout and terminator emission (`xa_be_a64_{api_a,api_b,elf,term}.aln`), improving `-O1` compile speed, shrinking `traits_demo -Os` by 2,016 B, and adding `tests/multi_target/aarch64/a64_api_elf_opt_test.aln`.
 - Scaled pure-stdlib structured data parsers, formatters, and validators across `T = 1, 2, 3, 4, 8, 16` cores with
   explicit, statically separated `pmap-vec` `-par` APIs (`lib/data/csv_par.aln`, `lib/jtools/jsonl_par.aln`,
-  `lib/jtools/jsonl.aln`, `lib/json.aln`, `lib/json_scan.aln`, `lib/document_mods/jsonschema.aln`), strict 100%
+  `lib/jtools/jsonl.aln`, `lib/jtools/json_par.aln`, `lib/document_mods/jsonschema.aln`), strict 100%
   bit-exact parity (`T1 == T2 == T3 == T4 == T8 == T16 == scalar`), exact sequential first-error order,
   streaming byte-capped `<= +64 MiB` extra peak RSS (`T16 - T1`) across CSV, JSON batch (`parse-batch-par`,
   `stringify-batch-par`), `encode-lines-par`, and JSON Schema batch validation workloads (including adversarial
@@ -44,10 +44,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
     (up to `+147..+228 MiB` median, while T1 alone swings `262..402 MiB`) and `filter-encode-lines-par` (up to
     `+67..+89 MiB`), whereas true working-set overhead measured by smallest succeeding `ALIEN_MAX_HEAP` is at most
     `+38 MB` for `parse-lines-par` and `+3 MB` for `filter-encode-lines-par`.
-  - **Parallel JSON Batch (`json`) & JSON Schema Batch Validation (`jsonschema`)**: added `parse-batch-par`
+  - **Parallel JSON Batch (`jtools.json_par`) & JSON Schema Batch Validation (`jsonschema`)**: added `parse-batch-par`
     (`json-parse-batch-par`), `parse-batch-opts-par` (`json-parse-batch-opts-par`), and adaptive 2 MiB wave-bounded
     `stringify-batch-par` (`json-stringify-batch-par`, probing `<= 8` items in Wave 0 and capping active wave workers
-    to `min(k, wave-items)` with live-ancestor `32 * map-len` key budget restored on map close) in `lib/json.aln`
+    to `min(k, wave-items)` with live-ancestor `32 * map-len` key budget restored on map close) in `lib/jtools/json_par.aln`
     (keeps `T16 - T1` extra RSS `<= +36 MiB` across small and large array-of-objects batches; small records scale at
     `T >= 2..16` while large multi-hundred-KB items limit active workers per 2 MiB wave and can be slower at low `T`;
     boxed `parse-batch-par` 1.07x at T2 / 1.20x at T16), plus `js-validate-batch-par` (`jsonschema-validate-batch-par`),
