@@ -184,14 +184,16 @@
       (abort-probe opts (pipeline 1 2 nil nil) t)
       (churn opts (fx- pairs 1)))))
 
-;; Run independent shards on the ACR schedulers.
-(def- shard ((parent pid) (depth i64)) -> bool (!actors !try !dyn)
+;; Run independent shards on the ACR schedulers, reporting scheduler participation at entry and exit.
+(def- shard ((parent pid) (depth i64)) -> bool (!actors !fs !fs-ro !try !dyn)
+  (mc/participant parent)
   (let ((opts (h/make-h1opts 100 5000 30000 30000 8192 4096 8192 t t)))
     (cut-control opts 0)
     (cut-control opts 1)
     (slow-head opts)
     (churn opts (if (fx> depth 4) 1250 1))
     (pump (peers 80 depth opts (pvec-empty)) 0 0 depth opts (credit) nil nil 80)
+    (mc/participant parent)
     (send parent 'shard)))
 
 ;; Write one complete pipeline or deliberately split a request byte by byte.
@@ -255,6 +257,7 @@
              (let ((s (read-eof fd (if slow 41 16384) (fx* depth 4608) nil)))
                (check (valid s 0 id 0 depth nil) (cat "TCP pipeline " (str id))))))
         (net/acr-tcp-close fd)
+        (if sample (mc/participant me) t)
         (send me (if (and slow (fx>= id 0)) 'slow 'fast))))))
 
 ;; Observe actual dispatch at both ends of the blocked connection's request queue.
@@ -310,7 +313,6 @@
          (_ (check (fx> port 0) "HTTP start"))
          (slow (cohort 0 24 port depth t nil)))
     (await 24 'ready)
-    (mc/participation c 24 (map))
     (check (fx>= (socket-count) (fx+ base 24)) "socket counter missed clients")
     (release slow 'go)
     (await 24 'waiting)
@@ -539,6 +541,7 @@
     (let ((seen (mc/witness c 5)))
       (tcp c depth base)
       (await 4 'shard)
+      (mc/participation c 56 (map))
       (mc/mark c "slowloris-and-http2")
       (spawn slowloris-job (list (self)))
       (let ((hash (http2 streams (equal (mc/cell-fault c) "cut"))))
