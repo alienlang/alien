@@ -596,7 +596,7 @@
              (t (ext/enc-multi-run-u8! data lv o1 pl bb bc fin suffix))))))))
 
   ;; Strictly self-tail-recursive batch compressor reusing one epoch-indexed !i32-vec workspace (O(1) stack).
-  ;; mode: 0=pop next file, 1=enc-blocks.
+  ;; mode: 0=pop next file (i carries current epoch), 1=enc-blocks (i is input cursor).
   (def- batch-go ((datas (list str)) (lv i64) (rem i64) (w !i32-vec) (acc (list str))
                   (mode i64) (cur-s str) (i i64) (ns0 i64) (st0 i64) (bs i64)
                   (out !u8-vec) (opos i64) (bb i64) (bc i64) (bcfg BlkCfg)) -> (res/Result (list str) str)
@@ -611,10 +611,10 @@
                 (if (fx> exact-s rem)
                   (res/Err "deflate: output exceeds limit")
                   (let ((comp (strbuf-to-str (h/emit-stored! s 0 n (strbuf-new exact-s) 0 0 t))))
-                    (batch-go rest lv (fx- rem exact-s) w (cons comp acc) 0 "" 0 0 0 0 out 0 0 0 bcfg)))))
+                    (batch-go rest lv (fx- rem exact-s) w (cons comp acc) 0 "" i 0 0 0 out 0 0 0 bcfg)))))
              ((fx= n 0)
               (if (fx> 2 rem) (res/Err "deflate: output exceeds limit")
-                (batch-go rest lv (fx- rem 2) w (cons (cat (bytes-byte 3) (bytes-byte 0)) acc) 0 "" 0 0 0 0 out 0 0 0 bcfg)))
+                (batch-go rest lv (fx- rem 2) w (cons (cat (bytes-byte 3) (bytes-byte 0)) acc) 0 "" i 0 0 0 out 0 0 0 bcfg)))
              (t
               (let* ((greedy (fx< lv 4))
                      (hits (if (or greedy (fx< n 32768)) 1536 (ext/repeat-hits s n)))
@@ -623,10 +623,9 @@
                 (if (and (generic-chain? lv n hits)
                          (not (and (fx= lv 1) (fx>= n 65536) (fx< n 134217728)))
                          (not (and (fx= lv 6) (fx>= n 65536) (fx>= hits 1536))))
-                  (let* ((ep0 (i32-vec-ref w 4))
-                         (wrap (fx> (fx+ ep0 (fx+ n 1)) 134217727))
+                  (let* ((wrap (fx> (fx+ i (fx+ n 1)) 134217727))
                          ((w0 !i32-vec) (if wrap (i32-vec-make 119296 0) w))
-                         (ep (if wrap 0 ep0))
+                         (ep (if wrap 0 i))
                          (bc1 (make-blkcfg n ep cfg 20992 53760 (head-mask n) greedy (and (fx<= lv 6) (fx>= n 8192)) t)))
                     (batch-go rest lv rem w0 acc 1 s 0 0 0 0 (u8-vec-make cap 0) 0 0 0 bc1))
                   (let* (((o1 !u8-vec)
@@ -638,7 +637,7 @@
                             (t (ext/enc-multi-run-u8! s lv (u8-vec-make cap 0) 0 0 0 t ""))))
                          (clen (h/u8-written o1)))
                     (if (fx> clen rem) (res/Err "deflate: output exceeds limit")
-                      (batch-go rest lv (fx- rem clen) w (cons (h/tvec->str o1 clen) acc) 0 "" 0 0 0 0 out 0 0 0 bcfg))))))))))
+                      (batch-go rest lv (fx- rem clen) w (cons (h/tvec->str o1 clen) acc) 0 "" i 0 0 0 out 0 0 0 bcfg))))))))))
       (t
        (let* ((n (blkcfg-n bcfg))
               ((w1 !i32-vec) (scan-one-block cur-s w i ns0 st0 bs bcfg))
@@ -659,8 +658,8 @@
                    ((o1 !u8-vec) (h/emit-planned-u8! cur-s w2 out opos bb bc))
                    (clen (h/u8-written o1)))
               (if (fx> clen rem) (res/Err "deflate: output exceeds limit")
-                (batch-go datas lv (fx- rem clen) (i32-vec-set w2 4 (fx+ (blkcfg-epoch bcfg) (fx+ n 1)))
-                          (cons (h/tvec->str o1 clen) acc) 0 "" 0 0 0 0 (u8-vec-make 0 0) 0 0 0 bcfg))))
+                (batch-go datas lv (fx- rem clen) w2
+                          (cons (h/tvec->str o1 clen) acc) 0 "" (fx+ (blkcfg-epoch bcfg) (fx+ n 1)) 0 0 0 (u8-vec-make 0 0) 0 0 0 bcfg))))
            (t
             (let* ((be (if (fx> (fxshr p1 16) 0) (fx- i1 1) i1))
                    ((w2 !i32-vec) (h/huff-plan-u8! cur-s w1 ns1 bs be all-lits nil))
@@ -762,8 +761,8 @@
     (let* ((lv (norm-level level)) (ep (h/imax 0 (h/imin 134217727 init-epoch)))
            ((w !i32-vec) (if (or (null datas) (fx= lv 0))
                            (i32-vec-make 16 0)
-                           (i32-vec-set (i32-vec-make 119296 0) 4 ep))))
-      (batch-go datas lv (h/imax 0 budget) w nil 0 "" 0 0 0 0 (u8-vec-make 0 0) 0 0 0 (make-blkcfg 0 0 0 20992 53760 0 nil nil t))))
+                           (i32-vec-make 119296 0))))
+      (batch-go datas lv (h/imax 0 budget) w nil 0 "" ep 0 0 0 (u8-vec-make 0 0) 0 0 0 (make-blkcfg 0 0 0 20992 53760 0 nil nil t))))
 
   ;; Compresses a list of payloads reusing one epoch-indexed workspace within budget bytes.
   (def deflate-compress-batch ((datas (list str)) (level i64) (budget i64)) -> (res/Result (list str) str)
