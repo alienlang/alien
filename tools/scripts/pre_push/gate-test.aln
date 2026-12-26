@@ -12,7 +12,7 @@
        "mk() { mkdir -p \"$1\"; i=1; while [ $i -le $2 ]; do echo \"$1 $i\" > \"$1/f$i.txt\"; i=$((i+1)); done; }; "
        "ci() { g add -A; m=\"$1\"; shift; for x in \"$@\"; do m=\"$m\n\n$x\"; done; printf '%b\\n' \"$m\" | g commit -q -F -; }; "
        "new() { rm -f .git/shallow .git/info/grafts; cp .git/config.clean .git/config; for r in $(g replace -l); do g replace -d $r > /dev/null; done; g checkout -q -f -B work \"$1\"; g clean -fdq; }; "
-       "three='Reviewed-By: gemini-4-neon, claude-opus-5-6, gpt-6.3-astra (0C/0H/0M)'; one='Reviewed-By: claude-opus-5-6 (0C/0H/0M)'; "))
+       "three='Reviewed-By: gemini-4-neon, claude-opus-5-6, muse (0C/0H/0M)'; two='Reviewed-By: gemini-4-neon, muse (0C/0H/0M)'; one='Reviewed-By: claude-opus-5-6 (0C/0H/0M)'; "))
 
 ;; Environment of every child: no user configuration, nothing inherited from a calling hook or gate, and the given toolchain.
 (def- child-env ((run str) (fmt str)) -> (list any)
@@ -57,7 +57,9 @@
 (def- history ((root str)) -> str
   (cat "g init -q -b work .; g config user.name T; g config user.email 1+t@users.noreply.github.com; mkdir -p lib/devtools tools/scripts; cp '" root "'/lib/*.aln lib/; "
        "cp '" root "/lib/devtools/ci_coverage.aln' '" root "/lib/devtools/mod_path.aln' lib/devtools/; "
-       "mkdir -p bench/perf_guard tools/scripts/perf_guard; cp '" root "/bench/perf_guard/budgets.json' bench/perf_guard/; cp '" root "/tools/scripts/perf_guard/catalog.aln' tools/scripts/perf_guard/; "
+       "mkdir -p bench/perf_guard bench/verify tools/scripts/perf_guard tests/browser; cp '" root "/bench/perf_guard/budgets.json' bench/perf_guard/; cp '" root "/tools/scripts/perf_guard/catalog.aln' tools/scripts/perf_guard/; "
+       "echo '(def xa-cli-main () -> i64 0)' > tools/scripts/sync-doc-links.aln; echo '; stub' > bench/verify/stub.txt; "
+       "for s in tools/os_lean_extract.aln tools/os_unified_extract.aln tools/os_whole_audit.aln tests/browser/check_browser_extraction.aln; do echo '; stub' > \"$s\"; done; "
        "bad a/x.aln 1; bad a/y.aln 2; mk full 50; mk big 60; mk ext/ml 1; ci old; g tag old; cp -R '" root "/tools/scripts/pre_push' tools/scripts/; "
        "for f in check_pre_push perf_guard_tradeoff perf_guard_verdict; do cp '" root "/tools/scripts/'$f.aln tools/scripts/; done; ci m0; g tag m0; "
        "mkdir big/t; for i in $(seq 21 60); do g mv big/f$i.txt big/t/; done; ci m1; g tag m1; cp .git/config .git/config.clean"))
@@ -118,7 +120,7 @@
     (vec "a 51st file on a topic push fails" "ci a" (topic "m0") 1 "full has 51 files, limit 50")
     (vec "a 51st file on a push to main fails" "true" (to-main "m0") 1 "full has 51 files, limit 50")
     (vec "the next commit that does not add to it only warns" "echo y > note; g add -A" (staged "m0") 0 "Earlier commits added them")
-    (vec "replacing a file in a directory at 50 passes" "new m0; g rm -q full/f1.txt; echo x > full/x; ci a" (to-main "m0") 0 "0 violations")
+    (vec "replacing a file in a directory at 50 passes" "new m0; g rm -q full/f1.txt; echo x > full/x; ci a \"$two\"" (to-main "m0") 0 "0 violations")
     (vec "a listed directory over the limit only warns" "new m0; mk ext/ml 60; ci l; g tag -f wide; echo x > ext/ml/x; ci a" (topic "wide") 0 "[WARN] dir-density: ext/ml has 61 files")
     (vec "a new folder below a listed directory fails at 51" "new m0; mk ext/ml/k 51; ci a" (topic "m0") 1 "ext/ml/k has 51 files, limit 50")
     (vec "an earlier main without the check does not block" "new old; echo x > full/x; ci a" (topic "old") 0 "[PENDING] check-dir-density.aln")
@@ -151,7 +153,7 @@
       (vec "a later topic push keeps the split named earlier" (cat rv "ci r \"$tr\"; g tag -f pushed; echo x > note; ci n") (list "--base" "pushed" "--head" "HEAD" "--trusted-ref" "m1" "--skip-review-trailer") 0 "may go back to their size")
       (vec "undoing a split passes when staged" rv (staged "m1") 0 "add this trailer to the commit")
       (vec "a later commit on that branch passes" (cat rv "ci r \"$tr\"; echo x > note; g add -A") (staged "m1") 0 "Earlier commits added them")
-      (vec "naming the trailer in the text of another one needs no extra review" "new m0; echo '(def g () -> i64 1)' > a/g.aln; ci a \"$one\nTradeoff-Rationale: mentions dir-density-revert: in prose\"" (to-main "m0") 0 "0 violations"))))
+      (vec "naming the trailer in the text of another one needs no extra review" "new m0; echo '(def g () -> i64 1)' > a/g.aln; ci a \"$two\nTradeoff-Rationale: mentions dir-density-revert: in prose\"" (to-main "m0") 0 "0 violations"))))
 
 ;; Pushes of a split revert through the real hook, from a repository whose own settings bend what Git shows.
 (def- settings-cases () -> (list any)
@@ -175,10 +177,55 @@
 (def- pr-cases () -> (list any)
   (list
     (vec "--pr with --skip-review-trailer needs no review" "new m0; mkdir -p tests; echo '(def g () -> i64 1)' > tests/g.aln; ci a" (to-pr "m0" (skip)) 0 "0 violations")
-    (vec "--pr alone still needs one" "true" (to-pr "m0" nil) 1 "missing git Reviewed-By")
-    (vec "--pr with one review passes" "g reset -q --soft HEAD^; ci a \"$one\"" (to-pr "m0" nil) 0 "0 violations")
-    (vec "--pr with --require-3-llm rejects one review" "true" (to-pr "m0" (list "--require-3-llm")) 1 "Reviewed-By")
+    (vec "--pr alone still needs review" "true" (to-pr "m0" nil) 1 "missing git Reviewed-By")
+    (vec "--pr with one review on Tier 2 tests/ fails" "g reset -q --soft HEAD^; ci a \"$one\"" (to-pr "m0" nil) 1 "Tier 2")
+    (vec "--pr with two distinct families on Tier 2 tests/ passes" "g reset -q --soft HEAD^; ci a \"$two\"" (to-pr "m0" nil) 0 "0 violations")
+    (vec "--pr with --require-3-llm rejects two reviews" "true" (to-pr "m0" (list "--require-3-llm")) 1 "Tier 3")
     (vec "--pr with --require-3-llm accepts three" "g reset -q --soft HEAD^; ci a \"$three\"" (to-pr "m0" (list "--require-3-llm")) 0 "0 violations")
+    (vec "--pr on Tier 1 docs/diagram.svg rejects zero reviews" "new m0; mkdir -p docs; echo '<svg/>' > docs/diagram.svg; ci a" (to-pr "m0" nil) 1 "Tier 1")
+    (vec "--pr on Tier 1 docs/diagram.svg rejects muse-foo" "g reset -q --soft HEAD^; ci a 'Reviewed-By: muse-foo (0C/0H/0M)'" (to-pr "m0" nil) 1 "unlisted reviewer token")
+    (vec "--pr on Tier 1 docs/diagram.svg rejects uppercase MUSE" "g reset -q --soft HEAD^; ci a 'Reviewed-By: MUSE (0C/0H/0M)'" (to-pr "m0" nil) 1 "unlisted reviewer token")
+    (vec "--pr on Tier 1 docs/diagram.svg rejects missing space before (" "g reset -q --soft HEAD^; ci a 'Reviewed-By: muse(0C/0H/0M)'" (to-pr "m0" nil) 1 "requires ASCII space")
+    (vec "--pr on Tier 1 docs/diagram.svg rejects trailing comma" "g reset -q --soft HEAD^; ci a 'Reviewed-By: muse, (0C/0H/0M)'" (to-pr "m0" nil) 1 "empty reviewer token")
+    (vec "--pr on Tier 1 docs/diagram.svg rejects duplicate muse" "g reset -q --soft HEAD^; ci a 'Reviewed-By: muse, muse (0C/0H/0M)'" (to-pr "m0" nil) 1 "duplicate reviewer family")
+    (vec "--pr on Tier 1 docs/diagram.svg accepts bare muse" "g reset -q --soft HEAD^; ci a 'Reviewed-By: muse (0C/0H/0M)'" (to-pr "m0" nil) 0 "0 violations")
+    ;; Machine-enforced no-OpenAI crypto panel rule (pure crypto + mixed-path retention):
+    (vec "crypto path accepts Gemini+Claude+Muse" "new m0; mkdir -p lib/crypto; echo '(def g () -> i64 1)' > lib/crypto/aead.aln; ci c \"$three\"" (to-pr "m0" nil) 0 "0 violations")
+    (vec "crypto path rejects OpenAI panel" "g reset -q --soft HEAD^; ci c 'Reviewed-By: gemini-4-neon, claude-opus-5-6, gpt-6.2-sol (0C/0H/0M)'" (to-pr "m0" nil) 1 "forbids OpenAI")
+    (vec "crypto path rejects OpenAI even with 3 approved families" "g reset -q --soft HEAD^; ci c 'Reviewed-By: gemini-4-neon, claude-opus-5-6, muse, gpt-6.2-sol (0C/0H/0M)'" (to-pr "m0" nil) 1 "forbids OpenAI")
+    (vec "mixed docs + crypto path rejects OpenAI" "new m0; mkdir -p docs lib/crypto; echo ok > docs/x.md; echo '(def g () -> i64 1)' > lib/crypto/aead.aln; ci m 'Reviewed-By: gemini-4-neon, claude-opus-5-6, gpt-6.2-sol (0C/0H/0M)'" (to-pr "m0" nil) 1 "forbids OpenAI")
+    (vec "mixed docs + crypto path accepts Gemini+Claude+Muse" "g reset -q --soft HEAD^; ci m \"$three\"" (to-pr "m0" nil) 0 "0 violations")
+    (vec "src runtime hmac primitive rejects OpenAI" "new m0; mkdir -p src/air/rt; echo '(def g () -> i64 1)' > src/air/rt/xa_air_rt_w1_data_hmac.aln; ci c 'Reviewed-By: gemini-4-neon, claude-opus-5-6, gpt-6.2-sol (0C/0H/0M)'" (to-pr "m0" nil) 1 "forbids OpenAI")
+    (vec "bench/verify CamelCase TLS Lean proof rejects OpenAI" "new m0; mkdir -p bench/verify/os/net; echo 'theorem t : True := trivial' > bench/verify/os/net/OsNetTlsNativeSafety.lean; ci c 'Reviewed-By: gemini-4-neon, claude-opus-5-6, gpt-6.2-sol (0C/0H/0M)'" (to-pr "m0" nil) 1 "forbids OpenAI")
+    (vec "bench/verify manifest requires Tier 3" "new m0; mkdir -p bench/verify/browser; echo abc > bench/verify/browser/verify_sec_manifest.sha256; ci c \"$two\"" (to-pr "m0" nil) 1 "Tier 3")
+    (vec "bench/verify 100755 executable verifier requires Tier 3" "new m0; mkdir -p bench/verify; echo 'theorem t : True := trivial' > bench/verify/P.lean; chmod +x bench/verify/P.lean; ci c \"$two\"" (to-pr "m0" nil) 1 "Tier 3")
+    (vec "bench/history/perf_guard mode change stays Tier 3" "new m0; mkdir -p bench/history; echo '{}' > bench/history/perf_guard_results.json; chmod +x bench/history/perf_guard_results.json; ci c \"$two\"" (to-pr "m0" nil) 1 "Tier 3")
+    (vec "lib/web/webhook_core.aln requires Tier 3 + no-OpenAI" "new m0; mkdir -p lib/web; echo '(def g () -> i64 1)' > lib/web/webhook_core.aln; ci c 'Reviewed-By: gemini-4-neon, claude-opus-5-6, gpt-6.2-sol (0C/0H/0M)'" (to-pr "m0" nil) 1 "forbids OpenAI")
+    (vec "lib/os/svc_mods/secure_boot.aln requires Tier 3" "new m0; mkdir -p lib/os/svc_mods; echo '(def g () -> i64 1)' > lib/os/svc_mods/secure_boot.aln; ci c \"$two\"" (to-pr "m0" nil) 1 "Tier 3")
+    ;; Raw trailer control-whitespace rejection BEFORE git interpret-trailers:
+    (vec "folded LF Reviewed-By continuation rejected" "new m0; mkdir -p docs; echo ok > docs/f.md; ci f \"$(printf 'Reviewed-By: muse\\n  (0C/0H/0M)')\"" (to-pr "m0" nil) 1 "control whitespace")
+    (vec "folded LF Reviewed-By before trailing # note rejected" "g reset -q --soft HEAD^; g commit -q --cleanup=verbatim -m \"$(printf 'f\\n\\nReviewed-By: muse\\n  (0C/0H/0M)\\n# note\\n')\"" (to-pr "m0" nil) 1 "control whitespace")
+    (vec "colon-tab Reviewed-By before trailing spaces rejected" "g reset -q --soft HEAD^; g commit -q --cleanup=verbatim -m \"$(printf 'f\\n\\nReviewed-By:\\tmuse (0C/0H/0M)\\n   \\n')\"" (to-pr "m0" nil) 1 "control whitespace")
+    (vec "tab-before-colon Reviewed-By rejected" "g reset -q --soft HEAD^; g commit -q --cleanup=verbatim -m \"$(printf 'f\\n\\nReviewed-By\\t: muse (0C/0H/0M)\\n')\"" (to-pr "m0" nil) 1 "control whitespace")
+    (vec "colon-tab Reviewed-By rejected" "g reset -q --soft HEAD^; ci f \"$(printf 'Reviewed-By:\\tmuse (0C/0H/0M)')\"" (to-pr "m0" nil) 1 "control whitespace")
+    (vec "trailing CR Reviewed-By rejected" "g reset -q --soft HEAD^; g commit -q --cleanup=verbatim -m \"$(printf 'f\\n\\nReviewed-By: muse (0C/0H/0M)\\r\\n')\"" (to-pr "m0" nil) 1 "control whitespace")
+    (vec "vertical-tab Reviewed-By rejected" "g reset -q --soft HEAD^; ci f \"$(printf 'Reviewed-By: muse\\013 (0C/0H/0M)')\"" (to-pr "m0" nil) 1 "control whitespace")
+    (vec "form-feed Reviewed-By rejected" "g reset -q --soft HEAD^; ci f \"$(printf 'Reviewed-By: muse\\014 (0C/0H/0M)')\"" (to-pr "m0" nil) 1 "control whitespace")
+    ;; Mechanical-move spoof protection (cross-tier, cross-area/ext, two-commit swap, 3-commit & merged side-branch edit-then-move vs legitimate Tier 2 rename):
+    (vec "Tier 0 bench results -> Tier 2 lib move stays Tier 2"
+         "new m0; mkdir -p bench/scicomp lib/text; echo '(def f () -> i64 1)' > bench/scicomp/tmp_results.json; ci s; g tag -f mv0; g mv bench/scicomp/tmp_results.json lib/text/sneaky.aln; ci a \"$one\"" (to-pr "mv0" nil) 1 "Tier 2")
+    (vec "Tier 1 docs SVG -> Tier 2 lib move stays Tier 2"
+         "new m0; mkdir -p docs/assets lib/text; echo '(def f () -> i64 1)' > docs/assets/sneaky.svg; ci s; g tag -f mv1; g mv docs/assets/sneaky.svg lib/text/sneaky.aln; ci a \"$one\"" (to-pr "mv1" nil) 1 "Tier 2")
+    (vec "cross-area/ext tests .aln -> docs .txt move stays Tier 2"
+         "new m0; mkdir -p tests/air docs/zz; echo '(def f () -> i64 1)' > tests/air/air_m6_features_test.aln; ci s; g tag -f mv2; g mv tests/air/air_m6_features_test.aln docs/zz/old.txt; ci a \"$one\"" (to-pr "mv2" nil) 1 "Tier 2")
+    (vec "two-commit swap of existing Tier 2 files stays Tier 2"
+         "new m0; mkdir -p lib/text; echo '(def fa () -> i64 1)' > lib/text/a.aln; echo '(def fb () -> i64 2)' > lib/text/b.aln; ci s; g tag -f mv3; g mv lib/text/a.aln lib/text/tmp1.aln; g mv lib/text/b.aln lib/text/tmp2.aln; ci m1 \"$one\"; g mv lib/text/tmp1.aln lib/text/b.aln; g mv lib/text/tmp2.aln lib/text/a.aln; ci m2 \"$one\"" (to-pr "mv3" nil) 1 "Tier 2")
+    (vec "3-commit intermediate-edit-then-delete move stays Tier 2"
+         "new mv3; mkdir -p docs; echo '(def fa () -> i64 9)' > lib/text/a.aln; ci e1 \"$two\"; g mv lib/text/a.aln lib/text/c.aln; ci m2 \"$one\"; echo ok > docs/note.md; ci d3 \"$one\"" (to-pr "mv3" nil) 1 "Tier 2")
+    (vec "merged side-branch intermediate-edit then move stays Tier 2"
+         "new mv3; g checkout -q -b side-mv; echo '(def fa () -> i64 7)' > lib/text/a.aln; ci s1 \"$two\"; g mv lib/text/a.aln lib/text/c.aln; ci s2 \"$one\"; new mv3; mkdir -p docs; echo ok > docs/m.md; ci m1 \"$one\"; g merge -q --no-ff -m \"$(printf 'mg\\n\\n%s' \"$two\")\" side-mv; g branch -q -D side-mv" (to-pr "mv3" nil) 1 "Tier 2")
+    (vec "legitimate Tier 2 same-area .aln rename downgrades to Tier 1"
+         "new mv3; mkdir -p lib/text_mods; g mv lib/text/a.aln lib/text_mods/a.aln; ci m1 \"$one\"" (to-pr "mv3" nil) 0 "0 violations")
     (vec "--pr with --require-ff is a usage error" "true" (to-pr "m0" (list "--require-ff")) 2 "conflicting flags: --pr")
     (vec "a pull request may not undo a split" "tr=\"Dir-Density-Revert: $(g rev-parse m1)\"; new m1; g revert --no-commit m1; ci r \"$tr\n$three\"" (to-pr "m1" (skip)) 1 "big has 60 files, limit 50")
     (vec "a pull request that merges to 51 fails" "new m0; g rm -q full/f1.txt; ci d; g tag -f m49; echo b > full/b; ci e; g tag -f mb; new m49; echo x > full/x; ci a" (to-pr "mb" (skip)) 1 "full has 51 files, limit 50")

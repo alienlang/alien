@@ -8,7 +8,7 @@
     extra-non-aln-code-p text-binary-forbidden-p
     build-ip-patterns has-home-leak-p has-secret-leak-p has-uuid-p has-forbidden-sha-p ip-hit-reason
     check-path-hygiene check-ref-hygiene build-email-guard-cfg email-hit-reason parse-git-ident-email parse-git-ident-name
-    bot-authored-p has-bot-coauthor-p check-commit-identity check-review-trailers
+    bot-authored-p has-bot-coauthor-p check-commit-identity raw-review-ctl-err check-review-trailers
     has-unicode-dash-p has-non-ascii-p md-table-line-p ascii-checked-path-p
     binary-blob-p symlink-forbidden-p aln-or-als-p file-loc-cap
     scan-unified-diff check-dir-fanout parse-name-status-z parse-raw-diff-z parse-numstat-z
@@ -654,76 +654,155 @@
            (e3 (check-ident-name ctx "Author" an ae pats fshas e2))
            (e4 (check-ident-name ctx "Committer" cn ce pats fshas e3))
            (need-bot (and check-bot (or (bot-authored-p an ae) (bot-authored-p cn ce)))))
-      (if (and need-bot (not (has-bot-coauthor-p msg)))
-        (cons (cat ctx ": bot-authored commit requires Co-authored-by: " (canonical-bot-coauthor)) e4)
-        e4)))
+      (let ((e5 (if (and need-bot (not (has-bot-coauthor-p msg)))
+                  (cons (cat ctx ": bot-authored commit requires Co-authored-by: " (canonical-bot-coauthor)) e4)
+                  e4))
+            (rce (if (fx> (len msg) 0) (raw-review-ctl-err msg) "")))
+        (if (fx> (len rce) 0) (cons (cat ctx ": " rce) e5) e5))))
 
-  ;; True when string s0 consists of >=1 ASCII decimal digits.
-  (def- digits-nonempty-p ((s0 str) (i i64) (n i64)) -> bool
+  ;; Parses non-negative decimal integer in signed 61-bit fixnum range (`0..1152921504606846975`).
+  (def- uint61-ok-loop ((s0 str) (i i64) (n i64) (acc i64)) -> bool
     (cond
-      ((fx>= i n) (fx> n 0))
-      ((and (fx>= (at s0 i) 48) (fx<= (at s0 i) 57)) (digits-nonempty-p s0 (fx+ i 1) n))
-      (t nil)))
+      ((fx= n 0) nil)
+      ((fx>= i n) t)
+      (t (let ((c (at s0 i)))
+           (if (or (fx< c 48) (fx> c 57))
+             nil
+             (let ((d (fx- c 48)))
+               (if (or (fx> acc 115292150460684697) (and (fx= acc 115292150460684697) (fx> d 5)))
+                 nil
+                 (uint61-ok-loop s0 (fx+ i 1) n (fx+ (fx* acc 10) d)))))))))
 
-  ;; True when inside of `(...)` is strictly `0c/0h/0m` or `0c/0h/0m/<digits>l`.
+  ;; True when string s0[i..n) contains any ASCII control byte (`< 32` or `127`: `\t`, `\n`, `\v`, `\f`, `\r`, etc.).
+  (def- has-ctl-ws-p ((s0 str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((let ((b (at s0 i))) (or (fx< b 32) (fx= b 127))) t)
+      (t (has-ctl-ws-p s0 (fx+ i 1) n))))
+
+  ;; Splits s0 strictly on byte sep (preserving `\r` and empty segments).
+  (def- split-byte-rgc ((s0 str) (sep i64) (i i64) (n i64) (acc (list str))) -> (list str)
+    (let ((z (bytes-find-byte-in s0 i n sep)))
+      (if (fx< z 0) (reverse (cons (sub s0 i n) acc))
+        (split-byte-rgc s0 sep (fx+ z 1) n (cons (sub s0 i z) acc)))))
+
+  ;; Trims leading/trailing ASCII space (32) and tab (9) from `s0`.
+  (def- trim-sp-tab-l-rgc ((s0 str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (let ((b (at s0 i))) (or (fx= b 32) (fx= b 9)))) (trim-sp-tab-l-rgc s0 (fx+ i 1) n) i))
+  (def- trim-sp-tab-r-rgc ((s0 str) (i i64) (j i64)) -> i64
+    (if (and (fx> j i) (let ((b (at s0 (fx- j 1)))) (or (fx= b 32) (fx= b 9)))) (trim-sp-tab-r-rgc s0 i (fx- j 1)) j))
+  (def- trim-sp-tab-rgc ((s0 str)) -> str
+    (let* ((n (len s0)) (i (trim-sp-tab-l-rgc s0 0 n)) (j (trim-sp-tab-r-rgc s0 i n))) (sub s0 i j)))
+
+  ;; Scans ALL raw lines of `%B` commit message for `Reviewed-By:` lines with whitespace before `:`,
+  ;; missing single ASCII space `' '` after `:`, any ASCII control byte (`< 32` or `127`), or folded continuations.
+  (def- scan-raw-rev-lines ((ls (list str))) -> str
+    (if (null ls) ""
+      (let* ((ln (car ls)) (rest (cdr ls)) (co (bytes-find-byte-in ln 0 (len ln) 58)))
+        (if (and (fx>= co 0) (equal (ascii-lower (trim-sp-tab-rgc (sub ln 0 co))) "reviewed-by"))
+          (cond
+            ((not (equal (ascii-lower (sub ln 0 co)) "reviewed-by"))
+             "malformed Reviewed-By: whitespace before ':' forbidden in raw trailer")
+            ((has-ctl-ws-p ln 0 (len ln))
+             "malformed Reviewed-By: control whitespace forbidden in raw trailer")
+            ((or (fx<= (len ln) (fx+ co 2)) (not (fx= (at ln (fx+ co 1)) 32)) (fx= (at ln (fx+ co 2)) 32))
+             "malformed Reviewed-By: requires single ASCII space after ':' in raw trailer")
+            ((and (pairp rest) (fx> (len (car rest)) 0)
+                  (let ((b0 (at (car rest) 0))) (or (fx<= b0 32) (fx= b0 127))))
+             "malformed Reviewed-By: folded multi-line continuation forbidden")
+            (t (scan-raw-rev-lines rest)))
+          (scan-raw-rev-lines rest)))))
+
+  ;; Validates ALL raw lines of `%B` commit message `msg` BEFORE Git `%(trailers:...)` or `s/trim`.
+  (def raw-review-ctl-err ((msg str)) -> str
+    (scan-raw-rev-lines (split-byte-rgc msg 10 0 (len msg) nil)))
+
+  ;; True when inside of `(...)` (untrimmed) is strictly `0c/0h/0m` or `0c/0h/0m/<N>l` with 61-bit `N`.
   (def- valid-pass-outcome-p ((inside str)) -> bool
-    (let ((lo (ascii-lower (s/trim inside))))
+    (let ((lo (ascii-lower inside)))
       (cond
         ((equal lo "0c/0h/0m") t)
         ((and (s/starts-with lo "0c/0h/0m/") (s/ends-with lo "l"))
-         (digits-nonempty-p (sub lo 9 (fx- (len lo) 1)) 0 (fx- (len lo) 10)))
+         (let ((d (sub lo 9 (fx- (len lo) 1)))) (uint61-ok-loop d 0 (len d) 0)))
         (t nil))))
 
-  ;; True when tok is an allowlisted frontier reviewer model ID (excludes deprecated Astra IDs).
-  (def- allowed-reviewer-p ((tok str)) -> bool
-    (equal-any-p (ascii-lower (s/trim tok))
-      (list "gemini-4-neon" "gemini-4-carbon" "gemini-4-argon" "gemini-3.8-flash"
-            "claude-opus-5-6" "claude-opus-5-5" "claude-sonnet-5-6" "claude-opus-5"
-            "claude-opus-4-8" "claude-opus-4-7" "claude-sonnet-5-5" "claude-sonnet-5" "opus"
-            "gpt-6.2-sol" "gpt-6.1-sol" "gpt-6-luna" "gpt-5.6-sol")))
+  ;; Maps one allowlisted reviewer token to its family bit {Gemini:1, Claude:2, OpenAI:4, Muse:8}
+  ;; (literal lowercase `muse` only; excludes deprecated Astra IDs).
+  (def- reviewer-family-bit ((tok str)) -> i64
+    (if (equal tok "muse")
+      8
+      (let ((lo (ascii-lower tok)))
+        (cond
+          ((equal-any-p lo (list "gemini-4-neon" "neon" "gemini-4-carbon" "gemini-4-argon" "gemini-3.8-flash")) 1)
+          ((equal-any-p lo (list "claude-opus-5-6" "claude-opus-5-5" "claude-sonnet-5-6" "claude-opus-5"
+                                 "claude-opus-4-8" "claude-opus-4-7" "claude-sonnet-5-5" "claude-sonnet-5" "opus")) 2)
+          ((equal-any-p lo (list "gpt-6.2-sol" "sol" "gpt-6.1-sol" "gpt-6-luna" "gpt-5.6-sol")) 4)
+          (t 0)))))
 
-  ;; True when comma-separated model tokens are all unique non-empty allowlisted reviewer IDs.
-  (def- all-reviewers-ok-p ((xs (list str)) (seen (map str bool)) (cnt i64)) -> bool
-    (if (null xs) (fx> cnt 0)
-      (let ((t0 (ascii-lower (s/trim (car xs)))))
-        (if (and (fx> (len t0) 0) (allowed-reviewer-p t0) (not (has seen t0)))
-          (all-reviewers-ok-p (cdr xs) (put seen t0 t) (fx+ cnt 1))
-          nil))))
+  ;; Splits s0 on comma preserving empty leading, middle, and trailing fields.
+  (def- split-comma-exact ((s0 str) (i i64) (n i64) (acc (list str))) -> (list str)
+    (let ((z (bytes-find-byte-in s0 i n 44)))
+      (if (fx< z 0)
+        (reverse (cons (sub s0 i n) acc))
+        (split-comma-exact s0 (fx+ z 1) n (cons (sub s0 i z) acc)))))
 
-  ;; True when one Reviewed-By trailer value matches `<unique-model>[, ...] (0C/0H/0M[/NL])`.
-  (def- valid-one-review-p ((val str)) -> bool
-    (let* ((t0 (s/trim val)) (lp (bytes-find-byte-in t0 0 (len t0) 40))
-           (rp (if (fx>= lp 0) (bytes-find-byte-in t0 (fx+ lp 1) (len t0) 41) -1)))
-      (if (or (fx<= lp 0) (fx< rp 0) (not (fx= (fx+ rp 1) (len t0))))
-        nil
-        (and (valid-pass-outcome-p (sub t0 (fx+ lp 1) rp))
-             (all-reviewers-ok-p (s/split-char (s/trim (sub t0 0 lp)) 44) (make-map) 0)))))
+  ;; Parses comma-separated model tokens into #(ok family-mask), rejecting empty tokens,
+  ;; unlisted IDs, uppercase MUSE, and same-family duplicates.
+  (def- parse-reviewers-mask ((xs (list str)) (fmask i64) (cnt i64)) -> (vec any)
+    (if (null xs)
+      (vec (fx> cnt 0) fmask)
+      (let* ((t0 (s/trim (car xs))) (b (if (fx> (len t0) 0) (reviewer-family-bit t0) 0)))
+        (if (and (fx> b 0) (fx= (fxand fmask b) 0))
+          (parse-reviewers-mask (cdr xs) (fxor fmask b) (fx+ cnt 1))
+          (vec nil 0)))))
 
-  ;; Strips leading `Reviewed-By:` key from one trailer record, returning #(present val).
+  ;; Parses one Reviewed-By trailer value `<model>[, ...] (0C/0H/0M[/NL])` into #(ok family-mask),
+  ;; rejecting ANY ASCII control byte BEFORE trimming, requiring ASCII space before `(`, and preserving empty fields.
+  (def- parse-one-review ((val str)) -> (vec any)
+    (if (has-ctl-ws-p val 0 (len val))
+      (vec nil 0)
+      (let* ((t0 (s/trim val)) (lp (bytes-find-byte-in t0 0 (len t0) 40))
+             (rp (if (fx>= lp 0) (bytes-find-byte-in t0 (fx+ lp 1) (len t0) 41) -1)))
+        (if (or (fx< lp 2) (fx< rp 0) (not (fx= (fx+ rp 1) (len t0))) (not (fx= (at t0 (fx- lp 1)) 32)))
+          (vec nil 0)
+          (let ((lhs-raw (sub t0 0 (fx- lp 1))) (rhs (sub t0 (fx+ lp 1) rp)))
+            (if (not (valid-pass-outcome-p rhs))
+              (vec nil 0)
+              (let ((lhs (s/trim lhs-raw)))
+                (parse-reviewers-mask (split-comma-exact lhs 0 (len lhs) nil) 0 0))))))))
+
+  ;; Strips leading `Reviewed-By:` key from one trailer record without stripping control bytes.
   (def- strip-reviewed-by-key ((rec str)) -> (vec any)
-    (let* ((t0 (s/trim rec)) (co (bytes-find-byte-in t0 0 (len t0) 58)))
-      (cond
-        ((fx= (len t0) 0) (vec nil ""))
-        ((and (fx>= co 0) (equal (ascii-lower (s/trim (sub t0 0 co))) "reviewed-by"))
-         (vec t (s/trim (sub t0 (fx+ co 1) (len t0)))))
-        (t (vec t t0)))))
+    (cond
+      ((fx= (len rec) 0) (vec nil ""))
+      ((has-ctl-ws-p rec 0 (len rec)) (vec t rec))
+      (t (let* ((t0 (s/trim rec)) (co (bytes-find-byte-in t0 0 (len t0) 58)))
+           (cond
+             ((fx= (len t0) 0) (vec nil ""))
+             ((and (fx>= co 0) (equal (ascii-lower (s/trim (sub t0 0 co))) "reviewed-by"))
+              (vec t (s/trim (sub t0 (fx+ co 1) (len t0)))))
+             (t (vec t t0)))))))
 
-  ;; Evaluates NUL-separated Reviewed-By trailer records; returns #(ok seen).
-  (def- eval-review-loop ((recs (list str)) (seen i64)) -> (vec any)
+  ;; Evaluates NUL-separated Reviewed-By trailer records; returns #(ok seen) rejecting same-family duplicates across trailers.
+  (def- eval-review-loop ((recs (list str)) (seen i64) (fmask i64)) -> (vec any)
     (if (null recs)
       (vec t seen)
       (let* ((kv (strip-reviewed-by-key (car recs)))
              (has-r (at kv 0))
              (val (at kv 1)))
-        (cond
-          ((not has-r) (eval-review-loop (cdr recs) seen))
-          ((valid-one-review-p val)
-           (eval-review-loop (cdr recs) (fx+ seen 1)))
-          (t (vec nil seen))))))
+        (if (not has-r)
+          (eval-review-loop (cdr recs) seen fmask)
+          (let ((pr (parse-one-review val)))
+            (if (and (at pr 0) (fx= (fxand fmask (at pr 1)) 0))
+              (eval-review-loop (cdr recs) (fx+ seen 1) (fxor fmask (at pr 1)))
+              (vec nil seen)))))))
 
   ;; Validates NUL-separated git Reviewed-By: records for commit sha; returns sanitized error string or "".
+  ;; Strips a single trailing LF terminator added by `git show --format=%(trailers:...)` before NUL splitting.
   (def check-review-trailers ((sha str) (trailer-raw str)) -> str
-    (let* ((res (eval-review-loop (split-nul trailer-raw) 0))
+    (let* ((n (len trailer-raw))
+           (trimmed (if (and (fx> n 0) (fx= (at trailer-raw (fx- n 1)) 10)) (sub trailer-raw 0 (fx- n 1)) trailer-raw))
+           (res (eval-review-loop (split-nul trimmed) 0 0))
            (ok (at res 0)) (seen (at res 1)))
       (cond
         ((not ok) (cat "commit " sha ": malformed or failing Reviewed-By: trailer (expected '<model>[, ...] (0C/0H/0M[/NL])')"))
@@ -1026,12 +1105,36 @@
                                        (cat "Co-authored-by: " (canonical-bot-coauthor)) t pats nil em-alw nil)))
                  "canonical identity, display name, control-byte, [bot] email, and bot co-author" f0))
            (f2 (st-assert (and (equal (check-review-trailers "a" "Reviewed-By: gemini-4-neon (0C/0H/0M)") "")
+                               (equal (check-review-trailers "a" "Reviewed-By: muse (0C/0H/0M)") "")
+                               (equal (check-review-trailers "a" "Reviewed-By: muse (0C/0H/0M/1152921504606846975L)") "")
+                               (equal (check-review-trailers "a" "Reviewed-By: gemini-4-neon, claude-opus-5-6, muse (0C/0H/0M/2L)") "")
                                (equal (check-review-trailers "a" "Reviewed-By: gemini-4-neon, claude-opus-5-6, gpt-6.2-sol (0C/0H/0M/2L)") "")
                                (fx> (len (check-review-trailers "a" "")) 0)
+                               (fx> (len (check-review-trailers "a" "Reviewed-By: muse (0C/0H/0M/1152921504606846976L)")) 0)
+                               (fx> (len (check-review-trailers "a" (cat "Reviewed-By:" (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) 9)) "muse (0C/0H/0M)"))) 0)
+                               (fx> (len (check-review-trailers "a" (cat "Reviewed-By: muse" (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) 11)) " (0C/0H/0M)"))) 0)
+                               (fx> (len (check-review-trailers "a" (cat "Reviewed-By: muse" (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) 12)) " (0C/0H/0M)"))) 0)
+                               (fx> (len (check-review-trailers "a" (cat "Reviewed-By: muse (0C/0H/0M)" (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) 13))))) 0)
+                               (fx> (len (raw-review-ctl-err "s\n\nReviewed-By: muse\n  (0C/0H/0M)\n")) 0)
+                               (fx> (len (raw-review-ctl-err (cat "s\n\nReviewed-By: muse\n" (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) 13)) "(0C/0H/0M)\n"))) 0)
+                               (fx> (len (raw-review-ctl-err "s\n\nReviewed-By: muse\n  (0C/0H/0M)\n# note\n")) 0)
+                               (fx> (len (raw-review-ctl-err (cat "s\n\nReviewed-By" (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) 9)) ": muse (0C/0H/0M)\n"))) 0)
+                               (fx> (len (raw-review-ctl-err (cat "s\n\nReviewed-By:" (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) 9)) "muse (0C/0H/0M)\n   \n"))) 0)
+                               (fx> (len (raw-review-ctl-err "s\n\nReviewed-By:muse (0C/0H/0M)\n")) 0)
+                               (equal (raw-review-ctl-err "s\n\nReviewed-By: muse (0C/0H/0M)\n# note\n") "")
+                               (pairp (check-commit-identity "c" "Yariv Sadan" (canonical-author-email)
+                                        "Yariv Sadan" (canonical-author-email) "s\n\nReviewed-By: muse\n  (0C/0H/0M)\n# note\n" nil pats nil em-def nil))
+                               (fx> (len (check-review-trailers "a" "Reviewed-By: MUSE (0C/0H/0M)")) 0)
+                               (fx> (len (check-review-trailers "a" "Reviewed-By: muse-foo (0C/0H/0M)")) 0)
+                               (fx> (len (check-review-trailers "a" "Reviewed-By: muse(0C/0H/0M)")) 0)
+                               (fx> (len (check-review-trailers "a" "Reviewed-By: muse, (0C/0H/0M)")) 0)
+                               (fx> (len (check-review-trailers "a" "Reviewed-By: muse ( 0C/0H/0M )")) 0)
                                (fx> (len (check-review-trailers "a" "Reviewed-By: gemini-4-neon, gemini-4-neon (0C/0H/0M)")) 0)
+                               (fx> (len (check-review-trailers "a" "Reviewed-By: gemini-4-neon, gemini-4-carbon (0C/0H/0M)")) 0)
+                               (fx> (len (check-review-trailers "a" "Reviewed-By: muse, muse (0C/0H/0M)")) 0)
                                (fx> (len (check-review-trailers "a" "Reviewed-By: gpt-6.3-astra (0C/0H/0M)")) 0)
                                (not (s/contains (check-review-trailers "a" "Reviewed-By: secret-bad-tok (0C/1H/0M)") "secret-bad-tok")))
-                 "Reviewed-By deduplication, deprecated model removal, and sanitized diagnostics" f1))
+                 "Reviewed-By literal muse, 61-bit L bound, raw control bytes, same-family deduplication, strict syntax, & sanitized diagnostics" f1))
            (f3 (st-assert (and (has-unicode-dash-p (cat "x " em-dash " y"))
                                (has-unicode-dash-p (cat "x " en-dash " y"))
                                (ascii-checked-path-p "notes.txt") (ascii-checked-path-p "meta.json")

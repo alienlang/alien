@@ -291,7 +291,7 @@
   (let* ((p1 "111111111111aaaaaaaaaaaaaaaaaaaaaaaaaaaa")
          (t1 "222222222222bbbbbbbbbbbbbbbbbbbbbbbbbbbb")
          (all-revs (list "gemini-4-neon" "neon" "claude-opus-5-6" "opus" "claude-opus-5-5"
-                         "gpt-6.3-astra" "gpt-6.3-astra-aws"
+                         "gpt-6.3-astra" "gpt-6.3-astra-aws" "muse"
                          "gpt-6.2-sol" "sol" "gemini-4-carbon" "gemini-4-argon"
                          "gemini-3.8-flash" "claude-opus-5" "claude-opus-4-8"
                          "claude-opus-4-7" "claude-sonnet-5-5" "claude-sonnet-5"
@@ -307,6 +307,8 @@
                            (list "gemini-4-neon" "claude-opus-5-6" "gpt-5.6-sol")))
          (ok-triples (list (list "gemini-4-neon" "claude-opus-5-6" "gpt-6.3-astra")
                            (list "gemini-4-neon" "claude-opus-5-6" "gpt-6.3-astra-aws")
+                           (list "gemini-4-neon" "claude-opus-5-6" "muse")
+                           (list "claude-opus-5-6" "gpt-6.2-sol" "muse")
                            (list "neon" "opus" "sol")
                            (list "GEMINI-4-NEON" "CLAUDE-OPUS-5-5" "GPT-6.2-SOL")
                            (list "gemini-4-neon" "claude-opus-5-5" "gpt-6.3-astra")
@@ -337,9 +339,15 @@
                     (list "compile.mini_o2_x64.insns claude-opus-5-5")
                     (list "gemini-4-neon (0C/0H/0M)") (make-map)))
          (r-cl-4p (pgt/validate-perf-exempts-cli pol nil nil
-                    (list (cat "gemini-4-neon, claude-opus-5-5, gpt-6.2-sol,"
-                               " gpt-6.3-astra (0C/0H/0M)"))
+                    (list "gemini-4-neon, claude-opus-5-5, gpt-6.2-sol, muse (0C/0H/0M)")
                     (make-map)))
+         (r-cl-dup (pgt/validate-perf-exempts-cli pol nil nil
+                     (list (cat "gemini-4-neon, claude-opus-5-5, gpt-6.2-sol,"
+                                " gpt-6.3-astra (0C/0H/0M)"))
+                     (make-map)))
+         (r-cl-upm (pgt/validate-perf-exempts-cli pol nil nil
+                     (list "gemini-4-neon, claude-opus-5-6, MUSE (0C/0H/0M)")
+                     (make-map)))
          (r-cl-reg (pgt/validate-perf-exempts-cli pol
                      (list "compile.mini_o2_x64.insns feature: t")
                      (list "compile.mini_o2_x64.insns gemini-4-neon")
@@ -379,7 +387,8 @@
               (pairp e-sp-fl) (pairp e-sp-uk) (not (at r-cl-uk 0)) (not (at r-cl-sp 0))
               (pairp e-old) (s/contains (car e-old) "reviewer not present in Reviewed-By")
               (null e-no-rb) (null e-cf-tr) (pairp e-as-lo) (pairp e-as-hi) (null e-as-ok)
-              (at r-cl-4p 0) (at r-cl-4p 5) (not (at r-cl-reg 0))
+              (at r-cl-4p 0) (at r-cl-4p 5) (not (at r-cl-dup 0)) (not (at r-cl-upm 0))
+              (not (at r-cl-reg 0))
               (s/contains (at r-cl-reg 3) "unregistered metric in Perf-Exempt"))
          "allowlist / alias / case-fold / duplicate / 3-LLM panel checks failed"
          fails)))
@@ -398,15 +407,21 @@
                        "perf-exempt-confirmed" (list (cat mx " gemini-4-neon"))
                        "reviewed-by" (list "gemini-4-neon (0C/0H/0M)"))
                   nil t nil (map mx t)))
-         (seat2 "claude-opus-5-6, gpt-6.3-astra, gpt-6.3-astra-aws")
-         (rb4 (cat "gemini-4-neon, " seat2 " (0C/0H/0M)"))
+         (seat2 "claude-opus-5-6, gpt-6.3-astra, gemini-4-carbon")
+         (rb3 (cat seat2 " (0C/0H/0M)"))
          (e-2st (pgt/validate-commit-perf-trailers-ex pol "t2s" (list p1) t1
                   (map "perf-exempt" (list "o2_compile_time feature: t")
                        "perf-exempt-confirmed" (list (cat "o2_compile_time " seat2))
-                       "reviewed-by" (list rb4))
+                       "reviewed-by" (list rb3))
                   t t t (make-map)))
          (r-2st (pgt/validate-perf-exempts-cli pol (list (cat mx " redefinition: t"))
-                  (list (cat mx " " seat2)) (list rb4) (make-map)))
+                  (list (cat mx " " seat2)) (list rb3) (make-map)))
+         (e-2fam (pgt/validate-commit-perf-trailers-ex pol "t2f" (list p1) t1
+                   (map "perf-exempt" (list "o2_compile_time feature: t")
+                        "perf-exempt-confirmed"
+                        (list "o2_compile_time claude-opus-5-6, gpt-6.3-astra, gpt-6.3-astra-aws")
+                        "reviewed-by" (list "gemini-4-neon, claude-opus-5-6, gpt-6.3-astra, gpt-6.3-astra-aws (0C/0H/0M)"))
+                   t t t (make-map)))
          (cf-1st "claude-opus-5-5, gemini-4-neon")
          (e-1st (pgt/validate-commit-perf-trailers pol "t1o" (list p1) t1
                   (map "perf-exempt" (list "o2_compile_time feature: ok")
@@ -420,7 +435,8 @@
          (absent "reviewer not present in Reviewed-By"))
     (chk (and (at r-reg 0) (null e-reg)
               (pairp e-2st) (s/contains (car e-2st) seats)
-              (not (at r-2st 0)) (s/contains (at r-2st 3) seats)
+              (not (at r-2st 0)) (s/contains (at r-2st 3) "requires unanimous 3-LLM")
+              (pairp e-2fam)
               (pairp e-1st) (s/contains (car e-1st) absent)
               (not (at r-1st 0)) (s/contains (at r-1st 3) absent))
          "registered metric, 2-of-3 panel seat, or missing first confirmer check failed"
@@ -453,8 +469,7 @@
                   (list (cat mx " gemini-4-neon")) (list "unknown-reviewer (0C/0H/0M)")
                   (make-map))))
     (chk (and (not (at r-unk 0))
-              (equal (at r-unk 3)
-                (cat "Perf-Exempt: requires valid Reviewed-By: trailer: " mx " feature: t"))
+              (s/contains (at r-unk 3) "unlisted reviewer token: unknown-reviewer")
               (pairp e-unr) (s/contains (car e-unr) "unregistered metric in Perf-Exempt")
               (null e-bkt)
               (pairp e-rdf) (s/contains (car e-rdf) "requires unanimous 3-LLM")
@@ -808,14 +823,14 @@
          (f4 (check-two-bucket-debt pol
                "compiler_size:1.000%;worst=7.000%,o2_compile_time:1.000%"
                "requires dmult=compiler_size:2" f3))
-         (csv "gemini-4-neon, claude-opus-5-6, gpt-6.3-astra, gemini-4-carbon")
+         (csv "gemini-4-neon, claude-opus-5-6, gpt-6.3-astra, muse")
          (tm (map "perf-exempt" (list "compile.mini_o2_x64.insns redefinition: ok")
                   "perf-exempt-confirmed" (list (cat "compile.mini_o2_x64.insns " csv))
                   "reviewed-by" (list (cat csv " (0C/0H/0M)"))))
          (errs (pgt/validate-commit-perf-trailers pol "tf"
                  (list "111111111111aaaaaaaaaaaaaaaaaaaaaaaaaaaa")
                  "222222222222bbbbbbbbbbbbbbbbbbbbbbbbbbbb" tm t t)))
-    (chk (null errs) "accept redefinition confirmed by the panel plus a fourth reviewer" f4)))
+    (chk (null errs) "accept redefinition confirmed by the 4-family panel including bare muse" f4)))
 
 ;; Non-positive operands return NaN, even when their quotient would be positive.
 (def- test-invalid-log-ratio ((fails i64)) -> i64 !io
@@ -955,6 +970,84 @@
          "diff-tolerances policy-change governance failed"
          f2)))
 
+;; R3 regression coverage: primitive crypto stems, CamelCase crypto Lean proofs, tightened prefixes,
+;; fail-closed bench/verify/ Tier 3, byte-exact move-bag-key, per-commit raw-log-has-modify-p, raw ctl ws, & 61-bit L bound.
+(def- test-r3-crypto-move-and-trailer-hardening ((fails i64)) -> i64 !io
+  (let* ((f1 (chk (and (pgt/crypto-no-openai-path-p "src/air/rt/xa_air_rt_w1_data_hmac.aln")
+                       (pgt/crypto-no-openai-path-p "src/air/rt/xa_air_rt_w1_data_modexp.aln")
+                       (pgt/crypto-no-openai-path-p "src/air/rt/xa_air_rt_w1_data_blake2b.aln")
+                       (pgt/crypto-no-openai-path-p "lib/jwt_checked.aln")
+                       (pgt/crypto-no-openai-path-p "lib/web/webhook_core.aln")
+                       (pgt/crypto-no-openai-path-p "bench/verify/os/net/OsNetTlsNativeSafety.lean")
+                       (pgt/crypto-no-openai-path-p "bench/verify/os/OsKeystoreSafety.lean")
+                       (not (pgt/crypto-no-openai-path-p "lib/agent_loop.aln"))
+                       (not (pgt/crypto-no-openai-path-p "lib/quicksort.aln"))
+                       (not (pgt/crypto-no-openai-path-p "lib/pemdas.aln"))
+                       (fx= (pgt/review-tier-for-path "bench/verify/header_guard_mutants.sexp") 3)
+                       (fx= (pgt/review-tier-for-path "bench/verify/browser/verify_sec_manifest.sha256") 3)
+                       (fx= (pgt/review-tier-for-path "lib/os/svc_mods/secure_boot.aln") 3)
+                       (fx= (pgt/review-tier-for-path "bench/verify/P.lean") 2))
+                  "R3 crypto stems, crypto Lean proofs, tightened prefixes, and bench/verify Tier 3 failed" fails))
+         (z40 "0000000000000000000000000000000000000000")
+         (a40 "1111111111111111111111111111111111111111")
+         (b40 "2222222222222222222222222222222222222222")
+         (ok-p "Reviewed-By: gemini-4-neon, claude-opus-5-6, muse (0C/0H/0M)")
+         (bad-p "Reviewed-By: gemini-4-neon, claude-opus-5-6, gpt-6.2-sol (0C/0H/0M)")
+         (f2 (chk (and (pgt/crypto-no-openai-path-p "lib/webauth.aln")
+                       (pgt/crypto-no-openai-path-p "lib/webauth_jwks.aln")
+                       (pgt/crypto-no-openai-path-p "lib/os/boot_mods/boot_sig.aln")
+                       (equal (pgt/check-review-tier "c1" ok-p 3 "lib/mvc/auth_core.aln") "")
+                       (fx> (len (pgt/check-review-tier "c1" bad-p 3 "lib/mvc/auth_core.aln")) 0)
+                       (equal (pgt/check-review-tier "c1" ok-p 3 "lib/mvc/auth_mfa_core.aln") "")
+                       (fx> (len (pgt/check-review-tier "c1" bad-p 3 "lib/mvc/auth_mfa_core.aln")) 0)
+                       (equal (pgt/check-review-tier "c1" ok-p 3 "lib/mvc/session.aln") "")
+                       (fx> (len (pgt/check-review-tier "c1" bad-p 3 "lib/mvc/session.aln")) 0)
+                       (equal (pgt/check-review-tier "c1" ok-p 3 "lib/mvc/app.aln") "")
+                       (fx> (len (pgt/check-review-tier "c1" bad-p 3 "lib/mvc/app.aln")) 0)
+                       (equal (pgt/check-review-tier "c1" ok-p 3 "lib/os/svc_mods/comms_store.aln") "")
+                       (fx> (len (pgt/check-review-tier "c1" bad-p 3 "lib/os/svc_mods/comms_store.aln")) 0)
+                       (equal (pgt/check-review-tier "c1" ok-p 3 "lib/os/svc_mods/pkg_sandbox.aln") "")
+                       (fx> (len (pgt/check-review-tier "c1" bad-p 3 "lib/os/svc_mods/pkg_sandbox.aln")) 0)
+                       (equal (pgt/check-review-tier "c1" ok-p 3 "lib/os/pkg_install.aln") "")
+                       (fx> (len (pgt/check-review-tier "c1" bad-p 3 "lib/os/pkg_install.aln")) 0)
+                       (equal (pgt/check-review-tier "c1" ok-p 3 "lib/webauthn.aln") "")
+                       (fx> (len (pgt/check-review-tier "c1" bad-p 3 "lib/webauthn.aln")) 0)
+                       (equal (pgt/check-review-tier "c1" ok-p 3 "lib/browser/webauthn_v18.aln") "")
+                       (fx> (len (pgt/check-review-tier "c1" bad-p 3 "lib/browser/webauthn_v18.aln")) 0)
+                       (equal (pgt/check-review-tier "c1" ok-p 3 "lib/os/net_mods/net_cert.aln") "")
+                       (fx> (len (pgt/check-review-tier "c1" bad-p 3 "lib/os/net_mods/net_cert.aln")) 0)
+                       (equal (pgt/check-review-tier "c1" ok-p 3 "lib/os/time_auth.aln") "")
+                       (fx> (len (pgt/check-review-tier "c1" bad-p 3 "lib/os/time_auth.aln")) 0)
+                       (equal (pgt/check-review-tier "c1" ok-p 3 "lib/mvc/storage_core.aln") "")
+                       (fx> (len (pgt/check-review-tier "c1" bad-p 3 "lib/mvc/storage_core.aln")) 0)
+                       (equal (pgt/check-review-tier "c1" ok-p 3 "lib/os/boot_mods/boot_ops_v2.aln") "")
+                       (fx> (len (pgt/check-review-tier "c1" bad-p 3 "lib/os/boot_mods/boot_ops_v2.aln")) 0)
+                       (fx= (pgt/review-tier-for-path "lib/os/authz.aln") 3)
+                       (fx= (pgt/review-tier-for-path "lib/os/sessions.aln") 3)
+                       (not (equal (pgt/move-bag-key "Lib/a.aln" 2 "100644" a40) (pgt/move-bag-key "lib/a.aln" 2 "100644" a40)))
+                       (not (equal (pgt/move-bag-key "a|b/x.aln" 2 "100644" a40) (pgt/move-bag-key "a/b|x.aln" 2 "100644" a40)))
+                       (not (pgt/raw-log-has-modify-p (list (cat ":100644 000000 " a40 " " z40 " D") "lib/a.aln"
+                                                            (cat ":000000 100644 " z40 " " a40 " A") "lib/b.aln")))
+                       (pgt/raw-log-has-modify-p (list (cat ":100644 100644 " a40 " " b40 " M") "lib/a.aln"))
+                       (pgt/raw-log-has-modify-p (list (cat ":100644 000000 " a40 " " z40 " D") "lib/a.aln"
+                                                       (cat ":000000 100644 " z40 " " b40 " A") "lib/a.aln"))
+                       (pgt/raw-log-has-modify-p (list (cat ":100649 000000 " a40 " " z40 " D") "lib/a.aln"))
+                       (pgt/raw-log-has-modify-p (list (cat ":777777 000000 " a40 " " z40 " D") "lib/a.aln"))
+                       (pgt/raw-log-has-modify-p (list (cat ":000000 100644 " z40 " " z40 " A") "lib/a.aln"))
+                       (pgt/raw-log-has-modify-p (list (cat ":000000 100644 " z40 " " a40 " A") "")))
+                  "R3/R4 byte-exact move-bag-key and strict raw-log-has-modify-p failed" f1)))
+    (chk (and (equal (pgt/check-review-tier "c1" "Reviewed-By: muse (0C/0H/0M/1152921504606846975L)" 1 "docs/x.md") "")
+              (fx> (len (pgt/check-review-tier "c1" "Reviewed-By: muse (0C/0H/0M/1152921504606846976L)" 1 "docs/x.md")) 0)
+              (fx> (len (pgt/raw-review-ctl-err (cat "s\n\nReviewed-By:" (s/hex-to-bytes "09") "muse (0C/0H/0M)\n"))) 0)
+              (fx> (len (pgt/raw-review-ctl-err (cat "s\n\nReviewed-By" (s/hex-to-bytes "09") ": muse (0C/0H/0M)\n"))) 0)
+              (fx> (len (pgt/raw-review-ctl-err "s\n\nReviewed-By:muse (0C/0H/0M)\n")) 0)
+              (fx> (len (pgt/raw-review-ctl-err "s\n\nReviewed-By: muse\n  (0C/0H/0M)\n# note\n")) 0)
+              (fx> (len (pgt/raw-review-ctl-err (cat "s\n\nReviewed-By: muse\n" (s/hex-to-bytes "0d") "(0C/0H/0M)\n"))) 0)
+              (fx> (len (pgt/raw-review-ctl-err (cat "s\n\nReviewed-By:" (s/hex-to-bytes "09") "muse (0C/0H/0M)\n   \n"))) 0)
+              (fx> (len (pgt/raw-review-ctl-err (cat "s\n\nReviewed-By: muse" (s/hex-to-bytes "0b") " (0C/0H/0M)\n"))) 0)
+              (fx> (len (pgt/raw-review-ctl-err (cat "s\n\nReviewed-By: muse" (s/hex-to-bytes "0c") " (0C/0H/0M)\n"))) 0))
+         "R3/R4 raw control-byte validation and 61-bit L bound failed" f2)))
+
 ;; Run all perf_guard_tradeoff regression checks and return failure count.
 (def- run-all-tradeoff-checks () -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((pt (if (sh/file-p "bench/perf_guard/tradeoff.json")
@@ -978,7 +1071,8 @@
         (test-two-bucket-debt-and-confirmation pol)
         test-invalid-log-ratio
         (test-compiler-self-size-policy pol)
-        test-size-tier-split))))
+        test-size-tier-split
+        test-r3-crypto-move-and-trailer-hardening))))
 
 ;; Entry point for tests/run_pkg_test.aln and --run main invocations.
 (def main () -> str (!io !fs-ro !fs !exec !try)
