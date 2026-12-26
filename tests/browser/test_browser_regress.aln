@@ -52,6 +52,7 @@
 (import browser.web_engine_core :as wec)
 (import browser.web_v12 :as w12)
 (import browser.web_v13 :as w13)
+(import browser.web_v14 :as w14)
 (import browser.js_dom_v12 :as jd12)
 (import browser.js_dom_v13 :as jd13)
 (import browser.js_dom_v15 :as d15)
@@ -8791,6 +8792,147 @@
 (def- w7-nest ((i i64) (h str)) -> str
   (if (fx>= i 13) h (cat "<ul style='display:flex;align-items:stretch;margin:0;padding:0'><li style='width:4px;height:" (str (fx- 240 (fx* i 10))) "px'></li>" (w7-nest (fx+ i 1) h))))
 
+;; Helper returning `(x . w)` of `(0,0,100,100)` transformed by `raw`, or `(-999999 . -1)`.
+(def- w7a-tr-xw ((raw str)) -> (pair i64 i64)
+  (let ((tr (w14/v14-parse-trrect raw "" 0 0 100 100 800 600 16 nil)))
+    (if (null tr) (cons -999999 -1)
+      (bind (nx _ny nw _nh) (w14/v14-tr-rect 0 0 100 100 tr) (cons nx nw)))))
+
+;; Helper returning RGBA pixel `(r<<24)|(g<<16)|(b<<8)|a` at `(x, y)` of body HTML `h`.
+(def- w7a-px ((h str) (x i64) (y i64)) -> i64
+  (let* (((fb !u8-vec) (u8-vec-make 80000 255))
+         ((out !u8-vec)
+          (wec/web-paint-page! fb 200 100 16 0 (w7-page h) nil nil nil nil nil nil))
+         (o (fxshl (fx+ (fx* y 200) x) 2)))
+    (fxor (fxshl (u8-vec-ref out o) 24)
+      (fxor (fxshl (u8-vec-ref out (fx+ o 1)) 16)
+        (fxor (fxshl (u8-vec-ref out (fx+ o 2)) 8) (u8-vec-ref out (fx+ o 3)))))))
+
+;; Wave 7A Bugswarm regression guards: float-index termination/wide sentinel, 3D matrix
+;; det128/tr-dv overflow, perspective commutativity, containment CB/SC/clip, Appendix E
+;; `<progress value=0>`, and `*|*`/`*|tag` selectors across all matcher engines.
+(def- test-w7a-bugswarm-seals ((p0 i64)) -> i64 !io
+  (let* (;; 1. Float index: boundary-top termination + wide sentinel + HTML/CSS placement.
+         (f0 (bd18/v18-flt-add nil 0 10 0 10 1))
+         (f-hi (bd18/v18-flt-add f0 0 0 1072693247 1072693300 1))
+         (q-hi1 (bd18/v18-flt-q f-hi 1072693247 0 200 1040000 1))
+         (q-hi2 (bd18/v18-flt-q f-hi 1072693247 0 200 1040000 2))
+         (f-blk (bd18/v18-flt-add nil 0 10 1072693240 1072693300 1))
+         (q-blk (bd18/v18-flt-q f-blk 1072693247 0 200 1040000 1))
+         (f-gap (bd18/v18-flt-add f0 0 0 0 69536 1))
+         (q-gap1 (bd18/v18-flt-q f-gap 10 0 200 1040000 1))
+         (q-gap2 (bd18/v18-flt-q f-gap 10 0 200 1040000 2))
+         (sp260 (w7-rep "<span style='display:inline-block;width:4000px;height:1px'></span>"
+                        260 (strbuf-new 16384)))
+         (h-wf (cat "<div style='float:left;width:10px;height:10px;background:red'></div>"
+                 "<div style='float:left;width:0;height:65536px;margin-bottom:4000px'></div>"
+                 "<div style='float:left;aspect-ratio:1/1;background:blue'>" sp260 "</div>"))
+         (bs-wf (wec/webpage-boxes (w7-page h-wf)))
+         (p (check (and (fx= (w12/u2b q-hi1) 1072693247) (fx= (w12/u2b q-hi2) 1072693247)
+                        (fx= (w12/u2b q-blk) 1072693300)
+                        (fx= (w12/u2a q-gap1) 0) (fx= (w12/u2b q-gap1) 10)
+                        (fx= (w12/u2b q-gap2) 10)
+                        (fx= (len bs-wf) 2) (fx= (wec/webbox-y (at bs-wf 1)) 10))
+                   "w7a-flt-band-termination-and-wide-sentinel" p0))
+         ;; 2. 3D matrix exact 128-bit singularity & tr-dv/tr-mm 61-bit overflow seal.
+         (m-big "matrix(2000, 1000, 1000, 1000, 0, 0)")
+         (m-sm "matrix(0.0005, 0.0001, 0.0001, 0.0005, 0, 0)")
+         (m-s1 "matrix(1000, 1000, 1000, 1000, 0, 0)")
+         (m-s2 "matrix(2000, 1000, 1000, 500, 0, 0)")
+         (m-s3 "matrix(0.0005, 0.0005, 0.0005, 0.0005, 0, 0)")
+         (m-ov1 "scale(199.999999) matrix3d(10000,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,0.000001)")
+         (m-ov2 "scale(199.999999) matrix3d(100000,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,0.000001)")
+         (p (check (and (not (w14/v14-tr-cull? m-big nil 800 600 16 100 100))
+                        (not (w14/v14-tr-cull? m-sm nil 800 600 16 100 100))
+                        (w14/v14-tr-cull? m-s1 nil 800 600 16 100 100)
+                        (w14/v14-tr-cull? m-s2 nil 800 600 16 100 100)
+                        (w14/v14-tr-cull? m-s3 nil 800 600 16 100 100)
+                        (not (w14/v14-tr-cull? m-ov1 nil 800 600 16 100 100))
+                        (not (w14/v14-tr-cull? m-ov2 nil 800 600 16 100 100))
+                        (fx> (cdr (w7a-tr-xw m-ov1)) 100))
+                   "w7a-3d-matrix-det128-and-tr-dv-overflow" p))
+         ;; 3. Perspective commutativity, pre-perspective moves & behind-camera recovery.
+         (pa (w7a-tr-xw "perspective(100px) translateZ(50px) translateX(50px)"))
+         (pb (w7a-tr-xw "perspective(100px) translateX(50px) translateZ(50px)"))
+         (pc (w7a-tr-xw "perspective(100px) translate3d(50px, 0px, 50px)"))
+         (p-pre (w7a-tr-xw "translateX(50px) perspective(100px) translateZ(50px)"))
+         (p-zpre (w7a-tr-xw "translateZ(50px) perspective(100px)"))
+         (p-2p (w7a-tr-xw
+                 "perspective(100px) translateZ(50px) perspective(100px) translateZ(50px)"))
+         (p (check (and (fx= (car pa) 50) (fx= (cdr pa) 200)
+                        (fx= (car pb) 50) (fx= (cdr pb) 200)
+                        (fx= (car pc) 50) (fx= (cdr pc) 200)
+                        (fx= (car p-pre) 0) (fx= (cdr p-pre) 200)
+                        (fx= (cdr p-zpre) -1)
+                        (fx= (cdr p-2p) 400)
+                        (not (w14/v14-tr-cull?
+                               "perspective(100px) translateZ(200px) translateZ(-200px)"
+                               nil 800 600 16 100 100))
+                        (w14/v14-tr-cull? "perspective(100px) translateZ(100px)"
+                          nil 800 600 16 100 100))
+                   "w7a-perspective-commutativity-and-recovery" p))
+         ;; 4. contain:layout|paint & content-visibility:auto CB, SC, clip & BFC.
+         (cl-fx (wec/webpage-boxes (w7-page
+                  (cat "<div style='margin:20px;contain:layout;width:60px;height:60px;"
+                       "background:blue'><div style='position:fixed;top:0;left:0;"
+                       "width:15px;height:15px;background:red'></div></div>"))))
+         (h-cp (cat "<div style='margin:20px;contain:paint;width:40px;height:30px;"
+                    "background:blue'><div style='position:absolute;top:0;left:0;"
+                    "width:80px;height:60px;background:red'></div></div>"))
+         (bs-cp (wec/webpage-boxes (w7-page h-cp)))
+         (sc-neg (cat "<div style='contain:layout;width:60px;height:40px;background:red'>"
+                      "<div style='position:relative;z-index:-1;width:60px;height:40px;"
+                      "background:green'></div></div>"))
+         (cv-bs (wec/webpage-boxes (w7-page
+                  (cat "<div style='margin:15px;content-visibility:auto;width:50px;"
+                       "height:40px;background:blue'><div style='position:fixed;top:0;"
+                       "left:0;width:10px;height:10px;background:red'></div></div>"))))
+         (p (check (and (fx= (wec/webbox-x (at cl-fx 1)) 20)
+                        (fx= (wec/webbox-y (at cl-fx 1)) 20)
+                        (fx= (wec/webbox-x (at bs-cp 1)) 20)
+                        (fx= (wec/webbox-y (at bs-cp 1)) 20)
+                        (fx= (w7a-px h-cp 70 40) 4294967295)
+                        (w7-green? sc-neg 10 10)
+                        (fx= (wec/webbox-x (at cv-bs 1)) 15)
+                        (fx= (wec/webbox-y (at cv-bs 1)) 15))
+                   "w7a-contain-cb-sc-clip-and-cvis-bfc" p))
+         ;; 5. Appendix E paint order: <progress value=0> and <meter value=0> paint over float.
+         (h-p0 (cat "<div style='float:left;width:150px;height:50px;margin-right:-120px;"
+                    "background:red'></div><progress value='0' max='100' "
+                    "style='width:80px;height:36px'></progress>"))
+         (h-p1 (cat "<div style='float:left;width:150px;height:50px;margin-right:-120px;"
+                    "background:red'></div><progress value='1' max='100' "
+                    "style='width:80px;height:36px'></progress>"))
+         (h-m0 (cat "<div style='float:left;width:150px;height:50px;margin-right:-120px;"
+                    "background:red'></div><meter value='0' max='100' "
+                    "style='width:80px;height:36px'></meter>"))
+         (p (check (and (not (fx= (w7a-px h-p0 60 20) 4278190335))
+                        (fx= (w7a-px h-p0 60 20) (w7a-px h-p1 60 20))
+                        (not (fx= (w7a-px h-m0 60 20) 4278190335)))
+                   "w7a-appendix-e-progress-zero-over-float" p))
+         ;; 6. *|* and *|tag selectors match in v16-match-compound-elem? and SelDoc.
+         (pnd (lp/make-legacynode "p" (map "class" "c" "id" "i") "" nil 2))
+         (dnd (lp/make-legacynode "div" (map) "" (list pnd) 1))
+         (sd (wsel/seldoc-from-legacy (lp/make-legacydoc "" dnd nil nil nil nil nil))))
+    (check (and (wsel/v16-match-compound-elem? "*|*" "p" "i" "c" (map) 1 1)
+                (wsel/v16-match-compound-elem? "*|p" "p" "i" "c" (map) 1 1)
+                (wsel/v16-match-compound-elem? "*|p.c" "p" "i" "c" (map) 1 1)
+                (not (wsel/v16-match-compound-elem? "*|div" "p" "i" "c" (map) 1 1))
+                (not (wsel/v16-match-compound-elem? "*|.c" "p" "i" "c" (map) 1 1))
+                (not (wsel/v16-match-compound-elem? "*|" "p" "i" "c" (map) 1 1))
+                (not (wsel/v16-match-compound-elem? "**|p" "p" "i" "c" (map) 1 1))
+                (not (wsel/v16-match-compound-elem? "p:not(**|p)" "p" "i" "c" (map) 1 1))
+                (wsel/sel-matches-selector? sd 2 "*|*")
+                (wsel/sel-matches-selector? sd 2 "*|p")
+                (wsel/sel-matches-selector? sd 2 "*|p.c")
+                (wsel/sel-matches-selector? sd 2 "div *|p")
+                (wsel/sel-matches-selector? sd 2 "*|div > *|p")
+                (not (wsel/sel-matches-selector? sd 2 "*|div"))
+                (not (wsel/sel-matches-selector? sd 2 "*|.c"))
+                (not (wsel/sel-matches-selector? sd 2 "*|"))
+                (not (wsel/sel-matches-selector? sd 2 "**|p")))
+           "w7a-univ-ns-selectors-match-all-engines" p)))
+
 ;; main.
 (def main () -> i64 (!io !try)
   (let* ((p1 (test-css 0))
@@ -8816,7 +8958,14 @@
          (p23 (test-css-sel-grid-fx-canvas-seals (test-js-num-math-parse-seals (test-cors-cache-chunk-rx-session-seals (test-quirks-paint-budget-patch-seals (test-paint-glyph-rich-bridge-seals (test-aml-dom-grid-audio-seals (test-es6-for-of-and-forged-struct-seals (test-linear-vec-and-a11y-o1-stack-seals (test-js-media-dos-and-wasm-stack-seals (test-deep-wasm-stack-and-i61-seals (test-css-nest-url-mq4-grid-seals (test-webkit-parity-swarm (test-r730-browser-seals (test-r677-browser-seals (test-r627-browser-seals (test-r493-wasm-stack-and-v18-seals (test-r536-wasm-stack-seals (test-r504-audit-seals (test-r444-audit-seals (test-core-audit-seals (test-sec-hardening-seals (test-v17-audit-seals (test-v16-fx-dom-canvas (test-v16-legacy-grid-media p22)))))))))))))))))))))))))
          (p24 (test-js-noncallable-and-jbc-negzero-seals (test-sel-glyph-and-mq4-regressions (test-js-fn-param-and-snap-join-seals (test-js-dom-handle-and-snapshot-seals (test-js-lexer-classlist-coll-and-heap-seals (test-js-spec-and-url-seals (test-js-fuel-metering-seals (test-js-num-lit-and-methods-seals (test-js-str-tpl-escape-seals (test-css-var-nested-scan-and-cache-pins (test-css-var-cascade-budget-and-legacy-pins (test-css-var-budget-and-grid-seals (test-css-var-scale-perf-seals (test-css-var-computed-inheritance-seals (test-css-var-cycle-seals (test-v15-pad-qsa-and-rx-ranges (test-js-vm-coercion-and-cmp (test-v15-url-port-dotseg-and-ipv6 (test-es6-desugar-ternary-crlf-and-params (test-sel-root-compound-and-grid-span (test-parseint-radix-and-toint32 (test-js-regex-ws-escape-pins p23)))))))))))))))))))))))
          (p25 (test-w10l-diet-seals p24))
-         (p26 (test-w7-clip-corners-clear-and-gaps (test-w7-occlusion-shrink-to-fit-and-linear-floats (test-w7-float-widths-3d-and-item-order (test-w7-float-lines-and-paint-order (test-w7-float-paint-and-bfc (test-w7-floats-bfc-transforms p25))))))))
-    (if (< p26 0)
+         (p26a (test-w7-float-paint-and-bfc (test-w7-floats-bfc-transforms p25)))
+         (p26b (test-w7-float-widths-3d-and-item-order
+                 (test-w7-float-lines-and-paint-order p26a)))
+         (p26 (test-w7-clip-corners-clear-and-gaps
+                (test-w7-occlusion-shrink-to-fit-and-linear-floats p26b)))
+         (p27 (test-w7a-bugswarm-seals p26)))
+    (if (< p27 0)
       (error "FAIL: test_browser_regress failed")
-      (progn (print (cat "[PASS] test_browser_regress: " (str p26) "/" (str p26) " regression checks PASSED\n")) 0))))
+      (progn
+        (print (cat "[PASS] test_browser_regress: " (str p27) "/" (str p27)
+                    " regression checks PASSED\n")) 0))))

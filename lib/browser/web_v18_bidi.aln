@@ -386,15 +386,22 @@ stop-pdi?))))))
   (def- seg-f ((nd (? Seg)) (k i64)) -> i64 (cond ((null nd) 0) ((fx= k 0) (seg-tg nd)) ((fx= k 1) (seg-mx nd)) (t (seg-mn nd))))
   ;; Decode left (`r?=nil`) or right (`r?=t`) float edge X from shifted segment-tree value `v`.
   (def- flt-edge ((v i64) (r? bool)) -> i64
-    (cond ((fx> v 0) (if r? (fx- 536870912 v) (fx- v 1048576))) (r? 1000000) (t -1000000)))
+    (cond ((fx> v 0) (if r? (fx- 536870912 v) (fx- v 1048576)))
+          (r? 2147483647) (t -2147483647)))
   ;; Build clear-of-floats `(band . placement)` result at vertical coordinate `y`.
-  (def- flt-clear-res ((fx i64) (r0 i64) (w i64) (side i64) (y i64)) -> (pair i64 i64) (cons (p2 fx r0) (p2 (if (fx= side 2) (fx- r0 w) fx) y)))
+  (def- flt-clear-res ((fx i64) (r0 i64) (w i64) (side i64) (y i64)) -> (pair i64 i64)
+    (cons (p2 fx r0) (p2 (if (fx= side 2) (fx- r0 w) fx) y)))
   ;; True when `(ll, rl)` float edges permit width `w` on `side` (`0|1|2`) inside `[fx, r0)`.
   (def- flt-ok? ((ll i64) (rl i64) (fx i64) (r0 i64) (w i64) (side i64)) -> bool
-    (let* ((le (_cu/imax ll fx)) (re0 (_cu/imin rl r0)) (px (if (fx= side 2) (fx- re0 w) le)))
-      (cond ((fx= side 0) (or (fx<= w 0) (fx<= w (fx- re0 le)) (and (fx<= le fx) (fx>= re0 r0))))
-            ((fx= side 2) (and (fx>= px ll) (or (fx>= rl 999999) (fx>= px fx))))
-            (t (and (fx<= (fx+ px w) rl) (or (fx<= ll -999999) (fx<= (fx+ px w) r0)))))))
+    (let* ((le (_cu/imax ll fx)) (re0 (_cu/imin rl r0))
+           (px (if (fx= side 2) (fx- re0 w) le)))
+      (cond ((fx= side 0)
+             (or (fx<= w 0) (fx<= w (fx- re0 le)) (and (fx<= le fx) (fx>= re0 r0))))
+            ((fx= side 2)
+             (and (or (fx<= ll -2147483647) (fx>= px ll))
+                  (or (fx>= rl 2147483647) (fx>= px fx))))
+            (t (and (or (fx>= rl 2147483647) (fx<= (fx+ px w) rl))
+                    (or (fx<= ll -2147483647) (fx<= (fx+ px w) r0)))))))
   ;; O(log Y) persistent lazy range `chmax` of `[y0, y1)` with packed `v`.
   (def- seg-add ((nd (? Seg)) (lo i64) (hi i64) (y0 i64) (y1 i64) (v i64)) -> (? Seg)
     (cond
@@ -442,35 +449,57 @@ stop-pdi?))))))
   ;; Last row that must be cleared when edges `lv` and `rv` fit alone but not together: a left row of at least `lt` and a right row of at least
   ;; `gbc + 1 - lt` cannot share a window, tried with `lt = lv` and with the right maximum fixed.
   (def- flt-blk2 ((t1 (? Seg)) (a i64) (b i64) (lv i64) (rv i64) (gbc i64)) -> i64
-    (let* ((over? (and (fx> (fx+ lv rv) gbc) (fx> lv 0) (fx> rv 0)))) (_cu/imax (_cu/imin (seg-q0 t1 a b lv nil) (seg-q0 t1 a b (if over? (_cu/imax 1 (fx- (fx+ gbc 1) lv)) rv) t)) (_cu/imin (seg-q0 t1 a b (if over? (_cu/imax 1 (fx- (fx+ gbc 1) rv)) lv) nil) (seg-q0 t1 a b rv t)))))
+    (if (or (fx<= lv 0) (fx<= rv 0)) -1
+      (let ((over? (fx> (fx+ lv rv) gbc)))
+        (_cu/imax
+          (_cu/imin (seg-q0 t1 a b lv nil)
+            (seg-q0 t1 a b (if over? (_cu/imax 1 (fx- (fx+ gbc 1) lv)) rv) t))
+          (_cu/imin (seg-q0 t1 a b (if over? (_cu/imax 1 (fx- (fx+ gbc 1) rv)) lv) nil)
+            (seg-q0 t1 a b rv t))))))
   ;; A float wider than its container fits only where no float sits on its own side.
-  ;; Float-band search over `[y, y+qh)` returning `((p2 le re) . (p2 px y))` for `side` (`0|1|2`): `seg-row` finds the next row that fits by
-  ;; itself, exact range maxima check the whole box, and otherwise the search resumes below the last blocking row. Float
-  ;; tops never decrease, so from the latest top `mtop` down both edges only recede and the first row that fits is final. When `fuel` runs out
-  ;; after 32 rounds the search moves on to `mtop`, so any query costs O(log Y) with a fixed bound and only skips gaps between older floats.
-  (def- flt-band-go ((fs FltState) (y i64) (qh i64) (fx i64) (fw i64) (w i64) (side i64) (my i64) (fuel i64)) -> (pair i64 i64)
+  ;; Float-band search over `[y, y+qh)` returning `((p2 le re) . (p2 px y))` for `side`:
+  ;; `seg-row` finds the next row that fits by itself, exact range maxima check the whole box,
+  ;; and otherwise the search resumes below the last blocking row (bounded to `<= 34` steps).
+  (def- flt-band-go ((fs FltState) (y i64) (qh i64) (fx i64) (fw i64) (w i64) (side i64)
+                     (my i64) (fuel i64)) -> (pair i64 i64)
     (let ((r0 (fx+ fx fw)))
       (if (fx>= y my)
         (flt-clear-res fx r0 w side y)
         (let* ((t1 (fltstate-t1 fs)) (inf 2147483647) (any? (and (fx= side 0) (fx<= w 0)))
                (w1 (if (fx= side 0) (_cu/imin w fw) w))
-               (gl0 (_cu/clampi (fx+ (fx- r0 w1) 1048576) 0 inf)) (gr0 (_cu/clampi (fx- 536870912 (fx+ fx w1)) 0 inf))
-               (wide? (fx> w fw)) (glc (if (and wide? (fx= side 1)) 48577 gl0)) (grc (if (and wide? (fx= side 2)) 535870913 gr0))
-               (gbc (if (or (and (fx= side 1) (fx< fx -999999)) (and (fx= side 2) (fx> r0 999999))) inf
+               (gl0 (_cu/clampi (fx+ (fx- r0 w1) 1048576) 0 inf))
+               (gr0 (_cu/clampi (fx- 536870912 (fx+ fx w1)) 0 inf))
+               (wide? (fx> w fw))
+               (glc (if (and wide? (fx= side 1)) 0 gl0))
+               (grc (if (and wide? (fx= side 2)) 0 gr0))
+               (gbc (if (or (and (fx= side 1) (fx< fx -1048576))
+                            (and (fx= side 2) (fx> r0 536870912)))
+                      inf
                       (_cu/imax glc (_cu/imax grc (_cu/clampi (fx- 537919488 w1) 0 inf)))))
-               (ye (if (fx<= fuel 0) (_cu/imax y (fltstate-mtop fs)) y)) (qy00 (_cu/clampi (fx+ ye 1048576) 0 1073741823)) (qa (if any? qy00 (seg-row t1 0 1073741824 qy00 0 glc grc gbc 2048)))
-               (y1 (if (fx< qa 0) my (fx- qa 1048576))))
+               (ye (if (fx<= fuel 0) (_cu/imax y (fltstate-mtop fs)) y))
+               (qy00 (_cu/clampi (fx+ ye 1048576) 0 1073741823))
+               (qa (if any? qy00 (seg-row t1 0 1073741824 qy00 0 glc grc gbc 2048)))
+               (y1 (cond ((fx< qa 0) my) ((fx= qa qy00) ye) (t (fx- qa 1048576)))))
           (if (fx>= y1 my)
             (flt-clear-res fx r0 w side my)
             (let* ((qy1 (_cu/clampi (fx+ qa qh) (fx+ qa 1) 1073741824))
                    (lv (seg-q0 t1 qa qy1 -1 nil)) (rv (seg-q0 t1 qa qy1 -1 t))
-                   (ll (flt-edge lv nil)) (rl (flt-edge rv t)) (le (_cu/imax ll fx)) (re0 (_cu/imin rl r0)))
-              (if (flt-ok? ll rl fx r0 w side)
-                (cons (p2 le (_cu/imax re0 le)) (p2 (if (fx= side 2) (fx- re0 w) le) y1))
-                (let* ((lb? (and (fx> lv 0) (not (flt-ok? ll 1000000 fx r0 w side)))) (rb? (and (fx> rv 0) (not (flt-ok? -1000000 rl fx r0 w side))))
-                       (jb (if (or lb? rb?) (_cu/imax (if lb? (flt-blk t1 qa qy1 lv glc nil) -1) (if rb? (flt-blk t1 qa qy1 rv grc t) -1))
-                             (flt-blk2 t1 qa qy1 lv rv gbc))))
-                  (flt-band-go fs (if (and (fx< jb 0) (fx<= fuel 0)) my (_cu/imax (fx+ y1 1) (fx- (fx+ jb 1) 1048576))) qh fx fw w side my (fx- fuel 128))))))))))
+                   (ll (flt-edge lv nil)) (rl (flt-edge rv t))
+                   (le (_cu/imax ll fx)) (re0 (_cu/imin rl r0)))
+              (cond
+                ((flt-ok? ll rl fx r0 w side)
+                 (cons (p2 le (_cu/imax re0 le)) (p2 (if (fx= side 2) (fx- re0 w) le) y1)))
+                ((or (fx<= fuel 0) (fx>= qa 1073741823)) (flt-clear-res fx r0 w side my))
+                (t
+                 (let* ((lb? (and (fx> lv 0) (not (flt-ok? ll inf fx r0 w side))))
+                        (rb? (and (fx> rv 0) (not (flt-ok? (fx- 0 inf) rl fx r0 w side))))
+                        (jb (if (or lb? rb?)
+                              (_cu/imax (if lb? (flt-blk t1 qa qy1 lv glc nil) -1)
+                                        (if rb? (flt-blk t1 qa qy1 rv grc t) -1))
+                              (flt-blk2 t1 qa qy1 lv rv gbc)))
+                        (ny (_cu/imax (fx+ (_cu/imax y y1) 1)
+                              (if (fx< jb 0) 0 (fx- (fx+ jb 1) 1048576)))))
+                   (flt-band-go fs ny qh fx fw w side my (fx- fuel 128)))))))))))
   ;; Query float band over vertical slice `[y, y+max(1,h))` for probe width `pw` (`0`=peek), returning `((p2 le re) . ny)`.
   (def- v18-flt-band-h ((flts (? FltState)) (y i64) (h i64) (fx i64) (fw i64) (pw i64)) -> (pair i64 i64)
     (if (null flts) (cons (p2 fx (fx+ fx fw)) y)

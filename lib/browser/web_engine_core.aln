@@ -83,7 +83,6 @@
   (def- e0-zc ((z ws/StyleMemo)) -> Acc (acc-set-zc (empty-acc) z))
   (def- e-pd ((e Env)) -> i64 (wgt/pcb-d (env-pcb e)))
   (def- e-bdr ((e Env)) -> i64 (ws/c-bdr (env-dark e)))
-  (def- max1 ((a i64)) -> i64 (ws/imax 1 a))
   (def- (vl a) ((p (vec a))) -> i64 (len p))
   ;; Out-of-line monomorphic `pvec` lookup on `(vec WebBox)` (avoids inline pvec expansion in Cold Web).
   (def- at-box ((v (vec WebBox)) (i i64)) -> WebBox (at v i))
@@ -669,12 +668,16 @@
              (p1 (wgt/make-pcb (wgt/pcb-x p) (wgt/pcb-y p) (wgt/pcb-w p) ph (wgt/pcb-d p) (wgt/pcb-gpk p) (wgt/pcb-gp2 p) (wgt/pcb-cols p) (wgt/pcb-rows p)))
              (e1 (env-with-pfo e0 (env-cbh e0) p1 (if (fx= (wgt/pcb-d (env-fcb e0)) (wgt/pcb-d p)) p1 (env-fcb e0)) (env-esc e0) (defabs-ord d)))) (LBlock e1 (defabs-nd d) (defabs-st d) (defabs-xa d) (w12/u2b (defabs-cbdy d)) acc (cons (KDefAbs ph (lim/lim-tl rem)) stk))) (l-ret 0 acc stk)))
   ;; Child `Env` and stacking-context state for block `nd` (including `<form>` action/id binding; zero-alloc when unchanged).
-  (def- prep-env1 ((env Env) (nd lh/LegacyNode) (st ws/Sty) (cw i64) (boxw i64) (x0 i64) (y0 i64) (cbh-self i64) (aord (list i64))) -> Env
-    (let* ((pos (ws/ig0 st 18)) (pcb (env-pcb env)) (ord0 (env-ord env)) (sc0 (env-sc env)) (esc0 (env-esc env)) (d0 (wgt/pcb-d pcb)) (ccbh (wgt/child-cbh st (ws/sty-disp st) cw (wgt/box-padv st) cbh-self)) (tr? (wp/has-tr? st)) (cb? (or (fx> pos 0) tr?))
+  (def- prep-env1 ((env Env) (nd lh/LegacyNode) (st ws/Sty) (cw i64) (boxw i64) (x0 i64)
+                   (y0 i64) (cbh-self i64) (aord (list i64))) -> Env
+    (let* ((pos (ws/ig0 st 18)) (pcb (env-pcb env)) (ord0 (env-ord env)) (sc0 (env-sc env))
+           (esc0 (env-esc env)) (d0 (wgt/pcb-d pcb)) (tr? (w12/v12-cont-cb? st))
+           (cb? (or (fx> pos 0) tr?))
+           (ccbh (wgt/child-cbh st (ws/sty-disp st) cw (wgt/box-padv st) cbh-self))
            (pcb1 (prep-env1-pcb1 cb? st x0 y0 boxw ccbh d0 pcb)) (rz (z-eff st env pos)) (zset? (not (fx= rz -3000000000)))
            (sc? (or zset? tr? (wp/own-op? st) (fx= pos 1) (fx= pos 2) (fx>= (ws/ig1 st 163) 0))) (sc1 (if sc? (lim/lim-rev-cat (w13/v13-sc-ord nil aord (if zset? rz 0)) sc0) sc0)) (ot (env-ot env)) (ot0 (fxand ot 281474976710655)) (cd0 (fxand ot0 65535))
            (ot1 (fxor (cond ((or (fx= (w12/v12-tdsp-of nd st) 5) (and (fg-kid? env) (fx< (ws/ig1 st 48) 0))) 562949953421312) ((fx>= (ws/ig1 st 48) 0) 0) ((fx> (ws/ig0 st 92) 0) (fxand ot 562949953421312)) ((or (st-oof? pos) (fx> (ws/ig0 st 25) 0) (fx= (ws/sty-disp st) 5) (fx= (ws/sty-disp st) 7) (fx< (ws/ig1 st 48) -1)) 562949953421312) (t (fxand ot 562949953421312)))
-                  (fxor (if (and sc? (fx>= ot0 72089534464)) (fxshl (fx+ (if zset? (w13/v13-clamp-zindex rz) 0) 100000) 16) (fxand ot0 -65536)) (if (or (fx> (ws/ig0 st 21) 0) (fx> (ws/ig0 st 22) 0)) (ws/imax (fx+ (fxshl (wgt/pcb-d pcb1) 1) (if cb? 1 2)) cd0) cd0))))
+                  (w12/v12-ot-cd st ot0 sc? zset? rz (wgt/pcb-d pcb1) cb?)))
            (oof? (fx>= pos 3)) (lid1 (cond (sc? (fxand (lim/lim-hdi sc1) 2097151)) ((and oof? (not (null aord))) (lim/lim-hdi aord)) (t (env-lid env)))) (esc1 (cond ((fx= pos 3) (cons d0 esc0)) ((fx= pos 2) nil) (t esc0))) (fcb1 (if tr? pcb1 (env-fcb env))) (dord (ws/ig1 st 162)) (ord1 (cond (sc? nil) (oof? aord) ((fx>= dord 0) (cons dord ord0)) (t ord0)))
            (fm? (lim/lim-se? "form" (lh/legacynode-tag nd)))) (if (and (not fm?) (fx= ccbh (env-cbh env)) (eq pcb1 pcb) (eq fcb1 (env-fcb env)) (eq esc1 esc0) (eq ord1 ord0) (eq sc1 sc0) (fx= ot1 ot) (fx= lid1 (env-lid env))) env
         (make-env (env-doc env) (env-dark env) ccbh pcb1 fcb1 esc1 ord1 sc1 ot1 lid1 (if fm? (form-act env (lh/legacynode-attrs nd)) (env-form-action env)) (if fm? (lh/legacynode-dom-id nd) (env-form-id env))))))
@@ -725,7 +728,9 @@
   (def- lay-block-prep-ar ((has-pcb bool) (st ws/Sty) (pcb wgt/Pcb) (vw i64) (vh i64)) -> (pair (pair i64 i64) (pair i64 i64)) (if has-pcb (wgt/abs-pcb-rect st pcb) (cons (cons 0 0) (cons vw vh))))
   ;; Finalize a block box's borders, backgrounds, shadows, overflow clips, and sticky/fixed registration.
   (def- lay-block-finish ((env Env) (g BlockGeom) (cr1 Acc) (a0 Acc) (y i64) (h0 i64) (h i64)) -> (pair Acc i64) (let* ((st (blockgeom-st g)) (pos (ws/ig0 st 18)) (boxw (w12/u2b (blockgeom-cwbw g)))
-           (xy0 (blockgeom-xy0 g)) (x0 (w12/u2a xy0)) (y0 (w12/u2b xy0)) (n0 (acc-n a0)) (maxy0 (acc-maxy a0)) (env1 (blockgeom-env1 g)) (vwh (e-vwh env)) (own-d (e-pd env1)) (ovfy (ws/ig0 st 22))
+           (xy0 (blockgeom-xy0 g)) (x0 (w12/u2a xy0)) (y0 (w12/u2b xy0)) (n0 (acc-n a0))
+           (maxy0 (acc-maxy a0)) (env1 (blockgeom-env1 g)) (vwh (e-vwh env))
+           (own-d (e-pd env1)) (ovfy (w12/v12-ovf-y st))
            (fdy (wgt/flex-col-yoff st (ws/sty-disp st) h h0)) (bdy (wgt/abs-def-bot-dy st (if (fx= pos 2) (wgt/wgt-viewport-pcb) (env-pcb env)) (w12/u2a vwh) (w12/u2b vwh) (if (fx= pos 2) 3 pos) y0 h)) (y0e (fx+ y0 bdy))
            (cr0 (if (fx> fdy 0) (shift-acc-y cr1 a0 fdy (ws/imax (acc-maxy cr1) (fx+ y0 h)) own-d nil) cr1)) (cr2 (if (fx= bdy 0) cr0 (shift-acc-y cr0 a0 bdy (ws/imax maxy0 (fx+ y0e h)) (e-pd env) t))) (cfmy (acc-flow-my cr2))
            (ch-flow (if (fx> ovfy 0) (ws/imax h0 (fx- cfmy y0e)) h0))
@@ -823,7 +828,13 @@
   ;; Typed continuation frame dispatcher (parameter type `LayCont` enables direct slot loads instead of dynamic `rt_b_vec_ref`).
   (def- lay-step-cont ((k LayCont) (r (pair Acc i64)) (rest (list LayCont)) (rfok? bool)) -> LayAction (match k ((KFinish env g a0 y h0 h) (kfin-ret env a0 g y h0 h r rest)) ((KDefAbs ph rem) (defabs-next ph rem (lim/lim-ka r) rest)) ((KFlow fc cst items y pf seq0)
        (let ((ry (lim/lim-p1i r)) (a1 (let* ((a (lim/lim-ka r)) (pos (if (null cst) 0 (ws/ig0 cst 18)))
-           (s2 (fxor (fxand (acc-abs-seq a) 2097151) (fxor (fxand (if (or (null cst) (fx= pos 3) (fx= pos 2) (and (not (wp/has-tr? cst)) (or (fx= pos 0) (and (not (null (acc-def-abs a))) (fx<= (w12/u2a (defabs-cbdy (lim/lim-hd (acc-def-abs a)))) (e-pd (flowctx-env fc))))))) (acc-abs-seq a) seq0) -4398046511104) (fxand (if (if (null cst) (fx> (fxand y 2) 0) (or (wgt/wgt-pct-h? cst) (and (fx= pos 4) (wgt/abs-needs-cbh? cst)))) (acc-abs-seq a) seq0) 4398044413952))))) (if (fx= s2 (acc-abs-seq a)) a (zc-def a s2))))) (if (null cst) (let ((ovl? (and (fx> y 0) (fx> (fxand y 16) 0))))
+           (dabs (acc-def-abs a)) (sa (acc-abs-seq a)) (dp (e-pd (flowctx-env fc)))
+           (da-le? (and (not (null dabs)) (fx<= (w12/u2a (defabs-cbdy (lim/lim-hd dabs))) dp)))
+           (pct? (if (null cst) (fx> (fxand y 2) 0)
+                   (or (wgt/wgt-pct-h? cst) (and (fx= pos 4) (wgt/abs-needs-cbh? cst)))))
+           (s2 (w12/v12-kflow-seq cst sa seq0 pos da-le? pct?)))
+         (if (fx= s2 sa) a (zc-def a s2)))))
+         (if (null cst) (let ((ovl? (and (fx> y 0) (fx> (fxand y 16) 0))))
              (LFlow fc items (if ovl? (fxshr y 5) ry) a1 (if (fx< y 0) 0 (w12/v12-pf-pack (ws/imax (w12/v12-pf-flb pf) (if (fx= (fxand y 5) 0) 0 ry)) (ws/imax (w12/v12-pf-frb pf) (if (fx= (fxand y 8) 0) 0 ry)) 0)) rest))
            (let* ((ny (wgt/flow-next-y (flowctx-st fc) y ry cst items)) (npf (wgt/flow-next-pf pf cst))) (if (null items) (l-ret (fx+ ny (wgt/flow-pf-pmb npf)) a1 rest) (LFlow fc items ny a1 npf rest))))))
       ((KBfcRetry fc it items a0 xwp ys pf) (let* ((cst (lim/lim-kd it)) (y (w12/u2a ys)) (by (w12/u2b ys)) (bh (ws/imax 1 (fx- (lim/lim-p1i r) by))) (xw (flowctx-xw fc)) (fx (w12/u2a xw)) (fw (w12/u2b xw)) (pw (fxand (fxshr xwp 32) 65535)) (rc (fxand (fxshr xwp 48) 15)) (pr (wgt/bfc-probe (acc-flts a0) cst fx fw by bh pw)) (bx2 (w12/u2a (lim/lim-p0i pr))) (bw2 (w12/u2b (lim/lim-p0i pr))) (ny2 (lim/lim-p1i pr)) (need? (or (fx> ny2 by) (fx> bx2 (fxand xwp 65535)) (fx< bw2 (fxand (fxshr xwp 16) 65535)))) (cy (ws/imax ny2 (b18/v18-flt-q (acc-flts a0) 0 0 0 0 -3)))) (cond ((and need? rfok? (fx< rc 8)) (let* ((xwp2 (fxor (ws/clampi bx2 0 65535) (fxor (fxshl (ws/clampi bw2 0 65535) 16) (fxor (fxshl pw 32) (fxshl (fx+ rc 1) 48))))) (act (LBlock (flowctx-env fc) (lim/lim-ka it) cst (w12/pk2 bx2 bw2) ny2 (acc-set-zc a0 (acc-zc (lim/lim-ka r))) (cons (KBfcRetry fc it items a0 xwp2 (w12/pk2 y ny2) pf) rest)))) (if (fx= rc 0) (LRf act 1) act))) ((and need? rfok? (fx> cy by)) (let ((act (LBlock (flowctx-env fc) (lim/lim-ka it) cst (w12/pk2 fx fw) cy (acc-set-zc a0 (acc-zc (lim/lim-ka r))) (cons (KFlow fc cst items y pf (acc-abs-seq a0)) rest)))) (if (fx> rc 0) (LRf act -1) act))) (t (let* ((r1 (if (and need? (fx> cy by)) (let ((dy (fx- cy by))) (cons (shift-acc-y (lim/lim-ka r) a0 dy (acc-maxy a0) (e-pd (flowctx-env fc)) t) (fx+ (lim/lim-p1i r) dy))) r)) (ny (wgt/flow-next-y (flowctx-st fc) y (lim/lim-p1i r1) cst items)) (npf (wgt/flow-next-pf pf cst)) (act (if (null items) (l-ret (fx+ ny (wgt/flow-pf-pmb npf)) (lim/lim-ka r1) rest) (LFlow fc items ny (lim/lim-ka r1) npf rest)))) (if (fx> rc 0) (LRf act -1) act)))))) ((KFlp fc xy0 wmb flt y items pf) (let* ((px (w12/u2a xy0)) (py (w12/u2b xy0)) (fy1 (fx+ (lim/lim-p1i r) (w12/u2b wmb))) (a0 (lim/lim-ka r)) (a1 (acc-set-flts a0 (b18/v18-flt-add (acc-flts a0) px (fx+ px (w12/u2a wmb)) py fy1 flt)))) (flow-consume (lim/lim-ka items) a1 fc (lim/lim-kd items) y (fxor (fxand pf 268435455) (w12/v12-pf-pack (ws/imax (w12/v12-pf-flb pf) (if (fx= flt 1) fy1 0))
@@ -846,7 +857,8 @@
   (def- lay-loop ((act LayAction) (p1 i64) (rfs i64) (rfd i64)) -> (pair Acc i64) (let ((nrfs (if (fx> rfd 0) (fx+ rfs 1) rfs)) (np1 (if (fx= rfd 0) (fx+ p1 1) p1))) (match act ((LDone r) r) ((LRf a dr) (lay-loop a p1 rfs (fx+ rfd dr)))
         ((LBlock env nd st xa y acc stk) (lay-loop (let* ((x (w12/u2a xa)) (avail (w12/u2b xa)) (nf (norm-fixed-tr env st)) (env0 (lim/lim-ka nf)) (st1 (lim/lim-kd nf)) (pcb (env-pcb env0)) (pos (ws/ig0 st1 18))
            (is-abs (fx= pos 3)) (def? (fx> (ws/ig0 st1 161) 0)) (dord (ws/ig1 st1 162)) (ord0 (if (fx>= dord 0) (cons dord (env-ord env0)) (env-ord env0))) (seq0 (acc-abs-seq acc))
-           (need-seq? (and (not def?) (or (fx> pos 0) (wp/has-tr? st1) (wp/own-op? st1) (and (fg-kid? env0) (not (fx= (wgt/wgt-z-raw st1) -3000000000))))))
+           (need-seq? (and (not def?) (or (fx> pos 0) (w12/v12-cont-cb? st1) (wp/own-op? st1)
+             (and (fg-kid? env0) (not (fx= (wgt/wgt-z-raw st1) -3000000000))))))
            (aord (cond (def? (env-ord env0)) (need-seq? (cons (ws/imax 1 (fxand seq0 2097151)) ord0)) (t ord0))) (acm (if is-abs (wgt/abs-cbh-mode st1) 0)) (auto-pcb? (and is-abs (fx> (wgt/pcb-d pcb) 0) (fx< (wgt/pcb-h pcb) 0)))
            (dseq (fx+ (cond (is-abs (if (and auto-pcb? (or (fx= acm 2) (fx>= (wgt/pcb-gpk pcb) 0))) 4398046511104 0)) ((and (fx< (env-cbh env0) 0) (if (fx= pos 4) (wgt/abs-needs-cbh? st1) (wgt/wgt-pct-h? st1))) 2097152) (t 0)) (if need-seq? 1 0)))) (if (and auto-pcb? (not def?) (fx> acm 0))
         (l-ret y (acc-with-def (cons (make-defabs (w12/pk2 (wgt/pcb-d pcb) y) env0 nd (ws/ip (if (fx>= dord 0) (ws/ip st1 162 -1) st1) 161 1) (w12/pk2 x avail) aord) (acc-def-abs acc)) acc (fx+ seq0 dseq)) stk)
@@ -1057,9 +1069,14 @@
            (pa (wgt/grid-place-all its st ne (vl row-hs0) cw vh gap "")) (pls (lim/lim-ka pa)) (pm (lim/lim-kd pa)) (lc (fxshr pm 34)) (mc (fxand (fxshr pm 20) 127)) (col-ws (lay-grid-start-col-ws tracks lc mc pls st cw gap ne)) (cxs (wgt/grid-col-pos tracks col-ws lc pls st cw gap))
            (gar (ws/ig1 st 54)) (row-hs1 (wgt/grid-prepend-rows row-hs0 (fxand (fxshr pm 27) 127) (if (fx>= gar 0) (fx+ (fxshl gar 3) (fx+ 4 mode)) -1))) (mr (ws/imax (vl row-hs1) (fxand pm 1048575))) (single? (fx<= mr 1))
            (srowh (wgt/grid-srowh st cbh vw vh single?))
-           (row-hs (if (lay-grid-start-row-hs-test single? row-hs1 gar cbh ac) (vec (fx+ (fxshl cbh 3) mode)) row-hs1)) (srow0 (if (fx> (len row-hs) 0) (ws/vi row-hs 0) srowh)) (has-r? (and (fx>= srow0 0) (fx= (fxand srow0 4) 4))) (tr? (wp/has-tr? st)) (expl-cols (if (not (null tracks)) col-ws (vec))) (gcb? (and (or (fx> (ws/ig0 st 18) 0) tr?) (or has-r? (fx> (vl expl-cols) 0)))) (pcb1 (if gcb? (let* ((pcb0 (env-pcb fenv)) (trh (if has-r? (clp20 (fxand (fxshr srow0 3) 4194303)) 0))
-           (gp (ws/clampi gap 0 524287)) (rg (ws/clampi rgap 0 524287))
-           (gp2 (fxor (fxshl (clp20 (ws/ig0 st 79)) 20) (clp20 (ws/ig0 st 76))))) (wgt/make-pcb (wgt/pcb-x pcb0) (wgt/pcb-y pcb0) (wgt/pcb-w pcb0) (if (and has-r? (fx< (wgt/pcb-h pcb0) 0)) (if (or (fx> (ws/ig0 st 52) 0) (fx> (ws/ig0 st 96) 0)) -1 (fx+ (fx+ (ws/ig0 st 76) (ws/ig0 st 78)) trh)) (wgt/pcb-h pcb0)) (wgt/pcb-d pcb0) (fxor (if has-r? 1 0) (fxor (fxshl trh 1) (fxor (fxshl gp 21) (fxshl rg 40)))) gp2 expl-cols row-hs0)) (env-pcb fenv)))
+           (row-hs (if (lay-grid-start-row-hs-test single? row-hs1 gar cbh ac)
+                     (vec (fx+ (fxshl cbh 3) mode)) row-hs1))
+           (srow0 (if (fx> (len row-hs) 0) (ws/vi row-hs 0) srowh)) (tr? (w12/v12-cont-cb? st))
+           (has-r? (and (fx>= srow0 0) (fx= (fxand srow0 4) 4)))
+           (expl-cols (if (not (null tracks)) col-ws (vec)))
+           (gcb? (and (or (fx> (ws/ig0 st 18) 0) tr?) (or has-r? (fx> (vl expl-cols) 0))))
+           (pcb1 (if (not gcb?) (env-pcb fenv)
+                   (wgt/grid-pcb1 st (env-pcb fenv) srow0 has-r? gap rgap expl-cols row-hs0)))
            (genv (env-with-pfo fenv (if (fx>= srow0 0) (fxand (fxshr srow0 3) 4194303) -1) pcb1 (if (and gcb? tr?) pcb1 (env-fcb fenv)) (env-esc fenv) (env-ord fenv)))
            (stk1 (if (null oofs) stk (cons (KOof (mk-fc genv st ix cw) oofs nil iy 0 0) stk)))) (if (fx> (ws/ig0 st 115) 0) (glanes-next nil genv st (wgt/glanes-init st cxs col-ws row-hs0 gap rgap cw cbh) its (w12/pk2 ix iy) (lim/lim-kd ea) stk1)
         (let* ((ac-eff (if (or (and (fx< (ws/ig1 st 51) 0) (fx= (ws/ig0 st 95) 0)) (and (null tracks) (fx= (vl row-hs0) 0))) (fxor ac 8) ac))
@@ -1158,9 +1175,13 @@
            (imgs0 (if (null prev) imgs (let ((ic (webpage-img-cache prev))) (wp/merge-imgs imgs ic (lim/lim-mkeys ic))))) (imgs1 (wp/predecode-inline-imgs root hdoc lims imgs0))
            (br (w13/v13-collect-pseudo-from-rules-doc rs css-raw "before" hdoc)) (ar (w13/v13-collect-pseudo-from-rules-doc rs css-raw "after" hdoc)))
       (cons (make-docctx fonts base (wp/extract-base-origin base-canon) (wp/extract-base-nofrag base-canon) hdoc buckets dom-keys over (lim/lim-ka sov-pr) clk (build-dctx-arg has-rs need-js has-ov clk) lims (w12/pk2 vw vh) imgs1 form-vals focus-ctl pgen br ar (w13/v13-precompute-counters br ar hdoc)) (lim/lim-kd sov-pr))))
-  ;; Move every box that is not a block decoration (decorations carry no font size) from its layer in `ao` to its inline-content layer in `io`.
-  (def- own-inline! ((bs (vec WebBox)) (ao i64-vec) (io i64-vec) (i i64) (out !i64-vec)) -> i64-vec
-    (if (fx>= i (vl bs)) out (own-inline! bs ao io (fx+ i 1) (lim/lim-iv-s! out i (lim/lim-iv-r (if (fx= (webbox-font-px (at-box bs i)) 0) ao io) i)))))
+  ;; Move non-decoration boxes (incl. kind-8 `<progress>`/`<meter>`) to inline layer `io`.
+  (def- own-inline! ((bs (vec WebBox)) (ao i64-vec) (io i64-vec) (i i64) (out !i64-vec))
+      -> i64-vec
+    (if (fx>= i (vl bs)) out
+      (let* ((b (at-box bs i)) (v (if (and (fx= (webbox-font-px b) 0)
+                                           (not (fx= (webbox-kind b) 8))) ao io)))
+        (own-inline! bs ao io (fx+ i 1) (lim/lim-iv-s! out i (lim/lim-iv-r v i))))))
   (def- in-sticky? ((ss (vec WebSticky)) (k i64) (i i64)) -> bool
     (cond ((fx>= k (vl ss)) nil) ((and (fx>= i (websticky-b0 (at-stk ss k))) (fx< i (websticky-b1 (at-stk ss k)))) t) (t (in-sticky? ss (fx+ k 1) i))))
   ;; Fill the last `4 nb` slots of the paint order `out` of `nb` boxes (see `v13-paint-order`) from the boxes `bs`, as four Fenwick trees over the positions:

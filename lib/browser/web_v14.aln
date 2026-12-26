@@ -113,9 +113,32 @@
   (if (fx= q 0) 0 (let* ((aq (_cu/imin (_cu/iabs q) 6000000000)) (m (fx* 100 (lim/lim-fxd (fx+ (fx* (fx+ (fx* aq 2) 1) 10000) 65536) 131072)))) (if (fx< q 0) (fx- 0 m) m))))
  (num? 0)
  (t (let ((px (w17/v17-eval-css-len-px s vw vh rf em 16 nil -65536 65536))) (if (fx= px (w17/CSS-MATH-NONE)) 0 (fx* px 1000000))))))))))
-  ;; Overflow-safe micro product `(u * k) / 10^6` clamped to `[-10^12, 10^12]` (`0 <= u <= 10^12`, `|k| <= 10^11`).
+  ;; Overflow-safe micro product `(u * k) / 10^6` clamped to `[-10^12, 10^12]`.
   (def- tr-mm ((u i64) (k i64)) -> i64
-    (_cu/clampi (fx+ (fx* (lim/lim-fxd u 1000000) k) (lim/lim-fxd (fx* (lim/lim-fxmod u 1000000) k) 1000000)) -1000000000000 1000000000000))
+    (let ((u1 (_cu/clampi u 0 1000000000000))
+          (k1 (_cu/clampi k -100000000000 100000000000)))
+      (_cu/clampi (fx+ (fx* (lim/lim-fxd u1 1000000) k1)
+                       (lim/lim-fxd (fx* (lim/lim-fxmod u1 1000000) k1) 1000000))
+                  -1000000000000 1000000000000)))
+  ;; Signed micro product `(x * f) / 10^6` via `tr-mm`.
+  (def- tr-ms ((x i64) (f i64)) -> i64
+    (let ((m (tr-mm (_cu/iabs x) f))) (if (fx< x 0) (fx- 0 m) m)))
+  ;; Exact overflow-free base-10^6 high/low words of `|x| * |y|` for `|x|, |y| <= 10^11`.
+  (def- mul128-hl ((x i64) (y i64) (hi? bool)) -> i64
+    (let* ((b 1000000) (xh (lim/lim-fxd x b)) (xl (lim/lim-fxmod x b))
+           (yh (lim/lim-fxd y b)) (yl (lim/lim-fxmod y b)) (p0 (fx* xl yl))
+           (p1 (fx+ (fx+ (fx* xh yl) (fx* xl yh)) (lim/lim-fxd p0 b))))
+      (if hi? (fx+ (fx* xh yh) (lim/lim-fxd p1 b))
+        (fx+ (lim/lim-fxmod p0 b) (fx* (lim/lim-fxmod p1 b) b)))))
+  ;; True iff exact mathematical `a * d == b * c` (zero overflow, zero saturation/truncation).
+  (def- det-zero? ((a i64) (b i64) (c i64) (d i64)) -> bool
+    (let* ((aa (_cu/iabs a)) (ad (_cu/iabs d)) (ab (_cu/iabs b)) (ac (_cu/iabs c))
+           (z1 (or (fx= aa 0) (fx= ad 0))) (z2 (or (fx= ab 0) (fx= ac 0)))
+           (s1 (cond (z1 0) ((eq (fx< a 0) (fx< d 0)) 1) (t -1)))
+           (s2 (cond (z2 0) ((eq (fx< b 0) (fx< c 0)) 1) (t -1))))
+      (and (fx= s1 s2)
+           (or z1 (and (fx= (mul128-hl aa ad t) (mul128-hl ab ac t))
+                       (fx= (mul128-hl aa ad nil) (mul128-hl ab ac nil)))))))
   ;; Evaluate `<number>` argument `k` in micro units.
   (def- tr-num ((args (list str)) (k i64)) -> i64 (tr-ev (lim/lim-nth-s args k "") 100 100 -1 16))
 
@@ -127,31 +150,52 @@
     (let* ((e (lim/lim-iv-r st k)) (i (fx+ 3 (_cu/iabs e))) (v (tr-mm (lim/lim-iv-r st i) (_cu/iabs f)))
            (r (st-row st k f)) ((s1 !i64-vec) (lim/lim-iv-s! (lim/lim-iv-s! st i v) (fx+ 11 k) r)))
       (if (fx< f 0) (lim/lim-iv-s! s1 k (fx- 0 e)) s1)))
-  ;; Translate along local axis `k` by `d` micro px (`off = 6`, with `perspective()` depth rescaling) or record residual micro-% (`off = 9`).
+  ;; Flush pending `perspective()` distance `st[0]` and post-perspective moves `[9,15..18]`.
+  (def- st-flush-p ((st !i64-vec)) -> !i64-vec
+    (let ((pd (lim/lim-iv-r st 0)))
+      (if (fx<= pd 0) st
+        (let* ((r (fx- pd (lim/lim-iv-r st 9)))
+               (f (if (fx> r 0) (_cu/imin (lim/lim-fxd (fx* pd 1000000) r) 100000000000) 0))
+               (s4 (tr-mm (lim/lim-iv-r st 4) f)) (s5 (tr-mm (lim/lim-iv-r st 5) f))
+               (t7 (fx+ (lim/lim-iv-r st 7) (tr-ms (lim/lim-iv-r st 15) f)))
+               (t8 (fx+ (lim/lim-iv-r st 8) (tr-ms (lim/lim-iv-r st 16) f)))
+               (p10 (fx+ (lim/lim-iv-r st 10) (tr-ms (lim/lim-iv-r st 17) f)))
+               (p11 (fx+ (lim/lim-iv-r st 11) (tr-ms (lim/lim-iv-r st 18) f)))
+               ((s1 !i64-vec)
+                (lim/lim-iv-s! (lim/lim-iv-s! (lim/lim-iv-s! (lim/lim-iv-s!
+                  (lim/lim-iv-s! (lim/lim-iv-s! st 0 0) 9 0) 15 0) 16 0) 17 0) 18 0)))
+          (lim/lim-iv-s! (lim/lim-iv-s! (lim/lim-iv-s! (lim/lim-iv-s!
+            (lim/lim-iv-s! (lim/lim-iv-s! s1 4 s4) 5 s5) 7 t7) 8 t8) 10 p10) 11 p11)))))
+  ;; Translate along local axis `k` by `d` micro px (`off = 6`) or micro-% (`off = 9`).
   (def- st-move ((d i64) (st !i64-vec) (k i64) (off i64)) -> !i64-vec
     (let* ((e (lim/lim-iv-r st k)) (o (_cu/iabs e)))
       (if (and (fx= off 9) (or (fx< o 1) (fx> o 2))) st
-        (let* ((m0 (tr-mm (lim/lim-iv-r st (fx+ 3 o)) d)) (m (if (fx< e 0) (fx- 0 m0) m0))
-               (pd (lim/lim-iv-r st 0)) (r (fx- pd m)) (z? (and (fx= off 6) (fx= o 3) (fx> pd 0)))
-               (f (if (and z? (fx> r 0)) (_cu/imin (lim/lim-fxd (fx* pd 1000000) r) 100000000000) 0))
-               (sx (tr-mm (lim/lim-iv-r st 4) f)) (idx (fx+ off o)) (v (fx+ (lim/lim-iv-r st idx) m)) (sy (tr-mm (lim/lim-iv-r st 5) f)))
-          (if (not z?) (lim/lim-iv-s! st idx v)
-            (lim/lim-iv-s! (lim/lim-iv-s! (lim/lim-iv-s! st 0 (_cu/clampi r 1 100000000000)) 4 sx) 5 sy))))))
+        (let* ((m0 (tr-mm (lim/lim-iv-r st (fx+ 3 o)) d))
+               (m (if (fx< e 0) (fx- 0 m0) m0))
+               (p? (fx> (lim/lim-iv-r st 0) 0))
+               (idx (cond ((and p? (fx= off 6) (fx<= o 2)) (fx+ 14 o))
+                          ((and p? (fx= off 9)) (fx+ 16 o))
+                          (t (fx+ off o))))
+               (v (fx+ (lim/lim-iv-r st idx) m)))
+          (lim/lim-iv-s! st idx v)))))
   ;; Depth-row entry of local axis `k` times micro factor `f`.
   (def- st-row ((st &i64-vec) (k i64) (f i64)) -> i64
     (let ((r (lim/lim-iv-r st (fx+ 11 k)))) (tr-mm (_cu/iabs r) (if (fx< r 0) (fx- 0 f) f))))
-  ;; Turn local axes about axis `k` by micro-degree angle `u`, moving only the depth row unless it is `q` quarter turns (`1`/`2`/`3`; `2` flips both perpendicular axes for subsequent translates). Other
-  ;; angles (`q < 0`) are not modeled, and an X/Y one also drops `perspective()` because later depth moves leave the view axis.
+  ;; Turn local axes about axis `k` by micro-degree `u`; non-90deg X/Y flushes perspective.
   (def- st-turn ((u i64) (st0 !i64-vec) (k i64)) -> !i64-vec
-    (let* ((q (udeg-q u)) (a (fx+ 1 (lim/lim-fxmod k 3))) (b (fx+ (lim/lim-fxmod (fx+ k 1) 3) 1)) (sn (c4/sin-udeg u)) (cs (c4/sin-udeg (fx+ u 90000000)))
-           (ra (fx+ (st-row st0 a cs) (st-row st0 b sn))) (rb (fx- (st-row st0 b cs) (st-row st0 a sn)))
-           ((st !i64-vec) (if (fx< u 0) st0 (lim/lim-iv-s! (lim/lim-iv-s! st0 (fx+ 11 a) ra) (fx+ 11 b) rb))))
-    (cond ((fx< q 0) (if (fx< k 3) (lim/lim-iv-s! st 0 0) st))
-          ((fx= q 0) st)
-          (t (let* ((ea (lim/lim-iv-r st a)) (eb (lim/lim-iv-r st b)))
-               (cond ((fx= q 2) (lim/lim-iv-s! (lim/lim-iv-s! st a (fx- 0 ea)) b (fx- 0 eb)))
-                     ((fx= q 1) (lim/lim-iv-s! (lim/lim-iv-s! st a eb) b (fx- 0 ea)))
-                     (t (lim/lim-iv-s! (lim/lim-iv-s! st a (fx- 0 eb)) b ea))))))))
+    (let* ((q (udeg-q u)) (a (fx+ 1 (lim/lim-fxmod k 3)))
+           (b (fx+ (lim/lim-fxmod (fx+ k 1) 3) 1))
+           (sn (c4/sin-udeg u)) (cs (c4/sin-udeg (fx+ u 90000000)))
+           (ra (fx+ (st-row st0 a cs) (st-row st0 b sn)))
+           (rb (fx- (st-row st0 b cs) (st-row st0 a sn)))
+           ((st !i64-vec) (if (fx< u 0) st0
+                            (lim/lim-iv-s! (lim/lim-iv-s! st0 (fx+ 11 a) ra) (fx+ 11 b) rb))))
+      (cond ((fx< q 0) (if (fx< k 3) (st-flush-p st) st))
+            ((fx= q 0) st)
+            (t (let* ((ea (lim/lim-iv-r st a)) (eb (lim/lim-iv-r st b)))
+                 (cond ((fx= q 2) (lim/lim-iv-s! (lim/lim-iv-s! st a (fx- 0 ea)) b (fx- 0 eb)))
+                       ((fx= q 1) (lim/lim-iv-s! (lim/lim-iv-s! st a eb) b (fx- 0 ea)))
+                       (t (lim/lim-iv-s! (lim/lim-iv-s! st a (fx- 0 eb)) b ea))))))))
   ;; Apply reversed translate (`g = 0`) or scale (`g = 1`) operands `xs` to local axes `k, k-1, ..`.
   (def- st-each ((xs (list str)) (st !i64-vec) (k i64) (g i64) (vw i64) (vh i64) (em i64) (rw i64) (rh i64)) -> !i64-vec
     (if (null xs) st
@@ -185,12 +229,13 @@
            (w (if e0 1000000 (tr-num args 15)))
            (ax? (and (fx= b 0) (fx= c 0)))
            (qt? (and (fx= a 0) (fx= d 0)))
-           (one (if (fx= (tr-mm (_cu/iabs a) (if (fx< a 0) (fx- 0 d) d)) (tr-mm (_cu/iabs b) (if (fx< b 0) (fx- 0 c) c))) 0 w))
+           (one (if (det-zero? a b c d) 0 w))
            ((s1 !i64-vec) (st-turn (if (and (not ax?) qt?) 90000000 0) (st-move (tr-dv (tr-num args (fx+ n 1)) w) (st-move (tr-dv (tr-num args n) w) st 1 6) 2 6) 3))
            ((s2 !i64-vec) (st-scale (tr-dv (cond (ax? d) (qt? (fx- 0 c)) (t one)) w) (st-scale (tr-dv (cond (ax? a) (qt? b) (t one)) w) s1 1) 2)))
       (if (and (not e0) (fx< (tr-num args 10) 0)) (st-scale -1000000 s2 3) s2)))
-  ;; Homogeneous micro quotient `x / w` (`0` when `w <= 0`, behind the camera).
-  (def- tr-dv ((x i64) (w i64)) -> i64 (if (fx<= w 0) 0 (lim/lim-fxd (fx* x 1000000) w)))
+  ;; Homogeneous micro quotient `x / w` clamped to `[-10^11, 10^11]` (`0` when `w <= 0`).
+  (def- tr-dv ((x i64) (w i64)) -> i64
+    (if (fx<= w 0) 0 (_cu/clampi (lim/lim-fxd (fx* x 1000000) w) -100000000000 100000000000)))
   ;; True when any argument whose index bit is set in `mask` is non-zero.
   (def- tr-any? ((args (list str)) (mask i64)) -> bool
     (cond ((or (null args) (fx= mask 0)) nil) ((and (fx= 1 (fxand mask 1)) (not (fx= (tr-num args 0) 0))) t) (t (tr-any? (lim/lim-tl args) (fxshr mask 1)))))
@@ -204,7 +249,10 @@
             ((fx= g 3) (st-turn (c4/c4-angle-udeg (lim/lim-hd args)) st ax))
             ((fx= fk 16) (st-mat st args 2))
             ((fx= fk 17) (if (tr-any? args 2252) st (st-mat st args 4)))
-            ((fx= fk 18) (if (lim/lim-se? "none" (css/css-fast-lo (lim/lim-hd args))) st (lim/lim-iv-s! st 0 (_cu/imax (tr-ev (lim/lim-hd args) vw vh 0 em) 1000000))))
+            ((fx= fk 18)
+             (if (lim/lim-se? "none" (css/css-fast-lo (lim/lim-hd args))) st
+               (lim/lim-iv-s! (lim/lim-iv-s! (st-flush-p st) 9 0) 0
+                 (_cu/imax (tr-ev (lim/lim-hd args) vw vh 0 em) 1000000))))
             (t st))))
   ;; Truncate outer translation `st[i]` toward zero in px (matching Contract #74 `Int.tdiv`, with a 32-micro-px rounding guard).
   (def- tr-px ((st &i64-vec) (i i64)) -> i64
@@ -220,7 +268,8 @@
   (def- parse-chain-go ((s str) (i i64) (n i64) (vw i64) (vh i64) (em i64) (rw i64) (rh i64) (rz (? c4/MqRat)) (st !i64-vec) (cnt i64)) -> !i64-vec
     (let ((j (css/css-sep-trim-l s i n)))
       (if (or (fx>= j n) (fx>= cnt 16))
-        (if (and (fx>= j n) (not (fx= cnt 0))) (st-rz st rz) (lim/lim-iv-s! st 1 0))
+        (if (and (fx>= j n) (not (fx= cnt 0)))
+          (st-flush-p (st-rz st rz)) (lim/lim-iv-s! st 1 0))
         (let* ((op (bytes-find-byte s j 40))
                (e1 (fx+ op 1)) (cl (if (fx> op j) (css/css-find-paren s e1 n 1) -1))
                (e0 (fx< cl 0)) (args (if (not e0) (c4/c4-split-top-cm s e1 cl 17 nil) nil))
@@ -255,11 +304,12 @@
   ;; True when `ori` is a syntactically valid CSS `transform-origin` value (1..3 components, 3rd `<length>` only; shared with `css_color4`).
   (def v14-tr-origin-valid? ((ori str)) -> bool (c4/c4-sup-val-ok? 8 0 (css/css-fast-lo (css/css-trim ori))))
 
-  ;; Parse trimmed CSS `transform` string `raw` into initialized 12-slot chain state (`st[1] == 0` when empty/none/invalid).
+  ;; Parse trimmed CSS `transform` string `raw` into initialized 19-slot chain state.
   (def- parse-tr-st ((raw str) (vw i64) (vh i64) (em i64) (bw i64) (bh i64)) -> !i64-vec
     (let* ((s (css/css-trim raw)) (n (len s)))
-      (if (or (fx= n 0) (fx> n 512) (lim/lim-se? (bytes-ascii-downcase s) "none")) (i64-vec-make 15 0)
-        (parse-chain-go s 0 n vw vh em bw bh nil (st-init (i64-vec-make 15 0) 1) 0))))
+      (if (or (fx= n 0) (fx> n 512) (lim/lim-se? (bytes-ascii-downcase s) "none"))
+        (i64-vec-make 19 0)
+        (parse-chain-go s 0 n vw vh em bw bh nil (st-init (i64-vec-make 19 0) 1) 0))))
   ;; True when CSS `transform` collapses the element to empty (`scale(0)`, singular matrix, edge-on 90deg X/Y turn, or hidden backface including composed non-90deg X/Y turns).
   ;; Extract axis scale magnitude for slot `a` (`1..3`; `0` when it runs along Z and the box is edge-on, unless `p3?`) from transform state `st`.
   (def- tr-axis-u ((st &i64-vec) (a i64) (sw? bool) (base i64) (p3? bool)) -> i64

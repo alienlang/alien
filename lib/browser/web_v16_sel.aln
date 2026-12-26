@@ -1171,7 +1171,12 @@
       (let ((b (lim/lim-b-at s i)))
         (cond
           ((or (fx= b 31) (fx= b 42))
-           (sel-compile-comp-go s (fx+ i 1) end dep sc memo? (cons (make-stok 0 0 "" "" "" 0 0 nil) acc)))
+           (let ((ni (if (and (fx= b 42) (fx< (fx+ i 2) end)
+                              (fx= (lim/lim-b-at s (fx+ i 1)) 124))
+                       (if (fx= (lim/lim-b-at s (fx+ i 2)) 42) (fx+ i 3) (fx+ i 2))
+                       (fx+ i 1))))
+             (sel-compile-comp-go s ni end dep sc memo?
+               (cons (make-stok 0 0 "" "" "" 0 0 nil) acc))))
           ((fx= b 58)
            (let* ((j (fx+ i 1)) (e0 (sc/_sc-ste s j end)) (lp (_cu/find-char s j e0 40)) (has-p (and (fx>= lp 0) (fx< lp e0)))
                   (e (if has-p lp e0)) (rp (if has-p (sc/_sc-fcp s (fx+ e 1) end 1) e)) (ni (if has-p (fx+ rp 1) e)))

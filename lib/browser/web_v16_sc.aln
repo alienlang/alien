@@ -1035,7 +1035,11 @@
               (nx
                 (cond
                   ((fx= b 31) (cons (if (fx= (sel-sep-kind s (fx+ i 1) end) 1) (fx+ i 1) -1) st1))
-                  ((fx= b 42) (cons (fx+ i 1) st1))
+                  ((fx= b 42)
+                   (let ((u (univ-end s i end)))
+                     (if (or (fx> i 0)
+                             (and (fx= u (fx+ i 2)) (fx< (sel-ident-end s u end) 0)))
+                       (cons -1 65) (cons u st1))))
                   ((fx= b 35) (let ((e (tok-end-go s (fx+ i 1) end t))) (cons (if (lim/lim-se? id-v (css/css-unesc-ident (sub s (fx+ i 1) e))) e -1) st1)))
                   ((fx= b 46) (let* ((e (tok-end-go s (fx+ i 1) end t)) (w (css/css-unesc-ident (sub s (fx+ i 1) e)))) (cons (if (has-word-tok? cls w 0 (len cls) (len w)) e -1) st1)))
                   ((fx= b 91) (let ((rb (scan-q-delim s (fx+ i 1) end 0 0 2))) (cons (if (and (fx>= rb 0) (sel-attr-cond-match? attrs (sub s (fx+ i 1) rb))) (fx+ rb 1) -1) st1)))

@@ -5,6 +5,7 @@
 ;;; 100% pure (--caps none --strict-types), zero !dyn, Wasm32-clean.
 (module browser.web_v12
   (export pk2 u2a u2b normalize-text simple-breaks? split-on-br pre-seg-end mc-add mc-flt mc-flts mc-end mc-w at-sec set-sec tbl-sec-k tbl-push-row has-tbl-part? css-media-query-matches? css-eval-media-sheets details-summary-text details-body-children select-state-key select-resolve-full ui-toggle-key-v12? merge-ui-keys-v12 FindBox make-findbox web-find-in-page-v12-json parse-overflow-code PaintClip make-paintclip paintclip-p paintclip-b0 paintclip-b1 paintclip-x paintclip-y paintclip-w paintclip-h paintclip-overflow paintclip-content-h paintclip-own-depth paintclip-owner-lid clip-with-ybh clip-with-xy clip-clear-head push-paint-clip-do sort-paint-clips v12-build-clip-parents v12-build-box-clips v12-build-active-clips clip-for-chain clip-scroll-ok? clip-rect-for-box clip-for-box-sorted clip-applies-abs? clip-applies-fixed? clip-pt-vis? clip-rect-visible? clip-needs-scrollbar? clip-scrollbar-rect v12-clip-step-d v12-clip-eff-step v12-clip-rect-range view-remap-clips-if-safe v12-tr-one-clip v12-tr-clips v12-clip-lids at-c v12-grid-occ-axis v12-grid-jc->al v12-grid-axis-pos v12-grid-span v12-grid-has-af-rows? v12-grid-row-h v12-grid-row-pos v12-flex-line-count v12-flex-lines-pos v12-longest-word v12-flex-col-align v12-table-col-widths v12-table-cell-sty v12-blk-tr-rect LcState make-lcstate lcstate-rem lcstate-clamped lcstate-ell lcstate-last-bi lcstate-xy lcstate-wa lcstate-meta lcstate-fg lcstate-maxy v12-lc-mode v12-lc-ellipsis v12-lc-shift v12-lc-snap-wrap v12-lc-upd v12-lc-set-cm v12-ws-text? v12-tab-adv v12-inh-ws-sty v12-ws-mode v12-apply-margin-trim v12-tdsp-of v12-norm-table-sty v12-table-row-cells v12-has-br? v12-tbl-cellpad v12-tbl-prop-bdr v12-tbl-apply-cols v12-col-span-sum v12-tbl-col-widths-bc v12-body-can-collapse? v12-is-bfc? v12-self-col-pass? v12-bgclip-txt v12-nd-has-brk? no-flts-go v12-items-has-brk? skip-ws skip-br v12-pf-pack v12-pf-flb v12-pf-frb v12-fmask-go v12-anon-tbl-item? v12-split-anon-tbl v12-skip-ic-ws v12-lc-blk-ovf? intersect-clip off-get12 clip-px-for-chain v12-px-step-d v12-px-eff-step)
+  (export v12-cont-cb? v12-ovf-y v12-kflow-seq v12-ot-cd)
   (import raster_scan :as r)
   (import browser.bitmap_types :as pt)
   (import common_util :as _cu)
@@ -1019,11 +1020,43 @@
                     (fx= (len (ws/smeta s 1)) 0) (has-first-elem-kid? (lh/legacynode-children nd)))
                (cons (lim/lim-rev-cat (cons (cons nd (ws/ip s 156 bmt)) acc) (lim/lim-tl its)) 0))
               (t (cons (lim/lim-rev-cat acc its) -1))))))
-  ;; True when element style `st` establishes an independent BFC (honoring `overflow: clip` NOT being a BFC, `display: flow-root`, captions, multicol, line clamps, and `contain: layout|paint`).
+  ;; True when `st` establishes a BFC (`overflow: clip` excluded; includes `flow-root`,
+  ;; captions, multicol, line-clamp, `contain: layout|paint`, and `content-visibility`).
   (def- v12-is-bfc? ((st ws/Sty)) -> bool
     (let* ((d (ws/sty-disp st)) (p (ws/ig0 st 18)) (oc (ws/ig0 st 108)))
-           (or (fx> (if (fx= (fxand oc 1) 0) (ws/ig0 st 21) 0) 0) (fx> (if (fx= (fxand oc 2) 0) (ws/ig0 st 22) 0) 0) (fx= d 3) (fx= d 4) (fx= d 5) (fx= d 7) (fx= (fxand (ws/ig0 st 129) -2) 4) (fx= (ws/ig0 st 124) 1) (not (fx= (v12-lc-mode st) 0))
-          (fx> (ws/ig0 st 25) 0) (fx= p 2) (fx= p 3) (fx> (ws/ig0 st 155) 0) (fx> (fxand (ws/ig0 st 165) 96) 0))))
+      (or (fx> (if (fx= (fxand oc 1) 0) (ws/ig0 st 21) 0) 0)
+          (fx> (if (fx= (fxand oc 2) 0) (ws/ig0 st 22) 0) 0)
+          (fx= d 3) (fx= d 4) (fx= d 5) (fx= d 7) (fx= (fxand (ws/ig0 st 129) -2) 4)
+          (fx= (ws/ig0 st 124) 1) (not (fx= (v12-lc-mode st) 0)) (fx> (ws/ig0 st 25) 0)
+          (fx= p 2) (fx= p 3) (fx> (ws/ig0 st 155) 0)
+          (fx> (fxand (ws/ig0 st 165) 96) 0) (fx> (ws/ig0 st 166) 0))))
+  ;; True when `st` establishes a fixed/abs containing block & stacking context (`transform`,
+  ;; `contain: layout|paint`, or `content-visibility: auto|hidden`).
+  (def- v12-cont-cb? ((st ws/Sty)) -> bool
+    (or (and (ws/sty-has-box st) (fx> (ws/ig0 st 132) 0))
+        (fx> (fxand (ws/ig0 st 165) 96) 0) (fx> (ws/ig0 st 166) 0)))
+  ;; Effective vertical overflow code honoring `contain: paint` and `content-visibility`.
+  (def- v12-ovf-y ((st ws/Sty)) -> i64
+    (let ((y (ws/ig0 st 22)))
+      (if (or (fx> (fxand (ws/ig0 st 165) 64) 0) (fx> (ws/ig0 st 166) 0)) (ws/imax 1 y) y)))
+  ;; Updated `ot` clip-depth/z-index low 48 bits for `prep-env1`.
+  (def- v12-ot-cd ((st ws/Sty) (ot0 i64) (sc? bool) (zset? bool) (rz i64) (pd1 i64)
+                   (cb? bool)) -> i64
+    (let* ((cd0 (fxand ot0 65535))
+           (hi (if (and sc? (fx>= ot0 72089534464))
+                 (fxshl (fx+ (if zset? (ws/clampi rz -100000 100000) 0) 100000) 16)
+                 (fxand ot0 -65536)))
+           (cd (if (or (fx> (ws/ig0 st 21) 0) (fx> (v12-ovf-y st) 0))
+                 (ws/imax (fx+ (fxshl pd1 1) (if cb? 1 2)) cd0) cd0)))
+      (fxor hi cd)))
+  ;; Recombine `KFlow` `abs-seq` tracking deferred-abspos and `%`-height bits.
+  (def- v12-kflow-seq ((cst (? ws/Sty)) (sa i64) (seq0 i64) (pos i64) (da-le? bool)
+                       (pct? bool)) -> i64
+    (let ((keep-a (or (null cst) (fx= pos 3) (fx= pos 2)
+                    (and (not (v12-cont-cb? cst)) (or (fx= pos 0) da-le?)))))
+      (fxor (fxand sa 2097151)
+        (fxor (fxand (if keep-a sa seq0) -4398046511104)
+              (fxand (if pct? sa seq0) 4398044413952)))))
   ;; True when normal-flow empty block item `it` is self-collapsing per CSS 2.1 section 8.3.1 (honoring `aspect-ratio`, `min-height: %/stretch`, `contain: size`, `hr`/`details`/widgets).
   (def- v12-self-col-pass? ((it (pair lh/LegacyNode ws/Sty))) -> bool
     (let* ((nd (lim/lim-ka it)) (s (lim/lim-kd it)) (tg (lh/legacynode-tag nd)))
