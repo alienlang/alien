@@ -2,6 +2,7 @@
 ;;; error-parity, and 64 MiB limit tests for lib/jtools/jsonl.aln (and json/try-stringify-line-* guards).
 
 (import json :as json)
+(import json_scan :as scan)
 (import jtools.jsonl :as jsonl)
 
 ;; Asserts cond is truthy or raises with a descriptive failure label.
@@ -432,6 +433,48 @@
     (print "JSONL_BACKOFF_OK")
     0))
 
+;; Check that a bad byte at every position of every span up to 17 bytes defeats the short UTF-8 loads.
+(def- test-scan-bad-pos ((k i64) (q i64)) -> bool
+  (cond
+    ((fx> k 17) t)
+    ((fx>= q k) (test-scan-bad-pos (fx+ k 1) 0))
+    (t (let ((s (cat (repeat-line "a" q (strbuf-new 20)) (bytes-byte 255)
+                     (repeat-line "a" (fx- (fx- k q) 1) (strbuf-new 20)))))
+         (and (assert-true "short valid-utf8-p rejects bad byte" (not (scan/valid-utf8-p s)))
+              (assert-true "short valid-utf8-range-p rejects bad byte"
+                           (not (scan/valid-utf8-range-p (cat "zz" s "zz") 2 (fx+ k 2))))
+              (assert-true "short ASCII span stays valid"
+                           (scan/valid-utf8-range-p (cat "zz" (repeat-line "a" k (strbuf-new 20)) "zz") 2 (fx+ k 2)))
+              (test-scan-bad-pos k (fx+ q 1)))))))
+
+;; Check json-valid-p against json-parse on each string in xs.
+(def- test-scan-json-list ((xs (list str))) -> bool
+  (if (null xs) t
+    (and (assert-true "json-valid-p number parity" (eq (scan/json-valid-p (car xs)) (car (json/json-parse (car xs)))))
+         (test-scan-json-list (cdr xs)))))
+
+;; Cover the overlapping short UTF-8 loads and the boundaries of the no-parse finite number path.
+(def- test-json-scan-fastpaths () -> bool
+  (let* ((emoji (cat (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128)))
+         (n308 (cat (repeat-line "9" 308 (strbuf-new 320)) ".0"))
+         (n309 (cat (repeat-line "9" 309 (strbuf-new 320)) ".0"))
+         (n1e308 (cat "1" (repeat-line "0" 308 (strbuf-new 320)) ".0"))
+         (e209 (cat (repeat-line "9" 209 (strbuf-new 220)) "e99"))
+         (e210 (cat (repeat-line "9" 210 (strbuf-new 220)) "e99"))
+         (big-neg (cat (repeat-line "9" 400 (strbuf-new 420)) "e-999")))
+    (and (test-scan-bad-pos 1 0)
+         (assert-true "short emoji span valid" (scan/valid-utf8-p (cat "ab" emoji "cd")))
+         (assert-true "short truncated emoji rejected" (not (scan/valid-utf8-p (cat "ab" (sub emoji 0 3)))))
+         (assert-true "four-byte overlong rejected"
+                      (not (scan/valid-utf8-p (cat (bytes-byte 240) (bytes-byte 143) (bytes-byte 191) (bytes-byte 191)))))
+         (assert-true "four-byte minimum valid"
+                      (scan/valid-utf8-p (cat (bytes-byte 240) (bytes-byte 144) (bytes-byte 128) (bytes-byte 128))))
+         (assert-true "empty span valid" (scan/valid-utf8-range-p "abc" 2 2))
+         (test-scan-json-list
+           (list "12.34" "-5.5e3" "1E5" "1e99" "1e100" "1e308" "1e309" "0e999" "1e-999" "true" "false" "null"
+                 "truf" "falsx" "nulx" "[true,false,null,12.34]" n308 n309 n1e308 e209 e210 big-neg)))))
+
+
 ;; Runs all JSONL fast-path, numeric-boundary, canonicality, fallback, deep-nesting, backoff, and error-parity tests.
 (def main () -> i64 !io
   (progn
@@ -442,5 +485,6 @@
     (test-deep-nesting)
     (test-wide-and-edge)
     (test-backoff-streams)
+    (test-json-scan-fastpaths)
     (print "ALL_TESTS_PASSED")
     0))
