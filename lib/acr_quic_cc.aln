@@ -14,7 +14,8 @@
     cids-init cids-has-local cids-local-list cids-issue-local cids-retire-local cids-clear-ep
     cids-on-peer-new cids-pop-peer
     icbrt cubic-k-ms cubic-w-cubic cubic-new-cong cubic-on-path-change cubic-rtt-update
-    cubic-on-ack cubic-on-loss cubic-burst-cap)
+    cubic-on-ack cubic-on-loss cubic-burst-cap
+    stream-sendable-delta stream-del-delta close-tx-drained)
   (import acr_quic_wire :as w)
 
   ;; ==========================================================================
@@ -354,4 +355,25 @@
                (old-seq (qcids-active-seq cs))
                (cs1 (make-qcids (qpeercid-seq nxt) (qcids-retire-hi cs) (cdr ps) (qcids-local cs)
                       (qcids-local-max cs) (qcids-ep-reg cs) (qcids-ep-unreg cs))))
-          (cons cs1 (cons old-seq (qpeercid-cid nxt))))))))
+          (cons cs1 (cons old-seq (qpeercid-cid nxt)))))))
+
+  ;; ==========================================================================
+  ;; 4. RFC 9000 graceful-close sendable-stream accounting
+  ;; ==========================================================================
+
+  ;; Change in sendable stream count (-1, 0 or +1) when putting st into sm.
+  (def stream-sendable-delta ((sm (map i64 w/QStream)) (st w/QStream)) -> i64
+    (let* ((sid (w/qstream-id st))
+           (was (and (has sm sid) (w/stream-sendable (get sm sid))))
+           (now (w/stream-sendable st)))
+      (cond ((eq was now) 0) (now 1) (t -1))))
+
+  ;; Change in sendable stream count (-1 or 0) when removing sid from sm.
+  (def stream-del-delta ((sm (map i64 w/QStream)) (sid i64)) -> i64
+    (if (and (has sm sid) (w/stream-sendable (get sm sid))) -1 0))
+
+  ;; O(1) check: true when 1-RTT sendq, pending frames, in-flight packets and sendable
+  ;; streams (including FC-blocked streams) have all drained.
+  (def (close-tx-drained f) ((q w/SidQ) (pend (list f)) (sent (w/SentTree f))
+                             (sendable-n i64)) -> bool
+    (and (w/sidq-empty-p q) (null pend) (fx= (w/sn-count sent) 0) (fx<= sendable-n 0))))

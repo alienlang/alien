@@ -4,6 +4,7 @@
 (import acr_quic :as q)
 (import acr_h3 :as h3)
 (import acr_quic_wire :as w)
+(import acr_quic_cc :as qcc)
 (import acr_quic_tx :as qtx)
 
 ;; Stop on the first failed assertion so one broken frame cannot be hidden by later ones.
@@ -353,6 +354,442 @@
     (check "HTTP/3 shutdown" (and (h3/acr-h3-close cl) (h3/acr-h3-stop srv)))
     (fx/ (fx- t2 t0) 1000000)))
 
+;; ---------------------------------------------------------------------------
+;; 3. Graceful close with flow-control-blocked streams (regression + mutation)
+;; ---------------------------------------------------------------------------
+
+;; Oracle count of sendable streams in m over ks (test-only invariant checker).
+(def- count-sendable ((m (map i64 w/QStream)) (ks (list i64)) (acc i64)) -> i64
+  (if (null ks) acc
+    (let ((inc (if (and (has m (car ks)) (w/stream-sendable (get m (car ks)))) 1 0)))
+      (count-sendable m (cdr ks) (fx+ acc inc)))))
+
+;; Put st into sm while updating tracked sendable count n and asserting exactness.
+(def- put-tracked ((sm (map i64 w/QStream)) (n i64) (st w/QStream) (lbl str))
+  -> (pair (map i64 w/QStream) i64)
+  (let* ((d (qcc/stream-sendable-delta sm st))
+         (sm2 (put sm (w/qstream-id st) st))
+         (n2 (fx+ n d)))
+    (check (cat "tx-sendable-n exact after put: " lbl)
+      (fx= n2 (count-sendable sm2 (map-keys sm2) 0)))
+    (cons sm2 n2)))
+
+;; Delete sid from sm while updating tracked sendable count n and asserting exactness.
+(def- del-tracked ((sm (map i64 w/QStream)) (n i64) (sid i64) (lbl str))
+  -> (pair (map i64 w/QStream) i64)
+  (let* ((d (qcc/stream-del-delta sm sid))
+         (sm2 (del sm sid))
+         (n2 (fx+ n d)))
+    (check (cat "tx-sendable-n exact after del: " lbl)
+      (fx= n2 (count-sendable sm2 (map-keys sm2) 0)))
+    (cons sm2 n2)))
+
+;; Insert k idle open streams via stream-sendable-delta and track count delta.
+(def- add-idle-streams ((k i64) (sm (map i64 w/QStream)) (n i64))
+  -> (pair (map i64 w/QStream) i64)
+  (if (fx<= k 0) (cons sm n)
+    (let* ((sid (fx* (fx- k 1) 4))
+           (st (w/new-stream sid 65536 65536))
+           (d (qcc/stream-sendable-delta sm st)))
+      (add-idle-streams (fx- k 1) (put sm sid st) (fx+ n d)))))
+
+;; Run k O(1) close-tx-drained calls and count how many report drained=true.
+(def- drain-check-loop ((k i64) (sendable-n i64) (acc i64)) -> i64
+  (if (fx<= k 0) acc
+    (let ((ok (qcc/close-tx-drained (w/sidq-empty) nil (w/SnTip) sendable-n)))
+      (drain-check-loop (fx- k 1) sendable-n (if ok (fx+ acc 1) acc)))))
+
+;; Adversarial 10,000 idle streams + 1 FC-blocked stream O(1) drain proof.
+(def- close-fc-o1-scale-check () -> i64 !io
+  (let* ((r0 (add-idle-streams 10000 (map) 0))
+         (sm0 (car r0))
+         (n0 (cdr r0))
+         (blk (qtx/stream-append-tx (w/new-stream 40000 0 65536) "fc-blocked" nil))
+         (d1 (qcc/stream-sendable-delta sm0 blk))
+         (sm1 (put sm0 40000 blk))
+         (n1 (fx+ n0 d1))
+         (t0 (sys-time-ns))
+         (drained (drain-check-loop 10000 n1 0))
+         (ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+         (rst (qtx/stream-reset-tx blk))
+         (d2 (qcc/stream-sendable-delta sm1 rst))
+         (n2 (fx+ n1 d2)))
+    (check "10,000 idle streams keep tx-sendable-n == 0"
+      (and (fx= (len sm0) 10000) (fx= n0 0)))
+    (check "adding 1 FC-blocked stream sets tx-sendable-n == 1"
+      (and (fx= (len sm1) 10001) (fx= d1 1) (fx= n1 1)))
+    (check (cat "10,000 O(1) close-tx-drained checks in " (str ms) " ms (< 500 ms)")
+      (and (fx= drained 0) (fx< ms 500)))
+    (check "stream-del-delta handles sendable, idle and missing keys"
+      (and (fx= (qcc/stream-del-delta sm1 40000) -1)
+           (fx= (qcc/stream-del-delta sm1 0) 0)
+           (fx= (qcc/stream-del-delta sm1 99999) 0)))
+    (check "resetting FC-blocked stream drops tx-sendable-n to 0 and drains"
+      (and (fx= d2 -1) (fx= n2 0)
+           (qcc/close-tx-drained (w/sidq-empty) nil (w/SnTip) n2)))
+    5))
+
+;; Pure unit checks for tx-sendable-n deltas and every close-tx-drained conjunct.
+(def- close-fc-unit-checks () -> i64
+  (let* ((fl (flow 65536))
+         (r0 (put-tracked (map) 0 (w/new-stream 0 65536 65536) "idle-0"))
+         (r1 (put-tracked (car r0) (cdr r0) (w/new-stream 4 0 65536) "idle-4"))
+         (r2 (put-tracked (car r1) (cdr r1) (w/new-stream 8 0 65536) "idle-8"))
+         (s0a (qtx/stream-append-tx (get (car r2) 0) "" nil))
+         (r3 (put-tracked (car r2) (cdr r2) s0a "empty-nonfin"))
+         (s0b (qtx/stream-append-tx s0a "payload-123456" nil))
+         (r4 (put-tracked (car r3) (cdr r3) s0b "send-data"))
+         (s0c (qtx/stream-append-tx s0b "tail" nil))
+         (r5 (put-tracked (car r4) (cdr r4) s0c "send-more"))
+         (f1 (qtx/fill-one-stream s0c fl 0 (fx+ (hdr 0 0) 6)))
+         (r6 (put-tracked (car r5) (cdr r5) (qtx/fillstep-st f1) "partial-send"))
+         (fblk (qtx/fill-one-stream (qtx/fillstep-st f1) (flow 0) 0 1200))
+         (f2 (qtx/fill-one-stream (qtx/fillstep-st f1) (qtx/fillstep-fl f1) 0 1200))
+         (r7 (put-tracked (car r6) (cdr r6) (qtx/fillstep-st f2) "drain-nonfin"))
+         (s0f (qtx/stream-append-tx (qtx/fillstep-st f2) "" t))
+         (r8 (put-tracked (car r7) (cdr r7) s0f "fin-only"))
+         (f3 (qtx/fill-one-stream s0f (qtx/fillstep-fl f2) 0 1200))
+         (r9 (put-tracked (car r8) (cdr r8) (qtx/fillstep-st f3) "fin-sent"))
+         (s4 (qtx/stream-append-tx (get (car r9) 4) "blocked" nil))
+         (r10 (put-tracked (car r9) (cdr r9) s4 "fc-data"))
+         (s8 (qtx/stream-append-tx (get (car r10) 8) "" t))
+         (r11 (put-tracked (car r10) (cdr r10) s8 "fc-fin"))
+         (s4r (qtx/stream-reset-tx s4))
+         (r12 (put-tracked (car r11) (cdr r11) s4r "reset-stream"))
+         (r13 (put-tracked (car r12) (cdr r12) (qtx/stream-reset-tx s4r) "reset-dup"))
+         (r14 (del-tracked (car r13) (cdr r13) 0 "del-done"))
+         (r15 (del-tracked (car r14) (cdr r14) 4 "del-reset"))
+         (r16 (del-tracked (car r15) (cdr r15) 999 "del-missing"))
+         (r17 (del-tracked (car r16) (cdr r16) 8 "del-sendable"))
+         (pkt (w/sn-put (w/SnTip) (w/make-qsent 1 10 100 (list (q/FPing))))))
+    (check "empty non-FIN keeps count 0; send sets 1; partial keeps 1"
+      (and (fx= (cdr r3) 0) (fx= (cdr r4) 1) (fx= (cdr r5) 1) (fx= (cdr r6) 1)))
+    (check "FC-blocked fillstep fails while tx-sendable-n stays 1"
+      (and (not (qtx/fillstep-ok fblk))
+           (not (qcc/close-tx-drained (w/sidq-empty) nil (w/SnTip) (cdr r6)))))
+    (check "non-FIN drain drops count to 0; FIN-only sets 1; FIN-sent drops to 0"
+      (and (fx= (cdr r7) 0) (fx= (cdr r8) 1) (fx= (cdr r9) 0)))
+    (check "multi FC-blocked sets 2; RESET_STREAM drops to 1; del-sendable to 0"
+      (and (fx= (cdr r11) 2) (fx= (cdr r12) 1) (fx= (cdr r13) 1) (fx= (cdr r17) 0)))
+    (check "close-tx-drained true when sendq, pend, sent and sendable-n all 0"
+      (qcc/close-tx-drained (w/sidq-empty) nil (w/SnTip) 0))
+    (check "close-tx-drained false when sendq non-empty"
+      (not (qcc/close-tx-drained (w/sidq-single 0) nil (w/SnTip) 0)))
+    (check "close-tx-drained false when pending frames non-empty"
+      (not (qcc/close-tx-drained (w/sidq-empty) (list (q/FPing)) (w/SnTip) 0)))
+    (check "close-tx-drained false when in-flight SentTree non-empty"
+      (not (qcc/close-tx-drained (w/sidq-empty) nil pkt 0)))
+    (check "close-tx-drained false when FC-blocked stream count > 0"
+      (and (not (qcc/close-tx-drained (w/sidq-empty) nil (w/SnTip) 1))
+           (not (qcc/close-tx-drained (w/sidq-empty) nil (w/SnTip) 2))))
+    9))
+
+;; Build a deterministic payload of n bytes by repeating slices of src (64 KiB).
+(def- make-payload-loop ((src str) (left i64) (i i64) (acc (list str))) -> str
+  (if (fx<= left 0) (bytes-concat (reverse acc))
+    (let* ((k (w/imin left 32768))
+           (o (fxmod (fx* i 4099) 32768)))
+      (make-payload-loop src (fx- left k) (fx+ i 1) (cons (sub src o (fx+ o k)) acc)))))
+
+;; Deterministic non-uniform payload of exact byte length n.
+(def- make-payload ((src str) (n i64)) -> str (make-payload-loop src n 0 nil))
+
+;; Read stream sid after optional delay-ms, reporting (Got sid sha256 len fin) to to.
+(def- read-sid-delayed ((c q/QuicConn) (sid i64) (delay-ms i64) (to (pid Report)))
+  -> bool (!io !actors)
+  (if (fx< sid 0) (progn (send to (Got -1 "" 0 nil)) nil)
+    (progn
+      (if (fx> delay-ms 0) (recv-match ((:after delay-ms) t)) t)
+      (let* ((r (read-all c sid nil))
+             (body (bytes-concat (reverse (car r)))))
+        (send to (Got sid (sha256 body) (len body) (cdr r)))
+        t))))
+
+;; Accept one stream and read it after optional delay-ms.
+(def- read-one-delayed ((c q/QuicConn) (delay-ms i64) (to (pid Report)))
+  -> bool (!io !actors)
+  (read-sid-delayed c (q/quic-accept-stream c 10000) delay-ms to))
+
+;; Accept peer streams until want is returned (or < 0 on error).
+(def- accept-sid ((c q/QuicConn) (want i64)) -> i64 (!io !actors)
+  (let ((s (q/quic-accept-stream c 10000)))
+    (if (or (fx< s 0) (fx= s want)) s (accept-sid c want))))
+
+;; Open k idle bidirectional streams on c and assert each succeeds.
+(def- open-idle-n ((c q/QuicConn) (k i64)) -> bool (!io !actors)
+  (cond
+    ((fx<= k 0) t)
+    ((fx< (q/quic-open-stream c t) 0) nil)
+    (t (open-idle-n c (fx- k 1)))))
+
+;; Live client->server FC-blocked transfer on shared listener l + immediate quic-close.
+(def- close-fc-c2s ((l q/QuicListener) (id q/QuicIdentity) (src str) (label str)
+                    (md i64) (msd i64) (n i64) (delay-ms i64) (fin bool)
+                    (async bool) (drop-every i64)) -> i64 (!io !actors !fs-ro)
+  (let* ((ccfg0 (q/quic-config-with-windows
+                  (q/quic-client-config (q/quicidentity-pub id) "cfc") md msd))
+         (ccfg (if (fx> drop-every 0) (q/quic-config-with-drop ccfg0 drop-every) ccfg0))
+         (me (self))
+         (_srv (spawn (lambda ()
+                        (let ((sc (q/quic-accept l 10000)))
+                          (if (null sc) (send me (Got -2 "" 0 nil))
+                            (read-one-delayed sc delay-ms me)))) nil))
+         (cc (need (cat label ": connect")
+               (q/quic-connect "127.0.0.1" (q/quic-listener-port l) ccfg 10000)))
+         (want (make-payload src n))
+         (sid (q/quic-open-stream cc t))
+         (_o (check (cat label ": open") (fx>= sid 0)))
+         (_s (check (cat label ": send")
+               (if async (q/quic-stream-send-async cc sid want fin)
+                 (q/quic-stream-send cc sid want fin))))
+         (_cl (check (cat label ": close") (q/quic-close cc 0 "done"))))
+    (recv-match
+      ((Got s h m f)
+       (check (cat label ": got " (str m) "/" (str n) " fin=" (if f "t" "nil"))
+         (and (fx= s sid) (fx= m n) (equal h (sha256 want)) (if fin f (not f))))
+       m)
+      ((:after 15000) (error (cat "w14b: " label ": timed out"))))))
+
+;; Multi-stream conn FC-blocked close on shared listener l.
+(def- close-fc-multi ((l q/QuicListener) (id q/QuicIdentity) (src str))
+  -> i64 (!io !actors !fs-ro)
+  (let* ((ccfg (q/quic-config-with-windows
+                 (q/quic-client-config (q/quicidentity-pub id) "cfc") 16384 131072))
+         (me (self))
+         (_srv (spawn (lambda ()
+                        (let ((sc (q/quic-accept l 10000)))
+                          (if (null sc) (send me (Got -2 "" 0 nil))
+                            (progn (read-one-delayed sc 0 me)
+                                   (read-one-delayed sc 80 me))))) nil))
+         (cc (need "multi: connect"
+               (q/quic-connect "127.0.0.1" (q/quic-listener-port l) ccfg 10000)))
+         (w0 (make-payload src 1024))
+         (w1 (make-payload src 98304))
+         (s0 (q/quic-open-stream cc t))
+         (s1 (q/quic-open-stream cc t))
+         (_a (check "multi: sends"
+               (and (q/quic-stream-send cc s0 w0 t) (q/quic-stream-send cc s1 w1 t))))
+         (_c (check "multi: close" (q/quic-close cc 0 "done")))
+         (r0 (recv-match
+               ((Got s h m f) (and (fx= s s0) f (fx= m 1024) (equal h (sha256 w0))))
+               ((:after 15000) nil)))
+         (r1 (recv-match
+               ((Got s h m f) (and (fx= s s1) f (fx= m 98304) (equal h (sha256 w1))))
+               ((:after 15000) nil))))
+    (check "multi: both streams byte-exact with FIN" (and r0 r1))
+    (fx+ 1024 98304)))
+
+;; Server->client FC-blocked transfer + immediate server quic-close (asserts both bools).
+(def- close-fc-s2c ((l q/QuicListener) (id q/QuicIdentity) (src str))
+  -> i64 (!io !actors !fs-ro)
+  (let* ((ccfg (q/quic-config-with-windows
+                 (q/quic-client-config (q/quicidentity-pub id) "cfc") 65536 16384))
+         (want (make-payload src 98304))
+         (me (self))
+         (_srv (spawn (lambda ()
+                        (let ((sc (q/quic-accept l 10000)))
+                          (if (null sc) (send me (Got -2 "" 0 nil))
+                            (let* ((sid (q/quic-open-stream sc t))
+                                   (ok (and (q/quic-stream-send sc sid want t)
+                                            (q/quic-close sc 0 "srv-done"))))
+                              (send me (Got sid "" 0 ok)))))) nil))
+         (cc (need "s2c: connect"
+               (q/quic-connect "127.0.0.1" (q/quic-listener-port l) ccfg 10000)))
+         (csid (q/quic-accept-stream cc 10000))
+         (_d (recv-match ((:after 80) t)))
+         (r (read-all cc csid nil))
+         (body (bytes-concat (reverse (car r))))
+         (srv-ok (recv-match
+                   ((Got s _ _ ok) (and (fx= s csid) ok))
+                   ((:after 15000) nil))))
+    (check "s2c: client got full payload + FIN and server send/close ok"
+      (and srv-ok (cdr r) (fx= (len body) 98304) (equal (sha256 body) (sha256 want))))
+    (check "s2c: client close" (q/quic-close cc 0 "cli-done"))
+    (len body)))
+
+;; Fast paths on shared listener l: idle stream, STOP_SENDING, RESET_STREAM, FIN-only.
+(def- close-fc-fast-paths ((l q/QuicListener) (id q/QuicIdentity) (src str))
+  -> i64 (!io !actors !fs-ro)
+  (let* ((ccfg (q/quic-config-with-windows
+                 (q/quic-client-config (q/quicidentity-pub id) "cfc") 65536 16384))
+         (me (self))
+         (_s1 (spawn (lambda ()
+                       (let ((sc (q/quic-accept l 10000)))
+                         (if (null sc) (send me (Got -1 "" 0 nil))
+                           (let* ((sid (q/quic-accept-stream sc 10000))
+                                  (r (q/quic-stream-recv sc sid 10000)))
+                             (send me (Got sid "" (if (null r) -1 (len (car r))) t))))))
+                nil))
+         (c1 (need "idle: connect"
+               (q/quic-connect "127.0.0.1" (q/quic-listener-port l) ccfg 10000)))
+         (sid1 (q/quic-open-stream c1 t))
+         (_w1 (check "idle: send non-FIN" (q/quic-stream-send c1 sid1 "hello-ctl" nil)))
+         (_r1 (check "idle: peer read"
+                (recv-match ((Got s _ n ok) (and ok (fx= s sid1) (fx= n 9)))
+                  ((:after 10000) nil))))
+         (t0 (sys-time-ns))
+         (_c1 (check "idle: close ok" (q/quic-close c1 0 "idle-done")))
+         (ms1 (fx/ (fx- (sys-time-ns) t0) 1000000))
+         (_k1 (check (cat "idle stream closed in " (str ms1) " ms (< 1500 ms)")
+                (fx< ms1 1500)))
+         (_s2 (spawn (lambda ()
+                       (let ((sc (q/quic-accept l 10000)))
+                         (if (null sc) nil
+                           (let ((sid (q/quic-accept-stream sc 10000)))
+                             (recv-match ((:after 60) t))
+                             (q/quic-stream-abort sc sid 77))))) nil))
+         (c2 (need "abort: connect"
+               (q/quic-connect "127.0.0.1" (q/quic-listener-port l) ccfg 10000)))
+         (sid2 (q/quic-open-stream c2 t))
+         (_w2 (check "abort: send big"
+                (q/quic-stream-send c2 sid2 (make-payload src 131072) t)))
+         (t1 (sys-time-ns))
+         (_c2 (check "abort: close ok" (q/quic-close c2 0 "abort-done")))
+         (ms2 (fx/ (fx- (sys-time-ns) t1) 1000000))
+         (_k2 (check (cat "STOP_SENDING unblocked close in " (str ms2) " ms (< 1500 ms)")
+                (fx< ms2 1500)))
+         (_s3 (spawn (lambda ()
+                       (let ((sc (q/quic-accept l 10000)))
+                         (if (null sc) nil
+                           (progn (q/quic-accept-stream sc 10000)
+                                  (recv-match ((:after 1000) t)))))) nil))
+         (c3 (need "reset: connect"
+               (q/quic-connect "127.0.0.1" (q/quic-listener-port l) ccfg 10000)))
+         (sid3 (q/quic-open-stream c3 t))
+         (_w3 (check "reset: send big"
+                (q/quic-stream-send c3 sid3 (make-payload src 131072) t)))
+         (_rs (check "reset: local RESET_STREAM" (q/quic-stream-reset c3 sid3 55)))
+         (t2 (sys-time-ns))
+         (_c3 (check "reset: close ok" (q/quic-close c3 0 "rst-done")))
+         (ms3 (fx/ (fx- (sys-time-ns) t2) 1000000))
+         (_k3 (check (cat "RESET_STREAM unblocked close in " (str ms3) " ms (< 1500 ms)")
+                (fx< ms3 1500)))
+         (_s4 (spawn (lambda ()
+                       (let ((sc (q/quic-accept l 10000)))
+                         (if (null sc) (send me (Got -2 "" 0 nil))
+                           (read-one-delayed sc 0 me)))) nil))
+         (c4 (need "fin-only: connect"
+               (q/quic-connect "127.0.0.1" (q/quic-listener-port l) ccfg 10000)))
+         (sid4 (q/quic-open-stream c4 t))
+         (_w4 (check "fin-only: send" (q/quic-stream-send c4 sid4 "" t)))
+         (_c4 (check "fin-only: close" (q/quic-close c4 0 "fin-done")))
+         (_r4 (check "fin-only: peer received 0 bytes + FIN"
+                (recv-match ((Got s _ m f) (and (fx= s sid4) (fx= m 0) f))
+                  ((:after 10000) nil)))))
+    (fx+ (fx+ ms1 ms2) ms3)))
+
+;; Live 64 idle open streams + 1 FC-blocked stream in the middle + immediate quic-close.
+(def- close-fc-many-idle ((l q/QuicListener) (id q/QuicIdentity) (src str))
+  -> i64 (!io !actors !fs-ro)
+  (let* ((ccfg (q/quic-config-with-windows
+                 (q/quic-client-config (q/quicidentity-pub id) "cfc") 65536 16384))
+         (want (make-payload src 98304))
+         (me (self))
+         (_srv (spawn (lambda ()
+                        (let ((sc (q/quic-accept l 10000)))
+                          (if (null sc) (send me (Got -2 "" 0 nil))
+                            (read-sid-delayed sc (accept-sid sc 128) 60 me)))) nil))
+         (cc (need "many-idle: connect"
+               (q/quic-connect "127.0.0.1" (q/quic-listener-port l) ccfg 10000)))
+         (_i1 (check "many-idle: open 32 idle before" (open-idle-n cc 32)))
+         (sid (q/quic-open-stream cc t))
+         (_i2 (check "many-idle: open 32 idle after" (open-idle-n cc 32)))
+         (_o (check "many-idle: target sid is 128" (fx= sid 128)))
+         (_s (check "many-idle: send" (q/quic-stream-send cc sid want t)))
+         (_cl (check "many-idle: close" (q/quic-close cc 0 "done"))))
+    (recv-match
+      ((Got s h m f)
+       (check "many-idle: FC-blocked stream byte-exact with FIN"
+         (and (fx= s sid) f (fx= m 98304) (equal h (sha256 want))))
+       m)
+      ((:after 15000) (error "w14b: many-idle: timed out")))))
+
+;; Run client->stalled-server 2 s deadline and server->stalled-client 4 s listener close
+;; concurrently so both paths are verified in ~3 s wall time.
+(def- close-fc-stalled-both ((l-a q/QuicListener) (id q/QuicIdentity) (src str))
+  -> i64 (!io !actors !fs-ro)
+  (let* ((scfg (q/quic-config-with-windows (q/quic-server-config id "cfcl") 65536 16384))
+         (ccfg-a (q/quic-config-with-windows
+                   (q/quic-client-config (q/quicidentity-pub id) "cfc") 65536 16384))
+         (ccfg-l (q/quic-config-with-windows
+                   (q/quic-client-config (q/quicidentity-pub id) "cfcl") 65536 16384))
+         (l-st (need "stall-lst: listen" (q/quic-listen "127.0.0.1" 0 scfg)))
+         (big (make-payload src 131072))
+         (me (self))
+         (_s1 (spawn (lambda ()
+                       (let ((sc (q/quic-accept l-a 10000)))
+                         (if (null sc) nil
+                           (progn (q/quic-accept-stream sc 10000)
+                                  (recv-match ((:after 2500) t)))))) nil))
+         (_c1 (spawn (lambda ()
+                       (let ((cc (q/quic-connect "127.0.0.1"
+                                   (q/quic-listener-port l-a) ccfg-a 10000)))
+                         (if (null cc) (send me (Got 1 "" 0 nil))
+                           (let* ((sid (q/quic-open-stream cc t))
+                                  (sw (q/quic-stream-send cc sid big t))
+                                  (t0 (sys-time-ns))
+                                  (ok (and sw (q/quic-close cc 0 "stall-done")))
+                                  (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+                             (send me (Got 1 "" ms ok)))))) nil))
+         (_s2 (spawn (lambda ()
+                       (let ((sc (q/quic-accept l-st 10000)))
+                         (if (null sc) (send me (Got 2 "" -1 nil))
+                           (let* ((sid (q/quic-open-stream sc t))
+                                  (ok (q/quic-stream-send sc sid big t)))
+                             (send me (Got 2 "" sid ok)))))) nil))
+         (c-st (need "stall-lst: connect"
+                 (q/quic-connect "127.0.0.1" (q/quic-listener-port l-st) ccfg-l 10000)))
+         (_cs (check "stall-lst: client accepted stream"
+                (fx>= (q/quic-accept-stream c-st 10000) 0)))
+         (_q2 (check "stall-lst: server queued FC-blocked data"
+                (recv-match ((Got k _ _ ok) :when (fx= k 2) ok) ((:after 10000) nil))))
+         (tl0 (sys-time-ns))
+         (l-ok (q/quic-listener-close l-st))
+         (lms (fx/ (fx- (sys-time-ns) tl0) 1000000))
+         (_cl (q/quic-close c-st 0 "done"))
+         (cms (recv-match
+                ((Got k _ ms ok) :when (fx= k 1)
+                 (check (cat "stall: client close " (str ms) " ms in [1500, 8000]")
+                   (and ok (fx>= ms 1500) (fx<= ms 8000)))
+                 ms)
+                ((:after 12000) (error "w14b: stall: client close timed out")))))
+    (check (cat "stall-lst: listener clean close in " (str lms) " ms in [2200, 6000]")
+      (and l-ok (fx>= lms 2200) (fx<= lms 6000)))
+    (fx+ cms lms)))
+
+;; Run k default-window 1 MiB FIN + immediate quic-close transfers on shared listener l.
+(def- close-fc-default-loop ((l q/QuicListener) (id q/QuicIdentity) (src str)
+                             (k i64) (acc i64)) -> i64 (!io !actors !fs-ro)
+  (if (fx<= k 0) acc
+    (close-fc-default-loop l id src (fx- k 1)
+      (fx+ acc (close-fc-c2s l id src (cat "default-1MiB#" (str k))
+                 1048576 262144 1048576 0 t nil 0)))))
+
+;; Full regression + mutation-killing suite for quic-close with FC-blocked streams.
+(def- close-fc-checks ((id q/QuicIdentity) (src str)) -> i64 (!io !actors !fs-ro)
+  (let* ((u (fx+ (close-fc-unit-checks) (close-fc-o1-scale-check)))
+         (sc-c (q/quic-config-with-windows (q/quic-server-config id "cfc") 1048576 262144))
+         (sc-b (q/quic-config-with-windows (q/quic-server-config id "cfc") 16384 131072))
+         (sc-a (q/quic-config-with-windows (q/quic-server-config id "cfc") 65536 16384))
+         (l-c (need "l-c: listen" (q/quic-listen "127.0.0.1" 0 sc-c)))
+         (l-b (need "l-b: listen" (q/quic-listen "127.0.0.1" 0 sc-b)))
+         (l-a (need "l-a: listen" (q/quic-listen "127.0.0.1" 0 sc-a)))
+         (_1 (close-fc-default-loop l-c id src 5 0))
+         (_2 (close-fc-c2s l-b id src "conn-FC delayed" 16384 131072 131072 80 t nil 0))
+         (_3 (close-fc-multi l-b id src))
+         (_4 (close-fc-c2s l-a id src "stream-FC delayed" 65536 16384 131072 80 t nil 0))
+         (_5 (close-fc-c2s l-a id src "async-FC delayed" 65536 16384 131072 80 t t 0))
+         (_6 (close-fc-c2s l-a id src "non-FIN FC delayed" 65536 16384 98304 80 nil nil 0))
+         (_7 (close-fc-c2s l-a id src "lossy-FC close" 65536 16384 65536 0 t nil 9))
+         (_8 (close-fc-s2c l-a id src))
+         (_9 (close-fc-fast-paths l-a id src))
+         (_10 (close-fc-many-idle l-a id src))
+         (_11 (close-fc-stalled-both l-a id src)))
+    (check "l-c: clean close" (q/quic-listener-close l-c))
+    (check "l-b: clean close" (q/quic-listener-close l-b))
+    (check "l-a: clean close" (q/quic-listener-close l-a))
+    (fx+ u 18)))
+
 ;; Entry point: pure queue checks first, then live QUIC and HTTP/3 transfers.
 (def xa-cli-main () -> i64 (!io !actors !fs-ro)
   (let* ((src (noise))
@@ -365,7 +802,10 @@
          (sn (sent-checks 11 60 0))
          (id (q/quic-new-identity))
          (qm (quic-checks id src))
-         (hm (h3-checks id src)))
-    (print (cat "PASS t_w14b_quic_tx_chunked frames=" (str rooms) "," (str big-rooms) " edge=" (str edge) " abort=" (str ab)
-                 " scale-x10=" (str sc) " sent=" (str sn) " quic-ms=" (str qm) " h3-ms=" (str hm)))
+         (hm (h3-checks id src))
+         (cfc (close-fc-checks id src)))
+    (print (cat "PASS t_w14b_quic_tx_chunked frames=" (str rooms) "," (str big-rooms)
+                " edge=" (str edge) " abort=" (str ab) " scale-x10=" (str sc)
+                " sent=" (str sn) " quic-ms=" (str qm) " h3-ms=" (str hm)
+                " close-fc=" (str cfc)))
     0))
