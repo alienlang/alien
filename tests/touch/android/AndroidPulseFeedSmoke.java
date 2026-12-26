@@ -705,7 +705,7 @@ public final class AndroidPulseFeedSmoke {
         try {
             for (int i = 0; i < 60; i++) {
                 byte[] badBc = i < 25 ? Arrays.copyOf(counterBc, i) : counterBc.clone();
-                if (i >= 25) badBc[randInt(rng, Math.min(48, badBc.length))] ^= 0xFF;
+                if (i >= 25) badBc[randInt(rng, Math.min(48, badBc.length))] ^= -1;
                 check(nativeLoadBytecode(h, badBc) != AM_OK || i >= 25, "truncated AMBC");
             }
         } finally { check(nativeDestroy(h) == AM_OK, "destroy ambc fuzz"); }

@@ -455,11 +455,11 @@
   (let* ((ldir (cat dir "/java-push-loop"))
          (_m (sh/mkdir-p ldir))
          (cp (cat ldir ":" cls ":" jar))
-         (c1 (sh/exec-cmd (list javac "--release" "8" "-Xlint:all" "-Werror" "-d" ldir
+         (c1 (sh/exec-cmd (list javac "--release" "8" "-Xlint:all,-options" "-Werror" "-d" ldir
                                 "tests/touch/wave3_loader_test/android/os/Handler.java"
                                 "tests/touch/wave3_loader_test/android/os/Looper.java") ""))
          (c2 (if (= (at c1 0) 0)
-               (sh/exec-cmd (list javac "--release" "8" "-Xlint:all" "-Werror" "-cp" cp "-d" ldir
+               (sh/exec-cmd (list javac "--release" "8" "-Xlint:all,-options" "-Werror" "-cp" cp "-d" ldir
                                   "tests/touch/android/AlienDevPushClientLoopCheck.java") "")
                c1))
          (r (if (= (at c2 0) 0)
@@ -468,8 +468,8 @@
     (result "AlienDevPushClient connect loop: stalled handshakes time out, refusals back off, a verified frame resets it"
             r (and (= (at r 0) 0) (s/contains (at r 1) "PASS_AMDV_JVM_LOOP")))))
 
-;; Compile AlienDevPushClient.java under --release 8 -Xlint:all -Werror, verify AMDV framing and, given the
-;; reference peer, run the live AMDV v2 session and the connect-loop check against its push hub.
+;; Compile AlienDevPushClient.java under --release 8 -Xlint:all,-options -Werror (JDK 21 calls release 8 itself
+;; obsolete; every code lint stays an error), verify AMDV framing and, given the reference peer, run the live session.
 (def- android-push-client-check ((dir str) (tool (? str)) (timeout str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((sdk (sh/getenv-or "ANDROID_HOME" ""))
          (jdk (sh/getenv-or "JAVA_HOME" ""))
@@ -481,14 +481,16 @@
       (let* ((cls (cat dir "/java-push"))
              (hsrc (cat dir "/AmdvFrameCheck.java"))
              (_m (sh/mkdir-p cls))
-             (c1 (sh/exec-cmd (list javac "--release" "8" "-Xlint:all" "-Werror" "-cp" jar
+             (c1 (sh/exec-cmd (list javac "--release" "8" "-Xlint:all,-options" "-Werror" "-cp" jar
                                     "-sourcepath" "ext/touch/android/src/main/java" "-d" cls
                                     "ext/touch/android/sdk/java/com/alien/touch/sdk/AlienDevPushClient.java") ""))
-             (f1 (result "AlienDevPushClient.java compiles with --release 8 -Xlint:all -Werror" c1 (= (at c1 0) 0))))
+             (f1 (result (cat "AlienDevPushClient.java compiles with --release 8 "
+                              "-Xlint:all,-options -Werror")
+                         c1 (= (at c1 0) 0))))
         (if (or (not (= f1 0)) (null java) (not (sh/exec-p java))) f1
           (progn
             (write-file hsrc (java-frame-harness))
-            (let* ((c2 (sh/exec-cmd (list javac "--release" "8" "-Xlint:all" "-Werror" "-cp" (cat cls ":" jar)
+            (let* ((c2 (sh/exec-cmd (list javac "--release" "8" "-Xlint:all,-options" "-Werror" "-cp" (cat cls ":" jar)
                                           "-d" cls hsrc) ""))
                    (live (if (null tool) nil (list tool dir)))
                    (want (if (null tool) "PASS_AMDV_JVM" "PASS_AMDV_JVM_LIVE"))

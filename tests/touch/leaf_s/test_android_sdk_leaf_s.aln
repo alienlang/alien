@@ -1799,7 +1799,15 @@
 ;; Return part 3 of the live JVM test runner (3-pass ThreadMXBean 0-alloc gates + CRC PNG writer).
 (def- jvm-runner-part-3 () -> str
   (j-code!
-    "  @SuppressWarnings(\"deprecation\")"
+    "  /* ThreadMXBean needs the JVM's actual ID; resolve it outside the allocation measurements. */"
+    "  private static long currentThreadId() {"
+    "    try {"
+    "      try { return (Long) Thread.class.getMethod(\"threadId\").invoke(Thread.currentThread()); }"
+    "      catch (NoSuchMethodException e) {"
+    "        return (Long) Thread.class.getMethod(\"getId\").invoke(Thread.currentThread());"
+    "      }"
+    "    } catch (ReflectiveOperationException e) { throw new AssertionError(e); }"
+    "  }"
     "  private static void runZeroAllocGates(AndroidViewBackend b, AlienLayoutViewGroup lg) {"
     "    android.view.View imgV = b.getMountedView(25);"
     "    android.view.ViewOutlineProvider origOut = imgV.getOutlineProvider();"
@@ -1823,7 +1831,7 @@
     (:chk ("stmx.isThreadAllocatedMemorySupported()" "ThreadAllocatedMemory supported"))
     "    if (!stmx.isThreadAllocatedMemoryEnabled()) stmx.setThreadAllocatedMemoryEnabled(true);"
     (:chk ("stmx.isThreadAllocatedMemoryEnabled()" "ThreadAllocatedMemory enabled"))
-    "    long tid = Thread.currentThread().getId();"
+    "    long tid = currentThreadId();"
     "    for (int w = 0; w < 10; w++) chk(stmx.getThreadAllocatedBytes(tid) >= 0L, \"meter >= 0\");"
     "    long m0 = stmx.getThreadAllocatedBytes(tid), m1 = stmx.getThreadAllocatedBytes(tid);"
     (:chk ("m0 >= 0L && m1 >= m0" "meter monotonic >= 0"))

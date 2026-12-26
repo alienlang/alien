@@ -13,7 +13,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.HttpURLConnection;
-import java.net.URL;
+import java.net.URI;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -466,8 +466,7 @@ final class AndroidWave3ImageLoader {
         }
         HttpURLConnection conn = null;
         try {
-            URL url = new URL(canonicalSource);
-            conn = (HttpURLConnection) url.openConnection();
+            conn = (HttpURLConnection) URI.create(canonicalSource).toURL().openConnection();
             conn.setInstanceFollowRedirects(false);
             conn.setUseCaches(false);
             conn.setConnectTimeout(5000);
