@@ -731,7 +731,9 @@
                (lo (if fwd o0 o2))
                (ok-align (and (or fwd rev) (fx= (fxand lo 7) 0)))
                (q (if ok-align (/ lo 8) 999))
-               (ok-base (and ok-align (fx>= q -64) (fx<= q 63) (xa-be-a64-p3-pair-st-ok-p b lo sp-fsz))))
+               (ok-base (and ok-align (fx>= q -64) (fx<= q 63)
+                             (xa-be-a64-p3-pair-st-ok-p b lo sp-fsz)
+                             (not (and (fx= b 29) (fx>= lo -32) (fx<= lo 8))))))
           (cond
             ((not ok-base) nil)
             ;; Case 1: `r0 == r2` in `{16, 17}`, `i1` writes `treg` -> retarget `i1` to `otreg`, emit `stp-off` of `treg` and `otreg`.

@@ -1,0 +1,925 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/aarch64/a64_peep_opt_test.aln -- AArch64 post-RA peephole regression & fuzz suite:
+;;; 1) Targeted positive & negative MIR pins for tst/and -> tbz/tbnz, redundant zero/sign-ext elimination,
+;;;    intra-block frame/stack store->load forwarding & reload elimination, ldp/stp pairing, and O(N) scaling.
+;;; 2) 5,200 randomized MIR adversarial soundness fuzz programs verified against an exact AArch64 MIR interpreter
+;;;    (GPRs x0..x28, x29, sp, xzr, FP d0..d7 + upper-64 SIMD zeroing tags, NZCV flags, byte-addressed memory).
+;;; 3) End-to-end AArch64 -O1/-O2/-Os/GC64K vs x86-64 parity under qemu-aarch64 + --verify-ir + >=32KiB tbz-far ELF check.
+;;; Usage: [ALIEN=...] [COMPILER=...] ./tests/multi_target/aarch64/a64_peep_opt_test.aln [work-dir]
+
+(import str :as s)
+(import sh :as sh)
+(import mt_test_helpers :only (env-or find-qemu-a64-or-nil join-path no-skip-strict-mode-p run-cmd))
+
+;; Deterministic 29-bit LCG + xorshift PRNG (strictly within 61-bit signed fixnums) returning `(val . next-seed)`.
+(def- prng-step ((seed i64)) -> (pair i64 i64)
+  (let* ((s (fxand seed 536870911))
+         (x0 (fxand (fx+ (fx* s 1103515245) 12345) 536870911))
+         (x1 (fxxor x0 (fxshr x0 13)))
+         (x2 (fxand (fx+ (fx* x1 1664525) 1013904223) 536870911)))
+    (cons x2 (if (fx= x2 0) 987654321 x2))))
+
+;; Return non-negative pseudo-random integer in `[0, bound)` paired with next seed.
+(def- prng-mod ((seed i64) (bound i64)) -> (pair i64 i64)
+  (let* ((r (prng-step seed)) (v (car r)))
+    (cons (fxmod (if (fx< v 0) (fx- 0 v) v) bound) (cdr r))))
+
+;; Fail immediately with diagnostic message when `ok` is false.
+(def- must ((ok bool) (msg str)) -> nil
+  (if ok nil (error (cat "FAIL: " msg))))
+
+;; True when IR instruction list `ir` contains at least one instruction with opcode `op`.
+(def- ir-has-op-p (ir op) -> bool
+  (cond ((null ir) nil) ((eq (car (car ir)) op) t) (t (ir-has-op-p (cdr ir) op))))
+
+;; True when IR instruction list `ir` contains an instruction `equal` to `pat`.
+(def- ir-has-exact-p (ir pat) -> bool
+  (cond ((null ir) nil) ((equal (car ir) pat) t) (t (ir-has-exact-p (cdr ir) pat))))
+
+;; Count instructions in `ir` whose opcode equals `op`.
+(def- ir-count-op (ir op (acc i64)) -> i64
+  (cond ((null ir) acc) ((eq (car (car ir)) op) (ir-count-op (cdr ir) op (fx+ acc 1))) (t (ir-count-op (cdr ir) op acc))))
+
+;; ============================================================================
+;; Part 1: Exact Pure-Alien AArch64 MIR Semantic Interpreter (for 5,200+ Fuzzing)
+;; ============================================================================
+
+;; Read GPR `r` (`0..30`, `31` -> 0 for `xzr` or `sp` when `sp-p` is true) from reg map `regs`.
+(def- sim-gpr ((regs map) (r i64) (sp-p bool)) -> i64
+  (cond
+    ((fx= r 31)
+     (if (and sp-p (has regs 31))
+       (get regs 31)
+       0))
+    ((and (fx>= r 0) (fx<= r 30)) (if (has regs r) (get regs r) 0))
+    (t 0)))
+
+;; Update reg map `regs` setting `r` to `v` (ignoring writes to `xzr` when `sp-p` is false).
+(def- sim-set-gpr ((regs map) (r i64) (v i64) (sp-p bool)) -> map
+  (if (or (fx< r 0) (fx> r 31) (and (fx= r 31) (not sp-p))) regs (put regs r v)))
+
+;; Read FP reg `r` as `(val . hi-zero)` from FP map `fps`.
+(def- sim-fp ((fps map) (r i64))
+  (if (has fps r) (get fps r) (cons 0 nil)))
+
+;; Update FP map `fps` (`(val . upper-zero-p)` pairs) setting index `r`.
+(def- sim-set-fp ((fps map) (r i64) (v i64) (hi-zero bool)) -> map
+  (if (or (fx< r 0) (fx> r 31)) fps (put fps r (cons v hi-zero))))
+
+;; Read `n` little-endian bytes (`1, 2, 4, 8`) from byte map `mem` starting at `addr` (unwritten bytes default to deterministic hash).
+(def- sim-mem-rd-loop ((mem map) (addr i64) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let* ((a (fx+ addr i))
+           (b (if (has mem a) (get mem a) (fxand (fx+ (fx* a 73) 19) 255))))
+      (sim-mem-rd-loop mem addr (fx+ i 1) n (fxor acc (fxshl b (fx* i 8)))))))
+
+;; Write `n` little-endian bytes (`1, 2, 4, 8`) of `val` into byte map `mem` starting at `addr`.
+(def- sim-mem-wr-loop ((mem map) (addr i64) (val i64) (i i64) (n i64)) -> map
+  (if (fx>= i n)
+    mem
+    (sim-mem-wr-loop (put mem (fx+ addr i) (fxand (fxshr val (fx* i 8)) 255)) addr val (fx+ i 1) n)))
+
+;; Sign-extend `v` from bit position `w` (`0..59`) within Alien's signed fixnum domain.
+(def- sim-sext ((v i64) (w i64)) -> i64
+  (let* ((mask (fx- (fxshl 1 (fx+ w 1)) 1))
+         (lo (fxand v mask))
+         (sbit (fxshl 1 w)))
+    (if (not (fx= (fxand lo sbit) 0)) (fx- lo (fxshl 1 (fx+ w 1))) lo)))
+
+;; Compute 64-bit contiguous bitmask for `N=1` (`and-bm`/`tst-bm`) with `immr` and `imms` (restricted to fixnum-safe bits `0..58`).
+(def- sim-bm-mask ((immr i64) (imms i64)) -> i64
+  (let* ((w (fx+ imms 1))
+         (rot (if (fx= immr 0) 0 (fx- 64 immr)))
+         (ones (fx- (fxshl 1 w) 1)))
+    (if (fx= rot 63) (fxshl 1 59) (fxshl ones rot))))
+
+;; Replicate `elem` of width `esize` across bits `[pos..60)` (tail-recursive helper for ARMv8-A `N=0` logical immediates).
+(def- sim-bm0-rep ((elem i64) (esize i64) (pos i64) (acc i64)) -> i64
+  (if (fx>= pos 60)
+    acc
+    (let* ((rem (fx- 60 pos))
+           (part (if (fx< rem esize) (fxand elem (fx- (fxshl 1 rem) 1)) elem)))
+      (sim-bm0-rep elem esize (fx+ pos esize) (fxor acc (fxshl part pos))))))
+
+;; Exact ARMv8-A `N=0` logical-immediate decode returning `(low60-mask . bit63-set-p)`.
+(def- sim-bm0-decode ((immr i64) (imms i64))
+  (let* ((esize (cond ((fx< imms 32) 32) ((fx< imms 48) 16) ((fx< imms 56) 8) ((fx< imms 60) 4) (t 2)))
+         (smask (fx- esize 1))
+         (s (fxand imms smask))
+         (r (fxand immr smask))
+         (w (fx+ s 1))
+         (ones (fx- (fxshl 1 w) 1))
+         (emask (fx- (fxshl 1 esize) 1))
+         (elem (if (fx= r 0) ones (fxand (fxor (fxshr ones r) (fxshl ones (fx- esize r))) emask)))
+         (lo60 (sim-bm0-rep elem esize 0 0))
+         (hi63 (not (fx= (fxand elem (fxshl 1 (fx- esize 1))) 0))))
+    (cons lo60 hi63)))
+
+;; Evaluate AArch64 condition code `cc` against `(n z c v)` flag list.
+(def- sim-cc-p ((cc str) fl) -> bool
+  (let ((fn (nth 0 fl)) (fz (nth 1 fl)) (fc (nth 2 fl)) (fv (nth 3 fl)))
+    (cond
+      ((or (equal cc "eq") (equal cc "e")) fz)
+      ((equal cc "ne") (not fz))
+      ((or (equal cc "lt") (equal cc "l")) (not (eq fn fv)))
+      ((equal cc "ge") (eq fn fv))
+      ((equal cc "le") (or fz (not (eq fn fv))))
+      ((equal cc "gt") (and (not fz) (eq fn fv)))
+      ((equal cc "mi") fn)
+      ((equal cc "pl") (not fn))
+      ((or (equal cc "cs") (equal cc "hs")) fc)
+      ((or (equal cc "cc") (equal cc "lo")) (not fc))
+      (t nil))))
+
+;; Compute `(n z c v)` for subtraction `a - b` in signed/unsigned fixnum range.
+(def- sim-sub-flags ((a i64) (b i64))
+  (let* ((r (fx- a b))
+         (n (fx< r 0))
+         (z (fx= r 0))
+         (c (or (and (fx>= a 0) (fx>= b 0) (fx>= a b)) (and (fx< a 0) (fx>= b 0)) (and (fx< a 0) (fx< b 0) (fx>= a b)))))
+    (list n z c nil)))
+
+;; Build `(pc->ins map, lbl->pc map, count)` over instruction list `xs`.
+(def- sim-build-prog (xs (pc i64) (im map) (lm map))
+  (if (null xs)
+    (list im lm pc)
+    (let ((ins (car xs)))
+      (sim-build-prog (cdr xs) (fx+ pc 1) (put im pc ins)
+        (if (eq (car ins) 'lbl) (put lm (nth 1 ins) pc) lm)))))
+
+;; Execute memory/FP/atomic instruction `ins` returning `(regs fps fl mem)`.
+(def- sim-step-mem (ins (regs map) (fps map) fl (mem map))
+  (let ((op (car ins)))
+    (case op
+      ((ldr-x ldur-x)
+       (let ((v (sim-mem-rd-loop mem (fx+ (sim-gpr regs (nth 2 ins) t) (nth 3 ins)) 0 8 0)))
+         (list (sim-set-gpr regs (nth 1 ins) v nil) fps fl mem)))
+      ((ldr-w ldur-w)
+       (let ((v (sim-mem-rd-loop mem (fx+ (sim-gpr regs (nth 2 ins) t) (nth 3 ins)) 0 4 0)))
+         (list (sim-set-gpr regs (nth 1 ins) v nil) fps fl mem)))
+      ((ldr-h ldur-h)
+       (let ((v (sim-mem-rd-loop mem (fx+ (sim-gpr regs (nth 2 ins) t) (nth 3 ins)) 0 2 0)))
+         (list (sim-set-gpr regs (nth 1 ins) v nil) fps fl mem)))
+      ((ldr-b ldur-b)
+       (let ((v (sim-mem-rd-loop mem (fx+ (sim-gpr regs (nth 2 ins) t) (nth 3 ins)) 0 1 0)))
+         (list (sim-set-gpr regs (nth 1 ins) v nil) fps fl mem)))
+      ((ldrsb-x ldursb-x)
+       (let ((v (sim-sext (sim-mem-rd-loop mem (fx+ (sim-gpr regs (nth 2 ins) t) (nth 3 ins)) 0 1 0) 7)))
+         (list (sim-set-gpr regs (nth 1 ins) v nil) fps fl mem)))
+      ((ldrsh-x ldursh-x)
+       (let ((v (sim-sext (sim-mem-rd-loop mem (fx+ (sim-gpr regs (nth 2 ins) t) (nth 3 ins)) 0 2 0) 15)))
+         (list (sim-set-gpr regs (nth 1 ins) v nil) fps fl mem)))
+      ((ldrsw-x ldursw-x)
+       (let ((v (sim-sext (sim-mem-rd-loop mem (fx+ (sim-gpr regs (nth 2 ins) t) (nth 3 ins)) 0 4 0) 31)))
+         (list (sim-set-gpr regs (nth 1 ins) v nil) fps fl mem)))
+      (ldr-rb
+       (let ((v (sim-mem-rd-loop mem (fx+ (sim-gpr regs (nth 2 ins) t) (sim-gpr regs (nth 3 ins) nil)) 0 1 0)))
+         (list (sim-set-gpr regs (nth 1 ins) v nil) fps fl mem)))
+      ((str-x stur-x)
+       (let ((a (fx+ (sim-gpr regs (nth 2 ins) t) (nth 3 ins))) (v (sim-gpr regs (nth 1 ins) nil)))
+         (list regs fps fl (sim-mem-wr-loop mem a v 0 8))))
+      ((str-w stur-w)
+       (let ((a (fx+ (sim-gpr regs (nth 2 ins) t) (nth 3 ins))) (v (sim-gpr regs (nth 1 ins) nil)))
+         (list regs fps fl (sim-mem-wr-loop mem a v 0 4))))
+      ((str-b stur-b)
+       (let ((a (fx+ (sim-gpr regs (nth 2 ins) t) (nth 3 ins))) (v (sim-gpr regs (nth 1 ins) nil)))
+         (list regs fps fl (sim-mem-wr-loop mem a v 0 1))))
+      (ldp-off
+       (let* ((a (fx+ (sim-gpr regs (nth 3 ins) t) (fx* (nth 4 ins) 8)))
+              (v1 (sim-mem-rd-loop mem a 0 8 0)) (v2 (sim-mem-rd-loop mem (fx+ a 8) 0 8 0))
+              (r1 (sim-set-gpr regs (nth 1 ins) v1 nil)) (r2 (sim-set-gpr r1 (nth 2 ins) v2 nil)))
+         (list r2 fps fl mem)))
+      (stp-off
+       (let* ((a (fx+ (sim-gpr regs (nth 3 ins) t) (fx* (nth 4 ins) 8)))
+              (m1 (sim-mem-wr-loop mem a (sim-gpr regs (nth 1 ins) nil) 0 8))
+              (m2 (sim-mem-wr-loop m1 (fx+ a 8) (sim-gpr regs (nth 2 ins) nil) 0 8)))
+         (list regs fps fl m2)))
+      ((ldr-d ldur-d)
+       (let ((v (sim-mem-rd-loop mem (fx+ (sim-gpr regs (nth 2 ins) t) (nth 3 ins)) 0 8 0)))
+         (list regs (sim-set-fp fps (nth 1 ins) v t) fl mem)))
+      ((str-d stur-d)
+       (let ((a (fx+ (sim-gpr regs (nth 2 ins) t) (nth 3 ins))) (v (car (sim-fp fps (nth 1 ins)))))
+         (list regs fps fl (sim-mem-wr-loop mem a v 0 8))))
+      (ldp-d-off
+       (let* ((a (fx+ (sim-gpr regs (nth 3 ins) t) (fx* (nth 4 ins) 8)))
+              (v1 (sim-mem-rd-loop mem a 0 8 0)) (v2 (sim-mem-rd-loop mem (fx+ a 8) 0 8 0))
+              (f1 (sim-set-fp fps (nth 1 ins) v1 t)) (f2 (sim-set-fp f1 (nth 2 ins) v2 t)))
+         (list regs f2 fl mem)))
+      (stp-d-off
+       (let* ((a (fx+ (sim-gpr regs (nth 3 ins) t) (fx* (nth 4 ins) 8)))
+              (m1 (sim-mem-wr-loop mem a (car (sim-fp fps (nth 1 ins))) 0 8))
+              (m2 (sim-mem-wr-loop m1 (fx+ a 8) (car (sim-fp fps (nth 2 ins))) 0 8)))
+         (list regs fps fl m2)))
+      (fmov-dd (list regs (sim-set-fp fps (nth 1 ins) (car (sim-fp fps (nth 2 ins))) t) fl mem))
+      (fadd-d
+       (let ((v (fx+ (car (sim-fp fps (nth 2 ins))) (car (sim-fp fps (nth 3 ins))))))
+         (list regs (sim-set-fp fps (nth 1 ins) v t) fl mem)))
+      (v-movi-b16 (list regs (sim-set-fp fps (nth 1 ins) (nth 2 ins) nil) fl mem))
+      (ldar-x
+       (let ((v (sim-mem-rd-loop mem (sim-gpr regs (nth 2 ins) t) 0 8 0)))
+         (list (sim-set-gpr regs (nth 1 ins) v nil) fps fl mem)))
+      (stlr-x
+       (let ((m1 (sim-mem-wr-loop mem (sim-gpr regs (nth 2 ins) t) (sim-gpr regs (nth 1 ins) nil) 0 8)))
+         (list regs fps fl m1)))
+      (else (error (cat "sim-run: unsupported op " (str op)))))))
+
+;; Execute one instruction at `pc` in `im`, advancing `(pc regs fps fl mem trace)` up to `fuel` steps.
+(def- sim-run ((im map) (lm map) (n-ins i64) (pc i64) (regs map) (fps map) fl (mem map) trace (fuel i64))
+  (if (or (fx<= fuel 0) (fx< pc 0) (fx>= pc n-ins))
+    (list regs fps fl mem (reverse trace))
+    (let* ((ins (get im pc)) (op (car ins)) (npc (fx+ pc 1)))
+      (case op
+        ((lbl nop) (sim-run im lm n-ins npc regs fps fl mem trace (fx- fuel 1)))
+        (ret (list regs fps fl mem (reverse trace)))
+        (b (let ((tpc (get lm (nth 1 ins)))) (sim-run im lm n-ins (if (null tpc) n-ins tpc) regs fps fl mem trace (fx- fuel 1))))
+        (bcond
+         (let ((tk (sim-cc-p (nth 1 ins) fl)))
+           (sim-run im lm n-ins (if tk (let ((tpc (get lm (nth 2 ins)))) (if (null tpc) n-ins tpc)) npc)
+             regs fps fl mem trace (fx- fuel 1))))
+        ((cbz cbnz)
+         (let* ((v (sim-gpr regs (nth 1 ins) nil))
+                (tk (if (eq op 'cbz) (fx= v 0) (not (fx= v 0)))))
+           (sim-run im lm n-ins (if tk (let ((tpc (get lm (nth 2 ins)))) (if (null tpc) n-ins tpc)) npc)
+             regs fps fl mem trace (fx- fuel 1))))
+        ((tbz tbnz)
+         (let* ((v (sim-gpr regs (nth 1 ins) nil))
+                (b (nth 2 ins))
+                (bit-set (if (fx= b 63) (fx< v 0) (not (fx= (fxand v (fxshl 1 b)) 0))))
+                (tk (if (eq op 'tbz) (not bit-set) bit-set)))
+           (sim-run im lm n-ins (if tk (let ((tpc (get lm (nth 3 ins)))) (if (null tpc) n-ins tpc)) npc)
+             regs fps fl mem trace (fx- fuel 1))))
+        (bl
+         (let* ((ev (list 'bl (nth 1 ins) (sim-gpr regs 0 nil) (sim-gpr regs 1 nil) (sim-gpr regs 2 nil) (sim-gpr regs 3 nil)))
+                (r1 (sim-set-gpr regs 0 (fx+ (sim-gpr regs 0 nil) 7) nil))
+                (r2 (sim-set-gpr r1 16 1111 nil))
+                (r3 (sim-set-gpr r2 17 2222 nil)))
+           (sim-run im lm n-ins npc r3 fps '(nil nil nil nil) mem (cons ev trace) (fx- fuel 1))))
+        (mov-rr
+         (let* ((d (nth 1 ins)) (s (nth 2 ins)) (sp-p (or (fx= d 31) (fx= s 31))))
+           (sim-run im lm n-ins npc (sim-set-gpr regs d (sim-gpr regs s sp-p) sp-p) fps fl mem trace (fx- fuel 1))))
+        (movz
+         (let ((v (fxshl (nth 2 ins) (fx* (nth 3 ins) 16))))
+           (sim-run im lm n-ins npc (sim-set-gpr regs (nth 1 ins) v nil) fps fl mem trace (fx- fuel 1))))
+        (movk
+         (let* ((d (nth 1 ins)) (sh (fx* (nth 3 ins) 16))
+                (cur (sim-gpr regs d nil))
+                (clr (fxxor cur (fxand cur (fxshl 65535 sh))))
+                (nv (fxor clr (fxshl (nth 2 ins) sh))))
+           (sim-run im lm n-ins npc (sim-set-gpr regs d nv nil) fps fl mem trace (fx- fuel 1))))
+        ((add-i sub-i)
+         (let* ((d (nth 1 ins)) (rn (nth 2 ins)) (imm (nth 3 ins))
+                (sp-p (or (fx= d 31) (fx= rn 31)))
+                (a (sim-gpr regs rn sp-p))
+                (r (if (eq op 'add-i) (fx+ a imm) (fx- a imm))))
+           (sim-run im lm n-ins npc (sim-set-gpr regs d r sp-p) fps fl mem trace (fx- fuel 1))))
+        ((add-r sub-r and-r orr-r eor-r)
+         (let* ((a (sim-gpr regs (nth 2 ins) nil)) (b (sim-gpr regs (nth 3 ins) nil))
+                (r (case op (add-r (fx+ a b)) (sub-r (fx- a b)) (and-r (fxand a b)) (orr-r (fxor a b)) (else (fxxor a b)))))
+           (sim-run im lm n-ins npc (sim-set-gpr regs (nth 1 ins) r nil) fps fl mem trace (fx- fuel 1))))
+        ((adds-i subs-i)
+         (let* ((d (nth 1 ins)) (a (sim-gpr regs (nth 2 ins) nil)) (imm (nth 3 ins))
+                (r (if (eq op 'adds-i) (fx+ a imm) (fx- a imm)))
+                (fl1 (if (eq op 'adds-i) (list (fx< r 0) (fx= r 0) nil nil) (sim-sub-flags a imm))))
+           (sim-run im lm n-ins npc (sim-set-gpr regs d r nil) fps fl1 mem trace (fx- fuel 1))))
+        (cmp-i (sim-run im lm n-ins npc regs fps (sim-sub-flags (sim-gpr regs (nth 1 ins) nil) (nth 2 ins)) mem trace (fx- fuel 1)))
+        (cmp-r (sim-run im lm n-ins npc regs fps (sim-sub-flags (sim-gpr regs (nth 1 ins) nil) (sim-gpr regs (nth 2 ins) nil)) mem trace (fx- fuel 1)))
+        (tst-bm
+         (let* ((v (sim-gpr regs (nth 1 ins) nil)) (immr (nth 2 ins)) (imms (nth 3 ins))
+                (res (if (and (fx= imms 0) (fx= immr 1)) (if (fx< v 0) -1 0) (fxand v (sim-bm-mask immr imms)))))
+           (sim-run im lm n-ins npc regs fps (list (fx< res 0) (fx= res 0) nil nil) mem trace (fx- fuel 1))))
+        (tst-bm0
+         (let* ((v (sim-gpr regs (nth 1 ins) nil)) (dc (sim-bm0-decode (nth 2 ins) (nth 3 ins)))
+                (lo (fxand v (car dc)))
+                (nbit (and (cdr dc) (fx< v 0)))
+                (zbit (and (not nbit) (fx= lo 0))))
+           (sim-run im lm n-ins npc regs fps (list nbit zbit nil nil) mem trace (fx- fuel 1))))
+        (and-bm
+         (let* ((v (sim-gpr regs (nth 2 ins) nil)) (immr (nth 3 ins)) (imms (nth 4 ins))
+                (res (if (and (fx= imms 0) (fx= immr 1)) (if (fx< v 0) (fxshl 1 59) 0) (fxand v (sim-bm-mask immr imms)))))
+           (sim-run im lm n-ins npc (sim-set-gpr regs (nth 1 ins) res nil) fps fl mem trace (fx- fuel 1))))
+        (and-bm0
+         (let* ((v (sim-gpr regs (nth 2 ins) nil)) (dc (sim-bm0-decode (nth 3 ins) (nth 4 ins)))
+                (res (fxand v (car dc))))
+           (sim-run im lm n-ins npc (sim-set-gpr regs (nth 1 ins) res nil) fps fl mem trace (fx- fuel 1))))
+        (ubfm
+         (let* ((v (sim-gpr regs (nth 2 ins) nil)) (immr (nth 3 ins)) (imms (nth 4 ins))
+                (res (cond
+                       ((fx= immr 0) (fxand v (fx- (fxshl 1 (fx+ imms 1)) 1)))
+                       ((fx= imms 63) (fxshr (fxand v 1152921504606846975) immr))
+                       (t (fxand (fxshr v immr) (fx- (fxshl 1 (fx+ (fx- imms immr) 1)) 1))))))
+           (sim-run im lm n-ins npc (sim-set-gpr regs (nth 1 ins) res nil) fps fl mem trace (fx- fuel 1))))
+        (sbfm
+         (let* ((v (sim-gpr regs (nth 2 ins) nil)) (immr (nth 3 ins)) (imms (nth 4 ins))
+                (res (cond
+                       ((fx= immr 0) (sim-sext v imms))
+                       ((fx= imms 63) (fxshr v immr))
+                       (t (sim-sext (fxshr v immr) (fx- imms immr))))))
+           (sim-run im lm n-ins npc (sim-set-gpr regs (nth 1 ins) res nil) fps fl mem trace (fx- fuel 1))))
+        (cset (sim-run im lm n-ins npc (sim-set-gpr regs (nth 1 ins) (if (sim-cc-p (nth 2 ins) fl) 1 0) nil) fps fl mem trace (fx- fuel 1)))
+        (csel
+         (let ((v (sim-gpr regs (if (sim-cc-p (nth 4 ins) fl) (nth 2 ins) (nth 3 ins)) nil)))
+           (sim-run im lm n-ins npc (sim-set-gpr regs (nth 1 ins) v nil) fps fl mem trace (fx- fuel 1))))
+        (else
+         (let ((st (sim-step-mem ins regs fps fl mem)))
+           (sim-run im lm n-ins npc (nth 0 st) (nth 1 st) (nth 2 st) (nth 3 st) trace (fx- fuel 1))))))))
+
+;; Execute MIR list `ir` from initial `(regs fps mem)` and return final `(regs fps fl mem trace)`.
+(def- sim-exec (ir (regs map) (fps map) (mem map))
+  (let ((bp (sim-build-prog ir 0 (map) (map))))
+    (sim-run (nth 0 bp) (nth 1 bp) (nth 2 bp) 0 regs fps '(nil nil nil nil) mem nil 256)))
+
+;; Compare observable final states (`x0..x7`, `x29`, `sp`, `fps 0..3`, `mem`, `trace`, and optional `fl`/`x8..x17`).
+(def- sim-states-eq-p (s1 s2 (chk-fl bool) (chk-all-regs bool)) -> bool
+  (let ((r1 (nth 0 s1)) (r2 (nth 0 s2))
+        (f1 (nth 1 s1)) (f2 (nth 1 s2)))
+    (and (if chk-fl (equal (nth 2 s1) (nth 2 s2)) t)
+         (equal (nth 3 s1) (nth 3 s2))
+         (equal (nth 4 s1) (nth 4 s2))
+         (equal (sim-gpr r1 0 nil) (sim-gpr r2 0 nil))
+         (equal (sim-gpr r1 1 nil) (sim-gpr r2 1 nil))
+         (equal (sim-gpr r1 2 nil) (sim-gpr r2 2 nil))
+         (equal (sim-gpr r1 3 nil) (sim-gpr r2 3 nil))
+         (equal (sim-gpr r1 4 nil) (sim-gpr r2 4 nil))
+         (equal (sim-gpr r1 5 nil) (sim-gpr r2 5 nil))
+         (equal (sim-gpr r1 6 nil) (sim-gpr r2 6 nil))
+         (equal (sim-gpr r1 7 nil) (sim-gpr r2 7 nil))
+         (equal (sim-gpr r1 29 nil) (sim-gpr r2 29 nil))
+         (equal (sim-gpr r1 31 t) (sim-gpr r2 31 t))
+         (if chk-all-regs
+           (and (equal (sim-gpr r1 8 nil) (sim-gpr r2 8 nil)) (equal (sim-gpr r1 9 nil) (sim-gpr r2 9 nil))
+                (equal (sim-gpr r1 10 nil) (sim-gpr r2 10 nil)) (equal (sim-gpr r1 11 nil) (sim-gpr r2 11 nil))
+                (equal (sim-gpr r1 16 nil) (sim-gpr r2 16 nil)) (equal (sim-gpr r1 17 nil) (sim-gpr r2 17 nil)))
+           t)
+         (equal (sim-fp f1 0) (sim-fp f2 0))
+         (equal (sim-fp f1 1) (sim-fp f2 1))
+         (equal (sim-fp f1 2) (sim-fp f2 2))
+         (equal (sim-fp f1 3) (sim-fp f2 3)))))
+
+;; Build a deterministic initial `(regs fps mem)` state from `seed` with `x29 = 4096`, `sp = 3584`, `x2 = 4048` (aliases `[x29, #-48]`!).
+(def- sim-init-state ((seed i64))
+  (let* ((p0 (prng-step seed))
+         (p1 (prng-step (cdr p0)))
+         (p3 (prng-step (cdr p1)))
+         (p4 (prng-step (cdr p3)))
+         (p5 (prng-step (cdr p4)))
+         (r0 (put (put (put (put (put (map) 0 (fx- (fxmod (car p0) 2048) 1024)) 1 (fx- (fxmod (car p1) 2048) 1024)) 2 4048) 3 (fxmod (car p3) 512)) 4 (fxmod (car p4) 65536)))
+         (r1 (put (put (put (put (put r0 5 (fxmod (car p5) 256)) 6 8192) 7 8200) 8 (fxmod (car p0) 997)) 9 (fxmod (car p1) 997)))
+         (r2 (put (put (put (put (put r1 10 42) 11 99) 16 12345) 17 67890) 19 101))
+         (r3 (put (put (put (put (put r2 20 202) 21 303) 28 16384) 29 4096) 31 3584))
+         (fps (put (put (put (put (map) 0 (cons 111 nil)) 1 (cons 222 nil)) 2 (cons 333 nil)) 3 (cons 444 nil))))
+    (list r3 fps (map))))
+
+;; Invoke `compiler --call xa-be-a64-peep-opt-batch --aln-file-arg <tmp>` on `items` list and parse returned MIR list.
+(def- run-batch-peep ((comp str) (work str) (tag str) items) (!fs-rw !exec)
+  (let* ((p (join-path work (cat "batch_" tag ".sexp")))
+         (raw (format-sexp items))
+         (_ (write-file p (sub raw 1 (fx- (len raw) 1))))
+         (r (run-cmd (list comp "--call" "xa-be-a64-peep-opt-batch" "--aln-file-arg" p))))
+    (must (car r) (cat "batch-peep " tag " failed: " (cdr r)))
+    (car (parse-lisp (cdr r)))))
+
+;; ============================================================================
+;; Part 2: Targeted Positive & Negative MIR Unit Pins (60 Cases + O(N) Scaling)
+;; ============================================================================
+
+;; Build `n` disjoint `(str-x 31 31 k*8)` stores followed by a reload of the last slot to test O(N) stack cache scaling.
+(def- build-many-stores ((i i64) (n i64) acc)
+  (if (fx>= i n)
+    (reverse (cons '(ret) (cons (list 'ldr-x 0 31 (fx* (fx- n 1) 8)) acc)))
+    (build-many-stores (fx+ i 1) n (cons (list 'str-x 31 31 (fx* i 8)) acc))))
+
+;; Build `n` independent `(add-i 4 4 1)` instructions onto `acc` for building a large live-NZCV fan-in target block.
+(def- build-n-adds ((i i64) (n i64) acc)
+  (if (fx>= i n) acc (build-n-adds (fx+ i 1) n (cons '(add-i 4 4 1) acc))))
+
+;; Build `k` bit-branch blocks all targeting one large live-NZCV block `lbl 999` to verify strictly O(N) fan-in scaling.
+(def- build-fanin-blks ((i i64) (k i64) acc)
+  (if (fx>= i k)
+    (reverse (append (list '(ret) '(cset 0 "eq")) (build-n-adds 0 400 (cons '(lbl 999) acc))))
+    (build-fanin-blks (fx+ i 1) k
+      (cons (list 'bcond "eq" 999) (cons '(movz 5 7 0) (cons '(tst-bm 1 0 0) (cons (list 'lbl (fx+ i 1)) acc)))))))
+
+;; Verify exact ARMv8-A `N=0` logical-immediate decode on representative `tst-bm0` bitmasks.
+(def- verify-bm0-oracle () -> nil
+  (let* ((s-hi (sim-exec '((lbl "t") (tst-bm0 0 1 0) (ret)) (put (map) 0 2147483648) (map) (map)))
+         (s-lo (sim-exec '((lbl "t") (tst-bm0 0 0 60) (ret)) (put (map) 0 1) (map) (map)))
+         (s-zr (sim-exec '((lbl "t") (tst-bm0 0 0 60) (ret)) (put (map) 0 2) (map) (map))))
+    (must (not (nth 1 (nth 2 s-hi))) "oracle N=0: tst-bm0 0 1 0 with x0=2^31 must set Z=0")
+    (must (not (nth 1 (nth 2 s-lo))) "oracle N=0: tst-bm0 0 0 60 with x0=1 must set Z=0")
+    (must (nth 1 (nth 2 s-zr)) "oracle N=0: tst-bm0 0 0 60 with x0=2 must set Z=1")))
+
+;; True when `ir` contains neither `tbz` nor `tbnz`.
+(def- ir-no-tbz-p (ir) -> bool (and (not (ir-has-op-p ir 'tbz)) (not (ir-has-op-p ir 'tbnz))))
+
+;; Run adversarial soundness pins (entry-label direct/indirect, production pair-bp GC fence, LSE/str-rx/x29/live-d, O(N) scaling).
+(def- run-targeted-mir-pins-b ((comp str) (work str)) -> i64 (!fs-rw !exec)
+  (let* ((many-st (cons '(lbl "scale_st") (build-many-stores 0 2000 nil)))
+         (fanin-ir (cons '(lbl "scale_fan") (build-fanin-blks 0 400 nil)))
+         (ind-num '((lbl "f") (cset 0 "eq") (add-i 1 1 1) (tst-bm 1 0 0) (movz 4 19 0) (bcond "eq" 1) (ret) (lbl 1) (b "f")))
+         (ind-loc '((lbl "f") (cset 0 "eq") (add-i 1 1 1) (tst-bm 1 0 0) (movz 4 19 0) (bcond "eq" ".Lstub") (ret) (lbl ".Lstub") (b "f")))
+         (cases
+          (list
+            ;; Own non-.L entry label "f" starting with flag-reader cset (with mid AND without mid) -> NO tbz/tbnz!
+            (cons 'post '((lbl "f") (cset 0 "eq") (tst-bm 1 0 0) (movz 4 19 0) (bcond "eq" "f") (ret)))
+            (cons 'post '((lbl "f") (cset 0 "eq") (tst-bm 1 0 0) (bcond "ne" "f") (ret)))
+            ;; Indirect branch `(b "f")` on fallthrough to entry label reading flags -> NO tbz/tbnz!
+            (cons 'post '((lbl "f") (cset 0 "eq") (tst-bm 1 0 0) (bcond "eq" 1) (b "f") (lbl 1) (movz 0 2 0) (ret)))
+            ;; Indirect numeric/local stub jumping to entry label `"f"` reading NZCV -> NO tbz/tbnz and x0==1!
+            (cons 'post ind-num)
+            (cons 'post ind-loc)
+            ;; Live `d` read in middle insn -> MUST NOT fold!
+            (cons 'post '((lbl "m1a") (and-bm 8 0 0 0) (add-r 1 8 2) (cbz 8 1) (movz 0 1 0) (ret) (lbl 1) (movz 0 2 0) (ret)))
+            ;; `ldur-x 29` clobbers x29 -> MUST NOT drop second load!
+            (cons 'fwd '((lbl "m1b") (stur-x 0 29 -48) (ldur-x 29 6 0) (ldur-x 0 29 -48) (ret)))
+            ;; LSE atomic `swpal-x` -> MUST invalidate stack cache!
+            (cons 'fwd '((lbl "m1c") (stur-x 0 29 -48) (swpal-x 1 3 2) (ldur-x 0 29 -48) (ret)))
+            ;; Indexed store `str-rx` -> MUST invalidate stack cache!
+            (cons 'fwd '((lbl "m1d") (stur-x 0 29 -48) (str-rx 1 2 3 0) (ldur-x 0 29 -48) (ret)))
+            ;; `mid-reads-p` reading BOTH load targets -> MUST NOT pair!
+            (cons 'pair-fr '((lbl "m1e") (ldr-x 0 29 -48) (add-r 4 0 1) (ldr-x 1 29 -40) (ret)))
+            ;; Potentially faulting load in gap -> MUST NOT reorder store past load!
+            (cons 'pair-fr '((lbl "h2a") (stur-x 0 29 -48) (ldr-x 3 31 4096) (stur-x 1 29 -56) (ret)))
+            ;; GC-header fence [-24..8] with gap > 0 (both -16/-24 and -32/-24) in helper AND production pair-bp!
+            (cons 'pair-fr '((lbl "h2b") (stur-x 0 29 -16) (add-i 4 4 1) (stur-x 1 29 -24) (ret)))
+            (cons 'pair-fr '((lbl "h2b2") (stur-x 0 29 -32) (add-i 4 4 1) (stur-x 1 29 -24) (ret)))
+            (cons 'pair-bp '((lbl "h2c") (stur-x 0 29 -16) (ldr-x 2 29 4096) (stur-x 1 29 -24) (ret)))
+            (cons 'pair-bp '((lbl "h2d") (stur-x 0 29 -32) (ldr-x 2 29 4096) (stur-x 1 29 -24) (ret)))
+            (cons 'pair-bp '((lbl "h2e") (stur-x 0 29 -32) (ldur-x 2 29 -64) (stur-x 1 29 -24) (ret)))
+            ;; peep-post must NEVER emit ldp-off/stp-off (keeps leaf-cabi / isr untouched)!
+            (cons 'post '((lbl "lc1") (ldr-x 0 31 16) (ldr-x 1 31 24) (ret)))
+            ;; 2,000 disjoint stack stores + 400-branch fan-in stay strictly O(N)!
+            (cons 'fwd many-st)
+            (cons 'post fanin-ir)
+            ;; Core peephole-core-sv-bp: bwd-fuse-cset-cmp must NOT fold across entry label `"f"` reading NZCV!
+            (cons 'core '((lbl "f") (cset 0 "eq") (cbnz 1 1) (add-i 1 1 1) (cmp-r 2 3) (cset 8 "le")
+                          (cmp-i 8 0) (bcond "ne" "f") (cmp-i 1 0) (ret) (lbl 1) (ret)))
+            (cons 'core '((lbl "f") (cset 0 "eq") (cbnz 1 1) (add-i 1 1 1) (cmp-r 2 3) (cset 8 "le")
+                          (cmp-i 8 0) (csel 5 6 7 "ne") (b "f") (lbl 1) (ret)))))
+         (outs (run-batch-peep comp work "pins_b" cases))
+         (sim-ind1 (sim-exec (nth 3 outs) (put (map) 1 1) (map) (map)))
+         (sim-ind2 (sim-exec (nth 4 outs) (put (map) 1 1) (map) (map)))
+         (r-c1 (put (put (put (map) 1 0) 2 5) 3 5))
+         (r-c2 (put (put r-c1 6 10) 7 20))
+         (sim-c1 (sim-exec (nth 19 outs) r-c1 (map) (map)))
+         (sim-c2 (sim-exec (nth 20 outs) r-c2 (map) (map))))
+    (must (ir-no-tbz-p (nth 0 outs)) "pin 40: bcond to own entry label (with mid) reading NZCV must not fold")
+    (must (ir-no-tbz-p (nth 1 outs)) "pin 41: bcond to own entry label (adjacent) reading NZCV must not fold")
+    (must (ir-no-tbz-p (nth 2 outs)) "pin 42: fallthrough b to own entry label reading NZCV must not fold")
+    (must (and (ir-no-tbz-p (nth 3 outs)) (fx= (sim-gpr (nth 0 sim-ind1) 0 nil) 1))
+      "pin 43: indirect lbl 1 -> b f must not fold and must return x0=1")
+    (must (and (ir-no-tbz-p (nth 4 outs)) (fx= (sim-gpr (nth 0 sim-ind2) 0 nil) 1))
+      "pin 44: indirect .Lstub -> b f must not fold and must return x0=1")
+    (must (ir-no-tbz-p (nth 5 outs)) "pin 45: mid insn reading d must block and-bm+cbz fold")
+    (must (ir-has-exact-p (nth 6 outs) '(ldur-x 0 29 -48)) "pin 46: ldur-x writing x29 must invalidate x29 cache")
+    (must (ir-has-op-p (nth 7 outs) 'ldur-x) "pin 47: LSE swpal-x must invalidate stack cache")
+    (must (ir-has-op-p (nth 8 outs) 'ldur-x) "pin 48: indexed str-rx must invalidate stack cache")
+    (must (not (ir-has-op-p (nth 9 outs) 'ldp-off)) "pin 49: mid reading both load targets must block pairing")
+    (must (not (ir-has-op-p (nth 10 outs) 'stp-off)) "pin 50: faulting load in gap must block store pairing")
+    (must (not (ir-has-op-p (nth 11 outs) 'stp-off)) "pin 51: GC-header [-24..8] gap store (-16/-24) must block")
+    (must (not (ir-has-op-p (nth 12 outs) 'stp-off)) "pin 52: GC-header [-24..8] gap store (-32/-24) must block")
+    (must (not (ir-has-op-p (nth 13 outs) 'stp-off)) "pin 53: prod pair-bp -16/-24 across [x29+4096] load must block")
+    (must (not (ir-has-op-p (nth 14 outs) 'stp-off)) "pin 54: prod pair-bp -32/-24 across [x29+4096] load must block")
+    (must (not (ir-has-op-p (nth 15 outs) 'stp-off)) "pin 55: prod pair-bp -32/-24 across [x29-64] load must block")
+    (must (not (ir-has-op-p (nth 16 outs) 'ldp-off)) "pin 56: peep-post must not pair (leaf-cabi/isr isolation)")
+    (must (and (not (ir-has-op-p (nth 17 outs) 'ldr-x)) (ir-has-exact-p (nth 17 outs) '(movz 0 0 0)))
+      "pin 57: 2000-store O(N) stack cache must still forward recent xzr slot")
+    (must (ir-no-tbz-p (nth 18 outs)) "pin 58: 400-branch fan-in to live-NZCV block must stay O(N) and not fold")
+    (must (and (not (ir-has-exact-p (nth 19 outs) '(bcond "le" "f"))) (fx= (sim-gpr (nth 0 sim-c1) 0 nil) 0))
+      "pin 59: core bwd-fuse-cset-cmp bcond to entry label reading NZCV must not fold and must keep x0=0")
+    (must (and (not (ir-has-exact-p (nth 20 outs) '(csel 5 6 7 "le")))
+               (fx= (sim-gpr (nth 0 sim-c2) 0 nil) 0) (fx= (sim-gpr (nth 0 sim-c2) 5 nil) 10))
+      "pin 60: core bwd-fuse-cset-cmp csel + b entry label reading NZCV must not fold and must keep x0=0, x5=10")
+    (verify-bm0-oracle)
+    (len cases)))
+
+;; Run 39 core positive & negative MIR regression checks across all 4 post-RA peepholes.
+(def- run-targeted-mir-pins ((comp str) (work str)) -> i64 (!fs-rw !exec)
+  (let* ((cases
+          (list
+            ;; 1-5: tst-bm single-bit + bcond -> tbz/tbnz (pos & neg)
+            (cons 'post '((lbl "f1") (tst-bm 0 0 0) (bcond "eq" 1) (movz 0 1 0) (ret) (lbl 1) (movz 0 2 0) (ret)))
+            (cons 'post '((lbl "f2") (tst-bm 0 63 0) (movz 1 9 0) (bcond "ne" 1) (movz 0 1 0) (ret) (lbl 1) (movz 0 2 0) (ret)))
+            (cons 'post '((lbl "f3") (tst-bm 0 1 0) (bcond "e" 1) (movz 0 1 0) (ret) (lbl 1) (movz 0 2 0) (ret)))
+            ;; NEG: live NZCV on fallthrough (cset reads flags!)
+            (cons 'post '((lbl "f4") (tst-bm 0 0 0) (bcond "eq" 1) (cset 0 "ne") (ret) (lbl 1) (movz 0 2 0) (ret)))
+            ;; NEG: live NZCV on taken target (lbl 1 reads flags via cset!)
+            (cons 'post '((lbl "f5") (tst-bm 0 0 0) (bcond "eq" 1) (movz 0 1 0) (ret) (lbl 1) (cset 0 "eq") (ret)))
+            ;; NEG: intervening insn writes tested reg r
+            (cons 'post '((lbl "f6") (tst-bm 0 0 0) (add-i 0 0 1) (bcond "eq" 1) (movz 0 1 0) (ret) (lbl 1) (movz 0 2 0) (ret)))
+            ;; NEG: tst-bm0 (N=0 repeated mask) must never fold to tbz
+            (cons 'post '((lbl "f7") (tst-bm0 0 0 0) (bcond "eq" 1) (movz 0 1 0) (ret) (lbl 1) (movz 0 2 0) (ret)))
+            ;; 8-14: and-bm single-bit + cbz/cbnz / cmp-i 0; bcond -> tbz/tbnz (pos & neg)
+            (cons 'post '((lbl "f8") (and-bm 8 0 60 0) (cbnz 8 1) (movz 0 1 0) (ret) (lbl 1) (movz 0 2 0) (ret)))
+            (cons 'post '((lbl "f9") (and-bm 0 0 0 0) (cbz 0 1) (movz 0 1 0) (ret) (lbl 1) (movz 0 2 0) (ret)))
+            (cons 'post '((lbl "f10") (and-bm 9 0 57 0) (add-i 1 1 5) (cbz 9 1) (movz 0 1 0) (ret) (lbl 1) (movz 0 2 0) (ret)))
+            (cons 'post '((lbl "f11") (and-bm 8 0 0 0) (cmp-i 8 0) (bcond "ne" 1) (movz 0 1 0) (ret) (lbl 1) (movz 0 2 0) (ret)))
+            ;; NEG: d live on fallthrough
+            (cons 'post '((lbl "f12") (and-bm 8 0 0 0) (cbz 8 1) (mov-rr 0 8) (ret) (lbl 1) (movz 0 2 0) (ret)))
+            ;; NEG: d live on taken target
+            (cons 'post '((lbl "f13") (and-bm 8 0 0 0) (cbz 8 1) (movz 0 1 0) (ret) (lbl 1) (mov-rr 0 8) (ret)))
+            ;; NEG: x16 live at unknown bl on taken target
+            (cons 'post '((lbl "f14") (and-bm 16 0 0 0) (cbz 16 1) (movz 0 1 0) (ret) (lbl 1) (bl "ext_reads_x16") (ret)))
+            ;; 15-21: Redundant zero/sign-ext elimination (pos & neg)
+            (cons 'ext '((lbl "e1") (ldr-b 0 1 0) (and-bm 0 0 0 7) (ret)))
+            (cons 'ext '((lbl "e2") (ldr-rb 0 1 2 0) (ubfm 0 0 0 7) (ret)))
+            (cons 'ext '((lbl "e3") (ldr-h 0 1 0) (and-bm 0 0 0 15) (ret)))
+            (cons 'ext '((lbl "e4") (ldr-w 0 1 0) (and-bm 0 0 0 31) (ret)))
+            (cons 'ext '((lbl "e5") (cset 0 "eq") (and-bm 0 0 0 7) (ret)))
+            (cons 'ext '((lbl "e6") (ldr-b 0 1 0) (sbfm 0 0 0 15) (ret)))
+            ;; NEG: ldr-b (zext 7) followed by sbfm 0 7 (sxtb!) is NOT redundant!
+            (cons 'ext '((lbl "e7") (ldr-b 0 1 0) (sbfm 0 0 0 7) (ret)))
+            ;; NEG: ldr-w (zext 31) followed by and-bm 0 15 (narrowing!) is NOT redundant!
+            (cons 'ext '((lbl "e8") (ldr-w 0 1 0) (and-bm 0 0 0 15) (ret)))
+            ;; 23-30: Stack store->load forwarding & reload elim (pos & neg)
+            (cons 'fwd '((lbl "s1") (stur-x 0 29 -48) (add-i 1 1 1) (ldur-x 0 29 -48) (ret)))
+            (cons 'fwd '((lbl "s2") (str-x 3 31 16) (add-i 1 1 1) (ldr-x 0 31 16) (ret)))
+            (cons 'fwd '((lbl "s3") (stur-x 31 29 -48) (ldur-x 0 29 -48) (ret)))
+            (cons 'fwd '((lbl "s4") (stur-d 1 29 -48) (ldur-d 0 29 -48) (ret)))
+            ;; NEG: stur-d d0; ldur-d d0 MUST NOT drop (upper-64 SIMD zeroing!)
+            (cons 'fwd '((lbl "s5") (v-movi-b16 0 42) (stur-d 0 29 -48) (ldur-d 0 29 -48) (ret)))
+            ;; POS: ldur-d d0; ldur-d d0 CAN drop (upper-64 already zeroed!)
+            (cons 'fwd '((lbl "s6") (ldur-d 0 29 -48) (add-i 1 1 1) (ldur-d 0 29 -48) (ret)))
+            ;; NEG: non-frame aliasing store MUST invalidate!
+            (cons 'fwd '((lbl "s7") (stur-x 0 29 -48) (str-x 1 2 0) (ldur-x 0 29 -48) (ret)))
+            ;; NEG: sp adjustment MUST invalidate sp slot!
+            (cons 'fwd '((lbl "s8") (str-x 0 31 16) (sub-i 31 31 16) (ldr-x 0 31 16) (ret)))
+            ;; NEG: x29 store MUST invalidate sp slot!
+            (cons 'fwd '((lbl "s9") (str-x 0 31 16) (stur-x 1 29 -48) (ldr-x 0 31 16) (ret)))
+            ;; NEG: overlapping narrow byte store MUST invalidate!
+            (cons 'fwd '((lbl "s10") (stur-x 0 29 -48) (stur-b 1 29 -45) (ldur-x 0 29 -48) (ret)))
+            ;; 33-38: ldp/stp pairing (pos & neg)
+            (cons 'pair-fr '((lbl "p1") (ldr-x 0 31 16) (ldr-x 1 31 24) (ret)))
+            (cons 'pair-fr '((lbl "p2") (stur-x 0 29 -48) (add-i 2 3 1) (add-i 4 5 2) (stur-x 1 29 -56) (ret)))
+            (cons 'pair-all '((lbl "p3") (ldr-x 1 0 0) (ldr-x 2 0 8) (ret)))
+            ;; NEG: rt1 == rt2 on load MUST reject!
+            (cons 'pair-all '((lbl "p4") (ldr-x 1 0 0) (ldr-x 1 0 8) (ret)))
+            ;; NEG: rt1 == base on load MUST reject!
+            (cons 'pair-all '((lbl "p5") (ldr-x 0 0 0) (ldr-x 1 0 8) (ret)))
+            ;; NEG: [x28, < 232] store MUST reject!
+            (cons 'pair-all '((lbl "p6") (str-x 0 28 16) (str-x 1 28 24) (ret)))
+            ;; NEG: out-of-range offset -520 / 512 MUST reject!
+            (cons 'pair-fr '((lbl "p7") (str-x 0 31 512) (str-x 1 31 520) (ret)))))
+         (outs (run-batch-peep comp work "pins" cases)))
+    (must (ir-has-exact-p (nth 0 outs) '(tbz 0 0 1)) "pin 1: tst-bm bit 0 + bcond eq -> tbz")
+    (must (ir-has-exact-p (nth 1 outs) '(tbnz 0 1 1)) "pin 2: tst-bm bit 1 + mid + bcond ne -> tbnz")
+    (must (ir-has-exact-p (nth 2 outs) '(tbz 0 63 1)) "pin 3: tst-bm bit 63 + bcond e -> tbz")
+    (must (not (ir-has-op-p (nth 3 outs) 'tbz)) "pin 4: live NZCV on fallthrough must not fold")
+    (must (not (ir-has-op-p (nth 4 outs) 'tbz)) "pin 5: live NZCV on taken target must not fold")
+    (must (not (ir-has-op-p (nth 5 outs) 'tbz)) "pin 6: mid writes r must not fold")
+    (must (not (ir-has-op-p (nth 6 outs) 'tbz)) "pin 7: tst-bm0 must not fold")
+    (must (ir-has-exact-p (nth 7 outs) '(tbnz 0 4 1)) "pin 8: and-bm bit 4 + cbnz -> tbnz")
+    (must (ir-has-exact-p (nth 8 outs) '(tbz 0 0 1)) "pin 9: and-bm d==r dead + cbz -> tbz")
+    (must (ir-has-exact-p (nth 9 outs) '(tbz 0 7 1)) "pin 10: and-bm bit 7 + mid + cbz -> tbz")
+    (must (ir-has-exact-p (nth 10 outs) '(tbnz 0 0 1)) "pin 11: and-bm + cmp-i 0 + bcond -> tbnz")
+    (must (not (ir-has-op-p (nth 11 outs) 'tbz)) "pin 12: and-bm d live fallthrough must not fold")
+    (must (not (ir-has-op-p (nth 12 outs) 'tbz)) "pin 13: and-bm d live taken must not fold")
+    (must (not (ir-has-op-p (nth 13 outs) 'tbz)) "pin 14: and-bm x16 live across bl must not fold")
+    (must (not (ir-has-op-p (nth 14 outs) 'and-bm)) "pin 15: ldr-b + and-bm 0xff dropped")
+    (must (not (ir-has-op-p (nth 15 outs) 'ubfm)) "pin 16: ldr-rb + ubfm 0 7 dropped")
+    (must (not (ir-has-op-p (nth 16 outs) 'and-bm)) "pin 17: ldr-h + and-bm 0xffff dropped")
+    (must (not (ir-has-op-p (nth 17 outs) 'and-bm)) "pin 18: ldr-w + and-bm 0xffffffff dropped")
+    (must (not (ir-has-op-p (nth 18 outs) 'and-bm)) "pin 19: cset + and-bm 0xff dropped")
+    (must (not (ir-has-op-p (nth 19 outs) 'sbfm)) "pin 20: ldr-b + sbfm 0 15 dropped")
+    (must (ir-has-op-p (nth 20 outs) 'sbfm) "pin 21: ldr-b + sbfm 0 7 (sxtb) must stay")
+    (must (ir-has-op-p (nth 21 outs) 'and-bm) "pin 22: ldr-w + and-bm 0xffff must stay")
+    (must (not (ir-has-op-p (nth 22 outs) 'ldur-x)) "pin 23: stur-x -> ldur-x same reg dropped")
+    (must (and (not (ir-has-op-p (nth 23 outs) 'ldr-x)) (ir-has-exact-p (nth 23 outs) '(mov-rr 0 3))) "pin 24: str-x sp -> ldr-x diff reg -> mov-rr")
+    (must (and (not (ir-has-op-p (nth 24 outs) 'ldur-x)) (ir-has-exact-p (nth 24 outs) '(movz 0 0 0))) "pin 25: stur-x xzr -> movz 0")
+    (must (and (not (ir-has-op-p (nth 25 outs) 'ldur-d)) (ir-has-exact-p (nth 25 outs) '(fmov-dd 0 1))) "pin 26: stur-d -> ldur-d diff -> fmov-dd")
+    (must (ir-has-op-p (nth 26 outs) 'ldur-d) "pin 27: stur-d -> ldur-d same reg must stay (upper-64 zeroing)")
+    (must (fx= (ir-count-op (nth 27 outs) 'ldur-d 0) 1) "pin 28: ldur-d -> ldur-d same reg dropped")
+    (must (ir-has-op-p (nth 28 outs) 'ldur-x) "pin 29: aliasing non-frame store must invalidate")
+    (must (ir-has-op-p (nth 29 outs) 'ldr-x) "pin 30: sp adjust must invalidate")
+    (must (ir-has-op-p (nth 30 outs) 'ldr-x) "pin 31: x29 store must invalidate sp slot")
+    (must (ir-has-op-p (nth 31 outs) 'ldur-x) "pin 32: overlapping narrow byte store must invalidate")
+    (must (ir-has-exact-p (nth 32 outs) '(ldp-off 0 1 31 2)) "pin 33: sp adjacent ldr-x -> ldp-off")
+    (must (ir-has-exact-p (nth 33 outs) '(stp-off 1 0 29 -7)) "pin 34: x29 gap-2 reverse stur-x -> stp-off")
+    (must (ir-has-exact-p (nth 34 outs) '(ldp-off 1 2 0 0)) "pin 35: non-aliasing base ldr-x -> ldp-off")
+    (must (not (ir-has-op-p (nth 35 outs) 'ldp-off)) "pin 36: rt1 == rt2 load must reject")
+    (must (not (ir-has-op-p (nth 36 outs) 'ldp-off)) "pin 37: rt1 == base load must reject")
+    (must (not (ir-has-op-p (nth 37 outs) 'stp-off)) "pin 38: [x28, < 232] store must reject")
+    (must (not (ir-has-op-p (nth 38 outs) 'stp-off)) "pin 39: offset > 504 must reject")
+    (len cases)))
+
+;; ============================================================================
+;; Part 3: 5,200+ Randomized MIR Adversarial Soundness Fuzzer
+;; ============================================================================
+
+;; Generate one random bit-branch MIR program (testing tst-bm/tst-bm0/and-bm/and-bm0, live/dead flags, live/dead d, bl).
+(def- gen-bitbr-case ((seed i64))
+  (let* ((p0 (prng-mod seed 5)) (kind (car p0))
+         (p1 (prng-mod (cdr p0) 4)) (r (car p1))
+         (p2 (prng-mod (cdr p1) 4)) (d (case (car p2) (0 0) (1 8) (2 9) (else 16)))
+         (p3 (prng-mod (cdr p2) 8)) (bit-k (car p3))
+         (immr (if (fx= bit-k 0) 0 (fx- 64 bit-k)))
+         (p4 (prng-mod (cdr p3) 4)) (mid-k (car p4))
+         (p5 (prng-mod (cdr p4) 4)) (ft-k (car p5))
+         (p6 (prng-mod (cdr p5) 4)) (tk-k (car p6))
+         (p7 (prng-mod (cdr p6) 3)) (cc-k (car p7))
+         (cc (case cc-k (0 "eq") (1 "ne") (else "lt")))
+         (mid (case mid-k
+                (0 nil)
+                (1 (list (list 'add-i 4 4 3)))
+                (2 (list (list 'add-i r r 1)))
+                (else (list (list 'adds-i 5 4 1)))))
+         (ft-blk (case ft-k
+                   (0 (list '(movz 0 11 0) '(ret)))
+                   (1 (list '(cset 0 "ne") '(ret)))
+                   (2 (list (list 'add-r 0 d 1) '(ret)))
+                   (else (list '(bl "ext_fn") '(ret)))))
+         (tk-blk (case tk-k
+                   (0 (list '(lbl 1) '(movz 0 22 0) '(ret)))
+                   (1 (list '(lbl 1) '(cset 0 "eq") '(ret)))
+                   (2 (list '(lbl 1) (list 'add-r 0 d 3) '(ret)))
+                   (else (list '(lbl 1) '(bl "ext_fn") '(ret)))))
+         (head (case kind
+                 (0 (append (list (list 'tst-bm r immr 0)) (append mid (list (list 'bcond cc 1)))))
+                 (1 (append (list (list 'tst-bm0 r immr 0)) (append mid (list (list 'bcond cc 1)))))
+                 (2 (append (list (list 'and-bm d r immr 0)) (append mid (list (list (if (fx= cc-k 0) 'cbz 'cbnz) d 1)))))
+                 (3 (append (list (list 'and-bm0 d r immr 0)) (append mid (list (list 'cbz d 1)))))
+                 (else (list (list 'and-bm d r immr 0) (list 'cmp-i d 0) (list 'bcond cc 1))))))
+    (cons (cons 'post (append (list '(lbl "fz_b")) (append head (append ft-blk tk-blk)))) (cdr p7))))
+
+;; Generate one random zero/sign-extension chain MIR program.
+(def- gen-ext-case ((seed i64))
+  (let* ((p0 (prng-mod seed 9)) (pk (car p0))
+         (p1 (prng-mod (cdr p0) 4)) (r (car p1))
+         (p2 (prng-mod (cdr p1) 4)) (d (car p2))
+         (p3 (prng-mod (cdr p2) 5)) (mk (car p3))
+         (p4 (prng-mod (cdr p3) 4)) (ek (car p4))
+         (p5 (prng-mod (cdr p4) 4)) (wk (car p5))
+         (imms (case wk (0 0) (1 7) (2 15) (else 31)))
+         (prod (case pk
+                 (0 (list 'ldr-b r 6 0)) (1 (list 'ldr-rb r 6 3 0))
+                 (2 (list 'ldr-h r 6 0)) (3 (list 'ldr-w r 6 0))
+                 (4 (list 'ldrsb-x r 6 0)) (5 (list 'ldrsh-x r 6 0))
+                 (6 (list 'ldrsw-x r 6 0)) (7 (list 'cset r "eq"))
+                 (else (list 'movz r 200 0))))
+         (mid (case mk
+                (0 nil) (1 (list (list 'add-i 5 5 1)))
+                (2 (list (list 'add-i r r 1))) (3 (list (list 'movk r 1 1)))
+                (else (list (list 'mov-rr r 4)))))
+         (ext-i (case ek
+                  (0 (list 'and-bm d r 0 imms)) (1 (list 'ubfm d r 0 imms))
+                  (2 (list 'sbfm d r 0 imms)) (else (list 'and-bm0 d r 0 imms)))))
+    (cons (cons 'ext (append (list '(lbl "fz_e") '(cmp-i 1 0) prod) (append mid (list ext-i '(ret))))) (cdr p5))))
+
+;; Generate one random stack store-to-load / aliasing / FP upper-64 / sp-shift MIR program.
+(def- gen-stack-case ((seed i64))
+  (let* ((p0 (prng-mod seed 7)) (sk (car p0))
+         (p1 (prng-mod (cdr p0) 4)) (b0 (if (fx< (car p1) 2) 29 31))
+         (off0 (if (fx= b0 29) -48 16))
+         (p2 (prng-mod (cdr p1) 5)) (r0 (if (fx= (car p2) 4) 31 (car p2)))
+         (p3 (prng-mod (cdr p2) 4)) (rd (car p3))
+         (p4 (prng-mod (cdr p3) 10)) (mk (car p4))
+         (op0 (case sk
+                (0 (list 'stur-x r0 b0 off0))
+                (1 (list 'str-x r0 b0 off0))
+                (2 (list 'ldur-x (if (fx= r0 31) 0 r0) b0 off0))
+                (3 (list 'stp-off r0 1 b0 (if (fx= b0 29) -6 2)))
+                (4 (list 'stur-d (if (fx= r0 31) 0 r0) b0 off0))
+                (5 (list 'ldur-d (if (fx= r0 31) 0 r0) b0 off0))
+                (else (list 'ldp-off 0 1 b0 (if (fx= b0 29) -6 2)))))
+         (mid (case mk
+                (0 (list '(add-i 4 4 1)))
+                (1 (list '(str-x 1 2 0)))
+                (2 (list (list 'stur-b 1 b0 (fx+ off0 3))))
+                (3 (list '(sub-i 31 31 16)))
+                (4 (list (list 'stur-x 3 (if (fx= b0 29) 31 29) (if (fx= b0 29) 16 -48))))
+                (5 (list (list 'add-i (if (fx= r0 31) 0 r0) 1 5)))
+                (6 (list '(bl "ext_fn")))
+                (7 (list '(lbl 7)))
+                (8 (list '(fadd-d 0 0 1)))
+                (else (list '(v-movi-b16 0 77)))))
+         (ld (if (or (fx= sk 4) (fx= sk 5))
+               (list 'ldur-d rd b0 off0)
+               (list 'ldur-x rd b0 off0))))
+    (cons (cons 'fwd (append (list '(lbl "fz_s") '(v-movi-b16 0 55) op0) (append mid (list ld '(ret))))) (cdr p4))))
+
+;; Generate one random ldp/stp pairing MIR program (testing sp/x29/x0/x28, reverse offsets, gaps, rt1==rt2, rt1==base).
+(def- gen-pair-case ((seed i64))
+  (let* ((p0 (prng-mod seed 4)) (bk (car p0))
+         (base (case bk (0 29) (1 31) (2 6) (else 28)))
+         (p1 (prng-mod (cdr p0) 4)) (opk (car p1))
+         (p2 (prng-mod (cdr p1) 4)) (r1 (car p2))
+         (p3 (prng-mod (cdr p2) 4)) (r2 (car p3))
+         (p4 (prng-mod (cdr p3) 4)) (offk (car p4))
+         (p5 (prng-mod (cdr p4) 5)) (gapk (car p5))
+         (o0 (case offk (0 (if (fx= base 29) -48 16)) (1 (if (fx= base 29) -40 24)) (2 512) (else -44)))
+         (o1 (case offk (0 (if (fx= base 29) -40 24)) (1 (if (fx= base 29) -48 16)) (2 520) (else -36)))
+         (op (case opk (0 'ldr-x) (1 'str-x) (2 'ldr-d) (else 'str-d)))
+         (rt1 (if (and (fx= base 6) (fx= r1 0)) 6 r1))
+         (mids (case gapk
+                 (0 nil)
+                 (1 (list '(add-i 4 5 7)))
+                 (2 (list (list 'add-i (if (fx< rt1 8) rt1 4) 5 1)))
+                 (3 (list (list 'str-x 3 base (fx+ o0 16))))
+                 (else (list (list 'str-x 3 base o1)))))
+         (md (if (or (fx= base 29) (fx= base 31)) 'pair-fr 'pair-all)))
+    (cons (cons md (append (list '(lbl "fz_p") (list op rt1 base o0)) (append mids (list (list op r2 base o1) '(ret))))) (cdr p5))))
+
+;; Build `n` randomized `(mode . ir)` fuzz cases across all 4 families (tail-recursive).
+(def- build-fuzz-cases ((i i64) (n i64) (seed i64) acc)
+  (if (fx>= i n)
+    (reverse acc)
+    (let ((g (case (fxmod i 4)
+               (0 (gen-bitbr-case seed))
+               (1 (gen-ext-case seed))
+               (2 (gen-stack-case seed))
+               (else (gen-pair-case seed)))))
+      (build-fuzz-cases (fx+ i 1) n (cdr g) (cons (car g) acc)))))
+
+;; Verify all `(orig . opt)` pairs from the 5,200-case fuzz batch against the exact MIR interpreter.
+(def- verify-fuzz-loop (inps outs (idx i64) (changed i64)) -> i64
+  (if (null inps)
+    changed
+    (let* ((it (car inps)) (md (car it)) (orig (cdr it)) (opt (car outs))
+           (chg (if (equal orig opt) 0 1))
+           (st (sim-init-state (fx+ (fx* idx 7919) 104729)))
+           (s1 (sim-exec orig (nth 0 st) (nth 1 st) (nth 2 st)))
+           (s2 (sim-exec opt (nth 0 st) (nth 1 st) (nth 2 st)))
+           (chk-fl (not (eq md 'post)))
+           (chk-all (not (eq md 'post))))
+      (if (not (sim-states-eq-p s1 s2 chk-fl chk-all))
+        (error (cat "FUZZ SOUNDNESS MISMATCH at case #" (str idx) " mode=" (str md)
+                 "\n  orig=" (format-sexp orig) "\n  opt =" (format-sexp opt)
+                 "\n  s1  =" (format-sexp s1) "\n  s2  =" (format-sexp s2)))
+        (verify-fuzz-loop (cdr inps) (cdr outs) (fx+ idx 1) (fx+ changed chg))))))
+
+;; ============================================================================
+;; Part 4: End-to-End AArch64 -O1/-O2/-Os/GC64K Parity + >32KiB tbz-far Corpus
+;; ============================================================================
+
+;; Append `k` chained pure `let*` bindings into affine `!strbuf` `sb` (strictly O(N)) so `big-tbz-far` spans >36 KiB.
+(def- gen-big-body ((i i64) (k i64) (sb !strbuf)) -> str
+  (if (fx>= i k)
+    (strbuf-to-str sb)
+    (gen-big-body (fx+ i 1) k
+      (strbuf-push-str! sb (cat " (a (fx+ (fxxor a " (str (fx+ (fx* i 17) 3)) ") (fxand (fxshr a 1) 1023)))")))))
+
+;; Build end-to-end Pure-Alien test program exercising all 4 post-RA peepholes + >=32KiB `tbz-far`.
+(def- e2e-corpus-src () -> str
+  (cat "(def bit-branch-suite ((x i64) (n i64) (acc i64)) -> i64\n"
+       "  (if (fx<= n 0) acc\n"
+       "    (let* ((b0 (if (fx= (fxand x 1) 0) 3 7))\n"
+       "           (b1 (if (not (fx= (fxand x 2) 0)) 11 13))\n"
+       "           (b7 (if (fx= (fxand x 128) 0) 17 19))\n"
+       "           (b15 (if (not (fx= (fxand x 32768) 0)) 23 29))\n"
+       "           (b31 (if (fx= (fxand x 2147483648) 0) 31 37))\n"
+       "           (m (fxand x 4))\n"
+       "           (b2 (if (fx= m 0) (fx+ m 41) (fx+ m 43)))\n"
+       "           (nx (fxxor (fx* x 1103515245) (fx+ n 12345))))\n"
+       "      (bit-branch-suite nx (fx- n 1) (fx+ acc (fx+ b0 (fx+ b1 (fx+ b7 (fx+ b15 (fx+ b31 b2))))))))))\n"
+       "(def ext-narrow-loop ((bs str) (i i64) (n i64) (acc i64)) -> i64\n"
+       "  (if (fx>= i n) acc\n"
+       "    (let* ((u8 (byte bs (fxand i 63)))\n"
+       "           (m8 (fxand u8 255))\n"
+       "           (m16 (fxand u8 65535))\n"
+       "           (s8 (if (fx>= u8 128) (fx- u8 256) u8))\n"
+       "           (c (if (fx= (fxand u8 1) 0) 1 0))\n"
+       "           (cm (fxand c 255)))\n"
+       "      (ext-narrow-loop bs (fx+ i 1) n (fx+ acc (fx+ m8 (fx+ m16 (fx+ s8 cm))))))))\n"
+       "(def ext-narrow-suite ((n i64)) -> i64\n"
+       "  (ext-narrow-loop \"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ!@\" 0 n 0))\n"
+       "(def stack-spill-pair ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64)\n"
+       "                       (a6 i64) (a7 i64) (a8 i64) (a9 i64) (a10 i64) (a11 i64)\n"
+       "                       (f0 f64) (f1 f64) (f2 f64) (f3 f64)) -> list\n"
+       "  (let* ((xs (list a0 a1 a2 a3 a4 a5 a6 a7 a8 a9 a10 a11))\n"
+       "         (ys (list a11 a10 a9 a8 a7 a6 a5 a4 a3 a2 a1 a0))\n"
+       "         (s0 (fx+ (fx+ a0 a1) (fx+ a2 a3)))\n"
+       "         (s1 (fx+ (fx+ a4 a5) (fx+ a6 a7)))\n"
+       "         (s2 (fx+ (fx+ a8 a9) (fx+ a10 a11)))\n"
+       "         (fd (f64+ (f64+ f0 f1) (f64+ f2 f3))))\n"
+       "    (list (fx+ (len xs) (fx+ (len ys) (fx+ s0 (fx+ s1 s2)))) fd)))\n"
+       "(def big-tbz-far ((x i64)) -> i64\n"
+       "  (if (fx= (fxand x 1) 0)\n"
+       "    (let* ((a x)" (gen-big-body 0 1800 (strbuf-new 131072)) ") a)\n"
+       "    (let* ((a (fx+ x 999))" (gen-big-body 0 1800 (strbuf-new 131072)) ") a)))\n"
+       "(def main () -> list\n"
+       "  (let ((seed (bit-branch-suite 1234567 128 0)))\n"
+       "    (list seed\n"
+       "          (ext-narrow-suite 256)\n"
+       "          (stack-spill-pair 1 2 3 4 5 6 7 8 9 10 11 12 1.0 2.0 3.0 4.0)\n"
+       "          (big-tbz-far seed)\n"
+       "          (big-tbz-far (fx+ seed 1)))))\n"))
+
+;; Read little-endian unsigned 16-bit integer from raw byte string `b` at offset `p`.
+(def- elf-u16 ((b str) (p i64)) -> i64
+  (fxor (byte b p) (fxshl (byte b (fx+ p 1)) 8)))
+
+;; Read little-endian unsigned 32-bit integer from raw byte string `b` at offset `p`.
+(def- elf-u32 ((b str) (p i64)) -> i64
+  (fxor (fxor (byte b p) (fxshl (byte b (fx+ p 1)) 8))
+        (fxor (fxshl (byte b (fx+ p 2)) 16) (fxshl (byte b (fx+ p 3)) 24))))
+
+;; Read little-endian unsigned 64-bit integer (clamped to Alien's 56-bit safe positive offset domain) at `p`.
+(def- elf-u64 ((b str) (p i64)) -> i64
+  (fxor (elf-u32 b p) (fxshl (fxand (elf-u32 b (fx+ p 4)) 16777215) 32)))
+
+;; Find executable `PT_LOAD` segment `(start . end)` file byte offsets inside ELF64 `b` (or nil).
+(def- elf-find-rx-seg ((b str) (phoff i64) (phent i64) (i i64) (n i64))
+  (if (fx>= i n)
+    nil
+    (let* ((off (fx+ phoff (fx* i phent)))
+           (pty (elf-u32 b off))
+           (pfl (elf-u32 b (fx+ off 4))))
+      (if (and (fx= pty 1) (not (fx= (fxand pfl 1) 0)))
+        (let ((poff (elf-u64 b (fx+ off 8))) (fsz (elf-u64 b (fx+ off 32))))
+          (cons (fx+ poff 416) (fx+ poff fsz)))
+        (elf-find-rx-seg b phoff phent (fx+ i 1) n)))))
+
+;; Scan AArch64 executable bytes `[pos..end)` for a relaxed `tbz`/`tbnz Rt, #bit, +8` + `b <imm26>` pair with `|disp| >= 32768`.
+(def- scan-far-tbz-words ((b str) (pos i64) (lo i64) (end i64)) -> bool
+  (if (fx> (fx+ pos 8) end)
+    nil
+    (let* ((w0 (elf-u32 b pos))
+           (is-tb (fx= (fxand (fxshr w0 24) 126) 54))
+           (imm14 (fxand (fxshr w0 5) 16383)))
+      (if (and is-tb (fx= imm14 2))
+        (let* ((w1 (elf-u32 b (fx+ pos 4)))
+               (is-b (fx= (fxand (fxshr w1 26) 63) 5))
+               (raw26 (fxand w1 67108863))
+               (s26 (if (fx>= raw26 33554432) (fx- raw26 67108864) raw26))
+               (disp (fx* s26 4))
+               (dist (if (fx>= disp 0) disp (fx- 0 disp)))
+               (tgt (fx+ (fx+ pos 4) disp)))
+          (if (and is-b (fx>= dist 32768) (fx>= tgt lo) (fx< tgt end))
+            t
+            (scan-far-tbz-words b (fx+ pos 4) lo end)))
+        (scan-far-tbz-words b (fx+ pos 4) lo end)))))
+
+;; Verify AArch64 ELF64 binary `bin` directly in Pure Alien (no objdump/llvm-objdump dependency) for an actual >=32 KiB
+;; relaxed `tbz-far`/`tbnz-far` instruction pair (`tbz|tbnz ..., +8; b <imm26>` with `|disp| >= 32768`).
+(def- verify-far-tbz-elf ((bin str)) -> nil !fs-ro
+  (let* ((b (read-file bin))
+         (_ (must (and (fx>= (len b) 64) (fx= (byte b 0) 127) (fx= (byte b 1) 69)
+                       (fx= (byte b 2) 76) (fx= (byte b 3) 70) (fx= (elf-u16 b 18) 183))
+              "expected valid AArch64 ELF64 binary"))
+         (phoff (elf-u64 b 32))
+         (phent (elf-u16 b 54))
+         (phnum (elf-u16 b 56))
+         (seg (elf-find-rx-seg b phoff phent 0 phnum)))
+    (must (not (null seg)) "missing executable PT_LOAD segment in AArch64 ELF64")
+    (must (scan-far-tbz-words b (car seg) (car seg) (cdr seg))
+      "expected >=32 KiB relaxed tbz-far/tbnz-far machine-code pair in big-tbz-far")))
+
+;; Build and run `src` across x86-64 -O2 and AArch64 -O1/-O2/-Os/GC64K under `qemu-aarch64`, verifying exact parity.
+;; Returns `t` if any optional tool check was skipped in non-strict mode, `nil` when fully verified.
+(def- run-e2e-parity ((alien str) (work str)) -> bool (!io !fs-ro !fs-rw !exec)
+  (let* ((src (join-path work "a64_peep_e2e.aln"))
+         (_ (write-file src (e2e-corpus-src)))
+         (x64-bin (join-path work "e2e_x64"))
+         (a64-o1 (join-path work "e2e_a64_o1"))
+         (a64-o2 (join-path work "e2e_a64_o2"))
+         (a64-os (join-path work "e2e_a64_os"))
+         (b0 (run-cmd (list alien "--file" src "--target" "x86-64-linux" "-O2" "--out-elf" x64-bin)))
+         (_ (must (car b0) (cat "x64 build failed: " (cdr b0))))
+         (r0 (run-cmd (list x64-bin "--call" "main")))
+         (_ (must (car r0) (cat "x64 run failed: " (cdr r0))))
+         (exp (cdr r0))
+         (b1 (run-cmd (list alien "--file" src "--target" "aarch64-linux" "-O1" "--verify-ir" "--out-elf" a64-o1)))
+         (_ (must (car b1) (cat "a64 -O1 build failed: " (cdr b1))))
+         (b2 (run-cmd (list alien "--file" src "--target" "aarch64-linux" "-O2" "--verify-ir" "--out-elf" a64-o2)))
+         (_ (must (car b2) (cat "a64 -O2 build failed: " (cdr b2))))
+         (b3 (run-cmd (list alien "--file" src "--target" "aarch64-linux" "-Os" "--verify-ir" "--out-elf" a64-os)))
+         (_ (must (car b3) (cat "a64 -Os build failed: " (cdr b3))))
+         (_ (verify-far-tbz-elf a64-o2))
+         (qemu (find-qemu-a64-or-nil)))
+    (if (or (null qemu) (fx= (len qemu) 0))
+      (if (no-skip-strict-mode-p)
+        (error "FAIL: qemu-aarch64 not found (no-skip mode)")
+        (progn (print "[SKIP] a64_peep_opt_test E2E QEMU parity: qemu-aarch64 not found") t))
+      (let* ((r1 (run-cmd (list qemu a64-o1 "--call" "main")))
+             (_ (must (and (car r1) (equal (cdr r1) exp)) (cat "a64 -O1 mismatch: " (cdr r1) " vs " exp)))
+             (r2 (run-cmd (list qemu a64-o2 "--call" "main")))
+             (_ (must (and (car r2) (equal (cdr r2) exp)) (cat "a64 -O2 mismatch: " (cdr r2) " vs " exp)))
+             (r3 (run-cmd (list qemu a64-os "--call" "main")))
+             (_ (must (and (car r3) (equal (cdr r3) exp)) (cat "a64 -Os mismatch: " (cdr r3) " vs " exp)))
+             (r4 (run-cmd (list qemu a64-o2 "--gc-size" "65536" "--call" "main")))
+             (_ (must (and (car r4) (equal (cdr r4) exp)) (cat "a64 GC64K mismatch: " (cdr r4) " vs " exp))))
+        (print (cat "[PASS] E2E AArch64 -O1/-O2/-Os/GC64K + --verify-ir + >=32KiB tbz-far ELF parity: " (s/trim exp)))
+        nil))))
+
+;; Entrypoint: runs targeted MIR pins, 5,200 randomized MIR soundness fuzz tests, and E2E QEMU parity.
+(def main () -> nil (!io !fs-ro !fs-rw !exec !try)
+  (let* ((alien (env-or "ALIEN" "./build/alien"))
+         (comp (env-or "COMPILER" "./build/alien-compiler")))
+    (sh/with-temp-dir "a64_peep_opt"
+      (lambda ((work str))
+        (let* ((n-pins-a (run-targeted-mir-pins comp work))
+               (n-pins-b (run-targeted-mir-pins-b comp work))
+               (n-pins (fx+ n-pins-a n-pins-b))
+               (_ (print (cat "[PASS] Targeted MIR pins: " (str n-pins) "/" (str n-pins))))
+               (n-fuzz 5200)
+               (f-in (build-fuzz-cases 0 n-fuzz 314159265 nil))
+               (f-out (run-batch-peep comp work "fuzz5200" f-in))
+               (_ (must (fx= (len f-out) n-fuzz) "fuzz output length mismatch"))
+               (n-chg (verify-fuzz-loop f-in f-out 0 0))
+               (_ (must (fx>= n-chg 500) (cat "fuzzer rewrote too few cases: " (str n-chg))))
+               (_ (print (cat "[PASS] Randomized MIR soundness fuzzer: " (str n-fuzz) "/" (str n-fuzz)
+                           " ZERO mismatches (" (str n-chg) " rewritten)")))
+               (skipped (run-e2e-parity alien work)))
+          (print (if skipped "PASSED-WITH-SKIPS: a64_peep_opt_test" "PASS: a64_peep_opt_test")))))))
+
+(main)

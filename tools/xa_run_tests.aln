@@ -1785,6 +1785,7 @@
       (xrt-cmd-job "wasm32-embedded-switch-data-order" "" (xrt-aln-script repo "tests/multi_target/wasm32/wasm32_embedded_switch_data_order_test.aln" nil) env wd 180)
       (xrt-cmd-job "a64-branch-mulovf-pairing" "" (xrt-aln-script repo "tests/multi_target/aarch64/a64_branch_mulovf_pairing_test.aln" nil) env wd 300)
       (xrt-cmd-job "a64-isel-fusion" "" (xrt-aln-script repo "tests/multi_target/aarch64/a64_isel_fusion_test.aln" nil) env wd 300)
+      (xrt-cmd-job "a64-peep-opt" "" (xrt-aln-script repo "tests/multi_target/aarch64/a64_peep_opt_test.aln" nil) env wd 300)
       (xrt-cmd-job "a64-wasm32-codegen-opt" "" (xrt-aln-script repo "tests/multi_target/aarch64/a64_wasm32_codegen_opt_test.aln" nil) env wd 300)
       (xrt-cmd-job "cross-target-parity-w2" "" (xrt-aln-script repo "tests/multi_target/codegen/cross_target_parity_w2_test.aln" nil) env wd 180)
       (xrt-cmd-job "o2-pwf-f16-ipa-unbox" "" (xrt-aln-script repo "tests/multi_target/optimizer/o2_pwf_f16_ipa_unbox_test.aln" nil) env wd 300)

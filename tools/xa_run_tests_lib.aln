@@ -149,6 +149,7 @@
       "tests/multi_target/aarch64/a64_macho_short_tramp_test.aln"
       "tests/multi_target/aarch64/a64_isel_fusion_test.aln"
       "tests/multi_target/aarch64/w4sd_a64_peep_opt_test.aln"
+      "tests/multi_target/aarch64/a64_peep_opt_test.aln"
       "tests/compiler/debug_info/p12_typefacts_debug_compat_test.aln" "tests/compiler/codegen/p12_scalar_fp_los_test.aln"
       "tests/compiler/inlining/p12_compile_speed_inliner_test.aln" "tests/compiler/simd/u8_vec_blit_2d_test.aln" "tests/compiler/inlining/u8_vec_fbip_freeze_copy_test.aln" "tests/compiler/inlining/ipa_ub_bmi2_select_test.aln" "tests/compiler/loops/w13_rodata_mask_bce_nhr_test.aln" "tests/compiler/codegen/w14_bmi2_bzhi_dsb_sub_test.aln" "tests/compiler/loops/w16_cnt_bce_uiv2_test.aln" "tests/zstd_wasm_a64_parity_test.aln" "tests/compiler/simd/wasm32_f64x2_untagged_iv_test.aln"
       "tests/compiler/simd/bytes_find_html_special_test.aln"
