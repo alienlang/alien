@@ -6,6 +6,83 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Scaled pure `lib/flac*.aln` (RFC 9639 lossless audio) and `lib/webp*.aln` (VP8/VP8L still + animation) codecs
+  across T=1, 2, 3, 4, 8, and 16 via statically separated `pmap-vec` `-par` APIs with 100% bit-exact parity
+  (`T1 == T2 == T3 == T4 == T8 == T16 == scalar`), exact sequential first-error order, wave-bounded per-worker
+  `with-arena` reclamation and per-worker slice handoff (no full-batch vector capture in `pmap-vec` closures;
+  default-heap extra peak RSS `<= +64.0 MiB` across all measured WebP and single-stream FLAC shapes, and up to
+  `~+85 MiB` on some 24/32-bit or non-power-of-two FLAC batch-encode shapes), `+0 B` SHA-256 byte-identical
+  dual-arch scalar `-Os` binaries (x86-64 and AArch64) and `app_dw_x64 -O2`, zero new files directly in `lib/`,
+  zero new `struct`/`data` declarations, zero `src/` or `budgets.json` edits, and `0` new `--opt-notes` fallbacks
+  on both x86-64 and AArch64:
+  - FLAC (`lib/flac_frame.aln`, `lib/flac_enc.aln`, `lib/flac.aln`): added parallel byte-partitioned CRC-8/CRC-16
+    anchor scanner (`scan-frames-par`) with bounded SIMD sync scanning (`find-sync-bounded` via `bytes-find-byte-in`)
+    and a per-cut confirmation byte budget (`min(2 * cut_len, 262144)`) preventing quadratic DoS on repeated
+    false-header PCM with seamless linear fallback (`scan-frames-bounded` / `scan-seq`); added wave-bounded
+    `flac-encode-par`, `flac-encode-opts-par` (overlapping serial RFC 9639 STREAMINFO MD5 with wave 0 frame
+    encoding), `flac-encode-batch-par`, `flac-encode-batch-opts-par`, `flac-decode-par`, `flac-decode-opts-par`,
+    `flac-decode-full-par`, `flac-decode-batch-par`, and `flac-decode-batch-opts-par` (peeking STREAMINFO headers
+    before wave allocation, routing unknown-length `total == 0` and oversized/forged-total streams sequentially in
+    single-item scalar waves for strict RSS safety (`+0.0 MiB` under `ALIEN_MAX_HEAP=1073741824`) and exact scalar
+    error parity). Note on single-stream MD5 scaling: because RFC 9639 STREAMINFO MD5 hashes raw PCM bytes serially,
+    single-stream `flac-encode-par` (with MD5) is bounded by the overlapped serial MD5 pass (~4.7x at T=16 vs ~7.2x
+    with MD5 disabled), and single-stream `flac-decode-par` (with MD5) scales ~1.7x vs ~3.6x without MD5, whereas
+    batch APIs (`flac-encode-batch-par`, `flac-decode-batch-par` on known-length streams) parallelize independent MD5
+    streams across cores (8.1x-10.4x at T=16).
+  - WebP (`lib/webp.aln`, `lib/webp_encode.aln`, `lib/webp_anim_enc.aln`, `lib/webp_vp8_enc.aln`): added wave-bounded
+    `webp-decode-anim-par` (`<= 16 MiB` RGBA sub-frames/wave, `2 MiB + 24 B/px` worker model under a `120 MiB` peak
+    cap), `webp-decode-anim-fold-par` (`<= 4 MiB` RGBA sub-frames/wave with direct scalar step when `k <= 1` so large
+    1024x1024 streaming folds stay at `+0.0 MiB` extra RSS), `webp-encode-anim-par` (lossy/lossless and sticky
+    auto-crop animations with calibrated per-worker fixed + pixel arena peak capping, `<= 8 MiB` RGBA waves, and
+    exact sequential tight-budget re-verification of output/work/working-memory errors), `webp-decode-batch-par`,
+    `webp-decode-batch-opts-par`, `webp-decode-batch-ex-par` (upfront RIFF/VP8/VP8L/VP8X header peeking before
+    pixel-buffer allocation to reject `16384x16384` decompression bombs while preserving exact sequential first-error
+    order, `<= 16 MiB` decoded pixels/wave, `2 MiB + 24 B/px` worker cap, and zero-reparse sequential wave decode
+    when `k <= 1`), `webp-encode-batch-par`, `webp-encode-batch-opts-par` (calibrated per-worker fixed + pixel arena
+    capping, per-worker image-slice handoff, and `<= 8 MiB` RGBA waves), `webp-encode-vp8-batch-par`, and
+    `webp-encode-vp8-batch-opts-par`.
+  - Scaling across 256x256..1448x1448 (`taskset -c 64-79`, `ALIEN_POOL_MAX_WORKERS=16`, bit-exact):
+    - FLAC (`4M` stereo frames = 64 MiB `i64-vec`; 32x 131k batch): `flac-encode-batch-par` T2 1.99x / T3 2.96x / T4
+      3.81x / T8 6.73x / T16 10.39x (`178.22 -> 17.15 ms`), `flac-decode-batch-par` T16 8.10x (`87.56 -> 10.82 ms`),
+      `flac-encode-opts-par` (no MD5) T16 7.17x (`148.18 -> 20.66 ms`), `flac-encode-par` (MD5) T16 4.67x
+      (`172.24 -> 36.86 ms`), `flac-decode-opts-par` (no MD5) T16 3.60x (`58.63 -> 16.30 ms`), `flac-decode-par` (MD5)
+      T16 1.73x (`84.66 -> 48.89 ms`).
+    - WebP 256x256 (32x batch and 32-frame anim): `webp-encode-anim-par` (P0) T16 ~5.4x,
+      `webp-encode-vp8-batch-par` T16 10.64x (`293.10 -> 27.54 ms`), `webp-decode-batch-par` (VP8) T16 9.66x
+      (`40.52 -> 4.20 ms`), `webp-decode-batch-par` (VP8L) T16 7.66x (`13.00 -> 1.70 ms`), `webp-decode-anim-par` T16
+      6.42x (`3.24 -> 0.51 ms`), `webp-encode-batch-opts-par` (VP8L P3) T16 ~4.5x.
+    - WebP 300x300..1448x1448 (isolated fresh-process T16 vs T1 under calibrated RSS cap):
+      `webp-encode-batch-opts-par` distinct noise `128x 300x300` P4 3.14x, `96x 384x384` P3 2.51x, `64x 512x512` P0
+      2.59x / P2 RGB 3.34x / P3 1.89x / P6 1.88x; `webp-encode-anim-par` `64x 300x300` P6 1.95x, `32x 420x420` P5
+      2.00x / P6 1.87x, `32x 512x512` P0 2.33x / P3 1.98x; `webp-decode-batch-par` `16x 1024x1024` VP8 3.84x / VP8L
+      3.72x and `4x 1448x1448` VP8 1.91x; `webp-decode-anim-par` `16x 1024x1024` VP8 3.91x. Note on memory-capped
+      large high-preset shapes: to keep every worst-case incompressible workload within `<= +64 MiB` extra RSS, large
+      high-preset shapes (`32x 512x512` P6 anim encode, `24x 700x700` P6 batch encode, `1024x1024` VP8L encode, and
+      `1024x1024` streaming `webp-decode-anim-fold-par` `<= 4 MiB` RGBA/wave) intentionally fall back to `k = 1`
+      (`~1.0x`, `+0.0 MiB`).
+  - Isolated fresh-process `T16 - T1` MaxRSS proofs (default heap: `<= +64.0 MiB` across all measured WebP and
+    single-stream FLAC shapes; FLAC batch encode stays `<= +42.0 MiB` on 16-bit power-of-two batches and can reach
+    `~+85 MiB` on some 24/32-bit or non-power-of-two shapes due to heap-growth steps without growing with batch size):
+    FLAC single-stream encode (64 MiB `i64-vec`, MD5 / no MD5) `+52.5 / +33.0 MiB`; FLAC distinct-noise batch encode
+    (`24 MiB` wave cap: 16-bit `32x 131k` `+34.5 MiB`, `64x 65k` `+36.0 MiB`, `24x 174k` `+40.1 MiB`, `128x 32k`
+    `+42.0 MiB`; 24/32-bit and `40x 100k` up to `+84.5 MiB`);
+    FLAC single-stream decode (64 MiB `i64-vec`) `+57.8 MiB`; 2x 4M silent stereo `total == 0` FLAC batch decode
+    `+0.0 MiB`; distinct-noise VP8L batch encode `128x 300x300` P4 (`+4.5 MiB`), `64x 512x512` P3/P6 (`-56.2 /
+    -48.0 MiB`), `96x 384x384` P3 (`-31.6 MiB`); `webp-decode-batch-par` `16x 1024x1024` VP8/VP8L (`+6.5 / -9.8 MiB`)
+    and `4x 1448x1448` VP8 (`+13.4 MiB`); `webp-decode-anim-par` `16x 1024x1024` VP8 (`-15.0 MiB`); 63 padded small
+    WebPs (100k JUNK chunks each) + 1 large WebP runs in `36 -> 43 ms` (`1920x1920`) and `52 -> 52 ms` (`2560x2560`,
+    `k = 1` zero-reparse); hostile 16x `16384x16384` WebP bombs, 16x forged FLAC headers, and 10,000 empty-item floods
+    reject immediately under `ALIEN_MAX_HEAP=50000000`. Known limitation under `ALIEN_MAX_HEAP` (e.g. `1 GiB` cap):
+    disabling LOS shifts large buffers into the copying old-gen, so `T>=2 - T1` extra RSS is workload- and
+    harness-dependent and is not bounded to `+64 MiB` (measured up to `~+137 MiB` on large distinct-image WebP/FLAC
+    batches).
+  - Extended `tests/stdlib/media/audio_test.aln`, `tests/stdlib/media/audio_regress_test.aln`, and
+    `tests/stdlib/media/gif_webp_test.aln` with T1..T16 parity (mono/stereo 8/16/24-bit, non-4096 tails, false
+    `0xFFF8` sync payloads, 2 MiB false-header verbatim DoS timing regression, `scan-seq` false-sync fallback,
+    segment `want-next` gap rejection, late-slice sample-range error, forged STREAMINFO `total` and `total == 0`
+    batch decode, VP8/VP8L/alpha/auto-crop animations, tight-budget exact error parity across VP8/VP8L/auto-crop,
+    exact `total_work - 1` (`1469707`) anim-decode work re-check mutant kill, dual-error first-error-order checks,
+    16x `16384x16384` WebP bomb rejection, and nested `pmap-vec` deadlock checks).
 - **AArch64 isel and ABI codegen optimizations:** Unify shift emission (`xa-be-a64-emit-shift`), streamline AArch64 instruction selection and call-ABI lowering (`xa_be_a64_{abi,isel_a,isel_b}.aln`), shrink compiler RW `.bss` and Darwin text size, and add `tests/multi_target/aarch64/a64_isel_abi_opt_test.aln`.
 - **AArch64 API/ELF emitter and terminator fast paths:** Optimize AArch64 ELF branch-relaxation/layout and terminator emission (`xa_be_a64_{api_a,api_b,elf,term}.aln`), improving `-O1` compile speed, shrinking `traits_demo -Os` by 2,016 B, and adding `tests/multi_target/aarch64/a64_api_elf_opt_test.aln`.
 - Scaled pure-stdlib structured data parsers, formatters, and validators across `T = 1, 2, 3, 4, 8, 16` cores with

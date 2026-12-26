@@ -19,7 +19,9 @@
 (module flac
   (export FlacOpts make-flacopts flacopts-limits flacopts-verify-md5 flacopts-threads flac-opts default-flac-opts
           FlacDecoded flacdecoded-meta flacdecoded-pcm flacdecoded-frames flacdecoded-md5-checked
-          flac-inspect flac-scan flac-decode flac-decode-opts flac-decode-full frames-end)
+          flac-inspect flac-scan flac-decode flac-decode-opts flac-decode-full frames-end
+          flac-decode-par flac-decode-opts-par flac-decode-full-par
+          flac-decode-batch-par flac-decode-batch-opts-par)
 
   (import result :as res)
   (import audio_pcm :as pcm)
@@ -324,4 +326,318 @@
 
   ;; Decodes a stream with default options (MD5 verified when stored, sequential).
   (def flac-decode ((s str)) -> (res/Result pcm/Pcm str)
-    (flac-decode-opts s (default-flac-opts))))
+    (flac-decode-opts s (default-flac-opts)))
+
+  ;; Explicit parallel FLAC decoder (parallel CRC-8/CRC-16 frame scan + wave-bounded pmap-vec decode with
+  ;; per-worker arena reclamation, pipelined MD5 overlap, T=2/3 padding, and exact scalar error parity).
+
+  ;; Splits [lo .. hi) into at most k contiguous ranges balanced by frame byte span (returned newest first).
+  (def- par-split-byte-runs ((rvec (vec ff/FrameRec)) (lo i64) (hi i64) (k i64) (ci i64)
+                             (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (or (fx>= ci k) (fx>= lo hi))
+      acc
+      (let* ((left (fx- k ci))
+             (rem-b (fx- (ff/framerec-end (vec-ref rvec (fx- hi 1))) (ff/framerec-offset (vec-ref rvec lo))))
+             (target (fx+ (fx/ rem-b left) 1))
+             (nhi (if (fx<= left 1) hi (par-advance-bytes rvec lo (fx- hi (fx- left 1)) 0 target))))
+        (par-split-byte-runs rvec nhi hi k (fx+ ci 1) (cons (cons lo nhi) acc)))))
+
+  ;; Advances i while cumulative bytes stay below target and i < max-hi (always advances by at least 1).
+  (def- par-advance-bytes ((rvec (vec ff/FrameRec)) (i i64) (max-hi i64) (acc i64) (target i64)) -> i64
+    (if (fx>= i max-hi)
+      max-hi
+      (let* ((f (vec-ref rvec i))
+             (b1 (fx+ acc (fx- (ff/framerec-end f) (ff/framerec-offset f)))))
+        (if (fx>= b1 target) (fx+ i 1) (par-advance-bytes rvec (fx+ i 1) max-hi b1 target)))))
+
+  ;; Extracts rvec[lo .. hi) as a list of FrameRecs in ascending order.
+  (def- par-slice-recs ((rvec (vec ff/FrameRec)) (lo i64) (i i64) (acc (list ff/FrameRec))) -> (list ff/FrameRec)
+    (if (fx< i lo) acc (par-slice-recs rvec lo (fx- i 1) (cons (vec-ref rvec i) acc))))
+
+  ;; Pads 2..3 decode Jobs to length 4 with empty JDecode nil sentinels so pmap-vec forks on T=2..3.
+  (def- par-pad-jobs ((js (vec Job))) -> (vec Job)
+    (let ((n (vec-len js)) (noop (JDecode nil)))
+      (cond
+        ((fx= n 2) (vec (vec-ref js 0) (vec-ref js 1) noop noop))
+        ((fx= n 3) (vec (vec-ref js 0) (vec-ref js 1) (vec-ref js 2) noop))
+        (t js))))
+
+  ;; Converts frame-index ranges into JDecode jobs.
+  (def- par-ranges-to-jobs ((rvec (vec ff/FrameRec)) (rgs (list (pair i64 i64))) (acc (list Job))) -> (list Job)
+    (if (null rgs)
+      (reverse acc)
+      (let ((rg (car rgs)))
+        (par-ranges-to-jobs rvec (cdr rgs)
+                            (cons (JDecode (par-slice-recs rvec (car rg) (fx- (cdr rg) 1) nil)) acc)))))
+
+  ;; Runs one Job inside a per-worker arena (reclaiming Rice LUTs and subframe scratch immediately).
+  (def- par-run-job ((s str) (ch i64) (nb i64) (j Job)) -> JobOut
+    (match j
+      ((JDecode r)
+       (if (null r) (ODec (ff/DOk (i64-vec-make 0 0)))
+         (with-arena (ODec (decode-one s ch r)))))
+      ((JMd5 parts m) (OMd5 (md5-parts parts 0 m nb)))))
+
+  ;; Finds exclusive wave end hi > pos covering <= wave-lanes lanes (always at least 1 frame).
+  (def- par-wave-end ((rvec (vec ff/FrameRec)) (i i64) (nf i64) (ch i64) (acc i64) (wave-lanes i64)) -> i64
+    (if (fx>= i nf)
+      nf
+      (let ((fl (fx* (ff/framerec-bs (vec-ref rvec i)) ch)))
+        (if (and (fx> acc 0) (fx> (fx+ acc fl) wave-lanes))
+          i
+          (par-wave-end rvec (fx+ i 1) nf ch (fx+ acc fl) wave-lanes)))))
+
+  ;; Wave-bounded parallel decode loop without MD5 (per-worker arena reclamation, <= 8 MiB live wave buffers).
+  (def- par-decode-waves-nomd5 ((s str) (rvec (vec ff/FrameRec)) (pos i64) (nf i64) (ch i64) (th i64)
+                                (wave-lanes i64) (out !i64-vec) (off i64)) -> ff/Dres
+    (if (fx>= pos nf)
+      (ff/DOk out)
+      (let* ((hi (par-wave-end rvec pos nf ch 0 wave-lanes))
+             (cnt (fx- hi pos))
+             (k (if (fx< cnt th) cnt th)))
+        (if (fx<= k 1)
+          (let ((sub (par-slice-recs rvec pos (fx- hi 1) nil)))
+            (match (with-arena (decode-one s ch sub))
+              ((ff/DErr e) (ff/DErr e))
+              ((ff/DOk v)
+               (par-decode-waves-nomd5 s rvec hi nf ch th wave-lanes
+                                       (copy-lanes out v 0 (len v) off) (fx+ off (len v))))))
+          (let* ((rgs (reverse (par-split-byte-runs rvec pos hi k 0 nil)))
+                 (jobs (par-pad-jobs (apply vec (par-ranges-to-jobs rvec rgs nil))))
+                 (rs (pmap-vec (lambda ((j Job)) -> JobOut (par-run-job s ch 2 j)) jobs))
+                 (parts (dec-results rs 0 nil))
+                 (e (first-err parts 0)))
+            (if (fx> (len e) 0)
+              (ff/DErr e)
+              (par-decode-waves-nomd5 s rvec hi nf ch th wave-lanes
+                                      (copy-parts parts 0 out off) (fx+ off (parts-lanes parts 0 0)))))))))
+
+  ;; Wave-bounded parallel frame decoder (bit-exact with decode-frames, <= +64 MiB peak extra RSS).
+  (def- decode-frames-par ((s str) (recs (list ff/FrameRec)) (ch i64) (total i64) (th i64) (md5 bool) (bits i64))
+      -> (pair ff/Dres str)
+    (let* ((nb (fxshr (fx+ bits 7) 3))
+           (lanes (fx* total ch))
+           (bytes (if (pairp recs) (fx- (ff/framerec-end (last-rec recs)) (ff/framerec-offset (car recs))) 0)))
+      (cond
+        ((and (fx> lanes 65536) (fx> (fx* lanes nb) (fxshl bytes 4)) (not (ff/frames-walk-ok? s recs ch)))
+         (cons (ff/DErr "flac: malformed subframe") ""))
+        ((or (fx<= th 1) (null recs) (null (cdr recs)))
+         (if md5
+           (let* ((rm (ff/decode-run-md5 s recs ch 0 (i64-vec-make lanes 0) nb))
+                  (r (car rm)) (md (cdr rm)))
+             (cons r (match r
+                       ((ff/DOk v) (fc/md5-final (pcm/md5-lanes (car md) v (cdr md) lanes nb)))
+                       ((ff/DErr _) ""))))
+           (cons (ff/decode-run s recs ch 0 (i64-vec-make lanes 0)) "")))
+        (t
+         (let* ((rvec (apply vec recs)) (nf (vec-len rvec))
+                ((out !i64-vec) (i64-vec-make lanes 0))
+                (res (par-decode-waves-nomd5 s rvec 0 nf ch th 1048576 out 0)))
+           (if md5
+             (match res
+               ((ff/DErr e) (cons (ff/DErr e) ""))
+               ((ff/DOk v) (cons (ff/DOk v) (fc/md5-final (pcm/md5-lanes (fc/md5-new) v 0 lanes nb)))))
+             (cons res "")))))))
+
+  ;; Decodes verified frame records in parallel with STREAMINFO total/rate/limit checks.
+  (def- decode-recs-par ((s str) (m fm/FlacMeta) (opts FlacOpts) (th i64) (recs (list ff/FrameRec)))
+      -> (res/Result FlacDecoded str)
+    (let* ((si (fm/flacmeta-info m)) (ch (fm/streaminfo-channels si)) (bits (fm/streaminfo-bits si)) (total (frames-total recs)))
+      (cond
+        ((and (fx> (fm/streaminfo-total si) 0) (not (fx= total (fm/streaminfo-total si))))
+         (res/Err "flac: frame samples do not match the STREAMINFO total"))
+        ((and (pairp recs) (fx= (fm/streaminfo-rate si) 0)) (res/Err "flac: STREAMINFO sample rate 0 with audio frames"))
+        (t (match (pcm/limits-check (flacopts-limits opts) ch total)
+             ((res/Err e) (res/Err e))
+             ((res/Ok _)
+              (let ((check (and (flacopts-verify-md5 opts) (not (md5-unset (fm/streaminfo-md5 si))))))
+                (finish-decode m (decode-frames-par s recs ch total th check bits) total (len recs) check))))))))
+
+  ;; Parallel sync scan + decode attempt with exact scan-seq fallback on false-sync or error.
+  (def- attempt-par ((s str) (m fm/FlacMeta) (opts FlacOpts) (th i64) (end i64)) -> (res/Result FlacDecoded str)
+    (let* ((si (fm/flacmeta-info m)) (lim (flacopts-limits opts)) (b (scan-bound (fm/streaminfo-channels si) lim))
+           (r (match (ff/scan-frames-par s (fm/flacmeta-frames-offset m) end (fm/streaminfo-rate si)
+                                         (fm/streaminfo-channels si) (fm/streaminfo-bits si)
+                                         (fm/streaminfo-min-block si) (fm/streaminfo-max-block si)
+                                         (car b) (cdr b) th)
+                ((res/Err e) (res/Err e))
+                ((res/Ok recs) (decode-recs-par s m opts th recs)))))
+      (match r
+        ((res/Ok d) (res/Ok d))
+        ((res/Err e)
+         (if (limit-error-p e) (res/Err e)
+           (match (ff/scan-seq s (fm/flacmeta-frames-offset m) end (fm/streaminfo-rate si) (fm/streaminfo-channels si)
+                               (fm/streaminfo-bits si) (fm/streaminfo-min-block si) (fm/streaminfo-max-block si)
+                               (walk-bound m lim))
+             ((res/Err _) (res/Err e))
+             ((res/Ok recs) (match (decode-recs-par s m opts th recs) ((res/Ok d) (res/Ok d)) ((res/Err _) (res/Err e))))))))))
+
+  ;; Decodes a parsed stream in parallel, retrying without trailing ID3v1 tag on non-limit failure.
+  (def- decode-parsed-par ((s str) (m fm/FlacMeta) (opts FlacOpts) (th i64)) -> (res/Result FlacDecoded str)
+    (let ((si (fm/flacmeta-info m)) (lim (flacopts-limits opts)))
+      (if (fx> (fm/streaminfo-max-block si) (pcm/audiolimits-max-block-size lim)) (res/Err "flac: block size exceeds limit")
+        (match (attempt-par s m opts th (len s))
+          ((res/Ok d) (res/Ok d))
+          ((res/Err e)
+           (let ((t-end (frames-end s (fm/flacmeta-frames-offset m))))
+             (if (or (fx>= t-end (len s)) (limit-error-p e)) (res/Err e)
+               (match (attempt-par s m opts th t-end) ((res/Ok d) (res/Ok d)) ((res/Err _) (res/Err e))))))))))
+
+  ;; Decodes a FLAC stream in parallel across threads, returning metadata and audio (bit-exact with flac-decode-full).
+  (def flac-decode-full-par ((s str) (opts FlacOpts) (threads i64)) -> (res/Result FlacDecoded str)
+    (let ((th (clamp-threads threads)))
+      (if (fx<= th 1)
+        (flac-decode-full s (make-flacopts (flacopts-limits opts) (flacopts-verify-md5 opts) 1))
+        (match (fm/parse-meta s)
+          ((res/Err e) (res/Err e))
+          ((res/Ok m) (decode-parsed-par s m opts th))))))
+
+  ;; Decodes a FLAC stream in parallel with explicit options (bit-exact with flac-decode-opts).
+  (def flac-decode-opts-par ((s str) (opts FlacOpts) (threads i64)) -> (res/Result pcm/Pcm str)
+    (match (flac-decode-full-par s opts threads)
+      ((res/Err e) (res/Err e))
+      ((res/Ok d) (res/Ok (flacdecoded-pcm d)))))
+
+  ;; Decodes a FLAC stream in parallel with default options (bit-exact with flac-decode).
+  (def flac-decode-par ((s str) (threads i64)) -> (res/Result pcm/Pcm str)
+    (flac-decode-opts-par s (default-flac-opts) threads))
+
+  ;; Splits [lo .. hi) into k contiguous index ranges (returned newest first).
+  (def- dec-batch-split ((lo i64) (hi i64) (k i64) (ci i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (or (fx>= ci k) (fx>= lo hi))
+      acc
+      (let* ((rem (fx- hi lo)) (left (fx- k ci))
+             (step (fx/ (fx+ rem (fx- left 1)) left))
+             (nhi (let ((h (fx+ lo step))) (if (fx< h hi) h hi))))
+        (dec-batch-split nhi hi k (fx+ ci 1) (cons (cons lo nhi) acc)))))
+
+  ;; Pads 2..3 (base-idx . stream-slice) jobs to length 4 with (-1 . nil) sentinels so pmap-vec forks on T=2..3.
+  (def- dec-batch-pad ((js (vec (pair i64 (list str))))) -> (vec (pair i64 (list str)))
+    (let ((n (vec-len js)) (noop (cons -1 nil)))
+      (cond
+        ((fx= n 2) (vec (vec-ref js 0) (vec-ref js 1) noop noop))
+        ((fx= n 3) (vec (vec-ref js 0) (vec-ref js 1) (vec-ref js 2) noop))
+        (t js))))
+
+  ;; Extracts streams[lo .. hi) as an ascending list so each worker transfers only its own slice.
+  (def- dec-batch-slice ((streams (vec str)) (lo i64) (i i64) (acc (list str))) -> (list str)
+    (if (fx< i lo) acc (dec-batch-slice streams lo (fx- i 1) (cons (vec-ref streams i) acc))))
+
+  ;; Materializes index ranges (newest first) into ascending (base-idx . stream-slice) jobs.
+  (def- dec-batch-make-jobs ((streams (vec str)) (rgs (list (pair i64 i64))) (acc (list (pair i64 (list str)))))
+      -> (list (pair i64 (list str)))
+    (if (null rgs) acc
+      (let ((rg (car rgs)))
+        (dec-batch-make-jobs streams (cdr rgs)
+                             (cons (cons (car rg) (dec-batch-slice streams (car rg) (fx- (cdr rg) 1) nil)) acc)))))
+
+  ;; Sequential batch FLAC decode loop preserving exact first-error order.
+  (def- dec-batch-seq ((streams (vec str)) (o1 FlacOpts) (i i64) (n i64) (out (!vec pcm/Pcm)))
+      -> (res/Result (vec pcm/Pcm) str)
+    (if (fx>= i n)
+      (res/Ok out)
+      (match (flac-decode-opts (vec-ref streams i) o1)
+        ((res/Err e) (res/Err e))
+        ((res/Ok p) (dec-batch-seq streams o1 (fx+ i 1) n (vec-set out i p))))))
+
+  ;; Decodes its own stream slice inside a per-worker arena, stopping at the first error in slice order.
+  (def- dec-batch-worker-loop ((xs (list str)) (o1 FlacOpts) (acc (list pcm/Pcm)))
+      -> (res/Result (list pcm/Pcm) str)
+    (if (null xs)
+      (res/Ok (reverse acc))
+      (match (flac-decode-opts (car xs) o1)
+        ((res/Err e) (res/Err e))
+        ((res/Ok p) (dec-batch-worker-loop (cdr xs) o1 (cons p acc))))))
+
+  ;; Stores decoded PCM values into out[pos ..).
+  (def- dec-batch-store ((out (!vec pcm/Pcm)) (pos i64) (xs (list pcm/Pcm))) -> (!vec pcm/Pcm)
+    (if (null xs) out (dec-batch-store (vec-set out pos (car xs)) (fx+ pos 1) (cdr xs))))
+
+  ;; Returns the first error string among batch decode worker results, or "" when every slice succeeded.
+  (def- dec-batch-first-err ((parts (vec (res/Result (list pcm/Pcm) str))) (i i64) (n i64)) -> str
+    (if (fx>= i n)
+      ""
+      (match (vec-ref parts i)
+        ((res/Err e) e)
+        ((res/Ok _) (dec-batch-first-err parts (fx+ i 1) n)))))
+
+  ;; Stores all verified batch decode worker results into affine out in ascending range order.
+  (def- dec-batch-store-all ((parts (vec (res/Result (list pcm/Pcm) str))) (jobs (vec (pair i64 (list str))))
+                             (i i64) (n i64) (out (!vec pcm/Pcm))) -> (!vec pcm/Pcm)
+    (if (fx>= i n)
+      out
+      (let ((base (car (vec-ref jobs i))))
+        (if (fx< base 0)
+          (dec-batch-store-all parts jobs (fx+ i 1) n out)
+          (match (vec-ref parts i)
+            ((res/Err _) out)
+            ((res/Ok xs) (dec-batch-store-all parts jobs (fx+ i 1) n (dec-batch-store out base xs))))))))
+
+  ;; Plans wave end hi > pos by peeking FLAC STREAMINFO headers before wave allocation, capping decoded lanes
+  ;; <= 6291456 (48 MiB), isolating unknown-length (total == 0) and oversized/forged-total streams into single-item
+  ;; scalar waves for strict RSS safety (<= +1 MiB under ALIEN_MAX_HEAP) and exact scalar error parity without
+  ;; allocating, and stopping before header-invalid items so prefix errors win in exact order.
+  (def- dec-batch-wave-end ((streams (vec str)) (lim pcm/AudioLimits) (i i64) (n i64) (acc i64) (cnt i64) (max-cnt i64)) -> (pair i64 str)
+    (if (or (fx>= i n) (fx>= cnt max-cnt))
+      (cons i "")
+      (match (fm/parse-meta (vec-ref streams i))
+        ((res/Err e) (cons i e))
+        ((res/Ok m)
+          (let* ((si (fm/flacmeta-info m))
+                 (ch (fm/streaminfo-channels si))
+                 (tot (fm/streaminfo-total si))
+                 (ch1 (if (fx> ch 0) ch 1)))
+            (cond
+              ((fx> (fm/streaminfo-max-block si) (pcm/audiolimits-max-block-size lim))
+               (cons i "flac: block size exceeds limit"))
+              ((or (fx<= tot 0) (fx> tot (fx/ 6291456 ch1)) (res/err-p (pcm/limits-check lim ch tot)))
+               (cons (if (fx> cnt 0) i (fx+ i 1)) ""))
+              (t
+               (let ((lanes (fx* tot ch1)))
+                 (if (and (fx> cnt 0) (fx> (fx+ acc lanes) 6291456))
+                   (cons i "")
+                   (dec-batch-wave-end streams lim (fx+ i 1) n (fx+ acc lanes) (fx+ cnt 1) max-cnt))))))))))
+
+  ;; Runs wave-bounded parallel batch FLAC decoding across streams[pos .. n).
+  (def- dec-batch-waves ((streams (vec str)) (o1 FlacOpts) (pos i64) (n i64) (th i64) (out (!vec pcm/Pcm))) -> (res/Result (vec pcm/Pcm) str)
+    (if (fx>= pos n)
+      (res/Ok out)
+      (let* ((plan (dec-batch-wave-end streams (flacopts-limits o1) pos n 0 0 (let ((m (fx* th 8))) (if (fx> m 64) m 64))))
+             (hi (car plan))
+             (perr (cdr plan)))
+        (if (fx<= hi pos)
+          (res/Err perr)
+          (let* ((wlen (fx- hi pos))
+                 (k (if (fx< wlen th) wlen th)))
+            (if (fx<= k 1)
+              (match (flac-decode-opts (vec-ref streams pos) o1)
+                ((res/Err e) (res/Err e))
+                ((res/Ok p)
+                 (if (fx> (len perr) 0) (res/Err perr)
+                   (dec-batch-waves streams o1 (fx+ pos 1) n th (vec-set out pos p)))))
+              (let* ((rgs (dec-batch-split pos hi k 0 nil))
+                     (jobs (dec-batch-pad (apply vec (dec-batch-make-jobs streams rgs nil))))
+                     (parts (pmap-vec (lambda ((jb (pair i64 (list str)))) -> (res/Result (list pcm/Pcm) str)
+                                        (if (fx< (car jb) 0) (res/Ok nil)
+                                          (with-arena (dec-batch-worker-loop (cdr jb) o1 nil))))
+                                      jobs))
+                     (err (dec-batch-first-err parts 0 (vec-len jobs))))
+                (cond
+                  ((fx> (len err) 0) (res/Err err))
+                  ((fx> (len perr) 0) (res/Err perr))
+                  (t (dec-batch-waves streams o1 hi n th
+                                      (dec-batch-store-all parts jobs 0 (vec-len jobs) out)))))))))))
+
+  ;; Decodes a batch of FLAC streams in parallel with explicit options (wave-bounded <= 48 MiB, exact first-error order).
+  (def flac-decode-batch-opts-par ((streams (vec str)) (opts FlacOpts) (threads i64)) -> (res/Result (vec pcm/Pcm) str)
+    (let ((n (vec-len streams)) (th (clamp-threads threads))
+          (o1 (make-flacopts (flacopts-limits opts) (flacopts-verify-md5 opts) 1))
+          (dummy (pcm/make-pcm 1 1 8 8 0 nil (pcm/empty-i64) (pcm/empty-f64) 0)))
+      (cond
+        ((fx<= n 0) (res/Ok (vec)))
+        ((or (fx<= th 1) (fx= n 1)) (dec-batch-seq streams o1 0 n (vec-make n dummy)))
+        (t (dec-batch-waves streams o1 0 n th (vec-make n dummy))))))
+
+  ;; Decodes a batch of FLAC streams in parallel with default options (wave-bounded <= 48 MiB, exact first-error order).
+  (def flac-decode-batch-par ((streams (vec str)) (threads i64)) -> (res/Result (vec pcm/Pcm) str)
+    (flac-decode-batch-opts-par streams (default-flac-opts) threads)))

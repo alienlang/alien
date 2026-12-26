@@ -6,7 +6,8 @@
           webpencodeopts-preset webpencodeopts-palette webpencodeopts-exact
           webpencodeopts-max-out-bytes webpencodeopts-max-work
           encode encode-with-opts fib-hash-bucket peak-mem-ok?
-          webp-encode-peak-mem webp-encode-work-max)
+          webp-encode-peak-mem webp-encode-work-max
+          webp-encode-batch-par webp-encode-batch-opts-par)
   (import result :as res)
   (import image :as img)
   (import image_codec :as c)
@@ -1048,4 +1049,189 @@
 
   ;; Legacy entrypoint: validates geometry and output bounds, then encodes at default fast preset 0 with exact = t.
   (def encode ((image img/Image) (palette bool) (lim c/CodecLimits)) -> (res/Result str str)
-    (encode-with-opts image (make-webpencodeopts 0 palette t 0 0) lim)))
+    (encode-with-opts image (make-webpencodeopts 0 palette t 0 0) lim))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Parallel wave-bounded VP8L batch encoder (-par APIs)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Clamps parallel worker count to [1, 256].
+  (def- par-clamp-th ((n i64)) -> i64
+    (cond ((fx< n 1) 1) ((fx> n 256) 256) (t n)))
+
+  ;; Pads 2..3 image-slice jobs to length 4 with empty nil sentinels so pmap-vec forks on T=2..3.
+  (def- par-pad-jobs ((js (vec (list img/Image)))) -> (vec (list img/Image))
+    (let ((n (vec-len js)))
+      (cond
+        ((fx= n 2) (vec (vec-ref js 0) (vec-ref js 1) nil nil))
+        ((fx= n 3) (vec (vec-ref js 0) (vec-ref js 1) (vec-ref js 2) nil))
+        (t js))))
+
+  ;; Extracts images[base+lo .. base+hi) as an ascending list so each worker transfers only its own slice.
+  (def- batch-enc-slice ((images (vec img/Image)) (base i64) (lo i64) (i i64) (acc (list img/Image))) -> (list img/Image)
+    (if (fx< i lo) acc (batch-enc-slice images base lo (fx- i 1) (cons (vec-ref images (fx+ base i)) acc))))
+
+  ;; Materializes pixel-balanced ranges (newest first) into ascending per-worker image slices.
+  (def- batch-enc-make-jobs ((images (vec img/Image)) (base i64) (rgs (list (pair i64 i64)))
+                             (acc (list (list img/Image)))) -> (list (list img/Image))
+    (if (null rgs) acc
+      (let ((rg (car rgs)))
+        (batch-enc-make-jobs images base (cdr rgs)
+                             (cons (batch-enc-slice images base (car rg) (fx- (cdr rg) 1) nil) acc)))))
+
+  ;; Safe non-negative pixel estimate for wave planning and load balancing.
+  (def- img-px-est ((im img/Image)) -> i64
+    (let ((w (img/image-width im)) (h (img/image-height im)))
+      (if (and (fx> w 0) (fx<= w 16383) (fx> h 0) (fx<= h 16383)) (fx* w h) 1)))
+
+  ;; Sums pixel weights of images[base+i .. base+hi) for balanced range partitioning.
+  (def- par-sum-px ((images (vec img/Image)) (base i64) (i i64) (hi i64) (acc i64)) -> i64
+    (if (fx>= i hi) acc
+      (par-sum-px images base (fx+ i 1) hi (fx+ acc (img-px-est (vec-ref images (fx+ base i)))))))
+
+  ;; Advances index i until cumulative pixel weight reaches target or max-hi (advances by at least 1).
+  (def- par-adv-px ((images (vec img/Image)) (base i64) (i i64) (max-hi i64) (acc i64) (target i64)) -> i64
+    (if (fx>= i max-hi)
+      max-hi
+      (let ((a1 (fx+ acc (img-px-est (vec-ref images (fx+ base i))))))
+        (if (fx>= a1 target) (fx+ i 1) (par-adv-px images base (fx+ i 1) max-hi a1 target)))))
+
+  ;; Splits [lo .. hi) into at most k contiguous pixel-balanced ranges (returned newest first).
+  (def- par-split-px ((images (vec img/Image)) (base i64) (lo i64) (hi i64) (k i64) (ci i64)
+                      (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (or (fx>= ci k) (fx>= lo hi))
+      acc
+      (let* ((left (fx- k ci))
+             (rem-w (par-sum-px images base lo hi 0))
+             (target (fx/ (fx+ rem-w (fx- left 1)) left))
+             (nhi (if (fx<= left 1) hi (par-adv-px images base lo (fx- hi (fx- left 1)) 0 target))))
+        (par-split-px images base nhi hi k (fx+ ci 1) (cons (cons lo nhi) acc)))))
+
+  ;; Conservative peak working bytes for one VP8L batch image via webp-encode-peak-mem.
+  (def- batch-item-peak ((im img/Image) (opts WebpEncodeOpts) (lim c/CodecLimits)) -> i64
+    (let* ((w (img/image-width im))
+           (h (img/image-height im))
+           (ch (img/image-channels im))
+           (depth (img/image-depth im))
+           (preset (webpencodeopts-preset opts))
+           (mob (webpencodeopts-max-out-bytes opts))
+           (lim-in (c/codeclimits-max-input lim)))
+      (if (or (fx<= w 0) (fx> w 16383) (fx<= h 0) (fx> h 16383)
+              (fx< ch 1) (fx> ch 4) (not (or (fx= depth 8) (fx= depth 16)))
+              (fx< preset 0) (fx> preset 6))
+        65536
+        (let* ((n (fx* w h))
+               (src-b (fx* n (fx* ch (fxshr depth 3))))
+               (crows (img/image-chunk-rows im))
+               (cc (if (fx= crows 0) 0 (len (img/image-chunks im))))
+               (def-out (let ((s5 (fx+ (fx* 5 n) 4096))) (if (fx> s5 65536) s5 65536)))
+               (eff0 (if (fx= mob 0) (if (fx< lim-in def-out) lim-in def-out) mob))
+               (eff1 (let ((m0 (if (fx< eff0 67108864) eff0 67108864))) (if (fx< lim-in m0) lim-in m0)))
+               (pk (p0/webp-encode-peak-mem w h n src-b cc preset eff1))
+               (wbase (cond ((fx<= preset 0) 2097152)
+                            ((fx<= preset 2) 6291456)
+                            (t 11534336)))
+               (wmul (cond ((fx<= preset 0) 16)
+                           ((fx<= preset 2) 32)
+                           (t 44)))
+               (wmin (fx+ wbase (fx* n wmul)))
+               (pk1
+                 (cond
+                   ((fx<= preset 0) (fx+ pk wbase))
+                   ((fx> pk wmin) pk)
+                   (t wmin))))
+          (if (fx> pk1 65536) pk1 65536)))))
+
+  ;; Plans wave (hi . max-peak) covering <= 2097152 input pixels (8 MiB RGBA) and <= max-cnt images.
+  (def- batch-enc-wave-end ((images (vec img/Image)) (opts WebpEncodeOpts) (lim c/CodecLimits)
+                            (i i64) (n i64) (acc i64) (cnt i64) (max-cnt i64) (max-pk i64)) -> (pair i64 i64)
+    (if (or (fx>= i n) (fx>= cnt max-cnt))
+      (cons i max-pk)
+      (let* ((im (vec-ref images i))
+             (px (img-px-est im))
+             (pk (batch-item-peak im opts lim))
+             (mp1 (if (fx> pk max-pk) pk max-pk)))
+        (if (and (fx> cnt 0) (fx> (fx+ acc px) 2097152))
+          (cons i max-pk)
+          (batch-enc-wave-end images opts lim (fx+ i 1) n (fx+ acc px) (fx+ cnt 1) max-cnt mp1)))))
+
+  ;; Sequential VP8L batch encode loop preserving exact first-error order.
+  (def- batch-enc-seq ((images (vec img/Image)) (opts WebpEncodeOpts) (lim c/CodecLimits)
+                       (i i64) (n i64) (acc (list str))) -> (res/Result (vec str) str)
+    (if (fx>= i n)
+      (res/Ok (apply vec (reverse acc)))
+      (match (encode-with-opts (vec-ref images i) opts lim)
+        ((res/Err e) (p0/p0-err e))
+        ((res/Ok s) (batch-enc-seq images opts lim (fx+ i 1) n (cons s acc))))))
+
+  ;; Worker loop encoding its own image slice inside per-item arenas, stopping at first error in slice.
+  (def- batch-enc-worker-loop ((xs (list img/Image)) (opts WebpEncodeOpts) (lim c/CodecLimits)
+                               (acc (list str))) -> (res/Result (list str) str)
+    (if (null xs)
+      (res/Ok (reverse acc))
+      (match (with-arena (encode-with-opts (car xs) opts lim))
+        ((res/Err e) (res/Err e))
+        ((res/Ok s) (batch-enc-worker-loop (cdr xs) opts lim (cons s acc))))))
+
+  ;; Returns first error string across wave worker results, or "" when every slice succeeded.
+  (def- batch-enc-first-err ((parts (vec (res/Result (list str) str))) (i i64) (n i64)) -> str
+    (if (fx>= i n)
+      ""
+      (match (vec-ref parts i)
+        ((res/Err e) e)
+        ((res/Ok _) (batch-enc-first-err parts (fx+ i 1) n)))))
+
+  ;; Pushes list xs onto reverse accumulator acc.
+  (def- batch-enc-push ((xs (list str)) (acc (list str))) -> (list str)
+    (if (null xs) acc (batch-enc-push (cdr xs) (cons (car xs) acc))))
+
+  ;; Collects verified wave worker results into reverse accumulator acc in exact index order.
+  (def- batch-enc-collect ((parts (vec (res/Result (list str) str))) (i i64) (n i64)
+                           (acc (list str))) -> (list str)
+    (if (fx>= i n)
+      acc
+      (match (vec-ref parts i)
+        ((res/Err _) acc)
+        ((res/Ok xs) (batch-enc-collect parts (fx+ i 1) n (batch-enc-push xs acc))))))
+
+  ;; Runs wave-bounded parallel VP8L batch encoding across images[pos .. n), capping concurrent workers to <= 60 MiB est peak.
+  (def- batch-enc-waves ((images (vec img/Image)) (opts WebpEncodeOpts) (lim c/CodecLimits)
+                         (pos i64) (n i64) (th i64) (acc (list str))) -> (res/Result (vec str) str)
+    (if (fx>= pos n)
+      (res/Ok (apply vec (reverse acc)))
+      (let* ((max-c (let ((m (fx* th 8))) (if (fx> m 64) m 64)))
+             (plan (batch-enc-wave-end images opts lim pos n 0 0 max-c 65536))
+             (hi (car plan))
+             (max-pk (cdr plan))
+             (wlen (fx- hi pos))
+             (k-mem (let ((q (fx/ 62914560 max-pk))) (if (fx< q 1) 1 q)))
+             (k0 (if (fx< wlen th) wlen th))
+             (k (if (fx< k0 k-mem) k0 k-mem)))
+        (if (fx<= k 1)
+          (match (encode-with-opts (vec-ref images pos) opts lim)
+            ((res/Err e) (p0/p0-err e))
+            ((res/Ok s) (batch-enc-waves images opts lim (fx+ pos 1) n th (cons s acc))))
+          (let* ((rgs (par-split-px images pos 0 wlen k 0 nil))
+                 (jobs (par-pad-jobs (apply vec (batch-enc-make-jobs images pos rgs nil))))
+                 (parts (pmap-vec (lambda ((xs (list img/Image))) -> (res/Result (list str) str)
+                                    (if (null xs) (res/Ok nil)
+                                      (batch-enc-worker-loop xs opts lim nil)))
+                                  jobs))
+                 (err (batch-enc-first-err parts 0 (vec-len jobs))))
+            (if (fx> (len err) 0)
+              (p0/p0-err err)
+              (batch-enc-waves images opts lim hi n th
+                               (batch-enc-collect parts 0 (vec-len jobs) acc))))))))
+
+  ;; Parallel wave-bounded VP8L batch encoder with explicit options and limits (bit-exact with encode-with-opts).
+  (def webp-encode-batch-opts-par ((images (vec img/Image)) (opts WebpEncodeOpts) (lim c/CodecLimits)
+                                   (threads i64)) -> (res/Result (vec str) str)
+    (let ((n (vec-len images)) (th (par-clamp-th threads)))
+      (cond
+        ((fx<= n 0) (res/Ok (vec)))
+        ((or (fx<= th 1) (fx= n 1)) (batch-enc-seq images opts lim 0 n nil))
+        (t (batch-enc-waves images opts lim 0 n th nil)))))
+
+  ;; Parallel wave-bounded VP8L batch encoder with default fast preset-0 options and limits.
+  (def webp-encode-batch-par ((images (vec img/Image)) (threads i64)) -> (res/Result (vec str) str)
+    (webp-encode-batch-opts-par images (webp-encode-default-opts) (c/codec-default-limits) threads)))

@@ -8,7 +8,8 @@
           vp8encopts-with-max-output-bytes vp8encopts-with-max-working-bytes
           webp-encode-vp8 webp-encode-vp8-opts
           webp-encode-vp8-u8 webp-encode-vp8-u8-opts
-          vp8-enc-ftransform-4x4 webp-encode-vp8-with-prefilter-yuv)
+          vp8-enc-ftransform-4x4 webp-encode-vp8-with-prefilter-yuv
+          webp-encode-vp8-batch-par webp-encode-vp8-batch-opts-par)
 
   (import result :as res)
   (import image :as img)
@@ -1864,4 +1865,114 @@
                  (cap (cdr pr)))
             (res/Ok (vec (car pr) (slice-u8 cap 0 y-sz)
                          (slice-u8 cap y-sz uv-sz)
-                         (slice-u8 cap (fx+ y-sz uv-sz) uv-sz))))))))))
+                         (slice-u8 cap (fx+ y-sz uv-sz) uv-sz)))))))))
+
+  ;; Pads 2..3 image-slice jobs to length 4 with empty nil sentinels so pmap-vec forks on T=2..3.
+  (def- vp8-pad-jobs ((js (vec (list img/Image)))) -> (vec (list img/Image))
+    (let ((n (vec-len js)))
+      (cond
+        ((fx= n 2) (vec (vec-ref js 0) (vec-ref js 1) nil nil))
+        ((fx= n 3) (vec (vec-ref js 0) (vec-ref js 1) (vec-ref js 2) nil))
+        (t js))))
+
+  ;; Extracts images[base+lo .. base+hi) as an ascending list so each worker transfers only its own slice.
+  (def- vp8-slice-imgs ((images (vec img/Image)) (base i64) (lo i64) (i i64) (acc (list img/Image))) -> (list img/Image)
+    (if (fx< i lo) acc (vp8-slice-imgs images base lo (fx- i 1) (cons (vec-ref images (fx+ base i)) acc))))
+
+  ;; Materializes pixel-balanced ranges (newest first) into ascending per-worker image slices.
+  (def- vp8-make-jobs ((images (vec img/Image)) (base i64) (rgs (list (pair i64 i64)))
+                       (acc (list (list img/Image)))) -> (list (list img/Image))
+    (if (null rgs) acc
+      (let ((rg (car rgs)))
+        (vp8-make-jobs images base (cdr rgs)
+                       (cons (vp8-slice-imgs images base (car rg) (fx- (cdr rg) 1) nil) acc)))))
+
+  ;; Safe positive pixel estimate for wave bounding and load-balanced VP8 batch splitting.
+  (def- vp8-px-est ((im img/Image)) -> i64
+    (let ((w (img/image-width im)) (h (img/image-height im)))
+      (if (and (fx> w 0) (fx<= w 16383) (fx> h 0) (fx<= h 16383)) (fx* w h) 1)))
+
+  ;; Plans wave end hi > pos covering <= 8388608 input pixels (32 MiB) and <= max-cnt images.
+  (def- vp8-wave-end ((images (vec img/Image)) (i i64) (n i64) (acc i64) (cnt i64) (max-cnt i64)) -> i64
+    (if (or (fx>= i n) (fx>= cnt max-cnt)) i
+      (let ((px (vp8-px-est (vec-ref images i))))
+        (if (and (fx> cnt 0) (fx> (fx+ acc px) 8388608)) i
+          (vp8-wave-end images (fx+ i 1) n (fx+ acc px) (fx+ cnt 1) max-cnt)))))
+
+  ;; Sums pixel weights in [i .. hi) and splits [lo .. hi) into at most k pixel-balanced ranges.
+  (def- vp8-sum-px ((images (vec img/Image)) (base i64) (i i64) (hi i64) (acc i64)) -> i64
+    (if (fx>= i hi) acc (vp8-sum-px images base (fx+ i 1) hi (fx+ acc (vp8-px-est (vec-ref images (fx+ base i)))))))
+
+  ;; Advances index i until cumulative pixel weight reaches target or max-hi (advances by at least 1).
+  (def- vp8-adv-px ((images (vec img/Image)) (base i64) (i i64) (max-hi i64) (acc i64) (target i64)) -> i64
+    (if (fx>= i max-hi) max-hi
+      (let ((a1 (fx+ acc (vp8-px-est (vec-ref images (fx+ base i))))))
+        (if (fx>= a1 target) (fx+ i 1) (vp8-adv-px images base (fx+ i 1) max-hi a1 target)))))
+
+  ;; Splits [lo .. hi) into at most k contiguous pixel-balanced ranges (returned newest first).
+  (def- vp8-split-px ((images (vec img/Image)) (base i64) (lo i64) (hi i64) (k i64) (ci i64)
+                      (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (or (fx>= ci k) (fx>= lo hi)) acc
+      (let* ((left (fx- k ci))
+             (rem (vp8-sum-px images base lo hi 0))
+             (target (fx/ (fx+ rem (fx- left 1)) left))
+             (nhi (if (fx<= left 1) hi (vp8-adv-px images base lo (fx- hi (fx- left 1)) 0 target))))
+        (vp8-split-px images base nhi hi k (fx+ ci 1) (cons (cons lo nhi) acc)))))
+
+  ;; Sequential VP8 batch encode preserving exact first-error order.
+  (def- vp8-batch-seq ((images (vec img/Image)) (opts Vp8EncOpts) (i i64) (n i64) (acc (list str)))
+      -> (res/Result (vec str) str)
+    (if (fx>= i n) (res/Ok (apply vec (reverse acc)))
+      (match (webp-encode-vp8-opts (vec-ref images i) opts)
+        ((res/Err e) (vp8e-err e))
+        ((res/Ok s) (vp8-batch-seq images opts (fx+ i 1) n (cons s acc))))))
+
+  ;; Worker loop encoding its own image slice inside per-item arenas, stopping at first error.
+  (def- vp8-batch-worker ((xs (list img/Image)) (opts Vp8EncOpts) (acc (list str)))
+      -> (res/Result (list str) str)
+    (if (null xs) (res/Ok (reverse acc))
+      (match (with-arena (webp-encode-vp8-opts (car xs) opts))
+        ((res/Err e) (res/Err e))
+        ((res/Ok s) (vp8-batch-worker (cdr xs) opts (cons s acc))))))
+
+  ;; Returns first error across wave worker results or collects verified outputs onto reverse accumulator acc.
+  (def- vp8-batch-absorb ((parts (vec (res/Result (list str) str)))
+                          (i i64) (n i64) (acc (list str))) -> (res/Result (list str) str)
+    (if (fx>= i n) (res/Ok acc)
+      (match (vec-ref parts i)
+        ((res/Err e) (res/Err e))
+        ((res/Ok xs) (vp8-batch-absorb parts (fx+ i 1) n (append (reverse xs) acc))))))
+
+  ;; Runs wave-bounded parallel VP8 batch encoding across images[pos .. n).
+  (def- vp8-batch-waves ((images (vec img/Image)) (opts Vp8EncOpts) (pos i64) (n i64) (th i64) (acc (list str)))
+      -> (res/Result (vec str) str)
+    (if (fx>= pos n) (res/Ok (apply vec (reverse acc)))
+      (let* ((hi (vp8-wave-end images pos n 0 0 (let ((m (fx* th 8))) (if (fx> m 64) m 64))))
+             (wlen (fx- hi pos))
+             (k (if (fx< wlen th) wlen th)))
+        (if (fx<= k 1)
+          (match (webp-encode-vp8-opts (vec-ref images pos) opts)
+            ((res/Err e) (vp8e-err e))
+            ((res/Ok s) (vp8-batch-waves images opts (fx+ pos 1) n th (cons s acc))))
+          (let* ((rgs (vp8-split-px images pos 0 wlen k 0 nil))
+                 (jobs (vp8-pad-jobs (apply vec (vp8-make-jobs images pos rgs nil))))
+                 (parts (pmap-vec (lambda ((xs (list img/Image))) -> (res/Result (list str) str)
+                                    (if (null xs) (res/Ok nil) (vp8-batch-worker xs opts nil)))
+                                  jobs)))
+            (match (vp8-batch-absorb parts 0 (vec-len jobs) acc)
+              ((res/Err e) (vp8e-err e))
+              ((res/Ok acc1) (vp8-batch-waves images opts hi n th acc1))))))))
+
+  ;; Parallel wave-bounded VP8 lossy batch encoder with explicit Vp8EncOpts (bit-exact with webp-encode-vp8-opts).
+  (def webp-encode-vp8-batch-opts-par ((images (vec img/Image)) (opts Vp8EncOpts) (threads i64))
+      -> (res/Result (vec str) str)
+    (let ((n (vec-len images)) (th (clamp-i threads 1 256)))
+      (cond
+        ((fx<= n 0) (res/Ok (vec)))
+        ((or (fx<= th 1) (fx= n 1)) (vp8-batch-seq images opts 0 n nil))
+        (t (vp8-batch-waves images opts 0 n th nil)))))
+
+  ;; Parallel wave-bounded VP8 lossy batch encoder at quality in [0, 100] (bit-exact with webp-encode-vp8).
+  (def webp-encode-vp8-batch-par ((images (vec img/Image)) (quality i64) (threads i64))
+      -> (res/Result (vec str) str)
+    (webp-encode-vp8-batch-opts-par images (vp8encopts-with-quality (vp8-enc-default-opts) quality) threads)))

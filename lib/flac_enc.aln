@@ -19,7 +19,8 @@
           flacencopts-max-lpc-order flacencopts-max-porder flacencopts-precision flacencopts-escape
           flacencopts-blocksizes flacencopts-md5 flacencopts-padding flacencopts-comments flacencopts-seek-every
           flacencopts-subframes flacencopts-threads enc-level with-threads with-metadata-md5 with-blocksize with-stereo with-blocksizes with-subframes with-lpc
-          with-porder with-escape with-metadata flac-encode flac-encode-opts encode-frames-only)
+          with-porder with-escape with-metadata flac-encode flac-encode-opts encode-frames-only
+          flac-encode-par flac-encode-opts-par flac-encode-batch-par flac-encode-batch-opts-par)
 
   (import result :as res)
   (import audio_pcm :as pcm)
@@ -1402,4 +1403,278 @@
 
   ;; Encodes PCM as a complete FLAC stream at level 5.
   (def flac-encode ((p pcm/Pcm)) -> (res/Result str str)
-    (flac-encode-opts p (enc-level 5))))
+    (flac-encode-opts p (enc-level 5)))
+
+  ;; Explicit parallel FLAC encoder (wave-bounded pmap-vec with per-worker arena reclamation, T=2/3 padding,
+  ;; overlapped MD5, and 100% byte-exact parity with scalar flac-encode-opts).
+
+  ;; Splits [lo .. hi) evenly into k contiguous ranges (returned newest first).
+  (def- par-split-ranges ((lo i64) (hi i64) (k i64) (ci i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+    (if (or (fx>= ci k) (fx>= lo hi))
+      acc
+      (let* ((rem (fx- hi lo)) (left (fx- k ci))
+             (step (fx/ (fx+ rem (fx- left 1)) left))
+             (nhi (let ((h (fx+ lo step))) (if (fx< h hi) h hi))))
+        (par-split-ranges nhi hi k (fx+ ci 1) (cons (cons lo nhi) acc)))))
+
+  ;; Pads 2..3 task ranges to length 4 with empty (0 . 0) sentinels so pmap-vec forks on T=2..3.
+  (def- par-pad-ranges ((rs (vec (pair i64 i64)))) -> (vec (pair i64 i64))
+    (let ((n (vec-len rs)))
+      (cond
+        ((fx= n 2) (vec (vec-ref rs 0) (vec-ref rs 1) (cons 0 0) (cons 0 0)))
+        ((fx= n 3) (vec (vec-ref rs 0) (vec-ref rs 1) (vec-ref rs 2) (cons 0 0)))
+        (t rs))))
+
+  ;; Builds layout sub-list fvec[lo .. hi) in ascending frame order.
+  (def- par-slice-layout ((fvec (vec (list i64))) (lo i64) (i i64) (acc (list (list i64)))) -> (list (list i64))
+    (if (fx< i lo) acc (par-slice-layout fvec lo (fx- i 1) (cons (vec-ref fvec i) acc))))
+
+  ;; Writes frame byte lengths of fs into v[i ..).
+  (def- par-pack-lens ((fs (list EncFrame)) (i i64) (v !i64-vec)) -> i64-vec
+    (if (null fs) v (par-pack-lens (cdr fs) (fx+ i 1) (i64-vec-set v i (len (encframe-bytes (car fs)))))))
+
+  ;; Executes one parallel encode task inside an arena: (-1 . -1) computes MD5, empty range is a no-op,
+  ;; otherwise encodes frames fvec[lo .. hi) into one concatenated byte string plus per-frame lengths.
+  (def- par-encode-slice ((p pcm/Pcm) (variable bool) (cx EncCtx) (fvec (vec (list i64))) (rg (pair i64 i64)))
+      -> (pair str i64-vec)
+    (let ((lo (car rg)) (hi (cdr rg)))
+      (cond
+        ((fx< lo 0) (cons (pcm/pcm-md5 p) (i64-vec-make 0 0)))
+        ((fx>= lo hi) (cons "" (i64-vec-make 0 0)))
+        (t
+         (with-arena
+           (let ((fs (encode-run p variable cx (fc/crc16-table16) (par-slice-layout fvec lo (fx- hi 1) nil) nil)))
+             (if (frames-range-err? fs)
+               (cons "" (i64-vec-make 1 -1))
+               (cons (strbuf-to-str (push-frames (strbuf-new (fx+ 16 (frames-bytes fs 0))) fs))
+                     (par-pack-lens fs 0 (i64-vec-make (fx- hi lo) 0))))))))))
+
+  ;; Updates STREAMINFO frame size bounds and SEEKTABLE points for one encoded slice's frame lengths.
+  (def- par-absorb-lens ((fvec (vec (list i64))) (idx i64) (lens i64-vec) (j i64) (cnt i64)
+                         (lo-sz i64) (hi-sz i64) (off i64) (seek-k i64) (snext i64) (seeks (list fm/SeekPoint)))
+      -> (pair (pair i64 i64) (pair (pair i64 i64) (list fm/SeekPoint)))
+    (if (fx>= j cnt)
+      (cons (cons lo-sz hi-sz) (cons (cons off snext) seeks))
+      (let* ((f (vec-ref fvec (fx+ idx j)))
+             (smp (car f)) (bs (car (cdr f)))
+             (raw (i64-vec-ref lens j))
+             (sz (if (fx> raw 16777215) 16777215 raw))
+             (lo1 (if (fx< sz lo-sz) sz lo-sz))
+             (hi1 (if (fx> sz hi-sz) sz hi-sz))
+             (end (fx+ smp bs)))
+        (if (and (fx> seek-k 0) (fx< snext end))
+          (par-absorb-lens fvec idx lens (fx+ j 1) cnt lo1 hi1 (fx+ off raw) seek-k
+                           (fx* seek-k (fx+ (fx/ (fx- end 1) seek-k) 1))
+                           (cons (fm/make-seekpoint smp off bs) seeks))
+          (par-absorb-lens fvec idx lens (fx+ j 1) cnt lo1 hi1 (fx+ off raw) seek-k snext seeks)))))
+
+  ;; Absorbs one parallel wave's results in ascending slice order, stopping on any sample-range error.
+  (def- par-absorb-wave ((parts (vec (pair str i64-vec))) (jobs (vec (pair i64 i64))) (fvec (vec (list i64)))
+                         (i i64) (n i64) (lo-sz i64) (hi-sz i64) (off i64) (seek-k i64) (snext i64)
+                         (seeks (list fm/SeekPoint)) (chunks (list str)) (md5 str))
+      -> (res/Result (pair (pair i64 i64) (pair (pair i64 i64) (pair (list fm/SeekPoint) (pair (list str) str)))) str)
+    (if (fx>= i n)
+      (res/Ok (cons (cons lo-sz hi-sz) (cons (cons off snext) (cons seeks (cons chunks md5)))))
+      (let* ((rg (vec-ref jobs i)) (lo (car rg)) (hi (cdr rg))
+             (pr (vec-ref parts i)) (s (car pr)) (lv (cdr pr)))
+        (cond
+          ((fx< lo 0)
+           (par-absorb-wave parts jobs fvec (fx+ i 1) n lo-sz hi-sz off seek-k snext seeks chunks s))
+          ((fx>= lo hi)
+           (par-absorb-wave parts jobs fvec (fx+ i 1) n lo-sz hi-sz off seek-k snext seeks chunks md5))
+          ((and (fx> (len lv) 0) (fx< (i64-vec-ref lv 0) 0))
+           (res/Err "flac: sample outside the declared bit depth"))
+          (t
+           (let* ((st (par-absorb-lens fvec lo lv 0 (len lv) lo-sz hi-sz off seek-k snext seeks))
+                  (bsz (car st)) (os (car (cdr st))) (sk1 (cdr (cdr st))))
+             (par-absorb-wave parts jobs fvec (fx+ i 1) n (car bsz) (cdr bsz) (car os) seek-k (cdr os)
+                              sk1 (cons s chunks) md5)))))))
+
+  ;; Runs wave-bounded parallel frame encoding across fvec[pos .. nf), overlapping MD5 with wave 0.
+  (def- par-encode-waves ((p pcm/Pcm) (variable bool) (cx EncCtx) (fvec (vec (list i64)))
+                          (pos i64) (nf i64) (th i64) (wave-f i64) (need-md5 bool)
+                          (lo-sz i64) (hi-sz i64) (off i64) (seek-k i64) (snext i64)
+                          (seeks (list fm/SeekPoint)) (chunks (list str)) (md5 str)) -> (res/Result (pair (pair i64 i64) (pair (list fm/SeekPoint) (pair (list str) str))) str)
+    (if (fx>= pos nf)
+      (res/Ok (cons (cons lo-sz hi-sz) (cons (reverse seeks) (cons (reverse chunks) (if need-md5 (pcm/pcm-md5 p) md5)))))
+      (let* ((rem (fx- nf pos))
+             (do-md5 (and need-md5 (fx>= th 2)))
+             (take
+               (cond
+                 (do-md5
+                  (if (fx= th 2)
+                    (let* ((q (fx/ nf 8))
+                           (t0 (if (fx< q 1) 1 q)))
+                      (if (fx< t0 rem) t0 rem))
+                    (let ((w0 (let ((a (fx* (fx- th 1) 24))) (if (fx> a 128) a 128))))
+                      (if (fx< w0 rem) w0 rem))))
+                 ((fx< wave-f rem) wave-f)
+                 (t rem)))
+             (hi (fx+ pos take))
+             (dk (let ((d (if do-md5 (fx- th 1) th))) (if (fx< take d) take d)))
+             (ranges (reverse (par-split-ranges pos hi dk 0 nil)))
+             (jobs
+               (cond
+                 (do-md5
+                  (par-pad-ranges (apply vec (cons (cons -1 -1) ranges))))
+                 ((fx<= dk 1) (vec (cons pos hi)))
+                 (t (par-pad-ranges (apply vec ranges)))))
+             (parts (if (and (not do-md5) (fx<= dk 1))
+                      (vec (par-encode-slice p variable cx fvec (cons pos hi)))
+                      (pmap-vec (lambda ((rg (pair i64 i64))) -> (pair str i64-vec)
+                                  (par-encode-slice p variable cx fvec rg))
+                                jobs))))
+        (match (par-absorb-wave parts jobs fvec 0 (vec-len jobs) lo-sz hi-sz off seek-k snext seeks chunks md5)
+          ((res/Err e) (res/Err e))
+          ((res/Ok st)
+           (let ((bsz (car st)) (os (car (cdr st))) (rest (cdr (cdr st))))
+             (par-encode-waves p variable cx fvec hi nf th wave-f nil (car bsz) (cdr bsz) (car os)
+                               seek-k (cdr os) (car rest) (car (cdr rest)) (cdr (cdr rest)))))))))
+
+  ;; Encodes PCM as a complete FLAC stream in parallel across threads (100% byte-identical to flac-encode-opts).
+  (def flac-encode-opts-par ((p pcm/Pcm) (o FlacEncOpts) (threads i64)) -> (res/Result str str)
+    (let ((th (clamp-threads threads)))
+      (if (fx<= th 1)
+        (flac-encode-opts p (with-threads o 1))
+        (match (check-input p o)
+          ((res/Err e) (res/Err e))
+          ((res/Ok _)
+           (let* ((variable (variable-stream-p o))
+                  (lay (layout o variable (pcm/pcm-frames p) 0 0 nil))
+                  (fvec (apply vec lay))
+                  (nf (vec-len fvec)))
+             (if (fx<= nf 1)
+               (flac-encode-opts p (with-threads o 1))
+               (let* ((cx (make-ctx o))
+                      (wave-f (let ((w (fx* th 16))) (if (fx> w 128) w 128)))
+                      (sk (flacencopts-seek-every o)))
+                 (match (par-encode-waves p variable cx fvec 0 nf th wave-f (flacencopts-md5 o)
+                                          16777215 0 0 sk 0 nil nil "")
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok st)
+                    (let* ((sbnd (car st)) (seeks0 (car (cdr st))) (chunks (car (cdr (cdr st))))
+                           (md5 (cdr (cdr (cdr st))))
+                           (bss (if (null (flacencopts-blocksizes o)) (list (flacencopts-blocksize o)) (flacencopts-blocksizes o)))
+                           (si (fm/make-streaminfo (min-of bss 65535) (max-of bss 16) (car sbnd) (cdr sbnd)
+                                                   (pcm/pcm-rate p) (pcm/pcm-channels p) (pcm/pcm-bits p)
+                                                   (pcm/pcm-frames p) md5))
+                           (seeks (if (and (fx> sk 0) (pairp seeks0)) (cap-seeks seeks0) nil))
+                           (extra (append (list (fm/vorbis-block "Alien flac_enc" (flacencopts-comments o) nil))
+                                          (append (if (pairp seeks) (list (fm/seektable-block seeks nil)) nil)
+                                                  (if (fx> (flacencopts-padding o) 0)
+                                                    (list (fm/padding-block (flacencopts-padding o) nil)) nil))))
+                           (meta (mark-last extra))
+                           ((hb !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-new 128) "fLaC")
+                                                           (fm/streaminfo-block si nil)))
+                           (hdr (strbuf-to-str (push-strs hb meta))))
+                      (res/Ok (bytes-concat (cons hdr chunks))))))))))))))
+
+  ;; Encodes PCM as a complete FLAC stream at level 5 in parallel across threads (100% byte-identical to flac-encode).
+  (def flac-encode-par ((p pcm/Pcm) (threads i64)) -> (res/Result str str)
+    (flac-encode-opts-par p (enc-level 5) threads))
+
+  ;; Sequential batch FLAC encode helper preserving exact first-error order.
+  (def- enc-batch-seq ((tracks (vec pcm/Pcm)) (o FlacEncOpts) (i i64) (hi i64) (out (!vec str)))
+      -> (res/Result (vec str) str)
+    (if (fx>= i hi)
+      (res/Ok out)
+      (match (flac-encode-opts (vec-ref tracks i) o)
+        ((res/Err e) (res/Err e))
+        ((res/Ok s) (enc-batch-seq tracks o (fx+ i 1) hi (vec-set out i s))))))
+
+  ;; Pads 2..3 (base-idx . track-slice) jobs to length 4 with (-1 . nil) sentinels so pmap-vec forks on T=2..3.
+  (def- enc-batch-pad ((js (vec (pair i64 (list pcm/Pcm))))) -> (vec (pair i64 (list pcm/Pcm)))
+    (let ((n (vec-len js)) (noop (cons -1 nil)))
+      (cond
+        ((fx= n 2) (vec (vec-ref js 0) (vec-ref js 1) noop noop))
+        ((fx= n 3) (vec (vec-ref js 0) (vec-ref js 1) (vec-ref js 2) noop))
+        (t js))))
+
+  ;; Extracts tracks[lo .. hi) as an ascending list so each worker transfers only its own slice.
+  (def- enc-batch-slice ((tracks (vec pcm/Pcm)) (lo i64) (i i64) (acc (list pcm/Pcm))) -> (list pcm/Pcm)
+    (if (fx< i lo) acc (enc-batch-slice tracks lo (fx- i 1) (cons (vec-ref tracks i) acc))))
+
+  ;; Materializes index ranges (newest first) into ascending (base-idx . track-slice) jobs.
+  (def- enc-batch-make-jobs ((tracks (vec pcm/Pcm)) (rgs (list (pair i64 i64))) (acc (list (pair i64 (list pcm/Pcm)))))
+      -> (list (pair i64 (list pcm/Pcm)))
+    (if (null rgs) acc
+      (let ((rg (car rgs)))
+        (enc-batch-make-jobs tracks (cdr rgs)
+                             (cons (cons (car rg) (enc-batch-slice tracks (car rg) (fx- (cdr rg) 1) nil)) acc)))))
+
+  ;; Encodes its own track slice sequentially inside per-track arenas, stopping at first error.
+  (def- enc-batch-worker-loop ((xs (list pcm/Pcm)) (o FlacEncOpts) (acc (list str)))
+      -> (res/Result (list str) str)
+    (if (null xs)
+      (res/Ok (reverse acc))
+      (match (with-arena (flac-encode-opts (car xs) o))
+        ((res/Err e) (res/Err e))
+        ((res/Ok s) (enc-batch-worker-loop (cdr xs) o (cons s acc))))))
+
+  ;; Writes list of encoded track strings into out[pos ..).
+  (def- enc-batch-store ((out (!vec str)) (pos i64) (xs (list str))) -> (!vec str)
+    (if (null xs) out (enc-batch-store (vec-set out pos (car xs)) (fx+ pos 1) (cdr xs))))
+
+  ;; Returns the first error string among batch worker results, or "" when every slice succeeded.
+  (def- enc-batch-first-err ((parts (vec (res/Result (list str) str))) (i i64) (n i64)) -> str
+    (if (fx>= i n)
+      ""
+      (match (vec-ref parts i)
+        ((res/Err e) e)
+        ((res/Ok _) (enc-batch-first-err parts (fx+ i 1) n)))))
+
+  ;; Stores all verified batch worker results into affine out in ascending range order.
+  (def- enc-batch-store-all ((parts (vec (res/Result (list str) str))) (jobs (vec (pair i64 (list pcm/Pcm))))
+                             (i i64) (n i64) (out (!vec str))) -> (!vec str)
+    (if (fx>= i n)
+      out
+      (let ((base (car (vec-ref jobs i))))
+        (if (fx< base 0)
+          (enc-batch-store-all parts jobs (fx+ i 1) n out)
+          (match (vec-ref parts i)
+            ((res/Err _) out)
+            ((res/Ok xs) (enc-batch-store-all parts jobs (fx+ i 1) n (enc-batch-store out base xs))))))))
+
+  ;; Finds exclusive end index hi > pos of a batch wave whose total i64 samples stay <= 3145728 (24 MiB budget).
+  (def- enc-batch-wave-end ((tracks (vec pcm/Pcm)) (i i64) (n i64) (acc i64) (cnt i64) (max-cnt i64)) -> i64
+    (if (or (fx>= i n) (fx>= cnt max-cnt))
+      i
+      (let* ((tr (vec-ref tracks i))
+             (smp (let ((c (pcm/pcm-count tr))) (if (fx< c 0) 0 c))))
+        (if (and (fx> cnt 0) (fx> (fx+ acc smp) 3145728))
+          i
+          (enc-batch-wave-end tracks (fx+ i 1) n (fx+ acc smp) (fx+ cnt 1) max-cnt)))))
+
+  ;; Runs wave-bounded parallel batch FLAC encoding across tracks[pos .. n).
+  (def- enc-batch-waves ((tracks (vec pcm/Pcm)) (o FlacEncOpts) (pos i64) (n i64) (th i64) (out (!vec str))) -> (res/Result (vec str) str)
+    (if (fx>= pos n)
+      (res/Ok out)
+      (let* ((max-c (let ((m (fx* th 2))) (cond ((fx< m 16) 16) ((fx> m 32) 32) (t m))))
+             (hi (enc-batch-wave-end tracks pos n 0 0 max-c))
+             (wlen (fx- hi pos))
+             (k (if (fx< wlen th) wlen th)))
+        (if (fx<= k 1)
+          (match (flac-encode-opts (vec-ref tracks pos) o)
+            ((res/Err e) (res/Err e))
+            ((res/Ok s) (enc-batch-waves tracks o (fx+ pos 1) n th (vec-set out pos s))))
+          (let* ((rgs (par-split-ranges pos hi k 0 nil))
+                 (jobs (enc-batch-pad (apply vec (enc-batch-make-jobs tracks rgs nil))))
+                 (parts (pmap-vec (lambda ((jb (pair i64 (list pcm/Pcm)))) -> (res/Result (list str) str)
+                                    (if (fx< (car jb) 0) (res/Ok nil) (enc-batch-worker-loop (cdr jb) o nil)))
+                                  jobs))
+                 (err (enc-batch-first-err parts 0 (vec-len jobs))))
+            (if (fx> (len err) 0)
+              (res/Err err)
+              (enc-batch-waves tracks o hi n th (enc-batch-store-all parts jobs 0 (vec-len jobs) out))))))))
+
+  ;; Encodes a batch of PCM tracks in parallel with explicit options (exact first-error order, wave-bounded RSS).
+  (def flac-encode-batch-opts-par ((tracks (vec pcm/Pcm)) (o FlacEncOpts) (threads i64)) -> (res/Result (vec str) str)
+    (let ((n (vec-len tracks)) (th (clamp-threads threads)) (o1 (with-threads o 1)))
+      (cond
+        ((fx<= n 0) (res/Ok (vec)))
+        ((or (fx<= th 1) (fx= n 1)) (enc-batch-seq tracks o1 0 n (vec-make n "")))
+        (t (enc-batch-waves tracks o1 0 n th (vec-make n ""))))))
+
+  ;; Encodes a batch of PCM tracks at level 5 in parallel across threads (exact first-error order, wave-bounded RSS).
+  (def flac-encode-batch-par ((tracks (vec pcm/Pcm)) (threads i64)) -> (res/Result (vec str) str)
+    (flac-encode-batch-opts-par tracks (enc-level 5) threads)))
