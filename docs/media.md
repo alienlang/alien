@@ -330,8 +330,8 @@ Target packaging under [`ext/media_mobile/`](../ext/media_mobile/README.md):
 
 ```bash
 ./build/alien-run --lib-dir lib examples/media/studio/build_studio.aln
-node examples/media/studio/e2e_test.mjs
-bun examples/media/studio/e2e_test.mjs
+./build/alien-run --lib-dir lib --lib-dir tests/web --lib-dir examples/media/studio \
+  tests/media/studio_suite.aln examples/media/studio/dist   # add --engine /path/to/bun for Bun
 python3 -m http.server 8080 --directory examples/media/studio/dist
 ```
 

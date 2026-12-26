@@ -1,0 +1,389 @@
+;;; examples/media/studio/studio_view.aln -- Pure (--caps none) decisions and texts of the Mobile Media Studio: the
+;;; decode plan (full, thumbnail bounds, or crop rectangle), the output format table, encode statistics, byte counts,
+;;; and the frame readout. studio.mjs sends one JSON query per decision through studio_core.wasm (sc_json) and applies
+;;; the reply. Plan, frame, and encode queries are refused when a field they read is missing, mistyped, or out of range;
+;;; a plan reads "probe" only for a thumbnail or a crop. A byte count that is not a number reads "0 B", and an unknown
+;;; format id answers null. Upload, status, and error messages stay in studio.mjs.
+
+(module studio_view
+  (export studio-json)
+  (import json :as json)
+
+  ;; Check whether f64 value x is finite.
+  (def- f64-finite-p ((x f64)) -> bool
+    (and (f64= x x) (f64= (f64- x x) 0.0)))
+
+  ;; Format signed scaled integer q with 1 decimal place.
+  (def- fmt-dec1 ((q i64)) -> str
+    (if (fx< q 0)
+      (cat "-" (fmt-dec1 (fx- 0 q)))
+      (cat (str (fx/ q 10)) "." (str (fxmod q 10)))))
+
+  ;; Format signed scaled integer q with 2 decimal places (zero-padded).
+  (def- fmt-dec2 ((q i64)) -> str
+    (if (fx< q 0)
+      (cat "-" (fmt-dec2 (fx- 0 q)))
+      (let ((frac (fxmod q 100)))
+        (cat (str (fx/ q 100)) "." (if (fx< frac 10) "0" "") (str frac)))))
+
+  ;; True iff finite x * scale has magnitude < 2^52, so f64-round-scaled never traps in f64->int.
+  (def- round-ok? ((x f64) (scale f64)) -> bool
+    (let ((p (f64* x scale)))
+      (and (f64-finite-p p) (f64< p 4503599627370496.0) (f64> p -4503599627370496.0))))
+
+  ;; Exact Dekker TwoProd rounded integer for x * scale matching JS toFixed(1|2); callers check round-ok? first.
+  (def- f64-round-scaled ((x f64) (scale f64)) -> i64
+    (if (f64< x 0.0)
+      (fx- 0 (f64-round-scaled (f64- 0.0 x) scale))
+      (let* ((p (f64* x scale))
+             (c (f64* 134217729.0 x))
+             (xh (f64- c (f64- c x)))
+             (xl (f64- x xh))
+             (err (f64+ (f64- (f64* xh scale) p) (f64* xl scale)))
+             (fl (f64-floor p))
+             (frac (f64- p fl))
+             (q (f64->int fl)))
+        (cond
+          ((f64> frac 0.5) (fx+ q 1))
+          ((f64< frac 0.5) q)
+          ((f64< err 0.0) q)
+          (t (fx+ q 1))))))
+
+  ;; Index of the first byte equal to c in s[i..n), or n when absent.
+  (def- index-of-byte ((s str) (c i64) (i i64) (n i64)) -> i64
+    (cond ((fx>= i n) n) ((fx= (byte s i) c) i) (t (index-of-byte s c (fx+ i 1) n))))
+
+  ;; Count consecutive ASCII '0' bytes in s starting at i and stepping by d (+1 or -1) while inside [lo, hi).
+  (def- count-zeros ((s str) (i i64) (d i64) (lo i64) (hi i64) (acc i64)) -> i64
+    (if (and (fx>= i lo) (fx< i hi) (fx= (byte s i) 48)) (count-zeros s (fx+ i d) d lo hi (fx+ acc 1)) acc))
+
+  ;; Parse an optionally signed ASCII decimal integer from s[i..n).
+  (def- parse-dec ((s str) (i i64) (n i64) (acc i64) (neg bool)) -> i64
+    (cond
+      ((fx>= i n) (if neg (fx- 0 acc) acc))
+      ((fx= (byte s i) 45) (parse-dec s (fx+ i 1) n acc t))
+      ((fx= (byte s i) 43) (parse-dec s (fx+ i 1) n acc neg))
+      (t (parse-dec s (fx+ i 1) n (fx+ (fx* acc 10) (fx- (byte s i) 48)) neg))))
+
+  ;; Build a string of k ASCII '0' bytes in O(k).
+  (def- zeros-loop ((out !strbuf) (k i64)) -> str
+    (if (fx<= k 0) (strbuf-to-str out) (zeros-loop (strbuf-push-byte! out 48) (fx- k 1))))
+
+  ;; Render shortest digits d (no leading/trailing zeros) with decimal point position n per ECMAScript Number::toString.
+  (def- js-digits-str ((d str) (n i64)) -> str
+    (let ((k (len d)))
+      (cond
+        ((and (fx<= k n) (fx<= n 21)) (cat d (zeros-loop (strbuf-new n) (fx- n k))))
+        ((and (fx> n 0) (fx<= n 21)) (cat (sub d 0 n) "." (sub d n k)))
+        ((and (fx> n -6) (fx<= n 0)) (cat "0." (zeros-loop (strbuf-new 8) (fx- 0 n)) d))
+        (t (let ((e (fx- n 1)))
+             (cat (sub d 0 1) (if (fx> k 1) (cat "." (sub d 1 k)) "") "e" (if (fx< e 0) "-" "+")
+                  (str (if (fx< e 0) (fx- 0 e) e))))))))
+
+  ;; Format finite x exactly like JS String(x) (shortest round-trip digits, JS exponent thresholds).
+  (def- js-num-str ((x f64)) -> str
+    (cond
+      ((f64< x 0.0) (cat "-" (js-num-str (f64- 0.0 x))))
+      ((and (f64= x (f64-floor x)) (f64< x 4503599627370496.0)) (str (f64->int x)))
+      (t
+       (let* ((s (str x)) (sn (len s)) (ei (index-of-byte s 101 0 sn))
+              (ex (if (fx< ei sn) (parse-dec s (fx+ ei 1) sn 0 nil) 0))
+              (dot (index-of-byte s 46 0 ei))
+              (raw (cat (sub s 0 dot) (if (fx< dot ei) (sub s (fx+ dot 1) ei) "")))
+              (rn (len raw)) (lz (count-zeros raw 0 1 0 rn 0))
+              (tz (if (fx>= lz rn) 0 (count-zeros raw (fx- rn 1) -1 lz rn 0))))
+         (if (fx>= lz rn) "0" (js-digits-str (sub raw lz (fx- rn tz)) (fx- (fx+ dot ex) lz)))))))
+
+  ;; Format byte count like base JS fmtBytes (B via String(n), KiB 1dp, MiB 2dp); "" when out of safe range.
+  (def- format-bytes-str ((raw f64)) -> str
+    (cond
+      ((not (f64-finite-p raw)) "0 B")
+      ((f64< raw 1024.0) (cat (js-num-str raw) " B"))
+      ((f64< raw 1048576.0) (cat (fmt-dec1 (f64-round-scaled (f64/ raw 1024.0) 10.0)) " KiB"))
+      ((not (round-ok? (f64/ raw 1048576.0) 100.0)) "")
+      (t (cat (fmt-dec2 (f64-round-scaled (f64/ raw 1048576.0) 100.0)) " MiB"))))
+
+  ;; Return display name for AMM container format id.
+  (def- probe-format-name ((fmt i64)) -> str
+    (case fmt
+      (1 "PNG")
+      (2 "WebP (VP8L)")
+      (3 "WebP (VP8)")
+      (4 "JPEG")
+      (5 "GIF")
+      (6 "BMP")
+      (7 "WebP (Anim)")
+      (else (cat "Fmt " (str fmt)))))
+
+  ;; Return human-readable EXIF orientation label for ori.
+  (def- exif-label ((ori i64)) -> str
+    (case ori
+      (1 "1 (Normal)")
+      (2 "2 (Flip H)")
+      (3 "3 (Rotate 180)")
+      (4 "4 (Flip V)")
+      (5 "5 (Transpose)")
+      (6 "6 (Rotate 90 CW)")
+      (7 "7 (Transverse)")
+      (8 "8 (Rotate 270 CW)")
+      (else (str ori))))
+
+  ;; Append a slash-separated flag label when cond-p is true.
+  (def- push-flag ((acc str) (cond-p bool) (lbl str)) -> str
+    (if cond-p (if (fx= (len acc) 0) lbl (cat acc "/" lbl)) acc))
+
+  ;; Return display name for crop preset id.
+  (def- crop-preset-name ((cid str)) -> str
+    (cond
+      ((equal cid "full") "Full Frame")
+      ((equal cid "center50") "Center 50%")
+      ((equal cid "tl50") "Top-Left 50%")
+      ((equal cid "br50") "Bottom-Right 50%")
+      (t cid)))
+
+  ;; Return preset display name for preset-id in 0..5.
+  (def- preset-name ((pid i64)) -> str
+    (case pid
+      (0 "Original")
+      (1 "Warm Film")
+      (2 "Crisp Mono")
+      (3 "Vivid")
+      (4 "Vignette")
+      (5 "3D LUT Cinema")
+      (else "Original")))
+
+  ;; Format optional metadata byte count as "None" when <= 0, else formatted bytes.
+  (def- opt-bytes-str ((n i64)) -> str
+    (if (fx> n 0) (format-bytes-str (f64 n)) "None"))
+
+  ;; True when field k of m is an exact JSON integer in [lo, hi].
+  (def- (int-in a) ((m a) (k str) (lo i64) (hi i64)) -> bool
+    (and (mapp m) (let ((v (get m k))) (and (fixnump v) (fx>= v lo) (fx<= v hi)))))
+
+  ;; Read integer field k of m, or 0 (callers check it with int-in first).
+  (def- (jint a) ((m a) (k str)) -> i64
+    (if (mapp m) (let ((v (get m k))) (if (fixnump v) v 0)) 0))
+
+  ;; Read string field k of m, or "".
+  (def- (jstr a) ((m a) (k str)) -> str
+    (json/get-str m k ""))
+
+  ;; True when field k of m is a JSON boolean.
+  (def- (bool-in a) ((m a) (k str)) -> bool
+    (and (mapp m) (json/json-bool-p (get m k))))
+
+  ;; True when field k of m is JSON true.
+  (def- (jtrue a) ((m a) (k str)) -> bool
+    (and (mapp m) (json/json-true-p (get m k))))
+
+  ;; Read numeric field k of m as f64 (NaN when it is not a number).
+  (def- (jnum a) ((m a) (k str)) -> f64
+    (let ((v (if (mapp m) (get m k) nil)))
+      (cond ((f64p v) v) ((numberp v) (f64 v)) (t (f64/ 0.0 0.0)))))
+
+  ;; True when x is finite and not negative.
+  (def- nonneg ((x f64)) -> bool
+    (and (f64-finite-p x) (not (f64< x 0.0))))
+
+  ;; True when field k of m is a duration in ms that formats with one decimal place.
+  (def- (ms-in a) ((m a) (k str)) -> bool
+    (let ((x (jnum m k))) (and (nonneg x) (round-ok? x 10.0))))
+
+  ;; Format field k of m, checked by ms-in, as ms with one decimal place.
+  (def- (ms-str a) ((m a) (k str)) -> str
+    (fmt-dec1 (f64-round-scaled (jnum m k) 10.0)))
+
+  ;; Serialize one "key":"value" member.
+  (def- kv ((k str) (v str)) -> str
+    (cat (json/quote-str k) ":" (json/quote-str v)))
+
+  ;; Serialize a JSON object from its members.
+  (def- obj ((ms (list str))) -> str
+    (cat "{" (string-join ms ",") "}"))
+
+  ;; Largest image side accepted for thumbnail and crop geometry.
+  (def- max-side () -> i64
+    1000000)
+
+  ;; Largest i32, the bound of every other integer field.
+  (def- max-i32 () -> i64
+    2147483647)
+
+  ;; True when field "scale" of m is an i32: every value up to 1, however small, means no thumbnail.
+  (def- (scale-ok a) ((m a)) -> bool
+    (int-in m "scale" (fx- -1 (max-i32)) (max-i32)))
+
+  ;; True when field "crop" of m is a string of at most 32 bytes, the longest preset id accepted.
+  (def- (crop-ok a) ((m a)) -> bool
+    (and (mapp m) (stringp (get m "crop")) (fx<= (len (jstr m "crop")) 32)))
+
+  ;; Half of side n, at least 1.
+  (def- half ((n i64)) -> i64
+    (if (fx> n 3) (fx/ n 2) 1))
+
+  ;; Serialize decode plan mode (0 full, 1 thumbnail, 3 crop) with the integer arguments of its SDK call.
+  (def- plan ((mode i64) (args (list str))) -> str
+    (cat "{\"mode\":" (str mode) ",\"a\":[" (string-join args ",") "]}"))
+
+  ;; Thumbnail plan: the display size (EXIF 5..8 swap the sides when auto-orienting) over scale 2, 4, or 8.
+  (def- thumb-plan ((w i64) (h i64) (swap bool) (scale i64)) -> str
+    (if (not (or (fx= scale 2) (fx= scale 4) (fx= scale 8)))
+      ""
+      (let ((dw (fx/ (if swap h w) scale))
+            (dh (fx/ (if swap w h) scale)))
+        (plan 1 (list (str (if (fx> dw 1) dw 1)) (str (if (fx> dh 1) dh 1)))))))
+
+  ;; Crop plan: the half-size rectangle of preset cid in stored orientation ("" for an unknown preset).
+  (def- crop-plan ((w i64) (h i64) (cid str)) -> str
+    (let* ((hw (half w))
+           (hh (half h))
+           (at (lambda ((x i64) (y i64)) -> str (plan 3 (list (str x) (str y) (str hw) (str hh))))))
+      (cond
+        ((equal cid "center50") (at (fx/ (fx- w hw) 2) (fx/ (fx- h hh) 2)))
+        ((equal cid "tl50") (at 0 0))
+        ((equal cid "br50") (at (fx- w hw) (fx- h hh)))
+        (t ""))))
+
+  ;; Decode plan for {probe, scale, autoOrient, crop}: a scale over 1 wins over a crop preset, and "full" crops nothing.
+  ;; A full decode needs no geometry, so only the other two plans check the probe.
+  (def- (plan-json a) ((m a)) -> str
+    (let* ((p (if (mapp m) (get m "probe") nil))
+           (w (jint p "width"))
+           (h (jint p "height"))
+           (ori (jint p "orientation"))
+           (scale (jint m "scale")))
+      (cond
+        ((not (and (scale-ok m) (bool-in m "autoOrient") (crop-ok m))) "")
+        ((and (fx<= scale 1) (equal (jstr m "crop") "full")) (plan 0 nil))
+        ((not (and (int-in p "width" 1 (max-side)) (int-in p "height" 1 (max-side))
+                   (int-in p "orientation" 0 (max-i32))))
+         "")
+        ((fx> scale 1) (thumb-plan w h (and (jtrue m "autoOrient") (fx>= ori 5) (fx<= ori 8)) scale))
+        (t (crop-plan w h (jstr m "crop"))))))
+
+  ;; Output format record of {fmt}: display name, file extension, MIME type, and whether quality applies (lossy formats
+  ;; encode from RGB8), or JSON null for an unknown id.
+  (def- (format-json a) ((m a)) -> str
+    (let ((rec (lambda ((name str) (ext str) (lossy bool)) -> str
+                 (obj (list (kv "name" name) (kv "ext" ext) (kv "mime" (cat "image/" (if (equal ext "jpg") "jpeg" ext)))
+                            (cat "\"lossy\":" (if lossy "true" "false")))))))
+      (case (jint m "fmt")
+        (1 (rec "PNG" "png" nil))
+        (2 (rec "WebP VP8L" "webp" nil))
+        (3 (rec "WebP VP8" "webp" t))
+        (4 (rec "JPEG" "jpg" t))
+        (else "null"))))
+
+  ;; Encode statistics texts of {raw, enc, ms}: output size, ratio against the raw frame, and time.
+  (def- (encode-json a) ((m a)) -> str
+    (let* ((raw (jnum m "raw"))
+           (enc (jnum m "enc"))
+           (ratio (f64/ raw (if (f64> enc 1.0) enc 1.0))))
+      (if (not (and (nonneg raw) (nonneg enc) (round-ok? ratio 10.0) (ms-in m "ms")
+                    (not (equal (format-bytes-str enc) ""))))
+        ""
+        (obj (list (kv "enc-bytes" (format-bytes-str enc))
+                   (kv "enc-ratio" (cat (fmt-dec1 (f64-round-scaled ratio 10.0)) "x smaller"))
+                   (kv "enc-time" (cat (ms-str m "ms") " ms")))))))
+
+  ;; Probe texts of container probe p: the header pill and the detail line with its channel and flag summary.
+  (def- (probe-texts a) ((p a)) -> (list str)
+    (let* ((fmt (jint p "format"))
+           (ch (jint p "channels"))
+           (flags (push-flag
+                    (push-flag (push-flag (push-flag "" (or (fx= ch 4) (fx= ch 2)) "Alpha")
+                                          (or (fx= fmt 7) (fx= fmt 5)) "Anim")
+                               (jtrue p "progressive") "Prog")
+                    (jtrue p "interlaced") "Interlaced"))
+           (head (cat (probe-format-name fmt) " " (str (jint p "width")) "x" (str (jint p "height"))))
+           (tail (cat (str ch) "ch" (if (equal flags "") "" (cat " " flags)))))
+      (list (kv "probe-badge" (cat "Probe: " head " " tail " EXIF-" (str (jint p "orientation"))))
+            (kv "meta-probe" (cat head " (" tail ")")))))
+
+  ;; EXIF texts of probe p and decoded frame d: a region crop (mode 3) keeps the stored orientation, so it reports the
+  ;; probed one instead of the decoded one.
+  (def- (exif-texts a b) ((p a) (d b) (mode i64)) -> (list str)
+    (let* ((stored (and (fx= mode 3) (fx> (jint p "orientation") 1)))
+           (applied (jtrue d "orientationApplied"))
+           (label (exif-label (if stored (jint p "orientation") (jint d "orientation")))))
+      (list (kv "meta-exif" (cat label (cond (stored " (Stored orientation)") (applied " [Applied]") (t " [Raw]"))))
+            (kv "exif-detail" (cat "Detected orientation: " label " | Applied: "
+                                   (cond (stored "No (Stored orientation)") (applied "Yes") (t "No")))))))
+
+  ;; Decode mode texts of frame query m with dimensions dims: mode label, thumbnail and crop details, and the latency
+  ;; badge (modes 2 and 4 are a thumbnail and a crop that fell back to a full decode).
+  (def- (mode-texts a) ((m a) (mode i64) (dims str)) -> (list str)
+    (let* ((ms (ms-str m "decMs"))
+           (thumb (cat "1/" (str (jint m "scale"))))
+           (at-xy (cat (str (jint m "x")) "," (str (jint m "y"))))
+           (badge (case mode
+                    (1 (cat "Thumb " thumb " (" dims ")"))
+                    (2 "Decode (Thumb N/A)")
+                    (3 (cat "Crop (" at-xy " " dims ")"))
+                    (else "Decode"))))
+      (list (kv "meta-mode" (case mode
+                              (1 (cat "Thumb " thumb))
+                              (2 "Full (Thumb N/A)")
+                              (3 (cat (crop-preset-name (jstr m "crop")) " (Stored orientation)"))
+                              (4 "Full (ROI N/A)")
+                              (else "Full")))
+            (kv "thumb-detail" (case mode
+                                 (1 (cat "Scale " thumb ": " dims " in " ms " ms"))
+                                 (2 "Thumbnail decode unsupported for this format; showing full frame")
+                                 (else "Scale: Full (1:1 native decode)")))
+            (kv "crop-detail" (case mode
+                                (3 (cat "ROI (" (str (jint m "x")) ", " (str (jint m "y")) ") " dims
+                                        " (Stored orientation) in " ms " ms"))
+                                (4 "Region decode supports JPEG/PNG/WebP; showing full frame")
+                                (else "Crop: Full Frame")))
+            (kv "latency-badge" (cat badge ": " ms " ms | Grade: " (ms-str m "gradeMs") " ms")))))
+
+  ;; True when every field of frame query m that some text reads has its exact type and range, whatever the mode.
+  (def- (frame-ok a) ((m a)) -> bool
+    (let ((p (if (mapp m) (get m "probe") nil))
+          (d (if (mapp m) (get m "dec") nil))
+          (i32 (max-i32)))
+      (and (int-in p "format" 0 i32) (int-in p "width" 0 i32) (int-in p "height" 0 i32) (int-in p "channels" 0 i32)
+           (int-in p "orientation" 0 i32) (bool-in p "progressive") (bool-in p "interlaced")
+           (int-in d "width" 0 i32) (int-in d "height" 0 i32) (int-in d "orientation" 0 i32)
+           (bool-in d "orientationApplied") (int-in m "mode" 0 4) (scale-ok m)
+           (int-in m "x" 0 i32) (int-in m "y" 0 i32) (crop-ok m) (ms-in m "decMs") (ms-in m "gradeMs")
+           (int-in m "preset" 0 5) (int-in m "src" 0 i32) (int-in m "total" 0 i32) (int-in m "exif" 0 i32)
+           (int-in m "icc" 0 i32) (int-in m "xmp" 0 i32))))
+
+  ;; The texts of the frame readout, all but the XMP preview, keyed by element id. "meta-source" is only the size suffix:
+  ;; the host puts the file name in front of it, so an arbitrary name never crosses the boundary.
+  (def- (frame-json a) ((m a)) -> str
+    (if (not (and (mapp m) (frame-ok m)))
+      ""
+      (let* ((p (get m "probe"))
+             (d (get m "dec"))
+             (mode (jint m "mode"))
+             (w (str (jint d "width")))
+             (h (str (jint d "height"))))
+        (obj (append (probe-texts p) (exif-texts p d mode) (mode-texts m mode (cat w "x" h))
+                     (list (kv "meta-source" (cat " (" (format-bytes-str (jnum m "src")) ")"))
+                           (kv "meta-dims" (cat w " x " h))
+                           (kv "meta-grade" (cat (preset-name (jint m "preset")) " (" (ms-str m "gradeMs") " ms)"))
+                           (kv "meta-summary-badge" (opt-bytes-str (jint m "total")))
+                           (kv "meta-exif-bytes" (opt-bytes-str (jint m "exif")))
+                           (kv "meta-icc-bytes" (opt-bytes-str (jint m "icc")))
+                           (kv "meta-xmp-bytes" (opt-bytes-str (jint m "xmp")))))))))
+
+  ;; Byte count text of {n} as {"s": text}: a non-numeric n (JSON has no NaN or infinities) reads "0 B".
+  (def- (bytes-json a) ((m a)) -> str
+    (let ((s (format-bytes-str (jnum m "n"))))
+      (if (equal s "") "" (obj (list (kv "s" s))))))
+
+  ;; Answer query kind over JSON value m: 0 byte count, 1 decode plan, 2 frame readout, 3 output format, 4 encode
+  ;; statistics. Returns JSON text, or "" when the query is refused.
+  (def (studio-json a) ((kind i64) (m a)) -> str
+    (if (mapp m)
+      (case kind
+        (0 (bytes-json m))
+        (1 (plan-json m))
+        (2 (frame-json m))
+        (3 (format-json m))
+        (4 (encode-json m))
+        (else ""))
+      "")))

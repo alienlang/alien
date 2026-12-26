@@ -1,0 +1,1682 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/web --lib-dir examples/media/studio
+;;; tests/media/studio_suite.aln -- Pure-Alien suite of the Mobile Media Studio (examples/media/studio).
+;;; Checks studio_view natively against fixed answers (every EXIF, format, and preset label, every plan, and every field
+;;; a frame query can get wrong), then drives one built <OUT_DIR> on Node or Bun through the shared step runner
+;;; tests/web/desktop_e2e_shim.mjs: the same queries through studio_core.wasm, pixel and JPEG segment goldens, span and
+;;; argument refusals, trap recovery with allocations tracked per instance, the codec end-to-end run (samples,
+;;; thumbnails, crops, metadata, GIF and BMP fallbacks, presets, encoders, 5 MP frames), and the page itself on a fake
+;;; DOM with a fixed clock. Every expected value lives here, none in the shipped module.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir tests/web --lib-dir examples/media/studio \
+;;;          tests/media/studio_suite.aln [--engine BIN] [OUT_DIR]
+
+(import sh :as sh)
+(import sjson :as j)
+(import json :as json)
+(import str :as s)
+(import web_bridge :as b)
+(import archive_crc :as crc)
+(import image :as img)
+(import png :as png)
+(import result :as res)
+(import web_test_helpers :as h)
+(import studio_view :as view)
+
+;; ---- 1. studio_view answers ----
+
+;; Frame query over probe, decoded-frame, and other raw JSON members (later members win over the defaults).
+(def- frame-q ((probe str) (dec str) (rest str)) -> str
+  (cat "{\"probe\":{\"format\":4,\"width\":192,\"height\":128,\"channels\":3,\"bitDepth\":8,\"orientation\":6,"
+       "\"progressive\":false,\"interlaced\":false" probe "},\"dec\":{\"width\":128,\"height\":192,\"orientation\":6,"
+       "\"orientationApplied\":true" dec "},\"mode\":0,\"x\":0,\"y\":0,\"scale\":1,\"crop\":\"full\",\"decMs\":1.25,"
+       "\"gradeMs\":0,\"preset\":0,\"src\":1536,\"total\":0,\"exif\":0,\"icc\":0,\"xmp\":0" rest "}"))
+
+;; Plan query for a w x h probe with raw EXIF orientation ori.
+(def- plan-o ((w str) (h str) (ori str) (rest str)) -> str
+  (cat "{\"probe\":{\"width\":" w ",\"height\":" h ",\"orientation\":" ori "},\"scale\":1,\"autoOrient\":true,"
+       "\"crop\":\"full\"" rest "}"))
+
+;; Plan query for a w x h probe with EXIF orientation 6.
+(def- plan-q ((w str) (h str) (rest str)) -> str
+  (plan-o w h "6" rest))
+
+;; Half-size thumbnail plans of a 192x128 frame for orientations ori, ori+1, ...: auto-orienting gives the sizes ws, and
+;; not auto-orienting never swaps.
+(def- ori-plans ((ori i64) (ws (list str)) (acc (list (tuple str str str)))) -> (list (tuple str str str))
+  (if (null ws)
+    (reverse acc)
+    (ori-plans (fx+ ori 1) (cdr ws)
+      (cons (vec "plan" (plan-o "192" "128" (str ori) ",\"scale\":2,\"autoOrient\":false") "{\"mode\":1,\"a\":[96,64]}")
+            (cons (vec "plan" (plan-o "192" "128" (str ori) ",\"scale\":2") (cat "{\"mode\":1,\"a\":[" (car ws) "]}")) acc)))))
+
+;; Every exact case: the fixed tables plus one thumbnail plan per EXIF orientation 0..9.
+(def- exact-cases () -> (list (tuple str str str))
+  (append (text-cases) (plan-cases)
+          (ori-plans 0 (list "96,64" "96,64" "96,64" "96,64" "96,64" "64,96" "64,96" "64,96" "64,96" "96,64") nil)))
+
+;; Byte count, output format, and encode queries with their exact reply, as (kind query reply); a reply of "" means the
+;; query must be refused.
+(def- text-cases () -> (list (tuple str str str))
+  (list
+    (vec "bytes" "{\"n\":0}" "{\"s\":\"0 B\"}") (vec "bytes" "{\"n\":0.5}" "{\"s\":\"0.5 B\"}")
+    (vec "bytes" "{\"n\":1023.6}" "{\"s\":\"1023.6 B\"}") (vec "bytes" "{\"n\":1536}" "{\"s\":\"1.5 KiB\"}")
+    (vec "bytes" "{\"n\":1048576}" "{\"s\":\"1.00 MiB\"}") (vec "bytes" "{\"n\":2621440}" "{\"s\":\"2.50 MiB\"}")
+    (vec "bytes" "{\"n\":0.000001}" "{\"s\":\"0.000001 B\"}") (vec "bytes" "{\"n\":1e-7}" "{\"s\":\"1e-7 B\"}")
+    (vec "bytes" "{\"n\":-1e21}" "{\"s\":\"-1e+21 B\"}") (vec "bytes" "{\"n\":null}" "{\"s\":\"0 B\"}")
+    (vec "bytes" "{\"n\":-123456789012.5}" "{\"s\":\"-123456789012.5 B\"}")
+    (vec "bytes" "{\"n\":4611686018427388000}" "{\"s\":\"4398046511104.00 MiB\"}")
+    (vec "bytes" "{\"n\":512}" "{\"s\":\"512 B\"}") (vec "bytes" "{\"n\":1023}" "{\"s\":\"1023 B\"}")
+    (vec "bytes" "{\"n\":1024}" "{\"s\":\"1.0 KiB\"}") (vec "bytes" "{\"n\":1048575}" "{\"s\":\"1024.0 KiB\"}")
+    (vec "bytes" "{\"n\":1100800}" "{\"s\":\"1.05 MiB\"}") (vec "bytes" "{\"n\":-12.5}" "{\"s\":\"-12.5 B\"}")
+    (vec "bytes" "{\"n\":1153434}" "{\"s\":\"1.10 MiB\"}") (vec "bytes" "{\"n\":1.5}" "{\"s\":\"1.5 B\"}")
+    (vec "bytes" "{\"n\":-4503599627370497}" "{\"s\":\"-4503599627370497 B\"}")
+    (vec "bytes" "{\"n\":-1e20}" "{\"s\":\"-100000000000000000000 B\"}")
+    (vec "bytes" "{\"n\":-1.5e20}" "{\"s\":\"-150000000000000000000 B\"}")
+    (vec "bytes" "{\"n\":0.0000015}" "{\"s\":\"0.0000015 B\"}") (vec "bytes" "{\"n\":1.5e-7}" "{\"s\":\"1.5e-7 B\"}")
+    (vec "bytes" "{}" "{\"s\":\"0 B\"}") (vec "bytes" "{\"n\":\"5\"}" "{\"s\":\"0 B\"}")
+    (vec "bytes" "{\"n\":40000000000000000000}" "{\"s\":\"38146972656250.00 MiB\"}")
+    (vec "bytes" "{\"n\":50000000000000000000}" "") (vec "bytes" "{\"n\":1e30}" "") (vec "bytes" "[]" "")
+    (vec "format" "{\"fmt\":4}" "{\"name\":\"JPEG\",\"ext\":\"jpg\",\"mime\":\"image/jpeg\",\"lossy\":true}")
+    (vec "format" "{\"fmt\":3}" "{\"name\":\"WebP VP8\",\"ext\":\"webp\",\"mime\":\"image/webp\",\"lossy\":true}")
+    (vec "format" "{\"fmt\":2}" "{\"name\":\"WebP VP8L\",\"ext\":\"webp\",\"mime\":\"image/webp\",\"lossy\":false}")
+    (vec "format" "{\"fmt\":1}" "{\"name\":\"PNG\",\"ext\":\"png\",\"mime\":\"image/png\",\"lossy\":false}")
+    (vec "format" "{\"fmt\":0}" "null") (vec "format" "{\"fmt\":5}" "null") (vec "format" "{\"fmt\":-1}" "null")
+    (vec "format" "{\"fmt\":\"4\"}" "null") (vec "format" "{\"fmt\":4.5}" "null") (vec "format" "{}" "null")
+    (vec "encode" "{\"raw\":98304,\"enc\":2963,\"ms\":1.25}"
+         "{\"enc-bytes\":\"2.9 KiB\",\"enc-ratio\":\"33.2x smaller\",\"enc-time\":\"1.3 ms\"}")
+    (vec "encode" "{\"raw\":1156,\"enc\":1000,\"ms\":0.35}"
+         "{\"enc-bytes\":\"1000 B\",\"enc-ratio\":\"1.2x smaller\",\"enc-time\":\"0.3 ms\"}")
+    (vec "encode" "{\"raw\":10,\"enc\":1,\"ms\":1.152}"
+         "{\"enc-bytes\":\"1 B\",\"enc-ratio\":\"10.0x smaller\",\"enc-time\":\"1.2 ms\"}")
+    (vec "encode" "{\"raw\":10,\"enc\":0,\"ms\":0}"
+         "{\"enc-bytes\":\"0 B\",\"enc-ratio\":\"10.0x smaller\",\"enc-time\":\"0.0 ms\"}")
+    (vec "encode" "{\"raw\":1e300,\"enc\":1,\"ms\":1}" "") (vec "encode" "{\"raw\":1,\"enc\":1,\"ms\":1e30}" "")
+    (vec "encode" "{\"raw\":1,\"enc\":1,\"ms\":-1}" "") (vec "encode" "{\"raw\":1,\"enc\":null,\"ms\":1}" "")
+    (vec "encode" "{\"raw\":-1,\"enc\":1,\"ms\":1}" "") (vec "encode" "{\"raw\":1,\"enc\":-1,\"ms\":1}" "")
+    (vec "encode" "{\"raw\":1,\"enc\":1e30,\"ms\":1}" "") (vec "encode" "{\"raw\":\"1\",\"enc\":1,\"ms\":1}" "")
+    (vec "encode" "{\"raw\":1,\"enc\":1}" "") (vec "encode" "{}" "")))
+
+;; Decode plan queries with their exact reply ("" when refused).
+(def- plan-cases () -> (list (tuple str str str))
+  (list
+    (vec "plan" (plan-q "192" "128" "") "{\"mode\":0,\"a\":[]}")
+    (vec "plan" (plan-q "0" "0" "") "{\"mode\":0,\"a\":[]}")
+    (vec "plan" (plan-q "192" "128" ",\"scale\":4") "{\"mode\":1,\"a\":[32,48]}")
+    (vec "plan" (plan-q "192" "128" ",\"scale\":4,\"autoOrient\":false") "{\"mode\":1,\"a\":[48,32]}")
+    (vec "plan" (plan-q "192" "128" ",\"scale\":2,\"crop\":\"br50\"") "{\"mode\":1,\"a\":[64,96]}")
+    (vec "plan" (plan-q "3" "2" ",\"scale\":8") "{\"mode\":1,\"a\":[1,1]}")
+    (vec "plan" (plan-q "193" "3" ",\"crop\":\"center50\"") "{\"mode\":3,\"a\":[48,1,96,1]}")
+    (vec "plan" (plan-q "193" "128" ",\"crop\":\"tl50\"") "{\"mode\":3,\"a\":[0,0,96,64]}")
+    (vec "plan" (plan-q "193" "128" ",\"crop\":\"br50\"") "{\"mode\":3,\"a\":[97,64,96,64]}")
+    (vec "plan" (plan-q "192" "128" ",\"scale\":3") "") (vec "plan" (plan-q "192" "128" ",\"scale\":4294967298") "")
+    (vec "plan" (plan-q "192" "128" ",\"scale\":2.5") "") (vec "plan" (plan-q "192" "128" ",\"scale\":\"2\"") "")
+    (vec "plan" (plan-q "192" "128" ",\"crop\":\"unknown\"") "") (vec "plan" (plan-q "192" "128" ",\"crop\":null") "")
+    (vec "plan" (plan-q "192" "128" ",\"crop\":\"\"") "") (vec "plan" (plan-q "192" "128" ",\"autoOrient\":1") "")
+    (vec "plan" (plan-q "0" "128" ",\"scale\":2") "") (vec "plan" (plan-q "1000001" "128" ",\"crop\":\"tl50\"") "")
+    (vec "plan" "{\"scale\":2,\"autoOrient\":true,\"crop\":\"full\"}" "") (vec "plan" "{}" "")
+    (vec "plan" (plan-q "192" "128" ",\"scale\":-2147483648") "{\"mode\":0,\"a\":[]}")
+    (vec "plan" (plan-q "192" "128" ",\"scale\":0,\"crop\":\"tl50\"") "{\"mode\":3,\"a\":[0,0,96,64]}")
+    (vec "plan" (plan-q "192" "128" ",\"scale\":-2147483649") "") (vec "plan" (plan-q "192" "128" ",\"scale\":2147483648") "")
+    (vec "plan" (plan-q "192" "128" ",\"scale\":16") "") (vec "plan" (plan-q "192" "128" ",\"scale\":null") "")
+    (vec "plan" (plan-q "192" "128" ",\"scale\":8") "{\"mode\":1,\"a\":[16,24]}")
+    (vec "plan" (plan-q "192" "128" ",\"scale\":2,\"crop\":\"\"") "{\"mode\":1,\"a\":[64,96]}")
+    (vec "plan" (plan-q "192" "128" (cat ",\"scale\":2,\"crop\":\"" (s/repeat "x" 32) "\"")) "{\"mode\":1,\"a\":[64,96]}")
+    (vec "plan" (plan-q "192" "128" (cat ",\"scale\":2,\"crop\":\"" (s/repeat "x" 33) "\"")) "")
+    (vec "plan" (plan-q "192" "128" ",\"scale\":2,\"crop\":null") "") (vec "plan" (plan-q "192" "128" ",\"crop\":7") "")
+    (vec "plan" (plan-q "1" "1" ",\"crop\":\"center50\"") "{\"mode\":3,\"a\":[0,0,1,1]}")
+    (vec "plan" (plan-q "1" "2" ",\"crop\":\"br50\"") "{\"mode\":3,\"a\":[0,1,1,1]}")
+    (vec "plan" (plan-q "3" "5" ",\"crop\":\"br50\"") "{\"mode\":3,\"a\":[2,3,1,2]}")
+    (vec "plan" (plan-q "4" "4" ",\"crop\":\"center50\"") "{\"mode\":3,\"a\":[1,1,2,2]}")
+    (vec "plan" (plan-q "1000000" "1000000" ",\"crop\":\"br50\"") "{\"mode\":3,\"a\":[500000,500000,500000,500000]}")
+    (vec "plan" (plan-q "1000000" "1000000" ",\"scale\":2") "{\"mode\":1,\"a\":[500000,500000]}")
+    (vec "plan" (plan-q "0" "128" ",\"crop\":\"tl50\"") "") (vec "plan" (plan-q "128" "0" ",\"crop\":\"tl50\"") "")
+    (vec "plan" (plan-q "128" "0" ",\"scale\":2") "") (vec "plan" (plan-q "-1" "128" ",\"scale\":2") "")
+    (vec "plan" (plan-q "128" "1000001" ",\"scale\":2") "") (vec "plan" (plan-q "1.5" "128" ",\"scale\":2") "")
+    (vec "plan" (plan-q "128" "null" ",\"scale\":2") "") (vec "plan" (plan-q "128" "\"2\"" ",\"scale\":2") "")
+    (vec "plan" (plan-o "192" "128" "-1" ",\"scale\":2") "") (vec "plan" (plan-o "192" "128" "null" ",\"scale\":2") "")
+    (vec "plan" (plan-o "192" "128" "\"6\"" ",\"crop\":\"tl50\"") "")
+    (vec "plan" (plan-o "192" "128" "2147483648" ",\"crop\":\"tl50\"") "")
+    (vec "plan" (plan-o "192" "128" "2147483647" ",\"scale\":2") "{\"mode\":1,\"a\":[96,64]}")))
+
+;; Frame queries that must be refused: every field missing, mistyped, or out of range on its own, then a broken probe or
+;; decoded frame.
+(def- bad-frames () -> (list str)
+  (let ((ints (list "null" "\"1\"" "1.5" "true" "-1" "2147483648"))
+        (bools (list "null" "0" "\"true\""))
+        (ms (list "null" "\"1\"" "-0.5" "1e30" "460000000000000")))
+    (append
+      (bad-fields 0 (list "format" "width" "height" "channels" "orientation") ints nil)
+      (bad-fields 0 (list "progressive" "interlaced") bools nil)
+      (bad-fields 1 (list "width" "height" "orientation") ints nil) (bad-fields 1 (list "orientationApplied") bools nil)
+      (bad-fields 2 (list "mode" "x" "y" "preset" "src" "total" "exif" "icc" "xmp") ints nil)
+      (bad-fields 2 (list "decMs" "gradeMs") ms nil) (bad-fields 2 (list "mode") (list "5") nil)
+      (bad-fields 2 (list "scale") (list "null" "\"1\"" "1.5" "2147483648" "-2147483649") nil)
+      (bad-fields 2 (list "crop") (list "null" "7" (cat "\"" (s/repeat "x" 33) "\"")) nil)
+      (bad-fields 2 (list "preset") (list "6") nil) (bad-fields 2 (list "probe" "dec") (list "null" "[]" "{}") nil)
+      (missing-fields (list "format" "width" "height" "channels" "orientation" "progressive" "interlaced"
+                            "orientationApplied" "mode" "x" "y" "scale" "crop" "decMs" "gradeMs" "preset" "src" "total"
+                            "exif" "icc" "xmp" "probe" "dec") nil)
+      (list "{}"))))
+
+;; The default frame query with each field of ks set to each raw JSON value of vs, in the probe (at 0), the decoded frame
+;; (at 1), or the query itself (at 2).
+(def- bad-fields ((where i64) (ks (list str)) (vs (list str)) (acc (list str))) -> (list str)
+  (if (null ks)
+    acc
+    (bad-fields where (cdr ks) vs
+      (append (map-str (lambda ((v str)) -> str
+                         (let ((m (cat ",\"" (car ks) "\":" v)))
+                           (frame-q (if (fx= where 0) m "") (if (fx= where 1) m "") (if (fx= where 2) m "")))) vs nil)
+              acc))))
+
+;; The default frame query without each key of ks in turn.
+(def- missing-fields ((ks (list str)) (acc (list str))) -> (list str)
+  (map-str (lambda ((k str)) -> str (s/replace-all (frame-q "" "" "") (cat "\"" k "\":") (cat "\"no-" k "\":"))) ks acc))
+
+;; f of each string of xs, in front of acc.
+(def- map-str ((f (fn (str) str)) (xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) acc (map-str f (cdr xs) (cons (f (car xs)) acc))))
+
+;; Every frame case: the fixed table, then one per EXIF, format, channel, preset, scale, and crop label.
+(def- frame-cases () -> (list (pair str (list (pair str str))))
+  (append (mode-cases) (exif-cases 0 (exif-labels) nil)
+    (each-label 0 (list "Fmt 0" "PNG" "WebP (VP8L)" "WebP (VP8)" "JPEG" "GIF" "BMP" "WebP (Anim)" "Fmt 8")
+      (lambda ((i i64) (l str)) -> (pair str (list (pair str str)))
+        (let ((ch (if (or (fx= i 5) (fx= i 7)) "3ch Anim" "3ch")))
+          (cons (frame-q (cat ",\"format\":" (str i)) "" "")
+                (list (cons "meta-probe" (cat l " 192x128 (" ch ")"))
+                      (cons "probe-badge" (cat "Probe: " l " 192x128 " ch " EXIF-6")))))) nil)
+    (each-label 0 (list "0ch" "1ch" "2ch Alpha" "3ch" "4ch Alpha" "5ch")
+      (lambda ((i i64) (l str)) -> (pair str (list (pair str str)))
+        (cons (frame-q (cat ",\"channels\":" (str i)) "" "") (list (cons "meta-probe" (cat "JPEG 192x128 (" l ")"))))) nil)
+    (each-label 0 (list "Original" "Warm Film" "Crisp Mono" "Vivid" "Vignette" "3D LUT Cinema")
+      (lambda ((i i64) (l str)) -> (pair str (list (pair str str)))
+        (cons (frame-q "" "" (cat ",\"preset\":" (str i))) (list (cons "meta-grade" (cat l " (0.0 ms)"))))) nil)
+    (map-crops (list (cons "center50" "Center 50%") (cons "tl50" "Top-Left 50%") (cons "br50" "Bottom-Right 50%")
+                     (cons "full" "Full Frame") (cons "other" "other") (cons "a\\\"b\\\\c\\n" "a\"b\\c\n")) nil)))
+
+;; Labels of EXIF orientations 0..9 (0 and 9 are not defined by EXIF).
+(def- exif-labels () -> (list str)
+  (list "0" "1 (Normal)" "2 (Flip H)" "3 (Rotate 180)" "4 (Flip V)" "5 (Transpose)" "6 (Rotate 90 CW)"
+        "7 (Transverse)" "8 (Rotate 270 CW)" "9"))
+
+;; Frame cases of orientations ori, ori+1, ... labelled ls: decoded and applied, decoded raw, and stored in a crop of
+;; a frame that decodes as orientation 1.
+(def- exif-cases ((ori i64) (ls (list str)) (acc (list (pair str (list (pair str str))))))
+    -> (list (pair str (list (pair str str))))
+  (if (null ls)
+    acc
+    (let* ((l (car ls))
+           (f (cat ",\"orientation\":" (str ori)))
+           (raw ",\"orientationApplied\":false")
+           (texts (lambda ((lbl str) (tag str) (applied str)) -> (list (pair str str))
+                    (list (cons "meta-exif" (cat lbl tag))
+                          (cons "exif-detail" (cat "Detected orientation: " lbl " | Applied: " applied))))))
+      (exif-cases (fx+ ori 1) (cdr ls)
+        (append
+          (list (cons (frame-q "" f "") (texts l " [Applied]" "Yes")) (cons (frame-q "" (cat f raw) "") (texts l " [Raw]" "No"))
+                (cons (frame-q f (cat ",\"orientation\":1" raw) ",\"mode\":3,\"crop\":\"tl50\"")
+                      (if (fx> ori 1) (texts l " (Stored orientation)" "No (Stored orientation)")
+                          (texts "1 (Normal)" " [Raw]" "No"))))
+          acc)))))
+
+;; Frame cases f(i, label) for i, i+1, ... over labels ls.
+(def- each-label ((i i64) (ls (list str)) (f (fn (i64 str) (pair str (list (pair str str)))))
+                  (acc (list (pair str (list (pair str str)))))) -> (list (pair str (list (pair str str))))
+  (if (null ls) acc (each-label (fx+ i 1) (cdr ls) f (cons (f i (car ls)) acc))))
+
+;; Crop frame cases of (preset id as JSON string content . name) pairs ps.
+(def- map-crops ((ps (list (pair str str))) (acc (list (pair str (list (pair str str))))))
+    -> (list (pair str (list (pair str str))))
+  (if (null ps)
+    acc
+    (map-crops (cdr ps)
+      (cons (cons (frame-q "" "" (cat ",\"mode\":3,\"crop\":\"" (car (car ps)) "\""))
+                  (list (cons "meta-mode" (cat (cdr (car ps)) " (Stored orientation)")))) acc))))
+
+;; Frame queries of each decode mode with the texts they must contain, as (query texts).
+(def- mode-cases () -> (list (pair str (list (pair str str))))
+  (list
+    (cons (frame-q "" "" ",\"exif\":10,\"icc\":20,\"xmp\":3000,\"total\":3030")
+          (list (cons "meta-exif-bytes" "10 B") (cons "meta-icc-bytes" "20 B") (cons "meta-xmp-bytes" "2.9 KiB")
+                (cons "meta-summary-badge" "3.0 KiB")))
+    (cons (frame-q ",\"width\":0,\"height\":0,\"channels\":0,\"format\":0,\"orientation\":0"
+                   ",\"width\":0,\"height\":0,\"orientation\":0"
+                   ",\"src\":0,\"exif\":1,\"decMs\":0")
+          (list (cons "probe-badge" "Probe: Fmt 0 0x0 0ch EXIF-0") (cons "meta-dims" "0 x 0") (cons "meta-source" " (0 B)")
+                (cons "meta-exif" "0 [Applied]") (cons "meta-exif-bytes" "1 B")
+                (cons "latency-badge" "Decode: 0.0 ms | Grade: 0.0 ms")))
+    (cons (frame-q ",\"format\":2147483647,\"width\":2147483647,\"height\":0,\"channels\":2147483647,\"orientation\":2147483647"
+                   ",\"width\":2147483647,\"height\":2147483647,\"orientation\":2147483647"
+                   (cat ",\"scale\":-2147483648,\"x\":2147483647,\"y\":2147483647,\"crop\":\"\",\"src\":2147483647,"
+                        "\"total\":2147483647,\"decMs\":450000000000000"))
+          (list (cons "probe-badge" "Probe: Fmt 2147483647 2147483647x0 2147483647ch EXIF-2147483647")
+                (cons "meta-dims" "2147483647 x 2147483647") (cons "meta-source" " (2048.00 MiB)")
+                (cons "meta-exif" "2147483647 [Applied]") (cons "meta-summary-badge" "2048.00 MiB")
+                (cons "latency-badge" "Decode: 450000000000000.0 ms | Grade: 0.0 ms")))
+    (cons (frame-q ",\"progressive\":true,\"interlaced\":true,\"channels\":4,\"format\":5" "" ",\"mode\":1,\"scale\":4")
+          (list (cons "meta-probe" "GIF 192x128 (4ch Alpha/Anim/Prog/Interlaced)") (cons "meta-mode" "Thumb 1/4")
+                (cons "thumb-detail" "Scale 1/4: 128x192 in 1.3 ms")
+                (cons "latency-badge" "Thumb 1/4 (128x192): 1.3 ms | Grade: 0.0 ms")))
+    (cons (frame-q "" "" "")
+          (list (cons "probe-badge" "Probe: JPEG 192x128 3ch EXIF-6") (cons "meta-probe" "JPEG 192x128 (3ch)")
+                (cons "meta-exif" "6 (Rotate 90 CW) [Applied]") (cons "meta-mode" "Full")
+                (cons "exif-detail" "Detected orientation: 6 (Rotate 90 CW) | Applied: Yes")
+                (cons "thumb-detail" "Scale: Full (1:1 native decode)") (cons "crop-detail" "Crop: Full Frame")
+                (cons "latency-badge" "Decode: 1.3 ms | Grade: 0.0 ms") (cons "meta-source" " (1.5 KiB)")
+                (cons "meta-dims" "128 x 192") (cons "meta-grade" "Original (0.0 ms)")
+                (cons "meta-summary-badge" "None") (cons "meta-exif-bytes" "None") (cons "meta-icc-bytes" "None")
+                (cons "meta-xmp-bytes" "None")))
+    (cons (frame-q ",\"format\":1,\"channels\":4,\"interlaced\":true,\"orientation\":1"
+                   ",\"orientation\":1,\"orientationApplied\":false"
+                   ",\"mode\":1,\"scale\":8,\"preset\":5,\"gradeMs\":2.5,\"total\":2060,\"exif\":26,\"xmp\":2034")
+          (list (cons "probe-badge" "Probe: PNG 192x128 4ch Alpha/Interlaced EXIF-1")
+                (cons "meta-probe" "PNG 192x128 (4ch Alpha/Interlaced)") (cons "meta-exif" "1 (Normal) [Raw]")
+                (cons "exif-detail" "Detected orientation: 1 (Normal) | Applied: No") (cons "meta-mode" "Thumb 1/8")
+                (cons "thumb-detail" "Scale 1/8: 128x192 in 1.3 ms") (cons "crop-detail" "Crop: Full Frame")
+                (cons "latency-badge" "Thumb 1/8 (128x192): 1.3 ms | Grade: 2.5 ms")
+                (cons "meta-grade" "3D LUT Cinema (2.5 ms)") (cons "meta-summary-badge" "2.0 KiB")
+                (cons "meta-exif-bytes" "26 B") (cons "meta-xmp-bytes" "2.0 KiB")))
+    (cons (frame-q ",\"format\":7,\"channels\":2,\"progressive\":true" "" ",\"mode\":2,\"scale\":2,\"preset\":1")
+          (list (cons "probe-badge" "Probe: WebP (Anim) 192x128 2ch Alpha/Anim/Prog EXIF-6")
+                (cons "meta-mode" "Full (Thumb N/A)") (cons "meta-grade" "Warm Film (0.0 ms)")
+                (cons "thumb-detail" "Thumbnail decode unsupported for this format; showing full frame")
+                (cons "latency-badge" "Decode (Thumb N/A): 1.3 ms | Grade: 0.0 ms")))
+    (cons (frame-q "" ",\"orientation\":1,\"orientationApplied\":false"
+                   ",\"mode\":3,\"crop\":\"br50\",\"x\":96,\"y\":64,\"preset\":2")
+          (list (cons "meta-mode" "Bottom-Right 50% (Stored orientation)") (cons "meta-grade" "Crisp Mono (0.0 ms)")
+                (cons "crop-detail" "ROI (96, 64) 128x192 (Stored orientation) in 1.3 ms")
+                (cons "latency-badge" "Crop (96,64 128x192): 1.3 ms | Grade: 0.0 ms")
+                (cons "meta-exif" "6 (Rotate 90 CW) (Stored orientation)")
+                (cons "exif-detail"
+                      "Detected orientation: 6 (Rotate 90 CW) | Applied: No (Stored orientation)")))
+    (cons (frame-q ",\"format\":99,\"orientation\":1" ",\"orientation\":9" ",\"mode\":4,\"crop\":\"tl50\",\"preset\":4")
+          (list (cons "meta-probe" "Fmt 99 192x128 (3ch)") (cons "meta-mode" "Full (ROI N/A)")
+                (cons "crop-detail" "Region decode supports JPEG/PNG/WebP; showing full frame")
+                (cons "meta-exif" "9 [Applied]") (cons "meta-grade" "Vignette (0.0 ms)")
+                (cons "latency-badge" "Decode: 1.3 ms | Grade: 0.0 ms")))))
+
+;; Return the studio-json kind number of query name k.
+(def- kind-of ((k str)) -> i64
+  (cond ((equal k "bytes") 0) ((equal k "plan") 1) ((equal k "frame") 2) ((equal k "format") 3) (t 4)))
+
+;; Answer query q of kind k natively, or "" when it is refused.
+(def- native ((k str) (q str)) -> str
+  (let ((pr (json/parse q)))
+    (if (car pr) (view/studio-json (kind-of k) (cdr pr)) (error (cat "bad fixture " q)))))
+
+;; Raise naming the failed check unless ok.
+(def- chk ((ok bool) (name str)) -> bool
+  (if ok t (error (cat "[FAIL] studio_suite: " name))))
+
+;; Canonical text of JSON text x.
+(def- canon ((x str)) -> str
+  (let ((d (j/decode x))) (if (eq (car d) 'ok) (j/encode (cdr d)) (error (cat "bad JSON " x)))))
+
+;; Check every exact case natively.
+(def- check-exact ((cs (list (tuple str str str)))) -> bool
+  (if (null cs)
+    t
+    (let* ((c (car cs)) (got (native (at c 0) (at c 1))))
+      (chk (equal got (at c 2)) (cat (at c 0) " " (at c 1) ": got " got))
+      (check-exact (cdr cs)))))
+
+;; Check the wanted texts of one frame reply got.
+(def- check-texts ((got any) (wants (list (pair str str))) (name str)) -> bool
+  (if (null wants)
+    t
+    (let ((k (car (car wants))) (want (cdr (car wants))))
+      (chk (and (mapp got) (equal (j/jget-str got k "?") want)) (cat name " " k ": want " want ", got " (j/encode got)))
+      (check-texts got (cdr wants) name))))
+
+;; Check every frame case and refusal natively.
+(def- check-frames ((cs (list (pair str (list (pair str str))))) (bad (list str))) -> bool
+  (cond
+    ((not (null cs))
+     (check-texts (cdr (j/decode (native "frame" (car (car cs))))) (cdr (car cs)) "frame")
+     (check-frames (cdr cs) bad))
+    ((null bad) t)
+    (t (chk (equal (native "frame" (car bad)) "") (cat "frame must refuse " (car bad)))
+       (check-frames nil (cdr bad)))))
+
+;; ---- 2. Steps against the built module ----
+
+;; Call export f of studio.mjs over args, binding the result to as.
+(def- st ((as str) (f str) (args (list any))) -> any
+  (b/s-call as (list "st" f) args))
+
+;; Call codec method f over args, binding the result to as.
+(def- md ((as str) (f str) (args (list any))) -> any
+  (b/s-call as (list "media" f) args))
+
+;; Reference property path p.
+(def- ref ((p (list any))) -> any
+  (b/rp p))
+
+;; Reference field k of the shared record io of the current step program.
+(def- io ((k str)) -> any
+  (ref (list "io" k)))
+
+;; Reference property k of fake element id.
+(def- el ((id str) (k str)) -> any
+  (ref (list "els" id k)))
+
+;; Byte list xs as a Uint8Array expression.
+(def- bytes-x ((xs (list any))) -> any
+  (b/u8 (b/jlist xs)))
+
+;; Steps importing the bundle in dist: studio.mjs (st), the SDK (sdk), and both Wasm binaries.
+(def- load-steps ((dist str)) -> (list any)
+  (list (b/s-imp "st" (sh/path-join dist "studio.mjs")) (b/s-imp "sdk" (sh/path-join dist "index.mjs"))
+        (b/s-read "mw" (sh/path-join dist "alien_media_full.wasm") "bin")
+        (b/s-read "cw" (sh/path-join dist "studio_core.wasm") "bin")))
+
+;; Steps wrapping WebAssembly.Instance. Every studio_core instance gets its own record in io.insts: spans maps each live
+;; pointer to its size, late counts frees after the instance trapped, and bad counts frees that match no live span. io
+;; also exposes the raw exports of the newest instance (e) and injects one fault each: a trap in the next sc_json query
+;; of kind number trap or in alien_wasm_free (trapFree), a wrong pointer from alien_wasm_alloc (force), and a failed
+;; instantiation (noInst).
+(def- hook-steps () -> (list any)
+  (let ((call (lambda ((k str)) -> any (b/jinvoke (b/r "e") k (b/r "$args")))))
+    (list
+      (b/s-let "RI" (ref (list "WebAssembly" "Instance")))
+      (b/s-let "io" (b/jmap (list (cons "insts" (b/jvec)) (cons "trap" (b/jf)) (cons "trapFree" (b/jf)) (cons "force" (b/jn))
+                                  (cons "noInst" (b/jf)) (cons "e" (b/jn)))))
+      (b/s-set (list "WebAssembly") "Instance"
+        (b/jfn (list "m" "i")
+          (list (b/s-new "inst" "RI" (list (b/r "m") (b/r "i"))) (b/s-let "e" (ref (list "inst" "exports")))
+                (b/s-if (b/jin "sc_json" (b/r "e"))
+                  (list (fault "noInst" (b/s-throw "injected instantiation failure" "Error"))
+                        (b/s-let "rec" (b/jmap (list (cons "spans" (b/jmap nil)) (cons "late" 0) (cons "bad" 0)
+                                                     (cons "dead" (b/jf)))))
+                        (b/s-push (list "io" "insts") (b/r "rec")) (b/s-set (list "io") "e" (b/r "e"))
+                        (b/s-def-prop (list "inst") "exports"
+                          (b/jspread
+                            (list (b/r "e")
+                              (b/jmap
+                                (list (cons "alien_wasm_alloc" (alloc-hook (call "alien_wasm_alloc")))
+                                      (cons "alien_wasm_free" (free-hook (call "alien_wasm_free")))
+                                      (cons "sc_json" (b/jfn (list "p" "n" "kind")
+                                                        (list (b/s-if (b/jeq (b/r "kind") (io "trap"))
+                                                                (list (b/s-set (list "io") "trap" (b/jf))
+                                                                      (trap-step "injected trap"))))
+                                                        (call "sc_json")))))))))))
+          (b/r "inst"))))))
+
+;; Step: when io.k is set, clear it and run step st.
+(def- fault ((k str) (step any)) -> any
+  (b/s-if (ref (list "io" k)) (list (b/s-set (list "io") k (b/jf)) step)))
+
+;; Step: mark the hooked instance as trapped and throw a WebAssembly.RuntimeError.
+(def- trap-step ((msg str)) -> any
+  (b/s-sync (list (b/s-set (list "rec") "dead" (b/jt))
+                  (b/s-throw-val (b/jconstruct (ref (list "WebAssembly" "RuntimeError")) (b/jlist (list msg)))))))
+
+;; Hooked allocator over real call expression real: records the span, or returns io.force once without allocating.
+(def- alloc-hook ((real any)) -> any
+  (b/jfn (list "n")
+    (list (b/s-if2 (b/jisnull (io "force"))
+            (list (b/s-let "p" real) (b/s-set (list "rec" "spans") (b/r "p") (b/r "n")))
+            (list (b/s-let "p" (io "force")) (b/s-set (list "io") "force" (b/jn)))))
+    (b/r "p")))
+
+;; Hooked free over real call expression real: only a live span freed with its own size reaches the real allocator.
+(def- free-hook ((real any)) -> any
+  (b/jfn (list "p" "n")
+    (list (fault "trapFree" (trap-step "injected free trap"))
+          (b/s-if2 (ref (list "rec" "dead")) (list (b/s-ignore (b/jprop-inc (b/r "rec") "late" 1)))
+            (list (b/s-if2 (b/jeq (ref (list "rec" "spans" (b/r "p"))) (b/r "n"))
+                    (list (b/s-del (list "rec" "spans") (b/r "p")) (b/s-ignore real))
+                    (list (b/s-ignore (b/jprop-inc (b/r "rec") "bad" 1)))))))
+    0))
+
+;; Steps asking studio_core.wasm every query of qs ((kind . query) pairs), pushing [reply or null, RangeError] to qr.
+(def- query-steps ((qs (list (pair str str))) (acc (list any))) -> (list any)
+  (if (null qs)
+    (reverse acc)
+    (query-steps (cdr qs)
+      (cons (b/s-push "qr" (b/jlist (list (b/jcond (ref (list "q" "ok")) (ref (list "q" "v")) "refused") (range-p "q"))))
+            (cons (b/s-try "q" (list "st" "studioJson") (list (car (car qs)) (b/jparse (cdr (car qs))))) acc)))))
+
+;; Expression: true when s-try result v is a caught RangeError.
+(def- range-p ((v str)) -> any
+  (b/jinstof (b/ropt (list v "raw")) (b/r "RangeError")))
+
+;; Every query of the native tables as (kind . query).
+(def- all-queries () -> (list (pair str str))
+  (append (exact-queries (exact-cases) nil) (frame-queries (frame-cases) (bad-frames) nil)))
+
+;; Collect the (kind . query) pairs of exact cases.
+(def- exact-queries ((cs (list (tuple str str str))) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (null cs) (reverse acc) (exact-queries (cdr cs) (cons (cons (at (car cs) 0) (at (car cs) 1)) acc))))
+
+;; Collect the (kind . query) pairs of the frame cases, then of the refused frames.
+(def- frame-queries ((cs (list (pair str (list (pair str str))))) (bad (list str)) (acc (list (pair str str))))
+    -> (list (pair str str))
+  (cond
+    ((not (null cs)) (frame-queries (cdr cs) bad (cons (cons "frame" (car (car cs))) acc)))
+    ((not (null bad)) (frame-queries nil (cdr bad) (cons (cons "frame" (car bad)) acc)))
+    (t (reverse acc))))
+
+;; Check that each Wasm reply rs[i..] equals the native answer, and that native refusals surface as RangeErrors.
+(def- check-replies ((qs (list (pair str str))) (rs (vec any)) (i i64)) -> bool
+  (if (null qs)
+    (chk (fx= i (len rs)) "wasm query count")
+    (let* ((want (native (car (car qs)) (cdr (car qs)))) (r (at rs i)))
+      (chk (if (equal want "") (and (equal (at r 0) "refused") (j/json-true-p (at r 1)))
+               (equal (j/encode (at r 0)) (canon want)))
+           (cat "wasm " (car (car qs)) " " (cdr (car qs)) ": got " (j/encode r)))
+      (check-replies (cdr qs) rs (fx+ i 1)))))
+
+;; Arguments of core(f, bufs, ints, cap); cap 0 stands for an omitted cap (the export overwrites its first buffer).
+(def- core-args ((f str) (bufs (list any)) (ints (list any)) (cap i64)) -> (list any)
+  (append (list f (b/jlist bufs) (b/jlist ints)) (if (fx= cap 0) nil (list cap))))
+
+;; Step: put core(f, bufs, ints, cap) into output k.
+(def- gold ((k str) (f str) (bufs (list any)) (ints (list any)) (cap i64)) -> any
+  (b/s-sync (list (st "g" "core" (core-args f bufs ints cap)) (b/s-out k (b/r "g")))))
+
+;; Step pushing "range" to bad when core(f, bufs, ints, cap) is refused with a RangeError, else f.
+(def- refuse ((f str) (bufs (list any)) (ints (list any)) (cap i64)) -> any
+  (b/s-sync (list (b/s-try "z" (list "st" "core") (core-args f bufs ints cap))
+                  (b/s-push "bad" (b/jcond (range-p "z") "range" f)))))
+
+;; Step: call export f of studio.mjs with each argument list of argss and put the error names ("ok" for none) into k.
+(def- errs ((k str) (f str) (argss (list (list any)))) -> any
+  (b/s-sync (append (list (b/s-let "er" (b/jvec))) (err-steps f argss nil) (list (b/s-out k (b/r "er"))))))
+
+;; Steps of errs, one try and one push per argument list.
+(def- err-steps ((f str) (argss (list (list any))) (acc (list any))) -> (list any)
+  (if (null argss)
+    (reverse acc)
+    (err-steps f (cdr argss)
+      (cons (b/s-push "er" (b/jcond (ref (list "z" "ok")) "ok" (ref (list "z" "name"))))
+            (cons (b/s-try "z" (list "st" f) (car argss)) acc)))))
+
+;; Pixel frame object with raw fields.
+(def- frame-x ((px any) (w any) (h any) (pf any)) -> any
+  (b/jmap (list (cons "pixels" px) (cons "width" w) (cons "height" h) (cons "pixelFormat" pf))))
+
+;; Values that are not a positive i32, each of which every size argument must refuse.
+(def- bad-sizes () -> (list any)
+  (list 0 -1 1.5 2147483648 4294967298 (b/jnan) (b/jn) (b/jundef) "2" (b/jt)))
+
+;; The argument lists f(v) for each v of vs, in front of acc.
+(def- argss-of ((f (fn (any) (list any))) (vs (list any)) (acc (list (list any)))) -> (list (list any))
+  (if (null vs) acc (argss-of f (cdr vs) (cons (f (car vs)) acc))))
+
+;; Pixel, JPEG segment, and XMP goldens through studio_core.wasm.
+(def- golden-steps () -> (list any)
+  (let ((jpg (bytes-x (list 255 216 255 217)))
+        (san (lambda ((k str) (xs (list any)) (mx i64)) -> any (gold k "sc_sanitize_xmp" (list (bytes-x xs)) (list mx) 64))))
+    (list (gold "exif" "sc_inject_jpeg_exif" (list jpg) (list 6) 40)
+          (gold "xmp" "sc_inject_jpeg_xmp" (list jpg (b/utf8 "<x/>")) nil 41)
+          (gold "gray" "sc_to_rgba8" (list (bytes-x (list 10 20 30 40))) (list 2 2 1) 16)
+          (gold "rgb" "sc_to_rgba8" (list (bytes-x (list 255 0 0 0 255 0 0 0 255 128 64 32))) (list 2 2 2) 16)
+          (gold "rgba" "sc_to_rgba8" (list (bytes-x (list 1 2 3 4 5 6 7 8))) (list 1 2 3) 8)
+          (gold "strip" "sc_rgba_to_rgb8" (list (bytes-x (list 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16))) (list 2 2) 12)
+          (gold "nv21-mix" "sc_rgba_to_nv21" (list (bytes-x (append (list 255 255 255 255 0 0 0 255 0 0 255 255)
+                                                              (list 0 255 0 255 10 20 30 255 200 100 50 255)
+                                                              (list 90 0 160 0 255 255 0 0 1 2 3 0)))) (list 3 3) 17)
+          (gold "nv21" "sc_rgba_to_nv21" (list (bytes-x (repeat-px (list 255 0 0 200) 9 nil))) (list 3 3) 17)
+          (st "g2" "core" (list "sc_gen_sample_rgba" (b/jvec) (b/jlist (list 2)) 110592))
+          (st "n1" "core" (list "sc_rgba_to_nv21" (b/jlist (list (b/r "g2"))) (b/jlist (list 192 144)) 41472))
+          (st "n2" "core" (list "sc_rgba_to_nv21" (b/jlist (list (b/jslice (b/r "g2") 0 109252))) (b/jlist (list 191 143))
+                                41137))
+          (st "n3" "core" (list "sc_rgba_to_rgb8" (b/jlist (list (b/r "g2"))) (b/jlist (list 192 144)) 82944))
+          (b/s-out "convert-px" (b/jlist (list (b/sha256-of (b/r "n1")) (b/sha256-of (b/r "n2")) (b/sha256-of (b/r "n3")))))
+          (gold "exif-min" "sc_inject_jpeg_exif" (list (bytes-x (list 255 216))) (list 6) 38)
+          (gold "xmp-min" "sc_inject_jpeg_xmp" (list (bytes-x (list 255 216)) (b/u8 0)) nil 35)
+          (gold "alpha-none" "sc_preserve_alpha" (list (b/u8 0) (b/u8 0)) nil 0)
+          (st "wide" "core" (list "sc_to_rgba8" (b/jlist (list (b/u8 16384))) (b/jlist (list 16384 1 1)) 65536))
+          (st "tall" "core" (list "sc_to_rgba8" (b/jlist (list (b/u8 16384))) (b/jlist (list 1 16384 1)) 65536))
+          (b/s-out "max-side" (b/jlist (list (b/jlen (b/r "wide")) (b/jlen (b/r "tall")))))
+          (gold "alpha" "sc_preserve_alpha" (list (bytes-x (list 10 20 30 255 1 2 3 255))
+                                                  (bytes-x (list 99 88 77 42 0 0 0 7))) nil 0)
+          (san "san-ctrl" (list 0 32 60 120 47 62 7 32) 512) (san "san-cut" (list 97 98 99 100 101 102) 4)
+          (san "san-ws" (list 194 160 239 187 191 32 226 128 168) 512)
+          (san "san-emoji" (list 240 159 152 128 65 66) 2)
+          (san "san-fit" (list 97 98 99 100) 4) (san "san-utf8" (list 97 195 169 226 130 172 98 99) 3)
+          (gold "json-max" "sc_json" (list (b/utf8 (b/jcat (list "{\"n\":1}" (b/rep " " 65529))))) (list 0) 64)
+          (gold "exif-1" "sc_inject_jpeg_exif" (list jpg) (list 1) 40)
+          (gold "exif-8" "sc_inject_jpeg_exif" (list jpg) (list 8) 40)
+          (gold "xmp-max" "sc_inject_jpeg_xmp" (list jpg (b/u8 65504)) nil 65541)
+          (b/s-out "san-texts" (b/jmap-arr (b/jparse "[null,7,\"\",\"\\u0000  <x:xmpmeta/>\\u0007 \",\"\\u00a0\",\"\\t\\n\\r a \\r\\n\\t\"]") "x"
+                                 (b/jinvoke (b/r "st") "sanitizeXmpPreview" (b/jlist (list (b/r "x"))))))
+          (b/s-out "san-ws-each" (b/jmap-arr (b/jlist (trim-set)) "c" (sanitized-with "c" "a")))
+          (b/s-out "san-not-ws" (b/jmap-arr (b/jlist (trim-neighbors)) "c"
+                                   (b/jeq (sanitized-with "c" "a") (b/jcat (list (chr-of "c") "a" (chr-of "c"))))))
+          (b/s-out "san-cuts" (b/jlist (list (cut-at "\"\\ud83d\\ude00AB\"" 1) (cut-at "\"\\u0800bc\"" 1)
+                                             (cut-at "\"\\u00e9\\u20acx\"" 2)
+                                             (b/jlen (b/jinvoke (b/r "st") "sanitizeXmpPreview"
+                                                       (b/jlist (list (b/rep (b/jparse "\"\\ud83d\\ude00\"") 50) 40)))))))
+          (b/s-let "cc" (b/jvec))
+          (b/s-for "c" 0 128 (list (b/s-push "cc" (b/jlen (b/jinvoke (b/r "st") "sanitizeXmpPreview"
+                                                              (b/jlist (list (b/jcat (list "a" (chr-of "c") "b")))))))))
+          (b/s-out "san-ctl" (b/r "cc"))
+          (st "s1" "sanitizeXmpPreview" (list (b/rep "x" 1048576))) (b/s-out "san-1m" (b/jlen (b/r "s1")))
+          (st "s2" "sanitizeXmpPreview" (list "abc" 65536)) (b/s-out "san-wide" (b/r "s2"))
+          (st "sn" "sanitizeXmpPreview" (list (b/jn))) (b/s-out "san-null" (b/r "sn"))
+          (st "se" "sanitizeXmpPreview" (list (b/jparse "\"\\ud83d\\ude00AB\"") 2)) (b/s-out "san-js" (b/r "se"))
+          (st "sh" "safeXmpPreview" (list (b/jmap (list (cons "totalBytes" 1) (cons "xmpText" (b/rep "x" 1048577))))))
+          (b/s-out "san-huge" (b/r "sh")))))
+
+;; Every code point that String.prototype.trim removes, except the ASCII ones.
+(def- trim-set () -> (list any)
+  (list 160 5760 8192 8193 8194 8195 8196 8197 8198 8199 8200 8201 8202 8232 8233 8239 8287 12288 65279))
+
+;; Code points next to the trimmed ones, which stay.
+(def- trim-neighbors () -> (list any)
+  (list 159 161 224 4096 5759 5761 5776 6158 8191 8203 8223 8224 8231 8234 8238 8240 8286 8288 12287
+        12289 20223 57344 61695 65278 65280))
+
+;; Expression: sanitized preview of JSON string text x cut to mx characters.
+(def- cut-at ((x str) (mx i64)) -> any
+  (b/jinvoke (b/r "st") "sanitizeXmpPreview" (b/jlist (list (b/jparse x) mx))))
+
+;; Expression: one-character string of code point variable c.
+(def- chr-of ((c str)) -> any
+  (b/jinvoke (b/r "String") "fromCodePoint" (b/jlist (list (b/r c)))))
+
+;; Expression: sanitized preview of text x between two characters of code point variable c.
+(def- sanitized-with ((c str) (x str)) -> any
+  (b/jinvoke (b/r "st") "sanitizeXmpPreview" (b/jlist (list (b/jcat (list (chr-of c) x (chr-of c)))))))
+
+;; Repeat pixel px n times in front of acc.
+(def- repeat-px ((px (list any)) (n i64) (acc (list any))) -> (list any)
+  (if (fx<= n 0) acc (repeat-px px (fx- n 1) (append px acc))))
+
+;; Arguments and buffers studio_core.wasm or its bridge must refuse with a RangeError. An array hole is refused like any
+;; other bad element, and an element that changes after its first read reaches Wasm with the value that was checked.
+(def- refusal-steps () -> (list any)
+  (let ((jpg (bytes-x (list 255 216 255 217))) (px4 (bytes-x (list 1 2 3 4))) (px16 (b/u8 16)))
+    (list (b/s-let "bad" (b/jvec))
+          (refuse "sc_inject_jpeg_exif" (list (bytes-x (list 0 1))) (list 6) 38)
+          (refuse "sc_inject_jpeg_exif" (list jpg) (list 9) 40) (refuse "sc_inject_jpeg_exif" (list jpg) (list 0) 40)
+          (refuse "sc_inject_jpeg_exif" (list jpg) (list 4294967302) 40)
+          (refuse "sc_inject_jpeg_exif" (list jpg) (list 6.5) 40) (refuse "sc_inject_jpeg_exif" (list jpg) (list "6") 40)
+          (refuse "sc_inject_jpeg_exif" (list jpg) (list 6) 39)
+          (refuse "sc_inject_jpeg_xmp" (list (bytes-x (list 0 1)) px4) nil 64)
+          (refuse "sc_inject_jpeg_xmp" (list jpg (b/u8 65505)) nil 70000)
+          (refuse "sc_to_rgba8" (list px16) (list 2 2 99) 16) (refuse "sc_to_rgba8" (list px4) (list 2 2 3) 16)
+          (refuse "sc_rgba_to_rgb8" (list px4) (list 2 2) 12) (refuse "sc_rgba_to_nv21" (list px4) (list 2 2) 8)
+          (refuse "sc_rgba_to_nv21" (list px16) (list 0 2) 8) (refuse "sc_preserve_alpha" (list px16 px4) nil 0)
+          (refuse "sc_preserve_alpha" (list (b/u8 6) px16) nil 0) (refuse "sc_gen_sample_rgba" nil (list 3) 110592)
+          (refuse "sc_gen_sample_rgba" nil (list -1) 110592) (refuse "sc_gen_sample_rgba" nil (list 9) 110592)
+          (refuse "sc_gen_sample_rgba" nil (list 0) 98303) (refuse "sc_gen_sample_rgba" nil (list 1) 102399)
+          (refuse "sc_gen_sample_rgba" nil (list 2) 110591) (refuse "sc_sanitize_xmp" (list px4) (list 0) 64)
+          (refuse "sc_sanitize_xmp" (list px4) (list 65537) 64) (refuse "sc_sanitize_xmp" (list (b/utf8 "abcd")) (list 9) 3)
+          (refuse "sc_to_rgba8" (list px16) (list 2 2 3) 15) (refuse "sc_to_rgba8" (list px4) (list 2 2 2) 16)
+          (refuse "sc_to_rgba8" (list (b/u8 3)) (list 2 2 1) 16) (refuse "sc_to_rgba8" (list px16) (list 2 2 0) 16)
+          (refuse "sc_rgba_to_rgb8" (list px16) (list 2 2) 11) (refuse "sc_rgba_to_nv21" (list px16) (list 2 2) 5)
+          (refuse "sc_inject_jpeg_exif" (list (bytes-x (list 255 0))) (list 6) 38)
+          (refuse "sc_inject_jpeg_exif" (list (bytes-x (list 255))) (list 6) 37)
+          (refuse "sc_inject_jpeg_exif" (list (bytes-x (list 0 216))) (list 6) 38)
+          (refuse "sc_inject_jpeg_xmp" (list (bytes-x (list 0 216)) px4) nil 64)
+          (refuse "sc_to_rgba8" (list (b/u8 16385)) (list 16385 1 1) 65540)
+          (refuse "sc_to_rgba8" (list (b/u8 16385)) (list 1 16385 1) 65540)
+          (refuse "sc_inject_jpeg_xmp" (list (bytes-x (list 255 0)) px4) nil 64)
+          (refuse "sc_inject_jpeg_xmp" (list jpg px4) nil 40)
+          (refuse "sc_json" (list px16) (list 0) 4096) (refuse "sc_json" (list (b/utf8 "{}")) (list 5) 4096)
+          (refuse "sc_json" (list (b/utf8 "{}")) (list -1) 4096) (refuse "sc_json" (list (b/utf8 "{\"n\":1}")) (list 0) 8)
+          (refuse "sc_json" (list (b/utf8 (b/jcat (list "{\"n\":1}" (b/rep " " 65530))))) (list 0) 64)
+          (refuse "sc_gen_sample_rgba" nil (list 0) 0) (refuse "sc_abi_version" nil nil 0) (b/s-out "bad" (b/r "bad"))
+          (errs "bad-caps" "core"
+            (argss-of (lambda ((v any)) -> (list any) (list "sc_preserve_alpha" (b/jlist (list (b/u8 8) (b/u8 8))) (b/jvec) v))
+                      (list 0 -4 1.5 2147483648 (b/jnan) (b/jn) (b/jf) (b/jt) "" "8") nil))
+          (errs "bad-type" "core" (list (list "sc_json" (b/jlist (list "text")) (b/jlist (list 0)) 64)
+                                        (list "sc_json" (b/jlist (list (b/jn))) (b/jlist (list 0)) 64)))
+          (b/s-let "hole" (b/jconstruct (b/r "Array") (b/jlist (list 1))))
+          (errs "sparse" "core" (list (list "sc_gen_sample_rgba" (b/jvec) (b/r "hole") 98304)
+                                      (list "sc_json" (b/r "hole") (b/jlist (list 0)) 64)))
+          (b/s-let "reads" (b/jvec)) (b/s-let "live" (b/jlist (list 0)))
+          (b/s-ignore (b/jinvoke (b/r "Object") "defineProperty"
+                        (b/jlist (list (b/r "live") 0
+                                       (b/jmap (list (cons "get" (b/jfn nil (list (b/s-push "reads" 1))
+                                                                   (b/jcond (b/jeq (b/jlen (b/r "reads")) 1) 0 4294967297)))))))))
+          (st "sn" "core" (list "sc_gen_sample_rgba" (b/jvec) (b/r "live") 102400))
+          (b/s-out "snapshot" (b/jlist (list (b/jlen (b/r "sn")) (b/jlen (b/r "reads"))))))))
+
+;; Arguments the exported helpers must refuse before any fast path, by error name, and the ones they must accept.
+(def- argument-steps () -> (list any)
+  (let ((px (b/u8 16)) (r (b/r "rgba")))
+    (list (b/s-let "rgba" px)
+          (st "same" "toRgba8" (list (frame-x r 2 2 3))) (st "same2" "applyCameraPreset" (list (b/jn) r 2 2 0))
+          (st "g1" "toRgba8" (list (frame-x (bytes-x (list 9)) 1 1 1)))
+          (st "g4" "toRgba8" (list (frame-x (bytes-x (list 1 2 3 4)) 2 2 1)))
+          (st "g12" "toRgba8" (list (frame-x (bytes-x (list 1 2 3 4 5 6 7 8 9 10 11 12)) 2 2 2)))
+          (st "g1p" "applyCameraPreset" (list (b/jn) (bytes-x (list 1 2 3 4)) 1 1 0))
+          (b/s-out "widened" (b/jlist (list (b/r "g1") (b/r "g4") (b/r "g12") (b/r "g1p"))))
+          (b/s-out "same" (b/jlist (list (b/jeq (b/r "same") r) (b/jeq (b/r "same2") r))))
+          (errs "arg-frame" "toRgba8" (list (list (b/jn)) (list 5) (list (b/jundef)) (list (frame-x "0123456789abcdef" 2 2 3))
+                                            (list (frame-x (b/jmap (list (cons "byteLength" 16))) 2 2 3))
+                                            (list (frame-x (b/i16 (b/jlist (list 1 2 3 4 5 6 7 8))) 2 2 3))
+                                            (list (frame-x (b/jn) 2 2 1))))
+          (errs "arg-short" "toRgba8" (list (list (frame-x (b/u8 15) 2 2 3)) (list (frame-x (b/u8 11) 2 2 2))
+                                            (list (frame-x (b/u8 3) 2 2 1))
+                                            (list (frame-x px 2 2 0)) (list (frame-x px 2 2 4)) (list (frame-x px 2 2 99))
+                                            (list (frame-x px 2 2 "3"))
+                                            (list (frame-x px 2 2 (b/jundef))) (list (frame-x px -2 -2 3))))
+          (errs "arg-w" "toRgba8" (argss-of (lambda ((v any)) -> (list any) (list (frame-x px v 2 3))) (bad-sizes) nil))
+          (errs "arg-h" "toRgba8" (argss-of (lambda ((v any)) -> (list any) (list (frame-x px 2 v 3))) (bad-sizes) nil))
+          (errs "arg-w1" "toRgba8" (argss-of (lambda ((v any)) -> (list any) (list (frame-x px v 2 1))) (bad-sizes) nil))
+          (errs "pre-w" "applyCameraPreset" (argss-of (lambda ((v any)) -> (list any) (list (b/jn) r v 2 0)) (bad-sizes) nil))
+          (errs "pre-h" "applyCameraPreset" (argss-of (lambda ((v any)) -> (list any) (list (b/jn) r 2 v 0)) (bad-sizes) nil))
+          (errs "pre-short" "applyCameraPreset" (list (list (b/jn) (b/u8 15) 2 2 0) (list (b/jn) (b/u8 4) 2 2 1)))
+          (errs "pre-type" "applyCameraPreset" (list (list (b/jn) "0123456789abcdef" 2 2 0) (list (b/jn) (b/jn) 2 2 0)
+                                                     (list (b/jn) (b/jlist (list 1 2 3 4)) 1 1 1)))
+          (errs "pre-id" "applyCameraPreset"
+            (argss-of (lambda ((v any)) -> (list any) (list (b/jn) r 2 2 v))
+                      (list -1 6 1.5 4294967296 "1" "0" (b/jnan) (b/jn) (b/jundef) (b/jf) (b/jsym "bad")) nil))
+          (errs "enc-w" "encodeRgbaFrame" (argss-of (lambda ((v any)) -> (list any) (list (b/jn) r v 2 4 80)) (bad-sizes) nil))
+          (errs "enc-in" "encodeRgbaFrame" (list (list (b/jn) (b/u8 15) 2 2 3 80) (list (b/jn) "0123456789abcdef" 2 2 4 80)))
+          (errs "san-max" "sanitizeXmpPreview" (argss-of (lambda ((v any)) -> (list any) (list "abc" v))
+                                                 (list 0 -1 2.5 65537 4294967297 (b/jnan) (b/jn) "2" (b/bi 2)) nil))
+          (b/s-out "fmt-odd" (b/jmap-arr (b/jlist (list (b/jnan) (b/jinf 1) (b/jinf -1) (b/jundef) (b/jn) "5" (b/bi 5) (b/jt)
+                                                        (b/jlist (list 5)) (b/jconstruct (b/r "Number") (b/jlist (list 5)))))
+                                         "x"
+                               (b/jinvoke (b/r "st") "fmtBytes" (b/jlist (list (b/r "x")))))))))
+
+;; Raw exports with overlapping or null spans: each must return a negative code and leave memory (0, 1, 2, ... after the
+;; JPEG markers) untouched.
+(def- raw-steps () -> (list any)
+  (let ((raw (lambda ((f str) (args (list any))) -> any
+               (b/s-sync (list (b/s-call "rc" (list "e" f) args) (b/s-push "raw" (b/r "rc"))))))
+        (p (b/r "p")))
+    (list (b/s-let "e" (io "e")) (b/s-let "raw" (b/jvec)) (b/s-call "p" (list "e" "alien_wasm_alloc") (list 256))
+          (b/s-new "mem" "Uint8Array" (list (ref (list "e" "memory" "buffer")) p 256))
+          (b/s-for "i" 0 256 (list (b/s-set "mem" (b/r "i") (b/r "i"))))
+          (b/s-call0 (list "mem" "set") (list (b/jlist (list 255 216 255 217))))
+          (raw "sc_inject_jpeg_exif" (list p 4 6 p 64)) (raw "sc_inject_jpeg_xmp" (list p 4 (b/jadd p 8) 4 (b/jadd p 8) 64))
+          (raw "sc_to_rgba8" (list p 4 2 2 1 p 16)) (raw "sc_rgba_to_rgb8" (list p 16 2 2 p 12))
+          (raw "sc_rgba_to_nv21" (list p 16 2 2 p 8)) (raw "sc_preserve_alpha" (list (b/jadd p 4) 8 p 8))
+          (raw "sc_preserve_alpha" (list (b/jadd p 8) 8 p 16)) (raw "sc_inject_jpeg_exif" (list 0 4 6 p 64))
+          (raw "sc_to_rgba8" (list 0 4 2 2 1 p 16)) (raw "sc_rgba_to_rgb8" (list p 16 2 2 0 12))
+          (raw "sc_rgba_to_nv21" (list p 16 2 2 0 8)) (raw "sc_preserve_alpha" (list 0 4 p 4))
+          (raw "sc_gen_sample_rgba" (list 0 0 98304)) (raw "sc_sanitize_xmp" (list 0 4 8 p 64))
+          (raw "sc_json" (list 0 4 0 p 64)) (raw "sc_inject_jpeg_xmp" (list 0 4 p 4 p 64))
+          (raw "sc_inject_jpeg_xmp" (list p 4 0 4 p 64))
+          (raw "sc_inject_jpeg_exif" (list p 4 6 0 64)) (raw "sc_gen_sample_rgba" (list 9 p 256))
+          (raw "sc_rgba_to_nv21" (list (b/jadd p 8) 16 2 2 p 9)) (raw "sc_rgba_to_rgb8" (list p 16 2 2 (b/jadd p 15) 12))
+          (raw "sc_rgba_to_rgb8" (list p 15 2 2 (b/jadd p 16) 12)) (raw "sc_rgba_to_rgb8" (list p 16 2 2 (b/jadd p 16) 11))
+          (raw "sc_rgba_to_nv21" (list p 15 2 2 (b/jadd p 16) 6)) (raw "sc_rgba_to_nv21" (list p 16 2 2 (b/jadd p 16) 5))
+          (raw "sc_to_rgba8" (list p 15 2 2 3 (b/jadd p 16) 16)) (raw "sc_to_rgba8" (list p 16 2 2 3 (b/jadd p 16) 15))
+          (b/s-out "raw" (b/r "raw")) (b/s-out "raw-kept" (b/jslice (b/r "mem") 0 20))
+          (raw "sc_preserve_alpha" (list p 8 p 8)) (raw "sc_preserve_alpha" (list p 0 (b/jadd p 4) 0))
+          (raw "sc_preserve_alpha" (list p 8 (b/jadd p 8) 8)) (raw "sc_rgba_to_rgb8" (list p 16 2 2 (b/jadd p 16) 12))
+          (raw "sc_preserve_alpha" (list (b/jadd p 8) 8 p 8))
+          (raw "sc_rgba_to_nv21" (list p 16 2 2 (b/jadd p 16) 6)) (b/s-out "raw-ok" (b/jslice (b/r "raw") 27 33))
+          (b/s-call0 (list "e" "alien_wasm_free") (list p 256)))))
+
+;; Step: call fmtBytes(1536) with fault k set to v, then again, and push [first text or error, second text, instances made].
+(def- faulted ((k str) (v any)) -> any
+  (b/s-sync
+    (list (b/s-let "m0" (b/jlen (io "insts"))) (b/s-set (list "io") k v) (b/s-try "z" (list "st" "fmtBytes") (list 1536))
+          (st "zz" "fmtBytes" (list 1536))
+          (b/s-push "faults" (b/jlist (list (b/jcond (ref (list "z" "ok")) (ref (list "z" "v")) (ref (list "z" "err")))
+                                            (b/r "zz")
+                                            (b/jsub (b/jlen (io "insts")) (b/r "m0"))))))))
+
+;; Injected faults: a trap in the call or in a free replaces the instance, a bad pointer only fails the call, and a trap
+;; whose replacement cannot start leaves the core uninitialized until initStudioCore runs again.
+(def- fault-steps () -> (list any)
+  (list (b/s-let "faults" (b/jvec)) (faulted "trap" 0) (faulted "trapFree" (b/jt)) (faulted "force" 0)
+        (faulted "force" (b/jsub (ref (list "io" "e" "memory" "buffer" "byteLength")) 4))
+        (b/s-out "faults" (b/r "faults")) (b/s-set (list "io") "trapFree" (b/jt))
+        (errs "fault-refused" "core" (list (list "sc_json" (b/jlist (list (b/utf8 "[]"))) (b/jlist (list 0)) 64)))
+        (b/s-set (list "io") "trap" 0) (b/s-set (list "io") "noInst" (b/jt)) (b/s-try "t1" (list "st" "fmtBytes") (list 1))
+        (b/s-try "t2" (list "st" "fmtBytes") (list 1)) (st "t3" "initStudioCore" (list (b/r "cm")))
+        (st "t4" "fmtBytes" (list 1))
+        (b/s-out "fault-dead" (b/jlist (list (ref (list "t1" "err")) (ref (list "t2" "err")) (b/r "t3") (b/r "t4"))))))
+
+;; Expression: [live spans, frees after the trap, unmatched frees] of every studio_core instance made so far.
+(def- inst-report () -> any
+  (b/jmap-arr (io "insts") "x"
+    (b/jlist (list (b/jlen (b/jkeys (ref (list "x" "spans")))) (ref (list "x" "late")) (ref (list "x" "bad"))))))
+
+;; ---- 3. Codec end-to-end steps ----
+
+;; Boolean option object {k: v}.
+(def- opt1 ((k str) (v any)) -> any
+  (b/jmap (list (cons k v))))
+
+;; Size and orientation of decoded frame variable d as a JSON array.
+(def- dims-of ((d str)) -> any
+  (b/jlist (list (ref (list d "width")) (ref (list d "height")) (ref (list d "orientation"))
+                 (ref (list d "orientationApplied")))))
+
+;; Every metadata field but the raw bytes of extractMeta result m as a JSON array. The size excludes the EXIF bytes.
+(def- meta-of ((m str)) -> any
+  (b/jlist (list (ref (list m "hasExif")) (ref (list m "hasXmp")) (ref (list m "hasIcc"))
+                 (b/jsub (ref (list m "totalBytes")) (b/jlen (ref (list m "exif")))) (b/jlen (ref (list m "xmp")))
+                 (ref (list m "xmpText")))))
+
+;; Step: probe source expression src into output k as [format, width, height, channels, orientation].
+(def- probed ((k str) (src any)) -> any
+  (b/s-sync (list (md "pr" "probe" (list src))
+                  (b/s-out k (b/jlist (list (ref (list "pr" "format")) (ref (list "pr" "width")) (ref (list "pr" "height"))
+                                            (ref (list "pr" "channels")) (ref (list "pr" "orientation"))))))))
+
+;; Steps checking the import lists, the pixels of the three samples, and their probes, metadata, and decodes, raw and
+;; auto-oriented.
+(def- sample-steps () -> (list any)
+  (let ((ex (ref (list "sm" "exif6" "bytes"))) (pg (ref (list "sm" "sticker" "bytes"))) (wp (ref (list "sm" "webp" "bytes")))
+        (imports (lambda ((m any)) -> any
+                   (b/jlen (b/jinvoke (ref (list "WebAssembly" "Module")) "imports" (b/jlist (list m)))))))
+    (list (b/s-wasm-mod "mm" (b/r "mw")) (b/s-out "imports" (b/jlist (list (imports (b/r "mm")) (imports (b/r "cm")))))
+          (st "p0" "core" (list "sc_gen_sample_rgba" (b/jvec) (b/jlist (list 0)) 98304))
+          (st "p1" "core" (list "sc_gen_sample_rgba" (b/jvec) (b/jlist (list 1)) 102400))
+          (st "p2" "core" (list "sc_gen_sample_rgba" (b/jvec) (b/jlist (list 2)) 110592))
+          (b/s-out "sample-px" (b/jlist (list (b/sha256-of (b/r "p0")) (b/sha256-of (b/r "p1")) (b/sha256-of (b/r "p2")))))
+          (st "lim" "studioDecodeLimits" (list 1)) (b/s-out "limits" (b/jstr (b/r "lim")))
+          (b/s-new "media" (list "sdk" "AlienMediaWasm") (list (b/r "mw") (ref (list "st" "STUDIO_WASM_OPTS"))))
+          (st "sm" "generateBuiltinSamples" (list (b/r "media")))
+          (b/s-out "sdk-ids" (b/jmap-arr (b/jlist (list "FMT_PNG" "FMT_WEBP_LL" "FMT_WEBP_VP8" "FMT_JPEG" "PIX_GRAY8"
+                                                        "PIX_RGB8" "PIX_RGBA8"
+                                                        "ERR_UNSUPPORTED_FORMAT")) "x"
+                                         (ref (list "sdk" (b/jcat (list "AMM_" (b/r "x")))))))
+          (b/s-out "names" (b/jmap-arr (b/jentries (b/r "sm")) "kv" (ref (list "kv" 1 "name"))))
+          (b/s-out "sizes" (b/jmap-arr (b/jentries (b/r "sm")) "kv" (b/jgt (b/jlen (ref (list "kv" 1 "bytes"))) 200)))
+          (probed "pr-exif" ex) (probed "pr-png" pg) (probed "pr-webp" wp)
+          (md "raw" "decode" (list ex (opt1 "autoOrient" (b/jf)))) (b/s-out "exif-raw" (dims-of "raw"))
+          (md "ori" "decode" (list ex (opt1 "autoOrient" (b/jt)))) (b/s-out "exif-ori" (dims-of "ori"))
+          (md "stk" "decode" (list pg (opt1 "autoOrient" (b/jt)))) (st "sr" "toRgba8" (list (b/r "stk")))
+          (b/s-out "sticker" (b/jlist (list (dims-of "stk") (ref (list "sr" 3)) (ref (list "sr" 51523))
+                                            (b/jbufeq (b/r "sr") (b/r "p1")))))
+          (md "wb" "decode" (list wp (opt1 "autoOrient" (b/jt)))) (b/s-out "webp" (dims-of "wb"))
+          (md "eo" "exifOrientation" (list ex)) (b/s-out "exif-ori-tag" (b/r "eo"))
+          (md "mt" "extractMeta" (list ex)) (b/s-out "meta" (meta-of "mt"))
+          (md "ms" "extractMeta" (list pg)) (b/s-out "meta-none" (meta-of "ms"))
+          (b/s-out "meta-none-bytes" (b/jlist (list (ref (list "ms" "totalBytes")) (b/jlen (ref (list "ms" "exif")))))))))
+
+;; Step: decode source expression src with options opts through decodeStudioSource and emit under k [width, height,
+;; orientation, orientation applied, metadata refused, first three pixel bytes, wanted frame texts...].
+(def- source ((k str) (src any) (opts (list any)) (ids (list str))) -> any
+  (b/s-sync
+    (list (st "d" "decodeStudioSource" (list (b/r "media") src (b/jmap opts))) (b/s-let "dd" (ref (list "d" "decoded")))
+          (st "tx" "frameTexts" (list (b/r "d") (b/jmap (list (cons "name" "src") (cons "bytes" src))) 0 0))
+          (st "px" "toRgba8" (list (b/r "dd")))
+          (b/s-out k (b/jarray-cat (list (dims-of "dd") (b/jlist (list (b/jisnull (ref (list "d" "meta")))))
+                                         (b/jslice (b/r "px") 0 3)
+                                         (b/jlist (text-refs ids nil))))))))
+
+;; Step: crop decode source src with preset id crop, and emit under k whether the decode reports the plan's origin and
+;; size x y cw ch and equals that rectangle of the full RGBA8 frame, w pixels wide, in variable full, then its mode and
+;; EXIF texts.
+(def- cropped ((k str) (src any) (crop str) (full str) (w i64) (rect (tuple i64 i64 i64 i64))) -> any
+  (let* ((x (at rect 0)) (y (at rect 1)) (cw (at rect 2)) (ch (at rect 3))
+         (off (b/jadd (b/jmul (b/jadd y (b/r "row")) (fx* w 4)) (fx* x 4))))
+    (b/s-sync
+      (list (st "d" "decodeStudioSource" (list (b/r "media") src (b/jmap (list (cons "autoOrient" (b/jt)) (cons "crop" crop)))))
+            (st "px" "toRgba8" (list (ref (list "d" "decoded")))) (b/s-let "rows" (b/jvec))
+            (b/s-for "row" 0 ch (list (b/s-push "rows" (b/jslice (b/r full) off (b/jadd off (fx* cw 4))))))
+            (b/s-let "dd" (ref (list "d" "decoded")))
+            (st "tx" "frameTexts" (list (b/r "d") (b/jmap (list (cons "name" "src") (cons "bytes" src))) 0 0))
+            (b/s-out k (b/jarray-cat (list (b/jlist (list (ref (list "d" "q" "mode")) (ref (list "d" "q" "x"))
+                                                          (ref (list "d" "q" "y"))))
+                                           (dims-of "dd")
+                                           (b/jlist (list (b/jbufeq (b/jmap (list (cons "$arrayCat" (b/r "rows"))))
+                                                                    (b/r "px"))))
+                                           (b/jlist (text-refs (list "meta-mode" "meta-exif" "exif-detail") nil)))))))))
+
+;; Steps cropping source src (key prefix k, full RGBA8 frame full of w x h) with every preset, then decoding the region
+;; that covers the whole frame.
+(def- crop-steps ((k str) (src any) (full str) (w i64) (h i64)) -> (list any)
+  (let ((hw (fx/ w 2)) (hh (fx/ h 2)))
+    (list (cropped (cat k "center50") src "center50" full w (vec (fx/ w 4) (fx/ h 4) hw hh))
+          (cropped (cat k "tl50") src "tl50" full w (vec 0 0 hw hh))
+          (cropped (cat k "br50") src "br50" full w (vec hw hh hw hh))
+          (md "dd" "decodeRegion" (list src 0 0 w h)) (st "px" "toRgba8" (list (b/r "dd")))
+          (b/s-out (cat k "all") (b/jarray-cat (list (dims-of "dd") (b/jlist (list (b/jbufeq (b/r "px") (b/r full))))))))))
+
+;; References to the frame texts named in ids.
+(def- text-refs ((ids (list str)) (acc (list any))) -> (list any)
+  (if (null ids) (reverse acc) (text-refs (cdr ids) (cons (ref (list "tx" (car ids))) acc))))
+
+;; A 2x2 GIF89a (36 bytes).
+(def- gif-bytes () -> (list any)
+  (list 71 73 70 56 57 97 2 0 2 0 128 0 0 16 128 240 240 96 32 44 0 0 0 0 2 0 2 0 0 3 3 8 17 144 0 59))
+
+;; A 4x4 24-bit BMP (102 bytes) of BGR pixel (200, 120, 40).
+(def- bmp-bytes () -> (list any)
+  (append (list 66 77 102 0 0 0 0 0 0 0 54 0 0 0 40 0 0 0 4 0 0 0 4 0 0 0 1 0 24 0 0 0 0 0 48 0 0 0)
+          (repeat-px (list 0) 16 (repeat-px (list 200 120 40) 16 nil))))
+
+;; Steps calling decodeThumbnail without options, as the SDK allows: the sticker pg at every scale, then the EXIF-6 JPEG ex,
+;; which is auto-oriented by default.
+(def- thumb-steps ((pg any) (ex any)) -> (list any)
+  (list (b/s-let "th" (b/jvec))
+        (b/s-each "n" (b/jlist (list 80 40 20)) (list (md "t" "decodeThumbnail" (list pg (b/r "n") (b/r "n")))
+                                                      (b/s-push "th" (dims-of "t"))))
+        (md "t" "decodeThumbnail" (list ex 64 96)) (b/s-push "th" (dims-of "t")) (b/s-out "thumb-default" (b/r "th"))))
+
+;; Every decode path: crops and thumbnails of the EXIF-6 JPEG, the sticker PNG, and the WebP, and the GIF and BMP full
+;; decodes with their thumbnail and crop fallbacks.
+(def- path-steps () -> (list any)
+  (let ((ex (ref (list "sm" "exif6" "bytes"))) (pg (ref (list "sm" "sticker" "bytes")))
+        (gif (bytes-x (gif-bytes))) (bmp (bytes-x (bmp-bytes))) (ao (cons "autoOrient" (b/jt)))
+        (scale (lambda ((n i64)) -> any (cons "thumbScale" n))) (crop (lambda ((c str)) -> any (cons "crop" c))))
+    (append (thumb-steps pg ex) (crop-steps "crop-jpg-" ex "rawpx" 192 128) (crop-steps "crop-png-" pg "sr" 160 160)
+      (crop-steps "crop-webp-" (ref (list "sm" "webp" "bytes")) "wbpx" 192 144)
+      (list (source "th2" ex (list ao (scale 2)) (list "meta-mode" "meta-exif"))
+            (source "th4" ex (list ao (scale 4)) (list "meta-mode")) (source "th8" ex (list ao (scale 8)) (list "meta-mode"))
+            (source "raw-th2" ex (list (scale 2)) (list "meta-mode" "meta-exif"))
+            (source "raw-full" ex nil (list "meta-mode" "meta-exif"))
+            (source "pth2" pg (list ao (scale 2)) nil) (source "pth4" pg (list ao (scale 4)) nil)
+            (source "pth8" pg (list ao (scale 8)) nil)
+            (source "wth2" (ref (list "sm" "webp" "bytes")) (list ao (scale 2)) (list "meta-mode"))
+            (source "gif" gif (list ao) (list "meta-probe" "meta-summary-badge" "meta-source" "meta-exif-bytes" "meta-icc-bytes"
+                                               "meta-xmp-bytes"))
+            (source "gif-th" gif (list ao (scale 2)) (list "meta-mode" "thumb-detail"))
+            (source "gif-cr" gif (list ao (crop "center50")) (list "meta-mode" "crop-detail"))
+            (source "bmp" bmp (list ao) (list "meta-probe" "meta-summary-badge" "meta-source"))
+            (source "bmp-th" bmp (list ao (scale 2)) (list "meta-mode" "thumb-detail"))
+            (source "bmp-cr" bmp (list ao (crop "center50")) (list "meta-mode" "crop-detail"))))))
+
+;; Options that decodeStudioSource accepts for the EXIF-6 sample as [width, height, mode], then the ones it refuses by
+;; error name.
+(def- option-steps () -> (list any)
+  (let ((ex (ref (list "sm" "exif6" "bytes"))) (cid (lambda ((n i64)) -> any (cons "crop" (s/repeat "x" n))))
+        (lone (cons "crop" (b/jparse "\"\\ud800\""))))
+    (list (b/s-let "sizes" (b/jvec))
+          (b/s-each "o"
+            (b/jlist (list (b/jundef) (b/jmap nil) (opt1 "autoOrient" 1) (opt1 "autoOrient" "no") (opt1 "autoOrient" 0)
+                           (opt1 "autoOrient" (b/jn))
+                           (opt1 "crop" (b/jn)) (opt1 "crop" 7) (opt1 "crop" (b/jundef)) (opt1 "thumbScale" (b/jundef))
+                           (opt1 "thumbScale" 0) (opt1 "thumbScale" -2147483648)
+                           (b/jmap (list (cons "thumbScale" 2) (cons "crop" "")))
+                           (b/jmap (list (cons "thumbScale" 2) (cid 32)))
+                           (b/jmap (list (cons "thumbScale" 2) (cons "autoOrient" 1) (cons "crop" "tl50")))
+                           (b/jmap (list (cons "thumbScale" -8) (cons "autoOrient" 1) (cons "crop" "tl50")))
+                           (b/jmap (list (cons "thumbScale" 2) (cons "autoOrient" 1) lone))))
+            (list (st "d" "decodeStudioSource" (list (b/r "media") ex (b/r "o")))
+                  (b/s-push "sizes" (b/jlist (list (ref (list "d" "decoded" "width")) (ref (list "d" "decoded" "height"))
+                                                   (ref (list "d" "q" "mode")))))))
+          (b/s-out "opts" (b/r "sizes"))
+          (errs "opts-bad" "decodeStudioSource"
+            (argss-of (lambda ((o any)) -> (list any) (list (b/r "media") ex o))
+              (list (opt1 "thumbScale" 3) (opt1 "thumbScale" 2.5) (opt1 "thumbScale" "2") (opt1 "thumbScale" (b/jn))
+                    (opt1 "thumbScale" (b/jnan))
+                    (opt1 "thumbScale" 2147483648) (opt1 "thumbScale" 4294967298) (opt1 "thumbScale" -2147483649)
+                    (opt1 "thumbScale" (b/bi 2))
+                    (opt1 "crop" "unknown") (opt1 "crop" "") (opt1 "crop" "Full") (b/jmap (list lone))
+                    (b/jmap (list (cons "thumbScale" 2) (cid 33)))) nil))
+          (errs "opts-null" "decodeStudioSource" (list (list (b/r "media") ex (b/jn)))))))
+
+;; Step: decode with fake codec fm whose thumbnail and region paths take 100 ms and throw a value with code code, then
+;; put [mode, decode ms, codec calls] or the thrown code into k.
+(def- fallback ((k str) (code any) (opts (list any))) -> any
+  (b/s-sync
+    (list (b/s-set (list "clk") "code" code) (b/s-let "calls" (b/jvec))
+          (b/s-try "z" (list "st" "decodeStudioSource") (list (b/r "fm") (b/u8 4) (b/jmap opts)))
+          (b/s-out k (b/jcond (ref (list "z" "ok"))
+                       (b/jlist (list (b/ropt (list "z" "v" "q" "mode")) (b/ropt (list "z" "v" "q" "decMs")) (b/r "calls")))
+                       (b/jlist (list (b/ropt (list "z" "raw" "code")) (b/r "calls"))))))))
+
+;; decodeStudioSource against a fake codec with a clock that advances 1 ms per read: which call runs with which options,
+;; that only an unsupported format (code 2) falls back, and that the time of the failed attempt is not reported. Then the
+;; readout of metadata with an ICC profile, and the exact encoder and grade arguments of the samples and a preset.
+(def- fallback-steps () -> (list any)
+  (let ((slow (lambda ((nm str) (args any)) -> any
+                (b/jfn (list "b" "p" "q" "w" "h") (list (b/s-push "calls" (b/jarray-cat (list (b/jlist (list nm)) args)))
+                                                        (b/s-ignore (b/jprop-inc (b/r "clk") "t" 100))
+                                                        (b/s-throw-val (b/jmap (list (cons "code" (ref (list "clk" "code"))))))) 0)))
+        (ao (cons "autoOrient" (b/jt))) (th (cons "thumbScale" 2)) (cr (cons "crop" "br50")))
+    (list (b/s-let "clk" (b/jmap (list (cons "t" 0) (cons "code" 2)))) (b/s-let "calls" (b/jvec))
+          (b/s-def-prop (list "performance") "now" (b/jfn nil nil (b/jprop-inc (b/r "clk") "t" 1)))
+          (b/s-let "fm" (b/jmap (list
+            (cons "probe" (b/jfn nil nil (b/jparse (cat "{\"format\":5,\"width\":8,\"height\":4,\"channels\":4,\"orientation\":6,"
+                                                        "\"progressive\":false,\"interlaced\":false}"))))
+            (cons "extractMeta" (b/jthrow-fn "no metadata" "Error"))
+            (cons "decode" (b/jfn (list "b" "l") (list (b/s-push "calls" (b/jlist (list "full" (ref (list "l" "autoOrient"))))))
+                             (frame-x (b/u8 4) 1 1 3)))
+            (cons "decodeThumbnail" (slow "thumb" (b/jlist (list (b/r "p") (b/r "q") (ref (list "w" "autoOrient"))))))
+            (cons "decodeRegion" (slow "region" (b/jlist (list (b/r "p") (b/r "q") (b/r "w") (b/r "h"))))))))
+          (fallback "fb-thumb" 2 (list ao th)) (fallback "fb-thumb-raw" 2 (list th)) (fallback "fb-crop" 2 (list ao cr))
+          (fallback "fb-full" 2 nil) (fallback "fb-full-ao" 2 (list ao)) (fallback "fb-corrupt" 3 (list ao th))
+          (fallback "fb-corrupt-crop" 3 (list cr)) (fallback "fb-no-code" (b/jn) (list th))
+          (b/s-let "calls" (b/jvec))
+          (b/s-let "em" (b/jmap (list
+            (cons "encode" (b/jfn (list "p" "w" "h" "pf" "f" "q" "l")
+                             (list (b/s-push "calls" (b/jlist (list (b/jlen (b/r "p")) (b/r "w") (b/r "h") (b/r "pf") (b/r "f")
+                                                                    (b/r "q")
+                                                                    (ref (list "l" "autoOrient"))))))
+                             (bytes-x (list 255 216 255 217))))
+            (cons "cameraGrade" (b/jfn (list "p") (list (b/s-push "calls" (b/jslice (b/r "$args") 1 9))
+                                                        (b/s-push "calls" (b/jlen (b/r "p"))))
+                                  (b/u8 60))))))
+          (st "s0" "generateBuiltinSamples" (list (b/r "em"))) (st "s1" "applyCameraPreset" (list (b/r "em") (b/u8 60) 3 5 2))
+          (b/s-out "sdk-args" (b/r "calls"))
+          (st "d" "decodeStudioSource" (list (b/r "media") (ref (list "sm" "sticker" "bytes"))))
+          (b/s-set (list "d") "meta" (b/jmap (list (cons "totalBytes" 60) (cons "icc" (b/u8 10)) (cons "exif" (b/u8 20))
+                                                   (cons "xmp" (b/u8 30))
+                                                   (cons "xmpText" " hi "))))
+          (st "tx" "frameTexts" (list (b/r "d") (b/jmap (list (cons "name" "n") (cons "bytes" (b/u8 2048)))) 3 7.25))
+          (b/s-out "icc-texts" (b/jlist (text-refs (list "meta-icc-bytes" "meta-exif-bytes" "meta-xmp-bytes"
+                                                         "meta-summary-badge"
+                                                         "meta-xmp-preview" "meta-source" "meta-grade" "latency-badge")
+                                                   nil))))))
+
+;; All six camera presets and all four encoders over the oriented sample, then the refused preset id.
+(def- grade-steps () -> (list any)
+  (let ((w (ref (list "ori" "width"))) (h (ref (list "ori" "height"))))
+    (list (st "base" "toRgba8" (list (b/r "ori"))) (b/s-let "dg" (b/jvec)) (b/s-let "gl" (b/jvec)) (b/s-let "enc" (b/jvec))
+          (b/s-for "i" 0 6 (list (st "gr" "applyCameraPreset" (list (b/r "media") (b/r "base") w h (b/r "i")))
+                                 (b/s-push "dg" (b/sha256-of (b/r "gr"))) (b/s-push "gl" (b/jlen (b/r "gr")))))
+          (b/s-out "presets" (b/jlist (list (b/jlen (b/juniq (b/r "dg"))) (b/r "gl"))))
+          (st "gr" "applyCameraPreset" (list (b/r "media") (b/r "base") w h 5))
+          (b/s-each "f" (b/jlist (list 1 2 3 4))
+            (list (st "en" "encodeRgbaFrame" (list (b/r "media") (b/r "gr") w h (b/r "f") 80))
+                  (md "rt" "decode" (list (b/r "en") (opt1 "autoOrient" (b/jt))))
+                  (b/s-push "enc" (b/jlist (list (b/jslice (b/r "en") 0 12) (b/jlen (b/r "en")) (ref (list "rt" "width"))
+                                                 (ref (list "rt" "height")))))))
+          (b/s-out "enc" (b/r "enc"))
+          (st "ga" "applyCameraPreset" (list (b/r "media") (b/r "sr") 160 160 1))
+          (st "go" "applyCameraPreset" (list (b/r "media") (b/u8 60) 3 5 1))
+          (b/s-out "graded-alpha" (b/jlist (list (ref (list "ga" 3)) (ref (list "ga" 51523)) (b/jbufeq (b/r "ga") (b/r "sr"))
+                                                 (b/jlen (b/r "go")))))
+          (b/s-let "q" (b/jvec))
+          (b/s-each "f" (b/jlist (list 3 4))
+            (list (st "lo" "encodeRgbaFrame" (list (b/r "media") (b/r "base") w h (b/r "f") 10))
+                  (st "hi" "encodeRgbaFrame" (list (b/r "media") (b/r "base") w h (b/r "f") 95))
+                  (b/s-push "q" (b/jlt (b/jlen (b/r "lo")) (b/jlen (b/r "hi"))))))
+          (b/s-out "quality" (b/r "q")))))
+
+;; 5 MP JPEG, PNG, and grade round trips, then the PNG fixture at path xmp-png with over 300 KiB of XMP.
+(def- big-steps ((xmp-png str)) -> (list any)
+  (list (b/s-let "u32" (b/jconstruct (b/r "Uint32Array") (b/jlist (list 4915200))))
+        (b/s-call0 (list "u32" "fill") (list 4290805824)) (b/s-new "big" "Uint8Array" (list (ref (list "u32" "buffer"))))
+        (st "lim" "studioDecodeLimits" (list (b/jt)))
+        (st "bj" "encodeRgbaFrame" (list (b/r "media") (b/r "big") 2560 1920 4 75))
+        (md "bjd" "decode" (list (b/r "bj") (b/r "lim"))) (b/s-out "big-jpg" (dims-of "bjd"))
+        (st "bp" "encodeRgbaFrame" (list (b/r "media") (b/r "big") 2560 1920 1 80))
+        (md "bpd" "decode" (list (b/r "bp") (b/r "lim")))
+        (b/s-out "big-png" (b/jlist (list (dims-of "bpd") (b/jbufeq (ref (list "bpd" "pixels")) (b/r "big")))))
+        (st "bg" "applyCameraPreset" (list (b/r "media") (b/r "big") 2560 1920 1)) (b/s-out "big-grade" (b/jlen (b/r "bg")))
+        (b/s-read "xp" xmp-png "bin")
+        (source "big-xmp" (b/r "xp") nil (list "meta-xmp-preview" "meta-xmp-bytes" "meta-summary-badge"))
+        (b/s-out "big-xmp-meta" (b/jlist (list (ref (list "d" "meta" "hasXmp")) (b/jlen (ref (list "d" "meta" "xmp"))))))
+        (b/s-sync (fallback-steps)) (b/s-out "insts" (inst-report)) (b/s-call0 (list "media" "dispose") nil)))
+
+;; ---- 4. The page on a fake DOM ----
+
+;; Element ids that studio.mjs reads or writes.
+(def- page-ids () -> (list str)
+  (list "wasm-status" "probe-badge" "latency-badge" "file-input" "drop-zone" "preview-canvas" "meta-source" "meta-probe"
+        "meta-dims" "meta-exif" "meta-mode" "meta-grade" "thumb-detail" "crop-detail" "auto-orient-toggle" "exif-detail"
+        "meta-summary-badge" "meta-exif-bytes" "meta-icc-bytes" "meta-xmp-bytes" "meta-xmp-preview" "encode-format"
+        "quality-row" "quality-slider" "quality-value" "encode-btn" "download-btn" "enc-bytes" "enc-ratio" "enc-time"
+        "error-banner"))
+
+;; Element ids that the frame readout fills.
+(def- readout-ids () -> (list str)
+  (list "probe-badge" "latency-badge" "meta-source" "meta-probe" "meta-dims" "meta-exif" "meta-mode" "meta-grade"
+        "thumb-detail" "crop-detail" "exif-detail" "meta-summary-badge" "meta-exif-bytes" "meta-icc-bytes"
+        "meta-xmp-bytes" "meta-xmp-preview"))
+
+;; Steps of a trap in the frame readout: the sticker is drawn once and encoded, no text of the portrait before it stays, and
+;; the error outlives both the automatic and a later encode, until the next frame draws.
+(def- readout-steps () -> (list any)
+  (list (click "sampleexif6") (b/s-set (list "io") "trap" 2) (b/s-let "drawn" (io "puts"))
+        (click "samplesticker")
+        (texts-out "ui-readout" (cons "error-banner" (readout-ids)))
+        (fire (list "els" "encode-btn") "click" (b/jmap nil))
+        (b/s-out "ui-readout-page" (b/jlist (list (io "img") (el "error-banner" "textContent") (el "error-banner" "hidden")
+                                                  (el "download-btn" "disabled")
+                                                  (b/jne (el "enc-bytes" "textContent") "reset enc-bytes")
+                                                  (b/jsub (io "puts") (b/r "drawn")))))
+        (click "samplesticker") (texts-out "ui-readout-next" (list "meta-source" "probe-badge" "error-banner"))))
+
+;; Step creating fake element v whose classList records each class as a boolean property.
+(def- new-el ((v str)) -> any
+  (b/s-sync
+    (list (b/s-mk v "fake_el" (b/jmap nil))
+          (b/s-set (list v) "classList"
+            (b/jmap (list (cons "toggle" (b/jfn (list "c" "on") (list (b/s-set (list "$this") (b/r "c") (b/r "on"))) 0))
+                          (cons "remove" (b/jfn (list "c") (list (b/s-set (list "$this") (b/r "c") (b/jf))) 0))))))))
+
+;; Steps creating the elements ids in map els.
+(def- id-steps ((ids (list str)) (acc (list any))) -> (list any)
+  (if (null ids)
+    (reverse acc)
+    (id-steps (cdr ids) (cons (b/s-sync (list (new-el "n") (b/s-set (list "els") (car ids) (b/r "n")))) acc))))
+
+;; Step creating button group cls (selector ".<cls>-btn") with dataset key k over values vs, each also in map btn.
+(def- btn-group ((cls str) (k str) (vs (list any))) -> any
+  (b/s-sync
+    (list (b/s-let "g" (b/jvec))
+          (b/s-each "v" (b/jlist vs)
+            (list (new-el "n") (b/s-set (list "n" "dataset") k (b/r "v")) (b/s-push "g" (b/r "n"))
+                  (b/s-set (list "btn") (b/jcat (list k (b/r "v"))) (b/r "n"))))
+          (b/s-set (list "sels") (cat "." cls "-btn") (b/r "g")))))
+
+;; Steps installing the fake page, a clock that advances 1 ms per read, and a fetch that serves dist but fails for the
+;; path io.fail. io keeps the core faults of hook-steps, counts drawn frames (puts), records the last drawn image (img) and
+;; its hash (px), created blobs, clicked download links, revoked URLs, codec disposals, and the codec that probed last
+;; (media), and win holds the window listeners.
+(def- page-steps ((dist str)) -> (list any)
+  (append
+    (hook-steps)
+    (list (b/s-imp "sdk" (sh/path-join dist "index.mjs")) (b/s-let "els" (b/jmap nil)) (b/s-let "sels" (b/jmap nil))
+          (b/s-let "btn" (b/jmap nil))
+          (b/s-let "win" (b/jmap nil))
+          (b/s-let "io" (b/jmap (list (cons "insts" (b/jvec)) (cons "trap" (b/jf)) (cons "force" (b/jn))
+                                      (cons "t" 0) (cons "puts" 0) (cons "img" (b/jn)) (cons "fail" "./alien_media_full.wasm")
+                                      (cons "disposed" 0)
+                                      (cons "blobs" (b/jvec)) (cons "links" (b/jvec)) (cons "revoked" (b/jvec))))))
+    (id-steps (page-ids) nil)
+    (list (btn-group "sample" "sample" (list "exif6" "sticker" "webp"))
+          (btn-group "preset" "preset" (list "0" "1" "2" "3" "4" "5"))
+          (btn-group "thumb" "scale" (list "1" "2" "4" "8")) (btn-group "crop" "crop" (list "full" "center50" "tl50" "br50"))
+          (b/s-set (list "els" "encode-format") "value" "4") (b/s-set (list "els" "quality-slider") "value" "80")
+          (b/s-set (list "els" "auto-orient-toggle") "checked" (b/jt))
+          (b/s-each "k" (b/jlist (cons "enc-bytes" (readout-ids)))
+            (list (b/s-set (list "els" (b/r "k") "dataset") "reset" (b/jcat (list "reset " (b/r "k"))))))
+          (b/s-set (list "sels") "[data-reset]" (b/jmap-arr (b/jlist (cons "enc-bytes" (readout-ids))) "k"
+                                                            (ref (list "els" (b/r "k")))))
+          (b/s-set (list "els" "preview-canvas") "getContext"
+            (b/jfn nil nil (b/jmap (list (cons "clearRect" (b/jfn nil nil 0))
+                                         (cons "putImageData"
+                                               (b/jfn (list "d" "x" "y") (list (b/s-ignore (b/jprop-inc (b/r "io") "puts" 1))
+                                                                               (b/s-set (list "io") "at"
+                                                                                        (b/jlist (list (b/r "x") (b/r "y")))))
+                                                      0))))))
+          (b/s-set "global" "ImageData" (b/jfn (list "d" "w" "h")
+                                          (list (b/s-set (list "io") "img"
+                                                         (b/jlist (list (b/jlen (b/r "d")) (b/r "w") (b/r "h"))))
+                                                (b/s-set (list "io") "px" (b/sha256-of (b/r "d")))) (b/jundef)))
+          (b/s-set "global" "window"
+            (b/jmap (list (cons "addEventListener" (b/jfn (list "ty" "fn") (list (b/s-set "win" (b/r "ty") (b/r "fn"))) 0)))))
+          (b/s-set (list "URL") "createObjectURL" (b/jfn (list "x") (list (b/s-push (list "io" "blobs") (b/r "x")))
+                                                         (b/jcat (list "blob:" (b/jlen (io "blobs"))))))
+          (b/s-set (list "URL") "revokeObjectURL" (b/jfn (list "x") (list (b/s-push (list "io" "revoked") (b/r "x"))) 0))
+          (b/s-let "proto" (ref (list "sdk" "AlienMediaWasm" "prototype"))) (b/s-let "dispose" (ref (list "proto" "dispose")))
+          (b/s-let "probe" (ref (list "proto" "probe")))
+          (b/s-set "proto" "probe" (b/jfn (list "x") (list (b/s-set (list "io") "media" (b/r "$this")))
+                                          (b/jinvoke (b/r "probe") "call" (b/jlist (list (b/r "$this") (b/r "x"))))))
+          (b/s-set "proto" "dispose" (b/jfn nil (list (b/s-ignore (b/jprop-inc (b/r "io") "disposed" 1)))
+                                            (b/jinvoke (b/r "dispose") "call" (b/jlist (list (b/r "$this"))))))
+          (new-el "body")
+          (b/s-set "global" "document"
+            (b/jmap (list (cons "getElementById" (b/jfn (list "id") nil (ref (list "els" (b/r "id")))))
+                          (cons "body" (b/r "body"))
+                          (cons "createElement" (b/jfn (list "tag")
+                                                       (list (b/s-mk "a" "fake_el" (b/jmap (list (cons "tag" (b/r "tag")))))
+                                                                          (b/s-push (list "io" "links") (b/r "a"))) (b/r "a")))
+                          (cons "querySelectorAll" (b/jfn (list "q") nil
+                                                          (b/jnullish (b/ropt (list "sels" (b/r "q"))) (b/jvec)))))))
+          (b/s-def-prop (list "performance") "now" (b/jfn nil nil (b/jprop-inc (b/r "io") "t" 1)))
+          (b/s-set "global" "fetch"
+            (b/jafn (list "u") (list (b/s-read "raw" (b/jcat (list dist "/" (b/r "u"))) "bin"))
+              (b/jmap (list (cons "ok" (b/jne (b/r "u") (io "fail"))) (cons "status" 503)
+                            (cons "arrayBuffer" (b/jafn nil nil (ref (list "raw" "buffer")))))))))))
+
+;; Step awaiting event type on fake element path p with extra event fields.
+(def- fire ((p (list any)) (type str) (ev any)) -> any
+  (b/s-call0 (append p (list "dispatchAsync")) (list type ev)))
+
+;; Step: click button key k.
+(def- click ((k str)) -> any
+  (fire (list "btn" k) "click" (b/jmap nil)))
+
+;; Step emitting under k the texts of elements ids.
+(def- texts-out ((k str) (ids (list str))) -> any
+  (b/s-out k (b/jmap-arr (b/jlist ids) "x" (ref (list "els" (b/r "x") "textContent")))))
+
+;; Step: wait up to 20 s until the error banner no longer holds the text "pending" that pend put there. The page writes
+;; it last or draws the whole frame in the same turn, so nothing of the load is left to do.
+(def- settle () -> any
+  (b/s-for "i" 0 4000
+    (list (b/s-if (b/jeq (el "error-banner" "textContent") "pending") (list (b/s-sleep 5))))))
+
+;; Step: mark the error banner as pending.
+(def- pend () -> any
+  (b/s-set (list "els" "error-banner") "textContent" "pending"))
+
+;; File object named name that claims size bytes and reads as expression data.
+(def- file-x ((name any) (size i64) (data any)) -> any
+  (b/jmap (list (cons "name" name) (cons "size" size) (cons "arrayBuffer" (b/jafn nil nil data)))))
+
+;; Step: choose file expression f in the file input.
+(def- choose ((f any)) -> any
+  (fire (list "els" "file-input") "change"
+    (b/jmap (list (cons "target" (b/jmap (list (cons "value" "x") (cons "files" (b/jlist (list f))))))))))
+
+;; Steps uploading a file of raw byte list xs (named name, claiming size bytes) and waiting until the page handled it.
+(def- upload ((name any) (xs (list any)) (size i64)) -> any
+  (b/s-if (b/jt) (list (pend) (choose (file-x name size (b/ab (bytes-x xs)))) (settle))))
+
+;; Async function that throws value v.
+(def- rejects ((v any)) -> any
+  (b/jafn nil (list (b/s-throw-val v)) 0))
+
+;; Step: select output format value v.
+(def- pick-format ((v str)) -> any
+  (b/s-if (b/jt) (list (b/s-set (list "els" "encode-format") "value" v)
+                       (fire (list "els" "encode-format") "change" (b/jmap nil)))))
+
+;; Step emitting under k whether each button of ks is active.
+(def- on-out ((k str) (ks (list any))) -> any
+  (b/s-out k (b/jmap-arr (b/jlist ks) "x" (b/sbool (b/ropt (list "btn" (b/r "x") "classList" "active"))))))
+
+;; Boot steps: each failed Wasm download shows its error, and the next click boots from scratch and draws the portrait.
+(def- boot-steps ((dist str)) -> (list any)
+  (let ((failed (lambda ((k str)) -> any
+                  (b/s-out k (b/jlist (list (el "wasm-status" "textContent") (el "wasm-status" "className")
+                                            (el "error-banner" "textContent") (el "error-banner" "hidden")
+                                            (io "puts")))))))
+    (append (page-steps dist)
+      (list (pend) (b/s-impq "st" (sh/path-join dist "studio.mjs") "?page=1") (settle) (failed "ui-fail-media")
+            (b/s-set (list "io") "fail" "./studio_core.wasm") (click "samplewebp") (failed "ui-fail-core")
+            (b/s-set (list "io") "fail" (b/jn)) (click "sampleexif6")
+            (texts-out "ui-boot" (append (page-ids) nil)) (b/s-out "ui-boot-dl" (el "download-btn" "disabled"))
+            (b/s-out "ui-boot-pill" (b/jlist (list (el "wasm-status" "className") (el "error-banner" "hidden"))))
+            (b/s-out "ui-size" (b/jlist (list (el "preview-canvas" "width") (el "preview-canvas" "height")
+                                              (io "img") (io "at"))))))))
+
+;; Steps for the view controls: thumbnail, crop, preset (each must draw another picture, and the last one must also change
+;; the encoded size), and auto-orient.
+(def- view-steps ((view-ids (list str))) -> (list any)
+  (list (click "scale2") (texts-out "ui-thumb" view-ids)
+        (on-out "ui-thumb-on" (list "scale1" "scale2" "cropfull" "sampleexif6"))
+        (click "croptl50") (texts-out "ui-crop" view-ids) (on-out "ui-crop-on" (list "scale1" "scale2" "cropfull" "croptl50"))
+        (click "scale2") (texts-out "ui-crop-off" (list "meta-mode" "crop-detail"))
+        (on-out "ui-crop-off-on" (list "scale2" "cropfull" "croptl50"))
+        (click "cropbr50") (click "scale1") (texts-out "ui-crop-br" (list "crop-detail"))
+        (b/s-let "px" (b/jvec)) (b/s-let "sz" (b/jvec))
+        (b/s-each "p" (b/jlist (list "0" "1" "2" "3" "4" "5"))
+          (list (fire (list "btn" (b/jcat (list "preset" (b/r "p")))) "click" (b/jmap nil)) (b/s-push "px" (io "px"))
+                (b/s-push "sz" (el "enc-bytes" "textContent"))))
+        (b/s-out "ui-preset-px" (b/jlist (list (b/jlen (b/juniq (b/r "px"))) (b/jne (ref (list "sz" 0)) (ref (list "sz" 5))))))
+        (texts-out "ui-preset" (list "meta-grade" "latency-badge"))
+        (on-out "ui-preset-on" (list "preset0" "preset1" "preset2" "preset3" "preset4" "preset5"))
+        (click "cropfull") (b/s-set (list "els" "auto-orient-toggle") "checked" (b/jf))
+        (fire (list "els" "auto-orient-toggle") "change" (b/jmap nil))
+        (texts-out "ui-raw" (list "meta-exif" "meta-dims" "meta-mode"))
+        (b/s-set (list "els" "auto-orient-toggle") "checked" (b/jt))
+        (fire (list "els" "auto-orient-toggle") "change" (b/jmap nil))
+        (texts-out "ui-oriented" (list "meta-exif" "meta-dims")) (click "preset0")))
+
+;; Steps for the encoder: every output format with its download, the quality slider, the encode button, and an unknown
+;; format.
+(def- encode-steps () -> (list any)
+  (list (b/s-let "dl" (b/jvec))
+        (b/s-each "f" (b/jlist (list "1" "2" "3" "4"))
+          (list (b/s-set (list "els" "encode-format") "value" (b/r "f"))
+                (fire (list "els" "encode-format") "change" (b/jmap nil))
+                (b/s-call0 (list "els" "download-btn" "click") nil)
+                (b/s-let "bl" (ref (list "io" "blobs" (b/jsub (b/r "f") 1))))
+                (b/s-let "a" (ref (list "io" "links" (b/jsub (b/r "f") 1))))
+                (b/s-push "dl" (b/jlist (list (ref (list "bl" "size")) (el "enc-bytes" "textContent")
+                                              (el "enc-ratio" "textContent")
+                                              (el "enc-time" "textContent") (el "download-btn" "disabled")
+                                              (el "quality-slider" "disabled")
+                                              (ref (list "els" "quality-row" "style" "opacity"))
+                                              (ref (list "bl" "type")) (ref (list "a" "download")) (ref (list "a" "tagName"))
+                                              (ref (list "a" "href"))
+                                              (ref (list "a" "clicked")) (b/jisnull (ref (list "a" "parentNode"))))))))
+        (b/s-out "ui-dl" (b/r "dl")) (b/s-out "ui-revoked" (io "revoked"))
+        (b/s-set (list "els" "quality-slider") "value" "10") (fire (list "els" "quality-slider") "input" (b/jmap nil))
+        (texts-out "ui-quality" (list "quality-value" "enc-bytes")) (fire (list "els" "quality-slider") "change" (b/jmap nil))
+        (b/s-call0 (list "els" "download-btn" "click") nil)
+        (b/s-out "ui-low" (b/jlist (list (ref (list "io" "blobs" 4 "size")) (el "enc-bytes" "textContent"))))
+        (b/s-set (list "els" "quality-slider") "value" "80") (b/s-set (list "els" "enc-time") "textContent" "stale")
+        (fire (list "els" "encode-btn") "click" (b/jmap nil)) (texts-out "ui-encode" (list "enc-time"))
+        (pick-format "9") (texts-out "ui-badfmt" (list "error-banner" "enc-bytes" "enc-ratio" "enc-time"))
+        (b/s-out "ui-badfmt-dl" (el "download-btn" "disabled")) (b/s-call0 (list "els" "download-btn" "click") nil)
+        (b/s-out "ui-badfmt-links" (b/jlen (io "links"))) (pick-format "4")))
+
+;; Steps for uploads: a GIF, its fallbacks, bad, empty, oversized, unreadable, dropped, and unnamed files, and a slow
+;; upload that a later click overtakes.
+(def- upload-steps ((view-ids (list str))) -> (list any)
+  (let ((err-ids (list "error-banner" "probe-badge" "enc-bytes" "meta-mode")) (dz (list "els" "drop-zone"))
+        (drag (list "els" "drop-zone" "classList" "drag-active")))
+    (list
+      (click "cropbr50") (upload "a \"b\".gif" (gif-bytes) 36) (texts-out "ui-gif" (cons "meta-source" view-ids))
+      (on-out "ui-gif-on" (list "sampleexif6"))
+      (click "scale4") (texts-out "ui-gif-th" view-ids) (click "scale1") (texts-out "ui-gif-full" view-ids)
+      (upload "bad" (list 1 2 3 4) 4) (texts-out "ui-bad" err-ids)
+      (b/s-out "ui-bad-dl" (b/jlist (list (el "download-btn" "disabled") (el "error-banner" "hidden")
+                                          (el "preview-canvas" "width") (el "preview-canvas" "height"))))
+      (upload "ok" (gif-bytes) 36) (upload "none" nil 0) (texts-out "ui-empty" err-ids)
+      (upload "limit" (gif-bytes) 16777216) (texts-out "ui-limit" (list "error-banner" "meta-source"))
+      (upload "big" (gif-bytes) 16777217) (texts-out "ui-large" err-ids)
+      (upload "" (bmp-bytes) 102) (texts-out "ui-unnamed" (list "meta-source" "probe-badge"))
+      (pend) (choose (b/jmap (list (cons "name" "x") (cons "size" 9) (cons "arrayBuffer" (b/jthrow-fn "disk gone" "Error")))))
+      (settle)
+      (texts-out "ui-unreadable" err-ids)
+      (fire dz "dragenter" (b/jmap nil)) (b/s-let "drag" (b/jlist (list (ref drag)))) (fire dz "dragleave" (b/jmap nil))
+      (b/s-push "drag" (ref drag)) (fire dz "dragover" (b/jmap nil)) (b/s-push "drag" (ref drag)) (pend)
+      (fire dz "drop" (b/jmap (list (cons "dataTransfer"
+                                          (opt1 "files" (b/jlist (list (file-x "drop.gif" 36
+                                                                               (b/ab (bytes-x (gif-bytes)))))))))))
+      (settle) (b/s-push "drag" (ref drag)) (b/s-push "drag" (el "meta-source" "textContent")) (b/s-out "ui-drop" (b/r "drag"))
+      (fire dz "drop" (b/jmap nil))
+      (pend) (choose (b/jmap (list (cons "name" "x") (cons "size" 9) (cons "arrayBuffer" (rejects (opt1 "code" 7)))))) (settle)
+      (texts-out "ui-code" (list "error-banner"))
+      (pend) (choose (b/jmap (list (cons "name" "x") (cons "size" 9) (cons "arrayBuffer" (rejects (b/jn)))))) (settle)
+      (texts-out "ui-no-reason" (list "error-banner"))
+      (b/s-defer "slow") (b/s-defer "slow2") (choose (file-x "slow.gif" 36 (ref (list "slow" "promise"))))
+      (choose (file-x "slow2.gif" 36 (ref (list "slow2" "promise"))))
+      (click "samplewebp") (b/s-resolve (list "slow") (b/ab (bytes-x (gif-bytes)))) (b/s-reject (list "slow2") "late")
+      (b/s-sleep 20)
+      (texts-out "ui-webp" (list "meta-source" "probe-badge" "error-banner"))
+      (on-out "ui-webp-on" (list "sampleexif6" "samplesticker" "samplewebp")))))
+
+;; Drive the page: failed and good boots, view controls, the encoder, uploads, leaving and re-entering the page, and a
+;; codec that trapped or was disposed, which the next click replaces, then a trap in the frame readout.
+(def- ui-steps ((dist str)) -> (list any)
+  (let ((view-ids (list "meta-mode" "thumb-detail" "crop-detail" "meta-exif" "latency-badge" "error-banner")))
+    (append (boot-steps dist) (view-steps view-ids) (encode-steps) (upload-steps view-ids)
+      (list (b/s-let "d0" (io "disposed")) (b/s-call0 (list "win" "pagehide") nil)
+            (b/s-let "d1" (io "disposed")) (b/s-set (list "els" "wasm-status") "textContent" "hidden")
+            (b/s-call0 (list "win" "pageshow") (list (opt1 "persisted" (b/jt))))
+            (b/s-out "ui-hide" (b/jlist (list (b/jsub (b/r "d1") (b/r "d0"))
+                                              (b/jsw (el "wasm-status" "textContent") "Wasm32 Ready ("))))
+            (click "samplesticker") (texts-out "ui-sticker" (list "meta-source" "probe-badge" "error-banner"))
+            (b/s-let "d2" (io "disposed")) (b/s-set (list "io" "media") "_trapped" (b/jt)) (click "samplewebp")
+            (texts-out "ui-trapped" (list "probe-badge" "error-banner")) (b/s-let "d3" (io "disposed"))
+            (b/s-call0 (list "io" "media" "dispose") nil) (click "samplesticker")
+            (texts-out "ui-disposed" (list "probe-badge" "error-banner"))
+            (b/s-out "ui-renewed" (b/jsub (b/r "d3") (b/r "d2"))))
+      (readout-steps))))
+
+;; ---- 5. Checks ----
+
+;; Output k of o re-encoded as JSON text ("?" when absent).
+(def- out ((o any) (k str)) -> str
+  (if (and (mapp o) (has o k)) (j/encode (get o k)) "?"))
+
+;; Check that output k of o is exactly JSON want.
+(def- eq-out ((o any) (k str) (want str)) -> bool
+  (chk (equal (out o k) (canon want)) (cat k ": want " want ", got " (out o k))))
+
+;; Check (key . JSON) expectations ws against o.
+(def- eq-outs ((o any) (ws (list (pair str str)))) -> bool
+  (if (null ws) t (progn (eq-out o (car (car ws)) (cdr (car ws))) (eq-outs o (cdr ws)))))
+
+;; JSON array of n copies of JSON text x.
+(def- copies ((n i64) (x str) (acc (list str))) -> str
+  (if (fx<= n 0) (cat "[" (string-join acc ",") "]") (copies (fx- n 1) x (cons x acc))))
+
+;; Check the goldens, refusals, raw ABI codes, fault recovery, and allocation balance: an instance that trapped keeps the
+;; two spans of its last call and is never freed again, and the final one holds nothing.
+(def- check-core ((o any)) -> bool
+  (eq-outs o
+    (list
+      (cons "uninit" "\"studio_core.wasm not initialized\"")
+      (cons "exif" "[255,216,255,225,0,34,69,120,105,102,0,0,73,73,42,0,8,0,0,0,1,0,18,1,3,0,1,0,0,0,6,0,0,0,0,0,0,0,255,217]")
+      (cons "xmp" (cat "[255,216,255,225,0,35,104,116,116,112,58,47,47,110,115,46,97,100,111,98,101,46,99,111,109,47,120,97,112,"
+                       "47,49,46,48,47,0,60,120,47,62,255,217]"))
+      (cons "gray" "[10,10,10,255,20,20,20,255,30,30,30,255,40,40,40,255]")
+      (cons "rgb" "[255,0,0,255,0,255,0,255,0,0,255,255,128,64,32,255]") (cons "strip" "[1,2,3,5,6,7,9,10,11,13,14,15]")
+      (cons "rgba" "[1,2,3,4,5,6,7,8]") (cons "nv21-mix" "[235,16,41,144,32,123,55,210,18,103,111,143,166,151,100,127,129]")
+      (cons "nv21" "[82,82,82,82,82,82,82,82,82,240,90,240,90,240,90,240,90]") (cons "alpha" "[10,20,30,42,1,2,3,7]")
+      (cons "san-ctrl" "[60,120,47,62]") (cons "san-cut" "[97,98,99,100,46,46,46]") (cons "san-ws" "[78,111,110,101]")
+      (cons "san-emoji" "[240,159,152,128,65,46,46,46]") (cons "san-null" "\"None\"") (cons "san-js" "\"\\ud83d\\ude00A...\"")
+      (cons "san-huge" "\"Preview unavailable\"") (cons "san-1m" "515") (cons "san-wide" "\"abc\"")
+      (cons "san-fit" "[97,98,99,100]") (cons "san-utf8" "[97,195,169,226,130,172,46,46,46]")
+      (cons "san-texts" "[\"None\",\"None\",\"None\",\"<x:xmpmeta/>\",\"None\",\"a\"]")
+      (cons "san-ws-each" (copies 19 "\"a\"" nil))
+      (cons "san-not-ws" (copies 25 "true" nil)) (cons "san-ctl" (ctl-lens 127 nil))
+      (cons "json-max" (byte-json "{\"s\":\"1 B\"}"))
+      (cons "san-cuts" "[\"\\ud83d\\ude00...\",\"\\u0800...\",\"\\u00e9\\u20ac...\",83]") (cons "alpha-none" "[]")
+      (cons "exif-min" "[255,216,255,225,0,34,69,120,105,102,0,0,73,73,42,0,8,0,0,0,1,0,18,1,3,0,1,0,0,0,6,0,0,0,0,0,0,0]")
+      (cons "xmp-min" "[255,216,255,225,0,31,104,116,116,112,58,47,47,110,115,46,97,100,111,98,101,46,99,111,109,47,120,97,112,47,49,46,48,47,0]")
+      (cons "max-side" "[65536,65536]")
+      (cons "convert-px" (cat "[\"2145dfc5de6ea5b1024480b956c025f749501465cd51678cd76e65905452d06b\","
+                              "\"5c20eefbf2fc9556aa3cc92c6c5afca51b5edcabe19834c8346246c99e06eae8\","
+                              "\"282f727aa2a5b5e6166614d80466c08f1340b522337fa6f412f16a283b7c2e73\"]"))
+      (cons "bad" (copies 46 "\"range\"" nil)) (cons "bad-caps" (copies 10 "\"RangeError\"" nil))
+      (cons "bad-type" (copies 2 "\"TypeError\"" nil)) (cons "sparse" "[\"RangeError\",\"TypeError\"]")
+      (cons "snapshot" "[98304,1]")
+      (cons "raw" "[-3,-3,-2,-2,-2,-3,-3,-1,-2,-2,-2,-1,-2,-2,-1,-1,-2,-3,-1,-2,-2,-2,-2,-2,-2,-2,-2]")
+      (cons "raw-kept" "[255,216,255,217,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19]") (cons "raw-ok" "[8,0,8,12,8,6]")
+      (cons "faults" (cat "[[\"injected trap\",\"1.5 KiB\",1],[\"injected free trap\",\"1.5 KiB\",1],"
+                          "[\"sc_json: alien_wasm_alloc(10) returned null\",\"1.5 KiB\",0],"
+                          "[\"sc_json: span exceeds linear memory\",\"1.5 KiB\",0]]"))
+      (cons "fault-refused" "[\"RangeError\"]")
+      (cons "fault-dead" "[\"injected trap\",\"studio_core.wasm not initialized\",true,\"1 B\"]")
+      (cons "insts" "[[2,0,0],[2,0,0],[2,0,0],[2,0,0],[0,0,0]]")))
+  (check-arguments o)
+  (chk (and (s/starts-with (out o "exif-1") "[255,216,255,225,0,34,")
+            (s/contains (out o "exif-1") ",0,0,0,1,0,0,0,0,0,0,0,255,217]")
+            (s/contains (out o "exif-8") ",0,0,0,8,0,0,0,0,0,0,0,255,217]") (fx= (len (get o "xmp-max")) 65541))
+       "EXIF orientation 1 and 8 or 65,504-byte XMP segment"))
+
+;; Check the error names of refused helper arguments and the accepted ones.
+(def- check-arguments ((o any)) -> bool
+  (let ((all (lambda ((n i64) (name str)) -> str (copies n (cat "\"" name "\"") nil))))
+    (eq-outs o
+      (list (cons "widened" (cat "[[9,9,9,255],[1,1,1,255,2,2,2,255,3,3,3,255,4,4,4,255],"
+                                 "[1,2,3,255,4,5,6,255,7,8,9,255,10,11,12,255],[1,2,3,4]]"))
+            (cons "same" "[true,true]") (cons "arg-frame" (all 7 "TypeError")) (cons "arg-short" (all 9 "RangeError"))
+            (cons "arg-w" (all 10 "RangeError")) (cons "arg-h" (all 10 "RangeError")) (cons "arg-w1" (all 10 "RangeError"))
+            (cons "pre-w" (all 10 "RangeError")) (cons "pre-h" (all 10 "RangeError")) (cons "pre-short" (all 2 "RangeError"))
+            (cons "pre-type" (all 3 "TypeError")) (cons "pre-id" (all 11 "RangeError")) (cons "enc-w" (all 10 "RangeError"))
+            (cons "enc-in" "[\"RangeError\",\"TypeError\"]") (cons "san-max" (all 9 "RangeError"))
+            (cons "fmt-odd" (all 10 "0 B"))))))
+
+;; JSON array of the preview lengths of "a" + c + "b" for code points c = 0..i: a control character other than tab, line
+;; feed, and carriage return is removed.
+(def- ctl-lens ((i i64) (acc (list str))) -> str
+  (if (fx< i 0)
+    (cat "[" (string-join acc ",") "]")
+    (ctl-lens (fx- i 1) (cons (if (and (or (fx< i 32) (fx= i 127)) (not (or (fx= i 9) (fx= i 10) (fx= i 13)))) "2" "3") acc))))
+
+;; JSON array of the bytes of x.
+(def- byte-json ((x str)) -> str
+  (cat "[" (string-join (byte-strs x (fx- (len x) 1) nil) ",") "]"))
+
+;; Decimal texts of bytes x[0..i], in front of acc.
+(def- byte-strs ((x str) (i i64) (acc (list str))) -> (list str)
+  (if (fx< i 0) acc (byte-strs x (fx- i 1) (cons (str (byte x i)) acc))))
+
+;; Check the samples, metadata, thumbnails, and crops of the end-to-end run.
+(def- check-paths ((o any)) -> bool
+  (eq-outs o
+    (list
+      (cons "names" "[\"portrait-exif6.jpg\",\"alpha-sticker.png\",\"gradient-photo.webp\"]")
+      (cons "exif-raw" "[192,128,6,false]") (cons "exif-ori" "[128,192,6,true]") (cons "exif-ori-tag" "6")
+      (cons "webp" "[192,144,1,false]") (cons "sticker" "[[160,160,1,false],0,255,true]")
+      (cons "meta-none-bytes" "[0,0]")
+      (cons "meta-none" "[false,false,false,0,0,null]") (cons "imports" "[0,0]") (cons "sizes" "[true,true,true]")
+      (cons "sample-px" (cat "[\"eafe04b47b2d5f648d3f8bc2f7bfddcca48ede107be80dfe5444205850764044\","
+                             "\"0fdb82ebe1e695b9d0cba2d1714a15727e26264eb9e80ba060affa33add4069a\","
+                             "\"a2d90e20974015a93432f9e4bd6cb6175cf4ce759b95fe65bc7eb0e749907af1\"]"))
+      (cons "limits" (j/encode (cat "{\"maxWidth\":4096,\"maxHeight\":4096,\"maxPixels\":16777216,\"maxBytes\":67108864,"
+                                    "\"maxInputBytes\":16777216,\"maxOutputBytes\":67108864,\"autoOrient\":true}")))
+      (cons "thumb-default" "[[80,80,1,false],[40,40,1,false],[20,20,1,false],[64,96,6,true]]")
+      (cons "pr-exif" "[4,192,128,3,6]") (cons "pr-png" "[1,160,160,4,1]") (cons "pr-webp" "[3,192,144,3,1]")
+      (cons "meta" (cat "[true,true,false,94,94,\"<x:xmpmeta xmlns:x=\\\"adobe:ns:meta/\\\">Alien Mobile Media Studio v2 "
+                        "(EXIF-6 Portrait)</x:xmpmeta>\"]"))
+      (cons "gif" "[2,2,1,false,true,16,128,240,\"GIF 2x2 (4ch Alpha/Anim)\",\"None\",\"src (36 B)\",\"None\",\"None\",\"None\"]")
+      (cons "gif-th" (cat "[2,2,1,false,true,16,128,240,\"Full (Thumb N/A)\","
+                          "\"Thumbnail decode unsupported for this format; showing full frame\"]"))
+      (cons "gif-cr" (cat "[2,2,1,false,true,16,128,240,\"Full (ROI N/A)\","
+                          "\"Region decode supports JPEG/PNG/WebP; showing full frame\"]"))
+      (cons "bmp" "[4,4,1,false,true,40,120,200,\"BMP 4x4 (3ch)\",\"None\",\"src (102 B)\"]")
+      (cons "bmp-th" (cat "[4,4,1,false,true,40,120,200,\"Full (Thumb N/A)\","
+                          "\"Thumbnail decode unsupported for this format; showing full frame\"]"))
+      (cons "bmp-cr" (cat "[4,4,1,false,true,40,120,200,\"Full (ROI N/A)\","
+                          "\"Region decode supports JPEG/PNG/WebP; showing full frame\"]"))
+      (cons "opts" (cat "[[192,128,0],[192,128,0],[128,192,0],[128,192,0],[192,128,0],[192,128,0],[192,128,0],[192,128,0],[192,128,0],"
+                        "[192,128,0],[192,128,0],[192,128,0],[96,64,1],[96,64,1],[64,96,1],[96,64,3],[64,96,1]]"))
+      (cons "opts-bad" (copies 14 "\"RangeError\"" nil)) (cons "opts-null" "[\"TypeError\"]")
+      (cons "fb-thumb" "[2,1,[[\"thumb\",2,4,true],[\"full\",true]]]")
+      (cons "fb-thumb-raw" "[2,1,[[\"thumb\",4,2,false],[\"full\",false]]]")
+      (cons "fb-crop" "[4,1,[[\"region\",4,2,4,2],[\"full\",true]]]") (cons "fb-full" "[0,1,[[\"full\",false]]]")
+      (cons "fb-full-ao" "[0,1,[[\"full\",true]]]") (cons "fb-corrupt" "[3,[[\"thumb\",2,4,true]]]")
+      (cons "fb-corrupt-crop" "[3,[[\"region\",4,2,4,2]]]") (cons "fb-no-code" "[null,[[\"thumb\",4,2,false]]]")
+      (cons "sdk-args" (cat "[[73728,192,128,2,4,88,false],[102400,160,160,3,1,90,false],[82944,192,144,2,3,84,false],"
+                            "[3,5,3,4,3,5,2,42],27]"))
+      (cons "sdk-ids" "[1,2,3,4,1,2,3,2]")
+      (cons "icc-texts" (cat "[\"10 B\",\"20 B\",\"30 B\",\"60 B\",\"hi\",\"n (2.0 KiB)\",\"Vivid (7.3 ms)\","
+                             "\"Decode: 1.0 ms | Grade: 7.3 ms\"]"))))
+  (let ((raw "\"1 (Normal) [Raw]\",\"Detected orientation: 1 (Normal) | Applied: No\""))
+    (check-crops o "crop-jpg-" 192 128
+      (cat "\"6 (Rotate 90 CW) (Stored orientation)\","
+           "\"Detected orientation: 6 (Rotate 90 CW) | Applied: No (Stored orientation)\""))
+    (check-crops o "crop-png-" 160 160 raw) (check-crops o "crop-webp-" 192 144 raw)))
+
+;; Check that every crop of the w x h source with key prefix k has the planned rectangle, stored orientation, pixels, mode
+;; text, and EXIF texts exif (JSON strings).
+(def- check-crops ((o any) (k str) (w i64) (h i64) (exif str)) -> bool
+  (let* ((hw (fx/ w 2)) (hh (fx/ h 2))
+         (want (lambda ((x i64) (y i64) (name str)) -> str
+                 (cat "[3," (str x) "," (str y) "," (str hw) "," (str hh) ",1,false,true,\"" name
+                      " (Stored orientation)\"," exif "]"))))
+    (eq-outs o
+      (list (cons (cat k "center50") (want (fx/ w 4) (fx/ h 4) "Center 50%")) (cons (cat k "tl50") (want 0 0 "Top-Left 50%"))
+            (cons (cat k "br50") (want hw hh "Bottom-Right 50%"))
+            (cons (cat k "all") (cat "[" (str w) "," (str h) ",1,false,true]"))))))
+
+;; Check decoded sizes, orientations, and texts of the lossy or image-dependent paths: output k starts with head (width,
+;; height, orientation, orientation applied, metadata refused), then three pixel bytes, and ends with texts.
+(def- check-sized ((o any) (ws (list (tuple str str str)))) -> bool
+  (if (null ws)
+    t
+    (let* ((c (car ws)) (v (if (has o (at c 0)) (get o (at c 0)) (vec))) (n (len v)))
+      (chk (and (fx>= n 8) (equal (j/encode (slice-vec v 0 5 (vec))) (at c 1))
+                (equal (j/encode (slice-vec v 8 n (vec))) (canon (at c 2))))
+           (cat (at c 0) ": got " (j/encode v)))
+      (check-sized o (cdr ws)))))
+
+;; Copy v[i..n) onto acc.
+(def- slice-vec ((v (vec any)) (i i64) (n i64) (acc (vec any))) -> (vec any)
+  (if (fx>= i n) acc (slice-vec v (fx+ i 1) n (vec-push acc (at v i)))))
+
+;; Check thumbnails, crops, presets, encoders, and 5 MP frames; returns the encoder size report.
+(def- check-codecs ((o any) (xmp-len i64)) -> str
+  (check-sized o
+    (list (vec "th2" "[64,96,6,true,false]" "[\"Thumb 1/2\",\"6 (Rotate 90 CW) [Applied]\"]")
+          (vec "th4" "[32,48,6,true,false]" "[\"Thumb 1/4\"]") (vec "th8" "[16,24,6,true,false]" "[\"Thumb 1/8\"]")
+          (vec "raw-th2" "[96,64,6,false,false]" "[\"Thumb 1/2\",\"6 (Rotate 90 CW) [Raw]\"]")
+          (vec "raw-full" "[192,128,6,false,false]" "[\"Full\",\"6 (Rotate 90 CW) [Raw]\"]")
+          (vec "pth2" "[80,80,1,false,false]" "[]") (vec "pth4" "[40,40,1,false,false]" "[]")
+          (vec "pth8" "[20,20,1,false,false]" "[]")
+          (vec "wth2" "[96,72,1,false,false]" "[\"Thumb 1/2\"]")
+          (vec "big-xmp" "[8,8,1,false,false]"
+               (cat "[\"" (s/repeat "x" 512) "...\",\"" (native-bytes xmp-len) "\",\"" (native-bytes xmp-len) "\"]"))))
+  (eq-outs o (list (cons "presets" "[6,[98304,98304,98304,98304,98304,98304]]") (cons "graded-alpha" "[0,255,false,60]")
+                   (cons "quality" "[true,true]") (cons "big-xmp-meta" (cat "[true," (str xmp-len) "]"))
+                   (cons "big-jpg" "[2560,1920,1,false]") (cons "big-png" "[[2560,1920,1,false],true]")
+                   (cons "big-grade" "19660800")))
+  (check-encoders (get o "enc") 0 (list "[137,80,78,71" "[82,73,70,70" "[82,73,70,70" "[255,216,255") nil))
+
+;; Studio byte text of n.
+(def- native-bytes ((n i64)) -> str
+  (j/jget-str (cdr (j/decode (native "bytes" (cat "{\"n\":" (str n) "}")))) "s" "?"))
+
+;; Check magic bytes and round-trip size of each encoder record from index i; returns "PNG=..B, ..." for the report.
+(def- check-encoders ((xs (vec any)) (i i64) (magics (list str)) (acc (list str))) -> str
+  (if (null magics)
+    (progn (chk (fx= i (len xs)) "encoder count") (string-join (reverse acc) ", "))
+    (let ((x (at xs i)))
+      (chk (and (s/starts-with (j/encode (at x 0)) (car magics)) (fx> (at x 1) 64) (equal (at x 2) 128) (equal (at x 3) 192)
+                (or (fx= i 0) (fx= i 3) (s/ends-with (j/encode (at x 0)) "87,69,66,80]")))
+           (cat "encoder " (str (fx+ i 1)) ": got " (j/encode x)))
+      (check-encoders xs (fx+ i 1) (cdr magics)
+                      (cons (cat (at (vec "PNG" "WebP VP8L" "WebP VP8" "JPEG") i) "=" (str (at x 1)) "B") acc)))))
+
+;; Text i of output array k of o.
+(def- text-at ((o any) (k str) (i i64)) -> str
+  (let ((v (if (has o k) (get o k) (vec)))) (if (fx< i (len v)) (str (at v i)) "?")))
+
+;; Check every page transcript, where size is the total byte count of both Wasm modules.
+(def- check-ui ((o any) (size i64)) -> bool
+  (chk (equal (text-at o "ui-boot" 0) (cat "Wasm32 Ready (" (native-bytes size) ", 0 imports)"))
+       (cat "ui-boot status: " (out o "ui-boot")))
+  (chk (and (s/starts-with (text-at o "ui-boot" 6) "portrait-exif6.jpg (") (s/ends-with (text-at o "ui-boot" 6) " KiB)")
+            (equal (text-at o "ui-boot" 1) "Probe: JPEG 192x128 3ch EXIF-6") (equal (text-at o "ui-boot" 8) "128 x 192")
+            (equal (text-at o "ui-boot" 2) "Decode: 1.0 ms | Grade: 1.0 ms")
+            (equal (text-at o "ui-boot" 11) "Original (1.0 ms)")
+            (s/contains (text-at o "ui-boot" 20) "Alien Mobile Media Studio v2") (equal (text-at o "ui-boot" 29) "1.0 ms")
+            (s/ends-with (text-at o "ui-boot" 28) "x smaller") (equal (text-at o "ui-boot" 30) ""))
+       (cat "ui-boot texts: " (out o "ui-boot")))
+  (eq-outs o
+    (list
+      (cons "ui-fail-media" "[\"Wasm32 Load Failed\",\"pill pill-error\",\"HTTP 503 loading ./alien_media_full.wasm\",false,0]")
+      (cons "ui-fail-core" "[\"Wasm32 Load Failed\",\"pill pill-error\",\"HTTP 503 loading ./studio_core.wasm\",false,0]")
+      (cons "ui-boot-dl" "false") (cons "ui-boot-pill" "[\"pill pill-ready\",true]")
+      (cons "ui-size" "[128,192,[98304,128,192],[0,0]]")
+      (cons "ui-thumb" (cat "[\"Thumb 1/2\",\"Scale 1/2: 64x96 in 1.0 ms\",\"Crop: Full Frame\",\"6 (Rotate 90 CW) [Applied]\","
+                            "\"Thumb 1/2 (64x96): 1.0 ms | Grade: 1.0 ms\",\"\"]"))
+      (cons "ui-thumb-on" "[false,true,true,true]")
+      (cons "ui-crop" (cat "[\"Top-Left 50% (Stored orientation)\",\"Scale: Full (1:1 native decode)\","
+                           "\"ROI (0, 0) 96x64 (Stored orientation) in 1.0 ms\",\"6 (Rotate 90 CW) (Stored orientation)\","
+                           "\"Crop (0,0 96x64): 1.0 ms | Grade: 1.0 ms\",\"\"]"))
+      (cons "ui-crop-on" "[true,false,false,true]")
+      (cons "ui-crop-br" "[\"ROI (96, 64) 96x64 (Stored orientation) in 1.0 ms\"]")
+      (cons "ui-preset" "[\"3D LUT Cinema (1.0 ms)\",\"Crop (96,64 96x64): 1.0 ms | Grade: 1.0 ms\"]")
+      (cons "ui-preset-px" "[6,true]") (cons "ui-preset-on" "[false,false,false,false,false,true]")
+      (cons "ui-crop-off" "[\"Thumb 1/2\",\"Crop: Full Frame\"]")
+      (cons "ui-crop-off-on" "[true,true,false]") (cons "ui-raw" "[\"6 (Rotate 90 CW) [Raw]\",\"192 x 128\",\"Full\"]")
+      (cons "ui-oriented" "[\"6 (Rotate 90 CW) [Applied]\",\"128 x 192\"]")
+      (cons "ui-revoked" "[\"blob:1\",\"blob:2\",\"blob:3\"]")
+      (cons "ui-encode" "[\"1.0 ms\"]") (cons "ui-badfmt" "[\"Unsupported output format: 9\",\"--\",\"--\",\"--\"]")
+      (cons "ui-badfmt-dl" "true") (cons "ui-badfmt-links" "5")
+      (cons "ui-gif" (cat "[\"a \\\"b\\\".gif (36 B)\",\"Full (ROI N/A)\",\"Scale: Full (1:1 native decode)\","
+                          "\"Region decode supports JPEG/PNG/WebP; showing full frame\",\"1 (Normal) [Raw]\","
+                          "\"Decode: 1.0 ms | Grade: 1.0 ms\",\"\"]"))
+      (cons "ui-gif-on" "[false]")
+      (cons "ui-gif-th" (cat "[\"Full (Thumb N/A)\",\"Thumbnail decode unsupported for this format; showing full frame\","
+                             "\"Crop: Full Frame\",\"1 (Normal) [Raw]\",\"Decode (Thumb N/A): 1.0 ms | Grade: 1.0 ms\",\"\"]"))
+      (cons "ui-gif-full" (cat "[\"Full\",\"Scale: Full (1:1 native decode)\",\"Crop: Full Frame\",\"1 (Normal) [Raw]\","
+                               "\"Decode: 1.0 ms | Grade: 1.0 ms\",\"\"]"))
+      (cons "ui-bad" "[\"tile: unrecognized image format\",\"reset probe-badge\",\"reset enc-bytes\",\"reset meta-mode\"]")
+      (cons "ui-bad-dl" "[true,false,1,1]")
+      (cons "ui-empty" "[\"Selected file is empty (0 B).\",\"reset probe-badge\",\"reset enc-bytes\",\"reset meta-mode\"]")
+      (cons "ui-limit" "[\"\",\"limit (36 B)\"]")
+      (cons "ui-large" (cat "[\"File (16.00 MiB) exceeds 16.00 MiB limit.\",\"reset probe-badge\",\"reset enc-bytes\","
+                            "\"reset meta-mode\"]"))
+      (cons "ui-unnamed" "[\"uploaded-image (102 B)\",\"Probe: BMP 4x4 3ch EXIF-1\"]")
+      (cons "ui-unreadable" "[\"Failed to read file: disk gone\",\"reset probe-badge\",\"reset enc-bytes\",\"reset meta-mode\"]")
+      (cons "ui-drop" "[true,false,true,false,\"drop.gif (36 B)\"]") (cons "ui-webp-on" "[false,false,true]")
+      (cons "ui-code" "[\"Failed to read file: AMM error 7\"]")
+      (cons "ui-no-reason" "[\"Failed to read file: Unknown Wasm32 media error\"]")
+      (cons "ui-hide" "[1,true]") (cons "ui-trapped" "[\"Probe: WebP (VP8) 192x144 3ch EXIF-1\",\"\"]")
+      (cons "ui-disposed" "[\"Probe: PNG 160x160 4ch Alpha EXIF-1\",\"\"]") (cons "ui-renewed" "1")
+      (cons "ui-readout" (cat "[\"Metadata readout unavailable: injected trap\",\"reset "
+                              (string-join (readout-ids) "\",\"reset ") "\"]"))
+      (cons "ui-readout-page" "[[102400,160,160],\"Metadata readout unavailable: injected trap\",false,false,true,1]")))
+  (check-downloads o)
+  (check-source o "ui-webp" "gradient-photo.webp (" "Probe: WebP (VP8) 192x144 3ch EXIF-1")
+  (check-source o "ui-sticker" "alpha-sticker.png (" "Probe: PNG 160x160 4ch Alpha EXIF-1")
+  (check-source o "ui-readout-next" "alpha-sticker.png (" "Probe: PNG 160x160 4ch Alpha EXIF-1"))
+
+;; Check that output k of o names source text prefix name, shows probe badge probe, and has no error.
+(def- check-source ((o any) (k str) (name str) (probe str)) -> bool
+  (chk (and (s/starts-with (text-at o k 0) name) (equal (text-at o k 1) probe) (equal (text-at o k 2) ""))
+       (cat k ": " (out o k))))
+
+;; Check the encode texts and the download of every format against the size of the downloaded file, and that quality 10
+;; makes a smaller JPEG than quality 80.
+(def- check-downloads ((o any)) -> bool
+  (let ((dl (if (has o "ui-dl") (get o "ui-dl") (vec))))
+    (chk (fx= (len dl) 4) "ui-dl count")
+    (check-download dl 0
+      (list "[false,true,\"0.5\",\"image/png\",\"alien-studio-output.png\",\"A\",\"blob:1\",1,true]"
+            "[false,true,\"0.5\",\"image/webp\",\"alien-studio-output.webp\",\"A\",\"blob:2\",1,true]"
+            "[false,false,\"1\",\"image/webp\",\"alien-studio-output.webp\",\"A\",\"blob:3\",1,true]"
+            "[false,false,\"1\",\"image/jpeg\",\"alien-studio-output.jpg\",\"A\",\"blob:4\",1,true]"))
+    (let ((hi (at (at dl 3) 0)) (low (get o "ui-low")))
+      (chk (and (equal (text-at o "ui-quality" 0) "10") (equal (text-at o "ui-quality" 1) (native-bytes hi)) (fx< (at low 0) hi)
+                (equal (at low 1) (native-bytes (at low 0))))
+           (cat "ui-low: " (out o "ui-low") " after " (out o "ui-quality"))))))
+
+;; Check download records dl[i..]: file size, the three encode texts for a 128x192 frame, then the rest as JSON.
+(def- check-download ((dl (vec any)) (i i64) (rests (list str))) -> bool
+  (if (null rests)
+    t
+    (let* ((x (at dl i))
+           (texts (cdr (j/decode (native "encode" (cat "{\"raw\":98304,\"enc\":" (str (at x 0)) ",\"ms\":1}"))))))
+      (chk (and (equal (at x 1) (j/jget-str texts "enc-bytes" "?")) (equal (at x 2) (j/jget-str texts "enc-ratio" "?"))
+                (equal (at x 3) "1.0 ms") (equal (j/encode (slice-vec x 4 (len x) (vec))) (car rests)))
+           (cat "ui-dl " (str i) ": got " (j/encode x)))
+      (check-download dl (fx+ i 1) (cdr rests)))))
+
+;; ---- 6. Entrypoint ----
+
+;; Big-endian u32 bytes of v.
+(def- be32 ((v i64)) -> str
+  (cat (bytes-byte (fxand (fxshr v 24) 255)) (bytes-byte (fxand (fxshr v 16) 255)) (bytes-byte (fxand (fxshr v 8) 255))
+       (bytes-byte (fxand v 255))))
+
+;; An 8x8 PNG with an uncompressed "XML:com.adobe.xmp" iTXt chunk holding xmp right after IHDR.
+(def- xmp-png ((xmp str)) -> str
+  (let* ((im (match (img/image-make 8 8 3 8 (u8-vec-make 192 90)) ((res/Ok x) x) ((res/Err e) (error e))))
+         (png (match (png/png-encode im) ((res/Ok x) x) ((res/Err e) (error e))))
+         (body (cat "iTXtXML:com.adobe.xmp" (s/repeat (bytes-byte 0) 5) xmp)))
+    (cat (sub png 0 33) (be32 (fx- (len body) 4)) body (be32 (crc/crc32 body)) (sub png 33 (len png)))))
+
+;; Expression: name and version of the engine that runs the steps.
+(def- engine-x () -> any
+  (b/jcond (b/r "Bun") (b/jcat (list "Bun " (b/ropt (list "Bun" "version")))) (b/jcat (list "Node " (b/r "NODE_VERSION")))))
+
+;; Run both step programs against dist on engine bin and check every output.
+(def- run-suite ((root str) (bin str) (dist str)) -> i64 (!io !fs !exec !try)
+  (sh/with-temp-dir "studio-suite"
+    (lambda ((tmp str))
+      (let* ((qs (all-queries))
+             (xmp (s/repeat "x" 309400))
+             (fx (sh/path-join tmp "xmp.png"))
+             (_ (write-file fx (xmp-png xmp)))
+             (o (b/run-steps (list bin) root
+                  (append (list (b/s-out "engine" (engine-x))) (load-steps dist) (hook-steps)
+                    (list (b/s-try "u" (list "st" "fmtBytes") (list 1)) (b/s-out "uninit" (ref (list "u" "err")))
+                          (b/s-wasm-mod "cm" (b/r "cw")) (st "" "initStudioCore" (list (b/r "cm"))) (b/s-let "qr" (b/jvec)))
+                    (query-steps qs nil) (list (b/s-out "qr" (b/r "qr"))) (golden-steps) (refusal-steps) (argument-steps)
+                    (raw-steps) (fault-steps)
+                    (sample-steps) (list (st "rawpx" "toRgba8" (list (b/r "raw"))) (st "wbpx" "toRgba8" (list (b/r "wb"))))
+                    (path-steps) (option-steps) (grade-steps) (big-steps fx))
+                  "studio codec run"))
+             (ui (b/run-steps (list bin) root (ui-steps dist) "studio page run")))
+        (check-replies qs (get o "qr") 0)
+        (check-core o)
+        (check-paths o)
+        (let ((enc (check-codecs o (len xmp))))
+          (check-ui ui (fx+ (sh/file-size (sh/path-join dist "alien_media_full.wasm"))
+                            (sh/file-size (sh/path-join dist "studio_core.wasm"))))
+          (print (cat "[PASS] studio_suite (" (j/jget-str o "engine" "?") "): " (str (len qs))
+                      " view queries (native and Wasm), goldens, refusals, trap "
+                      "recovery, 0 leaked allocations, codec end-to-end (" enc "), and the page on a fake DOM"))
+          0)))))
+
+;; Parse arguments into (engine-or-nil out-dir-or-nil error-or-nil): --engine BIN and OUT_DIR in any order, each at most
+;; once, and nothing else.
+(def- parse-args ((args (list str)) (eng (? str)) (dist (? str))) -> (list (? str))
+  (cond
+    ((null args) (list eng dist nil))
+    ((equal (car args) "--engine")
+     (cond ((not (null eng)) (list eng dist "--engine given twice"))
+           ((or (null (cdr args)) (equal (car (cdr args)) "") (s/starts-with (car (cdr args)) "-")) (list eng dist
+                                                                                                          "--engine needs a path"))
+           (t (parse-args (cdr (cdr args)) (car (cdr args)) dist))))
+    ((or (equal (car args) "") (s/starts-with (car args) "-")) (list eng dist (cat "unknown argument '" (car args) "'")))
+    ((not (null dist)) (list eng dist (cat "unexpected argument '" (car args) "'")))
+    (t (parse-args (cdr args) eng (car args)))))
+
+;; Check that parse-args takes the engine in any position and refuses unknown, repeated, extra, and dangling arguments.
+(def- check-cli () -> bool
+  (chk (and (equal (parse-args nil nil nil) (list nil nil nil)) (equal (parse-args (list "d") nil nil) (list nil "d" nil))
+            (equal (parse-args (list "--engine" "/b" "d") nil nil) (list "/b" "d" nil))
+            (equal (parse-args (list "d" "--engine" "/b") nil nil) (list "/b" "d" nil)))
+       "accepted arguments")
+  (check-bad-args (list (list "d" "e") (list "--engine") (list "d" "--engine") (list "--engine" "--x") (list "--bun" "d")
+                        (list "d" "-h")
+                        (list "--engine=/b" "d") (list "--engine" "/a" "--engine" "/b") (list "d" "") (list "--engine" ""))))
+
+;; Check that every argument list of argss is refused.
+(def- check-bad-args ((argss (list (list str)))) -> bool
+  (if (null argss)
+    t
+    (progn (chk (not (null (nth 2 (parse-args (car argss) nil nil))))
+                (cat "must refuse arguments " (string-join (car argss) " ")))
+           (check-bad-args (cdr argss)))))
+
+;; Engine to run: the one named by --engine (nil when it is not an executable), or NODE_BIN, node, or bun.
+(def- find-engine ((eng (? str))) -> (? str) (!fs-ro !exec)
+  (cond ((null eng) (or (h/resolve-node-bin nil) (sh/which "bun")))
+        ((and (sh/file-p eng) (sh/exec-p eng)) (sh/abs-path eng))
+        (t (sh/which eng))))
+
+;; CLI entrypoint: [--engine BIN] [OUT_DIR], where OUT_DIR is the output of build_studio.aln. The native checks need no
+;; engine, so they run even when the rest is skipped. Exits 2 on bad arguments.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((p (parse-args (cdr (sys-argv)) nil nil))
+         (eng (nth 0 p))
+         (dist (or (nth 1 p) "examples/media/studio/dist"))
+         (bad (nth 2 p)))
+    (if (not (null bad))
+      (progn (print-err (cat "[FAIL] studio_suite: " bad "; usage: studio_suite.aln [--engine BIN] [OUT_DIR]")) 2)
+      (let ((bin (find-engine eng)) (root (h/resolve-root "tests/web/desktop_e2e_shim.mjs")))
+        (check-cli)
+        (check-exact (exact-cases))
+        (check-frames (frame-cases) (bad-frames))
+        (cond
+          ((not (sh/file-p (sh/path-join dist "studio_core.wasm")))
+           (print-err (cat "[FAIL] studio_suite: no bundle in " dist "; run examples/media/studio/build_studio.aln")) 1)
+          ((and (null bin) (not (null eng))) (print-err (cat "[FAIL] studio_suite: engine not found: " eng)) 1)
+          ((null bin) (print "[SKIP] studio_suite: node or bun not found; only the native studio_view checks ran") 0)
+          ((null root) (print-err "[FAIL] studio_suite: run from the Alien checkout") 1)
+          (t (run-suite root bin (sh/abs-path dist))))))))

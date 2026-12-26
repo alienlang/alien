@@ -1,22 +1,14 @@
 /**
  * Alien Mobile Media Studio -- Thin DOM/Canvas/File/Wasm32 mount shim.
- * All pure image/pixel/EXIF/XMP/geometry/formatting/validation logic runs in zero-import
- * studio_core.wasm (examples/media/studio/studio_core_wasm.aln) alongside alien_media_full.wasm; build_studio.aln
- * serves this shim from one self-contained <OUT_DIR> (index.html, studio.css, index.mjs, both .wasm files).
+ * Pixel, EXIF, and XMP work runs in zero-import studio_core.wasm (studio_core_wasm.aln). Decode plans, the output format
+ * table, encode statistics, byte counts, and the frame readout come from the pure studio_view.aln behind its `sc_json`
+ * export; upload, status, and error messages are written here. build_studio.aln serves this shim from one self-contained
+ * <OUT_DIR> (index.html, studio.css, index.mjs, both .wasm files).
  */
 
 const AMM_ERR_UNSUPPORTED_FORMAT = 2, AMM_PIX_GRAY8 = 1, AMM_PIX_RGB8 = 2, AMM_PIX_RGBA8 = 3;
-const AMM_FMT_PNG = 1, AMM_FMT_WEBP_LL = 2, AMM_FMT_WEBP_VP8 = 3, AMM_FMT_JPEG = 4;
-
-export const CROP_PRESETS = Object.freeze([{ id: 'full', name: 'Full Frame' }, { id: 'center50', name: 'Center 50%' }, { id: 'tl50', name: 'Top-Left 50%' }, { id: 'br50', name: 'Bottom-Right 50%' }]);
-export const PRESETS = Object.freeze([{ id: 0, name: 'Original' }, { id: 1, name: 'Warm Film' }, { id: 2, name: 'Crisp Mono' }, { id: 3, name: 'Vivid' }, { id: 4, name: 'Vignette' }, { id: 5, name: '3D LUT Cinema' }]);
-export const FORMAT_META = Object.freeze({
-  [AMM_FMT_JPEG]: { name: 'JPEG', ext: 'jpg', mime: 'image/jpeg', lossy: true },
-  [AMM_FMT_WEBP_VP8]: { name: 'WebP VP8', ext: 'webp', mime: 'image/webp', lossy: true },
-  [AMM_FMT_WEBP_LL]: { name: 'WebP VP8L', ext: 'webp', mime: 'image/webp', lossy: false },
-  [AMM_FMT_PNG]: { name: 'PNG', ext: 'png', mime: 'image/png', lossy: false },
-});
-export const STUDIO_MAX_UPLOAD_BYTES = 16 * 1024 * 1024;
+const AMM_FMT_PNG = 1, AMM_FMT_WEBP_VP8 = 3, AMM_FMT_JPEG = 4;
+const STUDIO_MAX_UPLOAD_BYTES = 16 * 1024 * 1024;
 export const STUDIO_WASM_OPTS = { expectedProfile: 1, inCap: 64 * 1024 * 1024, outCap: 64 * 1024 * 1024 };
 export const studioDecodeLimits = (autoOrient) => ({
   maxWidth: 4096, maxHeight: 4096, maxPixels: 16_777_216, maxBytes: 64 * 1024 * 1024,
@@ -25,14 +17,10 @@ export const studioDecodeLimits = (autoOrient) => ({
 
 const TE = new TextEncoder(), TD = new TextDecoder('utf-8', { ignoreBOM: true });
 const CORE_EXPORTS = (
-  'alien_lib_init alien_wasm_alloc alien_wasm_free sc_abi_version sc_make_exif_tiff sc_inject_jpeg_exif ' +
-  'sc_inject_jpeg_xmp sc_to_rgba8 sc_rgba_to_rgb8 sc_rgba_to_nv21 sc_preserve_alpha sc_fill_rgba ' +
-  'sc_gen_sample_rgba sc_gen_fixture_bytes sc_preset_digest sc_check_magic sc_compute_thumb_bounds ' +
-  'sc_compute_crop_rect sc_format_bytes sc_format_encode_stats sc_format_probe_summary sc_format_exif_readout ' +
-  'sc_format_decode_mode sc_format_frame_vm sc_sanitize_xmp sc_e2e_validate_json sc_self_test sc_self_test_mem'
+  'alien_lib_init alien_wasm_alloc alien_wasm_free sc_abi_version sc_inject_jpeg_exif sc_inject_jpeg_xmp sc_to_rgba8 '
+  + 'sc_rgba_to_rgb8 sc_rgba_to_nv21 sc_preserve_alpha sc_gen_sample_rgba sc_sanitize_xmp sc_json'
 ).split(' ');
-
-let _core = null, _liveAllocs = 0;
+let _core = null;
 
 function instantiateCore(src) {
   const mod = src instanceof WebAssembly.Module ? src : new WebAssembly.Module(src);
@@ -42,143 +30,73 @@ function instantiateCore(src) {
   for (const sym of CORE_EXPORTS) if (typeof e[sym] !== 'function') throw new Error(`studio_core missing ${sym}`);
   const rc = e.alien_lib_init();
   if (rc !== 0 && rc !== 0n) throw new Error(`studio_core init failed (${rc})`);
-  if (e.sc_abi_version() !== 1) throw new Error('studio_core ABI mismatch');
+  if (e.sc_abi_version() !== 2) throw new Error('studio_core ABI mismatch');
   return { mod, e };
 }
 
-export function initStudioCore(src) { _core = src ? instantiateCore(src) : null; _liveAllocs = 0; return _core !== null; }
-export const disposeStudioCore = () => { _core = null; };
-export const getCoreAllocBalance = () => _liveAllocs;
+export function initStudioCore(src) { _core = src ? instantiateCore(src) : null; return _core !== null; }
 
-function getCore() {
-  if (_core) return _core;
-  const proc = globalThis.process;
-  if (proc?.getBuiltinModule) {
-    const fs = proc.getBuiltinModule('node:fs'), url = proc.getBuiltinModule('node:url'), path = proc.getBuiltinModule('node:path');
-    const here = path.dirname(url.fileURLToPath(import.meta.url)); // built <OUT_DIR> sibling first, else ./dist/
-    const p = [path.join(here, 'studio_core.wasm'), path.join(here, 'dist', 'studio_core.wasm')].find((f) => fs.existsSync(f));
-    if (p) { _core = instantiateCore(new Uint8Array(fs.readFileSync(p))); return _core; }
-  }
-  throw new Error('studio_core.wasm not initialized');
+// Every i32 Wasm argument must be an exact i32 integer: ToInt32 would silently wrap it mod 2^32.
+const isI32 = (v) => Number.isInteger(v) && v === (v | 0);
+const assertU8 = (b, fn) => { if (!(b instanceof Uint8Array)) throw new TypeError(`${fn}: Uint8Array required`); };
+function assertDims(buf, w, h, bpp, fn) {
+  assertU8(buf, fn);
+  if (!isI32(w) || !isI32(h) || w <= 0 || h <= 0 || buf.byteLength < w * h * bpp) throw new RangeError(`${fn}: invalid dims/buffer`);
 }
 
-// Wasm32 span contract (see span-ok? in studio_core_wasm.aln): every pointer passed to studio_core is a live
-// alien_wasm_alloc span with ptr > 0 && ptr + n <= memory.buffer.byteLength, re-checked here before use.
-function withBuf(c, byteCount, fn) {
-  if (!Number.isSafeInteger(byteCount) || byteCount <= 0 || byteCount > 0x7fffffff) throw new RangeError(`invalid buffer size ${byteCount}`);
-  const ptr = Number(c.e.alien_wasm_alloc(byteCount)) >>> 0;
-  if (!ptr) throw new Error(`studio_core alien_wasm_alloc(${byteCount}) returned null`);
-  _liveAllocs += 1;
+/** Call core export `fn`(span and length of each of `bufs`, ...ints, output span, cap) and return a copy of its output.
+ * Omit `cap` when `fn` has no output span and overwrites its first buffer; any other `cap` must be a positive size.
+ * Every span is a live alien_wasm_alloc block re-checked against linear memory (see span-ok? in studio_core_wasm.aln).
+ * A trapped instance is replaced and never reused. */
+export function core(fn, bufs, ints = [], cap) {
+  if (!_core) throw new Error('studio_core.wasm not initialized');
+  bufs = [...bufs]; ints = [...ints]; // dense copies: every check sees array holes, and Wasm gets the checked values
+  bufs.forEach((b) => assertU8(b, fn));
+  if (!ints.every(isI32)) throw new RangeError(`${fn}: invalid integer argument`);
+  const { mod, e } = _core, spans = [];
+  const alloc = (n) => {
+    if (!Number.isSafeInteger(n) || n <= 0 || n > 0x7fffffff) throw new RangeError(`${fn}: invalid buffer size ${n}`);
+    const p = Number(e.alien_wasm_alloc(n)) >>> 0;
+    if (!p) throw new Error(`${fn}: alien_wasm_alloc(${n}) returned null`);
+    if (p + n > e.memory.buffer.byteLength) throw new RangeError(`${fn}: span exceeds linear memory`);
+    spans.push([p, n]);
+    return p;
+  };
+  const free = () => { while (spans.length) e.alien_wasm_free(...spans.pop()); };
   try {
-    if (ptr + byteCount > c.e.memory.buffer.byteLength) throw new RangeError('studio_core span exceeds linear memory');
-    return fn(ptr);
-  } finally { try { c.e.alien_wasm_free(ptr, byteCount); } finally { _liveAllocs -= 1; } }
-}
-
-function coreRun(fn) {
-  const c = getCore();
-  try { return fn(c); } catch (err) {
-    if (err instanceof WebAssembly.RuntimeError) {
-      const mod = c.mod; _core = null;
-      try { _core = instantiateCore(mod); } catch { _core = null; }
-    }
+    const inPlace = cap === undefined && bufs.length > 0, ptrs = bufs.map((b) => alloc(Math.max(1, b.byteLength)));
+    const out = inPlace ? ptrs[0] : alloc(cap);
+    bufs.forEach((b, i) => new Uint8Array(e.memory.buffer, ptrs[i], b.byteLength).set(b));
+    const rc = e[fn](...bufs.flatMap((b, i) => [ptrs[i], b.byteLength]), ...ints, ...(inPlace ? [] : [out, cap]));
+    if (!(rc >= 0 && rc <= (inPlace ? bufs[0].byteLength : cap))) throw new RangeError(`${fn}: rejected (rc=${rc})`);
+    const res = new Uint8Array(e.memory.buffer, out, rc).slice();
+    free();
+    return res;
+  } catch (err) {
+    let trapped = err instanceof WebAssembly.RuntimeError;
+    if (!trapped) try { free(); } catch { trapped = true; }
+    if (trapped) { _core = null; try { _core = instantiateCore(mod); } catch {} }
     throw err;
   }
 }
 
-function readOut(c, op, oc, rc, label) {
-  if (typeof rc !== 'number' || rc < 0 || rc > oc) throw new RangeError(`${label}: rejected (rc=${rc})`);
-  return new Uint8Array(c.e.memory.buffer, op, rc).slice();
-}
+const VIEW = { bytes: 0, plan: 1, frame: 2, format: 3, encode: 4 };
+/** Answer one pure studio query (see studio-json in studio_view.aln). */
+export const studioJson = (kind, q) => JSON.parse(TD.decode(core('sc_json', [TE.encode(JSON.stringify(q))], [VIEW[kind]], 4096)));
+/** Byte count text of `n`, or '0 B' when `n` is not a finite number. */
+export const fmtBytes = (n) => studioJson('bytes', { n: typeof n === 'number' ? n : null }).s;
 
-function withIn(c, buf, fn) {
-  return withBuf(c, Math.max(1, buf.byteLength), (p) => {
-    if (buf.byteLength > 0) new Uint8Array(c.e.memory.buffer, p, buf.byteLength).set(buf);
-    return fn(p, buf.byteLength);
-  });
-}
-const coreOut = (cap, call, lbl) => coreRun((c) => withBuf(c, cap, (op) => readOut(c, op, cap, call(c.e, op, cap), lbl)));
-const coreOutJson = (cap, call, lbl) => JSON.parse(TD.decode(coreOut(cap, call, lbl)));
-const coreInOut = (buf, cap, call, lbl) => coreRun((c) => withIn(c, buf, (ip, il) =>
-  withBuf(c, cap, (op) => readOut(c, op, cap, call(c.e, ip, il, op, cap), lbl))));
-const coreIn2Out = (b1, b2, cap, call, lbl) => coreRun((c) => withIn(c, b1, (p1, l1) =>
-  withIn(c, b2, (p2, l2) => withBuf(c, cap, (op) => readOut(c, op, cap, call(c.e, p1, l1, p2, l2, op, cap), lbl)))));
-const coreInScalar = (buf, call, lbl) => {
-  assertU8(buf, lbl);
-  return coreRun((c) => withIn(c, buf, (ip, il) => call(c.e, ip, il)));
-};
-const u32Le = (b, off) => new DataView(b.buffer, b.byteOffset, b.byteLength).getUint32(off, true);
-
-const assertU8 = (b, fn) => { if (!(b instanceof Uint8Array)) throw new TypeError(`${fn}: Uint8Array required`); };
-// Every i32 Wasm argument must be an in-range integer; never let JS ToInt32 silently wrap mod 2^32.
-const assertInt = (v, fn, k) => { if (!Number.isInteger(v) || v < -0x80000000 || v > 0x7fffffff) throw new RangeError(`${fn}: invalid ${k}`); };
-const assertBool = (v, fn, k) => { if (typeof v !== 'boolean') throw new TypeError(`${fn}: ${k} must be a boolean`); };
-const assertObj = (v, fn, k) => { if (!v || typeof v !== 'object') throw new TypeError(`${fn}: ${k} object required`); };
-function assertDims(buf, w, h, bpp, fn) {
-  assertU8(buf, fn); assertInt(w, fn, 'width'); assertInt(h, fn, 'height');
-  if (w <= 0 || h <= 0 || buf.byteLength < w * h * bpp) throw new RangeError(`${fn}: invalid dims/buffer`);
-}
-
-export function makeExifTiff(ori) {
-  assertInt(ori, 'makeExifTiff', 'ori');
-  return coreOut(26, (e, op, oc) => e.sc_make_exif_tiff(ori, op, oc), 'makeExifTiff');
-}
-export function injectJpegExif(jpegBytes, ori) {
-  assertU8(jpegBytes, 'injectJpegExif'); assertInt(ori, 'injectJpegExif', 'ori');
-  if (jpegBytes.byteLength < 2) throw new RangeError('injectJpegExif: truncated JPEG');
-  return coreInOut(jpegBytes, jpegBytes.byteLength + 36, (e, ip, il, op, oc) => e.sc_inject_jpeg_exif(ip, il, ori, op, oc), 'injectJpegExif');
-}
-export function injectJpegXmp(jpegBytes, xmpXml) {
-  assertU8(jpegBytes, 'injectJpegXmp');
-  if (typeof xmpXml !== 'string') throw new TypeError('injectJpegXmp: xmpXml must be a string');
-  if (jpegBytes.byteLength < 2) throw new RangeError('injectJpegXmp: truncated JPEG');
-  const xmp = TE.encode(xmpXml);
-  return coreIn2Out(jpegBytes, xmp, jpegBytes.byteLength + 33 + xmp.byteLength,
-    (e, ip, il, xp, xl, op, oc) => e.sc_inject_jpeg_xmp(ip, il, xp, xl, op, oc), 'injectJpegXmp');
-}
-export function computeThumbnailBounds(probe, scale, autoOrient) {
-  if (!probe || typeof probe !== 'object') throw new RangeError('computeThumbnailBounds: invalid probe');
-  assertInt(probe.width, 'computeThumbnailBounds', 'w'); assertInt(probe.height, 'computeThumbnailBounds', 'h');
-  assertInt(scale, 'computeThumbnailBounds', 'scale'); assertInt(probe.orientation, 'computeThumbnailBounds', 'orientation');
-  const ori = probe.orientation;
-  const b = coreOut(8, (e, op, oc) => e.sc_compute_thumb_bounds(probe.width, probe.height, ori, scale, autoOrient ? 1 : 0, op, oc), 'computeThumbnailBounds');
-  return { maxW: u32Le(b, 0), maxH: u32Le(b, 4) };
-}
-export function computeCropRect(width, height, cropId) {
-  assertInt(width, 'computeCropRect', 'w'); assertInt(height, 'computeCropRect', 'h');
-  if (typeof cropId !== 'string' || !cropId.length) throw new RangeError(`computeCropRect: bad preset ${cropId}`);
-  const b = coreInOut(TE.encode(cropId), 16, (e, cp, cl, op, oc) => e.sc_compute_crop_rect(width, height, cp, cl, op, oc), 'computeCropRect');
-  return { x: u32Le(b, 0), y: u32Le(b, 4), w: u32Le(b, 8), h: u32Le(b, 12) };
-}
-export function formatProbeSummary(p) {
-  const fn = 'formatProbeSummary';
-  assertObj(p, fn, 'probe'); for (const k of ['format', 'width', 'height', 'channels', 'orientation']) assertInt(p[k], fn, k);
-  assertBool(p.progressive, fn, 'progressive'); assertBool(p.interlaced, fn, 'interlaced');
-  return coreOutJson(512, (e, op, oc) => e.sc_format_probe_summary(p.format, p.width, p.height, p.channels,
-    (p.progressive ? 1 : 0) | (p.interlaced ? 2 : 0), p.orientation, op, oc), fn);
-}
-export function formatExifReadout(p, d, isRoi) {
-  const fn = 'formatExifReadout';
-  assertObj(p, fn, 'probe'); assertObj(d, fn, 'decoded'); assertInt(p.orientation, fn, 'probe.orientation');
-  assertInt(d.orientation, fn, 'decoded.orientation'); assertBool(d.orientationApplied, fn, 'orientationApplied'); assertBool(isRoi, fn, 'isRoi');
-  return coreOutJson(512, (e, op, oc) => e.sc_format_exif_readout(p.orientation, d.orientation, d.orientationApplied ? 1 : 0, isRoi ? 1 : 0, op, oc), fn);
-}
-// Matches base JS fmtBytes for every finite n (String(n) B below 1 KiB, KiB 1dp, MiB 2dp); non-finite n shows '0 B'.
-export const fmtBytes = (n) => (typeof n === 'number' && Number.isFinite(n))
-  ? TD.decode(coreOut(64, (e, op, oc) => e.sc_format_bytes(n, op, oc), 'fmtBytes')) : '0 B';
-export const formatEncodeStats = (rawB, encB, ms) => coreOutJson(256, (e, op, oc) =>
-  e.sc_format_encode_stats(rawB, encB, ms, op, oc), 'formatEncodeStats');
 // Strips control chars, trims the JS String.prototype.trim Unicode whitespace set, and truncates to maxChars Unicode
 // scalars + '...' (scalar-safe: sanitizeXmpPreview('\u{1F600}AB', 2) === '\u{1F600}A...'); accepts XMP up to 1 MiB.
 export function sanitizeXmpPreview(xmpText, maxChars = 512) {
   if (typeof xmpText !== 'string' || !xmpText.length) return 'None';
-  assertInt(maxChars, 'sanitizeXmpPreview', 'maxChars');
-  const raw = TE.encode(xmpText), cap = Math.max(64, Math.min(raw.byteLength, maxChars * 4) + 16);
-  return TD.decode(coreInOut(raw, cap, (e, ip, il, op, oc) => e.sc_sanitize_xmp(ip, il, maxChars, op, oc), 'sanitizeXmpPreview'));
+  if (!isI32(maxChars)) throw new RangeError('sanitizeXmpPreview: invalid maxChars');
+  const raw = TE.encode(xmpText);
+  return TD.decode(core('sc_sanitize_xmp', [raw], [maxChars], Math.max(64, Math.min(raw.byteLength, maxChars * 4) + 16)));
 }
 // Metadata drawer XMP preview that can never throw, so preview formatting never blanks a valid rendered image.
 export function safeXmpPreview(meta) {
-  try { return meta?.totalBytes ? sanitizeXmpPreview(meta.xmpText) : 'None'; } catch (_) { return 'Preview unavailable'; }
+  try { return meta?.totalBytes ? sanitizeXmpPreview(meta.xmpText) : 'None'; } catch { return 'Preview unavailable'; }
 }
 export function toRgba8(decoded) {
   if (!decoded || typeof decoded !== 'object') throw new TypeError('toRgba8: decoded frame required');
@@ -187,85 +105,61 @@ export function toRgba8(decoded) {
   if (!bpp) throw new RangeError(`toRgba8: unsupported pixelFormat ${pixelFormat}`);
   assertDims(pixels, width, height, bpp, 'toRgba8');
   return pixelFormat === AMM_PIX_RGBA8 ? pixels
-    : coreInOut(pixels, width * height * 4, (e, ip, il, op, oc) => e.sc_to_rgba8(ip, il, width, height, pixelFormat, op, oc), 'toRgba8');
+    : core('sc_to_rgba8', [pixels], [width, height, pixelFormat], width * height * 4);
 }
-export function rgbaToRgb8(rgba, w, h) {
-  assertDims(rgba, w, h, 4, 'rgbaToRgb8');
-  return coreInOut(rgba, w * h * 3, (e, ip, il, op, oc) => e.sc_rgba_to_rgb8(ip, il, w, h, op, oc), 'rgbaToRgb8');
+export function encodeRgbaFrame(media, rgba, w, h, fmt, quality) {
+  const lossy = isI32(fmt) && studioJson('format', { fmt })?.lossy;
+  if (lossy) assertDims(rgba, w, h, 4, 'encodeRgbaFrame');
+  const px = lossy ? core('sc_rgba_to_rgb8', [rgba], [w, h], w * h * 3) : rgba;
+  return media.encode(px, w, h, lossy ? AMM_PIX_RGB8 : AMM_PIX_RGBA8, fmt, quality, studioDecodeLimits(false));
 }
-export function rgbaToNv21(rgba, w, h) {
-  assertDims(rgba, w, h, 4, 'rgbaToNv21');
-  const uvW = (w + 1) >> 1, uvH = (h + 1) >> 1, yStride = w, uvStride = uvW * 2;
-  const nv21 = coreInOut(rgba, h * yStride + uvH * uvStride, (e, ip, il, op, oc) => e.sc_rgba_to_nv21(ip, il, w, h, op, oc), 'rgbaToNv21');
-  return { nv21, yStride, uvStride };
-}
-export function encodeRgbaFrame(media, rgba, w, h, dstFormat, quality) {
-  const lim = studioDecodeLimits(false);
-  return (dstFormat === AMM_FMT_JPEG || dstFormat === AMM_FMT_WEBP_VP8)
-    ? media.encode(rgbaToRgb8(rgba, w, h), w, h, AMM_PIX_RGB8, dstFormat, quality, lim)
-    : media.encode(rgba, w, h, AMM_PIX_RGBA8, dstFormat, quality, lim);
-}
-const genSample = (id, sz) => coreOut(sz, (e, op, oc) => e.sc_gen_sample_rgba(id, op, oc), 'genSample');
 export function generateBuiltinSamples(media) {
-  const rawJpg = encodeRgbaFrame(media, genSample(0, 192 * 128 * 4), 192, 128, AMM_FMT_JPEG, 88);
-  const exif6 = injectJpegXmp(injectJpegExif(rawJpg, 6), '<x:xmpmeta xmlns:x="adobe:ns:meta/">Alien Mobile Media Studio v2 (EXIF-6 Portrait)</x:xmpmeta>');
+  const sample = (id, w, h, fmt, q) => encodeRgbaFrame(media, core('sc_gen_sample_rgba', [], [id], w * h * 4), w, h, fmt, q);
+  const jpg = sample(0, 192, 128, AMM_FMT_JPEG, 88), exif = core('sc_inject_jpeg_exif', [jpg], [6], jpg.byteLength + 36);
+  const xmp = TE.encode('<x:xmpmeta xmlns:x="adobe:ns:meta/">Alien Mobile Media Studio v2 (EXIF-6 Portrait)</x:xmpmeta>');
   return {
-    exif6: { name: 'portrait-exif6.jpg', format: 'JPEG (EXIF-6)', bytes: exif6 },
-    sticker: { name: 'alpha-sticker.png', format: 'PNG (RGBA)', bytes: encodeRgbaFrame(media, genSample(1, 160 * 160 * 4), 160, 160, AMM_FMT_PNG, 90) },
-    webp: { name: 'gradient-photo.webp', format: 'WebP (VP8)', bytes: encodeRgbaFrame(media, genSample(2, 192 * 144 * 4), 192, 144, AMM_FMT_WEBP_VP8, 84) },
+    exif6: { name: 'portrait-exif6.jpg', bytes: core('sc_inject_jpeg_xmp', [exif, xmp], [], exif.byteLength + 33 + xmp.byteLength) },
+    sticker: { name: 'alpha-sticker.png', bytes: sample(1, 160, 160, AMM_FMT_PNG, 90) },
+    webp: { name: 'gradient-photo.webp', bytes: sample(2, 192, 144, AMM_FMT_WEBP_VP8, 84) },
   };
 }
 export function applyCameraPreset(media, rgba, w, h, presetId) {
-  assertDims(rgba, w, h, 4, 'applyCameraPreset'); assertInt(presetId, 'applyCameraPreset', 'presetId');
+  assertDims(rgba, w, h, 4, 'applyCameraPreset');
+  if (!isI32(presetId)) throw new RangeError('applyCameraPreset: invalid presetId');
   if (presetId < 0 || presetId > 5) throw new RangeError(`applyCameraPreset: bad presetId ${presetId}`);
   if (presetId === 0) return rgba;
-  const { nv21, yStride, uvStride } = rgbaToNv21(rgba, w, h);
-  const graded = media.cameraGrade(nv21, w, h, yStride, uvStride, w, h, presetId, 42);
-  return coreRun((c) => withIn(c, graded, (dp, dl) => withIn(c, rgba, (sp, sl) =>
-    readOut(c, dp, dl, c.e.sc_preserve_alpha(dp, dl, sp, sl), 'preserveAlpha'))));
+  const uvStride = ((w + 1) >> 1) * 2, nv21 = core('sc_rgba_to_nv21', [rgba], [w, h], h * w + ((h + 1) >> 1) * uvStride);
+  return core('sc_preserve_alpha', [media.cameraGrade(nv21, w, h, w, uvStride, w, h, presetId, 42), rgba]);
 }
-export const genFixtureBytes = (id) => { assertInt(id, 'genFixtureBytes', 'id'); return coreOut(256, (e, op, oc) => e.sc_gen_fixture_bytes(id, op, oc), 'genFixtureBytes'); };
-export function fillRgba(w, h, r, g, b, a) {
-  for (const [k, v] of Object.entries({ w, h, r, g, b, a })) assertInt(v, 'fillRgba', k);
-  if (w <= 0 || h <= 0) throw new RangeError('fillRgba: invalid dims');
-  return coreOut(w * h * 4, (e, op, oc) => e.sc_fill_rgba(op, oc, w, h, r, g, b, a), 'fillRgba');
-}
-export const checkMagic = (buf, fmtId) => { assertInt(fmtId, 'checkMagic', 'fmtId'); return coreInScalar(buf, (e, ip, il) => e.sc_check_magic(ip, il, fmtId), 'checkMagic') === 1; };
-export const presetDigest = (buf) => {
-  const d = coreInScalar(buf, (e, ip, il) => e.sc_preset_digest(ip, il), 'presetDigest');
-  if (d < 0n) throw new RangeError(`presetDigest failed (${d})`);
-  return Number(d);
-};
-export const runCoreSelfTest = () => coreRun((c) => {
-  const r1 = c.e.sc_self_test();
-  return r1 < 0 ? r1 : withBuf(c, 4096, (sp) => c.e.sc_self_test_mem(sp, 4096));
-});
-export const validateE2eJson = (obs) => coreRun((c) => withIn(c, TE.encode(JSON.stringify(obs)), (ip, il) =>
-  withBuf(c, 2048, (op) => {
-    const rc = c.e.sc_e2e_validate_json(ip, il, op, 2048);
-    if (rc < 0) throw new Error(rc < -1 ? TD.decode(new Uint8Array(c.e.memory.buffer, op, -rc)) : `E2E error ${rc}`);
-    return TD.decode(new Uint8Array(c.e.memory.buffer, op, rc));
-  })));
 
+/** Decode `bytes` as the core planned it (full, thumbnail, or region), falling back to a full decode when the format has
+ * no such path; `q` is the frame query without the grade and source fields that frameTexts adds. `autoOrient` is read for
+ * its truth value and a `crop` that is not a string means the full frame, but `thumbScale` must be an i32. A lone
+ * surrogate in `crop` becomes U+FFFD, because the core refuses JSON that holds one. */
 export function decodeStudioSource(media, bytes, opts = {}) {
-  const autoOrient = Boolean(opts.autoOrient), scale = opts.thumbScale === undefined ? 1 : opts.thumbScale;
-  assertInt(scale, 'decodeStudioSource', 'thumbScale');
-  const crop = typeof opts.crop === 'string' ? opts.crop : 'full', probe = media.probe(bytes), probeSummary = formatProbeSummary(probe);
-  let meta = null, decoded, decodeMs, mode = 0, rx = 0, ry = 0, isRegionCrop = false, thumbFallback = false, cropFallback = false;
-  try { meta = media.extractMeta(bytes); } catch (_) {}
-  const decFull = () => { const t0 = performance.now(); decoded = media.decode(bytes, studioDecodeLimits(autoOrient)); decodeMs = performance.now() - t0; };
-  if (scale > 1) {
-    const b = computeThumbnailBounds(probe, scale, autoOrient), t0 = performance.now();
-    try { decoded = media.decodeThumbnail(bytes, b.maxW, b.maxH, { autoOrient }); decodeMs = performance.now() - t0; mode = 1; }
-    catch (e) { if (e?.code !== AMM_ERR_UNSUPPORTED_FORMAT) throw e; decFull(); thumbFallback = true; mode = 2; }
-  } else if (crop !== 'full') {
-    const r = computeCropRect(probe.width, probe.height, crop), t0 = performance.now();
-    try { decoded = media.decodeRegion(bytes, r.x, r.y, r.w, r.h); decodeMs = performance.now() - t0; rx = r.x; ry = r.y; isRegionCrop = true; mode = 3; }
-    catch (e) { if (e?.code !== AMM_ERR_UNSUPPORTED_FORMAT) throw e; decFull(); cropFallback = true; mode = 4; }
-  } else decFull();
-  const labels = JSON.parse(TD.decode(coreInOut(TE.encode(crop), 512,
-    (e, cp, cl, op, oc) => e.sc_format_decode_mode(mode, scale, rx, ry, decoded.width, decoded.height, cp, cl, decodeMs, op, oc), 'formatDecodeMode')));
-  return { probe, probeSummary, meta, decoded, decodeMs, ...labels, isRegionCrop, thumbFallback, cropFallback, exifReadout: formatExifReadout(probe, decoded, isRegionCrop) };
+  const autoOrient = Boolean(opts.autoOrient), crop = typeof opts.crop === 'string' ? TD.decode(TE.encode(opts.crop)) : 'full';
+  const { thumbScale: scale = 1 } = opts;
+  if (!isI32(scale)) throw new RangeError('decodeStudioSource: invalid thumbScale');
+  const probe = media.probe(bytes), { mode, a } = studioJson('plan', { probe, scale, autoOrient, crop });
+  const full = () => media.decode(bytes, studioDecodeLimits(autoOrient));
+  let meta = null, decoded, fellBack = 0;
+  try { meta = media.extractMeta(bytes); } catch {}
+  let t0 = performance.now();
+  try {
+    decoded = mode === 1 ? media.decodeThumbnail(bytes, ...a, { autoOrient }) : mode === 3 ? media.decodeRegion(bytes, ...a) : full();
+  } catch (e) {
+    if (!mode || e?.code !== AMM_ERR_UNSUPPORTED_FORMAT) throw e;
+    t0 = performance.now(); decoded = full(); fellBack = 1;
+  }
+  const decMs = performance.now() - t0, { pixels, ...dec } = decoded, [x = 0, y = 0] = a;
+  return { meta, decoded, q: { probe, dec, mode: mode + fellBack, x, y, scale, crop, decMs } };
+}
+
+/** Every text of the frame readout, keyed by element id. */
+export function frameTexts({ meta, q }, { name, bytes }, preset, gradeMs) {
+  const [exif, icc, xmp] = [meta?.exif, meta?.icc, meta?.xmp].map((b) => b?.byteLength ?? 0);
+  const t = studioJson('frame', { ...q, src: bytes.byteLength, preset, gradeMs, total: meta?.totalBytes ?? 0, exif, icc, xmp });
+  return { ...t, 'meta-source': name + t['meta-source'], 'meta-xmp-preview': safeXmpPreview(meta) };
 }
 
 const fmtErr = (e) => (e?.message?.trim() ? e.message : typeof e?.code === 'number' ? `AMM error ${e.code}` : String(e || 'Unknown Wasm32 media error'));
@@ -277,6 +171,7 @@ function initStudioDom() {
   const thumbBtns = [...document.querySelectorAll('.thumb-btn')], cropBtns = [...document.querySelectorAll('.crop-btn')];
   let MediaCtor = null, wasmMod = null, wasmSize = 0, media = null, samples = null, bootPromise = null, ready = false;
   let curSrc = null, curDec = null, curRgba = null, curPreset = 0, curScale = 1, curCrop = 'full', lastEnc = null, dlUrl = null, loadSeq = 0;
+  let readoutErr = ''; // why the readout of the current frame is missing; shown until the next frame
 
   const setErr = (m) => { $('error-banner').textContent = m; $('error-banner').hidden = !m; };
   const revokeDl = () => { if (dlUrl) { URL.revokeObjectURL(dlUrl); dlUrl = null; } };
@@ -295,7 +190,7 @@ function initStudioDom() {
   function resetBoot() {
     ready = false; bootPromise = null; samples = null; wasmMod = null; MediaCtor = null; wasmSize = 0;
     if (media) { try { media.dispose(); } catch (_) {} media = null; }
-    disposeStudioCore();
+    initStudioCore(null);
   }
 
   // Readiness is published only after both Wasm modules load AND the built-in samples are generated.
@@ -318,24 +213,26 @@ function initStudioDom() {
     return bootPromise;
   }
 
+  const resetTexts = () => { for (const el of document.querySelectorAll('[data-reset]')) el.textContent = el.dataset.reset; };
   function resetPreview() {
     curDec = curRgba = lastEnc = null; $('download-btn').disabled = true; revokeDl();
     canvas.width = canvas.height = 1; ctx.clearRect(0, 0, 1, 1);
-    for (const el of document.querySelectorAll('[data-reset]')) el.textContent = el.dataset.reset;
+    resetTexts();
   }
 
   function runEncode() {
     if (!curDec || !curRgba) return;
-    setErr('');
+    setErr(readoutErr);
     try {
-      const m = ensureMedia(), dstFmt = Number($('encode-format').value), meta = FORMAT_META[dstFmt];
+      const m = ensureMedia(), fmt = Number($('encode-format').value), quality = Number($('quality-slider').value);
       if (!m) return;
-      if (!meta) throw new Error(`Unsupported output format: ${dstFmt}`);
+      const meta = studioJson('format', { fmt }), { width: w, height: h } = curDec;
+      if (!meta) throw new Error(`Unsupported output format: ${fmt}`);
       $('quality-row').style.opacity = meta.lossy ? '1' : '0.5'; $('quality-slider').disabled = !meta.lossy;
-      const t0 = performance.now(), enc = encodeRgbaFrame(m, curRgba, curDec.width, curDec.height, dstFmt, Number($('quality-slider').value));
-      const st = formatEncodeStats(curDec.width * curDec.height * 4, enc.byteLength, performance.now() - t0);
-      lastEnc = { bytes: enc, meta };
-      setTexts({ 'enc-bytes': st.size, 'enc-ratio': st.ratio, 'enc-time': st.time }); $('download-btn').disabled = false;
+      const t0 = performance.now(), bytes = encodeRgbaFrame(m, curRgba, w, h, fmt, quality);
+      const texts = studioJson('encode', { raw: w * h * 4, enc: bytes.byteLength, ms: performance.now() - t0 });
+      lastEnc = { bytes, meta };
+      setTexts(texts); $('download-btn').disabled = false;
     } catch (err) {
       lastEnc = null; $('download-btn').disabled = true;
       setTexts({ 'enc-bytes': '--', 'enc-ratio': '--', 'enc-time': '--' }); setErr(fmtErr(err));
@@ -344,31 +241,19 @@ function initStudioDom() {
 
   function renderFrame() {
     if (!curSrc) return;
-    setErr('');
+    readoutErr = ''; setErr('');
     try {
       const m = ensureMedia();
       if (!m) return;
       const res = decodeStudioSource(m, curSrc.bytes, { autoOrient: Boolean($('auto-orient-toggle').checked), thumbScale: curScale, crop: curCrop });
-      const rgba = toRgba8(res.decoded), t1 = performance.now();
-      const graded = applyCameraPreset(m, rgba, res.decoded.width, res.decoded.height, curPreset), gradeMs = performance.now() - t1, mt = res.meta;
-      curDec = res.decoded; curRgba = graded; canvas.width = curDec.width; canvas.height = curDec.height;
-      ctx.putImageData(new ImageData(new Uint8ClampedArray(graded), curDec.width, curDec.height), 0, 0);
-      setTexts({
-        'probe-badge': res.probeSummary.pill, 'meta-probe': res.probeSummary.detail, 'thumb-detail': res.thumbDetail, 'crop-detail': res.cropDetail,
-        'meta-exif': res.exifReadout.metaExif, 'meta-mode': res.modeLabel, 'exif-detail': res.exifReadout.exifDetail, 'meta-xmp-preview': safeXmpPreview(mt),
-      });
-      // Metadata/telemetry formatting runs after the image is on screen, so it can never blank a valid frame.
+      const { width: w, height: h } = res.decoded, rgba = toRgba8(res.decoded), t1 = performance.now();
+      const graded = applyCameraPreset(m, rgba, w, h, curPreset), gradeMs = performance.now() - t1;
+      curDec = res.decoded; curRgba = graded; canvas.width = w; canvas.height = h;
+      ctx.putImageData(new ImageData(new Uint8ClampedArray(graded), w, h), 0, 0);
+      // The readout is formatted after the image is on screen, so it can never blank a valid frame.
       try {
-        const vm = coreOutJson(512, (e, op, oc) => e.sc_format_frame_vm(
-          curSrc.bytes.byteLength, res.decoded.width, res.decoded.height, curPreset, mt?.totalBytes || 0,
-          mt?.hasExif ? mt.exif.byteLength : 0, mt?.hasIcc ? mt.icc.byteLength : 0, mt?.hasXmp ? mt.xmp.byteLength : 0,
-          res.decodeMs, gradeMs, op, oc), 'formatFrameVm');
-        setTexts({
-          'meta-summary-badge': vm.metaSummary, 'meta-exif-bytes': vm.metaExifBytes, 'meta-icc-bytes': vm.metaIccBytes, 'meta-xmp-bytes': vm.metaXmpBytes,
-          'meta-source': `${curSrc.name} (${vm.srcSize})`, 'meta-dims': vm.dims, 'meta-grade': vm.grade,
-          'latency-badge': `${res.statusPrefix}: ${vm.decMs} ms | Grade: ${vm.gradeMs} ms`,
-        });
-      } catch (err) { setErr(`Metadata readout unavailable: ${fmtErr(err)}`); }
+        setTexts(frameTexts(res, curSrc, curPreset, gradeMs));
+      } catch (err) { resetTexts(); readoutErr = `Metadata readout unavailable: ${fmtErr(err)}`; }
       runEncode();
     } catch (err) {
       resetPreview(); if (media && (media.trapped || media.disposed)) try { ensureMedia(); } catch (_) {} setErr(fmtErr(err));
@@ -390,7 +275,7 @@ function initStudioDom() {
     }
     try {
       const buf = new Uint8Array(await file.arrayBuffer());
-      if (seq === loadSeq) { curSrc = { name: file.name || 'uploaded-image', format: file.type || 'Custom', bytes: buf }; renderFrame(); }
+      if (seq === loadSeq) { curSrc = { name: file.name || 'uploaded-image', bytes: buf }; renderFrame(); }
     } catch (err) { if (seq === loadSeq) { resetPreview(); setErr(`Failed to read file: ${fmtErr(err)}`); } }
   }
 
