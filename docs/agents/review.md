@@ -2,15 +2,19 @@
 
 Read [`AGENTS.md`](../../AGENTS.md) for universal invariants, then follow this playbook when running code reviews, design reviews, pre-push hook checks, workstream maturity certification, or GitHub PR/Issue triage.
 
-## 1. Mandatory 3-Frontier-LLM Adversarial Review Protocol
+## 1. Mandatory Tiered Cross-Family Adversarial Review Protocol
 
-- **Zero Unreviewed Code Pushes:** NEVER push unreviewed code to `main`. Self-review never satisfies any review gate.
-- **Full 3-Frontier-LLM Panel (Unanimous `0C/0H/0M`):** Mandatory for ALL changes touching `src/`, `ext/`, security/ACR/crypto/proofs, hooks/CI/`Makefile`, gate/perf-guard/doc-hygiene tooling (`tools/scripts/check_pre_push.aln`, `check_perf_guard.aln`, `sync-doc-links.aln`, etc.), external GitHub PRs, and wave consolidations:
-  - Panel: **`gemini-4-neon` + `claude-opus-5-6` + `gpt-6.3-astra`**.
-  - Only during an outage or rate limit, use `claude-opus-5-5` for the Claude seat or `gpt-6.3-astra-aws` then `gpt-6.2-sol` for the OpenAI seat. Record the actual reviewer. Two models from one family never fill two seats.
-  - The gates still recognize `gpt-6-luna` and `gpt-6.1-sol` in older trailers. `neon` and `opus` denote the current Gemini and Claude primaries; `sol` denotes `gpt-6.2-sol`.
-- **Minimum 1 Independent Cross-Family Reviewer:** Mandatory even for small `lib/`, `tools/`, `tests/`, `examples/`, and hotfix commits (for example `claude-opus-5-6` or `gpt-6.3-astra` auditing a `gemini-4-neon` diff).
-- **Merge Reviews Over Combined Tree:** Whenever merging topic branch(es) into `main`, run independent read-only adversarial review over the FULL merged diff (auditing cross-branch interactions, adapted conventions, soundness, security, and regressions across the combined tree, not just conflict hunks) before pushing.
+- **Zero Unreviewed Pushes:** NEVER push unreviewed changes to `main`. Self-review never satisfies any review gate.
+- **Four-Family Allowlist (`{Gemini: 1, Claude: 2, OpenAI: 4, Muse: 8}`):**
+  - Designated panel seats: Gemini (`gemini-4-neon`, alias `neon`), Claude (`claude-opus-5-6`, alias `opus`, fallback `claude-opus-5-5`), OpenAI (`gpt-6.2-sol`, alias `sol`, legacy/fallback `gpt-6.3-astra`, `gpt-6.3-astra-aws`, `gpt-6-luna`, `gpt-6.1-sol`) and Muse (strictly the exact literal lowercase token `muse` only; uppercase, suffixed, or unlisted tokens are rejected fail-closed).
+  - Two models from one family never fill two seats and duplicate same-family entries in `Reviewed-By:` are rejected. Syntax requires an ASCII space before `(`, no empty comma fields, no control whitespace, and exact `(0C/0H/0M)` or `(0C/0H/0M/<N>L)` without interior spaces.
+- **Machine-Enforced No-OpenAI Crypto Panel Rule:** Whenever any touched path in a commit is a crypto/TLS/QUIC/Noise/sealing/keychain/auth-crypto path (`lib/crypto*`, `lib/net/tls*`, `lib/net/quic*`, `lib/net/noise*`, `bench/verify/crypto/*`, `lib/db_mobile/*seal*`, `lib/db/backup_enc*`, `lib/os/svc_mods/keychain*`, `lib/os/rng*`, `lib/os/net_radio_mods/net_wpa3*`, `tools/alienkey*`, `aead`/`hpke`, etc.), the hook hard-rejects OpenAI reviewers (even if Gemini, Claude and `muse` are also listed) and requires `{Gemini, Claude, Muse}` (`gemini-4-neon, claude-opus-5-6, muse (0C/0H/0M)`). Mixed-path commits (for example `docs/guide.md` plus `lib/crypto/aead.aln`) retain the no-OpenAI crypto rule.
+- **Tiered `3 / 2 / 1` Path Classification (Maximum Tier Across Touched Paths, Fail-Closed Default Tier 2):**
+  - **Tier 3 (`>= 3` distinct designated panel families, unanimous `0C/0H/0M`):** ALL changes touching `src/`, crypto/TLS/QUIC/Noise/sealing/keychain/auth/security/sandbox/ACR modules (including auth/security `lib/web/` such as `auth.aln`/`oidc.aln`/`mw.aln`/`webhook*.aln`, `lib/webauth*`, and `lib/browser/cors|csp`), `.githooks/`, `.github/`, `tools/ci/`, `Makefile`/`GNUmakefile`, release/packaging/deployer scripts (`install.sh`, `install.ps1`, `packaging/`, `tools/scripts/release/`, `tools/scripts/deploy_oss_playground.aln`), Perf-Guard budgets/ledger/Debt-Bank/GPU/ML guards (`bench/perf_guard/`, `bench/history/perf_guard*`, `tools/scripts/history/bench_history*`, `tools/scripts/check-pure-aln-gpu.aln`, `tools/scripts/ml_guard/`, `tools/scripts/check_pre_push.aln`, `tools/scripts/perf_guard*`, `sync-doc-links.aln`), every file under `bench/verify/` except non-crypto `*.lean` and `*.md` (plus all crypto/TLS/QUIC/keystore/JWT `*.lean` proofs and any `100755` `bench/verify/` file), external GitHub PRs (`--require-3-llm`) and wave consolidations.
+  - **Tier 2 (`>= 2` distinct allowlisted families):** standard `lib/` (including non-auth `lib/web/` such as `html.aln`, `cache_core.aln`, `http_cond.aln`), leaf `ext/`, `tools/`, `tests/`, `examples/`, non-crypto `*.lean` proofs, non-exempt `bench/` (including non-exempt `bench/` SVGs) and any unclassified path. Add a third independent family seat if the two seats disagree or either raises a CRITICAL or HIGH finding.
+  - **Tier 1 (`>= 1` distinct allowlisted family):** `docs/`, non-benchmark Markdown guides/SVGs and verified same-tier/same-area/same-extension byte-identical non-Tier-3 mechanical moves (refused whenever the pushed range modifies content at any path existing in `--base`).
+- **Delta-Only Re-Reviews (Round 2+):** After fixing findings from Round 1, re-run ONLY the reviewer seat(s) that returned `REQUEST_CHANGES`, unless the fix touched new files outside the prior review scope.
+- **Merge Reviews Over Combined Tree:** Whenever merging topic branch(es) into `main`, run independent read-only adversarial review over the FULL merged diff (auditing cross-branch interactions, adapted conventions, soundness, security and regressions across the combined tree, not just conflict hunks) before pushing.
 
 ## 2. Six-Point Mandatory Code-Review Enforcement Checklist
 
@@ -92,9 +96,10 @@ Every reviewer MUST actively audit and reject (`REQUEST_CHANGES` as HIGH or MEDI
 
 ## 5. `Reviewed-By:` Commit Trailers & Mechanical Git Hooks
 
-- **Commit Trailer Format:** Every code commit MUST include a `Reviewed-By:` trailer naming its independent reviewer(s) and passing verdict, for example:
-  - `Reviewed-By: gemini-4-neon, claude-opus-5-6, gpt-6.3-astra (0C/0H/0M)` (3-LLM panel)
-  - `Reviewed-By: claude-opus-5-6 (0C/0H/0M)` (single cross-family review on small `lib/`/`tools/`/`tests/`/`examples/` edits)
+- **Commit Trailer Format:** Every commit touching Tier 1, Tier 2 or Tier 3 paths MUST include a `Reviewed-By:` trailer naming its independent reviewer(s) from the strict 4-family allowlist and passing verdict, for example:
+  - `Reviewed-By: gemini-4-neon, claude-opus-5-6, muse (0C/0H/0M)` (Tier 3: 3 distinct designated panel families)
+  - `Reviewed-By: gemini-4-neon, muse (0C/0H/0M)` (Tier 2: 2 distinct families on standard `lib/`/`ext/`/`tools/`/`tests/`/`*.lean`)
+  - `Reviewed-By: muse (0C/0H/0M)` (Tier 1: 1 distinct family on `docs/`/`*.svg`/non-Tier-3 mechanical moves)
 - **Install & Run Mechanical Hooks (`make install-hooks`, `make check-pre-push`):** `make install-hooks` installs immutable hook copies, the full 4-binary toolchain (`alien-compiler`/`alien`/`alien-run`/`alien-fmt`), and a trusted `lib/`+`tools/scripts/` snapshot outside the working tree under the absolute path `$(cd "$(git rev-parse --git-common-dir)" && pwd)/alien-trusted-hooks.d/v-*`, smoke-tests under `PATH=/usr/bin:/bin`, and sets `--worktree`-aware `core.hooksPath` there.
   - `.githooks/pre-commit` (`--staged`): immediately blocks convertible non-`.aln` net LOC and net byte
     growth per tree/subtree bucket (`ext/<subdir>/`, `examples/<app>/`, `tests/<suite>/`, `lib/`, `tools/`,
@@ -144,7 +149,7 @@ Before declaring any workstream, subsystem, or pillar mature, ALL 4 gates must p
    `docs/why-alien-is-fast.md`, the owning `canonical docs/*.md guides`, `bench/<domain>/README.md`, and
    `docs/rendered/`, and pass both `./tools/scripts/update-bench-docs.aln --check` and
    `./tools/scripts/sync-doc-links.aln --check`.
-3. **Universal 3-Frontier-LLM Adversarial Audit + Big-O Gate:** Independent read-only red-team approval (`0C/0H/0M`) from Gemini (`gemini-4-neon`), OpenAI, and Claude Opus over the final diff, sealing every valid finding with regression tests and fresh verification.
+3. **Universal 3-Frontier-LLM Adversarial Audit + Big-O Gate:** Independent read-only red-team approval (`0C/0H/0M`) from 3 distinct designated families (`gemini-4-neon`, `claude-opus-5-6`, and `gpt-6.2-sol` or `muse`; on crypto paths, OpenAI is excluded so the panel is strictly `{Gemini, Claude, Muse}`: `gemini-4-neon, claude-opus-5-6, muse`) over the final diff, sealing every valid finding with regression tests and fresh verification.
 4. **Full Build, Fixed-Point, Test, Proof & Hygiene Gate:** Stage-2 == Stage-3 fixed point (if `src/`
    changed), `make check-perf-guard` green, domain/sanitizer/E2E suites green (honest `[SKIP]` only for
    missing optional tools/hardware), Mobile Safari on iOS Simulator check for web/Wasm demos where
@@ -155,11 +160,13 @@ Before declaring any workstream, subsystem, or pillar mature, ALL 4 gates must p
 ## 7. GitHub Pull Requests & Issues Triage Policy
 
 - **Split Oversized PRs:** Warmly thank contributors whose PR spans unrelated subsystems or exceeds reliable line-by-line review size, explain the reviewability concern, and ask them to split it into focused self-contained PRs.
-- **Full Verification & 3-Model Audit on Every New or Updated PR:** Verify locally in an isolated worktree
-  (build, tests, `alien-fmt --check`, ASCII, `STRICT_IP_HITS=0`) and run the 3-family panel
-  (`gemini-4-neon`, `claude-opus-5-6`, `gpt-6.3-astra`) checking correctness, security, edge cases, Big-O,
-  bloat, test coverage, and Alien coding rules on every new or updated PR. Merge (preserving full
-  contributor attribution) only once all 3 approve (`0C/0H/0M`), local verification passes, and CI is green.
+- **Full Verification & Tiered Multi-Family Audit on Every New or Updated PR:** Verify locally in an
+  isolated worktree (build, tests, `alien-fmt --check`, ASCII, `STRICT_IP_HITS=0`) and run the required
+  panel from the 4-family allowlist (`gemini-4-neon`, `claude-opus-5-6`, `gpt-6.2-sol`, `muse`; on crypto
+  paths, OpenAI is excluded so Tier 3 uses `gemini-4-neon`, `claude-opus-5-6`, `muse`) checking correctness,
+  security, edge cases, Big-O, bloat, test coverage, and Alien coding rules on every new or updated PR.
+  Merge (preserving full contributor attribution) only once the required panel approves (`0C/0H/0M`), local
+  verification passes, and CI is green.
 - **External PR Fix-and-Merge Rule:** When an external contributor submits a PR whose direction is sound and
   the 3-LLM adversarial review identifies straightforward, self-contained issues to fix (security hardening,
   edge-case guards, formatting, tests, or manifest wiring), fix them directly on the PR or merge commit

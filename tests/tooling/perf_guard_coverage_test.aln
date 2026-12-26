@@ -264,18 +264,18 @@
 ;; Verifies one protected path requires unanimous 3-LLM review (fails with 1-LLM, passes with 3-LLM).
 (def- test-3llm-one ((root str) (td str) (base str) (rel str) (body str) (fails i64)) -> i64 (!io !fs !exec)
   (let* ((r1 "Reviewed-By: claude-opus-5-6 (0C/0H/0M)")
-         (r3 "Reviewed-By: gemini-4-neon, claude-opus-5-6, gpt-6.3-astra (0C/0H/0M)")
+         (r3 "Reviewed-By: gemini-4-neon, claude-opus-5-6, muse (0C/0H/0M)")
          (_0 (reset-base td base)) (_w1 (wr td rel body))
          (c1 (commit-all td (cat "touch " rel "\n\n" r1)))
-         (f1 (expect-pre-push root td (list "--base" base "--head" c1 "--trusted-ref" base) 1 "3-LLM scope requires exact designated panel" (cat "1-LLM rejected on " rel) fails))
+         (f1 (expect-pre-push root td (list "--base" base "--head" c1 "--trusted-ref" base) 1 "requires 3 distinct designated panel families" (cat "1-LLM rejected on " rel) fails))
          (_1 (reset-base td base)) (_w2 (wr td rel body))
          (c3 (commit-all td (cat "touch " rel "\n\n" r3))))
     (expect-pre-push root td (list "--base" base "--head" c3 "--trusted-ref" base) 0 "[PASS] check_pre_push" (cat "3-LLM accepted on " rel) f1)))
 
 ;; End-to-end R2 hook tests: non-bench/ shared workload move/delete, unrelated file delete, perf_guard_verdict.aln deletion protection, and GIT_LITERAL_PATHSPECS=1.
 (def- test-pre-push-hook-r2 ((root str) (td str) (base str) (fails i64)) -> i64 (!io !fs !exec)
-  (let* ((r1 "Reviewed-By: claude-opus-5-6 (0C/0H/0M)")
-         (r3 "Reviewed-By: gemini-4-neon, claude-opus-5-6, gpt-6.3-astra (0C/0H/0M)")
+  (let* ((r2 "Reviewed-By: gemini-4-neon, muse (0C/0H/0M)")
+         (r3 "Reviewed-By: gemini-4-neon, claude-opus-5-6, muse (0C/0H/0M)")
          (ws "examples/web/starter_api.aln") (vd "tools/scripts/perf_guard_verdict.aln")
          (want-ws (cat "not a tracked regular file: " ws)) (want-vd (cat "forbidden deletion of " vd))
          ;; (e1) Staged git rm of non-bench/ bound workload source fails closed:
@@ -288,7 +288,7 @@
          ;; (f) Unrelated file deletion passes on both --staged and <base>..<head>:
          (_2 (reset-base td base)) (_rm2 (git-ok td (list "rm" "-q" "lib/extra.aln")))
          (f3 (expect-pre-push root td (list "--staged" "--trusted-ref" base) 0 "[PASS] check_pre_push" "staged unrelated delete passes" f2))
-         (cdel (commit-all td (cat "drop unused extra\n\n" r1)))
+         (cdel (commit-all td (cat "drop unused extra\n\n" r2)))
          (f4 (expect-pre-push root td (list "--base" base "--head" cdel "--trusted-ref" base) 0 "[PASS] check_pre_push" "committed unrelated delete passes" f3))
          ;; (g) Deleting tools/scripts/perf_guard_verdict.aln blocked on both --staged and <base>..<head>:
          (_3 (reset-base td base)) (_rm3 (git-ok td (list "rm" "-q" vd)))
@@ -310,7 +310,8 @@
   (sh/with-temp-dir "pg-cov-hook-"
     (lambda ((td str)) -> i64
       (let* ((r1 "Reviewed-By: claude-opus-5-6 (0C/0H/0M)")
-             (r3 "Reviewed-By: gemini-4-neon, claude-opus-5-6, gpt-6.3-astra (0C/0H/0M)")
+             (r2 "Reviewed-By: gemini-4-neon, muse (0C/0H/0M)")
+             (r3 "Reviewed-By: gemini-4-neon, claude-opus-5-6, muse (0C/0H/0M)")
              (base (seed-hook-repo root td))
              (sc "tools/scripts/check_perf_guard_coverage.aln") (eng "tools/scripts/perf_guard/coverage.aln")
              (sc-txt (read-file (sh/path-join td sc))) (eng-txt (read-file (sh/path-join td eng)))
@@ -331,10 +332,13 @@
                          (wr td (cov/manifest-path) (hook-manifest "(\"aaa\" stdlib-rollup)\n"))))
              (cc1 (commit-all td (cat "add bound suite\n\n" r3)))
              (f3 (expect-pre-push root td (list "--base" base "--head" cc1 "--trusted-ref" base) 0 "[PASS] check_pre_push" "properly bound suite passes pre-push" f2))
-             ;; (c2) Unrelated lib/ edit passes with 1-LLM review and zero coverage failure:
+             ;; (c2) Unrelated lib/ edit rejects 1-LLM (Tier 2) and passes with 2-family review:
              (_r2 (reset-base td base)) (_wc2 (wr td "lib/plain.aln" ";; updated\n"))
-             (cc2 (commit-all td (cat "plain edit\n\n" r1)))
-             (f4 (expect-pre-push root td (list "--base" base "--head" cc2 "--trusted-ref" base) 0 "[PASS] check_pre_push" "unrelated lib edit passes pre-push" f3))
+             (cc2-1 (commit-all td (cat "plain edit\n\n" r1)))
+             (f3b (expect-pre-push root td (list "--base" base "--head" cc2-1 "--trusted-ref" base) 1 "Tier 2" "1-LLM rejected on Tier 2 lib edit" f3))
+             (_r2b (reset-base td base)) (_wc2b (wr td "lib/plain.aln" ";; updated\n"))
+             (cc2 (commit-all td (cat "plain edit\n\n" r2)))
+             (f4 (expect-pre-push root td (list "--base" base "--head" cc2 "--trusted-ref" base) 0 "[PASS] check_pre_push" "unrelated lib edit passes pre-push" f3b))
              ;; (d) Staged unmapped suite and staged manifest deletion both fail closed:
              (_r3 (reset-base td base)) (_wd1 (wr td "bench/rogue_st/x.aln" ";; st\n")) (_ad1 (git-ok td (list "add" "bench/rogue_st/x.aln")))
              (f5 (expect-pre-push root td (list "--staged" "--trusted-ref" base) 1 "perf-guard-coverage: bench/rogue_st/ has no entry" "staged unmapped suite blocked" f4))

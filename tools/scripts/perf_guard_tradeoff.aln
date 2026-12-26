@@ -14,6 +14,11 @@
           validate-commit-perf-trailers-ex validate-commit-perf-trailers-bud validate-perf-exempts-cli
           whole-binary-size-metric-p compiler-self-size-metric-p priced-raise-needs-tf-p report-row compiler-size-amendment-err
           int-le-eps-bp-p f64-le-eps-bp-p designated-panel-bit designated-panel-p
+          family-mask-count family-mask-names reviewer-token-bits parse-one-review-trailer
+          eval-review-trailers check-review-tier check-review-tier-ex
+          has-ctl-ws-p raw-review-ctl-err raw-log-has-modify-p
+          crypto-no-openai-path-p any-crypto-no-openai-p move-bag-key
+          release-path-p template-hook-p bench-data-doc-p review-tier-for-path classify-review-paths
           parse-perf-policy-changes parse-maint-approvals parse-budget-reconciles)
   (import str :as s)
   (import sjson :as js)
@@ -932,25 +937,540 @@
       (let ((b (at s0 i)))
         (ascii-lower-tf s0 (fx+ i 1) n
           (strbuf-push-byte! sb (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))))))
-  ;; Canonicalizes allowlisted frontier reviewer ID `r` (parity with check_pre_push.aln
-  ;; reviewer-token-bits, resolving neon/opus/sol), returning "" if unknown.
-  (def- canonical-reviewer-id ((r str)) -> str
-    (let* ((tr (s/trim r))
-           (tk (ascii-lower-tf tr 0 (len tr) (strbuf-new (len tr)))))
+  ;; Returns an ASCII-lowercased copy of string `s0` in O(N).
+  (def- lower-ascii ((s0 str)) -> str (ascii-lower-tf s0 0 (len s0) (strbuf-new (len s0))))
+  ;; True when string `p` starts with any prefix in `pfxs`.
+  (def- starts-any-p ((p str) (pfxs (list str))) -> bool
+    (cond ((null pfxs) nil) ((s/starts-with p (car pfxs)) t) (t (starts-any-p p (cdr pfxs)))))
+  ;; True when string `p` contains any substring in `subs`.
+  (def- contains-any-p ((p str) (subs (list str))) -> bool
+    (cond ((null subs) nil) ((s/contains p (car subs)) t) (t (contains-any-p p (cdr subs)))))
+  ;; Splits raw byte string `s0` on single delimiter byte `sep` in O(N).
+  (def- split-byte-tf ((s0 str) (sep i64) (i i64) (n i64) (acc (list str))) -> (list str)
+    (if (fx>= i n)
+      (reverse acc)
+      (let ((z (bytes-find-byte-in s0 i n sep)))
+        (if (fx< z 0)
+          (reverse (cons (sub s0 i n) acc))
+          (split-byte-tf s0 sep (fx+ z 1) n (cons (sub s0 i z) acc))))))
+  ;; Returns last index of '/' in `p[0..i]`, or -1 when absent.
+  (def- cut-slash ((p str) (i i64)) -> i64
+    (cond ((fx< i 0) -1) ((fx= (at p i) 47) i) (t (cut-slash p (fx- i 1)))))
+  ;; Returns the basename component of slash-separated repo path `p`.
+  (def- path-base-tf ((p str)) -> str
+    (let ((i (cut-slash p (fx- (len p) 1)))) (if (fx< i 0) p (sub p (fx+ i 1) (len p)))))
+  ;; True when `e[i..n)` consists strictly of `[a-z0-9_]`.
+  (def- topic-word-p ((e str) (i i64) (n i64)) -> bool
+    (or (fx>= i n)
+        (let ((c (at e i)))
+          (and (or (and (fx>= c 97) (fx<= c 122)) (fx= c 95) (and (fx>= c 48) (fx<= c 57)))
+               (topic-word-p e (fx+ i 1) n)))))
+  ;; True when directory name `e` is a valid `<topic>_mods` topic folder (parity with `devtools.mod_path/topic-p`).
+  (def- topic-dir-p ((e str)) -> bool
+    (let ((n (len e)))
+      (and (fx> n 5) (s/ends-with e "_mods")
+           (fx>= (at e 0) 97) (fx<= (at e 0) 122) (topic-word-p e 0 n))))
+  ;; Strips a `<topic>_mods` segment immediately preceding basename: `lib/a/t_mods/b.aln -> lib/a/b.aln`.
+  (def- flatten-topic-path ((p str)) -> str
+    (let* ((i (cut-slash p (fx- (len p) 1)))
+           (j (if (fx< i 0) -1 (cut-slash p (fx- i 1)))))
+      (if (and (fx>= i 0) (topic-dir-p (sub p (fx+ j 1) i)))
+        (cat (sub p 0 (fx+ j 1)) (sub p (fx+ i 1) (len p)))
+        p)))
+  ;; True when byte `b` is lowercased ASCII alphanumeric (`[a-z0-9]`).
+  (def- lo-alnum-p ((b i64)) -> bool
+    (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 48) (fx<= b 57))))
+  ;; True when lowercased path `lo` contains exact word-boundary token `stem`
+  ;; (bounded on both sides by start/end or non-`[a-z0-9]` delimiter).
+  (def- path-has-stem-at ((lo str) (stem str) (i i64) (n i64) (sl i64)) -> bool
+    (if (fx> (fx+ i sl) n)
+      nil
+      (let ((p (string-find lo stem i)))
+        (if (fx< p 0)
+          nil
+          (let ((l-ok (or (fx= p 0) (not (lo-alnum-p (at lo (fx- p 1))))))
+                (r-ok (or (fx= (fx+ p sl) n) (not (lo-alnum-p (at lo (fx+ p sl)))))))
+            (if (and l-ok r-ok) t (path-has-stem-at lo stem (fx+ p 1) n sl)))))))
+  ;; True when lowercased path `lo` contains any exact word-boundary token in `stems`.
+  (def- path-has-any-stem-p ((lo str) (stems (list str))) -> bool
+    (cond
+      ((null stems) nil)
+      ((path-has-stem-at lo (car stems) 0 (len lo) (len (car stems))) t)
+      (t (path-has-any-stem-p lo (cdr stems)))))
+  ;; True when `lo` equals `pfx` or starts with `pfx/`, `pfx_`, or `pfx.` (boundary-safe module prefix).
+  (def- prefix-mod-p ((lo str) (pfx str)) -> bool
+    (let ((n (len lo)) (pl (len pfx)))
+      (and (fx>= n pl) (s/starts-with lo pfx)
+           (or (fx= n pl)
+               (let ((b (at lo pl))) (or (fx= b 47) (fx= b 95) (fx= b 46)))))))
+  ;; True when `lo` matches any boundary-safe module prefix in `pfxs`.
+  (def- prefix-mod-any-p ((lo str) (pfxs (list str))) -> bool
+    (cond ((null pfxs) nil) ((prefix-mod-p lo (car pfxs)) t) (t (prefix-mod-any-p lo (cdr pfxs)))))
+  ;; Computes byte-exact case-sensitive top-level area (`<first-dir>` or `"."` for root files).
+  (def- path-top-area ((p str)) -> str
+    (let ((sl (bytes-find-byte-in p 0 (len p) 47)))
+      (if (fx<= sl 0) "." (sub p 0 sl))))
+  ;; Computes byte-exact case-sensitive file extension (from last `.` in basename, or `""`).
+  (def- path-ext-exact ((p str)) -> str
+    (let* ((base (path-base-tf p)) (dot (s/last-index-of base ".")))
+      (if (fx<= dot 0) "" (sub base dot (len base)))))
+  ;; Encodes string `s0` with an unambiguous decimal length prefix (`<len>:<bytes>`).
+  (def- len-tag ((s0 str)) -> str (cat (str (len s0)) ":" s0))
+  ;; Builds injective length-prefixed multiset key binding path tier, byte-exact top-level area,
+  ;; byte-exact extension, file mode, and blob SHA (collision-proof across case and delimiter bytes).
+  (def move-bag-key ((p str) (p-tier i64) (mode str) (sha str)) -> str
+    (cat (str p-tier) ":" (len-tag (path-top-area p)) ":" (len-tag (path-ext-exact p)) ":" (len-tag mode) ":" sha))
+  ;; True when `m` is a canonical non-zero Git tree entry mode (`100644`, `100755`, `120000`, `160000`).
+  (def- valid-git-mode-p ((m str)) -> bool
+    (mem-str-p m (list "100644" "100755" "120000" "160000")))
+  ;; True when `s0[i..n)` consists of exact lowercase ASCII hex digits (`[0-9a-f]`).
+  (def- hex-lo-digits-p ((s0 str) (i i64) (n i64)) -> bool
+    (cond ((fx>= i n) t)
+          ((let ((b (at s0 i)))
+             (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 97) (fx<= b 102))))
+           (hex-lo-digits-p s0 (fx+ i 1) n))
+          (t nil)))
+  (def- hex40-lo-p ((s0 str)) -> bool (and (fx= (len s0) 40) (hex-lo-digits-p s0 0 40)))
+  ;; True when `s0` is the all-zero 40-hex Git null OID.
+  (def- zero-oid-tf-p ((s0 str)) -> bool (equal s0 "0000000000000000000000000000000000000000"))
+  ;; Strips leading LF (byte 10) characters emitted before `:` by `git log --format= --raw -z`.
+  (def- strip-lead-lf ((s0 str) (i i64) (n i64)) -> str
+    (cond
+      ((and (fx< i n) (fx= (at s0 i) 10)) (strip-lead-lf s0 (fx+ i 1) n))
+      ((fx= i 0) s0)
+      (t (sub s0 i n))))
+  ;; True when one `git log --raw --no-abbrev --no-renames -z` pair `(m0, p)` is a strictly well-formed
+  ;; pure add (`A`: 000000/zero -> canonical Git mode/non-zero) or pure delete (`D`) on a non-empty path.
+  (def- raw-log-pure-ad-p ((m0 str) (p str)) -> bool
+    (let ((ml (len m0)))
+      (and (fx> (len p) 0) (fx= ml 98) (fx= (at m0 0) 58)
+           (fx= (at m0 7) 32) (fx= (at m0 14) 32) (fx= (at m0 55) 32) (fx= (at m0 96) 32)
+           (let ((old-m (sub m0 1 7)) (new-m (sub m0 8 14))
+                 (old-s (sub m0 15 55)) (new-s (sub m0 56 96)) (st (sub m0 97 98)))
+             (and (hex40-lo-p old-s) (hex40-lo-p new-s)
+                  (or (and (equal st "A") (equal old-m "000000") (zero-oid-tf-p old-s)
+                           (valid-git-mode-p new-m) (not (zero-oid-tf-p new-s)))
+                      (and (equal st "D") (equal new-m "000000") (zero-oid-tf-p new-s)
+                           (valid-git-mode-p old-m) (not (zero-oid-tf-p old-s)))))))))
+  ;; Tail-recursively scans NUL-split `git log --format= --raw --no-abbrev --no-renames --diff-merges=first-parent -z`
+  ;; records across EVERY commit in a range (including merged side branches); returns true (refusing mechanical-move
+  ;; downgrade) on any non-A/D modification, repeated path touch, or malformed mode/OID/status/path (fail-closed).
+  (def- raw-log-mod-loop ((recs (list str)) (seen (map str bool))) -> bool
+    (if (null recs)
+      nil
+      (let ((m0 (strip-lead-lf (car recs) 0 (len (car recs)))))
+        (cond
+          ((fx= (len m0) 0) (raw-log-mod-loop (cdr recs) seen))
+          ((null (cdr recs)) t)
+          (t (let ((p (car (cdr recs))))
+               (if (or (not (raw-log-pure-ad-p m0 p)) (has seen p))
+                 t
+                 (raw-log-mod-loop (cdr (cdr recs)) (put seen p t)))))))))
+  ;; True when per-commit raw log records contain any in-range modification, repeated path touch, or malformed record.
+  (def raw-log-has-modify-p ((recs (list str))) -> bool (raw-log-mod-loop recs (make-map)))
+  ;; ===========================================================================
+  ;; Unified Review Policy: 4-family allowlist {Gemini:1, Claude:2, OpenAI:4, Muse:8}
+  ;; and fail-closed Tiered 3 / 2 / 1 path classifier (single source of truth)
+  ;; ===========================================================================
+  ;; Distribution entrypoints and packaging metadata stay Tier 3, text-only, and symlink-free.
+  (def release-path-p ((p str)) -> bool
+    (let ((lo (lower-ascii p)))
+      (or (equal lo "install.sh") (equal lo "install.ps1") (s/starts-with lo "packaging/"))))
+  ;; Canonical template Git hooks under `tools/repo-template/.githooks/`.
+  (def template-hook-p ((p str)) -> bool
+    (let ((lo (lower-ascii p)))
+      (or (equal lo "tools/repo-template/.githooks/pre-commit")
+          (equal lo "tools/repo-template/.githooks/pre-push"))))
+  ;; True when `p` is a generated benchmark result/summary/chart/README output under `bench/`
+  ;; (outside `bench/perf_guard/` and `bench/verify/`), excluding fixtures/goldens/oracles/pins/configs/specs/schemas and audited ML scorecards.
+  (def bench-data-doc-p ((p str)) -> bool
+    (let* ((lo (lower-ascii p)) (base (path-base-tf lo)))
+      (and (s/starts-with lo "bench/") (not (s/starts-with lo "bench/perf_guard/"))
+           (not (s/starts-with lo "bench/verify/")) (not (s/contains lo "fixture"))
+           (not (s/contains lo "golden")) (not (s/contains lo "oracle"))
+           (not (s/contains lo "pin")) (not (s/contains lo "config"))
+           (not (s/contains lo "/spec/")) (not (s/contains lo "/specs/"))
+           (not (s/contains lo "/schema/"))
+           (or (equal base "readme.md") (s/ends-with base ".svg")
+               (and (s/ends-with base ".json") (not (s/contains base "spec"))
+                    (not (s/contains base "schema"))
+                    (not (and (s/starts-with lo "bench/ml/") (s/starts-with base "results_")))
+                    (or (equal base "results.json") (s/ends-with base "_results.json")
+                        (s/ends-with base "_summary.json") (s/ends-with base "_report.json")
+                        (s/ends-with base "_measurements.json") (s/contains base "_timings")))))))
+  ;; True when `p` (raw) / `lo` (lowercased) is a crypto/TLS/QUIC/keystore/JWT Lean proof under `bench/verify/`.
+  ;; Matches CamelCase/prefix proof names (`OsNetTls*`, `OsNetQuic*`, `OsKeystore*`, `OsBootKeystore*`,
+  ;; `AcrQuic*`, `QuicH2*`, `jwt_checked/`) without false-matching `OsBootCtlSafety`, `TreeShake*`, or `FlashAttn*`.
+  (def- verify-crypto-lean-p ((p str) (lo str)) -> bool
+    (and (s/starts-with lo "bench/verify/") (s/ends-with lo ".lean")
+         (or (starts-any-p lo
+               (list "bench/verify/crypto/" "bench/verify/tls13_checked/"
+                     "bench/verify/quic_checked/" "bench/verify/ssh_checked/"
+                     "bench/verify/x509_checked/" "bench/verify/cose_checked/"
+                     "bench/verify/asn1_checked/" "bench/verify/pem_checked/"
+                     "bench/verify/vault/" "bench/verify/jwt_checked/"
+                     "bench/verify/os/net/osnettls" "bench/verify/os/net/osnetquic"
+                     "bench/verify/os/oskeystore" "bench/verify/os/typed_extract/osbootkeystore"
+                     "bench/verify/acr/acrquic" "bench/verify/acr/quich2"))
+             (and (not (s/contains lo "rnnoise"))
+                  (or (contains-any-p lo
+                        (list "crypto" "tls13" "nettls" "mtls" "quic" "keystore" "keychain" "jwt" "jwks" "webauth"
+                              "noise" "aead" "hpke" "hmac" "sha1" "sha256" "sha512" "sha3" "blake2" "blake3"
+                              "ed25519" "x25519" "25519" "p256" "chacha" "poly1305" "ghash" "hkdf" "mldsa" "mlkem"
+                              "slhdsa" "modexp" "pqc" "x509" "ssh" "argon2" "cose" "wpa3" "vault" "seal" "boot_sig"))
+                      (s/contains p "Tls") (s/contains p "Sha1") (s/contains p "Sha2") (s/contains p "Sha3")
+                      (path-has-any-stem-p lo (list "tls" "sha" "aes" "siv")))))))
+  ;; True when raw `p` / lowercased `lo` is a crypto/TLS/QUIC/Noise/sealing/keychain/auth-crypto path
+  ;; subject to the mandatory no-OpenAI crypto panel rule (`{Gemini, Claude, Muse}`, zero OpenAI bit 4).
+  (def- crypto-no-openai-at-p ((p str) (lo str)) -> bool
+    (or (verify-crypto-lean-p p lo)
+        (prefix-mod-any-p lo
+          (list "lib/crypto" "lib/net/tls" "lib/net/quic" "lib/net/noise"
+                "lib/tls" "lib/quic" "lib/noise" "lib/x509" "lib/ssh"
+                "lib/age" "lib/argon2" "lib/asn1" "lib/bech32" "lib/cose" "lib/pem"
+                "lib/jwt" "lib/mvc/auth" "lib/mvc/session" "lib/mvc/app" "lib/mvc/storage_core"
+                "lib/acr_tls" "lib/acr_quic" "lib/acr_grpc_tls" "lib/acr_http_tls"
+                "lib/db_mobile/seal" "lib/db_mobile/profile_seal"
+                "lib/db/backup_enc" "lib/db/acr_mtls"
+                "lib/os/boot_mods/boot_sig" "lib/os/boot_mods/boot_ops_v2"
+                "lib/os/net_mods/net_cert" "lib/os/time_auth"
+                "lib/os/svc_mods/comms_store"
+                "lib/os/svc_mods/pkg_sandbox" "lib/os/pkg_install"
+                "lib/os/svc_mods/keychain" "lib/os/rng" "lib/os/net_radio_mods/net_wpa3"
+                "lib/os/hal_mods/hal_otp" "lib/os/hal_mods/hal_tpm" "lib/os/vault"
+                "lib/web/tls" "lib/web/auth" "lib/web/oidc" "lib/web/webhook"
+                "tools/alienkey"))
+        (starts-any-p lo
+          (list "lib/webauth" "lib/browser/webauthn" "tools/crypto/"
+                "bench/verify/crypto/" "bench/verify/tls13_checked/"
+                "bench/verify/quic_checked/" "bench/verify/ssh_checked/"
+                "bench/verify/x509_checked/" "bench/verify/cose_checked/"
+                "bench/verify/asn1_checked/" "bench/verify/pem_checked/"
+                "bench/verify/vault/" "bench/verify/jwt_checked/"))
+        (mem-str-p lo (list "lib/ct.aln" "lib/web/mw.aln"))
+        (and (or (s/starts-with lo "lib/") (s/starts-with lo "src/")
+                 (s/starts-with lo "ext/") (s/starts-with lo "tools/"))
+             (path-has-any-stem-p lo
+               (list "crypto" "tls" "tls13" "mtls" "quic" "noise" "aead" "hpke"
+                     "keychain" "keystore" "vault" "seal" "wpa3" "backup_enc"
+                     "kdf" "x509" "ssh" "argon2" "cose" "alienkey"
+                     "hmac" "modexp" "sha1" "sha256" "sha512" "sha3" "blake2b" "blake3" "siv"
+                     "aes" "ed25519" "x25519" "p256" "chacha20" "poly1305" "ghash" "hkdf"
+                     "mldsa" "mlkem" "slhdsa" "jwt" "jwks" "webauth" "boot_sig"
+                     "signature" "certificate")))))
+  ;; True when repo path `p` (raw or topic-flattened) requires the no-OpenAI crypto panel.
+  (def crypto-no-openai-path-p ((p str)) -> bool
+    (let* ((lo (lower-ascii p)) (fp (flatten-topic-path p)) (flo (lower-ascii fp)))
+      (or (crypto-no-openai-at-p p lo)
+          (and (not (equal fp p)) (crypto-no-openai-at-p fp flo)))))
+  ;; True when ANY path in `paths` triggers the no-OpenAI crypto panel rule (mixed-path retention).
+  (def any-crypto-no-openai-p ((paths (list str))) -> bool
+    (cond ((null paths) nil) ((crypto-no-openai-path-p (car paths)) t) (t (any-crypto-no-openai-p (cdr paths)))))
+  ;; True when lowercased path `lo` is an auth/security/crypto module under `lib/web/`
+  ;; (non-auth web modules like `html.aln`, `cache_core.aln`, `http_cond.aln` stay Tier 2).
+  (def- tier3-web-security-p ((lo str)) -> bool
+    (and (s/starts-with lo "lib/web/")
+         (or (equal lo "lib/web/mw.aln")
+             (starts-any-p lo (list "lib/web/auth" "lib/web/oidc" "lib/web/tls_"
+                                    "lib/web/live_acr" "lib/web/alien_passkey" "lib/web/webhook"))
+             (path-has-any-stem-p lo
+               (list "auth" "oidc" "oauth" "csrf" "session" "jwt" "cookie" "webhook" "ssrf"
+                     "cors" "csp" "tls" "crypto" "acr" "passkey" "webauth" "aead" "hpke" "hmac")))))
+  ;; True when raw `p` / lowercased `lo` is a Tier 3 crypto/security/auth/sandbox/TLS/QUIC/Noise/ACR module.
+  (def- tier3-security-lib-p ((p str) (lo str)) -> bool
+    (or (crypto-no-openai-at-p p lo)
+        (tier3-web-security-p lo)
+        (starts-any-p lo
+          (list "lib/acr_" "lib/acr/" "lib/db/acr_" "lib/db/vector_acr"
+                "lib/dw/aql_session" "lib/mvc/auth_" "lib/mvc/privacy"
+                "lib/mvc/session" "lib/mvc/test_acr" "lib/privacy/" "lib/audio_rt/cert"
+                "lib/browser/net_tab_access" "lib/browser/sec_" "lib/browser/verify_sec"
+                "lib/browser/webauthn" "lib/browser/session" "lib/browser/cors" "lib/browser/csp"
+                "lib/webauth" "lib/security/" "lib/auth/" "lib/sandbox" "lib/jwt_"
+                "lib/os/svc_mods/vfs_cap" "lib/os/svc_mods/pkg_sandbox" "lib/os/ui_caps"))
+        (and (or (s/starts-with lo "lib/") (s/starts-with lo "ext/"))
+             (not (s/starts-with lo "lib/web/"))
+             (path-has-any-stem-p lo
+               (list "crypto" "security" "auth" "sandbox" "tls" "tls13" "mtls"
+                     "quic" "noise" "acr" "vault" "keystore" "keychain" "cert"
+                     "x509" "webauth" "ssh" "kdf" "aead" "hpke" "jwt" "oidc"
+                     "oauth" "csrf" "session" "cookie" "cors" "csp" "seal"
+                     "wpa3" "backup_enc" "hmac" "modexp" "sha1" "sha256" "sha512"
+                     "blake2b" "siv" "aes" "ed25519" "x25519" "chacha20" "poly1305"
+                     "hkdf" "mldsa" "mlkem")))
+        (and (or (s/starts-with lo "lib/os_") (s/starts-with lo "lib/os/"))
+             (or (path-has-any-stem-p lo
+                   (list "access" "policy" "session" "sessions" "authz" "sig" "tpm" "otp" "entropy"
+                         "rng" "dnssec" "sec" "vfs_cap" "ui_caps" "keychain" "wpa3"))
+                 (contains-any-p lo
+                   (list "secure_boot" "boot_signature" "svc_secret" "certs"
+                         "/sec" "_sec" "_sig" "/cert"))))))
+  ;; Everything under `bench/verify/` is Tier 3 EXCEPT non-crypto `*.lean` and `*.md`
+  ;; (automatically covers `*_mutants.sexp`, `*.pins`, manifests, C checkers, & extensionless verifiers).
+  (def- tier3-verify-tooling-p ((lo str)) -> bool
+    (and (s/starts-with lo "bench/verify/")
+         (not (or (s/ends-with lo ".lean") (s/ends-with lo ".md")))))
+  ;; True when repo path `p` requires Tier 3 review (3 distinct designated panel families).
+  (def- tier3-path-at-p ((p str)) -> bool
+    (let ((lo (lower-ascii p)))
+      (or (release-path-p lo) (template-hook-p lo) (tier3-security-lib-p p lo) (tier3-verify-tooling-p lo)
+          (starts-any-p lo
+            (list "src/" ".githooks/" ".github/" "tools/ci/" "tools/repo-template/"
+                  "tools/crypto/" "tools/alienkey" "tools/scripts/release/"
+                  "tools/scripts/perf_guard_" "tools/scripts/perf_guard/"
+                  "tools/scripts/check_perf_guard" "tools/scripts/pre_push/"
+                  "tools/scripts/sync_doc_" "tools/scripts/ml_guard/"
+                  "tools/scripts/history/bench_history"
+                  "lib/perf_guard_" "lib/devtools/perf_guard_" "lib/devtools/mod_path"
+                  "bench/perf_guard/" "bench/history/perf_guard"))
+          (and (or (s/starts-with lo "tools/scripts/") (s/starts-with lo "scripts/"))
+               (s/contains lo "release"))
+          (mem-str-p lo
+            (list "makefile" "gnumakefile" "lib/non_aln_scope.aln" "lib/topic-folders"
+                  "lib/devtools/ci_coverage.aln"
+                  "tools/scripts/check_pre_push.aln" "tools/scripts/bisect_perf_guard.aln"
+                  "tools/scripts/check-lean-extraction.aln" "tools/scripts/check-test-hygiene.aln"
+                  "tools/scripts/check-ml-rt-size.aln" "tools/scripts/check-oss-hygiene.aln"
+                  "tools/scripts/check-pure-aln-gpu.aln" "tools/scripts/deploy_oss_playground.aln"
+                  "tools/scripts/sync-doc-links.aln")))))
+  ;; Classifies a single unflattened path into Tier 3, 2, 1, or 0 (fail-closed default: Tier 2).
+  (def- review-tier-at ((p str)) -> i64
+    (let ((lo (lower-ascii p)))
       (cond
-        ((equal tk "neon") "gemini-4-neon")
-        ((equal tk "opus") "claude-opus-5-6")
-        ((equal tk "sol") "gpt-6.2-sol")
-        ((fx> (designated-panel-bit tk) 0) tk)
-        ((mem-str-p tk (list "gemini-4-carbon" "gemini-4-argon" "gemini-3.8-flash"
-                             "claude-opus-5" "claude-opus-4-8" "claude-opus-4-7"
-                             "claude-sonnet-5-5" "claude-sonnet-5" "gpt-5.6-sol")) tk)
-        (t ""))))
-  ;; Maps canonical reviewer ID `c` to its designated 3-LLM panel family through
-  ;; the shared `designated-panel-bit` seat rule, or "" when it fills no seat.
+        ((fx= (len lo) 0) 2)
+        ((tier3-path-at-p p) 3)
+        ((bench-data-doc-p lo) 0)
+        ((or (s/starts-with lo "docs/")
+             (and (or (s/ends-with lo ".md") (s/ends-with lo ".svg"))
+                  (not (s/starts-with lo "bench/")))) 1)
+        (t 2))))
+  ;; Classifies repo path `p` into Tier 3 (3 families), Tier 2 (2 families), Tier 1 (1 family),
+  ;; or Tier 0 (narrow generated bench data refresh); topic folders never lower the tier.
+  (def review-tier-for-path ((p str)) -> i64
+    (let* ((t1 (review-tier-at p)) (fp (flatten-topic-path p))
+           (t2 (if (equal fp p) t1 (review-tier-at fp))))
+      (if (fx> t2 t1) t2 t1)))
+  ;; Tail-recursively computes `#(max-tier trigger-path)` across all paths in `ps`.
+  (def- classify-paths-loop ((ps (list str)) (best i64) (trig str)) -> (vec any)
+    (if (null ps)
+      (vec best trig)
+      (let* ((p (car ps)) (tp (review-tier-for-path p)))
+        (if (fx> tp best)
+          (classify-paths-loop (cdr ps) tp p)
+          (classify-paths-loop (cdr ps) best trig)))))
+  ;; Classifies a commit's touched file set by taking the MAXIMUM tier across all touched paths,
+  ;; returning `#(max-tier trigger-path)`.
+  (def classify-review-paths ((paths (list str))) -> (vec any) (classify-paths-loop paths 0 ""))
+  ;; Counts set family bits in a 4-bit mask `{Gemini:1, Claude:2, OpenAI:4, Muse:8}`.
+  (def family-mask-count ((m i64)) -> i64
+    (fx+ (fx+ (if (fx= (fxand m 1) 0) 0 1) (if (fx= (fxand m 2) 0) 0 1))
+         (fx+ (if (fx= (fxand m 4) 0) 0 1) (if (fx= (fxand m 8) 0) 0 1))))
+  ;; Formats a 4-bit family mask `{Gemini:1, Claude:2, OpenAI:4, Muse:8}` for diagnostics.
+  (def family-mask-names ((m i64)) -> str
+    (let* ((n4 (if (fx= (fxand m 8) 0) nil (list "Muse")))
+           (n3 (if (fx= (fxand m 4) 0) n4 (cons "OpenAI" n4)))
+           (n2 (if (fx= (fxand m 2) 0) n3 (cons "Claude" n3)))
+           (n1 (if (fx= (fxand m 1) 0) n2 (cons "Gemini" n2))))
+      (if (null n1) "none" (string-join n1 ", "))))
+  ;; Strict zero-leak designated panel seat bitmask: `{Gemini:1, Claude:2, OpenAI:4, Muse:8}`.
+  ;; Bit 8 matches ONLY exact literal lowercase `"muse"` (no trimming, no uppercase, no suffix).
+  (def designated-panel-bit ((r str)) -> i64
+    (if (equal r "muse")
+      8
+      (let ((tk (lower-ascii r)))
+        (cond
+          ((mem-str-p tk (list "gemini-4-neon" "neon")) 1)
+          ((mem-str-p tk (list "claude-opus-5-6" "opus" "claude-opus-5-5")) 2)
+          ((mem-str-p tk (list "gpt-6.3-astra" "gpt-6.3-astra-aws" "gpt-6.2-sol" "sol" "gpt-6-luna" "gpt-6.1-sol")) 4)
+          (t 0)))))
+  ;; Returns `#(any-bit panel-bit)` for one untrimmed allowlisted reviewer token (callers trim comma lists).
+  ;; Designated panel seats fill both bits; secondary frontier IDs fill only `any-bit` (Tier 1/2 only).
+  (def reviewer-token-bits ((tok str)) -> (vec i64)
+    (let ((pb (designated-panel-bit tok)))
+      (if (fx> pb 0)
+        (vec pb pb)
+        (let ((tk (lower-ascii tok)))
+          (cond
+            ((mem-str-p tk (list "gemini-4-carbon" "gemini-4-argon" "gemini-3.8-flash")) (vec 1 0))
+            ((mem-str-p tk (list "claude-opus-5" "claude-opus-4-8" "claude-opus-4-7"
+                                 "claude-sonnet-5-5" "claude-sonnet-5")) (vec 2 0))
+            ((equal tk "gpt-5.6-sol") (vec 4 0))
+            (t (vec 0 0)))))))
+  ;; True when reviewer set `rs` names at least 3 distinct designated panel families from
+  ;; `{Gemini:1, Claude:2, OpenAI:4, Muse:8}`; non-panel substitutes fill no seat.
+  (def designated-panel-p ((rs (map str bool))) -> bool
+    (fx>= (family-mask-count
+            (map-fold (lambda ((m i64) (r str) (_v bool)) -> i64 (fxor m (designated-panel-bit r))) 0 rs))
+          3))
+  ;; Canonicalizes allowlisted frontier reviewer ID `r`, returning `""` if unknown (literal lowercase `muse` only).
+  (def- canonical-reviewer-id ((r str)) -> str
+    (let ((tr (s/trim r)))
+      (if (equal tr "muse")
+        "muse"
+        (let ((tk (lower-ascii tr)))
+          (cond
+            ((equal tk "muse") "")
+            ((equal tk "neon") "gemini-4-neon")
+            ((equal tk "opus") "claude-opus-5-6")
+            ((equal tk "sol") "gpt-6.2-sol")
+            ((fx> (at (reviewer-token-bits tk) 0) 0) tk)
+            (t ""))))))
+  ;; Maps canonical reviewer ID `c` to its designated panel family name, or `""` if non-panel.
   (def- panel-reviewer-family ((c str)) -> str
     (let ((b (designated-panel-bit c)))
-      (cond ((fx= b 1) "gemini") ((fx= b 2) "claude") ((fx= b 4) "gpt") (t ""))))
+      (cond ((fx= b 1) "gemini") ((fx= b 2) "claude") ((fx= b 4) "gpt") ((fx= b 8) "muse") (t ""))))
+  ;; True when string `s0[i..n)` contains any ASCII control byte (`< 32` or `127`: `\t`, `\n`, `\v`, `\f`, `\r`, etc.).
+  (def has-ctl-ws-p ((s0 str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      nil
+      (let ((b (at s0 i)))
+        (if (or (fx< b 32) (fx= b 127)) t (has-ctl-ws-p s0 (fx+ i 1) n)))))
+  ;; Trims leading/trailing ASCII space (32) and tab (9) from `s0` without touching other bytes.
+  (def- trim-sp-tab-l ((s0 str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (let ((b (at s0 i))) (or (fx= b 32) (fx= b 9)))) (trim-sp-tab-l s0 (fx+ i 1) n) i))
+  (def- trim-sp-tab-r ((s0 str) (i i64) (j i64)) -> i64
+    (if (and (fx> j i) (let ((b (at s0 (fx- j 1)))) (or (fx= b 32) (fx= b 9)))) (trim-sp-tab-r s0 i (fx- j 1)) j))
+  (def- trim-sp-tab ((s0 str)) -> str
+    (let* ((n (len s0)) (i (trim-sp-tab-l s0 0 n)) (j (trim-sp-tab-r s0 i n))) (sub s0 i j)))
+  ;; Scans ALL raw LF-split lines in `%B` commit message `msg` (catching trailers even before `# note`
+  ;; or trailing whitespace-only lines): any line whose key before `:` trims to `"reviewed-by"` must
+  ;; have no whitespace before `:`, exact single ASCII space `' '` immediately after `:`, zero ASCII
+  ;; control bytes (`< 32` or `127`), and no immediately following folded continuation line (`' '` or `'\t'`).
+  (def- scan-raw-review-lines ((ls (list str))) -> str
+    (if (null ls)
+      ""
+      (let* ((ln (car ls)) (rest (cdr ls)) (co (bytes-find-byte-in ln 0 (len ln) 58)))
+        (if (and (fx>= co 0) (equal (lower-ascii (trim-sp-tab (sub ln 0 co))) "reviewed-by"))
+          (cond
+            ((not (equal (lower-ascii (sub ln 0 co)) "reviewed-by"))
+             "Reviewed-By: whitespace before ':' forbidden in raw trailer line")
+            ((has-ctl-ws-p ln 0 (len ln))
+             "Reviewed-By: control whitespace forbidden in raw trailer line")
+            ((or (fx<= (len ln) (fx+ co 2)) (not (fx= (at ln (fx+ co 1)) 32)) (fx= (at ln (fx+ co 2)) 32))
+             "Reviewed-By: requires single ASCII space after ':' in raw trailer line")
+            ((and (pairp rest) (fx> (len (car rest)) 0)
+                  (let ((b0 (at (car rest) 0))) (or (fx<= b0 32) (fx= b0 127))))
+             "Reviewed-By: folded multi-line continuation forbidden")
+            (t (scan-raw-review-lines rest)))
+          (scan-raw-review-lines rest)))))
+  ;; Validates ALL raw lines of `%B` commit message `msg` BEFORE `git interpret-trailers` / `s/trim`.
+  (def raw-review-ctl-err ((msg str)) -> str
+    (scan-raw-review-lines (split-byte-tf msg 10 0 (len msg) nil)))
+  ;; Validates exact outcome token inside `(...)` without trimming: strictly `0C/0H/0M` or
+  ;; `0C/0H/0M/<N>L` (case-insensitive) with bounded 61-bit non-negative integer `N`.
+  (def- valid-pass-outcome-p ((inside str)) -> bool
+    (let ((lo (lower-ascii inside)))
+      (cond
+        ((equal lo "0c/0h/0m") t)
+        ((and (s/starts-with lo "0c/0h/0m/") (s/ends-with lo "l"))
+         (car (parse-nonneg-i64 (sub lo 9 (fx- (len lo) 1)))))
+        (t nil))))
+  ;; Parses comma-separated reviewer list into `#(ok any-mask panel-mask err)`, rejecting empty
+  ;; fields, unknown tokens, uppercase `MUSE`, and duplicate same-family entries.
+  (def- parse-rev-list ((xs (list str)) (amask i64) (pmask i64)) -> (vec any)
+    (if (null xs)
+      (if (fx> amask 0) (vec t amask pmask "") (vec nil 0 0 "empty reviewer list"))
+      (let ((t0 (s/trim (car xs))))
+        (if (fx= (len t0) 0)
+          (vec nil 0 0 "empty reviewer token")
+          (let* ((bs (reviewer-token-bits t0)) (ab (at bs 0)) (pb (at bs 1)))
+            (cond
+              ((fx= ab 0) (vec nil 0 0 (cat "unlisted reviewer token: " t0)))
+              ((not (fx= (fxand amask ab) 0)) (vec nil 0 0 (cat "duplicate reviewer family: " t0)))
+              (t (parse-rev-list (cdr xs) (fxor amask ab) (fxor pmask pb)))))))))
+  ;; Validates one `Reviewed-By:` trailer value against `<model>[, <model>...] (0C/0H/0M[/<N>L])`:
+  ;; rejects ANY ASCII control byte (`< 32` or `127`) BEFORE trimming, requires ASCII space (byte 32)
+  ;; immediately before `(`, preserves empty comma fields, and rejects whitespace inside `(...)`.
+  (def parse-one-review-trailer ((val str)) -> (vec any)
+    (if (has-ctl-ws-p val 0 (len val))
+      (vec nil 0 0 "Reviewed-By: control whitespace forbidden in trailer")
+      (let* ((t0 (s/trim val)) (lp (bytes-find-byte-in t0 0 (len t0) 40))
+             (rp (if (fx>= lp 0) (bytes-find-byte-in t0 (fx+ lp 1) (len t0) 41) -1)))
+        (cond
+          ((or (fx<= lp 0) (fx< rp 0) (not (fx= (fx+ rp 1) (len t0))))
+           (vec nil 0 0 (if (fx= (len t0) 0) "<empty Reviewed-By:>" (cat "malformed Reviewed-By: " t0))))
+          ((or (fx< lp 2) (not (fx= (at t0 (fx- lp 1)) 32)))
+           (vec nil 0 0 (cat "Reviewed-By: requires ASCII space before '(' in: " t0)))
+          (t (let ((lhs-raw (sub t0 0 (fx- lp 1))) (rhs (sub t0 (fx+ lp 1) rp)))
+               (if (not (valid-pass-outcome-p rhs))
+                 (vec nil 0 0 (cat "non-passing or malformed verdict: (" rhs ")"))
+                 (parse-rev-list (split-str (s/trim lhs-raw) ",") 0 0))))))))
+  ;; Extracts the value after `Reviewed-By:` from one raw trailer record without stripping control bytes.
+  (def- strip-reviewed-by-key ((rec str)) -> (vec any)
+    (cond
+      ((fx= (len rec) 0) (vec nil ""))
+      ((has-ctl-ws-p rec 0 (len rec)) (vec t rec))
+      (t (let* ((t0 (s/trim rec)) (co (bytes-find-byte-in t0 0 (len t0) 58)))
+           (cond
+             ((fx= (len t0) 0) (vec nil ""))
+             ((and (fx>= co 0) (equal (lower-ascii (s/trim (sub t0 0 co))) "reviewed-by"))
+              (vec t (s/trim (sub t0 (fx+ co 1) (len t0)))))
+             (t (vec t t0)))))))
+  ;; Tail-recursively evaluates all `Reviewed-By:` trailer records, rejecting failing verdicts,
+  ;; unlisted tokens, and duplicate same-family entries across trailers.
+  (def- eval-review-recs ((recs (list str)) (seen i64) (amask i64) (pmask i64)) -> (vec any)
+    (if (null recs)
+      (vec t seen amask pmask "")
+      (let* ((kv (strip-reviewed-by-key (car recs))) (has-rec (at kv 0)) (val (at kv 1)))
+        (if (not has-rec)
+          (eval-review-recs (cdr recs) seen amask pmask)
+          (let ((pr (parse-one-review-trailer val)))
+            (cond
+              ((not (at pr 0)) (vec nil seen amask pmask (at pr 3)))
+              ((not (fx= (fxand amask (at pr 1)) 0))
+               (vec nil seen amask pmask "duplicate reviewer family across Reviewed-By: trailers"))
+              (t (eval-review-recs (cdr recs) (fx+ seen 1) (fxor amask (at pr 1)) (fxor pmask (at pr 2))))))))))
+  ;; Evaluates RS-separated (0x1E) `Reviewed-By:` records into `#(ok seen any-mask panel-mask err)`.
+  (def eval-review-trailers ((trailer-raw str)) -> (vec any)
+    (eval-review-recs (split-byte-tf trailer-raw 30 0 (len trailer-raw) nil) 0 0 0))
+  ;; Validates RS-separated `Reviewed-By:` trailers for commit `sha` against required `tier` (0..3),
+  ;; `trigger` path/reason, and `no-openai` crypto panel flag (when true, hard-rejects OpenAI bit 4
+  ;; even if 3 approved families are present, requiring `{Gemini, Claude, Muse}`).
+  (def check-review-tier-ex ((sha str) (trailer-raw str) (tier i64) (trigger str) (no-openai bool)) -> str
+    (let ((eff-no-oai (or no-openai (crypto-no-openai-path-p trigger))))
+      (if (and (fx<= tier 0) (not eff-no-oai))
+        ""
+        (let* ((res (eval-review-trailers trailer-raw))
+               (ok (at res 0))
+               (seen (at res 1))
+               (amask (at res 2))
+               (pmask (at res 3))
+               (bad (at res 4))
+               (trig (if (fx> (len trigger) 0) trigger "<policy>"))
+               (req
+                 (cond
+                   (eff-no-oai 3)
+                   ((fx> tier 3) 3)
+                   (t tier)))
+               (eff-mask
+                 (cond
+                   (eff-no-oai (fxand pmask 11))
+                   ((fx= req 3) pmask)
+                   (t amask)))
+               (got (family-mask-count eff-mask)))
+          (cond
+            ((not ok)
+             (cat "commit " sha ": Tier " (str req) " (trigger: " trig ") requires " (str req)
+                  " distinct reviewer families; invalid or failing Reviewed-By: trailer (" bad ")"))
+            ((fx= seen 0)
+             (cat "commit " sha ": missing git Reviewed-By: trailer -- Tier " (str req)
+                  " (trigger: " trig ") requires " (str req) " distinct reviewer families, matched 0 (none)"))
+            ((and eff-no-oai (not (fx= (fxand amask 4) 0)))
+             (cat "commit " sha ": Tier 3 crypto/TLS/QUIC/Noise path (trigger: " trig
+                  ") forbids OpenAI reviewers (required panel: {Gemini, Claude, Muse} with zero OpenAI; matched: "
+                  (family-mask-names amask) ")"))
+            ((fx< got req)
+             (cat "commit " sha ": Tier " (str req) " (trigger: " trig ") requires " (str req)
+                  (if eff-no-oai
+                    " distinct designated panel families from {Gemini, Claude, Muse} (zero OpenAI; bare 'muse' only), matched "
+                    (cat (if (fx= req 3) " distinct designated panel families" " distinct reviewer families")
+                         " from {Gemini, Claude, OpenAI, Muse} (bare 'muse' only), matched "))
+                  (str got) " (" (family-mask-names eff-mask) ") in Reviewed-By:"))
+            (t ""))))))
+  ;; Validates RS-separated `Reviewed-By:` trailers for commit `sha` against required `tier` (0..3)
+  ;; and `trigger` path/reason (auto-enforces no-OpenAI rule when `trigger` is a crypto path).
+  (def check-review-tier ((sha str) (trailer-raw str) (tier i64) (trigger str)) -> str
+    (check-review-tier-ex sha trailer-raw tier trigger (crypto-no-openai-path-p trigger)))
   ;; Validates comma-separated distinct reviewer list in Perf-Exempt-Confirmed:,
   ;; returning (vec ok count panel-fam-count canon-rev-list err).
   (def- validate-confirm-reviewers ((rs (list str)) (seen (map str bool))
@@ -987,24 +1507,12 @@
   (def- check-orphan-confirms ((cf-map (map str any)) (used (map str bool)) (errs (list str))) -> (list str)
     (map-fold (lambda ((cur (list str)) (tgt str) (_v any)) -> (list str)
                 (if (has used tgt) cur (cons (cat "orphan Perf-Exempt-Confirmed: for non-exempt target: " tgt) cur))) errs cf-map))
-  ;; Shared with check_pre_push.aln: each family's primary, aliases and fallbacks fill one seat, never multiple seats.
-  (def designated-panel-bit ((r str)) -> i64 (let ((tk (string-downcase (s/trim r))))
-      (cond ((mem-str-p tk (list "gemini-4-neon" "neon")) 1)
-            ((mem-str-p tk (list "claude-opus-5-6" "opus" "claude-opus-5-5")) 2)
-            ((mem-str-p tk (list "gpt-6.3-astra" "gpt-6.3-astra-aws" "gpt-6.2-sol" "sol" "gpt-6-luna" "gpt-6.1-sol")) 4) (t 0))))
-  ;; True when reviewer set `rs` names all three designated panel seats (panel mask 7); a same-family substitute fills no seat.
-  (def designated-panel-p ((rs (map str bool))) -> bool
-    (fx= (map-fold (lambda ((m i64) (r str) (_v bool)) -> i64 (fxor m (designated-panel-bit r))) 0 rs) 7))
   ;; Tail-recursively adds canonicalized allowlisted reviewer IDs into `acc`.
   (def- add-rb-tokens ((toks (list str)) (acc (map str bool))) -> (map str bool)
     (if (null toks)
       acc
       (let ((cid (canonical-reviewer-id (car toks))))
         (add-rb-tokens (cdr toks) (if (fx> (len cid) 0) (put acc cid t) acc)))))
-  ;; Extracts distinct canonicalized allowlisted reviewer IDs from Reviewed-By: lines.
-  (def- extract-rb-reviewers-loop ((rbs (list str)) (acc (map str bool))) -> (map str bool) (if (null rbs) acc
-      (let* ((ln (s/trim (car rbs))) (lp (string-find ln "(" 0)) (lhs (if (fx>= lp 0) (s/trim (sub ln 0 lp)) ln)))
-        (extract-rb-reviewers-loop (cdr rbs) (add-rb-tokens (split-str lhs ",") acc)))))
   ;; Validates Perf-Exempt: and matching Perf-Exempt-Confirmed: lines, enforcing
   ;; designated 3-LLM panel families, Reviewed-By membership, and zero orphans.
   (def- validate-perf-exempts ((pol any) (ex-lines (list str)) (cf-map (map str any))
@@ -1120,20 +1628,28 @@
               (t t)))))
   ;; Looks up trailer key in `tmap` checking both exact key and lowercase key.
   (def- get-tmap ((tmap (map str (list str))) (k str) (lk str)) -> (list str) (cond ((has tmap lk) (get tmap lk)) ((has tmap k) (get tmap k)) (t nil)))
-  ;; True when `Reviewed-By:` verdict suffix `rhs` is exact clean `(0C/0H/0M)` or `(0C/0H/0M/<nonneg>L)` (zero C/H/M).
-  (def- clean-rb-verdict-p ((rhs str)) -> bool (let ((s0 (s/trim rhs))) (cond ((equal s0 "(0C/0H/0M)") t)
-            ((and (s/starts-with s0 "(0C/0H/0M/") (s/ends-with s0 "L)")) (car (parse-nonneg-i64 (sub s0 10 (fx- (len s0) 2))))) (t nil))))
-  ;; Strictly extracts reviewers from `Reviewed-By:` lines, failing closed on any line missing a clean `(0C/0H/0M[/NL])` verdict.
-  (def- extract-clean-rb-loop ((rbs (list str)) (acc (map str bool))) -> (pair bool any) (if (null rbs) (cons t acc)
-      (let* ((ln (s/trim (car rbs))) (lp (string-find ln "(" 0))) (if (or (fx<= lp 0) (not (clean-rb-verdict-p (sub ln lp (len ln)))))
-          (cons nil (cat "Reviewed-By: requires clean (0C/0H/0M[/NL]) verdict: " ln)) (let ((lhs (s/trim (sub ln 0 lp))))
-            (extract-clean-rb-loop (cdr rbs) (add-rb-tokens (split-str lhs ",") acc)))))))
+  ;; Strictly validates and extracts reviewers from `Reviewed-By:` lines via the unified
+  ;; `parse-one-review-trailer` gate, failing closed on unlisted tokens, duplicate families, or non-clean verdicts.
+  (def- extract-clean-rb-loop ((rbs (list str)) (amask i64) (pmask i64) (acc (map str bool))) -> (vec any)
+    (if (null rbs)
+      (vec t acc pmask "")
+      (let* ((kv (strip-reviewed-by-key (car rbs))) (val (at kv 1))
+             (pr (parse-one-review-trailer val)))
+        (cond
+          ((not (at pr 0))
+           (vec nil acc 0 (cat "Reviewed-By: requires allowlisted reviewers and clean (0C/0H/0M[/NL]) verdict (" (at pr 3) "): " val)))
+          ((not (fx= (fxand amask (at pr 1)) 0))
+           (vec nil acc 0 (cat "Reviewed-By: duplicate reviewer family across lines: " val)))
+          (t (let* ((lp (bytes-find-byte-in val 0 (len val) 40)) (lhs (s/trim (sub val 0 lp))))
+               (extract-clean-rb-loop (cdr rbs) (fxor amask (at pr 1)) (fxor pmask (at pr 2))
+                 (add-rb-tokens (split-str lhs ",") acc))))))))
   ;; CLI helper: validates `--perf-exempt`, `--perf-exempt-confirmed`, and clean `(0C/0H/0M[/NL])` `--reviewed-by` lines for `--score-tradeoff` non-advisory mode, rejecting `redefinition`/`section-transfer` as matched-workload Gate 1 bypasses; returns `(vec ok g1-map bkt-map err-msg reb-elig-map has-3llm)`.
   (def validate-perf-exempts-cli ((pol any) (ex-lines (list str)) (cf-lines (list str)) (rb-lines (list str)) (valid-ids (map str bool))) -> (vec any)
-    (let* ((cf-r (index-confirms cf-lines (make-map))) (rb-r (extract-clean-rb-loop rb-lines (make-map))))
+    (let* ((cf-r (index-confirms cf-lines (make-map))) (rb-r (extract-clean-rb-loop rb-lines 0 0 (make-map))))
       (cond ((not (at cf-r 0)) (vec nil (make-map) (make-map) (at cf-r 2) (make-map) nil))
-            ((not (car rb-r)) (vec nil (make-map) (make-map) (cdr rb-r) (make-map) nil)) (t (let* ((rb-set (cdr rb-r)) (has-rev (fx> (map-len rb-set) 0))
-                      (has-3llm (designated-panel-p rb-set))
+            ((not (at rb-r 0)) (vec nil (make-map) (make-map) (at rb-r 3) (make-map) nil))
+            (t (let* ((rb-set (at rb-r 1)) (has-rev (fx> (map-len rb-set) 0))
+                      (has-3llm (fx>= (family-mask-count (at rb-r 2)) 3))
                       (errs (validate-perf-exempts pol ex-lines (at cf-r 1) rb-set
                               (pairp rb-lines) valid-ids has-3llm has-rev nil
                               (make-map) nil)))
@@ -1165,9 +1681,11 @@
              (exs (get-tmap tmap "Perf-Exempt" "perf-exempt")) (cfs (get-tmap tmap "Perf-Exempt-Confirmed" "perf-exempt-confirmed"))
              (pcs (get-tmap tmap "Perf-Policy-Change" "perf-policy-change")) (brs (get-tmap tmap "Perf-Budget-Reconcile" "perf-budget-reconcile"))
              (pbrs (get-tmap tmap "Perf-Budget-Raise" "perf-budget-raise")) (has-bud-raise (or bud-raised (pairp pbrs)))
-             (rbs (get-tmap tmap "Reviewed-By" "reviewed-by")) (rb-set (extract-rb-reviewers-loop rbs (make-map)))
+             (rbs (get-tmap tmap "Reviewed-By" "reviewed-by")) (rb-r (extract-clean-rb-loop rbs 0 0 (make-map)))
+             (rb-set (if (at rb-r 0) (at rb-r 1) (make-map)))
              (mas (get-tmap tmap "Maintainer-Approval" "maintainer-approval")) (ma-r (parse-maint-approvals pol mas parents tree-sha (make-map) (make-map)))
-             (e0 (if (not (at ma-r 0)) (list (cat "commit " sha ": " (at ma-r 3))) nil)) (pc-r (parse-perf-policy-changes pcs (make-map)))
+             (e00 (if (and (pairp rbs) (not (at rb-r 0))) (list (cat "commit " sha ": " (at rb-r 3))) nil))
+             (e0 (if (not (at ma-r 0)) (cons (cat "commit " sha ": " (at ma-r 3)) e00) e00)) (pc-r (parse-perf-policy-changes pcs (make-map)))
              (e1 (if (not (at pc-r 0)) (cons (cat "commit " sha ": " (at pc-r 2)) e0) e0)) (cf-r (index-confirms cfs (make-map)))
              (e1b (if (not (at cf-r 0)) (cons (cat "commit " sha ": " (at cf-r 2)) e1) e1)) (e1c (if (and (pairp cfs) (null exs))
                     (cons (cat "commit " sha ": orphan Perf-Exempt-Confirmed: without matching Perf-Exempt:") e1b) e1b)) (e1d (if (and (pairp rats) (null tfs))
