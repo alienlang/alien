@@ -724,6 +724,10 @@
   ;; Emits LT_GEMM none (when aligned) or GEMM (for odd shapes) a b m n k ta tb.
   (def- gemm ((p u/Pe) (a str) (b str) (m i64) (n i64) (k i64) (ta bool) (tb bool)) -> u/Pe
     (u/pe-gemm p a b m n k ta tb))
+  ;; Emits cuBLASLt LT_GEMM none unconditionally for any valid shape (including odd dims like K=259).
+  (def- lt-gemm ((p u/Pe) (a str) (b str) (m i64) (n i64) (k i64) (ta bool) (tb bool)) -> u/Pe
+    (let ((tas (if ta "1" "0")) (tbs (if tb "1" "0")))
+      (u/pe-emit p (string-join (list "LT_GEMM" "none" a b "none" (str m) (str n) (str k) tas tbs) " "))))
   ;; Emits KERNEL_LAUNCH for a named kernel in kids, failing closed if missing.
   (def- klaunch ((p u/Pe) (kids (map str i64)) (name str) (grid (list i64)) (bx i64) (args (list str))) -> u/Pe
     (u/pe-klaunch "node-plan-build" p kids name grid bx args))
@@ -1056,7 +1060,7 @@
            (p2 (klaunch p1 kids (node-feat-gate-fwd-name dt gm) (node-feat-gate-fwd-grid md) 256
                         (list (cat "r:" dts ":" rft) (cat "w:" dts ":" wf-r)
                               (cat "s:u32:" (str md)) (cat "s:u32:" (str dd)) (cat "s:f32:" gp-h))))
-           (p3 (u/pe-lt-gemm p2 rx wf-r bb md dd nil t)) (sv-r (_cu/rref (last-reg p3))))
+           (p3 (lt-gemm p2 rx wf-r bb md dd nil t)) (sv-r (_cu/rref (last-reg p3))))
       (if (nf/node-flash-eligible-p bb m dep cc)
         (let* ((p4 (alloc p3 dt (fx* bb cc))) (out-i (last-reg p4))
                (fargs (append (list (cat "r:" dts ":" sv-r) (cat "r:" dts ":" rth) (cat "r:" dts ":" rst))
@@ -1068,7 +1072,7 @@
           (list p5 out-i wf-r sv-r ""))
         (let* ((rres (emit-route-fwd p3 c kids sv-r rth rst rmk))
                (p4 (car rres)) (lp-r (_cu/rref (cdr rres)))
-               (p5 (u/pe-lt-gemm p4 lp-r rlf bb cc ml nil nil)) (raw-r (_cu/rref (last-reg p5)))
+               (p5 (lt-gemm p4 lp-r rlf bb cc ml nil nil)) (raw-r (_cu/rref (last-reg p5)))
                (p6 (alloc p5 dt (fx* bb cc))) (out-i (last-reg p6))
                (p7 (klaunch p6 kids (node-scale-bias-fwd-name dt) (node-scale-bias-fwd-grid bb cc) 256
                             (list (cat "r:" dts ":" raw-r) (cat "r:" dts ":" rbi) (cat "w:" dts ":" (_cu/rref out-i))
@@ -1141,15 +1145,15 @@
                               (cat "s:u32:" (str ns-bi)) (cat "s:u32:" (str cc)))))
            (mid (if (nf/node-flash-eligible-p bb m dep cc)
                   (emit-flash-bwd-fast p5 c kids rdo sv-r rth rst rmk rlf invs-h)
-                  (let* ((p6 (u/pe-lt-gemm p5 lp-r dr-r ml cc bb t nil)) (dlf-i (last-reg p6))
-                         (p7 (u/pe-lt-gemm p6 dr-r rlf bb ml cc nil t)) (dlp-r (_cu/rref (last-reg p7)))
+                  (let* ((p6 (lt-gemm p5 lp-r dr-r ml cc bb t nil)) (dlf-i (last-reg p6))
+                         (p7 (lt-gemm p6 dr-r rlf bb ml cc nil t)) (dlp-r (_cu/rref (last-reg p7)))
                          (rb (emit-route-bwd p7 c kids dlp-r sv-r rth rst rmk)))
                     (list (car rb) (_cu/rref (car (cdr rb))) (car (cdr (cdr rb))) (car (cdr (cdr (cdr rb)))) dlf-i))))
            (p8 (car mid)) (dsv-r (car (cdr mid)))
            (dth-i (car (cdr (cdr mid)))) (dst-i (car (cdr (cdr (cdr mid)))))
            (dlf-i (car (cdr (cdr (cdr (cdr mid))))))
-           (p9 (u/pe-lt-gemm p8 dsv-r wf-r bb dd md nil nil)) (dx-i (last-reg p9))
-           (p10 (u/pe-lt-gemm p9 dsv-r rx md dd bb t nil)) (dwf-r (_cu/rref (last-reg p10)))
+           (p9 (lt-gemm p8 dsv-r wf-r bb dd md nil nil)) (dx-i (last-reg p9))
+           (p10 (lt-gemm p9 dsv-r rx md dd bb t nil)) (dwf-r (_cu/rref (last-reg p10)))
            (p11 (alloc p10 dt (fx* md dd))) (dft-i (last-reg p11))
            (p12 (klaunch p11 kids (node-feat-gate-bwd-name dt gm) (node-feat-gate-bwd-grid md) 256
                          (list (cat "r:" dts ":" rft) (cat "r:" dts ":" dwf-r) (cat "w:" dts ":" (_cu/rref dft-i))

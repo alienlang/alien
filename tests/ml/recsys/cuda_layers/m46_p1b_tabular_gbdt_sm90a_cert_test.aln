@@ -554,52 +554,104 @@
     (rt/rt-stop sess)
     t))
 
-(def main () -> i64 (!io !fs !net !exec !try)
+;; Rejects a missing, empty, or repeated --rt-bin instead of falling back to the environment.
+(def- rt-bin-flag! ((args (list str)) (path str)) -> str !try
+  (cond
+    ((null args) path)
+    ((not (equal (car args) "--rt-bin")) (rt-bin-flag! (cdr args) path))
+    ((not (equal path "")) (error "--rt-bin may be specified only once"))
+    ((or (null (cdr args)) (equal (cadr args) "") (string-eq-at (cadr args) 0 "--"))
+     (error "--rt-bin requires a non-empty path"))
+    (t (rt-bin-flag! (cddr args) (cadr args)))))
+
+;; Detects explicit masks without treating an unset CUDA_VISIBLE_DEVICES as masked.
+(def- cuda-masked-p () -> bool !exec
+  (let ((cvd (sh/getenv "CUDA_VISIBLE_DEVICES")))
+    (or (equal cvd "") (equal cvd "-1") (equal cvd "none") (equal cvd "NoDevFiles"))))
+
+;; Reports an optional Gate 2 skip or fails if CUDA was required by the caller.
+(def- gate-2-unavailable! ((required-by str) (reason str)) -> i64 (!io !try)
+  (if (not (equal required-by ""))
+    (error (cat required-by ": Gate 2: " reason))
+    (progn
+      (print (cat "[SKIP] Gate 2: " reason))
+      (print "M46_P1B_TABULAR_GBDT_SM90A_CERT_CPU_PASS")
+      0)))
+
+;; Runs Gate 2 live GPU parity and optional Gate 3 trap suite on an active CUDA session.
+(def- run-live-gpu-cert! ((bin str) (sess rt/RtSession) (no-cgraph bool) (skip-trap bool)) -> i64
+  (!io !fs !net !exec !try)
+  (let* ((_fi (rt/rt-enable-fast-ipc! sess))
+         (_cg (ok! "cg" (rt/rt-set-plan-cgraph sess (not no-cgraph))))
+         (ri (rt/rt-info sess))
+         (arch (pu/ptx-target-arch-from-sm
+                 (if (and (pairp ri) (eq (car ri) 'ok)) (map-get-or (cdr ri) "sm_arch" "sm_80") "sm_80"))))
+    (print (cat "[INFO] Live GPU arch=" arch " cgraph=" (if no-cgraph "0" "1")))
+    ;; Flash-NODE parity (f32 + bf16, unmasked + masked, odd B=19 & D_in=19 + aligned B=64)
+    (test-flash-node-parity! sess arch 'f32 nil 19 19 8 4 3 (not no-cgraph))
+    (test-flash-node-parity! sess arch 'bf16 nil 64 27 16 6 3 (not no-cgraph))
+    (test-flash-node-parity! sess arch 'bf16 t 19 19 8 4 4 (not no-cgraph))
+    (print (if no-cgraph
+             "[PASS] Gate 2A Flash-NODE fast vs legacy parity + A1==A2 (eager; cgraph disabled)"
+             "[PASS] Gate 2A Flash-NODE fast vs legacy parity + A1==A2 CUDAGraph (captures>=1, replays>=1)"))
+    ;; Leaf-Wise GBDT parity (B=32 & B=64, odd nr=131 & aligned nr=256)
+    (test-lw-gbdt-parity! sess arch 131 8 32 7)
+    (test-lw-gbdt-parity! sess arch 256 8 64 9)
+    (print "[PASS] Gate 2B Leaf-Wise GBDT fast vs legacy byte-exact train + SMEM infer")
+    ;; Multi-Task GBDT parity (dense, sparse uniform-zero, missing=0/1, B=32/64, T=4/8, odd nr=131)
+    (test-mt-gbdt-parity! sess arch 131 8 4 32 0 nil)
+    (test-mt-gbdt-parity! sess arch 256 8 8 32 1 nil)
+    (test-mt-gbdt-parity! sess arch 256 8 8 32 1 t)
+    (test-mt-gbdt-parity! sess arch 131 8 4 64 1 nil)
+    (print "[PASS] Gate 2C Multi-Task GBDT fast vs legacy byte-exact train + SMEM infer")
+    ;; PLE catastrophic cancellation + MT max-shape (T=16, d=8) + LW multi-tree infer
+    (test-ple-cancel! sess arch)
+    (test-max-shape-infer! sess arch)
+    (print "[PASS] Gate 2D/2E PLE cancellation + MT (T=16,d=8) + LW 8-tree infer exact")
+    (rt/rt-stop sess)
+    (if skip-trap
+      (print "[INFO] Gate 3 skipped (--skip-trap 1)")
+      (progn (test-trap-719! bin arch) (print "[PASS] Gate 3 fail-closed CUDA 719 trap")))
+    (print "M46_P1B_TABULAR_GBDT_SM90A_CERT_CPU_PASS")
+    (print "M46_P1B_TABULAR_GBDT_SM90A_CERT_PASS")
+    0))
+
+;; Starts the chosen binary and only runs live certification on a CUDA session.
+(def- start-gate-2! ((bin str) (required-by str) (no-cgraph bool) (skip-trap bool)) -> i64
+  (!io !fs !net !exec !try)
+  (let ((rs (rt/rt-start bin "cuda")))
+    (if (not (eq (car rs) 'ok))
+      (gate-2-unavailable! required-by (cat "rt-start failed for " bin ": " (str (cdr rs))))
+      (let* ((sess (cdr rs)) (backend (rt/rtsession-backend sess)))
+        (if (equal backend "cuda")
+          (run-live-gpu-cert! bin sess no-cgraph skip-trap)
+          (progn (rt/rt-stop sess)
+            (gate-2-unavailable! required-by (cat "runtime started non-cuda backend: " backend))))))))
+
+;; Runs host checks and selects the explicit daemon, a deliberate skip, or a fresh auto-build.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((args (cli-args))
+         (flag-bin (rt-bin-flag! args ""))
+         (env-bin (sh/getenv-or "ALIEN_ML_RT_BIN" ""))
+         (bin (if (equal flag-bin "") env-bin flag-bin))
+         (required-by (cond ((not (equal flag-bin "")) "--rt-bin")
+                            ((not (equal env-bin "")) "ALIEN_ML_RT_BIN")
+                            ((equal (sh/getenv-or "ALIEN_ML_REQUIRE_CUDA" "0") "1") "ALIEN_ML_REQUIRE_CUDA=1")
+                            (t "")))
          (dump-dir (arg-get args "--dump-ptx" ""))
          (skip-trap (equal (arg-get args "--skip-trap" "0") "1"))
-         (no-cgraph (equal (arg-get args "--no-cgraph" "0") "1"))
-         (_g1 (test-host-and-dump! dump-dir)))
-    (if (fx> (len dump-dir) 0)
-      (progn (print "M46_DUMP_PTX_OK") 0)
-      (let* ((env-bin (sh/getenv-or "ALIEN_ML_RT_BIN" ""))
-             (bin (if (fx> (len env-bin) 0) env-bin "ext/ml/build/alien-ml-rt"))
-             (sr (rt/rt-start bin "cuda")))
-        (if (eq (car sr) 'err)
-          (if (fx> (len env-bin) 0)
-            (error (cat "ALIEN_ML_RT_BIN set but rt-start failed: " (format-sexp sr)))
-            (progn (print "M46_P1B_TABULAR_GBDT_SM90A_CERT_CPU_PASS") 0))
-          (let* ((sess (cdr sr))
-                 (_fi (rt/rt-enable-fast-ipc! sess))
-                 (_cg (ok! "cg" (rt/rt-set-plan-cgraph sess (not no-cgraph))))
-                 (ri (rt/rt-info sess))
-                 (arch (pu/ptx-target-arch-from-sm (if (and (pairp ri) (eq (car ri) 'ok)) (map-get-or (cdr ri) "sm_arch" "sm_80") "sm_80"))))
-            (print (cat "[INFO] Live GPU arch=" arch " cgraph=" (if no-cgraph "0" "1")))
-            ;; Flash-NODE parity (f32 + bf16, unmasked + masked, odd B=19 & D_in=19 + aligned B=64)
-            (test-flash-node-parity! sess arch 'f32 nil 19 19 8 4 3 (not no-cgraph))
-            (test-flash-node-parity! sess arch 'bf16 nil 64 27 16 6 3 (not no-cgraph))
-            (test-flash-node-parity! sess arch 'bf16 t 19 19 8 4 4 (not no-cgraph))
-            (print (if no-cgraph
-                     "[PASS] Gate 2A Flash-NODE fast vs legacy parity + A1==A2 (eager; cgraph disabled)"
-                     "[PASS] Gate 2A Flash-NODE fast vs legacy parity + A1==A2 CUDAGraph (captures>=1, replays>=1)"))
-            ;; Leaf-Wise GBDT parity (B=32 & B=64, odd nr=131 & aligned nr=256)
-            (test-lw-gbdt-parity! sess arch 131 8 32 7)
-            (test-lw-gbdt-parity! sess arch 256 8 64 9)
-            (print "[PASS] Gate 2B Leaf-Wise GBDT fast vs legacy byte-exact train + SMEM infer")
-            ;; Multi-Task GBDT parity (dense, sparse uniform-zero, missing=0/1, B=32/64, T=4/8, odd nr=131)
-            (test-mt-gbdt-parity! sess arch 131 8 4 32 0 nil)
-            (test-mt-gbdt-parity! sess arch 256 8 8 32 1 nil)
-            (test-mt-gbdt-parity! sess arch 256 8 8 32 1 t)
-            (test-mt-gbdt-parity! sess arch 131 8 4 64 1 nil)
-            (print "[PASS] Gate 2C Multi-Task GBDT fast vs legacy byte-exact train + SMEM infer")
-            ;; PLE catastrophic cancellation + MT max-shape (T=16, d=8) + LW multi-tree infer
-            (test-ple-cancel! sess arch)
-            (test-max-shape-infer! sess arch)
-            (print "[PASS] Gate 2D/2E PLE cancellation + MT (T=16,d=8) + LW 8-tree infer exact")
-            (rt/rt-stop sess)
-            (if skip-trap
-              (print "[INFO] Gate 3 skipped (--skip-trap 1)")
-              (progn (test-trap-719! bin arch) (print "[PASS] Gate 3 fail-closed CUDA 719 trap")))
-            (print "M46_P1B_TABULAR_GBDT_SM90A_CERT_CPU_PASS")
-            (print "M46_P1B_TABULAR_GBDT_SM90A_CERT_PASS")
-            0))))))
+         (no-cgraph (equal (arg-get args "--no-cgraph" "0") "1")))
+    (test-host-and-dump! dump-dir)
+    (if (equal dump-dir "") nil (print "M46_DUMP_PTX_OK"))
+    (cond
+      ((not (equal bin "")) (start-gate-2! bin required-by no-cgraph skip-trap))
+      ((and (not (equal dump-dir "")) (equal required-by ""))
+       (gate-2-unavailable! required-by "--dump-ptx requested"))
+      ((cuda-masked-p) (gate-2-unavailable! required-by "CUDA_VISIBLE_DEVICES masks CUDA devices"))
+      (t
+       (let ((br (rt/rt-build-daemon "." nil)))
+         (cond
+           ((eq (car br) 'ok) (start-gate-2! (str (cdr br)) required-by no-cgraph skip-trap))
+           ((or (eq (car br) 'no-cc) (eq (car br) 'no-sanitizer))
+            (gate-2-unavailable! required-by (str (cdr br))))
+           (t (error (cat "Gate 2: CUDA daemon build failed: " (format-sexp br))))))))))

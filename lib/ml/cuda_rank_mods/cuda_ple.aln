@@ -117,10 +117,10 @@
              ((o0 !i32-vec) (i32-vec-make (fx+ d-in 1) 0)))
         (col-off-prefix-loop cnt o0 0 d-in 0))))
 
-  (def- check-ple-arch! ((who str) (arch str)) -> str (u/check-arch-sm90a! who arch))
+  (def- check-ple-arch! ((who str) (arch str)) -> str (u/check-arch! who arch))
   (def- ple-ptx-mod-for ((arch str) (entries (list (list str)))) -> str
     (if (equal arch "sm_90a")
-      (u/ptx-mod-sm90a-for "cuda_ple" arch "7.1" "8.0" entries)
+      (u/ptx-mod-for "cuda_ple" arch "7.1" "8.0" entries)
       (mr/moe-ptx-module-for arch entries)))
 
   ;; Caps grid.y so total CTAs target ~512 (saturating A100/H100 SMs while keeping per-bin metadata resident in registers across multiple batch rows via grid-stride over B).

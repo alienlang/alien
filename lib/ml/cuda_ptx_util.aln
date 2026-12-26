@@ -7,9 +7,8 @@
           xchk nds ps
           ceil-div pow2 index-ok-p f32-bits-finite-p hex8
           dt-ok-p dt-vec-w dt-esz dt-amask arch2-ok-p arch4-ok-p
-          arch-sm90a-ok-p ptx-target-arch-from-sm
-          check-dt! check-arch! check-arch4! check-arch-sm90a!
-          ptx-hdr-ver ptx-mod-for ptx-hdr-sm90a-ver ptx-mod-sm90a-for
+          check-dt! check-arch! check-arch4!
+          ptx-hdr-ver ptx-mod-for ptx-target-arch-from-sm
           decl-params load-params nonnull-params head-full
           ovf-lines factor-lines product-lines cmp-lines need-lines extra-lines
           align-chk align-chks guard-core guard-core-small guard-cta-std guard-bx-zy
@@ -18,7 +17,7 @@
           shfl-op shfl-sum8 shfl-sum32 shfl-max32
           block-red256 emit-sigmoid
           Pe make-pe pe-p pe-rev pe-n
-          pe-emit pe-last-reg pe-rref pe-alloc pe-bmm pe-gemm pe-lt-gemm pe-klaunch
+          pe-emit pe-last-reg pe-rref pe-alloc pe-bmm pe-gemm pe-klaunch
           pe-ref-of pe-need-kid pe-first-missing
           mlp-keys mlp-grad-keys dims-ok-p weights-ok-p
           load-kspecs!)
@@ -176,9 +175,6 @@
   (def arch4-ok-p ((arch str)) -> bool
     (or (equal arch "sm_80") (equal arch "sm_86") (equal arch "sm_90")
         (equal arch "sm_90a") (equal arch "sm_100")))
-  ;; True when arch is "sm_80", "sm_90", or "sm_90a".
-  (def arch-sm90a-ok-p ((arch str)) -> bool
-    (or (equal arch "sm_80") (equal arch "sm_90") (equal arch "sm_90a")))
 
   ;; Fails closed with exact "<who>: unsupported dtype <dt>" message.
   (def check-dt! ((who str) (dt sym)) -> sym
@@ -189,9 +185,6 @@
   ;; Fails closed with exact "<who>: unsupported arch <arch>" for sm_80..sm_100 (including sm_90a).
   (def check-arch4! ((who str) (arch str)) -> str
     (if (arch4-ok-p arch) arch (error (cat who ": unsupported arch " arch))))
-  ;; Fails closed with exact "<who>: unsupported arch <arch>" for sm_80/sm_90/sm_90a.
-  (def check-arch-sm90a! ((who str) (arch str)) -> str
-    (if (arch-sm90a-ok-p arch) arch (error (cat who ": unsupported arch " arch))))
 
   ;; Emits a string PTX module header using 8.5 for sm_90a, v90 for sm_90/sm_100, or v80 otherwise.
   (def ptx-hdr-ver ((arch str) (v80 str) (v90 str)) -> str
@@ -201,24 +194,9 @@
                (t v80))
          "\n.target " arch "\n.address_size 64\n\n"))
 
-  ;; Emits a string PTX module header using version 8.5 for sm_90a, v90 for sm_90/sm_100, or v80 otherwise.
-  (def ptx-hdr-sm90a-ver ((arch str) (v80 str) (v90 str)) -> str
-    (cat ".version "
-         (cond ((equal arch "sm_90a") "8.5")
-               ((or (equal arch "sm_90") (equal arch "sm_100")) v90)
-               (t v80))
-         "\n.target " arch "\n.address_size 64\n\n"))
-
   ;; Joins entry line lists into a PTX module for sm_80/sm_90/sm_90a using versions v80/v90/8.5.
   (def ptx-mod-for ((who str) (arch str) (v80 str) (v90 str) (entries (list (list str)))) -> str
     (let* ((_a (check-arch! who arch))
-           (ver (cat ".version " (cond ((equal arch "sm_90a") "8.5") ((equal arch "sm_90") v90) (t v80))))
-           (tgt (cat ".target " arch)))
-      (cat (string-join (append (list ver tgt ".address_size 64" "") (cat-lines entries)) "\n") "\n")))
-
-  ;; Joins entry line lists into a PTX module for sm_80/sm_90/sm_90a using versions v80/v90/8.5.
-  (def ptx-mod-sm90a-for ((who str) (arch str) (v80 str) (v90 str) (entries (list (list str)))) -> str
-    (let* ((_a (check-arch-sm90a! who arch))
            (ver (cat ".version " (cond ((equal arch "sm_90a") "8.5") ((equal arch "sm_90") v90) (t v80))))
            (tgt (cat ".target " arch)))
       (cat (string-join (append (list ver tgt ".address_size 64" "") (cat-lines entries)) "\n") "\n")))
@@ -634,10 +612,6 @@
       (if (and (fx= (fxmod n 8) 0) (fx= (fxmod k 8) 0))
         (pe-emit p (string-join (list "LT_GEMM" "none" a b "none" (str m) (str n) (str k) tas tbs) " "))
         (pe-emit p (string-join (list "GEMM" a b (str m) (str n) (str k) tas tbs) " ")))))
-  ;; Emits cuBLASLt LT_GEMM none unconditionally for any valid shape (including odd dims like K=259).
-  (def pe-lt-gemm ((p Pe) (a str) (b str) (m i64) (n i64) (k i64) (ta bool) (tb bool)) -> Pe
-    (let ((tas (if ta "1" "0")) (tbs (if tb "1" "0")))
-      (pe-emit p (string-join (list "LT_GEMM" "none" a b "none" (str m) (str n) (str k) tas tbs) " "))))
   ;; Looks up a required kernel id in kids, failing closed if missing.
   (def pe-need-kid ((who str) (kids (map str i64)) (name str)) -> i64
     (let ((kid (map-get-or kids name -1)))

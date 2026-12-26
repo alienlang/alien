@@ -169,7 +169,7 @@
         (u/il "L_FF_DONE:|ret|}")))))
 
   (def node-flash-fwd-fast-ptx-for ((arch str) (dt sym) (has-mask bool)) -> str
-    (let* ((nm (node-flash-fwd-fast-name dt has-mask)) (_a (u/check-arch-sm90a! "cuda_node_flash_sm90a" arch)))
+    (let* ((nm (node-flash-fwd-fast-name dt has-mask)) (_a (u/check-arch! "cuda_node_flash_sm90a" arch)))
       (ptx-module-raw arch (flash-fwd-fast-entry nm dt has-mask))))
 
   ;; Canonical entry name for unrolled Flash-NODE backward stage 1.
@@ -329,5 +329,5 @@
         (u/il "add.u32 %r20, %r20, 128|bra L_FB_RL|L_FB_DONE:|ret|}")))))
 
   (def node-flash-bwd-s1-fast-ptx-for ((arch str) (dt sym) (has-mask bool) (depth i64)) -> str
-    (let* ((nm (node-flash-bwd-s1-fast-name dt has-mask depth)) (_a (u/check-arch-sm90a! "cuda_node_flash_sm90a" arch)))
+    (let* ((nm (node-flash-bwd-s1-fast-name dt has-mask depth)) (_a (u/check-arch! "cuda_node_flash_sm90a" arch)))
       (ptx-module-raw arch (flash-bwd-fast-entry nm dt has-mask depth)))))
