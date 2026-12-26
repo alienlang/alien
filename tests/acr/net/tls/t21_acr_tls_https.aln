@@ -881,11 +881,80 @@
     (print "  tls13_checked & asn1_checked anti-CVE defenses: PASS")
     t))
 
+;; Build a synthetic X.509 v3 DER certificate with a 2048-bit RSA SPKI whose last modulus byte is last-byte.
+(def- mk-test-rsa-spki-cert ((last-byte i64)) -> str
+  (let* ((seed (hex-to-bytes "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"))
+         (alg-ed (der-tlv 48 (der-tlv 6 (hex-to-bytes "2b6570"))))
+         (alg-rsa (der-tlv 48 (cat (der-tlv 6 (hex-to-bytes "2a864886f70d010101")) (der-tlv 5 ""))))
+         (rdn-cn (der-tlv 49 (der-tlv 48 (cat (der-tlv 6 (hex-to-bytes "550403")) (der-tlv 12 "rsa.example.com")))))
+         (name (der-tlv 48 rdn-cn))
+         (validity (der-tlv 48 (cat (der-tlv 23 "250101000000Z") (der-tlv 23 "350101000000Z"))))
+         (mid (sub (test-repeat (zero-bytes-t 64) 2) 0 254))
+         (mod-bytes (cat (bytes-byte 0) (bytes-byte 128) mid (bytes-byte last-byte)))
+         (rsa-pub (der-tlv 48 (cat (der-tlv 2 mod-bytes) (der-tlv 2 (hex-to-bytes "010001")))))
+         (spki (der-tlv 48 (cat alg-rsa (der-tlv 3 (cat (bytes-byte 0) rsa-pub)))))
+         (tbs (der-tlv 48 (cat (der-tlv 160 (der-tlv 2 (bytes-byte 2)))
+                               (der-tlv 2 (bytes-byte 1))
+                               alg-ed name validity name spki)))
+         (sig (tls/ed25519-sign seed tbs)))
+    (der-tlv 48 (cat tbs alg-ed (der-tlv 3 (cat (bytes-byte 0) sig))))))
+
+;; Encode an unsigned 24-bit integer as 3 big-endian bytes.
+(def- u24-be ((n i64)) -> str
+  (cat (bytes-byte (fxand (fxshr n 16) 255))
+       (bytes-byte (fxand (fxshr n 8) 255))
+       (bytes-byte (fxand n 255))))
+
+;; Build a framed TLS 1.3 Certificate handshake message with custom msg_type and u24 body-len delta.
+(def- mk-tls-cert-msg ((der str) (msg-type i64) (len-delta i64)) -> str
+  (let* ((entry (cat (u24-be (len der)) der (bytes-byte 0) (bytes-byte 0)))
+         (body (cat (bytes-byte 0) (u24-be (len entry)) entry)))
+    (cat (bytes-byte msg-type) (u24-be (fx+ (len body) len-delta)) body)))
+
+;; Wave-8 adversarial regressions for acr_tls_asn1 (handshake framing, even RSA modulus, time/path/SAN/decimal).
+(def- test-asn1-wave8-hardening () -> bool !io
+  (let* ((rsa-odd-cert (mk-test-rsa-spki-cert 1))
+         (rsa-even-cert (mk-test-rsa-spki-cert 0))
+         (parsed-odd (tasn1/x509-parse-certificate rsa-odd-cert))
+         (good-msg (mk-tls-cert-msg rsa-odd-cert 11 0))
+         (bad-type-msg (mk-tls-cert-msg rsa-odd-cert 15 0))
+         (bad-len-hi (mk-tls-cert-msg rsa-odd-cert 11 1))
+         (bad-len-lo (mk-tls-cert-msg rsa-odd-cert 11 -1)))
+    (assert-ok "wave8 positive: x509-self-check (incl. inverted/negative/INT64_MAX time & negative ca-below)"
+      (tasn1/x509-self-check))
+    (assert-ok "wave8 positive: valid 2048-bit odd RSA cert parses"
+      (and (not (null parsed-odd))
+           (eq (tasn1/x509publickey-kind (tasn1/x509certificate-public-key parsed-odd)) 'rsa)
+           (fx= (tasn1/x509publickey-exponent (tasn1/x509certificate-public-key parsed-odd)) 65537)))
+    (assert-ok "wave8 negative: even 2048-bit RSA modulus rejected"
+      (null (tasn1/x509-parse-certificate rsa-even-cert)))
+    (assert-ok "wave8 positive: valid TLS 1.3 Certificate message extracts leaf & chain"
+      (and (equal (tasn1/tls-extract-leaf-cert good-msg) rsa-odd-cert)
+           (equal (tasn1/tls-extract-cert-chain good-msg) (list rsa-odd-cert))))
+    (assert-ok "wave8 negative: wrong handshake msg_type rejected by leaf & chain extractors"
+      (and (null (tasn1/tls-extract-leaf-cert bad-type-msg))
+           (null (tasn1/tls-extract-cert-chain bad-type-msg))))
+    (assert-ok "wave8 negative: mismatched handshake u24 length (+1 and -1) rejected by leaf & chain extractors"
+      (and (null (tasn1/tls-extract-leaf-cert bad-len-hi))
+           (null (tasn1/tls-extract-cert-chain bad-len-hi))
+           (null (tasn1/tls-extract-leaf-cert bad-len-lo))
+           (null (tasn1/tls-extract-cert-chain bad-len-lo))))
+    (assert-ok "wave8 positive: x509-endpoint-match accepts IP when san-present=t"
+      (tasn1/x509-endpoint-match "127.0.0.1" nil (list "127.0.0.1") "" t))
+    (assert-ok "wave8 negative: x509-endpoint-match rejects IP when san-present=nil"
+      (not (tasn1/x509-endpoint-match "127.0.0.1" nil (list "127.0.0.1") "" nil)))
+    (assert-ok "wave8 positive & negative: decimal-at parses valid offset and is total on negative off"
+      (and (fx= (tasn1/decimal-at "123" 0 0) 123)
+           (fx= (tasn1/decimal-at "123" -1 0) 0)))
+    (print "  acr_tls_asn1 wave8 hostile-input defenses: PASS")
+    t))
+
 ;; Run all TLS tests.
 (def xa-cli-main () -> i64 (!io !fs-ro !actors !exec !dyn !try)
   (test-rfc-vectors)
   (test-negative-security)
   (test-tls-asn1-checked-anticve)
+  (test-asn1-wave8-hardening)
   (test-chacha20-counter)
   (test-tls-loopback)
   (test-https 1)
