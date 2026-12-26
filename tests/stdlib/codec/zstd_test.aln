@@ -1807,6 +1807,53 @@
          (fr (cat (hex "28b52ffd60") (w15-le-u16 (fx- (len want) 256)) (le24 (fxor (fxshl (len pay) 3) 5)) pay)))
     (vec fr 0 (len fr) (z/empty-dictionary) 67108864 8388608 t want)))
 
+;; Converts `(16 m dist)` operations to RLE extra-bit rows: literal code 16, match code 39 (59..66), and offset code `oc`.
+(def- w2-dict-seqs ((ops (list (list i64))) (oc i64)) -> (list (list i64))
+  (if (null ops) nil
+    (let ((q (car ops)))
+      (cons (list 0 1 (fx- (nth 1 q) 59) 3 (fx- (fx+ (nth 2 q) 3) (fxshl 1 oc)) oc)
+            (w2-dict-seqs (cdr ops) oc)))))
+
+;; Builds one dictionary boundary frame, with `target` first and 19 fillers. Match code 39 carries extra bits, and a trailing
+;; skippable frame keeps the leaf's first 8-byte load in bounds, so the target always reaches the extra-bits arm.
+(def- w2-dict-case ((dict str) (pd z/Dictionary) (oc i64) (target (list i64)) (filler (list i64)) (ok? bool))
+    -> (tuple str i64 i64 z/Dictionary i64 i64 bool str)
+  (let* ((ops (cons target (w15-rep 19 filler))) (lits (w15-mk-lit 320 37 11))
+         (fr (cat (w15-rle-frame lits 16 oc 39 (w2-dict-seqs ops oc)) (hex "502a4d1804000000deadbeef")))
+         (want (if ok?
+                 (let ((all (w15-oracle-seq (cat dict lits) (cons (list (len dict) 0 1) ops))))
+                   (sub all (len dict) (len all)))
+                 "zstd: offset exceeds window or available history")))
+    (vec fr 0 (len fr) pd 65536 8388608 ok? want)))
+
+;; Builds in-output distance cases for one match length. Repeating the target means it recurs well past the dictionary.
+(def- w2-dict-dist-cases ((dict str) (pd z/Dictionary) (m i64) (ds (list i64)))
+    -> (list (tuple str i64 i64 z/Dictionary i64 i64 bool str))
+  (if (null ds) nil
+    (let ((q (list 16 m (car ds))))
+      (cons (w2-dict-case dict pd 5 q q t) (w2-dict-dist-cases dict pd m (cdr ds))))))
+
+;; Covers every shared bounds-test edge for each `m`: distances 31..33, `past` of `m - 1` and `m`, then `past` of the
+;; 128-byte dictionary length and one byte beyond it. The first target starts at 16, so its distance is `16 + past`.
+(def- w2-dict-cases ((dict str) (pd z/Dictionary) (ms (list i64)))
+    -> (list (tuple str i64 i64 z/Dictionary i64 i64 bool str))
+  (if (null ms) nil
+    (let ((m (car ms)))
+      (append (w2-dict-dist-cases dict pd m '(31 32 33))
+              (append (list (w2-dict-case dict pd 6 (list 16 m (fx+ 15 m)) '(16 63 64) t)
+                            (w2-dict-case dict pd 6 (list 16 m (fx+ 16 m)) '(16 63 64) t)
+                            (w2-dict-case dict pd 7 (list 16 m 144) '(16 63 125) t)
+                            (w2-dict-case dict pd 7 (list 16 m 145) '(16 63 125) nil))
+                      (w2-dict-cases dict pd (cdr ms)))))))
+
+;; Checks dictionary rows through the prepared-dictionary decoder, including the exact error for `past = dn + 1`.
+(def- w2-prepared-ok? ((cases (list (tuple str i64 i64 z/Dictionary i64 i64 bool str)))) -> bool
+  (or (null cases)
+      (let ((tc (car cases)))
+        (and (equal (z/decompress-prepared-dict (at tc 0) (at tc 3) (at tc 4) (at tc 5))
+                    (if (at tc 6) (res/Ok (at tc 7)) (res/Err (at tc 7))))
+             (w2-prepared-ok? (cdr cases))))))
+
 ;; Depth-9 lane symbols: codes for 0..7 take 1..8 bits, 8 and 9 take 9. `hot = 14` makes 9-bit codes common, pushing the residual shift
 ;; to its maximum of 16; `hot = 2` is mostly 1-bit codes, so the bit budget underestimates each batch and the driver re-enters the loop.
 (def- w2-d9-syms ((i i64) (n i64) (k i64) (hot i64) (acc (list i64))) -> (list i64)
@@ -1821,29 +1868,83 @@
       (bind ((c1 i64) (b1 i64) (a1 (list i64))) (w15-push-bits (if (fx= s 8) 0 1) (if (fx< s 8) (fx+ s 1) 9) c b acc)
         (w2-d9-enc (cdr rs) c1 b1 a1)))))
 
+;; Returns the symbols for four depth-9 lanes, with `n` literals in lanes 1..3 and `n - 3` in lane 4.
+(def- w2-d9-sym-lanes ((n i64) (hot i64)) -> (list (list i64))
+  (list (w2-d9-syms 0 n 0 hot nil) (w2-d9-syms 0 n 5 hot nil)
+        (w2-d9-syms 0 n 11 hot nil) (w2-d9-syms 0 (fx- n 3) 17 hot nil)))
+
+;; Encodes each symbol lane, preserving lane order for the frame builders below.
+(def- w2-d9-enc-lanes ((ss (list (list i64)))) -> (list str)
+  (if (null ss) nil (cons (w2-d9-enc (reverse (car ss)) 0 0 nil) (w2-d9-enc-lanes (cdr ss)))))
+
+;; Frames four encoded depth-9 lanes, recomputing every jump-table entry and the section length from the lanes given.
+(def- w2-d9-frame ((lanes (list str)) (n i64)) -> str
+  (let* ((ea (nth 0 lanes)) (ec (nth 1 lanes)) (ed (nth 2 lanes)) (ee (nth 3 lanes))
+         (lits (cat (hex "889876543210") (w15-le-u16 (len ea)) (w15-le-u16 (len ec)) (w15-le-u16 (len ed)) ea ec ed ee))
+         (blk (cat (w15-le-u32 (fxor 10 (fxor (fxshl (fx- (fx* n 4) 3) 4) (fxshl (len lits) 18)))) lits (hex "00"))))
+    (cat (hex "28b52ffd0040") (le24 (fxor (fxshl (len blk) 3) 5)) blk)))
+
 ;; Builds one depth-9 4-stream workspace case with `n` literals in lanes 1..3 and `n - 3` in lane 4.
 (def- w2-d9-case ((n i64) (hot i64)) -> (tuple str i64 i64 z/Dictionary i64 i64 bool str)
-  (let* ((a (w2-d9-syms 0 n 0 hot nil)) (c (w2-d9-syms 0 n 5 hot nil)) (d (w2-d9-syms 0 n 11 hot nil)) (e (w2-d9-syms 0 (fx- n 3) 17 hot nil))
-         (ea (w2-d9-enc (reverse a) 0 0 nil)) (ec (w2-d9-enc (reverse c) 0 0 nil))
-         (ed (w2-d9-enc (reverse d) 0 0 nil)) (ee (w2-d9-enc (reverse e) 0 0 nil))
-         (lits (cat (hex "889876543210") (w15-le-u16 (len ea)) (w15-le-u16 (len ec)) (w15-le-u16 (len ed)) ea ec ed ee))
-         (blk (cat (w15-le-u32 (fxor 10 (fxor (fxshl (fx- (fx* n 4) 3) 4) (fxshl (len lits) 18)))) lits (hex "00")))
-         (fr (cat (hex "28b52ffd0040") (le24 (fxor (fxshl (len blk) 3) 5)) blk)))
-    (vec fr 0 (len fr) (z/empty-dictionary) 65536 8388608 t (cat (w15-bytes a) (w15-bytes c) (w15-bytes d) (w15-bytes e)))))
+  (let* ((ss (w2-d9-sym-lanes n hot)) (fr (w2-d9-frame (w2-d9-enc-lanes ss) n)))
+    (vec fr 0 (len fr) (z/empty-dictionary) 65536 8388608 t
+         (cat (w15-bytes (nth 0 ss)) (w15-bytes (nth 1 ss)) (w15-bytes (nth 2 ss)) (w15-bytes (nth 3 ss))))))
 
 ;; Maps lane lengths to one bit-heavy and one bit-light depth-9 case each.
 (def- w2-d9-cases ((ns (list i64))) -> (list (tuple str i64 i64 z/Dictionary i64 i64 bool str))
   (if (null ns) nil (cons (w2-d9-case (car ns) 14) (cons (w2-d9-case (car ns) 2) (w2-d9-cases (cdr ns))))))
 
-;; Checks each `(frame ... want)` row through the stateless decoder as well as the reused workspace.
+;; Drops or prepends one byte at a lane's low-bit end, leaving its end marker and high bits exactly where they were.
+(def- w2-d9-shift-lane ((lane str) (drop? bool)) -> str
+  (if drop? (sub lane 1 (len lane)) (cat (bytes-byte 0) lane)))
+
+;; Shifts only lane `i`, so each malformed frame isolates one lane's floor check from the other three.
+(def- w2-d9-mutate-lane ((lanes (list str)) (i i64) (drop? bool)) -> (list str)
+  (if (fx= i 0) (cons (w2-d9-shift-lane (car lanes) drop?) (cdr lanes))
+    (cons (car lanes) (w2-d9-mutate-lane (cdr lanes) (fx- i 1) drop?))))
+
+;; Wraps a frame that must fail Huffman literal decoding, rather than merely decode to different bytes.
+(def- w2-d9-bad-case ((fr str)) -> (tuple str i64 i64 z/Dictionary i64 i64 bool str)
+  (vec fr 0 (len fr) (z/empty-dictionary) 65536 8388608 nil "zstd: invalid Huffman literals"))
+
+;; Builds the dropped-byte and prepended-byte frame for each of the four lanes, starting at lane `i`.
+(def- w2-d9-bad-quads ((lanes (list str)) (n i64) (i i64))
+    -> (list (tuple str i64 i64 z/Dictionary i64 i64 bool str))
+  (if (fx>= i 4) nil
+    (cons (w2-d9-bad-case (w2-d9-frame (w2-d9-mutate-lane lanes i t) n))
+          (cons (w2-d9-bad-case (w2-d9-frame (w2-d9-mutate-lane lanes i nil) n))
+                (w2-d9-bad-quads lanes n (fx+ i 1))))))
+
+;; Frames one depth-9 lane as a single stream, recomputing the section length in its 3-byte literals header.
+(def- w2-d9-single ((lane str) (n i64)) -> str
+  (let* ((lits (cat (hex "889876543210") lane))
+         (blk (cat (le24 (fxor 2 (fxor (fxshl n 4) (fxshl (len lits) 14)))) lits (hex "00"))))
+    (cat (hex "28b52ffd0040") (le24 (fxor (fxshl (len blk) 3) 5)) blk)))
+
+;; Pairs a valid single stream with the malformed lanes for one profile. At 700 symbols a lane stays on the X1
+;; depth-9 path, and changing its low end makes the decoder run past the floor or stop eight bits short of it.
+(def- w2-d9-mutated-cases ((hot i64)) -> (list (tuple str i64 i64 z/Dictionary i64 i64 bool str))
+  (let* ((ss (w2-d9-sym-lanes 700 hot)) (lanes (w2-d9-enc-lanes ss)) (lane (car lanes)) (ok-fr (w2-d9-single lane 700)))
+    (cons (vec ok-fr 0 (len ok-fr) (z/empty-dictionary) 65536 8388608 t (w15-bytes (car ss)))
+          (append (w2-d9-bad-quads lanes 700 0)
+                  (list (w2-d9-bad-case (w2-d9-single (w2-d9-shift-lane lane t) 700))
+                        (w2-d9-bad-case (w2-d9-single (w2-d9-shift-lane lane nil) 700)))))))
+
+;; Checks each `(frame ... want)` row through the stateless decoder, matching exact bytes or the exact error.
 (def- w2-stateless-ok? ((cases (list (tuple str i64 i64 z/Dictionary i64 i64 bool str)))) -> bool
   (or (null cases)
-      (and (equal (z/decompress (at (car cases) 0)) (res/Ok (at (car cases) 7))) (w2-stateless-ok? (cdr cases)))))
+      (let ((tc (car cases)))
+        (and (equal (z/decompress (at tc 0)) (if (at tc 6) (res/Ok (at tc 7)) (res/Err (at tc 7))))
+             (w2-stateless-ok? (cdr cases))))))
 
-;; Direct 64-byte match arm boundaries, and depth-9 `(k, q)` lanes over every batch remainder modulo 5.
+;; Direct 64-byte match arm, dictionary extra-bits boundaries, and depth-9 lanes both valid and malformed.
 (def- wave2-hot-loop-regressions () -> bool
-  (let ((cases (cons (w2-arm64-case) (w2-d9-cases '(64 696 697 698 699 700 1000)))))
-    (and (w2-stateless-ok? cases) (w20-wksp-check cases))))
+  (let* ((dict (w15-mk-lit 128 53 7))
+         (pd (match (z/prepare-dict dict) ((res/Ok d) d) ((res/Err e) (error e))))
+         (huff (append (cons (w2-arm64-case) (w2-d9-cases '(64 696 697 698 699 700 1000)))
+                       (append (w2-d9-mutated-cases 14) (w2-d9-mutated-cases 2))))
+         (dict-cases (w2-dict-cases dict pd '(63 64 65))))
+    (and (w2-stateless-ok? huff) (w2-prepared-ok? dict-cases) (w20-wksp-check (append huff dict-cases)))))
 
 ;; Verifies parallel ZSTD multi-frame compress/decompress parity across T=1/2/3/4/8/16.
 (def- w3f4-zstd-parity ((data str) (lv i64) (fsz i64) (want-c str) (ts (list i64))) -> bool
