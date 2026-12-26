@@ -551,6 +551,21 @@ outcomes instead of pinning unrelated constants. For these records, ACR means `t
 - H3 exchanges plus `t36_acr_h2.aln` cover protocols, not model transitions. Replay duplicate ACK/loss
   against a sent-packet ledger; drive `lib/acr_h2_hpack.aln` through evict/reinsert and compare decoded
   fields, beyond wire parsing.
+- Covered by `t97_acr_quic_sent.aln`, `t98_acr_hpack_table.aln`, `t99_acr_quic_window.aln`, `t_r82_quic_ack_dos.aln`,
+  `t36_acr_h2.aln`, `t_w9c_h2_coalesce.aln` and `t78_acr_quic_callers.aln` (49 faults, 47 caught).
+  `AcrQuicRulesProof.lean` and `AcrH2FlowProof.lean` prove the arithmetic. Keep for now: the proofs and tests are on
+  main, but its 51 theorems have not been gone through one by one.
+  - Tree of sent packets: every operation agrees with a sorted list, and order, balance and cached numbers hold, for all
+    orders and subsets of six packets and on seeded sequences.
+  - Bytes in flight: not released on loss, probe or key discard (`t_r82` against a set model, `t78`).
+  - Send gate: a sender without acknowledgements stops at its window (`t99`). No test noticed its removal before.
+  - HTTP/2 send windows: overflow, a changed initial size, and both windows respected. The connection window was not
+    checked before (`t_w9c`).
+  - Server streams: even, reused, finished and future stream numbers (`t36`).
+  - HPACK table: sizes, eviction order, oversized entries, updates and lowered limits against a list (`t98`).
+  - Not caught, because another check has the same effect: no exemption of probes from the gate (what a probe resends
+    leaves the bytes in flight first), and a field before a required table update (refused at the end of the block).
+  - The model proves NewReno, which halves the window. Shipped connections use CUBIC and keep 0.7 of it.
 - References: `verify-acr`; `docs/acr.md:474`; `docs/designs/compiler/lean-provenance-audit.md:151`;
   `docs/designs/crypto/crypto-audit-scope.md:205`; `docs/designs/web/alien-web-design.md:19`;
   `docs/verification-and-security.md:706`.

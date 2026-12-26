@@ -341,6 +341,37 @@
     (net/acr-tcp-close fd)
     (h2/acr-h2-stop srv)))
 
+;; DATA bytes on all streams up to want, or fewer when none came for tmo ms. Returns (bytes . rest).
+(def- read-all-data ((fd i64) (buf str) (want i64) (got i64) (tmo i64)) -> (pair i64 str) !io
+  (if (fx>= got want)
+    (cons got buf)
+    (let ((rf (read-frame fd buf tmo)))
+      (if (null rf)
+        (cons got buf)
+        (let ((f (car rf)))
+          (read-all-data fd (cdr rf) want (if (fx= (h2/h2frame-ftype f) 0) (fx+ got (len (h2/h2frame-payload f))) got)
+            tmo))))))
+
+;; Test 5b: two 40,000-byte bodies on streams with large windows share the connection window of 65,535 bytes, and the
+;; rest follows only once the peer raises it.
+(def- test-connection-window () -> bool (!io !actors)
+  (let* ((srv (must-srv (h2/acr-h2-start 0 handler) "t5b server"))
+         (fd (must-fd (net/acr-tcp-connect-opt "127.0.0.1" (h2/acr-h2-port srv) 5000) "t5b tcp connect"))
+         (req (list (cons ":method" "GET") (cons ":scheme" "http") (cons ":authority" "x") (cons ":path" "/big")))
+         (e1 (h2/acr-h2-hpack-encode (h2/acr-h2-hpack-new 4096) req nil)) (e3 (h2/acr-h2-hpack-encode (cdr e1) req nil)))
+    (raw-write fd (cat (h2/acr-h2-preface) (h2/acr-h2-frame-settings (list (cons 4 1000000)))
+                       (h2/acr-h2-frame-settings-ack) (h2/acr-h2-encode-frame 1 5 1 (car e1))
+                       (h2/acr-h2-encode-frame 1 5 3 (car e3))))
+    (let ((r1 (read-all-data fd "" 80000 0 500)))
+      (check (cat "t5b DATA stops at the connection window (got " (str (car r1)) ")") (fx= (car r1) 65535))
+      (raw-write fd (h2/acr-h2-frame-window-update 0 14464))
+      (let ((r2 (read-all-data fd (cdr r1) 80000 65535 500)))
+        (check (cat "t5b DATA stops at the raised window (got " (str (car r2)) ")") (fx= (car r2) 79999))
+        (raw-write fd (h2/acr-h2-frame-window-update 0 1))
+        (check "t5b the last byte" (fx= (car (read-all-data fd (cdr r2) 80000 79999 3000)) 80000))))
+    (net/acr-tcp-close fd)
+    (h2/acr-h2-stop srv)))
+
 ;; Fake peer: answer SETTINGS, then reply to the first request HEADERS with HEADERS + DATA + trailers
 ;; in ONE segment.
 (def- trailer-peer-loop ((fd i64) (buf str)) -> bool !io
@@ -430,6 +461,7 @@
 (test-multiplexed-batch)
 (test-client-coalesce)
 (test-flow-control)
+(test-connection-window)
 (test-trailers)
 (test-write-error)
 (test-pings)

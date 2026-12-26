@@ -899,6 +899,14 @@
       (cat ps (h2/acr-h2-frame-window-update 1 1)) 1)
     (srv-expect-goaway-raw port "H6 WINDOW_UPDATE on idle even stream -> GOAWAY(PROTOCOL_ERROR)"
       (cat ps (h2/acr-h2-frame-window-update 2 1)) 1)
+    (srv-expect-goaway-raw port "H6 WINDOW_UPDATE on an even stream below an open one -> GOAWAY(PROTOCOL_ERROR)"
+      (cat ps (hfr 5 5 (rq "GET" "/slow")) (h2/acr-h2-frame-window-update 2 1)) 1)
+    (srv-expect-goaway-raw port "H6 request on an even stream -> GOAWAY(PROTOCOL_ERROR)"
+      (cat ps (hfr 2 5 (rq "GET" "/fast/even"))) 1)
+    (srv-expect-goaway-raw port "H6 request on a stream below the last one -> GOAWAY(PROTOCOL_ERROR)"
+      (cat ps (hfr 5 5 (rq "GET" "/fast/up")) (hfr 3 5 (rq "GET" "/fast/down"))) 1)
+    (srv-expect-goaway-raw port "H6 second request on a finished stream -> GOAWAY(PROTOCOL_ERROR)"
+      (cat ps (hfr 5 5 (rq "GET" "/slow")) (h2/acr-h2-frame-rst-stream 5 8) (hfr 5 5 (rq "GET" "/fast/again"))) 1)
     (srv-expect-goaway-raw port "H6 RST_STREAM on idle stream -> GOAWAY(PROTOCOL_ERROR)"
       (cat ps (h2/acr-h2-frame-rst-stream 1 8)) 1)
     (srv-expect-goaway-raw port "H6 DATA on idle stream -> GOAWAY(PROTOCOL_ERROR)" (cat ps (dfr 1 1 "x")) 1)

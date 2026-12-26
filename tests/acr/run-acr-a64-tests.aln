@@ -491,8 +491,9 @@
               " pool=0" " pool=0"))
       ;; Wave 11E: gRPC bidi/interceptors/health, HTTP/HTTPS-PSK/H2 pool, durable Raft WAL and membership.
       (lib-steps "4" 180 st (list "t_w11e_grpc_bidi_health" "t_w11e_http_pool_psk" "t_w11e_raft_wal_membership") skip)
-      ;; Raft safety on seeded schedules, and crash recovery of its log at every byte.
-      (lib-steps "4" 240 st (list "t96_acr_raft_wal") quiet)
+      ;; The Raft log cut at every byte; QUIC packets in flight, HPACK table, congestion window.
+      (lib-steps "4" 240 st (list "t96_acr_raft_wal" "t97_acr_quic_sent" "t98_acr_hpack_table"
+                                  "t99_acr_quic_window") quiet)
       ;; Wave 11B: pre-spawn old-gen pool cap (N4) and the zero-GC stack-detached barrier wake restore.
       (lib-steps "4" 240 nil (list "t_w11b_scale_wake_n4") skip)
       (lib-steps "1" 240 nil (list "t_w11b_scale_wake_n4") " W=1")

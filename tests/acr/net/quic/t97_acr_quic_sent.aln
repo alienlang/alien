@@ -1,0 +1,193 @@
+;;; tests/acr/net/quic/t97_acr_quic_sent.aln -- The tree of packets in flight against a plain list
+;;; lib/acr_quic_wire.aln keeps the packets that a connection waits for in a balanced tree with cached height, count and
+;;; latest send time. Every operation must give what the same operation on a sorted list gives:
+;;;   1. Inserting six packets in every order, then acknowledging every subset of them, one range at a time and as one
+;;;      frame, in every split of the subset into ranges that a decoder accepts.
+;;;   2. Seeded sequences of inserts, deletes, replacements, acknowledgements and removals of the oldest packet, on up
+;;;      to a few hundred packets.
+;;; After an operation the test walks the tree: order, balance and the three cached numbers of every node.
+
+(import acr_quic_wire :as w)
+
+;; A tree and packet of the test, whose frame lists hold numbers.
+(type Tree (w/SentTree i64))
+(type Pkt (w/QSent i64))
+
+;; Abort with label unless ok holds.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "t97_acr_quic_sent FAIL: " label))))
+
+;; Packet pn, sent at a time that does not follow the packet number.
+(def- pkt ((pn i64) (salt i64)) -> Pkt
+  (w/make-qsent pn (fxmod (fx+ (fx* pn 37) salt) 101) (fx+ 1200 salt) (list salt)))
+
+;; ---------------------------------------------------------------------------
+;; The list model: packets in ascending order
+;; ---------------------------------------------------------------------------
+
+;; ps with p in its place, replacing a packet with the same number.
+(def- l-put ((ps (list Pkt)) (p Pkt)) -> (list Pkt)
+  (cond
+    ((null ps) (list p))
+    ((fx< (w/qsent-pn p) (w/qsent-pn (car ps))) (cons p ps))
+    ((fx= (w/qsent-pn p) (w/qsent-pn (car ps))) (cons p (cdr ps)))
+    (t (cons (car ps) (l-put (cdr ps) p)))))
+
+;; ps without the numbers in [lo, hi].
+(def- l-cut ((ps (list Pkt)) (lo i64) (hi i64)) -> (list Pkt)
+  (cond
+    ((null ps) nil)
+    ((and (fx>= (w/qsent-pn (car ps)) lo) (fx<= (w/qsent-pn (car ps)) hi)) (l-cut (cdr ps) lo hi))
+    (t (cons (car ps) (l-cut (cdr ps) lo hi)))))
+
+;; Packets of ps with numbers in [lo, hi], ascending.
+(def- l-range ((ps (list Pkt)) (lo i64) (hi i64)) -> (list Pkt)
+  (cond
+    ((null ps) nil)
+    ((and (fx>= (w/qsent-pn (car ps)) lo) (fx<= (w/qsent-pn (car ps)) hi)) (cons (car ps) (l-range (cdr ps) lo hi)))
+    (t (l-range (cdr ps) lo hi))))
+
+;; ps without every range (hi . lo) of rs.
+(def- l-cut-all ((ps (list Pkt)) (rs (list (pair i64 i64)))) -> (list Pkt)
+  (if (null rs) ps (l-cut-all (l-cut ps (cdr (car rs)) (car (car rs))) (cdr rs))))
+
+;; Packets of ps in some range of rs, descending. rs descends, so the first range holds the highest numbers.
+(def- l-acked ((ps (list Pkt)) (rs (list (pair i64 i64)))) -> (list Pkt)
+  (if (null rs) nil (append (reverse (l-range ps (cdr (car rs)) (car (car rs)))) (l-acked ps (cdr rs)))))
+
+;; ---------------------------------------------------------------------------
+;; Checks
+;; ---------------------------------------------------------------------------
+
+;; Larger of two numbers.
+(def- top ((a i64) (b i64)) -> i64
+  (if (fx> a b) a b))
+
+;; End of the decimal number at i in s.
+(def- num-end ((s str) (i i64)) -> i64
+  (let ((c (byte s i))) (if (or (fx= c 45) (and (fx>= c 48) (fx<= c 57))) (num-end s (fx+ i 1)) i)))
+
+;; Position of byte c in s from i on.
+(def- find ((s str) (c i64) (i i64)) -> i64
+  (if (fx= (byte s i) c) i (find s c (fx+ i 1))))
+
+;; The decimal number at i in s, or -1 for a negative one (only the latest time of an empty tree).
+(def- num ((s str) (i i64)) -> i64
+  (if (fx= (byte s i) 45) -1 (digits s i 0)))
+
+;; Value of the digits from i on, after those counted in acc.
+(def- digits ((s str) (i i64) (acc i64)) -> i64
+  (let ((c (byte s i))) (if (and (fx>= c 48) (fx<= c 57)) (digits s (fx+ i 1) (fx+ (fx* acc 10) (fx- c 48))) acc)))
+
+;; Walk the printed tree at i, #(tag l #(name pn time size (..)) r h n tmax) or #(tag), and check the balance and the
+;; cached numbers of every node. The constructors are private to the library. Gives height, count, latest time and end.
+(def- walk ((s str) (i i64)) -> (tuple i64 i64 i64 i64)
+  (let ((t-end (num-end s (fx+ i 2))))
+    (if (fx= (byte s t-end) 41) (vec 0 0 -1 (fx+ t-end 1))
+      (let* ((a (walk s (fx+ t-end 1))) (pn (fx+ 1 (find s 32 (fx+ (at a 3) 1)))) (tm (num s (fx+ 1 (num-end s pn))))
+             (b (walk s (fx+ 3 (find s 41 pn)))) (h-at (fx+ 1 (at b 3))) (n-at (fx+ 1 (num-end s h-at)))
+             (t-at (fx+ 1 (num-end s n-at))) (hh (fx+ 1 (top (at a 0) (at b 0)))) (nn (fx+ 1 (fx+ (at a 1) (at b 1))))
+             (tt (top tm (top (at a 2) (at b 2)))) (d (fx- (at a 0) (at b 0))))
+        (check "the tree is balanced" (and (fx<= d 1) (fx>= d -1)))
+        (check "the cached height, count and latest time are right"
+          (and (fx= (num s h-at) hh) (fx= (num s n-at) nn) (fx= (num s t-at) tt)))
+        (vec hh nn tt (fx+ 1 (num-end s t-at)))))))
+
+;; Require st to hold exactly ps, in order, and every node to be right.
+(def- agree ((label str) (st Tree) (ps (list Pkt))) -> bool
+  (let ((n (len ps)))
+    (if (or (fx< n 9) (fx= (fxmod n 8) 0)) (check "nothing follows the tree" (fx= (at (walk (str st) 0) 3) (len (str st)))) t)
+    (check "the number of packets" (fx= (w/sn-count st) n))
+    (check label (equal (reverse (w/sn-all st nil)) ps))
+    (check "the oldest packet" (equal (w/sn-min st) (if (null ps) nil (car ps))))))
+
+;; Acknowledge rs on st, which holds ps: the packets found, and what stays.
+(def- check-ack ((st Tree) (ps (list Pkt)) (rs (list (pair i64 i64)))) -> bool
+  (check "acknowledged packets" (equal (w/acked-packets st rs) (l-acked ps rs)))
+  (agree "packets left after an acknowledgement" (w/sn-del-acked st rs) (l-cut-all ps rs)))
+
+;; ---------------------------------------------------------------------------
+;; 1. Six packets, every order and every subset
+;; ---------------------------------------------------------------------------
+
+;; Ranges of the numbers below i whose bit is set in m, highest first, open at hi when hi is not negative.
+(def- ranges ((m i64) (i i64) (hi i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
+  (cond
+    ((fx< i 0) (reverse (if (fx< hi 0) acc (cons (cons hi 0) acc))))
+    ((fx= (fxand (fxshr m i) 1) 1) (ranges m (fx- i 1) (if (fx< hi 0) i hi) acc))
+    ((fx< hi 0) (ranges m (fx- i 1) -1 acc))
+    (t (ranges m (fx- i 1) -1 (cons (cons hi (fx+ i 1)) acc)))))
+
+;; Acknowledge every subset of 0..5, and delete every single packet.
+(def- all-subsets ((st Tree) (ps (list Pkt)) (m i64)) -> i64
+  (if (fx= m 64) m
+    (progn
+      (check-ack st ps (ranges m 5 -1 nil))
+      (if (fx< m 7) (agree "one packet deleted" (w/sn-del st m) (l-cut ps m m)) t)
+      (all-subsets st ps (fx+ m 1)))))
+
+;; Insert the packets of rest in every order.
+(def- all-orders ((st Tree) (ps (list Pkt)) (rest (list i64)) (tried (list i64)) (n i64)) -> i64
+  (cond
+    ((and (null rest) (null tried)) (all-subsets st ps 0) (fx+ n 1))
+    ((null rest) n)
+    (t
+     (let* ((p (pkt (car rest) 0)) (st1 (w/sn-put st p)) (ps1 (l-put ps p)))
+       (agree "one packet inserted" st1 ps1)
+       (all-orders st ps (cdr rest) (cons (car rest) tried)
+         (all-orders st1 ps1 (append (cdr rest) tried) nil n))))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Seeded sequences
+;; ---------------------------------------------------------------------------
+
+;; Next state of the generator, 31 bits.
+(def- next-seed ((s i64)) -> i64
+  (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+
+;; A number in [0, n) from generator state s.
+(def- pick ((s i64) (n i64)) -> i64
+  (fxmod (fxshr s 9) n))
+
+;; Up to k ranges below hi, highest first, with gaps between them.
+(def- some-ranges ((s i64) (hi i64) (k i64)) -> (list (pair i64 i64))
+  (if (or (fx= k 0) (fx< hi 0)) nil
+    (let* ((s1 (next-seed s)) (lo (top 0 (fx- hi (pick s 12)))))
+      (cons (cons hi lo) (some-ranges s1 (fx- lo (fx+ 2 (pick s1 9))) (fx- k 1))))))
+
+;; k operations on st, which holds ps. New packets mostly take the next number, as in a connection.
+(def- churn ((st Tree) (ps (list Pkt)) (s i64) (next i64) (k i64)) -> i64
+  (if (fx= k 0) next
+    (let* ((s1 (next-seed s)) (s2 (next-seed s1)) (op (pick s1 16)) (x (pick s2 (fx+ next 3))))
+      (cond
+        ((fx< op 11)
+         (let* ((p (if (fx= op 0) (pkt x k) (pkt next 0))) (st1 (w/sn-put st p)) (ps1 (l-put ps p)))
+           (agree "a packet inserted" st1 ps1)
+           (churn st1 ps1 s2 (top next (fx+ 1 (w/qsent-pn p))) (fx- k 1))))
+        ((fx= op 11)
+         (let ((st1 (w/sn-del st x)) (ps1 (l-cut ps x x)))
+           (check "look up a packet" (equal (w/sn-get st x) (let ((r (l-range ps x x))) (if (null r) nil (car r)))))
+           (agree "a packet deleted" st1 ps1)
+           (churn st1 ps1 s2 next (fx- k 1))))
+        ((fx= op 12)
+         (let ((st1 (w/sn-drop-min st)) (ps1 (if (null ps) nil (cdr ps))))
+           (agree "the oldest packet deleted" st1 ps1)
+           (churn st1 ps1 s2 next (fx- k 1))))
+        ((fx= op 13)
+         (check "a range of packets" (equal (w/sn-range-desc st (fx- x 9) x nil) (reverse (l-range ps (fx- x 9) x))))
+         (churn st ps s2 next (fx- k 1)))
+        (t
+         (let ((rs (some-ranges s2 (fx- next (pick s1 5)) 3)))
+           (check-ack st ps rs)
+           (churn (w/sn-del-acked st rs) (l-cut-all ps rs) s2 next (fx- k 1))))))))
+
+;; churn for the seeds k .. 1.
+(def- churns ((k i64) (acc i64)) -> i64
+  (if (fx= k 0) acc (churns (fx- k 1) (fx+ acc (churn (w/SnTip) nil (fx* k 7919) 0 400)))))
+
+;; Entry point.
+(def xa-cli-main () -> i64 !io
+  (let* ((n (all-orders (w/SnTip) nil (list 0 1 2 3 4 5) nil 0)) (m (churns 200 0)))
+    (check "every order was tried" (fx= n 720))
+    (print (cat "PASS t97_acr_quic_sent: orders=" (str n) " subsets=64 seeded-packets=" (str m)))
+    0))
