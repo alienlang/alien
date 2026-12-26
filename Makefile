@@ -2472,7 +2472,7 @@ test-browser-macos: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir bench/browser/macos --lib-dir tests/browser tests/browser/run_macos_v18_test.aln
 
 # Run AlienGames SDK v0.1, Saucer Breaker, schema-hash drift, static site build, and Wasm32 E2E tests.
-test-game: build/alien-compiler build/alien build/alien-run
+test-game: build/alien-compiler build/alien build/alien-run build/alien-ir-verify
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/game/run_game_tests.aln
 	@set -eu; OS=$$(uname -s); ARCH=$$(uname -m); \
 	if [ "$$OS" != "Linux" ]; then echo "[SKIP] test_android_jni_lifecycle: freestanding Typed Alien-S ELF link requires Linux host ($$OS/$$ARCH)"; exit 0; fi; \

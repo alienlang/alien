@@ -156,6 +156,7 @@ Run the full head-to-head [benchmark suite](../bench/games/README.md) (`G1`-`G4`
 
 ```bash
 ./build/alien-run --lib-dir lib bench/games/run_all_benchmarks.aln
+./build/alien-run --lib-dir lib --lib-dir bench/games bench/games/bench_w4.aln
 ```
 
 ## Formal Verification (`make verify-game`)

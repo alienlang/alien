@@ -1,0 +1,603 @@
+;;; bench/games/bench_w4_core.aln -- Pure (--caps none) CLI, validation, statistics, rounding, report, and stat-ppid
+;;; core for bench/games/bench_w4.aln (head-to-head G1 5k Swarm + G2A 200 Circles Alien Wasm32 vs Matched JS).
+;;;
+;;; Compiles cleanly with: --lib-dir lib --lib-dir bench/games --caps none --strict-types -O2 --verify-ir
+
+(module bench_w4_core
+  (export StrList Times
+          Plan make-plan plan-engine plan-engine-args plan-wasm plan-worker plan-out plan-warmup plan-ticks plan-runs
+          plan-timeout-sec
+          Cli Help Bad Run
+          script-name help-text trim excerpt
+          validate-path parse-args
+          normalize-zero fixed-js-text round-js select extremes
+          Arm make-arm arm-samples arm-checksum
+          Observation make-observation observation-runtime observation-engine-kind observation-warmup observation-ticks
+          observation-runs observation-alien-g1 observation-js-g1 observation-alien-g2 observation-js-g2
+          parse-observation build-report format-report
+          admits-write parse-stat-ppid)
+  (import games_bench_checks :as ck)
+  (import games_bench_json :as js)
+  (import macros :as m)
+  (import result :as res)
+  (import unicode_utf8 :as u)
+
+  (type StrList (list str))
+  (type StrMap (map str str))
+  (type Times (list f64))
+
+  ;; ---- Script Metadata & Safe Diagnostics ----
+
+  ;; Canonical script name used in usage and error lines.
+  (def script-name () -> str
+    "bench_w4.aln")
+
+  ;; Usage and option summary printed for --help / -h.
+  (def help-text () -> str
+    (cat "usage: " (script-name) " [--engine PROGRAM] [--engine-arg=ARG ...] [--wasm FILE]\n"
+         "                    [--worker-script FILE] [--warmup N] [--ticks N] [--runs N]\n"
+         "                    [--timeout-sec N] [--out-json FILE] [--help]\n\n"
+         "Head-to-head G1 (5k Swarm) + G2A (200 Circles) Alien Wasm32 vs Matched JS Float64Array benchmark.\n\n"
+         "  -h, --help            show this help and exit\n"
+         "  --engine PROGRAM      JS engine executable (default: NODE_BIN or node on PATH)\n"
+         "  --engine-arg ARG      extra engine flag passed before worker script (repeatable; use --engine-arg=--flag)\n"
+         "  --wasm FILE           compiled bench_kernels.wasm path (default: build/games/bench_kernels.wasm)\n"
+         "  --worker-script FILE  JS worker shim path (default: bench/games/bench_w4.mjs)\n"
+         "  --warmup N            untimed warmup ticks, 0..10000 (default: 20)\n"
+         "  --ticks N             simulation ticks per timed run, 1..100000 (default: 300)\n"
+         "  --runs N              timed runs per kernel arm, 1..1000 (default: 7)\n"
+         "  --timeout-sec N       worker timeout in seconds, 1..3600 (default: 300)\n"
+         "  --out-json FILE       also write the report to FILE, replaced by rename (also --out)\n\n"
+         "exit status: 0 success; 1 worker, parity, or I/O error; 2 invalid arguments or paths\n"))
+
+  ;; True for ASCII whitespace (space, tab, LF, VT, FF, CR).
+  (def- blank-p ((b i64)) -> bool
+    (or (fx= b 32) (and (fx>= b 9) (fx<= b 13))))
+
+  ;; First index from i that is not ASCII whitespace, or string length.
+  (def- skip-blanks ((s str) (i i64)) -> i64
+    (if (and (fx< i (len s)) (blank-p (byte s i))) (skip-blanks s (fx+ i 1)) i))
+
+  ;; Index after the last non-whitespace byte before i, or 0.
+  (def- before-blanks ((s str) (i i64)) -> i64
+    (if (and (fx> i 0) (blank-p (byte s (fx- i 1)))) (before-blanks s (fx- i 1)) i))
+
+  ;; Trims leading and trailing ASCII whitespace.
+  (def trim ((s str)) -> str
+    (let ((from (skip-blanks s 0)))
+      (if (fx= from (len s)) "" (sub s from (before-blanks s (len s))))))
+
+  ;; Sanitizes bytes in s[i..len) to printable ASCII, replacing whitespace with space and control/non-ASCII with '?'.
+  (def- printable-loop ((s str) (i i64) (n i64) (out !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str out)
+      (let ((b (byte s i)))
+        (printable-loop s (fx+ i 1) n
+          (strbuf-push-byte! out
+            (cond
+              ((blank-p b) 32)
+              ((and (fx> b 32) (fx< b 127)) b)
+              (t 63)))))))
+
+  ;; Returns a terminal-safe printable ASCII tail of diagnostic text s (at most 1000 bytes).
+  (def excerpt ((s str)) -> str
+    (let* ((t0 (trim s))
+           (n (len t0))
+           (start (if (fx> n 1000) (fx- n 1000) 0)))
+      (printable-loop t0 start n (strbuf-new (fx- n start)))))
+
+  ;; ---- Strict Path Validation ----
+
+  ;; True when s[i..n) contains any ASCII control byte (0x00..0x1F or 0x7F).
+  (def- has-ctrl-byte? ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n)
+      nil
+      (let ((b (byte s i)))
+        (if (or (fx< b 32) (fx= b 127)) t (has-ctrl-byte? s (fx+ i 1) n)))))
+
+  ;; Index of the last '/' byte in s[0..i], or -1 when absent.
+  (def- last-slash ((s str) (i i64)) -> i64
+    (cond
+      ((fx< i 0) -1)
+      ((fx= (byte s i) 47) i)
+      (t (last-slash s (fx- i 1)))))
+
+  ;; Validates a file or program path before any filesystem call: non-empty, no control bytes, valid RFC 3629 UTF-8,
+  ;; no trailing '/', and leaf must not be '.' or '..'.
+  (def validate-path ((label str) (p str)) -> (res/Result str str)
+    (let ((n (len p)))
+      (cond
+        ((fx= n 0) (res/Err (cat label " path must not be empty")))
+        ((has-ctrl-byte? p 0 n) (res/Err (cat label " path contains control bytes")))
+        ((fx< (u/valid-to p 0 n) n) (res/Err (cat label " path is not valid UTF-8")))
+        ((fx= (byte p (fx- n 1)) 47) (res/Err (cat label " path must not end with '/'")))
+        (t
+         (let* ((sl (last-slash p (fx- n 1)))
+                (leaf (if (fx< sl 0) p (sub p (fx+ sl 1) n))))
+           (if (or (equal leaf ".") (equal leaf ".."))
+             (res/Err (cat label " path leaf must not be '.' or '..'"))
+             (res/Ok p)))))))
+
+  ;; Validates one --engine-arg value: non-empty, no control bytes, valid RFC 3629 UTF-8.
+  (def- validate-engine-arg ((val str)) -> (? str)
+    (let ((n (len val)))
+      (cond
+        ((fx= n 0) "missing value for --engine-arg")
+        ((has-ctrl-byte? val 0 n) "engine-arg contains control bytes")
+        ((fx< (u/valid-to val 0 n) n) "engine-arg is not valid UTF-8")
+        (t nil))))
+
+  ;; ---- Strict CLI Parser ----
+
+  ;; Checked run configuration parsed from argv. Empty engine/wasm/worker means auto-discover; empty out means stdout only.
+  (struct Plan
+    (engine str)
+    (engine-args StrList)
+    (wasm str)
+    (worker str)
+    (out str)
+    (warmup i64)
+    (ticks i64)
+    (runs i64)
+    (timeout-sec i64))
+
+  ;; Outcome of CLI parsing.
+  (data Cli (Help) (Bad (msg str)) (Run (plan Plan)))
+
+  ;; Known single-value options (canonical long names).
+  (def- value-options () -> StrList
+    (list "--engine" "--wasm" "--worker-script" "--out-json" "--warmup" "--ticks" "--runs" "--timeout-sec"))
+
+  ;; True when x appears in xs.
+  (def- member-p ((x str) (xs StrList)) -> bool
+    (and (not (null xs)) (or (equal x (car xs)) (member-p x (cdr xs)))))
+
+  ;; Parses strict unsigned base-10 ASCII digits in s[i..end) up to hi, returning -1 on error or overflow.
+  (def- parse-uint-loop ((s str) (i i64) (end i64) (hi i64) (acc i64)) -> i64
+    (if (fx>= i end)
+      acc
+      (let ((d (fx- (byte s i) 48)))
+        (if (or (fx< d 0) (fx> d 9))
+          -1
+          (let ((next (fx+ (fx* acc 10) d)))
+            (if (fx> next hi) -1 (parse-uint-loop s (fx+ i 1) end hi next)))))))
+
+  ;; Parses strict unsigned decimal integer in [lo, hi], returning -1 on error.
+  (def- parse-uint-range ((s str) (lo i64) (hi i64)) -> i64
+    (let ((n (len s)))
+      (if (or (fx<= n 0) (fx> n 9))
+        -1
+        (let ((v (parse-uint-loop s 0 n hi 0)))
+          (if (or (fx< v lo) (fx> v hi)) -1 v)))))
+
+  ;; Validates an optional path option when present in given, returning error message or nil.
+  (def- check-opt-path ((given StrMap) (flag str) (label str)) -> (? str)
+    (if (not (has given flag))
+      nil
+      (match (validate-path label (get-or given flag ""))
+        ((res/Err e) e)
+        ((res/Ok _) nil))))
+
+  ;; Finalizes scanned options, validating all numeric bounds and path rules BEFORE honoring --help.
+  (def- finish-args ((given StrMap) (eng-args StrList) (wants-help bool)) -> Cli
+    (let* ((w-raw (get-or given "--warmup" "20"))
+           (t-raw (get-or given "--ticks" "300"))
+           (r-raw (get-or given "--runs" "7"))
+           (to-raw (get-or given "--timeout-sec" "300"))
+           (w (parse-uint-range w-raw 0 10000))
+           (tk (parse-uint-range t-raw 1 100000))
+           (rn (parse-uint-range r-raw 1 1000))
+           (to (parse-uint-range to-raw 1 3600))
+           (pe (or (check-opt-path given "--engine" "engine")
+                   (check-opt-path given "--wasm" "wasm")
+                   (check-opt-path given "--worker-script" "worker-script")
+                   (check-opt-path given "--out-json" "output"))))
+      (cond
+        ((fx< w 0) (Bad (cat "invalid --warmup " (excerpt w-raw) " (expected integer 0..10000)")))
+        ((fx< tk 0) (Bad (cat "invalid --ticks " (excerpt t-raw) " (expected integer 1..100000)")))
+        ((fx< rn 0) (Bad (cat "invalid --runs " (excerpt r-raw) " (expected integer 1..1000)")))
+        ((fx< to 0) (Bad (cat "invalid --timeout-sec " (excerpt to-raw) " (expected integer 1..3600)")))
+        ((not (null pe)) (Bad pe))
+        (wants-help (Help))
+        (t (Run (make-plan (get-or given "--engine" "") (reverse eng-args) (get-or given "--wasm" "")
+                  (get-or given "--worker-script" "") (get-or given "--out-json" "") w tk rn to))))))
+
+  ;; Scans argv after program name; unknown/repeated/missing options and positional arguments fail BEFORE --help.
+  (def- scan-args ((args StrList) (given StrMap) (eng-args StrList) (n-ea i64) (wants-help bool)) -> Cli
+    (if (null args)
+      (finish-args given eng-args wants-help)
+      (let* ((arg (car args))
+             (rest (cdr args))
+             (eq-at (string-find arg "=" 0))
+             (joined (fx>= eq-at 0))
+             (typed (if joined (sub arg 0 eq-at) arg))
+             (flag (if (equal typed "--out") "--out-json" typed)))
+        (cond
+          ((or (equal arg "--help") (equal arg "-h"))
+           (scan-args rest given eng-args n-ea t))
+          ((equal arg "--")
+           (if (null rest) (finish-args given eng-args wants-help)
+             (Bad (cat "unexpected positional argument " (excerpt (car rest))))))
+          ((not (string-eq-at arg 0 "-"))
+           (Bad (cat "unexpected positional argument " (excerpt arg))))
+          ((equal flag "--engine-arg")
+           (cond
+             ((fx>= n-ea 64) (Bad "too many --engine-arg flags (max 64)"))
+             (joined
+              (let* ((val (sub arg (fx+ eq-at 1) (len arg)))
+                     (err (validate-engine-arg val)))
+                (if (not (null err))
+                  (Bad err)
+                  (scan-args rest given (cons val eng-args) (fx+ n-ea 1) wants-help))))
+             ((or (null rest) (equal (car rest) "") (string-eq-at (car rest) 0 "-"))
+              (Bad "missing value for --engine-arg (use --engine-arg=--flag for dash-prefixed flags)"))
+             (t
+              (let ((err (validate-engine-arg (car rest))))
+                (if (not (null err))
+                  (Bad err)
+                  (scan-args (cdr rest) given (cons (car rest) eng-args) (fx+ n-ea 1) wants-help))))))
+          ((not (member-p flag (value-options)))
+           (Bad (cat "unknown option " (excerpt arg))))
+          ((has given flag)
+           (Bad (cat "repeated option " flag)))
+          (joined
+           (let ((val (sub arg (fx+ eq-at 1) (len arg))))
+             (if (equal val "")
+               (Bad (cat "missing value for " typed))
+               (scan-args rest (put given flag val) eng-args n-ea wants-help))))
+          ((or (null rest) (equal (car rest) "") (string-eq-at (car rest) 0 "-"))
+           (Bad (cat "missing value for " typed)))
+          (t (scan-args (cdr rest) (put given flag (car rest)) eng-args n-ea wants-help))))))
+
+  ;; Parses command-line arguments after the program name.
+  (def parse-args ((args StrList)) -> Cli
+    (scan-args args (map) nil 0 nil))
+
+  ;; ---- Exact Binary64 Rounding & -0.0 Normalization (Reusing games_bench_json) ----
+
+  ;; Normalizes IEEE-754 -0.0 to +0.0 while keeping every other value intact.
+  (def normalize-zero ((x f64)) -> f64
+    (if (f64= x 0.0) 0.0 x))
+
+  ;; Exact JavaScript x.toFixed(digits) text for digits in 1..20 (reusing games_bench_json/fixed-text).
+  (def fixed-js-text ((x f64) (digits i64)) -> str
+    (js/fixed-text x digits))
+
+  ;; Exact JavaScript Number(x.toFixed(digits)) with -0.0 normalized to +0.0.
+  (def round-js ((x f64) (digits i64)) -> f64
+    (if (js/finite-p x) (normalize-zero (js/fixed x digits)) x))
+
+  ;; ---- Linear-Time Selection (Median-of-Medians) & Extremes ----
+
+  ;; Inserts x into an ascending list of at most 5 numbers.
+  (def- insert-small ((x f64) (sorted Times)) -> Times
+    (if (or (null sorted) (js/le x (car sorted)))
+      (cons x sorted)
+      (cons (car sorted) (insert-small x (cdr sorted)))))
+
+  ;; Sorts the first n (<= 5) elements of xs in ascending order and returns (sorted . rest).
+  (def- sort-first ((xs Times) (n i64) (sorted Times)) -> (pair Times Times)
+    (if (or (fx<= n 0) (null xs))
+      (cons sorted xs)
+      (sort-first (cdr xs) (fx- n 1) (insert-small (car xs) sorted))))
+
+  ;; Collects the median of every 5-element chunk of xs in tail-recursive O(N) time.
+  (def- group-medians ((xs Times) (acc Times)) -> Times
+    (if (null xs)
+      acc
+      (let* ((p (sort-first xs 5 nil))
+             (g (car p)))
+        (group-medians (cdr p) (cons (nth (fx/ (len g) 2) g) acc)))))
+
+  ;; Partition of xs around pivot: elements below (with count), count equal, and elements above.
+  (struct Split (below Times) (n-below i64) (n-same i64) (above Times))
+
+  ;; Tail-recursive 3-way partition of xs around pivot.
+  (def- partition ((xs Times) (pivot f64) (below Times) (nb i64) (ns i64) (above Times)) -> Split
+    (if (null xs)
+      (make-split below nb ns above)
+      (let ((x (car xs)))
+        (cond
+          ((f64< x pivot) (partition (cdr xs) pivot (cons x below) (fx+ nb 1) ns above))
+          ((f64> x pivot) (partition (cdr xs) pivot below nb ns (cons x above)))
+          (t (partition (cdr xs) pivot below nb (fx+ ns 1) above))))))
+
+  ;; Deterministic O(N) worst-case order statistic: returns item at 0-based rank k of n-element list xs.
+  (def select ((xs Times) (n i64) (k i64)) -> f64
+    (if (fx<= n 5)
+      (nth k (car (sort-first xs n nil)))
+      (let* ((groups (fx/ (fx+ n 4) 5))
+             (pivot (select (group-medians xs nil) groups (fx/ groups 2)))
+             (s (partition xs pivot nil 0 0 nil))
+             (upto (fx+ (split-n-below s) (split-n-same s))))
+        (cond
+          ((fx< k (split-n-below s)) (select (split-below s) (split-n-below s) k))
+          ((fx< k upto) pivot)
+          (t (select (split-above s) (fx- n upto) (fx- k upto)))))))
+
+  ;; Single-pass tail-recursive minimum and maximum of xs seeded by (lo . hi).
+  (def extremes ((xs Times) (lo f64) (hi f64)) -> (pair f64 f64)
+    (if (null xs)
+      (cons lo hi)
+      (let ((x (car xs)))
+        (extremes (cdr xs) (if (f64< x lo) x lo) (if (f64> x hi) x hi)))))
+
+  ;; ---- Strict Raw Worker Observation Validation ----
+
+  ;; Checked raw observation of one kernel arm: non-negative finite elapsed samples and verified deterministic checksum.
+  (struct Arm (samples Times) (checksum f64))
+
+  ;; Checked raw observation emitted by bench_w4.mjs --worker across all 4 arms.
+  (struct Observation
+    (runtime str)
+    (engine-kind str)
+    (warmup i64)
+    (ticks i64)
+    (runs i64)
+    (alien-g1 Arm)
+    (js-g1 Arm)
+    (alien-g2 Arm)
+    (js-g2 Arm))
+
+  ;; Top-level keys permitted in the worker JSON reply.
+  (def- obs-keys () -> StrList
+    (list "runtime" "warmup" "ticks" "runs" "alien_g1" "js_g1" "alien_g2" "js_g2"))
+
+  ;; Keys permitted inside each arm object of the worker reply.
+  (def- arm-keys () -> StrList
+    (list "samples" "checksums"))
+
+  ;; First object member key not listed in known, or nil.
+  (def- unknown-key ((ms (list (pair str js/Json))) (known StrList)) -> (? str)
+    (cond
+      ((null ms) nil)
+      ((member-p (car (car ms)) known) (unknown-key (cdr ms) known))
+      (t (car (car ms)))))
+
+  ;; Extracts a finite f64 from a JSON value, or nil.
+  (def- finite-num ((v (? js/Json))) -> (? f64)
+    (if (null v) nil (match v ((js/JNum x) (if (js/finite-p x) x nil)) (_ nil))))
+
+  ;; Formats a field validation error.
+  (def- (bad-field a) ((label str) (key str) (v (? js/Json))) -> (res/Result a str)
+    (res/Err (cat label " invalid " key ": " (excerpt (js/show v)))))
+
+  ;; True when ASCII byte b is a decimal digit '0'..'9'.
+  (def- digit-p ((b i64)) -> bool
+    (and (fx>= b 48) (fx<= b 57)))
+
+  ;; Validates runtime string ("Node v<digit>..." or "Bun <digit>...") and returns (runtime . engine-kind).
+  (def- parse-runtime ((o js/Json)) -> (res/Result (pair str str) str)
+    (let ((v (js/field o "runtime")))
+      (if (null v)
+        (bad-field "worker" "runtime" v)
+        (match v
+          ((js/JStr s)
+           (let ((n (len s)))
+             (cond
+               ((or (has-ctrl-byte? s 0 n) (fx< (u/valid-to s 0 n) n))
+                (bad-field "worker" "runtime" v))
+               ((and (fx> n 6) (string-eq-at s 0 "Node v") (digit-p (byte s 6)))
+                (res/Ok (cons s "Node")))
+               ((and (fx> n 4) (string-eq-at s 0 "Bun ") (digit-p (byte s 4)))
+                (res/Ok (cons s "Bun")))
+               (t (bad-field "worker" "runtime" v)))))
+          (_ (bad-field "worker" "runtime" v))))))
+
+  ;; Checks that integer member key equals want exactly.
+  (def- expect-int ((o js/Json) (key str) (want i64)) -> (res/Result i64 str)
+    (let* ((v (js/field o key))
+           (x (finite-num v)))
+      (if (and (not (null x)) (js/whole-p x) (f64= x (f64 want)))
+        (res/Ok want)
+        (bad-field "worker" key v))))
+
+  ;; Collects n finite non-negative (>= 0) sample durations from JSON array items (matching legacy JS timer behavior).
+  (def- parse-samples-loop ((label str) (items (list js/Json)) (i i64) (acc Times)) -> (res/Result Times str)
+    (if (null items)
+      (res/Ok (reverse acc))
+      (let ((x (finite-num (car items))))
+        (if (or (null x) (f64< x 0.0))
+          (bad-field label (cat "samples[" (str i) "]") (car items))
+          (parse-samples-loop label (cdr items) (fx+ i 1) (cons (normalize-zero x) acc))))))
+
+  ;; Collects n finite checksums and enforces exact bit-identity across all runs (matching JS assert/strict Object.is).
+  (def- parse-checksums-loop ((label str) (items (list js/Json)) (i i64) (first-bits int) (first-val f64))
+    -> (res/Result f64 str)
+    (if (null items)
+      (res/Ok first-val)
+      (let ((x (finite-num (car items))))
+        (cond
+          ((null x) (bad-field label (cat "checksums[" (str i) "]") (car items)))
+          ((fx= i 0) (parse-checksums-loop label (cdr items) 1 (f64->bits x) x))
+          ((= (f64->bits x) first-bits) (parse-checksums-loop label (cdr items) (fx+ i 1) first-bits first-val))
+          (t (res/Err (cat label " non-deterministic checksum at run " (str i) ": "
+                           (js/num-text x) " !== " (js/num-text first-val))))))))
+
+  ;; Parses and validates one arm object with exact keys ("samples", "checksums") and exact run count.
+  (def- parse-arm ((label str) (want-runs i64) (v (? js/Json))) -> (res/Result Arm str)
+    (if (null v)
+      (res/Err (cat label " missing arm record"))
+      (match v
+        ((js/JObj ms)
+         (let ((extra (unknown-key ms (arm-keys))))
+           (if (not (null extra))
+             (res/Err (cat label " unknown member: " (excerpt extra)))
+             (let ((sv (js/field v "samples"))
+                   (cv (js/field v "checksums")))
+               (match sv
+                 ((js/JArr sitems)
+                  (if (not (fx= (len sitems) want-runs))
+                    (res/Err (cat label " expected " (str want-runs) " samples, got " (str (len sitems))))
+                    (match cv
+                      ((js/JArr citems)
+                       (if (not (fx= (len citems) want-runs))
+                         (res/Err (cat label " expected " (str want-runs) " checksums, got " (str (len citems))))
+                         (m/let-result (res/Ok res/Err)
+                           ((samples (parse-samples-loop label sitems 0 nil))
+                            (csum (parse-checksums-loop label citems 0 0 0.0)))
+                           (res/Ok (make-arm samples csum)))))
+                      (_ (bad-field label "checksums" cv)))))
+                 (_ (bad-field label "samples" sv)))))))
+        (_ (res/Err (cat label " arm record is not an object"))))))
+
+  ;; Decodes and strictly validates raw JSON output printed by bench_w4.mjs --worker.
+  (def parse-observation ((want-warmup i64) (want-ticks i64) (want-runs i64) (text str))
+    -> (res/Result Observation str)
+    (match (js/decode text)
+      ((res/Err e) (res/Err (cat "worker malformed JSON: " (excerpt e))))
+      ((res/Ok v)
+       (match v
+         ((js/JObj ms)
+          (let ((extra (unknown-key ms (obs-keys))))
+            (if (not (null extra))
+              (res/Err (cat "worker unknown member: " (excerpt extra)))
+              (m/let-result (res/Ok res/Err)
+                ((rt (parse-runtime v))
+                 (w (expect-int v "warmup" want-warmup))
+                 (tk (expect-int v "ticks" want-ticks))
+                 (rn (expect-int v "runs" want-runs))
+                 (ag1 (parse-arm "G1 Alien" want-runs (js/field v "alien_g1")))
+                 (jg1 (parse-arm "G1 JS" want-runs (js/field v "js_g1")))
+                 (ag2 (parse-arm "G2A Alien" want-runs (js/field v "alien_g2")))
+                 (jg2 (parse-arm "G2A JS" want-runs (js/field v "js_g2"))))
+                (res/Ok (make-observation (car rt) (cdr rt) w tk rn ag1 jg1 ag2 jg2))))))
+         (_ (res/Err "worker output is not a JSON object"))))))
+
+  ;; ---- Report Construction & Parity Verification ----
+
+  ;; Computed kernel record together with rounded min/median_ms and raw checksum for cell-level speedup & parity.
+  (struct KernelOut (doc js/Json) (min-ms f64) (median-ms f64) (checksum-raw f64))
+
+  ;; Number member with exact value.
+  (def- num-member ((key str) (x f64)) -> (pair str js/Json)
+    (cons key (js/JNum x)))
+
+  ;; Summarizes one arm using linear-time select + single-pass extremes + exact binary64 JS toFixed rounding.
+  ;; Preserves legacy JS `0` output when very short timings round to 0.000 ms.
+  (def- build-kernel ((label str) (ticks i64) (runs i64) (arm Arm)) -> (res/Result KernelOut str)
+    (let* ((xs (arm-samples arm))
+           (n (len xs))
+           (raw-med (select xs n (fx/ n 2)))
+           (ends (extremes (cdr xs) (car xs) (car xs)))
+           (med (round-js raw-med 3))
+           (lo (round-js (car ends) 3))
+           (hi (round-js (cdr ends) 3))
+           (us (round-js (f64/ (f64* raw-med 1000.0) (f64 ticks)) 2))
+           (raw-sum (normalize-zero (arm-checksum arm)))
+           (csum (round-js raw-sum 4)))
+      (cond
+        ((or (f64< lo 0.0) (f64> lo med) (f64> med hi))
+         (res/Err (cat label " invalid timing range: min=" (js/num-text lo)
+                       " med=" (js/num-text med) " max=" (js/num-text hi))))
+        ((or (not (js/finite-p us)) (f64< us 0.0))
+         (res/Err (cat label " invalid us_per_tick: " (js/num-text us))))
+        (t
+         (res/Ok
+           (make-kernelout
+             (js/JObj
+               (list (num-member "ticks" (f64 ticks))
+                     (num-member "runs" (f64 runs))
+                     (num-member "median_ms" med)
+                     (num-member "us_per_tick" us)
+                     (num-member "min_ms" lo)
+                     (num-member "max_ms" hi)
+                     (num-member "checksum" csum)
+                     (num-member "checksum_raw" raw-sum)))
+             lo med raw-sum))))))
+
+  ;; Pair of cell JSON plus whether both arms had strictly positive rounded min_ms (for games_bench_checks parity).
+  (struct CellOut (doc js/Json) (pos-ms bool))
+
+  ;; Builds one kernel pair (alien_wasm_o2 + js_float64array + speedup_alien_vs_js) and checks < 1e-4 checksum parity.
+  ;; When alien median_ms rounds to 0, emits JSON null for speedup_alien_vs_js matching JS JSON.stringify(+(x/0).toFixed(2)).
+  (def- build-cell ((label str) (ticks i64) (runs i64) (al Arm) (js-arm Arm)) -> (res/Result CellOut str)
+    (m/let-result (res/Ok res/Err)
+      ((ao (build-kernel (cat label " Alien") ticks runs al))
+       (jo (build-kernel (cat label " JS") ticks runs js-arm)))
+      (let* ((ar (kernelout-checksum-raw ao))
+             (jr (kernelout-checksum-raw jo))
+             (diff (f64- ar jr))
+             (amed (kernelout-median-ms ao))
+             (jmed (kernelout-median-ms jo))
+             (sp-val (if (f64> amed 0.0) (js/JNum (round-js (f64/ jmed amed) 2)) (js/JNull)))
+             (sp-ok (match sp-val ((js/JNum x) (and (js/finite-p x) (not (f64< x 0.0)))) (_ t))))
+        (cond
+          ((not (and (f64< diff 1.0e-4) (f64> diff -1.0e-4)))
+           (res/Err (cat label " parity mismatch: alien=" (js/num-text ar) " js=" (js/num-text jr))))
+          ((not sp-ok)
+           (res/Err (cat label " invalid speedup_alien_vs_js: " (js/show sp-val))))
+          (t
+           (res/Ok
+             (make-cellout
+               (js/JObj
+                 (list (cons "alien_wasm_o2" (kernelout-doc ao))
+                       (cons "js_float64array" (kernelout-doc jo))
+                       (cons "speedup_alien_vs_js" sp-val)))
+               (and (f64> (kernelout-min-ms ao) 0.0) (f64> (kernelout-min-ms jo) 0.0)))))))))
+
+  ;; Builds the exact bench_w4 JSON report and cross-validates positive 300-tick/7-run reports with games_bench_checks.
+  (def build-report ((obs Observation)) -> (res/Result js/Json str)
+    (let ((tk (observation-ticks obs))
+          (rn (observation-runs obs)))
+      (m/let-result (res/Ok res/Err)
+        ((g1 (build-cell "G1" tk rn (observation-alien-g1 obs) (observation-js-g1 obs)))
+         (g2 (build-cell "G2A" tk rn (observation-alien-g2 obs) (observation-js-g2 obs))))
+        (let ((doc (js/JObj
+                     (list (cons "runtime" (js/JStr (observation-runtime obs)))
+                           (cons "g1_swarm_5k" (cellout-doc g1))
+                           (cons "g2a_collide_200" (cellout-doc g2))))))
+          (if (and (fx= tk 300) (fx= rn 7) (cellout-pos-ms g1) (cellout-pos-ms g2))
+            (match (ck/parse-suite (observation-engine-kind obs) doc)
+              ((res/Err e) (res/Err (cat "report failed games_bench_checks: " e)))
+              ((res/Ok _) (res/Ok doc)))
+            (res/Ok doc))))))
+
+  ;; Pretty-prints report JSON identically to JSON.stringify(out, null, 2) + "\n".
+  (def format-report ((doc js/Json)) -> str
+    (cat (js/pretty doc) "\n"))
+
+  ;; ---- Pure Write-Admission Arithmetic & /proc/<pid>/stat PPID Parser ----
+
+  ;; True when an effective signed loff_t RLIMIT_FSIZE (-1 unlimited, or >= 0) admits writing count bytes to an open
+  ;; regular file of file-size bytes at offset pos (or EOF when append-p is true).
+  (def admits-write ((eff int) (pos int) (append-p bool) (file-size int) (count int)) -> bool
+    (and (>= pos 0)
+         (>= file-size 0)
+         (>= count 0)
+         (or (< eff 0)
+             (= count 0)
+             (<= (+ (if append-p file-size pos) count) eff))))
+
+  ;; True for horizontal ASCII whitespace (space or tab).
+  (def- hspace? ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9)))
+
+  ;; Advances past spaces and tabs within s[i..end).
+  (def- skip-hspace ((s str) (i i64) (end i64)) -> i64
+    (if (and (fx< i end) (hspace? (byte s i))) (skip-hspace s (fx+ i 1) end) i))
+
+  ;; Advances past non-hspace bytes within s[i..end).
+  (def- skip-token ((s str) (i i64) (end i64)) -> i64
+    (if (and (fx< i end) (not (hspace? (byte s i)))) (skip-token s (fx+ i 1) end) i))
+
+  ;; Index of the last ')' byte in s[0..i], or -1 when absent.
+  (def- last-rparen ((s str) (i i64)) -> i64
+    (cond
+      ((fx< i 0) -1)
+      ((fx= (byte s i) 41) i)
+      (t (last-rparen s (fx- i 1)))))
+
+  ;; Extracts positive PPID string from a /proc/<pid>/stat row (handling spaces/parens in comm), or nil when malformed.
+  (def parse-stat-ppid ((row str)) -> (? str)
+    (let* ((n (len row))
+           (rp (last-rparen row (fx- n 1))))
+      (if (fx< rp 0)
+        nil
+        (let* ((st0 (skip-hspace row (fx+ rp 1) n))
+               (st1 (skip-token row st0 n))
+               (p0 (skip-hspace row st1 n))
+               (p1 (skip-token row p0 n))
+               (ppid-tok (sub row p0 p1))
+               (v (parse-uint-range ppid-tok 1 4194304)))
+          (if (fx< v 1) nil ppid-tok))))))

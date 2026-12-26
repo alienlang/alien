@@ -1,11 +1,11 @@
 ;;; bench/games/games_bench_host.aln -- Checkout, programs, children and report files of the AlienGames benchmarks.
-;;; The effects that run_all_benchmarks.aln and bench_g4.aln share.
+;;; The effects that run_all_benchmarks.aln, bench_g4.aln and bench_w4.aln share.
 
 (module games_bench_host
   (export need must trimmed working-dir checkout runnable-p on-path named-exe Proc proc-pid Root Found
           found-procs found-nested find-run watchdog-main Host host-root EnvPairs child-command guarded timed checked
-          json-from regular-files writable-target parse-fsize-limit parse-fdinfo check-fsize-new write-stdout
-          write-stderr publish utc-now)
+          json-from regular-files writable-target effective-fsize parse-fsize-limit parse-fdinfo check-fsize-new
+          write-stdout write-stderr publish utc-now)
   (import datetime :as dt)
   (import games_bench_json :as js)
   (import result :as res)
@@ -386,11 +386,13 @@
          "exec \"$@\" </dev/null >\"$0/out.log\" 2>\"$0/err.log\""))
 
   ;; Command vector passed to proc-spawn for a child. ALIEN_GAMES_BENCH_RUN is omitted here so it is exported only
-  ;; inside child-source after setsid has established the child's new session.
+  ;; inside child-source after setsid has established the child's new session. TMPDIR is the absolute parent of scratch,
+  ;; because the caller's may be relative and children start in the checkout.
   (def child-command ((root str) (setsid str) (timeout str) (scratch str) (run str) (secs i64) (env EnvPairs)
                       (argv (list str))) -> (list str)
     (let (((base EnvPairs) (list (cons "LC_ALL" "C") (cons "LANGUAGE" nil)
-                                 (cons "SHELLOPTS" nil) (cons "BASHOPTS" nil))))
+                                 (cons "SHELLOPTS" nil) (cons "BASHOPTS" nil)
+                                 (cons "TMPDIR" (sh/dirname scratch)))))
       (append (list "/usr/bin/env" "-C" root)
               (append (env-args (append base env) nil nil)
                       (append (list setsid "/bin/sh" "-c" (child-source) scratch run timeout "-k" "1" "--" (str secs))
@@ -668,7 +670,7 @@
   (def parse-fdinfo ((text str)) -> (res/Result (pair int int) str) (scan-fdinfo text 0 nil nil))
 
   ;; Linux compares RLIMIT_FSIZE as a signed loff_t, so a finite soft limit > INT64_MAX refuses all writes.
-  (def- effective-fsize ((lim int)) -> int
+  (def effective-fsize ((lim int)) -> int
     (if (> lim 9223372036854775807) 0 lim))
 
   ;; Check whether writing n bytes to an already-fstat'd regular file fd fits under soft RLIMIT_FSIZE.

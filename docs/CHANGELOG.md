@@ -70,6 +70,18 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - The AlienTrain ABBA and PyTorch references now share one Alien lookup for GPU architecture and dense BF16/FP8
   peaks, without guessing peaks for unknown GPUs. The PyTorch training reference resolves specs before warmup and
   can still use an explicit BF16 peak when the helper is unavailable.
+- Ported the AlienGames G1/G2A benchmark harness ([`bench/games/bench_w4.aln`](../bench/games/bench_w4.aln)) to pure
+  Alien with a `--caps none` core (`bench_w4_core.aln`), linear-time selection, exact binary64 rounding, and signed
+  zeros kept apart across the worker wire so `+0` and `-0` don't pass as one checksum. The runner reuses the shared
+  `games_bench_host.aln` watchdog for the JS worker and its scratch directory. `--out-json` writes a temporary file
+  beside its target, fsyncs it and renames it into place, and an ordinary error removes that file or
+  names it if it can't be removed, while a run killed as it writes, as by `SIGKILL`, can leave it behind. Regular-file stdout and stderr stay guarded against
+  `RLIMIT_FSIZE`, including the parent `alien-run`, and Node flag forwarding (`--engine-arg`) still reaches the
+  worker. The unminified V8/JSC worker (`bench/games/bench_w4.mjs`, `211 -> 75` LOC) keeps the exact JS
+  `Float64Array` rival kernels, warmup, arm order and timing loop, tested by
+  [`tests/game/bench_w4_test.aln`](../tests/game/bench_w4_test.aln) under `make test-game`. The AlienGames benchmarks now
+  give every child an absolute `TMPDIR`, so `run_all_benchmarks.aln` also works with a relative one.
+
 - AlienOS retired four assembly files. The embedded audit's result record is now Typed Alien-S static data
   (`examples/alien_os/embedded/freestanding/result.als`), checked by strict MIR and object verification on x86-64 and
   AArch64, and `.aln` emitters build the `boot_x64` user entry, fault probes and `boot_probe` entry. Program headers

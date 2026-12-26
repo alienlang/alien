@@ -1,0 +1,401 @@
+#!/usr/bin/env alien-run
+;;; bench/games/bench_w4.aln -- Pure-Alien G1 (5k Swarm) + G2A (200 Circles) Wasm32 vs JS benchmark runner.
+;;;
+;;; Replaces the orchestration, CLI, timing statistics, rounding, parity checks, and JSON report generation formerly
+;;; in bench/games/bench_w4.mjs. bench/games/bench_w4.mjs remains a thin unminified V8/JSC worker shim (<= 75 LOC)
+;;; that instantiates bench_kernels.wasm, runs the original JS Float64Array rival kernels, and emits raw samples.
+;;;
+;;; Usage:
+;;;   build/alien-run --lib-dir lib --lib-dir bench/games bench/games/bench_w4.aln \
+;;;     [--engine PROGRAM] [--engine-arg=ARG ...] [--wasm FILE] [--worker-script FILE] \
+;;;     [--warmup N] [--ticks N] [--runs N] [--timeout-sec N] [--out-json FILE] [--help]
+;;;
+;;; Contract:
+;;;   - Probes fds 0, 1, 2 via fd-fstat on startup, pins closed stdio fds to /dev/null before opening any files, and
+;;;     fails closed if fd 1 is closed (including when invoked via alien-run with parent fd 1 closed).
+;;;   - Runs the JS worker under games_bench_host/guarded, like the other benchmarks: however this program ends, a
+;;;     watchdog ends the worker and removes its scratch directory. A signal sent only to a launcher (alien-run or
+;;;     bench_w4.mjs) does not reach this program, which then finishes on its own.
+;;;   - Regular-file preflight via fd-open (O_NOFOLLOW|O_NONBLOCK|REGONLY = 448) rejects symlinks, FIFOs, directories,
+;;;     and devices for both --wasm and --worker-script before spawning the JS engine.
+;;;   - --out-json is checked before the worker starts and written only after every check passed: to a new
+;;;     .bench_w4.<hex> file beside FILE, then fsync and rename, so FILE holds the old or the new report. An error
+;;;     removes the temporary file, or names it when that fails. A run killed while it writes, as by SIGKILL, can leave
+;;;     the file behind. It is safe to delete.
+;;;   - RLIMIT_FSIZE & /proc contract:
+;;;     * Regular-file stdout/stderr writes (S_ISREG) and --out-json validate /proc/self/limits (unsigned 64-bit rlim_t
+;;;       with signed loff_t effective-fsize clamp), and stdio also /proc/self/fdinfo/<fd> (32-bit unsigned octal flags)
+;;;       plus parent alien-run /proc/<ppid>/{limits,fdinfo/<fd>}, failing closed when /proc is empty or malformed.
+;;;     * Non-regular stdout/stderr descriptors (pipes S_ISFIFO, TTYs, sockets, character devices) are exempt from
+;;;       RLIMIT_FSIZE /proc checks for --help and diagnostics because Linux never enforces RLIMIT_FSIZE on non-regular
+;;;       fds; full benchmark execution still probes /proc/self/limits and needs a mounted /proc for the watchdog.
+
+(import bench_w4_core :as core)
+(import games_bench_host :as host)
+(import result :as res)
+(import result_io :as rio)
+(import sh :as sh)
+
+;; Original open state of stdout/stderr plus optional parent alien-run proc dir ("/proc/<ppid>" or "").
+(struct Stdio (out-open bool) (err-open bool) (parent-proc str))
+
+;; Classification of a target descriptor for RLIMIT_FSIZE handling.
+(data FdTarget (FdClosed) (FdNonRegular) (FdRegular (size int)))
+
+;; True when stat mode bits describe a regular file (S_IFREG = 0100000 = 32768).
+(def- regular-mode? ((mode i64)) -> bool
+  (fx= (fxand mode 61440) 32768))
+
+;; ---- Closed-Stdio Guard (Self & Parent alien-run) ----
+
+;; Strips Linux's " (deleted)" suffix from a /proc/<pid>/exe readlink target and returns its basename.
+(def- clean-exe-basename ((path str)) -> str
+  (let ((n (len path)))
+    (sh/basename (if (and (fx>= n 10) (string-eq-at path (fx- n 10) " (deleted)"))
+                   (sub path 0 (fx- n 10))
+                   path))))
+
+;; Returns "/proc/<ppid>" when started by alien-run (even if this script was renamed), else "".
+(def- detect-alien-run-proc () -> str (!fs-ro !try)
+  (match (rio/try-read-file "/proc/self/stat")
+    ((res/Err _e) "")
+    ((res/Ok row)
+     (let ((ppid (core/parse-stat-ppid row)))
+       (if (null ppid)
+         ""
+         (let* ((pdir (cat "/proc/" ppid))
+                (pexe (match (rio/try-result (lambda () -> (? str) (sys-readlink (cat pdir "/exe"))))
+                        ((res/Ok s) (if (null s) "" s))
+                        ((res/Err _e) "")))
+                (pcomm (match (rio/try-read-file (cat pdir "/comm"))
+                         ((res/Ok s) (core/trim s))
+                         ((res/Err _e) ""))))
+           (if (or (equal (clean-exe-basename pexe) "alien-run") (equal pcomm "alien-run"))
+             pdir
+             "")))))))
+
+;; Pins one closed stdio descriptor (0, 1, or 2) with /dev/null so internal file opens can never alias fds 0..2.
+(def- pin-stdio-fd ((want-fd i64) (was-open bool) (oflags i64)) -> bool !fs
+  (if was-open
+    t
+    (let ((fd (fd-open "/dev/null" oflags 0)))
+      (fx= fd want-fd))))
+
+;; Captures initial stdio open states, pins closed 0..2 to /dev/null FIRST, then checks parent alien-run fds 1 & 2.
+(def- init-stdio () -> (? Stdio) (!fs !fs-ro !try)
+  (let* ((f0 (vecp (fd-fstat 0)))
+         (f1 (vecp (fd-fstat 1)))
+         (f2 (vecp (fd-fstat 2))))
+    (if (not (and (pin-stdio-fd 0 f0 0) (pin-stdio-fd 1 f1 1) (pin-stdio-fd 2 f2 1)))
+      nil
+      (let* ((pdir (detect-alien-run-proc))
+             (p1 (if (equal pdir "") t (vecp (fd-fstatat -100 (cat pdir "/fd/1") 0))))
+             (p2 (if (equal pdir "") t (vecp (fd-fstatat -100 (cat pdir "/fd/2") 0)))))
+        (make-stdio (and f1 p1) (and f2 p2) pdir)))))
+
+;; ---- RLIMIT_FSIZE-Guarded Stdout, Stderr & Output Checks (Reusing games_bench_host Parsers) ----
+
+;; Classifies fd of proc-dir as FdClosed, FdRegular (subject to RLIMIT_FSIZE), or FdNonRegular (pipe/tty/char-dev).
+(def- classify-fd ((proc-dir str) (fd i64)) -> FdTarget !fs-ro
+  (let ((st (if (equal proc-dir "/proc/self") (fd-fstat fd) (fd-fstatat -100 (cat proc-dir "/fd/" (str fd)) 0))))
+    (cond
+      ((not (vecp st)) (FdClosed))
+      ((regular-mode? (at st 3)) (FdRegular (at st 4)))
+      (t (FdNonRegular)))))
+
+;; Validates BOTH /proc/<pid>/limits AND /proc/<pid>/fdinfo/<fd> for a regular file fd, failing closed if unreadable.
+(def- regular-fd-admits? ((proc-dir str) (fd i64) (fsize int) (count i64)) -> bool (!fs-ro !try)
+  (match (rio/try-read-file (cat proc-dir "/limits"))
+    ((res/Err _e) nil)
+    ((res/Ok limits)
+     (match (host/parse-fsize-limit limits)
+       ((res/Err _e) nil)
+       ((res/Ok raw-lim)
+        (match (rio/try-read-file (cat proc-dir "/fdinfo/" (str fd)))
+          ((res/Err _e) nil)
+          ((res/Ok info)
+           (match (host/parse-fdinfo info)
+             ((res/Err _e) nil)
+             ((res/Ok pf)
+              (let ((eff (host/effective-fsize raw-lim))
+                    (append-p (not (= (mod (/ (cdr pf) 1024) 2) 0))))
+                (core/admits-write eff (car pf) append-p fsize count)))))))))))
+
+;; True unless writing size bytes to fd of proc-dir would exceed RLIMIT_FSIZE; non-regular fds (pipes/TTYs/char-devs)
+;; are cleanly separated because Linux never enforces RLIMIT_FSIZE on non-regular descriptors.
+(def- proc-fd-admits? ((proc-dir str) (fd i64) (size i64)) -> bool (!fs-ro !try)
+  (match (classify-fd proc-dir fd)
+    ((FdClosed) nil)
+    ((FdNonRegular) t)
+    ((FdRegular fsize) (regular-fd-admits? proc-dir fd fsize size))))
+
+;; True unless writing size bytes to stdout/stderr fd would exceed self or parent alien-run RLIMIT_FSIZE.
+(def- fd-write-admits? ((st Stdio) (fd i64) (size i64)) -> bool (!fs-ro !try)
+  (let ((pdir (stdio-parent-proc st)))
+    (and (proc-fd-admits? "/proc/self" fd size)
+         (or (equal pdir "") (proc-fd-admits? pdir fd size)))))
+
+;; Writes all bytes of text[off..n) to fd in a loop, returning nil on partial-0 or syscall error.
+(def- write-all-fd ((fd i64) (text str) (off i64) (n i64)) -> bool (!io !fs !try)
+  (if (fx>= off n)
+    t
+    (match (rio/try-result (lambda () -> i64 (sys-fd-write-bytes fd text off (fx- n off))))
+      ((res/Err _e) nil)
+      ((res/Ok w) (if (fx<= w 0) nil (write-all-fd fd text (fx+ off w) n))))))
+
+;; Writes text to stdout (1) or stderr (2) after checking initial open state and RLIMIT_FSIZE.
+(def- emit-fd ((st Stdio) (fd i64) (text str)) -> bool (!io !fs !fs-ro !try)
+  (let ((open? (if (fx= fd 1) (stdio-out-open st) (stdio-err-open st))))
+    (cond
+      ((not open?) nil)
+      ((equal text "") t)
+      ((not (fd-write-admits? st fd (len text))) nil)
+      (t (write-all-fd fd text 0 (len text))))))
+
+;; Emits a formatted terminal-safe diagnostic line to stderr (when originally open and within RLIMIT_FSIZE).
+(def- complain ((st Stdio) (msg str)) -> bool (!io !fs !fs-ro !try)
+  (emit-fd st 2 (cat (core/script-name) ": error: " (core/excerpt msg) "\n")))
+
+;; ---- Checkout Discovery, Input Preflight & Engine Resolution (Reusing games_bench_host) ----
+
+;; True when path can be opened as a regular non-symlink file without blocking on FIFOs.
+(def- reg-openable-p ((path str)) -> bool !fs
+  (let ((fd (fd-open path 448 0)))
+    (if (fx< fd 0) nil (progn (fd-close fd) t))))
+
+;; Preflights a required input/worker file via O_RDONLY|O_NOFOLLOW|O_NONBLOCK|REGONLY (448).
+(def- check-reg-file ((label str) (path str)) -> (res/Result bool str) !fs
+  (let ((fd (fd-open path 448 0)))
+    (if (fx< fd 0)
+      (res/Err (cat "cannot open regular non-symlink " label " file " path " (errno " (str (fx- 0 fd)) ")"))
+      (progn (fd-close fd) (res/Ok t)))))
+
+;; Climbs from dir to the nearest checkout root holding bench/games/bench_w4.aln and bench/games/bench_w4.mjs.
+(def- climb-checkout ((dir str)) -> (? str) (!fs !fs-ro !try)
+  (let ((ok (match (rio/try-result
+                     (lambda () -> bool
+                       (and (reg-openable-p (sh/path-join dir "bench/games/bench_w4.aln"))
+                            (reg-openable-p (sh/path-join dir "bench/games/bench_w4.mjs")))))
+              ((res/Ok b) b)
+              ((res/Err _e) nil))))
+    (cond
+      (ok dir)
+      ((equal (sh/dirname dir) dir) nil)
+      (t (climb-checkout (sh/dirname dir))))))
+
+;; Resolves checkout root: the script's own checkout (ALIEN_SCRIPT_PATH) FIRST, then the executable's own checkout
+;; (/proc/self/exe) SECOND, and only then the working directory ("." for locked cwd parents, else climb cwd).
+(def- find-checkout ((script str) (cwd (? str))) -> (? str) (!fs !fs-ro !exec !try)
+  (let ((from-script
+          (if (equal (sh/basename script) (core/script-name))
+            (match (rio/try-result (lambda () -> (? str) (sh/realpath-existing script)))
+              ((res/Ok r) (if (null r) nil (climb-checkout (sh/dirname r))))
+              ((res/Err _e) nil))
+            nil))
+        (from-exe
+          (match (rio/try-result (lambda () -> (? str) (sys-readlink "/proc/self/exe")))
+            ((res/Ok exe) (if (null exe) nil (climb-checkout (sh/dirname exe))))
+            ((res/Err _e) nil))))
+    (or from-script
+        from-exe
+        (if (and (reg-openable-p "bench/games/bench_w4.aln") (reg-openable-p "bench/games/bench_w4.mjs")) "." nil)
+        (if (null cwd) nil (climb-checkout cwd)))))
+
+;; Resolves a named executable (bare name via games_bench_host/on-path, or path via games_bench_host/runnable-p).
+(def- resolve-named-exe ((label str) (value str) (path str)) -> (res/Result str str) (!fs-ro !exec !try)
+  (cond
+    ((fx< (string-find value "/" 0) 0)
+     (match (rio/try-result (lambda () -> (? str) (host/on-path value path 0 nil)))
+       ((res/Err e) (res/Err e))
+       ((res/Ok found)
+        (if (null found)
+          (res/Err (cat label " executable not found in PATH: " value))
+          (res/Ok found)))))
+    ((host/runnable-p value) (res/Ok value))
+    (t (res/Err (cat label " does not name an executable file: " value)))))
+
+;; Resolves the JS engine: --engine, else NODE_BIN, else "node" on PATH.
+(def- resolve-engine ((eng-arg str) (env (map str str))) -> (res/Result str str) (!fs-ro !exec !try)
+  (let ((path (get-or env "PATH" ""))
+        (node-bin (get-or env "NODE_BIN" "")))
+    (cond
+      ((not (equal eng-arg "")) (resolve-named-exe "--engine" eng-arg path))
+      ((not (equal node-bin "")) (resolve-named-exe "NODE_BIN" node-bin path))
+      (t
+       (match (rio/try-result (lambda () -> (? str) (host/on-path "node" path 0 nil)))
+         ((res/Err e) (res/Err e))
+         ((res/Ok found)
+          (if (null found)
+            (res/Err "node not found in PATH (install Node.js, set NODE_BIN, or pass --engine)")
+            (res/Ok found))))))))
+
+;; Prefixes a relative path starting with '-' with "./" so child programs never parse it as an option.
+(def- safe-child-path ((p str)) -> str
+  (if (string-eq-at p 0 "-") (cat "./" p) p))
+
+;; ---- Report File ----
+
+;; Writes all bytes of text[off..n) to tmp-fd via fd-pwrite, returning t only when every byte is written.
+(def- pwrite-all ((tmp-fd i64) (text str) (off i64) (n i64)) -> bool !fs
+  (if (fx>= off n)
+    t
+    (let* ((rem (fx- n off))
+           (slice (if (fx= off 0) text (sub text off n)))
+           (wn (fd-pwrite tmp-fd slice off)))
+      (if (or (fx<= wn 0) (fx> wn rem)) nil (pwrite-all tmp-fd text (fx+ off wn) n)))))
+
+;; Raises unless path is free or a regular file, in a directory where this user can create files.
+(def- check-target ((path str)) -> bool (!fs-ro !exec !try)
+  (progn
+    (host/writable-target path)
+    (if (fx= (at (sh/exec-cmd (list "/bin/sh" "-c" "test -w \"$1\" && test -x \"$1\"" "sh" (sh/dirname path)) "") 0) 0)
+      t
+      (error (cat "cannot create files in the output directory: " (sh/dirname path))))))
+
+;; Writes text to a new file tmp, syncs it and renames it to path. Returns an error text or nil.
+(def- write-and-rename ((fd i64) (tmp str) (path str) (text str)) -> (? str) !fs
+  (let* ((wrote (pwrite-all fd text 0 (len text)))
+         (synced (if wrote (fd-fsync fd) 0))
+         (closed (fd-close fd))
+         (renamed (if (and wrote (fx= synced 0) (fx= closed 0)) (fd-renameat2 -100 tmp -100 path 0) 0)))
+    (cond
+      ((not wrote) "write failed")
+      ((not (fx= synced 0)) (cat "fsync failed (errno " (str (fx- 0 synced)) ")"))
+      ((not (fx= closed 0)) (cat "close failed (errno " (str (fx- 0 closed)) ")"))
+      ((not (fx= renamed 0)) (cat "rename failed (errno " (str (fx- 0 renamed)) ")"))
+      (t nil))))
+
+;; Replaces path with text through a temporary file beside it. An error removes that file, or names it if it stays.
+(def- publish ((path str) (text str)) -> (res/Result bool str) (!fs !fs-ro !try)
+  (match (host/check-fsize-new (len text))
+    ((res/Err e) (res/Err e))
+    ((res/Ok _)
+     (let* ((tmp (sh/path-join (sh/dirname path) (cat ".bench_w4." (sh/rand-hex 12))))
+            (fd (fd-openat -100 tmp 77 420)))
+       (if (fx< fd 0)
+         (res/Err (cat "cannot create a temporary file for " path " (errno " (str (fx- 0 fd)) ")"))
+         (let ((err (write-and-rename fd tmp path text)))
+           (cond
+             ((null err) (res/Ok t))
+             ((fx= (fd-unlinkat -100 tmp 0) 0) (res/Err (cat "cannot write " path ": " err)))
+             (t (res/Err (cat "cannot write " path ": " err "; temporary file left at " tmp))))))))))
+
+;; ---- Worker Execution & Orchestration ----
+
+;; Unused path for the scratch directory below TMPDIR (value, default /tmp), which may be relative to cwd.
+(def- scratch-path ((value str) (cwd (? str))) -> (res/Result str str) (!fs-ro !try)
+  (let ((dir (sh/path-join cwd (if (equal value "") "/tmp" value))))
+    (cond
+      ((not (string-eq-at dir 0 "/")) (res/Err (cat "TMPDIR is relative to an unknown working directory: " value)))
+      ((not (sh/dir-p dir)) (res/Err (cat "TMPDIR is not a directory: " dir)))
+      (t (res/Ok (sh/path-join dir (cat "alien-w4." (sh/rand-hex 12))))))))
+
+;; Runs the JS worker shim under watchdog supervision and returns its JSON. Raises when it fails or times out.
+(def- run-worker ((scratch str) (engine str) (worker str) (wasm str) (plan core/Plan)) -> str (!io !fs-ro !exec !try)
+  (let ((argv (append (list (safe-child-path engine))
+                      (append (core/plan-engine-args plan)
+                              (list (safe-child-path worker) "--worker" (safe-child-path wasm)
+                                    (str (core/plan-warmup plan)) (str (core/plan-ticks plan))
+                                    (str (core/plan-runs plan)))))))
+    (host/guarded "." scratch
+      (lambda ((h host/Host)) -> str (host/checked h (core/plan-timeout-sec plan) nil argv)))))
+
+;; Validates raw worker observations, computes statistics and parity, and returns formatted JSON report text.
+(def- report-text ((plan core/Plan) (raw str)) -> (res/Result str str)
+  (match (core/parse-observation (core/plan-warmup plan) (core/plan-ticks plan) (core/plan-runs plan) raw)
+    ((res/Err e) (res/Err e))
+    ((res/Ok obs)
+     (match (core/build-report obs)
+       ((res/Err e) (res/Err e))
+       ((res/Ok doc) (res/Ok (core/format-report doc)))))))
+
+;; Resolves default wasm and worker-script paths when omitted on the command line.
+(def- resolve-inputs ((plan core/Plan) (script str) (cwd (? str)))
+  -> (res/Result (pair str str) str) (!fs !fs-ro !exec !try)
+  (let ((w-arg (core/plan-wasm plan))
+        (s-arg (core/plan-worker plan)))
+    (if (and (not (equal w-arg "")) (not (equal s-arg "")))
+      (res/Ok (cons w-arg s-arg))
+      (let ((root (find-checkout script cwd)))
+        (if (null root)
+          (res/Err "no Alien checkout found (run from checkout or pass both --wasm and --worker-script)")
+          (res/Ok (cons (if (equal w-arg "") (sh/path-join root "build/games/bench_kernels.wasm") w-arg)
+                        (if (equal s-arg "") (sh/path-join root "bench/games/bench_w4.mjs") s-arg))))))))
+
+;; Runs the benchmark after inputs and engine are verified, then writes the report to --out-json, if given, and stdout.
+(def- run-verified ((st Stdio) (scratch str) (engine str) (worker str) (wasm str) (plan core/Plan))
+  -> (res/Result bool str) (!io !fs !fs-ro !exec !try)
+  (let* ((out-path (core/plan-out plan))
+         (to-file (not (equal out-path "")))
+         (_target (if to-file (check-target out-path) t)))
+    (match (report-text plan (run-worker scratch engine worker wasm plan))
+      ((res/Err e) (res/Err e))
+      ((res/Ok text)
+       (if (not (fd-write-admits? st 1 (len text)))
+         (res/Err "cannot write report to standard output")
+         (match (if to-file (publish out-path text) (res/Ok t))
+           ((res/Err e) (res/Err e))
+           ((res/Ok _)
+            (cond
+              ((emit-fd st 1 text) (res/Ok t))
+              (to-file
+               (res/Err (cat "cannot write report to standard output (--out-json already written to " out-path ")")))
+              (t (res/Err "cannot write report to standard output"))))))))))
+
+;; Runs the benchmark with preflighted /proc, regular-file inputs, engine lookup, watchdog, and guarded stdout.
+(def- run-plan-inner ((st Stdio) (plan core/Plan)) -> (res/Result bool str) (!io !fs !fs-ro !exec !try)
+  (if (not (stdio-out-open st))
+    (res/Err "standard output is closed")
+    (match (host/check-fsize-new 0)
+      ((res/Err e) (res/Err e))
+      ((res/Ok _)
+       (let* ((env (sh/getenv-many (list "ALIEN_SCRIPT_PATH" "PATH" "NODE_BIN" "TMPDIR")))
+              (cwd (host/working-dir)))
+         (match (resolve-inputs plan (get-or env "ALIEN_SCRIPT_PATH" "") cwd)
+           ((res/Err e) (res/Err e))
+           ((res/Ok inp)
+            (let ((wasm (car inp))
+                  (worker (cdr inp)))
+              (match (check-reg-file "wasm" wasm)
+                ((res/Err e) (res/Err e))
+                ((res/Ok _)
+                 (match (check-reg-file "worker-script" worker)
+                   ((res/Err e) (res/Err e))
+                   ((res/Ok _)
+                    (match (resolve-engine (core/plan-engine plan) env)
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok engine)
+                       (match (scratch-path (get-or env "TMPDIR" "") cwd)
+                         ((res/Err e) (res/Err e))
+                         ((res/Ok scratch)
+                          (run-verified st scratch engine worker wasm plan)))))))))))))))))
+
+;; Executes a validated Plan under an exception guard respecting RLIMIT_FSIZE on stderr.
+(def- run-plan ((st Stdio) (plan core/Plan)) -> i64 (!io !fs !fs-ro !exec !try)
+  (match (rio/try-result (lambda () -> (res/Result bool str) (run-plan-inner st plan)))
+    ((res/Err exc) (complain st exc) 1)
+    ((res/Ok inner)
+     (match inner
+       ((res/Ok _) 0)
+       ((res/Err e) (complain st e) 1)))))
+
+;; Entry point: dispatch internal watchdog first, else pin closed stdio fds, strictly parse CLI before --help, and run.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((wd (host/watchdog-main (cdr (sys-argv)))))
+    (if (not (null wd))
+      wd
+      (let ((st (init-stdio)))
+        (if (null st)
+          1
+          (match (core/parse-args (cdr (sys-argv)))
+            ((core/Bad msg)
+             (complain st (cat msg "; see --help"))
+             2)
+            ((core/Help)
+             (cond
+               ((not (stdio-out-open st))
+                (progn (complain st "standard output is closed") 1))
+               ((emit-fd st 1 (core/help-text)) 0)
+               (t (progn (complain st "cannot write to standard output") 1))))
+            ((core/Run plan)
+             (run-plan st plan))))))))

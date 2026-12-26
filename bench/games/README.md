@@ -42,10 +42,10 @@ G1 and G2A report the median of 7 runs. Every engine must agree on the checksum 
 
 - `run_all_benchmarks.aln`: builds, runs every comparator and publishes the reports.
 - `games_bench_checks.aln`, `games_bench_report.aln`, `games_bench_json.aln` and `games_bench_selftest.aln`: pure validation, statistics, report layout, JavaScript number text and planted-fault controls.
-- `games_bench_host.aln`: finds the checkout and programs, runs children and writes reports for both runners.
+- `games_bench_host.aln`: finds the checkout and programs, supervises children and scratch directories, and writes reports for the runners.
 - `games_v8_bridge.mjs`: runs Go Wasm and zlib on V8 and returns raw samples and byte counts.
 - `bench_kernels_wasm.aln`: Alien kernels. `g1_g2_go.go` is the Go comparator.
-- `bench_w4.mjs`: G1 and G2A in Alien Wasm and JavaScript on one engine.
+- `bench_w4.aln` and the pure `bench_w4_core.aln`: G1 and G2A in Alien Wasm and JavaScript on one engine (`bench_w4.mjs` only instantiates Wasm, runs the matched JS `Float64Array` rival kernels, and delegates standalone CLI runs to `bench_w4.aln`). Its `--out-json FILE` writes a temporary file beside `FILE`, fsyncs it and renames it into place, and an ordinary error removes that file, or names it in the message if it can't be removed. A run killed while it writes, as by `SIGKILL`, can leave the temporary file behind, and that's accepted because `FILE` is then the old report, the new one, or still absent if there was none, and never a partial one. The leftover is safe to delete.
 - `bench_g4.aln` and the pure `bench_g4_core.aln`: G4. `bench_g4.mjs` only runs the live edits and zlib on V8.
 
-[`tests/game/test_games_bench_runner.aln`](../../tests/game/test_games_bench_runner.aln) covers the runner and [`tests/game/bench_g4_test.aln`](../../tests/game/bench_g4_test.aln) covers G4. Both are part of `make test-game`.
+[`tests/game/test_games_bench_runner.aln`](../../tests/game/test_games_bench_runner.aln), [`tests/game/bench_g4_test.aln`](../../tests/game/bench_g4_test.aln) and [`tests/game/bench_w4_test.aln`](../../tests/game/bench_w4_test.aln) cover the runners. All three are part of `make test-game`.
