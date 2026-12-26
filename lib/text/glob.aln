@@ -130,11 +130,6 @@
            (t (not (or (fx= (byte s 0) 0)
                        (and (fx>= n 2) (fx= (byte s 1) 0))
                        (and (fx>= n 3) (fx= (byte s 2) 0)))))))
-        ((fx<= n 48)
-         (not
-           (or (has-nul-2w? s 0 8)
-             (has-nul-2w? s 16 24)
-             (has-nul-2w? s (fx- n 16) (fx- n 8)))))
         ((fx> n 64) (fx< (bytes-find-byte s 0 0) 0))
         (t (not (has-nul-swar8? s 0 n))))))
   ;; Returns true when string s contains an embedded NUL byte.
