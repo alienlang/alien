@@ -6,6 +6,13 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Accelerated AArch64 GC evacuation, remembered-set, freeze, Lisp parser, and HAMT/vector copy runtime kernels across
+  `src/air/rt/` (`xa_air_rt_w1_sys_gc.aln`, `xa_air_rt_w1_sys_gc_b.aln`, `xa_air_rt_w1_data.aln`): added a shared leaf
+  NEON evacuation copy helper (`rt_w1s_evac_copy_mem`), bitmask subtag dispatch in `rt_w1s_gc_scan_obj_minor` /
+  `rt_w1s_gc_scan_obj_2gen`, NEON remembered-set / shared-bin zeroing and compaction, 32B NEON string/symbol scanning
+  in `rt_w1s_parse_lisp_core`, and NEON `f64-vec` / HAMT / freeze copies (gated strictly off `-Os` with `-Os` `.text`
+  shrank below baseline and `hello_darwin_a64` Gate 1/2 PASS); verified by
+  `tests/multi_target/aarch64/a64_rt_gc_hash_test.aln` across `-O0`/`-O1`/`-O2`/`-Os`/`GC64K`.
 - Added AArch64 ELF short-relocation folding and split-chunk compaction across `src/be/a64/xa_be_a64_elf.aln`,
   `src/be/a64/xa_be_a64_p3.aln`, and `src/obj/xa_obj_elf.aln`: folds intra-slice `ADRP+ADD` to `ADR` and `ADRP+LDR` to
   literal `LDR` in `ET_REL` objects (rejecting self-overlapping and relocated-load spans), compacts `B.cond+8; B` /

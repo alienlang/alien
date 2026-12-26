@@ -169,6 +169,14 @@
                (salt i64 (xor (shr buf 12) gce)) (mask i64 (- cap 1))
                (rem_u i64 (shr cap 2)) (rem_p i64 (shl cap 3)))
           (impl (wasm32 (progn))
+                (aarch64-os (let ((zp i64 (ptr->i64 hbp)) (ze i64 (+ (ptr->i64 hbp) (shl cap 3)))) (while (u< zp ze) (store i64 (i64->ptr zp) 0 0) (set! zp (+ zp 8)))))
+                (aarch64 (let ((zp i64 (ptr->i64 hbp)) (ze i64 (+ (ptr->i64 hbp) (shl cap 3))) (vz (vec i8 16) (vzero (vec i8 16))))
+                           (while (u>= (- ze zp) 64)
+                             (let ((p ptr (i64->ptr zp)))
+                               (vstore (vec i8 16) p 0 vz) (vstore (vec i8 16) p 16 vz)
+                               (vstore (vec i8 16) p 32 vz) (vstore (vec i8 16) p 48 vz))
+                             (set! zp (+ zp 64)))
+                           (while (u< zp ze) (store i64 (i64->ptr zp) 0 0) (set! zp (+ zp 8)))))
                 (portable (let ((zp i64 (ptr->i64 hbp)) (ze i64 (+ (ptr->i64 hbp) (shl cap 3)))) (while (u< zp ze) (store i64 (i64->ptr zp) 0 0) (set! zp (+ zp 8))))))
           (while (u< rp re)
             (let ((e i64 (load i64 (i64->ptr rp) 0)))
@@ -217,6 +225,8 @@
                   (let ((e ptr (i64->ptr (+ a (shl d 5)))))
                     (store i64 e 16 (or (load i64 e 16) 1)))))))
           (impl (wasm32 (if (and (!= buf 0) (> cnt 0)) (memcpy (i64->ptr m) (i64->ptr buf) (shl cnt 3))))
+                (aarch64-os (let ((i i64 0)) (while (< i cnt) (storex i64 (i64->ptr m) i 8 0 (loadx i64 (i64->ptr buf) i 8 0)) (set! i (+ i 1)))))
+                (aarch64 (if (and (!= buf 0) (> cnt 0)) (call-void "rt_w1s_evac_copy_mem" (i64->ptr m) (i64->ptr buf) (shl cnt 3))))
                 (portable (let ((i i64 0)) (while (< i cnt) (storex i64 (i64->ptr m) i 8 0 (loadx i64 (i64->ptr buf) i 8 0)) (set! i (+ i 1)))))))
         (if (!= buf 0) (sys-void munmap buf (shl cap 4)))
         (tc-store remset-buf m) (tc-store remset-cap ncap)
@@ -703,30 +713,48 @@
               (if (u> (+ ob sz) oe) (progn (call-void "rt_gc_oom") (ret 0)))))
           (impl (apple (if (!= (call "rt_pal_darwin_reuse_old") 0) (progn (call-void "rt_gc_oom") (ret 0)))))
           (tc-store old-bump (+ ob sz)) (tc-store gc-bytes-alloc (+ (tc-load gc-bytes-alloc) sz))
-          (if (!= (and (tc-load old-alt-start) 1) 0) (memset (i64->ptr ob) (trunc i8 0) sz)) (ret ob))))))
+          (if (!= (and (tc-load old-alt-start) 1) 0)
+            (impl
+              (aarch64-os (memset (i64->ptr ob) (trunc i8 0) sz))
+              (aarch64 (let ((zp i64 ob) (ze i64 (+ ob sz)) (vz (vec i8 16) (vzero (vec i8 16))))
+                         (while (u>= (- ze zp) 64)
+                           (let ((p ptr (i64->ptr zp)))
+                             (vstore (vec i8 16) p 0 vz) (vstore (vec i8 16) p 16 vz)
+                             (vstore (vec i8 16) p 32 vz) (vstore (vec i8 16) p 48 vz))
+                           (set! zp (+ zp 64)))
+                         (while (u< zp ze) (store i64 (i64->ptr zp) 0 0) (set! zp (+ zp 8)))))
+              (portable (memset (i64->ptr ob) (trunc i8 0) sz))))
+          (ret ob))))))
 
 ;; Emit a single 16-byte SIMD copy statement `(vstore (vec i8 16) dp off (vload (vec i8 16) sp off))`.
 (def- xa-w1s-vcpy16 (dp sp off)
   (let ((vt '(vec i8 16))) (list 'vstore vt dp off (list 'vload vt sp off))))
 
-;; Zero-call inline object copy (bulk `memory.copy` on Wasm32; 24 B fast path, >= 32 B 32 B-unrolled SSE2/NEON loop,
-;; 16 B SIMD on native), avoiding per-object call overhead in the hot nursery Cheney BFS inner loop.
+;; Compact inline small-object copy + shared `rt_w1s_evac_copy_mem` 64B NEON call for >= 64 B on AArch64 `-O1`/`-O2`
+;; (bulk `memory.copy` on Wasm32; compact 32 B-unrolled loop on `-Os`/x86-64).
 (def- xa-w1s-evac-copy-fast (dp-i sp hdr totb)
-  (list 'impl
-    (list 'wasm32 (list 'memcpy (list 'i64->ptr dp-i) sp totb))
-    (list 'portable
-      (list 'let (list (list 'dpp 'ptr (list 'i64->ptr dp-i)))
-        (list 'if (list '== totb 24)
-          (list 'progn (list 'store 'i64 'dpp 0 hdr) (xa-w1s-vcpy16 'dpp sp 8))
-          (list 'if (list 'u>= totb 32)
-            (list 'let (list (list 'end 'i64 (list '- totb 32)) '(off i64 0))
-              (list 'while (list 'u< 'off 'end)
-                (xa-w1s-vcpy16 'dpp sp 'off)
-                (list 'let (list (list 'i 'i64 (list '+ 'off 16))) (xa-w1s-vcpy16 'dpp sp 'i))
-                (list 'set! 'off (list '+ 'off 32)))
-              (xa-w1s-vcpy16 'dpp sp 'end)
-              (xa-w1s-vcpy16 'dpp sp (list '+ 'end 16)))
-            (list 'if (list '== totb 16) (xa-w1s-vcpy16 'dpp sp 0) (list 'store 'i64 'dpp 0 hdr))))))))
+  (let ((pbody
+          (list 'let (list (list 'dpp 'ptr (list 'i64->ptr dp-i)))
+            (list 'if (list '== totb 24)
+              (list 'progn (list 'store 'i64 'dpp 0 hdr) (xa-w1s-vcpy16 'dpp sp 8))
+              (list 'if (list 'u>= totb 32)
+                (list 'let (list (list 'end 'i64 (list '- totb 32)) '(off i64 0))
+                  (list 'while (list 'u< 'off 'end)
+                    (xa-w1s-vcpy16 'dpp sp 'off)
+                    (list 'let (list (list 'i 'i64 (list '+ 'off 16))) (xa-w1s-vcpy16 'dpp sp 'i))
+                    (list 'set! 'off (list '+ 'off 32)))
+                  (xa-w1s-vcpy16 'dpp sp 'end)
+                  (xa-w1s-vcpy16 'dpp sp (list '+ 'end 16)))
+                (list 'if (list '== totb 16) (xa-w1s-vcpy16 'dpp sp 0) (list 'store 'i64 'dpp 0 hdr))))))
+        (a64body
+          (xa-air-rt-tmpl-p
+            "(if (== $n 24) (let ((dpp ptr (i64->ptr $d))) (store i64 dpp 0 $h) (vstore (vec i8 16) dpp 8 (vload (vec i8 16) $s 8))) (if (u>= $n 64) (call-void \"rt_w1s_evac_copy_mem\" (i64->ptr $d) $s $n) (let ((dpp ptr (i64->ptr $d))) (if (u>= $n 32) (let ((end i64 (- $n 32))) (vstore (vec i8 16) dpp 0 (vload (vec i8 16) $s 0)) (vstore (vec i8 16) dpp 16 (vload (vec i8 16) $s 16)) (vstore (vec i8 16) dpp end (vload (vec i8 16) $s end)) (vstore (vec i8 16) dpp (+ end 16) (vload (vec i8 16) $s (+ end 16)))) (if (== $n 16) (vstore (vec i8 16) dpp 0 (vload (vec i8 16) $s 0)) (store i64 dpp 0 $h))))))"
+            "$d $s $h $n" (list dp-i sp hdr totb))))
+    (list 'impl
+      (list 'wasm32 (list 'memcpy (list 'i64->ptr dp-i) sp totb))
+      (list 'aarch64-os pbody)
+      (list 'aarch64 a64body)
+      (list 'portable pbody))))
 
 ;; Zero-call inline pointer-slot window [sb, se) for the object at `scan`, avoiding call-mv register spills.
 (def- xa-w1s-evac-scan-step (slot-loop)
@@ -844,7 +872,7 @@
         "$sc"
         (list (xa-w1s-evac-scan-step
                 (xa-air-rt-tmpl-p
-                  "(while (u< sb se) (let* ((ov i64 (load i64 (i64->ptr sb) 0)) (tg i64 (and ov 7))) (if (u< (- tg 1) 6) (let ((obj i64 (- ov tg))) (if (u< (- obj a_s) asz) (let* ((op ptr (i64->ptr obj)) (chdr i64 (load i64 op 0))) (if (!= (and chdr 1) 0) (store i64 (i64->ptr sb) 0 (or (- chdr 1) tg)) (let ((ctot i64 (shr chdr 8))) (if (or (== chdr 6312) (u> ctot (- scr_lim to_p))) (progn (call-void \"rt_w1s_evac_unfwd_bfs\" v_i a_e to_p a_s asz asz) (ret (if (== chdr 6312) (if (u>= (- to_p a_e) 4096) 3 2) 0)))) $cp (let ((fin i64 (- to_p asz))) (store i64 op 0 (or fin 1)) (store i64 (i64->ptr sb) 0 (or fin tg))) (set! to_p (+ to_p ctot))))))))) (set! sb (+ sb 8)))"
+                  "(while (u< sb se) (let* ((ov i64 (load i64 (i64->ptr sb) 0)) (tg i64 (and ov 7))) (if (u< (- tg 1) 6) (let ((obj i64 (- ov tg))) (if (u< (- obj a_s) asz) (let* ((op ptr (i64->ptr obj)) (chdr i64 (load i64 op 0))) (if (!= (and chdr 1) 0) (store i64 (i64->ptr sb) 0 (or (- chdr 1) tg)) (let ((ctot i64 (shr chdr 8))) (if (or (== chdr 6312) (u> ctot (- scr_lim to_p))) (progn (call-void \"rt_w1s_evac_unfwd_bfs\" v_i a_e to_p a_s asz asz) (ret (if (== chdr 6312) (if (u>= (- to_p a_e) 4096) 3 2) 0)))) $cp (let ((fin i64 (- to_p asz))) (impl (aarch64 (store i64 (i64->ptr obj) 0 (or fin 1))) (portable (store i64 op 0 (or fin 1)))) (store i64 (i64->ptr sb) 0 (or fin tg))) (set! to_p (+ to_p ctot))))))))) (set! sb (+ sb 8)))"
                   "$cp" (list cp)))))
       '(routine "rt_w1s_evac_slots" ((p i64) (hdr i64)) -> (i64 i64) (attrs noguard)
         (let ((sub i64 (and hdr 248)) (sb i64 p) (se i64 p))
@@ -1254,7 +1282,17 @@
     (routine "rt_w1s_sbin_reindex" ((tab i64) (len i64)) -> ()
       (attrs noguard no-tc)
       (let* ((cap i64 (load i64 (i64->ptr tab) 0)) (ep i64 (+ tab 16)) (i i64 0))
-        (memset (i64->ptr (+ ep (shl cap 3))) (trunc i8 0) (shl cap 4))
+        (impl
+          (aarch64-os (memset (i64->ptr (+ ep (shl cap 3))) (trunc i8 0) (shl cap 4)))
+          (aarch64 (let ((zp i64 (+ ep (shl cap 3))) (ze i64 (+ (+ ep (shl cap 3)) (shl cap 4)))
+                         (vz (vec i8 16) (vzero (vec i8 16))))
+                     (while (u>= (- ze zp) 64)
+                       (let ((p ptr (i64->ptr zp)))
+                         (vstore (vec i8 16) p 0 vz) (vstore (vec i8 16) p 16 vz)
+                         (vstore (vec i8 16) p 32 vz) (vstore (vec i8 16) p 48 vz))
+                       (set! zp (+ zp 64)))
+                     (while (u< zp ze) (store i64 (i64->ptr zp) 0 0) (set! zp (+ zp 8)))))
+          (portable (memset (i64->ptr (+ ep (shl cap 3))) (trunc i8 0) (shl cap 4))))
         (while (< i len)
           (let* ((m i64 (and (loadx i64 (i64->ptr ep) i 8 0) -2))
                  (slot i64 (call "rt_w1s_sbin_slot" tab m)))
@@ -1543,11 +1581,25 @@
                           (portable (progn)))
                         (let ((mp ptr (i64->ptr m))) ($x3 mp 0 bytes 8 1 32 0))
                         (if (!= (call "rt_w1s_los_reg" tc m totb 1) 0)
-                          (let* ((nobj i64 (+ m 48)) (np ptr (i64->ptr nobj)))
-                            (store i64 np 0 (or chdr 4))
-                            (memcpy (i64->ptr (+ nobj 8)) (i64->ptr (+ op_i 8)) (- totb 8))
-                            (store i64 np totb 0) (store i64 (i64->ptr op_i) 0 (or nobj 1))
-                            (set! out (or nobj tg))))))))))
+                          (impl
+                            (aarch64-os
+                              (let* ((nobj i64 (+ m 48)) (np ptr (i64->ptr nobj)))
+                                (store i64 np 0 (or chdr 4))
+                                (memcpy (i64->ptr (+ nobj 8)) (i64->ptr (+ op_i 8)) (- totb 8))
+                                (store i64 np totb 0) (store i64 (i64->ptr op_i) 0 (or nobj 1))
+                                (set! out (or nobj tg))))
+                            (aarch64
+                              (let ((nobj i64 (+ m 48)))
+                                (store i64 (i64->ptr nobj) 0 (or chdr 4))
+                                (call-void "rt_w1s_evac_copy_mem" (i64->ptr (+ nobj 8)) (i64->ptr (+ op_i 8)) (- totb 8))
+                                (store i64 (i64->ptr nobj) totb 0) (store i64 (i64->ptr op_i) 0 (or nobj 1))
+                                (set! out (or nobj tg))))
+                            (portable
+                              (let* ((nobj i64 (+ m 48)) (np ptr (i64->ptr nobj)))
+                                (store i64 np 0 (or chdr 4))
+                                (memcpy (i64->ptr (+ nobj 8)) (i64->ptr (+ op_i 8)) (- totb 8))
+                                (store i64 np totb 0) (store i64 (i64->ptr op_i) 0 (or nobj 1))
+                                (set! out (or nobj tg))))))))))))
              (ret out)))))
      ;; Drop one non-moving LOS slab in non-par builds (where rt_w2p_sbin_drop is aliased here instead of no-op).
      (routine "rt_w1s_los_drop" ((m i64)) -> () (attrs noguard no-tc)
@@ -1748,8 +1800,7 @@
             (let ((totb i64 (shr hdr 8)))
               (if (and (!= is_maj 0) (u>= totb 262144))
                 (let ((lv i64 (call "rt_w1s_los_try_promote" obj hdr tg 1))) (if (!= lv 0) (ret lv))))
-              (let*
-                ((dst i64 (load i64 (i64->ptr to_slot) 0)) (op ptr (i64->ptr obj)) (dp ptr (i64->ptr dst)))
+              (let* ((dst i64 (load i64 (i64->ptr to_slot) 0)) (op ptr (i64->ptr obj)) (dp ptr (i64->ptr dst)))
                 (store i64 (i64->ptr to_slot) 0 (+ dst totb)) (store i64 dp 0 hdr)
                 (if (== totb 24) (progn (store i64 dp 8 (load i64 op 8)) (store i64 dp 16 (load i64 op 16)))
                   (if (== totb 16) (store i64 dp 8 (load i64 op 8))
@@ -1793,12 +1844,23 @@
                         ($x15 (or (!= is_maj 0) (== os 0)) sbin_tab (load i64 (i64->ptr (+ (tc-load base) 69648)) 0)))
                             (progn (store i64 to_p 0 chdr)
                               (if (u>= ctot 56)
-                                (let ((off i64 (- ctot 32)))
-                                  (while (> off 8) (vstore (vec i8 16) to_p off (vload (vec i8 16) op off))
-                                    (vstore (vec i8 16) to_p (+ off 16) (vload (vec i8 16) op (+ off 16)))
-                                    (set! off (- off 32)))
-                                  (vstore (vec i8 16) to_p 8 (vload (vec i8 16) op 8))
-                                  (vstore (vec i8 16) to_p 24 (vload (vec i8 16) op 24)))
+                                (impl
+                                  (aarch64-os
+                                    (let ((off i64 (- ctot 32)))
+                                      (while (> off 8) (vstore (vec i8 16) to_p off (vload (vec i8 16) op off))
+                                        (vstore (vec i8 16) to_p (+ off 16) (vload (vec i8 16) op (+ off 16)))
+                                        (set! off (- off 32)))
+                                      (vstore (vec i8 16) to_p 8 (vload (vec i8 16) op 8))
+                                      (vstore (vec i8 16) to_p 24 (vload (vec i8 16) op 24))))
+                                  (aarch64
+                                    (call-void "rt_w1s_evac_copy_mem" (i64->ptr (+ (ptr->i64 to_p) 8)) (i64->ptr (+ obj 8)) (- ctot 8)))
+                                  (portable
+                                    (let ((off i64 (- ctot 32)))
+                                      (while (> off 8) (vstore (vec i8 16) to_p off (vload (vec i8 16) op off))
+                                        (vstore (vec i8 16) to_p (+ off 16) (vload (vec i8 16) op (+ off 16)))
+                                        (set! off (- off 32)))
+                                      (vstore (vec i8 16) to_p 8 (vload (vec i8 16) op 8))
+                                      (vstore (vec i8 16) to_p 24 (vload (vec i8 16) op 24)))))
                                 (if (== ctot 24) (vstore (vec i8 16) to_p 8 (vload (vec i8 16) op 8))
                                   (if (== ctot 32)
                                     (progn (store i64 to_p 8 (load i64 op 8))
@@ -1812,7 +1874,9 @@
                                           (vstore (vec i8 16) to_p 24 (vload (vec i8 16) op 24))
                                           (store i64 to_p 40 (load i64 op 40)))
                                         (if (== ctot 16) (store i64 to_p 8 (load i64 op 8))))))))
-                              (store i64 op 0 (or (ptr->i64 to_p) 1))
+                              (impl
+                                (aarch64 (store i64 (i64->ptr obj) 0 (or (ptr->i64 to_p) 1)))
+                                (portable (store i64 op 0 (or (ptr->i64 to_p) 1))))
                               (store i64 (i64->ptr cur) 0 (or (ptr->i64 to_p) tg))
                               (set! to_p (ptr+ to_p ctot))))))
                       (let ((np i64 (ptr->i64 to_p))) (store i64 to_p 0 6152)

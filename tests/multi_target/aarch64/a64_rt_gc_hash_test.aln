@@ -1,0 +1,496 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/aarch64/a64_rt_gc_hash_test.aln -- Exhaustive parity and stress gate for AArch64 GC,
+;;; remset, LOS, arena, const-freeze, HAMT, string/scanner, and packed-vector SIMD runtime kernels.
+;;; Verifies exact bit-for-bit parity across x86-64 (-O1 == -O2) == AArch64 (-O0 == -O1 == -O2 --verify-ir == -Os
+;;; == -O0/-O2/-Os --gc-size 65536, with --gc-stats) plus offline alien-ir-verify --arch aarch64:
+;;;   1) Cheney minor/major GC copying across 16..8192B boundaries + single-slot subtags 24 (symbol) & 200 (slice);
+;;;   2) Non-moving LOS (>= 256 KiB) promotion (200 live slabs, PEAK_LOS & MAJOR pinned) + sbin_reindex + scan_obj_2gen/scan_range_2gen;
+;;;   3) Remembered-set growth (512..16384) & zero-alloc 16384-slot + batched NEON-zeroed compaction (rt_w1s_rem_compact);
+;;;   4) Nested with-arena evacuation (0..512B + 200x depth-4 9-slot vec trees >= 64B);
+;;;   5) Deep freeze (rt_w1s_freeze_copy_nolock >= 56B & rt_w1s_freeze_xf_leaf on major-GC-promoted LOS symbol name);
+;;;   6) Persistent + FBIP HAMT map hashing, lookup, delete, merge, and deterministic map-keys parity;
+;;;   7) 64B i32-vec-sum (INT32_MIN/MAX), i32-vec-filter-range & i32-vec-mask-range (0%/100%/sparse/alternating/
+;;;      boundary selectivity, non-zero lo, mn==mx, mn>mx), unfused f64-vec-mul-add1, and full-vector f64v_copy;
+;;;   8) 64B bytes-skip-ws / bytes-scan-atom and 32B NEON parse-lisp string/pipe-symbol + format-program paths.
+;;; Usage: [ALIEN=...] [COMPILER=...] [IRV=...] ./tests/multi_target/aarch64/a64_rt_gc_hash_test.aln [work-dir]
+
+(import str :as s)
+(import sh :as sh)
+(import mt_test_helpers :only (ck400 env-or join-path no-skip-strict-mode-p parse-kv-int))
+
+;; Corpus part 1: pure builders, init-time const-freeze (copy_nolock + xf_leaf), GC 16..8192B + subtag 24/200 sweep.
+(def- corpus-part-1 () -> str
+  (cat
+    "(def- mk-pat-lp ((sb !strbuf) (i i64) (n i64) (seed i64)) -> str\n"
+    "  (if (fx>= i n) (strbuf-to-str sb)\n"
+    "    (mk-pat-lp (strbuf-push-byte! sb (fx+ 33 (fxmod (fx+ (fx* i 41) seed) 89))) (fx+ i 1) n seed)))\n"
+    "(def- mk-pat ((n i64) (seed i64)) -> str\n"
+    "  (mk-pat-lp (strbuf-new (if (fx> n 0) n 1)) 0 n seed))\n"
+    "(def- mk-u8-stride ((v !u8-vec) (i i64) (n i64) (seed i64)) -> u8-vec\n"
+    "  (if (fx>= i n) v\n"
+    "    (mk-u8-stride (u8-vec-set v i (fxand (fx+ seed (fx+ (fxshr i 6) 17)) 255)) (fx+ i 64) n seed)))\n"
+    "(def- mk-u8-pat ((n i64) (seed i64)) -> u8-vec\n"
+    "  (let* (((v0 !u8-vec) (u8-vec-make n (fxand seed 255)))\n"
+    "         (v1 (mk-u8-stride v0 0 n seed)))\n"
+    "    (if (fx> n 1) (u8-vec-set v1 (fx- n 1) (fxand (fx+ seed 73) 255)) v1)))\n"
+    "(def- chk-u8-stride ((v u8-vec) (i i64) (n i64) (seed i64)) -> bool\n"
+    "  (if (fx>= i n) t\n"
+    "    (if (fx= (u8-vec-ref v i) (fxand (fx+ seed (fx+ (fxshr i 6) 17)) 255))\n"
+    "      (chk-u8-stride v (fx+ i 64) n seed) nil)))\n"
+    "(def- chk-u8-pat ((v u8-vec) (n i64) (seed i64)) -> bool\n"
+    "  (and (fx= (u8-vec-len v) n)\n"
+    "       (or (fx<= n 1) (fx= (u8-vec-ref v (fx- n 1)) (fxand (fx+ seed 73) 255)))\n"
+    "       (chk-u8-stride v 0 (if (fx> n 1) (fx- n 1) n) seed)))\n"
+    "(def- churn ((n i64) (acc i64)) -> i64\n"
+    "  (if (fx<= n 0) acc\n"
+    "    (let ((t0 (cons (mk-pat 96 n) (u8-vec-make 128 (fxand n 255)))))\n"
+    "      (churn (fx- n 1) (fx+ acc (byte (car t0) 0))))))\n"
+    "(def- maj-churn ((n i64) (acc i64)) -> i64\n"
+    "  (if (fx<= n 0) acc\n"
+    "    (let ((b (u8-vec-make 300000 (fxand n 255))))\n"
+    "      (maj-churn (fx- n 1) (fx+ acc (u8-vec-ref b 0))))))\n"
+    "(def- fill-str-blk ((sb !strbuf) (blk str) (n i64)) -> str\n"
+    "  (if (fx<= n 0) (strbuf-to-str sb) (fill-str-blk (strbuf-push-str! sb blk) blk (fx- n 1))))\n"
+    "(def- frozen-const-lit () -> (list any)\n"
+    "  '(\"frozen_const_literal_0123456789abcdef_0123456789abcdef_0123456789abcdef\" (1 2 3)))\n"
+    "(def- test-freeze () -> i64\n"
+    "  (let* ((blk (string-downcase (mk-pat 64 53)))\n"
+    "         (s270k (fill-str-blk (strbuf-new 270080) blk 4220))\n"
+    "         (sy270k (sym s270k))\n"
+    "         (_mc (maj-churn 12 0))\n"
+    "         (s160 (string-downcase (mk-pat 160 77)))\n"
+    "         (s168 (string-downcase (mk-pat 168 91)))\n"
+    "         (sy160 (sym s160))\n"
+    "         (sy168 (sym s168))\n"
+    "         (fv (force (future (fx+ 40 2))))\n"
+    "         (_c1 (churn 400 0))\n"
+    "         (fl (frozen-const-lit))\n"
+    "         (gs (str sy270k)))\n"
+    "    (if (and (fx= fv 42)\n"
+    "             (equal (str sy160) (string-downcase (mk-pat 160 77)))\n"
+    "             (equal (str sy168) (string-downcase (mk-pat 168 91)))\n"
+    "             (eq (sym (string-downcase (mk-pat 160 77))) sy160)\n"
+    "             (eq (sym (string-downcase (mk-pat 168 91))) sy168)\n"
+    "             (fx= (len gs) 270080)\n"
+    "             (fx= (byte gs 0) (byte blk 0))\n"
+    "             (fx= (byte gs 135040) (byte blk 0))\n"
+    "             (fx= (byte gs 270079) (byte blk 63))\n"
+    "             (equal (car fl) \"frozen_const_literal_0123456789abcdef_0123456789abcdef_0123456789abcdef\"))\n"
+    "      1 -999)))\n"
+    "(def- fill-pv ((v !vec) (i i64) (m i64) (k i64)) -> vec\n"
+    "  (if (fx>= i m) v (fill-pv (vec-set v i (cons k i)) (fx+ i 1) m k)))\n"
+    "(def- chk-pv ((v vec) (i i64) (m i64) (k i64)) -> bool\n"
+    "  (if (fx>= i m) t (if (equal (vec-ref v i) (cons k i)) (chk-pv v (fx+ i 1) m k) nil)))\n"
+    "(def- gc-build-live ((lens (list i64)) (k i64) (acc (list any))) -> (list any)\n"
+    "  (if (null lens) acc\n"
+    "    (let* ((n (car lens))\n"
+    "           (m (if (fx< n 16) n 16))\n"
+    "           (sv (mk-pat n (fx+ k 3)))\n"
+    "           (uv (mk-u8-pat n (fx+ k 11)))\n"
+    "           (pv (fill-pv (vec-make m nil) 0 m k))\n"
+    "           (sy (sym (cat \"dyn_gc_sym_\" (str k))))\n"
+    "           (sl (slice (mk-pat 180 (fx+ k 5)) 13 157))\n"
+    "           (clo (lambda ((x i64)) -> i64 (fx+ x (fx+ n k)))))\n"
+    "      (gc-build-live (cdr lens) (fx+ k 1) (cons (list n k sv uv pv sy sl clo) acc)))))\n"
+    "(def- gc-verify-live ((xs (list any)) (ok i64)) -> i64\n"
+    "  (if (null xs) ok\n"
+    "    (let* ((e (car xs)) (n (int (nth 0 e))) (k (int (nth 1 e)))\n"
+    "           (m (if (fx< n 16) n 16))\n"
+    "           (sv (nth 2 e)) (uv (nth 3 e)) (pv (nth 4 e))\n"
+    "           (sy (nth 5 e)) (sl (nth 6 e)) (clo (nth 7 e))\n"
+    "           (good (and (equal sv (mk-pat n (fx+ k 3)))\n"
+    "                      (chk-u8-pat uv n (fx+ k 11))\n"
+    "                      (chk-pv pv 0 m k)\n"
+    "                      (equal (str sy) (cat \"dyn_gc_sym_\" (str k)))\n"
+    "                      (equal (slice-to-string sl) (sub (mk-pat 180 (fx+ k 5)) 13 157))\n"
+    "                      (fx= (clo 7) (fx+ 7 (fx+ n k))))))\n"
+    "      (gc-verify-live (cdr xs) (if good (fx+ ok 1) -9999)))))\n"
+    "(def- test-gc-copy () -> i64\n"
+    "  (let* ((lens '(0 1 7 8 15 16 23 24 31 32 39 40 47 48 55 56 63 64 71 72 79 80 96 127 128 136 256 512 1024 4088 4096 4104 8192))\n"
+    "         (live (gc-build-live lens 1 nil))\n"
+    "         (_c1 (churn 600 0))\n"
+    "         (vok (gc-verify-live live 0)))\n"
+    "    (if (fx= vok 33) 33 -999)))\n"))
+
+;; Corpus part 2: 200-slab LOS+sbin_reindex+scan_obj_2gen/scan_range_2gen, zero-alloc rem_compact, arena trees, HAMT.
+(def- corpus-part-2 () -> str
+  (cat
+    "(def- mk-vec9 ((v !vec) (i i64) (base i64)) -> vec\n"
+    "  (if (fx>= i 9) v (mk-vec9 (vec-set v i (fx+ base i)) (fx+ i 1) base)))\n"
+    "(def- chk-vec9 ((v vec) (i i64) (base i64)) -> bool\n"
+    "  (if (fx>= i 9) t (if (fx= (int (vec-ref v i)) (fx+ base i)) (chk-vec9 v (fx+ i 1) base) nil)))\n"
+    "(def- mk-los-200 ((i i64) (acc (list any))) -> (list any)\n"
+    "  (if (fx>= i 200) acc\n"
+    "    (let* (((u0 !u8-vec) (u8-vec-make 262144 (fxand i 255)))\n"
+    "           ((u1 !u8-vec) (u8-vec-set u0 0 (fxand (fx+ i 11) 255)))\n"
+    "           ((u2 !u8-vec) (u8-vec-set u1 131072 (fxand (fx+ i 29) 255)))\n"
+    "           (u3 (u8-vec-set u2 262143 (fxand (fx+ i 73) 255)))\n"
+    "           (sy (sym (cat \"sbin_sym_\" (str i))))\n"
+    "           (sl (slice (mk-pat 80 i) 7 71))\n"
+    "           (v9 (mk-vec9 (vec-make 9 nil) 0 (fx* i 10)))\n"
+    "           (ls (mk-pat 168 (fx+ i 5))))\n"
+    "      (mk-los-200 (fx+ i 1) (cons (list i u3 sy sl v9 ls) acc)))))\n"
+    "(def- drop-n ((xs (list any)) (n i64)) -> (list any)\n"
+    "  (if (or (fx<= n 0) (null xs)) xs (drop-n (cdr xs) (fx- n 1))))\n"
+    "(def- chk-los-list ((xs (list any)) (ok i64)) -> i64\n"
+    "  (if (null xs) ok\n"
+    "    (let* ((e (car xs)) (i (int (nth 0 e))) (u (nth 1 e)) (sy (nth 2 e)) (sl (nth 3 e)) (v9 (nth 4 e)) (ls (nth 5 e))\n"
+    "           (good (and (fx= (u8-vec-len u) 262144)\n"
+    "                      (fx= (u8-vec-ref u 0) (fxand (fx+ i 11) 255))\n"
+    "                      (fx= (u8-vec-ref u 131072) (fxand (fx+ i 29) 255))\n"
+    "                      (fx= (u8-vec-ref u 262143) (fxand (fx+ i 73) 255))\n"
+    "                      (equal (str sy) (cat \"sbin_sym_\" (str i)))\n"
+    "                      (equal (slice-to-string sl) (sub (mk-pat 80 i) 7 71))\n"
+    "                      (chk-vec9 v9 0 (fx* i 10))\n"
+    "                      (equal ls (mk-pat 168 (fx+ i 5))))))\n"
+    "      (chk-los-list (cdr xs) (if good (fx+ ok 1) -9999)))))\n"
+    "(def- los-build-keep () -> (pair (list any) u8-vec)\n"
+    "  (let* ((all (mk-los-200 0 nil))\n"
+    "         (_g1 (maj-churn 4 0))\n"
+    "         (keep (drop-n all 100)))\n"
+    "    (cons keep (nth 1 (car keep)))))\n"
+    "(def- test-los-sbin () -> i64\n"
+    "  (let* ((pr (los-build-keep))\n"
+    "         (keep (car pr)) (refk (cdr pr))\n"
+    "         (_g2 (maj-churn 4 0))\n"
+    "         (ok (chk-los-list keep 0)))\n"
+    "    (if (and (fx= ok 100) (eq (nth 1 (car keep)) refk)) 100 -999)))\n"
+    "(def- rem-fill-const ((v !vec) (x any) (i i64) (hi i64)) -> !vec\n"
+    "  (if (fx>= i hi) v (rem-fill-const (vec-set v i x) x (fx+ i 1) hi)))\n"
+    "(def- rem-chk-const ((v vec) (i i64) (hi i64) (ok i64)) -> i64\n"
+    "  (if (fx>= i hi) ok\n"
+    "    (let* ((el (vec-ref v i))\n"
+    "           (good (cond\n"
+    "                   ((fx< i 16000) (null el))\n"
+    "                   ((fx< i 16384) (equal el (cons 111 222)))\n"
+    "                   (t (equal el (cons 333 444))))))\n"
+    "      (rem-chk-const v (fx+ i 1) hi (if good (fx+ ok 1) -99999)))))\n"
+    "(def- rem-fill ((v !vec) (i i64) (hi i64)) -> !vec\n"
+    "  (if (fx>= i hi) v (rem-fill (vec-set v i (cons i (fx+ i 1))) (fx+ i 1) hi)))\n"
+    "(def- rem-clear ((v !vec) (i i64) (hi i64)) -> !vec\n"
+    "  (if (fx>= i hi) v (rem-clear (vec-set v i nil) (fx+ i 1) hi)))\n"
+    "(def- rem-chk ((v vec) (i i64) (n i64) (ok i64)) -> i64\n"
+    "  (if (fx>= i n) ok\n"
+    "    (let* ((el (vec-ref v i))\n"
+    "           (good (if (and (fx>= i 8192) (fx< i 18000))\n"
+    "                   (and (pairp el) (fx= (int (car el)) i) (fx= (int (cdr el)) (fx+ i 1)))\n"
+    "                   (null el))))\n"
+    "      (rem-chk v (fx+ i 1) n (if good (fx+ ok 1) -99999)))))\n"
+    "(def- rem-batch-spin ((v !vec) (x any) (rounds i64)) -> !vec\n"
+    "  (if (fx<= rounds 0) v\n"
+    "    (let* (((v1 !vec) (rem-fill-const v x 17000 17100))\n"
+    "           ((v2 !vec) (rem-fill-const v1 nil 17000 17100)))\n"
+    "      (rem-batch-spin v2 x (fx- rounds 1)))))\n"
+    "(def- test-remset () -> i64\n"
+    "  (let* (((vr0 !vec) (vec-make 40001 nil))\n"
+    "         ((v0 !vec) (vec-make 20000 nil))\n"
+    "         (_p (churn 600 0))\n"
+    "         (p1 (cons 111 222))\n"
+    "         (p2 (cons 333 444))\n"
+    "         ((vr1 !vec) (rem-fill-const vr0 p1 0 16384))\n"
+    "         ((vr2 !vec) (rem-fill-const vr1 nil 0 16000))\n"
+    "         ((vr3 !vec) (rem-fill-const vr2 p2 16384 17000))\n"
+    "         ((vr4 !vec) (rem-batch-spin vr3 p1 1000))\n"
+    "         ((vr5 !vec) (rem-fill-const vr4 p2 17000 17004))\n"
+    "         (_g0 (churn 600 0))\n"
+    "         (ok0 (rem-chk-const vr5 0 17004 0))\n"
+    "         ((v1 !vec) (rem-fill v0 0 16384))\n"
+    "         ((v2 !vec) (rem-clear v1 0 8192))\n"
+    "         ((v3 !vec) (rem-fill v2 16384 18000))\n"
+    "         (_g (churn 500 0))\n"
+    "         (ok (rem-chk v3 0 20000 0)))\n"
+    "    (if (and (fx= ok0 17004) (fx= ok 20000)) 20000 -999)))\n"))
+
+;; Corpus part 2b: nested with-arena evacuation trees and persistent + FBIP HAMT parity.
+(def- corpus-part-2b () -> str
+  (cat
+    "(def- mk-ar-tree ((d i64) (seed i64)) -> any\n"
+    "  (if (fx<= d 0) (cons (mk-pat 72 seed) (mk-vec9 (vec-make 9 nil) 0 (fx* seed 10)))\n"
+    "    (cons (mk-ar-tree (fx- d 1) (fx+ seed 1)) (mk-ar-tree (fx- d 1) (fx+ seed 7)))))\n"
+    "(def- chk-ar-tree ((tr any) (d i64) (seed i64)) -> bool\n"
+    "  (if (fx<= d 0)\n"
+    "    (and (pairp tr) (equal (car tr) (mk-pat 72 seed)) (chk-vec9 (cdr tr) 0 (fx* seed 10)))\n"
+    "    (and (pairp tr) (chk-ar-tree (car tr) (fx- d 1) (fx+ seed 1))\n"
+    "         (chk-ar-tree (cdr tr) (fx- d 1) (fx+ seed 7)))))\n"
+    "(def- arena-tree-lp ((i i64) (ok i64)) -> i64\n"
+    "  (if (or (fx>= i 200) (fx< ok 0)) ok\n"
+    "    (let ((tr (with-arena (mk-ar-tree 4 i))))\n"
+    "      (arena-tree-lp (fx+ i 1) (if (chk-ar-tree tr 4 i) (fx+ ok 1) -999)))))\n"
+    "(def- arena-sz-lp ((lens (list i64)) (acc i64)) -> i64\n"
+    "  (if (or (null lens) (fx< acc 0)) acc\n"
+    "    (let* ((n (car lens))\n"
+    "           (res (with-arena\n"
+    "                  (let* ((_tmp (mk-pat 256 n))\n"
+    "                         (inner (with-arena\n"
+    "                                  (let (((iv !i64-vec) (i64-vec-make 8 n)))\n"
+    "                                    (cons (mk-pat n (fx+ n 5)) (i64-vec-set iv 0 (fx* n 3)))))))\n"
+    "                    (cons (car inner) (cons (cdr inner) (mk-u8-pat n (fx+ n 9))))))))\n"
+    "      (if (and (equal (car res) (mk-pat n (fx+ n 5)))\n"
+    "               (fx= (i64-vec-ref (car (cdr res)) 0) (fx* n 3))\n"
+    "               (chk-u8-pat (cdr (cdr res)) n (fx+ n 9)))\n"
+    "        (arena-sz-lp (cdr lens) (fx+ acc n)) -999))))\n"
+    "(def- test-arena () -> i64\n"
+    "  (let ((a1 (arena-sz-lp '(0 1 7 8 15 16 24 31 32 40 48 56 63 64 72 80 128 256 512) 0))\n"
+    "        (a2 (arena-tree-lp 0 0)))\n"
+    "    (if (and (fx= a1 1453) (fx= a2 200)) 1653 -999)))\n"
+    "(def- hkey ((i i64)) -> str\n"
+    "  (let ((m (fxmod i 5)))\n"
+    "    (cond\n"
+    "      ((fx= m 0) (str i))\n"
+    "      ((fx= m 1) (cat \"k8_\" (str i)))\n"
+    "      ((fx= m 2) (cat \"sixteen_byte_k_\" (str i)))\n"
+    "      ((fx= m 3) (cat \"thirty_two_byte_hamt_key_012345_\" (str i)))\n"
+    "      (t (cat \"long_hamt_key_over_sixty_four_bytes_0123456789abcdef_0123456789abcdef_\" (str i))))))\n"
+    "(def- fill-mp ((n i64) (m (map any any))) -> (map any any)\n"
+    "  (if (fx<= n 0) m (fill-mp (fx- n 1) (put m (hkey n) (fx* n 7)))))\n"
+    "(def- fill-mf ((n i64) (m !map)) -> !map\n"
+    "  (if (fx<= n 0) m (fill-mf (fx- n 1) (put m (hkey n) (fx* n 7)))))\n"
+    "(def- chk-m ((n i64) (m (map any any)) (ok i64)) -> i64\n"
+    "  (if (fx<= n 0) ok\n"
+    "    (let ((k (hkey n)))\n"
+    "      (chk-m (fx- n 1) m (if (and (has m k) (fx= (int (get m k)) (fx* n 7))) (fx+ ok 1) -9999)))))\n"
+    "(def- hash-keys-lp ((ks (list any)) (h i64)) -> i64\n"
+    "  (if (null ks) h\n"
+    "    (let ((s (str (car ks))))\n"
+    "      (hash-keys-lp (cdr ks) (fxand (fx+ (fx* h 131) (fx+ (len s) (if (fx> (len s) 0) (byte s 0) 0))) 1073741823)))))\n"
+    "(def- test-hamt () -> i64\n"
+    "  (let* ((mp (fill-mp 420 (map)))\n"
+    "         ((mf0 !map) (fill-mf 420 (map)))\n"
+    "         (mf mf0)\n"
+    "         (_c (churn 400 0))\n"
+    "         (mp2 (del (del (put mp \"extra_after_gc\" 999) (hkey 1)) (hkey 420)))\n"
+    "         (mm (map-merge mp2 (put (put (map) (hkey 1) 7) (hkey 420) 2940)))\n"
+    "         (ok1 (chk-m 420 mp 0))\n"
+    "         (ok2 (chk-m 420 mf 0))\n"
+    "         (ok3 (if (and (equal mp mf) (equal (map-keys mp) (map-keys mf))\n"
+    "                       (fx= (map-len mp2) 419) (fx= (map-len mm) 421)\n"
+    "                       (fx= (int (get mm \"extra_after_gc\")) 999)) 1 0))\n"
+    "         (kh (hash-keys-lp (map-keys mp) 17)))\n"
+    "    (if (and (fx= ok1 420) (fx= ok2 420) (fx= ok3 1)) kh -999)))\n"))
+
+;; Corpus part 3: 64B i32-vec-sum, filter/mask range, unfused f64-vec-mul-add1, and full-element f64v_copy check.
+(def- corpus-part-3 () -> str
+  (cat
+    "(def- fill-i32-ext ((v !i32-vec) (i i64) (n i64) (mode i64)) -> !i32-vec\n"
+    "  (if (fx>= i n) v\n"
+    "    (let ((val (cond\n"
+    "                 ((fx= mode 0) (if (fx= (fxand i 1) 0) 2147483647 -2147483648))\n"
+    "                 ((fx= mode 1) (if (fx= (fxand i 15) 7) 5 1000))\n"
+    "                 ((fx= mode 2) (if (fx< (fxand i 15) 8) 3 900))\n"
+    "                 (t (if (or (fx= i 0) (fx= i (fx- n 1)) (fx= (fxand i 31) 15)) 0 500)))))\n"
+    "      (fill-i32-ext (i32-vec-set v i val) (fx+ i 1) n mode))))\n"
+    "(def- sum-ref ((v i32-vec) (i i64) (n i64) (acc i64)) -> i64\n"
+    "  (if (fx>= i n) acc (sum-ref v (fx+ i 1) n (fx+ acc (i32-vec-ref v i)))))\n"
+    "(def- chk-i32-sum-lp ((lens (list i64)) (ok i64)) -> i64\n"
+    "  (if (or (null lens) (fx< ok 0)) ok\n"
+    "    (let* ((n (car lens))\n"
+    "           (v (fill-i32-ext (i32-vec-make n 0) 0 n 0))\n"
+    "           (got (i32-vec-sum v))\n"
+    "           (want (sum-ref v 0 n 0)))\n"
+    "      (chk-i32-sum-lp (cdr lens) (if (fx= got want) (fx+ ok 1) -999)))))\n"
+    "(def- chk-fm-walk ((v i32-vec) (fr i32-vec) (mk u8-vec) (lo i64) (hi i64) (mn i64) (mx i64) (fn i64) (i i64) (k i64)) -> bool\n"
+    "  (if (fx>= i hi) (fx= k fn)\n"
+    "    (let* ((x (i32-vec-ref v i))\n"
+    "           (hit (and (fx>= x mn) (fx<= x mx)))\n"
+    "           (off (fx- i lo))\n"
+    "           (bit (fxand (fxshr (u8-vec-ref mk (fxshr off 3)) (fxand off 7)) 1)))\n"
+    "      (if (not (fx= bit (if hit 1 0))) nil\n"
+    "        (if hit\n"
+    "          (if (and (fx< k fn) (fx= (i32-vec-ref fr k) i))\n"
+    "            (chk-fm-walk v fr mk lo hi mn mx fn (fx+ i 1) (fx+ k 1)) nil)\n"
+    "          (chk-fm-walk v fr mk lo hi mn mx fn (fx+ i 1) k))))))\n"
+    "(def- chk-filt-mask-one ((v i32-vec) (lo i64) (hi i64) (mn i64) (mx i64)) -> bool\n"
+    "  (let* ((fr (i32-vec-filter-range v lo hi mn mx))\n"
+    "         (mk (i32-vec-mask-range v lo hi mn mx)))\n"
+    "    (chk-fm-walk v fr mk lo hi mn mx (i32-vec-len fr) lo 0)))\n"
+    "(def- chk-i32-fm-lp ((lens (list i64)) (ok i64)) -> i64\n"
+    "  (if (or (null lens) (fx< ok 0)) ok\n"
+    "    (let* ((n (car lens))\n"
+    "           (v1 (fill-i32-ext (i32-vec-make n 0) 0 n 1))\n"
+    "           (v2 (fill-i32-ext (i32-vec-make n 0) 0 n 2))\n"
+    "           (v3 (fill-i32-ext (i32-vec-make n 0) 0 n 3))\n"
+    "           (lo (if (fx> n 5) 3 0))\n"
+    "           (good (and (chk-filt-mask-one v1 0 n 0 10)\n"
+    "                      (chk-filt-mask-one v1 0 n -5000 5000)\n"
+    "                      (chk-filt-mask-one v1 0 n 2000 3000)\n"
+    "                      (chk-filt-mask-one v1 0 n 10 0)\n"
+    "                      (chk-filt-mask-one v1 lo n 0 10)\n"
+    "                      (chk-filt-mask-one v2 0 n 0 10)\n"
+    "                      (chk-filt-mask-one v2 lo n 0 10)\n"
+    "                      (chk-filt-mask-one v3 0 n 0 0))))\n"
+    "      (chk-i32-fm-lp (cdr lens) (if good (fx+ ok 1) -999)))))\n"
+    "(def- fill-f64-ab ((a !f64-vec) (b !f64-vec) (i i64) (n i64)) -> (pair f64-vec f64-vec)\n"
+    "  (if (fx>= i n) (cons a b)\n"
+    "    (fill-f64-ab (f64-vec-set a i (f64+ (f64 (fx+ i 1)) 0.125))\n"
+    "                 (f64-vec-set b i (f64- (f64 (fxmod i 11)) 3.75)) (fx+ i 1) n)))\n"
+    "(def- chk-ma1-bits ((r f64-vec) (a f64-vec) (b f64-vec) (al f64) (i i64) (n i64)) -> bool\n"
+    "  (if (fx>= i n) t\n"
+    "    (let ((want (f64* (f64-vec-ref a i) (f64+ 1.0 (f64* al (f64-vec-ref b i))))))\n"
+    "      (if (equal (f64->bits (f64-vec-ref r i)) (f64->bits want))\n"
+    "        (chk-ma1-bits r a b al (fx+ i 1) n) nil))))\n"
+    "(def- chk-ma1-lp ((lens (list i64)) (ok i64)) -> i64\n"
+    "  (if (or (null lens) (fx< ok 0)) ok\n"
+    "    (let* ((n (car lens))\n"
+    "           (pr (fill-f64-ab (f64-vec-make n 0.0) (f64-vec-make n 0.0) 0 n))\n"
+    "           (a (car pr)) (b (cdr pr))\n"
+    "           (al 0.3333333333333333)\n"
+    "           (r (f64-vec-mul-add1 a b al)))\n"
+    "      (chk-ma1-lp (cdr lens) (if (chk-ma1-bits r a b al 0 n) (fx+ ok 1) -999)))))\n"
+    "(def- fill-beam-src ((v !f64-vec) (i i64) (n i64)) -> f64-vec\n"
+    "  (if (fx>= i n) v (fill-beam-src (f64-vec-set v i (f64+ (f64 i) 0.5)) (fx+ i 1) n)))\n"
+    "(def- chk-beam-copy ((bs0 f64-vec) (bs1 f64-vec) (i i64) (n i64)) -> bool\n"
+    "  (if (fx>= i n) t\n"
+    "    (let* ((orig-ok (f64= (f64-vec-ref bs0 i) (f64+ (f64 i) 0.5)))\n"
+    "           (got (f64-vec-ref bs1 i))\n"
+    "           (want (cond\n"
+    "                   ((fx= i 0) 8.0) ((fx= i 1) 0.0) ((fx= i 2) 8.0) ((fx= i 3) 0.0)\n"
+    "                   ((fx< i 20) (if (fx= (fxand i 1) 0) 1.0e300 -1.0))\n"
+    "                   (t (f64+ (f64 i) 0.5)))))\n"
+    "      (if (and orig-ok (f64= got want)) (chk-beam-copy bs0 bs1 (fx+ i 1) n) nil))))\n"
+    "(def- test-simd-vecs () -> i64\n"
+    "  (let* ((s-ok (chk-i32-sum-lp '(0 1 2 7 8 9 15 16 17 23 24 25 31 32 33 63 64 65 129) 0))\n"
+    "         (fm-ok (chk-i32-fm-lp '(0 1 7 8 9 15 16 17 31 32 33 47 48 63 64 65 95 96 127 128 145) 0))\n"
+    "         (ma-ok (chk-ma1-lp '(0 1 2 3 4 5 7 8 9 15 16 17 31 32 33 65) 0))\n"
+    "         (bs0 (fill-beam-src (f64-vec-make 128 0.0) 0 128))\n"
+    "         (bs1 (f64-beam-reset bs0 0 8 8))\n"
+    "         (b-ok (if (chk-beam-copy bs0 bs1 0 128) 1 0)))\n"
+    "    (if (and (fx= s-ok 19) (fx= fm-ok 21) (fx= ma-ok 16) (fx= b-ok 1)) 57 -999)))\n"))
+
+;; Corpus part 4: 64B skip-ws / scan-atom, 32B NEON parse-lisp string/pipe-symbol scanner, format-program, and main.
+(def- corpus-part-4 () -> str
+  (cat
+    "(def- mk-ws-s ((sb !strbuf) (i i64) (n i64)) -> str\n"
+    "  (if (fx>= i n) (strbuf-to-str sb)\n"
+    "    (let ((m (fxand i 3)))\n"
+    "      (mk-ws-s (strbuf-push-byte! sb (if (fx= m 0) 32 (if (fx= m 1) 9 (if (fx= m 2) 10 13)))) (fx+ i 1) n))))\n"
+    "(def- mk-at-s ((sb !strbuf) (i i64) (n i64)) -> str\n"
+    "  (if (fx>= i n) (strbuf-to-str sb)\n"
+    "    (let ((m (fxand i 7)))\n"
+    "      (mk-at-s (strbuf-push-byte! sb (if (fx= m 0) 45 (if (fx= m 1) 46 (if (fx= m 2) 43 (if (fx= m 3) 48 97))))) (fx+ i 1) n))))\n"
+    "(def- chk-wa-lp ((lens (list i64)) (ok i64)) -> i64\n"
+    "  (if (or (null lens) (fx< ok 0)) ok\n"
+    "    (let* ((n (car lens))\n"
+    "           (ws (mk-ws-s (strbuf-new (if (fx> n 0) n 1)) 0 n))\n"
+    "           (at (mk-at-s (strbuf-new (if (fx> n 0) n 1)) 0 n))\n"
+    "           (s1 (cat ws \"Z\" ws))\n"
+    "           (a1 (cat at \";\" at))\n"
+    "           (a2 (cat at \")\" at))\n"
+    "           (good (and (fx= (bytes-skip-ws ws 0) n)\n"
+    "                      (fx= (bytes-skip-ws s1 0) n)\n"
+    "                      (fx= (bytes-scan-atom at 0) n)\n"
+    "                      (fx= (bytes-scan-atom a1 0) n)\n"
+    "                      (fx= (bytes-scan-atom a2 0) n))))\n"
+    "      (chk-wa-lp (cdr lens) (if good (fx+ ok 1) -999)))))\n"
+    "(def- chk-pl-str-lp ((lens (list i64)) (ok i64)) -> i64\n"
+    "  (if (or (null lens) (fx< ok 0)) ok\n"
+    "    (let* ((n (car lens))\n"
+    "           (body (mk-at-s (strbuf-new (if (fx> n 0) n 1)) 0 n))\n"
+    "           (s-plain (cat \"(\\\"\" body \"\\\" |\" body \"|)\"))\n"
+    "           (p-plain (car (parse-lisp s-plain)))\n"
+    "           (s-esc (cat \"(\\\"\" body \"\\\\n\\\\t\\\\\\\"\" body \"\\\")\"))\n"
+    "           (p-esc (car (parse-lisp s-esc)))\n"
+    "           (want-esc (cat body \"\\n\\t\\\"\" body))\n"
+    "           (good (and (equal (car p-plain) body)\n"
+    "                      (equal (str (car (cdr p-plain))) body)\n"
+    "                      (equal (car p-esc) want-esc))))\n"
+    "      (chk-pl-str-lp (cdr lens) (if good (fx+ ok 1) -999)))))\n"
+    "(def- test-scan-parse () -> i64\n"
+    "  (let* ((wa (chk-wa-lp '(0 1 15 16 17 31 32 33 47 48 63 64 65 95 127 128 129 199) 0))\n"
+    "         (pl (chk-pl-str-lp '(0 1 15 16 17 31 32 33 47 48 63 64 65 96 128 145) 0))\n"
+    "         (fp (format-program (parse-lisp \"(defun long-fn (alpha beta gamma) (let ((x \\\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\\\")) (list alpha beta gamma x)))\")))\n"
+    "         (fp-ok (if (and (fx> (len fp) 100) (equal (parse-lisp fp) (parse-lisp \"(defun long-fn (alpha beta gamma) (let ((x \\\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\\\")) (list alpha beta gamma x)))\"))) 1 0)))\n"
+    "    (if (and (fx= wa 18) (fx= pl 16) (fx= fp-ok 1)) 35 -999)))\n"
+    "(def main () -> i64 !io\n"
+    "  (let* ((r1 (test-gc-copy))\n"
+    "         (r2 (test-los-sbin))\n"
+    "         (r3 (test-remset))\n"
+    "         (r4 (test-arena))\n"
+    "         (r5 (test-hamt))\n"
+    "         (r6 (test-simd-vecs))\n"
+    "         (r7 (test-scan-parse))\n"
+    "         (r0 (test-freeze))\n"
+    "         (out (cat \"frz=\" (str r0) \" gc=\" (str r1) \" los=\" (str r2) \" rem=\" (str r3)\n"
+    "                   \" ar=\" (str r4) \" hamt=\" (str r5) \" vec=\" (str r6) \" sp=\" (str r7))))\n"
+    "    (if (and (fx= r0 1) (fx= r1 33) (fx= r2 100) (fx= r3 20000)\n"
+    "             (fx= r4 1653) (fx= r5 674104182) (fx= r6 57) (fx= r7 35))\n"
+    "      (progn (print out) 0)\n"
+    "      (error (cat \"a64_rt_gc_hash_corpus failed: \" out)))))\n"
+    "(main)\n"))
+
+;; Compiles `src` to `bin` with `flags`, then executes with optional `runner` prefix and `rargs`.
+(def- build-run-args ((alien str) (src str) (bin str) (flags (list str)) (runner (list str))
+                      (rargs (list str))) -> (pair bool str) !exec
+  (let* ((cmd (append (list alien "--file" src "--bin" bin) flags))
+         (cr (sh/exec-cmd cmd "")))
+    (if (not (fx= (vec-ref cr 0) 0))
+      (cons nil (cat "compile failed: " (cat (vec-ref cr 1) (vec-ref cr 2))))
+      (let* ((rcmd (append (if (null runner) (list bin) (append runner (list bin))) rargs))
+             (rr (sh/exec-cmd rcmd "")))
+        (if (fx= (vec-ref rr 0) 0)
+          (cons t (s/trim (vec-ref rr 1)))
+          (cons nil (cat "run failed rc=" (cat (str (vec-ref rr 0)) (cat ": " (cat (vec-ref rr 1) (vec-ref rr 2)))))))))))
+
+;; Runs x86-64 (-O1/-O2) and AArch64 (-O1/-O2 --verify-ir/-Os/GC64K+--gc-stats) parity checks plus alien-ir-verify.
+(def- run-suite ((work str)) -> i64 (!io !exec !fs !fs-ro)
+  (let* ((_mk (sh/mkdir-p work))
+         (alien (env-or "ALIEN" "build/alien"))
+         (comp (env-or "COMPILER" "build/alien-compiler"))
+         (irv (env-or "IRV" "build/alien-ir-verify"))
+         (qemu (sh/find-qemu-aarch64))
+         (strict (no-skip-strict-mode-p))
+         (src (join-path work "a64_rt_gc_hash_corpus.aln"))
+         (_w (write-file src (cat (corpus-part-1) (cat (corpus-part-2) (cat (corpus-part-2b) (cat (corpus-part-3) (corpus-part-4)))))))
+         (exp "frz=1 gc=33 los=100 rem=20000 ar=1653 hamt=674104182 vec=57 sp=35")
+         (rx1 (build-run-args alien src (join-path work "x64_o1") (list "-O1") nil nil))
+         (rx2 (build-run-args alien src (join-path work "x64_o2") (list "-O2") nil nil))
+         (base (cdr rx2))
+         (f0 (fx+ (ck400 (and (car rx1) (car rx2) (equal (cdr rx1) exp)) "x86-64 -O1 exact pinned output" (cdr rx1))
+                  (ck400 (and (car rx2) (equal base exp)) "x86-64 -O2 exact pinned output" base)))
+         (qres (if (null qemu)
+                 (if strict
+                   (cons (ck400 nil "qemu-aarch64 required under strict no-skip mode" "qemu-aarch64 not found") 0)
+                   (progn (print "[SKIP] qemu-aarch64 parity: qemu-aarch64 not found") (cons 0 1)))
+                 (let* ((a0 (build-run-args alien src (join-path work "a64_o0")
+                              (list "--target" "aarch64-linux" "-O0") (list qemu) nil))
+                        (a0g (sh/exec-cmd (list qemu (join-path work "a64_o0") "--gc-size" "65536") ""))
+                        (a1 (build-run-args alien src (join-path work "a64_o1")
+                              (list "--target" "aarch64-linux" "-O1") (list qemu) nil))
+                        (a2 (build-run-args alien src (join-path work "a64_o2")
+                              (list "--target" "aarch64-linux" "-O2" "--verify-ir") (list qemu) nil))
+                        (as (build-run-args alien src (join-path work "a64_os")
+                              (list "--target" "aarch64-linux" "-Os") (list qemu) nil))
+                        (ag (sh/exec-cmd (list qemu (join-path work "a64_o2") "--gc-size" "65536" "--gc-stats") ""))
+                        (asg (sh/exec-cmd (list qemu (join-path work "a64_os") "--gc-size" "65536") ""))
+                        (gerr (vec-ref ag 2))
+                        (maj (parse-kv-int gerr "MAJOR="))
+                        (plos (parse-kv-int gerr "PEAK_LOS=")))
+                   (cons (fx+ (ck400 (and (car a0) (equal (cdr a0) exp)) "aarch64 -O0 == exact pinned output" (cdr a0))
+                           (fx+ (ck400 (and (fx= (vec-ref a0g 0) 0) (equal (s/trim (vec-ref a0g 1)) exp))
+                                  "aarch64 -O0 --gc-size 65536 == exact pinned output" (vec-ref a0g 1))
+                             (fx+ (ck400 (and (car a1) (equal (cdr a1) exp)) "aarch64 -O1 == exact pinned output" (cdr a1))
+                               (fx+ (ck400 (and (car a2) (equal (cdr a2) exp)) "aarch64 -O2 --verify-ir == exact pinned output" (cdr a2))
+                                 (fx+ (ck400 (and (car as) (equal (cdr as) exp)) "aarch64 -Os == exact pinned output" (cdr as))
+                                   (fx+ (ck400 (and (fx= (vec-ref ag 0) 0) (equal (s/trim (vec-ref ag 1)) exp))
+                                          "aarch64 -O2 --gc-size 65536 == exact pinned output" (vec-ref ag 1))
+                                     (fx+ (ck400 (and (fx= (vec-ref asg 0) 0) (equal (s/trim (vec-ref asg 1)) exp))
+                                            "aarch64 -Os --gc-size 65536 == exact pinned output" (vec-ref asg 1))
+                                          (ck400 (and (fx>= maj 1) (fx>= plos 262144))
+                                            (cat "aarch64 LOS+major GC active (MAJOR=" (str maj) " PEAK_LOS=" (str plos) ")")
+                                            gerr))))))))
+                         0))))
+         (f1 (car qres))
+         (skips (cdr qres))
+         (iv (sh/exec-cmd (list irv "--arch" "aarch64" "--file" src "--compiler" comp) ""))
+         (f2 (ck400 (fx= (vec-ref iv 0) 0) "alien-ir-verify --arch aarch64" (cat (vec-ref iv 1) (vec-ref iv 2))))
+         (tot (fx+ f0 (fx+ f1 f2))))
+    (cond
+      ((fx> tot 0) (print (cat "a64_rt_gc_hash_test: FAIL (" (str tot) " check(s))")) 1)
+      ((fx> skips 0) (print (cat "a64_rt_gc_hash_test: PASSED-WITH-SKIPS (" (str skips) " skipped)")) 0)
+      (t (print (cat "a64_rt_gc_hash_test: PASS (" base ")")) 0))))
+
+;; Entry point: runs the suite in a user-provided or temporary scratch directory.
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
+  (let ((args (cdr (sys-argv))))
+    (if (and (pairp args) (not (equal (car (reverse args)) "--no-skip")))
+      (run-suite (car (reverse args)))
+      (sh/with-temp-dir "a64-rt-gc-hash" (lambda ((wd str)) (run-suite wd))))))
