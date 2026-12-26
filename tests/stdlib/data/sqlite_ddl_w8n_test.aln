@@ -1,0 +1,429 @@
+;;; tests/stdlib/data/sqlite_ddl_w8n_test.aln -- Wave-8N carry-free 8B u64 SWAR, SIMD quoted,
+;;; .rodata keyword LUT, affinity, fixnum text-to-number, Wasm32 O(1)-stack, and 1,274-case
+;;; SHA-256 differential parity suite for store.sqlite_ddl (--strict-types --caps none).
+(import store.sqlite_ddl :as ddl)
+(import store.sqlite_record :as r)
+(import result :as res)
+
+;; Converts a 4-bit nibble into a lowercase ASCII hex byte.
+(def- hex-dig ((n i64)) -> i64
+  (if (fx< n 10) (fx+ 48 n) (fx+ 87 n)))
+
+;; Encodes raw bytes b[i..n) into lowercase hex inside sb.
+(def- hex-loop ((b str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let ((v (byte b i)))
+      (hex-loop b (fx+ i 1) n
+        (strbuf-push-byte! (strbuf-push-byte! sb (hex-dig (fxshr v 4))) (hex-dig (fxand v 15)))))))
+
+;; Returns lowercase hexadecimal encoding of raw bytes b.
+(def- to-hex ((b str)) -> str
+  (hex-loop b 0 (len b) (strbuf-new (fxshl (len b) 1))))
+
+;; Appends n copies of byte b into sb and freezes to a string.
+(def- rep-b ((b i64) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-b b (fx- n 1) (strbuf-push-byte! sb b))))
+
+;; Appends a length-prefixed field "<tag>:<len>:<val>;" onto sb for unambiguous digest encoding.
+(def- push-fld! ((sb !strbuf) (tag str) (val str)) -> !strbuf
+  (let* (((s1 !strbuf) (strbuf-push-str! sb tag))
+         ((s2 !strbuf) (strbuf-push-str! (strbuf-push-byte! s1 58) (str (len val))))
+         ((s3 !strbuf) (strbuf-push-str! (strbuf-push-byte! s2 58) val)))
+    (strbuf-push-byte! s3 59)))
+
+;; Appends an integer field "<tag>=<n>;" onto sb.
+(def- push-int! ((sb !strbuf) (tag str) (v i64)) -> !strbuf
+  (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! (strbuf-push-str! sb tag) 61) (str v)) 59))
+
+;; Encodes one SqliteValue unambiguously into sb.
+(def- push-val! ((sb !strbuf) (v (? r/SqliteValue))) -> !strbuf
+  (if (null v)
+    (strbuf-push-str! sb "NIL;")
+    (match v
+      ((r/SqlNull) (strbuf-push-str! sb "NULL;"))
+      ((r/SqlInt x) (push-fld! sb "I" (str x)))
+      ((r/SqlReal x)
+       (let ((tag (cond ((not (f64= x x)) "NaN")
+                        ((f64= x (f64 "inf")) "+Inf")
+                        ((f64= x (f64 "-inf")) "-Inf")
+                        ((f64= x 0.0) (if (f64< (f64/ 1.0 x) 0.0) "-0.0" "+0.0"))
+                        (t (str x)))))
+         (push-fld! sb "R" tag)))
+      ((r/SqlText s) (push-fld! sb "T" s))
+      ((r/SqlBlob s) (push-fld! sb "B" (to-hex s))))))
+
+;; Encodes a token list unambiguously into sb.
+(def- push-toks! ((sb !strbuf) (ts (list ddl/Tok))) -> !strbuf
+  (if (null ts)
+    (strbuf-push-byte! sb 10)
+    (let* ((tk (car ts))
+           ((s1 !strbuf) (push-int! sb "k" (ddl/tok-kind tk)))
+           ((s2 !strbuf) (push-int! (push-int! s1 "s" (ddl/tok-start tk)) "e" (ddl/tok-end tk)))
+           ((s3 !strbuf) (push-fld! s2 "x" (ddl/tok-text tk))))
+      (push-toks! s3 (cdr ts)))))
+
+;; Encodes a list of ColDef unambiguously into sb.
+(def- push-cols! ((sb !strbuf) (cols (list ddl/ColDef))) -> !strbuf
+  (if (null cols)
+    (strbuf-push-byte! sb 125)
+    (let* ((c (car cols))
+           ((s1 !strbuf) (push-fld! (push-fld! sb "cn" (ddl/coldef-name c)) "cd" (ddl/coldef-decl c)))
+           ((s2 !strbuf) (push-int! (push-int! s1 "pk" (ddl/coldef-pk c)) "nn" (if (ddl/coldef-not-null c) 1 0)))
+           ((s3 !strbuf) (push-fld! (push-int! s2 "gn" (ddl/coldef-gen c)) "cl" (ddl/coldef-collate c)))
+           ((s4 !strbuf) (push-toks! s3 (ddl/coldef-default c))))
+      (push-cols! s4 (cdr cols)))))
+
+;; Encodes a string list into sb.
+(def- push-strs! ((sb !strbuf) (xs (list str))) -> !strbuf
+  (if (null xs) (strbuf-push-byte! sb 93) (push-strs! (push-fld! sb "p" (car xs)) (cdr xs))))
+
+;; Encodes a parse-create-table result unambiguously into sb.
+(def- push-tbl! ((sb !strbuf) (pr (res/Result ddl/TableDef str))) -> !strbuf
+  (match pr
+    ((res/Err e) (push-fld! sb "ERR" e))
+    ((res/Ok td)
+     (let* (((s1 !strbuf) (push-fld! sb "OK" (ddl/tabledef-name td)))
+            ((s2 !strbuf) (push-int! s1 "wr" (if (ddl/tabledef-without-rowid td) 1 0)))
+            ((s3 !strbuf) (push-strs! s2 (ddl/tabledef-pk td))))
+       (push-cols! s3 (ddl/tabledef-cols td))))))
+
+;; Builds an n-byte string filled with fill-b except byte b placed at offset pos.
+(def- mk-lane-str ((fill-b i64) (pos i64) (b i64) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (mk-lane-str fill-b pos b (fx+ i 1) n (strbuf-push-byte! sb (if (fx= i pos) b fill-b)))))
+
+;; Builds an n-byte string filled with fill-b except pair (b0, b1) placed at (pos, pos+1).
+(def- mk-pair-str ((fill-b i64) (pos i64) (b0 i64) (b1 i64) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (let ((v (cond ((fx= i pos) b0) ((fx= i (fx+ pos 1)) b1) (t fill-b))))
+      (mk-pair-str fill-b pos b0 b1 (fx+ i 1) n (strbuf-push-byte! sb v)))))
+
+;; Reference predicate for SQLite id-char? over 0..255.
+(def- ref-id? ((b i64)) -> bool
+  (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))
+      (and (fx>= b 48) (fx<= b 57)) (fx= b 95) (fx= b 36) (fx>= b 128)))
+
+;; Reference predicate for ASCII hex digit over 0..255.
+(def- ref-hex? ((b i64)) -> bool
+  (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 65) (fx<= b 70)) (and (fx>= b 97) (fx<= b 102))))
+
+;; Scalar reference decimal-digit run end in s[i..n).
+(def- ref-scan-dig ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (let ((c (byte s i))) (and (fx>= c 48) (fx<= c 57))))
+    (ref-scan-dig s (fx+ i 1) n)
+    i))
+
+;; Scalar reference id-char run end in s[i..n).
+(def- ref-scan-id ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (ref-id? (byte s i))) (ref-scan-id s (fx+ i 1) n) i))
+
+;; Scalar reference (values tok-kind tok-end) for tokenizing a numeric literal at index 0 (byte 0 in '1'..'9').
+(def- ref-num-tok ((s str)) -> (values i64 i64)
+  (let* ((n (len s))
+         (a (ref-scan-dig s 0 n))
+         (b (if (and (fx< a n) (fx= (byte s a) 46)) (ref-scan-dig s (fx+ a 1) n) a))
+         (c (if (and (fx< b n) (or (fx= (byte s b) 101) (fx= (byte s b) 69)))
+              (let* ((b1 (fx+ b 1))
+                     (k (if (and (fx< b1 n) (or (fx= (byte s b1) 43) (fx= (byte s b1) 45))) (fx+ b 2) b1)))
+                (if (and (fx< k n) (let ((d (byte s k))) (and (fx>= d 48) (fx<= d 57))))
+                  (ref-scan-dig s k n)
+                  b))
+              b)))
+    (if (and (fx< c n) (ref-id? (byte s c)))
+      (values 8 (ref-scan-id s (fx+ c 1) n))
+      (values (if (fx= c a) 4 5) c))))
+
+;; Exhaustive 256-byte x 10-position SWAR check for scan-id (SWAR lanes 0..7 at pos 1..8 + tail 9..10).
+(def- test-swar-id-lane ((pos i64) (b i64)) -> bool
+  (cond
+    ((fx> pos 10) t)
+    ((fx>= b 256) (test-swar-id-lane (fx+ pos 1) 0))
+    (t (let* ((s (mk-lane-str 97 pos b 0 16 (strbuf-new 16)))
+              (ts (ddl/tokenize s))
+              (want-end (if (ref-id? b) 16 pos))
+              (ok (and (pairp ts) (fx= (ddl/tok-kind (car ts)) 1) (fx= (ddl/tok-end (car ts)) want-end))))
+         (and ok (test-swar-id-lane pos (fx+ b 1)))))))
+
+;; Exhaustive 256-byte x 11-position check for decimal digits (SWAR lanes 0..7 + tail 8..10 via tokenize & text-to-number).
+(def- test-swar-dig-lane ((pos i64) (b i64)) -> bool
+  (cond
+    ((fx> pos 10) t)
+    ((fx>= b 256) (test-swar-dig-lane (fx+ pos 1) 0))
+    (t (let* ((s (mk-lane-str 49 pos b 0 14 (strbuf-new 14)))
+              (v (ddl/text-to-number s))
+              (is-dig (and (fx>= b 48) (fx<= b 57)))
+              (is-dot (fx= b 46))
+              (is-exp (and (fx> pos 0) (or (fx= b 69) (fx= b 101))))
+              (is-lead (and (fx= pos 0) (or (fx= b 43) (fx= b 45) (fx= b 32) (and (fx>= b 9) (fx<= b 13)))))
+              (ok-num (if (or is-dig is-dot is-exp is-lead) (not (null v)) (null v)))
+              (st (mk-lane-str 49 (fx+ pos 8) b 0 19 (strbuf-new 19)))
+              (ts (ddl/tokenize st)))
+         (bind ((wk i64) (we i64)) (ref-num-tok st)
+           (let ((ok-tok (and (pairp ts) (fx= (ddl/tok-kind (car ts)) wk) (fx= (ddl/tok-end (car ts)) we))))
+             (and ok-num ok-tok (test-swar-dig-lane pos (fx+ b 1)))))))))
+
+;; Exhaustive 256-byte x 12-position check for scan-hex (SWAR lanes 0..7 + 4B scalar tail 8..11 via X'...' default-value).
+(def- test-swar-hex-lane ((pos i64) (b i64)) -> bool
+  (cond
+    ((fx> pos 11) t)
+    ((fx>= b 256) (test-swar-hex-lane (fx+ pos 1) 0))
+    (t (let* ((h (mk-lane-str 48 pos b 0 12 (strbuf-new 12)))
+              (v (ddl/default-value (list (ddl/make-tok 6 h 0 14)) 1))
+              (ok (match v ((r/SqlBlob bs) (and (ref-hex? b) (fx= (len bs) 6))) ((r/SqlNull) (not (ref-hex? b))) (_ nil))))
+         (and ok (test-swar-hex-lane pos (fx+ b 1)))))))
+
+;; Exhaustive 256-byte x 11-position check for ci= (SWAR lanes 0..7 + 3B scalar tail 8..10, identical and XOR-32 flip).
+(def- test-swar-ci-lane ((pos i64) (b i64)) -> bool
+  (cond
+    ((fx> pos 10) t)
+    ((fx>= b 256) (test-swar-ci-lane (fx+ pos 1) 0))
+    (t (let* ((s1 (mk-lane-str 65 pos b 0 11 (strbuf-new 11)))
+              (s2 (mk-lane-str 97 pos b 0 11 (strbuf-new 11)))
+              (s3 (mk-lane-str 97 pos (fxxor b 32) 0 11 (strbuf-new 11)))
+              (alpha (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))))
+              (ok (and (ddl/ci= s1 s2) (eq (ddl/ci= s1 s3) alpha))))
+         (and ok (test-swar-ci-lane pos (fx+ b 1)))))))
+
+;; Intra-word carry-trap pairs at offsets 0/1..6/7 and word boundary 7/8 across id, digit, hex, and ci=.
+(def- test-carry-traps ((pos i64) (ps (list (pair i64 i64)))) -> bool
+  (cond
+    ((fx> pos 8) t)
+    ((null ps) (test-carry-traps (fx+ pos 1)
+                 (list (cons 127 128) (cons 128 127) (cons 255 0) (cons 47 48) (cons 57 58)
+                       (cons 64 65) (cons 90 91) (cons 96 97) (cons 122 123) (cons 70 71)
+                       (cons 102 103) (cons 176 48) (cons 193 225) (cons 95 36))))
+    (t (let* ((b0 (car (car ps))) (b1 (cdr (car ps)))
+              (sid (mk-pair-str 97 (fx+ pos 1) b0 b1 0 16 (strbuf-new 16)))
+              (toks (ddl/tokenize sid))
+              (want-id (cond ((not (ref-id? b0)) (fx+ pos 1)) ((not (ref-id? b1)) (fx+ pos 2)) (t 16)))
+              (ok-id (and (pairp toks) (fx= (ddl/tok-end (car toks)) want-id)))
+              (sdig (mk-pair-str 49 (fx+ pos 8) b0 b1 0 24 (strbuf-new 24)))
+              (dtoks (ddl/tokenize sdig))
+              (shex (mk-pair-str 57 pos b0 b1 0 16 (strbuf-new 16)))
+              (hv (ddl/default-value (list (ddl/make-tok 6 shex 0 18)) 1))
+              (ok-hex (match hv ((r/SqlBlob _) (and (ref-hex? b0) (ref-hex? b1)))
+                                ((r/SqlNull) (not (and (ref-hex? b0) (ref-hex? b1)))) (_ nil)))
+              (sa (mk-pair-str 65 pos b0 b1 0 16 (strbuf-new 16)))
+              (sb (mk-pair-str 97 pos (fxxor b0 32) (fxxor b1 32) 0 16 (strbuf-new 16)))
+              (a0 (or (and (fx>= b0 65) (fx<= b0 90)) (and (fx>= b0 97) (fx<= b0 122))))
+              (a1 (or (and (fx>= b1 65) (fx<= b1 90)) (and (fx>= b1 97) (fx<= b1 122))))
+              (ok-ci (eq (ddl/ci= sa sb) (and a0 a1))))
+         (bind ((dk i64) (de i64)) (ref-num-tok sdig)
+           (let ((ok-dig (and (pairp dtoks) (fx= (ddl/tok-kind (car dtoks)) dk) (fx= (ddl/tok-end (car dtoks)) de))))
+             (and ok-id ok-dig ok-hex ok-ci (test-carry-traps pos (cdr ps)))))))))
+
+;; Builds 512-byte hex string encoding all 256 byte values 0..255 (upper or lower).
+(def- build-all-hex ((b i64) (upper bool) (sb !strbuf)) -> str
+  (if (fx>= b 256) (strbuf-to-str sb)
+    (let* ((hi (fxshr b 4)) (lo (fxand b 15))
+           (base (if upper 55 87))
+           (h0 (if (fx< hi 10) (fx+ 48 hi) (fx+ base hi)))
+           (h1 (if (fx< lo 10) (fx+ 48 lo) (fx+ base lo))))
+      (build-all-hex (fx+ b 1) upper (strbuf-push-byte! (strbuf-push-byte! sb h0) h1)))))
+
+;; Checks decoded n-byte blob equals 0..(n-1) byte-for-byte.
+(def- check-bytes-seq ((s str) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t (and (fx= (byte s i) (fxand i 255)) (check-bytes-seq s (fx+ i 1) n))))
+
+;; Verifies blob-of for each decoded length in ls (both lower and upper hex).
+(def- check-blob-lens ((hl str) (hu str) (ls (list i64))) -> bool
+  (if (null ls)
+    t
+    (let* ((k (car ls))
+           (h2 (fxshl k 1))
+           (vl (ddl/default-value (ddl/tokenize (cat "X'" (sub hl 0 h2) "'")) 1))
+           (vu (ddl/default-value (ddl/tokenize (cat "x'" (sub hu 0 h2) "'")) 1))
+           (ok-l (match vl ((r/SqlBlob bs) (and (fx= (len bs) k) (check-bytes-seq bs 0 k))) (_ nil)))
+           (ok-u (match vu ((r/SqlBlob bs) (and (fx= (len bs) k) (check-bytes-seq bs 0 k))) (_ nil))))
+      (and ok-l ok-u (check-blob-lens hl hu (cdr ls))))))
+
+;; Verifies blob-of across decoded lengths 0, 1, 2, 3, 4, 5, 7, 8, 9, 256 (lower/upper) and odd-length rejections.
+(def- test-hex-blobs () -> bool
+  (let* ((hl (build-all-hex 0 nil (strbuf-new 512)))
+         (hu (build-all-hex 0 t (strbuf-new 512)))
+         (vodd1 (ddl/default-value (ddl/tokenize "X'a'") 1))
+         (vodd3 (ddl/default-value (ddl/tokenize "X'abc'") 1))
+         (vodd15 (ddl/default-value (ddl/tokenize "X'0123456789abcde'") 1)))
+    (and (check-blob-lens hl hu (list 0 1 2 3 4 5 7 8 9 256))
+         (match vodd1 ((r/SqlNull) t) (_ nil))
+         (match vodd3 ((r/SqlNull) t) (_ nil))
+         (match vodd15 ((r/SqlNull) t) (_ nil)))))
+
+;; Verifies kw-id non-aliasing on 0x7f vs '_', quoted ROWID, caller-built hex tokens, and >512B windowed scans.
+(def- test-kw-edges () -> bool
+  (let* ((del-time (cat "CURRENT" (bytes-byte 127) "TIME"))
+         (v-del (ddl/default-value (list (ddl/make-tok 1 del-time 0 12)) 2))
+         (v-ct (ddl/default-value (ddl/tokenize "CURRENT_TIME") 2))
+         (v-cd (ddl/default-value (ddl/tokenize "current_date") 2))
+         (v-cs (ddl/default-value (ddl/tokenize "Current_Timestamp") 2))
+         (wr-q (ddl/parse-create-table "CREATE TABLE t (a INT PRIMARY KEY) WITHOUT \"ROWID\""))
+         (v-0xg (ddl/default-value (list (ddl/make-tok 4 "0xg" 0 3)) 1))
+         (v-0xG (ddl/default-value (list (ddl/make-tok 4 "0xG" 0 3)) 1))
+         (v-0xsl (ddl/default-value (list (ddl/make-tok 4 "0x/" 0 3)) 1))
+         (pad520 (rep-b 97 520 (strbuf-new 520)))
+         (q-long (ddl/tokenize (cat "'" pad520 "''" pad520 "' -- " pad520 "\n42")))
+         (ok-win (and (fx= (length q-long) 2)
+                      (fx= (ddl/tok-kind (car q-long)) 3)
+                      (equal (ddl/tok-text (car q-long)) (cat pad520 "'" pad520))
+                      (fx= (ddl/tok-kind (cadr q-long)) 4)
+                      (equal (ddl/tok-text (cadr q-long)) "42"))))
+    (and (match v-del ((r/SqlText s) (equal s del-time)) (_ nil))
+         (match v-ct ((r/SqlNull) t) (_ nil))
+         (match v-cd ((r/SqlNull) t) (_ nil))
+         (match v-cs ((r/SqlNull) t) (_ nil))
+         (match wr-q ((res/Ok td) (ddl/tabledef-without-rowid td)) (_ nil))
+         (match v-0xg ((r/SqlInt 16) t) (_ nil))
+         (match v-0xG ((r/SqlInt 16) t) (_ nil))
+         (match v-0xsl ((r/SqlText s) (equal s "0x/")) (_ nil))
+         ok-win)))
+
+;; Builds a 200-column CREATE TABLE statement for O(1)-stack Wasm32 no-tail-call stress testing.
+(def- mk-wide-ddl ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str (strbuf-push-str! sb ") WITHOUT ROWID"))
+    (let* (((s1 !strbuf) (if (fx> i 0) (strbuf-push-str! sb ", ") sb))
+           ((s2 !strbuf) (strbuf-push-str! s1 (cat "col_" (str i) " VARCHAR(32) NOT NULL DEFAULT '" (str i) "''v'"))))
+      (mk-wide-ddl (fx+ i 1) n s2))))
+
+;; O(1)-stack stress test (safe under Wasm32 --wasm-compact --wasm-no-tail-call).
+(def- test-o1-stack () -> bool
+  (let* ((wide (mk-wide-ddl 0 200 (strbuf-push-str! (strbuf-new 16384) "CREATE TABLE wide_t (")))
+         (toks (ddl/tokenize wide))
+         (z5k (rep-b 48 5000 (strbuf-new 5000)))
+         (v5k (ddl/text-to-number (cat "0." z5k "25e5002")))
+         (zov (ddl/text-to-number (cat z5k "9999999999999999999")))
+         (h2k (rep-b 97 2048 (strbuf-new 2048)))
+         (vb (ddl/default-value (ddl/tokenize (cat "X'" h2k "'")) 1)))
+    (and (fx> (length toks) 1400)
+         (match (ddl/parse-create-table wide) ((res/Ok td) (and (fx= (length (ddl/tabledef-cols td)) 200) (ddl/tabledef-without-rowid td))) (_ nil))
+         (match v5k ((r/SqlInt 25) t) (_ nil))
+         (match zov ((r/SqlReal x) (f64> x 9.0e18)) (_ nil))
+         (match vb ((r/SqlBlob bs) (fx= (len bs) 1024)) (_ nil)))))
+
+;; Runs tokenize cases onto sb, returning (values case-count encoded-bytes).
+(def- diff-tok-loop ((xs (list str)) (cnt i64) (sb !strbuf)) -> (values i64 str)
+  (if (null xs) (values cnt (strbuf-to-str sb))
+    (diff-tok-loop (cdr xs) (fx+ cnt 1) (push-toks! (push-int! sb "TK" cnt) (ddl/tokenize (car xs))))))
+
+;; Runs parse-create-table cases onto sb, returning (values case-count encoded-bytes).
+(def- diff-ddl-loop ((xs (list str)) (cnt i64) (sb !strbuf)) -> (values i64 str)
+  (if (null xs) (values cnt (strbuf-to-str sb))
+    (diff-ddl-loop (cdr xs) (fx+ cnt 1) (push-tbl! (push-int! sb "DD" cnt) (ddl/parse-create-table (car xs))))))
+
+;; Runs affinity-of + affinity-name cases onto sb, returning (values case-count encoded-bytes).
+(def- diff-aff-loop ((xs (list str)) (cnt i64) (sb !strbuf)) -> (values i64 str)
+  (if (null xs) (values cnt (strbuf-to-str sb))
+    (let* ((a (ddl/affinity-of (car xs)))
+           ((s1 !strbuf) (push-fld! (push-int! (push-int! sb "AF" cnt) "a" a) "n" (ddl/affinity-name a))))
+      (diff-aff-loop (cdr xs) (fx+ cnt 1) s1))))
+
+;; Runs text-to-number cases onto sb, returning (values case-count encoded-bytes).
+(def- diff-num-loop ((xs (list str)) (cnt i64) (sb !strbuf)) -> (values i64 str)
+  (if (null xs) (values cnt (strbuf-to-str sb))
+    (diff-num-loop (cdr xs) (fx+ cnt 1) (push-val! (push-int! sb "NM" cnt) (ddl/text-to-number (car xs))))))
+
+;; Runs default-value across affinities 1..5 for each SQL expression in xs, returning (values case-count bytes).
+(def- diff-def-loop ((xs (list str)) (aff i64) (cnt i64) (sb !strbuf)) -> (values i64 str)
+  (cond
+    ((null xs) (values cnt (strbuf-to-str sb)))
+    ((fx> aff 5) (diff-def-loop (cdr xs) 1 cnt sb))
+    (t (diff-def-loop xs (fx+ aff 1) (fx+ cnt 1)
+         (push-val! (push-int! sb "DF" cnt) (ddl/default-value (ddl/tokenize (car xs)) aff))))))
+
+;; Runs 1,024 deterministic LCG differential cases covering tokenize, ci=, affinity-of, text-to-number.
+(def- diff-lcg ((i i64) (n i64) (seed i64) (cnt i64) (sb !strbuf)) -> (values i64 str)
+  (if (fx>= i n) (values cnt (strbuf-to-str sb))
+    (let* ((s1 (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647))
+           (s2 (fxand (fx+ (fx* s1 1103515245) 12345) 2147483647))
+           (mode (fxand i 3)))
+      (cond
+        ((fx= mode 0)
+         (let* ((num (cat (if (fx= (fxand s1 1) 0) "  -" "  +") (str s1) (if (fx= (fxand s2 1) 0) "" (cat "." (str (fxand s2 9999)))) "  "))
+                ((o1 !strbuf) (push-val! (push-int! sb "LN" cnt) (ddl/text-to-number num))))
+           (diff-lcg (fx+ i 1) n s2 (fx+ cnt 1) o1)))
+        ((fx= mode 1)
+         (let* ((b (fxand (fxshr s1 8) 255))
+                (pos (fxmod (fxshr s2 4) 11))
+                (a (mk-lane-str 65 pos b 0 16 (strbuf-new 16)))
+                (c (mk-lane-str 97 pos (if (fx= (fxand s2 1) 0) b (fxxor b 32)) 0 16 (strbuf-new 16)))
+                ((o1 !strbuf) (push-int! (push-int! sb "LC" cnt) "q" (if (ddl/ci= a c) 1 0))))
+           (diff-lcg (fx+ i 1) n s2 (fx+ cnt 1) o1)))
+        ((fx= mode 2)
+         (let* ((k (fxmod (fxshr s1 4) 10))
+                (ty (case k
+                      ((0) "INT") ((1) "BIGINT") ((2) "VARCHAR(64)") ((3) "CHARACTER VARYING")
+                      ((4) "DOUBLE PRECISION") ((5) "BLOB") ((6) "TEXT_BLOB") ((7) "REAL_BLOB")
+                      ((8) "BLOB_INT") (else "NUMERIC(10,2)")))
+                ((o1 !strbuf) (push-int! (push-int! sb "LA" cnt) "a" (ddl/affinity-of (cat "x_" ty "_" (str (fxand s2 99)))))))
+           (diff-lcg (fx+ i 1) n s2 (fx+ cnt 1) o1)))
+        (t
+         (let* ((q (case (fxand s2 3) ((0) "'") ((1) "\"") ((2) "`") (else "[")))
+                (qc (if (equal q "[") "]" q))
+                (txt (cat "  col_" (str (fxand s1 4095)) " " q "val" q q "x" qc " <= 0x" (to-hex (bytes-byte (fxand s2 255))) " -- cmt\n"))
+                ((o1 !strbuf) (push-toks! (push-int! sb "LT" cnt) (ddl/tokenize txt))))
+           (diff-lcg (fx+ i 1) n s2 (fx+ cnt 1) o1)))))))
+
+;; Builds and hashes the complete differential parity corpus.
+(def- run-diff-digest () -> (values i64 str)
+  (let* ((vtf (cat (bytes-byte 11) (bytes-byte 12)))
+         (tok-xs (list "" "   \t\r\n" (cat vtf "CREATE" vtf "TABLE" vtf "t(a)")
+                       "a <= b >= c != d == e <> f || g << h >> i + j - k * l / m"
+                       "'unterminated" "\"unterminated" "[unterminated" "X'unterminated"
+                       "''" "''''" "'a''b''c'" "\"q\"\"r\"" "[a]]b]" "X'0123456789abcdefABCDEF'"
+                       "0 0x1aF 0XdeadBEEF 0xG 123abc .5 5. 1e+2 1E-3 1e"
+                       "-- line comment\nSELECT 1 -- eof comment"
+                       "/* block */ a /* unterminated"
+                       (cat "'" (rep-b 97 530 (strbuf-new 530)) "''" (rep-b 98 530 (strbuf-new 530)) "'")
+                       (cat "-- " (rep-b 120 600 (strbuf-new 600)) "\nSELECT 1")
+                       (cat "utf8_" (bytes-byte 195) (bytes-byte 169) "_id$99")))
+         (ddl-xs (list "CREATE TABLE t (id INTEGER PRIMARY KEY, name VARCHAR(64) NOT NULL DEFAULT 'a''b')"
+                       "CREATE TEMP TABLE IF NOT EXISTS main.\"my\"\"t\" ([k] TEXT PRIMARY KEY DESC, v BLOB DEFAULT X'deadbeef') WITHOUT ROWID"
+                       "CREATE TEMPORARY TABLE t2 (a INT, b INT GENERATED ALWAYS AS (a+1) STORED, c TEXT AS (a) VIRTUAL, d TEXT COLLATE NOCASE DEFAULT (-42), CONSTRAINT pk PRIMARY KEY (a, b))"
+                       "CREATE TABLE t3 (a INT DEFAULT ((+(-(-1)))), b REAL REFERENCES t(id) ON DELETE SET NULL ON UPDATE SET DEFAULT, CHECK (a >= 0))"
+                       "CREATE TABLE t4 (a \"INTEGER\", b [VARCHAR](10), c `BLOB`)"
+                       "CREATE TABLE bad ()" "SELECT 1" "CREATE TABLE bad2 (a INT"))
+         (aff-xs (list "" "A" "AB" "INT" "int" "InTeGeR" "BIGINT" "UNSIGNED BIG INT" "CHAR" "VARCHAR(255)"
+                       "CLOB" "TEXT" "BLOB" "REAL" "FLOAT" "DOUBLE PRECISION" "NUMERIC" "DECIMAL(10,5)"
+                       "TEXT_INT" "INT_TEXT" "BLOB_TEXT" "TEXT_BLOB" "REAL_BLOB" "BLOB_REAL" "FLOA_CHAR"
+                       (cat (bytes-byte 233) "nt") (cat "ch" (bytes-byte 225) "r")))
+         (num-xs (list "" "   " "+" "-" "." "+." "-." "0" "-0" "+0" "00000000000000000000"
+                       "42" "  -42  " "123456789012345678" "-123456789012345678"
+                       "9223372036854775807" "-9223372036854775808"
+                       "9223372036854775808" "-9223372036854775809" "9999999999999999999"
+                       "3.14159" "+3.14159" "-3.14159" ".5" "5." "-.5" "-5." "1e10" "1E-5" "1.5e+2"
+                       "1e999999" "-1e999999" "1e-999999" "-1e-999999" "123abc" "abc"
+                       (cat vtf "123" vtf)
+                       (cat "0." (rep-b 48 4200 (strbuf-new 4200)) "75e4202")))
+         (def-xs (list "" "NULL" "TRUE" "FALSE" "CURRENT_TIME" "CURRENT_DATE" "CURRENT_TIMESTAMP"
+                       "0" "42" "-42" "+42" "((-(-42)))" "2147483647" "-2147483648" "9223372036854775807"
+                       "-9223372036854775808" "(-(-9223372036854775808))" "0x00ff" "-0x10"
+                       "3.14" "-3.14" "'42'" "'-3.5'" "'hello'" "bare_ident" "\"quoted_id\""
+                       "X''" "X'01020304deadbeef'" "X'abc'" "X'zzzz'" "(1 + 2)")))
+    (bind ((c1 i64) (p1 str)) (diff-tok-loop tok-xs 0 (strbuf-new 4096))
+      (bind ((c2 i64) (p2 str)) (diff-ddl-loop ddl-xs c1 (strbuf-new 4096))
+        (bind ((c3 i64) (p3 str)) (diff-aff-loop aff-xs c2 (strbuf-new 1024))
+          (bind ((c4 i64) (p4 str)) (diff-num-loop num-xs c3 (strbuf-new 2048))
+            (bind ((c5 i64) (p5 str)) (diff-def-loop def-xs 1 c4 (strbuf-new 4096))
+              (bind ((c6 i64) (p6 str)) (diff-lcg 0 1024 1234567 c5 (strbuf-new 32768))
+                (let* (((sb7 !strbuf) (push-val! (push-int! (strbuf-new 128) "HX" c6)
+                                        (ddl/default-value (list (ddl/make-tok 4 "0xg" 0 3)) 1)))
+                       (p7 (strbuf-to-str (push-val! (push-int! sb7 "HX" (fx+ c6 1))
+                                            (ddl/default-value (list (ddl/make-tok 4 "0x/" 0 3)) 1)))))
+                  (values (fx+ c6 2) (to-hex (sha256 (cat p1 p2 p3 p4 p5 p6 p7)))))))))))))
+
+;; Runs all Wave-8N exhaustive SWAR, carry-trap, edge, O(1)-stack, and SHA-256 parity checks.
+(def main () -> str
+  (bind ((cnt i64) (dig str)) (run-diff-digest)
+    (let ((want "dc5559489c144c252c861a43010b7a040f3423cc5db189f585ae50f307e3f310"))
+      (if (and (test-swar-id-lane 1 0)
+               (test-swar-dig-lane 0 0)
+               (test-swar-hex-lane 0 0)
+               (test-swar-ci-lane 0 0)
+               (test-carry-traps 0 nil)
+               (test-hex-blobs)
+               (test-kw-edges)
+               (test-o1-stack)
+               (fx= cnt 1274)
+               (equal dig want))
+        (cat "ALL_TESTS_PASSED sqlite_ddl_w8n cases=" (str cnt) " sha256=" dig)
+        (cat "FAIL sqlite_ddl_w8n cases=" (str cnt) " sha256=" dig)))))
