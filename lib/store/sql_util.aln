@@ -462,19 +462,19 @@
           (let ((p0 (fxand pk 16777215)))
             (if (and (fx< p0 n) (fx= (byte s p0) 44)) (values (fi-dec2-f64 pk htbl) (fx+ p0 1)) (values 0.0 -1)))))))
 
-  ;; Pure leaf zero-call 0.dd / 0.d + comma scanner (caller guarantees i+7 <= n!); 1-branch fast path for 0.dd, (most common!).
+  ;; Pure leaf zero-call 0.d / 0.dd + comma scanner (caller guarantees i+7 <= n!; 0.d, tested first for 1-load exit).
   (def- fi-dec2-swar ((s str) (i i64) (htbl f64-vec)) -> (values f64 i64)
     (let ((w (bytes-u56-at s i)))
       (cond
-        ((fx= (fxand w 1095216726015) 188978572848)
-         (let ((f1 (fx- (fxand (fxshr w 16) 255) 48)) (f2 (fx- (fxand (fxshr w 24) 255) 48)))
-           (if (fx>= (fxor (fxor f1 (fx- 9 f1)) (fxor f2 (fx- 9 f2))) 0)
-             (values (f64-vec-ref htbl (fx+ (fx* f1 10) f2)) (fx+ i 5))
-             (values 0.0 -1))))
         ((fx= (fxand w 4278255615) 738209328)
          (let ((f1 (fx- (fxand (fxshr w 16) 255) 48)))
            (if (fx>= (fxor f1 (fx- 9 f1)) 0)
              (values (f64-vec-ref htbl (fx* f1 10)) (fx+ i 4))
+             (values 0.0 -1))))
+        ((fx= (fxand w 1095216726015) 188978572848)
+         (let ((f1 (fx- (fxand (fxshr w 16) 255) 48)) (f2 (fx- (fxand (fxshr w 24) 255) 48)))
+           (if (fx>= (fxor (fxor f1 (fx- 9 f1)) (fxor f2 (fx- 9 f2))) 0)
+             (values (f64-vec-ref htbl (fx+ (fx* f1 10) f2)) (fx+ i 5))
              (values 0.0 -1))))
         (t (values 0.0 -1)))))
 
@@ -886,7 +886,7 @@
                                                  ((nc2 !i64-vec) (i64-vec-set c2 boff (fxor (fxand (fxshr (fx* ua 6553601) 16) 65535)
                                                                                         (fxshl (fxand (fxshr (fx* ub 6553601) 16) 65535) 16))))
                                                  ((nc4 !f64-vec) (f64-vec-set c4 boff fv4))
-                                                 ((ncd5 !u8-vec) (u8-vec-set cd5 boff (fxshr hdr 8))))
+                                                 ((ncd5 !u8-vec) (u8-vec-set cd5 boff (fxand (fxshr hdr 8) 255))))
                                             (cond
                                               ((and (fx< (fx+ boff 1) lim1) (fx= (fxand sep 16777215) 2632745))
                                                (cond
@@ -1010,12 +1010,14 @@
                               (if is-real c2i (i64-vec-set c2i boff (fxshr pk2 24))) (if is-real c3i (i64-vec-set c3i boff (fxshr pk3 24)))
                               (if is-real (f64-vec-set c2f boff (fi-dec2-f64 pk2 htbl)) c2f) (if is-real (f64-vec-set c3f boff (fi-dec2-f64 pk3 htbl)) c3f)))))))))))))))
 
-  ;; Cold exit helper for cb-ins-4i-lp (supplies empty f64-vecs so hot loop drops dead c2f/c3f params!).
-  (def- cb-ins-4i-exit ((edge bool) (ctx CbInsCtx) (cw !i64-vec) (s str) (pos i64) (boff i64) (hi i64)
+  ;; Cold exit helper for cb-ins-4i-lp (kind: 0=slow, 1=edge, 2=next-pk; keeps f64-vec-make out of hot loop!).
+  (def- cb-ins-4i-exit ((kind i64) (ctx CbInsCtx) (cw !i64-vec) (s str) (pos i64) (boff i64) (hi i64)
                         (c0 !i64-vec) (cd1 !u8-vec) (c2i !i64-vec) (c3i !i64-vec)) -> (values ColBank i64 i64 (list i64) i64-vec)
     (let ((n (string-length s)))
-      (if edge (cb-ins-4d-edge ctx nil cw s n pos boff hi c0 cd1 c2i c3i (f64-vec-make 0 0.0) (f64-vec-make 0 0.0))
-        (cb-ins-4d-slow ctx nil cw s n pos boff hi c0 cd1 c2i c3i (f64-vec-make 0 0.0) (f64-vec-make 0 0.0)))))
+      (cond
+        ((fx= kind 1) (cb-ins-4d-edge ctx nil cw s n pos boff hi c0 cd1 c2i c3i (f64-vec-make 0 0.0) (f64-vec-make 0 0.0)))
+        ((fx= kind 2) (cb-ins-4d ctx nil cw s n pos (fx+ boff 1) hi c0 cd1 c2i c3i (f64-vec-make 0 0.0) (f64-vec-make 0 0.0)))
+        (t (cb-ins-4d-slow ctx nil cw s n pos boff hi c0 cd1 c2i c3i (f64-vec-make 0 0.0) (f64-vec-make 0 0.0))))))
 
   ;; 11-param 4-vec __pwf + BCE 4-col (ITII) INSERT loop (1-digit cols 2..3 fast path, multi-digit falls back to cb-ins-4d-slow; hl=base<<16|lim1<<6|sh).
   (def- cb-ins-4i-lp ((c0 !i64-vec) (cd1 !u8-vec) (c2i !i64-vec) (c3i !i64-vec) (cw !i64-vec) (ctx CbInsCtx)
@@ -1023,17 +1025,17 @@
     (let* ((sh (fxand hl 63)) (lim1 (fxand (fxshr hl 6) 1023)) (base (fxshr hl 16))
            (sn (fx- (string-length s) 40)) (iv0 (fx+ base boff)) (em (fx- (fxshl 65536 sh) 1)) (elen (fx+ (fxshr sh 3) 2)))
       (if (or (fx>= boff lim1) (fx< i 0) (fx> i sn) (fx< (i64-vec-len cw) 192) (not (fx= (fxand (bytes-u56-at s i) em) ew)))
-        (cb-ins-4i-exit nil ctx cw s i boff (fx- iv0 1) c0 cd1 c2i c3i)
+        (cb-ins-4i-exit 0 ctx cw s i boff (fx- iv0 1) c0 cd1 c2i c3i)
         (let* ((p1 (fx+ i elen)) (u (bytes-u56-at s p1)) (q (fxshr u 8)) (b0 (fxand q 255)))
-          (if (or (not (fx= (fxand u 255) 39)) (fx= b0 39)) (cb-ins-4i-exit nil ctx cw s i boff (fx- iv0 1) c0 cd1 c2i c3i)
+          (if (or (not (fx= (fxand u 255) 39)) (fx= b0 39)) (cb-ins-4i-exit 0 ctx cw s i boff (fx- iv0 1) c0 cd1 c2i c3i)
             (let* ((slot (fxand (fxxor b0 (fxshl (fxand (fxshr q 8) 255) 2)) 63)) (off (fx+ (fxshl slot 1) slot))
                    (hdr (fx+ (i64-vec-ref cw off) 0)) (w (fxand hdr 255)) (p2 (fx+ p1 (fx+ w 2))))
               (if (or (not (cb-cw-hit cw s p1 q off w)) (not (fx= (byte s p2) 44)))
-                (cb-ins-4i-exit nil ctx cw s i boff (fx- iv0 1) c0 cd1 c2i c3i)
+                (cb-ins-4i-exit 0 ctx cw s i boff (fx- iv0 1) c0 cd1 c2i c3i)
                 (let* ((u23 (bytes-u32-at s (fx+ p2 1))) (d2 (fx- (fxand u23 255) 48)) (d3 (fx- (fxand (fxshr u23 16) 255) 48)))
                   (if (not (and (fx= (fxand u23 4278255360) 687877120) (fx>= d2 0) (fx<= d2 9) (fx>= d3 0) (fx<= d3 9)))
-                    (cb-ins-4i-exit nil ctx cw s i boff (fx- iv0 1) c0 cd1 c2i c3i)
-                    (let ((p4 (fx+ p2 4)) ((nc0 !i64-vec) (i64-vec-set c0 boff iv0)) ((ncd1 !u8-vec) (u8-vec-set cd1 boff (fxshr hdr 8)))
+                    (cb-ins-4i-exit 0 ctx cw s i boff (fx- iv0 1) c0 cd1 c2i c3i)
+                    (let ((p4 (fx+ p2 4)) ((nc0 !i64-vec) (i64-vec-set c0 boff iv0)) ((ncd1 !u8-vec) (u8-vec-set cd1 boff (fxand (fxshr hdr 8) 255)))
                           ((nc2i !i64-vec) (i64-vec-set c2i boff d2)) ((nc3i !i64-vec) (i64-vec-set c3i boff d3)))
                       (if (and (fx< (fx+ boff 1) lim1) (fx= (fxand (bytes-u32-at s p4) 16777215) 2632745))
                         (cond
@@ -1041,8 +1043,8 @@
                            (cb-ins-4i-lp nc0 ncd1 nc2i nc3i cw ctx s (fx+ p4 3) (fx+ boff 1) hl (fx+ ew (fxshl 1 sh))))
                           ((and (fx>= sh 8) (not (fx= (fxand (fxshr ew (fx- sh 8)) 255) 57)))
                            (cb-ins-4i-lp nc0 ncd1 nc2i nc3i cw ctx s (fx+ p4 3) (fx+ boff 1) hl (fx+ (fx- ew (fxshl 9 sh)) (fxshl 1 (fx- sh 8)))))
-                          (t (cb-ins-4d ctx nil cw s (string-length s) (fx+ p4 3) (fx+ boff 1) iv0 nc0 ncd1 nc2i nc3i (f64-vec-make 0 0.0) (f64-vec-make 0 0.0))))
-                        (cb-ins-4i-exit t ctx cw s p4 boff iv0 nc0 ncd1 nc2i nc3i))))))))))))
+                          (t (cb-ins-4i-exit 2 ctx cw s (fx+ p4 3) boff iv0 nc0 ncd1 nc2i nc3i)))
+                        (cb-ins-4i-exit 1 ctx cw s p4 boff iv0 nc0 ncd1 nc2i nc3i))))))))))))
 
   ;; Pure-leaf zero-spill, zero-boxing 4-col (ITII / ITRR) INSERT loop (dispatches ITII to 11-param __pwf cb-ins-4i-lp!).
   (def cb-ins-4d ((ctx CbInsCtx) (is-real bool) (cw !i64-vec) (s str) (n i64) (i i64) (boff i64) (hi i64)
@@ -1069,12 +1071,12 @@
                    (cond
                      ((and (fx>= p4 0) (fx< boff 511) (fx<= (fx+ p4 4) n) (fx= (fxand (bytes-u32-at s p4) 16777215) 2632745))
                       (cb-ins-4d ctx t cw s n (fx+ p4 3) (fx+ boff 1) iv0
-                        (i64-vec-set c0 boff iv0) (u8-vec-set cd1 boff (fxshr pk1 24)) c2i c3i
+                        (i64-vec-set c0 boff iv0) (u8-vec-set cd1 boff (fxand (fxshr pk1 24) 255)) c2i c3i
                         (f64-vec-set c2f boff (fi-dec2-f64 pk2 htbl)) (f64-vec-set c3f boff (fi-dec2-f64 pk3 htbl))))
                      ((or (fx< p4 0) (fx>= p4 n) (not (fx= (byte s p4) 41)))
                       (cb-ins-4d-slow ctx t cw s n i boff hi c0 cd1 c2i c3i c2f c3f))
                      (t (cb-ins-4d-edge ctx t cw s n p4 boff iv0
-                          (i64-vec-set c0 boff iv0) (u8-vec-set cd1 boff (fxshr pk1 24)) c2i c3i
+                          (i64-vec-set c0 boff iv0) (u8-vec-set cd1 boff (fxand (fxshr pk1 24) 255)) c2i c3i
                           (f64-vec-set c2f boff (fi-dec2-f64 pk2 htbl)) (f64-vec-set c3f boff (fi-dec2-f64 pk3 htbl)))))))))))))
 
   ;; Copies typed column slices for col-flatten-cb (4x-unrolled PWF/BCE for i64/f64, u8-vec-copy for shared-dict dcols).
