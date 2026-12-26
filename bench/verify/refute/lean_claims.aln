@@ -1,0 +1,476 @@
+;;; bench/verify/refute/lean_claims.aln -- Checked counterexamples for the source faults of run-mutants.aln.
+;;; That a proof stops working under a fault shows only that the proof depends on the code. Here the kernel proves that
+;;; the committed statement is false for the faulty code, for one concrete input. This also rules out the committed
+;;; proof under the fault. On clean code every run checks that proof: its text may switch nothing off, the kernel checks
+;;; each of its declarations again, and Lean reports the axioms of every public theorem.
+;;;
+;;; The statement comes from Lean, not from a copy of its text. The committed proof file is compiled against the faulty
+;;; extraction with `debug.proofAsSorry`, which skips the proofs of theorems and nothing else, and ends with one
+;;; definition `type_of% @theorem` per claim. Nothing in that module comes from the tables. RefuteKit.lean.in evaluates
+;;; a claim in a module of its own. lean_replay.aln then checks that module again in a clean process: its declarations
+;;; in the kernel, the exact claim, and the axioms, which also shows that no skipped proof was used. Before that, the
+;;; text of a table is checked against a list of allowed words.
+;;; Data: claims.sexp beside each mutants.sexp, with the row format of checked_refute.aln.
+
+(module refute.lean_claims
+  (import devtools.mod_path :as mp)
+  (import lean_replay :as lr)
+  (import lean_text :as lt)
+  (import result)
+  (import sh :as sh)
+  (import str :as s)
+  (import verify_mutants :as vm)
+  (import verify_mutants_guard :as guard)
+  (export Claims make-Claims Claims-terms parse-claims claim-errors count-error public-theorems text-error
+          with-claim without-claim refuted? refused? run-claims)
+
+  ;; keep: lemmas that definitions or statements need. helpers: Lean declarations that terms use. unreached: public
+  ;; theorems that no source fault can refute, each with a reason. bounds: theorems that say how much fuel is enough,
+  ;; each with a reason. Only running out of fuel can contradict one. terms: fault id -> term that contradicts claim `h`.
+  (struct Claims (keep (list str)) (helpers str) (unreached (map str str)) (bounds (map str str)) (terms (map str str)))
+  (type Job (tuple str (list (? str)) (? (list (pair str (? str)))) (? str) i64))
+  (type JobResult (tuple str i64 str str i64))
+
+  ;; ---- Data ----------------------------------------------------------------------------------------------------
+
+  (def- strings? ((xs any)) -> bool (or (null xs) (and (pairp xs) (stringp (car xs)) (strings? (cdr xs)))))
+  (def- strings ((xs any)) -> (list str) (if (pairp xs) (cons (str (car xs)) (strings (cdr xs))) nil))
+  ;; Pairs of non-empty strings as a map; a repeated key or another shape gives nil.
+  (def- pairs ((xs any) (acc (map str str))) -> (? (map str str))
+    (cond ((null xs) acc)
+          ((and (pairp xs) (strings? (car xs)) (fx= (len (strings (car xs))) 2))
+           (let ((k (car (strings (car xs)))) (v (cadr (strings (car xs)))))
+             (if (or (equal k "") (equal v "") (has acc k)) nil (pairs (cdr xs) (put acc k v)))))
+          (t nil)))
+
+  ;; Read the fields of `(claims ...)` in any order; each may occur once.
+  (def- fields ((xs any) (c Claims) (seen (list str))) -> (? Claims)
+    (cond
+      ((null xs) (if (member "cases" seen) c nil))
+      ((not (and (pairp xs) (pairp (car xs)) (symbolp (car (car xs))))) nil)
+      (t (let* ((k (str (car (car xs)))) (v (cdr (car xs))) (ps (if (strings? v) nil (pairs v (make-map))))
+                (next (cond
+                        ((member k seen) nil)
+                        ((and (equal k "keep") (strings? v))
+                         (make-Claims (strings v) (Claims-helpers c) (Claims-unreached c) (Claims-bounds c) (Claims-terms c)))
+                        ((and (equal k "helpers") (strings? v) (fx= (len (strings v)) 1))
+                         (make-Claims (Claims-keep c) (car (strings v)) (Claims-unreached c) (Claims-bounds c) (Claims-terms c)))
+                        ((and (equal k "unreached") ps)
+                         (make-Claims (Claims-keep c) (Claims-helpers c) ps (Claims-bounds c) (Claims-terms c)))
+                        ((and (equal k "fuel-bounds") ps)
+                         (make-Claims (Claims-keep c) (Claims-helpers c) (Claims-unreached c) ps (Claims-terms c)))
+                        ((and (equal k "cases") ps) (make-Claims (Claims-keep c) (Claims-helpers c) (Claims-unreached c)
+                                                      (Claims-bounds c) ps))
+                        (t nil))))
+           (if (null next) nil (fields (cdr xs) next (cons k seen)))))))
+
+  ;; Parse a claims file, or nil.
+  (def parse-claims ((text str)) -> (? Claims)
+    (let ((r (try-parse-lisp text)))
+      (if (not (eq (at r 0) 'ok)) nil
+        (let ((forms (at r 1)))
+          (if (and (pairp forms) (null (cdr forms)) (pairp (car forms)) (eq (car (car forms)) 'claims))
+            (fields (cdr (car forms)) (make-Claims nil "" (make-map) (make-map) (make-map)) nil) nil)))))
+
+  ;; Theorems that the given faults target.
+  (def- targets ((ms (list vm/MutantSpec)) (terms (map str str)) (acc (map str bool))) -> (map str bool)
+    (cond ((null ms) acc)
+          ((has terms (vm/MutantSpec-id (car ms)))
+           (targets (cdr ms) terms (put acc (vm/MutantSpec-target-thm (car ms)) t)))
+          (t (targets (cdr ms) terms acc))))
+  (def- ids ((ms (list vm/MutantSpec)) (acc (map str bool))) -> (map str bool)
+    (if (null ms) acc (ids (cdr ms) (put acc (vm/MutantSpec-id (car ms)) t))))
+  (def- absent ((xs (list str)) (known (map str bool)) (acc (list str))) -> (list str)
+    (cond ((null xs) (reverse acc)) ((has known (car xs)) (absent (cdr xs) known acc))
+          (t (absent (cdr xs) known (cons (car xs) acc)))))
+  (def- both ((xs (list str)) (ys (map str str))) -> (list str)
+    (cond ((null xs) nil) ((has ys (car xs)) (cons (car xs) (both (cdr xs) ys))) (t (both (cdr xs) ys))))
+  (def- union ((xs (list str)) (acc (map str bool))) -> (map str bool)
+    (if (null xs) acc (union (cdr xs) (put acc (car xs) t))))
+
+  ;; Why the public theorems of a proof file cannot be read, or "", and their names. The scan is the one of the suites
+  ;; that need a fault for every theorem. It refuses what Lean could read another way, and a name that occurs twice, as
+  ;; in a nested namespace. A literal becomes a number first, which is no word and ends the reach of `private`, and the
+  ;; token `]'` of `a[i]'h` a bracket.
+  (def public-theorems ((proof str)) -> (pair str (map str bool))
+    (match (lt/strip-code proof)
+      ((Err why) (cons why (make-map)))
+      ((Ok code)
+       (bind ((ok bool) (names (map str bool)) (_n i64) (why str))
+           (guard/collect-public-thms (s/replace-all (s/replace-all code "\"\"" " 0 ") "]'" "] "))
+         (if ok (cons "" names) (cons why (make-map)))))))
+
+  ;; Faults that have a counterexample, and the others.
+  (def with-claim ((c Claims) (ms (list vm/MutantSpec))) -> (list vm/MutantSpec)
+    (cond ((null ms) nil) ((has (Claims-terms c) (vm/MutantSpec-id (car ms))) (cons (car ms) (with-claim c (cdr ms))))
+      (t (with-claim c (cdr ms)))))
+  (def without-claim ((c Claims) (ms (list vm/MutantSpec))) -> (list vm/MutantSpec)
+    (cond ((null ms) nil) ((has (Claims-terms c) (vm/MutantSpec-id (car ms))) (without-claim c (cdr ms)))
+      (t (cons (car ms) (without-claim c (cdr ms))))))
+
+  ;; ---- Lean texts ----------------------------------------------------------------------------------------------
+
+  ;; Name of the theorem that a line declares, or "".
+  (def- declared ((ln str)) -> str
+    (let ((ws (s/split-ws ln)))
+      (cond ((s/starts-with ln "theorem ") (nth 1 ws)) ((s/starts-with ln "private theorem ") (nth 2 ws)) (t ""))))
+
+  ;; The committed proof file with switches around the lemmas to keep. A documentation comment stays with its theorem.
+  (def- switched ((lines (list str)) (keep (list str)) (doc (list str)) (on bool) (acc (list str))) -> str
+    (if (null lines) (string-join (reverse (append doc acc)) "\n")
+      (let* ((ln (car lines)) (top (and (fx> (len ln) 0) (not (fx= (byte ln 0) 32))))
+             (in-doc (and (pairp doc) (not (s/contains (car doc) "-/"))))
+             (acc1 (if (and on top) (cons "set_option debug.proofAsSorry true" acc) acc))
+             (off (cons "set_option debug.proofAsSorry false" acc1)))
+        (cond (in-doc (switched (cdr lines) keep (cons ln doc) on acc))
+              ((s/starts-with ln "/--") (switched (cdr lines) keep (list ln) nil (append doc acc1)))
+              ((and top (member (declared ln) keep)) (switched (cdr lines) keep nil t (cons ln (append doc off))))
+              (t (switched (cdr lines) keep nil (and on (not top)) (cons ln (append doc acc1))))))))
+
+  ;; Module name of a proof file, which is also its namespace.
+  (def- stem ((path str)) -> str (let ((b (sh/basename path))) (sub b 0 (fx- (len b) 5))))
+
+  ;; Name of the claim of a theorem, and the definitions of the claims for the end of the proof file's module.
+  (def- claim-name ((thm str)) -> str (cat "RefutedClaim." thm))
+  (def- claim-defs ((p str) (thms (list str))) -> str
+    (if (null thms) ""
+      (cat "def " (claim-name (car thms)) " : Prop := type_of% @" p "." (car thms) "\n" (claim-defs p (cdr thms)))))
+  (def- claims-module ((suite vm/MutantSuite) (proof str) (c Claims) (ms (list vm/MutantSpec)) (keep (list str))) -> str
+    (cat (switched (s/split-lines proof) keep nil nil nil) "\nset_option debug.proofAsSorry false\n"
+         (claim-defs (stem (vm/MutantSuite-proof-file suite)) (map-keys (targets ms (Claims-terms c) (make-map))))))
+
+  ;; `!` is a premise that the kernel evaluates.
+  (def- spelled ((term str)) -> str (s/replace-all term "!" " kernel_ok"))
+  ;; Module that proves the negation of a claim.
+  (def- refutation ((suite vm/MutantSuite) (proof str) (c Claims) (thm str) (term str)) -> str
+    (let ((p (stem (vm/MutantSuite-proof-file suite))) (name (claim-name thm))
+          (typed (if (s/contains proof "\nimport AlienTypedPrelude") "AlienTypedPrelude " "")))
+      (cat "import RefuteKit\nimport " p "\nopen AlienPrelude " typed (vm/MutantSuite-extracted-mod suite) " " p "\n"
+           "set_option maxRecDepth 100000\nset_option maxHeartbeats 0\nexpose " p "\n" (Claims-helpers c)
+           "theorem claim_refuted : Not " name " := by\n  intro h\n  delta " name " at h\n  refute_by "
+           (spelled term) "\n")))
+
+  ;; ---- Text of the tables --------------------------------------------------------------------------------------
+
+  ;; A term applies the claim to an input and picks a conjunct. These are its words. The names that the proof file
+  ;; defines, such as example inputs, and those of the helpers may occur too.
+  (def- term-words () -> (list str)
+    (s/split-ws (cat "h kernel_ok fun _ i j aU8VecLenTyped List set replicate range map flatten true false And Or Int"
+                     " intro inl inr rfl absurd id by omega int nil u8vec i64vec cons root slen chunk rest")))
+  (def- defined-names ((lines (list str)) (acc (map str bool))) -> (map str bool)
+    (if (null lines) acc
+      (let* ((all (s/split-ws (car lines))) (ws (if (and (pairp all) (equal (car all) "private")) (cdr all) all))
+             (def? (and (pairp ws) (pairp (cdr ws)) (member (car ws) (list "def" "abbrev" "inductive")))))
+        (defined-names (cdr lines) (if def? (put acc (cadr ws) t) acc)))))
+  (def- theorem-names ((lines (list str))) -> (list str)
+    (cond ((null lines) nil) ((equal (declared (car lines)) "") (theorem-names (cdr lines)))
+          (t (cons (declared (car lines)) (theorem-names (cdr lines))))))
+  ;; First word of `txt` that is neither listed nor a number, first byte that is not in `symbols`, or first line after a
+  ;; newline that is not indented. "" when the text is plain. This is stricter than `tactics-error` of lean_replay.aln:
+  ;; a term needs no other names.
+  (def- allow-from ((txt str) (words (map str bool)) (symbols str) (i i64) (start i64)) -> str
+    (if (and (fx< i (len txt)) (lr/word-byte? (byte txt i))) (allow-from txt words symbols (fx+ i 1) start)
+      (let ((w (sub txt start i)))
+        (cond ((not (or (equal w "") (lr/digits? w 0) (get-or words w nil))) w)
+              ((fx>= i (len txt)) "")
+              ((and (fx= (byte txt i) 10) (member (lr/byte-or txt (fx+ i 1)) (list 0 10 32)))
+               (allow-from txt words symbols (fx+ i 1) (fx+ i 1)))
+              ((and (fx= (byte txt i) 45) (member (lr/byte-or txt (fx+ i 1)) (list 45 47))) "a comment")
+              ((fx< (string-find symbols (sub txt i (fx+ i 1)) 0) 0) (cat "symbol " (sub txt i (fx+ i 1))))
+              (t (allow-from txt words symbols (fx+ i 1) (fx+ i 1)))))))
+  (def- term-errors ((xs (list str)) (terms (map str str)) (words (map str bool))) -> str
+    (if (null xs) ""
+      (let ((bad (allow-from (spelled (get-or terms (car xs) "")) words "()[],.:=>+*- " 0 0)))
+        (if (equal bad "") (term-errors (cdr xs) terms words)
+          (cat "the term of " (car xs) " may not contain: " bad)))))
+
+  ;; First word of `txt` from i that starts a declaration, or "". Lean also accepts one inside a line or indented.
+  (def- command-word ((txt str) (i i64) (start i64)) -> str
+    (if (and (fx< i (len txt)) (lr/word-byte? (byte txt i))) (command-word txt (fx+ i 1) start)
+      (let ((w (sub txt start i)))
+        (cond ((member w (list "def" "theorem" "abbrev" "instance" "example" "structure" "class" "inductive" "lemma"
+                               "deriving" "where")) w)
+              ((fx>= i (len txt)) "")
+              (t (command-word txt (fx+ i 1) (fx+ i 1)))))))
+  ;; First line of the helpers that is not plain: only `def ` and `theorem ` at the start of a line may declare.
+  ;; An instance, for example, could change what `<=` means in the text after it.
+  (def- odd-helper ((lines (list str))) -> str
+    (if (null lines) ""
+      (let* ((ln (car lines)) (n (cond ((s/starts-with ln "def ") 4) ((s/starts-with ln "theorem ") 8) (t 0))))
+        (if (equal (command-word ln n n) "") (odd-helper (cdr lines)) ln))))
+
+  ;; First thing that the tables of a suite may not contain, or "".
+  (def text-error ((c Claims) (proof str)) -> str
+    (let* ((helpers (s/split-lines (Claims-helpers c))) (own (lr/banned-text (Claims-helpers c) 0 0))
+           (plain (union (append (term-words) (theorem-names helpers)) (make-map)))
+           (words (defined-names helpers (defined-names (s/split-lines proof) plain))))
+      (cond ((not (equal own "")) (cat "helpers may not contain: " own))
+            ((not (and (equal (lr/stray-line helpers (list "def " "theorem ")) "") (equal (odd-helper helpers) "")))
+             "helpers may hold definitions and theorems only")
+            (t (term-errors (map-keys (Claims-terms c)) (Claims-terms c) words)))))
+
+  ;; "" when the text of the tables is plain, every public theorem of the proof file is refuted by some fault or listed
+  ;; as unreached with a reason, and nothing is left over.
+  (def claim-errors ((c Claims) (ms (list vm/MutantSpec)) (proof str)) -> str
+    (let* ((read (public-theorems proof)) (public (cdr read)) (text (text-error c proof))
+           (hit (targets ms (Claims-terms c) (make-map))) (un (map-keys (Claims-unreached c)))
+           (gap (absent (map-keys public) (union un hit) nil)) (odd (absent un public nil))
+           (stray (absent (map-keys hit) public nil))
+           (unknown (absent (map-keys (Claims-terms c)) (ids ms (make-map)) nil))
+           (twice (both (map-keys hit) (Claims-unreached c))) (idle (absent (map-keys (Claims-bounds c)) hit nil)))
+      (cond ((not (equal text "")) text)
+            ((not (equal (car read) "")) (cat "the theorems of the proof file cannot be read: " (car read)))
+            ((pairp unknown) (cat "claims for unknown faults: " (string-join unknown ", ")))
+            ((pairp stray) (cat "counterexamples for what is not a public theorem: " (string-join stray ", ")))
+            ((pairp gap) (cat "public theorems without a counterexample: " (string-join gap ", ")))
+            ((pairp odd) (cat "listed as unreached, but not a public theorem: " (string-join odd ", ")))
+            ((pairp idle) (cat "listed as fuel bounds, but not refuted: " (string-join idle ", ")))
+            ((pairp twice) (cat "refuted, but listed as unreached: " (string-join twice ", ")))
+            (t ""))))
+
+  ;; "" when the tables hold `n` counterexamples, excuse `u` theorems and list `b` fuel bounds. A lost row would otherwise
+  ;; go unnoticed as long as another one refutes its theorem.
+  (def count-error ((c Claims) (n i64) (u i64) (b i64)) -> str
+    (let ((n1 (len (map-keys (Claims-terms c)))) (u1 (len (map-keys (Claims-unreached c))))
+          (b1 (len (map-keys (Claims-bounds c)))))
+      (cond ((not (and (fx= n n1) (fx= u u1)))
+             (cat "expected " (str n) " counterexamples and " (str u) " theorems without one, found " (str n1) " and "
+                  (str u1)))
+            ((not (fx= b b1)) (cat "expected " (str b) " fuel bounds, found " (str b1)))
+            (t ""))))
+
+  ;; ---- Execution -----------------------------------------------------------------------------------------------
+
+  (struct Ctx (suite vm/MutantSuite) (lean str) (dir str) (jobs i64) (roots str))
+  (def- under ((c Ctx) (rel str)) -> str (cat (Ctx-dir c) "/" rel))
+  (def- extracted ((c Ctx)) -> str (vm/MutantSuite-extracted-mod (Ctx-suite c)))
+  (def- with-jobs ((c Ctx) (n i64)) -> Ctx (make-Ctx (Ctx-suite c) (Ctx-lean c) (Ctx-dir c) n (Ctx-roots c)))
+  ;; Megabytes for one Lean process, so that all jobs together stay below 12 GB. A CI machine has 16.
+  (def- share ((c Ctx)) -> i64 (if (fx<= (Ctx-jobs c) 1) 12000 (fx/ 10800 (Ctx-jobs c))))
+  (def- lean-job ((c Ctx) (id str) (path str) (args (list str))) -> Job
+    (vec id (cons (Ctx-lean c) (append (list "--threads=1" "-M" (str (share c))) args))
+      (list (cons "LEAN_PATH" path)) nil 300))
+
+  ;; Compile a support module into the base directory. The prelude files are committed; the kit was copied there.
+  (def- support ((c Ctx) (mod str)) -> Job
+    (let ((from (if (equal mod "RefuteKit") (under c "base") "bench/verify"))
+          (out (under c (cat "base/" mod ".olean"))))
+      (lean-job c mod (under c "base") (list "-DwarningAsError=true" "-R" from "-o" out (cat from "/" mod ".lean")))))
+
+  ;; Job of one fault in one stage: expand, extract, compile, state the claims, refute one. The id "clean" stands for
+  ;; the committed extraction.
+  (def- job ((c Ctx) (stage i64) (id str)) -> Job !fs-ro
+    (let* ((d (under c id)) (su (Ctx-suite c)) (mod (extracted c)) (p (stem (vm/MutantSuite-proof-file su)))
+           (src (vm/MutantSuite-source su)) (own (cat d "/lib/" (sh/basename src)))
+           (entry (if (sh/file-p own) own (mp/locate "." src))) (path (cat d ":" (under c "base")))
+           (flags (vm/extract-cli-args (vm/MutantSuite-extract-args su)))
+           (root (if (sh/file-p (cat d "/claims/" p ".lean")) (cat d "/claims") (under c "claims"))))
+      (case stage
+        (0 (vec id (append (list "build/alien" "--expand-macros" "--file" entry "--lib-dir" (cat d "/lib")
+                                 "--lib-dir" "lib" "--out" (cat d "/expanded.aln"))
+                           (vm/MutantSuite-expand-args su)) nil nil 120))
+        (1 (vec id (append (list "build/alien-lean" "--file" (cat d "/expanded.aln") "--roots" (Ctx-roots c)
+                                 "--module" mod "--out" (cat d "/" mod ".lean")) flags) nil nil 120))
+        (2 (lean-job c id path (list "-DwarningAsError=true" "-R" d "-o" (cat d "/" mod ".olean")
+                                (cat d "/" mod ".lean"))))
+        (3 (lean-job c id path (list "-Ddebug.proofAsSorry=true" "-R" root "-o" (cat d "/" p ".olean")
+                                     (cat root "/" p ".lean"))))
+        (else (vec id (lr/replay-within (Ctx-lean c) (list "--threads=1") (cat d "/Refute.lean") (share c))
+                   (list (cons "LEAN_PATH" path)) nil 300)))))
+  (def- jobs ((c Ctx) (stage i64) (xs (list str)) (acc (list Job))) -> (list Job) !fs-ro
+    (if (null xs) (reverse acc) (jobs c stage (cdr xs) (cons (job c stage (car xs)) acc))))
+
+  ;; Faults that are still open, last first, the reasons of those that failed, and the time spent on each.
+  (struct State (open (list str)) (failed (map str str)) (ms (map str i64)))
+  (def- start () -> State (make-State nil (make-map) (make-map)))
+  (def- opened ((st State)) -> (list str) (reverse (State-open st)))
+  (def- passing ((st State) (id str)) -> State (make-State (cons id (State-open st)) (State-failed st) (State-ms st)))
+  (def- failing ((st State) (id str) (why str)) -> State
+    (make-State (State-open st) (put (State-failed st) id why) (State-ms st)))
+  (def- timed ((st State) (id str) (ms i64)) -> State
+    (make-State (State-open st) (State-failed st) (put (State-ms st) id (fx+ (get-or (State-ms st) id 0) ms))))
+  ;; The same state before any fault has passed the next stage.
+  (def- next ((st State)) -> State (make-State nil (State-failed st) (State-ms st)))
+  ;; Whether a finished refutation counts: exit status 0, within the limit, on the standard axioms alone.
+  (def refuted? ((rc i64) (out str)) -> bool
+    (and (fx= rc 0) (not (lr/over-memory? out)) (vm/check-refute-axioms-ok? out (list "claim_refuted"))))
+  ;; Whether a counterexample failed on clean code for its own reasons: Lean rejects the theorem of `file`, whose text is
+  ;; `text`. A timeout, a limit, a parse error, or an error in the claims or the audit says nothing about it.
+  (def refused? ((rc i64) (out str) (file str) (text str)) -> bool
+    (let* ((p (string-find text "\ntheorem claim_refuted " 0)) (lines (lambda ((s str)) -> i64 (length (s/split-lines s)))))
+      (and (fx= rc 1) (fx>= p 0) (not (lr/over-memory? out))
+           (vm/diag-hits-target-error? out file (funcall lines (sub text 0 (fx+ p 2))) (funcall lines text)))))
+  ;; Full names of the public theorems of the proof file.
+  (def- full-names ((p str) (names (list str))) -> (list str)
+    (if (null names) nil (cons (cat p "." (car names)) (full-names p (cdr names)))))
+  ;; The committed proof file on clean code, or why it may not count. Whether some fault has a counterexample or only
+  ;; breaks a proof makes no difference: every public theorem must rest on the standard axioms alone.
+  (def- proof-problem ((c Ctx) (proof str)) -> (? str) (!io !fs !fs-ro !exec !actors !try)
+    (let* ((p (stem (vm/MutantSuite-proof-file (Ctx-suite c)))) (read (public-theorems proof)) (file (under c "clean/proof/Proof.lean"))
+           (names (full-names p (map-keys (cdr read))))
+           (why (cond ((not (equal (car read) "")) (car read)) ((sh/mkdir-p (under c "clean/proof")) (lr/write-proof file proof names))
+                      (t "no folder for the proof file"))))
+      (if (not (equal why "")) (cat "committed proof: " why)
+        (let* ((r (car (sh/run-parallel 1 (list (vec "proof" (lr/replay-within (Ctx-lean c) (list "--threads=1") file (share c))
+                                                    (list (cons "LEAN_PATH" (cat (under c "clean") ":" (under c "base")))) nil 900)))))
+               (out (cat (at r 2) "\n" (at r 3))))
+          (cond ((not (fx= (at r 1) 0)) (cat "committed proof" (log-of r 900)))
+                ((vm/check-refute-axioms-ok? out names) nil)
+                (t (cat "committed proof: a public theorem has no clean axiom report" (log-of r 900))))))))
+  (def- log-of ((r JobResult) (n i64)) -> str
+    (let ((out (cat (at r 2) (at r 3))))
+      (cat (if (lr/over-memory? out) ", too large, needs more than 12 GB" "") ", exit " (str (at r 1)) ": "
+           (s/trunc (s/trim out) n "..."))))
+
+  (def- absorb ((what str) (rs (list JobResult)) (st State)) -> State
+    (if (null rs) st
+      (let* ((r (car rs)) (id (at r 0)) (s1 (timed st id (at r 4))))
+        (absorb what (cdr rs) (if (fx= (at r 1) 0) (passing s1 id) (failing s1 id (cat what (log-of r 900))))))))
+  ;; Split results into those that passed and the names of the others.
+  (def- by-exit ((rs (list JobResult)) (good (list JobResult)) (bad (list str))) -> (pair (list JobResult) (list str))
+    (cond ((null rs) (cons good bad))
+          ((fx= (at (car rs) 1) 0) (by-exit (cdr rs) (cons (car rs) good) bad))
+          (t (by-exit (cdr rs) good (cons (at (car rs) 0) bad)))))
+  ;; Run a stage for some faults. A case that fails within its share of the memory runs again beside half as many
+  ;; others, at last alone with 12 GB, because a tactic can report the limit as an error of its own. What fails then has
+  ;; failed.
+  (def- run-stage ((c Ctx) (stage i64) (ids (list str))) -> (list JobResult) (!io !fs-ro !exec !actors !try)
+    (let* ((rs (sh/run-parallel (Ctx-jobs c) (jobs c stage ids nil))) (parts (by-exit rs nil nil)))
+      (if (or (fx<= (Ctx-jobs c) 1) (null (cdr parts))) rs
+        (append (car parts) (run-stage (with-jobs c (fx/ (Ctx-jobs c) 2)) stage (cdr parts))))))
+  ;; Run a stage for the faults that are still open.
+  (def- advance ((c Ctx) (stage i64) (what str) (st State)) -> State (!io !fs-ro !exec !actors !try)
+    (absorb what (run-stage c stage (opened st)) (next st)))
+
+  ;; Apply the edits of a fault to private copies of the sources they name.
+  (def- edit-sources ((es (list vm/MutantEdit)) (src str) (lib str)) -> bool (!fs !try)
+    (if (null es) t
+      (let* ((e (car es)) (f (vm/MutantEdit-file e)) (rel (if (equal f "") src (cat "lib/" f)))
+             (copy (cat lib "/" (sh/basename rel)))
+             (old (sh/read-file-or (if (sh/file-p copy) copy (mp/locate "." rel)) "")))
+        (bind ((ok bool) (new str)) (vm/replace-unique old (vm/MutantEdit-needle e) (vm/MutantEdit-repl e))
+          (and ok (sh/write-atomic copy new 420) (edit-sources (cdr es) src lib))))))
+
+  ;; Write a refutation and the audit of its compiled module.
+  (def- write-refutation ((c Ctx) (cl Claims) (proof str) (d str) (m vm/MutantSpec)) -> bool (!fs !try)
+    (let ((thm (vm/MutantSpec-target-thm m)) (term (get-or (Claims-terms cl) (vm/MutantSpec-id m) "")))
+      (lr/write-checked (cat d "/Refute.lean") (refutation (Ctx-suite c) proof cl thm term)
+                        (list (lr/make-Goal "claim_refuted" (claim-name thm) "refutes")) nil)))
+  ;; A fault that refutes a lemma to keep also breaks its proof, and those of its neighbours. It gets a module of its
+  ;; own that skips every proof.
+  (def- own-claims ((c Ctx) (cl Claims) (proof str) (d str) (m vm/MutantSpec)) -> bool (!fs !try)
+    (let ((thm (vm/MutantSpec-target-thm m)) (file (sh/basename (vm/MutantSuite-proof-file (Ctx-suite c)))))
+      (or (not (member thm (Claims-keep cl)))
+          (and (sh/mkdir-p (cat d "/claims"))
+               (sh/write-atomic (cat d "/claims/" file)
+                 (claims-module (Ctx-suite c) proof cl (list m) nil) 420)))))
+  (def- prepare ((c Ctx) (cl Claims) (proof str) (ms (list vm/MutantSpec)) (st State)) -> State (!fs !try)
+    (if (null ms) st
+      (let* ((m (car ms)) (id (vm/MutantSpec-id m)) (d (under c id)) (lib (cat d "/lib"))
+             (ok (and (sh/mkdir-p lib) (write-refutation c cl proof d m) (own-claims c cl proof d m)
+                      (edit-sources (vm/MutantSpec-edits m) (vm/MutantSuite-source (Ctx-suite c)) lib))))
+        (prepare c cl proof (cdr ms)
+          (if ok (passing st id)
+            (failing st id "the edit does not match exactly once, or a file cannot be written"))))))
+
+  ;; An edit must keep the header of every definition that the proof file uses, or the claim could change its meaning.
+  (def- same-headers ((c Ctx) (clean (map str str)) (proof str) (xs (list str)) (st State)) -> State (!fs-ro !try)
+    (if (null xs) st
+      (let* ((new (vm/extract-lean-def-sigs (sh/read-file-or (under c (cat (car xs) "/" (extracted c) ".lean")) "")))
+             (bad (vm/diff-extracted-sigs-for-proof clean new (list proof))))
+        (same-headers c clean proof (cdr xs)
+          (if (null bad) (passing st (car xs))
+            (failing st (car xs) (cat "the edit changes generated headers: " (string-join bad ", "))))))))
+
+  ;; Make the answers of exhausted recursion unknown in the faulty extractions. A claim that is false only because the
+  ;; fault runs out of fuel does not reduce then, so it is not refuted. A claim about the fuel itself keeps the text as
+  ;; it is: `open` holds the faults of those.
+  (def- seal-fuel ((c Ctx) (open (map str bool)) (xs (list str)) (st State)) -> State (!fs !fs-ro !try)
+    (if (or (null xs) (has open (car xs))) (if (null xs) st (seal-fuel c open (cdr xs) (passing st (car xs))))
+      (let* ((file (under c (cat (car xs) "/" (extracted c) ".lean"))) (new (vm/seal-lean-fuel (sh/read-file-or file ""))))
+        (seal-fuel c open (cdr xs)
+          (if (and (not (equal new "")) (sh/write-atomic file new 420)) (passing st (car xs))
+            (failing st (car xs) "cannot seal the fuel of the faulty extraction"))))))
+
+  ;; Faults of the theorems that say how much fuel is enough.
+  (def- bound-faults ((cl Claims) (ms (list vm/MutantSpec)) (acc (map str bool))) -> (map str bool)
+    (cond ((null ms) acc)
+          ((has (Claims-bounds cl) (vm/MutantSpec-target-thm (car ms)))
+           (bound-faults cl (cdr ms) (put acc (vm/MutantSpec-id (car ms)) t)))
+          (t (bound-faults cl (cdr ms) acc))))
+
+  ;; First failed job, or nil.
+  (def- failure ((rs (list JobResult))) -> (? str)
+    (cond ((null rs) nil) ((fx= (at (car rs) 1) 0) (failure (cdr rs)))
+          (t (cat (at (car rs) 0) (log-of (car rs) 900)))))
+  (def- all-pass ((c Ctx) (js (list Job))) -> (? str) (!io !fs-ro !exec !actors !try)
+    (failure (sh/run-parallel (Ctx-jobs c) js)))
+
+  ;; Clean code: the unchanged source, extracted now, gives the committed extraction. That compiles with the proof file,
+  ;; every committed proof is checked, and counterexample `m` does not refute it. Without the fresh extraction a claim
+  ;; could be false before any fault. Returns a problem or nil.
+  (def- clean-control ((c Ctx) (cl Claims) (proof str) (m vm/MutantSpec) (ms (list vm/MutantSpec)))
+      -> (? str)
+      (!io !fs !fs-ro !exec !actors !try)
+    (let* ((su (Ctx-suite c)) (mod (extracted c)) (file (vm/MutantSuite-proof-file su))
+           (simp (s/contains proof "\nimport AlienSimp")) (args (vm/MutantSuite-extract-args su))
+           (typed (or simp (s/contains proof "\nimport AlienTypedPrelude") (pairp (member "--typed" args))))
+           (kit (sh/read-file-or "bench/verify/refute/RefuteKit.lean.in" ""))
+           (ext (sh/read-file-or (cat (sh/dirname file) "/" mod ".lean") "")))
+      (or (if (and (sh/mkdir-p (under c "base")) (sh/mkdir-p (under c "clean/lib")) (sh/mkdir-p (under c "claims"))
+                   (sh/write-atomic (under c "base/RefuteKit.lean") kit 420)
+                   (sh/write-atomic (under c (cat "claims/" (sh/basename file)))
+                     (claims-module su proof cl (cons m ms) (Claims-keep cl)) 420)
+                   (write-refutation c cl proof (under c "clean") m)) nil "cannot prepare the workspace")
+          (all-pass c (list (job c 0 "clean")))
+          (all-pass c (list (job c 1 "clean")))
+          (if (and (not (equal ext "")) (equal ext (sh/read-file-or (under c (cat "clean/" mod ".lean")) ""))) nil
+            (cat "the source no longer gives the committed " mod ".lean, so its proofs say nothing about this source"))
+          (all-pass c (list (support c "AlienPrelude")))
+          (all-pass c (cons (support c "RefuteKit") (if typed (list (support c "AlienTypedPrelude")) nil)))
+          (if simp (all-pass c (list (support c "AlienSimp"))) nil)
+          (all-pass c (list (job c 2 "clean")))
+          (proof-problem c proof)
+          (all-pass c (list (job c 3 "clean")))
+          (let ((r (car (sh/run-parallel 1 (list (job c 4 "clean"))))))
+            (if (refused? (at r 1) (cat (at r 2) (at r 3)) (under c "clean/Refute.lean")
+                  (sh/read-file-or (under c "clean/Refute.lean") "")) nil
+              (cat "the counterexample of " (vm/MutantSpec-id m) " must fail on clean code" (log-of r 900)))))))
+
+  ;; Judge the last stage. Only a kernel proof of the negation counts that rests on the standard axioms alone.
+  (def- judge ((rs (list JobResult)) (st State)) -> State
+    (if (null rs) st
+      (let* ((r (car rs)) (id (at r 0)) (s1 (timed st id (at r 4))) (out (cat (at r 2) "\n" (at r 3)))
+             (ok (refuted? (at r 1) out)))
+        (judge (cdr rs) (if ok (passing s1 id) (failing s1 id (cat "not refuted" (log-of r 1200))))))))
+
+  (def- outcomes ((ms (list vm/MutantSpec)) (st State) (acc (list vm/MutantOutcome))) -> (list vm/MutantOutcome)
+    (if (null ms) (reverse acc)
+      (let* ((id (vm/MutantSpec-id (car ms))) (thm (vm/MutantSpec-target-thm (car ms)))
+             (ms1 (get-or (State-ms st) id 0)) (bad (get-or (State-failed st) id "no result"))
+             (ok (member id (State-open st))))
+        (outcomes (cdr ms) st
+          (cons (vm/make-MutantOutcome id thm (if ok "killed" "infra_error") ms1
+                  (if ok (cat "the kernel refutes " thm) bad)) acc)))))
+
+  ;; Check the committed proofs and refute the statements of the given faults. Returns an error of the clean control, or
+  ;; "", and one outcome per fault.
+  (def run-claims ((suite vm/MutantSuite) (cl Claims) (ms (list vm/MutantSpec)) (lean str) (n i64))
+      -> (pair str (list vm/MutantOutcome)) (!io !fs !fs-ro !exec !actors !try)
+    (sh/with-temp-dir "lean-claims"
+      (lambda ((dir str)) -> (pair str (list vm/MutantOutcome))
+        (let* ((manifest (s/split-lines (sh/read-file-or (vm/MutantSuite-roots-file suite) "")))
+               (c (make-Ctx suite lean dir n (vm/find-manifest-roots manifest (vm/MutantSuite-roots-module suite))))
+               (proof (sh/read-file-or (vm/MutantSuite-proof-file suite) ""))
+               ;; The control is the first row of the whole table, so it does not depend on the selection.
+               (all (with-claim cl (vm/MutantSuite-mutants suite))) (m (if (null all) (car ms) (car all)))
+               (s0 (prepare c cl proof ms (start))) (why (clean-control (with-jobs c 1) cl proof m ms)))
+          (if why (cons why nil)
+            (let* ((s1 (advance c 1 "extraction" (advance c 0 "macro expansion" s0)))
+                   (ext (sh/read-file-or (under c (cat "clean/" (extracted c) ".lean")) ""))
+                   (s2 (same-headers c (vm/extract-lean-def-sigs ext) proof (opened s1) (next s1)))
+                   (s3 (advance c 3 "the committed statements over the faulty code"
+                         (advance c 2 "compilation of the faulty extraction"
+                           (seal-fuel c (bound-faults cl ms (make-map)) (opened s2) (next s2)))))
+                   (s4 (judge (run-stage c 4 (opened s3)) (next s3))))
+              (cons "" (outcomes ms s4 nil)))))))))

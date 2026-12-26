@@ -432,6 +432,13 @@ private theorem write_guard (out : List Int) (wp rsv op plen k0 k1 k2 k3 : Int) 
   . cases fin <;> by_cases ho : op >= 8 <;> simp_all <;> omega
   . cases masked <;> simp_all <;> omega
 
+/-- The first header byte holds the FIN bit, the reserved bits and the opcode. -/
+private theorem first_byte (fin : Bool) (rsv op : Int) (hr : 0 <= rsv /\ rsv <= 7) (ho : 0 <= op /\ op <= 15) :
+    let b0 := (if _h : fin = true then (128 : Int) else 0) + rsv * 16 + op
+    (0 <= b0 /\ b0 <= 255) /\ decide (b0 >= 128) = fin /\ (b0 / 16) % 8 = rsv /\ b0 % 16 = op := by
+  cases fin <;> simp only [dite_true, dite_false, Bool.false_eq_true, decide_eq_true_eq,
+    decide_eq_false_iff_not] <;> omega
+
 theorem ws_hdr_roundtrip (out : List Int) (wp endv rsv op plen k0 k1 k2 k3 arsv maxp : Int)
     (fin masked : Bool)
     (hop : ws_checked_ws_opcode_valid_p_typed op = true)
@@ -461,12 +468,15 @@ theorem ws_hdr_roundtrip (out : List Int) (wp endv rsv op plen k0 k1 k2 k3 arsv 
   simp only [show Not (ws_checked_ws_hdr_wire_size_typed plen masked = 0) by omega, hop, hg,
     show Not (rsv < 0) by omega, show Not (rsv > 7) by omega, Bool.not_true, Bool.false_eq_true, dite_false] at hw
   have hlo := alien_u8Len_nonneg out
+  have hb := first_byte fin rsv op (by omega) (by omega)
+  dsimp only at hb
+  generalize (if _h : fin = true then (128 : Int) else 0) + rsv * 16 + op = b0 at hw hb
   by_cases h1 : plen < 126 <;> by_cases h2 : plen < 65536 <;> (try omega) <;>
     simp only [h1, h2, dite_true, dite_false] at hw <;> subst hw <;> cases masked <;>
     simp only [reduceIte, Bool.false_eq_true, Bool.true_eq_false, imp_false, forall_const, wmk_t,
         wmk_f] at hk hws hfit |- <;>
     (try simp (disch := first | omega | (simp only [len_put]; omega)) only [put16_eq, put32_eq]) <;>
-    cases fin <;> (try simp only [dite_true, dite_false, Bool.false_eq_true, len_put, true_and]) <;>
+    (try simp only [dite_true, dite_false, Bool.false_eq_true, len_put, true_and]) <;>
     first
     | rw [(hws.2.1 (And.intro hplen.1 h1))] at hfit |-
     | rw [(hws.2.2.1 (And.intro (by omega) h2))] at hfit |-
@@ -478,7 +488,8 @@ theorem ws_hdr_roundtrip (out : List Int) (wp endv rsv op plen k0 k1 k2 k3 arsv 
     ?_ hfit hrsv hop hctrl hplen ?_ ?_ ?_ <;>
   simp (disch := first | omega | (simp only [len_put]; omega)) only [get_put_ne, get_put_eq, ws_checked_get_u16be_typed,
     ws_checked_get_u32be_typed, len_put, codec_emit_check_lit_span_typed, decide_eq_true, decide_eq_false, h1, h2,
-    reduceIte, dite_true, Bool.and_self, true_and, and_true, true_or, Bool.false_eq_true, Bool.true_and] <;> omega
+    reduceIte, dite_true, Bool.and_self, true_and, and_true, true_or, Bool.false_eq_true, Bool.true_and,
+    hb.2.1, hb.2.2.1, hb.2.2.2] <;> omega
 
 /-! ## Section 3b: Result-Returning Checked Frame Header Emitter -/
 

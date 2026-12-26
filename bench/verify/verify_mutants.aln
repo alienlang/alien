@@ -31,7 +31,7 @@
           find-thm-span index-thm-spans ThmSpan make-ThmSpan ThmSpan-lo ThmSpan-lo-col ThmSpan-hi ThmSpan-hi-col
           index-thm-col-spans find-thm-col-span extract-lean-defs missing-extracted-defs
           extract-lean-def-sigs diff-extracted-sigs diff-extracted-sigs-for-proof extract-refute-thms parse-axioms-output
-          check-refute-axioms-ok? seal-lean-fuel seal-lean-fuel-native prune-lean-fuel-native diag-hits-target-error? diag-hit-snippet diag-hit-col-snippet
+          extract-cli-args check-refute-axioms-ok? seal-lean-fuel seal-lean-fuel-native prune-lean-fuel-native diag-hits-target-error? diag-hit-snippet diag-hit-col-snippet
           diag-hit-spans-snippet sanitize-json-str
           parse-manifest extract-aln-imports filter-mutants suite-passed? suite-exit-code report->json
           format-summary print-report slice-report->json slice-summary print-slice-report discover-lean run-mutant-suite run-trimmed-suite run-suite-with trim-program alien-simp-sha256
@@ -2168,7 +2168,7 @@
           (collect-distinct-roots (cdr ms) def-roots (put seen r t) (cons r acc))))))
 
   ;; Legacy manifests pin boxed extraction unless they explicitly opt into typed mode.
-  (def- extract-cli-args ((args (list str))) -> (list str)
+  (def extract-cli-args ((args (list str))) -> (list str)
     (if (or (not (member "--import-prelude" args)) (member "--typed" args) (member "--untyped" args)) args (cons "--untyped" args)))
   ;; Build exact control expand -> extract -> .olean with bounded timeouts and strict-lean-args (Sol H2/M6/Opus M2).
   (def- build-control-extractions ((ctx RunCtx) (clib str) (entry str) (rlist (list str)) (idx i64)

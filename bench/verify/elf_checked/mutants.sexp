@@ -315,9 +315,8 @@
     ("K58_entry_exec_only" "witness_kernel_neg_entry" "(bit-set? (kimg-u32 buf base i 4) 4)" "(bit-set? (kimg-u32 buf base i 4) 1)")
     ("K59_file_in_carry_drop" "kimg_file_in_spec" "(shi (+ (+ ohi fhi) (/ slo 4294967296))))" "(shi (+ ohi fhi)))")
     ("K60_file_in_carry_2p33" "witness_kernel_neg_file_range_carry" "(/ slo 4294967296)" "(/ slo 8589934592)")
-    ("K61_file_in_unfolded_sum" "kimg_limb_arith_61bit"
-      "(let* ((slo (+ olo flo))\n           (shi (+ (+ ohi fhi) (/ slo 4294967296))))\n      (and (< shi 268435456) (<= (+ (* shi 4294967296) (mod slo 4294967296)) n))))"
-      "(and (< (+ ohi fhi) 268435456) (<= (+ (* (+ ohi fhi) 4294967296) (+ olo flo)) n)))")
+    ("K61_file_in_reject_exact_end" "kimg_limb_arith_61bit"
+      "(<= (+ (* shi 4294967296) (mod slo 4294967296)) n)" "(< (+ (* shi 4294967296) (mod slo 4294967296)) n)")
     ("K62_file_in_double_carry" "kimg_file_in_spec" "(mod slo 4294967296)) n)" "slo) n)")
     ("K63_non_load_validated" "witness_kernel_positive_flanked_and_pos"
       "(if (not (= (kimg-u32 buf base i 0) 1))\n      0" "(if nil\n      0")

@@ -210,10 +210,8 @@ directory and update the expected count in the runner. Register new suites in bo
 no symlinks in their repository paths. A missing needle, duplicate match, failed
 positive control, infrastructure error or surviving mutant fails the gate.
 
-A mutant is killed when Lean no longer accepts the proof of its target theorem. That shows that the proof depends on
-the shipped code at this place. It does not show that the statement itself is false for the mutant, and one mutant for
-each theorem does not show that the theorems cover every fault. Theorems in `*Extracted.lean` files are generated and
-have no mutants of their own. For 17 suites the runner refuses a public theorem that has no mutant.
+Most mutants of the 23 checked codec suites are killed by a counterexample. The suite's `claims.sexp` names a concrete
+input, and Lean's kernel proves that the committed statement of the target theorem is false for the edited source:
 
 The clean proof file is checked in full once per run. In the suites of `trimmed-suites` in
 [`verify_mutants.aln`](../bench/verify/verify_mutants.aln) a mutant then runs on a trimmed copy for its target theorem, in which
@@ -233,9 +231,52 @@ that a default tactic in them names keeps its proof. Before a mutant uses a copy
 If one of the last two fails, the suite stops. The detail of a mutant that gets as far as its proof says which file that was. An error
 or a timeout of a mutant in a theorem that its target does not name is no longer seen.
 
-Nine checked codecs (Brotli, EBML, MP4, network packets, Ogg, Parquet, PCAP, RTP/RTCP and TIFF) keep their own gates, and
-their kills are semantic: the kernel proves that the committed statement is false for the edited source, on one concrete
-input for each mutant. Eight of them share [`checked_refute.aln`](../bench/verify/refute/checked_refute.aln).
+```lisp
+("D20_dns_rdata_a_len" "(h [0, 0, 0, 0] 0 4 4 0 false!!!!).1")
+```
+
+Here `h` is the claim that the theorem makes about the edited source, applied to four bytes of an IPv4 address record.
+Each `!` is a premise that the kernel evaluates, and `.1` picks the conjunct that is false. The edited source wants six
+bytes. [`lean_claims.aln`](../bench/verify/refute/lean_claims.aln) does this in five steps:
+
+1. It checks the text of the row against a short list of allowed words.
+2. It extracts the edited source and refuses an edit that changes the header of a definition that the proof file uses.
+   Where extracted recursion stops for lack of fuel, it makes the answer unknown, so that running out of fuel does not
+   count as a false statement. Six PEM theorems say that a loop ends within a given fuel. Only a fault that needs more
+   fuel contradicts those, so `claims.sexp` lists them under `fuel-bounds`, and the runner pins their number.
+3. It compiles the committed proof file against that extraction. Lean skips the proofs there (`debug.proofAsSorry`),
+   but still checks every definition and statement. The claim is `type_of% @theorem`, so there is no second copy of a
+   statement that could drift.
+4. In a module of its own it proves the negation of the claim.
+   [`RefuteKit.lean.in`](../bench/verify/refute/RefuteKit.lean.in) evaluates the claim. It is not trusted for the
+   proof: it only builds a term that the kernel checks. The kit also refuses an input that the source could not pass to
+   a shipped function: an integer outside the 61-bit range, or a buffer entry that does not fit its element type. No
+   later step repeats that check, and it skips an argument that depends on a quantified variable.
+5. In a clean process, [`lean_replay.aln`](../bench/verify/lean_replay.aln) checks the compiled declarations again in
+   the kernel, compares the type with the claim and allows only Lean's three standard axioms. A row therefore cannot
+   switch the kernel off, print a report of its own or use a skipped proof.
+
+Before that, the runner extracts the unedited source and requires the committed extraction, so that a stale one cannot
+hide a statement that is already false. The first row must also fail there. Counterexamples cover 1,780 faults and
+every public theorem of these suites except two arithmetic facts about `swiss_map`, which use no shipped code. The
+runner refuses a public theorem that has neither a counterexample nor a listed reason, and it pins both numbers for
+each suite. A table may also hold helper definitions and lemmas for its rows, as the one for TLS 1.3 does. Their text
+is checked against a list of forbidden words, they may declare only with `def` and `theorem`, and the replay in step 5
+covers them too.
+
+Counterexamples that are checked at the same time share 12 GB. A case that fails within its share runs again with fewer
+others, at last alone with the full amount.
+
+The other 192 faults of these suites, and all faults of the other suites here, only have to break a proof: Lean no
+longer accepts the proof of the target theorem. That shows that the proof depends on the shipped code at this place. It
+does not show that the statement is false for the mutant. Neither kind of kill shows that the theorems cover every
+fault. Theorems in `*Extracted.lean` files are generated and have no mutants of their own. Five more suites (Mach-O,
+PE, Snappy, SQLite and XZ) refuse a public theorem that no fault names.
+
+Nine other checked codecs (Brotli, EBML, MP4, network packets, Ogg, Parquet, PCAP, RTP/RTCP and TIFF) keep their own
+gates, and their kills are semantic: the kernel proves that the committed statement is false for the edited source, on
+one concrete input for each mutant. Eight of them share
+[`checked_refute.aln`](../bench/verify/refute/checked_refute.aln).
 
 Many gates refute statements with text from a table, and Lean accepts more than a proof there: `debug.skipKernelTC` lets
 a false step through without an axiom, and an `instance` between two statements changes what the second one says.
@@ -245,8 +286,9 @@ committed text uses, no declaration. A second Lean process then checks the compi
 requires the exact type `claim -> False`. Each Lean process may use 12 GB. A check that reaches the limit exits like a
 failed proof, so it counts as an infrastructure error.
 
-- These gates go through that module: the nine codecs above, MySQL, RESP, codec, f32, Zstd, typed pilot, recommendation
-  serving, MXFP4, DCN, DLRM and FlashAttention launch, vault, Alien-S, interlock, browser, privacy and voice allocation.
+- These gates go through that module: the 23 checked codec suites above, the nine codecs above, MySQL, RESP, codec,
+  f32, Zstd, typed pilot, recommendation serving, MXFP4, DCN, DLRM and FlashAttention launch, vault, Alien-S,
+  interlock, browser, privacy and voice allocation.
 - The tables of vault, Alien-S, interlock, browser, privacy and voice allocation may add helper declarations. They stand
   beside the proof, not beside the statement, and the kernel checks them again too.
 - The typed pilot takes the binders of a `variable` line from its table. Its clean control compares each statement with the
@@ -274,7 +316,8 @@ build/alien-run --lib-dir lib bench/verify/run-mutants.aln --self-test
 ```
 
 `--check-manifest` checks sources, roots and theorem targets without running Lean. `--self-test`
-requires Lean 4.36.0 and includes a deliberate survivor. `--all` runs every registered suite, sharing
+requires Lean 4.36.0 and includes a deliberate survivor and
+forged counterexamples. `--all` runs every registered suite, sharing
 one `--jobs` budget across successive suites. Use `--lean PATH` to select Lean, `--only ID,ID` to
 filter one suite, and `--json` or `--quiet` for automation. Suites with a `fuzz.aln` companion run
 500,000 iterations by default; use `--fuzz-iters N`, `--fuzz-only` or `--mutants-only` to adjust this.
@@ -923,7 +966,7 @@ a pin. Other changes to the layout of a Lean model may.
 ### Complete Lean 4 Verification Inventory
 
 Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`),
-**474** Lean 4 proof files prove **17,737 public / 25,942 total deduplicated theorems** with
+**474** Lean 4 proof files prove **17,737 public / 25,943 total deduplicated theorems** with
 **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in
 [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private
 helpers).
@@ -2041,14 +2084,14 @@ the approved recovery process.
     across `NS`/`CNAME`/`MB`/`MX`/`SOA`/`SRV`/`DNAME`/`RRSIG`/`NSEC`/`NAPTR`/`SVCB`/`HTTPS`
     (`dns_scan_rdata_msg_names_and_labels`), and unconditional end-to-end packet-arena message scan bounds &
     no-trailing-bytes safety (`dns_message_scan_sound`, `dns_validate_message_rejects_trunc_and_oversize`),
-    100% `#print axioms`-audited, plus 50/50 target-pinned real-production source mutant kills via
+    100% `#print axioms`-audited, plus 51/51 target-pinned real-production source mutant kills via
     [`dns mutants`](../bench/verify/dns_checked/mutants.sexp); clean-room checked-wire
     pattern inspired by `anthropics/rattle`)
 - **Checked RFC 6455 WebSocket Wire Codec (`bench/verify/ws_checked/`):**
   - **Directory / Files:** [`bench/verify/ws_checked/`](../bench/verify/ws_checked/) (`WsCheckedExtracted`, `WsCheckedProof`)
   - **Files:** 2
   - **Public Theorems:** 29
-  - **Total Theorems:** 61
+  - **Total Theorems:** 62
   - **Make Target / Notes:** `make verify-ws-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 27 production roots from
     [`lib/checked_net_mods/ws_checked.aln`](../lib/checked_net_mods/ws_checked.aln) reusing `codec_emit/check-lit-span` via
@@ -2106,7 +2149,7 @@ the approved recovery process.
     (`asn1_encode_len_roundtrip`, `asn1_encode_tlv_hdr_roundtrip`, `asn1_encode_bool_roundtrip`,
     `asn1_encode_null_roundtrip`, `asn1_i64_content_len_and_wire_size_exact`, `asn1_encode_i64_roundtrip`,
     `asn1_encode_checked_sound`, `asn1_encode_i64_guarded_61_correspondence`,
-    `asn1_encode_i64_checked_guarded_61_correspondence`), 100% `#print axioms`-audited, plus 59/59
+    `asn1_encode_i64_checked_guarded_61_correspondence`), 100% `#print axioms`-audited, plus 61/61
     target-pinned real-production source mutant kills via
     [`asn1 mutants`](../bench/verify/asn1_checked/mutants.sexp); clean-room checked-wire
     pattern inspired by `anthropics/rattle`)
@@ -2201,7 +2244,7 @@ the approved recovery process.
     `tls13_encode_key_update_checked_roundtrip`, `tls13_encode_supported_versions_sh_checked_roundtrip`,
     `tls13_encode_alpn_ext_checked_roundtrip`), and guarded fix61 `AValModel` correspondence
     (`aval_tls13_predicates_and_bit60_bridge`, `aval_tls13_bounds_and_key_update_bridge`), 100%
-    `#print axioms`-audited, plus 107/107 target-pinned real-production source mutant kills
+    `#print axioms`-audited, plus 108/108 target-pinned real-production source mutant kills
     via [`tls13 mutants`](../bench/verify/tls13_checked/mutants.sexp); clean-room
     checked-wire pattern inspired by `anthropics/rattle`)
 - **Checked RFC 9113 HTTP/2 Wire Codec (`bench/verify/http2_checked/`):**
@@ -2378,7 +2421,7 @@ the approved recovery process.
     all 17 exact error codes `-1..-17` (`jwt_wrapper_propagation`, `jwt_all_17_error_codes_pinned`), RFC
     7515 Appendix A.1 vector (`jwt_rfc7515_appendix_a1_exact`), and checked compact encoder round-trip +
     field recovery (`jwt_encode_compact_errors_exact`, `jwt_encode_validate_roundtrip_recovery`), 100%
-    `#print axioms`-audited, plus 80/80 target-pinned real-production source mutant kills via
+    `#print axioms`-audited, plus 81/81 target-pinned real-production source mutant kills via
     [`jwt mutants`](../bench/verify/jwt_checked/mutants.sexp); clean-room checked-wire
     pattern inspired by `anthropics/rattle`)
 - **Checked RFC 9110/9112 HTTP/1.1 Wire & Anti-Smuggling Codec (`bench/verify/http1_checked/`):**
@@ -2779,7 +2822,7 @@ the approved recovery process.
     `png-encode-1x1-rgba-into` (`png_encode_1x1_rgba_error_leaves_dst_untouched`). **Concrete end-to-end
     witness theorem (1):** 1x1 RGBA8 `0xAA`-buffer encoder output with `dst_off = 7` canary hygiene and full
     end-to-end `png-validate-into` evaluation returning `[73, 1, 1, 8, 6, 0, 5, 3, 16, 0]`
-    (`png_encode_1x1_rgba_roundtrip_and_0xAA_hygiene`); 100% `#print axioms`-audited, plus 102/102
+    (`png_encode_1x1_rgba_roundtrip_and_0xAA_hygiene`); 100% `#print axioms`-audited, plus 103/103
     target-pinned real-production source mutant kills and 500,000-iteration
     differential/property fuzzing (`0` violations) via
     [`png mutants`](../bench/verify/png_checked/mutants.sexp); clean-room checked-wire
@@ -2832,7 +2875,7 @@ the approved recovery process.
     superscripts in ASCII). A caller that decodes names must check the final decoded path.
     **Opt-in flag caveat:** `FLAG-ALLOW-TRAILING` permits extra zero
     blocks or trailing bytes after the 2x512-byte EOF trailer, so callers enabling it must ignore or bound
-    bytes past `meta[1]`. 100% `#print axioms`-audited, plus 154/154 target-pinned real-production source mutant kills and 500,000-iteration differential/property fuzzing via
+    bytes past `meta[1]`. 100% `#print axioms`-audited, plus 159/159 target-pinned real-production source mutant kills and 500,000-iteration differential/property fuzzing via
     [`tar mutants`](../bench/verify/tar_checked/mutants.sexp); clean-room checked-wire
     pattern inspired by `anthropics/rattle`)
 - **Checked PKZIP / ZIP64 / Zip-Slip / Janus / Zip-Bomb Anti-CVE Codec (`bench/verify/zip_checked/`):**
@@ -4686,7 +4729,7 @@ the approved recovery process.
   - **Directory / Files:** `bench/verify/**/*.lean`
   - **Files:** **474**
   - **Public Theorems:** **17,737**
-  - **Total Theorems:** **25,942**
+  - **Total Theorems:** **25,943**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

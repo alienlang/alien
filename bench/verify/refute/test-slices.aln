@@ -1,0 +1,102 @@
+#!/usr/bin/env alien-run
+;;; bench/verify/refute/test-slices.aln -- Tests of `run-mutants.aln --shard K --shards N` on a suite with both kinds of
+;;; faults: those with a counterexample, and those that only have to break a proof.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir bench/verify bench/verify/refute/test-slices.aln [--lean FILE] [--jobs N]
+;;; The proto suite has 33 faults. Fault 0 has a counterexample; faults 14 and 17, counted from 0, do not. Run by the
+;;; self-test of run-mutants.aln.
+(import refute.lean_claims :as lc)
+(import sh :as sh)
+(import shard_plan :as sp)
+(import str :as s)
+(import verify_mutants :as vm)
+
+(def- dir () -> str "bench/verify/proto_checked/")
+(type Done (tuple i64 str str))
+(def- out-of ((r Done)) -> str (cat (at r 1) "\n" (at r 2)))
+(def- brief ((r Done)) -> str (cat "exit " (str (at r 0)) ": " (s/trunc (s/trim (out-of r)) 900 "...")))
+
+;; Run slice k of n of the proto suite in the tree `root`.
+(def- slice ((root str) (lean str) (jobs i64) (k i64) (n i64)) -> Done (!exec !fs-ro)
+  (sh/exec-timeout 1500 nil
+    (list "/bin/sh" "-c" "cd \"$1\" && shift && exec \"$@\"" "_" root "build/alien-run" "--lib-dir" "lib" "--lib-dir" "bench/verify"
+          "bench/verify/run-mutants.aln" "--suite" "proto" "--lean" lean "--jobs" (str jobs) "--shard" (str k) "--shards" (str n)) ""))
+
+;; ---- The parts of the catalog --------------------------------------------------------------------------------
+
+(def- ids ((ms (list vm/MutantSpec))) -> (list str) (if (null ms) nil (cons (vm/MutantSpec-id (car ms)) (ids (cdr ms)))))
+(def- all-slices ((xs (list str)) (k i64) (n i64)) -> (list str)
+  (if (fx>= k n) nil (append (sp/slice-items xs k n) (all-slices xs (fx+ k 1) n))))
+;; "" when the slices of the whole catalog hold each fault once, for any number of slices, and the three slices used
+;; below hold the kinds that they are used for. Were the kinds cut one by one, slice 14 of 33 would hold another fault.
+(def- parts-error ((ms (list vm/MutantSpec)) (cl lc/Claims)) -> str
+  (let* ((xs (ids ms)) (old (ids (lc/without-claim cl ms))) (kind (lambda ((k i64) (n i64)) -> str (kinds (sp/slice-items xs k n) old))))
+    (cond ((not (fx= (len xs) 33)) "the proto suite no longer has 33 faults")
+          ((not (partition? xs 1)) "the slices lose or repeat a fault")
+          ((not (and (equal (funcall kind 0 33) "n") (equal (funcall kind 14 33) "o") (equal (funcall kind 0 17) "no")))
+           "the slices 0/33, 14/33 and 0/17 no longer hold the kinds that this test needs")
+          (t ""))))
+(def- kinds ((xs (list str)) (old (list str))) -> str
+  (if (null xs) "" (cat (if (member (car xs) old) "o" "n") (kinds (cdr xs) old))))
+(def- partition? ((xs (list str)) (n i64)) -> bool
+  (or (fx> n (len xs)) (and (equal (s/sort-strings (all-slices xs 0 n)) (s/sort-strings xs)) (partition? xs (fx+ n 1)))))
+
+;; ---- Runs ----------------------------------------------------------------------------------------------------
+
+;; A private tree with the files of the suite, in which `file` of the suite has `old` replaced once by `new`.
+(def- with-edit ((file str) (old str) (new str) (check (fn (str) str (!io !fs !fs-ro !exec !try)))) -> str (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "mutant-slices"
+    (lambda ((root str)) -> str
+      (bind ((ok bool) (text str)) (vm/replace-unique (sh/read-file-or (cat (dir) file) "") old new)
+        (if (and ok (fx= 0 (at (sh/exec-cmd (list "/bin/sh" "-c"
+                                              (cat "mkdir -p \"$1/bench/verify\" && cp -R lib \"$1/lib\" && ln -s \"$PWD/build\" \"$1/build\" && "
+                                                   "cd bench/verify && cp -R *.aln Alien*.lean refute proto_checked \"$1/bench/verify/\"")
+                                              "_" root) "") 0))
+                 (sh/write-atomic (cat root "/" (dir) file) text 420))
+          (funcall check root) (cat "cannot edit " file))))))
+
+;; Each slice must refuse a proof file with a theorem on an axiom of its own, whichever kind of faults it holds. The
+;; reason also shows which of the two paths ran.
+(def- proof-error ((lean str)) -> str (!io !fs !fs-ro !exec !try)
+  (with-edit "ProtoCheckedProof.lean" "\nend ProtoCheckedProof" "\nprivate axiom planted : (1 : Int) = 2\n\nend ProtoCheckedProof"
+    (lambda ((root str)) -> str
+      (let ((new (slice root lean 1 0 33)) (old (slice root lean 1 14 33)))
+        (cond ((not (refused? new "counterexamples: committed proof: the proof file may not contain: axiom"))
+               (cat "a slice of counterexamples accepts a proof file with an axiom, " (brief new)))
+              ((not (refused? old "positive control proof file may not contain: axiom"))
+               (cat "a slice without counterexamples accepts a proof file with an axiom, " (brief old)))
+              (t ""))))))
+(def- refused? ((r Done) (why str)) -> bool
+  (and (not (fx= (at r 0) 0)) (s/contains (out-of r) why) (not (s/contains (out-of r) "[MUTANT-SLICE]"))))
+
+;; A slice must refuse a catalog that lost a counterexample of a fault in another slice.
+(def- catalog-error ((ms (list vm/MutantSpec)) (cl lc/Claims) (lean str)) -> str (!io !fs !fs-ro !exec !try)
+  (let ((id (vm/MutantSpec-id (cadr (lc/with-claim cl ms)))))
+    (with-edit "claims.sexp" (cat "(\"" id "\"") "(\"no_such_fault\""
+      (lambda ((root str)) -> str
+        (let ((r (slice root lean 1 0 33)))
+          (if (refused? r "no_such_fault") "" (cat "a slice misses a lost counterexample of another slice, " (brief r))))))))
+
+;; A slice without faults is an error, and one with both kinds kills both and says so in its receipt.
+(def- run-error ((lean str) (jobs i64)) -> str (!exec !fs-ro)
+  (let ((none (slice "." lean 1 33 34)))
+    (if (not (and (fx= (at none 0) 2) (s/contains (out-of none) "more shards than mutants"))) (cat "an empty slice runs, " (brief none))
+      (let ((both (slice "." lean jobs 0 17)))
+        (if (and (fx= (at both 0) 0) (s/contains (out-of both) "[MUTANT-SLICE] proto 0/17 killed 2 of 33")
+                 (s/contains (out-of both) "of 1 theorems for 1 faults; 1 other faults are only required to break a proof"))
+          "" (cat "a slice with both kinds of faults, " (brief both)))))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (bind ((ok bool) (opts vm/RunOpts) (err str)) (vm/parse-cli-opts (cdr (sys-argv)) 4)
+    (bind ((sok bool) (suite (? vm/MutantSuite)) (serr str)) (vm/parse-manifest (sh/read-file-or (cat (dir) "mutants.sexp") ""))
+      (bind ((found bool) (lean str) (ver str)) (vm/discover-lean (vm/RunOpts-lean-bin opts) "4.36.0")
+        (let ((cl (lc/parse-claims (sh/read-file-or (cat (dir) "claims.sexp") ""))))
+          (cond ((not ok) (print-err err) 2)
+                ((or (not sok) (null suite) (null cl) (not found)) (print-err (cat "[FAIL] mutant slices: " serr (if found "" ver))) 1)
+                (t (let* ((ms (vm/MutantSuite-mutants suite))
+                          (e1 (parts-error ms cl)) (e2 (if (equal e1 "") (catalog-error ms cl lean) e1))
+                          (e3 (if (equal e2 "") (proof-error lean) e2)) (e4 (if (equal e3 "") (run-error lean (vm/RunOpts-jobs opts)) e3)))
+                     (if (not (equal e4 "")) (progn (print-err (cat "[FAIL] mutant slices: " e4)) 1)
+                       (progn (print "[PASS] mutant slices: any number of slices holds each fault once, cut before the kinds part")
+                              (print "[PASS] mutant slices: a slice refuses a catalog that lost a counterexample of another slice")
+                              (print "[PASS] mutant slices: a slice of either kind refuses a proof file with an axiom")
+                              (print "[PASS] mutant slices: an empty slice is an error, one with both kinds has a receipt") 0))))))))))

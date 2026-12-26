@@ -225,4 +225,6 @@
     ("P92_enc_adler_s1_corrupt" "png_encode_1x1_rgba_roundtrip_and_0xAA_hygiene"
       "(s1 (+ (+ (+ (+ 1 r) g) b) a))" "(s1 (+ (+ (+ (+ 2 r) g) b) a))")
     ("P102_adam7_pass7_y0_zero" "png_adam7_decoded_bytes_exact_spec"
-      "(add-adam7-pass a6 w h bpp 0 1 1 2)" "(add-adam7-pass a6 w h bpp 0 1 0 2)"))))
+      "(add-adam7-pass a6 w h bpp 0 1 1 2)" "(add-adam7-pass a6 w h bpp 0 1 0 2)")
+    ("P103_scan_chunk_cap_low_byte" "png_scan_chunks_dos_cap_monotonicity"
+      "((>= chunks max-chunks) (meta-fail meta -10))" "((>= chunks (mod max-chunks 256)) (meta-fail meta -10))"))))

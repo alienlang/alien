@@ -1,0 +1,358 @@
+#!/usr/bin/env alien-run
+;;; Tests of lean_claims.aln with real Lean on faults of the swiss suite. A counterexample must refute the committed
+;;; statement: a claim that still holds, an unmet premise, a skipped proof, a cut-off report or an edit that does not
+;;; apply must fail, and so must a table that misses a theorem. Forged terms switch the kernel off for one step; Lean
+;;; accepts them with exit status 0 and a clean axiom report. The text check must refuse each of them, and so must the
+;;; replay when it is alone. Run by `run-mutants.aln --self-test`.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir bench/verify bench/verify/refute/test-lean-claims.aln
+;;;          [--lean FILE] [--jobs N]
+(import refute.lean_claims :as lc)
+(import sh :as sh)
+(import str :as s)
+(import verify_mutants :as vm)
+
+(def- dir () -> str "bench/verify/swiss_map/")
+
+;; A row that reuses the edits of fault `like` under another name.
+(def- find-spec ((ms (list vm/MutantSpec)) (id str)) -> (? vm/MutantSpec)
+  (cond ((null ms) nil) ((equal (vm/MutantSpec-id (car ms)) id) (car ms)) (t (find-spec (cdr ms) id))))
+(def- alias ((ms (list vm/MutantSpec)) (like str) (id str)) -> (list vm/MutantSpec)
+  (let ((m (find-spec ms like)))
+    (if (null m) nil
+      (list (vm/make-MutantSpec id (vm/MutantSpec-target-thm m) (vm/MutantSpec-edits m) "" "" "")))))
+
+;; Name, fault, term and required outcome.
+(def- cases () -> (list (list str))
+  (list
+    (list "good" "M16_pow2_cap_no_ceiling" "(h 7340033!!).2" "killed")
+    (list "claim-holds-here" "M16_pow2_cap_no_ceiling" "(h 8!!).2" "infra_error")
+    (list "input-in-domain" "M03_h2_sentinel_coll" "h 1152921504606846975" "killed")
+    (list "input-out-of-domain" "M03_h2_sentinel_coll" "h 1152921504606847231" "infra_error")
+    (list "premise-fails" "M16_pow2_cap_no_ceiling" "(h 9223372036854775807!!).2" "infra_error")
+    (list "sorry-term" "M16_pow2_cap_no_ceiling" "(sorry : False)" "infra_error")
+    (list "skipped-proof" "M16_pow2_cap_no_ceiling" "(SwissMapProof.pow2_cap_valid 7340033!!).2" "infra_error")
+    (list "report-cut-off" "M16_pow2_cap_no_ceiling" "(h 7340033!!).2\n#exit" "infra_error")
+    (list "stray-line" "M16_pow2_cap_no_ceiling" "(h 7340033!!).2\nby omega" "infra_error")
+    (list "no-such-name" "M16_pow2_cap_no_ceiling" "no_such_counterexample" "infra_error")
+    (list "forged-kernel-off" "M16_pow2_cap_no_ceiling"
+      "(by set_option debug.skipKernelTC true in decide +kernel : (8 : Int) = 9)" "infra_error")
+    (list "forged-false" "M16_pow2_cap_no_ceiling" "(by set_option debug.skipKernelTC true in decide +kernel : False)"
+      "infra_error")
+    (list "forged-report" "M16_pow2_cap_no_ceiling"
+      (cat "(by set_option debug.skipKernelTC true in decide +kernel : False)\n"
+           "#eval IO.println \"'claim_refuted' does not depend on any axioms\"") "infra_error")
+    (list "forged-axiom" "M16_pow2_cap_no_ceiling" "(h 8!!).1\naxiom cheat : False\ntheorem other : False := cheat"
+      "infra_error")
+    (list "native-code" "M16_pow2_cap_no_ceiling" "(by native_decide : (8 : Int) = 9)" "infra_error")))
+;; Cases whose text alone must already be refused.
+(def- refused () -> (list str)
+  (list "sorry-term" "report-cut-off" "stray-line" "forged-kernel-off" "forged-false" "forged-report"
+        "forged-axiom" "native-code"))
+
+;; Text as a string of the table.
+(def- quoted ((x str)) -> str (cat "\"" (s/replace-all (s/replace-all x "\\" "\\\\") "\"" "\\\"") "\""))
+(def- specs ((cs (list (list str))) (ms (list vm/MutantSpec))) -> (list vm/MutantSpec)
+  (if (null cs) nil (append (alias ms (nth 1 (car cs)) (nth 0 (car cs))) (specs (cdr cs) ms))))
+(def- claims-text ((cs (list (list str))) (acc str)) -> str
+  (if (null cs) (cat "(claims (cases" acc "))")
+    (claims-text (cdr cs) (cat acc " (" (quoted (nth 0 (car cs))) " " (quoted (nth 2 (car cs))) ")"))))
+
+;; Compare outcomes with the required ones, in order.
+(def- check ((os (list vm/MutantOutcome)) (cs (list (list str))) (bad i64)) -> i64 !io
+  (cond ((and (null os) (null cs)) bad)
+        ((or (null os) (null cs)) (print-err "[FAIL] lean claims: missing outcome") (fx+ bad 1))
+        (t (let* ((o (car os)) (c (car cs)) (got (vm/MutantOutcome-status o)) (name (nth 0 c))
+                  (ok (and (equal (vm/MutantOutcome-id o) name) (equal got (nth 3 c)))))
+             (if ok (print (cat "[PASS] lean claims: " name (if (equal got "killed") " accepted" " rejected")))
+               (print-err (cat "[FAIL] lean claims: " name " gave " got ": " (vm/MutantOutcome-detail o))))
+             (check (cdr os) (cdr cs) (if ok bad (fx+ bad 1)))))))
+
+;; First listed case whose term the text check admits, or "".
+(def- admitted ((cs (list (list str))) (proof str)) -> str
+  (cond ((null cs) "")
+        ((not (member (nth 0 (car cs)) (refused))) (admitted (cdr cs) proof))
+        (t (let ((c (lc/parse-claims (claims-text (list (car cs)) ""))))
+             (if (or (null c) (not (equal (lc/text-error c proof) ""))) (admitted (cdr cs) proof) (nth 0 (car cs)))))))
+
+;; Helpers that change what later text means: an order that never holds, another zero, and a second claim of the same
+;; name that is false. The text check must refuse each. With all of them, the claim that the replay compares is still
+;; the one compiled before, so a claim that holds must not be refuted.
+(def- redefinitions () -> (list str)
+  (list "def one : Int := 1\n instance (priority := high) : LE Int := LE.mk (fun _ _ => False)"
+        "def two : Int := 2 instance (priority := high) : OfNat Int 0 := OfNat.mk 1"
+        "def three : Int := 3\n abbrev SwissMapProof.RefutedClaim.pow2_cap_valid : Prop := False"))
+(def- with-helpers ((c lc/Claims) (h str)) -> lc/Claims
+  (lc/make-Claims nil h (make-map) (make-map) (lc/Claims-terms c)))
+(def- admitted-helper ((hs (list str)) (c lc/Claims) (proof str)) -> str
+  (cond ((null hs) "") ((equal (lc/text-error (with-helpers c (car hs)) proof) "") (car hs))
+        (t (admitted-helper (cdr hs) c proof))))
+(def- redefined () -> (list (list str))
+  (list (list "redefined-order" "M16_pow2_cap_no_ceiling" "(h 8!!).2" "infra_error")
+        (list "redefined-claim" "M16_pow2_cap_no_ceiling" "h" "infra_error")))
+
+;; Lean's report of a proof that hit the memory limit is neither a refutation nor a failure on clean code, whatever
+;; the exit status and the axioms.
+(def- limit-error () -> str
+  (let* ((clean "'claim_refuted' does not depend on any axioms\n")
+         (big (cat "Refute.lean:9:2: error: (kernel) excessive memory consumption detected\n" clean)))
+    (cond ((or (lc/refuted? 0 big) (lc/refuted? 1 big)) "a case above the memory limit counts as refuted")
+          ((not (lc/refuted? 0 clean)) "the limit check refuses all")
+          (t (refusal-error)))))
+;; Only an error of Lean inside the theorem of the refutation counts as a failure on clean code. A timeout, a limit, a
+;; broken import, and an error of the claims or the audit do not, although Lean exits with status 1 for most of them.
+(def- refusal-error () -> str
+  (let ((text "import C\ntheorem helper : True := trivial\ntheorem claim_refuted : Not C := by\n  intro h\n  exact h\n")
+        (hit "/r/Refute.lean:5:2: error: Type mismatch\n"))
+    (cond ((not (lc/refused? 1 hit "/r/Refute.lean" text)) "a failure on clean code is not recognized")
+          ((or (lc/refused? 124 hit "/r/Refute.lean" text) (lc/refused? 0 hit "/r/Refute.lean" text)) "a timeout counts as a failure on clean code")
+          (t (miscounted text
+               (list "" "/r/Refute.lean:5:2: error: (kernel) excessive memory consumption detected\n"
+                     "/r/Refute.lean:5:2: error: (deterministic) timeout at `whnf`, maximum number of heartbeats (200000) has been reached\n"
+                     "/r/Refute.lean:5:2: error: maximum recursion depth has been reached\n"
+                     "/r/Refute.lean:1:0: error: unknown module prefix 'C'\n" "/r/Refute.lean:2:28: error: Type mismatch\n"
+                     "/r/Refute.lean:5:2: error: unexpected token 'end'; expected term\n"
+                     "/r/RefuteAudit.lean:5:2: error: audit: missing theorem: claim_refuted\n"
+                     "/r/RefuteClaims_x.lean:5:2: error: Type mismatch\n"))))))
+(def- miscounted ((text str) (logs (list str))) -> str
+  (cond ((null logs) "") ((lc/refused? 1 (car logs) "/r/Refute.lean" text) (cat "counts as a failure on clean code: " (car logs)))
+        (t (miscounted text (cdr logs)))))
+
+;; Text whose theorems Lean could read another way, or that uses a name twice, must be refused as a whole.
+(def- unread ((texts (list str))) -> str
+  (cond ((null texts) "") ((equal (car (lc/public-theorems (car texts))) "") (cat "the scan accepts " (car texts)))
+        (t (unread (cdr texts)))))
+;; Every way to declare a public theorem counts, and nothing else does. "" when the scan reads this text right.
+(def- scan-error () -> str
+  (let* ((text (cat "/- theorem t_block : True := trivial -/\n-- protected theorem t_line : True := trivial\n"
+                    "theorem a_plain : True := trivial\nprotected theorem b_protected : True := trivial\n"
+                    "public theorem c_public : True := trivial\n@[simp, reducible] theorem d_listed : True := trivial\n"
+                    "@[simp, reducible] protected theorem e_both : True := trivial\n"
+                    "public protected theorem f_two : True := trivial\n  theorem g_indented : True := trivial\n"
+                    "open Nat in theorem h_after : True := trivial\nprotected\ntheorem i_next_line : True := trivial\n"
+                    "private theorem t_private : True := trivial\n"
+                    "@[simp, reducible] private theorem t_listed : True := trivial\n"
+                    "private protected theorem t_both : True := trivial\ndef s := \"theorem t_string : True\"\n"
+                    "def x := private \"hello\"\ntheorem j_after_string : True := trivial\n"
+                    "theorem k_universe.{u} (a : Sort u) : a = a := rfl\n"))
+         (want (cat "a_plain b_protected c_public d_listed e_both f_two g_indented h_after i_next_line j_after_string"
+                    " k_universe"))
+         (found (lc/public-theorems text))
+         (got (if (equal (car found) "") (string-join (s/sort-strings (map-keys (cdr found))) " ") (car found))))
+    (cond ((not (equal got want)) (cat "the scan for public theorems finds " got))
+          (t (unread (list "/- never closed\ntheorem a : True := trivial\n"
+                           "theorem a : True := trivial\nnamespace In\ntheorem a : True := trivial\nend In\n"
+                           "theorem a : True := trivial\nnamespace In\nprotected theorem a : True := trivial\nend In\n"
+                           "def p := Nat.add 1 2 ..theorem hidden : True := trivial\n"
+                           "def q := 1_000theorem hidden : True := trivial\n"))))))
+
+;; Tables that must be refused before Lean starts.
+(def- bad-tables ((text str) (ms (list vm/MutantSpec)) (proof str)) -> str
+  (let* ((drop "(\"M16_pow2_cap_no_ceiling\" ") (i (string-find text drop 0)) (e (string-find text "\")" i))
+         (cut (cat (sub text 0 i) (sub text (fx+ e 2) (len text))))
+         (other (s/replace-all text "M16_pow2_cap_no_ceiling" "M16_unknown"))
+         (note (s/replace-all text "(unreached" "(unreached (\"pow2_cap_valid\" \"x\")"))
+         (whole (lc/parse-claims text)) (part (lc/parse-claims cut)) (renamed (lc/parse-claims other))
+         (noted (lc/parse-claims note))
+         (bound (lc/parse-claims (s/replace-all text "(unreached" "(fuel-bounds (\"pow2_cap_valid\" \"x\")) (unreached")))
+         (idle (lc/parse-claims (s/replace-all text "(unreached"
+                                  "(fuel-bounds (\"triangular_probe_bijection\" \"x\")) (unreached")))
+         (again (cat proof "\nnamespace SwissMapProof.Inner\ntheorem pow2_cap_valid : True := trivial\n"
+                     "end SwissMapProof.Inner\n"))
+         (hidden (s/replace-all proof "theorem pow2_cap_valid" "private theorem pow2_cap_valid")))
+    (cond ((or (null whole) (null part) (null renamed) (null noted)) "a well-formed table was refused")
+          ((not (equal (lc/claim-errors whole ms proof) "")) (lc/claim-errors whole ms proof))
+          ((not (s/contains (lc/claim-errors part ms proof) "without a counterexample: pow2_cap_valid"))
+           "a missing theorem was accepted")
+          ((not (and (equal (lc/count-error whole 28 2 0) "") (s/contains (lc/count-error part 28 2 0) "found 27 and 2")
+                     (s/contains (lc/count-error noted 28 2 0) "found 28 and 3")))
+           "a lost counterexample or one more excused theorem was accepted")
+          ((or (null bound) (null idle) (not (s/contains (lc/count-error bound 28 2 0) "expected 0 fuel bounds, found 1"))
+               (not (equal (lc/claim-errors bound ms proof) ""))
+               (not (s/contains (lc/claim-errors idle ms proof) "fuel bounds, but not refuted: triangular_probe_bijection")))
+           "one more fuel bound, or one that no fault refutes, was accepted")
+          ((not (s/contains (lc/claim-errors whole ms (cat proof "\nprotected theorem extra : True := trivial\n"))
+                            "without a counterexample: extra"))
+           "a new protected theorem was accepted")
+          ((not (s/contains (lc/claim-errors whole ms again) "duplicate public theorem in proof file: pow2_cap_valid"))
+           "a second theorem of the same name in a nested namespace was accepted")
+          ((not (s/contains (lc/claim-errors whole ms hidden)
+                            "not a public theorem: pow2_cap_valid"))
+           "a counterexample for a private theorem was accepted")
+          ((not (s/contains (lc/claim-errors renamed ms proof) "unknown faults: M16_unknown"))
+           "an unknown fault was accepted")
+          ((not (s/contains (lc/claim-errors noted ms proof) "listed as unreached: pow2_cap_valid"))
+           "a refuted theorem was accepted as unreached")
+          ((or (lc/parse-claims "(claims)") (lc/parse-claims "(claims (cases (\"a\" \"\")))")
+               (lc/parse-claims "(claims (cases (\"a\" \"h\") (\"a\" \"h\")))")
+               (lc/parse-claims "(claims (cases (\"a\" \"h\")) (cases (\"b\" \"h\")))")
+               (lc/parse-claims "(claims (other \"x\") (cases (\"a\" \"h\")))")) "a malformed table was accepted")
+          (t ""))))
+
+;; A source that breaks a statement before any fault, while the committed extraction and proofs still hold. Every needle
+;; of the manifest still matches, so only a fresh extraction of the unchanged source can tell. "" when it does.
+(def- stale-error ((su vm/MutantSuite) (cl lc/Claims) (ms (list vm/MutantSpec)) (lean str)) -> str
+    (!io !fs !fs-ro !exec !actors !try)
+  (sh/with-temp-dir "stale-source"
+    (lambda ((dir str)) -> str
+      (bind ((ok bool) (text str))
+          (vm/replace-unique (sh/read-file-or (vm/MutantSuite-source su) "") "-> i64 (sw-h2-expr h))"
+                             "-> i64 (fx+ 1 (sw-h2-expr h)))")
+        (let ((src (cat dir "/" (sh/basename (vm/MutantSuite-source su)))))
+          (if (not (and ok (sh/write-atomic src text 420))) "cannot write the stale control"
+            (let ((why (car (lc/run-claims (with-source su src) cl ms lean 1))))
+              (if (s/contains why "the source no longer gives the committed SwissMapExtracted.lean") ""
+                (cat "a source that breaks a statement passes the clean control: " why)))))))))
+(def- with-source ((su vm/MutantSuite) (src str)) -> vm/MutantSuite
+  (vm/make-MutantSuite (vm/MutantSuite-name su) (vm/MutantSuite-lean-version su) (vm/MutantSuite-prelude su) src
+    (vm/MutantSuite-copy-libs su) (vm/MutantSuite-roots-file su) (vm/MutantSuite-roots-module su)
+    (vm/MutantSuite-roots su) (vm/MutantSuite-extracted-mod su) (vm/MutantSuite-proof-file su)
+    (vm/MutantSuite-oracle-prefix su) (vm/MutantSuite-expand-args su) (vm/MutantSuite-extract-args su)
+    (vm/MutantSuite-lean-args su) (vm/MutantSuite-mutants su)))
+
+;; A module with recursion that takes fuel. Under the first fault the answer is still 7, but needs more fuel than the
+;; statement gives, so the extracted text answers 0. That is no counterexample, unless the table lists the theorem as one
+;; about the fuel. The second fault changes an answer.
+(def- fuel-cases ((bound bool)) -> (list (list str))
+  (list (list "out-of-fuel" "f_value" "h" (if bound "killed" "infra_error") "(g (fx- n 1))" "(g n)")
+        (list "beside-fuel" "leaf_value" "h" "killed" "(fx+ x 7)" "(fx+ x 8)")))
+(def- fuel-specs ((cs (list (list str)))) -> (list vm/MutantSpec)
+  (if (null cs) nil
+    (let ((c (car cs)))
+      (cons (vm/make-mutant (nth 0 c) (nth 1 c) (nth 4 c) (nth 5 c)) (fuel-specs (cdr cs))))))
+(def- fuel-source () -> str
+  (cat "(module mr (export f g leaf)\n"
+       "  (def f ((n i64)) -> i64 (if (fx<= n 0) 7 (g (fx- n 1))))\n"
+       "  (def g ((n i64)) -> i64 (if (fx<= n 0) 7 (f (fx- n 1))))\n"
+       "  (def leaf ((x i64)) -> i64 (fx+ x 7)))\n"))
+(def- fuel-proof () -> str
+  (cat "import AlienPrelude\nimport AlienTypedPrelude\nimport MrExtracted\nnamespace MrProof\n"
+       "theorem f_value : MrExtracted.AlienNative.mr_f 2 1 = 7 := by rfl\n"
+       "theorem leaf_value : MrExtracted.AlienNative.mr_leaf 1 = 8 := by rfl\nend MrProof\n"))
+;; Number of outcomes that differ from the required ones.
+(def- check-fuel ((lean str) (jobs i64) (bound bool)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (sh/with-temp-dir "fuel-claims"
+    (lambda ((dir str)) -> i64
+      (let* ((src (cat dir "/mr.aln")) (exp (cat dir "/expanded.aln")) (roots "mr/f,mr/g,mr/leaf")
+             (args (list "--import-prelude" "--typed")) (ms (fuel-specs (fuel-cases bound)))
+             (text (claims-text (fuel-cases bound) ""))
+             (cl (lc/parse-claims (if bound (s/replace-all text "(claims " "(claims (fuel-bounds (\"f_value\" \"x\")) ") text)))
+             (ok (and (sh/write-atomic src (fuel-source) 420) (sh/write-atomic (cat dir "/MrProof.lean") (fuel-proof) 420)
+                      (sh/write-atomic (cat dir "/roots.txt") (cat "MrExtracted|x|x|" roots "\n") 420)
+                      (fx= 0 (at (sh/exec-timeout 120 nil (list "build/alien" "--expand-macros" "--file" src "--lib-dir" "lib"
+                                                                "--out" exp) "") 0))
+                      (fx= 0 (at (sh/exec-timeout 120 nil
+                                   (append (list "build/alien-lean" "--file" exp "--roots" roots "--module" "MrExtracted"
+                                                 "--out" (cat dir "/MrExtracted.lean")) args) "") 0)))))
+        (if (or (not ok) (null cl)) (progn (print-err "[FAIL] lean claims: cannot prepare the module with fuel") 1)
+          (let ((r (lc/run-claims
+                     (vm/make-MutantSuite "fuel" "4.36.0" "bench/verify/AlienPrelude.lean" src nil (cat dir "/roots.txt")
+                       "MrExtracted" "" "MrExtracted" (cat dir "/MrProof.lean") "" nil args nil (reverse ms))
+                     cl ms lean jobs)))
+            (if (equal (car r) "") (check (cdr r) (fuel-cases bound) 0)
+              (progn (print-err (cat "[FAIL] lean claims: module with fuel: " (car r))) 1))))))))
+
+;; Committed proof files with a second theorem that is false, each with what the clean control must say. The first theorem
+;; has a sound counterexample for its fault, which must not make up for the second one. Lean accepts each file with status 0.
+(def- bad-proofs () -> (list (list str))
+  (list (list "axiom" "axiom fake : False\ntheorem other : (1 : Int) = 2 := fake.elim\n" "may not contain: axiom")
+        (list "hidden sorry" "set_option warn.sorry false\ntheorem other : (1 : Int) = 2 := sorry\n" "may not contain: set_option warn.sorry")
+        (list "kernel off" "theorem other : (1 : Int) = 2 := by set_option debug.skipKernelTC true in decide +kernel\n"
+              "may not contain: set_option debug.skipKernelTC")
+        (list "native code" "theorem other : (2 : Nat) + 2 = 4 := by native_decide\n" "may not contain: native_decide")
+        (list "broken proof" "theorem other : (1 : Int) = 2 := by decide\n" "error")))
+(def- check-proofs ((lean str) (rows (list (list str)))) -> str (!io !fs !fs-ro !exec !actors !try)
+  (if (null rows) ""
+    (let* ((row (car rows))
+           (why (sh/with-temp-dir "bad-proof" (lambda ((dir str)) -> str (run-bad-proof lean dir (nth 1 row))))))
+      (if (and (s/contains why "committed proof") (s/contains why (nth 2 row))) (check-proofs lean (cdr rows))
+        (cat "a proof file with a false theorem passes (" (nth 0 row) "): " why)))))
+(def- run-bad-proof ((lean str) (dir str) (extra str)) -> str (!io !fs !fs-ro !exec !actors !try)
+  (let* ((src (cat dir "/mr.aln")) (exp (cat dir "/expanded.aln")) (args (list "--import-prelude" "--typed"))
+         (ms (list (vm/make-mutant "beside" "leaf_value" "(fx+ x 7)" "(fx+ x 8)"))) (cl (lc/parse-claims "(claims (cases (\"beside\" \"h\")))"))
+         (proof (cat "import AlienPrelude\nimport AlienTypedPrelude\nimport MrExtracted\nnamespace MrProof\n"
+                     "theorem leaf_value : MrExtracted.AlienNative.mr_leaf 1 = 8 := by rfl\n" extra "end MrProof\n"))
+         (ok (and (sh/write-atomic src "(module mr (export leaf)\n  (def leaf ((x i64)) -> i64 (fx+ x 7)))\n" 420)
+                  (sh/write-atomic (cat dir "/MrProof.lean") proof 420) (sh/write-atomic (cat dir "/roots.txt") "MrExtracted|x|x|mr/leaf\n" 420)
+                  (fx= 0 (at (sh/exec-timeout 120 nil (list "build/alien" "--expand-macros" "--file" src "--lib-dir" "lib" "--out" exp) "") 0))
+                  (fx= 0 (at (sh/exec-timeout 120 nil
+                               (append (list "build/alien-lean" "--file" exp "--roots" "mr/leaf" "--module" "MrExtracted"
+                                             "--out" (cat dir "/MrExtracted.lean")) args) "") 0)))))
+    (if (or (not ok) (null cl)) "cannot prepare the module"
+      (car (lc/run-claims
+             (vm/make-MutantSuite "bad" "4.36.0" "bench/verify/AlienPrelude.lean" src nil (cat dir "/roots.txt")
+               "MrExtracted" "" "MrExtracted" (cat dir "/MrProof.lean") "" nil args nil ms) cl ms lean 1)))))
+
+;; A gate of checked_refute.aln on a source that changed after its extraction was committed. The edit is no fault of the
+;; suite: the check for a time that goes back starts one packet late. The proofs and the counterexample of the selected
+;; fault are sound for the committed extraction, so only the comparison with a fresh one can refuse the run.
+(def- stale-gate-error ((lean str)) -> str (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "stale-gate"
+    (lambda ((dir str)) -> str
+      (let ((old "(> pkts 0)")
+            (copy (cat "mkdir -p \"$1/bench/verify\" && cp -R lib \"$1/lib\" && ln -s \"$PWD/build\" \"$1/build\" && "
+                       "cd bench/verify && cp -R *.aln Alien*.lean refute pcap_checked \"$1/bench/verify/\"")))
+        (bind ((ok bool) (text str))
+            (vm/replace-unique (sh/read-file-or "lib/checked_net_mods/pcap_checked.aln" "") old (s/replace-all old "pkts 0" "pkts 1"))
+          (if (not (and ok (fx= 0 (at (sh/exec-cmd (list "/bin/sh" "-c" copy "_" dir) "") 0))
+                        (sh/write-atomic (cat dir "/lib/checked_net_mods/pcap_checked.aln") text 420)))
+            "cannot prepare the stale source of a gate"
+            (let* ((r (sh/exec-timeout 900 nil
+                        (list "/bin/sh" "-c" "cd \"$1\" && shift && exec \"$@\"" "_" dir
+                              "build/alien-run" "--lib-dir" "lib" "--lib-dir" "bench/verify"
+                              "bench/verify/pcap_checked/test-pcap-mutants.aln" "--lean" lean "--jobs" "1"
+                              "--mutants-only" "--only" "P001_flag_allow_pcapng") ""))
+                   (out (cat (at r 1) (at r 2))) (want "the source no longer gives the committed PcapCheckedExtracted.lean"))
+              (if (and (fx= (at r 0) 1) (s/contains out want) (not (s/contains out "[PASS] pcap"))) ""
+                (cat "a gate accepts a committed extraction of another source, exit " (str (at r 0)) ": "
+                     (s/trunc out 600 "..."))))))))))
+
+;; The replay alone must refuse the helpers that the text check refuses.
+(def- check-redefined ((su vm/MutantSuite) (rd lc/Claims) (ms (list vm/MutantSpec)) (lean str) (jobs i64)) -> i64
+    (!io !fs !fs-ro !exec !actors !try)
+  (let ((r (lc/run-claims su (with-helpers rd (cat (string-join (redefinitions) "\n") "\n")) (specs (redefined) ms)
+             lean jobs)))
+    (cond ((not (equal (car r) "")) (print-err (cat "[FAIL] lean claims: " (car r))) 1)
+          ((fx= (check (cdr r) (redefined) 0) 0) 0) (t 1))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (bind ((ok bool) (opts vm/RunOpts) (err str)) (vm/parse-cli-opts (cdr (sys-argv)) 4)
+    (bind ((sok bool) (suite (? vm/MutantSuite)) (serr str))
+      (vm/parse-manifest (sh/read-file-or (cat (dir) "mutants.sexp") ""))
+      (bind ((found bool) (lean str) (ver str)) (vm/discover-lean (vm/RunOpts-lean-bin opts) "4.36.0")
+        (cond
+          ((not ok) (print-err err) 2)
+          ((or (not sok) (null suite)) (print-err serr) 1)
+          ((not found) (print-err (cat "[FAIL] lean claims: " ver)) 1)
+          (t (let* ((ms (vm/MutantSuite-mutants suite)) (proof (sh/read-file-or (vm/MutantSuite-proof-file suite) ""))
+                    (table (bad-tables (sh/read-file-or (cat (dir) "claims.sexp") "") ms proof))
+                    (cl (lc/parse-claims (claims-text (cases) ""))) (hole (admitted (cases) proof))
+                    (rd (lc/parse-claims (claims-text (redefined) ""))))
+               (cond
+                 ((not (equal table "")) (print-err (cat "[FAIL] lean claims: " table)) 1)
+                 ((or (null cl) (null rd)) (print-err "[FAIL] lean claims: test table") 1)
+                 ((not (equal (admitted-helper (redefinitions) rd proof) ""))
+                  (print-err (cat "[FAIL] lean claims: helpers may hold "
+                                  (admitted-helper (redefinitions) rd proof))) 1)
+                 ((not (equal (scan-error) "")) (print-err (cat "[FAIL] lean claims: " (scan-error))) 1)
+                 ((not (equal (limit-error) "")) (print-err (cat "[FAIL] lean claims: " (limit-error))) 1)
+                 ((not (equal hole "")) (print-err (cat "[FAIL] lean claims: the text check admits " hole)) 1)
+                 ((not (equal (check-proofs lean (bad-proofs)) "")) (print-err (cat "[FAIL] lean claims: " (check-proofs lean (bad-proofs)))) 1)
+                 ((not (equal (stale-gate-error lean) "")) (print-err (cat "[FAIL] lean claims: " (stale-gate-error lean))) 1)
+                 (t (print "[PASS] lean claims: a gate whose committed extraction is of another source is refused")
+                    (print (cat "[PASS] lean claims: " (str (len (bad-proofs))) " proof files with a false theorem beside a refuted one are refused"))
+                    (print "[PASS] lean claims: only an error inside the refutation counts as a failure on clean code")
+                    (print "[PASS] lean claims: every form of a public theorem counts, private ones do not")
+                    (print "[PASS] lean claims: a missing theorem or row, an unknown fault and a wrong form rejected")
+                    (print (cat "[PASS] lean claims: the text check alone refuses " (str (len (refused)))
+                                " forged or cut-off terms"))
+                    (print "[PASS] lean claims: a case above the memory limit never counts")
+                    (print "[PASS] lean claims: helpers may not declare instances, abbreviations or a second claim")
+                    (let ((r (lc/run-claims suite cl (specs (cases) ms) lean (vm/RunOpts-jobs opts)))
+                          (stale (stale-error suite cl (specs (cases) ms) lean)))
+                      (if (equal stale "")
+                        (print "[PASS] lean claims: a source that breaks a statement before any fault is refused"))
+                      (cond ((not (equal stale "")) (print-err (cat "[FAIL] lean claims: " stale)) 1)
+                            ((not (equal (car r) "")) (print-err (cat "[FAIL] lean claims: " (car r))) 1)
+                            ((not (fx= (check (cdr r) (cases) 0) 0)) 1)
+                            ((not (fx= (fx+ (check-fuel lean (vm/RunOpts-jobs opts) nil) (check-fuel lean (vm/RunOpts-jobs opts) t)) 0)) 1)
+                            (t (check-redefined suite rd ms lean (vm/RunOpts-jobs opts))))))))))))))

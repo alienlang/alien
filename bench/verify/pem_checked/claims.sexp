@@ -1,0 +1,115 @@
+;; Counterexamples: a fault of mutants.sexp, and an input for which the committed statement `h` of its theorem is false
+;; over the faulty source. Every public theorem has one. `!` is a premise that the kernel evaluates.
+;; bench/verify/refute/lean_claims.aln checks them.
+(claims
+  ;; These say that a loop ends within a given fuel, so only a fault that needs more fuel contradicts them.
+  (fuel-bounds
+    ("pem_match_str_loop_terminates_universal" "equal results for any two amounts of fuel above the bound")
+    ("pem_val_line64_ok_terminates_universal" "equal results for any two amounts of fuel above the bound")
+    ("pem_val_lines64_loop_terminates_universal" "equal results for any two amounts of fuel above the bound")
+    ("pem_dec4_flat_terminates_universal" "equal results for any two amounts of fuel above the bound")
+    ("pem_copy_str_loop_terminates_universal" "equal results for any two amounts of fuel above the bound")
+    ("pem_enc3_flat_terminates_universal" "equal results for any two amounts of fuel above the bound"))
+  (cases
+    ("P01_meta_new_slots_9" "h.1")
+    ("P02_meta_new_init_0" "h.2.1 0")
+    ("P03_meta_rc_small_9" "(h 0 [] 0 0 0 0 0 0 [0, 0, 0, 0, 0, 0, 0, 0, 0]!!!!!!!).2")
+    ("P04_meta_rc_small_0" "(h 0 [] 0 0 0 0 0 0 [0, 0, 0, 0, 0, 0, 0, 0, 0]!!!!!!!).2")
+    ("P05_val_into_bad_args_m2" "h.2.1 0 [] 0 0 16 0 0 0 [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]")
+    ("P06_val_bad_caps_m2" "(h 0 [] 0 0 16 0 0 0!!!!!!).1 [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]")
+    ("P07_flags_hi_16" "h.1 16")
+    ("P08_flags_lo_m1" "h.1 (-1)")
+    ("P09_flag_set_bit1_inv" "h.2.2.2.2.2.2.2.2.2.2.2.2.1")
+    ("P10_flag_set_bit2_inv" "h.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1")
+    ("P11_flag_set_inv" "h.2.2.1")
+    ("P12_flag_set_bit8_inv" "h.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1")
+    ("P13_b64_val_upper_off" "h.1 0")
+    ("P14_b64_val_lower_off" "h.1 26")
+    ("P15_b64_val_digit_off" "h.1 52")
+    ("P16_b64_val_plus_61" "h.1 62")
+    ("P17_b64_val_slash_62" "h.1 63")
+    ("P18_b64_char_upper_off" "h.1 0")
+    ("P19_b64_char_lower_off" "h.1 26")
+    ("P20_b64_char_digit_off" "h.1 52")
+    ("P21_b64_char_62_url" "h.1 62")
+    ("P22_b64_char_63_url" "h.1 63")
+    ("P23_pad_bits_1_mod2" "(h.1 2!!!).1")
+    ("P24_pad_bits_2_mod8" "(h.2.1 8!!!).1")
+    ("P25_pad_bits_hi_64" "h.2.2.2.2 1 64")
+    ("P26_step_pad_2_code_m9" "(h.2.1 1!!!).2.1")
+    ("P27_step_pad_1_code_m9" "(h.1 1!!!).2.1")
+    ("P28_step_pad_2_state_8" "(h.2.2.2.1 0!!!).2")
+    ("P29_label_mask_cert" "(h.2.2.2.2.1 2!!).2.2 1")
+    ("P30_label_mask_other" "(h.2.2.2.2.1 9!!).2.2 8")
+    ("P31_label_allowed_neg_mask" "h.2.2.1 (-1) 1")
+    ("P32_label_allowed_bit_inv" "(h.2.2.2.2.1 5!!).2.2 6")
+    ("P33_label_mask_crl_off" "(h.2.2.2.2.1 5!!).2.2 6")
+    ("P34_label_mask_ec_off" "(h.2.2.2.2.1 7!!).2.2 8")
+    ("P35_label_allowed_else_1" "h.2.2.1 1 0")
+    ("P36_classify_invalid_m6" "h.1 60 [] 0 0")
+    ("P38_match_cert_corrupt" "h.1")
+    ("P39_match_priv_key_corrupt" "h.2.1")
+    ("P40_end_label_mismatch_m6"
+      "(h [45, 45, 45, 45, 45, 69, 78, 68, 32, 65, 66, 45, 45, 45, 45, 45] 0 16 16 9 10 0 0 0 1000!!!!).2!")
+    ("P41_bytes_eq_drop_len_check"
+      "(h [45, 45, 45, 45, 45, 69, 78, 68, 32, 65, 66, 45, 45, 45, 45, 45] 0 16 16 9 10 0 0 0 1000!!!!).2!")
+    ("P42_validate_disallowed_m7"
+      "h 200 [45, 45, 45, 45, 45, 66, 69, 71, 73, 78, 32, 67, 69, 82, 84, 73, 70, 73, 67, 65, 84, 69, 45, 45, 45, 45,
+      45, 10, 65, 65, 65, 65, 10, 45, 45, 45, 45, 45, 69, 78, 68, 32, 67, 69, 82, 84, 73, 70, 73, 67, 65, 84, 69, 45,
+      45, 45, 45, 45, 10] 0 59 0 0 1000 1000")
+    ("P43_label_char_allow_lower" "h.2.2.2.2.2.1")
+    ("P44_pretext_printable_hi" "h.2.2.2.2.2.2.2.2.2.2.2.2.1")
+    ("P45_has_5_hyphens_4th" "h.2.2.2.2.2.2.2.2.1")
+    ("P46_begin_prefix_space" "h.2.2.2.2.2.2.2.2.1")
+    ("P47_end_prefix_space" "h.2.2.2.2.2.2.2.2.2.1")
+    ("P48_line_end_lf_only_code_m3" "h.2.2.2.2.1")
+    ("P49_line_end_allow_bare_cr" "h.2.2.2.1")
+    ("P50_line_next_lf_skip2" "h.2.2.2.2.2.2.2.2.1")
+    ("P51_line_next_crlf_skip1" "h.2.2.2.2.2.2.2.2.2.2.2.1")
+    ("P52_b64_line_step_pad_m9"
+      "(h.1 1!!!).2.2 [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+      0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 61] 54 0 0 0")
+    ("P53_b64_line_step_bad_char_m10" "h.2.2.2.2.2.2.2.2.2.2.2.1")
+    ("P54_val_max_pem_code_m1" "h.1 0 [0] 0 1 0 0 0 0")
+    ("P55_val_into_max_pem_0_code_m2" "h.2.1 0 [0] 0 1 2 0 0")
+    ("P57_max_fixnum_off" "h.1")
+    ("P58_add_bounded_drop_ovf" "(h.2.1 1 1152921504606846975).1")
+    ("P59_b64_dlen_allow_lt4" "(h.2.2.1 0 0).2")
+    ("P60_b64_dlen_allow_pad3" "(h.2.2.1 4 3).2")
+    ("P61_enc_size_allow_lbl_65" "(h.2.2.2.2.1 65 1).2")
+    ("P63_wrapper_valid_p_lt0" "(h 0 [] 0 0 0 0 0 0!!!!!!).2.1")
+    ("P64_wrapper_checked_lt0" "(h 0 [] 0 0 0 0 0 0!!!!!!).2.2.2")
+    ("P65_encode_into_write_on_err" "h 60 [] [] 0 0 (List.replicate 40 0) 0")
+    ("P66_decode_check_drop_dst_off"
+      "h.2 200 [45, 45, 45, 45, 45, 66, 69, 71, 73, 78, 32, 67, 69, 82, 84, 73, 70, 73, 67, 65, 84, 69, 45, 45, 45,
+      45, 45, 10, 65, 65, 65, 65, 10, 45, 45, 45, 45, 45, 69, 78, 68, 32, 67, 69, 82, 84, 73, 70, 73, 67, 65, 84, 69,
+      45, 45, 45, 45, 45, 10] 0 59 0 1 1000 1000 3 1")
+    ("P67_decode_eol_drop_cr" "h.2.2.2.2.2.2.2.2.1")
+    ("P68_write_5_hyphens_corrupt" "h.2.2.2.2.2.2.2.2.2.2")
+    ("P69_encode_tail1_pad_corrupt" "h.1")
+    ("P70_encode_tail2_pad_corrupt" "h.2.2.2.2.2.2.2.2.2.2")
+    ("P71_split_end_cap_m9"
+      "h.2.2.2 0 [45, 45, 45, 45, 45] 0 5 1 0 0 0 0 0 0 0 0 0 0 0 1 [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]")
+    ("P72_label_drop_interior_hyphen" "h.2.2.2.2.2.2.2.2.2.1")
+    ("P73_label_allow_leading_hyphen" "h.2.2.2.2.2 [0, 0, 0, 0, 45, 66] 4 6")
+    ("P74_fast_b64_line_drop_nprev" "h.1")
+    ("P75_fast_b64_line_drop_nq" "h.1")
+    ("P76_calc_full_lim_plus50" "h.2.2.1")
+    ("P77_val_lines64_drop_lf" "h.2.2.2.1")
+    ("P78_val_line64_ok_allow_64" "h.2.2.2.2.1")
+    ("P79_decode_body_fast_drop_cr" "h.2.2.2.2.2.2.1")
+    ("P80_dec_u32_at_v0_shift" "h.2.2.2.2.2.2.2.2.2.2")
+    ("P81_dec_u32_at_v3_shift" "h.2.2.2.2.2.2.2.2.2.2")
+    ("P82_dec4_flat_col_wrap" "h.2.2.2.2.2.2.2.2.2.2")
+    ("P83_enc3_flat_corrupt_lf" "h.2.2.2.2.2.2.2.2.2.2")
+    ("P84_validate_into_begin_line_error_keeps_meta"
+      "h 60 [0] (.int 0) (.int 1) (.int 0) (.int 0) (.int 1) (.int 0) [0, 0, 0, 1, 0, 0, 0, 0, 0, 0] [0, 0, 0, 0, 0, 0,
+      0, 0, 0, 0]!! 3")
+    ("P85_match_str_first_step_overruns_rem" "h [] 0 []! 1 0 1!!!! 1003 2")
+    ("P86_line64_ok_first_step_overruns_end" "h [] [] 1!! 1 0!!! 2 258")
+    ("P87_lines64_steps_by_one_byte" "h (List.replicate 210 10) (List.replicate 256 0) 65!! 65 0!!! 130 143")
+    ("P88_dec4_first_quad_overruns_lim"
+      "h (List.replicate 80 65) (List.replicate 256 0) 8!! 9 0 (.u8vec (List.replicate 80 0)) 0 0!!!!! 9 40")
+    ("P89_copy_str_first_byte_overruns_n" "h (List.replicate 20 65) 1!! 5 0 (.u8vec (List.replicate 20 0)) 0!!!! 2 20")
+    ("P90_enc3_first_quad_overruns_fse"
+      "h (List.replicate 60 65) (List.replicate 64 65) 3!! 5 0 (.u8vec (List.replicate 100 0)) 0 0!!!!! 4 40")))

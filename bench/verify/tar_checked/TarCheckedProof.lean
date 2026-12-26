@@ -1524,6 +1524,11 @@ private def badChkByte (k : Nat) : Int :=
   else if k = 151 then 48 else if k = 152 then 48 else if k = 153 then 49
   else if k = 155 then 32 else fileHdrByte k
 
+-- Valid header without device numbers (NUL fields), with data in the last four bytes (chksum=006100)
+private def lastByteHdrByte (k : Nat) : Int :=
+  if k = 150 then 54 else if k = 151 then 49 else if k = 152 || k = 153 then 48
+  else if k = 508 then 1 else if 329 <= k then 0 else fileHdrByte k
+
 /-- Public concrete witness: valid empty 1024-byte archive (`tar-validate = 1024`, `tar-valid? = true`)
     and valid file+dir entry headers (`check-ustar-magic = 1`, `validate-type-and-mode = 0`,
     `write-entry-row` stride-6 layout). -/
@@ -1606,11 +1611,13 @@ theorem witness_err_neg3_bad_magic :
 
 /-- Public concrete witness for error `-4` (header checksum mismatch rejected by `validate-hdr-core`). -/
 theorem witness_err_neg4_bad_checksum :
-    tar_checked_validate_hdr_core_typed (sparseBuf 512 badChkByte) 0 0 = -4 := by
-  unfold tar_checked_validate_hdr_core_typed tar_checked_tar_hdr_checksum_typed
-  rw [sparseBuf_len, sum_u8_4_loop_foldl _ 0 256 37, sum_u8_4_loop_foldl _ (0 + 156) _ 89]
-  simp only [sparseBuf_get]
-  rw [sparseBuf_eq]; decide +kernel
+    tar_checked_validate_hdr_core_typed (sparseBuf 512 badChkByte) 0 0 = -4 /\
+    tar_checked_validate_hdr_core_typed (sparseBuf 512 lastByteHdrByte) 0 0 = 1 := by
+  refine And.intro ?_ ?_ <;>
+    (unfold tar_checked_validate_hdr_core_typed tar_checked_tar_hdr_checksum_typed
+     rw [sparseBuf_len, sum_u8_4_loop_foldl _ 0 256 37, sum_u8_4_loop_foldl _ (0 + 156) _ 89]
+     simp only [sparseBuf_get]
+     rw [sparseBuf_eq]; decide +kernel)
 
 /-- Public concrete witness for error `-5` (base-256 `0x80` smuggling, non-octal `'8'`,
     negative sign `'-'`, and zero-width field). -/
@@ -1644,7 +1651,8 @@ theorem witness_err_neg7_tar_slip_paths :
     tar_checked_tar_path_safe_p_typed (strBytes "a/../b") 0 6 = false /\
     tar_checked_tar_path_safe_p_typed (strBytes "a\\b") 0 3 = false /\
     tar_checked_tar_path_safe_p_typed (strBytes "C:x") 0 3 = false /\
-    tar_checked_validate_entry_paths_and_links_typed (sparseBuf 512 dirHdrByte) 0 53 1 (-1) 0 = -7 := by
+    tar_checked_validate_entry_paths_and_links_typed (sparseBuf 512 dirHdrByte) 0 53 1 (-1) 0 = -7 /\
+    tar_checked_validate_entry_paths_and_links_typed (sparseBuf 512 dirHdrByte) 0 53 0 (-1) 0 = 0 := by
   have hup : tar_checked_validate_ustar_path_typed (sparseBuf 512 dirHdrByte) 0 53 = 0 := by
     rw [sparseBuf_eq]; decide +kernel
   unfold tar_checked_validate_entry_paths_and_links_typed; rw [hup]; decide +kernel

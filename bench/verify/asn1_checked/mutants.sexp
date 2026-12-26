@@ -102,4 +102,7 @@
     ("A58_i64_neg_magnitude_off_by_one" "asn1_encode_i64_guarded_61_correspondence"
       "(m (if neg (- -1 v) v))" "(m (if neg (- 0 v) v))")
     ("A59_i64_checked_rejects_10_bytes" "asn1_encode_i64_checked_guarded_61_correspondence"
-      "(if (or (< sz 3) (> sz 10))" "(if (or (< sz 3) (> sz 9))"))))
+      "(if (or (< sz 3) (> sz 10))" "(if (or (< sz 3) (> sz 9))")
+    ("A60_walk_end_off_by_one" "asn1_walk_loop_der_tree_sound"
+      "(if (= top 0)\n           (st-ret st pos)" "(if (= top 0)\n           (st-ret st (+ pos 1))")
+    ("A61_primitive_root_returns_start" "asn1_validate_der_tree_sound" "(st-ret st elem-end)" "(st-ret st off)"))))

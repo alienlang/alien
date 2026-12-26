@@ -1,0 +1,41 @@
+;; Counterexamples: a fault of mutants.sexp, and an input for which the committed statement `h` of its theorem is false
+;; over the faulty source. Every public theorem has one. `!` is a premise that the kernel evaluates.
+;; bench/verify/refute/lean_claims.aln checks them.
+(claims
+  (cases
+    ("M01_cbor_canon_ai24_thresh" "h 24 0 23")
+    ("M02_cbor_canon_ai25_thresh" "h 25 0 255")
+    ("M03_cbor_canon_ai26_thresh" "h 26 0 65535")
+    ("M04_cbor_canon_ai27_hi0" "h 27 0 0")
+    ("M05_cbor_simple_below32" "h 24 24")
+    ("M08_cbor_f32_allow_zero" "(h 26 0 0).1!")
+    ("M12_cbor_utf8_overlong_c0" "(h [192,128] 0 2 2!).1!")
+    ("M13_cbor_utf8_e0_overlong" "h [224, 149, 128] 0 3 3")
+    ("M16_cbor_bytes_lt_dup_key" "(h 0 [] 0 0 0 0 0!!!!!!!!!).1!")
+    ("M17_cbor_head_size_24" "((h 0 24).1!).2.1")
+    ("M18_cbor_encode_head_be16" "(h [0,0,0] 0 3 0 0 256 true!!!!!!!!!).2.1")
+    ("M19_cbor_decode_reserved_ai" "h [126] 0 1 false")
+    ("M20_cbor_decode_ai31_mt0" "h [0, 0, 0, 31] 3 4 false")
+    ("M21_cbor_encode_simple_24_31" "(h [0, 0] 0 24!!).1")
+    ("M22_cbor_encode_text_no_utf8" "h [0,0] [255] 0 0 1")
+    ("M23_cbor_map_key_order_skip" "h [1,1] ((List.replicate 6 0) ++ [18,0,1,1,0,0]) 2 1 4 0")
+    ("M24_cbor_val_exact_trailing" "h [0, 0] [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] 0 2 1 1 false true")
+    ("C25_cbor_allow_nested_indef_chunk" "(h [127] [0, 0, 0, 0, 0] 0 1 3 1!!!!!!).1")
+    ("C26_cbor_chunk_mt_mismatch" "(h [0] [0, 0, 0, 0, 0] 0 1 2 1!!!!!!).2.1")
+    ("C28_cbor_map_items_not_pairs" "(h [162, 0, 0] [0, 0, 0, 0, 0, 0] 0 3 0 1 1 false!!!!!!!).1")
+    ("C29_cbor_odd_indef_map_break"
+      "(h [0, 0, 0, 0, 255] [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 71, 0, 0, 0, 0, 0] 4 5 3 1 1
+      false!!!!!!!).2")
+    ("C30_cbor_neg_zero_flag_32769" "h.1")
+    ("C31_cbor_sz_hash_no_norm" "(h [249,0,0,249,128,0] (List.replicate 40 0) 0 3 3 6 1 10 0 0 0 0 0 0 0 0 0 0).1")
+    ("M32_cbor_utf8_bad_range_true" "((h [] 0 1).1!).2.2.1")
+    ("M33_cbor_bytes_lt_bad_range_true" "((h [] 0 1 0 1).1!).2.2.1")
+    ("M34_cbor_bytes_lt_accepts_equal" "(h [1] 0 1)")
+    ("M35_cbor_head_into_next" "(h [5] 0 1 true (List.replicate 12 (0 : Int))!).2.1")
+    ("M36_cbor_sz_dup_error_lost" "h [] [0, 0, 0, 0, 0, 1, 243, 60, 0, 0, 1, 0] 0 1 0 0")
+    ("M37_cbor_mt7_reserved_code" "(h 28 0 0 1 true).2.2.2")
+    ("M38_cbor_with_stack_wrong_slot" "(h [31] 0 1 4 10 true!!!!!!).1")
+    ("M39_cbor_head_simple_code" "h [248,0] 0 2")
+    ("M40_cbor_stack_len_bad_depth" "(h [] [] 0 0 0 0 true true).1.2")
+    ("M41_cbor_sz_flag_default" "(h [0,0,0] 0 3 7 25 5!!!).1")
+    ("M42_cbor_sz_loop_no_zero_norm" "(h [] 0 0 0 0 0).2.2.2.2.2.2")))

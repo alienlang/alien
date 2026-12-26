@@ -149,4 +149,6 @@
     ("J78_split_status_one" "jwt_rfc7515_appendix_a1_exact" "(t (JwtSplitRes d1 d2 0))" "(t (JwtSplitRes d1 d2 1))")
     ("J79_large_hdr_cap_rejects" "jwt_compact_cap_monotone"
       "((or (> hdr-dlen max-hdr) (> pay-dlen max-pay))\n                                  (scratch-set-rc scratch -11))"
-      "((or (> hdr-dlen max-hdr) (> pay-dlen max-pay) (> max-hdr 1000000))\n                                  (scratch-set-rc scratch -11))"))))
+      "((or (> hdr-dlen max-hdr) (> pay-dlen max-pay) (> max-hdr 1000000))\n                                  (scratch-set-rc scratch -11))")
+    ("J80_compact_scratch_from_shorter_part" "jwt_compact_scratch_sizing_exact"
+      "(if (> pay-dlen hdr-dlen) pay-dlen hdr-dlen)" "(if (> pay-dlen hdr-dlen) hdr-dlen pay-dlen)"))))

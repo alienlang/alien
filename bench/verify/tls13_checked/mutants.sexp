@@ -225,4 +225,5 @@
     ("T106_early_data_ch_ee_1byte" "tls13_validate_ext_body_sound"
       "(if (= ctx 5) (= (- dend dstart) 4) (= (- dend dstart) 0))" "(if (= ctx 5) (= (- dend dstart) 4) (= (- dend dstart) 1))")
     ("T107_early_data_ch_ee_any_len" "tls13_validate_ext_body_sound"
-      "(if (= ctx 5) (= (- dend dstart) 4) (= (- dend dstart) 0))" "(if (= ctx 5) (= (- dend dstart) 4) t)"))))
+      "(if (= ctx 5) (= (- dend dstart) 4) (= (- dend dstart) 0))" "(if (= ctx 5) (= (- dend dstart) 4) t)")
+    ("T108_seen_clear_keeps_old_bits" "tls13_seen_clear_empty" "(seen-clear-loop st 0 2187)" "st"))))

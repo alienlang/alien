@@ -42,8 +42,8 @@
       "(and (>= n 0) (>= start 0) (<= start end) (<= end n))" "(and (>= n 0) (>= start 0) (< start end) (<= end n))")
     ("T18_bounds_allow_oob1" "tar_validate_bad_flags_and_bounds_rejected"
       "(and (>= n 0) (>= start 0) (<= start end) (<= end n))" "(and (>= n 0) (>= start 0) (<= start end) (<= end (+ n 1)))")
-    ("T19_max_entry_allow_ovf1" "tar_validate_bad_flags_and_bounds_rejected"
-      "(< max-entry-bytes 0) (> max-entry-bytes (max-fixnum))" "(< max-entry-bytes 0) (> max-entry-bytes (+ (max-fixnum) 1))")
+    ("T19_max_entry_reject_max" "tar_validate_bad_flags_and_bounds_rejected"
+      "(> max-entry-bytes (max-fixnum))" "(> max-entry-bytes (- (max-fixnum) 1))")
     ("T20_valid_p_ge_neg1" "tar_validate_bad_flags_and_bounds_rejected"
       "(>= (tar-validate buf start end flags max-entries max-entry-bytes max-total-bytes) 0)"
       "(>= (tar-validate buf start end flags max-entries max-entry-bytes max-total-bytes) -1)")
@@ -119,18 +119,20 @@
       "((not (= chk (tar-hdr-checksum buf hdr))) -4)" "((not (= chk (tar-hdr-checksum buf hdr))) -5)")
     ("T59_chksum_init_zero_no_blank" "witness_err_neg4_bad_checksum"
       "(let ((s1 (sum-u8-4-loop buf hdr-off 256 37)))" "(let ((s1 (sum-u8-4-loop buf hdr-off 0 37)))")
-    ("T60_chksum_skip_tail_89" "witness_err_neg10_max_entries"
+    ("T60_chksum_skip_tail_89" "witness_err_neg4_bad_checksum"
       "(sum-u8-4-loop buf (+ hdr-off 156) s1 89)" "(sum-u8-4-loop buf (+ hdr-off 156) s1 88)")
     ("T61_octal_reject_uid0" "witness_err_neg10_max_entries"
       "(< (parse-octal-field buf (+ hdr 108) 8 nil) 0)" "(<= (parse-octal-field buf (+ hdr 108) 8 nil) 0)")
-    ("T62_get_u8_skip_idx0" "witness_err_neg5_bad_octal_and_base256"
+    ("T62_get_u8_skip_idx0" "witness_err_neg10_max_entries"
       "(if (and (>= i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0)" "(if (and (> i 0) (< i (u8-vec-len buf))) (u8-vec-ref buf i) 0)")
     ("T63_pax_noflag_err_neg9" "tar_pax_forbidden_without_flag" "((not (flag-set? flags 2)) -6)" "((not (flag-set? flags 2)) -9)")
     ("T64_pax_allow_without_flag" "tar_pax_forbidden_without_flag" "((not (flag-set? flags 2)) -6)" "((not (flag-set? flags 2)) 0)")
     ("T65_pax_allow_chained" "tar_pax_forbidden_without_flag" "(has-pax -9)" "(has-pax 0)")
     ("T66_pax_chained_err_neg6" "tar_pax_forbidden_without_flag" "(has-pax -9)" "(has-pax -6)")
     ("T67_pax_key_path_corrupt" "witness_safe_pax_with_flag" "(= (get-u8 buf (+ kpos 3)) 104))" "(= (get-u8 buf (+ kpos 3)) 105))")
-    ("T68_pax_allow_unknown_key" "witness_err_neg9_pax_violations" "(if (or (= kid 0)" "(if (or (= kid -1)")
+    ("T68_pax_refused_record_code" "witness_err_neg9_pax_violations"
+      "(not (validate-pax-value buf kid vpos vlen)))\n                     -9"
+      "(not (validate-pax-value buf kid vpos vlen)))\n                     -6")
     ("T69_pax_skip_val_check" "witness_err_neg9_pax_violations" "(not (validate-pax-value buf kid vpos vlen)))" "nil)")
     ("T70_pax_vpos_off_by_one" "witness_safe_pax_with_flag" "(vpos (+ eq 1))" "(vpos eq)")
     ("T71_pax_vlen_include_lf" "witness_safe_pax_with_flag" "(vlen (- (- rend 1) vpos))" "(vlen (- rend vpos))")
@@ -165,7 +167,7 @@
     ("T86_enc_eof_into_corrupt_dst" "tar_encoders_error_leave_dst_untouched"
       "(if (< (tar-encode-eof-check (u8-vec-len dst) dst-off) 0)\n      dst"
       "(if (< (tar-encode-eof-check (u8-vec-len dst) dst-off) 0)\n      (put-u8 dst dst-off 0)")
-    ("T87_octal_reject_nul_devmajor" "witness_err_neg10_max_entries"
+    ("T87_octal_reject_nul_devmajor" "witness_err_neg4_bad_checksum"
       "(< (parse-octal-field buf (+ hdr 329) 8 t) 0)" "(< (parse-octal-field buf (+ hdr 329) 8 nil) 0)")
     ("T88_dir_trailing_slash_wrong_tf" "witness_err_neg7_tar_slip_paths"
       "((and (= tflag 53) (> nlen 1) (= (get-u8 buf (+ pos (- nlen 1))) 47))"
@@ -316,4 +318,13 @@
       "(if (<= rem 0)\n      (device-key? key)" "(if (<= rem 0)\n      nil")
     ("T154_device_check_dropped" "witness_windows_device_names"
       "(link-safe-loop buf pos 0 llen)\n         (not (path-device-loop buf pos 0 nil llen))"
-      "(link-safe-loop buf pos 0 llen)"))))
+      "(link-safe-loop buf pos 0 llen)")
+    ("T155_chksum_accepts_smaller" "witness_err_neg4_bad_checksum"
+      "((not (= chk (tar-hdr-checksum buf hdr))) -4)" "((> chk (tar-hdr-checksum buf hdr)) -4)")
+    ("T156_octal_empty_field_code" "witness_err_neg5_bad_octal_and_base256" "((<= width 0) -5)" "((<= width 0) -4)")
+    ("T157_device_check_symlink_only" "tar_link_safe_rejects_windows_device"
+      "(not (path-device-loop buf pos 0 nil llen))" "(or (not is-sym) (not (path-device-loop buf pos 0 nil llen)))")
+    ("T158_device_scan_reads_nothing" "tar_link_safe_rejects_every_legacy_port_name"
+      "(stem-not-utf8? buf (+ i 1) 0 (- rem 1))" "(stem-not-utf8? buf (+ i 1) 0 0)")
+    ("T159_device_scan_starts_inside" "tar_link_safe_rejects_port_before_non_utf8"
+      "(stem-not-utf8? buf (+ i 1) 0 (- rem 1))" "(stem-not-utf8? buf (+ i 1) 1 (- rem 1))"))))

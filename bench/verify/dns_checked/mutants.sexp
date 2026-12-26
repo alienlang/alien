@@ -129,4 +129,6 @@
       "(< rdlen 0) (>= rdlen 65535)\n            (not (ce/check-lit-span (u8-vec-len out) wp (+ nlen 10))))")
     ("D50_dns_msg_oversize_code" "dns_validate_message_rejects_trunc_and_oversize"
       "((> n max-bytes)\n         (DnsMsgScanRes 0 0 0 0 0 0 -1 -2))"
-      "((> n max-bytes)\n         (DnsMsgScanRes 0 0 0 0 0 0 -1 -4))"))))
+      "((> n max-bytes)\n         (DnsMsgScanRes 0 0 0 0 0 0 -1 -4))")
+    ("D51_dns_msg_truncated_code" "dns_validate_message_rejects_trunc_and_oversize"
+      "((< n 12)\n         (DnsMsgScanRes 0 0 0 0 0 0 -1 -1))" "((< n 12)\n         (DnsMsgScanRes 0 0 0 0 0 0 -1 -2))"))))

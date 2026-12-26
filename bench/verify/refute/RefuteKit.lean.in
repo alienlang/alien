@@ -1,0 +1,611 @@
+/-
+  RefuteKit: evaluation of a closed statement by the kernel, for the checked counterexamples of lean_claims.aln.
+  This is part of the test harness, not a proof about shipped code. Its tactics only propose proof terms: the kernel
+  checks every result, and the caller requires an axiom report with nothing but the standard axioms.
+  The gate for proof files refuses metaprograms, so this is no .lean file: lean_claims.aln copies it into its workspace.
+-/
+import Lean
+import AlienPrelude
+
+namespace RefuteKit
+open Lean Meta Elab
+
+/-- The value model for statements that hold for every model. -/
+instance model : AlienPrelude.AValModel :=
+  { unmodelled := fun _ _ => .nil, isPid := fun _ => false, isUnmodelledTag := fun _ _ => false }
+
+def all (n : Nat) (a : Int) (P : Int -> Prop) [DecidablePred P] : Bool :=
+  match n with
+  | 0 => true
+  | n + 1 => decide (P a) && all n (a + 1) P
+
+theorem all_iff (P : Int -> Prop) [DecidablePred P] :
+    forall (n : Nat) (a : Int), all n a P = true <-> forall i : Int, a <= i -> i < a + n -> P i := by
+  intro n
+  induction n with
+  | zero => intro a; simp only [all, true_iff]; intro i h0 h1; omega
+  | succ n ih =>
+    intro a
+    simp only [all, Bool.and_eq_true, decide_eq_true_eq, ih]
+    constructor
+    . intro h i h0 h1
+      by_cases e : i = a
+      . rw [e]; exact h.1
+      . exact h.2 i (by omega) (by omega)
+    . intro h
+      exact .intro (h a (by omega) (by omega)) (fun i h0 h1 => h i (by omega) (by omega))
+
+/-- Some example buffers are chosen by length and content. Such a choice equals an ordinary
+    list, which the kernel can run. -/
+theorem chosen_list (n : Nat) (f : Nat -> Int)
+    (h : Exists fun xs : List Int => xs.length = n /\ forall i, i < n -> xs[i]? = some (f i)) :
+    Classical.choose h = (List.range n).map f := by
+  have s := Classical.choose_spec h
+  apply List.ext_getElem?
+  intro i
+  by_cases hi : i < n
+  . rw [s.2 i hi]; simp [hi]
+  . rw [List.getElem?_eq_none (by rw [s.1]; omega), List.getElem?_eq_none (by simp; omega)]
+
+/-- Entry of a buffer that is chosen by length alone. A result that depended on one would not reduce in the kernel. -/
+noncomputable def slot (n : Nat) (h : Exists fun xs : List Int => xs.length = n) (i : Nat) : Int :=
+  (Classical.choose h).getD i 0
+
+theorem chosen_slots (n : Nat) (h : Exists fun xs : List Int => xs.length = n) :
+    Classical.choose h = (List.range n).map (slot n h) := by
+  have s := Classical.choose_spec h
+  apply List.ext_getElem?
+  intro i
+  by_cases hi : i < n
+  . simp [slot, hi, s]
+  . rw [List.getElem?_eq_none (by rw [s]; omega), List.getElem?_eq_none (by simp; omega)]
+
+/-- A claim about all integers that can only fail inside a range, such as one about the bytes of a span. -/
+@[reducible] def within (a b : Int) (B : Int -> Prop) [DecidablePred B] (out : forall i, i < a \/ b <= i -> B i) :
+    Decidable (forall i, B i) :=
+  decidable_of_iff (all (b - a).toNat a B = true) (by
+    rw [all_iff]
+    constructor
+    . intro h i
+      by_cases h0 : i < a \/ b <= i
+      . exact out i h0
+      . exact h i (by omega) (by omega)
+    . intro h i _ _; exact h i)
+
+/-- A conclusion that mentions the proof of its premise. -/
+@[reducible] def dependent (p : Prop) (q : p -> Prop) (dp : Decidable p) (dq : forall h, Decidable (q h)) :
+    Decidable (forall h, q h) :=
+  match dp with
+  | isFalse h => isTrue fun k => absurd k h
+  | isTrue h => match dq h with
+    | isTrue k => isTrue fun _ => k
+    | isFalse k => isFalse fun f => k (f h)
+
+/-- Bounds `(lower, upper)` that the premises of `e` put on `i`; the upper one is exclusive. -/
+partial def bounds (i e : Expr) (lo hi : Option Expr) : Prod (Option Expr) (Option Expr) :=
+  let free (a : Expr) := !a.containsFVar i.fvarId! && !a.hasLooseBVars
+  let next (a : Expr) := mkIntAdd a (mkIntLit 1)
+  match e with
+  | .forallE _ p b _ =>
+    let (l, u) := match p.getAppFnArgs with
+      | (``LE.le, #[_, _, a, b]) | (``GE.ge, #[_, _, b, a]) =>
+        if b == i && free a then (some a, none) else if a == i && free b then (none, some (next b)) else (none, none)
+      | (``LT.lt, #[_, _, a, b]) | (``GT.gt, #[_, _, b, a]) =>
+        if b == i && free a then (some (next a), none) else if a == i && free b then (none, some b) else (none, none)
+      | _ => (none, none)
+    bounds i b (lo <|> l) (hi <|> u)
+  | _ => (lo, hi)
+
+/-- Decision procedure for `e`. Definitions are unfolded only where Lean finds no instance, and a `match` is reduced
+    by the kernel. Whatever this builds, the kernel checks it against `e` itself. -/
+partial def procedure (e : Expr) : MetaM Expr := do
+  let e <- instantiateMVars e
+  match e with
+  | .mdata _ b => procedure b
+  | .letE _ _ v b _ => procedure (b.instantiate1 v)
+  | .forallE n t b bi =>
+    if <- isProp t then
+      if b.hasLooseBVars then
+        let p <- procedure t
+        return <- withLocalDecl n bi t fun x => do
+          let q <- mkLambdaFVars #[x] (<- procedure (b.instantiate1 x))
+          mkAppOptM ``dependent #[t, <- mkLambdaFVars #[x] (b.instantiate1 x), p, q]
+      return <- mkAppOptM ``instDecidableForall #[t, b, <- procedure t, <- procedure b]
+    if let .some i <- (try trySynthInstance (<- mkAppM ``Decidable #[e]) catch _ => pure .none) then return i
+    if t.isConstOf ``Int then
+      return <- withLocalDecl n bi t fun x => do
+        let body := b.instantiate1 x
+        let (some lo, some hi) := bounds x body none none | throwError "no range for {n} in{indentExpr e}"
+        let pred <- mkLambdaFVars #[x] body
+        let dec <- mkLambdaFVars #[x] (<- procedure body)
+        let head <- mkAppOptM ``within #[lo, hi, pred, dec]
+        let out <- mkFreshExprMVar (<- inferType head).bindingDomain!
+        let (_, g) <- out.mvarId!.intros
+        g.withContext do
+          let some g <- g.falseOrByContra | return ()
+          g.withContext do Tactic.Omega.omega (<- getLocalHyps).toList g
+        return mkApp head (<- instantiateMVars out)
+    throwError "cannot decide{indentExpr e}"
+  | _ =>
+    match e.getAppFnArgs with
+    | (``And, #[a, b]) => return <- mkAppOptM ``instDecidableAnd #[a, b, <- procedure a, <- procedure b]
+    | (``Or, #[a, b]) => return <- mkAppOptM ``instDecidableOr #[a, b, <- procedure a, <- procedure b]
+    | (``Not, #[a]) => return <- mkAppOptM ``instDecidableNot #[a, <- procedure a]
+    | (``Iff, #[a, b]) => return <- mkAppOptM ``instDecidableIff #[a, b, <- procedure a, <- procedure b]
+    | _ => pure ()
+    if let .some i <- (try trySynthInstance (<- mkAppM ``Decidable #[e]) catch _ => pure .none) then return i
+    if (<- matchMatcherApp? e).isSome || e.isAppOf ``ite || e.isAppOf ``dite then
+      if !e.hasFVar then return <- procedure (<- ofExceptKernelException (Kernel.whnf (<- getEnv) (<- getLCtx) e))
+    let r <- whnfCore e
+    if r != e then return <- procedure r
+    match <- unfoldDefinition? e with
+    | some r => procedure r
+    | none => throwError "cannot decide{indentExpr e}"
+
+/-- Noncomputable definitions of buffers that `e` uses. -/
+def buffers (e : Expr) : MetaM (List Name) := do
+  let env <- getEnv
+  return e.getUsedConstants.toList.filter fun c => isNoncomputable env c && match env.find? c with
+    | some (.defnInfo d) => d.type.getForallBody == mkApp (mkConst ``List [.zero]) (mkConst ``Int)
+    | _ => false
+
+/-- `e` with every chosen buffer written as a list, and the proof that this changes nothing. -/
+partial def plain (e : Expr) : MetaM (Prod Expr (Option Expr)) := do
+  let e <- instantiateMVars e
+  let names <- buffers e
+  if names.isEmpty && !e.getUsedConstants.contains ``Classical.choose then return (e, none)
+  let mut thms : SimpTheorems := {}
+  for n in names do thms <- thms.addDeclToUnfold n
+  for n in [``chosen_list, ``chosen_slots] do thms <- thms.addConst n
+  let ctx <- Simp.mkContext { zeta := false, decide := false } (simpTheorems := #[thms])
+    (congrTheorems := <- getSimpCongrTheorems)
+  let (r, _) <- simp e ctx
+  if r.expr == e then return (e, none)
+  let (e2, h2) <- plain r.expr
+  match r.proof?, h2 with
+  | some a, some b => return (e2, some (<- mkEqTrans a b))
+  | some a, none => return (e2, some a)
+  | none, b => return (e2, b)
+
+/-- Proof of `e`, or of its negation when `yes` is false, by kernel evaluation. -/
+def decided (e0 : Expr) (yes : Bool) : MetaM Expr := do
+  let (e, same) <- plain e0
+  let i <- procedure e
+  let b := mkConst (if yes then ``Bool.true else ``Bool.false)
+  let c := if yes then ``of_decide_eq_true else ``of_decide_eq_false
+  let r := mkApp3 (mkConst ``Eq [.one]) (mkConst ``Bool) (mkApp2 (mkConst ``Decidable.decide) e i) b
+  let aux <- mkAuxLemma [] r (mkApp2 (mkConst ``Eq.refl [.one]) (mkConst ``Bool) b)
+  let p := mkApp3 (mkConst c) e i (mkConst aux)
+  match same with
+  | none => return p
+  | some h => if yes then mkEqMPR h p else mkEqMPR (<- mkCongrArg (mkConst ``Not) h) p
+
+/-- The truth value of `e`, when Lean can decide it and the kernel can evaluate the decision. -/
+def truth? (e : Expr) : MetaM (Option Bool) := do
+  if e.hasFVar || e.hasMVar then return none
+  try
+    let e := (<- plain e).1
+    let d := mkApp2 (mkConst ``Decidable.decide) e (<- procedure e)
+    let v <- ofExceptKernelException (Kernel.whnf (<- getEnv) {} d)
+    return if v.isConstOf ``Bool.true then some true else if v.isConstOf ``Bool.false then some false else none
+  catch _ => return none
+
+/-- A closed list of integers as a literal. -/
+partial def literal (e : Expr) : MetaM Expr := do
+  if e.hasFVar || e.hasMVar then return e
+  if (<- inferType e) != mkApp (mkConst ``List [.zero]) (mkConst ``Int) then return e
+  let rec go (e : Expr) (acc : List Expr) : MetaM (List Expr) := do
+    let e <- ofExceptKernelException (Kernel.whnf (<- getEnv) {} e)
+    if e.isAppOfArity ``List.cons 3 then
+      let x <- ofExceptKernelException (Kernel.whnf (<- getEnv) {} e.appFn!.appArg!)
+      let x := match x.getAppFnArgs with
+        | (``Int.ofNat, #[.lit (.natVal n)]) => mkIntLit n
+        | _ => x
+      go e.appArg! (x :: acc)
+    else return acc.reverse
+  mkListLit (mkConst ``Int) (<- go e [])
+
+/-- Head normal form of closed data. -/
+def reduced (e : Expr) : MetaM Expr := do
+  if e.hasFVar || e.hasMVar then return e
+  ofExceptKernelException (Kernel.whnf (<- getEnv) {} e)
+
+/-- `forall x (e : a = x) .., F .. x .. -> goal` for the argument positions `at_`. -/
+partial def named (f goal : Expr) (at_ : Array Nat) (k : Nat) (args bound : Array Expr) : MetaM Expr := do
+  if k = at_.size then return <- mkForallFVars bound (<- mkArrow (mkAppN f args) goal)
+  let a := args[at_[k]!]!
+  withLocalDeclD `x (<- inferType a) fun x => do
+    withLocalDeclD `e (<- mkEq a x) fun e => named f goal at_ (k + 1) (args.set! at_[k]! x) (bound ++ #[x, e])
+
+mutual
+/-- Close a goal whose hypotheses contradict each other on concrete data: evaluate what is closed, take apart what is
+    not. This refutes a derivation of an inductive specification, or a result that would have to equal another
+    structure. -/
+partial def impossible (g : MVarId) (fuel : Nat) : MetaM Unit := g.withContext do
+  if fuel = 0 then throwError "too many steps:{indentD g}"
+  let mut rest : Array LocalDecl := #[]
+  let mut g := g
+  for d in (<- getLCtx) do
+    if d.isImplementationDetail then continue
+    let t <- instantiateMVars d.type
+    if !(<- isProp t) then continue
+    match <- truth? t with
+    | some false => g.assign (<- mkFalseElim (<- g.getType) (mkApp (<- decided t false) d.toExpr)); return ()
+    | some true => g <- g.tryClear d.fvarId
+    | none => rest := rest.push d
+  -- Equations first: they fix the unknowns that the other hypotheses mention.
+  let known (d : LocalDecl) : Bool := match d.type.eq? with
+    | some (_, a, b) => !a.hasFVar || !b.hasFVar
+    | none => false
+  for d in rest.filter known ++ rest.filter (!known .) do
+    let some (ty, a, b) := (<- instantiateMVars d.type).eq? | continue
+    if a.isFVar || b.isFVar then
+      if let some (_, h) <- substCore? g d.fvarId (symm := b.isFVar) then return <- impossible h (fuel - 1)
+      if let some (_, h) <- substCore? g d.fvarId (symm := !b.isFVar) then return <- impossible h (fuel - 1)
+    let a <- reduced a
+    let b <- reduced b
+    let data := !ty.isConstOf ``Int && !ty.isConstOf ``Nat
+    if data && (<- isConstructorApp? a).isSome && (<- isConstructorApp? b).isSome then
+      let (h, k) <- (<- g.assert `h (<- mkEq a b) d.toExpr).intro1
+      match <- injection (<- k.tryClear d.fvarId) h with
+      | .solved => return ()
+      | .subgoal k _ _ => return <- impossible k (fuel - 1)
+  -- `8 = a + b` fixes the sum wherever it occurs.
+  for d in rest do
+    let some (_, a, b) := (<- instantiateMVars d.type).eq? | continue
+    let u := if a.hasFVar then a else b
+    if a.hasFVar == b.hasFVar || u.isFVar then continue
+    let uses <- rest.filterM fun d => return d.toExpr != u && ((<- instantiateMVars d.type).find? (. == u)).isSome
+    if uses.size > 1 then
+      let (_, _, h) <- g.generalizeHyp #[{ expr := u, xName? := `x, hName? := `e }] (uses.map fun d => d.fvarId)
+      return <- impossible h (fuel - 1)
+  -- Linear arithmetic over what is known so far ends most descents into a recursive specification.
+  let start <- saveState
+  try
+    if let some k <- g.falseOrByContra then k.withContext do Tactic.Omega.omega (<- getLocalHyps).toList k
+    return ()
+  catch _ => start.restore
+  -- Small facts before derivations, and derivations about known positions before those about unknown ones.
+  let cost (d : LocalDecl) : Nat :=
+    let logic := #[``And, ``Or, ``Exists, ``Iff].any fun c => d.type.isAppOf c
+    (if logic then 0 else 100) + (collectFVars {} d.type).fvarIds.size
+  for d in rest.qsort (fun a b => cost a < cost b) do
+    if let some h <- step g d then return <- h.forM (impossible . (fuel - 1))
+  if let some h <- split g then return <- h.forM (impossible . (fuel - 1))
+  throwError "no contradiction in{indentD g}"
+
+/-- Try the least value of an unknown that has a closed lower and upper bound: `i = a`, or else `a + 1 <= i`. -/
+partial def split (g : MVarId) : MetaM (Option (List MVarId)) := g.withContext do
+  let int := mkConst ``Int
+  let value (e : Expr) : MetaM (Option Int) := do
+    if e.hasFVar || e.hasMVar then return none
+    let whnf (e : Expr) := do ofExceptKernelException (Kernel.whnf (<- getEnv) {} e)
+    let v <- whnf e
+    let .lit (.natVal n) <- whnf v.appArg! | return none
+    return if v.isAppOf ``Int.ofNat then some n else if v.isAppOf ``Int.negSucc then some (Int.negSucc n) else none
+  let rel (strict : Int) (a b : Expr) : Expr := if strict = 0 then mkIntLE a b else mkIntLT a b
+  let mut lo : Std.HashMap Expr (Prod Int Expr) := {}
+  let mut hi : Std.HashMap Expr (Prod Int Expr) := {}
+  for d in <- getLCtx do
+    if d.isImplementationDetail then continue
+    let (a, b, strict) <- match (<- instantiateMVars d.type).getAppFnArgs with
+      | (``LE.le, #[t, _, a, b]) | (``GE.ge, #[t, _, b, a]) => if t == int then pure (a, b, 0) else continue
+      | (``LT.lt, #[t, _, a, b]) | (``GT.gt, #[t, _, b, a]) => if t == int then pure (a, b, 1) else continue
+      | _ => continue
+    if let some v <- value a then if b.hasFVar then
+      if (lo[b]?.map (fun p => p.1)).getD (v + strict - 1) < v + strict then
+        lo := lo.insert b (v + strict, mkExpectedPropHint d.toExpr (rel strict (mkIntLit v) b))
+    if let some v <- value b then if a.hasFVar then
+      if v - strict < (hi[a]?.map (fun p => p.1)).getD (v - strict + 1) then
+        hi := hi.insert a (v - strict, mkExpectedPropHint d.toExpr (rel strict a (mkIntLit v)))
+  for (x, (l, hl)) in lo do
+    let some (u, hu) := hi[x]? | continue
+    if u - l > 64 then continue
+    let e := x
+    if l > u then
+      Tactic.Omega.omega [hl, hu] g
+      return some []
+    let or := mkOr (<- mkEq (mkIntLit l) e) (mkIntLE (mkIntLit (l + 1)) e)
+    let h <- mkFreshExprSyntheticOpaqueMVar or
+    let some k <- h.mvarId!.falseOrByContra | return none
+    k.withContext do Tactic.Omega.omega ([hl, hu, .fvar (<- getLCtx).lastDecl.get!.fvarId]) k
+    let (f, k) <- (<- g.assert `h or (<- instantiateMVars h)).intro1
+    return some ((<- k.cases f).map fun s => s.mvarId).toList
+  return none
+
+/-- Take one hypothesis apart; the cases that remain. -/
+partial def step (g : MVarId) (d : LocalDecl) : MetaM (Option (List MVarId)) := g.withContext do
+  let t <- instantiateMVars d.type
+  let t := match t with
+    | .letE _ _ v b _ => b.instantiate1 v
+    | .mdata _ b => b
+    | _ => t
+  let add (p : Expr) (t : Expr) : MetaM (Option (List MVarId)) := do
+    let (_, h) <- (<- (<- g.assert d.userName t p).tryClear d.fvarId).intro1
+    return some [h]
+  if t != d.type && !t.isForall then return <- add d.toExpr t
+  if let .forallE _ p b _ := t then
+    if (<- isProp p) && !b.hasLooseBVars then
+      match <- truth? p with
+      | some true => return <- add (mkApp d.toExpr (<- decided p true)) b
+      | some false => return none
+      | none =>
+        if p.hasFVar || !b.isConstOf ``False then return none
+        let h <- mkFreshExprSyntheticOpaqueMVar p
+        try derive h.mvarId! 60 catch _ => return none
+        return <- add (mkApp d.toExpr (<- instantiateMVars h)) b
+    -- `forall x y, v = (x, y) -> ..` speaks about the parts of v.
+    let (ms, _, c) <- forallMetaTelescope t
+    for m in ms do
+      if let some (_, a, b) := (<- instantiateMVars (<- inferType m)).eq? then
+        if <- isDefEq (<- reduced a) (<- reduced b) then m.mvarId!.assign (<- mkEqRefl a)
+    for m in ms do
+      if !(<- m.mvarId!.isAssigned) then
+        let q <- instantiateMVars (<- inferType m)
+        if !(<- isProp q) || (<- truth? q) != some true then return none
+        m.mvarId!.assign (<- decided q true)
+    return <- add (<- instantiateMVars (mkAppN d.toExpr ms)) (<- instantiateMVars c)
+  if (<- matchMatcherApp? t).isSome || t.isAppOf ``ite || t.isAppOf ``dite then
+    if !t.hasFVar then return <- add d.toExpr (<- reduced t)
+    if t.isAppOfArity ``ite 5 then
+      match <- truth? (t.getArg! 1) with
+      | some c => return <- add d.toExpr (t.getArg! (if c then 3 else 4))
+      | none => pure ()
+    let r <- whnfCore t
+    return <- if r == t then return none else add d.toExpr r
+  let .const c _ := t.getAppFn | return none
+  if let some (.inductInfo i) := (<- getEnv).find? c then
+    if #[``Eq, ``Int.NonNeg, ``Nat.le].contains c then return none
+    -- Name every index, so that the case split only adds equations.
+    let args <- t.getAppArgs.mapIdxM fun k a => if k < i.numParams then pure a else literal a
+    let mut at_ : Array Nat := #[]
+    for k in [i.numParams : args.size] do if !args[k]!.isFVar then at_ := at_.push k
+    let goal <- g.getType
+    let m <- mkFreshExprSyntheticOpaqueMVar (<- named t.getAppFn goal at_ 0 args #[])
+    let given <- at_.flatMapM fun k => do return #[args[k]!, <- mkEqRefl args[k]!]
+    g.assign (mkApp (mkAppN m given) d.toExpr)
+    let (_, h) <- m.mvarId!.introNP (2 * at_.size)
+    let (f, h) <- (<- h.tryClear d.fvarId).intro1
+    return some ((<- h.cases f).map fun s => s.mvarId).toList
+  if #[``LE.le, ``LT.lt, ``GE.ge, ``GT.gt].contains c then return none
+  if let some r <- unfoldDefinition? t then return <- add d.toExpr r
+  return none
+
+/-- Prove a goal about concrete data that needs a derivation of an inductive specification. -/
+partial def derive (g : MVarId) (fuel : Nat) : MetaM Unit := g.withContext do
+  if fuel = 0 then throwError "too many steps:{indentD g}"
+  let t <- instantiateMVars (<- g.getType)
+  if !t.hasMVar then
+    if let some true <- truth? t then g.assign (<- decided t true); return ()
+  if let some (_, a, b) := t.eq? then
+    if t.hasMVar then
+      if <- isDefEq (<- reduced a) (<- reduced b) then g.assign (<- mkEqRefl a); return ()
+  if t.isAppOf ``Not then
+    let (_, h) <- g.intro1
+    return <- impossible h 400
+  if t.isAppOfArity ``Exists 2 then
+    -- A witness among small numbers, such as an offset.
+    if t.appFn!.appArg!.isConstOf ``Int || t.appFn!.appArg!.isConstOf ``Nat then
+      for n in [0:80] do
+        let w := if t.appFn!.appArg!.isConstOf ``Int then mkIntLit n else mkRawNatLit n
+        let s <- saveState
+        try
+          let q := (mkApp t.appArg! w).headBeta
+          let h <- mkFreshExprSyntheticOpaqueMVar q
+          derive h.mvarId! (fuel / 2)
+          g.assign (mkApp4 (mkConst ``Exists.intro [.one]) t.appFn!.appArg! t.appArg! w h)
+          return ()
+        catch _ => s.restore
+      throwError "no small witness for{indentExpr t}"
+  let .const c _ := t.getAppFn | throwError "cannot derive{indentExpr t}"
+  let some (.inductInfo i) := (<- getEnv).find? c | do
+    let some r <- unfoldDefinition? t | throwError "cannot derive{indentExpr t}"
+    return <- derive (<- g.change r (checkDefEq := false)) (fuel - 1)
+  let u := mkAppN t.getAppFn (<- t.getAppArgs.mapIdxM fun k a => if k < i.numParams then pure a else literal a)
+  let g <- if u == t then pure g else g.change u (checkDefEq := false)
+  for k in i.ctors do
+    let s <- saveState
+    try
+      let gs <- g.apply (<- mkConstWithFreshMVarLevels k)
+      -- Equations that name an unknown first.
+      let gs <- gs.filterM fun h => return !(<- h.isAssigned)
+      let (eqs, others) <- gs.partitionM fun h => h.withContext do
+        return (<- instantiateMVars (<- h.getType)).isAppOf ``Eq
+      for h in eqs ++ others do if !(<- h.isAssigned) then if <- isProp (<- h.getType) then derive h (fuel - 1)
+      return ()
+    catch _ => s.restore
+  throwError "cannot derive{indentExpr t}"
+end
+
+/-! Inputs that shipped functions can receive. The extracted code keeps no source types: every integer is an `Int`, and
+    every buffer is a `List Int`. A counterexample may still use only values that the source can pass. -/
+
+/-- Range of an integer in the source. -/
+def fixnums : Prod Int Int := (-2 ^ 60, 2 ^ 60 - 1)
+
+/-- Range of the entries of the buffer that primitive `f` takes as its first argument. -/
+def entries? (f : Name) : Option (Prod Int Int) :=
+  let s := f.getString!
+  if s.startsWith "aU8Vec" then some (0, 255)
+  else if s.startsWith "aI32Vec" then some (-2 ^ 31, 2 ^ 31 - 1)
+  else if s.startsWith "aI64Vec" then some fixnums
+  else none
+
+/-- Whether `f` comes from a module whose name has the given ending. -/
+def inModule (env : Environment) (f : Name) (ending : String) : Bool :=
+  match env.getModuleIdxFor? f with
+  | some i => (env.header.moduleNames[i.toNat]!).toString.endsWith ending
+  | none => false
+
+/-- True for functions of an extracted module. -/
+def shipped (env : Environment) (f : Name) : Bool := inModule env f "Extracted"
+
+/-- Calls in `e` with their argument positions: `(f, i, a)` for argument `a` at position `i` of `f`. -/
+def callsIn (e : Expr) : MetaM (Array (Prod Name (Prod Nat Expr))) := do
+  let r <- IO.mkRef #[]
+  e.forEach' fun e => do
+    if let .app f a := e then
+      if let .const c _ := f.getAppFn then r.modify fun xs => xs.push (c, f.getAppNumArgs, a)
+    return true
+  r.get
+
+/-- Range of the entries of the buffer at position `i` of `f`. The primitives that it reaches tell its kind. -/
+partial def bufferEntries (f : Name) (i : Nat) (seen : List (Prod Name Nat)) : MetaM (Option (Prod Int Int)) := do
+  if let some r := entries? f then return if i == 0 then some r else none
+  if seen.contains (f, i) || !shipped (<- getEnv) f then return none
+  let some q <- getUnfoldEqnFor? f (nonRec := true) | return none
+  forallTelescope (<- getConstInfo q).type fun _ e => do
+    let some (_, l, r) := e.eq? | return none
+    let some x := l.getAppArgs[i]? | return none
+    for (g, j, a) in <- callsIn r do
+      if a == x then if let some r <- bufferEntries g j ((f, i) :: seen) then return some r
+    return none
+
+/-- Whether all entries lie between `lo` and `hi`. The kernel evaluates this for a whole buffer at once. -/
+def fits (lo hi : Int) (xs : List Int) : Bool := xs.all fun x => decide (lo <= x) && decide (x <= hi)
+
+/-- Check that the closed integer or list of integers `e` stays in range `r`. -/
+def inRange (e : Expr) (r : Prod Int Int) (place : MessageData) : MetaM Unit := do
+  let e := (<- plain e).1
+  let int := mkConst ``Int
+  let xs := if (<- inferType e).isConstOf ``Int then mkApp3 (mkConst ``List.cons [.zero]) int e
+    (mkApp (mkConst ``List.nil [.zero]) int) else e
+  match <- reduced (mkApp3 (mkConst ``fits) (toExpr r.1) (toExpr r.2) xs) with
+  | .const ``Bool.true _ => return ()
+  | .const ``Bool.false _ =>
+    throwError "the source cannot pass a value outside {r.1} .. {r.2} to {place}:{indentExpr e}"
+  | _ => throwError "cannot evaluate {place}:{indentExpr e}"
+
+/-- The same for every value inside a boxed value. -/
+partial def boxed (e : Expr) (place : MessageData) : MetaM Unit := do
+  match (<- reduced e).getAppFnArgs with
+  | (``AlienPrelude.AVal.int, #[n]) => inRange n fixnums place
+  | (``AlienPrelude.AVal.u8vec, #[xs]) => inRange xs (0, 255) place
+  | (``AlienPrelude.AVal.i32vec, #[xs]) => inRange xs (-2 ^ 31, 2 ^ 31 - 1) place
+  | (``AlienPrelude.AVal.i64vec, #[xs]) => inRange xs fixnums place
+  | (``AlienPrelude.AVal.pair, #[a, b]) => boxed a place; boxed b place
+  | (``AlienPrelude.AVal.vec, #[xs]) => for x in <- items xs do boxed x place
+  | (``AlienPrelude.AVal.rawStruct, #[_, _, xs]) => for x in <- items xs do boxed x place
+  | (``AlienPrelude.AVal.map, #[xs]) =>
+    for x in <- items xs do
+      let (``Prod.mk, #[_, _, a, b]) := (<- reduced x).getAppFnArgs | throwError "cannot evaluate {place}"
+      boxed a place; boxed b place
+  | _ => return ()
+where
+  items (xs : Expr) : MetaM (Array Expr) := do
+    let mut out := #[]
+    let mut e <- reduced xs
+    while e.isAppOfArity ``List.cons 3 do
+      out := out.push e.appFn!.appArg!
+      e <- reduced e.appArg!
+    return out
+
+/-- Check closed argument `a` at position `i` of `f`. -/
+def checkInput (f : Name) (i : Nat) (a : Expr) : MetaM Unit := do
+  let place := m!"argument {i + 1} of {.ofConstName f}"
+  let t <- whnfR (<- inferType a)
+  if t.isConstOf ``Int then inRange a fixnums place
+  else if t.isConstOf ``Int64 then inRange (mkApp (mkConst ``Int64.toInt) a) fixnums place
+  else if t == mkApp (mkConst ``Array [.zero]) (mkConst ``Int64) then
+    inRange (<- mkAppM ``List.map #[mkConst ``Int64.toInt, <- mkAppM ``Array.toList #[a]]) fixnums place
+  else if t.isConstOf ``AlienPrelude.AVal then boxed a place
+  else if t == mkApp (mkConst ``List [.zero]) (mkConst ``Int) then
+    inRange a ((<- bufferEntries f i []).getD fixnums) place
+
+/-- `t` with every `let` and every applied function written out, also below a quantifier. -/
+def written (t : Expr) : MetaM Expr :=
+  Core.transform t (pre := fun e => return match e with
+    | .letE _ _ v b _ => .visit (b.instantiate1 v)
+    | _ => if e.isHeadBetaTarget then .visit e.headBeta else .continue)
+
+/-- Check every closed argument that statement `t` passes to shipped code, also through definitions of the proof file.
+    A number that only the specification uses, such as a 64-bit address, has no such limit. An argument that depends on
+    a quantified variable is not checked. Definitions that go on after `depth` steps are an error. -/
+partial def checkCalls (seen : IO.Ref ExprSet) (t : Expr) (depth : Nat := 24) : MetaM Unit := do
+  let env <- getEnv
+  let r <- IO.mkRef #[]
+  let t <- written t
+  t.forEach' fun e => do
+    let .app f a := e | return true
+    let .const c _ := f.getAppFn | return true
+    if e.hasFVar || e.hasMVar || (<- seen.get).contains e then return true
+    if shipped env c || (entries? c).isSome then
+      if a.hasLooseBVars then return true
+      seen.modify fun xs => xs.insert e
+      -- What shipped code returns has the type that this code gives it.
+      let own := match a.getAppFn with
+        | .const g _ => shipped env g
+        | _ => false
+      unless own do checkInput c f.getAppNumArgs a
+    else if inModule env c "Proof" then
+      seen.modify fun xs => xs.insert e
+      if let some b <- delta? e then if !b.headBeta.isLambda then r.modify fun xs => xs.push b.headBeta
+    return true
+  for b in <- r.get do
+    if depth = 0 then throwError "the input check stops at a definition that is nested too deeply:{indentExpr b}"
+    checkCalls seen b (depth - 1)
+
+/-- Check what the premises of refutation `p`, and the statement that it shows to be false, pass to shipped code. -/
+def checkDomain (p : Expr) : MetaM Unit := withoutModifyingEnv do
+  let r <- IO.mkRef #[]
+  let seen <- IO.mkRef {}
+  p.forEach' fun e => do
+    -- The claim is the only free variable, also below a projection such as `(h 1).2`.
+    if let .app f a := e then if f.hasFVar && !a.hasFVar && !a.hasLooseBVars then r.modify fun xs => xs.push a
+    return true
+  for a in <- r.get do
+    let t <- inferType a
+    if <- isProp t then checkCalls seen t
+  checkCalls seen (<- inferType p)
+
+/-- Proof of `e`, or of its negation: by evaluation, or else by cases on the specification. -/
+def evaluate (e : Expr) (yes : Bool) : MetaM Expr := do
+  let e <- Core.betaReduce e
+  let first <- try return <- decided e yes catch ex => pure ex
+  let t := if yes then e else mkNot e
+  if t.hasFVar || t.hasMVar then throw first
+  let g <- withLCtx {} {} (mkFreshExprSyntheticOpaqueMVar t)
+  try
+    if yes then derive g.mvarId! 60 else impossible (<- g.mvarId!.intro1).2 400
+  catch ex => throwError "{first.toMessageData}\n{ex.toMessageData}"
+  let p <- instantiateMVars g
+  let aux <- mkAuxLemma [] t p
+  return mkConst aux
+
+/-- A premise that holds for the given input. -/
+elab "kernel_ok" : term <= t => do
+  let t <- instantiateMVars t
+  if t.hasExprMVar then Elab.throwPostpone
+  evaluate t true
+
+/-- Discharge the premises that are left, then show that the conclusion is false. -/
+partial def finish (p t : Expr) : MetaM Expr := do
+  let t <- instantiateMVars t
+  if t.isConstOf ``False then return p
+  if let .letE _ _ v b _ := t then return <- finish p (b.instantiate1 v)
+  if t.isMData then return <- finish p t.mdataExpr!
+  if t.isForall then
+    if <- isProp t.bindingDomain! then
+      let q <- evaluate t.bindingDomain! true
+      return <- finish (mkApp p q) (t.bindingBody!.instantiate1 q)
+  return mkApp (<- evaluate t false) p
+
+/-- `refute_by e` closes the goal when `e` proves something false. -/
+elab "refute_by " e:term : tactic => Tactic.withMainContext do
+  let p <- Tactic.elabTermEnsuringType e none
+  Term.synthesizeSyntheticMVarsNoPostponing
+  let p <- instantiateMVars p
+  checkDomain p
+  let r <- finish p (<- inferType p)
+  (<- Tactic.getMainGoal).assign (<- mkFalseElim (<- Tactic.getMainTarget) r)
+  Tactic.replaceMainGoal []
+
+/-- `expose M` lets claims and terms use the private names of proof module `M`, such as its example inputs, in short
+    form. -/
+elab "expose " m:ident : command => do
+  let env <- getEnv
+  let some i := env.getModuleIdx? m.getId | throwError "unknown module {m.getId}"
+  for c in env.header.moduleData[i.toNat]!.constants do
+    if let some n := privateToUserName? c.name then
+      if !n.isInternal then modifyEnv fun e => addAlias e n c.name
+end RefuteKit

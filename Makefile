@@ -3397,7 +3397,7 @@ MUTANT_SUITES := asn1 bmp bzip2 cbor cose dns elf flac gif gzip http1 http2 jpeg
 	wire ws x509 xz zip zstd
 MUTANT_SUITE_TARGETS := $(addprefix test-,$(addsuffix -mutants,$(MUTANT_SUITES)))
 .PHONY: $(MUTANT_SUITE_TARGETS)
-$(MUTANT_SUITE_TARGETS): test-%-mutants: build/alien-compiler build/alien build/alien-lean build/alien-run
+$(MUTANT_SUITE_TARGETS): test-%-mutants: build/alien-compiler build/alien build/alien-lean build/alien-run bench/verify/refute/RefuteKit.lean.in
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./bench/verify/run-mutants.aln --suite "$(patsubst test-%-mutants,%,$@)" --jobs "$(MUTANT_JOBS)"
 
 # 16-byte SIMD SwissTable map Lean 4.36.0 files (29-root mechanical alien-lean extraction + SIMD16-mask/probe/rehash proofs; referenced by verify-swiss-map).
@@ -3446,7 +3446,7 @@ verify-wire-checked: build/alien-compiler build/alien build/alien-lean build/ali
 # Checked RFC 1035 / EDNS0 DNS wire codec Lean 4.36.0 files (57-root mechanical alien-lean extraction + proofs; referenced by verify-dns-checked).
 DNS_CHECKED_LEAN_FILES := bench/verify/dns_checked/DnsCheckedExtracted.lean bench/verify/dns_checked/DnsCheckedProof.lean
 
-# Verify lib/dns_checked Lean 4.36.0 proofs (zero-drift 57-root extraction + header/name/cycle/tag/RR/EDNS0/NSEC/SVCB-HTTPS/message theorems + 50 real-production mutants).
+# Verify lib/dns_checked Lean 4.36.0 proofs (zero-drift 57-root extraction + header/name/cycle/tag/RR/EDNS0/NSEC/SVCB-HTTPS/message theorems + 51 real-production mutants).
 verify-dns-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
@@ -3489,7 +3489,7 @@ verify-ws-checked: build/alien-compiler build/alien build/alien-lean build/alien
 ASN1_CHECKED_LEAN_FILES := bench/verify/asn1_checked/Asn1CheckedExtracted.lean bench/verify/asn1_checked/Asn1CheckedProof.lean
 ASN1_MUTANT_JOBS ?= 12
 
-# Verify lib/asn1_checked Lean 4.36.0 proofs (zero-drift 66-root extraction + tag/length/primitive/time/container/SET/DerValidTree/encoder theorems + 59 real-production mutants).
+# Verify lib/asn1_checked Lean 4.36.0 proofs (zero-drift 66-root extraction + tag/length/primitive/time/container/SET/DerValidTree/encoder theorems + 61 real-production mutants).
 verify-asn1-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
@@ -3533,7 +3533,7 @@ verify-quic-checked: build/alien-compiler build/alien build/alien-lean build/ali
 TLS13_CHECKED_LEAN_FILES := bench/verify/tls13_checked/Tls13CheckedExtracted.lean bench/verify/tls13_checked/Tls13CheckedProof.lean
 TLS13_MUTANT_JOBS ?= 12
 
-# Verify lib/tls13_checked Lean 4.36.0 proofs (zero-drift 71-root extraction + record/stream/RFC 8446 Table 1 & PSK/dual 65580-bit bitset/handshake/exact error-code/encoder theorems + 107 real-production mutants).
+# Verify lib/tls13_checked Lean 4.36.0 proofs (zero-drift 71-root extraction + record/stream/RFC 8446 Table 1 & PSK/dual 65580-bit bitset/handshake/exact error-code/encoder theorems + 108 real-production mutants).
 verify-tls13-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$${LEAN_BIN:-}"; \
@@ -3642,7 +3642,7 @@ verify-msgpack-checked: build/alien-compiler build/alien build/alien-lean build/
 # Checked JWS/JWT & Base64URL auth codec Lean 4.36.0 files (65-root mechanical alien-lean extraction + JWT/Base64URL proofs; referenced by verify-jwt-checked).
 JWT_CHECKED_LEAN_FILES := bench/verify/jwt_checked/JwtCheckedExtracted.lean bench/verify/jwt_checked/JwtCheckedProof.lean
 
-# Verify lib/jwt_checked Lean 4.36.0 proofs (zero-drift 65-root extraction + Base64URL non-malleability/alg:none impossibility/RFC 8259/RFC 7515/roundtrip theorems + 80 real-production mutants).
+# Verify lib/jwt_checked Lean 4.36.0 proofs (zero-drift 65-root extraction + Base64URL non-malleability/alg:none impossibility/RFC 8259/RFC 7515/roundtrip theorems + 81 real-production mutants).
 JWT_MUTANT_JOBS ?= 8
 verify-jwt-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; PATH="$(TOOL_PATH)"; \
@@ -3842,7 +3842,7 @@ verify-elf-checked: build/alien-compiler build/alien build/alien-lean build/alie
 # Checked RFC 2083 PNG anti-CVE header/chunk codec Lean 4.36.0 files (53-root mechanical alien-lean extraction + PNG proofs; referenced by verify-png-checked).
 PNG_CHECKED_LEAN_FILES := bench/verify/png_checked/PngCheckedExtracted.lean bench/verify/png_checked/PngCheckedProof.lean
 
-# Verify lib/png_checked Lean 4.36.0 proofs (zero-drift 53-root typed extraction, 0 AValModel + 19 universal theorems incl. exact 7-pass Adam7 spec + 1 concrete end-to-end 1x1 RGBA8 encoder->validator witness + 102 real-production mutants + 500,000 fuzz).
+# Verify lib/png_checked Lean 4.36.0 proofs (zero-drift 53-root typed extraction, 0 AValModel + 19 universal theorems incl. exact 7-pass Adam7 spec + 1 concrete end-to-end 1x1 RGBA8 encoder->validator witness + 103 real-production mutants + 500,000 fuzz).
 PNG_MUTANT_JOBS ?= 16
 verify-png-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; PATH="$(TOOL_PATH)"; \
@@ -3864,7 +3864,7 @@ verify-png-checked: build/alien-compiler build/alien build/alien-lean build/alie
 # Checked POSIX ustar + PAX Tar anti-CVE codec Lean 4.36.0 files (94-root mechanical alien-lean extraction + Tar proofs; referenced by verify-tar-checked).
 TAR_CHECKED_LEAN_FILES := bench/verify/tar_checked/TarCheckedExtracted.lean bench/verify/tar_checked/TarCheckedProof.lean
 
-# Verify lib/tar_checked Lean 4.36.0 proofs (zero-drift 94-root extraction + universal Windows-device-name/Tar-Slip CVE-2007-4559/symlink-escape/checksum/octal-base256/PAX-anti-smuggling-size-desync/index-reuse/invalid-cap-clear/flags/61-bit/encoder-untouched theorems + concrete witnesses + 154 real-production mutants + 500K fuzz).
+# Verify lib/tar_checked Lean 4.36.0 proofs (zero-drift 94-root extraction + universal Windows-device-name/Tar-Slip CVE-2007-4559/symlink-escape/checksum/octal-base256/PAX-anti-smuggling-size-desync/index-reuse/invalid-cap-clear/flags/61-bit/encoder-untouched theorems + concrete witnesses + 159 real-production mutants + 500K fuzz).
 TAR_MUTANT_JOBS ?= 16
 verify-tar-checked: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; PATH="$(TOOL_PATH)"; \

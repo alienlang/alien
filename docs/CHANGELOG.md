@@ -3966,12 +3966,13 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   `RLIMIT_FSIZE`-guarded I/O, and atomic `0644` output publication.
 - Fixed slow [actor](acr.md) fan-out at 8 threads on AArch64 with 128-byte spacing of hot state, `isb` spin pauses, and lock-free spawns (follow-up native AArch64 tuning should re-measure the `1024`/`2048` spin limits in `rt_spin_lock`, `rt_acr_pool_lock`, and `xa-acr-links-worker-spin` calibrated for `yield` once running with `isb`).
 - FlashAttention backward launch ordering and argument packing, FP8 post-epilogue packing, and transformer tensor-reference decoding now run in freestanding Typed Alien-S leaves. CUDA driver calls and capture error handling remain in the host adapter.
-- Source faults now break the proofs of 764 of 766 public theorems in the proof modules of 23
-  [checked codec suites](verification-and-security.md), up from 590. The other two are arithmetic facts about `swiss_map`
-  that use no shipped code. The 397 generated theorems have no fault of their own and are not counted. One fault for each
-  theorem shows that its proof depends on the shipped code, not that the faults or the theorems are complete. Several
-  proofs that had relied on a lemma now check the shipped function, and the TLS 1.3 handshake theorem also covers a badly
-  framed second message.
+- For 772 of the 774 public theorems of 23 [checked codec suites](verification-and-security.md#running-source-mutants),
+  Lean's kernel now proves the statement false for a planted source fault, on a concrete input. Before, 594 of them had
+  a fault, which only had to break the proof. The counterexamples cover 1,780 faults. The other 192 still only have to
+  break a proof. The two theorems left are arithmetic facts about `swiss_map` that use no shipped code. The 399
+  generated theorems have no fault of their own and are not counted. One fault for each theorem does not show that the
+  faults or the theorems are complete. Several proofs that had relied on a lemma now check the shipped function, and
+  the TLS 1.3 handshake theorem also covers a badly framed second message.
 - The AlienPic playground query guard now holds aggregates and empty results to the 24-column output cap that it already
   applied to scans, projections, joins and windows. A grouped query with 10 group columns and 16 aggregates used to pass
   with 26 columns, and so did a wider query whose filter can never be true.

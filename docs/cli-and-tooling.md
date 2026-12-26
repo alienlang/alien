@@ -334,7 +334,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     [`lib/asn1_checked.aln`](../lib/asn1_checked.aln) (66 roots, 51 public / 116 total theorems covering
     X.690 universal tags `1..30` excluding reserved `15`, `DerValidTree` inductive container soundness,
     `Rfc3629Valid` UTF-8, strict SET ordering, and zero-alloc caller-reused stack validation via
-    `asn1-validate-into` / `asn1-validate-with-stack`; 59/59 mutants killed) and
+    `asn1-validate-into` / `asn1-validate-with-stack`; 61/61 mutants killed) and
     [`lib/checked_mods/quic_checked.aln`](../lib/checked_mods/quic_checked.aln) (55 roots, 52 public / 95 total theorems covering RFC
     8999/9000/9369 version gating, RFC 9000 Section 17.2.5.2 non-empty Retry token, unconditional RFC 9000
     Section 12.4 minimal Frame Type, `Rfc3629Valid` CLOSE reason phrases, and inductive
@@ -348,7 +348,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     and dual 65,580-bit extension + group bitsets, complete RFC 8446 Section 4.2 Table 1 extension context
     allowlist across all 22 standardized extensions and contexts `1..6` incl. HRR, Section 4.2.11
     `OfferedPsks` + `selected_identity` PSK framing, SNI single host/no trailing dot, PSK last, EE single
-    ALPN, `Finished` 32/48, all 8 handshake messages, and canonical checked encoders; 107/107 source mutants killed) and [`lib/checked_net_mods/http2_checked.aln`](../lib/checked_net_mods/http2_checked.aln) (33 roots, 62 public /
+    ALPN, `Finished` 32/48, all 8 handshake messages, and canonical checked encoders; 108/108 source mutants killed) and [`lib/checked_net_mods/http2_checked.aln`](../lib/checked_net_mods/http2_checked.aln) (33 roots, 62 public /
     96 total theorems covering the 24-byte RFC 9113 connection preface, SETTINGS mod-6 and value ranges,
     24-bit payload length guard, odd `PUSH_PROMISE` associated stream, all 10 frame types with exact
     negative error codes proven across all 48 negative error-return sites plus exact frame/stream
@@ -379,7 +379,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     whitespace + all 13 JWS algorithms + RFC 3629 UTF-8, strict `flags` bounds `0..15`, 61-bit fixnum
     overflow guards, exact segment-based 16 MiB scratch sizing, and universal cap monotonicity, 3-segment
     compact framing with zero-alloc `-into` scratch hygiene, all 17 exact error codes `-1..-17`, RFC 7515
-    Appendix A.1, and checked compact encoder round-trip + field recovery; 80/80 mutants killed).
+    Appendix A.1, and checked compact encoder round-trip + field recovery; 81/81 mutants killed).
   - `verify-http1-checked` and `verify-uri-checked` pin Lean 4.36.0 and verify zero-drift
     mechanical `alien-lean` extraction, Init-only proofs, and target-pinned real-production
     source mutant suites for [`lib/checked_net_mods/http1_checked.aln`](../lib/checked_net_mods/http1_checked.aln) (118 roots,
@@ -514,7 +514,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     including 1-entry PLTE and sticky `has-trns`, unknown critical chunk and duplicate IHDR rejection,
     ancillary bomb/DoS caps and cap monotonicity, wrapper propagation, and error-unchanged encoder
     destination safety from 1 concrete end-to-end 1x1 RGBA8 `0xAA`-buffer encoder->`png-validate-into`
-    witness; 102/102 mutants killed).
+    witness; 103/103 mutants killed).
   - `verify-tar-checked` and `verify-zip-checked` pin Lean 4.36.0 and verify zero-drift mechanical
     `alien-lean` extraction, Init-only proofs (`0 eval*_eq`; companion `*Proof.lean` files carry `0`
     `AValModel` references while generated `*Extracted.lean` carry `variable [AValModel]` for byte-vector
@@ -528,7 +528,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     error-unchanged destination safety from 16 fixed witness theorems for all 14 error codes `-1..-14`,
     valid archives/symlinks/PAX, and canonical header/EOF encode -> validate -> index round-trips;
     opt-in `FLAG-ALLOW-TRAILING` permits bytes after the 2x512-byte EOF trailer, so callers enabling it must
-    ignore or bound bytes past `meta[1]`; 154/154 mutants killed) and
+    ignore or bound bytes past `meta[1]`; 159/159 mutants killed) and
     [`lib/checked_mods/zip_checked.aln`](../lib/checked_mods/zip_checked.aln) (85 roots, 57 public / 104 total theorems,
     including 13 `*_aval_bridge` theorems, separating 22
     universal proof theorems + 10 extracted `*_spec` termination theorems for PKZIP / ZIP64 flags/meta
