@@ -32,6 +32,7 @@
       "#include <string.h>"
       "#include <sys/socket.h>"
       "#include <unistd.h>"
+      "#include \"rt_device_abi.h\""
       "int32_t qd_accept_expect_empty(int fd) {"
       "  int c = accept(fd, NULL, NULL);"
       "  if (c >= 0) { close(c); return 1; }"
@@ -89,24 +90,30 @@
       "void *qd_dlopen(const char *path) { return dlopen(path, RTLD_NOW | RTLD_LOCAL); }"
       "int32_t qd_dlclose(void *h) { return h ? dlclose(h) : 0; }"
       "int32_t qd_cu_stream_create(void *h, void **out, uint32_t flags) {"
-      "  int32_t (*fn)(void **, uint32_t) = NULL; void *p = dlsym(h, \"cuStreamCreate\");"
-      "  if (!p) { return -1; } memcpy(&fn, &p, sizeof(p)); return fn(out, flags); }"
+      "  CUresult (*fn)(CUstream *, unsigned int) = NULL; void *p = dlsym(h, \"cuStreamCreate\");"
+      "  if (!p) { return -1; } memcpy(&fn, &p, sizeof(p));"
+      "  CUstream s = NULL; CUresult r = fn(out ? &s : NULL, (unsigned int)flags);"
+      "  if (out) { *out = (void *)s; } return (int32_t)r; }"
       "int32_t qd_cu_stream_destroy(void *h, void *s) {"
-      "  int32_t (*fn)(void *) = NULL; void *p = dlsym(h, \"cuStreamDestroy_v2\");"
-      "  if (!p) { return -1; } memcpy(&fn, &p, sizeof(p)); return fn(s); }"
+      "  CUresult (*fn)(CUstream) = NULL; void *p = dlsym(h, \"cuStreamDestroy_v2\");"
+      "  if (!p) { return -1; } memcpy(&fn, &p, sizeof(p)); return (int32_t)fn((CUstream)s); }"
       "int32_t qd_cu_begin_capture(void *h, void *s, int32_t mode) {"
-      "  int32_t (*fn)(void *, int32_t) = NULL; void *p = dlsym(h, \"cuStreamBeginCapture_v2\");"
-      "  if (!p) { return -1; } memcpy(&fn, &p, sizeof(p)); return fn(s, mode); }"
+      "  CUresult (*fn)(CUstream, CUstreamCaptureMode) = NULL; void *p = dlsym(h, \"cuStreamBeginCapture_v2\");"
+      "  if (!p) { return -1; } memcpy(&fn, &p, sizeof(p)); return (int32_t)fn((CUstream)s, (CUstreamCaptureMode)mode); }"
       "int32_t qd_cu_end_capture(void *h, void *s, void **g) {"
-      "  int32_t (*fn)(void *, void **) = NULL; void *p = dlsym(h, \"cuStreamEndCapture\");"
-      "  if (!p) { return -1; } memcpy(&fn, &p, sizeof(p)); return fn(s, g); }"
+      "  CUresult (*fn)(CUstream, CUgraph *) = NULL; void *p = dlsym(h, \"cuStreamEndCapture\");"
+      "  if (!p) { return -1; } memcpy(&fn, &p, sizeof(p));"
+      "  CUgraph gr = NULL; CUresult r = fn((CUstream)s, g ? &gr : NULL);"
+      "  if (g) { *g = (void *)gr; } return (int32_t)r; }"
       "int32_t qd_cu_graph_destroy(void *h, void *g) {"
-      "  int32_t (*fn)(void *) = NULL; void *p = dlsym(h, \"cuGraphDestroy\");"
-      "  if (!p) { return -1; } memcpy(&fn, &p, sizeof(p)); return fn(g); }")
+      "  CUresult (*fn)(CUgraph) = NULL; void *p = dlsym(h, \"cuGraphDestroy\");"
+      "  if (!p) { return -1; } memcpy(&fn, &p, sizeof(p)); return (int32_t)fn((CUgraph)g); }")
     "\n"))
 
 ;; Builds libalien_ml_rt.so, libmock_cuda.so, mock_libnccl.so, libqd_test_helper.so, and m15_quant_dist_cabi_test.
-(def- build-c-artifacts! ((cc str) (alien-bin str) (tmp str)) -> (pair bool (list str)) (!io !fs !exec !try)
+;; Returns #(ok paths ov-flags) so downstream C guard probes reuse the same PTX/leaf flags without re-emitting.
+(def- build-c-artifacts! ((cc-cmd (list str)) (cppf (list str)) (eff-cf (list str)) (ldf (list str))
+                          (ldlibs (list str)) (alien-bin str) (tmp str)) -> (vec any) (!io !fs !exec !try)
   (let* ((lib-dir (sh/path-join tmp "lib"))
          (_mk (sh/exec-cmd (list "mkdir" "-p" lib-dir) ""))
          (so-path (sh/path-join lib-dir "libalien_ml_rt.so"))
@@ -125,6 +132,7 @@
          (ov-flags (if ok0 (cdr ov) nil))
          (dlp-o (sh/path-join pdir "rt_dlpack_leaves.o"))
          (dw-o (sh/path-join pdir "rt_dw_stream_leaves.o"))
+         (cc-base (append cc-cmd (append cppf (append eff-cf (c-flags)))))
          (ok-lf (and ok0
                      (run-step! "compile freestanding rt_lib leaves"
                                 (list ar "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
@@ -132,22 +140,26 @@
                                 nil nil)))
          (ok1 (and ok-lf
                    (run-step! "build libalien_ml_rt.so"
-                              (append (list cc "-O2")
-                                      (append (c-flags)
-                                              (append ov-flags
-                                                      (append (list "-Iext/ml" "-fPIC" "-shared" "-fvisibility=hidden"
-                                                                    "ext/ml/alien_ml_rt_lib.c" dlp-o dw-o "-o" so-path)
-                                                              (c-libs)))))
+                              (append cc-base
+                                      (append ov-flags
+                                              (append (list "-Iext/ml" "-fPIC" "-shared" "-fvisibility=hidden")
+                                                      (append ldf
+                                                              (append (list "ext/ml/alien_ml_rt_lib.c" dlp-o dw-o "-o" so-path)
+                                                                      (append (c-libs) ldlibs))))))
                               nil nil)))
          (ok2a (run-step! "build mock_libcuda_fs.o"
-                          (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
-                                "--out-dir" (sh/dirname mock-cu) "--leaf" "mock_libcuda_fs")
+                          (list ar "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                                "--alien" alien-bin "--out-dir" (sh/dirname mock-cu) "--leaf" "mock_libcuda_fs")
                           nil nil))
          (ok2 (and ok2a
                    (run-step! "build libmock_cuda.so"
-                              (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
-                                    "-fPIC" "-shared" "-Iext/ml" "ext/ml/mock_libcuda.c"
-                                    (sh/path-join (sh/dirname mock-cu) "mock_libcuda_fs.o") "-o" mock-cu "-ldl" "-lm")
+                              (append cc-base
+                                      (append (list "-fPIC" "-shared" "-Iext/ml")
+                                              (append ldf
+                                                      (append (list "ext/ml/mock_libcuda.c"
+                                                                    (sh/path-join (sh/dirname mock-cu) "mock_libcuda_fs.o")
+                                                                    "-o" mock-cu "-ldl" "-lm")
+                                                              ldlibs))))
                               nil nil)))
          (target (ch/host-target))
          (ok3a (run-step! "build mock_libnccl_fs.o"
@@ -156,12 +168,14 @@
                           nil nil))
          (ok3 (and ok3a
                    (run-step! "build mock_libnccl.so"
-                              (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
-                                    "-fPIC" "-shared" "-Iext/ml" "ext/ml/mock_libnccl.c" mock-nc-o "-o" mock-nc "-lm")
+                              (append cc-base
+                                      (append (list "-fPIC" "-shared" "-Iext/ml")
+                                              (append ldf (append (list "ext/ml/mock_libnccl.c" mock-nc-o "-o" mock-nc "-lm") ldlibs))))
                               nil nil)))
          (ok3b (run-step! "build libqd_test_helper.so"
-                          (list cc "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
-                                "-fPIC" "-shared" hlp-c "-o" hlp-so "-ldl")
+                          (append cc-base
+                                  (append (list "-fPIC" "-shared" "-Iext/ml")
+                                          (append ldf (append (list hlp-c "-o" hlp-so "-ldl") ldlibs))))
                           nil nil))
          (ok4a (run-step! "compile Pure-Alien m15_quant_dist_cabi_test.aln"
                           (list alien-bin "--target" target "-O2" "--lib-dir" "lib" "--lib-dir" "tests/ml/ffi"
@@ -170,12 +184,13 @@
                           nil nil))
          (ok4 (and ok4a
                    (run-step! "link Pure-Alien m15_quant_dist_cabi_test"
-                              (append (list cc test-obj
-                                            (sh/path-join lib-dir "libalien_ml_rt.so") hlp-so
-                                            (cat "-Wl,-rpath," lib-dir) "-o" test-bin)
-                                      (c-libs))
+                              (append cc-cmd
+                                      (append ldf
+                                              (append (list test-obj (sh/path-join lib-dir "libalien_ml_rt.so") hlp-so
+                                                            (cat "-Wl,-rpath," lib-dir) "-o" test-bin)
+                                                      (append (c-libs) ldlibs))))
                               nil nil))))
-    (cons (and ok1 ok2 ok3 ok3b ok4) (list lib-dir mock-cu mock-nc test-bin))))
+    (vec (and ok1 ok2 ok3 ok3b ok4) (list lib-dir mock-cu mock-nc test-bin) ov-flags)))
 
 ;; Alien source for the --link-exe driver testing rtf-quant-matmul and ml.cuda_dist_ffi.
 (def- alien-driver-source () -> str
@@ -282,7 +297,7 @@
     "\n"))
 
 ;; Compiles and executes the Alien driver testing rtf-quant-matmul and ml.cuda_dist_ffi.
-(def- run-alien-driver! ((cc str) (alien-bin str) (lib-dir str) (tmp str)) -> bool (!io !fs !exec !try)
+(def- run-alien-driver! ((cc-cmd (list str)) (ldf (list str)) (ldlibs (list str)) (alien-bin str) (lib-dir str) (tmp str)) -> bool (!io !fs !exec !try)
   (let* ((src (sh/path-join tmp "m15_quant_dist_ffi_driver.aln"))
          (obj (sh/path-join tmp "m15_quant_dist_ffi_driver.o"))
          (bin (sh/path-join tmp "m15_quant_dist_ffi_driver"))
@@ -293,9 +308,11 @@
                           nil nil))
          (ok1 (and ok1a
                    (run-step! "link Alien driver (rtf-quant-matmul + ml.cuda_dist_ffi)"
-                              (append (list cc obj (sh/path-join lib-dir "libalien_ml_rt.so")
-                                            (cat "-Wl,-rpath," lib-dir) "-o" bin)
-                                      (c-libs))
+                              (append cc-cmd
+                                      (append ldf
+                                              (append (list obj (sh/path-join lib-dir "libalien_ml_rt.so")
+                                                            (cat "-Wl,-rpath," lib-dir) "-o" bin)
+                                                      (append (c-libs) ldlibs))))
                               nil nil)))
          (ok2 (and ok1
                    (run-step! "run Alien rtf-quant-matmul + ml.cuda_dist_ffi end-to-end driver"
@@ -305,12 +322,29 @@
                               t))))
     ok2))
 
+;; Includes alien_ml_rt.c in library mode while suppressing unused-static warnings from daemon-only helpers
+;; inside the runtime translation unit (probe code after this header stays under full -Wall -Wextra -Werror).
+(def- rt-lib-include-hdr () -> str
+  (cat "#define _GNU_SOURCE\n"
+       "#define ALIEN_ML_RT_LIBRARY\n"
+       "#if defined(__GNUC__) || defined(__clang__)\n"
+       "#pragma GCC diagnostic push\n"
+       "#pragma GCC diagnostic ignored \"-Wunused-function\"\n"
+       "#if defined(__clang__)\n"
+       "#pragma GCC diagnostic ignored \"-Wunneeded-internal-declaration\"\n"
+       "#endif\n"
+       "#endif\n"
+       "#include \"alien_ml_rt.c\"\n"
+       "#if defined(__GNUC__) || defined(__clang__)\n"
+       "#pragma GCC diagnostic pop\n"
+       "#endif\n"))
+
 ;; Compiles and executes the standalone C11 host-guard probe for rt_cuda_nvfp4.h & rt_cuda_mxfp4.h.
-(def- run-nvfp4-mxfp4-c-guards! ((cc str) (tmp str)) -> bool (!io !fs !exec !try)
+(def- run-nvfp4-mxfp4-c-guards! ((cc-cmd (list str)) (cppf (list str)) (eff-cf (list str)) (ldf (list str))
+                                 (ldlibs (list str)) (ov-flags (list str)) (tmp str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((cpath (sh/path-join tmp "nvfp4_mxfp4_guards.c"))
          (bpath (sh/path-join tmp "nvfp4_mxfp4_guards"))
-         (src (cat "#define _GNU_SOURCE\n#include \"ext/ml/rt_common.h\"\n"
-                   "#include \"ext/ml/rt_cuda_nvfp4.h\"\n#include \"ext/ml/rt_cuda_mxfp4.h\"\n"
+         (src (cat (rt-lib-include-hdr)
                    "static void ss(RtState *st, int i, RtDtype dt, int64_t n, CUdeviceptr p, char *hb) {\n"
                    "  RtSlot *s = &st->slots[i]; memset(s, 0, sizeof(*s)); s->in_use = true; s->is_cuda = true;\n"
                    "  s->gen = 1u; s->dtype = dt; s->numel = n; s->nbytes = (size_t)n * rt_dtype_size(dt);\n"
@@ -361,21 +395,19 @@
                    "  oa.alloc_bytes = 0; oa.numel = 0; oa.nbytes = 0; oa.dev_ptr = (CUdeviceptr)0x9010ULL; if (rt_mx_overlap(&oa, &ob)) return 16;\n"
                    "  free(st); return 0;\n}\n"))
          (_w (write-file cpath src))
-         (pdir (sh/realpath tmp))
          (ok1 (run-step! "compile NVFP4/MXFP4 C11 host-guard probe"
-                         (list cc "-std=c11" "-O1" "-I." "-DALIEN_ML_HAVE_W2H_LEAVES"
-                               "-DALIEN_ML_HAVE_W2F_LEAVES" "-DALIEN_ML_HAVE_W4A_LEAVES"
-                               cpath (sh/path-join pdir "rt_common_leaves.o")
-                               (sh/path-join pdir "rt_nvfp4_leaves.o")
-                               (sh/path-join pdir "rt_cuda_mxfp4_leaves.o") "-o" bpath "-lm")
+                         (append cc-cmd
+                                 (append cppf
+                                         (append eff-cf
+                                                 (append (c-flags)
+                                                         (append (list "-Iext/ml" cpath)
+                                                                 (append ov-flags (append ldf (append (list "-o" bpath) (append (c-libs) ldlibs)))))))))
                          nil nil)))
     (and ok1 (run-step! "run NVFP4/MXFP4 C11 host-guard probe" (list bpath) nil nil))))
 
 ;; Builds the C11 source verifying SHM DMA/hostred, Flux (incl. LN_MOD/GN eps), and pretrain guards.
 (def- shm-dma-flux-pt-c-src () -> str
-  (cat "#define _GNU_SOURCE\n"
-       "#define ALIEN_ML_RT_LIBRARY\n"
-       "#include \"alien_ml_rt.c\"\n"
+  (cat (rt-lib-include-hdr)
        "static int g_d2h = 0, g_h2d = 0;\n"
        "static CUresult s_d2h(void *d, CUdeviceptr s, size_t n, CUstream st){(void)d;(void)s;(void)n;(void)st;g_d2h++;return CUDA_SUCCESS;}\n"
        "static CUresult s_h2d(CUdeviceptr d, const void *s, size_t n, CUstream st){(void)d;(void)s;(void)n;(void)st;g_h2d++;return CUDA_SUCCESS;}\n"
@@ -476,17 +508,18 @@
        "  free(c->cp_map); free(c->map); memset(c,0,sizeof(*c)); free(st->streams_state); free(st); return 0;\n}\n"))
 
 ;; Compiles and runs a C11 probe verifying SHM DMA/hostred, Flux, and pretrain emb_hist guards.
-(def- run-shm-dma-flux-pt-c-guards! ((cc str) (tmp str)) -> bool (!io !fs !fs-ro !exec !try)
+(def- run-shm-dma-flux-pt-c-guards! ((cc-cmd (list str)) (cppf (list str)) (eff-cf (list str)) (ldf (list str))
+                                     (ldlibs (list str)) (ov-flags (list str)) (tmp str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((cpath (sh/path-join tmp "shm_dma_flux_pt_guards.c"))
          (bpath (sh/path-join tmp "shm_dma_flux_pt_guards"))
-         (pdir (sh/realpath tmp))
-         (w2r (rtbuild/emit-ptx-overlays-into "." pdir "w2+w4"))
-         (w2f (if (eq (car w2r) 'ok) (cdr w2r) (error (cat "W2+W4 leaf build failed: " (str (cdr w2r))))))
          (_w (write-file cpath (shm-dma-flux-pt-c-src)))
          (ok1 (run-step! "compile SHM-DMA/Flux/Pretrain C11 guard probe"
-                         (append (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
-                                       "-Iext/ml" cpath)
-                                 (append w2f (list "-o" bpath "-lpthread" "-ldl" "-lm")))
+                         (append cc-cmd
+                                 (append cppf
+                                         (append eff-cf
+                                                 (append (c-flags)
+                                                         (append (list "-Iext/ml" cpath)
+                                                                 (append ov-flags (append ldf (append (list "-o" bpath) (append (c-libs) ldlibs)))))))))
                          nil nil)))
     (and ok1 (run-step! "run SHM-DMA/Flux/Pretrain C11 guard probe" (list bpath) nil nil))))
 
@@ -585,54 +618,59 @@
        "  free(st); return 0;\n}\n"))
 
 ;; Compiles and runs a C11 probe verifying FP4/Br=128/wide-RMSNorm overflow, alias, alignment, and scale guards.
-(def- run-fp4-b128-c-guards! ((cc str) (tmp str)) -> bool (!io !fs !fs-ro !exec !try)
+(def- run-fp4-b128-c-guards! ((cc-cmd (list str)) (cppf (list str)) (eff-cf (list str)) (ldf (list str))
+                              (ldlibs (list str)) (ov-flags (list str)) (tmp str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((cpath (sh/path-join tmp "fp4_b128_guards.c"))
          (bpath (sh/path-join tmp "fp4_b128_guards"))
          (pdir (sh/realpath tmp))
          (dlp-o (sh/path-join pdir "rt_dlpack_leaves.o"))
          (dw-o (sh/path-join pdir "rt_dw_stream_leaves.o"))
-         (ov (rtbuild/emit-ptx-overlays-into "." pdir "ptx"))
-         (ov-flags (if (eq (car ov) 'ok) (cdr ov) (error (cat "emit-ptx-overlays failed: " (str (cdr ov))))))
          (_w (write-file cpath (cat (fp4-b128-c-src-p1) (fp4-b128-c-src-p2))))
          (ok1 (run-step! "compile FP4/Br=128/wide-RMSNorm C11 guard probe"
-                         (append (list cc "-std=c11" "-O1" "-ffp-contract=off" "-fno-fast-math"
-                                       "-Wall" "-Wextra" "-Werror" "-Iext/ml"
-                                       cpath "ext/ml/rt_vulkan_dispatch.c" "ext/ml/rt_vulkan_ops.c" dlp-o dw-o)
-                                 (append ov-flags (list "-o" bpath "-lpthread" "-ldl" "-lm")))
+                         (append cc-cmd
+                                 (append cppf
+                                         (append eff-cf
+                                                 (append (c-flags)
+                                                         (append (list "-Iext/ml" cpath "ext/ml/rt_vulkan_dispatch.c"
+                                                                       "ext/ml/rt_vulkan_ops.c" dlp-o dw-o)
+                                                                 (append ov-flags (append ldf (append (list "-o" bpath) (append (c-libs) ldlibs)))))))))
                          nil nil)))
     (and ok1 (run-step! "run FP4/Br=128/wide-RMSNorm C11 guard probe" (list bpath) nil nil))))
 
 ;; Runs C + mock CUDA/NCCL + Alien FFI suites in an isolated temp directory.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
-  (let* ((cc (or (sh/which "cc") (sh/which "gcc") (sh/which "clang")))
-         (env-alien (sh/getenv "ALIEN_BIN"))
+  (let* ((env-alien (sh/getenv "ALIEN_BIN"))
          (alien-bin (if (and (stringp env-alien) (fx> (len env-alien) 0)) env-alien "build/alien")))
-    (cond
-      ((null cc)
-       (tk/skip-suite! "m15_quant_dist_ffi_test" "no C compiler found")
-       0)
-      (t
-       (sh/with-temp-dir
-         "m15_quant_dist_ffi"
-         (lambda (tmp)
-           (let* ((built (build-c-artifacts! cc alien-bin tmp))
-                  (ok-build (car built))
-                  (paths (cdr built))
-                  (lib-dir (at paths 0))
-                  (mock-cu (at paths 1))
-                  (mock-nc (at paths 2))
-                  (test-bin (at paths 3))
-                  (nccl-log (sh/path-join tmp "mock_nccl.log"))
-                  (ok-c (and ok-build
-                             (run-step! "run Pure-Alien m15_quant_dist_cabi_test (CPU + Mock CUDA/NCCL)"
-                                        (list test-bin mock-cu mock-nc nccl-log)
-                                        (list (cons "LD_LIBRARY_PATH" (prepend-ld lib-dir))
-                                              (cons "QD_TEST_TMPDIR" tmp))
-                                        t)))
-                  (ok-aln (and ok-c (run-alien-driver! cc alien-bin lib-dir tmp)))
-                  (ok-fp4 (and ok-aln (run-nvfp4-mxfp4-c-guards! cc tmp)))
-                  (ok-dma (and ok-fp4 (run-shm-dma-flux-pt-c-guards! cc tmp)))
-                  (ok-b128 (and ok-dma (run-fp4-b128-c-guards! cc tmp))))
-             (check! "m15_quant_dist_ffi_test failed" ok-b128)
-             (print "M15_QUANT_DIST_FFI_OK")
-             0)))))))
+    (match (ch/resolve-cc-cmd "M15")
+      ((ch/CcErr msg) (error (cat "m15_quant_dist_ffi_test: " msg)))
+      ((ch/CcMissing reason) (tk/skip-suite! "m15_quant_dist_ffi_test" reason) 0)
+      ((ch/CcOk cc-cmd)
+       (match (ch/resolve-flag-quad "M15")
+         ((ch/FlagsErr msg) (error (cat "m15_quant_dist_ffi_test: " msg)))
+         ((ch/FlagsOk cppf cf ldf ldlibs)
+          (let ((eff-cf (if (null cf) (list "-O2") cf)))
+            (sh/with-temp-dir
+              "m15_quant_dist_ffi"
+              (lambda (tmp)
+                (let* ((built (build-c-artifacts! cc-cmd cppf eff-cf ldf ldlibs alien-bin tmp))
+                       (ok-build (at built 0))
+                       (paths (at built 1))
+                       (ov-flags (at built 2))
+                       (lib-dir (at paths 0))
+                       (mock-cu (at paths 1))
+                       (mock-nc (at paths 2))
+                       (test-bin (at paths 3))
+                       (nccl-log (sh/path-join tmp "mock_nccl.log"))
+                       (ok-c (and ok-build
+                                  (run-step! "run Pure-Alien m15_quant_dist_cabi_test (CPU + Mock CUDA/NCCL)"
+                                             (list test-bin mock-cu mock-nc nccl-log)
+                                             (list (cons "LD_LIBRARY_PATH" (prepend-ld lib-dir))
+                                                   (cons "QD_TEST_TMPDIR" tmp))
+                                             t)))
+                       (ok-aln (and ok-c (run-alien-driver! cc-cmd ldf ldlibs alien-bin lib-dir tmp)))
+                       (ok-fp4 (and ok-aln (run-nvfp4-mxfp4-c-guards! cc-cmd cppf eff-cf ldf ldlibs ov-flags tmp)))
+                       (ok-dma (and ok-fp4 (run-shm-dma-flux-pt-c-guards! cc-cmd cppf eff-cf ldf ldlibs ov-flags tmp)))
+                       (ok-b128 (and ok-dma (run-fp4-b128-c-guards! cc-cmd cppf eff-cf ldf ldlibs ov-flags tmp))))
+                  (check! "m15_quant_dist_ffi_test failed" ok-b128)
+                  (print "M15_QUANT_DIST_FFI_OK")
+                  0))))))))))
