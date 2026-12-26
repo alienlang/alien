@@ -3,6 +3,7 @@
 for unpinned PyTorch reference benchmarks under bench/ml/."""
 import argparse
 import datetime
+import hashlib
 import json
 import math
 import os
@@ -10,6 +11,7 @@ import stat
 import statistics
 import struct
 import subprocess
+import sys
 import tempfile
 import time
 from pathlib import Path
@@ -35,15 +37,31 @@ def gpu_hw_info(round_vram: bool = False) -> dict:
 
     props = torch.cuda.get_device_properties(0)
     gib = props.total_memory / (1024 ** 3)
-    return {"gpu": props.name, "vram_gib": round(gib) if round_vram else int(gib)}
+    return {
+        "gpu": props.name,
+        "vram_gib": round(gib) if round_vram else int(gib),
+        "compute_capability": f"{props.major}.{props.minor}",
+        "sm_count": int(props.multi_processor_count),
+    }
 
 
 def software_info(strip_plus: bool = False) -> dict:
-    """Return PyTorch and CUDA version metadata."""
+    """Return PyTorch, CUDA, and Triton version metadata."""
     import torch
 
     ver = torch.__version__.split("+")[0] if strip_plus else torch.__version__
-    return {"pytorch_version": ver, "cuda_version": torch.version.cuda}
+    try:
+        import triton
+
+        tr_ver = str(triton.__version__)
+    except Exception:
+        tr_ver = "unavailable"
+    return {
+        "pytorch_version": ver,
+        "cuda_version": torch.version.cuda,
+        "triton_version": tr_ver,
+        "bench_common_sha256": hashlib.sha256(Path(__file__).resolve().read_bytes()).hexdigest(),
+    }
 
 
 def format_compact_json(doc, *, sort_keys: bool = False, default=None) -> str:
@@ -179,6 +197,147 @@ def time_eager_and_cudagraph(
     torch.cuda.synchronize()
     cg_t = (time.perf_counter() - t0) * scale / iters
     return eager_t, cg_t
+
+
+def time_eager_cg_and_compile(
+    step,
+    warmup: int = 20,
+    iters: int = 120,
+    prewarm_stream: bool = True,
+    cg_warmup: int = None,
+    unit_us: bool = True,
+    prewarm_steps: int = 3,
+    compile_modes=("default", "max-autotune-no-cudagraphs"),
+    compile_warmup_runs: int = 3,
+    reset_fn=None,
+    return_details: bool = False,
+):
+    """Benchmark a zero-arg GPU step under eager, manual CUDAGraph, and torch.compile+CUDAGraph.
+
+    Tries every mode in compile_modes (captured inside a manual CUDAGraph after warmup), logs any
+    per-mode error to stderr, records graph-break counts via torch._dynamo.utils.counters, and
+    optionally calls reset_fn() outside timing between arms/modes for stateful workloads.
+    """
+    import torch
+
+    if not compile_modes:
+        raise ValueError("compile_modes must be non-empty")
+
+    cg_w = warmup if cg_warmup is None else cg_warmup
+    scale = 1e6 if unit_us else 1e3
+
+    if reset_fn is not None:
+        reset_fn()
+        torch.cuda.synchronize()
+        for _ in range(warmup):
+            _ = step()
+        torch.cuda.synchronize()
+        reset_fn()
+        torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        for _ in range(iters):
+            _ = step()
+        torch.cuda.synchronize()
+        eager_t = (time.perf_counter() - t0) * scale / iters
+
+        reset_fn()
+        torch.cuda.synchronize()
+        if prewarm_stream:
+            s = torch.cuda.Stream()
+            s.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(s):
+                for _ in range(prewarm_steps):
+                    _ = step()
+            torch.cuda.current_stream().wait_stream(s)
+        cg = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(cg):
+            _keep_cg = step()
+        for _ in range(cg_w):
+            cg.replay()
+        torch.cuda.synchronize()
+        reset_fn()
+        torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        for _ in range(iters):
+            cg.replay()
+        torch.cuda.synchronize()
+        cg_t = (time.perf_counter() - t0) * scale / iters
+        del cg, _keep_cg
+    else:
+        eager_t, cg_t = time_eager_and_cudagraph(
+            step,
+            warmup=warmup,
+            iters=iters,
+            prewarm_stream=prewarm_stream,
+            cg_warmup=cg_warmup,
+            unit_us=unit_us,
+            prewarm_steps=prewarm_steps,
+        )
+
+    best_compile_t = None
+    best_mode = None
+    errs = []
+    mode_details = {}
+    for mode in compile_modes:
+        try:
+            if reset_fn is not None:
+                reset_fn()
+            torch._dynamo.reset()
+            torch._dynamo.utils.counters.clear()
+            cstep = torch.compile(step, mode=mode)
+            for _ in range(compile_warmup_runs):
+                _ = cstep()
+            torch.cuda.synchronize()
+            if prewarm_stream:
+                s = torch.cuda.Stream()
+                s.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(s):
+                    for _ in range(prewarm_steps):
+                        _ = cstep()
+                torch.cuda.current_stream().wait_stream(s)
+            cg = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(cg):
+                _keep = cstep()
+            gb_dict = dict(torch._dynamo.utils.counters.get("graph_break", {}))
+            graph_breaks = int(sum(gb_dict.values()))
+            for _ in range(cg_w):
+                cg.replay()
+            torch.cuda.synchronize()
+            if reset_fn is not None:
+                reset_fn()
+                torch.cuda.synchronize()
+            t0 = time.perf_counter()
+            for _ in range(iters):
+                cg.replay()
+            torch.cuda.synchronize()
+            ct = (time.perf_counter() - t0) * scale / iters
+            del cg, _keep
+            torch.cuda.empty_cache()
+            if not (math.isfinite(ct) and ct > 0.0):
+                raise RuntimeError(f"non-finite compile latency {ct!r}")
+            ct_r = round(ct, 3)
+            mode_details[mode] = {
+                "status": "ok",
+                "us": ct_r,
+                "graph_breaks": graph_breaks,
+            }
+            if best_compile_t is None or ct_r < best_compile_t:
+                best_compile_t = ct_r
+                best_mode = mode
+        except Exception as exc:
+            msg = f"{type(exc).__name__}: {exc}"
+            errs.append(f"{mode}: {msg}")
+            mode_details[mode] = {"status": "error", "error": msg[:240]}
+            print(f"[WARN] torch.compile(mode={mode!r}) failed: {msg}", file=sys.stderr)
+            try:
+                torch.cuda.empty_cache()
+            except Exception:
+                pass
+    if best_compile_t is None:
+        raise RuntimeError("all torch.compile+CUDAGraph modes failed: " + "; ".join(errs))
+    if return_details:
+        return eager_t, cg_t, best_compile_t, best_mode, mode_details
+    return eager_t, cg_t, best_compile_t, best_mode
 
 
 def time_cuda_events(fn, warmup: int = 1, iters: int = 5):

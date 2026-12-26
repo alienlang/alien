@@ -1225,8 +1225,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   dual-arch certification test `tests/ml/recsys/cuda_layers/m45_p1b_recsys_gbdt_sm90a_cert_test.aln`
   (`docs/designs/ml/alien-p1b-recsys-gbdt-sm90a-design.md`), and published certified H100 ABBA scorecards
   (`bench/ml/recsys/results_h100_recsys_fullstack.json`, `bench/ml/recsys/results_h100_recsys_fullstack_v2.json`,
-  `bench/ml/recsys/results_h100_gbdt_oblivious.json`): 34/34 WIN across H100 (`sm_90a`, 3.57x geomean) and A100 (`sm_80`, 3.36x
-  geomean) vs `torch.compile + CUDAGraph` (3.47x combined geomean).
+  `bench/ml/recsys/results_h100_gbdt_oblivious.json`, plus separate A100-80GB scorecards): 32/34 WIN across H100
+  (`sm_90a`, 16/17 wins, 2.6070x overall / 1.3310x 10-cell RecSys geomean) and A100-80GB (`sm_80`, 16/17 wins,
+  2.6200x overall / 1.3084x 10-cell RecSys geomean) vs fastest successful measured public PyPI PyTorch 2.11.0+cu128 arm.
 - Added native Hopper `sm_90a` PTX 8.5 and vectorized Ampere `sm_80` GPU engines for Tabular Deep Learning
   (`ml.cuda_ple`, `ml.cuda_node_tree`, `ml.cuda_node_flash_sm90a`), Histogram Leaf-Wise GBDT
   (`ml.cuda_gbdt_lw_sm90a`), and Multi-Task Vector-Leaf GBDT (`ml.cuda_gbdt_mt_sm90a`), added the dual-arch

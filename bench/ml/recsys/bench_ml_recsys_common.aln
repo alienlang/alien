@@ -6,7 +6,10 @@
 (module bench_ml_recsys_common
   (import str :as s)
   (import ml.runtime :as rt)
-  (export load-ptx!)
+  (export load-ptx! make-det-bf16! make-det-bf16-as-f32! perm-1-ptx perm-3-ptx)
+
+  (def- unwrap-c ((lbl str) (r any)) -> any
+    (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat lbl ": " (format-sexp r)))))
 
   ;; Loads or reuses PTX module `nm` in sess via BLOB_ALLOC + KERNEL_LOAD; returns (ok . kernel-id) or the RPC error.
   (def load-ptx! ((sess rt/RtSession) (nm str) (ptx str) (bx i64)) -> (pair sym any) (!io !fs !net !try)
@@ -22,4 +25,96 @@
                    (bid (sub sra 0 sp))
                    (path (sub sra (fx+ sp 1) (len sra)))
                    (_w (write-file path ptx)))
-              (rt/rt-rpc-i64 sess (cat "KERNEL_LOAD ptx " nm " " (str bx) " 1 1 0 0 " bid) "kload"))))))))
+              (rt/rt-rpc-i64 sess (cat "KERNEL_LOAD ptx " nm " " (str bx) " 1 1 0 0 " bid) "kload")))))))
+
+  ;; Deterministic non-uniform zero-mean BF16 initializer on GPU (bit-identical to Python _det_bf16):
+  ;; dst[i] = bf16(scale * ((((i * 2654435761 + seed) >> 16) & 1023) * (1/512) - 1.0)).
+  (def- fill-det-bf16-ptx () -> str
+    (let ((p1 (cat ".version 7.8\n.target sm_80\n.address_size 64\n"
+                   ".visible .entry bench_fill_det_bf16(.param .u64 p_dst, .param .u64 p_dl, .param .u32 p_n, .param .u32 p_seed, .param .u32 p_sb) {\n"
+                   "  .reg .u64 %pd, %off, %addr; .reg .u32 %n, %seed, %sb, %t, %i, %h; .reg .f32 %f, %sc; .reg .b16 %b; .reg .pred %p0;\n"
+                   "  ld.param.u64 %pd, [p_dst]; ld.param.u32 %n, [p_n]; ld.param.u32 %seed, [p_seed]; ld.param.u32 %sb, [p_sb];\n"))
+          (p2 (cat "  mov.b32 %sc, %sb; mov.u32 %t, %tid.x; mov.u32 %i, %ctaid.x; mad.lo.u32 %i, %i, 256, %t;\n"
+                   "  setp.ge.u32 %p0, %i, %n; @%p0 bra R;\n"
+                   "  mul.lo.u32 %h, %i, 2654435761; add.u32 %h, %h, %seed; shr.u32 %h, %h, 16; and.b32 %h, %h, 1023;\n"
+                   "  cvt.rn.f32.u32 %f, %h; fma.rn.f32 %f, %f, 0f3B000000, 0fBF800000; mul.rn.f32 %f, %f, %sc; cvt.rn.bf16.f32 %b, %f;\n"
+                   "  cvt.u64.u32 %off, %i; shl.b64 %off, %off, 1; add.u64 %addr, %pd, %off; st.global.b16 [%addr], %b;\n"
+                   "R: ret; }\n")))
+      (cat p1 p2)))
+
+  (def make-det-bf16! ((sess rt/RtSession) (n i64) (seed i64) (scale f64)) -> i64 (!io !fs !net !try)
+    (let* ((kf (unwrap-c "kf" (load-ptx! sess "bench_fill_det_bf16" (fill-det-bf16-ptx) 256)))
+           (sb (f64->f32-bits scale))
+           (gx (fx/ (fx+ n 255) 256))
+           (ls (list (cat "ALLOC bf16 " (str n))
+                     (cat "KERNEL_LAUNCH " (str kf) " " (str gx) " 1 1 256 1 1 0 4 w:bf16:r:0 s:u32:"
+                          (str n) " s:u32:" (str seed) " s:u32:" (str sb))))
+           (pid (unwrap-c "pf" (rt/rt-plan-create sess 0 (list 0) ls)))
+           (outs (unwrap-c "rf" (rt/rt-plan-run sess pid nil nil))))
+      (unwrap-c "pfr" (rt/rt-plan-free sess pid))
+      (car outs)))
+
+  (def- fill-det-bf16-as-f32-ptx () -> str
+    (let ((p1 (cat ".version 7.8\n.target sm_80\n.address_size 64\n"
+                   ".visible .entry bench_fill_det_bf16_f32(.param .u64 p_dst, .param .u64 p_dl, .param .u32 p_n, .param .u32 p_seed, .param .u32 p_sb) {\n"
+                   "  .reg .u64 %pd, %off, %addr; .reg .u32 %n, %seed, %sb, %t, %i, %h; .reg .f32 %f, %sc; .reg .b16 %b; .reg .pred %p0;\n"
+                   "  ld.param.u64 %pd, [p_dst]; ld.param.u32 %n, [p_n]; ld.param.u32 %seed, [p_seed]; ld.param.u32 %sb, [p_sb];\n"))
+          (p2 (cat "  mov.b32 %sc, %sb; mov.u32 %t, %tid.x; mov.u32 %i, %ctaid.x; mad.lo.u32 %i, %i, 256, %t;\n"
+                   "  setp.ge.u32 %p0, %i, %n; @%p0 bra R;\n"
+                   "  mul.lo.u32 %h, %i, 2654435761; add.u32 %h, %h, %seed; shr.u32 %h, %h, 16; and.b32 %h, %h, 1023;\n"
+                   "  cvt.rn.f32.u32 %f, %h; fma.rn.f32 %f, %f, 0f3B000000, 0fBF800000; mul.rn.f32 %f, %f, %sc;\n"
+                   "  cvt.rn.bf16.f32 %b, %f; cvt.f32.bf16 %f, %b;\n"
+                   "  cvt.u64.u32 %off, %i; shl.b64 %off, %off, 2; add.u64 %addr, %pd, %off; st.global.f32 [%addr], %f;\n"
+                   "R: ret; }\n")))
+      (cat p1 p2)))
+
+  (def make-det-bf16-as-f32! ((sess rt/RtSession) (n i64) (seed i64) (scale f64)) -> i64 (!io !fs !net !try)
+    (let* ((kf (unwrap-c "kff" (load-ptx! sess "bench_fill_det_bf16_f32" (fill-det-bf16-as-f32-ptx) 256)))
+           (sb (f64->f32-bits scale))
+           (gx (fx/ (fx+ n 255) 256))
+           (ls (list (cat "ALLOC f32 " (str n))
+                     (cat "KERNEL_LAUNCH " (str kf) " " (str gx) " 1 1 256 1 1 0 4 w:f32:r:0 s:u32:"
+                          (str n) " s:u32:" (str seed) " s:u32:" (str sb))))
+           (pid (unwrap-c "pff" (rt/rt-plan-create sess 0 (list 0) ls)))
+           (outs (unwrap-c "rff" (rt/rt-plan-run sess pid nil nil))))
+      (unwrap-c "pffr" (rt/rt-plan-free sess pid))
+      (car outs)))
+
+  ;; Vectorized 128-bit (8x bf16) BSHD <-> BHSD head-layout permute for dh=64 (dir=0: BSHD->BHSD, dir=1: BHSD->BSHD).
+  (def perm-1-ptx () -> str
+    (let ((p1 (cat ".version 7.8\n.target sm_80\n.address_size 64\n"
+                   ".visible .entry bench_perm_1_bf16(.param .u64 p_s, .param .u64 p_sl, .param .u64 p_d, .param .u64 p_dl, .param .u32 p_b, .param .u32 p_l, .param .u32 p_h, .param .u32 p_dir) {\n"
+                   "  .reg .u64 %ps, %pd, %os, %od, %as, %ad; .reg .u32 %b, %l, %h, %dir, %tot, %t, %idx, %v, %tmp, %hi, %li, %bi, %bshd, %bhsd, %r0, %r1, %r2, %r3; .reg .pred %p0, %p1;\n"
+                   "  ld.param.u64 %ps, [p_s]; ld.param.u64 %pd, [p_d]; ld.param.u32 %b, [p_b]; ld.param.u32 %l, [p_l]; ld.param.u32 %h, [p_h]; ld.param.u32 %dir, [p_dir];\n"))
+          (p2 (cat "  mul.lo.u32 %tot, %b, %l; mul.lo.u32 %tot, %tot, %h; shl.b32 %tot, %tot, 3;\n"
+                   "  mov.u32 %t, %tid.x; mov.u32 %idx, %ctaid.x; mad.lo.u32 %idx, %idx, 256, %t; setp.ge.u32 %p0, %idx, %tot; @%p0 bra R;\n"
+                   "  and.b32 %v, %idx, 7; shr.u32 %tmp, %idx, 3; rem.u32 %hi, %tmp, %h; div.u32 %tmp, %tmp, %h; rem.u32 %li, %tmp, %l; div.u32 %bi, %tmp, %l;\n"
+                   "  mov.u32 %bshd, %idx; mad.lo.u32 %bhsd, %bi, %h, %hi; mad.lo.u32 %bhsd, %bhsd, %l, %li; shl.b32 %bhsd, %bhsd, 3; add.u32 %bhsd, %bhsd, %v;\n"))
+          (p3 (cat "  setp.ne.u32 %p1, %dir, 0;\n"
+                   "  selp.u32 %tmp, %bhsd, %bshd, %p1; cvt.u64.u32 %os, %tmp; shl.b64 %os, %os, 4; add.u64 %as, %ps, %os;\n"
+                   "  selp.u32 %tmp, %bshd, %bhsd, %p1; cvt.u64.u32 %od, %tmp; shl.b64 %od, %od, 4; add.u64 %ad, %pd, %od;\n"
+                   "  ld.global.v4.u32 {%r0, %r1, %r2, %r3}, [%as]; st.global.v4.u32 [%ad], {%r0, %r1, %r2, %r3};\n"
+                   "R: ret; }\n")))
+      (cat p1 p2 p3)))
+
+  (def perm-3-ptx () -> str
+    (let ((p1 (cat ".version 7.8\n.target sm_80\n.address_size 64\n"
+                   ".visible .entry bench_perm_3_bf16(.param .u64 p_s0, .param .u64 p_s0l, .param .u64 p_s1, .param .u64 p_s1l, .param .u64 p_s2, .param .u64 p_s2l, "
+                   ".param .u64 p_d0, .param .u64 p_d0l, .param .u64 p_d1, .param .u64 p_d1l, .param .u64 p_d2, .param .u64 p_d2l, "
+                   ".param .u32 p_b, .param .u32 p_l, .param .u32 p_h, .param .u32 p_dir) {\n"
+                   "  .reg .u64 %p0s, %p1s, %p2s, %p0d, %p1d, %p2d, %os, %od, %as, %ad; .reg .u32 %b, %l, %h, %dir, %tot, %t, %idx, %v, %tmp, %hi, %li, %bi, %bshd, %bhsd, %r0, %r1, %r2, %r3; .reg .pred %q0, %q1;\n"))
+          (p2 (cat "  ld.param.u64 %p0s, [p_s0]; ld.param.u64 %p1s, [p_s1]; ld.param.u64 %p2s, [p_s2];\n"
+                   "  ld.param.u64 %p0d, [p_d0]; ld.param.u64 %p1d, [p_d1]; ld.param.u64 %p2d, [p_d2];\n"
+                   "  ld.param.u32 %b, [p_b]; ld.param.u32 %l, [p_l]; ld.param.u32 %h, [p_h]; ld.param.u32 %dir, [p_dir];\n"
+                   "  mul.lo.u32 %tot, %b, %l; mul.lo.u32 %tot, %tot, %h; shl.b32 %tot, %tot, 3;\n"
+                   "  mov.u32 %t, %tid.x; mov.u32 %idx, %ctaid.x; mad.lo.u32 %idx, %idx, 256, %t; setp.ge.u32 %q0, %idx, %tot; @%q0 bra R;\n"))
+          (p3 (cat "  and.b32 %v, %idx, 7; shr.u32 %tmp, %idx, 3; rem.u32 %hi, %tmp, %h; div.u32 %tmp, %tmp, %h; rem.u32 %li, %tmp, %l; div.u32 %bi, %tmp, %l;\n"
+                   "  mov.u32 %bshd, %idx; mad.lo.u32 %bhsd, %bi, %h, %hi; mad.lo.u32 %bhsd, %bhsd, %l, %li; shl.b32 %bhsd, %bhsd, 3; add.u32 %bhsd, %bhsd, %v;\n"
+                   "  setp.ne.u32 %q1, %dir, 0;\n"
+                   "  selp.u32 %tmp, %bhsd, %bshd, %q1; cvt.u64.u32 %os, %tmp; shl.b64 %os, %os, 4;\n"
+                   "  selp.u32 %tmp, %bshd, %bhsd, %q1; cvt.u64.u32 %od, %tmp; shl.b64 %od, %od, 4;\n"))
+          (p4 (cat "  add.u64 %as, %p0s, %os; add.u64 %ad, %p0d, %od; ld.global.v4.u32 {%r0, %r1, %r2, %r3}, [%as]; st.global.v4.u32 [%ad], {%r0, %r1, %r2, %r3};\n"
+                   "  add.u64 %as, %p1s, %os; add.u64 %ad, %p1d, %od; ld.global.v4.u32 {%r0, %r1, %r2, %r3}, [%as]; st.global.v4.u32 [%ad], {%r0, %r1, %r2, %r3};\n"
+                   "  add.u64 %as, %p2s, %os; add.u64 %ad, %p2d, %od; ld.global.v4.u32 {%r0, %r1, %r2, %r3}, [%as]; st.global.v4.u32 [%ad], {%r0, %r1, %r2, %r3};\n"
+                   "R: ret; }\n")))
+      (cat p1 p2 p3 p4))))
