@@ -592,7 +592,7 @@
     "(def- exp-decode-seq ((step i64) (nsteps i64) (acc (list i64))) -> (list i64)\n"
     "  (if (fx>= step nsteps) (reverse acc) (exp-decode-seq (fx+ step 1) nsteps (cons (fx+ 10 (fxmod step 50)) acc))))\n"
     "(def main () -> i64 (!io !fs !net !try)\n"
-    "  (let ((sess (rt/make-rtsession 0 -1 \"cpu\" \"/m45\" 'cpu nil nil nil 0 0)))\n"
+    "  (let ((sess (rt/make-rtsession 0 -1 \"cpu\" \"/m45\" 'cpu nil nil nil 0 0 0)))\n"
     "    (if (not (and (chk-tbe-m sess 1) (chk-tbe-m sess 2) (chk-tbe-m sess 3) (chk-tbe-m sess 4)\n"
     "                  (chk-tbe-m sess 5) (chk-tbe-m sess 8) (chk-tbe-m sess 40) (chk-tbe-sparse-unsorted)))\n"
     "      (error \"M45_TBE_MULTI_FAIL\")\n"

@@ -1,0 +1,1148 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/llm/multi_gpu/m15_ring_attn_vram_cert_test.aln -- Deterministic CPU certification for
+;;; 8x A100 16K-128K Ring Attention VRAM optimization (ml.ring_attn_8gpu + ml.cp_train_8gpu).
+;;;
+;;; Verifies on CPU-only hosts (zero physical GPU required):
+;;;   1. Analytical peak VRAM model across all 5 A100 benchmark cells (cp8_s16k, cp8_s32k,
+;;;      cp8_s64k, cp8_s128k, cp4_dp2_s32k): enforces the modeled 18%-30% VRAM cut and projected
+;;;      vram_ratio (PyTorch ref / Alien model) >= 1.07x (1.07x-1.16x; modeled projection, not
+;;;      measured A100 hardware).
+;;;   2. Production compact static BF16, lean BF16, and lean F32 Ring entrypoints at CP=2, 4, 8
+;;;      against f64 leaf/DMA emulation: O/LSE/dQ/dK/dV match dense causal attention (< 1e-12),
+;;;      and the fixture enforces KV upload sources, stream-0 event waits, KV_DONE generation
+;;;      completion, and DMA-safe buffer frees. Not a physical GPU precision test.
+;;;   3. Live CP=2 BF16 mock-CUDA lean vs retain peak_bytes (exact match to analytical model) and
+;;;      zero-leak teardown; live CP=4 x DP=2 + multi-chunk S=8192 CE & producer-to-consumer
+;;;      routing checks; phase-scoped faults through the real lean step.
+
+(import str :as s)
+(import sh :as sh)
+(import ml.math_pure :only (exp log))
+(import ml.cabi_harness :as ch)
+(import ml.runtime :as rt)
+(import ml.llm_pretrain_4gpu :as pt)
+(import ml.ring_attn_8gpu :as ra)
+(import ml.cp_train_8gpu :as cp)
+
+;; Fails closed if cond is false.
+(def- check ((label str) (ok bool)) -> bool !try
+  (if ok t (error (cat "FAIL: " label))))
+
+;; Unwraps (ok . v) or throws a labeled error.
+(def- must ((label str) (res any)) -> any !try
+  (if (and (pairp res) (eq (car res) 'ok)) (cdr res) (error (cat label ": " (str res)))))
+
+;; Reads --flag value from argv list.
+(def- cli-get ((args (list str)) (flag str) (dflt str)) -> str
+  (cond ((or (null args) (null (cdr args))) dflt)
+        ((equal (car args) flag) (car (cdr args)))
+        (t (cli-get (cdr args) flag dflt))))
+
+;; Parses i64 from string with default.
+(def- parse-i64 ((st str) (dflt i64)) -> i64
+  (let ((v (s/parse-int-strict st))) (if (null v) dflt v)))
+
+;; Absolute value of f64.
+(def- f64abs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Maximum of two f64 values.
+(def- f64max ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
+
+;; Formats f64 to 4 decimal places.
+(def- f4 ((x f64)) -> str
+  (let* ((neg (f64< x 0.0)) (ax (if neg (f64- 0.0 x) x))
+         (sc (f64->int (f64+ (f64* ax 10000.0) 0.5)))
+         (w (fx/ sc 10000)) (fr (fxmod sc 10000))
+         (fs (cond ((fx< fr 10) (cat "000" (str fr)))
+                   ((fx< fr 100) (cat "00" (str fr)))
+                   ((fx< fr 1000) (cat "0" (str fr)))
+                   (t (str fr)))))
+    (cat (if neg "-" "") (str w) "." fs)))
+
+;; Formats bytes as GiB string.
+(def- gib-s ((b i64)) -> str (f4 (f64/ (f64 b) 1073741824.0)))
+
+;; Resolves alien-ml-rt binary from ALIEN_ML_RT_BIN or ext/ml/build/alien-ml-rt.
+(def- find-rt-bin () -> str (!fs !fs-ro !exec !try)
+  (let ((env (sh/getenv "ALIEN_ML_RT_BIN")))
+    (cond
+      ((and (stringp env) (fx> (len env) 0) (sh/exec-p env)) env)
+      ((sh/exec-p "ext/ml/build/alien-ml-rt") "ext/ml/build/alien-ml-rt")
+      (t (let ((br (rt/rt-build-daemon "." nil)))
+           (if (eq (car br) 'ok) (str (cdr br)) (error (cat "rt-build-daemon failed: " (str (cdr br))))))))))
+
+;; ---------------------------------------------------------------------------
+;; Part 1: Analytical Peak VRAM Projections Across All 5 A100 Benchmark Cells
+;; ---------------------------------------------------------------------------
+
+;; Llama-1B-class benchmark model matching bench/ml/bench_msl_8gpu_cp_ring_oss.aln.
+(def- bench-model () -> pt/PtModel
+  (pt/make-ptmodel 'llama 32000 2048 16 16 8 5632 131072 500000.0 0.00001))
+
+;; Verifies one cell's modeled VRAM reduction (18%-30%) and projected ratio >= 1.07x vs PT ref.
+(def- cert-cell-vram! ((md pt/PtModel) (spec (list any))) -> bool (!io !try)
+  (let* ((name (nth 0 spec)) (cp-d (nth 1 spec)) (dp-d (nth 2 spec))
+         (bg (nth 3 spec)) (seq (nth 4 spec))
+         (old-gib (nth 5 spec)) (pt-gib (nth 6 spec))
+         (acc (cp/cp-vram-accounting md cp-d dp-d bg seq t))
+         (leg-b (get acc "legacy-bytes")) (lean-b (get acc "lean-bytes"))
+         (r-leg (get acc "ring-legacy")) (r-fwd (get acc "ring-lean-fwd")) (r-bwd (get acc "ring-lean-bwd"))
+         (lean-gib (f64/ (f64 lean-b) 1073741824.0))
+         (ratio (f64/ pt-gib lean-gib))
+         (pct-cut (f64* 100.0 (f64- 1.0 (f64/ lean-gib old-gib))))
+         (rf-cut (f64* 100.0 (f64- 1.0 (f64/ (f64 r-fwd) (f64 r-leg)))))
+         (rb-cut (f64* 100.0 (f64- 1.0 (f64/ (f64 r-bwd) (f64 r-leg))))))
+    (check (cat name " lean < legacy") (fx< lean-b leg-b))
+    (check (cat name " modeled cut in [18%, 30%] (got " (f4 pct-cut) "%)")
+           (and (not (f64< pct-cut 18.0)) (not (f64> pct-cut 30.0))))
+    (check (cat name " projected vram_ratio >= 1.07x vs PT ref (got " (f4 ratio) "x)")
+           (not (f64< ratio 1.07)))
+    (check (cat name " ring-fwd cut >= 70% (got " (f4 rf-cut) "%)") (f64> rf-cut 70.0))
+    (check (cat name " ring-bwd cut >= 35% (got " (f4 rb-cut) "%)") (f64> rb-cut 35.0))
+    (let* ((rcfg (ra/make-ringattncfg (fx/ bg dp-d) (pt/ptmodel-heads md) (pt/ptmodel-kv-heads md)
+                                      seq (fx/ (pt/ptmodel-dim md) (pt/ptmodel-heads md)) t
+                                      0.08838834764831845))
+           (rv (ra/ring-attn-vram-bytes rcfg cp-d t)))
+      (check (cat name " ring-attn-vram-bytes matches cp-vram-accounting")
+             (and (fx= (get rv "legacy") r-leg) (fx= (get rv "lean-fwd") r-fwd)
+                  (fx= (get rv "lean-bwd") r-bwd))))
+    (print (cat "  [VRAM-MODEL] " name ": base=" (f4 old-gib) " GiB -> proj=" (gib-s lean-b)
+                " GiB (-" (f4 pct-cut) "%) vs PT-ref=" (f4 pt-gib) " GiB | proj_ratio=" (f4 ratio)
+                "x | ring_fwd=-" (f4 rf-cut) "% ring_bwd=-" (f4 rb-cut) "%"))
+    t))
+
+;; Certifies modeled VRAM projections across all 5 8x A100 CP Ring benchmark cells.
+(def- test-vram-accounting! () -> bool (!io !try)
+  (let ((md (bench-model))
+        (cells (list (list "cp8_s16k" 8 1 1 16384 14.4578 13.6190)
+                     (list "cp8_s32k" 8 1 1 32768 15.2809 13.6902)
+                     (list "cp8_s64k" 8 1 1 65536 16.9272 14.2109)
+                     (list "cp8_s128k" 8 1 1 131072 20.2196 15.2683)
+                     (list "cp4_dp2_s32k" 4 2 2 32768 16.9272 14.2109))))
+    (cert-cells-go! md cells)
+    (print (cat "  [PASS] Part 1: 5/5 cells meet modeled VRAM bounds "
+                "(18%-30% cut, projected ratio 1.07x-1.16x vs PT ref)"))
+    t))
+
+;; Iterates cert-cell-vram! over cells.
+(def- cert-cells-go! ((md pt/PtModel) (xs (list (list any)))) -> bool (!io !try)
+  (if (null xs) t (progn (cert-cell-vram! md (car xs)) (cert-cells-go! md (cdr xs)))))
+
+;; ---------------------------------------------------------------------------
+;; Part 2: Exact f64 Numerical Parity of Zig-Zag Ring Online-Softmax Attention
+;; ---------------------------------------------------------------------------
+
+;; Deterministic bounded f64 entry for synthetic attention tensors.
+(def- synth-val ((tag i64) (i i64) (j i64) (k i64)) -> f64
+  (let* ((h0 (fxand (fx+ (fx* tag 2654435761) (fx+ (fx* i 104729) (fx+ (fx* j 7919) (fx* k 3571)))) 1048575))
+         (h1 (fxand (fx* (fxxor h0 (fxshr h0 9)) 2246822519) 65535)))
+    (f64* 0.35 (f64- (f64/ (f64 h1) 32768.0) 1.0))))
+
+;; Builds flat f64 vector of length n filled by f(idx).
+(def- make-f64-arr ((n i64) (f (fn (i64) f64))) -> (vec f64)
+  (make-f64-arr-go (vec-make n 0.0) 0 n f))
+
+;; Recursive fill helper for make-f64-arr.
+(def- make-f64-arr-go ((v (vec f64)) (i i64) (n i64) (f (fn (i64) f64))) -> (vec f64)
+  (if (fx>= i n) v (make-f64-arr-go (put v i (funcall f i)) (fx+ i 1) n f)))
+
+;; Adds delta to element idx of a f64 vector.
+(def- vec-add! ((v (vec f64)) (idx i64) (delta f64)) -> (vec f64)
+  (put v idx (f64+ (vec-ref v idx) delta)))
+
+;; Dot product of q[qbase..qbase+dh) and k[kbase..kbase+dh).
+(def- dot-dh ((q (vec f64)) (qb i64) (k (vec f64)) (kb i64) (i i64) (dh i64) (acc f64)) -> f64
+  (if (fx>= i dh)
+    acc
+    (dot-dh q qb k kb (fx+ i 1) dh (f64+ acc (f64* (vec-ref q (fx+ qb i)) (vec-ref k (fx+ kb i)))))))
+
+;; Computes one block forward attention (q[sq, dh], k[sk, dh], v[sk, dh]) -> (list o-blk lse-blk).
+(def- blk-fwd ((q (vec f64)) (k (vec f64)) (v (vec f64)) (sq i64) (sk i64) (dh i64)
+               (scale f64) (causal bool)) -> (list (vec f64))
+  (blk-fwd-rows q k v sq sk dh scale causal 0 (vec-make (fx* sq dh) 0.0) (vec-make sq -1e38)))
+
+;; Loops over query rows for blk-fwd.
+(def- blk-fwd-rows ((q (vec f64)) (k (vec f64)) (v (vec f64)) (sq i64) (sk i64) (dh i64)
+                    (scale f64) (causal bool) (qi i64) (o (vec f64)) (lse (vec f64))) -> (list (vec f64))
+  (if (fx>= qi sq)
+    (list o lse)
+    (let* ((k-lim (if causal (fx+ qi 1) sk))
+           (qb (fx* qi dh))
+           (sc (blk-scores q qb k 0 k-lim dh scale (vec-make k-lim 0.0)))
+           (mx (blk-max sc 0 k-lim -1e38))
+           (se (blk-sumexp sc 0 k-lim mx 0.0))
+           (row-lse (f64+ mx (log se)))
+           (o1 (blk-accum-ov sc mx se v k-lim dh o qb 0)))
+      (blk-fwd-rows q k v sq sk dh scale causal (fx+ qi 1) o1 (put lse qi row-lse)))))
+
+;; Computes scaled QK^T scores for one query row.
+(def- blk-scores ((q (vec f64)) (qb i64) (k (vec f64)) (ki i64) (klim i64) (dh i64)
+                  (scale f64) (out (vec f64))) -> (vec f64)
+  (if (fx>= ki klim)
+    out
+    (blk-scores q qb k (fx+ ki 1) klim dh scale
+                (put out ki (f64* scale (dot-dh q qb k (fx* ki dh) 0 dh 0.0))))))
+
+;; Row max over scores[0..klim).
+(def- blk-max ((sc (vec f64)) (ki i64) (klim i64) (mx f64)) -> f64
+  (if (fx>= ki klim) mx (blk-max sc (fx+ ki 1) klim (f64max mx (vec-ref sc ki)))))
+
+;; Row sum of exp(sc[ki] - mx).
+(def- blk-sumexp ((sc (vec f64)) (ki i64) (klim i64) (mx f64) (acc f64)) -> f64
+  (if (fx>= ki klim) acc (blk-sumexp sc (fx+ ki 1) klim mx (f64+ acc (exp (f64- (vec-ref sc ki) mx))))))
+
+;; Computes o[qb..qb+dh) = sum_ki (exp(sc[ki]-mx)/se) * v[ki, :].
+(def- blk-accum-ov ((sc (vec f64)) (mx f64) (se f64) (v (vec f64)) (klim i64) (dh i64)
+                    (o (vec f64)) (qb i64) (ki i64)) -> (vec f64)
+  (if (fx>= ki klim)
+    o
+    (let ((p (f64/ (exp (f64- (vec-ref sc ki) mx)) se)))
+      (blk-accum-ov sc mx se v klim dh (blk-axpy o qb v (fx* ki dh) p 0 dh) qb (fx+ ki 1)))))
+
+;; dst[db+d] += a * src[sb+d] for d in [0, dh).
+(def- blk-axpy ((dst (vec f64)) (db i64) (src (vec f64)) (sb i64) (a f64) (d i64) (dh i64)) -> (vec f64)
+  (if (fx>= d dh)
+    dst
+    (blk-axpy (vec-add! dst (fx+ db d) (f64* a (vec-ref src (fx+ sb d)))) db src sb a (fx+ d 1) dh)))
+
+;; Online-softmax merge matching RING_ATTN_MERGE: updates (o-acc, lse-acc) with (o-blk, lse-blk).
+(def- online-merge ((o-acc (vec f64)) (lse-acc (vec f64)) (o-blk (vec f64)) (lse-blk (vec f64))
+                    (sq i64) (dh i64) (qi i64)) -> (list (vec f64))
+  (if (fx>= qi sq)
+    (list o-acc lse-acc)
+    (let* ((la (vec-ref lse-acc qi)) (lb (vec-ref lse-blk qi))
+           (mn (f64max la lb))
+           (ln (f64+ mn (log (f64+ (exp (f64- la mn)) (exp (f64- lb mn))))))
+           (wa (exp (f64- la ln))) (wb (exp (f64- lb ln)))
+           (o1 (merge-row o-acc o-blk (fx* qi dh) wa wb 0 dh)))
+      (online-merge o1 (put lse-acc qi ln) o-blk lse-blk sq dh (fx+ qi 1)))))
+
+;; Rescales and accumulates one row of o-acc.
+(def- merge-row ((oa (vec f64)) (ob (vec f64)) (base i64) (wa f64) (wb f64) (d i64) (dh i64)) -> (vec f64)
+  (if (fx>= d dh)
+    oa
+    (let ((idx (fx+ base d)))
+      (merge-row (put oa idx (f64+ (f64* wa (vec-ref oa idx)) (f64* wb (vec-ref ob idx))))
+                 ob base wa wb (fx+ d 1) dh))))
+
+;; Block backward attention using global (o, lse): accumulates into dq, returns (list dq dk dv).
+(def- blk-bwd ((q (vec f64)) (k (vec f64)) (v (vec f64)) (o (vec f64)) (do (vec f64)) (lse (vec f64))
+               (dq (vec f64)) (sq i64) (sk i64) (dh i64) (scale f64) (causal bool)) -> (list (vec f64))
+  (blk-bwd-rows q k v o do lse dq (vec-make (fx* sk dh) 0.0) (vec-make (fx* sk dh) 0.0)
+                sq sk dh scale causal 0))
+
+;; Loops over query rows for blk-bwd.
+(def- blk-bwd-rows ((q (vec f64)) (k (vec f64)) (v (vec f64)) (o (vec f64)) (do (vec f64)) (lse (vec f64))
+                    (dq (vec f64)) (dk (vec f64)) (dv (vec f64))
+                    (sq i64) (sk i64) (dh i64) (scale f64) (causal bool) (qi i64)) -> (list (vec f64))
+  (if (fx>= qi sq)
+    (list dq dk dv)
+    (let* ((klim (if causal (fx+ qi 1) sk))
+           (qb (fx* qi dh))
+           (delta (dot-dh o qb do qb 0 dh 0.0))
+           (lq (vec-ref lse qi))
+           (res (blk-bwd-keys q k v do dq dk dv qb lq delta 0 klim dh scale)))
+      (blk-bwd-rows q k v o do lse (nth 0 res) (nth 1 res) (nth 2 res) sq sk dh scale causal (fx+ qi 1)))))
+
+;; Loops over key positions for one query row in blk-bwd.
+(def- blk-bwd-keys ((q (vec f64)) (k (vec f64)) (v (vec f64)) (do (vec f64))
+                    (dq (vec f64)) (dk (vec f64)) (dv (vec f64))
+                    (qb i64) (lq f64) (delta f64) (ki i64) (klim i64) (dh i64) (scale f64)) -> (list (vec f64))
+  (if (fx>= ki klim)
+    (list dq dk dv)
+    (let* ((kb (fx* ki dh))
+           (s (f64* scale (dot-dh q qb k kb 0 dh 0.0)))
+           (p (exp (f64- s lq)))
+           (dp (dot-dh do qb v kb 0 dh 0.0))
+           (ds (f64* p (f64* (f64- dp delta) scale)))
+           (dv1 (blk-axpy dv kb do qb p 0 dh))
+           (dq1 (blk-axpy dq qb k kb ds 0 dh))
+           (dk1 (blk-axpy dk kb q qb ds 0 dh)))
+      (blk-bwd-keys q k v do dq1 dk1 dv1 qb lq delta (fx+ ki 1) klim dh scale))))
+
+;; Extracts [off, off+c) slice of [s, dh] flat vector.
+(def- slice-seq ((src (vec f64)) (off i64) (c i64) (dh i64)) -> (vec f64)
+  (let ((n (fx* c dh)) (base (fx* off dh)))
+    (make-f64-arr n (lambda (i) (vec-ref src (fx+ base i))))))
+
+;; Adds src into dst elementwise (returns updated dst).
+(def- vec-add-all ((dst (vec f64)) (src (vec f64)) (i i64) (n i64)) -> (vec f64)
+  (if (fx>= i n) dst (vec-add-all (vec-add! dst i (vec-ref src i)) src (fx+ i 1) n)))
+
+;; Max absolute diff between two f64 vectors.
+(def- max-diff ((a (vec f64)) (b (vec f64)) (i i64) (n i64) (mx f64)) -> f64
+  (if (fx>= i n) mx (max-diff a b (fx+ i 1) n (f64max mx (f64abs (f64- (vec-ref a i) (vec-ref b i)))))))
+
+;; Skips a fixed wire prefix without requiring a specific list element type.
+(def- drop-n ((n i64) (xs (list any))) -> (list any)
+  (if (or (fx<= n 0) (null xs)) xs (drop-n (fx- n 1) (cdr xs))))
+
+;; Checks each item without evaluating any subsequent predicate after a failure.
+(def- all-match? ((pred (fn (any) bool)) (xs (list any))) -> bool
+  (or (null xs) (and (pred (car xs)) (all-match? pred (cdr xs)))))
+
+;; Transforms a small wire list without dynamically dispatching any effects.
+(def- lmap ((f (fn (any) any)) (xs (list any)) (acc (list any))) -> (list any)
+  (if (null xs) (reverse acc) (lmap f (cdr xs) (cons (f (car xs)) acc))))
+
+;; Selects wire rows stably.
+(def- lfilter ((f (fn (any) bool)) (xs (list any)) (acc (list any))) -> (list any)
+  (if (null xs) (reverse acc)
+    (lfilter f (cdr xs) (if (f (car xs)) (cons (car xs) acc) acc))))
+
+;; Part 2: Production Ring-Attention against an f64 V1 fixture. It implements leaves and the
+;; SHM transport contract, never the ring schedule. Casting is exact: this is not a CUDA precision test.
+
+;; A two-row, 64-lane input chunk keeps both causal mask paths and the BF16 training ops live.
+(def- ring-input ((w i64) (tag i64)) -> (vec f64)
+  (make-f64-arr (fx* w 256) (lambda (i) (synth-val tag (fx/ i 64) (fxmod i 64) w))))
+
+;; Global first row of a rank's early or late Zig-Zag chunk.
+(def- ring-offset ((w i64) (rank i64) (late bool)) -> i64
+  (fx* 2 (if late (fx- (fx- (fx* 2 w) 1) rank) rank)))
+
+;; Dense backward with either this rank's dO or only its peers' dO, used independently of scheduling.
+(def- ring-dense-part ((q (vec f64)) (k (vec f64)) (v (vec f64)) (dy (vec f64))
+                       (f (list (vec f64))) (w i64) (r i64) (local bool)) -> (list (vec f64))
+  (let* ((a (ring-offset w r nil)) (b (ring-offset w r t)) (n (len dy))
+         (d (make-f64-arr n (lambda (i) (let ((row (fx/ i 64)))
+                (if (eq local (or (and (fx>= row a) (fx< row (fx+ a 2)))
+                                  (and (fx>= row b) (fx< row (fx+ b 2))))) (vec-ref dy i) 0.0))))))
+    (blk-bwd q k v (nth 0 f) d (nth 1 f) (vec-make n 0.0) (fx* w 4) (fx* w 4) 64 0.125 t)))
+
+;; Dense oracle and initially empty handle/event tables for a single real client rank.
+(def- ring-fixture ((w i64) (r i64)) -> any
+  (let* ((q (ring-input w 1)) (k (ring-input w 2)) (v (ring-input w 3)) (dy (ring-input w 4))
+         (n (fx* w 4)) (f (blk-fwd q k v n n 64 0.125 t))
+         (local (ring-dense-part q k v dy f w r t)) (peers (ring-dense-part q k v dy f w r nil)))
+    (map "w" w "rank" r "input" (list q k v dy) "fwd" f "local" local "peers" peers
+         "id" 1 "buf" (map) "events" (map) "download" (map) "upload" (map)
+         "kv-open" (map) "sends" (map))))
+
+;; The fixture uses string handles to match the actual V1 wire slots without reinterpretation.
+(def- ring-read ((st any) (h str)) -> (vec f64) !try
+  (let ((x (get (get st "buf") h)))
+    (check (cat "invalid ring read handle " h) (not (null x)))
+    (check (cat "read before H2D event " h) (not (ring-pending? (get st "download") h)))
+    x))
+
+;; Tests whether a buffer is covered by any outstanding DMA event.
+(def- ring-pending? ((events any) (h str)) -> bool
+  (not (all-match? (lambda (e) (null (member h (get events e)))) (map-keys events))))
+
+;; All writes enforce the output length and the asynchronous D2H buffer lifetime.
+(def- ring-write ((st any) (h str) (x (vec f64))) -> any !try
+  (let ((dst (ring-read st h)))
+    (check (cat "M02: dKV written before D2H completion; handle " h)
+           (not (ring-pending? (get st "upload") h)))
+    (check (cat "invalid ring write length for " h) (fx= (len dst) (len x)))
+    (put st "buf" (put (get st "buf") h x))))
+
+;; Frees a live handle only after all pending H2D/D2H transfers referencing it are fenced.
+(def- ring-free-buf ((st any) (h str)) -> any !try
+  (check (cat "invalid ring free handle " h) (has (get st "buf") h))
+  (check (cat "free before H2D completion " h) (not (ring-pending? (get st "download") h)))
+  (check (cat "free before D2H completion " h) (not (ring-pending? (get st "upload") h)))
+  (put st "buf" (del (get st "buf") h)))
+
+;; Allocates a new handle with unique identity and returns (payload . state).
+(def- ring-alloc ((st any) (x (vec f64))) -> any
+  (let* ((id (get st "id")) (h (str id)))
+    (cons h (put (put st "id" (fx+ id 1)) "buf" (put (get st "buf") h x)))))
+
+;; Creates an event; it cannot be waited on until a record or a transfer has signaled it.
+(def- ring-event ((st any)) -> any
+  (let* ((id (get st "id")) (h (str id)))
+    (cons h (put (put st "id" (fx+ id 1)) "events" (put (get st "events") h nil)))))
+
+;; Only real recorded events may release in-flight transfers.
+(def- ring-signal ((st any) (eid str)) -> any !try
+  (check (cat "unknown ring event " eid) (has (get st "events") eid))
+  (put st "events" (put (get st "events") eid t)))
+
+;; Fences the specific event on stream 0; waits on other streams do not fence compute stream 0.
+(def- ring-wait-stream ((st any) (stream str) (eid str)) -> any !try
+  (check (cat "unrecorded ring event " eid) (get (get st "events") eid))
+  (if (equal stream "0")
+    (put (put st "download" (del (get st "download") eid)) "upload" (del (get st "upload") eid))
+    st))
+
+;; Fences an internal DMA-lane event wait (e.g. s_cp_dn waiting on s_cp_up or stream 0).
+(def- ring-wait ((st any) (eid str)) -> any !try
+  (ring-wait-stream st "0" eid))
+
+;; Enforces the selected kernel shape on the wire. The causal flag is used in the actual math.
+(def- ring-shape! ((xs (list str))) -> bool !try
+  (check "fixture expects B=H=Hkv=1, Sq=Sk=2, D=64 and scale=1/8"
+         (equal (list (nth 0 xs) (nth 1 xs) (nth 2 xs) (nth 3 xs) (nth 4 xs) (nth 5 xs) (nth 6 xs))
+                '("1" "1" "1" "2" "2" "64" "0.125"))))
+
+;; Executes a real wire FlashAttention forward request (train or f32) with leaf f64 arithmetic.
+(def- ring-leaf-fwd ((st any) (x (list str))) -> any !try
+  (ring-shape! (drop-n 7 x))
+  (let* ((b (blk-fwd (ring-read st (nth 1 x)) (ring-read st (nth 2 x)) (ring-read st (nth 3 x))
+                     2 2 64 0.125 (equal (nth 14 x) "1")))
+         (s1 (ring-write st (nth 4 x) (nth 0 b))) (s2 (ring-write s1 (nth 5 x) (nth 1 b))))
+    (if (equal (nth 6 x) "0")
+      s2
+      (ring-write s2 (nth 6 x) (vec-append (nth 1 b) (vec 1.0 1.0))))))
+
+;; Emulates train or f32 FlashAttention backward overwrite versus accumulate variants.
+(def- ring-leaf-bwd ((st any) (x (list str))) -> any !try
+  (ring-shape! (drop-n 11 x))
+  (let* ((acc (and (fx= (len x) 20) (equal (nth 19 x) "accum"))) (dq (nth 8 x))
+         (b (blk-bwd (ring-read st (nth 1 x)) (ring-read st (nth 2 x)) (ring-read st (nth 3 x))
+                     (ring-read st (nth 4 x)) (ring-read st (nth 5 x)) (ring-read st (nth 6 x))
+                     (if acc (ring-read st dq) (vec-make 128 0.0)) 2 2 64 0.125 (equal (nth 18 x) "1"))))
+    (ring-write (ring-write (ring-write st dq (nth 0 b)) (nth 9 x) (nth 1 b)) (nth 10 x) (nth 2 b))))
+
+;; Writes either the early chunk or both chunks for K/V (or reduced dK/dV), in wire order.
+(def- ring-copy-pair ((st any) (a (vec f64)) (b (vec f64)) (peer i64) (xs (list str))) -> any !try
+  (let* ((w (get st "w")) (off (ring-offset w peer nil))
+         (s1 (ring-write (ring-write st (nth 0 xs) (slice-seq a off 2 64)) (nth 1 xs) (slice-seq b off 2 64))))
+    (if (fx= (len xs) 2) s1
+      (let ((late (ring-offset w peer t)))
+        (ring-write (ring-write s1 (nth 2 xs) (slice-seq a late 2 64)) (nth 3 xs) (slice-seq b late 2 64))))))
+
+;; Checks every element rather than aggregating unlike early/late chunks or unlike gradients.
+(def- ring-compare! ((st any) (xs (list str)) (expect (list (vec f64))) (lbl str)) -> bool !try
+  (if (null expect) (check "exact ring result arity" (null xs))
+    (let* ((x (ring-read st (car xs))) (y (car expect)) (err (max-diff x y 0 (len y) 0.0)))
+      (check (cat lbl " slot=" (car xs) " max-diff=" (str err)) (and (fx= (len x) (len y)) (f64< err 1e-12)))
+      (ring-compare! st (cdr xs) (cdr expect) lbl))))
+
+;; Tracks KV upload sources in pending D2H upload set and opens the SHM KV slot generation.
+(def- ring-kv-put ((st any) (x (list str))) -> any !try
+  (let* ((w (get st "w")) (r (get st "rank")) (slot (nth 2 x)) (wait-e (nth 3 x))
+         (done (nth 4 x)) (hs (drop-n 6 x)) (inp (get st "input"))
+         (a (ring-offset w r nil)) (b (ring-offset w r t))
+         (first (list (slice-seq (nth 1 inp) a 2 64) (slice-seq (nth 2 inp) a 2 64)))
+         (expect (if (fx= r 0) first
+                   (append first (list (slice-seq (nth 1 inp) b 2 64) (slice-seq (nth 2 inp) b 2 64)))))
+         (kvo (get st "kv-open")))
+    (check "SHM_CP_KV_PUT slot must be 0 or 1" (or (equal slot "0") (equal slot "1")))
+    (check "SHM_CP_KV_PUT requires prior slot closed" (not (has kvo slot)))
+    (check "SHM_CP_KV_PUT waits on recorded producer event" (get (get st "events") wait-e))
+    (ring-compare! st hs expect "SHM_CP_KV_PUT local KV sources")
+    (let ((s1 (ring-signal st done)))
+      (put (put s1 "upload" (put (get s1 "upload") done hs))
+           "kv-open" (put kvo slot t)))))
+
+;; Closes an open SHM KV slot generation after all peer reads complete.
+(def- ring-kv-done ((st any) (x (list str))) -> any !try
+  (let ((slot (nth 2 x)) (kvo (get st "kv-open")))
+    (check (cat "SHM_CP_KV_DONE requires open slot " slot) (has kvo slot))
+    (put st "kv-open" (del kvo slot))))
+
+;; Validate every outgoing remote contribution against this query rank's dense gradient, then
+;; keep its buffers busy until the client explicitly waits for the corresponding D2H event.
+(def- ring-dkv-put ((st any) (x (list str))) -> any !try
+  (let* ((w (get st "w")) (r (get st "rank")) (peer (parse-i64 (nth 2 x) -1))
+         (hs (drop-n 7 x)) (done (nth 5 x)) (local (get st "local"))
+         (dk (nth 1 local)) (dv (nth 2 local)) (a (ring-offset w peer nil)) (b (ring-offset w peer t))
+         (first (list (slice-seq dk a 2 64) (slice-seq dv a 2 64))) (sends (get st "sends")))
+    (check "one dKV send per remote destination"
+           (and (fx>= peer 0) (fx< peer w) (not (fx= peer r)) (not (has sends peer))))
+    (check "dKV upload waits for the producer" (get (get st "events") (nth 4 x)))
+    (ring-compare! st hs
+                   (if (fx< peer r) first
+                     (append first (list (slice-seq dk b 2 64) (slice-seq dv b 2 64))))
+                   "dKV peer contribution")
+    (put (put (ring-signal st done) "upload" (put (get st "upload") done hs)) "sends" (put sends peer t))))
+
+;; The incoming host reduction consists of all *other* query ranks, never this rank's local dKV.
+(def- ring-dkv-get ((st any) (x (list str))) -> any !try
+  (let* ((eid (nth 2 x)) (done (nth 3 x)) (hs (drop-n 5 x)) (r (get st "rank"))
+         (s0 (if (equal eid "0") st (ring-wait st eid))) (p (get st "peers")))
+    (check "all peer dKV uploads were exercised" (fx= (len (get st "sends")) (fx- (get st "w") 1)))
+    (let ((s1 (ring-copy-pair s0 (nth 1 p) (nth 2 p) r hs)))
+      (put (ring-signal s1 done) "download" (put (get s1 "download") done hs)))))
+
+;; Applies the RPC buffer operations; FILL is only used for the negative-infinity LSE sentinel.
+(def- ring-leaf ((st any) (x (list str))) -> any !try
+  (let ((verb (car x)))
+    (cond
+      ((equal verb "ALLOC") (ring-alloc st (vec-make (parse-i64 (nth 2 x) 0) 0.0)))
+      ((equal verb "FILL") (ring-alloc st (vec-make (parse-i64 (nth 2 x) 0) -1e38)))
+      ((equal verb "FREE") (cons "" (ring-free-buf st (nth 1 x))))
+      ((equal verb "XFORM_ZERO") (cons "" (ring-write st (nth 1 x) (vec-make (parse-i64 (nth 2 x) 0) 0.0))))
+      ((member verb '("XFORM_CAST" "COPY_INTO")) (cons "" (ring-write st (nth 2 x) (ring-read st (nth 1 x)))))
+      ((member verb '("FLASH_ATTN_TRAIN_FWD" "FLASH_ATTN_FWD")) (cons "" (ring-leaf-fwd st x)))
+      ((member verb '("FLASH_ATTN_TRAIN_BWD" "FLASH_ATTN_BWD")) (cons "" (ring-leaf-bwd st x)))
+      ((equal verb "SCALE8_ADD_INPLACE")
+       (let ((dst (nth 1 x)) (src (nth 2 x)))
+         (check "M01: step-zero dKV scratch must not alias local accumulation" (not (equal dst src)))
+         (cons "" (ring-write st dst
+                              (vec-add-all (ring-read st dst) (ring-read st src) 0 (parse-i64 (nth 3 x) 0))))))
+      ((equal verb "RING_ATTN_MERGE")
+       (let* ((o (nth 1 x)) (lse (nth 2 x))
+              (b (online-merge (ring-read st o) (ring-read st lse)
+                               (ring-read st (nth 3 x)) (ring-read st (nth 4 x)) 2 64 0)))
+         (cons "" (ring-write (ring-write st o (nth 0 b)) lse (nth 1 b)))))
+      ((equal verb "RING_ATTN_LSE_TO_NORM")
+       (cons "" (ring-write st (nth 2 x) (vec-append (ring-read st (nth 1 x)) (vec 1.0 1.0)))))
+      (t (error (cat "unsupported ring RPC: " (string-join x " ")))))))
+
+;; Verifies no SHM KV slot or async DMA upload/download remains open at phase end.
+(def- check-ring-quiescent! ((st any) (phase str)) -> bool !try
+  (check (cat phase ": all SHM KV slots must close via SHM_CP_KV_DONE")
+         (null (map-keys (get st "kv-open"))))
+  (check (cat phase ": all D2H uploads must be fenced on stream 0")
+         (null (map-keys (get st "upload"))))
+  (check (cat phase ": all H2D downloads must be fenced on stream 0")
+         (null (map-keys (get st "download")))))
+
+;; Independent fixture checks at the client-visible API boundary, after the requested phase.
+(def- ring-observe ((st any) (x (list str))) -> any !try
+  (let* ((w (get st "w")) (r (get st "rank")) (a (ring-offset w r nil)) (b (ring-offset w r t))
+         (f (get st "fwd")) (l (get st "local")) (p (get st "peers")))
+    (cond
+      ((equal (car x) "CERT_INPUT")
+       (ring-alloc st (slice-seq (nth (parse-i64 (nth 1 x) 0) (get st "input"))
+                                 (if (equal (nth 2 x) "1") b a) 2 64)))
+      ((equal (car x) "CERT_OUT")
+       (check-ring-quiescent! st "fwd")
+       (ring-compare! st (cdr x)
+                      (list (slice-seq (nth 0 f) a 2 64) (slice-seq (nth 1 f) a 2 1)
+                            (slice-seq (nth 0 f) b 2 64) (slice-seq (nth 1 f) b 2 1))
+                      "M13: dense O/LSE parity")
+       (cons "" st))
+      (t
+       (check-ring-quiescent! st "bwd")
+       (let* ((dq (nth 0 l))
+              (dk (vec-add-all (nth 1 l) (nth 1 p) 0 (fx* w 256)))
+              (dv (vec-add-all (nth 2 l) (nth 2 p) 0 (fx* w 256))))
+         (check "M03: compact dQ chunks must not alias" (not (equal (nth 1 x) (nth 4 x))))
+         (ring-compare! st (cdr x)
+                        (list (slice-seq dq a 2 64) (slice-seq dk a 2 64) (slice-seq dv a 2 64)
+                              (slice-seq dq b 2 64) (slice-seq dk b 2 64) (slice-seq dv b 2 64))
+                        "M05: dense causal dQ/dK/dV parity")
+         (cons "" st))))))
+
+;; Models asynchronous H2D via a pending destination set, so data cannot be consumed before its event.
+(def- ring-kv-get ((st any) (x (list str))) -> any !try
+  (check (cat "SHM_CP_KV_GET requires open slot " (nth 3 x)) (has (get st "kv-open") (nth 3 x)))
+  (let* ((s0 (ring-wait st (nth 4 x))) (p (get s0 "input")) (hs (drop-n 7 x)) (eid (nth 5 x))
+         (s1 (ring-copy-pair s0 (nth 1 p) (nth 2 p) (parse-i64 (nth 2 x) -1) hs)))
+    (put (ring-signal s1 eid) "download" (put (get s1 "download") eid hs))))
+
+;; Dispatches leaf operations only; unknown verbs fail instead of silently stubbing them out.
+(def- ring-dispatch ((st any) (x (list str))) -> any !try
+  (let ((verb (car x)))
+    (cond
+      ((equal verb "INFO") (cons "sm_arch=sm_80" st))
+      ((equal verb "SHM_CP_PREPARE") (cons "1" st))
+      ((equal verb "EVENT_CREATE") (ring-event st))
+      ((equal verb "EVENT_RECORD")
+       (check "EVENT_RECORD must target compute stream 0" (equal (nth 2 x) "0"))
+       (cons "" (ring-signal st (nth 1 x))))
+      ((equal verb "STREAM_WAIT_EVENT") (cons "" (ring-wait-stream st (nth 1 x) (nth 2 x))))
+      ((equal verb "SHM_CP_KV_PUT") (cons "" (ring-kv-put st x)))
+      ((equal verb "SHM_CP_KV_GET") (cons "" (ring-kv-get st x)))
+      ((equal verb "SHM_CP_KV_DONE") (cons "" (ring-kv-done st x)))
+      ((equal verb "SHM_CP_DKV_PUT") (cons "" (ring-dkv-put st x)))
+      ((equal verb "SHM_CP_DKV_GET") (cons "" (ring-dkv-get st x)))
+      ((s/starts-with verb "CERT_") (ring-observe st x))
+      ((equal verb "EPOCH_PUSH") (cons "1" st))
+      ((equal verb "EPOCH_POP") (cons "0" st))
+      ((member verb '("SCALE8_PREPARE" "FLASH_ATTN_PREPARE" "EVENT_FREE"
+                      "SHM_CP_DKV_START" "NCCL_COMM_SYNC" "SYNC" "SHUTDOWN")) (cons "" st))
+      (t (ring-leaf st x)))))
+
+;; Reports fixture assertions through V1, letting the real client stop and reap the worker.
+(def- ring-fixture-loop! ((fd i64) (st any)) -> any (!net !try)
+  (let ((line (unix-read-line-bounded fd 4096 30000)))
+    (if (null line) nil
+      (let* ((ws (s/split-ws line)) (id (nth 1 ws)) (x (cdr (cdr ws))) (verb (car x))
+             (r (xa-try (lambda () (ring-dispatch st x)))) (result (vec-ref r 1))
+             (ok (eq (vec-ref r 0) 'ok))
+             (reply (if ok
+                      (if (equal (car result) "") (cat "OK " id) (cat "OK " id " " (car result)))
+                      (cat "ERR " id " 0 ERR_FIXTURE " (str result)))))
+        (if (and (unix-write-bounded fd (cat reply "\n") 30000) (not (equal verb "SHUTDOWN")))
+          (ring-fixture-loop! fd (if ok (cdr result) st)) nil)))))
+
+;; Runs one isolated rank fixture within a parent-owned temporary directory.
+(def- run-ring-fixture! ((dir str) (w i64) (r i64)) -> i64 (!io !fs !net !try)
+  (let ((path (sh/path-join dir "ring.sock")) (st (ring-fixture w r)))
+    (unwind-protect
+      (let ((fd (accept-fixture! path dir)))
+        (unwind-protect (ring-fixture-loop! fd st) (unix-close fd)))
+      (sys-unlink path))
+    0))
+
+;; Gets a fixture-owned input handle through the same transport the production entrypoints use.
+(def- ring-test-input! ((sess rt/RtSession) (tag i64) (late bool)) -> i64 (!io !net !try)
+  (must "fixture input" (rt/rt-rpc-i64 sess (cat "CERT_INPUT " (str tag) (if late " 1" " 0")) "fixture input")))
+
+;; Checks production compact BF16 outputs, then passes saved activations to production backward.
+(def- run-ring-client! ((sess rt/RtSession) (w i64) (r i64)) -> bool (!io !net !try)
+  (let* ((cfg (ra/make-ringattncfg 1 1 1 (fx* 4 w) 64 t 0.125)) (rs (ra/ring-attn-new! sess 0 r w cfg t))
+         (q0 (ring-test-input! sess 0 nil)) (q1 (ring-test-input! sess 0 t))
+         (k0 (ring-test-input! sess 1 nil)) (k1 (ring-test-input! sess 1 t))
+         (v0 (ring-test-input! sess 2 nil)) (v1 (ring-test-input! sess 2 t))
+         (d0 (ring-test-input! sess 3 nil)) (d1 (ring-test-input! sess 3 t)))
+    (ra/ring-attn-fwd! rs q0 q1 k0 k1 v0 v1 t)
+    (ring-test-check! sess "CERT_OUT" (list (ra/ring-attn-o0 rs) (ra/ring-attn-lse0 rs)
+                                            (ra/ring-attn-o1 rs) (ra/ring-attn-lse1 rs)))
+    (let ((b (ra/ring-attn-bwd! rs q0 q1 k0 k1 v0 v1 d0 d1)))
+      (ring-test-check! sess "CERT_GRADS" (list (ra/ring-attn-dq0 b) (ra/ring-attn-dk0 b) (ra/ring-attn-dv0 b)
+                                                (ra/ring-attn-dq1 b) (ra/ring-attn-dk1 b) (ra/ring-attn-dv1 b))))
+    (ra/ring-attn-free! rs)
+    t))
+
+;; Checks production lean alloc/bind/free path (bf16 or f32) against the dense f64 oracle.
+(def- run-ring-lean-client! ((sess rt/RtSession) (w i64) (r i64) (bf16 bool)) -> bool (!io !net !try)
+  (let* ((cfg (ra/make-ringattncfg 1 1 1 (fx* 4 w) 64 bf16 0.125))
+         (rr (ra/ring-attn-new-lean-tracked! sess 0 r w cfg t))
+         (dt (if bf16 "bf16" "f32")))
+    (check "lean ring constructor ok" (eq (vec-ref rr 0) 'ok))
+    (let* ((rs (vec-ref rr 1))
+           (q0 (ring-test-input! sess 0 nil)) (q1 (ring-test-input! sess 0 t))
+           (k0 (ring-test-input! sess 1 nil)) (k1 (ring-test-input! sess 1 t))
+           (v0 (ring-test-input! sess 2 nil)) (v1 (ring-test-input! sess 2 t))
+           (d0 (ring-test-input! sess 3 nil)) (d1 (ring-test-input! sess 3 t))
+           (so0 (must "alloc so0" (rt/rt-rpc-i64 sess (cat "ALLOC " dt " 128") "so0")))
+           (so1 (must "alloc so1" (rt/rt-rpc-i64 sess (cat "ALLOC " dt " 128") "so1")))
+           (sl0 (must "alloc sl0" (rt/rt-rpc-i64 sess "ALLOC f32 2" "sl0")))
+           (sl1 (must "alloc sl1" (rt/rt-rpc-i64 sess "ALLOC f32 2" "sl1")))
+           (rf (ra/ring-attn-alloc-fwd! rs)))
+      ;; Unbound lean fwd must fail closed instead of sending handle 0.
+      (let ((bad (xa-try (lambda () (ra/ring-attn-fwd-save! rf q0 q1 k0 k1 v0 v1 t)))))
+        (check "unbound lean fwd fails closed" (eq (vec-ref bad 0) 'err)))
+      ;; Bind caller outputs via ring-attn-with-io and pass that view directly to
+      ;; ring-attn-free-fwd!: in F32 mode o0-acc/o1-acc alias so0/so1 (caller outputs) and
+      ;; must NOT be freed; in BF16 mode o-blk aliases so0 and must NOT be freed.
+      (let ((rf-io (ra/ring-attn-with-io rf so0 so1 sl0 sl1)))
+        (ra/ring-attn-fwd-save! rf-io q0 q1 k0 k1 v0 v1 t)
+        (ring-test-check! sess "CERT_OUT" (list so0 sl0 so1 sl1))
+        (ra/ring-attn-free-fwd! rf-io))
+      (let ((rb (ra/ring-attn-alloc-bwd! rs)))
+        (must "lse0->norm0" (ra/ring-attn-lse-to-norm! sess sl0 (ra/ring-attn-norm0 rb) 2 bf16))
+        (must "lse1->norm1" (ra/ring-attn-lse-to-norm! sess sl1 (ra/ring-attn-norm1 rb) 2 bf16))
+        (let ((b (ra/ring-attn-bwd! (ra/ring-attn-with-io rb so0 so1 sl0 sl1)
+                                    q0 q1 k0 k1 v0 v1 d0 d1)))
+          (ring-test-check! sess "CERT_GRADS"
+                            (list (ra/ring-attn-dq0 b) (ra/ring-attn-dk0 b) (ra/ring-attn-dv0 b)
+                                  (ra/ring-attn-dq1 b) (ra/ring-attn-dk1 b) (ra/ring-attn-dv1 b))))
+        (ra/ring-attn-free-bwd! rb))
+      (ra/ring-attn-free! rs)
+      t)))
+
+;; Sends an exact handle list to the oracle without serializing numerical results.
+(def- ring-test-check! ((sess rt/RtSession) (verb str) (hs (list i64))) -> any (!io !net !try)
+  (must verb (rt/rt-rpc sess (string-join (cons verb (lmap (lambda (h) (str h)) hs nil)) " "))))
+
+;; Start and stop one worker per rank for mode ("static", "lean-bf16", or "lean-f32").
+(def- test-ring-ranks! ((self str) (dir str) (w i64) (r i64) (mode str))
+  -> bool (!io !fs !net !exec !try)
+  (if (fx>= r w) t
+    (let ((path (sh/path-join dir "ring.sh")))
+      (sh/write-atomic path (cat "#!/bin/sh\nexec " (shq self) " --ring-fixture " (shq dir)
+                                " --cp " (str w) " --rank " (str r) "\n") 493)
+      (let* ((sess (must "ring fixture startup" (rt/rt-start-device path "cuda" 0)))
+             (result (xa-try (lambda ()
+                               (cond
+                                 ((equal mode "static") (run-ring-client! sess w r))
+                                 ((equal mode "lean-f32") (run-ring-lean-client! sess w r nil))
+                                 (t (run-ring-lean-client! sess w r t)))))))
+        (check "ring fixture exit" (fx= (must "stop ring fixture" (rt/rt-stop sess)) 0))
+        (check (cat mode " CP=" (str w) " rank=" (str r) ": " (str (vec-ref result 1)))
+               (eq (vec-ref result 0) 'ok)))
+      (test-ring-ranks! self dir w (fx+ r 1) mode))))
+
+;; Runs static BF16, lean BF16 (CP2/4/8), and lean F32 (CP2) against the dense f64 SHM fixture.
+(def- test-ring-numerical-parity! ((self str)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let ((dir (sh/mktemp-dir "m15-ring-wire")))
+    (unwind-protect
+      (progn
+        (test-ring-ranks! self dir 2 0 "static")
+        (test-ring-ranks! self dir 4 0 "static")
+        (test-ring-ranks! self dir 8 0 "static")
+        (test-ring-ranks! self dir 2 0 "lean-bf16")
+        (test-ring-ranks! self dir 4 0 "lean-bf16")
+        (test-ring-ranks! self dir 8 0 "lean-bf16")
+        (test-ring-ranks! self dir 2 0 "lean-f32")
+        (print (cat "  [PASS] Part 2: CP2/4/8 static+lean BF16 & CP2 lean F32 SHM parity (< 1e-12), "
+                    "KV_PUT/KV_DONE, stream-0 waits & safe FREE"))
+        t)
+      (sh/rm-rf dir))))
+
+;; Part 3: Live 2-Rank CP=2 BF16 Mock-CUDA Execution of Lean vs Static Mode
+;; ---------------------------------------------------------------------------
+
+;; Builds mock_libcuda.so, mock_libcublas.so, and mock_libnccl.so into tmpdir.
+(def- build-mock-libs! ((tmpdir str)) -> (list str) (!fs !fs-ro !exec !try)
+  (let* ((cc-opt (sh/which "cc"))
+         (cc (if (stringp cc-opt) cc-opt "cc"))
+         (cu-so (sh/path-join tmpdir "mock_libcuda.so"))
+         (cb-so (sh/path-join tmpdir "mock_libcublas.so"))
+         (nc-fs-o (sh/path-join tmpdir "mock_libnccl_fs.o"))
+         (nc-so (sh/path-join tmpdir "mock_libnccl.so"))
+         (alien-bin (if (sh/exec-p "build/alien") "build/alien" "alien"))
+         (r1fs (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                                  "--out-dir" tmpdir "--leaf" "mock_libcuda_fs") ""))
+         (r1 (if (fx= (at r1fs 0) 0)
+               (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                                  "-fPIC" "-shared" "-Iext/ml" "-o" cu-so "ext/ml/mock_libcuda.c"
+                                  (sh/path-join tmpdir "mock_libcuda_fs.o")) "")
+               r1fs))
+         (r2fs (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/build_rt_lib_leaves.aln"
+                                  "--out-dir" tmpdir "--leaf" "mock_libcublas_fs") ""))
+         (r2 (if (fx= (at r2fs 0) 0)
+               (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                                  "-fPIC" "-shared" "-Iext/ml" "-o" cb-so "ext/ml/mock_libcublas.c"
+                                  (sh/path-join tmpdir "mock_libcublas_fs.o")) "")
+               r2fs))
+         (r3fs (sh/exec-cmd (list alien-bin "--target" (ch/host-target) "--lib" "--freestanding"
+                                  "--hidden" "-O2" "--caps" "ffi" "--verify-ir" "--lib-dir" "lib"
+                                  "--out-obj" nc-fs-o "--file"
+                                  "ext/ml/kernels/mock_libnccl_fs.aln") ""))
+         (r3 (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror"
+                                "-fPIC" "-shared" "-Iext/ml" "-o" nc-so "ext/ml/mock_libnccl.c" nc-fs-o) "")))
+    (check (cat "build mock_libcuda.so: " (at r1 2)) (fx= (at r1 0) 0))
+    (check (cat "build mock_libcublas.so: " (at r2 2)) (fx= (at r2 0) 0))
+    (check (cat "build mock_libnccl_fs.o: " (at r3fs 2)) (fx= (at r3fs 0) 0))
+    (check (cat "build mock_libnccl.so: " (at r3 2)) (fx= (at r3 0) 0))
+    (list cu-so cb-so nc-so)))
+
+;; Faults apply only to a live step epoch, never to construction or teardown.
+(def- injected-fault ((verb str) (mode str) (depth i64)) -> str
+  (cond
+    ((not (fx= depth 4)) "")
+    ((and (member mode '("body" "comm" "sync" "pop")) (equal verb "PT_LT_GEMM")) "body")
+    ((and (equal mode "comm") (equal verb "NCCL_COMM_SYNC")) "comm")
+    ((and (equal mode "sync") (equal verb "SYNC")) "sync")
+    ((and (member mode '("pop" "finish-pop")) (equal verb "EPOCH_POP")) "pop")
+    ((and (member mode '("optim" "optim-cleanup")) (equal verb "OPTIM_MULTI_GRAD_NORM")) "optim")
+    ((and (equal mode "optim-cleanup") (equal verb "OPTIM_LIST_FREE")) "cleanup")
+    (t "")))
+
+;; Proxies live runtime RPCs, tracing requests and injecting errors before dispatch.
+(def- cp-proxy-loop! ((fd i64) (sess rt/RtSession) (trace str) (mode str) (depth i64)) -> any (!fs !net !try)
+  (let ((line (unix-read-line-bounded fd 1048576 30000)))
+    (if (null line)
+      nil
+      (let* ((ws (s/split-ws line)) (id (nth 1 ws)) (verb (nth 2 ws))
+             (ok (cat "OK " id)) (err (cat "ERR " id " 0 ERR_INJECTED "))
+             (fault (injected-fault verb mode depth))
+             (resp (cond
+                     ((equal verb "SHUTDOWN") (cat ok " BYE"))
+                     ((equal verb "SHM_INIT") (cat err "no transport SHM"))
+                     ((not (equal fault "")) (cat err "fault-" fault))
+                     ((or (s/starts-with verb "FLASH_ATTN_") (equal verb "PT_LT_GEMM")) ok)
+                     ((equal verb "SHM_CP_PREPARE") (cat ok " 0"))
+                     (t (must verb (rt/rt-raw-rpc sess line)))))
+             (next (cond
+                     ((not (or (equal resp ok) (s/starts-with resp (cat ok " ")))) depth)
+                     ((equal verb "EPOCH_PUSH") (fx+ depth 1))
+                     ((equal verb "EPOCH_POP") (fx- depth 1))
+                     (t depth))))
+        (if (fx= depth 4) (append-file trace (cat (string-join (cdr (cdr ws)) " ") "\n")) nil)
+        (if (and (unix-write-bounded fd (cat resp "\n") 30000) (not (equal verb "SHUTDOWN")))
+          (cp-proxy-loop! fd sess trace mode next)
+          nil)))))
+
+;; Publishes the runtime handshake and hands one accepted socket to its caller.
+(def- accept-fixture! ((path str) (dir str)) -> i64 (!io !net !try)
+  (let ((lfd (unix-listen path)))
+    (check "fixture listen" (not (null lfd)))
+    (write-stdout (cat "READY " path " " dir " cuda\n"))
+    (let ((fd (unix-accept lfd)))
+      (unix-close lfd)
+      (check "fixture accept" (not (null fd)))
+      fd)))
+
+;; Starts and reaps the real daemon even if the fixture client closes early.
+(def- run-cp-proxy! ((rt-bin str) (trace str) (mode str)) -> i64 (!io !fs !net !exec !try)
+  (let* ((sess (must "start proxy backend" (rt/rt-start-device rt-bin "cuda" 0)))
+         (dir (rt/rtsession-dir sess)) (path (sh/path-join dir "proxy.sock"))
+         (res (xa-try (lambda ()
+                        (let ((fd (accept-fixture! path dir)))
+                          (unwind-protect (cp-proxy-loop! fd sess trace mode 0) (unix-close fd)))))))
+    (sys-unlink path)
+    (check "proxy backend exit" (fx= (must "proxy backend stop" (rt/rt-stop sess)) 0))
+    (check (cat "proxy: " (str (vec-ref res 1))) (eq (vec-ref res 0) 'ok))
+    0))
+
+;; Shell-quote fixture arguments, including optional external runtime paths.
+(def- shq ((x str)) -> str (cat "'" (s/replace-all x "'" "'\"'\"'") "'"))
+
+;; Sets per-daemon mock environment, leaving the parent unchanged.
+(def- write-rt-wrapper! ((path str) (self str) (rt-bin str) (libs (list str)) (ac-val str)
+                        (trace str) (mode str)) -> str (!fs !try)
+  (sh/write-atomic path (cat "#!/bin/sh\nexport ALIEN_ML_SHM=0 ALIEN_ML_ALLOW_MOCK=1\n"
+                            "export ALIEN_ML_MOCK_CC_MAJOR=8 ALIEN_ML_MOCK_CC_MINOR=0 ALIEN_ML_MOCK_NCCL_SUM_F32=1\n"
+                            "export ALIEN_ML_CUDA_LIB=" (shq (nth 0 libs)) " ALIEN_ML_CUBLAS_LIB=" (shq (nth 1 libs))
+                            " ALIEN_ML_NCCL_LIB=" (shq (nth 2 libs)) " ALIEN_ML_CP_AC=" (shq ac-val) "\n"
+                            "exec " (shq self) " --cp-proxy " (shq rt-bin) " --trace " (shq trace)
+                            " --fault " (shq mode) "\n") 493)
+  path)
+
+;; Small BF16 Llama model (V=256, D=128, L=4, H=2, Hkv=2, Dh=64 -> train-fa=t, FFN=256)
+;; parameterized by sequence length seq for live mock-CUDA lean certification.
+(def- mock-cp-model ((seq i64)) -> pt/PtModel
+  (pt/make-ptmodel 'llama 256 128 4 2 2 256 seq 10000.0 0.00001))
+
+;; BF16 options give each test DP replica one local sample at sequence length seq.
+(def- mock-cp-opts ((dp i64) (seq i64)) -> pt/PtOpts
+  (pt/make-ptopts 'single t dp seq 1 1 t t t t nil 0.001 0.9 0.95 0.00000001 0.1 1.0 4242))
+
+;; Asserts PT_RESOURCES slots/events/lists/epoch are all zero.
+(def- check-zero-res! ((sess rt/RtSession) (tag str)) -> bool (!io !net !try)
+  (let ((res (pt/pt-resources sess)))
+    (check (cat tag " slots==0 got=" (str (get res "slots"))) (equal (get res "slots") "0"))
+    (check (cat tag " events==0 got=" (str (get res "events"))) (equal (get res "events") "0"))
+    (check (cat tag " lists==0 got=" (str (get res "lists"))) (equal (get res "lists") "0"))
+    (check (cat tag " epoch==0 got=" (str (get res "epoch"))) (equal (get res "epoch") "0"))
+    t))
+
+;; Checks both the original failure and the exact cleanup failure returned by the live step.
+(def- check-step-fault! ((sess rt/RtSession) (mode str) (r any)) -> bool (!io !net !try)
+  (let* ((msg (str (vec-ref r 1))) (safe (not (null (member mode '("body" "optim")))))
+         (secondary (cond ((equal mode "finish-pop") "pop") ((equal mode "optim-cleanup") "cleanup") (t mode))))
+    (check (cat mode ": step must fail") (eq (vec-ref r 0) 'err))
+    (if (not (equal mode "finish-pop"))
+      (check (cat mode ": preserve body error: " msg)
+             (s/contains msg (if (s/starts-with mode "optim") "fault-optim" "fault-body"))) nil)
+    (check (cat mode ": session recreation marker: " msg)
+           (eq (not safe) (s/contains msg "cp-rollback-incomplete: recreate session")))
+    (if safe nil (check (cat mode ": preserve cleanup error: " msg) (s/contains msg (cat "fault-" secondary))))
+    (check (cat mode ": epoch depth") (equal (get (pt/pt-resources sess) "epoch") (if safe "3" "4")))))
+
+;; Runs one production CP step against the mock runtime, counting bytes or checking a fault.
+(def- run-mock-worker! ((args (list str)) (rank i64)) -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((sess (must "start mock" (rt/rt-start-device (cli-get args "--wrapper" "") "cuda" 0)))
+         (port (parse-i64 (cli-get args "--port" "28200") 28200))
+         (lean (equal (cli-get args "--lean" "1") "1"))
+         (cp (parse-i64 (cli-get args "--cp" "2") 2)) (dp (parse-i64 (cli-get args "--dp" "1") 1))
+         (seq (parse-i64 (cli-get args "--seq" "1024") 1024))
+         (mode (cli-get args "--fault" ""))
+         (r (xa-try (lambda () (mock-step! sess rank cp dp seq port lean mode (cli-get args "--out" ""))))))
+    (check "mock worker clean stop" (fx= (must "mock worker stop" (rt/rt-stop sess)) 0))
+    (check (cat "rank " (str rank) " " mode ": " (str (vec-ref r 1))) (eq (vec-ref r 0) 'ok))
+    0))
+
+;; The NCCL shim does not exchange UID payloads across ranks during DIST_SPLIT. Bootstrap real
+;; daemon groups separately, using the same group ids and rank layout as the production mesh.
+(def- mock-mesh! ((sess rt/RtSession) (rank i64) (cp i64) (dp i64) (port i64)) -> any (!io !net !try)
+  (if (fx= dp 1) (cp/cp-init-mesh! sess rank cp cp 1 1 port "vram_cert")
+    (let* ((world (fx* cp dp)) (cpr (fxmod rank cp)) (dpr (fx/ rank cp))
+           (wpg (mock-group! sess 0 rank world port))
+           (cpg (mock-group! sess 2 cpr cp (fx+ (fx+ port 1) dpr)))
+           (dpg (mock-group! sess 3 dpr dp (fx+ (fx+ port 1) (fx+ dp cpr)))))
+      (map "world-pg" wpg "tp-pg" -1 "cp-pg" cpg "dp-pg" dpg "split-pgs" (list cpg dpg)
+           "world" world "rank" rank "cp" cp "cpr" cpr "tp" 1 "tpr" 0 "dp" dp "dpr" dpr))))
+
+;; Bootstraps one mock-NCCL communication group with a unique address.
+(def- mock-group! ((sess rt/RtSession) (pg i64) (rank i64) (n i64) (port i64)) -> i64 (!io !net !try)
+  (must "mock group" (rt/rt-dist-init sess pg rank n "nccl" "127.0.0.1" port (cat "vram_" (str port)) 30000)))
+
+;; Leaves incomplete sessions alone: ordinary engine teardown would pop the wrong epoch.
+(def- mock-step! ((sess rt/RtSession) (rank i64) (cp i64) (dp i64) (seq i64) (port i64)
+                  (lean bool) (mode str) (out str))
+  -> any (!io !fs !fs-ro !net !try)
+  (let* ((mesh (mock-mesh! sess rank cp dp port))
+         (_rp (must "reset peak" (rt/rt-reset-peak sess)))
+         (eng (cp/cp-engine-new! sess mesh (mock-cp-model seq) (mock-cp-opts dp seq))))
+    (check "lean flag match" (eq (get (cp/cp-engine-info eng) "lean") lean))
+    (cp/cp-set-batch! eng 0)
+    (if (equal mode "") (cp/cp-step! eng) (check-step-fault! sess mode (xa-try (lambda () (cp/cp-step! eng)))))
+    (if (or (equal mode "") (member mode '("body" "optim")))
+      (let ((pk (cdr (cp/cp-peak-bytes eng))))
+        (cp/cp-engine-free! eng)
+        (cp/cp-destroy-mesh! sess mesh)
+        (check-zero-res! sess mode)
+        (write-file out (cat (str pk) "\n"))) nil)))
+
+;; Returns all wire commands for verb in request order, with the verb as field zero.
+(def- wire ((lines (list str)) (verb str)) -> (list (list str))
+  (lmap s/split-ws (lfilter (lambda (l) (or (equal l verb) (s/starts-with l (cat verb " ")))) lines nil) nil))
+
+;; Checks both layer and head RMSNorm weight gradient casts from PT_NORM_BWD dw into optimizer slots.
+(def- check-layer-grads! ((lines (list str)) (gs (list str))) -> bool !try
+  (let* ((casts (wire lines "XFORM_CAST"))
+         (norms (wire lines "PT_NORM_BWD"))
+         (head-dw (nth 9 (car norms)))
+         (g-head (car (reverse gs)))
+         (head-ok (not (null (lfilter (lambda (x)
+                                        (and (equal (nth 1 x) head-dw)
+                                             (equal (nth 2 x) g-head)
+                                             (equal (nth 3 x) "128"))) casts nil))))
+         (ng (nth 9 (car (reverse norms))))
+         (root (car (s/split-str ng "+")))
+         (norm-casts (lfilter (lambda (x) (and (equal (nth 3 x) "256")
+                                               (equal (car (s/split-str (nth 1 x) "+")) root))) casts nil))
+         (dsts (lmap (lambda (x) (nth 2 x)) norm-casts nil))
+         (layers (reverse (cdr (reverse (cdr gs))))))
+    (check (cat "head RMSNorm grad cast reaches optimizer head slot " g-head) head-ok)
+    (check "M09: every layer norm gradient cast reaches its optimizer gradient slot"
+           (all-match? (lambda (g) (not (null (member g dsts)))) layers))))
+
+;; Checks forward and recompute XFORM_ROPE_FWD offsets in 4-call layer groups [q0, kv0, q1, kv1].
+(def- check-rope-fwd-groups! ((rs (list (list str))) (c-str str) (cnt i64)) -> bool !try
+  (if (null rs)
+    (check "expected 8 rotated XFORM_ROPE_FWD groups (4 fwd + 4 bwd recompute)" (fx= cnt 8))
+    (let ((r0 (nth 0 rs)) (r1 (nth 1 rs)) (r2 (nth 2 rs)) (r3 (nth 3 rs)))
+      (check "early XFORM_ROPE_FWD pos_off == 0"
+             (and (equal (nth 19 r0) "0") (equal (nth 19 r1) "0")))
+      (check (cat "late XFORM_ROPE_FWD pos_off == " c-str)
+             (and (equal (nth 19 r2) c-str) (equal (nth 19 r3) c-str)))
+      (check-rope-fwd-groups! (drop-n 4 rs) c-str (fx+ cnt 1)))))
+
+;; Checks producer-to-consumer dQ0/dQ1 routing and RoPE bwd offsets per backward layer.
+(def- check-dq-rope-bwd-go! ((fb (list (list str))) (rb (list (list str)))
+                             (c-str str) (cnt i64)) -> bool !try
+  (if (null fb)
+    (check "exact backward layer count (4) for dQ/RoPE routing" (and (null rb) (fx= cnt 4)))
+    (let* ((f0 (nth 0 fb)) (f1 (nth 1 fb))
+           (dq0 (nth 8 f0)) (dq1 (nth 8 f1))
+           (rq0 (nth 0 rb)) (rkv0 (nth 1 rb)) (rq1 (nth 2 rb)) (rkv1 (nth 3 rb)))
+      (check "bwd step0 causal/non-causal block order"
+             (and (equal (nth 18 f0) "1") (equal (nth 18 f1) "0")))
+      (check "bwd producer dq0 != dq1" (not (equal dq0 dq1)))
+      (check (cat "early dQ RoPE bwd must read dq0=" dq0 " got=" (nth 1 rq0))
+             (and (equal (nth 1 rq0) dq0) (not (s/contains (nth 4 rq0) "+"))))
+      (check (cat "late dQ RoPE bwd must read dq1=" dq1 " got=" (nth 1 rq1))
+             (and (equal (nth 1 rq1) dq1) (s/contains (nth 4 rq1) "+")))
+      (check "early XFORM_ROPE_BWD pos_off == 0"
+             (and (equal (nth 19 rq0) "0") (equal (nth 19 rkv0) "0")))
+      (check (cat "late XFORM_ROPE_BWD pos_off == " c-str)
+             (and (equal (nth 19 rq1) c-str) (equal (nth 19 rkv1) c-str)))
+      (check-dq-rope-bwd-go! (drop-n 2 fb) (drop-n 4 rb) c-str (fx+ cnt 1)))))
+
+;; Verifies CE scaling, head+layer norm casts, dQ/RoPE routing, and CP/DP gradient allreduces.
+(def- check-step-wire! ((lines (list str)) (cp-d i64) (dp i64) (seq i64)) -> bool !try
+  (let* ((c (fx/ seq (fx* 2 cp-d))) (m-loc (fx* 2 c))
+         (ce-ch (if (fx<= m-loc 2048) m-loc 2048))
+         (exp-nce (fx/ m-loc ce-ch))
+         (exp-sc (str (f64/ 1.0 (f64 exp-nce))))
+         (c-str (str c))
+         (ce (wire lines "PT_XENT"))
+         (gm (wire lines "XFORM_GEMM"))
+         (ar (wire lines "DIST_ALLREDUCE"))
+         (gs (cdr (cdr (car (wire lines "OPTIM_LIST_ADD")))))
+         (rf-rot (lfilter (lambda (x) (equal (nth 13 x) "1")) (wire lines "XFORM_ROPE_FWD") nil))
+         (fb-init (lfilter (lambda (x) (not (and (fx= (len x) 20) (equal (nth 19 x) "accum"))))
+                           (wire lines "FLASH_ATTN_TRAIN_BWD") nil))
+         (rb (wire lines "XFORM_ROPE_BWD")))
+    (check (cat "M07: exact CE chunk count " (str exp-nce) " got=" (str (len ce)))
+           (fx= (len ce) exp-nce))
+    (check (cat "M07: CE chunk scale == " exp-sc)
+           (all-match? (lambda (x) (equal (nth 8 x) exp-sc)) ce))
+    (check (cat "M07: loss accumulation GEMM alpha == " exp-sc)
+           (and (fx= (len gm) exp-nce)
+                (all-match? (lambda (x) (equal (nth 16 x) exp-sc)) gm)))
+    (check "optimizer gradient slot count" (fx= (len gs) 6))
+    (check-layer-grads! lines gs)
+    (check-rope-fwd-groups! rf-rot c-str 0)
+    (check-dq-rope-bwd-go! fb-init rb c-str 0)
+    ;; CP-only may overlap NCCL directly; the CP x DP wave must reduce through both groups.
+    (if (fx> dp 1)
+      (progn (check-grad-ar! ar gs 5000 "2") (check-grad-ar! ar gs 6000 "3"))
+      t)))
+
+;; Checks all gradient reductions in one distinct process group, not just a verb count.
+(def- check-grad-ar! ((ar (list (list str))) (gs (list str)) (base i64) (pg str)) -> bool !try
+  (let ((rows (lfilter (lambda (x) (let ((seq (parse-i64 (nth 2 x) 0)))
+                                    (and (fx>= seq base) (fx< seq (fx+ base (len gs)))))) ar nil)))
+    (check (cat "M08: all gradients reduced in group " pg " at seq " (str base) ": " (str rows))
+           (grad-ar-matches? rows gs pg base))))
+
+;; Walks both lists once, checking sequence numbers, in-place slots, and mean mode.
+(def- grad-ar-matches? ((rows (list (list str))) (gs (list str)) (pg str) (seq i64)) -> bool
+  (if (null gs) (null rows)
+    (and (equal (car rows) (list "DIST_ALLREDUCE" pg (str seq) "mean" (car gs) (car gs)))
+         (grad-ar-matches? (cdr rows) (cdr gs) pg (fx+ seq 1)))))
+
+;; A refused fence or descriptor free must not even *send* a pop request.
+(def- check-fault-wire! ((lines (list str)) (mode str)) -> bool !try
+  (let* ((verbs (lmap (lambda (l) (car (s/split-ws l))) lines nil))
+         (trigger (if (s/starts-with mode "optim") "OPTIM_MULTI_GRAD_NORM" "PT_LT_GEMM"))
+         (after (if (equal mode "finish-pop") verbs (member trigger verbs)))
+         (rb-vs '("NCCL_COMM_SYNC" "SYNC" "OPTIM_LIST_FREE" "EPOCH_POP"))
+         (tail (lfilter (lambda (v) (not (null (member v rb-vs)))) after nil))
+         (want (cond ((equal mode "comm") '("NCCL_COMM_SYNC"))
+                     ((equal mode "sync") '("NCCL_COMM_SYNC" "SYNC"))
+                     ((equal mode "optim-cleanup") '("NCCL_COMM_SYNC" "SYNC" "OPTIM_LIST_FREE"))
+                     ((equal mode "optim") '("NCCL_COMM_SYNC" "SYNC" "OPTIM_LIST_FREE" "EPOCH_POP"))
+                     (t '("NCCL_COMM_SYNC" "SYNC" "EPOCH_POP")))))
+    (check (cat "M10: " mode " rollback wire order: " (str tail))
+           (equal (if (equal mode "finish-pop") (drop-n (fx- (len tail) 3) tail) tail) want))))
+
+;; Reaps every worker before reading traces, even when an earlier rank fails.
+(def- wait-wave! ((ps (list any)) (acc (list i64))) -> (list i64) !exec
+  (if (null ps) (reverse acc) (wait-wave! (cdr ps) (cons (proc-wait (car (car ps))) acc))))
+
+;; Validates every rank's live request trace and aggregates the common peak.
+(def- mock-wave-peaks! ((ps (list any)) (lean bool) (cp-d i64) (dp i64) (seq i64)
+                        (mode str) (peak i64)) -> i64 (!fs-ro !try)
+  (if (null ps) peak
+    (let* ((out (cdr (car ps))) (lines (s/split-lines (sh/read-file-or (cat out ".trace") "")))
+           (b (parse-i64 (s/trim (sh/read-file-or out "0")) 0)))
+      (if (equal mode "")
+        (progn
+          (check "mock ranks match positive peak" (and (fx> b 0) (or (fx= peak 0) (fx= b peak))))
+          (if lean (check-step-wire! lines cp-d dp seq) nil))
+        (check-fault-wire! lines mode))
+      (mock-wave-peaks! (cdr ps) lean cp-d dp seq mode b))))
+
+;; Start all ranks before waiting; the mesh constructor requires concurrent workers.
+(def- run-mock-wave-go! ((self str) (rt-bin str) (libs (list str)) (dir str) (port i64) (lean bool)
+                         (cp i64) (dp i64) (seq i64) (mode str) (rank i64) (ps (list any)))
+  -> i64 (!fs !fs-ro !exec !try)
+  (if (fx< rank (fx* cp dp))
+    (run-mock-wave-go! self rt-bin libs dir port lean cp dp seq mode (fx+ rank 1)
+                       (cons (spawn-mock-rank! self rt-bin libs dir port lean cp dp seq mode rank) ps))
+    (let ((codes (wait-wave! ps nil)))
+      (check (cat mode " worker exits: " (str codes)) (all-match? (lambda (rc) (fx= rc 0)) codes))
+      (mock-wave-peaks! ps lean cp dp seq mode 0))))
+
+;; Runs a wave from the first rank.
+(def- run-mock-wave! ((self str) (rt-bin str) (libs (list str)) (dir str) (port i64)
+                      (lean bool) (cp i64) (dp i64) (seq i64) (mode str)) -> i64 (!fs !fs-ro !exec !try)
+  (run-mock-wave-go! self rt-bin libs dir port lean cp dp seq mode 0 nil))
+
+;; Fault waves keep ranks symmetric, so the mock NCCL group never waits for a healthy peer.
+(def- run-fault-waves! ((self str) (rt-bin str) (libs (list str)) (dir str)
+                        (used any) (modes (list str)))
+  -> any (!io !fs !fs-ro !exec !try)
+  (if (null modes) used
+    (let* ((p (pick-free-port-block! 1 used))
+           (_r (run-mock-wave! self rt-bin libs dir p t 2 1 1024 (car modes))))
+      (run-fault-waves! self rt-bin libs dir (put used p t) (cdr modes)))))
+
+;; Gives every rank a separate trace, wrapper and result path.
+(def- spawn-mock-rank! ((self str) (rt-bin str) (libs (list str)) (dir str) (port i64) (lean bool)
+                        (cp i64) (dp i64) (seq i64) (mode str) (rank i64)) -> any (!fs !exec !try)
+  (let* ((out (sh/path-join dir (cat "p" (str port) "-r" (str rank))))
+         (bf (if lean "1" "0"))
+         (wrap (write-rt-wrapper! (cat out ".sh") self rt-bin libs bf (cat out ".trace") mode)))
+    (cons (proc-spawn (list self "--worker" (str rank) "--wrapper" wrap "--port" (str port)
+                            "--cp" (str cp) "--dp" (str dp) "--seq" (str seq)
+                            "--lean" bf "--out" out "--fault" mode)) out)))
+
+;; Parses an ASCII hex string into a non-negative fixnum (or -1 on invalid input).
+(def- parse-hex-go ((st str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let* ((c (byte st i))
+           (d (cond ((and (fx>= c 48) (fx<= c 57)) (fx- c 48))
+                    ((and (fx>= c 65) (fx<= c 70)) (fx- c 55))
+                    ((and (fx>= c 97) (fx<= c 102)) (fx- c 87))
+                    (t -1))))
+      (if (fx< d 0) -1 (parse-hex-go st (fx+ i 1) n (fx+ (fxshl acc 4) d))))))
+
+;; Collects local TCP ports from /proc/net/tcp{,6} lines into map acc.
+(def- parse-proc-tcp-lines ((lines (list str)) (acc any)) -> any
+  (if (null lines) acc
+    (let* ((toks (s/split-ws (car lines)))
+           (acc1 (if (fx>= (len toks) 2)
+                   (let* ((loc (nth 1 toks)) (col (s/index-of loc ":")))
+                     (if (fx> col 0)
+                       (let ((p (parse-hex-go loc (fx+ col 1) (len loc) 0)))
+                         (if (fx> p 0) (put acc p t) acc))
+                       acc))
+                   acc)))
+      (parse-proc-tcp-lines (cdr lines) acc1))))
+
+;; Reads bound local TCP ports from /proc/net/tcp and /proc/net/tcp6 (empty map if unavailable).
+(def- read-busy-tcp-ports () -> any (!fs-ro !try)
+  (let* ((r4 (xa-try (lambda () (read-file "/proc/net/tcp"))))
+         (m4 (if (eq (vec-ref r4 0) 'ok) (parse-proc-tcp-lines (cdr (s/split-lines (str (vec-ref r4 1)))) (map)) (map)))
+         (r6 (xa-try (lambda () (read-file "/proc/net/tcp6")))))
+    (if (eq (vec-ref r6 0) 'ok) (parse-proc-tcp-lines (cdr (s/split-lines (str (vec-ref r6 1)))) m4) m4)))
+
+;; True iff every port in [base, base + span) is absent from busy and used maps.
+(def- port-block-free? ((base i64) (rem i64) (busy any) (used any)) -> bool
+  (cond ((fx<= rem 0) t)
+        ((or (has busy base) (has used base)) nil)
+        (t (port-block-free? (fx+ base 1) (fx- rem 1) busy used))))
+
+;; Marks [base, base + span) as reserved in used.
+(def- mark-ports ((base i64) (rem i64) (used any)) -> any
+  (if (fx<= rem 0) used (mark-ports (fx+ base 1) (fx- rem 1) (put used base t))))
+
+;; Draws a CSPRNG integer in [0, bound) via sys-random-bytes.
+(def- rand-below ((bound i64)) -> i64 (!fs-ro !try)
+  (let* ((rb (sys-random-bytes 4))
+         (v (fx+ (fxshl (fxand (byte rb 0) 127) 24)
+                 (fx+ (fxshl (byte rb 1) 16) (fx+ (fxshl (byte rb 2) 8) (byte rb 3))))))
+    (fxmod v bound)))
+
+;; Probes up to tries random contiguous span-port blocks in [16384, 60000 - span) avoiding busy/used ports.
+(def- pick-free-port-go ((span i64) (busy any) (used any) (tries i64)) -> i64 (!fs-ro !try)
+  (let* ((range (fx- 43616 span))
+         (cand (fx+ 16384 (rand-below range))))
+    (cond ((port-block-free? cand span busy used) cand)
+          ((fx<= tries 1) cand)
+          (t (pick-free-port-go span busy used (fx- tries 1))))))
+
+;; Picks an isolated contiguous span-port block avoiding active /proc/net/tcp{,6} and prior wave ports.
+(def- pick-free-port-block! ((span i64) (used any)) -> i64 (!fs-ro !try)
+  (pick-free-port-go span (read-busy-tcp-ports) used 128))
+
+;; Runs live 2-rank CP=2 BF16 mock-CUDA certification comparing lean vs retain modes.
+(def- test-live-mock-lean! ((self str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((rt-bin (find-rt-bin))
+         (tmpdir (sh/mktemp-dir "m15-ring-vram"))
+         (res (xa-try
+                (lambda ()
+                  (let* ((libs (build-mock-libs! tmpdir))
+                         (p0 (pick-free-port-block! 1 (map)))
+                         (u1 (mark-ports p0 1 (map)))
+                         (pk-lean (run-mock-wave! self rt-bin libs tmpdir p0 t 2 1 1024 ""))
+                         (p1 (pick-free-port-block! 1 u1))
+                         (u2 (mark-ports p1 1 u1))
+                         (pk-stat (run-mock-wave! self rt-bin libs tmpdir p1 nil 2 1 1024 ""))
+                         (acc (cp/cp-vram-accounting (mock-cp-model 1024) 2 1 1 1024 nil))
+                         (est-lean (get acc "lean-bytes"))
+                         (pct-save (f64* 100.0 (f64- 1.0 (f64/ (f64 pk-lean) (f64 pk-stat))))))
+                    (check (cat "mock lean peak (" (str pk-lean) ") < static retain peak (" (str pk-stat) ")")
+                           (fx< pk-lean pk-stat))
+                    (check (cat "mock lean peak saves >= 25% vs retain (got " (f4 pct-save) "%)")
+                           (f64> pct-save 25.0))
+                    ;; Live mock-CUDA peak_bytes must match analytical cp-vram-accounting exactly.
+                    (check (cat "mock lean peak == analytical model (live="
+                                (str pk-lean) " est=" (str est-lean) ")")
+                           (fx= pk-lean est-lean))
+                    (print (cat "  [MOCK-CP2] lean_peak=" (str pk-lean) " B == model=" (str est-lean)
+                                " B vs retain_peak=" (str pk-stat) " B (-" (f4 pct-save)
+                                "%) | active_handles=0/0/0/0 OK"))
+                    (let* ((p2 (pick-free-port-block! 8 u2))
+                           (u3 (mark-ports p2 8 u2))
+                           (_w2 (run-mock-wave! self rt-bin libs tmpdir p2 t 4 2 1024 ""))
+                           (_p2 (print "  [PASS] CP4 x DP2: head+layer norm casts, dQ/RoPE routing & CP/DP allreduce"))
+                           (p3 (pick-free-port-block! 1 u3))
+                           (u4 (mark-ports p3 1 u3))
+                           (_w3 (run-mock-wave! self rt-bin libs tmpdir p3 t 2 1 8192 ""))
+                           (_p3 (print "  [PASS] CP2 S=8192 multi-chunk CE (n_ce=2, scale=0.5) & late RoPE off=2048")))
+                      (run-fault-waves! self rt-bin libs tmpdir u4
+                                        '("body" "comm" "sync" "pop" "finish-pop" "optim" "optim-cleanup"))
+                      (print "  [PASS] Lean rollback: body, comm, sync, pop, finish-pop, optim & list cleanup")
+                      t))))))
+    (sh/rm-rf tmpdir)
+    (if (eq (vec-ref res 0) 'ok)
+      (progn
+        (print "  [PASS] Part 3: Live mock-CUDA lean peak_bytes, multi-chunk CE, routing & 0-leak OK")
+        t)
+      (error (str (vec-ref res 1))))))
+
+;; Entrypoint: dispatches worker role or runs all 3 certification parts.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((argv (sys-argv))
+         (self (car argv))
+         (args (cdr argv))
+         (wk (cli-get args "--worker" "")))
+    (cond
+      ((not (equal wk "")) (run-mock-worker! args (parse-i64 wk 0)))
+      ((not (equal (cli-get args "--ring-fixture" "") ""))
+       (run-ring-fixture! (cli-get args "--ring-fixture" "") (parse-i64 (cli-get args "--cp" "2") 2)
+                          (parse-i64 (cli-get args "--rank" "0") 0)))
+      ((not (equal (cli-get args "--cp-proxy" "") ""))
+       (run-cp-proxy! (cli-get args "--cp-proxy" "") (cli-get args "--trace" "") (cli-get args "--fault" "")))
+      (t
+       (test-vram-accounting!)
+       (test-ring-numerical-parity! self)
+       (test-live-mock-lean! self)
+       (print "PASS m15_ring_attn_vram_cert_test")
+       0))))

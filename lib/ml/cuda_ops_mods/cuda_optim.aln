@@ -21,7 +21,7 @@
           optim-state-new! optim-state-read! optim-state-dump! optim-state-restore!
           optim-state-set! optim-state-set-step!
           optim-list-new! optim-list-add! optim-list-wd! optim-pack! optim-pack-list!
-          optim-list-free! optim-grad-norm! optim-adamw! optim-sgd! optim-zero!
+          optim-list-free! optim-list-free-id! optim-grad-norm! optim-adamw! optim-sgd! optim-zero!
           optim-adamw-step! optim-adamw-multi-line optim-adamw-multi-step!
           optim-adamw-amp-multi-line optim-adamw-amp-multi-step! optim-grad-norm-multi-line)
   (import internal_util :as _iu)
@@ -185,9 +185,12 @@
   ;; @opt-hot
   (def- flatten-go ((ts (list (list i64))) (acc (list i64))) -> (list i64)
     (if (null ts) (reverse acc) (flatten-go (cdr ts) (_cu/rev-onto (car ts) acc))))
+  ;; Frees a runtime list id even if packing did not produce an OptimList.
+  (def optim-list-free-id! ((sess rt/RtSession) (lid i64)) -> (pair sym any) (!io !net !try)
+    (rpc! sess (cat "OPTIM_LIST_FREE " (str lid))))
   ;; Frees a runtime list id after a failed setup step and returns the original error.
   (def- free-on-err! ((sess rt/RtSession) (lid i64) (r (pair sym any))) -> (pair sym any) (!io !net !try)
-    (let ((_f (rpc! sess (cat "OPTIM_LIST_FREE " (str lid))))) r))
+    (let ((_f (optim-list-free-id! sess lid))) r))
   ;; Returns t iff every tuple in ts has exact length ar.
   (def- tuples-arity-ok-p ((ts (list (list i64))) (ar i64)) -> bool
     (cond
@@ -220,7 +223,7 @@
                        (if (eq (car rp) 'err) (free-on-err! sess lid rp) rp))))))))))))
   ;; Frees a list and its private descriptor.
   (def optim-list-free! ((sess rt/RtSession) (l OptimList)) -> (pair sym any) (!io !net !try)
-    (rpc! sess (cat "OPTIM_LIST_FREE " (str (optimlist-lid l)))))
+    (optim-list-free-id! sess (optimlist-lid l)))
   ;; 1-launch global L2 grad norm + inf/NaN detection + clip coefficient into the state.
   (def optim-grad-norm! ((sess rt/RtSession) (l OptimList) (state i64) (max-norm f64) (flags i64))
     -> (pair sym any) (!io !net !try)

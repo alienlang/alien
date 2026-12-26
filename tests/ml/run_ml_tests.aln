@@ -1919,7 +1919,10 @@
         ("C1 Metal freestanding Typed Alien-S leaves + leaf cache + CPU FILL_RAND (nm -u, hidden, UBSan, bit-exact)" "ffi/host_leaves" "m18_c1_metal_fill_rand_fs_test" tag)
         ("A100 2,000-step BF16 training soak & 4-GPU lockstep (JSON audit; --live-full)" "" "m15_a100_long_horizon_train_test" "[PASS] m15_a100_long_horizon_train_test (CPU JSON audit)")
         ("MSL-15 4x B300 Blackwell Ultra sm_103 + Grace aarch64 parity & schema gate" "" "m15_msl_4xgb300_blackwell_oss_parity_test" "PASS m15_msl_4xgb300_blackwell_oss_parity_test")
-        ("MSL-15 CP/Ring atomic LIFO rollback & 2-rank commit-vote regression" "llm/multi_gpu" "m15_cp_rollback_test" "PASS m15_cp_rollback_test")))
+        ("MSL-15 CP/Ring atomic LIFO rollback & 2-rank commit-vote regression"
+         "llm/multi_gpu" "m15_cp_rollback_test" "PASS m15_cp_rollback_test")
+        ("MSL-15 CP/Ring VRAM, SHM parity, and lean-step rollback certificate"
+         "llm/multi_gpu" "m15_ring_attn_vram_cert_test" "PASS m15_ring_attn_vram_cert_test")))
     (run-marker-check repo-dir "MSL-13 TP4 OpenAI server & engine soundness hardening"
       (list "build/alien" "-O1" "--lib-dir" "lib" "--lib-dir" "tests/ml/llm" "--file"
             "tests/ml/llm/multi_gpu/m15_tp4_oai_hardening_test.aln" "--run" "main") nil "M15_TP4_OAI_HARDENING_PASS")
