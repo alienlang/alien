@@ -299,3 +299,133 @@
           (if (> h 2147483647) (set! h 2147483647))
           (if (u< gap h) (set! push (- gap h)))))
       (ptr-put-i64! out_pinned 0 (ptr-load-i64 xs cur)) (ptr-put-i64! out_pinned 1 push) (return 1))))
+
+;; A gesture packs a Q4 offset above its three phase bits. Pull phases are 0 idle, 1 pulling, 2 armed,
+;; 3 refreshing and 4 settling. AmPrimEvent codes are pinned in am_primitives.c.
+(def am_core_s_prim_pull ((s i64) (e i64) (drag i64)) -> i64
+  (let ((phase i64 (bit-and s 7)))
+    (if (and (= e 0) (< phase 3))
+      (progn
+        (if (< drag 0) (set! drag 0))
+        (if (> drag 2147483647) (set! drag 2147483647))
+        (set! drag (/ (shl drag 11) (+ drag 2048)))
+        ;; An armed pull stays armed down to 896, so a finger resting near 1024 does not flicker.
+        (return (+ (shl drag 3) (cond ((= drag 0) 0) ((>= drag (if (= phase 2) 896 1024)) 2) (t 1))))))
+    (if (and (= e 1) (= phase 2)) (return 8195))
+    (if (or (and (u<= (- e 1) 1) (u<= (- phase 1) 1)) (and (= e 3) (= phase 3))) (return 4))
+    (return (if (and (= e 4) (= phase 4)) 0 s))))
+
+;; Resting offset of a sheet detent in a viewport of height h: 0 collapsed, 1 half, 2 expanded at low, else closed.
+(def am_core_s_prim_anchor ((detent i64) (h i64) (kb i64) (peek i64) (low i64)) -> i64
+  (if (< h 0) (set! h 0))
+  (if (> h 2147483647) (set! h 2147483647))
+  (if (u> detent 2) (return h))
+  ;; The sheet moves between low and the top of the keyboard.
+  (if (> kb 0) (set! h (if (< kb h) (- h kb) 0)))
+  (if (< low 0) (set! low 0))
+  (if (> low h) (set! low h))
+  (if (= detent 2) (return low))
+  (let ((half i64 (shr h 1)))
+    (if (> peek 0) (set! h (if (< peek (- h low)) (- h peek) low)))
+    (if (= detent 0) (return h))
+    (if (< half low) (set! half low))
+    (return (if (> half h) h half))))
+
+;; Sheet reducer. The phase is the detent: 0 collapsed, 1 half, 2 expanded and 3 dismissed. Opening, cancelling and
+;; inset changes rest on the detent. A release projects 180 ms of velocity and settles on the nearest detent; ties
+;; keep the current one, then the lowest.
+(def am_core_s_prim_sheet ((s i64) (e i64) (y i64) (velocity i64) (h i64) (kb i64)
+                           (peek i64) (low i64) (dismiss i64)) -> i64
+  (if (< h 0) (set! h 0))
+  (if (> h 2147483647) (set! h 2147483647))
+  (let ((best i64 (if (= e 5) 0 (bit-and s 7))) (high i64 h))
+    (if (>= best 3) (return (+ (shl h 3) 3)))
+    (if (or (= e 3) (= e 4) (u> e 6)) (return s))
+    (if (> kb 0) (set! high (if (< kb h) (- h kb) 0)))
+    (if (< low 0) (set! low 0))
+    (if (> low high) (set! low high))
+    (if (u<= e 1)
+      (progn
+        (if (< y low) (set! y low))
+        (if (> y high) (set! y high))
+        (if (= e 0) (return (+ (shl y 3) best)))))
+    (let ((collapsed i64 high) (half i64 (shr high 1)) (rest i64 0) (dist i64 0) (d i64 0))
+      (if (> peek 0) (set! collapsed (if (< peek (- high low)) (- high peek) low)))
+      (if (< half low) (set! half low))
+      (if (> half collapsed) (set! half collapsed))
+      (set! rest (cond ((= best 0) collapsed) ((= best 1) half) (t low)))
+      (if (!= e 1) (return (+ (shl rest 3) best)))
+      (if (< velocity -2147483647) (set! velocity -2147483647))
+      (if (> velocity 2147483647) (set! velocity 2147483647))
+      (set! y (+ y (/ (* velocity 180) 1000)))
+      (if (< y low) (set! y low))
+      (if (> y high) (set! y high))
+      (set! dist (if (< rest y) (- y rest) (- rest y)))
+      (set! d (if (< collapsed y) (- y collapsed) (- collapsed y)))
+      (if (< d dist) (progn (set! dist d) (set! rest collapsed) (set! best 0)))
+      (set! d (if (< half y) (- y half) (- half y)))
+      (if (< d dist) (progn (set! dist d) (set! rest half) (set! best 1)))
+      ;; y lies between low and h. When low wins, collapsed is above y, so h cannot be nearer and dist may stay.
+      (if (< (- y low) dist) (progn (set! rest low) (set! best 2)))
+      (if (and (!= dismiss 0) (= high h) (< (- h y) dist)) (progn (set! rest h) (set! best 3)))
+      (return (+ (shl rest 3) best)))))
+
+;; Row swipe reducer for a travel of d: 0 closed, 1 dragging, 2 open, 3 committed and 4 settling. w and a are the
+;; row and action widths.
+(def am_core_s_prim_swipe ((s i64) (e i64) (d i64) (w i64) (a i64)) -> i64
+  (let ((phase i64 (bit-and s 7)))
+    (if (= e 7) (return 0))
+    (if (= phase 3) (return s))
+    (if (or (= e 0) (and (= e 1) (= phase 1)))
+      (progn
+        (if (< w 1) (set! w 1))
+        (if (> w 2147483647) (set! w 2147483647))
+        (if (< d 0) (set! d 0))
+        (if (> d w) (set! d w))
+        (if (= e 0) (return (+ (shl d 3) 1)))
+        (if (< a 1) (set! a 1))
+        (if (> a w) (set! a w))
+        (if (and (>= d a) (>= d (shr (+ w 1) 1))) (return (+ (shl w 3) 3)))
+        (return (if (>= d (shr (+ a 1) 1)) (+ (shl a 3) 2) 4))))
+    (if (and (= e 2) (u<= (- phase 1) 1)) (return 4))
+    (return (if (and (= e 4) (= phase 4)) 0 s))))
+
+;; Turn.measure_env_gen and the AmViewport behind it.
+(struct-layout TurnEnv
+  (gen u32) (w i32) (h i32) (safe_top i32) (safe_bot i32) (scale i32) (safe_left i32) (safe_right i32) (keyboard_bot i32))
+
+;; Admit an AMEV VIEWPORT record v, or with a non-null r the VIEWPORT and INSETS pair of one resize, into the turn.
+;; Both are AmEvRec: timestamp at 12, arg0 at 16, arg1 to arg4 at 24 and aux_seq, the measurement generation, at 52.
+;; Return a status and change env only on success. tree says whether the current generation already has a layout.
+;; A lone VIEWPORT neither checks nor changes the insets in env.
+(def am_core_s_vp_admit ((env (slice u8 mut)) (v (slice u8)) (r (slice u8)) (tree i64)) -> i64
+  (if (or (slice-null? env) (slice-null? v) (< (len env) (sizeof TurnEnv)) (< (len v) 56)) (return -1))
+  (let ((gen i64 (load-u32 v 52)) (now i64 (field-get TurnEnv gen env 0)) (scale i64 (load-u64 v 16)) (a i64 (load-u64 v 24))
+        (b i64 (load-u64 v 32)) (c i64 0) (d i64 0) (new i64 0) (rc i64 0))
+    ;; A repeated generation must repeat the scale, and as a pair with a layout every value.
+    (set! new (bit-xor scale (load-u32 env (offsetof TurnEnv scale))))
+    (if (not (slice-null? r))
+      (progn
+        (if (< (len r) 56) (return -1))
+        (if (or (!= (load-u32 r 52) gen) (!= (load-u32 r 12) (load-u32 v 12))) (set! rc -1))
+        (if (u> (- gen 1) 0xfffffefe) (set! rc -15))
+        (set! c (load-u64 r 24))
+        (set! d (load-u32 r 32))
+        (set! new (if (= tree 0) 0
+                    (bit-or new
+                      (bit-or (bit-or (bit-xor a (load-u64 env (offsetof TurnEnv w))) (bit-xor b (load-u64 env (offsetof TurnEnv safe_top))))
+                              (bit-or (bit-xor c (load-u64 env (offsetof TurnEnv safe_left)))
+                                      (bit-xor d (load-u32 env (offsetof TurnEnv keyboard_bot))))))))))
+    ;; The scale is 1x to 8x in Q4. Every length is a Q4 coordinate from 0 to 2^29-1.
+    (if (or (u> (- scale 16) 112) (!= (bit-and (bit-or (bit-or a b) (bit-or c d)) 0xe0000000e0000000) 0)) (return -1))
+    (if (!= rc 0) (return rc))
+    (if (or (< gen now) (and (= gen now) (!= new 0))) (return -15))
+    (put-u32! env 0 gen)
+    (put-u32! env (offsetof TurnEnv scale) scale)
+    (put-u64! env (offsetof TurnEnv w) a)
+    (put-u64! env (offsetof TurnEnv safe_top) b)
+    (if (not (slice-null? r))
+      (progn
+        (put-u64! env (offsetof TurnEnv safe_left) c)
+        (put-u32! env (offsetof TurnEnv keyboard_bot) d)))
+    (return 0)))
