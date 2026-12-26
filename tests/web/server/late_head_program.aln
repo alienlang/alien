@@ -1,15 +1,17 @@
 ;;; tests/web/server/late_head_program.aln -- 408 for a head that does not end in time, asked for with GET and with HEAD
-;;; Built by tests/web/module_copy_test.aln with copies of web.server and mvc.app in which the time of a
+;;; Built by tests/web/module_copy_test.aln with copies of web.server, web.tls_split and mvc.app in which the time of a
 ;;; head is over as soon as a part of it was read. So no clock decides: the server reads the part, looks at the time and
 ;;; refuses. HEAD gets the fields of GET without the body, and a method that is not HEAD gets the body.
 
 (import acr_net :as net)
+(import acr_tls :as tls)
 (import mvc.app :as app)
 (import mvc.controller :as ctl)
 (import mvc.router :as rt)
 (import mvc.types :as mvc)
 (import result :as res)
 (import web.server :as srv)
+(import web.tls_split :as ts)
 (import web.types :as wt)
 (import head_error_helpers :only (make-peer chk need ask-peer fields-len same-fields))
 
@@ -88,6 +90,13 @@
     ((res/Err e) (error e))
     ((res/Ok s) (each-step "H1" (srv/web-server-port s) "HEAD" 0) (srv/web-server-stop s) t)))
 
+;; HTTP/1.1 over TLS.
+(def- test-tls () -> bool (!io !fs-ro !actors !try)
+  (let* ((ck (tls/acr-tls-self-signed-cert)) (pin (need "pin" (tls/acr-tls-cert-pubkey (car ck)))))
+    (match (ts/tls-web-server-start 0 1 (car ck) (cdr ck) (lambda ((q wt/WebReq) (e wt/ReqEnv)) -> wt/WebResp (hello q e)))
+      ((res/Err e) (error e))
+      ((res/Ok s) (each-piped "TLS H1" pin (ts/tls-web-server-port s) 0) (ts/tls-web-server-stop s) t))))
+
 ;; An app with one page.
 (ctl/defcontroller LateCtrl ((svc app/MvcServices))
   (:action plain ((_ctx mvc/MvcCtx)) -> mvc/MvcResp (mvc/mvc-resp-of (wt/resp-text 200 "hello"))))
@@ -116,5 +125,6 @@
 ;; Entry point: 42 when everything holds.
 (def main () -> i64 (!io !actors !try !fs-ro !fs)
   (test-plain)
+  (test-tls)
   (test-mvc)
   42)

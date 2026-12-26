@@ -16,7 +16,8 @@
 (import web.h3_server :as h3s)
 (import web.dev_host :as dh)
 (import web.dev_reload :as dr)
-(import head_error_helpers :only (Peer make-peer chk need rep ask h1 ask-peer fields-len full same-fields each-refused in-step no-body endless late-end))
+(import head_error_helpers :only (Peer make-peer chk need rep ask h1 ask-peer ask-pieces tls-half
+  fields-len full same-fields each-refused in-step no-body endless late-end))
 
 ;; ---------------------------------------------------------------------------
 ;; 1. Handler and cases
@@ -106,8 +107,9 @@
                (equal (at h 2) "") (fx= (at next 0) 200) (equal (at next 2) "hello")))
         (h2-errors c (cdr cs)))))
 
-;; HTTP/2 over TLS with the errors of its web server, and HTTP/2 alone with a handler that never looks at the method.
-(def- test-h2 () -> bool (!io !fs-ro !actors !try)
+;; Both protocols over TLS with the errors of their web server, and HTTP/2 alone with a handler that never looks at the
+;; method.
+(def- test-tls () -> bool (!io !fs-ro !actors !try)
   (let* ((ck (tls/acr-tls-self-signed-cert)) (pin (need "pin" (tls/acr-tls-cert-pubkey (car ck))))
          (errs (list (cons 400 "/plain#f") (cons 500 "/cookies") (cons 500 "/150") (cons 500 "/crlf") (cons 501 "/asset")
                      (cons 404 "/gone")))
@@ -124,9 +126,23 @@
       ((res/Ok s)
        (let* ((c (need "h2 tls" (tls/acr-tls-connect-opts "127.0.0.1" (ts/tls-web-server-port s) "localhost"
                                   (map 'pin pin 'alpn "h2"))))
+              (one (make-peer (ts/tls-web-server-port s) nil pin)) (slow (make-peer (ts/tls-web-server-port s) t pin))
               (cl (need "h2 client" (h2/acr-h2-connect-transport (car (need "h2 split" (gt/tls-split c))) "localhost" "https"))))
          (h2-errors cl errs)
          (h2/acr-h2-close cl)
+         (each-refused "TLS H1" one (append (h1-refused) (list (cons 501 (ask "/asset" "")))))
+         (chk "TLS H1 endless fields" (same-fields (ask-peer one (endless "GET" (wt/WEB-MAX-HEADER-BYTES))) (ask-peer one (endless "HEAD" (wt/WEB-MAX-HEADER-BYTES))) 431))
+         (each-refused "TLS H1 in pieces" slow (h1-refused))
+         (chk "TLS H1 end of the fields behind the limit"
+           (let ((n (fx+ (wt/WEB-MAX-HEADER-BYTES) 4)))
+             (same-fields (ask-pieces one (late-end "GET" n)) (ask-pieces one (late-end "HEAD" n)) 431)))
+         (chk "TLS H1 without all of the body"
+           (let ((w (list (ask "/plain" "Content-Length: 5\r\n") "ab")))
+             (same-fields (tls-half one (cons "GET" w)) (tls-half one (cons "HEAD" w)) 400)))
+         (in-step "TLS H1" one (ask "/plain#f" ""))
+         (behind-missing "TLS H1" one)
+         (chk "TLS H1 without a method" (and (full (ask-peer one "HEAD\t/plain HTTP/1.1\r\n\r\n") 400)
+                                             (full (ask-peer one (cat "HEADER" (ask "/plain#f" ""))) 400)))
          (ts/tls-web-server-stop s)
          t)))))
 
@@ -190,7 +206,7 @@
 ;; Entry point.
 (def main () -> i64 (!io !fs-ro !actors !try)
   (test-h1)
-  (test-h2)
+  (test-tls)
   (test-h3)
   (test-dev)
   (print "PASS head_error_test")

@@ -8,7 +8,7 @@
 ;;;   3. tls_cap_program.aln: how many connections an acceptor of web.tls_split holds, with a budget of 17 or 36
 ;;;      instead of 2,048 descriptors.
 ;;;   4. mvc_stop_program.aln: the orderly stop of mvc.app_unified when one of its parts does not end.
-;;;   5. late_head_program.aln: 408 of web.server and mvc.app for a head that does not end in time. In
+;;;   5. late_head_program.aln: 408 of web.server, web.tls_split and mvc.app for a head that does not end in time. In
 ;;;      the copies the time is over once a part of the head was read, so the speed of the machine does not matter.
 ;;; First two compilers at a time build every program, each with a directory and one thread of its own. That gives the same
 ;;; bytes as more threads for less processor time. Other suites still compile --acr programs with all threads, such as
@@ -135,6 +135,9 @@
       (make-build "late_head_program"
         (list (make-edit "web/server.aln" "(let ((rem-ms (fx/ (fx- dl-ns (__acr_rt_monotonic_ns 0)) 1000000)))"
                 "(let ((rem-ms (fx/ (fx- 0 (__acr_rt_monotonic_ns 0)) 1000000)))")
+              (make-edit "web/tls_split.aln"
+                "(res/Err (h1/refuse-chunks 431 chunks)))\n      (let ((rem-ms (rem-ms-until dl-ns)))"
+                "(res/Err (h1/refuse-chunks 431 chunks)))\n      (let ((rem-ms (rem-ms-until (if (fx> tot 0) 0 dl-ns))))")
               (make-edit "mvc/app.aln" "(left (millis-left until1))" "(left (millis-left (if (fx> tot 0) 0 until1)))"))
         opt "()")
       (make-build "client_worker_program"
