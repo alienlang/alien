@@ -1703,6 +1703,8 @@
         ((and in-cont (fx>= now cont-until)) (gs-fatal s 1 "header block timeout") 'header-timeout)
         ((and (not init) (not busy) (fx>= now idle-at)) (gs-fatal s 0 "idle timeout") 'idle-timeout)
         ((and (not batch) (not (gs-write-out s))) (gs-shutdown s) 'write-failed)
+        ((and (gsconn-goaway-in s) (fx= (len (gsconn-streams s)) 0))
+         (if batch (gs-write-out-ms s 1000) t) (gs-shutdown s) 'goaway)
         (t
          (let* (((s2 (GsConn !e)) (if batch s (gs-clear-out s)))
                 ((r (? (GsConn !e))) (recv-match

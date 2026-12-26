@@ -1653,10 +1653,16 @@
       (_ (check "hpack_checked accepts wire size-update + indexed header" nil)))
     ;; Empty header block WITHOUT required wire size-update while shrink is pending MUST be rejected
     (check "hpack_checked rejects empty header block while dynamic-table shrink is pending" (hp-dec-err? dec-shrunk ""))
+    (check "gs-hpack-decode rejects empty header block while dynamic-table shrink is pending"
+      (match (gc/gs-hpack-decode dec-shrunk "" 0 0 0 0 nil) ((h2/HpackErr _) t) (_ nil)))
     ;; Empty header block when no shrink is pending remains accepted
     (match (h2p/hpack-decode-block (h2p/acr-h2-hpack-new 4096) "")
       ((h2p/HpDecOk hdrs _) (check "hpack_checked accepts empty header block when no shrink is pending" (null hdrs)))
       (_ (check "hpack_checked accepts empty header block when no shrink is pending" nil)))
+    (check "gs-hpack-decode accepts empty header block when no shrink is pending"
+      (match (gc/gs-hpack-decode (h2p/acr-h2-hpack-new 4096) "" 0 0 0 0 nil)
+        ((h2/HpackOk hs _) (null hs))
+        (_ nil)))
     ;; Shrink-then-grow (4096 -> 128 -> 256): skipping min size 128 rejected; out-of-order 256, 128 rejected;
     ;; signaling 128 then 256 accepted
     (check "hpack_checked rejects shrink-then-grow when min size update 128 is omitted"
@@ -1672,6 +1678,129 @@
     (check "hpack_checked rejects size update > proto-max" (hp-dec-err? (h2p/acr-h2-hpack-new 256) (hex-bytes "3fe20182")))
     t))
 
+;; Read frames until first DATA frame on sid arrives; returns (len . rest) or (-1 . "").
+(def- goaway-await-first-data ((fd i64) (buf str) (sid i64) (deadline i64))
+    -> (pair i64 str) !io
+  (match (h2/acr-h2-decode-frame buf 16777215)
+    ((h2/H2FrameOk f rest)
+     (if (and (fx= (h2/h2frame-ftype f) 0) (fx= (h2/h2frame-stream-id f) sid))
+       (cons (len (h2/h2frame-payload f)) rest)
+       (goaway-await-first-data fd rest sid deadline)))
+    ((h2/H2FrameNeedMore)
+     (let ((rem (fx- deadline (now-ms))))
+       (if (fx<= rem 0) (cons -1 "")
+         (let ((ch (net/acr-tcp-read-opt fd 65536 (if (fx< rem 2000) rem 2000))))
+           (if (or (null ch) (fx= (len ch) 0)) (cons -1 "")
+             (goaway-await-first-data fd (cat buf ch) sid deadline))))))
+    (_ (cons -1 ""))))
+
+;; Drain DATA on sid sending WINDOW_UPDATEs until END_STREAM, recording RST on watch-rst.
+;; Returns (vec total-data-bytes got-end-stream watch-rst-code rest-buf).
+(def- goaway-drain-loop ((fd i64) (buf str) (sid i64) (watch-rst i64) (got i64)
+                         (wcode i64) (deadline i64)) -> (tuple i64 bool i64 str) !io
+  (match (h2/acr-h2-decode-frame buf 16777215)
+    ((h2/H2FrameOk f rest)
+     (let* ((ft (h2/h2frame-ftype f)) (fl (h2/h2frame-flags f))
+            (fs (h2/h2frame-stream-id f)) (p (h2/h2frame-payload f)))
+       (cond
+         ((and (fx= ft 0) (fx= fs sid))
+          (let ((n (len p)) (es (not (fx= (fxand fl 1) 0))))
+            (if (and (not es) (fx> n 0))
+              (net/acr-tcp-write-opt fd (cat (h2/acr-h2-frame-window-update 0 n)
+                                             (h2/acr-h2-frame-window-update sid n)) 2000)
+              nil)
+            (if es (vec (fx+ got n) t wcode rest)
+              (goaway-drain-loop fd rest sid watch-rst (fx+ got n) wcode deadline))))
+         ((and (fx= ft 1) (fx= fs sid) (not (fx= (fxand fl 1) 0)))
+          (vec got t wcode rest))
+         ((and (fx= ft 3) (fx= fs watch-rst))
+          (goaway-drain-loop fd rest sid watch-rst got (raw-u32 p 0) deadline))
+         ((and (fx= ft 3) (fx= fs sid))
+          (vec -1 nil wcode rest))
+         (t (goaway-drain-loop fd rest sid watch-rst got wcode deadline)))))
+    ((h2/H2FrameNeedMore)
+     (let ((rem (fx- deadline (now-ms))))
+       (if (fx<= rem 0) (vec got nil wcode buf)
+         (let ((ch (net/acr-tcp-read-opt fd 65536 (if (fx< rem 2000) rem 2000))))
+           (if (or (null ch) (fx= (len ch) 0)) (vec got nil wcode buf)
+             (goaway-drain-loop fd (cat buf ch) sid watch-rst got wcode deadline))))))
+    (_ (vec got nil wcode ""))))
+
+;; Wait until fd reaches EOF before deadline, discarding any trailing control frames.
+(def- goaway-await-eof ((fd i64) (deadline i64)) -> bool !io
+  (let ((rem (fx- deadline (now-ms))))
+    (if (fx<= rem 0) nil
+      (let ((ch (net/acr-tcp-read-opt fd 4096 (if (fx< rem 500) rem 500))))
+        (cond ((null ch) (goaway-await-eof fd deadline))
+              ((fx= (len ch) 0) t)
+              (t (goaway-await-eof fd deadline)))))))
+
+;; Regression (RFC 9113 Section 6.8): graceful client GOAWAY(NO_ERROR) must drain active and
+;; flow-control-blocked streams, refuse post-GOAWAY streams with REFUSED_STREAM (7), and
+;; close promptly once active streams finish (error or idle GOAWAY closes immediately).
+(def- test-h2-goaway-graceful-drain () -> bool (!io !actors !dyn)
+  (let* ((big (repeat-str-loop "0123456789abcdef" 8192 nil))
+         (ct-bin (map "content-type" "application/octet-stream"))
+         (ct-txt (map "content-type" "text/plain"))
+         (srv (must-srv
+                (h2/acr-h2-start 0
+                  (lambda ((req h2/H2ReqMap)) -> h2/H2RespMap
+                    (if (equal (h2/acr-h2-req-path req) "/big")
+                      (h2/acr-h2-response 200 ct-bin big)
+                      (h2/acr-h2-response 200 ct-txt "ok"))))
+                "goaway-drain server"))
+         (port (h2/acr-h2-port srv))
+         (pre (cat (h2/acr-h2-preface) (h2/acr-h2-frame-settings nil)))
+         (get-big (list (cons ":method" "GET") (cons ":scheme" "http")
+                        (cons ":authority" "localhost") (cons ":path" "/big")))
+         (get-ok (list (cons ":method" "GET") (cons ":scheme" "http")
+                       (cons ":authority" "localhost") (cons ":path" "/ok"))))
+    ;; 1. FC-blocked 131 KiB + GOAWAY(NO_ERROR) + post-GOAWAY stream 3 refused + EOF.
+    (let ((fd1 (must-fd (net/acr-tcp-connect-opt "127.0.0.1" port 2000) "goaway-fc")))
+      (net/acr-tcp-write-opt fd1 (cat pre (hfr 1 5 get-big)) 2000)
+      (let* ((d1 (goaway-await-first-data fd1 "" 1 (fx+ (now-ms) 3000)))
+             (n1 (car d1)))
+        (check "goaway-drain: received first DATA frame on FC-blocked stream" (fx> n1 0))
+        (net/acr-tcp-write-opt fd1
+          (cat (h2/acr-h2-frame-goaway 0 0 "drain")
+               (hfr 3 5 get-ok)
+               (h2/acr-h2-frame-window-update 0 n1)
+               (h2/acr-h2-frame-window-update 1 n1)) 2000)
+        (let ((dr (goaway-drain-loop fd1 (cdr d1) 1 3 n1 -1 (fx+ (now-ms) 4000))))
+          (check "goaway-drain: FC-blocked stream delivered all 131072 bytes + END_STREAM"
+            (and (at dr 1) (fx= (at dr 0) 131072)))
+          (check "goaway-drain: post-GOAWAY stream 3 refused with REFUSED_STREAM (7)"
+            (fx= (at dr 2) 7))
+          (check "goaway-drain: connection closed promptly after last active stream drained"
+            (goaway-await-eof fd1 (fx+ (now-ms) 2000)))))
+      (net/acr-tcp-close fd1))
+    ;; 2. Pipelined GET + graceful GOAWAY(NO_ERROR) completes response and closes cleanly.
+    (let ((fd2 (must-fd (net/acr-tcp-connect-opt "127.0.0.1" port 2000) "goaway-pipe")))
+      (net/acr-tcp-write-opt fd2
+        (cat pre (hfr 1 5 get-ok) (h2/acr-h2-frame-goaway 0 0 "oneshot")) 2000)
+      (let ((dr (goaway-drain-loop fd2 "" 1 0 0 -1 (fx+ (now-ms) 3000))))
+        (check "goaway-drain: pipelined GET+GOAWAY delivered full response"
+          (and (at dr 1) (fx= (at dr 0) 2)))
+        (check "goaway-drain: pipelined GET+GOAWAY closed promptly"
+          (goaway-await-eof fd2 (fx+ (now-ms) 2000))))
+      (net/acr-tcp-close fd2))
+    ;; 3. Non-zero error GOAWAY(INTERNAL_ERROR=2) during FC-blocked stream closes immediately.
+    (let ((fd3 (must-fd (net/acr-tcp-connect-opt "127.0.0.1" port 2000) "goaway-err")))
+      (net/acr-tcp-write-opt fd3 (cat pre (hfr 1 5 get-big)) 2000)
+      (let ((d1 (goaway-await-first-data fd3 "" 1 (fx+ (now-ms) 3000))))
+        (check "goaway-err: received first DATA frame" (fx> (car d1) 0))
+        (net/acr-tcp-write-opt fd3 (h2/acr-h2-frame-goaway 0 2 "abort") 2000)
+        (check "goaway-err: non-zero GOAWAY closes immediately"
+          (goaway-await-eof fd3 (fx+ (now-ms) 2000))))
+      (net/acr-tcp-close fd3))
+    ;; 4. Idle GOAWAY(NO_ERROR) with zero active streams closes immediately.
+    (let ((fd4 (must-fd (net/acr-tcp-connect-opt "127.0.0.1" port 2000) "goaway-idle")))
+      (net/acr-tcp-write-opt fd4 (cat pre (h2/acr-h2-frame-goaway 0 0 "idle")) 2000)
+      (check "goaway-idle: idle GOAWAY closes immediately"
+        (goaway-await-eof fd4 (fx+ (now-ms) 2000)))
+      (net/acr-tcp-close fd4))
+    (check "goaway-drain server stop" (h2/acr-h2-stop srv))))
+
 ;; Entry point: run HPACK, framing, and multiplexed HTTP/2 client/server tests.
 (def xa-cli-main () -> i64 (!io !actors !dyn !try)
   (test-hpack)
@@ -1685,5 +1814,6 @@
   (test-h2-reader-cursor-linear)
   (test-h2-ping-short-pad-nul)
   (test-h2-checked-codec-anticve)
+  (test-h2-goaway-graceful-drain)
   (print "PASS t36_acr_h2: hpack=rfc7541 framing=rfc9113 mux16=ooo flow>128KiB ping=ok rst=ok goaway=ok review=H1-H8,M9-M16")
   0)

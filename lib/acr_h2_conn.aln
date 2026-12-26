@@ -20,7 +20,8 @@
     h2srvstate-with-hpack h2srvstate-with-streams h2srvstate-with-active h2srvstate-with-cont-sid
     h2srvstate-with-cont-chunks h2srvstate-with-cont-es h2srvstate-with-conn-win
     h2srvstate-with-conn-consumed h2srvstate-with-last-sid h2srvstate-with-buffered
-    h2srvstate-with-ctl-pending h2srvstate-workers h2srvstate-idle h2srvstate-wsid H2WorkerMsg H2WkRun H2WkPooled
+    h2srvstate-with-ctl-pending h2srvstate-goaway-in h2srvstate-with-goaway-in
+    h2srvstate-workers h2srvstate-idle h2srvstate-wsid H2WorkerMsg H2WkRun H2WkPooled
     H2WkStop H2SrvMgrMsg H2MgrAccept H2MgrAccepterDone H2MgrConnDone
     H2MgrStop H2MgrStopped H2AcceptMsg H2AcceptStop H2ExactRes H2ExactOk H2ExactEof H2ParsedHeaders
     h2parsedheaders-err h2parsedheaders-method h2parsedheaders-path h2parsedheaders-scheme
@@ -28,7 +29,8 @@
     ReadFrameRes make-readframeres readframeres-tag readframeres-frame readframeres-err-code
     readframeres-err-detail readframeres-rest readframeres-off reader-refill parse-header-block map-to-header-pairs
     drop-pending-stream adjust-stream-wins stream-wins-overflow-p writer-ack writer-ack-close reader-await-credit
-    header-block-too-big active-set active-clear srv-idle-p srv-wake-reader srv-goaway srv-drop-stream
+    header-block-too-big active-set active-clear srv-idle-p srv-wake-reader srv-goaway
+    srv-on-goaway srv-drain-step srv-drop-stream
     srv-send-ctl srv-grant-credit srv-reset-stream srv-reset-stream-checked srv-check-writer-flood srv-apply-writer-ev srv-apply-writer-evs srv-await-slot srv-clear-cont
     srv-on-settings stop-all-srv-conns h2-srv-mgr-drain h2-accept-loop H2WriterAck H2WDone H2WCloseResult srv-pool-cap srv-worker-take
     srv-worker-assign srv-worker-cancel srv-worker-done srv-worker-down srv-worker-idle-exit srv-stop-workers
@@ -165,7 +167,8 @@
     (idle (list (pid H2WorkerMsg)))
     (wsid (map i64 (pid H2WorkerMsg)))
     (streams-opened i64)
-    (rst-recv i64))
+    (rst-recv i64)
+    (goaway-in bool))
 
   ;; Messages handled by the server manager / connection tracker actor.
   (data H2SrvMgrMsg
@@ -641,6 +644,28 @@
     (send (h2srvstate-writer ss) (H2WGoAwayAndClose (h2srvstate-last-sid ss) code detail nil))
     (srv-wake-reader ss)
     nil)
+
+  ;; Handle a client GOAWAY frame per RFC 9113 Section 6.8: non-zero error codes or idle
+  ;; connections close at once; graceful GOAWAY(NO_ERROR) drains active streams first.
+  (def srv-on-goaway ((ss H2SrvState) (payload str)) -> (? H2SrvState) !actors
+    (if (or (not (fx= (read-u32-be payload 4) 0)) (fx= (len (h2srvstate-active ss)) 0))
+      (progn
+        (send (h2srvstate-writer ss) (H2WStop nil))
+        (srv-wake-reader ss)
+        nil)
+      (h2srvstate-with-goaway-in ss t)))
+
+  ;; Close a draining server connection once active streams and open header blocks finish.
+  ;; Caller stops workers when this returns nil.
+  (def srv-drain-step ((ss H2SrvState)) -> (? H2SrvState) !actors
+    (if (and (h2srvstate-goaway-in ss)
+             (fx= (len (h2srvstate-active ss)) 0)
+             (fx= (h2srvstate-cont-sid ss) 0))
+      (progn
+        (send (h2srvstate-writer ss) (H2WStop nil))
+        (srv-wake-reader ss)
+        nil)
+      ss))
 
   ;; Drop stream sid's receive state, returning its buffered request-body bytes to the connection budget.
   (def srv-drop-stream ((ss H2SrvState) (sid i64)) -> H2SrvState
