@@ -85,18 +85,19 @@
                (if (or (and (stringp ep)
                             (let ((raw (snoderec-raw s0)) (st (snoderec-tag s0)))
                               (or (and (or (eq st 'sym) (eq st 'int) (eq st 'str) (eq st 'f64))
-                                       (let ((rn (string-length raw)))
-                                         (and (fx> rn 0) (fx= rn (string-length ep))
-                                              (or (and (eq raw ep) (not (and (fx= rn 1) (fx= (byte raw 0) 46))))
-                                                  (case rn
-                                                    ((1) (let ((b (byte raw 0))) (and (not (fx= b 46)) (fx= b (byte ep 0)))))
-                                                    ((2) (fx= (bytes-u16-at raw 0) (bytes-u16-at ep 0)))
-                                                    ((3) (and (fx= (bytes-u16-at raw 0) (bytes-u16-at ep 0)) (fx= (byte raw 2) (byte ep 2))))
-                                                    ((4) (fx= (bytes-u32-at raw 0) (bytes-u32-at ep 0)))
-                                                    ((5 6 7) (and (fx= (bytes-u32-at raw 0) (bytes-u32-at ep 0))
-                                                                  (fx= (bytes-u32-at raw (fx- rn 4)) (bytes-u32-at ep (fx- rn 4)))))
-                                                    ((8) (u64= (bytes-u64-at raw 0) (bytes-u64-at ep 0)))
-                                                    (else (string-eq-at raw 0 ep)))))))
+                                       (if (eq raw ep)
+                                         (let ((rn (string-length raw))) (and (fx> rn 0) (not (and (fx= rn 1) (fx= (byte raw 0) 46)))))
+                                         (let ((rn (string-length raw)))
+                                           (and (fx> rn 0) (fx= rn (string-length ep))
+                                                (case rn
+                                                  ((1) (let ((b (byte raw 0))) (and (not (fx= b 46)) (fx= b (byte ep 0)))))
+                                                  ((2) (fx= (bytes-u16-at raw 0) (bytes-u16-at ep 0)))
+                                                  ((3) (and (fx= (bytes-u16-at raw 0) (bytes-u16-at ep 0)) (fx= (byte raw 2) (byte ep 2))))
+                                                  ((4) (fx= (bytes-u32-at raw 0) (bytes-u32-at ep 0)))
+                                                  ((5 6 7) (and (fx= (bytes-u32-at raw 0) (bytes-u32-at ep 0))
+                                                                (fx= (bytes-u32-at raw (fx- rn 4)) (bytes-u32-at ep (fx- rn 4)))))
+                                                  ((8) (u64= (bytes-u64-at raw 0) (bytes-u64-at ep 0)))
+                                                  (else (string-eq-at raw 0 ep)))))))
                                   (snode-atom-eq-p s0 ep))))
                        (sub-oracle s0 en0 d))
                  (snode-emit-list-fast (cdr sns) (cdr ens) d sub-oracle)
@@ -319,14 +320,14 @@
       ((sym-bad-byte-p (byte s i)) t)
       (t (sym-has-bad-byte-p s (fx+ i 1) n))))
 
-  ;; Checks whether an already ASCII-folded symbol name f requires |...| bar-quoting.
+  ;; Checks whether an already ASCII-folded symbol name f requires |...| bar-quoting (inline `"nil"` u16+byte check).
   (def- sym-needs-bar-folded-p ((f str)) -> bool
     (let* ((n (string-length f))
            (cc (if (fx= n 0) 0 (byte f 0))))
       (or (fx= n 0)
           (fx= cc 35)
           (and (fx= cc 46) (fx= n 1))
-          (and (fx= n 3) (fx= cc 110) (equal f "nil"))
+          (and (fx= n 3) (fx= (bytes-u16-at f 0) 26990) (fx= (byte f 2) 108))
           (and (or (fx= cc 45) (fx= cc 43) (and (fx>= cc 48) (fx<= cc 57)))
                (or (is-int-str f) (is-fl-lit f)))
           (sym-has-bad-byte-p f 0 n))))
@@ -908,61 +909,59 @@
   (def- valid-st-grow ((src i32-vec) (dst !i32-vec) (i i64) (n i64)) -> !i32-vec
     (if (fx>= i n) dst (valid-st-grow src (i32-vec-set dst i (i32-vec-ref src i)) (fx+ i 1) n)))
 
-  ;; Zero-alloc tail-recursive One-Reader syntax validator matching parse-file (parens, quotes, escapes, #(...) dots, depth <= 512).
-  (def- valid-sexpr-loop ((s str) (idx i64) (n i64) (top i64) (fdepth i64) (pdepth i64) (st !i32-vec)) -> bool
+  ;; Zero-alloc 6-GPR One-Reader syntax validator matching parse-file (`st` arg 0, `fp = (fdepth << 10) | pdepth`,
+  ;; single-space stays inline 0-call while 2+ spaces / post-LF indentation use SWAR `scan-horiz-ws`).
+  (def- valid-sexpr-loop ((st !i32-vec) (s str) (idx i64) (n i64) (top i64) (fp i64)) -> bool
     (if (fx>= idx n)
-      (and (fx= top 0) (fx= pdepth 0))
-      (let ((cc (byte s idx))
-            (next (fx+ idx 1)))
+      (and (fx= top 0) (fx= (fxand fp 1023) 0))
+      (let ((cc (byte s idx)) (next (fx+ idx 1)))
         (cond
-          ((or (fx= cc 32) (fx= cc 10) (fx= cc 9) (fx= cc 13))
-           (valid-sexpr-loop s next n top fdepth pdepth st))
+          ((fx= cc 32)
+           (valid-sexpr-loop st s (if (and (fx< next n) (fx= (byte s next) 32)) (scan-horiz-ws s (fx+ next 1) n) next) n top fp))
+          ((fx= cc 10)
+           (valid-sexpr-loop st s (if (and (fx< next n) (fx= (byte s next) 32)) (scan-horiz-ws s (fx+ next 1) n) next) n top fp))
+          ((or (fx= cc 9) (fx= cc 13))
+           (valid-sexpr-loop st s next n top fp))
           ((fx= cc 59)
            (let ((nl (bytes-find-byte s next 10)))
-             (valid-sexpr-loop s (if (fx< nl 0) n (fx+ nl 1)) n top fdepth pdepth st)))
+             (valid-sexpr-loop st s (if (fx< nl 0) n (scan-horiz-ws s (fx+ nl 1) n)) n top fp)))
           ((fx= cc 40)
-           (let ((nd (fx+ (fx+ fdepth pdepth) 1)))
-             (if (fx> nd 512)
-               nil
+           (let* ((fdepth (fxshr fp 10)) (nd (fx+ (fx+ fdepth (fxand fp 1023)) 1)))
+             (if (fx> nd 512) nil
                (let* ((ntop (fx+ top 1))
                       ((st1 !i32-vec) (if (fx< ntop (i32-vec-len st)) st (valid-st-grow st (i32-vec-make 516 0) 0 ntop))))
-                 (valid-sexpr-loop s next n ntop nd 0 (i32-vec-set st1 ntop (fxshl fdepth 5)))))))
+                 (valid-sexpr-loop (i32-vec-set st1 ntop (fxshl fdepth 5)) s next n ntop (fxshl nd 10))))))
           ((fx= cc 41)
-           (if (or (fx= top 0) (fx> pdepth 0))
-             nil
+           (if (or (fx= top 0) (not (fx= (fxand fp 1023) 0))) nil
              (let ((fst (i32-vec-ref st top)))
-               (if (fx= (fxand fst 29) 29)
-                 nil
+               (if (fx= (fxand fst 29) 29) nil
                  (let ((ptop (fx- top 1)))
-                   (valid-sexpr-loop s next n ptop (fxshr fst 5) 0
-                                     (i32-vec-set st ptop (valid-frame-bump (i32-vec-ref st ptop) 0))))))))
+                   (valid-sexpr-loop (i32-vec-set st ptop (valid-frame-bump (i32-vec-ref st ptop) 0))
+                                     s next n ptop (fxshl (fxshr fst 5) 10)))))))
           ((and (fx= cc 35) (fx< next n) (fx= (byte s next) 40))
-           (let ((nd (fx+ (fx+ fdepth pdepth) 1)))
-             (if (fx> nd 512)
-               nil
+           (let* ((fdepth (fxshr fp 10)) (nd (fx+ (fx+ fdepth (fxand fp 1023)) 1)))
+             (if (fx> nd 512) nil
                (let* ((ntop (fx+ top 1))
                       ((st1 !i32-vec) (if (fx< ntop (i32-vec-len st)) st (valid-st-grow st (i32-vec-make 516 0) 0 ntop))))
-                 (valid-sexpr-loop s (fx+ next 1) n ntop nd 0 (i32-vec-set st1 ntop (fxor 1 (fxshl fdepth 5))))))))
+                 (valid-sexpr-loop (i32-vec-set st1 ntop (fxor 1 (fxshl fdepth 5))) s (fx+ next 1) n ntop (fxshl nd 10))))))
           ((or (fx= cc 39) (fx= cc 96))
-           (let ((np (fx+ pdepth 1)))
-             (if (fx> (fx+ fdepth np) 512) nil (valid-sexpr-loop s next n top fdepth np st))))
+           (let* ((fdepth (fxshr fp 10)) (np (fx+ (fxand fp 1023) 1)))
+             (if (fx> (fx+ fdepth np) 512) nil (valid-sexpr-loop st s next n top (fxor (fxshl fdepth 10) np)))))
           ((fx= cc 44)
-           (let ((np (fx+ pdepth 1)))
-             (if (fx> (fx+ fdepth np) 512)
-               nil
-               (valid-sexpr-loop s (if (and (fx< next n) (fx= (byte s next) 64)) (fx+ next 1) next)
-                                 n top fdepth np st))))
+           (let* ((fdepth (fxshr fp 10)) (np (fx+ (fxand fp 1023) 1)))
+             (if (fx> (fx+ fdepth np) 512) nil
+               (valid-sexpr-loop st s (if (and (fx< next n) (fx= (byte s next) 64)) (fx+ next 1) next)
+                                 n top (fxor (fxshl fdepth 10) np)))))
           ((or (fx= cc 34) (fx= cc 124))
            (let ((end (scan-delim-end s next n cc)))
-             (if (fx< end 0)
-               nil
-               (valid-sexpr-loop s end n top fdepth 0
-                                 (i32-vec-set st top (valid-frame-bump (i32-vec-ref st top) 0))))))
+             (if (fx< end 0) nil
+               (valid-sexpr-loop (i32-vec-set st top (valid-frame-bump (i32-vec-ref st top) 0))
+                                 s end n top (fxand fp -1024)))))
           (t
            (let* ((end (fxand (scan-atom-pk s next n 0) 1099511627775))
-                  (db (if (and (fx= end next) (fx= cc 46) (fx= pdepth 0)) 2 0)))
-             (valid-sexpr-loop s end n top fdepth 0
-                               (i32-vec-set st top (valid-frame-bump (i32-vec-ref st top) db)))))))))
+                  (db (if (and (fx= end next) (fx= cc 46) (fx= (fxand fp 1023) 0)) 2 0)))
+             (valid-sexpr-loop (i32-vec-set st top (valid-frame-bump (i32-vec-ref st top) db))
+                               s end n top (fxand fp -1024))))))))
 
   ;; Returns t iff src passes parse-file syntax checks (zero SNode/comment/slice allocations, O(1) stack).
   (def valid-sexpr-p ((src str)) -> bool
@@ -970,7 +969,7 @@
            (start (if (and (fx>= n 2) (string-eq-at src 0 "#!"))
                     (let ((nl (bytes-find-byte src 2 10))) (if (fx< nl 0) n (fx+ nl 1)))
                     0)))
-      (valid-sexpr-loop src start n 0 0 0 (i32-vec-make 64 0))))
+      (valid-sexpr-loop (i32-vec-make 64 0) src start n 0 0)))
 
   ;; Parses a single S-expression datum in fragment mode (byte-0 #! is NOT a shebang; requires exactly 1 datum).
   (def parse-fragment ((src str)) -> (tuple sym any)

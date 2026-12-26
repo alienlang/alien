@@ -1489,15 +1489,15 @@
     `(and (u64= (bytes-u64-at ,s-e ,nx-e) 8316299585880468605)
           (string-eq-at ,s-e (fx+ ,nx-e 8) ,ct8-e)))
 
-  ;; Exact RFC 3629 UTF-8 byte-length (2..4; 0 if invalid or past byte 6 of `w0`) at lane `k0` in `w0`.
-  (defmacro oa-utf8-w0-len (w0-e k0-e)
-    `(let* ((uv# (u64-shr ,w0-e (fxshl ,k0-e 3))) (ub0# (u64-and uv# 255)) (ub1# (u64-and (u64-shr uv# 8) 255)))
+  ;; Exact RFC 3629 UTF-8 byte-length (2..4; 0 if invalid or past byte 6 of `w0`) at bit-shift `sh` (`k0*8`) in `w0`.
+  (defmacro oa-utf8-w0-len (w0-e k0-e sh-e ub0-e)
+    `(let* ((uv# (u64-shr ,w0-e ,sh-e)) (ub1# (u64-and (u64-shr uv# 8) 255)))
        (cond
-         ((and (fx<= ,k0-e 5) (u64>= ub0# 194) (u64<= ub0# 223) (u64= (u64-and ub1# 192) 128)) 2)
-         ((and (fx<= ,k0-e 4) (u64>= ub0# 224) (u64<= ub0# 239) (u64= (u64-and (u64-shr uv# 16) 192) 128)
-               (cond ((u64= ub0# 224) (and (u64>= ub1# 160) (u64<= ub1# 191))) ((u64= ub0# 237) (and (u64>= ub1# 128) (u64<= ub1# 159))) (t (u64= (u64-and ub1# 192) 128)))) 3)
-         ((and (fx<= ,k0-e 3) (u64>= ub0# 240) (u64<= ub0# 244) (u64= (u64-and (u64-shr uv# 16) 192) 128) (u64= (u64-and (u64-shr uv# 24) 192) 128)
-               (cond ((u64= ub0# 240) (and (u64>= ub1# 144) (u64<= ub1# 191))) ((u64= ub0# 244) (and (u64>= ub1# 128) (u64<= ub1# 143))) (t (u64= (u64-and ub1# 192) 128)))) 4)
+         ((and (fx<= ,k0-e 5) (u64<= (u64- ,ub0-e 194) 29) (u64= (u64-and ub1# 192) 128)) 2)
+         ((and (fx<= ,k0-e 4) (u64<= (u64- ,ub0-e 224) 15) (u64= (u64-and uv# 12582912) 8388608)
+               (cond ((u64= ,ub0-e 224) (u64<= (u64- ub1# 160) 31)) ((u64= ,ub0-e 237) (u64<= (u64- ub1# 128) 31)) (t (u64= (u64-and ub1# 192) 128)))) 3)
+         ((and (fx<= ,k0-e 3) (u64<= (u64- ,ub0-e 240) 4) (u64= (u64-and uv# 3233808384) 2155872256)
+               (cond ((u64= ,ub0-e 240) (u64<= (u64- ub1# 144) 47)) ((u64= ,ub0-e 244) (u64<= (u64- ub1# 128) 15)) (t (u64= (u64-and ub1# 192) 128)))) 4)
          (t 0))))
 
   ;; SWAR byte-match mask for byte `c` across 8 lanes of `w` (bit 7 of lane j set iff byte j == c).
@@ -1537,8 +1537,9 @@
                (pos0 (if (and (fx>= n 3) (fx= (byte src 0) 239) (fx= (byte src 1) 187) (fx= (byte src 2) 191)) 3 0)))
           (if (fx>= pos0 n)
             (cons nil (sse-node "premature SSE stream: missing [DONE] sentinel"))
-            (let ((cap0 (let ((est (fxshr (fx- n pos0) 5))) (cond ((fx< est 256) 256) ((fx> est 1048576) 1048576) (t est)))))
-              (parse-openai-fast src pos0 "" (u8-vec-make (fx+ cap0 32) 0) 0 (make-map) (u8-vec-make 64 0) 0)))))))
+            (let* ((cap0 (let ((est (fxshr (fx- n pos0) 5))) (cond ((fx< est 256) 256) ((fx> est 1048576) 1048576) (t est))))
+                   (tcap0 (let ((te (fxshr cap0 4))) (cond ((fx< te 64) 64) ((fx> te 32768) 32768) (t te)))))
+              (parse-openai-fast src pos0 "" (u8-vec-make (fx+ cap0 32) 0) 0 (make-map) (u8-vec-make tcap0 0) 0)))))))
 
   ;; Gathers all buffered deltas for tool-call index `k` (0..9) from `tcb[p..end)` into `dst[wo..)`, writing len at `dst[cap]`.
   ;; Inline 1-word (`dl<=8`) and 2-word (`dl<=16`) u64 copies avoid per-delta `u8-vec-copy` calls (both bufs carry >=8B slack).
@@ -1572,11 +1573,11 @@
   ;; Compact shared tail matcher for cold sites (`ctail` skips 8B canonical prefix; non-acyclic: 1 compact Wasm32 copy).
   (def- oa-eq-ctail-fn ((s str) (nx i64) (ct8 str)) -> bool (if (fx< nx 0) (oa-eq-ctail-fn s 0 ct8) (oa-eq-ctail s nx ct8)))
 
-  ;; Zero-alloc single-pass `ctail`-anchored fast matcher buffering canonical choice-0 `tool_calls` arg deltas into `tcb`.
-  ;; Matches the exact 68B `data: {"choices":[{"delta":{"tool_calls":[{"function":{"arguments":"` prefix inline via 8 u64s.
+  ;; Zero-alloc single-pass `ctail`-anchored `__pwf` NOGC matcher buffering canonical choice-0 `tool_calls` arg deltas into `tcb`.
+  ;; Caller ensures `tblen + 72 <= len(tcb)` so `oa-try-tc-buf!` never grows and calls `__pwf` `oa-scan-unesc-u8!`.
   (def- oa-try-tc-buf! ((tcb !u8-vec) (tblen i64) (s str) (pos i64) (n i64) (ctail str)) -> !u8-vec
     (if (fx< tblen 0) (oa-try-tc-buf! tcb 0 s pos n ctail)
-      (let ((tstep (fx+ (len ctail) 8)))
+      (let ((tstep (fx+ (len ctail) 8)) (tcap (fx- (u8-vec-len tcb) 8)))
         (if (and (fx>= tstep 37) (fx<= (fx+ (fx+ pos 81) tstep) n) (fx= (byte s (fx+ pos 29)) 116)
                  (fx= (bytes-u32-at s pos) 1635017060)
                  (u64= (u64-or (u64-or (u64-or (u64-xor (bytes-u64-at s (fx+ pos 60)) 2466321625208743277)
@@ -1587,9 +1588,7 @@
                                                (u64-xor (bytes-u64-at s (fx+ pos 20)) 8879447417274787172))
                                        (u64-or (u64-xor (bytes-u64-at s (fx+ pos 12)) 2484679924669179235)
                                                (u64-xor (bytes-u64-at s (fx+ pos 4)) 7597405871386861626)))) 0))
-          (let* (((tb0 !u8-vec) (if (fx> (fx+ tblen 72) (u8-vec-len tcb)) (oa-u8-grow tcb tblen 72) tcb))
-                 (tcap (fx- (u8-vec-len tb0) 8))
-                 ((tb1 !u8-vec) (oa-scan-unesc-u8! tb0 (fx+ tblen 4) tcap s (fx+ pos 68) n))
+          (let* (((tb1 !u8-vec) (oa-scan-unesc-u8! tcb (fx+ tblen 4) tcap s (fx+ pos 68) n))
                  (pk (u8-vec-u56-at tb1 tcap)) (nx (fxshr pk 28)) (ol (fxand pk 268435455)) (dlen (fx- ol (fx+ tblen 4))))
             (if (and (fx> nx 0) (fx<= (fx+ (fx+ nx 13) tstep) n) (fx>= dlen 0) (fx< dlen 16777216)
                      (u64= (bytes-u64-at s nx) 8675450682572156029) (fx= (bytes-u16-at s (fx+ nx 8)) 14882)
@@ -1598,15 +1597,15 @@
               (u8-vec-set-u56 (u8-vec-set-u32 tb1 tblen (fxor (fx- (byte s (fx+ nx 10)) 48) (fxshl dlen 8)))
                               tcap (fxor (fxshl (fx+ (fx+ nx 13) tstep) 28) ol))
               (u8-vec-set-u56 tb1 tcap tblen)))
-          (u8-vec-set-u56 tcb (fx- (u8-vec-len tcb) 8) tblen)))))
+          (u8-vec-set-u56 tcb tcap tblen)))))
 
   ;; Compact shared trailer writer for `oa-fast-run!` exits (non-acyclic: keeps 1 compact Wasm32 copy).
   (def- oa-run-exit! ((out !u8-vec) (cap i64) (pos i64) (olen i64) (rbit i64)) -> !u8-vec
     (if (fx< cap 0) (oa-run-exit! out 0 pos olen rbit) (u8-vec-set-u56 out cap (fxor rbit (fxor (fxshl pos 27) olen)))))
 
   ;; Strictly self-tail-recursive 6-arg `__pwf` NOGC content-delta run loop (`out !u8-vec` first -> zero COW/GC-root cost).
-  ;; Handles 0..7B ASCII, 1-branch `\n`/`\t`, RFC-3629 UTF-8, and escaped/long ASCII content via one shared `oa-eq-ctail`
-  ;; check, plus blank LF lines and <=16B pure-LF ignored lines inline; packs `(reason<<54)|(pos<<27)|olen` at `out[cap]`.
+  ;; Handles 0..7B ASCII, 1-branch `\n`/`\t`, compact RFC-3629 UTF-8, and escaped/long ASCII (skipping first `\"`), plus
+  ;; blank LF and <=16B ignored LF lines; packs `(reason<<54)|(pos<<27)|olen` at `out[cap]`.
   (def- oa-fast-run! ((out !u8-vec) (s str) (ctail str) (pos i64) (olen i64) (lims i64)) -> !u8-vec
     (let ((olim (fxand lims 134217727)) (slim (fxshr lims 27)) (tstep (fx+ (len ctail) 8)))
       (if (or (fx> olen olim) (fx> pos slim))
@@ -1617,40 +1616,46 @@
           (if (u64= (u64-or (u64-or (u64-xor p0 2484615054540169572) (u64-xor p1 2482439297256351843))
                             (u64-or (u64-xor p2 8389191686634036026)
                                     (u64-or (u64-xor p3 7957688066334401121) (u64-xor p4 2466321629402461294)))) 0)
-            (let* ((m0 (oa-swar-bad-u64 w0))
-                   (nz (not (u64= m0 0)))
-                   (k0 (if nz (fxshr (i64-ctz m0) 3) 0))
-                   (ch0 (if nz (u64-and (u64-shr w0 (fxshl k0 3)) 255) (u64-and w0 0))))
-              (cond
-                ((u64= ch0 34)
-                 (let* ((nx (fx+ (fx+ cs k0) 1)) ((o1 !u8-vec) (u8-vec-set-u64 out olen w0)))
-                   (if (oa-eq-ctail s nx ctail) (oa-fast-run! o1 s ctail (fx+ nx tstep) (fx+ olen k0) lims)
-                     (oa-run-exit! o1 (fx+ olim 16) pos olen 54043195528445952))))
-                ((let ((d (u64- (u64-and w0 16777215) 2256476))) (u64= (u64* d (u64- d 1536)) 0))
-                 (let* ((nx (fx+ cs 3)) ((o1 !u8-vec) (u8-vec-set out olen (if (u64= (u64-and w0 16777215) 2256476) 10 9))))
-                   (if (oa-eq-ctail s nx ctail) (oa-fast-run! o1 s ctail (fx+ nx tstep) (fx+ olen 1) lims)
-                     (oa-run-exit! o1 (fx+ olim 16) pos olen 54043195528445952))))
-                ((u64>= ch0 128)
-                 (let ((ul (oa-utf8-w0-len w0 k0)))
-                   (if (fx> ul 0)
-                     (let* ((k1 (fx+ k0 ul)) (m1 (u64-shr m0 (fxshl k1 3))))
-                       (if (not (u64= m1 0))
-                         (let ((k2 (fx+ k1 (fxshr (i64-ctz m1) 3))))
-                           (if (u64= (u64-and (u64-shr w0 (fxshl k2 3)) 255) 34)
-                             (let* ((nx (fx+ (fx+ cs k2) 1)) ((o1 !u8-vec) (u8-vec-set-u64 out olen w0)))
-                               (if (oa-eq-ctail s nx ctail) (oa-fast-run! o1 s ctail (fx+ nx tstep) (fx+ olen k2) lims)
-                                 (oa-run-exit! o1 (fx+ olim 16) pos olen 54043195528445952)))
+            (let ((m0 (oa-swar-bad-u64 w0)))
+              (if (u64= m0 0)
+                (let* ((cap (fx+ olim 16)) (n (fx+ (fx+ slim 48) tstep))
+                       ((o2 !u8-vec) (oa-scan-unesc-u8! (u8-vec-set-u64 out olen w0) (fx+ olen 8) cap s (fx+ cs 8) n))
+                       (pk2 (u8-vec-u56-at o2 cap)) (nx2 (fxshr pk2 28)) (ol2 (fxand pk2 268435455)))
+                  (if (and (fx> nx2 0) (fx<= (fx+ nx2 tstep) n) (oa-eq-ctail s nx2 ctail))
+                    (oa-fast-run! o2 s ctail (fx+ nx2 tstep) ol2 lims)
+                    (oa-run-exit! o2 cap pos olen (if (fx> nx2 0) 54043195528445952 18014398509481984))))
+                (let* ((tz (i64-ctz m0)) (sh (fxand tz -8)) (k0 (fxshr tz 3)) (ch0 (u64-and (u64-shr w0 sh) 255)))
+                  (cond
+                    ((u64= ch0 34)
+                     (let* ((nx (fx+ (fx+ cs k0) 1)) ((o1 !u8-vec) (u8-vec-set-u64 out olen w0)))
+                       (if (oa-eq-ctail s nx ctail) (oa-fast-run! o1 s ctail (fx+ nx tstep) (fx+ olen k0) lims)
+                         (oa-run-exit! o1 (fx+ olim 16) pos olen 54043195528445952))))
+                    ((let ((d (u64- (u64-and w0 16777215) 2256476))) (u64= (u64* d (u64- d 1536)) 0))
+                     (let* ((nx (fx+ cs 3)) ((o1 !u8-vec) (u8-vec-set out olen (if (u64= (u64-and w0 16777215) 2256476) 10 9))))
+                       (if (oa-eq-ctail s nx ctail) (oa-fast-run! o1 s ctail (fx+ nx tstep) (fx+ olen 1) lims)
+                         (oa-run-exit! o1 (fx+ olim 16) pos olen 54043195528445952))))
+                    ((u64>= ch0 128)
+                     (let ((ul (oa-utf8-w0-len w0 k0 sh ch0)))
+                       (if (fx> ul 0)
+                         (let* ((k1 (fx+ k0 ul)) (m1 (u64-shr m0 (fxshl k1 3))))
+                           (if (not (u64= m1 0))
+                             (let* ((tz1 (i64-ctz m1)) (k2 (fx+ k1 (fxshr tz1 3))))
+                               (if (u64= (u64-and (u64-shr w0 (fx+ (fxshl k1 3) (fxand tz1 -8))) 255) 34)
+                                 (let* ((nx (fx+ (fx+ cs k2) 1)) ((o1 !u8-vec) (u8-vec-set-u64 out olen w0)))
+                                   (if (oa-eq-ctail s nx ctail) (oa-fast-run! o1 s ctail (fx+ nx tstep) (fx+ olen k2) lims)
+                                     (oa-run-exit! o1 (fx+ olim 16) pos olen 54043195528445952)))
+                                 (oa-run-exit! out (fx+ olim 16) pos olen 18014398509481984)))
                              (oa-run-exit! out (fx+ olim 16) pos olen 18014398509481984)))
-                         (oa-run-exit! out (fx+ olim 16) pos olen 18014398509481984)))
-                     (oa-run-exit! out (fx+ olim 16) pos olen 18014398509481984))))
-                (t
-                 (let* ((cap (fx+ olim 16)) (n (fx+ (fx+ slim 48) tstep))
-                        ((o1 !u8-vec) (if nz out (u8-vec-set-u64 out olen w0)))
-                        ((o2 !u8-vec) (oa-scan-unesc-u8! o1 (if nz olen (fx+ olen 8)) cap s (if nz cs (fx+ cs 8)) n))
-                        (pk2 (u8-vec-u56-at o2 cap)) (nx2 (fxshr pk2 28)) (ol2 (fxand pk2 268435455)))
-                   (if (and (fx> nx2 0) (fx<= (fx+ nx2 tstep) n) (oa-eq-ctail s nx2 ctail))
-                     (oa-fast-run! o2 s ctail (fx+ nx2 tstep) ol2 lims)
-                     (oa-run-exit! o2 cap pos olen (if (fx> nx2 0) 54043195528445952 18014398509481984)))))))
+                         (oa-run-exit! out (fx+ olim 16) pos olen 18014398509481984))))
+                    (t
+                     (let* ((cap (fx+ olim 16)) (n (fx+ (fx+ slim 48) tstep))
+                            (qesc (and (u64= ch0 92) (fx= (byte s (fx+ (fx+ cs k0) 1)) 34)))
+                            ((o1 !u8-vec) (if qesc (u8-vec-set (u8-vec-set-u64 out olen w0) (fx+ olen k0) 34) out))
+                            ((o2 !u8-vec) (oa-scan-unesc-u8! o1 (if qesc (fx+ (fx+ olen k0) 1) olen) cap s (if qesc (fx+ (fx+ cs k0) 2) cs) n))
+                            (pk2 (u8-vec-u56-at o2 cap)) (nx2 (fxshr pk2 28)) (ol2 (fxand pk2 268435455)))
+                       (if (and (fx> nx2 0) (fx<= (fx+ nx2 tstep) n) (oa-eq-ctail s nx2 ctail))
+                         (oa-fast-run! o2 s ctail (fx+ nx2 tstep) ol2 lims)
+                         (oa-run-exit! o2 cap pos olen (if (fx> nx2 0) 54043195528445952 18014398509481984)))))))))
             (let ((b0 (u64-and p0 255)))
               (cond
                 ((u64= b0 10) (oa-fast-run! out s ctail (fx+ pos 1) olen lims))
@@ -1682,7 +1687,11 @@
               ((and (u64= b 92) (fx< (fx+ (fx+ p k) 1) end))
                (let ((c (byte s (fx+ (fx+ p k) 1))))
                  (if (fx= c 34)
-                   (oa-scan-unesc-u8! (u8-vec-set o1 (fx+ olen k) 34) (fx+ (fx+ olen k) 1) cap s (fx+ (fx+ p k) 2) end)
+                   (let* ((p2 (fx+ (fx+ p k) 2)) (ol2 (fx+ (fx+ olen k) 1))
+                          ((o2 !u8-vec) (u8-vec-set o1 (fx+ olen k) 34)))
+                     (if (and (fx< p2 end) (fx= (byte s p2) 34))
+                       (u8-vec-set-u56 o2 cap (fxor (fxshl (fx+ p2 1) 28) ol2))
+                       (oa-scan-unesc-u8! o2 ol2 cap s p2 end)))
                    (case c
                      ((92 47 98 102 110 114 116)
                       (oa-scan-unesc-u8! (u8-vec-set o1 (fx+ olen k) (oa-esc-byte c)) (fx+ (fx+ olen k) 1) cap s (fx+ (fx+ p k) 2) end))
@@ -1772,20 +1781,19 @@
                       (if (and (fx> nx 0) (fx<= (fx+ nx tstep) n) (oa-eq-ctail-fn s nx ctail))
                         (let* ((ce (fx- nx 1)) (ln (fx- ce cs)))
                           (if (fx= nesc 0)
-                            (parse-openai-fast s (fx+ nx tstep) ctail
-                                               (if (fx<= ln 8) (u8-vec-set-u64 o1 ol1 (bytes-u64-at s cs))
-                                                 (oa-u8-copy-slice! o1 ol1 s cs ce))
-                                               (fx+ ol1 ln) tc-map tcb tblen)
+                            (parse-openai-fast s (fx+ nx tstep) ctail (oa-u8-copy-slice! o1 ol1 s cs ce) (fx+ ol1 ln) tc-map tcb tblen)
                             (let* ((ds (strbuf-to-str (push-unescaped-into! (strbuf-new ln) s cs ce))) (dn (len ds)))
                               (parse-openai-fast s (fx+ nx tstep) ctail (oa-u8-copy-slice! o1 ol1 ds 0 dn) (fx+ ol1 dn) tc-map tcb tblen))))
                         (parse-openai-fast s p1 "" o1 ol1 tc-map tcb tblen)))))
                  ((fx= rsn 2)
-                  (let* (((tb1 !u8-vec) (oa-try-tc-buf! tcb tblen s p1 n ctail))
-                         (tpk (u8-vec-u56-at tb1 (fx- (u8-vec-len tb1) 8)))
-                         (tnx (fxshr tpk 28)) (tl1 (fxand tpk 268435455)))
-                    (if (fx> tnx 0)
-                      (parse-openai-fast s tnx ctail o1 ol1 tc-map tb1 tl1)
-                      (parse-openai-fast s p1 "" o1 ol1 tc-map tb1 tl1))))
+                  (if (fx> (fx+ tblen 72) (u8-vec-len tcb))
+                    (parse-openai-fast s p1 ctail o1 ol1 tc-map (oa-u8-grow tcb tblen 72) tblen)
+                    (let* (((tb1 !u8-vec) (oa-try-tc-buf! tcb tblen s p1 n ctail))
+                           (tpk (u8-vec-u56-at tb1 (fx- (u8-vec-len tb1) 8)))
+                           (tnx (fxshr tpk 28)) (tl1 (fxand tpk 268435455)))
+                      (if (fx> tnx 0)
+                        (parse-openai-fast s tnx ctail o1 ol1 tc-map tb1 tl1)
+                        (parse-openai-fast s p1 "" o1 ol1 tc-map tb1 tl1)))))
                  (t
                   (let ((b0 (byte s p1)))
                     (if (and (fx>= b0 32) (not (fx= b0 100)))
@@ -1852,30 +1860,21 @@
       (oa-top-fast-fb s i end flags cs ce)))
 
   ;; Merges one fast-scanned choice-0 tool_call arguments delta into tc-map (exact parity with merge-one-tool-call).
-  (def- (merge-tc-args-fast v) ((tc-map (map i64 (SseMap v))) (idx i64) (ds str) (cs i64) (ce i64) (cesc bool))
-    -> (map i64 (SseMap v))
+  (def- (merge-tc-args-fast v) ((tc-map (map i64 (SseMap v))) (idx i64) (ds str) (cs i64) (ce i64) (cesc bool)) -> (map i64 (SseMap v))
     (let* ((existing (get tc-map idx))
-           ((slot (SseMap v)) (if (not (null existing))
-                                existing
-                                (map "id" (sse-node "") "type" (sse-node "function")
-                                     "name-parts" (sse-node nil) "args-parts" (sse-node nil)))))
+           ((slot (SseMap v)) (if (not (null existing)) existing
+                                (map "id" (sse-node "") "type" (sse-node "function") "name-parts" (sse-node nil) "args-parts" (sse-node nil)))))
       (if (fx>= cs ce)
         (if (not (null existing)) tc-map (put tc-map idx slot))
-        (let* ((chunk (cond
-                        (cesc (strbuf-to-str (push-unescaped-into! (strbuf-new (fx- ce cs)) ds cs ce)))
-                        ((and (fx= cs 0) (fx= ce (len ds))) ds)
-                        (t (sub ds cs ce))))
-               (ap1 (sse-node (cons chunk (sse-node (get slot "args-parts"))))))
-          (put tc-map idx (put slot "args-parts" ap1))))))
+        (let ((chunk (cond (cesc (strbuf-to-str (push-unescaped-into! (strbuf-new (fx- ce cs)) ds cs ce)))
+                           ((and (fx= cs 0) (fx= ce (len ds))) ds) (t (sub ds cs ce)))))
+          (put tc-map idx (put slot "args-parts" (sse-node (cons chunk (sse-node (get slot "args-parts"))))))))))
 
   ;; Appends a fast-scanned content delta ds[cs..ce) into content-sb (inline 1-escape fast path for \n and \t).
   (def- push-oa-content! ((sb !strbuf) (ds str) (cs i64) (ce i64) (cesc bool)) -> !strbuf
-    (cond
-      ((fx>= cs ce) sb)
-      ((not cesc) (strbuf-push-slice! sb ds cs ce))
-      ((and (fx= (fx- ce cs) 2) (fx= (byte ds cs) 92))
-       (strbuf-push-byte! sb (oa-esc-byte (byte ds (fx+ cs 1)))))
-      (t (push-unescaped-into! sb ds cs ce))))
+    (cond ((fx>= cs ce) sb) ((not cesc) (strbuf-push-slice! sb ds cs ce))
+          ((and (fx= (fx- ce cs) 2) (fx= (byte ds cs) 92)) (strbuf-push-byte! sb (oa-esc-byte (byte ds (fx+ cs 1)))))
+          (t (push-unescaped-into! sb ds cs ce))))
 
   ;; Evaluates one OpenAI SSE data slice ds[d0..d1) without calling back into parse-openai-scan (tag: 0=DONE,1=empty,2=fast,3=slow,-1=err).
   (def- (stream-eval-data v) ((ds str) (d0 i64) (d1 i64) (tc-map (map i64 (SseMap v)))) -> (values i64 i64 i64 bool str (map i64 (SseMap v)) str)

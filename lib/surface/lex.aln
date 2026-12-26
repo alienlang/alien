@@ -12,27 +12,16 @@
   ;; ---- Typed 8-field Token struct (inline bump-alloc, zero rt_b_vec) ----
 
   ;; Typed token record carrying kind, text, byte span, 1-based line/col, and leading/trailing trivia.
-  (struct Tok
-    (kind sym)
-    (text str)
-    (start i64)
-    (end i64)
-    (line i64)
-    (col i64)
-    (lead list)
-    (trail list))
+  (struct Tok (kind sym) (text str) (start i64) (end i64) (line i64) (col i64) (lead list) (trail list))
 
   ;; ---- Character classifiers and O(1) keyword table ----
 
   ;; Tests whether cc is an ASCII decimal digit 0..9.
-  (def- is-digit ((cc i64)) -> bool
-    (and (fx>= cc 48) (fx<= cc 57)))
+  (def- is-digit ((cc i64)) -> bool (and (fx>= cc 48) (fx<= cc 57)))
 
   ;; Tests whether cc can start a plain .alh identifier ([a-z_A-Z], lowercase-first fast path).
   (def- is-ident-start ((cc i64)) -> bool
-    (or (and (fx>= cc 97) (fx<= cc 122))
-        (fx= cc 95)
-        (and (fx>= cc 65) (fx<= cc 90))))
+    (or (and (fx>= cc 97) (fx<= cc 122)) (fx= cc 95) (and (fx>= cc 65) (fx<= cc 90))))
 
   ;; Tests whether cc can continue a plain .alh identifier ([a-z0-9_A-Z], 1-load 256-byte LUT).
   (defmacro ident-cont-byte? (cc)
@@ -42,31 +31,27 @@
   (def- is-ident-cont ((cc i64)) -> bool (ident-cont-byte? cc))
 
   ;; Tests whether cc is an ASCII letter [A-Za-z].
-  (def- is-alpha ((cc i64)) -> bool
-    (or (and (fx>= cc 97) (fx<= cc 122))
-        (and (fx>= cc 65) (fx<= cc 90))))
+  (def- is-alpha ((cc i64)) -> bool (or (and (fx>= cc 97) (fx<= cc 122)) (and (fx>= cc 65) (fx<= cc 90))))
 
   ;; Tests whether cc is ASCII alphanumeric [A-Za-z0-9] (1-load 256-byte LUT, zero branch mispredictions).
   (defmacro alnum-byte? (cc)
     `(fx= (byte "0000000000000000000000000000000000000000000000001111111111000000011111111111111111111111111000000111111111111111111111111110000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000" ,cc) 49))
 
-  ;; Checks s[i..n) for strict sep-delimited alnum segments (at least one sep, no double sep, no trailing sep).
-  (def- strict-sep-loop ((s str) (i i64) (n i64) (sep i64) (prev-sep bool)) -> bool
-    (if (fx>= i n)
-      (not prev-sep)
+  ;; Single-pass strict sep-delimited alnum scanner over s[i..n): returns `-1` if invalid or no sep,
+  ;; `first-sep` if exactly 1 sep, or `first-sep | (1 << 30)` if >= 2 seps (zero `rt_b_bytes_find_byte` calls).
+  (def- strict-sep-scan ((s str) (i i64) (n i64) (sep i64) (first i64)) -> i64
+    (if (fx>= i n) first
       (let ((cc (byte s i)))
         (cond
-          ((alnum-byte? cc) (strict-sep-loop s (fx+ i 1) n sep nil))
-          ((and (fx= cc sep) (not prev-sep)) (strict-sep-loop s (fx+ i 1) n sep t))
-          (t nil)))))
+          ((alnum-byte? cc) (strict-sep-scan s (fx+ i 1) n sep first))
+          ((and (fx= cc sep) (fx< (fx+ i 1) n) (alnum-byte? (byte s (fx+ i 1))))
+           (strict-sep-scan s (fx+ i 2) n sep (if (fx< first 0) i (fxor first 1073741824))))
+          (t -1)))))
 
-  ;; Returns index of first `sep` in s[1..n) iff s matches strict `[A-Za-z][A-Za-z0-9]*(sep[A-Za-z0-9]+)+`, else -1.
+  ;; Returns packed `first-sep | (multi << 30)` iff s matches strict `[A-Za-z][A-Za-z0-9]*(sep[A-Za-z0-9]+)+`, else -1.
   (def- strict-sep-pos ((s str) (sep i64)) -> i64
     (let ((n (string-length s)))
-      (if (and (fx>= n 3) (is-alpha (byte s 0)))
-        (let ((p (bytes-find-byte s 1 sep)))
-          (if (and (fx>= p 1) (fx< (fx+ p 1) n) (strict-sep-loop s 1 p sep nil) (strict-sep-loop s (fx+ p 1) n sep t)) p -1))
-        -1)))
+      (if (and (fx>= n 3) (is-alpha (byte s 0))) (strict-sep-scan s 1 n sep -1) -1)))
 
   ;; Returns t iff s matches strict bijective snake_case [A-Za-z][A-Za-z0-9]*(_[A-Za-z0-9]+)+.
   (def is-strict-snake-p ((s str)) -> bool (fx>= (strict-sep-pos s 95) 0))
@@ -82,19 +67,21 @@
         (let (((s1 !strbuf) (if (fx> p i) (strbuf-push-slice! sb s i p) sb)))
           (replace-byte-loop! (strbuf-push-byte! s1 to) s (fx+ p 1) n from to)))))
 
+  ;; Shared strict separator swapper (non-acyclic: 1 compact Wasm32 copy; straight-line !strbuf avoids COW copy).
+  (def- swap-strict-sep ((s str) (from i64) (to i64)) -> str
+    (if (fx< from 0) (swap-strict-sep s 0 to)
+      (let ((pk (strict-sep-pos s from)))
+        (if (fx< pk 0) s
+          (let ((n (string-length s)) (p (fxand pk 1073741823)))
+            (if (fx= (fxand pk 1073741824) 0)
+              (strbuf-to-str (strbuf-push-slice! (strbuf-push-byte! (strbuf-push-slice! (strbuf-new n) s 0 p) to) s (fx+ p 1) n))
+              (replace-byte-loop! (strbuf-push-byte! (strbuf-push-slice! (strbuf-new n) s 0 p) to) s (fx+ p 1) n from to)))))))
+
   ;; Normalizes strict snake_case .alh identifiers to canonical .aln kebab-case; zero-alloc identity otherwise.
-  (def snake->kebab ((s str)) -> str
-    (let ((p (strict-sep-pos s 95)))
-      (if (fx< p 0) s
-        (let ((n (string-length s)))
-          (replace-byte-loop! (strbuf-push-byte! (strbuf-push-slice! (strbuf-new n) s 0 p) 45) s (fx+ p 1) n 95 45)))))
+  (def snake->kebab ((s str)) -> str (swap-strict-sep s 95 45))
 
   ;; Converts strict kebab-case .aln symbols to canonical .alh snake_case; identity otherwise.
-  (def kebab->snake ((s str)) -> str
-    (let ((p (strict-sep-pos s 45)))
-      (if (fx< p 0) s
-        (let ((n (string-length s)))
-          (replace-byte-loop! (strbuf-push-byte! (strbuf-push-slice! (strbuf-new n) s 0 p) 95) s (fx+ p 1) n 45 95)))))
+  (def kebab->snake ((s str)) -> str (swap-strict-sep s 45 95))
 
   ;; Maps an ASCII hex digit byte to 0..15, or -1 if invalid.
   (def- hex-val ((cc i64)) -> i64
@@ -113,18 +100,18 @@
           ((97) (and (fx= n 2) (fx= (byte s 1) 115)))
           ((99) (cond ((fx= n 4) (or (fx= (bytes-u32-at s 0) 1684959075) (fx= (bytes-u32-at s 0) 1702060387)))
                       ((fx= n 5) (equal s "const")) ((fx= n 12) (equal s "catch_return")) (t nil)))
-          ((100) (or (and (fx= n 2) (fx= (byte s 1) 111)) (and (fx= n 3) (equal s "dyn"))))
+          ((100) (or (and (fx= n 2) (fx= (byte s 1) 111)) (and (fx= n 3) (fx= (bytes-u16-at s 0) 31076) (fx= (byte s 2) 110))))
           ((101) (cond ((fx= n 4) (or (fx= (bytes-u32-at s 0) 1836412517) (fx= (bytes-u32-at s 0) 1702063205)))
                        ((fx= n 6) (or (equal s "export") (equal s "extern"))) (t nil)))
           ((102) (or (and (fx= n 2) (fx= (byte s 1) 110)) (and (fx= n 5) (equal s "false"))))
           ((105) (cond ((fx= n 2) (fx= (byte s 1) 102)) ((fx= n 4) (fx= (bytes-u32-at s 0) 1819307369))
                        ((fx= n 6) (equal s "import")) ((fx= n 7) (equal s "if_some")) ((fx= n 8) (equal s "if_match")) (t nil)))
-          ((108) (cond ((fx= n 3) (equal s "let")) ((fx= n 4) (fx= (bytes-u32-at s 0) 1886351212))
+          ((108) (cond ((fx= n 3) (and (fx= (bytes-u16-at s 0) 25964) (fx= (byte s 2) 116))) ((fx= n 4) (fx= (bytes-u32-at s 0) 1886351212))
                        ((fx= n 7) (equal s "let_par")) (t nil)))
           ((109) (cond ((fx= n 5) (equal s "match")) ((fx= n 6) (equal s "module")) (t nil)))
-          ((110) (or (and (fx= n 3) (equal s "nil")) (and (fx= n 7) (equal s "newtype"))))
+          ((110) (or (and (fx= n 3) (fx= (bytes-u16-at s 0) 26990) (fx= (byte s 2) 108)) (and (fx= n 7) (equal s "newtype"))))
           ((111) (or (and (fx= n 8) (equal s "on_error")) (and (fx= n 9) (equal s "otherwise"))))
-          ((112) (or (and (fx= n 3) (equal s "pub")) (and (fx= n 7) (equal s "par_let"))))
+          ((112) (or (and (fx= n 3) (fx= (bytes-u16-at s 0) 30064) (fx= (byte s 2) 98)) (and (fx= n 7) (equal s "par_let"))))
           ((114) (and (fx= n 6) (equal s "record")))
           ((115) (or (and (fx= n 4) (fx= (bytes-u32-at s 0) 1886938483)) (and (fx= n 6) (equal s "struct"))))
           ((116) (cond ((fx= n 4) (or (fx= (bytes-u32-at s 0) 1701869940) (fx= (bytes-u32-at s 0) 1953719668) (fx= (bytes-u32-at s 0) 1702195828)))
@@ -233,7 +220,10 @@
       (let ((cc (byte s idx))
             (nxt (fx+ idx 1)))
         (cond
-          ((or (fx= cc 32) (fx= cc 9) (fx= cc 13))
+          ((fx= cc 32)
+           (let ((j (scan-horiz-ws s nxt n)))
+             (skip-trivia s j n line (fx+ col (fx- j idx)) saw-nl acc)))
+          ((or (fx= cc 9) (fx= cc 13))
            (skip-trivia s nxt n line (fx+ col 1) saw-nl acc))
           ((fx= cc 10)
            (let ((acc2 (if (and saw-nl (not (and (pairp acc) (eq (at (car acc) 2) 'blank))))
@@ -577,21 +567,20 @@
                  (lex-tok s k n (pk-lc (fx+ eline 1) (fx+ 1 (fx- k j1))) nil (cons tok acc))
                  (lex-loop s j1 n (fx+ eline 1) 1 t (cons tok acc) nil))))
             (t
-             (let* ((j (scan-horiz-ws s end n)) (jcol (fx+ ecol (fx- j end))))
-               (if (and (fx< j n)
-                        (let ((cj (byte s j)))
-                          (or (not (fx= cj 47)) (fx>= (fx+ j 1) n)
-                              (let ((c2 (byte s (fx+ j 1)))) (and (not (fx= c2 47)) (not (fx= c2 42)))))))
-                 (let ((cj (byte s j)))
-                   (cond
-                     ((and (fx> cj 32) (not (fx= cj 47)))
-                      (lex-tok s j n (pk-lc eline jcol) nil (cons tok acc)))
-                     ((fx= cj 10)
-                      (let* ((j1 (fx+ j 1)) (k (scan-horiz-ws s j1 n)))
-                        (if (and (fx< k n) (let ((ck (byte s k))) (and (fx> ck 32) (not (fx= ck 47)))))
-                          (lex-tok s k n (pk-lc (fx+ eline 1) (fx+ 1 (fx- k j1))) nil (cons tok acc))
-                          (lex-loop s j1 n (fx+ eline 1) 1 t (cons tok acc) nil))))
-                     (t (lex-loop s j n eline jcol nil (cons tok acc) nil))))
+             (let* ((j (scan-horiz-ws s end n)) (jcol (fx+ ecol (fx- j end)))
+                    (cj (if (fx< j n) (byte s j) -1)))
+               (if (and (fx>= cj 0)
+                        (or (not (fx= cj 47)) (fx>= (fx+ j 1) n)
+                            (let ((c2 (byte s (fx+ j 1)))) (and (not (fx= c2 47)) (not (fx= c2 42))))))
+                 (cond
+                   ((and (fx> cj 32) (not (fx= cj 47)))
+                    (lex-tok s j n (pk-lc eline jcol) nil (cons tok acc)))
+                   ((fx= cj 10)
+                    (let* ((j1 (fx+ j 1)) (k (scan-horiz-ws s j1 n)))
+                      (if (and (fx< k n) (let ((ck (byte s k))) (and (fx> ck 32) (not (fx= ck 47)))))
+                        (lex-tok s k n (pk-lc (fx+ eline 1) (fx+ 1 (fx- k j1))) nil (cons tok acc))
+                        (lex-loop s j1 n (fx+ eline 1) 1 t (cons tok acc) nil))))
+                   (t (lex-loop s j n eline jcol nil (cons tok acc) nil)))
                  (bind ((err (? str)) (nidx i64) (ncol i64) (trail list))
                        (read-trail-comments s end n eline ecol)
                    (cond

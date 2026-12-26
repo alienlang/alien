@@ -150,43 +150,44 @@
 
   ;; ---- Line index construction ----
 
+  ;; Copies `src[i..n)` into affine `dst[i..n)` (`dst` arg 0 -> `__pwf`) for line-index growth.
+  (def- copy-i64-bvec! ((dst (!vec i64)) (src (vec i64)) (i i64) (n i64)) -> (!vec i64)
+    (if (fx>= i n) dst (copy-i64-bvec! (put dst i (vec-ref src i)) src (fx+ i 1) n)))
+
   ;; Fills a fresh unique i64 vector backwards from a reversed i64 list in O(n) time.
   (def- fill-rev-i64 ((acc (list i64)) (dst (!vec i64)) (idx i64)) -> (vec i64)
     (if (fx< idx 0)
       (let ((done dst)) done)
       (fill-rev-i64 (cdr acc) (put dst idx (car acc)) (fx- idx 1))))
 
-  ;; Scans s[i..n) using SIMD bytes-find-byte-in accumulating line start offsets and display lengths (stripping \r before \n).
-  (def- line-index-loop ((s str) (i i64) (n i64) (lstart i64)
-                         (starts (list i64)) (lens (list i64)) (cnt i64)) -> any
+  ;; Zero-cons single-pass SIMD line-index scanner filling pre-sized `!vec i64` starts & display lengths directly (`\r\n` stripped).
+  (def- line-index-loop ((starts (!vec i64)) (lens (!vec i64)) (s str) (i i64) (n i64) (cnt i64) (cap i64)) -> any
     (let ((nl (if (fx>= i n) -1 (bytes-find-byte-in s i n 10))))
       (if (fx< nl 0)
-        (if (fx= lstart n)
-          (if (fx= cnt 0)
-            (vec (vec) (vec) 0)
-            (vec (fill-rev-i64 (cdr starts) (vec-make cnt (car starts)) (fx- cnt 2))
-                 (fill-rev-i64 (cdr lens) (vec-make cnt (car lens)) (fx- cnt 2))
-                 cnt))
-          (let* ((ll (fx- n lstart))
-                 (ns (cons lstart starts))
-                 (nl1 (cons ll lens))
-                 (nc (fx+ cnt 1)))
-            (vec (fill-rev-i64 (cdr ns) (vec-make nc (car ns)) (fx- nc 2))
-                 (fill-rev-i64 (cdr nl1) (vec-make nc (car nl1)) (fx- nc 2))
-                 nc)))
-        (let* ((raw-len (fx- nl lstart))
-               (disp-len (if (and (fx> raw-len 0) (fx= (byte s (fx- nl 1)) 13))
-                           (fx- raw-len 1)
-                           raw-len)))
-          (line-index-loop s (fx+ nl 1) n (fx+ nl 1)
-                           (cons lstart starts) (cons disp-len lens) (fx+ cnt 1))))))
+        (cond
+          ((fx= i n) (vec starts lens cnt))
+          ((fx< cnt cap)
+           (vec (put starts cnt i) (put lens cnt (fx- n i)) (fx+ cnt 1)))
+          (t
+           (let* ((nc (fx+ cap 1))
+                  ((ns (!vec i64)) (copy-i64-bvec! (vec-make nc 0) starts 0 cnt))
+                  ((nl1 (!vec i64)) (copy-i64-bvec! (vec-make nc 0) lens 0 cnt)))
+             (vec (put ns cnt i) (put nl1 cnt (fx- n i)) (fx+ cnt 1)))))
+        (let* ((raw-len (fx- nl i))
+               (disp-len (if (and (fx> raw-len 0) (fx= (byte s (fx- nl 1)) 13)) (fx- raw-len 1) raw-len)))
+          (if (fx< cnt cap)
+            (line-index-loop (put starts cnt i) (put lens cnt disp-len) s (fx+ nl 1) n (fx+ cnt 1) cap)
+            (let* ((nc (fxshl cap 1))
+                   ((ns (!vec i64)) (copy-i64-bvec! (vec-make nc 0) starts 0 cnt))
+                   ((nl1 (!vec i64)) (copy-i64-bvec! (vec-make nc 0) lens 0 cnt)))
+              (line-index-loop (put ns cnt i) (put nl1 cnt disp-len) s (fx+ nl 1) n (fx+ cnt 1) nc)))))))
 
-  ;; Builds a 1-based line index (vec starts lens count) for s in one O(n) pass.
+  ;; Builds a 1-based line index (vec starts lens count) for s in one zero-cons O(n) pass (`starts`/`lens` have capacity >= count; callers bound by `count`).
   (def build-line-index ((s str)) -> any
-    (let ((n (len s)))
-      (if (fx= n 0)
-        (vec (vec) (vec) 0)
-        (line-index-loop s 0 n 0 nil nil 0))))
+    (let ((n (string-length s)))
+      (if (fx= n 0) (vec (vec) (vec) 0)
+        (let ((cap (fx+ 64 (fxshr n 5))))
+          (line-index-loop (vec-make cap 0) (vec-make cap 0) s 0 n 0 cap)))))
 
   ;; Extracts 1-based line L from s using prebuilt line index idx (returning "" if out of range).
   (def- get-line-text ((s str) (idx any) (ln i64)) -> str
@@ -378,7 +379,7 @@
   (def- copy-i64-vec! ((dst !i64-vec) (src &i64-vec) (i i64) (n i64)) -> !i64-vec
     (if (fx>= i n) dst (copy-i64-vec! (i64-vec-set dst i (i64-vec-ref src i)) src (fx+ i 1) n)))
 
-  ;; Parses and validates one `M ...` row directly from text[pos..lend), avoiding 9 redundant `vec-ref row` reads.
+  ;; Parses and validates one `M ...` row directly from text[pos..lend) (inline empty `""` symbol + inline 11-slot vec).
   ;; Returns `(values MapRow-or-err-str par gl1 gc1)` with zero wrapper allocation.
   (def- parse-check-m-raw ((text str) (pos i64) (lend i64) (rcnt i64) (prev-row any) (rvec &vec)
                           (sib &i64-vec) (ctx (vec any))) -> (values any i64 i64 i64)
@@ -397,7 +398,10 @@
                                  (spos (if (and (fx>= kpos 0) (fx< (fx+ kpos 1) lend)) (expect-sp text (fx+ kpos 1) lend) -1)))
                             (if (fx< spos 0) (values "malformed M row kind/symbol separator" 0 0 0)
                               (let ((kind (intern-kind-byte (byte text kpos))))
-                                (bind ((ok bool) (sym str) (p9 i64)) (parse-qstr-at text spos lend)
+                                (bind ((ok bool) (sym str) (p9 i64))
+                                      (if (and (fx= (fx+ spos 2) lend) (fx= (bytes-u16-at text spos) 8738))
+                                        (values t "" lend)
+                                        (parse-qstr-at text spos lend))
                                   (cond
                                     ((or (not ok) (not (fx= p9 lend))) (values "malformed M row symbol string" 0 0 0))
                                     ((fx= (string-length kind) 0) (values (cat "invalid M row kind: " (sub text kpos (fx+ kpos 1))) 0 0 0))
@@ -423,7 +427,7 @@
                                     ((let* ((sp (fxshl (fx+ par 1) 1)) (sib-l (i64-vec-ref sib sp)))
                                        (and (fx> sib-l 0) (not (span-le sib-l (i64-vec-ref sib (fx+ sp 1)) gl0 gc0))))
                                      (values "M row overlaps or precedes previous sibling" 0 0 0))
-                                    (t (values (mk-map-row par gl0 gc0 gl1 gc1 al0 ac0 al1 ac1 kind sym) par gl1 gc1)))))))))))))))))))
+                                    (t (values (vec par gl0 gc0 gl1 gc1 al0 ac0 al1 ac1 kind sym) par gl1 gc1)))))))))))))))))))
 
   ;; Fast typed span bounds check on pre-unpacked line-length vector `lens` & line count `cnt` (1 lookup when l0 == l1).
   (def- span-in-bounds-p ((lens (vec i64)) (cnt i64) (l0 i64) (c0 i64) (l1 i64) (c1 i64)) -> bool
@@ -493,25 +497,23 @@
           ((not (equal (at hdr 5) want-ssha)) (vec 'err "src_sha256 mismatch"))
           (t (vec 'ok hdr))))
 
-  ;; Freezes each reversed row-index list in rev-m into an ascending (vec i64) via affine `!map` FBIP (`out-m` arg 0).
-  (def- freeze-idx-map ((out-m (!map str any)) (keys (list str)) (rev-m (map str any))) -> (map str any)
-    (if (null keys) out-m
-      (let* ((k (car keys)) (lst (get rev-m k)) (cnt (length lst))
-             (v (fill-rev-i64 (cdr lst) (vec-make cnt (car lst)) (fx- cnt 2))))
-        (freeze-idx-map (put out-m k v) (cdr keys) rev-m))))
+  ;; Freezes each reversed row-index list in `m` into an ascending (vec i64) IN PLACE via affine `!map` FBIP (zero 2nd HAMT alloc).
+  (def- freeze-idx-map ((m (!map str any)) (keys (list str))) -> (map str any)
+    (if (null keys) m
+      (let* ((k (car keys)) (lst (get m k))
+             (v (if (null (cdr lst)) (vec (car lst))
+                  (let ((cnt (length lst))) (fill-rev-i64 (cdr lst) (vec-make cnt (car lst)) (fx- cnt 2))))))
+        (freeze-idx-map (put m k v) (cdr keys)))))
 
   ;; Accumulates decl/loop idx (`dmap` + `dtrie`, skipping duplicate trie rebuilds) and 1-cons C/U buckets in O(M).
   (def- build-row-indices-loop ((dmap (!map str any)) (cmap (!map str any)) (umap (!map str any))
                                 (rows (vec any)) (i i64) (n i64) (dtrie any)
                                 (ckeys (list str)) (ukeys (list str))) -> (values any any any any)
     (if (fx>= i n)
-      (values dmap
-              (freeze-idx-map (map) ckeys cmap)
-              (freeze-idx-map (map) ukeys umap)
-              dtrie)
+      (values dmap (freeze-idx-map cmap ckeys) (freeze-idx-map umap ukeys) dtrie)
       (let* (((r (vec any)) (vec-ref rows i))
-             ((kind str) (vec-ref r 9))
-             (kb (if (fx= (string-length kind) 1) (byte kind 0) 0)))
+             (kind (vec-ref r 9))
+             (kb (if (and (stringp kind) (fx= (string-length kind) 1)) (byte kind 0) 0)))
         (case kb
           ((68 76)
            (let ((lsym (ascii-lower (vec-ref r 10))))
@@ -562,7 +564,7 @@
                (lend (if (and has-nl (fx> lf pos) (fx= (byte text (fx- lf 1)) 13)) (fx- lf 1) lf))
                (llen (fx- lend pos)) (next (if has-nl (fx+ lf 1) n)))
           (cond
-            ((and (fx>= llen 2) (fx= (byte text pos) 77) (fx= (byte text (fx+ pos 1)) 32))
+            ((and (fx>= llen 2) (fx= (bytes-u16-at text pos) 8269))
              (bind ((mr any) (par i64) (gl1 i64) (gc1 i64))
                    (parse-check-m-raw text (fx+ pos 2) lend rcnt prev-row rvec sib ctx)
                (if (stringp mr) (vec 'err mr)
@@ -863,18 +865,7 @@
 
   ;; True iff byte b can appear inside an Alien identifier token in compiler diagnostics.
   (def- ident-byte-p ((b i64)) -> bool
-    (and (fx> b 32)
-         (not (fx= b 127))
-         (not (fx= b 58))
-         (not (fx= b 44))
-         (not (fx= b 40))
-         (not (fx= b 41))
-         (not (fx= b 91))
-         (not (fx= b 93))
-         (not (fx= b 34))
-         (not (fx= b 39))
-         (not (fx= b 59))
-         (not (fx= b 96))))
+    (and (fx> b 32) (case b ((34 39 40 41 44 58 59 91 93 96 127) nil) (else t))))
 
   ;; Scans forward from i while ident-byte-p holds.
   (def- scan-ident-end ((s str) (i i64) (n i64)) -> i64

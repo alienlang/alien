@@ -55,15 +55,13 @@
 
   ;; Extracts O(1) cached flat-len from PNode metadata word `m` (255 = wide/commented, 256 = uncached).
   (def- p-meta-fl ((m i64)) -> i64
-    (cond
-      ((fx= (fxand m 1075838976) 1073741824) (fxand (fxshr m 22) 255))
-      ((not (fx= (fxand m 2097152) 0)) 255)
-      (t 256)))
+    (cond ((fx= (fxand m 1075838976) 1073741824) (fxand (fxshr m 22) 255))
+          ((not (fx= (fxand m 2097152) 0)) 255)
+          (t 256)))
 
   ;; Inline 1-byte check avoiding cross-module call on 95% of atoms (`b0 != '"' && b0 != '|'`).
   (def- p-atom-nf-bit ((s str)) -> i64
-    (let ((n (string-length s)))
-      (if (and (fx> n 0) (let ((b0 (byte s 0))) (or (fx= b0 34) (fx= b0 124)))) (em/atom-nf-bit s) 0)))
+    (if (and (fx> (string-length s) 0) (let ((b0 (byte s 0))) (or (fx= b0 34) (fx= b0 124)))) (em/atom-nf-bit s) 0))
 
   ;; Tail-recursively computes packed (max-depth[0..19] | or-dirty[20] | or-has-cmt[21] | flat-len[22..29] | fl-valid[30] | no-flat[31]).
   (def- max-pnode-meta ((items (list any)) (md i64) (fl i64) (w i64)) -> i64
@@ -96,12 +94,26 @@
     (p-sym-folded (sx/sym-ascii-fold raw-name) l0 c0 l1 c1 mk ms lead trail))
 
   ;; Computes packed list/form metadata word (depth | dirty | has-cmt | flat-len | fl-valid | no-flat) in O(direct children).
+  ;; Non-acyclic (1 compact copy, avoids +17kL inline bloat in callers); inline `vecp`+`stringp` + 22-bit mask skips `em/list-nf-bit`.
   (def- p-list-meta ((items any) (lead any) (trail any)) -> i64
-    (let* ((hc (or (not (null lead)) (not (null trail))))
-           (cm (max-pnode-meta items 0 0 (if hc 255 (if (null items) 2 1))))
-           (nf (if (and (not hc) (fx= (fxand cm 3223322624) 1073741824) (fx<= (fxand (fxshr cm 22) 255) 80))
-                 (em/list-nf-bit items) 0)))
-      (fxor (fx+ 1 (fxand cm 1048575)) (fxor (fxor (if hc 2097152 0) nf) (fxand cm 4293918720)))))
+    (if (eq items 'never-p-list-meta) (p-list-meta nil lead trail)
+      (let* ((hc (or (not (null lead)) (not (null trail))))
+             (cm (max-pnode-meta items 0 0 (if hc 255 (if (null items) 2 1))))
+             (nf (if (and (not hc) (fx= (fxand cm 3223322624) 1073741824) (fx<= (fxand (fxshr cm 22) 255) 80) (pairp items))
+                   (let ((h0 (car items)))
+                     (if (and (vecp h0) (eq (vec-ref h0 0) 'atom))
+                       (let ((hd (vec-ref h0 1)))
+                         (if (stringp hd)
+                           (let ((hn (string-length hd)))
+                             (if (and (fx>= hn 2) (fx<= hn 12))
+                               (let ((d (fx- (byte hd 0) 98)))
+                                 (if (and (fx>= d 0) (fx<= d 21) (not (fx= (fxand (fxshr 2378887 d) 1) 0)))
+                                   (em/list-nf-bit items) 0))
+                               0))
+                           0))
+                       0))
+                   0)))
+        (fxor (fx+ 1 (fxand cm 1048575)) (fxor (fxor (if hc 2097152 0) nf) (fxand cm 4293918720))))))
 
   ;; Builds an 11-slot list PNode with O(direct children) cached depth + dirty + has-cmt + flat-len + no-flat bit 31.
   (def p-list ((items any) (l0 i64) (c0 i64) (l1 i64) (c1 i64) (mk str) (ms str) (lead any) (trail any)) -> any
@@ -297,11 +309,12 @@
 
   ;; ---- Lexical & Scope Environment ----
 
-  ;; Constructs a fresh scope Env from prescan metadata (slot 1: alias-mods, slot 11: enum-ctors, slot 12: wild-maps).
+  ;; Constructs a fresh scope Env from prescan metadata (slot 10 packs `loop-depth[0..19] | has-consts[20] | has-shadows[21] | has-alias-mods[22] | has-lex[23]`).
   (def env-new ((consts any) (alias-mods any) (val-decls any) (all-decls any) (type-defs any)
                 (forbid-loop bool) (enum-ctors any) (wild-maps any)) -> any
-    (vec consts alias-mods val-decls all-decls type-defs (map) (map) 'other
-         (vec "" nil nil (map) nil nil forbid-loop) (map) 0 (cons enum-ctors wild-maps)))
+    (let ((fl (fxor (if (fx> (map-len consts) 0) 1048576 0) (if (fx> (map-len alias-mods) 0) 4194304 0))))
+      (vec consts alias-mods val-decls all-decls type-defs (map) (map) 'other
+           (vec "" nil nil (map) nil nil forbid-loop) (map) fl (cons enum-ctors wild-maps))))
 
   ;; Accessors for Env fields.
   (def env-consts ((e any)) -> any (vec-ref e 0))
@@ -321,8 +334,8 @@
   (def env-scope-kind ((e any)) -> sym (vec-ref e 7))
   ;; Returns enclosing function metadata #(fn-name eff-en eff-nms tparams eparams has-where forbid-loop).
   (def env-fn-meta ((e any)) -> any (vec-ref e 8))
-  ;; Returns the current lexical loop nesting depth (0 outside loops).
-  (def env-loop-depth ((e any)) -> i64 (vec-ref e 10))
+  ;; Returns the current lexical loop nesting depth (0 outside loops; masks off slot-10 empty-map fast-path bits).
+  (def env-loop-depth ((e any)) -> i64 (fxand (vec-ref e 10) 1048575))
   ;; Returns the same-scope declared enum variant constructor folded-name HAMT map in e.
   (def env-enum-ctors ((e any)) -> any (car (vec-ref e 11)))
   ;; Returns the list of O(1)-shared immutable wildcard-imported module export maps in e.
@@ -333,10 +346,10 @@
     (vec (vec-ref e 0) (vec-ref e 1) (vec-ref e 2) (vec-ref e 3) (vec-ref e 4) (vec-ref e 5) (vec-ref e 6) sk
          (vec-ref e 8) (vec-ref e 9) (vec-ref e 10) (vec-ref e 11)))
 
-  ;; Returns a copy of e with updated scope-kind and function metadata vector fm.
+  ;; Returns a copy of e with updated scope-kind and function metadata vector fm (resets loop-depth, preserves map flags).
   (def env-set-fn-meta ((e (vec any)) (sk sym) (fm any)) -> any
     (vec (vec-ref e 0) (vec-ref e 1) (vec-ref e 2) (vec-ref e 3) (vec-ref e 4) (vec-ref e 5) (vec-ref e 6) sk
-         fm (map) 0 (vec-ref e 11)))
+         fm (map) (fxand (vec-ref e 10) -1048576) (vec-ref e 11)))
 
   ;; Returns a copy of e with enclosing function default effects replaced by effs (#(eff-en eff-nms) or nil for pure).
   (def env-with-effs ((e (vec any)) (effs any)) -> any
@@ -347,11 +360,11 @@
       (vec (vec-ref e 0) (vec-ref e 1) (vec-ref e 2) (vec-ref e 3) (vec-ref e 4) (vec-ref e 5) (vec-ref e 6)
            (vec-ref e 7) fm1 (vec-ref e 9) (vec-ref e 10) (vec-ref e 11))))
 
-  ;; Enters a function scope, recording fn metadata and resetting lexical bindings and loop depth.
+  ;; Enters a function scope, recording fn metadata and resetting lexical bindings, shadows, and loop depth.
   (def env-enter-fn ((e (vec any)) (sk sym) (fn-name str) (eff-en any) (eff-nms any) (tparams any) (eparams any) (has-where bool)) -> any
     (let (((fm (vec any)) (vec-ref e 8)))
       (vec (vec-ref e 0) (vec-ref e 1) (vec-ref e 2) (vec-ref e 3) (vec-ref e 4) (map) (map) sk
-           (vec fn-name eff-en eff-nms tparams eparams has-where (vec-ref fm 6)) (map) 0 (vec-ref e 11))))
+           (vec fn-name eff-en eff-nms tparams eparams has-where (vec-ref fm 6)) (map) (fxand (vec-ref e 10) 5242880) (vec-ref e 11))))
 
   ;; Scans wild-maps for folded name fnm counting actual probes against budget rem, returning #(hit rem1) or #('over 0).
   (def- scan-wild-maps ((wmaps list) (fnm str) (rem i64)) -> any
@@ -408,20 +421,23 @@
                                         (if (has vdecls fnm) vdecls (put vdecls fnm hit))
                                         (at sr 1)))))))))
 
-  ;; Binds a local variable in e (recording type info, shadowing outer value decls in O(1), and active loops).
+  ;; Binds a local variable in e (recording type info, shadowing outer value decls in O(1), skipping empty sh/lm probes).
   (def env-bind ((e (vec any)) (orig str) (ty-en any) (ty-ast any) (annot-p bool)) -> any
     (let* ((fnm (sx/sym-ascii-fold orig))
-           (depth (vec-ref e 10))
+           (fl0 (vec-ref e 10))
+           (depth (fxand fl0 1048575))
            (lex1 (put (vec-ref e 5) fnm (vec orig ty-en ty-ast annot-p depth)))
            (vdecls (vec-ref e 2))
+           (has-vd (has vdecls fnm))
            (sh0 (vec-ref e 6))
            (sh1 (cond
-                  ((has vdecls fnm) (put sh0 fnm (vec orig (get vdecls fnm))))
-                  ((has sh0 fnm) (put sh0 fnm (vec orig (vec-ref (get sh0 fnm) 1))))
+                  (has-vd (put sh0 fnm (vec orig (get vdecls fnm))))
+                  ((and (not (fx= (fxand fl0 2097152) 0)) (has sh0 fnm)) (put sh0 fnm (vec orig (vec-ref (get sh0 fnm) 1))))
                   (t sh0)))
            (lm0 (vec-ref e 9))
-           (lm1 (if (has lm0 fnm) (put lm0 fnm nil) lm0)))
-      (vec (vec-ref e 0) (vec-ref e 1) vdecls (vec-ref e 3) (vec-ref e 4) lex1 sh1 (vec-ref e 7) (vec-ref e 8) lm1 depth (vec-ref e 11))))
+           (lm1 (if (and (fx> depth 0) (has lm0 fnm)) (put lm0 fnm nil) lm0))
+           (fl1 (fxor fl0 (if has-vd 10485760 8388608))))
+      (vec (vec-ref e 0) (vec-ref e 1) vdecls (vec-ref e 3) (vec-ref e 4) lex1 sh1 (vec-ref e 7) (vec-ref e 8) lm1 fl1 (vec-ref e 11))))
 
   ;; Binds a list of unannotated pattern variables #(orig l0 c0) into e and records them in acc.
   (def env-bind-pat-vars ((e (vec any)) (bvs (list any)) (acc any)) -> any
@@ -429,100 +445,78 @@
       (vec e acc)
       (let* ((orig (vec-ref (car bvs) 0))
              (e1 (env-bind e orig nil nil nil))
-             (acc1 (if (fx> (vec-ref e 10) 0) (acc-add-binder acc (sx/sym-ascii-fold orig)) acc)))
+             (acc1 (if (fx> (fxand (vec-ref e 10) 1048575) 0) (acc-add-binder acc (sx/sym-ascii-fold orig)) acc)))
         (env-bind-pat-vars e1 (cdr bvs) acc1))))
 
-  ;; Enters a loop body, incrementing loop-depth and recording the loop binder in loop-map.
+  ;; Enters a loop body, incrementing loop-depth in slot 10 and recording the loop binder in loop-map.
   (def env-enter-loop ((e (vec any)) (loop-orig str) (arity i64)) -> any
     (let* ((fnm (sx/sym-ascii-fold loop-orig))
-           (ndepth (fx+ (vec-ref e 10) 1))
+           (fl0 (vec-ref e 10))
+           (ndepth (fx+ (fxand fl0 1048575) 1))
            (lm1 (put (vec-ref e 9) fnm (vec ndepth arity))))
       (vec (vec-ref e 0) (vec-ref e 1) (vec-ref e 2) (vec-ref e 3) (vec-ref e 4) (vec-ref e 5) (vec-ref e 6)
-           (vec-ref e 7) (vec-ref e 8) lm1 ndepth (vec-ref e 11))))
+           (vec-ref e 7) (vec-ref e 8) lm1 (fx+ fl0 1) (vec-ref e 11))))
 
-  ;; Checks value-namespace ASCII case-folding collisions using pre-folded fnm (O(1) fast-exit when shadows map is empty).
+  ;; Checks value-namespace ASCII case-folding collisions using pre-folded fnm (O(1) bit-21 fast-exit, zero `rt_b_map_len`).
   (def env-check-case-collision-folded ((e (vec any)) (raw-name str) (fnm str) (l0 i64) (c0 i64)) -> any
-    (let ((sh (vec-ref e 6)))
-      (if (fx= (map-len sh) 0)
-        t
-        (let ((rec (map-get-or sh fnm nil)))
-          (if (null rec)
-            t
-            (let ((binder-orig (vec-ref rec 0))
-                  (outer-orig (vec-ref rec 1)))
-              (if (and (not (equal raw-name binder-orig)) (equal raw-name outer-orig))
-                (pt/p-fail-at l0 c0
-                  (cat "case-folding collision: '" raw-name "' resolves to local '" binder-orig
-                       "', shadowing value declaration '" outer-orig "'"))
-                t)))))))
+    (if (fx= (fxand (vec-ref e 10) 2097152) 0) t
+      (let ((rec (map-get-or (vec-ref e 6) fnm nil)))
+        (if (null rec) t
+          (let ((binder-orig (vec-ref rec 0)) (outer-orig (vec-ref rec 1)))
+            (if (and (not (equal raw-name binder-orig)) (equal raw-name outer-orig))
+              (pt/p-fail-at l0 c0
+                (cat "case-folding collision: '" raw-name "' resolves to local '" binder-orig
+                     "', shadowing value declaration '" outer-orig "'"))
+              t))))))
 
-  ;; Single-call fast path for plain 'ident expressions when outside loops with empty consts and shadows maps:
-  ;; skips all 4 HAMT probes, skips sx/encode-sym-folded byte-scan, and allocates 11-slot inline bump-alloc PNode.
+  ;; Single-call fast path for plain 'ident expressions: 1 bit-test on slot 10 (zero `rt_b_map_len`), inline `"nil"` check.
   (def env-fast-bare-ident ((e (vec any)) (fnm str) (l0 i64) (c0 i64) (c1 i64) (lead any) (trail any)) -> any
-    (if (and (fx= (vec-ref e 10) 0) (fx= (map-len (vec-ref e 0)) 0) (fx= (map-len (vec-ref e 6)) 0))
-      (let* ((enc (if (and (fx= (string-length fnm) 3) (equal fnm "nil")) "|nil|" fnm))
-             (meta (if (or (not (null lead)) (not (null trail)))
-                     2097153
-                     (fxor 1073741825 (fxshl (p-clamp-fl (string-length enc)) 22)))))
-        (vec 'atom enc l0 c0 l0 c1 "U" fnm lead trail meta))
+    (if (fx= (fxand (vec-ref e 10) 4194303) 0)
+      (let* ((fn (string-length fnm))
+             (is-nil (and (fx= fn 3) (fx= (bytes-u16-at fnm 0) 26990) (fx= (byte fnm 2) 108)))
+             (meta (if (or (not (null lead)) (not (null trail))) 2097153
+                     (fxor 1073741825 (fxshl (p-clamp-fl (if is-nil 5 fn)) 22)))))
+        (vec 'atom (if is-nil "|nil|" fnm) l0 c0 l0 c1 "U" fnm lead trail meta))
       nil))
 
-  ;; Single-call fast path for plain 'ident(...) call-head atoms outside loops with empty consts and shadows maps:
-  ;; constructs the 11-slot inline bump-alloc "C" atom PNode directly (zero "U" alloc, zero rt_b_vec, zero byte-scan).
+  ;; Single-call fast path for plain 'ident(...) call-head atoms: 1 bit-test on slot 10 (zero `rt_b_map_len`), inline `"nil"`.
   (def env-fast-call-head ((e (vec any)) (fnm str) (l0 i64) (c0 i64) (c1 i64) (trail any)) -> any
-    (if (and (fx= (vec-ref e 10) 0) (fx= (map-len (vec-ref e 0)) 0) (fx= (map-len (vec-ref e 6)) 0))
-      (let* ((enc (if (and (fx= (string-length fnm) 3) (equal fnm "nil")) "|nil|" fnm))
-             (meta (if (null trail)
-                     (fxor 1073741825 (fxshl (p-clamp-fl (string-length enc)) 22))
-                     2097153)))
-        (vec 'atom enc l0 c0 l0 c1 "C" fnm nil trail meta))
+    (if (fx= (fxand (vec-ref e 10) 4194303) 0)
+      (let* ((fn (string-length fnm))
+             (is-nil (and (fx= fn 3) (fx= (bytes-u16-at fnm 0) 26990) (fx= (byte fnm 2) 108)))
+             (meta (if (null trail) (fxor 1073741825 (fxshl (p-clamp-fl (if is-nil 5 fn)) 22)) 2097153)))
+        (vec 'atom (if is-nil "|nil|" fnm) l0 c0 l0 c1 "C" fnm nil trail meta))
       nil))
 
-  ;; Checks value-namespace ASCII case-folding collisions when referencing raw-name at (l0, c0).
+  ;; Checks value-namespace ASCII case-folding collisions when referencing raw-name at (l0, c0) (bit-21 zero-call fast-exit).
   (def env-check-case-collision ((e (vec any)) (raw-name str) (l0 i64) (c0 i64)) -> any
-    (let ((sh (vec-ref e 6)))
-      (if (fx= (map-len sh) 0)
-        t
-        (env-check-case-collision-folded e raw-name (sx/sym-ascii-fold raw-name) l0 c0))))
+    (if (fx= (fxand (vec-ref e 10) 2097152) 0) t (env-check-case-collision-folded e raw-name (sx/sym-ascii-fold raw-name) l0 c0)))
 
   ;; Looks up folded name fnm in the active loop map in O(1), returning #(is-innermost arity) or nil (fast-exits when outside loops).
   (def env-lookup-loop ((e (vec any)) (fnm str)) -> any
-    (let ((ld (vec-ref e 10)))
-      (if (fx<= ld 0)
-        nil
+    (let ((ld (fxand (vec-ref e 10) 1048575)))
+      (if (fx<= ld 0) nil
         (let ((entry (map-get-or (vec-ref e 9) fnm nil)))
-          (if (null entry)
-            nil
-            (vec (fx= (vec-ref entry 0) ld) (vec-ref entry 1)))))))
+          (if (null entry) nil (vec (fx= (vec-ref entry 0) ld) (vec-ref entry 1)))))))
 
-  ;; Looks up folded name fnm in the lexical binding map in O(1) single probe, returning its entry or nil.
+  ;; Looks up folded name fnm in the lexical binding map in O(1) (bit-23 fast-exit, zero `rt_b_map_len`).
   (def env-lookup-local ((e (vec any)) (fnm str)) -> any
-    (let ((lex (vec-ref e 5)))
-      (if (fx= (map-len lex) 0) nil (map-get-or lex fnm nil))))
+    (if (fx= (fxand (vec-ref e 10) 8388608) 0) nil (map-get-or (vec-ref e 5) fnm nil)))
 
-  ;; Resolves in strict O(1) whether a bare or module-qualified name refers to an unshadowed visible constant (O(1) empty fast-exit).
+  ;; Resolves in strict O(1) whether a bare or module-qualified name refers to an unshadowed visible constant (zero `rt_b_map_len`).
   (def env-is-const-p ((e (vec any)) (is-qual bool) (alias-fold str) (mem-fold str) (full-fold str)) -> bool
-    (if is-qual
-      (let ((am (vec-ref e 1)))
-        (if (fx= (map-len am) 0)
-          nil
-          (let ((mm (map-get-or am alias-fold nil)))
-            (if (null mm) nil (has mm mem-fold)))))
-      (let ((cs (vec-ref e 0)))
-        (if (fx= (map-len cs) 0) nil (has cs full-fold)))))
+    (cond
+      (is-qual (if (fx= (fxand (vec-ref e 10) 4194304) 0) nil
+                 (let ((mm (map-get-or (vec-ref e 1) alias-fold nil))) (if (null mm) nil (has mm mem-fold)))))
+      ((fx= (fxand (vec-ref e 10) 1048576) 0) nil)
+      (t (has (vec-ref e 0) full-fold))))
 
   ;; Records a free variable use in acc if fnm refers to a lexical variable bound outside the current loop.
   (def env-note-use ((e (vec any)) (fnm str) (acc any)) -> any
-    (let ((ld (vec-ref e 10)))
-      (if (fx<= ld 0)
-        acc
-        (let ((lex (vec-ref e 5)))
-          (if (has lex fnm)
-            (let ((entry (get lex fnm)))
-              (if (fx< (vec-ref entry 4) ld)
-                (acc-add-fv acc fnm)
-                acc))
-            acc)))))
+    (let ((ld (fxand (vec-ref e 10) 1048575)))
+      (if (fx<= ld 0) acc
+        (let ((entry (map-get-or (vec-ref e 5) fnm nil)))
+          (if (and (not (null entry)) (fx< (vec-ref entry 4) ld)) (acc-add-fv acc fnm) acc)))))
 
   ;; ---- O(N) Scope Pre-Pass (const, val-decls, type-defs, same-file module exports, loop guard) ----
 
