@@ -783,8 +783,11 @@
   (def- guard-dw-plan-rec ((tables (map str dwc/DwTable)) (ctes (map str PlanSummary))
                            (seen-lc (map str bool)) (pl dwp/DwPlan)) -> (res/Result PlanSummary str)
     (match pl
+      ;; An unsatisfiable filter turns a query of any width into an empty plan that keeps the width.
       ((dwp/PlanEmpty ncols)
-       (res/Ok (make-plansummary 0 (pvec-fill ncols 0 (pvec-empty)) (pvec-fill ncols nil (pvec-empty)) 0 0 0)))
+       (if (or (fx< ncols 0) (fx> ncols (WH-MAX-PROJ-COLS)))
+         (res/Err (cat "wh_guard: PlanEmpty column count " (str ncols) " exceeds cap of 24"))
+         (res/Ok (make-plansummary 0 (pvec-fill ncols 0 (pvec-empty)) (pvec-fill ncols nil (pvec-empty)) 0 0 0))))
       ((dwp/PlanScan tn proj pp) (guard-plan-scan tables ctes tn proj pp))
       ((dwp/PlanFilter inp pr)
        (match (guard-dw-plan-rec tables ctes seen-lc inp)

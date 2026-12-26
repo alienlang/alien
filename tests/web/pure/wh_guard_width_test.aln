@@ -1,7 +1,8 @@
 ;;; tests/web/pure/wh_guard_width_test.aln -- Output width cap of the playground query guard, for every operator that sets a width.
 ;;; The guard promises at most 24 columns out of any operator. This suite checks 24 and 25 columns for scans,
-;;; projections, joins, windows and aggregates through wh_guard/guard-dw-plan, and grouped queries as AlienQL text
-;;; through the same parser, binder and guards that the playground calls.
+;;; projections, joins, windows, aggregates and the empty plans that an unsatisfiable filter leaves, through
+;;; wh_guard/guard-dw-plan, operators that keep the width below them, and queries as AlienQL text through the same
+;;; parser, binder and guards that the playground calls.
 ;;;   build/alien --lib-dir lib --lib-dir examples/alienpic/playground --strict-types --caps none -O2 \
 ;;;     --file tests/web/pure/wh_guard_width_test.aln --run main
 (import result :as res)
@@ -47,6 +48,11 @@
 (def- window ((n i64)) -> dwp/DwPlan (dwp/PlanWindow (scan (fx- n 4)) (wins 4 (pvec-empty))))
 (def- agg ((ng i64) (na i64)) -> dwp/DwPlan (dwp/PlanHashAgg (scan 12) (idx 0 ng 12 (pvec-empty)) (counts na (pvec-empty))))
 
+(def- empty ((n i64)) -> dwp/DwPlan (dwp/PlanEmpty n))
+
+;; A named query of n constant columns as the body of itself.
+(def- with ((q dwp/DwPlan)) -> dwp/DwPlan (dwp/PlanWith "q0" (names 0 1 (pvec-empty)) (scan 1) q))
+
 ;; "" when the plan passes the guard, else its message.
 (def- refusal ((p dwp/DwPlan)) -> str
   (match (whg/guard-dw-plan (tables) p) ((res/Ok _) "") ((res/Err e) e)))
@@ -68,7 +74,13 @@
 ;; Whole tables take the width of their schema.
 (def- operators () -> i64
   (fx+ (edge "table" (dwp/PlanScan "w24" (pvec-empty) nil) (dwp/PlanScan "w25" (pvec-empty) nil))
-    (fx+ (edge "scan" (scan 24) (scan 25)) (fx+ (edge "project" (project 24) (project 25)) (fx+ (edge "join" (join 24) (join 25)) (edge "window" (window 24) (window 25)))))))
+    (fx+ (edge "scan" (scan 24) (scan 25)) (fx+ (edge "project" (project 24) (project 25)) (fx+ (edge "join" (join 24) (join 25)) (fx+ (edge "window" (window 24) (window 25)) (inherited)))))))
+;; Empty plans, and operators that pass on the width of their input. An empty plan is the only one whose width comes from nothing below it.
+(def- inherited () -> i64
+  (fx+ (fx+ (edge "empty" (empty 24) (empty 25)) (fx+ (pass "empty of no columns" 0 (empty 0)) (wide "empty of -1 columns" (empty -1))))
+    (fx+ (edge "distinct" (dwp/PlanDistinct (empty 24)) (dwp/PlanDistinct (empty 25)))
+      (fx+ (edge "union" (dwp/PlanSetOp (dwp/SetUnionAll) (empty 24) (empty 24)) (dwp/PlanSetOp (dwp/SetUnionAll) (empty 25) (empty 25)))
+        (edge "with" (with (empty 24)) (with (empty 25)))))))
 ;; Group columns and aggregates count together, wherever the aggregate sits. The aggregate cap of 16 is separate.
 (def- aggregates () -> i64
   (fx+ (edge "agg 8+16" (agg 8 16) (agg 9 16))
@@ -81,18 +93,24 @@
 (def- col-text ((i i64) (n i64) (acc str)) -> str (if (fx>= i n) acc (col-text (fx+ i 1) n (cat acc " c" (str i)))))
 ;; n named counts.
 (def- count-text ((i i64) (n i64) (acc str)) -> str (if (fx>= i n) acc (count-text (fx+ i 1) n (cat acc " (as (count) n" (str i) ")"))))
-;; What the playground answers for a grouped query with ng group columns and na aggregates: "" when it would run.
-(def- ask ((ng i64) (na i64)) -> str
-  (match (aql/dw-aql-parse-sexp (cat "(query :from w24 :group (" (col-text 1 (fx+ ng 1) "") ") :select (" (count-text 0 na "") "))"))
+;; What the playground answers for a query over text q: "" when it would run.
+(def- ask ((q str)) -> str
+  (match (aql/dw-aql-parse-sexp q)
     ((res/Err e) (error (dws/dw-err-msg e)))
     ((res/Ok sx)
      (match (whg/guard-aql-sexp sx)
        ((res/Err e) (cat "syntax: " e))
        ((res/Ok _) (match (aql/dw-aql-bind-sexp (tables) sx) ((res/Err e) (error (dws/dw-err-msg e))) ((res/Ok b) (refusal (aql/dwaqlbound-plan b)))))))))
+;; A grouped query with ng group columns and na aggregates, and a selection of n columns that no row can meet.
+(def- grouped ((ng i64) (na i64)) -> str (cat "(query :from w24 :group (" (col-text 1 (fx+ ng 1) "") ") :select (" (count-text 0 na "") "))"))
+(def- none-text ((i i64) (n i64) (acc str)) -> str (if (fx>= i n) acc (none-text (fx+ i 1) n (cat acc " (as c" (str (fx+ 1 (fxmod i 11))) " x" (str i) ")"))))
+(def- hopeless ((n i64)) -> str (cat "(query :from w12 :select (" (none-text 0 n "") ") :having (= 1 2))"))
 ;; Query text on both sides of the cap.
+(def- runs ((label str) (q str)) -> i64 (let ((e (ask q))) (if (equal e "") 1 (error (cat "FAIL: wh_guard: " label ": " e)))))
 (def- texts () -> i64
-  (if (not (equal (ask 8 16) "")) (error (cat "FAIL: wh_guard: grouped query of 24 columns: " (ask 8 16)))
-    (fx+ 1 (fx+ (fail "grouped query of 25 columns" "PlanHashAgg output column count 25 exceeds cap of 24" (ask 9 16)) (fail "grouped query of 26 columns" "exceeds cap of 24" (ask 10 16))))))
+  (fx+ (fx+ (runs "grouped query of 24 columns" (grouped 8 16)) (fx+ (fail "grouped query of 25 columns" "PlanHashAgg output column count 25 exceeds cap of 24" (ask (grouped 9 16))) (fail "grouped query of 26 columns" "exceeds cap of 24" (ask (grouped 10 16)))))
+    (fx+ (fx+ (runs "impossible query of 24 columns" (hopeless 24)) (fail "impossible query of 25 columns" "PlanEmpty column count 25 exceeds cap of 24" (ask (hopeless 25))))
+      (fx+ (runs "impossible filter on a table of 24 columns" "(query :from w24 :where (= 1 2))") (fail "impossible filter on a table of 25 columns" "PlanEmpty column count 25 exceeds cap of 24" (ask "(query :from w25 :where (= 1 2))"))))))
 
 ;; Entry point: throws at the first disagreement.
 (def main () -> str
