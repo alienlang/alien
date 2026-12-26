@@ -170,6 +170,7 @@
       "tests/multi_target/optimizer/o2_licm_loopsroa_soundness_test.aln"
       "tests/multi_target/optimizer/o2_gvn_shl3_gcd_opt_test.aln"
       "tests/multi_target/optimizer/w4rd_x64_opt_parity_test.aln"
+      "tests/multi_target/optimizer/w4re_x64_opt_parity_test.aln"
       "tests/multi_target/codegen/x64_uarch_codegen_test.aln"
       "tests/multi_target/runtime/gc_los_nonmoving_test.aln"
       "tests/multi_target/runtime/rt_hamt_str_perf_test.aln"

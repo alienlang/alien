@@ -2113,6 +2113,7 @@
       #("w4rb-x64-simd-hoist-parity" "w4rbx64" "tests/multi_target/optimizer/w4rb_x64_simd_hoist_parity_test.aln")
       #("w4rc-x64-hot-loop-parity" "w4rcx64" "tests/multi_target/optimizer/w4rc_x64_hot_loop_parity_test.aln")
       #("w4rd-x64-opt-parity" "w4rdx64" "tests/multi_target/optimizer/w4rd_x64_opt_parity_test.aln")
+      #("w4re-x64-opt-parity" "w4rex64" "tests/multi_target/optimizer/w4re_x64_opt_parity_test.aln")
       #("o2-a64-w256-u64peel-r1w" "o2w256u64r1" "tests/multi_target/optimizer/o2_a64_w256_u64peel_r1w_test.aln")
       #("r434-frontend-soundness-hygiene" "r434fe" "tests/compiler/driver/r434_frontend_soundness_hygiene_test.aln")
       #("frontend-strict-refine-bigo" "fesrb" "tests/compiler/driver/frontend_strict_refine_bigo_test.aln")
