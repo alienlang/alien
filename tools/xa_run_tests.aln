@@ -1793,6 +1793,7 @@
       (xrt-cmd-job "a64-isel-fusion" "" (xrt-aln-script repo "tests/multi_target/aarch64/a64_isel_fusion_test.aln" nil) env wd 300)
       (xrt-cmd-job "a64-isel-term-opt" "" (xrt-aln-script repo "tests/multi_target/aarch64/a64_isel_term_opt_test.aln" nil) env wd 300)
       (xrt-cmd-job "a64-peep-opt" "" (xrt-aln-script repo "tests/multi_target/aarch64/a64_peep_opt_test.aln" nil) env wd 300)
+      (xrt-cmd-job "a64-r5-leaf-opt" "" (xrt-aln-script repo "tests/multi_target/aarch64/a64_r5_leaf_opt_test.aln" nil) env wd 300)
       (xrt-cmd-job "a64-wasm32-codegen-opt" "" (xrt-aln-script repo "tests/multi_target/aarch64/a64_wasm32_codegen_opt_test.aln" nil) env wd 300)
       (xrt-cmd-job "cross-target-parity-w2" "" (xrt-aln-script repo "tests/multi_target/codegen/cross_target_parity_w2_test.aln" nil) env wd 180)
       (xrt-cmd-job "o2-pwf-f16-ipa-unbox" "" (xrt-aln-script repo "tests/multi_target/optimizer/o2_pwf_f16_ipa_unbox_test.aln" nil) env wd 300)

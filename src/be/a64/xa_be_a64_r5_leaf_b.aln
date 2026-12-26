@@ -1154,17 +1154,25 @@
 (def- xa-be-a64-keeps-x16-p (ins) -> bool
   (let ((op (car ins)))
     (case op
-      ((str-x stur-x str-w stur-w str-b stur-b str-h stur-h str-rx str-rw str-rh str-rb stp-off cmp-i cmp-r cmp-i12 cmn-i tst-bm tst-r
+      ((str-x stur-x str-w stur-w str-b stur-b str-h stur-h str-rx str-rw str-rh str-rb stp-off
+        str-d stur-d str-s stur-s str-q stur-q stp-d-off stp-q-off
+        ldr-d ldur-d ldr-s ldur-s ldr-q ldur-q ldp-d-off ldp-q-off
+        cmp-i cmp-r cmp-i12 cmn-i cmn-i12 tst-bm tst-bm0 tst-r
         bcond bcond-far cbz cbnz cbz-far cbnz-far tbz tbnz tbz-far tbnz-far) t)
       (mov-rr (and (not (equal (nth 1 ins) 16)) (not (and (equal (nth 1 ins) 29) (equal (nth 2 ins) 31)))))
       ((movz movn movk add-i sub-i add-i12 sub-i12 add-r sub-r adds-r adds-i subs-r subs-i adc adcs
-        ldr-x ldur-x ldr-w ldur-w ldr-b ldur-b ldr-h ldur-h and-r bic-r orr-r eor-r orn-r
-        and-bm orr-bm eor-bm and-bm0 orr-bm0 eor-bm0 lslv lsrv asrv rorv mul madd msub umulh smulh ubfm sbfm csel cset)
+        add-r-lsl add-r-lsr add-r-asr sub-r-lsl sub-r-lsr sub-r-asr
+        and-r-lsl and-r-lsr and-r-asr orr-r-lsl orr-r-lsr orr-r-asr eor-r-lsl eor-r-lsr eor-r-asr
+        ldr-x ldur-x ldr-w ldur-w ldr-b ldur-b ldr-h ldur-h ldrsw-x ldursw-x ldrsh-x ldursh-x ldrsb-x ldursb-x
+        ldr-rx ldr-rw ldr-rh ldr-rb ldrsw-rx ldrsh-rx ldrsb-rx
+        and-r bic-r orr-r eor-r orn-r and-bm orr-bm eor-bm and-bm0 orr-bm0 eor-bm0
+        lslv lsrv asrv rorv mul madd msub umulh smulh ubfm sbfm neg-r mvn-r clz rbit rev rev32
+        csel csinc csinv csneg cset)
        (not (equal (nth 1 ins) 16)))
       (ldp-off (and (not (equal (nth 1 ins) 16)) (not (equal (nth 2 ins) 16))))
       (else nil))))
 
-;; Single O(N) pass: drop redundant `(movz|movn 16 imm 0)` or `(orr-bm|orr-bm0 16 31 immr imms)` when `x16` already
+;; Single O(N) pass: drop redundant `(movz|movn 16 imm sh)` or `(orr-bm|orr-bm0 16 31 immr imms)` when `x16` already
 ;; holds that exact value (AArch64 mirror of x86-64 `r11` constant-store hoisting).
 (def- xa-be-a64-reuse-imm16-loop (xs cur acc chg)
   (if (null xs)
@@ -1172,10 +1180,10 @@
     (let* ((ins (car xs)) (op (car ins)) (rest (cdr xs))
            (next-movk16 (and (pairp rest) (eq (car (car rest)) 'movk) (equal (nth 1 (car rest)) 16))))
       (cond
-        ((and (or (eq op 'movz) (eq op 'movn)) (equal (nth 1 ins) 16) (equal (nth 3 ins) 0))
+        ((and (or (eq op 'movz) (eq op 'movn)) (equal (nth 1 ins) 16))
          (if next-movk16
            (xa-be-a64-reuse-imm16-loop rest nil (cons ins acc) chg)
-           (let ((tag (cons op (nth 2 ins))))
+           (let ((tag (list op (nth 2 ins) (nth 3 ins))))
              (if (and (not (null cur)) (equal cur tag))
                (xa-be-a64-reuse-imm16-loop rest cur acc t)
                (xa-be-a64-reuse-imm16-loop rest tag (cons ins acc) chg)))))
@@ -1194,14 +1202,89 @@
 (def- xa-be-a64-has2-imm16-p (xs (cnt i64)) -> bool
   (if (null xs) nil
     (let* ((ins (car xs)) (op (car ins)))
-      (if (or (and (or (eq op 'movz) (eq op 'movn)) (equal (nth 1 ins) 16) (equal (nth 3 ins) 0))
+      (if (or (and (or (eq op 'movz) (eq op 'movn)) (equal (nth 1 ins) 16))
               (and (or (eq op 'orr-bm) (eq op 'orr-bm0)) (equal (nth 1 ins) 16) (equal (nth 2 ins) 31)))
         (if (fx>= cnt 1) t (xa-be-a64-has2-imm16-p (cdr xs) (fx+ cnt 1)))
         (xa-be-a64-has2-imm16-p (cdr xs) cnt)))))
-;; Public AArch64 MIR pass: eliminate redundant `(movz|movn 16 imm 0)` and `(orr-bm|orr-bm0 16 31 immr imms)` across straight-line runs.
+;; Public AArch64 MIR pass: eliminate redundant `(movz|movn 16 imm sh)` and `(orr-bm|orr-bm0 16 31 immr imms)` across straight-line runs.
 (def xa-be-a64-reuse-imm16 (ir)
   (if (not (xa-be-a64-has2-imm16-p ir 0)) ir
     (let ((r (xa-be-a64-reuse-imm16-loop ir nil nil nil)))
+      (if (null r) ir r))))
+
+;; Return `(is-fp . src-mask)` for a trackable flag-setting GPR or FP compare/test `ins`, or nil if untracked.
+(def- xa-be-a64-dedup-cmp-info (ins)
+  (let ((op (car ins)))
+    (case op
+      ((cmp-i cmp-i12 cmn-i cmn-i12 tst-bm tst-bm0)
+       (let ((r (nth 1 ins))) (if (and (numberp r) (fx>= r 0) (fx< r 29)) (cons nil (fxshl 1 r)) nil)))
+      ((cmp-r tst-r cmp-r-lsl cmp-r-lsr cmp-r-asr tst-r-lsl tst-r-lsr tst-r-asr)
+       (let ((r1 (nth 1 ins)) (r2 (nth 2 ins)))
+         (if (and (numberp r1) (numberp r2) (fx>= r1 0) (fx< r1 29) (fx>= r2 0) (fx< r2 29))
+           (cons nil (fxor (fxshl 1 r1) (fxshl 1 r2)))
+           nil)))
+      ((fcmp-d0 fcmp-s0)
+       (let ((d (nth 1 ins))) (if (and (numberp d) (fx>= d 0) (fx<= d 31)) (cons t (fxshl 1 d)) nil)))
+      ((fcmp-d fcmp-s)
+       (let ((d1 (nth 1 ins)) (d2 (nth 2 ins)))
+         (if (and (numberp d1) (numberp d2) (fx>= d1 0) (fx<= d1 31) (fx>= d2 0) (fx<= d2 31))
+           (cons t (fxor (fxshl 1 d1) (fxshl 1 d2)))
+           nil)))
+      (else nil))))
+
+;; Zero-alloc precheck: true when `xs` has `>= 2` trackable GPR/FP `cmp`/`cmn`/`tst`/`fcmp` instructions.
+(def- xa-be-a64-dedup-cmp-has2-p (xs (cnt i64)) -> bool
+  (cond
+    ((null xs) nil)
+    ((not (null (xa-be-a64-dedup-cmp-info (car xs))))
+     (if (fx>= cnt 1) t (xa-be-a64-dedup-cmp-has2-p (cdr xs) (fx+ cnt 1))))
+    (t (xa-be-a64-dedup-cmp-has2-p (cdr xs) cnt))))
+
+;; True when `ins` does not clobber any FP source register in 32-bit bitmask `cm`.
+(def- xa-be-a64-dedup-cmp-fp-keep-p (ins (cm i64)) -> bool
+  (let ((fpk (xa-be-a64-peep-opt-fp-kill-code ins)))
+    (cond
+      ((fx= fpk -2) t)
+      ((fx= fpk -1) nil)
+      ((fx>= fpk 64)
+       (let* ((p (fx- fpk 64)) (r1 (fxand p 31)) (r2 (fxshr p 5)))
+         (and (fx= (fxand cm (fxshl 1 r1)) 0) (fx= (fxand cm (fxshl 1 r2)) 0))))
+      (t (fx= (fxand cm (fxshl 1 fpk)) 0)))))
+
+;; Single O(N) pass: drop redundant identical GPR/FP `cmp`/`cmn`/`tst`/`fcmp` across straight-line fallthrough and cond branches.
+(def- xa-be-a64-dedup-cmp-loop (xs ref-m cur is-fp (cm i64) acc chg)
+  (if (null xs)
+    (if chg (reverse acc) nil)
+    (let* ((ins (car xs)) (op (car ins)) (rest (cdr xs)) (ci (xa-be-a64-dedup-cmp-info ins)))
+      (cond
+        ((and (not (null ci)) (not (null cur)) (equal ins cur))
+         (xa-be-a64-dedup-cmp-loop rest ref-m cur is-fp cm acc t))
+        ((not (null ci))
+         (xa-be-a64-dedup-cmp-loop rest ref-m ins (car ci) (cdr ci) (cons ins acc) chg))
+        ((null cur)
+         (xa-be-a64-dedup-cmp-loop rest ref-m nil nil 0 (cons ins acc) chg))
+        ((eq op 'lbl)
+         (if (and (not (null ref-m)) (xa-be-x64-peep-local-lbl-p (nth 1 ins)) (not (has ref-m (nth 1 ins))))
+           (xa-be-a64-dedup-cmp-loop rest ref-m cur is-fp cm (cons ins acc) chg)
+           (xa-be-a64-dedup-cmp-loop rest ref-m nil nil 0 (cons ins acc) chg)))
+        ((case op ((bcond bcond-far cbz cbz-far cbnz cbnz-far tbz tbz-far tbnz tbnz-far) t) (else nil))
+         (xa-be-a64-dedup-cmp-loop rest ref-m cur is-fp cm (cons ins acc) chg))
+        ((or (xa-be-a64-peep-flag-sink-p op)
+             (case op ((b b-far bl blr br ret brk svc hvc smc raw-u32 adcs ccmp-i msr-sysreg msr-daifset msr-daifclr eret) t) (else nil)))
+         (xa-be-a64-dedup-cmp-loop rest ref-m nil nil 0 (cons ins acc) chg))
+        (t
+         (let ((keep (if is-fp
+                       (xa-be-a64-dedup-cmp-fp-keep-p ins cm)
+                       (fx= (fxand (xa-be-a64-peep-opt-def-mask ins) cm) 0))))
+           (if keep
+             (xa-be-a64-dedup-cmp-loop rest ref-m cur is-fp cm (cons ins acc) chg)
+             (xa-be-a64-dedup-cmp-loop rest ref-m nil nil 0 (cons ins acc) chg))))))))
+
+;; Public O(N) AArch64 MIR pass: eliminate duplicate identical GPR/FP `cmp`/`cmn`/`tst`/`fcmp` when NZCV and operands are unchanged.
+(def xa-be-a64-pp-dedup-cmp (ir)
+  (if (not (xa-be-a64-dedup-cmp-has2-p ir 0))
+    ir
+    (let ((r (xa-be-a64-dedup-cmp-loop ir (xa-be-a64-pp-ref-lbls ir (map)) nil nil 0 nil nil)))
       (if (null r) ir r))))
 
 ;; ============================================================================
@@ -1580,13 +1663,14 @@
     (stp-off (or (equal (nth 3 ins) 29) (equal (nth 3 ins) 31)))
     (else nil)))
 
-;; Zero-alloc prescan checking if `xs` contains any post-RA candidate (`tst-bm`/`and-bm`/`ubfm`/`sbfm`
+;; Zero-alloc prescan checking if `xs` contains any post-RA candidate (`tst-bm`/`and-bm`/`cset`/`ubfm`/`sbfm`
 ;; or at least 2 frame stack memory ops on `x29`/`sp`).
 (def xa-be-a64-peep-opt-has-cand-p (xs (scnt i64)) -> bool
   (if (null xs)
     nil
     (let* ((ins (car xs)) (op (car ins)))
       (cond
+        ((eq op 'cset) t)
         ((and (eq op 'tst-bm) (equal (nth 3 ins) 0)) t)
         ((and (eq op 'and-bm) (or (equal (nth 4 ins) 0) (equal (nth 3 ins) 0))) t)
         ((and (or (eq op 'ubfm) (eq op 'sbfm)) (equal (nth 3 ins) 0)) t)
@@ -1721,11 +1805,32 @@
          (xa-be-a64-peep-opt-scan-and-cbz tl sl-tl d d-bit r r-bit bit lbl-m flag-m next-fwd ft-p (fx- fuel 1) (cons ins mids-rev)))
         (t nil)))))
 
-;; Try folding single-bit `(tst-bm r immr 0)` + `bcond eq|e|ne` or `(and-bm d r immr 0)` + `cbz|cbnz` / `cmp-i 0; bcond`
-;; into `(tbz|tbnz r bit tgt)` with exact `sl` GPR liveness and `lbl-m`/`flag-m` NZCV deadness.
+;; Scan forward `rem`/`sl-rem` for `(cbz|cbnz r tgt)` within `fuel` flag-neutral ops not touching `r` after `(cset r cc)`.
+;; Since neither `cset`, `cbz`/`cbnz`, nor `bcond` writes NZCV, flags are preserved identically; requires `r` dead on both paths.
+(def- xa-be-a64-peep-opt-scan-cset-cbz (rem sl-rem (r i64) (r-bit i64) cc (fuel i64) mids-rev)
+  (if (or (null rem) (null sl-rem))
+    nil
+    (let* ((ins (car rem)) (op (car ins)) (tl (cdr rem)) (sl-tl (cdr sl-rem)))
+      (cond
+        ((and (or (eq op 'cbz) (eq op 'cbnz)) (equal (nth 1 ins) r))
+         (let ((lc-br (car (car sl-rem))))
+           (if (fx= (fxand lc-br r-bit) 0)
+             (let ((eff (if (eq op 'cbnz) cc (xa-be-a64-invert-cc cc))))
+               (list (cons (list 'bcond eff (nth 2 ins)) mids-rev) tl sl-tl))
+             nil)))
+        ((and (fx> fuel 0) (xa-be-a64-peep-opt-bitbr-mid-ok-p ins r-bit r-bit t))
+         (xa-be-a64-peep-opt-scan-cset-cbz tl sl-tl r r-bit cc (fx- fuel 1) (cons ins mids-rev)))
+        (t nil)))))
+
+;; Try folding `(cset r cc)` + `cbz|cbnz` -> `bcond`, single-bit `(tst-bm r immr 0)` + `bcond eq|e|ne`, or
+;; `(and-bm d r immr 0)` + `cbz|cbnz` / `cmp-i 0; bcond` into `(tbz|tbnz r bit tgt)` with exact `sl` GPR liveness.
 (def- xa-be-a64-peep-opt-try-bit-br (xs sl lbl-m flag-m next-fwd ft-p)
   (let* ((i0 (car xs)) (op0 (car i0)))
     (cond
+      ((and (eq op0 'cset) (numberp (nth 1 i0)) (fx>= (nth 1 i0) 0) (fx<= (nth 1 i0) 28)
+            (fx< (xa-be-a64-cc-code (nth 2 i0)) 14))
+       (let ((r (nth 1 i0)))
+         (xa-be-a64-peep-opt-scan-cset-cbz (cdr xs) (cdr sl) r (fxshl 1 r) (nth 2 i0) 4 nil)))
       ((and (eq op0 'tst-bm) (equal (nth 3 i0) 0) (numberp (nth 1 i0)) (numberp (nth 2 i0))
             (fx>= (nth 1 i0) 0) (fx<= (nth 1 i0) 30) (fx>= (nth 2 i0) 0) (fx<= (nth 2 i0) 63))
        (let* ((r (nth 1 i0)) (bit (fxand (fx- 64 (nth 2 i0)) 63))
@@ -1829,7 +1934,7 @@
 
 ;; Local Wave 4A-3 `stk16` guard: true when `acc` holds a caller-stack `[x29, #>=16]` load into `x16`
 ;; (optionally followed by straight-line in-place `x16` tag-conversion ops) immediately before `(stur-x 16 29 off)`.
-(def- xa-be-a64-peep-opt-stk-x16-p (xs (steps i64)) -> bool
+(def xa-be-a64-peep-opt-stk-x16-p (xs (steps i64)) -> bool
   (cond
     ((or (null xs) (fx<= steps 0)) nil)
     (t (let* ((x (car xs)) (op (car x)))
@@ -2087,10 +2192,11 @@
 ;; Public intra-block frame/stack store-to-load & redundant reload entry returning `(chg . nfwd)`.
 (def xa-be-a64-peep-opt-fwd-stack-blk (xs) (xa-be-a64-peep-opt-fwd-stack-loop xs nil nil nil))
 
-;; Describe a pairable 64-bit GPR (`0=ld, 1=st`) or FP (`2=ld, 3=st`) load/store, or `-1`.
+;; Describe a pairable 64-bit GPR (`0=ld, 1=st`), 64-bit FP (`2=ld, 3=st`), or 128-bit NEON (`4=ld, 5=st`) load/store, or `-1`.
 (def- xa-be-a64-peep-opt-pair-code (op) -> i64
   (case op
-    ((ldr-x ldur-x) 0) ((str-x stur-x) 1) ((ldr-d ldur-d) 2) ((str-d stur-d) 3) (else -1)))
+    ((ldr-x ldur-x) 0) ((str-x stur-x) 1) ((ldr-d ldur-d) 2) ((str-d stur-d) 3)
+    ((ldr-q ldur-q) 4) ((str-q stur-q) 5) (else -1)))
 
 ;; True when block `xs` contains a framed epilogue `(mov-rr 31 29); (ldp-post 29 30 31 2)`.
 (def- xa-be-a64-peep-opt-has-epi-p (xs) -> bool
@@ -2099,8 +2205,8 @@
     ((and (equal (car xs) '(mov-rr 31 29)) (equal (cadr xs) '(ldp-post 29 30 31 2))) t)
     (t (xa-be-a64-peep-opt-has-epi-p (cdr xs)))))
 
-;; Attempt to pair two 64-bit loads/stores `i0` (code `c0`) and `i1` into `ldp-off`/`stp-off`/`ldp-d-off`/`stp-d-off`.
-;; Enforces same base (`x29`/`sp` when `frame-only`), `off`/`off+8` 8B-aligned in `[-512, 504]`, distinct load targets,
+;; Attempt to pair two 64-bit/128-bit loads/stores `i0` (code `c0`) and `i1` into `ldp-off`/`stp-off`/`ldp-d-off`/`stp-d-off`/`ldp-q-off`/`stp-q-off`.
+;; Enforces same base (`x29`/`sp` when `frame-only`), aligned offsets in `[-64*sz, 63*sz]`, distinct load targets,
 ;; `rt0 != base` for loads, no `[x28, < 232]` stores, no gap-reordering touching `[x29, -24..8]` GC header slots, and
 ;; preserves callee-saved epilogue restore uniformity for downstream `merge-epilogues`.
 (def- xa-be-a64-peep-opt-try-pair2 ((c0 i64) i0 i1 frame-only (gap i64) has-epi)
@@ -2111,25 +2217,27 @@
               (not (numberp rt0)) (not (numberp rt1))
               (and frame-only (not (or (fx= rn0 29) (fx= rn0 31)))))
         nil
-        (let* ((fwd (fx= o1 (fx+ o0 8)))
-               (rev (and (not fwd) (fx= o0 (fx+ o1 8)))))
+        (let* ((sz (if (fx>= c0 4) 16 8))
+               (fwd (fx= o1 (fx+ o0 sz)))
+               (rev (and (not fwd) (fx= o0 (fx+ o1 sz)))))
           (if (not (or fwd rev))
             nil
             (let* ((lo (if fwd o0 o1))
                    (ld-p (fx= (fxand c0 1) 0))
                    (rlo (if fwd rt0 rt1)) (rhi (if fwd rt1 rt0))
                    (cs0 (and (fx>= rt0 19) (fx<= rt0 25)))
-                   (cs1 (and (fx>= rt1 19) (fx<= rt1 25))))
-              (if (and (fx= (fxand lo 7) 0) (fx>= lo -512) (fx<= lo 504)
+                   (cs1 (and (fx>= rt1 19) (fx<= rt1 25)))
+                   (gc-lo (if (fx>= c0 4) -48 -32)))
+              (if (and (fx= (fxand lo (fx- sz 1)) 0) (fx>= lo (fx* -64 sz)) (fx<= lo (fx* 63 sz))
                        (fx>= rt0 0) (fx<= rt0 31) (fx>= rt1 0) (fx<= rt1 31)
                        (or ld-p (not (fx= rn0 28)) (fx>= lo 232))
-                       (or ld-p (fx= gap 0) (not (and (fx= rn0 29) (fx>= lo -32) (fx<= lo 8))))
+                       (or ld-p (fx= gap 0) (not (and (fx= rn0 29) (fx>= lo gc-lo) (fx<= lo 8))))
                        (or (not ld-p) (not (fx= c0 0)) (not has-epi) (not (fx= rn0 29)) (eq cs0 cs1))
                        (or (not ld-p)
                            (and (not (fx= rt0 rt1))
                                 (or (fx>= c0 2) (and (fx< rt0 31) (fx< rt1 31) (not (fx= rt0 rn0)))))))
-                (list (case c0 (0 'ldp-off) (1 'stp-off) (2 'ldp-d-off) (else 'stp-d-off))
-                      rlo rhi rn0 (/ lo 8))
+                (list (case c0 (0 'ldp-off) (1 'stp-off) (2 'ldp-d-off) (3 'stp-d-off) (4 'ldp-q-off) (else 'stp-q-off))
+                      rlo rhi rn0 (/ lo sz))
                 nil))))))))
 
 ;; True when memory op `ins` (code `c`, 8B at `[rn, #off]`, reg `rt`) can safely commute across pure non-trapping
@@ -2180,11 +2288,11 @@
             (xa-be-a64-peep-opt-pair-loop (cdr xs) frame-only has-epi (cons i0 acc) chg)
             (xa-be-a64-peep-opt-pair-loop (car hit) frame-only has-epi (xa-rev-prepend (cdr hit) acc) t)))))))
 
-;; Public intra-block 64-bit GPR/FP load/store pairing entry (`frame-only = t` restricts to `x29`/`sp`). Returns `(chg . nfwd)`.
+;; Public intra-block 64-bit GPR/FP and 128-bit NEON load/store pairing entry (`frame-only = t` restricts to `x29`/`sp`). Returns `(chg . nfwd)`.
 (def xa-be-a64-peep-opt-pair-blk (xs frame-only) (xa-be-a64-peep-opt-pair-loop xs frame-only (xa-be-a64-peep-opt-has-epi-p xs) nil nil))
 
-;; Whole-function O(N) block-split driver for `xa-be-a64-peep-opt-pair-blk` (invoked only from `xa-be-a64-peep-pair-ldst-bp`,
-;; never on `leaf-cabi-p`, `isr-p`, or `has-vol` functions).
+;; Whole-function O(N) block-split driver for `xa-be-a64-peep-opt-pair-blk` (invoked from `xa-be-a64-peep-pair-ldst-bp`
+;; and non-`fp-only` `xa-be-a64-pp-re-pair-ex`, never on `leaf-cabi-p`, `isr-p`, or `has-vol` functions).
 (def- xa-be-a64-peep-opt-pair-ir-loop (xs frame-only cur-rev acc)
   (if (null xs)
     (if (null cur-rev)
@@ -2201,7 +2309,7 @@
            (xa-be-a64-peep-opt-pair-ir-loop rest frame-only nil (xa-rev-prepend blk-out acc))))
         (t (xa-be-a64-peep-opt-pair-ir-loop rest frame-only (cons ins cur-rev) acc))))))
 
-;; Public whole-function 64-bit load/store pairing pass (per basic block; safe for `xa-be-a64-peep-pair-ldst-bp`).
+;; Public whole-function 64-bit/128-bit load/store pairing pass (per basic block; skipped on `fp-only`/`has-vol`/`isr-p`).
 (def xa-be-a64-peep-opt-pair-ir (xs frame-only) (xa-be-a64-peep-opt-pair-ir-loop xs frame-only nil nil))
 
 ;; Purely block-local post-RA pass for functions skipping CFG liveness (`unsafe-cfg`/`has-ladr`): runs stack
@@ -2231,6 +2339,58 @@
 ;; Public batch entrypoint for MIR soundness fuzzing over `(mode . ir)` lists.
 (def xa-be-a64-peep-opt-batch (items) (xa-be-a64-peep-opt-batch-loop items nil))
 
+;; Try folding `(mov-rr a b)` self-move, reverse-move `(mov-rr b a)`, or copy chain `(mov-rr c a)` using exact `sl`.
+(def- xa-be-a64-post-try-mov-chain (i0 xs sl)
+  (let ((a (nth 1 i0))
+        (b (nth 2 i0)))
+    (cond
+      ((not (and (numberp a) (numberp b) (fx>= a 0) (fx< a 29) (fx>= b 0) (fx< b 29))) nil)
+      ((fx= a b) (list nil (cdr xs) (cdr sl)))
+      ((and (pairp (cdr xs)) (eq (car (cadr xs)) 'mov-rr))
+       (let* ((i1 (cadr xs))
+              (c (nth 1 i1))
+              (d (nth 2 i1))
+              (s1 (cadr sl))
+              (rm (if (and (fx>= a 12) (fx<= a 17)) (cdr s1) (car s1))))
+         (cond
+           ((not (and (numberp c) (numberp d) (fx>= c 0) (fx< c 29) (fx>= d 0) (fx< d 29))) nil)
+           ((and (fx= c b) (fx= d a)) (list (list i0) (cddr xs) (cddr sl)))
+           ((and (fx= d a) (not (fx= c a)))
+            (cond
+              ((fx= (fxand rm (fxshl 1 a)) 0)
+               (list (if (fx= c b) nil (list (list 'mov-rr c b))) (cddr xs) (cddr sl)))
+              ((fx= c b) nil)
+              (t (list (list i0 (list 'mov-rr c b)) (cddr xs) (cddr sl)))))
+           (t nil))))
+      (t nil))))
+
+;; Try folding `(movz r 0 0)` into immediately following `stp-off`/`str-*`/`subs-r`/`sub-r`/`orr-bm*`/`add-i` via `xzr` (`31`).
+(def- xa-be-a64-post-try-mov0 (i0 i1 (rm i64))
+  (let ((r (nth 1 i0)) (op1 (car i1)))
+    (if (not (and (equal (nth 2 i0) 0) (equal (nth 3 i0) 0) (numberp r) (fx>= r 0) (fx< r 29)))
+      nil
+      (let ((dead (fx= (fxand rm (fxshl 1 r)) 0)))
+        (cond
+          ((and dead (eq op1 'stp-off) (not (equal (nth 3 i1) r))
+                (or (equal (nth 1 i1) r) (equal (nth 2 i1) r)))
+           (list 'stp-off (if (equal (nth 1 i1) r) 31 (nth 1 i1)) (if (equal (nth 2 i1) r) 31 (nth 2 i1))
+             (nth 3 i1) (nth 4 i1)))
+          ((and dead (case op1 ((str-x stur-x str-w stur-w str-h stur-h str-b stur-b) t) (else nil))
+                (equal (nth 1 i1) r) (not (equal (nth 2 i1) r)))
+           (list op1 31 (nth 2 i1) (nth 3 i1)))
+          ((and (or (eq op1 'subs-r) (eq op1 'sub-r)) (equal (nth 2 i1) r) (not (equal (nth 3 i1) r))
+                (numberp (nth 1 i1)) (fx< (nth 1 i1) 31) (numberp (nth 3 i1)) (fx< (nth 3 i1) 31)
+                (or (equal (nth 1 i1) r) dead))
+           (list op1 (nth 1 i1) 31 (nth 3 i1)))
+          ((and (or (eq op1 'orr-bm) (eq op1 'orr-bm0)) (equal (nth 2 i1) r)
+                (numberp (nth 1 i1)) (fx< (nth 1 i1) 29) (or (equal (nth 1 i1) r) dead))
+           (list op1 (nth 1 i1) 31 (nth 3 i1) (nth 4 i1)))
+          ((and (eq op1 'add-i) (equal (nth 2 i1) r) (numberp (nth 1 i1)) (fx< (nth 1 i1) 29)
+                (numberp (nth 3 i1)) (fx>= (nth 3 i1) 0) (fx<= (nth 3 i1) 4095)
+                (or (equal (nth 1 i1) r) dead))
+           (list 'movz (nth 1 i1) (nth 3 i1) 0))
+          (t nil))))))
+
 ;; O(N) forward rewrite loop over `xs` paired with precomputed post-instruction `(live-cfg . live-local)` list `sl`.
 ;; Threads `v31-memo` and returns `(list chg nfwd v31-memo1)`.
 (def- xa-be-a64-post-blk-opt-walk (xs sl (bid i64) bvec lbl-m lout flag-m next-fwd ft-p v31-memo acc chg)
@@ -2240,7 +2400,7 @@
            (mmr (if (eq op0 'v-ushr) (xa-be-a64-post-try-mm4s-br xs bid bvec lbl-m lout v31-memo) (cons nil v31-memo)))
            (mm (car mmr))
            (memo1 (cdr mmr))
-           (bb (if (and (null mm) (or (eq op0 'tst-bm) (eq op0 'and-bm)))
+           (bb (if (and (null mm) (or (eq op0 'tst-bm) (eq op0 'and-bm) (eq op0 'cset)))
                  (xa-be-a64-peep-opt-try-bit-br xs sl lbl-m flag-m next-fwd ft-p) nil)))
       (cond
         ((not (null mm))
@@ -2248,6 +2408,19 @@
         ((not (null bb))
          (xa-be-a64-post-blk-opt-walk (nth 1 bb) (nth 2 bb) bid bvec lbl-m lout flag-m next-fwd ft-p memo1
            (xa-append-fast (nth 0 bb) acc) t))
+        ((eq op0 'mov-rr)
+         (let ((mc (xa-be-a64-post-try-mov-chain i0 xs sl)))
+           (if (null mc)
+             (xa-be-a64-post-blk-opt-walk (cdr xs) (cdr sl) bid bvec lbl-m lout flag-m next-fwd ft-p memo1 (cons i0 acc) chg)
+             (xa-be-a64-post-blk-opt-walk (nth 1 mc) (nth 2 mc) bid bvec lbl-m lout flag-m next-fwd ft-p memo1
+               (xa-rev-prepend (nth 0 mc) acc) t))))
+        ((and (eq op0 'movz) (pairp (cdr xs)) (pairp (cdr sl)))
+         (let* ((r (nth 1 i0)) (s1 (cadr sl))
+                (rm (if (and (numberp r) (fx>= r 12) (fx<= r 17)) (cdr s1) (car s1)))
+                (m0 (xa-be-a64-post-try-mov0 i0 (cadr xs) rm)))
+           (if (null m0)
+             (xa-be-a64-post-blk-opt-walk (cdr xs) (cdr sl) bid bvec lbl-m lout flag-m next-fwd ft-p memo1 (cons i0 acc) chg)
+             (xa-be-a64-post-blk-opt-walk (cddr xs) (cddr sl) bid bvec lbl-m lout flag-m next-fwd ft-p memo1 (cons m0 acc) t))))
         ((and (pairp (cdr xs)) (pairp (cddr xs))
               (or (eq op0 'sub-i) (eq op0 'add-i) (eq op0 'str-rq)))
          (let* ((s2 (nth 2 sl)) (lc (car s2)) (ll (cdr s2))
