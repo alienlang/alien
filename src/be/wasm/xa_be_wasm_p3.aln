@@ -1338,7 +1338,7 @@
       (t (xa-obj-wasm-br-if lvl (xa-obj-wasm-bs dbgs (cons 69 acc)))))))
 
 ;; Try `if (result T) -> select` and `if 64` single-branch arm flattening at `if` (`rest` starts at blocktype).
-;; Returns `(cons next-xs next-acc)` or `nil`.
+;; Returns `(list next-xs next-acc next-cstk)` or `nil`.
 (def- xa-be-wasm-p3-opt-if (rest istk cstk acc)
   (if (not (and (pairp rest) (not (pairp (car rest)))))
     nil
@@ -1348,15 +1348,16 @@
          (let ((ms (xa-be-wasm-p3-match-if-sel (cdr rest))))
            (if (null ms)
              nil
-             (let ((cp (xa-be-wasm-p3-istk-pop istk 1 -1 nil nil 8 0 nil)))
+             (let* ((inv (and (equal (nth 5 (car istk)) '(69)) (pairp (cdr istk))))
+                    (cp (xa-be-wasm-p3-istk-pop (if inv (cdr istk) istk) 1 -1 nil nil 8 0 nil)))
                (if (null cp)
                  nil
-                 (let* ((a0 (xa-be-wasm-p3-drop-cells acc (nth 0 cp)))
+                 (let* ((a0 (xa-be-wasm-p3-drop-cells acc (if inv (fx+ (nth 0 cp) 1) (nth 0 cp))))
                         (a1 (xa-obj-wasm-bs (nth 3 ms) a0))
-                        (a2 (xa-obj-wasm-bs (nth 1 ms) a1))
-                        (a3 (xa-obj-wasm-bs (nth 2 ms) a2))
+                        (a2 (xa-obj-wasm-bs (if inv (nth 2 ms) (nth 1 ms)) a1))
+                        (a3 (xa-obj-wasm-bs (if inv (nth 1 ms) (nth 2 ms)) a2))
                         (a4 (xa-obj-wasm-bs (nth 1 cp) a3)))
-                   (cons (nth 0 ms) (cons 27 a4))))))))
+                   (list (nth 0 ms) (cons 27 a4) cstk)))))))
         ((fx= bt 64)
          (let ((sp (xa-be-wasm-p3-split-if64 (cdr rest) 0 nil nil nil 64)))
            (if (null sp)
@@ -1367,13 +1368,23 @@
                  ((and (not (null ba)) (xa-be-wasm-p3-cstk-void-p cstk (fx- (car ba) 1)))
                   (let ((sb (xa-be-wasm-p3-shift-br (nth 1 sp) 0 nil)))
                     (if (null sb) nil
-                      (cons (xa-append-fast sb (nth 2 sp))
-                        (xa-obj-wasm-br-if (fx- (car ba) 1) (xa-obj-wasm-bs (cdr ba) acc))))))
+                      (list (xa-append-fast sb (nth 2 sp))
+                        (xa-obj-wasm-br-if (fx- (car ba) 1) (xa-obj-wasm-bs (cdr ba) acc)) cstk))))
                  ((and (not (null bb)) (xa-be-wasm-p3-cstk-void-p cstk (fx- (car bb) 1)))
                   (let ((sa (xa-be-wasm-p3-shift-br (nth 0 sp) 0 nil)))
                     (if (null sa) nil
-                      (cons (xa-append-fast sa (nth 2 sp))
-                        (xa-be-wasm-p3-emit-inv-brif istk (fx- (car bb) 1) (cdr bb) acc)))))
+                      (list (xa-append-fast sa (nth 2 sp))
+                        (xa-be-wasm-p3-emit-inv-brif istk (fx- (car bb) 1) (cdr bb) acc) cstk))))
+                 ((and (null (nth 0 sp)) (pairp (nth 1 sp)) (pairp istk) (fx>= (nth 0 (car istk)) 0)
+                       (fx= (nth 4 (car istk)) 1) (not (pairp (car (nth 5 (car istk))))))
+                  (let* ((op0 (car (nth 5 (car istk))))
+                         (inv (xa-obj-wasm-pp-inv-cmp op0)))
+                    (cond
+                      ((fx= op0 69)
+                       (list (xa-append-fast (nth 1 sp) (cons 11 (nth 2 sp))) (cons 64 (cons 4 (cdr acc))) (cons 3 cstk)))
+                      ((fx>= inv 0)
+                       (list (xa-append-fast (nth 1 sp) (cons 11 (nth 2 sp))) (cons 64 (cons 4 (cons inv (cdr acc)))) (cons 3 cstk)))
+                      (t nil))))
                  (t nil))))))
         (t nil)))))
 
@@ -1434,7 +1445,7 @@
         ((fx= x 4)
          (let ((mi (xa-be-wasm-p3-opt-if (cdr xs) istk cstk acc)))
            (if (not (null mi))
-             (xa-be-wasm-p3-sink-pass (car mi) np gcnt esc nil cstk (cdr mi) t)
+             (xa-be-wasm-p3-sink-pass (nth 0 mi) np gcnt esc nil (nth 2 mi) (nth 1 mi) t)
              (let* ((cp (xa-obj-wasm-pp-copy-imm 4 (cdr xs) (cons 4 acc)))
                     (v64 (and (pairp (cdr xs)) (not (pairp (cadr xs))) (fx= (cadr xs) 64))))
                (xa-be-wasm-p3-sink-pass (car cp) np gcnt esc nil (cons (if v64 3 2) cstk) (cdr cp) chg)))))
@@ -1689,28 +1700,32 @@
 (def- xa-be-wasm-p3-alist->map (xs m)
   (if (null xs) m (xa-be-wasm-p3-alist->map (cdr xs) (put m (car (car xs)) (cdr (car xs))))))
 
-;; Drop aligned trailing `return` (`15`) and promote `(call 16 F); return` -> `(call 18 F)` when exact types match and allowed.
+;; Drop aligned trailing `return` (`15`) and promote trailing `(call 16 F)[; return]` -> `(call 18 F)` when exact types match.
 (def xa-be-wasm-p3-drop-tail-ret-sig (crev rvts sig-m allow-tc nspec)
-  (let ((pr (xa-be-wasm-p3-peel-tail-ret crev nil)))
-    (if (null pr)
+  (let* ((pr (xa-be-wasm-p3-peel-tail-ret crev nil))
+         (base (if (null pr) crev (car pr)))
+         (tc0 (if (and allow-tc (not (null sig-m))) (xa-be-wasm-p3-peel-tail-call base nil) nil)))
+    (if (and (null pr) (null tc0))
       crev
       (let* ((sig (if (and (pairp sig-m) (not (mapp sig-m))) (xa-be-wasm-p3-alist->map sig-m (map)) sig-m))
-             (ret-n (xa-obj-wasm-len rvts)))
-        (if (not (fx= (xa-be-wasm-p3-stack-h-sig (reverse crev) 0 0 sig) ret-n))
+             (ret-n (xa-obj-wasm-len rvts))
+             (chk (if (null pr) (cons 15 crev) crev)))
+        (if (not (fx= (xa-be-wasm-p3-stack-h-sig (reverse chk) 0 0 sig) ret-n))
           crev
-          (let ((tc (if (and allow-tc (not (null sig))) (xa-be-wasm-p3-peel-tail-call (car pr) nil) nil)))
-            (if (and (not (null tc))
-                     (let* ((fi (nth 1 tc))
-                            (sg (get sig fi))
-                            (pf (if (and (pairp nspec) (eq (car nspec) 'ssp)) (nth 4 nspec) nil))
-                            (ef (if (and (pairp nspec) (eq (car nspec) 'ssp)) (nth 5 nspec) nil)))
-                       (and (not (null sg)) (equal (cdr sg) rvts) (not (equal fi pf)) (not (equal fi ef)))))
-              (xa-obj-wasm-bs (cdr pr) (xa-obj-wasm-bs (nth 2 tc) (xa-cl3 'call 18 (nth 1 tc) (nth 0 tc))))
-              (xa-obj-wasm-bs (cdr pr) (car pr)))))))))
+          (let* ((pf (if (and (pairp nspec) (eq (car nspec) 'ssp)) (nth 4 nspec) nil))
+                 (ef (if (and (pairp nspec) (eq (car nspec) 'ssp)) (nth 5 nspec) nil))
+                 (tc-ok (and (not (null tc0))
+                             (let* ((fi (nth 1 tc0)) (sg (get sig fi)))
+                               (and (not (null sg)) (equal (cdr sg) rvts) (not (equal fi pf)) (not (equal fi ef))))))
+                 (rdbg (if (null pr) nil (cdr pr))))
+            (cond
+              (tc-ok (xa-obj-wasm-bs rdbg (xa-obj-wasm-bs (nth 2 tc0) (xa-cl3 'call 18 (nth 1 tc0) (nth 0 tc0)))))
+              ((not (null pr)) (xa-obj-wasm-bs rdbg base))
+              (t crev))))))))
 
 ;; Compute map of integer constant values forbidden from constant-hoisting because `xa-be-wasm-patch-nat` rewrites them.
 (def- xa-be-wasm-p3-nspec-forbid (nspec)
-  (if (null nspec)
+  (if (or (null nspec) (eq (nth 0 nspec) 'noframe))
     nil
     (let ((kind (nth 0 nspec)) (old-nat (nth 1 nspec)) (m (map)))
       (cond
@@ -1924,7 +1939,89 @@
     (or (fx= op 124) (fx= op 125) (fx= op 132) (fx= op 133) (fx= op 134) (fx= op 135) (fx= op 136))
     (or (fx= op 106) (fx= op 107) (fx= op 114) (fx= op 115) (fx= op 116) (fx= op 117) (fx= op 118))))
 
-;; Post-coloring algebraic/boolean peepholes (`ext32; i64.eqz`, `const 0; eq/ne/id`, `const 1; mul`).
+;; Exact two's-complement sign-extension of integer `v` from `bits` (`8`/`16`/`32`/`64`) bits (arbitrary-precision safe).
+(def- xa-be-wasm-p3-sext (v bits)
+  (let* ((m (cond ((fx= bits 8) 256) ((fx= bits 16) 65536) ((fx= bits 32) 4294967296) (t 18446744073709551616)))
+         (h (cond ((fx= bits 8) 128) ((fx= bits 16) 32768) ((fx= bits 32) 2147483648) (t 9223372036854775808)))
+         (r0 (mod v m))
+         (r (if (< r0 0) (+ r0 m) r0)))
+    (if (>= r h) (- r m) r)))
+
+;; Evaluate pure non-trapping `i64` binary op `(a, b, op)` -> `(cons res-op val)` (`66` i64 or `65` i32), or `nil`.
+(def- xa-be-wasm-p3-fold-i64-bin (a b op)
+  (cond
+    ((fx= op 124) (cons 66 (xa-be-wasm-p3-sext (+ a b) 64)))
+    ((fx= op 125) (cons 66 (xa-be-wasm-p3-sext (- a b) 64)))
+    ((fx= op 126) (cons 66 (xa-be-wasm-p3-sext (* a b) 64)))
+    ((fx= op 81) (cons 65 (if (= a b) 1 0)))
+    ((fx= op 82) (cons 65 (if (= a b) 0 1)))
+    ((fx= op 83) (cons 65 (if (< a b) 1 0)))
+    ((fx= op 85) (cons 65 (if (> a b) 1 0)))
+    ((fx= op 87) (cons 65 (if (<= a b) 1 0)))
+    ((fx= op 89) (cons 65 (if (>= a b) 1 0)))
+    (t nil)))
+
+;; Match dead `i64.const k; i64.ne; br_if L` after `i64.const k; local.tee v; i64.extend32_s` when `sext32(k) == k`.
+(def- xa-be-wasm-p3-dead-ext32-guard (rest k dbgs)
+  (let ((n1 (xa-be-wasm-pcp-next rest dbgs)))
+    (if (not (and (not (null n1)) (not (pairp (car (car n1)))) (fx= (car (car n1)) 66)))
+      nil
+      (let ((sl (xa-be-wasm-peep-sleb (cdr (car n1)) 0 1)))
+        (if (not (= (car sl) k))
+          nil
+          (let ((n2 (xa-be-wasm-pcp-next (cdr sl) (cdr n1))))
+            (if (not (and (not (null n2)) (not (pairp (car (car n2)))) (fx= (car (car n2)) 82)))
+              nil
+              (let ((n3 (xa-be-wasm-pcp-next (cdr (car n2)) (cdr n2))))
+                (if (not (and (not (null n3)) (not (pairp (car (car n3)))) (fx= (car (car n3)) 13)))
+                  nil
+                  (cons (xa-obj-wasm-pp-skip-leb (cdr (car n3))) (cdr n3)))))))))))
+
+;; Map `i64.load{8,16,32}_{s,u}` (`48..53`) followed by `i32.wrap_i64` (`167`) to its exact `i32.load*` opcode.
+(def- xa-be-wasm-p3-narrow-ld-op (op)
+  (cond ((fx= op 48) 44) ((fx= op 49) 45) ((fx= op 50) 46) ((fx= op 51) 47) (t 40)))
+
+;; Try constant sign-extend folding (`const K; extend{8,16,32}_s`) and dead `const K; tee X; extend32_s [; const K; ne; br_if]`.
+(def- xa-be-wasm-p3-post-peep-const (op rest after enc-rev acc)
+  (let* ((nx (xa-be-wasm-pcp-next after nil))
+         (x1 (if (null nx) nil (car (car nx))))
+         (op2 (if (and (not (null x1)) (not (pairp x1))) x1 -1)))
+    (cond
+      ((and (fx= op 65) (or (fx= op2 192) (fx= op2 193)))
+       (let ((k (xa-be-wasm-p3-sext (car (xa-be-wasm-peep-sleb rest 0 1)) (if (fx= op2 192) 8 16))))
+         (cons (cdr (car nx)) (xa-obj-wasm-bs (reverse (cdr nx)) (xa-obj-wasm-i32-const k acc)))))
+      ((and (fx= op 66) (or (fx= op2 194) (fx= op2 195) (fx= op2 196)))
+       (let ((k (xa-be-wasm-p3-sext (car (xa-be-wasm-peep-sleb rest 0 1))
+                  (cond ((fx= op2 194) 8) ((fx= op2 195) 16) (t 32)))))
+         (cons (cdr (car nx)) (xa-obj-wasm-bs (reverse (cdr nx)) (xa-obj-wasm-i64-const k acc)))))
+      ((and (fx= op 66) (fx= op2 66))
+       (let* ((sl2 (xa-be-wasm-peep-sleb (cdr (car nx)) 0 1))
+              (n2 (xa-be-wasm-pcp-next (cdr sl2) (cdr nx)))
+              (op3 (if (and (not (null n2)) (not (pairp (car (car n2))))) (car (car n2)) -1))
+              (fr (if (fx>= op3 0)
+                    (xa-be-wasm-p3-fold-i64-bin (car (xa-be-wasm-peep-sleb rest 0 1)) (car sl2) op3)
+                    nil)))
+         (if (null fr)
+           nil
+           (cons (cdr (car n2))
+             (xa-obj-wasm-bs (reverse (cdr n2))
+               (if (fx= (car fr) 66) (xa-obj-wasm-i64-const (cdr fr) acc) (xa-obj-wasm-i32-const (cdr fr) acc)))))))
+      ((and (fx= op 66) (pairp x1) (eq (car x1) 'loc) (fx= (cadr x1) 34))
+       (let ((n2 (xa-be-wasm-pcp-next (cdr (car nx)) (cdr nx))))
+         (if (not (and (not (null n2)) (not (pairp (car (car n2)))) (fx= (car (car n2)) 196)))
+           nil
+           (let ((k (car (xa-be-wasm-peep-sleb rest 0 1))))
+             (if (or (< k -2147483648) (> k 2147483647))
+               nil
+               (let ((dg (xa-be-wasm-p3-dead-ext32-guard (cdr (car n2)) k (cdr n2)))
+                     (v (car (cddr x1)))
+                     (a0 (xa-append-fast enc-rev acc)))
+                 (if (not (null dg))
+                   (cons (car dg) (xa-obj-wasm-bs (reverse (cdr dg)) (xa-cl3 'loc 33 v a0)))
+                   (cons (cdr (car n2)) (xa-obj-wasm-bs (reverse (cdr n2)) (xa-cl3 'loc 34 v a0))))))))))
+      (t nil))))
+
+;; Post-coloring algebraic/boolean/sext/width-narrowing peepholes (`ext32; eqz/store32`, `load*; wrap`, `const; id/sext/dead-guard`).
 (def- xa-be-wasm-p3-post-peep-pass (xs acc chg)
   (if (null xs)
     (cons acc chg)
@@ -1933,28 +2030,46 @@
         ((pairp x) (xa-be-wasm-p3-post-peep-pass (cdr xs) (cons x acc) chg))
         ((or (fx= x 172) (fx= x 173))
          (let ((nx1 (xa-be-wasm-pcp-next (cdr xs) nil)))
-           (if (and (not (null nx1)) (not (pairp (car (car nx1)))) (fx= (car (car nx1)) 80))
-             (let ((nx2 (xa-be-wasm-pcp-next (cdr (car nx1)) (cdr nx1))))
-               (if (and (not (null nx2)) (not (pairp (car (car nx2)))) (fx= (car (car nx2)) 69)
-                        (xa-be-wasm-p3-bool-use-p (cdr (car nx2))))
-                 (xa-be-wasm-p3-post-peep-pass (cdr (car nx2)) (xa-obj-wasm-bs (reverse (cdr nx2)) acc) t)
-                 (xa-be-wasm-p3-post-peep-pass (cdr (car nx1)) (cons 69 (xa-obj-wasm-bs (reverse (cdr nx1)) acc)) t)))
-             (xa-be-wasm-p3-post-peep-pass (cdr xs) (cons x acc) chg))))
-        ((and (or (fx= x 65) (fx= x 66)) (pairp (cdr xs)) (not (pairp (cadr xs)))
-              (or (fx= (cadr xs) 0) (fx= (cadr xs) 1)))
-         (let* ((k (cadr xs)) (i64-p (fx= x 66)) (nx (xa-be-wasm-pcp-next (cddr xs) nil))
-                (op2 (if (and (not (null nx)) (not (pairp (car (car nx))))) (car (car nx)) -1)))
            (cond
-             ((and (fx= k 0) (fx= op2 (if i64-p 81 70)))
-              (xa-be-wasm-p3-post-peep-pass (cdr (car nx))
-                (cons (if i64-p 80 69) (xa-obj-wasm-bs (reverse (cdr nx)) acc)) t))
-             ((and (fx= k 0) (not i64-p) (fx= op2 71) (xa-be-wasm-p3-bool-use-p (cdr (car nx))))
-              (xa-be-wasm-p3-post-peep-pass (cdr (car nx)) (xa-obj-wasm-bs (reverse (cdr nx)) acc) t))
-             ((and (fx= k 0) (xa-be-wasm-p3-zero-id-op-p op2 i64-p))
-              (xa-be-wasm-p3-post-peep-pass (cdr (car nx)) (xa-obj-wasm-bs (reverse (cdr nx)) acc) t))
-             ((and (fx= k 1) (fx= op2 (if i64-p 126 108)))
-              (xa-be-wasm-p3-post-peep-pass (cdr (car nx)) (xa-obj-wasm-bs (reverse (cdr nx)) acc) t))
-             (t (xa-be-wasm-p3-post-peep-pass (cddr xs) (cons k (cons x acc)) chg)))))
+             ((and (not (null nx1)) (not (pairp (car (car nx1)))) (fx= (car (car nx1)) 80))
+              (let ((nx2 (xa-be-wasm-pcp-next (cdr (car nx1)) (cdr nx1))))
+                (if (and (not (null nx2)) (not (pairp (car (car nx2)))) (fx= (car (car nx2)) 69)
+                         (xa-be-wasm-p3-bool-use-p (cdr (car nx2))))
+                  (xa-be-wasm-p3-post-peep-pass (cdr (car nx2)) (xa-obj-wasm-bs (reverse (cdr nx2)) acc) t)
+                  (xa-be-wasm-p3-post-peep-pass (cdr (car nx1)) (cons 69 (xa-obj-wasm-bs (reverse (cdr nx1)) acc)) t))))
+             ((and (not (null nx1)) (not (pairp (car (car nx1)))) (fx= (car (car nx1)) 62))
+              (let ((cp (xa-obj-wasm-pp-copy-imm 62 (cdr (car nx1)) (cons 54 (xa-obj-wasm-bs (reverse (cdr nx1)) acc)))))
+                (xa-be-wasm-p3-post-peep-pass (car cp) (cdr cp) t)))
+             (t (xa-be-wasm-p3-post-peep-pass (cdr xs) (cons x acc) chg)))))
+        ((and (fx>= x 48) (fx<= x 53))
+         (let* ((cp (xa-obj-wasm-pp-copy-imm x (cdr xs) (list x)))
+                (nx (xa-be-wasm-pcp-next (car cp) nil)))
+           (if (and (not (null nx)) (not (pairp (car (car nx)))) (fx= (car (car nx)) 167))
+             (let ((cp2 (xa-obj-wasm-pp-copy-imm x (cdr xs) (cons (xa-be-wasm-p3-narrow-ld-op x) acc))))
+               (xa-be-wasm-p3-post-peep-pass (cdr (car nx)) (xa-obj-wasm-bs (reverse (cdr nx)) (cdr cp2)) t))
+             (xa-be-wasm-p3-post-peep-pass (car cp) (xa-append-fast (cdr cp) acc) chg))))
+        ((or (fx= x 65) (fx= x 66))
+         (let* ((b1 (if (pairp (cdr xs)) (cadr xs) -1))
+                (small (and (not (pairp b1)) (or (fx= b1 0) (fx= b1 1))))
+                (i64-p (fx= x 66))
+                (nx0 (if small (xa-be-wasm-pcp-next (cddr xs) nil) nil))
+                (op2 (if (and (not (null nx0)) (not (pairp (car (car nx0))))) (car (car nx0)) -1)))
+           (cond
+             ((and small (fx= b1 0) (fx= op2 (if i64-p 81 70)))
+              (xa-be-wasm-p3-post-peep-pass (cdr (car nx0))
+                (cons (if i64-p 80 69) (xa-obj-wasm-bs (reverse (cdr nx0)) acc)) t))
+             ((and small (fx= b1 0) (not i64-p) (fx= op2 71) (xa-be-wasm-p3-bool-use-p (cdr (car nx0))))
+              (xa-be-wasm-p3-post-peep-pass (cdr (car nx0)) (xa-obj-wasm-bs (reverse (cdr nx0)) acc) t))
+             ((and small (fx= b1 0) (xa-be-wasm-p3-zero-id-op-p op2 i64-p))
+              (xa-be-wasm-p3-post-peep-pass (cdr (car nx0)) (xa-obj-wasm-bs (reverse (cdr nx0)) acc) t))
+             ((and small (fx= b1 1) (fx= op2 (if i64-p 126 108)))
+              (xa-be-wasm-p3-post-peep-pass (cdr (car nx0)) (xa-obj-wasm-bs (reverse (cdr nx0)) acc) t))
+             (t
+              (let* ((cp (xa-obj-wasm-pp-copy-imm x (cdr xs) (list x)))
+                     (mc (xa-be-wasm-p3-post-peep-const x (cdr xs) (car cp) (cdr cp) acc)))
+                (if (not (null mc))
+                  (xa-be-wasm-p3-post-peep-pass (car mc) (cdr mc) t)
+                  (xa-be-wasm-p3-post-peep-pass (car cp) (xa-append-fast (cdr cp) acc) chg)))))))
         (t
          (let ((cp (xa-obj-wasm-pp-copy-imm x (cdr xs) (cons x acc))))
            (xa-be-wasm-p3-post-peep-pass (car cp) (cdr cp) chg)))))))
@@ -2017,11 +2132,17 @@
     k
     (xa-be-wasm-p3-drop-ssp-cap np u lim (fx+ k 1) b0)))
 
-;; Numeric new-local budget given `np`, `nspec`, and used local count `u` (`<= 128` total and `drop-ssp`-safe).
+;; Numeric new-local budget given `np`, `nspec`, and used local count `u` (`<= 128`, `drop-ssp` & `noframe` safe).
 (def- xa-be-wasm-p3-loc-budget-u (np nspec u)
   (let ((b0 (fx- (fx- 128 np) u)))
     (cond
       ((fx<= b0 0) 0)
+      ((and (pairp nspec) (eq (nth 0 nspec) 'noframe))
+       (let ((lim (nth 1 nspec)))
+         (if (and (numberp lim) (fx> lim 0))
+           (if (fx> (xa-be-wasm-native-reserve (fx+ (fx* 3 np) u)) lim) 0
+             (xa-be-wasm-p3-drop-ssp-cap np u lim 0 b0))
+           b0)))
       ((and (pairp nspec) (eq (nth 0 nspec) 'ssp) (not (null (nth 4 nspec)))
             (numberp (nth 6 nspec)) (fx> (nth 6 nspec) 0)
             (fx<= (xa-be-wasm-native-reserve (fx+ (fx* 3 np) u)) (nth 6 nspec)))
@@ -2201,13 +2322,24 @@
          (let ((cp (xa-obj-wasm-pp-copy-imm x (cdr xs) (cons x acc))))
            (xa-be-wasm-p3-li-rw (car cp) cstk act-w act-g nid linfo gtypes size-p wrem grem trem vidx vts-rev (cdr cp) chg)))))))
 
+;; True when forward body `xs` contains any `loop` (`3`) opcode (used to guard `-O2` entry-hoist register pressure).
+(def- xa-be-wasm-p3-has-loop-p (xs)
+  (if (null xs)
+    nil
+    (let ((x (car xs)))
+      (cond
+        ((pairp x) (xa-be-wasm-p3-has-loop-p (cdr xs)))
+        ((fx= x 3) t)
+        (t (xa-be-wasm-p3-has-loop-p (xa-obj-wasm-pp-skip-imm x (cdr xs))))))))
+
 ;; Hoist loop-invariant `local.get V; i32.wrap_i64` and call-free mutable `global.get G` before `loop 64` (EH-free).
 (def xa-be-wasm-p3-hoist-loop-inv (crev np locals nspec size-p gtypes)
   (let ((fwd (reverse crev)))
     (if (or (fx>= np 128) (and (null nspec) (xa-be-wasm-p3-has-frame-op-p fwd)))
       (cons crev locals)
       (let ((u (xa-be-wasm-p3-li-pre fwd np nil (map))))
-        (if (null u)
+        (if (or (null u)
+                (and (not size-p) (pairp nspec) (eq (nth 0 nspec) 'noframe) (fx>= (fx+ np u) 14)))
           (cons crev locals)
           (let ((budget (xa-be-wasm-p3-loc-budget-u np nspec u)))
             (if (fx<= budget 0)
@@ -2217,21 +2349,25 @@
                   (cons crev locals)
                   (let* ((gm (if (and (pairp gtypes) (not (mapp gtypes))) (xa-be-wasm-p3-alist->map gtypes (map)) gtypes))
                          (trem (if (fx< budget 8) budget 8))
-                         (r (xa-be-wasm-p3-li-rw fwd nil (map) (map) 0 linfo gm size-p 6 4 trem
+                         (nf-o2 (and (not size-p) (pairp nspec) (eq (nth 0 nspec) 'noframe)))
+                         (r (xa-be-wasm-p3-li-rw fwd nil (map) (map) 0 linfo gm (or size-p nf-o2) 6 4 trem
                               (fx+ np (xa-obj-wasm-len locals)) nil nil nil)))
                     (if (nth 2 r) (cons (nth 0 r) (xa-append-fast locals (nth 1 r))) (cons crev locals))))))))))))
 
 ;; Hoist repeated multi-byte scalar constants into entry locals (<=128 total, `drop-ssp`-safe) only when `nspec` is
-;; patchable or the body has no shadow-stack/call ops (`ssp384`/non-patchable skip).
+;; patchable/noframe or the body has no shadow-stack/call ops (`ssp384`/non-patchable skip).
 (def xa-be-wasm-p3-hoist-consts (crev np locals nspec size-p)
   (let ((fwd (reverse crev)))
-    (if (and (null nspec) (xa-be-wasm-p3-has-frame-op-p fwd))
+    (if (or (and (null nspec) (xa-be-wasm-p3-has-frame-op-p fwd))
+            (and (not size-p) (pairp nspec) (eq (nth 0 nspec) 'noframe) (xa-be-wasm-p3-has-loop-p fwd)))
       (cons crev locals)
       (let* ((forbid (xa-be-wasm-p3-nspec-forbid nspec))
-             (has-ns (not (null nspec)))
+             (has-ns (and (not (null nspec)) (not (eq (nth 0 nspec) 'noframe))))
              (sc (xa-be-wasm-p3-hc-scan fwd np nil forbid has-ns (map) (map)))
-             (budget (xa-be-wasm-p3-loc-budget fwd np nspec (map-len (car sc)))))
-        (if (or (fx<= budget 0) (fx= (map-len (cdr sc)) 0))
+             (u (map-len (car sc)))
+             (budget (xa-be-wasm-p3-loc-budget fwd np nspec u)))
+        (if (or (fx<= budget 0) (fx= (map-len (cdr sc)) 0)
+                (and (not size-p) (pairp nspec) (eq (nth 0 nspec) 'noframe) (fx>= (fx+ np u) 12)))
           (cons crev locals)
           (let* ((cap (let ((m (if size-p 16 8))) (if (fx< budget m) budget m)))
                  (cands (xa-be-wasm-p3-hc-cands (map-keys (cdr sc)) (cdr sc) size-p cap nil)))
@@ -2263,7 +2399,7 @@
               c0
               (xa-be-wasm-post-color-peep-o c4 t))))))))
 
-;; Run Wave-4U-B/C post-`pcp-ext` passes (`post-peep`, `jt-and-strip`, mid-fn & tail `return`/`return_call`, loop hoisting, and `-Os`/`--wasm-compact` const hoist).
+;; Run Wave-4U-B/C/D post-`pcp-ext` passes (`post-peep`, `jt-and-strip`, tail calls, loop/const/addr-base hoist, wrap CSE).
 ;; Returns `(cons crev-final locals-final)`.
 (def xa-be-wasm-p3-finish-post (crev0 rvts locals np nspec w4u-cfg reloc-p)
   (if (null w4u-cfg)
@@ -2274,9 +2410,12 @@
            (c3 (xa-be-wasm-p3-drop-tail-ret-sig c2 rvts (nth 0 w4u-cfg) (nth 1 w4u-cfg) nspec)))
       (if reloc-p
         (cons c3 locals)
-        (let* ((gtypes (if (fx>= (xa-list-len w4u-cfg) 4) (nth 3 w4u-cfg) nil))
-               (hl (xa-be-wasm-p3-hoist-loop-inv c3 np locals nspec (nth 2 w4u-cfg) gtypes)))
-          (xa-be-wasm-p3-hoist-consts (car hl) np (cdr hl) nspec (nth 2 w4u-cfg)))))))
+        (let* ((size-p (nth 2 w4u-cfg))
+               (gtypes (if (fx>= (xa-list-len w4u-cfg) 4) (nth 3 w4u-cfg) nil))
+               (hl (xa-be-wasm-p3-hoist-loop-inv c3 np locals nspec size-p gtypes))
+               (ca (xa-be-wasm-p3-cluster-addrs (car hl) np (cdr hl) nspec size-p))
+               (hc (xa-be-wasm-p3-hoist-consts (car ca) np (cdr ca) nspec size-p)))
+          (xa-be-wasm-p3-wrap-cse (car hc) np (cdr hc) nspec size-p))))))
 
 ;; Return Wasm local index of `op` if it is a plain, non-treed, non-kconst, non-slot-resident i64 SSA local, else nil.
 (def- xa-be-wasm-p3-plain-i64-loc (op fx)
@@ -2486,16 +2625,27 @@
          (let ((cp (xa-obj-wasm-pp-copy-imm x (cdr xs) (cons x acc))))
            (xa-be-wasm-p3-epi-tc-pass (car cp) epi-m cstk try-d (cdr cp) rep kept added cs chg)))))))
 
+;; Post-`patch-nat` tail-call promotion (void functions, post-`drop-ssp` frames, and single-`i64` epilogue fusion).
+(def xa-be-wasm-p3-epi-tail-call-ex (crev rvts w4u-cfg cs drop-ssp)
+  (if (or (null w4u-cfg) (not (nth 1 w4u-cfg)))
+    (cons crev cs)
+    (let* ((sig (nth 0 w4u-cfg))
+           (c0 (if (and (not (null sig)) (or (null rvts) drop-ssp))
+                 (xa-be-wasm-p3-drop-tail-ret-sig
+                   (xa-be-wasm-p3-promote-tail-calls crev rvts sig t nil) rvts sig t nil)
+                 crev)))
+      (if (or (not (equal rvts '(126))) (fx< (xa-list-len w4u-cfg) 5))
+        (cons c0 cs)
+        (let ((em0 (nth 4 w4u-cfg)))
+          (if (null em0)
+            (cons c0 cs)
+            (let* ((em (if (and (pairp em0) (not (mapp em0))) (xa-be-wasm-p3-alist->map em0 (map)) em0))
+                   (r (xa-be-wasm-p3-epi-tc-pass (reverse c0) em nil 0 nil (map) (map) (map) cs nil)))
+              (if (nth 2 r) (cons (nth 0 r) (nth 1 r)) (cons c0 cs)))))))))
+
 ;; Post-`patch-nat` epilogue tail-call fusion for single-`i64` return functions: returns `(cons crev-out cs-out)`.
 (def xa-be-wasm-p3-epi-tail-call (crev rvts w4u-cfg cs)
-  (if (or (null w4u-cfg) (not (nth 1 w4u-cfg)) (not (equal rvts '(126))) (fx< (xa-list-len w4u-cfg) 5))
-    (cons crev cs)
-    (let ((em0 (nth 4 w4u-cfg)))
-      (if (null em0)
-        (cons crev cs)
-        (let* ((em (if (and (pairp em0) (not (mapp em0))) (xa-be-wasm-p3-alist->map em0 (map)) em0))
-               (r (xa-be-wasm-p3-epi-tc-pass (reverse crev) em nil 0 nil (map) (map) (map) cs nil)))
-          (if (nth 2 r) (cons (nth 0 r) (nth 1 r)) (cons crev cs)))))))
+  (xa-be-wasm-p3-epi-tail-call-ex crev rvts w4u-cfg cs nil))
 
 ;; Emit direct checked indexed address (`base + idx*scale + k`) with non-wrapping u32 memarg `k` (`k == 4096` at `-O2`, `1..4096` at `-Os`/`--wasm-compact`).
 ;; Proof: `(u64)(ea+k-4096) <= mem_size-4096-nb` => `4096-k <= ea <= mem_size-nb-k < 2^32`, so `wrap32(ea)+k` never wraps.
@@ -2545,3 +2695,301 @@
     (if (not (null dr)) dr
       (let ((r (xa-be-wasm-span-addrx base idx scale (car sp) (cdr sp) fx mc acc)))
         (list (car r) (cdr r) (+ 4096 (- (xa-air-v-op-arg1 off) (car sp))))))))
+
+;; Parse constant-offset `v.load`/`v.store` (`(imm-i k0)`, width 16) for Wasm32 `mchk` span coalescing, or return `nil`.
+(def xa-be-wasm-p3-mchk-vmem-imm (ins aff baff)
+  (let ((op (str (xa-air-inst-op ins))))
+    (if (not (or (equal op "v.load") (equal op "v.store")))
+      nil
+      (let* ((args (xa-air-inst-args ins)) (is-ld (equal op "v.load")))
+        (if (and (fx= (xa-list-len args) (if is-ld 3 4))
+                 (eq (xa-air-v-op-tag (nth 0 args)) 'imm-type)
+                 (eq (xa-air-v-op-tag (nth 1 args)) 'var)
+                 (eq (xa-air-v-op-tag (nth 2 args)) 'imm-i))
+          (let* ((k0 (xa-air-v-op-arg1 (nth 2 args)))
+                 (nb (xa-be-wasm-mchk-norm-base (str (xa-air-v-op-arg1 (nth 1 args))) k0 baff aff))
+                 (k (cdr nb)))
+            (if (and (>= k -1073741824) (<= (+ k 16) 1073741824))
+              (list (car nb) k 16 is-ld k0)
+              nil))
+          nil)))))
+
+;; True when local value-type list `ls` already contains valtype `vt`.
+(def- xa-be-wasm-p3-has-vt-p (ls vt)
+  (cond ((null ls) nil) ((fx= (car ls) vt) t) (t (xa-be-wasm-p3-has-vt-p (cdr ls) vt))))
+
+;; Match scalar load (`40..53`) with static `offset == 0` at head of `xs`, returning `(list after op align dbgs-rev)` or `nil`.
+(def- xa-be-wasm-p3-ca-load0 (xs)
+  (let ((nx (xa-be-wasm-pcp-next xs nil)))
+    (if (or (null nx) (pairp (car (car nx))))
+      nil
+      (let ((op2 (car (car nx))))
+        (if (or (fx< op2 40) (fx> op2 53))
+          nil
+          (let* ((u1 (xa-obj-wasm-pp-uleb (cdr (car nx)) 0 1))
+                 (u2 (xa-obj-wasm-pp-uleb (cdr u1) 0 1)))
+            (if (fx= (car u2) 0) (list (cdr u2) op2 (car u1) (cdr nx)) nil)))))))
+
+;; Pass 1 of static-address clustering: group `len >= 3` `i32.const A; load off=0` (`128 <= A <= 2^31-1`) into 128B buckets.
+(def- xa-be-wasm-p3-ca-scan (xs np prev-gssp forbid has-ns ulocs bks)
+  (if (null xs)
+    (cons ulocs bks)
+    (let ((x (car xs)))
+      (cond
+        ((pairp x)
+         (cond
+           ((eq (car x) 'dbg) (xa-be-wasm-p3-ca-scan (cdr xs) np prev-gssp forbid has-ns ulocs bks))
+           ((and (eq (car x) 'loc) (fx>= (car (cddr x)) np))
+            (xa-be-wasm-p3-ca-scan (cdr xs) np nil forbid has-ns (put ulocs (car (cddr x)) t) bks))
+           (t (xa-be-wasm-p3-ca-scan (cdr xs) np nil forbid has-ns ulocs bks))))
+        ((and (fx= x 35) (pairp (cdr xs)) (not (pairp (cadr xs))) (fx= (cadr xs) (xa-be-wasm-g-ssp)))
+         (xa-be-wasm-p3-ca-scan (cddr xs) np t forbid has-ns ulocs bks))
+        ((fx= x 65)
+         (let* ((cp (xa-obj-wasm-pp-copy-imm 65 (cdr xs) (list 65)))
+                (after (car cp))
+                (ln (xa-list-len (cdr cp)))
+                (ld (if (and (fx>= ln 3) (not prev-gssp)) (xa-be-wasm-p3-ca-load0 after) nil)))
+           (if (null ld)
+             (xa-be-wasm-p3-ca-scan after np nil forbid has-ns ulocs bks)
+             (let ((val (car (xa-be-wasm-peep-sleb (cdr xs) 0 1))))
+               (if (or (< val 128) (> val 2147483647)
+                       (xa-be-wasm-p3-const-skip-p 65 val after nil forbid has-ns))
+                 (xa-be-wasm-p3-ca-scan (nth 0 ld) np nil forbid has-ns ulocs bks)
+                 (let* ((bk (fxshr val 7)) (cur (get bks bk)) (sv (fx- ln 2)))
+                   (xa-be-wasm-p3-ca-scan (nth 0 ld) np nil forbid has-ns ulocs
+                     (put bks bk
+                       (if (null cur) (list val ln sv 1)
+                         (list (if (fx< val (nth 0 cur)) val (nth 0 cur))
+                               (if (fx< val (nth 0 cur)) ln (nth 1 cur))
+                               (fx+ (nth 2 cur) sv) (fx+ (nth 3 cur) 1)))))))))))
+        (t (xa-be-wasm-p3-ca-scan (xa-obj-wasm-pp-skip-imm x (cdr xs)) np nil forbid has-ns ulocs bks))))))
+
+;; Select top `cap` profitable 128B static-address base buckets deterministically via `xa-be-wasm-p3-hc-ins`.
+(def- xa-be-wasm-p3-ca-cands (ks bks min-net cap top)
+  (if (null ks)
+    top
+    (let* ((bk (car ks)) (e (get bks bk)) (min-a (nth 0 e)) (min-ln (nth 1 e))
+           (save (nth 2 e)) (cnt (nth 3 e))
+           (net (fx- save (fx+ min-ln 2))))
+      (xa-be-wasm-p3-ca-cands (cdr ks) bks min-net cap
+        (if (and (fx>= cnt 2) (fx>= net min-net))
+          (xa-be-wasm-p3-hc-ins (list net 65 bk (reverse (xa-obj-wasm-i32-const min-a nil)) min-a) top cap nil)
+          top)))))
+
+;; Assign `i32` base locals to selected static-address buckets: returns `(list bmap vts-fwd entry-rev)`.
+(def- xa-be-wasm-p3-ca-assign (cands vidx bmap vts-rev entry-rev)
+  (if (null cands)
+    (list bmap (reverse vts-rev) entry-rev)
+    (let ((it (car cands)))
+      (xa-be-wasm-p3-ca-assign (cdr cands) (fx+ vidx 1)
+        (put bmap (nth 2 it) (cons vidx (nth 4 it))) (cons 127 vts-rev)
+        (xa-cl3 'loc 33 vidx (xa-obj-wasm-bs (nth 3 it) entry-rev))))))
+
+;; Pass 2 of static-address clustering: rewrite `i32.const A; load off=0` -> `(loc 32 base); load off=(A - minA)`.
+;; Proof: `0 <= minA <= A <= 2^31-1` and `0 <= A - minA <= 127` => `u32(minA) + (A - minA) == u32(A) + 0` in Wasm `u33`.
+(def- xa-be-wasm-p3-ca-rw (xs prev-gssp forbid has-ns bmap acc)
+  (if (null xs)
+    acc
+    (let ((x (car xs)))
+      (cond
+        ((pairp x)
+         (xa-be-wasm-p3-ca-rw (cdr xs) (if (eq (car x) 'dbg) prev-gssp nil) forbid has-ns bmap (cons x acc)))
+        ((and (fx= x 35) (pairp (cdr xs)) (not (pairp (cadr xs))) (fx= (cadr xs) (xa-be-wasm-g-ssp)))
+         (xa-be-wasm-p3-ca-rw (cddr xs) t forbid has-ns bmap (cons (cadr xs) (cons 35 acc))))
+        ((fx= x 65)
+         (let* ((cp (xa-obj-wasm-pp-copy-imm 65 (cdr xs) (list 65)))
+                (after (car cp))
+                (enc-rev (cdr cp))
+                (ld (if (and (fx>= (xa-list-len enc-rev) 3) (not prev-gssp)) (xa-be-wasm-p3-ca-load0 after) nil)))
+           (if (null ld)
+             (xa-be-wasm-p3-ca-rw after nil forbid has-ns bmap (xa-append-fast enc-rev acc))
+             (let* ((val (car (xa-be-wasm-peep-sleb (cdr xs) 0 1)))
+                    (ent (if (or (< val 128) (> val 2147483647)
+                                 (xa-be-wasm-p3-const-skip-p 65 val after nil forbid has-ns))
+                           nil (get bmap (fxshr val 7))))
+                    (off (if (null ent) -1 (fx- val (cdr ent)))))
+               (if (and (not (null ent)) (fx>= off 0) (fx<= off 127))
+                 (xa-be-wasm-p3-ca-rw (nth 0 ld) nil forbid has-ns bmap
+                   (xa-obj-wasm-uleb off (xa-obj-wasm-uleb (nth 2 ld)
+                     (cons (nth 1 ld) (xa-obj-wasm-bs (reverse (nth 3 ld)) (xa-cl3 'loc 32 (car ent) acc))))))
+                 (xa-be-wasm-p3-ca-rw after nil forbid has-ns bmap (xa-append-fast enc-rev acc)))))))
+        (t
+         (let ((cp (xa-obj-wasm-pp-copy-imm x (cdr xs) (cons x acc))))
+           (xa-be-wasm-p3-ca-rw (car cp) nil forbid has-ns bmap (cdr cp))))))))
+
+;; Cluster `i32.const ADDR; load off=0` within 128B static-address windows into shared entry `i32` base locals (EH-free).
+(def xa-be-wasm-p3-cluster-addrs (crev np locals nspec size-p)
+  (let ((fwd (reverse crev)))
+    (if (or (and (null nspec) (xa-be-wasm-p3-has-frame-op-p fwd)) (xa-be-wasm-p3-has-eh-p fwd))
+      (cons crev locals)
+      (let* ((forbid (xa-be-wasm-p3-nspec-forbid nspec))
+             (has-ns (and (not (null nspec)) (not (eq (nth 0 nspec) 'noframe))))
+             (sc (xa-be-wasm-p3-ca-scan fwd np nil forbid has-ns (map) (map)))
+             (u (map-len (car sc)))
+             (budget (xa-be-wasm-p3-loc-budget fwd np nspec u)))
+        (if (or (fx<= budget 0) (fx= (map-len (cdr sc)) 0)
+                (and (not size-p) (fx>= (fx+ np u) 12) (xa-be-wasm-p3-has-loop-p fwd)))
+          (cons crev locals)
+          (let* ((has-i32 (xa-be-wasm-p3-has-vt-p locals 127))
+                 (min-net (fx+ (if size-p 2 4) (if has-i32 0 2)))
+                 (cap (let ((m (if size-p 6 4))) (if (fx< budget m) budget m)))
+                 (cands (xa-be-wasm-p3-ca-cands (map-keys (cdr sc)) (cdr sc) min-net cap nil)))
+            (if (null cands)
+              (cons crev locals)
+              (let ((asgn (xa-be-wasm-p3-ca-assign cands (fx+ np (xa-obj-wasm-len locals)) (map) nil nil)))
+                (cons (xa-be-wasm-p3-ca-rw fwd nil forbid has-ns (nth 0 asgn) (nth 2 asgn))
+                  (xa-append-fast locals (nth 1 asgn)))))))))))
+
+;; True when raw opcode `op` is a control-flow or call barrier for intra-BB `local.get V; i32.wrap_i64` CSE.
+(def- xa-be-wasm-p3-wc-bar-p (op)
+  (or (fx= op 0) (and (fx>= op 2) (fx<= op 9)) (and (fx>= op 11) (fx<= op 19)) (fx= op 24) (fx= op 25)))
+
+;; Commit current contiguous wrap run `(cur-pos, cur-cnt)` into `(list good tot-save tot-ops)` when `cur-cnt >= min-k`.
+(def- xa-be-wasm-p3-wc-flush (cur-pos cur-cnt min-k good tot-save tot-ops)
+  (if (fx>= cur-cnt min-k)
+    (list (put good cur-pos cur-cnt) (fx+ tot-save (fx- cur-cnt 3)) (fx+ tot-ops (fx- cur-cnt 1)))
+    (list good tot-save tot-ops)))
+
+;; Pass 1 of intra-BB `local.get V; i32.wrap_i64` CSE: find contiguous runs `>= min-k` and count used locals `>= np`.
+(def- xa-be-wasm-p3-wc-scan (xs np pos cur-v cur-pos cur-cnt min-k ulocs good tot-save tot-ops)
+  (if (null xs)
+    (let ((fl (xa-be-wasm-p3-wc-flush cur-pos cur-cnt min-k good tot-save tot-ops)))
+      (list ulocs (nth 0 fl) (nth 1 fl) (nth 2 fl)))
+    (let ((x (car xs))
+          (p1 (fx+ pos 1)))
+      (cond
+        ((pairp x)
+         (cond
+           ((eq (car x) 'dbg)
+            (xa-be-wasm-p3-wc-scan (cdr xs) np pos cur-v cur-pos cur-cnt min-k ulocs good tot-save tot-ops))
+           ((eq (car x) 'loc)
+            (let* ((op (cadr x))
+                   (v (car (cddr x)))
+                   (ul2 (if (fx>= v np) (put ulocs v t) ulocs)))
+              (cond
+                ((fx= op 32)
+                 (let ((nx (xa-be-wasm-pcp-next (cdr xs) nil)))
+                   (if (and (not (null nx)) (not (pairp (car (car nx)))) (fx= (car (car nx)) 167))
+                     (if (fx= v cur-v)
+                       (xa-be-wasm-p3-wc-scan (cdr (car nx)) np p1 cur-v cur-pos (fx+ cur-cnt 1) min-k ul2 good tot-save tot-ops)
+                       (let ((fl (xa-be-wasm-p3-wc-flush cur-pos cur-cnt min-k good tot-save tot-ops)))
+                         (xa-be-wasm-p3-wc-scan (cdr (car nx)) np p1 v pos 1 min-k ul2 (nth 0 fl) (nth 1 fl) (nth 2 fl))))
+                     (xa-be-wasm-p3-wc-scan (cdr xs) np p1 cur-v cur-pos cur-cnt min-k ul2 good tot-save tot-ops))))
+                ((fx= v cur-v)
+                 (let ((fl (xa-be-wasm-p3-wc-flush cur-pos cur-cnt min-k good tot-save tot-ops)))
+                   (xa-be-wasm-p3-wc-scan (cdr xs) np p1 -1 -1 0 min-k ul2 (nth 0 fl) (nth 1 fl) (nth 2 fl))))
+                (t
+                 (xa-be-wasm-p3-wc-scan (cdr xs) np p1 cur-v cur-pos cur-cnt min-k ul2 good tot-save tot-ops)))))
+           (t
+            (let ((fl (xa-be-wasm-p3-wc-flush cur-pos cur-cnt min-k good tot-save tot-ops)))
+              (xa-be-wasm-p3-wc-scan (cdr xs) np p1 -1 -1 0 min-k ulocs (nth 0 fl) (nth 1 fl) (nth 2 fl))))))
+        ((xa-be-wasm-p3-wc-bar-p x)
+         (let ((fl (xa-be-wasm-p3-wc-flush cur-pos cur-cnt min-k good tot-save tot-ops)))
+           (xa-be-wasm-p3-wc-scan (xa-obj-wasm-pp-skip-imm x (cdr xs)) np p1 -1 -1 0 min-k ulocs (nth 0 fl) (nth 1 fl) (nth 2 fl))))
+        (t
+         (xa-be-wasm-p3-wc-scan (xa-obj-wasm-pp-skip-imm x (cdr xs)) np p1 cur-v cur-pos cur-cnt min-k ulocs good tot-save tot-ops))))))
+
+;; Pass 2 of intra-BB `local.get V; i32.wrap_i64` CSE: reuse one shared `i32` scratch local `wloc` across committed runs.
+(def- xa-be-wasm-p3-wc-rw (xs pos wloc act-v good acc)
+  (if (null xs)
+    acc
+    (let ((x (car xs)) (p1 (fx+ pos 1)))
+      (cond
+        ((pairp x)
+         (cond
+           ((eq (car x) 'dbg) (xa-be-wasm-p3-wc-rw (cdr xs) pos wloc act-v good (cons x acc)))
+           ((eq (car x) 'loc)
+            (let ((op (cadr x)) (v (car (cddr x))))
+              (if (fx= op 32)
+                (let ((nx (xa-be-wasm-pcp-next (cdr xs) nil)))
+                  (if (and (not (null nx)) (not (pairp (car (car nx)))) (fx= (car (car nx)) 167))
+                    (cond
+                      ((not (null (get good pos)))
+                       (xa-be-wasm-p3-wc-rw (cdr (car nx)) p1 wloc v good
+                         (xa-cl3 'loc 34 wloc (cons 167 (xa-obj-wasm-bs (reverse (cdr nx)) (xa-cl3 'loc 32 v acc))))))
+                      ((fx= v act-v)
+                       (xa-be-wasm-p3-wc-rw (cdr (car nx)) p1 wloc v good
+                         (xa-obj-wasm-bs (reverse (cdr nx)) (xa-cl3 'loc 32 wloc acc))))
+                      (t
+                       (xa-be-wasm-p3-wc-rw (cdr (car nx)) p1 wloc -1 good
+                         (cons 167 (xa-obj-wasm-bs (reverse (cdr nx)) (xa-cl3 'loc 32 v acc))))))
+                    (xa-be-wasm-p3-wc-rw (cdr xs) p1 wloc act-v good (cons x acc))))
+                (xa-be-wasm-p3-wc-rw (cdr xs) p1 wloc (if (fx= v act-v) -1 act-v) good (cons x acc)))))
+           (t (xa-be-wasm-p3-wc-rw (cdr xs) p1 wloc -1 good (cons x acc)))))
+        ((xa-be-wasm-p3-wc-bar-p x)
+         (let ((cp (xa-obj-wasm-pp-copy-imm x (cdr xs) (cons x acc))))
+           (xa-be-wasm-p3-wc-rw (car cp) p1 wloc -1 good (cdr cp))))
+        (t
+         (let ((cp (xa-obj-wasm-pp-copy-imm x (cdr xs) (cons x acc))))
+           (xa-be-wasm-p3-wc-rw (car cp) p1 wloc act-v good (cdr cp))))))))
+
+;; Reuse one `i32` scratch local across straight-line `local.get V; i32.wrap_i64` runs (`>=3` at `-O2`, `>=4` & net-shrink at `-Os`).
+(def xa-be-wasm-p3-wrap-cse (crev np locals nspec size-p)
+  (let ((fwd (reverse crev)))
+    (if (or (and (null nspec) (xa-be-wasm-p3-has-frame-op-p fwd)) (xa-be-wasm-p3-has-eh-p fwd))
+      (cons crev locals)
+      (let* ((min-k (if size-p 4 3))
+             (sc (xa-be-wasm-p3-wc-scan fwd np 0 -1 -1 0 min-k (map) (map) 0 0))
+             (budget (xa-be-wasm-p3-loc-budget fwd np nspec (map-len (nth 0 sc))))
+             (has-i32 (xa-be-wasm-p3-has-vt-p locals 127))
+             (need-save (if has-i32 1 3)))
+        (if (or (fx<= budget 0) (fx<= (nth 3 sc) 0)
+                (and (fx< (nth 2 sc) need-save)
+                     (or size-p (not has-i32) (fx< (nth 3 sc) 4))))
+          (cons crev locals)
+          (let ((wloc (fx+ np (xa-obj-wasm-len locals))))
+            (cons (xa-be-wasm-p3-wc-rw fwd 0 wloc -1 (nth 1 sc) nil)
+              (xa-append-fast locals (list 127)))))))))
+
+;; Patch outlined `'pro` prologue `i32.const old-rb; i32.const n; call (pf|pfv)` (+ alloca `i32.sub` if `has-al`), fail-closed.
+(def- xa-be-wasm-p3-pn-pro (xs old-rb new-rb pf pfv has-al pcnt acc)
+  (cond
+    ((null xs) (if (fx= pcnt 1) acc nil))
+    ((pairp (car xs))
+     (if (and (eq (car (car xs)) 'call) (fx= (nth 1 (car xs)) 16)
+              (or (fx= (nth 2 (car xs)) pf) (and (not (null pfv)) (fx= (nth 2 (car xs)) pfv))))
+       nil
+       (xa-be-wasm-p3-pn-pro (cdr xs) old-rb new-rb pf pfv has-al pcnt (cons (car xs) acc))))
+    ((fx= (car xs) 65)
+     (let ((m2 (xa-be-wasm-pn-i32 xs old-rb nil)))
+       (if (null m2)
+         (let ((cp (xa-obj-wasm-pp-copy-imm 65 (cdr xs) (cons 65 acc))))
+           (xa-be-wasm-p3-pn-pro (car cp) old-rb new-rb pf pfv has-al pcnt (cdr cp)))
+         (let* ((sk3 (xa-be-wasm-pn-dbg (car m2) nil)) (r3 (car sk3))
+                (sl3 (if (and (pairp r3) (not (pairp (car r3))) (fx= (car r3) 65)) (xa-be-wasm-peep-sleb (cdr r3) 0 1) nil))
+                (m4a (if (null sl3) nil (xa-be-wasm-pn-call (cdr sl3) pf nil)))
+                (m4b (if (or (not (null m4a)) (null sl3) (null pfv)) nil (xa-be-wasm-pn-call (cdr sl3) pfv nil)))
+                (m4 (if (not (null m4a)) m4a m4b)) (cf (if (not (null m4a)) pf pfv)))
+           (if (null m4)
+             (let ((cp (xa-obj-wasm-pp-copy-imm 65 (cdr xs) (cons 65 acc))))
+               (xa-be-wasm-p3-pn-pro (car cp) old-rb new-rb pf pfv has-al pcnt (cdr cp)))
+             (let ((a4 (xa-cl3 'call 16 cf (xa-obj-wasm-bs (reverse (cdr m4)) (xa-obj-wasm-i32-const (car sl3) (xa-obj-wasm-bs (reverse (cdr sk3)) (xa-obj-wasm-i32-const new-rb (xa-obj-wasm-bs (reverse (cdr m2)) acc))))))))
+               (if (not has-al)
+                 (xa-be-wasm-p3-pn-pro (car m4) old-rb new-rb pf pfv has-al (fx+ pcnt 1) a4)
+                 (let* ((sk5 (xa-be-wasm-pn-dbg (car m4) a4)) (r5 (car sk5))
+                        (has-t (and (pairp r5) (pairp (car r5)) (eq (car (car r5)) 'loc) (fx= (nth 1 (car r5)) 34)))
+                        (m6 (xa-be-wasm-pn-i32 (if has-t (cdr r5) r5) old-rb (if has-t (cons (car r5) (cdr sk5)) (cdr sk5))))
+                        (sk7 (if (null m6) nil (xa-be-wasm-pn-dbg (car m6) nil)))
+                        (r7 (if (null sk7) nil (car sk7))))
+                   (if (and (pairp r7) (not (pairp (car r7))) (fx= (car r7) 107))
+                     (xa-be-wasm-p3-pn-pro (cdr r7) old-rb new-rb pf pfv has-al (fx+ pcnt 1)
+                       (cons 107 (xa-obj-wasm-bs (reverse (cdr sk7)) (xa-obj-wasm-i32-const new-rb (cdr m6)))))
+                     nil)))))))))
+    (t (let ((cp (xa-obj-wasm-pp-copy-imm (car xs) (cdr xs) (cons (car xs) acc))))
+         (xa-be-wasm-p3-pn-pro (car cp) old-rb new-rb pf pfv has-al pcnt (cdr cp))))))
+
+;; Try refining `nat` frame reservation in `crev` for exact var count `3*np + nloc`; returns `nil` on anchor mismatch.
+(def xa-be-wasm-p3-patch-nat (crev np nloc spec)
+  (if (or (null spec) (eq (nth 0 spec) 'noframe))
+    crev
+    (let* ((kind (nth 0 spec))
+           (old-nat (nth 1 spec))
+           (e0 (xa-be-wasm-native-reserve (fx+ (fx* 3 np) nloc)))
+           (exact-nat (if (and (eq kind 'ssp) (not (null (nth 4 spec))) (numberp (nth 6 spec)) (fx> (nth 6 spec) 0) (fx<= e0 (nth 6 spec))) 0 e0)))
+      (cond
+        ((fx= exact-nat old-nat) crev)
+        ((eq kind 'ssp) (xa-be-wasm-pn-ssp (reverse crev) old-nat exact-nat (nth 4 spec) (nth 5 spec) 0 nil))
+        ((eq kind 'pro-in) (let ((rb0 (nth 3 spec)) (fb (nth 2 spec)))
+          (xa-be-wasm-pn-pro-in (reverse crev) (fx+ fb (fx+ rb0 old-nat)) (fx+ fb (fx+ rb0 exact-nat)) (fx+ rb0 old-nat) (fx+ rb0 exact-nat) -1 nil)))
+        ((eq kind 'pro) (xa-be-wasm-p3-pn-pro (reverse crev) (fx+ (nth 3 spec) old-nat) (fx+ (nth 3 spec) exact-nat) (nth 4 spec) (nth 5 spec) (nth 6 spec) 0 nil))
+        (t nil)))))

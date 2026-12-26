@@ -189,6 +189,7 @@
       "tests/multi_target/optimizer/w4rd_x64_opt_parity_test.aln"
       "tests/multi_target/optimizer/w4re_x64_opt_parity_test.aln"
       "tests/multi_target/optimizer/w4rf_x64_opt_parity_test.aln"
+      "tests/multi_target/optimizer/w4ud_wasm_opt_parity_test.aln"
       "tests/multi_target/codegen/x64_uarch_codegen_test.aln"
       "tests/multi_target/runtime/gc_los_nonmoving_test.aln"
       "tests/multi_target/runtime/rt_hamt_str_perf_test.aln"

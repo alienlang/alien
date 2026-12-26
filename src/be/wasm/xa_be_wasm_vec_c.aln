@@ -1,5 +1,17 @@
 ;;; src/be/wasm/xa_be_wasm_vec_c.aln -- Wasm32 SIMD128 fused load-splat (`v128.load32_splat` / `v128.load64_splat`) lowering.
 
+;; Check the second 16-byte `v.store` at `u32(ti) + mo + 16` after store 0 commits, reusing `ti` and `memarg = mo + 16`.
+(def xa-be-wasm-vpair-st1-addr (ti mo fx mc acc)
+  (let* ((rel-p (xa-be-wasm-o mc "reloc"))
+         (ioff (if (or rel-p (xa-be-wasm-try-noeh-p mc)) nil (xa-be-wasm-fn-info "__wasm_chk16_off" mc)))
+         (a0 (xa-obj-wasm-op 173 (xa-obj-wasm-local-get ti acc))))
+    (cond
+      ((not (null ioff)) (list (xa-obj-wasm-call (nth 0 ioff) (xa-obj-wasm-i64-const (- 4080 mo) a0)) mc (fx+ mo 16)))
+      (rel-p (list (xa-be-wasm-chk-addr 16 fx mc (cons 124 (xa-obj-wasm-i64-const (fx+ mo 16) a0))) mc 0))
+      (t (list (->> a0 (xa-obj-wasm-i64-const (- 4080 mo)) (xa-obj-wasm-op 125)
+                 (xa-be-wasm-chk-limit-fx 16 fx) (xa-be-wasm-oob-br) (xa-obj-wasm-local-get ti))
+           mc (fx+ mo 16))))))
+
 ;; True when `ins0` (`l.load`/`l.loadx` `f32`/`f64`) and `ins1` (`v.broadcast` `(vec f32 4)`/`(vec f64 2)`) fuse into
 ;; native Wasm32 SIMD128 `v128.load32_splat` / `v128.load64_splat` (`d0` single-use, non-shadow-rooted, non-slotted).
 (def xa-be-wasm-vpair-load-splat-p (ins0 ins1 uses srm slots)
@@ -30,11 +42,9 @@
        (let* ((k (xa-air-v-op-arg1 off)) (r (xa-be-wasm-unchecked-addr base k fx mc acc)))
          (list (car r) (cdr r) (xa-be-wasm-unchecked-moff k))))
       ((and (not (null spans)) (not (null (get spans key))))
-       (let* ((sp (get spans key)) (r (xa-be-wasm-span-addr base (car sp) (cdr sp) fx mc acc)))
-         (list (car r) (cdr r) (+ 4096 (- (xa-air-v-op-arg1 off) (car sp))))))
+       (xa-be-wasm-p3-span-or base (get spans key) off fx mc acc))
       ((xa-be-wasm-inline-mem-p bi fx mc)
-       (let ((r (xa-be-wasm-addr-inline base off nb fx mc acc)))
-         (list (car r) (cdr r) (xa-be-wasm-moff off))))
+       (xa-be-wasm-p3-inline-or base off nb fx mc acc))
       (t
        (let ((r (xa-be-wasm-addr-b base off nb fx mc acc)))
          (list (car r) (cdr r) (xa-be-wasm-moff off)))))))

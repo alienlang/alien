@@ -1166,6 +1166,31 @@
       ((and (fx= (xa-list-len big) 200) (equal (at (nth 0 big) 0) "v0") (equal (at (nth 199 big) 0) "v199"))
        "dwl-resolve-shadows N=200 order selftest failed"))))
 
+;; Direct production-path selftest of `xa-be-wasm-finish-one`: verifies (a) matching `'pro` patch keeps `wrap-cse` local
+;; and transforms reservation `256 -> 176`, (b) `nspec=nil` retry leaves unmatched `272` unchanged, (c) fail-closed growth.
+(def xa-be-wasm-st-finish-one-checks () -> bool !try
+  (let* ((tail '(65 2 16 8 32 0 167 65 1 54 2 0 32 0 167 65 2 54 2 4 32 0 167 65 3 54 2 8
+                 32 0 167 65 4 54 2 12 32 0 167 65 5 54 2 16 32 0 167 65 6 54 2 20))
+         (rev-m (reverse (xa-append-fast '(65 128 2) tail)))
+         (rev-u (reverse (xa-append-fast '(65 144 2) tail)))
+         (w4u (list (map) t nil nil nil))
+         (r-m (list "f_match" '(126) nil nil rev-m '(pro 256 0 0 8 9 nil)))
+         (r-ok (list "f_retry" '(126) nil nil rev-u '(pro 256 0 0 8 9 nil)))
+         (r-bad (list "f_grow" '(126) nil nil rev-u '(pro 144 0 0 8 9 nil)))
+         (res-m (xa-be-wasm-finish-one r-m 0 (map) nil 0 nil nil w4u nil t))
+         (res-ok (xa-be-wasm-finish-one r-ok 0 (map) nil 0 nil nil w4u nil t))
+         (fwd-m (reverse (nth 2 res-m)))
+         (fwd-ok (reverse (nth 2 res-ok)))
+         (res-bad (xa-try (lambda () (xa-be-wasm-finish-one r-bad 0 (map) nil 0 nil nil w4u nil t)))))
+    (and (fx= (nth 0 res-m) 0) (equal (nth 1 res-m) '(127))
+         (xa-be-wasm-st-bytes-pfx-p fwd-m '(65 176 1 65 2 (call 16 8)))
+         (not (xa-be-wasm-st-bytes-has-p fwd-m '(65 128 2)))
+         (fx= (nth 0 res-ok) 0) (null (nth 1 res-ok))
+         (xa-be-wasm-st-bytes-pfx-p fwd-ok '(65 144 2 65 2 (call 16 8)))
+         (not (xa-be-wasm-st-bytes-has-p fwd-ok '(65 176 1)))
+         (eq (at res-bad 0) 'err)
+         (fx>= (string-find (str (at res-bad 1)) "unpatchable native stack reserve growth" 0) 0))))
+
 ;; CLI self-test (`alien-compiler --call xa-be-wasm-p4-selftest-cli`) verifying indexed check skip, mixed-width guard,
 ;; compile-time shadow-stack capacity fail-closed check, peephole `prev-bool` soundness, and strict immutable dedup.
 (def xa-be-wasm-p4-selftest-cli () (!io !try)
@@ -1179,6 +1204,8 @@
          (_3 (xa-be-wasm-q-check-cap 20000 mc-def))
          (_4 (xa-be-wasm-p6-peep-dedup-selftest))
          (_5 (xa-be-wasm-liveness-bigo-selftest))
+         (_6 (if (xa-be-wasm-st-finish-one-checks) t (error "xa-be-wasm-st-finish-one-checks failed")))
+         (_7 (if (xa-be-wasm-vpair-st1-selftest) t (error "xa-be-wasm-vpair-st1-selftest failed")))
          (r-cmp (xa-try (lambda () (xa-be-wasm-q-check-cap 20000 mc-cmp))))
          (r-def (xa-try (lambda () (xa-be-wasm-q-check-cap 150000 mc-def))))
          (r-sc (xa-try (lambda () (xa-obj-wasm-pp-copy-imm 253 '(128 2 99) nil))))
@@ -2955,4 +2982,5 @@
          (equal (xa-be-wasm-peep-opt-o '(2 64 2 64 2 64 32 0 13 1 32 0 13 0 18 32 11 12 1 11 65 0 11) 1 nil) '(2 64 2 64 2 64 32 0 13 1 32 0 13 0 18 32 11 12 1 11 65 0 11))
          (equal (xa-be-wasm-pcp-ext-o '(15 (loc 32 0)) 1 nil 1 nil) '(15 (loc 32 0)))
          (equal (xa-be-wasm-pcp-ext-o '(11 0 13 69 11 0 65 5 1 65 127 4 (loc 32 0) 64 2) 1 nil 0 nil) '(11 0 13 69 11 0 65 5 1 65 127 4 (loc 32 0) 64 2))
-         (equal (xa-be-wasm-pcp-ext '(11 (loc 33 4) (loc 32 3) 64 4 83 0 66 (loc 34 3) (loc 34 2) 11 (call 16 0) 64 4 69 69 69 69 69 69 69 69) 2 nil 0) '(11 (loc 33 4) (loc 32 2) 64 4 83 0 66 (loc 34 2) 11 (call 16 0) 64 4)))))
+         (equal (xa-be-wasm-pcp-ext '(11 (loc 33 4) (loc 32 3) 64 4 83 0 66 (loc 34 3) (loc 34 2) 11 (call 16 0) 64 4 69 69 69 69 69 69 69 69) 2 nil 0) '(11 (loc 33 4) (loc 32 2) 64 4 83 0 66 (loc 34 2) 11 (call 16 0) 64 4))
+         (xa-be-wasm-wave4ud-selftest))))

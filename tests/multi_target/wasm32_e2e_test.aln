@@ -114,7 +114,7 @@
 (def- w3-repeat ((s str) (n i64) (acc str)) -> str
   (if (<= n 0) acc (w3-repeat s (- n 1) (cat acc s))))
 
-;; One recursive export whose frame stages s list arguments, so a 1200-deep call overflows the shadow stack.
+;; One recursive export whose frame stages s list arguments, so a deep call overflows the shadow stack.
 (def- w3-boom-src ((s i64)) -> str
   (let ((nm (cat "boom" (str s))))
     (cat "(def " nm " ((n i64) (x any)) -> i64 (if (<= n 0) 0 (let ((r (" nm " (- n 1) (cons n x))) (xs (list"
@@ -165,7 +165,7 @@
        "  for (let i = 0; i < 50000; i++) assert.equal(e.c_str_len(100), 0n);\n"
        "  assert(lastErr().includes('Memory access out of bounds'), lastErr()); assert.equal(e.c_mk_list(10n), 10n);\n"
        "  for (const f of [e.c_boom118, e.c_boom119, e.c_boom120, e.c_boom133]) for (let k = 0; k < 3; k++) {\n"
-       "    assert.equal(f(1200n, 0n), 0n); assert(lastErr().includes('Stack overflow'), lastErr());\n"
+       "    assert.equal(f(10000n, 0n), 0n); assert(lastErr().includes('Stack overflow'), lastErr());\n"
        "    assert.equal(e.c_mk_list(10n), 10n);\n"
        "  }\n"
        "  assert.equal(e.do_big(1000000000000n), 0n); const mem1 = e.memory.buffer.byteLength;\n"
