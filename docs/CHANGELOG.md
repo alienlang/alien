@@ -1030,6 +1030,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   tensors, with a minimal UInt8 stream encoder. The [mechanically extracted proof suite](../bench/verify/arrow_ipc_checked/)
   uses a clean-room checked-codec methodology inspired by [anthropics/rattle](https://github.com/anthropics/rattle).
 
+- **AArch64 Runtime Poly, OTel, and R5 Media Optimizations (`src/air/rt/xa_air_rt_w1_data_poly.aln`, `src/air/rt/xa_air_rt_w1_otel.aln`, `src/air/rt/xa_air_rt_w1_r5.aln`)**:
+  - Vectorized AArch64 NEON fast paths for `quote_bytes`, `fmt_sym`, `sfind_twoway`, `beam_step_chk`, base-10^9 `big_to_str`, OTel `bag_valid`/`ts_valid`/`copy_a64`/`zero_a64`/`ring_push`/`span_end` (keeping single-copy-atomic `load-acq i64` shard scans), and R5 `idct8x8`/`fdct8x8_sw`/`color420`/`vp8_fancy`/`resize_row_ext`/`vp8_p0_row`/`vp8l_xform`/`vp8_lpf_line`.
+  - Reclaimed ~80 KiB of compiler RW `.bss` (~33.5 KiB net RW segment reduction) via compact string-parsed AArch64 routine builders with `+0 B` AArch64 `-Os` delta and `0` x86-64 template drift.
+  - Added `tests/multi_target/aarch64/a64_rt_poly_otel_r5_test.aln` verifying cross-target parity across `-O1`, `-O2 --verify-ir`, `-Os`, `GC64K`, `ALIEN_NO_HW_MEDIA=1` SW fallback, and `--otel`.
 - **AArch64 Runtime IO, FD, Buffer, Checksum, and PAL Fast Paths (`src/air/rt/xa_air_rt_w1_sys_io.aln`, `src/air/rt/xa_air_rt_w1_fd.aln`, `src/air/rt/xa_air_rt_pal.aln`)**:
   - Added Linux AArch64 `lseek`/`pread64` + NEON `\n` scanning in `read-line`, 64B/32B/16B NEON NUL validation, single-load `u8-vec-u56-at`, frameless nursery FBIP `u8-vec-set-u{16,32,56,64}` fast paths, and 128B/iter paired `ldp`/`stp q` `u8` copy/fill/blit2d loops.
   - Fixed AArch64 `rt_crc32_ieee_raw` hardware dispatch (`f & 2` PMULL gate), added inline `<= 64 B` CRC32C and direct `rt_adler32_hw` tailcalls, and vectorized AArch64 PAL `rt_lib_ffi_{find_byte,memeq,memcpy,memset}` and `rt_mut_bytes_{fill,copy_from}` while shrinking compiler RW `.bss` by 7.1 KiB (`+0 B` AArch64 `-Os`).
