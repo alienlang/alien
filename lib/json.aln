@@ -26,7 +26,9 @@
           strbuf-push-json-i64! strbuf-push-json-field-i64!
           strbuf-push-json-field-str-open! strbuf-push-json-field-slice-open! strbuf-push-json-field-bool!
           json-i64-len json-escaped-slice-rem
-          parse-array-item parse-unique parse-unique-array-item parse-capped parse-unique-capped parse-range parse-range-vals stringify-lines stringify-shape stringify-line-into try-stringify-line-into try-stringify-line-trusted)
+          parse-array-item parse-unique parse-unique-array-item parse-capped parse-unique-capped parse-range parse-range-vals stringify-lines stringify-shape stringify-line-into try-stringify-line-into try-stringify-line-trusted try-stringify-capped try-stringify-line-capped-into
+          parse-batch-par json-parse-batch-par parse-batch-opts-par json-parse-batch-opts-par
+          stringify-batch-par json-stringify-batch-par)
   (import json_scan :as scan)
 
   ;; Parsed arrays and objects retain the existing raw heterogeneous container ABI.
@@ -1701,4 +1703,247 @@
 
   ;; Cold helper converting prefix vector vs into reversed list for obj-arr-end (0 hot-path alloc/code).
   (def- (vec-to-rev-list v) ((vs (vec v)) (i i64) (n i64) (acc (list v))) -> (list v)
-    (if (fx>= i n) acc (vec-to-rev-list vs (fx+ i 1) n (cons (vec-ref vs i) acc)))))
+    (if (fx>= i n) acc (vec-to-rev-list vs (fx+ i 1) n (cons (vec-ref vs i) acc))))
+
+  ;; === Wave-Bounded Parallel JSON Batch Parse & Stringify ===
+
+  ;; Clamp requested batch worker thread count to [1, 16].
+  (def- batch-clamp-threads ((threads i64)) -> i64
+    (cond ((fx<= threads 1) 1) ((fx> threads 16) 16) (t threads)))
+
+  ;; Fill reversed list of pairs into fresh affine vector, padding 2..3 ranges to 4 with (0 . 0) sentinels.
+  (def- batch-fill-ranges ((rs (list (pair i64 i64))) (dst (!vec (pair i64 i64))) (idx i64)) -> (vec (pair i64 i64))
+    (if (fx< idx 0) (let ((done dst)) done) (batch-fill-ranges (cdr rs) (put dst idx (car rs)) (fx- idx 1))))
+
+  ;; Partition [lo..hi) into k even ranges, padding 2..3 active ranges to length 4 for real T=2/3 pmap-vec concurrency.
+  (def- batch-make-ranges ((lo i64) (hi i64) (k i64) (j i64) (acc (list (pair i64 i64)))) -> (vec (pair i64 i64))
+    (if (fx>= j k)
+      (let* ((want (if (and (fx>= k 2) (fx< k 4)) 4 k))
+             ((dst (!vec (pair i64 i64))) (vec-make want (cons 0 0))))
+        (batch-fill-ranges acc dst (fx- k 1)))
+      (let* ((span (fx- hi lo))
+             (r0 (fx+ lo (fx/ (fx* j span) k)))
+             (r1 (fx+ lo (fx/ (fx* (fx+ j 1) span) k))))
+        (batch-make-ranges lo hi k (fx+ j 1) (cons (cons r0 r1) acc)))))
+
+  ;; Advance wave end whi from i up to at most max-docs items and max-bytes total document bytes.
+  (def- batch-wave-end ((docs (vec str)) (i i64) (n i64) (max-docs i64) (max-bytes i64) (cnt i64) (bs i64)) -> i64
+    (if (or (fx>= i n) (fx>= cnt max-docs)) i
+      (let ((nb (fx+ bs (string-length (vec-ref docs i)))))
+        (if (and (fx> cnt 0) (fx> nb max-bytes)) i
+          (batch-wave-end docs (fx+ i 1) n max-docs max-bytes (fx+ cnt 1) nb)))))
+
+  ;; Parse slice docs[i..hi) sequentially into dst[0..hi-lo), returning (t . dst) or (nil . "JSON batch parse error ...").
+  (def- (parse-batch-slice v) ((docs (vec str)) (lo i64) (i i64) (hi i64) (cap i64) (dst (!vec v)))
+      -> (pair bool (pair str (vec v)))
+    (if (fx>= i hi)
+      (cons t (cons "" (let ((done dst)) done)))
+      (let ((s (vec-ref docs i)))
+        (if (fx>= cap 128)
+          (bind ((ok bool) val) (parse-range-vals s 0 (string-length s))
+            (if ok
+              (parse-batch-slice docs lo (fx+ i 1) hi cap (put dst (fx- i lo) (json-node val)))
+              (cons nil (cons (cat "JSON batch parse error at index " (str i) ": " (json-node val)) (vec)))))
+          (let ((pr (parse-capped s cap)))
+            (if (car pr)
+              (parse-batch-slice docs lo (fx+ i 1) hi cap (put dst (fx- i lo) (json-node (cdr pr))))
+              (cons nil (cons (cat "JSON batch parse error at index " (str i) ": " (json-node (cdr pr))) (vec)))))))))
+
+  ;; Copy slice src[0..cn) into dst[out-i..out-i+cn).
+  (def- (batch-copy-vec v) ((src (vec v)) (i i64) (cn i64) (dst (!vec v)) (out-i i64)) -> (!vec v)
+    (if (fx>= i cn) dst (batch-copy-vec src (fx+ i 1) cn (put dst out-i (vec-ref src i)) (fx+ out-i 1))))
+
+  ;; Return the first error string among parts[j..k), or "" if all succeeded.
+  (def- (batch-first-err v) ((parts (vec (pair bool (pair str (vec v))))) (j i64) (k i64)) -> str
+    (if (fx>= j k) ""
+      (let ((p (vec-ref parts j)))
+        (if (car p) (batch-first-err parts (fx+ j 1) k) (car (cdr p))))))
+
+  ;; Copy validated parallel wave parts[j..k) into dst starting at out-i in strict index order.
+  (def- (batch-install-ok v) ((parts (vec (pair bool (pair str (vec v))))) (j i64) (k i64)
+                              (dst (!vec v)) (out-i i64)) -> (!vec v)
+    (if (fx>= j k) dst
+      (let* ((cv (cdr (cdr (vec-ref parts j)))) (cn (vec-len cv)))
+        (batch-install-ok parts (fx+ j 1) k (batch-copy-vec cv 0 cn dst out-i) (fx+ out-i cn)))))
+
+  ;; Run wave-bounded parallel JSON batch parsing across docs[i..n) into dst.
+  (def- (parse-batch-waves v) ((docs (vec str)) (i i64) (n i64) (cap i64) (tw i64) (dst (!vec v)))
+      -> (ParseResult (vec v))
+    (if (fx>= i n)
+      (cons t (let ((done dst)) done))
+      (let* ((whi (batch-wave-end docs i n 2048 1048576 0 0))
+             (cnt (fx- whi i))
+             (k (if (fx< cnt tw) cnt tw)))
+        (if (fx<= k 1)
+          (let ((p0 (parse-batch-slice docs i i whi cap (vec-make cnt (json-node nil)))))
+            (if (car p0)
+              (parse-batch-waves docs whi n cap tw (batch-copy-vec (cdr (cdr p0)) 0 cnt dst i))
+              (cons nil (json-node (car (cdr p0))))))
+          (let* ((ranges (batch-make-ranges i whi k 0 nil))
+                 (parts (pmap-vec
+                          (lambda ((rg (pair i64 i64))) -> (pair bool (pair str (vec v)))
+                            (let ((lo (car rg)) (hi (cdr rg)))
+                              (if (fx>= lo hi)
+                                (cons t (cons "" (vec)))
+                                (parse-batch-slice docs lo lo hi cap (vec-make (fx- hi lo) (json-node nil))))))
+                          ranges))
+                 (err (batch-first-err parts 0 k)))
+            (if (fx> (string-length err) 0)
+              (cons nil (json-node err))
+              (parse-batch-waves docs whi n cap tw (batch-install-ok parts 0 k dst i))))))))
+
+  ;; Parse a vector of JSON strings in parallel under nesting cap (0..128), returning (t . #(vals...)) or first error.
+  (def (parse-batch-opts-par v) ((docs (vec str)) (max-depth i64) (threads i64)) -> (ParseResult (vec v))
+    (let ((n (vec-len docs)) (tw (batch-clamp-threads threads))
+          (cap (cond ((fx< max-depth 0) 0) ((fx> max-depth 128) 128) (t max-depth))))
+      (cond
+        ((fx= n 0) (cons t (vec)))
+        ((or (fx<= tw 1) (fx< n 4))
+         (let ((res (parse-batch-slice docs 0 0 n cap (vec-make n (json-node nil)))))
+           (if (car res) (cons t (cdr (cdr res))) (cons nil (json-node (car (cdr res)))))))
+        (t (parse-batch-waves docs 0 n cap tw (vec-make n (json-node nil)))))))
+
+  ;; Parse a vector of JSON strings in parallel under default depth 128 (100% bit-exact with sequential parse).
+  (def (parse-batch-par v) ((docs (vec str)) (threads i64)) -> (ParseResult (vec v))
+    (parse-batch-opts-par docs 128 threads))
+
+  ;; Alias for parse-batch-opts-par.
+  (def (json-parse-batch-opts-par v) ((docs (vec str)) (max-depth i64) (threads i64)) -> (ParseResult (vec v))
+    (parse-batch-opts-par docs max-depth threads))
+
+  ;; Alias for parse-batch-par.
+  (def (json-parse-batch-par v) ((docs (vec str)) (threads i64)) -> (ParseResult (vec v))
+    (parse-batch-par docs threads))
+
+  ;; Streaming byte-capped JSON serializer starting at start-depth with strict ceiling max-bytes.
+  ;; Returns (0 . json) on ok, (1 . err) on depth error, or (5 . "") on soft-cap/fallback.
+  (def (try-stringify-capped a) ((val a) (start-depth i64) (max-bytes i64)) -> (pair i64 str)
+    (scan/try-stringify-capped val start-depth max-bytes 256))
+
+  ;; Streaming byte-capped JSONL line emitter writing directly into out under strict ceiling cap.
+  (def (try-stringify-line-capped-into a) ((val a) (start-depth i64) (cap i64) (out !strbuf)) -> !strbuf
+    (scan/try-stringify-line-capped-into val start-depth cap out))
+
+  ;; Fast zero-alloc stringify for common empty/atomic JSON values, falling back to try-stringify-at-depth.
+  (def- (stringify-one-fast a) ((val0 a)) -> (pair bool str)
+    (let ((v (json-node val0)))
+      (cond
+        ((or (null v) (eq v 'json-null)) (cons t "null"))
+        ((or (eq v 'json-true) (eq v t)) (cons t "true"))
+        ((eq v 'json-false) (cons t "false"))
+        ((and (stringp v) (fx= (string-length v) 0)) (cons t "\"\""))
+        ((and (vecp v) (fx= (vec-len v) 0)) (cons t "[]"))
+        ((and (mapp v) (fx= (map-len v) 0)) (cons t "{}"))
+        (t (try-stringify-at-depth val0 0)))))
+
+  ;; Fill reversed list of strings into fresh affine vector dst[idx..0].
+  (def- batch-fill-strs ((acc (list str)) (dst (!vec str)) (idx i64)) -> (vec str)
+    (if (fx< idx 0) (let ((done dst)) done) (batch-fill-strs (cdr acc) (put dst idx (car acc)) (fx- idx 1))))
+
+  ;; Stringify slice vals[i..hi) sequentially into dst[0..hi-lo), returning first failing index error on failure.
+  (def- (stringify-batch-slice a) ((vals (vec a)) (lo i64) (i i64) (hi i64) (dst (!vec str)))
+      -> (pair bool (pair str (vec str)))
+    (if (fx>= i hi)
+      (cons t (cons "" (let ((done dst)) done)))
+      (let ((pr (stringify-one-fast (vec-ref vals i))))
+        (if (car pr)
+          (stringify-batch-slice vals lo (fx+ i 1) hi (put dst (fx- i lo) (cdr pr)))
+          (cons nil (cons (cat "JSON batch stringify error at index " (str i) ": " (cdr pr)) (vec)))))))
+
+  ;; Stringify vals[i..hi) inside a worker with strict streaming byte ceiling soft-cap (tag 0=full, 1=soft-stop, 2=err).
+  ;; Packed field holds (done-i | (used << 32)) so wave merger gets exact byte totals in O(1).
+  (def- (stringify-slice-capped a) ((vals (vec a)) (i i64) (hi i64) (soft-cap i64) (init-cap i64) (used i64)
+                                    (cnt i64) (acc (list str))) -> (pair i64 (pair i64 (pair str (vec str))))
+    (if (fx>= i hi)
+      (cons 0 (cons (fxor hi (fxshl used 32)) (cons "" (if (fx= cnt 0) (vec) (batch-fill-strs acc (vec-make cnt "") (fx- cnt 1))))))
+      (let* ((rem (fx- soft-cap used))
+             (pr (scan/try-stringify-capped (vec-ref vals i) 0 rem init-cap))
+             (code (car pr)))
+        (cond
+          ((fx= code 0)
+           (let ((s (cdr pr)))
+             (stringify-slice-capped vals (fx+ i 1) hi soft-cap init-cap (fx+ used (string-length s)) (fx+ cnt 1) (cons s acc))))
+          ((fx= code 5)
+           (cons 1 (cons (fxor i (fxshl used 32)) (cons "" (if (fx= cnt 0) (vec) (batch-fill-strs acc (vec-make cnt "") (fx- cnt 1)))))))
+          (t (cons 2 (cons i (cons (cat "JSON batch stringify error at index " (str i) ": " (cdr pr)) (vec)))))))))
+
+  ;; Serialize one soft-stopped worker's remainder vals[i..hi) sequentially directly into dst, then resume merging j+1..k!
+  (def- (stringify-rem-and-merge a) ((vals (vec a)) (ranges (vec (pair i64 i64)))
+                                     (parts (vec (pair i64 (pair i64 (pair str (vec str))))))
+                                     (j i64) (k i64) (i i64) (hi i64) (wlo i64) (whi i64) (n i64) (tw i64)
+                                     (wb i64) (dst (!vec str))) -> (ParseResult (vec str))
+    (if (fx>= i hi)
+      (merge-stringify-parts vals ranges parts (fx+ j 1) k wlo whi n tw wb dst)
+      (let ((pr (stringify-one-fast (vec-ref vals i))))
+        (if (car pr)
+          (let ((s (cdr pr)))
+            (stringify-rem-and-merge vals ranges parts j k (fx+ i 1) hi wlo whi n tw
+              (fx+ wb (string-length s)) (put dst i s)))
+          (cons nil (json-node (cat "JSON batch stringify error at index " (str i) ": " (cdr pr))))))))
+
+  ;; Merge parallel wave parts[j..k) in order directly into dst; on soft-stop retry only [done-i..hi) and keep j+1..!
+  (def- (merge-stringify-parts a) ((vals (vec a)) (ranges (vec (pair i64 i64)))
+                                   (parts (vec (pair i64 (pair i64 (pair str (vec str))))))
+                                   (j i64) (k i64) (wlo i64) (whi i64) (n i64) (tw i64)
+                                   (wb i64) (dst (!vec str))) -> (ParseResult (vec str))
+    (if (fx>= j k)
+      (let* ((witems (fx- whi wlo)) (avg0 (if (fx> witems 0) (fx/ wb witems) 1)))
+        (stringify-batch-waves vals whi n tw (if (fx< avg0 1) 1 avg0) dst))
+      (let* ((rg (vec-ref ranges j)) (lo (car rg)) (hi (cdr rg))
+             (p (vec-ref parts j)) (tag (car p)) (pk (car (cdr p)))
+             (di (fxand pk 4294967295)) (used (fxshr pk 32))
+             (err (car (cdr (cdr p)))) (cv (cdr (cdr (cdr p)))) (cn (vec-len cv)))
+        (cond
+          ((fx= tag 2) (cons nil (json-node err)))
+          ((fx= tag 1)
+           (stringify-rem-and-merge vals ranges parts j k di hi wlo whi n tw (fx+ wb used)
+             (if (fx> cn 0) (batch-copy-vec cv 0 cn dst lo) dst)))
+          (t (merge-stringify-parts vals ranges parts (fx+ j 1) k wlo whi n tw (fx+ wb used)
+               (if (fx> cn 0) (batch-copy-vec cv 0 cn dst lo) dst)))))))
+
+  ;; Stream adaptive byte-bounded parallel JSON stringify waves across vals[i..n) into dst (<= 16 MiB wave budget).
+  (def- (stringify-batch-waves a) ((vals (vec a)) (i i64) (n i64) (tw i64) (avg-b i64) (dst (!vec str)))
+      -> (ParseResult (vec str))
+    (if (fx>= i n)
+      (cons t (let ((done dst)) done))
+      (let* ((rem-n (fx- n i))
+             (k (if (fx< rem-n tw) rem-n tw))
+             (sc0 (fx/ 16777216 k))
+             (soft-cap (cond ((fx< sc0 262144) 262144) ((fx> sc0 2097152) 2097152) (t sc0)))
+             (tgt0 (fxshr (fx* k soft-cap) 1))
+             (tgt (if (fx> tgt0 2097152) 2097152 tgt0))
+             (w0 (if (fx< k 8) k 8))
+             (raw-c (if (fx<= avg-b 0) w0 (fx/ tgt avg-b)))
+             (c1 (cond ((fx< raw-c 1) 1) ((fx> raw-c 16384) 16384) (t raw-c)))
+             (whi (if (fx> (fx+ i c1) n) n (fx+ i c1)))
+             (wlen (fx- whi i))
+             (kw (if (fx< wlen k) wlen k))
+             (ic (if (fx<= avg-b 0) 512 (fx+ avg-b 64))))
+        (if (fx<= kw 1)
+          (let ((pr (stringify-one-fast (vec-ref vals i))))
+            (if (car pr)
+              (let* ((s (cdr pr)) (sl (string-length s)))
+                (stringify-batch-waves vals (fx+ i 1) n tw (if (fx< sl 1) 1 sl) (put dst i s)))
+              (cons nil (json-node (cat "JSON batch stringify error at index " (str i) ": " (cdr pr))))))
+          (let* ((ranges (batch-make-ranges i whi kw 0 nil))
+                 (parts (pmap-vec
+                          (lambda ((rg (pair i64 i64))) -> (pair i64 (pair i64 (pair str (vec str))))
+                            (let ((lo (car rg)) (hi (cdr rg)))
+                              (if (fx>= lo hi) (cons 0 (cons hi (cons "" (vec))))
+                                (stringify-slice-capped vals lo hi soft-cap ic 0 0 nil))))
+                          ranges)))
+            (merge-stringify-parts vals ranges parts 0 kw i whi n tw 0 dst))))))
+
+  ;; Stringify a vector of Alien values to JSON strings in parallel (bit-exact with sequential stringify, first-error order).
+  (def (stringify-batch-par a) ((vals (vec a)) (threads i64)) -> (ParseResult (vec str))
+    (let ((n (vec-len vals)) (tw (batch-clamp-threads threads)))
+      (cond
+        ((fx= n 0) (cons t (vec)))
+        ((or (fx<= tw 1) (fx< n 4))
+         (let ((res (stringify-batch-slice vals 0 0 n (vec-make n ""))))
+           (if (car res) (cons t (cdr (cdr res))) (cons nil (json-node (car (cdr res)))))))
+        (t (stringify-batch-waves vals 0 n tw 0 (vec-make n ""))))))
+
+  ;; Alias for stringify-batch-par.
+  (def (json-stringify-batch-par a) ((vals (vec a)) (threads i64)) -> (ParseResult (vec str))
+    (stringify-batch-par vals threads)))

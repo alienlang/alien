@@ -1,0 +1,708 @@
+;;; lib/jtools/jsonl_par.aln: wave-bounded parallel JSON Lines (JSONL) parser, encoder, and filter via pmap-vec.
+;;; Pure --caps none compatible; zero new struct/data declarations so scalar -Os binaries stay +0 B byte-identical.
+
+(module jtools.jsonl_par
+  (import json :as json)
+  (export JsonlOpts jsonl-default-opts
+          jsonl-opts-with-max-lines jsonl-opts-with-max-bytes jsonl-opts-with-max-depth
+          jsonl-parse-par jsonl-parse-opts-par
+          jsonl-parse-vec-par jsonl-parse-vec-opts-par
+          jsonl-encode-par jsonl-encode-opts-par jsonl-encode-vec-opts-par
+          filter-encode-lines-par)
+
+  ;; Options packed into a 3-lane i64-vec: #(max-lines max-bytes max-depth) with zero struct tag overhead.
+  (type JsonlOpts i64-vec)
+
+  ;; Tagged JSONL parse/encode result matching jtools.jsonl: (t . payload) or (nil . err-msg).
+  (type (ParseResult v) (pair bool v))
+
+  ;; Erase static element type at the heterogeneous JSON boundary.
+  (def- (jnode a b) ((val a)) -> b
+    (let ((k 1)) (vec-ref (vec 0 val) k)))
+
+  ;; Clamp integer n into [0, hi].
+  (def- clamp-lim ((n i64) (hi i64)) -> i64
+    (cond ((fx< n 0) 0) ((fx> n hi) hi) (t n)))
+
+  ;; Clamp requested worker thread count to [1, 16].
+  (def- clamp-threads ((threads i64)) -> i64
+    (cond ((fx<= threads 1) 1) ((fx> threads 16) 16) (t threads)))
+
+  ;; Default JSONL limits: 5,000,000 lines, 64 MiB bytes, nesting depth 128.
+  (def jsonl-default-opts () -> JsonlOpts
+    (let* (((v !i64-vec) (i64-vec-make 3 0))
+           ((v !i64-vec) (i64-vec-set v 0 5000000))
+           ((v !i64-vec) (i64-vec-set v 1 67108864))
+           ((v !i64-vec) (i64-vec-set v 2 128))
+           (done v))
+      done))
+
+  ;; Unlimited-line internal opts for no-opts parse-lines-par / encode-lines-par parity with scalar jtools.jsonl.
+  (def- jsonl-unlimited-opts () -> JsonlOpts
+    (let* (((v !i64-vec) (i64-vec-make 3 0))
+           ((v !i64-vec) (i64-vec-set v 0 67108864))
+           ((v !i64-vec) (i64-vec-set v 1 67108864))
+           ((v !i64-vec) (i64-vec-set v 2 128))
+           (done v))
+      done))
+
+  ;; Read lane idx of opts safely, falling back to def-val when opts has fewer than 3 lanes.
+  (def- opts-lane ((opts JsonlOpts) (idx i64) (def-val i64)) -> i64
+    (if (and (fx>= (i64-vec-len opts) 3) (fx>= idx 0) (fx< idx 3))
+      (i64-vec-ref opts idx)
+      def-val))
+
+  ;; Return a copy of opts with lane idx set to val (safely defaults short i64-vecs).
+  (def- opts-set ((opts JsonlOpts) (idx i64) (val i64)) -> JsonlOpts
+    (let* (((v !i64-vec) (i64-vec-make 3 0))
+           ((v !i64-vec) (i64-vec-set v 0 (if (fx= idx 0) val (opts-lane opts 0 5000000))))
+           ((v !i64-vec) (i64-vec-set v 1 (if (fx= idx 1) val (opts-lane opts 1 67108864))))
+           ((v !i64-vec) (i64-vec-set v 2 (if (fx= idx 2) val (opts-lane opts 2 128))))
+           (done v))
+      done))
+
+  ;; Set max-lines limit clamped to [0, 67108864].
+  (def jsonl-opts-with-max-lines ((opts JsonlOpts) (n i64)) -> JsonlOpts
+    (opts-set opts 0 (clamp-lim n 67108864)))
+
+  ;; Set max-bytes limit clamped to [0, 67108864].
+  (def jsonl-opts-with-max-bytes ((opts JsonlOpts) (n i64)) -> JsonlOpts
+    (opts-set opts 1 (clamp-lim n 67108864)))
+
+  ;; Set max-depth limit clamped to [0, 128].
+  (def jsonl-opts-with-max-depth ((opts JsonlOpts) (n i64)) -> JsonlOpts
+    (opts-set opts 2 (clamp-lim n 128)))
+
+  ;; Carry-free 8-byte exact equality mask for byte b.
+  (defmacro swar8-eq-exact (w b)
+    (let ((cb (* b 72340172838076673)) (c7f (* 127 72340172838076673)) (c80 (* 128 72340172838076673)))
+      `(let ((__ex (u64-xor ,w ,cb)))
+         (u64-and (u64-not (u64-or (u64+ (u64-and __ex ,c7f) ,c7f) __ex)) ,c80))))
+
+  ;; Fill fresh unique dst[idx..0] backwards from reversed list acc.
+  (def- (fill-rev-vec v) ((acc (list v)) (dst (!vec v)) (idx i64)) -> (vec v)
+    (if (fx< idx 0) (let ((done dst)) done) (fill-rev-vec (cdr acc) (put dst idx (car acc)) (fx- idx 1))))
+
+  ;; Count list length for small task lists (<= 16).
+  (def- (small-len a) ((xs (list a)) (acc i64)) -> i64
+    (if (null xs) acc (small-len (cdr xs) (fx+ acc 1))))
+
+  ;; Pad 2..3 active (lo . hi) ranges to length 4 with (0 . 0) sentinels so pmap-vec runs concurrently for T=2/3.
+  (def- pad-ranges ((rs (list (pair i64 i64))) (cnt i64)) -> (vec (pair i64 i64))
+    (let* ((want (if (and (fx>= cnt 2) (fx< cnt 4)) 4 cnt))
+           ((dst (!vec (pair i64 i64))) (vec-make want (cons 0 0))))
+      (fill-rev-vec rs dst (fx- cnt 1))))
+
+  ;; Partition [lo..hi) into k even index ranges, padded to 4 when 2 <= k <= 3.
+  (def- make-index-ranges ((lo i64) (hi i64) (k i64) (j i64) (acc (list (pair i64 i64)))) -> (vec (pair i64 i64))
+    (if (fx>= j k)
+      (pad-ranges acc k)
+      (let* ((span (fx- hi lo))
+             (r0 (fx+ lo (fx/ (fx* j span) k)))
+             (r1 (fx+ lo (fx/ (fx* (fx+ j 1) span) k))))
+        (make-index-ranges lo hi k (fx+ j 1) (cons (cons r0 r1) acc)))))
+
+  ;; Count LF bytes and detect any non-RFC-8259-whitespace byte (not in SP/LF/CR/HTAB) in s[i..hi) via carry-free 8B SWAR.
+  ;; Returns (nl-count . has-non-ws-flag).
+  (def- count-nl-nonws ((s str) (i i64) (hi i64) (nls i64) (nws i64)) -> (pair i64 i64)
+    (cond
+      ((fx<= (fx+ i 8) hi)
+       (let* ((w (bytes-u64-at s i))
+              (mlf (swar8-eq-exact w 10))
+              (cnl (i64-popcnt mlf))
+              (has (if (fx= nws 1) 1
+                     (let ((mws (u64-or (u64-or (swar8-eq-exact w 32) mlf)
+                                        (u64-or (swar8-eq-exact w 13) (swar8-eq-exact w 9)))))
+                       (if (u64= mws 9259542123273814144) 0 1)))))
+         (count-nl-nonws s (fx+ i 8) hi (fx+ nls cnl) has)))
+      ((fx>= i hi) (cons nls nws))
+      (t (let ((b (byte s i)))
+           (count-nl-nonws s (fx+ i 1) hi (if (fx= b 10) (fx+ nls 1) nls)
+             (if (or (fx= b 32) (fx= b 10) (fx= b 13) (fx= b 9)) nws 1))))))
+
+  ;; Snap split targets inside [pos..wend) to LF-terminated line boundaries (at most k non-empty chunks).
+  (def- split-lines-loop ((s str) (wend i64) (step i64) (prev i64) (acc (list (pair i64 i64))))
+      -> (pair i64 (vec (pair i64 i64)))
+    (if (fx>= prev wend)
+      (let ((cnt (small-len acc 0))) (cons cnt (pad-ranges acc cnt)))
+      (let* ((tgt (let ((r (fx+ prev step))) (if (fx> r wend) wend r)))
+             (nl (if (fx< tgt wend) (bytes-find-byte-in s tgt wend 10) -1))
+             (end (if (fx< nl 0) wend (fx+ nl 1))))
+        (split-lines-loop s wend step end (cons (cons prev end) acc)))))
+
+  ;; Partition LF-aligned wave [pos..wend) into <= k LF-aligned chunks.
+  (def- split-wave-lines ((s str) (pos i64) (wend i64) (k i64)) -> (pair i64 (vec (pair i64 i64)))
+    (let* ((span (fx- wend pos)) (st (fx/ (fx+ span (fx- k 1)) k)))
+      (split-lines-loop s wend (if (fx< st 1) 1 st) pos nil)))
+
+  ;; Test whether JSONL line slice s[pos..end) contains only JSON whitespace (SP/HTAB/CR).
+  (def- line-blank? ((s str) (pos i64) (end i64)) -> bool
+    (or (fx>= pos end) (fx= (bytes-skip-json-ws s pos end) end)))
+
+  ;; Scan forward within wave byte ceiling hi up to max-recs non-blank lines starting at pos, collecting exact LF chunks.
+  ;; lim packs (max-recs | (step << 32)) in one fixnum to avoid loop loads.
+  (def- scan-capped-jsonl ((s str) (pos i64) (hi i64) (lim i64) (done-recs i64)
+                           (next-cut i64) (cur-lo i64) (acc (list (pair i64 i64))))
+      -> (values i64 i64 (vec (pair i64 i64)))
+    (let ((max-recs (fxand lim 4294967295)) (step (fxshr lim 32)))
+      (if (or (fx>= pos hi) (fx>= done-recs max-recs))
+        (let* ((final-acc (if (fx> pos cur-lo) (cons (cons cur-lo pos) acc) acc))
+               (final-cnt (small-len final-acc 0)))
+          (values pos final-cnt (pad-ranges final-acc final-cnt)))
+        (let* ((nl (bytes-find-byte-in s pos hi 10))
+               (end (if (fx< nl 0) hi nl))
+               (next (if (fx< nl 0) hi (fx+ nl 1)))
+               (blank (line-blank? s pos end))
+               (r1 (if blank done-recs (fx+ done-recs 1))))
+          (if (and (not blank) (fx>= r1 next-cut) (fx< r1 max-recs))
+            (scan-capped-jsonl s next hi lim r1 (fx+ next-cut step) next (cons (cons cur-lo next) acc))
+            (scan-capped-jsonl s next hi lim r1 next-cut cur-lo acc))))))
+
+  ;; Compute exact starting 1-based physical line number for each active chunk from parallel LF counts.
+  (def- prefix-lines ((nl-counts (vec (pair i64 i64))) (j i64) (active i64) (cur-line i64) (dst !i64-vec))
+      -> (pair i64 i64-vec)
+    (if (fx>= j active)
+      (cons cur-line (let ((done dst)) done))
+      (let* (((d1 !i64-vec) (i64-vec-set dst j cur-line))
+             (c (car (vec-ref nl-counts j))))
+        (prefix-lines nl-counts (fx+ j 1) active (fx+ cur-line c) d1))))
+
+  ;; Check whether all chunks in nl-counts contain zero non-whitespace bytes (pure blank-line wave).
+  (def- all-blank-chunks? ((nl-counts (vec (pair i64 i64))) (j i64) (active i64)) -> bool
+    (cond
+      ((fx>= j active) t)
+      ((fx= (cdr (vec-ref nl-counts j)) 0)
+       (all-blank-chunks? nl-counts (fx+ j 1) active))
+      (t nil)))
+
+  ;; Sum total LF count across active chunks.
+  (def- sum-nl-chunks ((nl-counts (vec (pair i64 i64))) (j i64) (active i64) (acc i64)) -> i64
+    (if (fx>= j active) acc
+      (sum-nl-chunks nl-counts (fx+ j 1) active (fx+ acc (car (vec-ref nl-counts j))))))
+
+  ;; Parse one non-blank JSONL slice s[pos..end) honoring max-depth (uses zero-copy parse-range-vals when max-depth >= 128).
+  (def- (parse-one-line v) ((s str) (pos i64) (end i64) (max-depth i64)) -> (values bool v)
+    (if (fx>= max-depth 128)
+      (json/parse-range-vals s pos end)
+      (let ((pr (json/parse-capped (sub s pos end) max-depth)))
+        (values (car pr) (jnode (cdr pr))))))
+
+  ;; Parse one LF-aligned chunk s[pos..hi) starting at 1-based physical line-no into (ok . (err . vec-of-vals)).
+  ;; lim packs (hi | (max-depth << 32)) in one fixnum to keep GP register pressure low.
+  (def- (parse-chunk-loop v) ((s str) (pos i64) (lim i64) (line-no i64) (rem-lines i64)
+                              (cnt i64) (acc (list v))) -> (pair bool (pair str (vec v)))
+    (let ((hi (fxand lim 4294967295))
+          (max-depth (fxshr lim 32)))
+      (if (fx>= pos hi)
+        (cons t (cons "" (if (fx= cnt 0) (vec) (fill-rev-vec (cdr acc) (vec-make cnt (car acc)) (fx- cnt 2)))))
+        (let* ((nl (bytes-find-byte-in s pos hi 10))
+               (end (if (fx< nl 0) hi nl))
+               (next (if (fx< nl 0) hi (fx+ nl 1))))
+          (cond
+            ((line-blank? s pos end)
+             (parse-chunk-loop s next lim (fx+ line-no 1) rem-lines cnt acc))
+            ((fx<= rem-lines 0)
+             (cons nil (cons "jsonl: input exceeds max-lines" (vec))))
+            (t
+             (bind ((ok bool) val) (parse-one-line s pos end max-depth)
+               (if ok
+                 (parse-chunk-loop s next lim (fx+ line-no 1) (fx- rem-lines 1) (fx+ cnt 1)
+                   (cons (jnode val) acc))
+                 (cons nil (cons (cat "JSONL parse error at line " (str line-no) ": " (jnode val)) (vec)))))))))))
+
+  ;; Entry helper for parse-chunk-loop taking unpacked hi and max-depth.
+  (def- (parse-chunk-one v) ((s str) (lo i64) (hi i64) (line-no i64) (rem-lines i64) (max-depth i64))
+      -> (pair bool (pair str (vec v)))
+    (parse-chunk-loop s lo (fxor hi (fxshl max-depth 32)) line-no rem-lines 0 nil))
+
+  ;; Validate parsed wave chunks in strict sequential order; re-parse ONLY a failing/boundary chunk for exact precedence.
+  (def- (check-jsonl-wave v) ((s str) (ranges (vec (pair i64 i64))) (starts i64-vec)
+                              (parts (vec (pair bool (pair str (vec v))))) (j i64) (active i64)
+                              (rem-lines i64) (max-depth i64) (acc (list (vec v))) (tot i64))
+      -> (values bool str i64 (list (vec v)) i64)
+    (if (fx>= j active)
+      (values t "" rem-lines acc tot)
+      (let* ((p (vec-ref parts j))
+             (ok (car p))
+             (cv (cdr (cdr p)))
+             (cn (vec-len cv)))
+        (if (and ok (fx<= cn rem-lines))
+          (check-jsonl-wave s ranges starts parts (fx+ j 1) active (fx- rem-lines cn) max-depth
+            (if (fx> cn 0) (cons cv acc) acc) (fx+ tot cn))
+          ;; Re-parse ONLY this failing/boundary chunk with exact remaining rem-lines and exact start line-no.
+          (let* ((rg (vec-ref ranges j))
+                 (ex (parse-chunk-one s (car rg) (cdr rg) (i64-vec-ref starts j) rem-lines max-depth)))
+            (if (car ex)
+              (let* ((ev (cdr (cdr ex))) (en (vec-len ev)))
+                (check-jsonl-wave s ranges starts parts (fx+ j 1) active (fx- rem-lines en) max-depth
+                  (if (fx> en 0) (cons ev acc) acc) (fx+ tot en)))
+              (values nil (car (cdr ex)) 0 nil 0)))))))
+
+  ;; Run one wave of parallel JSONL parsing starting at (pos, line-no), returning (values ok err wend next-line rem-lines acc tot).
+  (def- (run-parse-wave v) ((s str) (pos i64) (n i64) (line-no i64) (tw i64) (rem-lines i64) (max-depth i64)
+                            (acc (list (vec v))) (tot i64)) -> (values bool str i64 i64 i64 (list (vec v)) i64)
+    (let* ((raw-end (let ((e (fx+ pos 2097152))) (if (fx> e n) n e)))
+           (nl-e (if (fx< raw-end n) (bytes-find-byte-in s raw-end n 10) -1))
+           (wend0 (cond ((fx>= raw-end n) n) ((fx< nl-e 0) n) (t (fx+ nl-e 1))))
+           (sp0 (split-wave-lines s pos wend0 tw))
+           (act0 (car sp0))
+           (rgs0 (cdr sp0))
+           (nlc0 (if (fx<= act0 1)
+                   (let ((r0 (vec-ref rgs0 0))) (vec (count-nl-nonws s (car r0) (cdr r0) 0 0)))
+                   (pmap-vec
+                     (lambda ((rg (pair i64 i64))) -> (pair i64 i64)
+                       (if (fx>= (car rg) (cdr rg)) (cons 0 0) (count-nl-nonws s (car rg) (cdr rg) 0 0)))
+                     rgs0))))
+      (cond
+        ;; Fast zero-alloc skip for pure blank-line waves (defeats 16 MiB empty-line floods in <1 ms!).
+        ((all-blank-chunks? nlc0 0 act0)
+         (values t "" wend0 (fx+ line-no (sum-nl-chunks nlc0 0 act0 0)) rem-lines acc tot))
+        (t
+         (let* ((tot-nl0 (sum-nl-chunks nlc0 0 act0 0))
+                (cap-r (if (fx< rem-lines 32768) (fx+ rem-lines 1) 32768)))
+           (if (fx> tot-nl0 cap-r)
+             ;; Dense tiny-line wave: cap both exact non-blank record count AND wave byte ceiling wend0 (<= 2 MiB).
+             (let ((step (let ((d (fx/ (fx+ cap-r (fx- tw 1)) tw))) (if (fx< d 1) 1 d))))
+               (bind ((wend1 i64) (act1 i64) (rgs1 (vec (pair i64 i64))))
+                     (scan-capped-jsonl s pos wend0 (fxor cap-r (fxshl step 32)) 0 step pos nil)
+                 (let* ((nlc1 (if (fx<= act1 1)
+                                (let ((r0 (vec-ref rgs1 0))) (vec (count-nl-nonws s (car r0) (cdr r0) 0 0)))
+                                (pmap-vec
+                                  (lambda ((rg (pair i64 i64))) -> (pair i64 i64)
+                                    (if (fx>= (car rg) (cdr rg)) (cons 0 0) (count-nl-nonws s (car rg) (cdr rg) 0 0)))
+                                  rgs1)))
+                        (pf1 (prefix-lines nlc1 0 act1 line-no (i64-vec-make act1 0)))
+                        (next-ln1 (car pf1))
+                        (starts1 (cdr pf1))
+                        (parts1 (if (fx<= act1 1)
+                                  (let ((r0 (vec-ref rgs1 0)))
+                                    (vec (parse-chunk-one s (car r0) (cdr r0) line-no rem-lines max-depth)))
+                                  (pmap-vec
+                                    (lambda ((idx i64)) -> (pair bool (pair str (vec v)))
+                                      (if (fx>= idx act1)
+                                        (cons t (cons "" (vec)))
+                                        (let ((rg (vec-ref rgs1 idx)))
+                                          (parse-chunk-one s (car rg) (cdr rg) (i64-vec-ref starts1 idx)
+                                            rem-lines max-depth))))
+                                    (let* ((want (if (and (fx>= act1 2) (fx< act1 4)) 4 act1))
+                                           ((iv (!vec i64)) (vec-make want 0)))
+                                      (fill-idx-vec iv 0 want))))))
+                   (bind ((ok bool) (err str) (rl1 i64) (acc1 (list (vec v))) (tot1 i64))
+                         (check-jsonl-wave s rgs1 starts1 parts1 0 act1 rem-lines max-depth acc tot)
+                     (values ok err wend1 next-ln1 rl1 acc1 tot1)))))
+             ;; Normal wave: reuse exact rgs0 and nlc0 directly!
+             (let* ((pf0 (prefix-lines nlc0 0 act0 line-no (i64-vec-make act0 0)))
+                    (next-ln0 (car pf0))
+                    (starts0 (cdr pf0))
+                    (parts0 (if (fx<= act0 1)
+                              (let ((r0 (vec-ref rgs0 0)))
+                                (vec (parse-chunk-one s (car r0) (cdr r0) line-no rem-lines max-depth)))
+                              (pmap-vec
+                                (lambda ((idx i64)) -> (pair bool (pair str (vec v)))
+                                  (if (fx>= idx act0)
+                                    (cons t (cons "" (vec)))
+                                    (let ((rg (vec-ref rgs0 idx)))
+                                      (parse-chunk-one s (car rg) (cdr rg) (i64-vec-ref starts0 idx)
+                                        rem-lines max-depth))))
+                                (let* ((want (if (and (fx>= act0 2) (fx< act0 4)) 4 act0))
+                                       ((iv (!vec i64)) (vec-make want 0)))
+                                  (fill-idx-vec iv 0 want))))))
+               (bind ((ok bool) (err str) (rl1 i64) (acc1 (list (vec v))) (tot1 i64))
+                     (check-jsonl-wave s rgs0 starts0 parts0 0 act0 rem-lines max-depth acc tot)
+                 (values ok err wend0 next-ln0 rl1 acc1 tot1)))))))))
+
+  ;; Fill boxed integer vector #(0 1 ... n-1) for indexed pmap-vec dispatch.
+  (def- fill-idx-vec ((v (!vec i64)) (i i64) (n i64)) -> (vec i64)
+    (if (fx>= i n) (let ((done v)) done) (fill-idx-vec (put v i i) (fx+ i 1) n)))
+
+  ;; Loop across JSONL waves accumulating reversed chunk vectors.
+  (def- (parse-waves-all v) ((s str) (pos i64) (n i64) (line-no i64) (tw i64) (rem-lines i64) (max-depth i64)
+                             (acc (list (vec v))) (tot i64)) -> (values bool str (list (vec v)) i64)
+    (if (fx>= pos n)
+      (values t "" acc tot)
+      (bind ((ok bool) (err str) (wend i64) (nln i64) (rl1 i64) (acc1 (list (vec v))) (tot1 i64))
+            (run-parse-wave s pos n line-no tw rem-lines max-depth acc tot)
+        (if ok
+          (parse-waves-all s wend n nln tw rl1 max-depth acc1 tot1)
+          (values nil err nil 0)))))
+
+  ;; Copy one chunk vector into flat dst starting at out-i.
+  (def- (copy-vec-into v) ((src (vec v)) (i i64) (cn i64) (dst (!vec v)) (out-i i64)) -> (!vec v)
+    (if (fx>= i cn) dst (copy-vec-into src (fx+ i 1) cn (put dst out-i (vec-ref src i)) (fx+ out-i 1))))
+
+  ;; Flatten reversed list of chunk vectors into one contiguous vector of length tot.
+  (def- (flatten-chunks-vec v) ((chunks (list (vec v))) (dst (!vec v)) (end-i i64)) -> (vec v)
+    (if (null chunks) (let ((done dst)) done)
+      (let* ((c (car chunks)) (cn (vec-len c)) (st (fx- end-i cn)))
+        (flatten-chunks-vec (cdr chunks) (copy-vec-into c 0 cn dst st) st))))
+
+  ;; Prepend elements of vector src[idx..0] onto list acc in reverse order so final list is in exact source order.
+  (def- (vec-prepend-rev v) ((src (vec v)) (idx i64) (acc (list v))) -> (list v)
+    (if (fx< idx 0) acc (vec-prepend-rev src (fx- idx 1) (cons (vec-ref src idx) acc))))
+
+  ;; Flatten reversed list of chunk vectors into an ordered list in one O(N) pass with zero reversal.
+  (def- (flatten-chunks-list v) ((chunks (list (vec v))) (acc (list v))) -> (list v)
+    (if (null chunks) acc
+      (let ((c (car chunks)))
+        (flatten-chunks-list (cdr chunks) (vec-prepend-rev c (fx- (vec-len c) 1) acc)))))
+
+  ;; Sequential JSONL parser honoring JsonlOpts (used when threads <= 1 or small inputs).
+  (def- (parse-serial-vec v) ((s str) (pos i64) (n i64) (line-no i64) (rem-lines i64) (max-depth i64))
+      -> (pair bool (pair str (vec v)))
+    (parse-chunk-one s pos n line-no rem-lines max-depth))
+
+  ;; Parse JSONL into a vector of decoded JSON values in parallel under explicit JsonlOpts.
+  (def (jsonl-parse-vec-opts-par r) ((text str) (opts JsonlOpts) (threads i64)) -> (ParseResult r)
+    (let ((n (string-length text))
+          (max-lines (clamp-lim (opts-lane opts 0 5000000) 67108864))
+          (max-bytes (clamp-lim (opts-lane opts 1 67108864) 67108864))
+          (max-depth (clamp-lim (opts-lane opts 2 128) 128))
+          (tw (clamp-threads threads)))
+      (cond
+        ((fx> n max-bytes) (cons nil (jnode "jsonl: input exceeds max-bytes")))
+        ((fx= n 0) (cons t (jnode (vec))))
+        ((or (fx<= tw 1) (fx< n 32768) (fx< max-lines 64))
+         (let ((res (parse-serial-vec text 0 n 1 max-lines max-depth)))
+           (if (car res) (cons t (jnode (cdr (cdr res)))) (cons nil (jnode (car (cdr res)))))))
+        (t
+         (bind ((ok bool) (err str) (chunks (list (vec r))) (tot i64))
+               (parse-waves-all text 0 n 1 tw max-lines max-depth nil 0)
+           (if ok
+             (cons t (jnode (if (fx= tot 0) (vec)
+                              (flatten-chunks-vec chunks (vec-make tot (vec-ref (car chunks) 0)) tot))))
+             (cons nil (jnode err))))))))
+
+  ;; Parse JSONL into a vector of decoded JSON values in parallel (unlimited lines, matching scalar parse-lines).
+  (def (jsonl-parse-vec-par r) ((text str) (threads i64)) -> (ParseResult r)
+    (jsonl-parse-vec-opts-par text (jsonl-unlimited-opts) threads))
+
+  ;; Parse JSONL into an ordered list of decoded JSON values in parallel under explicit JsonlOpts.
+  ;; 100% bit-exact with jtools.jsonl/parse-lines (same value list, exact 1-based line numbers, exact first-error order).
+  (def (jsonl-parse-opts-par r) ((text str) (opts JsonlOpts) (threads i64)) -> (ParseResult r)
+    (let ((n (string-length text))
+          (max-lines (clamp-lim (opts-lane opts 0 5000000) 67108864))
+          (max-bytes (clamp-lim (opts-lane opts 1 67108864) 67108864))
+          (max-depth (clamp-lim (opts-lane opts 2 128) 128))
+          (tw (clamp-threads threads)))
+      (cond
+        ((fx> n max-bytes) (cons nil (jnode "jsonl: input exceeds max-bytes")))
+        ((fx= n 0) (cons t (jnode nil)))
+        ((or (fx<= tw 1) (fx< n 32768) (fx< max-lines 64))
+         (let ((res (parse-serial-vec text 0 n 1 max-lines max-depth)))
+           (if (car res)
+             (let ((v (cdr (cdr res)))) (cons t (jnode (vec-prepend-rev v (fx- (vec-len v) 1) nil))))
+             (cons nil (jnode (car (cdr res)))))))
+        (t
+         (bind ((ok bool) (err str) (chunks (list (vec r))) (_tot i64))
+               (parse-waves-all text 0 n 1 tw max-lines max-depth nil 0)
+           (if ok
+             (cons t (jnode (flatten-chunks-list chunks nil)))
+             (cons nil (jnode err))))))))
+
+  ;; Parse JSONL into an ordered list of decoded JSON values in parallel (unlimited lines, matching scalar parse-lines).
+  (def (jsonl-parse-par r) ((text str) (threads i64)) -> (ParseResult r)
+    (jsonl-parse-opts-par text (jsonl-unlimited-opts) threads))
+
+  ;; === Parallel Wave-Bounded JSONL Encoding ===
+
+  ;; Validate proper nil-terminated list and return its length, or -1 if improper.
+  (def- (proper-list-len a) ((xs0 a) (acc i64)) -> i64
+    (let ((xs (if (fx= 0 1) 'xs xs0)))
+      (cond ((null xs) acc) ((pairp xs) (proper-list-len (cdr xs) (fx+ acc 1))) (t -1))))
+
+  ;; Copy elements of proper list xs into fresh affine vector dst[i..).
+  (def- (list-into-vec a b) ((xs a) (i i64) (dst (!vec b))) -> (vec b)
+    (let ((cur (if (fx= 0 1) 'cur xs)))
+      (if (null cur) (let ((done dst)) done)
+        (list-into-vec (cdr cur) (fx+ i 1) (put dst i (jnode (car cur)))))))
+
+  ;; Map 1-byte json/try-stringify-line-into failure sentinel to exact error string.
+  (def- line-enc-err ((out !strbuf)) -> str
+    (let ((code (byte (strbuf-to-str out) 0)))
+      (cond ((fx= code 1) "json/stringify: nesting depth exceeds 128")
+            ((fx= code 2) "json/stringify: integer exceeds 4300 digits")
+            (t "jsonl: output exceeds max-bytes"))))
+
+  ;; Cheap O(1) serialized byte estimate for initial outer !strbuf capacity sizing.
+  (def- (est-val-bytes a) ((el0 a)) -> i64
+    (let ((el (jnode el0)))
+      (cond
+        ((stringp el) (fx+ (string-length el) 4))
+        ((vecp el) (fx+ 3 (fx* (vec-len el) 8)))
+        ((mapp el) (fx+ 3 (fx* (map-len el) 24)))
+        (t 16))))
+
+  ;; Encode slice vals[i..hi) into one LF-terminated string honoring max-depth and rem-bytes (exact sequential path).
+  (def- (enc-chunk-loop v sh) ((vals (vec v)) (i i64) (hi i64) (start-depth i64) (rem-bytes i64)
+                               (shape sh) (out !strbuf)) -> (pair bool str)
+    (if (fx>= i hi)
+      (cons t (strbuf-to-str out))
+      (let ((el (vec-ref vals i)))
+        (if (fx= start-depth 0)
+          (let (((o1 !strbuf) (json/try-stringify-line-into el shape out)))
+            (cond
+              ((fx= (strbuf-len o1) 1) (cons nil (line-enc-err o1)))
+              ((fx> (strbuf-len o1) rem-bytes)
+               (cons nil "jsonl: output exceeds max-bytes"))
+              (t (enc-chunk-loop vals (fx+ i 1) hi 0 rem-bytes shape o1))))
+          (let ((pr (json/try-stringify-at-depth el start-depth)))
+            (if (not (car pr))
+              (cons nil (cdr pr))
+              (let* ((ls (cdr pr)) (need (fx+ (string-length ls) 1)))
+                (if (fx> (fx+ (strbuf-len out) need) rem-bytes)
+                  (cons nil "jsonl: output exceeds max-bytes")
+                  (enc-chunk-loop vals (fx+ i 1) hi start-depth rem-bytes shape
+                    (strbuf-push-byte! (strbuf-push-str! out ls) 10))))))))))
+
+  ;; Encode vals[i..hi) directly into worker out under strict streaming byte ceiling soft-cap (zero per-line strbuf!).
+  (def- (enc-chunk-capped v) ((vals (vec v)) (lo i64) (i i64) (hi i64) (start-depth i64) (soft-cap i64) (out !strbuf))
+      -> (pair i64 (pair i64 str))
+    (if (fx>= i hi)
+      (cons 0 (cons hi (strbuf-to-str out)))
+      (let* (((o1 !strbuf) (json/try-stringify-line-capped-into (vec-ref vals i) start-depth soft-cap out))
+             (n1 (strbuf-len o1)))
+        (if (fx= n1 1)
+          (let ((code (byte (strbuf-to-str o1) 0)))
+            (if (fx= code 1)
+              (cons 2 (cons i "json/stringify: nesting depth exceeds 128"))
+              (cons 1 (cons lo ""))))
+          (enc-chunk-capped vals lo (fx+ i 1) hi start-depth soft-cap o1)))))
+
+  ;; Encode one worker's stopped/failing remainder vals[i..hi) sequentially directly into outer out, then resume j+1..!
+  (def- (enc-rem-and-merge v sh) ((vals (vec v)) (ranges (vec (pair i64 i64))) (parts (vec (pair i64 (pair i64 str))))
+                                  (j i64) (k i64) (i i64) (hi i64) (wlo i64) (whi i64) (n i64) (tw i64)
+                                  (start-depth i64) (rem-bytes i64) (max-bytes i64) (wb i64) (shape sh) (out !strbuf))
+      -> (ParseResult str)
+    (if (fx>= i hi)
+      (merge-enc-parts vals ranges parts (fx+ j 1) k wlo whi n tw start-depth rem-bytes max-bytes wb shape out)
+      (let ((el (vec-ref vals i)) (len0 (strbuf-len out)))
+        (if (fx= start-depth 0)
+          (let* (((o1 !strbuf) (json/try-stringify-line-into el shape out)) (n1 (strbuf-len o1)))
+            (cond
+              ((fx= n1 1) (cons nil (line-enc-err o1)))
+              ((fx> (fx- n1 len0) rem-bytes) (cons nil "jsonl: output exceeds max-bytes"))
+              (t (let ((need (fx- n1 len0)))
+                   (enc-rem-and-merge vals ranges parts j k (fx+ i 1) hi wlo whi n tw 0
+                     (fx- rem-bytes need) max-bytes (fx+ wb need) shape o1)))))
+          (let ((pr (json/try-stringify-at-depth el start-depth)))
+            (if (not (car pr))
+              (cons nil (cdr pr))
+              (let* ((ls (cdr pr)) (need (fx+ (string-length ls) 1)))
+                (if (fx> need rem-bytes)
+                  (cons nil "jsonl: output exceeds max-bytes")
+                  (enc-rem-and-merge vals ranges parts j k (fx+ i 1) hi wlo whi n tw start-depth
+                    (fx- rem-bytes need) max-bytes (fx+ wb need) shape (strbuf-push-byte! (strbuf-push-str! out ls) 10))))))))))
+
+  ;; Merge parallel encode wave parts[j..k) in order directly into outer out; keep completed workers j+1.. on soft-stop!
+  ;; Lets !strbuf out grow organically on demand so bimodal batches (large wave 0 + tiny tail) never over-reserve heap.
+  (def- (merge-enc-parts v sh) ((vals (vec v)) (ranges (vec (pair i64 i64))) (parts (vec (pair i64 (pair i64 str))))
+                                (j i64) (k i64) (wlo i64) (whi i64) (n i64) (tw i64) (start-depth i64)
+                                (rem-bytes i64) (max-bytes i64) (wb i64) (shape sh) (out !strbuf)) -> (ParseResult str)
+    (if (fx>= j k)
+      (let* ((witems (fx- whi wlo))
+             (avg0 (if (fx> witems 0) (fx/ wb witems) 1))
+             (next-avg (if (fx< avg0 1) 1 avg0)))
+        (enc-waves-loop vals whi n tw start-depth rem-bytes max-bytes next-avg shape out))
+      (let* ((rg (vec-ref ranges j)) (lo (car rg)) (hi (cdr rg))
+             (p (vec-ref parts j)) (tag (car p)) (di (car (cdr p)))
+             (cs (cdr (cdr p))) (clen (string-length cs)))
+        (cond
+          ((and (fx= tag 0) (fx<= clen rem-bytes))
+           (merge-enc-parts vals ranges parts (fx+ j 1) k wlo whi n tw start-depth (fx- rem-bytes clen) max-bytes
+             (fx+ wb clen) shape (if (fx> clen 0) (strbuf-push-str! out cs) out)))
+          ((and (fx= tag 1) (fx<= clen rem-bytes))
+           (enc-rem-and-merge vals ranges parts j k di hi wlo whi n tw start-depth (fx- rem-bytes clen) max-bytes
+             (fx+ wb clen) shape (if (fx> clen 0) (strbuf-push-str! out cs) out)))
+          (t
+           (enc-rem-and-merge vals ranges parts j k lo hi wlo whi n tw start-depth rem-bytes max-bytes wb shape out))))))
+
+  ;; Stream adaptive byte-bounded encoded waves of vals[i..n) into outer !strbuf out (<= 16 MiB wave budget).
+  (def- (enc-waves-loop v sh) ((vals (vec v)) (i i64) (n i64) (tw i64) (start-depth i64) (rem-bytes i64)
+                               (max-bytes i64) (avg-b i64) (shape sh) (out !strbuf)) -> (ParseResult str)
+    (if (fx>= i n)
+      (cons t (strbuf-to-str out))
+      (let* ((rem-n (fx- n i))
+             (k (if (fx< rem-n tw) rem-n tw))
+             (sc0 (fx/ 16777216 k))
+             (sc1 (cond ((fx< sc0 262144) 262144) ((fx> sc0 2097152) 2097152) (t sc0)))
+             (soft-cap (if (fx< rem-bytes sc1) rem-bytes sc1))
+             (tgt0 (fxshr (fx* k sc1) 1))
+             (tgt (if (fx> tgt0 2097152) 2097152 tgt0))
+             (raw-c (if (fx<= avg-b 0) 256 (fx/ tgt avg-b)))
+             (c1 (cond ((fx< raw-c k) k) ((fx> raw-c 16384) 16384) (t raw-c)))
+             (whi (if (fx> (fx+ i c1) n) n (fx+ i c1)))
+             (wcap0 (if (fx<= avg-b 0) 32768 (fx+ (fx* (fx/ (fx- whi i) k) avg-b) 4096)))
+             (wcap (cond ((fx< wcap0 4096) 4096) ((fx> wcap0 soft-cap) (if (fx> soft-cap 4096) soft-cap 4096)) (t wcap0))))
+        (if (fx<= k 1)
+          (enc-rem-and-merge vals (vec (cons i whi)) (vec (cons 0 (cons whi ""))) 0 1 i whi i whi n tw
+            start-depth rem-bytes max-bytes 0 shape out)
+          (let* ((ranges (make-index-ranges i whi k 0 nil))
+                 (parts (pmap-vec
+                          (lambda ((rg (pair i64 i64))) -> (pair i64 (pair i64 str))
+                            (let ((lo (car rg)) (hi (cdr rg)))
+                              (if (fx>= lo hi) (cons 0 (cons hi ""))
+                                (enc-chunk-capped vals lo lo hi start-depth soft-cap (strbuf-new wcap)))))
+                          ranges)))
+            (merge-enc-parts vals ranges parts 0 k i whi n tw start-depth rem-bytes max-bytes 0 shape out))))))
+
+  ;; Encode a vector of JSON values into LF-terminated JSONL in parallel under explicit JsonlOpts.
+  (def (jsonl-encode-vec-opts-par v) ((vals (vec v)) (opts JsonlOpts) (threads i64)) -> (ParseResult str)
+    (let* ((n (vec-len vals))
+           (max-lines (clamp-lim (opts-lane opts 0 5000000) 67108864))
+           (max-bytes (clamp-lim (opts-lane opts 1 67108864) 67108864))
+           (max-depth (clamp-lim (opts-lane opts 2 128) 128))
+           (start-depth (fx- 128 max-depth))
+           (tw (clamp-threads threads)))
+      (cond
+        ((fx> n max-lines) (cons nil "jsonl: output exceeds max-lines"))
+        ((fx= n 0) (cons t ""))
+        (t
+         (let* ((sh (jnode 'off))
+                (est0 (fx* n (est-val-bytes (vec-ref vals 0))))
+                (cap-hi (if (fx< max-bytes 262144) max-bytes 262144))
+                (cap0 (cond ((fx> est0 cap-hi) cap-hi) ((fx< est0 4096) 4096) (t est0))))
+           (if (or (fx<= tw 1) (fx< n 256))
+             (enc-chunk-loop vals 0 n start-depth max-bytes sh (strbuf-new cap0))
+             (enc-waves-loop vals 0 n tw start-depth max-bytes max-bytes 0 sh (strbuf-new cap0))))))))
+
+  ;; Encode a proper list of values into LF-terminated JSONL in parallel under explicit JsonlOpts.
+  (def (jsonl-encode-opts-par a) ((vals a) (opts JsonlOpts) (threads i64)) -> (ParseResult str)
+    (let ((n (proper-list-len vals 0)))
+      (cond
+        ((fx< n 0) (cons nil "jsonl/encode-lines: expected a list"))
+        ((fx= n 0) (cons t ""))
+        (t (let ((v (list-into-vec vals 0 (vec-make n (jnode nil)))))
+             (jsonl-encode-vec-opts-par v opts threads))))))
+
+  ;; Encode a proper list of values into LF-terminated JSONL in parallel (bit-exact with jtools.jsonl/encode-lines).
+  (def (jsonl-encode-par a) ((vals a) (threads i64)) -> str
+    (let ((n (proper-list-len vals 0)))
+      (cond
+        ((fx< n 0) (error "jsonl/encode-lines: expected a list"))
+        ((fx= n 0) "")
+        (t
+         (let* ((v (list-into-vec vals 0 (vec-make n (jnode nil))))
+                (res (jsonl-encode-vec-opts-par v (jsonl-unlimited-opts) threads)))
+           (cond
+             ((car res) (cdr res))
+             ((equal (cdr res) "jsonl: output exceeds max-bytes")
+              (error "String length limit exceeded (limit 67108864 bytes)\n"))
+             (t (error (cdr res)))))))))
+
+  ;; === Parallel Wave-Bounded filter-encode-lines-par ===
+
+  ;; Filter and encode one LF-aligned chunk s[pos..hi) with exact 1-based line numbers into !strbuf out.
+  ;; lim packs (hi | (rem-bytes << 28)) in one fixnum (both <= 67,108,864 < 2^27).
+  (def- (filter-chunk-loop v sh) ((s str) (pos i64) (lim i64) (line-no i64) (pred (fn (v i64) bool !pure))
+                                  (shape sh) (out !strbuf)) -> (pair bool str)
+    (let ((hi (fxand lim 268435455))
+          (rem-bytes (fxshr lim 28)))
+      (if (fx>= pos hi)
+        (cons t (strbuf-to-str out))
+        (let* ((nl (bytes-find-byte-in s pos hi 10))
+               (end (if (fx< nl 0) hi nl))
+               (next (if (fx< nl 0) hi (fx+ nl 1))))
+          (if (line-blank? s pos end)
+            (filter-chunk-loop s next lim (fx+ line-no 1) pred shape out)
+            (bind ((ok bool) val) (json/parse-range-vals s pos end)
+              (cond
+                ((not ok)
+                 (cons nil (cat "JSONL parse error at line " (str line-no) ": " (jnode val))))
+                ((not (funcall pred (jnode val) line-no))
+                 (filter-chunk-loop s next lim (fx+ line-no 1) pred shape out))
+                (t
+                 (let (((o1 !strbuf) (json/try-stringify-line-into val shape out)))
+                   (cond
+                     ((fx= (strbuf-len o1) 1)
+                      (let ((code (byte (strbuf-to-str o1) 0)))
+                        (cons nil (cond ((fx= code 1) "json/stringify: nesting depth exceeds 128")
+                                        ((fx= code 2) "json/stringify: integer exceeds 4300 digits")
+                                        (t "jsonl/filter-encode-lines: output exceeds 67108864 bytes")))))
+                     ((fx> (strbuf-len o1) rem-bytes)
+                      (cons nil "jsonl/filter-encode-lines: output exceeds 67108864 bytes"))
+                     (t
+                      (filter-chunk-loop s next lim (fx+ line-no 1) pred shape o1))))))))))))
+
+  ;; Entry helper for filter-chunk-loop taking unpacked hi and rem-bytes.
+  (def- (filter-chunk-one v) ((s str) (lo i64) (hi i64) (line-no i64) (pred (fn (v i64) bool !pure))
+                              (rem-bytes i64) (cap i64)) -> (pair bool str)
+    (filter-chunk-loop s lo (fxor hi (fxshl rem-bytes 28)) line-no pred (jnode 'off) (strbuf-new cap)))
+
+  ;; Validate filter-encode wave chunks in order and concatenate into one wave string inside with-arena.
+  (def- (merge-filter-wave v) ((s str) (ranges (vec (pair i64 i64))) (starts i64-vec)
+                               (parts (vec (pair bool str))) (j i64) (active i64)
+                               (pred (fn (v i64) bool !pure)) (rem-bytes i64) (wout !strbuf)) -> (pair bool str)
+    (if (fx>= j active)
+      (cons t (strbuf-to-str wout))
+      (let* ((p (vec-ref parts j))
+             (ok (car p))
+             (cs (cdr p))
+             (clen (string-length cs)))
+        (if (and ok (fx<= clen rem-bytes))
+          (merge-filter-wave s ranges starts parts (fx+ j 1) active pred (fx- rem-bytes clen)
+            (if (fx> clen 0) (strbuf-push-str! wout cs) wout))
+          (let* ((rg (vec-ref ranges j))
+                 (ex (filter-chunk-one s (car rg) (cdr rg) (i64-vec-ref starts j) pred rem-bytes 256)))
+            (if (not (car ex))
+              (cons nil (cdr ex))
+              (let* ((es (cdr ex)) (elen (string-length es)))
+                (merge-filter-wave s ranges starts parts (fx+ j 1) active pred (fx- rem-bytes elen)
+                  (if (fx> elen 0) (strbuf-push-str! wout es) wout)))))))))
+
+  ;; Run one parallel filter-encode wave inside with-arena.
+  (def- (run-filter-wave v) ((s str) (pos i64) (n i64) (line-no i64) (tw i64)
+                             (pred (fn (v i64) bool !pure)) (rem-bytes i64)) -> (pair (pair i64 i64) (pair bool str))
+    (let* ((raw-end (let ((e (fx+ pos 4194304))) (if (fx> e n) n e)))
+           (nl-e (if (fx< raw-end n) (bytes-find-byte-in s raw-end n 10) -1))
+           (wend (cond ((fx>= raw-end n) n) ((fx< nl-e 0) n) (t (fx+ nl-e 1))))
+           (sp (split-wave-lines s pos wend tw))
+           (act (car sp))
+           (rgs (cdr sp))
+           (nlc (if (fx<= act 1)
+                  (let ((r0 (vec-ref rgs 0))) (vec (count-nl-nonws s (car r0) (cdr r0) 0 0)))
+                  (pmap-vec
+                    (lambda ((rg (pair i64 i64))) -> (pair i64 i64)
+                      (if (fx>= (car rg) (cdr rg)) (cons 0 0) (count-nl-nonws s (car rg) (cdr rg) 0 0)))
+                    rgs)))
+           (pf (prefix-lines nlc 0 act line-no (i64-vec-make act 0)))
+           (next-ln (car pf))
+           (starts (cdr pf)))
+      (if (all-blank-chunks? nlc 0 act)
+        (cons (cons wend next-ln) (cons t ""))
+        (let ((parts (if (fx<= act 1)
+                       (let ((r0 (vec-ref rgs 0)))
+                         (vec (filter-chunk-one s (car r0) (cdr r0) line-no pred rem-bytes 4096)))
+                       (pmap-vec
+                         (lambda ((idx i64)) -> (pair bool str)
+                           (if (fx>= idx act)
+                             (cons t "")
+                             (let ((rg (vec-ref rgs idx)))
+                               (filter-chunk-one s (car rg) (cdr rg) (i64-vec-ref starts idx) pred rem-bytes 4096))))
+                         (let* ((want (if (and (fx>= act 2) (fx< act 4)) 4 act))
+                                ((iv (!vec i64)) (vec-make want 0)))
+                           (fill-idx-vec iv 0 want))))))
+          (cons (cons wend next-ln)
+            (merge-filter-wave s rgs starts parts 0 act pred rem-bytes (strbuf-new 4096)))))))
+
+  ;; Stream filter-encode waves into outer !strbuf out with per-wave with-arena reclamation.
+  (def- (filter-waves-loop v) ((s str) (pos i64) (n i64) (line-no i64) (tw i64)
+                               (pred (fn (v i64) bool !pure)) (rem-bytes i64) (out !strbuf)) -> (ParseResult str)
+    (if (fx>= pos n)
+      (cons t (strbuf-to-str out))
+      (let* ((wres (with-arena (run-filter-wave s pos n line-no tw pred rem-bytes)))
+             (meta (car wres))
+             (pr (cdr wres)))
+        (if (not (car pr))
+          (cons nil (cdr pr))
+          (let* ((ws (cdr pr)) (wlen (string-length ws)))
+            (filter-waves-loop s (car meta) n (cdr meta) tw pred (fx- rem-bytes wlen)
+              (if (fx> wlen 0) (strbuf-push-str! out ws) out)))))))
+
+  ;; Parallel wave-bounded JSONL filter + encode (100% bit-exact with jtools.jsonl/filter-encode-lines).
+  (def (filter-encode-lines-par v) ((text str) (pred (fn (v i64) bool !pure)) (threads i64)) -> (ParseResult str)
+    (let ((n (string-length text)) (tw (clamp-threads threads)))
+      (cond
+        ((fx= n 0) (cons t ""))
+        ((or (fx<= tw 1) (fx< n 32768))
+         (filter-chunk-one text 0 n 1 pred 67108864 4096))
+        (t (filter-waves-loop text 0 n 1 tw pred 67108864 (strbuf-new 4096)))))))

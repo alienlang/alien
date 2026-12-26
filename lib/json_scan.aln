@@ -2,7 +2,8 @@
 
 (module json_scan
   (export scan-plain utf8-len scan-utf8 valid-utf8-p valid-utf8-range-p strbuf-push-json-f64! push-json-f64!
-          json-valid-p swar8-u64 swar8-hit swar8-eq swar8-range swar-bad-u64 swar-bad-u32)
+          json-valid-p swar8-u64 swar8-hit swar8-eq swar8-range swar-bad-u64 swar-bad-u32
+          try-stringify-capped try-stringify-line-capped-into)
 
   ;; Replicates byte c (0..255) across all 8 lanes of a u64 using fixnum immediates (zero BigInt boxing).
   (defmacro swar8-u64 (c)
@@ -397,4 +398,259 @@
   ;; Zero-AST-allocation strict RFC 8259 JSON validator (exact parity with json/json-parse: depth <= 128,
   ;; integer literals <= 4300 digits, finite f64 numbers, strict UTF-8 and UTF-16 surrogate pairs, O(1) stack).
   (def json-valid-p ((s str)) -> bool
-    (if (fx< (len s) 0) (json-valid-p s) (jv-vm s 0 (len s) 0 0 nil))))
+    (if (fx< (len s) 0) (json-valid-p s) (jv-vm s 0 (len s) 0 0 nil)))
+
+  ;; === Streaming Byte-Capped JSON Serializer (for parallel workers; zero new data/struct tags) ===
+
+  ;; Erase static element type at the heterogeneous JSON boundary.
+  (def- (jc-node a b) ((v a)) -> b
+    (let ((k 1)) (vec-ref (vec 0 v) k)))
+
+  ;; Clear builder and leave one 1-byte failure code (1=depth, 5=soft-cap).
+  (def- jc-fail ((out !strbuf) (code i64)) -> !strbuf
+    (strbuf-push-byte! (strbuf-clear! out) code))
+
+  ;; Scan s[i..n) for the first byte needing JSON escaping or invalid UTF-8 via 8B SWAR + SIMD.
+  (def- jc-scan-stop ((s str) (i i64) (n i64)) -> i64
+    (if (fx>= i n) n
+      (let ((j0 (if (fx<= (fx+ i 8) n)
+                  (let ((m (swar-bad-u64 (bytes-u64-at s i))))
+                    (if (not (u64= m 0)) (fx+ i (fxshr (i64-ctz m) 3)) (bytes-find-json-special s (fx+ i 8) n)))
+                  (bytes-find-json-special s i n))))
+        (if (or (fx>= j0 n) (fx< (byte s j0) 128)) j0 (scan-plain s j0 n)))))
+
+  ;; Append RFC 8259 escape for byte b (or lossy Latin-1 \u00XX for invalid UTF-8).
+  (def- jc-push-esc ((out !strbuf) (b i64)) -> !strbuf
+    (let ((w (case b (34 8796) (92 23644) (8 25180) (12 26204) (10 28252) (13 29276) (9 29788) (else 0))))
+      (if (not (fx= w 0))
+        (strbuf-push-u16! out w)
+        (let ((hi (byte "0123456789abcdef" (fxshr b 4))) (lo (byte "0123456789abcdef" (fxand b 15))))
+          (strbuf-push-u16! (strbuf-push-u32! out 808482140) (fxor hi (fxshl lo 8)))))))
+
+  ;; Classify map keys: 0=all plain <=64 KiB strings, 1=all valid UTF-8 strings, 2=coerced/invalid UTF-8.
+  (def- (jc-keys-cls k) ((ks (list k)) (cls i64)) -> i64
+    (if (null ks) cls
+      (let ((key (jc-node (car ks))))
+        (if (not (stringp key)) 2
+          (let ((n (string-length key)))
+            (cond
+              ((and (fx<= n 65536) (fx= (jc-scan-stop key 0 n) n)) (jc-keys-cls (cdr ks) cls))
+              ((fx= (scan-utf8 key 0 n) n) (jc-keys-cls (cdr ks) 1))
+              (t 2)))))))
+
+  ;; Escape s[i..n) from first special byte j into out, aborting with code 5 before exceeding cap bytes.
+  (def- jc-esc-capped ((s str) (i i64) (j i64) (n i64) (cap i64) (out !strbuf)) -> !strbuf
+    (if (fx> (fx+ (strbuf-len out) (fx- j i)) cap) (jc-fail out 5)
+      (let (((o1 !strbuf) (if (fx> j i) (strbuf-push-slice! out s i j) out)))
+        (if (fx>= j n)
+          (if (fx>= (strbuf-len o1) cap) (jc-fail o1 5) (strbuf-push-byte! o1 34))
+          (let* ((nx (fx+ j 1)) ((o2 !strbuf) (jc-push-esc o1 (byte s j))))
+            (if (fx> (strbuf-len o2) cap) (jc-fail o2 5)
+              (jc-esc-capped s nx (jc-scan-stop s nx n) n cap o2)))))))
+
+  ;; Append s as a quoted JSON string into out, aborting with code 5 before exceeding cap bytes.
+  (def- jc-quoted-capped ((out !strbuf) (s str) (cap i64)) -> !strbuf
+    (let ((n (string-length s)))
+      (cond
+        ((fx> (fx+ (strbuf-len out) (fx+ n 2)) cap) (jc-fail out 5))
+        ((fx= n 0) (strbuf-push-u16! out 8738))
+        (t (let ((j (jc-scan-stop s 0 n)))
+             (if (fx= j n)
+               (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! out 34) s) 34)
+               (jc-esc-capped s 0 j n cap (strbuf-push-byte! out 34))))))))
+
+  ;; Append array elements i..n after '[' under strict byte ceiling cap and cumulative key budget kbud.
+  (def- (jc-vec-capped a) ((out !strbuf) (v (vec a)) (i i64) (n i64) (depth i64) (cap i64) (kbud i64)) -> !strbuf
+    (cond
+      ((fx> (strbuf-len out) cap) (jc-fail out 5))
+      ((fx>= i n) (if (fx>= (strbuf-len out) cap) (jc-fail out 5) (strbuf-push-byte! out 93)))
+      (t (let* ((el (vec-ref v i))
+                ((o1 !strbuf) (if (fx= i 0) out (strbuf-push-byte! out 44)))
+                ((o2 !strbuf)
+                 (cond
+                   ((fx> (strbuf-len o1) cap) (jc-fail o1 5))
+                   ((stringp el) (jc-quoted-capped o1 el cap))
+                   ((fixnump el) (strbuf-push-i64! o1 el))
+                   ((f64p el) (push-json-f64! o1 el))
+                   (t (jc-val-capped o1 el depth cap kbud)))))
+           (cond ((fx= (strbuf-len o2) 1) o2)
+                 ((fx> (strbuf-len o2) cap) (jc-fail o2 5))
+                 (t (jc-vec-capped o2 v (fx+ i 1) n depth cap kbud)))))))
+
+  ;; Append map members in key order after '{' under strict byte ceiling cap and cumulative key budget kbud.
+  (def- (jc-members-capped k v) ((m (map k v)) (keys (list k)) (first bool) (plain bool) (depth i64) (cap i64)
+                                 (kbud i64) (out !strbuf)) -> !strbuf
+    (cond
+      ((fx> (strbuf-len out) cap) (jc-fail out 5))
+      ((null keys) (if (fx>= (strbuf-len out) cap) (jc-fail out 5) (strbuf-push-byte! out 125)))
+      (t (let* ((raw-k (car keys)) (key (jc-node raw-k)) (val (get m raw-k))
+                ((o2 !strbuf)
+                 (if plain
+                   (if (fx> (fx+ (strbuf-len out) (fx+ (string-length key) (if first 3 4))) cap) (jc-fail out 5)
+                     (strbuf-push-u16! (strbuf-push-str! (if first (strbuf-push-byte! out 34) (strbuf-push-u16! out 8748)) key) 14882))
+                   (let* (((o0 !strbuf) (if first out (strbuf-push-byte! out 44)))
+                          ((o1 !strbuf) (if (fx> (strbuf-len o0) cap) (jc-fail o0 5) (jc-quoted-capped o0 key cap))))
+                     (cond ((fx= (strbuf-len o1) 1) o1) ((fx>= (strbuf-len o1) cap) (jc-fail o1 5))
+                           (t (strbuf-push-byte! o1 58))))))
+                ((o3 !strbuf)
+                 (cond
+                   ((fx= (strbuf-len o2) 1) o2)
+                   ((stringp val) (jc-quoted-capped o2 val cap))
+                   ((fixnump val) (strbuf-push-i64! o2 val))
+                   ((f64p val) (push-json-f64! o2 val))
+                   (t (jc-val-capped o2 val depth cap kbud)))))
+           (cond ((fx= (strbuf-len o3) 1) o3)
+                 ((fx> (strbuf-len o3) cap) (jc-fail o3 5))
+                 (t (jc-members-capped m (cdr keys) nil plain depth cap kbud o3)))))))
+
+  ;; Cold non-acyclic byte emitter for depth >= 12 jc-vm-capped (preserves PWF proof across frame/map calls).
+  (def- jc-deep-push-byte! ((out !strbuf) (b i64)) -> !strbuf
+    (if (fx< b 0) (jc-deep-push-byte! out b) (strbuf-push-byte! out b)))
+
+  ;; Cold non-acyclic u16 emitter for depth >= 12 jc-vm-capped (preserves PWF proof across map-keys).
+  (def- jc-deep-push-u16! ((out !strbuf) (w i64)) -> !strbuf
+    (if (fx< w 0) (jc-deep-push-u16! out w) (strbuf-push-u16! out w)))
+
+  ;; O(1)-stack tail-recursive capped serializer for depth >= 12 (plain 5-slot vec frames, cumulative key budget kbud).
+  (def- (jc-vm-capped a) ((raw-val a) (depth i64) (mode i64) (stk (list (vec a))) (cap i64) (kbud i64) (out !strbuf)) -> !strbuf
+    (if (fx= mode 0)
+      (let ((val (jc-node raw-val)))
+        (cond
+          ((or (vecp val) (mapp val))
+           (cond
+             ((fx>= depth 128) (jc-fail out 1))
+             ((vecp val)
+              (let ((n (vec-len val)) (d1 (fx+ depth 1)))
+                (cond
+                  ((fx= n 0) (if (fx> (fx+ (strbuf-len out) 2) cap) (jc-fail out 5)
+                               (jc-vm-capped raw-val depth 1 stk cap kbud (jc-deep-push-u16! out 23899))))
+                  ((fx>= (strbuf-len out) cap) (jc-fail out 5))
+                  (t (jc-vm-capped (vec-ref val 0) d1 0
+                       (cons (vec (jc-node 0) (jc-node val) (jc-node 1) (jc-node n) (jc-node d1)) stk)
+                       cap kbud (jc-deep-push-byte! out 91))))))
+             (t (let* ((ms (map-len val)) (d1 (fx+ depth 1)) (kcost (fx* ms 32)))
+                  (cond
+                    ((fx= ms 0) (if (fx> (fx+ (strbuf-len out) 2) cap) (jc-fail out 5)
+                                  (jc-vm-capped raw-val depth 1 stk cap kbud (jc-deep-push-u16! out 32123))))
+                    ((fx> kcost (fx- kbud (strbuf-len out))) (jc-fail out 5))
+                    (t (let ((keys (map-keys val)))
+                         (cond
+                           ((or (null keys) (fx= (jc-keys-cls keys 0) 2)) (jc-fail out 5))
+                           ((fx>= (strbuf-len out) cap) (jc-fail out 5))
+                           (t (jc-vm-capped raw-val d1 2
+                                (cons (vec (jc-node 1) (jc-node val) (jc-node keys) (jc-node t) (jc-node d1) (jc-node kcost)) stk)
+                                cap (fx- kbud kcost) (jc-deep-push-byte! out 123)))))))))))
+          (t (jc-vm-capped raw-val depth 1 stk cap kbud (jc-val-capped out val depth cap kbud)))))
+      (let ((olen (strbuf-len out)))
+        (cond
+          ((and (fx= mode 1) (fx= olen 1) (not (null stk))) out)
+          ((fx> olen cap) (jc-fail out 5))
+          ((null stk) out)
+          (t (let* ((fr (car stk)) (rest (cdr stk)) (ftag (jc-node (vec-ref fr 0))))
+               (if (fx= ftag 0)
+                 (let ((v (jc-node (vec-ref fr 1))) (i (jc-node (vec-ref fr 2)))
+                       (n (jc-node (vec-ref fr 3))) (d (jc-node (vec-ref fr 4))))
+                   (cond ((fx>= olen cap) (jc-fail out 5))
+                         ((fx>= i n) (jc-vm-capped raw-val d 1 rest cap kbud (jc-deep-push-byte! out 93)))
+                         (t (jc-vm-capped (vec-ref v i) d 0
+                              (cons (vec (jc-node 0) (jc-node v) (jc-node (fx+ i 1)) (jc-node n) (jc-node d)) rest)
+                              cap kbud (jc-deep-push-byte! out 44)))))
+                 (let ((m (jc-node (vec-ref fr 1))) (keys (jc-node (vec-ref fr 2)))
+                       (first (jc-node (vec-ref fr 3))) (d (jc-node (vec-ref fr 4)))
+                       (kc (jc-node (vec-ref fr 5))))
+                   (if (null keys)
+                     (if (fx>= olen cap) (jc-fail out 5) (jc-vm-capped raw-val d 1 rest cap (fx+ kbud kc) (jc-deep-push-byte! out 125)))
+                     (let* ((raw-k (car keys)) (key (jc-node raw-k)) (val (map-get m raw-k))
+                            ((o1 !strbuf) (if first out (jc-deep-push-byte! out 44)))
+                            ((o2 !strbuf) (if (fx> (strbuf-len o1) cap) (jc-fail o1 5) (jc-quoted-capped o1 key cap))))
+                       (cond ((fx= (strbuf-len o2) 1) o2) ((fx>= (strbuf-len o2) cap) (jc-fail o2 5))
+                             (t (jc-vm-capped val d 0
+                                  (cons (vec (jc-node 1) (jc-node m) (jc-node (cdr keys)) (jc-node nil) (jc-node d) (jc-node kc)) rest)
+                                  cap kbud (jc-deep-push-byte! o2 58))))))))))))))
+
+  ;; Append RFC 8259 JSON for raw-val under strict byte ceiling cap and cumulative key budget kbud.
+  ;; Rare BigInts, coerced/invalid-UTF-8 map keys (cls=2), wide maps exceeding kbud, and non-JSON Lisp values
+  ;; soft-stop (code 5) so sequential fallback calls json/stringify safely without unbounded parallel allocations.
+  (def- (jc-val-capped a) ((out !strbuf) (raw-val a) (depth i64) (cap i64) (kbud i64)) -> !strbuf
+    (let ((val (jc-node raw-val)))
+      (cond
+        ((stringp val) (jc-quoted-capped out val cap))
+        ((numberp val)
+         (if (fixnump val)
+           (let (((o !strbuf) (strbuf-push-i64! out val))) (if (fx> (strbuf-len o) cap) (jc-fail o 5) o))
+           (jc-fail out 5)))
+        ((vecp val)
+         (cond ((fx>= depth 128) (jc-fail out 1))
+               ((fx>= depth 12) (jc-vm-capped val depth 0 nil cap kbud out))
+               ((fx= (len val) 0) (if (fx> (fx+ (strbuf-len out) 2) cap) (jc-fail out 5) (strbuf-push-u16! out 23899)))
+               ((fx>= (strbuf-len out) cap) (jc-fail out 5))
+               (t (jc-vec-capped (strbuf-push-byte! out 91) val 0 (len val) (fx+ depth 1) cap kbud))))
+        ((mapp val)
+         (let* ((ms (map-len val)) (kcost (fx* ms 32)))
+           (cond ((fx>= depth 128) (jc-fail out 1))
+                 ((fx>= depth 12) (jc-vm-capped val depth 0 nil cap kbud out))
+                 ((fx= ms 0) (if (fx> (fx+ (strbuf-len out) 2) cap) (jc-fail out 5) (strbuf-push-u16! out 32123)))
+                 ((fx> kcost (fx- kbud (strbuf-len out))) (jc-fail out 5))
+                 ((fx>= (strbuf-len out) cap) (jc-fail out 5))
+                 (t (let* ((ks (map-keys val)) (cls (jc-keys-cls ks 0)))
+                      (if (fx= cls 2) (jc-fail out 5)
+                        (jc-members-capped val ks t (fx= cls 0) (fx+ depth 1) cap (fx- kbud kcost) (strbuf-push-byte! out 123))))))))
+        ((or (eq val 'json-null) (null val) (eq val 'json-true) (eq val t))
+         (if (fx> (fx+ (strbuf-len out) 4) cap) (jc-fail out 5)
+           (strbuf-push-u32! out (if (or (eq val 'json-null) (null val)) 1819047278 1702195828))))
+        ((eq val 'json-false)
+         (if (fx> (fx+ (strbuf-len out) 5) cap) (jc-fail out 5)
+           (strbuf-push-byte! (strbuf-push-u32! out 1936482662) 101)))
+        ((f64p val)
+         (let (((o !strbuf) (push-json-f64! out val))) (if (fx> (strbuf-len o) cap) (jc-fail o 5) o)))
+        ((symbolp val) (jc-quoted-capped out (str val) cap))
+        (t (jc-fail out 5)))))
+
+  ;; Non-throwing streaming byte-capped JSON serializer starting at start-depth with strict ceiling max-bytes.
+  ;; init-cap pre-sizes the item strbuf (clamped to [128, min(4096, lim)]) to eliminate per-item reallocs.
+  ;; Returns (0 . json) on ok, (1 . err) on depth error, or (5 . "") on soft-cap/fallback.
+  (def (try-stringify-capped a) ((val a) (start-depth i64) (max-bytes i64) (init-cap i64)) -> (pair i64 str)
+    (let ((v (jc-node val)) (sd (if (fx< start-depth 0) 0 start-depth))
+          (lim (if (fx> max-bytes 67108864) 67108864 max-bytes)))
+      (cond
+        ((fx<= lim 0) (cons 5 ""))
+        ((or (null v) (eq v 'json-null)) (if (fx< lim 4) (cons 5 "") (cons 0 "null")))
+        ((or (eq v 'json-true) (eq v t)) (if (fx< lim 4) (cons 5 "") (cons 0 "true")))
+        ((eq v 'json-false) (if (fx< lim 5) (cons 5 "") (cons 0 "false")))
+        ((and (stringp v) (fx= (string-length v) 0)) (if (fx< lim 2) (cons 5 "") (cons 0 "\"\"")))
+        ((and (vecp v) (fx= (vec-len v) 0))
+         (cond ((fx>= sd 128) (cons 1 "json/stringify: nesting depth exceeds 128")) ((fx< lim 2) (cons 5 "")) (t (cons 0 "[]"))))
+        ((and (mapp v) (fx= (map-len v) 0))
+         (cond ((fx>= sd 128) (cons 1 "json/stringify: nesting depth exceeds 128")) ((fx< lim 2) (cons 5 "")) (t (cons 0 "{}"))))
+        (t (let* ((ic0 (cond ((fx< init-cap 128) 128) ((fx> init-cap 4096) 4096) (t init-cap)))
+                  (ic (if (fx> ic0 lim) lim ic0))
+                  ((out !strbuf) (jc-val-capped (strbuf-new ic) val sd lim lim))
+                  (olen (strbuf-len out)))
+             (if (fx> olen lim) (cons 5 "")
+               (let ((s (strbuf-to-str out)))
+                 (if (fx= olen 1)
+                   (let ((b (byte s 0)))
+                     (cond ((fx= b 1) (cons 1 "json/stringify: nesting depth exceeds 128"))
+                           ((fx= b 5) (cons 5 "")) (t (cons 0 s))))
+                   (cons 0 s)))))))))
+
+  ;; Append one compact JSON value plus LF directly into out under strict byte ceiling cap (zero per-line strbuf!).
+  ;; Returns a 1-byte failure sentinel (1=depth error, 5=soft-cap/fallback) on stop, else len >= 2.
+  (def (try-stringify-line-capped-into a) ((val a) (start-depth i64) (cap i64) (out !strbuf)) -> !strbuf
+    (let ((start (strbuf-len out))
+          (sd (if (fx< start-depth 0) 0 start-depth))
+          (lim (if (fx> cap 67108864) 67108864 cap)))
+      (if (fx>= start (fx- lim 1))
+        (jc-fail out 5)
+        (let* (((o1 !strbuf) (jc-val-capped out val sd (fx- lim 1) (fx- lim 1)))
+               (n1 (strbuf-len o1)))
+          (cond
+            ((fx= n1 1)
+             (if (fx> start 0)
+               o1
+               (let ((b (byte (strbuf-to-str o1) 0)))
+                 (if (or (fx= b 1) (fx= b 5))
+                   (strbuf-push-byte! (strbuf-new 1) b)
+                   (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 16) b) 10)))))
+            ((fx>= n1 lim) (jc-fail o1 5))
+            (t (strbuf-push-byte! o1 10))))))))

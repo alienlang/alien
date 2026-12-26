@@ -3,11 +3,16 @@
 
 (module jtools.jsonl
   (import json :as json)
+  (import jtools.jsonl_par :as jp)
   (export parse-lines
           parse-lines-recover
           fold-lines
           encode-line
-          encode-lines filter-encode-lines)
+          encode-lines filter-encode-lines
+          jsonl-default-opts jsonl-opts-with-max-lines jsonl-opts-with-max-bytes jsonl-opts-with-max-depth
+          parse-lines-par parse-lines-opts-par jsonl-parse-par jsonl-parse-opts-par
+          encode-lines-par encode-lines-opts-par jsonl-encode-par jsonl-encode-opts-par
+          filter-encode-lines-par)
 
   ;; Ordered list of decoded JSON values from a JSONL stream, parameterized so strict callers and gradual callers share
   ;; the same API without explicit any.
@@ -345,4 +350,40 @@
   (def (filter-encode-lines v !e) ((text str) (pred (fn (v i64) bool !e))) -> (ParseResult str) !e
     (let* ((n (len text)) (c (fx+ (fxshr n 2) 4096)))
       (filter-encode-loop text 0 n 1 pred (jsonl-node nil) 2
-        (strbuf-new (if (fx> c 8388608) 8388608 c))))))
+        (strbuf-new (if (fx> c 8388608) 8388608 c)))))
+
+  ;; Default parallel JSONL limits: 5,000,000 lines, 64 MiB bytes, nesting depth 128.
+  (def jsonl-default-opts () -> jp/JsonlOpts (jp/jsonl-default-opts))
+  ;; Set max-lines limit on JsonlOpts.
+  (def jsonl-opts-with-max-lines ((opts jp/JsonlOpts) (n i64)) -> jp/JsonlOpts (jp/jsonl-opts-with-max-lines opts n))
+  ;; Set max-bytes limit on JsonlOpts.
+  (def jsonl-opts-with-max-bytes ((opts jp/JsonlOpts) (n i64)) -> jp/JsonlOpts (jp/jsonl-opts-with-max-bytes opts n))
+  ;; Set max-depth limit on JsonlOpts.
+  (def jsonl-opts-with-max-depth ((opts jp/JsonlOpts) (n i64)) -> jp/JsonlOpts (jp/jsonl-opts-with-max-depth opts n))
+  ;; Parallel wave-bounded JSONL parser with explicit JsonlOpts (100% bit-exact with parse-lines).
+  (def (parse-lines-opts-par r) ((text str) (opts jp/JsonlOpts) (threads i64)) -> (ParseResult r)
+    (jp/jsonl-parse-opts-par text opts threads))
+  ;; Parallel wave-bounded JSONL parser with default limits (100% bit-exact with parse-lines).
+  (def (parse-lines-par r) ((text str) (threads i64)) -> (ParseResult r)
+    (jp/jsonl-parse-par text threads))
+  ;; Alias for parse-lines-opts-par.
+  (def (jsonl-parse-opts-par r) ((text str) (opts jp/JsonlOpts) (threads i64)) -> (ParseResult r)
+    (jp/jsonl-parse-opts-par text opts threads))
+  ;; Alias for parse-lines-par.
+  (def (jsonl-parse-par r) ((text str) (threads i64)) -> (ParseResult r)
+    (jp/jsonl-parse-par text threads))
+  ;; Parallel wave-bounded JSONL encoder with explicit JsonlOpts (non-throwing ParseResult).
+  (def (encode-lines-opts-par a) ((vals a) (opts jp/JsonlOpts) (threads i64)) -> (ParseResult str)
+    (jp/jsonl-encode-opts-par vals opts threads))
+  ;; Parallel wave-bounded JSONL encoder (100% bit-exact with encode-lines).
+  (def (encode-lines-par a) ((vals a) (threads i64)) -> str
+    (jp/jsonl-encode-par vals threads))
+  ;; Alias for encode-lines-opts-par.
+  (def (jsonl-encode-opts-par a) ((vals a) (opts jp/JsonlOpts) (threads i64)) -> (ParseResult str)
+    (jp/jsonl-encode-opts-par vals opts threads))
+  ;; Alias for encode-lines-par.
+  (def (jsonl-encode-par a) ((vals a) (threads i64)) -> str
+    (jp/jsonl-encode-par vals threads))
+  ;; Parallel wave-bounded JSONL filter + encode (100% bit-exact with filter-encode-lines).
+  (def (filter-encode-lines-par v) ((text str) (pred (fn (v i64) bool !pure)) (threads i64)) -> (ParseResult str)
+    (jp/filter-encode-lines-par text pred threads)))

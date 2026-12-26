@@ -2,22 +2,18 @@
 (module data.csv
   (export CsvOpts default-csv-opts
           csvopts-with-delimiter csvopts-with-quote-byte csvopts-with-strip-bom csvopts-with-strict-cols
-          csvopts-with-max-bytes csvopts-with-max-rows csvopts-with-max-cols
-          csvopts-with-max-cells csvopts-with-max-field-bytes
-          csvopts-with-quote-all csvopts-with-crlf csvopts-with-escape-formulas
-          CsvTable csvtable-columns csvtable-rows csvtable-index
-          CsvInt csvint-value CsvNumber CsvInteger CsvFloat
-          CsvStats csvstats-count csvstats-empty csvstats-sum csvstats-min csvstats-max
-          CsvFlat csvflat-data csvflat-data-len csvflat-row-offs csvflat-nrows csvflat-data-str csvflat-row-str
-          csv-parse-flat csv-parse-flat-opts
+          csvopts-with-max-bytes csvopts-with-max-rows csvopts-with-max-cols csvopts-with-max-cells csvopts-with-max-field-bytes
+          csvopts-with-quote-all csvopts-with-crlf csvopts-with-escape-formulas CsvTable csvtable-columns csvtable-rows csvtable-index
+          CsvInt csvint-value CsvNumber CsvInteger CsvFloat CsvStats csvstats-count csvstats-empty csvstats-sum csvstats-min csvstats-max
+          CsvFlat csvflat-data csvflat-data-len csvflat-row-offs csvflat-nrows csvflat-data-str csvflat-row-str csv-parse-flat csv-parse-flat-opts
           csv-flat-col-index csv-flat-stats-col csv-flat-group-count csv-flat-format-finish
           csv-parse csv-parse-opts csv-parse-records csv-parse-records-opts tsv-parse
           csv-format csv-format-opts csv-format-table csv-format-table-opts csv-format-table-finish csv-escape-formula
-          csv-col csv-select csv-filter-rows csv-group-count csv-sum-col csv-stats-col csv-infer-schema)
+          csv-col csv-select csv-filter-rows csv-group-count csv-sum-col csv-stats-col csv-infer-schema csv-opts-fields csv-build-flat)
   (import result :as res)
   (import macros :only (let-result))
   (import data.csv_bom :only (csv-formula? csv-escape-formula-impl csv-clamp-limit csv-clamp-fx csv-pack-parse-lim
-                              csv-plan-row0 csv-q0-need csv-push-q0))
+                              csv-plan-row0 csv-q0-need csv-push-q0 csv-valid-flat-offs?))
 
   (type Row (vec str))
   (type Rows (vec Row))
@@ -1993,4 +1989,10 @@
                  ((and (not bom?) (fx= dlen (string-length data)) (or (fx< flim 0) (and (fx>= flim s0) (fx<= flim 67108864))))
                   (flat-fmt-fast out data 0 0 -2 (if (fx< flim 0) -1 (fxor (fxshl flim 27) (fx- flim s0)))))
                  (t (flat-fmt-stream out data 0 dlen flim bom?)))))
-        (t (res/Err "csv: csv-flat-format-finish supports standard comma/quote LF dialect"))))))
+        (t (res/Err "csv: csv-flat-format-finish supports standard comma/quote LF dialect")))))
+  ;; Inspect all dialect, limit, and formatting fields of CsvOpts as a 12-tuple.
+  (def csv-opts-fields ((o CsvOpts)) -> (tuple str str bool bool i64 i64 i64 i64 i64 bool bool bool)
+    (vec (csvopts-delimiter o) (csvopts-quote-byte o) (csvopts-strip-bom o) (csvopts-strict-cols o) (csvopts-limit-bytes o) (csvopts-limit-rows o) (csvopts-limit-cols o) (csvopts-limit-cells o) (csvopts-limit-field-bytes o) (csvopts-quote-all o) (csvopts-crlf o) (csvopts-escape-formulas o)))
+  ;; Construct a CsvFlat from flat US/RS data, length, row offsets, and row count (falls back to empty on invalid invariants).
+  (def csv-build-flat ((data str) (dlen i64) (offs i32-vec) (nrows i64)) -> CsvFlat
+    (if (csv-valid-flat-offs? data dlen offs nrows) (make-csvflat data dlen offs nrows "") (make-csvflat "" 0 (i32-vec-make 1 0) 0 ""))))

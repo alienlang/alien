@@ -6,6 +6,62 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Scaled pure-stdlib structured data parsers, formatters, and validators across `T = 1, 2, 3, 4, 8, 16` cores with
+  explicit, statically separated `pmap-vec` `-par` APIs (`lib/data/csv_par.aln`, `lib/jtools/jsonl_par.aln`,
+  `lib/jtools/jsonl.aln`, `lib/json.aln`, `lib/json_scan.aln`, `lib/document_mods/jsonschema.aln`), strict 100%
+  bit-exact parity (`T1 == T2 == T3 == T4 == T8 == T16 == scalar`), exact sequential first-error order,
+  streaming byte-capped `<= +64 MiB` extra peak RSS (`T16 - T1`) across CSV, JSON batch (`parse-batch-par`,
+  `stringify-batch-par`), `encode-lines-par`, and JSON Schema batch validation workloads (including adversarial
+  60 MiB / nested wide-map / large array-of-objects / `16 x (list <3 MiB>)` inputs; see JSONL note below for
+  uncapped GC-slack RSS vs minimum-heap delta on `parse-lines-par` and `filter-encode-lines-par`), `+0 B` SHA-256
+  byte-identical dual-arch scalar `-Os` binaries on both `x86-64-linux` and `aarch64-linux` plus `app_dw_x64 -O2`,
+  and `0` new `@opt-hot` / `--fail-on-opt-fallback` fallbacks on both `x86-64-linux` and `aarch64-linux`:
+  - **Parallel CSV (`data.csv_par`)**: added `csv-parse-par`, `csv-parse-opts-par`, `csv-parse-flat-par`,
+    `csv-parse-flat-opts-par`, `csv-format-par`, `csv-format-opts-par`, `csv-format-table-par`, and
+    `csv-format-table-opts-par`, plus full `CsvFlat` offset/US/RS invariant validation in `csv-build-flat`. Uses an
+    8-byte SWAR parallel quote-parity boundary scanner to find exact RFC 4180 record boundaries across quoted
+    newlines, escaped quotes (`""`), CRLF/LF/CR, BOM, custom delimiters/quotes, ragged vs strict columns, and
+    clamped limits (`max-bytes`, `max-rows`, `max-cols`, `max-cells`, `max-field-bytes`), with byte-bounded `with-arena`
+    waves and direct single-row fallback for oversized cells. Warm 30-32 MiB scaling (`T1 -> T2 -> T16`):
+    `csv-parse-flat-par` LF 2.48x at T2 / 4.50x at T16 (`133.5 -> 53.8 -> 29.7 ms`), quoted+CRLF `csv-parse-flat-par`
+    1.09x at T2 / 3.40x at T16 (`117.8 -> 108.3 -> 34.7 ms`). Boxed `csv-parse-par` (`0.61x` at T2, `1.06x` at T16)
+    and fast unquoted `csv-format-par` (`0.63x` at T2, `1.03x` at T16) pay `pmap-vec` heap-graph/wave-copy overhead at
+    low thread counts; prefer `csv-parse-flat-par` or `T >= 8` on heavier workloads.
+  - **Parallel JSONL (`jtools.jsonl_par`, re-exported from `jtools.jsonl`)**: added `jsonl-default-opts` /
+    `jsonl-opts-with-max-{lines,bytes,depth}` (with safe `< 3` lane guards), `parse-lines-par` (`jsonl-parse-par`,
+    unlimited lines matching scalar), `parse-lines-opts-par` (`jsonl-parse-opts-par`), `jsonl-parse-vec[-opts]-par`,
+    `encode-lines-par` (`jsonl-encode-par`), `encode-lines-opts-par` (`jsonl-encode-opts-par`), and
+    `filter-encode-lines-par` with carry-free exact RFC 8259 whitespace SWAR (`{9, 10, 13, 32}`), exact 1-based
+    physical line numbers, zero-alloc blank-line wave skipping, byte-and-record-capped dense waves, and byte-bounded
+    adaptive encode waves (256-item initial probe, 2 MiB wave target, organic `!strbuf` growth without Wave-0 bimodal
+    over-reservation; small records scale cleanly while multi-KB records can be faster at T1 due to wave-copy
+    overhead). Warm ~30 MiB scaling (`T1 -> T2 -> T16`): `filter-encode-lines-par` 1.81x at T2 / 5.44x at T16
+    (`118.1 -> 65.2 -> 21.7 ms`), and boxed `parse-lines-par` 0.59x at T2 / 1.33x at T16 (`92.8 -> 156.9 -> 69.8 ms`;
+    crosses over at `T >= 4..8` due to decoded AST transfer). Memory note on large arrays-of-objects JSONL lines:
+    under the uncapped default GC, heap-slack swings can push `T16 - T1` RSS above `+64 MiB` on `parse-lines-par`
+    (up to `+147..+228 MiB` median, while T1 alone swings `262..402 MiB`) and `filter-encode-lines-par` (up to
+    `+67..+89 MiB`), whereas true working-set overhead measured by smallest succeeding `ALIEN_MAX_HEAP` is at most
+    `+38 MB` for `parse-lines-par` and `+3 MB` for `filter-encode-lines-par`.
+  - **Parallel JSON Batch (`json`) & JSON Schema Batch Validation (`jsonschema`)**: added `parse-batch-par`
+    (`json-parse-batch-par`), `parse-batch-opts-par` (`json-parse-batch-opts-par`), and adaptive 2 MiB wave-bounded
+    `stringify-batch-par` (`json-stringify-batch-par`, probing `<= 8` items in Wave 0 and capping active wave workers
+    to `min(k, wave-items)` with live-ancestor `32 * map-len` key budget restored on map close) in `lib/json.aln`
+    (keeps `T16 - T1` extra RSS `<= +36 MiB` across small and large array-of-objects batches; small records scale at
+    `T >= 2..16` while large multi-hundred-KB items limit active workers per 2 MiB wave and can be slower at low `T`;
+    boxed `parse-batch-par` 1.07x at T2 / 1.20x at T16), plus `js-validate-batch-par` (`jsonschema-validate-batch-par`),
+    `js-valid-batch-par` (`jsonschema-valid-batch-par`), and `js-validate-text-batch-par`
+    (`jsonschema-validate-text-batch-par`) in `lib/document_mods/jsonschema.aln` (warm ~30 MiB scaling:
+    `js-validate-text-batch-par` 1.60x at T2 / 5.99x at T16 `82.3 -> 51.3 -> 13.8 ms` with shared `(res/Ok nil)` and
+    per-wave `with-arena` `JVal` reclamation; `js-valid-batch-par` 1.69x at T2 / 4.30x at T16 `14.8 -> 8.8 -> 3.45 ms`).
+  - Added `tests/stdlib/formats/json/data_par_test.aln` wired into `tests/run_pkg_test.aln` (`csv`, `pkg`, and
+    `jsonschema` suites passing across `-O1`, `-O2`, `GC64K`, AArch64 `qemu-aarch64`, nested `pmap-vec`,
+    quoted-newline/CRLF boundary sweeps, SWAR borrow & control-byte regressions, `jc-push-esc` escaping / invalid
+    UTF-8 / `f64` edges / bigints / non-string map keys / depth `11..13` & `127..129` parity, nested wide-map
+    cumulative ancestor key-budget & deep sibling-map restoration, large arrays-of-objects batch parity, forged
+    `CsvFlat` invariant checks, cross-wave `> 8,192` / `> 4.5 MiB` mutant killers, dual-error first-error order,
+    `> 5M`-line unlimited JSONL and `5.1M`-cell CSV flat error parity, `16 x (list <3 MiB>)` soft-stop RSS parity,
+    and 16 MiB floods + `1,048,577` `{}` schema + `1.5M` empty stringify + bimodal JSONL encode under
+    `ALIEN_MAX_HEAP=50000000`).
 - The ML runtime library's 1,540-line C self-test is now two pure-Alien suites, `guard` and `dlopen`, of
   `tests/ml/m21_rt_cuda_selftest_ffi_test.aln`. Full gates require the exact suite list, checks that cannot run print
   `[SKIP]`, and the `m19` warm-call allocation checks fail if their heap counter stops working.

@@ -3682,6 +3682,69 @@
          (idx (if (equal section "all") (map) (index-section-rows rows))))
     (run-section-with repo-dir alien tmp-dir section rows idx t0)))
 
+;; Section pkg row split out of section-rows-1 to keep every section builder strictly <= 150 LOC.
+(def- section-pkg-row () (!io !fs !exec !dyn)
+  (sec "pkg" '((ra run-modes "pkg --caps none" "tests/tooling/pkg_test.aln" ("--caps" "none") "ALL_TESTS_PASSED" all)
+    (ra run-modes "sse_jsonrpc --caps none" "tests/stdlib/net/sse_jsonrpc_test.aln" ("--caps" "none") "ALL_TESTS_PASSED" all)
+    (ra run-modes "sse_regress --caps none" "tests/stdlib/net/sse_regress_test.aln" ("--caps" "none") "ALL_TESTS_PASSED" all)
+    (ra run-modes "jsonrpc_regress --caps try" "tests/stdlib/net/jsonrpc_regress_test.aln" ("--caps" "try") "ALL_TESTS_PASSED" all)
+    (ra run-modes "json_r16 --caps io,try" "tests/stdlib/formats/json/json_r16_test.aln" ("--caps" "io,try") "ALL_TESTS_PASSED" all)
+    (ra run-modes "jsonl_fastpath --caps io" "tests/stdlib/formats/json/jsonl_fastpath_test.aln" ("--caps" "io") "ALL_TESTS_PASSED" all)
+    (r run-line-check "jsonl_fastpath 64MiB raw-copy guard (-O2)"
+      (alien "-O2" "--caps" "io" "--lib-dir" "lib" "--file" "tests/stdlib/formats/json/jsonl_fastpath_test.aln" "--run" "main-64mib") nil
+      "JSONL_64MIB_OK")
+    ;; Catches allocation-wasting hard-bailout backoff regressions (2-key 3000B-string + null tail; ~35.1 MB ON vs ~45.9 MB OFF).
+    (rat run-peak-live-cases "jsonl_backoff" "tests/stdlib/formats/json/jsonl_fastpath_test.aln" ("--caps" "io") ("main-backoff-alloc")
+      "JSONL_BACKOFF_OK" (mem 50331648 40000000 0) (o2))
+    (r run-marker-check "jtools.jsonl x86-64 -O2 --opt-notes --fail-on-opt-fallback"
+      (alien "-O2" "--caps" "none" "--check-only" "--opt-notes" "--fail-on-opt-fallback" "--target" "x86-64-linux" "--lib-dir" "lib" "--file"
+        "lib/jtools/jsonl.aln") nil nil)
+    (r run-marker-check "jtools.jsonl aarch64 -O2 --opt-notes --fail-on-opt-fallback"
+      (alien "-O2" "--caps" "none" "--check-only" "--opt-notes" "--fail-on-opt-fallback" "--target" "aarch64-linux" "--lib-dir" "lib" "--file"
+        "lib/jtools/jsonl.aln") nil nil)
+    (r run-marker-check "jtools.jsonl_par x86-64 -O2 --opt-notes --fail-on-opt-fallback"
+      (alien "-O2" "--caps" "none" "--check-only" "--opt-notes" "--fail-on-opt-fallback" "--target" "x86-64-linux" "--lib-dir" "lib" "--file"
+        "lib/jtools/jsonl_par.aln") nil nil)
+    (r run-marker-check "jtools.jsonl_par aarch64 -O2 --opt-notes --fail-on-opt-fallback"
+      (alien "-O2" "--caps" "none" "--check-only" "--opt-notes" "--fail-on-opt-fallback" "--target" "aarch64-linux" "--lib-dir" "lib" "--file"
+        "lib/jtools/jsonl_par.aln") nil nil)
+    (ra run-modes "data_par (csv/jsonl/json/jsonschema pmap-vec T1..T16) --caps none" "tests/stdlib/formats/json/data_par_test.aln"
+      ("--caps" "none") "ALL_TESTS_PASSED" all)
+    (rat run-a64-file t "[SKIP] data_par aarch64 -O2: qemu-aarch64 not found" "data_par_a64" "data_par build aarch64 -O2"
+      ("-O2" "--target" "aarch64-linux" "--caps" "none") "tests/stdlib/formats/json/data_par_test.aln" "data_par aarch64 -O2 (qemu-aarch64)"
+      "main" "ALL_TESTS_PASSED")
+    (r run-marker-check "data_par build -O2 for hostile/5M gates"
+      (alien "-O2" "--caps" "none" "--lib-dir" "lib" "--file" "tests/stdlib/formats/json/data_par_test.aln" "--bin" (tmp "data_par_o2")) nil nil)
+    (r run-line-check "data_par hostile 16 MiB floods & 1M {} / 1.5M empty under ALIEN_MAX_HEAP=50000000 (-O2)"
+      ((tmp "data_par_o2") "--call" "main-hostile")
+      ((pair "ALIEN_MAX_HEAP" "50000000") (pair "ALIEN_POOL_MAX_WORKERS" "16")) "\"HOSTILE_PAR_OK\"")
+    (r run-line-check "data_par >5M lines unlimited parse-lines-par & 5.1M-cell CSV flat order (-O2)"
+      ((tmp "data_par_o2") "--call" "main-large")
+      ((pair "ALIEN_POOL_MAX_WORKERS" "16")) "\"LARGE_PAR_OK\"")
+    (rat run-a64-file t "[SKIP] jsonl_fastpath aarch64 -O2: qemu-aarch64 not found" "jsonl_fastpath_a64" "jsonl_fastpath build aarch64 -O2"
+      ("-O2" "--target" "aarch64-linux" "--caps" "io") "tests/stdlib/formats/json/jsonl_fastpath_test.aln" "jsonl_fastpath aarch64 -O2 (qemu-aarch64)"
+      "main" "ALL_TESTS_PASSED")
+    (rat run-wasm32-compact-marker "jsonl_fastpath" "tests/stdlib/formats/json/jsonl_fastpath_test.aln" ("--caps" "io") "ALL_TESTS_PASSED")
+    (ra run-modes "sjson_acr_proto_regress --caps io,try --strict-types" "tests/core/sjson_acr_proto_regress_test.aln"
+      ("--caps" "io,try" "--strict-types") "sjson_acr_proto_regress_test: PASS (25 checks)" all)
+    (rat run-wasm32-compact-marker "sjson_acr_proto_regress" "tests/core/sjson_acr_proto_regress_test.aln" ("--caps" "io,try" "--strict-types")
+      "sjson_acr_proto_regress_test: PASS (25 checks)")
+    (r run-line-check "jsonrpc_regress encoder errors (--caps try)"
+      (alien "-O1" "--caps" "try" "--lib-dir" "lib" "--file" "tests/stdlib/net/jsonrpc_regress_test.aln" "--run" "main-try") nil
+      "ALL_TRY_TESTS_PASSED")
+    (r run-marker-check "path Lean 4 extraction (--lean)" (alien "--lib-dir" "lib" "--file" "lib/path.aln" "--lean" "--lean-out" (tmp "path.lean"))
+      nil nil)
+    (rat run-peak-live-cases "json_mem" "tests/stdlib/formats/json/json_mem_test.aln" ("--caps" "none")
+      ("sjson-escapes" "sjson-unicode" "json-escapes" "json-unique-unicode" "jsonl-escapes" "jsonrpc-escapes" "lsp-escapes" "lsp-unicode"
+        "lsp-reader-escapes" "sjson-encode" "sjson-encode-pretty" "sjson-json-escape" "json-quote-str" "json-stringify" "json-invalid-key"
+        "lsp-json-quote" "lsp-json-encode" "jsonrpc-encode-result") "JSON_MEM_OK" (mem 100663296 2147483648 0) (o1 o2))
+    (rat run-peak-live-cases-rt "json_mem skewed-first-element & DAG-wrap presize (GC64K)" "tests/stdlib/formats/json/json_mem_test.aln" ("--caps" "none")
+      ("sjson-encode-skewed" "json-stringify-skewed" "sjson-encode-dag-wrap" "json-stringify-dag-wrap") "JSON_MEM_OK" (mem 100663296 536870912 0)
+      (o1gc o2gc))
+    (rat run-peak-live-cases "sse_mem" "tests/stdlib/net/sse_mem_test.aln" ("--caps" "none")
+      ("ff-events" "alt-events" "ff-chunk" "ff-line" "held-tail" "data-lines" "data-empty" "chunk-lines") "SSE_MEM_OK" (mem 100663296 1073741824 0)
+      (o1 o2)))))
+
 ;; Section rows, part 1 of 12, in `all` execution order (see section-table).
 (def- section-rows-1 () (!io !fs !exec !dyn)
   (list
@@ -3689,50 +3752,8 @@
     (sec "eccqr" '((ra run-modes "ecc_qr conformance" "tests/stdlib/media/ecc_qr_test.aln" strict "ALL_TESTS_PASSED" all)
       (ra run-modes "ecc_qr 50k malformed" "tests/stdlib/media/ecc_qr_edge_test.aln" strict "MALFORMED=50000" (o2 o2gc))
       (rat run-pure-a64 "ecc_qr" "tests/stdlib/media/ecc_qr_test.aln")))
-    ;; Section pkg: json/path/jsonl and sse/jsonrpc (and the round-16 JSON writer regressions) in every
-    ;; mode, Lean 4 extraction of path, and the escape-heavy JSON codec and sse heap bounds (each tests/stdlib/formats/json/json_mem_test.aln and tests/stdlib/net/sse_mem_test.aln
-    ;; case in its own process, PEAK_LIVE <= 96 MiB).
-    (sec "pkg" '((ra run-modes "pkg --caps none" "tests/tooling/pkg_test.aln" ("--caps" "none") "ALL_TESTS_PASSED" all)
-      (ra run-modes "sse_jsonrpc --caps none" "tests/stdlib/net/sse_jsonrpc_test.aln" ("--caps" "none") "ALL_TESTS_PASSED" all)
-      (ra run-modes "sse_regress --caps none" "tests/stdlib/net/sse_regress_test.aln" ("--caps" "none") "ALL_TESTS_PASSED" all)
-      (ra run-modes "jsonrpc_regress --caps try" "tests/stdlib/net/jsonrpc_regress_test.aln" ("--caps" "try") "ALL_TESTS_PASSED" all)
-      (ra run-modes "json_r16 --caps io,try" "tests/stdlib/formats/json/json_r16_test.aln" ("--caps" "io,try") "ALL_TESTS_PASSED" all)
-      (ra run-modes "jsonl_fastpath --caps io" "tests/stdlib/formats/json/jsonl_fastpath_test.aln" ("--caps" "io") "ALL_TESTS_PASSED" all)
-      (r run-line-check "jsonl_fastpath 64MiB raw-copy guard (-O2)"
-        (alien "-O2" "--caps" "io" "--lib-dir" "lib" "--file" "tests/stdlib/formats/json/jsonl_fastpath_test.aln" "--run" "main-64mib") nil
-        "JSONL_64MIB_OK")
-      ;; Catches allocation-wasting hard-bailout backoff regressions (2-key 3000B-string + null tail; ~35.1 MB ON vs ~45.9 MB OFF).
-      (rat run-peak-live-cases "jsonl_backoff" "tests/stdlib/formats/json/jsonl_fastpath_test.aln" ("--caps" "io") ("main-backoff-alloc")
-        "JSONL_BACKOFF_OK" (mem 50331648 40000000 0) (o2))
-      (r run-marker-check "jtools.jsonl x86-64 -O2 --opt-notes --fail-on-opt-fallback"
-        (alien "-O2" "--caps" "none" "--check-only" "--opt-notes" "--fail-on-opt-fallback" "--target" "x86-64-linux" "--lib-dir" "lib" "--file"
-          "lib/jtools/jsonl.aln") nil nil)
-      (r run-marker-check "jtools.jsonl aarch64 -O2 --opt-notes --fail-on-opt-fallback"
-        (alien "-O2" "--caps" "none" "--check-only" "--opt-notes" "--fail-on-opt-fallback" "--target" "aarch64-linux" "--lib-dir" "lib" "--file"
-          "lib/jtools/jsonl.aln") nil nil)
-      (rat run-a64-file t "[SKIP] jsonl_fastpath aarch64 -O2: qemu-aarch64 not found" "jsonl_fastpath_a64" "jsonl_fastpath build aarch64 -O2"
-        ("-O2" "--target" "aarch64-linux" "--caps" "io") "tests/stdlib/formats/json/jsonl_fastpath_test.aln" "jsonl_fastpath aarch64 -O2 (qemu-aarch64)"
-        "main" "ALL_TESTS_PASSED")
-      (rat run-wasm32-compact-marker "jsonl_fastpath" "tests/stdlib/formats/json/jsonl_fastpath_test.aln" ("--caps" "io") "ALL_TESTS_PASSED")
-      (ra run-modes "sjson_acr_proto_regress --caps io,try --strict-types" "tests/core/sjson_acr_proto_regress_test.aln"
-        ("--caps" "io,try" "--strict-types") "sjson_acr_proto_regress_test: PASS (25 checks)" all)
-      (rat run-wasm32-compact-marker "sjson_acr_proto_regress" "tests/core/sjson_acr_proto_regress_test.aln" ("--caps" "io,try" "--strict-types")
-        "sjson_acr_proto_regress_test: PASS (25 checks)")
-      (r run-line-check "jsonrpc_regress encoder errors (--caps try)"
-        (alien "-O1" "--caps" "try" "--lib-dir" "lib" "--file" "tests/stdlib/net/jsonrpc_regress_test.aln" "--run" "main-try") nil
-        "ALL_TRY_TESTS_PASSED")
-      (r run-marker-check "path Lean 4 extraction (--lean)" (alien "--lib-dir" "lib" "--file" "lib/path.aln" "--lean" "--lean-out" (tmp "path.lean"))
-        nil nil)
-      (rat run-peak-live-cases "json_mem" "tests/stdlib/formats/json/json_mem_test.aln" ("--caps" "none")
-        ("sjson-escapes" "sjson-unicode" "json-escapes" "json-unique-unicode" "jsonl-escapes" "jsonrpc-escapes" "lsp-escapes" "lsp-unicode"
-          "lsp-reader-escapes" "sjson-encode" "sjson-encode-pretty" "sjson-json-escape" "json-quote-str" "json-stringify" "json-invalid-key"
-          "lsp-json-quote" "lsp-json-encode" "jsonrpc-encode-result") "JSON_MEM_OK" (mem 100663296 2147483648 0) (o1 o2))
-      (rat run-peak-live-cases-rt "json_mem skewed-first-element & DAG-wrap presize (GC64K)" "tests/stdlib/formats/json/json_mem_test.aln" ("--caps" "none")
-        ("sjson-encode-skewed" "json-stringify-skewed" "sjson-encode-dag-wrap" "json-stringify-dag-wrap") "JSON_MEM_OK" (mem 100663296 536870912 0)
-        (o1gc o2gc))
-      (rat run-peak-live-cases "sse_mem" "tests/stdlib/net/sse_mem_test.aln" ("--caps" "none")
-        ("ff-events" "alt-events" "ff-chunk" "ff-line" "held-tail" "data-lines" "data-empty" "chunk-lines") "SSE_MEM_OK" (mem 100663296 1073741824 0)
-        (o1 o2))))
+    ;; Section pkg: json/path/jsonl and sse/jsonrpc in every mode, Lean 4 path extraction, and heap bounds.
+    (section-pkg-row)
     ;; Section fs: fs_safe live suite and the round-18 sh/testkit regressions, in every mode.
     (sec "fs" '((ra run-modes "fs_safe" "tests/core/fs_safe_test.aln" nil "ALL_TESTS_PASSED" all)
       (ra run-modes "r18_audit" "tests/core/r18_audit_test.aln" nil "ALL_TESTS_PASSED" all)))
@@ -4098,7 +4119,13 @@
       (ra run-modes "base64 --strict-types --caps none" "tests/stdlib/codec/base64_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "base64" "tests/stdlib/codec/base64_test.aln")))
     ;; Section csv: strict codec and table conformance across backends, plus native parser throughput.
-    (sec "csv" '((rat run-pdf-compiles ("data.csv"))
+    (sec "csv" '((rat run-pdf-compiles ("data.csv" "data.csv_par"))
+      (r run-marker-check "data.csv_par x86-64 -O2 --opt-notes --fail-on-opt-fallback"
+        (alien "-O2" "--caps" "none" "--strict-types" "--check-only" "--opt-notes" "--fail-on-opt-fallback" "--target" "x86-64-linux"
+          "--lib-dir" "lib" "--file" "lib/data/csv_par.aln") nil nil)
+      (r run-marker-check "data.csv_par aarch64 -O2 --opt-notes --fail-on-opt-fallback"
+        (alien "-O2" "--caps" "none" "--strict-types" "--check-only" "--opt-notes" "--fail-on-opt-fallback" "--target" "aarch64-linux"
+          "--lib-dir" "lib" "--file" "lib/data/csv_par.aln") nil nil)
       (ra run-modes "csv --strict-types --caps none" "tests/stdlib/formats/csv_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "csv" "tests/stdlib/formats/csv_test.aln")
       (ra run-modes-call "csv hard allocation ceilings" "tests/stdlib/formats/csv_test.aln" strict "main-caps" nil "CSV_CAPS_OK" (o2))
