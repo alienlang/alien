@@ -492,7 +492,7 @@
           ((not (fx= (byte db i) 0)) nil)
           (t (pss-db-prefix-ok db (fx+ i 1) one))))
 
-  ;; Recover a fixed-width RSA encoded message using binary BigInt arithmetic after checking lengths up front.
+  ;; Recover a fixed-width RSA encoded message after checking the key, the lengths and signature < modulus up front.
   (def- rsa-recover ((modulus str) (exponent i64) (signature str)) -> (? str)
     (let ((k (len modulus)))
       (if (or (fx< k 256) (fx> k 512) (not (fx= (len signature) k))
@@ -500,13 +500,8 @@
               (not (fx= (fxand (byte modulus 0) 128) 128))
               (fx= (fxand (byte modulus (fx- k 1)) 1) 0))
         nil
-        (let ((n (x509c/bytes->uint modulus))
-              (s (x509c/bytes->uint signature)))
-          (if (or (>= s n) (= n 0))
-            nil
-            (match (x509c/uint->bytes-be (x509c/mod-pow s exponent n) k)
-              ((r/Ok b) b)
-              ((r/Err _) nil)))))))
+        (let ((n (x509c/bytes->uint modulus)))
+          (if (>= (x509c/bytes->uint signature) n) nil (x509c/rsa-public-op signature exponent n))))))
 
   ;; Verify RSA-PSS-SHA256 with MGF1-SHA256 and the TLS-required 32-byte salt.
   (def rsa-pss-sha256-verify-impl ((modulus str) (exponent i64) (msg str) (signature str)) -> bool
