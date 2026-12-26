@@ -164,6 +164,36 @@
                        (ac-left text p 0 (ok (ac/ac-find-leftmost-longest m text)))) "AC" i)
            (ac-cases (fx+ i 1))))))
 
+;; Sweeps both SWAR words and short tails with duplicate, overlapping and suffix-only outputs.
+(def- ac-prefix-offsets ((m ac/AcIndex) (p (list str)) (root str) (gap str) (i i64)) -> bool
+  (if (fx= i 16) t
+    (let* ((lead (sub gap 0 (fx+ 16 i))) (tail (sub gap 0 i))
+           (text (cat lead root root "b" root (bytes-byte 195) (bytes-byte 169) lead root "bab" tail))
+           (hits (ok (ac/ac-find-all m text))))
+      (and (check (and (ac-ends text p 1 6 hits) (fx= (len hits) (ok (ac/ac-count m text)))
+                       (ac-left text p 0 (ok (ac/ac-find-leftmost-longest m text)))) "AC singleton root lanes" i)
+           (check (and (null (ok (ac/ac-find-all m tail))) (fx= 0 (ok (ac/ac-count m tail)))) "AC short gap" i)
+           (ac-prefix-offsets m p root gap (fx+ i 1))))))
+
+;; Both high-bit and zero prefix bytes exercise exact zero-lane detection rather than ASCII-only equality.
+(def- ac-prefix-case ((b i64) (other i64)) -> bool
+  (let* ((root (bytes-byte b)) (g (periodic (bytes-byte other) 32 0 (strbuf-new 32)))
+         (double (cat root root)) (p (list "" root double double (cat root "bab")
+                                         (cat root (bytes-byte 195) (bytes-byte 169)) (cat root "b" root "bq"))))
+    (ac-prefix-offsets (ok (ac/ac-compile p)) p root g 0)))
+
+;; Pins exact-width misses, dense handoff after nearby hits or candidates, and the result cap.
+(def- ac-prefix-cap () -> bool
+  (let* ((p (list "x" "xx" "xb")) (m (ok (ac/ac-compile p)))
+         (limited (ok (ac/ac-compile-with-limits p (ok (lim/automata-limits 64 257 1 64)))))
+         (gap "----------------") (dense (cat gap "xxbxxxxxb")) (near (cat gap "xqxqxbx"))
+         (dh (ok (ac/ac-find-all m dense))) (nh (ok (ac/ac-find-all m near))))
+    (check (and (null (ok (ac/ac-find-all m gap))) (fx= 0 (ok (ac/ac-count m gap)))
+                (ac-ends dense p 1 6 dh) (fx= (len dh) (ok (ac/ac-count m dense)))
+                (ac-ends near p 1 6 nh) (fx= (len nh) (ok (ac/ac-count m near)))
+                (match (ac/ac-find-all limited dense) ((r/Err e) (equal e "ac: result limit")) ((r/Ok _) nil)))
+           "AC prefix handoff and cap" 0)))
+
 ;; Numeric IDs and unsigned-byte key order coincide in this fixed-width dictionary.
 (def- word ((i i64)) -> str
   (cat (bytes-byte (fx+ 97 (fxand (fxshr i 12) 15))) (bytes-byte (fx+ 97 (fxand (fxshr i 8) 15)))
@@ -530,6 +560,7 @@
              (sa-scale "a") (sa-scale "ab") (sa-random 0)
              (check (equal (ok (sa/sa-longest-repeated-substring (ok (sa/sa-build "banana")))) "ana") "longest repeat" 0)
              (fm-cases 0) (ac-cases 0)
+             (ac-prefix-case 0 1) (ac-prefix-case 255 254) (ac-prefix-case 97 98) (ac-prefix-cap)
              (check (equal (ok (ac/ac-replace-all (ok (ac/ac-compile (list "a" "ab" "ab" "" "bc" "abc")))
                                   "a-abc-ab-bc" (vec "A" "B" "C" "!" "D" "E"))) "A-E-B-D") "AC replace" 0)
              (check (exact-map m 0) "FST exact" 0) (fst-cases m xs 0)

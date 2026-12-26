@@ -16,6 +16,7 @@
           tokenize tokenize-opts)
   (import result :as res)
   (import unicode :as uc)
+  (import unicode_data_prop :as prop)
   (import unicode_utf8 :as u8)
 
   ;; Configuration for tokenization: optional English stemming, stopword filtering, and token byte-length bounds.
@@ -77,15 +78,17 @@
                          (fxand (fxxor __w4 -1) 2155905152))))
        (fxor __w4 (fxshr __m4 2))))
 
-  ;; Carry-free lane-exact 8B u64 mask: bit 7 of lane k is 1 iff byte k is ASCII alphanumeric [0-9A-Za-z].
+  ;; Carry-free alnum mask for eight known ASCII bytes: sums stay below 256 in every lane.
   (defmacro alnum8-mask (w)
-    `(let* ((__aw ,w)
-            (__c7f (swar8-splat 127))
-            (__lo7 (u64-and __aw __c7f))
-            (__fl (u64-or __lo7 (swar8-splat 32)))
-            (__dig (u64-and (u64+ __lo7 (swar8-splat 80)) (u64-not (u64+ __lo7 (swar8-splat 70)))))
-            (__alp (u64-and (u64+ __fl (swar8-splat 31)) (u64-not (u64+ __fl (swar8-splat 5))))))
-       (u64-and (u64-or __dig __alp) (u64-and (u64-not __aw) (u64-not __c7f)))))
+    `(let* ((aw# ,w)
+            (fl# (u64-or aw# (swar8-splat 32)))
+            (dig# (u64-and (u64+ aw# (swar8-splat 80)) (u64-not (u64+ aw# (swar8-splat 70)))))
+            (alp# (u64-and (u64+ fl# (swar8-splat 31)) (u64-not (u64+ fl# (swar8-splat 5))))))
+       (u64-and (u64-or dig# alp#) (swar8-splat 128))))
+
+  ;; Selects the first matching lane; callers pass a nonzero mask.
+  (defmacro first-lane (m)
+    `(fxshr (i64-ctz ,m) 3))
 
   ;; Clamps an index into [lo, hi] cleanly without duplicating clamp branches across slice helpers.
   (def- clamp-range ((x i64) (lo i64) (hi i64)) -> i64
@@ -501,14 +504,18 @@
   ;; Fast carry-free 8B SWAR ASCII tokenizer & Unicode 16.0 case-folding tokenizer
   ;; ---------------------------------------------------------------------------
 
-  ;; Advances past non-alphanumeric ASCII bytes starting at i via carry-free 8B u64 SWAR.
+  ;; Skips ASCII separators in word pairs, splitting at the first set lane without reading past n.
   (def- skip-ascii-sep ((s str) (i i64) (n i64)) -> i64
     (cond
-      ((fx<= 8 (fx- n i))
+      ((fx<= 16 (fx- n i))
        (let ((m (alnum8-mask (bytes-u64-at s i))))
          (if (u64= m (u64 0))
-           (skip-ascii-sep s (fx+ i 8) n)
-           (fx+ i (fxshr (i64-ctz m) 3)))))
+           (let ((m2 (alnum8-mask (bytes-u64-at s (fx+ i 8)))))
+             (if (u64= m2 (u64 0)) (skip-ascii-sep s (fx+ i 16) n) (fx+ (fx+ i 8) (first-lane m2))))
+           (fx+ i (first-lane m)))))
+      ((fx<= 8 (fx- n i))
+       (let ((m (alnum8-mask (bytes-u64-at s i))))
+         (if (u64= m (u64 0)) (skip-ascii-sep s (fx+ i 8) n) (fx+ i (first-lane m)))))
       ((fx>= i n) i)
       ((alnum-byte? (byte s i)) i)
       (t (skip-ascii-sep s (fx+ i 1) n))))
@@ -534,6 +541,24 @@
              (scan-tok-up s (fx+ i 1) n (fxor up (if (fx= (fxand b 32) 0) 1 0)))
              (fxor (fxshl i 1) up))))))
 
+  ;; Alphanumeric bytes need only bit 5 set (digits already have it); full words fold without range tests.
+  (def- lower-token-into ((s str) (i i64) (hi i64) (sb !strbuf)) -> !strbuf
+    (cond
+      ((fx<= 8 (fx- hi i))
+       (lower-token-into s (fx+ i 8) hi (strbuf-push-u64! sb (u64-or (bytes-u64-at s i) (swar8-splat 32)))))
+      ((fx<= 4 (fx- hi i))
+       (lower-token-into s (fx+ i 4) hi (strbuf-push-u32! sb (fxor (bytes-u32-at s i) 538976288))))
+      ((fx>= i hi) sb)
+      (t (lower-token-into s (fx+ i 1) hi (strbuf-push-byte! sb (fxor (byte s i) 32))))))
+
+  ;; Materializes an uppercase-bearing ASCII token. Exact word widths need no temporary builder.
+  (def- lower-token ((s str) (lo i64) (hi i64) (n i64)) -> str
+    (case n
+      ((1) (bytes-byte (fxor (byte s lo) 32)))
+      ((4) (bytes-u32 (fxor (bytes-u32-at s lo) 538976288)))
+      ((8) (bytes-u64 (u64-or (bytes-u64-at s lo) (swar8-splat 32))))
+      (else (strbuf-to-str (lower-token-into s lo hi (strbuf-new n))))))
+
   ;; Tokenizes a pure-ASCII string into normalized tokens with single-pass scan+case tracking and zero-alloc stopword drop.
   (def- tok-ascii-loop ((s str) (i i64) (n i64) (stem bool) (sw bool) (mn i64) (mx i64) (acc (list str))) -> (list str)
     (let ((lo (cond
@@ -552,7 +577,7 @@
             (t
              (let ((raw (if (fx= (fxand pk 1) 0)
                           (sub s lo hi)
-                          (strbuf-to-str (lower-ascii-into s lo hi (strbuf-new tlen))))))
+                          (lower-token s lo hi tlen))))
                (if (not stem)
                  (tok-ascii-loop s nxt n stem sw mn mx (cons raw acc))
                  (let ((st (if (fx< tlen 4) raw (stem-english-ascii raw tlen))))
@@ -560,38 +585,52 @@
                      (tok-ascii-loop s nxt n stem sw mn mx acc)
                      (tok-ascii-loop s nxt n stem sw mn mx (cons st acc))))))))))))
 
-  ;; True iff Unicode scalar cp is a word character (ASCII alnum, or Unicode Letter/Number/Mark).
+  ;; The generated category table orders Letters, Marks and Numbers contiguously (Ll through No).
   (def- unicode-word-cp? ((cp i64)) -> bool
-    (if (fx< cp 128)
-      (ascii-alnum? cp)
-      (let ((cat-str (uc/general-category cp)))
-        (if (fx= (len cat-str) 0)
-          nil
-          (let ((c0 (byte cat-str 0)))
-            (or (fx= c0 76) (fx= c0 78) (fx= c0 77)))))))
+    (let ((gc (prop/gc-of cp)))
+      (and (fx>= gc 5) (fx<= gc 15))))
 
-  ;; Scans UTF-8 scalars in s[i..n), stopping at the first word scalar (want-word=t) or first non-word scalar (nil).
-  (def- scan-utf8-class ((s str) (i i64) (n i64) (want-word bool)) -> i64
-    (if (fx>= i n)
-      n
-      (let ((b (byte s i)))
-        (if (fx< b 128)
-          (if (eq (ascii-alnum? b) want-word) i (scan-utf8-class s (fx+ i 1) n want-word))
-          (let ((d (u8/dec s i n)))
+  ;; Classifies the next scalar once; the low bit is the word flag and the other bits are its byte width.
+  (def- utf8-class ((s str) (i i64) (n i64)) -> i64
+    (let ((b (byte s i)))
+      (if (fx< b 128)
+        (if (alnum-byte? b) 3 2)
+        (let ((d (u8/dec s i n)))
+          (if (fx< d 0) 2
+            (fxor (fxshl (fxand d 7) 1) (if (unicode-word-cp? (fxshr d 3)) 1 0)))))))
+
+  ;; Tests the folded span's length and stopword status before making a token slice.
+  (def- emit-utf8-token ((s str) (lo i64) (hi i64) (opts TokOpts) (acc (list str))) -> (list str)
+    (let ((n (fx- hi lo)) (sw (tokopts-stopwords opts)))
+      (cond
+        ((or (fx< n (tokopts-min-len opts)) (fx> n (tokopts-max-token-len opts))) acc)
+        ((and sw (fx<= n 7) (stop-span? s lo n 0)) acc)
+        (t (let ((raw (sub s lo hi)))
+             (if (not (tokopts-stem opts)) (cons raw acc)
+               (let ((st (stem-english raw)))
+                 (if (and sw (stopword? st)) acc (cons st acc)))))))))
+
+  ;; An all-ASCII window can skip the current class, leaving the first opposite-class byte unconsumed.
+  (def- utf8-skip8 ((s str) (i i64) (n i64) (word bool)) -> i64
+    (if (fx<= 8 (fx- n i))
+      (let ((w (bytes-u64-at s i)))
+        (if (u64= (u64-and w (swar8-splat 128)) (u64 0))
+          (let* ((m (alnum8-mask w)) (stop (if word (u64-xor m (swar8-splat 128)) m)))
+            (fx+ i (if (u64= stop (u64 0)) 8 (first-lane stop))))
+          i))
+      i))
+
+  ;; Streams the folded document, keeping only the current token start and the returned token list.
+  (def- tok-utf8-loop ((s str) (i i64) (n i64) (lo i64) (opts TokOpts) (acc (list str))) -> (list str)
+    (if (fx>= i n) (reverse (if (fx< lo 0) acc (emit-utf8-token s lo i opts acc)))
+      (let ((j (utf8-skip8 s i n (fx>= lo 0))))
+        (if (fx> j i)
+          (tok-utf8-loop s j n lo opts acc)
+          (let* ((cls (utf8-class s i n)) (next (fx+ i (fxshr cls 1))))
             (cond
-              ((fx< d 0) (if want-word (scan-utf8-class s (fx+ i 1) n t) i))
-              ((eq (unicode-word-cp? (fxshr d 3)) want-word) i)
-              (t (scan-utf8-class s (fx+ i (fxand d 7)) n want-word))))))))
-
-  ;; Tokenizes a case-folded valid UTF-8 string into normalized tokens.
-  (def- tok-utf8-loop ((s str) (i i64) (n i64) (opts TokOpts) (acc (list str))) -> (list str)
-    (let ((lo (scan-utf8-class s i n t)))
-      (if (fx>= lo n)
-        (reverse acc)
-        (let* ((hi (scan-utf8-class s lo n nil))
-               (raw (sub s lo hi))
-               (tok (normalize-token raw opts)))
-          (tok-utf8-loop s hi n opts (if (fx> (len tok) 0) (cons tok acc) acc))))))
+              ((fx= (fxand cls 1) 1) (tok-utf8-loop s next n (if (fx< lo 0) i lo) opts acc))
+              ((fx< lo 0) (tok-utf8-loop s next n -1 opts acc))
+              (t (tok-utf8-loop s next n -1 opts (emit-utf8-token s lo i opts acc)))))))))
 
   ;; Tokenizes s with options opts: fast zero-overhead ASCII scan, or sanitized Unicode 16.0 case folding when non-ASCII.
   (def tokenize-opts ((s str) (opts TokOpts)) -> (list str)
@@ -604,7 +643,7 @@
         (t
          (let* ((clean (match (uc/utf8-sanitize s) ((res/Ok c) c) ((res/Err _e) "")))
                 (folded (match (uc/case-fold clean) ((res/Ok f) f) ((res/Err _e) clean))))
-           (tok-utf8-loop folded 0 (len folded) opts nil))))))
+           (tok-utf8-loop folded 0 (len folded) -1 opts nil))))))
 
   ;; Tokenizes s with default case-folding alphanumeric options.
   (def tokenize ((s str)) -> (list str)
