@@ -2,11 +2,11 @@
 ;;; + xxHash32 + Compressed/Uncompressed Block Chain Anti-CVE Checked Codec Test Suite
 ;;; (`--caps none --strict-types --fail-on-opt-fallback`).
 ;;; Covers:
-;;;   - xxHash32 exact parity with `lib/lz4.aln` across empty/short/16B-stripe/large spans
+;;;   - xxHash32 exact parity with `lib/compressors_mods/lz4.aln` across empty/short/16B-stripe/large spans
 ;;;   - `0..9`-slot dirty `777` `meta` clearing & 10-slot error clearing
 ;;;   - EVERY error code `-1..-12` and boundary accepts
 ;;;   - `0xAA`-filled (`170`) non-zero-`wp` encoder canary & multi-block (> 64 KiB) encoding
-;;;   - Real bidirectional `lib/lz4.aln` + `lib/lz4_encode.aln` interop
+;;;   - Real bidirectional `lib/compressors_mods/lz4.aln` + `lib/compressors_mods/lz4_encode.aln` interop
 ;;;   - Steady-state zero-alloc reuse (`gc-probe-0` vs `gc-probe-10k`)
 ;;; Clean-room checked-wire pattern inspired by anthropics/rattle
 ;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
@@ -30,7 +30,7 @@
     dst
     (copy-bytes (u8-vec-set dst (fx+ doff i) (u8-vec-ref src (fx+ soff i))) doff src soff (fx+ i 1) n)))
 
-;; Extract `buf[off..off+n)` as a `str` for `lib/lz4.aln` interop.
+;; Extract `buf[off..off+n)` as a `str` for `lib/compressors_mods/lz4.aln` interop.
 (def- u8-slice-str ((buf &u8-vec) (off i64) (n i64)) -> str
   (if (fx<= n 0) "" (bytes-from-tvec (copy-bytes (u8-vec-make n 0) 0 buf off 0 n) 0 n)))
 
@@ -126,7 +126,7 @@
          ((b0 !u8-vec) (set-le32 (set-le32 (u8-vec-make (fx+ 8 plen) 0) 0 magic) 4 plen)))
     (copy-bytes b0 8 payload 0 0 plen)))
 
-;; 1. Test xxHash32 exact parity with `lib/lz4.aln` & flags / `0..9`-slot dirty `777` meta clearing.
+;; 1. Test xxHash32 exact parity with `lib/compressors_mods/lz4.aln` & flags / `0..9`-slot dirty `777` meta clearing.
 (def- test-xxh32-and-meta-clear () -> bool
   (let* ((empty (u8-str ""))
          (s1 (u8-str "a"))
@@ -156,7 +156,7 @@
          ((m12-err !i64-vec) (lc/lz4-validate-frame-into good 0 3 0 1024 8 (i64-vec-make 12 777)))
          ((m12-ok !i64-vec) (lc/lz4-validate-frame-into good 0 (u8-vec-len good) 0 1024 8 (i64-vec-make 12 777))))
     (and
-      ;; Exact xxHash32 parity with lib/lz4.aln
+      ;; Exact xxHash32 parity with lib/compressors_mods/lz4.aln
       (fx= (lc/lz4-xxh32 empty 0 0) (lz/xxh32 ""))
       (fx= (lc/lz4-xxh32 empty 0 0) 46947589)
       (fx= (lc/lz4-xxh32 s1 0 1) (lz/xxh32 "a"))
@@ -381,21 +381,21 @@
       (fx= (lc/lz4-validate-frame ind-bad 0 38 0 1024 8) -7))))
 
 ;; 4. Test canonical encoder, `0xAA` non-zero-`wp` canary, `-12`, and REAL bidirectional
-;; `lib/lz4.aln` + `lib/lz4_encode.aln` interop!
+;; `lib/compressors_mods/lz4.aln` + `lib/compressors_mods/lz4_encode.aln` interop!
 (def- test-encoder-and-bidirectional-interop () -> bool
   (let* ((empty (u8-str ""))
          (hello (u8-str "hello"))
          (p256 (mk-pattern 256))
          (p70k (mk-pattern 70000))
-         ;; Forward interop A: empty (0 B) at wp=5 into 0xAA buffer -> lib/lz4.aln
+         ;; Forward interop A: empty (0 B) at wp=5 into 0xAA buffer -> lib/compressors_mods/lz4.aln
          (sz0 (lc/lz4-encode-uncomp-size 0))
          (b0 (lc/lz4-encode-uncomp-into empty 0 0 (u8-vec-make (fx+ sz0 11) 170) 5))
          (d0 (lz/frame-decompress (u8-slice-str b0 5 sz0)))
-         ;; Forward interop B: 256 B at wp=7 into 0xAA buffer -> lib/lz4.aln
+         ;; Forward interop B: 256 B at wp=7 into 0xAA buffer -> lib/compressors_mods/lz4.aln
          (sz256 (lc/lz4-encode-uncomp-size 256))
          (b256 (lc/lz4-encode-uncomp-into p256 0 256 (u8-vec-make (fx+ sz256 15) 170) 7))
          (d256 (lz/frame-decompress (u8-slice-str b256 7 sz256)))
-         ;; Forward interop C: multi-block 70,000 B (> 64 KiB, 2 uncompressed blocks) at wp=3 -> lib/lz4.aln
+         ;; Forward interop C: multi-block 70,000 B (> 64 KiB, 2 uncompressed blocks) at wp=3 -> lib/compressors_mods/lz4.aln
          (sz70k (lc/lz4-encode-uncomp-size 70000))
          (b70k (lc/lz4-encode-uncomp-into p70k 0 70000 (u8-vec-make (fx+ sz70k 9) 170) 3))
          (d70k (lz/frame-decompress (u8-slice-str b70k 3 sz70k)))
@@ -403,7 +403,7 @@
          ;; -12 undersized dst & -1 invalid args leave 0xAA dst completely untouched
          (small-dst (lc/lz4-encode-uncomp-into hello 0 5 (u8-vec-make (fx- (lc/lz4-encode-uncomp-size 5) 1) 170) 0))
          (bad-src (lc/lz4-encode-uncomp-into hello 3 5 (u8-vec-make 64 170) 0))
-         ;; Reverse interop: lib/lz4_encode.aln compressed blocks -> official LZ4 Frame -> lz4_checked & lib/lz4.aln!
+         ;; Reverse interop: lib/compressors_mods/lz4_encode.aln compressed blocks -> official LZ4 Frame -> lz4_checked & lib/compressors_mods/lz4.aln!
          (rep-u8 (mk-rep 1024))
          (rep-s (u8-slice-str rep-u8 0 1024))
          (enc-r (enc/encode rep-s))
@@ -433,7 +433,7 @@
       (fx= (i64-vec-ref m70k 3) 70000)
       (fx= (i64-vec-ref m70k 5) 70000)
       (fx= (i64-vec-ref m70k 6) 1)
-      ;; Forward interop: lib/lz4.aln decodes our encoded frames bit-exact!
+      ;; Forward interop: lib/compressors_mods/lz4.aln decodes our encoded frames bit-exact!
       (res/ok-p d0) (equal (res/ok-val d0) "")
       (res/ok-p d256) (equal (res/ok-val d256) (u8-slice-str p256 0 256))
       (res/ok-p d70k) (equal (res/ok-val d70k) (u8-slice-str p70k 0 70000))
@@ -443,7 +443,7 @@
       (fx= (lc/lz4-encode-uncomp-check 5 100 -1) -1)
       (u8-eq? small-dst (u8-vec-make (fx- (lc/lz4-encode-uncomp-size 5) 1) 170))
       (u8-eq? bad-src (u8-vec-make 64 170))
-      ;; Reverse interop: lib/lz4_encode.aln compressed frames validated by lz4_checked AND decoded by lib/lz4.aln!
+      ;; Reverse interop: lib/compressors_mods/lz4_encode.aln compressed frames validated by lz4_checked AND decoded by lib/compressors_mods/lz4.aln!
       (res/ok-p enc-r)
       (fx< (u8-vec-len cblk-u8) 1024)
       (fx= (lc/lz4-meta-rc mrev) (u8-vec-len rev-frame))

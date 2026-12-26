@@ -100,7 +100,7 @@ Builds a fail-closed, CompCert-style proof-carrying translation validation pipel
 - **4 certified pilot groups (`--caps none --strict-types`, `-O2`):**
   1. FIPS 203 ML-KEM (`lib/crypto_mlkem_ntt.aln`: `montgomery-reduce`, `barrett-reduce`, `fqmul`, `compress-d`, `decompress-d`) across x86-64, AArch64 MIR, Wasm32 `--lib`.
   2. FIPS 197 Bitsliced AES (`lib/crypto_aes_ct.aln`: `aes-ct-sub-word`, 113-gate Boyar-Peralta circuit) across all 3 targets.
-  3. Zstd FSE (`lib/zstd_fse.aln`: Tier A scalar `fse-{symbol,width,base}` across all 3 targets; Tier B `str`-taking `reverse-end`/`bits-at` on native).
+  3. Zstd FSE (`lib/compressors_mods/zstd_fse.aln`: Tier A scalar `fse-{symbol,width,base}` across all 3 targets; Tier B `str`-taking `reverse-end`/`bits-at` on native).
   4. Whole-module standalone kernels (`tests/tv/run_tv_pilots.aln`: `K1` recursive sum, `K2` poly pack, `K3` branch/select mix, `K4` Wasm32 `--wasm-compact`/EH/BCE/load-diamond suite, `Scale-70` 70-function scaling kernel).
 - **Performance discipline:** `0.0%` emitted `-O1`/`-O2` runtime overhead; `<= 0.5%` default compile-time delta without `--verify-compile`; `< 3 s` target Lean 4.36.0 check latency per scalar pilot.
 

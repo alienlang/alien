@@ -1,7 +1,7 @@
 ;; regress: modes=o1,o2,gc64k,eval,a64,notc
 ;; Regression: AArch64 -O2 [A-CSP] must preserve fix-vec immutability when an immutable all-fixnum vector literal
 ;; stays in a dead scratch GPR (e.g. x4) across a fixed-arity rt_* call such as `rt_b_i32_vec_make` / `rt_b_u8_vec_make`
-;; (repro of `lib/deflate_enc.aln` / `lib/image_mods/png_enc.aln` `deflate_huff/level-cfg` + `encode-raw-into!`).
+;; (repro of `lib/compressors_mods/deflate_enc.aln` / `lib/image_mods/png_enc.aln` `deflate_huff/level-cfg` + `encode-raw-into!`).
 
 ;; Static immutable all-fixnum tuning table modeled after `deflate_huff/level-table`.
 (def- tbl () -> (vec i64)

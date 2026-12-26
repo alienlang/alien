@@ -3,7 +3,7 @@
 - **Status:** Approved v1 (unanimous 3-way adversarial design review per `docs/design-review.md`; resolves `R5-1`).
 - **Parent design:** [`docs/designs/media/alien-mobile-media-design.md`](alien-mobile-media-design.md) (Sections 0, 2.5, 4.4, 7.1, 7.2, 7.4, 9.3, 9.4, 10.2 Wave 7).
 - **Owned files in scope:** [`lib/webp_mods/webp_huffman.aln`](../../../lib/webp_mods/webp_huffman.aln), [`lib/webp_mods/webp_pixels.aln`](../../../lib/webp_mods/webp_pixels.aln), [`lib/webp_mods/webp_transform.aln`](../../../lib/webp_mods/webp_transform.aln), [`lib/webp_mods/webp_lossless.aln`](../../../lib/webp_mods/webp_lossless.aln), and an additive WebP-only limit constructor in [`lib/image_mods/image_codec.aln`](../../../lib/image_mods/image_codec.aln).
-- **Out of scope:** `lib/webp_mods/webp_encode.aln` (Wave 9), VP8 lossy / `ALPH` / animation (Wave 8), `lib/deflate.aln` (Wave 4), `src/`, and existing `codec-limits` / `codec-default-limits` clamps (preserved at 8,388,608 pixels / 32 MiB so no GIF, BMP, `media_decode`, or `browser/decode` caller widens).
+- **Out of scope:** `lib/webp_mods/webp_encode.aln` (Wave 9), VP8 lossy / `ALPH` / animation (Wave 8), `lib/compressors_mods/deflate.aln` (Wave 4), `src/`, and existing `codec-limits` / `codec-default-limits` clamps (preserved at 8,388,608 pixels / 32 MiB so no GIF, BMP, `media_decode`, or `browser/decode` caller widens).
 
 ---
 

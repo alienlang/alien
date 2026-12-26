@@ -147,8 +147,8 @@
   (list
     (suite-entry "zstd" "roots" "typed"
       (list "bench/verify/zstd/ZstdFseExtracted.lean" "bench/verify/zstd/ZstdFrameExtracted.lean")
-      (list "lib/zstd_fse.aln" "lib/zstd_huff.aln" "lib/zstd.aln" "lib/zstd_seq.aln"
-            "lib/compress_bytes.aln" "lib/compress_output.aln" "lib/compress_xxh.aln"
+      (list "lib/compressors_mods/zstd_fse.aln" "lib/compressors_mods/zstd_huff.aln" "lib/compressors_mods/zstd.aln" "lib/compressors_mods/zstd_seq.aln"
+            "lib/compressors_mods/compress_bytes.aln" "lib/compressors_mods/compress_output.aln" "lib/compressors_mods/compress_xxh.aln"
             "bench/verify/zstd/zstd_roots.txt" "bench/verify/zstd/ZstdFseHuffContract.txt"
             "bench/verify/zstd/ZstdSeqFrameContract.txt")
       (list "bench/verify/zstd/ZstdFseHuffProof.lean" "bench/verify/zstd/ZstdSeqFrameProof.lean"))
@@ -167,8 +167,8 @@
     (rv-entry "typed-pilot-zstd" "ZstdFseTypedExtracted"
       "bench/verify/typed_pilot/ZstdFseTypedExtracted.lean"
       (list "bench/verify/typed_pilot/check-typed-pilot-extraction.aln"
-            "lib/zstd_fse.aln" "lib/zstd_huff.aln" "lib/zstd.aln" "lib/zstd_seq.aln"
-            "lib/compress_bytes.aln" "lib/compress_output.aln" "lib/compress_xxh.aln"
+            "lib/compressors_mods/zstd_fse.aln" "lib/compressors_mods/zstd_huff.aln" "lib/compressors_mods/zstd.aln" "lib/compressors_mods/zstd_seq.aln"
+            "lib/compressors_mods/compress_bytes.aln" "lib/compressors_mods/compress_output.aln" "lib/compressors_mods/compress_xxh.aln"
             "bench/verify/zstd/zstd_roots.txt" "bench/verify/zstd/ZstdFseHuffContract.txt")
       (list "bench/verify/typed_pilot/ZstdFseTypedPilot.lean")
       "./bench/verify/run_verify.aln --typed-pilot-extract")

@@ -12,8 +12,8 @@ Pure cores compile under `--caps none --strict-types` and `--target wasm32`; I/O
 ## 1. Executive Summary, Verified Foundations, Goals & Non-Goals
 
 - **1.1 Verified In-Tree Foundations (Inspected Before Design):**
-  - `lib/deflate.aln` (pure): `deflate`/`zlib`/`gzip` encoders (`-compress-level`) and output-capped decoders (`-decompress-limit`); these did not cap zero-output dynamic blocks or multi-member churn, so Section 3.6 adds budgeted single-member entry points.
-  - `lib/zstd.aln` (pure, decode-only): `decompress-limits`, `decompress-budgets`; Section 3.6 adds single-frame budgeted decoding (no encoder).
+  - `lib/compressors_mods/deflate.aln` (pure): `deflate`/`zlib`/`gzip` encoders (`-compress-level`) and output-capped decoders (`-decompress-limit`); these did not cap zero-output dynamic blocks or multi-member churn, so Section 3.6 adds budgeted single-member entry points.
+  - `lib/compressors_mods/zstd.aln` (pure, decode-only): `decompress-limits`, `decompress-budgets`; Section 3.6 adds single-frame budgeted decoding (no encoder).
   - `lib/web/mw.aln`: `response-sensitive-p`, legacy `mw-gzip`, header-replacing `mw-security-headers`, `mw-jwt-auth` (stamps verified principals into `ReqEnv`). `lib/web/static_bundle.aln` is upgraded in Section 3.5. `lib/web/openapi.aln` gains `SecApiKeyCookie`, `OaEmitOpts`, `OaRespShape`.
   - `lib/mvc/{core,schema,router,changeset,model,repo_fast,app,app_unified,controller,transport_core}.aln`: transactional `RowPrecondition` writer with group commit, unified/legacy listeners, ACR primitives (`acr-tcp-peer-addr`, registration-free `rt_acr_pid_alive`, per-actor nurseries).
   - `bench/verify/run_verify.aln` enforces `#eval` bans, synthetic `#print axioms` audits, and pinned model/vector freshness for Init-only Lean 4.36.0 files.

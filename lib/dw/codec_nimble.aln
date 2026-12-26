@@ -336,7 +336,7 @@
                ((s2 !strbuf) (if (fx> bsz 0) (strbuf-push-slice! s1 s off end) s1)))
           (if last (strbuf-to-str s2) (zstd-enc-blocks s end n s2))))))
 
-  ;; Encode raw bytes into a valid single-segment RFC 8878 Zstd frame decodable by lib/zstd.aln.
+  ;; Encode raw bytes into a valid single-segment RFC 8878 Zstd frame decodable by lib/compressors_mods/zstd.aln.
   (def- zstd-encode-frame ((raw str)) -> str
     (let* ((n (len raw))
            ((s0 !strbuf) (strbuf-new (fx+ n 16)))

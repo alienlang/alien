@@ -444,7 +444,7 @@ Target modules: [`lib/dw/exec_par.aln`](../../../lib/dw/exec_par.aln),
 [`lib/dw/parquet_footer_fast.aln`](../../../lib/dw/parquet_footer_fast.aln),
 [`lib/data/parquet.aln`](../../../lib/data/parquet.aln),
 [`lib/data/parquet_pages.aln`](../../../lib/data/parquet_pages.aln),
-[`lib/zstd.aln`](../../../lib/zstd.aln).
+[`lib/compressors_mods/zstd.aln`](../../../lib/compressors_mods/zstd.aln).
 
 - **Deterministic Parity and Width-Independent Float Reduction (`[existing]` `dw_par_q3_test`;
   `[extend]` W1/W3):**
@@ -490,7 +490,7 @@ Target modules: [`lib/dw/exec_par.aln`](../../../lib/dw/exec_par.aln),
     `lib/dw/parquet_footer_fast.aln` / `lib/data/parquet.aln`) across `T=1..8` for bit-exact
     column parity and malformed/truncated page error cleanup.
   - Note: `parquet_footer_fast.aln` currently calls `zstd/decompress-range`; per-worker reusable
-    `ZCtx` (`lib/zstd.aln` `ZCtx` / `lib/data/parquet.aln` `ZCtxEnv`) and mid-query cancellation
+    `ZCtx` (`lib/compressors_mods/zstd.aln` `ZCtx` / `lib/data/parquet.aln` `ZCtxEnv`) and mid-query cancellation
     witnesses are tracked in Wave W4 alongside zero-copy scaling.
 
 ### 3.7 Secondary Multi-Core Subsystems (`[new]` W5)

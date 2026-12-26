@@ -327,7 +327,7 @@
 
 ;; SHA-256 of the newline-joined sorted 16-hex digests of the 2,000 presubmit mutants of a codec. The streams are frozen
 ;; by their seeds (tests/media/png_mutants_test.aln, tests/media/vp8l_mutants_test.aln); changing a mutator changes this
-;; value together with the verbatim fixtures. PNG mutator 10 recompresses with lib/deflate.aln, so new encoder output
+;; value together with the verbatim fixtures. PNG mutator 10 recompresses with lib/compressors_mods/deflate.aln, so new encoder output
 ;; changes this value too: rerun `run.aln --oracles` and take the group's records from its oracle.json, never the pin
 ;; alone. A group regenerated apart from the timed rows names the library it ran as its own lib_tree, pinned in
 ;; refreshed-lib-tree.
