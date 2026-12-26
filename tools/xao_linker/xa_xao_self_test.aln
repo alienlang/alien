@@ -1249,20 +1249,25 @@
            (cat "Self-test failed: valid EFF_ESCAPE + CAP_EXPORT !dyn(256) rejected: " err-dyn-ok))
           (t nil))))))
 
+;; Turn one `mktemp -d` shell result into `(values dir-or-nil err)`, stripping a trailing newline from the printed path.
+(def- xal-mktemp-result (ex)
+  (let ((out (cadr ex)))
+    (if (and (fx= (car ex) 0) (fx> (len out) 0))
+      (let ((n (len out))) (values (if (fx= (at out (fx- n 1)) 10) (sub out 0 (fx- n 1)) out) nil))
+      (values nil "Failed to create private temporary directory"))))
+
 ;; Create a mode-0700 private temporary directory for linker self-tests, validating absolute TMPDIR and passing `--`.
 (def xal-mktemp-dir ((pfx str)) !exec
-  (let* ((ex (sys-exec
-               (list "/bin/sh" "-c"
-                     "PATH=/usr/bin:/bin; td=${TMPDIR:-/tmp}; case \"$td\" in /*) ;; *) td=/tmp;; esac; d=$(mktemp -d -- \"${td%/}/${1}.XXXXXX\") && chmod 700 \"$d\" && printf %s \"$d\""
-                     "_" pfx)
-               ""))
-         (rc (car ex))
-         (out (cadr ex)))
-    (if (and (fx= rc 0) (fx> (len out) 0))
-      (let* ((n (len out))
-             (clean (if (fx= (at out (fx- n 1)) 10) (sub out 0 (fx- n 1)) out)))
-        (values clean nil))
-      (values nil "Failed to create private temporary directory"))))
+  (xal-mktemp-result (sys-exec (list "/bin/sh" "-c"
+                                     "PATH=/usr/bin:/bin; td=${TMPDIR:-/tmp}; case \"$td\" in /*) ;; *) td=/tmp;; esac; d=$(mktemp -d -- \"${td%/}/${1}.XXXXXX\") && chmod 700 \"$d\" && printf %s \"$d\""
+                                     "_" pfx) "")))
+
+;; Create a mode-0700 private temporary directory under caller-chosen absolute `base` (passed as argv, never interpolated),
+;; so a caller that already vetted `base` cannot be redirected by `TMPDIR`.
+(def xal-mktemp-dir-in ((pfx str) (base str)) !exec
+  (xal-mktemp-result (sys-exec (list "/bin/sh" "-c"
+                                     "PATH=/usr/bin:/bin; td=$2; case \"$td\" in /*) ;; *) exit 1;; esac; d=$(mktemp -d -- \"${td%/}/${1}.XXXXXX\") && chmod 700 \"$d\" && printf %s \"$d\""
+                                     "_" pfx base) "")))
 
 ;; Recursively remove a temporary directory created during builds or self-tests.
 (def xal-rm-temp-dir (dir) !exec
@@ -1785,3 +1790,27 @@
           ((or (not (fx= (car r-tmp) 0)) (fx< (string-find (cadr r-tmp) "/tmp/xal_st_tmp." 0) 0))
            "cli-hardening self-test: relative TMPDIR did not fall back to /tmp")
           (t nil))))))
+
+;; Verify strict allowlist `pre-inert`, `top-heads` vs `tdefs` separation (quoted `| ...|` names never collide
+;; with declaration heads), and that a later `def-` never overwrites an existing public `t` entry in `tdefs`.
+(def xal-st-pre-inert () -> (? str) !try
+  (let* ((a-ok (xal-sc-analyze-unit-src "(import sjson :as j)\n(def- h ((x i64)) -> i64 x)\n(def xa-cli-main () -> i64 (!io) (print \"ok\") 0)\n"))
+         (a-main (xal-sc-analyze-unit-src "(import str :as s)\n(defun-local f (x) x)\n(defun main () !io 0)\n"))
+         (a-pure-main (xal-sc-analyze-unit-src "(def xa-cli-main () -> i64 0)\n"))
+         (a-quoted (xal-sc-analyze-unit-src "(def | fixture-helper| () -> i64 42)\n(def xa-cli-main () -> i64 (!io) 0)\n"))
+         (a-len (xal-sc-analyze-unit-src "(def len (x) 1000)\n(def xa-cli-main () -> i64 (!io) 0)\n"))
+         (a-qual (xal-sc-analyze-unit-src "(def amod/helper (x) x)\n(def xa-cli-main () -> i64 (!io) 0)\n"))
+         (a-bad-st (xal-sc-analyze-unit-src "(struct 123 (x i64))\n(def xa-cli-main () -> i64 (!io) 0)\n"))
+         (a-progn (xal-sc-analyze-unit-src "(progn (import sjson))\n(def xa-cli-main () -> i64 (!io) 0)\n"))
+         (a-priv-ovr (xal-sc-analyze-unit-src "(def dup-fn (x) x)\n(def- dup-fn (x) x)\n"))
+         (a-syn (xal-sc-analyze-unit-src "(def- broken (\n")))
+    (cond
+      ((or (not (at a-ok 13)) (not (at a-main 13)))
+       "pre-inert self-test: valid inert unit (import + def-/defun-local + effectful entry) was rejected")
+      ((or (at a-pure-main 13) (at a-quoted 13) (at a-len 13) (at a-qual 13) (at a-bad-st 13) (at a-progn 13) (at a-syn 13))
+       "pre-inert self-test: non-inert or malformed unit was falsely marked inert")
+      ((or (not (eq (get (at a-quoted 7) " fixture-helper") t)) (fx> (len (at a-quoted 12)) 0))
+       "pre-inert self-test: quoted symbol collided with top-heads or missed tdefs")
+      ((not (eq (get (at a-priv-ovr 7) "dup-fn") t))
+       "pre-inert self-test: private def- overwrote public t in tdefs")
+      (t nil))))

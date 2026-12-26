@@ -6,6 +6,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- `alien-link --stdlib-cache`: cache HMAC-authenticated (`ALNXSTD2`) macro preludes (`pre_<sha256>.xmp`) across unseen user files using a strict linear allowlist inert-tail trimmer (`O(N)`, zero prefix rescan), 64 MiB persistent size cap, and read-only executable scratch isolation for `--stdlib-cache-verify-ir` (`~85 ms` warm 1T `compile_json_xlang` vs `~1.2-1.6 s` direct).
 - `alien --batch <manifest> [--jobs N]`: compile multiple `.aln` programs through one bounded x86-64 Linux worker pool with atomic staging/publication, `fd-fstatat` snapshot verification, and guaranteed cleanup on failure or cancellation.
 - **Faster Zstandard dictionary, page and Huffman decoding, no size growth:** the dictionary sequence loop keeps its three
   FSE states unpacked, single-block frames get a direct 64-byte match arm, and depth-9 four-stream Huffman carries a byte
