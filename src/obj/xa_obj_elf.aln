@@ -1753,13 +1753,18 @@
            (none-p (or (eq k 'elf-none) (equal k "elf-none"))))
       (xa-obj-elf-a64-fb-tmeta (cdr trels) (put seen o t) (if none-p rmap (put rmap o t)) (if h (put dup o t) dup)))))
 
+;; Read a little-endian 32-bit word from `s` at byte offset `off` (self-contained for standalone ELF module loads).
+(def- xa-obj-elf-u32-at ((s str) (off i64)) -> i64
+  (fxor (byte s off) (fxor (fxshl (byte s (fx+ off 1)) 8)
+        (fxor (fxshl (byte s (fx+ off 2)) 16) (fxshl (byte s (fx+ off 3)) 24)))))
+
 ;; Scan unrelocated PC-relative ops in ELF `.text` in O(N) into `!map` `m` (sentinel `-1` on any unrelocated `ADRP`).
 (def- xa-obj-elf-a64-fb-brs ((s str) (pos i64) (end i64) rmap (m !map)) -> !map
   (cond
     ((fx> (fx+ pos 4) end) m)
     ((has rmap pos) (xa-obj-elf-a64-fb-brs s (fx+ pos 4) end rmap m))
     (t
-     (let ((w (xa-macho-u32-at s pos)))
+     (let ((w (xa-obj-elf-u32-at s pos)))
        (if (fx= (fxand w 268435456) 0) (xa-obj-elf-a64-fb-brs s (fx+ pos 4) end rmap m)
          (let ((op6 (fxand w 4227858432)))
            (cond
@@ -1814,7 +1819,7 @@
                                  (or add-p (and (<= (+ tgt 8) hi) (fx= (fxand (i64-vec-ref (at gc 5) k) 7) 0)
                                                 (fx>= (i64-vec-ref (at gc 6) k) 8))))))))
             (if (not (and (not ov-p) gc-ok (>= tgt 0) (< tgt text-sz) (>= delta -1048576) (< delta 1048576))) -1
-              (let* ((w0 (xa-macho-u32-at text-str off)) (w1 (xa-macho-u32-at text-str (fx+ off 4))) (rd (fxand w0 31)))
+              (let* ((w0 (xa-obj-elf-u32-at text-str off)) (w1 (xa-obj-elf-u32-at text-str (fx+ off 4))) (rd (fxand w0 31)))
                 (cond
                   ((or (fx> rd 30) (not (fx= w0 (fxor 2415919104 rd)))) -1)
                   ((and add-p (fx= w1 (fxor 2432696320 (fxor (fxshl rd 5) rd))))
