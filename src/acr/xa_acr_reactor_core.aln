@@ -885,139 +885,92 @@ left 10000000)))(rc i64(call\"rt_acr_reactor_wait_park\"-1 0 slice 0 0 0)))(if(=
 
 ;; Shared signal path. A missed wake is fatal, not an erroneous timeout or a busy retry.
 (def- xa-acr-win-reactor-base ()
-  '((routine "rt_acr_win_reactor_acquire" ((lk i64)) -> () (attrs noguard)
-      ;; State holders make short native calls, so give up the slice instead of spinning through one.
-      (while (!= (xchg i64 (i64->ptr lk) 0 1) 0)
-        ($x9 (n 0) (while (and (!= (load-acq i64 (i64->ptr lk) 0) 0) (< n 64)) (spin-hint) ($x23 n 1))
-          (if (== n 64) (call-ext-raw-void "SwitchToThread" 0)))) (ret))
-    (routine "rt_acr_win_reactor_lock" () -> () (attrs noguard)
-      (call-void "rt_acr_win_reactor_acquire" (sym-addr "acr_win_reactor")) (ret))
-    (routine "rt_acr_win_reactor_unlock" () -> () (attrs noguard) ($x48 (sym-addr "acr_win_reactor") 0 0) (ret))
-    (routine "rt_acr_win_reactor_fatal" () -> () (attrs noguard)
-      (while (== 1 1) (call-ext-raw-void "RaiseFailFastException" 0 0 0 0)) (ret))
-    (routine "rt_acr_win_reactor_signal" () -> () (attrs noguard)
-      (if (== (trunc i32 (call-ext-raw "SetEvent" 0 ($x6 (sym-addr "acr_win_queue") 24))) (trunc i32 0))
-        (call-void "rt_acr_win_reactor_fatal")) (ret))
-    (routine "rt_acr_win_reactor_free" ((p i64)) -> () (attrs noguard)
-      (if (!= p 0)
-        (if (== (trunc i32 (call-ext-raw "VirtualFree" 0 p 0 32768)) (trunc i32 0))
-          (call-void "rt_acr_win_reactor_fatal"))) (ret))
-    (routine "rt_acr_win_reactor_cleanup" () -> () (attrs noguard)
-      (if (!= (trunc i32 (call-ext-raw "WSACleanup" 0)) (trunc i32 0))
-        (call-void "rt_acr_win_reactor_fatal")) (ret))
-    (routine "rt_acr_win_reactor_init" () i64
-      (let ((ws ptr (alloca 408)) (s i64 (sym-addr "acr_win_reactor")) (q i64 (sym-addr "acr_win_queue")))
-        ($x14 (!= ($x6 s 40) 0) (if (== ($x6 s 40) 1) 1 0))
-        ($x14 (!= (trunc i32 (call-ext-raw "WSAStartup" 0 514 (ptr->i64 ws))) (trunc i32 0)) 0)
-        ($x11 (== (zext i64 (load i16 ws 0)) 514)
-          ($x9 (tbl (call-ext-raw "VirtualAlloc" 0 0 16777216 12288 4))
-            ($x11 (!= tbl 0)
-              ($x9 (ev (call-ext-raw "CreateEventW" 0 0 0 0 0))
-                ($x11 (!= ev 0) ($x45 q 24 ev) ($x45 s 8 tbl) ($x48 s 40 1) (ret 1)))
-              (call-void "rt_acr_win_reactor_free" tbl))))
-        (call-void "rt_acr_win_reactor_cleanup") (ret 0)))))
+  (xa-std-parse-lisp
+"(routine \"rt_acr_win_reactor_acquire\" ((lk i64)) -> () (attrs noguard) (while (!= (xchg i64 (i64->ptr lk
+) 0 1) 0) ($x9 (n 0) (while (and (!= (load-acq i64 (i64->ptr lk) 0) 0) (< n 64)) (spin-hint) ($x23 n 1)) (
+if (== n 64) (call-ext-raw-void \"SwitchToThread\" 0)))) (ret)) (routine \"rt_acr_win_reactor_lock\" () ->
+() (attrs noguard) (call-void \"rt_acr_win_reactor_acquire\" (sym-addr \"acr_win_reactor\")) (ret)) (
+routine \"rt_acr_win_reactor_unlock\" () -> () (attrs noguard) ($x48 (sym-addr \"acr_win_reactor\") 0 0) (
+ret)) (routine \"rt_acr_win_reactor_fatal\" () -> () (attrs noguard) (while (== 1 1) (call-ext-raw-void
+\"RaiseFailFastException\" 0 0 0 0)) (ret)) (routine \"rt_acr_win_reactor_signal\" () -> () (attrs noguard
+) (if (== (trunc i32 (call-ext-raw \"SetEvent\" 0 ($x6 (sym-addr \"acr_win_queue\") 24))) (trunc i32 0)) (
+call-void \"rt_acr_win_reactor_fatal\")) (ret)) (routine \"rt_acr_win_reactor_free\" ((p i64)) -> () (
+attrs noguard) (if (!= p 0) (if (== (trunc i32 (call-ext-raw \"VirtualFree\" 0 p 0 32768)) (trunc i32 0))
+(call-void \"rt_acr_win_reactor_fatal\"))) (ret)) (routine \"rt_acr_win_reactor_cleanup\" () -> () (attrs
+noguard) (if (!= (trunc i32 (call-ext-raw \"WSACleanup\" 0)) (trunc i32 0)) (call-void
+\"rt_acr_win_reactor_fatal\")) (ret)) (routine \"rt_acr_win_reactor_init\" () i64 (let ((ws ptr (alloca
+408)) (s i64 (sym-addr \"acr_win_reactor\")) (q i64 (sym-addr \"acr_win_queue\"))) ($x14 (!= ($x6 s 40) 0)
+(if (== ($x6 s 40) 1) 1 0)) ($x14 (!= (trunc i32 (call-ext-raw \"WSAStartup\" 0 514 (ptr->i64 ws))) (trunc
+i32 0)) 0) ($x11 (== (zext i64 (load i16 ws 0)) 514) ($x9 (tbl (call-ext-raw \"VirtualAlloc\" 0 0 16777216
+12288 4)) ($x11 (!= tbl 0) ($x9 (ev (call-ext-raw \"CreateEventW\" 0 0 0 0 0)) ($x11 (!= ev 0) ($x45 q 24
+ev) ($x45 s 8 tbl) ($x48 s 40 1) (ret 1))) (call-void \"rt_acr_win_reactor_free\" tbl)))) (call-void
+\"rt_acr_win_reactor_cleanup\") (ret 0)))"))
 
 ;; Free entries store -previous_key and the next free address. Retire at the last odd
 ;; 40-bit generation. Comparing the entire unboxed positive key precedes any pointer load.
 (def- xa-acr-win-reactor-slots ()
-  '((routine "rt_acr_win_reactor_slot" ((key i64)) i64
-      ($x9 (s (sym-addr "acr_win_reactor") idx (and key 1048575))
-        ($x14 (or (<= key 0) (>= idx ($x6 s 16))) 0)
-        ($x8 (slot (+ ($x6 s 8) (shl idx 4)))
-          ($x14 (!= ($x6 slot 0) key) 0) (ret ($x6 slot 8)))))
-    (routine "rt_acr_win_reactor_publish" ((r i64)) i64
-      ($x9 (s (sym-addr "acr_win_reactor") key 0)
-        ($x9 (slot ($x6 s 24) idx ($x6 s 16))
-          (if (== slot 0)
-            (progn ($x14 (>= idx 1048576) 0) (set! slot (+ ($x6 s 8) (shl idx 4)))
-              ($x45 s 16 (+ idx 1)) (set! key (+ 1048576 idx)))
-            (progn ($x45 s 24 ($x6 slot 8)) (set! key (- 2097152 ($x6 slot 0)))))
-          ($x3 (i64->ptr slot) 0 key 8 r) ($x3 (i64->ptr r) 8 key 24 1 136 1 200 1)
-          ($x45 s 48 (+ ($x6 s 48) 1)) (ret key))))
-    (routine "rt_acr_win_reactor_recycle" ((r i64)) -> () (attrs noguard)
-      ($x8 (s (sym-addr "acr_win_reactor") key ($x6 r 8) slot (+ ($x6 s 8) (shl (and key 1048575) 4)))
-        (if (!= key 0)
-          (if (< (shr key 20) 1099511627775)
-            (progn ($x3 (i64->ptr slot) 0 (- 0 key) 8 ($x6 s 24)) ($x45 s 24 slot))
-            (progn ($x3 (i64->ptr slot) 0 0 8 0))))
-        (if (== (trunc i32 (call-ext-raw "HeapFree" 0 (call-ext-raw "GetProcessHeap" 0) 0 r)) (trunc i32 0))
-          (call-void "rt_acr_win_reactor_fatal")) (ret)))
-    (routine "rt_acr_win_reactor_get" (($x7 key kind)) i64
-      (call-void "rt_acr_win_reactor_lock")
-      ($x9 (r (call "rt_acr_win_reactor_slot" key))
-        ($x11 (!= r 0)
-          (if (and (== ($x6 r 24) 1) (== ($x6 r 16) kind))
-            ($x45 r 48 (+ ($x6 r 48) 1)) (set! r 0)))
-        (call-void "rt_acr_win_reactor_unlock") (ret r)))))
+  (xa-std-parse-lisp
+"(routine \"rt_acr_win_reactor_slot\" ((key i64)) i64 ($x9 (s (sym-addr \"acr_win_reactor\") idx (and key
+1048575)) ($x14 (or (<= key 0) (>= idx ($x6 s 16))) 0) ($x8 (slot (+ ($x6 s 8) (shl idx 4))) ($x14 (!= (
+$x6 slot 0) key) 0) (ret ($x6 slot 8))))) (routine \"rt_acr_win_reactor_publish\" ((r i64)) i64 ($x9 (s (
+sym-addr \"acr_win_reactor\") key 0) ($x9 (slot ($x6 s 24) idx ($x6 s 16)) (if (== slot 0) (progn ($x14 (
+>= idx 1048576) 0) (set! slot (+ ($x6 s 8) (shl idx 4))) ($x45 s 16 (+ idx 1)) (set! key (+ 1048576 idx)))
+(progn ($x45 s 24 ($x6 slot 8)) (set! key (- 2097152 ($x6 slot 0))))) ($x3 (i64->ptr slot) 0 key 8 r) ($x3
+(i64->ptr r) 8 key 24 1 136 1 200 1) ($x45 s 48 (+ ($x6 s 48) 1)) (ret key)))) (routine
+\"rt_acr_win_reactor_recycle\" ((r i64)) -> () (attrs noguard) ($x8 (s (sym-addr \"acr_win_reactor\") key
+($x6 r 8) slot (+ ($x6 s 8) (shl (and key 1048575) 4))) (if (!= key 0) (if (< (shr key 20) 1099511627775)
+(progn ($x3 (i64->ptr slot) 0 (- 0 key) 8 ($x6 s 24)) ($x45 s 24 slot)) (progn ($x3 (i64->ptr slot) 0 0 8
+0)))) (if (== (trunc i32 (call-ext-raw \"HeapFree\" 0 (call-ext-raw \"GetProcessHeap\" 0) 0 r)) (trunc i32
+0)) (call-void \"rt_acr_win_reactor_fatal\")) (ret))) (routine \"rt_acr_win_reactor_get\" (($x7 key kind))
+i64 (call-void \"rt_acr_win_reactor_lock\") ($x9 (r (call \"rt_acr_win_reactor_slot\" key)) ($x11 (!= r 0)
+(if (and (== ($x6 r 24) 1) (== ($x6 r 16) kind)) ($x45 r 48 (+ ($x6 r 48) 1)) (set! r 0))) (call-void
+\"rt_acr_win_reactor_unlock\") (ret r)))"))
 
 ;; The embedded token doubles as a guaranteed close reservation. Never queue twice, even
 ;; when a notification races invalidation. The last borrower never closes on a worker.
 (def- xa-acr-win-reactor-queue ()
-  '((routine "rt_acr_win_reactor_enqueue" ((r i64)) -> () (attrs noguard)
-      ($x9 (q (sym-addr "acr_win_queue"))
-        (call-void "rt_acr_win_reactor_acquire" q)
-        ($x11 (== ($x6 r 64) 0)
-          ($x3 (i64->ptr r) 56 0 64 ($x6 r 8))
-          ($x9 (last ($x6 q 16)) (if (== last 0) ($x45 q 8 r) ($x45 last 56 r)))
-          ($x45 q 16 r))
-        ($x48 q 0 0)
-        (call-void "rt_acr_win_reactor_signal") (ret)))
-    (routine "rt_acr_win_reactor_drop" ((r i64)) -> () (attrs noguard)
-      ($x9 (n (- ($x6 r 48) 1))
-        (if (< n 0) (call-void "rt_acr_win_reactor_fatal")) ($x45 r 48 n)
-        (if (and (== n 0) (== ($x6 r 24) 4)) (call-void "rt_acr_win_reactor_enqueue" r)) (ret)))
-    (routine "rt_acr_win_reactor_put" ((r i64)) -> () (attrs noguard)
-      (call-void "rt_acr_win_reactor_lock") (call-void "rt_acr_win_reactor_drop" r)
-      (call-void "rt_acr_win_reactor_unlock") (ret))))
+  (xa-std-parse-lisp
+"(routine \"rt_acr_win_reactor_enqueue\" ((r i64)) -> () (attrs noguard) ($x9 (q (sym-addr
+\"acr_win_queue\")) (call-void \"rt_acr_win_reactor_acquire\" q) ($x11 (== ($x6 r 64) 0) ($x3 (i64->ptr r)
+56 0 64 ($x6 r 8)) ($x9 (last ($x6 q 16)) (if (== last 0) ($x45 q 8 r) ($x45 last 56 r))) ($x45 q 16 r)) (
+$x48 q 0 0) (call-void \"rt_acr_win_reactor_signal\") (ret))) (routine \"rt_acr_win_reactor_drop\" ((r i64
+)) -> () (attrs noguard) ($x9 (n (- ($x6 r 48) 1)) (if (< n 0) (call-void \"rt_acr_win_reactor_fatal\")) (
+$x45 r 48 n) (if (and (== n 0) (== ($x6 r 24) 4)) (call-void \"rt_acr_win_reactor_enqueue\" r)) (ret))) (
+routine \"rt_acr_win_reactor_put\" ((r i64)) -> () (attrs noguard) (call-void \"rt_acr_win_reactor_lock\")
+(call-void \"rt_acr_win_reactor_drop\" r) (call-void \"rt_acr_win_reactor_unlock\") (ret))"))
 
 ;; Even partial setup owns its native resources. On failure preserve unresolved ownership
 ;; rather than recycle a reachable generation or close an event still associated with a socket.
 (def- xa-acr-win-reactor-release ()
-  '((routine "rt_acr_win_reactor_release" ((r i64)) i64
-      ($x14 (!= (trunc i32 (call-ext-raw "closesocket" 0 ($x6 r 0))) (trunc i32 0)) 0)
-      ($x45 r 0 -1)
-      ($x11 (!= ($x6 r 32) 0)
-        ($x14 (== (trunc i32 (call-ext-raw "WSACloseEvent" 0 ($x6 r 32))) (trunc i32 0)) 0)
-        ($x45 r 32 0)) (ret 1))
-    (routine "rt_acr_win_reactor_dispose" (($x7 r ok)) -> () (attrs noguard)
-      ($x9 (s (sym-addr "acr_win_reactor"))
-        (if (!= ok 0) (call-void "rt_acr_win_reactor_recycle" r)
-          (progn ($x3 (i64->ptr r) 24 5 56 ($x6 s 56)) ($x45 s 56 r))) (ret)))
-    (routine "rt_acr_win_reactor_setup" (($x7 r sock kind)) i64
-      (let ((arg ptr (alloca 8)) (ev i64 0) (wait i64 0)
-            (mask i64 (if (== kind 1) 40 (if (== kind 2) 35 (if (== kind 3) 51 3)))))
-        ($x3 (i64->ptr r) 0 sock 16 kind)
-        ($x14 (or (< kind 1) (> kind 4)) 0)
-        (store i64 arg 0 1)
-        ($x14 (!= (trunc i32 (call-ext-raw "ioctlsocket" 0 sock 2147772030 (ptr->i64 arg))) (trunc i32 0)) 0)
-        ;; SOL_SOCKET, SO_LINGER, {0,0}. Datagram sockets have no linger option.
-        ($x11 (!= kind 4) (store i64 arg 0 0)
-          ($x14 (!= (trunc i32 (call-ext-raw "setsockopt" 0 sock 65535 128 (ptr->i64 arg) 4)) (trunc i32 0)) 0))
-        (set! ev (call-ext-raw "WSACreateEvent" 0)) ($x14 (== ev 0) 0) ($x45 r 32 ev)
-        ($x14 (!= (trunc i32 (call-ext-raw "WSAEventSelect" 0 sock ev mask)) (trunc i32 0)) 0)
-        (set! wait (call-ext-raw "CreateThreadpoolWait" 0 (sym-addr "rt_acr_win_reactor_callback") r 0))
-        ($x45 r 40 wait) (ret (if (== wait 0) 0 1))))))
+  (xa-std-parse-lisp
+"(routine \"rt_acr_win_reactor_release\" ((r i64)) i64 ($x14 (!= (trunc i32 (call-ext-raw \"closesocket\" 0
+($x6 r 0))) (trunc i32 0)) 0) ($x45 r 0 -1) ($x11 (!= ($x6 r 32) 0) ($x14 (== (trunc i32 (call-ext-raw
+\"WSACloseEvent\" 0 ($x6 r 32))) (trunc i32 0)) 0) ($x45 r 32 0)) (ret 1)) (routine
+\"rt_acr_win_reactor_dispose\" (($x7 r ok)) -> () (attrs noguard) ($x9 (s (sym-addr \"acr_win_reactor\"))
+(if (!= ok 0) (call-void \"rt_acr_win_reactor_recycle\" r) (progn ($x3 (i64->ptr r) 24 5 56 ($x6 s 56)) (
+$x45 s 56 r))) (ret))) (routine \"rt_acr_win_reactor_setup\" (($x7 r sock kind)) i64 (let ((arg ptr (
+alloca 8)) (ev i64 0) (wait i64 0) (mask i64 (if (== kind 1) 40 (if (== kind 2) 35 (if (== kind 3) 51 3)))
+)) ($x3 (i64->ptr r) 0 sock 16 kind) ($x14 (or (< kind 1) (> kind 4)) 0) (store i64 arg 0 1) ($x14 (!= (
+trunc i32 (call-ext-raw \"ioctlsocket\" 0 sock 2147772030 (ptr->i64 arg))) (trunc i32 0)) 0) ($x11 (!=
+kind 4) (store i64 arg 0 0) ($x14 (!= (trunc i32 (call-ext-raw \"setsockopt\" 0 sock 65535 128 (ptr->i64
+arg) 4)) (trunc i32 0)) 0)) (set! ev (call-ext-raw \"WSACreateEvent\" 0)) ($x14 (== ev 0) 0) ($x45 r 32 ev
+) ($x14 (!= (trunc i32 (call-ext-raw \"WSAEventSelect\" 0 sock ev mask)) (trunc i32 0)) 0) (set! wait (
+call-ext-raw \"CreateThreadpoolWait\" 0 (sym-addr \"rt_acr_win_reactor_callback\") r 0)) ($x45 r 40 wait)
+(ret (if (== wait 0) 0 1))))"))
 
 ;; Register before connect and before handing an accepted socket to its caller. Never arm
 ;; until all fallible steps and directory publication succeed. Zero means ownership consumed.
 (def- xa-acr-win-reactor-register ()
-  '((routine "rt_acr_win_reactor_register" (($x7 sock kind)) i64
-      ($x14 (== sock -1) 0)
-      (call-void "rt_acr_win_reactor_lock")
-      ($x9 (s (sym-addr "acr_win_reactor") key 0 r (call-ext-raw "HeapAlloc" 0 (call-ext-raw "GetProcessHeap" 0) 8 272))
-        (if (== r 0)
-          (if (!= (trunc i32 (call-ext-raw "closesocket" 0 sock)) (trunc i32 0))
-            (call-void "rt_acr_win_reactor_fatal"))
-          (progn
-            ($x45 r 0 sock)
-            ($x11 (== ($x6 s 40) 1)
-              (if (!= (call "rt_acr_win_reactor_setup" r sock kind) 0)
-                (set! key (call "rt_acr_win_reactor_publish" r))))
-            (if (!= key 0) (call-ext-raw-void "SetThreadpoolWait" 0 ($x6 r 40) ($x6 r 32) 0)
-              (progn
-                (if (!= ($x6 r 40) 0) (call-ext-raw-void "CloseThreadpoolWait" 0 ($x6 r 40)))
-                (call-void "rt_acr_win_reactor_dispose" r (call "rt_acr_win_reactor_release" r))))))
-        (call-void "rt_acr_win_reactor_unlock") (ret key)))))
+  (xa-std-parse-lisp
+"(routine \"rt_acr_win_reactor_register\" (($x7 sock kind)) i64 ($x14 (== sock -1) 0) (call-void
+\"rt_acr_win_reactor_lock\") ($x9 (s (sym-addr \"acr_win_reactor\") key 0 r (call-ext-raw \"HeapAlloc\" 0
+(call-ext-raw \"GetProcessHeap\" 0) 8 272)) (if (== r 0) (if (!= (trunc i32 (call-ext-raw \"closesocket\"
+0 sock)) (trunc i32 0)) (call-void \"rt_acr_win_reactor_fatal\")) (progn ($x45 r 0 sock) ($x11 (== ($x6 s
+40) 1) (if (!= (call \"rt_acr_win_reactor_setup\" r sock kind) 0) (set! key (call
+\"rt_acr_win_reactor_publish\" r)))) (if (!= key 0) (call-ext-raw-void \"SetThreadpoolWait\" 0 ($x6 r 40)
+($x6 r 32) 0) (progn (if (!= ($x6 r 40) 0) (call-ext-raw-void \"CloseThreadpoolWait\" 0 ($x6 r 40))) (
+call-void \"rt_acr_win_reactor_dispose\" r (call \"rt_acr_win_reactor_release\" r)))))) (call-void
+\"rt_acr_win_reactor_unlock\") (ret key)))"))
 
 ;;; Retained operation: zeroed 216 bytes, waiter prefix as in xa_acr_reactor.aln. Caller sets
 ;;; +16 kind, +24 direction (0 read/accept, 1 write/connect), +32 original absolute deadline,
@@ -1035,285 +988,184 @@ left 10000000)))(rc i64(call\"rt_acr_reactor_wait_park\"-1 0 slice 0 0 0)))(if(=
 
 ;; Arm before parking. A new minimum interrupts the auto-reset wait, even on an idle reactor.
 (def- xa-acr-win-reactor-timers ()
-  '((routine "rt_acr_win_reactor_now" () i64
-      ($x9 (now (call "rt_pal_clock_ns")) (if (< now 0) (call-void "rt_acr_win_reactor_fatal")) (ret now)))
-    (routine "rt_acr_win_reactor_arm" ((op i64)) i64
-      ($x8 (dl ($x6 op 32) s (sym-addr "acr_win_reactor") hp ($x6 s 96) n ($x6 s 104) cap ($x6 s 112))
-        ($x14 (== dl 0) 1)
-        ($x11 (== n cap)
-          ($x14 (>= cap 268435456) 0)
-          (set! cap (if (== cap 0) 256 (shl cap 1)))
-          ($x9 (p (call-ext-raw "VirtualAlloc" 0 0 (shl cap 4) 12288 4))
-            ($x14 (== p 0) 0)
-            (if (> n 0) (memcpy (i64->ptr p) (i64->ptr hp) (shl n 4)))
-            (call-void "rt_acr_win_reactor_free" hp) (set! hp p) ($x3 (i64->ptr s) 96 p 112 cap)))
-        ($x45 s 104 (+ n 1)) (call-void "rt_acr_reactor_heap_up" hp n dl op)
-        (if (== ($x6 op 88) 1) (call-void "rt_acr_win_reactor_signal")) (ret 1)))
-    (routine "rt_acr_win_reactor_disarm" ((op i64)) -> () (attrs noguard)
-      (if (!= ($x6 op 88) 0) (call-void "rt_acr_reactor_heap_remove" (sym-addr "acr_win_reactor") op)) (ret))))
+  (xa-std-parse-lisp
+"(routine \"rt_acr_win_reactor_now\" () i64 ($x9 (now (call \"rt_pal_clock_ns\")) (if (< now 0) (call-void
+\"rt_acr_win_reactor_fatal\")) (ret now))) (routine \"rt_acr_win_reactor_arm\" ((op i64)) i64 ($x8 (dl (
+$x6 op 32) s (sym-addr \"acr_win_reactor\") hp ($x6 s 96) n ($x6 s 104) cap ($x6 s 112)) ($x14 (== dl 0) 1
+) ($x11 (== n cap) ($x14 (>= cap 268435456) 0) (set! cap (if (== cap 0) 256 (shl cap 1))) ($x9 (p (
+call-ext-raw \"VirtualAlloc\" 0 0 (shl cap 4) 12288 4)) ($x14 (== p 0) 0) (if (> n 0) (memcpy (i64->ptr p)
+(i64->ptr hp) (shl n 4))) (call-void \"rt_acr_win_reactor_free\" hp) (set! hp p) ($x3 (i64->ptr s) 96 p
+112 cap))) ($x45 s 104 (+ n 1)) (call-void \"rt_acr_reactor_heap_up\" hp n dl op) (if (== ($x6 op 88) 1) (
+call-void \"rt_acr_win_reactor_signal\")) (ret 1))) (routine \"rt_acr_win_reactor_disarm\" ((op i64)) -> (
+) (attrs noguard) (if (!= ($x6 op 88) 0) (call-void \"rt_acr_reactor_heap_remove\" (sym-addr
+\"acr_win_reactor\") op)) (ret))"))
 
 ;; Defer publication until dequeue. The caller retains op and actor until acquire(done).
 ;; Pop returns a pinned actor; the scheduler wakes and releases it outside both locks.
 (def- xa-acr-win-reactor-wakes ()
-  '((routine "rt_acr_win_reactor_notify" (($x7 op result)) -> () (attrs noguard)
-      ($x8 (s (sym-addr "acr_win_reactor") last ($x6 s 80))
-        ($x45 op 48 result)
-        ($x11 (== ($x6 op 200) 0)
-          ($x3 (i64->ptr op) 192 0 200 1)
-          (if (== last 0) ($x45 s 72 op) ($x45 last 192 op)) ($x45 s 80 op)
-          (call-void "rt_acr_win_reactor_signal")) (ret)))
-    (routine "rt_acr_win_reactor_pop_wake" () i64
-      (call-void "rt_acr_win_reactor_lock")
-      ($x8 (s (sym-addr "acr_win_reactor") op ($x6 s 72) act 0)
-        ($x11 (!= op 0)
-          (set! act ($x6 op 40)) (xadd i64 (i64->ptr act) 208 1)
-          ($x45 s 72 ($x6 op 192)) (if (== ($x6 s 72) 0) ($x45 s 80 0))
-          ($x3 (i64->ptr op) 192 0 200 0) ($x48 op 56 1))
-        (call-void "rt_acr_win_reactor_unlock") (ret act)))
-    (routine "rt_acr_win_reactor_unlink" (($x7 lane op)) -> () (attrs noguard)
-      ($x9 (prev ($x6 op 152) next ($x6 op 160))
-        (if (== prev 0) ($x45 lane 32 next) ($x45 prev 160 next))
-        (if (== next 0) ($x45 lane 40 prev) ($x45 next 152 prev))
-        ($x3 (i64->ptr op) 152 0 160 0) (ret)))
-    (routine "rt_acr_win_reactor_select" ((lane i64)) -> () (attrs noguard)
-      ($x9 (op ($x6 lane 32))
-        ($x11 (and (!= op 0) (== ($x6 lane 24) 0) (!= ($x6 lane 8) 0))
-          (call-void "rt_acr_win_reactor_unlink" lane op)
-          ($x45 lane 24 op) ($x45 op 168 2) (call-void "rt_acr_win_reactor_notify" op 1)) (ret)))))
+  (xa-std-parse-lisp
+"(routine \"rt_acr_win_reactor_notify\" (($x7 op result)) -> () (attrs noguard) ($x8 (s (sym-addr
+\"acr_win_reactor\") last ($x6 s 80)) ($x45 op 48 result) ($x11 (== ($x6 op 200) 0) ($x3 (i64->ptr op) 192
+0 200 1) (if (== last 0) ($x45 s 72 op) ($x45 last 192 op)) ($x45 s 80 op) (call-void
+\"rt_acr_win_reactor_signal\")) (ret))) (routine \"rt_acr_win_reactor_pop_wake\" () i64 (call-void
+\"rt_acr_win_reactor_lock\") ($x8 (s (sym-addr \"acr_win_reactor\") op ($x6 s 72) act 0) ($x11 (!= op 0) (
+set! act ($x6 op 40)) (xadd i64 (i64->ptr act) 208 1) ($x45 s 72 ($x6 op 192)) (if (== ($x6 s 72) 0) ($x45
+s 80 0)) ($x3 (i64->ptr op) 192 0 200 0) ($x48 op 56 1)) (call-void \"rt_acr_win_reactor_unlock\") (ret
+act))) (routine \"rt_acr_win_reactor_unlink\" (($x7 lane op)) -> () (attrs noguard) ($x9 (prev ($x6 op 152
+) next ($x6 op 160)) (if (== prev 0) ($x45 lane 32 next) ($x45 prev 160 next)) (if (== next 0) ($x45 lane
+40 prev) ($x45 next 152 prev)) ($x3 (i64->ptr op) 152 0 160 0) (ret))) (routine
+\"rt_acr_win_reactor_select\" ((lane i64)) -> () (attrs noguard) ($x9 (op ($x6 lane 32)) ($x11 (and (!= op
+0) (== ($x6 lane 24) 0) (!= ($x6 lane 8) 0)) (call-void \"rt_acr_win_reactor_unlink\" lane op) ($x45 lane
+24 op) ($x45 op 168 2) (call-void \"rt_acr_win_reactor_notify\" op 1)) (ret)))"))
 
 ;; Remove an identity, never a direction's next occupant. An actual syscall retains its
 ;; turn and pin until end; a selected but not resumed actor can lose the turn immediately.
 (def- xa-acr-win-reactor-cancel ()
-  '((routine "rt_acr_win_reactor_revoke" ((op i64)) -> () (attrs noguard)
-      ($x9 (state ($x6 op 168) lane ($x6 op 208))
-        (if (== state 1) (call-void "rt_acr_win_reactor_unlink" lane op))
-        (if (== state 2) ($x45 lane 24 0))
-        ($x11 (== state 5)
-          ($x9 (r (call "rt_acr_win_reactor_slot" ($x6 op 64)))
-            (if (!= r 0) (if (== ($x6 r 80) op) ($x45 r 80 0)))))
-        ($x11 (or (== state 1) (== state 2) (== state 5))
-          (call-void "rt_acr_win_reactor_disarm" op) ($x3 (i64->ptr op) 168 4 208 0)
-          (if (== ($x6 op 56) 0) (call-void "rt_acr_win_reactor_notify" op 0))
-          (if (!= lane 0) (call-void "rt_acr_win_reactor_select" lane))) (ret)))
-    (routine "rt_acr_win_reactor_cancel" ((op i64)) -> () (attrs noguard)
-      (call-void "rt_acr_win_reactor_lock") ($x45 op 176 1)
-      (call-void "rt_acr_win_reactor_revoke" op) (call-void "rt_acr_win_reactor_unlock") (ret))
-    (routine "rt_acr_win_reactor_terminal" (($x7 lane err)) -> () (attrs noguard)
-      ($x3 (i64->ptr lane) 8 0 48 1)
-      (if (== ($x6 lane 16) 0) ($x45 lane 16 err))
-      ($x9 (op ($x6 lane 24))
-        (if (!= op 0) (call-void "rt_acr_win_reactor_revoke" op))
-        (while (!= ($x6 lane 32) 0) (call-void "rt_acr_win_reactor_revoke" ($x6 lane 32))) (ret)))
-    (routine "rt_acr_win_reactor_expire" () -> () (attrs noguard)
-      ($x8 (s (sym-addr "acr_win_reactor") hp ($x6 s 96) now (call "rt_acr_win_reactor_now") n 0)
-        (while (and (< n 64) (> ($x6 s 104) 0))
-          (if (> ($x6 hp 0) now) (break))
-          (call-void "rt_acr_win_reactor_revoke" ($x6 hp 8)) ($x23 n 1)) (ret)))))
+  (xa-std-parse-lisp
+"(routine \"rt_acr_win_reactor_revoke\" ((op i64)) -> () (attrs noguard) ($x9 (state ($x6 op 168) lane ($x6
+op 208)) (if (== state 1) (call-void \"rt_acr_win_reactor_unlink\" lane op)) (if (== state 2) ($x45 lane
+24 0)) ($x11 (== state 5) ($x9 (r (call \"rt_acr_win_reactor_slot\" ($x6 op 64))) (if (!= r 0) (if (== (
+$x6 r 80) op) ($x45 r 80 0))))) ($x11 (or (== state 1) (== state 2) (== state 5)) (call-void
+\"rt_acr_win_reactor_disarm\" op) ($x3 (i64->ptr op) 168 4 208 0) (if (== ($x6 op 56) 0) (call-void
+\"rt_acr_win_reactor_notify\" op 0)) (if (!= lane 0) (call-void \"rt_acr_win_reactor_select\" lane))) (ret
+))) (routine \"rt_acr_win_reactor_cancel\" ((op i64)) -> () (attrs noguard) (call-void
+\"rt_acr_win_reactor_lock\") ($x45 op 176 1) (call-void \"rt_acr_win_reactor_revoke\" op) (call-void
+\"rt_acr_win_reactor_unlock\") (ret)) (routine \"rt_acr_win_reactor_terminal\" (($x7 lane err)) -> () (
+attrs noguard) ($x3 (i64->ptr lane) 8 0 48 1) (if (== ($x6 lane 16) 0) ($x45 lane 16 err)) ($x9 (op ($x6
+lane 24)) (if (!= op 0) (call-void \"rt_acr_win_reactor_revoke\" op)) (while (!= ($x6 lane 32) 0) (
+call-void \"rt_acr_win_reactor_revoke\" ($x6 lane 32))) (ret))) (routine \"rt_acr_win_reactor_expire\" ()
+-> () (attrs noguard) ($x8 (s (sym-addr \"acr_win_reactor\") hp ($x6 s 96) now (call
+\"rt_acr_win_reactor_now\") n 0) (while (and (< n 64) (> ($x6 s 104) 0)) (if (> ($x6 hp 0) now) (break)) (
+call-void \"rt_acr_win_reactor_revoke\" ($x6 hp 8)) ($x23 n 1)) (ret)))"))
 
 ;; A new operation joins at the tail. After would-block the previous head keeps its FIFO
 ;; position. Never publish a wait whose deadline insert failed or whose actor is absent.
 (def- xa-acr-win-reactor-park ()
-  '((routine "rt_acr_win_reactor_park" (($x7 lane op front)) i64
-      ($x14 (== ($x6 op 40) 0) -1)
-      ($x14 (== (call "rt_acr_win_reactor_arm" op) 0) -1)
-      ($x3 (i64->ptr op) 48 0 56 0 168 1 208 lane)
-      (if (!= front 0)
-        ($x9 (head ($x6 lane 32)) ($x45 op 160 head) ($x45 lane 32 op)
-          (if (== head 0) ($x45 lane 40 op) ($x45 head 152 op)))
-        ($x9 (last ($x6 lane 40)) ($x45 op 152 last) ($x45 lane 40 op)
-          (if (== last 0) ($x45 lane 32 op) ($x45 last 160 op)))) (ret 0))
-    (routine "rt_acr_win_reactor_valid" ((op i64)) i64
-      ($x14 (!= ($x6 op 176) 0) 0)
-      ($x9 (dl ($x6 op 32))
-        (if (!= dl 0) ($x14 (>= (call "rt_acr_win_reactor_now") dl) 0)) (ret 1)))))
+  (xa-std-parse-lisp
+"(routine \"rt_acr_win_reactor_park\" (($x7 lane op front)) i64 ($x14 (== ($x6 op 40) 0) -1) ($x14 (== (
+call \"rt_acr_win_reactor_arm\" op) 0) -1) ($x3 (i64->ptr op) 48 0 56 0 168 1 208 lane) (if (!= front 0) (
+$x9 (head ($x6 lane 32)) ($x45 op 160 head) ($x45 lane 32 op) (if (== head 0) ($x45 lane 40 op) ($x45 head
+152 op))) ($x9 (last ($x6 lane 40)) ($x45 op 152 last) ($x45 lane 40 op) (if (== last 0) ($x45 lane 32 op)
+($x45 last 160 op)))) (ret 0)) (routine \"rt_acr_win_reactor_valid\" ((op i64)) i64 ($x14 (!= ($x6 op 176)
+0) 0) ($x9 (dl ($x6 op 32)) (if (!= dl 0) ($x14 (>= (call \"rt_acr_win_reactor_now\") dl) 0)) (ret 1)))"))
 
 ;; Begin returns a record pin, 0 to park, or -1 on rejection. Mode 1 bypasses turns for
 ;; zero-time read/accept/UDP, 2 takes an uncontended zero-time TCP write turn without credit.
 (def- xa-acr-win-reactor-begin ()
-  '((routine "rt_acr_win_reactor_claim" (($x7 op mode)) i64
-      ($x9 (r (call "rt_acr_win_reactor_slot" ($x6 op 64)) state ($x6 op 168) dir ($x6 op 24))
-        ($x14 (or (== r 0) (u> dir 1) (u> mode 2)) -1)
-        ($x14 (or (!= ($x6 r 24) 1) (!= ($x6 r 16) ($x6 op 16))) -1)
-        ($x14 (or (!= ($x6 op 200) 0) (and (!= state 0) (!= state 2))) -1)
-        ($x11 (== (call "rt_acr_win_reactor_valid" op) 0) (call-void "rt_acr_win_reactor_revoke" op) (ret -1))
-        ($x8 (lane (+ (+ r 128) (shl dir 6)) turn ($x6 lane 24))
-          ($x14 (!= ($x6 lane 48) 0) -1)
-          ($x14 (and (== mode 1) (== dir 1) (!= ($x6 r 16) 4)) -1)
-          ($x14 (and (== dir 1) (== ($x6 r 16) 1)) -1)
-          ($x14 (and (== mode 2) (or (!= dir 1) (== ($x6 r 16) 4))) -1)
-          (if (== state 2)
-            (progn ($x14 (!= turn op) -1) (call-void "rt_acr_win_reactor_disarm" op))
-            ($x11 (!= mode 1)
-              ($x11 (or (!= turn 0) (and (== mode 0) (== ($x6 lane 8) 0)))
-                ($x14 (== mode 2) -1) (ret (call "rt_acr_win_reactor_park" lane op 0)))
-              ($x45 lane 24 op) ($x45 op 208 lane)))
-          ($x3 (i64->ptr op) 168 3 184 ($x6 lane 0)) ($x45 r 48 (+ ($x6 r 48) 1)) (ret r))))
-    (routine "rt_acr_win_reactor_begin" (($x7 op mode)) i64
-      (call-void "rt_acr_win_reactor_lock")
-      ($x9 (rc (call "rt_acr_win_reactor_claim" op mode)) (call-void "rt_acr_win_reactor_unlock") (ret rc)))))
+  (xa-std-parse-lisp
+"(routine \"rt_acr_win_reactor_claim\" (($x7 op mode)) i64 ($x9 (r (call \"rt_acr_win_reactor_slot\" ($x6
+op 64)) state ($x6 op 168) dir ($x6 op 24)) ($x14 (or (== r 0) (u> dir 1) (u> mode 2)) -1) ($x14 (or (!= (
+$x6 r 24) 1) (!= ($x6 r 16) ($x6 op 16))) -1) ($x14 (or (!= ($x6 op 200) 0) (and (!= state 0) (!= state 2)
+)) -1) ($x11 (== (call \"rt_acr_win_reactor_valid\" op) 0) (call-void \"rt_acr_win_reactor_revoke\" op) (
+ret -1)) ($x8 (lane (+ (+ r 128) (shl dir 6)) turn ($x6 lane 24)) ($x14 (!= ($x6 lane 48) 0) -1) ($x14 (
+and (== mode 1) (== dir 1) (!= ($x6 r 16) 4)) -1) ($x14 (and (== dir 1) (== ($x6 r 16) 1)) -1) ($x14 (and
+(== mode 2) (or (!= dir 1) (== ($x6 r 16) 4))) -1) (if (== state 2) (progn ($x14 (!= turn op) -1) (
+call-void \"rt_acr_win_reactor_disarm\" op)) ($x11 (!= mode 1) ($x11 (or (!= turn 0) (and (== mode 0) (==
+($x6 lane 8) 0))) ($x14 (== mode 2) -1) (ret (call \"rt_acr_win_reactor_park\" lane op 0))) ($x45 lane 24
+op) ($x45 op 208 lane))) ($x3 (i64->ptr op) 168 3 184 ($x6 lane 0)) ($x45 r 48 (+ ($x6 r 48) 1)) (ret r)))
+) (routine \"rt_acr_win_reactor_begin\" (($x7 op mode)) i64 (call-void \"rt_acr_win_reactor_lock\") ($x9 (
+rc (call \"rt_acr_win_reactor_claim\" op mode)) (call-void \"rt_acr_win_reactor_unlock\") (ret rc)))"))
 
 ;; End: 10035 would-block, -1 positive short zero-time TCP send, otherwise release the turn.
 ;; Return 1 to retry via begin, 0 to park, -1 for no retry. Never undo a successful call.
 (def- xa-acr-win-reactor-end ()
-  '((routine "rt_acr_win_reactor_end" (($x7 r op mode outcome)) i64
-      (call-void "rt_acr_win_reactor_lock")
-      ($x9 (lane ($x6 op 208) rc -1)
-        (if (or (!= ($x6 op 168) 3) (!= ($x6 op 64) ($x6 r 8))) (call-void "rt_acr_win_reactor_fatal"))
-        ($x45 op 168 0)
-        ($x11 (!= lane 0)
-          (if (!= ($x6 lane 24) op) (call-void "rt_acr_win_reactor_fatal"))
-          ($x11 (and (== ($x6 r 24) 1) (== ($x6 lane 48) 0) (!= (call "rt_acr_win_reactor_valid" op) 0))
-            (if (and (== mode 2) (== outcome -1)) (set! rc 1))
-            ($x11 (and (== mode 0) (== outcome 10035))
-              (if (!= ($x6 op 184) ($x6 lane 0))
-                (if (!= (call "rt_acr_win_reactor_arm" op) 0) (set! rc 1))
-                ;; FIN is sticky for reads, while peer half-close still allows FD_WRITE to recur.
-                ($x11 (or (== ($x6 r 112) 0) (== lane (+ r 192)))
-                  ($x45 lane 8 0) (set! rc (call "rt_acr_win_reactor_park" lane op 1))))))
-          (if (== rc 1) (progn ($x3 (i64->ptr op) 168 2 56 1))
-            (progn ($x45 lane 24 0) (if (!= rc 0) ($x45 op 208 0))
-              (call-void "rt_acr_win_reactor_select" lane))))
-        (call-void "rt_acr_win_reactor_drop" r) (call-void "rt_acr_win_reactor_unlock") (ret rc)))))
+  (xa-std-parse-lisp
+"(routine \"rt_acr_win_reactor_end\" (($x7 r op mode outcome)) i64 (call-void \"rt_acr_win_reactor_lock\")
+($x9 (lane ($x6 op 208) rc -1) (if (or (!= ($x6 op 168) 3) (!= ($x6 op 64) ($x6 r 8))) (call-void
+\"rt_acr_win_reactor_fatal\")) ($x45 op 168 0) ($x11 (!= lane 0) (if (!= ($x6 lane 24) op) (call-void
+\"rt_acr_win_reactor_fatal\")) ($x11 (and (== ($x6 r 24) 1) (== ($x6 lane 48) 0) (!= (call
+\"rt_acr_win_reactor_valid\" op) 0)) (if (and (== mode 2) (== outcome -1)) (set! rc 1)) ($x11 (and (==
+mode 0) (== outcome 10035)) (if (!= ($x6 op 184) ($x6 lane 0)) (if (!= (call \"rt_acr_win_reactor_arm\" op
+) 0) (set! rc 1)) ($x11 (or (== ($x6 r 112) 0) (== lane (+ r 192))) ($x45 lane 8 0) (set! rc (call
+\"rt_acr_win_reactor_park\" lane op 1)))))) (if (== rc 1) (progn ($x3 (i64->ptr op) 168 2 56 1)) (progn (
+$x45 lane 24 0) (if (!= rc 0) ($x45 op 208 0)) (call-void \"rt_acr_win_reactor_select\" lane)))) (
+call-void \"rt_acr_win_reactor_drop\" r) (call-void \"rt_acr_win_reactor_unlock\") (ret rc)))"))
 
 ;; WSANETWORKEVENTS is a LONG and ten ints. Read only errors with corresponding bits.
 ;; An orderly FD_CLOSE still permits recv to drain queued bytes before observing EOF.
 (def- xa-acr-win-reactor-events ()
-  '((routine "rt_acr_win_reactor_edge" (($x7 lane err)) -> () (attrs noguard)
-      ($x45 lane 0 (+ ($x6 lane 0) 1))
-      (if (!= err 0) (call-void "rt_acr_win_reactor_terminal" lane err)
-        ($x11 (== ($x6 lane 48) 0) ($x45 lane 8 1) (call-void "rt_acr_win_reactor_select" lane))) (ret))
-    (routine "rt_acr_win_reactor_events" (($x7 r p)) -> () (attrs noguard)
-      ($x9 (mask (zext i64 (load i32 (i64->ptr p) 0)) rd (+ r 128) wr (+ r 192))
-        (if (!= (and mask 1) 0) (call-void "rt_acr_win_reactor_edge" rd (zext i64 (load i32 (i64->ptr p) 4))))
-        (if (!= (and mask 2) 0) (call-void "rt_acr_win_reactor_edge" wr (zext i64 (load i32 (i64->ptr p) 8))))
-        (if (!= (and mask 8) 0) (call-void "rt_acr_win_reactor_edge" rd (zext i64 (load i32 (i64->ptr p) 16))))
-        ($x11 (!= (and mask 16) 0)
-          ($x9 (err (zext i64 (load i32 (i64->ptr p) 20)))
-            ($x45 r 96 1) (if (== ($x6 r 104) 0) ($x45 r 104 err))
-            (call-void "rt_acr_win_reactor_edge" wr err)))
-        ($x11 (!= (and mask 32) 0)
-          ($x9 (err (zext i64 (load i32 (i64->ptr p) 24)))
-            ($x45 r 112 1) (if (== ($x6 r 120) 0) ($x45 r 120 err))
-            (call-void "rt_acr_win_reactor_edge" rd err)
-            (if (!= err 0) (call-void "rt_acr_win_reactor_terminal" wr err)))) (ret)))
-    ;; The connect wrapper must still check SO_ERROR on this same pin. FD_WRITE is not success.
-    (routine "rt_acr_win_reactor_connected" ((r i64)) i64
-      (call-void "rt_acr_win_reactor_lock")
-      ($x9 (rc (if (or (!= ($x6 r 16) 3) (!= ($x6 r 24) 1) (!= ($x6 r 88) 0)
-                       (!= ($x6 r 104) 0)
-                       (and (!= ($x6 r 112) 0) (or (== ($x6 r 96) 0) (!= ($x6 r 120) 0)))) -1 ($x6 r 96)))
-        (call-void "rt_acr_win_reactor_unlock") (ret rc)))
-    (routine "rt_acr_win_reactor_enum" ((r i64)) -> () (attrs noguard)
-      (let ((buf ptr (alloca 48)))
-        (if (!= (trunc i32 (call-ext-raw "WSAEnumNetworkEvents" 0 ($x6 r 0) ($x6 r 32) (ptr->i64 buf))) (trunc i32 0))
-          ($x9 (err (zext i64 (trunc i32 (call-ext-raw "WSAGetLastError" 0))))
-            ($x45 r 88 err) (call-void "rt_acr_win_reactor_terminal" (+ r 128) err)
-            (call-void "rt_acr_win_reactor_terminal" (+ r 192) err))
-          (progn (call-void "rt_acr_win_reactor_events" r (ptr->i64 buf))
-            (call-ext-raw-void "SetThreadpoolWait" 0 ($x6 r 40) ($x6 r 32) 0))) (ret)))))
+  (xa-std-parse-lisp
+"(routine \"rt_acr_win_reactor_edge\" (($x7 lane err)) -> () (attrs noguard) ($x45 lane 0 (+ ($x6 lane 0) 1
+)) (if (!= err 0) (call-void \"rt_acr_win_reactor_terminal\" lane err) ($x11 (== ($x6 lane 48) 0) ($x45
+lane 8 1) (call-void \"rt_acr_win_reactor_select\" lane))) (ret)) (routine \"rt_acr_win_reactor_events\" (
+($x7 r p)) -> () (attrs noguard) ($x9 (mask (zext i64 (load i32 (i64->ptr p) 0)) rd (+ r 128) wr (+ r 192)
+) (if (!= (and mask 1) 0) (call-void \"rt_acr_win_reactor_edge\" rd (zext i64 (load i32 (i64->ptr p) 4))))
+(if (!= (and mask 2) 0) (call-void \"rt_acr_win_reactor_edge\" wr (zext i64 (load i32 (i64->ptr p) 8)))) (
+if (!= (and mask 8) 0) (call-void \"rt_acr_win_reactor_edge\" rd (zext i64 (load i32 (i64->ptr p) 16)))) (
+$x11 (!= (and mask 16) 0) ($x9 (err (zext i64 (load i32 (i64->ptr p) 20))) ($x45 r 96 1) (if (== ($x6 r
+104) 0) ($x45 r 104 err)) (call-void \"rt_acr_win_reactor_edge\" wr err))) ($x11 (!= (and mask 32) 0) ($x9
+(err (zext i64 (load i32 (i64->ptr p) 24))) ($x45 r 112 1) (if (== ($x6 r 120) 0) ($x45 r 120 err)) (
+call-void \"rt_acr_win_reactor_edge\" rd err) (if (!= err 0) (call-void \"rt_acr_win_reactor_terminal\" wr
+err)))) (ret))) (routine \"rt_acr_win_reactor_connected\" ((r i64)) i64 (call-void
+\"rt_acr_win_reactor_lock\") ($x9 (rc (if (or (!= ($x6 r 16) 3) (!= ($x6 r 24) 1) (!= ($x6 r 88) 0) (!= (
+$x6 r 104) 0) (and (!= ($x6 r 112) 0) (or (== ($x6 r 96) 0) (!= ($x6 r 120) 0)))) -1 ($x6 r 96))) (
+call-void \"rt_acr_win_reactor_unlock\") (ret rc))) (routine \"rt_acr_win_reactor_enum\" ((r i64)) -> () (
+attrs noguard) (let ((buf ptr (alloca 48))) (if (!= (trunc i32 (call-ext-raw \"WSAEnumNetworkEvents\" 0 (
+$x6 r 0) ($x6 r 32) (ptr->i64 buf))) (trunc i32 0)) ($x9 (err (zext i64 (trunc i32 (call-ext-raw
+\"WSAGetLastError\" 0)))) ($x45 r 88 err) (call-void \"rt_acr_win_reactor_terminal\" (+ r 128) err) (
+call-void \"rt_acr_win_reactor_terminal\" (+ r 192) err)) (progn (call-void \"rt_acr_win_reactor_events\"
+r (ptr->i64 buf)) (call-ext-raw-void \"SetThreadpoolWait\" 0 ($x6 r 40) ($x6 r 32) 0))) (ret)))"))
 
 ;; Invalidate before detaching any waiter. A failed, cancelled or expired close wait never
 ;; cancels teardown. Acknowledgment is exclusively the consumer's responsibility.
 (def- xa-acr-win-reactor-close ()
-  '((routine "rt_acr_win_reactor_invalidate" ((r i64)) -> () (attrs noguard)
-      ($x45 r 24 2)
-      (call-void "rt_acr_win_reactor_terminal" (+ r 128) 0)
-      (call-void "rt_acr_win_reactor_terminal" (+ r 192) 0)
-      (call-void "rt_acr_win_reactor_enqueue" r) (ret))
-    (routine "rt_acr_win_reactor_close_wait" (($x7 key op mask)) i64
-      (call-void "rt_acr_win_reactor_lock")
-      ($x9 (r (call "rt_acr_win_reactor_slot" key) accepted 0)
-        ($x11 (!= r 0)
-          ($x11 (and (== ($x6 r 24) 1) (or (== mask 0) (!= (and mask (shl 1 ($x6 r 16))) 0)))
-            (call-void "rt_acr_win_reactor_invalidate" r)
-            (if (== op 0) (set! accepted 1)
-              ($x11 (and (== ($x6 op 168) 0) (!= ($x6 op 40) 0) (!= (call "rt_acr_win_reactor_valid" op) 0))
-                ($x11 (!= (call "rt_acr_win_reactor_arm" op) 0)
-                  ($x3 (i64->ptr op) 56 0 64 key 168 5) ($x45 r 80 op) (set! accepted 1))))))
-        (call-void "rt_acr_win_reactor_unlock") (ret accepted)))
-    (routine "rt_acr_win_reactor_close" (($x7 key mask)) i64
-      (ret (call "rt_acr_win_reactor_close_wait" key 0 mask)))
-    (routine "rt_acr_win_reactor_drain" ((r i64)) -> () (attrs noguard)
-      ($x9 (wait ($x6 r 40) s (sym-addr "acr_win_reactor"))
-        ($x11 (== ($x6 r 24) 2)
-          ($x45 r 24 3) (call-void "rt_acr_win_reactor_unlock")
-          (call-ext-raw-void "SetThreadpoolWait" 0 wait 0 0)
-          (call-ext-raw-void "WaitForThreadpoolWaitCallbacks" 0 wait 1)
-          (call-ext-raw-void "CloseThreadpoolWait" 0 wait)
-          (call-void "rt_acr_win_reactor_lock") ($x45 r 40 0))
-        (if (!= ($x6 r 48) 0) ($x45 r 24 4)
-          (progn
-            ($x45 r 24 3) (call-void "rt_acr_win_reactor_unlock")
-            ($x9 (ok (call "rt_acr_win_reactor_release" r))
-              (call-void "rt_acr_win_reactor_lock")
-              ($x9 (op ($x6 r 80))
-                ($x11 (!= op 0)
-                  ($x45 r 80 0) (call-void "rt_acr_win_reactor_disarm" op) ($x45 op 168 4)
-                  (call-void "rt_acr_win_reactor_notify" op (if (!= (call "rt_acr_win_reactor_valid" op) 0) ok 0))))
-              ($x45 s 48 (- ($x6 s 48) 1)) (call-void "rt_acr_win_reactor_dispose" r ok)))) (ret)))))
+  (xa-std-parse-lisp
+"(routine \"rt_acr_win_reactor_invalidate\" ((r i64)) -> () (attrs noguard) ($x45 r 24 2) (call-void
+\"rt_acr_win_reactor_terminal\" (+ r 128) 0) (call-void \"rt_acr_win_reactor_terminal\" (+ r 192) 0) (
+call-void \"rt_acr_win_reactor_enqueue\" r) (ret)) (routine \"rt_acr_win_reactor_close_wait\" (($x7 key op
+mask)) i64 (call-void \"rt_acr_win_reactor_lock\") ($x9 (r (call \"rt_acr_win_reactor_slot\" key) accepted
+0) ($x11 (!= r 0) ($x11 (and (== ($x6 r 24) 1) (or (== mask 0) (!= (and mask (shl 1 ($x6 r 16))) 0))) (
+call-void \"rt_acr_win_reactor_invalidate\" r) (if (== op 0) (set! accepted 1) ($x11 (and (== ($x6 op 168)
+0) (!= ($x6 op 40) 0) (!= (call \"rt_acr_win_reactor_valid\" op) 0)) ($x11 (!= (call
+\"rt_acr_win_reactor_arm\" op) 0) ($x3 (i64->ptr op) 56 0 64 key 168 5) ($x45 r 80 op) (set! accepted 1)))
+))) (call-void \"rt_acr_win_reactor_unlock\") (ret accepted))) (routine \"rt_acr_win_reactor_close\" (($x7
+key mask)) i64 (ret (call \"rt_acr_win_reactor_close_wait\" key 0 mask))) (routine
+\"rt_acr_win_reactor_drain\" ((r i64)) -> () (attrs noguard) ($x9 (wait ($x6 r 40) s (sym-addr
+\"acr_win_reactor\")) ($x11 (== ($x6 r 24) 2) ($x45 r 24 3) (call-void \"rt_acr_win_reactor_unlock\") (
+call-ext-raw-void \"SetThreadpoolWait\" 0 wait 0 0) (call-ext-raw-void \"WaitForThreadpoolWaitCallbacks\"
+0 wait 1) (call-ext-raw-void \"CloseThreadpoolWait\" 0 wait) (call-void \"rt_acr_win_reactor_lock\") ($x45
+r 40 0)) (if (!= ($x6 r 48) 0) ($x45 r 24 4) (progn ($x45 r 24 3) (call-void \"rt_acr_win_reactor_unlock\"
+) ($x9 (ok (call \"rt_acr_win_reactor_release\" r)) (call-void \"rt_acr_win_reactor_lock\") ($x9 (op ($x6
+r 80)) ($x11 (!= op 0) ($x45 r 80 0) (call-void \"rt_acr_win_reactor_disarm\" op) ($x45 op 168 4) (
+call-void \"rt_acr_win_reactor_notify\" op (if (!= (call \"rt_acr_win_reactor_valid\" op) 0) ok 0)))) (
+$x45 s 48 (- ($x6 s 48) 1)) (call-void \"rt_acr_win_reactor_dispose\" r ok)))) (ret)))"))
 
 ;; The one consumer takes state then queue. No queue lock spans enumeration, disarm or
 ;; callback drain. Poison the callback path before releasing the last close token.
 (def- xa-acr-win-reactor-consume ()
-  '((routine "rt_acr_win_reactor_consume" () i64
-      ($x9 (q (sym-addr "acr_win_queue"))
-        (call-void "rt_acr_win_reactor_acquire" q)
-        ($x9 (r ($x6 q 8) key 0)
-          ($x11 (!= r 0)
-            (set! key ($x6 r 64)) ($x45 q 8 ($x6 r 56))
-            (if (== ($x6 q 8) 0) ($x45 q 16 0)) ($x3 (i64->ptr r) 56 0 64 0)
-            (if (!= ($x6 r 24) 1) ($x45 r 72 1)))
-          ($x48 q 0 0)
-          ($x14 (== r 0) 0)
-          ($x11 (== key ($x6 r 8))
-            ($x11 (== (call "rt_acr_win_reactor_slot" key) r)
-              (if (== ($x6 r 24) 1) (call-void "rt_acr_win_reactor_enum" r)
-                (call-void "rt_acr_win_reactor_drain" r)))) (ret 1))))
-    (routine "rt_acr_win_reactor_delay" ((limit i64)) i64
-      ($x9 (s (sym-addr "acr_win_reactor") q (sym-addr "acr_win_queue")
-            ms (if (< limit 0) 4294967295 (if (> limit 4294967294) 4294967294 limit)))
-        ($x14 (!= ($x6 s 72) 0) 0)
-        (call-void "rt_acr_win_reactor_acquire" q)
-        (if (!= ($x6 q 8) 0) (set! ms 0)) ($x48 q 0 0)
-        ($x11 (> ($x6 s 104) 0)
-          ($x9 (delta (- ($x6 ($x6 s 96) 0) (call "rt_acr_win_reactor_now")))
-            ($x14 (<= delta 0) 0)
-            ($x9 (left (+ 1 (sdiv (- delta 1) 1000000)))
-              (if (< left ms) (set! ms left)) (if (> ms 4294967294) (set! ms 4294967294))))) (ret ms)))
-    (routine "rt_acr_win_reactor_step" ((limit i64)) i64
-      (call-void "rt_acr_win_reactor_lock")
-      ($x9 (ms (call "rt_acr_win_reactor_delay" limit) n 0 s (sym-addr "acr_win_reactor"))
-        (if (and (== ($x6 s 40) 2) (== ($x6 s 48) 0)) (set! ms 0))
-        ($x11 (!= ms 0)
-          (call-void "rt_acr_win_reactor_unlock")
-          ($x9 (rc (zext i64 (trunc i32 (call-ext-raw "WaitForSingleObject" 0 ($x6 (sym-addr "acr_win_queue") 24) ms))))
-            (if (and (!= rc 0) (!= rc 258)) (call-void "rt_acr_win_reactor_fatal")))
-          (call-void "rt_acr_win_reactor_lock"))
-        (call-void "rt_acr_win_reactor_expire")
-        (while (< n 32) (if (== (call "rt_acr_win_reactor_consume") 0) (break)) ($x23 n 1))
-        (call-void "rt_acr_win_reactor_expire")
-        ($x9 (done (if (and (== ($x6 s 40) 2) (== ($x6 s 48) 0) (== ($x6 s 72) 0)) 1 0))
-          (call-void "rt_acr_win_reactor_unlock") (ret done))))))
+  (xa-std-parse-lisp
+"(routine \"rt_acr_win_reactor_consume\" () i64 ($x9 (q (sym-addr \"acr_win_queue\")) (call-void
+\"rt_acr_win_reactor_acquire\" q) ($x9 (r ($x6 q 8) key 0) ($x11 (!= r 0) (set! key ($x6 r 64)) ($x45 q 8
+($x6 r 56)) (if (== ($x6 q 8) 0) ($x45 q 16 0)) ($x3 (i64->ptr r) 56 0 64 0) (if (!= ($x6 r 24) 1) ($x45 r
+72 1))) ($x48 q 0 0) ($x14 (== r 0) 0) ($x11 (== key ($x6 r 8)) ($x11 (== (call
+\"rt_acr_win_reactor_slot\" key) r) (if (== ($x6 r 24) 1) (call-void \"rt_acr_win_reactor_enum\" r) (
+call-void \"rt_acr_win_reactor_drain\" r)))) (ret 1)))) (routine \"rt_acr_win_reactor_delay\" ((limit i64)
+) i64 ($x9 (s (sym-addr \"acr_win_reactor\") q (sym-addr \"acr_win_queue\") ms (if (< limit 0) 4294967295
+(if (> limit 4294967294) 4294967294 limit))) ($x14 (!= ($x6 s 72) 0) 0) (call-void
+\"rt_acr_win_reactor_acquire\" q) (if (!= ($x6 q 8) 0) (set! ms 0)) ($x48 q 0 0) ($x11 (> ($x6 s 104) 0) (
+$x9 (delta (- ($x6 ($x6 s 96) 0) (call \"rt_acr_win_reactor_now\"))) ($x14 (<= delta 0) 0) ($x9 (left (+ 1
+(sdiv (- delta 1) 1000000))) (if (< left ms) (set! ms left)) (if (> ms 4294967294) (set! ms 4294967294))))
+) (ret ms))) (routine \"rt_acr_win_reactor_step\" ((limit i64)) i64 (call-void \"rt_acr_win_reactor_lock\"
+) ($x9 (ms (call \"rt_acr_win_reactor_delay\" limit) n 0 s (sym-addr \"acr_win_reactor\")) (if (and (== (
+$x6 s 40) 2) (== ($x6 s 48) 0)) (set! ms 0)) ($x11 (!= ms 0) (call-void \"rt_acr_win_reactor_unlock\") (
+$x9 (rc (zext i64 (trunc i32 (call-ext-raw \"WaitForSingleObject\" 0 ($x6 (sym-addr \"acr_win_queue\") 24)
+ms)))) (if (and (!= rc 0) (!= rc 258)) (call-void \"rt_acr_win_reactor_fatal\"))) (call-void
+\"rt_acr_win_reactor_lock\")) (call-void \"rt_acr_win_reactor_expire\") (while (< n 32) (if (== (call
+\"rt_acr_win_reactor_consume\") 0) (break)) ($x23 n 1)) (call-void \"rt_acr_win_reactor_expire\") ($x9 (
+done (if (and (== ($x6 s 40) 2) (== ($x6 s 48) 0) (== ($x6 s 72) 0)) 1 0)) (call-void
+\"rt_acr_win_reactor_unlock\") (ret done))))"))
 
 ;; One shutdown scan after admission closes, never an idle scan. Keep the runtime alive
 ;; through unresolved native failures. Only finish after step reports done and thread join.
 (def- xa-acr-win-reactor-shutdown ()
-  '((routine "rt_acr_win_reactor_stop" () -> () (attrs noguard)
-      (call-void "rt_acr_win_reactor_lock")
-      ($x9 (s (sym-addr "acr_win_reactor") i 0)
-        ($x11 (== ($x6 s 40) 1)
-          ($x45 s 40 2)
-          (while (< i ($x6 s 16))
-            ($x9 (slot (+ ($x6 s 8) (shl i 4)))
-              ($x11 (> ($x6 slot 0) 0)
-                ($x9 (r ($x6 slot 8)) (if (== ($x6 r 24) 1) (call-void "rt_acr_win_reactor_invalidate" r)))))
-            ($x23 i 1)) (call-void "rt_acr_win_reactor_signal")))
-      (call-void "rt_acr_win_reactor_unlock") (ret))
-    (routine "rt_acr_win_reactor_finish" () i64
-      ($x9 (s (sym-addr "acr_win_reactor") q (sym-addr "acr_win_queue"))
-        ($x14 (or (!= ($x6 s 40) 2) (!= ($x6 s 48) 0) (!= ($x6 s 56) 0)) 0)
-        ($x14 (or (!= ($x6 s 72) 0) (!= ($x6 s 104) 0) (!= ($x6 q 8) 0)) 0)
-        ($x14 (== (trunc i32 (call-ext-raw "CloseHandle" 0 ($x6 q 24))) (trunc i32 0)) 0)
-        ($x45 q 24 0) (call-void "rt_acr_win_reactor_free" ($x6 s 96))
-        (call-void "rt_acr_win_reactor_free" ($x6 s 8)) (call-void "rt_acr_win_reactor_cleanup")
-        ($x3 (i64->ptr s) 8 0 16 0 40 3 96 0) (ret 1)))))
+  (xa-std-parse-lisp
+"(routine \"rt_acr_win_reactor_stop\" () -> () (attrs noguard) (call-void \"rt_acr_win_reactor_lock\") ($x9
+(s (sym-addr \"acr_win_reactor\") i 0) ($x11 (== ($x6 s 40) 1) ($x45 s 40 2) (while (< i ($x6 s 16)) ($x9
+(slot (+ ($x6 s 8) (shl i 4))) ($x11 (> ($x6 slot 0) 0) ($x9 (r ($x6 slot 8)) (if (== ($x6 r 24) 1) (
+call-void \"rt_acr_win_reactor_invalidate\" r))))) ($x23 i 1)) (call-void \"rt_acr_win_reactor_signal\")))
+(call-void \"rt_acr_win_reactor_unlock\") (ret)) (routine \"rt_acr_win_reactor_finish\" () i64 ($x9 (s (
+sym-addr \"acr_win_reactor\") q (sym-addr \"acr_win_queue\")) ($x14 (or (!= ($x6 s 40) 2) (!= ($x6 s 48) 0
+) (!= ($x6 s 56) 0)) 0) ($x14 (or (!= ($x6 s 72) 0) (!= ($x6 s 104) 0) (!= ($x6 q 8) 0)) 0) ($x14 (== (
+trunc i32 (call-ext-raw \"CloseHandle\" 0 ($x6 q 24))) (trunc i32 0)) 0) ($x45 q 24 0) (call-void
+\"rt_acr_win_reactor_free\" ($x6 s 96)) (call-void \"rt_acr_win_reactor_free\" ($x6 s 8)) (call-void
+\"rt_acr_win_reactor_cleanup\") ($x3 (i64->ptr s) 8 0 16 0 40 3 96 0) (ret 1)))"))

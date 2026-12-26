@@ -1407,6 +1407,27 @@
     (wac-fails "acr-esc: missing pending check"
       (xa-try (lambda () (xa-acr-win-esc-verify (wae-mutate (car r) nil) (nth 2 r)))))))
 
+;; Collect the (attributes size start argument flags id) operands of every CreateThread call inside x.
+(def- wac-thread-calls (x acc)
+  (cond
+    ((not (pairp x)) acc)
+    ((and (eq (car x) 'call-ext-raw) (pairp (cdr x)) (equal (cadr x) "CreateThread")) (cons (cddr (cdr x)) acc))
+    (t (wac-thread-calls (cdr x) (wac-thread-calls (car x) acc)))))
+
+;; Reduce CreateThread operands to (size start flags).
+(def- wac-thread-sizes (cs acc)
+  (if (null cs)
+    acc
+    (wac-thread-sizes (cdr cs) (cons (list (nth 1 (car cs)) (cadr (nth 2 (car cs))) (nth 4 (car cs))) acc))))
+
+;; Every runtime thread must reserve exactly its own size. Without flag 65536 the size is only the initial commit and the
+;; reserve follows the executable's /stack value, multiplied by the thread count.
+(def- wac-thread-stacks ()
+  (let ((got (wac-thread-sizes (wac-thread-calls (xa-acr-man-rt-forms (xa-acr-win-full-manifest)) nil) nil)))
+    (wac-check (or (equal got '((2097152 "rt_acr_win_scheduler_start" 65536) ((if (== role 1) 1048576 262144) "rt_acr_win_native_start" 65536)))
+                   (equal got '(((if (== role 1) 1048576 262144) "rt_acr_win_native_start" 65536) (2097152 "rt_acr_win_scheduler_start" 65536))))
+      (cat "thread stack reservations: " (format-sexp got)))))
+
 ;; Structural coverage of the object, then execution of the escape paths on Linux. Native scheduling, races and actual
 ;; unwinding still require Windows.
 (def xa-win64-acr-coff-test () (!jit !io !fs !exec !try)
@@ -1426,6 +1447,7 @@
     (wac-hooks man)
     (wac-boundaries forms man)
     (wac-sync man)
+    (wac-thread-stacks)
     (wac-users man nil)
     (wac-users man t)
     (wac-reject '((def main (x) x)) man "Win64 entry must take zero arguments")

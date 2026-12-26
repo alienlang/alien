@@ -1710,21 +1710,26 @@
        (check-acr-yml-own-step rel (cdr stems) named (fx+ fails 1))))
     (t (check-acr-yml-own-step rel (cdr stems) named fails))))
 
-;; Check the files that the Windows workflow builds: the object builder, the live runner, and the sources list, whose
-;; entries must be exact paths of fixtures and include every other stem of win64, but neither of those two. A path
-;; elsewhere in the file counts for nothing. This compares lines of text; it does not follow shell code or step conditions.
+;; Check the files that the Windows workflow builds: the public CLI ACR build step, the live runner, and the sources
+;; list, whose entries must be exact paths of fixtures and include every other stem of win64, but not the runner. A
+;; path elsewhere in the file counts for nothing. This compares lines of text; it does not follow shell code or step
+;; conditions.
 (def- check-acr-win64 ((root str) (win64 (list str)) (disk (map str str)) (fails i64)) -> i64 (!io !fs-ro !try)
   (let* ((rel ".github/workflows/windows-acr.yml")
          (text (if (fx= (acr-fmt root rel) 32768) (sh/read-file-or (sh/path-join root rel) "") "")))
     (if (equal text "")
       (progn (print-err (cat "[FAIL] " rel ": missing, unreadable or not a regular file")) (fx+ fails 1))
       (let* ((lines (s/split-lines text))
-             (builder (yml-args lines "cat build/xa_compiler_all.aln " " > build/win64_acr_build_all.aln" nil))
+             (cli-builds (yml-args lines "build/alien --acr --target x86-64-pc-windows-msvc " " --lib-dir lib --lib-dir tests/acr \\" nil))
              (live (yml-args lines "--file " " --out-obj stage/win64_acr_live.obj" nil))
-             (f1 (check-acr-yml-role rel "object builder" builder "win64_acr_build" disk fails))
+             (f1 (if (fx= (len cli-builds) 1)
+                   fails
+                   (progn
+                     (print-err (cat "[FAIL] " rel ": must build Windows ACR objects exactly once via build/alien --acr --target x86-64-pc-windows-msvc"))
+                     (fx+ fails 1))))
              (f2 (check-acr-yml-role rel "live runner" live "win64_acr_live" disk f1))
              (r (check-acr-yml-inputs rel (yml-sources lines nil nil) disk (make-map) f2))
-             (own (list "win64_acr_build" "win64_acr_live"))
+             (own (list "win64_acr_live"))
              (f3 (check-acr-yml-own-step rel own (at r 0) (at r 1))))
         (check-acr-wired win64 (list (at r 0) (acr-mark own "" "" (make-map))) (cat "not built by " rel) f3)))))
 

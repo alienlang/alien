@@ -293,15 +293,15 @@
 
 ;; Return static AIR (data ...) forms for reactor empty string, localhost, and fatal error message.
 (def- xa-acr-reactor-data-forms ()
-  '((data "acr_d_reactor_empty" "string" "")
-    (data "acr_d_reactor_localhost" "raw" "localhost") (data "acr_d_tcp_peer_mapped" "raw" "::ffff:")
-    (data "acr_d_msg_reactor_init_err" "string" "ACR epoll reactor initialization error\n")
-    (data "acr_d_env_reactors" "raw" "ALIEN_ACR_REACTORS=") (data "acr_d_env_rspin" "raw" "ALIEN_ACR_REACTOR_SPIN=")
-    (data "acr_d_env_uring" "raw" "ALIEN_ACR_IO_URING=")
-    (data "acr_d_env_uring_defer" "raw" "ALIEN_ACR_IO_URING_DEFER=")
-    (data "acr_d_env_uring_test_gen" "raw" "ALIEN_ACR_TEST_URING_GEN=")
-    (data "acr_d_env_uring_test_fail" "raw" "ALIEN_ACR_TEST_URING_FAIL_AFTER=")
-    (data "acr_d_r_env_workers" "raw" "ALIEN_ACR_WORKERS=")))
+  (xa-std-parse-lisp
+"(data \"acr_d_reactor_empty\" \"string\" \"\") (data \"acr_d_reactor_localhost\" \"raw\" \"localhost\") (
+data \"acr_d_tcp_peer_mapped\" \"raw\" \"::ffff:\") (data \"acr_d_msg_reactor_init_err\" \"string\"
+\"ACR epoll reactor initialization error\\n\") (data \"acr_d_env_reactors\" \"raw\"
+\"ALIEN_ACR_REACTORS=\") (data \"acr_d_env_rspin\" \"raw\" \"ALIEN_ACR_REACTOR_SPIN=\") (data
+\"acr_d_env_uring\" \"raw\" \"ALIEN_ACR_IO_URING=\") (data \"acr_d_env_uring_defer\" \"raw\"
+\"ALIEN_ACR_IO_URING_DEFER=\") (data \"acr_d_env_uring_test_gen\" \"raw\" \"ALIEN_ACR_TEST_URING_GEN=\") (
+data \"acr_d_env_uring_test_fail\" \"raw\" \"ALIEN_ACR_TEST_URING_FAIL_AFTER=\") (data
+\"acr_d_r_env_workers\" \"raw\" \"ALIEN_ACR_WORKERS=\")"))
 
 ;;; 7b. Apple kqueue Reactor Shims (Darwin, iOS, iOS Simulator; zero svc)
 ;;; On Apple targets the manifest carries no raw Linux syscall stubs. These routines take the stub names

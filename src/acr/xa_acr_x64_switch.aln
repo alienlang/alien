@@ -294,7 +294,7 @@
       ;; Returning from a fiber proc exits its OS thread. A terminal fiber must never resume.
       (xa-acr-win-fiber-fatal fatal 124))))
 
-;; Test-only forward normalized IR. No synthesized stack, Unix trampoline or GS access on this route.
+;; Forward normalized IR. No synthesized stack, Unix trampoline or GS access on this route.
 (def- xa-acr-win-fiber-ir ()
   (reverse (->> nil (xa-acr-win-switch) (xa-acr-win-create-fiber) (xa-acr-win-delete-fiber)
              (xa-acr-win-scheduler-start) (xa-acr-win-native-start) (xa-acr-win-actor-start))))
@@ -546,13 +546,13 @@
 
 ;; True while `r` still holds the caller's value.
 (def- xa-acr-esc-live-p (st r)
-  (if (eq r 5) (eq (at st 1) -1) (not (eq (fxand (at st 2) (fxshl 1 r)) 0))))
+  (if (eq r 5) (eq (xa-acr-at st 1) -1) (not (eq (fxand (xa-acr-at st 2) (fxshl 1 r)) 0))))
 
 ;; `r` was overwritten: with the caller's value when `ok`, else with anything.
 (def- xa-acr-esc-set (st r ok)
   (cond
     ((eq r 5) (vec-set st 1 (if ok -1 -2)))
-    ((or (eq r 3) (eq r 14)) (let ((b (fxshl 1 r))) (vec-set st 2 (if ok (fxor b (at st 2)) (fxand (at st 2) (fxxor 65535 b))))))
+    ((or (eq r 3) (eq r 14)) (let ((b (fxshl 1 r))) (vec-set st 2 (if ok (fxor b (xa-acr-at st 2)) (fxand (xa-acr-at st 2) (fxxor 65535 b))))))
     (t st)))
 
 ;; Store `w` bytes at depth `k`; `r` >= 0 is a whole tracked register, which becomes a save while it is intact.
@@ -560,26 +560,26 @@
 (def- xa-acr-esc-store (st k w r why)
   (if (and (< (- k w) 0) (> k -8))
     (error (cat "acr-esc: return address overwrite in " why))
-    (let ((sl (xa-acr-esc-kill (at st 3) k w nil)))
+    (let ((sl (xa-acr-esc-kill (xa-acr-at st 3) k w nil)))
       (vec-set st 3 (if (and (>= r 0) (or (eq r 3) (eq r 5) (eq r 14)) (xa-acr-esc-live-p st r)) (cons (cons k r) sl) sl)))))
 
 ;; Move rsp to depth `d`, dropping saves it no longer covers.
 (def- xa-acr-esc-to (st d why)
   (if (< d 0) (error (cat "acr-esc: unmatched stack adjustment in " why))
-    (vec-set (vec-set st 0 d) 3 (xa-acr-esc-kill (at st 3) nil d nil))))
+    (vec-set (vec-set st 0 d) 3 (xa-acr-esc-kill (xa-acr-at st 3) nil d nil))))
 
 ;; Depth addressed by displacement `off` from rbp or rsp, or nil when that register's depth is not known.
 (def- xa-acr-esc-key (st base off)
   (cond ((not (numberp off)) nil)
-        ((and (eq base 5) (>= (at st 1) 0)) (- (at st 1) off))
-        ((and (eq base 4) (>= (at st 0) 0)) (- (at st 0) off))
+        ((and (eq base 5) (>= (xa-acr-at st 1) 0)) (- (xa-acr-at st 1) off))
+        ((and (eq base 4) (>= (xa-acr-at st 0) 0)) (- (xa-acr-at st 0) off))
         (t nil)))
 
 ;; Load of a whole register from [base + off].
 (def- xa-acr-esc-load (st r base off why)
   (let ((k (xa-acr-esc-key st base off)))
     (if (eq r 4) (error (cat "acr-esc: rsp restored from memory in " why))
-      (xa-acr-esc-set st r (let ((s (if k (assoc k (at st 3)) nil))) (and s (eq (cdr s) r)))))))
+      (xa-acr-esc-set st r (let ((s (if k (assoc k (xa-acr-at st 3)) nil))) (and s (eq (cdr s) r)))))))
 
 ;; Bit mask of general registers `ins` writes, or 65535 when unknown. Extends the backend table with vector, FP-image,
 ;; poll-decrement, stack-probe and cpuid forms, which never reach the passes that own it.
@@ -602,37 +602,37 @@
          (s1 (if (eq (fxand m0 32) 0) s0 (xa-acr-esc-set s0 5 nil)))
          (s2 (if (eq (fxand m0 8) 0) s1 (xa-acr-esc-set s1 3 nil)))
          (s3 (if (eq (fxand m0 16384) 0) s2 (xa-acr-esc-set s2 14 nil)))
-         (s4 (if (eq m0 0) s3 (vec-set s3 3 (xa-acr-esc-kill-regs (at s3 3) m0 nil))))
+         (s4 (if (eq m0 0) s3 (vec-set s3 3 (xa-acr-esc-kill-regs (xa-acr-at s3 3) m0 nil))))
          (mo (xa-gcd-memop ins))
          (k (if (and mo (>= (nth 3 mo) 1) (<= (nth 3 mo) 3)) (xa-acr-esc-key s4 (car mo) (cadr mo)) nil)))
     (if k (xa-acr-esc-store s4 k (nth 2 mo) -1 why) s4)))
 
 ;; A store to the catch-stack head opens the record whose landing label was just taken, or closes the innermost one.
 (def- xa-acr-esc-record (st)
-  (cond ((at st 6) (vec-set (vec-set st 5 (if (eq (at st 5) 'mixed) 'mixed (cons (at st 6) (at st 5)))) 6 nil))
-        ((pairp (at st 5)) (vec-set st 5 (cdr (at st 5))))
+  (cond ((xa-acr-at st 6) (vec-set (vec-set st 5 (if (eq (xa-acr-at st 5) 'mixed) 'mixed (cons (xa-acr-at st 6) (xa-acr-at st 5)))) 6 nil))
+        ((pairp (xa-acr-at st 5)) (vec-set st 5 (cdr (xa-acr-at st 5))))
         (t st)))
 
 ;; One straight-line instruction. Calls preserve the tracked registers and every frame slot.
 (def- xa-acr-esc-step (st ins why)
   (let ((op (car ins))
         (a (if (pairp (cdr ins)) (cadr ins) nil))
-        (d (at st 0)))
+        (d (xa-acr-at st 0)))
     (cond
       ((and (eq op 71) (eq a 208)) (xa-acr-esc-record st))
       ((and (eq op 9) (equal a "rt_win_catch"))
-       (xa-acr-esc-record (vec-set st 3 (xa-acr-esc-kill-regs (at st 3) 16327 nil))))
-      ((or (eq op 9) (eq op 59)) (vec-set st 3 (xa-acr-esc-kill-regs (at st 3) 16327 nil)))
+       (xa-acr-esc-record (vec-set st 3 (xa-acr-esc-kill-regs (xa-acr-at st 3) 16327 nil))))
+      ((or (eq op 9) (eq op 59)) (vec-set st 3 (xa-acr-esc-kill-regs (xa-acr-at st 3) 16327 nil)))
       ((or (eq op 51) (eq op 191) (eq op 267) (eq op 75)) st)
       ((or (eq op 18) (eq op 20))
        (if (< d 0) st (vec-set (xa-acr-esc-store st (+ d 8) 8 (if (eq op 18) a -1) why) 0 (+ d 8))))
       ((eq op 19)
-       (let ((s1 (vec-set st 3 (xa-acr-esc-kill-regs (at st 3) (fxshl 1 a) nil))))
+       (let ((s1 (vec-set st 3 (xa-acr-esc-kill-regs (xa-acr-at st 3) (fxshl 1 a) nil))))
          (if (< d 0) (xa-acr-esc-set s1 a nil) (xa-acr-esc-to (xa-acr-esc-load s1 a 4 0 why) (- d 8) why))))
       ((and (eq op 12) (eq a 4)) (if (< d 0) st (xa-acr-esc-to st (+ d (nth 2 ins)) why)))
       ((and (eq op 11) (eq a 4)) (if (< d 0) st (xa-acr-esc-to st (- d (nth 2 ins)) why)))
       ((equal ins '(1 5 4))
-       (vec-set (vec-set st 1 (if (< d 0) -2 d)) 3 (xa-acr-esc-kill-regs (at st 3) 32 nil)))
+       (vec-set (vec-set st 1 (if (< d 0) -2 d)) 3 (xa-acr-esc-kill-regs (xa-acr-at st 3) 32 nil)))
       ((and (or (eq op 1) (eq op 14)) (eq a 4))
        (let ((k (xa-acr-esc-key st (nth 2 ins) (if (eq op 1) 0 (nth 3 ins)))))
          (if k (xa-acr-esc-to st k why) (error (cat "acr-esc: untracked rsp write in " why)))))
@@ -641,8 +641,8 @@
               (s1
                 (if (eq a src)
                   st
-                  (let* ((hit (assoc (cons 'reg src) (at st 3)))
-                         (sl0 (xa-acr-esc-kill-regs (at st 3) (fxshl 1 a) nil))
+                  (let* ((hit (assoc (cons 'reg src) (xa-acr-at st 3)))
+                         (sl0 (xa-acr-esc-kill-regs (xa-acr-at st 3) (fxshl 1 a) nil))
                          (sl1
                            (cond
                              ((and (or (eq src 3) (eq src 5) (eq src 14)) (xa-acr-esc-live-p st src))
@@ -651,7 +651,7 @@
                              (t sl0))))
                     (xa-acr-esc-set (vec-set st 3 sl1) a (and hit (eq (cdr hit) a)))))))
          s1))
-      ((eq op 2) (xa-acr-esc-load (vec-set st 3 (xa-acr-esc-kill-regs (at st 3) (fxshl 1 a) nil)) a (nth 2 ins) (nth 3 ins) why))
+      ((eq op 2) (xa-acr-esc-load (vec-set st 3 (xa-acr-esc-kill-regs (xa-acr-at st 3) (fxshl 1 a) nil)) a (nth 2 ins) (nth 3 ins) why))
       ((and (eq op 70) (eq a 4)) (error (cat "acr-esc: rsp restored from memory in " why)))
       ((and (eq op 3) (or (eq a 4) (eq a 5)))
        (let ((k (xa-acr-esc-key st a (nth 2 ins)))) (if k (xa-acr-esc-store st k 8 (nth 3 ins) why) st)))
@@ -668,15 +668,15 @@
   (cond
     ((null a) b)
     ((equal a b) a)
-    ((not (and (eq (at a 0) (at b 0)) (eq (at a 1) (at b 1))))
+    ((not (and (eq (xa-acr-at a 0) (xa-acr-at b 0)) (eq (xa-acr-at a 1) (xa-acr-at b 1))))
      (error (cat "acr-esc: unmatched stack adjustment at " (str lbl) " in " why)))
-    (t (vec (at a 0) (at a 1) (fxand (at a 2) (at b 2))
-         (if (<= (len (at a 3)) (len (at b 3))) (xa-acr-esc-common (at a 3) (at b 3) nil) (xa-acr-esc-common (at b 3) (at a 3) nil))
-         (fxor (at a 4) (at b 4)) (if (equal (at a 5) (at b 5)) (at a 5) 'mixed) nil nil))))
+    (t (vec (xa-acr-at a 0) (xa-acr-at a 1) (fxand (xa-acr-at a 2) (xa-acr-at b 2))
+         (if (<= (len (xa-acr-at a 3)) (len (xa-acr-at b 3))) (xa-acr-esc-common (xa-acr-at a 3) (xa-acr-at b 3) nil) (xa-acr-esc-common (xa-acr-at b 3) (xa-acr-at a 3) nil))
+         (fxor (xa-acr-at a 4) (xa-acr-at b 4)) (if (equal (xa-acr-at a 5) (xa-acr-at b 5)) (xa-acr-at a 5) 'mixed) nil nil))))
 
 ;; True when nothing of this frame is outstanding, so a jump out is a tail call and a ret goes to the caller.
 (def- xa-acr-esc-clean-p (st)
-  (and (eq (at st 0) 0) (eq (at st 1) -1) (eq (at st 2) 16392)))
+  (and (eq (xa-acr-at st 0) 0) (eq (xa-acr-at st 1) -1) (eq (xa-acr-at st 2) 16392)))
 
 ;;; ----------------------------------------------------------------------------
 ;;; Whole-program escape set
@@ -714,12 +714,12 @@
 ;; Collect reverse call and tag-write edges across every unit in the image.
 (def- xa-acr-esc-all-edges (units rev)
   (if (null units) rev
-    (let ((u (car units))) (xa-acr-esc-all-edges (cdr units) (xa-acr-esc-edges (at u 2) (eq (at u 1) 'flat) nil 21 rev)))))
+    (let ((u (car units))) (xa-acr-esc-all-edges (cdr units) (xa-acr-esc-edges (xa-acr-at u 2) (eq (xa-acr-at u 1) 'flat) nil 21 rev)))))
 
 ;; Every label from which an escape can be raised: callers of the producers, transitively.
 (def- xa-acr-esc-reach (work rev seen)
   (cond ((null work) seen)
-        ((has seen (car work)) (xa-acr-esc-reach (cdr work) rev seen))
+        ((xa-acr-has seen (car work)) (xa-acr-esc-reach (cdr work) rev seen))
         (t (xa-acr-esc-reach (xa-rev-prepend (get rev (car work)) (cdr work)) rev (put seen (car work) t)))))
 
 ;; Compute the transitive set of labels that may leave a pending escape tag set.
@@ -745,9 +745,9 @@
 (def- xa-acr-esc-check-tgts (ls fn ctx)
   (cond
     ((null ls) t)
-    ((and (at ctx 5) (not (xa-acr-esc-consumer-p fn))
-          (let ((o (get (at ctx 1) (car ls)))) (and (stringp o) (xa-acr-esc-consumer-p o))))
-     (error (cat "acr-esc: unauthorized jump to consumer " (str (car ls)) " in " (at ctx 3) " (" fn ")")))
+    ((and (xa-acr-at ctx 5) (not (xa-acr-esc-consumer-p fn))
+          (let ((o (get (xa-acr-at ctx 1) (car ls)))) (and (stringp o) (xa-acr-esc-consumer-p o))))
+     (error (cat "acr-esc: unauthorized jump to consumer " (str (car ls)) " in " (xa-acr-at ctx 3) " (" fn ")")))
     (t (xa-acr-esc-check-tgts (cdr ls) fn ctx))))
 
 ;; Terminal producers that return on this route. A tail transfer to rt_tail_guard is an ordinary exit.
@@ -761,7 +761,7 @@
 ;;; ctx = #(escape-set unit-labels jump-tables unit-name kind check).
 
 ;; True when label `l` belongs to the computed escaping set of `ctx`.
-(def- xa-acr-esc-is (ctx l) (has (at ctx 0) l))
+(def- xa-acr-esc-is (ctx l) (xa-acr-has (xa-acr-at ctx 0) l))
 
 ;; Only recognized handler and boundary routines may discharge a pending escape tag directly.
 (def- xa-acr-esc-consumer-p (fn)
@@ -800,31 +800,31 @@
 
 ;; Reject whatever an ordinary-return escape forbids at one reachable instruction.
 (def- xa-acr-esc-check (st ins fn ctx)
-  (let* ((op (car ins)) (a (if (pairp (cdr ins)) (cadr ins) nil)) (why (at ctx 3)) (tgt (if (or (eq op 5) (eq op 6)) (nth 2 ins) a))
+  (let* ((op (car ins)) (a (if (pairp (cdr ins)) (cadr ins) nil)) (why (xa-acr-at ctx 3)) (tgt (if (or (eq op 5) (eq op 6)) (nth 2 ins) a))
          (runtime (or (equal fn "rt_win_take") (equal fn "rt_win_catch") (equal fn "rt_win_raise_ret"))))
     (cond
       ((and (or (equal ins '(150 123008 0)) (equal ins '(9 "rt_win_take"))) (not (xa-acr-esc-consumer-p fn)))
        (error (cat "acr-esc: unauthorized tag clear in " why " (" fn ")")))
       ((and (or (eq op 5) (eq op 6) (eq op 7) (eq op 8))
-            (let ((owner (get (at ctx 1) tgt)))
+            (let ((owner (get (xa-acr-at ctx 1) tgt)))
               (or (equal tgt "rt_win_take") (equal tgt "rt_win_catch")
                   (and (stringp owner) (xa-acr-esc-consumer-p owner))))
             (not (xa-acr-esc-consumer-p fn)))
        (error (cat "acr-esc: unauthorized jump to consumer " (str tgt) " in " why " (" fn ")")))
       ((and (or (eq op 15) (eq op 16)) (stringp (nth 2 ins))
-            (let* ((sym (nth 2 ins)) (owner (get (at ctx 1) sym)))
+            (let* ((sym (nth 2 ins)) (owner (get (xa-acr-at ctx 1) sym)))
               (or (xa-acr-esc-consumer-p sym)
                   (and (stringp owner) (xa-acr-esc-consumer-p owner))))
             (not (xa-acr-esc-consumer-p fn)))
        (error (cat "acr-esc: unauthorized address of consumer " (str (nth 2 ins)) " in " why " (" fn ")")))
-      ((and (eq (at st 4) 1) (not runtime) (not (equal ins '(1 5 4))) (not (xa-acr-esc-cold-ok-p ins fn))
+      ((and (eq (xa-acr-at st 4) 1) (not runtime) (not (equal ins '(1 5 4))) (not (xa-acr-esc-cold-ok-p ins fn))
             (not (and (eq op 9) (or (equal a "rt_win_take") (equal a "rt_win_catch") (equal a "ExitProcess")))))
        (error (cat "acr-esc: missing pending check before " (format-sexp ins) " in " why " (" fn ")")))
-      ((and (or (eq op 5) (eq op 6) (eq op 7) (eq op 8)) (not (has (at ctx 1) tgt)))
-       (if (and (xa-acr-esc-clean-p st) (eq (at st 4) 0)) st
+      ((and (or (eq op 5) (eq op 6) (eq op 7) (eq op 8)) (not (xa-acr-has (xa-acr-at ctx 1) tgt)))
+       (if (and (xa-acr-esc-clean-p st) (eq (xa-acr-at st 4) 0)) st
          (error (cat "acr-esc: cross-frame jump to " (str tgt) " in " why))))
-      ((or (eq op 21) (and (eq op 60) (not (and (pairp (at st 7)) (eq (car (at st 7)) 'loaded) (eq (cadr (at st 7)) a)))))
-       (if (and (xa-acr-esc-clean-p st) (or (eq (at st 4) 1) (null (at st 5)))) st
+      ((or (eq op 21) (and (eq op 60) (not (and (pairp (xa-acr-at st 7)) (eq (car (xa-acr-at st 7)) 'loaded) (eq (cadr (xa-acr-at st 7)) a)))))
+       (if (and (xa-acr-esc-clean-p st) (or (eq (xa-acr-at st 4) 1) (null (xa-acr-at st 5)))) st
          (error (cat "acr-esc: return with an unbalanced frame in " why " (" fn ")"))))
       (t st))))
 
@@ -833,11 +833,11 @@
   (let ((op (car ins)) (a (if (pairp (cdr ins)) (cadr ins) nil)))
     (cond ((and (xa-acr-esc-consumer-p fn) (or (and (eq op 9) (equal a "rt_win_take")) (equal ins '(150 123008 0)))) 0)
           ((or (eq op 59) (and (eq op 9) (xa-acr-esc-is ctx a))) 1)
-          (t (at st 4)))))
+          (t (xa-acr-at st 4)))))
 
 ;; Join `st` into label `l`. Returns (map . changed).
 (def- xa-acr-esc-put (l st m chg ctx)
-  (let* ((old (get m l)) (new (xa-acr-esc-join old st l (at ctx 3))))
+  (let* ((old (get m l)) (new (xa-acr-esc-join old st l (xa-acr-at ctx 3))))
     (if (equal old new) (cons m chg) (cons (put m l new) t))))
 
 ;; Join `st` into every label in `ls`.
@@ -864,22 +864,22 @@
 ;; Entry state of label `l` when control does not fall into it: a routine starts fresh, everything else is a target.
 ;; In verification mode (`check = t`), seed every global entry including non-escaping flat routines.
 (def- xa-acr-esc-entry (l ctx)
-  (if (and (xa-acr-esc-global-p l) (or (at ctx 5) (not (eq (at ctx 4) 'flat)) (xa-acr-esc-is ctx l)))
+  (if (and (xa-acr-esc-global-p l) (or (xa-acr-at ctx 5) (not (eq (xa-acr-at ctx 4) 'flat)) (xa-acr-esc-is ctx l)))
     (xa-acr-esc-fresh) nil))
 
 ;; Remember a catch landing label until its record is published.
 (def- xa-acr-esc-landing (st ins ctx)
-  (if (and (eq (car ins) 15) (has (at ctx 1) (nth 2 ins)) (not (xa-acr-esc-global-p (nth 2 ins)))) (vec-set st 6 (nth 2 ins)) st))
+  (if (and (eq (car ins) 15) (xa-acr-has (xa-acr-at ctx 1) (nth 2 ins)) (not (xa-acr-esc-global-p (nth 2 ins)))) (vec-set st 6 (nth 2 ins)) st))
 
 ;; Straight-line successor state, including the jump-table proof the preemption CFG check also uses.
 (def- xa-acr-esc-next (st ins ctx)
-  (let ((s1 (xa-acr-esc-landing (xa-acr-esc-step st ins (at ctx 3)) ins ctx)))
-    (vec-set s1 7 (xa-acr-cfg-step-jtbl (car ins) ins (at st 7) "xjtbl_"))))
+  (let ((s1 (xa-acr-esc-landing (xa-acr-esc-step st ins (xa-acr-at ctx 3)) ins ctx)))
+    (vec-set s1 7 (xa-acr-cfg-step-jtbl (car ins) ins (xa-acr-at st 7) "xjtbl_"))))
 
 ;; Before lowering, an escaping call inside an open catch may enter its handler at the depth the record was opened with.
 (def- xa-acr-esc-abnormal (st m chg ctx)
-  (let ((h (car (at st 5))))
-    (xa-acr-esc-put h (vec (at (get m h) 0) (at st 1) (at st 2) (at st 3) 0 (cdr (at st 5)) nil nil) m chg ctx)))
+  (let ((h (car (xa-acr-at st 5))))
+    (xa-acr-esc-put h (vec (xa-acr-at (get m h) 0) (xa-acr-at st 1) (xa-acr-at st 2) (xa-acr-at st 3) 0 (cdr (xa-acr-at st 5)) nil nil) m chg ctx)))
 
 ;; One forward pass. `st` is nil where control cannot arrive. Returns (label-states . changed).
 (def- xa-acr-esc-flow (xs st fn prev m chg ctx)
@@ -891,43 +891,43 @@
            (a (if (pairp (cdr ins)) (cadr ins) nil)))
       (cond
         ((eq op 0)
-         (if (and (at ctx 5) st (xa-acr-esc-global-p a) (xa-acr-esc-consumer-p a) (not (xa-acr-esc-consumer-p fn)))
-           (error (cat "acr-esc: unauthorized fallthrough to consumer " (str a) " in " (at ctx 3) " (" fn ")")))
+         (if (and (xa-acr-at ctx 5) st (xa-acr-esc-global-p a) (xa-acr-esc-consumer-p a) (not (xa-acr-esc-consumer-p fn)))
+           (error (cat "acr-esc: unauthorized fallthrough to consumer " (str a) " in " (xa-acr-at ctx 3) " (" fn ")")))
          (let* ((e0 (xa-acr-esc-entry a ctx))
                 (s0 (cond ((null st) e0)
                           ((or (null e0) (equal a "rt_tail_guard_ret")) st)
-                          (t (xa-acr-esc-join st e0 a (at ctx 3)))))
+                          (t (xa-acr-esc-join st e0 a (xa-acr-at ctx 3)))))
                 (r (if s0 (xa-acr-esc-put a s0 m chg ctx) (cons m chg))))
            (xa-acr-esc-flow rest (get (car r) a)
              (cond ((xa-acr-esc-global-p a) a) ((xa-acr-esc-cold-lbl-p a) "") (t fn)) ins (car r) (cdr r) ctx)))
         ((null st) (xa-acr-esc-flow rest nil fn ins m chg ctx))
         (t
-         (let ((s1 (if (at ctx 5) (xa-acr-esc-check st ins fn ctx) st)))
+         (let ((s1 (if (xa-acr-at ctx 5) (xa-acr-esc-check st ins fn ctx) st)))
            (cond
              ((or (eq op 5) (eq op 6))
               (let* ((sp (xa-acr-esc-split s1 ins prev))
-                     (r (if (has (at ctx 1) (nth 2 ins)) (xa-acr-esc-put (nth 2 ins) (car sp) m chg ctx) (cons m chg))))
+                     (r (if (xa-acr-has (xa-acr-at ctx 1) (nth 2 ins)) (xa-acr-esc-put (nth 2 ins) (car sp) m chg ctx) (cons m chg))))
                 (xa-acr-esc-flow rest (cdr sp) fn ins (car r) (cdr r) ctx)))
              ((or (eq op 7) (eq op 8))
-              (let ((r (if (has (at ctx 1) a) (xa-acr-esc-put a s1 m chg ctx) (cons m chg))))
+              (let ((r (if (xa-acr-has (xa-acr-at ctx 1) a) (xa-acr-esc-put a s1 m chg ctx) (cons m chg))))
                 (xa-acr-esc-flow rest nil fn ins (car r) (cdr r) ctx)))
              ((or (eq op 21) (eq op 60)) (xa-acr-esc-flow rest nil fn ins m chg ctx))
              ((and (or (eq op 15) (eq op 16)) (stringp (nth 2 ins)) (string-eq-at (nth 2 ins) 0 "xjtbl_")
-                   (not (and (eq op 15) (has (at ctx 2) (nth 2 ins)))))
-              (error (cat "acr-esc: unknown jump table " (nth 2 ins) " in " (at ctx 3))))
-             ((and (eq op 15) (or (has (at ctx 2) (nth 2 ins)) (and (has (at ctx 1) (nth 2 ins)) (not (xa-acr-esc-global-p (nth 2 ins))))))
+                   (not (and (eq op 15) (xa-acr-has (xa-acr-at ctx 2) (nth 2 ins)))))
+              (error (cat "acr-esc: unknown jump table " (nth 2 ins) " in " (xa-acr-at ctx 3))))
+             ((and (eq op 15) (or (xa-acr-has (xa-acr-at ctx 2) (nth 2 ins)) (and (xa-acr-has (xa-acr-at ctx 1) (nth 2 ins)) (not (xa-acr-esc-global-p (nth 2 ins))))))
               ;; Jump-table targets and catch handlers run in the frame that takes their address.
-              (let* ((tgts (if (has (at ctx 2) (nth 2 ins)) (get (at ctx 2) (nth 2 ins)) (list (nth 2 ins))))
+              (let* ((tgts (if (xa-acr-has (xa-acr-at ctx 2) (nth 2 ins)) (get (xa-acr-at ctx 2) (nth 2 ins)) (list (nth 2 ins))))
                      (_chk (xa-acr-esc-check-tgts tgts fn ctx))
                      (r (xa-acr-esc-put-all tgts (vec-set (vec-set s1 4 0) 7 nil) m chg ctx)))
                 (xa-acr-esc-flow rest (xa-acr-esc-next s1 ins ctx) fn ins (car r) (cdr r) ctx)))
-             ((and (not (at ctx 5)) (xa-acr-esc-dead-p ins))
-              (let ((r (if (and (pairp (at st 5)) (equal a "rt_win_raise_ret")) (xa-acr-esc-abnormal s1 m chg ctx) (cons m chg))))
+             ((and (not (xa-acr-at ctx 5)) (xa-acr-esc-dead-p ins))
+              (let ((r (if (and (pairp (xa-acr-at st 5)) (equal a "rt_win_raise_ret")) (xa-acr-esc-abnormal s1 m chg ctx) (cons m chg))))
                 (xa-acr-esc-flow rest nil fn ins (car r) (cdr r) ctx)))
              (t
-              (let ((r (cond ((and (eq op 9) (has (at ctx 1) a) (not (xa-acr-esc-global-p a)))
+              (let ((r (cond ((and (eq op 9) (xa-acr-has (xa-acr-at ctx 1) a) (not (xa-acr-esc-global-p a)))
                               (xa-acr-esc-put a (xa-acr-esc-fresh) m chg ctx))
-                             ((and (not (at ctx 5)) (pairp (at st 5)) (or (eq op 59) (and (eq op 9) (xa-acr-esc-is ctx a))))
+                             ((and (not (xa-acr-at ctx 5)) (pairp (xa-acr-at st 5)) (or (eq op 59) (and (eq op 9) (xa-acr-esc-is ctx a))))
                               (xa-acr-esc-abnormal s1 m chg ctx))
                              (t (cons m chg))))
                     (s2 (vec-set (xa-acr-esc-next s1 ins ctx) 4 (xa-acr-esc-pend s1 ins fn ctx))))
@@ -937,12 +937,12 @@
 (def- xa-acr-esc-solve (xs m n ctx)
   (let ((r (xa-acr-esc-flow xs nil "" nil m nil ctx)))
     (cond ((null (cdr r)) (car r))
-          ((<= n 0) (error (cat "acr-esc: frame analysis did not converge in " (at ctx 3))))
+          ((<= n 0) (error (cat "acr-esc: frame analysis did not converge in " (xa-acr-at ctx 3))))
           (t (xa-acr-esc-solve xs (car r) (- n 1) ctx)))))
 
 ;; Analysis context of one unit.
 (def- xa-acr-esc-ctx (u esc tables check)
-  (vec esc (xa-acr-esc-labels (at u 2) "" (map)) tables (at u 0) (at u 1) check))
+  (vec esc (xa-acr-esc-labels (xa-acr-at u 2) "" (map)) tables (xa-acr-at u 0) (xa-acr-at u 1) check))
 
 ;;; ----------------------------------------------------------------------------
 ;;; Lowering
@@ -952,19 +952,19 @@
 ;; Reload a caller register the frame saved, through rbp when it is a frame pointer and through rsp otherwise.
 (def- xa-acr-esc-restore (r st why acc)
   (if (xa-acr-esc-live-p st r) acc
-    (let ((k (xa-acr-esc-saved (at st 3) r)))
+    (let ((k (xa-acr-esc-saved (xa-acr-at st 3) r)))
       (cond
         ((null k) (error (cat "acr-esc: caller register " (str r) " is lost at an escape in " why)))
-        ((>= (at st 1) 0) (cons (list 2 r 5 (- (at st 1) k)) acc))
-        ((>= (at st 0) 0) (cons (list 2 r 4 (- (at st 0) k)) acc))
+        ((>= (xa-acr-at st 1) 0) (cons (list 2 r 5 (- (xa-acr-at st 1) k)) acc))
+        ((>= (xa-acr-at st 0) 0) (cons (list 2 r 4 (- (xa-acr-at st 0) k)) acc))
         (t (error (cat "acr-esc: unknown stack depth at an escape in " why)))))))
 
 ;; Return through this frame's own epilogue with the escape still pending. Reversed code onto acc.
 (def- xa-acr-esc-return (st why acc)
-  (let* ((a (xa-acr-esc-restore 14 st why (xa-acr-esc-restore 3 st why acc))) (fp (at st 1)))
-    (if (and (>= fp 8) (eq (xa-acr-esc-saved (at st 3) 5) fp))
+  (let* ((a (xa-acr-esc-restore 14 st why (xa-acr-esc-restore 3 st why acc))) (fp (xa-acr-at st 1)))
+    (if (and (>= fp 8) (eq (xa-acr-esc-saved (xa-acr-at st 3) 5) fp))
       (cons '(21) (xa-acr-esc-pop-rsp (- fp 8) (cons '(19 5) (cons '(1 4 5) a))))
-      (cons '(21) (xa-acr-esc-pop-rsp (at st 0) (xa-acr-esc-restore 5 (vec-set st 1 (if (eq fp -1) -1 -2)) why a))))))
+      (cons '(21) (xa-acr-esc-pop-rsp (xa-acr-at st 0) (xa-acr-esc-restore 5 (vec-set st 1 (if (eq fp -1) -1 -2)) why a))))))
 
 ;; Pop `n` bytes from rsp in a cold epilogue.
 (def- xa-acr-esc-pop-rsp (n acc)
@@ -977,42 +977,42 @@
   (if (null h)
     (xa-acr-esc-return st why (cons (list 0 lbl) acc))
     (let* ((out (cat lbl "_r"))
-           (_fp (if (and (>= (at st 1) 0) (eq (at st 1) (at hst 1))) t (error (cat "acr-esc: handler frame mismatch in " why))))
+           (_fp (if (and (>= (xa-acr-at st 1) 0) (eq (xa-acr-at st 1) (xa-acr-at hst 1))) t (error (cat "acr-esc: handler frame mismatch in " why))))
            (a (xa-rev-prepend
                 (list (list 0 lbl) '(390 15 123008 2) (list 5 "ne" out) '(70 11 123016) '(2 10 11 8) '(22 10 5) (list 5 "ne" out))
                 acc))
-           (a1 (if (eq (at st 0) (at hst 0)) a (cons (list 14 4 5 (- (at st 1) (at hst 0))) a))))
+           (a1 (if (eq (xa-acr-at st 0) (xa-acr-at hst 0)) a (cons (list 14 4 5 (- (xa-acr-at st 1) (xa-acr-at hst 0))) a))))
       ;; A failed arena unwind supersedes the return (tag becomes 1, handled by enclosing try/unwind/actor_catch),
       ;; so it leaves through its own block with the handler's stack depth.
       (xa-acr-esc-return st why
         (cons (list 0 out)
-          (xa-acr-esc-return (vec-set st 0 (at hst 0)) why
+          (xa-acr-esc-return (vec-set st 0 (xa-acr-at hst 0)) why
             (xa-rev-prepend (list '(9 "rt_win_catch") '(390 15 123008 0) (list 5 "e" h)) a1)))))))
 
 ;; Label of the shared cold block for `st`. `m` holds the label states, or is nil when the producer can only raise an
 ;; error, which no local handler takes. Returns (tb . label).
 (def- xa-acr-esc-stub (tb st m ctx)
-  (let* ((h (cond ((or (null m) (null (at st 5))) nil) ((pairp (at st 5)) (car (at st 5)))
-                  (t (error (cat "acr-esc: ambiguous catch handler in " (at ctx 3))))))
-         (key (list h (at st 0) (at st 1) (at st 2) (at st 3))) (hit (get (at tb 0) key)))
+  (let* ((h (cond ((or (null m) (null (xa-acr-at st 5))) nil) ((pairp (xa-acr-at st 5)) (car (xa-acr-at st 5)))
+                  (t (error (cat "acr-esc: ambiguous catch handler in " (xa-acr-at ctx 3))))))
+         (key (list h (xa-acr-at st 0) (xa-acr-at st 1) (xa-acr-at st 2) (xa-acr-at st 3))) (hit (get (xa-acr-at tb 0) key)))
     (if hit (cons tb hit)
-      (let ((lbl (cat ".Lacre_" (at ctx 3) "_" (str (at tb 1)))))
-        (cons (vec (put (at tb 0) key lbl) (+ (at tb 1) 1)
-                (xa-acr-esc-cold st h (if h (get m h) nil) lbl (at ctx 3) (at tb 2))) lbl)))))
+      (let ((lbl (cat ".Lacre_" (xa-acr-at ctx 3) "_" (str (xa-acr-at tb 1)))))
+        (cons (vec (put (xa-acr-at tb 0) key lbl) (+ (xa-acr-at tb 1) 1)
+                (xa-acr-esc-cold st h (if h (get m h) nil) lbl (xa-acr-at ctx 3) (xa-acr-at tb 2))) lbl)))))
 
 ;; No escape crosses a native callback or fiber entry: one that reaches it is fatal. Returns (tb . label).
 (def- xa-acr-esc-fatal (tb ctx)
-  (let ((lbl (cat ".Lacrb_" (at ctx 3))) (hit (get (at tb 0) 'fatal)))
+  (let ((lbl (cat ".Lacrb_" (xa-acr-at ctx 3))) (hit (get (xa-acr-at tb 0) 'fatal)))
     (if hit (cons tb hit)
-      (cons (vec (put (at tb 0) 'fatal lbl) (at tb 1)
-              (cons (list 7 lbl) (cons '(9 "ExitProcess") (cons '(4 1 125) (cons (list 0 lbl) (at tb 2)))))) lbl))))
+      (cons (vec (put (xa-acr-at tb 0) 'fatal lbl) (xa-acr-at tb 1)
+              (cons (list 7 lbl) (cons '(9 "ExitProcess") (cons '(4 1 125) (cons (list 0 lbl) (xa-acr-at tb 2)))))) lbl))))
 
 ;; Turn a trap jump into an aligned call whose successor is this frame's cold return. Reversed code onto acc.
 (def- xa-acr-esc-trap-call (tgt st why acc)
-  (let* ((framed (>= (at st 1) 0))
-         (s1 (if framed st (vec-set (xa-acr-esc-step st '(18 5) why) 1 (+ (at st 0) 8))))
+  (let* ((framed (>= (xa-acr-at st 1) 0))
+         (s1 (if framed st (vec-set (xa-acr-esc-step st '(18 5) why) 1 (+ (xa-acr-at st 0) 8))))
          (a1 (if framed acc (cons '(1 5 4) (cons '(18 5) acc))))
-         (pad (and (>= (at s1 0) 0) (not (eq (fxand (at s1 0) 15) 8)))))
+         (pad (and (>= (xa-acr-at s1 0) 0) (not (eq (fxand (xa-acr-at s1 0) 15) 8)))))
     (xa-acr-esc-return s1 why (cons (list 9 tgt) (if pad (cons (if framed '(12 4 8) '(20 0)) a1) a1)))))
 
 ;; Already followed by a valid zero-tag test+branch, rt_win_catch's tag-2 check, or an authorized discard.
@@ -1026,10 +1026,10 @@
 
 ;; Emit one call. Returns #(tb acc state-after), where a nil state means the original continuation is dead.
 (def- xa-acr-esc-emit-call (ins rest st fn m native tb acc ctx)
-  (let* ((s1 (xa-acr-esc-step st ins (at ctx 3))) (a (if (eq (car ins) 9) (cadr ins) "*")) (a1 (cons ins acc)))
+  (let* ((s1 (xa-acr-esc-step st ins (xa-acr-at ctx 3))) (a (if (eq (car ins) 9) (cadr ins) "*")) (a1 (cons ins acc)))
     (cond
       ((or (not (or (eq (car ins) 59) (xa-acr-esc-is ctx a))) (xa-acr-esc-tested-p rest fn)) (vec tb a1 s1))
-      ((has native fn) (let ((f (xa-acr-esc-fatal tb ctx))) (vec (car f) (cons (list 5 "ne" (cdr f)) (cons '(390 15 123008 0) a1)) s1)))
+      ((xa-acr-has native fn) (let ((f (xa-acr-esc-fatal tb ctx))) (vec (car f) (cons (list 5 "ne" (cdr f)) (cons '(390 15 123008 0) a1)) s1)))
       ((equal fn "main") (error (cat "acr-esc: unchecked call to " a " on native main")))
       ((xa-acr-esc-dead-p ins)
        (let ((r (xa-acr-esc-stub tb s1 (if (equal a "rt_win_raise_ret") m nil) ctx))) (vec (car r) (cons (list 7 (cdr r)) a1) nil)))
@@ -1039,53 +1039,53 @@
 
 ;; Emit a jump out of the unit. User code gives every trap an explicit successor; assembly may keep a clean tail jump.
 (def- xa-acr-esc-emit-jump (ins tgt st tb acc ctx)
-  (let ((jcc (or (eq (car ins) 5) (eq (car ins) 6))) (why (at ctx 3)))
+  (let ((jcc (or (eq (car ins) 5) (eq (car ins) 6))) (why (xa-acr-at ctx 3)))
     (cond
-      ((and (xa-acr-esc-clean-p st) (not (and (eq (at ctx 4) 'user) (xa-acr-esc-trap-p tgt)))) (vec tb (cons ins acc)))
+      ((and (xa-acr-esc-clean-p st) (not (and (eq (xa-acr-at ctx 4) 'user) (xa-acr-esc-trap-p tgt)))) (vec tb (cons ins acc)))
       ((not (xa-acr-esc-trap-p tgt)) (error (cat "acr-esc: cross-frame jump to " (str tgt) " in " why)))
       (jcc
-       (let* ((key (list tgt (at st 0) (at st 1) (at st 2) (at st 3))) (hit (get (at tb 0) key))
-              (lbl (if hit hit (cat ".Lacrj_" why "_" (str (at tb 1))))))
-         (vec (if hit tb (vec (put (at tb 0) key lbl) (+ (at tb 1) 1) (xa-acr-esc-trap-call tgt st why (cons (list 0 lbl) (at tb 2)))))
+       (let* ((key (list tgt (xa-acr-at st 0) (xa-acr-at st 1) (xa-acr-at st 2) (xa-acr-at st 3))) (hit (get (xa-acr-at tb 0) key))
+              (lbl (if hit hit (cat ".Lacrj_" why "_" (str (xa-acr-at tb 1))))))
+         (vec (if hit tb (vec (put (xa-acr-at tb 0) key lbl) (+ (xa-acr-at tb 1) 1) (xa-acr-esc-trap-call tgt st why (cons (list 0 lbl) (xa-acr-at tb 2)))))
            (cons (list 5 (cadr ins) lbl) acc))))
       (t (vec tb (xa-acr-esc-trap-call tgt st why acc))))))
 
 ;; Rewrite one unit along its solved states. Compiled code that became unreachable is dropped with its labels kept.
 (def- xa-acr-esc-emit (xs st fn m native tb acc ctx)
-  (if (null xs) (xa-rev-prepend acc (reverse (at tb 2)))
+  (if (null xs) (xa-rev-prepend acc (reverse (xa-acr-at tb 2)))
     (let* ((ins (car xs)) (op (car ins)) (rest (cdr xs)) (a (if (pairp (cdr ins)) (cadr ins) nil)))
       (cond
         ((eq op 0)
          (xa-acr-esc-emit rest (get m a) (if (xa-acr-esc-global-p a) a fn) m native tb (cons ins acc) ctx))
         ((null st)
          (xa-acr-esc-emit rest nil fn m native tb
-           (if (or (eq (at ctx 4) 'flat) (eq op 50) (eq op 51) (eq op 191) (eq op 267)) (cons ins acc) acc) ctx))
+           (if (or (eq (xa-acr-at ctx 4) 'flat) (eq op 50) (eq op 51) (eq op 191) (eq op 267)) (cons ins acc) acc) ctx))
         ((or (eq op 9) (eq op 59))
          (let* ((lb (and (eq op 59) (pairp rest) (eq (car (car rest)) 0)))
                 (r (xa-acr-esc-emit-call ins (if lb (cdr rest) rest) st fn m native tb acc ctx)))
            ;; An indirect call's return address may itself be compared (rt_tail_guard_ret), so test after that label.
            (if lb
-             (xa-acr-esc-emit (cdr rest) (at r 2) fn m native (at r 0)
-               (let ((x (at r 1))) (if (eq (car x) ins) (cons (car rest) x) (cons (car x) (cons (cadr x) (cons (car rest) (cddr x)))))) ctx)
-             (xa-acr-esc-emit rest (at r 2) fn m native (at r 0) (at r 1) ctx))))
-        ((and (or (eq op 5) (eq op 6) (eq op 7) (eq op 8)) (not (has (at ctx 1) (if (< op 7) (nth 2 ins) a))))
+             (xa-acr-esc-emit (cdr rest) (xa-acr-at r 2) fn m native (xa-acr-at r 0)
+               (let ((x (xa-acr-at r 1))) (if (eq (car x) ins) (cons (car rest) x) (cons (car x) (cons (cadr x) (cons (car rest) (cddr x)))))) ctx)
+             (xa-acr-esc-emit rest (xa-acr-at r 2) fn m native (xa-acr-at r 0) (xa-acr-at r 1) ctx))))
+        ((and (or (eq op 5) (eq op 6) (eq op 7) (eq op 8)) (not (xa-acr-has (xa-acr-at ctx 1) (if (< op 7) (nth 2 ins) a))))
          (let ((r (xa-acr-esc-emit-jump ins (if (< op 7) (nth 2 ins) a) st tb acc ctx)))
-           (xa-acr-esc-emit rest (if (< op 7) st nil) fn m native (at r 0) (at r 1) ctx)))
+           (xa-acr-esc-emit rest (if (< op 7) st nil) fn m native (xa-acr-at r 0) (xa-acr-at r 1) ctx)))
         ((or (eq op 5) (eq op 6)) (xa-acr-esc-emit rest st fn m native tb (cons ins acc) ctx))
         ((xa-acr-esc-end-p op) (xa-acr-esc-emit rest nil fn m native tb (cons ins acc) ctx))
         (t
-         (xa-acr-esc-emit rest (xa-acr-esc-landing (xa-acr-esc-step st ins (at ctx 3)) ins ctx) fn m native tb (cons ins acc) ctx))))))
+         (xa-acr-esc-emit rest (xa-acr-esc-landing (xa-acr-esc-step st ins (xa-acr-at ctx 3)) ins ctx) fn m native tb (cons ins acc) ctx))))))
 
 ;; Lower one unit. Code that cannot escape is returned untouched.
 (def- xa-acr-esc-lower-unit (u esc tables native)
-  (let* ((ctx (xa-acr-esc-ctx u esc tables nil)) (xs (at u 2)))
+  (let* ((ctx (xa-acr-esc-ctx u esc tables nil)) (xs (xa-acr-at u 2)))
     (if (not (xa-acr-esc-any-p xs esc)) u
       (let ((m (xa-acr-esc-solve xs (map) 60 ctx)))
         (vec-set u 2 (xa-acr-esc-emit xs nil "" m native (vec (map) 0 nil) nil ctx))))))
 
 ;; True when some label of `xs` can raise an escape.
 (def- xa-acr-esc-any-p (xs esc)
-  (cond ((null xs) nil) ((and (eq (car (car xs)) 0) (has esc (cadr (car xs)))) t) (t (xa-acr-esc-any-p (cdr xs) esc))))
+  (cond ((null xs) nil) ((and (eq (car (car xs)) 0) (xa-acr-has esc (cadr (car xs)))) t) (t (xa-acr-esc-any-p (cdr xs) esc))))
 
 ;; Lower every unit in `us` against the computed escape set.
 (def- xa-acr-esc-lower-all (us esc tables native acc)
@@ -1129,10 +1129,10 @@
 ;; Verify scan rules, whole-image balanced frames, return-address integrity, and user preemption CFG.
 (def- xa-acr-esc-verify-units (us esc returning tables)
   (if (null us) t
-    (let* ((u (car us)) (xs (at u 2)))
-      (xa-acr-esc-scan xs nil (at u 0))
+    (let* ((u (car us)) (xs (xa-acr-at u 2)))
+      (xa-acr-esc-scan xs nil (xa-acr-at u 0))
       (xa-acr-esc-solve xs (map) 60 (xa-acr-esc-ctx u esc tables t))
-      (if (eq (at u 1) 'user) (xa-acr-verify-post-ra-cfg-norm-pfx-returning (at u 0) xs tables t "" returning) t)
+      (if (eq (xa-acr-at u 1) 'user) (xa-acr-verify-post-ra-cfg-norm-pfx-returning (xa-acr-at u 0) xs tables t "" returning) t)
       (xa-acr-esc-verify-units (cdr us) esc returning tables))))
 
 ;; Recompute the escape set from the emitted instructions alone, then check every unit: a tag test (or a bare return)

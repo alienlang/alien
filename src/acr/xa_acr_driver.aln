@@ -29,6 +29,12 @@
 ;; Return the manifest's declared handwritten ASM root entries: ((label param-types ret-types) ...).
 (def xa-acr-man-asm-roots (m) (nth 5 m))
 
+;; Out-of-line `at` and `has` for the Windows-only passes, where compile speed does not matter: every inline copy costs
+;; 60 to 130 bytes of compiler text.
+(def- xa-acr-at (v i) (at v i))
+;; True when map m has key k (see xa-acr-at).
+(def- xa-acr-has (m k) (has m k))
+
 ;; Decode compact type-code characters (i=i64, v=val, p=ptr) in s[i..e) backwards; fail-closed on unknown tags.
 (def- xa-acr-sig-types (s i e acc)
   (if (fx<= e i)

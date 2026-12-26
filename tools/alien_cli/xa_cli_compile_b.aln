@@ -514,6 +514,7 @@
                       (null (get opts "no-actor-fastpath"))
                       (not (xac-a64-target-p opts))
                       (not (xac-apple-target-p opts))
+                      (not (xac-windows-target-p opts))
                       (xac-acr-source-actor-free-p file-p)))
          (opts0 (if acr-fp
                   (put opts "acr-fastpath" t)
@@ -853,8 +854,7 @@
          (need-wj (and is-json
                        (or (get opts "warn-error")
                            (get opts "check-only")
-                           (and (null (get opts "run"))
-                                (not (and (get opts "acr") (null (get opts "bin")))))))))
+                           (not (xac-on-will-run-p opts))))))
     (if (or (fx= mask 0) (and is-json (not need-wj)))
       (cons t opts)
       (let* ((rd (xa-try (lambda () (read-file file-p))))
