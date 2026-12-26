@@ -1,0 +1,41 @@
+#!/usr/bin/env alien-run
+;;; bench/rattle/harnesses/json_xlang.aln -- 11.4 MB JSON decode + compact encode for `json_xlang` / `compile_json_xlang`.
+;;; Builds the 65,536-record document of bench/xlang/fixtures.aln in memory, so the row needs no input file.
+;;; Runs one warmup and one timed round trip; generation and hashing are untimed. The output SHA-256 must equal the
+;;; `json` golden in bench/xlang/goldens.json. Prints `checksum=... verify=OK`, then `elapsed_us=...` for --parse-us.
+;;; The original Wave-2 source was never checked in: this reconstruction keeps its documented stdlib imports.
+(import sjson :as json)
+(import crypto :as crypto)
+
+;; Append records [i..n) of the parcel document, with two whitespace bytes before each record.
+(def- json-text ((i i64) (n i64) (out !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str (strbuf-push-byte! out 93))
+    (let* ((row (cat "\n  {\"active\":true,\"attrs\":{\"color\":\"blue\",\"grade\":7},\"id\":" (str i)
+                     ",\"name\":\"Parcel \\\"Ocean\\\"\",\"notes\":\"Ready for pickup.\\nLeave at receiving desk.\",\"tags\":[\"tracked\",\"fragile\"]}"))
+           ((sep !strbuf) (if (fx= i 0) out (strbuf-push-byte! out 44))))
+      (json-text (fx+ i 1) n (strbuf-push-str! sep row)))))
+
+;; Strictly decode the input and encode it compactly; errors propagate instead of producing a checksum.
+(def- round-trip ((input str)) -> str
+  (let ((decoded (json/decode input)))
+    (if (eq (car decoded) 'ok) (json/encode (cdr decoded)) (error (cdr decoded)))))
+
+;; Return s through an effectful argv read, so the optimizer cannot merge the warmup with the timed round trip.
+(def- runtime-input ((s str)) -> str !io
+  (if (null (sys-argv)) "" s))
+
+;; Warm up once, time the second round trip, and check both outputs against the pinned digest.
+(def xa-cli-main () -> i64 !io
+  (let* ((input (json-text 0 65536 (strbuf-push-byte! (strbuf-new 12582912) 91)))
+         (want "e97dc188c93c4da9fb13b657a10f17e779e5ca7208e25f032770126f6f29466a")
+         (warm (crypto/sha256-hex (round-trip (runtime-input input))))
+         (t0 (sys-time-ns))
+         (out (round-trip (runtime-input input)))
+         (t1 (sys-time-ns))
+         (got (crypto/sha256-hex out))
+         (us (fx/ (fx- t1 t0) 1000))
+         (ok (and (fx> us 0) (equal warm want) (equal got want))))
+    (print (cat "checksum=" got (if ok " verify=OK" " verify=FAIL")))
+    (print (cat "elapsed_us=" (str us)))
+    (if ok 0 1)))
