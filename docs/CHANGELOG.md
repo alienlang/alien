@@ -6,6 +6,14 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Accelerated AArch64 polymorphic equality, numeric vector/struct NaN and equality scans, string quoting/escaping,
+  `u8-vec` copy/fill, and streaming I/O runtime kernels across `src/air/rt/` (`xa_air_rt_w1_data_poly.aln`,
+  `xa_air_rt_w1_sys_io.aln`, `xa_air_rt_w1_fd.aln`): added NEON 32B/16B `f64-vec` / `f32-vec` / boxed-vec / raw-struct
+  equality and NaN scans (`-0.0 == +0.0`, `NaN != NaN`), 17..32B string key equality (`rt_w1d_key_eq`), NEON two-pass
+  JSON/string quote-escaping with dense-escape scalar fallback, NEON `u8-vec` forward/backward overlap-safe copy and
+  fill, and 16B NEON newline/whitespace scanning in `unix-readline` and file-descriptor I/O (gated off `-Os` with
+  `0 B` `-Os` growth, `0` x86-64 template drift, and `hello_darwin_a64` Gate 1/2 PASS); verified by
+  `tests/multi_target/aarch64/a64_rt_poly_io_test.aln` across `-O1`/`-O2`/`-Os`/`GC64K`.
 - Accelerated AArch64 GC evacuation, remembered-set, freeze, Lisp parser, and HAMT/vector copy runtime kernels across
   `src/air/rt/` (`xa_air_rt_w1_sys_gc.aln`, `xa_air_rt_w1_sys_gc_b.aln`, `xa_air_rt_w1_data.aln`): added a shared leaf
   NEON evacuation copy helper (`rt_w1s_evac_copy_mem`), bitmask subtag dispatch in `rt_w1s_gc_scan_obj_minor` /

@@ -537,19 +537,19 @@ targets and in `alien-eval`. See
   - **Signature:** `(format-program forms)`
   - **Cap:** `pure`
   - **Description:** Pretty-print a list of top-level S-expression forms into formatted Alien source.
-- **[`read-file`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L419):**
+- **[`read-file`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L430):**
   - **Signature:** `(read-file path)`
   - **Cap:** `!fs-ro`
   - **Description:** Read file contents as a string. Reads pipes, devices, and `/proc` files until EOF (**64 MiB** cap for non-regular/unsized files, **256 MiB** cap for regular files; exceeding raises `LispError`).
-- **[`write-file`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L452):**
+- **[`write-file`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L463):**
   - **Signature:** `(write-file path str)`
   - **Cap:** `!fs`
   - **Description:** Write string `str` to `path` (creates/truncates file), returning `t`.
-- **[`append-file`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L456):**
+- **[`append-file`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L467):**
   - **Signature:** `(append-file path str)`
   - **Cap:** `!fs`
   - **Description:** Append string `str` to `path` (`O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_CLOEXEC`, mode `0644`), returning `t` or raising `LispError`.
-- **[`read-line`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L536):**
+- **[`read-line`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L550):**
   - **Signature:** `(read-line)`
   - **Cap:** `!io`
   - **Description:** Read one newline-delimited line from stdin (stripping optional `\r\n`, dynamic buffer growth up to 16 MiB, or `nil` on EOF).
@@ -561,7 +561,7 @@ targets and in `alien-eval`. See
   - **Signature:** `(print-err x ...)`
   - **Cap:** `!io`
   - **Description:** Print formatted value(s) to stderr.
-- **[`write-stdout`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L648):**
+- **[`write-stdout`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L666):**
   - **Signature:** `(write-stdout s)`
   - **Cap:** `!io`
   - **Description:** Write raw bytes of string `s` directly to stdout without S-expression escaping or a trailing newline, returning `t` (raises `Expected string` on non-string or I/O error on failure).
@@ -1214,23 +1214,23 @@ uniquely owned `!f64-vec` / `!i32-vec` in mutable memory, otherwise a copy is re
   - **Signature:** `(f32-vec-dot-at a ao b bo dim)`
   - **Cap:** `pure`
   - **Description:** Canonical-order dot of `a[ao..ao+dim)` and `b[bo..bo+dim)` as an `f64`.
-- **[`f64-beam-reset`](../src/air/rt/xa_air_rt_w1_data_poly.aln#L1804):**
+- **[`f64-beam-reset`](../src/air/rt/xa_air_rt_w1_data_poly.aln#L2031):**
   - **Signature:** `(f64-beam-reset s b k ccap)`
   - **Cap:** `pure`
   - **Description:** Empty beam block at lane `b`: `k` result slots, `ccap` candidate slots.
-- **[`f64-beam-merge`](../src/air/rt/xa_air_rt_w1_data_poly.aln#L1809):**
+- **[`f64-beam-merge`](../src/air/rt/xa_air_rt_w1_data_poly.aln#L2036):**
   - **Signature:** `(f64-beam-merge s ko ids io cnt b skip)`
   - **Cap:** `pure`
   - **Description:** Merge keys `s[ko..ko+cnt)` (payloads `ids[io+i]`, or `io+i` for an empty `ids`): a key below the worst result (or any key while results are missing) joins the candidates and, unless `skip[payload]` is set, the results. `ccap = 0` gives a bounded k-smallest selection.
-- **[`f64-beam-pop`](../src/air/rt/xa_air_rt_w1_data_poly.aln#L1816):**
+- **[`f64-beam-pop`](../src/air/rt/xa_air_rt_w1_data_poly.aln#L2043):**
   - **Signature:** `(f64-beam-pop s b)`
   - **Cap:** `pure`
   - **Description:** Remove the best candidate.
-- **[`f64-beam-sort`](../src/air/rt/xa_air_rt_w1_data_poly.aln#L1821):**
+- **[`f64-beam-sort`](../src/air/rt/xa_air_rt_w1_data_poly.aln#L2048):**
   - **Signature:** `(f64-beam-sort s b m)`
   - **Cap:** `pure`
   - **Description:** Put the `m` best results first in ascending order: key, then payload (`-0.0` before `0.0`, NaN last), then raw bits, so every `m` agrees (all when `m >= k`); ends the search.
-- **[`f32-beam-step`](../src/air/rt/xa_air_rt_w1_data_poly.aln#L1872):**
+- **[`f32-beam-step`](../src/air/rt/xa_air_rt_w1_data_poly.aln#L2099):**
   - **Signature:** `(f32-beam-step s b q fl stride ids off cnt skip sl)`
   - **Cap:** `pure`
   - **Description:** One best-first expansion: stamp the listed rows not yet visited (generation in `s[sl-1]`, `i32` stamps from lane `sl`), score them with one gather-dot over `stride` lanes, merge them, then pop the best candidate into `s[b-1]` (`-1` when the search is over).
@@ -1328,15 +1328,15 @@ uniquely owned `!f64-vec` / `!i32-vec` in mutable memory, otherwise a copy is re
   - **Signature:** `(u8-vec-u56-at v off)`
   - **Cap:** `pure`
   - **Description:** Decode unsigned 56-bit little-endian integer (`0..2^56 - 1`) at byte offset `off` (`0 <= off <= len - 7`) via exact 4+2+1 byte loads so byte `off + 7` is never read; borrows `!u8-vec` read-only and lowers inline.
-- **[`u8-vec-u64-at`](../src/air/rt/xa_air_rt_w1_fd.aln#L558):**
+- **[`u8-vec-u64-at`](../src/air/rt/xa_air_rt_w1_fd.aln#L573):**
   - **Signature:** `(u8-vec-u64-at v off)`
   - **Cap:** `pure`
   - **Description:** Decode unsigned 64-bit little-endian integer (`[0, 2^64 - 1]`) at byte offset `off` (`0 <= off <= len - 8`); borrows `!u8-vec` read-only, tags values `< 2^60` inline, and keeps results unboxed in raw `i64` registers when consumed by `u64` operations across x86-64, AArch64, and Wasm32. Modeled bit-exactly in `alien-lean`.
-- **[`u8-vec-msb16-mask`](../src/air/rt/xa_air_rt_w1_fd.aln#L562):**
+- **[`u8-vec-msb16-mask`](../src/air/rt/xa_air_rt_w1_fd.aln#L577):**
   - **Signature:** `(u8-vec-msb16-mask v off)`
   - **Cap:** `pure`
   - **Description:** Load 16 bytes from `u8-vec` `v` at byte offset `off` (`0 <= off <= len - 16`, overflow-safe bounds check) and return a 16-bit fixnum mask (`0..65535`) where bit `k` is `1` iff byte `off + k` has bit 7 (`0x80`) set; borrows `!u8-vec` read-only and lowers inline via 16-lane SIMD (`movdqu` + `pmovmskb` on x86-64, NEON on AArch64, `i8x16.bitmask` on Wasm32 SIMD128, scalar fallback under `--wasm-no-simd`).
-- **[`u8-vec-eq16-mask`](../src/air/rt/xa_air_rt_w1_fd.aln#L570):**
+- **[`u8-vec-eq16-mask`](../src/air/rt/xa_air_rt_w1_fd.aln#L586):**
   - **Signature:** `(u8-vec-eq16-mask v off byte)`
   - **Cap:** `pure`
   - **Description:** Load 16 bytes from `u8-vec` `v` at byte offset `off` (`0 <= off <= len - 16`, overflow-safe bounds check) and return a 16-bit fixnum mask (`0..65535`) where bit `k` is `1` iff byte `off + k` equals `(byte & 255)`; borrows `!u8-vec` read-only and lowers inline via 16-lane SIMD (`movdqu` + broadcast + `pcmpeqb` + `pmovmskb` on x86-64, NEON on AArch64, `i8x16.splat`/`i8x16.eq`/`i8x16.bitmask` on Wasm32 SIMD128, scalar fallback under `--wasm-no-simd`).
@@ -2515,55 +2515,55 @@ Tier 2 `seccomp-bpf` guarantees, see
   - **Signature:** `(sys-random-bytes n)`
   - **Cap:** `!fs-ro`
   - **Description:** Return `n` (`0 <= n <= 256`) cryptographically secure random bytes from the OS CSPRNG (`getrandom` / `arc4random_buf` / `BCryptGenRandom`), retrying short reads/`EINTR` and failing closed on errors.
-- **[`sys-stat`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L615):**
+- **[`sys-stat`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L633):**
   - **Signature:** `(sys-stat path)`
   - **Cap:** `!fs-ro`
   - **Description:** `stat(2)` metadata for `path` (following symlinks; automatic `statx` -> `newfstatat` fallback on portable AIR), returning `(list size mtime mode is-dir)`, or `nil` if absent (`ENOENT`/`ENOTDIR`/`ENAMETOOLONG`); raises I/O error on other errnos. On Win64, `mode` is `0100444` for a read-only file and `0100644` for any other regular file.
-- **[`sys-lstat`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L620):**
+- **[`sys-lstat`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L638):**
   - **Signature:** `(sys-lstat path)`
   - **Cap:** `!fs-ro`
   - **Description:** `lstat(2)` metadata for `path` without following symlinks (automatic `statx` -> `newfstatat` fallback on portable AIR), returning `(list size mtime mode is-dir)`, or `nil` if absent (`ENOENT`/`ENOTDIR`/`ENAMETOOLONG`); raises I/O error on other errnos.
-- **[`sys-eaccess-x`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L621):**
+- **[`sys-eaccess-x`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L639):**
   - **Signature:** `(sys-eaccess-x path)`
   - **Cap:** `!fs-ro`
   - **Description:** Effective-ID execute-permission check (`faccessat2(AT_FDCWD, path, X_OK, AT_EACCESS)` on Linux; `faccessat(..., AT_EACCESS)` on Darwin; `CreateFileW` requesting `FILE_EXECUTE` + `FILE_FLAG_BACKUP_SEMANTICS` on Win64). Rejects embedded NUL bytes with an error. Strictly fail-closed: returns `t` only when the OS confirms `X_OK`, and `nil` on any denial, missing path, or unavailable syscall (`ENOSYS`/`EPERM` seccomp, or Android API 26-29 where `faccessat2` is never invoked). On `wasm32`/`wasm32-wasi`, compiling calls to `sys-eaccess-x` is rejected because `!fs-ro` filesystem syscalls are unsupported on Wasm32.
-- **[`sys-eaccess-x-status`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L626):**
+- **[`sys-eaccess-x-status`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L644):**
   - **Signature:** `(sys-eaccess-x-status path)`
   - **Cap:** `!fs-ro`
   - **Description:** Three-state effective-ID execute-permission probe matching `sys-eaccess-x` (same `!fs-ro` capability, NUL-byte trap, and `wasm32`/`wasm32-wasi` compile-time rejection): returns `1` if the OS confirmed `X_OK`, `0` if execution was denied or the path is absent (`EACCES`, `ENOENT`, `noexec`, etc.), and `-1` if the probe syscall itself is unavailable (`-ENOSYS`/`-EPERM` seccomp on Linux, or Android where no syscall is issued). Note: `-1` means the preflight check was unavailable, not that execution was denied.
-- **[`sys-readlink`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L634):**
+- **[`sys-readlink`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L652):**
   - **Signature:** `(sys-readlink path)`
   - **Cap:** `!fs-ro`
   - **Description:** `readlink(2)` target string for symlink `path`, or `nil` if not a symlink or absent.
-- **[`sys-getcwd`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L640):**
+- **[`sys-getcwd`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L658):**
   - **Signature:** `(sys-getcwd)`
   - **Cap:** `!fs-ro`
   - **Description:** `getcwd(2)` current working directory absolute path string.
-- **[`sys-readdir`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L736):**
+- **[`sys-readdir`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L764):**
   - **Signature:** `(sys-readdir dir)`
   - **Cap:** `!fs-ro`
   - **Description:** List of entry names in directory `dir`.
-- **[`sys-readdir-result`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L792):**
+- **[`sys-readdir-result`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L844):**
   - **Signature:** `(sys-readdir-result path)`
   - **Cap:** `!fs-ro`
   - **Description:** Fail-closed directory listing for `path` returning a list of entry names (excluding `"."` and `".."`, or `nil` for an empty directory) or a negative `-errno` fixnum (never partial entries on error; `-22` `-EINVAL` for embedded NUL bytes; traps on non-string `path`). Opens `path` with `O_RDONLY|O_DIRECTORY|O_CLOEXEC` and delegates to the same `EINTR`-retrying `getdents64` / Darwin `fdopendir`+`readdir` cursor reader as `fd-readdir`, closing the cursor fd on every exit/error/OOM/stack-unwind path. On Linux, `getdents64` records are validated for 8-byte aligned `d_reclen >= 20`, remaining buffer bounds, and NUL termination (`-5` `-EIO` on corrupt records); on Apple Darwin, both `fdopendir` and `readdir` retry `EINTR`, `d_namlen` (`1..1023`) is verified against exact NUL termination with no embedded NULs (`-5` `-EIO` on mismatch), and `readdir(3)` returning `NULL` with `errno == 0` is treated as EOF per POSIX `readdir(3)`. Returns `-38` (`-ENOSYS`) on Win64; rejected at compile time on `wasm32`/`wasm32-wasi`.
-- **[`sys-mkdir`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L710):**
+- **[`sys-mkdir`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L738):**
   - **Signature:** `(sys-mkdir path)`
   - **Cap:** `!fs`
   - **Description:** Create directory `path`.
-- **[`sys-rename`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L717):**
+- **[`sys-rename`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L745):**
   - **Signature:** `(sys-rename old new)`
   - **Cap:** `!fs`
   - **Description:** Atomically rename `old` to `new`.
-- **[`sys-rename-noreplace`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L729):**
+- **[`sys-rename-noreplace`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L757):**
   - **Signature:** `(sys-rename-noreplace old new)`
   - **Cap:** `!fs` (`!fs-rw`)
   - **Description:** Atomically rename `old` to `new` without replacing an existing destination (`EINTR`-retrying `renameat2(..., RENAME_NOREPLACE)` on Linux; `renameatx_np(..., RENAME_EXCL)` on Apple Darwin; returns `-38` (`-ENOSYS`) on Win64; rejected at compile time on `wasm32`/`wasm32-wasi`). Returns `0` on success or `-errno` (for example `-17` `-EEXIST` if `new` exists, `-2` `-ENOENT` if `old` is absent); traps on non-string arguments or embedded NUL bytes.
-- **[`sys-rename-exchange`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L731):**
+- **[`sys-rename-exchange`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L759):**
   - **Signature:** `(sys-rename-exchange old new)`
   - **Cap:** `!fs` (`!fs-rw`)
   - **Description:** Atomically swap `old` and `new` (`EINTR`-retrying `renameat2(..., RENAME_EXCHANGE)` on Linux; `renameatx_np(..., RENAME_SWAP)` on Apple Darwin; returns `-38` (`-ENOSYS`) on Win64; rejected at compile time on `wasm32`/`wasm32-wasi`). Returns `0` on success or `-errno` (for example `-2` `-ENOENT` if either path is absent); traps on non-string arguments or embedded NUL bytes.
-- **[`sys-unlink`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L733):**
+- **[`sys-unlink`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L761):**
   - **Signature:** `(sys-unlink path)`
   - **Cap:** `!fs`
   - **Description:** Remove file `path`.
@@ -2588,11 +2588,11 @@ Tier 2 `seccomp-bpf` guarantees, see
   - **Signature:** `(proc-wait handle)`
   - **Cap:** `!exec`
   - **Description:** Close the child's stdin, drain its unread stdout (with no size cap, so a child that is still writing never gets `SIGPIPE`), reap the child via `wait4(2)`, invalidate the generation-pinned handle, and return normalized exit status (`(status >> 8) & 0xFF` if exited, `128 + (status & 0x7F)` if signaled).
-- **[`mmap-file`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L463):**
+- **[`mmap-file`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L474):**
   - **Signature:** `(mmap-file path)`
   - **Cap:** `!fs-ro`
   - **Description:** GC-managed immutable snapshot of regular file `path`. Empty or `st_size == 0` files (such as `/proc/...`) fall back to reading to EOF; any other non-regular file raises `mmap-file: not a regular file`.
-- **[`xa-write-elf-raw`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L587):**
+- **[`xa-write-elf-raw`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L605):**
   - **Signature:** `(xa-write-elf-raw path bytes)`
   - **Cap:** `!fs`
   - **Description:** Write raw ELF64 binary string `bytes` to `path` with executable permissions (`0755`).
@@ -2799,35 +2799,35 @@ Batch Linux `io_uring` storage submission, direct raw-fd byte/pointer I/O, and c
 
 Used by the zero-libc warm compile daemon (`--daemon-start` / `--fast` / `--eval-fast`). Socket handles carry generation tags to prevent stale-FD reuse bugs.
 
-- **[`unix-listen`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L934):**
+- **[`unix-listen`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L986):**
   - **Signature:** `(unix-listen sock-path)`
   - **Cap:** `!net`
   - **Description:** Bind and listen on an `AF_UNIX` stream socket at `sock-path`.
-- **[`unix-accept`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L964):**
+- **[`unix-accept`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L1016):**
   - **Signature:** `(unix-accept listener-fd)`
   - **Cap:** `!net`
   - **Description:** Accept an incoming connection on `listener-fd`.
-- **[`unix-connect`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L955):**
+- **[`unix-connect`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L1007):**
   - **Signature:** `(unix-connect sock-path)`
   - **Cap:** `!net`
   - **Description:** Connect to an `AF_UNIX` stream socket at `sock-path`.
-- **[`unix-read-line`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L1059):**
+- **[`unix-read-line`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L1128):**
   - **Signature:** `(unix-read-line fd)`
   - **Cap:** `!net`
   - **Description:** Read one newline-delimited line from `fd`.
-- **[`unix-read-line-bounded`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L1060):**
+- **[`unix-read-line-bounded`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L1129):**
   - **Signature:** `(unix-read-line-bounded fd max-bytes timeout-ms)`
   - **Cap:** `!net`
   - **Description:** Read a line from `fd` with hard byte and millisecond timeout bounds.
-- **[`unix-write`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L1066):**
+- **[`unix-write`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L1135):**
   - **Signature:** `(unix-write fd data)`
   - **Cap:** `!net`
   - **Description:** Write string `data` to `fd`.
-- **[`unix-write-bounded`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L1073):**
+- **[`unix-write-bounded`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L1142):**
   - **Signature:** `(unix-write-bounded fd data timeout-ms)`
   - **Cap:** `!net`
   - **Description:** Write string `data` to `fd` bounded by `timeout-ms`.
-- **[`unix-close`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L1087):**
+- **[`unix-close`](../src/air/rt/xa_air_rt_w1_sys_io.aln#L1156):**
   - **Signature:** `(unix-close fd)`
   - **Cap:** `!net`
   - **Description:** Close socket handle `fd` and invalidate its generation tag.
