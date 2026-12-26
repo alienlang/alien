@@ -1,0 +1,171 @@
+#!/usr/bin/env alien-run
+;;; bench/leaf_cabi/win64_unwind_live.aln -- Win64 leaf unwind gate, every step except the live Windows run
+;;;
+;;; On 64-bit Windows, `run` proves that the real Windows unwinder recovers the caller frame at every PC of each
+;;; framed leaf fast body (docs/designs/compiler/alien-leaf-cabi-design.md Section 7.7). The steps here plan that run
+;;; and judge the result it records, whose receipt is win64_unwind_results.json.
+;;;   plan     decode the object's leaf fast bodies with objdump, classify prologues, epilogues and bailout stubs, and
+;;;            write a call spec that sweeps each C prototype of the header the compiler emitted with the object
+;;;   run      on 64-bit Windows: python bench/leaf_cabi/win64_unwind_live.py run ... (ctypes, single-steps every call)
+;;;   check    require a result of this object and plan, one traced row per planned call, no failure, every PC of every
+;;;            framed fast body unwound, native and fault parity per input, and the scheduled exception replays
+;;;   receipt  the same check over several objects grouped by mode; a name starting with `!` is a negative control
+;;;   mutate   write a negative control: `end+1` moves the fast record's EndAddress past the bailout jump target,
+;;;            `alloc+8` grows its stack allocation by 8 bytes; a correct gate reports unwind failures on both
+;;; `check` tests that a result is consistent with the plan. It doesn't test that the result came from a real Windows
+;;; run, and it can't: a hand-written file can name the right digests and claim every PC. The original Python had the
+;;; same limit, so a receipt is only as trustworthy as whoever ran `run` on Windows.
+;;; Usage:
+;;;   build/alien-run --lib-dir lib --lib-dir bench/leaf_cabi bench/leaf_cabi/win64_unwind_live.aln --help
+;;; Exit status: 0 success, 1 failed check or error, 2 unknown subcommand.
+
+(import win64_unwind_live_core :as core)
+(import win64_unwind_live_coff :as coff)
+(import result :as res)
+(import result_io :as rio)
+(import sh :as sh)
+
+(type StrList (list str))
+
+(def- (must a) ((r (res/Result a str))) -> a
+  (match r
+    ((res/Ok v) v)
+    ((res/Err e) (error e))))
+
+(def- read-input ((path str)) -> str (!fs-ro !try)
+  (match (rio/try-result (lambda () -> str (read-file path)))
+    ((res/Ok s) s)
+    ((res/Err _e) (error (cat "cannot read " path)))))
+
+(def- parse-json ((path str) (txt str)) -> core/JVal
+  (match (core/parse-json-jval txt)
+    ((res/Ok v) v)
+    ((res/Err e) (error (cat path ": " e)))))
+
+(def- read-json ((path str)) -> core/JVal (!fs-ro !try)
+  (parse-json path (read-input path)))
+
+(def- write-all ((fd i64) (data str) (off i64)) -> bool !fs
+  (or (fx= off (len data))
+      (let ((n (fd-write-append fd (if (fx= off 0) data (sub data off (len data))))))
+        (and (fx> n 0) (write-all fd data (fx+ off n))))))
+
+;; Write path in place, as Python's open(path, 'w') did: write-only, create, truncate (21), mode 0666 before the
+;; umask, then write(2) until the bytes are out. An existing file keeps its inode and its mode bits, set-ID bits
+;; included where the kernel keeps them, so hard links see the new contents and a symlink is written through. A
+;; failed write can leave the destination truncated or partial, which is what the original did too.
+(def- write-output! ((path str) (data str)) -> bool !fs
+  (let ((fd (fd-open path 21 438)))
+    (if (fx< fd 0)
+      (error (cat "cannot write " path))
+      (let* ((wrote (write-all fd data 0)) (closed (fx= (fd-close fd) 0)))
+        (or (and wrote closed) (error (cat "cannot write " path)))))))
+
+;; Leaf records by name in first-seen order; a repeated name keeps its last record.
+(def- index-recs ((recs (list coff/LeafRec)) (order StrList) (m (map str coff/LeafRec)))
+    -> (pair StrList (map str coff/LeafRec))
+  (if (null recs)
+    (cons (reverse order) m)
+    (let ((name (coff/leafrec-name (car recs))))
+      (index-recs (cdr recs) (if (has m name) order (cons name order)) (put m name (car recs))))))
+
+;; How to run objdump. /usr/bin/env walks the caller's PATH with execvp, much as Python's subprocess walked it, so
+;; relative and empty entries count and a wrapper earlier in PATH wins. env gives a name containing "=" and the name "-"
+;; a meaning of their own even after --, so those go through nice, which uses execvp the same way.
+;; One difference remains. Python moved on to the next candidate whatever the error was. execvp moves on after most, such
+;; as a missing file or interpreter or a lack of permission. It gives a file in no format that the kernel knows to
+;; /bin/sh, and some errors, such as a symlink loop or an overlong name, end the search, so plan fails.
+(def- objdump-argv ((tool str) (args StrList)) -> StrList
+  (append (if (or (equal tool "-") (fx>= (bytes-find-byte tool 0 61) 0))
+            (list "/usr/bin/nice" "-n" "0" "--" tool)
+            (list "/usr/bin/env" "--" tool))
+          args))
+
+;; Decoded and classified fast body of every record that has one.
+(def- plan-exports ((tool str) (obj str) (names StrList) (recs (map str coff/LeafRec))
+                    (acc (list core/ExportPlan))) -> (list core/ExportPlan) !exec
+  (if (null names)
+    (reverse acc)
+    (let* ((r (get recs (car names))) (lo (coff/leafrec-fast-off r)))
+      (if (fx= (coff/leafrec-tier r) 0)
+        (plan-exports tool obj (cdr names) recs acc)
+        (let ((out (sh/exec-cmd
+                     (objdump-argv tool (list "-d" "--no-show-raw-insn" (cat "--start-address=" (str lo))
+                                              (cat "--stop-address=" (str (fx+ lo (coff/leafrec-fast-len r))))
+                                              "-j" ".text" obj)) "")))
+          (if (not (fx= (at out 0) 0))
+            (error (cat "plan: " tool " failed (" (str (at out 0)) "): " (at out 2)))
+            (plan-exports tool obj (cdr names) recs
+              (cons (must (core/build-export-plan r (core/parse-objdump-output (at out 1)))) acc))))))))
+
+(def- export-names ((es (list core/ExportPlan)) (acc StrList)) -> StrList
+  (if (null es) (reverse acc) (export-names (cdr es) (cons (core/exportplan-name (car es)) acc))))
+
+(def- run-plan ((obj str) (hdr str) (out str) (objdump str)) -> i64 (!io !fs !exec !try)
+  (let* ((obj-bytes (read-input obj))
+         (hdr-text (read-input hdr))
+         (idx (index-recs (must (coff/leaf-records obj-bytes)) nil (map)))
+         (exports (plan-exports objdump obj (car idx) (cdr idx) nil))
+         (calls (must (core/parse-header-prototypes hdr-text (export-names exports nil)))))
+    (write-output! out (core/jval-encode-default (core/build-plan-jval obj-bytes hdr-text exports calls)))
+    (print (core/format-plan-summary exports calls))
+    0))
+
+(def- run-check ((spec str) (result str)) -> i64 (!io !fs-ro !try)
+  (let* ((cr (must (core/check-one (read-json spec) (read-json result) nil)))
+         (ok (core/checkres-ok cr)))
+    (print (string-join (append (core/checkres-lines cr)
+                                (list (core/format-check-summary ok (core/checkres-summary cr)))) "\n"))
+    (if ok 0 1)))
+
+;; Check the objects one at a time, reading a result and its spec and then letting both go. Only the summaries stay.
+;; Trimming the heap returns the pages those inputs used, but a trim is a full collection over the summaries that
+;; remain, so the interval grows with what's kept: a trim waits until the input read since the last one reaches the
+;; larger of 512 KiB and 1 KiB per object so far. A fixed interval still retraces every summary each time.
+(def- add-items ((xs (list core/ReceiptItem)) (st core/ReceiptState) (since i64) (n i64))
+    -> core/ReceiptState (!fs-ro !try)
+  (if (null xs)
+    st
+    (let* ((it (car xs))
+           (dup (core/receipt-duplicate st (core/receiptitem-mode it) (core/receiptitem-raw-name it))))
+      (if (not (null dup))
+        (error dup)
+        (let* ((res-txt (read-input (core/receiptitem-res-path it)))
+               (res (parse-json (core/receiptitem-res-path it) res-txt))
+               (spec-txt (read-input (core/receiptitem-spec-path it)))
+               (st1 (must (core/receipt-add st (core/receiptitem-mode it) (core/receiptitem-raw-name it)
+                            (parse-json (core/receiptitem-spec-path it) spec-txt) res)))
+               (read (fx+ since (fx+ (len res-txt) (len spec-txt))))
+               (n1 (fx+ n 1)))
+          (if (fx>= read (if (fx> (fx* 1024 n1) 524288) (fx* 1024 n1) 524288))
+            (progn (gc-trim!) (add-items (cdr xs) st1 0 n1))
+            (add-items (cdr xs) st1 read n1)))))))
+
+(def- run-receipt ((out str) (meta (? str)) (modes StrList) (items (list core/ReceiptItem))) -> i64 (!io !fs !try)
+  (let* ((meta-v (if (null meta) nil (read-json meta)))
+         (built (must (core/receipt-finish meta-v modes (add-items items (core/receipt-start) 0 0)))))
+    (write-output! out (cat (core/jval-encode-pretty1 (cdr built)) "\n"))
+    (print (core/format-receipt-summary (cdr built)))
+    (if (car built) 0 1)))
+
+(def- run-mutate ((src str) (dst str) (name str) (mode str)) -> i64 (!io !fs !try)
+  (write-output! dst (must (coff/mutate-coff (read-input src) name mode)))
+  (print (cat "mutated " name ": " mode))
+  0)
+
+(def- run-cmd ((cmd core/CliCmd)) -> i64 (!io !fs !exec !try)
+  (match cmd
+    ((core/CliHelp) (print (core/usage-text)) 0)
+    ((core/CliUsage) (print-err (core/usage-text)) 2)
+    ((core/CliBad msg) (error msg))
+    ((core/CliPlan obj hdr out od) (run-plan obj hdr out od))
+    ((core/CliCheck spec result) (run-check spec result))
+    ((core/CliReceipt out meta modes items) (run-receipt out meta modes items))
+    ((core/CliMutate src dst name mode) (run-mutate src dst name mode))
+    ((core/CliRun) (error "run: needs 64-bit Windows (see --help)"))))
+
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let ((cmd (core/parse-cli-args (cdr (sys-argv)))))
+    (match (rio/try-result (lambda () -> i64 (run-cmd cmd)))
+      ((res/Ok rc) rc)
+      ((res/Err e) (print-err e) 1))))

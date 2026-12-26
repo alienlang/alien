@@ -1,0 +1,515 @@
+;;; tests/multi_target/platforms/win64_unwind_live_core_checks.aln -- Pure checks of the Win64 leaf unwind gate logic
+;;; Run by win64_unwind_live_test.aln with: build/alien --caps none --strict-types --verify-ir --lib-dir lib
+;;;   --lib-dir bench/leaf_cabi --file <this file> --run main
+;;; `main` returns CORE_CHECKS_PASSED, or raises with the label of every failed check.
+
+(import win64_unwind_live_core :as core)
+(import win64_unwind_live_coff :as coff)
+(import result :as res)
+
+(type StrList (list str))
+
+;; Push label unless ok.
+(def- expect ((label str) (ok bool) (fails StrList)) -> StrList
+  (if ok fails (cons label fails)))
+
+(def- (is-err a) ((r (res/Result a str))) -> bool
+  (match r ((res/Err _e) t) ((res/Ok _v) nil)))
+
+(def- (is-ok a) ((r (res/Result a str))) -> bool
+  (not (is-err r)))
+
+(def- has-str ((s str) (needle str)) -> bool
+  (fx>= (string-find s needle 0) 0))
+
+(def- bytes-of ((xs (list i64)) (sb !strbuf)) -> str
+  (if (null xs) (strbuf-to-str sb) (bytes-of (cdr xs) (strbuf-push-byte! sb (car xs)))))
+
+(def- raw ((xs (list i64))) -> str
+  (bytes-of xs (strbuf-new 32)))
+
+(def- zeros ((n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (zeros (fx- n 1) (strbuf-push-byte! sb 0))))
+
+(def- le16 ((v i64)) -> str
+  (raw (list (fxand v 255) (fxand (fxshr v 8) 255))))
+
+(def- le32 ((v i64)) -> str
+  (cat (le16 (fxand v 65535)) (le16 (fxand (fxshr v 16) 65535))))
+
+;; ---- JSON, digest and float text ----
+
+(def- check-json ((fails StrList)) -> StrList
+  (let* ((h-ok (equal (core/sha256-hex "abc")
+                      "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"))
+         (f-ok (and (equal (core/format-py-f64 0.0) "0.0")
+                    (equal (core/format-py-f64 -0.0) "-0.0")
+                    (equal (core/format-py-f64 1.5) "1.5")
+                    (equal (core/format-py-f64 -2.25) "-2.25")
+                    (equal (core/format-py-f64 1e300) "1e+300")
+                    (equal (core/format-py-f64 1e-5) "1e-05")
+                    (equal (core/format-py-f64 1.5e-5) "1.5e-05")
+                    (equal (core/format-py-f64 1e15) "1000000000000000.0")
+                    (equal (core/format-py-f64 1.23e15) "1230000000000000.0")
+                    (equal (core/format-py-f64 1e16) "1e+16")
+                    (equal (core/format-py-f64 1.23e16) "1.23e+16")))
+         (obj (core/JObj (list (cons "b" (core/JArr (list (core/JInt 1) (core/JInt 18446744073709551615))))
+                               (cons "a" (core/JObj nil))
+                               (cons "c" (core/JArr nil))
+                               (cons "d" (core/JObj (list (cons "y" (core/JNull)) (cons "x" (core/JBool t))))))))
+         (canon-ok (equal (core/jval-encode-canonical obj)
+                          "{\"a\":{},\"b\":[1,18446744073709551615],\"c\":[],\"d\":{\"x\":true,\"y\":null}}"))
+         (pretty-ok (equal (core/jval-encode-pretty1 obj)
+                           "{\n \"a\": {},\n \"b\": [\n  1,\n  18446744073709551615\n ],\n \"c\": [],\n \"d\": {\n  \"x\": true,\n  \"y\": null\n }\n}"))
+         ;; Non-ASCII + ASCII DEL (0x7f) escaping parity across all 3 formatting modes!
+         (u-str (cat (bytes-byte 195) (bytes-byte 169) (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128)))
+         (esc-ok (equal (core/jval-encode-canonical (core/JStr u-str)) "\"\\u00e9\\ud83d\\ude00\""))
+         (del-obj (core/JObj (list (cons "label" (core/JStr (bytes-byte 127))))))
+         (del-ok (and (equal (core/jval-encode-canonical del-obj) "{\"label\":\"\\u007f\"}")
+                      (equal (core/jval-encode-default del-obj) "{\"label\": \"\\u007f\"}")
+                      (equal (core/jval-encode-pretty1 del-obj) "{\n \"label\": \"\\u007f\"\n}")
+                      (equal (core/plan-digest del-obj)
+                             (core/sha256-hex "{\"label\":\"\\u007f\"}")))))
+    (->> fails
+      (expect "sha256" h-ok)
+      (expect "Python float text" f-ok)
+      (expect "canonical JSON" canon-ok)
+      (expect "indent=1 JSON" pretty-ok)
+      (expect "non-ASCII JSON escapes" esc-ok)
+      (expect "DEL is escaped in every JSON form" del-ok))))
+
+;; ---- COFF, .pdata, UNWIND_INFO ----
+
+(def- shdr ((name str) (size i64) (off i64) (rel-off i64) (nrel i64) (ch i64)) -> str
+  (cat name (zeros (fx- 8 (len name)) (strbuf-new 8)) (le32 0) (le32 0) (le32 size) (le32 off)
+       (le32 rel-off) (le32 0) (le16 nrel) (le16 0) (le32 ch)))
+
+;; AMD64 object with one leaf record `f_test` (fast body at 16), the given .pdata and .xdata, and a 999999-byte .bss.
+(def- leaf-obj ((lf-ver i64) (pd str) (xd str)) -> str
+  (let* ((lf (cat "ALNLEAF1" (le32 lf-ver) (le32 1) (le32 0) (le32 2) (le32 0) (le32 0) (le32 0) (le32 16) (le32 16)
+                  (le32 32) (le32 48) (le32 16) "f_test" (raw (list 0))))
+         (o1 180) (o2 (fx+ o1 (len lf))) (o3 (fx+ o2 (len pd))))
+    (cat (le16 34404) (le16 4) (le32 0) (le32 0) (le32 0) (le32 0)
+         (shdr ".alienlf" (len lf) o1 0 0 1076887616) (shdr ".pdata" (len pd) o2 0 0 1076887616)
+         (shdr ".xdata" (len xd) o3 0 0 1076887616) (shdr ".bss" 999999 0 0 0 3228565632) lf pd xd)))
+
+(def- pdata-to ((end i64)) -> str
+  (cat (le32 16) (le32 end) (le32 0)))
+
+;; push %rbp; sub $16, %rsp
+(def- small-xd () -> str
+  (raw (list 1 8 2 0 8 18 4 80)))
+
+;; True when both mutations reject an object with this .pdata and .xdata.
+(def- rejected ((pd str) (xd str)) -> bool
+  (let ((b (leaf-obj 1 pd xd)))
+    (and (is-err (coff/mutate-coff b "f_test" "end+1")) (is-err (coff/mutate-coff b "f_test" "alloc+8")))))
+
+;; Mutated copy, compared with the same object built from the expected .pdata and .xdata.
+(def- mutates-to ((mode str) (xd str) (want-end i64) (want-xd str)) -> bool
+  (match (coff/mutate-coff (leaf-obj 1 (pdata-to 48) xd) "f_test" mode)
+    ((res/Ok m) (equal m (leaf-obj 1 (pdata-to want-end) want-xd)))
+    ((res/Err _e) nil)))
+
+(def- check-mutate ((fails StrList)) -> StrList
+  (let ((pd (pdata-to 48)))
+    (->> fails
+      (expect "leaf record fields"
+        (match (coff/leaf-records (leaf-obj 1 pd (small-xd)))
+          ((res/Ok rs) (and (fx= (len rs) 1) (equal (coff/leafrec-name (car rs)) "f_test")
+                            (fx= (coff/leafrec-tier (car rs)) 2) (fx= (coff/leafrec-fast-off (car rs)) 16)))
+          ((res/Err _e) nil)))
+      (expect "end+1" (mutates-to "end+1" (small-xd) 49 (small-xd)))
+      (expect "alloc+8 small" (mutates-to "alloc+8" (small-xd) 48 (raw (list 1 8 2 0 8 34 4 80))))
+      (expect "alloc+8 large"
+        (mutates-to "alloc+8" (raw (list 1 8 2 0 8 1 255 0)) 48 (raw (list 1 8 2 0 8 1 0 1))))
+      (expect "alloc+8 skips a save slot"
+        (mutates-to "alloc+8" (raw (list 1 8 3 0 8 52 2 0 4 2 0 0)) 48 (raw (list 1 8 3 0 8 52 2 0 4 18 0 0))))
+      (expect "chained UNWIND_INFO accepted"
+        (mutates-to "end+1" (cat (raw (list 33 0 0 0)) (pdata-to 1)) 49 (cat (raw (list 33 0 0 0)) (pdata-to 1))))
+      (expect "unknown export" (is-err (coff/mutate-coff (leaf-obj 1 pd (small-xd)) "nope" "end+1")))
+      (expect "unknown mutation" (is-err (coff/mutate-coff (leaf-obj 1 pd (small-xd)) "f_test" "bad")))
+      (expect "EndAddress overflow" (is-err (coff/mutate-coff (leaf-obj 1 (pdata-to 4294967295) (small-xd)) "f_test" "end+1")))
+      (expect ".alienlf version 2" (is-err (coff/leaf-records (leaf-obj 2 pd (small-xd)))))
+      (expect ".pdata short by one byte" (rejected (cat (pdata-to 1) (sub pd 0 11)) (small-xd)))
+      (expect ".pdata with a partial trailing entry" (rejected (cat pd "x") (small-xd)))
+      (expect "UNWIND_INFO header cut short" (rejected pd (raw (list 1 8 0))))
+      (expect "version 2 end+1"
+        (mutates-to "end+1" (raw (list 2 8 4 0 2 22 0 6 8 18 4 80)) 49 (raw (list 2 8 4 0 2 22 0 6 8 18 4 80))))
+      (expect "version 2 alloc+8 skips the epilogue codes"
+        (mutates-to "alloc+8" (raw (list 2 8 4 0 2 22 0 6 8 18 4 80)) 48 (raw (list 2 8 4 0 2 22 0 6 8 34 4 80))))
+      (expect "UNWIND_INFO version 1 with an epilogue code" (rejected pd (raw (list 1 8 4 0 2 22 0 6 8 18 4 80))))
+      (expect "UNWIND_INFO version 3" (rejected pd (raw (list 3 8 2 0 8 18 4 80))))
+      (expect "UNWIND_INFO version 0" (rejected pd (raw (list 0 8 2 0 8 18 4 80))))
+      (expect "UNWIND_INFO reserved flags" (rejected pd (raw (list 65 8 2 0 8 18 4 80))))
+      (expect "UNWIND_INFO codes past .xdata" (rejected pd (raw (list 1 8 4 0 8 18 4 80))))
+      (expect "UNWIND_INFO odd count without its pad slot" (rejected pd (raw (list 1 8 1 0 8 18))))
+      (expect "UNWIND_INFO reserved opcode" (rejected pd (raw (list 1 8 2 0 8 7 4 18))))
+      (expect "UNWIND_INFO reserved opcode after the edited slot" (rejected pd (raw (list 1 8 2 0 8 18 4 7))))
+      (expect "UNWIND_INFO operation cut by the count" (rejected pd (raw (list 1 8 1 0 8 1 32 0))))
+      (expect "UNWIND_INFO handler address missing" (rejected pd (raw (list 9 8 2 0 8 18 4 80))))
+      (expect "UNWIND_INFO chained entry missing" (rejected pd (raw (list 33 0 0 0)))))))
+
+;; Object with an 8-byte .text, one relocation, one symbol with an aux record, and a string table of declared length.
+(def- reloc-obj ((va i64) (typ i64) (symi i64) (st-len i64) (symptr i64)) -> str
+  (cat (le16 34404) (le16 1) (le32 0) (le32 symptr) (le32 2) (le32 0)
+       (shdr ".text" 8 60 68 1 1617952800) "12345678" (le32 va) (le32 symi) (le16 typ)
+       (le32 0) (le32 4) (le32 0) (le16 1) (le16 0) (raw (list 2 1)) (zeros 18 (strbuf-new 18))
+       (le32 st-len) "long_symbol_name" (raw (list 0))))
+
+(def- reloc-ok ((va i64) (typ i64)) -> bool
+  (is-ok (coff/leaf-records (reloc-obj va typ 0 21 78))))
+
+;; Object with an 8-byte .data and an extended relocation table: the header says 65535 and the first entry holds the
+;; real count. The table has 65536 entries, the last of which patches 4 bytes at `last`.
+(def- same-relocs ((n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (same-relocs (fx- n 1) (strbuf-push-str! sb (cat (le32 0) (le32 0) (le16 4))))))
+
+(def- ovfl-ok ((count i64) (last i64)) -> bool
+  (is-ok (coff/leaf-records
+           (cat (le16 34404) (le16 1) (le32 0) (le32 655428) (le32 1) (le32 0)
+                (shdr ".data" 8 60 68 65535 1090519104) "12345678"
+                (le32 count) (le32 0) (le16 0) (same-relocs 65534 (strbuf-new 655340)) (le32 last) (le32 0) (le16 4)
+                "sym" (zeros 9 (strbuf-new 9)) (le16 1) (le16 0) (raw (list 2 0)) (le32 4)))))
+
+;; Object with two relocations of these types, the second carrying a value that patches nothing.
+(def- pair-obj ((t1 i64) (t2 i64)) -> str
+  (cat (le16 34404) (le16 1) (le32 0) (le32 88) (le32 2) (le32 0)
+       (shdr ".text" 8 60 68 2 1617952800) "12345678" (le32 0) (le32 0) (le16 t1) (le32 999) (le32 0) (le16 t2)
+       (le32 0) (le32 4) (le32 0) (le16 1) (le16 0) (raw (list 2 1)) (zeros 18 (strbuf-new 18))
+       (le32 21) "long_symbol_name" (raw (list 0))))
+
+;; Object without symbols whose header still points at a string table, as `strip --strip-all` writes it.
+(def- stripped-obj ((symptr i64) (tail str)) -> str
+  (cat (le16 34404) (le16 1) (le32 0) (le32 symptr) (le32 0) (le32 0) (shdr ".text" 8 60 0 0 1617952800) "12345678" tail))
+
+(def- check-coff ((fails StrList)) -> StrList
+  (->> fails
+    (expect "relocations ending at the section end" (and (reloc-ok 4 4) (reloc-ok 0 1) (reloc-ok 6 10)))
+    (expect "4-byte relocation at the last byte" (not (reloc-ok 7 4)))
+    (expect "4-byte relocation one byte too far" (not (reloc-ok 5 3)))
+    (expect "8-byte relocation one byte too far" (not (reloc-ok 1 1)))
+    (expect "relocation past the section" (not (reloc-ok 8 4)))
+    (expect "unknown relocation type" (not (reloc-ok 0 99)))
+    (expect "extended relocation table" (ovfl-ok 65536 4))
+    (expect "extended relocation table with a bad last entry" (not (ovfl-ok 65536 5)))
+    (expect "extended relocation count out of bounds" (and (not (ovfl-ok 70000 0)) (not (ovfl-ok 0 0))))
+    (expect "extended relocation count too small to need a marker"
+      (and (not (ovfl-ok 1 0)) (not (ovfl-ok 65535 0))))
+    (expect "overflow flag without 65535 in the header"
+      (is-err (coff/leaf-records (cat (le16 34404) (le16 1) (zeros 16 (strbuf-new 16))
+                                      (shdr ".data" 8 60 68 5 1090519104) "12345678" (zeros 50 (strbuf-new 50))))))
+    (expect "string table without symbols" (is-ok (coff/leaf-records (stripped-obj 68 (le32 4)))))
+    (expect "no symbol pointer, or one at the end of the file"
+      (and (is-ok (coff/leaf-records (stripped-obj 0 ""))) (is-ok (coff/leaf-records (stripped-obj 68 "")))))
+    (expect "string table pointer past the file"
+      (and (is-err (coff/leaf-records (stripped-obj 4294967295 (le32 4))))
+           (is-err (coff/leaf-records (stripped-obj 68 (le32 999))))
+           (is-err (coff/leaf-records (stripped-obj 68 (le32 0))))))
+    (expect "relocation pair value after a relocation" (is-ok (coff/leaf-records (pair-obj 4 15))))
+    (expect "relocation pair value with nothing before it"
+      (and (is-err (coff/leaf-records (pair-obj 15 4))) (not (reloc-ok 999 15))))
+    (expect "no relocations, but a table pointer past the file"
+      (and (is-ok (coff/leaf-records (cat (le16 34404) (le16 1) (zeros 16 (strbuf-new 16))
+                                          (shdr ".text" 8 60 68 0 1617952800) "12345678")))
+           (is-err (coff/leaf-records (cat (le16 34404) (le16 1) (zeros 16 (strbuf-new 16))
+                                           (shdr ".text" 8 60 73 0 1617952800) "12345678")))))
+    (expect "relocation symbol out of range" (is-err (coff/leaf-records (reloc-obj 0 4 5 21 78))))
+    (expect "relocation to an aux record" (is-err (coff/leaf-records (reloc-obj 0 4 1 21 78))))
+    (expect "short string table" (is-err (coff/leaf-records (reloc-obj 0 4 0 4 78))))
+    (expect "symbol table out of bounds" (is-err (coff/leaf-records (reloc-obj 0 4 0 21 999999))))
+    (expect "empty and truncated headers"
+      (and (is-err (coff/leaf-records "")) (is-err (coff/leaf-records (zeros 19 (strbuf-new 19))))
+           (is-err (coff/leaf-records (cat (le16 332) (zeros 18 (strbuf-new 18)))))
+           (is-err (coff/leaf-records (cat (le16 34404) (le16 65535) (zeros 16 (strbuf-new 16)))))))
+    (expect ".alienlf header and record table"
+      (and (is-err (coff/parse-alienlf "BADMAGIC12345678"))
+           (is-err (coff/parse-alienlf (cat "ALNLEAF1" (le32 1) (le32 4294967295))))))
+    (expect "initialized section without file data"
+      (is-err (coff/leaf-records (cat (le16 34404) (le16 1) (zeros 16 (strbuf-new 16)) (shdr ".data" 16 0 0 0 1076887616)))))
+    (expect "uninitialized .alienlf"
+      (is-err (coff/leaf-records (cat (le16 34404) (le16 1) (zeros 16 (strbuf-new 16)) (shdr ".alienlf" 64 0 0 0 3228565632)))))))
+
+;; ---- Header prototypes and the objdump classifier ----
+
+(def- check-plan ((fails StrList)) -> StrList
+  (let* ((hdr "/* int64_t bogus(int64_t x); */\n// int64_t bogus2(int64_t x);\nint64_t add1(int64_t x);\ndouble fsum(double a, void *p);\n")
+         (c-strip-ok (fx< (string-find (core/strip-c-comments hdr) "bogus" 0) 0))
+         (proto-ok (match (core/parse-header-prototypes hdr (list "add1" "fsum"))
+                     ((res/Ok cs) (fx> (len cs) 20))
+                     ((res/Err _e) nil)))
+         (dup-err (is-err (core/parse-header-prototypes "int64_t a(int64_t x);\nint64_t a(int64_t x);\n" (list "a"))))
+         (miss-err (is-err (core/parse-header-prototypes "int64_t a(int64_t x);\n" (list "a" "b"))))
+         (bad-ty (is-err (core/c-type "long double" "bad")))
+         (norm-ok (and (equal (core/norm-insn "rep retq") "retq")
+                       (equal (core/norm-insn "rex.W bnd jmp 100") "jmp 100")
+                       (equal (core/norm-insn "{vex} mov %rsp, %rbp") "mov %rsp, %rbp")
+                       (core/is-push "push %rbp")
+                       (core/is-pop "popq %rbp")
+                       (not (core/is-pop "pop %eax"))
+                       (core/is-add-rsp "addq $0x10, %rsp")
+                       (core/is-sub-rsp "sub $0x20, %rsp")
+                       (core/is-mov-rbp "mov %rsp,%rbp")
+                       (core/is-rbp-store "movsd %xmm0, -0x8(%rbp)")
+                       (core/is-rbp-load "movq -0x10(%rbp), %rcx")))
+         (dis (cat "    100: push   %rbp\n"
+                   "    101: mov    %rsp,%rbp\n"
+                   "    104: sub    $0x10,%rsp\n"
+                   "    108: mov    %rcx,-0x8(%rbp)\n"
+                   "    10c: jo     118 <bail>\n"
+                   "    110: add    $0x10,%rsp\n"
+                   "    114: pop    %rbp\n"
+                   "    115: retq   # comment\n"
+                   "    118: mov    -0x8(%rbp),%rcx\n"
+                   "    11c: add    $0x10,%rsp\n"
+                   "    120: pop    %rbp\n"
+                   "    121: jmpq   130 <slow>\n"))
+         (ins (core/parse-objdump-output dis))
+         (cls-ok (match (core/classify-fast ins 256)
+                   ((res/Ok fc)
+                    (and (not (null fc))
+                         (equal (core/fastclass-pro fc) (list 0 1 4))
+                         (fx= (core/fastclass-pro-end fc) 8)
+                         (fx= (core/fastclass-reentry-src fc) 12)
+                         (equal (core/fastclass-stub fc) (list 24))
+                         (equal (core/fastclass-epi-starts fc) (list 16 24))))
+                   ((res/Err _e) nil)))
+         (bad-ind (is-err (core/classify-fast
+                              (core/parse-objdump-output "100: push %rbp\n101: mov %rsp,%rbp\n104: pop %rbp\n105: jmp *%rax\n") 256)))
+         (bad-rsp (is-err (core/classify-fast
+                              (core/parse-objdump-output "100: push %rbp\n101: mov %rsp,%rbp\n104: call 200\n109: pop %rbp\n10a: retq\n") 256)))
+         (bad-pop (is-err (core/classify-fast
+                              (core/parse-objdump-output "100: push %rbp\n101: push %rbx\n102: pop %rbp\n103: pop %rbx\n104: retq\n") 256))))
+    (->> fails
+      (expect "comments are stripped" c-strip-ok)
+      (expect "prototypes give calls" proto-ok)
+      (expect "duplicate prototype" dup-err)
+      (expect "missing prototype" miss-err)
+      (expect "unsupported C type" bad-ty)
+      (expect "instruction forms" norm-ok)
+      (expect "prologue, epilogues and bailout stub" cls-ok)
+      (expect "indirect jump" bad-ind)
+      (expect "call in the body" bad-rsp)
+      (expect "pops out of order" bad-pop))))
+
+;; ---- check and receipt ----
+
+(def- jv ((txt str)) -> core/JVal
+  (match (core/parse-json-jval txt)
+    ((res/Ok v) v)
+    ((res/Err e) (error (cat e " in " txt)))))
+
+;; Spec with one planned call of f1, whose export entry is the given JSON.
+(def- spec-of ((export str)) -> core/JVal
+  (jv (cat "{\"calls\":[{\"args\":[[\"i\",7]],\"export\":\"f1\"}],\"exports\":{\"f1\":" export
+           "},\"object_sha256\":\"o\"}")))
+
+(def- f1-export () -> str
+  (cat "{\"all_pcs\":[0,4,6,8],\"bail_jmps\":[[8,4]],\"epi\":[8],\"epi_starts\":[8],\"framed\":true,"
+       "\"pro\":[0],\"reentry_src\":4,\"stub\":[],\"tier\":2}"))
+
+(def- result-of ((spec core/JVal) (enc str) (rows str)) -> core/JVal
+  (jv (cat "{\"os\":\"W\",\"object_sha256\":\"o\",\"plan_sha256\":\"" (core/plan-digest spec)
+           "\",\"image\":\"COFF object\",\"dll\":null,\"jmp_encoding\":{\"encoding\":\"" enc
+           "\",\"patched\":0,\"skipped\":[]},\"parity\":{\"mismatches\":[],\"inputs\":[[\"f1\",\"[[\\\"i\\\", 7]]\",false]],"
+           "\"fault_inputs\":[]},\"results\":[" rows "]}")))
+
+;; Result of checking rows against spec: PASS, FAIL or ERR.
+(def- verdict ((spec core/JVal) (enc str) (rows str)) -> str
+  (match (core/check-one spec (result-of spec enc rows) nil)
+    ((res/Err _e) "ERR")
+    ((res/Ok cr) (if (core/checkres-ok cr) "PASS" "FAIL"))))
+
+(def- rows-give ((want str) (rows str)) -> bool
+  (equal (verdict (spec-of (f1-export)) "e9" rows) want))
+
+;; Row of the planned call that unwound the given PCs; `more` adds fields.
+(def- call-row ((pcs str) (more str)) -> str
+  (cat "{\"export\":\"f1\",\"args\":[[\"i\",7]],\"fails\":[],\"visited_c\":[0],\"visited_fast\":[" pcs "]" more "}"))
+
+;; Re-entry row that unwound the given PCs.
+(def- reentry ((pcs str) (redirect str)) -> str
+  (call-row pcs (cat ",\"redirect\":[" redirect "]")))
+
+(def- rows-of ((xs StrList)) -> str
+  (string-join xs ","))
+
+;; True when adding this row to a call that misses PC 6 and a re-entry at 8 is an error.
+(def- row-rejected ((row str)) -> bool
+  (rows-give "ERR" (rows-of (list (call-row "0,4" "") (reentry "0,4,8" "4,8") row))))
+
+;; Coverage is the union of the rows' PCs, as it was in the Python `check_one`. `check` doesn't recompute the
+;; re-entries that `run` would make after these calls, so a trace that leaves the fast body and comes back in
+;; through the C shim counts exactly like any other row, and so does a row nobody ran. Only a PC that no row claims
+;; fails the check.
+(def- check-coverage ((fails StrList)) -> StrList
+  (let ((call (call-row "0,4,6" "")) (gap (call-row "0,4" "")) (at8 (reentry "0,4,8" "4,8")))
+    (->> fails
+      (expect "every PC reached by the call and the re-entry" (rows-give "PASS" (rows-of (list call at8))))
+      (expect "the last PC needs a probe" (rows-give "PASS" (rows-of (list gap at8 (reentry "0,4,6,8" "4,8,[6]")))))
+      (expect "a PC that no row claims" (rows-give "FAIL" (rows-of (list gap at8 (reentry "0,4,8" "4,8,[6]")))))
+      (expect "a call that doesn't reach the epilogue on its own" (rows-give "FAIL" call))
+      (expect "no call reached the re-entry source"
+        (rows-give "FAIL" (rows-of (list (call-row "0" "") "{\"export\":\"f1\",\"fails\":[\"none\"],\"visited_fast\":[]}"))))
+      (expect "a failure in any row"
+        (rows-give "FAIL" (rows-of (list call at8 "{\"export\":\"f1\",\"fails\":[\"x\"],\"visited_fast\":[]}"))))
+      (expect "a re-entry that comes back through the body" (rows-give "PASS" (rows-of (list gap (reentry "0,4,6,8" "4,8")))))
+      (expect "rows in any order, repeated or not"
+        (and (rows-give "PASS" (rows-of (list at8 call))) (rows-give "PASS" (rows-of (list call at8 at8)))))
+      (expect "coverage from a row without args or a redirect"
+        (rows-give "PASS" (rows-of (list gap "{\"export\":\"f1\",\"fails\":[],\"visited_fast\":[6,8]}"))))
+      (expect "coverage from a re-entry with other arguments"
+        (rows-give "PASS"
+          (rows-of (list gap "{\"export\":\"f1\",\"args\":[[\"i\",999]],\"fails\":[],\"visited_fast\":[6,8],\"redirect\":[4,8,[6]]}"))))
+      (expect "a skipped row adds no coverage"
+        (rows-give "FAIL" (rows-of (list gap at8 "{\"export\":\"f1\",\"skipped\":\"x\",\"visited_fast\":[6]}"))))
+      (expect "a skipped planned call" (rows-give "FAIL" (call-row "0,4,6,8" ",\"skipped\":\"x\"")))
+      (expect "an unscheduled exception replay"
+        (rows-give "FAIL" (rows-of (list gap at8 (call-row "6" ",\"dispatch\":true"))))))))
+
+;; The shape checks cover the fields `check` reads, which are the ones the Python raised an exception on.
+(def- check-rows ((fails StrList)) -> StrList
+  (->> fails
+    (expect "row that is not an object" (row-rejected "8"))
+    (expect "missing export" (row-rejected "{\"fails\":[],\"visited_fast\":[6]}"))
+    (expect "missing fails" (row-rejected "{\"export\":\"f1\",\"visited_fast\":[6]}"))
+    (expect "missing visited_fast" (row-rejected "{\"export\":\"f1\",\"fails\":[]}"))
+    (expect "skipped row from the fast body without an export"
+      (row-rejected "{\"skipped\":\"x\",\"from_fast\":true}"))
+    (expect "skipped traced row without an export"
+      (row-rejected "{\"skipped\":\"x\",\"args\":[]}"))
+    (expect "skipped dispatch row without export and args"
+      (row-rejected "{\"skipped\":\"x\",\"dispatch\":true,\"dispatched\":\"ok\",\"fault\":\"x at fast+0x0\"}"))
+    (expect "bad argument pair"
+      (row-rejected "{\"export\":\"f1\",\"args\":[[\"i\"]],\"fails\":[],\"visited_fast\":[6]}"))
+    (expect "string fails"
+      (row-rejected "{\"export\":\"f1\",\"fails\":\"x\",\"visited_fast\":[6]}"))
+    (expect "string visited_fast"
+      (row-rejected "{\"export\":\"f1\",\"fails\":[],\"visited_fast\":\"6\"}"))
+    (expect "PC that isn't an integer"
+      (row-rejected "{\"export\":\"f1\",\"fails\":[],\"visited_fast\":[\"6\"]}"))
+    (expect "a failure that isn't a string still fails the check"
+      (rows-give "FAIL" (rows-of (list (call-row "0,4,6" "") (reentry "0,4,8" "4,8")
+                                       "{\"export\":\"f1\",\"fails\":[1],\"visited_fast\":[]}"))))
+    (expect "unpatched alternate encoding" (equal (verdict (spec-of (f1-export)) "ff25" (rows-of (list (call-row "0,4,6" "") (reentry "0,4,8" "4,8")))) "FAIL"))))
+
+;; Verdict for a spec whose f1 entry is a framed export with these fields, against rows that unwind every PC.
+(def- framed-gives ((want str) (fields str)) -> bool
+  (equal (verdict (spec-of (cat "{\"framed\":true,\"tier\":2," fields "}")) "e9"
+                  (rows-of (list (call-row "0,4,6" "") (reentry "0,4,8" "4,8")))) want))
+
+;; `check` needs `pro` and `epi` from a framed export and nothing else. The fields that only `run` uses can be absent,
+;; and `all_pcs` only widens the set of PCs that have to be unwound when it's there.
+(def- check-specs ((fails StrList)) -> StrList
+  (->> fails
+    (expect "framed export without pro" (framed-gives "ERR" "\"epi\":[8]"))
+    (expect "framed export without epi" (framed-gives "ERR" "\"pro\":[0]"))
+    (expect "framed export with a string pro" (framed-gives "ERR" "\"epi\":[8],\"pro\":\"0\""))
+    (expect "framed export with only pro and epi" (framed-gives "PASS" "\"epi\":[8],\"pro\":[0]"))
+    (expect "framed export with empty all_pcs" (framed-gives "PASS" "\"all_pcs\":[],\"epi\":[8],\"pro\":[0]"))
+    (expect "all_pcs widens the required PCs"
+      (equal (verdict (spec-of "{\"framed\":true,\"tier\":2,\"all_pcs\":[0,4,6,8,9],\"epi\":[8],\"pro\":[0]}") "e9"
+                      (rows-of (list (call-row "0,4,6" "") (reentry "0,4,8" "4,8")))) "FAIL"))
+    (expect "smallest fixnum PC never unwound"
+      (match (core/check-one (spec-of "{\"framed\":true,\"tier\":2,\"pro\":[-1152921504606846976,0],\"epi\":[8]}")
+                 (result-of (spec-of "{\"framed\":true,\"tier\":2,\"pro\":[-1152921504606846976,0],\"epi\":[8]}") "e9"
+                            (rows-of (list (call-row "0,4,6" "") (reentry "0,4,8" "4,8")))) nil)
+        ((res/Ok cr) (has-str (string-join (core/checkres-lines cr) "\n") "+-0x1000000000000000"))
+        ((res/Err _e) nil)))
+    (expect "export without a tier"
+      (equal (verdict (spec-of "{\"framed\":false}") "e9" (call-row "0" "")) "ERR"))
+    (expect "frameless export needs no PC lists"
+      (equal (verdict (spec-of "{\"framed\":false,\"tier\":1}") "e9" (call-row "0" "")) "PASS"))))
+
+;; Spec with a zero-argument call that faults in f1 and a second call that supplies native parity.
+(def- replay-spec () -> core/JVal
+  (jv (cat "{\"calls\":[{\"args\":[],\"export\":\"f1\"},{\"args\":[[\"i\",8]],\"export\":\"f1\"}],"
+           "\"exports\":{\"f1\":" (f1-export) "},\"object_sha256\":\"o\"}")))
+
+;; Result for that spec whose scheduled exception replay carries the given args field, or none. Python keyed every
+;; replay by its args, so a replay without them raised KeyError instead of matching the zero-argument call.
+(def- replay-result ((spec core/JVal) (args-field str)) -> core/JVal
+  (jv (cat "{\"os\":\"W\",\"object_sha256\":\"o\",\"plan_sha256\":\"" (core/plan-digest spec)
+           "\",\"image\":\"COFF object\",\"dll\":null,"
+           "\"jmp_encoding\":{\"encoding\":\"e9\",\"patched\":0,\"skipped\":[]},"
+           "\"parity\":{\"mismatches\":[],\"inputs\":[[\"f1\",\"[[\\\"i\\\", 8]]\",false]],"
+           "\"fault_inputs\":[[\"f1\",\"[]\"]]},\"results\":["
+           "{\"export\":\"f1\",\"args\":[],\"fails\":[],\"visited_fast\":[0,4,6],\"fault\":\"x at fast+0x6\"},"
+           "{\"export\":\"f1\",\"args\":[[\"i\",8]],\"fails\":[],\"visited_fast\":[0,4,6]},"
+           "{\"export\":\"f1\"" args-field
+           ",\"fails\":[],\"visited_fast\":[8],\"dispatch\":true,\"dispatched\":\"yes\","
+           "\"fault\":\"x at fast+0x6\"}]}")))
+
+;; Receipt over in-memory (mode name spec result) tuples, added one at a time as the command line adds them.
+(def- add-tuples ((xs (list (tuple str str core/JVal core/JVal))) (st core/ReceiptState))
+    -> (res/Result core/ReceiptState str)
+  (if (null xs)
+    (res/Ok st)
+    (match (core/receipt-add st (at (car xs) 0) (at (car xs) 1) (at (car xs) 2) (at (car xs) 3))
+      ((res/Err e) (res/Err e))
+      ((res/Ok st1) (add-tuples (cdr xs) st1)))))
+
+(def- build-receipt ((meta (? core/JVal)) (modes StrList) (xs (list (tuple str str core/JVal core/JVal))))
+    -> (res/Result (pair bool core/JVal) str)
+  (match (add-tuples xs (core/receipt-start))
+    ((res/Err e) (res/Err e))
+    ((res/Ok st) (core/receipt-finish meta modes st))))
+
+(def- check-receipt ((fails StrList)) -> StrList
+  (let* ((spec (spec-of (f1-export)))
+         (good (result-of spec "e9" (rows-of (list (call-row "0,4,6" "") (reentry "0,4,8" "4,8")))))
+         (neg (result-of spec "e9"
+                (rows-of (list "{\"export\":\"f1\",\"args\":[[\"i\",7]],\"fails\":[\"bad\"],\"visited_c\":[],\"visited_fast\":[0,4,6]}"
+                               (reentry "0,4,8" "4,8")))))
+         (build (lambda ((mode str) (n core/JVal)) -> (res/Result (pair bool core/JVal) str)
+                  (build-receipt nil (list mode) (list (vec mode "a" spec good) (vec mode "!n" spec n)))))
+         (passes (lambda ((mode str) (n core/JVal)) -> bool
+                   (match (funcall build mode n) ((res/Ok p) (car p)) ((res/Err _e) nil)))))
+    (->> fails
+      (expect "receipt with a rejected negative control" (funcall passes "e9" neg))
+      (expect "negative control without failures" (not (funcall passes "e9" good)))
+      (expect "result recorded in another mode" (not (funcall passes "ff25" neg)))
+      (expect "duplicate receipt object"
+        (is-err (build-receipt nil (list "e9") (list (vec "e9" "a" spec good) (vec "e9" "!a" spec neg)))))
+      (expect "one object in two modes"
+        (is-ok (build-receipt nil (list "e9" "dll") (list (vec "e9" "a" spec good) (vec "dll" "a" spec good)))))
+      (expect "receipt over a malformed result" (is-err (funcall build "e9" (result-of spec "e9" "8"))))
+      (expect "exception replay with its args, in check and receipt"
+        (let ((rs (replay-spec)))
+          (and (match (core/check-one rs (replay-result rs ",\"args\":[]") nil)
+                 ((res/Ok cr) (core/checkres-ok cr)) ((res/Err _e) nil))
+               (match (build-receipt nil (list "e9") (list (vec "e9" "a" rs (replay-result rs ",\"args\":[]"))))
+                 ((res/Ok p) (car p)) ((res/Err _e) nil)))))
+      (expect "exception replay without args, in check and receipt"
+        (let ((rs (replay-spec)))
+          (and (is-err (core/check-one rs (replay-result rs "") nil))
+               (is-err (build-receipt nil (list "e9") (list (vec "e9" "a" rs (replay-result rs ""))))))))
+      (expect "receipt without objects" (is-err (build-receipt nil nil nil)))
+      (expect "Python repr in diagnostics"
+        (match (core/check-one spec
+                 (jv (cat "{\"object_sha256\":\"o\",\"results\":[" (call-row "0,4,6" "") "," (reentry "0,4,8" "4,8") "],\"parity\":{\"mismatches\":[{\"export\":\"f1\",\"args\":"
+                          "[[\"i\",7],[\"it's\",null]],\"full\":1.5,\"slow\":\"x\"}]}}")) nil)
+          ((res/Ok cr) (has-str (string-join (core/checkres-lines cr) "\n")
+                         "native parity f1 [['i', 7], [\"it's\", None]]: export 1.5 vs xa_lf_slow x"))
+          ((res/Err _e) nil))))))
+
+(def- cli-bad ((args StrList) (msg str)) -> bool
+  (match (core/parse-cli-args args) ((core/CliBad m) (has-str m msg)) (else nil)))
+
+(def- check-cli ((fails StrList)) -> StrList
+  (->> fails
+    (expect "plan options in any order"
+      (match (core/parse-cli-args (list "plan" "--out" "s p.json" "a.o" "--objdump" "od" "a.h"))
+        ((core/CliPlan a b c d) (equal (list a b c d) (list "a.o" "a.h" "s p.json" "od"))) (else nil)))
+    (expect "plan without --out" (cli-bad (list "plan" "a.o" "a.h") "missing --out"))
+    (expect "receipt object before a mode" (cli-bad (list "receipt" "r.json" "a" "s" "r") "name a --mode"))
+    (expect "receipt unknown mode" (cli-bad (list "receipt" "r.json" "--mode" "x") "unknown mode x"))
+    (expect "receipt partial object" (cli-bad (list "receipt" "r.json" "--mode" "e9" "a" "s") "expected <name>"))
+    (expect "help says what check cannot tell"
+      (has-str (core/usage-text) "check tests that a result is consistent with the plan, not that it came from"))
+    (expect "unknown subcommand" (match (core/parse-cli-args (list "x")) ((core/CliUsage) t) (else nil)))))
+
+(def main () -> str
+  (let ((fails (->> nil (check-json) (check-mutate) (check-coff) (check-plan) (check-rows) (check-coverage) (check-specs)
+                 (check-receipt) (check-cli))))
+    (if (null fails) "CORE_CHECKS_PASSED" (error (cat "FAILED: " (string-join (reverse fails) "; "))))))

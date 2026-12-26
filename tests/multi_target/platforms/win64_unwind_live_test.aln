@@ -1,0 +1,410 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/platforms/win64_unwind_live_test.aln -- Win64 leaf unwind gate: plan, check, receipt and mutate
+;;; Usage, from the checkout root (the same command as tools/scripts/run-mt-ci.aln):
+;;;   build/alien-run --lib-dir lib --lib-dir tests/multi_target tests/multi_target/platforms/win64_unwind_live_test.aln
+;;; The modules under test live in bench/leaf_cabi, so this script compiles them itself instead of importing them.
+;;; objdump and python3 are optional: a missing or unusable one prints [SKIP] and is counted, as does a user
+;;; who may write read-only files. With ALIEN_NO_SKIP=1 a skip fails the suite.
+
+(import sh :as sh)
+(import str :as s)
+(import testkit :as tk)
+
+(type StrList (list str))
+(type ExecRes (tuple i64 str str))
+
+(def- require ((ok bool) (label str)) -> bool
+  (if ok t (error (cat "win64_unwind_live_test FAIL: " label))))
+
+(def- shown ((r ExecRes)) -> str
+  (cat " (rc=" (str (at r 0)) " out=" (at r 1) " err=" (at r 2) ")"))
+
+;; Run argv and require this exit status and this text in its output.
+(def- want! ((label str) (rc i64) (text str) (argv StrList)) -> ExecRes !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (require (and (fx= (at r 0) rc) (s/contains (cat (at r 1) (at r 2)) text)) (cat label (shown r)))
+    r))
+
+;; True when dir holds exactly these names, so a command wrote only what it was asked to write.
+(def- holds-p ((dir str) (names StrList)) -> bool !fs-ro
+  (equal (s/sort-strings (sys-readdir-result dir)) names))
+
+;; Number of byte positions where a and b differ, or -1 when their lengths do.
+(def- diff-count ((a str) (b str) (i i64) (n i64)) -> i64
+  (cond
+    ((not (fx= (len a) (len b))) -1)
+    ((fx>= i (len a)) n)
+    (t (diff-count a b (fx+ i 1) (if (fx= (byte a i) (byte b i)) n (fx+ n 1))))))
+
+(def- compile-fixture! ((repo str) (d str) (name str) (src str)) -> bool !exec
+  (want! (cat "compile " name) 0 ""
+    (list (cat repo "/build/alien") "--target" "x86-64-pc-windows-msvc" "--lib" "-O2" "--caps" "ffi" "--strict-types"
+          "--shake" "--strict-c-abi" "--win64-leaf-tier2" "--emit-header" (cat d "/" name ".h")
+          "--out-obj" (cat d "/" name ".obj") "--file" (cat repo "/" src)))
+  t)
+
+;; ---- plan ----
+
+;; First objdump that disassembles the fixture object, or nil.
+(def- usable-objdump ((names StrList) (obj str)) -> (? str) (!fs-ro !exec)
+  (if (null names)
+    nil
+    (let ((od (sh/which (car names))))
+      (if (and (not (null od))
+               (let ((r (sh/exec-cmd (list od "-d" "--no-show-raw-insn" "-j" ".text" obj) "")))
+                 (and (fx= (at r 0) 0) (s/contains (at r 1) "push"))))
+        od
+        (usable-objdump (cdr names) obj)))))
+
+;; `plan` has to find objdump the way the caller's PATH says, relative entries included, so a wrapper earlier in
+;; PATH wins over a system binary of the same name.
+;; Plan with d/bad first in PATH and a working objdump in d/good.
+(def- plan-with-path ((elf str) (d str) (label str) (rc i64) (text str)) -> ExecRes !exec
+  (want! label rc text
+    (list "sh" "-c" "PATH=\"$1:$2:/usr/bin\"; export PATH; shift 2; \"$@\"" "sh" (cat d "/bad") (cat d "/good")
+          elf "plan" (cat d "/kernels.obj") (cat d "/kernels.h") "--objdump" "objdump"
+          "--out" (cat d "/candidate.json"))))
+
+(def- check-objdump-path ((elf str) (d str) (od str)) -> bool (!fs !exec)
+  (sys-mkdir (cat d "/a"))
+  (sys-mkdir (cat d "/a/cases"))
+  (sys-mkdir (cat d "/a/sub"))
+  (sys-mkdir (cat d "/wrap dir"))
+  (want! "link objdump under another name" 0 "" (list "ln" "-s" od (cat d "/a/cases/review-objdump")))
+  (write-file (cat d "/wrap dir/objdump") "#!/bin/sh\nexit 42\n")
+  (sh/chmod 493 (cat d "/wrap dir/objdump"))
+  (want! "plan through a relative PATH entry" 0 "plan: 7 leaf exports (3 framed)"
+    (list "sh" "-c" "cd \"$1\"; PATH=../cases:/usr/bin:/bin; export PATH; shift; \"$@\"" "sh" (cat d "/a/sub")
+          elf "plan" (cat d "/kernels.obj") (cat d "/kernels.h") "--objdump" "review-objdump" "--out" (cat d "/rel.json")))
+  (want! "plan through a wrapper earlier in PATH" 1 "failed (42)"
+    (list "sh" "-c" "PATH=\"$1:/usr/bin:/bin\"; export PATH; shift; \"$@\"" "sh" (cat d "/wrap dir")
+          elf "plan" (cat d "/kernels.obj") (cat d "/kernels.h") "--objdump" "objdump" "--out" (cat d "/wrap.json")))
+  ;; A candidate the kernel can't start doesn't end the search, but one that starts and exits 127 does.
+  (sys-mkdir (cat d "/bad"))
+  (sys-mkdir (cat d "/good"))
+  (want! "link the working objdump" 0 "" (list "ln" "-s" od (cat d "/good/objdump")))
+  (write-file (cat d "/bad/objdump") "#!/no/such/interpreter\nexit 42\n")
+  (sh/chmod 493 (cat d "/bad/objdump"))
+  (plan-with-path elf d "plan past a script with a missing interpreter" 0 "plan: 7 leaf exports")
+  ;; execvp runs text without a shebang through /bin/sh, where Python moved on. That difference is accepted.
+  (write-file (cat d "/bad/objdump") "exit 42\n")
+  (sh/chmod 493 (cat d "/bad/objdump"))
+  (plan-with-path elf d "plan runs text with no shebang through the shell" 1 "failed (42)")
+  (write-file (cat d "/bad/objdump") "#!/bin/sh\r\nexit 42\r\n")
+  (sh/chmod 493 (cat d "/bad/objdump"))
+  (plan-with-path elf d "plan past a CRLF shebang" 0 "plan: 7 leaf exports")
+  (write-file (cat d "/bad/objdump") "#!bin/sh\nexit 42\n")
+  (sh/chmod 493 (cat d "/bad/objdump"))
+  (plan-with-path elf d "plan past a relative interpreter" 0 "plan: 7 leaf exports")
+  ;; The working objdump with its loader name broken, when this host's loader can be found in it.
+  (let* ((elf-bytes (read-file od)) (i (string-find elf-bytes "ld-" 0)))
+    (if (fx>= i 0)
+      (progn
+        (write-file (cat d "/bad/objdump")
+          (cat (sub elf-bytes 0 i) "XX" (sub elf-bytes (fx+ i 2) (len elf-bytes))))
+        (sh/chmod 493 (cat d "/bad/objdump"))
+        (plan-with-path elf d "plan past an ELF file with a missing loader" 0 "plan: 7 leaf exports"))
+      nil))
+  (write-file (cat d "/bad/objdump") "#!/bin/sh\nexit 127\n")
+  (sh/chmod 493 (cat d "/bad/objdump"))
+  (plan-with-path elf d "plan stops at a wrapper that exits 127" 1 "failed (127)")
+  ;; Any other failure to start ends the search too, and nothing is written.
+  (sys-mkdir (cat d "/ended"))
+  (want! "link objdump to itself" 0 "" (list "ln" "-sfn" "objdump" (cat d "/bad/objdump")))
+  (want! "plan stops at a symlink loop" 1 "plan: objdump failed ("
+    (list "sh" "-c" "PATH=\"$1:$2:/usr/bin\"; export PATH; shift 2; \"$@\"" "sh" (cat d "/bad") (cat d "/good")
+          elf "plan" (cat d "/kernels.obj") (cat d "/kernels.h") "--objdump" "objdump" "--out" (cat d "/ended/no")))
+  (require (holds-p (cat d "/ended") nil) "a failed plan writes nothing")
+  (want! "link objdump as -" 0 "" (list "ln" "-s" od (cat d "/good/-")))
+  (want! "plan through a tool named -" 0 "plan: 7 leaf exports"
+    (list "sh" "-c" "PATH=\"$1:/usr/bin\"; export PATH; shift; \"$@\"" "sh" (cat d "/good")
+          elf "plan" (cat d "/kernels.obj") (cat d "/kernels.h") "--objdump" "-" "--out" (cat d "/dash.json")))
+  t)
+
+(def- check-plan ((elf str) (d str)) -> i64 (!io !fs !exec)
+  (let ((od (usable-objdump (list "llvm-objdump" "objdump") (cat d "/kernels.obj"))))
+    (if (null od)
+      (progn (tk/skip! "win64 unwind plan" "no objdump that reads x86-64 COFF") 1)
+      (let ((out (cat d "/out dir/plan 1.json")))
+        (want! "plan kernels" 0 "plan: 7 leaf exports (3 framed)"
+          (list elf "plan" (cat d "/kernels.obj") (cat d "/kernels.h") "--objdump" od "--out" out))
+        (require (s/starts-with (read-file out) "{\"object_sha256\": \"") "plan wrote the spec to a name with spaces")
+        (want! "plan pc_w4f3" 0 "plan: 5 leaf exports (5 framed)"
+          (list elf "plan" (cat d "/pc_w4f3.obj") (cat d "/pc_w4f3.h") "--objdump" od "--out" out))
+        (want! "plan with a failing objdump" 1 "plan: /bin/false failed"
+          (list elf "plan" (cat d "/kernels.obj") (cat d "/kernels.h") "--objdump" "/bin/false" "--out" (cat d "/out dir/no")))
+        (require (holds-p (cat d "/out dir") (list "plan 1.json")) "plan leaves only its output")
+        (check-objdump-path elf d od)
+        (print "  [PASS] plan")
+        0))))
+
+;; ---- mutate and output files ----
+
+(def- mutate-argv ((elf str) (d str) (out str) (mode str)) -> StrList
+  (list elf "mutate" (cat d "/kernels.obj") out "add1_int_pure" mode))
+
+(def- check-mutate ((elf str) (d str)) -> bool (!io !fs !exec)
+  (let ((orig (read-file (cat d "/kernels.obj")))
+        (out (cat d "/mut dir/out 1.obj")))
+    (sys-mkdir (cat d "/mut dir"))
+    (want! "mutate end+1" 0 "mutated add1_int_pure: end+1\n" (mutate-argv elf d out "end+1"))
+    (require (fx= (diff-count orig (read-file out) 0 0) 1) "end+1 changes one byte, to a name with spaces")
+    (want! "mutate alloc+8" 0 "mutated add1_int_pure: alloc+8\n" (mutate-argv elf d out "alloc+8"))
+    (require (fx= (diff-count orig (read-file out) 0 0) 1) "alloc+8 changes one byte in the same file")
+    (want! "mutate UWOP_ALLOC_LARGE" 0 "mutated w4f3_big_frame: alloc+8\n"
+      (list elf "mutate" (cat d "/pc_w4f3.obj") (cat d "/mut dir/large") "w4f3_big_frame" "alloc+8"))
+    ;; Outputs are written in place, as the Python wrote them. A rewritten file keeps its inode and every mode bit,
+    ;; hard links see the new contents, and a symlink is written through.
+    (sh/chmod 1444 out)
+    (want! "make a hard link" 0 "" (list "ln" out (cat d "/mut dir/hard")))
+    (want! "mutate over a 02644 file" 0 "" (mutate-argv elf d out "end+1"))
+    (require (and (fx= (fxand (nth 2 (sys-lstat out)) 4095) 1444)
+                  (equal (read-file (cat d "/mut dir/hard")) (read-file out))
+                  (fx= (diff-count orig (read-file (cat d "/mut dir/hard")) 0 0) 1))
+             "a rewritten 02644 file keeps its mode and its hard link sees the change")
+    (want! "make symlink" 0 "" (list "ln" "-s" "out 1.obj" (cat d "/mut dir/link")))
+    (want! "mutate through a symlink" 0 "" (mutate-argv elf d (cat d "/mut dir/link") "alloc+8"))
+    (require (and (equal (sys-readlink (cat d "/mut dir/link")) "out 1.obj")
+                  (not (equal (read-file out) orig)))
+             "a symlinked output is written through")
+    (want! "mutate to standard output" 0 "mutated add1_int_pure" (mutate-argv elf d "/dev/null" "end+1"))
+    ;; Failures exit 1 and write nothing.
+    (want! "output is a directory" 1 "cannot write" (mutate-argv elf d d "end+1"))
+    (want! "missing output directory" 1 "cannot write" (mutate-argv elf d (cat d "/none/x") "end+1"))
+    (want! "missing input" 1 "cannot read" (list elf "mutate" (cat d "/none") (cat d "/mut dir/no") "f" "end+1"))
+    (want! "unknown mutation" 1 "unknown mutation bad" (mutate-argv elf d (cat d "/mut dir/no") "bad"))
+    (write-file (cat d "/trunc.obj") (sub orig 0 300))
+    (want! "truncated object" 1 "out of bounds"
+      (list elf "mutate" (cat d "/trunc.obj") (cat d "/mut dir/no") "add1_int_pure" "end+1"))
+    (require (holds-p (cat d "/mut dir") (list "hard" "large" "link" "out 1.obj")) "a failed command writes no output")
+    (print "  [PASS] mutate and output files")
+    t))
+
+;; Permission behaviour of Python's open(path, 'w'). A user who may write read-only files (root) skips the refusal.
+(def- check-permissions ((elf str) (d str)) -> i64 (!io !fs !exec)
+  (let* ((dir (cat d "/perm")) (out (cat dir "/f")) (new (cat d "/perm new")))
+    (sys-mkdir dir)
+    (write-file out "old")
+    (want! "umask 077" 0 ""
+      (append (list "sh" "-c" "chmod 0644 \"$1\"; shift; umask 077; \"$@\"" "sh" out) (mutate-argv elf d out "end+1")))
+    (require (and (not (equal (read-file out) "old")) (fx= (fxand (nth 2 (sys-lstat out)) 511) 420))
+             "a rewritten 0644 file stays 0644 under umask 077")
+    (want! "new file under umask 002" 0 ""
+      (append (list "sh" "-c" "umask 002; \"$@\"" "sh") (mutate-argv elf d new "end+1")))
+    (require (fx= (fxand (nth 2 (sys-lstat new)) 511) 436) "a new file is 0666 before the umask, as Python's was")
+    (write-file out "old")
+    (want! "make the directory read-only" 0 "" (list "chmod" "0555" dir))
+    (let ((r (sh/exec-cmd (mutate-argv elf d out "end+1") "")))
+      (want! "make the directory writable" 0 "" (list "chmod" "0755" dir))
+      (require (and (fx= (at r 0) 0) (not (equal (read-file out) "old")) (holds-p dir (list "f")))
+               (cat "a writable file in a read-only directory is written" (shown r))))
+    (write-file out "old")
+    (want! "make the file read-only" 0 "" (list "chmod" "0444" out))
+    (if (fx= (at (sh/exec-cmd (list "sh" "-c" "exec 2>/dev/null; : >> \"$1\"" "sh" out) "") 0) 0)
+      (progn (tk/skip! "read-only output file" "this user may write read-only files") 1)
+      (progn
+        (want! "read-only output file" 1 "cannot write" (mutate-argv elf d out "end+1"))
+        (require (and (equal (read-file out) "old") (holds-p dir (list "f"))) "a read-only file is kept")
+        (print "  [PASS] output permissions")
+        0))))
+
+;; Two runs and an echo sharing one log file must append in order, for the binary and under alien-run.
+(def- check-shared-log ((d str) (label str) (argv0 StrList)) -> bool (!io !fs-ro !exec)
+  (let ((log (cat d "/log")))
+    (want! (cat label " to a shared log") 0 ""
+      (append (list "sh" "-c" "log=$1; shift; { \"$@\" end+1 && \"$@\" alloc+8 && echo NEXT; } > \"$log\"" "sh" log)
+              (append argv0 (list "mutate" (cat d "/kernels.obj") (cat d "/log.obj") "add1_int_pure"))))
+    (require (equal (read-file log) "mutated add1_int_pure: end+1\nmutated add1_int_pure: alloc+8\nNEXT\n")
+             (cat label " output order in a shared log"))
+    (print (cat "  [PASS] summary lines in a shared log (" label ")"))
+    t))
+
+;; ---- check and receipt ----
+
+;; Export entry of a framed body with code at 0, 2 and 3 and these one-instruction epilogues.
+(def- framed-entry ((name str) (epis str)) -> str
+  (cat "\"" name "\":{\"all_pcs\":[0,2,3," epis "],\"bail_jmps\":[],\"epi\":[" epis "],\"epi_starts\":[" epis
+       "],\"framed\":true,\"pro\":[0],\"reentry_src\":2,\"stub\":[],\"tier\":2}"))
+
+(def- export-entries ((names StrList) (acc StrList)) -> StrList
+  (if (null names) (reverse acc) (export-entries (cdr names) (cons (framed-entry (car names) "4") acc))))
+
+;; Canonical JSON of a spec with these export entries and calls; its SHA-256 is the plan digest.
+(def- spec-text ((entries StrList) (calls StrList)) -> str
+  (cat "{\"calls\":[" (string-join calls ",") "],\"exports\":{" (string-join entries ",")
+       "},\"object_sha256\":\"o\"}"))
+
+(def- result-text ((spec str) (inputs str) (rows StrList)) -> str
+  (cat "{\"os\":\"Windows 10.0\",\"object_sha256\":\"o\",\"plan_sha256\":\"" (s/bytes-to-hex (sha256 spec))
+       "\",\"image\":\"COFF object\",\"dll\":null,\"jmp_encoding\":{\"encoding\":\"e9\",\"patched\":0,\"skipped\":[]},"
+       "\"parity\":{\"mismatches\":[],\"inputs\":[" inputs "],\"fault_inputs\":[]},\"results\":["
+       (string-join rows ",") "]}"))
+
+(def- put-result! ((d str) (name str) (spec str) (rows StrList)) -> bool !fs
+  (write-file (cat d "/" name) (result-text spec "[\"f\",\"[[\\\"i\\\", 7]]\",false]" rows)))
+
+(def- check-check-and-receipt ((elf str) (d str)) -> bool (!io !fs !exec)
+  (let* ((spec (spec-text (export-entries (list "f") nil) (list "{\"args\":[[\"i\",7]],\"export\":\"f\"}")))
+         (row (lambda ((pcs str) (fails str)) -> str
+                (cat "{\"export\":\"f\",\"args\":[[\"i\",7]],\"fails\":[" fails "],\"visited_c\":[],\"visited_fast\":[" pcs "]}")))
+         (again (lambda ((arg str) (pcs str) (redirect str)) -> str
+                  (cat "{\"export\":\"f\",\"args\":[[\"i\"," arg "]],\"fails\":[],\"visited_c\":[],\"visited_fast\":[" pcs
+                       "],\"redirect\":[" redirect "]}")))
+         (at4 (funcall again "7" "0,2,4" "2,4"))
+         (sp (cat d "/s.json")) (out (cat d "/rec dir/receipt 1.json"))
+         (receipt (lambda ((neg str)) -> StrList
+                    (list elf "receipt" out "--meta" (cat d "/meta.json") "--mode" "e9" "a" sp (cat d "/good.json")
+                          "!n" sp (cat d "/" neg)))))
+    (write-file sp spec)
+    (write-file (cat d "/meta.json") "{\"label\":\"\\u007f\"}")
+    (put-result! d "good.json" spec (list (funcall row "0,2,3" "") at4))
+    (put-result! d "gap.json" spec (list (funcall row "0,2" "") at4 (funcall again "7" "0,2,4" "2,4,[3]")))
+    (put-result! d "neg.json" spec (list (funcall row "0,2,3" "\"rsp\"") at4))
+    (put-result! d "shape.json" spec (list (funcall row "0,2" "") at4 "{\"export\":\"f\",\"fails\":[]}"))
+    ;; A re-entry can leave the fast body and come back through the C shim, so its PCs need not lie in one epilogue.
+    (put-result! d "returned.json" spec (list (funcall row "0,2" "") (funcall again "7" "0,2,3,4" "2,4")))
+    (sys-mkdir (cat d "/rec dir"))
+    (want! "check pass" 0 "[PASS] Windows 10.0: 2 calls, 1 framed fast bodies (1 Tier 2), failures 0, PC coverage full"
+      (list elf "check" sp (cat d "/good.json")))
+    (want! "check gap" 1 "[FAIL] f: PCs never unwound: +0x3\n" (list elf "check" sp (cat d "/gap.json")))
+    (want! "check malformed row" 1 "malformed result row 2" (list elf "check" sp (cat d "/shape.json")))
+    (want! "check a re-entry that comes back through the body" 0 "PC coverage full"
+      (list elf "check" sp (cat d "/returned.json")))
+    (want! "receipt with a malformed result" 1 "malformed result row" (funcall receipt "shape.json"))
+    (require (holds-p (cat d "/rec dir") nil) "a rejected receipt writes nothing")
+    (want! "receipt pass" 0 "receipt: e9 2 objects, all_pass=True\n" (funcall receipt "neg.json"))
+    (require (s/starts-with (read-file out) "{\n \"all_pass\": true,\n \"label\": \"\\u007f\",\n \"modes\": {\n")
+             "receipt JSON at a name with spaces")
+    (want! "receipt fail" 1 "all_pass=False\n" (funcall receipt "good.json"))
+    (print "  [PASS] check and receipt")
+    t))
+
+;; Arguments naming n copies of one object, under distinct labels.
+(def- receipt-items ((d str) (i i64) (acc StrList)) -> StrList
+  (if (fx< i 0)
+    acc
+    (receipt-items d (fx- i 1) (cons (cat "o" (str i)) (cons (cat d "/s.json") (cons (cat d "/padded.json") acc))))))
+
+;; Milliseconds to receipt n objects whose results carry 64 KiB of padding. Collections that don't get rarer as the
+;; summaries pile up retrace all of them each time, so doubling the count would cost far more than twice as much.
+(def- receipt-ms ((elf str) (d str) (n i64)) -> i64 (!io !exec)
+  (let* ((t0 (sys-time-ns))
+         (r (sh/exec-cmd (append (list elf "receipt" (cat d "/many.json") "--mode" "e9")
+                                 (receipt-items d (fx- n 1) nil)) "")))
+    (require (and (fx= (at r 0) 0) (s/contains (at r 1) (cat (str n) " objects, all_pass=True")))
+             (cat "receipt of " (str n) " objects" (shown r)))
+    (fx/ (fx- (sys-time-ns) t0) 1000000)))
+
+(def- check-receipt-scaling ((elf str) (d str)) -> bool (!io !fs !exec)
+  (let ((good (read-file (cat d "/good.json"))))
+    (write-file (cat d "/padded.json")
+      (cat (sub good 0 (fx- (len good) 1)) ",\"pad\":\"" (s/repeat "x" 65536) "\"}")))
+  (let* ((few (receipt-ms elf d 4096)) (many (receipt-ms elf d 8192)))
+    (require (fx< many (fx+ 500 (fx* 3 few)))
+             (cat "receipt time grows faster than the object count: " (str few) " / " (str many) " ms"))
+    (print "  [PASS] receipt time grows with the object count")
+    t))
+
+(def- call-objs ((name str) (more str) (i i64) (acc StrList)) -> StrList
+  (if (fx< i 0)
+    acc
+    (call-objs name more (fx- i 1) (cons (cat "{\"args\":[[\"i\"," (str i) "]],\"export\":\"" name "\"" more "}") acc))))
+
+(def- export-names ((i i64) (acc StrList)) -> StrList
+  (if (fx< i 0) acc (export-names (fx- i 1) (cons (cat "e" (str (fx+ 100000 i))) acc))))
+
+(def- unreached-rows ((names StrList) (acc StrList)) -> StrList
+  (if (null names)
+    acc
+    (unreached-rows (cdr names)
+      (cons (cat "{\"export\":\"" (car names) "\",\"fails\":[\"none\"],\"visited_fast\":[]}") acc))))
+
+;; Milliseconds to check these rows, whose summary must contain `text`.
+(def- check-ms ((elf str) (d str) (spec str) (rows StrList) (rc i64) (text str)) -> i64 (!io !fs !exec)
+  (write-file (cat d "/big_s.json") spec)
+  (put-result! d "big_r.json" spec rows)
+  (let* ((t0 (sys-time-ns)) (r (sh/exec-cmd (list elf "check" (cat d "/big_s.json") (cat d "/big_r.json")) "")))
+    (require (and (fx= (at r 0) rc) (s/contains (at r 1) text)) (cat "large check rc=" (str (at r 0)) " " (at r 2)))
+    (fx/ (fx- (sys-time-ns) t0) 1000000)))
+
+;; Milliseconds to check 20000 faulting calls of one export among these.
+(def- calls-ms ((elf str) (d str) (names StrList) (name str)) -> i64 (!io !fs !exec)
+  (check-ms elf d (spec-text (export-entries names nil) (call-objs name "" 19999 nil))
+    (append (call-objs name ",\"fails\":[],\"fault\":\"fast+0x0\",\"visited_c\":[],\"visited_fast\":[0]" 19999 nil)
+            (unreached-rows names nil))
+    1 "40000 calls, 20000 framed"))
+
+(def- epilogue-pcs ((i i64) (acc StrList)) -> StrList
+  (if (fx< i 0) acc (epilogue-pcs (fx- i 1) (cons (str (fx+ 4 i)) acc))))
+
+(def- reentry-rows ((pcs StrList) (acc StrList)) -> StrList
+  (if (null pcs)
+    (reverse acc)
+    (reentry-rows (cdr pcs)
+      (cons (cat "{\"export\":\"f\",\"args\":[[\"i\",7]],\"fails\":[],\"visited_c\":[],\"visited_fast\":[0,2," (car pcs)
+                 "],\"redirect\":[2," (car pcs) "]}") acc))))
+
+;; Milliseconds to check 20000 rows against one body with 20000 epilogue PCs.
+(def- reentries-ms ((elf str) (d str)) -> i64 (!io !fs !exec)
+  (let ((pcs (epilogue-pcs 19999 nil)) (call "{\"args\":[[\"i\",7]],\"export\":\"f\""))
+    (check-ms elf d (spec-text (list (framed-entry "f" (string-join pcs ","))) (list (cat call "}")))
+      (cons (cat call ",\"fails\":[],\"visited_c\":[],\"visited_fast\":[0,2,3]}") (reentry-rows pcs nil))
+      0 "20001 calls, 1 framed")))
+
+;; Neither the place of an export among 20000 nor 20000 epilogues in one body may slow a check down.
+(def- check-scaling ((elf str) (d str)) -> bool (!io !fs !exec)
+  (let* ((names (export-names 19999 nil))
+         (first-ms (calls-ms elf d names "e100000"))
+         (last-ms (calls-ms elf d names "e119999"))
+         (epi-ms (reentries-ms elf d))
+         (limit (fx+ 500 (fx* 3 first-ms))))
+    (require (and (fx< last-ms limit) (fx< epi-ms limit))
+             (cat "check scans a list per row: " (str first-ms) " / " (str last-ms) " / " (str epi-ms) " ms"))
+    (print "  [PASS] check time does not depend on export order or epilogue count")
+    t))
+
+;; ---- driver ----
+
+(def- check-python-worker ((repo str)) -> i64 (!io !exec)
+  (let ((probe (sh/exec-cmd (list "python3" "-c" "import ctypes, json") "")))
+    (if (not (fx= (at probe 0) 0))
+      (progn (tk/skip! "Windows run worker" "python3 not found") 1)
+      (progn
+        (want! "run worker on this host" 1 "run: needs 64-bit Windows"
+          (list "python3" "-B" (cat repo "/bench/leaf_cabi/win64_unwind_live.py") "run"))
+        (print "  [PASS] the Windows run worker loads and refuses this host")
+        0))))
+
+;; Run every check in scratch directory d and return the number of skips.
+(def- run-all ((repo str) (d str)) -> i64 (!io !fs !exec)
+  (let ((alien (cat repo "/build/alien"))
+        (libs (list "--lib-dir" (cat repo "/lib") "--lib-dir" (cat repo "/bench/leaf_cabi")))
+        (cli (cat repo "/bench/leaf_cabi/win64_unwind_live.aln"))
+        (elf (cat d "/live")))
+    (want! "core checks" 0 "\"CORE_CHECKS_PASSED\""
+      (append (list alien "--caps" "none" "--strict-types" "--verify-ir")
+              (append libs (list "--file" (cat repo "/tests/multi_target/platforms/win64_unwind_live_core_checks.aln")
+                                 "--run" "main"))))
+    (print "  [PASS] core checks (--caps none --strict-types)")
+    (want! "compile the CLI" 0 ""
+      (append (list alien "--strict-types" "-O2" "--verify-ir" "--out-elf" elf "--file" cli) libs))
+    (compile-fixture! repo d "kernels" "bench/leaf_cabi/kernels.aln")
+    (compile-fixture! repo d "pc_w4f3" "tests/multi_target/fixtures/leaf_cabi/pc_w4f3.aln")
+    (sys-mkdir (cat d "/out dir"))
+    (want! "no subcommand" 2 "usage: win64_unwind_live.aln" (list elf))
+    (want! "run on this host" 1 "run: needs 64-bit Windows" (list elf "run" "a.obj" "s.json"))
+    (check-mutate elf d)
+    (check-check-and-receipt elf d)
+    (check-receipt-scaling elf d)
+    (check-scaling elf d)
+    (check-shared-log d "binary" (list elf))
+    (check-shared-log d "alien-run" (append (cons (cat repo "/build/alien-run") libs) (list cli)))
+    (fx+ (check-plan elf d) (fx+ (check-permissions elf d) (check-python-worker repo)))))
+
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (print "=== win64_unwind_live_test ===")
+  (let* ((repo (sys-getcwd))
+         (skips (sh/with-temp-dir "w64u" (lambda ((d str)) -> i64 (run-all repo d))))
+         (strict (not (null (member (sh/getenv-or "ALIEN_NO_SKIP" "0") (list "1" "true"))))))
+    (print (cat "=== win64_unwind_live_test: all checks run passed, SKIP=" (str skips) " ==="))
+    (if (and strict (fx> skips 0)) (progn (print "[FAIL] skips are not allowed with ALIEN_NO_SKIP") 1) 0)))
