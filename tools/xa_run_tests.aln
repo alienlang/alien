@@ -65,30 +65,6 @@
     ((fx= (at out (fx- (len out) 1)) 10) (cat out err))
     (t (cat out "\n" err))))
 
-;; Check whether a string contains no unsafe control bytes (CR, LF, NUL) or '..' path segments.
-(def xrt-safe-home-p (home)
-  (and (stringp home)
-       (fx> (len home) 0)
-       (fx= (at home 0) 47)
-       (fx< (bytes-find-byte home 0 0) 0)
-       (fx< (bytes-find-byte home 0 10) 0)
-       (fx< (bytes-find-byte home 0 13) 0)
-       (not (s/ends-with home "/.."))
-       (not (s/contains home "/../"))))
-
-;; Build the augmented PATH including rootless user tool directories.
-(def xrt-augment-path (home base-path)
-  (let ((base (if (stringp base-path) base-path "/usr/bin:/bin")))
-    (if (not (xrt-safe-home-p home))
-      base
-      (s/join-nonempty
-        (list (cat home "/.local/bin")
-              (cat home "/.local/lean4/bin")
-              (cat home "/.elan/bin")
-              (cat home "/.cargo/bin")
-              base)
-        ":"))))
-
 ;; Test whether dir looks like an Alien repository root using stable layout-invariant markers.
 (def xrt-repo-root-p (dir) !fs-ro
   (and (stringp dir) (fx> (len dir) 0)
@@ -244,7 +220,7 @@
          (cur (sys-getcwd))
          (home (if (has envm "HOME") (get envm "HOME") ""))
          (base-path (if (has envm "PATH") (get envm "PATH") "/usr/bin:/bin"))
-         (aug-path (xrt-augment-path home base-path))
+         (aug-path (exp-manifest/xrt-augment-path home base-path))
          (self-exe (xrt-self-exe argv0 aug-path))
          (env-repo (if (has envm "ALIEN_REPO_ROOT") (get envm "ALIEN_REPO_ROOT") nil))
          (env-script (if (has envm "ALIEN_SCRIPT_PATH") (get envm "ALIEN_SCRIPT_PATH") nil))
@@ -1886,7 +1862,8 @@
       (xrt-cmd-job "w4p3-a64-neon-splat" "" (xrt-aln-script repo "tests/multi_target/aarch64/w4p3_a64_neon_splat_test.aln" nil) env wd 180)
       (xrt-cmd-job "w4s-a64-base-disp-fold" "" (xrt-aln-script repo "tests/multi_target/aarch64/w4s_a64_base_disp_fold_test.aln" nil) env wd 180)
       (xrt-cmd-job "w4sb-a64-sprel-deep-slots" "" (xrt-aln-script repo "tests/multi_target/aarch64/w4sb_a64_sprel_deep_slots_test.aln" nil) env wd 180)
-      (xrt-cmd-job "w4sc-a64-peep-opt" "" (xrt-aln-script repo "tests/multi_target/aarch64/w4sc_a64_peep_opt_test.aln" nil) env wd 180))))
+      (xrt-cmd-job "w4sc-a64-peep-opt" "" (xrt-aln-script repo "tests/multi_target/aarch64/w4sc_a64_peep_opt_test.aln" nil) env wd 180)
+      (xrt-cmd-job "w4sd-a64-peep-opt" "" (xrt-aln-script repo "tests/multi_target/aarch64/w4sd_a64_peep_opt_test.aln" nil) env wd 180))))
 
 ;; Build Wave 1 DWARF debug-info and compiler-maturation jobs in deterministic order.
 (def- xrt-wave1-dwarf-jobs (repo need-cd env-s)

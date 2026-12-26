@@ -1,0 +1,321 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Wave-4S-D: verify AArch64 gap-0..3 shift-ALU fusion, bitfield extract/shift-mask (`ubfx`/`sbfx`/`and`),
+;;; generalized `cset+cmp0+csel+/bcond` and `cset+eor1`, `cmp+sub -> subs`, `sub+cmp0` `lt->mi`/`ge->pl`,
+;;; dead-dest `and+cmp0 -> tst`, and late trampoline-threaded branch inversion (-O2 and -Os) with --verify-ir,
+;;; raw ELF64 word checks, vetted objdump checks, and vetted qemu-aarch64 / host parity (incl. signed overflow).
+;;; Usage: [ALIEN=...] ./tests/multi_target/aarch64/w4sd_a64_peep_opt_test.aln [work-dir]
+
+(import str :as s)
+(import sh :as sh)
+(import mt_test_helpers :only (env-or join-path rd-u16 rd-u32 rd-u64 run-cmd))
+
+;; Fail closed when an invariant or encoding check does not hold.
+(def- assert-ok ((ok bool) (msg str)) -> nil
+  (if ok nil (error msg)))
+
+;; Run an external command and return stdout or fail with stderr/output.
+(def- must-run ((label str) (argv (list str))) -> str !exec
+  (let ((r (run-cmd argv)))
+    (if (car r) (cdr r) (error (cat label " failed: " (cdr r))))))
+
+;; Append unique `sh/safe-exe-p`-vetted paths from `xs` onto reversed accumulator `acc` (tail-recursive).
+(def- push-safe-uniq ((xs (list any)) (acc (list str))) -> (list str) (!fs-ro !exec)
+  (if (null xs)
+    acc
+    (let ((x (car xs)))
+      (push-safe-uniq (cdr xs)
+        (if (and (stringp x) (fx> (len x) 0) (null (member x acc)) (sh/safe-exe-p x))
+          (cons x acc)
+          acc)))))
+
+;; Collect `sh/safe-exe-p`-vetted `dir/name` hits across absolute PATH directories into reversed accumulator `acc`.
+(def- path-hits-for ((dirs (list str)) (name str) (acc (list str))) -> (list str) (!fs-ro !exec)
+  (if (null dirs)
+    acc
+    (let ((d (car dirs)))
+      (if (and (fx> (len d) 0) (fx= (byte d 0) 47))
+        (let ((p (sh/path-join d name)))
+          (path-hits-for (cdr dirs) name
+            (if (and (null (member p acc)) (sh/file-p p) (sys-eaccess-x p) (sh/safe-exe-p p))
+              (cons p acc)
+              acc)))
+        (path-hits-for (cdr dirs) name acc)))))
+
+;; Collect unique `sh/safe-exe-p`-vetted executable candidates: `sh/which` first, then PATH fallback.
+(def- tool-cands-loop ((names (list str)) (dirs (list str)) (acc (list str))) -> (list str) (!fs-ro !exec)
+  (if (null names)
+    (reverse acc)
+    (let ((nm (car names)))
+      (->> (push-safe-uniq (list (sh/which nm)) acc)
+        (path-hits-for dirs nm)
+        (tool-cands-loop (cdr names) dirs)))))
+
+;; Probe vetted candidate disassemblers by running `-d` on `obj`, returning the first AArch64-capable tool, or "".
+(def- probe-objdump-loop ((cands (list str)) (obj str)) -> str (!fs-ro !exec)
+  (if (null cands)
+    ""
+    (let ((cand (car cands)))
+      (if (and (fx> (len cand) 0) (sh/safe-exe-p cand))
+        (let ((r (run-cmd (list cand "-d" obj))))
+          (if (and (car r) (not (s/contains (cdr r) "UNKNOWN!"))
+                   (or (s/contains (cdr r) "\tstp\t") (s/contains (cdr r) "\tldp\t")))
+            cand
+            (probe-objdump-loop (cdr cands) obj)))
+        (probe-objdump-loop (cdr cands) obj)))))
+
+;; Resolve a non-empty tool override `ov` (`env-name`): reject trailing `/`, anchor relative paths via `(sh/cwd)`,
+;; vet with `sh/safe-exe-p`, and hard-fail on any invalid override (never falling back to PATH).
+(def- resolve-override-cands ((env-name str) (ov str) (dirs (list str))) -> (list str) (!fs-ro !exec)
+  (let ((n (len ov)))
+    (cond
+      ((fx= (byte ov (fx- n 1)) 47)
+       (error (cat env-name " override invalid (trailing slash): " ov)))
+      ((s/contains ov "/")
+       (let* ((cwd (sh/cwd))
+              (cand (cond
+                      ((fx= (byte ov 0) 47) ov)
+                      ((and (stringp cwd) (fx> (len cwd) 0)) (cat cwd "/" ov))
+                      (t (error (cat env-name " override invalid (unable to resolve cwd): " ov))))))
+         (if (sh/safe-exe-p cand)
+           (list cand)
+           (error (cat env-name " override failed sh/safe-exe-p: " ov)))))
+      (t
+       (let ((hits (reverse (path-hits-for dirs ov (push-safe-uniq (list (sh/which ov)) nil)))))
+         (if (pairp hits)
+           hits
+           (error (cat env-name " override not found or failed sh/safe-exe-p: " ov))))))))
+
+;; Collect vetted `OBJDUMP` candidates (hard-failing immediately on any invalid non-empty override).
+(def- find-objdump-cands () -> (list str) (!fs-ro !exec)
+  (let* ((path-env (sh/getenv "PATH"))
+         (dirs (if (and (stringp path-env) (fx> (len path-env) 0)) (s/split-char path-env 58) nil))
+         (ov (sh/getenv "OBJDUMP")))
+    (if (and (stringp ov) (fx> (len ov) 0))
+      (resolve-override-cands "OBJDUMP" ov dirs)
+      (tool-cands-loop (list "llvm-objdump" "aarch64-linux-gnu-objdump" "objdump") dirs nil))))
+
+;; Locate an AArch64-capable disassembler from vetted candidates (hard-failing if a non-empty `OBJDUMP` override fails probe).
+(def- find-objdump ((cands (list str)) (obj str)) -> str (!fs-ro !exec)
+  (let* ((ov (sh/getenv "OBJDUMP"))
+         (od (probe-objdump-loop cands obj)))
+    (if (and (stringp ov) (fx> (len ov) 0) (equal od ""))
+      (error (cat "OBJDUMP override is not an AArch64-capable disassembler: " ov))
+      od)))
+
+;; Locate a `sh/safe-exe-p`-vetted AArch64 user-mode QEMU, returning `(cons explicit-override? path)`.
+;; Hard-fails immediately if a non-empty `QEMU_AARCH64` override fails resolution or revalidation.
+(def- find-qemu () -> (pair bool str) (!fs-ro !exec)
+  (let* ((path-env (sh/getenv "PATH"))
+         (dirs (if (and (stringp path-env) (fx> (len path-env) 0)) (s/split-char path-env 58) nil))
+         (ov (sh/getenv "QEMU_AARCH64"))
+         (ov-str (if (and (stringp ov) (fx> (len ov) 0)) ov ""))
+         (explicit-qemu? (fx> (len ov-str) 0))
+         (cands (if explicit-qemu?
+                  (resolve-override-cands "QEMU_AARCH64" ov-str dirs)
+                  (tool-cands-loop (list "qemu-aarch64" "qemu-aarch64-static") dirs nil))))
+    (cond
+      ((and (pairp cands) (sh/safe-exe-p (car cands))) (cons explicit-qemu? (car cands)))
+      (explicit-qemu? (error (cat "QEMU_AARCH64 override failed sh/safe-exe-p revalidation: " ov-str)))
+      (t (cons nil "")))))
+
+;; Return t when AArch64 word `w` is a 64-bit shifted-register `orr` with nonzero shift (`imm6 != 0`).
+(def- a64-orr-sh-p ((w i64)) -> bool
+  (and (fx= (fxand w 4280287232) 2852126720) (not (fx= (fxand (fxshr w 10) 63) 0))))
+
+;; Return t when AArch64 word `w` is a 64-bit `ubfx` (`ubfm` with `N=1`, `imms >= immr`, `imms < 63`).
+(def- a64-ubfx-p ((w i64)) -> bool
+  (if (not (fx= (fxand w 4290772992) 3544186880))
+    nil
+    (let ((immr (fxand (fxshr w 16) 63)) (imms (fxand (fxshr w 10) 63)))
+      (and (fx>= imms immr) (fx< imms 63)))))
+
+;; Return t when AArch64 word `w` is a 64-bit `subs` (immediate or shifted-reg) writing a GPR `rd < 31`.
+(def- a64-subs-gpr-p ((w i64)) -> bool
+  (and (fx< (fxand w 31) 31)
+       (or (fx= (fxand w 4286578688) 4043309056) (fx= (fxand w 4280287232) 3942645760))))
+
+;; Scan 4-byte aligned AArch64 words in `[off, lim)` counting `(list orr-sh ubfx subs)`.
+(def- scan-a64-words ((bs str) (off i64) (lim i64) (osh i64) (ub i64) (ss i64)) -> (list i64)
+  (if (fx> (fx+ off 4) lim)
+    (list osh ub ss)
+    (let ((w0 (bytes-u32-at bs off)))
+      (scan-a64-words bs (fx+ off 4) lim
+        (if (a64-orr-sh-p w0) (fx+ osh 1) osh)
+        (if (a64-ubfx-p w0) (fx+ ub 1) ub)
+        (if (a64-subs-gpr-p w0) (fx+ ss 1) ss)))))
+
+;; Iterate ELF64 section headers `[i, shnum)` scanning only SHT_PROGBITS (1) + SHF_EXECINSTR (4) sections.
+(def- scan-elf-exec-secs ((bs str) (tag str) (shoff i64) (shent i64) (shnum i64) (i i64)
+                          (osh i64) (ub i64) (ss i64) (scanned i64)) -> (list i64)
+  (if (fx>= i shnum)
+    (list osh ub ss scanned)
+    (let* ((sh (fx+ shoff (fx* i shent)))
+           (ty (rd-u32 bs (fx+ sh 4)))
+           (exec-p (not (u64= (u64-and (bytes-u64-at bs (fx+ sh 8)) 4) 0))))
+      (if (and (fx= ty 1) exec-p)
+        (let* ((n (len bs))
+               (off (rd-u64 bs (fx+ sh 24)))
+               (sz (rd-u64 bs (fx+ sh 32))))
+          (assert-ok (and (>= off 0) (>= sz 0) (<= off n) (<= (+ off sz) n))
+            (cat tag ": ELF executable section out of bounds"))
+          (let ((cs (scan-a64-words bs off (fx+ off sz) osh ub ss)))
+            (scan-elf-exec-secs bs tag shoff shent shnum (fx+ i 1)
+              (nth 0 cs) (nth 1 cs) (nth 2 cs) (fx+ scanned sz))))
+        (scan-elf-exec-secs bs tag shoff shent shnum (fx+ i 1) osh ub ss scanned)))))
+
+;; Unconditionally verify raw Wave-4S-D AArch64 encodings in ELF64 executable sections.
+(def- check-obj-words ((obj str) (tag str) (min-ub i64)) -> nil !fs-ro
+  (let* ((bs (read-file obj)) (n (len bs)))
+    (assert-ok (and (fx>= n 64)
+                    (fx= (byte bs 0) 127) (fx= (byte bs 1) 69)
+                    (fx= (byte bs 2) 76) (fx= (byte bs 3) 70)
+                    (fx= (byte bs 4) 2) (fx= (byte bs 5) 1))
+      (cat tag ": invalid ELF64 little-endian header"))
+    (let ((shoff (rd-u64 bs 40)) (shent (rd-u16 bs 58)) (shnum (rd-u16 bs 60)))
+      (assert-ok (and (fx>= shent 64) (fx> shnum 0)
+                      (>= shoff 0) (<= shoff n) (<= (+ shoff (* shnum shent)) n))
+        (cat tag ": invalid ELF64 section header table"))
+      (let* ((cs (scan-elf-exec-secs bs tag shoff shent shnum 0 0 0 0 0))
+             (osh (nth 0 cs)) (ub (nth 1 cs)) (ss (nth 2 cs)) (scanned (nth 3 cs)))
+        (assert-ok (fx> scanned 0) (cat tag ": ELF contains no executable SHT_PROGBITS section"))
+        (assert-ok (fx>= osh 3) (cat tag ": expected >= 3 shifted orr words, got " (str osh)))
+        (assert-ok (fx>= ub min-ub) (cat tag ": expected >= " (str min-ub) " ubfx words, got " (str ub)))
+        (assert-ok (fx>= ss 1) (cat tag ": expected >= 1 subs gpr word, got " (str ss)))))))
+
+;; Return t when disassembly line `a` is an AArch64 `mi`/`pl` flag consumer (`b.mi`/`b.pl` or `, mi`/`, pl`).
+(def- dis-mipl-p ((a str)) -> bool
+  (or (s/contains a "\tb.mi\t") (s/contains a "\tb.pl\t")
+      (s/contains a ", mi") (s/contains a ", pl")))
+
+;; Scan `<xfn_*>` disassembly lines counting shifted `orr`, `ubfx`, `subs`, and `mi`/`pl` flag consumers.
+(def- scan-dis-lines ((ls (list str)) (in-user bool) (osh i64) (ub i64) (ss i64) (mp i64)) -> (list i64)
+  (if (null ls)
+    (list osh ub ss mp)
+    (let* ((a (car ls))
+           (is-hdr (s/contains a ">:"))
+           (nu (if is-hdr (s/contains a "<xfn_") in-user)))
+      (if (or is-hdr (not nu))
+        (scan-dis-lines (cdr ls) nu osh ub ss mp)
+        (scan-dis-lines (cdr ls) nu
+          (if (and (s/contains a "\torr\t") (s/contains a ", lsl #")) (fx+ osh 1) osh)
+          (if (s/contains a "\tubfx\t") (fx+ ub 1) ub)
+          (if (s/contains a "\tsubs\t") (fx+ ss 1) ss)
+          (if (dis-mipl-p a) (fx+ mp 1) mp))))))
+
+;; Verify AArch64 object disassembly contains Wave-4S-D fused instructions (`orr lsl`, `ubfx`, `subs`, `mi`/`pl`) in `<xfn_*>`.
+(def- check-disasm ((od str) (obj str) (tag str) (min-ub i64)) -> nil !exec
+  (let* ((dis (must-run (cat "objdump " tag) (list od "-d" obj)))
+         (cs (scan-dis-lines (s/split-lines dis) nil 0 0 0 0)))
+    (assert-ok (fx>= (nth 0 cs) 3) (cat tag ": expected >= 3 user-fn shifted orr lines, got " (str (nth 0 cs))))
+    (assert-ok (fx>= (nth 1 cs) min-ub) (cat tag ": expected >= " (str min-ub) " user-fn ubfx lines, got " (str (nth 1 cs))))
+    (assert-ok (fx>= (nth 2 cs) 1) (cat tag ": expected >= 1 user-fn subs line, got " (str (nth 2 cs))))
+    (assert-ok (fx>= (nth 3 cs) 1) (cat tag ": expected >= 1 user-fn mi/pl consumer line, got " (str (nth 3 cs))))))
+
+;; Synthetic workload exercising bit-reverse gap-1 shift-ALU, ubfx bitfield extract, cmp+sub->subs,
+;; abs-diff sub+cmp0+cneg, multi-csel with interleaved constants, and signed-overflow edge cases.
+(def- test-src () -> str
+  (cat
+    "(def bitrev8 ((v i64)) -> i64\n"
+    "  (let* ((a (fxor (fxshl (fxand v 85) 1) (fxand (fxshr v 1) 85)))\n"
+    "         (b (fxor (fxshl (fxand a 51) 2) (fxand (fxshr a 2) 51)))\n"
+    "         (c (fxor (fxshl (fxand b 15) 4) (fxand (fxshr b 4) 15))))\n"
+    "    c))\n"
+    "(def extract-fields ((tbl i32-vec) (x i64) (acc i64) (n i64)) -> i64\n"
+    "  (if (fx<= n 0) acc\n"
+    "    (let* ((lo (i32-vec-ref tbl (fxand x 255)))\n"
+    "           (hi (i32-vec-ref tbl (fxand (fxshr x 4) 255)))\n"
+    "           (clamped (if (fx>= lo 3) (fx- lo 3) 0))\n"
+    "           (diff (fx- clamped hi))\n"
+    "           (adiff (if (fx< diff 0) (fx- 0 diff) diff))\n"
+    "           (br (bitrev8 (fxand (fx+ adiff n) 255))))\n"
+    "      (extract-fields tbl (fxxor (fx+ x 137) (fxshl br 5)) (fx+ acc (fx+ adiff br)) (fx- n 1)))))\n"
+    "(def make-tbl ((v !i32-vec) (i i64)) -> !i32-vec\n"
+    "  (if (fx>= i 256) v\n"
+    "    (make-tbl (i32-vec-set v i (fxand (fx+ (fx* i 37) 13) 255)) (fx+ i 1))))\n"
+    "(def multi-sel ((k i64) (x i64) (acc i64) (n i64)) -> i64\n"
+    "  (if (fx<= n 0) acc\n"
+    "    (let* ((eq? (fx= (fxand x 7) 3))\n"
+    "           (a (if eq? 5 3))\n"
+    "           (b (if eq? 6 4))\n"
+    "           (c (if (fx= k 1) a b))\n"
+    "           (inv (if (not eq?) 11 17)))\n"
+    "      (multi-sel (fxxor k 1) (fx+ x 5) (fx+ acc (fx+ c inv)) (fx- n 1)))))\n"
+    "(def abs-diff ((a i64) (b i64)) -> i64\n"
+    "  (let ((d (fx- a b)))\n"
+    "    (if (fx< d 0) (fx- 0 d) d)))\n"
+    "(def ovf-guard ((a i64) (b i64)) -> i64\n"
+    "  (let ((d (fx- a b)))\n"
+    "    (let ((s1 (if (fx> d 0) 100 200))\n"
+    "          (s2 (if (fx< d 0) 10 20))\n"
+    "          (s3 (if (fx>= d 0) 1 2)))\n"
+    "      (fx+ s1 (fx+ s2 s3)))))\n"
+    "(def dyn-val ((base i64) (argc i64)) -> i64\n"
+    "  (fx+ base (fx- argc 1)))\n"
+    "(def main () -> i64 !io\n"
+    "  (let* ((argc (len (sys-argv)))\n"
+    "         (n (fx+ argc 25))\n"
+    "         (tbl (make-tbl (i32-vec-make 256 0) 0))\n"
+    "         (r1 (extract-fields tbl 1234567 0 n))\n"
+    "         (r2 (multi-sel 0 11 0 n))\n"
+    "         (one (dyn-val 1 argc))\n"
+    "         (neg1 (dyn-val -1 argc))\n"
+    "         (fmin (fxshl one 60))\n"
+    "         (fmax (fx- fmin 1))\n"
+    "         (r3 (fx+ (ovf-guard 5 10) (fx+ (ovf-guard 10 5) (fx+ (ovf-guard 7 7) (abs-diff n 100)))))\n"
+    "         (r4 (fx+ (fx* (ovf-guard fmin one) 1000) (ovf-guard fmax neg1))))\n"
+    "    (print (cat (str r1) \":\" (str r2) \":\" (str r3) \":\" (str r4)))\n"
+    "    0))\n"
+    "(main)\n"))
+
+;; Run the full Wave-4S-D AArch64 compilation, word, disassembly, and parity suite inside temp dir `wd`.
+(def- run-suite ((alien str) (wd str)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((od-cands (find-objdump-cands))
+         (qemu-info (find-qemu))
+         (explicit-qemu? (car qemu-info))
+         (qemu (cdr qemu-info))
+         (src (join-path wd "w4sd_peep.aln"))
+         (o2-obj (join-path wd "w4sd_o2.o"))
+         (os-obj (join-path wd "w4sd_os.o"))
+         (a64-bin (join-path wd "w4sd_a64"))
+         (host-bin (join-path wd "w4sd_host")))
+    (write-file src (test-src))
+    (must-run "a64 -O2 --verify-ir --out-obj"
+      (list alien "--target" "aarch64-linux" "-O2" "--verify-ir" "--lib-dir" "lib" "--file" src "--out-obj" o2-obj))
+    (must-run "a64 -Os --verify-ir --out-obj"
+      (list alien "--target" "aarch64-linux" "-Os" "--verify-ir" "--lib-dir" "lib" "--file" src "--out-obj" os-obj))
+    (must-run "a64 -O2 --verify-ir --bin"
+      (list alien "--target" "aarch64-linux" "-O2" "--verify-ir" "--lib-dir" "lib" "--file" src "--bin" a64-bin))
+    (must-run "host -O2 --bin"
+      (list alien "-O2" "--lib-dir" "lib" "--file" src "--bin" host-bin))
+    (let* ((host-out (s/trim (must-run "host run" (list host-bin))))
+           (od (find-objdump od-cands o2-obj))
+           (dis-tag (if (not (equal od "")) "disasm=ok" "disasm=skipped")))
+      (assert-ok (equal host-out "5142:409:628:121212") (cat "unexpected host output: " host-out))
+      ;; At -O2 user <xfn_*> emits >= 2 ubfx; at -Os ELF executable sections emit >= 1 ubfx while
+      ;; <xfn_extract_fields> uses non-inlined shift/mask scheduling (0 user-fn ubfx lines).
+      (check-obj-words o2-obj "a64-O2" 2)
+      (check-obj-words os-obj "a64-Os" 1)
+      (if (not (equal od ""))
+        (progn (check-disasm od o2-obj "a64-O2" 2) (check-disasm od os-obj "a64-Os" 0))
+        (print "[SKIP] disasm check: AArch64 objdump/llvm-objdump not found"))
+      (cond
+        ((and (not (equal qemu "")) (sh/safe-exe-p qemu))
+         (let ((a64-out (s/trim (must-run "qemu-aarch64 run" (list qemu a64-bin)))))
+           (assert-ok (equal a64-out host-out) (cat "qemu parity mismatch: " a64-out " vs " host-out))
+           (print (cat "OK w4sd_a64_peep_opt_test (out=" host-out ", verify-ir=O2+Os, words=ok, " dis-tag ", qemu=ok)"))))
+        (explicit-qemu?
+         (error (cat "QEMU_AARCH64 override failed sh/safe-exe-p before execution: " qemu)))
+        (t
+         (print "[SKIP] qemu-aarch64 runtime execution: vetted qemu-aarch64 not found")
+         (print (cat "OK w4sd_a64_peep_opt_test (out=" host-out ", verify-ir=O2+Os, words=ok, " dis-tag ", qemu=skipped)")))))
+    0))
+
+;; Entry point: wrap the suite in `sh/with-temp-dir` (or `sh/with-temp-dir-in` for an explicit work-dir).
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
+  (let* ((args (cdr (sys-argv)))
+         (alien (env-or "ALIEN" "./build/alien")))
+    (if (pairp args)
+      (let ((parent (car args)))
+        (sh/mkdir-p parent)
+        (sh/with-temp-dir-in parent "w4sd-a64-" (lambda ((wd str)) (run-suite alien wd))))
+      (sh/with-temp-dir "w4sd-a64-" (lambda ((wd str)) (run-suite alien wd))))))

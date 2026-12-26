@@ -2677,7 +2677,15 @@
     ((eq (car (car xs)) 'lbl) nil)
     (t (xa-be-a64-post-near-cbz-p (cdr xs) r (fx- fuel 1)))))
 
-;; Zero-alloc prescan for liveness-dependent post-RA rewrites (`cset`/`and-bm(1-bit)` before `cbz`/`cbnz`/`tst-r`/`and-r`/`orr-r`,
+;; True when `xs` holds a 3-reg ALU/`cmp-r`/`tst-r` consumer within `fuel` non-label steps of a preceding `ubfm`/`sbfm`.
+(def- xa-be-a64-post-near-shift-alu-p (xs fuel)
+  (cond
+    ((or (null xs) (fx<= fuel 0)) nil)
+    ((case (car (car xs)) ((add-r sub-r and-r orr-r eor-r cmp-r tst-r) t) (else nil)) t)
+    ((eq (car (car xs)) 'lbl) nil)
+    (t (xa-be-a64-post-near-shift-alu-p (cdr xs) (fx- fuel 1)))))
+
+;; Zero-alloc prescan for liveness-dependent post-RA rewrites (`cset`/`and-bm`/`ubfm`/`sbfm`,
 ;; narrow-ld + `lsl #3`, or `add-i 16` + indexed mem).
 (def xa-be-a64-peep-has-post-live-p (xs)
   (cond
@@ -2686,12 +2694,17 @@
        (or (and (or (eq (car i0) 'cset) (and (eq (car i0) 'and-bm) (equal (nth 4 i0) 0)))
                 (or (and (eq (car i0) 'cset)
                          (or (eq (car i1) 'tst-r) (eq (car i1) 'and-r) (eq (car i1) 'orr-r)
+                             (and (eq (car i1) 'eor-bm) (equal (nth 3 i1) 0) (equal (nth 4 i1) 0))
                              (and (eq (car i1) 'cmp-i) (equal (nth 1 i0) (nth 1 i1)) (equal (nth 2 i1) 0))))
                     (xa-be-a64-post-near-cbz-p (cdr xs) (nth 1 i0) 5)))
+           (and (or (eq (car i0) 'and-bm) (eq (car i0) 'and-bm0) (eq (car i0) 'and-r))
+                (or (and (eq (car i0) 'and-bm) (or (eq (car i1) 'ubfm) (eq (car i1) 'sbfm)))
+                    (and (eq (car i1) 'cmp-i) (equal (nth 1 i0) (nth 1 i1)) (equal (nth 2 i1) 0))))
            (and (xa-be-a64-post-narrow-ld-p (car i0)) (eq (car i1) 'ubfm) (equal (nth 1 i0) (nth 1 i1))
                 (equal (nth 1 i1) (nth 2 i1)) (equal (nth 3 i1) 61) (equal (nth 4 i1) 60))
            (and (or (eq (car i0) 'ubfm) (eq (car i0) 'sbfm))
-                (case (car i1) ((add-r sub-r and-r orr-r eor-r cmp-r tst-r) t) (else nil)))
+                (or (case (car i1) ((and-bm ubfm sbfm add-r sub-r and-r orr-r eor-r cmp-r tst-r) t) (else nil))
+                    (xa-be-a64-post-near-shift-alu-p (cddr xs) 3)))
            (eq (car i0) 'v-ushr)
            (and (eq (car i0) 'add-i) (equal (nth 3 i0) 16) (eq (car i1) 'ldr-rq))
            (and (eq (car i0) 'str-rq) (eq (car i1) 'add-i) (equal (nth 3 i1) 16))

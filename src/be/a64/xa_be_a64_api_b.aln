@@ -2457,7 +2457,7 @@
                        (xa-be-a64-post-diet-ex ir-dts0 (xa-be-a64-fn-lbl fname fn-lbl-map) air-l-fn
                          dt-uns
                          leaf-cabi-p safe-slot-min call-use-m raw-mv-p (and (xa-be-a64-fr-counted-p fr) (not ccsw-fl-p)) gc-floor)))
-             (ir-list (if isr-p ir-dts (xa-be-a64-peep-strip-ft-b ir-dts)))
+             (ir-list (if isr-p ir-dts (xa-be-a64-peep-strip-ft-b-bp ir-dts bp-lbls)))
              (chk (xa-be-a64-chk-post-ccsw ir-list fr ccsw-fl-p noguard-p check-p))
              (dfin (xa-dws-a64-finish-fn ir-list (cdr em) (xa-be-a64-fn-lbl fname fn-lbl-map) air-l-fn loc-map vmap fr
                      (not (eq ir-rcs ir-tco)) (not (eq ir-list ir-pp)) new-cmod ev-p)))
