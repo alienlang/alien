@@ -146,7 +146,7 @@ SECTION 1: CORE -- src/ COMPILER, RUNTIME, AUDIO_RT, DB, NET, MVC
   Complexity : O(R^2) -> O(R)
   Fix Sketch : Accumulate via `(cons msg acc)` and `(reverse acc)` at base case.
 
-[CORE-16] [P1] lib/acr_http.aln:1209 (reaper-drain) & lib/acr_h3_qpack.aln:1152 (enc-fields-dyn-loop)
+[CORE-16] [P1] lib/acr_mods/acr_http.aln:1209 (reaper-drain) & lib/acr_mods/acr_h3_qpack.aln:1152 (enc-fields-dyn-loop)
   Trap Class : B (Linear `member` over drained actors) & A (Snoc `append` per dynamic header section)
   Code       : (if (member from acked) ...) / (put ua sid (append prev (list (make-qpacksecref ric min-abs))))
   Bound      : Unbounded HTTP worker actor count W; unbounded header sections per stream S

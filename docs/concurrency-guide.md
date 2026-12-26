@@ -45,7 +45,7 @@ Alien gives you four concurrency tiers over one immutable language. Pick the sim
   - **Typical Footprint / Scale:** `256 KB` nursery + `2 MiB` guarded stack per actor; tens to hundreds of actors
   - **Best For:** Small actor scripts (`<= 16` actors), actor programs that need `xa-jit-*` or `mmap-file`
 - **ACR M:N green actors:**
-  - **Entrypoint / Primitives:** Core actor ops + `node-listen`/`node-connect` + strictly typed `lib/acr_supervisor.aln` & `lib/acr_net.aln` + `lib/acr_http.aln` + pure-Alien TLS 1.3 `lib/acr_tls.aln` + non-blocking sockets, files and subprocess I/O
+  - **Entrypoint / Primitives:** Core actor ops + `node-listen`/`node-connect` + strictly typed `lib/acr_mods/acr_supervisor.aln` & `lib/acr_mods/acr_net.aln` + `lib/acr_mods/acr_http.aln` + pure-Alien TLS 1.3 `lib/acr_tls.aln` + non-blocking sockets, files and subprocess I/O
   - **Capabilities:** `!actors` (plus `!io`/`!net`/`!fs` as needed)
   - **Execution Backing:** M:N preemptive green actors (`build/alien --acr`, x86-64 & AArch64)
   - **Typical Footprint / Scale:** `16 KiB` initial nursery + `256 KiB` guarded stack (`0.69 KiB/actor` peak RSS at 50k in the [fan-out benchmark](../bench/acr/conc_bench/README.md), `0.57 KiB/actor` at 500k in the [scale scorecard](../bench/acr/proto_bench/README.md))
@@ -169,7 +169,7 @@ Alien actors communicate by sending immutable values instead of sharing writable
 - Messages sent via `(send pid val)` are copied into the recipient's isolated heap, **except** immutable strings/binaries `>= 4 KB`, which are promoted once to off-heap atomic reference-counted `SHARED_BIN` buffers and shared across actors with zero copying.
 - **Zero-copy linear vector moves (`--acr`):**
   - Sending a uniquely owned `!i64-vec` or `!f64-vec` (`>= 64 KiB`) to a local actor remaps its pages into the receiver's heap (tens of microseconds for 8 MiB on x86-64), leaving the sender's vector empty and rejecting later uses at compile time.
-  - Use `recv-i64-vec` / `recv-f64-vec` from [`lib/acr_linear.aln`](../lib/acr_linear.aln) to receive the vector as a fresh unique binding for in-place updates and forwarding ([details](acr.md#isolation-scheduling-work-stealing-pooling-and-fault-tolerance), [`tests/acr/memory/t44_acr_linear_send.aln`](../tests/acr/memory/t44_acr_linear_send.aln)).
+  - Use `recv-i64-vec` / `recv-f64-vec` from [`lib/acr_mods/acr_linear.aln`](../lib/acr_mods/acr_linear.aln) to receive the vector as a fresh unique binding for in-place updates and forwarding ([details](acr.md#isolation-scheduling-work-stealing-pooling-and-fault-tolerance), [`tests/acr/memory/t44_acr_linear_send.aln`](../tests/acr/memory/t44_acr_linear_send.aln)).
 - Closures are rejected in actor messages on every backend (both stock and ACR) to preserve strict heap isolation.
 - Local messages and `spawn` arguments obey the same 256-level nesting cap as remote TCP messages: a deeper value fails cleanly in the sender with a catchable `Unserializable message value`, so every receiver, down to a 256 KB ACR green-actor stack, can decode what it is sent.
 
@@ -370,7 +370,7 @@ build/alien --acr --file actor_basics.aln --run main
 
 ## 5. Links, Trapping Exits & Supervision Trees
 
-Under `--acr`, the standard library module **`lib/acr_supervisor.aln`** (`(import acr_supervisor)` or `(import acr_supervisor :as sup)`) adds Erlang/OTP-style bidirectional links, exit trapping, explicit exit signals, and restart supervisors.
+Under `--acr`, the standard library module **`lib/acr_mods/acr_supervisor.aln`** (`(import acr_supervisor)` or `(import acr_supervisor :as sup)`) adds Erlang/OTP-style bidirectional links, exit trapping, explicit exit signals, and restart supervisors.
 
 ### `monitor` vs. `link`
 
@@ -383,7 +383,7 @@ Under `--acr`, the standard library module **`lib/acr_supervisor.aln`** (`(impor
   - **Default Behavior on Crash:** Abnormal exit of either actor kills the other unless it enabled `(trap-exit t)`
   - **Typical Use:** Fate-sharing worker groups, parent/child supervision trees
 
-### Low-Level Link Primitives (`lib/acr_supervisor.aln`)
+### Low-Level Link Primitives (`lib/acr_mods/acr_supervisor.aln`)
 
 - `(link pid)` / `(unlink pid)`: Establish or remove a bidirectional link with `pid`.
 - `(spawn-link thunk)`: Spawn an actor running the nullary `thunk` already linked to the caller. The link is installed before the child can run, so no crash of either side can fall between spawn and link and orphan the child (supervisors start every child this way).
@@ -491,12 +491,12 @@ build/alien --acr --lib-dir lib -O2 --file sup_demo.aln --run main
 ACR parks green actors that are waiting on supported socket or filesystem operations, leaving scheduler workers free to run other actors:
 
 - **Sockets, distributed actors & TLS 1.3:**
-  - IPv4/IPv6 TCP and UDP ([`lib/acr_net.aln`](../lib/acr_net.aln)), Unix sockets (`unix-*`), and distributed actors (`node-listen`/`node-connect` with `ALIEN_NODE_COOKIE` HMAC-SHA256 mutual auth) share the non-blocking ACR reactor and dirty-I/O pool.
-  - DNS uses UDP, [`lib/acr_http.aln`](../lib/acr_http.aln) layers HTTP/1.1 and SSE on TCP, and [`lib/acr_tls.aln`](../lib/acr_tls.aln) implements zero-dependency RFC 8446 TLS 1.3 (`TLS_CHACHA20_POLY1305_SHA256`, X25519, Ed25519, X.509 SPKI pinning, verified against OpenSSL 3.x).
-  - Both [`lib/acr_supervisor.aln`](../lib/acr_supervisor.aln) and [`lib/acr_net.aln`](../lib/acr_net.aln) carry strict static types for `--acr --strict-types`.
+  - IPv4/IPv6 TCP and UDP ([`lib/acr_mods/acr_net.aln`](../lib/acr_mods/acr_net.aln)), Unix sockets (`unix-*`), and distributed actors (`node-listen`/`node-connect` with `ALIEN_NODE_COOKIE` HMAC-SHA256 mutual auth) share the non-blocking ACR reactor and dirty-I/O pool.
+  - DNS uses UDP, [`lib/acr_mods/acr_http.aln`](../lib/acr_mods/acr_http.aln) layers HTTP/1.1 and SSE on TCP, and [`lib/acr_tls.aln`](../lib/acr_tls.aln) implements zero-dependency RFC 8446 TLS 1.3 (`TLS_CHACHA20_POLY1305_SHA256`, X25519, Ed25519, X.509 SPKI pinning, verified against OpenSSL 3.x).
+  - Both [`lib/acr_mods/acr_supervisor.aln`](../lib/acr_mods/acr_supervisor.aln) and [`lib/acr_mods/acr_net.aln`](../lib/acr_mods/acr_net.aln) carry strict static types for `--acr --strict-types`.
 - **Filesystem, stdin, and subprocess operations** run on the bounded dirty I/O pool. A calling green actor waits for completion without occupying a scheduler worker.
 
-### IPv4 TCP Primitives (`lib/acr_net.aln`)
+### IPv4 TCP Primitives (`lib/acr_mods/acr_net.aln`)
 
 Import with `(import acr_net)` or `(import acr_net :as net)`. Backed by an owned 1,048,576-slot demand-paged handle table and `MSG_NOSIGNAL` (no `SIGPIPE` process kills):
 
@@ -594,28 +594,28 @@ build/alien --acr --lib-dir lib -O2 --file tcp_echo.aln --run main
 # => "hello-acr"
 ```
 
-### IPv6, UDP, and DNS (`lib/acr_net.aln`)
+### IPv6, UDP, and DNS (`lib/acr_mods/acr_net.aln`)
 
-[`acr-tcp6-listen`](../lib/acr_net.aln#L346) and [`acr-tcp6-connect`](../lib/acr_net.aln#L351) use IPv6; accept, read, write, and close use the same functions as IPv4. Port `0` binds `[::1]` on an ephemeral port, and negative listen ports bind `[::]` at the absolute port number. The connect call accepts an IPv6 literal or `"localhost"`.
+[`acr-tcp6-listen`](../lib/acr_mods/acr_net.aln#L346) and [`acr-tcp6-connect`](../lib/acr_mods/acr_net.aln#L351) use IPv6; accept, read, write, and close use the same functions as IPv4. Port `0` binds `[::1]` on an ephemeral port, and negative listen ports bind `[::]` at the absolute port number. The connect call accepts an IPv6 literal or `"localhost"`.
 
-- **[`acr-udp-bind`](../lib/acr_net.aln#L356):**
+- **[`acr-udp-bind`](../lib/acr_mods/acr_net.aln#L356):**
   - **Arguments:** `host port`
   - **Result:** `(cons fd bound-port)` or `nil`; address literals select IPv4/IPv6 and port `0` chooses an ephemeral port.
-- **[`acr-udp-send-to`](../lib/acr_net.aln#L361):**
+- **[`acr-udp-send-to`](../lib/acr_mods/acr_net.aln#L361):**
   - **Arguments:** `fd host port data timeout-ms`
   - **Result:** Bytes sent or `nil`.
-- **[`acr-udp-recv-from`](../lib/acr_net.aln#L366):**
+- **[`acr-udp-recv-from`](../lib/acr_mods/acr_net.aln#L366):**
   - **Arguments:** `fd max-bytes timeout-ms`
   - **Result:** `(list payload peer-ip peer-port)` or `nil`.
-- **[`acr-udp-close`](../lib/acr_net.aln#L370):**
+- **[`acr-udp-close`](../lib/acr_mods/acr_net.aln#L370):**
   - **Arguments:** `fd`
   - **Result:** `t` if closed, otherwise `nil`.
 
-- [`acr-dns-resolve`](../lib/acr_net.aln#L1125) checks address literals and `/etc/hosts` before querying `/etc/resolv.conf` for A and AAAA records (returns a list of address strings or `nil`; requires `!io !fs-ro !try`).
-- [`acr-dns-query-server`](../lib/acr_net.aln#L1036) queries an explicit UDP nameserver (`host server-ip server-port qtype timeout-ms`; `qtype` `1` = A, `28` = AAAA).
+- [`acr-dns-resolve`](../lib/acr_mods/acr_net.aln#L1125) checks address literals and `/etc/hosts` before querying `/etc/resolv.conf` for A and AAAA records (returns a list of address strings or `nil`; requires `!io !fs-ro !try`).
+- [`acr-dns-query-server`](../lib/acr_mods/acr_net.aln#L1036) queries an explicit UDP nameserver (`host server-ip server-port qtype timeout-ms`; `qtype` `1` = A, `28` = AAAA).
 - TCP connect takes an address literal or `"localhost"` (not an arbitrary hostname); see [`t17_acr_net_udp_dns_v6.aln`](../tests/acr/net/t17_acr_net_udp_dns_v6.aln).
 
-### HTTP/1.1 and Server-Sent Events (`lib/acr_http.aln`)
+### HTTP/1.1 and Server-Sent Events (`lib/acr_mods/acr_http.aln`)
 
 - **Server & client:** Import `acr_http` for a supervised HTTP/1.1 accept loop (one monitored green actor per connection, keep-alive, exact/prefix routes) and `acr-http-request` / `acr-http-get` / `acr-http-post` (the convenience client buffers the body).
 - **SSE streaming:** Start a chunked response with `content-type: text/event-stream`, emit events with `acr-http-stream-chunk`, and return `acr-http-stream-end`.
@@ -935,9 +935,9 @@ ACR is a specialized server and concurrency runtime, not a blanket replacement f
 ### When ACR Shines
 
 - **Hundreds to 100,000+ concurrent actors**: Connection-per-actor network servers, chat/pub-sub brokers, state machines, and fan-out coordinators where spawning OS threads hits kernel limits or wastes memory (`~31.4 KiB/actor` at 100k live actors on 5 OS threads).
-- **High-fanout TCP and Unix domain socket servers**: Programs using `lib/acr_net.aln` (`acr-tcp-*`) and `unix-*` where many connections sit idle or stream concurrently on one `epoll` reactor thread.
+- **High-fanout TCP and Unix domain socket servers**: Programs using `lib/acr_mods/acr_net.aln` (`acr-tcp-*`) and `unix-*` where many connections sit idle or stream concurrently on one `epoll` reactor thread.
 - **Fairness under mixed CPU + latency-sensitive actors**: Workloads where long-running compute actors must share a small core budget (`W=1..4`) with low-latency message/socket handlers without starvation (`p99 = 33 us` on `W=1` in the benchmark sample).
-- **Fault-tolerant supervision trees**: Long-lived services that need `link`, `trap-exit`, `one-for-one`, `one-for-all`, `rest-for-one`, and sliding restart-intensity budgets (`lib/acr_supervisor.aln`).
+- **Fault-tolerant supervision trees**: Long-lived services that need `link`, `trap-exit`, `one-for-one`, `one-for-all`, `rest-for-one`, and sliding restart-intensity budgets (`lib/acr_mods/acr_supervisor.aln`).
 - **High actor churn & tight message ping-pong**: Request-per-actor architectures spawning thousands of short-lived actors (**41.0x** faster churn and **53.8x** faster hop latency than stock in the sample).
 
 ### When NOT to Bother with ACR

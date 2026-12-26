@@ -1,4 +1,4 @@
-;;; bench/acr/acr_http_bench.aln -- Concurrency & latency benchmark for lib/acr_http.aln
+;;; bench/acr/acr_http_bench.aln -- Concurrency & latency benchmark for lib/acr_mods/acr_http.aln
 ;;; Benchmarks N concurrent green-actor clients making M HTTP/1.1 requests against an in-process
 ;;; acr-http server (both persistent HTTP/1.1 keep-alive and fresh-connection acr-http-get modes),
 ;;; reporting total requests, elapsed ms, req/sec, and p50/p99/max latency in microseconds.

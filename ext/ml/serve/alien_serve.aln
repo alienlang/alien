@@ -2997,7 +2997,7 @@
 ;; Bounded 2-phase Tokenizer Broker + 8 Supervised Workers:
 ;; - Enforces <= 256 concurrent tokenization jobs & <= 64 MiB queued body bytes (per-connection HTTP ingress
 ;;   is capped by acr_http :max-body-bytes 655360 = 640 KiB; pre-read TCP connection caps belong in reverse proxy
-;;   or upstream lib/acr_http.aln).
+;;   or upstream lib/acr_mods/acr_http.aln).
 ;; - Tagged expiring reservations (65 s lease) + idempotent tok-release prevent slot/byte leaks on timeout.
 ;; - Every worker is monitored; unexpected worker exit reclaims its grants and respawns a fresh worker.
 (def- find-min-load-worker ((loads any) (i i64) (n i64) (best-i i64) (best-v i64)) -> i64
@@ -4035,11 +4035,11 @@
   -> i64 (!io !net !ffi !actors !dyn)
   (let* ((bind-port (if (has args "--bind-all") (fx- 0 port) port))
          (tok-broker (spawn-tok-broker 8 eng-pid tok arch max-ctx model-id))
-         ;; HTTP ingress boundary: `lib/acr_http.aln` reads per-connection request bodies
+         ;; HTTP ingress boundary: `lib/acr_mods/acr_http.aln` reads per-connection request bodies
          ;; before invoking the handler and `lib/` edits are out of scope for `ext/ml/serve/`.
          ;; Cap per-connection bodies at 640 KiB (`:max-body-bytes 655360`) and read timeouts
          ;; at 15 s; enforce pre-read aggregate TCP connection limits at a reverse proxy / LB
-         ;; until upstream `lib/acr_http.aln` adds `:max-connections`.
+         ;; until upstream `lib/acr_mods/acr_http.aln` adds `:max-connections`.
          (hopts (map ':max-header-bytes 65536
                      ':max-body-bytes 655360
                      ':read-timeout-ms 15000

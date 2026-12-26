@@ -185,7 +185,7 @@
                    (jrpc-err-json -32603 "handler returned invalid JSON" id-json)))
                 ((res/Err e) (jrpc-err-json -32603 (rpcerr-msg e) id-json))))))))))
 
-  ;; Dispatch a 5-byte length-prefixed gRPC unary frame via lib/acr_proto.aln, returning (grpc-status . framed-bytes).
+  ;; Dispatch a 5-byte length-prefixed gRPC unary frame via lib/acr_mods/acr_proto.aln, returning (grpc-status . framed-bytes).
   (def (rpc-dispatch-grpc-frame !e) ((svc (RpcService !e)) (method-name str) (raw-frame str) (env wt/ReqEnv))
     -> (pair i64 str) !e
     (let ((m (get (rpcservice-by-name svc) method-name)))

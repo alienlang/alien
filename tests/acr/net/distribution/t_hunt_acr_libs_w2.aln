@@ -1,9 +1,9 @@
 ;;; tests/acr/net/distribution/t_hunt_acr_libs_w2.aln -- Wave-12 bug-hunt regressions for the Wave 1+2 ACR libraries:
-;;;   1. lib/acr_h2.aln HPACK bomb: indexed references to one large dynamic entry must not expand a
+;;;   1. lib/acr_mods/acr_h2.aln HPACK bomb: indexed references to one large dynamic entry must not expand a
 ;;;      small header block into a quadratic, unbounded decoded header list (GOAWAY COMPRESSION_ERROR).
-;;;   2. lib/acr_cluster.aln TLS listener: one idle TCP peer must not block other tunnels, and a burst of
+;;;   2. lib/acr_mods/acr_cluster.aln TLS listener: one idle TCP peer must not block other tunnels, and a burst of
 ;;;      failed (non-TLS) handshakes must not permanently stop the listener.
-;;;   3. lib/acr_otp.aln pub-sub: a subscriber whose mailbox is full (ALIEN_ACR_MAX_MBOX) must not crash
+;;;   3. lib/acr_mods/acr_otp.aln pub-sub: a subscriber whose mailbox is full (ALIEN_ACR_MAX_MBOX) must not crash
 ;;;      the broker shared by every other subscriber, and an overloaded subscriber that later drains its
 ;;;      mailbox keeps receiving without resubscribing (re-executed child under ALIEN_ACR_MAX_MBOX=4).
 ;;;   Review follow-ups: exact-limit / one-over header lists, budgeted raw and Huffman literals (a 250 KB

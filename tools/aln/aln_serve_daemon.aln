@@ -6,7 +6,7 @@
 ;;;   POST /predict/<model>   {"inputs": [[f, ...], ...]} or {"inputs": [f, ...]} -> {"outputs": [[...], ...]}
 ;;;   POST /reload/<model>    atomically reloads the model from the path registered at startup (empty body)
 ;;;
-;;; Architecture: this ACR green-actor front (lib/acr_http.aln) validates requests and queues them in one
+;;; Architecture: this ACR green-actor front (lib/acr_mods/acr_http.aln) validates requests and queues them in one
 ;;; batcher actor per model. A batcher sends a batch to the engine actor when the engine is idle and either the
 ;;; queue holds --max-batch-rows rows or its oldest request has waited --max-batch-delay-ms; it never merges more
 ;;; than --max-batch-rows rows, answers 429 once --max-queue-rows rows are queued and drops queued requests whose

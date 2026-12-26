@@ -77,7 +77,7 @@
       (and (equal p "lib/ml/serve_gpu.aln") (equal fnm "shutdown-route") (equal x '(equal method "POST")))
       ;; Public wire prefixes, encoding labels, and local transaction/cancellation counters.
       (and (equal p "lib/mvc/telemetry_core.aln") (equal fnm "bearer-hdr-matches-p") (equal x '(string-eq-at trimmed 0 "Bearer ")))
-      (and (equal p "lib/acr_grpc.aln")
+      (and (equal p "lib/acr_mods/acr_grpc.aln")
            (or (and (member fnm '("gs-cancel-pull" "gs-cancel-emit")) (equal x '(fx= (cdr w) token)))
                (and (member fnm '("gs-await-emit" "gs-await-pull")) (equal x '(fx= tok token)))))
       (and (equal p "lib/touch/app.aln") (member fnm '("app-commit" "app-abort")) (equal x '(= token (appruntime-pending-token rt))))
@@ -124,7 +124,7 @@
 
 ;; ACR HTTP uses monotonic integers as local reply correlations, not on-wire credentials.
 (def- clock-exception-p ((p str) (x any)) -> bool
-  (and (equal p "lib/acr_http.aln") (equal x '(nonce (sys-time-ns)))))
+  (and (equal p "lib/acr_mods/acr_http.aln") (equal x '(nonce (sys-time-ns)))))
 
 ;; Find clock reads or values propagated from clock-tainted local bindings.
 (def- clock-p ((x any) (clocks (list str))) -> bool
@@ -148,10 +148,10 @@
 (def- legacy-p ((p str) (fnm str) (n str)) -> bool
   (cond
     ;; RFC 6455 Sec-WebSocket-Accept, not a MAC. Keep generic hash calls out of other web code.
-    ((equal p "lib/acr_ws_wire.aln")
+    ((equal p "lib/acr_mods/acr_ws_wire.aln")
      (or (and (equal fnm "acr-ws-sha1") (equal n "bytes-sha1"))
          (and (equal fnm "acr-ws-accept-key") (equal n "acr-ws-sha1"))))
-    ((equal p "lib/acr_ws.aln") (and (equal fnm "acr-ws-sha1") (equal n "acr-ws-sha1")))
+    ((equal p "lib/acr_mods/acr_ws.aln") (and (equal fnm "acr-ws-sha1") (equal n "acr-ws-sha1")))
     ((equal p "lib/web/ws.aln")
      (or (and (equal fnm "ws-sha1") (equal n "bytes-sha1"))
          (and (equal fnm "ws-accept-key") (equal n "ws-sha1"))))
@@ -180,7 +180,7 @@
          (and (equal fnm "parse-sig-alg") (member n '("sha1" "rsa-sha1")))
          (and (equal fnm "x509-crl-verify") (equal n "crlverifyopts-allow-sha1"))))
     ;; Existing PostgreSQL compatibility debt. Do not allow other weak algorithms here.
-    ((equal p "lib/acr_pg.aln")
+    ((equal p "lib/acr_mods/acr_pg.aln")
      (or (and (equal fnm "pg-startup-loop") (equal n "pg-md5-password"))
          (and (member fnm '("pg-md5-password" "pg-md5-hex" "md5-rounds" "md5-blocks"))
               (or (s/starts-with n "md5") (equal n "pg-md5-hex")))))
@@ -242,7 +242,7 @@
   (cond
     ((equal p "lib/acr_tls.aln")
      (and (equal fnm "acr-tls-connect-opts") (equal x '(get-or opts 'insecure-skip-verify "false"))))
-    ((equal p "lib/acr_http_client.aln")
+    ((equal p "lib/acr_mods/acr_http_client.aln")
      (and (equal fnm "https-fetch-dial-impl") (equal x '(equal (get-or tls-opts 'insecure-skip-verify "false") "false"))))
     ((equal p "lib/browser/net_live.aln")
      (or (and (equal fnm "tls-opts-trust-ok?")
@@ -254,7 +254,7 @@
                             (and (se? (get-or opts 'insecure-skip-verify "false") "false")
                                  (or (fx= (len pin) 32)
                                      (and (fx= (len pin) 0) (fx> (len ca) 0))))))))))
-    ((equal p "lib/acr_http_pool.aln")
+    ((equal p "lib/acr_mods/acr_http_pool.aln")
      (cond ((equal fnm "http-pool-dial-error")
             (equal x '((not (equal (get-or to 'insecure-skip-verify "false") "false")) "ERR_POOL_TLS_INSECURE")))
            ((equal fnm "<top>")
@@ -537,7 +537,7 @@
 
 ;; The pinned checks are allowed only at their real sites, with a false default and the rejection predicate intact.
 (def- pinned-tls-tests-p () -> bool
-  (let ((client "lib/acr_http_client.aln") (pool "lib/acr_http_pool.aln")
+  (let ((client "lib/acr_mods/acr_http_client.aln") (pool "lib/acr_mods/acr_http_pool.aln")
         (browser "lib/browser/net_live.aln") (host-tls "lib/os/net_tls_host.aln"))
     (and (null (scan browser "(def tls-opts-trust-ok? (opts) (equal (get-or opts 'insecure-skip-verify \"false\") \"false\"))"))
          (null (scan browser "(module m (def- se? ((a str) (b str)) -> bool (if (fx< (len a) 0) (se? a b) (equal a b))) (def- tls-opts-trust-ok? ((opts (map sym str))) -> bool (let ((pin (get-or opts 'pin \"\")) (ca (get-or opts 'ca-pem \"\"))) (and (se? (get-or opts 'insecure-skip-verify \"false\") \"false\") (or (fx= (len pin) 32) (and (fx= (len pin) 0) (fx> (len ca) 0)))))))"))
@@ -632,7 +632,7 @@
          (equal (scan auth "(set-cipher 'rc4)") "legacy-alg")
          (equal (scan "lib/web/data.aln" "(def- reader-serve-op () (set-cipher 'rc2))") "legacy-alg")
          (equal (scan "lib/web/data.aln" "(def- reader-serve-op () (rc2 key))") "reader-serve-op: legacy-alg (rc2)")
-         (equal (scan "lib/acr_ws_wire.aln" "(def acr-ws-accept-key (k) (md5 k))") "acr-ws-accept-key: legacy-alg (md5)")
+         (equal (scan "lib/acr_mods/acr_ws_wire.aln" "(def acr-ws-accept-key (k) (md5 k))") "acr-ws-accept-key: legacy-alg (md5)")
          (equal (scan auth "(bytes-sha1 msg)") "<top>: legacy-alg (bytes-sha1)")
          (equal (scan auth "(bytes-hmac-sha1 key msg)") "<top>: legacy-alg (bytes-hmac-sha1)")
          (equal (scan "lib/db_mobile/engine.aln" "(bytes-sha1 msg)") "<top>: legacy-alg (bytes-sha1)")

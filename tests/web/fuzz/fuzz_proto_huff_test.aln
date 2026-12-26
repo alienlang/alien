@@ -1,5 +1,5 @@
 ;;; tests/web/fuzz/fuzz_proto_huff_test.aln -- Pure property-based & mutation fuzzer for AlienWeb codecs and middleware
-;;; Covers the RFC 7541 Huffman codec (lib/acr_huff.aln), auth/cookie/CORS/CSRF/BREACH/gzip middleware
+;;; Covers the RFC 7541 Huffman codec (lib/acr_mods/acr_huff.aln), auth/cookie/CORS/CSRF/BREACH/gzip middleware
 ;;; (lib/web/mw.aln), RPC projections (rpc_dsl), header/MIME/asset validation (types), and live DOM patches
 ;;; (live). Deterministic xorshift32 PRNG: every run is reproducible. (proto.aln needs !actors: see dst_chaos_test.)
 ;;; Run with:

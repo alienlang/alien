@@ -66,7 +66,7 @@ build/alien-surface from-aln path/to/file.aln --verify
 - **3-Layer Error Handling & Value Equality:**
   - Layer 1: Safe pure lookups (`get-or`, `vec-get-or`, `pvec-get-or`, `list-head-or`, `try-parse-lisp`).
   - Layer 2: Explicit `Option` / `Result` from [`lib/result.aln`](../../lib/result.aln) with `match` (or `let-result` / `let-some` from [`lib/macros.aln`](../../lib/macros.aln)).
-  - Layer 3: Reserve `error` + `xa-try` (`!try`), linear `O(N)` lexical cleanup (`defer` / `unwind-protect`), and ACR actor supervision (`start-supervisor-typed` in [`lib/acr_supervisor.aln`](../../lib/acr_supervisor.aln), avoiding `!dyn`) for coarse fault boundaries.
+  - Layer 3: Reserve `error` + `xa-try` (`!try`), linear `O(N)` lexical cleanup (`defer` / `unwind-protect`), and ACR actor supervision (`start-supervisor-typed` in [`lib/acr_mods/acr_supervisor.aln`](../../lib/acr_mods/acr_supervisor.aln), avoiding `!dyn`) for coarse fault boundaries.
   - Use `equal` for structural value equality across strings, BigInts, structs, and collections; use `=` / `fx=` strictly for numeric/fixnum equality and `f64=` for floats; never use pointer `eq` for value equality.
 
 ---
@@ -87,7 +87,7 @@ build/alien-surface from-aln path/to/file.aln --verify
   - For single-precision math and binary float codecs, reuse correctly-rounded [`lib/f32_math.aln`](../../lib/f32_math.aln) and the inline `f64->f32-bits` / `f32-bits->f64` intrinsics instead of slow `f64` conversions or C wrappers.
 - **Pure Multicore Parallelism & Green Actors:**
   - Use `par-let`, `pmap-vec`, and `pfold` for deterministic multicore CPU work (`--caps none`).
-  - Use `--acr` (`spawn`, `send`, `recv-match`, plus `start-supervisor-typed` from [`lib/acr_supervisor.aln`](../../lib/acr_supervisor.aln)) for high-concurrency I/O and services (see [`examples/web/starter_api.aln`](../../examples/web/starter_api.aln) and [`docs/concurrency-guide.md`](../../docs/concurrency-guide.md)).
+  - Use `--acr` (`spawn`, `send`, `recv-match`, plus `start-supervisor-typed` from [`lib/acr_mods/acr_supervisor.aln`](../../lib/acr_mods/acr_supervisor.aln)) for high-concurrency I/O and services (see [`examples/web/starter_api.aln`](../../examples/web/starter_api.aln) and [`docs/concurrency-guide.md`](../../docs/concurrency-guide.md)).
 - **Big-O Cliffs to Reject Immediately:**
   - Never build strings or lists inside a loop with repeated `cat` / `append` (`O(n^2)`); use `!strbuf` or reverse-cons (`O(n)`).
   - Never call `(len (map-keys m))` (`map-keys` sorts in `O(n log n)`); use `(len m)` (`O(1)`).

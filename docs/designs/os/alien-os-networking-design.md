@@ -80,7 +80,7 @@ Total lock order across AlienFS, AlienNet and HW-HAL, acquired strictly in ascen
 
 TLS 1.3 only (`tls_ver = 13`, `resumed = 0`, ALPN checked, `N5`) across modes `1 = CA`, `2 = CA+PIN`, `3 = PIN-only`, with optional hybrid PQ KEX (`kex_policy`).
 
-- **6.2 `host` Backend Adapter (Exact Read-Only Calls):** consumes `lib/acr_net.aln` and `lib/acr_tls.aln` strictly read-only (`CRYPTO_HITS = 0`), enforcing `K4` literal dialing and `K15` parsed-leaf key consistency between CertificateVerify and SAN/pin checks.
+- **6.2 `host` Backend Adapter (Exact Read-Only Calls):** consumes `lib/acr_mods/acr_net.aln` and `lib/acr_tls.aln` strictly read-only (`CRYPTO_HITS = 0`), enforcing `K4` literal dialing and `K15` parsed-leaf key consistency between CertificateVerify and SAN/pin checks.
 
 ### 6.3 Native TLS Prerequisite: `TlsSansIoPort` (Crypto-Owned Request)
 

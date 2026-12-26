@@ -1,5 +1,5 @@
 ;;; tests/acr/net/distribution/t_r12_acr_net_sup_cluster.aln -- R12 hardening & regression suite for
-;;; lib/acr_net.aln, lib/acr_supervisor.aln, and lib/acr_cluster.aln under --acr --strict-types.
+;;; lib/acr_mods/acr_net.aln, lib/acr_mods/acr_supervisor.aln, and lib/acr_mods/acr_cluster.aln under --acr --strict-types.
 ;;; Verifies:
 ;;;   Phase 1 (acr_net): RFC-1035 DNS parser hardening (forward pointer, self-loop, 2-node cycle,
 ;;;     >255B uncompressed & compressed names, truncated label, bogus NSCOUNT/ARCOUNT, truncated
@@ -91,7 +91,7 @@
       (drain-proc-loop h (cat acc ln "\n")))))
 
 ;; ============================================================================
-;; Phase 1: lib/acr_net.aln RFC-1035 DNS Parser & Input Hardening
+;; Phase 1: lib/acr_mods/acr_net.aln RFC-1035 DNS Parser & Input Hardening
 ;; ============================================================================
 
 ;; DNS reply header: txid, flags word, then QDCOUNT, ANCOUNT, NSCOUNT and ARCOUNT.
@@ -306,7 +306,7 @@
         t))))
 
 ;; ============================================================================
-;; Phase 2: lib/acr_supervisor.aln Validation, Teardown Order & Crash Loops
+;; Phase 2: lib/acr_mods/acr_supervisor.aln Validation, Teardown Order & Crash Loops
 ;; ============================================================================
 
 ;; Notices a stateful supervised worker sends its test driver: (w-up cid pid), (w-inc cid pid n), (w-val cid pid n).
@@ -568,7 +568,7 @@
     (test-phase2-crash-loop)))
 
 ;; ============================================================================
-;; Phase 3: lib/acr_cluster.aln TLS Framing, DoS Resilience & Registry Hardening
+;; Phase 3: lib/acr_mods/acr_cluster.aln TLS Framing, DoS Resilience & Registry Hardening
 ;; ============================================================================
 
 ;; Send n rapid raw TCP garbage probes to port to verify tls-accept-loop never exits on fast errors.

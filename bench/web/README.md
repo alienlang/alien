@@ -309,8 +309,8 @@ Measured on a Linux x86-64 host (`166` logical CPUs, commit `96257f686c`, backgr
 
 Optimizations behind this sweep (all general-purpose in `lib/`):
 - **HTTP/1.1 (`lib/web/server.aln`)**: 2-slot validated HTTP/1.1 header-block cache (accelerating multi-header keep-alive clients such as Go `net/http` in W6 as well as W1/W4/W8a), 7-byte SWAR target validation via `bytes-u56-at`, and direct non-pipelined flush.
-- **HTTP/2 (`lib/acr_h2.aln`, `lib/acr_h2_conn.aln`)**: single-slot HPACK response header cache on unchanged `HpackCtx`, direct small-body DATA framing bypassing pending-queue copies, and batched `H2SrvWriterEvs` coordinator notifications.
-- **HTTP/3 (`lib/acr_h3.aln`, `lib/acr_h3_qpack.aln`, `lib/web/h3_server.aln`)**: per-connection pooled request worker actors with verdict-synchronized mailbox hygiene (eliminating per-stream `spawn`/`monitor`/`DOWN` churn), static QPACK fast paths for `x-content-type-options` and `content-type`, in-place `!i64-vec` gate stats, and 7-byte SWAR target validation.
+- **HTTP/2 (`lib/acr_mods/acr_h2.aln`, `lib/acr_mods/acr_h2_conn.aln`)**: single-slot HPACK response header cache on unchanged `HpackCtx`, direct small-body DATA framing bypassing pending-queue copies, and batched `H2SrvWriterEvs` coordinator notifications.
+- **HTTP/3 (`lib/acr_mods/acr_h3.aln`, `lib/acr_mods/acr_h3_qpack.aln`, `lib/web/h3_server.aln`)**: per-connection pooled request worker actors with verdict-synchronized mailbox hygiene (eliminating per-stream `spawn`/`monitor`/`DOWN` churn), static QPACK fast paths for `x-content-type-options` and `content-type`, in-place `!i64-vec` gate stats, and 7-byte SWAR target validation.
 - **Live CDC & SSE (`lib/web/live.aln`, `lib/web/sse.aln`)**: zero-alloc SIMD `bytes-find-json-special` fast path and `strbuf-push-i64!` in `live-patch-encode-json`, plus cached O(N) SIMD EOL scanning in `sse-event-bytes`.
 
 ## Extended Results (prior quiet-host snapshot, median of 3 runs)

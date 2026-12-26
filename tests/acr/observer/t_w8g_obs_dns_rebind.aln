@@ -1,4 +1,4 @@
-;;; tests/acr/observer/t_w8g_obs_dns_rebind.aln -- Regression: lib/acr_observer.aln must refuse HTTP requests whose
+;;; tests/acr/observer/t_w8g_obs_dns_rebind.aln -- Regression: lib/acr_mods/acr_observer.aln must refuse HTTP requests whose
 ;;; Host header names a non-loopback host. Before the fix a DNS-rebinding page (Host: attacker.example)
 ;;; could read the dashboard HTML, including the embedded kill token, and every JSON API.
 ;;; Run: build/alien --acr --strict-types --lib-dir lib --lib-dir tests/acr --file tests/acr/observer/t_w8g_obs_dns_rebind.aln --bin /tmp/t

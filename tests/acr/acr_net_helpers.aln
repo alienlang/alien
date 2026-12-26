@@ -1,6 +1,6 @@
 ;;; tests/acr/acr_net_helpers.aln -- Shared TCP read helpers for ACR fixtures (not a fixture itself)
 ;;; Fixtures import the names they need unqualified, e.g. `(import acr_net_helpers :only (read-all))`. Helpers here need
-;;; only !io socket access through lib/acr_net.aln: no actors, links, monitors or subprocesses.
+;;; only !io socket access through lib/acr_mods/acr_net.aln: no actors, links, monitors or subprocesses.
 
 (module acr_net_helpers
   (import acr_net :as net)

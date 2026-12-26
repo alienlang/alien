@@ -471,7 +471,7 @@ outcomes instead of pinning unrelated constants. For these records, ACR means `t
 
 **DELETE** (710 lines). Anchor: `merge_idem` at line 158.
 
-- Target: `lib/acr_crdt.aln`.
+- Target: `lib/acr_mods/acr_crdt.aln`.
 - Existing check: `tests/acr/t40_acr_crdt_swim.aln`.
 - Merge and gossip cases exercise real replicas. A pointwise join law misses encoding and tombstones.
   Generate three histories, permute duplicate merges through encode/decode, and compare canonical visible
@@ -541,7 +541,7 @@ outcomes instead of pinning unrelated constants. For these records, ACR means `t
 - Target: `lib/acr_quic_cc.aln`.
 - Existing check: `tests/acr/net/quic/t38_acr_quic_h3.aln`.
 - H3 exchanges plus `t36_acr_h2.aln` cover protocols, not model transitions. Replay duplicate ACK/loss
-  against a sent-packet ledger; drive `lib/acr_h2_hpack.aln` through evict/reinsert and compare decoded
+  against a sent-packet ledger; drive `lib/acr_mods/acr_h2_hpack.aln` through evict/reinsert and compare decoded
   fields, beyond wire parsing.
 - References: `verify-acr`; `docs/acr.md:474`; `docs/designs/compiler/lean-provenance-audit.md:151`;
   `docs/designs/crypto/crypto-audit-scope.md:205`; `docs/designs/web/alien-web-design.md:19`;
@@ -551,7 +551,7 @@ outcomes instead of pinning unrelated constants. For these records, ACR means `t
 
 **DELETE** (915 lines). Anchor: `twiceMajorities` at line 55.
 
-- Target: `lib/acr_raft.aln`.
+- Target: `lib/acr_mods/acr_raft.aln`.
 - Existing check: `tests/acr/net/distribution/t35_acr_raft_kv.aln`.
 - The one-line `raft-majority` guard is not voter identity. Extend tie and large-tally tests across odd/even
   membership sizes, repeated votes, outsiders and configuration changes. Compare decisions to a distinct-voter
@@ -563,7 +563,7 @@ outcomes instead of pinning unrelated constants. For these records, ACR means `t
 
 **DELETE** (3,477 lines). Anchor: `recoverWal_chain` at line 573.
 
-- Target: `lib/acr_raft_store.aln`.
+- Target: `lib/acr_mods/acr_raft_store.aln`.
 - Existing check: `tests/acr/net/distribution/t_w11e_raft_wal_membership.aln`.
 - Snapshot, torn tail and membership tests exist. Cut each byte of a joint-configuration record and restart
   with and without a snapshot; compare committed prefix and active voters to a serial replay log.
@@ -574,7 +574,7 @@ outcomes instead of pinning unrelated constants. For these records, ACR means `t
 
 **DELETE** (1,214 lines). Anchor: `graph_progress_or_cleanup` at line 453.
 
-- Target: `lib/acr_session.aln`.
+- Target: `lib/acr_mods/acr_session.aln`.
 - Existing check: `tests/acr/lifecycle/t42_acr_sessions.aln`.
 - Session exchanges do not implement the abstract dual graph verbatim. Generate bounded send/receive/cancel
   traces with peer exit and a full queue; require exactly one result or close and no subsequent successful

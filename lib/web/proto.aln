@@ -1,6 +1,6 @@
 ;;; lib/web/proto.aln -- Session-typed ACR protocol descriptors for AlienWeb RPC, Live Views & Data
 ;;; 100% pure (--caps none --strict-types). Declares finite-state binary session protocols over
-;;; lib/acr_session.aln and verifies dual compatibility and deadlock freedom across all protocol roles.
+;;; lib/acr_mods/acr_session.aln and verifies dual compatibility and deadlock freedom across all protocol roles.
 
 (module web.proto
   (export

@@ -1,7 +1,7 @@
 ;;; bench/ml/infer/bench_openai_load.aln -- Pure-Alien Concurrent HTTP/1.1 + SSE OpenAI Load Client
 ;;;
 ;;; Drives a live OpenAI-compatible HTTP/SSE server over non-blocking ACR TCP sockets
-;;; (lib/acr_net.aln) and green actors (spawn/send/recv-match):
+;;; (lib/acr_mods/acr_net.aln) and green actors (spawn/send/recv-match):
 ;;;   workload-a       Interactive streaming concurrency sweep (C = 1,4,8,16,32,64)
 ;;;   workload-b       Shared 2K system-prompt radix prefix cache test (alias for workload-b-warm)
 ;;;   workload-b-warm  Shared 2K system-prompt radix prefix cache test (warm prime)
@@ -140,7 +140,7 @@
   (if (null xs) (vec) (apply vec xs)))
 
 ;; ============================================================================
-;; 2. Buffered Non-Blocking HTTP/1.1 + SSE Client over lib/acr_net.aln
+;; 2. Buffered Non-Blocking HTTP/1.1 + SSE Client over lib/acr_mods/acr_net.aln
 ;; ============================================================================
 
 ;; Writes all bytes of data to fd in 256 KiB chunks bounded by timeout-ms per chunk.
