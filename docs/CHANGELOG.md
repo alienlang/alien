@@ -6,6 +6,30 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Improved parallel multi-core scaling and throughput across `lib/ann/` (`ann.aln`, `ann_hnsw.aln`, `ann_pq.aln`,
+  `hnsw.aln`) with zero-box flat `f64-vec` `pmap-vec` handoff, up-front fast-fail query validation preserving exact
+  first-error order, zero-alloc in-place beam rescore/sort, L2-cache-adaptive certified AVX2 slab flat search with
+  scale-invariant Higham bounds (`n >= 1024`), up-front subsampled slab selectivity probing plus per-chunk tie-aware
+  retry/slab bailout (`1` query for chunks `< 16`, `2` for `>= 16`), and 0 `@opt-hot` fallbacks on x86-64 and
+  AArch64, held-out-validated plus selectivity-probed orthonormal subspace early-abandon for exact Cosine and Dot
+  top-k (restoring original L2 MGS acceptance and binary32 range gating with exact `f64` fallback on extreme-norm
+  queries), and new bit-exact `pq-search-batch-par` and `ivfpq-search-batch-par` entrypoints (tradeoff:
+  `bench/search/hnsw_alien.aln` `-O2` binary `523,904 -> 619,664 B`, `+95,760 B` / `+18.3%`). Interleaved 5-round
+  medians vs `471c84e931e3`: clustered 10k x 128d x 1k exact Cosine 3.15x/2.42x/2.41x and Dot 2.99x/2.67x/2.95x at
+  T1/T8/T16; 4,096 x 128d x 240 clustered Cosine/Dot 1.33x-2.28x on tight clusters and 1.00x-1.69x on uniform
+  `[0,1]` / biased batches; L2 noisy/uniform/large-k (`k=100`) neutral at 0.98x-1.01x; `ann.hnsw` flat search
+  2.12x-2.33x on clustered 5k x 128d Cosine and 2.03x-2.21x on L2 (T1/T8/T16), 2.28x/3.18x on 1e-3 small-scale L2,
+  1.22x-1.95x on 5k x 1536d uniform L2 (T1/T8/T16), 1.07x-1.11x on small `n=512, d=768` corpora (sparse +/-1 Cosine
+  1.10x at `nq=32` T8 and 1.07x at `nq=4` T1, clustered Cosine 1.11x at `nq=32` T8 via exact SIMD scan below
+  `n=1024`), and on tie-/duplicate-heavy `n=5k` shapes: 512 exact ties 1.14x-1.18x, 40 duplicated vectors
+  1.21x-1.26x, moderate `250 x 20` duplicates (`nq=64`) about 0.75x-1.2x depending on duplicate layout and dimension (`d=128`:
+  0.94x-1.24x T1, 0.97x-1.22x T8; `d=768`: 0.75x-1.03x T1, 0.71x-0.86x T8 where per-chunk fallback fires), and sparse +/-1 `d=768` 1.03x at `nq=64` T1 (with ~0.78x-0.90x on small/8-way sparse chunks when the
+  256-row probe passes and triggers per-chunk bailout); NaN query-0 parallel batches reject in 0.1 us (matching
+  base); `ann.hnsw` HNSW 5k x 128d x 500q neutral-to-faster at 0.95x-1.10x T1/T8; `ann.ann` HNSW 7.23x/9.83x,
+  `pq-search-batch-par` 5.06x/5.64x, and `ivfpq-search-batch-par` 7.64x/8.61x at T8/T16 vs T1, backed by end-to-end
+  naive `f64` oracle, extreme-norm, Cosine/Dot MGS and flat rounding/certificate mutation-killing (10/10 mutants
+  killed at `n >= 1024`), first-error-order, greedy tie-breaking, and bit-exact parity tests in
+  `tests/stdlib/data/ann_test.aln` and `tests/stdlib/text/search_test.aln`.
 - Optimized AArch64 post-RA peepholes and NZCV target-deadness guards: added stack-slot forwarding (`sm`), redundant zero/sign-extend elimination (`em`), gapped `STP`/`LDP` pairing with a unified `[x29, -24..8]` GC-header fence across both new and production passes (covering `-16/-24` and `-32/-24`), and `TBZ`/`TBNZ` bit-branch folding with `O(1)` `flag-m` fan-in and unified `xa-be-a64-peep-flag-tgt-dead-p` across all `src/be/a64/` NZCV consumers (`tests/multi_target/aarch64/a64_peep_opt_test.aln`).
 - Improved AArch64 instruction selection and branch/flag fusion: fused `l.sub` + `cmp 0` + branch/select into `SUBS` (preserving `Rn != 31` for `0 - imm` and exact live `l.sub` `csp-v1` anchors), lowered `ADD`/`SUB` shifted-register and `SXTW`/`UXTW` addressing modes, fused `CBNZ`/`CBZ`/`TBNZ`/`TBZ` and `c2hsel` `fcmp`/`bcond` with intact `imap` ranges, and expanded `CSEL`/`CSINC`/`CSINV`/`CSNEG` lowering (`tests/multi_target/aarch64/a64_isel_fusion_test.aln`).
 - Fixed the intermittent 2-vCPU `cap_tlb_shoot_sync` SMP deadlock and BSP idle starvation in AlienOS `unified_x64`: restored the `percpu[c].timer_on` check on `VEC_TIMER` (48) and ignore classification on `VEC_SPURIOUS` (255) in `kc3_kern_trap_id`, unconditionally suppressed and restored `percpu[me].timer_on` under `cli` inside `cap_tlb_shoot_sync`, and added the freestanding Typed Alien-S leaf `kc3_kern_yield_bsp_idle` (gated strictly on Capstone CPU 0 timer ticks) with deterministic ABI/disassembly and dispatcher regression coverage (`test_kabi.aln`, `os_wave19c_probe.aln` Case 12).

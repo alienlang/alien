@@ -1,6 +1,7 @@
 ;;; tests/stdlib/data/ann_test.aln -- Exact oracles, HNSW/PQ/IVF-PQ recall, filtering, tombstones, serialization & SHA-256 parity.
 (import result :as res)
 (import ann.ann :as ann)
+(import ann.ann_hnsw :as ah)
 (import data_test_helpers :as th)
 
 ;; Uniform f64 in (0, 1] derived from rng-step.
@@ -235,7 +236,7 @@
          (batch-no-deleted? idx bs (fx+ i 1)))))
 
 ;; Extracts query vector j (length dim) from flat queries slab.
-(def- slice-f32 ((src f32-vec) (off i64) (j i64) (dim i64) (out !f32-vec)) -> f32-vec
+(def- slice-f32 ((src f32-vec) (off i64) (j i64) (dim i64) (out !f32-vec)) -> !f32-vec
   (if (fx>= j dim) out (slice-f32 src off (fx+ j 1) dim (f32-vec-set out j (f32-vec-ref src (fx+ off j))))))
 
 ;; Tests HNSW incremental build via hnsw-build-empty + hnsw-insert.
@@ -551,12 +552,330 @@
                 "IVF-PQ offset=1000 & scale=1e-25 rerank recall >= 0.95")))
     (hash-batch hr1k-cos 0 (hash-batch ex1k-l2 0 (hash-batch ext-l2 0 146959810393466560)))))
 
+;; Fills a corpus with deliberate exact ties (8 identical pairs) for canonical (dist asc, id asc) parity checks.
+(def- fill-tie-corpus! ((i i64) (n i64) (d i64) (out !f32-vec)) -> f32-vec
+  (if (fx>= i n) out
+    (let* ((g (fx/ i 4))
+           (v (f64* (f64 (fx+ g 1)) 0.25)))
+      (fill-tie-corpus! (fx+ i 1) n d (f32-vec-set out (fx* i d) v)))))
+
+;; Checks canonical ascending (dist asc, id asc) ordering across all hits in row.
+(def- hits-canonical-order? ((row (vec ann/AnnHit)) (i i64)) -> bool
+  (if (fx>= (fx+ i 1) (len row)) t
+    (let* ((a (vec-ref row i)) (b (vec-ref row (fx+ i 1)))
+           (da (ann/annhit-dist a)) (db (ann/annhit-dist b)))
+      (and (or (f64< da db) (and (f64= da db) (< (ann/annhit-id a) (ann/annhit-id b))))
+           (hits-canonical-order? row (fx+ i 1))))))
+
+;; Writes constant value v across row r of flat f32-vec out[r*d..(r+1)*d).
+(def- fill-row-const! ((r i64) (d i64) (j i64) (v f64) (out !f32-vec)) -> !f32-vec
+  (if (fx>= j d) out (fill-row-const! r d (fx+ j 1) v (f32-vec-set out (fx+ (fx* r d) j) v))))
+
+;; Writes alternating +v / -v across row r of flat f32-vec out[r*d..(r+1)*d).
+(def- fill-row-alt! ((r i64) (d i64) (j i64) (v f64) (out !f32-vec)) -> !f32-vec
+  (if (fx>= j d) out
+    (fill-row-alt! r d (fx+ j 1) v (f32-vec-set out (fx+ (fx* r d) j) (if (fx= (fxand j 1) 0) v (f64- 0.0 v))))))
+
+;; Writes scaled copy sc * src[soff..soff+d) into row r of out.
+(def- fill-row-scaled! ((src f32-vec) (soff i64) (r i64) (d i64) (j i64) (sc f64) (out !f32-vec)) -> !f32-vec
+  (if (fx>= j d) out
+    (fill-row-scaled! src soff r d (fx+ j 1) sc
+      (f32-vec-set out (fx+ (fx* r d) j) (f64* sc (f32-vec-ref src (fx+ soff j)))))))
+
+;; Writes a 3-lane vector [a, b, c, 0...] into rows [r..hi) of out.
+(def- fill-rows-3! ((r i64) (hi i64) (d i64) (a f64) (b f64) (c f64) (out !f32-vec)) -> !f32-vec
+  (if (fx>= r hi) out
+    (let* ((o (fx* r d))
+           ((o0 !f32-vec) (fill-row-const! r d 0 0.0 out))
+           ((o1 !f32-vec) (f32-vec-set (f32-vec-set (f32-vec-set o0 o a) (fx+ o 1) b) (fx+ o 2) c)))
+      (fill-rows-3! (fx+ r 1) hi d a b c o1))))
+
+;; Adds bias to lane 0 of every row [r..n) in out.
+(def- add-lane0-bias! ((r i64) (n i64) (d i64) (bias f64) (out !f32-vec)) -> !f32-vec
+  (if (fx>= r n) out
+    (let ((o (fx* r d)))
+      (add-lane0-bias! (fx+ r 1) n d bias (f32-vec-set out o (f64+ (f32-vec-ref out o) bias))))))
+
+;; Writes constant value v into lanes [lo..hi) of row r in flat f32-vec out.
+(def- fill-row-span! ((r i64) (d i64) (lo i64) (hi i64) (v f64) (out !f32-vec)) -> !f32-vec
+  (if (fx>= lo hi) out (fill-row-span! r d (fx+ lo 1) hi v (f32-vec-set out (fx+ (fx* r d) lo) v))))
+
+;; Zeroes lanes [lo..d) across rows [r..n) so tight subspace corpora keep zero basis energy in orthogonal tail lanes.
+(def- zero-tail-lanes! ((r i64) (n i64) (d i64) (lo i64) (out !f32-vec)) -> !f32-vec
+  (if (fx>= r n) out (zero-tail-lanes! (fx+ r 1) n d lo (fill-row-span! r d lo d 0.0 out))))
+
+;; Writes a 2-lane vector (lane j1 = a, lane j2 = b, all other lanes 0) into rows [r..hi) of out.
+(def- fill-rows-2! ((r i64) (hi i64) (d i64) (j1 i64) (a f64) (j2 i64) (b f64) (out !f32-vec)) -> !f32-vec
+  (if (fx>= r hi) out
+    (let* ((o (fx* r d))
+           ((o0 !f32-vec) (fill-row-const! r d 0 0.0 out))
+           ((o1 !f32-vec) (f32-vec-set (f32-vec-set o0 (fx+ o j1) a) (fx+ o j2) b)))
+      (fill-rows-2! (fx+ r 1) hi d j1 a j2 b o1))))
+
+;; Fills n=4096 d=128 clustered corpus (cluster 0 = +1 on 0..95, clusters 1..7 = Gaussian; row 4094/4095 exact winners) killing BOTH M1 (p-safe upper bound) and M2 (p-safe lower bound) end-to-end.
+(def- mk-psafe-corpus ((s i64)) -> (tuple i64 f32-vec f32-vec)
+  (let* ((c0 (fill-gauss! 0 (fx* 8 128) s (f32-vec-make (fx* 8 128) 0.0)))
+         (ctrs (fill-row-span! 0 128 96 128 0.0 (fill-row-span! 0 128 0 96 1.0 (slice-f32 (cdr c0) 0 0 (fx* 8 128) (f32-vec-make (fx* 8 128) 0.0)))))
+         (dp (fill-clustered! ctrs 8 0 4096 0 128 0.10 (car c0) 0 (f32-vec-make (fx* 4096 128) 0.0)))
+         ((d0 !f32-vec) (slice-f32 (cdr dp) 0 0 (fx* 4096 128) (f32-vec-make (fx* 4096 128) 0.0)))
+         ;; Row 4094: +0.01 on 0..95 (u_0.x > 0 -> a2 = +inf -> pruned by M1!) and +1.0 on 96..127 (TRUE #1 winner for q0!).
+         ((d1 !f32-vec) (fill-row-span! 4094 128 96 128 1.0 (fill-row-span! 4094 128 0 96 0.01 d0)))
+         ;; Row 4095: exact +1.0 on 0..95, 0.0 on 96..127 (TRUE #1 winner for M2 subnormal query!).
+         (d4k (fill-row-span! 4095 128 96 128 0.0 (fill-row-span! 4095 128 0 96 1.0 d1)))
+         (qp (fill-clustered! ctrs 8 0 68 0 128 0.10 (car dp) 0 (f32-vec-make (fx* 68 128) 0.0))))
+    (vec (car qp) d4k (cdr qp))))
+
+;; Verifies MGS p-safe upper/lower bounds (4096x128 extreme -3e38/+3.4e38, -2.5e38 & subnormal), Cosine qinv/0.5, Dot 0.5/rpad, and uniform oracles.
+(def- test-subspace-mutation-and-extreme-oracles () -> bool
+  (let* ((lim (ann/default-ann-limits))
+         ;; 1. Opus M3 p-safe upper & lower bound end-to-end mutant killers (n=4096, d=128, nq=68).
+         (ps (mk-psafe-corpus 77101))
+         (d4k (at ps 1))
+         (q4k-base (at ps 2))
+         ((q0 !f32-vec) (slice-f32 q4k-base 0 0 (fx* 68 128) (f32-vec-make (fx* 68 128) 0.0)))
+         ;; Query 0: -3.0e38 on lanes 0..95 (u_0.q = -inf -> qp[0] = +inf), +3.4e38 on 96..127 -> row 4094 is TRUE #1!
+         ((q1 !f32-vec) (fill-row-span! 0 128 96 128 3.4e38 (fill-row-span! 0 128 0 96 -3.0e38 q0)))
+         ((q2 !f32-vec) (fill-row-scaled! d4k 0 1 128 0 -2.5e38 q1))
+         ;; Query 2: subnormal 1.4e-45 on lanes 0..95, 0 on 96..127 -> row 4095 is TRUE #1!
+         ((q3 !f32-vec) (fill-row-span! 2 128 96 128 0.0 (fill-row-span! 2 128 0 96 1.401298464324817e-45 q2)))
+         ((q4 !f32-vec) (fill-row-const! 3 128 0 1.0e-42 q3))
+         ((q5 !f32-vec) (fill-row-const! 4 128 0 3.0e38 q4))
+         ((q6 !f32-vec) (f32-vec-set (fill-row-const! 5 128 0 0.0 q5) (fx* 5 128) 1.401298464324817e-45))
+         ((q7 !f32-vec) (fill-row-scaled! q4k-base (fx* 6 128) 6 128 0 0.05 q6))
+         (qext (fill-row-scaled! q4k-base (fx* 7 128) 7 128 0 50.0 q7))
+         (ce1 (must-ok "cos-ext-1" (ann/ann-exact-topk-batch d4k 128 qext 10 'cosine lim)))
+         (ce4 (must-ok "cos-ext-4" (ann/ann-exact-topk-batch-par d4k 128 qext 10 'cosine lim 4)))
+         (_1 (check! (and (batch-bit-eq? ce1 ce4 0)
+                          (= (ann/annhit-id (vec-ref (vec-ref ce1 0) 0)) 4094)
+                          (= (ann/annhit-id (vec-ref (vec-ref ce1 2) 0)) 4095)
+                          (verify-batch-exact-oracle 1 ce1 d4k qext 4096 128 10 10 0)
+                          (verify-batch-exact-oracle 1 ce4 d4k qext 4096 128 10 10 0))
+               "Cosine MGS p-safe upper (-3e38/+3.4e38, -2.5e38, 3e38) & lower (1.4e-45, 1e-42) exact f64 oracle"))
+         ;; 1b. Pure biased 1 + 0.1*noise corpus (n=4096, d=128) with *-2.5e38 and subnormal queries vs f64 oracle.
+         (c1 (fill-row-const! 0 128 0 1.0 (f32-vec-make 128 0.0)))
+         (db1 (cdr (fill-clustered! c1 1 0 4096 0 128 0.10 77199 0 (f32-vec-make (fx* 4096 128) 0.0))))
+         ((qb0 !f32-vec) (slice-f32 (cdr (fill-clustered! c1 1 0 68 0 128 0.10 77299 0 (f32-vec-make (fx* 68 128) 0.0)))
+                           0 0 (fx* 68 128) (f32-vec-make (fx* 68 128) 0.0)))
+         ((qb1 !f32-vec) (fill-row-scaled! db1 0 0 128 0 -2.5e38 qb0))
+         (qbias (fill-row-scaled! db1 0 1 128 0 1.0e-42 qb1))
+         (cb1 (must-ok "cos-b1" (ann/ann-exact-topk-batch db1 128 qbias 10 'cosine lim)))
+         (cb4 (must-ok "cos-b4" (ann/ann-exact-topk-batch-par db1 128 qbias 10 'cosine lim 4)))
+         (_1b (check! (and (batch-bit-eq? cb1 cb4 0)
+                           (verify-batch-exact-oracle 1 cb1 db1 qbias 4096 128 4 10 0))
+                "Cosine 1+0.1*noise *-2.5e38 & subnormal exact f64 oracle"))
+         ;; 2. Tight 12-cluster Cosine MGS (n=2048, d=128, nq=96, lanes 0..63 active -> accepted by mgs-probe-ok? at T1 & T4):
+         ;;    Cluster 0 is 8*e_4 (exact basis direction in U); q1 kills Cosine 0.5 cert drop (row 1950);
+         ;;    q2 kills Cosine qperp2 drop (row 1951 orthogonal winner with negative subspace projection).
+         (c128p (fill-gauss! 0 (fx* 12 128) 77201 (f32-vec-make (fx* 12 128) 0.0)))
+         ((c128-0 !f32-vec) (zero-tail-lanes! 0 12 128 64 (slice-f32 (cdr c128p) 0 0 (fx* 12 128) (f32-vec-make (fx* 12 128) 0.0))))
+         (c128 (fill-rows-2! 0 1 128 4 8.0 120 0.0 c128-0))
+         (p128 (fill-clustered! c128 12 0 2048 0 128 0.05 (car c128p) 0 (f32-vec-make (fx* 2048 128) 0.0)))
+         (q128p (fill-clustered! c128 12 0 96 0 128 0.05 (car p128) 0 (f32-vec-make (fx* 96 128) 0.0)))
+         (dbase (zero-tail-lanes! 0 2048 128 64 (slice-f32 (cdr p128) 0 0 (fx* 2048 128) (f32-vec-make (fx* 2048 128) 0.0))))
+         (qbase (zero-tail-lanes! 0 96 128 64 (slice-f32 (cdr q128p) 0 0 (fx* 96 128) (f32-vec-make (fx* 96 128) 0.0))))
+         ((dc0 !f32-vec) (slice-f32 dbase 0 0 (fx* 2048 128) (f32-vec-make (fx* 2048 128) 0.0)))
+         ((dc1 !f32-vec) (fill-rows-3! 0 20 128 1.0 1.0 1.0e-5 dc0))
+         ((dc2 !f32-vec) (fill-rows-3! 1950 1951 128 1.0 1.0 0.0 dc1))
+         (dc (fill-rows-2! 1951 1952 128 4 -0.6 120 2.0 dc2))
+         ((qc0 !f32-vec) (slice-f32 qbase 0 0 (fx* 96 128) (f32-vec-make (fx* 96 128) 0.0)))
+         ((qc1 !f32-vec) (fill-rows-3! 1 2 128 1.0 0.0 0.0 qc0))
+         (qc (fill-rows-2! 2 3 128 4 1.0 120 2.0 qc1))
+         (c05-1 (must-ok "c05-1" (ann/ann-exact-topk-batch dc 128 qc 10 'cosine lim)))
+         (c05-4 (must-ok "c05-4" (ann/ann-exact-topk-batch-par dc 128 qc 10 'cosine lim 4)))
+         (_2 (check! (and (batch-bit-eq? c05-1 c05-4 0)
+                          (= (ann/annhit-id (vec-ref (vec-ref c05-1 1) 0)) 1950)
+                          (= (ann/annhit-id (vec-ref (vec-ref c05-1 2) 0)) 1951)
+                          (verify-batch-exact-oracle 1 c05-1 dc qc 2048 128 5 10 0))
+               "Cosine MGS 0.5 cert (row 1950) & qperp2 pad (row 1951) exact oracle"))
+         ;; 3. Tight 12-cluster Dot MGS (n=2048, d=128, nq=96 -> accepted by mgs-probe-ok? at T1 & T4):
+         ;;    q1 kills Dot 0.5->1.0 negative-dot bug (row 1950); q2 kills dropping the query residual term (row 1951);
+         ;;    dot-rpad is a conservative rounding safety margin.
+         ((dp0 !f32-vec) (add-lane0-bias! 0 2048 128 6.0 (slice-f32 dbase 0 0 (fx* 2048 128) (f32-vec-make (fx* 2048 128) 0.0))))
+         ((dp1 !f32-vec) (fill-rows-3! 1950 1951 128 3.5 0.0 0.0 dp0))
+         ((dp2 !f32-vec) (fill-rows-2! 1951 1952 128 4 -2.0 120 8.0 dp1))
+         (dpos (f32-vec-set dp2 (fx* 1951 128) 6.0))
+         ((qn0 !f32-vec) (slice-f32 qbase 0 0 (fx* 96 128) (f32-vec-make (fx* 96 128) 0.0)))
+         ((qn1 !f32-vec) (fill-rows-3! 1 2 128 -5.0 0.0 0.0 qn0))
+         (qneg (fill-rows-2! 2 3 128 4 1.0 120 8.0 qn1))
+         (dn1 (must-ok "dn1" (ann/ann-exact-topk-batch dpos 128 qneg 10 'dot lim)))
+         (dn4 (must-ok "dn4" (ann/ann-exact-topk-batch-par dpos 128 qneg 10 'dot lim 4)))
+         (_3 (check! (and (batch-bit-eq? dn1 dn4 0)
+                          (= (ann/annhit-id (vec-ref (vec-ref dn1 1) 0)) 1950)
+                          (f64> (ann/annhit-dist (vec-ref (vec-ref dn1 1) 0)) 0.0)
+                          (= (ann/annhit-id (vec-ref (vec-ref dn1 2) 0)) 1951)
+                          (verify-batch-exact-oracle 2 dn1 dpos qneg 2048 128 6 10 0))
+               "Dot MGS 0.5 neg-dot (row 1950) & query residual term (row 1951) exact oracle"))
+         ;; 4. Uniform random corpus matches naive f64 oracle across Cosine and Dot.
+         (du (fill-gauss! 0 (fx* 2048 128) 77301 (f32-vec-make (fx* 2048 128) 0.0)))
+         (qu (fill-gauss! 0 (fx* 68 128) (car du) (f32-vec-make (fx* 68 128) 0.0)))
+         (uc1 (must-ok "uc1" (ann/ann-exact-topk-batch (cdr du) 128 (cdr qu) 10 'cosine lim)))
+         (uc4 (must-ok "uc4" (ann/ann-exact-topk-batch-par (cdr du) 128 (cdr qu) 10 'cosine lim 4)))
+         (ud1 (must-ok "ud1" (ann/ann-exact-topk-batch (cdr du) 128 (cdr qu) 10 'dot lim)))
+         (ud4 (must-ok "ud4" (ann/ann-exact-topk-batch-par (cdr du) 128 (cdr qu) 10 'dot lim 4)))
+         (_4 (check! (and (batch-bit-eq? uc1 uc4 0) (batch-bit-eq? ud1 ud4 0)
+                          (verify-batch-exact-oracle 1 uc4 (cdr du) (cdr qu) 2048 128 4 10 0)
+                          (verify-batch-exact-oracle 2 ud4 (cdr du) (cdr qu) 2048 128 4 10 0))
+               "uniform Cosine/Dot non-MGS path matches naive f64 oracle")))
+    t))
+
+;; Direct unit checks on ann-par-chunks, flat f64-vec pack/unpack handoff, run-exact-f64 max-l fallback, and HNSW tie order.
+(def- test-par-helper-units () -> bool
+  (let* ((_pc (check! (and (fx= (ah/ann-par-chunks 100 32) 16)
+                           (fx= (ah/ann-par-chunks 5 16) 5)
+                           (fx= (ah/ann-par-chunks 100 0) 1))
+                "ann-par-chunks clamps to min(total, 16, max(1, threads))"))
+         ;; Pack/unpack round-trip preserving exact f64->bits (negative, zero, subnormal, large).
+         (r0 (vec (ann/make-annhit 7 -12.5) (ann/make-annhit 42 1.401298464324817e-45)))
+         (r1 (vec (ann/make-annhit 0 0.0)))
+         (r2 (vec (ann/make-annhit 999 1.0e120) (ann/make-annhit 1000 3.25)))
+         (rstr 5)
+         (p0 (ah/ann-pack-hits-list! (list r0 r1) 0 -1 2 rstr (f64-vec-make (fx* 2 rstr) 0.0)))
+         (p1 (ah/ann-pack-hits-list! (list r2) 0 -1 2 rstr (f64-vec-make rstr 0.0)))
+         (unp (ah/ann-unpack-hits-all (vec p0 p1) 0 2 0 rstr 0 (vec-make 3 (vec))))
+         (_pu (check! (batch-bit-eq? (vec r0 r1 r2) unp 0) "ann-pack/unpack flat f64-vec bit-exact round-trip"))
+         ;; Small n=32 exact-f64 flat handoff + tight max-lanes non-flat fallback (verifies max-l threading).
+         (d32 (cdr (fill-gauss! 0 (fx* 32 16) 88101 (f32-vec-make (fx* 32 16) 0.0))))
+         (q17 (cdr (fill-gauss! 0 (fx* 17 16) 88102 (f32-vec-make (fx* 17 16) 0.0))))
+         (lim (ann/default-ann-limits))
+         (tight (ann/ann-limits 1000 64 60 64 64 1048576))
+         (ef-1 (must-ok "ef-1" (ann/ann-exact-topk-batch d32 16 q17 6 'cosine lim)))
+         (ef-4 (must-ok "ef-4" (ann/ann-exact-topk-batch-par d32 16 q17 6 'cosine lim 4)))
+         (ef-t (must-ok "ef-t" (ann/ann-exact-topk-batch-par d32 16 q17 6 'cosine tight 4)))
+         (_ef (check! (and (batch-bit-eq? ef-1 ef-4 0) (batch-bit-eq? ef-1 ef-t 0)
+                           (verify-batch-exact-oracle 1 ef-4 d32 q17 32 16 5 6 0))
+                "run-exact-f64 flat handoff & tight max-l fallback match naive oracle"))
+         ;; Canonical (dist asc, id asc) tie-order check on ann_hnsw (kills insert-hit-pair! reversed tie bug).
+         (dtie (fill-tie-corpus! 0 32 8 (f32-vec-make (fx* 32 8) 0.0)))
+         (qtie (fill-tie-corpus! 0 13 8 (f32-vec-make (fx* 13 8) 0.0)))
+         (htie (must-ok "htie" (ann/hnsw-build dtie 8 (ann/hnsw-config 'l2 8 32 32 42))))
+         (ht1 (must-ok "ht1" (ann/hnsw-search-batch htie qtie 8 32)))
+         (ht4 (must-ok "ht4" (ann/hnsw-search-batch-par htie qtie 8 32 4)))
+         (_ht (check! (and (batch-bit-eq? ht1 ht4 0)
+                           (hits-canonical-order? (vec-ref ht1 0) 0)
+                           (hits-canonical-order? (vec-ref ht4 0) 0)
+                           (= (ann/annhit-id (vec-ref (vec-ref ht1 0) 0)) 0)
+                           (= (ann/annhit-id (vec-ref (vec-ref ht1 0) 1)) 1)
+                           (= (ann/annhit-id (vec-ref (vec-ref ht1 0) 2)) 2)
+                           (= (ann/annhit-id (vec-ref (vec-ref ht1 0) 3)) 3))
+                "ann_hnsw insert-hit-pair! preserves canonical (dist asc, id asc) tie order")))
+    t))
+
+;; Checks T=1 == T=4 == T=8 == T=32 bit-exact parity for HNSW, Exact (L2/Cos/Dot), PQ, and IVF-PQ plus edge cases.
+(def- test-par-parity-suite () -> bool
+  (let* ((lim (ann/default-ann-limits))
+         ;; Clustered n=2048, d=64, nq=67 (non-multiple-of-8, >= 64 -> triggers MGS ProjChunk on L2, Cosine, and Dot!).
+         (cp (fill-gauss! 0 (fx* 8 64) 99101 (f32-vec-make (fx* 8 64) 0.0)))
+         (p2k (fill-clustered! (cdr cp) 8 0 2048 0 64 0.45 (car cp) 0 (f32-vec-make (fx* 2048 64) 0.0)))
+         (q67p (fill-clustered! (cdr cp) 8 0 67 0 64 0.50 (car p2k) 0 (f32-vec-make (fx* 67 64) 0.0)))
+         (d2k (cdr p2k)) (q37 (cdr q67p))
+         (q1 (slice-f32 q37 0 0 64 (f32-vec-make 64 0.0)))
+         (q0 (f32-vec-make 0 0.0))
+         (q13 (slice-f32 q37 0 0 (fx* 13 64) (f32-vec-make (fx* 13 64) 0.0)))
+         (qnan13 (f32-vec-set (slice-f32 q13 0 0 (fx* 13 64) (f32-vec-make (fx* 13 64) 0.0)) (fx* 11 64) (f64/ 0.0 0.0)))
+         ;; Exact top-k T=1 vs T=4/8/32 across L2, Cosine, Dot (non-mult-8, nq=1, nq=0, k=0 err, k>n, ties, NaN).
+         (ex-l2-1 (must-ok "ex-l2-1" (ann/ann-exact-topk-batch d2k 64 q37 10 'l2 lim)))
+         (ex-l2-4 (must-ok "ex-l2-4" (ann/ann-exact-topk-batch-par d2k 64 q37 10 'l2 lim 4)))
+         (ex-l2-8 (must-ok "ex-l2-8" (ann/ann-exact-topk-batch-par d2k 64 q37 10 'l2 lim 8)))
+         (ex-l2-32 (must-ok "ex-l2-32" (ann/ann-exact-topk-batch-par d2k 64 q37 10 'l2 lim 32)))
+         (ex-c-1 (must-ok "ex-c-1" (ann/ann-exact-topk-batch d2k 64 q37 10 'cosine lim)))
+         (ex-c-4 (must-ok "ex-c-4" (ann/ann-exact-topk-batch-par d2k 64 q37 10 'cosine lim 4)))
+         (ex-c-8 (must-ok "ex-c-8" (ann/ann-exact-topk-batch-par d2k 64 q37 10 'cosine lim 8)))
+         (ex-d-1 (must-ok "ex-d-1" (ann/ann-exact-topk-batch d2k 64 q37 10 'dot lim)))
+         (ex-d-4 (must-ok "ex-d-4" (ann/ann-exact-topk-batch-par d2k 64 q37 10 'dot lim 4)))
+         (ex-d-8 (must-ok "ex-d-8" (ann/ann-exact-topk-batch-par d2k 64 q37 10 'dot lim 8)))
+         (_1 (check! (and (batch-bit-eq? ex-l2-1 ex-l2-4 0) (batch-bit-eq? ex-l2-1 ex-l2-8 0)
+                          (batch-bit-eq? ex-l2-1 ex-l2-32 0)
+                          (batch-bit-eq? ex-c-1 ex-c-4 0) (batch-bit-eq? ex-c-1 ex-c-8 0)
+                          (batch-bit-eq? ex-d-1 ex-d-4 0) (batch-bit-eq? ex-d-1 ex-d-8 0))
+               "par exact L2/Cosine/Dot subspace T1==T4==T8==T32"))
+         ;; Verify exact Cosine and Dot subspace answers against naive f64 oracle on 5 queries.
+         (_1b (check! (and (verify-batch-exact-oracle 1 ex-c-8 d2k q37 2048 64 5 10 0)
+                           (verify-batch-exact-oracle 2 ex-d-8 d2k q37 2048 64 5 10 0))
+                "par exact Cosine/Dot subspace matches naive f64 oracle"))
+         ;; Small corpus n=5, k=12 (k > n) and ties corpus n=32 across all 3 metrics.
+         (d5 (slice-f32 d2k 0 0 (fx* 5 64) (f32-vec-make (fx* 5 64) 0.0)))
+         (dtie (fill-tie-corpus! 0 32 8 (f32-vec-make (fx* 32 8) 0.0)))
+         (qtie (fill-tie-corpus! 0 13 8 (f32-vec-make (fx* 13 8) 0.0)))
+         (_2 (check! (and (fx= (len (must-ok "ex-q0" (ann/ann-exact-topk-batch-par d5 64 q0 5 'l2 lim 8))) 0)
+                          (res/err-p (ann/ann-exact-topk-batch-par d5 64 q13 0 'l2 lim 8))
+                          (batch-bit-eq? (must-ok "ex-kgt-1" (ann/ann-exact-topk-batch d5 64 q13 12 'cosine lim))
+                                         (must-ok "ex-kgt-8" (ann/ann-exact-topk-batch-par d5 64 q13 12 'cosine lim 8)) 0)
+                          (batch-bit-eq? (must-ok "ex-q1-1" (ann/ann-exact-topk-batch d5 64 q1 4 'dot lim))
+                                         (must-ok "ex-q1-8" (ann/ann-exact-topk-batch-par d5 64 q1 4 'dot lim 8)) 0)
+                          (batch-bit-eq? (must-ok "ex-t-l2-1" (ann/ann-exact-topk-batch dtie 8 qtie 6 'l2 lim))
+                                         (must-ok "ex-t-l2-8" (ann/ann-exact-topk-batch-par dtie 8 qtie 6 'l2 lim 8)) 0)
+                          (batch-bit-eq? (must-ok "ex-t-c-1" (ann/ann-exact-topk-batch dtie 8 qtie 6 'cosine lim))
+                                         (must-ok "ex-t-c-8" (ann/ann-exact-topk-batch-par dtie 8 qtie 6 'cosine lim 8)) 0)
+                          (batch-bit-eq? (must-ok "ex-t-d-1" (ann/ann-exact-topk-batch dtie 8 qtie 6 'dot lim))
+                                         (must-ok "ex-t-d-8" (ann/ann-exact-topk-batch-par dtie 8 qtie 6 'dot lim 8)) 0))
+               "par exact edge cases (nq=0, k=0, k>n, nq=1, ties)"))
+         ;; HNSW T1 == T4 == T8 == T32 across L2, Cosine, Dot, tombstones, k>n, nq=0, nq=1, NaN in tail chunk.
+         (d300 (slice-f32 d2k 0 0 (fx* 300 64) (f32-vec-make (fx* 300 64) 0.0)))
+         (hl2 (must-ok "p-hl2" (ann/hnsw-build d300 64 (ann/hnsw-config 'l2 8 64 32 42))))
+         (hcos (must-ok "p-hcos" (ann/hnsw-build d300 64 (ann/hnsw-config 'cosine 8 64 32 42))))
+         (hdot (must-ok "p-hdot" (ann/hnsw-build d300 64 (ann/hnsw-config 'dot 8 64 32 42))))
+         (h5 (must-ok "p-h5" (ann/hnsw-build d5 64 (ann/hnsw-config 'l2 4 16 16 42))))
+         (h0 (must-ok "p-h0" (ann/hnsw-build-empty 64 (ann/hnsw-config 'l2 4 16 16 42))))
+         (hdel (must-ok "p-hdel" (ann/hnsw-delete (must-ok "p-hd0" (ann/hnsw-delete h5 0)) 2)))
+         (_3 (check! (and (batch-bit-eq? (must-ok "hl2-1" (ann/hnsw-search-batch hl2 q37 10 32))
+                                         (must-ok "hl2-4" (ann/hnsw-search-batch-par hl2 q37 10 32 4)) 0)
+                          (batch-bit-eq? (must-ok "hl2-1b" (ann/hnsw-search-batch hl2 q37 10 32))
+                                         (must-ok "hl2-8" (ann/hnsw-search-batch-par hl2 q37 10 32 8)) 0)
+                          (batch-bit-eq? (must-ok "hl2-1c" (ann/hnsw-search-batch hl2 q37 10 32))
+                                         (must-ok "hl2-32" (ann/hnsw-search-batch-par hl2 q37 10 32 32)) 0)
+                          (batch-bit-eq? (must-ok "hc-1" (ann/hnsw-search-batch hcos q37 10 32))
+                                         (must-ok "hc-8" (ann/hnsw-search-batch-par hcos q37 10 32 8)) 0)
+                          (batch-bit-eq? (must-ok "hd-1" (ann/hnsw-search-batch hdot q37 10 32))
+                                         (must-ok "hd-8" (ann/hnsw-search-batch-par hdot q37 10 32 8)) 0)
+                          (fx= (len (must-ok "hq0" (ann/hnsw-search-batch-par hl2 q0 5 16 8))) 0)
+                          (res/err-p (ann/hnsw-search-batch-par hl2 q13 0 16 8))
+                          (batch-bit-eq? (must-ok "hq1-1" (ann/hnsw-search-batch hl2 q1 5 16))
+                                         (must-ok "hq1-8" (ann/hnsw-search-batch-par hl2 q1 5 16 8)) 0)
+                          (batch-bit-eq? (must-ok "hkgt-1" (ann/hnsw-search-batch h5 q13 12 16))
+                                         (must-ok "hkgt-8" (ann/hnsw-search-batch-par h5 q13 12 16 8)) 0)
+                          (batch-bit-eq? (must-ok "hdel-1" (ann/hnsw-search-batch hdel q13 12 16))
+                                         (must-ok "hdel-8" (ann/hnsw-search-batch-par hdel q13 12 16 8)) 0)
+                          (batch-bit-eq? (must-ok "h0-1" (ann/hnsw-search-batch h0 q13 5 16))
+                                         (must-ok "h0-8" (ann/hnsw-search-batch-par h0 q13 5 16 8)) 0)
+                          (equal (ann/hnsw-search-batch hl2 qnan13 5 16)
+                                 (ann/hnsw-search-batch-par hl2 qnan13 5 16 8)))
+               "par HNSW T1==T4==T8==T32 & edge cases"))
+         ;; PQ & IVF-PQ parallel parity (PQ16 bucketed + general PQ + IVF-PQ + rerank + edges).
+         (pq16 (must-ok "p-pq16" (ann/pq-build d300 64 (ann/pq-config 16 256 4 42))))
+         (pq8 (must-ok "p-pq8" (ann/pq-build d300 64 (ann/pq-config 8 32 4 42))))
+         (ivf (must-ok "p-ivf" (ann/ivfpq-build d300 64 (ann/ivfpq-config 8 8 32 4 4 42))))
+         (_4 (check! (and (batch-bit-eq? (must-ok "pq16-1" (ann/pq-search-batch pq16 q37 10 0))
+                                         (must-ok "pq16-8" (ann/pq-search-batch-par pq16 q37 10 0 8)) 0)
+                          (batch-bit-eq? (must-ok "pq16r-1" (ann/pq-search-batch pq16 q37 10 24))
+                                         (must-ok "pq16r-4" (ann/pq-search-batch-par pq16 q37 10 24 4)) 0)
+                          (batch-bit-eq? (must-ok "pq8-1" (ann/pq-search-batch pq8 q13 10 20))
+                                         (must-ok "pq8-8" (ann/pq-search-batch-par pq8 q13 10 20 8)) 0)
+                          (batch-bit-eq? (must-ok "pq-q1-1" (ann/pq-search-batch pq8 q1 10 0))
+                                         (must-ok "pq-q1-8" (ann/pq-search-batch-par pq8 q1 10 0 8)) 0)
+                          (fx= (len (must-ok "pq-q0" (ann/pq-search-batch-par pq8 q0 10 0 8))) 0)
+                          (res/err-p (ann/pq-search-batch-par pq8 q13 0 0 8))
+                          (res/err-p (ann/pq-search-batch-par pq8 q13 5 0 0))
+                          (batch-bit-eq? (must-ok "ivf-1" (ann/ivfpq-search-batch ivf q37 10 4 0))
+                                         (must-ok "ivf-4" (ann/ivfpq-search-batch-par ivf q37 10 4 0 4)) 0)
+                          (batch-bit-eq? (must-ok "ivfr-1" (ann/ivfpq-search-batch ivf q37 10 4 24))
+                                         (must-ok "ivfr-8" (ann/ivfpq-search-batch-par ivf q37 10 4 24 8)) 0)
+                          (batch-bit-eq? (must-ok "ivf-q1-1" (ann/ivfpq-search-batch ivf q1 10 4 0))
+                                         (must-ok "ivf-q1-8" (ann/ivfpq-search-batch-par ivf q1 10 4 0 8)) 0)
+                          (fx= (len (must-ok "ivf-q0" (ann/ivfpq-search-batch-par ivf q0 10 4 0 8))) 0)
+                          (res/err-p (ann/ivfpq-search-batch-par ivf q13 0 4 0 8))
+                          (res/err-p (ann/ivfpq-search-batch-par ivf q13 5 4 0 0)))
+               "par PQ & IVF-PQ T1==T4==T8 & edge cases"))
+         (_5 (test-par-helper-units))
+         (_6 (test-subspace-mutation-and-extreme-oracles)))
+    t))
+
 ;; Runs all exact, HNSW, PQ, IVF-PQ, and extreme-conditioning oracle suites and emits a deterministic parity digest.
 (def main () -> str
   (let* ((he (test-exact-suite))
          (hr (test-hnsw-suite))
          (pr (test-pq-suite))
          (hc (test-conditioning-suite))
+         (_par (test-par-parity-suite))
          (dig (mix (mix (mix he (at hr 0)) (at pr 0)) hc)))
     (cat "ANN_ORACLES_OK digest=" (str dig)
          " hnsw_gauss=" (fmt4 (at hr 1))

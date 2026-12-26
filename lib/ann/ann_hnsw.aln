@@ -19,6 +19,7 @@
           ann-row-norm2-f64 ann-build-slab ann-qform ann-qform-into!
           ann-exact-dist-slab ann-exact-l2-at ann-exact-dot-at
           ann-sort-hits ann-rng-step ann-rng-unit ann-ln ann-chunk-ranges
+          ann-par-chunks ann-pack-hits-list! ann-unpack-hits-all
           HnswConfig make-hnswconfig hnswconfig-p
           hnswconfig-metric hnswconfig-m hnswconfig-ef-construction
           hnswconfig-ef-search hnswconfig-seed hnswconfig-limits
@@ -734,6 +735,42 @@
     (let ((nc (imin total (imax 1 chunks))))
       (if (fx<= total 0) (vec) (chunk-ranges-loop total nc 0 0 nil))))
 
+  ;; Clamps requested worker count to active pool width (<= 16) and item count to avoid excess scratch allocs.
+  (def ann-par-chunks ((total i64) (threads i64)) -> i64
+    (imin total (imin 16 (imax 1 threads))))
+
+  ;; Packs a list of (vec AnnHit) rows into one flat f64-vec (stride = 1 + 2*ki; slot 0 = row length) for pmap-vec.
+  (def ann-pack-hits-list! ((xs (list (vec AnnHit))) (q i64) (j i64) (ki i64) (rstr i64) (out !f64-vec)) -> f64-vec
+    (if (null xs) out
+      (let* ((hs (car xs)) (lim (imin ki (len hs))) (base (fx* q rstr)))
+        (cond
+          ((fx< j 0) (ann-pack-hits-list! xs q 0 ki rstr (f64-vec-set out base (f64 lim))))
+          ((fx>= j lim) (ann-pack-hits-list! (cdr xs) (fx+ q 1) -1 ki rstr out))
+          (t
+           (let ((h (vec-ref hs j)) (oo (fx+ (fx+ base 1) (fxshl j 1))))
+             (ann-pack-hits-list! xs q (fx+ j 1) ki rstr
+               (f64-vec-set (f64-vec-set out oo (f64 (annhit-id h))) (fx+ oo 1) (annhit-dist h)))))))))
+
+  ;; Unpacks one query row of cnt (id, dist) pairs from flat[base+1..base+1+2*cnt) into (vec AnnHit).
+  (def- unpack-annhits-row ((flat &f64-vec) (base i64) (j i64) (cnt i64) (out (!vec AnnHit))) -> (vec AnnHit)
+    (if (fx>= j cnt) out
+      (let ((o (fx+ (fx+ base 1) (fxshl j 1))))
+        (unpack-annhits-row flat base (fx+ j 1) cnt
+          (vec-set out j (make-annhit (f64->int (f64-vec-ref flat o)) (f64-vec-ref flat (fx+ o 1))))))))
+
+  ;; Unpacks worker flat f64-vec chunks (stride = 1 + 2*ki; slot 0 = row length) into final (vec (vec AnnHit)).
+  (def ann-unpack-hits-all ((parts (vec f64-vec)) (w i64) (nw i64) (q i64) (rstr i64) (off i64)
+                            (out (!vec (vec AnnHit)))) -> (vec (vec AnnHit))
+    (if (fx>= w nw) out
+      (let* ((flat (vec-ref parts w))
+             (m (fx/ (f64-vec-len flat) rstr)))
+        (if (fx>= q m)
+          (ann-unpack-hits-all parts (fx+ w 1) nw 0 rstr (fx+ off m) out)
+          (let* ((base (fx* q rstr))
+                 (cnt (f64->int (f64-vec-ref flat base)))
+                 (row (unpack-annhits-row flat base 0 cnt (vec-make cnt (make-annhit 0 0.0)))))
+            (ann-unpack-hits-all parts w nw (fx+ q 1) rstr off (vec-set out (fx+ off q) row)))))))
+
   ;; 2. HNSW configuration and index validation
 
   ;; Default HNSW configuration ('l2, M=16, ef_construction=128, ef_search=64, deterministic seed).
@@ -1441,6 +1478,46 @@
                         (res/Err "hnsw: query scratch exceeds AnnLimits max-lanes")
                         (res/Ok (search-one-hits sc query qn2 ki efi ccap (car lay) (cdr lay)))))))))))))))
 
+  ;; Inserts one exact (dist, id) pair into sorted scratch slice s[2..2+2*p) in canonical (dist asc, id asc) order.
+  (def- insert-hit-pair! ((s !f64-vec) (p i64) (dist f64) (id i64)) -> !f64-vec
+    (if (fx<= p 0)
+      (f64-vec-set (f64-vec-set s 2 dist) 3 (f64 id))
+      (let* ((po (fx+ 2 (fxshl (fx- p 1) 1)))
+             (dp (f64-vec-ref s po))
+             (ip (f64->int (f64-vec-ref s (fx+ po 1)))))
+        (if (or (f64< dist dp) (and (f64= dist dp) (fx< id ip)))
+          (let ((no (fx+ po 2)))
+            (insert-hit-pair! (f64-vec-set (f64-vec-set s no dp) (fx+ no 1) (f64 ip)) (fx- p 1) dist id))
+          (let ((no (fx+ po 2)))
+            (f64-vec-set (f64-vec-set s no dist) (fx+ no 1) (f64 id)))))))
+
+  ;; Refines top-k beam hits in exact f64 and insertion-sorts (dist, id) into s[2..2+2*got), storing got in s[0].
+  (def- rescore-sort-beam! ((s !f64-vec) (sc SearchCtx) (queries f32-vec) (qoff i64) (qn2 f64)
+                            (j i64) (k i64)) -> !f64-vec
+    (if (fx>= j k)
+      (f64-vec-set s 0 (f64 j))
+      (let ((key (f64-vec-ref s (fx+ 524 (fx* 2 j)))))
+        (if (not (f64< key 1.0e299))
+          (f64-vec-set s 0 (f64 j))
+          (let* ((id (f64->int (f64-vec-ref s (fx+ 525 (fx* 2 j)))))
+                 (dist (search-exact-dist sc queries qoff qn2 id)))
+            (rescore-sort-beam! (insert-hit-pair! s j dist id) sc queries qoff qn2 (fx+ j 1) k))))))
+
+  ;; Materializes sorted (dist, id) pairs from s[2..2+2*cnt) into a compact (vec AnnHit) with zero list churn.
+  (def- pairs-to-annhits ((s &f64-vec) (j i64) (cnt i64) (out (!vec AnnHit))) -> (vec AnnHit)
+    (if (fx>= j cnt) out
+      (let ((o (fx+ 2 (fxshl j 1))))
+        (pairs-to-annhits s (fx+ j 1) cnt
+          (vec-set out j (make-annhit (f64->int (f64-vec-ref s (fx+ o 1))) (f64-vec-ref s o)))))))
+
+  ;; Copies sorted (dist, id) pairs from s[2..2+2*cnt) into flat worker buffer out[base+1..base+1+2*cnt) as (id, dist).
+  (def- copy-pairs-flat! ((s &f64-vec) (j i64) (cnt i64) (base i64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= j cnt) out
+      (let ((so (fx+ 2 (fxshl j 1)))
+            (oo (fx+ (fx+ base 1) (fxshl j 1))))
+        (copy-pairs-flat! s (fx+ j 1) cnt base
+          (f64-vec-set (f64-vec-set out oo (f64-vec-ref s (fx+ so 1))) (fx+ oo 1) (f64-vec-ref s so))))))
+
   ;; Extracts query i's top-k sorted hits from borrowed scratch s without consuming affine ownership.
   (def- extract-chunk-hits ((s &f64-vec) (sc SearchCtx) (queries f32-vec) (qnorms f64-vec)
                             (i i64) (d i64) (k i64) (j i64) (hacc (list AnnHit))) -> (vec AnnHit)
@@ -1459,10 +1536,44 @@
                           (eu u8-vec) (tmp i32-vec) (acc (list (vec AnnHit)))) -> (list (vec AnnHit))
     (if (fx>= i hi)
       (reverse acc)
-      (let* (((qb1 !f32-vec) (search-qform-into! sc queries (fx* i d) (f64-vec-ref qnorms i) qbuf))
-             ((s1 !f64-vec) (search-one-beam s sc qb1 k ef ccap tb sl eu tmp))
-             (hits (extract-chunk-hits s1 sc queries qnorms i d k 0 nil)))
-        (search-chunk-loop s1 qb1 sc queries qnorms (fx+ i 1) hi d k ef ccap tb sl eu tmp (cons hits acc)))))
+      (let* ((qoff (fx* i d))
+             (qn2 (f64-vec-ref qnorms i))
+             ((qb1 !f32-vec) (search-qform-into! sc queries qoff qn2 qbuf))
+             ((s1 !f64-vec) (search-one-beam s sc qb1 k ef ccap tb sl eu tmp)))
+        (if (fx<= k 250)
+          (let* (((s2 !f64-vec) (rescore-sort-beam! s1 sc queries qoff qn2 0 k))
+                 (got (f64->int (f64-vec-ref s2 0)))
+                 (hits (pairs-to-annhits s2 0 got (vec-make got (make-annhit 0 0.0)))))
+            (search-chunk-loop s2 qb1 sc queries qnorms (fx+ i 1) hi d k ef ccap tb sl eu tmp (cons hits acc)))
+          (let ((hits (extract-chunk-hits s1 sc queries qnorms i d k 0 nil)))
+            (search-chunk-loop s1 qb1 sc queries qnorms (fx+ i 1) hi d k ef ccap tb sl eu tmp (cons hits acc)))))))
+
+  ;; Runs queries[lo..hi) in parallel worker with inline query validation and zero-box flat f64-vec packing.
+  (def- search-chunk-flat-loop! ((s !f64-vec) (qbuf !f32-vec) (idx HnswIndex) (sc SearchCtx) (queries f32-vec)
+                                 (lo i64) (i i64) (hi i64) (d i64) (k i64) (ef i64) (ccap i64) (tb i64) (sl i64)
+                                 (rstr i64) (eu u8-vec) (tmp i32-vec) (out !f64-vec)) -> f64-vec
+    (if (fx>= i hi)
+      out
+      (let* ((qoff (fx* i d))
+             (qn2 (validate-query-code idx queries qoff)))
+        (if (f64< qn2 0.0)
+          (f64-vec-make 1 qn2)
+          (let* (((qb1 !f32-vec) (search-qform-into! sc queries qoff qn2 qbuf))
+                 ((s1 !f64-vec) (search-one-beam s sc qb1 k ef ccap tb sl eu tmp))
+                 ((s2 !f64-vec) (rescore-sort-beam! s1 sc queries qoff qn2 0 k))
+                 (got (f64->int (f64-vec-ref s2 0)))
+                 (base (fx* (fx- i lo) rstr))
+                 ((o1 !f64-vec) (copy-pairs-flat! s2 0 got base (f64-vec-set out base (f64 got)))))
+            (search-chunk-flat-loop! s2 qb1 idx sc queries lo (fx+ i 1) hi d k ef ccap tb sl rstr eu tmp o1))))))
+
+  ;; Scans worker flat outputs in chunk order and returns the first validation error code (< 0.0) or 0.0 if all ok.
+  (def- first-flat-err ((parts (vec f64-vec)) (w i64) (nw i64)) -> f64
+    (if (fx>= w nw)
+      0.0
+      (let ((flat (vec-ref parts w)))
+        (if (and (fx= (f64-vec-len flat) 1) (f64< (f64-vec-ref flat 0) 0.0))
+          (f64-vec-ref flat 0)
+          (first-flat-err parts (fx+ w 1) nw)))))
 
   ;; Flattens chunk result lists into one contiguous (vec (vec AnnHit)).
   (def- flatten-hit-chunks ((parts (vec (list (vec AnnHit)))) (i i64) (n i64)
@@ -1475,7 +1586,7 @@
   (def- empty-batch-hits ((nq i64) (acc (list (vec AnnHit)))) -> (vec (vec AnnHit))
     (if (fx<= nq 0) (apply vec acc) (empty-batch-hits (fx- nq 1) (cons (vec) acc))))
 
-  ;; Executes validated batch search either serially (threads <= 1) or across pmap-vec chunks (bit-exact).
+  ;; Executes validated batch search either serially (threads <= 1) or across flat f64-vec pmap-vec chunks (bit-exact).
   (def- hnsw-batch-core ((idx HnswIndex) (queries f32-vec) (k int) (ef int) (threads int))
       -> (res/Result (vec (vec AnnHit)) str)
     (if (not (hnsw-index-valid? idx))
@@ -1485,6 +1596,7 @@
              (n (ann-fix (hnswindex-n idx)))
              (live (ann-fix (hnswindex-live-count idx)))
              (max-ef (ann-fix (annlimits-max-ef lim)))
+             (max-l (ann-fix (annlimits-max-lanes lim)))
              (qtot (f32-vec-len queries)))
         (cond
           ((not (fx= (fxmod qtot d) 0)) (res/Err "hnsw: queries length not divisible by dim"))
@@ -1492,40 +1604,65 @@
           ((not (ann-in-range? ef 1 max-ef)) (res/Err "hnsw: ef out of allowed range"))
           ((not (ann-in-range? threads 1 256)) (res/Err "hnsw: threads out of allowed range"))
           (t
-           (let ((nq (fx/ qtot d)))
-             (if (fx= nq 0)
-               (res/Ok (vec))
-               (match (validate-query-batch idx queries 0 nq d (f64-vec-make nq 0.0))
-                 ((res/Err e) (res/Err e))
-                 ((res/Ok qnorms)
-                  (if (or (fx= n 0) (fx= live 0))
-                    (res/Ok (empty-batch-hits nq nil))
-                    (let* ((ki (imin (ann-fix k) live))
-                           (efi (imin max-ef (imax ki (ann-fix ef))))
-                           (has-del (fx< live n))
-                           (skip (if has-del (hnswindex-deleted idx) (u8-vec-make 0 0)))
-                           (ccap (if has-del (imin n (imax (fx* efi 4) 1024)) (fx* efi 2)))
-                           (lay (scratch-layout efi ccap 1))
-                           (sc (make-search-ctx idx skip))
-                           (nt (ann-fix threads)))
+           (let ((nq (fx/ qtot d))
+                 (nt (ann-fix threads)))
+             (cond
+               ((fx= nq 0) (res/Ok (vec)))
+               ((or (fx= n 0) (fx= live 0))
+                (match (validate-query-batch idx queries 0 nq d (f64-vec-make nq 0.0))
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok _) (res/Ok (empty-batch-hits nq nil)))))
+               (t
+                (let* ((ki (imin (ann-fix k) live))
+                       (efi (imin max-ef (imax ki (ann-fix ef))))
+                       (has-del (fx< live n))
+                       (skip (if has-del (hnswindex-deleted idx) (u8-vec-make 0 0)))
+                       (ccap (if has-del (imin n (imax (fx* efi 4) 1024)) (fx* efi 2)))
+                       (lay (scratch-layout efi ccap 1))
+                       (sc (make-search-ctx idx skip)))
+                  (if (fx> (scratch-lanes n (cdr lay)) max-l)
+                    (match (validate-query-batch idx queries 0 nq d (f64-vec-make nq 0.0))
+                      ((res/Err e) (res/Err e))
+                      ((res/Ok _) (res/Err "hnsw: query scratch exceeds AnnLimits max-lanes")))
+                    (let* ((nc (if (or (fx<= nt 1) (fx<= nq 1)) 1 (ann-par-chunks nq nt)))
+                           (rstr (fx+ 1 (fxshl ki 1)))
+                           (max-m (fx+ (fx/ nq nc) 1))
+                           (use-flat (and (fx> nc 1) (fx<= ki 250) (ann-fits-mul? max-m rstr max-l))))
                       (cond
-                        ((fx> (scratch-lanes n (cdr lay)) (ann-fix (annlimits-max-lanes lim)))
-                         (res/Err "hnsw: query scratch exceeds AnnLimits max-lanes"))
-                        ((or (fx<= nt 1) (fx<= nq 1))
-                         (res/Ok (apply vec (search-chunk-loop (make-scratch n (cdr lay))
-                                              (f32-vec-make (searchctx-stride sc) 0.0) sc queries qnorms
-                                              0 nq d ki efi ccap (car lay) (cdr lay)
-                                              (u8-vec-make 0 0) (i32-vec-make 1 0) nil))))
-                        (t
-                         (let* ((ranges (ann-chunk-ranges nq nt))
+                        (use-flat
+                         (let* ((ranges (ann-chunk-ranges nq nc))
                                 (parts (pmap-vec
-                                         (lambda ((rg (pair i64 i64))) -> (list (vec AnnHit))
-                                           (search-chunk-loop (make-scratch n (cdr lay))
-                                             (f32-vec-make (searchctx-stride sc) 0.0) sc queries qnorms
-                                             (car rg) (cdr rg) d ki efi ccap (car lay) (cdr lay)
-                                             (u8-vec-make 0 0) (i32-vec-make 1 0) nil))
-                                         ranges)))
-                           (res/Ok (flatten-hit-chunks parts 0 (len parts) nil))))))))))))))))
+                                         (lambda ((rg (pair i64 i64))) -> f64-vec
+                                           (let* ((lo (car rg)) (hi (cdr rg)) (m (fx- hi lo)))
+                                             (search-chunk-flat-loop! (make-scratch n (cdr lay))
+                                               (f32-vec-make (searchctx-stride sc) 0.0) idx sc queries
+                                               lo lo hi d ki efi ccap (car lay) (cdr lay) rstr
+                                               (u8-vec-make 0 0) (i32-vec-make 1 0)
+                                               (f64-vec-make (fx* m rstr) 0.0))))
+                                         ranges))
+                                (ec (first-flat-err parts 0 (len parts))))
+                           (cond
+                             ((f64= ec -1.0) (res/Err "hnsw: non-finite query entry"))
+                             ((f64= ec -2.0) (res/Err "hnsw: query magnitude exceeds f32 norm range"))
+                             (t (res/Ok (ann-unpack-hits-all parts 0 (len parts) 0 rstr 0 (vec-make nq (vec))))))))
+                        (t
+                         (match (validate-query-batch idx queries 0 nq d (f64-vec-make nq 0.0))
+                           ((res/Err e) (res/Err e))
+                           ((res/Ok qnorms)
+                            (if (fx<= nc 1)
+                              (res/Ok (apply vec (search-chunk-loop (make-scratch n (cdr lay))
+                                                   (f32-vec-make (searchctx-stride sc) 0.0) sc queries qnorms
+                                                   0 nq d ki efi ccap (car lay) (cdr lay)
+                                                   (u8-vec-make 0 0) (i32-vec-make 1 0) nil)))
+                              (let* ((ranges (ann-chunk-ranges nq nc))
+                                     (parts (pmap-vec
+                                              (lambda ((rg (pair i64 i64))) -> (list (vec AnnHit))
+                                                (search-chunk-loop (make-scratch n (cdr lay))
+                                                  (f32-vec-make (searchctx-stride sc) 0.0) sc queries qnorms
+                                                  (car rg) (cdr rg) d ki efi ccap (car lay) (cdr lay)
+                                                  (u8-vec-make 0 0) (i32-vec-make 1 0) nil))
+                                              ranges)))
+                                (res/Ok (flatten-hit-chunks parts 0 (len parts) nil)))))))))))))))))))
 
   ;; Single-threaded batch HNSW search reusing one generation-stamped scratch across all queries.
   (def hnsw-search-batch ((idx HnswIndex) (queries f32-vec) (k int) (ef int))
