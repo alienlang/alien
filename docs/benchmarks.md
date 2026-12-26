@@ -254,26 +254,25 @@ Best round time (median of 5 runs on a 192-vCPU AMD EPYC Genoa KVM guest) reache
 
 ### 3.1 Alien vs. Rattle (`anthropics/rattle`) Head-to-Head Scorecard
 
-Full methodology, per-row hardware counters, and disassembly-grounded root causes: **[`bench/rattle/README.md`](../bench/rattle/README.md)** · **[`bench/rattle/results.json`](../bench/rattle/results.json)** (Alien `-O2` vs [`anthropics/rattle`](https://github.com/anthropics/rattle) `-O3 --whole-program --no-fallback` including proved AVX2/AVX-512 `verdict` builds on pinned AMD EPYC 9654 Genoa).
+Full methodology, per-row hardware counters, and disassembly-grounded root causes: **[`bench/rattle/README.md`](../bench/rattle/README.md)** | **[`bench/rattle/results.json`](../bench/rattle/results.json)** (Alien `-O2` vs [`anthropics/rattle`](https://github.com/anthropics/rattle) `-O3 --whole-program --no-fallback` including proved AVX2/AVX-512 `verdict` builds on pinned AMD EPYC 9654 Genoa).
 
 <p align="center">
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/lang/rattle-awfy-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/lang/rattle-awfy-light.svg"><img src="assets/bench/lang/rattle-awfy-light.svg" alt="Alien vs Rattle: AWFY 14/14 (1.603x Faster Geomean)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/lang/rattle-awfy-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/lang/rattle-awfy-light.svg"><img src="assets/bench/lang/rattle-awfy-light.svg" alt="Alien vs Rattle: AWFY 14/14 (1.772x Faster Geomean)" width="390"></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/lang/rattle-toolchain-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/lang/rattle-toolchain-light.svg"><img src="assets/bench/lang/rattle-toolchain-light.svg" alt="Alien vs Rattle: Toolchain, Binary Size, Self-Compile and Core Systems" width="390"></picture>
 </p>
 
-- **Current Canonical Tally (`63` canonical rows across 5 categories; sweep-or-ceiling policy; `zlib` Alien rows refreshed on `51d2c3c6fd` against recorded Rattle reference medians on the same host/protocol and live `c_libz`):** **39 `#1 vs Rattle`**, **2 `Tie (hardware ceiling)`**, and **22 `Active WIP (optimization in progress)`**.
-- **Category 1: AWFY 14/14 (`11 #1`, `3 Active WIP`, `1.603x` faster geomean vs Rattle best; `1.647x` GCC, `1.812x` Clang, `2.056x` Rust):**
-  - **Wins (`#1 vs Rattle`):** `Richards`, `DeltaBlue`, `NBody`, `Mandelbrot`, `Sieve`, `Queens`, `Permute`, `Towers`, `Bounce`, `List`, `Storage` (plus anti-constant-folding control variant `PermuteNoFold`, excluded from canonical 14/63 totals).
-  - **Trailing (`Active WIP (optimization in progress)`):** `CD`, `Havlak`, `Json`.
-- **Category 2: Alien Mesh Ray Tracer (`3/3 = 100% #1 vs Rattle and C`):** `bvh_torus_1t`, `mesh_render_640x480_1t`, and `mesh_render_640x480_8t` (`7.18x` 8-core scaling).
-- **Category 3: Core Systems & Stdlib Micros (`8 #1`, `0 Tie`, `3 Active WIP`):**
+- **Current Canonical Tally (`63` canonical rows across 5 categories; sweep-or-ceiling policy; 44 live-remeasured rows refreshed on `8cc959a085b` against recorded Rattle reference medians on the same host/protocol plus live interleaved `zlib` controls, 19 unmeasured/missing-harness rows preserved untouched from the baseline capture):** **47 `#1 vs Rattle`**, **2 `Tie (hardware ceiling)`**, and **14 `Active WIP (optimization in progress)`** (`+8` live `#1` flips, `0` regressions vs Dec-23 `39 / 2 / 22`).
+- **Category 1: AWFY 14/14 (`14/14 #1` 100% sweep, `0 Active WIP`, `1.772x` faster geomean vs Rattle best; `1.785x` `rattle_plain`, `1.931x` `rattle_rustdialect`, `1.821x` GCC, `2.003x` Clang, `2.273x` Rust):**
+  - **Wins (`#1 vs Rattle`):** All 14 workloads (`Richards`, `DeltaBlue`, `NBody`, `Mandelbrot`, `Sieve`, `Queens`, `Permute`, `Towers`, `Bounce`, `List`, `Storage`, `CD`, `Havlak`, `Json`; anti-constant-folding control variant `PermuteNoFold` reuses the live `Permute` Alien measurement and is excluded from canonical 14/63 totals).
+- **Category 2: Alien Mesh Ray Tracer (`3/3 = 100% #1 vs Rattle and C`, baseline capture):** `bvh_torus_1t`, `mesh_render_640x480_1t`, and `mesh_render_640x480_8t` (`7.18x` 8-core scaling).
+- **Category 3: Core Systems & Stdlib Micros (`8 #1`, `0 Tie`, `3 Active WIP`, baseline capture):**
   - **Wins (`#1 vs Rattle`):** `fib42`, `int_loop`, `vec_i32`, `sort_i64`, `text_i64`, `sha256_2m`, `json_xlang`, `sexp_audit`.
-  - **Trailing (`Active WIP (optimization in progress)`):** `vec_f64_scalar`, `vec_f64_simd`, `hashmap_u64`.
-- **Category 4: Rattle Flagship Examples (`10 #1`, `1 Tie`, `14 Active WIP`):**
-  - `exprc` (**`2/2 #1`**), `rounding` (`Tie`), `zlib` (`8/18 #1` vs Rattle; side by side **`11/18 #1`** vs pure Rattle `rattle_faster` and **`8/18 #1`** vs AVX-512 `asm fn` `rattle_asm`, `18/18` faster than `c_libz`; Alien uses **2.9x-7.0x** lower peak RSS), and `ray_tracer` (`4` `Active WIP` vs 8-wide AVX2 ray-packet BVH8).
-- **Category 5: Compiler, Binary Size, Startup & Self-Compile (`7 #1`, `1 Tie`, `2 Active WIP`):**
-  - **Wins & Tie:** Stripped `empty`/`hello` binaries (**5.54x** / **6.88x** smaller: `9.8` / `9.9 KB` vs `54.3` / `67.8 KB`), cold release compile `hello` (**3.97x** 8T / **4.27x** 1T faster) & `fib42` (**4.39x** faster), Stage-3 self-compile fixed point (**17.59 s** wall under default ~4-core parallel M4b vs Rattle 24-thread **48.0 s** = **2.73x** faster wall time; **70.42 s** 1-core pinned CPU time; **3.14x** smaller compiler binary), `startup_hello`, and `startup_empty` (`Tie`).
-  - **Trailing (`Active WIP (optimization in progress)`):** `compile_json_xlang` and `compile_awfy_all14`.
+  - **Trailing (`Active WIP (optimization in progress)`):** `vec_f64_scalar`, `vec_f64_simd`, `hashmap_u64` (held conservatively in WIP pending harness check-in).
+- **Category 4: Rattle Flagship Examples (`15 #1`, `1 Tie`, `9 Active WIP`):**
+  - `exprc` (**`2/2 #1`**, baseline capture), `rounding` (`Tie`, baseline capture), `ray_tracer` (**`4/4 #1` 100% sweep** over Rattle AVX2 and AVX-512 on `stairs`/`town` 1T and 8T), and `zlib` (**`9/18 #1`** vs Rattle / AVX-512 `asm fn`, **`13/18 #1`** vs pure Rattle `rattle_faster`, `18/18` faster than `c_libz` at `4.85x` geomean; Alien uses **2.9x-7.0x** lower peak RSS).
+- **Category 5: Compiler, Binary Size, Startup & Self-Compile (`7 #1`, `1 Tie`, `2 Active WIP`; 8 rows live-remeasured, `compile_fib42` and `compile_json_xlang` preserved from the baseline capture):**
+  - **Wins & Tie:** Stripped `empty`/`hello` binaries (**5.56x** / **6.91x** smaller: `9,752` / `9,816 B` vs `54,264` / `67,848 B`), cold release compile `hello` (**6.68x** 8T / **7.17x** 1T faster) & `fib42` (**4.39x** faster, baseline capture), Stage-3 self-compile fixed point (**17.361 s** wall under default parallel M4b at `460%` median CPU util vs Rattle 24-thread **48.0 s** = **2.76x** faster wall time; **82.127 s** 1-core pinned CPU time; **2.46x** smaller compiler binary), `startup_hello`, and `startup_empty` (`Tie`).
+  - **Trailing (`Active WIP (optimization in progress)`):** `compile_json_xlang` (baseline capture) and `compile_awfy_all14`.
 
 ## 4. Concurrency Comparison (`--acr`, 6 Languages)
 
