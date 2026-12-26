@@ -619,10 +619,6 @@
 ;; Pinned exact-form public bytes-byte exemptions (0 Lane 4 secret debt; every count ratcheted).
 (def- bytes-byte-pin-specs () -> (list PinSpec)
   (list
-    ;; Public ASCII hex tail-byte helpers in lib/crypto.aln (ed-expand-seed / hkdf-sha512-loop fixed in Lane 4).
-    (ps "bb:crypto:hex-enc-c1" "bytes-byte" "lib/crypto.aln" "hex-encode-loop" '(bytes-byte c1) 1)
-    (ps "bb:crypto:hex-enc-c0" "bytes-byte" "lib/crypto.aln" "hex-encode-loop" '(bytes-byte c0) 1)
-    (ps "bb:crypto:hex-dec" "bytes-byte" "lib/crypto.aln" "hex-decode-loop" '(bytes-byte (fxor (fxshl hi 4) lo)) 1)
     ;; Public HKDF block counter (1..255).
     (ps "bb:crypto_wl:hkdf-i" "bytes-byte" "lib/crypto_wl.aln" "hkdf-sha384-loop" '(bytes-byte i) 1)
     ;; Public ML-DSA matrix coordinates, parameter indices, and context length.
