@@ -1,4 +1,4 @@
-;;; examples/alien_os/hal/t0_freestanding_leaves.aln -- Bare-metal T0 (embedded-min) HW-HAL leaves.
+;;; examples/alien_os/hal/t0_freestanding_leaves.als -- Bare-metal T0 (embedded-min) HW-HAL leaves.
 ;;;
 ;;; Freestanding Typed Alien-S driver and proven-policy leaves for x86-64-none and aarch64-none:
 ;;;   - UART (16550 + PL011), GPIO (PL061), Monotonic Time / PL031 RTC / AOSTP1 TimePage seqlock,

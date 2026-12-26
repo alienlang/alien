@@ -1,4 +1,4 @@
-;;; examples/alien_os/boot_stage1/stage1_kvm_vmm_sys.aln -- Zero-libc Typed Alien-S Linux syscall
+;;; examples/alien_os/boot_stage1/stage1_kvm_vmm_sys.als -- Zero-libc Typed Alien-S Linux syscall
 ;;; leaves for the Stage 1 /dev/kvm VMM: ioctl, openat, and a handler-free SIGALRM boot watchdog.
 ;;;
 ;;; Built with `build/alien --alien-s --target x86-64-linux --allow-syscall` and verified with

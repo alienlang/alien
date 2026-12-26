@@ -1179,7 +1179,7 @@
        (let* ((out-dir (map-get-or opts "out-dir" ""))
               (has-a64-od (objdump-supports-a64-p (get tools "objdump-a64")))
               (unpriv-src (cat (forms-to-src (hl/hal-leaf-mmio-src)) "\n"
-                               (read-file "examples/alien_os/hal/t0_freestanding_leaves.aln")))
+                               (read-file "examples/alien_os/hal/t0_freestanding_leaves.als")))
               (x64-priv-src (forms-to-src (append (hl/hal-leaf-pkt-layout-src)
                                                   (drop-def-by-name (hl/hal-leaf-x64-priv-src) "hal_busop_exec_x64"))))
               (a64-priv-src (forms-to-src (append (hl/hal-leaf-pkt-layout-src)
