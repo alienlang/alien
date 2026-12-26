@@ -1417,6 +1417,12 @@ test-ml-serve: build/alien build/alien-run build/alien-ir-verify $(ML_DLPACK_LIV
 		PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir bench/ml/vlm --lib-dir tests/ml/vlm tests/ml/vlm/run_a100_abba_test.aln; \
 	fi
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir bench/ml/embed --lib-dir tests/ml/embed tests/ml/embed/bench_online_http_test.aln
+	@set -eu; $(SCRIPT_CACHE_SH); \
+	if [ -n "$(DARWIN_HOST)" ]; then \
+		echo "[SKIP] test-ml-serve: Gate A of AlienEmbed needs Linux"; \
+	else \
+		PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir bench/ml/diffusion --lib-dir bench/ml/embed --lib-dir tests/ml/embed tests/ml/embed/gate_a_parity_test.aln; \
+	fi
 	@set -eu; $(SCRIPT_CACHE_SH); P=$(ML_CC_PARSE_Q); \
 	if [ "$(ML_CAN_BUILD_ML_RT_LIB)" = "err" ]; then \
 		printf '[FAIL] test-ml-serve: invalid CC: %s\n' "$${P#ERR:}" >&2; \

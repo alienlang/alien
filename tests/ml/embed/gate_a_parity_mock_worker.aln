@@ -1,0 +1,70 @@
+;;; tests/ml/embed/gate_a_parity_mock_worker.aln -- python3 of gate_a_parity_test.aln: takes the arguments of
+;;; bench/ml/embed/gate_a_parity.py and writes the same files without PyTorch. Tokens are the bytes of a text, and
+;;; embeddings come from mock-row. AE_GATE_LOG gets one line per run, and AE_GATE_LOG.dir the work directory.
+;;; AE_GATE_FAULT=worker exits with status 3, short writes too few references, and ref-nan puts a NaN into the BF16 ones.
+;;; zero-ref writes zeros as BF16 references.
+;;; blank, one-token, short-text and extra write blank token lines, lines with one token, only 1023 tokens of the third
+;;; text, and a fourth line. killed ends every run with SIGKILL after all files are complete.
+
+(import gate_a_parity_mock_core :as mock)
+(import sh :as sh)
+(import str :as s)
+
+(type StrList (list str))
+
+(def- byte-words ((text str) (i i64) (acc StrList)) -> StrList
+  (if (fx< i 0) acc (byte-words text (fx- i 1) (cons (str (byte text i)) acc))))
+
+(def- token-lines ((texts StrList) (acc StrList)) -> StrList
+  (if (null texts)
+    (reverse acc)
+    (token-lines (cdr texts) (cons (cat (string-join (byte-words (car texts) (fx- (len (car texts)) 1) nil) " ") "\n") acc))))
+
+(def- push-ids ((words StrList) (sb !strbuf)) -> str
+  (if (null words) (strbuf-to-str sb) (push-ids (cdr words) (strbuf-push-u32! sb (or (s/parse-uint (car words)) 0)))))
+
+(def- text-rows ((lines StrList) (noise f64) (acc StrList)) -> str
+  (if (null lines)
+    (string-join (reverse acc) "")
+    (text-rows (cdr lines) noise (cons (mock/mock-row (push-ids (s/split-ws (car lines)) (strbuf-new 8192)) 1024 noise 2) acc))))
+
+(def- image-rows ((rgb str) (i i64) (noise f64) (acc StrList)) -> str
+  (if (fx>= i 4)
+    (string-join (reverse acc) "")
+    (image-rows rgb (fx+ i 1) noise (cons (mock/mock-row (sub rgb (fx* i 442368) (fx* (fx+ i 1) 442368)) 1152 noise 2) acc))))
+
+(def- rows ((mode str) (dir str) (noise f64)) -> str !fs-ro
+  (if (equal mode "text")
+    (text-rows (s/split-lines (read-file (cat dir "/seqs.txt"))) noise nil)
+    (image-rows (read-file (cat dir "/rgb.bin")) 0 noise nil)))
+
+;; Token lines of the texts, with the fault in them.
+(def- tokens ((texts StrList) (fault str)) -> str
+  (cond
+    ((equal fault "blank") "\n\n\n")
+    ((equal fault "one-token") "5\n5\n5\n")
+    ((equal fault "short-text") (tokens (list (car texts) (cadr texts) (sub (car (cddr texts)) 0 1023)) ""))
+    (t (cat (string-join (token-lines texts nil) "") (if (equal fault "extra") "5\n" "")))))
+
+;; BF16 references, with the fault in them.
+(def- bf16-rows ((mode str) (dir str) (fault str)) -> str !fs-ro
+  (let ((good (rows mode dir 0.01)))
+    (cond
+      ((equal fault "short") "")
+      ((equal fault "zero-ref") (s/repeat (bytes-byte 0) (len good)))
+      ((equal fault "ref-nan") (cat (strbuf-to-str (strbuf-push-u32! (strbuf-new 4) 2143289344)) (sub good 4 (len good))))
+      (t good))))
+
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let* ((args (apply vec (cdr (sys-argv)))) (mode (at args 1)) (dir (at args 3))
+         (log (sh/getenv-or "AE_GATE_LOG" "")) (fault (sh/getenv-or "AE_GATE_FAULT" "")))
+    (append-file log (cat "python3 " (at args 0) " " mode " " (at args 2) "\n"))
+    (write-file (cat log ".dir") dir)
+    (let ((status (cond
+                    ((equal fault "worker") (print-err "no model") 3)
+                    ((equal mode "tokenize")
+                     (write-file (cat dir "/tokens.txt") (tokens (s/split-lines (read-file (cat dir "/texts.txt"))) fault)) 0)
+                    (t (write-file (cat dir "/fp32.bin") (rows mode dir 0.0))
+                       (write-file (cat dir "/bf16.bin") (bf16-rows mode dir fault)) 0))))
+      (if (equal fault "killed") (sys-exec (list "/bin/sh" "-c" "kill -KILL $PPID") ""))
+      status)))

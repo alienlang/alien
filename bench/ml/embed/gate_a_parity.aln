@@ -1,0 +1,288 @@
+;;; bench/ml/embed/gate_a_parity.aln -- Gate A of AlienEmbed on GPU 0 with real HuggingFace checkpoints:
+;;;   - A1: Qwen3-Embedding-0.6B in BF16 against PyTorch FP32 and BF16
+;;;   - A2: CUDA graph against eager execution, order and neighbors in the batch, three slots at once, and safety checks
+;;;   - A3: SigLIP2-so400m-384 against PyTorch, and A4: Qwen3-Embedding-0.6B in W8A8 (reported, not checked)
+;;; This program calls libalien_embed_cuda.so and decides. The PyTorch references come from gate_a_parity.py, which runs
+;;; with the python3 of PATH. Build and run it from the root of the checkout, with checkpoints in ./models:
+;;;   make -C ext/ml/embed gate-a
+;;; Exit status: 0 when every gate passes, 1 at the first failure. The dynamic linker exits with 127 when it cannot find
+;;; libalien_embed_cuda.so. When only this program is killed, a running worker finishes its fixed amount of work and then
+;;; exits, and the work directory stays in /tmp.
+
+(import gate_a_parity_core :as core)
+(import bench_h100_synthetic_core :as np)
+(import embed_ffi :as ffi)
+(import embed_packer :as pk)
+(import result :as res)
+(import sh :as sh)
+(import str :as s)
+
+(type Seqs (vec i32-vec))
+(type F64List (list f64))
+
+;; embed_ffi's ae-wait-slot drops the timings.
+(extern-c c-wait-ms "ae_ffi_wait_slot" ((eng c-ptr) (sid u32) (gen u64) (ms4 c-ptr)) -> i32)
+
+;; The reference worker is a child process.
+(extern-c c-spawnp "posix_spawnp" ((pid c-ptr) (file c-str) (actions c-ptr) (attr c-ptr) (argv c-ptr) (envp c-ptr)) -> i32)
+(extern-c c-waitpid "waitpid" ((pid i32) (st c-ptr) (opts i32)) -> i32)
+(extern-c c-kill "kill" ((pid i32) (sig i32)) -> i32)
+(extern-c c-dlsym "dlsym" ((h c-ptr) (sym c-str)) -> c-ptr)
+(extern-c c-errno "__errno_location" () -> c-ptr)
+
+;; A submitted batch, and the embeddings (float32 bytes) and GPU time of a finished one.
+(struct Job (slot ffi/AeSlot) (rows i64))
+(struct Out (rows str) (compute-ms f64))
+;; L2-normalized reference embeddings as float32 bytes.
+(struct Refs (fp32 str) (bf16 str))
+;; The token sequences and the four RGB images of the gates, with their references.
+(struct Inputs (seqs Seqs) (text Refs) (rgb str) (vision Refs))
+
+(def- check! ((ok bool) (msg str)) -> bool (if ok t (error msg)))
+
+(def- check-rc! ((rc i64) (want i64) (what str)) -> bool
+  (check! (fx= rc want) (cat what " returned " (str rc) ", expected " (str want))))
+
+(def- qwen3-dir () -> str "./models/qwen3-embed-0.6b")
+(def- siglip2-dir () -> str "./models/siglip2-so400m-384")
+
+(def- f6 ((x f64)) -> str (core/fixed x 6))
+(def- mb ((bytes i64)) -> str (cat (core/fixed (f64/ (f64 bytes) 1.0e6) 1) "MB"))
+
+;; Cosines of the rows of two batches of n embeddings.
+(def- cosines ((a str) (b str) (dim i64) (n i64)) -> F64List (core/row-cosines a b dim n nil))
+
+;; ---- PyTorch references ----
+
+;; Write a NULL-terminated argv into buf: the pointer to word i and those after it, and their text from offset off on.
+(def- fill-argv! ((buf i64) (i i64) (off i64) (words (list str))) -> i64 !ffi
+  (if (null words)
+    (progn (ffi-write-ptr buf (fx* i 8) 0) 0)
+    (let ((w (cat (car words) (bytes-byte 0))) (p (ffi-ptr-add buf off)))
+      (ffi-write-bytes p (len w) w)
+      (ffi-write-ptr buf (fx* i 8) p)
+      (fill-argv! buf (fx+ i 1) (fx+ off (len w)) (cdr words)))))
+
+;; Reap a killed child.
+(def- reap! ((pid i64) (st i64)) -> bool !ffi
+  (if (and (fx< (c-waitpid pid st 0) 0) (fx= (ffi-read-i32 (c-errno) 0) 4)) (reap! pid st) t)) ; EINTR
+
+;; Wait for the end of a child. Returns its exit status, or 128 plus the signal that ended it. Kills it when it cannot
+;; wait, but not after ECHILD, because the process ID may belong to another process then.
+(def- wait-child! ((pid i64) (st i64)) -> i64 !ffi
+  (let* ((rc (c-waitpid pid st 0)) (err (ffi-read-i32 (c-errno) 0)))
+    (cond
+      ((fx= rc pid)
+       (let* ((w (ffi-read-i32 st 0)) (sig (fxand w 127)))
+         (if (fx= sig 0) (fxand (fxshr w 8) 255) (fx+ 128 sig))))
+      ((fx= err 4) (wait-child! pid st)) ; EINTR
+      ((fx= err 10) (error "waitpid failed: the worker is gone")) ; ECHILD
+      (t (c-kill pid 9) (reap! pid st) (error (cat "waitpid failed: errno " (str err)))))))
+
+;; Run the reference worker on the files in dir. posix_spawnp passes the environment, while sys-exec passes an empty one in
+;; a program linked with cc.
+(def- worker! ((mode str) (mdir str) (dir str)) -> bool !ffi
+  (let* ((words (list "python3" "bench/ml/embed/gate_a_parity.py" mode mdir dir))
+         (size (fx+ 53 (len (string-join words ""))))
+         (argv (ffi-alloc-buf size))
+         (st (ffi-alloc-buf 4)))
+    (fill-argv! argv 0 48 words)
+    (let ((rc (c-spawnp st "python3" 0 0 argv (ffi-read-ptr (c-dlsym 0 "environ") 0))))
+      (ffi-free-buf argv size)
+      (check-rc! rc 0 "posix_spawnp of python3"))
+    (let ((status (wait-child! (ffi-read-i32 st 0) st)))
+      (ffi-free-buf st 4)
+      (check-rc! status 0 (cat "reference worker (" mode ")")))))
+
+;; Compute both reference files, which must hold exactly rows x dim finite values.
+(def- references! ((mode str) (mdir str) (dir str) (rows i64) (dim i64)) -> Refs (!fs-ro !ffi)
+  (worker! mode mdir dir)
+  (let ((a (read-file (cat dir "/fp32.bin"))) (b (read-file (cat dir "/bf16.bin"))) (n (fx* (fx* rows dim) 4)))
+    (check! (and (fx= (len a) n) (fx= (len b) n)) "reference embeddings have the wrong size")
+    (check! (and (core/finite-p a) (core/finite-p b)) "a reference embedding is not finite")
+    (check! (and (core/unit-rows-p a dim rows) (core/unit-rows-p b dim rows)) "a reference embedding does not have length 1")
+    (make-refs a b)))
+
+;; Make all inputs and references, with files in dir.
+(def- prepare! ((dir str)) -> Inputs (!fs !ffi)
+  (write-file (cat dir "/texts.txt") (cat (string-join (core/texts) "\n") "\n"))
+  (worker! "tokenize" (qwen3-dir) dir)
+  (let ((ids (core/parse-lines (s/split-lines (read-file (cat dir "/tokens.txt"))) nil)))
+    (check! (fx= (len ids) 3) (cat "the reference worker must tokenize 3 texts, not " (str (len ids))))
+    (let* ((seqs (core/clip-seqs ids (core/seq-lens) 0 nil))
+           (rgb (np/gen-u8-stream 777 (fx* 4 (fx* (fx* 384 384) 3)))))
+      (write-file (cat dir "/seqs.txt") (core/seq-lines seqs (fx- (len seqs) 1) nil))
+      (write-file (cat dir "/rgb.bin") rgb)
+      (let ((text (references! "text" (qwen3-dir) dir (len seqs) 1024)))
+        (make-inputs seqs text rgb (references! "vision" (siglip2-dir) dir 4 1152))))))
+
+;; ---- AlienEmbed ----
+
+(def- open-engine! ((profile i64) (prec i64) (toks i64) (seqs i64) (imgs i64) (mdir str)) -> i64 !ffi
+  (let* ((made (ffi/ae-create-preset profile prec toks seqs imgs 0)) (eng (cdr made)))
+    (check-rc! (car made) 0 "ae_ffi_create_preset")
+    (check-rc! (ffi/ae-load-safetensors eng mdir) 0 "ae_ffi_load_safetensors")
+    (check-rc! (ffi/ae-warmup eng) 0 "ae_ffi_warmup")
+    eng))
+
+(def- acquire! ((eng i64)) -> ffi/AeSlot !ffi
+  (match (ffi/ae-acquire-slot eng)
+    ((res/Ok sl) sl)
+    ((res/Err rc) (error (cat "acquire failed: " (str rc))))))
+
+;; Write a text batch into a slot and submit it. Returns the status of the submission.
+(def- submit-seqs ((eng i64) (sl ffi/AeSlot) (seqs Seqs) (flags i64)) -> i64 !ffi
+  (let ((pb (pk/pack-text-batch-nosort seqs 1024)))
+    (ffi/ae-write-bytes (ffi/aeslot-tok-ptr sl) 0 (pk/packedbatch-tok-bytes pb))
+    (ffi/ae-write-bytes (ffi/aeslot-cu-ptr sl) 0 (pk/packedbatch-cu-bytes pb))
+    (ffi/ae-write-bytes (ffi/aeslot-pos-ptr sl) 0 (pk/packedbatch-pos-bytes pb))
+    (ffi/ae-write-bytes (ffi/aeslot-odim-ptr sl) 0 (pk/packedbatch-odim-bytes pb))
+    (ffi/ae-submit-slot eng sl (pk/packedbatch-b pb) (pk/packedbatch-total-toks pb) 0 flags 0)))
+
+(def- start! ((eng i64) (seqs Seqs) (flags i64)) -> Job !ffi
+  (let ((sl (acquire! eng)))
+    (check-rc! (submit-seqs eng sl seqs flags) 0 "ae_ffi_submit_slot")
+    (make-job sl (len seqs))))
+
+;; Wait for a batch, copy its results, release its slot, and check that every item succeeded with finite values.
+(def- finish! ((eng i64) (job Job) (dim i64)) -> Out !ffi
+  (let* ((sl (job-slot job)) (ms4 (ffi-alloc-buf 16)))
+    (check-rc! (c-wait-ms eng (ffi/aeslot-id sl) (ffi/aeslot-gen sl) ms4) 0 "ae_ffi_wait_slot")
+    (let ((out (make-out (ffi/ae-read-bytes (ffi/aeslot-out-ptr sl) 0 (fx* (fx* (job-rows job) dim) 4)) (ffi-read-f32 ms4 4)))
+          (status (ffi/ae-read-bytes (ffi/aeslot-st-ptr sl) 0 (job-rows job))))
+      (ffi-free-buf ms4 16)
+      (check-rc! (ffi/ae-release-slot eng sl) 0 "ae_ffi_release_slot")
+      (check! (core/all-zero-p status) "an item has a nonzero status")
+      (check! (core/finite-p (out-rows out)) "an embedding is not finite")
+      out)))
+
+(def- run-text! ((eng i64) (seqs Seqs) (flags i64)) -> Out !ffi
+  (finish! eng (start! eng seqs flags) 1024))
+
+;; ---- Gates A1, A2 and A4: Qwen3-Embedding-0.6B ----
+
+;; The sequences in reverse order.
+(def- reversed ((seqs Seqs) (i i64) (acc (list i32-vec))) -> Seqs
+  (if (fx>= i (len seqs)) (apply vec acc) (reversed seqs (fx+ i 1) (cons (at seqs i) acc))))
+
+;; Finish a batch of the three-slot test and check that its slot cannot be released again. Returns the smallest cosine.
+(def- finish-slot! ((eng i64) (job Job) (want (vec i64)) (fp32 str)) -> f64 !ffi
+  (let ((out (finish! eng job 1024)))
+    (check-rc! (ffi/ae-release-slot eng (job-slot job)) -7 "release of a stale lease")
+    (core/min-of (list (core/row-cos (out-rows out) 0 fp32 (at want 0) 1024)
+                       (core/row-cos (out-rows out) 1 fp32 (at want 1) 1024)))))
+
+;; Submit the two sequences of w as one batch.
+(def- start-pair! ((eng i64) (seqs Seqs) (w (vec i64))) -> Job !ffi
+  (start! eng (vec (at seqs (at w 0)) (at seqs (at w 1))) 0))
+
+;; Three batches in flight at once must not mix, and there is no fourth slot. Returns the smallest cosine.
+(def- slot-gate! ((eng i64) (seqs Seqs) (fp32 str) (floor f64)) -> f64 (!io !ffi)
+  (let* ((w0 (vec 2 4)) (w1 (vec 5 6)) (w2 (vec 3 8))
+         (j0 (start-pair! eng seqs w0))
+         (j1 (start-pair! eng seqs w1))
+         (j2 (start-pair! eng seqs w2)))
+    (match (ffi/ae-acquire-slot eng)
+      ((res/Ok _sl) (error "4th acquire must return AE_ERR_NO_FREE_SLOT"))
+      ((res/Err rc) (check-rc! rc -6 "4th acquire")))
+    (let* ((c0 (finish-slot! eng j0 w0 fp32))
+           (c1 (finish-slot! eng j1 w1 fp32))
+           (c2 (finish-slot! eng j2 w2 fp32))
+           (low (core/min-of (list c0 c1 c2))))
+      (print (cat "  [Gate A2] 3-Slot concurrent poison test " (if (core/at-least-p low floor) "PASS" "FAIL") ": min_cos="
+                  (f6 low) ", 4th-slot-busy=-6, stale-lease=-7"))
+      low)))
+
+;; A token outside the vocabulary must be refused before it reaches the GPU, and its slot can then be aborted.
+(def- negative-gate! ((eng i64)) -> bool (!io !ffi)
+  (let ((sl (acquire! eng)))
+    (check-rc! (submit-seqs eng sl (vec (i32-vec-from-list (list 9999999))) 0) -11 "submit of an OOB token")
+    (check-rc! (ffi/ae-abort-slot eng sl) 0 "abort of a FILLING slot")
+    (print "  [Gate A2] Negative M3 tests PASS (OOB token=-11, FILLING abort=0)")
+    t))
+
+;; Gate A4: report how close W8A8 comes to FP32.
+(def- w8a8-report! ((seqs Seqs) (fp32 str)) -> bool (!io !ffi)
+  (let* ((eng (open-engine! 1 1 8192 64 0 (qwen3-dir)))
+         (out (run-text! eng seqs 0))
+         (cs (cosines (out-rows out) fp32 1024 (len seqs))))
+    (print (cat "  [Gate A4] AlienEmbed-W8A8 vs FP32 (REAL weights): min_cos=" (f6 (core/min-of cs))
+                " mean=" (f6 (core/mean-of cs)) " (compute_ms=" (core/fixed (out-compute-ms out) 2) ")"))
+    (ffi/ae-destroy eng)))
+
+(def- qwen3-gate! ((seqs Seqs) (refs Refs)) -> bool (!io !ffi)
+  (print "\n=== GATE A1 + A2: Qwen/Qwen3-Embedding-0.6B (REAL CHECKPOINT) ===")
+  (let* ((n (len seqs))
+         (fp32 (refs-fp32 refs))
+         (hf (cosines (refs-bf16 refs) fp32 1024 n))
+         (_o (print (cat "  [Oracle] HF-BF16 vs HF-FP32 min_cos=" (f6 (core/min-of hf)) " mean_cos=" (f6 (core/mean-of hf)))))
+         (eng (open-engine! 1 0 8192 64 0 (qwen3-dir)))
+         (hbm (ffi/ae-get-hbm-stats eng)))
+    (check! (fx= (len hbm) 10) "ae_ffi_get_hbm_stats failed")
+    (print (cat "  [HBM] weights=" (mb (at hbm 0)) " arena=" (mb (at hbm 2)) " kv_cache=" (str (at hbm 6))
+                "B total_alloc=" (mb (at hbm 7))))
+    (check! (fx= (at hbm 6) 0) "KV cache MUST be 0 bytes!")
+    (let* ((graph (run-text! eng seqs 0))
+           (eager (run-text! eng seqs 4))
+           (g (out-rows graph))
+           (vs-fp32 (cosines g fp32 1024 n))
+           (g-vs-e (core/min-of (cosines g (out-rows eager) 1024 n)))
+           (_p1 (print (cat "  [Gate A1] AlienEmbed-BF16 vs FP32: min_cos=" (f6 (core/min-of vs-fp32)) " mean="
+                            (f6 (core/mean-of vs-fp32)) " max_abs=" (f6 (core/max-abs-diff g fp32 1024 0 n)))))
+           (_p2 (print (cat "  [Gate A1] AlienEmbed-BF16 vs HF-BF16: min_cos="
+                            (f6 (core/min-of (cosines g (refs-bf16 refs) 1024 n))))))
+           (_p3 (print (cat "  [Gate A2] Graph vs Eager min_cos=" (f6 g-vs-e) " (graph_ms="
+                            (core/fixed (out-compute-ms graph) 2) " eager_ms=" (core/fixed (out-compute-ms eager) 2) ")")))
+           (perm (out-rows (run-text! eng (reversed seqs 0 nil) 0)))
+           (perm-cos (core/min-of (core/row-cosines g perm 1024 n t)))
+           (solo-cos (core/row-cos (out-rows (run-text! eng (vec (at seqs 6)) 0)) 0 g 6 1024))
+           ;; Replace sequence 7: its neighbor 6 must stay bit-identical.
+           (moved (run-text! eng (put seqs 7 (i32-vec-make 340 42)) 0))
+           (leak (core/max-abs-diff (out-rows moved) g 1024 6 1))
+           (floor (core/parity-floor hf)))
+      (print (cat "  [Gate A2] Permutation min_cos=" (f6 perm-cos) " | Solo vs Packed cos=" (f6 solo-cos)
+                  " | Neighbor-perturb max_diff=" (core/fixed leak 8)))
+      (let ((slots-cos (slot-gate! eng seqs fp32 floor)))
+        (negative-gate! eng)
+        (ffi/ae-destroy eng)
+        (w8a8-report! seqs fp32)
+        (check! (core/at-least-p (core/min-of vs-fp32) floor)
+                (cat "Gate A1 failed: " (str (core/min-of vs-fp32)) " < " (str floor)))
+        (check! (core/at-least-p slots-cos floor) (cat "3-Slot test failed: " (str slots-cos) " < " (str floor))))
+      (check! (core/at-least-p g-vs-e 0.99995) (cat "Graph vs Eager failed: " (str g-vs-e)))
+      (check! (core/at-least-p perm-cos 0.99995) (cat "Permutation failed: " (str perm-cos)))
+      (check! (f64= leak 0.0) (cat "Neighbor perturbation leaked: " (str leak)))
+      (print "  >>> GATE A1 + A2 + A4 (Qwen3-Embedding-0.6B) PASSED!")
+      t)))
+
+;; ---- Gate A3: SigLIP2 ----
+
+(def- siglip2-gate! ((rgb str) (refs Refs)) -> bool (!io !ffi)
+  (print "\n=== GATE A3 (W2 Vision-SigLIP2): google/siglip2-so400m-patch14-384 (REAL CHECKPOINT) ===")
+  (let* ((img (fx* (fx* 384 384) 3))
+         (hf (cosines (refs-bf16 refs) (refs-fp32 refs) 1152 4))
+         (_o (print (cat "  [Oracle] HF-BF16 vs HF-FP32 SigLIP2 min_cos=" (f6 (core/min-of hf)))))
+         (eng (open-engine! 3 0 0 32 32 (siglip2-dir)))
+         (sl (acquire! eng))
+         (descs (cat (pk/pack-img-desc-bytes 0 384 384 0 0) (pk/pack-img-desc-bytes 1 384 384 0 img)
+                     (pk/pack-img-desc-bytes 2 384 384 0 (fx* 2 img)) (pk/pack-img-desc-bytes 3 384 384 0 (fx* 3 img)))))
+    (ffi/ae-write-bytes (ffi/aeslot-rgb-ptr sl) 0 rgb)
+    (ffi/ae-write-bytes (ffi/aeslot-img-ptr sl) 0 descs)
+    (check-rc! (ffi/ae-submit-slot eng sl 4 0 4 2 (len rgb)) 0 "ae_ffi_submit_slot")
+    (let* ((out (finish! eng (make-job sl 4) 1152))
+           (_d (ffi/ae-destroy eng))
+           (vs-fp32 (core/min-of (cosines (out-rows out) (refs-fp32 refs) 1152 4)))
+           (vs-bf16 (core/min-of (cosines (out-rows out) (refs-bf16 refs) 1152 4)))
+           (floor (core/parity-floor hf)))
+      (print (cat "  [Gate A3] AlienEmbed SigLIP2-SO400M-384 (27L ViT + MAP head) vs FP32: min_cos=" (f6 vs-fp32)
+                  " vs HF-BF16: min_cos=" (f6 vs-bf16) " (compute_ms=" (core/fixed (out-compute-ms out) 2) ")"))
+      (check! (core/at-least-p vs-fp32 floor) (cat "SigLIP2 parity failed: " (str vs-fp32) " < " (str floor)))
+      (print "  >>> GATE A3 (SigLIP2-SO400M-384) PASSED!")
+      t)))
+
+(def xa-cli-main () -> i64 (!io !fs !exec !ffi !try)
+  ;; All reference processes have ended before the first engine starts, so they never share the GPU with it.
+  (let ((in (sh/with-temp-dir "alien_gate_a_" prepare!)))
+    (qwen3-gate! (inputs-seqs in) (inputs-text in))
+    (siglip2-gate! (inputs-rgb in) (inputs-vision in)))
+  0)

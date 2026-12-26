@@ -41,7 +41,7 @@
   [`ae_lease_abi.c`](../ext/ml/embed/ae_lease_abi.c) by-value `AeSlotLease` forwarding shim and shared
   [`../hopper/h100_cu_driver.c`](../ext/ml/hopper/h100_cu_driver.c)).
 - [`ext/ml/embed/embed_ffi.aln`](../ext/ml/embed/embed_ffi.aln), `embed_tok.aln`, `embed_img.aln`, `embed_packer.aln`, `embed_serve.aln`, [`embed_vision.aln`](../ext/ml/embed/embed_vision.aln), [`bench_text_stock.aln`](../ext/ml/embed/bench_text_stock.aln): Compiled Pure-`.aln` server, tokenizer, image decoder, ragged batcher, and offline drivers.
-- `bench/ml/embed/`: Pure-Alien deterministic corpus generator ([`gen_corpora.aln`](../bench/ml/embed/gen_corpora.aln) + capability-free core [`gen_corpora_core.aln`](../bench/ml/embed/gen_corpora_core.aln)), Gate A numerical parity tests (`gate_a_parity.py`, `gate_a_qwen3vl.py`), PyTorch and vLLM baseline runner (`run_baselines.py`), online HTTP head-to-head driver ([`bench_online_http.aln`](../bench/ml/embed/bench_online_http.aln), tested without a GPU by [`bench_online_http_test.aln`](../tests/ml/embed/bench_online_http_test.aln)), and verified scorecard (`results.json`).
+- `bench/ml/embed/`: Pure-Alien deterministic corpus generator ([`gen_corpora.aln`](../bench/ml/embed/gen_corpora.aln) + capability-free core [`gen_corpora_core.aln`](../bench/ml/embed/gen_corpora_core.aln)), Gate A numerical parity tests ([`gate_a_parity.aln`](../bench/ml/embed/gate_a_parity.aln) with its PyTorch reference worker `gate_a_parity.py`, tested without a GPU by [`gate_a_parity_test.aln`](../tests/ml/embed/gate_a_parity_test.aln), and `gate_a_qwen3vl.py`), PyTorch and vLLM baseline runner (`run_baselines.py`), online HTTP head-to-head driver ([`bench_online_http.aln`](../bench/ml/embed/bench_online_http.aln), tested without a GPU by [`bench_online_http_test.aln`](../tests/ml/embed/bench_online_http_test.aln)), and verified scorecard (`results.json`).
 
 ## 3. Building and Running
 
@@ -49,6 +49,9 @@
   - `make -C ext/ml/embed CUDA_ROOT=/usr/local/cuda all`
 - Run NVIDIA Compute Sanitizer `memcheck` on boundary fixtures (1-token, 63, 64, 65, 129):
   - `make -C ext/ml/embed CUDA_ROOT=/usr/local/cuda memcheck`
+- Run Gate A on GPU 0 (numerical parity, isolation and safety checks). It needs `models/qwen3-embed-0.6b`, `models/siglip2-so400m-384`, and a `python3` with PyTorch and Transformers for the references:
+  - `make -C ext/ml/embed CUDA_ROOT=/usr/local/cuda gate-a`
+  - This Alien program has not run on a GPU yet. The Gate A results below were measured with the Python program that it replaced.
 - Compile the Pure-`.aln` online HTTP server and offline vision/text executables:
   - `make -C ext/ml/embed aln`
 - Generate the deterministic text, Vision-SigLIP2 (JPEG/WebP), and Qwen3-VL-8B multimodal corpora in pure Alien (zero Python, NumPy, PIL, or checkpoint downloads):
@@ -86,7 +89,7 @@ and `Qwen/Qwen3-VL-8B-Instruct`), compared against live tuned `vLLM 0.35.0` (`--
 
 - **PTX Spill Gate (`ptxas -v`):** `32/32` kernels at `0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads` on both `sm_80` (A100) and `sm_90a` (Hopper, compile-verified).
 - **Compute Sanitizer (`memcheck`):** `0 errors`.
-- **`Qwen/Qwen3-Embedding-0.6B` (12 mixed lengths `1` to `2048`):** `min_cos = 0.999445`, `mean_cos = 0.999887` vs PyTorch FP32 (`0.999787` vs HF-BF16 and live `vllm serve` HTTP), `1.000000` Graph vs Eager, `1.000000` permutation invariance, and `0.00000000` neighbor-perturbation diff.
+- **`Qwen/Qwen3-Embedding-0.6B` (12 mixed lengths from `1` to `1042`; the last asks for `2048` tokens, but its text has only `1041`):** `min_cos = 0.999445`, `mean_cos = 0.999887` vs PyTorch FP32 (`0.999787` vs HF-BF16 and live `vllm serve` HTTP), `1.000000` Graph vs Eager, `1.000000` permutation invariance, and `0.00000000` neighbor-perturbation diff.
 - **`google/siglip2-so400m-patch14-384` (27L ViT + exact MAP head):** `min_cos = 0.999952` vs PyTorch FP32 (`0.999957` vs HF-BF16).
 - **`Qwen/Qwen3-VL-8B-Instruct` (27L batched ViT + Main & 3 DeepStack mergers + 3D MRoPE + 36L LM):** `cos = 0.999658` to `0.999750` vs HF-BF16 across multimodal and text-only items packed in the same ragged batch; bit-exact 3D MRoPE position index parity.
 - **Pure-`.aln` Qwen3 Tokenizer Exactness:** `1,009 / 1,009` (`100.0%`) exact token-ID match vs HuggingFace `AutoTokenizer` across ASCII, contractions, digits, punctuation, accented Latin, Japanese, and Chinese at `45M+ tok/s`.

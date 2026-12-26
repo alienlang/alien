@@ -135,6 +135,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   prints a `[SKIP]` only for engines that are absent, because an installed engine that does not import fails. The
   query fuzzer keeps its Python DuckDB checker, since reading DuckDB through command-line text output would lose
   result types and corrupt some strings.
+- Gate A of [AlienEmbed](ml-embed.md) is now pure Alien (`make -C ext/ml/embed gate-a`). Python only computes the PyTorch
+  reference embeddings. The gate is stricter: nonfinite embeddings, failed items, wrong embeddings in the three-slot
+  test and references that don't have length 1 now fail it, and a bad BF16 reference can no longer lower the limit for
+  BF16 embeddings below 0.99. Cosines use float64 instead of float32, which can matter very close to a limit.
 - AlienOS retired four assembly files. The embedded audit's result record is now Typed Alien-S static data
   (`examples/alien_os/embedded/freestanding/result.als`), checked by strict MIR and object verification on x86-64 and
   AArch64, and `.aln` emitters build the `boot_x64` user entry, fault probes and `boot_probe` entry. Program headers

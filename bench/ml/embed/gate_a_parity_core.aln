@@ -1,0 +1,156 @@
+;;; bench/ml/embed/gate_a_parity_core.aln -- Pure part of gate_a_parity.aln: the inputs, the metrics over rows of
+;;; little-endian float32 bytes, and the number format of the report. Compiles with --caps none.
+
+(module gate_a_parity_core
+  (import str :as s)
+  (import bench_abba_core :as fmt)
+  (export seq-lens texts parse-lines seq-lines clip-seqs
+          row-cos row-cosines max-abs-diff finite-p unit-rows-p all-zero-p min-of mean-of at-least-p parity-floor fixed)
+
+  (type I64List (list i64))
+  (type F64List (list f64))
+  (type StrList (list str))
+  (type Seq i32-vec)
+
+  ;; ---- Inputs ----
+
+  ;; Tokens per sequence of the packed batch. The last one gets only 1042, see texts.
+  (def seq-lens () -> I64List (list 1 7 16 64 80 190 200 340 370 450 1024 2048))
+
+  ;; The three texts that sequences take their tokens from in turn. They have 881, 1282 and 1041 tokens with the vocabulary
+  ;; of Qwen, so the last sequence has 1042 tokens and not 2048.
+  (def texts () -> StrList
+    (list (s/repeat "Unified Embedding event click pixel product recommendation ranking signal. " 80)
+          (s/repeat "Wireless noise cancelling headphones with 40 hour battery life USB-C fast charging. " 80)
+          (s/repeat "Outdoor running shoes lightweight breathable mesh midsole cushioning trail grip. " 80)))
+
+  (def- parse-ids ((words StrList) (acc I64List)) -> I64List
+    (if (null words)
+      (reverse acc)
+      (let ((v (s/parse-uint (car words))))
+        ;; Special tokens start at 151643, and a text has none.
+        (if (or (null v) (fx> (len (car words)) 6) (fx>= v 151643)) (error (cat "bad token ID: " (car words))) (parse-ids (cdr words) (cons v acc))))))
+
+  ;; Token IDs of the lines that the reference worker wrote, one text per line.
+  (def parse-lines ((lines StrList) (acc (list I64List))) -> (vec I64List)
+    (if (null lines)
+      (apply vec (reverse acc))
+      (parse-lines (cdr lines) (cons (parse-ids (s/split-ws (car lines)) nil) acc))))
+
+  (def- seq-words ((q Seq) (i i64) (acc StrList)) -> StrList
+    (if (fx< i 0) acc (seq-words q (fx- i 1) (cons (str (i32-vec-ref q i)) acc))))
+
+  ;; Sequences 0..i as lines for the reference worker.
+  (def seq-lines ((seqs (vec Seq)) (i i64) (acc StrList)) -> str
+    (if (fx< i 0)
+      (string-join acc "")
+      (let* ((q (at seqs i)) (words (seq-words q (fx- (i32-vec-len q) 1) nil)))
+        (seq-lines seqs (fx- i 1) (cons (cat (string-join words " ") "\n") acc)))))
+
+  ;; The first n IDs in reverse order.
+  (def- take-rev ((ids I64List) (n i64) (acc I64List)) -> I64List
+    (if (or (null ids) (fx<= n 0)) acc (take-rev (cdr ids) (fx- n 1) (cons (car ids) acc))))
+
+  ;; Sequence i has lens[i] tokens: a prefix of text i mod 3, then <|endoftext|> (151643). A sequence of more than 1025 is
+  ;; shorter when its text is, but not shorter than that.
+  (def clip-seqs ((ids (vec I64List)) (lens I64List) (i i64) (acc (list Seq))) -> (vec Seq)
+    (if (null lens)
+      (apply vec (reverse acc))
+      (let* ((text (at ids (fxmod i 3)))
+             (n (fx- (car lens) 1))
+             (_c (if (fx< (len text) (if (fx< n 1024) n 1024)) (error (cat "too few tokens for sequence " (str i)))))
+             (head (take-rev text n nil)))
+        (clip-seqs ids (cdr lens) (fx+ i 1) (cons (i32-vec-from-list (reverse (cons 151643 head))) acc)))))
+
+  ;; ---- Metrics ----
+
+  ;; Element i of float32 bytes.
+  (def- f32-at ((b str) (i i64)) -> f64 (f32-bits->f64 (bytes-u32-at b (fxshl i 2))))
+
+  (def- cos-loop ((a str) (b str) (i i64) (j i64) (n i64) (ab f64) (aa f64) (bb f64)) -> f64
+    (if (fx<= n 0)
+      (f64/ ab (f64+ (f64* (f64sqrt aa) (f64sqrt bb)) 1.0e-12))
+      (let ((x (f32-at a i)) (y (f32-at b j)))
+        (cos-loop a b (fx+ i 1) (fx+ j 1) (fx- n 1)
+                  (f64+ ab (f64* x y)) (f64+ aa (f64* x x)) (f64+ bb (f64* y y))))))
+
+  ;; Cosine similarity of row i of a and row j of b, in binary64. The Python program that this one replaced used float32,
+  ;; where the last digits depend on the CPU, because OpenBLAS sums in a different order on each. A cosine within about
+  ;; 1e-7 of a limit can thus be decided differently, and here it is decided like the exact value.
+  (def row-cos ((a str) (i i64) (b str) (j i64) (dim i64)) -> f64
+    (cos-loop a b (fx* i dim) (fx* j dim) dim 0.0 0.0 0.0))
+
+  (def- cosines-loop ((a str) (b str) (dim i64) (i i64) (j i64) (step i64) (n i64) (acc F64List)) -> F64List
+    (if (fx>= i n)
+      (reverse acc)
+      (cosines-loop a b dim (fx+ i 1) (fx+ j step) step n (cons (row-cos a i b j dim) acc))))
+
+  ;; Cosine similarity of each of n rows of a with the same row of b, or with b in reverse order.
+  (def row-cosines ((a str) (b str) (dim i64) (n i64) (reversed bool)) -> F64List
+    (cosines-loop a b dim 0 (if reversed (fx- n 1) 0) (if reversed -1 1) n nil))
+
+  ;; Larger of two values, or NaN when either is NaN, so that a NaN can never pass a check.
+  (def- max-nan ((x f64) (y f64)) -> f64
+    (if (or (f64> x y) (not (f64= x x))) x y))
+
+  (def- abs-of ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  (def- diff-loop ((a str) (b str) (i i64) (end i64) (acc f64)) -> f64
+    (if (fx>= i end)
+      acc
+      (diff-loop a b (fx+ i 1) end (max-nan acc (abs-of (f64- (f32-at a i) (f32-at b i)))))))
+
+  ;; Largest absolute difference over rows first..first+rows-1.
+  (def max-abs-diff ((a str) (b str) (dim i64) (first i64) (rows i64)) -> f64
+    (diff-loop a b (fx* first dim) (fx* (fx+ first rows) dim) 0.0))
+
+  (def- max-neg ((xs F64List) (acc f64)) -> f64
+    (if (null xs) acc (max-neg (cdr xs) (max-nan acc (f64- 0.0 (car xs))))))
+
+  ;; Smallest value of a non-empty list, or NaN when it holds a NaN.
+  (def min-of ((xs F64List)) -> f64
+    (f64- 0.0 (max-neg (cdr xs) (f64- 0.0 (car xs)))))
+
+  (def- sum-of ((xs F64List) (acc f64)) -> f64
+    (if (null xs) acc (sum-of (cdr xs) (f64+ acc (car xs)))))
+
+  (def mean-of ((xs F64List)) -> f64 (f64/ (sum-of xs 0.0) (f64 (len xs))))
+
+  ;; x >= limit, which is false for a NaN.
+  (def at-least-p ((x f64) (limit f64)) -> bool (or (f64> x limit) (f64= x limit)))
+
+  (def- finite-loop ((b str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((fx= (fxand (bytes-u32-at b (fxshl i 2)) 2139095040) 2139095040) nil)
+      (t (finite-loop b (fx+ i 1) n))))
+
+  ;; True when no value of the float32 bytes is an infinity or a NaN.
+  (def finite-p ((b str)) -> bool (finite-loop b 0 (fxshr (len b) 2)))
+
+  (def- square-sum ((b str) (i i64) (end i64) (acc f64)) -> f64
+    (if (fx>= i end) acc (let ((x (f32-at b i))) (square-sum b (fx+ i 1) end (f64+ acc (f64* x x))))))
+
+  ;; True when each of the first n rows has length 1, as the worker promises. It normalizes them in float32.
+  (def unit-rows-p ((b str) (dim i64) (n i64)) -> bool
+    (or (fx<= n 0)
+        (let ((s (square-sum b (fx* (fx- n 1) dim) (fx* n dim) 0.0)))
+          (and (f64> s 0.999) (f64< s 1.001) (unit-rows-p b dim (fx- n 1))))))
+
+  ;; True when every byte is zero (item status OK).
+  (def all-zero-p ((b str)) -> bool (equal b (s/repeat (bytes-byte 0) (len b))))
+
+  ;; AlienEmbed must be this close to FP32: 0.9999, or as close as BF16 PyTorch is when that is further away, but never
+  ;; less than 0.99. The Python program had no such lowest limit, so a bad BF16 reference let bad embeddings pass. NaN,
+  ;; which nothing passes, when a cosine is NaN.
+  (def parity-floor ((bf16-cosines F64List)) -> f64
+    (let ((own (f64- (min-of bf16-cosines) 1.0e-4)))
+      (cond ((f64> own 0.9999) 0.9999) ((f64< own 0.99) 0.99) (t own))))
+
+  ;; Fixed-point text like Python's "%.<places>f", but without the sign of a value that rounds to zero.
+  (def fixed ((x f64) (places i64)) -> str
+    (cond
+      ((not (f64= x x)) "nan")
+      ((f64= x (f64/ 1.0 0.0)) "inf")
+      ((f64= x (f64/ -1.0 0.0)) "-inf")
+      (t (fmt/fmt-fixed-f64 x places nil)))))
