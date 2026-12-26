@@ -1,0 +1,270 @@
+;;; Shared parts of the Wave 4B x86-64 hosts (host_w4b_x64, host_w4b_mixed, host_w4b_r15_only, host_w4b_gs_control).
+;;; Each host is a `--lib --lib-tc=r15 --lib-prefix h_` object linked with -rdynamic, so it runs on foreign pthreads and
+;;; library-owned actor threads and never touches %gs. Every call into the library under test goes through cs_probe4
+;;; (cs_x64.S): it fills rbx, rbp and r12..r15 with patterns first, so the host's own r15 thread context can never stand
+;;; in for one the library failed to load, and it records any callee-saved register the library changes. cs_x64.S also
+;;; overwrites scratch registers and dead stack before those calls and after every callback and libc call of the library.
+
+(module w4b_host_util
+  (export
+    st-get st-set st-add w-calls w-bad w-last w-probes w-probe-bad w-phase w-cb-ok w-cb-bad w-buf w-mode w-str1 w-str2
+    bind-lib junk set-fill arg-fill arch-prctl gs-base lib-call lib-call2 lib-ok? raw-call protect guard cstr-block cstr-ok? cur-tc
+    tc-limit limit-ok? sym-addr sym-word last-err? cb-call chk run-threads barrier-wait check-saved auxval-no-fsgsbase
+    scan-call-e8)
+
+  (extern-c c-st-get "w4b_st_get" ((i i64)) -> i64)
+  (extern-c c-st-set "w4b_st_set" ((i i64) (v i64)) -> i64)
+  (extern-c c-st-add "w4b_st_add" ((i i64) (d i64)) -> i64)
+  (extern-c c-probe4 "cs_probe4" ((fn i64) (a i64) (b i64) (c i64) (d i64)) -> i64)
+  (extern-c c-dlsym "dlsym" ((h c-ptr) (sym c-str)) -> c-ptr)
+  (extern-c c-getauxval "getauxval" ((type u64)) -> u64)
+  (extern-c c-prctl "syscall" ((nr i64) (op i64) (arg u64)) -> i64)
+  (extern-c c-map "mmap" ((p c-ptr) (n u64) (prot i32) (flags i32) (fd i32) (off i64)) -> c-ptr)
+  (extern-c c-protect "mprotect" ((p c-ptr) (n u64) (prot i32)) -> i32)
+  (extern-c c-exit "_exit" ((rc i32)) -> void)
+  (extern-c c-getspecific "pthread_getspecific" ((k u32)) -> c-ptr)
+  (extern-c c-setspecific "pthread_setspecific" ((k i64) (v u64)) -> i32)
+  (extern-c c-key-create "pthread_key_create" ((key c-ptr) (dtor c-ptr)) -> i32)
+  (extern-c c-create "pthread_create" ((th c-ptr) (attr c-ptr) (fn c-ptr) (arg c-ptr)) -> i32)
+  (extern-c c-join "pthread_join" ((th u64) (res c-ptr)) -> i32)
+  (extern-c c-self "pthread_self" () -> u64)
+  (extern-c c-getattr "pthread_getattr_np" ((th u64) (attr c-ptr)) -> i32)
+  (extern-c c-getstack "pthread_attr_getstack" ((attr c-ptr) (base c-ptr) (size c-ptr)) -> i32)
+  (extern-c c-attr-destroy "pthread_attr_destroy" ((attr c-ptr)) -> i32)
+  (extern-c c-bar-init "pthread_barrier_init" ((b c-ptr) (attr c-ptr) (n u32)) -> i32)
+  (extern-c c-bar-wait "pthread_barrier_wait" ((b c-ptr)) -> i32)
+  (extern-c c-bar-destroy "pthread_barrier_destroy" ((b c-ptr)) -> i32)
+
+  ;; Access to the shared words.
+  (def st-get ((i i64)) -> int !ffi (c-st-get i))
+  (def st-set ((i i64) (v int)) -> int !ffi (c-st-set i v))
+  (def st-add ((i i64) (d i64)) -> int !ffi (c-st-add i d))
+
+  ;; Word indices in w4b_host_state.als. Words 16 and up hold the library entry points loaded by bind-lib.
+  (def w-calls () -> i64 0)
+  (def w-bad () -> i64 1)
+  (def w-last () -> i64 2)
+  (def w-probes () -> i64 3)
+  (def w-probe-bad () -> i64 4)
+  (def w-phase () -> i64 5)
+  (def w-cb-ok () -> i64 6)
+  (def w-cb-bad () -> i64 7)
+  (def- w-tc-key () -> i64 8)
+  (def w-buf () -> i64 9)
+  (def- w-fill () -> i64 10)
+  (def w-mode () -> i64 11)
+  (def w-str1 () -> i64 12)
+  (def w-str2 () -> i64 13)
+  (def- w-key () -> i64 14)
+  (def- w-guards () -> i64 15)
+  (def- w-fns () -> i64 16)
+
+  ;; Stop the process with a message unless ok. Only main threads use it; workers report an error code instead.
+  (def chk ((ok bool) (msg str)) -> bool (!io !ffi)
+    (if ok t (progn (print-err (cat "W4B_FAIL: " msg)) (c-exit 1) nil)))
+
+  ;; Address of an executable symbol (the link uses -rdynamic).
+  (def sym-addr ((name str)) -> int (!io !ffi)
+    (let ((a (c-dlsym 0 name)))
+      (chk (not (= a 0)) (cat "missing symbol " name))
+      a))
+
+  ;; Current 64-bit value of a globalized runtime word.
+  (def sym-word ((name str)) -> int (!io !ffi) (ffi-atomic-load-acq-i64 (sym-addr name) 0))
+
+  ;; Load the library's entry points into words 16.. in list order; lib-call selects them by position.
+  ;; Also close the pages behind the library's own data.
+  (def bind-lib ((names (list str))) -> i64 (!io !ffi)
+    (protect (sym-addr "cs_pad") 65536 0)
+    (spare-keys 4)
+    (st-set (w-fill) (sym-addr "cs_fill"))
+    (bind-from names (w-fns)))
+
+  ;; Create n pthread keys before the library creates its own, so that the library's key is not one of the small numbers
+  ;; that stale registers often hold. Word w-key keeps the last one.
+  (def- spare-keys ((n i64)) -> i64 (!io !ffi)
+    (if (fx= n 0)
+      0
+      (let ((k (ffi-alloc-buf 8)))
+        (chk (fx= (c-key-create k 0) 0) "pthread_key_create")
+        (st-set (w-key) (ffi-read-u32 k 0))
+        (ffi-free-buf k 8)
+        (spare-keys (fx- n 1)))))
+  (def- bind-from ((names (list str)) (i i64)) -> i64 (!io !ffi)
+    (if (null names)
+      0
+      (progn (chk (fx< i 40) "too many entry points")
+             (st-set i (sym-addr (car names)))
+             (bind-from (cdr names) (fx+ i 1)))))
+
+  ;; Value for registers that carry no argument: unmapped as an address and ruinous as a size, like the fill in cs_x64.S.
+  (def junk () -> int 1073741832)
+
+  ;; Choose what the probes and stubs leave in scratch registers and dead stack: junk for even i, 0 for odd i. Some faults
+  ;; show only with one of them, so every host runs its groups under both. The spare keys get
+  ;; junk as this thread's value, so a library that looks up its context under a stale key crashes.
+  (def set-fill ((i i64)) -> i64 !ffi
+    (spare-junk (st-get (w-key)) 4)
+    (ffi-write-u64 (st-get (w-fill)) 0 (if (fx= (fxand i 1) 0) (junk) 0))
+    0)
+  (def- spare-junk ((k int) (n i64)) -> i64 !ffi
+    (if (fx= n 0) 0 (progn (c-setspecific k (junk)) (spare-junk (- k 1) (fx- n 1)))))
+
+  ;; Index for set-fill given as the last command-line argument (0 or 1). A host uses it while the library initializes and
+  ;; shuts down, which happen once per process, so every arm runs with both.
+  (def arg-fill ((argc i64) (argv int)) -> i64 (!io !ffi)
+    (chk (fx> argc 1) "usage: last argument is 0 or 1")
+    (fx- (ffi-read-u8 (ffi-read-ptr argv (fx* 8 (fx- argc 1))) 0) 48))
+
+  ;; arch_prctl(op, arg) must succeed.
+  (def arch-prctl ((op i64) (arg int)) -> bool (!io !ffi) (chk (= (c-prctl 158 op arg) 0) "arch_prctl"))
+
+  ;; This thread's %gs base (ARCH_GET_GS). Library calls must leave it alone.
+  (def gs-base () -> int (!io !ffi)
+    (let ((b (ffi-alloc-buf 8)))
+      (arch-prctl 4100 b)
+      (let ((v (ffi-read-u64 b 0))) (ffi-free-buf b 8) v)))
+
+  ;; Call entry point k with one or two integer or pointer arguments under poisoned callee-saved and scratch registers.
+  (def lib-call2 ((k i64) (a int) (b int)) -> int !ffi
+    (c-probe4 (st-get (fx+ (w-fns) k)) a b (unused) (unused)))
+  (def lib-call ((k i64) (a int)) -> int !ffi (lib-call2 k a (unused)))
+
+  ;; What unused argument registers hold: the run's fill value, 0 or junk, so that a library that reads one fails a run.
+  (def- unused () -> int !ffi (ffi-read-u64 (st-get (w-fill)) 0))
+
+  ;; True when an `int`-returning lifecycle entry point k returns 0 (the upper half of rax is not defined).
+  (def lib-ok? ((k i64)) -> bool !ffi (= (u64-and (lib-call k (junk)) 4294967295) 0))
+
+  ;; Result of entry point k run directly as the start routine of a new pthread: the library is the first code on that
+  ;; thread, before any host code or runtime has touched it.
+  (def raw-call ((k i64) (x int)) -> int (!io !ffi)
+    (let ((b (ffi-alloc-buf 16)))
+      (chk (fx= (c-create b 0 (st-get (fx+ (w-fns) k)) x) 0) "pthread_create raw")
+      (chk (fx= (c-join (ffi-read-u64 b 0) (ffi-ptr-add b 8)) 0) "pthread_join raw")
+      (let ((r (ffi-read-i64 b 8))) (ffi-free-buf b 16) r)))
+
+  ;; mprotect must succeed.
+  (def protect ((p int) (n int) (prot i64)) -> bool (!io !ffi) (chk (fx= (c-protect p n prot) 0) "mprotect"))
+
+  ;; True unless p is NULL or MAP_FAILED, which reads as the largest unsigned word.
+  (def- mapped? ((p int)) -> bool (and (> p 0) (< p 18446744073709551615)))
+
+  ;; Map an inaccessible block. The kernel places mappings downwards, so the library's next mapping of up to that size lands
+  ;; right below it and an access past its end faults. Words 40.. keep address and size of up to four blocks.
+  (def guard ((bytes i64)) -> bool (!io !ffi)
+    (let ((p (c-map 0 bytes 0 34 -1 0)) (n (st-add (w-guards) 1)))
+      (chk (and (mapped? p) (< n 4)) "mmap guard")
+      (st-set (fx+ 40 (fx* 2 (guard-idx n 0))) p)
+      (st-set (fx+ 41 (fx* 2 (guard-idx n 0))) bytes)
+      t))
+  (def- guard-idx ((n int) (i i64)) -> i64 (if (or (fx>= i 3) (= n i)) i (guard-idx n (fx+ i 1))))
+
+  ;; Every guard block must still be mapped; mprotect fails when the library unmapped more than it owned.
+  (def- check-guards ((i i64)) -> bool (!io !ffi)
+    (cond
+      ((or (fx= i 4) (= (st-get (fx+ 40 (fx* 2 i))) 0)) t)
+      (t (protect (st-get (fx+ 40 (fx* 2 i))) (st-get (fx+ 41 (fx* 2 i))) 0) (check-guards (fx+ i 1)))))
+
+  ;; Build a read-only block with a copy of s at each of 32 alignments: copy i starts at offset 97 * i, which is i mod 32.
+  ;; The 17 bytes before it are zero; those after its NUL are zero in even copies and 85 in odd ones. A scan that mishandles
+  ;; the bytes outside s returns another length, and a copy into the source faults.
+  (def cstr-block ((s str)) -> int (!io !ffi)
+    (let ((b (c-map 0 4096 3 34 -1 0)))
+      (chk (and (mapped? b) (fx< (len s) 80)) "mmap c-str block")
+      (cstr-fill b s 0)
+      (protect b 4096 1)
+      b))
+  (def- cstr-fill ((b int) (s str) (i i64)) -> i64 !ffi
+    (if (fx= i 32)
+      0
+      (let ((p (ffi-ptr-add b (fx* i 97))))
+        (ffi-memset p (if (fx= (fxand i 1) 0) 0 85) 80)
+        (ffi-write-bytes p (len s) s)
+        (ffi-write-u8 p (len s) 0)
+        (cstr-fill b s (fx+ i 1)))))
+
+  ;; True when the c-str length entry point k returns n for all 32 copies in block b.
+  (def cstr-ok? ((k i64) (b int) (n i64)) -> bool !ffi (cstr-from k b n 0))
+  (def- cstr-from ((k i64) (b int) (n i64) (i i64)) -> bool !ffi
+    (or (fx= i 32) (and (= (lib-call k (ffi-ptr-add b (fx* i 97))) n) (cstr-from k b n (fx+ i 1)))))
+
+  ;; True when the last-error entry point k returns a message. Its unused argument register holds a spare key.
+  (def last-err? ((k i64)) -> bool !ffi (not (= (lib-call k (st-get (w-key))) 0)))
+
+  ;; Call the library callback stored in word w.
+  (def cb-call ((w i64) (x int)) -> int !ffi (c-probe4 (st-get w) x (junk) (junk) (junk)))
+
+  ;; This thread's context in the library under test, or 0. The key word's address is resolved once and kept in state.
+  (def cur-tc () -> int (!io !ffi)
+    (let ((a (st-get (w-tc-key))))
+      (if (= a 0)
+        (progn (st-set (w-tc-key) (sym-addr "rt_lib_tc_key")) (cur-tc))
+        (c-getspecific (ffi-read-u32 a 0)))))
+
+  ;; Stack limit word (TC[504]) of this thread's context. A nested export must restore it.
+  (def tc-limit () -> int (!io !ffi) (ffi-read-i64 (cur-tc) 504))
+
+  ;; True when that limit lies in the lowest 128 KiB of this thread's stack, as glibc reports it.
+  (def limit-ok? () -> bool (!io !ffi)
+    (let* ((b (ffi-alloc-buf 80)) (base (ffi-ptr-add b 64)) (rc (c-getattr (c-self) b)))
+      (if (not (fx= rc 0))
+        (progn (ffi-free-buf b 80) nil)
+        (let* ((rc2 (c-getstack b base (ffi-ptr-add b 72))) (d (- (tc-limit) (ffi-read-i64 base 0))))
+          (c-attr-destroy b)
+          (ffi-free-buf b 80)
+          (and (fx= rc2 0) (>= d 0) (< d 131072))))))
+
+  ;; Last check, after shutdown: fail when a library call changed a callee-saved register, when the library made a call
+  ;; with a misaligned stack or wrote through a stale r10, or when it cleared the state words linked after its own data.
+  (def check-saved () -> bool (!io !ffi)
+    (let ((bad (sym-addr "cs_bad")))
+      (chk (and (= (ffi-read-i64 bad 0) 0) (= (ffi-read-i64 bad 8) 0))
+        "callee-saved register or caller stack changed, misaligned call or stray write"))
+    (chk (= (ffi-read-i64 (sym-addr "cs_open") 0) 0) "a library call returned past the probe's checks")
+    (chk (not (= (st-get (w-fns)) 0)) "library cleared memory after its own data")
+    (check-guards 0))
+
+  ;; Run fn on n pthreads and require every one to finish with error code 0. Thread argument layout (32 bytes):
+  ;; +0 thread index, +8 barrier for all n threads, +16 error code (-1 until the worker sets it), +24 pthread_t.
+  (def run-threads ((n i64) (fn int) (what str)) -> i64 (!io !ffi)
+    (let ((args (ffi-alloc-buf (fx* n 32))) (bar (ffi-alloc-buf 64)))
+      (chk (fx= (c-bar-init bar 0 n) 0) "pthread_barrier_init")
+      (start-from args bar fn 0 n)
+      (join-from args what 0 n)
+      (chk (fx= (c-bar-destroy bar) 0) "pthread_barrier_destroy")
+      (ffi-free-buf bar 64)
+      (ffi-free-buf args (fx* n 32))
+      0))
+  (def- start-from ((args int) (bar int) (fn int) (i i64) (n i64)) -> i64 (!io !ffi)
+    (if (fx>= i n)
+      0
+      (let ((a (ffi-ptr-add args (fx* i 32))))
+        (ffi-write-i64 a 0 i)
+        (ffi-write-u64 a 8 bar)
+        (ffi-write-i64 a 16 -1)
+        (chk (fx= (c-create (ffi-ptr-add a 24) 0 fn a) 0) "pthread_create")
+        (start-from args bar fn (fx+ i 1) n))))
+  (def- join-from ((args int) (what str) (i i64) (n i64)) -> i64 (!io !ffi)
+    (if (fx>= i n)
+      0
+      (let ((a (ffi-ptr-add args (fx* i 32))))
+        (chk (fx= (c-join (ffi-read-u64 a 24) 0) 0) "pthread_join")
+        (chk (= (ffi-read-i64 a 16) 0) (cat what " thread " (str i) " error " (str (ffi-read-i64 a 16))))
+        (join-from args what (fx+ i 1) n))))
+
+  ;; Wait on the barrier in a worker's argument block.
+  (def barrier-wait ((a int)) -> i64 !ffi (c-bar-wait (ffi-read-u64 a 8)))
+
+  ;; getauxval without the FSGSBASE bit (AT_HWCAP2 bit 1). For the FSGSBASE-off arms the runner renames the tested
+  ;; object's getauxval reference to the host's export of this function; the host runtime keeps the real one.
+  (def auxval-no-fsgsbase ((type int)) -> int !ffi
+    (let ((v (c-getauxval type))) (if (= type 26) (- v (u64-and v 2)) v)))
+
+  ;; Scan fn[off..4096) for `call rel32` instructions that target `target`; returns (count . last call address).
+  (def scan-call-e8 ((fn int) (target int) (off i64) (hits i64) (hit int)) -> (pair i64 int) !ffi
+    (cond
+      ((fx>= off 4096) (cons hits hit))
+      ((and (fx= (ffi-read-u8 fn off) 232) (= (+ (+ fn (fx+ off 5)) (ffi-read-i32 fn (fx+ off 1))) target))
+       (scan-call-e8 fn target (fx+ off 1) (fx+ hits 1) (+ fn off)))
+      (t (scan-call-e8 fn target (fx+ off 1) hits hit)))))
