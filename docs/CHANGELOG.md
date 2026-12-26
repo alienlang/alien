@@ -295,6 +295,16 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   (`bench/ml/recsys/results_h100_recsys_fullstack.json`, `bench/ml/recsys/results_h100_recsys_fullstack_v2.json`,
   `bench/ml/recsys/results_h100_gbdt_oblivious.json`): 34/34 WIN across H100 (`sm_90a`, 3.57x geomean) and A100 (`sm_80`, 3.36x
   geomean) vs `torch.compile + CUDAGraph` (3.47x combined geomean).
+- Added native Hopper `sm_90a` PTX 8.5 and vectorized Ampere `sm_80` GPU engines for Tabular Deep Learning
+  (`ml.cuda_ple`, `ml.cuda_node_tree`, `ml.cuda_node_flash_sm90a`), Histogram Leaf-Wise GBDT
+  (`ml.cuda_gbdt_lw_sm90a`), and Multi-Task Vector-Leaf GBDT (`ml.cuda_gbdt_mt_sm90a`), added the dual-arch
+  certification suite `tests/ml/recsys/cuda_layers/m46_p1b_tabular_gbdt_sm90a_cert_test.aln`
+  (`docs/designs/ml/alien-p1b-tabular-gbdt-sm90a-design.md`), and published certified H100 ABBA scorecards
+  (`bench/ml/results/h100/results_h100_tabular.json`, `bench/ml/results/h100/results_h100_gbdt_hist_leafwise.json`,
+  `bench/ml/results/h100/results_h100_gbdt_multitask.json`): 42/42 WIN across H100 (`sm_90a`, 8.65x geomean) and
+  A100 (`sm_80`, 9.01x geomean) vs best PyTorch per cell (8.83x combined geomean; matched inputs, exact 1st-tree
+  root splits on all 10 training cells, and sampled first-4 output parity verified across all 14 GBDT cells).
+
 - Accelerated AArch64 core vector, string, and HAMT runtime kernels across `src/air/rt/` (`xa_air_rt_core.aln`,
   `xa_air_rt_core_str.aln`, `xa_air_rt_w1_data_hamt_b.aln`): added NEON 32B/16B `rt_b_vec` / `rt_w1d_alloc_nil_vec`
   copy/fill, NEON byte-equality and ASCII `rt_string_downcase_slow` (preserving exact Tier-1 sandbox fuel parity on

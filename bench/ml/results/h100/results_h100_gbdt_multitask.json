@@ -1,0 +1,53 @@
+{
+  "schema_version": 2,
+  "suite": "h100_gbdt_multitask_vs_pytorch",
+  "provenance": {
+    "date_utc": "2026-12-26T12:57:21Z",
+    "protocol": "3-round counterbalanced interleaved ABBA (A1-B1-B2-A2-A3-B3), median of 3 rounds, Alien pure-ALN PTX 8.5 (sm_90a) & PTX 7.8 (sm_80) vs PyTorch Eager, Manual CUDAGraph, and torch.compile+CUDAGraph",
+    "pt_compile_cg_note": "torch.compile(fullgraph=True) per-feature missing-aware split evaluator / per-tree walker inside CUDAGraph",
+    "workload_equivalence": "Matched deterministic GPU-hashed u8 bins + varied labels + real argmax missing-aware split routing + vector-leaf updates; off-the-clock sampled parity verified on all 7/7 cells (exact 1st-tree root split on all 5/5 training cells, sampled first-4 task-0 output max_diff <= 5.96e-8)",
+    "reproduce_build": "./build/alien -O2 --lib-dir lib --file bench/ml/recsys/bench_a100_gbdt_multitask.aln --out-elf /tmp/bench_mt.elf",
+    "reproduce_abba": "ALIEN_ML_PLAN_CG_PATCH=1 python3 bench/ml/recsys/bench_a100_gbdt_multitask_pt.py --abba-elf /tmp/bench_mt.elf --rounds 3 --out /tmp/repro_gbdt_multitask_abba.json",
+    "reproduce_standalone": "ALIEN_ML_PLAN_CG_PATCH=1 /tmp/bench_mt.elf --call main -- --out /tmp/aln_mt.json && python3 bench/ml/recsys/bench_a100_gbdt_multitask_pt.py --alien /tmp/aln_mt.json --out /tmp/repro_gbdt_multitask_standalone.json"
+  },
+  "hardware_h100": {
+    "gpu": "NVIDIA H100",
+    "compute_capability": "9.0",
+    "ptx_target": "sm_90a",
+    "vram_gib": 95,
+    "pytorch_version": "2.17.0a0",
+    "cuda_version": "13.3.0"
+  },
+  "hardware_a100": {
+    "gpu": "NVIDIA PG509-210",
+    "compute_capability": "8.0",
+    "ptx_target": "sm_80",
+    "vram_gib": 79,
+    "pytorch_version": "2.17.0a0",
+    "cuda_version": "13.3.0"
+  },
+  "certification": {
+    "cu_budget": 0,
+    "gate_s_ptxas_12_8_and_13_0": "292/292 PASS (146 PTX modules x 2 toolchains, 0 warnings, 0 stack, 0 spills; includes all 42 Flash-NODE variants)",
+    "gate_m_compute_sanitizer_h100": "4/4 PASS (memcheck 0, racecheck 0, initcheck 0, synccheck 0)",
+    "gate_m_compute_sanitizer_a100": "4/4 PASS (memcheck 0, racecheck 0, initcheck 0, synccheck 0)",
+    "m46_cert_test": "PASS on live H100 sm_90a and A100 sm_80 (strict numeric CUDA 719 trap + PLAN_INFO captures>=1/replays>=1 + MT split tie-breaker exact)"
+  },
+  "summary": {
+    "h100_wins": 7,
+    "h100_total": 7,
+    "h100_geomean_vs_best_pt": 12.0833,
+    "a100_wins": 7,
+    "a100_total": 7,
+    "a100_geomean_vs_best_pt": 10.6738
+  },
+  "rows": [
+    {"cell":"mt_gbdt_train_100k_f64_t4_d6","h100_alien_us":2558.417,"h100_pt_eager_us":82171.215,"h100_pt_cudagraph_us":58286.985,"h100_pt_compile_cg_us":24817.01,"h100_speedup_vs_pt_eager":32.118,"h100_speedup_vs_pt_cudagraph":22.782,"h100_speedup_vs_pt_compile_cg":9.7,"h100_speedup_vs_best_pt":9.7,"a100_alien_us":4219.632,"a100_pt_eager_us":235874.322,"a100_pt_cudagraph_us":71697.021,"a100_pt_compile_cg_us":38965.779,"a100_speedup_vs_best_pt":9.234,"win":true},
+    {"cell":"mt_gbdt_train_500k_f64_t4_d6","h100_alien_us":10187.661,"h100_pt_eager_us":181313.333,"h100_pt_cudagraph_us":158398.669,"h100_pt_compile_cg_us":163882.021,"h100_speedup_vs_pt_eager":17.797,"h100_speedup_vs_pt_cudagraph":15.548,"h100_speedup_vs_pt_compile_cg":16.086,"h100_speedup_vs_best_pt":15.548,"a100_alien_us":16319.23,"a100_pt_eager_us":271649.266,"a100_pt_cudagraph_us":234912.637,"a100_pt_compile_cg_us":237747.207,"a100_speedup_vs_best_pt":14.395,"win":true},
+    {"cell":"mt_gbdt_train_500k_f64_t8_d6","h100_alien_us":19523.483,"h100_pt_eager_us":278228.674,"h100_pt_cudagraph_us":325104.755,"h100_pt_compile_cg_us":250677.439,"h100_speedup_vs_pt_eager":14.251,"h100_speedup_vs_pt_cudagraph":16.652,"h100_speedup_vs_pt_compile_cg":12.84,"h100_speedup_vs_best_pt":12.84,"a100_alien_us":32037.557,"a100_pt_eager_us":411117.64,"a100_pt_cudagraph_us":464701.463,"a100_pt_compile_cg_us":381525.554,"a100_speedup_vs_best_pt":11.909,"win":true},
+    {"cell":"mt_gbdt_train_1m_f64_t4_d6","h100_alien_us":19117.249,"h100_pt_eager_us":471197.886,"h100_pt_cudagraph_us":470227.794,"h100_pt_compile_cg_us":390074.645,"h100_speedup_vs_pt_eager":24.648,"h100_speedup_vs_pt_cudagraph":24.597,"h100_speedup_vs_pt_compile_cg":20.404,"h100_speedup_vs_best_pt":20.404,"a100_alien_us":31638.926,"a100_pt_eager_us":650337.388,"a100_pt_cudagraph_us":634027.885,"a100_pt_compile_cg_us":521309.215,"a100_speedup_vs_best_pt":16.477,"win":true},
+    {"cell":"mt_gbdt_train_1m_f64_t8_d6","h100_alien_us":37072.883,"h100_pt_eager_us":770681.143,"h100_pt_cudagraph_us":755273.486,"h100_pt_compile_cg_us":635755.563,"h100_speedup_vs_pt_eager":20.788,"h100_speedup_vs_pt_cudagraph":20.373,"h100_speedup_vs_pt_compile_cg":17.149,"h100_speedup_vs_best_pt":17.149,"a100_alien_us":61511.93,"a100_pt_eager_us":1151370.318,"a100_pt_cudagraph_us":1137202.591,"a100_pt_compile_cg_us":863857.733,"a100_speedup_vs_best_pt":14.044,"win":true},
+    {"cell":"mt_gbdt_infer100_100k_t8_d6","h100_alien_us":118.548,"h100_pt_eager_us":17995.561,"h100_pt_cudagraph_us":6663.823,"h100_pt_compile_cg_us":924.447,"h100_speedup_vs_pt_eager":151.8,"h100_speedup_vs_pt_cudagraph":56.212,"h100_speedup_vs_pt_compile_cg":7.798,"h100_speedup_vs_best_pt":7.798,"a100_alien_us":218.462,"a100_pt_eager_us":50268.564,"a100_pt_cudagraph_us":8606.827,"a100_pt_compile_cg_us":1346.324,"a100_speedup_vs_best_pt":6.163,"win":true},
+    {"cell":"mt_gbdt_infer100_1m_t8_d6","h100_alien_us":942.866,"h100_pt_eager_us":23673.062,"h100_pt_cudagraph_us":20280.926,"h100_pt_compile_cg_us":6711.605,"h100_speedup_vs_pt_eager":25.108,"h100_speedup_vs_pt_cudagraph":21.51,"h100_speedup_vs_pt_compile_cg":7.118,"h100_speedup_vs_best_pt":7.118,"a100_alien_us":1621.378,"a100_pt_eager_us":49960.358,"a100_pt_cudagraph_us":31215.883,"a100_pt_compile_cg_us":11336.093,"a100_speedup_vs_best_pt":6.992,"win":true}
+  ]
+}

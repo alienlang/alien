@@ -22,6 +22,7 @@
   (import common_util :as _cu)
   (import ml.math_pure :as mp)
   (import ml.cuda_node_flash :as nf)
+  (import ml.cuda_node_flash_sm90a :as nf90)
   (export NodeTreeCfg make-nodetreecfg nodetreecfg-p
           nodetreecfg-dt nodetreecfg-gate-mode nodetreecfg-b-sz nodetreecfg-in-dim
           nodetreecfg-num-trees nodetreecfg-depth nodetreecfg-out-dim
@@ -58,8 +59,10 @@
           node-route-train-kernels-for node-route-train-kernels
           node-fwd-kernels-for node-fwd-kernels
           node-train-kernels-for node-train-kernels node-all-kernels-for
+          node-fwd-kernels-fast-for node-train-kernels-fast-for
           node-route-fwd-plan-build node-route-train-plan-build
           node-fwd-plan-build node-train-plan-build
+          node-fwd-plan-build-fast node-train-plan-build-fast
           node-route-plan-compile! node-route-train-plan-compile!
           node-plan-compile! node-train-plan-compile!
           node-plan-run! node-plan-free!)
@@ -140,10 +143,10 @@
   (def- check-depth! ((who str) (dep i64)) -> i64
     (if (and (fx>= dep 1) (fx<= dep 10)) dep
       (error (cat who ": depth must be in [1, 10], got " (str dep)))))
-  ;; Validates target arch ("sm_80" or "sm_90").
+  ;; Validates target arch ("sm_80", "sm_90", or "sm_90a").
   (def- check-arch! ((who str) (arch str)) -> str
-    (if (or (equal arch "sm_80") (equal arch "sm_90")) arch
-      (error (cat who ": unsupported arch " arch " (expected sm_80 or sm_90)"))))
+    (if (or (equal arch "sm_80") (equal arch "sm_90") (equal arch "sm_90a")) arch
+      (error (cat who ": unsupported arch " arch " (expected sm_80, sm_90, or sm_90a)"))))
   ;; Validates NodeTreeCfg or raises a descriptive error.
   (def- check-cfg! ((who str) (c NodeTreeCfg)) -> NodeTreeCfg
     (if (node-cfg-ok-p c) c
@@ -158,8 +161,9 @@
   ;; Keep NODE validation first; cat-lines also decides how malformed entry spines fail.
   (def node-ptx-module-for ((arch str) (entries (list (list str)))) -> str
     (let* ((_a (check-arch! "node-ptx-module-for" arch))
-           (hdr (if (equal arch "sm_90") ".version 8.0\n.target sm_90\n.address_size 64\n"
-                  ".version 7.1\n.target sm_80\n.address_size 64\n"))
+           (hdr (cond ((equal arch "sm_90a") ".version 8.5\n.target sm_90a\n.address_size 64\n")
+                      ((equal arch "sm_90") ".version 8.0\n.target sm_90\n.address_size 64\n")
+                      (t ".version 7.1\n.target sm_80\n.address_size 64\n")))
            (lines (cat-lines entries)))
       (cat (string-join (cons hdr lines) "\n") "\n")))
   ;; Default portable sm_80 PTX 7.1 module builder.
@@ -783,12 +787,13 @@
   (def node-fwd-kernels-for ((arch str) (c NodeTreeCfg)) -> (list NodeTreeKSpec)
     (let* ((_a (check-arch! "node-fwd-kernels-for" arch))
            (_c (check-cfg! "node-fwd-kernels-for" c))
+           (fa (if (equal arch "sm_90a") "sm_90" arch))
            (dt (nodetreecfg-dt c)) (gm (nodetreecfg-gate-mode c)) (hm (nodetreecfg-has-mask c))
            (fl (nf/node-flash-eligible-p (nodetreecfg-b-sz c) (nodetreecfg-num-trees c)
                                          (nodetreecfg-depth c) (nodetreecfg-out-dim c))))
       (if fl
         (list (make-nodetreekspec (node-feat-gate-fwd-name dt gm) (node-feat-gate-fwd-ptx-for arch dt gm) 256)
-              (make-nodetreekspec (nf/node-flash-leaf-fwd-name dt hm) (nf/node-flash-leaf-fwd-ptx-for arch dt hm) 128))
+              (make-nodetreekspec (nf/node-flash-leaf-fwd-name dt hm) (nf/node-flash-leaf-fwd-ptx-for fa dt hm) 128))
         (list (make-nodetreekspec (node-feat-gate-fwd-name dt gm) (node-feat-gate-fwd-ptx-for arch dt gm) 256)
               (make-nodetreekspec (node-route-fwd-name dt hm) (node-route-fwd-ptx-for arch dt hm) 128)
               (make-nodetreekspec (node-scale-bias-fwd-name dt) (node-scale-bias-fwd-ptx-for arch dt) 256)))))
@@ -799,6 +804,7 @@
   (def node-train-kernels-for ((arch str) (c NodeTreeCfg)) -> (list NodeTreeKSpec)
     (let* ((_a (check-arch! "node-train-kernels-for" arch))
            (_c (check-cfg! "node-train-kernels-for" c))
+           (fa (if (equal arch "sm_90a") "sm_90" arch))
            (dt (nodetreecfg-dt c)) (gm (nodetreecfg-gate-mode c))
            (hm (nodetreecfg-has-mask c)) (dep (nodetreecfg-depth c))
            (fl (nf/node-flash-eligible-p (nodetreecfg-b-sz c) (nodetreecfg-num-trees c)
@@ -808,13 +814,43 @@
                     (make-nodetreekspec (node-bias-colsum-s2-name dt) (node-bias-colsum-s2-ptx-for arch dt) 256)
                     (if fl
                       (make-nodetreekspec (nf/node-flash-leaf-bwd-s1-name dt hm dep)
-                                          (nf/node-flash-leaf-bwd-s1-ptx-for arch dt hm dep) 128)
+                                          (nf/node-flash-leaf-bwd-s1-ptx-for fa dt hm dep) 128)
                       (make-nodetreekspec (node-route-bwd-s1-name dt hm dep) (node-route-bwd-s1-ptx-for arch dt hm dep) 128))
                     (make-nodetreekspec (node-colsum-s2-name dt) (node-colsum-s2-ptx-for arch dt) 256)
                     (make-nodetreekspec (node-feat-gate-bwd-name dt gm) (node-feat-gate-bwd-ptx-for arch dt gm) 256)))))
   ;; Default full training manifest for sm_80.
   (def node-train-kernels ((c NodeTreeCfg)) -> (list NodeTreeKSpec)
     (node-train-kernels-for "sm_80" c))
+
+  ;; Fast Hopper sm_90a / vectorized Ampere forward kernel manifest (BT=4 register-cached Flash-NODE).
+  (def node-fwd-kernels-fast-for ((arch str) (c NodeTreeCfg)) -> (list NodeTreeKSpec)
+    (let* ((_a (check-arch! "node-fwd-kernels-fast-for" arch))
+           (_c (check-cfg! "node-fwd-kernels-fast-for" c))
+           (dt (nodetreecfg-dt c)) (gm (nodetreecfg-gate-mode c)) (hm (nodetreecfg-has-mask c))
+           (fl (nf/node-flash-eligible-p (nodetreecfg-b-sz c) (nodetreecfg-num-trees c)
+                                         (nodetreecfg-depth c) (nodetreecfg-out-dim c))))
+      (if fl
+        (list (make-nodetreekspec (node-feat-gate-fwd-name dt gm) (node-feat-gate-fwd-ptx-for arch dt gm) 256)
+              (make-nodetreekspec (nf90/node-flash-fwd-fast-name dt hm) (nf90/node-flash-fwd-fast-ptx-for arch dt hm) 128))
+        (node-fwd-kernels-for arch c))))
+
+  ;; Fast Hopper sm_90a / vectorized Ampere training kernel manifest (BT=4 Flash-NODE fwd + unrolled bwd).
+  (def node-train-kernels-fast-for ((arch str) (c NodeTreeCfg)) -> (list NodeTreeKSpec)
+    (let* ((_a (check-arch! "node-train-kernels-fast-for" arch))
+           (_c (check-cfg! "node-train-kernels-fast-for" c))
+           (dt (nodetreecfg-dt c)) (gm (nodetreecfg-gate-mode c))
+           (hm (nodetreecfg-has-mask c)) (dep (nodetreecfg-depth c))
+           (fl (nf/node-flash-eligible-p (nodetreecfg-b-sz c) (nodetreecfg-num-trees c)
+                                         dep (nodetreecfg-out-dim c))))
+      (append (node-fwd-kernels-fast-for arch c)
+              (list (make-nodetreekspec (node-scale-bias-bwd-s1-name dt) (node-scale-bias-bwd-s1-ptx-for arch dt) 256)
+                    (make-nodetreekspec (node-bias-colsum-s2-name dt) (node-bias-colsum-s2-ptx-for arch dt) 256)
+                    (if fl
+                      (make-nodetreekspec (nf90/node-flash-bwd-s1-fast-name dt hm dep)
+                                          (nf90/node-flash-bwd-s1-fast-ptx-for arch dt hm dep) 128)
+                      (make-nodetreekspec (node-route-bwd-s1-name dt hm dep) (node-route-bwd-s1-ptx-for arch dt hm dep) 128))
+                    (make-nodetreekspec (node-colsum-s2-name dt) (node-colsum-s2-ptx-for arch dt) 256)
+                    (make-nodetreekspec (node-feat-gate-bwd-name dt gm) (node-feat-gate-bwd-ptx-for arch dt gm) 256)))))
 
   ;; Representative full kernel catalog across all dtypes, gate modes, masks, Flash & SMEM depths (d=1,6,8,10).
   (def node-all-kernels-for ((arch str)) -> (list NodeTreeKSpec)
@@ -996,6 +1032,124 @@
            (p9 (gemm p8 dsv-r wf-r bb dd md nil nil)) (dx-i (last-reg p9))
            (p10 (gemm p9 dsv-r rx md dd bb t nil)) (dwf-r (_cu/rref (last-reg p10)))
            ;; 5. Feature gate backward: d_feat from (feat, d_w_feat).
+           (p11 (alloc p10 dt (fx* md dd))) (dft-i (last-reg p11))
+           (p12 (klaunch p11 kids (node-feat-gate-bwd-name dt gm) (node-feat-gate-bwd-grid md) 256
+                         (list (cat "r:" dts ":" rft) (cat "r:" dts ":" dwf-r) (cat "w:" dts ":" (_cu/rref dft-i))
+                               (cat "s:u32:" (str md)) (cat "s:u32:" (str dd)) (cat "s:f32:" gp-h))))
+           (outs (list out-i dx-i dft-i dth-i dst-i dlf-i dbi-i))
+           (onames (node-train-output-keys c)))
+      (make-nodetreeplan (reverse (npe-rev p12)) outs onames (_cu/zip-reg-map onames outs (map)))))
+
+  ;; Fast cuBLASLt + BT=4 register-cached Flash-NODE forward emitter.
+  (def- emit-node-fwd-fast ((p0 u/Pe) (c NodeTreeCfg) (kids (map str i64)) (refs (map str str))) -> (list any)
+    (let* ((dt (nodetreecfg-dt c)) (dts (str dt)) (gm (nodetreecfg-gate-mode c)) (hm (nodetreecfg-has-mask c))
+           (bb (nodetreecfg-b-sz c)) (dd (nodetreecfg-in-dim c))
+           (m (nodetreecfg-num-trees c)) (dep (nodetreecfg-depth c)) (cc (nodetreecfg-out-dim c))
+           (l (node-pow2 dep)) (md (fx* m dep)) (ml (fx* m l))
+           (gp-h (f32-hex (nodetreecfg-gate-param c)))
+           (invs-h (f32-hex (mp/rsqrt (f64 m))))
+           (rx (ref-of refs "x")) (rft (ref-of refs "feat"))
+           (rth (ref-of refs "thresh")) (rst (ref-of refs "steep"))
+           (rlf (ref-of refs "leaf")) (rbi (ref-of refs "bias"))
+           (rmk (if hm (ref-of refs "drop_mask") ""))
+           (p1 (alloc p0 dt (fx* md dd))) (wf-r (_cu/rref (last-reg p1)))
+           (p2 (klaunch p1 kids (node-feat-gate-fwd-name dt gm) (node-feat-gate-fwd-grid md) 256
+                        (list (cat "r:" dts ":" rft) (cat "w:" dts ":" wf-r)
+                              (cat "s:u32:" (str md)) (cat "s:u32:" (str dd)) (cat "s:f32:" gp-h))))
+           (p3 (u/pe-lt-gemm p2 rx wf-r bb md dd nil t)) (sv-r (_cu/rref (last-reg p3))))
+      (if (nf/node-flash-eligible-p bb m dep cc)
+        (let* ((p4 (alloc p3 dt (fx* bb cc))) (out-i (last-reg p4))
+               (fargs (append (list (cat "r:" dts ":" sv-r) (cat "r:" dts ":" rth) (cat "r:" dts ":" rst))
+                              (if hm (list (cat "r:" dts ":" rmk)) nil)
+                              (list (cat "r:" dts ":" rlf) (cat "r:" dts ":" rbi) (cat "w:" dts ":" (_cu/rref out-i))
+                                    (cat "s:u32:" (str bb)) (cat "s:u32:" (str m)) (cat "s:u32:" (str dep))
+                                    (cat "s:u32:" (str l)) (cat "s:u32:" (str cc)) (cat "s:f32:" invs-h))))
+               (p5 (klaunch p4 kids (nf90/node-flash-fwd-fast-name dt hm) (nf90/node-flash-fwd-fast-grid bb) 128 fargs)))
+          (list p5 out-i wf-r sv-r ""))
+        (let* ((rres (emit-route-fwd p3 c kids sv-r rth rst rmk))
+               (p4 (car rres)) (lp-r (_cu/rref (cdr rres)))
+               (p5 (u/pe-lt-gemm p4 lp-r rlf bb cc ml nil nil)) (raw-r (_cu/rref (last-reg p5)))
+               (p6 (alloc p5 dt (fx* bb cc))) (out-i (last-reg p6))
+               (p7 (klaunch p6 kids (node-scale-bias-fwd-name dt) (node-scale-bias-fwd-grid bb cc) 256
+                            (list (cat "r:" dts ":" raw-r) (cat "r:" dts ":" rbi) (cat "w:" dts ":" (_cu/rref out-i))
+                                  (cat "s:u32:" (str bb)) (cat "s:u32:" (str cc)) (cat "s:f32:" invs-h)))))
+          (list p7 out-i wf-r sv-r lp-r)))))
+
+  (def node-fwd-plan-build-fast ((c NodeTreeCfg) (kids (map str i64)) (refs (map str str))) -> NodeTreePlan
+    (let* ((_c (check-cfg! "node-fwd-plan-build-fast" c))
+           (fres (emit-node-fwd-fast (make-npe nil 0) c kids refs))
+           (p (car fres)) (out-i (car (cdr fres)))
+           (outs (list out-i)) (onames (node-fwd-output-keys c)))
+      (make-nodetreeplan (reverse (npe-rev p)) outs onames (_cu/zip-reg-map onames outs (map)))))
+
+  (def- emit-flash-bwd-fast ((p0 u/Pe) (c NodeTreeCfg) (kids (map str i64))
+                             (rdo str) (sv-r str) (rth str) (rst str) (rmk str) (rlf str) (invs-h str)) -> (list any)
+    (let* ((dt (nodetreecfg-dt c)) (dts (str dt)) (hm (nodetreecfg-has-mask c))
+           (bb (nodetreecfg-b-sz c)) (m (nodetreecfg-num-trees c)) (dep (nodetreecfg-depth c))
+           (cc (nodetreecfg-out-dim c)) (l (node-pow2 dep)) (md (fx* m dep)) (mlc (fx* (fx* m l) cc))
+           (ns (nf90/node-flash-fast-num-splits bb mlc))
+           (p1 (alloc p0 dt (fx* bb md))) (dsv-i (last-reg p1))
+           (p2 (alloc p1 'f32 (fx* ns md))) (pth-i (last-reg p2))
+           (p3 (alloc p2 'f32 (fx* ns md))) (pst-i (last-reg p3))
+           (p4 (alloc p3 'f32 (fx* ns mlc))) (pdl-i (last-reg p4))
+           (bargs (append (list (cat "r:" dts ":" rdo) (cat "r:" dts ":" sv-r)
+                                (cat "r:" dts ":" rth) (cat "r:" dts ":" rst))
+                          (if hm (list (cat "r:" dts ":" rmk)) nil)
+                          (list (cat "r:" dts ":" rlf) (cat "w:" dts ":" (_cu/rref dsv-i))
+                                (cat "w:f32:" (_cu/rref pth-i)) (cat "w:f32:" (_cu/rref pst-i)) (cat "w:f32:" (_cu/rref pdl-i))
+                                (cat "s:u32:" (str bb)) (cat "s:u32:" (str m)) (cat "s:u32:" (str dep))
+                                (cat "s:u32:" (str l)) (cat "s:u32:" (str cc)) (cat "s:u32:" (str ns))
+                                (cat "s:f32:" invs-h))))
+           (p5 (klaunch p4 kids (nf90/node-flash-bwd-s1-fast-name dt hm dep)
+                        (nf90/node-flash-bwd-s1-fast-grid bb m dep cc) 128 bargs))
+           (p6 (alloc p5 dt md)) (dth-i (last-reg p6))
+           (p7 (alloc p6 dt md)) (dst-i (last-reg p7))
+           (p8 (klaunch p7 kids (node-colsum-s2-name dt) (node-colsum-s2-grid md) 256
+                        (node-colsum-s2-args dt (_cu/rref pth-i) (_cu/rref pst-i) (_cu/rref dth-i) (_cu/rref dst-i) ns md)))
+           (p9 (alloc p8 dt mlc)) (dlf-i (last-reg p9))
+           (p10 (klaunch p9 kids (node-bias-colsum-s2-name dt) (node-bias-colsum-s2-grid mlc) 256
+                         (list (cat "r:f32:" (_cu/rref pdl-i)) (cat "w:" dts ":" (_cu/rref dlf-i))
+                               (cat "s:u32:" (str ns)) (cat "s:u32:" (str mlc))))))
+      (list p10 (_cu/rref dsv-i) dth-i dst-i dlf-i)))
+
+  ;; Fast cuBLASLt + BT=4 register-cached Flash-NODE + unrolled backward training plan.
+  (def node-train-plan-build-fast ((c NodeTreeCfg) (kids (map str i64)) (refs (map str str))) -> NodeTreePlan
+    (let* ((_c (check-cfg! "node-train-plan-build-fast" c))
+           (dt (nodetreecfg-dt c)) (dts (str dt)) (gm (nodetreecfg-gate-mode c))
+           (bb (nodetreecfg-b-sz c)) (dd (nodetreecfg-in-dim c))
+           (m (nodetreecfg-num-trees c)) (dep (nodetreecfg-depth c)) (cc (nodetreecfg-out-dim c))
+           (md (fx* m dep)) (ml (fx* m (node-pow2 dep)))
+           (ns-bi (node-num-splits bb cc))
+           (gp-h (f32-hex (nodetreecfg-gate-param c)))
+           (invs-h (f32-hex (mp/rsqrt (f64 m))))
+           (fres (emit-node-fwd-fast (make-npe nil 0) c kids refs))
+           (pf (car fres)) (out-i (car (cdr fres)))
+           (wf-r (car (cdr (cdr fres)))) (sv-r (car (cdr (cdr (cdr fres)))))
+           (lp-r (car (cdr (cdr (cdr (cdr fres))))))
+           (rdo (ref-of refs "d_out")) (rx (ref-of refs "x")) (rft (ref-of refs "feat"))
+           (rth (ref-of refs "thresh")) (rst (ref-of refs "steep")) (rlf (ref-of refs "leaf"))
+           (rmk (if (nodetreecfg-has-mask c) (ref-of refs "drop_mask") ""))
+           (p1 (alloc pf dt (fx* bb cc))) (dr-r (_cu/rref (last-reg p1)))
+           (p2 (alloc p1 'f32 (fx* ns-bi cc))) (pdb-r (_cu/rref (last-reg p2)))
+           (p3 (klaunch p2 kids (node-scale-bias-bwd-s1-name dt) (node-scale-bias-bwd-s1-grid bb cc) 256
+                        (list (cat "r:" dts ":" rdo) (cat "w:" dts ":" dr-r) (cat "w:f32:" pdb-r)
+                              (cat "s:u32:" (str bb)) (cat "s:u32:" (str cc))
+                              (cat "s:u32:" (str ns-bi)) (cat "s:f32:" invs-h))))
+           (p4 (alloc p3 dt cc)) (dbi-i (last-reg p4))
+           (p5 (klaunch p4 kids (node-bias-colsum-s2-name dt) (node-bias-colsum-s2-grid cc) 256
+                        (list (cat "r:f32:" pdb-r) (cat "w:" dts ":" (_cu/rref dbi-i))
+                              (cat "s:u32:" (str ns-bi)) (cat "s:u32:" (str cc)))))
+           (mid (if (nf/node-flash-eligible-p bb m dep cc)
+                  (emit-flash-bwd-fast p5 c kids rdo sv-r rth rst rmk rlf invs-h)
+                  (let* ((p6 (u/pe-lt-gemm p5 lp-r dr-r ml cc bb t nil)) (dlf-i (last-reg p6))
+                         (p7 (u/pe-lt-gemm p6 dr-r rlf bb ml cc nil t)) (dlp-r (_cu/rref (last-reg p7)))
+                         (rb (emit-route-bwd p7 c kids dlp-r sv-r rth rst rmk)))
+                    (list (car rb) (_cu/rref (car (cdr rb))) (car (cdr (cdr rb))) (car (cdr (cdr (cdr rb)))) dlf-i))))
+           (p8 (car mid)) (dsv-r (car (cdr mid)))
+           (dth-i (car (cdr (cdr mid)))) (dst-i (car (cdr (cdr (cdr mid)))))
+           (dlf-i (car (cdr (cdr (cdr (cdr mid))))))
+           (p9 (u/pe-lt-gemm p8 dsv-r wf-r bb dd md nil nil)) (dx-i (last-reg p9))
+           (p10 (u/pe-lt-gemm p9 dsv-r rx md dd bb t nil)) (dwf-r (_cu/rref (last-reg p10)))
            (p11 (alloc p10 dt (fx* md dd))) (dft-i (last-reg p11))
            (p12 (klaunch p11 kids (node-feat-gate-bwd-name dt gm) (node-feat-gate-bwd-grid md) 256
                          (list (cat "r:" dts ":" rft) (cat "r:" dts ":" dwf-r) (cat "w:" dts ":" (_cu/rref dft-i))
