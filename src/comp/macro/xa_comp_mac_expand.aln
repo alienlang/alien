@@ -1993,28 +1993,39 @@
     ((null val) nil)
     ((null kstk) val)
     (t
-     (let* ((fr (car kstk)) (rem (cdr kstk)))
-       (if (eq (car fr) 'pair-a)
-         (xa-fev-scalar-ty-loop (nth 1 fr) 0 (nth 2 fr) (cons (list 'pair-b val (nth 3 fr)) rem))
-         (xa-fev-scalar-ty-co (xa-fev-wrap-list-ty (list 'pair-of (nth 1 fr) val) (nth 2 fr)) rem))))))
+     (let* ((fr (car kstk)) (rem (cdr kstk)) (k (car fr)))
+       (cond
+         ((eq k 'pair-a)
+          (xa-fev-scalar-ty-loop (nth 1 fr) 0 (nth 2 fr) (cons (list 'pair-b val (nth 3 fr)) rem)))
+         ((eq k 'pair-b)
+          (xa-fev-scalar-ty-co (xa-fev-wrap-list-ty (list 'pair-of (nth 1 fr) val) (nth 2 fr)) rem))
+         ((eq k 'map-a)
+          (xa-fev-scalar-ty-loop (nth 1 fr) 0 (nth 2 fr) (cons (list 'map-b val (nth 3 fr)) rem)))
+         (t
+          (xa-fev-scalar-ty-co (xa-fev-wrap-list-ty (list 'map-of (nth 1 fr) val) (nth 2 fr)) rem)))))))
 
-;; Tail-recursive CPS parser for scalar/list, nested `(list T)`, or `(pair A B)` type annotations (up to depth `rem`), else `nil`.
+;; Tail-recursive CPS parser for scalar/list/map, nested `(list T)`, `(pair A B)`, or `(map K V)` type annotations (up to depth `rem`), else `nil`.
 (def- xa-fev-scalar-ty-loop (rawt (d i64) (rem i64) kstk)
   (cond
     ((and (symbolp rawt) (not (null rawt)))
      (let ((s (string-downcase (str rawt))))
-       (if (or (equal s "i64") (equal s "int") (equal s "str") (equal s "bool") (equal s "sym") (equal s "any") (equal s "list"))
+       (if (or (equal s "i64") (equal s "int") (equal s "str") (equal s "bool") (equal s "sym") (equal s "any") (equal s "list") (equal s "map"))
          (xa-fev-scalar-ty-co (xa-fev-wrap-list-ty s d) kstk)
          nil)))
     ((and (fx> rem 0) (pairp rawt) (fx= (xa-fev-plen rawt 0) 2) (symbolp (car rawt))
           (equal (string-downcase (str (car rawt))) "list"))
      (xa-fev-scalar-ty-loop (nth 1 rawt) (fx+ d 1) (fx- rem 1) kstk))
-    ((and (fx> rem 0) (pairp rawt) (fx= (xa-fev-plen rawt 0) 3) (symbolp (car rawt))
-          (equal (string-downcase (str (car rawt))) "pair"))
-     (xa-fev-scalar-ty-loop (nth 1 rawt) 0 (fx- rem 1) (cons (list 'pair-a (nth 2 rawt) (fx- rem 1) d) kstk)))
+    ((and (fx> rem 0) (pairp rawt) (fx= (xa-fev-plen rawt 0) 3) (symbolp (car rawt)))
+     (let ((hs (string-downcase (str (car rawt)))))
+       (cond
+         ((equal hs "pair")
+          (xa-fev-scalar-ty-loop (nth 1 rawt) 0 (fx- rem 1) (cons (list 'pair-a (nth 2 rawt) (fx- rem 1) d) kstk)))
+         ((equal hs "map")
+          (xa-fev-scalar-ty-loop (nth 1 rawt) 0 (fx- rem 1) (cons (list 'map-a (nth 2 rawt) (fx- rem 1) d) kstk)))
+         (t nil))))
     (t nil)))
 
-;; Normalize a simple scalar/list, nested `(list T)`, or `(pair A B)` type annotation to a tag, else `nil`.
+;; Normalize a simple scalar/list/map, nested `(list T)`, `(pair A B)`, or `(map K V)` type annotation to a tag, else `nil`.
 (def xa-fev-scalar-ty (rawt) (xa-fev-scalar-ty-loop rawt 0 4 nil))
 
 ;; Return proper-list length of `xs` (>= 0), or negative `-(acc + 1)` on improper tail / budget exhaustion (`lim <= 0`).
@@ -2087,14 +2098,15 @@
         ((pairp d) (xa-fev-quote-depth-ok-p (cons (cons (car d) (fx+ dp 1)) (cons (cons (cdr d) dp) r))))
         (t (xa-fev-quote-depth-ok-p r))))))
 
-;; Sum conservative prologue native stack-slot budgets across helper parameter types (`list` 8, `int` 5, other typed 4, untyped/`any`/`bool` 2).
+;; Sum conservative prologue native stack-slot budgets across helper parameter types (`list`/`map` 8, `int` 5, other typed 4, untyped/`any`/`bool` 2).
 (def xa-fev-pty-slots (ptys (acc i64)) -> i64
   (if (null ptys)
     acc
     (let* ((ty (car ptys))
            (w (cond
                 ((or (null ty) (equal ty "any") (equal ty "bool")) 2)
-                ((or (equal ty "list") (and (pairp ty) (eq (car ty) 'list-of))) 8)
+                ((or (equal ty "list") (equal ty "map")
+                     (and (pairp ty) (or (eq (car ty) 'list-of) (eq (car ty) 'map-of)))) 8)
                 ((equal ty "int") 5)
                 (t 4))))
       (xa-fev-pty-slots (cdr ptys) (fx+ acc w)))))
@@ -2162,10 +2174,12 @@
                 (if (fx< na 0)
                   nil
                   (let ((w (cond
+                             ((or (eq hd 'get) (eq hd 'map-get) (eq hd '__xa_b_get) (eq hd '__xa_b_map-get)) 8)
                              ((or (eq hd '+) (eq hd '-) (eq hd '*) (eq hd '/) (eq hd 'mod)
-                                  (eq hd 'fx/) (eq hd 'fxmod) (eq hd '=) (eq hd '<) (eq hd '>) (eq hd '<=) (eq hd '>=)) 6)
+                                  (eq hd 'fx/) (eq hd 'fxmod) (eq hd '=) (eq hd '<) (eq hd '>) (eq hd '<=) (eq hd '>=)
+                                  (eq hd 'has) (eq hd 'map-has) (eq hd '__xa_b_has) (eq hd '__xa_b_map-has)) 6)
                              ((or (eq hd 'caar) (eq hd 'cadr) (eq hd 'cdar) (eq hd 'cddr)
-                                  (eq hd 'vecp) (eq hd 'f64p) (eq hd 'numberp)) 7)
+                                  (eq hd 'vecp) (eq hd 'mapp) (eq hd '__xa_b_mapp) (eq hd 'f64p) (eq hd 'numberp)) 7)
                              (t 2))))
                     (xa-fev-fn-bnds-ok-p (xa-fev-bnds-push-all (cdr e) el r) (fx- rem (fx+ 2 (fx* na w))) fns))))))))))))
 
