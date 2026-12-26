@@ -790,52 +790,102 @@
           (cons "faw_step_bf16" (faw/faw-step-ptx arch 'bf16))
           (cons "gbdt_lw_hist_leaf" (lw/gbdt-lw-hist-leaf-ptx-for arch)))))
 
+;; Rejects a missing, empty, or repeated --rt-bin instead of falling back to the environment.
+(def- rt-bin-flag! ((args (list str)) (path str)) -> str !try
+  (cond
+    ((null args) path)
+    ((not (equal (car args) "--rt-bin")) (rt-bin-flag! (cdr args) path))
+    ((not (equal path "")) (error "--rt-bin may be specified only once"))
+    ((or (null (cdr args)) (equal (cadr args) "") (string-eq-at (cadr args) 0 "--"))
+     (error "--rt-bin requires a non-empty path"))
+    (t (rt-bin-flag! (cddr args) (cadr args)))))
+
+;; Detects explicit masks without treating an unset CUDA_VISIBLE_DEVICES as masked.
+(def- cuda-masked-p () -> bool !exec
+  (let ((cvd (sh/getenv "CUDA_VISIBLE_DEVICES")))
+    (or (equal cvd "") (equal cvd "-1") (equal cvd "none") (equal cvd "NoDevFiles"))))
+
+;; Reports an optional Gate 2 skip or fails if CUDA was required by the caller.
+(def- gate-2-unavailable! ((required-by str) (reason str)) -> i64 (!io !try)
+  (if (not (equal required-by ""))
+    (error (cat required-by ": Gate 2: " reason))
+    (progn
+      (print (cat "[SKIP] Gate 2: " reason))
+      (print "M45_P1B_RECSYS_GBDT_SM90A_CERT_PASS arch=cpu")
+      0)))
+
+;; Runs Gate 2 live GPU certification and optional Gate 3 trap suite on an active CUDA session.
+(def- run-live-gpu-cert! ((bin str) (sess rt/RtSession) (use-cg bool) (skip-trap bool)) -> i64
+  (!io !fs !fs-ro !net !exec !try)
+  (let* ((_fi (rt/rt-enable-fast-ipc! sess))
+         (_cg (ok! "cg" (rt/rt-set-plan-cgraph sess use-cg)))
+         (ri (rt/rt-info sess))
+         (raw-arch (if (eq (car ri) 'ok) (map-get-or (cdr ri) "sm_arch" "sm_80") (str (rt/rt-session-arch sess))))
+         (tarch (u/ptx-target-arch-from-sm raw-arch)))
+    ;; Train oracles: B=32 (warp-1 zero-barrier), B=64 (multi-warp), MSE, non-mul-4 n=257/513, col_mask skip!
+    (test-gbdt-train-cell! sess tarch "bce_n257_f8_b32_d4" 257 8 32 4 'bce)
+    (test-gbdt-train-cell! sess tarch "bce_n513_f6_b64_d6" 513 6 64 6 'bce)
+    (test-gbdt-train-cell! sess tarch "mse_n301_f8_b32_d5" 301 8 32 5 'mse)
+    (test-gbdt-adversarial! sess tarch)
+    (test-gbdt-ties-nb! sess tarch 32)
+    (test-gbdt-ties-nb! sess tarch 64)
+    (test-gbdt-asym-tie-nb! sess tarch 32)
+    (test-gbdt-asym-tie-nb! sess tarch 64)
+    (test-gbdt-dd-ties-nb! sess tarch 32)
+    (test-gbdt-dd-ties-nb! sess tarch 64)
+    ;; Infer oracles: single-chunk SMEM (100t d=6), multi-chunk SMEM (180t d=6), direct fallback (2t d=14)!
+    (test-gbdt-infer-cell! sess tarch use-cg "smem_single_n513_100t_d6" 513 16 100 6)
+    (test-gbdt-infer-cell! sess tarch use-cg "smem_multi_n513_180t_d6"  513 16 180 6)
+    (test-gbdt-infer-cell! sess tarch use-cg "direct_n65_2t_d14"         65  8   2 14)
+    ;; Zero-recompute & split backward oracles (DCN-V2, HSTU, FusedLN dh_skip, MMoE)
+    (test-zero-recompute-bwd! sess tarch)
+    (test-fln-mmoe-bwd! sess tarch)
+    (rt/rt-stop sess)
+    (if (not skip-trap) (test-gbdt-fast-trap! bin tarch) 0)
+    (print (cat "M45_P1B_RECSYS_GBDT_SM90A_CERT_PASS arch=" tarch))
+    0))
+
+;; Starts the chosen binary and only runs live certification on a CUDA session.
+(def- start-gate-2! ((bin str) (required-by str) (use-cg bool) (skip-trap bool)) -> i64
+  (!io !fs !fs-ro !net !exec !try)
+  (let ((rs (rt/rt-start bin "cuda")))
+    (if (not (eq (car rs) 'ok))
+      (gate-2-unavailable! required-by (cat "rt-start failed for " bin ": " (str (cdr rs))))
+      (let* ((sess (cdr rs)) (backend (rt/rtsession-backend sess)))
+        (if (equal backend "cuda")
+          (run-live-gpu-cert! bin sess use-cg skip-trap)
+          (progn (rt/rt-stop sess)
+            (gate-2-unavailable! required-by (cat "runtime started non-cuda backend: " backend))))))))
+
+;; Runs host checks and selects the explicit daemon, a deliberate skip, or a fresh auto-build.
 (def main () -> i64 (!io !fs !fs-ro !net !exec !try)
-  (test-pure-sm90a-emission!)
   (let* ((args (cli-args))
+         (flag-bin (rt-bin-flag! args ""))
+         (env-bin (sh/getenv-or "ALIEN_ML_RT_BIN" ""))
+         (bin (if (equal flag-bin "") env-bin flag-bin))
+         (required-by (cond ((not (equal flag-bin "")) "--rt-bin")
+                            ((not (equal env-bin "")) "ALIEN_ML_RT_BIN")
+                            ((equal (sh/getenv-or "ALIEN_ML_REQUIRE_CUDA" "0") "1") "ALIEN_ML_REQUIRE_CUDA=1")
+                            (t "")))
          (dump-dir (arg-get args "--dump-ptx" ""))
          (skip-trap (or (equal (arg-get args "--skip-trap" "0") "1")
                         (equal (sh/getenv-or "M45_SKIP_TRAP" "0") "1")))
-         (use-cg (not (equal (arg-get args "--no-cgraph" "0") "1")))
-         (bin (arg-get args "--rt-bin" (sh/getenv-or "ALIEN_ML_RT_BIN" "ext/ml/build/alien-ml-rt"))))
-    (if (not (equal dump-dir ""))
+         (use-cg (not (equal (arg-get args "--no-cgraph" "0") "1"))))
+    (test-pure-sm90a-emission!)
+    (if (equal dump-dir "") nil
       (progn
         (dump-all-gate-s-ptx! dump-dir "sm_80")
         (dump-all-gate-s-ptx! dump-dir "sm_90a")
-        (print (cat "M45_DUMP_PTX_OK dir=" dump-dir))
-        0)
-      (let* ((req-cuda (equal (sh/getenv-or "ALIEN_ML_REQUIRE_CUDA" "0") "1"))
-             (rs (rt/rt-start bin "cuda")))
-        (if (eq (car rs) 'err)
-          (if req-cuda
-            (error (cat "ALIEN_ML_REQUIRE_CUDA=1 but CUDA unavailable: " (str (cdr rs))))
-            (progn (print (cat "[SKIP] Gate 2: CUDA unavailable (" (str (cdr rs)) ")"))
-                   (print "M45_P1B_RECSYS_GBDT_SM90A_CERT_PASS arch=cpu") 0))
-          (let* ((sess (cdr rs))
-                 (_fi (rt/rt-enable-fast-ipc! sess))
-                 (_cg (ok! "cg" (rt/rt-set-plan-cgraph sess use-cg)))
-                 (ri (rt/rt-info sess))
-                 (raw-arch (if (eq (car ri) 'ok) (map-get-or (cdr ri) "sm_arch" "sm_80") (str (rt/rt-session-arch sess))))
-                 (tarch (u/ptx-target-arch-from-sm raw-arch)))
-            ;; Train oracles: B=32 (warp-1 zero-barrier), B=64 (multi-warp), MSE, non-mul-4 n=257/513, col_mask skip!
-            (test-gbdt-train-cell! sess tarch "bce_n257_f8_b32_d4" 257 8 32 4 'bce)
-            (test-gbdt-train-cell! sess tarch "bce_n513_f6_b64_d6" 513 6 64 6 'bce)
-            (test-gbdt-train-cell! sess tarch "mse_n301_f8_b32_d5" 301 8 32 5 'mse)
-            (test-gbdt-adversarial! sess tarch)
-            (test-gbdt-ties-nb! sess tarch 32)
-            (test-gbdt-ties-nb! sess tarch 64)
-            (test-gbdt-asym-tie-nb! sess tarch 32)
-            (test-gbdt-asym-tie-nb! sess tarch 64)
-            (test-gbdt-dd-ties-nb! sess tarch 32)
-            (test-gbdt-dd-ties-nb! sess tarch 64)
-            ;; Infer oracles: single-chunk SMEM (100t d=6), multi-chunk SMEM (180t d=6), direct fallback (2t d=14)!
-            (test-gbdt-infer-cell! sess tarch use-cg "smem_single_n513_100t_d6" 513 16 100 6)
-            (test-gbdt-infer-cell! sess tarch use-cg "smem_multi_n513_180t_d6"  513 16 180 6)
-            (test-gbdt-infer-cell! sess tarch use-cg "direct_n65_2t_d14"         65  8   2 14)
-            ;; Zero-recompute & split backward oracles (DCN-V2, HSTU, FusedLN dh_skip, MMoE)
-            (test-zero-recompute-bwd! sess tarch)
-            (test-fln-mmoe-bwd! sess tarch)
-            (rt/rt-stop sess)
-            (if (not skip-trap) (test-gbdt-fast-trap! bin tarch) 0)
-            (print (cat "M45_P1B_RECSYS_GBDT_SM90A_CERT_PASS arch=" tarch))
-            0))))))
+        (print (cat "M45_DUMP_PTX_OK dir=" dump-dir))))
+    (cond
+      ((not (equal bin "")) (start-gate-2! bin required-by use-cg skip-trap))
+      ((and (not (equal dump-dir "")) (equal required-by ""))
+       (gate-2-unavailable! required-by "--dump-ptx requested"))
+      ((cuda-masked-p) (gate-2-unavailable! required-by "CUDA_VISIBLE_DEVICES masks CUDA devices"))
+      (t
+       (let ((br (rt/rt-build-daemon "." nil)))
+         (cond
+           ((eq (car br) 'ok) (start-gate-2! (str (cdr br)) required-by use-cg skip-trap))
+           ((or (eq (car br) 'no-cc) (eq (car br) 'no-sanitizer))
+            (gate-2-unavailable! required-by (str (cdr br))))
+           (t (error (cat "Gate 2: CUDA daemon build failed: " (format-sexp br))))))))))

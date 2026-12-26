@@ -36,7 +36,7 @@
 
   (def- compat-arch ((arch str)) -> str (if (equal arch "sm_90a") "sm_90" arch))
 
-  (def- ptx-hdr ((arch str)) -> str (u/ptx-hdr-sm90a-ver arch "7.5" "8.0"))
+  (def- ptx-hdr ((arch str)) -> str (u/ptx-hdr-ver arch "7.5" "8.0"))
 
   (def- retarget-sm90a ((arch str) (ptx str)) -> str
     (if (equal arch "sm_90a")
