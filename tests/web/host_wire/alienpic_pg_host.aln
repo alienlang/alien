@@ -1,0 +1,695 @@
+;;; tests/web/host_wire/alienpic_pg_host.aln -- Pure-Alien Playground host checks for tests/web/alienpic_playground_e2e_test.aln:
+;;; what the JS hosts do with malformed, trapped, or repeated Wasm calls, plus the UI-op runner and the AlienOS chrome.
+;;; Every export the hosts call runs through a fault hook, so each case is data here and every check is Alien.
+
+(module host_wire.alienpic_pg_host
+  (export run-host-checks)
+
+  (import sh :as sh)
+  (import str :as s)
+  (import sjson :as j)
+  (import web_bridge :as b)
+  (import web_test_helpers :as h)
+
+  ;; ---- Fault hooks ----
+
+  ;; Argument i of the hooked export call.
+  (def- arg ((i i64)) -> any (b/rp (list "$args" i)))
+
+  ;; Field k of the fault being injected.
+  (def- fld ((k str)) -> any (b/rp (list "_f" k)))
+
+  ;; UTF-8 text of n bytes at ptr in the hooked instance's memory, stored in var as.
+  (def- mem-text ((as str) (ptr any) (n any)) -> (list any)
+    (list (b/s-new "_v" "Uint8Array" (list (b/rp (list "_e" "memory" "buffer")) ptr n)) (b/s-let as (b/utf8of (b/r "_v")))))
+
+  ;; Write bytes to the hooked call's output region (argument oi) and return their count.
+  (def- reply-steps ((bytes any) (oi i64)) -> (list any)
+    (list (b/s-let "_b" bytes)
+          (b/s-new "_o" "Uint8Array" (list (b/rp (list "_e" "memory" "buffer")) (arg oi) (b/jlen (b/r "_b"))))
+          (b/s-call0 (list "_o" "set") (list (b/r "_b")))
+          (b/s-return (b/jlen (b/r "_b")))))
+
+  ;; Steps taken when the current fault has kind k.
+  (def- on-kind ((k str) (steps (list any))) -> any (b/s-if (b/jeq (fld "kind") k) steps))
+
+  ;; Call the real export nm with the caller's arguments, then answer with its JSON reply _j edited as reply.
+  (def- edit-steps ((nm str) (oi i64) (reply any)) -> (list any)
+    (append (list (b/s-apply "_rc" (list "_e" nm) (b/r "$args")))
+            (append (mem-text "_t" (arg oi) (b/num (b/r "_rc")))
+                    (cons (b/s-let "_j" (b/jparse (b/r "_t"))) (reply-steps (b/utf8 (b/jstr reply)) oi)))))
+
+  ;; The bytes of base64 text s as a JSON list of numbers.
+  (def- byte-list ((s any)) -> any (b/jinvoke (b/r "Array") "from" (b/jlist (list (b/b64 s)))))
+
+  ;; Counting wrapper for export nm of instance _e (in: its input is text a fault can match; its output pointer is argument oi). The first
+  ;; armed fault for nm whose text occurs in the request traps (down: so does every later call),
+  ;; returns v, or replaces or edits the reply (image: only its image; ckpt-list: its checkpoint as a list of bytes).
+  (def- hook ((nm str) (in bool) (oi i64)) -> any
+    (b/jfn nil
+      (append
+        (cons (b/s-ignore (b/jprop-inc (b/r "calls") nm 1))
+              (if in (mem-text "_rq" (arg 0) (b/num (arg 1))) (list (b/s-let "_rq" ""))))
+        (list
+          (b/s-let "_f" (b/jfind (b/r "faults") "x"
+                          (b/jand (list (b/jeq (b/rp (list "x" "fn")) nm) (b/jgt (b/rp (list "x" "n")) 0)
+                                        (b/jinc (b/r "_rq") (b/rp (list "x" "at")))))))
+          (b/s-if (b/r "_f")
+            (list (b/s-ignore (b/jprop-inc (b/r "_f") "n" -1))
+                  (on-kind "trap" (list (b/s-throw "injected trap" "RuntimeError")))
+                  (on-kind "rc" (list (b/s-return (fld "v"))))
+                  (on-kind "text" (reply-steps (b/utf8 (fld "v")) oi))
+                  (on-kind "hex" (reply-steps (b/hex (fld "v")) oi))
+                  (on-kind "down" (list (b/s-set "_f" "at" "") (b/s-throw "injected trap" "RuntimeError")))
+                  (on-kind "edit" (edit-steps nm oi (b/jspread (list (b/r "_j") (fld "v")))))
+                  (on-kind "image" (edit-steps nm oi (b/jspread (list (b/r "_j") (one "image" (b/jspread (list (b/rp (list "_j" "image")) (fld "v"))))))))
+                  (on-kind "ckpt-list"
+                    (edit-steps nm oi (b/jspread (list (b/r "_j") (one "image"
+                      (b/jspread (list (b/rp (list "_j" "image")) (one "ckpt_b64" (byte-list (b/rp (list "_j" "image" "ckpt_b64")))))))))))))
+          (b/s-apply "_rc" (list "_e" nm) (b/r "$args")) (b/s-mut "replyLen" (b/num (b/r "_rc")))))
+      (b/r "_rc")))
+
+  ;; Hook export nm when instance _e has it.
+  (def- hook-if ((nm str) (in bool) (oi i64)) -> any
+    (b/s-if (b/jin nm (b/r "_e")) (list (b/s-set "_w" nm (hook nm in oi)))))
+
+  ;; One fault: the next n calls of export fn whose request contains at misbehave as kind with value v.
+  (def- fault ((fn str) (at str) (n i64) (kind str) (v any)) -> any
+    (b/jmap (list (cons "fn" fn) (cons "at" at) (cons "n" n) (cons "kind" kind) (cons "v" v))))
+
+  ;; Arm exactly the faults fs.
+  (def- arm ((fs (list any))) -> any (b/s-mut "faults" (b/jlist fs)))
+
+  ;; Load the hosts with every Wasm instance hooked (the hook goes in before the first import).
+  (def- init-steps ((dist str)) -> (list any)
+    (list
+      (b/s-let "calls" (b/jmap (list (cons "backend_handle" 0) (cons "backend_seed" 0) (cons "ambc_inc_diff" 0) (cons "pg_core_call" 0) (cons "pg_check" 0) (cons "os_k_exec" 0))))
+      (b/s-let "faults" (b/jvec)) (b/s-let "replyLen" 0)
+      (b/s-let "realInstance" (b/rp (list "global" "WebAssembly" "Instance")))
+      (b/s-set (list "global" "WebAssembly") "Instance"
+        (b/jfn (list "m" "i")
+          (list (b/s-new "_n" "realInstance" (list (b/r "m") (b/r "i")))
+                (b/s-let "_e" (b/rp (list "_n" "exports"))) (b/s-let "_w" (b/jspread (list (b/r "_e"))))
+                (hook-if "backend_handle" t 2) (hook-if "backend_seed" nil 0) (hook-if "ambc_inc_diff" t 2)
+                (hook-if "pg_core_call" t 2) (hook-if "pg_check" nil 2) (hook-if "os_k_exec" t 0))
+          (b/jmap (list (cons "exports" (b/r "_w"))))))
+      (b/s-imp "pe" (sh/path-join dist "playground_engine.mjs"))
+      (b/s-imp "br" (sh/path-join dist "playground_core_bridge.mjs"))
+      (b/s-imp "pos" (sh/path-join dist "playground_os_host.mjs"))
+      (b/s-imp "poui" (sh/path-join dist "playground_os_ui.mjs"))
+      (b/s-read "compBytes" (sh/path-join dist "alien_touch_compiler.wasm") "bin")
+      (b/s-read "backBytes" (sh/path-join dist "alienpic_backend.wasm") "bin")
+      (b/s-read "osBytes" (sh/path-join dist "alien_os.wasm") "bin")
+      (b/s-read "uiSrc" (sh/path-join dist "alienpic_live.aln") "utf8")))
+
+  ;; ---- Engine: one backend call per write, and what a bad reply may not touch ----
+
+  ;; New engine var as over storage var store (framed: a read-only preview), logging its Warehouse delta events.
+  (def- mk-engine ((as str) (store str) (framed bool)) -> any
+    (b/s-call as (list "pe" "createPlaygroundEngine")
+      (list (b/jmap (list (cons "compilerWasmBytes" (b/r "compBytes")) (cons "backendWasmBytes" (b/r "backBytes"))
+                          (cons "storage" (b/r store)) (cons "framedReadOnly" (j/json-bool framed))
+                          (cons "onWarehouseDelta"
+                                (b/jfn (list "t" "x")
+                                  (list (b/s-push "deltas" (b/jlist (list (b/r "t") (b/rp (list "x" "event_id")) (b/rp (list "x" "event_type"))))))
+                                  (b/jundef))))))))
+
+  ;; Request method path (JSON body map, or nil) argument of engine.request, outside the rate-limit window.
+  (def- rq ((method str) (path any) (body any)) -> any
+    (b/jmap (list (cons "method" method) (cons "path" path) (cons "silent" (b/jt)) (cons "body" (if (null body) "" (b/jstr body))))))
+
+  ;; Everything engine e1 stores or shows of its database: bundle, media rows, and live sizes, as one string in var as.
+  (def- db-state ((as str)) -> (list any)
+    (list (b/s-call "_bn" (list "store" "get") (list "db_bundle")) (b/s-call "_md" (list "store" "loadAllMedia") nil)
+          (b/s-call "_gs" (list "e1" "getStorageStats") nil)
+          (b/s-let as (b/jstr (b/jlist (list (b/r "_bn") (b/jentries (b/r "_md")) (b/r "_gs")))))))
+
+  ;; 75 comments of about 480 bytes (one WAL compaction), then an upload: calls, sizes, and versions after each write.
+  (def- write-steps () -> (list any)
+    (list
+      (b/s-let "deltas" (b/jvec)) (b/s-let "trace" (b/jvec))
+      (b/s-call "store" (list "pe" "createKvStorage") (list (b/jt)))
+      (mk-engine "e1" "store" nil) (b/s-call0 (list "e1" "init") (list ""))
+      (b/s-call "seed0" (list "store" "get") (list "db_bundle"))
+      (b/s-for "i" 0 75
+        (list (b/s-let "_c" (b/rp (list "calls" "backend_handle")))
+              (b/s-call "_r" (list "e1" "request")
+                (list (rq "POST" "/api/posts/7/comments" (b/jmap (list (cons "body" (b/jcat (list (b/rep "c" 480) (b/r "i")))))))))
+              (b/s-let "_n" (b/jsub (b/rp (list "calls" "backend_handle")) (b/r "_c")))
+              (b/s-call "_b" (list "store" "get") (list "db_bundle"))
+              (b/s-push "trace"
+                (b/jlist (list (b/rp (list "_r" "status")) (b/r "_n")
+                               (b/rp (list "_r" "walBytes")) (b/jlen (b/b64 (b/rp (list "_b" "wal_b64"))))
+                               (b/rp (list "_r" "ckptBytes")) (b/jlen (b/b64 (b/rp (list "_b" "ckpt_b64"))))
+                               (b/rp (list "_r" "txId")) (b/rp (list "_b" "tx_id")) (b/rp (list "_b" "bundle_ver"))
+                               (b/jsub (b/r "replyLen") (b/jlen (b/rp (list "_b" "wal_b64")))))))))
+      (mk-engine "e2" "store" nil) (b/s-call0 (list "e2" "init") (list ""))
+      (b/s-call "_pg" (list "e2" "request") (list (rq "GET" "/api/posts/7" nil)))
+      (b/s-out "trace" (b/r "trace")) (b/s-out "reloaded" (b/rp (list "_pg" "body")))
+      (b/s-let "_c" (b/rp (list "calls" "backend_handle")))
+      (b/s-call "_up" (list "e1" "request")
+        (list (rq "POST" "/api/posts" (b/jmap (list (cons "world" "Mars") (cons "caption" "x") (cons "photo_b64" (b/rep "AAEC" 40000)))))))
+      (b/s-out "upCalls" (b/jsub (b/rp (list "calls" "backend_handle")) (b/r "_c"))) (b/s-out "upStatus" (b/rp (list "_up" "status")))
+      (b/s-call "_mu" (list "e1" "getMediaUrl") (list (b/jcat (list "u_" (b/rp (list (b/jparse (b/rp (list "_up" "body"))) "id"))))))
+      (b/s-out "upMedia" (b/jeq (b/r "_mu") (b/jcat (list "data:image/jpeg;base64," (b/rep "AAEC" 40000)))))
+      (b/s-out "deltas" (b/r "deltas"))))
+
+  ;; Send a request while fault f (or each of a list) is armed; push [label, status or error, route, body, state unchanged, faults left].
+  (def- refuse-case ((label str) (method str) (path str) (f any)) -> (list any)
+    (append (db-state "_s0")
+      (append (list (arm (if (pairp f) f (list f))) (b/s-try "_r" (list "e1" "request") (list (rq method path nil))))
+        (append (db-state "_s1")
+          (list (b/s-push "refused"
+                  (b/jlist (list label (b/jnullish (b/ropt (list "_r" "v" "status")) (b/ropt (list "_r" "err"))) (b/ropt (list "_r" "v" "route"))
+                                 (b/ropt (list "_r" "v" "body")) (b/jeq (b/r "_s0") (b/r "_s1")) (b/rp (list "faults" 0 "n"))))))))))
+
+  ;; A like whose real backend reply has the fields v merged in.
+  (def- like-case ((label str) (v any)) -> (list any)
+    (refuse-case label "POST" "/api/posts/7/like" (fault "backend_handle" "" 1 "edit" v)))
+
+  ;; {k: v} for a reply edit.
+  (def- one ((k str) (v any)) -> any (b/jmap (list (cons k v))))
+
+  ;; A like whose real backend reply has the fields v merged into its image.
+  (def- image-case ((label str) (v any)) -> (list any)
+    (refuse-case label "POST" "/api/posts/7/like" (fault "backend_handle" "" 1 "image" v)))
+
+  ;; The whole image of stored bundle b with WAL wal, claiming transaction tx in its JSON.
+  (def- bundle-image ((b str) (wal any) (tx any)) -> any
+    (b/jmap (list (cons "manifest_b64" (b/rp (list b "manifest_b64"))) (cons "ckpt_b64" (b/rp (list b "ckpt_b64"))) (cons "wal_b64" wal) (cons "tx_id" tx))))
+
+  ;; Manifest and checkpoint of stored bundle b, to put beside a real grown WAL.
+  (def- bundle-pair ((b str)) -> any
+    (b/jmap (list (cons "manifest_b64" (b/rp (list b "manifest_b64"))) (cons "ckpt_b64" (b/rp (list b "ckpt_b64"))))))
+
+  ;; An entry with this status and transaction id.
+  (def- entry ((status i64) (tx any)) -> any (one "entry" (b/jmap (list (cons "status" status) (cons "txId" tx)))))
+
+  ;; The WAL head of the stored bundle followed by tail.
+  (def- wal-with ((tail any)) -> any (one "wal_b64" (b/jcat (list (b/r "walHead") tail))))
+
+  ;; Backend replies that must never change the stored bundle or media.
+  (def- reply-cases () -> (list any)
+    (let ((sol "{\"entry\":{\"status\":200,\"txId\":99},\"image\":{\"tx_id\":99}}")
+          (sol-full "{\"entry\":{\"status\":200,\"txId\":99},\"media_id\":\"\",\"media_b64\":\"\",\"image\":{\"tx_id\":99}}")
+          (feed (lambda ((label str) (kind str) (v any)) -> (list any) (refuse-case label "GET" "/api/feed" (fault "backend_handle" "" 1 kind v)))))
+      (list
+        (feed "read with an image: no data" "text" sol)
+        (feed "read with an image: complete" "edit" (one "image" (bundle-image "good" (b/rp (list "good" "wal_b64")) (b/rp (list "good" "tx_id")))))
+        (refuse-case "write: image without data" "POST" "/api/posts/7/like" (fault "backend_handle" "" 1 "text" sol))
+        (refuse-case "write: only the image malformed" "POST" "/api/posts/7/like" (fault "backend_handle" "" 1 "text" sol-full))
+        (feed "no entry" "text" "{\"error\":\"x\"}") (feed "null reply" "text" "null") (feed "list reply" "text" "[]")
+        (feed "entry of the wrong type" "edit" (one "entry" "200"))
+        (feed "entry without status" "edit" (one "entry" (one "txId" 1)))
+        (feed "read far ahead of the database" "edit" (entry 200 999999)) (feed "read before the database" "edit" (entry 200 -50))
+        ;; an old image under a fresh transaction id in the JSON around it
+        (like-case "the seed image" (one "image" (bundle-image "seed0" (b/rp (list "seed0" "wal_b64")) (b/r "likeTx"))))
+        (like-case "the stored image" (one "image" (bundle-image "good" (b/rp (list "good" "wal_b64")) (b/r "likeTx"))))
+        (image-case "the grown WAL over the seed" (bundle-pair "seed0"))
+        (image-case "the grown WAL over the stored checkpoint" (bundle-pair "good"))
+        (image-case "the grown WAL with stored bytes changed"
+          (one "wal_b64" (b/jcat (list (b/jslice (b/rp (list "next1" "wal_b64")) 0 100) "AAAA" (b/jslice (b/rp (list "next1" "wal_b64")) 104 (b/jundef))))))
+        (like-case "the stored image, truthfully labelled"
+          (b/jspread (list (one "image" (bundle-image "good" (b/rp (list "good" "wal_b64")) (b/rp (list "good" "tx_id")))) (entry 200 (b/rp (list "good" "tx_id"))))))
+        (image-case "the seed WAL" (one "wal_b64" (b/rp (list "seed0" "wal_b64"))))
+        (like-case "entry ahead of its image" (entry 200 (b/jadd (b/r "likeTx") 1))) (like-case "entry behind its image" (entry 200 (b/rp (list "good" "tx_id"))))
+        (image-case "WAL missing" (one "wal_b64" (b/jundef))) (image-case "WAL not a string" (one "wal_b64" 7))
+        (image-case "WAL with a bad character" (wal-with "AA*A")) (image-case "WAL with inner padding" (wal-with "AA==AAAA"))
+        (image-case "WAL of a broken length" (wal-with "AAAAA")) (image-case "WAL grown by zeros" (wal-with (b/rep "AAAA" 40)))
+        (image-case "WAL cut short" (one "wal_b64" (b/jslice (b/r "walHead") 0 60))) (image-case "WAL one group short" (one "wal_b64" (b/r "walHead")))
+        (image-case "WAL not grown" (one "wal_b64" (b/rp (list "good" "wal_b64"))))
+        (image-case "manifest without checkpoint" (one "manifest_b64" (b/rp (list "good" "manifest_b64"))))
+        (image-case "checkpoint without manifest" (one "ckpt_b64" (b/rp (list "good" "ckpt_b64"))))
+        (image-case "null checkpoint" (one "ckpt_b64" (b/jn)))
+        (like-case "success without an image" (one "image" (b/jundef)))
+        (like-case "media missing" (one "media_b64" (b/jundef))) (like-case "media of another type" (b/jmap (list (cons "media_id" "u_9") (cons "media_b64" 7))))
+        (like-case "media without an id" (one "media_b64" "AAAA"))
+        (refuse-case "write: core down" "POST" "/api/posts/7/like" (fault "pg_check" "" 1 "trap" ""))
+        (refuse-case "write: empty core verdict" "POST" "/api/posts/7/like" (fault "pg_check" "" 1 "text" "{\"ok\":true}"))
+        (refuse-case "write: no transaction id in the entry or the core verdict" "POST" "/api/posts/7/like"
+          (list (fault "pg_check" "" 1 "text" "{\"ok\":true}") (fault "backend_handle" "" 1 "edit" (entry 200 (b/jundef)))))
+        (refuse-case "write: core refusal with numbers" "POST" "/api/posts/7/like"
+          (fault "pg_check" "" 1 "text" (b/jcat (list "{\"ok\":false,\"lsn\":1,\"tx\":" (b/r "likeTx") "}")))))))
+
+  ;; Seed replies on which resetDb must fail before it clears anything: push [label, error, state unchanged].
+  (def- reset-case ((label str) (f any)) -> (list any)
+    (append (db-state "_s0")
+      (append (list (arm (list f)) (b/s-try "_r" (list "e1" "resetDb") nil))
+        (append (db-state "_s1")
+          (list (b/s-push "resets" (b/jlist (list label (b/ropt (list "_r" "err")) (b/jeq (b/r "_s0") (b/r "_s1"))))))))))
+
+  ;; Run every malformed-reply case over a database that holds an uploaded photo, then show it still works and resets.
+  (def- fault-steps () -> (list any)
+    (append
+      (list (b/s-let "refused" (b/jvec)) (b/s-let "resets" (b/jvec))
+            (b/s-call "good" (list "store" "get") (list "db_bundle"))
+            (b/s-let "likeTx" (b/jadd (b/rp (list "good" "tx_id")) 1)) (b/s-let "walHead" (b/jslice (b/rp (list "good" "wal_b64")) 0 -4))
+            (b/s-let "walHdr" (b/jslice (b/rp (list "good" "wal_b64")) 0 48))
+            (b/s-let "ckTx" (b/rp (list (b/b64 (b/rp (list "good" "manifest_b64"))) 40)))
+            ;; twins: the bundle a like really gives over the stored bundle (next1) and over a fresh seed (next0)
+            (b/s-call "tw1" (list "pe" "createKvStorage") (list (b/jt))) (b/s-call0 (list "tw1" "set") (list "db_bundle" (b/r "good")))
+            (mk-engine "t1" "tw1" nil) (b/s-call0 (list "t1" "init") (list "")) (b/s-call0 (list "t1" "request") (list (rq "POST" "/api/posts/7/like" nil)))
+            (b/s-call "next1" (list "tw1" "get") (list "db_bundle"))
+            (b/s-call "tw0" (list "pe" "createKvStorage") (list (b/jt))) (mk-engine "t0" "tw0" nil) (b/s-call0 (list "t0" "init") (list ""))
+            (b/s-call0 (list "t0" "request") (list (rq "POST" "/api/posts/7/like" nil))) (b/s-call "next0" (list "tw0" "get") (list "db_bundle"))
+            ;; an engine whose last image another tab replaced: by one with the same empty WAL, then by one with a grown WAL
+            (mk-engine "t2" "tw0" nil) (b/s-call0 (list "t2" "resetDb") nil)
+            (b/s-call0 (list "tw0" "set") (list "db_bundle" (b/jspread (list (bundle-image "good" (b/r "walHdr") (b/r "ckTx")) (b/jmap (list (cons "bundle_ver" 9) (cons "db_incarnation" 9)))))))
+            (b/s-call "_t2" (list "t2" "request") (list (rq "POST" "/api/posts/7/like" nil))) (b/s-call "_t0" (list "t0" "request") (list (rq "POST" "/api/posts/7/like" nil)))
+            (b/s-call "_t3" (list "t2" "request") (list (rq "POST" "/api/posts/7/like" nil)))
+            ;; saved bundles whose tx_id field is ahead of the image, or missing: the image decides
+            (b/s-let "ids" (b/jvec))
+            (b/s-each "_id" (b/jlist (list 999 (b/jundef)))
+              (list (b/s-call0 (list "tw1" "set") (list "db_bundle" (b/jspread (list (b/r "good") (b/jmap (list (cons "tx_id" (b/r "_id"))))))))
+                    (mk-engine "t3" "tw1" nil) (b/s-call0 (list "t3" "init") (list "")) (b/s-call "_ct" (list "t3" "getCurrentTxId") nil)
+                    (b/s-call "_rd" (list "t3" "request") (list (rq "GET" "/api/posts/7" nil)))
+                    (b/s-call "_wr" (list "t3" "request") (list (rq "POST" "/api/posts/7/like" nil)))
+                    (b/s-push "ids" (b/jlist (list (b/rp (list "_rd" "status")) (b/jsub (b/r "_ct") (b/rp (list "good" "tx_id"))) (b/rp (list "_wr" "status")))))))
+            (b/s-out "ids" (b/r "ids"))
+            ;; a commit against an older stored version is refused and stores nothing
+            (b/s-try "_vc" (list "tw1" "commitBundleAtomic") (list (b/jmap (list (cons "bundle" (b/r "good")) (cons "expectedBundleVer" 1)))))
+            (b/s-call "_vb" (list "tw1" "get") (list "db_bundle"))
+            (b/s-out "version" (b/jlist (list (b/rp (list "_vc" "ok")) (b/jeq (b/rp (list "_vb" "bundle_ver")) (b/rp (list "next1" "bundle_ver"))))))
+            (b/s-out "tabs" (b/jlist (list (b/rp (list "_t2" "status")) (b/rp (list "_t0" "status")) (b/rp (list "_t3" "status")) (b/jsub (b/rp (list "_t3" "txId")) (b/r "ckTx"))))))
+      (append (concat-all (reply-cases))
+        (append
+          (list (b/s-out "refused" (b/r "refused")))
+          (append
+            (list (arm nil)
+                  ;; a lone surrogate never parses as a request; a delete that matches no row changes nothing
+                  (b/s-call "_ls" (list "e1" "request") (list (b/jmap (list (cons "path" "/api/feed") (cons "query" (b/jparse "\"world=\\ud800\""))))))
+                  (b/s-out "surrogate" (b/jlist (list (b/rp (list "_ls" "status")) (b/rp (list "_ls" "route")) (b/jeq (b/rp (list "_ls" "path")) (b/jparse "\"/api/feed?world=\\ufffd\"")) (b/rp (list "_ls" "body")))))
+                  (b/s-call "_nd" (list "e1" "request") (list (rq "POST" "/api/aql" (one "aql" "(delete comments :where (= id 99999))"))))
+                  (b/s-call "_b" (list "store" "get") (list "db_bundle"))
+                  (b/s-out "noRow" (b/jlist (list (b/rp (list "_nd" "status")) (b/jeq (b/jstr (b/r "_b")) (b/jstr (b/r "good"))))))
+                  (b/s-call "_ok" (list "e1" "request") (list (rq "POST" "/api/posts/7/like" nil)))
+                  (b/s-call "_b" (list "store" "get") (list "db_bundle"))
+                  (b/s-out "after" (b/jlist (list (b/rp (list "_ok" "status")) (b/jsub (b/rp (list "_b" "bundle_ver")) (b/rp (list "good" "bundle_ver")))
+                                                  (b/jsub (b/rp (list "_b" "tx_id")) (b/rp (list "good" "tx_id")))))))
+            (append (concat-all (list
+                      (reset-case "image without data" (fault "backend_seed" "" 1 "text" "{\"ok\":true,\"image\":{\"tx_id\":99},\"stats\":{\"tx_id\":99}}"))
+                      (reset-case "WAL-only image" (fault "backend_seed" "" 1 "image" (b/jmap (list (cons "manifest_b64" (b/jundef)) (cons "ckpt_b64" (b/jundef))))))
+                      ;; an old image under the seed's own statistics, then under matching ones
+                      (reset-case "old image, seed stats" (fault "backend_seed" "" 1 "edit" (one "image" (bundle-image "good" (b/r "walHdr") 2))))
+                      (reset-case "old image, own stats" (fault "backend_seed" "" 1 "edit"
+                        (b/jmap (list (cons "image" (bundle-image "good" (b/r "walHdr") (b/r "ckTx"))) (cons "stats" (one "tx_id" (b/r "ckTx")))))))
+                      (reset-case "seed stats of another transaction" (fault "backend_seed" "" 1 "edit" (one "stats" (one "tx_id" 99))))
+                      (reset-case "seed with frames in its WAL" (fault "backend_seed" "" 1 "image" (one "wal_b64" (b/rp (list "good" "wal_b64")))))
+                      (reset-case "seed over another checkpoint" (fault "backend_seed" "" 1 "image" (one "ckpt_b64" (b/rp (list "good" "ckpt_b64")))))
+                      (reset-case "seed checkpoint in loose base64" (fault "backend_seed" "" 1 "image" (one "ckpt_b64" (b/jcat (list (b/rp (list "seed0" "ckpt_b64")) "\n")))))
+                      (reset-case "seed checkpoint as a list of bytes" (fault "backend_seed" "" 1 "ckpt-list" ""))
+                      (reset-case "core down" (fault "pg_check" "" 1 "trap" ""))
+                      (reset-case "not ok, with an image" (fault "backend_seed" "" 1 "edit" (one "ok" (b/jf))))
+                      (reset-case "no image" (fault "backend_seed" "" 1 "edit" (one "image" (b/jundef))))
+                      (reset-case "no stats" (fault "backend_seed" "" 1 "edit" (one "stats" (b/jundef))))
+                      (reset-case "not ok" (fault "backend_seed" "" 1 "text" "{\"ok\":false,\"error\":\"seed boom\"}"))))
+              (list (arm nil) (b/s-out "resets" (b/r "resets")) (b/s-call0 (list "e1" "resetDb") nil)
+                    (b/s-call "_b" (list "store" "get") (list "db_bundle")) (b/s-call "_md" (list "store" "loadAllMedia") nil)
+                    (b/s-out "reset" (b/jlist (list (b/rp (list "_b" "bundle_ver")) (b/rp (list "_b" "db_incarnation")) (b/jlen (b/r "_md")))))
+                    ;; a framed preview never adopts an image, not even from its own session request
+                    (mk-engine "fr" "store" t)
+                    (arm (list (fault "backend_handle" "/api/auth/session" 1 "edit"
+                                 (b/jspread (list (one "image" (one "wal_b64" (b/rp (list "next0" "wal_b64")))) (one "entry" (b/jmap (list (cons "status" 200) (cons "txId" 3) (cons "body" "{}")))))))))
+                    (b/s-call0 (list "fr" "init") (list "")) (b/s-call "_gs" (list "fr" "getStorageStats") nil)
+                    (b/s-out "framed" (b/jlist (list (b/rp (list "faults" 0 "n")) (b/rp (list "_gs" "walBytes"))))) (arm nil))))))))
+
+  ;; A compaction whose checkpoint arrives as a list of bytes, and a saved WAL whose header is damaged. Likes add
+  ;; small frames and leave the checkpoint small, so the loop can stop just short of the 32 KiB compaction point:
+  ;; the like after the refused one really does compact, which is what makes the refusal evidence.
+  (def- store-steps () -> (list any)
+    (let ((like (rq "POST" "/api/posts/7/like" nil)) (feed (rq "GET" "/api/feed" nil)))
+      (list
+        (b/s-call "tw2" (list "pe" "createKvStorage") (list (b/jt))) (mk-engine "t4" "tw2" nil) (b/s-call0 (list "t4" "init") (list ""))
+        (b/s-let "_n" 0) (b/s-call "_g" (list "t4" "getStorageStats") nil)
+        (b/s-while (b/jand (list (b/jlt (b/rp (list "_g" "walBytes")) 32580) (b/jlt (b/r "_n") 400)))
+          (list (b/s-call "_g" (list "t4" "request") (list like)) (b/s-inc "_n" 1)))
+        (b/s-call "_b0" (list "tw2" "get") (list "db_bundle"))
+        (arm (list (fault "backend_handle" "" 1 "ckpt-list" ""))) (b/s-try "_r" (list "t4" "request") (list like))
+        (b/s-call "_b1" (list "tw2" "get") (list "db_bundle")) (b/s-let "_fn" (b/rp (list "faults" 0 "n"))) (arm nil)
+        (b/s-call "_fd" (list "t4" "request") (list feed)) (b/s-call "_ok" (list "t4" "request") (list like))
+        (b/s-out "ckptList" (b/jlist (list (b/jnullish (b/ropt (list "_r" "v" "status")) (b/ropt (list "_r" "err")))
+                                           (b/jeq (b/jstr (b/r "_b0")) (b/jstr (b/r "_b1"))) (b/r "_fn")
+                                           (b/rp (list "_fd" "status")) (b/rp (list "_ok" "status")) (b/rp (list "_ok" "walBytes")))))
+        ;; one flipped byte in the header of a WAL that holds nothing else, which the backend reads as empty
+        (b/s-call "tw3" (list "pe" "createKvStorage") (list (b/jt))) (mk-engine "t5" "tw3" nil) (b/s-call0 (list "t5" "init") (list ""))
+        (b/s-call "_b" (list "tw3" "get") (list "db_bundle")) (b/s-xor "_w" (b/b64 (b/rp (list "_b" "wal_b64"))) 0 1)
+        (b/s-call0 (list "tw3" "set") (list "db_bundle" (b/jspread (list (b/r "_b") (one "wal_b64" (b/b64of (b/r "_w")))))))
+        (b/s-call "_b0" (list "tw3" "get") (list "db_bundle")) (b/s-try "_r" (list "t5" "request") (list like))
+        (b/s-call "_b1" (list "tw3" "get") (list "db_bundle")) (b/s-call "_fd" (list "t5" "request") (list feed))
+        (b/s-out "badHeader" (b/jlist (list (b/jnullish (b/ropt (list "_r" "v" "status")) (b/ropt (list "_r" "err")))
+                                            (b/jeq (b/jstr (b/r "_b0")) (b/jstr (b/r "_b1"))) (b/rp (list "_fd" "status"))))))))
+
+  ;; Concatenate step lists in order.
+  (def- concat-all ((xs (list any))) -> (list any) (concat-lp (reverse xs) nil))
+
+  ;; Prepend each list of the reversed xs to acc.
+  (def- concat-lp ((xs (list any)) (acc (list any))) -> (list any)
+    (if (null xs) acc (concat-lp (cdr xs) (append (car xs) acc))))
+
+  ;; ---- Compiler bridge ----
+
+  ;; Hex of the 12-byte ambc_inc_diff reply header (one recompiled function, none for a no-op; lengths under 256).
+  (def- hdr ((mode str) (rsv str) (amdp str) (ambc str)) -> str (cat mode (if (equal mode "00") "0000" "0100") rsv amdp "000000" ambc "000000"))
+
+  ;; Hex of the schema hash text 0123456789abcdef.
+  (def- hash-hex () -> str "30313233343536373839616263646566")
+
+  ;; Hex of a 48-byte bytecode header with this magic, version, and size, holding schema hash 0x0123456789abcdef.
+  (def- ambc-hex ((magic str) (ver str) (size str)) -> str (cat magic ver "000000" size "000000" "00000000" "efcdab8967452301" (zeros 24)))
+  (def- ambc-ok () -> str (ambc-hex "414d4243" "01" "30"))
+
+  ;; Hex of an 84-byte delta header with this magic, version, and closing function count and reserved half-word.
+  (def- amdp-hex ((magic str) (ver str) (tail str)) -> str (cat magic ver "000000" (zeros 72) tail))
+  (def- amdp-ok () -> str (amdp-hex "414d4450" "01" "01000000"))
+
+  ;; Hex of n zero bytes.
+  (def- zeros ((n i64)) -> str (if (fx<= n 0) "" (cat "00" (zeros (fx- n 1)))))
+
+  ;; [label, needs an adopted base, reply hex] for ambc_inc_diff replies that must not be adopted (the first four are fine).
+  (def- ambc-cases () -> (list any)
+    (list
+      (vec "control: full" nil (cat (hdr "02" "00" "00" "30") (ambc-ok) (hash-hex)))
+      (vec "control: delta" t (cat (hdr "01" "00" "54" "30") (amdp-ok) (ambc-ok) (hash-hex)))
+      (vec "control: schema change" t (cat (hdr "03" "00" "00" "30") (ambc-ok) (hash-hex)))
+      (vec "control: no-op" t (hdr "00" "00" "00" "00"))
+      (vec "empty" t "") (vec "one byte" t "02") (vec "eleven bytes" t "0201000000000030000000")
+      (vec "unknown mode" t (cat (hdr "04" "00" "00" "30") (ambc-ok) (hash-hex)))
+      (vec "reserved byte set" t (cat (hdr "02" "01" "00" "30") (ambc-ok) (hash-hex)))
+      (vec "no bytecode" t (cat (hdr "02" "00" "00" "00") (hash-hex)))
+      (vec "bytecode longer than the reply" t (cat (hdr "02" "00" "00" "ff") (ambc-ok) (hash-hex)))
+      (vec "delta longer than the reply" t (cat (hdr "01" "00" "ff" "30") (amdp-ok) (ambc-ok) (hash-hex)))
+      (vec "no schema hash" t (cat (hdr "02" "00" "00" "30") (ambc-ok)))
+      (vec "schema hash of another image" t (cat (hdr "02" "00" "00" "30") (ambc-ok) "31313233343536373839616263646566"))
+      (vec "trailing byte" t (cat (hdr "02" "00" "00" "30") (ambc-ok) (hash-hex) "30"))
+      (vec "no-op with a payload" t (cat (hdr "00" "00" "00" "30") (ambc-ok) (hash-hex)))
+      (vec "no-op with a claimed payload" t (hdr "00" "00" "00" "30"))
+      (vec "no-op without a base" nil (hdr "00" "00" "00" "00"))
+      (vec "delta without a base" nil (cat (hdr "01" "00" "54" "30") (amdp-ok) (ambc-ok) (hash-hex)))
+      (vec "schema change without a base" nil (cat (hdr "03" "00" "00" "30") (ambc-ok) (hash-hex)))
+      (vec "delta mode without a delta" t (cat (hdr "01" "00" "00" "04") "414d4243" (hash-hex)))
+      (vec "delta mode without a delta, real bytecode" t (cat (hdr "01" "00" "00" "30") (ambc-ok) (hash-hex)))
+      (vec "full mode with a delta" t (cat (hdr "02" "00" "54" "30") (amdp-ok) (ambc-ok) (hash-hex)))
+      (vec "schema change with a delta" t (cat (hdr "03" "00" "54" "30") (amdp-ok) (ambc-ok) (hash-hex)))
+      (vec "delta of the wrong magic" t (cat (hdr "01" "00" "54" "30") (amdp-hex "414d4243" "01" "01000000") (ambc-ok) (hash-hex)))
+      (vec "delta of another version" t (cat (hdr "01" "00" "54" "30") (amdp-hex "414d4450" "02" "01000000") (ambc-ok) (hash-hex)))
+      (vec "delta with its reserved half-word set" t (cat (hdr "01" "00" "54" "30") (amdp-hex "414d4450" "01" "01000100") (ambc-ok) (hash-hex)))
+      (vec "delta of another function count" t (cat (hdr "01" "00" "54" "30") (amdp-hex "414d4450" "01" "02000000") (ambc-ok) (hash-hex)))
+      (vec "no-op with a trailing byte" t (cat (hdr "00" "00" "00" "00") "aa"))
+      (vec "no-op that claims a function" t "000100000000000000000000")
+      (vec "delta header reaching into the bytecode" t
+        (cat (hdr "01" "00" "08" "60") "414d445001000000" (ambc-hex "414d4243" "01" "60") (zeros 24) "01000000" (zeros 20) (hash-hex)))
+      (vec "delta header cut short" t (cat (hdr "01" "00" "08" "30") "414d445001000000" (ambc-ok) (hash-hex)))
+      (vec "bytecode of the wrong magic" t (cat (hdr "02" "00" "00" "30") (ambc-hex "414d4450" "01" "30") (hash-hex)))
+      (vec "bytecode of another version" t (cat (hdr "02" "00" "00" "30") (ambc-hex "414d4243" "02" "30") (hash-hex)))
+      (vec "bytecode shorter than its header" t (cat (hdr "02" "00" "00" "18") "414d4243010000001800000000000000efcdab8967452301" (hash-hex)))
+      (vec "bytecode of another size" t (cat (hdr "02" "00" "00" "30") (ambc-hex "414d4243" "01" "31") (hash-hex)))))
+
+  ;; Feed case c to compileUi; push [label, ok, error, the adopted base still serves the next no-op].
+  (def- ambc-case ((c (vec any))) -> (list any)
+    (list
+      (arm nil)
+      (if (at c 1)
+        (b/s-call0 (list "e2" "setUiBase") (list (b/r "uiSrc") (b/rp (list "c0" "ambc")) (b/rp (list "c0" "schemaHash"))))
+        (b/s-call0 (list "e2" "setUiBase") (list "" (b/jn) "")))
+      (arm (list (fault "ambc_inc_diff" "" 1 "hex" (at c 2))))
+      (b/s-try "_r" (list "e2" "compileUi") (list "(other)")) (arm nil)
+      (b/s-call "_n" (list "e2" "compileUi") (list (b/r "uiSrc")))
+      (b/s-push "ambc" (b/jlist (list (at c 0) (b/jnullish (b/ropt (list "_r" "v" "ok")) "threw") (b/jnullish (b/ropt (list "_r" "v" "error")) "")
+                                      (b/jand (list (b/jeq (b/rp (list "_n" "mode")) (if (at c 1) 0 2)) (b/jbufeq (b/rp (list "_n" "ambc")) (b/rp (list "c0" "ambc"))))))))))
+
+  ;; Store in var as the result of compiling src.
+  (def- compile-step ((as str) (src any)) -> any (b/s-call as (list "e2" "compileUi") (list src)))
+
+  ;; The real compile ladder (full, no-op, one function, parse error, schema change), then every malformed reply.
+  (def- compiler-steps () -> (list any)
+    (append
+      (list
+        (b/s-let "ambc" (b/jvec)) (b/s-let "uiSix" (b/jrep1 (b/r "uiSrc") "AlienPic Live" "AlienPic Six"))
+        (compile-step "c0" (b/r "uiSrc")) (compile-step "c1" (b/jcat (list (b/r "uiSrc") "\n;; note"))) (compile-step "c2" (b/r "uiSix"))
+        (compile-step "c3" "(def broken (") (compile-step "c4" (b/r "uiSix"))
+        (compile-step "c5" (b/jrepAll (b/jrepAll (b/jrep1 (b/r "uiSix") "(ts str)" "(toast str)") "state-ts" "state-toast") "State-ts" "State-toast"))
+        (b/s-out "modes" (b/jmap-arr (b/jlist (list (b/r "c0") (b/r "c1") (b/r "c2") (b/r "c4") (b/r "c5"))) "c" (b/rp (list "c" "mode"))))
+        (b/s-out "hashes" (b/jmap-arr (b/jlist (list (b/r "c0") (b/r "c1") (b/r "c2") (b/r "c4") (b/r "c5"))) "c" (b/rp (list "c" "schemaHash"))))
+        (b/s-out "same" (b/jlist (list (b/jbufeq (b/rp (list "c0" "ambc")) (b/rp (list "c1" "ambc"))) (b/jbufeq (b/rp (list "c2" "ambc")) (b/rp (list "c4" "ambc")))
+                                       (b/jbufeq (b/rp (list "c0" "ambc")) (b/rp (list "c2" "ambc"))))))
+        (b/s-out "amdp1" (b/jlen (b/rp (list "c1" "amdp")))) (b/s-out "fns2" (b/rp (list "c2" "recompiledFns")))
+        (b/s-out "broken" (b/jlist (list (b/rp (list "c3" "ok")) (b/rp (list "c3" "error"))))))
+      (append (ambc-all (ambc-cases) nil)
+              (list (b/s-out "ambc" (b/r "ambc")) (b/s-call0 (list "e1" "close") nil) (b/s-call0 (list "e2" "close") nil)))))
+
+  ;; Steps of every compiler reply case in cs.
+  (def- ambc-all ((cs (list any)) (acc (list any))) -> (list any)
+    (if (null cs) (concat-lp acc nil) (ambc-all (cdr cs) (cons (ambc-case (car cs)) acc))))
+
+  ;; ---- AlienOS linear IPC cleanup without the core ----
+
+  ;; Transfer one buffer to alienml on a fresh kernel; the core goes down for good at the first call that mentions at. onRelease
+  ;; throws. Push [error, discards, frame states].
+  (def- ipc-case ((at-text str)) -> (list any)
+    (list
+      (arm nil) (b/s-call "oh" (list "pos" "createAlienOsHost") (list (b/jmap (list (cons "osWasmBytes" (b/r "osBytes")))))) (b/s-let "disc" 0)
+      (arm (list (fault "pg_core_call" at-text 999 "down" "")))
+      (b/s-try "_r" (list "oh" "transferLinearBuffer")
+        (list (b/jmap (list (cons "dst" "alienml") (cons "byteLen" 8) (cons "onDetachPost" (b/jafn nil nil (b/jundef)))
+                            (cons "onRelease" (b/jafn nil (list (b/s-throw "rel boom" "")) (b/jundef)))
+                            (cons "onDiscard" (b/jafn nil (list (b/s-inc "disc" 1)) (b/jundef)))))))
+      (arm nil) (b/s-call "_sn" (list "oh" "refreshSnapshot") (list (b/jmap (list (cons "notify" (b/jf))))))
+      (b/s-push "ipc" (b/jlist (list (b/jnullish (b/ropt (list "_r" "err")) "no error") (b/r "disc")
+                                     (b/jmap-arr (b/jentries (b/rp (list "_sn" "frames"))) "f" (b/rp (list "f" 1 "state"))))))))
+
+  ;; The core goes down right after the commit (the frame is queued), then after the receiver's callback failed (it is owned).
+  (def- ipc-steps () -> (list any)
+    (cons (b/s-let "ipc" (b/jvec))
+          (append (ipc-case "\"outcome\":\"committed\"") (append (ipc-case "\"res\":\"ERR\"") (list (b/s-out "ipc" (b/r "ipc")))))))
+
+  ;; ---- UI ops and the AlienOS chrome ----
+
+  ;; Element factory for the fake document: records class toggles in cls (last value per class).
+  (def- dom-steps () -> (list any)
+    (list
+      (b/s-mk "dom" "fake_doc" (b/jmap nil)) (b/s-let "mkEl" (b/jbind (list "dom" "createElement"))) (b/s-new "ids" "Map" nil)
+      (b/s-set "dom" "createElement"
+        (b/jfn (list "t")
+          (list (b/s-call "_el" "mkEl" (list (b/r "t"))) (b/s-set "_el" "cls" (b/jmap nil))
+                (b/s-set "_el" "prepend" (b/jfn (list "k") (list (b/s-call0 (list "_el" "insertBefore") (list (b/r "k") (b/rp (list "_el" "firstChild"))))) (b/jundef)))
+                (b/s-set "_el" "classList" (b/jmap (list (cons "toggle" (b/jfn (list "c" "v") (list (b/s-set (list "_el" "cls") (b/r "c") (b/r "v"))) (b/jundef)))))))
+          (b/r "_el")))
+      (b/s-set "dom" "getElementById"
+        (b/jfn (list "id")
+          (list (b/s-if (b/jeq (b/r "id") "gone") (list (b/s-return (b/jn))))
+                (b/s-call "_ge" (list "ids" "get") (list (b/r "id")))
+                (b/s-if (b/jnot (b/r "_ge")) (list (b/s-call "_ge" (list "dom" "createElement") (list "div")) (b/s-call0 (list "ids" "set") (list (b/r "id") (b/r "_ge"))))))
+          (b/r "_ge")))
+      (b/s-set "dom" "querySelectorAll"
+        (b/jfn (list "q") nil (b/jcond (b/jeq (b/r "q") ".pg-os-insp-tab") (kids "pg-os-insp-tabs")
+                                (b/jcond (b/jeq (b/r "q") ".pg-ws-mode-btn") (kids "pg-ws-toggle") (b/jvec)))))))
+
+  ;; Children of the element with this id.
+  (def- kids ((id str)) -> any (b/rp (list (b/jinvoke (b/r "dom") "getElementById" (b/jlist (list id))) "children")))
+
+  ;; Attribute a of each child of id.
+  (def- attr-of ((id str) (a str)) -> any (b/jmap-arr (kids id) "k" (b/jinvoke (b/r "k") "getAttribute" (b/jlist (list a)))))
+
+  ;; Give each child of id the dataset entry a browser derives from its attribute.
+  (def- sync-data ((id str) (a str) (key str)) -> any
+    (b/s-each "k" (kids id) (list (b/s-set (list "k" "dataset") key (b/jinvoke (b/r "k") "getAttribute" (b/jlist (list a)))))))
+
+  ;; Click child i of id, then push the chrome state [tabs, modes, inspector children, same health strip as before].
+  (def- press ((id str) (i i64)) -> (list any)
+    (list (b/s-call0 (list (kids id) i "click") nil)
+          (b/s-push "ui" (b/jlist (list (attr-of "pg-os-insp-tabs" "aria-selected") (b/jmap-arr (kids "pg-os-insp-tabs") "k" (b/ropt (list "k" "cls" "pg-tab-active")))
+                                        (attr-of "pg-ws-toggle" "aria-pressed") (b/jlen (kids "pg-os-insp-body")) (b/jeq (b/r "pill0") (b/rp (list (kids "pg-os-health-strip") 0))))))))
+
+  ;; One applyUi call.
+  (def- apply-ui ((ops any)) -> any (b/s-try "_r" (list "br" "applyUi") (list (b/r "dom") ops)))
+
+  ;; applyUi over ids, selectors, and hostile ops; then clicks through the AlienOS chrome, one with a failing core.
+  (def- ui-steps () -> (list any)
+    (append (dom-steps)
+      (append
+        (list
+          (b/s-let "ui" (b/jvec)) (b/s-let "modes" (b/jvec))
+          (apply-ui (vec (vec "text" "a" "t") (vec "val" "a" "v") (vec "off" "a" (b/jt)) (vec "data" "a" "k" "d") (vec "cls" "a" "x" (b/jt)) (vec "cls" "a" "x" (b/jf))
+                         (vec "cls" "a" "y" (b/jt)) (vec "text" "gone" "z") (vec "add" "a" (vec (one "tag" "span"))) (vec "pre" "a" (vec (one "tag" "div")))))
+          (b/s-call "_a" (list "dom" "getElementById") (list "a"))
+          (b/s-out "applied" (b/jlist (list (b/rp (list "_r" "ok")) (b/rp (list "_a" "textContent")) (b/rp (list "_a" "value")) (b/rp (list "_a" "disabled"))
+                                            (b/rp (list "_a" "dataset" "k")) (b/rp (list "_a" "cls")) (b/jmap-arr (kids "a") "k" (b/rp (list "k" "tagName"))))))
+          (apply-ui (vec (vec "innerHTML" "a" "x"))) (b/s-out "badKind" (b/rp (list "_r" "ok")))
+          (apply-ui (vec (vec "add" "a" (vec (one "tag" "script"))))) (b/s-out "badTag" (b/rp (list "_r" "err")))
+          (b/s-let "snap" (b/jmap (list (cons "domains" (one "aliendb" (one "id" 1))) (cons "caps" (b/jmap nil)) (cons "objects" (b/jmap nil)))))
+          (b/s-call "chrome" (list "poui" "createAlienOsUi")
+            (list (b/jmap (list (cons "doc" (b/r "dom")) (cons "osHost" (one "getSnapshot" (b/jfn nil nil (b/r "snap"))))
+                                (cons "onWorkspaceMode" (b/jpush-fn "modes"))))))
+          (sync-data "pg-os-insp-tabs" "data-os-tab" "osTab") (sync-data "pg-ws-toggle" "data-ws-mode" "wsMode")
+          (b/s-call0 (list "chrome" "refresh") nil)
+          (b/s-out "first" (b/jlist (list (b/jlen (kids "pg-os-health-strip")) (b/jlen (kids "pg-os-insp-body")))))
+          (b/s-let "pill0" (b/rp (list (kids "pg-os-health-strip") 0))))
+        (append (press "pg-os-insp-tabs" 1)
+          (append (press "pg-os-health-strip" 0)
+            (append (list (b/s-let "pill0" (b/rp (list (kids "pg-os-health-strip") 0))))
+              (append (press "pg-os-health-strip" 1)
+                (append (list (arm (list (fault "pg_core_call" "os_ui_ev" 1 "text" "{\"ok\":false,\"error\":\"x\"}"))))
+                  (append (press "pg-os-insp-tabs" 3)
+                    (append (press "pg-ws-toggle" 0)
+                      (list (b/s-out "ui" (b/r "ui")) (b/s-out "modes" (b/r "modes")))))))))))))
+
+  ;; ---- Checks ----
+
+  ;; Integer i of row.
+  (def- int-at ((row (vec any)) (i i64)) -> i64 (let ((x (at row i))) (if (fixnump x) x -1)))
+
+  ;; Each traced write ran the backend once, reported exactly what it stored, and advanced the version by one; the WAL
+  ;; stayed under 32 KiB and the checkpoint changed exactly when the WAL shrank. Returns the number of compactions.
+  (def- check-trace ((rows (vec any)) (i i64) (wal i64) (ckpt i64) (drops i64) (peak i64)) -> i64
+    (if (fx>= i (len rows))
+      (progn (h/chk (fx> peak 31000) "the WAL grows to its limit before a compaction") drops)
+      (let* ((r (at rows i)) (w (int-at r 2)) (c (int-at r 4)) (dropped (fx< w wal)) (at-i (cat " (write " (str i) ")")))
+        (h/chk-eq-i (int-at r 0) 201 (cat "comment status" at-i))
+        (h/chk-eq-i (int-at r 1) 1 (cat "backend_handle calls per write" at-i))
+        (h/chk (and (fx= w (int-at r 3)) (fx= c (int-at r 5)) (fx= (int-at r 6) (int-at r 7))) (cat "reported and stored sizes and tx id agree" at-i))
+        (h/chk-eq-i (int-at r 8) (fx+ i 2) (cat "bundle version" at-i))
+        (h/chk (fx< w 32768) (cat "a stored WAL never reaches 32 KiB" at-i))
+        (h/chk (or dropped (fx< (int-at r 9) 8192)) (cat "an ordinary write returns only the new WAL, not " (str (int-at r 9)) " B more" at-i))
+        (h/chk (or (fx= i 0) (if dropped (fx> c ckpt) (fx= c ckpt))) (cat "the checkpoint changes only with a compaction" at-i))
+        (check-trace rows (fx+ i 1) w c (if dropped (fx+ drops 1) drops) (if (fx> w peak) w peak)))))
+
+  ;; Comments of xs[i..] made of the traced text.
+  (def- count-ccc ((xs (vec any)) (i i64) (n i64)) -> i64
+    (if (fx>= i (len xs)) n
+      (count-ccc xs (fx+ i 1) (if (s/starts-with (j/jget-str (at xs i) "body" "") "cccc") (fx+ n 1) n))))
+
+  ;; Row [event table, id, type] number i of the delta log is exactly this event.
+  (def- delta-ok ((rows (vec any)) (i i64) (table str) (kind str)) -> bool
+    (h/chk (and (fx< i (len rows)) (equal (at rows i) (vec table (fx+ 900000 i) kind))) (cat "delta event " (str i) ": " (j/encode rows))))
+
+  ;; Check the write trace, the reloaded database, the upload, and the delta events.
+  (def- check-writes ((r (map str any))) -> bool
+    (let ((post (cdr (j/decode (j/jget-str r "reloaded" "{}")))) (ds (j/jget-vec r "deltas" (vec))))
+      (h/chk-eq-i (len (j/jget-vec r "trace" (vec))) 75 "traced writes")
+      (h/chk-eq-i (check-trace (j/jget-vec r "trace" (vec)) 0 0 0 0 0) 1 "one compaction in 75 comments")
+      (h/chk-eq-i (count-ccc (j/jget-vec post "comments" (vec)) 0 0) 75 "a second engine reads every comment back")
+      (h/chk (and (fx= (j/jget-int r "upStatus" 0) 201) (j/jget-bool r "upMedia" nil)) "upload stored its photo")
+      (h/chk-eq-i (j/jget-int r "upCalls" 0) 1 "backend_handle calls for an upload larger than 64 KiB")
+      (h/chk-eq-i (len ds) 77 "delta events")
+      (delta-ok ds 0 "engagement_events" "comment") (delta-ok ds 74 "engagement_events" "comment")
+      (delta-ok ds 75 "account_events" "photo_uploaded") (delta-ok ds 76 "engagement_events" "upload")))
+
+  ;; Every malformed reply was refused as a 403 without changing the bundle, the media, or the live image.
+  (def- check-refused ((rows (vec any)) (i i64)) -> bool
+    (if (fx>= i (len rows)) t
+      (let* ((r (at rows i)) (label (cat (str (at r 0)) ": " (j/encode r))))
+        (h/chk (equal (at r 4) (j/json-true)) (cat "bad backend reply changed the database: " label))
+        (h/chk (and (equal (at r 1) 403)
+                    (equal (at r 2) (if (s/starts-with (str (at r 0)) "read with an image") "readonly_mutation_blocked" "postcheck_failed"))) (cat "bad backend reply not refused: " label))
+        (h/chk-eq-i (int-at r 5) 0 (cat "fault injected: " label))
+        (check-refused rows (fx+ i 1)))))
+
+  ;; Every malformed seed made resetDb fail with the bundle and media intact.
+  (def- check-resets ((rows (vec any)) (i i64)) -> bool
+    (if (fx>= i (len rows)) t
+      (let ((r (at rows i)))
+        (h/chk (equal (at r 2) (j/json-true)) (cat "failed reset changed the database: " (j/encode r)))
+        (h/chk (s/contains (str (at r 1)) "seed") (cat "failed reset reports the seed: " (j/encode r)))
+        (check-resets rows (fx+ i 1)))))
+
+  ;; Check the malformed-reply cases and the state after them.
+  (def- check-faults ((r (map str any))) -> bool
+    (let ((bad (j/jget-vec r "refused" (vec))) (resets (j/jget-vec r "resets" (vec))))
+      (h/chk-eq-i (len bad) (len (reply-cases)) "malformed reply cases run")
+      (check-refused bad 0)
+      (h/chk (s/contains (str (at (at bad 0) 3)) "Unexpected WAL mutation output rejected") "a read that offers an image is refused as such")
+      (h/chk-eq-s (j/encode (get-or r "surrogate" nil))
+                  "[400,\"\",true,\"{\\\"error\\\":\\\"invalid request envelope\\\"}\"]" "a lone surrogate gets the 400 reply")
+      (h/chk-eq-s (j/encode (get-or r "tabs" nil)) "[200,200,200,3]" "tabs that share a store follow each other's images")
+      (h/chk-eq-s (j/encode (get-or r "ids" nil)) "[[200,0,200],[200,0,200]]" "the transaction id comes from the saved image")
+      (h/chk-eq-s (j/encode (get-or r "version" nil)) "[false,true]" "a stale commit is refused by the stored version")
+      (h/chk-eq-s (j/encode (get-or r "noRow" nil)) "[200,true]" "a delete that matches no row stores nothing")
+      (h/chk-eq-s (j/encode (get-or r "after" nil)) "[200,1,1]" "the next write still commits once")
+      (h/chk-eq-i (len resets) 14 "malformed seed cases run")
+      (check-resets resets 0)
+      (h/chk-eq-s (j/encode (get-or r "reset" nil)) "[1,2,0]" "a good reset stores version 1 of a new incarnation without media")
+      (h/chk-eq-s (j/encode (get-or r "framed" nil)) "[0,36]" "a framed preview keeps its seeded image")))
+
+  ;; A checkpoint sent as bytes stores nothing, and the next like compacts for real. A damaged saved WAL header takes
+  ;; no write, so the store stays exactly as readable as it was.
+  (def- check-stores ((r (map str any))) -> bool
+    (h/chk-eq-s (j/encode (get-or r "ckptList" nil)) "[403,true,0,200,200,36]"
+                "a compaction checkpoint as a list of bytes is refused, then the store compacts")
+    (h/chk-eq-s (j/encode (get-or r "badHeader" nil)) "[403,true,200]" "a damaged saved WAL header takes no write"))
+
+  ;; Malformed compiler replies give a structured error and leave the adopted base alone; the controls are adopted.
+  (def- check-ambc ((rows (vec any)) (i i64)) -> bool
+    (if (fx>= i (len rows)) t
+      (let* ((r (at rows i)) (control (fx< i 4)) (label (j/encode r)))
+        (h/chk (equal (at r 1) (j/json-bool control)) (cat "compiler reply verdict: " label))
+        (h/chk (or control (and (equal (at r 2) "malformed compiler reply") (equal (at r 3) (j/json-true)))) (cat "malformed compiler reply left the base alone: " label))
+        (check-ambc rows (fx+ i 1)))))
+
+  ;; Check the compile ladder and the malformed compiler replies.
+  (def- check-compiler ((r (map str any))) -> bool
+    (let* ((hs (j/jget-vec r "hashes" (vec))) (h0 (str (at hs 0))) (rows (j/jget-vec r "ambc" (vec))))
+      (h/chk-eq-s (j/encode (get-or r "modes" nil)) "[2,0,1,0,3]" "full, no-op, one function, no-op after an error, schema change")
+      (h/chk (and (fx= (len h0) 16) (equal (at hs 1) h0) (equal (at hs 2) h0) (equal (at hs 3) h0) (not (equal (at hs 4) h0))) (cat "schema hashes " (j/encode hs)))
+      (h/chk-eq-s (j/encode (get-or r "same" nil)) "[true,true,false]" "adopted bytecode")
+      (h/chk (and (fx= (j/jget-int r "amdp1" -1) 0) (fx> (j/jget-int r "fns2" 0) 0)) "delta sizes")
+      (h/chk-eq-s (j/encode (get-or r "broken" nil)) "[false,\"[-1] parse error: unterminated list\"]" "compile error text")
+      (h/chk-eq-i (len rows) (len (ambc-cases)) "compiler reply cases run")
+      (check-ambc rows 0)))
+
+  ;; IPC case i reported unverified custody over the error want, discarded the host buffer once, and left the frame in state.
+  (def- ipc-ok ((rows (vec any)) (i i64) (want str) (state str)) -> bool
+    (let* ((r (at rows i)) (e (str (at r 0))) (label (j/encode r)))
+      (h/chk (and (s/starts-with e "ERR_IPC_CUSTODY: custody unverified (") (s/contains e want)) (cat "IPC cleanup error: " label))
+      (h/chk-eq-i (int-at r 1) 1 (cat "onDiscard calls: " label))
+      (h/chk-eq-s (j/encode (at r 2)) (cat "[\"" state "\"]") (cat "IPC frame: " label))))
+
+  ;; Check the IPC cleanup without the core: a queued frame stays queued and is reported, a received one is released.
+  (def- check-ipc ((r (map str any))) -> bool
+    (let ((x (j/jget-vec r "ipc" (vec))))
+      (h/chk-eq-i (len x) 2 "IPC cases run")
+      (ipc-ok x 0 "outstanding; injected trap" "queued") (ipc-ok x 1 "outstanding; rel boom" "free")))
+
+  ;; Chrome state i after a click: selected tab, pressed mode, inspector children, and whether the health strip was kept.
+  (def- ui-ok ((rows (vec any)) (i i64) (tab i64) (mode i64) (insp i64) (kept bool) (msg str)) -> bool
+    (let ((r (at rows i)))
+      (h/chk-eq-s (j/encode (at r 0)) (j/encode (flags 0 5 tab (vec))) (cat msg ": selected tab"))
+      (h/chk (equal (at r 1) (bools 0 5 tab (vec))) (cat msg ": active tab class " (j/encode (at r 1))))
+      (h/chk-eq-s (j/encode (at r 2)) (j/encode (flags 0 3 mode (vec))) (cat msg ": pressed mode"))
+      (h/chk-eq-i (int-at r 3) insp (cat msg ": inspector"))
+      (h/chk (equal (at r 4) (j/json-bool kept)) (cat msg ": health strip"))))
+
+  ;; n aria flags, "true" only at on.
+  (def- flags ((i i64) (n i64) (on i64) (acc (vec any))) -> (vec any)
+    (if (fx>= i n) acc (flags (fx+ i 1) n on (vec-push acc (if (fx= i on) "true" "false")))))
+
+  ;; n JSON booleans, true only at on.
+  (def- bools ((i i64) (n i64) (on i64) (acc (vec any))) -> (vec any)
+    (if (fx>= i n) acc (bools (fx+ i 1) n on (vec-push acc (j/json-bool (fx= i on))))))
+
+  ;; Check the UI-op runner and the chrome clicks.
+  (def- check-ui ((r (map str any))) -> bool
+    (let ((x (j/jget-vec r "ui" (vec))))
+      (h/chk-eq-s (j/encode (get-or r "applied" nil)) "[true,\"t\",\"v\",true,\"d\",{\"x\":false,\"y\":true},[\"DIV\",\"SPAN\"]]" "applyUi effects")
+      (h/chk (not (j/jget-bool r "badKind" t)) "applyUi refuses an unknown op")
+      (h/chk (s/contains (j/jget-str r "badTag" "") "buildTree refused") "applyUi refuses a script element")
+      (h/chk-eq-s (j/encode (get-or r "first" nil)) "[5,0]" "five health pills, inspector hidden")
+      (ui-ok x 0 1 0 1 t "tab click") (ui-ok x 1 0 1 1 nil "a pill opens the split view") (ui-ok x 2 0 1 1 t "a pill keeps focus while the inspector is open")
+      (ui-ok x 3 0 1 1 t "a failed core call keeps the last state") (ui-ok x 4 0 0 1 t "back to the playground")
+      (h/chk-eq-s (j/encode (get-or r "modes" nil)) "[\"split\",\"playground\"]" "reported modes")))
+
+  ;; Result block i of the shim run, which must have finished.
+  (def- block ((out (vec any)) (i i64) (label str)) -> (map str any)
+    (let ((r (at out i)))
+      (h/chk (not (has r "err")) (cat label " steps failed: " (j/jget-str r "err" "")))
+      r))
+
+  ;; Run every host check against a built dist.
+  (def run-host-checks ((js-bin str) (root str) (dist str)) -> bool !exec
+    (let ((out (b/run-seq (list js-bin) root (init-steps dist)
+                          (list (write-steps) (fault-steps) (store-steps) (compiler-steps) (ipc-steps) (ui-steps)) "alienpic_pg_host")))
+      (check-writes (block out 0 "write"))
+      (check-faults (block out 1 "fault"))
+      (check-stores (block out 2 "store"))
+      (check-compiler (block out 3 "compiler"))
+      (check-ipc (block out 4 "ipc"))
+      (check-ui (block out 5 "ui")))))

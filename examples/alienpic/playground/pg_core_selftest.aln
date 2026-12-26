@@ -1,6 +1,6 @@
 ;;; examples/alienpic/playground/pg_core_selftest.aln -- Pure-Alien (--caps none) unit and
-;;; deterministic parity self-test covering all 15 playground_core.wasm modules: pg_share_codec,
-;;; pg_editor_core, pg_surface_core, pg_view_tree, pg_engine_core, pg_live_core, pg_os_core, pg_os_ui_core,
+;;; deterministic parity self-test covering all 16 playground_core.wasm modules: pg_share_codec,
+;;; pg_editor_core, pg_surface_core, pg_view_tree, pg_engine_core, pg_image, pg_live_core, pg_os_core, pg_os_ui_core,
 ;;; pg_packs_core, pg_wh_app_core, pg_step_kit, pg_os_script, pg_app_script, pg_host_script, and pg_ml_worker_core.
 ;;; Returns 42 on pass; raises descriptive error on any mismatch.
 
@@ -10,6 +10,11 @@
 (import pg_share_codec :as shc)
 (import pg_editor_core :as edc)
 (import pg_engine_core :as enc)
+(import pg_image :as img)
+(import result :as res)
+(import db.types :as dbt)
+(import db.store :as dbs)
+(import db.wal :as wal)
 (import pg_live_core :as lvc)
 (import pg_os_core :as osc)
 (import pg_os_ui_core :as osu)
@@ -97,13 +102,42 @@
          (_ (ok (not (enc/is-readonly-aql "(insert posts (1))")) "insert not ro"))
          (_ (ok (not (enc/is-readonly-aql "(tables) (delete posts)")) "multi-form not ro"))
          (cls (enc/classify-request "POST" "/api/aql" "{\"aql\":\"(tables)\"}" nil))
-         (_ (ok (and (j/jget-bool cls "isReadAql" nil) (not (j/jget-bool cls "requiresWrite" t))) "classify ro aql"))
-         (dl (enc/build-delta-events "POST" "/api/posts/24/like" 200 "{}" 1796550000 900010))
-         (_ (ok (and (fx= (len (j/jget-vec dl "events" (vec))) 1) (fx= (j/jget-int dl "nextEventId" 0) 900011)) "delta like"))
-         (dl-ew (enc/build-delta-events "POST" "/api/posts" 201 "{\"id\":99,\"world\":\"\",\"caption\":\"hi\"}" 1796550000 900020))
-         (ew-row (j/jget-map (at (j/jget-vec dl-ew "events" (vec)) 1) "row" (map)))
-         (_ (ok (equal (j/jget-str ew-row "creator_world" "") "Europa") "empty world defaults Europa")))
+         (_ (ok (and (j/jget-bool cls "isReadAql" nil) (not (j/jget-bool cls "requiresWrite" t))) "classify ro aql")))
+    (test-delta)
+    (test-os-ui-ev)
     (test-confirm-strict)))
+
+;; Exact row of one engagement_events delta (post 24, hour 9 of 1796550000).
+(def- eng-row ((eid i64) (kind str) (saved i64)) -> str
+  (cat "[{\"table\":\"engagement_events\",\"row\":{\"event_id\":" (str eid) ",\"user_id\":1,\"post_id\":24,\"creator_world\":\"Europa\","
+       "\"user_world\":\"Europa\",\"event_type\":\"" kind "\",\"hour_of_day\":9,\"post_age_hr\":1,\"author_pop\":78,\"caption_len\":56,"
+       "\"prior_likes\":40,\"prior_comments\":3,\"engaged\":1,\"saved\":" (str saved) ",\"future_viral\":0,\"ts_sec\":1796550000}}]"))
+
+;; Warehouse delta events of method path status body at 1796550000 from event id 7 equal want, advancing the id by n.
+(def- delta-is ((method str) (path str) (status i64) (body str) (want str) (n i64)) -> bool
+  (let* ((d (enc/build-delta-events method path status body 1796550000 7)) (got (j/encode (j/jget-vec d "events" (vec)))))
+    (ok (and (equal got (j/encode (cdr (j/decode want)))) (fx= (j/jget-int d "nextEventId" 0) (fx+ 7 n)))
+        (cat "delta events " method " " path " " (str status) ": " got))))
+
+;; Test exact Warehouse delta events.
+(def- test-delta () -> bool
+  (progn
+    (delta-is "POST" "/api/posts/24/like" 200 "{}" (eng-row 7 "like" 0) 1)
+    (delta-is "POST" "/api/posts/24/bookmark" 200 "{}" (eng-row 7 "bookmark" 1) 1)
+    (delta-is "POST" "/api/posts/24/comments" 201 "{}" (eng-row 7 "comment" 0) 1)
+    (delta-is "GET" "/api/posts/24/like" 200 "{}" "[]" 0)
+    (delta-is "POST" "/api/posts/24/like" 404 "{}" "[]" 0)
+    (delta-is "POST" "/api/posts/2x/like" 200 "{}" "[]" 0)
+    (delta-is "POST" "/api/posts//like" 200 "{}" "[]" 0)
+    (delta-is "POST" "/api/posts/24/likes" 200 "{}" "[]" 0)
+    (delta-is "POST" "/api/aql" 200 "{}" "[]" 0)
+    (delta-is "POST" "/api/posts" 200 "{}" "[]" 0)
+    (delta-is "POST" "/api/posts" 201 "{\"id\":99,\"world\":\"\",\"caption\":\"hi\"}"
+              (cat "[{\"table\":\"account_events\",\"row\":{\"event_id\":7,\"user_id\":1,\"event_type\":\"photo_uploaded\",\"device\":\"web\","
+                   "\"session_sec\":120,\"ts_sec\":1796550000}},{\"table\":\"engagement_events\",\"row\":{\"event_id\":8,\"user_id\":1,\"post_id\":99,"
+                   "\"creator_world\":\"Europa\",\"user_world\":\"Europa\",\"event_type\":\"upload\",\"hour_of_day\":9,\"post_age_hr\":0,"
+                   "\"author_pop\":80,\"caption_len\":2,\"prior_likes\":1,\"prior_comments\":0,\"engaged\":1,\"saved\":0,\"future_viral\":0,"
+                   "\"ts_sec\":1796550000}}]") 2)))
 
 ;; Test strict type validation in verify-confirm-token across consume, like, and draft modes.
 (def- test-confirm-strict () -> bool
@@ -205,15 +239,11 @@
          (_ (ok (equal (osu/os-ui-term-class "TRAP ERR_MOVED" nil) "pg-os-term-err") "term err class"))
          (_ (ok (equal (osu/os-ui-term-class "OK: booted" nil) "pg-os-term-ok") "term ok class"))
          (doms (put (put (put (map) "z" (put (map) "id" 3)) "a" (put (map) "id" 1)) "m" (put (map) "id" 2)))
-         (dtab (osu/os-ui-inspector-model "domains" (put (map) "domains" doms) "" nil))
-         (drows (j/jget-vec (at (j/jget-vec dtab "blocks" (vec)) 0) "rows" (vec)))
-         (_ (ok (and (equal (j/jget-str (at (j/jget-vec (at drows 0) "cells" (vec)) 0) "text" "") "a")
-                     (equal (j/jget-str (at (j/jget-vec (at drows 1) "cells" (vec)) 0) "text" "") "m")
-                     (equal (j/jget-str (at (j/jget-vec (at drows 2) "cells" (vec)) 0) "text" "") "z")) "doms merge sort by id"))
-         (atab (osu/os-ui-inspector-model "audit" (put (map) "audit" (vec "first" "second")) "" nil))
-         (aitems (j/jget-vec (at (j/jget-vec atab "blocks" (vec)) 0) "items" (vec)))
-         (_ (ok (and (equal (j/jget-str (at aitems 0) "text" "") "second")
-                     (equal (j/jget-str (at aitems 1) "text" "") "first")) "audit newest-first order"))
+         (_ (ok (equal (node-text (osu/os-ui-inspector-tree "domains" (put (map) "domains" doms) "m" nil))
+                       (cat "DomainRoleStatusGenRestartsAction" "arunningg10protected" "mrunningg10protected" "zrunningg10protected"))
+                "domain rows sort by id"))
+         (_ (ok (equal (node-text (osu/os-ui-inspector-tree "audit" (put (map) "audit" (vec "first" "second")) "" nil)) "secondfirst")
+                "audit newest-first order"))
          (st0 (put (put (put (put (put (map) "resetEpoch" 1) "stateRev" 0) "nextEventId" 900000)
                 "accountDeltas" (vec)) "engagementDeltas" (vec)))
          (ap (wac/wh-delta-append st0 "engagement_events" (put (map) "post_id" 24) 1 1000))
@@ -268,9 +298,6 @@
          (_ (ok (j/jget-bool pre "blocked" nil) "engine precheck framed-ro blocked"))
          (pre2 (enc/engine-precheck-request "GET" "/api/feed" "" "" nil nil "evil" t 5 10 20 1.0))
          (_ (ok (j/jget-bool pre2 "blocked" nil) "engine precheck unknown domain blocked"))
-         (post (enc/engine-postcheck-response "GET" "/api/feed" "" 200 "feed" "application/json" "{}" 5 1 "" t nil nil nil 100 900000 10 20 1.0 t))
-         (_ (ok (j/jget-bool post "blocked" nil) "engine postcheck ro wal mutation blocked"))
-         (_ (ok (equal (enc/engine-format-compile-err "{\"code\":\"E1\",\"msg\":\"bad\"}" -1) "[E1] bad") "compile err fmt"))
          (_ (ok (equal (enc/engine-build-feed-query "Mars" "top-likes") "candidates=1&world=Mars&sort=top-likes") "feed query"))
          (neb (lvc/live-nebula-spec "Mars"))
          (_ (ok (and (fx= (len (j/jget-vec neb "stars" (vec))) 45) (equal (j/jget-str neb "label" "") "Mars Live Capture")) "nebula spec"))
@@ -336,9 +363,63 @@
          (rp (wac/app-share-restore-plan (put (put (map) "tab" "ml") "syn" "al"))))
     (ok (equal (j/jget-str rp "syn" "") "al") "share restore syn")))
 
+;; Text of view-tree node n and its kids, in document order.
+(def- node-text ((n (map str any))) -> str
+  (cat (j/jget-str n "text" "") (kids-text (j/jget-vec n "kids" (vec)) 0)))
+
+;; Concatenated node-text of ns[i..].
+(def- kids-text ((ns (vec any)) (i i64)) -> str
+  (if (fx>= i (len ns)) "" (cat (node-text (at ns i)) (kids-text ns (fx+ i 1)))))
+
+;; Element ids of the "off" UI ops in ops[i..], each followed by a space.
+(def- off-ids ((ops (vec any)) (i i64)) -> str
+  (if (fx>= i (len ops)) ""
+    (cat (if (equal (str (at (at ops i) 0)) "off") (str (at (at ops i) 1)) "?") " " (off-ids ops (fx+ i 1)))))
+
+;; One UI op as space-separated text.
+(def- op-text ((op (vec any)) (i i64)) -> str
+  (if (fx>= i (len op)) ";"
+    (let ((x (at op i))) (cat (if (fx= i 0) "" " ") (if (stringp x) x (j/encode x)) (op-text op (fx+ i 1))))))
+
+;; Workbench state UI ops, last first, as text.
+(def- ui-ops ((kind str) (arg str) (loaded bool) (busy bool)) -> str
+  (ui-ops-lp (wac/app-ui-ops kind arg loaded busy)))
+
+;; Text of ops, last first.
+(def- ui-ops-lp ((ops (list any))) -> str
+  (if (null ops) "" (cat (ui-ops-lp (cdr ops)) (op-text (car ops) 0))))
+
+;; Kinds and targets of the ops the AlienOS chrome reducer returns, then its next state.
+(def- chrome-ev ((type str) (arg str) (st (map str any)) (snap (map str any))) -> str
+  (let ((r (osu/os-ui-ev type arg st snap (map) nil)))
+    (cat (op-heads (j/jget-vec r "ops" (vec)) 0) (j/encode (get r "st")))))
+
+;; "kind target;" of each op in ops[i..].
+(def- op-heads ((ops (vec any)) (i i64)) -> str
+  (if (fx>= i (len ops)) "" (cat (str (at (at ops i) 0)) " " (str (at (at ops i) 1)) ";" (op-heads ops (fx+ i 1)))))
+
+;; Test the AlienOS chrome reducer: what each event renders, and the state it leaves.
+(def- test-os-ui-ev () -> bool
+  (let ((snap (put (map) "tick" 1)) (split (put (put (map) "mode" "split") "tab" "vfs")))
+    (ok (equal (chrome-ev "refresh" "" (map) snap)
+               "kids pg-os-health-strip;text pg-os-tick-badge;{\"focus\":\"\",\"mode\":\"playground\",\"tab\":\"domains\"}") "refresh, inspector hidden")
+    (ok (equal (chrome-ev "refresh" "" split snap)
+               "kids pg-os-health-strip;text pg-os-tick-badge;kids pg-os-insp-body;{\"focus\":\"\",\"mode\":\"split\",\"tab\":\"vfs\"}") "refresh, split")
+    (ok (equal (chrome-ev "refresh" "" split (map)) "{\"focus\":\"\",\"mode\":\"split\",\"tab\":\"vfs\"}") "nothing renders without a snapshot")
+    (ok (equal (chrome-ev "tab" "caps" (map) snap)
+               "pick .pg-os-insp-tab;kids pg-os-insp-body;{\"focus\":\"\",\"mode\":\"playground\",\"tab\":\"caps\"}") "tab click")
+    (ok (equal (chrome-ev "focus" "aliendb" split snap)
+               "pick .pg-os-insp-tab;kids pg-os-insp-body;{\"focus\":\"aliendb\",\"mode\":\"split\",\"tab\":\"domains\"}") "pill focus keeps the health strip")
+    (ok (equal (chrome-ev "focus" "aliendb" (map) snap)
+               "pick .pg-os-insp-tab;{\"focus\":\"aliendb\",\"mode\":\"playground\",\"tab\":\"domains\"}") "pill focus, inspector hidden")
+    (ok (equal (chrome-ev "mode" "os" split snap)
+               "data pg-root;pick .pg-ws-mode-btn;{\"focus\":\"\",\"mode\":\"os\",\"tab\":\"vfs\"}") "mode change")
+    (ok (equal (chrome-ev "mode" "x" split snap)
+               "data pg-root;pick .pg-ws-mode-btn;{\"focus\":\"\",\"mode\":\"playground\",\"tab\":\"vfs\"}") "unknown mode")))
+
 ;; Test Pure-Alien DOM view trees (inspector, health pills, terminal, AlienQL table, DB cards, net row, icon, nebula ops).
 (def- test-view-trees () -> bool
-  (let* ((it (j/jget-map (osu/os-ui-inspector-tree "caps" (put (put (put (map) "objects" (map)) "caps" (map)) "domains" (map)) "" t) "tree" (map)))
+  (let* ((it (osu/os-ui-inspector-tree "caps" (put (put (put (map) "objects" (map)) "caps" (map)) "domains" (map)) "" t))
          (sub (at (j/jget-vec it "kids" (vec)) 0))
          (rb (at (j/jget-vec sub "kids" (vec)) 1))
          (_ (ok (and (equal (j/jget-str it "cls" "") "pg-os-tab-wrap") (equal (j/jget-str rb "act" "") "restore")
@@ -380,13 +461,18 @@
          (ms (j/jget-map (lvc/svg-spec-tree (lvc/ml-curve-spec (vec) 0.58)) "tree" (map)))
          (_ (ok (and (equal (j/jget-str ms "tag" "") "svg") (equal (j/jget-str ms "ns" "") "http://www.w3.org/2000/svg")
                      (fx> (len (j/jget-vec ms "kids" (vec))) 0)) "ml curve svg tree"))
-         (su (wac/app-static-ui))
-         (_ (ok (and (fx= (len (j/jget-vec su "presetOpts" (vec))) 8) (fx= (len (j/jget-vec su "whBtns" (vec))) 6) (fx= (len (j/jget-vec su "osBtns" (vec))) 2) (fx= (len (j/jget-vec su "mounts" (vec))) 10)
-                     (equal (j/jget-str (at (j/jget-vec su "inspTabs" (vec)) 0) "cls" "") "pg-tab pg-tab-active")) "static workbench ui"))
-         (osu-s (osu/os-ui-static t))
-         (sc (j/jget-vec osu-s "scenarios" (vec)))
+         (su (j/jget-vec (wac/app-static-ui nil) "ops" (vec)))
+         (kids (lambda ((i i64)) -> (vec any) (at (at su i) 2)))
+         (_ (ok (and (fx= (len su) 10) (fx= (len (funcall kids 8)) 8) (fx= (len (funcall kids 2)) 6) (fx= (len (funcall kids 7)) 2)
+                     (equal (j/encode (at (funcall kids 0) 0))
+                            (cat "{\"act\":\"insp\",\"arg\":\"net\",\"attrs\":{\"data-insp\":\"net\"},\"cls\":\"pg-tab pg-tab-active\","
+                                 "\"disabled\":false,\"tag\":\"button\",\"text\":\"Network\"}")))
+                "static workbench ui"))
+         (osu-s (j/jget-vec (osu/os-ui-static t) "ops" (vec)))
+         (sc (at (at osu-s 2) 2))
          (_ (ok (and (fx= (len sc) 7) (not (j/jget-bool (at sc 0) "disabled" t)) (j/jget-bool (at sc 2) "disabled" nil)
-                     (equal (j/jget-str (j/jget-map (at (j/jget-vec osu-s "inspTabs" (vec)) 0) "attrs" (map)) "role" "") "tab"))
+                     (equal (j/encode (at osu-s 3)) "[\"off\",\"pg-os-reboot-btn\",true]")
+                     (equal (j/jget-str (j/jget-map (at (at (at osu-s 1) 2) 0) "attrs" (map)) "role" "") "tab"))
                 "static os chrome"))
          (ops (j/jget-vec (lvc/live-nebula-spec "Mars") "ops" (vec))))
     (ok (and (fx= (len ops) (fx+ 15 (fx* 3 45))) (equal (str (at (at ops 0) 0)) "gradient")
@@ -1017,10 +1103,19 @@
                      (equal (j/jget-str (result-of (resume "app" (get ud "k") nil (map))) "error" "")
                             "AlienOS VFS denied ui.aln write: ERR_RO"))
                 "apply_tab ui: strict VFS write, then ui_apply"))
-         (sb (j/encode (wac/app-subtabs "db")))
-         (_ (ok (equal sb (cat "[[\"pg-web-subtabs\",true],[\"pg-db-subtabs\",false],[\"pg-wh-subtabs\",true],"
-                               "[\"pg-ml-subtabs\",true]]"))
-                "subtab toolbar visibility"))
+         (sb (j/encode (sk/list-vec (wac/app-ui-ops "tab" "aql" nil nil))))
+         (_ (ok (equal sb (cat "[[\"cls\",\"pg-ml-subtabs\",\"pg-hidden\",true],[\"cls\",\"pg-wh-subtabs\",\"pg-hidden\",true],"
+                               "[\"cls\",\"pg-db-subtabs\",\"pg-hidden\",false],[\"cls\",\"pg-web-subtabs\",\"pg-hidden\",true],"
+                               "[\"pick\",\".pg-stack-tabs .pg-tab\",\"stack\",\"db\",\"pg-tab-active\",\"aria-selected\"],"
+                               "[\"pick\",\"#pg-web-subtabs .pg-subtab\",\"tab\",\"aql\",\"pg-subtab-active\",\"\"]]"))
+                "tab ops show one subtab toolbar"))
+         (_ (ok (and (equal (ui-ops "ai" "" t t) "off pg-ai-send-btn true;cls pg-ai-stop-btn pg-hidden false;cls pg-ai-unload-btn pg-hidden false;cls pg-ai-load-btn pg-hidden true;")
+                     (equal (ui-ops "ai" "" t nil) "off pg-ai-send-btn false;cls pg-ai-stop-btn pg-hidden true;cls pg-ai-unload-btn pg-hidden false;cls pg-ai-load-btn pg-hidden true;")
+                     (equal (ui-ops "ai" "" nil nil) "off pg-ai-send-btn true;cls pg-ai-stop-btn pg-hidden true;cls pg-ai-unload-btn pg-hidden true;cls pg-ai-load-btn pg-hidden false;")
+                     (equal (ui-ops "rank" "off" nil nil) "cls pg-ml-rank-pill pg-ml-pill-on false;text pg-ml-rank-pill ML Rank: Off;val pg-ml-rank-select off;")
+                     (equal (ui-ops "rank" "virality" nil nil) "cls pg-ml-rank-pill pg-ml-pill-on true;text pg-ml-rank-pill ML Rank: virality;val pg-ml-rank-select virality;")
+                     (equal (ui-ops "nope" "" nil nil) ""))
+                "Workbench state UI ops"))
          (so (lambda ((st str) (c str)) -> str
                (let ((m (wac/app-stack-open st c))) (cat (j/jget-str m "tab" "") "/" (j/jget-str m "insp" "")))))
          (_ (ok (and (equal (funcall so "db" "ui") "aql/db") (equal (funcall so "warehouse" "ui") "wh/wh")
@@ -1031,10 +1126,10 @@
          (_ (ok (and (equal (j/encode (j/jget-map rp "files" (map))) "{\"ui\":\"(u)\"}")
                      (equal (j/jget-str rp "insp" "") "wh") (equal (j/jget-str rp "syn" "") "al"))
                 "share restore plan adopts string tab sources only")))
-    (ok (equal (j/encode (j/jget-vec (wac/app-static-ui) "framedOff" (vec)))
-               (cat "[\"pg-preset\",\"pg-revert-tab-btn\",\"pg-reset-db-btn\",\"pg-wh-dl50k-btn\","
-                    "\"pg-wh-import-input\",\"pg-wh-reset-btn\",\"pg-ml-train-btn\",\"pg-ml-import-input\","
-                    "\"pg-auto-reload\"]"))
+    (ok (and (fx= (len (j/jget-vec (wac/app-static-ui t) "ops" (vec))) 19)
+             (equal (off-ids (j/jget-vec (wac/app-static-ui t) "ops" (vec)) 10)
+                    (cat "pg-preset pg-revert-tab-btn pg-reset-db-btn pg-wh-dl50k-btn pg-wh-import-input pg-wh-reset-btn "
+                         "pg-ml-train-btn pg-ml-import-input pg-auto-reload ")))
         "framed read-only disabled controls")))
 
 ;; Test the share link restore plan.
@@ -1314,11 +1409,221 @@
                     "clock_ns=2500000000 (tick=2500)"))
         "w12j kit, upload commit reply, fixnum clock tick")))
 
-;; Pure entrypoint returning 42 when all 15 Pure-Alien Playground core module suites pass.
+;; ---- pg_image: the admission check of an offered database image ----
+
+;; Value of an AlienDB result that cannot fail here.
+(def- must ((r any)) -> any (match r ((res/Ok x) x) ((res/Err _) (error "pg_core_selftest FAIL: AlienDB fixture"))))
+
+;; Engine and WAL frames after one transaction on eng writing n rows from primary key pk (n = 0: a table instead).
+(def- commit ((eng any) (pk i64) (n i64)) -> (pair any str)
+  (let* ((snap (dbs/dbengine-snap eng))
+         (r (must (dbs/db-exec-txn eng
+                    (lambda ((tx dbs/DbTxn))
+                      (res/Ok (cons (if (fx= n 0)
+                                      (must (dbs/db-txn-create-table tx (dbt/make-tableschema 1 "t" 1 "id"
+                                              (list (dbt/make-coldef "id" 'i64 nil "") (dbt/make-coldef "s" 'str nil "")) nil 'none)))
+                                      (put-rows tx pk n)) t))))))
+         (snap1 (dbs/dbengine-snap (at r 0))))
+    (cons (at r 0) (must (wal/wal-encode-txn snap1 (fx+ (dbs/dbsnap-lsn snap) 1) (dbs/dbsnap-tx-id snap1) (at r 2))))))
+
+;; Transaction tx after writing rows pk .. pk + n - 1.
+(def- put-rows ((tx dbs/DbTxn) (pk i64) (n i64)) -> dbs/DbTxn
+  (if (fx= n 0) tx
+    (put-rows (must (dbs/db-txn-put tx 1 (dbt/make-dbrow pk (vec (dbt/DbInt pk) (dbt/DbText (cat "row " (str pk))))))) (fx+ pk 1) (fx- n 1))))
+
+;; Sixteen-byte database id, manifest, checkpoint, and empty WAL of engine eng at epoch ep.
+(def- uuid () -> str "0123456789abcdef")
+(def- mf-of ((eng any) (ep i64)) -> str
+  (let ((s (dbs/dbengine-snap eng))) (must (wal/manifest-encode (wal/make-manifest (uuid) ep (dbs/dbsnap-lsn s) (dbs/dbsnap-tx-id s))))))
+(def- ck-of ((eng any) (ep i64)) -> str (must (wal/ckpt-encode (dbs/dbengine-snap eng) ep)))
+(def- wal-hdr ((ep i64)) -> str (must (wal/wal-header-encode (uuid) ep)))
+
+;; Verdict on raw parts, "" meaning absent: "lsn/tx", or "no". lsn / tx are the end of the stored WAL old, or -1 to read
+;; them from it and manifest mf0 first.
+(def- verdict ((seed bool) (mf0 str) (old str) (wl str) (mf str) (ck str) (lsn i64) (tx i64)) -> str
+  (let* ((e64 (lambda ((x str)) -> str (b64/base64-encode x)))
+         (at-end (img/check-image (put (put (put (map) "kind" "stored") "mf0" (e64 mf0)) "wal" (e64 (cat (wal-hdr 1) old))) ""))
+         (known (or seed (fx>= lsn 0)))
+         (q0 (put (put (put (put (map) "kind" (if seed "seed" "write")) "mf0" (e64 mf0)) "old" (e64 old)) "wal" (e64 wl)))
+         (q1 (put (put q0 "lsn" (if known lsn (j/jget-int at-end "lsn" -9))) "tx" (if known tx (j/jget-int at-end "tx" -9))))
+         (q2 (put q1 "full" (j/json-bool (not (and (equal mf "") (equal ck ""))))))
+         (r (img/check-image (if (equal mf "") q2 (put q2 "mf" (e64 mf))) ck)))
+    (if (and (or known (j/jget-bool at-end "ok" nil)) (j/jget-bool r "ok" nil))
+      (cat (str (j/jget-int r "lsn" -9)) "/" (str (j/jget-int r "tx" -9)))
+      "no")))
+
+;; s with byte i changed.
+(def- flip ((s str) (i i64)) -> str (cat (sub s 0 i) (bytes-byte (fxxor (byte s i) 1)) (sub s (fx+ i 1) (len s))))
+
+;; Every one-byte change of part k (0: added frames, 1: manifest, 2: checkpoint) from byte i on is refused.
+(def- flips-no ((mf0 str) (old str) (add str) (mf str) (ck str) (k i64) (i i64)) -> bool
+  (let ((s (cond ((fx= k 0) add) ((fx= k 1) mf) (t ck))))
+    (if (fx>= i (len s)) t
+      (let ((x (flip s i)))
+        (ok (equal (verdict nil mf0 old (cat old (if (fx= k 0) x add)) (if (fx= k 1) x mf) (if (fx= k 2) x ck) -1 0) "no")
+            (cat "image part " (str k) " with byte " (str i) " changed"))
+        (flips-no mf0 old add mf ck k (fx+ i 1))))))
+
+;; Every proper prefix of the added frames is refused.
+(def- cuts-no ((mf0 str) (old str) (add str) (i i64)) -> bool
+  (if (fx>= i (len add)) t
+    (progn (ok (equal (verdict nil mf0 old (cat old (sub add 0 i)) "" "" -1 0) "no") (cat "WAL cut at " (str i)))
+           (cuts-no mf0 old add (fx+ i 1)))))
+
+;; File s with byte i set to x and its trailing checksum made right again.
+(def- reseal ((s str) (i i64) (x i64)) -> str
+  (let ((b (cat (sub s 0 i) (bytes-byte x) (sub s (fx+ i 1) (fx- (len s) 4))))) (cat b (bytes-u32 (crc32c-str 0 b 0 (len b))))))
+
+;; A WAL frame with right checksums, whatever its fields say.
+(def- frame ((magic str) (op i64) (lsn i64) (tx i64) (pay str)) -> str
+  (let* ((h (cat magic (bytes-u32 op) (bytes-u64 lsn) (bytes-u64 tx) (bytes-u32 (len pay)))) (b (cat h (bytes-u32 (crc32c-str 0 h 0 28)) pay)))
+    (cat b (bytes-u32 (crc32c-str 0 b 0 (len b))))))
+
+;; Payload of a row write: table 1, 8-byte key, key pk, and v of the claimed length vl.
+(def- row-pay ((kl i64) (vl i64) (v str)) -> str (cat (bytes-u32 1) (bytes-u32 kl) (bytes-u64 7) (bytes-u32 vl) v))
+
+;; Payload of a commit of n operations after first LSN l.
+(def- commit-pay ((l i64) (n i64)) -> str (cat (bytes-u64 l) (bytes-u32 n)))
+
+;; Test frames whose checksums hold but whose fields do not, after LSN l and transaction 2 of manifest mf.
+(def- test-frames ((mf str) (l i64)) -> bool
+  (let* ((go (lambda ((want str) (msg str) (fs str)) -> bool (ok (equal (verdict nil mf "" fs "" "" -1 0) want) msg)))
+         (l1 (fx+ l 1)) (l2 (fx+ l 2)) (l3 (fx+ l 3)) (row (row-pay 8 2 "xy")) (one (cat (bytes-byte 2) row)) (del (cat (bytes-u32 1) (bytes-u32 8) (bytes-u64 7)))
+         (b (frame "ADBF" 1 l1 3 "")) (p (frame "ADBF" 2 l2 3 row)) (c (frame "ADBF" 4 l3 3 (commit-pay l1 1)))
+         (single (lambda ((want str) (msg str) (pay str)) -> bool (funcall go want msg (frame "ADBF" 6 l1 3 pay))))
+         (inner (lambda ((want str) (msg str) (op i64) (pay str)) -> bool (funcall go want msg (cat b (frame "ADBF" op l2 3 pay) c)))))
+    (single (cat (str l1) "/3") "built frame" one)
+    (single (cat (str l1) "/3") "built delete" (cat (bytes-byte 3) del))
+    (single (cat (str l1) "/3") "built schema" (cat (bytes-byte 5) (sub row 0 14)))
+    (go (cat (str l3) "/3") "built transaction" (cat b p c))
+    (inner (cat (str l3) "/3") "built delete in a transaction" 3 del)
+    (single "no" "single frame without a payload" "")
+    (single "no" "single frame with only an opcode" (bytes-byte 2))
+    (single "no" "single frame of an unknown operation" (cat (bytes-byte 99) row))
+    (single "no" "single frame holding a commit" (cat (bytes-byte 4) (commit-pay l1 0)))
+    (single "no" "write with a short payload" (sub one 0 20))
+    (single "no" "write with another key length" (cat (bytes-byte 2) (row-pay 9 2 "xy")))
+    (single "no" "write with a longer value than it says" (cat (bytes-byte 2) (row-pay 8 1 "xy")))
+    (single "no" "write with a shorter value than it says" (cat (bytes-byte 2) (row-pay 8 3 "xy")))
+    (single "no" "delete with a trailing byte" (cat (bytes-byte 3) del "x"))
+    (single "no" "delete with another key length" (cat (bytes-byte 3) (bytes-u32 1) (bytes-u32 7) (bytes-u64 7)))
+    (single "no" "schema with a short payload" (cat (bytes-byte 5) (sub row 0 13)))
+    (inner "no" "write without a payload in a transaction" 2 "")
+    (inner "no" "opcode zero" 0 "") (inner "no" "unknown opcode" 7 row)
+    (inner "no" "begin inside a transaction" 1 "") (inner "no" "single write inside a transaction" 6 one)
+    (go "no" "begin with a payload" (cat (frame "ADBF" 1 l1 3 "x") p c))
+    (go "no" "begin and commit without a payload" (cat b (frame "ADBF" 4 l2 3 "")))
+    (go "no" "commit with a longer payload" (cat b p (frame "ADBF" 4 l3 3 (cat (commit-pay l1 1) "x"))))
+    (go "no" "commit of another first LSN" (cat b p (frame "ADBF" 4 l3 3 (commit-pay l2 1))))
+    (go "no" "commit of another count" (cat b p (frame "ADBF" 4 l3 3 (commit-pay l1 2))))
+    (go "no" "wrong magic" (frame "ADBG" 6 l1 3 one))
+    (go "no" "transaction id skipped" (frame "ADBF" 6 l1 5 one))
+    (go "no" "transaction id changes inside" (cat b (frame "ADBF" 2 l2 4 row) c))
+    (go "no" "row outside a transaction" (frame "ADBF" 2 l1 3 row))
+    (go "no" "LSN skipped by a single frame" (frame "ADBF" 6 l2 3 one))
+    (go "no" "single frame after a begin" (cat b (frame "ADBF" 6 l2 3 one)))
+    (go "no" "second begin that the commit names" (cat b (frame "ADBF" 1 l2 3 "") (frame "ADBF" 4 l3 3 (commit-pay l2 0))))
+    (ok (not (j/jget-bool (img/check-image (put (put (put (map) "kind" "write") "mf0" (b64/base64-encode mf))
+                                             "wal" (b64/base64-encode (frame "ADBF" 6 1 1 one))) "") "ok" t)) "a write over an unreadable image")
+    (go "no" "row and commit without a begin" (cat (frame "ADBF" 2 l1 3 row) (frame "ADBF" 4 l2 3 (commit-pay l1 0))))
+    (go "no" "commit alone" (frame "ADBF" 4 l1 3 (commit-pay l1 0)))
+    (go "no" "transaction left open" (cat b p))))
+
+;; A stored database with manifest mf and WAL wal reads as a writable end.
+(def- stored-p ((mf str) (wal str)) -> bool
+  (j/jget-bool (img/check-image (put (put (put (map) "kind" "stored") "mf0" (b64/base64-encode mf)) "wal" (b64/base64-encode wal)) "") "ok" nil))
+
+;; Manifest mf with byte i set to x (and the checkpoint ck and WAL header wl of a seed with it, where they repeat it) is
+;; refused as a seed and as a stored database.
+(def- bad-manifest ((mf str) (ck str) (wl str) (i i64) (x i64)) -> bool
+  (let ((msg (cat "manifest byte " (str i) " = " (str x))) (bad (reseal mf i x)) (w (if (fx< i 32) (reseal wl i x) wl)))
+    (ok (equal (verdict t "" "" w bad (if (fx< i 48) (reseal ck i x) ck) -1 0) "no") (cat msg ", seed"))
+    (ok (not (stored-p bad w)) (cat msg ", stored"))))
+
+;; Every one-byte change of the stored WAL header wl from byte i on is refused, frames or not. A header-only WAL is the
+;; case that matters: the backend reads it as empty, so only this check keeps a damaged header from taking a write.
+(def- bad-headers ((mf str) (wl str) (i i64)) -> bool
+  (if (fx>= i (len wl)) t
+    (progn (ok (not (stored-p mf (flip wl i))) (cat "stored WAL header with byte " (str i) " changed"))
+           (bad-headers mf wl (fx+ i 1)))))
+
+;; Every reserved manifest byte and the top four bits of its epoch, LSN, and transaction must be zero, and a stored
+;; database must carry an intact WAL header naming its manifest.
+(def- test-manifest ((mf str) (ck str) (wl str)) -> bool
+  (progn
+    (ok (stored-p mf wl) "stored database without frames")
+    (bad-headers mf wl 0)
+    (ok (not (stored-p mf (wal-hdr 2))) "stored WAL of another epoch")
+    (ok (not (stored-p mf (reseal wl 0 66))) "stored WAL of the wrong magic, checksum right")
+    (ok (not (stored-p mf (reseal wl 4 2))) "stored WAL of another version, checksum right")
+    (ok (not (stored-p mf "")) "stored database without a WAL")
+    (ok (not (stored-p mf (sub wl 0 35))) "stored WAL cut inside its header")
+    (bad-manifest mf ck wl 31 16) (bad-manifest mf ck wl 31 32) (bad-manifest mf ck wl 31 64) (bad-manifest mf ck wl 31 128)
+    (bad-manifest mf ck wl 39 16) (bad-manifest mf ck wl 39 32) (bad-manifest mf ck wl 39 64) (bad-manifest mf ck wl 39 128)
+    (bad-manifest mf ck wl 47 16) (bad-manifest mf ck wl 47 32) (bad-manifest mf ck wl 47 64) (bad-manifest mf ck wl 47 128)
+    (bad-reserved mf ck wl 48)))
+
+;; Reserved manifest bytes i .. 59.
+(def- bad-reserved ((mf str) (ck str) (wl str) (i i64)) -> bool
+  (if (fx>= i 60) t (progn (bad-manifest mf ck wl i 1) (bad-reserved mf ck wl (fx+ i 1)))))
+
+;; Test the image check: exact accepts, old or mixed images under any wrapper, one-byte faults, cuts, and seeds.
+(def- test-image () -> bool
+  (let* ((c1 (commit (dbs/db-empty-engine (uuid) 100) 0 0)) (c2 (commit (car c1) 1 3)) (c3 (commit (car c2) 9 1)) (c4 (commit (car c3) 10 2)) (c5 (commit (car c4) 20 1))
+         (m2 (mf-of (car c2) 1)) (k2 (ck-of (car c2) 1)) (m4 (mf-of (car c4) 1)) (k4 (ck-of (car c4) 1)) (m3 (mf-of (car c3) 1)) (k3 (ck-of (car c3) 1))
+         (w3 (cdr c3)) (w4 (cdr c4)) (w34 (cat w3 w4)) (w5 (cdr c5))
+         (l2 (dbs/dbsnap-lsn (dbs/dbengine-snap (car c2)))) (l3 (fx+ l2 1)) (l4 (dbs/dbsnap-lsn (dbs/dbengine-snap (car c4))))
+         (yes4 (cat (str l4) "/4")) (alt (cdr (commit (car c3) 10 3))))
+    (ok (equal (verdict nil m2 "" w3 "" "" -1 0) (cat (str l3) "/3")) "one-frame write after a checkpoint")
+    (ok (equal (verdict nil m2 w3 w34 "" "" -1 0) yes4) "transaction write after a walk of the WAL")
+    (ok (equal (verdict nil m2 (sub w3 (fx- (len w3) 2) (len w3)) (cat (sub w3 (fx- (len w3) 2) (len w3)) w4) "" "" l3 3) yes4) "write after a known tail")
+    (ok (equal (verdict nil m2 w3 w34 m4 k4 -1 0) yes4) "compaction")
+    (ok (equal (verdict nil m2 w3 w3 "" "" -1 0) "no") "nothing added")
+    (ok (equal (verdict nil m2 w3 (cat w3 w3) "" "" -1 0) "no") "an old transaction again")
+    (ok (equal (verdict nil m2 "" w34 "" "" -1 0) "no") "two transactions at once")
+    (ok (equal (verdict nil m2 w3 (cat w3 w5) "" "" -1 0) "no") "a transaction skipped")
+    (ok (equal (verdict nil m2 w3 (cat w3 w4) "" "" l2 3) "no") "an LSN skipped")
+    (ok (equal (verdict nil m2 w3 (cat w4 w4) "" "" -1 0) "no") "another history of the same length")
+    (ok (equal (verdict nil m4 w3 w34 "" "" -1 0) "no") "frames that do not follow the checkpoint")
+    (ok (equal (verdict nil m2 w3 w34 m2 k2 -1 0) "no") "the seed beside a new WAL")
+    (ok (equal (verdict nil m2 w3 w34 m3 k3 -1 0) "no") "the last checkpoint beside a new WAL")
+    (ok (equal (verdict nil m2 w3 w34 m4 k3 -1 0) "no") "a new manifest over an old checkpoint")
+    (ok (equal (verdict nil m2 w3 w34 m4 "" -1 0) "no") "a manifest alone")
+    (ok (equal (verdict nil m2 w3 w34 "" k4 -1 0) "no") "a checkpoint alone")
+    (ok (equal (verdict nil m2 w3 w34 (mf-of (car c4) 2) (ck-of (car c4) 2) -1 0) "no") "a compaction in another epoch")
+    (ok (equal (verdict nil m2 w3 (cat w3 alt) m4 k4 -1 0) "no") "a checkpoint at another LSN than the WAL")
+    (ok (equal (verdict nil m2 "ab" (cat "ac" w4) "" "" l3 3) "no") "stored bytes changed before new frames")
+    (ok (equal (verdict nil m2 w3 w34 (reseal m4 40 9) (reseal k4 40 9) -1 0) "no") "a checkpoint at another transaction than the WAL")
+    (ok (equal (verdict nil m2 w3 w34 (reseal m4 4 2) k4 -1 0) "no") "a manifest of another version")
+    (ok (equal (verdict nil m2 w3 w34 m4 (reseal k4 4 2) -1 0) "no") "a checkpoint of another version")
+    (ok (equal (verdict nil m2 w3 w34 (cat m4 "x") k4 -1 0) "no") "a manifest with a trailing byte")
+    (test-frames m2 l2) (test-manifest m2 k2 (wal-hdr 1))
+    (flips-no m2 w3 w4 "" "" 0 0) (flips-no m2 w3 w4 m4 k4 1 0) (flips-no m2 w3 w4 m4 k4 2 0) (cuts-no m2 w3 w4 0)
+    (ok (equal (verdict t "" "" (wal-hdr 1) m2 k2 -1 0) (cat (str l2) "/2")) "seed")
+    (ok (equal (verdict t "" "" (wal-hdr 1) m4 k4 -1 0) "no") "an old image as a seed")
+    (ok (equal (verdict t "" "" (cat (wal-hdr 1) w3) m2 k2 -1 0) "no") "a seed with frames")
+    (ok (equal (verdict t "" "" (wal-hdr 2) m2 k2 -1 0) "no") "a seed WAL of another epoch")
+    (ok (equal (verdict t "" "" (flip (wal-hdr 1) 33) m2 k2 -1 0) "no") "a damaged seed WAL")
+    (ok (equal (verdict t "" "" (wal-hdr 1) m2 "" -1 0) "no") "a seed without a checkpoint")
+    (test-b64 0)))
+
+;; shc/b64-decode equals the strict lib/base64 decoder on encodings of n bytes and refuses each malformed variant.
+(def- test-b64 ((n i64)) -> bool
+  (if (fx>= n 70) t
+    (let* ((raw (pat-bytes n 0 (strbuf-new n))) (e (b64/base64-encode raw)) (m (len e)))
+      (ok (equal (shc/b64-decode e) raw) (cat "b64 decode len " (str n)))
+      (ok (or (fx= n 0) (and (equal (shc/b64-decode (sub e 0 (fx- m 1))) "") (equal (shc/b64-decode (cat e "=")) "")
+                             (equal (shc/b64-decode (cat (sub e 0 (fx- m 4)) "A-_A")) "") (equal (shc/b64-decode (cat "A=" (sub e 2 m))) "")
+                             (equal (shc/b64-decode (cat e "AB==")) "") (equal (shc/b64-decode "AAB=") "") (equal (shc/b64-decode "A===") "")))
+          (cat "b64 malformed len " (str n)))
+      (test-b64 (fx+ n 1)))))
+
+;; Pure entrypoint returning 42 when all 16 Pure-Alien Playground core module suites pass.
 (def main () -> i64
   (test-share)
   (test-editor)
   (test-engine)
+  (test-image)
   (test-live)
   (test-os-and-wh)
   (test-round2)

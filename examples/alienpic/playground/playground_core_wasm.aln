@@ -10,6 +10,7 @@
 (import pg_share_codec :as shc)
 (import pg_editor_core :as edc)
 (import pg_engine_core :as enc)
+(import pg_image :as img)
 (import pg_live_core :as lvc)
 (import pg_os_core :as osc)
 (import pg_os_ui_core :as osu)
@@ -82,17 +83,6 @@
     ((equal op "funnel_chart_spec") (lvc/svg-spec-tree (lvc/funnel-chart-spec (sk/vv req "rows"))))
     ((equal op "ml_curve_spec")
      (lvc/svg-spec-tree (lvc/ml-curve-spec (sk/vv req "history") (j/jget-f64 req "baselineAuc" 0.58))))
-    ((equal op "engine_postcheck")
-     (enc/engine-postcheck-response (j/jget-str req "method" "GET") (sk/vs req "path") (sk/vs req "query")
-                                    (sk/vi req "status") (sk/vs req "route") (sk/vs req "contentType")
-                                    (sk/vs req "body") (sk/vi req "txId") (sk/vi req "lsn")
-                                    (sk/vs req "sseEvent") (sk/vb req "hasWal") (sk/vb req "requiresWrite")
-                                    (sk/vb req "isInternal") (sk/vb req "framedReadOnly")
-                                    (sk/vi req "nowUnix") (j/jget-int req "nextEventId" 900000)
-                                    (sk/vi req "walBytes") (sk/vi req "ckptBytes")
-                                    (j/jget-f64 req "ms" 0.0) (sk/vb req "emitDelta")))
-    ((equal op "engine_compile_err")
-     (sk/ok1 "error" (enc/engine-format-compile-err (sk/vs req "raw") (sk/vi req "rc"))))
     ((equal op "engine_feed_query")
      (sk/ok1 "query" (enc/engine-build-feed-query (j/jget-str req "world" "All") (sk/vs req "sort"))))
     ((equal op "live_nebula_spec") (lvc/live-nebula-spec (j/jget-str req "world" "Europa")))
@@ -123,13 +113,10 @@
     ((equal op "whw_step") (mlw/whw-step req))
     ((equal op "app_script") (aps/app-script-step req))
     ((equal op "host_script") (hss/host-script-step req))
-    ((equal op "os_ui_health")
-     (osu/os-ui-health-tree (sk/vm req "snap") (sk/vm req "idle")))
+    ((equal op "os_ui_ev")
+     (osu/os-ui-ev (sk/vs req "type") (sk/vs req "arg") (sk/vm req "st") (sk/vm req "snap") (sk/vm req "idle") (sk/vb req "ro")))
     ((equal op "os_ui_term_entry")
      (osu/os-ui-term-entry (sk/vs req "cmd") (sk/vs req "text") (sk/vb req "isErr")))
-    ((equal op "os_ui_inspector")
-     (osu/os-ui-inspector-tree (j/jget-str req "tab" "domains") (sk/vm req "snap")
-                                (sk/vs req "focused") (sk/vb req "framedReadOnly")))
     ((equal op "pack_validate_import")
      (pkc/pack-validate-import (sk/vs req "name") (sk/vi req "size") (sk/vs req "kind")
                                (sk/vb req "framedReadOnly")))
@@ -158,9 +145,8 @@
     ((equal op "app_vfs_files") (sk/ok1 "files" (wac/app-vfs-files (sk/vm req "def"))))
     ((equal op "app_vfs_tab")
      (sk/ok1 "tab" (wac/app-vfs-tab (sk/vs req "path"))))
-    ((equal op "app_tab_stack")
-     (let ((st (wac/app-tab-stack (j/jget-str req "tab" "ui"))))
-       (put (sk/ok1 "stack" st) "subtabs" (wac/app-subtabs st))))
+    ((equal op "app_ui")
+     (sk/ok1 "ops" (sk/list-vec (wac/app-ui-ops (sk/vs req "kind") (sk/vs req "arg") (sk/vb req "loaded") (sk/vb req "busy")))))
     ((equal op "app_stack_open") (wac/app-stack-open (sk/vs req "stack") (j/jget-str req "cur" "ui")))
     ((equal op "app_rank_posts")
      (wac/app-rank-posts (sk/vv req "posts") (sk/vv req "scores")))
@@ -177,7 +163,7 @@
     ((equal op "app_net_row")
      (wac/app-net-row-model (j/jget-str req "method" "GET") (sk/vs req "path") (sk/vi req "status")
                             (sk/vs req "route") (sk/vi req "txId") (j/jget-f64 req "ms" 0.0)))
-    ((equal op "app_static_ui") (wac/app-static-ui))
+    ((equal op "app_static_ui") (wac/app-static-ui (sk/vb req "framed")))
     ((equal op "os_ui_static") (osu/os-ui-static (sk/vb req "framedReadOnly")))
     ((equal op "app_confirm_card") (wac/app-confirm-card (sk/vs req "summary") (j/encode (get-or req "args" (map)))))
     ((equal op "live_comments")
@@ -234,6 +220,25 @@
 (def- rnd-seeds ((rnd (vec any)) (k i64) (out (!vec any))) -> (vec any)
   (if (fx>= k 8) out (rnd-seeds rnd (fx+ k 1) (put out k (rnd-hex rnd (fx* k 12) (fx* (fx+ k 1) 12))))))
 
+;; Admission checks of what another Wasm module offers: a compiler reply (kind "compile"), or a database image with the
+;; Warehouse delta events of the request behind it (pg_image). Input: [req_len:u32_le] + req_json + bytes. Output: JSON.
+(def pg-check ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
+  (if (or (fx< in-len 4) (fx> in-len (max-in-bytes)) (fx< out-cap 0) (ffi-ptr-null? in-ptr))
+    -1
+    (let* ((all (ffi-read-str in-ptr in-len))
+           (split (fx+ 4 (read-u32-le all)))
+           (dec (if (fx<= split in-len) (j/decode (sub all 4 split)) nil)))
+      (if (or (null dec) (not (eq (car dec) 'ok)) (not (mapp (cdr dec))))
+        -1
+        (let* ((req (cdr dec))
+               (bytes (sub all split in-len))
+               (d (sk/vm req "delta"))
+               (r (if (equal (sk/vs req "kind") "compile") (enc/check-compile bytes (sk/vb req "base")) (img/check-image req bytes)))
+               (ev (if (and (sk/r-ok r) (has d "path"))
+                     (enc/build-delta-events (sk/vs d "method") (sk/vs d "path") (sk/vi d "status") (sk/vs d "body") (sk/vi d "now") (sk/vi d "eid"))
+                     (map))))
+          (write-out (j/encode (put (put r "events" (sk/vv ev "events")) "nextEventId" (sk/vi ev "nextEventId"))) out-buf out-cap))))))
+
 ;; Binary-safe RFC 7578 multipart builder (seeds + fallback boundary derived from host `rnd` bytes when present).
 ;; Input:  [meta_len:u32_le] + meta_json + photo_bytes
 ;; Output: [ct_len:u32_le] + content_type_utf8 + body_bytes
@@ -284,6 +289,9 @@
       (write-out framed out-buf out-cap))))
 
 (export-c "pg_core_call" pg-core-call
+  ((in-ptr c-ptr) (in-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
+
+(export-c "pg_check" pg-check
   ((in-ptr c-ptr) (in-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
 
 (export-c "pg_build_multipart" pg-build-multipart

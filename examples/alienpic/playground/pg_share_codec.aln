@@ -4,7 +4,7 @@
 
 (module pg_share_codec
   (export SHARE-MAX-HASH-CHARS SHARE-MAX-DECODED-BYTES
-          b64u-encode b64u-decode
+          b64u-encode b64u-decode b64-decode
           share-parse-hash share-validate-snapshot share-format-hash)
   (import sjson :as j)
   (import pg_step_kit :as sk)
@@ -41,46 +41,46 @@
 
   ;; Compact bounded base64url decoder kept isolated for pre-allocation max-bytes capping and
   ;; legacy #pg1= link compatibility without pulling lib/base64's 32 KiB decode LUT into Wasm32.
-  (def- b64u-val ((c i64)) -> i64
+  (def- b64u-val ((c i64) (std bool)) -> i64
     (cond
       ((and (fx>= c 65) (fx<= c 90)) (fx- c 65))
       ((and (fx>= c 97) (fx<= c 122)) (fx- c 71))
       ((and (fx>= c 48) (fx<= c 57)) (fx+ c 4))
-      ((fx= c 45) 62)
-      ((fx= c 95) 63)
+      ((fx= c (if std 43 45)) 62)
+      ((fx= c (if std 47 95)) 63)
       (t -1)))
 
-  ;; Decode base64url bytes in 4-char groups; returns (cons t bytes) or (cons nil err).
-  (def- b64u-dec-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> (pair bool str)
+  ;; Decode unpadded base64url (std: plain base64) bytes in 4-char groups; returns (cons t bytes) or (cons nil err).
+  (def- b64u-dec-loop ((s str) (std bool) (i i64) (n i64) (sb !strbuf)) -> (pair bool str)
     (let ((rem (fx- n i)))
       (cond
         ((fx<= rem 0) (cons t (strbuf-to-str sb)))
         ((fx= rem 2)
-         (let ((v0 (b64u-val (byte s i)))
-               (v1 (b64u-val (byte s (fx+ i 1)))))
-           (if (or (fx< v0 0) (fx< v1 0))
+         (let ((v0 (b64u-val (byte s i) std))
+               (v1 (b64u-val (byte s (fx+ i 1)) std)))
+           (if (or (fx< v0 0) (fx< v1 0) (and std (not (fx= (fxand v1 15) 0))))
              (cons nil "Invalid base64url share payload")
              (cons t (strbuf-to-str (strbuf-push-byte! sb (fxor (fxshl v0 2) (fxshr v1 4))))))))
         ((fx= rem 3)
-         (let ((v0 (b64u-val (byte s i)))
-               (v1 (b64u-val (byte s (fx+ i 1))))
-               (v2 (b64u-val (byte s (fx+ i 2)))))
-           (if (or (fx< v0 0) (fx< v1 0) (fx< v2 0))
+         (let ((v0 (b64u-val (byte s i) std))
+               (v1 (b64u-val (byte s (fx+ i 1)) std))
+               (v2 (b64u-val (byte s (fx+ i 2)) std)))
+           (if (or (fx< v0 0) (fx< v1 0) (fx< v2 0) (and std (not (fx= (fxand v2 3) 0))))
              (cons nil "Invalid base64url share payload")
              (let* (((s1 !strbuf) (strbuf-push-byte! sb (fxor (fxshl v0 2) (fxshr v1 4))))
                     ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxor (fxshl v1 4) (fxshr v2 2)) 255))))
                (cons t (strbuf-to-str s2))))))
         (t
-         (let ((v0 (b64u-val (byte s i)))
-               (v1 (b64u-val (byte s (fx+ i 1))))
-               (v2 (b64u-val (byte s (fx+ i 2))))
-               (v3 (b64u-val (byte s (fx+ i 3)))))
+         (let ((v0 (b64u-val (byte s i) std))
+               (v1 (b64u-val (byte s (fx+ i 1)) std))
+               (v2 (b64u-val (byte s (fx+ i 2)) std))
+               (v3 (b64u-val (byte s (fx+ i 3)) std)))
            (if (or (fx< v0 0) (fx< v1 0) (fx< v2 0) (fx< v3 0))
              (cons nil "Invalid base64url share payload")
              (let* (((s1 !strbuf) (strbuf-push-byte! sb (fxor (fxshl v0 2) (fxshr v1 4))))
                     ((s2 !strbuf) (strbuf-push-byte! s1 (fxand (fxor (fxshl v1 4) (fxshr v2 2)) 255)))
                     ((s3 !strbuf) (strbuf-push-byte! s2 (fxand (fxor (fxshl v2 6) v3) 255))))
-               (b64u-dec-loop s (fx+ i 4) n s3))))))))
+               (b64u-dec-loop s std (fx+ i 4) n s3))))))))
 
   ;; Strictly validate and decode unpadded base64url ASCII into raw bytes bounded by max-bytes.
   (def b64u-decode ((b64u str) (max-bytes i64)) -> (pair bool str)
@@ -93,12 +93,21 @@
                 (est (fx/ (fx* (fx+ n pad) 3) 4)))
            (if (fx> est (fx+ max-bytes 4))
              (cons nil (cat "Share payload exceeds cap (" (str est) " > " (str max-bytes) ")"))
-             (let ((res (b64u-dec-loop b64u 0 n (strbuf-new est))))
+             (let ((res (b64u-dec-loop b64u nil 0 n (strbuf-new est))))
                (cond
                  ((not (car res)) res)
                  ((fx> (len (cdr res)) max-bytes)
                   (cons nil (cat "Share payload exceeds cap (" (str (len (cdr res))) " > " (str max-bytes) ")")))
                  (t res)))))))))
+
+  ;; Bytes of canonical padded RFC 4648 base64 s, or "" when it is malformed.
+  (def b64-decode ((s str)) -> str
+    (let* ((n (len s))
+           (pad (cond ((or (fx= n 0) (not (fx= (fxmod n 4) 0)) (not (fx= (byte s (fx- n 1)) 61))) 0)
+                      ((fx= (byte s (fx- n 2)) 61) 2)
+                      (t 1)))
+           (res (if (fx= (fxmod n 4) 0) (b64u-dec-loop s t 0 (fx- n pad) (strbuf-new (fx/ (fx* n 3) 4))) (cons nil ""))))
+      (if (car res) (cdr res) "")))
 
   ;; True when key is one of the 9 allowlisted share snapshot keys.
   (def- allowed-key-p ((k str)) -> bool

@@ -1,8 +1,9 @@
 // examples/alienpic/playground/web/playground_engine.mjs
-// Thin browser/Node Wasm persistence & lock coordinator over Pure-Alien pg_engine_core.aln.
+// Thin browser/Node Wasm persistence & lock coordinator over Pure-Alien pg_engine_core.aln (request checks) and
+// alienpic_backend.wasm (handling, WAL append + compaction), whose images pg_image.aln admits.
 
-import { base64ToBytes, bytesToBase64, compileWasmModule, createStatelessWasmCaller, openKv } from "./playground_wasm_rt.mjs";
-import { pgCoreCall, pgRunScript, pgRunScriptSync, pgRunScriptThen } from "./playground_core_bridge.mjs";
+import { bytesToBase64, compileWasmModule, createStatelessWasmCaller, openKv, plain } from "./playground_wasm_rt.mjs";
+import { frame2, pgCheck, pgCoreCall, pgRunScript, pgRunScriptSync, pgRunScriptThen, wellFormed } from "./playground_core_bridge.mjs";
 
 const TE = new TextEncoder(), TD = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 const NUMERIC_OVERRIDES = new Set(["postId", "llmGenId", "liveLlmGenId", "liveAiGen", "liveUiGen", "liveBootId"]);
@@ -12,31 +13,37 @@ const assertGuard = (guard) => {
     throw Object.assign(new Error("Confirmation invalidated at durable commit"), { code: "ERR_CONFIRM_STALE" });
   }
 };
-const WAL_COMPACT_THRESHOLD = 32768;
+const EMPTY_IMAGE = { manifest_b64: "", ckpt_b64: "", wal_b64: "" };
 const INTERNAL_SESSION_TOKEN = Symbol("internal_session");
 
-function base64DecodedLen(b64) {
-  if (!b64 || typeof b64 !== "string") return 0;
-  const n = b64.length, pad = b64.endsWith("==") ? 2 : (b64.endsWith("=") ? 1 : 0);
-  return Math.max(0, Math.floor((n * 3) / 4) - pad);
-}
+/** Decoded byte length of canonical base64 s. */
+const b64Len = (s) => ((s.length * 3) >> 2) - (s.endsWith("==") ? 2 : s.endsWith("=") ? 1 : 0);
 
-function concatBytes(...parts) { // always a fresh copy
-  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
-  parts.reduce((off, p) => { out.set(p, off); return off + p.length; }, 0);
-  return out;
+/** The database after the image x a Wasm reply offers, with its end tip, or null. Pure Alien (pg_image) judges x by its own
+ *  bytes: a write adds one transaction to the WAL of db and may compact it; only a seed replaces the whole image.
+ *  delta describes the request behind a write, for its Warehouse delta events. */
+function nextImage({ db, tip }, x, { seed = false, delta } = {}) {
+  const { manifest_b64: mf, ckpt_b64: ck, wal_b64: wal } = plain(x) ? x : {}, old = seed ? "" : db.wal_b64;
+  const k = seed ? 0 : Math.max(48, old.length - 4), full = seed || mf !== undefined || ck !== undefined;
+  if (typeof wal !== "string" || !wal.startsWith(old.slice(0, k)) || (full && typeof ck !== "string")) return null;
+  const r = pgCheck({ kind: seed ? "seed" : "write", mf0: db.manifest_b64, old: old.slice(k), wal: wal.slice(k), full, mf,
+    delta, lsn: tip.lsn, tx: tip.tx }, ck);
+  if (!Number.isSafeInteger(r?.tx)) return null;
+  const next = { ...db, ...(full && { manifest_b64: mf, ckpt_b64: ck }), wal_b64: full ? wal.slice(0, 48) : wal, tx_id: r.tx };
+  return { ...r, db: next, tip: { mf: next.manifest_b64, wal: next.wal_b64, lsn: r.lsn, tx: r.tx } };
 }
-
-function mkBlockedEntry(method, path, query, route, errMsg, txId, walLen, ckptLen, ms) {
-  return {
-    method, path: query ? `${path}?${query}` : path, status: 403, route, contentType: "application/json",
-    body: JSON.stringify({ ok: false, error: errMsg }), txId, lsn: 0, walBytes: walLen, ckptBytes: ckptLen, sseEvent: "", stats: null, ms,
-  };
+/** Reply p is complete for a database at transaction tx: an entry, plus the uploaded media ("" for none) of its
+ *  image or an explicit null image (optional on an error). A transaction that changed no row has no image but counts itself. */
+function isReply(p, tx) {
+  const { entry: e, image, media_id: mid, media_b64: photo } = plain(p) ? p : {};
+  if (!plain(e) || !Number.isInteger(e.status)) return false;
+  if (!image) return e.status >= 400 || (image === null && (e.txId === tx || e.txId === tx + 1));
+  return e.txId === tx && (photo === "" || (typeof photo === "string" && typeof mid === "string" && mid !== ""));
 }
 
 /** AlienDB bundle + media storage over IndexedDB (in-memory when mem); version check + commit guard run inside the
  *  write transaction, immediately before the puts. */
-function createKvStorage(mem) {
+export function createKvStorage(mem) {
   const tx = openKv("alienpic_wasm_playground_v1", "kv", mem);
   return {
     get: (k) => tx("readonly", (s, ret) => s.get(k, (v) => ret(v ?? null))),
@@ -76,41 +83,22 @@ export function validateAgentToolCall(rawTool, opts = {}) {
 }
 
 function createUiCompiler(st) {
-  const fmtCompileErr = (r) => pgCoreCall("engine_compile_err", { raw: r.bytes.length ? TD.decode(r.bytes) : "", rc: r.rc }).error;
-  const schemaHashOf = (srcBytes) => { const h = st.cWasm.callBytes("ambc_schema_hash", srcBytes, { initCap: 256, hasErrSentinel: true }); return h.ok ? TD.decode(h.bytes) : ""; };
   const adopt = (srcBytes, ambc, hash) =>
     Object.assign(st, { lastUiBytes: srcBytes, lastAmbc: ambc?.slice() ?? null, lastSchemaHash: String(hash || "") });
   function setUiBase(src, ambc, schemaHash = "") {
     if (typeof src === "string" && src.length > 0 && ambc instanceof Uint8Array && ambc.length > 0) adopt(TE.encode(src), ambc, schemaHash);
     else adopt(null, null, "");
   }
-  /** Incremental (AMBC + AMDP delta) compile against the adopted base, else a full compile; success adopts the result. */
+  /** Compile against the adopted base (incremental, no-op, or full: decided in Alien); success adopts the result. */
   function compileUi(src) {
-    const t0 = st.nowFn(), srcBytes = TE.encode(src);
-    const compiled = (ambc, ms, delta = {}) => {
-      const schemaHash = schemaHashOf(srcBytes);
-      adopt(srcBytes, ambc, schemaHash);
-      return { ok: true, ambc, amdp: new Uint8Array(0), mode: 2, modeName: "full", recompiledFns: 0, schemaHash, ms, ...delta };
-    };
-    if (st.cWasm.hasExport("ambc_inc_diff")) {
-      const hasBase = Boolean(st.lastUiBytes && st.lastAmbc?.length > 0), prev = hasBase ? st.lastUiBytes : [];
-      const req = concatBytes(new Uint8Array(4), prev, srcBytes); // [prev_len:u32_le] + prev + src
-      new DataView(req.buffer).setUint32(0, prev.length, true);
-      const inc = st.cWasm.callBytes("ambc_inc_diff", req, { initCap: 98304, hasErrSentinel: true }), ms = st.nowFn() - t0;
-      if (!inc.ok) return { ok: false, error: fmtCompileErr(inc), ms };
-      const b = inc.bytes, dv = new DataView(b.buffer, b.byteOffset, b.byteLength), hdr = b.length >= 12;
-      const amdpEnd = hdr ? 12 + dv.getUint32(4, true) : 0; // [mode:u8][fns:u16][0][amdp_len:u32][ambc_len:u32]
-      if (hdr && amdpEnd + dv.getUint32(8, true) === b.length) {
-        const mode = b[0], modeName = ["noop", "fast", "full", "schema"][mode] || "full", amdp = b.slice(12, amdpEnd);
-        if (mode === 0 && hasBase) {
-          st.lastUiBytes = srcBytes;
-          return { ok: true, ambc: st.lastAmbc.slice(), amdp, mode, modeName, recompiledFns: 0, schemaHash: st.lastSchemaHash, ms };
-        }
-        if (amdpEnd < b.length) return compiled(b.slice(amdpEnd), ms, { amdp, mode, modeName, recompiledFns: dv.getUint16(1, true) });
-      }
-    }
-    const comp = st.cWasm.callBytes("ambc_compile", srcBytes, { initCap: 65536, hasErrSentinel: true }), ms = st.nowFn() - t0;
-    return comp.ok ? compiled(comp.bytes, ms) : { ok: false, error: fmtCompileErr(comp), ms };
+    const t0 = st.nowFn(), next = TE.encode(src), prev = st.lastAmbc ? st.lastUiBytes : [];
+    const r = st.cWasm.callBytes("ambc_inc_diff", frame2(prev, next), { initCap: 98304, hasErrSentinel: true }), ms = st.nowFn() - t0;
+    if (!r.ok) return { ok: false, error: TD.decode(r.bytes) || `compile error (rc=${r.rc})`, ms };
+    const b = r.bytes, c = pgCheck({ kind: "compile", base: Boolean(st.lastAmbc) }, b); // mode, delta and bytecode headers
+    if (!c) return { ok: false, error: "malformed compiler reply", ms };
+    if (c.mode === 0) st.lastUiBytes = next; // no-op: the adopted image stays
+    else adopt(next, b.subarray(c.at, c.end), c.hash);
+    return { ok: true, ambc: st.lastAmbc.slice(), amdp: b.slice(12, c.at), mode: c.mode, recompiledFns: c.fns, schemaHash: st.lastSchemaHash, ms };
   }
   function checkBackend(src) {
     const t0 = st.nowFn(), r = st.bWasm.callBytes("backend_check", TE.encode(src), { initCap: 4096 }), ms = st.nowFn() - t0;
@@ -134,7 +122,7 @@ function createRequestExecutor(st, io) {
   } = {}) {
     const ownedBytes = bodyBytes == null ? null : (ArrayBuffer.isView(bodyBytes)
       ? new Uint8Array(bodyBytes.buffer, bodyBytes.byteOffset, bodyBytes.byteLength).slice() : new Uint8Array(bodyBytes).slice());
-    const t0 = st.nowFn(), ckptLen = base64DecodedLen(st.ckptB64), g = st.osGate;
+    const t0 = st.nowFn(), g = st.osGate;
     const isInternal = _internalToken === INTERNAL_SESSION_TOKEN && method === "POST" && path === "/api/auth/session";
     const aqlPayload = (method === "POST" && path === "/api/aql") ? (ownedBytes ? TD.decode(ownedBytes) : body) : "";
     const call = (op, p) => { // a throwing core call fails closed (never an unclassified request)
@@ -156,47 +144,48 @@ function createRequestExecutor(st, io) {
       if (!pre?.ok || pre.blocked) {
         return refuse(pre, "request_classification_failed", "Request classification failed (fail-closed).");
       }
-      const nowMs = Date.now(), nowUnix = Math.floor(nowMs / 1000);
+      const nowMs = Date.now();
       while (st.reqTsHead < st.reqTimestamps.length && nowMs - st.reqTimestamps[st.reqTsHead] > 60000) st.reqTsHead++;
       if (st.reqTsHead > 64 && st.reqTsHead * 2 >= st.reqTimestamps.length) { st.reqTimestamps.splice(0, st.reqTsHead); st.reqTsHead = 0; }
       if (!silent) st.reqTimestamps.push(nowMs);
-      const env = {
-        manifest_b64: st.manifestB64, ckpt_b64: st.ckptB64, wal_b64: bytesToBase64(st.walBytes), backend_src: st.backendSrc,
-        method, path, query, content_type: contentType, body: ownedBytes ? "" : body, body_b64: ownedBytes ? bytesToBase64(ownedBytes) : "",
-        now_unix: nowUnix, window_reqs: silent ? 0 : (st.reqTimestamps.length - st.reqTsHead),
-        authorization: useAuth && st.authSession?.jwt ? `Bearer ${st.authSession.jwt}` : "",
-        csrf_header: useAuth && st.authSession?.csrf ? st.authSession.csrf : "", csrf_cookie: useAuth && st.authSession?.csrf ? st.authSession.csrf : "",
+      const auth = (useAuth && st.authSession) || {}, csrf = auth.csrf || "";
+      const mayWrite = pre.requiresWrite === true || isInternal, env = {
+        ...st.db, backend_src: st.backendSrc, method, path, query, content_type: contentType, body: ownedBytes ? "" : body,
+        body_b64: ownedBytes ? bytesToBase64(ownedBytes) : "", now_unix: Math.floor(nowMs / 1000),
+        window_reqs: silent ? 0 : (st.reqTimestamps.length - st.reqTsHead),
+        authorization: auth.jwt ? `Bearer ${auth.jwt}` : "", csrf_header: csrf, csrf_cookie: csrf,
       };
-      const r = st.bWasm.callBytes("backend_handle", TE.encode(JSON.stringify(env)), { initCap: 65536 }), ms = st.nowFn() - t0;
+      const req = TE.encode(JSON.stringify(env)), initCap = Math.min(1 << 24, 65536 + req.length); // fits any reply in one run
+      const r = st.bWasm.callBytes("backend_handle", req, { initCap }), ms = st.nowFn() - t0;
       if (!r.ok) throw new Error(`backend_handle failed rc=${r.rc}`);
-      const parsed = JSON.parse(TD.decode(r.bytes)), hasWal = Boolean(parsed.wal_append_b64);
-      const post = call("engine_postcheck", {
-        method, path, query, status: parsed.status | 0, route: parsed.route || "", contentType: parsed.content_type || "", body: parsed.body || "",
-        txId: Number(parsed.tx_id || st.lastTxId), lsn: Number(parsed.lsn || 0), sseEvent: parsed.sse_event || "", hasWal, requiresWrite: pre.requiresWrite,
-        isInternal, framedReadOnly: st.framedReadOnly, nowUnix, nextEventId: st.nextEventId, walBytes: st.walBytes.length, ckptBytes: ckptLen, ms, emitDelta: Boolean(st.onWarehouseDelta),
-      });
-      if (!post?.ok || post.blocked) return refuse(post, "postcheck_failed", "Response postcheck failed (fail-closed).", ms);
-      if (hasWal) {
-        let cand = { manifestB64: st.manifestB64, ckptB64: st.ckptB64, walBytes: concatBytes(st.walBytes, base64ToBytes(parsed.wal_append_b64)), txId: parsed.tx_id ? Number(parsed.tx_id) : st.lastTxId, dbIncarnation: st.dbIncarnation, bundleVer: st.bundleVer + 1 };
-        if (!st.framedReadOnly && cand.walBytes.length >= WAL_COMPACT_THRESHOLD) {
-          const cr = st.bWasm.callBytes("backend_compact", TE.encode(JSON.stringify({ manifest_b64: cand.manifestB64, ckpt_b64: cand.ckptB64, wal_b64: bytesToBase64(cand.walBytes) })), { initCap: 65536 });
-          if (cr.ok) { const cp = JSON.parse(TD.decode(cr.bytes)); if (cp.ok) cand = { ...cand, manifestB64: cp.manifest_b64, ckptB64: cp.ckpt_b64, walBytes: base64ToBytes(cp.wal_b64) }; }
-        }
-        const mediaId = parsed.media_id || null, mediaDataUrl = mediaId && parsed.media_b64 ? `data:image/jpeg;base64,${parsed.media_b64}` : null;
+      const p = JSON.parse(TD.decode(r.bytes)), { image, media_id: mediaId } = p ?? {};
+      if (image && (!mayWrite || st.framedReadOnly)) {
+        return refuse({ error: "Unexpected WAL mutation output rejected for read-only request." },
+          `${st.framedReadOnly ? "framed_" : ""}readonly_mutation_blocked`, "", ms);
+      }
+      const delta = st.onWarehouseDelta && { method, path, status: p?.entry?.status, body: p?.entry?.body, now: env.now_unix, eid: st.nextEventId };
+      const next = image ? nextImage(st, image, { delta }) : null; // checked before any write
+      if (!isReply(p, (next?.db ?? st.db).tx_id) || (image && !next)) {
+        return refuse(null, "postcheck_failed", "Response postcheck failed (fail-closed).", ms);
+      }
+      const entry = { ...base(), ...p.entry };
+      if (next) { // WAL appended (and compacted) in Alien
         const guard = _commitGuard ? () => _commitGuard() && liveAuth() : liveAuth;
-        await io.commitStagedBundle(cand, { mediaId, mediaDataUrl, guard });
-        if (mediaId && mediaDataUrl) st.mediaCache.set(mediaId, mediaDataUrl);
-        if (st.onWarehouseDelta && !st.framedReadOnly) { st.nextEventId = post.nextEventId; for (const ev of post.events || []) st.onWarehouseDelta(ev.table, ev.row); }
-        st.bc?.postMessage({ type: "WAL_SYNC", sse: parsed.sse_event, tx_id: parsed.tx_id });
-      } else if (parsed.tx_id) st.lastTxId = Number(parsed.tx_id);
-      return report({ ...post.entry, walBytes: st.walBytes.length, ckptBytes: base64DecodedLen(st.ckptB64), stats: parsed.stats });
+        const mediaDataUrl = p.media_b64 ? `data:image/jpeg;base64,${p.media_b64}` : null;
+        await io.commitImage({ ...next.db, bundle_ver: next.db.bundle_ver + 1 }, next.tip, { mediaId, mediaDataUrl, guard });
+        if (mediaDataUrl) st.mediaCache.set(mediaId, mediaDataUrl);
+        if (delta) { st.nextEventId = next.nextEventId; for (const ev of next.events) st.onWarehouseDelta(ev.table, ev.row); }
+        st.bc?.postMessage({ type: "WAL_SYNC", sse: entry.sseEvent, tx_id: entry.txId });
+      }
+      return report({ ...entry, ...sizes(), ms, stats: p.stats });
     };
+    const sizes = () => ({ walBytes: b64Len(st.db.wal_b64), ckptBytes: b64Len(st.db.ckpt_b64) });
     const report = (entry) => { if (!silent) st.onNetwork?.(entry); return entry; };
-    /** Report the 403 entry of a refused pre / post check r (a core failure without one fails closed on route). */
-    const refuse = (r, route, dflt, ms = st.nowFn() - t0) => report(r?.entry ? { ...r.entry, stats: null }
-      : mkBlockedEntry(method, path, query, route, r?.error || dflt, st.lastTxId, st.walBytes.length, ckptLen, ms));
-    const live = () => ({ ms: st.nowFn() - t0, lastTxId: st.lastTxId, walBytes: st.walBytes.length,
-      ckptBytes: ckptLen });
+    const base = () => ({ method, path: wellFormed(query ? `${path}?${query}` : path), route: "", txId: st.db.tx_id, lsn: 0, sseEvent: "" });
+    /** Report the 403 entry of a refused request / reply check r (a core failure without one fails closed on route). */
+    const refuse = (r, route, dflt, ms = st.nowFn() - t0) => report({ ...base(), route, contentType: "application/json",
+      body: JSON.stringify({ ok: false, error: r?.error || dflt }), ...sizes(), ms, ...r?.entry, status: 403, stats: null });
+    const live = () => ({ ms: st.nowFn() - t0, lastTxId: st.db.tx_id, ...sizes() });
     const args = { method, path, query, payload: aqlPayload, internal: isInternal, dom: callerDomain,
       framed: st.framedReadOnly, gate: Boolean(!skipOsGate && g), reload: !skipReload };
     return (async () => pgRunScriptThen("host_script", "engine_req", args, steps, live, call, finish))();
@@ -207,7 +196,7 @@ function createRequestExecutor(st, io) {
 function createConfirmHandlers(st, io, runReq) {
   function createPendingConfirmToken({ action, normalizedArgs, llmGenId, actingExplorer = "@explorer", aiGen = 1, uiGen = 1, osBootId = null }) {
     const nonce = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
-    const rec = { nonce, action, normalizedArgs: structuredClone(normalizedArgs), actingExplorer, dbTx: st.lastTxId, dbIncarnation: st.dbIncarnation, backendRev: st.backendRev, llmGenId: Number(llmGenId || 0), aiGen: Number(aiGen || 1), uiGen: Number(uiGen || 1), osBootId: osBootId !== null ? Number(osBootId) : Number(st.osGate?.getBootId?.() ?? 1), state: "PENDING", cancelled: false, used: false };
+    const rec = { nonce, action, normalizedArgs: structuredClone(normalizedArgs), actingExplorer, dbTx: st.db.tx_id, dbIncarnation: st.db.db_incarnation, backendRev: st.backendRev, llmGenId: Number(llmGenId || 0), aiGen: Number(aiGen || 1), uiGen: Number(uiGen || 1), osBootId: osBootId !== null ? Number(osBootId) : Number(st.osGate?.getBootId?.() ?? 1), state: "PENDING", cancelled: false, used: false };
     st.pendingConfirmTokens.set(nonce, rec); return rec;
   }
   /** Run the Pure-Alien "confirm_exec" flow (header, lock + reload, verify, AlienOS one-shot auth). */
@@ -217,7 +206,7 @@ function createConfirmHandlers(st, io, runReq) {
       .map(([k, v]) => [k, NUMERIC_OVERRIDES.has(k) && typeof v === "number" && !Number.isFinite(v) ? String(v) : v]));
     let response = null, release = null, claimed = false;
     const guard = () => !rec.cancelled && rec.state === "EXECUTING" && st.backendRev === rec.backendRev
-      && st.dbIncarnation === rec.dbIncarnation && (!gate?.getBootId || Number(gate.getBootId()) === rec.osBootId)
+      && st.db.db_incarnation === rec.dbIncarnation && (!gate?.getBootId || Number(gate.getBootId()) === rec.osBootId)
       && (typeof gate?.getDomainGen !== "function" || Number(gate.getDomainGen("alienai")) === rec.aiGen)
       && (typeof gate?.probeDbWrite !== "function" || gate.probeDbWrite() === true); // live o_db write authority
     const steps = {
@@ -246,7 +235,7 @@ function createConfirmHandlers(st, io, runReq) {
       const b = gate?.getBootId ? Number(gate.getBootId()) : null;
       return b === null || Number.isFinite(b) ? b : String(b);
     };
-    const live = () => ({ rec, framed: st.framedReadOnly, dbTx: st.lastTxId, dbInc: st.dbIncarnation,
+    const live = () => ({ rec, framed: st.framedReadOnly, dbTx: st.db.tx_id, dbInc: st.db.db_incarnation,
       backendRev: st.backendRev, gateBoot: gateBoot() });
     const args = { mode, opts };
     if (mode !== "like") {
@@ -279,8 +268,8 @@ export async function createPlaygroundEngine({
   const st = {
     cWasm: createStatelessWasmCaller({ module: compMod, label: "compiler" }), bWasm: createStatelessWasmCaller({ module: backMod, label: "backend" }),
     store: (!framedReadOnly && storage) || createKvStorage(framedReadOnly), framedReadOnly: Boolean(framedReadOnly),
-    onNetwork, onCdc, onWarehouseDelta, osGate, nowFn, manifestB64: "", ckptB64: "", walBytes: new Uint8Array(0), backendSrc: "", backendRev: 1,
-    authSession: null, lastTxId: 0, dbIncarnation: 1, bundleVer: 0, nextEventId: 900000, lastUiBytes: null, lastAmbc: null, lastSchemaHash: "",
+    onNetwork, onCdc, onWarehouseDelta, osGate, nowFn, backendSrc: "", backendRev: 1,
+    db: { ...EMPTY_IMAGE, tx_id: 0, db_incarnation: 1, bundle_ver: 0 }, tip: {}, authSession: null, nextEventId: 900000, lastUiBytes: null, lastAmbc: null, lastSchemaHash: "",
     dbChain: Promise.resolve(), bc: null, mediaCache: new Map(), reqTimestamps: [], reqTsHead: 0, pendingConfirmTokens: new Map(),
     invalidateConfirmTokens() { for (const r of st.pendingConfirmTokens.values()) { r.cancelled = true; if (r.state === "PENDING") r.state = "CANCELLED"; } st.pendingConfirmTokens.clear(); },
   };
@@ -288,38 +277,30 @@ export async function createPlaygroundEngine({
     const run = () => (!st.framedReadOnly && typeof navigator !== "undefined" && navigator.locks?.request ? navigator.locks.request("alienpic_db_lock_v2", () => fn()) : fn());
     const next = st.dbChain.then(run, run); st.dbChain = next.catch(() => {}); return next;
   };
-  /** Persist cand (unless framed) under the commit guard, then adopt it as the live database image. */
-  async function commitStagedBundle(cand, { mediaId = null, mediaDataUrl = null, clearAll = false, guard = null } = {}) {
-    const bundle = { manifest_b64: cand.manifestB64, ckpt_b64: cand.ckptB64, wal_b64: bytesToBase64(cand.walBytes), tx_id: cand.txId, db_incarnation: cand.dbIncarnation, bundle_ver: cand.bundleVer };
-    if (!st.framedReadOnly && typeof st.store.commitBundleAtomic === "function") {
-      const expectedBundleVer = clearAll ? null : st.bundleVer;
-      await st.store.commitBundleAtomic({ bundle, expectedBundleVer, mediaId, mediaDataUrl, clearAll, guard });
-    } else {
-      assertGuard(guard);
-      if (!st.framedReadOnly) {
-        if (clearAll) await st.store.clear();
-        await st.store.set("db_bundle", bundle);
-        if (mediaId && mediaDataUrl) await st.store.set("media_map", { ...Object.fromEntries(st.mediaCache), [mediaId]: mediaDataUrl });
-      }
-    }
-    const { txId: lastTxId, ...image } = cand;
-    Object.assign(st, image, { lastTxId });
+  /** Persist the next database image (unless framed) under the commit guard, then adopt it with its end tip. */
+  async function commitImage(bundle, tip, { mediaId, mediaDataUrl, clearAll = false, guard = null } = {}) {
+    if (st.framedReadOnly) assertGuard(guard);
+    else await st.store.commitBundleAtomic({ bundle, expectedBundleVer: clearAll ? null : st.db.bundle_ver, mediaId, mediaDataUrl, clearAll, guard });
+    Object.assign(st, { db: bundle, tip });
   }
   async function loadPersistedDb() {
-    if (st.framedReadOnly) return false;
-    const bundle = await st.store.get("db_bundle"); if (!bundle?.manifest_b64 || !bundle?.ckpt_b64) return false;
-    st.manifestB64 = bundle.manifest_b64; st.ckptB64 = bundle.ckpt_b64; st.walBytes = base64ToBytes(bundle.wal_b64 || "");
-    for (const [key, field, min] of [["lastTxId", "tx_id", -Infinity], ["dbIncarnation", "db_incarnation", 1], ["bundleVer", "bundle_ver", 0]]) {
-      if (typeof bundle[field] === "number" && bundle[field] >= min) st[key] = bundle[field];
+    const b = st.framedReadOnly ? null : await st.store.get("db_bundle");
+    if (!b?.manifest_b64 || !b.ckpt_b64) return false;
+    const num = (k, min) => (typeof b[k] === "number" && b[k] >= min ? b[k] : st.db[k]);
+    const mf = b.manifest_b64, wal = b.wal_b64 || "";
+    if (st.tip.lsn === undefined || st.tip.mf !== mf || st.tip.wal !== wal) {
+      st.tip = { mf, wal, ...pgCheck({ kind: "stored", mf0: mf, wal }) }; // header included: a damaged one takes no write
     }
-    if (typeof st.store.loadAllMedia === "function") st.mediaCache = new Map(await st.store.loadAllMedia());
-    else for (const [k, v] of Object.entries((await st.store.get("media_map")) || {})) st.mediaCache.set(k, v);
+    // the saved tx_id only stands in for an unreadable image
+    st.db = { manifest_b64: mf, ckpt_b64: b.ckpt_b64, wal_b64: wal, tx_id: st.tip.tx ?? num("tx_id", -Infinity),
+      db_incarnation: num("db_incarnation", 1), bundle_ver: num("bundle_ver", 0) };
+    st.mediaCache = new Map(await st.store.loadAllMedia());
     return true;
   }
   /** Reload the persisted bundle; true when another tab moved the DB (tx id or incarnation changed). */
   const reloadChanged = async () => {
-    const tx = st.lastTxId, inc = st.dbIncarnation; await loadPersistedDb();
-    return st.lastTxId !== tx || st.dbIncarnation !== inc;
+    const { tx_id, db_incarnation } = st.db; await loadPersistedDb();
+    return st.db.tx_id !== tx_id || st.db.db_incarnation !== db_incarnation;
   };
   if (!st.framedReadOnly && typeof BroadcastChannel !== "undefined") {
     st.bc = new BroadcastChannel("alienpic-wasm-cdc");
@@ -330,14 +311,14 @@ export async function createPlaygroundEngine({
       });
     };
   }
-  async function seed({ clearAll = false, bumpIncarnation = false } = {}) {
-    const r = st.bWasm.callBytes("backend_seed", null, { initCap: 65536 }); if (!r.ok) throw new Error("backend_seed failed");
-    const parsed = JSON.parse(TD.decode(r.bytes)); if (!parsed.ok) throw new Error(parsed.error || "seed failed");
-    const cand = { manifestB64: parsed.manifest_b64, ckptB64: parsed.ckpt_b64, walBytes: base64ToBytes(parsed.wal_b64), txId: Number(parsed.stats?.tx_id || 0), dbIncarnation: bumpIncarnation ? st.dbIncarnation + 1 : st.dbIncarnation, bundleVer: clearAll ? 1 : st.bundleVer + 1 };
-    await commitStagedBundle(cand, { clearAll });
-    return parsed.stats;
+  async function seed(clearAll = false) { // clearAll: a reset (new incarnation, storage wiped)
+    const s = st.bWasm.callJson("backend_seed", null, { initCap: 65536 }), { db_incarnation: inc, bundle_ver: ver } = st.db;
+    const next = s?.ok === true ? nextImage(st, s.image, { seed: true }) : null;
+    if (!next || s.stats?.tx_id !== next.db.tx_id) throw new Error(s?.error || "seed failed"); // before anything is cleared
+    await commitImage({ ...next.db, db_incarnation: clearAll ? inc + 1 : inc, bundle_ver: clearAll ? 1 : ver + 1 }, next.tip, { clearAll });
+    return s.stats;
   }
-  const io = { withDbLock, commitStagedBundle, reloadChanged }, ui = createUiCompiler(st);
+  const io = { withDbLock, commitImage, reloadChanged }, ui = createUiCompiler(st);
   const { runRequestDirectUnlocked } = createRequestExecutor(st, io), conf = createConfirmHandlers(st, io, runRequestDirectUnlocked);
   const openSession = async (opts = {}) => { // under the DB lock
     const r = await runRequestDirectUnlocked({ method: "POST", path: "/api/auth/session", silent: true, _internalToken: INTERNAL_SESSION_TOKEN, ...opts });
@@ -359,7 +340,7 @@ export async function createPlaygroundEngine({
       if (g?.ok === false) throw new Error(g.error || "ERR_CAP_DENIED");
       const stats = await withDbLock(async () => {
         st.invalidateConfirmTokens();
-        const s = await seed({ clearAll: true, bumpIncarnation: true });
+        const s = await seed(true);
         resetVolatile(); st.bc?.postMessage({ type: "WAL_SYNC", reason: "reset", tx_id: s.tx_id });
         return s;
       });
@@ -367,17 +348,16 @@ export async function createPlaygroundEngine({
     },
     crashAndRespawnBackend({ onReloadBackendSrc = null } = {}) {
       return withDbLock(async () => {
-        resetVolatile(); st.authSession = null; st.manifestB64 = ""; st.ckptB64 = ""; st.walBytes = new Uint8Array(0);
+        resetVolatile(); st.authSession = null; st.db = { ...st.db, ...EMPTY_IMAGE };
         st.bWasm.recycle();
         const src = await onReloadBackendSrc?.();
         if (typeof src === "string" && src.length > 0 && ui.checkBackend(src).ok) st.backendSrc = src;
         if (st.framedReadOnly || !(await loadPersistedDb())) await seed();
         await openSession({ skipReload: true });
-        return { ok: true, txId: st.lastTxId, dbIncarnation: st.dbIncarnation, uploadedPhotos: st.mediaCache.size };
+        return { ok: true, txId: st.db.tx_id, dbIncarnation: st.db.db_incarnation, uploadedPhotos: st.mediaCache.size };
       });
     },
-    ...ui, ...conf, ensureSession, request,
-    getBackendSrc: () => st.backendSrc, getBackendRev: () => st.backendRev, getDbIncarnation: () => st.dbIncarnation,
+    ...ui, ...conf, request,
     async getFeedCandidates({ world = "All", sort = "", callerDomain = "workbench" } = {}) {
       const query = pgCoreCall("engine_feed_query", { world: String(world || "All"), sort: String(sort || "") }).query;
       const r = await request({ method: "GET", path: "/api/feed", query, silent: true, callerDomain });
@@ -385,8 +365,8 @@ export async function createPlaygroundEngine({
     },
     getMediaUrl: (id) => st.mediaCache.get(id) || null,
     isReadOnlyAql: (aqlText) => Boolean(pgCoreCall("is_readonly_aql", { aql: String(aqlText || "") }).value),
-    invalidateConfirmTokens: st.invalidateConfirmTokens, isFramedReadOnly: () => st.framedReadOnly, getCurrentTxId: () => st.lastTxId,
-    getStorageStats: () => ({ manifestBytes: base64DecodedLen(st.manifestB64), ckptBytes: base64DecodedLen(st.ckptB64), walBytes: st.walBytes.length, uploadedPhotos: st.mediaCache.size, txId: st.lastTxId, dbIncarnation: st.dbIncarnation, bundleVer: st.bundleVer }),
+    invalidateConfirmTokens: st.invalidateConfirmTokens, isFramedReadOnly: () => st.framedReadOnly, getCurrentTxId: () => st.db.tx_id,
+    getStorageStats: () => ({ ckptBytes: b64Len(st.db.ckpt_b64), walBytes: b64Len(st.db.wal_b64), uploadedPhotos: st.mediaCache.size, txId: st.db.tx_id, dbIncarnation: st.db.db_incarnation }),
     close() { st.bc?.close(); },
   };
 }

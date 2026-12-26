@@ -5,10 +5,8 @@
 
 (module pg_engine_core
   (export validate-agent-tool-call is-readonly-aql classify-request
-          build-delta-events verify-confirm-token
-          engine-precheck-request engine-postcheck-response
-          engine-check-confirm-header engine-format-compile-err
-          engine-build-feed-query mk-blocked-entry)
+          build-delta-events verify-confirm-token engine-precheck-request engine-check-confirm-header
+          engine-build-feed-query mk-blocked-entry check-compile)
   (import sjson :as j)
   (import pg_step_kit :as sk)
   (import str :as s)
@@ -409,30 +407,6 @@
               "isReadAql" (j/json-bool is-ro-aql))
               "requiresWrite" (j/json-bool req-write))))))
 
-  ;; Validate read-only WAL mutation guard, synthesize Warehouse delta events, and build normalized network entry.
-  (def engine-postcheck-response ((method str) (path str) (query str) (status i64) (route str)
-                                  (ct str) (body str) (tx-id i64) (lsn i64) (sse-ev str)
-                                  (has-wal bool) (req-write bool) (is-internal bool) (framed-ro bool)
-                                  (now-unix i64) (next-eid i64) (wal-b i64) (ckpt-b i64) (ms f64)
-                                  (emit-delta bool)) -> (map str any)
-    (if (and has-wal (or framed-ro (and (not req-write) (not is-internal))))
-      (let ((rt (if framed-ro "framed_readonly_mutation_blocked" "readonly_mutation_blocked")))
-        (put (sk/ok1 "blocked" (j/json-true))
-             "entry" (mk-blocked-entry method path query rt
-                       "Unexpected WAL mutation output rejected for read-only request." tx-id wal-b ckpt-b ms)))
-      (let* ((full-path (if (fx> (len query) 0) (cat path "?" query) path))
-             (entry (put (put (put (put (put (put (put (put (put (put (put (put (map)
-                      "method" method) "path" full-path) "status" status) "route" route)
-                      "contentType" ct) "body" body) "txId" tx-id) "lsn" lsn)
-                      "walBytes" wal-b) "ckptBytes" ckpt-b) "sseEvent" sse-ev) "ms" ms))
-             (d-res (if (and has-wal emit-delta (not framed-ro))
-                      (build-delta-events method path status body now-unix next-eid)
-                      (put (put (map) "events" (vec)) "nextEventId" next-eid))))
-        (put (put (put (sk/ok1 "blocked" (j/json-false))
-                  "entry" entry)
-             "events" (sk/vv d-res "events"))
-             "nextEventId" (j/jget-int d-res "nextEventId" next-eid)))))
-
   ;; Validate confirmation token header state (framed-RO, presence, replay, cancelled/pending).
   (def engine-check-confirm-header ((framed-ro bool) (rec any)) -> (map str any)
     (cond
@@ -443,15 +417,6 @@
       ((or (sk/vb rec "cancelled") (not (equal (sk/vs rec "state") "PENDING")))
        (sk/err-map "Confirmation token was cancelled or is already executing."))
       (t (sk/ok-map))))
-
-  ;; Format AMBC compiler JSON error payload into "[code] msg" or plain fallback string.
-  (def engine-format-compile-err ((raw str) (rc i64)) -> str
-    (if (fx= (len raw) 0)
-      (cat "compile error (rc=" (str rc) ")")
-      (let ((d (j/decode raw)))
-        (if (and (eq (car d) 'ok) (mapp (cdr d)) (has (cdr d) "code") (has (cdr d) "msg"))
-          (cat "[" (str (get (cdr d) "code")) "] " (str (get (cdr d) "msg")))
-          raw))))
 
   ;; Percent-encode one ASCII query component byte-by-byte (RFC 3986 unreserved set).
   (def- url-enc-lp ((s str) (i i64) (n i64) (sb !strbuf)) -> str
@@ -473,4 +438,33 @@
                  "candidates=1")))
       (if (fx> (len sort) 0)
         (cat q1 "&sort=" (url-enc-lp sort 0 (len sort) (strbuf-new (len sort))))
-        q1))))
+        q1)))
+
+  ;; Lowercase hex digit text of bytes s[i..e], last byte first (a little-endian number).
+  (def- hex-le ((s str) (e i64) (i i64)) -> str
+    (if (fx< e i) ""
+      (let ((d "0123456789abcdef") (b (byte s e)))
+        (cat (bytes-byte (byte d (fxshr b 4))) (bytes-byte (byte d (fxand b 15))) (hex-le s (fx- e 1) i)))))
+
+  ;; Judge a successful ambc_inc_diff reply b against an adopted base (base) or none: {ok, mode, fns, at, end, hash} with the
+  ;; bytecode in b[at..end), or {ok: false}. Layout: [mode:u8][fns:u16][0][amdp_len:u32][ambc_len:u32] + AMDP + AMBC +
+  ;; 16 hash digits. Only a one-function delta (mode 1) carries a patch; a no-op (mode 0) carries nothing.
+  (def check-compile ((b str) (base bool)) -> (map str any)
+    (if (fx< (len b) 12)
+      (sk/fail-map)
+      (let* ((n (len b)) (mode (byte b 0)) (fns (bytes-u16-at b 1))
+             (at-code (fx+ 12 (bytes-u32-at b 4)))
+             (end (fx+ at-code (bytes-u32-at b 8))))
+        (if (and (fx= (byte b 3) 0)
+                 (if (fx= mode 0)
+                   (and base (fx= n 12) (fx= fns 0) (fx= end 12))
+                   (and (if base (fx<= mode 3) (fx= mode 2)) (fx= n (fx+ end 16)) (fx>= end (fx+ at-code 48))
+                        (string-eq-at b at-code "AMBC") (fx= (bytes-u32-at b (fx+ at-code 4)) 1)
+                        (fx= (bytes-u32-at b (fx+ at-code 8)) (fx- end at-code))
+                        (string-eq-at b end (hex-le b (fx+ at-code 23) (fx+ at-code 16)))
+                        (if (fx= mode 1)
+                          ;; the 84-byte AMDP header ends with its function count and a reserved zero half-word
+                          (and (fx>= at-code 96) (string-eq-at b 12 "AMDP") (fx= (bytes-u32-at b 16) 1) (fx= (bytes-u32-at b 92) fns))
+                          (fx= at-code 12)))))
+          (put (put (put (put (put (sk/ok-map) "mode" mode) "fns" fns) "at" at-code) "end" end) "hash" (sub b (if (fx= mode 0) n end) n))
+          (sk/fail-map))))))

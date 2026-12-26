@@ -1,9 +1,10 @@
 ;;; examples/alienpic/playground/pg_view_tree.aln -- Pure-Alien generic DOM view-tree node builders.
 ;;; Nodes {tag, cls, text, attrs, act, arg, disabled, kids} are rendered verbatim by buildTree in
-;;; web/playground_core_bridge.mjs (zero innerHTML), keeping playground view generation in Pure Alien.
+;;; web/playground_core_bridge.mjs (zero innerHTML), keeping playground view generation in Pure Alien. UI ops
+;;; [kind, target, ...] are run by its applyUi on an element id or on every match of a "." / "#" selector.
 
 (module pg_view_tree
-  (export tnode tbtn)
+  (export tnode tbtn op-pick op-cls)
 
   ;; Build one view-tree node (text omitted when nil, kids omitted when empty).
   (def tnode ((tag str) (cls str) (text any) (kids (vec any))) -> (map str any)
@@ -13,4 +14,10 @@
 
   ;; Build a clickable button node whose click dispatches act/arg back to the JS shell.
   (def tbtn ((cls str) (text str) (act str) (arg str) (disabled any)) -> (map str any)
-    (put (put (put (tnode "button" cls text (vec)) "act" act) "arg" arg) "disabled" disabled)))
+    (put (put (put (tnode "button" cls text (vec)) "act" act) "arg" arg) "disabled" disabled))
+
+  ;; UI op: of the elements matching sel, mark the one whose data-<key> is val with class cls (and flag aria unless "").
+  (def op-pick ((sel str) (key str) (val str) (cls str) (aria str)) -> (vec any) (vec "pick" sel key val cls aria))
+
+  ;; UI op: toggle class cls on the target.
+  (def op-cls ((target str) (cls str) (on bool)) -> (vec any) (vec "cls" target cls (if on '__sjson_true '__sjson_false))))

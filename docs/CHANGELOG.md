@@ -1312,6 +1312,12 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   row. The counters behind the zero-allocation tests are Typed Alien-S, and each audit first shows that every counter
   works. The floating-point environment test runs its probes as an Alien callback. This removes about 650 lines of C, C++
   and headers.
+- Moved more of the [AlienPic playground](../examples/alienpic/playground/README.md) host logic from JavaScript to Alien:
+  the backend Wasm now appends and compacts the WAL in one call per write, one compiler call returns the UI delta and
+  State schema hash, and Alien emits the Workbench and AlienOS UI updates. A separate Alien check reads headers,
+  transaction ids, sequence numbers, lengths and checksums from the database bytes themselves, so an outdated image, or
+  one damaged in any of these, never replaces saved data. It does not decode the contents of rows. IPC cleanup now also
+  reports custody and discards the host buffer when the core is down. The shipped JavaScript shrinks by 4.5 KB.
 - The [AlienEmbed corpus generator](ml-embed.md) is now pure Alien (`bench/ml/embed/gen_corpora.aln` and
   `bench/ml/embed/gen_corpora_core.aln`) with zero Python, NumPy, PIL, or HuggingFace checkpoint dependencies.
   It generates deterministic SplitMix64 text corpora and native Baseline DCT JPEG / VP8 WebP images, publishes

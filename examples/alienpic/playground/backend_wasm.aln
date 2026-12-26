@@ -602,22 +602,24 @@
                ((res/Err _) "")))))
     (cons wal-b64 sse-wire)))
 
-;; Build the unified JSON response envelope returned from backend_handle to the browser host.
+;; One route handler's reply: HTTP fields, the snapshot it answered from, and any WAL / SSE / media output.
+(struct Resp (status i64) (ct str) (body str) (route str) (snap dbs/DbSnap) (stats str)
+  (wal-b64 str) (sse str) (media-id str) (media-b64 str))
+
+;; Build a route handler reply, projecting the current AlienDB stats for the inspector.
 (def- make-resp-envelope ((status i64) (ct str) (body str) (route-lbl str)
                           (snap dbs/DbSnap) (g dbg/GraphStore) (cfg bev/BackendCfg)
                           (routes (list bev/UserRoute)) (wal-b64 str) (sse-wire str)
-                          (media-id str) (media-b64 str)) -> str
-  (cat "{\"status\":" (str status)
-       ",\"content_type\":" (json/quote-str ct)
-       ",\"body\":" (json/quote-str body)
-       ",\"route\":" (json/quote-str route-lbl)
-       ",\"tx_id\":" (str (dbs/dbsnap-tx-id snap))
-       ",\"lsn\":" (str (dbs/dbsnap-lsn snap))
-       ",\"wal_append_b64\":" (json/quote-str wal-b64)
-       ",\"sse_event\":" (json/quote-str sse-wire)
-       ",\"media_id\":" (json/quote-str media-id)
-       ",\"media_b64\":" (json/quote-str media-b64)
-       ",\"stats\":" (stats-to-json snap g cfg routes) "}"))
+                          (media-id str) (media-b64 str)) -> Resp
+  (make-resp status ct body route-lbl snap (stats-to-json snap g cfg routes) wal-b64 sse-wire media-id media-b64))
+
+;; {"error": msg} JSON body.
+(def- err-json ((msg str)) -> str (cat "{\"error\":" (json/quote-str msg) "}"))
+
+;; JSON reply without any WAL, SSE, or media output.
+(def- json-resp ((status i64) (body str) (route-lbl str) (snap dbs/DbSnap) (g dbg/GraphStore) (cfg bev/BackendCfg)
+                 (routes (list bev/UserRoute))) -> Resp
+  (make-resp-envelope status "application/json" body route-lbl snap g cfg routes "" "" "" ""))
 
 ;; Verify optional JWT + HMAC-bound CSRF headers when backend.aln sets :require-auth t.
 (def- check-write-auth ((cfg bev/BackendCfg) (auth-hdr str) (csrf-hdr str) (csrf-cookie str) (now-u i64))
@@ -645,7 +647,7 @@
 
 ;; POST /api/auth/session: mint HS256 JWT + HMAC-bound CSRF token via web.auth.
 (def- handle-auth-session ((snap dbs/DbSnap) (g dbg/GraphStore) (cfg bev/BackendCfg)
-                           (routes (list bev/UserRoute)) (now-u i64)) -> str
+                           (routes (list bev/UserRoute)) (now-u i64)) -> Resp
   (let* ((exp-u (fx+ (if (fx> now-u 0) now-u 1796535000) 86400))
          (claims (cat "{\"sub\":\"@nova\",\"sid\":\"play-s1\",\"iss\":\"alienpic\",\"aud\":\"web\",\"exp\":"
                       (str exp-u) "}"))
@@ -654,11 +656,11 @@
                  ((res/Ok tk) tk) ((res/Err _) "")))
          (body (cat "{\"ok\":true,\"user\":\"@nova\",\"jwt\":" (json/quote-str jwt)
                     ",\"csrf\":" (json/quote-str csrf) "}")))
-    (make-resp-envelope 200 "application/json" body "POST /api/auth/session" snap g cfg routes "" "" "" "")))
+    (json-resp 200 body "POST /api/auth/session" snap g cfg routes)))
 
 ;; GET /api/feed: query posts via secondary indexes; candidates=1 returns up to 100 posts for ML ranking.
 (def- handle-feed ((snap dbs/DbSnap) (g dbg/GraphStore) (cfg bev/BackendCfg)
-                   (routes (list bev/UserRoute)) (qmap (map str str)) (now-u i64)) -> str
+                   (routes (list bev/UserRoute)) (qmap (map str str)) (now-u i64)) -> Resp
   (let* ((world (get-or qmap "world" ""))
          (sort-m (get-or qmap "sort" (bev/backendcfg-default-sort cfg)))
          (cand-p (equal (get-or qmap "candidates" "0") "1"))
@@ -679,19 +681,19 @@
                     ",\"sort\":" (json/quote-str sort-m)
                     ",\"total\":" (str (len raw-rows))
                     ",\"posts\":" arr "}")))
-    (make-resp-envelope 200 "application/json" body "GET /api/feed" snap g cfg routes "" "" "" "")))
+    (json-resp 200 body "GET /api/feed" snap g cfg routes)))
 
 ;; GET /api/posts/:id: return one post + comments via idx_post + AlienGraph stats.
 (def- handle-get-post ((snap dbs/DbSnap) (g dbg/GraphStore) (cfg bev/BackendCfg)
-                       (routes (list bev/UserRoute)) (pid-str str)) -> str
+                       (routes (list bev/UserRoute)) (pid-str str)) -> Resp
   (let ((pid (wt/parse-nonneg-i64-strict pid-str)))
     (if (null pid)
-      (make-resp-envelope 400 "application/json" "{\"error\":\"invalid post id\"}" "GET /api/posts/:id"
-        snap g cfg routes "" "" "" "")
+      (json-resp 400 "{\"error\":\"invalid post id\"}" "GET /api/posts/:id"
+        snap g cfg routes)
       (match (dbs/db-snap-get snap 1 pid)
         ((res/Err _)
-         (make-resp-envelope 404 "application/json" "{\"error\":\"post not found\"}" "GET /api/posts/:id"
-           snap g cfg routes "" "" "" ""))
+         (json-resp 404 "{\"error\":\"post not found\"}" "GET /api/posts/:id"
+           snap g cfg routes))
         ((res/Ok row)
          (let* ((bms (user-bookmarks-map snap 1))
                 (ccnts (comment-counts-map snap))
@@ -700,8 +702,8 @@
                 (body (cat "{\"post\":" (post-to-json row bms ccnts (bev/backendcfg-caption-prefix cfg))
                            ",\"comments\":" cmts-js
                            ",\"graph_comment_edges\":" (str (dbg/graph-edge-count g pid 'has_comment)) "}")))
-           (make-resp-envelope 200 "application/json" body "GET /api/posts/:id"
-             snap g cfg routes "" "" "" "")))))))
+           (json-resp 200 body "GET /api/posts/:id"
+             snap g cfg routes)))))))
 
 ;; Extract field by name from parsed RFC 7578 MultipartPart list.
 (def- find-mp-part ((parts (list wu/MultipartPart)) (want str)) -> (? wu/MultipartPart)
@@ -712,7 +714,7 @@
 
 ;; POST /api/posts: create a new post via RFC 7578 multipart/form-data (web.upload) or JSON.
 (def- handle-create-post ((eng dbs/DbEngine) (cfg bev/BackendCfg) (routes (list bev/UserRoute))
-                          (ct-hdr str) (body-raw str) (user str) (now-u i64)) -> str
+                          (ct-hdr str) (body-raw str) (user str) (now-u i64)) -> Resp
   (let* ((snap0 (dbs/dbengine-snap eng))
          (prev-lsn (dbs/dbsnap-lsn snap0))
          (parsed-res
@@ -737,8 +739,8 @@
                                (json/json-get-str (cdr pr) "photo_b64" "")))))))))
     (match parsed-res
       ((res/Err msg)
-       (make-resp-envelope 400 "application/json" (cat "{\"error\":" (json/quote-str msg) "}")
-         "POST /api/posts" snap0 (build-social-graph snap0) cfg routes "" "" "" ""))
+       (json-resp 400 (err-json msg)
+         "POST /api/posts" snap0 (build-social-graph snap0) cfg routes))
       ((res/Ok tup)
        (let* ((world (at tup 0))
               (cap (at tup 1))
@@ -756,8 +758,8 @@
                       ((res/Ok tx1) (res/Ok (cons tx1 t)))
                       ((res/Err e) (res/Err e)))))
            ((res/Err e)
-            (make-resp-envelope 500 "application/json" (cat "{\"error\":" (json/quote-str (dbt/db-err-msg e)) "}")
-              "POST /api/posts" snap0 (build-social-graph snap0) cfg routes "" "" "" ""))
+            (json-resp 500 (err-json (dbt/db-err-msg e))
+              "POST /api/posts" snap0 (build-social-graph snap0) cfg routes))
            ((res/Ok r3)
             (let* ((snap1 (dbs/dbengine-snap (at r3 0)))
                    (g1 (build-social-graph snap1))
@@ -769,17 +771,17 @@
                 snap1 g1 cfg routes (car ws) (cdr ws) (if (fx> (len media-b64) 0) photo-id "") media-b64)))))))))
 
 ;; POST /api/posts/:id/like: increment post likes by backend.aln :like-step in an ACID transaction.
-(def- handle-like-post ((eng dbs/DbEngine) (cfg bev/BackendCfg) (routes (list bev/UserRoute)) (pid-str str)) -> str
+(def- handle-like-post ((eng dbs/DbEngine) (cfg bev/BackendCfg) (routes (list bev/UserRoute)) (pid-str str)) -> Resp
   (let* ((snap0 (dbs/dbengine-snap eng))
          (prev-lsn (dbs/dbsnap-lsn snap0))
          (pid (wt/parse-nonneg-i64-strict pid-str)))
     (if (null pid)
-      (make-resp-envelope 400 "application/json" "{\"error\":\"invalid post id\"}" "POST /api/posts/:id/like"
-        snap0 (build-social-graph snap0) cfg routes "" "" "" "")
+      (json-resp 400 "{\"error\":\"invalid post id\"}" "POST /api/posts/:id/like"
+        snap0 (build-social-graph snap0) cfg routes)
       (match (dbs/db-snap-get snap0 1 pid)
         ((res/Err _)
-         (make-resp-envelope 404 "application/json" "{\"error\":\"post not found\"}" "POST /api/posts/:id/like"
-           snap0 (build-social-graph snap0) cfg routes "" "" "" ""))
+         (json-resp 404 "{\"error\":\"post not found\"}" "POST /api/posts/:id/like"
+           snap0 (build-social-graph snap0) cfg routes))
         ((res/Ok row)
          (let* ((step (bev/backendcfg-like-step cfg))
                 (nlikes (fx+ (row-int row 5) step))
@@ -791,8 +793,8 @@
                         ((res/Ok tx1) (res/Ok (cons tx1 t)))
                         ((res/Err e) (res/Err e)))))
              ((res/Err e)
-              (make-resp-envelope 500 "application/json" (cat "{\"error\":" (json/quote-str (dbt/db-err-msg e)) "}")
-                "POST /api/posts/:id/like" snap0 (build-social-graph snap0) cfg routes "" "" "" ""))
+              (json-resp 500 (err-json (dbt/db-err-msg e))
+                "POST /api/posts/:id/like" snap0 (build-social-graph snap0) cfg routes))
              ((res/Ok r3)
               (let* ((snap1 (dbs/dbengine-snap (at r3 0)))
                      (g1 (build-social-graph snap1))
@@ -805,17 +807,17 @@
 
 ;; POST /api/posts/:id/bookmark: toggle bookmark row in table 3 and AlienGraph edge (requires existing post).
 (def- handle-bookmark-post ((eng dbs/DbEngine) (cfg bev/BackendCfg) (routes (list bev/UserRoute))
-                            (pid-str str) (now-u i64)) -> str
+                            (pid-str str) (now-u i64)) -> Resp
   (let* ((snap0 (dbs/dbengine-snap eng))
          (prev-lsn (dbs/dbsnap-lsn snap0))
          (pid (wt/parse-nonneg-i64-strict pid-str)))
     (if (null pid)
-      (make-resp-envelope 400 "application/json" "{\"error\":\"invalid post id\"}" "POST /api/posts/:id/bookmark"
-        snap0 (build-social-graph snap0) cfg routes "" "" "" "")
+      (json-resp 400 "{\"error\":\"invalid post id\"}" "POST /api/posts/:id/bookmark"
+        snap0 (build-social-graph snap0) cfg routes)
       (match (dbs/db-snap-get snap0 1 pid)
         ((res/Err _)
-         (make-resp-envelope 404 "application/json" "{\"error\":\"post not found\"}" "POST /api/posts/:id/bookmark"
-           snap0 (build-social-graph snap0) cfg routes "" "" "" ""))
+         (json-resp 404 "{\"error\":\"post not found\"}" "POST /api/posts/:id/bookmark"
+           snap0 (build-social-graph snap0) cfg routes))
         ((res/Ok _)
          (let* ((bms (user-bookmarks-map snap0 1))
                 (existing (get bms pid))
@@ -835,8 +837,8 @@
                             ((res/Err e) (res/Err e)))))))))
            (match txn-res
              ((res/Err e)
-              (make-resp-envelope 500 "application/json" (cat "{\"error\":" (json/quote-str (dbt/db-err-msg e)) "}")
-                "POST /api/posts/:id/bookmark" snap0 (build-social-graph snap0) cfg routes "" "" "" ""))
+              (json-resp 500 (err-json (dbt/db-err-msg e))
+                "POST /api/posts/:id/bookmark" snap0 (build-social-graph snap0) cfg routes))
              ((res/Ok r3)
               (let* ((snap1 (dbs/dbengine-snap (at r3 0)))
                      (g1 (build-social-graph snap1))
@@ -851,7 +853,7 @@
 
 ;; POST /api/posts/:id/comments: append a new comment row to table 2 in an ACID transaction (requires existing post).
 (def- handle-add-comment ((eng dbs/DbEngine) (cfg bev/BackendCfg) (routes (list bev/UserRoute))
-                          (pid-str str) (body-raw str) (user str) (now-u i64)) -> str
+                          (pid-str str) (body-raw str) (user str) (now-u i64)) -> Resp
   (let* ((snap0 (dbs/dbengine-snap eng))
          (prev-lsn (dbs/dbsnap-lsn snap0))
          (pid (wt/parse-nonneg-i64-strict pid-str))
@@ -859,16 +861,16 @@
          (text (if (and (car pr) (mapp (cdr pr))) (json/json-get-str (cdr pr) "body" "") "")))
     (cond
       ((null pid)
-       (make-resp-envelope 400 "application/json" "{\"error\":\"invalid post id\"}" "POST /api/posts/:id/comments"
-         snap0 (build-social-graph snap0) cfg routes "" "" "" ""))
+       (json-resp 400 "{\"error\":\"invalid post id\"}" "POST /api/posts/:id/comments"
+         snap0 (build-social-graph snap0) cfg routes))
       ((or (fx= (len text) 0) (fx> (len text) 500))
-       (make-resp-envelope 400 "application/json" "{\"error\":\"comment body must be 1..500 bytes\"}"
-         "POST /api/posts/:id/comments" snap0 (build-social-graph snap0) cfg routes "" "" "" ""))
+       (json-resp 400 "{\"error\":\"comment body must be 1..500 bytes\"}"
+         "POST /api/posts/:id/comments" snap0 (build-social-graph snap0) cfg routes))
       (t
        (match (dbs/db-snap-get snap0 1 pid)
          ((res/Err _)
-          (make-resp-envelope 404 "application/json" "{\"error\":\"post not found\"}"
-            "POST /api/posts/:id/comments" snap0 (build-social-graph snap0) cfg routes "" "" "" ""))
+          (json-resp 404 "{\"error\":\"post not found\"}"
+            "POST /api/posts/:id/comments" snap0 (build-social-graph snap0) cfg routes))
          ((res/Ok _)
           (let* ((cid (next-pk-loop (dbs/db-snap-all-rows snap0 2) 0))
                  (ts (if (fx> now-u 0) now-u 1700100000))
@@ -880,8 +882,8 @@
                          ((res/Ok tx1) (res/Ok (cons tx1 t)))
                          ((res/Err e) (res/Err e)))))
               ((res/Err e)
-               (make-resp-envelope 500 "application/json" (cat "{\"error\":" (json/quote-str (dbt/db-err-msg e)) "}")
-                 "POST /api/posts/:id/comments" snap0 (build-social-graph snap0) cfg routes "" "" "" ""))
+               (json-resp 500 (err-json (dbt/db-err-msg e))
+                 "POST /api/posts/:id/comments" snap0 (build-social-graph snap0) cfg routes))
               ((res/Ok r3)
                (let* ((snap1 (dbs/dbengine-snap (at r3 0)))
                       (g1 (build-social-graph snap1))
@@ -904,7 +906,7 @@
 
 ;; GET /p/:id: render XSS-safe SafeHtml SSR permalink page via web.html.
 (def- handle-ssr-post ((snap dbs/DbSnap) (g dbg/GraphStore) (cfg bev/BackendCfg)
-                       (routes (list bev/UserRoute)) (pid-str str)) -> str
+                       (routes (list bev/UserRoute)) (pid-str str)) -> Resp
   (let* ((pid0 (wt/parse-nonneg-i64-strict pid-str))
          (pid (if (null pid0) 24 pid0)))
     (match (dbs/db-snap-get snap 1 pid)
@@ -930,15 +932,15 @@
            "GET /p/:id" snap g cfg routes "" "" "" ""))))))
 
 ;; POST /api/aql: execute interactive AlienQL (AQL) query or DML against AlienDB and emit WAL frames.
-(def- handle-aql ((eng dbs/DbEngine) (cfg bev/BackendCfg) (routes (list bev/UserRoute)) (body-raw str)) -> str
+(def- handle-aql ((eng dbs/DbEngine) (cfg bev/BackendCfg) (routes (list bev/UserRoute)) (body-raw str)) -> Resp
   (let* ((snap0 (dbs/dbengine-snap eng))
          (prev-lsn (dbs/dbsnap-lsn snap0))
          (pr (json/parse-unique body-raw))
          (q (if (and (car pr) (mapp (cdr pr))) (json/json-get-str (cdr pr) "aql" "") "")))
     (match (baql/run-aql-stmt eng q)
       ((res/Err msg)
-       (make-resp-envelope 400 "application/json" (cat "{\"ok\":false,\"error\":" (json/quote-str msg) "}")
-         "POST /api/aql" snap0 (build-social-graph snap0) cfg routes "" "" "" ""))
+       (json-resp 400 (cat "{\"ok\":false,\"error\":" (json/quote-str msg) "}")
+         "POST /api/aql" snap0 (build-social-graph snap0) cfg routes))
       ((res/Ok ar)
        (let* ((snap1 (dbs/dbengine-snap (baql/aqlres-engine ar)))
               (g1 (build-social-graph snap1))
@@ -960,15 +962,15 @@
 
 ;; Dispatch a custom user route defined in backend.aln through backend_eval.
 (def- handle-user-route ((prog bev/BackendProg) (ur bev/UserRoute) (pmap (map str str))
-                         (qmap (map str str)) (user str) (snap dbs/DbSnap) (g dbg/GraphStore)) -> str
+                         (qmap (map str str)) (user str) (snap dbs/DbSnap) (g dbg/GraphStore)) -> Resp
   (let* ((cfg (bev/backendprog-cfg prog))
          (routes (bev/backendprog-routes prog))
          (ctx (bev/make-evalctx pmap qmap user (compute-db-stats snap g)))
          (lbl (cat (bev/userroute-method ur) " " (bev/userroute-path ur) " (custom)")))
     (match (bev/eval-route-expr prog ur ctx)
       ((res/Err msg)
-       (make-resp-envelope 500 "application/json" (cat "{\"error\":" (json/quote-str msg) "}")
-         lbl snap g cfg routes "" "" "" ""))
+       (json-resp 500 (err-json msg)
+         lbl snap g cfg routes))
       ((res/Ok v)
        (let* ((is-h (bev/userroute-is-html ur))
               (ct (if is-h "text/html; charset=utf-8" "application/json"))
@@ -979,6 +981,15 @@
 ;; 6. Exported C-ABI Entrypoints for Browser WebAssembly Host
 ;; ---------------------------------------------------------------------------
 
+;; Base64 of encoded bytes, or "" when the encoder refused.
+(def- enc-b64 ((r (res/Result str dbt/DbErr))) -> str (match r ((res/Ok b) (crypto/base64-encode b)) ((res/Err _) "")))
+
+;; Whole database image JSON of snap with base64 WAL wl: base64 manifest and checkpoint of snap, then wl.
+(def- snap-image ((snap dbs/DbSnap) (wl str)) -> str
+  (cat "{\"manifest_b64\":\""
+       (enc-b64 (wal/manifest-encode (wal/make-manifest (db-uuid) 1 (dbs/dbsnap-lsn snap) (dbs/dbsnap-tx-id snap))))
+       "\",\"ckpt_b64\":\"" (enc-b64 (wal/ckpt-encode snap 1)) "\",\"wal_b64\":\"" wl "\"}"))
+
 ;; Seed a fresh AlienDB instance and return its initial ADBC v1 checkpoint, ADBW v1 WAL header, and stats.
 (def backend-seed ((out-buf any) (out-cap i64)) -> i64 !ffi
   (if (fx< out-cap 0)
@@ -988,13 +999,7 @@
       ((res/Ok eng)
        (let* ((snap (dbs/dbengine-snap eng))
               (g (build-social-graph snap))
-              (mf (wal/make-manifest (db-uuid) 1 (dbs/dbsnap-lsn snap) (dbs/dbsnap-tx-id snap)))
-              (mf-b64 (match (wal/manifest-encode mf) ((res/Ok b) (crypto/base64-encode b)) ((res/Err _) "")))
-              (ckpt-b64 (match (wal/ckpt-encode snap 1) ((res/Ok b) (crypto/base64-encode b)) ((res/Err _) "")))
-              (wal-b64 (match (wal/wal-header-encode (db-uuid) 1) ((res/Ok b) (crypto/base64-encode b)) ((res/Err _) "")))
-              (out (cat "{\"ok\":true,\"manifest_b64\":" (json/quote-str mf-b64)
-                        ",\"ckpt_b64\":" (json/quote-str ckpt-b64)
-                        ",\"wal_b64\":" (json/quote-str wal-b64)
+              (out (cat "{\"ok\":true,\"image\":" (snap-image snap (enc-b64 (wal/wal-header-encode (db-uuid) 1)))
                         ",\"stats\":" (stats-to-json snap g (bev/default-backend-cfg) nil) "}")))
          (write-out out out-buf out-cap))))))
 
@@ -1022,7 +1027,7 @@
                   out-buf out-cap))))))))))
 
 ;; Dispatch a parsed HTTP request envelope against hydrated AlienDB + live backend.aln program.
-(def- dispatch-request ((eng dbs/DbEngine) (prog bev/BackendProg) (req-obj (map str any))) -> str
+(def- dispatch-request ((eng dbs/DbEngine) (prog bev/BackendProg) (req-obj (map str any))) -> Resp
   (let* ((snap (dbs/dbengine-snap eng))
          (g (build-social-graph snap))
          (cfg (bev/backendprog-cfg prog))
@@ -1044,21 +1049,21 @@
          (win-reqs (json/json-get-int req-obj "window_reqs" 0))
          (qmap (parse-query-str qs 0 (len qs) (map))))
     (if (and (fx> win-reqs (bev/backendcfg-rate-limit-cap cfg)) (not (equal path "/api/auth/session")))
-      (make-resp-envelope 429 "application/json"
+      (json-resp 429
         (cat "{\"error\":\"rate limit exceeded (cap=" (str (bev/backendcfg-rate-limit-cap cfg)) "/min)\"}")
-        "rate-limited" snap g cfg routes "" "" "" "")
+        "rate-limited" snap g cfg routes)
       (match (wr/router-build (build-route-specs routes 0 nil))
         ((res/Err we)
-         (make-resp-envelope 500 "application/json" (cat "{\"error\":" (json/quote-str (wt/web-err-msg we)) "}")
-           "router-error" snap g cfg routes "" "" "" ""))
+         (json-resp 500 (err-json (wt/web-err-msg we))
+           "router-error" snap g cfg routes))
         ((res/Ok rtr)
          (match (wr/router-match-with-head rtr meth path)
            ((wr/RouteNotFound)
-            (make-resp-envelope 404 "application/json" "{\"error\":\"Route Not Found\"}" "404"
-              snap g cfg routes "" "" "" ""))
+            (json-resp 404 "{\"error\":\"Route Not Found\"}" "404"
+              snap g cfg routes))
            ((wr/RouteMethodNotAllowed allow)
-            (make-resp-envelope 405 "application/json" (cat "{\"error\":\"Method Not Allowed\",\"allow\":" (json/quote-str allow) "}")
-              "405" snap g cfg routes "" "" "" ""))
+            (json-resp 405 (cat "{\"error\":\"Method Not Allowed\",\"allow\":" (json/quote-str allow) "}")
+              "405" snap g cfg routes))
            ((wr/RouteHit m)
             (let* ((rid (wr/routematch-id m))
                    (pmap (params-vec-to-map (wr/routematch-params m) 0 (len (wr/routematch-params m)) (map))))
@@ -1068,13 +1073,13 @@
                 ((fx= rid 3) (handle-get-post snap g cfg routes (get-or pmap "id" "")))
                 ((fx= rid 8) (handle-ssr-post snap g cfg routes (get-or pmap "id" "")))
                 ((fx= rid 10)
-                 (make-resp-envelope 200 "application/json" (stats-to-json snap g cfg routes)
-                   "GET /api/db/inspect" snap g cfg routes "" "" "" ""))
+                 (json-resp 200 (stats-to-json snap g cfg routes)
+                   "GET /api/db/inspect" snap g cfg routes))
                 ((and (fx>= rid 100) (equal meth "GET"))
                  (let ((ur (nth-user-route routes (fx- rid 100))))
                    (if (null ur)
-                     (make-resp-envelope 404 "application/json" "{\"error\":\"route missing\"}" "404"
-                       snap g cfg routes "" "" "" "")
+                     (json-resp 404 "{\"error\":\"route missing\"}" "404"
+                       snap g cfg routes)
                      (handle-user-route prog ur pmap qmap "@nova" snap g))))
                 ((fx= rid 9)
                  (let* ((pr (json/parse-unique body))
@@ -1083,80 +1088,80 @@
                      (handle-aql eng cfg routes body)
                      (match (check-write-auth cfg auth-h csrf-h csrf-c now-u)
                        ((res/Err msg)
-                        (make-resp-envelope 401 "application/json" (cat "{\"error\":" (json/quote-str msg) "}")
-                          "auth-rejected" snap g cfg routes "" "" "" ""))
+                        (json-resp 401 (err-json msg)
+                          "auth-rejected" snap g cfg routes))
                        ((res/Ok _user) (handle-aql eng cfg routes body))))))
                 (t
                  (match (check-write-auth cfg auth-h csrf-h csrf-c now-u)
                    ((res/Err msg)
-                    (make-resp-envelope 401 "application/json" (cat "{\"error\":" (json/quote-str msg) "}")
-                      "auth-rejected" snap g cfg routes "" "" "" ""))
+                    (json-resp 401 (err-json msg)
+                      "auth-rejected" snap g cfg routes))
                    ((res/Ok user)
                     (if (fx>= rid 100)
                       (let ((ur (nth-user-route routes (fx- rid 100))))
                         (if (null ur)
-                          (make-resp-envelope 404 "application/json" "{\"error\":\"route missing\"}" "404"
-                            snap g cfg routes "" "" "" "")
+                          (json-resp 404 "{\"error\":\"route missing\"}" "404"
+                            snap g cfg routes)
                           (handle-user-route prog ur pmap qmap user snap g)))
                       (case rid
                         (4 (handle-create-post eng cfg routes ct body user now-u))
                         (5 (handle-like-post eng cfg routes (get-or pmap "id" "")))
                         (6 (handle-bookmark-post eng cfg routes (get-or pmap "id" "") now-u))
                         (7 (handle-add-comment eng cfg routes (get-or pmap "id" "") body user now-u))
-                        (else (make-resp-envelope 404 "application/json" "{\"error\":\"not found\"}" "404"
-                                snap g cfg routes "" "" "" ""))))))))))))))))
+                        (else (json-resp 404 "{\"error\":\"not found\"}" "404"
+                                snap g cfg routes))))))))))))))))
+
+;; Decoded base64 bytes ("" when malformed).
+(def- unb64 ((s str)) -> str (match (crypto/base64-decode s) ((res/Ok b) b) ((res/Err _) "")))
+
+;; Base64 of the bytes of old followed by the bytes of add: re-encodes only the last group of old.
+(def- b64-append ((old str) (add str)) -> str
+  (let* ((n (len old)) (k (if (fx< n 4) 0 (fx- n 4))))
+    (cat (sub old 0 k) (crypto/base64-encode (cat (unb64 (sub old k n)) (unb64 add))))))
+
+;; Next database image after appending the request's WAL frames: the grown WAL alone (the host keeps its manifest and
+;; checkpoint), plus a new manifest and checkpoint once it reaches 32 KiB (43,692 base64 characters): the host then keeps
+;; only its header. The transaction id is in the frames, which the host reads for itself.
+(def- grown-bundle ((obj (map str any)) (append-b64 str)) -> str !ffi
+  (let ((wl (b64-append (json/json-get-str obj "wal_b64" "") append-b64)))
+    (match (if (fx< (len wl) 43692)
+             (res/Err "")
+             (hydrate-engine (json/json-get-str obj "manifest_b64" "") (json/json-get-str obj "ckpt_b64" "") wl))
+      ((res/Ok eng) (snap-image (dbs/dbengine-snap eng) wl))
+      ((res/Err _) (cat "{\"wal_b64\":\"" wl "\"}")))))
+
+;; Host reply JSON for r: the network entry (the host adds method, path, ms, and the stored sizes), stats, uploaded
+;; media, and (after a write) the next database image, which the host refuses for a request that may not write.
+(def- reply-json ((obj (map str any)) (r Resp)) -> str !ffi
+  (let ((tx (dbs/dbsnap-tx-id (resp-snap r))))
+    (cat "{\"entry\":{\"status\":" (str (resp-status r)) ",\"route\":" (json/quote-str (resp-route r))
+         ",\"contentType\":" (json/quote-str (resp-ct r)) ",\"body\":" (json/quote-str (resp-body r))
+         ",\"txId\":" (str (if (fx= tx 0) (json/json-get-int obj "tx_id" 0) tx)) ",\"lsn\":" (str (dbs/dbsnap-lsn (resp-snap r)))
+         ",\"sseEvent\":" (json/quote-str (resp-sse r)) "},\"stats\":" (resp-stats r)
+         ",\"media_id\":\"" (resp-media-id r) "\",\"media_b64\":\"" (resp-media-b64 r)
+         "\",\"image\":" (if (equal (resp-wal-b64 r) "") "null" (grown-bundle obj (resp-wal-b64 r))) "}")))
+
+;; Host reply JSON for a request that never reached the database.
+(def- error-reply ((status i64) (msg str)) -> str
+  (cat "{\"entry\":{\"status\":" (str status) ",\"contentType\":\"application/json\",\"body\":" (json/quote-str (err-json msg)) "}}"))
 
 ;; Handle one HTTP/API request envelope JSON against AlienDB ckpt+WAL and live backend.aln source.
 (def backend-handle ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
   (if (or (fx< in-len 0) (fx> in-len (max-req-bytes)) (fx< out-cap 0) (ffi-ptr-null? in-ptr))
     -1
-    (let* ((raw (ffi-read-str in-ptr in-len))
-           (pr (json/parse-unique raw)))
+    (let ((pr (json/parse-unique (ffi-read-str in-ptr in-len))))
       (if (or (not (car pr)) (not (mapp (cdr pr))))
-        (write-out "{\"status\":400,\"content_type\":\"application/json\",\"body\":\"{\\\"error\\\":\\\"invalid request envelope\\\"}\"}"
-          out-buf out-cap)
-        (let* ((obj (cdr pr))
-               (mf-b64 (json/json-get-str obj "manifest_b64" ""))
-               (ckpt-b64 (json/json-get-str obj "ckpt_b64" ""))
-               (wal-b64 (json/json-get-str obj "wal_b64" ""))
-               (bsrc (json/json-get-str obj "backend_src" "")))
-          (match (hydrate-engine mf-b64 ckpt-b64 wal-b64)
+        (write-out (error-reply 400 "invalid request envelope") out-buf out-cap)
+        (let ((obj (cdr pr)))
+          (match (hydrate-engine (json/json-get-str obj "manifest_b64" "") (json/json-get-str obj "ckpt_b64" "")
+                                 (json/json-get-str obj "wal_b64" ""))
             ((res/Err msg)
-             (write-out (cat "{\"status\":500,\"content_type\":\"application/json\",\"body\":"
-                             (json/quote-str (cat "{\"error\":" (json/quote-str msg) "}")) "}")
-               out-buf out-cap))
+             (write-out (error-reply 500 msg) out-buf out-cap))
             ((res/Ok eng)
-             (let ((prog (match (bev/parse-backend-prog bsrc)
+             (let ((prog (match (bev/parse-backend-prog (json/json-get-str obj "backend_src" ""))
                            ((res/Ok p) p)
                            ((res/Err _) (bev/make-backendprog (bev/default-backend-cfg) (map) nil)))))
-               (write-out (dispatch-request eng prog obj) out-buf out-cap)))))))))
-
-;; Compact accumulated ADBW v1 WAL frames into a fresh ADBM v1 manifest + ADBC v1 checkpoint.
-(def backend-compact ((in-ptr any) (in-len i64) (out-buf any) (out-cap i64)) -> i64 !ffi
-  (if (or (fx< in-len 0) (fx> in-len (max-req-bytes)) (fx< out-cap 0) (ffi-ptr-null? in-ptr))
-    -1
-    (let* ((raw (ffi-read-str in-ptr in-len))
-           (pr (json/parse-unique raw)))
-      (if (or (not (car pr)) (not (mapp (cdr pr))))
-        (write-out "{\"ok\":false,\"error\":\"invalid compact request\"}" out-buf out-cap)
-        (let* ((obj (cdr pr))
-               (mf-b64 (json/json-get-str obj "manifest_b64" ""))
-               (ckpt-b64 (json/json-get-str obj "ckpt_b64" ""))
-               (wal-b64 (json/json-get-str obj "wal_b64" "")))
-          (match (hydrate-engine mf-b64 ckpt-b64 wal-b64)
-            ((res/Err msg)
-             (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str msg) "}") out-buf out-cap))
-            ((res/Ok eng)
-             (let* ((snap (dbs/dbengine-snap eng))
-                    (mf (wal/make-manifest (db-uuid) 1 (dbs/dbsnap-lsn snap) (dbs/dbsnap-tx-id snap)))
-                    (mf-out (match (wal/manifest-encode mf) ((res/Ok b) (crypto/base64-encode b)) ((res/Err _) "")))
-                    (ck-out (match (wal/ckpt-encode snap 1) ((res/Ok b) (crypto/base64-encode b)) ((res/Err _) "")))
-                    (wl-out (match (wal/wal-header-encode (db-uuid) 1) ((res/Ok b) (crypto/base64-encode b)) ((res/Err _) ""))))
-               (write-out (cat "{\"ok\":true,\"manifest_b64\":" (json/quote-str mf-out)
-                               ",\"ckpt_b64\":" (json/quote-str ck-out)
-                               ",\"wal_b64\":" (json/quote-str wl-out)
-                               ",\"tx_id\":" (str (dbs/dbsnap-tx-id snap)) "}")
-                 out-buf out-cap)))))))))
+               (write-out (reply-json obj (dispatch-request eng prog obj)) out-buf out-cap)))))))))
 
 (export-c "backend_seed" backend-seed
   ((out-buf c-ptr) (out-cap i64)) -> i64)
@@ -1165,7 +1170,4 @@
   ((in-ptr c-ptr) (in-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
 
 (export-c "backend_handle" backend-handle
-  ((in-ptr c-ptr) (in-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)
-
-(export-c "backend_compact" backend-compact
   ((in-ptr c-ptr) (in-len i64) (out-buf c-ptr) (out-cap i64)) -> i64)

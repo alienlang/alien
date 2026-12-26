@@ -281,8 +281,8 @@
         ("a10kB64" "account_events_10k") ("e40kB64" "engagement_events_40k")
         ("recB64" "recsys_pretrained") ("llmB64" "alienpic_agent_llm_q8"))
       (list
-        (b/s-mk "mls" "mock_ls" (b/jmap nil)) (b/s-let "persisted" (rp "mls" "map"))
-        (b/s-let "sharedStore" (rp "mls" "asyncStore")) (b/s-mk "fenv" "fake_env" (b/jmap nil))
+        (b/s-call "sharedStore" (list "pe" "createKvStorage") (list (b/jt))) ; the real storage layer, in memory
+        (b/s-mk "fenv" "fake_env" (b/jmap nil))
         (b/s-let "doc" (rp "fenv" "doc")) (b/s-let "win" (rp "fenv" "win")) (b/s-let "mount" (rp "fenv" "mount")))
       (mk-engine "engine" (list (cons "onNetwork" (b/jfn nil nil (b/jundef)))))
       (step-table callers dist
@@ -368,25 +368,19 @@
         (list (b/s-call0 (list "engine2" "setBackendSrc") (list (rp "presets" "auth_route" "backend"))))
         (req-aql "delRes" "engine2" (rp "cCore" "delAql"))
         (list
-          (b/s-wasm-inst "beInst" (r "backBytes") (b/jmap nil))
-          (b/s-let "be" (rp "beInst" "exports"))
-          (b/s-call "bundleNow" (list "persisted" "get") (list "db_bundle"))
-          (b/s-let "cin" (b/utf8 (b/jstr (jobj "manifest_b64" (rp "bundleNow" "manifest_b64")
-                                               "ckpt_b64" (rp "bundleNow" "ckpt_b64") "wal_b64" (rp "bundleNow" "wal_b64")))))
-          (b/s-call "cinPtr" (list "be" "alien_wasm_alloc") (list (b/jlen (r "cin"))))
-          (b/s-new "_mv" "Uint8Array" (list (rp "be" "memory" "buffer") (r "cinPtr") (b/jlen (r "cin"))))
-          (b/s-call0 (list "_mv" "set") (list (r "cin")))
-          (b/s-call "coutPtr" (list "be" "alien_wasm_alloc") (list 65536))
-          (b/s-call "crcRaw" (list "be" "backend_compact") (list (r "cinPtr") (b/bi (b/jlen (r "cin"))) (r "coutPtr") (b/bi 65536)))
-          (b/s-let "crc" (b/num (r "crcRaw")))
-          (b/s-new "_ov" "Uint8Array" (list (rp "be" "memory" "buffer") (r "coutPtr") (b/jcond (b/jgt (r "crc") 0) (r "crc") 0)))
-          (b/s-let "compacted" (b/jcond (b/jgt (r "crc") 0) (b/jparse (b/utf8of (r "_ov"))) (jobj "ok" (b/jf))))
-          (b/s-let "compactedWalLen" (b/jcond (rp "compacted" "ok") (b/jlen (b/b64 (rp "compacted" "wal_b64"))) -1))
-          (b/s-if (rp "compacted" "ok")
-            (list (b/s-call0 (list "persisted" "set")
-                    (list "db_bundle" (jobj "manifest_b64" (rp "compacted" "manifest_b64")
-                                            "ckpt_b64" (rp "compacted" "ckpt_b64") "wal_b64" (rp "compacted" "wal_b64")))))))
-        (mk-engine "engine3" nil)
+          ;; comment until the WAL is compacted, then reopen a copy holding only the image parts, as bundles once did
+          (b/s-let "cw" (jobj "walBytes" 0)) (b/s-let "cwN" 0)
+          (b/s-while (b/jand (list (b/jne (rp "cw" "walBytes") 36) (b/jlt (r "cwN") 200)))
+            (list (req-eng "cw" "engine2" "POST" (jcat "/api/posts/" (r "newPostId") "/comments")
+                    (list (cons "silent" (b/jt)) (cons "body" (b/jstr (jobj "body" (b/rep "w" 490))))))
+                  (b/s-inc "cwN" 1)))
+          (b/s-call "bundleNow" (list "sharedStore" "get") (list "db_bundle"))
+          (b/s-let "compactedWalLen" (b/jlen (b/b64 (rp "bundleNow" "wal_b64"))))
+          (b/s-call "oldStore" (list "pe" "createKvStorage") (list (b/jt)))
+          (b/s-call0 (list "oldStore" "set")
+            (list "db_bundle" (jobj "manifest_b64" (rp "bundleNow" "manifest_b64")
+                                    "ckpt_b64" (rp "bundleNow" "ckpt_b64") "wal_b64" (rp "bundleNow" "wal_b64")))))
+        (mk-engine "engine3" (list (cons "storage" (r "oldStore"))))
         (list
           (req-eng "_pcR" "engine3" "GET" (jcat "/api/posts/" (r "newPostId")) nil)
           (b/s-let "postCheck" (b/jparse (rp "_pcR" "body")))
@@ -447,12 +441,12 @@
             (id "startRc" "initLiveCnt" "firstLikeBefore" "firstLikeAfter" "walBeforeClick" "walAfterClick"
                 "hrRc" "neonCnt" "likeBtnsAfterHr" "vmStateAfterBad" "chkSuper" "likesBefore" "newPostId"
                 "decodedHex" "showT" "rawSql" "ins" "upd" "selReload" "grpRes" "rendRes" "ddlRes" "wideRes"
-                "delRes" "crc" "compactedWalLen" "bigStoredLen" "pBefore" "pAfter" "negAqlStatuses"
+                "delRes" "compactedWalLen" "bigStoredLen" "pBefore" "pAfter" "negAqlStatuses"
                 "packed" "alnClasses" "aqlClasses")
             (ok ("c0Ok" "c0") ("c1Ok" "c1") ("cBadOk" "cBad") ("cNewOk" "cNew") ("chkAuthOk" "chkAuth")
                 ("chkBadOk" "chkBad") ("recChkOk" "recChk") ("tailChkOk" "tailChk") ("deepChkOk" "deepChk")
-                ("compactedOk" "compacted") ("strictChkOk" "strictChk") ("advChkOk" "advChk") ("rlChkOk" "rlChk"))
-            (st ("likeStatus" "likeResp") ("rejStatus" "rej") ("okAuthStatus" "okAuth") ("lbStatus" "lb")
+                ("strictChkOk" "strictChk") ("advChkOk" "advChk") ("rlChkOk" "rlChk"))
+            (st ("compactStatus" "cw") ("likeStatus" "likeResp") ("rejStatus" "rej") ("okAuthStatus" "okAuth") ("lbStatus" "lb")
                 ("upStatus" "up") ("ssrStatus" "ssr") ("recStatus" "recResp") ("tailStatus" "tailResp")
                 ("deepLetStatus" "deepLetResp") ("deepCondStatus" "deepCondResp")
                 ("mulOvfStatus" "mulOvfResp") ("negOvfStatus" "negOvfResp") ("bigUpStatus" "bigUp")
@@ -763,8 +757,10 @@
           (exec-like "execOk" "tok2" 7)
           (mk-like-tok "tok3" 8)
           (b/s-call "bdl" (list "sharedStore" "get") (list "db_bundle"))
-          (b/s-call0 (list "sharedStore" "set")
-            (list "db_bundle" (b/jspread (list (r "bdl") (jobj "tx_id" (b/jadd (b/jbitor (rp "bdl" "tx_id") 0) 1))))))
+          (b/s-call "tab2" (list "pe" "createPlaygroundEngine")
+            (list (jobj "compilerWasmBytes" (r "compBytes") "backendWasmBytes" (r "backBytes") "storage" (r "sharedStore"))))
+          (b/s-call0 (list "tab2" "init") (list (r "backendSrc"))) ; another tab moves the database before the confirmation
+          (req-eng "_t2" "tab2" "POST" "/api/posts/23/like" nil) (b/s-call0 (list "tab2" "close") nil)
           (exec-like "execStale" "tok3" 8)
           (b/s-call0 (list "sharedStore" "set") (list "db_bundle" (r "bdl")))
           (b/s-let "alnmFuzzOk" (b/jvec))

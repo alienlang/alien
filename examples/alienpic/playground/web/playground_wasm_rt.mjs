@@ -331,7 +331,7 @@ export function createStatelessWasmCaller({
   }
 
   return {
-    callBytes, callJson, recycle, hasExport: (fnName) => Boolean(exp && typeof exp[fnName] === "function"),
+    callBytes, callJson, recycle,
     getStats: () => ({ recycleCount, memoryBytes: exp?.memory?.buffer.byteLength ?? 0 }),
   };
 }

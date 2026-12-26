@@ -1,10 +1,10 @@
 // examples/alienpic/playground/web/playground_core_bridge.mjs
 // Thin browser/Node bridge to the Pure-Alien playground_core.wasm library.
 
-import { compileWasmModule, createStatelessWasmCaller, plain } from "./playground_wasm_rt.mjs";
+import { base64ToBytes, bytesToBase64, compileWasmModule, createStatelessWasmCaller, plain } from "./playground_wasm_rt.mjs";
 
 const TE = new TextEncoder(), TD = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
-const wellFormed = (s) => (typeof s.toWellFormed === "function" ? s.toWellFormed() : TD.decode(TE.encode(s)));
+export const wellFormed = (s) => (typeof s.toWellFormed === "function" ? s.toWellFormed() : TD.decode(TE.encode(s)));
 
 /** Exact JSON UTF-8 bytes of well-formed s. */
 const jsonStrBytes = (s, n = (re) => s.length - s.replace(re, "").length) => 2 + TE.encode(s).length
@@ -127,12 +127,27 @@ export function pgB64uDecode(b64u, maxBytes) {
   return payload.slice();
 }
 
+/** [a_len:u32_le] + a + b, the input of the Wasm exports that take two byte strings. */
+export function frame2(a, b) {
+  const inp = new Uint8Array(4 + a.length + b.length);
+  new DataView(inp.buffer).setUint32(0, a.length, true);
+  inp.set(a, 4);
+  inp.set(b, 4 + a.length);
+  return inp;
+}
+/** Verdict of a Pure-Alien admission check ("pg_check") on request req with the bytes, or canonical base64 text, beside it;
+ *  null when it is refused or the core fails. */
+export function pgCheck(req, beside = "") {
+  try {
+    const text = typeof beside === "string", bytes = text ? base64ToBytes(beside) : beside;
+    if (text && bytesToBase64(bytes) !== beside) return null; // the native decoder alone is lenient
+    const r = coreCaller.callJson("pg_check", frame2(TE.encode(JSON.stringify(rpcCopy(req))), bytes), { initCap: 65536 });
+    return r?.ok === true ? r : null;
+  } catch { return null; }
+}
+
 export function pgBuildMultipart(meta, photoBytes) {
-  const metaBytes = TE.encode(JSON.stringify(rpcCopy(meta))), ph = photoBytes?.length > 0 ? photoBytes : [];
-  const inp = new Uint8Array(4 + metaBytes.length + ph.length);
-  new DataView(inp.buffer).setUint32(0, metaBytes.length, true);
-  inp.set(metaBytes, 4);
-  inp.set(ph, 4 + metaBytes.length);
+  const inp = frame2(TE.encode(JSON.stringify(rpcCopy(meta))), photoBytes?.length > 0 ? photoBytes : []);
   const r = coreCaller.callBytes("pg_build_multipart", inp, { initCap: inp.length + 1024 });
   if (!r.ok || r.bytes.length < 4) throw new Error(r.error || "pg_build_multipart failed");
   const ctLen = new DataView(r.bytes.buffer, r.bytes.byteOffset, 4).getUint32(0, true);
@@ -168,4 +183,22 @@ export function buildTree(doc, n, onAct = null, refs = null) {
   if (n.ref && refs) refs[n.ref] = el;
   for (const k of n.kids || []) el.appendChild(buildTree(doc, k, onAct, refs));
   return el;
+}
+
+const UI_OPS = { __proto__: null,
+  text: (el, s) => { el.textContent = s; }, val: (el, v) => { el.value = v; }, off: (el, v) => { el.disabled = v; },
+  data: (el, k, v) => { el.dataset[k] = v; }, cls: (el, c, on) => { el.classList.toggle(c, on); },
+  kids: (el, ns) => el.replaceChildren(...ns), add: (el, ns) => el.append(...ns), pre: (el, ns) => el.prepend(...ns),
+  pick: (el, key, val, cls, aria) => {
+    const on = el.dataset[key] === val;
+    el.classList.toggle(cls, on); if (aria) el.setAttribute(aria, String(on));
+  },
+};
+/** Run Pure-Alien UI ops [kind, target, ...] on an element id, or on every match of a "." / "#" selector. */
+export function applyUi(doc, ops, onAct = null) {
+  for (const [kind, to, x, ...a] of ops) {
+    const els = /^[.#]/.test(to) ? doc.querySelectorAll(to) : [doc.getElementById(to)];
+    const v = Array.isArray(x) ? x.map((n) => buildTree(doc, n, onAct)) : x;
+    for (const el of els) if (el) UI_OPS[kind](el, v, ...a);
+  }
 }
