@@ -9,6 +9,7 @@
 
 (import devtools.mod_path :as mp)
 (import fs_safe :as fs_safe)
+(import ml.runtime_build :as rb)
 (import sh :as sh)
 (import str :as s)
 (import mt_test_helpers :only (all-substr-p exec-sh first-missing no-skip-mode-p nul-cstr record-optional-skip
@@ -160,6 +161,23 @@
     (t (let* ((k (cat "ext/ml/kernels/" (car todo) ".aln"))
               (p (if (sh/file-p k) k (mp/locate "." (cat "lib/" (car todo) ".aln")))))
          (p10-foreign-import (p10-imports (parse-lisp (read-file p)) (cdr todo)) (cons (car todo) seen))))))
+
+;; First overlay selector in sels for which ml.runtime_build does not pick emitter script want, or "" when none.
+;; In the empty root tmp the emission stops at the missing script and names it.
+(def- p10-misrouted ((tmp str) (sels (list str)) (want str)) -> str (!fs !fs-ro !exec)
+  (if (null sels)
+    ""
+    (let ((r (rb/emit-ptx-overlays-into tmp tmp (car sels))))
+      (if (and (eq (car r) 'err) (s/ends-with (str (cdr r)) (cat "/" want)))
+        (p10-misrouted tmp (cdr sels) want)
+        (cat (car sels) ": " (str (cdr r)))))))
+
+;; Shader-only overlay selectors must run the small shader CLI; every PTX selector keeps the full emitter.
+(def- p10-overlay-routing ((st any) (tmp str)) -> any (!io !fs !fs-ro !exec)
+  (let ((bad (cat (p10-misrouted tmp (list "metal-msl" "vulkan-spirv" "shaders") (p10-shader-cli))
+                  (p10-misrouted tmp (list "ptx" "ptx-msl" "ptx-spirv" "all" "sym") "ext/ml/kernels/emit_ml_ptx.aln"))))
+    (p10-check st "emit-ptx-overlays: shader-only selectors never compile the CUDA PTX emitter graph"
+      (equal bad "") bad)))
 
 ;; Strict -c compile of one Vulkan source; returns "" on success or the diagnostic.
 (def- p10-cc-one ((cc str) (std str) (extra (list str)) (src str) (obj str)) -> str !exec
@@ -663,7 +681,7 @@
                (fx= (len bad) 0) (cat "foreign import " bad))))
     (if (fx> (len bad) 0)
       s0
-      (let* ((s1 (p10-test-c-builds (p10-runtime-plans s0 tmp) ccs tmp))
+      (let* ((s1 (p10-test-c-builds (p10-runtime-plans (p10-overlay-routing s0 tmp) tmp) ccs tmp))
              (s2 (p10-test-vulkan s1 ccs tmp))
              (s3 (p10-test-android s2 tmp cc)))
         (p10-test-darwin s3 tmp)))))
