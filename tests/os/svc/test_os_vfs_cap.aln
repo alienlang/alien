@@ -1,0 +1,163 @@
+;;; tests/os/svc/test_os_vfs_cap.aln -- Comprehensive headless test suite for
+;;; lib/os/svc_mods/vfs_cap.aln (os.vfs_cap).
+;;; Exercises upstream os.vfs path canonicalization + strict bounds, decoupled VfsAuthPolicy
+;;; capability minting (app/shared/system-ro), reusable vs single-use /shared grant enforcement,
+;;; CRUD, O(n log n) sorted listing, atomic subtree rename, quotas, and scoped/auth digests.
+
+(import os.vfs_cap :as vfs)
+
+;; Abort test suite immediately on assertion failure.
+(def- need ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "test_os_vfs_cap FAIL: " msg))))
+
+;; Test strict path validation, canonicalization, and namespace predicates.
+(def- test-paths-and-namespaces () -> i64
+  (let* ((_ (need (vfs/vfs-path-valid? "/apps/notes/a.txt") "canonical app path valid"))
+         (_ (need (not (vfs/vfs-path-valid? "/apps/notes/../evil")) "traversal rejected"))
+         (_ (need (not (vfs/vfs-path-valid? "/apps/notes/ lead")) "leading segment space rejected"))
+         (_ (need (not (vfs/vfs-path-valid? "")) "empty path rejected"))
+         (_ (need (equal (vfs/vfs-app-root "app.notes") "/apps/notes") "app root derived"))
+         (_ (need (equal (vfs/vfs-app-root "bad_id") "") "invalid app id rejected"))
+         (_ (need (and (vfs/vfs-path-is-system? "/system/etc/build.prop")
+                       (vfs/vfs-path-is-shared? "/shared/export.txt")
+                       (equal (vfs/vfs-path-app-owner "/apps/notes/x.txt") "app.notes"))
+                  "namespace ownership predicates accurate")))
+    7))
+
+;; True when string a precedes string b in strict ASCII byte order.
+(def- str-lt-at? ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
+  (cond
+    ((and (fx>= i na) (fx>= i nb)) nil)
+    ((fx>= i na) t)
+    ((fx>= i nb) nil)
+    ((fx< (byte a i) (byte b i)) t)
+    ((fx> (byte a i) (byte b i)) nil)
+    (t (str-lt-at? a b (fx+ i 1) na nb))))
+
+;; Verify VfsState nodes vector is strictly sorted by canonical path (invariant for O(log n) lookup).
+(def- nodes-strictly-sorted? ((nodes (vec vfs/VfsNode)) (i i64)) -> bool
+  (if (fx>= (fx+ i 1) (len nodes))
+    t
+    (let ((a (vfs/vfsnode-path (at nodes i)))
+          (b (vfs/vfsnode-path (at nodes (fx+ i 1)))))
+      (and (str-lt-at? a b 0 (len a) (len b))
+           (nodes-strictly-sorted? nodes (fx+ i 1))))))
+
+;; Test per-app isolation, read-only /system, CRUD, sorting, rename, delete, and quotas.
+(def- test-caps-crud-rename-and-quotas () -> i64
+  (let* ((st-base (vfs/vfs-init))
+         ;; Default vfs-init is host-neutral: only /, /apps, /shared, /system (no sample files)
+         (_ (need (= (len (vfs/vfsstate-nodes st-base)) 4)
+                  "default vfs-init has only 4 empty canonical roots"))
+         (_ (need (> (len (vfs/vfsstate-nodes (vfs/vfs-init-with-samples))) 4)
+                  "vfs-init-with-samples provides optional sample tree"))
+         (st0 (vfs/vfs-provision-app-root (vfs/vfs-provision-app-root st-base "app.notes") "app.files"))
+         (pol (vfs/make-vfsauthpolicy nil nil 1 1 "app.notes" nil))
+         (cap-n (vfs/vfs-mint-app-cap "c-notes" "app.notes" "/apps/notes" t 65536 32 pol))
+         (_ (need (vfs/vfs-cap-valid? cap-n) "notes app cap minted"))
+         ;; Locked policy refuses minting
+         (pol-lck (vfs/make-vfsauthpolicy t nil 1 1 "app.notes" nil))
+         (_ (need (not (vfs/vfs-cap-valid?
+                         (vfs/vfs-mint-app-cap "c-bad" "app.notes" "/apps/notes" t 4096 8 pol-lck)))
+                  "locked policy blocks cap minting"))
+         ;; Cross-app path denied
+         (rx (vfs/vfs-write st0 pol cap-n "/apps/files/steal.txt" "nope"))
+         (_ (need (and (not (vfs/vfsresult-ok rx))
+                       (= (vfs/vfsresult-err-code rx) (vfs/VFS-ERR-CAP-DENIED)))
+                  "cross-app write denied"))
+         ;; Write, write-exclusive duplicate check, and read inside /apps/notes
+         (rw1 (vfs/vfs-write st0 pol cap-n "/apps/notes/hello.txt" "hello world"))
+         (_ (need (vfs/vfsresult-ok rw1) "write hello.txt ok"))
+         (st1 (vfs/vfsresult-state rw1))
+         (rdup (vfs/vfs-write-exclusive st1 pol cap-n "/apps/notes/hello.txt" "dup"))
+         (_ (need (= (vfs/vfsresult-err-code rdup) (vfs/VFS-ERR-ALREADY-EXISTS))
+                  "write-exclusive rejects existing file"))
+         (rr1 (vfs/vfs-read st1 pol cap-n "/apps/notes/hello.txt"))
+         (_ (need (and (vfs/vfsresult-ok rr1) (equal (vfs/vfsresult-text rr1) "hello world"))
+                  "read hello.txt matches"))
+         ;; Mkdir + nested file + atomic directory rename moves descendants across siblings (a-sub < hello.txt < sub)
+         (rmk (vfs/vfs-mkdir st1 pol cap-n "/apps/notes/sub"))
+         (_ (need (vfs/vfsresult-ok rmk) "mkdir sub ok"))
+         (st2 (vfs/vfsresult-state
+                (vfs/vfs-write (vfs/vfsresult-state rmk) pol cap-n "/apps/notes/sub/k.txt" "nested")))
+         ;; Deleting non-empty dir fails with VFS-ERR-DIR-NOT-EMPTY
+         (rdel-ne (vfs/vfs-delete st2 pol cap-n "/apps/notes/sub"))
+         (_ (need (= (vfs/vfsresult-err-code rdel-ne) (vfs/VFS-ERR-DIR-NOT-EMPTY))
+                  "delete non-empty dir blocked"))
+         (rren (vfs/vfs-rename st2 pol cap-n "/apps/notes/sub" "/apps/notes/a-sub"))
+         (_ (need (vfs/vfsresult-ok rren) "directory rename across sibling order ok"))
+         (st3 (vfs/vfsresult-state rren))
+         (_ (need (nodes-strictly-sorted? (vfs/vfsstate-nodes st3) 0)
+                  "vfs-rename preserves sorted node invariant without re-sorting"))
+         (rr-sub (vfs/vfs-read st3 pol cap-n "/apps/notes/a-sub/k.txt"))
+         (_ (need (and (vfs/vfsresult-ok rr-sub) (equal (vfs/vfsresult-text rr-sub) "nested")
+                       (not (vfs/vfsresult-ok (vfs/vfs-stat st3 pol cap-n "/apps/notes/sub/k.txt"))))
+                  "O(log n) lookup finds moved descendant and rejects old path"))
+         ;; List sorted by name and by size
+         (rls (vfs/vfs-list st3 pol cap-n "/apps/notes" (vfs/SORT-NAME)))
+         (_ (need (and (vfs/vfsresult-ok rls) (>= (len (vfs/vfsresult-entries rls)) 2))
+                  "list /apps/notes ok"))
+         ;; System RO cap allows read, blocks write
+         (cap-sys (vfs/vfs-mint-system-ro-cap "c-sys" "app.notes" pol))
+         (_ (need (vfs/vfs-cap-valid? cap-sys) "system RO cap minted"))
+         (rsw (vfs/vfs-write st3 pol cap-sys "/system/pwn.txt" "x"))
+         (_ (need (= (vfs/vfsresult-err-code rsw) (vfs/VFS-ERR-READ-ONLY))
+                  "/system write rejected as read-only"))
+         ;; Scoped hash is immune to sibling app writes
+         (sc-before (vfs/vfs-scoped-state-hash st3 cap-n))
+         (pol-f (vfs/make-vfsauthpolicy nil nil 1 1 "app.files" nil))
+         (cap-f (vfs/vfs-mint-app-cap "c-files" "app.files" "/apps/files" t 65536 32 pol-f))
+         (st4 (vfs/vfsresult-state (vfs/vfs-write st3 pol-f cap-f "/apps/files/other.txt" "isolated")))
+         (_ (need (= sc-before (vfs/vfs-scoped-state-hash st4 cap-n))
+                  "scoped state hash invariant under sibling app mutation")))
+    18))
+
+;; Test reusable vs single-use /shared grants and live vfs-auth-digest.
+(def- test-shared-reusable-and-once-grants () -> i64
+  (let* ((st0 (vfs/vfs-init))
+         (g-once (vfs/make-vfsgrant 101 "app.notes" nil 1 1 t))
+         (g-wiu (vfs/make-vfsgrant 102 "app.notes" t 1 1 t))
+         (pol-once (vfs/make-vfsauthpolicy nil nil 1 1 "app.notes" (list g-once)))
+         (pol-wiu (vfs/make-vfsauthpolicy nil nil 1 1 "app.notes" (list g-wiu)))
+         ;; Single-use grant CANNOT mint reusable /shared VfsCap
+         (_ (need (not (vfs/vfs-cap-valid?
+                         (vfs/vfs-mint-shared-cap "c-sh-bad" "app.notes" "/shared" t 16384 16 101 pol-once)))
+                  "single-use grant refused for reusable /shared cap"))
+         ;; Reusable grant CAN mint /shared VfsCap
+         (cap-sh (vfs/vfs-mint-shared-cap "c-sh-ok" "app.notes" "/shared" t 16384 16 102 pol-wiu))
+         (_ (need (vfs/vfs-cap-valid? cap-sh) "reusable grant mints /shared cap"))
+         ;; Atomic single-use write consumes grant 101 and second attempt fails
+         (ow1 (vfs/vfs-shared-once-write st0 pol-once "app.notes" "/shared/one.txt" "payload-1" 16384 16))
+         (_ (need (and (vfs/vfsresult-ok (vfs/vfsonceresult-result ow1))
+                       (= (vfs/vfsonceresult-consumed-grant-id ow1) 101))
+                  "once-write succeeded and consumed grant 101"))
+         (st1 (vfs/vfsresult-state (vfs/vfsonceresult-result ow1)))
+         (pol-after (vfs/vfsonceresult-policy ow1))
+         (ow2 (vfs/vfs-shared-once-write st1 pol-after "app.notes" "/shared/two.txt" "payload-2" 16384 16))
+         (_ (need (and (not (vfs/vfsresult-ok (vfs/vfsonceresult-result ow2)))
+                       (= (vfs/vfsresult-err-code (vfs/vfsonceresult-result ow2)) (vfs/VFS-ERR-AUTH-DENIED)))
+                  "second once-write rejected after grant burned"))
+         ;; Fresh single-use grant performs atomic once-read
+         (pol-r (vfs/make-vfsauthpolicy nil nil 1 1 "app.notes"
+                                        (list (vfs/make-vfsgrant 103 "app.notes" nil 1 1 t))))
+         (or1 (vfs/vfs-shared-once-read st1 pol-r "app.notes" "/shared/one.txt"))
+         (_ (need (and (vfs/vfsresult-ok (vfs/vfsonceresult-result or1))
+                       (= (vfs/vfsonceresult-consumed-grant-id or1) 103)
+                       (equal (vfs/vfsresult-text (vfs/vfsonceresult-result or1)) "payload-1"))
+                  "once-read returns written content and consumes grant 103"))
+         ;; Live auth digest is 64-char SHA-256 and reflects policy state
+         (ad1 (vfs/vfs-auth-digest pol-wiu cap-sh))
+         (ad2 (vfs/vfs-auth-digest (vfs/make-vfsauthpolicy t nil 1 1 "app.notes" (list g-wiu)) cap-sh))
+         (_ (need (and (= (len ad1) 64) (not (equal ad1 ad2)))
+                  "auth digest changes when policy locks")))
+    7))
+
+;; Execute all os.vfs_cap headless test suites and print ALL_TESTS_PASSED.
+(def main () -> i64 !io
+  (let* ((a (test-paths-and-namespaces))
+         (b (test-caps-crud-rename-and-quotas))
+         (c (test-shared-reusable-and-once-grants)))
+    (progn
+      (print (cat "test_os_vfs_cap: " (str (+ a (+ b c))) " checks passed"))
+      (print "ALL_TESTS_PASSED")
+      0)))

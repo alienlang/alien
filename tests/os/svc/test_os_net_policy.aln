@@ -1,0 +1,311 @@
+;;; tests/os/svc/test_os_net_policy.aln -- Comprehensive headless test suite for
+;;; lib/os/net_mods/net_policy.aln (os.net_policy).
+;;; Exercises radio/airplane/route fallback, os.power_thermal hint sync, DNS/SSRF/port/allowlist
+;;; validation, firewall specificity, decoupled NetAuthPolicy admission/once-consumption,
+;;; streaming byte charging, server-tracked redirect caps, quota tombstones, and hashing.
+
+(import os.net_policy :as np)
+(import os.power_thermal :as pt)
+
+;; Abort test suite immediately on assertion failure.
+(def- need ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "test_os_net_policy FAIL: " msg))))
+
+;; Test radio states, airplane mode (SW/HW), route selection, and power/thermal hint sync.
+(def- test-radios-and-power-sync () -> i64
+  (let* ((s0 (np/net-init))
+         (_ (need (and (not (np/net-airplane-active? s0))
+                       (= (np/net-active-route s0) (np/ROUTE-NONE))
+                       (not (np/net-has-data-route? s0)))
+                  "init starts with no active route"))
+         ;; Bring up Wi-Fi and Cellular -> Wi-Fi preferred
+         (r1 (np/net-set-wifi s0 (np/WIFI-CONNECTED)))
+         (_ (need (np/netresult-allowed r1) "wifi connect ok"))
+         (r2 (np/net-set-cellular (np/netresult-state r1) (np/CELL-DATA-ACTIVE)))
+         (s2 (np/netresult-state r2))
+         (_ (need (and (= (np/net-active-route s2) (np/ROUTE-WIFI))
+                       (not (np/net-transport-metered? s2)))
+                  "wifi preferred and unmetered by default"))
+         ;; Mark Wi-Fi metered -> transport becomes metered
+         (s2m (np/net-set-wifi-metered s2 t))
+         (_ (need (np/net-transport-metered? s2m) "metered wifi reported metered"))
+         ;; Software Airplane Mode cuts all routes and blocks radio bringup
+         (s3 (np/net-set-airplane-sw s2 t))
+         (_ (need (and (np/net-airplane-active? s3)
+                       (= (np/net-active-route s3) (np/ROUTE-NONE))
+                       (not (np/netresult-allowed (np/net-set-wifi s3 (np/WIFI-CONNECTED)))))
+                  "airplane mode kills routes and blocks wifi"))
+         ;; Hardware RF kill switch overrides software airplane off
+         (s4 (np/net-set-airplane-hw (np/net-set-airplane-sw s3 nil) t))
+         (_ (need (and (np/net-airplane-active? s4)
+                       (= (np/net-active-route s4) (np/ROUTE-NONE)))
+                  "hw rfkill blocks route"))
+         ;; Sync power/thermal hints from os.power_thermal (THERM-HOT -> bg suspended)
+         (bi (pt/pt-init-with-broker "net-policy-pt-entropy-123456" 1))
+         (pt0 (pt/pt-sync-policy (pt/ptbrokerinit-state bi) nil nil))
+         (pt1 (pt/ptresult-state (pt/pt-update-telemetry pt0 1000 8000 4000 56000 nil)))
+         (s-pt (np/net-sync-power-hints s2 pt1))
+         (_ (need (np/netpolicystate-thermal-bg-suspended s-pt)
+                  "THERM-HOT syncs thermal-bg-suspended")))
+    6))
+
+;; Test DNS normalization, SSRF IPv4/IPv6 checks, public-suffix wildcard guards, and port allowlists.
+(def- test-dns-ssrf-and-ports () -> i64
+  (let* ((_ (need (equal (np/net-normalize-host "API.Example.COM") "api.example.com")
+                  "host normalization lowercases ASCII public DNS"))
+         (_ (need (equal (np/net-normalize-host "API.Example.COM.") "")
+                  "trailing-dot host rejected"))
+         (_ (need (equal (np/net-normalize-host "localhost") "")
+                  "localhost rejected as private"))
+         (_ (need (equal (np/net-normalize-host "bad host!") "")
+                  "invalid host characters rejected"))
+         (_ (need (equal (np/net-normalize-pattern "*.example.com") "*.example.com")
+                  "valid subdomain wildcard accepted"))
+         (_ (need (equal (np/net-normalize-pattern "*.com") "")
+                  "public-suffix wildcard *.com rejected for allowlist"))
+         (_ (need (equal (np/net-normalize-fw-deny-pattern "*.com") "*.com")
+                  "broad *.com allowed for FW-DENY"))
+         ;; SSRF IP classification via upstream os.net_access
+         (_ (need (np/net-ip-public? "93.184.216.34") "public IPv4 allowed"))
+         (_ (need (not (np/net-ip-public? "127.0.0.1")) "loopback IPv4 blocked"))
+         (_ (need (not (np/net-ip-public? "169.254.169.254")) "IMDS link-local IPv4 blocked"))
+         (_ (need (not (np/net-ip-public? "10.0.0.5")) "RFC1918 10/8 blocked"))
+         (_ (need (np/net-ip-public? "2001:4860:4860::8888") "public IPv6 allowed"))
+         (_ (need (not (np/net-ip-public? "::1")) "loopback IPv6 blocked"))
+         (_ (need (not (np/net-ip-public? "fe80::1")) "link-local IPv6 blocked"))
+         ;; Allowlist & port matching
+         (_ (need (np/net-host-allowed? "a.example.com" (list "*.example.com"))
+                  "subdomain matches wildcard"))
+         (_ (need (not (np/net-host-allowed? "example.com" (list "*.example.com")))
+                  "apex does not match *.example.com"))
+         (_ (need (and (np/net-port-allowed? 443 (list 80 443))
+                       (not (np/net-port-allowed? 22 (list 80 443))))
+                  "explicit port allowlist enforced")))
+    16))
+
+;; Test authority-bound admission, once-grant consumption, streaming charge, redirects, firewall, and tombstones.
+(def- test-auth-commit-stream-redirect-and-tombstones () -> i64
+  (let* ((s0 (np/netresult-state (np/net-set-wifi (np/net-init) (np/WIFI-CONNECTED))))
+         ;; Register sandboxed app with FG|BG|METERED, 4096B quota, *.example.com allowlist
+         (reg1 (np/net-register-app s0 "app.browser" (np/CAP-NET-ALL) 4096 t (list "*.example.com")))
+         (_ (need (np/netresult-allowed reg1) "register app.browser ok"))
+         (s1 (np/netresult-state reg1))
+         ;; Reject reserved sys.* app id
+         (_ (need (not (np/netresult-allowed
+                         (np/net-register-app s1 "sys.evil" (np/CAP-NET-ALL) 4096 nil nil)))
+                  "reserved sys.* app id rejected"))
+         ;; Dry-run check does not mutate state or open connections
+         (req-fg (np/make-netconnectreq "app.browser" (np/DIR-OUTBOUND) t nil 512
+                                        "api.example.com" 443 "93.184.216.34" 0))
+         (chk (np/net-check-connect s1 req-fg))
+         (_ (need (and (np/netresult-allowed chk) (= (np/net-active-conn-count s1) 0))
+                  "net-check-connect is pure read-only"))
+         ;; Locked NetAuthPolicy denies commit with DENY-AUTH-LOCKED
+         (auth-lck (np/make-netauthpolicy t nil nil "app.browser" t "app.browser" 10 nil 1 1 1))
+         (dlck (np/net-commit-with-auth s1 auth-lck req-fg))
+         (_ (need (and (not (np/netauthresult-ok dlck))
+                       (= (np/netauthresult-code dlck) (np/DENY-AUTH-LOCKED)))
+                  "locked policy denies commit"))
+         ;; Unlocked one-shot grant commits, reports consumed-once=t/consumed-grant-id=10, and clears returned policy
+         (auth-once (np/make-netauthpolicy nil nil nil "app.browser" t "app.browser" 10 t 1 1 1))
+         (cm1 (np/net-commit-with-auth s1 auth-once req-fg))
+         (auth-post-once (np/netauthresult-policy cm1))
+         (_ (need (and (np/netauthresult-ok cm1)
+                       (= (np/netauthresult-conn-id cm1) 1)
+                       (= (np/netauthresult-bytes-charged cm1) 512)
+                       (np/netauthresult-consumed-once cm1)
+                       (= (np/netauthresult-consumed-grant-id cm1) 10)
+                       (not (np/netauthpolicy-has-net-grant auth-post-once))
+                       (equal (np/netauthpolicy-grant-app-id auth-post-once) "")
+                       (= (np/netauthpolicy-grant-id auth-post-once) 0)
+                       (not (np/netauthpolicy-grant-once auth-post-once)))
+                  "once-grant commit opens conn, reports consumption, and clears returned policy"))
+         (s2 (np/netauthresult-state cm1))
+         ;; [Opus M2] Replaying the same one-shot grant-id=10 fails closed inside pure state machine
+         (cm1-rep (np/net-commit-with-auth s2 auth-once req-fg))
+         (_ (need (and (not (np/netauthresult-ok cm1-rep))
+                       (= (np/netauthresult-code cm1-rep) (np/DENY-NO-AUTH-GRANT)))
+                  "replaying consumed once-grant fails closed"))
+         ;; Charge additional 512B on existing once-bound stream using returned cleared policy directly
+         (ch1 (np/net-charge-conn s2 auth-post-once 1 "app.browser" 512))
+         (_ (need (and (np/netauthresult-ok ch1) (= (np/netauthresult-bytes-charged ch1) 512))
+                  "streaming charge on live once-bound conn ok"))
+         (s3 (np/netauthresult-state ch1))
+         ;; Server-tracked redirect updates endpoint and increments redirect-hops to 1
+         (rd1 (np/net-redirect-conn s3 auth-post-once 1 "app.browser" "cdn.example.com" 443 "93.184.216.35" 256))
+         (_ (need (np/netauthresult-ok rd1) "redirect hop 1 ok"))
+         (s4 (np/netauthresult-state rd1))
+         (c4 (np/net-find-conn s4 1))
+         (_ (need (and (not (null c4)) (= (np/activeconn-redirect-hops c4) 1)
+                       (equal (np/activeconn-endpoint c4) "cdn.example.com"))
+                  "redirect updated host and incremented hop count"))
+         ;; Redirect to SSRF IP blocked
+         (rd-ssrf (np/net-redirect-conn s4 auth-post-once 1 "app.browser" "cdn.example.com" 443 "169.254.169.254" 64))
+         (_ (need (and (not (np/netauthresult-ok rd-ssrf))
+                       (= (np/netauthresult-code rd-ssrf) (np/DENY-SSRF-IP)))
+                  "redirect to SSRF IP blocked"))
+         ;; Firewall FW-DENY rule immediately prunes matching active connection
+         (fw1 (np/net-add-fw-rule s4 "app.browser" "cdn.example.com" 443 (np/FW-DENY)))
+         (_ (need (and (np/netresult-allowed fw1)
+                       (= (np/net-active-conn-count (np/netresult-state fw1)) 0))
+                  "FW-DENY prunes matching active conn"))
+         ;; Quota tombstone persists across app removal and re-registration
+         (s-rem (np/netresult-state (np/net-remove-app (np/netresult-state fw1) "app.browser")))
+         (s-re (np/netresult-state
+                 (np/net-register-app s-rem "app.browser" (np/CAP-NET-ALL) 4096 t (list "*.example.com"))))
+         (app-re (np/net-find-app s-re "app.browser"))
+         (_ (need (and (not (null app-re)) (= (np/appnetpolicy-quota-used-bytes app-re) 1280))
+                  "quota tombstone preserved 1280B across uninstall/reinstall"))
+         ;; net-sync-policy with barrier-gen advance tears down active connections
+         (cm2 (np/net-commit-with-auth s-re (np/make-netauthpolicy nil nil nil "app.browser" t "app.browser" 11 nil 1 1 1)
+                                       req-fg))
+         (s-live (np/netauthresult-state cm2))
+         (_ (need (= (np/net-active-conn-count s-live) 1) "second conn open"))
+         (s-b2 (np/net-sync-policy s-live nil nil nil "app.browser" 1 1 2
+                                   (list (np/make-netlivegrant "app.browser" 11 nil))))
+         (_ (need (= (np/net-active-conn-count s-b2) 0) "barrier-gen advance tears down conns"))
+         ;; net-revoke-all-conns latches revocation-pending and tears down all conns
+         (rev (np/net-revoke-all-conns s-live))
+         (s-rev (np/netauthresult-state rev))
+         (_ (need (and (np/netauthresult-ok rev)
+                       (= (np/net-active-conn-count s-rev) 0)
+                       (np/netpolicystate-auth-revocation-pending s-rev)
+                       (= (np/netpolicystate-min-barrier-gen s-rev) 2))
+                  "net-revoke-all-conns tears down all conns and latches min-barrier-gen"))
+         ;; Deterministic hash & SHA-256
+         (h1 (np/net-policy-hash s-live))
+         (sh1 (np/net-policy-sha256 s-live))
+         (_ (need (and (> h1 0) (= (len sh1) 64) (= h1 (np/net-policy-hash s-live))
+                       (equal sh1 (np/net-policy-sha256 s-live)))
+                  "deterministic 56-bit hash and 64-char SHA-256")))
+    17))
+
+;; Regression tests for GPT H2 (same-epoch replacement grant-id + grant-once), Opus M1 (grant-app-id),
+;; and Opus M3 (stale pre-revocation barrier-gen rejected after net-revoke-all-conns).
+(def- test-grant-binding-and-revocation-latch () -> i64
+  (let* ((s0 (np/netresult-state (np/net-set-wifi (np/net-init) (np/WIFI-CONNECTED))))
+         (s1 (np/netresult-state (np/net-register-app s0 "app.a" (np/CAP-NET-ALL) 8192 t (list "*.example.com"))))
+         (s2 (np/netresult-state (np/net-register-app s1 "app.b" (np/CAP-NET-ALL) 8192 t (list "*.example.com"))))
+         (req-a (np/make-netconnectreq "app.a" (np/DIR-OUTBOUND) t nil 128 "api.example.com" 443 "93.184.216.34" 0))
+         (req-b (np/make-netconnectreq "app.b" (np/DIR-OUTBOUND) t nil 128 "api.example.com" 443 "93.184.216.34" 0))
+         ;; [Opus M1] Policy carrying grant-app-id="app.a" grant-id=7 rejected for app.b
+         (auth-a-for-b (np/make-netauthpolicy nil nil nil "app.b" t "app.a" 7 nil 1 1 1))
+         (cross (np/net-commit-with-auth s2 auth-a-for-b req-b))
+         (_ (need (and (not (np/netauthresult-ok cross))
+                       (= (np/netauthresult-code cross) (np/DENY-NO-AUTH-GRANT)))
+                  "grant-app-id for app.a rejected when committing for app.b"))
+         ;; Open conn 1 for app.a bound to grant-id=1 (once=nil) at session-epoch=1, focus-epoch=1, barrier-gen=1
+         (auth-g1 (np/make-netauthpolicy nil nil nil "app.a" t "app.a" 1 nil 1 1 1))
+         (cm (np/net-commit-with-auth s2 auth-g1 req-a))
+         (_ (need (and (np/netauthresult-ok cm) (= (np/netauthresult-conn-id cm) 1))
+                  "commit under grant-id=1 ok"))
+         (sa (np/netauthresult-state cm))
+         ;; Exact match (grant-id=1, once=nil) keeps conn 1 alive on sync, charge, and redirect
+         (sa-ok (np/net-sync-policy sa nil nil nil "app.a" 1 1 1 (list (np/make-netlivegrant "app.a" 1 nil))))
+         (_ (need (= (np/net-active-conn-count sa-ok) 1) "exact grant-id=1 sync preserves conn"))
+         ;; [GPT H2] Same-epoch replacement grant (grant-id 1 -> 2 at identical session-epoch & focus-epoch)
+         (sa-rep (np/net-sync-policy sa nil nil nil "app.a" 1 1 1 (list (np/make-netlivegrant "app.a" 2 nil))))
+         (_ (need (= (np/net-active-conn-count sa-rep) 0)
+                  "net-sync-policy tears down conn on same-epoch grant-id 1 -> 2"))
+         ;; Lifetime mismatch (grant-id=1, grant-once=t vs once-bound=nil) tears down conn on sync
+         (sa-life (np/net-sync-policy sa nil nil nil "app.a" 1 1 1 (list (np/make-netlivegrant "app.a" 1 t))))
+         (_ (need (= (np/net-active-conn-count sa-life) 0)
+                  "net-sync-policy tears down conn on grant-once lifetime mismatch"))
+         ;; Charge & redirect with replacement grant-id=2 (same epochs) rejected and tear down conn 1
+         (auth-g2 (np/make-netauthpolicy nil nil nil "app.a" t "app.a" 2 nil 1 1 1))
+         (ch-rep (np/net-charge-conn sa auth-g2 1 "app.a" 64))
+         (_ (need (and (not (np/netauthresult-ok ch-rep))
+                       (= (np/net-active-conn-count (np/netauthresult-state ch-rep)) 0))
+                  "charge with replacement grant-id=2 rejects and tears down conn 1"))
+         (rd-rep (np/net-redirect-conn sa auth-g2 1 "app.a" "cdn.example.com" 443 "93.184.216.35" 64))
+         (_ (need (and (not (np/netauthresult-ok rd-rep))
+                       (= (np/net-active-conn-count (np/netauthresult-state rd-rep)) 0))
+                  "redirect with replacement grant-id=2 rejects and tears down conn 1"))
+         ;; Charge with mismatched grant-once=t on non-once conn rejected and tears down conn 1
+         (auth-g1-once (np/make-netauthpolicy nil nil nil "app.a" t "app.a" 1 t 1 1 1))
+         (ch-life (np/net-charge-conn sa auth-g1-once 1 "app.a" 64))
+         (_ (need (and (not (np/netauthresult-ok ch-life))
+                       (= (np/net-active-conn-count (np/netauthresult-state ch-life)) 0))
+                  "charge with mismatched grant-once rejects and tears down conn 1"))
+         ;; [Opus M3] Revoke all conns -> stale pre-revocation barrier-gen=1 fails closed with DENY-AUTH-REVOKED
+         (s-rev (np/netauthresult-state (np/net-revoke-all-conns sa)))
+         (cm-stale (np/net-commit-with-auth s-rev auth-g2 req-a))
+         (_ (need (and (not (np/netauthresult-ok cm-stale))
+                       (= (np/netauthresult-code cm-stale) (np/DENY-AUTH-REVOKED))
+                       (np/netpolicystate-auth-revocation-pending (np/netauthresult-state cm-stale)))
+                  "stale barrier-gen=1 after net-revoke-all-conns fails closed with DENY-AUTH-REVOKED"))
+         ;; Sync with stale barrier-gen=1 also refuses to clear revocation latch
+         (s-sync-stale (np/net-sync-policy s-rev nil nil nil "app.a" 1 1 1 (list (np/make-netlivegrant "app.a" 2 nil))))
+         (_ (need (np/netpolicystate-auth-revocation-pending s-sync-stale)
+                  "stale net-sync-policy cannot clear revocation latch"))
+         ;; Fresh barrier-gen=2 clears revocation latch and admits new conn
+         (auth-b2 (np/make-netauthpolicy nil nil nil "app.a" t "app.a" 3 nil 1 1 2))
+         (cm-b2 (np/net-commit-with-auth s-rev auth-b2 req-a))
+         (_ (need (and (np/netauthresult-ok cm-b2)
+                       (not (np/netpolicystate-auth-revocation-pending (np/netauthresult-state cm-b2)))
+                       (= (np/net-active-conn-count (np/netauthresult-state cm-b2)) 1)
+                       (np/netauthpolicy-has-net-grant (np/netauthresult-policy cm-b2))
+                       (= (np/netauthpolicy-grant-id (np/netauthresult-policy cm-b2)) 3))
+                  "fresh barrier-gen=2 clears latch and admits new conn")))
+    11))
+
+;; Regression tests for GPT M2 / Opus M1: monotonic last-barrier-gen on net-sync-policy and sync-for-app-ctx.
+(def- test-monotonic-barrier-gen () -> i64
+  (let* ((s0 (np/netresult-state (np/net-set-wifi (np/net-init) (np/WIFI-CONNECTED))))
+         (s1 (np/netresult-state (np/net-register-app s0 "app.a" (np/CAP-NET-ALL) 8192 t (list "*.example.com"))))
+         (req-a (np/make-netconnectreq "app.a" (np/DIR-OUTBOUND) t nil 128 "api.example.com" 443 "93.184.216.34" 0))
+         ;; Commit at barrier 5
+         (auth-b5 (np/make-netauthpolicy nil nil nil "app.a" t "app.a" 50 nil 1 1 5))
+         (cm5 (np/net-commit-with-auth s1 auth-b5 req-a))
+         (_ (need (and (np/netauthresult-ok cm5)
+                       (= (np/netpolicystate-last-barrier-gen (np/netauthresult-state cm5)) 5))
+                  "commit at barrier 5 ok"))
+         (s5 (np/netauthresult-state cm5))
+         ;; Case 1: net-sync-policy with rev=t at barrier 6 -> stale barrier 5 commit returns DENY-AUTH-REVOKED (26) with latch preserved
+         (s6-pend (np/net-sync-policy s5 nil t nil "app.a" 1 1 6 nil))
+         (_ (need (and (np/netpolicystate-auth-revocation-pending s6-pend)
+                       (= (np/netpolicystate-last-barrier-gen s6-pend) 6)
+                       (= (np/net-active-conn-count s6-pend) 0))
+                  "net-sync-policy rev=t at barrier 6 latches rev and tears down conns"))
+         (cm-stale-pend (np/net-commit-with-auth s6-pend auth-b5 req-a))
+         (_ (need (and (not (np/netauthresult-ok cm-stale-pend))
+                       (= (np/netauthresult-code cm-stale-pend) (np/DENY-AUTH-REVOKED))
+                       (np/netpolicystate-auth-revocation-pending (np/netauthresult-state cm-stale-pend)))
+                  "stale barrier 5 after rev=t at barrier 6 returns DENY-AUTH-REVOKED with latch preserved"))
+         ;; Case 2: revocation completes at barrier 6 with no live grants -> stale barrier 5 commit returns 26
+         (s6-done (np/net-sync-policy s6-pend nil nil nil "app.a" 1 1 6 nil))
+         (_ (need (and (not (np/netpolicystate-auth-revocation-pending s6-done))
+                       (= (np/netpolicystate-last-barrier-gen s6-done) 6)
+                       (= (np/net-active-conn-count s6-done) 0))
+                  "revocation completion at barrier 6 clears pending with no live grants"))
+         (cm-stale-done (np/net-commit-with-auth s6-done auth-b5 req-a))
+         (_ (need (and (not (np/netauthresult-ok cm-stale-done))
+                       (= (np/netauthresult-code cm-stale-done) (np/DENY-AUTH-REVOKED))
+                       (np/netpolicystate-auth-revocation-pending (np/netauthresult-state cm-stale-done)))
+                  "stale barrier 5 after barrier 6 completion returns DENY-AUTH-REVOKED"))
+         ;; Stale barrier 5 on net-sync-policy also preserves revocation latch
+         (s-sync-reg (np/net-sync-policy s6-pend nil nil nil "app.a" 1 1 5 (list (np/make-netlivegrant "app.a" 50 nil))))
+         (_ (need (np/netpolicystate-auth-revocation-pending s-sync-reg)
+                  "stale net-sync-policy at barrier 5 preserves revocation latch"))
+         ;; Case 3: recovery at barrier 6 (rev=nil, valid grant) after pending sync succeeds
+         (auth-b6 (np/make-netauthpolicy nil nil nil "app.a" t "app.a" 60 nil 1 1 6))
+         (cm6 (np/net-commit-with-auth s6-pend auth-b6 req-a))
+         (_ (need (and (np/netauthresult-ok cm6)
+                       (not (np/netpolicystate-auth-revocation-pending (np/netauthresult-state cm6)))
+                       (= (np/net-active-conn-count (np/netauthresult-state cm6)) 1)
+                       (np/netauthpolicy-has-net-grant (np/netauthresult-policy cm6))
+                       (= (np/netauthpolicy-grant-id (np/netauthresult-policy cm6)) 60))
+                  "recovery at barrier 6 with rev=nil and valid grant succeeds")))
+    7))
+
+;; Execute all os.net_policy headless test suites and print ALL_TESTS_PASSED.
+(def main () -> i64 !io
+  (let* ((a (test-radios-and-power-sync))
+         (b (test-dns-ssrf-and-ports))
+         (c (test-auth-commit-stream-redirect-and-tombstones))
+         (d (test-grant-binding-and-revocation-latch))
+         (e (test-monotonic-barrier-gen)))
+    (progn
+      (print (cat "test_os_net_policy: " (str (+ a (+ b (+ c (+ d e))))) " checks passed"))
+      (print "ALL_TESTS_PASSED")
+      0)))

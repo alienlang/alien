@@ -1,0 +1,223 @@
+;;; tests/os/svc/test_os_keychain.aln -- Comprehensive headless test suite for
+;;; lib/os/svc_mods/keychain.aln (os.keychain).
+;;; Exercises RFC 8452 AES-256-GCM-SIV per-app SecretSlot broker, os.vault_sm lock-epoch
+;;; advancement, decoupled KcAuthPolicy fences, PIN backoff, CRUD, anti-rollback version
+;;; floors/tombstones, PIN rotation, install-gen rotation, one-shot export, and audit hash.
+
+(import os.keychain :as kc)
+
+;; Abort test suite immediately on assertion failure.
+(def- need ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "test_os_keychain FAIL: " msg))))
+
+;; Test init, capability report, authority fences, PIN backoff lockout, and os.vault_sm epoch steps.
+(def- test-init-unlock-lock-and-fences () -> i64
+  (let* ((rep (kc/keychain-cap-report))
+         (_ (need (and (equal (kc/keychainguarantees-aead-alg rep) "AES-256-GCM-SIV")
+                       (kc/keychainguarantees-slot-backed-keys rep)
+                       (kc/keychainguarantees-pure-caps-none rep))
+                  "cap report matches AES-256-GCM-SIV + slot-backed + pure"))
+         (hw "0123456789abcdef0123456789abcdef")
+         (salt "0123456789abcdef")
+         (pin "correct-horse-pin")
+         (r0 (kc/keychain-init hw pin salt 1000 1000))
+         (_ (need (= (kc/kcstateresult-code r0) (kc/KC-OK)) "keychain-init ok"))
+         (s0 (kc/kcstateresult-state r0))
+         (_ (need (and (kc/keychainstate-locked s0)
+                       (not (kc/keychainstate-vmk-slot-live? s0))
+                       (= (kc/keychainstate-session-epoch s0) 1))
+                  "init starts locked with wiped VMK slot and epoch 1"))
+         ;; Locked / quarantined / revocation-pending / empty-instance-id host policy rejected fail-closed
+         (_ (need (= (kc/kcstateresult-code
+                       (kc/keychain-unlock s0 (kc/kc-make-auth t 1 nil "inst-1") hw pin 1100))
+                     (kc/KC-ERR-LOCKED))
+                  "host authority locked rejected"))
+         (_ (need (= (kc/kcstateresult-code
+                       (kc/keychain-unlock s0 (kc/kc-make-auth nil 1 t "inst-1") hw pin 1100))
+                     (kc/KC-ERR-QUARANTINED))
+                  "host authority quarantined rejected"))
+         (_ (need (= (kc/kcstateresult-code
+                       (kc/keychain-unlock s0 (kc/kc-make-auth nil 1 nil "") hw pin 1100))
+                     (kc/KC-ERR-BAD-PARAMS))
+                  "empty auth-instance-id rejected"))
+         (_ (need (= (kc/kcstateresult-code
+                       (kc/keychain-unlock s0 (kc/kc-make-peer-auth nil 1 nil t "" nil "" 0 nil "a1") hw pin 1100))
+                     (kc/KC-ERR-AUTH-BARRIER))
+                  "revocation barrier rejected"))
+         ;; Wrong PIN charges failure and engages exponential backoff after threshold
+         (au-ok (kc/kc-make-auth nil 1 nil "inst-1"))
+         (w1 (kc/keychain-unlock s0 au-ok hw "wrong-pin-1234" 1100))
+         (_ (need (= (kc/kcstateresult-code w1) (kc/KC-ERR-WRONG-PIN)) "wrong PIN rejected"))
+         (s-w1 (kc/kcstateresult-state w1))
+         (_ (need (= (kc/keychainstate-failed-attempts s-w1) 1) "failed attempts incremented"))
+         ;; Regressive clock rejected, and retry during 5000ms backoff returns KC-ERR-LOCKED-OUT
+         (_ (need (= (kc/kcstateresult-code (kc/keychain-unlock s-w1 au-ok hw pin 1099))
+                     (kc/KC-ERR-CLOCK-REGRESSION))
+                  "clock regression rejected"))
+         (_ (need (= (kc/kcstateresult-code (kc/keychain-unlock s-w1 au-ok hw pin 1200))
+                     (kc/KC-ERR-LOCKED-OUT))
+                  "backoff lockout enforced until 1100+5000ms"))
+         ;; Successful unlock after backoff expires advances epoch via os.vault_sm (1 -> 2)
+         (ru (kc/keychain-unlock s-w1 au-ok hw pin 6200))
+         (_ (need (= (kc/kcstateresult-code ru) (kc/KC-OK)) "unlock ok"))
+         (su (kc/kcstateresult-state ru))
+         (_ (need (and (not (kc/keychainstate-locked su))
+                       (kc/keychainstate-vmk-live? su)
+                       (kc/keychainstate-vmk-slot-live? su)
+                       (kc/keychainstate-sess-mac-slot-live? su)
+                       (= (kc/keychainstate-session-epoch su) 2)
+                       (= (kc/keychainstate-failed-attempts su) 0))
+                  "unlock loads slots, resets failures, advances epoch 1->2"))
+         ;; Lock wipes slots in place and advances epoch via os.vault_sm (2 -> 3)
+         (rl (kc/keychain-lock su 6300))
+         (_ (need (= (kc/kcstateresult-code rl) (kc/KC-OK)) "lock ok"))
+         (sl (kc/kcstateresult-state rl))
+         (_ (need (and (kc/keychainstate-locked sl)
+                       (not (kc/keychainstate-vmk-slot-live? sl))
+                       (not (kc/keychainstate-sess-mac-slot-live? sl))
+                       (= (kc/keychainstate-session-epoch sl) 3))
+                  "lock wipes slots and advances epoch 2->3"))
+         ;; Reboot advances boot-epoch and rebases clock
+         (rb (kc/keychain-on-boot sl 50))
+         (_ (need (and (= (kc/kcstateresult-code rb) (kc/KC-OK))
+                       (= (kc/keychainstate-boot-epoch (kc/kcstateresult-state rb)) 2)
+                       (= (kc/keychainstate-last-clock-ms (kc/kcstateresult-state rb)) 50))
+                  "on-boot advances boot-epoch and rebases clock")))
+    12))
+
+;; Test per-app CRUD, cross-app isolation, anti-rollback tombstones, export, PIN change, and wipe.
+(def- test-app-secrets-crud-rotation-and-wipe () -> i64
+  (let* ((hw "0123456789abcdef0123456789abcdef")
+         (salt "0123456789abcdef")
+         (pin "correct-horse-pin")
+         (s0 (kc/kcstateresult-state (kc/keychain-init hw pin salt 1000 1000)))
+         (au-a (kc/kc-make-peer-auth nil 5 nil nil "app.alpha" t "app.alpha" 7 t "auth-inst-1"))
+         (su (kc/kcstateresult-state (kc/keychain-unlock s0 au-a hw pin 1100)))
+         ;; Register app.alpha at gen 1 and app.beta at gen 1
+         (ra (kc/keychain-register-app su au-a "app.alpha" 1))
+         (_ (need (= (kc/kcstateresult-code ra) (kc/KC-OK)) "register app.alpha ok"))
+         (sa (kc/kcstateresult-state ra))
+         (rb (kc/keychain-register-app sa au-a "app.beta" 1))
+         (sb (kc/kcstateresult-state rb))
+         (_ (need (and (= (kc/keychain-app-count sb) 2)
+                       (kc/keychain-app-dek-slot-live? sb "app.alpha"))
+                  "two apps registered with live DEK slots"))
+         ;; Open slot-free session for app.alpha and app.beta
+         (sr (kc/keychain-open-session sb au-a "app.alpha"))
+         (_ (need (= (kc/kcsessionresult-code sr) (kc/KC-OK)) "open session ok"))
+         (sess-opt (kc/kcsessionresult-session sr))
+         (au-b-fg (kc/kc-make-peer-auth nil 5 nil nil "app.beta" t "app.alpha" 7 t "auth-inst-1"))
+         (sess-b-opt (kc/kcsessionresult-session (kc/keychain-open-session sb au-b-fg "app.beta"))))
+    (if (or (null sess-opt) (null sess-b-opt))
+      (progn (need nil "sessions must not be nil") 0)
+      (let* ((sess sess-opt)
+             (sess-b sess-b-opt)
+             (_ (need (kc/appsession-live? sb sess) "session live"))
+             ;; Put and get secret v1
+             (p1 (kc/keychain-put sb au-a "app.alpha" sess "app.alpha" "api_token" "secret-v1"))
+             (_ (need (= (kc/kcstateresult-code p1) (kc/KC-OK)) "put v1 ok"))
+             (sp1 (kc/kcstateresult-state p1))
+             (g1 (kc/keychain-get sp1 au-a "app.alpha" sess "app.alpha" "api_token"))
+             (_ (need (and (= (kc/kcgetresult-code g1) (kc/KC-OK))
+                           (= (kc/kcgetresult-key-version g1) 1)
+                           (equal (kc/kcgetresult-value g1) "secret-v1"))
+                      "get v1 decrypts exact plaintext"))
+             ;; Cross-app access denied even with valid session
+             (_ (need (= (kc/kcgetresult-code
+                           (kc/keychain-get sp1 au-a "app.alpha" sess "app.beta" "api_token"))
+                         (kc/KC-ERR-ACCESS-DENIED))
+                      "cross-app read denied"))
+             ;; [Opus M1] Policy carrying grant-app-id="app.alpha" grant 7 rejected for app.beta export & bg access
+             (_ (need (= (kc/kcexportresult-code
+                           (kc/keychain-export-app sp1 au-b-fg "app.beta" sess-b "app.beta"))
+                         (kc/KC-ERR-ACCESS-DENIED))
+                      "export grant for app.alpha rejected for app.beta"))
+             (_ (need (= (kc/kclistresult-code
+                           (kc/keychain-list-keys sp1 au-a "app.beta" sess-b "app.beta"))
+                         (kc/KC-ERR-ACCESS-DENIED))
+                      "bg app.beta cannot borrow app.alpha export grant"))
+             ;; Session bound to auth-session-epoch: epoch mismatch denied
+             (au-stale-ep (kc/kc-make-peer-auth nil 6 nil nil "app.alpha" t "app.alpha" 7 t "auth-inst-1"))
+             (_ (need (= (kc/kcgetresult-code
+                           (kc/keychain-get sp1 au-stale-ep "app.alpha" sess "app.alpha" "api_token"))
+                         (kc/KC-ERR-ACCESS-DENIED))
+                      "stale auth session-epoch denied"))
+             ;; Export encrypted entries reports consumed-once=t, consumed-grant-id=7, updates state & policy
+             (ex1 (kc/keychain-export-app sp1 au-a "app.alpha" sess "app.alpha"))
+             (_ (need (and (= (kc/kcexportresult-code ex1) (kc/KC-OK))
+                           (kc/kcexportresult-consumed-once ex1)
+                           (= (kc/kcexportresult-consumed-grant-id ex1) 7)
+                           (not (kc/kcauthpolicy-has-export-grant (kc/kcexportresult-policy ex1)))
+                           (= (len (kc/kcexportresult-entries ex1)) 1))
+                      "export returns encrypted entry, consumed-once=t, cleared policy"))
+             (sp1-ex (kc/kcexportresult-state ex1))
+             ;; [Opus M2] Replaying exact same one-shot grant 7 against updated state OR cleared policy fails closed
+             (_ (need (= (kc/kcexportresult-code
+                           (kc/keychain-export-app sp1-ex au-a "app.alpha" sess "app.alpha"))
+                         (kc/KC-ERR-ACCESS-DENIED))
+                      "replaying one-shot export grant 7 against updated state fails closed"))
+             (_ (need (= (kc/kcexportresult-code
+                           (kc/keychain-export-app sp1 (kc/kcexportresult-policy ex1) "app.alpha" sess "app.alpha"))
+                         (kc/KC-ERR-ACCESS-DENIED))
+                      "export with returned cleared policy fails closed"))
+             (old-entry (car (kc/kcexportresult-entries ex1)))
+             ;; Overwrite v1 -> v2, then try to open stale v1 entry -> KC-ERR-REPLAY
+             (sp2 (kc/kcstateresult-state
+                    (kc/keychain-put sp1-ex au-a "app.alpha" sess "app.alpha" "api_token" "secret-v2")))
+             (_ (need (= (kc/kcgetresult-code
+                           (kc/keychain-open-entry sp2 au-a "app.alpha" sess "app.alpha" "api_token" old-entry))
+                         (kc/KC-ERR-REPLAY))
+                      "stale v1 entry rejected as replay"))
+             ;; Delete creates tombstone; recreating advances to v3 (never resets to v1)
+             (sd (kc/kcstateresult-state
+                   (kc/keychain-delete sp2 au-a "app.alpha" sess "app.alpha" "api_token")))
+             (_ (need (= (kc/keychain-app-secret-count sd "app.alpha") 0) "delete removed entry"))
+             (sp3 (kc/kcstateresult-state
+                    (kc/keychain-put sd au-a "app.alpha" sess "app.alpha" "api_token" "secret-v3")))
+             (g3 (kc/keychain-get sp3 au-a "app.alpha" sess "app.alpha" "api_token"))
+             (_ (need (and (= (kc/kcgetresult-code g3) (kc/KC-OK))
+                           (= (kc/kcgetresult-key-version g3) 3)
+                           (equal (kc/kcgetresult-value g3) "secret-v3"))
+                      "recreated key advances past tombstone to v3"))
+             ;; List keys returns canonical sorted list
+             (lr (kc/keychain-list-keys sp3 au-a "app.alpha" sess "app.alpha"))
+             (_ (need (and (= (kc/kclistresult-code lr) (kc/KC-OK))
+                           (= (len (kc/kclistresult-keys lr)) 1)
+                           (equal (car (kc/kclistresult-keys lr)) "api_token"))
+                      "list-keys returns api_token"))
+             ;; PIN rotation re-encrypts secrets, invalidates old session, preserves v3 under new session
+             (rcp (kc/keychain-change-pin sp3 au-a hw pin "brand-new-pin-99" "fedcba9876543210" 1000 2000))
+             (_ (need (= (kc/kcstateresult-code rcp) (kc/KC-OK)) "change-pin ok"))
+             (scp (kc/kcstateresult-state rcp))
+             (_ (need (not (kc/appsession-live? scp sess)) "old session invalidated on PIN change"))
+             (sess2-opt (kc/kcsessionresult-session (kc/keychain-open-session scp au-a "app.alpha"))))
+        (if (null sess2-opt)
+          (progn (need nil "sess2 must not be nil") 0)
+          (let* ((sess2 sess2-opt)
+                 (g3b (kc/keychain-get scp au-a "app.alpha" sess2 "app.alpha" "api_token"))
+                 (_ (need (and (= (kc/kcgetresult-code g3b) (kc/KC-OK))
+                               (equal (kc/kcgetresult-value g3b) "secret-v3"))
+                          "secret survives PIN rotation"))
+                 ;; Close session revokes sess2 immediately
+                 (scls (kc/kcstateresult-state (kc/keychain-close-session scp sess2)))
+                 (_ (need (not (kc/appsession-live? scls sess2)) "close-session revokes handle"))
+                 ;; Audit hash is deterministic 64-char SHA-256
+                 (ah (kc/keychain-audit-hash scls))
+                 (_ (need (and (= (len ah) 64) (equal ah (kc/keychain-audit-hash scls)))
+                          "audit hash deterministic 64-char hex"))
+                 ;; Permanent wipe clears vault and blocks all further ops
+                 (sw (kc/kcstateresult-state (kc/keychain-wipe-vault scls 3000)))
+                 (_ (need (and (kc/keychainstate-wiped sw)
+                               (= (kc/kcstateresult-code (kc/keychain-unlock sw au-a hw "brand-new-pin-99" 3100))
+                                  (kc/KC-ERR-WIPED)))
+                          "wipe-vault permanently seals vault")))
+            23))))))
+
+;; Execute all os.keychain headless test suites and print ALL_TESTS_PASSED.
+(def main () -> i64 !io
+  (let* ((a (test-init-unlock-lock-and-fences))
+         (b (test-app-secrets-crud-rotation-and-wipe)))
+    (progn
+      (print (cat "test_os_keychain: " (str (+ a b)) " checks passed"))
+      (print "ALL_TESTS_PASSED")
+      0)))

@@ -1,7 +1,9 @@
 #!/usr/bin/env alien-run
 ;;; tests/os/svc/run_os_svc_wasm_test.aln -- Zero-import Wasm32 (-O2) live execution, native-vs-Wasm32
-;;; hash parity, and --caps none verification for all 5 Wave U1 headless OS libraries in lib/os/svc_mods/:
-;;;   os.calendar, os.a11y, os.notifications, os.power_thermal, os.vt100.
+;;; hash parity, and --caps none verification for all 10 Wave U1 + U2 headless OS libraries:
+;;;   Wave U1 (lib/os/svc_mods/): os.calendar, os.a11y, os.notifications, os.power_thermal, os.vt100
+;;;   Wave U2 (lib/os/net_mods/, lib/os/svc_mods/): os.net_policy, os.keychain, os.vfs_cap,
+;;;     os.pkg_sandbox, os.comms_store.
 ;;;
 ;;; Verifies for every module:
 ;;;   1. Native x86-64 `--caps none --check-only` succeeds.
@@ -91,9 +93,87 @@
        "      (mix56-loop s (fx+ i 1) n x1 x2))))\n"
        "(def- mix56 ((s str)) -> i64 (mix56-loop s 0 (len s) 2166136261 2463534242))\n"))
 
-;; Shared pure driver core source for each module (exposes smoke-val, hash-val, sha56-val).
+;; Resolve library source path for each Wave U1 / Wave U2 module name.
+(def- module-src-path ((name str)) -> str
+  (if (equal name "net_policy")
+    "lib/os/net_mods/net_policy.aln"
+    (cat "lib/os/svc_mods/" name ".aln")))
+
+;; Shared pure driver core source for Wave U2 modules (exposes u1-smoke, u1-hash, u1-sha56).
+(def- driver-core-u2 ((name str)) -> str
+  (cond
+    ((equal name "net_policy")
+     (cat "(import os.net_policy :as np)\n"
+          (digest-mix-src)
+          "(def- run-state () -> np/NetPolicyState\n"
+          "  (let* ((s0 (np/netresult-state (np/net-set-wifi (np/net-init) (np/WIFI-CONNECTED))))\n"
+          "         (s1 (np/netresult-state (np/net-register-app s0 \"app.w\" (np/CAP-NET-ALL) 4096 t (list \"*.example.com\"))))\n"
+          "         (au (np/make-netauthpolicy nil nil nil \"app.w\" t \"app.w\" 10 t 1 1 1))\n"
+          "         (rq (np/make-netconnectreq \"app.w\" (np/DIR-OUTBOUND) t nil 256 \"api.example.com\" 443 \"93.184.216.34\" 0)))\n"
+          "    (np/netauthresult-state (np/net-commit-with-auth s1 au rq))))\n"
+          "(def u1-smoke () -> i64 (let ((st (run-state))) (fx+ (np/net-active-conn-count st) (len (np/net-policy-sha256 st)))))\n"
+          "(def u1-hash () -> i64 (np/net-policy-hash (run-state)))\n"
+          "(def u1-sha56 () -> i64 (mix56 (np/net-policy-sha256 (run-state))))\n"))
+    ((equal name "keychain")
+     (cat "(import os.keychain :as kc)\n"
+          (digest-mix-src)
+          "(def- run-audit () -> str\n"
+          "  (let* ((hw \"0123456789abcdef0123456789abcdef\")\n"
+          "         (au (kc/kc-make-peer-auth nil 1 nil nil \"app.k\" t \"app.k\" 1 nil \"wasm-auth\"))\n"
+          "         (s0 (kc/kcstateresult-state (kc/keychain-init hw \"pin-wasm-1234\" \"0123456789abcdef\" 1000 1000)))\n"
+          "         (s1 (kc/kcstateresult-state (kc/keychain-unlock s0 au hw \"pin-wasm-1234\" 1100)))\n"
+          "         (s2 (kc/kcstateresult-state (kc/keychain-register-app s1 au \"app.k\" 1)))\n"
+          "         (ss (kc/kcsessionresult-session (kc/keychain-open-session s2 au \"app.k\"))))\n"
+          "    (if (null ss) \"\" (kc/keychain-audit-hash (kc/kcstateresult-state (kc/keychain-put s2 au \"app.k\" ss \"app.k\" \"k1\" \"val-1\"))))))\n"
+          "(def u1-smoke () -> i64 (len (run-audit)))\n"
+          "(def u1-hash () -> i64 (mix56 (run-audit)))\n"
+          "(def u1-sha56 () -> i64 (mix56 (cat \"KC|\" (run-audit))))\n"))
+    ((equal name "vfs_cap")
+     (cat "(import os.vfs_cap :as vfs)\n"
+          (digest-mix-src)
+          "(def- run-state () -> vfs/VfsState\n"
+          "  (let* ((pol (vfs/make-vfsauthpolicy nil nil 1 1 \"app.notes\" nil))\n"
+          "         (cap (vfs/vfs-mint-app-cap \"c1\" \"app.notes\" \"/apps/notes\" t 65536 32 pol))\n"
+          "         (st0 (vfs/vfs-provision-app-root (vfs/vfs-init) \"app.notes\")))\n"
+          "    (vfs/vfsresult-state (vfs/vfs-write st0 pol cap \"/apps/notes/w.txt\" \"wasm-ok\"))))\n"
+          "(def u1-smoke () -> i64 (len (vfs/vfs-tree-digest (run-state))))\n"
+          "(def u1-hash () -> i64 (vfs/vfs-state-hash (run-state)))\n"
+          "(def u1-sha56 () -> i64 (mix56 (vfs/vfs-tree-digest (run-state))))\n"))
+    ((equal name "pkg_sandbox")
+     (cat "(import result :as res)\n"
+          "(import crypto :as c)\n"
+          "(import os.pkg_sandbox :as pkg)\n"
+          (digest-mix-src)
+          "(def- run-reg () -> pkg/PkgRegistry\n"
+          "  (let* ((sd \"0123456789abcdef0123456789abcdef\")\n"
+          "         (pk (res/ok-val (c/ed25519-public-key sd)))\n"
+          "         (r1 (pkg/pkgopresult-registry (pkg/pkg-keyring-add (pkg/pkg-registry-init) \"p1\" pk \"P\")))\n"
+          "         (m (pkg/make-pkgmanifest \"com.ex.w\" 1 1 (pkg/PKG-CAP-NETWORK) 4096 (pkg/pkg-payload-sha256-hex \"bin\") \"p1\"))\n"
+          "         (sig (res/ok-val (pkg/pkg-sign-manifest-ed25519 sd m)))\n"
+          "         (r2 (pkg/pkgopresult-registry (pkg/pkg-install r1 (pkg/pkg-manifest-encode m) \"bin\" sig)))\n"
+          "         (pol (pkg/make-pkgauthpolicy nil nil 1 1 (list (pkg/make-pkgauthgrant 7 \"com.ex.w\" (pkg/PKG-AUTH-CAP-NETWORK) 1 1 t)))))\n"
+          "    (pkg/pkgopresult-registry (pkg/pkg-grant-cap r2 pol \"com.ex.w\" (pkg/PKG-CAP-NETWORK) 7 1))))\n"
+          "(def u1-smoke () -> i64 (let ((r (run-reg))) (fx+ (pkg/pkg-installed-count r) (len (pkg/pkg-registry-hash r)))))\n"
+          "(def u1-hash () -> i64 (pkg/pkg-registry-hash-56 (run-reg)))\n"
+          "(def u1-sha56 () -> i64 (mix56 (pkg/pkg-registry-hash (run-reg))))\n"))
+    (t
+     (cat "(import os.comms_store :as cs)\n"
+          (digest-mix-src)
+          "(def- run-state () -> cs/CommsStore\n"
+          "  (let* ((s0 (cs/commsresult-store (cs/comms-store-init-with-key-salt \"0123456789abcdef0123456789abcdef\" \"abcdef0123456789\")))\n"
+          "         (s1 (cs/commsresult-store (cs/comms-contact-create s0 (cs/CAP-ALL) \"Alice\" \"+15552342001\" \"\" 1000)))\n"
+          "         (s2 (cs/commsresult-store (cs/comms-message-send s1 (cs/CAP-ALL) \"+15552342001\" \"Hello Wasm\" 1010))))\n"
+          "    (cs/comms-sync-policy s2 nil nil)))\n"
+          "(def u1-smoke () -> i64 (let ((st (run-state))) (fx+ (len (cs/commsstore-threads st)) (len (cs/comms-store-replay-sha256 st)))))\n"
+          "(def u1-hash () -> i64 (cs/comms-store-replay-hash (run-state)))\n"
+          "(def u1-sha56 () -> i64 (mix56 (cs/comms-store-replay-sha256 (run-state))))\n"))))
+
+;; Shared pure driver core source for each Wave U1 / Wave U2 module (exposes smoke-val, hash-val, sha56-val).
 (def- driver-core-src ((name str)) -> str
   (cond
+    ((or (equal name "net_policy") (equal name "keychain") (equal name "vfs_cap")
+         (equal name "pkg_sandbox") (equal name "comms_store"))
+     (driver-core-u2 name))
     ((equal name "calendar")
      (cat "(import os.calendar :as cal)\n"
           (digest-mix-src)
@@ -166,7 +246,12 @@
     ((equal name "a11y") 64)
     ((equal name "notifications") 65)
     ((equal name "power_thermal") 109)
-    (t 66)))
+    ((equal name "vt100") 66)
+    ((equal name "net_policy") 65)
+    ((equal name "keychain") 64)
+    ((equal name "vfs_cap") 64)
+    ((equal name "pkg_sandbox") 65)
+    (t 65)))
 
 ;; Pure --caps none Wasm32 export-c driver source for module name.
 (def- wasm-driver-src ((name str)) -> str
@@ -202,6 +287,7 @@
        "  const sm = e.u1_smoke();\n"
        "  const hs = e.u1_hash();\n"
        "  const sh = e.u1_sha56();\n"
+       "  if (hs === sh) { console.error('u1_hash and u1_sha56 must be distinct channels'); process.exit(5); }\n"
        "  console.log('PARITY:' + sm.toString() + ':' + hs.toString() + ':' + sh.toString());\n"
        "})().catch((err) => { console.error(err); process.exit(1); });\n"))
 
@@ -225,7 +311,7 @@
 ;; and native-vs-Wasm32 Node.js execution + bit-exact hash/SHA-256 parity for one module.
 (def- check-one-module ((alien str) (node-bin (? str)) (runner-js str)
                         (td str) (name str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((src (cat "lib/os/svc_mods/" name ".aln"))
+  (let* ((src (module-src-path name))
          (lib-wasm (cat td "/" name "_lib.wasm"))
          (drv-src (cat td "/" name "_drv.aln"))
          (nat-src (cat td "/" name "_nat.aln"))
@@ -268,7 +354,7 @@
                       (str lib-sz) " B, live=" (str drv-sz) " B (imports=0); Node.js " wasm-par))
           t)))))
 
-;; Run all 5 module checks inside an isolated temporary directory and clean up.
+;; Run all ten module checks inside an isolated temporary directory and clean up.
 (def- run-all ((alien str) (node-bin (? str)) (runner-js str) (td str)
                (mods (list str))) -> i64 (!io !fs !fs-ro !exec !try)
   (if (null mods)
@@ -277,7 +363,7 @@
       (check-one-module alien node-bin runner-js td (car mods))
       (run-all alien node-bin runner-js td (cdr mods)))))
 
-;; CLI entrypoint for zero-import Wasm32 compilation + live Node.js parity verification of all 5 modules.
+;; CLI entrypoint for zero-import Wasm32 compilation + live Node.js parity verification of all ten modules.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((alien (if (sh/file-p "build/alien") "build/alien" "alien"))
          (node-bin (find-node))
@@ -285,7 +371,8 @@
          (_ (need (stringp td) "mktemp-dir failed"))
          (runner-js (cat td "/run_wasm.js"))
          (_js (need (sh/write-atomic runner-js (node-runner-js) nil) "write runner js failed"))
-         (mods (list "calendar" "a11y" "notifications" "power_thermal" "vt100"))
+         (mods (list "calendar" "a11y" "notifications" "power_thermal" "vt100"
+                     "net_policy" "keychain" "vfs_cap" "pkg_sandbox" "comms_store"))
          (r (xa-try (lambda () (run-all alien node-bin runner-js td mods))))
          (_rm (sh/rm-rf td)))
     (if (eq (at r 0) 'ok)
