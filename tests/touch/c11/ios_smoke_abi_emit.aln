@@ -1,185 +1,114 @@
 #!/usr/bin/env alien-run
-;;; tests/touch/c11/ios_smoke_abi_emit.aln -- Emits a razor-thin C11 boundary forwarder
-;;; (zero test logic) for Pure-Alien tests/touch/c11/test_ios_smoke.aln:
-;;;   - Opaque AmMockUIKit / AmMockView / AmPw / AmSlabConfig field accessors
-;;;   - By-value AMUIKitOps host constructors and direct mock-ops forwarders
-;;;   - Real foreign pthread trampoline for am_ios_host_send_tap owner-thread guard
+;;; tests/touch/c11/ios_smoke_abi_emit.aln -- Emits the C11 file that the iOS smoke test links.
+;;;
+;;; test_ios_smoke.aln reads and writes the mock, the patch writer, the slab config, the patch envelope and the mock
+;;; callbacks directly, and calls the patch writer and the host with their real signatures. The offsets, sizes,
+;;; constants and signatures for that come from touch_abi.aln, and this program turns every row of the structs,
+;;; constants and functions that the test uses into a static assertion. The runner compiles the emitted C in the same
+;;; compiler invocation as the core and the iOS adapter in each of its dev, release, ASan+UBSan and trapping-UBSan
+;;; programs, so a layout or a signature that differs under those flags fails that program's own build.
+;;;
+;;; What stays in C is what needs a C compiler: AMUIKitOps, which am_mock_uikit_ops returns by value, the addresses
+;;; of the slab preset constants, and a foreign pthread entry for the owner-thread guard.
 
-;; Return Part 1 of the C11 boundary forwarder: headers, allocators, host constructors, and pthread trampoline.
-(def- abi-shim-part1 () -> str
-  (string-join
-    (list
-      "#include \"AMUIKitMockRuntime.h\""
-      "#include <pthread.h>"
-      "#include <stdlib.h>"
-      "typedef int (*IosSmokeSetFrameFn)(void *, uint32_t, int32_t, int32_t, int32_t, int32_t);"
-      "static IosSmokeSetFrameFn g_ios_smoke_mock_set_frame = NULL;"
-      "void *ios_smoke_mock_alloc(void) { return calloc(1U, sizeof(AmMockUIKit)); }"
-      "void ios_smoke_mock_free(void *m) { free(m); }"
-      "AmIosHost *ios_smoke_host_create(AmMockUIKit *m) {"
-      "  AMUIKitOps o = am_mock_uikit_ops();"
-      "  return am_ios_host_create(0U, &o, m);"
-      "}"
-      "AmIosHost *ios_smoke_host_create_cfg(AmMockUIKit *m, const AmSlabConfig *cfg) {"
-      "  AMUIKitOps o = am_mock_uikit_ops();"
-      "  return am_ios_host_create_with_config(0U, &o, m, cfg);"
-      "}"
-      "AmIosHost *ios_smoke_host_create_cfg_prof(uint32_t prof, AmMockUIKit *m, const AmSlabConfig *cfg) {"
-      "  AMUIKitOps o = am_mock_uikit_ops();"
-      "  return am_ios_host_create_with_config_profile(prof, 0U, &o, m, cfg);"
-      "}"
-      "AmIosHost *ios_smoke_host_create_frame_cb(AmMockUIKit *m, IosSmokeSetFrameFn cb) {"
-      "  AMUIKitOps o = am_mock_uikit_ops();"
-      "  g_ios_smoke_mock_set_frame = o.set_frame;"
-      "  o.set_frame = cb;"
-      "  return am_ios_host_create(0U, &o, m);"
-      "}"
-      "int32_t ios_smoke_mock_orig_set_frame(void *ctx, uint32_t id, int32_t x, int32_t y, int32_t w, int32_t h) {"
-      "  return g_ios_smoke_mock_set_frame ? g_ios_smoke_mock_set_frame(ctx, id, x, y, w, h) : AM_ERR_INVALID;"
-      "}"
-      "int32_t ios_smoke_ops_create_view(AmMockUIKit *m, uint32_t id, uint32_t kind) {"
-      "  AMUIKitOps o = am_mock_uikit_ops();"
-      "  return o.create_view(m, id, (AmViewKind)kind);"
-      "}"
-      "int32_t ios_smoke_ops_set_prop_i32(AmMockUIKit *m, uint32_t id, uint32_t prop, int32_t val) {"
-      "  AMUIKitOps o = am_mock_uikit_ops();"
-      "  return o.set_prop_i32(m, id, (uint16_t)prop, val);"
-      "}"
-      "int32_t ios_smoke_ops_unset_prop(AmMockUIKit *m, uint32_t id, uint32_t prop) {"
-      "  AMUIKitOps o = am_mock_uikit_ops();"
-      "  return o.unset_prop(m, id, (uint16_t)prop);"
-      "}"
-      "int32_t ios_smoke_apply_patch(AmIosHost *h, const uint8_t *b, uint32_t n, uint32_t gen, int32_t *out_reset) {"
-      "  AmPatchEnvelope e = {.patch_bytes = b, .patch_len = n, .measure_env_gen = gen};"
-      "  bool r = false;"
-      "  int rc = am_ios_host_apply_patch(h, &e, &r);"
-      "  if (out_reset) *out_reset = r ? 1 : 0;"
-      "  return rc;"
-      "}"
-      "int32_t ios_smoke_get_scroll_state(const AmIosHost *h, uint32_t nid, uint64_t *inc, uint32_t *gen,"
-      "                                   uint32_t *jmp, int64_t *py, int32_t *hp) {"
-      "  bool b = false;"
-      "  int rc = am_ios_host_get_scroll_state(h, nid, inc, gen, jmp, py, hp ? &b : NULL);"
-      "  if (hp) *hp = b ? 1 : 0;"
-      "  return rc;"
-      "}"
-      "typedef struct { AmIosHost *host; uint32_t nid, hid, ep, ts; int result; } IosSmokeThrCall;"
-      "static void *ios_smoke_wrong_thread_entry(void *arg) {"
-      "  IosSmokeThrCall *call = (IosSmokeThrCall *)arg;"
-      "  call->result = am_ios_host_send_tap(call->host, call->nid, call->hid, call->ep, call->ts);"
-      "  return NULL;"
-      "}"
-      "int32_t ios_smoke_wrong_thread_tap(AmIosHost *h, uint32_t nid, uint32_t hid, uint32_t ep, uint32_t ts) {"
-      "  IosSmokeThrCall *call = (IosSmokeThrCall *)calloc(1U, sizeof(*call));"
-      "  if (!call) return -7;"
-      "  call->host = h; call->nid = nid; call->hid = hid; call->ep = ep; call->ts = ts; call->result = AM_OK;"
-      "  pthread_t th;"
-      "  if (pthread_create(&th, NULL, ios_smoke_wrong_thread_entry, call) != 0) { free(call); return -999; }"
-      "  if (pthread_join(th, NULL) != 0) abort();"
-      "  int32_t rc = call->result;"
-      "  free(call);"
-      "  return rc;"
-      "}")
-    "\n"))
+(import touch_abi :only (abi-table))
 
-;; Return Part 2 of the C11 boundary forwarder: opaque AmPw, AmSlabConfig, AmMockUIKit, and AmMockView accessors.
-(def- abi-shim-part2 () -> str
-  (string-join
-    (list
-      "uint64_t ios_smoke_pw_sizeof(void) { return (uint64_t)sizeof(AmPw); }"
-      "uint32_t ios_smoke_pw_len(const AmPw *w) { return w->len; }"
-      "void ios_smoke_pw_finish(AmPw *w, uint32_t fl, uint32_t ve, uint32_t sq) { am_pw_finish(w, (uint16_t)fl, ve, sq); }"
-      "void ios_smoke_pw_create(AmPw *w, uint32_t id, uint32_t k) { am_pw_create(w, id, (uint8_t)k); }"
-      "void ios_smoke_pw_present_begin(AmPw *w, uint32_t d, uint32_t tot) { am_pw_present_begin(w, (uint8_t)d, tot); }"
-      "void ios_smoke_pw_present_entry(AmPw *w, uint32_t sid, uint32_t rid, uint32_t pk, const uint8_t *t, uint32_t tl) {"
-      "  am_pw_present_entry(w, sid, rid, (uint8_t)pk, t, (uint16_t)tl);"
-      "}"
-      "void ios_smoke_pw_set_i32(AmPw *w, uint32_t id, uint32_t prop, int32_t v) { am_pw_set_i32(w, id, (uint16_t)prop, v); }"
-      "void ios_smoke_pw_set_str(AmPw *w, uint32_t id, uint32_t prop, const uint8_t *s, uint32_t n) {"
-      "  am_pw_set_str(w, id, (uint16_t)prop, s, (uint16_t)n);"
-      "}"
-      "void ios_smoke_pw_bind(AmPw *w, uint32_t id, uint32_t ek, uint32_t hid) { am_pw_bind(w, id, (uint8_t)ek, hid); }"
-      "uint64_t ios_smoke_slab_sizeof(void) { return (uint64_t)sizeof(AmSlabConfig); }"
-      "const AmSlabConfig *ios_smoke_slab_preset(int32_t id) { return id == 0 ? &AM_SLAB_COMPACT : &AM_SLAB_FEED; }"
-      "void ios_smoke_slab_set_tree_snap(AmSlabConfig *c, uint32_t v) { c->tree_snapshot_bytes = v; }"
-      "uint32_t ios_smoke_mock_u32(const AmMockUIKit *m, int32_t id) {"
-      "  switch (id) {"
-      "    case 0: return m->root_id;"
-      "    case 1: return m->mutation_calls;"
-      "    case 2: return m->live_count;"
-      "    case 3: return (uint32_t)m->presentation_depth;"
-      "    case 4: return m->present_order;"
-      "    case 5: return m->last_insert_order;"
-      "    case 6: return m->last_frame_order;"
-      "    case 7: return m->destroy_host_on_next_set_frame ? 1U : 0U;"
-      "    default: return 0U;"
-      "  }"
-      "}"
-      "const uint8_t *ios_smoke_mock_pres_title(const AmMockUIKit *m, uint32_t idx, uint32_t *out_len) {"
-      "  if (idx >= AM_IOS_MAX_PRESENT_DEPTH) { *out_len = 0U; return NULL; }"
-      "  *out_len = m->presentation[idx].title_len;"
-      "  return m->presentation[idx].title_utf8;"
-      "}"
-      "void ios_smoke_mock_set_fail_n(AmMockUIKit *m, uint32_t n) { m->fail_on_mutation_n = n; }"
-      "void ios_smoke_mock_set_reentrant(AmMockUIKit *m, AmIosHost *h, bool destroy_on_frame) {"
-      "  m->host_for_reentrant_destroy = h;"
-      "  m->destroy_host_on_next_set_frame = destroy_on_frame;"
-      "}"
-      "AmIosHost *ios_smoke_mock_reentrant_host(const AmMockUIKit *m) { return m->host_for_reentrant_destroy; }"
-      "int64_t ios_smoke_view_i64(const AmMockView *v, int32_t id) {"
-      "  if (!v) return 0;"
-      "  switch (id) {"
-      "    case 0: return (int64_t)v->node_id;"
-      "    case 1: return (int64_t)v->kind;"
-      "    case 2: return (int64_t)v->child_count;"
-      "    case 3: return (int64_t)v->x_q4;"
-      "    case 4: return (int64_t)v->y_q4;"
-      "    case 5: return (int64_t)v->w_q4;"
-      "    case 6: return (int64_t)v->h_q4;"
-      "    case 7: return (int64_t)v->bg_rgba;"
-      "    case 8: return (int64_t)v->fg_rgba;"
-      "    case 9: return (int64_t)v->font_size_q4;"
-      "    case 10: return (int64_t)v->text_len;"
-      "    case 11: return (int64_t)v->tap_handler_id;"
-      "    case 12: return (int64_t)v->tap_view_epoch;"
-      "    case 13: return (int64_t)v->total;"
-      "    case 14: return (int64_t)v->first;"
-      "    case 15: return (int64_t)v->end;"
-      "    case 16: return (int64_t)v->scroll_gen;"
-      "    case 17: return (int64_t)v->item_h_q4;"
-      "    case 18: return v->content_h_q4;"
-      "    case 19: return v->logical_base_y_q4;"
-      "    case 20: return v->window_origin_y_q4;"
-      "    case 21: return v->scroll_y_q4;"
-      "    default: return 0;"
-      "  }"
-      "}"
-      "uint32_t ios_smoke_view_child(const AmMockView *v, uint32_t idx) {"
-      "  return (v && idx < AM_MOCK_MAX_CHILDREN) ? v->children[idx] : 0U;"
-      "}"
-      "int32_t ios_smoke_view_prop(const AmMockView *v, uint32_t prop) {"
-      "  return (v && prop <= AM_PROP_FOCUSED) ? v->props[prop] : 0;"
-      "}"
-      "uint32_t ios_smoke_view_handler(const AmMockView *v, uint32_t ev) {"
-      "  return (v && ev <= AM_EV_KIND_MAX_UI) ? v->handlers[ev] : 0U;"
-      "}"
-      "uint32_t ios_smoke_view_handler_epoch(const AmMockView *v, uint32_t ev) {"
-      "  return (v && ev <= AM_EV_KIND_MAX_UI) ? v->handler_epoch[ev] : 0U;"
-      "}"
-      "const uint8_t *ios_smoke_view_text(const AmMockView *v, uint32_t *out_len) {"
-      "  if (!v) { *out_len = 0U; return NULL; }"
-      "  *out_len = v->text_len;"
-      "  return v->text;"
-      "}"
-      "")
-    "\n"))
+;; f of every element of xs, and all elements of the lists that f gives.
+(def- each ((f (fn (any) any)) (xs (list any))) -> (list any) (if (null xs) nil (cons (f (car xs)) (each f (cdr xs)))))
+(def- each-of ((f (fn (any) (list any))) (xs (list any))) -> (list any)
+  (if (null xs) nil (append (f (car xs)) (each-of f (cdr xs)))))
 
-;; CLI entrypoint: write the C11 boundary forwarder to the requested scratch path.
+;; C spelling of a table type. The emitted C defines u8 and the like, as touch_test_abi.c does.
+(def- c-type ((x any)) -> str
+  (cond
+    ((stringp x) x)
+    ((not (pairp x)) (cond ((eq x 'size) "size_t") ((eq x 'f64) "double") (t (str x))))
+    ((eq (car x) 'enum) (nth 1 x))
+    ((eq (car x) '*) (let ((to (c-type (nth 1 x)))) (cat to (if (equal (sub to (fx- (len to) 1) (len to)) "*") "*" " *"))))
+    ((eq (car x) '*c) (cat "const " (c-type (nth 1 x)) " *"))
+    ((eq (car x) 'fn) (cat (c-type (nth 1 x)) " (*)(" (c-types (cddr x)) ")"))
+    (t (error (cat "ios_smoke_abi_emit: unknown type " (str x))))))
+(def- c-types ((xs (list any))) -> str (string-join (each c-type xs) ", "))
+
+;; The row of xs named n, and the rows of xs that names picks, in that order.
+(def- named ((n any) (xs (list any))) -> any
+  (cond ((null xs) (error (cat "ios_smoke_abi_emit: no row " (str n)))) ((equal (car (car xs)) n) (car xs))
+        (t (named n (cdr xs)))))
+(def- picked ((names (list any)) (xs (list any))) -> (list any) (each (lambda ((n any)) -> any (named n xs)) names))
+
+;; One assertion line, and the assertions of a struct row (its size, then each member, with an enum member's size
+;; beside it), a constant row and a function row.
+(def- assertion ((macro str) (args (list any))) -> str (cat macro "(" (string-join args ", ") ")"))
+(def- struct-lines ((r any)) -> (list any)
+  (let ((name (car r)))
+    (cons (assertion "S" (list name (str (nth 2 r))))
+          (each-of
+            (lambda ((m any)) -> (list any)
+              (let ((ty (nth 2 m)))
+                (cons (assertion "M" (list name (car m) (str (nth 1 m)) (c-type ty)))
+                      (if (and (pairp ty) (eq (car ty) 'enum)) (list (assertion "S" (list (nth 1 ty) "4"))) nil))))
+            (cddr (cdr r))))))
+(def- const-line ((r any)) -> any (assertion "C" (list (car r) (str (nth 2 r)))))
+(def- fn-line ((r any)) -> any (assertion "FN" (list (car r) (c-types (cddr r)))))
+
+;; Assertions for everything that test_ios_smoke.aln reaches by offset or calls through a table signature. A struct
+;; brings all of its members, so a field that the test starts using later is already asserted here.
+(def- assertions ((tb any)) -> (list any)
+  (append (each-of struct-lines (picked '("AmSlabConfig" "AmPw" "AmPatchEnvelope" "AmMockUIKit" "AmMockView"
+                                          "AmIosPresentation" "AMUIKitOps")
+                                         (nth 0 tb)))
+          (each const-line (picked '("AM_ERR_INVALID" "AM_IOS_MAX_PRESENT_DEPTH" "AM_MOCK_MAX_CHILDREN"
+                                     "AM_EV_KIND_MAX_UI" "AM_PROP_FOCUSED" "sizeof(void *)" "sizeof(bool)")
+                                   (nth 1 tb)))
+          (each fn-line (picked '("am_pw_finish" "am_pw_create" "am_pw_present_begin" "am_pw_present_entry"
+                                  "am_pw_set_i32" "am_pw_set_str" "am_pw_bind" "am_ios_host_create"
+                                  "am_ios_host_create_with_config" "am_ios_host_create_with_config_profile"
+                                  "am_ios_host_apply_patch" "am_ios_host_get_scroll_state")
+                                (nth 2 tb)))))
+
+;; The C that needs a C compiler: the assertion macros, AMUIKitOps by value, the slab preset addresses, and the
+;; foreign thread that must see am_ios_host_send_tap reject a caller that does not own the host.
+(def- boundary-head () -> (list str)
+  (list
+    "#include \"AMUIKitMockRuntime.h\""
+    "#include <pthread.h>"
+    "#include <stddef.h>"
+    "#include <stdlib.h>"
+    "typedef uint8_t u8; typedef uint16_t u16; typedef uint32_t u32; typedef uint64_t u64;"
+    "typedef int16_t i16; typedef int32_t i32; typedef int64_t i64;"
+    "#define S(t, n) _Static_assert(sizeof(t) == (n), \"sizeof \" #t);"
+    "#define M(t, m, o, ...) _Static_assert(offsetof(t, m) == (o) && _Generic(((t *)0)->m, __VA_ARGS__: 1, default: 0), #t \".\" #m);"
+    "#define FN(f, r, ...) _Static_assert(_Generic(&f, r (*)(__VA_ARGS__): 1, default: 0), #f);"
+    "#define C(e, v) _Static_assert((e) == (v), #e);"))
+(def- boundary-tail () -> (list str)
+  (list
+    "void ios_smoke_mock_ops(AMUIKitOps *o) { *o = am_mock_uikit_ops(); }"
+    "const AmSlabConfig *ios_smoke_slab_preset(int32_t id) { return id == 0 ? &AM_SLAB_COMPACT : &AM_SLAB_FEED; }"
+    "typedef struct { AmIosHost *host; uint32_t nid, hid, ep, ts; int result; } IosSmokeThrCall;"
+    "static void *ios_smoke_wrong_thread_entry(void *arg) {"
+    "  IosSmokeThrCall *call = (IosSmokeThrCall *)arg;"
+    "  call->result = am_ios_host_send_tap(call->host, call->nid, call->hid, call->ep, call->ts);"
+    "  return NULL;"
+    "}"
+    "int32_t ios_smoke_wrong_thread_tap(AmIosHost *h, uint32_t nid, uint32_t hid, uint32_t ep, uint32_t ts) {"
+    "  IosSmokeThrCall *call = (IosSmokeThrCall *)calloc(1U, sizeof(*call));"
+    "  if (!call) return -7;"
+    "  call->host = h; call->nid = nid; call->hid = hid; call->ep = ep; call->ts = ts; call->result = AM_OK;"
+    "  pthread_t th;"
+    "  if (pthread_create(&th, NULL, ios_smoke_wrong_thread_entry, call) != 0) { free(call); return -999; }"
+    "  if (pthread_join(th, NULL) != 0) abort();"
+    "  int32_t rc = call->result;"
+    "  free(call);"
+    "  return rc;"
+    "}"
+    ""))
+
+;; CLI entrypoint: write the assertions and the C boundary to the requested scratch path.
 (def xa-cli-main () -> i64 (!io !fs)
   (let ((args (cdr (sys-argv))))
     (if (fx= (len args) 1)
       (progn
-        (write-file (car args) (cat (abi-shim-part1) "\n" (abi-shim-part2)))
+        (write-file (car args) (string-join (append (boundary-head) (assertions (abi-table)) (boundary-tail)) "\n"))
         0)
       (progn
         (print-err "usage: ios_smoke_abi_emit.aln <out.c>")
