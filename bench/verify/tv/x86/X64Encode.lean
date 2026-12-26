@@ -1,14 +1,16 @@
--- @alien-proof: design-model-only
--- This file does not detect regressions in shipped .aln code.
--- Tests under tests/tv/ run its definitions on real compiler output. That is a separate check, not one made here.
+-- @alien-proof: pinned-model
+-- @alien-diff-harness: tests/tv/tv_x86_model_test.aln
 /-
   X64Encode.lean -- Clean-room Lean 4.36.0 (Init-only) canonical x86-64 encoder and
   bidirectional canonical round-trip proofs (`decode_encode_roundtrip` and
   `encode_decode_canonical`).
 
-  Matches `src/xa_ir_asm_enc.aln` byte-for-byte across all 107 Tier-1 opcodes, 5 streaming
+  Modeled after `src/ir/xa_ir_asm_enc.aln` across all 108 Tier-1 opcodes, 5 streaming
   fusions, 2 width narrowings, streaming `movzx32`/`bt-ri`/`cmp-mi`, and all 10 canonical
-  Intel 1..10-byte alignment NOPs.
+  Intel 1..10-byte alignment NOPs; live compiler-vs-model byte parity is checked in
+  `tests/tv/tv_x86_model_test.aln` (Leg 1B on all 7 `cmpRM64` forms + `ret`, Leg 2 on
+  `alien-ir-verify --check-encoder` + 52 pos / 8 neg edge cases + `objdump`, and Leg 3 on
+  unmodified compiled real ELFs).
 
   Design inspired by anthropics/rattle (https://github.com/anthropics/rattle, Anthropic PBC,
   Apache-2.0); implemented 100% clean-room from scratch.
@@ -606,6 +608,7 @@ def encodeInstRaw : X64Inst → List UInt8
   | .cqo => [0x48, 0x99]
   | .unary64 op src => [packRex true false false src.hi, 0xF7, packModRM 3#2 (encodeUnary64Ext op) src.lo]
   | .aluIdxMR64 op addr src => [packRex true src.hi addr.idx.hi addr.base.hi, encodeRmwAluOp op] ++ encodeSibDispTail src.lo addr
+  | .cmpRM64 reg addr => [packRex true reg.hi false addr.base.hi, 0x3B] ++ encodeBaseDispTail reg.lo addr
   | .cmpRipRM reg disp => [packRex true reg.hi false false, 0x3B, packModRM 0#2 reg.lo 5#3] ++ encodeU32LE disp
   | .cmpRipMR disp reg => [packRex true reg.hi false false, 0x39, packModRM 0#2 reg.lo 5#3] ++ encodeU32LE disp
   | .cmpMI64_i8 addr imm => [packRex true false false addr.base.hi, 0x83] ++ encodeBaseDispTail 7#3 addr ++ [encodeU8 imm]
@@ -1433,10 +1436,15 @@ private theorem dW1_rmw (op : RmwAluOp) (rx : Rex) (mrmB : UInt8) (t : List UInt
       | _ => none := by
   rw [dW1_rmw_raw]; simp only [hm, Bool.false_eq_true, ↓reduceIte]
   rcases decodeMemTail rx.x rx.b (mrmB :: t) with _ | ⟨_, _ | _, _, _⟩ <;> rfl
-private theorem dW1_3B (rx : Rex) (mrmB d0 d1 d2 d3 : UInt8) (t : List UInt8) :
-    decodeRexW1 rx (0x3B :: mrmB :: d0 :: d1 :: d2 :: d3 :: t) =
+private theorem dW1_3B (rx : Rex) (mrmB : UInt8) (t : List UInt8) :
+    decodeRexW1 rx (0x3B :: mrmB :: t) =
       let m := unpackModRM mrmB
-      if !rx.x && !rx.b && m.mod == 0#2 && m.rm == 5#3 then some (.cmpRipRM (Reg64.ofHiLo rx.r m.reg) (decodeU32LE d0 d1 d2 d3), 7) else none := rfl
+      if m.mod == 0#2 && m.rm == 5#3 then
+        if rx.x || rx.b then none
+        else match t with | d0 :: d1 :: d2 :: d3 :: _ => some (.cmpRipRM (Reg64.ofHiLo rx.r m.reg) (decodeU32LE d0 d1 d2 d3), 7) | _ => none
+      else match decodeMemTail rx.x rx.b (mrmB :: t) with
+        | some (regLo, .baseDisp a, mLen, _) => if rx.x then none else some (.cmpRM64 (Reg64.ofHiLo rx.r regLo) a, 2 + mLen)
+        | _ => none := rfl
 private theorem dW1_39_rip (rx : Rex) (mrmB d0 d1 d2 d3 : UInt8) (t : List UInt8)
     (hm : (unpackModRM mrmB).mod = 0#2) (hrm : (unpackModRM mrmB).rm = 5#3) :
     decodeRexW1 rx (0x39 :: mrmB :: d0 :: d1 :: d2 :: d3 :: t) =
@@ -1845,6 +1853,11 @@ theorem decode_encode_roundtrip_append (ins : X64Inst) (bs tail : List UInt8)
       simp only [encodeInstRaw, List.cons_append, List.nil_append, List.length_cons]
       rw [rexW1_decode, hEq, dW1_rmw _ _ _ _ hNe3, ← hEq, decodeMemTail_encodeSibDisp _ _ hWf.1]
       simp [hWf.2, Reg64.ofHiLo_hi_lo]; omega
+    | cmpRM64 reg addr =>
+      obtain ⟨m, r, hEq, _, hNotRip⟩ := decodeBaseDispTail_head_info reg.lo addr tail
+      simp only [encodeInstRaw, List.cons_append, List.nil_append, List.length_cons]
+      rw [rexW1_decode, hEq, dW1_3B]; simp only [hNotRip, Bool.false_eq_true, ↓reduceIte]
+      rw [← hEq, decodeMemTail_encodeBaseDisp]; simp [Reg64.ofHiLo_hi_lo]; omega
     | cmpRipRM reg disp =>
       simp only [encodeInstRaw, encodeU32LE, List.cons_append, List.nil_append, List.length_cons, List.length_nil]
       rw [rexW1_decode, dW1_3B]; simp [unpackModRM_packModRM, decodeU32LE_encodeU32LE, Reg64.ofHiLo_hi_lo]
@@ -3721,15 +3734,31 @@ private theorem bwd_decodeRexW1 (b0 : UInt8) (rx : Rex) (rs : List UInt8) (ins :
           have hRexEq : packRex true rx.r rx.x rx.b = b0 := by rw [hW] at hPR; exact hPR
           have ⟨hWfA, hIHi, hBHi, hEncT⟩ := (encodeMemTail_decodeMemTail rx.x rx.b (mrmB :: t2) regLo (.sibDisp a) mLen rest hm).1
           rw [take_add2_cons, ← hEncT]; simp [encodeInst, X64Inst.wfInst, encodeInstRaw, hWfA, Reg64.hi_ofHiLo, Reg64.lo_ofHiLo, hIHi, hBHi, hRexEq]
-  · rename_i mrmB d0 d1 d2 d3 _
-    dsimp only at h; split at h
-    · rename_i hC; simp only [Bool.and_eq_true, Bool.not_eq_true', beq_iff_eq] at hC
-      obtain ⟨⟨⟨hX, hB⟩, hMod0⟩, hRm5⟩ := hC
-      have hRexEq : packRex true rx.r false false = b0 := by rw [hW, hX, hB] at hPR; exact hPR
-      have hMrm : packModRM 0#2 (unpackModRM mrmB).reg 5#3 = mrmB := by rw [← hMod0, ← hRm5]; exact packModRM_unpackModRM mrmB
-      injection h with hP; cases hP
-      simp [encodeInst, X64Inst.wfInst, encodeInstRaw, Reg64.hi_ofHiLo, Reg64.lo_ofHiLo, hRexEq, hMrm, encodeU32LE_decodeU32LE]
-    · contradiction
+  · rename_i tail
+    cases tail with | nil => simp at h | cons mrmB t2 =>
+    simp only at h; split at h
+    · rename_i hRip; simp only [Bool.and_eq_true, beq_iff_eq] at hRip
+      split at h; · contradiction
+      · rename_i hNXB
+        have hX : rx.x = false := or_l_false hNXB
+        have hB : rx.b = false := or_r_false hNXB
+        have hRexEq : packRex true rx.r false false = b0 := by rw [hW, hX, hB] at hPR; exact hPR
+        have hMrm : packModRM 0#2 (unpackModRM mrmB).reg 5#3 = mrmB := by rw [← hRip.1, ← hRip.2]; exact packModRM_unpackModRM mrmB
+        cases t2 with | nil => simp at h | cons d0 r1 => cases r1 with | nil => simp at h | cons d1 r2 => cases r2 with | nil => simp at h | cons d2 r3 => cases r3 with | nil => simp at h | cons d3 _ =>
+        simp only at h; injection h with hP; cases hP
+        simp [encodeInst, X64Inst.wfInst, encodeInstRaw, Reg64.hi_ofHiLo, Reg64.lo_ofHiLo, hRexEq, hMrm, encodeU32LE_decodeU32LE]
+    · cases hm : decodeMemTail rx.x rx.b (mrmB :: t2) with
+      | none => simp [hm] at h
+      | some p =>
+        obtain ⟨regLo, mem, mLen, rest⟩ := p; simp only [hm] at h
+        cases mem with
+        | baseDisp a =>
+          simp only at h; split at h; · contradiction
+          . rename_i hNX; have hX := bool_eq_false_of_ne_true hNX; have hRexEq := rex_noX hPR hW hX
+            injection h with hP; cases hP
+            have ⟨_, hBHi, hEncT⟩ := (encodeMemTail_decodeMemTail rx.x rx.b (mrmB :: t2) regLo (.baseDisp a) mLen rest hm).1
+            rw [take_add2_cons, ← hEncT]; simp [encodeInst, X64Inst.wfInst, encodeInstRaw, Reg64.hi_ofHiLo, Reg64.lo_ofHiLo, hBHi, hRexEq]
+        | sibDisp _ => simp at h
   -- 6 accumulator imm32 arms (`0x05`, `0x0D`, `0x25`, `0x2D`, `0x35`, `0x3D`)
   iterate 6
     . rename_i i0 i1 i2 i3 _; split at h; . contradiction

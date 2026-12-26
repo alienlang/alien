@@ -807,7 +807,7 @@ a pin. Other changes to the layout of a Lean model may.
 ### Complete Lean 4 Verification Inventory
 
 Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`),
-**464** Lean 4 proof files prove **17,432 public / 25,082 total deduplicated theorems** with
+**464** Lean 4 proof files prove **17,437 public / 25,087 total deduplicated theorems** with
 **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in
 [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private
 helpers).
@@ -830,13 +830,13 @@ not add up to the total above. `run_verify.aln --provenance-audit` fails when a 
 - **Extracted from code that does not ship:** 27 files, 839 public theorems. The same method, applied to a benchmark, a
   test, a fixture, an example program, or a reference model or mirror in the library. A file counts here when any of
   its sources does not ship. Theorems over such a source do not detect regressions in shipped code.
-- **Abstract design models:** 114 files, 7,802 public theorems. These files prove facts about models written by hand.
+- **Abstract design models:** 109 files, 7,734 public theorems. These files prove facts about models written by hand.
   **They do not detect regressions in shipped code:** the code can change and every theorem still holds. The count
   includes 760 theorems in [`verify_sec_theorems.lean`](../bench/verify/browser/verify_sec_theorems.lean). Twelve of the files
   are mixed: they also hold theorems over extracted code, which do detect regressions, and are counted here because the
   weaker class wins.
-- **Everything else:** 175 files, 3,117 public theorems. Generated modules, the preludes, emitted certificates and
-  models with checked pins.
+- **Everything else:** 180 files, 3,189 public theorems. Generated modules, the preludes, emitted certificates and
+  models with checked pins or wired differential harnesses.
 
 `make check-lean-extraction` runs the fast zero-Lean parallel extraction-drift gate
 ([`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln), `~5-10 s` across 160
@@ -1623,18 +1623,23 @@ the approved recovery process.
 - **Alien TV Stage-3 x86-64 Subset Semantics, Packed ELF64 Bridge & Rideau-Leroy / CFG Validators (`bench/verify/tv/`):**
   - **Directory / Files:** [`bench/verify/tv/`](../bench/verify/tv/) (`x86/X64Syntax`, `x86/X64Decode`, `x86/X64Encode`, `x86/X64Sem`, `x86/X64Elf`, `x86/X64Mir`, `x86/X64Bridge`, `x86/X64MutantsNeg`, `TvCheckAlloc`, `TvCheckAllocNeg`, `TvCheckReshape`, `TvCheckReshapeNeg`)
   - **Files:** 12
-  - **Public Theorems:** 698
-  - **Total Theorems:** 1,340
+  - **Public Theorems:** 703
+  - **Total Theorems:** 1,345
   - **Make Target / Notes:** `make verify-tv-x86` and `make verify-tv-validators` (both run by `make verify`
-    and `make check`; plus `make test-tv-x86` for the
-    [`tests/tv/tv_x86_model_test.aln`](../tests/tv/tv_x86_model_test.aln) differential codec, unmodified
-    real-ELF `get42` + `add2` + `fcall` + `loopsum` `xa-dump-air-m4b-image-to` non-circular
-    compiler-MIR-dump lowering + real `rt_has_*` RW split + complete RX coverage across all 67..296 grounded
-    stubs + live instruction-boundary `@LBL` relocations + `checkX64ElfStage3`, runtime-premise, and
-    40-vector x86-64 physical CPU silicon + 26 EFLAGS + `bsf`/`tzcnt` parity gate; Init-only Lean 4.36.0
-    clean-room x86-64 Tier-1 107-opcode codec with bidirectional canonical round-trip proofs, concrete
-    `hw`-parameterized `LA48` operational semantics with `tzcnt_profile_invariant`,
-    `formatRouteB_respects_rel`, all 9 fusion/narrowing/compaction/NOP equivalence proofs, closed packed
+    and `make check`; `verify-tv-x86` runs both `X64MutantsNeg.lean` and the wired `pinned-model` harness
+    [`tests/tv/tv_x86_model_test.aln`](../tests/tv/tv_x86_model_test.aln), also runnable directly via
+    `make test-tv-x86`, pinning `X64{Syntax,Decode,Encode,Sem,Bridge}.lean` via Leg 1B live compiler-vs-model
+    differential `xa-emit-elf-packed` across all 7 `cmpRM64` forms + `ret` + 3 byte-mutation + swapped-operand +
+    equality + nonzero-displacement controls, Leg 2 `alien-ir-verify --check-encoder` + 52 pos / 8 neg edge cases
+    + 7/7 `objdump`, Leg 3 unmodified real-ELF `get42` + `add2` + `fcall` + `loopsum` `xa-dump-air-m4b-image-to`
+    non-circular compiler-MIR-dump lowering + real `rt_has_*` RW split + complete RX coverage across all 67..296
+    grounded stubs + live instruction-boundary `@LBL` relocations + `checkX64ElfStage3` (`rtClosure=true` +
+    literal Tier-1/Tier-2 `.cmpRM64` decode check), runtime-premise, and Leg 4 44-vector x86-64 physical CPU silicon + 30 EFLAGS +
+    `bsf`/`tzcnt` parity gate; Init-only Lean 4.36.0 clean-room x86-64 Tier-1 108-opcode codec with bidirectional
+    canonical round-trip proofs, concrete `hw`-parameterized `LA48` operational semantics with
+    `tzcnt_profile_invariant`, `formatRouteB_respects_rel`, all 9 fusion/narrowing/compaction/NOP equivalence
+    proofs plus 4 `cmpRM64` semantic theorems (`sem_cmp_rm64_eq_mov_r11_cmp`, `sem_cmp_rm64_equal`,
+    `sem_cmp_rm64_non_equal`, `sem_cmp_rm64_nonzero_disp`), closed packed
     ELF64 `parseElf64Packed_rx_rw_disjoint` + `parseElf64Packed_wf` + direct range-traversal
     `checkBytesEqBT_sound` / `readBT_of_checkBytesEqBT` (`O(B + depth)` on canonical balanced `ByteTree`s
     built by `ByteTree.ofBytes`, where `readBT` is `O(log N)`; general `ByteTree.wf` cost is bounded by
@@ -4461,8 +4466,8 @@ the approved recovery process.
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
   - **Files:** **464**
-  - **Public Theorems:** **17,432**
-  - **Total Theorems:** **25,082**
+  - **Public Theorems:** **17,437**
+  - **Total Theorems:** **25,087**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

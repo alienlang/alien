@@ -1,10 +1,9 @@
--- @alien-proof: design-model-only
--- This file does not detect regressions in shipped .aln code.
--- Tests under tests/tv/ run its definitions on real compiler output. That is a separate check, not one made here.
+-- @alien-proof: pinned-model
+-- @alien-diff-harness: tests/tv/tv_x86_model_test.aln
 /-
   X64Syntax.lean -- Clean-room Lean 4.36.0 (Init-only) x86-64 Tier-1 instruction syntax.
 
-  Covers the complete 107-opcode Tier-1 x86-64 MIR subset emitted by `src/xa_ir_asm_enc.aln`,
+  Covers the complete 108-opcode Tier-1 x86-64 MIR subset emitted by `src/ir/xa_ir_asm_enc.aln`,
   plus all 5 streaming fusions (`leave`, `and32-ri`, `lea-tag`, `rip-cmp`, `stk-guard`),
   2 canonical width narrowings (`test8`, `mov-ri` 32/sext32/64), streaming `movzx32` /
   `bt-ri` / `cmp-mi` forms, and all 10 canonical Intel 1..10-byte alignment NOPs.
@@ -226,7 +225,8 @@ inductive X64Inst where
   | cqo
   | unary64        (op : Unary64Op) (src : Reg64)
   | aluIdxMR64     (op : RmwAluOp) (addr : SibDisp) (src : Reg64)
-  -- Streaming fused memory-operand compares (`rip-cmp` and `cmp-mi`)
+  -- Memory-operand compares (`cmp-rm`, streaming fused `rip-cmp`, and `cmp-mi`)
+  | cmpRM64        (reg : Reg64) (addr : BaseDisp)       -- `REX.W 3B /r [base+disp]` (`cmp reg, [base+disp]`)
   | cmpRipRM       (reg : Reg64) (disp : BitVec 32)      -- `REX.W 3B /r [rip+disp]` (`cmp reg, [rip+disp]`)
   | cmpRipMR       (disp : BitVec 32) (reg : Reg64)      -- `REX.W 39 /r [rip+disp]` (`cmp [rip+disp], reg`)
   | cmpMI64_i8     (addr : BaseDisp) (imm : BitVec 8)

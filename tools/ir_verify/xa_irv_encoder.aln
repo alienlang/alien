@@ -886,7 +886,7 @@
 ;; Fallback encoder gate returning (values ok msg skip-line) without stdout I/O so workers never interleave output.
 (def xav-run-check-sizes-only-quiet ((comp str) (td str)) (!fs !exec)
   (let ((p-all (xav-path-join td "enc_all114.ir"))
-        (skip-msg "[SKIP] encoder ELF64-vs-objdump (and GAS) cross-check: objdump not found"))
+        (skip-msg "[SKIP] encoder ELF64-vs-objdump (and GAS) cross-check: objdump not found or lacks x86-64 support"))
     (write-file p-all (xav-fmt-ir-loop (xav-build-enc-all114-ir) nil))
     (bind (ok-sz out-sz)
       (xav-run-cmd (list comp "--call" "xa-check-enc-sizes" "--aln-file-arg" p-all)
@@ -896,7 +896,7 @@
         (let ((s-sz (xav-trim out-sz)))
           (if (not (xav-str-contains-p s-sz "OK:"))
             (values nil (cat "xa-check-enc-sizes did not report OK:<N>: " s-sz) skip-msg)
-            (values t (cat "sizes=" s-sz " elf_vs_gas=SKIPPED(objdump not found)") skip-msg)))))))
+            (values t (cat "sizes=" s-sz " elf_vs_gas=SKIPPED(objdump not found or lacks x86-64 support)") skip-msg)))))))
 
 ;; Compare exact bytes at a fixed ELF offset without depending on a host disassembler.
 (def- xav-enc-hex-at-p ((raw str) (off i64) (hex str) (i i64)) -> bool
@@ -961,8 +961,8 @@
                             ((fx= n-elf 0)
                              (values nil "ELF disassembly produced 0 instructions" nil))
                             ((null gas)
-                             (values t (cat "sizes=" s-sz " elf_insns=" (str n-elf) " elf_vs_gas=SKIPPED(as not found)")
-                                     "[SKIP] encoder ELF64-vs-GAS cross-check: as not found"))
+                             (values t (cat "sizes=" s-sz " elf_insns=" (str n-elf) " elf_vs_gas=SKIPPED(as not found or lacks x86-64 support)")
+                                     "[SKIP] encoder ELF64-vs-GAS cross-check: as not found or lacks x86-64 support"))
                             (t
                              (bind (ok-g out-g)
                                (xav-run-cmd (list comp "--call" "xa-emit-raw-ir-gas-to"

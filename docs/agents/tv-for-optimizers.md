@@ -20,7 +20,7 @@ Pick the narrowest fast loop while iterating, then run the full gate before hand
   - Run `build/alien-ir-verify --check-reshape <pair.sexp>` or `--check-reshape-pair <src.sexp> <opt.sexp> [--wit <wit.sexp>]`.
   - Run `make verify-tv-validators` (re-checks the Lean 4.36.0 `checkReshapeMod_sound` / `checkReshapeMod_sound_air64` proofs plus all 24 RM mutants and 500-block scaling tests).
 - **x86-64 instruction encoding, branch relaxation, jump tables, `BTBL3` backtrace tables, runtime stubs, or packed ELF64 layout:**
-  - Run `make test-tv-x86` (unmodified real `-O2` ELFs + encoder parity + 40-vector CPU silicon parity) and `make verify-tv-x86` (Lean 4.36.0 `checkX64ElfStage3_sound` + `65/65` mutant proofs).
+  - Run `make test-tv-x86` (unmodified real `-O2` ELFs + encoder parity + 44-vector CPU silicon parity) and `make verify-tv-x86` (Lean 4.36.0 `checkX64ElfStage3_sound` + `65/65` mutant + `cmpRM64` proofs + wired `tv_x86_model_test.aln`).
   - Run `make templates-check` whenever any runtime routine or x86-64 lowering changes (`make templates` first if generated shards changed).
 - **AArch64 / Wasm32 lowering or constant-time crypto paths:**
   - Run `build/alien-ir-verify --arch aarch64 --file <entry.aln>`, `make test-mt`, and for crypto paths `build/alien-ir-verify --ct-check-all --file <crypto.aln>` plus `--ct-leaf <debug.elf> --leaf <sym>`.
@@ -69,7 +69,7 @@ make check-perf-guard-quick
 )
 ```
 
-`make check` automatically runs `verify-tv-x86`, `verify-tv-validators`, `test-tv` (when binutils, `qemu-aarch64`, and `node` are installed), and `test-tv-x86` on Linux `x86_64` hosts.
+`make check` automatically runs `verify-tv-x86` (which also runs `tests/tv/tv_x86_model_test.aln` unconditionally), `verify-tv-validators`, and `test-tv` (when binutils, `qemu-aarch64`, and `node` are installed); `make test-tv-x86` remains available as a standalone target.
 
 ## 3. Validating Register Allocation Changes (`--check-alloc`)
 
@@ -178,10 +178,10 @@ Whenever an optimization touches x86-64 instruction encoding (`src/ir/xa_ir_asm_
 
 [`tests/tv/tv_x86_model_test.aln`](../../tests/tv/tv_x86_model_test.aln) runs four legs end to end:
 
-- **Leg 1 (Lean hygiene & build):** Runs `bench/verify/run_verify.aln --scan-lean-file` on all 8 Lean 4.36.0 modules under [`bench/verify/tv/x86/`](../../bench/verify/tv/x86/) and compiles the 7 library `.olean`s with `-DwarningAsError=true` (`X64MutantsNeg.lean` is checked in `make verify-tv-x86`).
-- **Leg 2 (Encoder & REX/ModR/M/SIB parity):** Runs `build/alien-ir-verify --check-encoder` plus 45 boundary instruction cases across `X64Decode`, `X64Encode`, compiled `.text` bytes, and optional `objdump` (`[SKIP]` if absent).
-- **Leg 3 (Unmodified real `-O2` ELFs):** Compiles 4 real `-O2` ELF64 executables (`get42`, `add2`, tail-call `fcall`, framed-trap/aligned-loop `loopsum`) via `xa-dump-air-m4b-image-to`, runs Lean `checkX64ElfStage3` with complete RX stub coverage, live `@LBL` relocations, `BTBL2`/`BTBL3` validation, launcher/GC/FBIP runtime checks, and 1-byte ELF mutation fail-closed tests.
-- **Leg 4 (Physical x86-64 silicon parity):** Runs all 40 Lean `stepX64` boundary vectors unconditionally (including 26 EFLAGS cases, `bsf`/`tzcnt`, and `INT64_MIN / -1` `#DE` / `SIGFPE`) and compares against live physical x86-64 CPU execution via `cc` across all 32 baseline vectors plus up to 8 POPCNT/BMI1/BMI2 vectors supported by the host ISA (emitting `[SKIP]` and `PASSED-WITH-SKIPS` if `cc` or an optional ISA extension is absent).
+- **Leg 1 (Lean hygiene, build & Leg 1B live compiler-vs-model differential):** Runs `bench/verify/run_verify.aln --scan-lean-file` on all 8 Lean 4.36.0 modules under [`bench/verify/tv/x86/`](../../bench/verify/tv/x86/), compiles the 7 library `.olean`s with `-DwarningAsError=true` (`X64MutantsNeg.lean` is checked in `make verify-tv-x86`), and runs Leg 1B against live `build/alien-compiler --call xa-emit-elf-packed` bytes for all 7 `cmpRM64` forms + `ret` with 3 byte-mutation controls, 1 swapped-operand control (`sSw.flags.cf == some false`), equality, and a nonzero-displacement execution vector (pinning `X64{Syntax,Decode,Encode,Sem,Bridge}.lean` as `pinned-model`).
+- **Leg 2 (Encoder & REX/ModR/M/SIB parity):** Runs `build/alien-ir-verify --check-encoder` (whose x86-64 `as --64` / `objdump` capability preflight lives inside `tools/ir_verify/xa_irv_core.aln` against the exact resolved binary paths, always running binutils-independent byte checks) plus 52 positive and 8 negative boundary instruction cases across `X64Decode`, `X64Encode`, compiled `.text` bytes, and optional `objdump` (7/7 `cmpRM64`, `[SKIP]` if absent).
+- **Leg 3 (Unmodified real `-O2` ELFs):** Compiles 4 real `-O2` ELF64 executables (`get42`, `add2`, tail-call `fcall`, framed-trap/aligned-loop `loopsum`) via `xa-dump-air-m4b-image-to`, runs Lean `checkX64ElfStage3` (`rtClosure=true` + `.cmpRM64` stub decode) with complete RX stub coverage, live `@LBL` relocations, `BTBL2`/`BTBL3` validation, launcher/GC/FBIP runtime checks, and 1-byte ELF mutation fail-closed tests.
+- **Leg 4 (Physical x86-64 silicon parity):** Runs all 44 Lean `stepX64` boundary vectors unconditionally (including 30 EFLAGS cases, `cmpRM64` non-equal/equal/nonzero-displacement vectors, `bsf`/`tzcnt`, and `INT64_MIN / -1` `#DE` / `SIGFPE`) and compares against live physical x86-64 CPU execution via `cc` across all 36 baseline vectors plus up to 8 POPCNT/BMI1/BMI2 vectors supported by the host ISA (emitting `[SKIP]` and `PASSED-WITH-SKIPS` if `cc` or an optional ISA extension is absent).
 
 ### Diagnosing `make test-tv-x86` Failures After an Optimization
 

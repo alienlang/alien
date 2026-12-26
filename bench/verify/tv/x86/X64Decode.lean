@@ -1,6 +1,5 @@
--- @alien-proof: design-model-only
--- This file does not detect regressions in shipped .aln code.
--- Tests under tests/tv/ run its definitions on real compiler output. That is a separate check, not one made here.
+-- @alien-proof: pinned-model
+-- @alien-diff-harness: tests/tv/tv_x86_model_test.aln
 /-
   X64Decode.lean -- Clean-room Lean 4.36.0 (Init-only) ByteTree and canonical x86-64 decoder.
 
@@ -8,7 +7,7 @@
   1. Verified balanced 256-byte GMP `Nat` `ByteTree` (`ByteTree.wf`, `O(log B)` verified reads,
      zero `Nat.pow` on lookup).
   2. Strict prefix-free canonical x86-64 Tier-1 decoder (`decodeBytes`, `decodeInst`) covering
-     all 107 Tier-1 opcodes, 5 streaming fusions, 2 width narrowings, streaming `movzx32`/
+     all 108 Tier-1 opcodes, 5 streaming fusions, 2 width narrowings, streaming `movzx32`/
      `bt-ri`/`cmp-mi`, and all 10 canonical Intel 1..10-byte alignment NOPs.
   3. Proved step-bound theorem `decodeInst_step_bound` (`pos < nextPos <= min endPos (pos + 15)`).
 
@@ -938,11 +937,18 @@ def decodeRexW1 (rx : Rex) : List UInt8 → Option (X64Inst × Nat)
         | some (regLo, .baseDisp a, mLen, _) => if rx.x then none else some (.leaRM64 (Reg64.ofHiLo rx.r regLo) a, 2 + mLen)
         | some (regLo, .sibDisp a, mLen, _) => some (.leaSIB64 (Reg64.ofHiLo rx.r regLo) a, 2 + mLen) | none => none
     | _ => none
-  | 0x3B :: mrmB :: d0 :: d1 :: d2 :: d3 :: _ =>
-    let m := unpackModRM mrmB
-    if !rx.x && !rx.b && m.mod == 0#2 && m.rm == 5#3 then
-      some (.cmpRipRM (Reg64.ofHiLo rx.r m.reg) (decodeU32LE d0 d1 d2 d3), 7)
-    else none
+  | 0x3B :: tail =>
+    match tail with
+    | mrmB :: tail2 =>
+      let m := unpackModRM mrmB
+      if m.mod == 0#2 && m.rm == 5#3 then
+        if rx.x || rx.b then none else match tail2 with
+        | d0 :: d1 :: d2 :: d3 :: _ => some (.cmpRipRM (Reg64.ofHiLo rx.r m.reg) (decodeU32LE d0 d1 d2 d3), 7)
+        | _ => none
+      else match decodeMemTail rx.x rx.b tail with
+        | some (regLo, .baseDisp a, mLen, _) => if rx.x then none else some (.cmpRM64 (Reg64.ofHiLo rx.r regLo) a, 2 + mLen)
+        | _ => none
+    | _ => none
   | 0x05 :: i0 :: i1 :: i2 :: i3 :: _ =>
     if rx.r || rx.x || rx.b then none
     else let imm := decodeU32LE i0 i1 i2 i3; if X64Inst.i8Fits32 imm then none else some (.aluRI64_i32 .add Reg64.rax imm, 6)

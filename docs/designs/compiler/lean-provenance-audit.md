@@ -161,13 +161,13 @@ Lean can show that a statement never reaches extracted code, but not that a stat
 
 - **Current `--provenance-audit` snapshot:** `475` files. Print it with `build/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-audit`, which fails when one of these three lines is stale.
   - `166` generated: `113` `extracted-typed`, `43` `extracted-boxed`, `10` preludes and certificates. `2` support libraries. `14` negative fixtures.
-  - `293` proof files: `145` `proof-of-extracted`, `27` `proof-of-unshipped`, `5` `pinned-model`, `114` `design-model-only`, `2` support proofs. None is untagged or invalid. The counts include files that still use the older names.
+  - `293` proof files: `145` `proof-of-extracted`, `27` `proof-of-unshipped`, `10` `pinned-model`, `109` `design-model-only`, `2` support proofs. None is untagged or invalid. The counts include files that still use the older names.
   - The two support proofs are `bench/verify/os/net/AlienOsWlCert.lean` and `bench/verify/vault/AlienOsVaultCert.lean`. They check demo policies that are copied by hand, have a `support:*` role, and are not counted as bound.
 - **Theorem counts by class** live in the [verification inventory](../../verification-and-security.md#complete-lean-4-verification-inventory). The same audit fails when they are stale.
 - **[Proof value](../../../bench/verify/audit_proof_value.aln)** covers 477 Lean files, including the U64
-  benchmark and diffusion driver outside those two trees. This structural audit records 183 quarantined
-  extracts, 187 support files and 107 debt files. No claims qualify for Tier A, Tier B-TV or Tier B-DIFF.
-  It reports 11 resource overrides across 7 files.
+  benchmark and diffusion driver outside those two trees. This structural audit records 188 quarantined
+  extracts and pinned models, 187 support files and 102 debt files. No claims qualify for Tier A, Tier B-TV or Tier B-DIFF.
+  It reports 8 resource overrides across 4 files.
 - **[Extraction manifest](../../../bench/verify/check-lean-extraction.aln)**: `--check-manifest` reports
   170 checks covering all registered extraction targets.
 - **AlienOS `--typed` Extracted Proof Migration (Waves 1 & 2)**:
@@ -339,11 +339,11 @@ These files still use the old name `design-spec`. They formalize abstract protoc
 - **Translation validation** (1 file): [`TvElfObj.lean`](../../../bench/verify/tv/TvElfObj.lean).
 - **Core/ACR** (1 file): `bench/verify/acr/LifecycleWave2Safety.lean`: Issue #7 Wave 2 ACR lifecycle design models with negative controls (atomic spawn-link no-orphan and exit-reason propagation, amortized dead-watcher monitor sweep bound with descriptor-keyed registration identity, node creation epoch non-aliasing, packed (epoch, id) allocation with check-and-insert publication, per-actor node overflow isolation without byte-budget reservation)
 
-## Burn-Down Targets for Unbound Models (82)
+## Burn-Down Targets for Unbound Models (77)
 
 Every file here outside `bench/verify/crypto/` is now tagged `design-model-only`. The tier listed is the target after someone binds the model to code: `extracted` for pure `.aln` logic, `pinned-model` for runtime, C11, hardware and GPU models. Files listed under `design-spec` are abstract by intent. Parentheses give the rationale.
 
-### Core/ACR & Compiler (44 files: 7 `extracted`, 27 `pinned-model`, 10 `design-spec`)
+### Core/ACR & Compiler (39 files: 7 `extracted`, 24 `pinned-model`, 8 `design-spec`)
 
 - **`extracted`**: `bench/verify/acr/CrdtSec.lean` (pure `.aln` CRDT strong eventual consistency in `lib/store/crdt.aln`), `bench/verify/acr/QuicH2Safety.lean` (QUIC/HTTP2 state logic; wire codecs already extracted), `bench/verify/acr/RaftSafety.lean` (Raft election/log-matching in `lib/store/raft.aln`), `bench/verify/acr/RaftWalMembershipSafety.lean` (Raft WAL, joint membership)
   - `bench/verify/otel/OtelContextProofs.lean` (W3C Trace Context and Baggage in `lib/otel/core.aln`), `bench/verify/otel/OtelProtoProofs.lean` (OTLP v1.3.2 wire encoding in `lib/otel/`), `bench/verify/otel/OtelSamplerProofs.lean` (OTel sampler decisions in `lib/otel/`)
@@ -355,10 +355,11 @@ Every file here outside `bench/verify/crypto/` is now tagged `design-model-only`
   - `bench/verify/alien_opt_rules.lean` (E-graph algebraic rewrite laws cross-checked via `opt_law_obligations.aln`), `bench/verify/alien_security_invariants.lean` (W^X, capability bitmasks, security constants), `bench/verify/otel/OtelRingModel.lean` (wait-free SPSC span ring ABI, capacity)
   - `bench/verify/tv/TvCheckAlloc.lean` (Rideau-Leroy register-allocation validator + TV differential suite), `bench/verify/tv/TvCheckReshape.lean` (origin-map CFG-reshaping validator + TV differential suite), `bench/verify/tv/TvWasmDecode.lean` (Wasm32 opcode, LEB128 decoder)
   - Pinned to `tests/tv/tv_diff_fidelity_test.aln`: `bench/verify/tv/TvStage1.lean` (Stage-1 AIR-H to AIR-L validator), `bench/verify/tv/TvStage2.lean` (Stage-2 AIR-L to MIR), `bench/verify/tv/TvStage3Wasm.lean` (Stage-3 Wasm32)
-  - `bench/verify/tv/x86/X64Bridge.lean` (MIR-to-x86-64 bridge pinned to live TV encoder differential vectors), `bench/verify/tv/x86/X64Decode.lean` (x86-64 decoder opcodes), `bench/verify/tv/x86/X64Elf.lean` (packed ELF64 header, program-header layout); `bench/verify/tv/x86/X64Encode.lean` (x86-64 encoder), `bench/verify/tv/x86/X64Mir.lean` (concrete x86-64 MIR lowering)
+  - `bench/verify/tv/x86/X64Syntax.lean`, `X64Decode.lean`, `X64Encode.lean`, `X64Sem.lean`, and `X64Bridge.lean` left this list: they are now `pinned-model` (`pinned:tv_x86_model_test`) via `tests/tv/tv_x86_model_test.aln` wired unconditionally into `make verify-tv-x86`.
+  - Remaining x86-64 TV unbound models: `bench/verify/tv/x86/X64Elf.lean` (packed ELF64 header, program-header layout), `bench/verify/tv/x86/X64Mir.lean` (concrete x86-64 MIR lowering)
 - **`design-spec`** (abstract): `bench/verify/acr/AcrProtocols.lean` (ACR actor protocol safety), `bench/verify/acr/SessionSafety.lean` (session-type protocol safety), `bench/verify/alien_compiler_proofs.lean` (compiler pass translation validation)
   - `bench/verify/alien_macro_proofs.lean` (hygienic `defmacro` staging soundness), `bench/verify/alien_s/DualBodyLeafContract.lean` (dual-body verified hardware leaf refinement contract), `bench/verify/c_model_proofs.lean` (C11 machine-model Workload 5 benchmark spec)
-  - `bench/verify/tv/TvCompose.lean` (end-to-end TV stage composition), `bench/verify/tv/TvSemantics.lean` (AIR/MIR/Wasm operational semantics), `bench/verify/tv/x86/X64Sem.lean` (x86-64 ISA subset semantics), `bench/verify/tv/x86/X64Syntax.lean` (x86-64 instruction AST)
+  - `bench/verify/tv/TvCompose.lean` (end-to-end TV stage composition), `bench/verify/tv/TvSemantics.lean` (AIR/MIR/Wasm operational semantics)
 
 ### Quality/Crypto (historical baseline: 10 files; all 4 uncoupled crypto files retired in Wave B)
 

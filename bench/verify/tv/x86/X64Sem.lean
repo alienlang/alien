@@ -1,6 +1,5 @@
--- @alien-proof: design-model-only
--- This file does not detect regressions in shipped .aln code.
--- Tests under tests/tv/ run its definitions on real compiler output. That is a separate check, not one made here.
+-- @alien-proof: pinned-model
+-- @alien-diff-harness: tests/tv/tv_x86_model_test.aln
 /-
   X64Sem.lean -- Clean-room Lean 4.36.0 (Init-only) concrete `hw`-parameterized x86-64
   operational semantics, `LA48` 4-level paging memory model, per-lane `tzcnt` profile
@@ -650,6 +649,13 @@ def stepX64 (hw : CpuFeatures) (st : X64State) (ins : X64Inst) (byteLen : Nat) :
           | .xor_ => (old ^^^ sv.val, X64Flags.logicFlags64 (old ^^^ sv.val))
         match st.mem.writeBytes stk ea (encodeU64LE res) with
         | .error f => .hwFault f | .ok m' => adv { st with mem := m', flags := fl }
+  | .cmpRM64 reg addr =>
+    let rv := st.regs reg; if !rv.isDefined then .ub
+    else match evalBaseDisp st addr with
+      | none => .ub
+      | some (ea, stk) =>
+        match st.mem.readU64 stk ea with
+        | .error f => .hwFault f | .ok mv => adv { st with flags := X64Flags.subFlags64 rv.val mv }
   | .cmpRipRM reg disp =>
     let rv := st.regs reg; if !rv.isDefined then .ub
     else let ea := nextRip + BitVec.signExtend 64 disp
@@ -1342,6 +1348,91 @@ theorem sem_nop_advances_pc (hw : CpuFeatures) (st : X64State) (k : Fin 10) :
 theorem sem_pause_advances_pc (hw : CpuFeatures) (st : X64State) :
     stepX64 hw st .pause 2 = .ok { st with rip := st.rip + 2#64 } := rfl
 
+/-- **Theorem 10a (`sem_cmp_rm64_eq_mov_r11_cmp`):**
+    Memory-operand `cmp r_a, [base + disp]` (`0x3B`) equals `mov r11, [base + disp]; cmp r_a, r11`
+    modulo dead `r11` for any `ra ≠ r11`, including identical `#GP`/`#PF` hardware faults. -/
+theorem sem_cmp_rm64_eq_mov_r11_cmp (hw : CpuFeatures) (st : X64State)
+    (ra : Reg64) (addr : BaseDisp) (lCmp lMov lAlu : Nat)
+    (hNe11 : ra ≠ Reg64.r11) (hDefA : (st.regs ra).isDefined = true)
+    (hRip : lCmp = lMov + lAlu) :
+    ResEqOn (fun r => r != Reg64.r11) FlagMask.all (stepX64 hw st (.cmpRM64 ra addr) lCmp)
+      (stepSeq hw st [(.movRM64 Reg64.r11 addr, lMov), (.aluRR64 .cmp ra Reg64.r11, lAlu)]) := by
+  have hRipEq := rip_add_split st.rip lCmp lMov lAlu hRip
+  have hRaNe11 : (ra == Reg64.r11) = false := beq_false_of_ne hNe11
+  simp only [stepSeq, stepX64, hDefA, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+  cases hBd : evalBaseDisp st addr with
+  | none => simp [ResEqOn]
+  | some p =>
+    obtain ⟨ea, stk⟩ := p
+    dsimp only
+    cases hRead : st.mem.readU64 stk ea with
+    | error f => simp [ResEqOn]
+    | ok mv =>
+      have hDefM : (Val64.defined mv).isDefined = true := by simp [Val64.defined, Val64.isDefined]
+      simp only [X64State.setReg, beq_self_eq_true, ↓reduceIte, hRaNe11, hDefA, hDefM,
+        Bool.not_true, Bool.false_or, Bool.false_eq_true, ResEqOn, StateEqOn]
+      refine ⟨hRipEq, trivial, ?_, fun _ => rfl, fun _ => rfl, fun _ => rfl, fun _ => rfl, fun _ => rfl, fun _ => rfl⟩
+      intro r hr; simp [beq_r11_false r hr]
+
+/-- **Theorem 10b (`sem_cmp_rm64_equal`):**
+    Comparing equal 64-bit operands (`reg = [base + disp] = v`) sets `ZF = true` and clears `CF`/`SF`/`OF`. -/
+theorem sem_cmp_rm64_equal (hw : CpuFeatures) (st : X64State)
+    (reg : Reg64) (addr : BaseDisp) (l : Nat) (v ea : BitVec 64) (stk : Bool)
+    (hReg : st.regs reg = Val64.defined v)
+    (hBd : evalBaseDisp st addr = some (ea, stk))
+    (hRead : st.mem.readU64 stk ea = .ok v) :
+    ∃ st', stepX64 hw st (.cmpRM64 reg addr) l = .ok st' ∧
+      st'.flags.zf = some true ∧ st'.flags.cf = some false ∧
+      st'.flags.sf = some false ∧ st'.flags.of = some false := by
+  refine ⟨{ st with rip := st.rip + BitVec.ofNat 64 l, flags := X64Flags.subFlags64 v v }, ?_, ?_, ?_, ?_, ?_⟩
+  · simp [stepX64, hReg, Val64.isDefined, Val64.defined, hBd, hRead]
+  · simp [X64Flags.subFlags64]
+  · simp [X64Flags.subFlags64]
+  · simp [X64Flags.subFlags64]
+  · simp [X64Flags.subFlags64]
+
+/-- **Theorem 10c (`sem_cmp_rm64_non_equal`):**
+    Non-equal 64-bit `cmpRM64` distinguishes operand order (`42 vs 10`: `CF=false, ZF=false, SF=false, OF=false`;
+    swapped `10 vs 42`: `CF=true, ZF=false, SF=true, OF=false`). -/
+theorem sem_cmp_rm64_non_equal (hw : CpuFeatures) (st : X64State)
+    (reg : Reg64) (addr : BaseDisp) (l : Nat) (ea : BitVec 64) (stk : Bool)
+    (hBd : evalBaseDisp st addr = some (ea, stk)) :
+    (st.regs reg = Val64.defined 42#64 → st.mem.readU64 stk ea = .ok 10#64 →
+      ∃ st', stepX64 hw st (.cmpRM64 reg addr) l = .ok st' ∧
+        st'.flags.cf = some false ∧ st'.flags.zf = some false ∧
+        st'.flags.sf = some false ∧ st'.flags.of = some false) ∧
+    (st.regs reg = Val64.defined 10#64 → st.mem.readU64 stk ea = .ok 42#64 →
+      ∃ st', stepX64 hw st (.cmpRM64 reg addr) l = .ok st' ∧
+        st'.flags.cf = some true ∧ st'.flags.zf = some false ∧
+        st'.flags.sf = some true ∧ st'.flags.of = some false) := by
+  constructor
+  · intro hR hM
+    refine ⟨{ st with rip := st.rip + BitVec.ofNat 64 l, flags := X64Flags.subFlags64 42#64 10#64 }, ?_, rfl, rfl, rfl, rfl⟩
+    simp [stepX64, hR, Val64.isDefined, Val64.defined, hBd, hM]
+  · intro hR hM
+    refine ⟨{ st with rip := st.rip + BitVec.ofNat 64 l, flags := X64Flags.subFlags64 10#64 42#64 }, ?_, rfl, rfl, rfl, rfl⟩
+    simp [stepX64, hR, Val64.isDefined, Val64.defined, hBd, hM]
+
+/-- **Theorem 10d (`sem_cmp_rm64_nonzero_disp`):**
+    Nonzero displacement `disp = 8#32` reads `[base + 8]` rather than `[base + 0]`, yielding `ZF = true`
+    when `[base + 0] = 10`, `[base + 8] = 42`, and `reg = 42` (whereas `disp = 0#32` yields `ZF = false`). -/
+theorem sem_cmp_rm64_nonzero_disp (hw : CpuFeatures) (st : X64State)
+    (reg base : Reg64) (l : Nat) (bva : BitVec 64)
+    (hReg : st.regs reg = Val64.defined 42#64) (hBase : st.regs base = Val64.defined bva)
+    (hM0 : st.mem.readU64 (isStackBase base) bva = .ok 10#64)
+    (hM8 : st.mem.readU64 (isStackBase base) (bva + 8#64) = .ok 42#64) :
+    (∃ st8, stepX64 hw st (.cmpRM64 reg ⟨base, 8#32⟩) l = .ok st8 ∧
+      st8.flags.zf = some true ∧ st8.flags.cf = some false) ∧
+    (∃ st0, stepX64 hw st (.cmpRM64 reg ⟨base, 0#32⟩) l = .ok st0 ∧
+      st0.flags.zf = some false ∧ st0.flags.cf = some false) := by
+  have hSe8 : BitVec.signExtend 64 8#32 = 8#64 := by decide
+  have hSe0 : BitVec.signExtend 64 0#32 = 0#64 := by decide
+  constructor
+  · refine ⟨{ st with rip := st.rip + BitVec.ofNat 64 l, flags := X64Flags.subFlags64 42#64 42#64 }, ?_, rfl, rfl⟩
+    simp [stepX64, evalBaseDisp, hReg, hBase, Val64.isDefined, Val64.defined, hSe8, hM8]
+  · refine ⟨{ st with rip := st.rip + BitVec.ofNat 64 l, flags := X64Flags.subFlags64 42#64 10#64 }, ?_, rfl, rfl⟩
+    simp [stepX64, evalBaseDisp, hReg, hBase, Val64.isDefined, Val64.defined, hSe0, hM0]
+
 end Alien.Tv.X64
 
 #print axioms Alien.Tv.X64.tzcnt_window1_invariant
@@ -1360,3 +1451,7 @@ end Alien.Tv.X64
 #print axioms Alien.Tv.X64.sem_mov_gsr_compacted_eq_gsi64
 #print axioms Alien.Tv.X64.sem_nop_advances_pc
 #print axioms Alien.Tv.X64.sem_pause_advances_pc
+#print axioms Alien.Tv.X64.sem_cmp_rm64_eq_mov_r11_cmp
+#print axioms Alien.Tv.X64.sem_cmp_rm64_equal
+#print axioms Alien.Tv.X64.sem_cmp_rm64_non_equal
+#print axioms Alien.Tv.X64.sem_cmp_rm64_nonzero_disp

@@ -359,17 +359,38 @@
          (fx= (fxand (nth 2 st) 61440) 32768)
          (not (fx= (fxand (nth 2 st) 73) 0)))))
 
-;; Locate an optional host binary (objdump, as) in standard bin dirs, safe ~/.local/bin, or PATH.
+;; Return true if `path` is an executable binary supporting x86-64 (`as --64` or `objdump -i` with `elf64-x86-64`).
+(def- xav-x64-tool-p ((name str) (path str)) -> bool (!fs-ro !exec !try)
+  (and (xav-executable-p path)
+       (cond
+         ((equal name "as")
+          (fx= (nth 0 (sys-exec (list path "--64" "-o" "/dev/null" "--") ".text\nret\n")) 0))
+         ((equal name "objdump")
+          (let ((ex (sys-exec (list path "-i") "")))
+            (and (fx= (nth 0 ex) 0) (xav-str-contains-p (nth 1 ex) "elf64-x86-64"))))
+         (t t))))
+
+;; Probe candidate paths in order, returning the first executable supporting x86-64 (or nil).
+(def- xav-probe-tool-cands ((name str) (cands xai-str-list)) -> (? str) (!fs-ro !exec !try)
+  (if (null cands)
+    nil
+    (let ((p (car cands)))
+      (if (and (fx> (len p) 0) (fx= (at p 0) 47) (xav-x64-tool-p name p))
+        p
+        (xav-probe-tool-cands name (cdr cands))))))
+
+;; Locate an optional x86-64 host binary across `std-cands`, safe ~/.local/bin, and every PATH entry.
+(def xav-resolve-tool-in ((name str) (std-cands xai-str-list)) -> (? str) (!fs-ro !exec !try)
+  (let ((std-hit (xav-probe-tool-cands name std-cands)))
+    (if (not (null std-hit))
+      std-hit
+      (let* ((sh-cmd "chk() { [ -O \"$1\" ] || return 1; m=$(PATH=\"/usr/bin:/bin:$PATH\" ls -ldL -- \"$1\" 2>/dev/null) || return 1; case \"$m\" in ????????w*) return 1;; ?????w*) set -- \"$1\" $m; g=$(PATH=\"/usr/bin:/bin:$PATH\" id -gn 2>/dev/null) || return 1; [ \"$5\" = \"$g\" ] || return 1;; esac; return 0; }; case \"$1\" in ''|.|*/*|*..*) exit 1;; esac; nl='\n'; case \"$HOME\" in /*) case \"$HOME\" in */..|*/../*|*\"$nl\"*|*[[:cntrl:]]*) ;; *) p=\"$HOME/.local/bin/$1\"; if [ -f \"$p\" ] && [ -x \"$p\" ] && chk \"$HOME/.local/bin\" && chk \"$p\"; then printf '%s\\n' \"$p\"; fi ;; esac ;; esac; wd=$(pwd 2>/dev/null || true); case \"$wd\" in /*) case \"$wd\" in *\"$nl\"*|*[[:cntrl:]]*) wd=\"\" ;; esac ;; *) wd=\"\" ;; esac; set -f; oldifs=$IFS; IFS=:; for d in $PATH; do p=\"\"; case \"$d\" in ''|*\"$nl\"*|*[[:cntrl:]]*) ;; .) [ -n \"$wd\" ] && p=\"${wd%/}/$1\" ;; /*) p=\"${d%/}/$1\" ;; *) [ -n \"$wd\" ] && p=\"${wd%/}/${d%/}/$1\" ;; esac; if [ -n \"$p\" ] && [ -f \"$p\" ] && [ -x \"$p\" ]; then printf '%s\\n' \"$p\"; fi; done; IFS=$oldifs")
+             (ex (sys-exec (list "/bin/sh" "-c" sh-cmd "_" name) "")))
+        (if (fx= (nth 0 ex) 0) (xav-probe-tool-cands name (xav-split-lines (nth 1 ex))) nil)))))
+
+;; Locate an optional x86-64 host binary (objdump, as) in standard bin dirs, safe ~/.local/bin, or PATH.
 (def xav-resolve-tool ((name str)) -> (? str) (!fs-ro !exec !try)
-  (cond
-    ((xav-executable-p (cat "/usr/bin/" name)) (cat "/usr/bin/" name))
-    ((xav-executable-p (cat "/bin/" name)) (cat "/bin/" name))
-    ((xav-executable-p (cat "/usr/local/bin/" name)) (cat "/usr/local/bin/" name))
-    (t
-     (let* ((sh-cmd "chk() { [ -O \"$1\" ] || return 1; m=$(ls -ldL -- \"$1\" 2>/dev/null) || return 1; case \"$m\" in ????????w*) return 1;; ?????w*) set -- \"$1\" $m; g=$(id -gn 2>/dev/null) || return 1; [ \"$5\" = \"$g\" ] || return 1;; esac; return 0; }; case \"$1\" in ''|.|*/*|*..*) exit 1;; esac; nl='\n'; case \"$HOME\" in /*) case \"$HOME\" in */..|*/../*|*\"$nl\"*) ;; *) p=\"$HOME/.local/bin/$1\"; if [ -f \"$p\" ] && [ -x \"$p\" ] && chk \"$HOME/.local/bin\" && chk \"$p\"; then printf '%s' \"$p\"; exit 0; fi ;; esac ;; esac; p=$(command -v \"$1\" 2>/dev/null); case \"$p\" in /*) printf '%s' \"$p\" ;; esac")
-            (ex (sys-exec (list "/bin/sh" "-c" sh-cmd "_" name) ""))
-            (found (if (fx= (nth 0 ex) 0) (xav-trim (nth 1 ex)) "")))
-       (if (and (fx> (len found) 0) (xav-executable-p found)) found nil)))))
+  (xav-resolve-tool-in name (list (cat "/usr/bin/" name) (cat "/bin/" name) (cat "/usr/local/bin/" name))))
 
 ;; Create a umask-077 private scratch directory for temporary IR, ELF, and GAS artifacts.
 (def xav-mktemp-dir () -> (pair bool str) !exec

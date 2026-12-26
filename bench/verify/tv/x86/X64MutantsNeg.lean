@@ -2751,10 +2751,12 @@ private def runCfgJoinScale (numBlocks : Nat) : Bool :=
 
 /-- Genuine 16-block CFG join sweep verified end-to-end through `checkX64MirFn` (`O((I + E) log B)`). -/
 theorem scale_cfg_join_16_pos : runCfgJoinScale 16 = true := by decide +kernel
-
-/-- Genuine 32-block CFG join sweep verified end-to-end through `checkX64MirFn` (`O((I + E) log B)`). -/
 theorem scale_cfg_join_32_pos : runCfgJoinScale 32 = true := by decide +kernel
-
+/-- `cmpRM64` (`0x3B`, 108th Tier-1 opcode): 7 canonical encoding forms + non-canonical/wrong-disp mutants. -/
+theorem cmpRM64_7forms_and_mutants_pos_neg :
+    let f7 : List (X64Inst × List UInt8) :=
+      [ (.cmpRM64 Reg64.rax ⟨Reg64.rdi, 0#32⟩, [0x48, 0x3B, 0x07]), (.cmpRM64 Reg64.r9 ⟨Reg64.r13, 0#32⟩, [0x4D, 0x3B, 0x4D, 0x00]), (.cmpRM64 Reg64.rsi ⟨Reg64.rbp, BitVec.ofInt 32 (-24)⟩, [0x48, 0x3B, 0x75, 0xE8]), (.cmpRM64 Reg64.rax ⟨Reg64.r8, 0x1234#32⟩, [0x49, 0x3B, 0x80, 0x34, 0x12, 0x00, 0x00]), (.cmpRM64 Reg64.rax ⟨Reg64.rsp, 0#32⟩, [0x48, 0x3B, 0x04, 0x24]), (.cmpRM64 Reg64.r11 ⟨Reg64.r12, 16#32⟩, [0x4D, 0x3B, 0x5C, 0x24, 0x10]), (.cmpRM64 Reg64.r15 ⟨Reg64.rsp, 0x200#32⟩, [0x4C, 0x3B, 0xBC, 0x24, 0x00, 0x02, 0x00, 0x00]) ]
+    f7.all (fun (i, b) => encodeInstRaw i == b && decodeBytes b == some (i, b.length)) ∧ decodeBytes [0x48, 0x3B, 0x47, 0x00] = none ∧ decodeBytes [0x48, 0x3B, 0x87, 0x10, 0x00, 0x00, 0x00] = none ∧ decodeBytes [0x48, 0x3B, 0xC7] = none ∧ decodeBytes [0x4A, 0x3B, 0x07] = none ∧ runSingleFn [.inst (.cmpRM64 Reg64.rsi ⟨Reg64.rbp, BitVec.ofInt 32 (-24)⟩), .inst .ret] [.cmpRM64 Reg64.rsi ⟨Reg64.rbp, BitVec.ofInt 32 (-24)⟩, .ret] = true ∧ runSingleFn [.inst (.cmpRM64 Reg64.rsi ⟨Reg64.rbp, BitVec.ofInt 32 (-24)⟩), .inst .ret] [.cmpRM64 Reg64.rsi ⟨Reg64.rbp, BitVec.ofInt 32 (-16)⟩, .ret] = false := by decide +kernel
 end Alien.Tv.X64.Mutants
 
 #print axioms Alien.Tv.X64.Mutants.xm1_pos
@@ -2987,3 +2989,4 @@ end Alien.Tv.X64.Mutants
 #print axioms Alien.Tv.X64.Mutants.scale_wide_frame_join_sweep
 #print axioms Alien.Tv.X64.Mutants.scale_cfg_join_16_pos
 #print axioms Alien.Tv.X64.Mutants.scale_cfg_join_32_pos
+#print axioms Alien.Tv.X64.Mutants.cmpRM64_7forms_and_mutants_pos_neg
