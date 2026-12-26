@@ -239,8 +239,22 @@
     ;; 1,500,000 pairs keep 36 MiB live in the old generation.
     "(def- beside-live ((w i64) (k i64) (arena bool)) -> i64 !actors\n"
     "  (let* ((xs (cells 1500000 nil)) (bad (waves w k arena 0))) (if (fx= (len xs) 1500000) bad -1)))\n"
+    ;; Each task holds a live 32 KiB witness across a genuine scratch-heap minor GC (144 x 32 KiB = 4.5 MiB > 4 MiB
+    ;; scratch nursery, zero slabs) plus a scratch-heap major GC (gc-trim!) before returning 8271. When the caller
+    ;; steals any task on L0 scratch, TRUE_PEAK_LIVE records >= 32768 as a positive caller-only witness while
+    ;; caller MINOR/MAJOR/PEAK_LOS stay 0.
+    "(def- steal-gc-loop ((k i64) (acc i64)) -> i64\n"
+    "  (if (fx= k 0) (progn (gc-trim!) acc)\n"
+    "    (steal-gc-loop (fx- k 1) (fx+ acc (u8-vec-ref (u8-vec-make 32768 (fxand k 127)) 32767)))))\n"
+    "(def- steal-gc ((i i64)) -> i64\n"
+    "  (let* ((keep (u8-vec-make 32768 7)) (s (steal-gc-loop 144 0))) (fx+ s (u8-vec-ref keep 32767))))\n"
+    "(def- steal-gc-ok ((v vec) (i i64) (bad i64)) -> i64\n"
+    "  (if (fx= i (len v)) bad (steal-gc-ok v (fx+ i 1) (if (equal (vec-ref v i) 8271) bad (fx+ bad 1)))))\n"
     "(def- medium ((w i64) (cmd str)) -> i64 !actors\n"
     "  (cond ((equal cmd \"medium-cold\") (adopt w 65536))\n"
+    "        ((equal cmd \"medium-steal-iso\")\n"
+    "         (let ((bad0 (steal-gc-ok (pmap-vec steal-gc (ids 0 (fx* w 4))) 0 0)))\n"
+    "           (fx+ bad0 (adopt w 65536))))\n"
     ;; 8 MiB of dead vectors in the caller's nursery opens the zero-copy path.
     "        ((and (fx>= (string-find \"medium-adopt medium-churn medium-major medium-promote-cap medium-held\" cmd 0) 0) (fx< (churn 128 0) 0)) -1)\n"
     "        ((equal cmd \"medium-adopt\") (adopt w 65536))\n"
@@ -372,6 +386,28 @@
     (print (cat "PASS " tag " lanes=" (str w) " medium-wide page faults=" (str n)))
     0))
 
+;; Requires a stolen-task scratch minor+major GC under `items > pool workers` (`pool` lanes, `4*w` stolen items)
+;; to prove caller execution via TRUE_PEAK_LIVE >= 32768 while leaving caller MINOR, MAJOR, and cold-adopt PEAK_LOS at 0.
+(def- check-steal-iso ((run (list str)) (tag str) (pool i64) (w i64)) -> i64 (!io !exec)
+  (let ((nc (s/parse-uint (s/trim (run-ok (list "nproc") "nproc")))))
+    (if (or (null nc) (fx< nc 3))
+      (progn (print (cat "[SKIP] par_pool_handoff_unwind " tag " steal-gc-iso: need 3 or more CPUs")) 0)
+      (let* ((r (sys-exec (append (list "/usr/bin/env" (cat "ALIEN_POOL_MAX_WORKERS=" (str pool))
+                                        (cat "ALIEN_PAR_WORKERS=" (str pool)))
+                                  (append run (list "--gc-stats" "--call" "main" "--" "medium-steal-iso" (str w)))) ""))
+             (out (cat (nth 1 r) (nth 2 r)))
+             (mn (gc-stat out " MINOR=")) (mj (gc-stat out " MAJOR="))
+             (pk (gc-stat out " PEAK_LOS=")) (tpk (gc-stat out " TRUE_PEAK_LIVE=")))
+        (if (or (not (fx= (nth 0 r) 0)) (not (equal (first-line out) "MEDIUM bad=0"))
+                (null tpk) (fx< tpk 32768)
+                (not (equal mn 0)) (not (equal mj 0)) (not (equal pk 0)))
+          (error (cat tag " medium-steal-iso pool=" (str pool) " w=" (str w) ": rc=" (str (nth 0 r))
+                      " TRUE_PEAK_LIVE=" (str tpk) " MINOR=" (str mn)
+                      " MAJOR=" (str mj) " PEAK_LOS=" (str pk) ": " out)))
+        (print (cat "PASS " tag " pool=" (str pool) " w=" (str w)
+                    " medium-steal-iso TRUE_PEAK_LIVE=" (str tpk) " MINOR=0 MAJOR=0 PEAK_LOS=0"))
+        0))))
+
 ;; Large-result batches: correct values with live young inputs, then the large-object bounds.
 (def- check-batches ((bin str) (tag str) (gc64 (list str))) -> i64 (!io !exec)
   (progn
@@ -382,6 +418,8 @@
     (check-bounds (list bin) tag 4 "HELD 21" "YOUNG 16")
     (check-medium (list bin) tag 8)
     (check-medium (list bin) tag 4)
+    (check-steal-iso (list bin) tag 4 4)
+    (check-steal-iso (list bin) tag 4 8)
     (check-wide bin tag 8)
     (check-msgs (list bin) tag)))
 
@@ -467,6 +505,7 @@
                    (check-a64 qemu ba64 "dives" "DIVES 50") (check-a64 qemu ba64 "cross" "CROSS bad=0")
                    (check-bounds (list qemu ba64) "aarch64" 4 "HELD 21" "YOUNG 16")
                    (check-medium (list qemu ba64) "aarch64" 4)
+                   (check-steal-iso (list qemu ba64) "aarch64" 4 4)
                    (check-msgs (list qemu ba64) "aarch64")))
           (print "PASS par_pool_handoff_unwind_test: all checks verified")
           0)))))
