@@ -1,0 +1,121 @@
+;;; tests/os/ui/test_os_ime.aln -- Headless unit suite for lib/os/ui_mods/ime.aln.
+;;; Verifies 32-key responsive layout across desktop/mobile viewports, SHIFT auto-release,
+;;; 123 layer switching, backspace/enter/space/dismiss, private-field hash redaction,
+;;; and lock/consent lifecycle fence suppression.
+
+(import os.ime :as ime)
+
+;; Abort test suite on assertion failure with descriptive message.
+(def- need ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "test_os_ime FAIL: " msg))))
+
+;; Tap key with exact label on st at timestamps t0/t1 and event seqs s0/s1.
+(def- tap-label ((st ime/ImeState) (label str) (cid i64) (t0 i64) (s0 i64)) -> ime/ImeStep
+  (let* ((vw (ime/imestate-vp-w st))
+         (vh (ime/imestate-vp-h st))
+         (lay (ime/imestate-layer st))
+         (mep (ime/imestate-mode-epoch st))
+         (idx (ime/ime-find-key-idx vw vh lay label))
+         (_ (need (>= idx 0) (cat "key not found: " label)))
+         (ctr (ime/ime-key-center-fp256 vw vh lay idx))
+         (cx (at ctr 0))
+         (cy (at ctr 1))
+         (r1 (ime/ime-step-touch st (ime/make-ImeTouch s0 cid cx cy (ime/TOUCH-DOWN) t0 mep))))
+    (ime/ime-step-touch (ime/imestep-state r1)
+                        (ime/make-ImeTouch (fx+ s0 1) cid cx cy (ime/TOUCH-UP) (fx+ t0 20) mep))))
+
+;; Test layout sizing, SHIFT auto-release, 123 layer, space/del/enter/hide commits.
+(def- test-layers-and-commits () -> i64
+  (let* ((s0 (ime/ime-open-at (ime/ime-init 1280 720 1) 7 nil 100 1))
+         (_ (need (and (ime/ime-effective-visible? s0)
+                       (= (len (ime/ime-layout-keys 1280 720 0)) 32)
+                       (> (ime/ime-height s0) 0))
+                  "desktop viewport builds 32-key visible layout"))
+         ;; Tap SHF -> enters layer 1 (uppercase)
+         (r1 (tap-label s0 "SHF" 1 200 2))
+         (_ (need (and (= (ime/imeaction-kind (ime/imestep-action r1)) (ime/IME-ACT-LAYER))
+                       (= (ime/imestate-layer (ime/imestep-state r1)) (ime/IME-LAYER-SHIFT)))
+                  "SHF switches to uppercase layer"))
+         ;; Tap 'A' -> commits "A" and auto-releases back to layer 0
+         (r2 (tap-label (ime/imestep-state r1) "A" 2 300 4))
+         (a2 (ime/imestep-action r2))
+         (_ (need (and (= (ime/imeaction-kind a2) (ime/IME-ACT-COMMIT))
+                       (equal (ime/imeaction-text a2) "A")
+                       (= (ime/imeaction-session-id a2) 7)
+                       (= (ime/imestate-layer (ime/imestep-state r2)) (ime/IME-LAYER-LOWER)))
+                  "SHIFT auto-releases after committing uppercase letter"))
+         ;; GPT L1: one-shot SHIFT also auto-releases on SPACE commit
+         (rs1 (tap-label (ime/imestep-state r2) "SHF" 9 340 6))
+         (rs2 (tap-label (ime/imestep-state rs1) "SPACE" 10 370 8))
+         (_ (need (and (= (ime/imeaction-kind (ime/imestep-action rs2)) (ime/IME-ACT-COMMIT))
+                       (equal (ime/imeaction-text (ime/imestep-action rs2)) " ")
+                       (= (ime/imestate-layer (ime/imestep-state rs2)) (ime/IME-LAYER-LOWER))
+                       (= (ime/imeaction-layer (ime/imestep-action rs2)) (ime/IME-LAYER-LOWER)))
+                  "one-shot SHIFT auto-releases on SPACE commit"))
+         ;; Switch to 123 layer and commit '5'
+         (r3 (tap-label (ime/imestep-state rs2) "123" 3 400 10))
+         (r4 (tap-label (ime/imestep-state r3) "5" 4 500 12))
+         (_ (need (and (= (ime/imeaction-kind (ime/imestep-action r4)) (ime/IME-ACT-COMMIT))
+                       (equal (ime/imeaction-text (ime/imestep-action r4)) "5")
+                       (= (ime/imestate-layer (ime/imestep-state r4)) (ime/IME-LAYER-NUM)))
+                  "123 layer stays active after digit commit"))
+         ;; DEL, SPACE, RET, HIDE actions
+         (r5 (tap-label (ime/imestep-state r4) "DEL" 5 600 14))
+         (_ (need (= (ime/imeaction-kind (ime/imestep-action r5)) (ime/IME-ACT-BACKSPACE)) "DEL emits backspace"))
+         (r6 (tap-label (ime/imestep-state r5) "SPACE" 6 700 16))
+         (_ (need (equal (ime/imeaction-text (ime/imestep-action r6)) " ") "SPACE commits ASCII 32"))
+         (r7 (tap-label (ime/imestep-state r6) "RET" 7 800 18))
+         (_ (need (= (ime/imeaction-kind (ime/imestep-action r7)) (ime/IME-ACT-ENTER)) "RET emits enter"))
+         (r8 (tap-label (ime/imestep-state r7) "HIDE" 8 900 20))
+         (_ (need (and (= (ime/imeaction-kind (ime/imestep-action r8)) (ime/IME-ACT-DISMISS))
+                       (not (ime/ime-effective-visible? (ime/imestep-state r8)))
+                       (= (ime/ime-height (ime/imestep-state r8)) 0))
+                  "HIDE dismisses IME cleanly")))
+    9))
+
+;; Test lock/consent suppression, pre-fence replay blocking, and private-field hash redaction.
+(def- test-suppression-and-private-redaction () -> i64
+  (let* (;; Locked start refuses ime-open-at
+         (lk0 (ime/ime-init-locked 360 800 1))
+         (lk1 (ime/ime-open-at lk0 9 nil 100 1))
+         (_ (need (not (ime/ime-effective-visible? lk1)) "locked IME refuses open"))
+         ;; Unlock at fence (200, 10), open private session
+         (u0 (ime/ime-set-locked-at lk1 nil 200 10))
+         (p0 (ime/ime-open-at u0 42 t 210 11))
+         (_ (need (and (ime/ime-effective-visible? p0) (ime/imestate-private-field p0))
+                  "unlocked private session opens"))
+         ;; Private-field hash redaction: pressing 'q' vs pressing 'p' produces identical state hash & SHA-256!
+         (iq (ime/ime-find-key-idx 360 800 0 "q"))
+         (ip (ime/ime-find-key-idx 360 800 0 "p"))
+         (cq (ime/ime-key-center-fp256 360 800 0 iq))
+         (cp (ime/ime-key-center-fp256 360 800 0 ip))
+         (dq (ime/imestep-state (ime/ime-step-touch p0 (ime/make-ImeTouch 12 1 (at cq 0) (at cq 1) (ime/TOUCH-DOWN) 250 1))))
+         (dp (ime/imestep-state (ime/ime-step-touch p0 (ime/make-ImeTouch 12 1 (at cp 0) (at cp 1) (ime/TOUCH-DOWN) 250 1))))
+         (_ (need (and (= (ime/ime-state-hash dq) (ime/ime-state-hash dp))
+                       (equal (ime/ime-state-sha256 dq) (ime/ime-state-sha256 dp)))
+                  "private field redacts pressed key identity in hash and SHA-256"))
+         ;; Consent modal suppresses touches and fences against replay
+         (c0 (ime/ime-set-consent-at p0 t 300 20))
+         (_ (need (not (ime/ime-effective-visible? c0)) "consent hides keyboard"))
+         (cs (ime/ime-step-touch c0 (ime/make-ImeTouch 21 1 (at cq 0) (at cq 1) (ime/TOUCH-DOWN) 310 1)))
+         (_ (need (= (ime/imeaction-kind (ime/imestep-action cs)) (ime/IME-ACT-SUPPRESSED))
+                  "consent suppresses touch"))
+         ;; Release consent at fence (400, 30); stale pre-fence touch (350, 25) is rejected
+         (c1 (ime/ime-set-consent-at c0 nil 400 30))
+         (st-rep (ime/ime-step-touch c1 (ime/make-ImeTouch 25 1 (at cq 0) (at cq 1) (ime/TOUCH-DOWN) 350 1)))
+         (_ (need (= (ime/imestate-pressed-idx (ime/imestep-state st-rep)) -1)
+                  "pre-fence touch rejected after consent dismissal"))
+         ;; Tiny 0x0 viewport hides cleanly
+         (z0 (ime/ime-set-mode-at c1 2 0 0 500 40))
+         (_ (need (and (not (ime/ime-effective-visible? z0))
+                       (= (len (ime/ime-layout-keys 0 0 0)) 0))
+                  "0x0 viewport hides cleanly")))
+    7))
+
+;; Entrypoint running all os.ime headless tests.
+(def main () -> i64 !io
+  (let ((n (fx+ (test-layers-and-commits) (test-suppression-and-private-redaction))))
+    (progn
+      (print (cat "test_os_ime: " (str n) " checks ok"))
+      (print "ALL_TESTS_PASSED")
+      0)))
