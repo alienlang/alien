@@ -27,16 +27,13 @@
           gitignore-explain gitignore-explain-checked gitignore-explain-direct
           gitignore-filter gitignore-filter-checked
           gitignore-filter-entries gitignore-filter-entries-checked)
-
   ;; Configurable resource caps and match flags; numeric fields are generic so BigInts clamp safely.
   (struct (GlobOpts n)
     (max-pattern-bytes n) (max-path-bytes n) (max-rules n) (max-braces n)
     (case-insensitive? bool) (literal-separator? bool))
-
   ;; Fill fresh unique dst[idx..0] backwards from reversed list acc in one zero-alloc pass.
   (def- (fill-rev-vec v) ((acc (list v)) (dst (!vec v)) (idx i64)) -> (vec v)
     (if (fx< idx 0) (let ((done dst)) done) (fill-rev-vec (cdr acc) (put dst idx (car acc)) (fx- idx 1))))
-
   ;; Compiled single-branch automaton with flat op/arg arrays, 256-bit class bitmasks, and fast-path metadata.
   (struct GlobBranch
     (ops i64-vec) (args i64-vec) (classes i64-vec) (nstates i64) (kind i64) (lit str)
@@ -45,26 +42,21 @@
     (case-insensitive? bool) (literal-separator? bool)
     (head-lit str) (head-b0 i64) (tail-lit str) (tail-last i64)
     (mid-kind i64) (mid-lit str) (mid-lit2 str))
-
   ;; Compiled glob pattern holding brace-expanded branches, single-branch/fast-mode/word-reject metadata, and limits.
   ;; fast-mode packs (mode << 3) | flags (bit0=u32-pfx, bit1=u32-sfx, bit2=inline-direct in glob-matches?):
   ;; modes: 0=generic, 1=u32-pfx, 2=u32-sfx, 3=u16-sfx, 4=u32-pfx+sfx, 5/6=2B/1B-tail-mask, 7=u32-pfx+u16-sfx, 8=exact44,
-  ;; 9=exact-mid5 (head-u32=rb, tail-lo=ri, tail-hi=mln, tail-u32=u32-0), 10=exact-head, 11=exact-tail-ns, 12=1/2-branch 3B sfx (folds 17), 13=2-branch 4B sfx, 14=exact-ht, 15/16=exact-tail4/head4.
+  ;; 9=exact-mid5 (head-u32=rb|(ri<<8)|(mln<<16), tail-u32=u32-0), 10=exact-head, 11=exact-tail-ns, 12=1/2-branch 3B sfx (folds 17), 13=2-branch 4B sfx, 14=exact-ht, 15/16=exact-tail4/head4.
   (struct Glob
     (pattern str) (branches (vec GlobBranch)) (single (? GlobBranch)) (common-pfx str) (common-b0 i64)
     (min-len i64) (tail-lo i64) (tail-hi i64)
     (fast-mode i64) (head-u32 i64) (tail-u32 i64) (tail2-lo i64) (tail2-hi i64)
     (max-path-bytes i64) (case-insensitive? bool) (literal-separator? bool))
-
   ;; One compiled .gitignore rule with 1-based source line, trimmed rule text, and Git flags.
   (struct IgnoreRule (line i64) (raw-pattern str) (negated? bool) (dir-only? bool) (anchored? bool) (branch GlobBranch))
-
   ;; Compiled .gitignore rule set storing deduplicated effective rules, total parsed rule count, and path limits.
   (struct GitIgnore (rules (vec IgnoreRule)) (total-rules i64) (max-path-bytes i64) (case-insensitive? bool))
-
   ;; Match explanation returned by gitignore-explain: winning rule metadata or NoMatch.
   (data IgnoreMatch (Matched (line i64) (pattern str) (negated? bool)) (NoMatch))
-
   ;; Default maximum accepted pattern length in bytes (4 KiB).
   (def glob-default-max-pattern-bytes () -> i64 4096)
   ;; Hard ceiling on configurable pattern length in bytes (64 KiB).
@@ -87,7 +79,6 @@
   (def- hard-max-gitignore-bytes () -> i64 16777216)
   ;; Hard ceiling on total compiled NFA states and expanded brace bytes across one Glob.
   (def- hard-max-total-states () -> i64 131072)
-
   ;; Default glob options: 4 KiB pattern/path caps, 10k rules, 256 braces, case-sensitive, literal '/'.
   (def glob-default-opts () -> (GlobOpts i64) (make-globopts 4096 4096 10000 256 nil t))
   ;; Clamps any exact integer (including BigInts outside 61-bit fixnum range) into [lo, hi].
@@ -118,14 +109,18 @@
       ((fx<= (fx+ i 16) end) (if (has-nul-2w? s i (fx+ i 8)) t (has-nul-swar8? s (fx+ i 16) end)))
       ((fx>= i end) nil)
       (t (has-nul-2w? s (fx- end 16) (fx- end 8)))))
-
   ;; Returns true when string s contains NO embedded NUL byte (direct tail-callable form for zero-frame glob-matches? & glob-matches-rest).
   (def- no-nul? ((s str)) -> bool
     (let ((n (len s)))
       (cond
         ((fx= n 0) t)
-        ((fx<= n 32)
+        ((fx<= n 48)
          (cond
+           ((fx>= n 33)
+            (not
+              (or (has-nul-2w? s 0 8)
+                (has-nul-2w? s 16 24)
+                (has-nul-2w? s (fx- n 16) (fx- n 8)))))
            ((fx>= n 17) (not (or (has-nul-2w? s 0 8) (has-nul-2w? s (fx- n 16) (fx- n 8)))))
            ((fx>= n 8) (not (has-nul-2w? s 0 (fx- n 8))))
            ((fx>= n 4)
@@ -142,55 +137,42 @@
              (has-nul-2w? s (fx- n 16) (fx- n 8)))))
         ((fx> n 64) (fx< (bytes-find-byte s 0 0) 0))
         (t (not (has-nul-swar8? s 0 n))))))
-
   ;; Returns true when string s contains an embedded NUL byte.
   (def- has-nul? ((s str)) -> bool (not (no-nul? s)))
-
   ;; Allocates an empty 256-bit byte set represented as eight 32-bit fixnum words.
   (def- cset-new () -> !i64-vec (i64-vec-make 8 0))
-
   ;; Tests whether byte b (0..255) is present in 8-word bitset cs.
   (def- cset-has ((cs i64-vec) (b i64)) -> bool
     (not (fx= (fxand (at cs (fxshr b 5)) (fxshl 1 (fxand b 31))) 0)))
-
   ;; Tests whether byte b (0..255) is present in class cid inside packed table classes.
   (def- class-table-has ((classes i64-vec) (cid i64) (b i64)) -> bool
     (not (fx= (fxand (at classes (fx+ (fxshl cid 3) (fxshr b 5))) (fxshl 1 (fxand b 31))) 0)))
-
   ;; Returns true when class cid inside classes shares at least one byte with 8-word bitset pset.
   (def- class-intersects-loop ((classes i64-vec) (base i64) (pset i64-vec) (w i64)) -> bool
     (cond ((fx>= w 8) nil)
           ((not (fx= (fxand (at classes (fx+ base w)) (at pset w)) 0)) t)
           (t (class-intersects-loop classes base pset (fx+ w 1)))))
-
   ;; Tests whether packed class cid overlaps the 256-bit path byte-presence bitset pset.
   (def- class-intersects-set? ((classes i64-vec) (cid i64) (pset i64-vec)) -> bool
     (class-intersects-loop classes (fxshl cid 3) pset 0))
-
   ;; Sets bit b (0..255) in unique 8-word bitset cs.
   (def- cset-add ((cs !i64-vec) (b i64)) -> !i64-vec
     (let ((w (fxshr b 5))) (put cs w (fxor (at cs w) (fxshl 1 (fxand b 31))))))
-
   ;; Clears bit b (0..255) in unique 8-word bitset cs.
   (def- cset-clear ((cs !i64-vec) (b i64)) -> !i64-vec
     (let ((w (fxshr b 5))) (put cs w (fxand (at cs w) (fxxor (fxshl 1 (fxand b 31)) 4294967295)))))
-
   ;; Sets all bytes in inclusive range [lo, hi] in unique bitset cs.
   (def- cset-add-range ((cs !i64-vec) (lo i64) (hi i64)) -> !i64-vec
     (if (fx> lo hi) cs (cset-add-range (cset-add cs lo) (fx+ lo 1) hi)))
-
   ;; Sets ascii-lower(ch) for every byte ch in inclusive range [lo, hi] (Git WM_CASEFOLD range).
   (def- cset-add-range-lower ((cs !i64-vec) (lo i64) (hi i64)) -> !i64-vec
     (if (fx> lo hi) cs (cset-add-range-lower (cset-add cs (ascii-lower lo)) (fx+ lo 1) hi)))
-
   ;; Unions words w..7 of bitset src into unique bitset dst.
   (def- cset-union-loop ((dst !i64-vec) (src i64-vec) (w i64)) -> !i64-vec
     (if (fx>= w 8) dst (cset-union-loop (put dst w (fxor (at dst w) (at src w))) src (fx+ w 1))))
-
   ;; Complements all 256 bits across words w..7 of unique bitset cs.
   (def- cset-negate-loop ((cs !i64-vec) (w i64)) -> !i64-vec
     (if (fx>= w 8) cs (cset-negate-loop (put cs w (fxxor (at cs w) 4294967295)) (fx+ w 1))))
-
   ;; Closes unique bitset cs under ASCII case folding for A..Z and a..z starting at c.
   (def- cset-fold-loop ((cs !i64-vec) (c i64)) -> !i64-vec
     (if (fx> c 90) cs
@@ -198,14 +180,12 @@
              (hu (not (fx= (fxand (at cs (fxshr c 5)) (fxshl 1 (fxand c 31))) 0)))
              (hl (not (fx= (fxand (at cs (fxshr lo 5)) (fxshl 1 (fxand lo 31))) 0))))
         (cset-fold-loop (if (or hu hl) (cset-add (cset-add cs c) lo) cs) (fx+ c 1)))))
-
   ;; Maps one of the 12 POSIX character class names to an integer id 0..11, or -1 if unknown.
   (def- posix-class-id ((name str)) -> i64
     (cond ((equal name "alnum") 0) ((equal name "alpha") 1) ((equal name "blank") 2)
           ((equal name "cntrl") 3) ((equal name "digit") 4) ((equal name "graph") 5)
           ((equal name "lower") 6) ((equal name "print") 7) ((equal name "punct") 8)
           ((equal name "space") 9) ((equal name "upper") 10) ((equal name "xdigit") 11) (t -1)))
-
   ;; Adds the bytes of POSIX character class cid (0..11) into unique bitset cs.
   (def- cset-add-posix-id ((cs !i64-vec) (cid i64)) -> !i64-vec
     (case cid
@@ -221,34 +201,28 @@
       (9 (cset-add (cset-add-range cs 9 13) 32))
       (10 (cset-add-range cs 65 90))
       (else (cset-add-range (cset-add-range (cset-add-range cs 48 57) 65 70) 97 102))))
-
   ;; Adds POSIX class cid into cs; in Git WM_CASEFOLD mode folds only the POSIX class bits.
   (def- cset-add-posix-mode ((cs !i64-vec) (cid i64) (icase bool) (strict? bool)) -> !i64-vec
     (if (and icase (not strict?))
       (let (((tmp !i64-vec) (cset-fold-loop (cset-add-posix-id (cset-new) cid) 65))) (cset-union-loop cs tmp 0))
       (cset-add-posix-id cs cid)))
-
   ;; Scans forward from k inside pat[..n) for ":]" before hitting ']', returning colon index or -1.
   (def- find-posix-end ((pat str) (k i64) (n i64)) -> i64
     (cond ((fx>= k n) -1)
           ((and (fx= (byte pat k) 58) (fx< (fx+ k 1) n) (fx= (byte pat (fx+ k 1)) 93)) k)
           ((fx= (byte pat k) 93) -1)
           (t (find-posix-end pat (fx+ k 1) n))))
-
   ;; Internal outcome of parsing one [...] character class: bitset + next offset or error message.
   (data ClassRes (ClassOk (bits i64-vec) (next i64)) (ClassErr (msg str)))
-
   ;; Finalizes a character class bitset under strict glob or Git WM_CASEFOLD semantics.
   (def- finalize-class ((cs !i64-vec) (neg bool) (icase bool) (lit-sep bool) (strict? bool)) -> i64-vec
     (let* (((cs1 !i64-vec) (if (and icase strict?) (cset-fold-loop cs 65) cs))
            ((cs2 !i64-vec) (if neg (cset-negate-loop cs1 0) cs1))
            ((cs3 !i64-vec) (if lit-sep (cset-clear cs2 47) cs2)))
       cs3))
-
   ;; Adds inclusive range [lo, hi] to cs using Git WM_CASEFOLD lowering when icase and not strict?.
   (def- add-class-range ((cs !i64-vec) (lo i64) (hi i64) (icase bool) (strict? bool)) -> !i64-vec
     (if (and icase (not strict?)) (cset-add-range-lower cs lo hi) (cset-add-range cs lo hi)))
-
   ;; Parses the interior of a [...] class starting at i (after '[' and optional '!'/'^').
   (def- parse-class-loop ((pat str) (i i64) (n i64) (cs !i64-vec)
                           (first? bool) (has-prev? bool) (prev-ch i64)
@@ -279,7 +253,6 @@
              (let ((ch (byte pat (fx+ i 1))))
                (parse-class-loop pat (fx+ i 2) n (cset-add cs ch) nil t ch neg icase lit-sep strict?))))
           (t (parse-class-loop pat (fx+ i 1) n (cset-add cs c) nil t c neg icase lit-sep strict?))))))
-
   ;; Parses a [...] character class starting at index start (where pat[start] == '[').
   (def- parse-class ((pat str) (start i64) (n i64) (icase bool) (lit-sep bool) (strict? bool)) -> ClassRes
     (let ((i (fx+ start 1)))
@@ -288,12 +261,10 @@
           (if (or (fx= b 33) (fx= b 94))
             (parse-class-loop pat (fx+ i 1) n (cset-new) t nil 0 t icase lit-sep strict?)
             (parse-class-loop pat i n (cset-new) t nil 0 nil icase lit-sep strict?))))))
-
   ;; Returns true when string s[i..n) contains any '{' or '}' byte via SIMD scans.
   (def- has-brace-loop ((s str) (i i64) (n i64)) -> bool
     (let ((p1 (bytes-find-byte s i 123)))
       (or (and (fx>= p1 0) (fx< p1 n)) (let ((p2 (bytes-find-byte s i 125))) (and (fx>= p2 0) (fx< p2 n))))))
-
   ;; Advances past a [...] class inside the brace scanner without interpreting '{', ',', or '}'.
   (def- skip-bracket-loop ((pat str) (i i64) (n i64) (first? bool)) -> i64
     (if (fx>= i n) -1
@@ -305,16 +276,13 @@
              (skip-bracket-loop pat (if (fx>= end-col 0) (fx+ end-col 2) (fx+ i 1)) n nil)))
           ((fx= c 92) (if (fx>= (fx+ i 1) n) -1 (skip-bracket-loop pat (fx+ i 2) n nil)))
           (t (skip-bracket-loop pat (fx+ i 1) n nil))))))
-
   ;; Skips past pat[start..] starting at '['; returns index after closing ']' or -1 if unclosed.
   (def- skip-bracket ((pat str) (start i64) (n i64)) -> i64
     (let ((i (fx+ start 1)))
       (if (fx>= i n) -1
         (let ((b (byte pat i))) (skip-bracket-loop pat (if (or (fx= b 33) (fx= b 94)) (fx+ i 1) i) n t)))))
-
   ;; Internal result of parsing a brace sequence or brace group.
   (data BraceRes (BraceOk (items (list str)) (count i64) (next i64)) (BraceErr (msg str)))
-
   ;; Scans a literal segment inside brace parsing up to '{', '}', or (when depth > 0) ','.
   (def- scan-brace-lit ((pat str) (i i64) (n i64) (depth i64)) -> i64
     (if (fx>= i n) i
@@ -325,7 +293,6 @@
           ((fx= c 92) (if (fx>= (fx+ i 1) n) -1 (scan-brace-lit pat (fx+ i 2) n depth)))
           ((fx= c 91) (let ((after (skip-bracket pat i n))) (if (fx< after 0) -2 (scan-brace-lit pat after n depth))))
           (t (scan-brace-lit pat (fx+ i 1) n depth))))))
-
   ;; Appends suffix chunk to every string in xs while enforcing per-branch and total byte budgets.
   (def- append-chunk-loop ((xs (list str)) (chunk str) (clen i64) (max-pat i64)
                            (tot i64) (acc (list str))) -> (res/Result (list str) str)
@@ -334,7 +301,6 @@
         (cond ((fx> nlen max-pat) (res/Err "expanded pattern exceeds max-pattern-bytes"))
               ((fx> tot2 (hard-max-total-states)) (res/Err "brace expansion exceeds byte budget"))
               (t (append-chunk-loop (cdr xs) chunk clen max-pat tot2 (cons (cat s chunk) acc)))))))
-
   ;; Computes prefix + each element of ys, prepending results to acc while enforcing byte budgets.
   (def- cart-inner ((pfx str) (plen i64) (ys (list str)) (max-pat i64)
                     (tot i64) (acc (list str))) -> (res/Result (pair (list str) i64) str)
@@ -343,7 +309,6 @@
         (cond ((fx> nlen max-pat) (res/Err "expanded pattern exceeds max-pattern-bytes"))
               ((fx> tot2 (hard-max-total-states)) (res/Err "brace expansion exceeds byte budget"))
               (t (cart-inner pfx plen (cdr ys) max-pat tot2 (cons (cat pfx y) acc)))))))
-
   ;; Computes the Cartesian concatenation of xs and ys while enforcing per-branch and total budgets.
   (def- cart-outer ((xs (list str)) (ys (list str)) (max-pat i64) (tot i64) (acc (list str))) -> (res/Result (list str) str)
     (if (null xs) (res/Ok (reverse acc))
@@ -714,37 +679,28 @@
       (let ((r (path-byte-rank (byte ml i))))
         (if (fx< r best-r) (pick-rare-byte ml (fx+ i 1) lim i r) (pick-rare-byte ml (fx+ i 1) lim best-i best-r)))))
 
-  ;; 100% frameless 6-GP-param zero-call 16B/8B u64 SWAR segment-aligned candidate finder for mode-9 (**/LIT/**, mln >= 8).
-  ;; Returns first offset f in [i..max-st] where s[f..f+4)==u32-0 and (f==0 || s[f-1]=='/'), or -1 if none.
-  (def- find-mid5-pos ((s str) (i i64) (max-st i64) (rb i64) (ri i64) (u32-0 i64)) -> i64
-    (if (fx> i max-st) -1
-      (let* ((p (fx+ i ri)) (pat (u64* 72340172838076673 rb))
-             (m0 (u64-has-zero (u64-xor (bytes-u64-at s p) pat))))
-        (cond
-          ((fx<= (fx+ i 8) max-st)
-           (let ((m1 (u64-has-zero (u64-xor (bytes-u64-at s (fx+ p 8)) pat))))
-             (cond
-               ((u64= (u64-or m0 m1) 0)
-                (if (fx> (fx+ i 16) max-st) -1 (find-mid5-pos s (fx+ i 16) max-st rb ri u32-0)))
-               (t (let ((f (if (not (u64= m0 0)) (fx+ i (fxshr (i64-ctz m0) 3)) (fx+ (fx+ i 8) (fxshr (i64-ctz m1) 3)))))
-                    (cond
-                      ((fx> f max-st) -1)
-                      ((and (fx= (bytes-u32-at s f) u32-0) (or (fx= f 0) (fx= (byte s (fx- f 1)) 47))) f)
-                      (t (find-mid5-pos s (fx+ f 1) max-st rb ri u32-0))))))))
-          ((not (u64= m0 0))
-           (let ((f (fx+ i (fxshr (i64-ctz m0) 3))))
-             (cond
-               ((fx> f max-st) -1)
-               ((and (fx= (bytes-u32-at s f) u32-0) (or (fx= f 0) (fx= (byte s (fx- f 1)) 47))) f)
-               (t (find-mid5-pos s (fx+ f 1) max-st rb ri u32-0)))))
-          (t -1)))))
+  ;; Cold verification helper for mode-9 candidate matches (called on < 1% of paths so find-mid5-loop stays 100% frameless!).
+  (def- match-mode9-hit ((g Glob) (s str) (f i64) (max-p i64) (pack i64)) -> bool
+    (let ((sbr (glob-single g)) (ri (fxand (fxshr pack 8) 255)))
+      (if (null sbr) nil
+        (let* ((ml (globbranch-mid-lit sbr)) (mln (string-length ml)))
+          (if (lit-eq-at? s f ml mln) (no-nul? s)
+            (find-mid5-loop g s (fx+ (fx+ f 1) ri) max-p pack))))))
 
-  ;; Verifies mode-9 candidate matches returned by frameless find-mid5-pos against full literal ml.
-  (def- find-mid5-u64 ((s str) (f i64) (max-st i64) (ml str) (mln i64) (rb i64) (ri i64) (u32-0 i64)) -> bool
-    (cond
-      ((fx< f 0) nil)
-      ((lit-eq-at? s f ml mln) t)
-      (t (find-mid5-u64 s (find-mid5-pos s (fx+ f 1) max-st rb ri u32-0) max-st ml mln rb ri u32-0))))
+  ;; 5-GP-param 8B u64 SWAR segment-aligned loop for mode-9 (**/LIT/**, mln >= 8; tail-called from frameless match-mode9!).
+  ;; pack = rb:8 | (ri:8 << 8) | (u32_0:32 << 16); p starts at ri and scans through max-p = (plen - mln) + ri.
+  (def- find-mid5-loop ((g Glob) (s str) (p i64) (max-p i64) (pack i64)) -> bool
+    (if (fx> p max-p) nil
+      (let ((m0 (u64-has-zero (u64-xor (bytes-u64-at s p) (u64* 72340172838076673 (fxand pack 255))))))
+        (if (u64= m0 0)
+          (find-mid5-loop g s (fx+ p 8) max-p pack)
+          (let ((hp (fx+ p (fxshr (i64-ctz m0) 3))))
+            (if (fx> hp max-p) nil
+              (let ((f (fx- hp (fxand (fxshr pack 8) 255))))
+                (if (and (fx= (bytes-u32-at s f) (fxshr pack 16))
+                         (or (fx= f 0) (fx= (byte s (fx- f 1)) 47)))
+                  (match-mode9-hit g s f max-p pack)
+                  (find-mid5-loop g s (fx+ hp 1) max-p pack)))))))))
 
   ;; Returns true when folded byte target appears at least once in s[i..end).
   (def- range-has-byte? ((s str) (i i64) (end i64) (target i64) (icase bool)) -> bool
@@ -1138,7 +1094,10 @@
                                   ((fx= fmode0 12) (let ((s0 (globbranch-tail-lit (vec-ref br-vec 0))))
                                                      (fxor (bytes-u16-at s0 0) (fxshl (byte s0 2) 16))))
                                   ((fx= fmode0 13) (bytes-u32-at (globbranch-tail-lit (vec-ref br-vec 0)) 0))
-                                  ((fx= fmode0 9) (if (fx>= m9r 0) (fxand m9r 255) -1))
+                                  ((fx= fmode0 9)
+                                   (if (and (fx>= m9r 0) (not (null single)))
+                                     (fxor m9r (fxshl (len (globbranch-mid-lit single)) 16))
+                                     -1))
                                   (t hu32)))
                             (tw (cond
                                   ((fx= fmode0 17) (fxor (bytes-u16-at tl0 0) (fxshl (byte tl0 2) 16)))
@@ -1148,10 +1107,8 @@
                                   ((and (fx= fmode0 9) (not (null single)))
                                    (let ((ml9 (globbranch-mid-lit single))) (if (fx>= (len ml9) 8) (bytes-u32-at ml9 0) -1)))
                                   ((or (fx= fmode0 3) (fx= fmode0 7) (and (fx= fmode0 14) (fx< tu32 0))) tu16)
-                                  (t tu32)))
-                            (tlo1 (if (and (fx= fmode0 9) (fx>= m9r 0)) (fxshr m9r 8) tlo))
-                            (thi1 (if (and (fx= fmode0 9) (not (null single))) (len (globbranch-mid-lit single)) thi0)))
-                       (res/Ok (make-glob pattern br-vec single cpfx cb0 ml tlo1 thi1 fmode hw tw t2lo t2hi0
+                                  (t tu32))))
+                       (res/Ok (make-glob pattern br-vec single cpfx cb0 ml tlo thi0 fmode hw tw t2lo t2hi0
                                           max-path icase lit-sep)))))))))))))
 
   ;; Compiles a glob pattern with custom clamped GlobOpts.
@@ -1298,19 +1255,16 @@
           ((fx= ok-fast 2) (no-nul? path))
           (t (glob-match-slow g path plen))))))
 
-  ;; Dedicated fast mode-9 matcher (**/LIT/**) calling frameless find-mid5-pos first (zero glob-single chase on 92% misses!).
+  ;; 100% frameless mode-9 matcher (**/LIT/**): 2 struct loads -> tail-call frameless find-mid5-loop (zero stack frames on misses!).
   (def- match-mode9 ((g Glob) (path str) (plen i64)) -> bool
-    (let ((rb (glob-head-u32 g)) (mln (glob-tail-hi g)))
-      (cond
-        ((fx< plen mln) nil)
-        ((and (fx>= rb 0) (fx<= plen 96))
-         (let* ((max-st (fx- plen mln)) (ri (glob-tail-lo g)) (u32-0 (glob-tail-u32 g))
-                (f (find-mid5-pos path 0 max-st rb ri u32-0)))
-           (if (fx< f 0) nil
-             (let ((sbr (glob-single g)))
-               (if (and (not (null sbr)) (find-mid5-u64 path f max-st (globbranch-mid-lit sbr) mln rb ri u32-0))
-                 (no-nul? path) nil)))))
-        (t (glob-matches-rest g path plen 9)))))
+    (let ((h (glob-head-u32 g)))
+      (if (and (fx>= h 0) (fx<= plen 96))
+        (let ((mln (fxshr h 16)))
+          (if (fx< plen mln) nil
+            (let ((ri (fxand (fxshr h 8) 255)))
+              (find-mid5-loop g path ri (fx+ (fx- plen mln) ri)
+                (fxor (fxand h 65535) (fxshl (glob-tail-u32 g) 16))))))
+        (glob-matches-rest g path plen 9))))
 
   ;; Compact 100% frameless tail-call predicate matching path against g (zero push %rbp / stack guard across all fast paths!).
   (def glob-matches? ((g Glob) (path str)) -> bool
