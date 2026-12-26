@@ -152,7 +152,8 @@
   ;; 656..943: LL_OFF, 944..975: DL_OFF, 976..1295: ALL_OFF, 1296..1615: ITEMS_OFF, 1616..1647: CLL_OFF,
   ;; 1648..1695: CLC_OFF, 1696..1951: CNT_OFF, 1952..2239: KV_OFF, 2240..2527: TMP_OFF,
   ;; 2528..3679: TV_OFF, 3680..4255: DV_OFF, 4256..4287: BL_OFF, 4288..4607: NC_OFF, 4608..: SYM_OFF.
-  ;; Split-token blocks also use 1952..2463 for sym9 counts before planning and sym9 codewords after it.
+  ;; Split-token blocks also use 1952..2463 for sym9 counts before planning, and 1952..2495 for sym9 and distance
+  ;; codewords after it (see sym9-slots!).
 
   ;; Zeroes w[i..end) in place (4x unrolled).
   (def zero-range! ((w !i32-vec) (i i64) (end i64)) -> !i32-vec
@@ -492,12 +493,6 @@
       ((fx< i 320) (fill-fixed-lens! (i32-vec-set w (fx+ 944 (fx- i 288)) 5) (fx+ i 1)))
       (t w)))
 
-  ;; Bit cost of literal-only symbols 0..256 under lengths at LL_OFF(656..).
-  (def- ll-lits-cost ((w &i32-vec) (s i64) (acc i64)) -> i64
-    (if (fx>= s 257) acc
-      (let ((c (i32-vec-ref w (fx+ 16 s))))
-        (ll-lits-cost w (fx+ s 1) (if (fx= c 0) acc (fx+ acc (fx* c (i32-vec-ref w (fx+ 656 s)))))))))
-
   ;; Bit cost of literal-only frequencies F_OFF(16..272) under RFC 1951 fixed Huffman code.
   (def- fixed-lits-cost ((w &i32-vec) (i i64) (acc i64)) -> i64
     (if (fx>= i 257) acc
@@ -505,11 +500,11 @@
         (fixed-lits-cost w (fx+ i 1)
           (if (fx= c 0) acc (fx+ acc (fx* c (cond ((fx< i 144) 8) ((fx< i 256) 9) (t 7)))))))))
 
-  ;; Bit cost of literal/length symbols 0..285 under lengths at LL_OFF(656..).
-  (def- ll-bits-cost ((w &i32-vec) (s i64) (acc i64)) -> i64
-    (if (fx>= s 286) acc
+  ;; Bit cost of literal/length symbols s..end-1 (end <= 286) under lengths at LL_OFF(656..).
+  (def- ll-bits-cost ((w &i32-vec) (s i64) (end i64) (acc i64)) -> i64
+    (if (fx>= s end) acc
       (let ((c (i32-vec-ref w (fx+ 16 s))))
-        (ll-bits-cost w (fx+ s 1)
+        (ll-bits-cost w (fx+ s 1) end
           (if (fx= c 0) acc
             (fx+ acc (fx* c (if (fx< s 257) (i32-vec-ref w (fx+ 656 s))
                               (fx+ (i32-vec-ref w (fx+ 656 s)) (vec-ref (len-extra) (fx- s 257)))))))))))
@@ -611,7 +606,7 @@
         (let* ((sbits (fx+ (fx* 8 raw) (fx* 40 (imax 1 (fx/ (fx+ raw 65534) 65535)))))
                (fbits (fx+ 3 (if all-lits (fixed-lits-cost w2 0 0) (fixed-bits-cost w2 0 0))))
                ((w3 !i32-vec) (huff-lens! w2 16 (if all-lits 257 286) 15 656))
-               (lbits (if all-lits (ll-lits-cost w3 0 0) (ll-bits-cost w3 0 0))))
+               (lbits (ll-bits-cost w3 0 (if all-lits 257 286) 0)))
           (if (and (fx<= sbits fbits) (fx<= sbits (fx+ lbits 45)))
             (i32-vec-set (i32-vec-set w3 5 fbit) 14 0)
             (let* (((w4 !i32-vec) (if all-lits (i32-vec-set w3 944 0) (huff-lens! w3 302 30 15 944)))
@@ -651,7 +646,9 @@
         (merge-dist-banks! (i32-vec-set hw (fx+ 302 j) (fxand s 134217727)) (fx+ j 1)))))
 
   ;; Walks split-token slots of literal j and match length j + 3 at hw[1952 + j] and hw[2208 + j]. Folds their counts into
-  ;; hw[16 + j] and length code hw[273 + li], or (cw?) fills them with codewords (code | extra) << 9 | bits from hw[336..].
+  ;; hw[16 + j] and length code hw[273 + li], or (cw?) fills them with codewords (code | extra) << 8 | bits from hw[336..].
+  ;; Also repacks distance entry hw[624 + di] as code << 14 | code bits << 8 | total bits at hw[2464 + di], di = j mod 32.
+  ;; When counting, that write is unused: the slots are planner scratch (TMP_OFF).
   (def- sym9-slots! ((hw !i32-vec) (j i64) (cw? bool)) -> !i32-vec
     (if (fx>= j 256)
       hw
@@ -663,14 +660,18 @@
                  (t (fx+ (fxshl (fx+ x 1) 2) (fxand (fxshr j x) 3)))))
              (e (i32-vec-ref hw (fx+ (if cw? 593 273) li)))
              (k (fxand (fxshr e 5) 15))
-             (v (if cw? (fxor e (fxshl (fxand j (fx- (fxshl 1 (fx- (fxand e 31) k)) 1)) (fx+ 9 k)))
+             (v (if cw? (fx+ (fxshl (fxor (fxshr e 9) (fxshl (fxand j (fx- (fxshl 1 (fx- (fxand e 31) k)) 1)) k)) 8) (fxand e 31))
                   (fx+ e (i32-vec-ref hw (fx+ 2208 j)))))
-             (b (i32-vec-ref hw (fx+ j (if cw? 336 1952))))
-             ((h1 !i32-vec) (i32-vec-set hw (fx+ j (if cw? 1952 16)) b)))
+             (b0 (i32-vec-ref hw (fx+ j (if cw? 336 1952))))
+             (b (if cw? (fx+ (fxshl (fxshr b0 9) 8) (fxand b0 31)) b0))
+             (di (fxand j 31)) (de (i32-vec-ref hw (fx+ 624 di)))
+             ((h0 !i32-vec) (i32-vec-set hw (fx+ 2464 di) (fxor (fxshl (fxand (fxshr de 9) 32767) 14) (fxor (fxshl (fxand de 480) 3) (fxand de 31)))))
+             ((h1 !i32-vec) (i32-vec-set h0 (fx+ j (if cw? 1952 16)) b)))
         (sym9-slots! (i32-vec-set h1 (if cw? (fx+ 2208 j) (fx+ 273 li)) (fxand v 1073741823)) (fx+ j 1) cw?))))
 
   ;; Branchless 0-BCE 4x-unrolled frequency tally from dedicated toks[0..ns) into hw[1952..2463] + scratch hw[336..431]:
-  ;; Uses 4 separate distance banks (302, 336, 368, 400; 336..431 overwritten by table packing) to avoid STLF stalls!
+  ;; Uses 4 separate distance banks (302, 336, 368, 400; 336..431 overwritten by table packing) and alternates symbol
+  ;; with distance updates, so that a counter load rarely waits on a store to the same counter just before it.
   (def- tally-utoks-split! ((toks &i32-vec) (hw !i32-vec) (k i64) (end4 i64) (ns i64)) -> !i32-vec
     (cond
       ((fx<= k end4)
@@ -680,12 +681,12 @@
               (v2 (i32-vec-ref toks (fx+ k0 2)))
               (v3 (i32-vec-ref toks (fx+ k0 3)))
               (l0 (fx+ 1952 (fxand (fxshr v0 23) 511))) ((w1 !i32-vec) (i32-vec-set hw l0 (fxand (fx+ (i32-vec-ref hw l0) 1) 134217727)))
-              (l1 (fx+ 1952 (fxand (fxshr v1 23) 511))) ((w2 !i32-vec) (i32-vec-set w1 l1 (fxand (fx+ (i32-vec-ref w1 l1) 1) 134217727)))
-              (l2 (fx+ 1952 (fxand (fxshr v2 23) 511))) ((w3 !i32-vec) (i32-vec-set w2 l2 (fxand (fx+ (i32-vec-ref w2 l2) 1) 134217727)))
-              (l3 (fx+ 1952 (fxand (fxshr v3 23) 511))) ((w4 !i32-vec) (i32-vec-set w3 l3 (fxand (fx+ (i32-vec-ref w3 l3) 1) 134217727)))
-              (d0 (fx+ 302 (fxand (fxshr v0 13) 31))) ((w5 !i32-vec) (i32-vec-set w4 d0 (fxand (fx+ (i32-vec-ref w4 d0) 1) 134217727)))
-              (d1 (fx+ 336 (fxand (fxshr v1 13) 31))) ((w6 !i32-vec) (i32-vec-set w5 d1 (fxand (fx+ (i32-vec-ref w5 d1) 1) 134217727)))
-              (d2 (fx+ 368 (fxand (fxshr v2 13) 31))) ((w7 !i32-vec) (i32-vec-set w6 d2 (fxand (fx+ (i32-vec-ref w6 d2) 1) 134217727)))
+              (d0 (fx+ 302 (fxand (fxshr v0 13) 31))) ((w2 !i32-vec) (i32-vec-set w1 d0 (fxand (fx+ (i32-vec-ref w1 d0) 1) 134217727)))
+              (l1 (fx+ 1952 (fxand (fxshr v1 23) 511))) ((w3 !i32-vec) (i32-vec-set w2 l1 (fxand (fx+ (i32-vec-ref w2 l1) 1) 134217727)))
+              (d1 (fx+ 336 (fxand (fxshr v1 13) 31))) ((w4 !i32-vec) (i32-vec-set w3 d1 (fxand (fx+ (i32-vec-ref w3 d1) 1) 134217727)))
+              (l2 (fx+ 1952 (fxand (fxshr v2 23) 511))) ((w5 !i32-vec) (i32-vec-set w4 l2 (fxand (fx+ (i32-vec-ref w4 l2) 1) 134217727)))
+              (d2 (fx+ 368 (fxand (fxshr v2 13) 31))) ((w6 !i32-vec) (i32-vec-set w5 d2 (fxand (fx+ (i32-vec-ref w5 d2) 1) 134217727)))
+              (l3 (fx+ 1952 (fxand (fxshr v3 23) 511))) ((w7 !i32-vec) (i32-vec-set w6 l3 (fxand (fx+ (i32-vec-ref w6 l3) 1) 134217727)))
               (d3 (fx+ 400 (fxand (fxshr v3 13) 31))))
          (tally-utoks-split! toks (i32-vec-set w7 d3 (fxand (fx+ (i32-vec-ref w7 d3) 1) 134217727)) (fx+ k 4) end4 ns)))
       ((fx>= k ns) (merge-dist-banks! hw 0))
@@ -693,15 +694,6 @@
                 (lp (fx+ 1952 (fxand (fxshr v 23) 511))) ((w1 !i32-vec) (i32-vec-set hw lp (fxand (fx+ (i32-vec-ref hw lp) 1) 134217727)))
                 (dp (fx+ 302 (fxand (fxshr v 13) 31))))
            (tally-utoks-split! toks (i32-vec-set w1 dp (fxand (fx+ (i32-vec-ref w1 dp) 1) 134217727)) (fx+ k 1) end4 ns)))))
-
-  ;; Scalar frequency tally fallback for compact toks[0..ns) vectors (len(toks) < 32768).
-  (def- tally-utoks-split-tail! ((toks &i32-vec) (hw !i32-vec) (k i64) (ns i64)) -> !i32-vec
-    (if (fx>= k ns)
-      hw
-      (let* ((v (i32-vec-ref toks k))
-             (lp (fx+ 1952 (fxand (fxshr v 23) 511))) ((w1 !i32-vec) (i32-vec-set hw lp (fxand (fx+ (i32-vec-ref hw lp) 1) 134217727)))
-             (dp (fx+ 302 (fxand (fxshr v 13) 31))))
-        (tally-utoks-split-tail! toks (i32-vec-set w1 dp (fxand (fx+ (i32-vec-ref w1 dp) 1) 134217727)) (fx+ k 1) ns))))
 
   ;; Plans block [bs, be) with ns in [0..32767] split tokens read from toks[0..ns) into 18 KiB planner hw.
   ;; Split token (signed i32): sym9 << 23 | di << 13 | dex; literal b has sym9 = b and di = 30, a match has sym9 = 253 + ln.
@@ -715,9 +707,7 @@
        (error "deflate_huff: undersized toks workspace"))
       (t
        (let* (((w0 !i32-vec) (i32-vec-set (zero-range! hw 16 2464) 272 1))
-              ((w1 !i32-vec) (if (fx>= (i32-vec-len toks) 32768)
-                               (tally-utoks-split! toks w0 0 (fx- ns 4) ns)
-                               (tally-utoks-split-tail! toks w0 0 ns))))
+              ((w1 !i32-vec) (tally-utoks-split! toks w0 0 (fx- ns 4) ns)))
          (sym9-slots! (huff-plan-core! (sym9-slots! w1 0 nil) ns bs be nil fin) 0 t)))))
 
   ;; Plans block [bs, be) with ns unified signed 32-bit tokens in w[4608..] whose frequencies are already tallied in w[16..331].
@@ -1014,24 +1004,21 @@
 
   ;; Emits only the planned block header (or entire stored block if mode==0) into pre-sized out; trailer holds (opos, bb, bc).
   (def emit-hdr-u8! ((s str) (w &i32-vec) (out !u8-vec) (opos i64) (bb i64) (bc i64)) -> !u8-vec
-    (let* ((mf (i32-vec-ref w 5)) (mode (fxand mf 3)) (fin (not (fx= (fxand mf 16) 0))) (fb (if fin 1 0)))
-      (cond
-        ((fx= mode 0) (emit-stored-u8! s (i32-vec-ref w 11) (i32-vec-ref w 12) out opos bb bc fin))
-        ((fx= mode 1)
-         (let* ((need (fx+ (fxshr (i32-vec-ref w 14) 3) 64))
-                ((o0 !u8-vec) (ensure-u8! out opos need))
-                (b1 (fxor bb (fxshl (fx+ fb 2) bc))) (c1 (fx+ bc 3)) (nb (fxshr c1 3))
-                ((o1 !u8-vec) (u8-vec-set-u16 o0 opos b1)))
-           (u8-put-hdr! o1 (fx+ opos nb) (fxshr b1 (fxshl nb 3)) (fxand c1 7))))
-        (t (let* ((need (fx+ (fxshr (i32-vec-ref w 14) 3) 64))
-                  ((o0 !u8-vec) (ensure-u8! out opos need))
-                  (hdr (fxor (fx+ fb 4)
-                             (fxor (fxshl (fx- (i32-vec-ref w 6) 257) 3)
-                                   (fxor (fxshl (fx- (i32-vec-ref w 7) 1) 8)
-                                         (fxshl (fx- (i32-vec-ref w 8) 4) 13)))))
-                  (b1 (fxor bb (fxshl hdr bc))) (c1 (fx+ bc 17)) (nb (fxshr c1 3))
-                  ((o1 !u8-vec) (u8-vec-set-u32 o0 opos b1)))
-             (emit-dyn-cll-hdr! w 0 o1 (fx+ opos nb) (fxshr b1 (fxshl nb 3)) (fxand c1 7)))))))
+    (let* ((mf (i32-vec-ref w 5)) (mode (fxand mf 3)) (fin (not (fx= (fxand mf 16) 0))) (dyn (fx= mode 2)))
+      (if (fx= mode 0)
+        (emit-stored-u8! s (i32-vec-ref w 11) (i32-vec-ref w 12) out opos bb bc fin)
+        (let* ((need (fx+ (fxshr (i32-vec-ref w 14) 3) 64))
+               (hdr (fxor (fxxor (if fin 1 0) (fxshl mode 1))
+                          (if dyn
+                            (fxor (fxshl (fx- (i32-vec-ref w 6) 257) 3)
+                                  (fxor (fxshl (fx- (i32-vec-ref w 7) 1) 8)
+                                        (fxshl (fx- (i32-vec-ref w 8) 4) 13)))
+                            0)))
+               (b1 (fxor bb (fxshl hdr bc))) (c1 (fx+ bc (if dyn 17 3))) (nb (fxshr c1 3))
+               ((o0 !u8-vec) (ensure-u8! out opos need))
+               ((o1 !u8-vec) (u8-vec-set-u32 o0 opos b1))
+               (op1 (fx+ opos nb)) (bb1 (fxshr b1 (fxshl nb 3))) (bc1 (fxand c1 7)))
+          (if dyn (emit-dyn-cll-hdr! w 0 o1 op1 bb1 bc1) (u8-put-hdr! o1 op1 bb1 bc1))))))
 
   ;; Compact branchless serializer for unified tokens in w[4608..4608+ns) (small/tail L1 blocks; deflate_dp uses emit-utoks-split-fast!).
   (def- emit-utoks-tail! ((w &i32-vec) (k i64) (ns i64) (out !u8-vec) (opos i64) (bb i64) (bc i64)) -> !u8-vec
@@ -1049,56 +1036,64 @@
              ((o1 !u8-vec) (u8-vec-set-u64 out opos b2)))
         (emit-utoks-tail! w (fx+ k 1) ns o1 (fx+ opos nb) (u64-fx (u64-shr b2 (fxshl nb 3)) 255) (fxand c2 7)))))
 
-  ;; 0-BCE 2x split token serializer with single-u64 pair fusion (end2 and olim proven once by emit-planned-utoks-split!).
-  (def- emit-utoks-split-fast! ((toks &i32-vec) (hw &i32-vec) (k i64) (end2 i64) (out !u8-vec)
+  ;; Binds bits and count to the code of split token v from the tables at hw[1952] and hw[2464]. Count is a raw sum of
+  ;; table entries: its low 8 bits are the bit total (at most 48 per token). u64 shift counts are taken mod 64, so raw
+  ;; sums work as shift counts and need no mask until a total is compared.
+  (defmacro split-code (v bits count body)
+    `(let* ((v# ,v)
+            (le# (i32-vec-ref hw (fx+ 1952 (fxand (fxshr v# 23) 511))))
+            (de# (i32-vec-ref hw (fx+ 2464 (fxand (fxshr v# 13) 31))))
+            (db# (u64-or (u64 (fxshr de# 14)) (u64-shl (u64 (fxand v# 8191)) (fxshr de# 8))))
+            (,bits (u64-or (u64 (fxshr le# 8)) (u64-shl db# le#)))
+            (,count (fx+ le# de#)))
+       ,body))
+
+  ;; Writes one token (bits m, raw count n) after the c pending bits b at out[p..], then binds the new state for body.
+  (defmacro split-put (b c m n out p b1 c1 p1 o1 body)
+    `(let* ((w# (u64-or ,b (u64-shl ,m ,c))) (t# (fx+ ,c ,n))
+            ((,o1 !u8-vec) (u8-vec-set-u64 ,out ,p w#))
+            (,p1 (fx+ ,p (fxand (fxshr t# 3) 7))) (,b1 (u64-shr w# (fxand t# 56))) (,c1 (fxand t# 7)))
+       ,body))
+
+  ;; 4x split token serializer: two u64 stores of one token pair each. When a pair does not fit in the 64-bit buffer
+  ;; (rare), writes the 4 tokens one at a time instead (at most 48 + 7 bits each, 25 bytes in total). k stays a multiple of
+  ;; 4, so k0 + 3 <= 32767 needs no check. emit-planned-utoks-split! proves end4 and olim once.
+  (def- emit-utoks-split-fast! ((toks &i32-vec) (hw &i32-vec) (k i64) (end4 i64) (out !u8-vec)
                                 (opos i64) (bb i64) (bc i64) (olim i64)) -> !u8-vec
-    (if (or (fx< k 0) (fx> k end2) (fx< opos 0) (fx> opos olim))
+    (if (or (fx< k 0) (fx> k end4) (fx< opos 0) (fx> opos olim))
       (u8-put-exit! out k opos bb bc)
-      (let* ((k0 (fxand k 32766))
-             (v0 (i32-vec-ref toks k0))
-             (v1 (i32-vec-ref toks (fx+ k0 1)))
-             (le0 (i32-vec-ref hw (fx+ 1952 (fxand (fxshr v0 23) 511))))
-             (de0 (i32-vec-ref hw (fx+ 624 (fxand (fxshr v0 13) 31))))
-             (db0 (u64-or (u64 (fxshr de0 9)) (u64-shl (u64 (fxand v0 8191)) (fxand (fxshr de0 5) 15))))
-             (ll0 (fxand le0 31)) (n0 (fx+ ll0 (fxand de0 31)))
-             (md0 (u64-or (u64 (fxshr le0 9)) (u64-shl db0 ll0)))
-             (le1 (i32-vec-ref hw (fx+ 1952 (fxand (fxshr v1 23) 511))))
-             (de1 (i32-vec-ref hw (fx+ 624 (fxand (fxshr v1 13) 31))))
-             (db1 (u64-or (u64 (fxshr de1 9)) (u64-shl (u64 (fxand v1 8191)) (fxand (fxshr de1 5) 15))))
-             (ll1 (fxand le1 31)) (n1 (fx+ ll1 (fxand de1 31)))
-             (md1 (u64-or (u64 (fxshr le1 9)) (u64-shl db1 ll1)))
-             (ctot (fx+ bc (fx+ n0 n1))))
-        (if (fx< ctot 64)
-          (let* ((bt (u64-or (u64 bb) (u64-shl (u64-or md0 (u64-shl md1 n0)) bc)))
-                 ((o1 !u8-vec) (u8-vec-set-u64 out opos bt)))
-            (emit-utoks-split-fast! toks hw (fxand (fx+ k 2) 32767) end2 o1
-                                    (fxand (fx+ opos (u64-fx (u64-shr (u64 ctot) 3) 7)) 4294967295)
-                                    (u64-fx (u64-shr bt (fxand ctot 56)) 255) (fxand ctot 7) olim))
-          (let* ((b0 (u64-or (u64 bb) (u64-shl md0 bc))) (c0 (fx+ bc n0))
-                 ((o1 !u8-vec) (u8-vec-set-u64 out opos b0))
-                 (op1 (fx+ opos (u64-fx (u64-shr (u64 c0) 3) 7)))
-                 (bb1 (u64-shr b0 (fxand c0 56))) (bc1 (fxand c0 7))
-                 (b1 (u64-or bb1 (u64-shl md1 bc1))) (c1 (fx+ bc1 n1))
-                 ((o2 !u8-vec) (u8-vec-set-u64 o1 op1 b1)))
-            (emit-utoks-split-fast! toks hw (fxand (fx+ k 2) 32767) end2 o2
-                                    (fxand (fx+ op1 (u64-fx (u64-shr (u64 c1) 3) 7)) 4294967295)
-                                    (u64-fx (u64-shr b1 (fxand c1 56)) 255) (fxand c1 7) olim))))))
+      (let ((k0 (fxand k 32764)))
+        (split-code (i32-vec-ref toks k0) m0 n0
+          (split-code (i32-vec-ref toks (fx+ k0 1)) m1 n1
+            (split-code (i32-vec-ref toks (fx+ k0 2)) m2 n2
+              (split-code (i32-vec-ref toks (fx+ k0 3)) m3 n3
+                (let* ((ca (fx+ (fx+ bc n0) n1)) (ca7 (fxand ca 7)) (cb (fx+ (fx+ ca7 n2) n3)))
+                  (if (and (fx= (fxand ca 192) 0) (fx= (fxand cb 192) 0))
+                    (let* ((ba (u64-or (u64 bb) (u64-shl (u64-or m0 (u64-shl m1 n0)) bc)))
+                           ((o1 !u8-vec) (u8-vec-set-u64 out opos ba))
+                           (op1 (fx+ opos (fxand (fxshr ca 3) 7)))
+                           (b2 (u64-or (u64-shr ba (fxand ca 56)) (u64-shl (u64-or m2 (u64-shl m3 n2)) ca7)))
+                           ((o2 !u8-vec) (u8-vec-set-u64 o1 op1 b2)))
+                      (emit-utoks-split-fast! toks hw (fx+ k0 4) end4 o2
+                                              (fxand (fx+ op1 (fxand (fxshr cb 3) 7)) 4294967295)
+                                              (u64-fx (u64-shr b2 (fxand cb 56)) 255) (fxand cb 7) olim))
+                    (split-put (u64 bb) bc m0 n0 out opos b0 c0 p0 o0
+                      (split-put b0 c0 m1 n1 o0 p0 b1 c1 p1 o1
+                        (split-put b1 c1 m2 n2 o1 p1 b2 c2 p2 o2
+                          (split-put b2 c2 m3 n3 o2 p2 b3 c3 p3 o3
+                            (emit-utoks-split-fast! toks hw (fx+ k0 4) end4 o3
+                                                    (fxand p3 4294967295) (u64-fx b3 255) c3 olim))))))))))))))
 
   ;; Scalar tail fallback for split unified tokens in toks[k..ns).
   (def- emit-utoks-split-tail! ((toks &i32-vec) (hw &i32-vec) (k i64) (ns i64)
                                 (out !u8-vec) (opos i64) (bb i64) (bc i64)) -> !u8-vec
     (if (fx>= k ns)
       (u8-put-hdr! out opos bb bc)
-      (let* ((v (i32-vec-ref toks (fxand k 32767)))
-             (le (i32-vec-ref hw (fx+ 1952 (fxand (fxshr v 23) 511)))) (lb (u64 (fxshr le 9)))
-             (de (i32-vec-ref hw (fx+ 624 (fxand (fxshr v 13) 31))))
-             (db (u64-or (u64 (fxshr de 9)) (u64-shl (u64 (fxand v 8191)) (fxand (fxshr de 5) 15))))
-             (ll (fxand le 31))
-             (md (u64-or lb (u64-shl db ll)))
-             (b2 (u64-or (u64 bb) (u64-shl md bc))) (c2 (fx+ bc (fx+ ll (fxand de 31))))
-             (nb (fxshr c2 3))
-             ((o1 !u8-vec) (u8-vec-set-u64 out opos b2)))
-        (emit-utoks-split-tail! toks hw (fx+ k 1) ns o1 (fx+ opos nb) (u64-fx (u64-shr b2 (fxshl nb 3)) 255) (fxand c2 7)))))
+      (split-code (i32-vec-ref toks (fxand k 32767)) md n
+        (let* ((b2 (u64-or (u64 bb) (u64-shl md bc))) (c2 (fx+ bc n))
+               ((o1 !u8-vec) (u8-vec-set-u64 out opos b2)))
+          (emit-utoks-split-tail! toks hw (fx+ k 1) ns o1 (fx+ opos (fxand (fxshr c2 3) 7))
+                                  (u64-fx (u64-shr b2 (fxand c2 56)) 255) (fxand c2 7))))))
 
   ;; Emits one block planned by huff-plan-utoks-split! (ns in [0..32767]) from dedicated toks[0..ns) + hw into out.
   (def emit-planned-utoks-split! ((s str) (toks &i32-vec) (hw &i32-vec) (out !u8-vec)
@@ -1116,9 +1111,9 @@
           (t
            (let* (((o1 !u8-vec) (emit-hdr-u8! s hw out opos bb bc))
                   (op1 (u8-written o1)) (bb1 (u8-next-bb o1)) (bc1 (u8-next-bc o1))
-                  (end2 (fx- ns 2)) (olim (fx- (u8-vec-len o1) 32)))
-             (if (and (fx>= (i32-vec-len toks) 32768) (fx>= end2 0) (fx>= olim 0))
-               (let* (((o2 !u8-vec) (emit-utoks-split-fast! toks hw 0 end2 o1 op1 bb1 (fxand bc1 7) olim))
+                  (end4 (fx- ns 4)) (olim (fx- (u8-vec-len o1) 32)))
+             (if (and (fx>= (i32-vec-len toks) 32768) (fx>= end4 0) (fx>= olim 0))
+               (let* (((o2 !u8-vec) (emit-utoks-split-fast! toks hw 0 end4 o1 op1 bb1 (fxand bc1 7) olim))
                       (c (u8-vec-len o2))
                       (k2 (u8-vec-u32-at o2 (fx- c 16))) (bb2 (u8-vec-u32-at o2 (fx- c 12)))
                       (bc2 (u8-vec-u32-at o2 (fx- c 8))) (op2 (u8-vec-u32-at o2 (fx- c 4))))
@@ -1139,43 +1134,35 @@
 
   ;; Emits the block planned by huff-plan-u8! directly into affine !u8-vec out starting at opos.
   (def emit-planned-u8! ((s str) (w &i32-vec) (out !u8-vec) (opos i64) (bb i64) (bc i64)) -> !u8-vec
-    (let* ((mf (i32-vec-ref w 5)) (mode (fxand mf 3)) (fin (not (fx= (fxand mf 16) 0))) (fb (if fin 1 0)))
-      (cond
-        ((fx= mode 0) (emit-stored-u8! s (i32-vec-ref w 11) (i32-vec-ref w 12) out opos bb bc fin))
-        ((fx= mode 1)
-         (let* ((raw-all (fx= (i32-vec-ref w 13) 1))
-                (bs (i32-vec-ref w 11)) (be (i32-vec-ref w 12)) (raw-n (fx- be bs))
-                (need (if raw-all (fx+ (fxshr (fx* raw-n 9) 3) 64)
-                        (fx+ (fxshr (i32-vec-ref w 14) 3) 16)))
-                ((o0 !u8-vec) (ensure-u8! out opos need))
-                (b1 (fxor bb (fxshl (fx+ fb 2) bc))) (c1 (fx+ bc 3)) (nb (fxshr c1 3))
-                ((o1 !u8-vec) (u8-vec-set-u16 o0 opos b1))
-                (op1 (fx+ opos nb)) (nb1 (fxshr b1 (fxshl nb 3))) (nc1 (fxand c1 7)))
-           (if raw-all
-             (let (((o2 !u8-vec) (emit-eob-u8! w (emit-raw-lits-u8! s w bs o1 op1 (fxor nb1 (fxshl nc1 8))))))
-               (if (fx> (fx- (u8-written o2) opos) (fx+ (stored-cap raw-n) (if (fx> bc 0) 1 0)))
-                 (emit-stored-u8! s bs be o2 opos bb bc fin)
-                 o2))
-             (emit-eob-u8! w (emit-syms-u8! w (fxor 4608 (fxshl (fx+ 4608 (i32-vec-ref w 10)) 20)) o1 op1 nb1 nc1)))))
-        (t (let* ((raw-all (fx= (i32-vec-ref w 13) 1))
-                  (bs (i32-vec-ref w 11)) (be (i32-vec-ref w 12)) (raw-n (fx- be bs))
-                  (need (if raw-all (fx+ (fxshr (fx* raw-n (i32-vec-ref w 15)) 3) 256)
-                          (fx+ (fxshr (i32-vec-ref w 14) 3) 16)))
-                  ((o0 !u8-vec) (ensure-u8! out opos need))
-                  (hdr (fxor (fx+ fb 4)
-                             (fxor (fxshl (fx- (i32-vec-ref w 6) 257) 3)
-                                   (fxor (fxshl (fx- (i32-vec-ref w 7) 1) 8)
-                                         (fxshl (fx- (i32-vec-ref w 8) 4) 13)))))
-                  (b1 (fxor bb (fxshl hdr bc))) (c1 (fx+ bc 17)) (nb (fxshr c1 3))
-                  ((o1 !u8-vec) (emit-dyn-cll-hdr! w 0 (u8-vec-set-u32 o0 opos b1) (fx+ opos nb) (fxshr b1 (fxshl nb 3)) (fxand c1 7)))
-                  (op1 (u8-written o1)) (bb1 (u8-next-bb o1)) (bc1 (u8-next-bc o1))
-                  ((o2 !u8-vec)
-                   (if raw-all
-                     (emit-eob-u8! w (emit-raw-lits-u8! s w bs o1 op1 (fxor bb1 (fxshl bc1 8))))
-                     (emit-eob-u8! w (emit-syms-u8! w (fxor 4608 (fxshl (fx+ 4608 (i32-vec-ref w 10)) 20)) o1 op1 bb1 bc1)))))
-             (if (and raw-all (fx> (fx- (u8-written o2) opos) (fx+ (stored-cap raw-n) (if (fx> bc 0) 1 0))))
-               (emit-stored-u8! s bs be o2 opos bb bc fin)
-               o2))))))
+    (let* ((mf (i32-vec-ref w 5)) (mode (fxand mf 3)) (fin (not (fx= (fxand mf 16) 0))) (dyn (fx= mode 2))
+           (raw-all (fx= (i32-vec-ref w 13) 1))
+           (bs (i32-vec-ref w 11)) (be (i32-vec-ref w 12)) (raw-n (fx- be bs)))
+      (if (fx= mode 0)
+        (emit-stored-u8! s bs be out opos bb bc fin)
+        (let* ((need (cond
+                       ((not raw-all) (fx+ (fxshr (i32-vec-ref w 14) 3) 16))
+                       (dyn (fx+ (fxshr (fx* raw-n (i32-vec-ref w 15)) 3) 256))
+                       (t (fx+ (fxshr (fx* raw-n 9) 3) 64))))
+               (hdr (fxor (fxxor (if fin 1 0) (fxshl mode 1))
+                          (if dyn
+                            (fxor (fxshl (fx- (i32-vec-ref w 6) 257) 3)
+                                  (fxor (fxshl (fx- (i32-vec-ref w 7) 1) 8)
+                                        (fxshl (fx- (i32-vec-ref w 8) 4) 13)))
+                            0)))
+               (b1 (fxor bb (fxshl hdr bc))) (c1 (fx+ bc (if dyn 17 3))) (nb (fxshr c1 3))
+               ((o0 !u8-vec) (ensure-u8! out opos need))
+               ((o1 !u8-vec) (u8-vec-set-u32 o0 opos b1))
+               (op1 (fx+ opos nb)) (bb1 (fxshr b1 (fxshl nb 3))) (bc1 (fxand c1 7))
+               ((o2 !u8-vec) (if dyn (emit-dyn-cll-hdr! w 0 o1 op1 bb1 bc1) (u8-put-hdr! o1 op1 bb1 bc1)))
+               (op2 (u8-written o2)) (bb2 (u8-next-bb o2)) (bc2 (u8-next-bc o2))
+               ((o3 !u8-vec)
+                (emit-eob-u8! w
+                  (if raw-all
+                    (emit-raw-lits-u8! s w bs o2 op2 (fxor bb2 (fxshl bc2 8)))
+                    (emit-syms-u8! w (fxor 4608 (fxshl (fx+ 4608 (i32-vec-ref w 10)) 20)) o2 op2 bb2 bc2)))))
+          (if (and raw-all (fx> (fx- (u8-written o3) opos) (fx+ (stored-cap raw-n) (if (fx> bc 0) 1 0))))
+            (emit-stored-u8! s bs be o3 opos bb bc fin)
+            o3)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Legacy !strbuf exports (exact pre-wave1 token format & zero-staging emit-stored!)
