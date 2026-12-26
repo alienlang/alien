@@ -1,0 +1,289 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir bench/ml/diffusion --lib-dir bench/ml/embed --lib-dir tests/ml/embed
+;;; tests/ml/embed/gate_a_parity_test.aln -- Regression suite of bench/ml/embed/gate_a_parity.aln without a GPU, PyTorch
+;;; or checkpoints. gate_a_parity_mock.aln stands in for libalien_embed_cuda.so, and gate_a_parity_mock_worker.aln for
+;;; python3 with gate_a_parity.py:
+;;;   - the pure part compiles with --caps none, and its metrics, limits and number format are right
+;;;   - a passing run prints exactly the report of the Python program that this one replaced, and makes the same calls
+;;;     with the same batches (both recorded from that program with the same stand-ins)
+;;;   - every wrong status, wrong or nonfinite embedding (also in the three-slot test) and failed worker ends the run with
+;;;     status 1 and names the failed check
+;;;   - the worker gets the environment, and no command line shows it
+;;;   - an interrupted wait for the worker goes on, and after any other error of it but ECHILD the worker is killed (needs strace)
+;;;   - the Makefile rebuilds the program when a module that it imports, directly or not, changes
+;;; Usage, from the root of the checkout:
+;;;   build/alien-run --lib-dir lib --lib-dir bench/ml/diffusion --lib-dir bench/ml/embed --lib-dir tests/ml/embed \
+;;;     tests/ml/embed/gate_a_parity_test.aln
+
+(import gate_a_parity_core :as core)
+(import gate_a_parity_mock_core :as mock)
+(import sh :as sh)
+(import str :as s)
+
+(type StrList (list str))
+(type Result (tuple i64 str str))
+
+(def- require ((ok bool) (label str)) -> bool (if ok t (error (cat "gate_a_parity: " label))))
+
+(def- same ((label str) (got str) (want str)) -> bool
+  (require (equal got want) (cat label ":\n" got "\ninstead of:\n" want)))
+
+(def- holds-p ((text str) (part str)) -> bool (fx>= (string-find text part 0) 0))
+
+(def- build! ((args StrList)) -> bool !exec
+  (let ((r (sh/exec-cmd (append (list "build/alien" "-O2" "--lib-dir" "lib" "--lib-dir" "ext/ml/embed" "--lib-dir"
+                                      "bench/ml/embed" "--lib-dir" "bench/ml/diffusion" "--lib-dir" "tests/ml/embed") args) "")))
+    (require (fx= (at r 0) 0) (cat (string-join args " ") ": " (at r 2)))))
+
+;; ---- Pure part ----
+
+;; A mock embedding with noise against the same one without, near the limit of 0.99995.
+(def- near-limit ((input str) (noise f64)) -> f64
+  (core/row-cos (mock/mock-row input 1024 noise 1) 0 (mock/mock-row input 1024 0.0 1) 0 1024))
+
+(def- f32s ((xs (list f64)) (sb !strbuf)) -> str
+  (if (null xs) (strbuf-to-str sb) (f32s (cdr xs) (strbuf-push-u32! sb (f64->f32-bits (car xs))))))
+
+(def- floats ((xs (list f64))) -> str (f32s xs (strbuf-new 64)))
+
+;; Tokens of sequence 11, which asks for 2048, when the third text has n tokens. 0 when that is refused.
+(def- last-len ((n i64)) -> i64 !try
+  (let* ((lines (list (s/repeat "7 " 881) (s/repeat "7 " 1282) (s/repeat "7 " n)))
+         (r (xa-try (lambda () (i32-vec-len (at (core/clip-seqs (core/parse-lines lines nil) (core/seq-lens) 0 nil) 11))))))
+    (if (eq (at r 0) 'ok) (at r 1) 0)))
+
+(def- bad-id-p ((id str)) -> bool !try (not (eq (at (xa-try (lambda () (core/parse-lines (list id) nil))) 0) 'ok)))
+
+(def- check-core () -> bool !try
+  (let* ((nan (f64/ 0.0 0.0)) (a (floats (list 3.0 4.0 1.0 0.0))) (b (floats (list 4.0 3.0 0.0 2.0))) (zero (bytes-byte 0)))
+    (same "cosines" (string-join (list (core/fixed (core/row-cos a 0 b 0 2) 6) (core/fixed (core/row-cos a 1 b 1 2) 6)) " ") "0.960000 0.000000")
+    (same "reversed" (core/fixed (core/min-of (core/row-cosines a b 2 2 t)) 6) "0.800000")
+    (same "max_abs" (core/fixed (core/max-abs-diff a b 2 1 1) 1) "2.0")
+    (same "mean" (core/fixed (core/mean-of (list 1.0 2.0 4.5)) 2) "2.50")
+    ;; A NaN anywhere must reach the check, and fail it.
+    (same "NaN" (cat (core/fixed (core/min-of (list 1.0 nan 0.5)) 6) " " (core/fixed (core/min-of (list nan 1.0)) 6) " "
+                     (core/fixed (core/max-abs-diff (floats (list nan 9.0)) (floats (list 0.0 0.0)) 2 0 1) 6)) "nan nan nan")
+    (require (not (core/at-least-p nan 0.5)) "a NaN passed")
+    (require (and (core/at-least-p 0.5 0.5) (not (core/at-least-p 0.4999 0.5))) "limit")
+    (same "lowest floor" (cat (str (core/parity-floor (list 1.0 0.9902))) " " (str (core/parity-floor (list 1.0 0.99))) " " (str (core/parity-floor (list 0.0)))) "0.9901 0.99 0.99")
+    (same "floor of a NaN" (core/fixed (core/parity-floor (list 1.0 nan)) 5) "nan")
+    (let ((u (floats (list 0.6 0.8 -1.0 0.0))))
+      (require (and (core/unit-rows-p u 2 2) (not (core/unit-rows-p a 2 1)) (core/unit-rows-p a 1 0)
+                    (not (core/unit-rows-p (cat u (s/repeat zero 8)) 2 3)) (not (core/unit-rows-p (cat (s/repeat zero 8) u) 2 3)) (not (core/unit-rows-p (floats (list nan 1.0)) 2 1))) "unit rows"))
+    (require (and (core/finite-p a) (not (core/finite-p (floats (list 1.0 nan)))) (not (core/finite-p (floats (list (f64/ -1.0 0.0) 1.0))))) "finite")
+    ;; The exact cosines are 0.9999500009984 and 0.9999499996506. float32 arithmetic in NumPy with OpenBLAS for Haswell
+    ;; gives 0.9999499321 and 0.9999500513, which is the wrong side of the limit both times.
+    (require (core/at-least-p (near-limit "0" 0.010046) 0.99995) "a cosine just above the limit")
+    (require (not (core/at-least-p (near-limit "11" 0.0101261) 0.99995)) "a cosine just below the limit")
+    (same "floor" (cat (core/fixed (core/parity-floor (list 1.0 0.99995)) 5) " " (core/fixed (core/parity-floor (list 1.0 1.0)) 5)) "0.99985 0.99990")
+    (require (and (core/all-zero-p (cat zero zero)) (not (core/all-zero-p (cat zero "0"))) (not (core/all-zero-p "00"))) "item status")
+    (same "fixed" (cat (core/fixed 0.125 2) " " (core/fixed 2.5 0) " " (core/fixed -0.0000004 6)) "0.12 2 0.000000")
+    ;; The texts have 881, 1282 and 1041 tokens with the vocabulary of Qwen.
+    (same "short text" (cat (str (last-len 1041)) " " (str (last-len 1024)) " " (str (last-len 1023)) " " (str (last-len 3000))) "1042 1025 0 2048")
+    (require (and (bad-id-p "-1") (bad-id-p "x") (bad-id-p "151643") (bad-id-p "99999999999999999999") (not (bad-id-p "151642"))) "token IDs")
+    (same "sequences" (core/seq-lines (core/clip-seqs (core/parse-lines (list "1 2 3" "4 5 6" "7 8 9") nil) (list 1 3 2 4) 0 nil) 3 nil)
+          "151643\n4 5 151643\n7 151643\n1 2 3 151643\n")))
+
+;; ---- Whole program ----
+
+(def- report () -> str
+  (string-join (list
+    ""
+    "=== GATE A1 + A2: Qwen/Qwen3-Embedding-0.6B (REAL CHECKPOINT) ==="
+    "  [Oracle] HF-BF16 vs HF-FP32 min_cos=0.999948 mean_cos=0.999950"
+    "  [HBM] weights=1191.6MB arena=345.7MB kv_cache=0B total_alloc=1594.0MB"
+    "  [Gate A1] AlienEmbed-BF16 vs FP32: min_cos=0.999987 mean=0.999988 max_abs=0.000283"
+    "  [Gate A1] AlienEmbed-BF16 vs HF-BF16: min_cos=0.999935"
+    "  [Gate A2] Graph vs Eager min_cos=1.000000 (graph_ms=2.50 eager_ms=2.50)"
+    "  [Gate A2] Permutation min_cos=1.000000 | Solo vs Packed cos=1.000000 | Neighbor-perturb max_diff=0.00000000"
+    "  [Gate A2] 3-Slot concurrent poison test PASS: min_cos=0.999987, 4th-slot-busy=-6, stale-lease=-7"
+    "  [Gate A2] Negative M3 tests PASS (OOB token=-11, FILLING abort=0)"
+    "  [Gate A4] AlienEmbed-W8A8 vs FP32 (REAL weights): min_cos=0.994746 mean=0.995031 (compute_ms=2.50)"
+    "  >>> GATE A1 + A2 + A4 (Qwen3-Embedding-0.6B) PASSED!"
+    ""
+    "=== GATE A3 (W2 Vision-SigLIP2): google/siglip2-so400m-patch14-384 (REAL CHECKPOINT) ==="
+    "  [Oracle] HF-BF16 vs HF-FP32 SigLIP2 min_cos=0.999949"
+    "  [Gate A3] AlienEmbed SigLIP2-SO400M-384 (27L ViT + MAP head) vs FP32: min_cos=0.999987 vs HF-BF16: min_cos=0.999933 (compute_ms=2.50)"
+    "  >>> GATE A3 (SigLIP2-SO400M-384) PASSED!"
+    "") "\n"))
+
+;; Log lines of a worker run, of a new engine, of one batch, and of the release of a slot in the three-slot test.
+(def- worker ((mode str) (mdir str)) -> str (cat "python3 bench/ml/embed/gate_a_parity.py " mode " ./models/" mdir "\n"))
+(def- engine ((preset str) (mdir str)) -> str (cat "create " preset " -> 0\nload ./models/" mdir " -> 0\nwarmup -> 0\n"))
+(def- begin-batch ((args str) (crc i64)) -> str (cat "acquire -> 0\nsubmit " args " crc=" (str crc) " -> 0\n"))
+(def- batch ((args str) (crc i64)) -> str (cat (begin-batch args crc) "wait 0 -> 0\nrelease 0 -> 0\n"))
+(def- leave ((slot str)) -> str (cat "wait " slot " -> 0\nrelease " slot " -> 0\nrelease " slot " -> -7\n"))
+
+(def- calls () -> str
+  (let ((q "qwen3-embed-0.6b") (v "siglip2-so400m-384"))
+    (string-join (list
+      (worker "tokenize" q) (worker "text" q) (worker "vision" v)
+      (engine "1,0,8192,64,0,0" q) "hbm -> 0\n"
+      (batch "0,12,4790,0,0,0" 3169299312) (batch "0,12,4790,0,4,0" 3169299312) (batch "0,12,4790,0,0,0" 3971258353)
+      (batch "0,1,200,0,0,0" 3096840789) (batch "0,12,4790,0,0,0" 460786609)
+      (begin-batch "0,2,96,0,0,0" 2539104186) (begin-batch "1,2,390,0,0,0" 2443657887) (begin-batch "2,2,434,0,0,0" 1479945897)
+      "acquire -> -6\n" (leave "0") (leave "1") (leave "2")
+      "acquire -> 0\nsubmit 0,1,1,0,0,0 crc=2738006267 -> -11\nabort 0 -> 0\ndestroy -> 0\n"
+      (engine "1,1,8192,64,0,0" q) (batch "0,12,4790,0,0,0" 3169299312) "destroy -> 0\n"
+      (engine "3,0,0,32,32,0" v) (batch "0,4,0,4,2,1769472" 2885898394)
+      "destroy -> 0\n") "")))
+
+;; Run the program with a fault, and return its result and its log.
+(def- run ((dir str) (fault str)) -> (pair Result str) (!fs !exec)
+  (let ((log (cat dir "/log")))
+    (write-file log "")
+    (let ((r (sh/exec-env (list (cons "AE_GATE_FAULT" fault) (cons "AE_GATE_LOG" log) (cons "LD_LIBRARY_PATH" dir)
+                                (cons "PATH" (cat dir "/bin:/usr/bin:/bin")))
+                          (list "timeout" "-k" "2" "120" (cat dir "/gate")) "")))
+      (require (null (sys-lstat (read-file (cat log ".dir")))) (cat fault ": the work directory was left behind"))
+      (cons r (read-file log)))))
+
+;; Faults of the stand-ins, and the message that each must cause.
+(def- faults () -> (list (pair str str))
+  (list
+    (cons "worker" "no model\nLispError: reference worker (tokenize) returned 3, expected 0")
+    (cons "blank" "too few tokens for sequence 1")
+    (cons "one-token" "too few tokens for sequence 1")
+    (cons "short-text" "too few tokens for sequence 11")
+    (cons "killed" "reference worker (tokenize) returned 137, expected 0")
+    (cons "extra" "the reference worker must tokenize 3 texts, not 4")
+    (cons "short" "reference embeddings have the wrong size")
+    (cons "ref-nan" "a reference embedding is not finite")
+    (cons "create" "ae_ffi_create_preset returned -1, expected 0")
+    (cons "load" "ae_ffi_load_safetensors returned -20, expected 0")
+    (cons "warmup" "ae_ffi_warmup returned -25, expected 0")
+    (cons "kv" "KV cache MUST be 0 bytes!")
+    (cons "submit" "ae_ffi_submit_slot returned -4, expected 0")
+    (cons "wait" "ae_ffi_wait_slot returned -7, expected 0")
+    (cons "status" "an item has a nonzero status")
+    (cons "fourth" "4th acquire must return AE_ERR_NO_FREE_SLOT")
+    (cons "stale" "release of a stale lease returned 0, expected -7")
+    (cons "oob" "submit of an OOB token returned 0, expected -11")
+    (cons "abort" "abort of a FILLING slot returned -7, expected 0")
+    (cons "parity" "Gate A1 failed: 0.97")
+    (cons "zero-ref" "a reference embedding does not have length 1")
+    (cons "nan" "an embedding is not finite")
+    (cons "solo-nan" "an embedding is not finite")
+    (cons "w8a8-nan" "an embedding is not finite")
+    (cons "slots" "3-Slot test failed: 0.97")
+    (cons "slot-status" "an item has a nonzero status")
+    (cons "eager" "Graph vs Eager failed: 0.99")
+    (cons "order" "Permutation failed: 0.99")
+    (cons "leak" "Neighbor perturbation leaked: ")
+    (cons "vision" "SigLIP2 parity failed: 0.98")))
+
+(def- check-faults ((dir str) (cases (list (pair str str)))) -> bool (!fs !exec)
+  (if (null cases)
+    t
+    (let* ((fault (car (car cases))) (r (car (run dir fault))))
+      (require (and (fx= (at r 0) 1) (holds-p (at r 2) (cdr (car cases))) (not (holds-p (at r 1) "A3 (SigLIP2-SO400M-384) PASSED"))
+                    (if (equal fault "vision") t (not (holds-p (at r 1) "PASSED")))
+                    (equal (holds-p (at r 1) "poison test FAIL") (or (equal fault "slots") (equal fault "parity"))))
+               (cat "fault " fault ": status " (str (at r 0)) "\n" (at r 1) (at r 2)))
+      (check-faults dir (cdr cases)))))
+
+;; ---- Worker process ----
+
+;; Entries of PATH without a python3 keep whatever starts the worker busy, so that its command line can be seen.
+(def- check-secret ((dir str)) -> bool (!fs !exec)
+  (write-file (cat dir "/log") "")
+  (let ((r (sh/exec-env (list (cons "AE_GATE_LOG" (cat dir "/log")) (cons "LD_LIBRARY_PATH" dir))
+             (list "timeout" "-k" "2" "120" "sh" "-c"
+               (cat "export AE_GATE_SECRET=s$$ PATH=\"$(printf '%060000d' 0 | sed 's/0/x:/g')$1/bin:/usr/bin:/bin\"\n"
+                    "\"$1/gate\" > /dev/null & g=$!; PATH=/usr/bin:/bin\n"
+                    "while kill -0 $g 2> /dev/null; do\n"
+                    "  if cat /proc/[0-9]*/cmdline 2> /dev/null | grep -aq \"AE_GATE_SECRE[T]=s$$\"; then\n"
+                    "    echo 'a command line shows the environment'; kill $g; exit 1\n  fi\ndone\nwait $g")
+               "sh" dir) "")))
+    (require (fx= (at r 0) 0) (cat "secret: status " (str (at r 0)) "\n" (at r 1) (at r 2)))))
+
+;; Run the program under strace, which makes the wait for the first worker fail with an error: its second wait4, after that
+;; for mktemp. bin has the python3. Returns the result and the trace.
+(def- run-inject ((dir str) (bin str) (err str)) -> (pair Result str) (!fs !exec)
+  (write-file (cat dir "/log") "")
+  (let ((r (sh/exec-env (list (cons "AE_GATE_LOG" (cat dir "/log")) (cons "LD_LIBRARY_PATH" dir) (cons "PATH" (cat dir bin ":/usr/bin:/bin")))
+             (list "timeout" "-k" "2" "120" "strace" "-o" (cat dir "/trace") "-e" "trace=wait4,kill" "-e"
+                   (cat "inject=wait4:error=" err ":when=2") (cat dir "/gate")) "")))
+    (cons r (read-file (cat dir "/trace")))))
+
+;; A wait that failed: status 1, the message, and the worker was killed and reaped, or got no signal.
+(def- check-failed ((err str) (res (pair Result str)) (msg str) (killed bool)) -> bool
+  (let ((r (car res)))
+    (require (and (fx= (at r 0) 1) (equal (at r 1) "") (holds-p (at r 2) msg) (equal (holds-p (cdr res) "kill(") killed)
+                  (equal (holds-p (cdr res) "WTERMSIG(s) == SIGKILL") killed)) (cat err ": " (at r 2) (cdr res)))))
+
+;; The same with a shell script as python3, which has one command.
+(def- inject-stub ((dir str) (command str) (err str)) -> (pair Result str) (!fs !exec)
+  (sh/exec-cmd (list "mkdir" "-p" (cat dir "/stub")) "")
+  (write-file (cat dir "/stub/python3") (cat "#!/bin/sh\n" command "\n"))
+  (sh/exec-cmd (list "chmod" "755" (cat dir "/stub/python3")) "")
+  (run-inject dir "/stub" err))
+
+;; An interrupted wait goes on. After ECHILD the process ID may belong to another process. After any other error the worker
+;; is killed and reaped: it is a sleep here, so that it cannot end first. Returns the number of skipped tests.
+(def- check-wait ((dir str)) -> i64 (!io !fs !exec)
+  (if (not (fx= (at (sh/exec-cmd (list "strace" "-o" "/dev/null" "-e" "inject=wait4:error=EINTR:when=2" "true") "") 0) 0))
+    (progn (print "[SKIP] gate_a_parity: failed waits for the worker need strace with fault injection") 1)
+    (let* ((again (run-inject dir "/bin" "EINTR")) (r (car again)))
+      (require (and (fx= (at r 0) 0) (equal (at r 1) (report)) (holds-p (cdr again) "EINTR")) (cat "EINTR: " (at r 2) (cdr again)))
+      (check-failed "ECHILD" (inject-stub dir "exit 0" "ECHILD") "waitpid failed: the worker is gone" nil)
+      (check-failed "EPERM" (inject-stub dir "exec sleep 60" "EPERM") "waitpid failed: errno 1" t)
+      0)))
+
+;; ---- Makefile ----
+
+;; Path of a module in the first of dirs that has it.
+(def- source ((name str) (dirs StrList)) -> str !fs-ro
+  (let ((path (if (null dirs) (error (cat "no module " name)) (cat (car dirs) name ".aln"))))
+    (if (sh/file-p path) path (source name (cdr dirs)))))
+
+;; Paths of the modules that lines import.
+(def- imports ((lines StrList) (acc StrList)) -> StrList !fs-ro
+  (if (null lines)
+    acc
+    (let ((words (s/split-ws (car lines))))
+      (if (and (fx> (len words) 1) (equal (car words) "(import"))
+        (imports (cdr lines) (cons (source (cadr words) (list "lib/" "bench/ml/embed/" "bench/ml/diffusion/" "ext/ml/embed/")) acc))
+        (imports (cdr lines) acc)))))
+
+;; The files todo and seen, and all modules that those in todo import, directly or not.
+(def- closure ((todo StrList) (seen StrList)) -> StrList !fs-ro
+  (cond
+    ((null todo) seen)
+    ((member (car todo) seen) (closure (cdr todo) seen))
+    (t (closure (imports (s/split-lines (read-file (car todo))) (cdr todo)) (cons (car todo) seen)))))
+
+(def- check-listed ((rule str) (files StrList)) -> bool
+  (if (null files)
+    t
+    (progn (require (holds-p rule (cat "/" (sh/basename (car files)))) (cat "the Makefile rule of gate_a_parity lacks " (car files)))
+           (check-listed rule (cdr files)))))
+
+(def- check-rule () -> bool (!fs-ro !exec)
+  (let* ((r (sh/exec-cmd (list "make" "-pn" "-C" "ext/ml/embed" "gate_a_parity") ""))
+         (from (string-find (at r 1) "\ngate_a_parity: " 0))
+         (rule (sub (at r 1) (fx+ from 1) (string-find (at r 1) "\n" (fx+ from 1))))
+         (files (closure (list "bench/ml/embed/gate_a_parity.aln") nil)))
+    (require (and (fx>= from 0) (fx> (len files) 9)) "no Makefile rule")
+    (check-listed (s/replace-all rule " " " /") files)))
+
+(def- check-program ((dir str)) -> i64 (!io !fs !exec)
+  (sh/exec-cmd (list "mkdir" (cat dir "/bin")) "")
+  (build! (list "--verify-ir" "--caps" "none" "--lib" "--file" "bench/ml/embed/gate_a_parity_core.aln" "--out-obj" (cat dir "/core.o")))
+  (build! (list "--lib" "--file" "tests/ml/embed/gate_a_parity_mock.aln" "--link-shared" (cat dir "/libalien_embed_cuda.so")))
+  (build! (list "--file" "tests/ml/embed/gate_a_parity_mock_worker.aln" "--bin" (cat dir "/bin/python3")))
+  (build! (list "--file" "bench/ml/embed/gate_a_parity.aln" "--link-exe" (cat dir "/gate") "--link-lib" "alien_embed_cuda" "--link-dir" dir))
+  (let* ((passed (run dir "")) (r (car passed)))
+    (require (fx= (at r 0) 0) (cat "status " (str (at r 0)) "\n" (at r 1) (at r 2)))
+    (same "report" (at r 1) (report))
+    (same "standard error" (at r 2) "")
+    (same "calls" (cdr passed) (calls)))
+  (check-faults dir (faults))
+  (check-secret dir)
+  (check-wait dir))
+
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (check-core)
+  (check-rule)
+  (let ((skips (sh/with-temp-dir "gate_a_parity_test" check-program)))
+    (print (if (fx= skips 0) "ML_EMBED_GATE_A_PARITY_ALL_PASSED" (cat "ML_EMBED_GATE_A_PARITY_PASSED_WITH_SKIPS (" (str skips) ")"))))
+  0)

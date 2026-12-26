@@ -36,7 +36,7 @@
           flux-transformer-config-json flux-vae-config-json flux-scheduler-config-json
           bf16-safetensors-header cond-dit-header cond-flux-header u64-le-bytes
           pure-exp pure-log to-f32-bits f32-bits->bf16-u16
-          pcg-init-state gen-bf16-tile-zig gen-bf16-tile gen-f32-chunk-state gen-f32-stream gen-i32-repeat
+          pcg-init-state gen-bf16-tile-zig gen-bf16-tile gen-f32-chunk-state gen-f32-stream gen-i32-repeat gen-u8-stream
           all-workloads workload-by-id
           utf8-valid? has-ctrl-byte? validate-out-json-path
           split-clean-segs segs-has-dotdot? path-basename path-dirname
@@ -748,6 +748,21 @@
   ;; Generate count exact NumPy F32 bytes from fresh seed (convenience wrapper for unit checks).
   (def gen-f32-stream ((zig ZigTable) (seed i64) (count i64) (scale f64)) -> str
     (car (gen-f32-chunk-state zig (pcg-init-state seed) count scale)))
+
+  ;; Fill !u8-vec out with PCG64 outputs, low word first.
+  (def- fill-u8-loop ((out !u8-vec) (st !i64-vec) (off i64) (end i64)) -> !u8-vec
+    (if (fx>= off end)
+      out
+      (let* (((s1 !i64-vec) (pcg-next! st))
+             ((o1 !u8-vec) (u8-vec-set-u32 out off (i64-vec-ref s1 11)))
+             ((o2 !u8-vec) (u8-vec-set-u32 o1 (fx+ off 4) (i64-vec-ref s1 10))))
+        (fill-u8-loop o2 s1 (fx+ off 8) end))))
+
+  ;; Generate the n bytes of np.random.default_rng(seed).integers(0, 256, n, dtype=np.uint8).
+  (def gen-u8-stream ((seed i64) (n i64)) -> str
+    (let* ((cap (fxand (fx+ n 7) -8))
+           ((st !i64-vec) (pcg-thaw (pcg-init-state seed) (i64-vec-make 12 0) 0)))
+      (bytes-from-tvec (fill-u8-loop (u8-vec-make cap 0) st 0 cap) 0 n)))
 
   ;; Fill repeated I32 little-endian words into !u8-vec out.
   (def- fill-i32-loop ((out !u8-vec) (i i64) (count i64) (val i64)) -> !u8-vec

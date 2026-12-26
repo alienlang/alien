@@ -1,0 +1,217 @@
+;;; tests/ml/embed/gate_a_parity_mock.aln -- libalien_embed_cuda.so of gate_a_parity_test.aln: the flat C ABI of
+;;; ext/ml/embed/alien_embed_cuda.h without a GPU. It accepts only the engines and batches that Gate A must send, and
+;;; its embeddings come from mock-row. Environment:
+;;;   AE_GATE_LOG=<file>   append one line per call, with the arguments and a checksum of the batch
+;;;   AE_GATE_FAULT=<name> misbehave: see the uses of fault-p
+;;; Build: build/alien --lib -O2 --lib-dir lib --lib-dir tests/ml/embed --file <this file> --link-shared <dir>/libalien_embed_cuda.so
+
+(import gate_a_parity_mock_core :as mock)
+
+(extern-c c-getenv "getenv" ((k c-str)) -> c-ptr)
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-memset "memset" ((p c-ptr) (v i32) (n u64)) -> c-ptr)
+
+;; ---- Environment ----
+
+(def- env ((name str)) -> str !ffi
+  (let ((p (c-getenv name)))
+    (if (= p 0) "" (or (ffi-read-cstr p 4096) ""))))
+
+(def- fault-p ((name str)) -> bool !ffi (equal (env "AE_GATE_FAULT") name))
+
+(def- log! ((line str)) -> bool (!ffi !fs)
+  (let ((path (env "AE_GATE_LOG")))
+    (if (equal path "") nil (append-file path (cat line "\n")))))
+
+;; Log a call and pass its status on.
+(def- done! ((line str) (rc i64)) -> i64 (!ffi !fs)
+  (log! (cat line " -> " (str rc)))
+  rc)
+
+;; ---- Engine: profile@0, precision@4, slot s at 64 + 128*s with state@0 (0 free, 1 filling, 2 submitted), rows@4,
+;; ---- generation@8, and at 16 + 8*k pointers to its nine buffers. ----
+
+(def- slot-at ((eng int) (s i64)) -> int !ffi (ffi-ptr-add eng (fx+ 64 (fx* s 128))))
+(def- slot-count () -> i64 !ffi (if (fault-p "fourth") 4 3))
+(def- vision-p ((eng int)) -> bool !ffi (fx= (ffi-read-i32 eng 0) 3))
+(def- buf ((sl int) (k i64)) -> int !ffi (ffi-read-ptr sl (fx+ 16 (fx* k 8))))
+
+;; Bytes of buffer k: tokens, cu_seqlens, positions, 3D positions, output sizes, RGB, image descriptors, output, status.
+(def- buf-bytes ((k i64)) -> i64
+  (case k (0 32768) (1 260) (2 32768) (3 98304) (4 256) (5 1769472) (6 768) (7 294912) (else 64)))
+
+(def- alloc-bufs! ((eng int) (s i64) (k i64)) -> i64 !ffi
+  (cond
+    ((fx>= s 4) 0)
+    ((fx>= k 9) (alloc-bufs! eng (fx+ s 1) 0))
+    (t (ffi-write-ptr (slot-at eng s) (fx+ 16 (fx* k 8)) (c-calloc (buf-bytes k) 1))
+       (alloc-bufs! eng s (fx+ k 1)))))
+
+;; The slot when the lease is current, or 0.
+(def- leased ((eng int) (sid i64) (gen int)) -> int !ffi
+  (if (or (fx< sid 0) (fx>= sid 4))
+    0
+    (let ((sl (slot-at eng sid)))
+      (if (and (fx> (ffi-read-i32 sl 0) 0) (= (ffi-read-u64 sl 8) gen)) sl 0))))
+
+(export-c "ae_ffi_create_preset" mock-create
+  ((prof u32) (prec u32) (toks u32) (seqs u32) (imgs u32) (flags u32) (out c-ptr)) -> i32 :on-error -1)
+(def mock-create ((prof i64) (prec i64) (toks i64) (seqs i64) (imgs i64) (flags i64) (out int)) -> i64 (!ffi !fs)
+  (let* ((args (string-join (list (str prof) (str prec) (str toks) (str seqs) (str imgs) (str flags)) ","))
+         (known (or (equal args "1,0,8192,64,0,0") (equal args "1,1,8192,64,0,0") (equal args "3,0,0,32,32,0"))))
+    (if (or (not known) (fault-p "create"))
+      (done! (cat "create " args) -1)
+      (let ((eng (c-calloc 1 576)))
+        (ffi-write-i32 eng 0 prof)
+        (ffi-write-i32 eng 4 prec)
+        (alloc-bufs! eng 0 0)
+        (ffi-write-ptr out 0 eng)
+        (done! (cat "create " args) 0)))))
+
+(export-c "ae_ffi_load_safetensors" mock-load ((eng c-ptr) (dir c-str)) -> i32 :on-error -1)
+(def mock-load ((eng int) (dir str)) -> i64 (!ffi !fs)
+  (done! (cat "load " dir) (if (fault-p "load") -20 0)))
+
+(export-c "ae_ffi_warmup" mock-warmup ((eng c-ptr)) -> i32 :on-error -1)
+(def mock-warmup ((eng int)) -> i64 (!ffi !fs) (done! "warmup" (if (fault-p "warmup") -25 0)))
+
+(def- write-u64s! ((out int) (i i64) (xs (list i64))) -> i64 !ffi
+  (if (null xs) 0 (progn (ffi-write-u64 out (fx* i 8) (car xs)) (write-u64s! out (fx+ i 1) (cdr xs)))))
+
+(export-c "ae_ffi_get_hbm_stats" mock-hbm ((eng c-ptr) (out c-ptr)) -> i32 :on-error -1)
+(def mock-hbm ((eng int) (out int)) -> i64 (!ffi !fs)
+  (write-u64s! out 0 (list 1191586816 11 345678901 13 14 15 (if (fault-p "kv") 64 0) 1594000000 18 19))
+  (done! "hbm" 0))
+
+(def- acquire-from! ((eng int) (s i64) (n i64) (sg int) (ptrs int)) -> i64 !ffi
+  (if (fx>= s n)
+    -6
+    (let ((sl (slot-at eng s)))
+      (if (fx= (ffi-read-i32 sl 0) 0)
+        (progn
+          (ffi-write-i32 sl 0 1)
+          (ffi-write-i64 sl 8 (fx+ (ffi-read-i64-fx sl 8) 1))
+          (ffi-write-u64 sg 0 s)
+          (ffi-write-i64 sg 8 (ffi-read-i64-fx sl 8))
+          (ffi-memcpy ptrs (ffi-ptr-add sl 16) 72)
+          0)
+        (acquire-from! eng (fx+ s 1) n sg ptrs)))))
+
+(export-c "ae_ffi_acquire_slot" mock-acquire ((eng c-ptr) (sg c-ptr) (ptrs c-ptr)) -> i32 :on-error -1)
+(def mock-acquire ((eng int) (sg int) (ptrs int)) -> i64 (!ffi !fs)
+  (done! "acquire" (acquire-from! eng 0 (slot-count) sg ptrs)))
+
+(export-c "ae_ffi_abort_slot" mock-abort ((eng c-ptr) (sid u32) (gen u64)) -> i32 :on-error -1)
+(def mock-abort ((eng int) (sid i64) (gen int)) -> i64 (!ffi !fs)
+  (let* ((sl (leased eng sid gen)) (ok (and (not (= sl 0)) (fx= (ffi-read-i32 sl 0) 1) (not (fault-p "abort")))))
+    (if ok (ffi-write-i32 sl 0 0))
+    (done! (cat "abort " (str sid)) (if ok 0 -7))))
+
+;; ---- Submission: check the batch and compute the embeddings ----
+
+;; Noise of embedding b of n: small, unless a fault asks for more.
+(def- noise-of ((eng int) (b i64) (n i64) (flags i64)) -> f64 !ffi
+  (cond
+    ((fx= (ffi-read-i32 eng 4) 1) 0.1)
+    ((and (fault-p "slots") (fx= n 2)) 0.2)
+    ((fault-p (if (vision-p eng) "vision" "parity")) 0.2)
+    ((and (fault-p "eager") (fx= flags 4)) 0.05)
+    ((and (fault-p "order") (fx= b 0)) -0.012)
+    (t 0.005)))
+
+;; Does a fault put a NaN into embedding b of n?
+(def- nan-p ((eng int) (b i64) (n i64)) -> bool !ffi
+  (or (and (fault-p "nan") (fx= b 5)) (and (fault-p "solo-nan") (fx= n 1)) (and (fault-p "w8a8-nan") (fx= (ffi-read-i32 eng 4) 1))))
+
+;; Embed input into row b of n, and set the item status.
+(def- put-row! ((eng int) (sl int) (b i64) (n i64) (dim i64) (input str) (flags i64)) -> i64 !ffi
+  (let ((row (mock/mock-row input dim (noise-of eng b n flags) 1)))
+    (ffi-write-bytes (ffi-ptr-add (buf sl 7) (fx* (fx* b dim) 4)) (len row) row)
+    (if (nan-p eng b n) (ffi-write-i32 (buf sl 7) (fx* (fx* b dim) 4) 2143289344))
+    (ffi-write-u8 (buf sl 8) b (if (or (and (fault-p "status") (fx= b 2)) (and (fault-p "slot-status") (fx= n 2))) 1 0))
+    0))
+
+;; Check positions 0, 1, ... of one sequence and the vocabulary. Returns a status.
+(def- check-toks ((sl int) (off i64) (i i64) (n i64)) -> i64 !ffi
+  (cond
+    ((fx>= i n) 0)
+    ((not (fx= (ffi-read-i32 (buf sl 2) (fx* (fx+ off i) 4)) i)) -12)
+    ((and (fx>= (ffi-read-i32 (buf sl 0) (fx* (fx+ off i) 4)) 151936) (not (fault-p "oob"))) -11)
+    (t (check-toks sl off (fx+ i 1) n))))
+
+(def- embed-seqs! ((eng int) (sl int) (b i64) (n i64) (toks i64) (flags i64)) -> i64 !ffi
+  (let ((off (ffi-read-i32 (buf sl 1) (fx* b 4))))
+    (if (fx>= b n)
+      (if (fx= off toks) 0 -1)
+      (let* ((count (fx- (ffi-read-i32 (buf sl 1) (fx+ (fx* b 4) 4)) off))
+             (rc (cond
+                   ((or (fx<= count 0) (fx> (fx+ off count) toks) (and (fx= b 0) (not (fx= off 0)))) -10)
+                   ((not (fx= (ffi-read-i32 (buf sl 4) (fx* b 4)) 1024)) -13)
+                   (t (check-toks sl off 0 count)))))
+        (if (not (fx= rc 0))
+          rc
+          (progn
+            (put-row! eng sl b n 1024 (ffi-read-str (ffi-ptr-add (buf sl 0) (fx* off 4)) (fx* count 4)) flags)
+            ;; Leak: the last sequence reaches one bit of row 6.
+            (if (and (fault-p "leak") (fx= b 11) (fx= (ffi-read-i32 (buf sl 0) (fx* 600 4)) 42))
+              (let ((p (ffi-ptr-add (buf sl 7) (fx* 6 4096))))
+                (ffi-write-i32 p 0 (fxxor (ffi-read-i32 p 0) 1))))
+            (embed-seqs! eng sl (fx+ b 1) n toks flags)))))))
+
+(def- embed-imgs! ((eng int) (sl int) (b i64)) -> i64 !ffi
+  (let* ((d (ffi-ptr-add (buf sl 6) (fx* b 24))) (size 442368))
+    (cond
+      ((fx>= b 4) 0)
+      ((not (and (fx= (ffi-read-i32 d 0) b) (fx= (ffi-read-i32 d 4) 384) (fx= (ffi-read-i32 d 8) 384)
+                 (fx= (ffi-read-i32 d 12) 0) (fx= (ffi-read-i64-fx d 16) (fx* b size)))) -18)
+      (t (put-row! eng sl b 4 1152 (ffi-read-str (ffi-ptr-add (buf sl 5) (fx* b size)) size) 0)
+         (embed-imgs! eng sl (fx+ b 1))))))
+
+;; Checksum of the submitted input.
+(def- batch-sum ((eng int) (sl int) (rows i64) (toks i64)) -> str !ffi
+  (if (vision-p eng)
+    (str (crc32-ieee-str (crc32-ieee-str 0 (ffi-read-str (buf sl 5) 1769472) 0 1769472) (ffi-read-str (buf sl 6) 96) 0 96))
+    (let ((all (cat (ffi-read-str (buf sl 0) (fx* toks 4)) (ffi-read-str (buf sl 1) (fx* (fx+ rows 1) 4))
+                    (ffi-read-str (buf sl 2) (fx* toks 4)) (ffi-read-str (buf sl 4) (fx* rows 4)))))
+      (str (crc32-ieee-str 0 all 0 (len all))))))
+
+(export-c "ae_ffi_submit_slot" mock-submit
+  ((eng c-ptr) (sid u32) (gen u64) (rows u32) (toks u32) (imgs u32) (flags u32) (rgb u64)) -> i32 :on-error -1)
+(def mock-submit ((eng int) (sid i64) (gen int) (rows i64) (toks i64) (imgs i64) (flags i64) (rgb int)) -> i64 (!ffi !fs)
+  (let* ((sl (leased eng sid gen))
+         (args (string-join (list (str sid) (str rows) (str toks) (str imgs) (str flags) (str rgb)) ","))
+         (rc (cond
+               ((or (= sl 0) (not (fx= (ffi-read-i32 sl 0) 1))) -7)
+               ((fault-p "submit") -4)
+               ((vision-p eng) (if (equal args "0,4,0,4,2,1769472") (embed-imgs! eng sl 0) -1))
+               ((or (fx< rows 1) (fx> rows 64) (fx> toks 8192) (not (fx= imgs 0)) (not (= rgb 0))) -1)
+               ((and (not (fx= flags 0)) (not (fx= flags 4))) -1)
+               (t (embed-seqs! eng sl 0 rows toks flags))))
+         (line (cat "submit " args " crc=" (if (= sl 0) "none" (batch-sum eng sl rows toks)))))
+    (if (fx= rc 0) (progn (ffi-write-i32 sl 0 2) (ffi-write-i32 sl 4 rows)))
+    (done! line rc)))
+
+(export-c "ae_ffi_wait_slot" mock-wait ((eng c-ptr) (sid u32) (gen u64) (ms4 c-ptr)) -> i32 :on-error -1)
+(def mock-wait ((eng int) (sid i64) (gen int) (ms4 int)) -> i64 (!ffi !fs)
+  (let* ((sl (leased eng sid gen)) (ok (and (not (= sl 0)) (fx= (ffi-read-i32 sl 0) 2) (not (fault-p "wait")))))
+    (if ok
+      (progn (ffi-write-f32 ms4 0 1.25) (ffi-write-f32 ms4 4 2.5) (ffi-write-f32 ms4 8 3.75) (ffi-write-f32 ms4 12 7.5)))
+    (done! (cat "wait " (str sid)) (if ok 0 -7))))
+
+;; Release a slot and overwrite its results, so that a late read is visible.
+(export-c "ae_ffi_release_slot" mock-release ((eng c-ptr) (sid u32) (gen u64)) -> i32 :on-error -1)
+(def mock-release ((eng int) (sid i64) (gen int)) -> i64 (!ffi !fs)
+  (let* ((sl (leased eng sid gen)) (ok (and (not (= sl 0)) (fx= (ffi-read-i32 sl 0) 2))))
+    (if ok (progn (ffi-write-i32 sl 0 0) (c-memset (buf sl 7) 255 294912) (c-memset (buf sl 8) 255 64)))
+    (done! (cat "release " (str sid)) (if (or ok (fault-p "stale")) 0 -7))))
+
+(export-c "ae_ffi_destroy" mock-destroy ((eng c-ptr)) -> void)
+(def mock-destroy ((eng int)) -> i64 (!ffi !fs) (done! "destroy" 0))
+
+;; Gate A calls none of these, but embed_ffi.aln links to them.
+(export-c "ae_ffi_load_synthetic" mock-synthetic ((eng c-ptr) (seed u64)) -> i32 :on-error -1)
+(def mock-synthetic ((eng int) (seed int)) -> i64 -1)
+(export-c "ae_ffi_query_slot" mock-query ((eng c-ptr) (sid u32) (gen u64) (ms4 c-ptr)) -> i32 :on-error -1)
+(def mock-query ((eng int) (sid i64) (gen int) (ms4 int)) -> i64 -1)
+(export-c "ae_pick_lm_bucket" mock-bucket ((toks u32)) -> u32 :on-error 0)
+(def mock-bucket ((toks i64)) -> i64 0)

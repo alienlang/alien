@@ -203,7 +203,8 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   ([`tests/ml/llm/alien_serve_e2e_test.aln`](../tests/ml/llm/alien_serve_e2e_test.aln), which builds
   `make -C ext/ml/serve server` and drives the real server linked against `libalien_serve_cuda.a`). It also runs the
   [regression suite](../tests/ml/embed/bench_online_http_test.aln) of the online HTTP benchmark of AlienEmbed with
-  stand-ins for both servers.
+  stand-ins for both servers, and that of its [Gate A](../tests/ml/embed/gate_a_parity_test.aln) with stand-ins for the
+  CUDA library and PyTorch.
 - **`make test-ml-fsm`:** Runs the Pure-Alien AlienFSM benchmark harness verification suite
   ([`tests/ml/fsm/bench_all_test.aln`](../tests/ml/fsm/bench_all_test.aln) and `--caps none`
   [`tests/ml/fsm/bench_all_core_checks.aln`](../tests/ml/fsm/bench_all_core_checks.aln)), exercising BPE vocab

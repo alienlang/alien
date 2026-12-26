@@ -20,7 +20,7 @@ AE_PTX_SRCS := $(ALIEN_LIB_DIR)/common_util.aln $(ALIEN_LIB_DIR)/ml/cuda_ptx_uti
 AE_ENGINE_SRCS := ae_cuda_ffi.aln ae_safetensors.aln ae_gemm.aln ae_state.aln \
 	ae_loader.aln ae_forward.aln ae_validate.aln ae_engine.aln
 
-.PHONY: all cuda ptx-check memcheck aln test-host clean
+.PHONY: all cuda ptx-check memcheck gate-a aln test-host clean
 
 all: cuda ptx-check
 
@@ -58,6 +58,18 @@ test_memcheck: test_memcheck.aln libalien_embed_cuda.so
 memcheck: test_memcheck
 	$(CUDA_ROOT)/compute-sanitizer/compute-sanitizer --tool memcheck ./test_memcheck
 
+GATE_A := ../../../bench/ml/embed
+GATE_A_LIB := ../../../bench/ml/diffusion
+gate_a_parity: $(GATE_A)/gate_a_parity.aln $(GATE_A)/gate_a_parity_core.aln $(GATE_A_LIB)/bench_h100_synthetic_core.aln \
+	$(GATE_A_LIB)/bench_abba_core.aln $(addprefix $(ALIEN_LIB_DIR)/,internal_util.aln json_scan.aln result.aln \
+	sh.aln sjson.aln str.aln) embed_ffi.aln embed_packer.aln libalien_embed_cuda.so
+	$(ALIEN) -O2 --lib-dir $(ALIEN_LIB_DIR) --lib-dir . --lib-dir $(GATE_A) --lib-dir $(GATE_A_LIB) --out-obj gate_a_parity.o --file $(GATE_A)/gate_a_parity.aln
+	$(CC) -O2 gate_a_parity.o -L. -lalien_embed_cuda $(EXTRA_LDFLAGS) -Wl,--allow-shlib-undefined -Wl,-rpath,'$$ORIGIN' -Wl,-rpath,$(CUDA_LIB) -lpthread -ldl -lm -o $@
+
+# Needs a GPU, checkpoints in models/ of the checkout, and a python3 with PyTorch and Transformers.
+gate-a: gate_a_parity
+	cd ../../.. && exec ./ext/ml/embed/gate_a_parity
+
 aln: libalien_embed_cuda.so
 	$(ALIEN) --acr --lib-dir $(ALIEN_LIB_DIR) --file embed_serve.aln --link-exe alien-embed-serve --link-lib alien_embed_cuda --link-dir .
 	$(ALIEN) --lib-dir $(ALIEN_LIB_DIR) --file embed_vision.aln --link-exe alien-embed-vision --link-lib alien_embed_cuda --link-dir .
@@ -83,6 +95,6 @@ test-host:
 
 clean:
 	rm -rf $(HOST_BUILD)
-	rm -f *.o *.so *.ptx *.cubin test_memcheck test_embed_aln \
+	rm -f *.o *.so *.ptx *.cubin test_memcheck gate_a_parity test_embed_aln \
 		alien-embed-serve alien-embed-vision alien-embed-text \
 		alien-embed-serve-host alien-embed-vision-host alien-embed-text-host
