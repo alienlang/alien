@@ -12,7 +12,7 @@ AlienDW-GPU is a standalone, zero-Python, single-binary GPU-accelerated columnar
   - Parity harnesses and A-B-B-A benchmarks: [`bench/dw/gpu/`](../../../bench/dw/gpu/).
   - Zero edits to [`src/`](../../../src/), [`lib/`](../../../lib/) (including [`lib/dw/`](../../../lib/dw/)), [`ext/ml/alien_ml_rt.c`](../../../ext/ml/alien_ml_rt.c), or root `README.md`.
 - **Strict Modularity (`<= 350` LOC/file):** Every `.h`, `.cuh`, `.cu` under `ext/ml/dw_gpu/` is capped at `<= 350` physical lines (`make -C ext/ml/dw_gpu line-check`).
-  - C11/CUDA modules: `alien_dw_gpu_cuda.h` (ABI), `dw_arena_manifest.h` (static planner) and `dw_guards.h` (admission guards), both thin C wrappers over the freestanding Typed Alien-S leaves in `ext/ml/kernels/rt_c9d_dw_arena_guards_leaves.aln`, `dw_arch_common.cuh` + `dw_hopper_sync.cuh` (`cp.async`/TMA/WGMMA/`mbarrier`), `dw_scan_filter.cuh`, `dw_radix_sort_{sm80,sm90}.cuh`, `dw_hash_join*.cuh`, `dw_hash_agg*.cuh`, `dw_tpch_{fused,q9}.cuh`, `dw_vec_exact_{sm80,sm90,fp32}.cuh`, `dw_vec_ivfpq*.cuh`, `dw_vec_graph.cuh`,
+  - C11/CUDA modules: `alien_dw_gpu_cuda.h` (ABI), `dw_guards.h` (static planner and admission guards, thin C wrappers over the freestanding Typed Alien-S leaves in `ext/ml/kernels/rt_c9d_dw_arena_guards_leaves.aln`), `dw_arch_common.cuh` + `dw_hopper_sync.cuh` (`cp.async`/TMA/WGMMA/`mbarrier`), `dw_scan_filter.cuh`, `dw_radix_sort_{sm80,sm90}.cuh`, `dw_hash_join*.cuh`, `dw_hash_agg*.cuh`, `dw_tpch_{fused,q9}.cuh`, `dw_vec_exact_{sm80,sm90,fp32}.cuh`, `dw_vec_ivfpq*.cuh`, `dw_vec_graph.cuh`,
     `dw_engine_{core,ops_rel,ops_vec,ffi}.cu`.
   - Pure-Alien control plane: `dw_gpu_planner.aln` (`--caps none`, byte-identical to C & Lean), `dw_gpu_ffi.aln` (bounded exclusive staging, zero raw `c-ptr` escape), `dw_gpu_query.aln`, `dw_gpu_vec.aln`, `alien_dw_gpu.aln`, `test_dw_gpu_aln.aln`.
 - **Non-Goals (v1):** No SQL parser inside `ext/ml/dw_gpu/` (SQL stays in [`lib/dw/sql_render.aln`](../../../lib/dw/sql_render.aln)); no variable-length GPU strings/regex (dictionary-encoded `u32` IDs only); no multi-GPU NCCL or host-spilling joins (static VRAM admission via `DW_ERR_VRAM_BUDGET` / `DW_ERR_OUT_CAPACITY`).
@@ -28,9 +28,9 @@ AlienDW-GPU is a standalone, zero-Python, single-binary GPU-accelerated columnar
 - **Alignment, tail safety & validity bitmasks:** Vector rows pad to `D_pad = alignUp(D, 16 / elem_bytes)`. Every `R0` data/validity buffer carries `+64 B` zero tail padding; 1D TMA checks 16B alignment and skips `remaining_bytes == 0`; 2D WGMMA TMA uses hardware zero OOB fill. Packed LSB-first `valid_words` masks trailing partial word bits (`rem = n_rows & 31`).
 - **Dictionary-encoded strings:** `dw_col_set_dict_meta` tracks `(dict_id, is_sorted_dict, dict_cardinality)` on `DW_TYPE_U32`. Joins enforce `left.dict_id == right.dict_id`; range filters/ordered sorts require `is_sorted_dict == 1`.
 
-### 2.2 Gate Z Single-Slab Static VRAM Arena & Pure Closed-Form Manifest (`dw_arena_manifest.h`)
+### 2.2 Gate Z Single-Slab Static VRAM Arena & Pure Closed-Form Manifest (`dw_guards.h`)
 
-All planner formulas are pure hardware-independent functions of `DwConfig` shared identically across `dw_arena_manifest.h`, `dw_gpu_planner.aln`, and `DwArenaProofs.lean`:
+All planner formulas are pure hardware-independent functions of `DwConfig` shared identically across `dw_guards.h`, `dw_gpu_planner.aln`, and `DwArenaProofs.lean`:
 
 - **Constants & grid invariant:** `DW_PLAN_MAX_CTAS = 512`, `DW_PLAN_MAX_GRAPH_CTAS = 512`, `DW_PLAN_MAX_DENSE_SMEM = 212,992` (`208 KiB`), `DW_PLAN_AGG_ENTRY_BYTES = 224`, `DW_PLAN_Q1_CTA_BYTES = 384`, `DW_PLAN_Q9_CTA_BYTES = 2,800`, `DW_PLAN_FILTER_TILE = DW_PLAN_SORT_TILE_MIN = 4,096`, `DW_PLAN_IVF_COARSE_SPLIT_N = 8`, `DW_PLAN_IVF_MAX_TRAIN_N = 262,144`. Every launcher enforces `gridDim.x <= DW_PLAN_MAX_CTAS` and
   `gridDim.x * slice_stride <= carved_bytes`.

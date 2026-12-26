@@ -1,7 +1,7 @@
 ;;; tests/ml/ffi/cuda_leaves/dw_host_whitebox_cabi.aln -- Host program of the AlienDW-GPU header checks, built and run by
 ;;; dw_host_whitebox_test.aln (make -C ext/ml/dw_gpu host-test) and by Gate 4 of m18_c9d_dw_arena_guards_fs_test.aln.
 ;;;
-;;; Calls the static inline functions of ext/ml/dw_gpu/dw_arena_manifest.h and dw_guards.h, which the runner compiles with
+;;; Calls the static inline functions of ext/ml/dw_gpu/dw_guards.h, which the runner compiles with
 ;;; its own compiler and sanitizer flags and exposes through dw_test_fn. The headers pin every struct offset, size and
 ;;; constant used here with static assertions, and the runner's translation unit pins the remaining ones.
 ;;;

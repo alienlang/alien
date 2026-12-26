@@ -182,7 +182,7 @@
 (def- abi-test-c-head () -> str
   (cat
     "#define _GNU_SOURCE\n#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n#include <pthread.h>\n#include <sys/mman.h>\n#include <unistd.h>\n#include <stdatomic.h>\n"
-    "#include \"dw_arena_manifest.h\"\n"
+    "#include \"dw_guards.h\"\n"
     "extern void ag_gatez_arm(int); extern uint64_t ag_gatez_host_allocs(void); extern uint64_t ag_gatez_cuda_allocs(void);\n"
     "extern void ag_gatez_cupti_arm(int); extern void ag_gatez_cupti_inject_rc(int, int, int, uint64_t); extern uint64_t ag_gatez_cupti_errs(void);\n"
     "extern void dw_mock_reset(void); extern void dw_mock_set_sm(int,int);\n"
