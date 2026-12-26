@@ -1649,8 +1649,12 @@
          (n (chk n "w3-pkcs8-a0-malformed-attr-rejected" (is-err-has (x509/pkcs8-parse-der p8-bad-a0) "must be SEQUENCE")))
          (n (chk n "w3-pkcs8-a0-ber-eoc-attr-rejected" (is-err-has (x509/pkcs8-parse-der p8-eoc-a0) "BER end-of-contents")))
          (n (chk n "w3-pkcs1-rsa-p1-degen-rejected" (is-err-has (x509/pkcs8-parse-der (funcall p8-of p1-p1)) "primes must be > 1")))
-         (n (chk n "w3-pkcs1-rsa-composite-factor-rejected" (is-err-has (x509/pkcs8-parse-der (funcall p8-of p1-comp)) "must be prime")))
-         (n (chk n "w3-pkcs1-rsa-66bit-spsp-235-rejected" (is-err-has (x509/pkcs8-parse-der (funcall p8-of p1-spsp)) "must be prime")))
+         ;; The default loader tests one CRT operation, which these two crafted keys pass: p = 9, and a pseudoprime p. Only the
+         ;; primality entry point rejects them, so code that signs with RSA-CRT must verify each signature.
+         (n (chk n "w3-pkcs1-rsa-composite-factor-loads-by-default" (not (is-err (x509/pkcs8-parse-der (funcall p8-of p1-comp))))))
+         (n (chk n "w3-pkcs1-rsa-66bit-spsp-235-loads-by-default" (not (is-err (x509/pkcs8-parse-der (funcall p8-of p1-spsp))))))
+         (n (chk n "w3-pkcs1-rsa-composite-factor-rejected" (is-err-has (x509/pkcs8-parse-der-check-primes (funcall p8-of p1-comp)) "must be prime")))
+         (n (chk n "w3-pkcs1-rsa-66bit-spsp-235-rejected" (is-err-has (x509/pkcs8-parse-der-check-primes (funcall p8-of p1-spsp)) "must be prime")))
          (n (chk n "w3-pkcs1-rsa-d-ge-n-rejected" (is-err-has (x509/pkcs8-parse-der (funcall p8-of p1-d-ge-n)) "must be < modulus")))
          (n (chk n "w3-pkcs1-rsa-qinv-ge-p-rejected" (is-err-has (x509/pkcs8-parse-der (funcall p8-of p1-qi-ge-p)) "CRT parameters")))
          (n (chk n "w3-pkcs1-rsa-p-eq-q-rejected" (is-err-has (x509/pkcs8-parse-der (funcall p8-of p1-p-eq-q)) "must be distinct")))

@@ -18,12 +18,13 @@
   (import x509_pqc :as pqc)
   (import x509_verify :as xverify)
   (import x509_checked :as x509c)
+  (import x509_rsa :as xrsa)
   (export x509-default-limits x509-parse-der x509-parse-der-opts
           x509-parse-strict x509-parse-strict-opts
           x509-parse-pem x509-parse-pem-opts x509-parse-pem-bundle x509-parse-pem-bundle-opts
           x509-parse-spki-der
           X509PrivateKey PrivEd25519 PrivEcdsaP256 PrivRsa PrivMldsa
-          pkcs8-parse-der pkcs8-parse-pem
+          pkcs8-parse-der pkcs8-parse-pem pkcs8-parse-der-check-primes pkcs8-parse-pem-check-primes
           X509Csr make-x509csr x509csr-version x509csr-subject x509csr-spki
           x509csr-spki-der x509csr-extensions x509csr-sig-alg x509csr-cri-der
           x509csr-sig-bytes x509csr-raw-der
@@ -115,12 +116,6 @@
         (t
          (let ((u (xcrypto/bytes->uint (sub s vs ve))))
            (if (<= u 0) (r/Err "x509: zero DER INTEGER where positive required") (r/Ok u)))))))
-
-  ;; Decode a strictly positive primitive universal DER INTEGER TLV into an exact integer.
-  (def- decode-pos-int-tlv ((s str) (tlv Tlv)) -> (r/Result int str)
-    (if (not (tlv-is? tlv 0 nil 2))
-      (r/Err "x509: expected primitive universal DER INTEGER")
-      (decode-pos-int s (tlv-val-start tlv) (tlv-val-end tlv))))
 
   ;; Check unsigned lexicographic byte ordering a <= b for canonical DER SET OF element sorting.
   (def- der-bytes-le-loop ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
@@ -1010,266 +1005,71 @@
                                 ((r/Err e) (r/Err e))
                                 ((r/Ok _) (r/Ok (PrivEcdsaP256 priv32 pub))))))))))))))))))))
 
-  ;; Check n against small primes: 1 if equal to a small prime, 0 if divisible, -1 if coprime to all.
-  (def- mr-small-prime-check ((n int) (ps (list i64))) -> i64
-    (if (null ps)
-      -1
-      (let ((p (car ps)))
-        (cond
-          ((= n p) 1)
-          ((= (mod n p) 0) 0)
-          (t (mr-small-prime-check n (cdr ps)))))))
-
-  ;; Factor out powers of two from d, returning (odd-d . shift-count).
-  (def- mr-split-twos ((d int) (s i64)) -> (pair int i64)
-    (if (= (mod d 2) 0)
-      (mr-split-twos (/ d 2) (fx+ s 1))
-      (cons d s)))
-
-  ;; Perform up to rem modular squarings in Miller-Rabin, returning t if n-1 is reached.
-  (def- mr-square-loop ((x int) (rem i64) (n int) (nm1 int)) -> bool
-    (if (fx<= rem 0)
-      nil
-      (let ((nx (mod (* x x) n)))
-        (cond
-          ((= nx nm1) t)
-          ((= nx 1) nil)
-          (t (mr-square-loop nx (fx- rem 1) n nm1))))))
-
-  ;; Split non-negative integer d into big-endian 30-bit fixnum limbs for fast left-to-right exponentiation.
-  (def- mr-limbs ((d int) (acc (list i64))) -> (list i64)
-    (if (= d 0)
-      acc
-      (mr-limbs (/ d 1073741824) (cons (f64->int (f64 (mod d 1073741824))) acc))))
-
-  ;; Process bits [bit..0] of one 30-bit exponent limb w for left-to-right small-base modular exponentiation.
-  (def- mr-pow-limb ((a i64) (w i64) (bit i64) (n int) (acc int)) -> int
-    (if (fx< bit 0)
-      acc
-      (let* ((sq (if (= acc 1) 1 (mod (* acc acc) n)))
-             (next (if (fx= (fxand (fxshr w bit) 1) 1)
-                     (if (fx= a 2)
-                       (let ((dbl (+ sq sq))) (if (>= dbl n) (- dbl n) dbl))
-                       (mod (* sq a) n))
-                     sq)))
-        (mr-pow-limb a w (fx- bit 1) n next))))
-
-  ;; Compute (a^d) mod n via left-to-right squaring over pre-extracted 30-bit limbs of d.
-  (def- mr-pow-limbs ((a i64) (limbs (list i64)) (n int) (acc int)) -> int
-    (if (null limbs)
-      acc
-      (mr-pow-limbs a (cdr limbs) n (mr-pow-limb a (car limbs) 29 n acc))))
-
-  ;; Verify all Miller-Rabin witness bases pass for odd n > 2 with n-1 = d * 2^s.
-  (def- mr-bases-ok? ((n int) (nm1 int) (limbs (list i64)) (s i64) (bases (list i64))) -> bool
-    (if (null bases)
-      t
-      (let ((a (car bases)))
-        (if (>= a n)
-          (mr-bases-ok? n nm1 limbs s (cdr bases))
-          (let ((x (mr-pow-limbs a limbs n 1)))
-            (if (or (= x 1) (= x nm1) (mr-square-loop x (fx- s 1) n nm1))
-              (mr-bases-ok? n nm1 limbs s (cdr bases))
-              nil))))))
-
-  ;; Compute 2^k as an arbitrary-precision integer via binary exponentiation.
-  (def- int-pow2 ((k i64) (base int) (acc int)) -> int
-    (if (fx<= k 0)
-      acc
-      (int-pow2 (fxshr k 1) (* base base) (if (fx= (fxand k 1) 1) (* acc base) acc))))
-
-  ;; Compute floor(sqrt(n)) via monotonically decreasing Newton iteration from x >= sqrt(n).
-  (def- int-isqrt-loop ((n int) (x int)) -> int
-    (let ((y (/ (+ x (/ n x)) 2)))
-      (if (>= y x) x (int-isqrt-loop n y))))
-
-  ;; Compute the Jacobi symbol (a / n) for non-negative a and odd n > 0.
-  (def- jacobi-pos ((a int) (n int) (res i64)) -> i64
-    (let ((a1 (mod a n)))
+  ;; Contents of one strictly positive, minimal DER INTEGER TLV without its sign octet.
+  (def- pos-int-bytes ((s str) (tlv Tlv)) -> (r/Result str str)
+    (let* ((vs (tlv-val-start tlv)) (ve (tlv-val-end tlv)) (n (fx- ve vs)))
       (cond
-        ((= a1 0) (if (= n 1) res 0))
-        ((= (mod a1 2) 0)
-         (let ((m8 (mod n 8)))
-           (jacobi-pos (/ a1 2) n (if (or (= m8 3) (= m8 5)) (fx- 0 res) res))))
-        (t
-         (let ((flip (and (= (mod a1 4) 3) (= (mod n 4) 3))))
-           (jacobi-pos n a1 (if flip (fx- 0 res) res)))))))
+        ((not (tlv-is? tlv 0 nil 2)) (r/Err "x509: expected primitive universal DER INTEGER"))
+        ((or (fx<= n 0) (fx> n 2049)) (r/Err "x509: positive DER INTEGER length out of bounds"))
+        ((fx>= (byte s vs) 128) (r/Err "x509: negative DER INTEGER where positive required"))
+        ((not (fx= (byte s vs) 0)) (r/Ok (sub s vs ve)))
+        ((fx= n 1) (r/Err "x509: zero DER INTEGER where positive required"))
+        ((fx< (byte s (fx+ vs 1)) 128) (r/Err "x509: non-canonical leading zero in positive DER INTEGER"))
+        (t (r/Ok (sub s (fx+ vs 1) ve))))))
 
-  ;; Find first Selfridge D in 5, -7, 9, -11, ... with Jacobi (D/n) == -1; return 0 if composite.
-  (def- selfridge-d ((n int) (abs-d i64) (neg bool)) -> i64
-    (let* ((s0 (if (and neg (= (mod n 4) 3)) -1 1))
-           (j (jacobi-pos abs-d n s0)))
-      (cond
-        ((fx= j -1) (if neg (fx- 0 abs-d) abs-d))
-        ((fx= j 0) (if (< abs-d n) 0 (selfridge-d n (fx+ abs-d 2) (not neg))))
-        (t (selfridge-d n (fx+ abs-d 2) (not neg))))))
+  ;; Read exactly left positive INTEGERs filling der[pos..end), in order.
+  (def- read-pos-ints ((der str) (pos i64) (end i64) (left i64) (acc (list str))) -> (r/Result (list str) str)
+    (if (fx= left 0)
+      (if (fx= pos end) (r/Ok (reverse acc)) (r/Err "x509: trailing bytes after DER structure"))
+      (match (read-tlv der pos end)
+        ((r/Err e) (r/Err e))
+        ((r/Ok tlv)
+         (match (pos-int-bytes der tlv)
+           ((r/Err e) (r/Err e))
+           ((r/Ok b) (read-pos-ints der (tlv-next tlv) end (fx- left 1) (cons b acc))))))))
 
-  ;; Compute (x / 2) mod n for 0 <= x < 2*n and odd n.
-  (def- lucas-div2 ((x int) (n int)) -> int
-    (let ((h (if (= (mod x 2) 0) (/ x 2) (/ (+ x n) 2))))
-      (if (>= h n) (- h n) h)))
+  ;; Check the eight RSAPrivateKey numbers n, e, d, p, q, dP, dQ, qInv, with a primality test when primes? is set.
+  (def- check-pkcs1-numbers ((xs (list str)) (primes? bool)) -> (r/Result xrsa/RsaKeyBytes str)
+    (let ((e (xcrypto/bytes->uint (nth 1 xs))))
+      (if (or (not (xcrypto/rsa-public-exponent-ok? e)) (>= e (xcrypto/bytes->uint (nth 0 xs))))
+        (r/Err (rsa-exp-range-err))
+        (let ((k (xrsa/make-rsakeybytes (nth 0 xs) (bytes->i64-be (nth 1 xs) 0 0) (nth 2 xs) (nth 3 xs) (nth 4 xs)
+                   (nth 5 xs) (nth 6 xs) (nth 7 xs))))
+          (match (xrsa/rsa-key-check k)
+            ((r/Err err) (r/Err err))
+            ((r/Ok _)
+             (if (and primes? (not (xrsa/rsa-key-primes? k)))
+               (r/Err "x509: PKCS#1 RSA factors must be prime")
+               (r/Ok k))))))))
 
-  ;; Perform up to rem Lucas V-doubling steps, returning t if V == 0 (mod n) is reached.
-  (def- lucas-v-loop ((v int) (qk int) (rem i64) (n int)) -> bool
-    (if (fx<= rem 0)
-      nil
-      (let* ((nv (mod (+ (* v v) (- (+ n n) (+ qk qk))) n))
-             (nqk (if (= qk 1) 1 (mod (* qk qk) n))))
-        (if (= nv 0) t (lucas-v-loop nv nqk (fx- rem 1) n)))))
+  ;; Convert a fully validated key to its public type. This is the one step on d, p and q whose time depends on their values:
+  ;; PrivRsa holds big integers. It runs last, so that no rejected input reaches it.
+  (def- rsa-private-key ((k xrsa/RsaKeyBytes)) -> X509PrivateKey
+    (let ((n (xcrypto/bytes->uint (xrsa/rsakeybytes-n k))))
+      (PrivRsa n (xrsa/rsakeybytes-e k) (xcrypto/bytes->uint (xrsa/rsakeybytes-d k)) (xcrypto/bytes->uint (xrsa/rsakeybytes-p k))
+        (xcrypto/bytes->uint (xrsa/rsakeybytes-q k)) (xcrypto/int-bit-len n))))
 
-  ;; State triple (U_k, V_k, Q^k) mod n for binary strong Lucas probable-prime chain.
-  (struct LucasState (u int) (v int) (qk int))
+  ;; Big-endian value of s[i..), at most 7 bytes.
+  (def- bytes->i64-be ((s str) (i i64) (acc i64)) -> i64
+    (if (fx>= i (len s)) acc (bytes->i64-be s (fx+ i 1) (fxor (fxshl acc 8) (byte s i)))))
 
-  ;; Process bits [bit..0] of one 30-bit limb w of odd d in the P=1 Lucas chain mod n.
-  (def- lucas-limb ((w i64) (bit i64) (d-val i64) (q-val i64) (n int) (st LucasState)) -> LucasState
-    (if (fx< bit 0)
-      st
-      (let* ((u (lucasstate-u st)) (v (lucasstate-v st)) (qk (lucasstate-qk st))
-             (idle (and (= u 0) (= v 2) (= qk 1)))
-             (u2 (if idle 0 (mod (* u v) n)))
-             (v2 (if idle 2 (mod (+ (* v v) (- (+ n n) (+ qk qk))) n)))
-             (qk2 (if (or idle (= qk 1)) 1 (mod (* qk qk) n))))
-        (if (fx= (fxand (fxshr w bit) 1) 0)
-          (lucas-limb w (fx- bit 1) d-val q-val n (make-lucasstate u2 v2 qk2))
-          (let* ((abs-d (if (fx< d-val 0) (fx- 0 d-val) d-val))
-                 (abs-q (if (fx< q-val 0) (fx- 0 q-val) q-val))
-                 (du0 (mod (* u2 abs-d) n))
-                 (du (if (and (fx< d-val 0) (not (= du0 0))) (- n du0) du0))
-                 (u1 (lucas-div2 (+ u2 v2) n))
-                 (v1 (lucas-div2 (+ du v2) n))
-                 (qk0 (mod (* qk2 abs-q) n))
-                 (qk1 (if (and (fx< q-val 0) (not (= qk0 0))) (- n qk0) qk0)))
-            (lucas-limb w (fx- bit 1) d-val q-val n (make-lucasstate u1 v1 qk1)))))))
-
-  ;; Run the binary Lucas chain over pre-extracted 30-bit big-endian limbs of d.
-  (def- lucas-limbs ((limbs (list i64)) (d-val i64) (q-val i64) (n int) (st LucasState)) -> LucasState
-    (if (null limbs)
-      st
-      (lucas-limbs (cdr limbs) d-val q-val n (lucas-limb (car limbs) 29 d-val q-val n st))))
-
-  ;; Run Selfridge strong Lucas probable-prime test on odd non-square n > 2.
-  (def- strong-lucas? ((n int)) -> bool
-    (let ((d-val (selfridge-d n 5 nil)))
-      (if (fx= d-val 0)
-        nil
-        (let* ((q-val (fx/ (fx- 1 d-val) 4))
-               (ds (mr-split-twos (+ n 1) 0))
-               (st (lucas-limbs (mr-limbs (car ds) nil) d-val q-val n (make-lucasstate 0 2 1))))
-          (or (= (lucasstate-u st) 0)
-              (= (lucasstate-v st) 0)
-              (lucas-v-loop (lucasstate-v st) (lucasstate-qk st) (fx- (cdr ds) 1) n))))))
-
-  ;; Primality check for PKCS#1 RSA factors: deterministic <= 64-bit (12-base MR), Baillie-PSW above 64 bits.
-  (def- rsa-prime? ((n int)) -> bool
-    (if (<= n 1)
-      nil
-      (let ((sp (mr-small-prime-check n (list 2 3 5 7 11 13 17 19 23 29 31 37 41 43 47 53 59 61 67 71 73 79 83 89 97))))
-        (cond
-          ((fx= sp 1) t)
-          ((fx= sp 0) nil)
-          ((< n 10201) t)
-          (t
-           (let* ((nm1 (- n 1))
-                  (ds (mr-split-twos nm1 0))
-                  (limbs (mr-limbs (car ds) nil))
-                  (bits (xcrypto/int-bit-len n)))
-             (if (fx<= bits 64)
-               (mr-bases-ok? n nm1 limbs (cdr ds) (list 2 3 5 7 11 13 17 19 23 29 31 37))
-               (and (mr-bases-ok? n nm1 limbs (cdr ds) (list 2))
-                    (let ((r (int-isqrt-loop n (int-pow2 (fxshr (fx+ bits 1) 1) 2 1))))
-                      (not (= (* r r) n)))
-                    (strong-lucas? n)))))))))
-
-  ;; Parse a PKCS#1 RSAPrivateKey SEQUENCE { version, n, e, d, p, q, dP, dQ, qInv } with exact bounds and p*q == n.
-  (def- parse-pkcs1-rsa ((der str)) -> (r/Result X509PrivateKey str)
+  ;; Parse a PKCS#1 RSAPrivateKey SEQUENCE { version, n, e, d, p, q, dP, dQ, qInv } with exact bounds and consistent numbers.
+  (def- parse-pkcs1-rsa ((der str) (primes? bool)) -> (r/Result xrsa/RsaKeyBytes str)
     (match (read-exact-tlv der 0 (len der))
       ((r/Err e) (r/Err e))
       ((r/Ok seq)
        (if (not (tlv-is? seq 0 t 16))
          (r/Err "x509: PKCS#1 RSAPrivateKey must be SEQUENCE")
-         (let ((cs (tlv-val-start seq)) (ce (tlv-val-end seq)))
-           (match (read-tlv der cs ce)
+         (let ((ce (tlv-val-end seq)))
+           (match (read-tlv der (tlv-val-start seq) ce)
              ((r/Err e) (r/Err e))
              ((r/Ok vtlv)
               (if (not (and (tlv-is? vtlv 0 nil 2) (fx= (fx- (tlv-val-end vtlv) (tlv-val-start vtlv)) 1)
                             (fx= (byte der (tlv-val-start vtlv)) 0)))
                 (r/Err "x509: PKCS#1 RSAPrivateKey version must be 0")
-                (match (read-tlv der (tlv-next vtlv) ce)
+                (match (read-pos-ints der (tlv-next vtlv) ce 8 nil)
                   ((r/Err e) (r/Err e))
-                  ((r/Ok nt)
-                   (match (decode-pos-int-tlv der nt)
-                     ((r/Err e) (r/Err e))
-                     ((r/Ok n)
-                      (let ((bits (xcrypto/int-bit-len n)))
-                        (if (fx> bits (xcrypto/rsa-max-modulus-bits))
-                          (r/Err "x509: PKCS#1 RSA modulus exceeds maximum bit length")
-                          (match (read-tlv der (tlv-next nt) ce)
-                            ((r/Err e) (r/Err e))
-                            ((r/Ok et)
-                             (match (decode-pos-int-tlv der et)
-                               ((r/Err e) (r/Err e))
-                               ((r/Ok e)
-                                (if (or (not (xcrypto/rsa-public-exponent-ok? e)) (>= e n))
-                                  (r/Err (rsa-exp-range-err))
-                                  (match (read-tlv der (tlv-next et) ce)
-                                    ((r/Err e) (r/Err e))
-                                    ((r/Ok dt)
-                                     (match (decode-pos-int-tlv der dt)
-                                       ((r/Err e) (r/Err e))
-                                       ((r/Ok d)
-                                        (match (read-tlv der (tlv-next dt) ce)
-                                          ((r/Err e) (r/Err e))
-                                          ((r/Ok pt)
-                                           (match (decode-pos-int-tlv der pt)
-                                             ((r/Err e) (r/Err e))
-                                             ((r/Ok p)
-                                              (match (read-tlv der (tlv-next pt) ce)
-                                                ((r/Err e) (r/Err e))
-                                                ((r/Ok qt)
-                                                 (match (decode-pos-int-tlv der qt)
-                                                   ((r/Err e) (r/Err e))
-                                                   ((r/Ok q)
-                                                    (cond
-                                                      ((or (<= p 1) (<= q 1))
-                                                       (r/Err "x509: PKCS#1 RSA primes must be > 1"))
-                                                      ((= p q)
-                                                       (r/Err "x509: PKCS#1 RSA primes must be distinct"))
-                                                      ((>= d n)
-                                                       (r/Err "x509: PKCS#1 RSA private exponent must be < modulus"))
-                                                      ((not (= (* p q) n))
-                                                       (r/Err "x509: PKCS#1 RSA primes do not multiply to modulus"))
-                                                      ((or (not (= (mod (* e d) (- p 1)) 1))
-                                                           (not (= (mod (* e d) (- q 1)) 1)))
-                                                       (r/Err "x509: PKCS#1 RSA private exponent does not match e, p, q"))
-                                                      (t (parse-pkcs1-crt-tail der (tlv-next qt) ce n e d p q bits))))))))))))))))))))))))))))))))))
-
-  ;; Validate PKCS#1 CRT integers { dP, dQ, qInv } through exact end ce before running primality on p and q.
-  (def- parse-pkcs1-crt-tail ((der str) (pos i64) (ce i64) (n int) (e int) (d int) (p int) (q int) (bits i64))
-                             -> (r/Result X509PrivateKey str)
-    (match (read-tlv der pos ce)
-      ((r/Err err) (r/Err err))
-      ((r/Ok dpt)
-       (match (decode-pos-int-tlv der dpt)
-         ((r/Err err) (r/Err err))
-         ((r/Ok dp)
-          (match (read-tlv der (tlv-next dpt) ce)
-            ((r/Err err) (r/Err err))
-            ((r/Ok dqt)
-             (match (decode-pos-int-tlv der dqt)
-               ((r/Err err) (r/Err err))
-               ((r/Ok dq)
-                (match (read-exact-tlv der (tlv-next dqt) ce)
-                  ((r/Err err) (r/Err err))
-                  ((r/Ok qit)
-                   (match (decode-pos-int-tlv der qit)
-                     ((r/Err err) (r/Err err))
-                     ((r/Ok qi)
-                      (cond
-                        ((not (and (< qi p) (= dp (mod d (- p 1))) (= dq (mod d (- q 1))) (= (mod (* q qi) p) 1)))
-                         (r/Err "x509: PKCS#1 RSA CRT parameters inconsistent with p, q, d"))
-                        ((or (not (rsa-prime? p)) (not (rsa-prime? q)))
-                         (r/Err "x509: PKCS#1 RSA factors must be prime"))
-                        (t (r/Ok (PrivRsa n e d p q bits)))))))))))))))))
+                  ((r/Ok xs) (check-pkcs1-numbers xs primes?)))))))))))
 
   ;; Encode canonical PKCS#1 RSAPublicKey DER SEQUENCE { INTEGER n, INTEGER e } for PKCS#8 v1 [1] publicKey binding.
   (def- rsa-pubkey-der ((n int) (e int)) -> (r/Result str str)
@@ -1342,7 +1142,7 @@
            (t (r/Err "x509: PKCS#8 [1] publicKey does not match privateKey")))))))
 
   ;; Parse an RFC 5958 PKCS#8 PrivateKeyInfo DER blob (Ed25519, ECDSA P-256, RSA, or ML-DSA via x509_pqc).
-  (def pkcs8-parse-der ((der str)) -> (r/Result X509PrivateKey str)
+  (def- parse-pkcs8 ((der str) (primes? bool)) -> (r/Result X509PrivateKey str)
     (if (or (fx= (len der) 0) (fx> (len der) 131072))
       (r/Err "x509: PKCS#8 DER size out of bounds")
       (match (read-exact-tlv der 0 (len der))
@@ -1406,26 +1206,32 @@
                                    ((equal oid "1.2.840.113549.1.1.1")
                                     (if (not (param-null-or-absent? param))
                                       (r/Err "x509: PKCS#8 RSA parameters must be NULL or absent")
-                                      (match (parse-pkcs1-rsa kraw)
+                                      (match (parse-pkcs1-rsa kraw primes?)
                                         ((r/Err e) (r/Err e))
                                         ((r/Ok k)
-                                         (match k
-                                           ((PrivRsa n e _d _p _q _bits)
-                                            (match (rsa-pubkey-der n e)
+                                         (match (rsa-pubkey-der (xcrypto/bytes->uint (xrsa/rsakeybytes-n k)) (xrsa/rsakeybytes-e k))
+                                           ((r/Err err) (r/Err err))
+                                           ((r/Ok ep)
+                                            (match (check-pkcs8-tail der tail ce ver ep)
                                               ((r/Err err) (r/Err err))
-                                              ((r/Ok ep)
-                                               (match (check-pkcs8-tail der tail ce ver ep)
-                                                 ((r/Err err) (r/Err err))
-                                                 ((r/Ok _) (r/Ok k))))))
-                                           (_ (r/Err "x509: unexpected RSA key variant")))))))
+                                              ((r/Ok _) (r/Ok (rsa-private-key k))))))))))
                                    ((fx> (pqc/mldsa-oid->level oid) 0)
                                     (match (pqc/mldsa-pkcs8-decode der)
                                       ((r/Err e) (r/Err e))
                                       ((r/Ok k) (r/Ok (PrivMldsa k)))))
                                    (t (r/Err (cat "x509: unsupported PKCS#8 algorithm: " oid))))))))))))))))))))))
 
+  ;; Parse a PKCS#8 private key. An RSA key gets the checks of x509_rsa/rsa-key-check: exact consistency, and one CRT
+  ;; operation per factor on one public base. That catches corrupted keys, but a key crafted with a composite factor can pass
+  ;; and then sign some messages wrongly, which reveals a factor. A CRT signer must check s^e = m before it releases s.
+  (def pkcs8-parse-der ((der str)) -> (r/Result X509PrivateKey str) (parse-pkcs8 der nil))
+
+  ;; Like pkcs8-parse-der, and also test both RSA factors for primality, which rejects crafted composites. Use it once for a
+  ;; key from an untrusted source.
+  (def pkcs8-parse-der-check-primes ((der str)) -> (r/Result X509PrivateKey str) (parse-pkcs8 der t))
+
   ;; Parse a PEM-encoded PRIVATE KEY (PKCS#8), EC PRIVATE KEY (SEC1 P-256), or RSA PRIVATE KEY (PKCS#1).
-  (def pkcs8-parse-pem ((pem-text str)) -> (r/Result X509PrivateKey str)
+  (def- parse-key-pem ((pem-text str) (primes? bool)) -> (r/Result X509PrivateKey str)
     (match (pem/pem-decode-one pem-text "")
       ((r/Err e) (r/Err (cat "x509: " e)))
       ((r/Ok blk)
@@ -1433,10 +1239,17 @@
          (cond
            ((or (equal lbl "ENCRYPTED PRIVATE KEY") (not (null (pem/pemblock-headers blk))))
             (r/Err "x509: encrypted private keys are not supported"))
-           ((equal lbl "PRIVATE KEY") (pkcs8-parse-der raw))
+           ((equal lbl "PRIVATE KEY") (parse-pkcs8 raw primes?))
            ((equal lbl "EC PRIVATE KEY") (parse-sec1-p256 raw nil))
-           ((equal lbl "RSA PRIVATE KEY") (parse-pkcs1-rsa raw))
+           ((equal lbl "RSA PRIVATE KEY")
+            (match (parse-pkcs1-rsa raw primes?) ((r/Err e) (r/Err e)) ((r/Ok k) (r/Ok (rsa-private-key k)))))
            (t (r/Err (cat "x509: unexpected private key PEM label: " lbl))))))))
+
+  ;; Parse a PEM private key with the default checks of pkcs8-parse-der.
+  (def pkcs8-parse-pem ((pem-text str)) -> (r/Result X509PrivateKey str) (parse-key-pem pem-text nil))
+
+  ;; Like pkcs8-parse-pem, and also test both RSA factors for primality.
+  (def pkcs8-parse-pem-check-primes ((pem-text str)) -> (r/Result X509PrivateKey str) (parse-key-pem pem-text t))
 
   ;; 6. PKCS#10 Certification Request (CSR) Parser & Verifier
 
