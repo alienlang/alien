@@ -1121,7 +1121,7 @@
            (if (fx= nc c) ins (list op (nth 1 ins) (nth 2 ins) nc (nth 4 ins)))))
         (else ins)))))
 
-;; Join two `ext-m` extension tags `(sext|zext . top-bit)` for both arms of `csel`, or nil if unknown.
+;; Join two `ext-m` extension tags `(sext|zext|sext-lo|sext-hi . top-bit)` for both arms of `csel`, or nil if unknown.
 (def xa-be-a64-peep-join-ext (ea eb)
   (if (or (null ea) (null eb))
     nil
@@ -1129,9 +1129,12 @@
       (cond
         ((and (eq ka 'zext) (eq kb 'zext)) (cons 'zext (if (fx>= ba bb) ba bb)))
         ((and (eq ka 'sext) (eq kb 'sext)) (cons 'sext (if (fx>= ba bb) ba bb)))
-        (t
+        ((and (eq ka 'sext-lo) (eq kb 'sext-lo)) (cons 'sext-lo (if (fx>= ba bb) ba bb)))
+        ((and (eq ka 'sext-hi) (eq kb 'sext-hi)) (cons 'sext-hi (if (fx>= ba bb) ba bb)))
+        ((and (or (eq ka 'zext) (eq ka 'sext)) (or (eq kb 'zext) (eq kb 'sext)))
          (let* ((bz (if (eq ka 'zext) ba bb)) (bs (if (eq ka 'sext) ba bb)) (b1 (fx+ bz 1)))
-           (if (fx<= b1 63) (cons 'sext (if (fx>= b1 bs) b1 bs)) nil)))))))
+           (if (fx<= b1 63) (cons 'sext (if (fx>= b1 bs) b1 bs)) nil)))
+        (t nil)))))
 
 ;; Look up extension tag for GPR `r` (treating `xzr=31` as `(zext . 0)`).
 (def xa-be-a64-peep-reg-ext (r ext-m)

@@ -226,7 +226,7 @@
       (xa-be-a64-call-recv ins dsts loc-map vmap fr use-cnt-m st1)
       (xa-be-a64-emit-recv-results-ex-pub dsts loc-map vmap fr use-cnt-m st1))))
 
-;;; ============================================================================
+;;; =====================================================================
 ;;; AArch64 `-Os` Tail-Call Epilogue Outlining (`__xa_a64_tce_*`) &
 ;;; Inline `l.memcpy` Outlining (`__xa_a64_mcp_*`)
 ;;; ============================================================================
@@ -1240,3 +1240,257 @@
          (top-chunks (xa-be-a64-p3-asm-irs-chunks top-irs1 1 short-p))
          (code-chunks (cons pfx-chunk (xa-append-fast rt-chunks (xa-append-fast u-chunks (cons init-chunk top-chunks))))))
     (xa-dwarf-a64-link modf code-chunks rt-data udata nil)))
+;; Collect negative 8-byte-aligned `[x29, #off]` offsets (`off <= -16`) written before any read in Case-B `pre`.
+;; Bails conservatively (returns empty map) on any unaligned or `> -16` negative `x29` access or non-`ldur-x`/`ldp-off` `x29` load.
+(def- xa-be-a64-p3-ccsw-wr-offs (xs rd wr)
+  (if (null xs)
+    wr
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((and (eq op 'ldur-x) (equal (nth 2 ins) 29) (fx< (nth 3 ins) 0))
+         (let ((o (nth 3 ins)))
+           (if (or (fx> o -16) (not (fx= (fxand o 7) 0)))
+             (map)
+             (xa-be-a64-p3-ccsw-wr-offs (cdr xs) (if (has wr o) rd (put rd o t)) wr))))
+        ((and (eq op 'ldp-off) (equal (nth 3 ins) 29) (fx< (nth 4 ins) 0))
+         (if (fx> (nth 4 ins) -3)
+           (map)
+           (let* ((o (fx* (nth 4 ins) 8))
+                  (rd1 (if (has wr o) rd (put rd o t)))
+                  (rd2 (if (has wr (fx+ o 8)) rd1 (put rd1 (fx+ o 8) t))))
+             (xa-be-a64-p3-ccsw-wr-offs (cdr xs) rd2 wr))))
+        ((and (eq op 'stur-x) (equal (nth 2 ins) 29) (fx< (nth 3 ins) 0))
+         (let ((o (nth 3 ins)))
+           (if (or (fx> o -16) (not (fx= (fxand o 7) 0)))
+             (map)
+             (xa-be-a64-p3-ccsw-wr-offs (cdr xs) rd (if (has rd o) wr (put wr o t))))))
+        ((and (eq op 'stp-off) (equal (nth 3 ins) 29) (fx< (nth 4 ins) 0))
+         (if (fx> (nth 4 ins) -3)
+           (map)
+           (let* ((o (fx* (nth 4 ins) 8))
+                  (wr1 (if (has rd o) wr (put wr o t)))
+                  (wr2 (if (has rd (fx+ o 8)) wr1 (put wr1 (fx+ o 8) t))))
+             (xa-be-a64-p3-ccsw-wr-offs (cdr xs) rd wr2))))
+        ((case op ((ldr-x ldr-w ldr-h ldr-b ldrsw-x ldrsh-x ldrsb-x ldur-w ldur-h ldur-b ldursw-x ldursh-x ldursb-x
+                    ldr-d ldur-d ldr-s ldur-s ldr-q ldur-q ldp-d-off ldp-q-off
+                    str-x str-w str-h str-b stur-w stur-h stur-b str-d stur-d str-s stur-s str-q stur-q stp-d-off stp-q-off) t)
+               (else nil))
+         (if (or (equal (nth 2 ins) 29) (equal (nth 3 ins) 29))
+           (map)
+           (xa-be-a64-p3-ccsw-wr-offs (cdr xs) rd wr)))
+        (t (xa-be-a64-p3-ccsw-wr-offs (cdr xs) rd wr))))))
+
+;; Walk one Case-B cold-block instruction list (`pre` then `post`), returning the written-offset map iff every `[x29, #off]`
+;; access is 8B-aligned at `off <= -16` (`stp-off`/`ldp-off` `imm7 <= -3`) and every read hits an offset written earlier in the same block.
+(def- xa-be-a64-p3-ccsw-blk-ok-p (xs wr)
+  (if (null xs)
+    wr
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((and (eq op 'stur-x) (equal (nth 2 ins) 29))
+         (let ((o (nth 3 ins)))
+           (if (and (fx<= o -16) (fx= (fxand o 7) 0))
+             (xa-be-a64-p3-ccsw-blk-ok-p (cdr xs) (put wr o t))
+             nil)))
+        ((and (eq op 'stp-off) (equal (nth 3 ins) 29))
+         (if (fx<= (nth 4 ins) -3)
+           (let ((o (fx* (nth 4 ins) 8)))
+             (xa-be-a64-p3-ccsw-blk-ok-p (cdr xs) (put (put wr o t) (fx+ o 8) t)))
+           nil))
+        ((and (eq op 'ldur-x) (equal (nth 2 ins) 29))
+         (let ((o (nth 3 ins)))
+           (if (and (fx<= o -16) (fx= (fxand o 7) 0) (has wr o))
+             (xa-be-a64-p3-ccsw-blk-ok-p (cdr xs) wr)
+             nil)))
+        ((and (eq op 'ldp-off) (equal (nth 3 ins) 29))
+         (let ((o (fx* (nth 4 ins) 8)))
+           (if (and (fx<= (nth 4 ins) -3) (has wr o) (has wr (fx+ o 8)))
+             (xa-be-a64-p3-ccsw-blk-ok-p (cdr xs) wr)
+             nil)))
+        ((xa-be-a64-rcs-uses-fp-sp-lr-p ins) nil)
+        (t (xa-be-a64-p3-ccsw-blk-ok-p (cdr xs) wr))))))
+
+;; True iff every Case-B `'cold` bridge block in `items` has strictly self-contained, 8B-aligned `[x29, #off]` slot usage
+;; (`pre` writes every offset read in `pre` or `post`), preventing any cross-block or self-edge frame-slot dependence across teardown/re-init.
+(def xa-be-a64-p3-ccsw-slots-ok-p (items)
+  (if (null items)
+    t
+    (let ((it (car items)))
+      (if (and (pairp it) (eq (car it) 'cold))
+        (let ((w1 (xa-be-a64-p3-ccsw-blk-ok-p (nth 2 it) (map))))
+          (if (or (null w1) (null (xa-be-a64-p3-ccsw-blk-ok-p (nth 4 it) w1)))
+            nil
+            (xa-be-a64-p3-ccsw-slots-ok-p (cdr items))))
+        (xa-be-a64-p3-ccsw-slots-ok-p (cdr items))))))
+
+;; True when any remaining instruction in `xs` reads register `17` (including `stur-x`, `stp-off`, and `v-dup-gpr`).
+(def- xa-be-a64-p3-reads17-p (xs)
+  (cond
+    ((null xs) nil)
+    ((not (fx= (fxand (fxand (xa-be-a64-peep-live-ud (car xs) 0 0 nil) 536870911) 131072) 0)) t)
+    (t (xa-be-a64-p3-reads17-p (cdr xs)))))
+
+;; Filter redundant nil-init stores from Case-B `pro` whose `[x29, #-off]` slots (`<= -16`) are overwritten by `pre`.
+(def- xa-be-a64-p3-ccsw-trim-pro-loop (xs wr acc)
+  (if (null xs)
+    (reverse acc)
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((and (eq op 'stp-off) (equal (nth 3 ins) 29) (fx<= (nth 4 ins) -3)
+              (or (and (equal (nth 1 ins) 16) (equal (nth 2 ins) 16))
+                  (and (equal (nth 1 ins) 17) (equal (nth 2 ins) 17)))
+              (has wr (fx* (nth 4 ins) 8)) (has wr (fx+ (fx* (nth 4 ins) 8) 8)))
+         (xa-be-a64-p3-ccsw-trim-pro-loop (cdr xs) wr acc))
+        ((and (eq op 'stur-x) (equal (nth 2 ins) 29) (fx<= (nth 3 ins) -16)
+              (or (equal (nth 1 ins) 16) (equal (nth 1 ins) 17))
+              (has wr (nth 3 ins)))
+         (xa-be-a64-p3-ccsw-trim-pro-loop (cdr xs) wr acc))
+        (t (xa-be-a64-p3-ccsw-trim-pro-loop (cdr xs) wr (cons ins acc)))))))
+
+;; Trim Case-B cold-block prologue `pro` by dropping nil-slot stores unconditionally overwritten by `pre` (and dead `movz 17 7 0`).
+(def xa-be-a64-p3-ccsw-trim-pro (pro pre)
+  (let* ((wr (xa-be-a64-p3-ccsw-wr-offs pre (map) (map)))
+         (p1 (if (fx= (map-len wr) 0) pro (xa-be-a64-p3-ccsw-trim-pro-loop pro wr nil))))
+    (if (xa-be-a64-p3-reads17-p p1)
+      p1
+      (xa-be-a64-p3-drop-movz17 p1 nil))))
+
+;; Remove dead `(movz 17 7 0)` from trimmed Case-B prologue when no store still uses `x17`.
+(def- xa-be-a64-p3-drop-movz17 (xs acc)
+  (cond
+    ((null xs) (reverse acc))
+    ((equal (car xs) '(movz 17 7 0)) (xa-be-a64-p3-drop-movz17 (cdr xs) acc))
+    (t (xa-be-a64-p3-drop-movz17 (cdr xs) (cons (car xs) acc)))))
+
+;; Collect local labels immediately preceding a pure frame-teardown return (`[(mov-rr 31 29) (ldp-post 29 30 31 2)] (ret)`).
+(def- xa-be-a64-p3-epi-lbls (xs m)
+  (if (null xs)
+    m
+    (let ((ins (car xs)) (r1 (cdr xs)))
+      (if (and (eq (car ins) 'lbl) (xa-be-x64-peep-local-lbl-p (nth 1 ins)) (pairp r1)
+               (or (eq (car (car r1)) 'ret)
+                   (and (equal (car r1) '(mov-rr 31 29)) (pairp (cdr r1))
+                        (equal (cadr r1) '(ldp-post 29 30 31 2))
+                        (pairp (cdr (cdr r1))) (eq (car (nth 2 r1)) 'ret))))
+        (xa-be-a64-p3-epi-lbls r1 (put m (nth 1 ins) t))
+        (xa-be-a64-p3-epi-lbls r1 m)))))
+
+;; True when caller-saved register `r` (`0..15`) is provably dead across straight-line instructions `xs` before any read.
+(def- xa-be-a64-p3-reg-dead-bb-p (xs (r i64) (nrets i64) epi-m (fuel i64)) -> bool
+  (if (or (null xs) (fx<= fuel 0))
+    nil
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((eq op 'ret) (and (fx>= r nrets) (fx< r 19)))
+        ((and (eq op 'b) (has epi-m (nth 1 ins))) (and (fx>= r nrets) (fx< r 19)))
+        ((eq op 'lbl) (xa-be-a64-p3-reg-dead-bb-p (cdr xs) r nrets epi-m (fx- fuel 1)))
+        ((and (equal ins '(mov-rr 31 29)) (pairp (cdr xs)) (equal (cadr xs) '(ldp-post 29 30 31 2)))
+         (xa-be-a64-p3-reg-dead-bb-p (cdr (cdr xs)) r nrets epi-m (fx- fuel 1)))
+        ((case op ((b b-far bl blr br bcond bcond-far cbz cbz-far cbnz cbnz-far tbz tbz-far tbnz tbnz-far svc hvc smc brk raw-u32) t) (else nil))
+         nil)
+        (t
+         (let* ((ud (xa-be-a64-peep-live-ud ins 0 0 nil))
+                (u (fxand ud 536870911))
+                (d (fxshr ud 29))
+                (bit (xa-be-a64-peep-gbit r)))
+           (cond
+             ((fx= u 536870911) nil)
+             ((not (fx= (fxand u bit) 0)) nil)
+             ((not (fx= (fxand d bit) 0)) t)
+             (t (xa-be-a64-p3-reg-dead-bb-p (cdr xs) r nrets epi-m (fx- fuel 1))))))))))
+
+;; Parse one straight-line batch-member allocation body following `(mov-rr r 27) (add-i 27 27 n)` at cumulative offset `cum`.
+;; Rewrites `[r + off]` stores to `[x27 + cum + off]` and terminating `(add-i rt r tag)` to `(add-i rt 27 cum + tag)`.
+;; Returns `(cons rewritten-rev tail)` when `r` is dead after the tag add, else nil.
+(def- xa-be-a64-p3-parse-ba-body (xs (r i64) (n i64) (cum i64) (nrets i64) epi-m (k i64) acc)
+  (if (or (null xs) (fx> k 12))
+    nil
+    (let* ((ins (car xs)) (op (car ins)) (rest (cdr xs)))
+      (cond
+        ((and (eq op 'add-i) (equal (nth 2 ins) r) (numberp (nth 1 ins)) (fx< (nth 1 ins) 29) (not (fx= (nth 1 ins) 27))
+              (numberp (nth 3 ins)) (fx>= (nth 3 ins) 0) (fx<= (nth 3 ins) 7) (fx<= (fx+ cum (nth 3 ins)) 4095)
+              (fx> k 0)
+              (or (fx= (nth 1 ins) r) (xa-be-a64-p3-reg-dead-bb-p rest r nrets epi-m 24)))
+         (cons (cons (list 'add-i (nth 1 ins) 27 (fx+ cum (nth 3 ins))) acc) rest))
+        ((and (eq op 'stp-off) (equal (nth 3 ins) r) (not (equal (nth 1 ins) r)) (not (equal (nth 2 ins) r))
+              (not (equal (nth 1 ins) 27)) (not (equal (nth 2 ins) 27))
+              (fx>= (nth 4 ins) 0) (fx<= (fx+ (fx* (nth 4 ins) 8) 16) n) (fx<= (fx+ (nth 4 ins) (fxshr cum 3)) 63))
+         (xa-be-a64-p3-parse-ba-body rest r n cum nrets epi-m (fx+ k 1)
+           (cons (list 'stp-off (nth 1 ins) (nth 2 ins) 27 (fx+ (nth 4 ins) (fxshr cum 3))) acc)))
+        ((and (or (eq op 'str-x) (eq op 'stur-x)) (equal (nth 2 ins) r) (not (equal (nth 1 ins) r)) (not (equal (nth 1 ins) 27))
+              (fx>= (nth 3 ins) 0) (fx<= (fx+ (nth 3 ins) 8) n))
+         (let ((noff (fx+ cum (nth 3 ins))))
+           (cond
+             ((and (fx= (fxand noff 7) 0) (fx<= noff 32760))
+              (xa-be-a64-p3-parse-ba-body rest r n cum nrets epi-m (fx+ k 1) (cons (list 'str-x (nth 1 ins) 27 noff) acc)))
+             ((fx<= noff 255)
+              (xa-be-a64-p3-parse-ba-body rest r n cum nrets epi-m (fx+ k 1) (cons (list 'stur-x (nth 1 ins) 27 noff) acc)))
+             (t nil))))
+        ((and (or (eq op 'movz) (eq op 'movk)) (or (equal (nth 1 ins) 16) (equal (nth 1 ins) 17)))
+         (xa-be-a64-p3-parse-ba-body rest r n cum nrets epi-m (fx+ k 1) (cons ins acc)))
+        (t nil)))))
+
+;; True when straight-line tail `xs` reaches `(ret)` or a pure-epilogue `(b L)` without any call or negative-`x29` store.
+;; Ensures `cum > 0` deferred-bump tags (`add-i rt 27 (+ cum tag)`, imm > 6) never enter a GC-root slot or call arg.
+(def- xa-be-a64-p3-no-gc-to-ret-p (xs epi-m (fuel i64)) -> bool
+  (if (or (null xs) (fx<= fuel 0))
+    nil
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((eq op 'ret) t)
+        ((and (eq op 'b) (has epi-m (nth 1 ins))) t)
+        ((eq op 'lbl) (xa-be-a64-p3-no-gc-to-ret-p (cdr xs) epi-m (fx- fuel 1)))
+        ((and (equal ins '(mov-rr 31 29)) (pairp (cdr xs)) (equal (cadr xs) '(ldp-post 29 30 31 2)))
+         (xa-be-a64-p3-no-gc-to-ret-p (cdr (cdr xs)) epi-m (fx- fuel 1)))
+        ((case op ((b b-far bl blr br bcond bcond-far cbz cbz-far cbnz cbnz-far tbz tbz-far tbnz tbnz-far svc hvc smc brk raw-u32) t) (else nil))
+         nil)
+        ((or (and (eq op 'stur-x) (equal (nth 2 ins) 29) (fx< (nth 3 ins) 0))
+             (and (eq op 'stp-off) (equal (nth 3 ins) 29) (fx< (nth 4 ins) 0)))
+         nil)
+        (t (xa-be-a64-p3-no-gc-to-ret-p (cdr xs) epi-m (fx- fuel 1)))))))
+
+;; Greedily consume consecutive batch-member allocations at `xs`, accumulating rewritten insns on `acc` and total bump `cum`.
+(def- xa-be-a64-p3-ba-run (xs (cum i64) (cnt i64) (nrets i64) epi-m acc)
+  (if (and (pairp xs) (pairp (cdr xs))
+           (eq (car (car xs)) 'mov-rr) (equal (nth 2 (car xs)) 27)
+           (numberp (nth 1 (car xs))) (fx>= (nth 1 (car xs)) 0) (fx<= (nth 1 (car xs)) 15)
+           (eq (car (cadr xs)) 'add-i) (equal (nth 1 (cadr xs)) 27) (equal (nth 2 (cadr xs)) 27)
+           (numberp (nth 3 (cadr xs))) (fx> (nth 3 (cadr xs)) 0) (fx= (fxand (nth 3 (cadr xs)) 7) 0)
+           (fx<= (fx+ cum (nth 3 (cadr xs))) 480))
+    (let* ((r (nth 1 (car xs)))
+           (n (nth 3 (cadr xs)))
+           (res (xa-be-a64-p3-parse-ba-body (cdr (cdr xs)) r n cum nrets epi-m 0 acc)))
+      (if (or (null res)
+              (and (fx> cum 0) (not (xa-be-a64-p3-no-gc-to-ret-p (cdr res) epi-m 32))))
+        (list cnt cum acc xs)
+        (xa-be-a64-p3-ba-run (cdr res) (fx+ cum n) (fx+ cnt 1) nrets epi-m (car res))))
+    (list cnt cum acc xs)))
+
+;; Walk AArch64 IR `xs`, coalescing straight-line batch-member allocations to store directly off `x27` with one deferred bump.
+(def- xa-be-a64-p3-ba-loop (xs (nrets i64) epi-m acc chg)
+  (if (null xs)
+    (if chg (reverse acc) nil)
+    (let ((run (xa-be-a64-p3-ba-run xs 0 0 nrets epi-m acc)))
+      (if (fx> (nth 0 run) 0)
+        (xa-be-a64-p3-ba-loop (nth 3 run) nrets epi-m (cons (list 'add-i 27 27 (nth 1 run)) (nth 2 run)) t)
+        (xa-be-a64-p3-ba-loop (cdr xs) nrets epi-m (cons (car xs) acc) chg)))))
+
+;; Zero-allocation pre-scan: true when `xs` contains at least 2 `(mov-rr rd 27) (add-i 27 27 n)` bump-alloc pairs.
+(def- xa-be-a64-p3-ba-has2-p (xs (cnt i64)) -> bool
+  (cond
+    ((fx>= cnt 2) t)
+    ((or (null xs) (null (cdr xs))) nil)
+    ((and (eq (car (car xs)) 'mov-rr) (equal (nth 2 (car xs)) 27)
+          (numberp (nth 1 (car xs))) (fx>= (nth 1 (car xs)) 0) (fx<= (nth 1 (car xs)) 15)
+          (eq (car (cadr xs)) 'add-i) (equal (nth 1 (cadr xs)) 27) (equal (nth 2 (cadr xs)) 27)
+          (numberp (nth 3 (cadr xs))) (fx> (nth 3 (cadr xs)) 0) (fx= (fxand (nth 3 (cadr xs)) 7) 0))
+     (xa-be-a64-p3-ba-has2-p (cdr (cdr xs)) (fx+ cnt 1)))
+    (t (xa-be-a64-p3-ba-has2-p (cdr xs) cnt))))
+
+;; Public AArch64 post-pair peephole: coalesce straight-line batch-member bump allocations onto `x27` with one deferred bump.
+(def xa-be-a64-p3-coalesce-batch-alloc (ir (min-dead i64))
+  (if (or (null ir) (fx> min-dead 8) (not (xa-be-a64-p3-ba-has2-p ir 0)))
+    ir
+    (let* ((epi-m (xa-be-a64-p3-epi-lbls ir (map)))
+           (res (xa-be-a64-p3-ba-loop ir min-dead epi-m nil nil)))
+      (if (null res) ir res))))
