@@ -2491,22 +2491,30 @@ games-site: build/alien-compiler build/alien build/alien-run
 
 # Run Alien-ML CPU fast regression suites in parallel (m0,m1a,m1b,m2b,m3a,m3b,m4,serve,train,pure_gpu; pass ML_TEST_ARGS=--full for m2a+m8;
 # ML_TEST_SUITE=cpu_a .. cpu_e runs one balanced fifth of the workers (the default cpu runs them all in the one existing job; use ML_TEST_JOBS=2 for a part on 4 vCPUs,
-# since each suite already compiles up to five files at once; several leaf suites need the ml-runtime outputs),
+# since each suite already compiles up to five files at once; several leaf suites need the ml-runtime outputs; pass ML_TEST_TAIL=0 on non-final CI shards to run the trailing checks once),
 # then the m15 model auto-detector + alien-ml-rt size ratchet suite and the ratchet itself (`--check`).
 ML_TEST_JOBS ?= 8
 ML_TEST_SUITE ?= cpu
+ML_TEST_TAIL ?= 1
 PURE_ALN_GPU_RUN_SH = _pg_flags="$(PURE_ALN_GPU_FLAGS)"; if [ -n "$(PURE_ALN_GPU_BASE_REF)" ]; then build/alien-run --lib-dir lib tools/scripts/check-pure-aln-gpu.aln --check --base-ref "$(PURE_ALN_GPU_BASE_REF)" $$_pg_flags; elif git cat-file -e origin/main:tools/scripts/ptx_retirement_manifest.sexp 2>/dev/null; then build/alien-run --lib-dir lib tools/scripts/check-pure-aln-gpu.aln --check $$_pg_flags; else echo "[SKIP] base freeze: origin/main lacks tools/scripts/ptx_retirement_manifest.sexp (using --allow-missing-base-manifest)"; build/alien-run --lib-dir lib tools/scripts/check-pure-aln-gpu.aln --check --allow-missing-base-manifest $$_pg_flags; fi
 
 test-ml-cpu: build/alien-compiler build/alien build/alien-run build/alien-ir-verify $(if $(filter 1,$(ML_CAN_BUILD_ML_RT_LIB)),ml-runtime)
+	@set -eu; case "$(if $(filter 1,$(words $(ML_TEST_TAIL))),$(if $(filter 0,$(ML_TEST_TAIL)),0,$(if $(filter 1,$(ML_TEST_TAIL)),1,invalid)),invalid)" in 0|1) ;; *) echo "ERROR: ML_TEST_TAIL must be 0 or 1" >&2; exit 2 ;; esac
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/ml/run_ml_tests.aln --fast --jobs $(ML_TEST_JOBS) $(ML_TEST_ARGS) $(ML_TEST_SUITE)
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; build/alien-run --lib-dir lib --lib-dir bench/ml/xform --lib-dir tests/ml/xform tests/ml/xform/run_decode_xform_test.aln
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; build/alien-run --lib-dir lib --lib-dir bench/ml/llm --lib-dir tests/ml/llm tests/ml/llm/gpt_oss_tokenize_test.aln
-	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
-	out=$$(build/alien --lib-dir lib -O1 --file tests/ml/llm/m15_model_detect_and_size_test.aln --run main 2>&1) || { printf '%s\n' "$$out"; exit 1; }; \
-	printf '%s\n' "$$out" | grep -v '^\[PASS\]' || true; \
-	printf '%s\n' "$$out" | grep -q '^M15_MODEL_DETECT_AND_SIZE_PASSED$$' || { echo "ERROR: m15 model detect & size suite failed" >&2; exit 1; }; \
-	build/alien-run --lib-dir lib tools/scripts/check-ml-rt-size.aln --check $(if $(filter 1,$(ML_RT_PACK_PTX)),--require-packed); \
-	$(PURE_ALN_GPU_RUN_SH)
+	@set -eu; case "$(if $(filter 1,$(words $(ML_TEST_TAIL))),$(if $(filter 0,$(ML_TEST_TAIL)),0,$(if $(filter 1,$(ML_TEST_TAIL)),1,invalid)),invalid)" in \
+		0) echo "[INFO] test-ml-cpu: skipping trailing checks (ML_TEST_TAIL=0)" ;; \
+		1) \
+			$(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
+			build/alien-run --lib-dir lib --lib-dir bench/ml/xform --lib-dir tests/ml/xform tests/ml/xform/run_decode_xform_test.aln; \
+			build/alien-run --lib-dir lib --lib-dir bench/ml/llm --lib-dir tests/ml/llm tests/ml/llm/gpt_oss_tokenize_test.aln; \
+			out=$$(build/alien --lib-dir lib -O1 --file tests/ml/llm/m15_model_detect_and_size_test.aln --run main 2>&1) || { printf '%s\n' "$$out"; exit 1; }; \
+			printf '%s\n' "$$out" | grep -v '^\[PASS\]' || true; \
+			printf '%s\n' "$$out" | grep -q '^M15_MODEL_DETECT_AND_SIZE_PASSED$$' || { echo "ERROR: m15 model detect & size suite failed" >&2; exit 1; }; \
+			build/alien-run --lib-dir lib tools/scripts/check-ml-rt-size.aln --check $(if $(filter 1,$(ML_RT_PACK_PTX)),--require-packed); \
+			$(PURE_ALN_GPU_RUN_SH); \
+			;; \
+		*) echo "ERROR: ML_TEST_TAIL must be 0 or 1" >&2; exit 2 ;; \
+	esac
 
 .PHONY: check-pure-aln-gpu
 check-pure-aln-gpu: build/alien-compiler build/alien build/alien-run

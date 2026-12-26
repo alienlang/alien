@@ -6,8 +6,8 @@
 ;;;   - live repo execution via both alien-run and compiled ELF
 ;;;   - exact CLI errors (exit 2) and --help (exit 0)
 ;;;   - planted wrong-answer oracle catches (.expected, u64_wasm_values.aln, results.json, failing/timed-out child)
-;;;   - effective X_OK checks (missing, chmod 600, and chmod 0010 under setpriv cap drop)
-;;;   - unsearchable cwd modes (000, 600, 444) under setpriv cap drop
+;;;   - effective X_OK checks (missing, chmod 600, and chmod 0010 with setpriv cap drop when root)
+;;;   - unsearchable cwd modes (000, 600, 444) with setpriv cap drop when root
 ;;;   - inherited-pipe background descendant exit (verifying file-backed capture never hangs)
 ;;;   - /dev/full, broken pipe, and RLIMIT_FSIZE redirections (>, >>, 1<>, 2>, never exit 153 SIGXFSZ)
 ;;; Runs with 100% PASS and 0 skips under both normal execution and unshare -r.
@@ -49,6 +49,16 @@
   (let ((r (sh/exec-cmd argv "")))
     (require-msg (fx= (at r 0) 0) label (cat "rc=" (str (at r 0)) "\n" (at r 1) (at r 2)))
     (at r 1)))
+
+;; True when effective uid is 0 (root / unshare -r), where DAC bypass capabilities must be dropped via setpriv.
+(def- root-user-p () -> bool !exec
+  (equal (tool! "id -u" (list "id" "-u")) "0\n"))
+
+;; Prefix dropping DAC bypass caps when uid is 0; non-root enforces POSIX permissions directly without CAP_SETPCAP.
+(def- drop-dac-prefix ((caps str)) -> StrList !exec
+  (if (root-user-p)
+    (list "setpriv" "--bounding-set" caps "--inh-caps" caps "--ambient-caps" caps "--")
+    nil))
 
 ;; Build an Alien file with strict types, -O2, and --verify-ir.
 (def- strict-build ((repo str) (extra StrList) (file str) (out str)) -> bool !exec
@@ -283,7 +293,7 @@
 
 ;; ---- 3. Effective X_OK checks (0 skips normal & unshare -r) ----
 
-;; Verify missing, chmod 600, and chmod 0010 (with setpriv cap drop) binaries are rejected fail-closed.
+;; Verify missing, chmod 600, and chmod 0010 (with setpriv cap drop when root) binaries are rejected fail-closed.
 (def- run-xok-suite ((e Env)) -> bool (!fs !exec)
   (let* ((repo (env-repo e))
          (dir (env-dir e))
@@ -298,26 +308,31 @@
     (expect-fail "chmod 600 alien-eval" "/" (list elf "--root" repo "--alien-eval" noexec-600) 1 "not executable")
     (write-file noexec-010 "#!/bin/sh\nexit 0\n")
     (tool! "chmod 010" (list "chmod" "0010" noexec-010))
-    (expect-fail "chmod 0010 alien-eval under setpriv" "/"
-                 (list "setpriv" "--bounding-set" "-dac_override" "--inh-caps" "-dac_override"
-                       "--ambient-caps" "-dac_override" "--"
-                       elf "--root" repo "--alien-eval" noexec-010)
+    (expect-fail "chmod 0010 alien-eval" "/"
+                 (append (drop-dac-prefix "-dac_override")
+                         (list elf "--root" repo "--alien-eval" noexec-010))
                  1 "not executable")))
 
 ;; ---- 4. Unsearchable cwd (000 / 600 / 444) checks ----
 
-;; Test running oracle_check while cwd has mode (000, 600, or 444) and dac_override/dac_read_search dropped.
+;; Test running oracle_check while cwd has mode (000, 600, or 444) and dac_override/dac_read_search dropped when root.
 (def- check-unsearchable-mode ((e Env) (mode str) (args StrList)) -> bool (!fs !exec)
   (let* ((dir (env-dir e))
          (subd (sh/path-join dir (cat "cwd_" mode)))
+         (probe-sh "if ( : < ./probe ) 2>/dev/null; then echo \"FAIL: cwd still searchable\" >&2; exit 97; fi; exec \"$@\"")
+         (run-line (if (root-user-p)
+                     (cat "exec setpriv --bounding-set -dac_override,-dac_read_search"
+                          " --inh-caps -dac_override,-dac_read_search"
+                          " --ambient-caps -dac_override,-dac_read_search -- /bin/sh -eu -c '"
+                          probe-sh "' sh \"$@\"\n")
+                     (cat probe-sh "\n")))
          (script (cat "set -eu\n"
                       "d=\"$1\"; m=\"$2\"; shift 2\n"
                       "cd \"$d\"\n"
                       "chmod \"$m\" \"$d\"\n"
-                      "setpriv --bounding-set -dac_override,-dac_read_search"
-                      " --inh-caps -dac_override,-dac_read_search"
-                      " --ambient-caps -dac_override,-dac_read_search -- \"$@\"\n"))
+                      run-line))
          (_mk (sh/mkdir-p subd))
+         (_pr (write-file (sh/path-join subd "probe") "x\n"))
          (r (unwind-protect
               (invoke dir (append (list "/bin/sh" "-c" script "sh" subd mode (env-elf e)) args))
               (sh/exec-cmd (list "chmod" "700" subd) ""))))
@@ -741,12 +756,14 @@
             (tool! "chmod 500 ro-tmp" (list "chmod" "500" ro-tmp))
             (let* ((t0 (sys-time-ns))
                    (rr (sh/exec-in-dir "/" nil
-                         (list "timeout" "-k" "2" "8" "env" "-u" "ALIEN_SCRIPT_PATH" "LC_ALL=C"
-                               (cat "TMPDIR=" ro-tmp)
-                               "setpriv" "--bounding-set" "-dac_override" "--inh-caps" "-dac_override"
-                               "--ambient-caps" "-dac_override" "--"
-                               "prlimit" "--fsize=4096" "--"
-                               (env-elf e) "--root" repo "--alien-eval" ds-ro "--timeout" "1")
+                         (append
+                           (list "timeout" "-k" "2" "8" "env" "-u" "ALIEN_SCRIPT_PATH" "LC_ALL=C"
+                                 (cat "TMPDIR=" ro-tmp))
+                           (append (drop-dac-prefix "-dac_override")
+                                   (list "/bin/sh" "-eu" "-c"
+                                         "if ( : > \"$1/.probe\" ) 2>/dev/null; then rm -f \"$1/.probe\"; echo \"FAIL: ro-tmp writable\" >&2; exit 97; fi; shift; exec \"$@\""
+                                         "sh" ro-tmp "prlimit" "--fsize=4096" "--"
+                                         (env-elf e) "--root" repo "--alien-eval" ds-ro "--timeout" "1")))
                          ""))
                    (dt-ms (fx/ (fx- (sys-time-ns) t0) 1000000))
                    (spid (read-pid ds-ro-pid)))
