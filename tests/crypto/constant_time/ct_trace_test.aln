@@ -11,11 +11,14 @@
 ;;;   1. Block traces: every operation at -O2 and -Os with hardware dispatch, and at -O2 with every hardware leaf off.
 ;;;      ML-DSA may differ only in the number of rejected attempts (public by design) and after acceptance: up to the last
 ;;;      bound check, the shorter run must be a prefix of the longer one.
-;;;   2. Register traces (one instruction per block): ML-KEM-512 decapsulation, hex and PEM key coding must also use the
-;;;      same load / store addresses and the same divide operands for every secret.
+;;;   2. Register traces (one instruction per block): ML-KEM-512 decapsulation, hex coding and every route that reads a
+;;;      private key from PEM must also use the same load / store addresses and the same divide operands for two secrets.
 ;;;   3. Controls that must be caught: an early-exit compare, a secret table index, a secret divisor, and lib/crypto_p256
 ;;;      with its nonce inversion switched to the variable-time field VM opcode (same signatures, so only a CT check sees it).
-;;; A pass is evidence for the secrets that ran, not a proof; x86-64 code is covered by the static checks only.
+;;;   4. Damaged evidence: a trace with a missing, empty or cut-off part must stop the test, never compare as equal.
+;;; A pass is evidence for the secrets that ran, not a proof. x86-64 code is covered by the static checks only; for the hex
+;;; and Base64 codecs of keys those are in crypto_ct_audit_test.aln.
+;;; Each operation runs in its own process, up to 8 at a time, and deletes its traces before it ends.
 ;;; Prints "CT_TRACE_PASSED <n> checks"; a missing tool prints [SKIP].
 
 (import sh :as sh)
@@ -29,10 +32,10 @@
   (let ((r (sh/exec-cmd (append (list "timeout" "600") argv) "")))
     (if (fx= (at r 0) 0) (at r 1) (error (cat "ct_trace: " (str argv) "\n" (at r 1) (at r 2))))))
 
-;; Compile the guest for AArch64 at optimization flag opt, with extra library directories first.
-(def- build ((opt str) (dirs (list str)) (bin str)) -> str !exec
-  (run (append (list "./build/alien" "--strict-types" opt) dirs
-               (list "--lib-dir" "lib" "--target" "aarch64-linux" "-g" "--file" (guest-src) "--bin" bin))))
+;; Command that compiles the guest for AArch64 at optimization flag opt, with extra library directories first.
+(def- build-argv ((opt str) (dirs (list str)) (bin str)) -> (list str)
+  (append (list "./build/alien" "--strict-types" opt) dirs
+          (list "--lib-dir" "lib" "--target" "aarch64-linux" "-g" "--file" (guest-src) "--bin" bin)))
 
 ;; Guest environment flags: every hardware dispatch switch unset, or all of them set when portable-p.
 (def- env-flags ((portable-p bool)) -> (list str)
@@ -41,27 +44,54 @@
           "-E" "ALIEN_NO_HW_MOD=1" "-E" "ALIEN_A64_SHA2=0")
     (list "-U" "ALIEN_NO_HW_AEAD,ALIEN_NO_HW_SHA,ALIEN_NO_HW_PQC,ALIEN_NO_HW_ECC,ALIEN_NO_HW_MOD,ALIEN_A64_SHA2")))
 
-;; Trace op on variant v into log, split into dir/<tag>.aa, .ab, ... of `lines` lines each; returns guest stdout. A
-;; reserved guest address space makes stack and heap addresses identical in every run.
-(def- trace ((qemu str) (bin str) (dir str) (tag str) (op i64) (v i64) (portable-p bool) (regs-p bool)) -> str (!fs !exec)
-  (let* ((log (cat dir "/log"))
-         (items (if regs-p (list "-one-insn-per-tb" "-d" "exec,cpu,nochain") (list "-d" "exec,nochain")))
-         (out (run (append (list qemu "-cpu" "max" "-R" "0x4000000000" "-seed" "1") (env-flags portable-p) items
-                           (list "-D" log bin "--call" "main" "--args" (cat "(" (str op) ")") "--" (str v)))))
-         (_s (run (list "split" "-l" (str (part-lines)) log (cat dir "/" tag "."))))
-         (_r (run (list "rm" "-f" "--" log))))
-    out))
+;; A recorded trace: guest stdout, and the parts <dir>/<tag>.aa.gz, .ab.gz, ... it was split into.
+(struct Tr (out str) (dir str) (tag str) (parts i64))
+
+;; Shell script that runs `$4...` with its log ($1/$2.log, a pipe) split into gzip parts of $3 lines, then prints the
+;; number of parts on a line of its own. It fails when the guest, split or gzip fails.
+(def- trace-script () -> str
+  (cat "d=$1 t=$2 n=$3; shift 3; p=$d/$t.log; rm -f \"$p\" && mkfifo \"$p\" || exit 90; exec 3<>\"$p\"; "
+       "split -l \"$n\" --filter='gzip -1 > \"$FILE.gz\"' \"$p\" \"$d/$t.\" 3>&- & s=$!; "
+       "\"$@\" 3>&-; r=$?; exec 3>&-; wait $s || exit 91; rm -f \"$p\"; [ $r = 0 ] || exit $r; "
+       "set -- \"$d/$t.\"*.gz; [ -e \"$1\" ] || exit 92; echo; echo $#"))
+
+;; Trace op on variant v into dir under tag. A reserved guest address space makes stack and heap addresses identical in
+;; every run.
+(def- trace ((qemu str) (bin str) (dir str) (tag str) (op i64) (v i64) (portable-p bool) (regs-p bool)) -> Tr !exec
+  (let* ((items (if regs-p (list "-one-insn-per-tb" "-d" "exec,cpu,nochain") (list "-d" "exec,nochain")))
+         (out (s/trim (run (append (list "sh" "-c" (trace-script) "sh" dir tag (str (part-lines))
+                                         qemu "-cpu" "max" "-R" "0x4000000000" "-seed" "1") (env-flags portable-p) items
+                             (list "-D" (cat dir "/" tag ".log") bin "--call" "main" "--args" (cat "(" (str op) ")") "--" (str v))))))
+         (k (last-newline out (fx- (len out) 1))) (n (to-int (sub out (fx+ k 1) (len out)))))
+    (if (fx< n 1)
+      (error (cat "ct_trace: no trace for op " (str op) ": " out))
+      (make-tr (s/trim (sub out 0 (if (fx< k 0) 0 k))) dir tag n))))
+
+;; Value of a decimal string, or -1.
+(def- to-int ((x str)) -> i64
+  (if (equal x "") -1 (digits x 0 0)))
+(def- digits ((x str) (i i64) (acc i64)) -> i64
+  (cond ((fx>= i (len x)) acc)
+        ((or (fx< (byte x i) 48) (fx> (byte x i) 57)) -1)
+        (t (digits x (fx+ i 1) (fx+ (fx* 10 acc) (fx- (byte x i) 48))))))
+
+;; Offset of the last newline of s at or before i, or -1.
+(def- last-newline ((s str) (i i64)) -> i64
+  (cond ((fx< i 0) -1) ((fx= (byte s i) 10) i) (t (last-newline s (fx- i 1)))))
 
 ;; Lines per log part: a multiple of the 13 lines of one register record, small enough for one string.
-(def- part-lines () -> i64 520000)
+(def- part-lines () -> i64 260000)
 
-;; Name of part i of a split log (split's default two-letter suffixes).
-(def- part-path ((dir str) (tag str) (i i64)) -> str
-  (cat dir "/" tag "." (bytes-byte (fx+ 97 (fx/ i 26))) (bytes-byte (fx+ 97 (fxmod i 26)))))
+;; Path of part i of a trace (split's default two-letter suffixes).
+(def- part-path ((x Tr) (i i64)) -> str
+  (cat (tr-dir x) "/" (tr-tag x) "." (bytes-byte (fx+ 97 (fx/ i 26))) (bytes-byte (fx+ 97 (fxmod i 26))) ".gz"))
 
-;; Content of part i, or "" past the last one.
-(def- part ((dir str) (tag str) (i i64)) -> str (!fs-ro !try)
-  (sh/read-file-or (part-path dir tag i) ""))
+;; Text of part i, or "" past the last one. A part that is missing, cut off, corrupt or empty raises.
+(def- part ((x Tr) (i i64)) -> str !exec
+  (if (fx>= i (tr-parts x))
+    ""
+    (let ((text (run (list "gzip" "-dc" "--" (part-path x i)))))
+      (if (equal text "") (error (cat "ct_trace: empty part " (part-path x i))) text))))
 
 ;; Offset just past the newline that ends the line at i.
 (def- next-line ((s str) (i i64)) -> i64
@@ -83,14 +113,14 @@
     ((not (same-n a (pc-at a i) b (pc-at b j) 16)) (cons 'diff n))
     (t (cmp-blocks a (next-line a i) b (next-line b j) (fx- left 1) (fx+ n 1)))))
 
-;; Compare whole split block traces ta and tb up to limit lines: (result . compared lines).
-(def- cmp-runs ((dir str) (ta str) (tb str) (k i64) (limit i64) (n i64)) -> (pair sym i64) (!fs-ro !try)
-  (let ((a (part dir ta k)) (b (part dir tb k)))
+;; Compare whole block traces x and y from part k on, up to limit lines: (result . compared lines).
+(def- cmp-runs ((x Tr) (y Tr) (k i64) (limit i64) (n i64)) -> (pair sym i64) !exec
+  (let ((a (part x k)) (b (part y k)))
     (if (and (fx= (len a) 0) (fx= (len b) 0))
       (cons 'same n)
       (let ((r (cmp-blocks a 0 b 0 (fx- limit n) 0)))
         (cond
-          ((eq (car r) 'same) (cmp-runs dir ta tb (fx+ k 1) limit (fx+ n (cdr r))))
+          ((eq (car r) 'same) (cmp-runs x y (fx+ k 1) limit (fx+ n (cdr r))))
           (t (cons (car r) (fx+ n (cdr r)))))))))
 
 ;; Number of lines before offset e of s, counted from i.
@@ -102,12 +132,12 @@
   (let ((k (string-find s mark i))) (if (fx< k 0) best (last-mark s mark (fx+ k 1) (next-line s k)))))
 
 ;; Lines of a split trace up to and including its last block in a function named by mark.
-(def- lines-to-mark ((dir str) (tag str) (mark str) (k i64) (n i64) (best i64)) -> i64 (!fs-ro !try)
-  (let ((a (part dir tag k)))
+(def- lines-to-mark ((x Tr) (mark str) (k i64) (n i64) (best i64)) -> i64 !exec
+  (let ((a (part x k)))
     (if (fx= (len a) 0)
       best
       (let ((e (last-mark a mark 0 0)))
-        (lines-to-mark dir tag mark (fx+ k 1) (fx+ n (count-lines a 0 (len a) 0))
+        (lines-to-mark x mark (fx+ k 1) (fx+ n (count-lines a 0 (len a) 0))
                        (if (fx> e 0) (fx+ n (count-lines a 0 e 0)) best))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------------
@@ -164,56 +194,51 @@
         ((not (same-operands (bytes-u32-at e (va-off e (hex-val a (fx+ pa 4) 12 0) 0)) a p b q)) (cons 'operand n))
         (t (cmp-regs e a (next-line a (fx+ p (reg-off 32))) b (next-line b (fx+ q (reg-off 32))) (fx+ n 1)))))))
 
-;; Compare whole split register traces: (result . records).
-(def- cmp-reg-runs ((e str) (dir str) (ta str) (tb str) (k i64) (n i64)) -> (pair sym i64) (!fs-ro !try)
-  (let ((a (part dir ta k)) (b (part dir tb k)))
+;; Compare whole register traces x and y from part k on: (result . records).
+(def- cmp-reg-runs ((e str) (x Tr) (y Tr) (k i64) (n i64)) -> (pair sym i64) !exec
+  (let ((a (part x k)) (b (part y k)))
     (if (and (fx= (len a) 0) (fx= (len b) 0))
       (cons 'same n)
       (let ((r (cmp-regs e a 0 b 0 0)))
         (if (eq (car r) 'same)
-          (cmp-reg-runs e dir ta tb (fx+ k 1) (fx+ n (cdr r)))
+          (cmp-reg-runs e x y (fx+ k 1) (fx+ n (cdr r)))
           (cons (car r) (fx+ n (cdr r))))))))
 
 ;; ---------------------------------------------------------------------------------------------------------------------
 ;; Checks
 ;; ---------------------------------------------------------------------------------------------------------------------
 
-;; Print one verdict line and count it: (fails . checks).
-(def- note ((acc (pair i64 i64)) (ok bool) (label str)) -> (pair i64 i64) !io
-  (progn (print (cat (if ok "[PASS] " "[FAIL] ") label))
-         (cons (fx+ (car acc) (if ok 0 1)) (fx+ (cdr acc) 1))))
+;; Remove a trace.
+(def- drop ((x Tr)) -> str !exec
+  (run (list "find" (tr-dir x) "-maxdepth" "1" "-name" (cat (tr-tag x) ".*.gz") "-delete")))
 
-;; Remove the split parts of a tag.
-(def- drop ((dir str) (tag str)) -> str !exec
-  (run (list "find" dir "-maxdepth" "1" "-name" (cat tag ".*") "-delete")))
+;; Trace op on variant v and require the guest output want ("" accepts any).
+(def- trace-of ((qemu str) (bin str) (dir str) (tag str) (op i64) (v i64) (portable-p bool) (regs-p bool) (want str)) -> Tr !exec
+  (let ((x (trace qemu bin dir tag op v portable-p regs-p)))
+    (if (or (equal want "") (equal (tr-out x) want)) x
+      (error (cat "ct_trace: op " (str op) " variant " (str v) " returned " (tr-out x))))))
 
-;; Block-trace verdict of op for variants 1 and v: 'same, 'diff or 'limit, with want the expected guest output.
-(def- op-verdict ((qemu str) (bin str) (dir str) (op i64) (v i64) (portable-p bool) (want str) (mark str)) -> (pair sym i64) (!fs !fs-ro !exec !try)
-  (let ((out (trace qemu bin dir "b" op v portable-p nil)))
-    (if (not (equal (s/trim out) want))
-      (error (cat "ct_trace: op " (str op) " variant " (str v) " returned " out))
-      (let* ((limit (if (equal mark "")
-                      1152921504606846975
-                      (let ((x (lines-to-mark dir "a" mark 0 0 0)) (y (lines-to-mark dir "b" mark 0 0 0))) (if (fx< x y) x y))))
-             (r (if (fx<= limit 0) (cons 'diff 0) (cmp-runs dir "a" "b" 0 limit 0)))
-             (_d (drop dir "b")))
-        r))))
+;; Blocks (or instructions) below which a trace cannot be a whole run: the start of the guest alone is longer.
+(def- least-blocks () -> i64 20000)
 
-;; Compare variants v..last of op against variant 1; returns "" or a description of the first difference.
-(def- op-loop ((qemu str) (bin str) (dir str) (op i64) (v i64) (last i64) (portable-p bool) (want str) (mark str) (n i64)) -> (pair str i64) (!fs !fs-ro !exec !try)
+;; Compare variants v..last of op against the trace x of variant 1: ("" . blocks), or (first difference . blocks).
+(def- op-loop ((qemu str) (bin str) (x Tr) (op i64) (v i64) (last i64) (portable-p bool) (mark str) (n i64)) -> (pair str i64) !exec
   (if (fx> v last)
-    (cons "" n)
-    (let ((r (op-verdict qemu bin dir op v portable-p want mark)))
+    (cons (if (fx< n (least-blocks)) (cat "only " (str n) " blocks were compared") "") n)
+    (let* ((y (trace-of qemu bin (tr-dir x) "b" op v portable-p nil (tr-out x)))
+           (limit (if (equal mark "")
+                    1152921504606846975
+                    (let ((p (lines-to-mark x mark 0 0 0)) (q (lines-to-mark y mark 0 0 0))) (if (fx< p q) p q))))
+           (r (if (fx<= limit 0) (cons 'diff 0) (cmp-runs x y 0 limit 0)))
+           (_d (drop y)))
       (if (eq (car r) 'diff)
         (cons (cat "secret " (str v) " diverges from secret 1 after " (str (cdr r)) " blocks") (cdr r))
-        (op-loop qemu bin dir op (fx+ v 1) last portable-p want mark (cdr r))))))
+        (op-loop qemu bin x op (fx+ v 1) last portable-p mark (cdr r))))))
 
 ;; Trace op on variants 1..last and compare: ("" . blocks), or (difference . blocks).
-(def- op-diff ((qemu str) (bin str) (dir str) (op i64) (last i64) (portable-p bool) (want str) (mark str)) -> (pair str i64) (!fs !fs-ro !exec !try)
-  (let ((out (trace qemu bin dir "a" op 1 portable-p nil)))
-    (if (not (equal (s/trim out) want))
-      (error (cat "ct_trace: op " (str op) " variant 1 returned " out))
-      (let* ((r (op-loop qemu bin dir op 2 last portable-p want mark 0)) (_d (drop dir "a"))) r))))
+(def- op-diff ((qemu str) (bin str) (dir str) (op i64) (last i64) (portable-p bool) (want str) (mark str)) -> (pair str i64) !exec
+  (let* ((x (trace-of qemu bin dir "a" op 1 portable-p nil want)) (r (op-loop qemu bin x op 2 last portable-p mark 0)) (_d (drop x)))
+    r))
 
 ;; Operations: (guest op, name, guest output, function whose last block bounds the comparison or "").
 (struct Op (id i64) (name str) (out str) (mark str))
@@ -243,65 +268,155 @@
         (make-op 30 "ML-DSA-44 sign (rejected attempts aside)" "2420" " crypto_mldsa/hints\n")
         (make-op 31 "hex encode and decode of 45 key bytes" "45" "")
         (make-op 32 "PEM private key encode and decode" "121" "")
-        (make-op 33 "PKCS #8 Ed25519 key from PEM" "32" "")))
+        (make-op 33 "PKCS #8 Ed25519 key from PEM" "32" "")
+        (make-op 34 "PEM private key encode and decode (lib/asn1.aln)" "121" "")))
 
-;; Check every operation of os in one build and dispatch mode.
-(def- check-ops ((qemu str) (bin str) (dir str) (mode str) (portable-p bool) (os (list Op)) (acc (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
-  (if (null os)
-    acc
-    (let* ((o (car os)) (r (op-diff qemu bin dir (op-id o) 5 portable-p (op-out o) (op-mark o))))
-      (check-ops qemu bin dir mode portable-p (cdr os)
-        (note acc (equal (car r) "") (cat mode " " (op-name o) ": " (if (equal (car r) "") (cat (str (cdr r)) " blocks equal for 5 secrets") (car r))))))))
+;; Operations whose addresses and divide operands are compared too.
+(def- reg-ops () -> (list i64) (list 10 31 32 33 34))
 
 ;; Register-trace verdict of op on variants 1 and 2.
-(def- regs ((qemu str) (bin str) (dir str) (op i64)) -> (pair sym i64) (!fs !fs-ro !exec !try)
-  (let* ((_a (trace qemu bin dir "a" op 1 nil t)) (_b (trace qemu bin dir "b" op 2 nil t))
-         (r (cmp-reg-runs (read-file bin) dir "a" "b" 0 0)) (_x (drop dir "a")) (_y (drop dir "b")))
+(def- regs ((qemu str) (bin str) (dir str) (op i64) (want str)) -> (pair sym i64) (!fs-ro !exec)
+  (let* ((x (trace-of qemu bin dir "a" op 1 nil t want)) (y (trace-of qemu bin dir "b" op 2 nil t want))
+         (r (cmp-reg-runs (read-file bin) x y 0 0)) (_x (drop x)) (_y (drop y)))
     r))
 
-;; Require equal register traces for op.
-(def- check-regs ((qemu str) (bin str) (dir str) (op i64) (name str) (acc (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
-  (let ((r (regs qemu bin dir op)))
-    (note acc (eq (car r) 'same) (cat "-O2 " name " addresses and divides: " (str (car r)) " over " (str (cdr r)) " instructions"))))
+;; Operation with guest number id.
+(def- op-of ((id i64) (os (list Op))) -> Op
+  (cond ((null os) (error (cat "ct_trace: unknown op " (str id)))) ((fx= (op-id (car os)) id) (car os)) (t (op-of id (cdr os)))))
 
 ;; lib/crypto_p256.aln with the nonce inversion program switched to the variable-time opcode variant (f = 0), or "".
 (def- p256-vartime () -> str (!fs-ro !try)
   (let* ((src (sh/read-file-or "lib/crypto_p256.aln" "")) (from "'combinv (list (vm/ecc-w 1 'invn ") (k (string-find src from 0)))
     (if (fx< k 0) "" (cat (sub src 0 k) "'combinv (list (vm/ecc-w 0 'invn " (sub src (fx+ k (len from)) (len src))))))
 
-;; Every group in a private temporary directory: (fails . checks).
-(def- suite ((qemu str) (dir str)) -> (pair i64 i64) (!io !fs !fs-ro !exec !try)
-  (let* ((o2 (cat dir "/o2")) (os (cat dir "/os")) (mut (cat dir "/mut")) (mlib (cat dir "/mutlib")) (msrc (p256-vartime))
-         (_1 (build "-O2" nil o2)) (_2 (build "-Os" nil os))
-         (_3 (run (list "mkdir" "-p" mlib))) (_4 (write-file (cat mlib "/crypto_p256.aln") msrc))
-         (_5 (if (equal msrc "") "" (build "-O2" (list "--lib-dir" mlib) mut)))
-         (san (trace qemu o2 dir "a" 80 1 nil nil)) (_6 (drop dir "a"))
-         (acc (note (cons 0 0) (equal (s/trim san) "1") "guest: valid ciphertext gives the shared secret, tampered one does not"))
-         (acc (check-ops qemu o2 dir "-O2" nil (ops) acc))
-         (acc (check-ops qemu o2 dir "-O2 portable" t (ops) acc))
-         (acc (check-ops qemu os dir "-Os" nil (ops) acc))
-         (acc (check-regs qemu o2 dir 10 "ML-KEM-512 decaps" acc))
-         (acc (check-regs qemu o2 dir 31 "hex encode and decode" acc))
-         (acc (check-regs qemu o2 dir 32 "PEM private key encode and decode" acc))
-         (acc (note acc (not (equal (car (op-diff qemu o2 dir 90 3 nil "32" "")) "")) "control: early-exit compare is caught"))
-         (acc (note acc (eq (car (regs qemu o2 dir 91)) 'operand) "control: secret table index is caught"))
-         (acc (note acc (eq (car (regs qemu o2 dir 92)) 'operand) "control: secret divisor is caught")))
-    (note acc (and (not (equal msrc "")) (not (equal (car (op-diff qemu mut dir 14 5 nil "64" "")) "")))
-      "control: P-256 sign with the variable-time nonce inversion opcode is caught")))
+;; ---------------------------------------------------------------------------------------------------------------------
+;; Jobs: one process per check, so that they run in parallel
+;; ---------------------------------------------------------------------------------------------------------------------
+
+;; Verdict line of a job.
+(def- verdict ((ok bool) (label str)) -> str (cat (if ok "[PASS] " "[FAIL] ") label))
+
+;; Block-trace check of op in one build and dispatch mode.
+(def- blocks-job ((qemu str) (bin str) (dir str) (mode str) (portable-p bool) (o Op)) -> str !exec
+  (let ((r (op-diff qemu bin dir (op-id o) 5 portable-p (op-out o) (op-mark o))))
+    (verdict (equal (car r) "")
+      (cat mode " " (op-name o) ": " (if (equal (car r) "") (cat (str (cdr r)) " blocks equal for 5 secrets") (car r))))))
+
+;; Address and divide-operand check of op at -O2.
+(def- regs-job ((qemu str) (bin str) (dir str) (o Op)) -> str (!fs-ro !exec)
+  (let ((r (regs qemu bin dir (op-id o) (op-out o))))
+    (verdict (and (eq (car r) 'same) (fx>= (cdr r) (least-blocks)))
+      (cat "-O2 " (op-name o) " addresses and divides: " (str (car r)) " over " (str (cdr r)) " instructions"))))
+
+;; True when comparing x with itself raises, after damage ran on its first part.
+(def- raises-after ((x Tr) (damage (list str))) -> bool (!exec !try)
+  (let ((_d (run damage))) (not (eq (at (xa-try (lambda () -> (pair sym i64) (cmp-runs x x 0 1152921504606846975 0))) 0) 'ok))))
+
+;; Damaged evidence: comparing a trace with itself passes, and raises once its first part is cut off, empty or missing.
+(def- damage-job ((qemu str) (bin str) (dir str)) -> str (!exec !try)
+  (let* ((x (trace-of qemu bin dir "a" 31 1 nil nil "45")) (p (part-path x 0))
+         (whole (car (cmp-runs x x 0 1152921504606846975 0)))
+         (cut (raises-after x (list "truncate" "-s" "1000" p)))
+         (none (raises-after x (list "sh" "-c" ": | gzip > \"$1\"" "sh" p)))
+         (gone (raises-after x (list "rm" "--" p))))
+    (verdict (and (eq whole 'same) cut none gone) "control: a cut-off, empty or missing trace part stops the comparison")))
+
+;; Run the job named kind on op in its own directory and return its verdict line.
+(def- job ((kind str) (id i64) (qemu str) (root str) (dir str)) -> str (!fs-ro !exec !try)
+  (let ((o2 (cat root "/o2")) (os (cat root "/os")) (mut (cat root "/mut")))
+    (cond
+      ((equal kind "o2") (blocks-job qemu o2 dir "-O2" nil (op-of id (ops))))
+      ((equal kind "portable") (blocks-job qemu o2 dir "-O2 portable" t (op-of id (ops))))
+      ((equal kind "os") (blocks-job qemu os dir "-Os" nil (op-of id (ops))))
+      ((equal kind "regs") (regs-job qemu o2 dir (op-of id (ops))))
+      ((equal kind "sanity")
+       (verdict (equal (tr-out (trace qemu o2 dir "a" 80 1 nil nil)) "1") "guest: valid ciphertext gives the shared secret, tampered one does not"))
+      ((equal kind "damage") (damage-job qemu o2 dir))
+      ((equal kind "early") (verdict (s/contains (car (op-diff qemu o2 dir 90 3 nil "32" "")) "diverges") "control: early-exit compare is caught"))
+      ((equal kind "index") (verdict (eq (car (regs qemu o2 dir 91 "")) 'operand) "control: secret table index is caught"))
+      ((equal kind "divisor") (verdict (eq (car (regs qemu o2 dir 92 "")) 'operand) "control: secret divisor is caught"))
+      ((equal kind "vartime")
+       (verdict (s/contains (car (op-diff qemu mut dir 14 5 nil "64" "")) "diverges")
+         "control: P-256 sign with the variable-time nonce inversion opcode is caught"))
+      (t (error (cat "ct_trace: unknown job " kind))))))
+
+;; Jobs of one kind for every op number, before the jobs in acc.
+(def- jobs-for ((kind str) (ids (list i64)) (acc (list (pair str i64)))) -> (list (pair str i64))
+  (if (null ids) acc (cons (cons kind (car ids)) (jobs-for kind (cdr ids) acc))))
+
+;; Guest op numbers of os.
+(def- op-ids ((os (list Op))) -> (list i64)
+  (if (null os) nil (cons (op-id (car os)) (op-ids (cdr os)))))
+
+;; Every job. The register traces are the longest, so they start first.
+(def- all-jobs () -> (list (pair str i64))
+  (let ((ids (op-ids (ops))))
+    (jobs-for "regs" (reg-ops) (jobs-for "o2" (list 30) (jobs-for "portable" (list 30) (jobs-for "os" (list 30)
+      (jobs-for "sanity" (list 0) (jobs-for "o2" (but30 ids) (jobs-for "portable" (but30 ids) (jobs-for "os" (but30 ids)
+        (list (cons "damage" 0) (cons "early" 0) (cons "index" 0) (cons "divisor" 0) (cons "vartime" 0))))))))))))
+
+;; ids without ML-DSA signing (30), which starts early because it is long.
+(def- but30 ((ids (list i64))) -> (list i64)
+  (cond ((null ids) nil) ((fx= (car ids) 30) (but30 (cdr ids))) (t (cons (car ids) (but30 (cdr ids))))))
+
+;; Worker-pool entries that run this program (self) once per job, each in its own directory root/j<i>.
+(def- job-specs ((js (list (pair str i64))) (i i64) (self str) (qemu str) (root str)) -> (list (vec any)) !exec
+  (if (null js) nil
+    (let* ((dir (cat root "/j" (str i))) (_m (run (list "mkdir" dir))) (kind (car (car js))) (id (cdr (car js))))
+      (cons (vec (cat kind " " (str id)) (list self "--job" kind (str id) qemu root dir) nil nil 900)
+            (job-specs (cdr js) (fx+ i 1) self qemu root)))))
+
+;; Print the verdict of every job; one that did not end with exactly one verdict line fails: (fails . checks).
+(def- tally ((rs (list (vec any))) (acc (pair i64 i64))) -> (pair i64 i64) !io
+  (if (null rs) acc
+    (let* ((r (car rs)) (out (s/trim (str (at r 2)))) (line-p (fx< (string-find out "\n" 0) 0))
+           (ok (and (equal (at r 1) 0) line-p (s/starts-with out "[PASS] "))))
+      (progn (print (cond (ok out) ((and line-p (s/starts-with out "[FAIL] ")) out)
+                          (t (cat "[FAIL] " (str (at r 0)) ": no verdict: " out " " (str (at r 3))))))
+             (tally (cdr rs) (cons (fx+ (car acc) (if ok 0 1)) (fx+ (cdr acc) 1)))))))
+
+;; Build the guests side by side, then run every job: (fails . checks).
+(def- suite ((qemu str) (self str) (root str)) -> (pair i64 i64) (!io !fs !fs-ro !exec !actors !try)
+  (let* ((mlib (cat root "/mutlib")) (_m (run (list "mkdir" "-p" mlib))) (msrc (p256-vartime))
+         (_w (if (equal msrc "") (error "ct_trace: the nonce inversion program was not found in lib/crypto_p256.aln")
+               (write-file (cat mlib "/crypto_p256.aln") msrc)))
+         (bs (sh/run-parallel 3 (list (vec "o2" (build-argv "-O2" nil (cat root "/o2")) nil nil 600)
+                                      (vec "os" (build-argv "-Os" nil (cat root "/os")) nil nil 600)
+                                      (vec "mut" (build-argv "-O2" (list "--lib-dir" mlib) (cat root "/mut")) nil nil 600)))))
+    (if (not (all-zero bs))
+      (error (cat "ct_trace: guest build failed: " (str bs)))
+      (tally (sh/run-parallel 8 (job-specs (all-jobs) 0 self qemu root)) (cons 0 0)))))
+
+;; True when every worker-pool result has exit status 0.
+(def- all-zero ((rs (list (vec any)))) -> bool
+  (or (null rs) (and (equal (at (car rs) 1) 0) (all-zero (cdr rs)))))
 
 ;; First tool of tools that is not on the path, or nil.
 (def- missing ((tools (list str))) -> (? str) (!fs-ro !exec)
   (cond ((null tools) nil) ((null (sh/sys-which (car tools))) (car tools)) (t (missing (cdr tools)))))
 
-;; Entry point: preflight the tools, then run every group.
-(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let ((tool (missing (list "timeout" "mktemp" "rm" "split" "find" "mkdir"))) (qemu (sh/find-qemu-aarch64)))
+;; Path of this program's executable: the parent process of a shell started here.
+(def- self-exe () -> str !exec
+  (let* ((r (sh/exec-cmd (list "sh" "-c" "exec readlink \"/proc/$PPID/exe\"") "")) (path (s/trim (at r 1))))
+    (if (and (fx= (at r 0) 0) (s/starts-with path "/")) path (error "ct_trace: cannot find this program's own executable"))))
+
+;; Preflight the tools, then run every job.
+(def- run-all () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((tool (missing (list "timeout" "mktemp" "mkfifo" "rm" "split" "gzip" "find" "mkdir" "truncate" "readlink" "sh"))) (qemu (sh/find-qemu-aarch64)))
     (cond
       ((not (sh/exec-p "./build/alien")) (progn (print "[SKIP] ct_trace_test: build/alien not found") 0))
       ((not (null tool)) (progn (print (cat "[SKIP] ct_trace_test: " tool " not found")) 0))
       ((null qemu) (progn (print "[SKIP] ct_trace_test: qemu-aarch64 not found") 0))
       (t
-       (let ((r (sh/with-temp-dir "ct_trace" (lambda ((dir str)) -> (pair i64 i64) (suite qemu dir)))))
+       (let ((r (sh/with-temp-dir "ct_trace" (lambda ((dir str)) -> (pair i64 i64) (suite qemu (self-exe) dir)))))
          (if (fx= (car r) 0)
            (progn (print (cat "CT_TRACE_PASSED " (str (cdr r)) " checks")) 0)
            (progn (print (cat "CT_TRACE_FAILED " (str (car r)) " of " (str (cdr r)) " checks")) 1)))))))
+
+;; Entry point. `--job <kind> <op> <qemu> <root> <dir>` runs one job and prints its verdict; otherwise run them all.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((args (cdr (sys-argv))))
+    (if (and (fx= (len args) 6) (equal (car args) "--job"))
+      (let ((line (job (nth 1 args) (to-int (nth 2 args)) (nth 3 args) (nth 4 args) (nth 5 args))))
+        (progn (print line) (if (s/starts-with line "[PASS]") 0 1)))
+      (run-all))))
