@@ -807,7 +807,7 @@ a pin. Other changes to the layout of a Lean model may.
 ### Complete Lean 4 Verification Inventory
 
 Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`),
-**454** Lean 4 proof files prove **17,320 public / 24,554 total deduplicated theorems** with
+**454** Lean 4 proof files prove **17,320 public / 24,594 total deduplicated theorems** with
 **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in
 [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private
 helpers).
@@ -1600,7 +1600,7 @@ the approved recovery process.
   - **Directory / Files:** [`bench/verify/tv/`](../bench/verify/tv/) (`x86/X64Syntax`, `x86/X64Decode`, `x86/X64Encode`, `x86/X64Sem`, `x86/X64Elf`, `x86/X64Mir`, `x86/X64Bridge`, `x86/X64MutantsNeg`, `TvCheckAlloc`, `TvCheckAllocNeg`, `TvCheckReshape`, `TvCheckReshapeNeg`)
   - **Files:** 12
   - **Public Theorems:** 698
-  - **Total Theorems:** 1,300
+  - **Total Theorems:** 1,340
   - **Make Target / Notes:** `make verify-tv-x86` and `make verify-tv-validators` (both run by `make verify`
     and `make check`; plus `make test-tv-x86` for the
     [`tests/tv/tv_x86_model_test.aln`](../tests/tv/tv_x86_model_test.aln) differential codec, unmodified
@@ -4349,7 +4349,7 @@ the approved recovery process.
   - **Directory / Files:** `bench/verify/**/*.lean`
   - **Files:** **454**
   - **Public Theorems:** **17,320**
-  - **Total Theorems:** **24,554**
+  - **Total Theorems:** **24,594**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**
