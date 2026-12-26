@@ -1235,11 +1235,6 @@
           (let ((bp (build-packet (car r) i fs now)))
             (flush-batch (car bp) i now (fx+ n 1) lim (if (fx> (len (cdr bp)) 0) (cons (cdr bp) acc) acc)))))))
 
-  ;; Send packets in space i honouring CUBIC paced burst cap and anti-amplification budget.
-  (def- flush-space ((c QConn) (i i64) (now i64) (n i64)) -> QConn !io
-    (if (not (space-tx-ok c i)) c
-      (flush-batch c i now n (if (fx= i 2) (qcc/cubic-burst-cap (qconn-cc c)) 16) nil)))
-
   ;; Send any pending migration PATH_CHALLENGE/PATH_RESPONSE probe to the candidate peer address.
   (def- flush-mig-probe ((c QConn)) -> QConn !io
     (let* ((p (qconn-path c))
@@ -1268,7 +1263,10 @@
           (acr_net/acr-udp-send-to-opt (qconn-fd c) (qconn-ip c) (qconn-port c) (qconn-close-dgram c) 0)
           (add-tx (qconn-with-close-resends (qconn-with-close-due c nil) (fx+ (qconn-close-resends c) 1))
             (len (qconn-close-dgram c))))))
-      (t (apply-discards (flush-space (flush-space (flush-space (flush-mig-probe c) 0 now 0) 1 now 0) 2 now 0)))))
+      (t (let* ((c0 (flush-batch (flush-mig-probe c) 0 now 0 16 nil))
+                (c1 (flush-batch c0 1 now 0 16 nil)))
+           (apply-discards
+             (flush-batch c1 2 now 0 (qcc/cubic-burst-cap (qconn-cc c1)) nil))))))
 
   ;; Highest space with send keys, preferring 1-RTT for application closes.
   (def- close-space ((c QConn)) -> i64
@@ -1506,12 +1504,14 @@
         (if (and (qconn-client c) (not (null rd))) (qtx/close-after-reader-generic rd (qconn-fd c)) nil))
       'closed))
 
-  ;; Advance transmission and timers before handling a message already dequeued by the send batcher.
+  ;; Flush queued packets, serve waiters, then flush pending 1-RTT frames in remaining budget.
   (def- conn-step-next ((c QConn) (next (? QMsg))) -> sym (!io !actors)
     (let* ((now (sys-time-ns))
            (c1 (sync-ep-cids (check-close c now)))
-           (c2 (announce (flush c1 now)))
-           (c3 (service c2 now)))
+           (c2 (service (announce (flush c1 now)) now))
+           (n (fx- (qspace-next-pn (qconn-sp2 c2)) (qspace-next-pn (qconn-sp2 c1))))
+           (c3 (if (null (qspace-pending (qconn-sp2 c2))) c2
+                 (flush-batch c2 2 now n (qcc/cubic-burst-cap (qconn-cc c1)) nil))))
       (cond
         ((and (fx>= (qconn-state c3) 2) (fx> (qconn-linger c3) 0) (fx>= now (qconn-linger c3)))
          (conn-exit c3))

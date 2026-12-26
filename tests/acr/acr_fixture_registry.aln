@@ -264,6 +264,7 @@
           "t_w12e_grpc_h3_psk"
           "t_w13h_h3_browser_echo"
           "t_w14b_quic_tx_chunked"
+          "t_quic_fc_waiting_read"
           "t_w11e_raft_wal_membership"
           "t_w12c_raft_perf"
           "t_r98_acr_jtbl_restore"

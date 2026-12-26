@@ -1,0 +1,1459 @@
+;;; QUIC flow-control credit freed by a waiting read reaches the peer in the same connection
+;;; turn within the turn's 1-RTT pacing burst cap, while already-queued packets (such as ACKs
+;;; before a client exits on FIN) still flush before waiting reads wake: stream and connection
+;;; windows, MAX_STREAMS and accept-with-data, partial reads, burst cap, no-credit reads,
+;;; timeout, reset, close, no spin, and immediate client process exit after FIN.
+(import acr_net :as net)
+(import acr_quic :as q)
+(import acr_quic_tx :as qtx)
+(import acr_supervisor :as sup)
+(import sh :as sh)
+
+;; Stop on the first failed assertion.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "quic-fc: " label))))
+
+;; Require setup success before using its result.
+(def- (need a) ((label str) (v (? a))) -> a
+  (if (null v) (error (cat "quic-fc: " label)) v))
+
+;; Actor reports for waiting readers, proxy replies, burst attempts, and FIN-exit workers.
+(data Report
+  (Read (sid i64) (body str) (end str))
+  (ProxyOk)
+  (ProxyInt (n i64))
+  (ProxyStr (s str))
+  (Endpoints (lis q/QuicListener) (px (pid ProxyMsg)))
+  (BurstRes (who (pid sym)) (ok bool) (err str))
+  (ExitRes (ok bool) (ms i64) (fin-acked bool) (pto-raced bool) (diag str))
+  (ChildDone (idx i64) (rc i64)))
+
+;; Control and datagram messages for the local loopback UDP proxy used by burst-cap tests.
+(data ProxyMsg
+  (PFromCli (data str) (port i64))
+  (PFromSrv (data str))
+  (PSetMode (hold-c bool) (hold-s bool) (delay-s i64) (delay-min i64) (reply (pid Report)))
+  (PFlushCli (reply (pid Report)))
+  (PFlushSrv (reply (pid Report)))
+  (PWaitCli (want-n i64) (min-len i64) (reply (pid Report)))
+  (PFirstCli (reply (pid Report)))
+  (PInjectCli (data str) (reply (pid Report)))
+  (PStop (reply (pid Report))))
+
+;; Let peer actors run for ms.
+(def- pause ((ms i64)) -> bool !actors (recv-match ((:after ms) t)))
+
+;; Parse an unsigned decimal integer from s starting at offset i.
+(def- parse-uint ((s0 str) (i i64) (acc i64)) -> i64
+  (if (fx>= i (len s0)) acc
+    (parse-uint s0 (fx+ i 1)
+      (fx+ (fx* acc 10) (fx- (char-code (sub s0 i (fx+ i 1))) 48)))))
+
+;; n bytes of a repeating alphabet that starts at offset k (k below 26).
+(def- body ((n i64) (k i64) (acc (list str))) -> str
+  (if (fx<= n 0) (bytes-concat (reverse acc))
+    (let* ((abc "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz")
+           (part (sub abc k (fx+ k (if (fx< n 26) n 26)))))
+      (body (fx- n 26) k (cons part acc)))))
+
+;; Read sid until FIN, a nil read or a timed-out read, then report to the test actor.
+(def- reader ((c q/QuicConn) (sid i64) (acc (list str)) (to (pid Report)))
+  -> bool (!io !actors)
+  (let ((r (q/quic-stream-recv c sid 5000)))
+    (cond
+      ((null r) (send to (Read sid (bytes-concat (reverse acc)) "closed")))
+      ((cdr r) (send to (Read sid (bytes-concat (reverse (cons (car r) acc))) "fin")))
+      ((fx= (len (car r)) 0)
+       (send to (Read sid (bytes-concat (reverse acc)) "stalled")))
+      (t (reader c sid (cons (car r) acc) to)))))
+
+;; Park a reader actor on sid and give it time to be waiting.
+(def- park-reader ((c q/QuicConn) (sid i64)) -> bool (!io !actors)
+  (let ((me (self)))
+    (spawn (lambda () (reader c sid nil me)) nil)
+    (pause 100)))
+
+;; Read exactly one chunk from sid and report it immediately so callers can snapshot stats.
+(def- recv-one ((c q/QuicConn) (sid i64) (to (pid Report))) -> bool (!io !actors)
+  (let ((r (q/quic-stream-recv c sid 5000)))
+    (if (null r)
+      (send to (Read sid "" "closed"))
+      (send to (Read sid (car r) (if (cdr r) "fin" "chunk"))))))
+
+;; Park a one-shot reader actor on sid and give it time to be waiting.
+(def- park-one ((c q/QuicConn) (sid i64)) -> bool (!io !actors)
+  (let ((me (self)))
+    (spawn (lambda () (recv-one c sid me)) nil)
+    (pause 100)))
+
+;; The report for sid must end with how and carry exactly want.
+(def- expect ((label str) (sid i64) (how str) (want str)) -> bool !actors
+  (recv-match
+    ((Read s0 got end) :when (fx= s0 sid)
+     (check (cat label ": " end " after " (str (len got)) " of " (str (len want))
+              " B, want " how)
+       (and (equal end how) (equal got want))))
+    ((:after 20000) (error (cat "quic-fc: " label ": no report")))))
+
+;; Read exactly n bytes from sid across as many quic-stream-recv calls as needed.
+(def- read-exact ((c q/QuicConn) (sid i64) (rem i64) (acc (list str)))
+  -> str (!io !actors)
+  (if (fx<= rem 0) (bytes-concat (reverse acc))
+    (let ((r (need "read-exact" (q/quic-stream-recv c sid 10000))))
+      (check "read-exact: non-empty chunk" (fx> (len (car r)) 0))
+      (read-exact c sid (fx- rem (len (car r))) (cons (car r) acc)))))
+
+;; Read sid until FIN and return all received bytes.
+(def- read-until-fin ((c q/QuicConn) (sid i64) (acc (list str))) -> str (!io !actors)
+  (let ((r (need "read-until-fin" (q/quic-stream-recv c sid 10000))))
+    (if (cdr r)
+      (bytes-concat (reverse (cons (car r) acc)))
+      (progn
+        (check "read-until-fin: non-empty before FIN" (fx> (len (car r)) 0))
+        (read-until-fin c sid (cons (car r) acc))))))
+
+;; Both ends of one connection on a fresh listener advertising the given receive windows.
+(struct Link (cli q/QuicConn) (srv q/QuicConn))
+
+;; Connect a client to a server that advertises max-data and max-stream-data.
+(def- link ((id q/QuicIdentity) (md i64) (msd i64)) -> Link (!io !actors !fs-ro)
+  (let* ((cfg (q/quic-config-with-windows (q/quic-server-config id "fc") md msd))
+         (l (need "listen" (q/quic-listen "127.0.0.1" 0 cfg)))
+         (ccfg (q/quic-client-config (q/quicidentity-pub id) "fc"))
+         (cli (need "connect"
+                (q/quic-connect "127.0.0.1" (q/quic-listener-port l) ccfg 20000))))
+    (make-link cli (need "accept" (q/quic-accept l 20000)))))
+
+;; Close both ends; listeners end with the process (closing one waits out a 1 s linger).
+(def- unlink ((k Link)) -> bool (!io !actors)
+  (progn (q/quic-close (link-cli k) 0 "done") (q/quic-close (link-srv k) 0 "done")))
+
+;; Open a client stream with a first chunk, have the server accept and read it; return the id.
+(def- hello ((k Link) (bidi bool) (first str)) -> i64 (!io !actors)
+  (let* ((sid (q/quic-open-stream (link-cli k) bidi))
+         (_s (check "first write" (q/quic-stream-send (link-cli k) sid first nil)))
+         (got (q/quic-accept-stream (link-srv k) 20000))
+         (r (need "first read" (q/quic-stream-recv (link-srv k) sid 20000))))
+    (check "first chunk arrives on the stream" (and (fx= got sid) (equal (car r) first)))
+    sid))
+
+;; A round-trip estimate under 5 s: packets flushed with a wrong send time inflate it.
+(def- sane-rtt ((c q/QuicConn)) -> bool (!io !actors)
+  (let ((us (q/quicstats-srtt-us (need "rtt stats" (q/quic-stats c)))))
+    (check (cat "smoothed RTT " (str us) " us is under 5 s") (fx< us 5000000))))
+
+;; Wait until c has zero bytes in flight (all prior packets acknowledged).
+(def- wait-bif-zero ((c q/QuicConn) (tries i64)) -> bool (!io !actors)
+  (let ((st (q/quic-stats c)))
+    (cond
+      ((and (not (null st)) (fx= (q/quicstats-bif st) 0)) t)
+      ((fx<= tries 0) nil)
+      (t (pause 5) (wait-bif-zero c (fx- tries 1))))))
+
+;; Wait until c has processed at least want received packets.
+(def- wait-recv-ge ((c q/QuicConn) (want i64) (tries i64)) -> bool (!io !actors)
+  (let ((st (q/quic-stats c)))
+    (cond
+      ((and (not (null st)) (fx>= (q/quicstats-recv st) want)) t)
+      ((fx<= tries 0) nil)
+      (t (pause 5) (wait-recv-ge c want (fx- tries 1))))))
+
+;; Wait until c's recv counter stays unchanged for 25 ms; returns the stable count.
+(def- wait-recv-stable ((c q/QuicConn) (prev i64) (tries i64)) -> i64 (!io !actors)
+  (pause 25)
+  (let ((cur (q/quicstats-recv (need "stable recv stats" (q/quic-stats c)))))
+    (cond
+      ((fx= cur prev) cur)
+      ((fx<= tries 0) (error "quic-fc: recv counter did not stabilize"))
+      (t (wait-recv-stable c cur (fx- tries 1))))))
+
+;; One waiting reader on a stream whose stream or connection window is far below the transfer.
+(def- one-stream ((id q/QuicIdentity) (label str) (md i64) (msd i64) (n i64))
+  -> bool (!io !actors !fs-ro)
+  (let* ((k (link id md msd))
+         (sid (hello k t "x"))
+         (data (body n 0 nil)))
+    (park-reader (link-srv k) sid)
+    (let ((t0 (sys-time-ns)))
+      (check (cat label ": queued") (q/quic-stream-send (link-cli k) sid data t))
+      (expect label sid "fin" data)
+      (let ((ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+        (check (cat label ": stalled (" (str ms) " ms)") (fx< ms 2500))))
+    (sane-rtt (link-cli k))
+    (sane-rtt (link-srv k))
+    (unlink k)))
+
+;; Two waiting readers sharing a 1,000 byte connection window.
+(def- two-streams ((id q/QuicIdentity)) -> bool (!io !actors !fs-ro)
+  (let* ((k (link id 1000 65536))
+         (a (hello k t "a"))
+         (b (hello k t "b"))
+         (da (body 4000 1 nil))
+         (db (body 4000 7 nil)))
+    (park-reader (link-srv k) a)
+    (park-reader (link-srv k) b)
+    (check "two streams: queued a" (q/quic-stream-send (link-cli k) a da t))
+    (check "two streams: queued b" (q/quic-stream-send (link-cli k) b db t))
+    (expect "two streams: first" a "fin" da)
+    (expect "two streams: second" b "fin" db)
+    (unlink k)))
+
+;; A waiting accept-with-data call consumes the whole first window itself; reads finish it.
+(def- accept-data ((id q/QuicIdentity)) -> bool (!io !actors !fs-ro)
+  (let* ((k (link id 1048576 1000))
+         (data (body 3000 3 nil))
+         (_a (q/quic-accept-stream-data-async (link-srv k) 77 5000))
+         (_p (pause 100))
+         (sid (q/quic-open-stream (link-cli k) t))
+         (_s (check "accept-data: queued" (q/quic-stream-send (link-cli k) sid data t))))
+    (recv-match
+      ((q/QRRpc tag s0 first fin ok) :when (fx= tag 77)
+       (check "accept-data: first window"
+         (and ok (fx= s0 sid) (equal first (sub data 0 1000)) (not fin)))
+       (park-reader (link-srv k) sid)
+       (expect "accept-data: rest" sid "fin" (sub data 1000 3000)))
+      ((:after 20000) (error "quic-fc: accept-data: no reply")))
+    (unlink k)))
+
+;; Open, FIN and server-read n client unidirectional streams one at a time.
+(def- uni-rounds ((k Link) (n i64)) -> bool (!io !actors)
+  (if (fx= n 0) t
+    (let ((sid (hello k nil "u")))
+      (q/quic-stream-send (link-cli k) sid "" t)
+      (let ((r (need "uni read" (q/quic-stream-recv (link-srv k) sid 20000))))
+        (check "uni FIN read" (cdr r)))
+      (uni-rounds k (fx- n 1)))))
+
+;; Client uni opens until one succeeds past the stream limit, polling for up to tries x 10 ms.
+(def- open-past-limit ((c q/QuicConn) (tries i64)) -> bool (!io !actors)
+  (cond
+    ((fx>= (q/quic-open-stream c nil) 0) t)
+    ((fx= tries 0) nil)
+    (t (pause 10) (open-past-limit c (fx- tries 1)))))
+
+;; Open n client uni streams without writing to them.
+(def- open-idle ((c q/QuicConn) (n i64)) -> bool (!io !actors)
+  (if (fx= n 0) t
+    (progn
+      (check "stream within the limit" (fx>= (q/quic-open-stream c nil) 0))
+      (open-idle c (fx- n 1)))))
+
+;; The 51st finished stream raises MAX_STREAMS; here a waiting read is what finishes it.
+(def- max-streams ((id q/QuicIdentity)) -> bool (!io !actors !fs-ro)
+  (let* ((k (link id 1048576 262144))
+         (_r (uni-rounds k 50))
+         (sid (hello k nil "v")))
+    (park-reader (link-srv k) sid)
+    (check "max-streams: FIN queued" (q/quic-stream-send (link-cli k) sid "" t))
+    (expect "max-streams: waiting FIN read" sid "fin" "")
+    (open-idle (link-cli k) 49)
+    (check "max-streams: stream 101 opens" (open-past-limit (link-cli k) 300))
+    (unlink k)))
+
+;; Packets sent so far by each end.
+(def- sent ((k Link)) -> (pair i64 i64) (!io !actors)
+  (cons (q/quicstats-sent (need "client stats" (q/quic-stats (link-cli k))))
+        (q/quicstats-sent (need "server stats" (q/quic-stats (link-srv k))))))
+
+;; True once 200 ms pass with neither end sending (an endless re-flush never gets there).
+(def- quiesces ((k Link) (tries i64)) -> bool (!io !actors)
+  (let* ((before (sent k))
+         (_p (pause 200)))
+    (or (equal (sent k) before) (and (fx> tries 0) (quiesces k (fx- tries 1))))))
+
+;; A waiting read on a quiet stream times out as ("" . nil).
+(def- times-out ((c q/QuicConn) (sid i64)) -> bool (!io !actors)
+  (let ((r (need "timed read" (q/quic-stream-recv c sid 100))))
+    (check "timeout: empty read without FIN" (and (fx= (len (car r)) 0) (not (cdr r))))))
+
+;; A read freeing no credit costs one ACK, idle ends go silent, and RESET_STREAM and close both
+;; fail a waiting read at once.
+(def- quiet-reset-close ((id q/QuicIdentity)) -> bool (!io !actors !fs-ro)
+  (let* ((k (link id 1048576 262144))
+         (sid (hello k t "q"))
+         (_t (times-out (link-srv k) sid))
+         (_p (park-reader (link-srv k) sid))
+         (_w (pause 200))
+         (before (sent k))
+         (_s (check "quiet: write" (q/quic-stream-send (link-cli k) sid "tiny" nil)))
+         (_q (pause 200))
+         (after (sent k))
+         (n (fx- (cdr after) (cdr before))))
+    (check (cat "quiet: " (str n) " server packets for a read freeing no credit")
+      (and (fx>= n 1) (fx<= n 3)))
+    (check "quiet: idle ends stop sending" (quiesces k 20))
+    (sane-rtt (link-cli k))
+    (sane-rtt (link-srv k))
+    (check "reset: sent" (q/quic-stream-reset (link-cli k) sid 9))
+    (expect "reset: waiting read" sid "closed" "tiny")
+    (let ((s2 (hello k t "y")))
+      (park-reader (link-srv k) s2)
+      (check "close: sent" (q/quic-close (link-cli k) 0 "bye"))
+      (expect "close: waiting read" s2 "closed" ""))
+    (unlink k)))
+
+;; ============================================================================
+;; Deterministic single-turn 1-RTT pacing burst-cap regression (Sol M1)
+;; ============================================================================
+
+;; Forward datagrams read on fd to proxy until a 'stop message arrives.
+(def- proxy-rd ((fd i64) (cli-side bool) (to (pid ProxyMsg))) -> sym (!io !actors)
+  (let ((dg (net/acr-udp-recv-from-opt fd 2048 20)))
+    (if (null dg) nil
+      (let ((d (car dg)) (port (car (cdr (cdr dg)))))
+        (send to (if cli-side (PFromCli d port) (PFromSrv d))))))
+  (recv-match
+    ('stop 'stopped)
+    ((:after 0) (proxy-rd fd cli-side to))))
+
+;; Count currently open file descriptors in /proc/self/fd.
+(def- open-fd-count () -> i64 (!fs-ro !try)
+  (let ((es (sys-readdir "/proc/self/fd")))
+    (check "open-fd-count: /proc/self/fd readable" (pairp es))
+    (len es)))
+
+;; Initialize ACR's one-time epoll/eventfd reactor FDs before snapshotting /proc/self/fd.
+(def- warm-udp-reactor () -> bool (!io !actors)
+  (let ((b (need "warm udp bind" (net/acr-udp-bind-opt "127.0.0.1" 0))))
+    (net/acr-udp-recv-from-opt (car b) 64 1)
+    (net/acr-udp-close (car b))
+    t))
+
+;; Wait up to ms for a monitored actor to emit its :DOWN notice.
+(def- (await-down-ms m) ((p (pid m)) (ms i64)) -> bool !actors
+  (recv-match
+    ((list 'down q0 _) :when (equal q0 p) t)
+    ((:after ms) nil)))
+
+;; Wait up to 5 s for a monitored actor to emit its :DOWN notice.
+(def- (await-down m) ((p (pid m))) -> bool !actors
+  (await-down-ms p 5000))
+
+;; True when any held packet in xs has byte length at least min-len.
+(def- has-len-ge ((xs (list str)) (min-len i64)) -> bool
+  (cond
+    ((null xs) nil)
+    ((fx>= (len (car xs)) min-len) t)
+    (t (has-len-ge (cdr xs) min-len))))
+
+;; Coordinator state for the controllable loopback UDP proxy.
+(struct ProxySt
+  (cfd i64) (sfd i64) (srv-port i64) (cli-port i64)
+  (crd (pid sym)) (srd (pid sym))
+  (hold-c bool) (hold-s bool) (delay-s i64) (delay-min i64)
+  (q-c (list str)) (q-s (list str)) (first-c str)
+  (wait-n i64) (wait-len i64) (wait-reply (? (pid Report))))
+
+;; Send all reversed packets in rev-pkts to 127.0.0.1:port in FIFO order.
+(def- send-held ((fd i64) (port i64) (rev-pkts (list str))) -> i64 !io
+  (let ((pkts (reverse rev-pkts)))
+    (if (or (null pkts) (fx<= port 0)) 0
+      (progn (net/udp-send-batch fd "127.0.0.1" port pkts 0) (len pkts)))))
+
+;; Answer a pending PWaitCli once held client packets meet wait-n and wait-len.
+(def- maybe-wake-wait ((st ProxySt)) -> ProxySt !actors
+  (let ((wr (proxyst-wait-reply st))
+        (qc (proxyst-q-c st)))
+    (if (and (not (null wr))
+             (fx>= (len qc) (proxyst-wait-n st))
+             (or (fx<= (proxyst-wait-len st) 0) (has-len-ge qc (proxyst-wait-len st))))
+      (progn
+        (send wr (ProxyInt (len qc)))
+        (proxyst-with-wait-reply st nil))
+      st)))
+
+;; Loopback proxy event loop: transparent forwarding, hold/flush, and optional server delay.
+(def- proxy-loop ((st ProxySt)) -> sym (!io !actors)
+  (recv-match
+    ((PFromCli d port)
+     (let* ((st0 (if (fx= (proxyst-cli-port st) port) st (proxyst-with-cli-port st port)))
+            (st1 (if (fx= (len (proxyst-first-c st0)) 0)
+                   (proxyst-with-first-c st0 d)
+                   st0)))
+       (if (proxyst-hold-c st1)
+         (proxy-loop (maybe-wake-wait (proxyst-with-q-c st1 (cons d (proxyst-q-c st1)))))
+         (progn
+           (net/acr-udp-send-to-opt (proxyst-sfd st1) "127.0.0.1" (proxyst-srv-port st1) d 0)
+           (proxy-loop st1)))))
+    ((PFromSrv d)
+     (if (proxyst-hold-s st)
+       (proxy-loop (proxyst-with-q-s st (cons d (proxyst-q-s st))))
+       (progn
+         (if (and (fx> (proxyst-delay-s st) 0) (fx>= (len d) (proxyst-delay-min st)))
+           (pause (proxyst-delay-s st))
+           nil)
+         (if (fx> (proxyst-cli-port st) 0)
+           (net/acr-udp-send-to-opt (proxyst-cfd st) "127.0.0.1" (proxyst-cli-port st) d 0)
+           nil)
+         (proxy-loop st))))
+    ((PSetMode hc hs ds dm reply)
+     (send reply (ProxyOk))
+     (proxy-loop
+       (proxyst-with-delay-min
+         (proxyst-with-delay-s (proxyst-with-hold-s (proxyst-with-hold-c st hc) hs) ds) dm)))
+    ((PFlushCli reply)
+     (let ((n (send-held (proxyst-sfd st) (proxyst-srv-port st) (proxyst-q-c st))))
+       (send reply (ProxyInt n))
+       (proxy-loop (proxyst-with-q-c st nil))))
+    ((PFlushSrv reply)
+     (let ((n (send-held (proxyst-cfd st) (proxyst-cli-port st) (proxyst-q-s st))))
+       (send reply (ProxyInt n))
+       (proxy-loop (proxyst-with-q-s st nil))))
+    ((PWaitCli want-n min-len reply)
+     (proxy-loop
+       (maybe-wake-wait
+         (proxyst-with-wait-reply
+           (proxyst-with-wait-len (proxyst-with-wait-n st want-n) min-len) reply))))
+    ((PFirstCli reply)
+     (send reply (ProxyStr (proxyst-first-c st)))
+     (proxy-loop st))
+    ((PInjectCli d reply)
+     (if (fx> (proxyst-cli-port st) 0)
+       (net/acr-udp-send-to-opt (proxyst-cfd st) "127.0.0.1" (proxyst-cli-port st) d 0)
+       nil)
+     (send reply (ProxyOk))
+     (proxy-loop st))
+    ((PStop reply)
+     (send (proxyst-crd st) 'stop)
+     (send (proxyst-srd st) 'stop)
+     (let ((c-ok (await-down (proxyst-crd st)))
+           (s-ok (await-down (proxyst-srd st))))
+       (net/acr-udp-close (proxyst-cfd st))
+       (net/acr-udp-close (proxyst-sfd st))
+       (send reply (ProxyInt (if (and c-ok s-ok) 1 0)))
+       'stopped))))
+
+;; Start a loopback UDP proxy facing srv-port; returns (proxy-pid . client-facing-port).
+(def- start-proxy ((srv-port i64)) -> (pair (pid ProxyMsg) i64) (!io !actors)
+  (let* ((cb (need "proxy bind cli" (net/acr-udp-bind-opt "127.0.0.1" 0)))
+         (sb (net/acr-udp-bind-opt "127.0.0.1" 0)))
+    (if (null sb)
+      (progn (net/acr-udp-close (car cb)) (error "quic-fc: proxy bind srv"))
+      (let* ((cfd (car cb))
+             (cport (cdr cb))
+             (sfd (car sb))
+             (pid (spawn
+                    (lambda ()
+                      (let* ((me (self))
+                             (crd (spawn (lambda () (proxy-rd cfd t me)) nil))
+                             (srd (spawn (lambda () (proxy-rd sfd nil me)) nil)))
+                        (monitor crd)
+                        (monitor srd)
+                        (proxy-loop
+                          (make-proxyst cfd sfd srv-port 0 crd srd nil nil 0 0 nil nil ""
+                            0 0 nil))))
+                    nil)))
+        (cons pid cport)))))
+
+;; Wait for ProxyOk reply.
+(def- await-proxy-ok ((label str)) -> bool !actors
+  (recv-match
+    ((ProxyOk) t)
+    ((:after 10000) (error (cat "quic-fc: " label ": proxy timeout")))))
+
+;; Wait for ProxyInt reply.
+(def- await-proxy-int ((label str)) -> i64 !actors
+  (recv-match
+    ((ProxyInt n) n)
+    ((:after 10000) (error (cat "quic-fc: " label ": proxy int timeout")))))
+
+;; Configure proxy hold/delay flags synchronously (delay applies when pkt len >= dm).
+(def- proxy-mode ((px (pid ProxyMsg)) (hc bool) (hs bool) (ds i64) (dm i64)) -> bool !actors
+  (send px (PSetMode hc hs ds dm (self)))
+  (await-proxy-ok "proxy-mode"))
+
+;; Flush held client->server datagrams synchronously and return the count sent.
+(def- proxy-flush-cli ((px (pid ProxyMsg))) -> i64 !actors
+  (send px (PFlushCli (self)))
+  (await-proxy-int "proxy-flush-cli"))
+
+;; Flush held server->client datagrams synchronously and return the count sent.
+(def- proxy-flush-srv ((px (pid ProxyMsg))) -> i64 !actors
+  (send px (PFlushSrv (self)))
+  (await-proxy-int "proxy-flush-srv"))
+
+;; Wait until proxy holds at least want-n client->server datagrams (and one >= min-len).
+(def- proxy-wait-cli ((px (pid ProxyMsg)) (want-n i64) (min-len i64)) -> i64 !actors
+  (send px (PWaitCli want-n min-len (self)))
+  (await-proxy-int "proxy-wait-cli"))
+
+;; Fetch the first client->server Initial datagram observed by the proxy.
+(def- proxy-first-cli ((px (pid ProxyMsg))) -> str !actors
+  (send px (PFirstCli (self)))
+  (recv-match
+    ((ProxyStr s0) s0)
+    ((:after 10000) (error "quic-fc: proxy-first-cli: timeout"))))
+
+;; Inject a raw datagram toward the client through the proxy's client-facing socket.
+(def- proxy-inject-cli ((px (pid ProxyMsg)) (d str)) -> bool !actors
+  (send px (PInjectCli d (self)))
+  (await-proxy-ok "proxy-inject-cli"))
+
+;; Stop the proxy, reap both reader actors and the proxy actor, and close both UDP sockets.
+(def- stop-proxy ((px (pid ProxyMsg))) -> bool !actors
+  (monitor px)
+  (send px (PStop (self)))
+  (let ((ok (fx= (await-proxy-int "stop-proxy") 1))
+        (down (await-down px)))
+    (check "stop-proxy: reader actors reaped" ok)
+    (check "stop-proxy: proxy actor exited" down)))
+
+;; Send 32 KiB chunks from srv to cli on sid until srv cwnd reaches target-cwnd.
+(def- grow-srv-cwnd ((k Link) (sid i64) (chunk str) (target i64) (left i64))
+  -> bool (!io !actors)
+  (let ((st (need "grow cwnd stats" (q/quic-stats (link-srv k)))))
+    (cond
+      ((fx>= (q/quicstats-cwnd st) target) (wait-bif-zero (link-srv k) 400))
+      ((fx<= left 0) nil)
+      (t
+       (check "warmup send" (q/quic-stream-send (link-srv k) sid chunk nil))
+       (read-exact (link-cli k) sid (len chunk) nil)
+       (check "warmup drain" (wait-bif-zero (link-srv k) 400))
+       (grow-srv-cwnd k sid chunk target (fx- left 1))))))
+
+;; Fill cli's cwnd with single-packet uni streams so cli's next frames coalesce in one packet.
+(def- fill-cli-cwnd ((cli q/QuicConn) (chunk str) (left i64)) -> bool (!io !actors)
+  (let ((st (need "fill-cli stats" (q/quic-stats cli))))
+    (cond
+      ((fx> (fx+ (q/quicstats-bif st) 1200) (q/quicstats-cwnd st)) t)
+      ((fx<= left 0) nil)
+      (t
+       (let ((sid (q/quic-open-stream cli nil)))
+         (check "fill-cli open" (fx>= sid 0))
+         (check "fill-cli send" (q/quic-stream-send cli sid chunk t))
+         (fill-cli-cwnd cli chunk (fx- left 1)))))))
+
+;; Trigger one deterministic single-turn flush on srv with queued-n bytes in s-tx and a waiting
+;; reader freeing stream credit on s-rx, verifying exact single-turn packet count want-pkts.
+(def- burst-one-turn ((px (pid ProxyMsg)) (k Link) (sw i64) (cli-msd i64) (queued-n i64)
+                      (min-cwnd i64) (max-cwnd i64) (want-pkts i64) (label str))
+  -> bool (!io !actors)
+  (let* ((cli (link-cli k))
+         (srv (link-srv k))
+         (s-tx (hello k t "t"))
+         (s-rx (hello k t "r"))
+         (first-n cli-msd)
+         (head-data (body first-n 2 nil))
+         (tail-data (body queued-n 4 nil))
+         (rx1 (body 900 5 nil))
+         (rx2 (body 900 9 nil)))
+    ;; Queue first-n + queued-n on srv: first-n reaches cli and drains bif to 0 while
+    ;; queued-n stays blocked on cli's stream window.
+    (check (cat label ": srv queue")
+      (q/quic-stream-send srv s-tx (cat head-data tail-data) t))
+    (check (cat label ": srv drain before turn") (wait-bif-zero srv 400))
+    ;; Raise both endpoints' PTOs AFTER head-data drained so fast ACKs do not decay RTT.
+    (bump-pto px k sw)
+    (park-one srv s-rx)
+    ;; Hold cli->srv, fill cli's cwnd, then queue MAX_STREAM_DATA(s-tx) + FStream(s-rx, 900 B)
+    ;; while cli cannot transmit; releasing the fill burst triggers one coalesced 1-RTT packet.
+    (proxy-mode px t nil 0 0)
+    (let ((cs-pre (q/quicstats-sent (need "cli st-pre" (q/quic-stats cli)))))
+      (check (cat label ": fill cli cwnd") (fill-cli-cwnd cli (body 900 1 nil) 40))
+      (let* ((cs0 (q/quicstats-sent (need "cli st0" (q/quic-stats cli))))
+             (fill-n (fx- cs0 cs-pre)))
+        (check (cat label ": cli read first window")
+          (equal (read-exact cli s-tx first-n nil) head-data))
+        (check (cat label ": cli queue rx1") (q/quic-stream-send cli s-rx rx1 nil))
+        (let ((cs1 (q/quicstats-sent (need "cli st1" (q/quic-stats cli)))))
+          (check (cat label ": cli held frames while cwnd full") (fx= cs1 cs0)))
+        (check (cat label ": wait fill held") (fx= (proxy-wait-cli px fill-n 0) fill-n))
+        (let ((r0 (q/quicstats-recv (need "burst srv r0" (q/quic-stats srv)))))
+          (check (cat label ": flush fill burst") (fx= (proxy-flush-cli px) fill-n))
+          (let ((held-c (proxy-wait-cli px 1 900)))
+            (check (cat label ": single coalesced trigger packet") (fx= held-c 1)))
+          (check (cat label ": srv received fill burst")
+            (wait-recv-ge srv (fx+ r0 fill-n) 400)))))
+    (check (cat label ": srv bif zero before trigger") (wait-bif-zero srv 400))
+    (let ((st0 (need "burst st0" (q/quic-stats srv))))
+      (check (cat label ": cwnd " (str (q/quicstats-cwnd st0)) " >= " (str min-cwnd))
+        (fx>= (q/quicstats-cwnd st0) min-cwnd))
+      (if (fx> max-cwnd 0)
+        (check (cat label ": cwnd " (str (q/quicstats-cwnd st0)) " <= " (str max-cwnd))
+          (fx<= (q/quicstats-cwnd st0) max-cwnd))
+        t)
+      (check (cat label ": bif0 == 0") (fx= (q/quicstats-bif st0) 0))
+      ;; Block srv->cli so zero ACKs can trigger a second turn, then deliver the 1 packet.
+      (proxy-mode px t t 0 0)
+      (check (cat label ": release 1 trigger packet") (fx= (proxy-flush-cli px) 1))
+      (expect (cat label ": waiting read rx1") s-rx "chunk" rx1)
+      (let* ((st1 (need "burst st1" (q/quic-stats srv)))
+             (delta (fx- (q/quicstats-sent st1) (q/quicstats-sent st0)))
+             (retx-d (fx- (q/quicstats-retx st1) (q/quicstats-retx st0))))
+        (check (cat label ": no PTO before stats (" (str retx-d) ")") (fx= retx-d 0))
+        (check (cat label ": burst " (str delta) " exceeds 32") (fx<= delta 32))
+        (check (cat label ": burst " (str delta) ", want " (str want-pkts))
+          (fx= delta want-pkts))
+        (if (fx>= queued-n 60000)
+          (check (cat label ": bif1 " (str (q/quicstats-bif st1)) " >= 36800")
+            (fx>= (q/quicstats-bif st1) 36800))
+          t)))
+    ;; Unblock srv->cli and confirm both s-tx and deferred MAX_STREAM_DATA(s-rx) finish.
+    (proxy-mode px nil nil 0 0)
+    (proxy-flush-srv px)
+    (check (cat label ": cli received full tail")
+      (equal (read-until-fin cli s-tx nil) tail-data))
+    (park-reader srv s-rx)
+    (check (cat label ": cli send rx2 after credit") (q/quic-stream-send cli s-rx rx2 t))
+    (expect (cat label ": srv received rx2") s-rx "fin" rx2)))
+
+;; Hold srv->cli for hold-ms while both ends exchange 1 byte on sid to sample RTT cleanly.
+(def- bump-step ((px (pid ProxyMsg)) (k Link) (sid i64) (hold-ms i64)) -> bool (!io !actors)
+  (proxy-mode px nil t 0 0)
+  (check "bump srv send" (q/quic-stream-send (link-srv k) sid "p" nil))
+  (check "bump cli send" (q/quic-stream-send (link-cli k) sid "c" nil))
+  (pause hold-ms)
+  (proxy-mode px nil nil 0 0)
+  (proxy-flush-srv px)
+  (check "bump cli read" (equal (read-exact (link-cli k) sid 1 nil) "p"))
+  (check "bump srv read" (equal (read-exact (link-srv k) sid 1 nil) "c"))
+  (check "bump srv drain" (wait-bif-zero (link-srv k) 400))
+  (check "bump cli drain" (wait-bif-zero (link-cli k) 400)))
+
+;; Step both srv and cli PTOs smoothly above 200 ms (15 -> 35 -> 80 ms), then clear probes.
+(def- bump-pto ((px (pid ProxyMsg)) (k Link) (sid i64)) -> bool (!io !actors)
+  (bump-step px k sid 15)
+  (bump-step px k sid 35)
+  (bump-step px k sid 80)
+  (check "bump clr srv1" (q/quic-stream-send (link-srv k) sid "1" nil))
+  (check "bump clr srv2" (q/quic-stream-send (link-srv k) sid "2" nil))
+  (check "bump rd srv" (equal (read-exact (link-cli k) sid 2 nil) "12"))
+  (check "bump clr cli1" (q/quic-stream-send (link-cli k) sid "3" nil))
+  (check "bump clr cli2" (q/quic-stream-send (link-cli k) sid "4" nil))
+  (check "bump rd cli" (equal (read-exact (link-srv k) sid 2 nil) "34"))
+  (check "bump srv drain2" (wait-bif-zero (link-srv k) 400))
+  (check "bump cli drain2" (wait-bif-zero (link-cli k) 400)))
+
+;; Create a fresh listener and proxy, run body-fn with (lis px px-port), and unconditionally
+;; stop px (reaping all proxy actors) and close lis (closing its socket and any live server
+;; connections) even on error.
+(def- with-proxied-endpoints ((id q/QuicIdentity) (srv-msd i64)
+                              (body-fn (fn (q/QuicListener (pid ProxyMsg) i64)
+                                         bool (!io !actors !fs-ro !try))))
+  -> bool (!io !actors !fs-ro !try)
+  (let* ((scfg (q/quic-config-with-windows (q/quic-server-config id "fc") 1048576 srv-msd))
+         (lis (need "burst listen" (q/quic-listen "127.0.0.1" 0 scfg)))
+         (tr (xa-try
+               (lambda () -> bool
+                 (let* ((pxp (start-proxy (q/quic-listener-port lis)))
+                        (px (car pxp))
+                        (ptr (xa-try
+                               (lambda () -> bool (funcall body-fn lis px (cdr pxp))))))
+                   (stop-proxy px)
+                   (if (eq (at ptr 0) 'ok) t (error (str (at ptr 1)))))))))
+    (check "with-proxied-endpoints: listener closed" (q/quic-listener-close lis))
+    (if (eq (at tr 0) 'ok) t (error (str (at tr 1))))))
+
+;; Run body-fn on a proxied link with explicit windows, always closing srv, cli, px, and lis
+;; and waiting for cli's socket teardown to complete.
+(def- with-proxied-link ((id q/QuicIdentity) (srv-msd i64) (cli-msd i64)
+                         (body-fn (fn ((pid ProxyMsg) Link) bool (!io !actors !fs-ro !try))))
+  -> bool (!io !actors !fs-ro !try)
+  (with-proxied-endpoints id srv-msd
+    (lambda ((lis q/QuicListener) (px (pid ProxyMsg)) (px-port i64)) -> bool
+      (let* ((ccfg (q/quic-config-with-windows
+                     (q/quic-client-config (q/quicidentity-pub id) "fc")
+                     1048576 cli-msd))
+             (cli (need "burst connect"
+                    (q/quic-connect "127.0.0.1" px-port ccfg 5000)))
+             (cpid (q/quicconn-pid cli)))
+        (monitor cpid)
+        (let ((ctr (xa-try
+                     (lambda () -> bool
+                       (let* ((srv (need "burst accept" (q/quic-accept lis 5000)))
+                              (k (make-link cli srv))
+                              (btr (xa-try
+                                     (lambda () -> bool (funcall body-fn px k)))))
+                         (xa-try
+                           (lambda () -> bool
+                             (proxy-mode px nil nil 0 0)
+                             (proxy-flush-cli px)
+                             (proxy-flush-srv px)
+                             t))
+                         (q/quic-close srv 0 "done")
+                         (if (eq (at btr 0) 'ok) t (error (str (at btr 1)))))))))
+          (q/quic-close cli 0 "done")
+          (check "with-proxied-link: client exited" (await-down-ms cpid 10000))
+          (if (eq (at ctr 0) 'ok) t (error (str (at ctr 1)))))))))
+
+;; Verify pass 1 alone emits a full 32-packet burst when 65 KB is queued with no waiting read.
+(def- check-pass1-32 ((px (pid ProxyMsg)) (k Link) (sid i64)) -> bool (!io !actors)
+  (let* ((cli (link-cli k))
+         (srv (link-srv k))
+         (data (body 65536 8 nil)))
+    (check "pass1-32: cwnd >= 100 KB" (grow-srv-cwnd k sid (body 32768 0 nil) 100000 10))
+    (bump-pto px k sid)
+    (check "pass1-32: bif0" (wait-bif-zero srv 400))
+    (let ((st0 (need "pass1-32 st0" (q/quic-stats srv))))
+      (proxy-mode px nil t 0 0)
+      (check "pass1-32: send" (q/quic-stream-send srv sid data t))
+      (let* ((st1 (need "pass1-32 st1" (q/quic-stats srv)))
+             (delta (fx- (q/quicstats-sent st1) (q/quicstats-sent st0)))
+             (retx-d (fx- (q/quicstats-retx st1) (q/quicstats-retx st0))))
+        (check (cat "pass1-32: no PTO (" (str retx-d) ")") (fx= retx-d 0))
+        (check (cat "pass1-32: burst " (str delta) ", want 32") (fx= delta 32))))
+    (proxy-mode px nil nil 0 0)
+    (proxy-flush-srv px)
+    (check "pass1-32: cli read" (equal (read-until-fin cli sid nil) data))
+    (check "pass1-32: drain" (wait-bif-zero srv 400))))
+
+;; Verify apply-discards cleared Initial keys on cli after handshake: a fresh Initial PING
+;; encrypted under the original DCID's server Initial keys must be ignored.
+(def- check-initial-discarded ((px (pid ProxyMsg)) (k Link)) -> bool (!io !actors)
+  (let* ((cli (link-cli k))
+         (dg (proxy-first-cli px))
+         (h (need "discard init hdr" (q/quic-parse-header dg 8)))
+         (sk (q/quic-derive-aes128-keys (cdr (q/quic-initial-secrets (q/qhdr-dcid h)))))
+         (pkt (q/quic-protect-long 0 (q/qhdr-scid h) (q/qhdr-dcid h) "" 99 -1
+                (q/quic-encode-frame (q/FPing)) sk)))
+    (check "discard: srv drain" (wait-bif-zero (link-srv k) 400))
+    (check "discard: cli drain" (wait-bif-zero cli 400))
+    (let ((rx0 (wait-recv-stable cli
+                 (q/quicstats-recv (need "discard st0" (q/quic-stats cli))) 40)))
+      (proxy-inject-cli px pkt)
+      (pause 40)
+      (let ((rx1 (q/quicstats-recv (need "discard st1" (q/quic-stats cli)))))
+        (check (cat "discard: Initial PING ignored (" (str rx0) "->" (str rx1) ")")
+          (fx= rx1 rx0))))))
+
+;; Body of one >= 100 KB cwnd burst-cap case on a coordinator-owned proxied link.
+(def- burst-high-body ((px (pid ProxyMsg)) (k Link) (cli-msd i64) (queued-n i64)
+                       (want-pkts i64) (check-p1 bool) (label str))
+  -> bool (!io !actors)
+  (let ((sw (hello k t "w")))
+    (check (cat label ": grow cwnd >= 100 KB")
+      (grow-srv-cwnd k sw (body 32768 0 nil) 100000 20))
+    (if check-p1 (check-initial-discarded px k) t)
+    (burst-one-turn px k sw cli-msd queued-n 100000 0 want-pkts label)
+    (if check-p1 (check-pass1-32 px k sw) t)))
+
+;; Body of the mid-cwnd (~35 KB) 3-stream case: 18 data pkts + 1 MAX_STREAM_DATA = 19 pkts,
+;; keeping cap(c2) <= 12 << 18 < cap(c1) <= 31 so mutating c1->c2 skips pass 2 cleanly.
+(def- burst-mid-body ((px (pid ProxyMsg)) (k Link)) -> bool (!io !actors)
+  (let* ((cli (link-cli k))
+         (srv (link-srv k))
+         (sw (hello k t "m"))
+         (sa (hello k t "a"))
+         (sb (hello k t "b"))
+         (sc (hello k t "c"))
+         (s-rx (hello k t "r"))
+         (ha (body 6810 2 nil))
+         (hb (body 6810 3 nil))
+         (hc (body 6810 7 nil))
+         (ta (body 6700 4 nil))
+         (tb (body 6700 6 nil))
+         (tc (body 6700 8 nil))
+         (rx1 (body 900 5 nil))
+         (rx2 (body 900 9 nil)))
+    (check "mid: srv queue a" (q/quic-stream-send srv sa (cat ha ta) t))
+    (check "mid: srv queue b" (q/quic-stream-send srv sb (cat hb tb) t))
+    (check "mid: srv queue c" (q/quic-stream-send srv sc (cat hc tc) t))
+    (check "mid: srv drain" (wait-bif-zero srv 400))
+    (bump-pto px k sw)
+    (park-one srv s-rx)
+    (proxy-mode px t nil 0 0)
+    (let ((cs-pre (q/quicstats-sent (need "mid cli pre" (q/quic-stats cli)))))
+      (check "mid: fill cli cwnd" (fill-cli-cwnd cli (body 900 1 nil) 40))
+      (let* ((cs0 (q/quicstats-sent (need "mid cli st0" (q/quic-stats cli))))
+             (fill-n (fx- cs0 cs-pre)))
+        (check "mid: cli read a" (equal (read-exact cli sa 6810 nil) ha))
+        (check "mid: cli read b" (equal (read-exact cli sb 6810 nil) hb))
+        (check "mid: cli read c" (equal (read-exact cli sc 6810 nil) hc))
+        (check "mid: cli queue rx1" (q/quic-stream-send cli s-rx rx1 nil))
+        (let ((cs1 (q/quicstats-sent (need "mid cli st1" (q/quic-stats cli)))))
+          (check "mid: cli held frames" (fx= cs1 cs0)))
+        (check "mid: wait fill held" (fx= (proxy-wait-cli px fill-n 0) fill-n))
+        (let ((r0 (q/quicstats-recv (need "mid srv r0" (q/quic-stats srv)))))
+          (check "mid: flush fill" (fx= (proxy-flush-cli px) fill-n))
+          (check "mid: 1 coalesced packet" (fx= (proxy-wait-cli px 1 900) 1))
+          (check "mid: srv received fill" (wait-recv-ge srv (fx+ r0 fill-n) 400)))))
+    (check "mid: srv bif0" (wait-bif-zero srv 400))
+    (let ((st0 (need "mid st0" (q/quic-stats srv))))
+      (check (cat "mid: cwnd " (str (q/quicstats-cwnd st0)) " in [30000,37600]")
+        (and (fx>= (q/quicstats-cwnd st0) 30000) (fx<= (q/quicstats-cwnd st0) 37600)))
+      (proxy-mode px t t 0 0)
+      (check "mid: release 1 packet" (fx= (proxy-flush-cli px) 1))
+      (expect "mid: waiting read rx1" s-rx "chunk" rx1)
+      (let* ((st1 (need "mid st1" (q/quic-stats srv)))
+             (delta (fx- (q/quicstats-sent st1) (q/quicstats-sent st0)))
+             (retx-d (fx- (q/quicstats-retx st1) (q/quicstats-retx st0))))
+        (check (cat "mid: no PTO (" (str retx-d) ")") (fx= retx-d 0))
+        (check (cat "mid: burst " (str delta) ", want 19") (fx= delta 19))))
+    (proxy-mode px nil nil 0 0)
+    (proxy-flush-srv px)
+    (check "mid: tail a" (equal (read-until-fin cli sa nil) ta))
+    (check "mid: tail b" (equal (read-until-fin cli sb nil) tb))
+    (check "mid: tail c" (equal (read-until-fin cli sc nil) tc))
+    (park-reader srv s-rx)
+    (check "mid: send rx2" (q/quic-stream-send cli s-rx rx2 t))
+    (expect "mid: recv rx2" s-rx "fin" rx2)))
+
+;; Drain any late BurstRes left behind by worker after it exits.
+(def- drain-burst-res ((worker (pid sym))) -> bool !actors
+  (recv-match
+    ((BurstRes p _ _) :when (equal p worker) (drain-burst-res worker))
+    ((:after 0) t)))
+
+;; Wait up to timeout-ms for worker's BurstRes or :DOWN; kill, reap, and drain on timeout.
+(def- await-burst-attempt ((worker (pid sym)) (timeout-ms i64)) -> (pair bool str) !actors
+  (recv-match
+    ((BurstRes p ok err) :when (equal p worker)
+     (check "await-burst-attempt: worker DOWN after BurstRes" (await-down worker))
+     (cons ok err))
+    ((list 'down q0 why) :when (equal q0 worker)
+     (drain-burst-res worker)
+     (cons nil (str why)))
+    ((:after timeout-ms)
+     (sup/exit-actor worker 'kill)
+     (check "await-burst-attempt: worker DOWN after kill" (await-down worker))
+     (drain-burst-res worker)
+     (cons nil "burst attempt timed out"))))
+
+;; Run thunk in one fresh monitored worker actor with timeout-ms; returns (ok . err).
+(def- run-burst-worker ((thunk (fn () bool (!io !actors !fs-ro !try))) (timeout-ms i64))
+  -> (pair bool str) (!io !actors !fs-ro !try)
+  (let* ((me (self))
+         (worker (spawn
+                   (lambda () -> sym
+                     (let ((w (self))
+                           (tr (xa-try thunk)))
+                       (if (eq (at tr 0) 'ok)
+                         (send me (BurstRes w t ""))
+                         (send me (BurstRes w nil (str (at tr 1)))))
+                       'done))
+                   nil)))
+    (monitor worker)
+    (await-burst-attempt worker timeout-ms)))
+
+;; Run one non-proxied burst helper in a fresh monitored actor with explicit timeout-ms.
+(def- run-burst-case-ms ((label str) (thunk (fn () bool (!io !actors !fs-ro !try)))
+                         (left i64) (timeout-ms i64)) -> bool (!io !actors !fs-ro !try)
+  (let ((res (run-burst-worker thunk timeout-ms)))
+    (cond
+      ((car res) t)
+      ((fx> left 1) (run-burst-case-ms label thunk (fx- left 1) timeout-ms))
+      (t (error (cat "quic-fc: " label " failed: " (cdr res)))))))
+
+;; Run one proxied burst-cap case where the retry coordinator owns creation and teardown of
+;; lis, px, cli, and srv across normal return, errors, and worker timeouts so killing a worker
+;; can never bypass teardown of any proxy actor, listener, or connection socket.
+(def- run-proxied-burst-ms ((label str) (id q/QuicIdentity) (srv-msd i64) (cli-msd i64)
+                            (body-fn (fn ((pid ProxyMsg) Link) bool (!io !actors !fs-ro !try)))
+                            (left i64) (timeout-ms i64))
+  -> bool (!io !actors !fs-ro !try)
+  (let ((tr (xa-try
+              (lambda () -> bool
+                (with-proxied-link id srv-msd cli-msd
+                  (lambda ((px (pid ProxyMsg)) (k Link)) -> bool
+                    (let ((res (run-burst-worker
+                                 (lambda () -> bool (funcall body-fn px k))
+                                 timeout-ms)))
+                      (if (car res) t (error (cdr res))))))))))
+    (cond
+      ((eq (at tr 0) 'ok) t)
+      ((fx> left 1)
+       (run-proxied-burst-ms label id srv-msd cli-msd body-fn (fx- left 1) timeout-ms))
+      (t (error (cat "quic-fc: " label " failed: " (str (at tr 1))))))))
+
+;; Run one proxied burst-cap case with a 15 s per-attempt timeout (3 attempts fit in 60 s).
+(def- run-proxied-burst ((label str) (id q/QuicIdentity) (srv-msd i64) (cli-msd i64)
+                         (body-fn (fn ((pid ProxyMsg) Link) bool (!io !actors !fs-ro !try)))
+                         (left i64))
+  -> bool (!io !actors !fs-ro !try)
+  (run-proxied-burst-ms label id srv-msd cli-msd body-fn left 15000))
+
+;; Assert zero stray BurstRes or :DOWN messages arrive within 100 ms.
+(def- check-no-stray-burst ((label str)) -> bool !actors
+  (let ((stray (recv-match
+                 ((BurstRes _ _ _) t)
+                 ((list 'down _ _) t)
+                 ((:after 100) nil))))
+    (check (cat label ": zero stray BurstRes or DOWN") (not stray))))
+
+;; Verify coordinator-owned endpoints teardown on worker timeout: live proxy + listener +
+;; hanging worker -> prompt kill/reap, proxy actor dead, listener closed, and zero leaked FDs.
+(def- burst-endpoints-timeout-test ((id q/QuicIdentity)) -> bool (!io !actors !fs-ro !try)
+  (let* ((me (self))
+         (fd0 (open-fd-count))
+         (t0 (sys-time-ns))
+         (tr (xa-try
+               (lambda () -> bool
+                 (with-proxied-endpoints id 1000
+                   (lambda ((lis q/QuicListener) (px (pid ProxyMsg)) (_port i64)) -> bool
+                     (send me (Endpoints lis px))
+                     (let ((res (run-burst-worker
+                                  (lambda () -> bool
+                                    (proxy-mode px nil nil 0 0)
+                                    (check "burst-iso: listener live"
+                                      (fx>= (q/quic-listener-conns lis) 0))
+                                    (let ((fdc (open-fd-count)))
+                                      (check (cat "burst-iso: 3 endpoint FDs open ("
+                                               (str fd0) "->" (str fdc) ")")
+                                        (fx= fdc (fx+ fd0 3))))
+                                    (pause 30000)
+                                    t)
+                                  80)))
+                       (if (car res) t (error (cdr res)))))))))
+         (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+    (check (cat "burst-iso: endpoints timeout failed with timeout message ("
+             (str (at tr 1)) ")")
+      (and (not (eq (at tr 0) 'ok))
+           (fx>= (string-find (str (at tr 1)) "burst attempt timed out" 0) 0)))
+    (check (cat "burst-iso: timed-out endpoints worker reaped promptly (" (str ms) " ms)")
+      (fx< ms 2000))
+    (recv-match
+      ((Endpoints lis px)
+       (check "burst-iso: proxy actor dead after timeout" (not (qtx/pid-alive-p px)))
+       (check "burst-iso: listener closed after timeout"
+         (fx= (q/quic-listener-conns lis) -1)))
+      ((:after 1000) (error "quic-fc: burst-iso: missing Endpoints record")))
+    (let ((fd1 (open-fd-count)))
+      (check (cat "burst-iso: zero FDs leaked after endpoints timeout ("
+               (str fd0) "->" (str fd1) ")")
+        (fx= fd1 fd0)))
+    (check-no-stray-burst "burst-iso-endpoints-timeout")))
+
+;; Verify coordinator-owned full proxied-link teardown across retry after timeout (attempt 1
+;; holds proxy and hangs; attempt 2 sees exact baseline + 4 FDs and succeeds) and on error.
+(def- burst-proxied-timeout-test ((id q/QuicIdentity)) -> bool (!io !actors !fs-ro !try)
+  (let* ((fd0 (open-fd-count))
+         (t0 (sys-time-ns))
+         (gate (spawn
+                 (lambda () -> sym
+                   (recv-match (r (send r (ProxyInt 1))))
+                   (recv-match (r (send r (ProxyInt 2))))
+                   'done)
+                 nil)))
+    (monitor gate)
+    (let* ((tr (xa-try
+                 (lambda () -> bool
+                   (run-proxied-burst-ms "iso-proxied-retry" id 1000 6810
+                     (lambda ((px (pid ProxyMsg)) (_k Link)) -> bool
+                       (let ((fdc (open-fd-count)))
+                         (check (cat "burst-iso: 4 proxied-link FDs open ("
+                                  (str fd0) "->" (str fdc) ")")
+                           (fx= fdc (fx+ fd0 4))))
+                       (send gate (self))
+                       (if (fx= (await-proxy-int "iso-retry-gate") 1)
+                         (progn (proxy-mode px t t 0 0) (pause 30000) t)
+                         t))
+                     2 200))))
+           (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+      (if (not (eq (at tr 0) 'ok)) (sup/exit-actor gate 'kill) nil)
+      (check "burst-iso: retry gate exited" (await-down gate))
+      (check (cat "burst-iso: retry succeeded after attempt 1 timeout ("
+               (if (eq (at tr 0) 'ok) "ok" (str (at tr 1))) ")")
+        (eq (at tr 0) 'ok))
+      (check (cat "burst-iso: retry after timeout completed promptly (" (str ms) " ms)")
+        (fx< ms 15000)))
+    (let ((fd1 (open-fd-count)))
+      (check (cat "burst-iso: zero FDs leaked after proxied retry ("
+               (str fd0) "->" (str fd1) ")")
+        (fx= fd1 fd0)))
+    (check-no-stray-burst "burst-iso-proxied-retry"))
+  (let* ((fd0 (open-fd-count))
+         (tr (xa-try
+               (lambda () -> bool
+                 (run-proxied-burst-ms "iso-proxied-err" id 1000 6810
+                   (lambda ((_px (pid ProxyMsg)) (_k Link)) -> bool
+                     (check "burst-iso: 4 proxied-link FDs open on err"
+                       (fx= (open-fd-count) (fx+ fd0 4)))
+                     (error "proxied-boom"))
+                   1 5000)))))
+    (check "burst-iso: proxied error propagated"
+      (and (not (eq (at tr 0) 'ok))
+           (fx>= (string-find (str (at tr 1)) "proxied-boom" 0) 0)))
+    (let ((fd1 (open-fd-count)))
+      (check (cat "burst-iso: zero FDs leaked after proxied error ("
+               (str fd0) "->" (str fd1) ")")
+        (fx= fd1 fd0)))
+    (check-no-stray-burst "burst-iso-proxied-err")))
+
+;; Verify stale BurstRes isolation, await-down reaping on normal and timeout exits, and
+;; coordinator-owned proxy/listener/connection FD teardown before the next attempt.
+(def- burst-case-isolation-test ((id q/QuicIdentity)) -> bool (!io !actors !fs-ro !try)
+  (let* ((me (self))
+         (stale (spawn
+                  (lambda () -> sym
+                    (send me (BurstRes (self) t "stale-pass"))
+                    'done)
+                  nil)))
+    (monitor stale)
+    (check "burst-iso: stale actor exited" (await-down stale))
+    (let ((tr1 (xa-try
+                 (lambda () -> bool
+                   (run-burst-case-ms "iso-fail"
+                     (lambda () -> bool (error "active-boom")) 1 5000)))))
+      (check "burst-iso: stale BurstRes ignored on fail"
+        (and (not (eq (at tr1 0) 'ok))
+             (fx>= (string-find (str (at tr1 1)) "active-boom" 0) 0))))
+    (check "burst-iso: active worker matches own pid"
+      (run-burst-case-ms "iso-pass" (lambda () -> bool t) 1 5000))
+    (let ((stale-left (recv-match
+                        ((BurstRes p ok msg) :when (equal p stale)
+                         (and ok (equal msg "stale-pass")))
+                        ((:after 0) nil))))
+      (check "burst-iso: stale BurstRes stayed unconsumed" stale-left))
+    (check-no-stray-burst "burst-iso-normal"))
+  (burst-endpoints-timeout-test id)
+  (burst-proxied-timeout-test id))
+
+;; Run one proxied burst-cap case and confirm zero file descriptors remain open afterward.
+(def- run-proxied-burst-fd ((label str) (id q/QuicIdentity) (srv-msd i64) (cli-msd i64)
+                            (body-fn (fn ((pid ProxyMsg) Link) bool (!io !actors !fs-ro !try)))
+                            (left i64))
+  -> bool (!io !actors !fs-ro !try)
+  (let ((fd0 (open-fd-count)))
+    (run-proxied-burst label id srv-msd cli-msd body-fn left)
+    (let ((fd1 (open-fd-count)))
+      (check (cat label ": zero leaked FDs (" (str fd0) "->" (str fd1) ")")
+        (fx= fd1 fd0)))))
+
+;; Verify 1-RTT burst budget is shared across both passes of conn-step-next:
+;; 1) 100 KB cwnd + 65 KB queued + waiting read => exactly 32 pkts/turn (never 58);
+;; 2) 100 KB cwnd + 31 pkts queued + waiting read => 31 + 1 = 32 pkts/turn (kills n+1/cap-1);
+;; 3) ~35 KB cwnd + 18 pkts queued + waiting read => 18 + 1 = 19 pkts/turn (kills c1->c2).
+(def- burst-cap-tests ((id q/QuicIdentity)) -> bool (!io !actors !fs-ro !try)
+  (warm-udp-reactor)
+  (burst-case-isolation-test id)
+  (run-proxied-burst-fd "burst-65k" id 1000 132000
+    (lambda ((px (pid ProxyMsg)) (k Link)) -> bool
+      (burst-high-body px k 132000 65536 32 t "burst-65k")) 3)
+  (run-proxied-burst-fd "burst-31p" id 1000 70000
+    (lambda ((px (pid ProxyMsg)) (k Link)) -> bool
+      (burst-high-body px k 70000 34592 32 nil "burst-31p")) 3)
+  (run-proxied-burst-fd "burst-mid-cwnd" id 1000 6810
+    (lambda ((px (pid ProxyMsg)) (k Link)) -> bool (burst-mid-body px k)) 3))
+
+;; ============================================================================
+;; Immediate client process exit after FIN (Sol M2, Opus L1, Sol M3)
+;; ============================================================================
+
+;; Read our own PID string from /proc/self/stat, or "" when unavailable.
+(def- self-pid-str () -> str (!fs-ro !try)
+  (let* ((raw (sh/read-file-or "/proc/self/stat" ""))
+         (sp (bytes-find-byte raw 0 32)))
+    (if (fx> sp 0) (sub raw 0 sp) "")))
+
+;; Spawn n trailing waiters on sid2 so any post-service-only flush loses to process exit.
+(def- park-trailing ((cli q/QuicConn) (sid2 i64) (n i64)) -> bool (!io !actors)
+  (if (fx<= n 0) t
+    (progn
+      (spawn (lambda () (q/quic-stream-recv cli sid2 5000)) nil)
+      (park-trailing cli sid2 (fx- n 1)))))
+
+;; Child process mode: record PID (when given); port == 0 hangs for forced-cleanup tests,
+;; otherwise connects, sends request, and exits immediately on FIN.
+(def- exit-client-child ((port i64) (pid-path str)) -> i64 (!io !actors !fs !try)
+  (if (fx> (len pid-path) 0)
+    (let ((ps (self-pid-str)))
+      (if (fx> (len ps) 0) (sh/write-atomic pid-path ps 420) nil))
+    nil)
+  (if (fx= port 0)
+    (progn (pause 30000) 9)
+    (let* ((ccfg (q/quic-client-config "" "fc"))
+           (cli (q/quic-connect "127.0.0.1" port ccfg 5000)))
+      (if (null cli) 2
+        (let ((sid (q/quic-open-stream cli t))
+              (sid2 (q/quic-open-stream cli t)))
+          (q/quic-stream-send cli sid "h" nil)
+          (spawn (lambda () (pause 2) (park-trailing cli sid2 96)) nil)
+          (let ((r (q/quic-stream-recv cli sid 5000)))
+            (if (and (not (null r)) (equal (car r) "z") (cdr r)) 0 3)))))))
+
+;; Wait until path disappears or tries expire (used by the live non---exit-client decoy child).
+(def- wait-until-removed ((path str) (tries i64)) -> i64 (!actors !fs-ro)
+  (cond
+    ((not (sh/exists-p path)) 0)
+    ((fx<= tries 0) 8)
+    (t (pause 10) (wait-until-removed path (fx- tries 1)))))
+
+;; Decoy child mode: record PID to pid-path and stay alive until pid-path is unlinked.
+(def- hold-tok-child ((pid-path str)) -> i64 (!actors !fs !try)
+  (let ((ps (self-pid-str)))
+    (if (and (fx> (len pid-path) 0) (fx> (len ps) 0))
+      (progn
+        (sh/write-atomic pid-path ps 420)
+        (wait-until-removed pid-path 1200))
+      7)))
+
+;; Handle one client child: require real stats, zero bif before FIN, and classify genuine
+;; FIN ACK (bif == 0, rx1 > rx0, peer-code == -1, state == 2) vs transient loopback PTO race
+;; (retx > rt0, rx1 > rx0, peer-code == -1, state == 2).
+(def- srv-fin-exit ((srv q/QuicConn) (to (pid Report))) -> bool (!io !actors)
+  (let* ((sid (q/quic-accept-stream srv 8000))
+         (r (if (fx< sid 0) nil (q/quic-stream-recv srv sid 8000))))
+    (if (or (fx< sid 0) (null r))
+      (send to (ExitRes nil 0 nil nil (cat "accept/recv sid=" (str sid))))
+      (let* ((b0-ok (wait-bif-zero srv 400))
+             (_p (pause 15))
+             (st0 (q/quic-stats srv)))
+        (if (or (not b0-ok) (null st0) (not (fx= (q/quicstats-bif st0) 0)))
+          (send to (ExitRes nil 0 nil nil
+                     (cat "pre-stats b0=" (if b0-ok "t" "f")
+                       " bif0=" (if (null st0) "nil" (str (q/quicstats-bif st0))))))
+          (let* ((rx0 (q/quicstats-recv st0))
+                 (rt0 (q/quicstats-retx st0))
+                 (t0 (sys-time-ns))
+                 (s-ok (q/quic-stream-send srv sid "z" t))
+                 (c-ok (q/quic-close srv 0 "done"))
+                 (ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+                 (st1 (q/quic-stats srv)))
+            (if (null st1)
+              (send to (ExitRes nil ms nil nil "st1=nil"))
+              (let ((fin-acked (and (fx= (q/quicstats-bif st1) 0)
+                                    (fx> (q/quicstats-recv st1) rx0)
+                                    (fx= (q/quicstats-peer-code st1) -1)
+                                    (fx= (q/quicstats-state st1) 2)))
+                    (pto-raced (and (fx> (q/quicstats-retx st1) rt0)
+                                    (fx> (q/quicstats-recv st1) rx0)
+                                    (fx= (q/quicstats-peer-code st1) -1)
+                                    (fx= (q/quicstats-state st1) 2)))
+                    (diag (cat "ms=" (str ms) " bif1=" (str (q/quicstats-bif st1))
+                            " rx=" (str rx0) "->" (str (q/quicstats-recv st1))
+                            " rt=" (str rt0) "->" (str (q/quicstats-retx st1))
+                            " st=" (str (q/quicstats-state st1))
+                            " peer=" (str (q/quicstats-peer-code st1)))))
+                (send to (ExitRes (and s-ok c-ok) ms fin-acked pto-raced diag))))))))))
+
+;; Path of child idx's PID file inside pdir.
+(def- child-pid-path ((pdir str) (idx i64)) -> str
+  (sh/path-join pdir (cat "c" (str idx) ".pid")))
+
+;; True when s is a non-empty ASCII decimal digit string.
+(def- all-digits-p ((s str) (i i64)) -> bool
+  (cond
+    ((fx= (len s) 0) nil)
+    ((fx>= i (len s)) t)
+    (t (let ((c (at s i)))
+         (if (and (fx>= c 48) (fx<= c 57)) (all-digits-p s (fx+ i 1)) nil)))))
+
+;; First NUL-delimited argv token (argv[0]) of /proc/<pid>/cmdline.
+(def- cmdline-arg0 ((cmd str)) -> str
+  (let ((z (bytes-find-byte cmd 0 0)))
+    (if (fx< z 0) cmd (sub cmd 0 z))))
+
+;; True when want matches an exact NUL-delimited argv token in cmd starting at pos.
+(def- cmdline-has-arg ((cmd str) (pos i64) (want str)) -> bool
+  (let ((n (len cmd)))
+    (if (fx>= pos n)
+      nil
+      (let* ((z (bytes-find-byte cmd pos 0))
+             (end (if (fx< z 0) n z)))
+        (cond
+          ((equal (sub cmd pos end) want) t)
+          ((fx< z 0) nil)
+          (t (cmdline-has-arg cmd (fx+ z 1) want)))))))
+
+;; Resolve the compiled test executable strictly without PATH probing: read /proc/<pid>/exe
+;; first, falling back only to an explicit path in argv[0] (containing '/') that exists.
+(def- resolve-self-exe ((arg0 str)) -> str (!fs-ro !exec !try)
+  (let* ((pid-s (self-pid-str))
+         (p-exe (if (all-digits-p pid-s 0)
+                  (sh/realpath-existing (cat "/proc/" pid-s "/exe"))
+                  nil)))
+    (if (and (stringp p-exe) (sh/exec-p p-exe))
+      p-exe
+      (let ((rp (if (fx>= (bytes-find-byte arg0 0 47) 0)
+                  (sh/realpath-existing arg0)
+                  nil)))
+        (if (and (stringp rp) (sh/exec-p rp))
+          rp
+          (error (cat "quic-fc: cannot resolve compiled test binary: " arg0)))))))
+
+;; True when NUL-delimited cmd has exact argv[0]=exe, --exit-client, and tok.
+(def- cmdline-matches-tok ((cmd str) (exe str) (tok str)) -> bool
+  (and (fx> (len cmd) 0)
+       (fx> (len tok) 0)
+       (equal (cmdline-arg0 cmd) exe)
+       (cmdline-has-arg cmd 0 "--exit-client")
+       (cmdline-has-arg cmd 0 tok)))
+
+;; True when /proc/<pid>/cmdline has exact NUL-delimited argv[0]=exe, --exit-client, and tok.
+(def- child-matches-tok ((exe str) (pid-s str) (tok str)) -> bool (!fs-ro !try)
+  (if (or (not (all-digits-p pid-s 0)) (fx= (len tok) 0)) nil
+    (cmdline-matches-tok (sh/read-file-or (cat "/proc/" pid-s "/cmdline") "") exe tok)))
+
+;; Send sig to every child in [i, n) not yet reaped matching exe, --exit-client, and tok.
+(def- signal-live-children ((exe str) (pdir str) (tok str) (i i64) (n i64)
+                            (done (map i64 bool)) (sig str)) -> bool (!fs-ro !exec !try)
+  (if (fx>= i n) t
+    (progn
+      (if (has done i) nil
+        (let ((pid-s (sh/read-file-or (child-pid-path pdir i) "")))
+          (if (child-matches-tok exe pid-s tok)
+            (let ((kbin (sh/sys-which "kill")))
+              (sh/exec-cmd (list (if (stringp kbin) kbin "/bin/kill") sig pid-s) ""))
+            nil)))
+      (signal-live-children exe pdir tok (fx+ i 1) n done sig))))
+
+;; Terminate any outstanding child processes for this batch (SIGTERM then SIGKILL).
+(def- terminate-children ((exe str) (pdir str) (tok str) (n i64) (done (map i64 bool)))
+  -> bool (!io !actors !fs-ro !exec !try)
+  (signal-live-children exe pdir tok 0 n done "-TERM")
+  (pause 100)
+  (signal-live-children exe pdir tok 0 n done "-KILL"))
+
+;; Start n handshake-pacing proxies facing srv-port (30 ms delay on >= 200 B packets only,
+;; keeping 1-RTT FIN + ACK at 0 ms while raising srv PTO above 100 ms against host jitter).
+(def- start-fin-proxies ((srv-port i64) (n i64) (acc (list (pair (pid ProxyMsg) i64))))
+  -> (list (pair (pid ProxyMsg) i64)) (!io !actors)
+  (if (fx<= n 0) (reverse acc)
+    (let ((pxp (start-proxy srv-port)))
+      (proxy-mode (car pxp) nil nil 30 200)
+      (start-fin-proxies srv-port (fx- n 1) (cons pxp acc)))))
+
+;; Stop all proxies in ps, reaping every reader actor and closing every UDP socket.
+(def- stop-fin-proxies ((ps (list (pair (pid ProxyMsg) i64)))) -> bool !actors
+  (if (null ps) t
+    (progn (stop-proxy (car (car ps))) (stop-fin-proxies (cdr ps)))))
+
+;; Spawn one bounded child process per proxy slot in ps (timeout -k 2 -- 12).
+(def- spawn-exit-clients ((exe str) (ps (list (pair (pid ProxyMsg) i64))) (tok str)
+                          (pdir str) (i i64) (to (pid Report)))
+  -> bool (!io !actors !fs-ro !exec)
+  (if (null ps) t
+    (let ((pp (child-pid-path pdir i))
+          (port (str (cdr (car ps))))
+          (idx i))
+      (spawn
+        (lambda ()
+          (let ((res (sh/exec-timeout 12 (list (cons "ALIEN_ACR_WORKERS" "4"))
+                       (list exe "--exit-client" port tok pp) "")))
+            (send to (ChildDone idx (at res 0)))))
+        nil)
+      (spawn-exit-clients exe (cdr ps) tok pdir (fx+ i 1) to))))
+
+;; Accept up to n connections without raising early; returns how many were accepted.
+(def- accept-fin-clients ((l q/QuicListener) (n i64) (got i64) (to (pid Report)))
+  -> i64 (!io !actors)
+  (if (fx<= n 0) got
+    (let ((srv (q/quic-accept l 8000)))
+      (if (null srv) got
+        (progn
+          (spawn (lambda () (srv-fin-exit srv to)) nil)
+          (accept-fin-clients l (fx- n 1) (fx+ got 1) to))))))
+
+;; Keep the first non-empty error message.
+(def- keep-err ((cur str) (nxt str)) -> str (if (fx> (len cur) 0) cur nxt))
+
+;; Drain every remaining ChildDone message so every sys-exec calls waitpid before exit.
+(def- drain-children ((c-left i64) (done (map i64 bool))) -> (map i64 bool) !actors
+  (if (fx<= c-left 0) done
+    (recv-match
+      ((ChildDone idx _) (drain-children (fx- c-left 1) (put done idx t)))
+      ((ExitRes _ _ _ _ _) (drain-children c-left done))
+      ((:after 20000) done))))
+
+;; Collect all s-left server reports and c-left child exit codes without early throws.
+;; Always drains/reaps all spawned children before returning (err . pto-races).
+;; pto-raced only waives fin-acked and ms < 1500 for transient loopback PTO races
+;; (rx1 > rx0, retx > rt0, peer-code == -1, state == 2), capped at <= 2 / 90 by caller.
+(def- collect-fin-batch ((exe str) (pdir str) (tok str) (total i64) (s-left i64) (c-left i64)
+                         (dl i64) (err str) (ptos i64) (done (map i64 bool)))
+  -> (pair str i64) (!io !actors !fs-ro !exec !try)
+  (if (and (fx<= s-left 0) (fx<= c-left 0))
+    (cons err ptos)
+    (let* ((rem-ns (fx- dl (sys-time-ns)))
+           (rem-ms (if (fx<= rem-ns 0) 0 (fx/ rem-ns 1000000))))
+      (recv-match
+        ((ExitRes ok ms fin-acked pto-raced diag)
+         ;; Only transient loopback PTO races (rx1 > rx0, retx > rt0, peer-code == -1,
+         ;; state == 2, capped <= 2 / 90) skip fin-acked and ms < 1500 failures.
+         (let* ((e1 (if ok err
+                      (keep-err err (cat "fin-exit: server failed (" diag ")"))))
+                (e2 (if (or fin-acked pto-raced) e1
+                      (keep-err e1 (cat "fin-exit: FIN ACK missing (" diag ")"))))
+                (e3 (if (or (fx< ms 1500) pto-raced) e2
+                      (keep-err e2 (cat "fin-exit: slow close (" diag ")")))))
+           (collect-fin-batch exe pdir tok total (fx- s-left 1) c-left dl e3
+             (if pto-raced (fx+ ptos 1) ptos) done)))
+        ((ChildDone idx rc)
+         (let ((e1 (if (fx= rc 0) err
+                     (keep-err err (cat "fin-exit: child " (str idx) " rc " (str rc))))))
+           (collect-fin-batch exe pdir tok total s-left (fx- c-left 1) dl e1 ptos
+             (put done idx t))))
+        ((:after rem-ms)
+         (terminate-children exe pdir tok total done)
+         (drain-children c-left done)
+         (cons (keep-err err "fin-exit: batch timeout") ptos))))))
+
+;; Wait for ChildDone from child index want and return its exit code (-1 on timeout).
+(def- await-child-idx ((want i64)) -> i64 !actors
+  (recv-match
+    ((ChildDone idx rc) :when (fx= idx want) rc)
+    ((:after 5000) -1)))
+
+;; Poll pp until a valid decimal PID string appears or tries expire.
+(def- wait-pid-file ((pp str) (tries i64)) -> str (!io !actors !fs-ro !try)
+  (let ((ps (sh/read-file-or pp "")))
+    (cond
+      ((all-digits-p ps 0) ps)
+      ((fx<= tries 0) "")
+      (t (pause 10) (wait-pid-file pp (fx- tries 1))))))
+
+;; Verify forced cleanup kills and reaps a hanging --exit-client child, rejects partial tokens
+;; and a live same-exe/same-tok decoy without --exit-client, leaves zero zombies, cleans up.
+(def- forced-cleanup-test ((exe str)) -> bool (!io !actors !fs !exec !try)
+  (let ((res (sh/with-temp-dir "quic-fc-clean"
+               (lambda ((pdir str)) -> (pair str (pair str str))
+                 (let* ((me (self))
+                        (tok (cat "quicfc-clean-" (str (sys-time-ns))))
+                        (pp0 (child-pid-path pdir 0))
+                        (pp1 (child-pid-path pdir 1)))
+                   (spawn
+                     (lambda ()
+                       (let ((r (sh/exec-timeout 12 (list (cons "ALIEN_ACR_WORKERS" "1"))
+                                  (list exe "--exit-client" "0" tok pp0) "")))
+                         (send me (ChildDone 0 (at r 0)))))
+                     nil)
+                   (spawn
+                     (lambda ()
+                       (let ((r (sh/exec-timeout 12 (list (cons "ALIEN_ACR_WORKERS" "1"))
+                                  (list exe "--hold-tok" tok pp1) "")))
+                         (send me (ChildDone 1 (at r 0)))))
+                     nil)
+                   (let* ((pid0 (wait-pid-file pp0 500))
+                          (pid1 (wait-pid-file pp1 500))
+                          (pre (xa-try
+                                 (lambda () -> bool
+                                   (let ((dcmd (sh/read-file-or
+                                                 (cat "/proc/" pid1 "/cmdline") "")))
+                                     (check "cleanup: hanging child wrote pid"
+                                       (all-digits-p pid0 0))
+                                     (check "cleanup: decoy child wrote pid"
+                                       (all-digits-p pid1 0))
+                                     (check "cleanup: exact token matches live child"
+                                       (child-matches-tok exe pid0 tok))
+                                     (check "cleanup: prefix token rejected"
+                                       (not (child-matches-tok exe pid0
+                                              (sub tok 0 (fx- (len tok) 1)))))
+                                     (check "cleanup: extended token rejected"
+                                       (not (child-matches-tok exe pid0 (cat tok "0"))))
+                                     (check "cleanup: wrong exe rejected"
+                                       (not (child-matches-tok "/bin/false" pid0 tok)))
+                                     (check "cleanup: decoy carries exact exe and tok"
+                                       (and (equal (cmdline-arg0 dcmd) exe)
+                                            (cmdline-has-arg dcmd 0 tok)))
+                                     (check "cleanup: live decoy without flag rejected"
+                                       (not (child-matches-tok exe pid1 tok)))
+                                     (check "cleanup: cmdline with tok without --exit-client"
+                                       (not (cmdline-matches-tok dcmd exe tok)))
+                                     (check "cleanup: self without --exit-client rejected"
+                                       (not (child-matches-tok exe (self-pid-str) tok))))))))
+                     (if (not (eq (at pre 0) 'ok))
+                       (progn
+                         (sys-unlink pp1)
+                         (terminate-children exe pdir tok 1 (map))
+                         (drain-children 2 (map))
+                         (error (str (at pre 1))))
+                       (let* ((t0 (sys-time-ns))
+                              (dl (fx+ t0 150000000))
+                              (cr (collect-fin-batch exe pdir tok 2 1 1 dl "" 0 (map)))
+                              (clean-ms (fx/ (fx- (sys-time-ns) t0) 1000000))
+                              (post (xa-try
+                                      (lambda () -> bool
+                                        (check "cleanup: batch hit forced timeout"
+                                          (equal (car cr) "fin-exit: batch timeout"))
+                                        (check (cat "cleanup: terminated promptly ("
+                                                 (str clean-ms) " ms)")
+                                          (fx< clean-ms 5000))
+                                        (check "cleanup: cmdline no longer matches"
+                                          (not (child-matches-tok exe pid0 tok)))
+                                        (check "cleanup: child reaped (live=0, zombies=0)"
+                                          (fx= (len (sh/read-file-or
+                                                      (cat "/proc/" pid0 "/stat") "")) 0))
+                                        (check "cleanup: decoy without --exit-client spared"
+                                          (fx> (len (sh/read-file-or
+                                                      (cat "/proc/" pid1 "/stat") "")) 0)))))
+                              (_u (sys-unlink pp1))
+                              (decoy-rc (await-child-idx 1)))
+                         (if (not (eq (at post 0) 'ok))
+                           (error (str (at post 1)))
+                           (progn
+                             (check (cat "cleanup: decoy exited cleanly (" (str decoy-rc) ")")
+                               (fx= decoy-rc 0))
+                             (check "cleanup: decoy reaped (live=0, zombies=0)"
+                               (fx= (len (sh/read-file-or
+                                           (cat "/proc/" pid1 "/stat") "")) 0))
+                             (cons pdir (cons pid0 pid1))))))))))))
+    (check "cleanup: temp dir removed" (not (sh/exists-p (car res))))
+    (check "cleanup: child remains absent"
+      (fx= (len (sh/read-file-or (cat "/proc/" (car (cdr res)) "/stat") "")) 0))
+    (check "cleanup: decoy remains absent"
+      (fx= (len (sh/read-file-or (cat "/proc/" (cdr (cdr res)) "/stat") "")) 0))))
+
+;; Run batches of immediate-client-exit-after-FIN cases; returns (err . total-pto-races).
+(def- fin-exit-batches ((l q/QuicListener) (exe str) (ps (list (pair (pid ProxyMsg) i64)))
+                        (pdir str) (batches i64) (per i64) (ptos i64))
+  -> (pair str i64) (!io !actors !fs-ro !exec !try)
+  (if (fx<= batches 0) (cons "" ptos)
+    (let* ((me (self))
+           (tok (cat "quicfc-" (str (sys-time-ns)) "-" (str batches)))
+           (_sp (spawn-exit-clients exe ps tok pdir 0 me))
+           (acc (accept-fin-clients l per 0 me))
+           (acc-err (if (fx= acc per) ""
+                      (cat "fin-exit: accepted " (str acc) " of " (str per))))
+           (_tk (if (fx< acc per) (terminate-children exe pdir tok per (map)) t))
+           (dl (fx+ (sys-time-ns) 22000000000))
+           (res (collect-fin-batch exe pdir tok per acc per dl acc-err 0 (map))))
+      (if (fx> (len (car res)) 0)
+        (cons (car res) (fx+ ptos (cdr res)))
+        (fin-exit-batches l exe ps pdir (fx- batches 1) per (fx+ ptos (cdr res)))))))
+
+;; Verify 90 immediate client process exits after FIN ACK FIN cleanly (bif == 0, rx1 > rx0,
+;; state == 2, peer-code == -1, ms < 1500), waiving only transient loopback PTO races
+;; (rx1 > rx0, retx > rt0, peer-code == -1, state == 2) capped at <= 2 / 90.
+(def- immediate-exit-after-fin ((id q/QuicIdentity) (exe str))
+  -> bool (!io !actors !fs !exec !try)
+  (let* ((scfg (q/quic-server-config id "fc"))
+         (l (need "fin-exit listen" (q/quic-listen "127.0.0.1" 0 scfg)))
+         (tr (xa-try
+               (lambda () -> bool
+                 (let* ((ps (start-fin-proxies (q/quic-listener-port l) 6 nil))
+                        (ptr (xa-try
+                               (lambda () -> bool
+                                 (let ((res (sh/with-temp-dir "quic-fc-pids"
+                                              (lambda ((pdir str)) -> (pair str i64)
+                                                (fin-exit-batches l exe ps pdir 15 6 0)))))
+                                   (if (fx> (len (car res)) 0)
+                                     (error (cat "quic-fc: " (car res)))
+                                     (check
+                                       (cat "fin-exit: too many transient PTO races ("
+                                         (str (cdr res)) " > 2)")
+                                       (fx<= (cdr res) 2))))))))
+                   (stop-fin-proxies ps)
+                   (if (eq (at ptr 0) 'ok) t (error (str (at ptr 1)))))))))
+    (check "fin-exit: listener closed" (q/quic-listener-close l))
+    (if (eq (at tr 0) 'ok) t (error (str (at tr 1))))))
+
+;; Entry point: handle --exit-client and --hold-tok modes, else run all flow-control checks.
+(def xa-cli-main () -> i64 (!io !actors !fs !exec !try)
+  (let* ((av (sys-argv))
+         (args (cdr av)))
+    (cond
+      ((and (pairp args) (equal (car args) "--exit-client") (pairp (cdr args)))
+       (let* ((port (parse-uint (car (cdr args)) 0 0))
+              (tail (cdr (cdr args)))
+              (pid-path (if (and (pairp tail) (pairp (cdr tail))) (car (cdr tail)) "")))
+         (exit-client-child port pid-path)))
+      ((and (pairp args) (equal (car args) "--hold-tok")
+            (pairp (cdr args)) (pairp (cdr (cdr args))))
+       (hold-tok-child (car (cdr (cdr args)))))
+      (t
+       (let* ((id (q/quic-new-identity))
+              (t0 (sys-time-ns))
+              (exe (resolve-self-exe (car av))))
+         (burst-cap-tests id)
+         (one-stream id "stream window" 1048576 1000 16000)
+         (one-stream id "connection window" 1000 1048576 16000)
+         (one-stream id "partial reads" 1048576 6000 40000)
+         (two-streams id)
+         (accept-data id)
+         (max-streams id)
+         (quiet-reset-close id)
+         (forced-cleanup-test exe)
+         (immediate-exit-after-fin id exe)
+         (print (cat "PASS t_quic_fc_waiting_read in "
+                  (str (fx/ (fx- (sys-time-ns) t0) 1000000)) " ms"))
+         0)))))
