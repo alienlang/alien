@@ -10,7 +10,6 @@
   Every public theorem is audited via `#print axioms` at the bottom of this file.
 -/
 
-set_option maxRecDepth 4096
 
 namespace PlaygroundGuardProofs
 
