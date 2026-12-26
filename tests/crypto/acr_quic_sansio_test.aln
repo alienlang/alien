@@ -454,11 +454,219 @@
              (null (qso/qso-decode-transport-params (hx "d00000000000001a"))))
         "transport params reject truncated or wrapping lengths on 62-bit ids" n12)))
 
+;; Return true iff r is (Err want).
+(def- (err-eq-p a) ((r (r/Result a str)) (want str)) -> bool
+  (match r ((r/Err e) (equal e want)) ((r/Ok _) nil)))
+
+;; Test build-server-flight hostile args (on a VALID ClientHello), exact ClientHello framing,
+;; 253B valid SNI positive control, and short/wiped server SecretSlot guards.
+(def- test-sansio-hostile-flight-and-slots ((valid-ch str) (sseed str) (n0 i64)) -> i64
+  (let* ((lbl63 "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+         (lbl61 "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+         (sni-253 (cat lbl63 "." lbl63 "." lbl63 "." lbl61))
+         (sni-255 (cat lbl63 "." lbl63 "." lbl63 "." lbl63))
+         (sni-nul (cat "a" (bytes-byte 0) "b"))
+         (sni-hi (cat "a" (bytes-byte 255) "b"))
+         (sni-lbl64 (cat lbl63 "a"))
+         (cid21 "012345678901234567890")
+         (tok15 "0123456789abcde")
+         ;; 1. Every invalid argument on a VALID ClientHello MUST return exact Err "ERR_ARG"
+         (n1 (ck (and (err-eq-p (qsio/acr-quic-sansio-build-server-flight
+                                  valid-ch "h3.example" "ODCID123" "SSCID789" "" "" "short") "ERR_ARG")
+                      (err-eq-p (qsio/acr-quic-sansio-build-server-flight
+                                  valid-ch "" "ODCID123" "SSCID789" "" "" sseed) "ERR_ARG")
+                      (err-eq-p (qsio/acr-quic-sansio-build-server-flight
+                                  valid-ch sni-255 "ODCID123" "SSCID789" "" "" sseed) "ERR_ARG")
+                      (err-eq-p (qsio/acr-quic-sansio-build-server-flight
+                                  valid-ch sni-nul "ODCID123" "SSCID789" "" "" sseed) "ERR_ARG")
+                      (err-eq-p (qsio/acr-quic-sansio-build-server-flight
+                                  valid-ch sni-hi "ODCID123" "SSCID789" "" "" sseed) "ERR_ARG")
+                      (err-eq-p (qsio/acr-quic-sansio-build-server-flight
+                                  valid-ch ".a" "ODCID123" "SSCID789" "" "" sseed) "ERR_ARG")
+                      (err-eq-p (qsio/acr-quic-sansio-build-server-flight
+                                  valid-ch "a." "ODCID123" "SSCID789" "" "" sseed) "ERR_ARG")
+                      (err-eq-p (qsio/acr-quic-sansio-build-server-flight
+                                  valid-ch "a..b" "ODCID123" "SSCID789" "" "" sseed) "ERR_ARG")
+                      (err-eq-p (qsio/acr-quic-sansio-build-server-flight
+                                  valid-ch sni-lbl64 "ODCID123" "SSCID789" "" "" sseed) "ERR_ARG")
+                      (err-eq-p (qsio/acr-quic-sansio-build-server-flight
+                                  valid-ch "h3.example" "" "SSCID789" "" "" sseed) "ERR_ARG")
+                      (err-eq-p (qsio/acr-quic-sansio-build-server-flight
+                                  valid-ch "h3.example" cid21 "SSCID789" "" "" sseed) "ERR_ARG")
+                      (err-eq-p (qsio/acr-quic-sansio-build-server-flight
+                                  valid-ch "h3.example" "ODCID123" cid21 "" "" sseed) "ERR_ARG")
+                      (err-eq-p (qsio/acr-quic-sansio-build-server-flight
+                                  valid-ch "h3.example" "ODCID123" "SSCID789" cid21 "" sseed) "ERR_ARG")
+                      (err-eq-p (qsio/acr-quic-sansio-build-server-flight
+                                  valid-ch "h3.example" "ODCID123" "SSCID789" "" tok15 sseed) "ERR_ARG"))
+                 "build-server-flight rejects every invalid arg on valid CH with exact ERR_ARG" n0))
+         ;; 2. Positive control: 253-byte valid DNS SNI succeeds cleanly without trapping in x509-parse-der
+         (srv253 (must (qsio/acr-quic-sansio-build-server-flight
+                         valid-ch sni-253 "ODCID123" "SSCID789" "" "" sseed)))
+         (_w253-1 (secret-slot-wipe! (qso/qsosrvflight-init-slot srv253)))
+         (_w253-2 (secret-slot-wipe! (qso/qsosrvflight-hs-slot srv253)))
+         (_w253-3 (secret-slot-wipe! (qso/qsosrvflight-app-slot srv253)))
+         (n2 (ck (fx= (len sni-253) 253)
+                 "build-server-flight accepts valid 253-byte DNS SNI cleanly" n1))
+         ;; 3. Malformed ClientHello framing spliced around valid-ch's REAL extensions (kills every CH framing mutant!)
+         (v-sid (byte valid-ch 38))
+         (v-cso (fx+ 39 v-sid))
+         (v-csl (fxor (fxshl (byte valid-ch v-cso) 8) (byte valid-ch (fx+ v-cso 1))))
+         (v-cmo (fx+ (fx+ v-cso 2) v-csl))
+         (v-cml (byte valid-ch v-cmo))
+         (v-exo (fx+ (fx+ v-cmo 1) v-cml))
+         (v-ext-sec (sub valid-ch v-exo (len valid-ch)))
+         (mk-ch-frame (lambda ((mt i64) (body str)) -> str
+                        (let ((bl (len body)))
+                          (cat (bytes-byte mt)
+                               (bytes-byte (fxand (fxshr bl 16) 255))
+                               (bytes-byte (fxand (fxshr bl 8) 255))
+                               (bytes-byte (fxand bl 255))
+                               body))))
+         (bad-ch-sid (cat (bytes-byte 1) (bytes-byte 0) (bytes-byte 0) (bytes-byte 45)
+                          (bytes-byte 3) (bytes-byte 3) (c/sha256 "rnd") (bytes-byte 255)
+                          "0123456789"))
+         (bad-ch-mt (funcall mk-ch-frame 2 (sub valid-ch 4 (len valid-ch))))
+         (bad-ch-sid33 (funcall mk-ch-frame 1
+                         (cat (bytes-byte 3) (bytes-byte 3) (c/sha256 "rnd") (bytes-byte 33)
+                              (c/sha256 "s") "x"
+                              (bytes-byte 0) (bytes-byte 2) (bytes-byte 19) (bytes-byte 1)
+                              (bytes-byte 1) (bytes-byte 0) v-ext-sec)))
+         (bad-ch-oddcs (funcall mk-ch-frame 1
+                         (cat (bytes-byte 3) (bytes-byte 3) (c/sha256 "rnd") (bytes-byte 0)
+                              (bytes-byte 0) (bytes-byte 3) (bytes-byte 19) (bytes-byte 1) (bytes-byte 0)
+                              (bytes-byte 1) (bytes-byte 0) v-ext-sec)))
+         (bad-ch-cm0 (funcall mk-ch-frame 1
+                       (cat (bytes-byte 3) (bytes-byte 3) (c/sha256 "rnd") (bytes-byte 0)
+                            (bytes-byte 0) (bytes-byte 2) (bytes-byte 19) (bytes-byte 1)
+                            (bytes-byte 0) v-ext-sec)))
+         (bad-ch-trail (funcall mk-ch-frame 1 (cat (sub valid-ch 4 (len valid-ch)) "X")))
+         (n3 (ck (and (err-eq-p (qsio/acr-quic-sansio-build-server-flight
+                                  bad-ch-sid "h3.example" "ODCID123" "SSCID789" "" "" sseed) "ERR_PROTO")
+                      (err-eq-p (qsio/acr-quic-sansio-build-server-flight
+                                  bad-ch-mt "h3.example" "ODCID123" "SSCID789" "" "" sseed) "ERR_PROTO")
+                      (err-eq-p (qsio/acr-quic-sansio-build-server-flight
+                                  bad-ch-sid33 "h3.example" "ODCID123" "SSCID789" "" "" sseed) "ERR_PROTO")
+                      (err-eq-p (qsio/acr-quic-sansio-build-server-flight
+                                  bad-ch-oddcs "h3.example" "ODCID123" "SSCID789" "" "" sseed) "ERR_PROTO")
+                      (err-eq-p (qsio/acr-quic-sansio-build-server-flight
+                                  bad-ch-cm0 "h3.example" "ODCID123" "SSCID789" "" "" sseed) "ERR_PROTO")
+                      (err-eq-p (qsio/acr-quic-sansio-build-server-flight
+                                  bad-ch-trail "h3.example" "ODCID123" "SSCID789" "" "" sseed) "ERR_PROTO"))
+                 "build-server-flight enforces RFC 8446 Section 4.1.2 exact ClientHello framing" n2))
+         ;; 4. Invalid/wiped/short server SecretSlot handles fail closed (nil / 0) without trapping
+         (short16-sl (secret-slot-from-bytes (sub sseed 0 16)))
+         (short32-sl (secret-slot-from-bytes sseed))
+         (n4 (ck (and (null (qsio/acr-quic-sansio-srv-seal-1rtt 0 0 "H" "pt"))
+                      (null (qsio/acr-quic-sansio-srv-seal-1rtt short16-sl 0 "H" "pt"))
+                      (null (qsio/acr-quic-sansio-srv-open-1rtt short32-sl 0 "H" "0123456789abcdef"))
+                      (fx= (qsio/acr-quic-sansio-srv-ku-advance! 0 t nil) 0)
+                      (fx= (qsio/acr-quic-sansio-srv-ku-advance! short32-sl t nil) 0))
+                 "srv-seal/open/ku-advance reject invalid & short SecretSlots without trapping" n3))
+         (_ws0 (secret-slot-wipe! short16-sl))
+         (_ws (secret-slot-wipe! short32-sl)))
+    n4))
+
+;; Test hostile-input boundary guards in lib/acr_quic_sansio.aln (server-flight args & exact CH framing,
+;; 61-bit epoch wraparound, 1-RTT protect/unprotect bounds on a real sealed packet, and placeholder bootstrap).
+(def- test-sansio-hostile-bounds ((n0 i64)) -> i64
+  (let* ((fxmax 1152921504606846975)
+         (sseed (c/sha256 "hostile-srv-seed"))
+         (cseed (c/sha256 "hostile-cli-seed"))
+         (port (qsio/acr-quic-sansio-port "ODCID123" "CSCID456" cseed))
+         (cr0 (must (qsio/acr-quic-sansio-init-ctx 1 1 "ODCID123" "CSCID456" cseed)))
+         (pol0 (qv1/make-quictlspolicy "h3.example" nil 2))
+         (st0 (must ((qv1/quiccryptoport-tls-step port) cr0 (qa/QUIC-SPACE-INITIAL) "" pol0)))
+         (valid-ch (qv1/quictlsstep-tx-crypto-init (cdr st0)))
+         (n1 (test-sansio-hostile-flight-and-slots valid-ch sseed n0))
+         (srv (must (qsio/acr-quic-sansio-build-server-flight
+                      valid-ch "h3.example" "ODCID123" "SSCID789" "" "" sseed)))
+         (pol1 (qv1/make-quictlspolicy "h3.example" (list (qso/qsosrvflight-leaf-pin srv)) 2))
+         (st1 (must ((qv1/quiccryptoport-tls-step port) (car st0) (qa/QUIC-SPACE-INITIAL) (qso/qsosrvflight-sh srv) pol1)))
+         (st2 (must ((qv1/quiccryptoport-tls-step port) (car st1) (qa/QUIC-SPACE-HANDSHAKE) (qso/qsosrvflight-hs-flight srv) pol1)))
+         (cr-rdy (qsio/acr-quic-sansio-discard-hs-keys! (car st2)))
+         (cr-epmax (qv1/make-quiccryptoctx (qv1/quiccryptoctx-session-id cr-rdy) (qv1/quiccryptoctx-gen cr-rdy)
+                     (qv1/quiccryptoctx-suite-id cr-rdy) (qv1/quiccryptoctx-aead-limit cr-rdy)
+                     fxmax fxmax 0 0 nil nil (qv1/quiccryptoctx-opaque-handle cr-rdy) ""))
+         (cr-epneg (qv1/make-quiccryptoctx (qv1/quiccryptoctx-session-id cr-rdy) (qv1/quiccryptoctx-gen cr-rdy)
+                     (qv1/quiccryptoctx-suite-id cr-rdy) (qv1/quiccryptoctx-aead-limit cr-rdy)
+                     -1 -1 0 0 nil nil (qv1/quiccryptoctx-opaque-handle cr-rdy) ""))
+         (vtok-max (qv1/make-verifiedcandtoken 1 1 fxmax (fx+ fxmax 1) 1 0 t))
+         (n2 (ck (and (err-eq-p ((qv1/quiccryptoport-open-1rtt-cand port) cr-epmax 0 "H" "0123456789abcdef") "ERR_STATE")
+                      (err-eq-p ((qv1/quiccryptoport-open-1rtt-cand port) cr-epneg 0 "H" "0123456789abcdef") "ERR_STATE")
+                      (err-eq-p ((qv1/quiccryptoport-ku-commit-rx-and-respond-tx port) cr-epmax vtok-max) "ERR_STATE")
+                      (err-eq-p ((qv1/quiccryptoport-ku-advance-tx port) cr-epmax) "ERR_STATE")
+                      (err-eq-p ((qv1/quiccryptoport-ku-advance-tx port) cr-epneg) "ERR_STATE"))
+                 "port rejects 61-bit epoch wraparound and negative epochs fail-closed" n1))
+         ;; Real sealed 1-RTT packet for protect/unprotect mutant-killing bounds checks
+         (ek (must (qsio/acr-quic-sansio-epoch-keys-open cr-rdy)))
+         (ek-srv (must (qso/qso-epoch-keys-open
+                         (qso/make-qsoctx 99 1 (qso/QSO-SUITE-GCM128) (qso/QSO-AEAD-LIMIT-GCM) 0 0 0 0 nil nil
+                           (qso/qsosrvflight-app-slot srv) ""))))
+         (pt-str "hostile-bounds-pt")
+         (pt-u (u8-vec-copy-str (u8-vec-make (len pt-str) 0) 0 pt-str))
+         (real-len (fx+ 13 (fx+ (len pt-str) 16)))
+         ((real-pkt0 !u8-vec) (u8-vec-copy-str (u8-vec-make real-len 0) 0 (cat (bytes-byte 67) "QSO1DCID")))
+         (real-pkt (qsio/acr-quic-sansio-epoch-protect-1rtt-into real-pkt0 ek 42 9 4 pt-u (len pt-str)))
+         (real-ok (qsio/acr-quic-sansio-epoch-unprotect-1rtt-into (u8-vec-make real-len 0) ek-srv 41 9 real-pkt real-len))
+         ((real-ok-bang !u8-vec)
+          (qsio/acr-quic-sansio-epoch-unprotect-1rtt-into! (u8-vec-make real-len 0) ek-srv 41 9 real-pkt real-len))
+         ;; Exact HP sample boundary pn-len=1, pt-len=3 (pn-len + pt-len == 4) succeeds end-to-end
+         (min-pt (u8-vec-copy-str (u8-vec-make 3 0) 0 "abc"))
+         ((min-pkt0 !u8-vec) (u8-vec-copy-str (u8-vec-make 21 0) 0 (bytes-byte 64)))
+         ((min-pkt1 !u8-vec) (qsio/acr-quic-sansio-epoch-protect-1rtt-into min-pkt0 ek 1 1 1 min-pt 3))
+         (min-ok (qsio/acr-quic-sansio-epoch-unprotect-1rtt-into (u8-vec-make 21 0) ek-srv 0 1 min-pkt1 21))
+         (n3 (ck (and (u8-vecp real-ok)
+                      (equal (bytes-from-tvec real-ok 13 (len pt-str)) pt-str)
+                      (equal (bytes-from-tvec real-ok-bang 13 (len pt-str)) pt-str)
+                      (u8-vecp min-ok)
+                      (equal (bytes-from-tvec min-ok 2 3) "abc")
+                      ;; protect-1rtt-into guard: RFC 9001 Section 5.4.2 pn-len+pt-len >= 4 + all bad bounds
+                      (not (qsio/acr-quic-sansio-epoch-protect-1rtt-bounds-ok-p 32 16 0 1 1 0))
+                      (not (qsio/acr-quic-sansio-epoch-protect-1rtt-bounds-ok-p 32 16 0 1 2 1))
+                      (qsio/acr-quic-sansio-epoch-protect-1rtt-bounds-ok-p 21 3 0 1 1 3)
+                      (not (qsio/acr-quic-sansio-epoch-protect-1rtt-bounds-ok-p 32 16 -1 1 4 4))
+                      (not (qsio/acr-quic-sansio-epoch-protect-1rtt-bounds-ok-p 32 16 0 0 4 4))
+                      (not (qsio/acr-quic-sansio-epoch-protect-1rtt-bounds-ok-p 32 16 0 1 0 4))
+                      (not (qsio/acr-quic-sansio-epoch-protect-1rtt-bounds-ok-p 32 16 0 1 5 4))
+                      (not (qsio/acr-quic-sansio-epoch-protect-1rtt-bounds-ok-p 32 16 0 1 4 -1))
+                      (not (qsio/acr-quic-sansio-epoch-protect-1rtt-bounds-ok-p 32 3 0 1 4 4))
+                      (not (qsio/acr-quic-sansio-epoch-protect-1rtt-bounds-ok-p 24 16 0 9 4 4))
+                      ;; unprotect-1rtt-into on REAL sealed 1-RTT packet with invalid bounds
+                      (null (qsio/acr-quic-sansio-epoch-unprotect-1rtt-into (u8-vec-make real-len 0) ek-srv -2 9 real-pkt real-len))
+                      (null (qsio/acr-quic-sansio-epoch-unprotect-1rtt-into (u8-vec-make real-len 0) ek-srv 41 0 real-pkt real-len))
+                      (null (qsio/acr-quic-sansio-epoch-unprotect-1rtt-into (u8-vec-make real-len 0) ek-srv 41 (fx- real-len 19) real-pkt real-len))
+                      (null (qsio/acr-quic-sansio-epoch-unprotect-1rtt-into (u8-vec-make real-len 0) ek-srv 41 1 real-pkt 20))
+                      (null (qsio/acr-quic-sansio-epoch-unprotect-1rtt-into (u8-vec-make real-len 0) ek-srv 41 9 real-pkt (fx+ real-len 1)))
+                      (null (qsio/acr-quic-sansio-epoch-unprotect-1rtt-into (u8-vec-make 16 0) ek-srv 41 9 real-pkt real-len))
+                      ;; unprotect-1rtt-into! shared bounds guard kills bad bounds on REAL sealed packet
+                      (qsio/acr-quic-sansio-epoch-unprotect-1rtt-bounds-ok-p real-len real-len 41 9 real-len)
+                      (not (qsio/acr-quic-sansio-epoch-unprotect-1rtt-bounds-ok-p real-len real-len -2 9 real-len))
+                      (not (qsio/acr-quic-sansio-epoch-unprotect-1rtt-bounds-ok-p 16 real-len 41 9 real-len)))
+                 "epoch protect/unprotect-1rtt-into(-!) reject bad bounds & HP sample < 4B on real 1-RTT packet" n2))
+         ;; Placeholder bootstrap error paths (defensive scrub in tls-fn also guards future Stage-0 core failures,
+         ;; though current build-quic-ch is total for valid 32B seeds): invalid seed -> ERR_ARG before slot alloc;
+         ;; non-empty garbage crypto-in in Initial space -> ERR_STATE without bootstrapping live slots.
+         (ph-ctx (qv1/make-quiccryptoctx 77 1 1 8388608 0 0 0 0 nil nil 0 ""))
+         (bad-port (qsio/acr-quic-sansio-port "ODCID123" "CSCID456" "short"))
+         (n4 (ck (and (err-eq-p ((qv1/quiccryptoport-tls-step bad-port) ph-ctx (qa/QUIC-SPACE-INITIAL) "" pol0) "ERR_ARG")
+                      (err-eq-p ((qv1/quiccryptoport-tls-step port) ph-ctx (qa/QUIC-SPACE-INITIAL) "garbage" pol0) "ERR_STATE")
+                      (not (qsio/acr-quic-sansio-slots-live-p ph-ctx)))
+                 "placeholder bootstrap rejects bad seed (ERR_ARG) & non-empty Initial crypto (ERR_STATE) with 0 leaked slots" n3))
+         (_weks (qsio/acr-quic-sansio-epoch-keys-wipe! ek-srv))
+         (_wek (qsio/acr-quic-sansio-epoch-keys-wipe! ek))
+         (_sc ((qv1/quiccryptoport-scrub-keys! port) cr-rdy))
+         (_ws1 (secret-slot-wipe! (qso/qsosrvflight-init-slot srv)))
+         (_ws2 (secret-slot-wipe! (qso/qsosrvflight-hs-slot srv)))
+         (_ws3 (secret-slot-wipe! (qso/qsosrvflight-app-slot srv))))
+    n4))
+
 (def main () -> str
   (let* ((n1 (test-handshake-and-ku 0 1 0))
          (n2 (test-handshake-and-ku 2 0 n1))
          (n3 (test-retry-and-policy n2))
          (n4 (test-os-net-quic-port-e2e n3))
          (n5 (test-rfc9001-kats-and-epoch-cache n4))
-         (n6 (test-transport-param-bounds n5)))
-    (cat "ACR_QUIC_SANSIO_TESTS_PASSED " (str n6) " checks")))
+         (n6 (test-transport-param-bounds n5))
+         (n7 (test-sansio-hostile-bounds n6)))
+    (cat "ACR_QUIC_SANSIO_TESTS_PASSED " (str n7) " checks")))

@@ -10,7 +10,7 @@
     QPeerCid make-qpeercid qpeercid-seq qpeercid-cid qpeercid-tok
     QLocalCid make-qlocalcid qlocalcid-seq qlocalcid-cid
     QCids make-qcids qcids-active-seq qcids-retire-hi qcids-peer qcids-local qcids-local-max
-    qcids-ep-reg qcids-ep-unreg
+    qcids-ep-reg qcids-ep-unreg qcids-retired
     cids-init cids-has-local cids-local-list cids-issue-local cids-retire-local cids-clear-ep
     cids-on-peer-new cids-pop-peer
     icbrt cubic-k-ms cubic-w-cubic cubic-new-cong cubic-on-path-change cubic-rtt-update
@@ -44,14 +44,15 @@
 
   ;; Record a client-initiated PATH_CHALLENGE token awaiting matching PATH_RESPONSE (RFC 9000 Section 9.2).
   (def path-record-client-chal ((p QPath) (tok str) (now i64)) -> QPath
-    (make-qpath "" 0 tok 0 0 now "" (qpath-secret p) (qpath-seq p)))
+    (make-qpath "" 0 tok 0 0 (w/imax 0 now) "" (qpath-secret p) (qpath-seq p)))
 
   ;; Start or continue probing candidate path (ip, port): reuse challenge on same candidate, else mint fresh token.
   (def path-start-probe ((p QPath) (ip str) (port i64) (rx i64) (now i64)) -> QPath
     (if (and (equal ip (qpath-ip p)) (fx= port (qpath-port p)) (fx> (len (qpath-challenge p)) 0))
       (path-add-rx p rx)
       (let ((nt (path-next-token p ip port)))
-        (make-qpath ip port (cdr nt) rx 0 now "" (qpath-secret (car nt)) (qpath-seq (car nt))))))
+        (make-qpath ip port (cdr nt) (w/imax 0 rx) 0 (w/imax 0 now) ""
+          (qpath-secret (car nt)) (qpath-seq (car nt))))))
 
   ;; True when sending n bytes to the unvalidated candidate path respects the 3x anti-amplification limit.
   (def path-amp-ok ((p QPath) (n i64)) -> bool
@@ -110,9 +111,21 @@
   (def cubic-on-path-change ((cc w/QCong) (old-ip str) (new-ip str)) -> w/QCong
     (if (equal old-ip new-ip) cc (cubic-new-cong)))
 
+  ;; Clamp negative srtt/rttvar before RFC 9002 RTT math so extreme samples cannot wrap 61-bit differences.
+  (def- sanitize-rtt-cc ((cc w/QCong)) -> w/QCong
+    (if (or (fx< (w/qcong-srtt cc) 0) (fx< (w/qcong-rttvar cc) 0))
+      (w/qcong-with-rttvar (w/qcong-with-srtt cc (w/imax 0 (w/qcong-srtt cc)))
+        (w/imax 0 (w/qcong-rttvar cc)))
+      cc))
+
+  ;; Increment HyStart++ sample counter, clamping negative values to 1 and saturating at 8 without 61-bit wrap.
+  (def- inc-rtt-samples ((n i64)) -> i64
+    (cond ((fx< n 0) 1) ((fx>= n 8) 8) (t (fx+ n 1))))
+
   ;; Update RFC 9002 RTT estimates and HyStart++ (RFC 9406) slow-start delay detector.
   (def cubic-rtt-update ((cc w/QCong) (sample i64)) -> w/QCong
-    (let* ((s (w/imax sample 1000))
+    (let* ((cc (sanitize-rtt-cc cc))
+           (s (w/imax sample 1000))
            (cc1 (w/rtt-update cc s))
            (mr0 (w/qcong-min-rtt cc1))
            (mr (if (or (fx<= mr0 0) (fx< s mr0)) s mr0))
@@ -121,7 +134,7 @@
         cc2
         (let* ((cm0 (w/qcong-curr-rtt-min cc2))
                (cm (if (or (fx<= cm0 0) (fx< s cm0)) s cm0))
-               (n (fx+ (w/qcong-rtt-samples cc2) 1)))
+               (n (inc-rtt-samples (w/qcong-rtt-samples cc2))))
           (if (fx< n 8)
             (w/qcong-with-rtt-samples (w/qcong-with-curr-rtt-min cc2 cm) n)
             (let* ((thresh (w/imax 4000000 (w/imin 16000000 (fx/ mr 8))))
@@ -155,7 +168,7 @@
     (let* ((cw (w/imax 0 (w/qcong-cwnd cc)))
            (ap (w/imax 0 acked))
            (ep0 (w/qcong-epoch-start cc))
-           (cc1 (if (fx> ep0 0) cc
+           (cc0 (if (fx> ep0 0) cc
                   (let* ((wm (w/qcong-w-max cc))
                          (orig (if (fx< cw wm) wm cw))
                          (kms (if (fx< cw wm) (cubic-k-ms wm) 0)))
@@ -164,6 +177,7 @@
                         (w/qcong-with-origin-point (w/qcong-with-epoch-start cc (w/imax 1 now)) orig)
                         kms)
                       cw))))
+           (cc1 (if (fx< (w/qcong-w-est cc0) 0) (w/qcong-with-w-est cc0 0) cc0))
            (t-ms (w/imax 0 (fx/ (w/fx-sat-sub now (w/qcong-epoch-start cc1)) 1000000)))
            (rtt-ms (w/imax 1 (fx/ (w/imax 0 (w/qcong-srtt cc1)) 1000000)))
            (wt (cubic-w-cubic (w/qcong-origin-point cc1) (w/qcong-k-ms cc1) (w/fx-sat-add t-ms rtt-ms)))
@@ -183,6 +197,7 @@
     (let* ((sz (w/imax 0 (w/qsent-size p)))
            (bif (w/qcong-with-bif cc (w/bif-release (w/qcong-bif cc) sz))))
       (cond
+        ((fx<= sz 0) bif)
         ((w/in-recovery-p (w/qsent-time p) (w/qcong-recovery cc)) bif)
         ((fx< (w/qcong-cwnd cc) (w/qcong-ssthresh cc))
          (let ((grow (if (fx> (w/qcong-css-rounds cc) 0) (w/imax 1 (fxshr sz 2)) sz)))
@@ -195,12 +210,13 @@
       (let* ((cw (w/imax 0 (w/qcong-cwnd cc)))
              (wlast (w/qcong-w-last-max cc))
              (wmax (if (fx< cw wlast) (w/mul-ratio cw 17 20) cw))
-             (ncw (w/loss-cwnd cw)))
+             (ncw (w/loss-cwnd cw))
+             (rec (w/imax (w/qcong-recovery cc) (w/imax sent-time now))))
         (w/qcong-with-css-rounds
           (w/qcong-with-epoch-start
             (w/qcong-with-w-last-max
               (w/qcong-with-w-max
-                (w/qcong-with-cwnd (w/qcong-with-ssthresh (w/qcong-with-recovery cc now) ncw) ncw)
+                (w/qcong-with-cwnd (w/qcong-with-ssthresh (w/qcong-with-recovery cc rec) ncw) ncw)
                 wmax)
               cw)
             0)
@@ -208,9 +224,13 @@
 
   ;; Paced burst cap (in packets) for a single 1-RTT flush based on available congestion window.
   (def cubic-burst-cap ((cc w/QCong)) -> i64
-    (if (fx> (w/qcong-probes cc) 0) 2
-      (let ((avail (w/imax 0 (w/fx-sat-sub (w/qcong-cwnd cc) (w/qcong-bif cc)))))
-        (if (fx>= avail 38400) 32 (w/imax 1 (fx/ (fx+ avail 1199) 1200))))))
+    (let ((cc (if (or (fx< (w/qcong-cwnd cc) 0) (fx< (w/qcong-bif cc) 0))
+                (w/qcong-with-bif (w/qcong-with-cwnd cc (w/imax 0 (w/qcong-cwnd cc)))
+                  (w/imax 0 (w/qcong-bif cc)))
+                cc)))
+      (if (fx> (w/qcong-probes cc) 0) 2
+        (let ((avail (w/imax 0 (w/fx-sat-sub (w/qcong-cwnd cc) (w/qcong-bif cc)))))
+          (if (fx>= avail 38400) 32 (w/imax 1 (fx/ (fx+ avail 1199) 1200)))))))
 
   ;; ==========================================================================
   ;; 3. RFC 9000 Section 5.1 / 9.5 Connection ID pool, rotation & retirement
@@ -223,14 +243,14 @@
   (struct QLocalCid (seq i64) (cid str))
 
   ;; Per-connection CID pool tracking active peer DCID seq, retire_prior_to watermark, bounded spare peer
-  ;; CIDs (max 8), active local SCIDs and pending endpoint routing table updates.
+  ;; CIDs (max 8), active local SCIDs, pending endpoint routing updates, and retired peer CID sequences.
   (struct QCids
     (active-seq i64) (retire-hi i64) (peer (list QPeerCid)) (local (list QLocalCid))
-    (local-max i64) (ep-reg (list str)) (ep-unreg (list str)))
+    (local-max i64) (ep-reg (list str)) (ep-unreg (list str)) (retired (map i64 bool)))
 
   ;; Initial CID pool seeded with the connection's initial local SCID at sequence number 0.
   (def cids-init ((scid str)) -> QCids
-    (make-qcids 0 0 nil (list (make-qlocalcid 0 scid)) 0 nil nil))
+    (make-qcids 0 0 nil (list (make-qlocalcid 0 scid)) 0 nil nil (map)))
 
   ;; True when cid matches any currently active local CID in xs.
   (def- local-has-loop ((xs (list QLocalCid)) (cid str)) -> bool
@@ -275,7 +295,7 @@
                (r (issue-local-loop secret start n nil (qcids-ep-reg cs) nil))
                (cs1 (make-qcids (qcids-active-seq cs) (qcids-retire-hi cs) (qcids-peer cs)
                       (append (qcids-local cs) (car r))
-                      (fx+ lmax n) (car (cdr r)) (qcids-ep-unreg cs))))
+                      (fx+ lmax n) (car (cdr r)) (qcids-ep-unreg cs) (qcids-retired cs))))
           (cons cs1 (cdr (cdr r)))))))
 
   ;; Remove local CID with sequence number seq, returning (remaining-reversed . retired-cid-or-empty).
@@ -296,13 +316,13 @@
               (rcid (cdr r)))
          (if (fx= (len rcid) 0) (cons cs 0)
            (cons (make-qcids (qcids-active-seq cs) (qcids-retire-hi cs) (qcids-peer cs) (car r)
-                   (qcids-local-max cs) (qcids-ep-reg cs) (cons rcid (qcids-ep-unreg cs)))
+                   (qcids-local-max cs) (qcids-ep-reg cs) (cons rcid (qcids-ep-unreg cs)) (qcids-retired cs))
                  0))))))
 
   ;; Clear pending endpoint registration/unregistration queues after flushing them to the endpoint actor.
   (def cids-clear-ep ((cs QCids)) -> QCids
     (make-qcids (qcids-active-seq cs) (qcids-retire-hi cs) (qcids-peer cs) (qcids-local cs)
-      (qcids-local-max cs) nil nil))
+      (qcids-local-max cs) nil nil (qcids-retired cs)))
 
   ;; True when peer CID sequence number seq is already stored in xs.
   (def- peer-has-seq ((xs (list QPeerCid)) (seq i64)) -> bool
@@ -310,6 +330,13 @@
       ((null xs) nil)
       ((fx= (qpeercid-seq (car xs)) seq) t)
       (t (peer-has-seq (cdr xs) seq))))
+
+  ;; True when cid is already present in xs under a different sequence number (RFC 9000 Section 19.15).
+  (def- peer-cid-conflict-p ((xs (list QPeerCid)) (seq i64) (cid str)) -> bool
+    (cond
+      ((null xs) nil)
+      ((and (equal (qpeercid-cid (car xs)) cid) (not (fx= (qpeercid-seq (car xs)) seq))) t)
+      (t (peer-cid-conflict-p (cdr xs) seq cid))))
 
   ;; Drop peer CIDs with seq < rhi, returning (kept . retired-seqs).
   (def- peer-retire-below ((xs (list QPeerCid)) (rhi i64) (kept (list QPeerCid)) (rseqs (list i64)))
@@ -320,41 +347,60 @@
           (peer-retire-below (cdr xs) rhi kept (cons (qpeercid-seq e) rseqs))
           (peer-retire-below (cdr xs) rhi (cons e kept) rseqs)))))
 
-  ;; Record a validated peer NEW_CONNECTION_ID(seq, ret, cid, tok), enforcing retire_prior_to and 8-entry cap.
-  ;; Sequence numbers already below the prior retire_prior_to watermark are ignored (no duplicate retires).
+  ;; Drop entries < rhi from the retired-seq map so retired seqs already covered by rhi do not accumulate.
+  (def- prune-retired-loop ((ks (list i64)) (rhi i64) (acc (map i64 bool))) -> (map i64 bool)
+    (if (null ks) acc
+      (let ((k (car ks)))
+        (prune-retired-loop (cdr ks) rhi (if (fx< k rhi) acc (put acc k t))))))
+
+  ;; Return a copy of retired-seq map m with all sequence numbers strictly below rhi removed.
+  (def- prune-retired-below ((m (map i64 bool)) (rhi i64)) -> (map i64 bool)
+    (prune-retired-loop (map-keys m) rhi (map)))
+
+  ;; Record a validated peer NEW_CONNECTION_ID(seq, ret, cid, tok), enforcing RFC 9000 Section 19.15
+  ;; (seq >= 1, 0 <= ret <= seq, 1..20B cid, 16B token, no duplicate CID against active or queued spares,
+  ;; no replay of retired seqs), retire_prior_to watermark (pruning retired entries < rhi), and 8-entry spare cap.
   ;; Returns (updated-cs . (active-dcid . retire-seqs-to-send)).
   (def cids-on-peer-new ((cs QCids) (cur-dcid str) (seq i64) (ret i64) (cid str) (tok str))
     -> (pair QCids (pair str (list i64)))
-    (let* ((old-rhi (qcids-retire-hi cs))
-           (rhi (w/imax old-rhi ret))
-           (aseq (qcids-active-seq cs)))
-      (cond
-        ((fx< seq old-rhi) (cons cs (cons cur-dcid nil)))
-        ((fx< seq rhi) (cons cs (cons cur-dcid (if (fx= seq aseq) nil (list seq)))))
-        (t
-         (let* ((pr (peer-retire-below (qcids-peer cs) rhi nil nil))
-                (kept (car pr))
-                (rseqs (cdr pr))
-                (add (and (not (fx= seq aseq)) (not (peer-has-seq kept seq)) (fx< (len kept) 8)))
-                (kept2 (if add (append kept (list (make-qpeercid seq cid tok))) kept)))
-           (if (and (fx< aseq rhi) (not (null kept2)))
-             (let ((nxt (car kept2)))
-               (cons (make-qcids (qpeercid-seq nxt) rhi (cdr kept2) (qcids-local cs)
-                       (qcids-local-max cs) (qcids-ep-reg cs) (qcids-ep-unreg cs))
-                     (cons (qpeercid-cid nxt) (cons aseq rseqs))))
-             (cons (make-qcids aseq rhi kept2 (qcids-local cs)
-                     (qcids-local-max cs) (qcids-ep-reg cs) (qcids-ep-unreg cs))
-                   (cons cur-dcid rseqs))))))))
+    (if (or (fx< seq 1) (fx< ret 0) (fx> ret seq)
+            (fx< (len cid) 1) (fx> (len cid) 20) (not (fx= (len tok) 16)))
+      (cons cs (cons cur-dcid nil))
+      (let* ((old-rhi (qcids-retire-hi cs))
+             (rhi (w/imax old-rhi ret))
+             (aseq (qcids-active-seq cs))
+             (ret-map0 (qcids-retired cs)))
+        (cond
+          ((or (fx< seq old-rhi) (has ret-map0 seq)) (cons cs (cons cur-dcid nil)))
+          ((or (and (not (fx= seq aseq)) (equal cid cur-dcid))
+               (peer-cid-conflict-p (qcids-peer cs) seq cid))
+           (cons cs (cons cur-dcid nil)))
+          (t
+           (let* ((ret-map (if (fx> rhi old-rhi) (prune-retired-below ret-map0 rhi) ret-map0))
+                  (pr (peer-retire-below (qcids-peer cs) rhi nil nil))
+                  (kept (car pr))
+                  (rseqs (cdr pr))
+                  (add (and (not (fx= seq aseq)) (not (peer-has-seq kept seq)) (fx< (len kept) 8)))
+                  (kept2 (if add (append kept (list (make-qpeercid seq cid tok))) kept)))
+             (if (and (fx< aseq rhi) (not (null kept2)))
+               (let ((nxt (car kept2)))
+                 (cons (make-qcids (qpeercid-seq nxt) rhi (cdr kept2) (qcids-local cs)
+                         (qcids-local-max cs) (qcids-ep-reg cs) (qcids-ep-unreg cs) ret-map)
+                       (cons (qpeercid-cid nxt) (cons aseq rseqs))))
+               (cons (make-qcids aseq rhi kept2 (qcids-local cs)
+                       (qcids-local-max cs) (qcids-ep-reg cs) (qcids-ep-unreg cs) ret-map)
+                     (cons cur-dcid rseqs)))))))))
 
-  ;; Pop the next unused spare peer CID for active migration (RFC 9000 Section 9.5), returning
-  ;; (updated-cs . (old-active-seq . new-dcid)), or nil when no unused peer CID is available.
+  ;; Pop the next unused spare peer CID for active migration (RFC 9000 Section 9.5), recording the retired
+  ;; active sequence number to block replay. Returns (updated-cs . (old-active-seq . new-dcid)), or nil.
   (def cids-pop-peer ((cs QCids)) -> (? (pair QCids (pair i64 str)))
     (let ((ps (qcids-peer cs)))
       (if (null ps) nil
         (let* ((nxt (car ps))
                (old-seq (qcids-active-seq cs))
+               (ret1 (if (fx> old-seq 0) (put (qcids-retired cs) old-seq t) (qcids-retired cs)))
                (cs1 (make-qcids (qpeercid-seq nxt) (qcids-retire-hi cs) (cdr ps) (qcids-local cs)
-                      (qcids-local-max cs) (qcids-ep-reg cs) (qcids-ep-unreg cs))))
+                      (qcids-local-max cs) (qcids-ep-reg cs) (qcids-ep-unreg cs) ret1)))
           (cons cs1 (cons old-seq (qpeercid-cid nxt)))))))
 
   ;; ==========================================================================
