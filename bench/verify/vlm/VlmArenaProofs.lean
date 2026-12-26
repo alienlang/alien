@@ -1,3 +1,5 @@
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
 /- AlienVLM Static VRAM Arena Safety Proofs (Init-only Lean 4, 0 sorry, 0 custom axioms).
    Mirrors the 256-byte aligned static single-slab planner in `ext/ml/vlm/vlm_planner.aln`
    and `ext/ml/vlm/vlm_arena_manifest.h` across Qwen2.5-VL (BF16/FP8) and SigLIP-SO400M-384.

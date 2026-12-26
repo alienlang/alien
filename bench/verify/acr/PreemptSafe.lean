@@ -1,3 +1,5 @@
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
 /- Wave 10A ACR inline preemption fast path, cold slow stub, post-RA machine-CFG
    preemption verifier and green-stack frame guard: formal verification models for
    the Alien Concurrent Runtime (ACR). Dependency-free Lean 4 (core Init only, no

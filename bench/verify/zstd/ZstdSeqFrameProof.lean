@@ -1,3 +1,7 @@
+-- @alien-proof: design-model-only
+-- Only some theorems in this file detect regressions in shipped .aln code.
+-- Mixed file, so it takes the weaker class. Theorems that name ZstdFrameExtracted definitions can catch a change there.
+-- Others, such as copy_chunk_doubling_equiv and seq_err5_pack_roundtrip, are about models written by hand in this file.
 -- Lean 4.36.0 (Init-only) proofs for RFC 8878 Zstandard sequence execution, repeat-offset
 -- machine, match-copy periodicity, DoS budgets, and frame/block header validation over
 -- `ZstdFrameExtracted`.

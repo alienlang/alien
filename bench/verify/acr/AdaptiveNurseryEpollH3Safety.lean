@@ -1,3 +1,5 @@
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
 /- Wave 14C ACR formal verification (Proof #17):
    1. Wave 13D adaptive slab-actor nursery lifecycle (`AdaptiveNurserySafety`):
       environment cap computation (`ALIEN_ACR_NURSERY_MAX`, 16 KiB rounding, `SLAB=0` disablement),

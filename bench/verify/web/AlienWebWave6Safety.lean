@@ -1,3 +1,5 @@
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
 /- AlienWeb + AlienMVC Wave 6 safety models for docs/ALIEN-WEB-WAVE6-DESIGN.md §6.2 (W6-M1 .. W6-M7).
    Init only (no Mathlib), 0 sorry, 0 admit, 0 custom axioms. These are abstract executable
    specifications of the pure decision cores, not extracted Alien code. Cryptographic primitives

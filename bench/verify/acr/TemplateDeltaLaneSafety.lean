@@ -1,3 +1,5 @@
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
 /- Wave 13C ACR formal verification (Proof #15): template-delta parked images (Wave 12D `d8a53c549`),
    hint-table non-ratchet and arena-cap termination (CI hotfix `38157f8bb`), and the lock-free
    native-main fan-in lane (`rt_acr_mlane_*`).

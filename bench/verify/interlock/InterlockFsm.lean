@@ -1,3 +1,7 @@
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
+-- run_interlock_verify_test.aln compares its table with interlock_fsm.aln here, a copy of the shipped example.
+-- EmbeddedKitProofs.lean relates the extracted example to this model.
 /- Generic hardware sensor-interlock finite state machine formalization (Init-only Lean 4).
    Models a safety-critical capability interlock where a sensitive hardware actuator/sensor can
    activate only while an independent status indicator is confirmed ON, thermal/hardware faults

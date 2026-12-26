@@ -1,3 +1,6 @@
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
+-- The shipped validators are separate .aln code that this file does not read.
 /-!
   bench/verify/tv/TvCheckReshape.lean -- Clean-Room H2-B Same-IR Origin-Map + Stuttering-Rank
   CFG Reshaping Validator & Genuine Two-Way Operational Equivalence Proof (Lean 4.36.0, Init-only).

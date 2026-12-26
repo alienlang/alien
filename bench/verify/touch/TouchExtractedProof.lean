@@ -1,11 +1,14 @@
--- @alien-proof: extracted
+-- @alien-proof: proof-of-unshipped
+-- Only some theorems in this file detect regressions in shipped .aln code.
+-- Mixed sources, so it takes the weaker class. proto_ids.aln and aot_arm64_enc.aln ship. lib/touch/layout_v2.aln is a
+-- copy of the C layout engine that no other shipped module imports.
 import TouchExtracted
 import AlienTypedPrelude
 
 /-
-  Formal safety and correctness proofs directly over shipped AlienTouch code
-  mechanically extracted by `alien-lean` from three production `lib/touch/*.aln`
-  modules (zero hand-transcribed models, Init-only Lean 4.36.0):
+  Formal safety and correctness proofs over AlienTouch code mechanically extracted by
+  `alien-lean` from three `lib/touch/*.aln` modules, two that ship and one copy
+  (zero hand-transcribed models, Init-only Lean 4.36.0):
     1. `lib/touch/proto_ids.aln`      -- Profile admission, scalar/string prop
        partition, default-value validity, permanent event hole 10, singleton
        app-level `AM_EV_LIFECYCLE`, native-view binding isolation, capability

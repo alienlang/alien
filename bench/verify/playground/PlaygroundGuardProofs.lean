@@ -1,3 +1,5 @@
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
 /-
   Formal safety proofs for AlienPic Full-Stack Wasm Playground on AlienOS:
     1. AlienDW dual-layer resource guard (`examples/alienpic/playground/wh_guard.aln`)

@@ -1,4 +1,7 @@
--- @alien-proof: extracted
+-- @alien-proof: proof-of-unshipped
+-- This file does not detect regressions in shipped .aln code.
+-- The extracted source is lib/browser/render_math.aln, a proof-only copy of expressions from the renderer.
+-- A separate gate, check-browser-render-extraction.aln, compares the copy with the shipped functions.
 /-
   BrowserRenderMath: universal Lean 4 theorems for the scalar rendering math and bounds kernels of
   lib/browser/render_math.aln, extracted by build/alien-lean into BrowserRenderMathExtracted.lean. That module is a proof

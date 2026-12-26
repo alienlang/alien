@@ -1,3 +1,4 @@
+-- @alien-proof: proof-of-extracted
 /-
   WsCheckedProof: Mechanically checked Lean 4.36.0 (Init-only, 0 sorry, 0 sorryAx)
   formal proofs for `lib/ws_checked.aln` (RFC 6455 WebSocket checked frame header,

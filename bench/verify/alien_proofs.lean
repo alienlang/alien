@@ -1,3 +1,6 @@
+-- @alien-proof: proof-of-unshipped
+-- This file does not detect regressions in shipped .aln code.
+-- The extracted source is bench/verify/verif_targets.aln, a benchmark workload.
 -- Universal Lean 4 kernel proofs directly over mechanically extracted pure Alien defs
 -- Verified with Lean 4 Init only: zero Mathlib, zero custom axioms, zero sorryAx.
 import alien_extracted

@@ -1,3 +1,6 @@
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
+-- The expected numbers are typed in by hand. Nothing reads them from the shipped planner.
 /- Executable differential check proving Lean 4 arena & config math matches
    `ext/ml/vlm/vlm_planner.aln` and `ext/ml/vlm/vlm_arena_manifest.h` across:
    - Qwen2.5-VL-7B (BF16, FP8-primary, FP8-dual)

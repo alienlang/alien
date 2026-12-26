@@ -1,3 +1,5 @@
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
 /- Abstract safety model for local ACR sessions, bounded channels, and
    one-shot session calls in `lib/acr_session.aln`.
 

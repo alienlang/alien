@@ -1,3 +1,5 @@
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
 /- Formal safety proofs for Alien-ML RecSys serving, PTX kernels, and sharded collectives:
    1. TBE & Jagged-HSTU CSR offset table invariants and `lib/ml/recsys_serve_pool.aln`
       bucket routing safety (monotone offsets, zero-OOB segment bounds, pairwise disjoint

@@ -1,3 +1,5 @@
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
 /- Wave 10A ACR byte-capped power-of-2 old-gen slab pool, per-worker magazines,
    split-VMA tracking and `--acr --lib` 0-byte teardown: formal verification models
    for the Alien Concurrent Runtime (ACR). Dependency-free Lean 4 (core Init only,

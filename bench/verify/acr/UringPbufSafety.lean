@@ -1,3 +1,5 @@
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
 /- Wave 8 ACR completion-based io_uring provided-buffer-ring, retirement spill,
    splice handoff, async SEND ordering, and ring disposal formal verification
    models for the Alien Concurrent Runtime (ACR). Dependency-free Lean 4

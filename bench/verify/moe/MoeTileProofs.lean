@@ -1,3 +1,5 @@
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
 /- Formal verification of AlienMoE parametric tile scheduling, padded offsets,
    binary-search tile-to-expert lookup, persistent grid coverage, W4A16
    group-128 & nibble layouts, whole-group-128 Split-K partitioning,

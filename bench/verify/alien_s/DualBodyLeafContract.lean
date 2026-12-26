@@ -1,3 +1,5 @@
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
 -- Clean-room Init-only Lean 4.36.0 universal specification for Alien's Dual-Body
 -- Verified Hardware-Leaf convention (docs/VERIFIED-HARDWARE-LEAVES.md):
 --   1. Exact single-tier dual-body dispatch (`DualBodyLeaf`) and sequential composition

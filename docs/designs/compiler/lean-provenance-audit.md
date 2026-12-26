@@ -72,9 +72,9 @@ A module comes from the files that its extraction reads. The checker takes them 
 Typed Alien-S files may end in `.als`. Every rule treats them like `.aln` files. When a source is renamed, its registration must name the new path in the same change. Its lockfile row and pin clauses then carry over. A copy under the other extension beside the old file does not count as a rename.
 
 - **Shipped:** `.aln` files under `src/`, `ext/` and `tools/`, and a module under `lib/` that shipped code imports or that is public library API for users. The `*_checked` codecs, `f32_math.aln` and the `lib/db/` feature modules are public API.
-- **Public API that no other shipped module imports** still ships, but say so: tests may import it, but a proof over it covers nothing that Alien itself runs.
+- **Public API that no other shipped module imports** still ships, but say so: tests may import it, but a proof over it covers nothing that Alien itself runs. The audit counts these files, and the count is in the [verification inventory](../../verification-and-security.md#complete-lean-4-verification-inventory).
 - **Not shipped:** `bench/`, `tests/`, fixtures, self-tests and spec mirrors.
-- **Not shipped: `examples/`.** An example shows how to use Alien. Users copy it, but no release package contains it. That holds for deployed examples such as the playground too. A proof over an example detects regressions in that example only.
+- **Not shipped: `examples/`.** An example shows how to use Alien. Users copy it, but no release package contains it. That holds for deployed examples such as the playground too. A proof over an example detects regressions in that example only. The files are listed under [Proofs over Code That Does Not Ship](#proofs-over-code-that-does-not-ship-26).
 - **Not shipped: reference models, mirrors and proof kernels, wherever they live.** Some modules under `lib/` restate or model other code so that `alien-lean` can extract it, and no other shipped module imports them. Changing the code they restate does not change them. The checker lists them in `mirror-manifest`. Drop a line there once shipped code imports the module.
 
 ### Ratchet
@@ -91,7 +91,7 @@ Typed Alien-S files may end in `.als`. Every rule treats them like `.aln` files.
 - **New files use the new tag names.**
 - **Evidence lines stay.** An `@alien-pins`, `@alien-diff-harness` or `@alien-extraction-check` line may go only with a role change, or when the file it names is gone and another line of its kind remains.
 - **Only the header of a debt file may change.** Its opening `--` comment lines are free. Every other byte must match, or the change must be a pruning.
-- **No conjunct disappears.** When a public statement changes in place, each old conjunct must still be there, or a changed one of its own must have all its names. A conjunct whose names also occur in the others counts too. A side of `<->` only stands for a side of `<->`. The same holds for the conjuncts of a local predicate behind the statement.
+- **No conjunct disappears.** When a public statement changes in place, each old conjunct must still be there, or a changed one of its own must have all its names. A conjunct whose names also occur in the others counts too. A side of `<->` only stands for a side of `<->`. The same holds for the conjuncts of a local predicate behind the statement when it is a plain definition. Inductive, recursive and `Bool` predicates are left to the reviewer.
 - **A support file only grows, unless a gate generates it again.** Nothing else compares it with code. A public theorem in a `support:*` file, except `support:negative`, may gain conjuncts and lose premises. In an equation, a string or a number other than 0 and 1 may take a new value, such as a new digest. The local definitions behind a statement stay as they are, apart from string constants. A file that `run_verify.aln` or `check-lean-extraction.aln` writes and compares as a whole follows the rules for bound proofs instead, whatever its role. In a file whose first part is generated, that holds for the first part.
 - **A support file is deleted or moved only with a record.** Without one, nothing would remember what it said, and a weaker file could take its name in the next push. Only `support:generated` modules may go freely, because their extraction writes them.
 - **Generated files fail closed.** The check fails when the banner names no known extraction mode, when it is not the first line, or when a tag contradicts it.
@@ -114,7 +114,7 @@ The text scan is only a fast early screen. It has been misled by qualified theor
 
 `--statement-links` loads the compiled module and takes each public theorem of a file that has an extracted tag or an `extract:*` role. It asks whether the statement reaches a definition of an extracted module that the file imports, directly or not, or of the inline block, following hand-written definitions. Extracted types, instances and proofs do not count.
 
-- **Each file needs at least one linked theorem.** Helper facts are allowed, but only the ones listed in `bench/verify/provenance/unlinked_theorems.txt`. The list must match what Lean says, line for line, and no line may be repeated. Until the tree has that file, the check only reports them.
+- **Each file needs at least one linked theorem.** Helper facts are allowed, but only the ones listed in [`unlinked_theorems.txt`](../../../bench/verify/provenance/unlinked_theorems.txt). The list must match what Lean says, line for line, and no line may be repeated.
 - **The list only shrinks.** The ratchet rejects a line that the trusted base does not have, unless the theorem moved with its file. So a new public theorem is linked, or it is made `private`.
 - **No file is left out.** `--verify-acr-file` runs the check on the module it has just compiled. `make verify-provenance` judges every other proof: all those for which [`rv_mk_wiring.aln`](../../../bench/verify/rv_mk_wiring.aln) finds no such call that always runs. When it is unsure, the proof is judged again. The ratchet fails when that line is missing from the Makefile.
 - **Every proof over extracted code is compiled in full.** `unverified` leaves out the proofs that a command of `make verify` surely passes to `--verify-acr-file`, by name or on the list of `tests/crypto/run_verify_crypto.aln`. It compiles all others with their proofs, and Lean must find no `sorry` and no axiom beyond its three standard ones. So a forgotten Makefile line cannot hide a false theorem. Only the generated theorems of extracted modules are skipped (`debug.proofAsSorry`). Abstract and pinned models are not compiled here.
@@ -129,7 +129,8 @@ Lean can show that a statement never reaches extracted code, but not that a stat
 - **A gratuitous mention.** `demoVal = demoVal /\ handStep n > n` names extracted code and says nothing about it. Mutate the shipped source, extract it again and see whether Lean rejects the theorem.
 - **A mixed file that was tagged before these rules.** The checker does not compare existing theorems with each other. Two files that their owner has not corrected yet are listed in `overclaimed-manifest` and counted as abstract models.
 - **A changed statement of a bound proof.** Shipped code changes, and its theorems change with it. A new bound, value or premise with the same names is accepted, and a reviewer has to compare the two statements.
-- **A mirror under `lib/` that is not on the list.** Whether a module is a model or public API is a judgment. A listed mirror stays one under either extension and in any topic folder. When it moves elsewhere, its line moves in the same push, and a line without its file fails.
+- **A local predicate that cannot be unfolded.** The conditions of an inductive, recursive or `Bool` predicate can change without a record, for example when a constructor loses a premise. A reviewer has to compare them.
+- **A mirror under `lib/` that is not on the list.** Whether a module is a model or public API is a judgment. The audit only counts the ones that no other shipped module imports. A listed mirror stays one under either extension and in any topic folder. When it moves elsewhere, its line moves in the same push, and a line without its file fails.
 - **A source that a check hides.** The checker reads the paths that an extraction script names. A script that builds a path at run time can read another file, and only running it shows that.
 
 ### Checks per Tier
@@ -158,14 +159,15 @@ Lean can show that a statement never reaches extracted code, but not that a stat
 
 ## Snapshot Inventory Summary
 
-- **`--provenance-audit`** scans `bench/verify/` and `lib/`: 446 Lean files, including 157 generated files
-  and preludes, two support libraries and tactics, and 14 negative fixtures.
-  - Of 273 proof files, 140 carry `extracted`, 5 carry `pinned-model` and 22 carry `design-spec`.
-  - The 106 untagged legacy files comprise 23 extracted, 10 pinned and 73 unpinned files. No tags are invalid.
-- **[Proof value](../../../bench/verify/audit_proof_value.aln)** covers 448 Lean files, including the U64
-  benchmark and diffusion driver outside those two trees. This structural audit records 160 quarantined
-  extracts, 178 support files and 110 debt files. No claims qualify for Tier A, Tier B-TV or Tier B-DIFF.
-  It reports 21 resource overrides across 14 files.
+- **Current `--provenance-audit` snapshot:** `467` files. Print it with `build/alien-run --lib-dir lib bench/verify/run_verify.aln --provenance-audit`, which fails when one of these three lines is stale.
+  - `166` generated: `110` `extracted-typed`, `46` `extracted-boxed`, `10` preludes and certificates. `2` support libraries. `14` negative fixtures.
+  - `285` proof files: `135` `proof-of-extracted`, `26` `proof-of-unshipped`, `5` `pinned-model`, `117` `design-model-only`, `2` support proofs. None is untagged or invalid. The counts include files that still use the older names.
+  - The two support proofs are `bench/verify/os/net/AlienOsWlCert.lean` and `bench/verify/vault/AlienOsVaultCert.lean`. They check demo policies that are copied by hand, have a `support:*` role, and are not counted as bound.
+- **Theorem counts by class** live in the [verification inventory](../../verification-and-security.md#complete-lean-4-verification-inventory). The same audit fails when they are stale.
+- **[Proof value](../../../bench/verify/audit_proof_value.aln)** covers 469 Lean files, including the U64
+  benchmark and diffusion driver outside those two trees. This structural audit records 172 quarantined
+  extracts, 187 support files and 110 debt files. No claims qualify for Tier A, Tier B-TV or Tier B-DIFF.
+  It reports 20 resource overrides across 13 files.
 - **[Extraction manifest](../../../bench/verify/check-lean-extraction.aln)**: `--check-manifest` reports
   155 checks covering all registered extraction targets.
 - **AlienOS `--typed` Extracted Proof Migration (Waves 1 & 2)**:
@@ -173,14 +175,12 @@ Lean can show that a statement never reaches extracted code, but not that a stat
   - **Wave 2** added 4 `--typed` generated modules (`OsFsWireTypedExtracted.lean`, `OsBootKeystoreTypedExtracted.lean`, `OsIpcCapTypedExtracted.lean`, `OsNetHardeningTypedExtracted.lean`; 136 auto `*_aval_bridge` theorems) and 4 `-- @alien-proof: extracted` suites (`OsFsWireTypedProofs` `FSW1..FSW14`, `OsBootKeystoreTypedProofs` `BK1..BK15`, `OsIpcCapTypedProofs` `IC1..IC15`, `OsNetHardeningTypedProofs` `NHT1..NHT14`; 194 public / 309 total, `0 sorry`, 100% `#print axioms` audited).
   - Combined `bench/verify/os/typed_extract/` totals: 14 files (7 generated + 7 proof suites), 273 public theorems (172 generated + 101 handwritten) / 445 total theorems across 14 canonical `lib/os/*.aln` production modules + `os_spec_extract.aln`.
   - Audited the 9 targeted Layer-0, SMP, Flash-Journal, and Vault modules: `AlienOSModel.lean` stays `pinned-model`; `CapProofs`/`FrameProofs`/`IpcProofs`/`MovePageProofs`/`KernelInvariants`/`OsFsFlashJournalSafety`/`ConcurrentSmpProofs`/`OsVaultLockDag` stay `design-spec` (abstract state-machine/weak-memory/DAG specs; `ConcurrentSmpProofs.lean` blocked on `alien-lean --alien-s` `fence-rw` lowering).
-- **Original 318-file baseline breakdown** (kept below for per-domain burn-down tracking): `318` `.lean` files (`94` exempt generated outputs/preludes, `14` negative fixtures, `210` audited proof files).
+- **Original 318-file baseline breakdown** (kept for history): `318` `.lean` files (`94` exempt generated outputs/preludes, `14` negative fixtures, `210` audited proof files).
   - **OS/XR domain totals after Wave 2**: `64` extracted (`63` tagged `-- @alien-proof: extracted`, including all 7 `bench/verify/os/typed_extract/*TypedProofs.lean` suites, + `1` untagged `EmbeddedKitProofs.lean`), `1` tagged `pinned-model` (`AlienOSModel.lean`), `14` tagged `design-spec`, `1` untagged (`InterlockFsm.lean`); **0 untagged** in `os/`, `os/typed_extract/`, `os_net_extract/`, `vault/`, `whole_v2..4/`, and `audio_rt/`.
 
-## Currently Extracted Proof Files (103 in Baseline Breakdown)
+## Extracted Proof Files in the Baseline Breakdown (103)
 
-The baseline breakdown includes the seven AlienOS `--typed` suites: 69 tagged `extracted` files and
-34 untagged files. See the [live inventory](#snapshot-inventory-summary) for current counts.
-Each entry names a proof file and its imported module, with the extraction check per group.
+The original baseline's extracted proofs plus the 7 AlienOS `--typed` suites. All of them are tagged. This list records which module each proof imports, not its class: see [mixed files](#mixed-files-12) and [proofs over code that does not ship](#proofs-over-code-that-does-not-ship-26). Entries read proof file (imported extracted module), with the extraction check per group.
 
 - **Core/ACR & Compiler** (10 files)
   - `bench/verify/alien_proofs.lean` (`alien_extracted`); check: [`bench/verify/run_verify.aln`](../../../bench/verify/run_verify.aln) (live `alien-lean` Workload 5 extraction)
@@ -196,9 +196,9 @@ Each entry names a proof file and its imported module, with the extraction check
   - Checked by `bench/verify/crypto/check-*-extraction.aln` (8 scripts): `bench/verify/crypto/AesCtExtractedProof.lean` (`AesCtExtracted`), `bench/verify/crypto/ChaChaGhashExtractedProof.lean` (`ChaChaGhashExtracted`), `bench/verify/crypto/Field25519ExtractedProof.lean` (`Field25519Extracted`), `bench/verify/crypto/MlDsaNttExtractedProof.lean` (`MlDsaNttExtracted`)
   - `bench/verify/crypto/MlKemNttExtractedProof.lean` (`MlKemNttExtracted`), `bench/verify/crypto/NoiseExtractedProof.lean` (`NoiseExtracted`), `bench/verify/crypto/P256ExtractedProof.lean` (`P256Extracted`), `bench/verify/crypto/Poly1305ExtractedProof.lean` (`Poly1305Extracted`)
   - `bench/verify/crypto/Scalar25519ExtractedProof.lean` (`Scalar25519Extracted`), `bench/verify/crypto/TlsQuicKeyScheduleExtractedProof.lean` (`TlsQuicKeyScheduleExtracted`), `bench/verify/crypto/TlsSansIoExtractedProof.lean` (`TlsSansIoExtracted`)
-- **OS/XR** (64 files: 63 tagged `-- @alien-proof: extracted`, 1 untagged in `interlock`)
+- **OS/XR** (64 files, all tagged)
   - `bench/verify/audio_rt/AdspHelpers.lean`: inline `-- BEGIN EXTRACTED` / `-- END EXTRACTED` block; check: `Makefile` `verify-audio-rt` (`alien-lean --roots` byte-check)
-  - `bench/verify/interlock/EmbeddedKitProofs.lean` (untagged; `DspSignalExtracted`, `InterlockExtracted`, `Crc8FrameExtracted`, `PowerBudgetExtracted`); check: `Makefile` `verify-interlock` (`tests/os/run_interlock_verify_test.aln`)
+  - `bench/verify/interlock/EmbeddedKitProofs.lean` (`DspSignalExtracted`, `InterlockExtracted`, `Crc8FrameExtracted`, `PowerBudgetExtracted`); check: `Makefile` `verify-interlock` (`tests/os/run_interlock_verify_test.aln`)
   - Checked by [`bench/verify/os/os_spec_extract.aln`](../../../bench/verify/os/os_spec_extract.aln) + `bench/verify/run_verify.aln` (38 files):
     - `bench/verify/os/ui/AlienOsDesktopEndToEnd.lean` (`OsUiAccessExtracted`, `OsUiHwSmExtracted`, `OsUiProtoSmExtracted`, `OsUiMediaSmExtracted`, `OsUiCompositorExtracted`, `OsUiSessionSmExtracted`), `bench/verify/os/net/AlienOsWlCert.lean` (`OsNetWlExtracted`)
     - `bench/verify/os/OsAccessObligations.lean`, `bench/verify/os/OsAccessSafety.lean` (`OsAccessExtracted`); `bench/verify/os/OsBootAccessObligations.lean`, `bench/verify/os/OsBootAccessSafety.lean` (`OsBootAccessExtracted`)
@@ -245,29 +245,80 @@ Each entry names a proof file and its imported module, with the extraction check
   in [`proof_value.lock`](../../../bench/verify/proof_value.lock). That is a structural result, not per-claim
   production coverage.
 
-## Currently Pinned-Model Proof Files (15)
+## Mixed Files (12)
 
-These files pair hand-written models with live pins, an elaborated obligation manifest or a differential harness
-(5 tagged `-- @alien-proof: pinned-model`, 10 untagged legacy).
+These files hold theorems over extracted code beside theorems about hand-written copies of shipped behavior, so they count as abstract models. To count the bound part again, bind the listed theorems to an extracted definition. All of them keep their extraction checks.
 
-- **ACR** (1 file: tagged `-- @alien-proof: pinned-model`): [`bench/verify/acr/ChaseLevDequeSafety.lean`](../../../bench/verify/acr/ChaseLevDequeSafety.lean).
+- `bench/verify/zstd/ZstdFseHuffProof.lean`, `bench/verify/typed_pilot/ZstdFseTypedPilot.lean`: the same 51 theorems, among them `canonical_ranks_disjoint` and `quad4_u32_pair_exact` over formulas in the proof file.
+- `bench/verify/zstd/ZstdSeqFrameProof.lean`: match-copy models such as `copyMatchBytewise`.
+- `bench/verify/privacy/PrivacySafety.lean`: `P10a` to `P10d` over `ErasureModelState`.
+- `bench/verify/swiss_map/SwissMapProof.lean`: `simd16_eq_mask_exact` over a model of the SIMD mask builtin.
+- `bench/verify/vault/OsVaultPqSafety.lean`: `PQ11a` and `PQ11b` over `VoteLogState`.
+- `bench/verify/vault/OsVaultObligations.lean`: `Obl_LockDag` over the hand-written lock graph.
+- `bench/verify/whole_v2/OsWholeSystemSafetyV2.lean`, `bench/verify/whole_v3/OsWholeSystemSafetyV3.lean`, `bench/verify/whole_v4/OsWholeSystemSafetyV4.lean`: mask theorems over constants copied from the shipped role masks.
+- `bench/verify/os/net/OsNetWlV4CompSafety.lean`: 18 `VLT_BLE_*` and `BOOT_WL4_*` theorems over models of `lib/os/vault_ble_bridge.aln` and `lib/os/boot_wl_v4_policy.aln`. Its header still says `extracted`.
+- `bench/verify/os/OsCapstoneBridge.lean`: 7 theorems over `a64FloorSelect`, `A64DomSlot` and policy tables. Its header still says `extracted`.
 
-- **ML/GPU** (9 files, including three `diff_planner_check.lean` harnesses)
-  - [`PureAlnGpuSm90aProofs.lean`](../../../bench/verify/ml/PureAlnGpuSm90aProofs.lean): live constants and [differential bridge](../../../tests/ml/pure_aln_gpu_sm90a_bridge_test.aln).
-  - `bench/verify/dw_gpu/DwArenaProofs.lean`: covered by `bench/verify/dw_gpu/diff_planner_check.lean` (itself a live differential planner check, `rfl`)
-  - `bench/verify/train/TrainArenaProofs.lean`, `bench/verify/train/TrainLoraGrpoProofs.lean`: covered by `bench/verify/train/diff_planner_check.lean` (itself a live differential planner check, `rfl`)
-  - `bench/verify/vlm/VlmArenaProofs.lean`, `bench/verify/vlm/VlmGeometryProofs.lean`: 3-way live conformance via `bench/verify/vlm/check_vlm_conformance.aln` + `bench/verify/vlm/diff_planner_check.lean` (itself a live differential planner check, `rfl`, + `check_vlm_conformance.aln`)
-- **OS/XR** (1 file: tagged `-- @alien-proof: pinned-model`)
+## Proofs over Code That Does Not Ship (26)
+
+Files marked "old tag" still say `extracted`. The checker derives their class from the source.
+
+- **Examples** (4 files)
+  - `bench/verify/alien_s/A64HalRefinementProofs.lean`: `examples/alien_os/unified_a64/a64_hal_leaves.aln`
+  - `bench/verify/interlock/EmbeddedKitProofs.lean`: `dsp_signal.aln`, `interlock_fsm.aln`, `crc8_frame.aln` and `power_budget.aln` under `examples/wasm_embedded/`
+  - `bench/verify/os/extract/UnifiedRefinementProofs.lean`: `examples/alien_os/unified_x64/` (old tag). `OsCapstoneBridge.lean` has the same source and is listed above.
+  - `bench/verify/playground/WhGuardBudgetProofs.lean`: `examples/alienpic/playground/wh_guard.aln` (old tag)
+- **Benchmarks, tests, fixtures and spec mirrors** (10 files)
+  - `bench/verify/alien_proofs.lean`: `bench/verify/verif_targets.aln`
+  - `bench/verify/alien_s/AlienFsS2Proofs.lean`: `bench/alien_os/alienfs_s2_leaves.aln`
+  - `bench/verify/alien_s/IsrAtomicsProofs.lean`: `bench/verify/alien_s/isr_atomics_fixture.aln`
+  - `bench/verify/os/extract/S1RefinementProofs.lean`: `tests/alien_s_os_selftest.aln` (old tag)
+  - `bench/verify/os/typed_extract/OsSpecTypedProofs.lean`: `bench/verify/os/os_spec_extract.aln` (old tag)
+  - `bench/verify/ml_mobile/MlMobileQuantProofs.lean`, `bench/verify/ml_mobile/MlMobileLayoutProofs.lean`: `bench/verify/ml_mobile/verify_quant.aln` and `bench/verify/ml_mobile/verify_layout.aln` (old tag), which restate the bounds of the shipped kernels. Their `.pins` still compare constants with the shipped code. Another 34 of their theorems are about formulas written by hand.
+  - `bench/verify/ml_mobile/MlMobileControlProofs.lean`: `bench/verify/ml_mobile/verify_control.aln` (old tag), projections of the shipped sampler and guards. Its vector gate replays them on native code.
+  - `bench/verify/ml_mobile/MlMobilePlanProofs.lean`, `bench/verify/ml_mobile/MlMobileVisionTypedProofs.lean`: `bench/verify/ml_mobile/verify_plan.aln` and `bench/verify/ml_mobile/verify_vision.aln` (old tag), projections with their own `.pins`. The replays compare them with the native code.
+- **Reference models and mirrors in the library** (12 files)
+  - `bench/verify/audio_rt/AdspHelpers.lean`: `lib/audio_rt/voice_alloc.aln`, which calls itself a reference model
+  - `bench/verify/browser/BrowserRenderMath.lean`: `lib/browser/render_math.aln`
+  - `bench/verify/game/GameProofs.lean`: 14 of its 21 source modules, such as `lib/game/android_jni_guard.aln`
+  - `bench/verify/touch/TouchExtractedProof.lean`: `lib/touch/layout_v2.aln`
+  - `bench/verify/vault/OsVaultStateSafety.lean`, `bench/verify/vault/OsVaultExtSafety.lean`, `bench/verify/vault/OsVaultV2StateSafety.lean`: `lib/os/vault_sm.aln`, `lib/os/vault_ext_access.aln`, `lib/os/vault_v2_sm.aln`
+  - `bench/verify/os/ui/OsUiHwSmSafety.lean`, `bench/verify/os/ui/OsUiCompositorSafety.lean`, `bench/verify/os/ui/AlienOsDesktopEndToEnd.lean`: `lib/os/ui_hw_sm.aln`, `lib/os/ui_comp_sm.aln` (old tag)
+  - `bench/verify/os/net/OsNetFreestandingBridge.lean`: `lib/os/net_freestanding.aln` (old tag)
+  - `bench/verify/os/typed_extract/OsBootKeystoreTypedProofs.lean`: `lib/os/vault_sm.aln` beside two shipped modules (old tag)
+
+## Pinned-Model Proof Files (5)
+
+Each file pairs a handwritten model with a `.pins` manifest that the checker runs, a live comparison, or both.
+
+- **ACR** (1 file): [`bench/verify/acr/ChaseLevDequeSafety.lean`](../../../bench/verify/acr/ChaseLevDequeSafety.lean), compared by `bench/verify/acr/check-chaselev-layout.aln`
+- **ML/GPU** (1 file)
+  - `bench/verify/ml/PureAlnGpuSm90aProofs.lean`: `bench/verify/ml/PureAlnGpuSm90aProofs.pins` + `tests/ml/pure_aln_gpu_sm90a_bridge_test.aln`
+- **OS/XR** (1 file)
   - `bench/verify/os/AlienOSModel.lean`: `bench/verify/os/AlienOSModel.pins` (8 live `lib/os/sys.aln` `os-right-*` constants + whole-prefix SHA-256) + `tests/run_os_formal_test.aln` (40-case live `lib/os/ref.aln` `ref-cap-derive`/`ref-cap-revoke` <-> Lean 4 `AlienOSModel.lean` `#eval` differential parity + real `cap_derive` escalation source-mutant kill)
-- **Mobile/Web/DB** (4 files; `DbMobileProofs.lean` and `verify_touch_theorems.lean` tagged `-- @alien-proof: pinned-model`)
+- **Mobile/Web/DB** (2 files)
   - `bench/verify/db_mobile/DbMobileProofs.lean`: `bench/verify/db_mobile/DbMobileProofs.pins` + `bench/verify/db_mobile/check-db-mobile-vectors.aln`; `lib/touch/verify_touch_theorems.lean`: `lib/touch/verify_touch_theorems.pins` + `tests/touch/test_wave1c_verify.aln`
-  - `bench/verify/web/AlienWebWave7Safety.lean`, `bench/verify/web/AlienWebWave8Safety.lean`: `bench/verify/web/AlienWebWave7Safety.pins` / `bench/verify/web/AlienWebWave8Safety.pins` + generated differential vectors
 
-## Tagged Design-Spec Proof Files (17)
+### Files That Looked Pinned and Are Not
 
-This list covers the 17 files outside `bench/verify/crypto/`. The repo-wide snapshot also counts nine files in that directory.
+Earlier versions of this page listed these as pinned. Their evidence does not hold, so they carry `design-model-only`:
 
-Explicitly tagged `-- @alien-proof: design-spec`: they formalize abstract protocol, architecture, or model-level security specifications rather than extracted `.aln` implementations or runtime-pinned hardware models.
+- `bench/verify/web/AlienWebWave7Safety.lean`, `bench/verify/web/AlienWebWave8Safety.lean`: the `.pins` files hash only the Lean file itself. The vectors are generated from `tests/web/w7_vectors.sexp` and `tests/web/w8_vectors.sexp`, but no test replays them on the shipped code. The runtime suite that the Wave 7 vector file names was never added.
+- `bench/verify/dw_gpu/DwArenaProofs.lean`, `bench/verify/train/TrainArenaProofs.lean`, `bench/verify/train/TrainLoraGrpoProofs.lean`, `bench/verify/vlm/VlmArenaProofs.lean`, `bench/verify/vlm/VlmGeometryProofs.lean`: each `diff_planner_check.lean` compares against numbers typed in by hand. The `train` and `vlm` checks do not import the proofs and define their own copy of the arithmetic.
+
+Some models are compared with live code by a gate that the provenance checker cannot confirm. They also take the weaker class, and their headers name the gate:
+
+- `bench/verify/alien_opt_rules.lean`: `run_verify.aln` compares its law table with the rules that `alien-opt` prints, and `--core-diff` compares the laws with the optimizer on small inputs.
+- `bench/verify/alien_security_invariants.lean`: `run_verify.aln` compares its seccomp filter with the runtime source and with the installed filter, and nothing else.
+- `bench/verify/alien_compiler_proofs.lean`, `bench/verify/alien_macro_proofs.lean`: `run_verify.aln --core-diff` compares the IR range checks and the binder names with the compiler on a few inputs. See [bounded comparisons](../../verification-and-security.md#bounded-core-model-comparisons).
+- `bench/verify/ml/PureAlnGpuProofs.lean`: `tests/ml/gpu/pure_aln_gpu_bridge_test.aln` compares some of its functions on fixed inputs. A change to `smem-optin-ok-p` in `lib/ml/gpu_verify_v2.aln` passes that test.
+- `bench/verify/diffusion/DiffusionProofs.lean`: `make verify-diffusion` compares the slab planner only when a host build exists.
+- `bench/verify/interlock/InterlockFsm.lean`: its test compiles a copy of the shipped example.
+- `bench/verify/tv/`: tests run the definitions on compiler output.
+
+## Design Models That Were Already Tagged (16)
+
+These files still use the old name `design-spec`. They formalize abstract protocol, architecture, or model-level security specifications rather than extracted `.aln` implementations or runtime-pinned hardware models.
 
 - **OS/XR** (14 files)
   - Abstract specs over pinned `AlienOSModel`, with guards extracted in `OsRefKernelTypedProofs.lean` (live `lib/os/sys.aln` + `lib/os/vfs.aln`) and `OsSpecTypedProofs.lean` (Layer-0 spec-mirror from `bench/verify/os/os_spec_extract.aln`):
@@ -288,9 +339,9 @@ Explicitly tagged `-- @alien-proof: design-spec`: they formalize abstract protoc
 - **Translation validation** (1 file): [`TvElfObj.lean`](../../../bench/verify/tv/TvElfObj.lean).
 - **Core/ACR** (1 file): `bench/verify/acr/LifecycleWave2Safety.lean`: Issue #7 Wave 2 ACR lifecycle design models with negative controls (atomic spawn-link no-orphan and exit-reason propagation, amortized dead-watcher monitor sweep bound with descriptor-keyed registration identity, node creation epoch non-aliasing, packed (epoch, id) allocation with check-and-insert publication, per-actor node overflow isolation without byte-budget reservation)
 
-## Currently Unpinned Legacy Hand-Written Models & Design-Specs (82)
+## Burn-Down Targets for Unbound Models (82)
 
-Grouped by owning Domain Sub-Orchestrator with each file's target burn-down tier (`extracted` for pure `.aln` logic, `pinned-model` for runtime/C11/hardware/GPU models, `design-spec` for abstract protocol/math/architecture theorems); parentheses give the rationale.
+Every file here outside `bench/verify/crypto/` is now tagged `design-model-only`. The tier listed is the target after someone binds the model to code: `extracted` for pure `.aln` logic, `pinned-model` for runtime, C11, hardware and GPU models. Files listed under `design-spec` are abstract by intent. Parentheses give the rationale.
 
 ### Core/ACR & Compiler (44 files: 7 `extracted`, 27 `pinned-model`, 10 `design-spec`)
 
@@ -327,15 +378,12 @@ Grouped by owning Domain Sub-Orchestrator with each file's target burn-down tier
 - **`design-spec`** (abstract): `bench/verify/dw_gpu/DwRelSemanticsProofs.lean` (relational operator equivalence), `bench/verify/fsm/AlienFSM/Audit.lean` (axiom-audit aggregator over `AlienFSM.{Spec,Bitmask,RollbackSpeculative}`), `bench/verify/fsm/AlienFSM/Spec.lean` (DPDA, VocabTrie)
   - `bench/verify/ml/SpecDecodeProofs.lean` (speculative decoding acceptance distribution), `bench/verify/serve_scale/TpCollectiveProtocolProofs.lean` (multi-GPU TP collective protocol safety)
 
-### OS/XR Remaining Legacy Backlog (1 file in `interlock`; 0 untagged in `os/`, `os_net_extract/`, `vault/`, `whole_v2..4/`, `audio_rt/`)
+### OS/XR (all files tagged)
 
-- All 67 proof files across `bench/verify/os/` (52), `bench/verify/os_net_extract/` (3), `bench/verify/vault/` (9), and `bench/verify/whole_v2..4/` (3) are explicitly tagged with `-- @alien-proof:`:
-  - 55 `extracted` (incl. `bench/verify/os_net_extract/OsNet{Hardening,WlSm,WlV4Sm}ExtractionProofs.lean`); 1 `pinned-model` (`AlienOSModel.lean` + `AlienOSModel.pins`).
-  - 11 `design-spec`: `CapProofs.lean`, `FrameProofs.lean`, `IpcProofs.lean`, `MovePageProofs.lean`, `KernelInvariants.lean`, `ConcurrentSmpProofs.lean`, `OsFsFlashJournalSafety.lean`, `OsNetHardeningSafety.lean`, `OsNetWlSmSafety.lean`, `OsNetWlV4SmSafety.lean`, `OsVaultLockDag.lean`.; `OsAccessSafety.lean` has a pre-existing `AValModel` synthesis error on `main` tracked separately.
-- The 4 `audio_rt` files are explicitly tagged (`AdspHelpers.lean` `extracted`; `Adsp{Phase2,Phase3,Wave345}.lean` `design-spec`).
-- Only untagged unpinned OS/XR file: `bench/verify/interlock/InterlockFsm.lean`, target `design-spec` (abstract sensor-interlock FSM reference spec refined by `EmbeddedKitProofs.lean`).
+- Every proof file under `bench/verify/os/`, `bench/verify/os_net_extract/`, `bench/verify/vault/`, `bench/verify/whole_v2..4/` and `bench/verify/audio_rt/` has a tag. The tag in the file and the audit give its class.
+- `bench/verify/interlock/InterlockFsm.lean`, abstract by intent (abstract sensor-interlock FSM reference spec refined by `EmbeddedKitProofs.lean`).
 
-### Mobile/Web/DB Remaining Legacy Backlog (6 files: 5 `extracted`, 1 `pinned-model`, 0 `design-spec`)
+### Mobile/Web/DB (6 files: 5 `extracted`, 1 `pinned-model`, 0 `design-spec`)
 
 - `bench/verify/browser/verify_sec_theorems.lean` (tagged `design-spec`) and `lib/touch/verify_touch_theorems.lean` (tagged `pinned-model`) are listed above.
 - **`extracted`** (pure `.aln`): `bench/verify/db/AlienDbSafety.lean` (AlienDB MVCC/WAL/AQL; partial extraction in `AlienDbExtractedProof.lean`), `bench/verify/dw/DwOptProofs.lean` (AlienDW query optimizer, pushdown rules)

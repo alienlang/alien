@@ -1,3 +1,6 @@
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
+-- The expected numbers are typed in by hand. Nothing reads them from the shipped planner.
 /-
   AlienDW-GPU Pure-Kernel Planner Preset Checks (rfl, 0 sorry, 0 native_decide).
   Matched byte-for-byte against C `dw_compute_plan_inline` and Pure-Alien `dw_gpu_planner.aln`.

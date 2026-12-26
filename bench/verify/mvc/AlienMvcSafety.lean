@@ -1,3 +1,5 @@
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
 /- AlienMVC safety models for docs/ALIEN-MVC-DESIGN.md §9 (M1–M6).
    Init only. These are abstract executable specifications, not extracted Alien code.
    Escaping, decoding, authentication, atomic DB commits and broker mailbox serialization

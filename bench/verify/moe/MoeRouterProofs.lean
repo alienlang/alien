@@ -1,3 +1,5 @@
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
 /- Formal verification of AlienMoE deterministic total-order Top-K routing
    (`ext/ml/moe/amoe_router.cuh` and `ext/ml/moe/amoe_common.cuh`).
 

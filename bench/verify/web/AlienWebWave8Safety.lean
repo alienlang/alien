@@ -1,4 +1,7 @@
 -- ALIEN-WAVE8-SAFETY-FILE v1
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
+-- Its vectors come from tests/web/w8_vectors.sexp. No test in the tree replays those vectors on the shipped code.
 /- AlienWeb + AlienMVC Wave 8 safety models (W8-M1 .. W8-M5).
    Init only (no Mathlib, no Std, zero external imports), Lean 4.36.0 pinned by
    `bench/verify/web/AlienWebWave8Safety.pins`, 0 sorry, 0 admit, 0 custom axioms, zero warnings under `lean -DwarningAsError=true`, explicit `#print axioms` after

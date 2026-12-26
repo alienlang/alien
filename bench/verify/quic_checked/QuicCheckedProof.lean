@@ -1,3 +1,4 @@
+-- @alien-proof: proof-of-extracted
 /-
   QuicCheckedProof: Mechanically checked Lean 4.36.0 (Init-only, 0 sorry, 0 sorryAx)
   formal proofs for `lib/quic_checked.aln` (RFC 9000 QUIC v1/v2 varint 62-bit limb

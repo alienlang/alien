@@ -1,3 +1,4 @@
+-- @alien-proof: proof-of-extracted
 /-
   Tls13CheckedProof: Mechanically checked Lean 4.36.0 (Init-only, 0 sorry, 0 custom axioms) formal proofs for
   `lib/tls13_checked.aln` (RFC 8446 TLS 1.3 record-layer, handshake-framing, context-aware structured extensions,

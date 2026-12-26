@@ -1,4 +1,6 @@
--- @alien-proof: extracted
+-- @alien-proof: proof-of-unshipped
+-- This file does not detect regressions in shipped .aln code.
+-- The extracted source is lib/os/vault_ext_access.aln, a decision kernel that only tests and proofs use.
 /-
   OsVaultExtSafety: universal Lean 4.36.0 safety theorems (EXT1..EXT15) for the AlienKey Extended
   Surfaces (`lib/os/vault_ext_access.aln`, strictly additive with zero edits to frozen AOSW2/AOSW3/AOSW4

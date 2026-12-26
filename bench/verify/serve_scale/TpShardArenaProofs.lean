@@ -1,3 +1,5 @@
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
 /- AlienServe-Scale Formal Safety Proofs, Part 1:
    Tensor-Parallel Sharding Partitions, Exact Row-Parallel Matmul Sum,
    Arbitrary-TP 16-Aligned Vocab Slice Partition & Argmax Equivalence,

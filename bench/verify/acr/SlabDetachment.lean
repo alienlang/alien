@@ -1,3 +1,5 @@
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
 /- Wave 3E/3F slab TC detachment, park/wake and linear-send ownership models for the
    Alien Concurrent Runtime (ACR). Dependency-free Lean 4 (core only, no Lake, no Mathlib).
 

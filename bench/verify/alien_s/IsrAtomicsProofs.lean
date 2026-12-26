@@ -1,3 +1,6 @@
+-- @alien-proof: proof-of-unshipped
+-- This file does not detect regressions in shipped .aln code.
+-- The extracted source is bench/verify/alien_s/isr_atomics_fixture.aln, a fixture that only tests and proofs use.
 -- End-to-end Init-only Lean 4.36.0 refinement proofs over ExtractedIsrAtomics.lean
 -- Covers all 5 extracted (attrs isr) checked-atomic leaves:
 --   isr_spin_trylock, isr_spin_unlock, isr_spin_lock_wait, isr_counter_inc, isr_counter_read

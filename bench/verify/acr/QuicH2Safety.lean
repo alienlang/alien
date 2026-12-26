@@ -1,3 +1,5 @@
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
 /- Pure-ACR Wave 8D-1: Formal verification of QUIC AVL SentTree / RFC 9002 loss recovery
    and congestion control (`lib/acr_quic.aln`) and HTTP/2 RFC 9113 flow-control windows,
    server stream lifecycle, and RFC 7541 HPACK dynamic table eviction (`lib/acr_h2.aln`).

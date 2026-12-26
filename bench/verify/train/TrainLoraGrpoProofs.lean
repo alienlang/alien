@@ -1,3 +1,5 @@
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
 /- AlienTrain-GPU LoRA Freezing & GRPO Soundness Proofs (Init-only Lean 4, 0 sorry).
    Mirrors `ext/ml/train/train_lora_grpo.aln` and `lib/train_ptx_loss_opt.aln`.
 

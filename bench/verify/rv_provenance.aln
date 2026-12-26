@@ -1762,13 +1762,85 @@
   ;; Lockfile role of p in reg, or "".
   (def- role-in ((reg (map str any)) (p str)) -> str (if (has reg p) (pv/entry-role (get reg p)) ""))
 
+  ;; Add the public theorems of raw to class k.
+  (def- add-theorems ((cnts (map str i64)) (k str) (raw str)) -> (map str i64)
+    (let ((n (cat "theorems:" k))) (put cnts n (fx+ (map-count cnts n) (pv/public-theorem-count raw)))))
+
   ;; Count one tagged proof and its public theorems. A file counts as bound to shipped code only under an `extract:*` role;
   ;; `support:*` and `debt:*` files with that tag are kept apart as `support-proof`.
-  (def- count-class ((cnts (map str i64)) (rel str) (raw str) (tier str) (ctx (vec any))) -> (map str i64)
+  (def- count-class ((cnts (map str i64)) (rel str) (raw str) (tier str) (srcs (list str)) (ctx (vec any))) -> (map str i64)
     (let* ((role (role-in (at ctx 7) rel))
            (k (if (and (equal tier "proof-of-extracted") (or (s/starts-with role "support:") (s/starts-with role "debt:"))) "support-proof" tier))
-           (n (cat "theorems:" k)))
-      (put (bump-count cnts k) n (fx+ (map-count cnts n) (pv/public-theorem-count raw)))))
+           (c1 (add-theorems (bump-count cnts k) k raw)) (n (cat "unlinked:" k)) (c2 (put c1 n (fx+ (map-count c1 n) (length (names-at (at ctx 11) rel))))))
+      (if (and (equal k "proof-of-extracted") (pairp srcs) (uncalled-p srcs (at ctx 13))) (add-theorems (bump-count c2 "api") "api" raw) c2)))
+
+  ;; True iff every source is a library module that no shipped code imports: public API that only users call.
+  (def- uncalled-p ((srcs (list str)) (callers (map str bool))) -> bool
+    (or (null srcs)
+        (let ((p (car srcs)))
+          (and (s/starts-with p "lib/") (not (has callers (s/replace-all (sub (module-id p) 4 (fx- (len (module-id p)) 4)) "/" "."))) (uncalled-p (cdr srcs) callers)))))
+
+  ;; Names of the modules that the shipped files among paths import.
+  (def- imported-modules ((root str) (paths (list str)) (mi (map str bool)) (m (map str bool))) -> (map str bool) !fs-ro
+    (cond
+      ((null paths) m)
+      ((shipped-source-p (car paths) mi) (imported-modules root (cdr paths) mi (mark-imports (read-file (sh/path-join root (car paths))) 0 m)))
+      (t (imported-modules root (cdr paths) mi m))))
+
+  ;; Mark the module of every `(import mod ...)` in txt from byte i on, except in comment lines.
+  (def- mark-imports ((txt str) (i i64) (m (map str bool))) -> (map str bool)
+    (let ((h (string-find txt "(import " i)))
+      (if (fx< h 0)
+        m
+        (let* ((b (fx+ h 8)) (e (scan-path-end txt b (len txt))) (ls (line-start txt h)))
+          (mark-imports txt e (if (s/contains (sub txt ls h) ";") m (put m (sub txt b e) t)))))))
+
+  ;; Start of the line that holds byte i of txt.
+  (def- line-start ((txt str) (i i64)) -> i64
+    (if (or (fx<= i 0) (fx= (byte txt (fx- i 1)) 10)) (if (fx< i 0) 0 i) (line-start txt (fx- i 1))))
+
+  ;; n with a comma between thousands, below one million.
+  (def- grouped ((n i64)) -> str
+    (if (fx< n 1000) (str n) (let ((r (str (fxmod n 1000)))) (cat (str (fx/ n 1000)) "," (s/repeat "0" (fx- 3 (len r))) r))))
+
+  ;; Lines that docs/verification-and-security.md must hold, from the counts of an audit.
+  (def- split-lines-of ((cnts (map str i64))) -> (list str)
+    (let* ((c (lambda ((k str)) -> i64 (map-count cnts k))) (th (lambda ((k str)) -> i64 (map-count cnts (cat "theorems:" k))))
+           (ln (lambda ((name str) (f i64) (n i64)) -> str (cat "- **" name ":** " (grouped f) " files, " (grouped n) " public theorems"))))
+      (list (ln "Bound to shipped code" (c "proof-of-extracted") (th "proof-of-extracted"))
+            (cat "- **Of those, theorems whose statement never reaches extracted code:** " (grouped (c "unlinked:proof-of-extracted")))
+            (ln "Of those, over public library code that no other shipped module imports" (c "api") (th "api"))
+            (ln "Extracted from code that does not ship" (c "proof-of-unshipped") (th "proof-of-unshipped"))
+            (ln "Abstract design models" (c "design-model-only") (th "design-model-only"))
+            (ln "Everything else" (fx+ (fx+ (c "generated") (c "support-lib")) (fx+ (c "support-proof") (fx+ (c "pinned-model") (c "untagged-legacy"))))
+                (fx+ (th "rest") (fx+ (th "support-proof") (th "pinned-model")))))))
+
+  ;; Lines that the page of the provenance rules must hold.
+  (def- class-lines-of ((cnts (map str i64))) -> (list str)
+    (let* ((c (lambda ((k str)) -> str (cat "`" (str (map-count cnts k)) "`")))
+           (proofs (fx+ (fx+ (map-count cnts "proof-of-extracted") (map-count cnts "proof-of-unshipped")) (fx+ (map-count cnts "pinned-model") (fx+ (map-count cnts "design-model-only") (map-count cnts "support-proof")))))
+           (all (fx+ proofs (fx+ (map-count cnts "generated") (fx+ (map-count cnts "support-lib") (map-count cnts "negative-fixture"))))))
+      (list (cat "- **Current `--provenance-audit` snapshot:** `" (str all) "` files")
+            (cat "  - " (c "generated") " generated: " (c "extracted-typed") " `extracted-typed`, " (c "extracted-boxed") " `extracted-boxed`, " (c "generated-support") " preludes and certificates")
+            (cat "  - `" (str proofs) "` proof files: " (c "proof-of-extracted") " `proof-of-extracted`, " (c "proof-of-unshipped") " `proof-of-unshipped`, " (c "pinned-model") " `pinned-model`, "
+                 (c "design-model-only") " `design-model-only`, " (c "support-proof") " support proofs"))))
+
+  ;; Errors for the lines of ls that the inventory page doc lacks.
+  (def- missing-lines ((page str) (doc str) (ls (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null ls) (reverse acc))
+      ((s/contains doc (cat "\n" (car ls) ".")) (missing-lines page doc (cdr ls) acc))
+      (t (missing-lines page doc (cdr ls) (cons (cat page ": the split by class must say '" (car ls) ".'") acc)))))
+
+  ;; The same for page of the tree root, when it exists.
+  (def- stale-lines ((root str) (page str) (ls (list str))) -> (list str) !fs-ro
+    (let ((p (sh/path-join root page))) (if (sh/file-p p) (missing-lines page (read-file p) ls nil) nil)))
+
+  ;; Page that states how many proofs are bound to shipped code.
+  (def- split-page () -> str "docs/verification-and-security.md")
+
+  ;; Page that states the provenance rules and the number of files per class.
+  (def- class-page () -> str "docs/designs/compiler/lean-provenance-audit.md")
 
   ;; Audit all Lean files with cached O(W+P) repo context `ctx`, accumulating counts and invalid-tag errors.
   (def- audit-files-loop ((root str) (files (list str)) (ctx (vec any)) (cnts (map str i64)) (errs (list str))) (!fs-ro !exec)
@@ -1785,20 +1857,20 @@
           ((negative-fixture-p rel (at ctx 19))
            (audit-files-loop root (cdr files) ctx (bump-count cnts "negative-fixture") errs))
           ((support-lib-p rel)
-           (audit-files-loop root (cdr files) ctx (bump-count cnts "support-lib") errs))
+           (audit-files-loop root (cdr files) ctx (add-theorems (bump-count cnts "support-lib") "rest" norm) errs))
           ((generated-lean-p rel (at sc 7) (at sc 4) (at ctx 4) (at ctx 19))
            (let ((g (generated-class rel norm tag-r)))
              (if (eq (car g) 'ok)
-               (audit-files-loop root (cdr files) ctx (bump-count (bump-count cnts "generated") (cdr g)) errs)
+               (audit-files-loop root (cdr files) ctx (add-theorems (bump-count (bump-count cnts "generated") (cdr g)) "rest" norm) errs)
                (audit-files-loop root (cdr files) ctx (bump-count cnts "invalid-tag") (cons (cdr g) errs)))))
           ((eq (car tag-r) 'none)
            (let* ((lk (classify-legacy-kind root rel sc ctx))
-                  (c1 (bump-count (bump-count cnts "untagged-legacy") lk)))
+                  (c1 (add-theorems (bump-count (bump-count cnts "untagged-legacy") lk) "rest" norm)))
              (audit-files-loop root (cdr files) ctx c1 errs)))
           (t
            (let ((inv (verify-tier-invariants root rel (cdr tag-r) sc ctx)))
              (if (eq (car inv) 'ok)
-               (audit-files-loop root (cdr files) ctx (count-class cnts rel norm (effective-tier root rel sc norm ctx) ctx) errs)
+               (audit-files-loop root (cdr files) ctx (count-class cnts rel norm (effective-tier root rel sc norm ctx) (extraction-sources root rel sc norm ctx) ctx) errs)
                (audit-files-loop root (cdr files) ctx (bump-count cnts "invalid-tag")
                  (cons (cat rel ": " (cdr inv)) errs)))))))))
 
@@ -1815,11 +1887,12 @@
 
   ;; CLI entry for `--provenance-audit`: scans bench/verify/ and lib/, emits human + JSON summary.
   (def run-provenance-audit ((root str)) -> i64 (!io !fs-ro !exec)
-    (let* ((ctx (load-repo-ctx root)) (code (split-nul (at (sh/exec-cmd (list "git" "-C" root "ls-files" "-z" "--" "lib" "ext" "src" "tools") "") 1)))
+    (let* ((ctx0 (load-repo-ctx root)) (code (split-nul (at (sh/exec-cmd (list "git" "-C" root "ls-files" "-z" "--" "lib" "ext" "src" "tools") "") 1))) (ctx (put ctx0 13 (imported-modules root code (at ctx0 17) (map))))
            (files (collect-all-lean-files root (at ctx 0)))
            (res (audit-files-loop root files ctx (map) nil))
            (cnts (car res))
-           (le (tree-list-error root)) (errs (append (cdr res) (append (if (sh/file-p (sh/path-join root "docs/designs/compiler/lean-provenance-audit.md")) (dead-mirrors (tree-mirrors root) (module-ids code (map)) nil) nil) (append (if (null le) nil (list (str le))) (unlinked-errors root (map-keys (at ctx 11)) (at ctx 11) nil)))))
+           (stale (append (stale-lines root (split-page) (split-lines-of cnts)) (stale-lines root (class-page) (class-lines-of cnts))))
+           (le (tree-list-error root)) (errs (append (cdr res) (append (if (sh/file-p (sh/path-join root (class-page))) (dead-mirrors (tree-mirrors root) (module-ids code (map)) nil) nil) (append stale (append (if (null le) nil (list (str le))) (unlinked-errors root (map-keys (at ctx 11)) (at ctx 11) nil))))))
            (tot (length files))
            (gen (map-count cnts "generated"))
            (sup (map-count cnts "support-lib"))
@@ -1845,7 +1918,7 @@
         (print (cat "  support libs / tactics:  " (str sup)))
         (print (cat "  negative test fixtures:  " (str neg)))
         (print (cat "  proof files audited:     " (str proofs)))
-        (print (cat "  proof-of-extracted:      " (str t-ext) " (" (thm "proof-of-extracted") " public theorems, bound to shipped code)"))
+        (print (cat "  proof-of-extracted:      " (str t-ext) " (" (thm "proof-of-extracted") " public theorems, bound to shipped code; " (str (map-count cnts "unlinked:proof-of-extracted")) " never reach extracted code)"))
         (print (cat "  proof-of-unshipped:      " (str t-uns) " (" (thm "proof-of-unshipped") " public theorems)"))
         (print (cat "  support proofs:          " (str t-sup) " (" (thm "support-proof") " public theorems)"))
         (print (cat "  pinned-model:            " (str t-pin) " (" (thm "pinned-model") " public theorems)"))
@@ -3610,9 +3683,6 @@
        (let* ((f (s/split-char (car lines) 32)) (ok (fx= (length f) 2)) (k (if ok (car f) (car lines))))
          (unlinked-rows (cdr lines) (put m k (if ok (cons (cadr f) (names-at m k)) nil)))))))
 
-  ;; True until the tree in root has its first list. Statement links are only reported then.
-  (def- no-list-p ((root str)) -> bool !fs-ro (not (sh/file-p (sh/path-join root (unlinked-path)))))
-
   ;; The list of the tree in root, empty when it has none.
   (def- load-unlinked ((root str)) -> (map str (list str)) !fs-ro
     (let ((p (sh/path-join root (unlinked-path)))) (if (sh/file-p p) (parse-unlinked (read-file p)) (map))))
@@ -3813,23 +3883,23 @@
           ((not (equal un has-l)) (cat rel ": a line is repeated in " (unlinked-path)))
           (t nil)))))
 
-  ;; Whether --verify-acr-file must judge the statements of file path: #(rel scan ctx no-list list-error root), or nil for a file that makes no claim
+  ;; Whether --verify-acr-file must judge the statements of file path: #(rel scan ctx list-error root), or nil for a file that makes no claim
   ;; about extracted code, or that is no file of a whole tree with a proof_value.lock.
   (def link-plan ((root (? str)) (path str)) -> any (!fs-ro !exec)
     (let* ((rp (if (null root) nil (sh/realpath root))) (ap (if (null rp) nil (sh/realpath path))) (rel (if (null ap) nil (canonical-rel rp ap))))
       (if (or (null rel) (not (pv/lean-path-p rel)))
         nil
         (let* ((sc (scan-lean-file (norm-lf (read-file path)))) (lp (sh/path-join (or root "") (pv/lock-path))) (reg (if (sh/file-p lp) (pv/parse-lock-text (read-file lp)) nil)))
-          (if (and (not (null reg)) (judged-p rel sc (role-in reg rel))) (vec rel sc (load-repo-ctx (or root "")) (no-list-p (or root "")) (tree-list-error (or root "")) (or root "")) nil)))))
+          (if (and (not (null reg)) (judged-p rel sc (role-in reg rel))) (vec rel sc (load-repo-ctx (or root "")) (tree-list-error (or root "")) (or root "")) nil)))))
 
   ;; Judge the proof of plan, compiled from raw to <dir>/<mod>.olean beside its imports: ('ok . summary) or ('err . why).
   (def link-check ((plan (vec any)) (raw str) (dir str) (mod str) (lean-bin str) (tsecs i64)) (!fs !exec)
     (let* ((src (sh/path-join dir "alien_statement_links.lean")) (_w (write-file src (links-program))) (rel (at plan 0))
-           (r (sh/exec-timeout tsecs (list (cons "LEAN_PATH" dir)) (list lean-bin "--run" src (link-job (at plan 5) rel mod (at plan 1) (at plan 2))) ""))
+           (r (sh/exec-timeout tsecs (list (cons "LEAN_PATH" dir)) (list lean-bin "--run" src (link-job (at plan 4) rel mod (at plan 1) (at plan 2))) ""))
            (js (judged-names (s/split-lines (at r 1)) "" nil nil (map))) (j (if (has js mod) (get js mod) nil)) (ax (let ((k (cat mod " axiom"))) (if (has js k) (get js k) nil))))
       (if (not (fx= (at r 0) 0))
         (cons 'err (cat rel ": statement link check failed: " (s/trim (cat (at r 1) (at r 2)))))
-        (let ((e (or (at plan 4) (link-error rel raw j ax (if (and (at plan 3) j) (cdr j) (names-at (at (at plan 2) 11) rel))))))
+        (let ((e (or (at plan 3) (link-error rel raw j ax (names-at (at (at plan 2) 11) rel)))))
           (if (null e) (cons 'ok (link-summary rel j)) (cons 'err e))))))
 
   ;; One line for a proof that passed.
@@ -3948,7 +4018,7 @@
     (if (null fs)
       (cons fails m)
       (let* ((rel (at (car fs) 0)) (mod (lean-stem rel)) (raw (read-file (sh/path-join root rel))) (j (if (has js mod) (get js mod) nil)) (un (if (null j) nil (cdr j)))
-             (ax (let ((k (cat mod " axiom"))) (if (has js k) (get js k) nil))) (e (link-error rel raw j ax (if (or update (no-list-p root)) un (names-at m rel)))))
+             (ax (let ((k (cat mod " axiom"))) (if (has js k) (get js k) nil))) (e (link-error rel raw j ax (if update un (names-at m rel)))))
         (progn
           (if (null e) (print (cat "  [OK] " (link-summary rel j))) (print-err (cat "  [FAIL] " e)))
           (report-links root (cdr fs) js (if (and update (null e)) (if (null un) (del m rel) (put m rel un)) m) update (if (null e) fails (fx+ fails 1)))))))

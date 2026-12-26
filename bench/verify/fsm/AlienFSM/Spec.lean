@@ -1,3 +1,5 @@
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
 /-
   AlienFSM/Spec.lean
   Formal Operational Semantics of AlienFSM's Non-Callable-Root Byte-Level DPDA,

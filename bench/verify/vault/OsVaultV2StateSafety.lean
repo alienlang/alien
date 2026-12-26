@@ -1,4 +1,6 @@
--- @alien-proof: extracted
+-- @alien-proof: proof-of-unshipped
+-- This file does not detect regressions in shipped .aln code.
+-- The extracted source is lib/os/vault_v2_sm.aln, a state machine that only tests and proofs use.
 /-
   bench/verify/vault/OsVaultV2StateSafety.lean -- Multi-step inductive stateful safety proofs
   for AlienKey v2 over mechanically extracted `lib/os/vault_v2_sm.aln` (`OsVaultV2SmExtracted`).

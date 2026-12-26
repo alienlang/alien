@@ -1,3 +1,5 @@
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
 /-
   bench/verify/acr/CrdtSec.lean
   Dependency-free Lean 4 mechanized Strong Eventual Consistency (SEC) proofs

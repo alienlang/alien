@@ -1,3 +1,6 @@
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
+-- The expected numbers are typed in by hand. Nothing reads them from the shipped planner.
 /- Executable differential check proving Lean 4 arena math matches `train_planner.aln`
    and `at_arena_manifest.h` across W1..W4 presets (including GRPO with beta_kl > 0) and
    boundary shapes (`Dh = 64/128`, `q_dim != H` Qwen3-4B, `QK-Norm + ckpt=none`,

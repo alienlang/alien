@@ -1,3 +1,5 @@
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
 /- Wave 13G ACR formal verification (Proof #16):
    1. Wave 13B (`5b818f887`) compile-time subsystem pruning soundness (`TreeShakeSafety`):
       feature lattice, monotone fixed-point scan `xa-acr-feature-reach`, open-world descriptor

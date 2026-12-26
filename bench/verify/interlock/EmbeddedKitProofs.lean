@@ -1,3 +1,8 @@
+-- @alien-proof: proof-of-unshipped
+-- This file does not detect regressions in shipped .aln code.
+-- The extracted sources are example programs: examples/wasm_embedded/dsp_signal.aln,
+--   examples/wasm_embedded/interlock_fsm.aln, examples/wasm_embedded/crc8_frame.aln,
+--   examples/wasm_embedded/power_budget.aln.
 /- Zero-drift mechanized Lean 4 safety proofs over the `alien-lean`-extracted definitions
    of all 4 modules in the embedded safety-critical reference kit:
      * examples/wasm_embedded/dsp_signal.aln     -> DspSignalExtracted

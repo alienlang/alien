@@ -1,3 +1,5 @@
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
 /-
   DwOptProofs.lean
   Kernel-checked Init-only Lean 4.36.0 proofs for AlienDW (lib/dw/).

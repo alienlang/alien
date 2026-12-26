@@ -1,3 +1,5 @@
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
 /- Wave 11C ACR `io_uring` Phase 3 formal verification (Proof #12): SEND_ZC two-CQE slab ownership,
    UDP RECVMSG multishot buffer-ring / `msghdr` / FIFO safety, and the 64-bit `user_data` namespace.
    Dependency-free Lean 4 (core Init only, no imports, no Lake, no Mathlib). 0 sorry, 0 axiom,

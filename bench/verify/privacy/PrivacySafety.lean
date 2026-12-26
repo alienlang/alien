@@ -1,3 +1,7 @@
+-- @alien-proof: design-model-only
+-- Only some theorems in this file detect regressions in shipped .aln code.
+-- Mixed file, so it takes the weaker class. P1 to P9 are about extracted definitions and can catch a change there.
+-- P10a to P10d are about ErasureModelState, a hand-written model that nothing ties to the shipped code.
 import PrivacyPolicyExtracted
 
 /-!

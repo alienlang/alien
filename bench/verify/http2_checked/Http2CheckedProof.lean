@@ -1,3 +1,4 @@
+-- @alien-proof: proof-of-extracted
 /-
   Http2CheckedProof: Mechanically checked Lean 4.36.0 (Init-only, 0 sorry, 0 sorryAx) formal proofs for
   `lib/http2_checked.aln` (RFC 9113 HTTP/2 checked wire validator, continuation state machine, and 6 canonical frame

@@ -1,3 +1,4 @@
+-- @alien-proof: proof-of-extracted
 /-
   DnsCheckedProof: Mechanically checked Lean 4.36.0 (Init-only, 0 sorry, 0 sorryAx)
   formal proofs for `lib/dns_checked.aln` (RFC 1035 / RFC 6891 EDNS0 checked wire codec),

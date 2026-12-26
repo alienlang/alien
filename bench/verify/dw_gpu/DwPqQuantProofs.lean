@@ -1,3 +1,5 @@
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
 /-
   AlienDW-GPU Formal Verification: PQ Subspaces, IVF Padding, Integer Cauchy-Schwarz,
   5-Rank Total Comparator, & Deduplicated Top-K Merge

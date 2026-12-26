@@ -1,3 +1,4 @@
+-- @alien-proof: proof-of-extracted
 -- Mechanically checked Lean 4.36.0 (Init-only, 0 sorry) formal proofs for the clean-room
 -- heuristic-vs-checked-emitter verification split (`lib/codec_emit.aln` -> `CodecEmitExtracted.lean`).
 -- Attribution: clean-room architectural pattern inspired by `anthropics/rattle`.

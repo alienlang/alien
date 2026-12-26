@@ -1,3 +1,5 @@
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
 /-
   AlienFSM/Bitmask.lean
   Packed u64 Bitmask Bijection, Concrete Two-Tier Classifier (`classifyToken`),

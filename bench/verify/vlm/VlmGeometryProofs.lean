@@ -1,3 +1,5 @@
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
 /- AlienVLM Geometry, Bijection, M-RoPE, Checked-GEMM, and Registry/Page-Allocator Proofs.
    Init-only Lean 4 (0 sorry, 0 admit, 0 axiom, 0 opaque, 0 native_decide).
 -/

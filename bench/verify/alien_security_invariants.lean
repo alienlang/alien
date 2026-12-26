@@ -1,3 +1,6 @@
+-- @alien-proof: design-model-only
+-- This file does not detect regressions in shipped .aln code.
+-- run_verify.aln compares its seccomp filter with src/xa_air_rt_w2_sb.aln and the installed one, and nothing else.
 -- Alien Core Security Invariants -- Kernel-Checked Lean 4.36.0 Formal Proofs
 -- Self-contained using Lean 4 Init only: zero Mathlib, zero custom axioms, zero sorry / sorryAx.
 --

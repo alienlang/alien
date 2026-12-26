@@ -1,3 +1,6 @@
+-- @alien-proof: proof-of-unshipped
+-- This file does not detect regressions in shipped .aln code.
+-- The extracted source is bench/alien_os/alienfs_s2_leaves.aln, a benchmark.
 -- Init-only Lean 4.36.0 safety and functional-correctness proofs over ExtractedAlienFsS2.lean.
 -- Covers all 7 extracted AlienFS Typed Alien-S S2 data-plane leaves:
 --   os_acc_fs_allowed_s2, crc32c_tbl_init_s2, crc32c_s2, aoslog_frame_verify_s2,

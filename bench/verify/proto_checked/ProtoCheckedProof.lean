@@ -1,3 +1,4 @@
+-- @alien-proof: proof-of-extracted
 /-
   ProtoCheckedProof: Mechanically checked Lean 4.36.0 (Init-only, 0 sorry, 0 custom axioms)
   formal proofs for `lib/proto_checked.aln`, extracted mechanically into `ProtoCheckedExtracted.lean`.

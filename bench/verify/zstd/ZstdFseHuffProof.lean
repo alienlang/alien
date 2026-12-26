@@ -1,3 +1,7 @@
+-- @alien-proof: design-model-only
+-- Only some theorems in this file detect regressions in shipped .aln code.
+-- Mixed file, so it takes the weaker class. Theorems that name ZstdFseExtracted definitions can catch a change there.
+-- Others, such as canonical_ranks_disjoint and quad4_u32_pair_exact, are about formulas written by hand in this file.
 /-
   ZstdFseHuffProof: Mechanically checked Lean 4.36.0 (Init-only) proofs for RFC 8878 Zstandard
   FSE table encoding/decoding (Section 4.1 & 3.1.1.3.2) and Canonical Huffman tables + 2-symbol

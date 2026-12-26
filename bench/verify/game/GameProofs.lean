@@ -1,8 +1,17 @@
+-- @alien-proof: proof-of-unshipped
+-- Only some theorems in this file detect regressions in shipped .aln code.
+-- Mixed sources, so it takes the weaker class. Theorems about core_step, rollback, the frame codecs, agmp_guard and
+-- math3d_guard are about modules the engine runs. No other shipped module imports these:
+--   lib/game/agmp_v2_guard.aln, lib/game/android_jni_guard.aln, lib/game/audio_guard.aln, lib/game/cam3d_guard.aln,
+--   lib/game/depth3d_guard.aln, lib/game/lockstep_guard.aln, lib/game/metal_depth_guard.aln,
+--   lib/game/net_frame_guard.aln, lib/game/ptw_ipa_guard.aln, lib/game/remote_agmp_guard.aln,
+--   lib/game/studio_replay_guard.aln, lib/game/wasm_f64x2_guard.aln, lib/game/wasm_frame_elision_guard.aln,
+--   lib/game/wasm_iv32_guard.aln.
 import GameExtracted
 import AlienTypedPrelude
 
 /-
-  Formal safety and correctness proofs directly over shipped AlienGames leaf modules
+  Formal safety and correctness proofs over AlienGames leaf modules, shipped ones and the ones named above,
   mechanically extracted by `alien-lean` from:
     - `lib/game/core_step.aln`
     - `lib/game/agin_frame.aln`
