@@ -1564,6 +1564,16 @@ Wave 8 pins cover selected web scenarios, not all earlier models. Require separa
 - Extend `test-context-traceparent` with all 256 bytes against an independent lowercase hex alphabet.
   Check exact nibble or rejection from `otel-lower-hex-val`, including uppercase, and the fast lookup path.
   Exercise malformed lengths and all-zero trace and span IDs. Require an uppercase-acceptance fault to fail.
+- Covered by `tests/otel/otel_domain_test.aln` in `make test-otel` (75 faults, 74 caught). Ready to delete. [The list
+  of its theorems](lean-model-theorems.md) names a test for each or says why it goes.
+  - Header: every byte at each of the 55 places, all versions and flags, tails, and ids with one digit. The table-driven
+    and the plain parser agree on each input, and the header comes back from the 26-byte context.
+  - Context: every last byte, 25 and 27 bytes. Zero ids are refused. A local and a remote context come back as they were
+    from every encoder (`ctxDecode_ctxEncode_roundtrip`). A local one that was marked remote passed before. Numbers on
+    both sides of their range: flags of 256 became 0 without notice before.
+  - Tracestate and baggage: every byte in a key and a value, 1 to 140 members, 512, 513, 8,192 and 8,193 bytes, and what
+    is passed on when a list is too long. Keys and values on both sides of their limits, and spaces at the end.
+  - Not caught, because the plain parser then gives the same answer: the fast path looking at half of the trace id only.
 - References: `verify-otel`; `docs/otel.md:325`; `docs/cli-and-tooling.md:884`.
 
 #### 70. `otel/OtelProtoProofs.lean`
@@ -1578,6 +1588,23 @@ Wave 8 pins cover selected web scenarios, not all earlier models. Require separa
   missing length check. The successful `pb-v32-size` slice alone is not this claim.
 - Bound: `bench/verify/otel/OtelRawGuardProofs.lean` over `lib/otel/raw_guard.aln`. The TLV, varint and UTF-8 theorems
   of the model remain unbound.
+- Covered by `tests/otel/otel_domain_test.aln` and `otel_core_test.aln` (103 faults, 97 caught). Ready to delete. [The
+  list of its theorems](lean-model-theorems.md) names a test for each or says why it goes.
+  - Raw spans: every prefix is refused, every tag as in-line and dynamic record, repeated tags, both sides of the limits
+    of 4, 128 and depth 8, a record behind the declared end, reserved bits and a remote mark without its presence bit.
+  - Protobuf: a reader in the test finds integers around every power of two and strings of 1 to 16,400 bytes again, with
+    exact lengths and shortest varints. Values of all seven kinds, also inside each other, and byte strings with every
+    byte value: bytes in another order passed before.
+  - Varints that the library reads: 1 to 12 bytes with every last byte, and counts of 2^63 - 1 and 2^63.
+  - UTF-8 repair: all strings of one and two bytes, and three and four bytes from both sides of every boundary of RFC
+    3629. A second repair changes nothing. The check reads 4, 8 or 16 bytes at a time, so a bad byte stands at every
+    place of strings of up to 40 bytes. Whole words that nobody looked at passed before.
+  - Nested limits: 128 and 129 attributes of an event and of a link, value trees that branch, with 256 and 257 nodes in
+    all, and every field of every record compared after decoding. Changed values and a lost count passed before.
+  - Not caught, because a second check has the same effect: the count of in-line attributes, the length of a
+    tracestate and the number of values of a list before they are read, the depth on entry of a value (arrays check it
+    before), the window of 4,096 bytes (the length is checked after), and a fifth in-line attribute (the count cannot
+    say five).
 
 #### 71. `otel/OtelRingModel.lean`
 
@@ -1589,6 +1616,22 @@ Wave 8 pins cover selected web scenarios, not all earlier models. Require separa
   sequence-tagged spans, vary drain quotas through wrap, overflow and shutdown, and compare returned IDs,
   drop deltas and terminal status to Lean and a bounded FIFO. Shift the full boundary by one. No universal
   concurrency claim.
+- Covered by `tests/otel/otel_ring_test.aln` and `otel_wave2_runtime_test.aln` in `make test-otel-runtime`, and by
+  `t104_acr_rt_otel.aln` (50 faults, 47 caught). Keep until `t104` is on main.
+  - Ring: seeded bursts and drains agree with a queue of exact record and byte limits, in order and byte for byte, also
+    around the end of the ring, for rings of 64 to 2,048 records. All counters agree after each step.
+  - Start and shutdown: records in the ring or open spans prevent a complete shutdown. A new start counts what it drops,
+    and a refused one drops nothing. Outcomes, fences and unconfirmed records are checked too.
+  - Capability: only the actor that claimed it can use it. No test checked this before.
+  - Two threads (`t104`, every schedule of the emitted push, retire and drain code with x86-64 store buffers): a record
+    that arrives while the reader goes to sleep keeps its mark, and a ring is let go only when it is empty. Each of the
+    two fences is needed. The stress tests passed without them.
+  - Lost records: a flush fails when a drain whose owner ended took records with it (`t104`).
+  - Batches: a drain ends before 2 MiB although more records wait, with records of the largest size from several
+    workers.
+  - Not caught, because nothing changes: the generation check before the swap that checks it again, a second look at a
+    ring that a full batch has not emptied, and a mark that the writer of a last record has set itself.
+  - A thread keeps its first ring. After a start with 256 records in all, a restart with 8,192 leaves that thread at 64.
 
 #### 72. `otel/OtelSamplerProofs.lean`
 
@@ -1600,6 +1643,14 @@ Wave 8 pins cover selected web scenarios, not all earlier models. Require separa
   against widened integer floor of `ppm * 2^50 / 1000000` in Pure `.aln` (review run under 0.4 s, not a
   timing guarantee). Exercise `otel-sampler-eval-ratio` at threshold neighbors and both endpoints. Detect a
   changed shift. Test tail-buffer behavior separately.
+- Covered by `tests/otel/otel_domain_test.aln` (39 faults, all caught). Ready to delete. [The list of its
+  theorems](lean-model-theorems.md) names a test for each or says why it goes.
+  - Threshold: all 1,000,001 ratios against exact division.
+  - Configuration: every word from -3 to 8,300 and every combination of builder arguments, with one value too many each.
+  - Decisions: all 1,620 valid words with ids at and next to the threshold, every parent situation and ten values of
+    the flags. Flags from -1,024 to 1,300 for every decision.
+  - Tail buffer: 100 seeded sequences against a list, with all four limits, the limits of a policy, and all eight
+    combinations of what a policy keeps. Only policies that keep both errors and sampled traces were tried before.
 - References: `verify-otel`; `docs/otel.md:326`; `docs/cli-and-tooling.md:884`.
 
 #### 83. `web/AlienWebSafety.lean`

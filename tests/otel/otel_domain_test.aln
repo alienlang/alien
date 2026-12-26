@@ -1,0 +1,1117 @@
+;;; tests/otel/otel_domain_test.aln -- Whole input domains of the telemetry sampler, context and wire code
+;;; Pure (--caps none --strict-types), like otel_core_test.aln. Each expected answer is worked out here from the W3C,
+;;; RFC or OTLP text, not taken from the library:
+;;;   1. Sampler: the threshold of all 1,000,001 ratios, every configuration word, and every decision of a sampler at
+;;;      its threshold and next to it, also for flags that are no byte. Tail buffers on seeded sequences against a list,
+;;;      with all four limits.
+;;;   2. Trace context: every byte at every place of a traceparent, all versions and flags, every byte in a tracestate
+;;;      and a baggage key and value, and the size limits. Fields of a context just outside their range.
+;;;      Two keys that are equal or differ in one byte, of every length up to 40, in six layouts.
+;;;   3. Text: UTF-8 repair for all strings of up to two bytes and for strings of three and four telling bytes. One bad
+;;;      byte at every place of a text of up to 40 bytes, alone and in every text field of an encoded span.
+;;;   4. Raw spans: every prefix, every tag, repeated tags and the limits of 128. Every bit of the flag word, both
+;;;      sides of every size limit, ids with one bit, and all fields of the result. Protobuf: a reader written here
+;;;      finds the encoded values of every kind again, byte by byte and inside each other, with exact lengths, around
+;;;      every size step of a varint. The reader of the library takes a varint of 1 to 10 bytes below 2^64 and no other.
+
+(import result :as res)
+(import data.protobuf_wire :as pwire)
+(import otel.context :as ctx)
+(import otel.sampler :as smp)
+(import otel.proto_wire :as pw)
+
+;; Abort with label unless ok holds.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "otel_domain_test FAIL: " label))))
+
+;; True for a success.
+(def- (good a) ((r (res/Result a str))) -> bool
+  (match r ((res/Ok _) t) ((res/Err _) nil)))
+
+;; True when byte b is one of the bytes of set.
+(def- in-set ((set str) (b i64) (i i64)) -> bool
+  (and (fx< i (len set)) (or (fx= (byte set i) b) (in-set set b (fx+ i 1)))))
+
+;; True for a digit or a letter from a to last.
+(def- digit-or ((b i64) (last i64)) -> bool
+  (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 97) (fx<= b last))))
+
+;; s with byte i replaced by b.
+(def- with-byte ((s str) (i i64) (b i64)) -> str
+  (cat (sub s 0 i) (bytes-byte b) (sub s (fx+ i 1) (len s))))
+
+;; ---------------------------------------------------------------------------
+;; 1. Sampler
+;; ---------------------------------------------------------------------------
+
+;; floor(p * 2^50 / 10^6) for every p, by adding 2^50 = 1125899906 * 10^6 + 842624 once per step.
+(def- all-thresholds ((p i64) (q i64) (r i64)) -> i64
+  (if (fx> p 1000000) p
+    (progn
+      (check (cat "threshold of ratio " (str p)) (fx= (smp/otel-ratio-threshold-u50 p) q))
+      (let ((r1 (fx+ r 842624)))
+        (if (fx>= r1 1000000) (all-thresholds (fx+ p 1) (fx+ q 1125899907) (fx- r1 1000000))
+          (all-thresholds (fx+ p 1) (fx+ q 1125899906) r1))))))
+
+;; Decision d of the arm at bit s of a configuration word.
+(def- arm ((mb i64) (s i64)) -> i64
+  (fxmod (fx/ mb s) 4))
+
+;; True when mb is a configuration: kind 0..4, four parent arms of 0..2 and nothing above bit 12.
+(def- word-ok ((mb i64)) -> bool
+  (and (fx>= mb 0) (fx< mb 8192) (fx< (fxmod mb 8) 5) (fx< (arm mb 32) 3) (fx< (arm mb 128) 3) (fx< (arm mb 512) 3)
+       (fx< (arm mb 2048) 3)))
+
+;; Decision for configuration mb with threshold test hit, by the rules of the OpenTelemetry sampler specification.
+(def- decide ((mb i64) (hit bool) (parent bool) (remote bool) (sampled bool)) -> i64
+  (let ((ratio (if hit 2 0)))
+    (case (fxmod mb 8)
+      (0 0) (1 2) (2 ratio)
+      (3 (cond ((not parent) (case (arm mb 8) (0 0) (1 2) (2 ratio) (t 1)))
+               ((and remote sampled) (arm mb 32)) (remote (arm mb 128)) (sampled (arm mb 512)) (t (arm mb 2048))))
+      (t 1))))
+
+;; Every parent situation for word w: none, local and remote, with flags fs. id is the low 50 bits of the trace id.
+(def- all-parents ((w smp/OtelSamplerWord) (mb i64) (hit bool) (id i64) (fs (list i64))) -> bool
+  (or (null fs)
+      (let* ((f (car fs)) (hi (fx+ (fx* 786432 3) (fx/ id 4294967296))) (lo (fxmod id 4294967296))
+             (one (lambda ((parent bool) (remote bool)) -> bool
+                    (let* ((o (smp/otel-sampler-eval w parent remote f hi lo))
+                           (d (decide mb hit parent remote (fx= (fxmod f 2) 1)))
+                           (kept (if parent (fx- (fxmod f 256) (fxmod f 2)) 0)))
+                      (and (fx= (smp/sampleoutcome-decision o) d)
+                           (fx= (smp/sampleoutcome-trace-flags o) (if (fx= d 2) (fx+ kept 1) kept)))))))
+        (check (cat "decision of word " (str mb) " at id " (str id) " with flags " (str f))
+          (and (one nil nil) (one nil t) (one t nil) (one t t)))
+        (all-parents w mb hit id (cdr fs)))))
+
+;; Flags f to 1300, most of them no byte: only bits 1 to 7 come through, and bit 0 tells whether the span is sampled.
+(def- all-flag-numbers ((f i64)) -> bool
+  (or (fx> f 1300)
+      (let* ((kept (fx- (fxmod (fx+ f 1024) 256) (fxmod (fx+ f 1024) 2)))
+             (one (lambda ((x i64)) -> bool
+                    (and (fx= (smp/otel-sampler-apply-flags 0 x) kept) (fx= (smp/otel-sampler-apply-flags 1 x) kept)
+                         (fx= (smp/otel-sampler-apply-flags 2 x) (fx+ kept 1))
+                         (fx= (smp/otel-sampler-apply-flags 3 x) kept)))))
+        (check (cat "sampled flags of " (str f)) (and (one f) (one (fx+ f 1099511627776)) (one (fx- f 1099511627776))))
+        (all-flag-numbers (fx+ f 1)))))
+
+;; The short ways to a word: none, all, a ratio, and a parent's five answers. Each gives the word of its parts.
+(def- test-short-ways () -> bool
+  (let* ((same (lambda ((a (res/Result smp/OtelSamplerWord str)) (mb i64) (p i64)) -> bool
+                 (match a
+                   ((res/Ok w) (match (smp/otel-sampler-pack-word mb p) ((res/Ok v) (equal w v)) ((res/Err _) nil)))
+                   ((res/Err _) (not (good (smp/otel-sampler-pack-word mb p)))))))
+         (ratio (lambda ((p i64)) -> bool (same (smp/otel-sampler-ratio-word p) 2 p)))
+         (keeps (lambda ((w smp/OtelSamplerWord) (d i64)) -> bool
+                  (and (fx= (smp/sampleoutcome-decision (smp/otel-sampler-eval w nil nil 0 0 0)) d)
+                       (fx= (smp/sampleoutcome-decision (smp/otel-sampler-eval w t t 1 262143 4294967295)) d)))))
+    (check "the words for none and all"
+      (and (keeps (smp/otel-sampler-always-off-word) 0) (keeps (smp/otel-sampler-always-on-word) 2)
+           (same (res/Ok (smp/otel-sampler-always-off-word)) 0 0)
+           (same (res/Ok (smp/otel-sampler-always-on-word)) 1 0)))
+    (check "the words of ratios"
+      (and (ratio -1) (ratio 0) (ratio 1) (ratio 437500) (ratio 999999) (ratio 1000000) (ratio 1000001)))
+    (check "the words of a parent's answers"
+      (and (same (smp/otel-sampler-parent-based-word 2 437500 2 1 0 2) 4307 437500)
+           (not (good (smp/otel-sampler-parent-based-word 4 0 0 0 0 0)))
+           (not (good (smp/otel-sampler-parent-based-word 2 1000001 0 0 0 0)))))))
+
+;; Ids just below, at and above threshold thr.
+(def- around ((w smp/OtelSamplerWord) (mb i64) (thr i64) (ids (list i64))) -> bool
+  (or (null ids)
+      (progn
+        (if (or (fx< (car ids) 0) (fx>= (car ids) 1125899906842624)) t
+          (all-parents w mb (fx< (car ids) thr) (car ids) (list 0 1 2 3 84 85 254 255 256 511)))
+        (around w mb thr (cdr ids)))))
+
+;; Every word from mb to 8300 with ratio p: accepted exactly when it is a configuration, and packed without loss.
+(def- all-words ((mb i64) (p i64) (n i64)) -> i64
+  (if (fx> mb 8300) n
+    (let ((r (smp/otel-sampler-pack-word mb p)))
+      (check (cat "configuration word " (str mb))
+          (and (eq (good r) (word-ok mb)) (eq (good (smp/otel-sampler-validate-cfg mb p)) (word-ok mb))))
+      (match r
+        ((res/Err _) (all-words (fx+ mb 1) p n))
+        ((res/Ok w)
+         (let ((thr (smp/otel-ratio-threshold-u50 p)))
+           (check "a packed word holds its two parts"
+             (and (fx= (smp/otel-sampler-word-mode-bits w) mb) (fx= (smp/otel-sampler-word-threshold w) thr)
+                  (fx= (smp/otelsamplerword-lo32 w) (fxmod thr 4294967296))
+                  (fx= (smp/otelsamplerword-hi32 w) (fx+ (fx* mb 524288) (fx/ thr 4294967296)))))
+           (around w mb thr (list 0 (fx- thr 1) thr (fx+ thr 1) 1125899906842623))
+           (all-words (fx+ mb 1) p (fx+ n 1))))))))
+
+;; The builder of configuration words accepts exactly the values that fit, for each field from -1 to one past its end.
+(def- all-builders ((k i64)) -> i64
+  (if (fx= k 26250) k
+    (let* ((f (lambda ((d i64) (m i64)) -> i64 (fx- (fxmod (fx/ k d) m) 1)))
+           (kind (f 1 7)) (root (f 7 6)) (a (f 42 5)) (b (f 210 5)) (c (f 1050 5)) (d (f 5250 5))
+           (in (lambda ((v i64) (hi i64)) -> bool (and (fx>= v 0) (fx<= v hi))))
+               (r (smp/otel-sampler-mode-bits kind root a b c d)))
+      (check (cat "builder case " (str k))
+        (match r
+          ((res/Err _) (not (and (in kind 4) (in root 3) (in a 2) (in b 2) (in c 2) (in d 2))))
+          ((res/Ok mb) (and (word-ok mb) (fx= (fxmod mb 8) kind) (fx= (arm mb 8) root) (fx= (arm mb 32) a)
+              (fx= (arm mb 128) b)
+                            (fx= (arm mb 512) c) (fx= (arm mb 2048) d)))))
+      (all-builders (fx+ k 1)))))
+
+;; One buffered trace of the list model: name, spans, bytes, error, sampled, longest span.
+(type Tr (tuple str i64 i64 bool bool i64))
+
+;; Next state of the generator, 31 bits, and a number in [0, n) from it.
+(def- next-seed ((s i64)) -> i64 (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+(def- pick ((s i64) (n i64)) -> i64 (fxmod (fxshr s 9) n))
+
+;; Trace named k in xs, or nil, xs without it, and the bytes of all.
+(def- find-tr ((xs (list Tr)) (k str)) -> (? Tr)
+  (cond ((null xs) nil) ((equal (at (car xs) 0) k) (car xs)) (t (find-tr (cdr xs) k))))
+(def- without ((xs (list Tr)) (k str)) -> (list Tr)
+  (cond ((null xs) nil) ((equal (at (car xs) 0) k) (cdr xs)) (t (cons (car xs) (without (cdr xs) k)))))
+(def- total ((xs (list Tr)) (acc i64)) -> i64 (if (null xs) acc (total (cdr xs) (fx+ acc (at (car xs) 2)))))
+
+;; k seeded admissions and evictions with at most 4 traces, 3 spans and 100 bytes per trace and 250 bytes in all. xs is
+;; what the buffer must hold, dt and ds the traces and spans it must have refused. The policy keeps errors when ke and
+;; sampled traces when ks, and long ones when lat is not 0.
+(def- tail-steps ((b smp/TailBuffer) (xs (list Tr)) (dt i64) (ds i64) (s i64) (k i64) (ke bool) (ks bool) (lat i64))
+    -> bool
+  (check "the buffer holds the bytes and traces of the list"
+    (and (fx= (smp/tailbuffer-total-bytes b) (total xs 0)) (fx= (len (smp/tailbuffer-traces b)) (len xs))
+         (fx= (smp/tailbuffer-dropped-traces b) dt) (fx= (smp/tailbuffer-dropped-spans b) ds)
+         (fx<= (len xs) 4) (fx<= (total xs 0) 250)))
+  (if (fx= k 0) t
+    (let* ((s1 (next-seed s)) (s2 (next-seed s1)) (name (cat "t" (str (pick s1 6)))) (e (find-tr xs name)))
+      (if (fx= (pick s2 5) 0)
+        (let ((r (smp/otel-tail-buffer-evict b name)))
+          (check "an evicted trace is kept for an error, a sampled span or a long one, as far as the policy says so"
+            (eq (cdr r) (and (not (null e)) (or (and ke (at e 3)) (and ks (at e 4))
+                                                (and (fx> lat 0) (fx>= (at e 5) lat))))))
+          (tail-steps (car r) (without xs name) dt ds s2 (fx- k 1) ke ks lat))
+        (let* ((size (fx- (pick s2 70) 2)) (dur (pick (next-seed s2) 1100)) (err (fx= (pick s1 13) 0))
+            (smpd (fx= (pick s2 11) 0))
+               (fits (and (fx>= size 0) (fx<= (fx+ size (total xs 0)) 250)
+                          (if (null e) (and (fx< (len xs) 4) (fx<= size 100))
+                              (and (fx< (at e 1) 3) (fx<= (fx+ size (at e 2)) 100)))))
+               (r (smp/otel-tail-buffer-admit b name size dur err smpd)))
+          (check "a span is admitted exactly when all four limits allow it" (eq (cdr r) fits))
+          (cond
+            ((not fits) (tail-steps (car r) xs (if (and (null e) (fx>= size 0)) (fx+ dt 1) dt) (fx+ ds 1) s2 (fx- k 1)
+                                    ke ks lat))
+            ((null e) (tail-steps (car r) (cons (vec name 1 size err smpd dur) xs) dt ds s2 (fx- k 1) ke ks lat))
+            (t (tail-steps (car r)
+                 (cons (vec name (fx+ (at e 1) 1) (fx+ (at e 2) size) (or err (at e 3)) (or smpd (at e 4))
+                     (if (fx> dur (at e 5)) dur (at e 5)))
+                   (without xs name))
+                 dt ds s2 (fx- k 1) ke ks lat))))))))
+
+;; Limits of a policy: each one at 0, 1, its maximum and one more.
+;; A negative latency is refused.
+(def- test-policies () -> bool
+  (check "a negative latency" (not (good (smp/otel-tail-policy-new 1 1 1 1 -1 t t))))
+  (let ((ok (lambda ((a i64) (b i64) (c i64) (d i64)) -> bool (good (smp/otel-tail-policy-new a b c d 0 t t)))))
+    (check "policy limits are 4096 traces, 256 spans, 65536 bytes and 33554432 bytes"
+      (and (ok 1 1 1 1) (ok 4096 256 65536 33554432) (not (ok 4097 1 1 1)) (not (ok 1 257 1 1)) (not (ok 1 1 65537 1))
+           (not (ok 1 1 1 33554433)) (not (ok 0 1 1 1)) (not (ok 1 0 1 1)) (not (ok 1 1 0 1)) (not (ok 1 1 1 0))))))
+
+;; Seeds s .. 1 of tail-steps, with all eight policies in turn.
+(def- tails ((s i64)) -> bool
+  (or (fx= s 0)
+      (let ((ke (fx= (fxmod s 2) 0)) (ks (fx< (fxmod s 4) 2)) (lat (if (fx< (fxmod s 8) 4) 1000 0)))
+        (match (smp/otel-tail-policy-new 4 3 100 250 lat ke ks)
+          ((res/Ok p) (tail-steps (smp/otel-tail-buffer-new p) nil 0 0 (fx* s 7919) 300 ke ks lat) (tails (fx- s 1)))
+          ((res/Err e) (error e))))))
+
+;; ---------------------------------------------------------------------------
+;; 2. Trace context
+;; ---------------------------------------------------------------------------
+
+;; A valid header, with a future version when future is true.
+(def- header ((future bool)) -> str
+  (cat (if future "4b" "00") "-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-85"))
+
+;; True when h is accepted by the parser, whose fields must be the parts of h, and by the direct route to a
+;; context, which
+;; must give the header back in version 00.
+(def- accepts ((h str)) -> bool
+  (let* ((p (ctx/otel-parse-traceparent h)) (ok (good p)) (c (ctx/otel-traceparent-to-ctx h t)))
+    (check (cat "both parsers agree on " h) (eq ok (good c)))
+    (match p
+      ((res/Ok tp)
+       (check (cat "fields of " h)
+         (and (equal (ctx/oteltraceparent-version tp) (sub h 0 2))
+             (equal (ctx/oteltraceparent-trace-id tp) (sub h 3 35))
+              (equal (ctx/oteltraceparent-parent-id tp) (sub h 36 52))
+                  (equal (ctx/otel-format-traceparent tp) (sub h 0 55)))))
+      ((res/Err _) t))
+    (match c
+      ((res/Ok k)
+       (check (cat "context of " h)
+         (and (ctx/otel-ctx-valid-p k) (ctx/otel-ctx-remote-p k)
+              (match (ctx/otel-ctx-to-traceparent k) ((res/Ok h2) (equal h2 (cat "00" (sub h 2 55)))) ((res/Err _) nil))
+              (match (ctx/otel-ctx-decode k)
+                ((res/Ok parts) (match (ctx/otel-ctx-encode parts) ((res/Ok k2) (equal k k2)) ((res/Err _) nil)))
+                ((res/Err _) nil)))))
+      ((res/Err _) t))
+    ok))
+
+;; Byte b at place i of a valid header: only lowercase hexadecimal digits, and dashes at 2, 35 and 52.
+(def- all-bytes ((h str) (i i64) (b i64)) -> i64
+  (cond
+    ((fx= i 55) i)
+    ((fx= b 256) (all-bytes h (fx+ i 1) 0))
+    (t
+     (check (cat "byte " (str b) " at " (str i))
+       (eq (accepts (with-byte h i b)) (if (or (fx= i 2) (fx= i 35) (fx= i 52)) (fx= b 45) (digit-or b 102))))
+     (all-bytes h i (fx+ b 1)))))
+
+;; Two lowercase hexadecimal digits of v.
+(def- hex2 ((v i64)) -> str
+  (sub "0123456789abcdef" (fx/ v 16) (fx+ (fx/ v 16) 1)))
+(def- hex-of ((v i64)) -> str
+  (cat (hex2 v) (hex2 (fx* 16 (fxmod v 16)))))
+
+;; Versions, flags and tails: ff is no version, 00 has no tail, others may have a dash and visible text.
+(def- all-versions ((v i64)) -> i64
+  (if (fx= v 256) v
+    (let* ((rest (sub (header nil) 2 53)) (h (cat (hex-of v) rest (hex-of (fx- 255 v))))
+        (later (and (fx> v 0) (fx< v 255))))
+      (check (cat "version " (str v)) (eq (accepts h) (fx< v 255)))
+      (check (cat "flags " (str (fx- 255 v)))
+        (match (ctx/otel-parse-traceparent (cat "01" rest (hex-of v)))
+            ((res/Ok tp) (fx= (ctx/oteltraceparent-trace-flags tp) v)) (_ nil)))
+      (check (cat "tails of version " (str v))
+        (and (eq (accepts (cat h "-x y")) later) (eq (accepts (cat h "-")) later) (not (accepts (cat h "x")))
+            (not (accepts (sub h 0 54)))))
+      (check (cat "byte " (str v) " in a tail")
+          (eq (accepts (cat (header t) "-a" (bytes-byte v) "b")) (and (fx>= v 32) (fx<= v 126))))
+      (check (cat "byte " (str v) " and hexadecimal digits")
+        (and (fx= (ctx/otel-lower-hex-val v) (cond ((not (digit-or v 102)) -1) ((fx< v 58) (fx- v 48)) (t (fx- v 87))))
+             (equal (ctx/otel-byte-to-hex2 v) (hex-of v))
+             (match (ctx/otel-hex-to-bytes (hex-of v)) ((res/Ok x) (equal x (bytes-byte v))) (_ nil))))
+      (all-versions (fx+ v 1)))))
+
+;; Ids: all zero is refused, one digit anywhere is enough. Contexts: 26 bytes, ids not zero, a last byte of 0 or 1.
+(def- all-ids ((i i64)) -> bool
+  (or (fx= i 32)
+      (let* ((z "00000000000000000000000000000000") (one (with-byte z i 49)) (sid "00f067aa0ba902b7"))
+        (check "an id of zeros" (not (or (accepts (cat "00-" z "-" sid "-01"))
+            (accepts (cat "00-" one "-0000000000000000-01")))))
+        (check (cat "an id with one digit at " (str i))
+            (accepts (cat "00-" one "-" (if (fx< i 16) (sub one 0 16) sid) "-01")))
+        (all-ids (fx+ i 1)))))
+
+;; Every last byte, and one byte more or less.
+(def- all-contexts ((b i64)) -> bool
+  (or (fx= b 256)
+      (let* ((c (cat "0123456789abcdef" "01234567" (bytes-byte b))) (k (cat c (bytes-byte b)))
+             (ok (lambda ((x str)) -> bool (and
+                 (check "both checks of a context agree" (eq (ctx/otel-ctx-valid-p x) (good (ctx/otel-ctx-decode x))))
+                                                (ctx/otel-ctx-valid-p x)))))
+        (check (cat "last byte " (str b)) (eq (ok k) (fx<= b 1)))
+        (check (cat "flags and remote mark " (str b))
+          (and (fx= (ctx/otel-ctx-flags k) (if (fx<= b 1) b -1)) (eq (ctx/otel-ctx-remote-p k) (fx= b 1))))
+        (check "a context without ids is not remote"
+          (not (or (ctx/otel-ctx-remote-p (cat (times (bytes-byte 0) 16) (sub k 16 25) (bytes-byte 1)))
+                   (ctx/otel-ctx-remote-p (cat (sub k 0 16) (times (bytes-byte 0) 8) (bytes-byte 1) (bytes-byte 1))))))
+        (check (cat "an encoded context with flags " (str b))
+          (let ((one (lambda ((rem bool)) -> bool
+                       (match (ctx/otel-ctx-encode (ctx/make-otelctxparts 808530483 875902519 943284578 1667523941
+                                                     825373492 892745528 b rem))
+                         ((res/Ok x)
+                          (and (equal x (cat "0123456789abcdee" "12345678" (bytes-byte b) (bytes-byte (if rem 1 0))))
+                               (eq (ctx/otel-ctx-remote-p x) rem)
+                                          (match (ctx/otel-ctx-decode x)
+                                            ((res/Ok q) (eq (ctx/otelctxparts-remote q) rem)) ((res/Err _) nil))))
+                         ((res/Err _) nil)))))
+            (and (one nil) (one t))))
+        (check "length of a context" (not (or (ok c) (ok (cat c (bytes-byte 0) (bytes-byte 0))))))
+        (all-contexts (fx+ b 1)))))
+
+;; Context with the seven numbers xs: four of the trace id, two of the span id and the flags.
+(def- context ((xs (tuple i64 i64 i64 i64 i64 i64 i64))) -> (res/Result str str)
+  (ctx/otel-ctx-encode (ctx/make-otelctxparts (at xs 0) (at xs 1) (at xs 2) (at xs 3) (at xs 4) (at xs 5) (at xs 6) t)))
+
+;; Good numbers with x in place i.
+(def- with-field ((i i64) (x i64)) -> (tuple i64 i64 i64 i64 i64 i64 i64)
+  (let ((f (lambda ((k i64)) -> i64 (if (fx= i k) x (fx+ k 1)))))
+    (vec (f 0) (f 1) (f 2) (f 3) (f 4) (f 5) (f 6))))
+
+;; Each number on both sides of its range: 32 bits for a part of an id, one byte for flags. An id is not zero, and one
+;; part that is not zero is enough.
+(def- all-ranges ((i i64)) -> bool
+  (or (fx= i 7)
+      (let* ((top (if (fx= i 6) 255 4294967295)) (ok (lambda ((x i64)) -> bool (good (context (with-field i x)))))
+             (alone (lambda ((x i64)) -> bool
+                      (let ((f (lambda ((k i64)) -> i64
+                                 (cond ((fx= i k) x) ((eq (fx< k 4) (fx< i 4)) 0) (t 1)))))
+                        (good (context (vec (f 0) (f 1) (f 2) (f 3) (f 4) (f 5) 1)))))))
+        (check (cat "range of field " (str i))
+          (and (ok 0) (ok 1) (ok top) (not (ok (fx+ top 1))) (not (ok (fx+ top 2))) (not (ok (fx* 2 (fx+ top 1))))
+               (not (ok -1)) (not (ok -2)) (not (ok -4294967296)) (not (ok 1099511627777))))
+        (if (fx= i 6) t
+          (check (cat "an id with field " (str i) " alone") (and (alone 1) (alone top) (not (alone 0)))))
+        (all-ranges (fx+ i 1)))))
+
+;; Flags f to 600 beside ids in hexadecimal digits: a byte is taken as it is, nothing else is.
+(def- all-hex-flags ((f i64)) -> bool
+  (or (fx> f 600)
+      (progn
+        (check (cat "a context from digits with flags " (str f))
+          (match (ctx/otel-ctx-from-hex "4bf92f3577b34da6a3ce929d0e0e4736" "00f067aa0ba902b7" f nil)
+            ((res/Ok k) (and (fx>= f 0) (fx<= f 255) (fx= (ctx/otel-ctx-flags k) f)))
+            ((res/Err _) (or (fx< f 0) (fx> f 255)))))
+        (all-hex-flags (fx+ f 1)))))
+
+;; Byte b inside keys and values: W3C tracestate keys are a-z, 0-9 and _-*/ (@ once), values are visible bytes and
+;; spaces
+;; without comma and equals sign. Baggage keys are RFC 9110 tokens, values are visible bytes without quote, comma and
+;; backslash; a semicolon starts a property, and a percent sign needs two hexadecimal digits.
+(def- all-list-bytes ((b i64)) -> i64
+  (if (fx= b 256) b
+    (let* ((x (bytes-byte b)) (visible (and (fx> b 32) (fx< b 127)))
+           (ts (lambda ((s str)) -> bool
+                 (let ((ok (good (ctx/otel-parse-tracestate s))))
+                   (check (cat "both tracestate checks agree on byte " (str b))
+                       (eq ok (ctx/otel-tracestate-valid-strict-p s)))
+                   ok)))
+           (bg (lambda ((s str)) -> bool
+                 (let ((ok (good (ctx/otel-parse-baggage s))))
+                   (check (cat "both baggage checks agree on byte " (str b)) (eq ok (ctx/otel-baggage-valid-p s)))
+                   ok))))
+      (check (cat "tracestate key byte " (str b))
+          (eq (ts (cat "a" x "b=1")) (or (digit-or b 122) (in-set "_-*/@" b 0))))
+      (check (cat "tracestate value byte " (str b))
+          (eq (ts (cat "a=1" x "2")) (and (or visible (fx= b 32)) (not (in-set ",=" b 0)))))
+      (check (cat "baggage key byte " (str b))
+        (eq (bg (cat "a" x "b=1")) (or (digit-or b 122) (and (fx>= b 65) (fx<= b 90)) (in-set "!#$%&'*+-.^_`|~" b 0)
+            (fx= b 61))))
+      (check (cat "baggage value byte " (str b)) (eq (bg (cat "a=1" x "zz")) (and visible (not (in-set "\",\\%" b 0)))))
+      (all-list-bytes (fx+ b 1)))))
+
+;; n members k<i>=<v>, with keys of three bytes.
+(def- members ((i i64) (n i64) (v str) (sb !strbuf)) -> str
+  (if (fx= i n) (strbuf-to-str sb)
+    (members (fx+ i 1) n v
+      (strbuf-push-str! sb (cat (if (fx= i 0) "" ",") "k"
+          (sub "abcdefghijklmnopqrstuvwxyz" (fx/ i 26) (fx+ (fx/ i 26) 1))
+                                (sub "abcdefghijklmnopqrstuvwxyz" (fxmod i 26) (fx+ (fxmod i 26) 1)) "=" v)))))
+
+;; n times the letter v.
+(def- letters ((n i64)) -> str
+  (if (fx= n 0) "" (cat "v" (letters (fx- n 1)))))
+
+;; Lists of 1 to 140 members with values of w bytes. A strict tracestate has at most 32 members and 512 bytes, one that
+;; is read has at most 128, and a baggage has at most 64. What is passed on (W3C Section 3.3.1.4) is the list itself
+;; when it fits. Otherwise members above 128 bytes go first, and then the last ones until 32 members and 512 bytes hold.
+(def- all-sizes ((n i64) (w i64)) -> bool
+  (or (fx= n 141)
+      (let* ((s (members 0 n (letters w) (strbuf-new 4096))) (one (fx+ w 5)) (fits (fx/ 513 one))
+          (small (fx<= (len s) 512))
+             (keep (cond ((and small (fx<= n 32)) n) ((and (not small) (fx> one 129)) 0) ((fx< fits 32) fits) (t 32))))
+        (check (cat (str n) " tracestate members")
+          (and (eq (good (ctx/otel-parse-tracestate s)) (and (fx<= n 128) (fx<= (len s) 8192)))
+               (eq (ctx/otel-tracestate-valid-strict-p s) (and small (fx<= n 32)))))
+        (check (cat (str n) " baggage members")
+          (let ((ok (and (fx<= n 64) (fx<= (len s) 8192))))
+              (and (eq (good (ctx/otel-parse-baggage s)) ok) (eq (ctx/otel-baggage-valid-p s) ok))))
+        (check (cat "what is passed on of " (str n) " members with values of " (str w))
+          (match (ctx/otel-propagate-tracestate s)
+            ((res/Ok o) (and (fx<= n 128) (equal o
+                (if (fx>= keep n) s (sub s 0 (if (fx= keep 0) 0 (fx- (fx* keep one) 1)))))))
+            ((res/Err _) (or (fx> n 128) (fx> (len s) 8192)))))
+        (all-sizes (fx+ n 1) w))))
+
+;; A list of member k with a value of n letters, then the members of rest.
+(def- member ((k str) (n i64) (rest str)) -> str
+  (cat k "=" (letters n) (if (equal rest "") "" ",") rest))
+
+;; Repeated keys, a baggage at its size limit, and a tracestate whose first five members have 512 or 513 bytes.
+(def- test-lists () -> bool
+  (let* ((four (lambda ((n i64)) -> str
+                 (member "a" 98 (member "b" 98 (member "c" 98 (member "d" 98 (member "e" n (member "f" 1 ""))))))))
+         (passes (lambda ((n i64) (k i64)) -> bool
+                   (match (ctx/otel-propagate-tracestate (four n)) ((res/Ok o) (equal o (sub (four n) 0 k))) (_ nil)))))
+    (check "five members of 512 bytes are passed on, and only four when they have 513"
+        (and (passes 106 512) (passes 107 403))))
+  (check "no tracestate without a trace, whatever the baggage"
+    (let ((none (lambda ((bag str)) -> bool
+                  (match (ctx/otel-bundle-parse "" "a=1" bag t)
+                    ((res/Ok b) (and (equal (ctx/otelpropbundle-ctx b) "") (equal (ctx/otelpropbundle-tracestate b) "")
+                                     (equal (ctx/otelpropbundle-baggage b) bag)))
+                    ((res/Err _) nil)))))
+      (and (none "") (none "b=2") (none (members 0 7 "x" (strbuf-new 64))) (none (members 0 40 "x" (strbuf-new 64)))
+           (none (cat "a=" (letters 8000))))))
+  (check "a repeated tracestate key" (not (good (ctx/otel-parse-tracestate "a=1,b=2,a=3"))))
+  (all-endings 0 (endings))
+  (check "a baggage of 8192 bytes" (good (ctx/otel-parse-baggage (cat "a=" (letters 8190)))))
+  (check "a baggage of 8193 bytes" (not (good (ctx/otel-parse-baggage (cat "a=" (letters 8191)))))))
+
+;; Endings x of a baggage behind the n members before it, with four kinds of blanks at the commas: with nothing or a
+;; comma behind a good member, and with every way to leave the last member out. The list parser takes the same ones as
+;; the bundle, whose fast path reads up to three members by itself. A good list comes out of the bundle without its
+;; blanks.
+(def- all-endings ((n i64) (xs (list str))) -> bool
+  (cond
+    ((fx= n 5) t)
+    ((null xs) (all-endings (fx+ n 1) (endings)))
+    (t
+     (let* ((m (cat (sub "a=1,b=2,c=3,d=4," 0 (fx* 4 n)) (car xs)))
+            (one (lambda ((s str) (want bool)) -> bool
+                   (check (cat "the end of baggage " s)
+                     (and (eq (good (ctx/otel-parse-baggage s)) want) (eq (ctx/otel-baggage-valid-p s) want)
+                          (match (ctx/otel-bundle-parse (header nil) "" s t)
+                            ((res/Ok b) (equal (ctx/otelpropbundle-baggage b) (if want m "")))
+                            ((res/Err _) (not want))))))))
+       (one m t) (one (with-commas m ", ") t) (one (with-commas m " ,") t) (one (blanks m) t)
+       (one (cat m ",") nil) (one (cat m ", ") nil) (one (cat m " ,") nil) (one (cat m ",,z=1") nil)
+       (one (cat m ";,") nil) (one (cat m ",z") nil) (one (cat m ",=1") nil)
+       (all-endings n (cdr xs))))))
+
+;; Last members of every kind: plain, empty, with an escape, and with properties.
+(def- endings () -> (list str)
+  (list "k=1" "k=" "k=%41" "k=x%41y" "k=1;p" "k=1;p=" "k=1;p=v" "k=1;p;q=2" "k=%41;p" "k=;p"
+        "key=value;property=other"))
+
+;; Members k1 = 1 and k2 = 2 with up to two others around them, in layout y: next to each other, one between, one
+;; before, two between, one on each side, and five before.
+(def- layout ((y i64) (k1 str) (k2 str)) -> str
+  (let ((a (cat k1 "=1")) (b (cat k2 "=2")))
+    (case y (0 (cat a "," b)) (1 (cat a ",qy=x," b)) (2 (cat "qy=x," a "," b)) (3 (cat a ",qy=x,qz=x," b))
+        (4 (cat "qy=x," a "," b ",qz=x")) (t (cat "qv=x,qw=x,qx=x,qy=x,qz=x," a "," b)))))
+
+;; The same without the first of the two.
+(def- later-only ((y i64) (k2 str)) -> str
+  (let ((b (cat k2 "=2")))
+    (case y (0 b) (1 (cat "qy=x," b)) (2 (cat "qy=x," b)) (3 (cat "qy=x,qz=x," b)) (4 (cat "qy=x," b ",qz=x"))
+        (t (cat "qv=x,qw=x,qx=x,qy=x,qz=x," b)))))
+
+;; A tracestate with a key twice is refused and does not travel. Of a baggage only the later one travels. Keys that
+;; differ in any one byte are two keys. With blanks around the commas the bundle says the same.
+(def- check-keys ((y i64) (k1 str) (k2 str)) -> bool
+  (let* ((s (layout y k1 k2)) (two (not (equal k1 k2)))
+         (parsed (lambda ((ts str) (bag str)) -> str
+                   (match (ctx/otel-bundle-parse (header nil) ts bag t)
+                     ((res/Ok b) (cat (ctx/otelpropbundle-tracestate b) "|" (ctx/otelpropbundle-baggage b)))
+                     ((res/Err e) e)))))
+    (check (cat "a key twice in tracestate " s)
+      (and (eq (ctx/otel-tracestate-valid-strict-p s) two) (eq (good (ctx/otel-parse-tracestate s)) two)
+           (match (ctx/otel-ctx-from-hex "4bf92f3577b34da6a3ce929d0e0e4736" "00f067aa0ba902b7" 1 t)
+             ((res/Ok c) (eq (good (ctx/otel-bundle-format (ctx/make-otelpropbundle c s ""))) two)) ((res/Err _) nil))))
+    (let ((want (cat (if two s "") "|" (if two s (later-only y k2)))))
+      (check (cat "a key twice in the bundle of " s) (equal (parsed s s) want))
+      (check (cat "the same with blanks of " s) (equal (parsed (blanks s) (blanks s)) want)))))
+
+;; s with a blank on both sides of every comma.
+(def- blanks ((s str)) -> str (with-commas s " , "))
+
+;; s with by for every comma.
+(def- with-commas ((s str) (by str)) -> str
+  (let ((c (string-find s "," 0)))
+    (if (fx< c 0) s (cat (sub s 0 c) by (with-commas (sub s (fx+ c 1) (len s)) by)))))
+
+;; All lengths n of keys up to 40, all places i of the byte that differs, and all layouts y.
+(def- all-keys ((n i64) (i i64) (y i64)) -> i64
+  (cond
+    ((fx> n 40) n)
+    ((fx= y 6) (all-keys n (fx+ i 1) 0))
+    ((fx> i n) (all-keys (fx+ n 1) 0 0))
+    (t (let ((k (sub "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz" 0 n)))
+         (check-keys y k (if (fx= i n) k (with-byte k i (if (fx= (byte k i) 122) 48 122))))
+         (all-keys n i (fx+ y 1))))))
+
+;; A tracestate key has at most 256 bytes, or 241 before and 14 after an @, and a value 256. The limits hold on the way
+;; for short lists and for long ones. A blank before a comma is no part of a value and does not travel.
+(def- test-key-sizes () -> bool
+  (let* ((k (lambda ((n i64)) -> str (letters n)))
+         (ok (lambda ((s str)) -> bool
+               (let ((v (good (ctx/otel-parse-tracestate s))))
+                 (check (cat "all three answers agree about " s)
+                   (and (eq v (ctx/otel-tracestate-valid-strict-p s))
+                        (eq v (match (ctx/otel-bundle-parse (header nil) s "" t)
+                                ((res/Ok b) (equal (ctx/otelpropbundle-tracestate b) s)) ((res/Err _) nil)))))
+                 v)))
+         (long (cat "a=" (letters 250))))
+    (check "sizes of keys"
+      (and (ok (cat (k 256) "=1")) (not (ok (cat (k 257) "=1"))) (ok (cat (k 241) "@" (k 14) "=1"))
+           (not (ok (cat (k 242) "@" (k 14) "=1")))
+           (not (ok (cat (k 241) "@" (k 15) "=1"))) (ok (cat "b=1," (k 256) "=1")) (not (ok (cat "b=1," (k 257) "=1")))
+           (not (ok (cat (k 1) "@=1"))) (not (ok (cat "@" (k 1) "=1"))) (not (ok "=1")) (not (ok "a="))))
+    (check "sizes of values"
+      (and (ok (cat "a=" (letters 256))) (not (ok (cat "a=" (letters 257)))) (ok (cat "b=1,a=" (letters 256)))
+           (not (ok (cat "b=1,a=" (letters 257))))
+           (ok (cat (k 256) "=" (letters 255)))))
+    (check "a blank before a comma does not travel"
+      (match (ctx/otel-bundle-parse (header nil) (cat long " ,b=2") "" t)
+        ((res/Ok b) (equal (ctx/otelpropbundle-tracestate b) (cat long ",b=2"))) ((res/Err _) nil)))
+    (check "a tracestate without a context"
+      (and (not (good (ctx/otel-bundle-format (ctx/make-otelpropbundle "" "a=1" ""))))
+           (good (ctx/otel-bundle-format (ctx/make-otelpropbundle "" "" "a=1")))))))
+
+;; ---------------------------------------------------------------------------
+;; 3. UTF-8
+;; ---------------------------------------------------------------------------
+
+;; Length of the character at i by the table of RFC 3629 Section 4, or 0.
+(def- char-len ((s str) (i i64)) -> i64
+  (let* ((n (fx- (len s) i)) (b (lambda ((k i64) (lo i64) (hi i64)) -> bool
+      (and (fx< k n) (fx>= (byte s (fx+ i k)) lo) (fx<= (byte s (fx+ i k)) hi))))
+         (c (byte s i)))
+    (cond
+      ((fx< c 128) 1)
+      ((and (fx>= c 194) (fx<= c 223) (b 1 128 191)) 2)
+      ((and (fx>= c 224) (fx<= c 239) (b 1 (if (fx= c 224) 160 128) (if (fx= c 237) 159 191)) (b 2 128 191)) 3)
+      ((and (fx>= c 240) (fx<= c 244) (b 1 (if (fx= c 240) 144 128) (if (fx= c 244) 143 191)) (b 2 128 191)
+          (b 3 128 191)) 4)
+      (t 0))))
+
+;; s with U+FFFD for every byte that starts no character.
+(def- repaired ((s str) (i i64)) -> str
+  (if (fx>= i (len s)) ""
+    (let ((n (char-len s i)))
+      (if (fx= n 0) (cat (bytes-byte 239) (bytes-byte 191) (bytes-byte 189) (repaired s (fx+ i 1)))
+        (cat (sub s i (fx+ i n)) (repaired s (fx+ i n)))))))
+
+;; Require the library to repair s in the same way, and to leave the result alone.
+(def- check-text ((s str)) -> bool
+  (let ((want (repaired s 0)) (got (pw/otel-sanitize-utf8 s)))
+    (check "repaired text" (and (equal got want) (equal (pw/otel-sanitize-utf8 got) got)))))
+
+;; All strings of one and two bytes.
+(def- all-pairs ((k i64)) -> i64
+  (if (fx= k 65536) k
+    (let ((a (bytes-byte (fx/ k 256))))
+      (if (fx< k 256) (check-text (bytes-byte k)) t)
+      (check-text (cat a (bytes-byte (fxmod k 256))))
+      (all-pairs (fx+ k 1)))))
+
+;; Both sides of every boundary in the table.
+(def- telling () -> (vec i64)
+  (vec 0 65 127 128 143 144 159 160 191 192 193 194 223 224 225 236 237 238 239 240 241 243 244 245 255))
+
+;; All strings of three and four telling bytes, the longer ones inside a text of more than 16 bytes too.
+(def- all-longer ((k i64)) -> i64
+  (if (fx= k 390625) k
+    (let* ((v (telling)) (b (lambda ((d i64)) -> str (bytes-byte (at v (fxmod (fx/ k d) 25)))))
+        (s (cat (b 1) (b 25) (b 625))))
+      (if (fx< k 15625) (progn (check-text s) (check-text (cat "0123456789abcde" s "xyz"))) t)
+      (check-text (cat s (b 15625)))
+      (all-longer (fx+ k 1)))))
+
+;; Texts of n = 1 to 40 letters with one bad byte or one character of two bytes at place i. The library looks at whole
+;; words, chosen by the length, so each length and place counts. As name, tracestate, key or value of an encoded span
+;; too, one at a time, since a bad text in one field sends the whole span another way.
+(def- all-places ((n i64) (i i64)) -> i64
+  (cond
+    ((fx> n 40) n)
+    ((fx= i n) (all-places (fx+ n 1) 0))
+    (t
+     (let* ((a (sub "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz" 0 n))
+            (one (lambda ((s str)) -> bool
+                   (progn (check-text s)
+                          (sent s "" "k" (pw/OVBool t)) (sent "op" s "k" (pw/OVBool t)) (sent "op" "" s (pw/OVBool t))
+                          (check (cat "the encoded value with a bad byte at " (str i) " of " (str n))
+                              (equal (inside (sent "op" "" "k" (pw/OVStr s)) 1) (repaired s 0)))))))
+       (one (with-byte a i 128)) (one (with-byte a i 195)) (one (with-byte a i 255))
+       (if (fx< (fx+ i 1) n) (one (with-byte (with-byte a i 195) (fx+ i 1) 169)) t)
+       (all-places n (fx+ i 1))))))
+
+;; ---------------------------------------------------------------------------
+;; 4. Raw spans and protobuf
+;; ---------------------------------------------------------------------------
+
+;; Raw span with in-line attributes inl (icnt of them), dynamic records dyn and ecnt events, named "op".
+(def- raw ((icnt i64) (ecnt i64) (inl str) (dyn str)) -> str
+  (let* (((a !strbuf) (strbuf-push-str!
+      (pwire/put-u32 (strbuf-push-str! (strbuf-new 256) "OTR1") (fx+ 1 (fx* icnt 16777216)))
+                        "0123456789abcdef01234567"))
+         ((b !strbuf) (pwire/put-u32 (pwire/put-u32
+             (pwire/put-u32 (pwire/put-u32 (pwire/put-u32 (pwire/put-u32 a 0) 0) 1) 0) 2) 0))
+         ((c !strbuf) (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u16! (strbuf-push-u16! b 0) 0) 0) ecnt))
+         ((d !strbuf) (pwire/put-u32 (pwire/put-u32 (pwire/put-u32 (pwire/put-u32 c 2) (len inl)) (len dyn)) 0)))
+    (strbuf-to-str (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! d "op") inl) dyn))))
+
+;; A record of tag with body x.
+(def- tlv ((tag i64) (x str)) -> str
+  (strbuf-to-str (strbuf-push-str! (pwire/put-u32 (strbuf-push-byte! (strbuf-new 64) tag) (len x)) x)))
+
+;; Body of an attribute k = true, of an event and of a link without attributes.
+(def- attr () -> str (cat (strbuf-to-str (strbuf-push-u16! (strbuf-new 8) 1)) "k" (bytes-byte 2) (bytes-byte 1)))
+(def- event () -> str
+  (strbuf-to-str (strbuf-push-u16!
+      (strbuf-push-u16! (strbuf-push-str!
+          (strbuf-push-u16! (pwire/put-u32 (pwire/put-u32 (strbuf-new 32) 5) 0) 1) "e") 0) 0)))
+(def- link () -> str
+  (strbuf-to-str
+    (strbuf-push-u16! (strbuf-push-u16!
+        (strbuf-push-u16! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-str! (strbuf-new 64)
+      "0123456789abcdef01234567") 0) 0) 0) 0) 0)))
+
+;; x repeated n times.
+(def- times ((x str) (n i64)) -> str
+  (if (fx= n 0) "" (cat x (times x (fx- n 1)))))
+
+;; True when the decoder takes r.
+(def- takes ((r str)) -> bool (good (pw/otel-raw-v1-decode r)))
+
+;; Every prefix of r is refused.
+(def- all-prefixes ((r str) (n i64)) -> i64
+  (if (fx= n (len r)) n
+    (progn (check (cat "a prefix of " (str n) " bytes") (not (takes (sub r 0 n)))) (all-prefixes r (fx+ n 1)))))
+
+;; Every tag as an in-line and as a dynamic record. Only 4 is an in-line one, and 2 to 6 with a fitting body are
+;; dynamic.
+(def- all-tags ((g i64)) -> i64
+  (if (fx= g 256) g
+    (let ((body (case g (3 "a=1") (4 (attr)) (5 (event)) (6 (link)) (t "x"))))
+      (check (cat "in-line tag " (str g)) (eq (takes (raw 1 0 (tlv g (attr)) "")) (fx= g 4)))
+      (check (cat "dynamic tag " (str g))
+          (eq (takes (raw 0 (if (fx= g 5) 1 0) "" (tlv g body))) (and (fx>= g 2) (fx<= g 6))))
+      (all-tags (fx+ g 1)))))
+
+;; Span with an attribute that is an empty array (tag 6) or list (tag 7) inside n arrays.
+(def- deep ((tag i64) (n i64)) -> str
+  (raw 0 0 "" (tlv 4 (cat (sub (attr) 0 3) (times (cat (bytes-byte 6) (bytes-byte 1) (bytes-byte 0)) n)
+                          (bytes-byte tag) (bytes-byte 0) (bytes-byte 0)))))
+
+;; Limits: 128 attributes with the in-line ones, 128 events, 128 links, one status message and one tracestate.
+(def- test-limits () -> bool
+  (let ((a (tlv 4 (attr))) (e (tlv 5 (event))) (k (tlv 6 (link))))
+    (check "attributes" (and (takes (raw 0 0 "" (times a 128))) (not (takes (raw 0 0 "" (times a 129))))
+                             (takes (raw 4 0 (times a 4) (times a 124)))
+                                 (not (takes (raw 4 0 (times a 4) (times a 125))))
+                             (not (takes (raw 4 0 (times a 5) ""))) (not (takes (raw 3 0 (times a 4) "")))))
+    (check "events" (and (takes (raw 0 128 "" (times e 128))) (not (takes (raw 0 129 "" (times e 129))))
+        (not (takes (raw 0 1 "" (times e 2))))))
+    (check "links" (and (takes (raw 0 0 "" (times k 128))) (not (takes (raw 0 0 "" (times k 129))))))
+    (check "status message and tracestate"
+      (and (takes (raw 0 0 "" (cat (tlv 2 "m") (tlv 3 "a=1")))) (not (takes (raw 0 0 "" (times (tlv 2 "m") 2))))
+           (not (takes (raw 0 0 "" (times (tlv 3 "a=1") 2)))) (not (takes (raw 0 0 "" (tlv 3 "a=1,a=2"))))))
+    (let ((r (raw 1 0 a a)))
+      (check "a whole record after the end that the header gives" (and (takes r) (not (takes (cat r a))))))
+    (let ((long (tlv 4 (cat (attr) "x"))))
+      (check "a byte behind the value inside a record of an attribute"
+        (and (takes (raw 1 0 a "")) (takes (raw 0 0 "" a)) (not (takes (raw 1 0 long "")))
+             (not (takes (raw 0 0 "" long))))))
+    (check "a byte behind an event and a link without attributes"
+      (and (takes (raw 0 1 "" e)) (not (takes (raw 0 1 "" (tlv 5 (cat (event) "x")))))
+           (takes (raw 0 0 "" k)) (not (takes (raw 0 0 "" (tlv 6 (cat (link) "x")))))))
+    (check "empty arrays and lists inside eight others"
+        (and (takes (deep 6 7)) (takes (deep 7 7)) (not (takes (deep 6 8))) (not (takes (deep 7 8)))))
+    (all-prefixes (raw 1 1 a (cat (tlv 2 "msg") e k a)) 0)
+    t))
+
+;; Protobuf varint at i of s as #(value-high32 value-low32 next), of at most ten bytes, also one with empty bytes at its
+;; end. Written for this test.
+(def- number ((s str) (i i64) (shift i64) (hi i64) (lo i64)) -> (tuple i64 i64 i64)
+  (check "a varint has at most ten bytes" (fx< shift 70))
+  (let* ((b (byte s i)) (v (fxmod b 128))
+         (lo1 (if (fx< shift 32) (fxmod (fx+ lo (fx* v (fxshl 1 shift))) 4294967296) lo))
+         (hi1 (cond ((fx>= shift 32) (fxmod (fx+ hi (fx* v (fxshl 1 (fx- shift 32)))) 4294967296))
+                    ((fx= shift 28) (fx+ hi (fx/ v 16))) (t hi))))
+    (if (fx>= b 128) (number s (fx+ i 1) (fx+ shift 7) hi1 lo1) (vec hi1 lo1 (fx+ i 1)))))
+
+;; The same for a varint that an encoder wrote: it has no empty byte at its end.
+(def- varint ((s str) (i i64)) -> (tuple i64 i64 i64)
+  (let ((v (number s i 0 0 0)))
+    (check "a varint has no empty last byte" (or (fx= (at v 2) (fx+ i 1)) (fx> (byte s (fx- (at v 2) 1)) 0)))
+    v))
+
+;; Body of the first field number f with wire type 2 in the message s, whose fields must fill it exactly.
+(def- field ((s str) (i i64) (f i64) (found (? str))) -> (? str)
+  (if (fx= i (len s)) found
+    (let* ((tag (varint s i)) (num (fx/ (at tag 1) 8)) (j (at tag 2)))
+      (case (fxmod (at tag 1) 8)
+        (0 (field s (at (varint s j) 2) f found))
+        (1 (field s (fx+ j 8) f found))
+        (5 (field s (fx+ j 4) f found))
+        (2 (let* ((n (varint s j)) (b (at n 2)) (e (fx+ b (at n 1))))
+             (check "a field ends inside its message" (fx<= e (len s)))
+             (field s e f (if (and (null found) (fx= num f)) (sub s b e) found))))
+        (t (error "otel_domain_test FAIL: wire type"))))))
+
+;; Body of field f, which must exist.
+(def- inside ((s str) (f i64)) -> str
+  (let ((x (field s 0 f nil))) (if (null x) (error (cat "otel_domain_test FAIL: no field " (str f))) x)))
+
+;; Encode a request with one span named name with tracestate ts and the attribute key = v, and read the attribute's
+;; value message back.
+(def- sent ((name str) (ts str) (key str) (v pw/OtelVal)) -> str
+  (let* ((sp (pw/make-otelrawspan "0123456789abcdef" "01234567" (times (bytes-byte 0) 8) 1 nil nil 2 1 "" ts name
+      (pw/make-otelu64 0 1)
+               (pw/make-otelu64 0 2) 0 0 0 (vec (pw/make-otelattr key v)) (vec) (vec)))
+         (req (pw/otel-pb-encode-trace-request (pw/make-otelresource (vec) 0) (pw/make-otelscope "s" "1" (vec) 0)
+             (vec sp) ""))
+         (span (inside (inside (inside req 1) 2) 2)) (a (inside span 9)))
+    (check "the span and its attribute keep their names"
+      (and (equal (inside span 5) (repaired name 0)) (equal (or (field span 0 3 nil) "") (repaired ts 0))
+           (equal (inside a 1) (repaired key 0))))
+    (inside a 2)))
+
+;; Bytes of a number as two halves.
+(def- num ((hi i64) (lo i64)) -> str (cat (bytes-u32 lo) (bytes-u32 hi)))
+
+;; The fields of message s from i on, in order: tag and content. A varint is given as its eight bytes.
+(def- fields ((s str) (i i64) (acc (list (pair i64 str)))) -> (list (pair i64 str))
+  (if (fx= i (len s)) (reverse acc)
+    (let* ((tag (varint s i)) (g (at tag 1)) (j (at tag 2)))
+      (case (fxmod g 8)
+        (0 (let ((v (varint s j))) (fields s (at v 2) (cons (cons g (num (at v 0) (at v 1))) acc))))
+        (1 (fields s (fx+ j 8) (cons (cons g (sub s j (fx+ j 8))) acc)))
+        (2 (let* ((n (varint s j)) (b (at n 2)) (e (fx+ b (at n 1))))
+             (check "a field ends inside its message" (fx<= e (len s)))
+             (fields s e (cons (cons g (sub s b e)) acc))))
+        (t (error "otel_domain_test FAIL: wire type"))))))
+
+;; True when the message m is the AnyValue v. Tags of its seven kinds: 10, 16, 24, 33, 42, 50 and 58.
+(def- same ((m str) (v pw/OtelVal)) -> bool
+  (let ((fs (fields m 0 nil)))
+    (and (pairp fs) (null (cdr fs))
+         (let* ((g (car (car fs))) (b (cdr (car fs)))
+                (is (lambda ((tag i64) (x str)) -> bool (and (fx= g tag) (equal b x)))))
+           (match v
+             ((pw/OVStr x) (is 10 x))
+             ((pw/OVBool x) (is 16 (num 0 (if x 1 0))))
+             ((pw/OVInt64 u) (is 24 (num (pw/otelu64-hi32 u) (pw/otelu64-lo32 u))))
+             ((pw/OVDoubleBits u) (is 33 (num (pw/otelu64-hi32 u) (pw/otelu64-lo32 u))))
+             ((pw/OVArray xs) (and (fx= g 42) (same-items (fields b 0 nil) xs 0)))
+             ((pw/OVKvList xs) (and (fx= g 50) (same-pairs (fields b 0 nil) xs 0)))
+             ((pw/OVBytes x) (is 58 x)))))))
+
+;; True when the fields fs are the values xs from i on.
+(def- same-items ((fs (list (pair i64 str))) (xs (vec pw/OtelVal)) (i i64)) -> bool
+  (if (or (null fs) (fx= i (len xs))) (and (null fs) (fx= i (len xs)))
+    (and (fx= (car (car fs)) 10) (same (cdr (car fs)) (at xs i)) (same-items (cdr fs) xs (fx+ i 1)))))
+
+;; True when the fields fs are the keys and values xs from i on.
+(def- same-pairs ((fs (list (pair i64 str))) (xs (vec pw/OtelAttr)) (i i64)) -> bool
+  (if (or (null fs) (fx= i (len xs))) (and (null fs) (fx= i (len xs)))
+    (let ((kv (fields (cdr (car fs)) 0 nil)))
+      (and (fx= (car (car fs)) 10) (fx= (len kv) 2) (fx= (car (nth 0 kv)) 10) (fx= (car (nth 1 kv)) 18)
+           (equal (cdr (nth 0 kv)) (pw/otelattr-key (at xs i))) (same (cdr (nth 1 kv)) (pw/otelattr-val (at xs i)))
+           (same-pairs (cdr fs) xs (fx+ i 1))))))
+
+;; n bytes from b on, each 37 more than the one before, so that every byte value comes, also 0 and bytes that are no
+;; text.
+(def- bytes-from ((b i64) (n i64)) -> str
+  (if (fx= n 0) "" (cat (bytes-byte (fxmod b 256)) (bytes-from (fx+ b 37) (fx- n 1)))))
+
+;; Values of every kind arrive as they are, alone, in an array, in a list, and in lists and arrays inside each other.
+;; Byte strings of 0 to 300 bytes.
+(def- all-values ((n i64)) -> i64
+  (if (fx> n 300) n
+    (let* ((b (pw/OVBytes (bytes-from n n))) (u (pw/make-otelu64 (fx- 4294967295 n) (fx* n 14316557)))
+           (kv (lambda ((k str) (v pw/OtelVal)) -> pw/OtelAttr (pw/make-otelattr k v)))
+           (all (vec b (pw/OVStr (letters (fxmod n 7))) (pw/OVBool t) (pw/OVBool nil) (pw/OVInt64 u) (pw/OVDoubleBits u)
+                     (pw/OVBytes "")))
+           (one (lambda ((v pw/OtelVal)) -> bool (same (sent "op" "" "k" v) v))))
+      (check (cat "values with " (str n) " bytes")
+        (and (one b) (one (pw/OVDoubleBits u)) (one (pw/OVArray all)) (one (pw/OVArray (vec))) (one (pw/OVKvList (vec)))
+             (one (pw/OVKvList (vec (kv "a" b) (kv "bc" (pw/OVArray all)) (kv "d" (pw/OVKvList (vec (kv "e" b))))
+                                    (kv "f" (pw/OVDoubleBits u)))))))
+      (all-values (fx+ n 1)))))
+
+;; Integers on both sides of 2^k for k down to 0, positive and negative.
+(def- all-integers ((k i64)) -> bool
+  (or (fx< k 0)
+      (let* ((p (if (fx< k 32) (vec 0 (fxshl 1 k)) (vec (fxshl 1 (fx- k 32)) 0)))
+             (less (if (fx< k 32) (vec 0 (fx- (at p 1) 1)) (vec (fx- (at p 0) 1) 4294967295)))
+             (one (lambda ((hi i64) (lo i64)) -> bool
+                    (let* ((m (sent "op" "" "n" (pw/OVInt64 (pw/make-otelu64 hi lo)))) (tag (varint m 0))
+                        (r (varint m (at tag 2))))
+                      (and (fx= (at tag 1) 24) (fx= (at r 0) hi) (fx= (at r 1) lo) (fx= (at r 2) (len m)))))))
+        (check (cat "integers around 2^" (str k))
+          (and (one (at p 0) (at p 1)) (one (at less 0) (at less 1))
+              (one (fx- 4294967295 (at p 0)) (fx- 4294967295 (at p 1)))))
+        (all-integers (fx- k 1)))))
+
+;; Strings whose lengths need one, two and three length bytes.
+(def- test-strings () -> bool
+  (let ((one (lambda ((n i64)) -> bool (equal (inside (sent "op" "" "s" (pw/OVStr (times "a" n))) 1) (times "a" n)))))
+    (check "strings of 1, 127, 128, 300, 4000 and 16400 bytes"
+        (and (one 1) (one 127) (one 128) (one 300) (one 4000) (one 16400)))))
+
+;; Names, tracestates, keys and values of 1 to 150 bytes, over all sizes where the encoder changes its way.
+(def- all-lengths ((n i64)) -> i64
+  (if (fx> n 150) n
+    (let ((s (letters n)))
+      (sent s "" "k" (pw/OVBool t)) (sent "op" s "k" (pw/OVBool t)) (sent "op" "" s (pw/OVBool t))
+      (sent s s s (pw/OVBool nil))
+      (check (cat "a value of 60 bytes under a key of " (str n))
+             (equal (inside (sent "op" "" s (pw/OVStr (letters 60))) 1) (letters 60)))
+      (check (cat "a value of " (str n) " bytes") (equal (inside (sent "op" "" "k" (pw/OVStr s)) 1) s))
+      (all-lengths (fx+ n 1)))))
+
+;; A varint of n bytes with last byte b: the others carry seven bits each and say that more follows.
+(def- long-varint ((n i64) (b i64)) -> str
+  (if (fx= n 1) (bytes-byte b) (cat (bytes-byte (fx+ 128 (fxmod (fx* n 29) 128))) (long-varint (fx- n 1) b))))
+
+;; The library's reader against the one of this test, for varints of n to 12 bytes with every last byte b, with other
+;; bytes in front and behind. Ten bytes are the most, and the tenth is 0 or 1. Then the same as the number of refused
+;; spans in an answer, which is below 2^63.
+(def- all-varints ((n i64) (b i64)) -> i64
+  (cond
+    ((fx> n 12) n)
+    ((fx= b 256) (all-varints (fx+ n 1) 0))
+    (t
+     (let* ((v (long-varint n b)) (ok (and (fx< b 128) (or (fx< n 10) (and (fx= n 10) (fx<= b 1)))))
+            (m (cat "ab" v "cdefghijklm")) (end (fx+ 2 n)) (inner (cat (bytes-byte 8) v))
+            (want (if ok (number m 2 0 0 0) (vec 0 0 0))))
+       (bind ((hi i64) (lo i64) (q i64)) (pwire/rd-varint m 2 end)
+         (check (cat "a varint of " (str n) " bytes that ends in " (str b))
+           (cond (ok (and (fx= q end) (fx= hi (at want 0)) (fx= lo (at want 1))))
+                 (t (fx= q (if (fx< n 10) -1 -2))))))
+       (bind ((_hi i64) (_lo i64) (q i64)) (pwire/rd-varint m 2 (fx- end 1))
+         (check (cat "a varint of " (str n) " bytes without the last one") (fx= q (if (fx> n 10) -2 -1))))
+       (check (cat "a count of " (str n) " bytes that ends in " (str b))
+         (match (pw/otel-pb-decode-partial-success (cat (bytes-byte 10) (bytes-byte (len inner)) inner))
+           ((res/Ok ps)
+            (let ((u (pw/otelpartialsuccess-rejected ps)))
+              (and ok (or (fx< n 10) (fx= b 0))
+                   (fx= (pw/otelu64-hi32 u) (at want 0)) (fx= (pw/otelu64-lo32 u) (at want 1)))))
+           ((res/Err e)
+            (cond (ok (and (fx= n 10) (fx= b 1) (equal e "otel: negative PartialSuccess rejected count")))
+                  ((and (fx>= b 128) (fx< n 10)) (equal e "protobuf: truncated input"))
+                  (t (equal e "protobuf: malformed varint (over 10 bytes or past 2^64)"))))))
+       (all-varints n (fx+ b 1))))))
+
+;; The largest count that is taken is 2^63 - 1. The next one is negative as a signed number.
+(def- test-count () -> bool
+  (let ((ok (lambda ((v str)) -> bool
+              (let ((inner (cat (bytes-byte 8) v)))
+                (good (pw/otel-pb-decode-partial-success (cat (bytes-byte 10) (bytes-byte (len inner)) inner)))))))
+    (check "counts of 2^63 - 1 and 2^63"
+      (and (ok (cat (times (bytes-byte 255) 8) (bytes-byte 127)))
+           (not (ok (cat (times (bytes-byte 128) 9) (bytes-byte 1))))))))
+
+;; r with the 32-bit word at i replaced by w.
+(def- with-word ((r str) (i i64) (w i64)) -> str
+  (cat (sub r 0 i) (bytes-u32 w) (sub r (fx+ i 4) (len r))))
+
+;; The decoded span, which must come back unchanged from the library's own encoder.
+(def- span-of ((r str)) -> (? pw/OtelRawSpan)
+  (match (pw/otel-raw-v1-decode r)
+    ((res/Err _) nil)
+    ((res/Ok sp)
+     (check "a decoded span survives another trip"
+       (match (pw/otel-raw-v1-encode sp)
+         ((res/Ok r2) (match (pw/otel-raw-v1-decode r2) ((res/Ok sp2) (equal sp sp2)) ((res/Err _) nil)))
+         ((res/Err _) nil)))
+     sp)))
+
+;; Every flag word: 256 trace flags in turn, remote marks, all 8 kinds, 4 statuses and 8 counts of in-line attributes.
+;; Kinds end at 5, statuses at 2 and counts at 4.
+(def- all-flags ((k i64)) -> i64
+  (if (fx= k 1024) k
+    (let* ((has (fxmod k 2)) (rem (fxmod (fx/ k 2) 2)) (kind (fxmod (fx/ k 4) 8)) (st (fxmod (fx/ k 32) 4))
+           (n (fx/ k 128)) (tf (fxmod (fx* k 37) 256))
+           (w (fx+ tf (fx+ (fx* 256 (fx+ has (fx* 2 rem))) (fx+ (fx* 65536 (fx+ kind (fx* 8 st))) (fx* 16777216 n)))))
+           (sp (span-of (with-word (raw 0 0 (times (tlv 4 (attr)) n) "") 4 w))))
+      (check (cat "flag word " (str w))
+        (if (null sp) (not (and (fx<= rem has) (fx< kind 6) (fx< st 3) (fx< n 5)))
+          (and (fx<= rem has) (fx< kind 6) (fx< st 3) (fx< n 5) (fx= (pw/otelrawspan-trace-flags sp) tf)
+               (eq (pw/otelrawspan-has-is-remote sp) (fx= has 1))
+               (eq (pw/otelrawspan-is-remote sp) (fx= rem 1)) (fx= (pw/otelrawspan-span-kind sp) kind)
+               (fx= (pw/otelrawspan-status-code sp) st)
+               (fx= (len (pw/otelrawspan-attrs sp)) n))))
+      (all-flags (fx+ k 1)))))
+
+;; Each reserved bit alone: 10 to 15, 21 to 23 and 27 to 31 of the flag word, and all of the last word. Each bit of an
+;; id alone is enough, also in the first or second half.
+(def- all-bits ((b i64)) -> bool
+  (or (fx= b 128)
+      (let* ((r (raw 0 0 "" "")) (one (cat (times (bytes-byte 0) (fx/ b 8)) (bytes-byte (fxshl 1 (fxmod b 8)))
+                                           (times (bytes-byte 0) (fx- 15 (fx/ b 8))))))
+        (if (fx>= b 32) t
+          (progn
+            (check (cat "reserved word bit " (str b)) (not (takes (with-word r 76 (fxshl 1 b)))))
+            (if (not (or (and (fx>= b 10) (fx< b 16)) (and (fx>= b 21) (fx< b 24)) (fx>= b 27))) t
+              (check (cat "reserved flag bit " (str b)) (not (takes (with-word r 4 (fx+ 1 (fxshl 1 b)))))))))
+        (check (cat "a trace id with bit " (str b)) (takes (cat (sub r 0 8) one (sub r 24 (len r)))))
+        (if (fx>= b 64) t (check (cat "a span id with bit " (str b))
+                                 (takes (cat (sub r 0 24) (sub one 0 8) (sub r 32 (len r))))))
+        (all-bits (fx+ b 1)))))
+
+;; Attribute record with a key of k bytes and a text of n bytes: 12 + k + n bytes.
+(def- text-attr ((k i64) (n i64)) -> str
+  (tlv 4
+       (strbuf-to-str (strbuf-push-str! (pwire/put-u32 (strbuf-push-byte! (strbuf-push-str! (strbuf-push-u16! (strbuf-new 64) k) (letters k)) 4) n)
+                          (letters n)))))
+
+;; Attribute record k = v with the value bytes v.
+(def- value-attr ((v str)) -> str (tlv 4 (cat (sub (attr) 0 3) v)))
+
+;; Array of n values whose bytes are vs.
+(def- array-of ((n i64) (vs str)) -> str (cat (bytes-byte 6) (sub (bytes-u32 n) 0 2) vs))
+
+;; Both sides of every size: 1024 bytes of name and status message, 2048 of in-line and 16384 of dynamic records, 256
+;; of a key, 4096 of a value and of an event's name, 128 attributes of an event or link, and 256 values inside each
+;; other.
+(def- test-sizes () -> bool
+  (let* ((name (lambda ((n i64)) -> bool
+                 (let ((r (raw 0 0 "" ""))) (takes (cat (sub (with-word r 64 n) 0 80) (letters n))))))
+         (dyn (lambda ((x str)) -> bool (takes (raw 0 0 "" x)))) (yes (cat (bytes-byte 2) (bytes-byte 1)))
+         (bytes-of (lambda ((n i64)) -> str (sub (bytes-u32 n) 0 2)))
+         (ev (lambda ((n i64) (k i64)) -> bool
+               (takes (raw 0 1 "" (tlv 5 (cat (times (bytes-byte 0) 8) (bytes-of n) (letters n) (bytes-of 0)
+                                              (bytes-of k) (times (attr) k)))))))
+         (lk (lambda ((rem i64) (k i64)) -> bool
+               (dyn (tlv 6 (cat (sub (link) 0 25) (bytes-byte rem) (bytes-of 0) (bytes-of 0) (bytes-of k)
+                                (times (attr) k))))))
+         (four (times (text-attr 1 4083) 3)))
+    (check "names" (and (name 0) (name 1024) (not (name 1025))))
+    (check "in-line records" (and (takes (raw 1 0 (text-attr 1 2035) ""))
+                                  (not (takes (raw 1 0 (text-attr 1 2036) "")))))
+    (check "dynamic records" (and (dyn (cat four (text-attr 1 4083))) (not (dyn (cat four (text-attr 1 4084))))))
+    (check "status messages" (and (dyn (tlv 2 (letters 1024))) (not (dyn (tlv 2 (letters 1025))))
+                                  (not (dyn (tlv 2 "")))))
+    (check "tracestates" (and (dyn (tlv 3 (cat "a=" (letters 256)))) (not (dyn (tlv 3 (cat "a=" (letters 257)))))
+                              (not (dyn (tlv 3 "")))))
+    (check "keys" (and (dyn (text-attr 256 1)) (not (dyn (text-attr 257 1)))))
+    (check "keys of lists"
+      (let ((kv (lambda ((n i64)) -> bool
+                  (dyn (value-attr (cat (bytes-byte 7) (bytes-of 1) (bytes-of n) (letters n) yes))))))
+                  (and (kv 256) (not (kv 257)))))
+    (check "values" (and (dyn (text-attr 1 4091)) (not (dyn (text-attr 1 4092)))))
+    (check "yes and no" (and (dyn (value-attr yes)) (dyn (value-attr (cat (bytes-byte 2) (bytes-byte 0))))
+                             (not (dyn (value-attr (cat (bytes-byte 2) (bytes-byte 2)))))))
+    (check "names of events" (and (ev 4096 0) (not (ev 4097 0))))
+    (check "attributes of events and links" (and (ev 1 128) (not (ev 1 129)) (lk 0 128) (not (lk 1 129))))
+    (check "remote marks of links" (and (lk 0 0) (lk 1 0) (not (lk 2 0))))
+    (check "255 values in one array" (and (dyn (value-attr (array-of 255 (times yes 255))))
+                                          (not (dyn (value-attr (array-of 256 (times yes 256)))))))
+    (check "a full array inside another one"
+      (let ((two (lambda ((n i64)) -> bool
+                   (dyn (value-attr (array-of 100 (cat (array-of n (times yes n)) (times yes 99))))))))
+                   (and (two 155) (not (two 156)))))))
+
+;; Bytes of a text or byte string (tag 4 or 5).
+(def- text-of ((tag i64) (x str)) -> str (cat (bytes-byte tag) (bytes-u32 (len x)) x))
+
+;; All kinds of values inside each other come out as they went in: numbers of 64 bits, both truth values, text, bytes
+;; and a list.
+(def- test-values () -> bool
+  (let* ((int8 (lambda ((tag i64) (hi i64) (lo i64)) -> str (cat (bytes-byte tag) (bytes-u32 lo) (bytes-u32 hi))))
+         (two (lambda ((n i64)) -> str (sub (bytes-u32 n) 0 2)))
+         (all (array-of 8 (cat (int8 1 4294967295 4294967289) (cat (bytes-byte 2) (bytes-byte 1))
+                               (cat (bytes-byte 2) (bytes-byte 0)) (int8 3 1074340347 1413754136)
+                            (text-of 4 "abc") (text-of 5 (cat "x" (bytes-byte 0) (bytes-byte 255)))
+                            (array-of 1 (text-of 4 "in"))
+                            (cat (bytes-byte 7) (two 2) (two 1) "p" (text-of 4 "q") (two 2) "rs" (int8 1 0 5)))))
+         (sp (span-of (raw 0 0 "" (value-attr all)))))
+    (check "values of every kind"
+      (and (not (null sp))
+           (equal (pw/otelattr-val (at (pw/otelrawspan-attrs (or sp (error "span"))) 0))
+             (pw/OVArray (vec (pw/OVInt64 (pw/make-otelu64 4294967295 4294967289)) (pw/OVBool t) (pw/OVBool nil)
+                              (pw/OVDoubleBits (pw/make-otelu64 1074340347 1413754136))
+                              (pw/OVStr "abc") (pw/OVBytes (cat "x" (bytes-byte 0) (bytes-byte 255)))
+                              (pw/OVArray (vec (pw/OVStr "in")))
+                              (pw/OVKvList (vec (pw/make-otelattr "p" (pw/OVStr "q"))
+                                                (pw/make-otelattr "rs" (pw/OVInt64 (pw/make-otelu64 0 5))))))))))))
+
+;; 256 values count over the whole tree: five lists or arrays of 50 values each fit, and one value more does not.
+(def- test-branches () -> bool
+  (let* ((yes (cat (bytes-byte 2) (bytes-byte 1))) (two (lambda ((n i64)) -> str (sub (bytes-u32 n) 0 2)))
+         (arr (lambda ((n i64)) -> str (array-of n (times yes n))))
+         (lst (lambda ((n i64)) -> str (cat (bytes-byte 7) (two n) (times (cat (two 1) "k" yes) n))))
+         (ok (lambda ((x str)) -> bool (takes (raw 0 0 "" (value-attr x)))))
+         (key (lambda ((v str)) -> str (cat (two 1) "k" v)))
+         (list-of (lambda ((n i64) (kvs str)) -> str (cat (bytes-byte 7) (two n) kvs))))
+    (check "branches of arrays" (and (ok (array-of 5 (times (arr 50) 5)))
+                                     (not (ok (array-of 5 (cat (times (arr 50) 4) (arr 51)))))))
+    (check "branches of lists"
+      (and (ok (list-of 5 (times (key (lst 50)) 5)))
+           (not (ok (list-of 5 (cat (times (key (lst 50)) 4) (key (lst 51))))))))))
+
+;; Every field of an event and of a link.
+(def- test-parts () -> bool
+  (let* ((two (lambda ((n i64)) -> str (sub (bytes-u32 n) 0 2)))
+         (ev (cat (bytes-u32 7) (bytes-u32 8) (two 4) "ping" (two 9) (two 1) (attr)))
+         (lk (lambda ((rem i64)) -> str (cat "fedcba9876543210" "76543210" (bytes-byte 131) (bytes-byte rem) (two 3)
+                                             "a=1" (two 6) (two 1) (attr))))
+         (sp (span-of (raw 0 1 "" (cat (tlv 5 ev) (tlv 6 (lk 1)) (tlv 6 (lk 0))))))
+         (yes (vec (pw/make-otelattr "k" (pw/OVBool t)))))
+    (if (null sp) (check "a span with an event and links" nil)
+      (progn
+        (check "every field of an event" (equal (at (pw/otelrawspan-events sp) 0)
+                                                (pw/make-otelevent (pw/make-otelu64 8 7) "ping" 9 yes)))
+        (check "every field of a link, in order"
+          (and (equal (at (pw/otelrawspan-links sp) 0) (pw/make-otellink "fedcba9876543210" "76543210" 131 t "a=1" 6
+                                                         yes))
+               (equal (at (pw/otelrawspan-links sp) 1) (pw/make-otellink "fedcba9876543210" "76543210" 131 nil "a=1" 6
+                                                         yes))))
+        (let ((bad (lambda ((i i64) (n i64)) -> bool
+                     (not (takes (raw 0 0 "" (tlv 6 (cat (sub (lk 1) 0 i) (times (bytes-byte 0) n)
+                                                         (sub (lk 1) (fx+ i n) (len (lk 1)))))))))))
+          (check "events and links with a byte behind their attributes"
+            (not (or (takes (raw 0 1 "" (tlv 5 (cat ev "x")))) (takes (raw 0 0 "" (tlv 6 (cat (lk 1) "x")))))))
+          (check "a record that begins with other letters"
+            (let ((r (raw 0 0 "" "")))
+              (and (takes r) (not (takes (cat "xTR1" (sub r 4 (len r))))) (not (takes (cat "OxR1" (sub r 4 (len r)))))
+                   (not (takes (cat "OTx1" (sub r 4 (len r))))) (not (takes (cat "OTR2" (sub r 4 (len r))))))))
+          (check "links without an id" (and (bad 0 16) (bad 16 8)))
+          (check "a link with a state that is none"
+            (not (takes (raw 0 0 "" (tlv 6 (cat (sub (lk 1) 0 28) "A=1" (sub (lk 1) 31 (len (lk 1))))))))))))))
+
+;; Every field of a decoded span, each with its own value.
+(def- test-fields () -> bool
+  (let* ((r0 (raw 0 0 "" (cat (tlv 2 "msg") (tlv 3 "a=1")))) (r1 (with-word (with-word r0 40 11) 44 12))
+         (r2 (with-word (with-word r1 48 13) 52 14))
+         (r3 (with-word (with-word r2 56 (fx+ 21 (fx* 22 65536))) 60 23))
+         (r (cat (sub r3 0 32) "PARENTID" (sub r3 40 (len r3)))) (sp (span-of r)))
+    (if (null sp) (check "a span with all fields" nil)
+      (check "every field of a decoded span"
+        (and (equal (pw/otelrawspan-trace-id sp) "0123456789abcdef") (equal (pw/otelrawspan-span-id sp) "01234567")
+             (equal (pw/otelrawspan-parent-span-id sp) "PARENTID")
+             (equal (pw/otelrawspan-status-msg sp) "msg") (equal (pw/otelrawspan-tracestate sp) "a=1")
+             (equal (pw/otelrawspan-name sp) "op")
+             (equal (pw/otelrawspan-start-ns sp) (pw/make-otelu64 12 11))
+             (equal (pw/otelrawspan-end-ns sp) (pw/make-otelu64 14 13))
+             (fx= (pw/otelrawspan-dropped-attrs sp) 21) (fx= (pw/otelrawspan-dropped-events sp) 22)
+             (fx= (pw/otelrawspan-dropped-links sp) 23))))))
+
+;; Entry point: 0 when everything holds.
+(def main () -> i64
+  (all-thresholds 0 0 0)
+  (check "configurations" (and (fx= (all-words -3 437500 0) 1620) (fx= (all-words -3 0 0) 1620)
+      (fx= (all-words -3 1000000 0) 1620)))
+  (check "ratios outside 0 to 1000000"
+      (not (or (good (smp/otel-sampler-pack-word 2 -1)) (good (smp/otel-sampler-pack-word 2 1000001)))))
+  (all-flag-numbers -1024)
+  (test-short-ways)
+  (all-builders 0)
+  (test-policies)
+  (tails 100)
+  (all-bytes (header nil) 0 0)
+  (all-bytes (header t) 0 0)
+  (all-versions 0)
+  (all-ids 0)
+  (all-contexts 0)
+  (all-ranges 0)
+  (all-hex-flags -300)
+  (all-list-bytes 0)
+  (all-sizes 1 1)
+  (all-sizes 1 12)
+  (all-sizes 1 150)
+  (test-lists)
+  (all-keys 1 0 0)
+  (test-key-sizes)
+  (all-pairs 0)
+  (all-longer 0)
+  (all-places 1 0)
+  (all-tags 0)
+  (test-limits)
+  (all-flags 0)
+  (all-bits 0)
+  (test-sizes)
+  (test-fields)
+  (test-values)
+  (test-branches)
+  (test-parts)
+  (all-lengths 1)
+  (all-integers 63)
+  (all-values 0)
+  (all-varints 1 0)
+  (test-count)
+  (test-strings)
+  0)

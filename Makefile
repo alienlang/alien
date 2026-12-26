@@ -2734,10 +2734,11 @@ test-otel-compiler: build/alien-compiler build/alien build/alien-link build/alie
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	ALIEN_SCRIPT_NO_CACHE=1 build/alien-run --lib-dir lib tests/otel/otel_wave1_compiler_test.aln
 
-# Run Layer A OpenTelemetry runtime, clock PAL, and --lib C-host lifecycle suites.
+# Run Layer A OpenTelemetry runtime, span ring, clock PAL, and --lib C-host lifecycle suites.
 test-otel-runtime: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	ALIEN_SCRIPT_NO_CACHE=1 build/alien-run --lib-dir lib tests/otel/otel_wave2_runtime_test.aln; \
+	ALIEN_SCRIPT_NO_CACHE=1 build/alien-run --lib-dir lib tests/otel/otel_ring_test.aln; \
 	ALIEN_SCRIPT_NO_CACHE=1 build/alien-run --lib-dir lib tests/otel/clock_pal_test.aln; \
 	ALIEN_SCRIPT_NO_CACHE=1 build/alien-run --lib-dir lib tests/otel/lib_lifecycle_test.aln
 
@@ -2757,6 +2758,12 @@ test-otel: build/alien-compiler build/alien build/alien-run
 		[ "$$(printf '%s\n' "$$GUARD_OUT" | tail -n 1)" = '"PASS raw_guard_boundary_test 1078 checks"' ] || { printf '%s\n' "$$GUARD_OUT" >&2; exit 1; }; \
 	done; \
 	echo "[OK] test-otel: raw_guard_boundary_test passed (-O1 and -O2)"; \
+	for O in 1 2; do \
+		./build/alien --lib-dir lib --caps none --strict-types -O$$O --file tests/otel/otel_domain_test.aln --bin "$$OTEL_TMP/otel_domain"; \
+		DOMAIN_OUT=$$("$$OTEL_TMP/otel_domain" --call main --args '()'); \
+		[ "$$(printf '%s\n' "$$DOMAIN_OUT" | tail -n 1)" = "0" ]; \
+	done; \
+	echo "[OK] test-otel: otel_domain_test passed (-O1 and -O2)"; \
 	ALIEN_SCRIPT_NO_CACHE=1 build/alien-run --lib-dir lib tests/otel/otel_wave3_sdk_test.aln; \
 	ALIEN_SCRIPT_NO_CACHE=1 build/alien-run --lib-dir lib tests/otel/otlp_grpc_test.aln
 

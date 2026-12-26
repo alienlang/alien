@@ -1,0 +1,44 @@
+#!/usr/bin/env alien-run
+;;; tests/otel/otel_ring_test.aln -- Builds otel_ring_program.aln with --otel at -O1 and -O2 and runs it for its three
+;;; ring sizes, with the normal heap and with one of 64 KiB, so that drained records move while they are checked.
+;;; usage: alien-run --lib-dir lib tests/otel/otel_ring_test.aln [--compiler PATH]
+
+(import otel_test_kit :only (run-cmd check exact-out-p trim-nl))
+
+;; Run binary bin for ring sizes k .. 2 and count failures.
+(def- run-sizes ((bin str) (tag str) (k i64) (fails i64)) -> i64 (!io !exec)
+  (if (fx= k 3) fails
+    (let* ((args (list "--call" "main" "--args" (cat "(" (str k) ")"))) (a (run-cmd (cons bin args)))
+           (b (run-cmd (append (list bin "--gc-size" "65536") args)))
+           (ok (lambda ((r (list any))) -> bool (and (fx= (nth 0 r) 0) (exact-out-p (nth 1 r) "0")))))
+      (run-sizes bin tag (fx+ k 1)
+        (check (cat "ring-against-queue " tag " size " (str k)) (and (ok a) (ok b))
+          (cat (nth 1 a) (nth 2 a) (nth 1 b) (nth 2 b)) fails)))))
+
+;; Build with --acr and run the check of the capability and of the size of a batch.
+(def- owner ((dir str) (extra (list str)) (fails i64)) -> i64 (!io !fs !exec)
+  (let* ((bin (cat dir "/owner")) (src "tests/otel/otel_ring_program.aln")
+         (c (run-cmd (append (list "build/alien" "--lib-dir" "lib" "--otel" "--acr" "-O2" "--file" src
+                                   "--out-elf" bin)
+                             extra)))
+         (run (lambda ((name str)) -> (list any)
+                (if (fx= (nth 0 c) 0) (run-cmd (list "env" "ALIEN_ACR_WORKERS=8" bin "--call" name "--args" "()")) c)))
+         (r (run "owner-main")) (b (run "batch-main"))
+         (f1 (check "batch-of-two-mebibytes" (and (fx= (nth 0 b) 0) (exact-out-p (nth 1 b) "0"))
+               (cat (nth 1 b) (nth 2 b)) fails)))
+    (check "ring-capability-of-one-actor" (and (fx= (nth 0 r) 0) (exact-out-p (nth 1 r) "0"))
+      (cat (nth 1 r) (nth 2 r)) f1)))
+
+;; Build at level opt with the extra arguments and run.
+(def- level ((dir str) (opt str) (extra (list str)) (fails i64)) -> i64 (!io !fs !exec)
+  (let* ((bin (cat dir "/ring" opt)) (src "tests/otel/otel_ring_program.aln")
+         (c (run-cmd (append (list "build/alien" "--lib-dir" "lib" "--otel" opt "--file" src "--out-elf" bin) extra))))
+    (if (fx= (nth 0 c) 0) (run-sizes bin opt 0 fails)
+      (check (cat "build of the ring program " opt) nil (cat (nth 1 c) (nth 2 c)) fails))))
+
+;; Entry point: 1 when a size fails.
+(def xa-cli-main () -> i64 (!io !fs !exec)
+  (let* ((dir (trim-nl (nth 1 (run-cmd (list "mktemp" "-d"))))) (extra (cdr (sys-argv)))
+         (fails (owner dir extra (level dir "-O2" extra (level dir "-O1" extra 0)))))
+    (run-cmd (list "rm" "-rf" dir))
+    (if (fx= fails 0) (progn (print "[OK] otel_ring_test") 0) 1)))
