@@ -265,7 +265,7 @@
       "tests/stdlib/net/uri_test.aln" "tests/stdlib/net/uri_scale_test.aln"
       "tests/stdlib/codec/protobuf_test.aln" "tests/stdlib/codec/protobuf_w8i_test.aln" "tests/stdlib/codec/protobuf_bomb_time.aln"
       "tests/stdlib/net/dns_test.aln" "tests/stdlib/net/dns_scale_test.aln"
-      "tests/graphql_test.aln" "tests/stdlib/formats/graphql_dos_time.aln"
+      "tests/graphql_test.aln" "tests/stdlib/formats/graphql_w8u_test.aln" "tests/stdlib/formats/graphql_dos_time.aln"
       "tests/asn1_test.aln" "tests/asn1_scale_test.aln"
       "tests/stdlib/data/sketch_test.aln" "tests/stdlib/data/sketch_scale_test.aln"
       "tests/stdlib/net/mime_test.aln" "tests/stdlib/net/mime_scale_test.aln"
