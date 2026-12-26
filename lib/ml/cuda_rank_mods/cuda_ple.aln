@@ -11,8 +11,8 @@
 ;;;     (|x - 1| <= eps) mass indicators -> out[B, D_ple + 2*D_in] in one launch (zero host sync).
 ;;;   * ple-bwd-x-ptx: zero-atomic per-(b, c) backward kernel accumulating dX[B, D_in] over
 ;;;     contiguous CSR bin ranges col_off[D_in + 1] in f32 -> bit-identical A2 == A1 replay.
-;;;   * ple-bwd-params-ptx: zero-atomic 1-CTA-per-bin shared-memory halving-tree reduction over B
-;;;     producing exact f32 gradients d_bin_lo[D_ple] and d_bin_inv_w[D_ple] for learnable bins.
+;;;   * ple-bwd-params-ptx: zero-atomic 1-CTA-per-bin f64 warp-shuffle + 1-barrier shared-partial
+;;;     reduction over B producing f32 gradients d_bin_lo[D_ple] and d_bin_inv_w[D_ple] for learnable bins.
 ;;;   * ple-fwd-plan-compile! / ple-bwd-plan-compile! / ple-plan-run! / ple-plan-free!:
 ;;;     effect-polymorphic CUDA-Graph PLAN_CREATE lifecycle compatible with ml.runtime.
 
@@ -38,6 +38,7 @@
           ple-fwd-kernels-for ple-fwd-kernels ple-bwd-kernels-for ple-bwd-kernels
           ple-all-kernels-for
           ple-fwd-plan-build ple-bwd-plan-build
+          ple-fwd-plan-compile-for! ple-bwd-plan-compile-for!
           ple-fwd-plan-compile! ple-bwd-plan-compile!
           ple-plan-run! ple-plan-free!)
 
@@ -115,6 +116,12 @@
                     (col-off-count-loop col-idx c0 0 n d-in 0)))
              ((o0 !i32-vec) (i32-vec-make (fx+ d-in 1) 0)))
         (col-off-prefix-loop cnt o0 0 d-in 0))))
+
+  (def- check-ple-arch! ((who str) (arch str)) -> str (u/check-arch-sm90a! who arch))
+  (def- ple-ptx-mod-for ((arch str) (entries (list (list str)))) -> str
+    (if (equal arch "sm_90a")
+      (u/ptx-mod-sm90a-for "cuda_ple" arch "7.1" "8.0" entries)
+      (mr/moe-ptx-module-for arch entries)))
 
   ;; Caps grid.y so total CTAs target ~512 (saturating A100/H100 SMs while keeping per-bin metadata resident in registers across multiple batch rows via grid-stride over B).
   (def- cap-gy-for ((b i64) (gx i64)) -> i64
@@ -253,9 +260,9 @@
               (u/il "add.u32 %r5, %r5, %r6|bra L_PF_B|L_PF_DONE:|ret|}")))))
 
   (def ple-fwd-ptx-for ((arch str) (dt sym)) -> str
-    (let ((_a (mr/check-arch! "ple-fwd-ptx-for" arch))
+    (let ((_a (check-ple-arch! "ple-fwd-ptx-for" arch))
           (_d (mr/check-dt! "ple-fwd-ptx-for" dt)))
-      (mr/moe-ptx-module-for arch (list (ple-fwd-entry dt)))))
+      (ple-ptx-mod-for arch (list (ple-fwd-entry dt)))))
   (def ple-fwd-ptx ((dt sym)) -> str (ple-fwd-ptx-for "sm_80" dt))
   (def ple-atoms-fwd-name ((dt sym)) -> str
     (let ((_d (mr/check-dt! "ple-atoms-fwd-name" dt)))
@@ -305,15 +312,24 @@
               (u/il "add.u32 %r5, %r5, %r6|bra L_PA_PLE_LOOP|L_PA_DONE:|ret|}")))))
 
   (def ple-atoms-fwd-ptx-for ((arch str) (dt sym)) -> str
-    (let ((_a (mr/check-arch! "ple-atoms-fwd-ptx-for" arch))
+    (let ((_a (check-ple-arch! "ple-atoms-fwd-ptx-for" arch))
           (_d (mr/check-dt! "ple-atoms-fwd-ptx-for" dt)))
-      (mr/moe-ptx-module-for arch (list (ple-atoms-fwd-entry dt)))))
+      (ple-ptx-mod-for arch (list (ple-atoms-fwd-entry dt)))))
   (def ple-atoms-fwd-ptx ((dt sym)) -> str (ple-atoms-fwd-ptx-for "sm_80" dt))
   (def ple-bwd-x-name ((dt sym)) -> str
     (let ((_d (mr/check-dt! "ple-bwd-x-name" dt)))
       (cat "alien_ple_bwd_x_" (str dt))))
   (def ple-bwd-x-grid ((b i64) (d-in i64)) -> (list i64)
     (let ((gx (mr/ceil-div d-in 256))) (list gx (cap-gy-for b gx) 1)))
+
+  ;; Emits 1 bin contribution inside ple-bwd-x fast K=8 unrolled path.
+  (def- bwd-x-k8-step ((i i64)) -> (list str)
+    (let ((flo (cat "%f" (str (fx+ 12 i))))
+          (fiw (cat "%f" (str (fx+ 20 i))))
+          (fgo (cat "%f" (str (fx+ 28 i)))))
+      (u/il (cat "sub.rn.f32 %f3, %f0, " flo "|mul.rn.f32 %f3, %f3, " fiw
+                 "|setp.gt.f32 %p6, %f3, 0f00000000|setp.lt.f32 %p7, %f3, 0f3F800000|and.pred %p6, %p6, %p7"
+                 "|@%p6 fma.rn.f32 %f10, " fgo ", " fiw ", %f10"))))
 
   (def- ple-bwd-x-entry ((dt sym)) -> (list str)
     (let* ((ps (u/ps "ptr:grad_out|ptr:x|ptr:col_off|ptr:bin_lo|ptr:bin_inv_w|ptr:grad_x|u32:b|u32:d_in|u32:d_ple|u32:d_out"))
@@ -325,20 +341,56 @@
                                          "setp.gt.u32 %p29, %r82, 2147483647|setp.lt.u32 %p29, %r83, %r82|setp.gt.u32 %p29, %r83, 2147483647"))
                             (list (mr/elem-align-check (list "%rd1" "%rd2" "%rd6") (_cu/elem-mask dt)) (mr/elem-align-check (list "%rd3" "%rd4" "%rd5") 3)))
                     (grid-x-checks "%r81" 256 8388608)
-                    (grid-y-checks))))
+                    (grid-y-checks)))
+           (is-f32 (eq dt 'f32)))
       (mr/cat-lines
         (list (mr/head (ple-bwd-x-name dt) (mr/decl-params ps) 256 0)
               (mr/load-params ps 1 80)
               (mr/map-ins (list "add.u32 %r84, %r81, 1"))
               (ple-guard needs extra)
-              (u/il "mov.u32 %r1, %ctaid.x|mov.u32 %r2, %tid.x|mad.lo.u32 %r3, %r1, 256, %r2|setp.ge.u32 %p1, %r3, %r81|@%p1 bra L_BX_DONE")
+              ;; When D_in <= 128 and nctaid.x == 1, pair 2 batch rows across the 256 threads so 0 warps idle!
+              (u/il (cat "mov.u32 %r1, %ctaid.x|mov.u32 %r2, %tid.x|mov.u32 %r16, 0|mov.u32 %r17, 1|"
+                         "setp.le.u32 %p10, %r81, 128|setp.eq.u32 %p11, %r1, 0|and.pred %p10, %p10, %p11|"
+                         "mov.u32 %r18, %nctaid.x|setp.eq.u32 %p11, %r18, 1|and.pred %p10, %p10, %p11|"
+                         "shr.u32 %r19, %r2, 7|and.b32 %r20, %r2, 127|"
+                         "mad.lo.u32 %r3, %r1, 256, %r2|selp.u32 %r3, %r20, %r3, %p10|"
+                         "selp.u32 %r16, %r19, 0, %p10|selp.u32 %r17, 2, 1, %p10|"
+                         "setp.ge.u32 %p1, %r3, %r81|@%p1 bra L_BX_DONE"))
               ;; Load CSR range [s0, s1) for column c = %r3 ONCE per thread and fail closed if invalid.
               (mr/addr "%rd30" "%rd3" "%r3" 4)
               (u/il "ld.global.nc.u32 %r9, [%rd30]|add.u32 %r10, %r3, 1")
               (mr/addr "%rd30" "%rd3" "%r10" 4)
               (u/il (cat "ld.global.nc.u32 %r11, [%rd30]|setp.gt.u32 %p2, %r9, %r11|setp.gt.u32 %p3, %r11, %r82|"
-                         "or.pred %p2, %p2, %p3|@%p2 trap|mov.u32 %r5, %ctaid.y|mov.u32 %r6, %nctaid.y|L_BX_B:|"
-                         "setp.ge.u32 %p4, %r5, %r80|@%p4 bra L_BX_DONE|mad.lo.u32 %r7, %r5, %r81, %r3"))
+                         "or.pred %p2, %p2, %p3|@%p2 trap|"
+                         "mov.u32 %r5, %ctaid.y|mov.u32 %r6, %nctaid.y|mad.lo.u32 %r5, %r5, %r17, %r16|mul.lo.u32 %r6, %r6, %r17|"
+                         ;; Fast K=8 aligned vectorized path: s1 - s0 == 8, s0 & 7 == 0, D_out & 7 == 0, 16B aligned ptrs
+                         "sub.u32 %r21, %r11, %r9|setp.eq.u32 %p12, %r21, 8|"
+                         "and.b32 %r22, %r9, 7|setp.eq.u32 %p13, %r22, 0|and.pred %p12, %p12, %p13|"
+                         "and.b32 %r22, %r83, 7|setp.eq.u32 %p13, %r22, 0|and.pred %p12, %p12, %p13|"
+                         "or.b64 %rd30, %rd1, %rd4|or.b64 %rd30, %rd30, %rd5|and.b64 %rd30, %rd30, 15|"
+                         "setp.eq.u64 %p13, %rd30, 0|and.pred %p12, %p12, %p13|@!%p12 bra L_BX_B"))
+              ;; Preload bin_lo[s0..s0+7] and bin_inv_w[s0..s0+7] ONCE into registers!
+              (mr/addr "%rd30" "%rd4" "%r9" 4)
+              (u/il "ld.global.nc.v4.f32 {%f12, %f13, %f14, %f15}, [%rd30]|ld.global.nc.v4.f32 {%f16, %f17, %f18, %f19}, [%rd30+16]")
+              (mr/addr "%rd30" "%rd5" "%r9" 4)
+              (u/il (cat "ld.global.nc.v4.f32 {%f20, %f21, %f22, %f23}, [%rd30]|ld.global.nc.v4.f32 {%f24, %f25, %f26, %f27}, [%rd30+16]|"
+                         "L_BX8_B:|setp.ge.u32 %p4, %r5, %r80|@%p4 bra L_BX_DONE|mad.lo.u32 %r7, %r5, %r81, %r3"))
+              (mr/ld-elem dt "%f0" "%rd2" "%r7")
+              (u/il "mov.f32 %f10, 0f00000000|mad.lo.u32 %r14, %r5, %r83, %r9")
+              (if is-f32
+                (mr/cat-lines
+                  (list (mr/addr "%rd30" "%rd1" "%r14" 4)
+                        (u/il "ld.global.nc.v4.f32 {%f28, %f29, %f30, %f31}, [%rd30]|ld.global.nc.v4.f32 {%f32, %f33, %f34, %f35}, [%rd30+16]")))
+                (mr/cat-lines
+                  (list (mr/addr "%rd30" "%rd1" "%r14" 2)
+                        (u/il "ld.global.nc.v4.b32 {%r24, %r25, %r26, %r27}, [%rd30]")
+                        (mr/unpack2 dt "%f28" "%f29" "%r24")
+                        (mr/unpack2 dt "%f30" "%f31" "%r25")
+                        (mr/unpack2 dt "%f32" "%f33" "%r26")
+                        (mr/unpack2 dt "%f34" "%f35" "%r27"))))
+              (mr/for-n 8 bwd-x-k8-step)
+              (mr/st-elem dt "%rd6" "%r7" "%f10")
+              (u/il "add.u32 %r5, %r5, %r6|bra L_BX8_B|L_BX_B:|setp.ge.u32 %p4, %r5, %r80|@%p4 bra L_BX_DONE|mad.lo.u32 %r7, %r5, %r81, %r3")
               (mr/ld-elem dt "%f0" "%rd2" "%r7")
               (u/il "mov.f32 %f10, 0f00000000|mul.lo.u32 %r12, %r5, %r83|mov.u32 %r13, %r9|L_BX_J:|setp.ge.u32 %p5, %r13, %r11|@%p5 bra L_BX_STORE")
               (mr/addr "%rd30" "%rd4" "%r13" 4)
@@ -352,28 +404,38 @@
               (u/il "add.u32 %r5, %r5, %r6|bra L_BX_B|L_BX_DONE:|ret|}")))))
 
   (def ple-bwd-x-ptx-for ((arch str) (dt sym)) -> str
-    (let ((_a (mr/check-arch! "ple-bwd-x-ptx-for" arch))
+    (let ((_a (check-ple-arch! "ple-bwd-x-ptx-for" arch))
           (_d (mr/check-dt! "ple-bwd-x-ptx-for" dt)))
-      (mr/moe-ptx-module-for arch (list (ple-bwd-x-entry dt)))))
+      (ple-ptx-mod-for arch (list (ple-bwd-x-entry dt)))))
   (def ple-bwd-x-ptx ((dt sym)) -> str (ple-bwd-x-ptx-for "sm_80" dt))
   (def ple-bwd-params-name ((dt sym)) -> str
     (let ((_d (mr/check-dt! "ple-bwd-params-name" dt)))
       (cat "alien_ple_bwd_params_" (str dt))))
-  ;; 8 contiguous bins x 32 row workers per 256-thread CTA (32-byte coalesced L2 sectors, 128 CTAs at D_ple=1024 saturating A100/H100 SMs with zero-atomic 5-step SMEM tree).
+  ;; 8 contiguous bins x 32 row workers per CTA (32-byte coalesced L2 sectors, 4x-unrolled batch ILP, warp-shuffle + 1-barrier reduction).
   (def ple-bwd-params-grid ((d-ple i64)) -> (list i64)
     (list (mr/ceil-div d-ple 8) 1 1))
 
-  ;; Shared-memory tree halving over 32 row workers per bin (8 bins interleaved at stride 8). Slot index = row * 8 + lane (0..255). d_lo at byte offset 0..1020, d_inv_w at 1024..2044.
-  (def- red-tree-steps ((s i64)) -> (list str)
-    (if (fx< s 1) nil
-      (let ((lbl (cat "L_BP_S" (str s)))
-            (off (fx* (fx* s 8) 4)))
-        (append
-          (u/il (cat "setp.lt.u32 %p10, %r18, " (str s) "|@!%p10 bra " lbl "|add.u32 %r21, %r20, " (str off) "|"
-                     "ld.shared.f32 %f20, [%r20]|ld.shared.f32 %f21, [%r21]|add.rn.f32 %f20, %f20, %f21|"
-                     "st.shared.f32 [%r20], %f20|add.u32 %r22, %r20, 1024|add.u32 %r23, %r21, 1024|ld.shared.f32 %f22, [%r22]|"
-                     "ld.shared.f32 %f23, [%r23]|add.rn.f32 %f22, %f22, %f23|st.shared.f32 [%r22], %f22|" lbl ":|bar.sync 0"))
-          (red-tree-steps (fx/ s 2))))))
+  ;; Emits one unrolled row step at batch row (b-reg + off) in coalesced 8-bin x 32-row-worker ple-bwd-params (f64 accumulation).
+  (def- bp-row-step ((dt sym) (off i64)) -> (list str)
+    (let ((lbl (cat "L_BPU_" (str off))))
+      (mr/cat-lines
+        (list (u/il (cat (if (fx= off 0) "mov.u32 %r26, %r5" (cat "add.u32 %r26, %r5, " (str off)))
+                         "|mad.lo.u32 %r7, %r26, %r81, %r4"))
+              (mr/ld-elem dt "%f0" "%rd2" "%r7")
+              (u/il (cat "sub.rn.f32 %f5, %f0, %f1|mul.rn.f32 %f3, %f5, %f2|"
+                         "setp.gt.f32 %p6, %f3, 0f00000000|setp.lt.f32 %p7, %f3, 0f3F800000|"
+                         "and.pred %p6, %p6, %p7|@!%p6 bra " lbl "|mad.lo.u32 %r8, %r26, %r83, %r3"))
+              (mr/ld-elem dt "%f4" "%rd1" "%r8")
+              (u/il (cat "mul.rn.f32 %f12, %f4, %f7|cvt.f64.f32 %fd2, %f12|add.rn.f64 %fd0, %fd0, %fd2|"
+                         "mul.rn.f32 %f13, %f4, %f5|cvt.f64.f32 %fd3, %f13|add.rn.f64 %fd1, %fd1, %fd3|" lbl ":"))))))
+
+  ;; Emits 64-bit f64 shfl.sync.down reduction step across delta lanes using %r24/%r25 scratch.
+  (def- bp-shfl-f64 ((acc str) (tmp str) (delta i64)) -> (list str)
+    (let ((ds (str delta)))
+      (u/il (cat "mov.b64 {%r24, %r25}, " acc "|"
+                 "shfl.sync.down.b32 %r24, %r24, " ds ", 31, 0xffffffff|"
+                 "shfl.sync.down.b32 %r25, %r25, " ds ", 31, 0xffffffff|"
+                 "mov.b64 " tmp ", {%r24, %r25}|add.rn.f64 " acc ", " acc ", " tmp))))
 
   (def- ple-bwd-params-entry ((dt sym)) -> (list str)
     (let* ((ps (u/ps (cat "ptr:grad_out|ptr:x|ptr:col_idx|ptr:bin_lo|ptr:bin_inv_w|ptr:grad_lo|ptr:grad_inv_w|u32:b|u32:d_in|"
@@ -387,36 +449,61 @@
                             (list (mr/elem-align-check (list "%rd1" "%rd2") (_cu/elem-mask dt)) (mr/elem-align-check (list "%rd3" "%rd4" "%rd5" "%rd6" "%rd7") 3)))
                     (grid-x-checks "%r82" 8 268435456))))
       (mr/cat-lines
-        (list (mr/head (ple-bwd-params-name dt) (mr/decl-params ps) 256 2048)
+        (list (mr/head (ple-bwd-params-name dt) (mr/decl-params ps) 256 0)
+              (list "  .reg .f64 %fd<6>;" "  .shared .align 8 .b8 ple_bp_sm[1024];")
               (mr/load-params ps 1 80)
               (ple-guard needs extra)
-              ;; %r2 = tid.x (0..255), %r17 = lane = tid & 7 (bin offset 0..7), %r18 = row_w = tid >> 3 (row worker 0..31), %r3 = j = ctaid.x * 8 + lane.
-              (u/il (cat "mov.u32 %r2, %tid.x|and.b32 %r17, %r2, 7|shr.u32 %r18, %r2, 3|mov.u32 %r1, %ctaid.x|mad.lo.u32 %r3, %r1, 8, %r17|"
-                         "mov.f32 %f10, 0f00000000|mov.f32 %f11, 0f00000000|setp.ge.u32 %p1, %r3, %r82|@%p1 bra L_BP_RED"))
+              ;; %r2 = tid.x (0..255), %r17 = lane = tid & 7 (8 contiguous bins), %r18 = row_w = tid >> 3 (32 row workers), %r3 = j = ctaid.x * 8 + lane.
+              (u/il (cat "mov.u32 %r94, ple_bp_sm|mov.u32 %r2, %tid.x|and.b32 %r17, %r2, 7|shr.u32 %r18, %r2, 3|mov.u32 %r1, %ctaid.x|mad.lo.u32 %r3, %r1, 8, %r17|"
+                         "mov.f64 %fd0, 0d0000000000000000|mov.f64 %fd1, 0d0000000000000000|setp.ge.u32 %p1, %r3, %r82|@%p1 bra L_BP_RED"))
               (mr/addr "%rd30" "%rd3" "%r3" 4)
               (u/il "ld.global.nc.u32 %r4, [%rd30]|setp.ge.u32 %p2, %r4, %r81|@%p2 trap")
               (mr/addr "%rd30" "%rd4" "%r3" 4)
               (mr/map-ins (list "ld.global.nc.f32 %f1, [%rd30]"))
               (mr/addr "%rd30" "%rd5" "%r3" 4)
-              (u/il (cat "ld.global.nc.f32 %f2, [%rd30]|neg.f32 %f7, %f2|mov.u32 %r5, %r18|L_BP_B:|"
-                         "setp.ge.u32 %p3, %r5, %r80|@%p3 bra L_BP_RED|mad.lo.u32 %r7, %r5, %r81, %r4"))
+              (u/il (cat "ld.global.nc.f32 %f2, [%rd30]|neg.f32 %f7, %f2|mov.u32 %r5, %r18|"
+                         ;; 4x-unrolled coalesced batch loop (strides 0, 32, 64, 96 -> +128)
+                         "L_BP_B4:|add.u32 %r27, %r5, 96|setp.ge.u32 %p3, %r27, %r80|@%p3 bra L_BP_B"))
+              (bp-row-step dt 0)
+              (bp-row-step dt 32)
+              (bp-row-step dt 64)
+              (bp-row-step dt 96)
+              (u/il "add.u32 %r5, %r5, 128|bra L_BP_B4|L_BP_B:|setp.ge.u32 %p3, %r5, %r80|@%p3 bra L_BP_RED|mad.lo.u32 %r7, %r5, %r81, %r4")
               (mr/ld-elem dt "%f0" "%rd2" "%r7")
               (u/il (cat "sub.rn.f32 %f5, %f0, %f1|mul.rn.f32 %f3, %f5, %f2|setp.gt.f32 %p6, %f3, 0f00000000|setp.lt.f32 %p7, %f3, 0f3F800000|"
                          "and.pred %p6, %p6, %p7|@!%p6 bra L_BP_NEXT|mad.lo.u32 %r8, %r5, %r83, %r3"))
               (mr/ld-elem dt "%f4" "%rd1" "%r8")
-              (u/il (cat "fma.rn.f32 %f10, %f4, %f7, %f10|fma.rn.f32 %f11, %f4, %f5, %f11|L_BP_NEXT:|add.u32 %r5, %r5, 32|"
-                         "bra L_BP_B|L_BP_RED:|shl.b32 %r19, %r2, 2|add.u32 %r20, %r94, %r19|st.shared.f32 [%r20], %f10|"
-                         "add.u32 %r22, %r20, 1024|st.shared.f32 [%r22], %f11|bar.sync 0"))
-              (red-tree-steps 16)
-              (u/il (cat "setp.ne.u32 %p11, %r18, 0|or.pred %p11, %p11, %p1|@%p11 bra L_BP_DONE|"
-                         "ld.shared.f32 %f10, [%r20]|add.u32 %r22, %r20, 1024|ld.shared.f32 %f11, [%r22]"))
+              (u/il (cat "mul.rn.f32 %f12, %f4, %f7|cvt.f64.f32 %fd2, %f12|add.rn.f64 %fd0, %fd0, %fd2|"
+                         "mul.rn.f32 %f13, %f4, %f5|cvt.f64.f32 %fd3, %f13|add.rn.f64 %fd1, %fd1, %fd3|"
+                         "L_BP_NEXT:|add.u32 %r5, %r5, 32|bra L_BP_B|L_BP_RED:"))
+              ;; Intra-warp f64 shuffle reduction across 4 row workers per warp (strides 16 and 8 -> 0 SMEM/barriers!)
+              (bp-shfl-f64 "%fd0" "%fd4" 16)
+              (bp-shfl-f64 "%fd1" "%fd4" 16)
+              (bp-shfl-f64 "%fd0" "%fd4" 8)
+              (bp-shfl-f64 "%fd1" "%fd4" 8)
+              ;; Lanes 0..7 of each warp (8 warps x 8 bins) write f64 into 1024-byte SMEM -> 1 SINGLE bar.sync!
+              (u/il (cat "and.b32 %r19, %r2, 31|shr.u32 %r20, %r2, 5|setp.ge.u32 %p10, %r19, 8|@%p10 bra L_BP_SYN|"
+                         "shl.b32 %r21, %r20, 6|shl.b32 %r22, %r19, 3|add.u32 %r21, %r21, %r22|add.u32 %r21, %r94, %r21|"
+                         "st.shared.f64 [%r21], %fd0|st.shared.f64 [%r21+512], %fd1|"
+                         "L_BP_SYN:|bar.sync 0|setp.ge.u32 %p10, %r2, 8|or.pred %p10, %p10, %p1|@%p10 bra L_BP_DONE|"
+                         "shl.b32 %r21, %r2, 3|add.u32 %r21, %r94, %r21|"
+                         "ld.shared.f64 %fd0, [%r21]|ld.shared.f64 %fd4, [%r21+64]|add.rn.f64 %fd0, %fd0, %fd4|"
+                         "ld.shared.f64 %fd4, [%r21+128]|add.rn.f64 %fd0, %fd0, %fd4|ld.shared.f64 %fd4, [%r21+192]|add.rn.f64 %fd0, %fd0, %fd4|"
+                         "ld.shared.f64 %fd4, [%r21+256]|add.rn.f64 %fd0, %fd0, %fd4|ld.shared.f64 %fd4, [%r21+320]|add.rn.f64 %fd0, %fd0, %fd4|"
+                         "ld.shared.f64 %fd4, [%r21+384]|add.rn.f64 %fd0, %fd0, %fd4|ld.shared.f64 %fd4, [%r21+448]|add.rn.f64 %fd0, %fd0, %fd4|"
+                         "add.u32 %r22, %r21, 512|"
+                         "ld.shared.f64 %fd1, [%r22]|ld.shared.f64 %fd4, [%r22+64]|add.rn.f64 %fd1, %fd1, %fd4|"
+                         "ld.shared.f64 %fd4, [%r22+128]|add.rn.f64 %fd1, %fd1, %fd4|ld.shared.f64 %fd4, [%r22+192]|add.rn.f64 %fd1, %fd1, %fd4|"
+                         "ld.shared.f64 %fd4, [%r22+256]|add.rn.f64 %fd1, %fd1, %fd4|ld.shared.f64 %fd4, [%r22+320]|add.rn.f64 %fd1, %fd1, %fd4|"
+                         "ld.shared.f64 %fd4, [%r22+384]|add.rn.f64 %fd1, %fd1, %fd4|ld.shared.f64 %fd4, [%r22+448]|add.rn.f64 %fd1, %fd1, %fd4|"
+                         "cvt.rn.f32.f64 %f10, %fd0|cvt.rn.f32.f64 %f11, %fd1"))
               (mr/st-elem 'f32 "%rd6" "%r3" "%f10")
               (mr/st-elem 'f32 "%rd7" "%r3" "%f11")
               (list "L_BP_DONE:" "  ret;" "}")))))
   (def ple-bwd-params-ptx-for ((arch str) (dt sym)) -> str
-    (let ((_a (mr/check-arch! "ple-bwd-params-ptx-for" arch))
+    (let ((_a (check-ple-arch! "ple-bwd-params-ptx-for" arch))
           (_d (mr/check-dt! "ple-bwd-params-ptx-for" dt)))
-      (mr/moe-ptx-module-for arch (list (ple-bwd-params-entry dt)))))
+      (ple-ptx-mod-for arch (list (ple-bwd-params-entry dt)))))
   (def ple-bwd-params-ptx ((dt sym)) -> str (ple-bwd-params-ptx-for "sm_80" dt))
 
   ;; Plan emitter shorthands delegating to ml.cuda_ptx_util. Creates a PLE PLAN_CREATE emitter state.
@@ -438,7 +525,7 @@
     (list "grad_x" "grad_lo" "grad_inv_w"))
 
   (def ple-fwd-kernels-for ((arch str) (c PleCudaCfg)) -> (list PleKSpec)
-    (let ((_a (mr/check-arch! "ple-fwd-kernels-for" arch))
+    (let ((_a (check-ple-arch! "ple-fwd-kernels-for" arch))
           (_c (check-cfg! "ple-fwd-kernels-for" c))
           (dt (plecudacfg-dt c)))
       (if (plecudacfg-with-atoms c)
@@ -447,7 +534,7 @@
   (def ple-fwd-kernels ((c PleCudaCfg)) -> (list PleKSpec)
     (ple-fwd-kernels-for "sm_80" c))
   (def ple-bwd-kernels-for ((arch str) (c PleCudaCfg)) -> (list PleKSpec)
-    (let ((_a (mr/check-arch! "ple-bwd-kernels-for" arch))
+    (let ((_a (check-ple-arch! "ple-bwd-kernels-for" arch))
           (_c (check-cfg! "ple-bwd-kernels-for" c))
           (dt (plecudacfg-dt c)))
       (list (make-plekspec (ple-bwd-x-name dt) (ple-bwd-x-ptx-for arch dt) 256)
@@ -463,9 +550,9 @@
                       (make-plekspec (ple-bwd-x-name dt) (ple-bwd-x-ptx-for arch dt) 256)
                       (make-plekspec (ple-bwd-params-name dt) (ple-bwd-params-ptx-for arch dt) 256))
                 (all-kspecs-loop (cdr dts) arch)))))
-  ;; All 12 forward + backward PTX kernel variants across f32/bf16/f16 for arch ("sm_80" or "sm_90").
+  ;; All 12 forward + backward PTX kernel variants across f32/bf16/f16 for arch ("sm_80", "sm_90", or "sm_90a").
   (def ple-all-kernels-for ((arch str)) -> (list PleKSpec)
-    (let ((_a (mr/check-arch! "ple-all-kernels-for" arch)))
+    (let ((_a (check-ple-arch! "ple-all-kernels-for" arch)))
       (all-kspecs-loop (list 'f32 'bf16 'f16) arch)))
 
   ;; Pure CUDA-Graph PLAN_CREATE builder for forward PLE (or fused PLE + zero/one atom indicators).
@@ -530,10 +617,10 @@
       (lambda ((k any)) -> str (plekspec-ptx k))
       (lambda ((k any)) -> i64 (plekspec-threads k))
       "ple-plan-compile!: non-positive kid for " t acc))
-  ;; Compiles a live CUDA-Graph-capturable forward PLE plan.
-  (def (ple-fwd-plan-compile! !e) ((load-fn (fn (str str i64) (pair sym any) !e))
-                                   (create-fn (fn (i64 (list i64) (list str)) (pair sym any) !e))
-                                   (c PleCudaCfg) (refs (map str str)) (n-in i64))
+  ;; Compiles a live CUDA-Graph-capturable forward PLE plan targeting arch ("sm_80", "sm_90", or "sm_90a").
+  (def (ple-fwd-plan-compile-for! !e) ((load-fn (fn (str str i64) (pair sym any) !e))
+                                       (create-fn (fn (i64 (list i64) (list str)) (pair sym any) !e))
+                                       (arch str) (c PleCudaCfg) (refs (map str str)) (n-in i64))
     -> (pair sym any) !e
     (cond
       ((not (ple-cfg-ok-p c)) (cons 'err "ple-fwd-plan-compile!: invalid PleCudaCfg"))
@@ -541,18 +628,24 @@
       (t (let ((miss (mr/pe-first-missing (ple-fwd-input-keys) refs)))
            (if (fx> (len miss) 0)
              (cons 'err (cat "ple-fwd-plan-compile!: missing input ref for " miss))
-             (let ((kr (load-all! load-fn (ple-fwd-kernels c) (map))))
+             (let ((kr (load-all! load-fn (ple-fwd-kernels-for arch c) (map))))
                (if (eq (car kr) 'err) kr
                  (let* ((kids (cdr kr))
                         (plan (ple-fwd-plan-build c kids refs))
                         (pr (funcall create-fn n-in (pleplan-out-regs plan) (pleplan-lines plan))))
                    (if (eq (car pr) 'err) pr
                      (cons 'ok (make-plehandle (cdr pr) plan kids)))))))))))
-
-  ;; Compiles a live CUDA-Graph-capturable backward PLE plan (grad_x, grad_lo, grad_inv_w).
-  (def (ple-bwd-plan-compile! !e) ((load-fn (fn (str str i64) (pair sym any) !e))
+  ;; Compiles a live CUDA-Graph-capturable forward PLE plan (sm_80 default).
+  (def (ple-fwd-plan-compile! !e) ((load-fn (fn (str str i64) (pair sym any) !e))
                                    (create-fn (fn (i64 (list i64) (list str)) (pair sym any) !e))
                                    (c PleCudaCfg) (refs (map str str)) (n-in i64))
+    -> (pair sym any) !e
+    (ple-fwd-plan-compile-for! load-fn create-fn "sm_80" c refs n-in))
+
+  ;; Compiles a live CUDA-Graph-capturable backward PLE plan targeting arch ("sm_80", "sm_90", or "sm_90a").
+  (def (ple-bwd-plan-compile-for! !e) ((load-fn (fn (str str i64) (pair sym any) !e))
+                                       (create-fn (fn (i64 (list i64) (list str)) (pair sym any) !e))
+                                       (arch str) (c PleCudaCfg) (refs (map str str)) (n-in i64))
     -> (pair sym any) !e
     (cond
       ((not (ple-cfg-ok-p c)) (cons 'err "ple-bwd-plan-compile!: invalid PleCudaCfg"))
@@ -560,13 +653,19 @@
       (t (let ((miss (mr/pe-first-missing (ple-bwd-input-keys) refs)))
            (if (fx> (len miss) 0)
              (cons 'err (cat "ple-bwd-plan-compile!: missing input ref for " miss))
-             (let ((kr (load-all! load-fn (ple-bwd-kernels c) (map))))
+             (let ((kr (load-all! load-fn (ple-bwd-kernels-for arch c) (map))))
                (if (eq (car kr) 'err) kr
                  (let* ((kids (cdr kr))
                         (plan (ple-bwd-plan-build c kids refs))
                         (pr (funcall create-fn n-in (pleplan-out-regs plan) (pleplan-lines plan))))
                    (if (eq (car pr) 'err) pr
                      (cons 'ok (make-plehandle (cdr pr) plan kids)))))))))))
+  ;; Compiles a live CUDA-Graph-capturable backward PLE plan (sm_80 default).
+  (def (ple-bwd-plan-compile! !e) ((load-fn (fn (str str i64) (pair sym any) !e))
+                                   (create-fn (fn (i64 (list i64) (list str)) (pair sym any) !e))
+                                   (c PleCudaCfg) (refs (map str str)) (n-in i64))
+    -> (pair sym any) !e
+    (ple-bwd-plan-compile-for! load-fn create-fn "sm_80" c refs n-in))
 
   ;; Executes a compiled PleHandle via run-fn.
   (def (ple-plan-run! !e) ((run-fn (fn (i64 (list i64) (list i64)) (pair sym any) !e))

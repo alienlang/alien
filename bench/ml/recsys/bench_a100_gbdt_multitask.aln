@@ -3,8 +3,10 @@
 
 (import sh :as sh)
 (import ml.runtime :as rt)
+(import ml.cuda_ptx_util :as pu)
 (import ml.cuda_gbdt_oblivious :as go)
 (import ml.cuda_gbdt_multitask :as mt)
+(import ml.cuda_gbdt_mt_sm90a :as mt90)
 (import bench_ml_recsys_common :as bmc)
 
 (def- unwrap ((who str) (r any)) -> any
@@ -18,23 +20,92 @@
 (def- run-iters! ((sess rt/RtSession) (pid i64) (in-hs (list i64)) (prev (list i64)) (i i64) (n i64)) -> (list i64) (!io !net !try)
   (if (fx>= i n) prev (run-iters! sess pid in-hs (unwrap "prun" (rt/rt-plan-run sess pid in-hs prev)) (fx+ i 1) n)))
 
-(def- bench-train! ((sess rt/RtSession) (cell str) (nr i64) (nf i64) (nt i64) (nb i64) (d i64) (ntiles i64) (iters i64)) -> str (!io !fs !net !exec !try)
+(def- load-ptx-smem! ((sess rt/RtSession) (nm str) (ptx str) (bx i64) (smem i64)) -> (pair sym any) (!io !fs !net !try)
+  (if (fx> smem 0)
+    (rt/rt-kernel-load-ptx-smem sess nm ptx bx smem)
+    (bmc/load-ptx! sess nm ptx bx)))
+
+;; Deterministic parallel GPU hash filling packed u8x4 words in [0, nb-1] (matches PyTorch bit-for-bit!).
+(def- bench-mt-fill-qmat-ptx ((arch str)) -> str
+  (cat (if (equal arch "sm_90a") ".version 8.5\n.target sm_90a\n" ".version 7.1\n.target sm_80\n")
+       ".address_size 64\n"
+       ".visible .entry bench_mt_fill_qmat(.param .u64 p_out, .param .u64 p_len, .param .u32 p_n, .param .u32 p_mask, .param .u32 p_seed)\n{\n"
+       "  .reg .pred %p<2>; .reg .u32 %r<12>; .reg .u64 %rd<4>;\n"
+       "  ld.param.u64 %rd0, [p_out]; cvta.to.global.u64 %rd0, %rd0;\n"
+       "  ld.param.u32 %r0, [p_n]; ld.param.u32 %r1, [p_mask]; ld.param.u32 %r2, [p_seed];\n"
+       "  mov.u32 %r3, %ctaid.x; mov.u32 %r4, %tid.x; mad.lo.u32 %r5, %r3, 256, %r4;\n"
+       "  setp.ge.u32 %p0, %r5, %r0; @%p0 bra L_DONE;\n"
+       "  xor.b32 %r6, %r5, %r2; mul.lo.u32 %r6, %r6, 1664525; add.u32 %r6, %r6, 1013904223;\n"
+       "  xor.b32 %r7, %r6, %r5; mul.lo.u32 %r7, %r7, 2246822519; shr.u32 %r8, %r7, 13; xor.b32 %r7, %r7, %r8;\n"
+       "  and.b32 %r9, %r7, %r1;\n"
+       "  mul.wide.u32 %rd1, %r5, 4; add.u64 %rd1, %rd0, %rd1; st.global.u32 [%rd1], %r9;\n"
+       "L_DONE: ret;\n}\n"))
+
+(def- gpu-rand-xb! ((sess rt/RtSession) (arch str) (n i64) (nb i64) (seed i64)) -> i64 (!io !fs !net !try)
+  (let* ((m1 (fx- nb 1))
+         (mask4 (fxor m1 (fxor (fxshl m1 8) (fxor (fxshl m1 16) (fxshl m1 24)))))
+         (kid (unwrap "fk" (bmc/load-ptx! sess "bench_mt_fill_qmat" (bench-mt-fill-qmat-ptx arch) 256)))
+         (hq (unwrap "hq" (rt/rt-fill sess 'i32 n 0)))
+         (_l (unwrap "fl" (rt/rt-kernel-launch sess kid (list (fx/ (fx+ n 255) 256) 1 1) (list 256 1 1) nil
+                            (list (cat "w:i32:" (str hq)) (cat "s:u32:" (str n))
+                                  (cat "s:u32:" (str mask4)) (cat "s:u32:" (str seed)))))))
+    hq))
+
+;; Deterministic GPU label filler: y[i] = 1.0 if ((i + (i >> 5)) & 3) == 0 else 0.0 (matches PyTorch bit-for-bit!).
+(def- bench-mt-fill-y-ptx ((arch str)) -> str
+  (cat (if (equal arch "sm_90a") ".version 8.5\n.target sm_90a\n" ".version 7.1\n.target sm_80\n")
+       ".address_size 64\n"
+       ".visible .entry bench_mt_fill_y(.param .u64 p_out, .param .u64 p_len, .param .u32 p_n)\n{\n"
+       "  .reg .pred %p<2>; .reg .u32 %r<8>; .reg .f32 %f<2>; .reg .u64 %rd<4>;\n"
+       "  ld.param.u64 %rd0, [p_out]; cvta.to.global.u64 %rd0, %rd0; ld.param.u32 %r0, [p_n];\n"
+       "  mov.u32 %r1, %ctaid.x; mov.u32 %r2, %tid.x; mad.lo.u32 %r3, %r1, 256, %r2;\n"
+       "  setp.ge.u32 %p0, %r3, %r0; @%p0 bra L_DONE;\n"
+       "  shr.u32 %r4, %r3, 5; add.u32 %r4, %r3, %r4; and.b32 %r4, %r4, 3;\n"
+       "  setp.eq.u32 %p1, %r4, 0; selp.f32 %f0, 0f3F800000, 0f00000000, %p1;\n"
+       "  mul.wide.u32 %rd1, %r3, 4; add.u64 %rd1, %rd0, %rd1; st.global.f32 [%rd1], %f0;\n"
+       "L_DONE: ret;\n}\n"))
+
+(def- gpu-mt-labels! ((sess rt/RtSession) (arch str) (n i64)) -> i64 (!io !fs !net !try)
+  (let* ((kid (unwrap "yk" (bmc/load-ptx! sess "bench_mt_fill_y" (bench-mt-fill-y-ptx arch) 256)))
+         (hy (unwrap "hy" (rt/rt-fill sess 'f32 n 0.0)))
+         (_l (unwrap "yl" (rt/rt-kernel-launch sess kid (list (fx/ (fx+ n 255) 256) 1 1) (list 256 1 1) nil
+                            (list (cat "w:f32:" (str hy)) (cat "s:u32:" (str n)))))))
+    hy))
+
+(def- fill-i32-mod-lp ((v !i32-vec) (i i64) (n i64) (mul i64) (m i64) (add i64)) -> i32-vec
+  (if (fx>= i n) v
+    (fill-i32-mod-lp (i32-vec-set v i (fx+ add (fxmod (fx* i mul) m))) (fx+ i 1) n mul m add)))
+
+(def- fill-f32-mod-lp ((v !f32-vec) (i i64) (n i64)) -> f32-vec
+  (if (fx>= i n) v
+    (fill-f32-mod-lp (f32-vec-set v i (f64* 0.005 (f64 (fx- (fxmod i 17) 8)))) (fx+ i 1) n)))
+
+(def- bench-train! ((sess rt/RtSession) (arch str) (cell str) (nr i64) (nf i64) (nt i64) (nb i64) (d i64) (ntiles i64) (iters i64)) -> str (!io !fs !net !exec !try)
   (let* ((nw (go/gbdt-n-words nr))
          (cfg (mt/make-mtgbdtcfg 'bce nr nf nt nb d ntiles 1
                 (go/gbdt-f32-bits-one) (go/gbdt-f32-bits-one)
                 (go/gbdt-f32-bits-scale-default) (go/gbdt-f32-bits-inv-scale-default)))
-         (h-xb (unwrap "xb" (rt/rt-upload-i32 sess (i32-vec-make (fx* nf nw) 0))))
+         (h-xb (gpu-rand-xb! sess arch (fx* nf nw) nb 1234567))
          (h-f  (unwrap "f"  (rt/rt-fill sess 'f32 (fx* nt nr) 0.0)))
-         (h-y  (unwrap "y"  (rt/rt-fill sess 'f32 (fx* nt nr) 0.0)))
+         (h-y  (gpu-mt-labels! sess arch (fx* nt nr)))
          (h-w  (unwrap "w"  (rt/rt-fill sess 'f32 nr 1.0)))
          (h-tw (unwrap "tw" (rt/rt-fill sess 'f32 nt 1.0)))
          (h-cm (unwrap "cm" (rt/rt-upload-i32 sess (i32-vec-make nf 1))))
          (refs (put (put (put (put (put (put (map) "x_bin" "p:0") "f_raw" "p:1") "y" "p:2") "row_w" "p:3") "task_w" "p:4") "col_mask" "p:5"))
-         (hp (unwrap "cp" (mt/mtgbdt-tree-train-plan-compile!
-                            (lambda ((nm str) (ptx str) (bx i64)) (bmc/load-ptx! sess nm ptx bx))
+         (hp (unwrap "cp" (mt90/mtgbdt-tree-train-plan-compile-fast!
+                            (lambda ((nm str) (ptx str) (bx i64) (sm i64)) (load-ptx-smem! sess nm ptx bx sm))
                             (lambda ((ni i64) (os (list i64)) (ls (list str))) (rt/rt-plan-create sess ni os ls))
-                            cfg refs 6)))
+                            arch cfg refs 6)))
          (pid (mt/mtgbdthandle-pid hp))
+         ;; Off-the-clock 1-tree parity snapshot from fresh f_raw=0.0
+         (h-fp (unwrap "fp" (rt/rt-fill sess 'f32 (fx* nt nr) 0.0)))
+         (po (unwrap "prp" (rt/rt-plan-run sess pid (list h-xb h-fp h-y h-w h-tw h-cm) nil)))
+         (v-tf (unwrap "dtf" (rt/rt-download-i32 sess (at po 0))))
+         (v-tb (unwrap "dtb" (rt/rt-download-i32 sess (at po 1))))
+         (v-f  (unwrap "df"  (rt/rt-download-f32 sess h-fp)))
+         (p-tf0 (at v-tf 0)) (p-tb0 (at v-tb 0))
+         (p0 (at v-f 0)) (p1 (at v-f 1)) (p2 (at v-f 2)) (p3 (at v-f 3))
+         (_fpo (progn (rt/rt-free sess h-fp) (rt/rt-free sess (at po 0)) (rt/rt-free sess (at po 1)) (rt/rt-free sess (at po 2))))
          (ins (list h-xb h-f h-y h-w h-tw h-cm))
          (wo (run-iters! sess pid ins nil 0 3))
          (_s0 (unwrap "s0" (rt/rt-sync sess)))
@@ -49,21 +120,27 @@
     (rt/rt-free sess h-w) (rt/rt-free sess h-tw) (rt/rt-free sess h-cm)
     (print (cat "M38_BENCH " cell " mode=train nr=" (str nr) " nf=" (str nf) " nt=" (str nt) " d=" (str d) " alien_ms=" (str ms)))
     (cat "{\"cell\":\"" cell "\",\"mode\":\"train\",\"n_rows\":" (str nr) ",\"n_feats\":" (str nf)
-         ",\"n_tasks\":" (str nt) ",\"depth\":" (str d) ",\"alien_ms\":" (str ms) "}")))
+         ",\"n_tasks\":" (str nt) ",\"n_bins\":" (str nb) ",\"depth\":" (str d) ",\"alien_ms\":" (str ms)
+         ",\"parity_tf0\":" (str p-tf0) ",\"parity_tb0\":" (str p-tb0)
+         ",\"parity_head\":[" (str p0) "," (str p1) "," (str p2) "," (str p3) "]}")))
 
-(def- bench-infer! ((sess rt/RtSession) (cell str) (nr i64) (nf i64) (nt i64) (ntrees i64) (d i64) (iters i64)) -> str (!io !fs !net !exec !try)
+(def- bench-infer! ((sess rt/RtSession) (arch str) (cell str) (nr i64) (nf i64) (nt i64) (ntrees i64) (d i64) (iters i64)) -> str (!io !fs !net !exec !try)
   (let* ((nw (go/gbdt-n-words nr))
          (nl (go/gbdt-pow2 d))
-         (h-xb (unwrap "xb" (rt/rt-upload-i32 sess (i32-vec-make (fx* nf nw) 0))))
-         (h-tf (unwrap "tf" (rt/rt-upload-i32 sess (i32-vec-make (fx* ntrees d) 0))))
-         (h-tb (unwrap "tb" (rt/rt-upload-i32 sess (i32-vec-make (fx* ntrees d) 0))))
-         (h-lv (unwrap "lv" (rt/rt-fill sess 'f32 (fx* ntrees (fx* nt nl)) 0.01)))
+         (h-xb (gpu-rand-xb! sess arch (fx* nf nw) 32 7654321))
+         (tfv  (let (((v !i32-vec) (i32-vec-make (fx* ntrees d) 0))) (fill-i32-mod-lp v 0 (fx* ntrees d) 7 nf 0)))
+         (tbv  (let (((v !i32-vec) (i32-vec-make (fx* ntrees d) 0))) (fill-i32-mod-lp v 0 (fx* ntrees d) 11 30 1)))
+         (h-tf (unwrap "tf" (rt/rt-upload-i32 sess tfv)))
+         (h-tb (unwrap "tb" (rt/rt-upload-i32 sess tbv)))
+         (h-lv (unwrap "lv" (rt/rt-upload-f32 sess
+                 (let (((v !f32-vec) (f32-vec-make (fx* ntrees (fx* nt nl)) 0.0)))
+                   (fill-f32-mod-lp v 0 (fx* ntrees (fx* nt nl)))))))
          (h-bs (unwrap "bs" (rt/rt-fill sess 'f32 nt 0.0)))
          (irefs (put (put (put (put (put (map) "x_bin" "p:0") "tree_feats" "p:1") "tree_bins" "p:2") "leaf_vals" "p:3") "base" "p:4"))
-         (hi (unwrap "ci" (mt/mtgbdt-infer-plan-compile!
-                            (lambda ((nm str) (ptx str) (bx i64)) (bmc/load-ptx! sess nm ptx bx))
+         (hi (unwrap "ci" (mt90/mtgbdt-infer-plan-compile-fast!
+                            (lambda ((nm str) (ptx str) (bx i64) (sm i64)) (load-ptx-smem! sess nm ptx bx sm))
                             (lambda ((ni i64) (os (list i64)) (ls (list str))) (rt/rt-plan-create sess ni os ls))
-                            nr nf ntrees d nt irefs 5)))
+                            arch nr nf ntrees d nt irefs 5)))
          (pid (mt/mtgbdthandle-pid hi))
          (ins (list h-xb h-tf h-tb h-lv h-bs))
          (wo (run-iters! sess pid ins nil 0 10))
@@ -72,13 +149,16 @@
          (mo (run-iters! sess pid ins wo 0 iters))
          (_s1 (unwrap "s1" (rt/rt-sync sess)))
          (t1 (sys-time-ns))
+         (v-out (unwrap "dout" (rt/rt-download-f32 sess (at mo 0))))
+         (o0 (at v-out 0)) (o1 (at v-out 1)) (o2 (at v-out 2)) (o3 (at v-out 3))
          (us (f64/ (f64 (fx- t1 t0)) (f64* (f64 iters) 1000.0))))
     (mt/mtgbdt-plan-free! (lambda ((p i64)) (rt/rt-plan-free sess p)) hi)
     (rt/rt-free sess (at mo 0))
     (rt/rt-free sess h-xb) (rt/rt-free sess h-tf) (rt/rt-free sess h-tb) (rt/rt-free sess h-lv) (rt/rt-free sess h-bs)
     (print (cat "M38_BENCH " cell " mode=infer nr=" (str nr) " nf=" (str nf) " nt=" (str nt) " ntrees=" (str ntrees) " alien_us=" (str us)))
     (cat "{\"cell\":\"" cell "\",\"mode\":\"infer\",\"n_rows\":" (str nr) ",\"n_feats\":" (str nf)
-         ",\"n_tasks\":" (str nt) ",\"n_trees\":" (str ntrees) ",\"depth\":" (str d) ",\"alien_us\":" (str us) "}")))
+         ",\"n_tasks\":" (str nt) ",\"n_trees\":" (str ntrees) ",\"depth\":" (str d) ",\"alien_us\":" (str us)
+         ",\"parity_head\":[" (str o0) "," (str o1) "," (str o2) "," (str o3) "]}")))
 
 (def main () -> i64 (!io !fs !net !exec !try)
   (let* ((outp (arg-get (cli-args) "--out" "/tmp/aln_gbdt_multitask.json"))
@@ -86,13 +166,15 @@
          (sess (unwrap "rt" (rt/rt-start bin "cuda")))
          (_fi (rt/rt-enable-fast-ipc! sess))
          (_cg (unwrap "cg" (rt/rt-set-plan-cgraph sess t)))
-         (r1 (bench-train! sess "mt_gbdt_train_100k_f64_t4_d6"   100000 64  4 32 6  4 10))
-         (r2 (bench-train! sess "mt_gbdt_train_500k_f64_t4_d6"   500000 64  4 32 6  8  6))
-         (r3 (bench-train! sess "mt_gbdt_train_500k_f64_t8_d6"   500000 64  8 32 6  8  5))
-         (r4 (bench-train! sess "mt_gbdt_train_1m_f64_t4_d6"    1000000 64  4 32 6 16  4))
-         (r5 (bench-train! sess "mt_gbdt_train_1m_f64_t8_d6"    1000000 64  8 32 6 16  3))
-         (r6 (bench-infer! sess "mt_gbdt_infer100_100k_t8_d6"    100000 64  8 100 6 40))
-         (r7 (bench-infer! sess "mt_gbdt_infer100_1m_t8_d6"     1000000 64  8 100 6 20))
+         (ri (rt/rt-info sess))
+         (arch (pu/ptx-target-arch-from-sm (if (and (pairp ri) (eq (car ri) 'ok)) (map-get-or (cdr ri) "sm_arch" "sm_80") "sm_80")))
+         (r1 (bench-train! sess arch "mt_gbdt_train_100k_f64_t4_d6"   100000 64  4 32 6  4 10))
+         (r2 (bench-train! sess arch "mt_gbdt_train_500k_f64_t4_d6"   500000 64  4 32 6  8  6))
+         (r3 (bench-train! sess arch "mt_gbdt_train_500k_f64_t8_d6"   500000 64  8 32 6  8  5))
+         (r4 (bench-train! sess arch "mt_gbdt_train_1m_f64_t4_d6"    1000000 64  4 32 6 16  4))
+         (r5 (bench-train! sess arch "mt_gbdt_train_1m_f64_t8_d6"    1000000 64  8 32 6 16  3))
+         (r6 (bench-infer! sess arch "mt_gbdt_infer100_100k_t8_d6"    100000 64  8 100 6 40))
+         (r7 (bench-infer! sess arch "mt_gbdt_infer100_1m_t8_d6"     1000000 64  8 100 6 20))
          (js (cat "[\n  " (string-join (list r1 r2 r3 r4 r5 r6 r7) ",\n  ") "\n]\n")))
     (write-file outp js)
     (rt/rt-stop sess)

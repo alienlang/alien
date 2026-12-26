@@ -3,8 +3,10 @@
 
 (import sh :as sh)
 (import ml.runtime :as rt)
+(import ml.cuda_ptx_util :as pu)
 (import ml.cuda_gbdt_oblivious :as ob)
 (import ml.cuda_gbdt_hist_leafwise :as lw)
+(import ml.cuda_gbdt_lw_sm90a :as lw90)
 (import bench_ml_recsys_common :as bmc)
 
 (def- unwrap ((who str) (r any)) -> any
@@ -23,26 +25,88 @@
   (if (fx>= i n) prev
     (run-iters! sess pid in-hs (unwrap "prun" (rt/rt-plan-run sess pid in-hs prev)) (fx+ i 1) n)))
 
-(def- bench-train! ((sess rt/RtSession) (cell str) (nr i64) (nf i64) (nb i64)
+(def- load-ptx-smem! ((sess rt/RtSession) (nm str) (p str) (bx i64) (smem i64)) -> (pair sym any) (!io !fs !net !try)
+  (if (fx> smem 0)
+    (rt/rt-kernel-load-ptx-smem sess nm p bx smem)
+    (bmc/load-ptx! sess nm p bx)))
+
+;; Tiny deterministic GPU PRNG PTX kernel filling packed u8x4 words in [0, mask] directly in VRAM (no 64 MB IPC cap!).
+(def- bench-fill-qmat-ptx ((arch str)) -> str
+  (cat (if (equal arch "sm_90a") ".version 8.5\n.target sm_90a\n" ".version 7.1\n.target sm_80\n")
+       ".address_size 64\n"
+       ".visible .entry bench_lw_fill_qmat(.param .u64 p_out, .param .u64 p_len, .param .u32 p_n, .param .u32 p_mask, .param .u32 p_seed)\n{\n"
+       "  .reg .pred %p<2>; .reg .u32 %r<12>; .reg .u64 %rd<4>;\n"
+       "  ld.param.u64 %rd0, [p_out]; cvta.to.global.u64 %rd0, %rd0;\n"
+       "  ld.param.u32 %r0, [p_n]; ld.param.u32 %r1, [p_mask]; ld.param.u32 %r2, [p_seed];\n"
+       "  mov.u32 %r3, %ctaid.x; mov.u32 %r4, %tid.x; mad.lo.u32 %r5, %r3, 256, %r4;\n"
+       "  setp.ge.u32 %p0, %r5, %r0; @%p0 bra L_DONE;\n"
+       "  xor.b32 %r6, %r5, %r2; mul.lo.u32 %r6, %r6, 1664525; add.u32 %r6, %r6, 1013904223;\n"
+       "  xor.b32 %r7, %r6, %r5; mul.lo.u32 %r7, %r7, 2246822519; shr.u32 %r8, %r7, 13; xor.b32 %r7, %r7, %r8;\n"
+       "  and.b32 %r9, %r7, %r1;\n"
+       "  mul.wide.u32 %rd1, %r5, 4; add.u64 %rd1, %rd0, %rd1; st.global.u32 [%rd1], %r9;\n"
+       "L_DONE: ret;\n}\n"))
+
+;; Allocates & fills n packed u8x4 words on GPU with deterministic uniform random bins in [0, nb-1].
+(def- gpu-rand-qmat! ((sess rt/RtSession) (arch str) (n i64) (nb i64) (seed i64)) -> i64 (!io !fs !net !try)
+  (let* ((m1 (fx- nb 1))
+         (mask4 (fxor m1 (fxor (fxshl m1 8) (fxor (fxshl m1 16) (fxshl m1 24)))))
+         (kid (unwrap "fk" (bmc/load-ptx! sess "bench_lw_fill_qmat" (bench-fill-qmat-ptx arch) 256)))
+         (hq (unwrap "hq" (rt/rt-fill sess 'i32 n 0)))
+         (_l (unwrap "fl" (rt/rt-kernel-launch sess kid (list (fx/ (fx+ n 255) 256) 1 1) (list 256 1 1) nil
+                            (list (cat "w:i32:" (str hq)) (cat "s:u32:" (str n))
+                                  (cat "s:u32:" (str mask4)) (cat "s:u32:" (str seed)))))))
+    hq))
+
+;; Deterministic GPU PRNG label filler: y[i] = 1.0 if (i + (i >> 4)) & 31 < 16 else 0.0 (drives all 30 splits!).
+(def- bench-fill-y-ptx ((arch str)) -> str
+  (cat (if (equal arch "sm_90a") ".version 8.5\n.target sm_90a\n" ".version 7.1\n.target sm_80\n")
+       ".address_size 64\n"
+       ".visible .entry bench_lw_fill_y(.param .u64 p_out, .param .u64 p_len, .param .u32 p_n)\n{\n"
+       "  .reg .pred %p<2>; .reg .u32 %r<8>; .reg .f32 %f<2>; .reg .u64 %rd<4>;\n"
+       "  ld.param.u64 %rd0, [p_out]; cvta.to.global.u64 %rd0, %rd0; ld.param.u32 %r0, [p_n];\n"
+       "  mov.u32 %r1, %ctaid.x; mov.u32 %r2, %tid.x; mad.lo.u32 %r3, %r1, 256, %r2;\n"
+       "  setp.ge.u32 %p0, %r3, %r0; @%p0 bra L_DONE;\n"
+       "  shr.u32 %r4, %r3, 4; add.u32 %r4, %r3, %r4; and.b32 %r4, %r4, 31;\n"
+       "  setp.lt.u32 %p1, %r4, 16; selp.f32 %f0, 0f3F800000, 0f00000000, %p1;\n"
+       "  mul.wide.u32 %rd1, %r3, 4; add.u64 %rd1, %rd0, %rd1; st.global.f32 [%rd1], %f0;\n"
+       "L_DONE: ret;\n}\n"))
+
+(def- gpu-var-labels! ((sess rt/RtSession) (arch str) (nr i64)) -> i64 (!io !fs !net !try)
+  (let* ((kid (unwrap "yk" (bmc/load-ptx! sess "bench_lw_fill_y" (bench-fill-y-ptx arch) 256)))
+         (hy (unwrap "hy" (rt/rt-fill sess 'f32 nr 0.0)))
+         (_l (unwrap "yl" (rt/rt-kernel-launch sess kid (list (fx/ (fx+ nr 255) 256) 1 1) (list 256 1 1) nil
+                            (list (cat "w:f32:" (str hy)) (cat "s:u32:" (str nr)))))))
+    hy))
+
+(def- bench-train! ((sess rt/RtSession) (arch str) (cell str) (nr i64) (nf i64) (nb i64)
                     (ml i64) (md i64) (nt i64) (warm i64) (iters i64)) -> str (!io !fs !net !try)
   (let* ((nw (ob/gbdt-n-words nr))
          (cfg (lw/make-gbdtlwcfg nr nf nb ml md nt 'bce
                 1233125376 897581056 1092616192 1084227584 1034147594 (ob/gbdt-f32-bits-eps-default)))
-         ;; Deterministic packed u8x4 on GPU via fill (non-zero varying byte pattern 0x150A1F03 -> exercises splits!)
-         (hq (unwrap "hq" (rt/rt-fill sess 'i32 (fx* nf nw) 352984835)))
+         ;; Deterministic GPU-generated uniform random u8x4 bins + varied labels so all 30 leaf-wise splits fire!
+         (hq (gpu-rand-qmat! sess arch (fx* nf nw) nb 9876543))
          (hp (unwrap "hp" (rt/rt-fill sess 'f32 nr 0.0)))
-         (hy (unwrap "hy" (rt/rt-fill sess 'f32 nr 0.25)))
+         (hy (gpu-var-labels! sess arch nr))
          (hw (unwrap "hw" (rt/rt-fill sess 'f32 nr 1.0)))
          (hcm (unwrap "hcm" (rt/rt-fill sess 'i32 nf 1)))
          (refs (put (put (put (put (put (map) "qmat" "p:0") "preds" "p:1") "labels" "p:2")
                          "weights" "p:3") "col_mask" "p:4"))
          (t-c0 (sys-time-ns))
-         (hd (unwrap "ct" (lw/gbdt-lw-tree-train-plan-compile!
-                            (lambda ((nm str) (p str) (bx i64)) (bmc/load-ptx! sess nm p bx))
+         (hd (unwrap "ct" (lw90/gbdt-lw-tree-train-plan-compile-fast!
+                            (lambda ((nm str) (p str) (bx i64) (sm i64)) (load-ptx-smem! sess nm p bx sm))
                             (lambda ((ni i64) (os (list i64)) (ls (list str))) (rt/rt-plan-create sess ni os ls))
-                            cfg refs 5)))
+                            arch cfg refs 5)))
          (t-c1 (sys-time-ns))
          (pid (lw/gbdtlwhandle-pid hd))
+         ;; Off-the-clock 1-tree parity snapshot from fresh preds=0.0 (does not affect timed iterations!)
+         (hp-p (unwrap "hpp" (rt/rt-fill sess 'f32 nr 0.0)))
+         (p-o (unwrap "prunp" (rt/rt-plan-run sess pid (list hq hp-p hy hw hcm) nil)))
+         (v-nf (unwrap "dnf" (rt/rt-download-i32 sess (at p-o 0))))
+         (v-nb (unwrap "dnb" (rt/rt-download-i32 sess (at p-o 1))))
+         (v-pr (unwrap "dpr" (rt/rt-download-f32 sess hp-p)))
+         (p-nf0 (at v-nf 0)) (p-nb0 (at v-nb 0))
+         (p0 (at v-pr 0)) (p1 (at v-pr 1)) (p2 (at v-pr 2)) (p3 (at v-pr 3))
+         (_fp (free-hs! sess (cons hp-p p-o)))
          (in-hs (list hq hp hy hw hcm))
          (w-o (run-iters! sess pid in-hs nil 0 warm))
          (_s0 (unwrap "s0" (rt/rt-sync sess)))
@@ -57,15 +121,20 @@
     (print (cat "ALIEN_LW_TRAIN " cell " ms=" (str ms)))
     (cat "{\"cell\":\"" cell "\",\"mode\":\"train\",\"n_rows\":" (str nr) ",\"n_feats\":" (str nf)
          ",\"n_bins\":" (str nb) ",\"max_leaves\":" (str ml) ",\"max_depth\":" (str md)
-         ",\"compile_ms\":" (str comp-ms) ",\"alien_ms\":" (str ms) "}")))
+         ",\"compile_ms\":" (str comp-ms) ",\"alien_ms\":" (str ms)
+         ",\"parity_nf0\":" (str p-nf0) ",\"parity_nb0\":" (str p-nb0)
+         ",\"parity_head\":[" (str p0) "," (str p1) "," (str p2) "," (str p3) "]}")))
 
 (def- fill-tree-i32-lp ((v !i32-vec) (i i64) (n i64) (val-fn (fn (i64) i64))) -> i32-vec
   (if (fx>= i n) v (fill-tree-i32-lp (i32-vec-set v i (funcall val-fn i)) (fx+ i 1) n val-fn)))
 
-(def- bench-infer! ((sess rt/RtSession) (cell str) (nr i64) (nf i64) (ntrees i64) (ml i64)
+(def- fill-f32-mod-lp ((v !f32-vec) (i i64) (n i64)) -> f32-vec
+  (if (fx>= i n) v (fill-f32-mod-lp (f32-vec-set v i (f64* 0.005 (f64 (fx- (fxmod i 17) 8)))) (fx+ i 1) n)))
+
+(def- bench-infer! ((sess rt/RtSession) (arch str) (cell str) (nr i64) (nf i64) (ntrees i64) (ml i64)
                     (warm i64) (iters i64)) -> str (!io !fs !net !try)
   (let* ((nw (ob/gbdt-n-words nr)) (nn (fx- ml 1))
-         (hq (unwrap "hq" (rt/rt-fill sess 'i32 (fx* nf nw) 352984835)))
+         (hq (gpu-rand-qmat! sess arch (fx* nf nw) 32 1357911))
          ;; Balanced-depth-5 binary tree topology (31 leaves, 30 internal nodes per tree!)
          (nfv (let (((v !i32-vec) (i32-vec-make (fx* ntrees nn) 0)))
                 (fill-tree-i32-lp v 0 (fx* ntrees nn) (lambda ((k i64)) (fxmod (fx* k 7) nf)))))
@@ -84,14 +153,16 @@
          (hnb (unwrap "unb" (rt/rt-upload-i32 sess nbv)))
          (hnl (unwrap "unl" (rt/rt-upload-i32 sess nlv)))
          (hnr (unwrap "unr" (rt/rt-upload-i32 sess nrv)))
-         (hlv (unwrap "ulv" (rt/rt-fill sess 'f32 (fx* ntrees ml) 0.01)))
+         (hlv (unwrap "ulv" (rt/rt-upload-f32 sess
+                (let (((v !f32-vec) (f32-vec-make (fx* ntrees ml) 0.0)))
+                  (fill-f32-mod-lp v 0 (fx* ntrees ml))))))
          (irefs (put (put (put (put (put (put (map) "qmat" "p:0") "node_feat" "p:1") "node_bin" "p:2")
                                 "node_left" "p:3") "node_right" "p:4") "leaf_vals" "p:5"))
          (t-c0 (sys-time-ns))
-         (hd (unwrap "ci" (lw/gbdt-lw-infer-plan-compile!
-                            (lambda ((nm str) (p str) (bx i64)) (bmc/load-ptx! sess nm p bx))
+         (hd (unwrap "ci" (lw90/gbdt-lw-infer-plan-compile-fast!
+                            (lambda ((nm str) (p str) (bx i64) (sm i64)) (load-ptx-smem! sess nm p bx sm))
                             (lambda ((ni i64) (os (list i64)) (ls (list str))) (rt/rt-plan-create sess ni os ls))
-                            nr ntrees ml 0 irefs 6)))
+                            arch nr ntrees ml 0 irefs 6)))
          (t-c1 (sys-time-ns))
          (pid (lw/gbdtlwhandle-pid hd))
          (in-hs (list hq hnf hnb hnl hnr hlv))
@@ -101,6 +172,8 @@
          (m-o (run-iters! sess pid in-hs w-o 0 iters))
          (_s1 (unwrap "s1" (rt/rt-sync sess)))
          (t1 (sys-time-ns))
+         (v-out (unwrap "dout" (rt/rt-download-f32 sess (at m-o 0))))
+         (o0 (at v-out 0)) (o1 (at v-out 1)) (o2 (at v-out 2)) (o3 (at v-out 3))
          (us (f64/ (f64 (fx- t1 t0)) (f64* (f64 iters) 1000.0)))
          (comp-ms (f64/ (f64 (fx- t-c1 t-c0)) 1000000.0)))
     (free-hs! sess (append in-hs m-o))
@@ -108,7 +181,8 @@
     (print (cat "ALIEN_LW_INFER " cell " us=" (str us)))
     (cat "{\"cell\":\"" cell "\",\"mode\":\"infer\",\"n_rows\":" (str nr) ",\"n_feats\":" (str nf)
          ",\"n_trees\":" (str ntrees) ",\"max_leaves\":" (str ml)
-         ",\"compile_ms\":" (str comp-ms) ",\"alien_us\":" (str us) "}")))
+         ",\"compile_ms\":" (str comp-ms) ",\"alien_us\":" (str us)
+         ",\"parity_head\":[" (str o0) "," (str o1) "," (str o2) "," (str o3) "]}")))
 
 (def main () -> i64 (!io !fs !net !exec !try)
   (let* ((out-path (arg-get (cli-args) "--out" "/tmp/aln_lw_gbdt.json"))
@@ -116,13 +190,15 @@
          (sess (unwrap "rt" (rt/rt-start bin "cuda")))
          (_fi (rt/rt-enable-fast-ipc! sess))
          (_cg (unwrap "cg" (rt/rt-set-plan-cgraph sess t)))
-         (r0 (bench-train! sess "lw_train_n100k_f128_b32_l31" 100000  128 32 31 8  8 3 12))
-         (r1 (bench-train! sess "lw_train_n500k_f128_b32_l31" 500000  128 32 31 8 16 3  8))
-         (r2 (bench-train! sess "lw_train_n1m_f128_b32_l31"   1000000 128 32 31 8 32 2  6))
-         (r3 (bench-train! sess "lw_train_n1m_f128_b64_l31"   1000000 128 64 31 8 32 2  6))
-         (r4 (bench-train! sess "lw_train_n5m_f128_b32_l31"   5000000 128 32 31 8 64 2  4))
-         (r5 (bench-infer! sess "lw_infer_n100k_f128_t100_l31" 100000 128 100 31 10 80))
-         (r6 (bench-infer! sess "lw_infer_n1m_f128_t100_l31"  1000000 128 100 31  5 30))
+         (ri (rt/rt-info sess))
+         (arch (pu/ptx-target-arch-from-sm (if (and (pairp ri) (eq (car ri) 'ok)) (map-get-or (cdr ri) "sm_arch" "sm_80") "sm_80")))
+         (r0 (bench-train! sess arch "lw_train_n100k_f128_b32_l31" 100000  128 32 31 8  8 3 12))
+         (r1 (bench-train! sess arch "lw_train_n500k_f128_b32_l31" 500000  128 32 31 8 16 3  8))
+         (r2 (bench-train! sess arch "lw_train_n1m_f128_b32_l31"   1000000 128 32 31 8 32 2  6))
+         (r3 (bench-train! sess arch "lw_train_n1m_f128_b64_l31"   1000000 128 64 31 8 32 2  6))
+         (r4 (bench-train! sess arch "lw_train_n5m_f128_b32_l31"   5000000 128 32 31 8 64 2  4))
+         (r5 (bench-infer! sess arch "lw_infer_n100k_f128_t100_l31" 100000 128 100 31 10 80))
+         (r6 (bench-infer! sess arch "lw_infer_n1m_f128_t100_l31"  1000000 128 100 31  5 30))
          (json (cat "{\"rows\":[" (string-join (list r0 r1 r2 r3 r4 r5 r6) ",") "]}\n")))
     (write-file out-path json)
     (rt/rt-stop sess)

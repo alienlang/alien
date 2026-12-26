@@ -1734,6 +1734,7 @@
       ("" "m45_wip_sweeper_pure_aln_test" cli "M45_WIP_SWEEPER_CPU_PASS")
       ("recsys/cuda_layers" "m38_cuda_gbdt_multitask_test" cpu)
       ("recsys/cuda_layers" "m34_cuda_gbdt_hist_leafwise_test" cpu)
+      ("recsys/cuda_layers" "m46_p1b_tabular_gbdt_sm90a_cert_test" cpu)
       ("recsys/cuda_layers" "m27_cuda_recsys_loss_test" pass)
       ("recsys/cuda_layers" "m28_cuda_recsys_sparse_emb_test" pass)
       ("recsys/cuda_layers" "m29_cuda_recsys_mmoe_test" pass)

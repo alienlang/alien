@@ -1,0 +1,333 @@
+;;; lib/ml/cuda_recsys_mods/cuda_node_flash_sm90a.aln -- Deep Hopper sm_90a (PTX 8.5) +
+;;; Vectorized Ampere Flash-NODE Fused Oblivious-Tree Forward & Unrolled Backward PTX Engine.
+;;;
+;;; 100% pure (--caps none, zero dynamic effects, zero bra.uni, 0 stack / 0 spills across all d=1..6 variants):
+;;;   * node-flash-fwd-fast: processes BT=4 batch rows per CTA (grid = (ceil(B/4), 1, 1)),
+;;;     loading leaf[m, 0..L-1, 0..C-1], thresh[m, 0..d-1], and steep[m, 0..d-1] ONCE per tree
+;;;     into registers and reusing them across all 4 rows (4x reduction in leaf/param traffic).
+;;;   * node-flash-bwd-s1-fast: compile-time unrolled forward outer-product and reverse-butterfly
+;;;     for depth in [1, 6] with adaptive S <= 16 split count (halving part_d_leaf HBM traffic).
+
+(module ml.cuda_node_flash_sm90a
+  (import ml.cuda_ptx_util :as u)
+  (export node-flash-fast-num-splits
+          node-flash-fwd-fast-name node-flash-fwd-fast-threads node-flash-fwd-fast-grid
+          node-flash-fwd-fast-ptx-for
+          node-flash-bwd-s1-fast-name node-flash-bwd-s1-fast-threads node-flash-bwd-s1-fast-grid
+          node-flash-bwd-s1-fast-ptx-for)
+
+  ;; Validates Flash-NODE depth in [1, 6] or fails closed.
+  (def- check-depth! ((who str) (dep i64)) -> i64
+    (if (and (fx>= dep 1) (fx<= dep 6)) dep (error (cat who ": flash depth must be in [1, 6]"))))
+
+  ;; Adaptive split count S in [1, min(B, 16)] keeping part_d_leaf HBM traffic compact while saturating 108/132 SMs.
+  (def node-flash-fast-num-splits ((b-sz i64) (mlc i64)) -> i64
+    (if (fx<= b-sz 1) 1
+      (let* ((cap (if (fx< b-sz 16) b-sz 16))
+             (by-b (u/ceil-div b-sz 64))
+             (s0 (cond ((fx< by-b 1) 1) ((fx> by-b cap) cap) (t by-b))))
+        (if (and (fx> mlc 0) (fx<= s0 (fx/ 4294967295 mlc))) s0 1))))
+
+  (def- head-min1 ((nm str) (ps (list str)) (thr i64) (sm i64)) -> (list str)
+    (let ((hs (u/head-full nm ps thr 32 16 96 44 64 "nf90_smem" sm "%r94" "%h15")))
+      (cons (car hs) (cons ".minnctapersm 1" (cdr hs)))))
+  (def- head ((nm str) (ps (list str)) (thr i64) (sm i64)) -> (list str)
+    (u/head-full nm ps thr 32 16 96 44 64 "nf90_smem" sm "%r94" "%h15"))
+  (def- ld ((dt sym) (dst str) (b str) (i str)) -> (list str) (u/ld-elem dt dst b i "%rd32" "%h15"))
+  (def- st ((dt sym) (b str) (i str) (src str)) -> (list str) (u/st-elem dt b i src "%rd33"))
+  (def- sig ((dst str) (src str)) -> (list str) (u/emit-sigmoid dst src "%f60"))
+  (def- ssum32 ((r str)) -> (list str) (u/shfl-sum32 r "%f60"))
+
+  (def- ptx-module-raw ((arch str) (entry (list str))) -> str
+    (let ((ver (cond ((equal arch "sm_90a") ".version 8.5")
+                     ((equal arch "sm_90") ".version 8.0")
+                     (t ".version 7.1")))
+          (tgt (cat ".target " arch)))
+      (string-join (cons ver (cons tgt (cons ".address_size 64" (cons "" (append entry (list "")))))) "\n")))
+
+  (def- emit-mask-bcast ((dt sym) (has-mask bool) (r-b str) (r-m str)
+                         (r-idx str) (dst str) (lbl str)) -> (list str)
+    (if has-mask
+      (u/cat-lines
+        (list (u/il (cat "mov.f32 " dst ", 0f3F800000|setp.ne.u32 %p3, %r3, 0|@%p3 bra " lbl
+                         "|ld.param.u64 %rd34, [p_mk]|cvta.to.global.u64 %rd34, %rd34|mad.lo.u32 " r-idx ", " r-b ", %r81, " r-m))
+              (ld dt dst "%rd34" r-idx)
+              (u/il (cat lbl ":|shfl.sync.idx.b32 " dst ", " dst ", 0, 31, 0xffffffff"))))
+      (list (u/ins (cat "mov.f32 " dst ", 0f3F800000")))))
+
+  ;; Canonical entry name for BT=4 register-cached Flash-NODE forward.
+  (def node-flash-fwd-fast-name ((dt sym) (has-mask bool)) -> str
+    (let ((_d (u/check-dt! "node-flash-fwd-fast-name" dt)))
+      (cat "node_flash_leaf_fwd_fast_" (str dt) (if has-mask "_m" "_u"))))
+  (def node-flash-fwd-fast-threads () -> i64 128)
+  (def node-flash-fwd-fast-grid ((b-sz i64)) -> (list i64) (list (u/ceil-div b-sz 4) 1 1))
+
+  ;; Emits one row r in [0, 3] inside the BT=4 tree loop: reuses %f2 (th), %f4 (sc), %f16..%f23 (leaf)
+  ;; and accumulates directly into 4 row-dedicated registers (%f(41+4*r)..%f(44+4*r)) preserving %f40 (invs)!
+  (def- emit-fwd-bt4-row ((dt sym) (has-mask bool) (r i64)) -> (list str)
+    (let ((a0 (cat "%f" (str (fx+ 41 (fx* r 4)))))
+          (a1 (cat "%f" (str (fx+ 42 (fx* r 4)))))
+          (a2 (cat "%f" (str (fx+ 43 (fx* r 4)))))
+          (a3 (cat "%f" (str (fx+ 44 (fx* r 4)))))
+          (ls (str r)))
+      (u/cat-lines (list
+        (u/il (cat "add.u32 %r26, %r4, " ls "|setp.ge.u32 %p5, %r26, %r80|@%p5 bra L_FF_MN|"
+                   "mov.f32 %f0, 0f00000000|@%p2 bra L_FF_MK" ls "|mad.lo.u32 %r13, %r26, %r5, %r12"))
+        (ld dt "%f1" "%rd1" "%r13")
+        (u/il "sub.rn.f32 %f1, %f1, %f2|mul.rn.f32 %f1, %f1, %f4")
+        (sig "%f0" "%f1")
+        (list (cat "L_FF_MK" ls ":"))
+        (emit-mask-bcast dt has-mask "%r26" "%r11" "%r14" "%f5" (cat "L_FF_MB" ls))
+        (u/il (cat "mov.f32 %f6, %f5|mov.u32 %r15, 0|L_FF_P" ls ":|setp.ge.u32 %p4, %r15, %r8|@%p4 bra L_FF_PD" ls "|"
+                   "shfl.sync.idx.b32 %f7, %f0, %r15, 31, 0xffffffff|sub.rn.f32 %f8, 0f3F800000, %f7|"
+                   "sub.u32 %r16, %r8, 1|sub.u32 %r16, %r16, %r15|shr.u32 %r17, %r3, %r16|and.b32 %r17, %r17, 1|"
+                   "setp.ne.u32 %p4, %r17, 0|selp.f32 %f9, %f7, %f8, %p4|mul.rn.f32 %f6, %f6, %f9|"
+                   "add.u32 %r15, %r15, 1|bra L_FF_P" ls "|L_FF_PD" ls ":|shfl.sync.idx.b32 %f7, %f0, %r8, 31, 0xffffffff|"
+                   "sub.rn.f32 %f8, 0f3F800000, %f7|mul.rn.f32 %f10, %f6, %f8|mul.rn.f32 %f11, %f6, %f7|"
+                   "selp.f32 %f10, %f10, 0f00000000, %p10|selp.f32 %f11, %f11, 0f00000000, %p10|"
+                   "fma.rn.f32 " a0 ", %f10, %f16, " a0 "|fma.rn.f32 " a0 ", %f11, %f20, " a0 "|"
+                   "fma.rn.f32 " a1 ", %f10, %f17, " a1 "|fma.rn.f32 " a1 ", %f11, %f21, " a1 "|"
+                   "fma.rn.f32 " a2 ", %f10, %f18, " a2 "|fma.rn.f32 " a2 ", %f11, %f22, " a2 "|"
+                   "fma.rn.f32 " a3 ", %f10, %f19, " a3 "|fma.rn.f32 " a3 ", %f11, %f23, " a3))))))
+
+  ;; Emits BT=4 row-tiled Flash-NODE forward: loads thresh, steep, and leaf[m] ONCE per tree into registers,
+  ;; accumulates 4 rows x 4 cols in 16 registers (%f41..%f56), and runs warp reduction ONCE after all M trees!
+  (def- flash-fwd-fast-entry ((nm str) (dt sym) (has-mask bool)) -> (list str)
+    (let* ((ps (append '((s . "sv") (s . "th") (s . "st"))
+                       (if has-mask '((s . "mk")) nil)
+                       '((s . "lf") (s . "bi") (s . "out")
+                         (u32 . "b") (u32 . "m") (u32 . "dep") (u32 . "l") (u32 . "c") (f32 . "invs"))))
+           (lf-rd (if has-mask "%rd5" "%rd4")) (bi-rd (if has-mask "%rd6" "%rd5"))
+           (out-rd (if has-mask "%rd7" "%rd6"))
+           (lf-len (if has-mask "%rd24" "%rd23")) (bi-len (if has-mask "%rd25" "%rd24"))
+           (out-len (if has-mask "%rd26" "%rd25")) (am (u/dt-amask dt))
+           (needs (cons '("%rd20" "%r80" "%r81" "%r82") (cons '("%rd21" "%r81" "%r82") (cons '("%rd22" "%r81" "%r82") (cons (cons lf-len '("%r81" "%r83" "%r84")) (cons (cons bi-len '("%r84")) (cons (cons out-len '("%r80" "%r84")) (if has-mask (list '("%rd23" "%r80" "%r81")) nil))))))))
+           (ap (cons (cons "%rd1" am) (cons (cons "%rd2" am) (cons (cons "%rd3" am) (cons (cons "%rd4" am) (cons (cons "%rd5" am) (cons (cons "%rd6" am) (if has-mask (list (cons "%rd7" am)) nil))))))))
+           (extra (append
+                    '(("setp.eq.u32 %p29, %r80, 0") ("setp.eq.u32 %p29, %r81, 0")
+                      ("setp.lt.u32 %p29, %r82, 1") ("setp.gt.u32 %p29, %r82, 6")
+                      ("shl.b32 %r91, 1, %r82" "setp.ne.u32 %p29, %r83, %r91")
+                      ("setp.lt.u32 %p29, %r84, 1") ("setp.gt.u32 %p29, %r84, 4")
+                      ("add.u32 %r90, %r80, 3" "shr.u32 %r90, %r90, 2" "mov.u32 %r91, %nctaid.x" "setp.ne.u32 %p29, %r91, %r90")
+                      ("abs.f32 %f60, %f40" "setp.geu.f32 %p29, %f60, 0f7F800000"))
+                    (u/align-chks ap "%rd38" "%p29"))))
+      (u/cat-lines (list
+        ;; 256 bytes SMEM = 4 warps x 4 rows x 4 cols x 4 bytes
+        (head-min1 nm (u/decl-params ps t) 128 256)
+        (u/load-params ps 1 80 40 19 t)
+        (u/guard-bx-zy 128 t needs extra)
+        (u/il (cat "mov.u32 %r1, %tid.x|shr.u32 %r2, %r1, 5|and.b32 %r3, %r1, 31|mov.u32 %r4, %ctaid.x|shl.b32 %r4, %r4, 2|"
+                   "mul.lo.u32 %r5, %r81, %r82|shr.u32 %r7, %r83, 1|sub.u32 %r8, %r82, 1|"
+                   "setp.lt.u32 %p10, %r3, %r7|setp.gt.u32 %p11, %r84, 1|setp.gt.u32 %p12, %r84, 2|setp.gt.u32 %p13, %r84, 3|"
+                   "mov.f32 %f41, 0f00000000|mov.f32 %f42, 0f00000000|mov.f32 %f43, 0f00000000|mov.f32 %f44, 0f00000000|"
+                   "mov.f32 %f45, 0f00000000|mov.f32 %f46, 0f00000000|mov.f32 %f47, 0f00000000|mov.f32 %f48, 0f00000000|"
+                   "mov.f32 %f49, 0f00000000|mov.f32 %f50, 0f00000000|mov.f32 %f51, 0f00000000|mov.f32 %f52, 0f00000000|"
+                   "mov.f32 %f53, 0f00000000|mov.f32 %f54, 0f00000000|mov.f32 %f55, 0f00000000|mov.f32 %f56, 0f00000000|"
+                   "mov.u32 %r11, %r2|L_FF_M:|setp.ge.u32 %p1, %r11, %r81|@%p1 bra L_FF_RED|"
+                   "mad.lo.u32 %r12, %r11, %r82, %r3|mov.f32 %f2, 0f00000000|mov.f32 %f4, 0f3F800000|"
+                   "setp.ge.u32 %p2, %r3, %r82|@%p2 bra L_FF_LFL"))
+        (ld dt "%f2" "%rd2" "%r12")
+        (ld dt "%f3" "%rd3" "%r12")
+        (sig "%f4" "%f3")
+        (u/il (cat "fma.rn.f32 %f4, %f4, 0f40900000, 0f3F000000|L_FF_LFL:|"
+                   "mov.f32 %f16, 0f00000000|mov.f32 %f17, 0f00000000|mov.f32 %f18, 0f00000000|mov.f32 %f19, 0f00000000|"
+                   "mov.f32 %f20, 0f00000000|mov.f32 %f21, 0f00000000|mov.f32 %f22, 0f00000000|mov.f32 %f23, 0f00000000|"
+                   "@!%p10 bra L_FF_R0|ld.param.u64 %rd35, [p_lf]|cvta.to.global.u64 %rd35, %rd35|mul.lo.u32 %r18, %r11, %r83|shl.b32 %r19, %r3, 1|add.u32 %r18, %r18, %r19|"
+                   "mul.lo.u32 %r18, %r18, %r84|add.u32 %r19, %r18, %r84"))
+        (ld dt "%f16" "%rd35" "%r18") (ld dt "%f20" "%rd35" "%r19")
+        (u/il "@!%p11 bra L_FF_R0|add.u32 %r21, %r18, 1|add.u32 %r22, %r19, 1")
+        (ld dt "%f17" "%rd35" "%r21") (ld dt "%f21" "%rd35" "%r22")
+        (u/il "@!%p12 bra L_FF_R0|add.u32 %r21, %r18, 2|add.u32 %r22, %r19, 2")
+        (ld dt "%f18" "%rd35" "%r21") (ld dt "%f22" "%rd35" "%r22")
+        (u/il "@!%p13 bra L_FF_R0|add.u32 %r21, %r18, 3|add.u32 %r22, %r19, 3")
+        (ld dt "%f19" "%rd35" "%r21") (ld dt "%f23" "%rd35" "%r22")
+        '("L_FF_R0:")
+        (emit-fwd-bt4-row dt has-mask 0)
+        (emit-fwd-bt4-row dt has-mask 1)
+        (emit-fwd-bt4-row dt has-mask 2)
+        (emit-fwd-bt4-row dt has-mask 3)
+        (u/il "L_FF_MN:|add.u32 %r11, %r11, 4|bra L_FF_M|L_FF_RED:")
+        (u/for-n 16 (lambda ((i i64)) (ssum32 (cat "%f" (str (fx+ 41 i))))))
+        (u/il (cat "setp.ne.u32 %p1, %r3, 0|@%p1 bra L_FF_FIN|shl.b32 %r23, %r2, 6|add.u32 %r23, %r94, %r23|"
+                   "st.shared.f32 [%r23],    %f41|st.shared.f32 [%r23+4],  %f42|st.shared.f32 [%r23+8],  %f43|st.shared.f32 [%r23+12], %f44|"
+                   "st.shared.f32 [%r23+16], %f45|st.shared.f32 [%r23+20], %f46|st.shared.f32 [%r23+24], %f47|st.shared.f32 [%r23+28], %f48|"
+                   "st.shared.f32 [%r23+32], %f49|st.shared.f32 [%r23+36], %f50|st.shared.f32 [%r23+40], %f51|st.shared.f32 [%r23+44], %f52|"
+                   "st.shared.f32 [%r23+48], %f53|st.shared.f32 [%r23+52], %f54|st.shared.f32 [%r23+56], %f55|st.shared.f32 [%r23+60], %f56|"
+                   "L_FF_FIN:|bar.sync 0|setp.ge.u32 %p1, %r1, 16|@%p1 bra L_FF_DONE|"
+                   "shr.u32 %r25, %r1, 2|and.b32 %r27, %r1, 3|add.u32 %r26, %r4, %r25|"
+                   "setp.ge.u32 %p1, %r26, %r80|setp.ge.u32 %p2, %r27, %r84|or.pred %p1, %p1, %p2|@%p1 bra L_FF_DONE|"
+                   "shl.b32 %r23, %r1, 2|add.u32 %r23, %r94, %r23|"
+                   "ld.shared.f32 %f0, [%r23]|ld.shared.f32 %f1, [%r23+64]|add.rn.f32 %f0, %f0, %f1|"
+                   "ld.shared.f32 %f1, [%r23+128]|add.rn.f32 %f0, %f0, %f1|"
+                   "ld.shared.f32 %f1, [%r23+192]|add.rn.f32 %f0, %f0, %f1"))
+        ;; Reload bi-rd, out-rd, and p_invs after L_FF_FIN (frees 5 regs across tree loop -> 0 spills on CUDA 12.8 & 13.0!)
+        (u/il (cat "ld.param.u64 " bi-rd ", [p_bi]|cvta.to.global.u64 " bi-rd ", " bi-rd "|"
+                   "ld.param.u64 " out-rd ", [p_out]|cvta.to.global.u64 " out-rd ", " out-rd "|ld.param.f32 %f40, [p_invs]"))
+        (ld dt "%f2" bi-rd "%r27")
+        (u/il "fma.rn.f32 %f0, %f0, %f40, %f2|mad.lo.u32 %r24, %r26, %r84, %r27")
+        (st dt out-rd "%r24" "%f0")
+        (u/il "L_FF_DONE:|ret|}")))))
+
+  (def node-flash-fwd-fast-ptx-for ((arch str) (dt sym) (has-mask bool)) -> str
+    (let* ((nm (node-flash-fwd-fast-name dt has-mask)) (_a (u/check-arch-sm90a! "cuda_node_flash_sm90a" arch)))
+      (ptx-module-raw arch (flash-fwd-fast-entry nm dt has-mask))))
+
+  ;; Canonical entry name for unrolled Flash-NODE backward stage 1.
+  (def node-flash-bwd-s1-fast-name ((dt sym) (has-mask bool) (depth i64)) -> str
+    (let ((_d (u/check-dt! "node-flash-bwd-s1-fast-name" dt))
+          (_k (check-depth! "node-flash-bwd-s1-fast-name" depth)))
+      (cat "node_flash_leaf_bwd_s1_fast_" (str dt) (if has-mask "_m_d" "_u_d") (str depth))))
+  (def node-flash-bwd-s1-fast-threads () -> i64 128)
+  (def node-flash-bwd-s1-fast-grid ((b-sz i64) (num-trees i64) (depth i64) (c-out i64)) -> (list i64)
+    (list num-trees (node-flash-fast-num-splits b-sz (fx* num-trees (fx* (u/pow2 depth) c-out))) 1))
+
+  (def- flash-bwd-meta ((dt sym) (has-mask bool) (depth i64) (l-val i64)) -> (list any)
+    (let* ((am (u/dt-amask dt))
+           (ps (append '((s . "do") (s . "sv") (s . "th") (s . "st"))
+                       (if has-mask '((s . "mk")) nil)
+                       '((s . "lf") (s . "dsv") (s . "pth") (s . "pst") (s . "pdl")
+                         (u32 . "b") (u32 . "m") (u32 . "dep") (u32 . "l")
+                         (u32 . "c") (u32 . "ns") (f32 . "invs"))))
+           (lf-len (if has-mask "%rd25" "%rd24")) (dsv-len (if has-mask "%rd26" "%rd25"))
+           (pth-len (if has-mask "%rd27" "%rd26")) (pst-len (if has-mask "%rd28" "%rd27"))
+           (pdl-len (if has-mask "%rd29" "%rd28"))
+           (needs (cons '("%rd20" "%r80" "%r84") (cons '("%rd21" "%r80" "%r81" "%r82") (cons '("%rd22" "%r81" "%r82") (cons '("%rd23" "%r81" "%r82") (cons (cons lf-len '("%r81" "%r83" "%r84")) (cons (cons dsv-len '("%r80" "%r81" "%r82")) (cons (cons pth-len '("%r85" "%r81" "%r82")) (cons (cons pst-len '("%r85" "%r81" "%r82")) (cons (cons pdl-len '("%r85" "%r81" "%r83" "%r84")) (if has-mask (list '("%rd24" "%r80" "%r81")) nil)))))))))))
+           (ap (cons (cons "%rd1" am) (cons (cons "%rd2" am) (cons (cons "%rd3" am) (cons (cons "%rd4" am) (cons (cons "%rd5" am) (cons (cons "%rd6" am) (if has-mask (list (cons "%rd7" am) (cons "%rd8" 3) (cons "%rd9" 3) (cons "%rd10" 3)) (list (cons "%rd7" 3) (cons "%rd8" 3) (cons "%rd9" 3))))))))))
+           (extra (cons '("setp.eq.u32 %p29, %r80, 0") (cons '("setp.gt.u32 %p29, %r80, 4294967291") (cons '("setp.eq.u32 %p29, %r81, 0") (cons (list (cat "setp.ne.u32 %p29, %r82, " (str depth))) (cons (list (cat "setp.ne.u32 %p29, %r83, " (str l-val))) (cons '("setp.lt.u32 %p29, %r84, 1") (cons '("setp.gt.u32 %p29, %r84, 4") (cons '("setp.eq.u32 %p29, %r85, 0") (cons '("setp.gt.u32 %p29, %r85, %r80") (cons '("mov.u32 %r91, %nctaid.x" "setp.ne.u32 %p29, %r91, %r81") (cons '("mov.u32 %r91, %nctaid.y" "setp.ne.u32 %p29, %r91, %r85") (cons '("abs.f32 %f60, %f40" "setp.geu.f32 %p29, %f60, 0f7F800000") (u/align-chks ap "%rd38" "%p29")))))))))))))))
+      (list ps needs extra)))
+
+  ;; Emits one unrolled forward outer-product factor for level k in [0, depth-2].
+  (def- emit-pa-step ((k i64) (depth i64)) -> (list str)
+    (let ((sh (fx- (fx- depth 2) k)))
+      (u/il (cat "shfl.sync.idx.b32 %f2, %f18, " (str k) ", 31, 0xffffffff|"
+                 "sub.rn.f32 %f3, 0f3F800000, %f2|"
+                 (if (fx= sh 0) "and.b32 %r22, %r3, 1|" (cat "shr.u32 %r22, %r3, " (str sh) "|and.b32 %r22, %r22, 1|"))
+                 "setp.ne.u32 %p4, %r22, 0|selp.f32 %f21, %f2, %f3, %p4|mul.rn.f32 %f20, %f20, %f21"))))
+
+  ;; Emits one unrolled reverse-butterfly step for step in [0, depth-2] (level lv = depth - 2 - step).
+  (def- emit-bk-step ((step i64) (depth i64)) -> (list str)
+    (let* ((lv (fx- (fx- depth 2) step))
+           (dist (u/pow2 step))
+           (mask (fx- (u/pow2 (fx+ step 1)) 1))
+           (lbl (cat "L_FB_U" (str step))))
+      (u/cat-lines (list
+        (u/il (cat "shfl.sync.bfly.b32 %f5, %f6, " (str dist) ", 31, 0xffffffff|"
+                   "shfl.sync.bfly.b32 %f21, %f20, " (str dist) ", 31, 0xffffffff|"
+                   "add.rn.f32 %f20, %f20, %f21|and.b32 %r27, %r3, " (str mask) "|"
+                   "setp.eq.u32 %p3, %r27, 0|and.pred %p3, %p3, %p7|"
+                   "sub.rn.f32 %f7, %f5, %f6|mul.rn.f32 %f7, %f20, %f7|selp.f32 %f7, %f7, 0f00000000, %p3"))
+        (ssum32 "%f7")
+        (u/il (cat "setp.ne.u32 %p5, %r3, " (str lv) "|@%p5 bra " lbl "|"
+                   "sub.rn.f32 %f8, 0f3F800000, %f18|mul.rn.f32 %f8, %f18, %f8|mul.rn.f32 %f8, %f7, %f8|"
+                   "mul.rn.f32 %f24, %f8, %f12|sub.rn.f32 %f14, %f14, %f24|"
+                   "mul.rn.f32 %f9, %f8, %f16|fma.rn.f32 %f15, %f9, %f13, %f15|" lbl ":"))
+        (if (fx> lv 0)
+          (u/il (cat "shfl.sync.idx.b32 %f2, %f18, " (str lv) ", 31, 0xffffffff|"
+                     "sub.rn.f32 %f3, 0f3F800000, %f2|mul.rn.f32 %f22, %f2, %f5|fma.rn.f32 %f6, %f3, %f6, %f22"))
+          nil)))))
+
+  ;; Emits compile-time unrolled register-resident b-row backward body (zero dynamic loops!).
+  (def- flash-bwd-fast-row ((dt sym) (has-mask bool) (depth i64) (dsv-rd str)) -> (list str)
+    (let ((last-lv (fx- depth 1)))
+      (u/cat-lines (list
+        (u/il "setp.ge.u32 %p2, %r3, %r82|@%p2 bra L_FB_MK|mad.lo.u32 %r15, %r14, %r6, %r10")
+        (ld dt "%f16" "%rd2" "%r15")
+        (u/il "sub.rn.f32 %f16, %f16, %f10|mul.rn.f32 %f17, %f16, %f12")
+        (sig "%f18" "%f17")
+        '("L_FB_MK:")
+        (emit-mask-bcast dt has-mask "%r14" "%r4" "%r16" "%f1" "L_FB_MB")
+        (u/il "mov.f32 %f27, 0f00000000|setp.ge.u32 %p3, %r3, %r84|@%p3 bra L_FB_DRB|mad.lo.u32 %r18, %r14, %r84, %r3")
+        (ld dt "%f27" "%rd1" "%r18")
+        (u/il (cat "mul.rn.f32 %f27, %f27, %f40|L_FB_DRB:|"
+                   "shfl.sync.idx.b32 %f50, %f27, 0, 31, 0xffffffff|"
+                   "shfl.sync.idx.b32 %f51, %f27, 1, 31, 0xffffffff|"
+                   "shfl.sync.idx.b32 %f52, %f27, 2, 31, 0xffffffff|"
+                   "shfl.sync.idx.b32 %f53, %f27, 3, 31, 0xffffffff|mov.f32 %f20, %f1"))
+        (u/for-n last-lv (lambda ((k i64)) (emit-pa-step k depth)))
+        (u/il (cat "shfl.sync.idx.b32 %f2, %f18, " (str last-lv) ", 31, 0xffffffff|sub.rn.f32 %f3, 0f3F800000, %f2|"
+                   "mul.rn.f32 %f25, %f20, %f3|mul.rn.f32 %f26, %f20, %f2|"
+                   "mul.rn.f32 %f4, %f50, %f30|mul.rn.f32 %f5, %f50, %f31|"
+                   "fma.rn.f32 %f42, %f25, %f50, %f42|fma.rn.f32 %f43, %f26, %f50, %f43|"
+                   "fma.rn.f32 %f4, %f51, %f32, %f4|fma.rn.f32 %f5, %f51, %f33, %f5|"
+                   "fma.rn.f32 %f44, %f25, %f51, %f44|fma.rn.f32 %f45, %f26, %f51, %f45|"
+                   "fma.rn.f32 %f4, %f52, %f34, %f4|fma.rn.f32 %f5, %f52, %f35, %f5|"
+                   "fma.rn.f32 %f46, %f25, %f52, %f46|fma.rn.f32 %f47, %f26, %f52, %f47|"
+                   "fma.rn.f32 %f4, %f53, %f36, %f4|fma.rn.f32 %f5, %f53, %f37, %f5|"
+                   "fma.rn.f32 %f48, %f25, %f53, %f48|fma.rn.f32 %f49, %f26, %f53, %f49|"
+                   "sub.rn.f32 %f7, %f5, %f4|mul.rn.f32 %f7, %f20, %f7|selp.f32 %f7, %f7, 0f00000000, %p7"))
+        (ssum32 "%f7")
+        (u/il (cat "mov.f32 %f24, 0f00000000|setp.ne.u32 %p5, %r3, " (str last-lv) "|@%p5 bra L_FB_AC|"
+                   "sub.rn.f32 %f8, 0f3F800000, %f18|mul.rn.f32 %f8, %f18, %f8|mul.rn.f32 %f8, %f7, %f8|"
+                   "mul.rn.f32 %f24, %f8, %f12|sub.rn.f32 %f14, %f14, %f24|"
+                   "mul.rn.f32 %f9, %f8, %f16|fma.rn.f32 %f15, %f9, %f13, %f15|L_FB_AC:"))
+        (if (fx> last-lv 0)
+          (u/cat-lines (list
+            (u/il (cat "shfl.sync.idx.b32 %f2, %f18, " (str last-lv) ", 31, 0xffffffff|"
+                       "sub.rn.f32 %f3, 0f3F800000, %f2|mul.rn.f32 %f6, %f2, %f5|fma.rn.f32 %f6, %f3, %f4, %f6"))
+            (u/for-n last-lv (lambda ((st i64)) (emit-bk-step st depth)))))
+          nil)
+        (u/il "L_FB_DS:|setp.ge.u32 %p2, %r3, %r82|@%p2 bra L_FB_BN")
+        (st dt dsv-rd "%r15" "%f24")))))
+
+  (def- flash-bwd-fast-entry ((nm str) (dt sym) (has-mask bool) (depth i64)) -> (list str)
+    (let* ((l-val (u/pow2 depth)) (w-dlf (fx* l-val 16))
+           (acc-off (fx* 4 w-dlf)) (smem (fx+ acc-off 512))
+           (meta (flash-bwd-meta dt has-mask depth l-val))
+           (ps (car meta)) (needs (car (cdr meta))) (extra (car (cdr (cdr meta))))
+           (lf-rd (if has-mask "%rd6" "%rd5")) (dsv-rd (if has-mask "%rd7" "%rd6"))
+           (pth-rd (if has-mask "%rd8" "%rd7")) (pst-rd (if has-mask "%rd9" "%rd8"))
+           (pdl-rd (if has-mask "%rd10" "%rd9")) (ws (str w-dlf)))
+      (u/cat-lines (list
+        (cons (car (head nm (u/decl-params ps t) 128 smem))
+              (cons ".minnctapersm 1" (cdr (head nm (u/decl-params ps t) 128 smem))))
+        (u/load-params ps 1 80 40 19 t)
+        (u/guard-bx-zy 128 nil needs extra)
+        (u/il (cat "mov.u32 %r1, %tid.x|shr.u32 %r2, %r1, 5|and.b32 %r3, %r1, 31|mov.u32 %r4, %ctaid.x|mov.u32 %r5, %ctaid.y|"
+                   "mul.lo.u32 %r6, %r81, %r82|mul.lo.u32 %r9, %r4, %r82|add.u32 %r10, %r9, %r3|shr.u32 %r17, %r83, 1|setp.lt.u32 %p7, %r3, %r17|"
+                   "mov.f32 %f10, 0f00000000|mov.f32 %f11, 0f00000000|mov.f32 %f12, 0f3F800000|mov.f32 %f13, 0f00000000|"
+                   "mov.f32 %f14, 0f00000000|mov.f32 %f15, 0f00000000|mov.f32 %f30, 0f00000000|mov.f32 %f31, 0f00000000|"
+                   "mov.f32 %f32, 0f00000000|mov.f32 %f33, 0f00000000|mov.f32 %f34, 0f00000000|mov.f32 %f35, 0f00000000|"
+                   "mov.f32 %f36, 0f00000000|mov.f32 %f37, 0f00000000|mov.f32 %f42, 0f00000000|mov.f32 %f43, 0f00000000|"
+                   "mov.f32 %f44, 0f00000000|mov.f32 %f45, 0f00000000|mov.f32 %f46, 0f00000000|mov.f32 %f47, 0f00000000|"
+                   "mov.f32 %f48, 0f00000000|mov.f32 %f49, 0f00000000"))
+        (u/split-range-u64 "%r5" "%r80" "%r85")
+        (u/il "setp.ge.u32 %p1, %r3, %r82|@%p1 bra L_FB_LP0")
+        (ld dt "%f10" "%rd3" "%r10") (ld dt "%f11" "%rd4" "%r10")
+        (sig "%f12" "%f11")
+        (u/il (cat "sub.rn.f32 %f13, 0f3F800000, %f12|mul.rn.f32 %f13, %f12, %f13|mul.rn.f32 %f13, %f13, 0f40900000|"
+                   "fma.rn.f32 %f12, %f12, 0f40900000, 0f3F000000|L_FB_LP0:|mul.lo.u32 %r12, %r4, %r83|mul.lo.u32 %r12, %r12, %r84|"
+                   "mul.lo.u32 %r13, %r83, %r84|@!%p7 bra L_FB_LP_D|shl.b32 %r18, %r3, 1|mad.lo.u32 %r18, %r18, %r84, %r12|add.u32 %r19, %r18, %r84"))
+        (ld dt "%f30" lf-rd "%r18") (ld dt "%f31" lf-rd "%r19")
+        (u/il "setp.le.u32 %p1, %r84, 1|@%p1 bra L_FB_LP_D|add.u32 %r21, %r18, 1|add.u32 %r22, %r19, 1")
+        (ld dt "%f32" lf-rd "%r21") (ld dt "%f33" lf-rd "%r22")
+        (u/il "setp.le.u32 %p1, %r84, 2|@%p1 bra L_FB_LP_D|add.u32 %r21, %r18, 2|add.u32 %r22, %r19, 2")
+        (ld dt "%f34" lf-rd "%r21") (ld dt "%f35" lf-rd "%r22")
+        (u/il "setp.le.u32 %p1, %r84, 3|@%p1 bra L_FB_LP_D|add.u32 %r21, %r18, 3|add.u32 %r22, %r19, 3")
+        (ld dt "%f36" lf-rd "%r21") (ld dt "%f37" lf-rd "%r22")
+        (u/il "L_FB_LP_D:|add.u32 %r14, %r7, %r2|L_FB_B:|setp.ge.u32 %p1, %r14, %r8|@%p1 bra L_FB_RED")
+        (flash-bwd-fast-row dt has-mask depth dsv-rd)
+        (u/il (cat "L_FB_BN:|add.u32 %r14, %r14, 4|bra L_FB_B|L_FB_RED:|mad.lo.u32 %r11, %r2, " ws ", %r94|@!%p7 bra L_FB_RA|"
+                   "shl.b32 %r21, %r3, 5|add.u32 %r21, %r11, %r21|"
+                   "st.shared.f32 [%r21],    %f42|st.shared.f32 [%r21+4],  %f44|st.shared.f32 [%r21+8],  %f46|st.shared.f32 [%r21+12], %f48|"
+                   "st.shared.f32 [%r21+16], %f43|st.shared.f32 [%r21+20], %f45|st.shared.f32 [%r21+24], %f47|st.shared.f32 [%r21+28], %f49|"
+                   "L_FB_RA:|add.u32 %r28, %r94, " (str acc-off) "|setp.ge.u32 %p1, %r3, %r82|@%p1 bra L_FB_SYN|"
+                   "shl.b32 %r29, %r2, 7|shl.b32 %r30, %r3, 3|add.u32 %r29, %r28, %r29|add.u32 %r29, %r29, %r30|"
+                   "st.shared.f32 [%r29], %f14|st.shared.f32 [%r29+4], %f15|L_FB_SYN:|bar.sync 0|setp.ge.u32 %p1, %r1, %r82|@%p1 bra L_FB_RLF|"
+                   "shl.b32 %r30, %r1, 3|add.u32 %r29, %r28, %r30|ld.shared.f32 %f1, [%r29]|ld.shared.f32 %f2, [%r29+4]|"
+                   "ld.shared.f32 %f3, [%r29+128]|ld.shared.f32 %f4, [%r29+132]|add.rn.f32 %f1, %f1, %f3|add.rn.f32 %f2, %f2, %f4|"
+                   "ld.shared.f32 %f3, [%r29+256]|ld.shared.f32 %f4, [%r29+260]|add.rn.f32 %f1, %f1, %f3|add.rn.f32 %f2, %f2, %f4|"
+                   "ld.shared.f32 %f3, [%r29+384]|ld.shared.f32 %f4, [%r29+388]|add.rn.f32 %f1, %f1, %f3|add.rn.f32 %f2, %f2, %f4|"
+                   "mad.lo.u32 %r31, %r5, %r6, %r9|add.u32 %r31, %r31, %r1"))
+        (st 'f32 pth-rd "%r31" "%f1") (st 'f32 pst-rd "%r31" "%f2")
+        (u/il (cat "L_FB_RLF:|mul.lo.u32 %r30, %r81, %r13|mad.lo.u32 %r30, %r5, %r30, %r12|mov.u32 %r20, %r1|"
+                   "L_FB_RL:|setp.ge.u32 %p1, %r20, %r13|@%p1 bra L_FB_DONE|div.u32 %r21, %r20, %r84|mul.lo.u32 %r23, %r21, %r84|"
+                   "sub.u32 %r23, %r20, %r23|shl.b32 %r21, %r21, 4|shl.b32 %r23, %r23, 2|add.u32 %r21, %r21, %r23|"
+                   "add.u32 %r24, %r94, %r21|ld.shared.f32 %f1, [%r24]|add.u32 %r24, %r24, " ws "|ld.shared.f32 %f2, [%r24]|"
+                   "add.rn.f32 %f1, %f1, %f2|add.u32 %r24, %r24, " ws "|ld.shared.f32 %f2, [%r24]|add.rn.f32 %f1, %f1, %f2|"
+                   "add.u32 %r24, %r24, " ws "|ld.shared.f32 %f2, [%r24]|add.rn.f32 %f1, %f1, %f2|add.u32 %r31, %r30, %r20"))
+        (st 'f32 pdl-rd "%r31" "%f1")
+        (u/il "add.u32 %r20, %r20, 128|bra L_FB_RL|L_FB_DONE:|ret|}")))))
+
+  (def node-flash-bwd-s1-fast-ptx-for ((arch str) (dt sym) (has-mask bool) (depth i64)) -> str
+    (let* ((nm (node-flash-bwd-s1-fast-name dt has-mask depth)) (_a (u/check-arch-sm90a! "cuda_node_flash_sm90a" arch)))
+      (ptx-module-raw arch (flash-bwd-fast-entry nm dt has-mask depth)))))

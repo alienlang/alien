@@ -135,7 +135,7 @@
   (modules '(("A" "" "B")) "A\n\nB\n")
   (modules '(nil ("A") nil ("B" "C")) "A\nB\nC\n")
   (check "NODE arch" (equal (xa-try (lambda () (node/node-ptx-module-for "bad" nil)))
-                           (vec 'err "node-ptx-module-for: unsupported arch bad (expected sm_80 or sm_90)")))
+                           (vec 'err "node-ptx-module-for: unsupported arch bad (expected sm_80, sm_90, or sm_90a)")))
   (check "PLE arch" (equal (xa-try (lambda () (ple/mmoe-ple-ptx-module-for "bad" nil)))
                           (vec 'err "mmoe-packed-ptx-module-for: unsupported arch bad")))
   (check "LN cols" (equal (xa-try (lambda () (ln/ln-pk-module 'f16 7))) (vec 'err "ln-pk-module: unsupported f16 cols 7")))
