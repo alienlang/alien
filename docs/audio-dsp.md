@@ -131,7 +131,8 @@
   bounds). The last three files are handwritten models that use no shipped code.
   [`NativePlanProofs.lean`](../bench/verify/audio_rt/NativePlanProofs.lean) is not: its 5 claims are proved over the
   clock and drift functions that the Audio Unit and Android shims call. The reference suites under
-  [`tests/audio_rt/`](../tests/audio_rt/) check the same ground on the shipped code.
+  [`tests/audio_rt/`](../tests/audio_rt/) check the same ground on the shipped code, not every line of it; the
+  [verification guide](verification-and-security.md) names examples of what they miss.
 - **Decoded object auditors**: every emitted x86-64 ELF64, AArch64 ELF64/Mach-O, and `wasm32` binary is decoded and checked fail-closed against a closed opcode allowlist, ABI frame/register invariants (`MXCSR = 0x1F80` + `vzeroupper` + zero red-zone on x86-64; `x18` untouched + `x29` frame records intact on AArch64), and slab/relocation bounds before bytes are returned.
 
 ## Built-In Node and Workload Catalog
@@ -262,10 +263,10 @@ build/alien-run --lib-dir lib examples/audio_rt/emit_kernel.aln --kernel w6_comp
 ## Running Tests and Verification
 
 ```bash
-# Pure dependency-light audio_rt suites (38 suites, --strict-types --caps none -O2)
+# Pure dependency-light audio_rt suites (39 suites, --strict-types --caps none -O2)
 build/alien-run --lib-dir lib tests/run_pkg_test.aln audio_rt
 
-# Full audio_rt runner (70 suites: 38 pure and 32 effectful + 256-theorem Lean 4 gate; pass --fast to skip long parity runs)
+# Full audio_rt runner (71 suites: 39 pure and 32 effectful + Lean 4 gate over 256 theorems; make verify-audio-rt adds the source faults; pass --fast to skip long parity runs)
 make test-audio-rt
 
 # Lean 4 certificate and helper proof gate only (fails closed without lean)
