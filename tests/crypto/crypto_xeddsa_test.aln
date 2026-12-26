@@ -243,10 +243,84 @@
                                                                                                                                       (fx+ (check (not (x/xed25519-verify vk0 "wave6" sig65)) "typed verify rejects 65B sig")
                                                                                                                                            (check (and (not (x/xeddsa-verify u31 "wave6" sig0)) (not (x/xeddsa-verify u33 "wave6" sig0))) "raw verify rejects 31B/33B u"))))))))))))))))))))))))))))))
 
+;; Verify `sig` over `msg` under Montgomery key `u` through both the raw and the typed API, requiring them to agree.
+(def- both-verify ((u str) (msg str) (sig str)) -> bool
+  (let ((raw (x/xeddsa-verify u msg sig))
+        (typed (match (x/xed25519-verify-key u) ((res/Ok v) (x/xed25519-verify v msg sig)) ((res/Err _) nil))))
+    (if (eq raw typed) raw (error "FAIL: raw and typed verify disagree"))))
+
+;; Forgeries whose group equation holds exactly or up to a small-order term, so only the encoding, small-order or
+;; cofactorless rule can reject them. Built with an independent affine bigint reference written from the XEdDSA spec.
+(def- test-forged-points () -> i64
+  (let* ((u0 (uw (x/xeddsa-public-key (c/sha256 "k-0"))))
+         (u9 (hex-unwrap "0900000000000000000000000000000000000000000000000000000000000000"))
+         (u9-alias (hex-unwrap "f6ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"))
+         (u-zero (hex-unwrap "0000000000000000000000000000000000000000000000000000000000000000"))
+         (sig9 (hex-unwrap "b64aca96fb648f51c24520bf7be44f854528551240bde7b0dee5f34efee46c7bc8fba0695c2e92774bd29f4a0f3d41dbd829987ed8df3b1a5514778b779f9f05"))
+         (mix-r1 (hex-unwrap "4a37667577e202beddecdd5e643b12bf422b36055f762e3f299717b8bc0ac536db004752e683ab75941fef882eea87aca70bcfd569415ff2403ee5d8a1422a09"))
+         (mix-r4 (hex-unwrap "4e9b25255e59f8a2ca4949e642d99fd6b33e799351ef44ebd9cfa2ebcaa29771134c11b35efde8fe6dad3a8e124daa7914f813e79b6524f0ccb8b3167ef98d0f"))
+         (ord8-r (hex-unwrap "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a4ae87e9658ca2f480de4626937ea40000c4c58badfb1edf2391b868921e53804"))
+         (id-r (hex-unwrap "0100000000000000000000000000000000000000000000000000000000000000d14d33cc06c2c8e240fe45afbcbd9b82318b8f75f9caebd9276765c11888f701"))
+         (ord2-a (hex-unwrap "edc876d6831fd2105d0b4389ca2e283166469289146e2ce06faefe98b22548df0500000000000000000000000000000000000000000000000000000000000000"))
+         (n1 (check (both-verify u9 "alias" sig9) "control: signature under u = 9 verifies"))
+         (n2 (check (not (both-verify u9-alias "alias" sig9)) "non-canonical alias u = p + 9 of a valid key rejected"))
+         (n3 (check (not (both-verify u0 "mix" mix-r1)) "R with an order-8 component rejected (no cofactor)"))
+         (n4 (check (not (both-verify u0 "mix" mix-r4)) "R with an order-2 component rejected (no cofactor)"))
+         (n5 (check (not (both-verify u0 "mix" ord8-r)) "order-8 R with s = h*a rejected"))
+         (n6 (check (not (both-verify u0 "mix" id-r)) "identity R with s = h*a (exact equation) rejected"))
+         (n7 (check (not (both-verify u-zero "1" ord2-a)) "keyless forgery under small-order u = 0 rejected")))
+    (fx+ (fx+ n1 (fx+ n2 n3)) (fx+ (fx+ n4 n5) (fx+ n6 n7)))))
+
+;; Signature that carries the Edwards sign of A in byte 63 bit 7 instead of forcing it to 0 as the XEdDSA spec does.
+;; Origin unconfirmed: reconstructed from memory of a libsignal unit test, never compared with that source, and checked
+;; only for consistency (k derives u, and the signature verifies). So it is no evidence of libsignal interoperability.
+;; n1 and n2 cover our key derivation, the u to A map and `c/ed25519-verify`; n3 and n4 are the XEdDSA checks: the spec
+;; verifier must reject the signature with the bit set (s >= 2^255) or cleared (A must have sign 0).
+(def- test-sign-bit-in-s-vector () -> i64
+  (let* ((k (hex-unwrap "c097248412e58bf05df487968205132794178e367637f5818f81e0e6ce73e865"))
+         (u (hex-unwrap "ab7e717d4a163b7d9a1d8071dfe9dcf8cdcd1cea3339b6356be84d887e322c64"))
+         (msg (hex-unwrap "05edce9d9c415ca78cb7252e72c2c4a554d3eb29485a0e1d503118d1a82d99fb4a"))
+         (sig (hex-unwrap "5de88ca9a89b4a115da79109c67c9c7464a3e4180274f1cb8c63c2984e286dfbede82deb9dcd9fae0bfbb821569b3d9001bd8130cd11d486cef047bd60b86e88"))
+         (sig0 (flip-byte sig 63 128))
+         (a (uw (x/xeddsa-montgomery-to-edwards u)))
+         (n1 (check (c/ct-eq (uw (x/xeddsa-public-key k)) u) "sign-in-s vector: private key derives its public key"))
+         (n2 (check (c/ed25519-verify (flip-byte a 31 128) msg sig0) "sign-in-s vector: verifies as Ed25519 under A with sign 1"))
+         (n3 (check (not (both-verify u msg sig)) "sign bit carried in s rejected"))
+         (n4 (check (not (both-verify u msg sig0)) "signature made for sign-1 A rejected")))
+    (fx+ (fx+ n1 n2) (fx+ n3 n4))))
+
+;; Edge private keys and a constant (all-zero) random input. The nonce hash also covers the private scalar and message,
+;; so a stuck random source must not repeat R across messages or keys.
+(def- test-edge-keys-and-stuck-nonce () -> i64
+  (let* ((z (cat (make-zeros 32) (make-zeros 32)))
+         (k-ff (flip-all (make-zeros 32) (strbuf-new 32) 0))
+         (sig-0 (uw (x/xeddsa-sign (make-zeros 32) "edge" z)))
+         (sig-ff (uw (x/xeddsa-sign k-ff "edge" z)))
+         (sig-0b (uw (x/xeddsa-sign (make-zeros 32) "edgf" z)))
+         (n1 (check (equal (c/hex-encode sig-0) "a8c52c8c824835e854dfb8a90f36797d68c37d880cbe423666047f8ece4620fca0ee896255f940c2569d4b0457f50fad35ed9a1d506ce393adb10965dc90fa0d")
+                    "all-zero private key matches the independent reference"))
+         (n2 (check (equal (c/hex-encode sig-ff) "e4ad33e5892b1bc5c80cd3fc6901f45098999dba7f3a212905387f717aff36f6532eba4c68a9dd0fd0836b91838d80e77d64504ab9e4038098f5461beb73920e")
+                    "all-ones private key matches the independent reference"))
+         (n3 (check (not (equal (sub sig-0 0 32) (sub sig-0b 0 32))) "constant nonce input: R differs across messages"))
+         (n4 (check (not (equal (sub sig-0 0 32) (sub sig-ff 0 32))) "constant nonce input: R differs across keys")))
+    (fx+ (fx+ n1 n2) (fx+ n3 n4))))
+
+;; Return `n` (at most 32) zero bytes.
+(def- make-zeros ((n i64)) -> str
+  (sub (hex-unwrap "0000000000000000000000000000000000000000000000000000000000000000") 0 n))
+
+;; Complement bytes `s[i..32)` into `b`.
+(def- flip-all ((s str) (b !strbuf) (i i64)) -> str
+  (if (fx>= i 32) (strbuf-to-str b)
+    (flip-all s (strbuf-push-byte! b (fxxor (byte s i) 255)) (fx+ i 1))))
+
 ;; Run all Signal XEdDSA (XEd25519) unit, KAT, and adversarial tests.
 (def main () -> str
   (let* ((n1 (test-keys-loop 0 0 0))
          (n2 (test-basepoint-and-kat))
          (n3 (test-adversarial))
-         (n4 (test-adversarial-wave6)))
-    (cat "ALL_TESTS_PASSED (crypto_xeddsa: " (str (fx+ (fx+ n1 n2) (fx+ n3 n4))) " checks)")))
+         (n4 (test-adversarial-wave6))
+         (n5 (test-forged-points))
+         (n6 (test-sign-bit-in-s-vector))
+         (n7 (test-edge-keys-and-stuck-nonce)))
+    (cat "ALL_TESTS_PASSED (crypto_xeddsa: " (str (fx+ (fx+ (fx+ n1 n2) (fx+ n3 n4)) (fx+ n5 (fx+ n6 n7)))) " checks)")))

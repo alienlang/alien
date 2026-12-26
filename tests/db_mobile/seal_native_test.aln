@@ -186,6 +186,117 @@
     (print "  [g-crypto] native forged-header, zero-key, and ADMS cross-check regressions passed")
     t))
 
+;; Build a ring on be straight from handle k, without the length checks of seal-keyring-new (as the C-ABI open path
+;; does). Returns the sealed log header, or nil when the backend refuses k; any other error is raised again.
+(def- header-from-handle ((be sl/SealBackend) (k sl/SealKey)) -> (? str) (!io !try)
+  (let ((r (xa-try (lambda ()
+                     (match (sl/seal-keyring-new-from-keys-prechecked be 1 (seq-bytes 16 32) k 0 nil)
+                       ((res/Err e) (error (sl/seal-err-msg e)))
+                       ((res/Ok kr) (unwrap-out (sl/seal-log-header kr 2 11 (seq-bytes 33 24)) "lh")))))))
+    (cond
+      ((not (vecp r)) (error "seal_native_test FAIL: xa-try result"))
+      ((eq (at r 0) 'ok) (str (at r 1)))
+      ((s/contains (str (at r 1)) "key handle holds no 32-byte key") nil)
+      (t (error (cat "seal_native_test FAIL: unexpected error: " (str (at r 1))))))))
+
+;; Wrap n raw key bytes in a live SecretSlot handle, bypassing the backends' import check.
+(def- slot-handle ((n i64)) -> sl/SealKey
+  (sl/make-sealkey (secret-slot-from-bytes (seq-bytes 32 n)) (lambda () -> str "")))
+
+;; Require backend be to refuse to derive from bad, report it dead, and compare it unequal to good and to itself.
+(def- chk-no-key ((be sl/SealBackend) (good sl/SealKey) (bad sl/SealKey) (who str)) -> bool (!io !try)
+  (let ((eq-p (sl/sealbackend-ct-eq be)))
+    (chk (null (header-from-handle be bad)) (cat who " must be refused"))
+    (chk (not ((sl/sealbackend-live-p be) bad)) (cat who " must not be live"))
+    (chk (not (or (eq-p good bad) (eq-p bad good) (eq-p bad bad))) (cat who " must equal nothing"))))
+
+;; A key handle must never stand in for a key it does not hold. The Wasm backend used to run HKDF under the empty HMAC
+;; key for a SecretSlot handle, so every DEK gave the same ring, derivable from the public db_id alone. The SecretSlot
+;; backends used to derive from a live slot of any length. A stale pre-wipe native ring used to abort the process.
+(def- test-key-handles-fail-closed () -> bool (!io !try)
+  (let* ((be-n (skn/seal-backend-native))
+         (be-w (skw/seal-backend-wasm))
+         (be-6b (skw/seal-backend-wasm-6b))
+         (dek (seq-bytes 32 32))
+         (key (lambda ((be sl/SealBackend)) -> sl/SealKey ((sl/sealbackend-from-bytes be) dek)))
+         (want (header-from-handle be-n (key be-n)))
+         (good-n (key be-n))
+         (good-w (key be-w))
+         (good-6b (key be-6b))
+         (gone (key be-n))
+         (_g ((sl/sealbackend-wipe! be-n) gone))
+         (kr (match (sl/seal-keyring-new be-n 1 (seq-bytes 16 32) dek 0 nil)
+               ((res/Ok k) k) ((res/Err e) (error (sl/seal-err-msg e))))))
+    (chk (not (null want)) "handle control seals")
+    (chk (equal want (header-from-handle be-w (key be-w))) "handle control parity wasm")
+    (chk (equal want (header-from-handle be-6b (key be-6b))) "handle control parity 6B")
+    (chk ((sl/sealbackend-ct-eq be-n) good-n (key be-n)) "equal native keys compare equal")
+    (chk-no-key be-n good-n (slot-handle 1) "1-byte SecretSlot on native")
+    (chk-no-key be-n good-n (slot-handle 16) "16-byte SecretSlot on native")
+    (chk-no-key be-n good-n (slot-handle 64) "64-byte SecretSlot on native")
+    (chk-no-key be-n good-n (sl/seal-key-empty) "empty handle on native")
+    (chk-no-key be-n good-n good-w "boxed handle on native")
+    (chk-no-key be-n good-n gone "wiped handle on native")
+    (chk-no-key be-6b good-6b (slot-handle 1) "1-byte SecretSlot on 6B")
+    (chk-no-key be-6b good-6b (slot-handle 16) "16-byte SecretSlot on 6B")
+    (chk-no-key be-6b good-6b (sl/seal-key-empty) "empty handle on 6B")
+    (chk-no-key be-6b good-6b good-w "boxed handle on 6B")
+    (chk-no-key be-w good-w good-n "SecretSlot handle on wasm")
+    (chk-no-key be-w good-w (sl/seal-key-empty) "empty handle on wasm")
+    (chk-no-key be-w good-w (sl/make-sealkey 1 (lambda () -> str "k")) "1-byte box on wasm")
+    (chk (fx= (sl/sealkey-id ((sl/sealbackend-from-bytes be-n) (seq-bytes 1 31))) 0)
+         "short native import must yield the empty handle")
+    (sl/seal-keyring-wipe! kr)
+    (chk (fx= (err-code (sl/seal-log-header kr 2 11 (seq-bytes 33 24))) 19) "stale native ring must report SealKeyWiped")
+    (print "  [key handles] foreign, empty, short, and wiped key handles all fail closed")
+    t))
+
+;; Wasm probe source: compare-bad returns a bit per wrong comparison (0 = all right) over both Wasm backends, and
+;; derive-short must trap because it derives from a 16-byte SecretSlot.
+(def- wasm-handle-probe-src () -> str
+  (cat "(import db_mobile.seal :as sl)\n(import db_mobile.seal_key_wasm :as skw)\n"
+       "(def- slot ((s str)) -> sl/SealKey (sl/make-sealkey (secret-slot-from-bytes s) (lambda () -> str \"\")))\n"
+       "(def- k32 () -> str \"0123456789abcdef0123456789abcdef\")\n"
+       "(def- bad-eq ((be sl/SealBackend) (foreign sl/SealKey)) -> i64\n"
+       "  (let* ((eq-p (sl/sealbackend-ct-eq be)) (e (sl/seal-key-empty)) (s (slot \"0123456789abcdef\"))\n"
+       "         (g ((sl/sealbackend-from-bytes be) (k32))) (g2 ((sl/sealbackend-from-bytes be) (k32))))\n"
+       "    (fxor (fxor (fxor (if (eq-p g g2) 0 1) (if (eq-p g e) 2 0)) (fxor (if (eq-p e g) 4 0) (if (eq-p e e) 8 0)))\n"
+       "          (fxor (fxor (if (eq-p g foreign) 16 0) (if (eq-p foreign foreign) 32 0))\n"
+       "                (fxor (if (eq-p g s) 64 0) (if (eq-p s s) 128 0))))))\n"
+       "(def compare-bad () -> i64\n"
+       "  (fxor (bad-eq (skw/seal-backend-wasm) (slot (k32)))\n"
+       "        (fxshl (bad-eq (skw/seal-backend-wasm-6b) (sl/make-sealkey 1 (lambda () -> str (k32)))) 8)))\n"
+       "(def derive-short () -> i64\n"
+       "  (let ((be (skw/seal-backend-wasm-6b)))\n"
+       "    (sl/sealkey-id ((sl/sealbackend-hkdf-expand-32 be) (slot \"0123456789abcdef\") \"info\"))))\n"
+       "(export-c \"compare_bad\" compare-bad () -> i64)\n(export-c \"derive_short\" derive-short () -> i64)\n"))
+
+;; Run the handle probe as wasm32 built with the shipped --wasm-no-eh flags, where any raise is an unrecoverable trap.
+(def- test-wasm-handle-probe ((root str) (wd str)) -> bool (!io !fs !fs-ro !exec)
+  (let ((node (sh/sys-which "node")))
+    (if (or (null node) (equal (sh/getenv "DB_MOBILE_NO_WASM") "1"))
+      (progn (print "[SKIP] wasm32 key-handle probe: node not found or DB_MOBILE_NO_WASM=1") t)
+      (let* ((src (sh/path-join wd "handle_probe.aln"))
+             (wasm (sh/path-join wd "handle_probe.wasm"))
+             (mjs (sh/path-join wd "handle_probe.mjs"))
+             (_s (write-file src (wasm-handle-probe-src)))
+             (_m (write-file mjs (cat "import fs from 'node:fs';\n"
+                                      "const { instance } = await WebAssembly.instantiate(fs.readFileSync(process.argv[2]), {});\n"
+                                      "const r = instance.exports.compare_bad();\n"
+                                      "if (r !== 0n) { console.error('compare mask ' + r); process.exit(2); }\n"
+                                      "let trapped = false;\n"
+                                      "try { instance.exports.derive_short(); }\n"
+                                      "catch (e) { trapped = e instanceof WebAssembly.RuntimeError; }\n"
+                                      "if (!trapped) { console.error('16-byte slot derived a key'); process.exit(3); }\n")))
+             (rb (sh/exec-cmd (list (sh/path-join root "build/alien") "--target" "wasm32-unknown-unknown" "--lib"
+                                    "--wasm-strip" "--wasm-no-eh" "--wasm-compact" "--lib-dir" (sh/path-join root "lib")
+                                    "--out-obj" wasm "--file" src) nil))
+             (_b (chk (fx= (at rb 0) 0) (cat "compile wasm32 key-handle probe: " (at rb 2))))
+             (rr (sh/exec-cmd (list node mjs wasm) nil)))
+        (chk (fx= (at rr 0) 0) (cat "wasm32 key-handle probe: " (at rr 2)))
+        (print "  [key handles] wasm32 --wasm-no-eh: bad-handle compare is false without a trap, short slot refused")
+        t))))
+
 ;; Count occurrences of needle in fd over [addr..end), skipping unreadable ranges.
 (def- scan-mem-region ((fd i64) (addr i64) (end i64) (needle str) (hits i64)) -> i64 (!io !fs-ro !try)
   (if (fx>= addr end)
@@ -381,6 +492,7 @@
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (test-native-wasm-parity)
   (test-native-crypto-regressions)
+  (test-key-handles-fail-closed)
   (test-secret-slot-slab-wipe)
   (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
          (root (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd)))))
@@ -388,6 +500,7 @@
       (error "seal_native_test FAIL: could not locate Alien checkout root")
       (let ((wd (sh/mktemp-dir "dbm-seal-prof")))
         (test-wasm-seal-profile root wd)
+        (test-wasm-handle-probe root wd)
         (test-native-seal-profile root wd)
         (sh/rm-rf wd))))
   (print "PASS seal_native_test: native SecretSlot parity, slab wipe audit, and Wasm32+native profile ABIs verified")

@@ -9,13 +9,25 @@
   ;; Empty closure used for native SealKey handles (key bytes live strictly in SecretSlot).
   (def- no-box () -> str "")
 
-  ;; Import a 32-byte key into a non-moving SecretSlot handle.
+  ;; Import a 32-byte key into a non-moving SecretSlot handle. Any other length (a keystore that returned short or
+  ;; empty data) yields the empty handle: derive, seal and open raise on it, and compare says not equal.
   (def- native-from-bytes ((raw str)) -> sl/SealKey
-    (sl/make-sealkey (secret-slot-from-bytes raw) no-box))
+    (if (fx= (len raw) 32) (sl/make-sealkey (secret-slot-from-bytes raw) no-box) (sl/seal-key-empty)))
+
+  ;; True iff k names a live SecretSlot of exactly 32 bytes. Never traps, so a stale pre-wipe ring gets SealKeyWiped
+  ;; instead of aborting the process.
+  (def- native-live-p ((k sl/SealKey)) -> bool
+    (let ((id (sl/sealkey-id k)))
+      (and (secret-slot-live-p id) (fx= (secret-slot-len id) 32))))
+
+  ;; SecretSlot id behind k, refusing anything but a live 32-byte key. HKDF itself takes any slot of 1 to 96 bytes, so
+  ;; without this check a short or unrelated slot would give a working ring.
+  (def- slot32 ((k sl/SealKey)) -> i64
+    (if (native-live-p k) (sl/sealkey-id k) (error "seal_key_native: key handle holds no 32-byte key")))
 
   ;; Derive a 32-byte subkey via RFC 5869 HKDF-Expand-SHA256 directly from PRK SecretSlot into a new SecretSlot.
   (def- native-hkdf-expand-32 ((prk sl/SealKey) (info str)) -> sl/SealKey
-    (sl/make-sealkey (secret-slot-hkdf-expand 1 (sl/sealkey-id prk) info 32) no-box))
+    (sl/make-sealkey (secret-slot-hkdf-expand 1 (slot32 prk) info 32) no-box))
 
   ;; ChaCha20-Poly1305 (alg 3) AEAD seal directly from SecretSlot.
   (def- native-aead-seal ((k sl/SealKey) (nonce str) (aad str) (pt str)) -> str
@@ -25,20 +37,16 @@
   (def- native-aead-open ((k sl/SealKey) (nonce str) (aad str) (ct str)) -> (? str)
     (secret-slot-aead-open 3 (sl/sealkey-id k) nonce aad ct))
 
-  ;; Constant-time full-length equality comparison between two live SecretSlot keys.
+  ;; Constant-time equality of two live 32-byte SecretSlot keys. A handle without a key equals nothing, not even another
+  ;; such handle, and never traps.
   (def- native-ct-eq ((a sl/SealKey) (b sl/SealKey)) -> bool
-    (secret-slot-ct-eq (sl/sealkey-id a) (sl/sealkey-id b)))
+    (and (native-live-p a) (native-live-p b) (secret-slot-ct-eq (sl/sealkey-id a) (sl/sealkey-id b))))
 
   ;; Deterministically wipe a SecretSlot key via DSE-immune store-rel + fence.
   ;; Callers must discard pre-wipe SealKeyRing aliases and use the wiped ring returned by seal-keyring-wipe!.
   (def- native-wipe! ((k sl/SealKey)) -> bool
     (let ((id (sl/sealkey-id k)))
       (if (fx> id 0) (secret-slot-wipe! id) nil)))
-
-  ;; True iff the native SecretSlot handle is non-zero (SecretSlot length probes trap on wiped slots, so
-  ;; SealKeyRing.wiped tracks liveness on the returned ring without probing a wiped SecretSlot).
-  (def- native-live-p ((k sl/SealKey)) -> bool
-    (fx> (sl/sealkey-id k) 0))
 
   ;; Construct the native SecretSlot-backed SealBackend vtable.
   (def seal-backend-native () -> sl/SealBackend
