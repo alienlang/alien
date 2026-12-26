@@ -217,17 +217,17 @@
     (compressed-check (csrmatrix-nrows a) (csrmatrix-ncols a) (csrmatrix-indptr a)
                       (csrmatrix-indices a) (csrmatrix-data a) ""))
 
-  ;; Checks every row's columns are in range and strictly ascending, from row i on.
-  (def- rows-canonical ((p i32-vec) (ind i32-vec) (ncols i64) (i i64) (n i64) (k i64) (prev i64)) -> bool
+  ;; Checks every row's columns are in range and strictly ascending, caching row end to avoid reloading p[i+1].
+  (def- rows-canonical ((p &i32-vec) (ind &i32-vec) (ncols i64) (i i64) (n i64) (k i64) (end i64) (prev i64)) -> bool
     (cond
-      ((fx>= i n) t)
-      ((fx>= k (i32-vec-ref p (fx+ i 1)))
-       (rows-canonical p ind ncols (fx+ i 1) n k -1))
-      (t
+      ((fx< k end)
        (let ((j (i32-vec-ref ind k)))
          (if (and (fx> j prev) (fx< j ncols))
-           (rows-canonical p ind ncols i n (fx+ k 1) j)
-           nil)))))
+           (rows-canonical p ind ncols i n (fx+ k 1) end j)
+           nil)))
+      ((fx>= (fx+ i 1) n) t)
+      (t (let ((i1 (fx+ i 1)))
+           (rows-canonical p ind ncols i1 n k (i32-vec-ref p (fx+ i1 1)) -1)))))
 
   ;; Full O(nnz) canonical-form validation: structure, in-range strictly ascending columns, finite data.
   ;; Always re-validates: a closure seal cannot authenticate struct fields (a relay closure forwards a genuine seal).
@@ -236,8 +236,8 @@
       ((res/Err e) (sc-err e))
       ((res/Ok nnz)
        (cond
-         ((not (rows-canonical (csrmatrix-indptr a) (csrmatrix-indices a) (csrmatrix-ncols a)
-                               0 (csrmatrix-nrows a) 0 -1))
+         ((let ((nr (csrmatrix-nrows a)) (p (csrmatrix-indptr a)))
+            (and (fx> nr 0) (not (rows-canonical p (csrmatrix-indices a) (csrmatrix-ncols a) 0 nr 0 (i32-vec-ref p 1) -1))))
           (sc-err "sparse: column indices out of range or not strictly ascending"))
          ((not (vec-finite-p (csrmatrix-data a))) (sc-err "sparse: matrix contains non-finite values"))
          (t (res/Ok nnz))))))
@@ -1007,7 +1007,7 @@
              (spop-i32-step? ai (fx+ kb 3) 4 1 (fx+ (fx+ kb 3) (fxshl in-n 2)))
              (spop-f64-eq? ad (fx+ kb 3) 4 (fx+ (fx+ kb 3) (fxshl in-n 2)))))))
 
-  ;; 3-row vertically blocked 8-wide AVX-512 / 4-wide AVX2 unit-negative-offdiag 5-point stencil (100% __pwf!, 0 tail on 200x200).
+  ;; @opt-hot 3-row vertically blocked 8-wide AVX-512 / 4-wide AVX2 unit-negative-offdiag 5-point stencil (100% __pwf!, 0 GP spills, 0 tail on 200x200).
   (def- stencil5-neg1-3r ((y !f64-vec) (x &f64-vec) (v2 f64) (w i64) (i i64) (e i64)) -> !f64-vec
     (if (fx>= i e) y
       (let* ((i1 (fx+ i w)) (i2 (fx+ i1 w))
