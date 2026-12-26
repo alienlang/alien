@@ -716,6 +716,22 @@
     ((r/Ok s) (cat "OK:" (str (len s))))
     ((r/Err e) (cat "ERR:" e))))
 
+;; Builds w bytes of fill with c1 at o1 and c2 at o2, ending in LF when lf.
+(def- mk-pair ((w i64) (fill i64) (o1 i64) (c1 i64) (o2 i64) (c2 i64) (lf bool)) -> str
+  (let (((v !u8-vec) (put (put (u8-vec-make w fill) o1 c1) o2 c2)))
+    (bytes-from-tvec (if lf (put v (fx- w 1) 10) v) 0 w)))
+
+;; Counts exact 31-bit hash-range collisions across the 8,100-line w-byte (o1, o2) corpus (bytes 33..122).
+(def- count-coll-pair ((w i64) (fill i64) (o1 i64) (o2 i64) (lf bool) (c1 i64) (c2 i64) (seen (map i64 bool)) (colls i64)) -> i64
+  (cond
+    ((fx>= c1 123) colls)
+    ((fx>= c2 123) (count-coll-pair w fill o1 o2 lf (fx+ c1 1) 33 seen colls))
+    (t
+     (let ((h (dff/hash-range (mk-pair w fill o1 c1 o2 c2 lf) 0 w)))
+       (if (has seen h)
+         (count-coll-pair w fill o1 o2 lf c1 (fx+ c2 1) seen (fx+ colls 1))
+         (count-coll-pair w fill o1 o2 lf c1 (fx+ c2 1) (put seen h t) colls))))))
+
 ;; Targeted regressions for diff_fast (zero-substring interner/render) and O(NP) asymmetric search.
 (def- t-fast-and-onp ((f th/Tally)) -> th/Tally
   (let* ((nul0 (cat (bytes-byte 0) "abc\n" "mid" (bytes-byte 0) "end\n" "tail" (bytes-byte 0)))
@@ -748,10 +764,34 @@
       (ck-parity "all different" 3 nil "a\nb\nc\nd\n" "w\nx\ny\nz\n")
       (ck-parity "shift boundary prefix/suffix" 3 nil sh-a sh-b)
       (ck-parity "shift boundary patience" 3 t sh-a sh-b)
-      ;; Deliberate exact 31-bit hash-range collision ('col027328\n' and 'col029935\n' share hash 1024908399)
-      (ck-parity "exact 31-bit hash collision cross-side" 3 nil "hdr\ncol027328\ntail\n" "hdr\ncol029935\ntail\n")
-      (ck-parity "exact 31-bit hash collision same-side" 3 nil "col027328\ncol029935\n" "col029935\ncol027328\n")
-      (ck-parity "exact 31-bit hash collision patience" 3 t "col027328\ncol029935\n" "col029935\ncol027328\n")
+      ;; Distinct lines with the same 31-bit hash (514943757) still require exact comparison.
+      (th/ck "exact 31-bit hash collision witness" "true"
+             (if (fx= (dff/hash-range "col120198\n" 0 10) (dff/hash-range "col126209\n" 0 10)) "true" "false"))
+      (ck-parity "exact 31-bit hash collision cross-side" 3 nil "hdr\ncol120198\ntail\n" "hdr\ncol126209\ntail\n")
+      (ck-parity "exact 31-bit hash collision same-side" 3 nil "col120198\ncol126209\n" "col126209\ncol120198\n")
+      (ck-parity "exact 31-bit hash collision patience" 3 t "col120198\ncol126209\n" "col126209\ncol120198\n")
+      ;; 22..28B short-line, 35B (20, 27), 56B (6, 27), and 84B (34, 55) bit-48 high-bit fold collision regression guards
+      (th/ck "28B (6, 20) witness distinct (fill a)" "true"
+             (if (not (fx= (dff/hash-range (mk-pair 28 97 6 33 20 117 t) 0 28) (dff/hash-range (mk-pair 28 97 6 53 20 33 t) 0 28))) "true" "false"))
+      (ck-parity "28B (6, 20) witness diff" 3 nil (mk-pair 28 97 6 33 20 117 t) (mk-pair 28 97 6 53 20 33 t))
+      (th/ck "28B (6, 20) 8100-line corpus 0 collisions (fill a)" "0" (str (count-coll-pair 28 97 6 20 t 33 33 (map) 0)))
+      (th/ck "raw 28B (13, 27) witness distinct (fill a)" "true"
+             (if (not (fx= (dff/hash-range (mk-pair 28 97 13 33 27 117 nil) 0 28) (dff/hash-range (mk-pair 28 97 13 53 27 33 nil) 0 28))) "true" "false"))
+      (th/ck "raw 28B (13, 27) 8100-line corpus 0 collisions (fill a)" "0" (str (count-coll-pair 28 97 13 27 nil 33 33 (map) 0)))
+      (th/ck "35B bit-48 witness distinct (fill a)" "true"
+             (if (not (fx= (dff/hash-range (mk-pair 35 97 20 54 27 33 t) 0 35) (dff/hash-range (mk-pair 35 97 20 82 27 33 t) 0 35))) "true" "false"))
+      (th/ck "35B bit-48 witness distinct (fill x)" "true"
+             (if (not (fx= (dff/hash-range (mk-pair 35 120 20 54 27 33 t) 0 35) (dff/hash-range (mk-pair 35 120 20 82 27 33 t) 0 35))) "true" "false"))
+      (ck-parity "35B bit-48 witness diff" 3 nil (mk-pair 35 97 20 54 27 33 t) (mk-pair 35 97 20 82 27 33 t))
+      (th/ck "35B (20, 27) 8100-line corpus 0 collisions (fill a)" "0" (str (count-coll-pair 35 97 20 27 t 33 33 (map) 0)))
+      (th/ck "35B (20, 27) 8100-line corpus 0 collisions (fill x)" "0" (str (count-coll-pair 35 120 20 27 t 33 33 (map) 0)))
+      (th/ck "56B (6, 27) witness distinct (fill a)" "true"
+             (if (not (fx= (dff/hash-range (mk-pair 56 97 6 33 27 117 t) 0 56) (dff/hash-range (mk-pair 56 97 6 53 27 33 t) 0 56))) "true" "false"))
+      (ck-parity "56B (6, 27) witness diff" 3 nil (mk-pair 56 97 6 33 27 117 t) (mk-pair 56 97 6 53 27 33 t))
+      (th/ck "56B (6, 27) 8100-line corpus 0 collisions (fill a)" "0" (str (count-coll-pair 56 97 6 27 t 33 33 (map) 0)))
+      (th/ck "56B (6, 27) 8100-line corpus 0 collisions (fill x)" "0" (str (count-coll-pair 56 120 6 27 t 33 33 (map) 0)))
+      (th/ck "84B (34, 55) 8100-line corpus 0 collisions (fill a)" "0" (str (count-coll-pair 84 97 34 55 t 33 33 (map) 0)))
+      (th/ck "84B (34, 55) 8100-line corpus 0 collisions (fill x)" "0" (str (count-coll-pair 84 120 34 55 t 33 33 (map) 0)))
       ;; Hash-table growth / rehash stress (1200 distinct lines -> multiple table doublings)
       (ck-parity "hash rehash 1200 myers" 3 nil rehash-a rehash-b)
       (ck-parity "hash rehash 1200 patience" 3 t rehash-a rehash-b)
@@ -871,6 +911,7 @@
          (u-b-over (dff/unified-format-fast 10 100 10000 65536 3 nil "a" "b" "x\n" nl250k))
          (u-zero-ok (dff/unified-format-fast 0 100 10000 65536 3 nil "a" "b" "" ""))
          (u-zero-err (dff/unified-format-fast 0 100 10000 65536 3 nil "a" "b" "x\n" ""))
+         (u-eq-mw0 (dff/unified-format-fast 100 100 0 65536 3 nil "a" "b" "a\nb\nc\n" "a\nb\nc\n"))
          (u-max-ml (dff/unified-format-fast 1152921504606846975 100 10000 65536 3 nil "a" "b" "1\n" "2\n")))
     (->> f
       (ckerr "diff_fast 250k-line a stops early at max-lines 10" "max-lines" (th/result-text u-diff "ERR:"))
@@ -878,6 +919,10 @@
       (ckerr "diff_fast 250k-line b stops early at max-lines 10" "max-lines" (th/result-text u-b-over "ERR:"))
       (th/ck "diff_fast max-lines 0 empty inputs succeed" "" (th/result-text u-zero-ok "ERR:"))
       (ckerr "diff_fast max-lines 0 non-empty rejects" "max-lines" (th/result-text u-zero-err "ERR:"))
+      (th/ck "diff_fast empty inputs need no work" "" (th/result-text (dff/unified-format-fast 0 0 0 0 0 nil "a" "b" "" "") "ERR:"))
+      (ckerr "diff_fast empty inputs still validate" "negative limit" (th/result-text (dff/unified-format-fast -1 0 0 0 0 nil "a" "b" "" "") "ERR:"))
+      (ckerr "diff_fast equal inputs enforce max-lines" "max-lines" (th/result-text (dff/unified-format-fast 1 0 0 0 0 nil "a" "b" "a\nb\n" "a\nb\n") "ERR:"))
+      (th/ck "diff_fast equal inputs bypass max-work 0" "" (th/result-text u-eq-mw0 "ERR:"))
       (th/ck "diff_fast max 61-bit ml does not wrap" "--- a\n+++ b\n@@ -1 +1 @@\n-1\n+2\n" (th/result-text u-max-ml "ERR:")))))
 
 ;; Hostile direct-API bounds and OOM regression checks for diff_myers.
