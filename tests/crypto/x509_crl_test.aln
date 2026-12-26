@@ -23,10 +23,17 @@
 (def- (must a) ((v (r/Result a str))) -> a
   (match v ((r/Ok x) x) ((r/Err e) (error e))))
 
+;; Check boolean condition and accumulate pass/fail count.
 (def- chk ((ok bool) (msg str) (cnt i64)) -> i64 !io
   (if ok
     (fx+ cnt 1)
     (progn (print-err (cat "FAIL x509_crl_test: " msg)) (error msg) cnt)))
+
+;; True iff Result is Err containing substring needle.
+(def- (err-has? a) ((res (r/Result a str)) (needle str)) -> bool
+  (match res
+    ((r/Err e) (fx>= (string-find e needle 0) 0))
+    ((r/Ok _) nil)))
 
 ;; Flip byte at index idx in s.
 (def- flip-byte ((s str) (idx i64)) -> str
@@ -212,7 +219,7 @@
                  "Neon CRIT-1: v3 leaf omitting BasicConstraints & KeyUsage rejected as CRL issuer" n))
          ;; 10. Neon HIGH-2: IDP onlySomeReasons & distributionPoint & mutually exclusive flags rejected
          (idp-osr (dwrap 160 (dwrap 48 (dwrap 48 (cat (dwrap 6 (hx "551d1c")) (dwrap 1 (bytes-byte 255))
-                                                      (dwrap 4 (dwrap 48 (dwrap 131 (cat (bytes-byte 0) (bytes-byte 64))))))))))
+                                                      (dwrap 4 (dwrap 48 (dwrap 131 (cat (bytes-byte 6) (bytes-byte 64))))))))))
          (cosr (must (crl/x509-crl-parse-der (build-custom-crl ca-seed
                        (dwrap 48 (cat (dwrap 2 (bytes-byte 1)) ed-alg iss-der t-this t-next idp-osr)) ed-alg))))
          (n (chk (and (crl/crlidp-has-only-some-reasons? (crl/x509crl-idp cosr))
@@ -254,6 +261,172 @@
                  "Neon MED-5a: malformed trailing TLV in AKI rejected" n))
          (n (chk (r/err-p (crl/x509-crl-build-ed25519 ca-cert ca-seed 1 -10 100 nil))
                  "Neon MED-5b: negative timestamp rejected in CRL builder" n)))
+    (run-wave5-crl-verify-tests pki c1 opts-ok (run-wave5-crl-ext-tests pki n))))
+
+;; Build a synthetic CRL carrying one CRL-level extension body and parse it.
+(def- parse-ext-crl ((pki TestPki) (ext-body str)) -> (r/Result crl/X509Crl str)
+  (let* ((ed-alg (dwrap 48 (dwrap 6 (hx "2b6570"))))
+         (iss-der (xext/x509name-raw-der (xext/x509cert-subject (testpki-ca pki))))
+         (t-this (dwrap 23 "250615000000Z"))
+         (t-next (dwrap 23 "251015000000Z"))
+         (tbs (dwrap 48 (cat (dwrap 2 (bytes-byte 1)) ed-alg iss-der t-this t-next
+                             (dwrap 160 (dwrap 48 ext-body))))))
+    (crl/x509-crl-parse-der (build-custom-crl (testpki-seed pki) tbs ed-alg))))
+
+;; Wave 5 hostile-input regressions (part 1): IDP canonicality/criticality & AKI [1]/[2] parity.
+(def- run-wave5-crl-ext-tests ((pki TestPki) (n0 i64)) -> i64 !io
+  (let* ((mk-idp (lambda ((crit bool) (seq-body str))
+                   (dwrap 48 (cat (dwrap 6 (hx "551d1c"))
+                                  (if crit (dwrap 1 (bytes-byte 255)) "")
+                                  (dwrap 4 (dwrap 48 seq-body))))))
+         (mk-aki (lambda ((aki-body str))
+                   (dwrap 48 (cat (dwrap 6 (hx "551d23")) (dwrap 4 (dwrap 48 aki-body))))))
+         (ser1 (dwrap 130 (bytes-byte 1)))
+         (ser21 (dwrap 130 (hx "0102030405060708090a0b0c0d0e0f101112131415")))
+         ;; 1. IDP [3] onlySomeReasons X.690 s11.2.2 NamedBitList canonicality + M3 criticality/non-empty
+         (n (chk (err-has? (parse-ext-crl pki (mk-idp t (hx "830100"))) "invalid IDP onlySomeReasons")
+                 "wave5 M1: IDP onlySomeReasons empty 83 01 00 rejected" n0))
+         (n (chk (err-has? (parse-ext-crl pki (mk-idp t (hx "830107"))) "invalid IDP onlySomeReasons")
+                 "wave5 M1: IDP onlySomeReasons empty with nonzero unused bits rejected" n))
+         (n (chk (err-has? (parse-ext-crl pki (mk-idp t (hx "830207ff"))) "invalid IDP onlySomeReasons")
+                 "wave5 M1: IDP onlySomeReasons nonzero trailing pad bits rejected" n))
+         (n (chk (err-has? (parse-ext-crl pki (mk-idp t (hx "830300ffff"))) "invalid IDP onlySomeReasons")
+                 "wave5 M1: IDP onlySomeReasons width > 9 bits rejected" n))
+         (n (chk (err-has? (parse-ext-crl pki (mk-idp t (hx "83020040"))) "invalid IDP onlySomeReasons")
+                 "wave5 M1: IDP onlySomeReasons trailing zero named bit 83 02 00 40 rejected" n))
+         (n (chk (err-has? (parse-ext-crl pki (mk-idp t (hx "83020000"))) "invalid IDP onlySomeReasons")
+                 "wave5 M1: IDP onlySomeReasons all-zero 83 02 00 00 rejected" n))
+         (n (chk (err-has? (parse-ext-crl pki (mk-idp t (hx "8303074000"))) "invalid IDP onlySomeReasons")
+                 "wave5 M1: IDP onlySomeReasons 2-byte trailing zero 83 03 07 40 00 rejected" n))
+         (n (chk (r/ok-p (parse-ext-crl pki (mk-idp t (hx "83020640"))))
+                 "wave5 M1: canonical 1-byte IDP onlySomeReasons 06 40 accepted" n))
+         (n (chk (r/ok-p (parse-ext-crl pki (mk-idp t (hx "8303078080"))))
+                 "wave5 M1: canonical 2-byte 9-bit IDP onlySomeReasons 07 80 80 accepted" n))
+         (n (chk (err-has? (parse-ext-crl pki (mk-idp nil (dwrap 129 (bytes-byte 255))))
+                   "issuingDistributionPoint must be critical")
+                 "wave5 M3: non-critical issuingDistributionPoint rejected" n))
+         (n (chk (err-has? (parse-ext-crl pki (mk-idp t "")) "empty issuingDistributionPoint")
+                 "wave5 M3: empty issuingDistributionPoint SEQUENCE rejected" n))
+         ;; 2. AKI [1]/[2] pairing, x509_ext parity, and 20-octet [2] serial bound
+         (n (chk (err-has? (parse-ext-crl pki (mk-aki (dwrap 161 (dwrap 130 "ca.example"))))
+                   "must both be present or both absent")
+                 "wave5 M2: AKI [1] without [2] rejected" n))
+         (n (chk (err-has? (parse-ext-crl pki (mk-aki ser1)) "must both be present or both absent")
+                 "wave5 M2: AKI [2] without [1] rejected" n))
+         (n (chk (err-has? (parse-ext-crl pki (mk-aki (cat (dwrap 161 "") ser1)))
+                   "authorityCertIssuer must be non-empty constructed")
+                 "wave5 M2: AKI empty [1] authorityCertIssuer rejected" n))
+         (n (chk (err-has? (parse-ext-crl pki (mk-aki (cat (dwrap 161 (dwrap 162 "ca.example")) ser1)))
+                   "AKI GeneralName must be primitive")
+                 "wave5 M2: AKI constructed dNSName a2 rejected" n))
+         (n (chk (err-has? (parse-ext-crl pki (mk-aki (cat (dwrap 161 (hx "84023000")) ser1)))
+                   "AKI directoryName must be constructed")
+                 "wave5 M2: AKI primitive directoryName 84 02 30 00 rejected" n))
+         (n (chk (err-has? (parse-ext-crl pki (mk-aki (cat (dwrap 161 (hx "a4023100")) ser1)))
+                   "directoryName must contain SEQUENCE")
+                 "wave5 M2: AKI directoryName non-SEQUENCE a4 02 31 00 rejected" n))
+         (n (chk (err-has? (parse-ext-crl pki (mk-aki (cat (dwrap 161 (hx "a4053003020101")) ser1)))
+                   "directoryName RDN must be non-empty SET")
+                 "wave5 M2: AKI directoryName junk RDN a4 05 30 03 02 01 01 rejected" n))
+         (n (chk (err-has? (parse-ext-crl pki (mk-aki (cat (dwrap 161 (hx "a40430000500")) ser1)))
+                   "trailing bytes")
+                 "wave5 M2: AKI directoryName trailing TLV rejected" n))
+         (n (chk (err-has? (parse-ext-crl pki (mk-aki (cat (dwrap 161 (hx "80023000")) ser1)))
+                   "AKI GeneralName must be constructed")
+                 "wave5 M2: AKI primitive otherName 80 02 30 00 rejected" n))
+         (n (chk (err-has? (parse-ext-crl pki (mk-aki (cat (dwrap 161 (hx "8800")) ser1)))
+                   "invalid AKI registeredID OID")
+                 "wave5 M2: AKI invalid registeredID OID 88 00 rejected" n))
+         (n (chk (err-has? (parse-ext-crl pki (mk-aki (cat (dwrap 161 (dwrap 130 "ca.example"))
+                                                           (dwrap 130 (bytes-byte 255)))))
+                   "negative DER INTEGER")
+                 "wave5 M2: AKI negative [2] serial rejected" n))
+         (n (chk (err-has? (parse-ext-crl pki (mk-aki (cat (dwrap 161 (dwrap 130 "ca.example"))
+                                                           (dwrap 130 (cat (bytes-byte 0) (bytes-byte 1))))))
+                   "non-minimal leading zero")
+                 "wave5 M2: AKI non-minimal [2] serial rejected" n))
+         (n (chk (err-has? (parse-ext-crl pki (mk-aki (cat (dwrap 161 (dwrap 130 "ca.example")) ser21)))
+                   "exceeds 20 octets")
+                 "wave5 M2: AKI 21-byte [2] serial rejected" n))
+         (n (chk (r/ok-p (parse-ext-crl pki (mk-aki (cat (dwrap 161 (dwrap 130 "ca.example")) ser1))))
+                 "wave5 M2: valid paired AKI [1]+[2] accepted" n)))
+    n))
+
+;; Wave 5 hostile-input regressions (part 2): RFC 5280 s5.2/s5.3 criticality & issuer cert checks.
+(def- run-wave5-crl-verify-tests ((pki TestPki) (c1 crl/X509Crl) (opts-ok crl/CrlVerifyOpts) (n0 i64)) -> i64 !io
+  (let* ((ca-seed (testpki-seed pki))
+         (ca-cert (testpki-ca pki))
+         (ed-alg (dwrap 48 (dwrap 6 (hx "2b6570"))))
+         (iss-der (xext/x509name-raw-der (xext/x509cert-subject ca-cert)))
+         (t-this (dwrap 23 "250615000000Z"))
+         (t-next (dwrap 23 "251015000000Z"))
+         (mk-ca-win (lambda ((nb i64) (na i64) (exts xext/X509Extensions))
+                      (xext/make-x509cert (xext/x509cert-version ca-cert) (xext/x509cert-serial ca-cert)
+                        (xext/x509cert-serial-hex ca-cert) (xext/x509cert-sig-alg ca-cert)
+                        (xext/x509cert-issuer ca-cert) (xext/x509cert-subject ca-cert)
+                        nb na "2023" "2030"
+                        (xext/x509cert-spki ca-cert) (xext/x509cert-spki-der ca-cert)
+                        (xext/x509cert-tbs-der ca-cert) (xext/x509cert-sig-bytes ca-cert)
+                        (xext/x509cert-raw-der ca-cert) exts)))
+         ;; 3. RFC 5280 s5.2/s5.3 extension criticality rules
+         (dl-nc (dwrap 48 (cat (dwrap 6 (hx "551d1b")) (dwrap 4 (dwrap 2 (bytes-byte 5))))))
+         (cn-cr (dwrap 48 (cat (dwrap 6 (hx "551d14")) (dwrap 1 (bytes-byte 255)) (dwrap 4 (dwrap 2 (bytes-byte 5))))))
+         (ak-cr (dwrap 48 (cat (dwrap 6 (hx "551d23")) (dwrap 1 (bytes-byte 255))
+                               (dwrap 4 (dwrap 48 (dwrap 128 "abcd"))))))
+         (n (chk (err-has? (parse-ext-crl pki dl-nc) "deltaCRLIndicator extension must be critical")
+                 "wave5: non-critical deltaCRLIndicator rejected" n0))
+         (n (chk (err-has? (parse-ext-crl pki cn-cr) "cRLNumber extension must not be critical")
+                 "wave5: critical cRLNumber rejected" n))
+         (n (chk (err-has? (parse-ext-crl pki ak-cr) "AuthorityKeyIdentifier extension must not be critical")
+                 "wave5: critical AuthorityKeyIdentifier rejected" n))
+         (ent-rsn-cr (dwrap 48 (cat (dwrap 2 (bytes-byte 42)) t-this
+                                    (dwrap 48 (dwrap 48 (cat (dwrap 6 (hx "551d15")) (dwrap 1 (bytes-byte 255))
+                                                             (dwrap 4 (dwrap 10 (bytes-byte 1)))))))))
+         (ent-inv-cr (dwrap 48 (cat (dwrap 2 (bytes-byte 42)) t-this
+                                    (dwrap 48 (dwrap 48 (cat (dwrap 6 (hx "551d18")) (dwrap 1 (bytes-byte 255))
+                                                             (dwrap 4 (dwrap 24 "20250601000000Z"))))))))
+         (ent-ci-nc (dwrap 48 (cat (dwrap 2 (bytes-byte 42)) t-this
+                                   (dwrap 48 (dwrap 48 (cat (dwrap 6 (hx "551d1d"))
+                                                            (dwrap 4 (dwrap 48 (dwrap 130 "ca.example")))))))))
+         (n (chk (err-has? (crl/x509-crl-parse-der (build-custom-crl ca-seed
+                             (dwrap 48 (cat (dwrap 2 (bytes-byte 1)) ed-alg iss-der t-this t-next
+                                            (dwrap 48 ent-rsn-cr))) ed-alg))
+                   "cRLReason extension must not be critical")
+                 "wave5: critical cRLReason entry extension rejected" n))
+         (n (chk (err-has? (crl/x509-crl-parse-der (build-custom-crl ca-seed
+                             (dwrap 48 (cat (dwrap 2 (bytes-byte 1)) ed-alg iss-der t-this t-next
+                                            (dwrap 48 ent-inv-cr))) ed-alg))
+                   "invalidityDate extension must not be critical")
+                 "wave5: critical invalidityDate entry extension rejected" n))
+         (n (chk (err-has? (crl/x509-crl-parse-der (build-custom-crl ca-seed
+                             (dwrap 48 (cat (dwrap 2 (bytes-byte 1)) ed-alg iss-der t-this t-next
+                                            (dwrap 48 ent-ci-nc))) ed-alg))
+                   "certificateIssuer entry extension unsupported")
+                 "wave5: non-critical certificateIssuer entry extension rejected" n))
+         ;; 4. Issuer cert validity window (+ exact inclusive boundaries), unknown critical ext, and min-rsa-bits
+         (ca-exts (xext/x509cert-extensions ca-cert))
+         (uc-exts (xext/make-x509extensions (xext/x509extensions-basic-constraints ca-exts)
+                    (xext/x509extensions-has-key-usage? ca-exts) (xext/x509extensions-key-usage-bits ca-exts)
+                    (xext/x509extensions-eku-oids ca-exts) (xext/x509extensions-san ca-exts)
+                    (xext/x509extensions-ski ca-exts) (xext/x509extensions-aki ca-exts)
+                    (xext/x509extensions-name-constraints ca-exts) (list "2.5.29.99")
+                    (xext/x509extensions-all-extensions ca-exts)))
+         (n (chk (err-has? (crl/x509-crl-verify c1 (mk-ca-win 1700000000 1750000000 ca-exts) opts-ok)
+                   "issuer certificate has expired")
+                 "wave5: expired issuer CA rejected in CRL verify" n))
+         (n (chk (err-has? (crl/x509-crl-verify c1 (mk-ca-win 1760000000 1900000000 ca-exts) opts-ok)
+                   "issuer certificate is not yet valid")
+                 "wave5: not-yet-valid issuer CA rejected in CRL verify" n))
+         (n (chk (r/ok-p (crl/x509-crl-verify c1 (mk-ca-win 1755000000 1900000000 ca-exts) opts-ok))
+                 "wave5 L2: issuer CA valid at exact now == notBefore boundary" n))
+         (n (chk (r/ok-p (crl/x509-crl-verify c1 (mk-ca-win 1700000000 1755000000 ca-exts) opts-ok))
+                 "wave5 L2: issuer CA valid at exact now == notAfter boundary" n))
+         (n (chk (err-has? (crl/x509-crl-verify c1 (mk-ca-win 1700000000 1900000000 uc-exts) opts-ok)
+                   "unsupported critical extension")
+                 "wave5: issuer CA with unknown critical ext rejected" n))
+         (n (chk (err-has? (crl/x509-crl-verify c1 ca-cert (crl/make-crlverifyopts 1755000000 t 512 nil nil))
+                   "min-rsa-bits must be at least 1024")
+                 "wave5: min-rsa-bits < 1024 rejected in CRL verify" n)))
     n))
 
 ;; Fuzz every prefix truncation and single-byte bit-flip of a valid DER CRL (must never crash; tampered must not verify).

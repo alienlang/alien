@@ -57,7 +57,7 @@
           oid-eku-email-protection oid-eku-time-stamping oid-eku-ocsp-signing oid-eku-any
           oid-ext-basic-constraints oid-ext-key-usage oid-ext-eku oid-ext-san
           oid-ext-ski oid-ext-aki oid-ext-name-constraints
-          parse-extensions-der
+          parse-extensions-der check-aki-issuer-gns
           x509-parse-ip-bytes x509-format-ip-bytes
           x509-match-hostname x509-match-ip x509-verify-host
           x509-check-name-constraints)
@@ -501,6 +501,111 @@
       (let ((b (byte s i)))
         (and (fx> b 0) (fx< b 128) (ia5-no-nul? s (fx+ i 1) n)))))
 
+  ;; True iff a parsed TLV carries the reserved universal tag 0 (BER EOC, invalid in DER).
+  (def- der-tag-reserved? ((item Tlv)) -> bool
+    (and (fx= (tlv-class item) 0) (fx= (tlv-tag item) 0)))
+
+  ;; Walk valid DER TLVs to exact end under bounded entry count and nesting depth, rejecting BER tag 0.
+  (def- check-der-tlvs-d ((raw str) (p i64) (end i64) (left i64) (depth i64)) -> (r/Result bool str)
+    (cond
+      ((fx= p end) (r/Ok t))
+      ((fx<= left 0) (r/Err "x509_ext: GeneralName TLV count exceeds limit"))
+      ((fx<= depth 0) (r/Err "x509_ext: GeneralName DER nesting depth exceeds limit"))
+      (t
+       (match (read-tlv raw p end)
+         ((r/Err e) (r/Err e))
+         ((r/Ok item)
+           (cond
+             ((der-tag-reserved? item)
+              (r/Err "x509_ext: reserved DER tag 0 in GeneralName"))
+             ((tlv-constructed item)
+              (match (check-der-tlvs-d raw (tlv-val-start item) (tlv-val-end item) left (fx- depth 1))
+                ((r/Err e) (r/Err e))
+                ((r/Ok _) (check-der-tlvs-d raw (tlv-next item) end (fx- left 1) depth))))
+             (t (check-der-tlvs-d raw (tlv-next item) end (fx- left 1) depth))))))))
+
+  ;; Walk non-empty sequence of valid DER TLVs to exact end under entry bound.
+  (def- check-der-tlvs ((raw str) (p i64) (end i64) (left i64)) -> (r/Result bool str)
+    (check-der-tlvs-d raw p end left 8))
+
+  ;; Validate OtherName ::= SEQUENCE { type-id OBJECT IDENTIFIER, value [0] EXPLICIT ANY }.
+  (def- check-other-name ((raw str) (vs i64) (ve i64)) -> (r/Result bool str)
+    (if (fx= vs ve)
+      (r/Err "x509_ext: empty otherName")
+      (match (read-tlv raw vs ve)
+        ((r/Err e) (r/Err e))
+        ((r/Ok oid-tlv)
+         (if (or (not (fx= (tlv-class oid-tlv) 0)) (tlv-constructed oid-tlv) (not (fx= (tlv-tag oid-tlv) 6)))
+           (r/Err "x509_ext: otherName type-id must be OID")
+           (match (asn1/oid-decode (sub raw (tlv-val-start oid-tlv) (tlv-val-end oid-tlv)))
+             ((r/None) (r/Err "x509_ext: invalid otherName type-id OID"))
+             ((r/Some _oid)
+              (match (read-exact-tlv raw (tlv-next oid-tlv) ve)
+                ((r/Err e) (r/Err e))
+                ((r/Ok val-tlv)
+                 (if (or (not (fx= (tlv-class val-tlv) 2)) (not (tlv-constructed val-tlv))
+                         (not (fx= (tlv-tag val-tlv) 0)))
+                   (r/Err "x509_ext: otherName value must be [0] constructed")
+                   (match (read-exact-tlv raw (tlv-val-start val-tlv) (tlv-val-end val-tlv))
+                     ((r/Err e) (r/Err e))
+                     ((r/Ok inner)
+                      (cond
+                        ((der-tag-reserved? inner) (r/Err "x509_ext: reserved DER tag 0 in otherName value"))
+                        ((tlv-constructed inner)
+                         (check-der-tlvs-d raw (tlv-val-start inner) (tlv-val-end inner) 64 7))
+                        (t (r/Ok t)))))))))))))))
+
+  ;; Validate AttributeTypeAndValue SEQUENCE entries inside one directoryName RDN SET.
+  (def- check-rdn-atvs ((raw str) (p i64) (end i64) (left i64)) -> (r/Result i64 str)
+    (cond
+      ((fx= p end) (r/Ok left))
+      ((fx<= left 0) (r/Err "x509_ext: directoryName RDN attribute count exceeds limit"))
+      (t
+       (match (read-tlv raw p end)
+         ((r/Err e) (r/Err e))
+         ((r/Ok atv)
+          (if (or (not (fx= (tlv-class atv) 0)) (not (tlv-constructed atv)) (not (fx= (tlv-tag atv) 16)))
+            (r/Err "x509_ext: directoryName AttributeTypeAndValue must be SEQUENCE")
+            (match (read-tlv raw (tlv-val-start atv) (tlv-val-end atv))
+              ((r/Err e) (r/Err e))
+              ((r/Ok otlv)
+               (if (or (not (fx= (tlv-class otlv) 0)) (tlv-constructed otlv) (not (fx= (tlv-tag otlv) 6)))
+                 (r/Err "x509_ext: directoryName attribute type must be OID")
+                 (match (asn1/oid-decode (sub raw (tlv-val-start otlv) (tlv-val-end otlv)))
+                   ((r/None) (r/Err "x509_ext: invalid directoryName attribute OID"))
+                   ((r/Some _oid)
+                    (match (read-exact-tlv raw (tlv-next otlv) (tlv-val-end atv))
+                      ((r/Err e) (r/Err e))
+                      ((r/Ok vtlv)
+                       (if (or (not (fx= (tlv-class vtlv) 0)) (tlv-constructed vtlv) (der-tag-reserved? vtlv))
+                         (r/Err "x509_ext: directoryName attribute value must be primitive universal")
+                         (check-rdn-atvs raw (tlv-next atv) end (fx- left 1))))))))))))))))
+
+  ;; Validate RDNSequence SET entries inside a directoryName Name SEQUENCE.
+  (def- check-dn-rdns ((raw str) (p i64) (end i64) (left i64)) -> (r/Result bool str)
+    (cond
+      ((fx= p end) (r/Ok t))
+      ((fx<= left 0) (r/Err "x509_ext: directoryName RDN count exceeds limit"))
+      (t
+       (match (read-tlv raw p end)
+         ((r/Err e) (r/Err e))
+         ((r/Ok rdn)
+          (if (or (not (fx= (tlv-class rdn) 0)) (not (tlv-constructed rdn))
+                  (not (fx= (tlv-tag rdn) 17)) (fx= (tlv-val-start rdn) (tlv-val-end rdn)))
+            (r/Err "x509_ext: directoryName RDN must be non-empty SET")
+            (match (check-rdn-atvs raw (tlv-val-start rdn) (tlv-val-end rdn) left)
+              ((r/Err e) (r/Err e))
+              ((r/Ok rem) (check-dn-rdns raw (tlv-next rdn) end rem)))))))))
+
+  ;; Validate directoryName [4] EXPLICIT Name (outer SEQUENCE + inner RDNSequence).
+  (def- check-dir-name ((raw str) (vs i64) (ve i64)) -> (r/Result bool str)
+    (match (read-exact-tlv raw vs ve)
+      ((r/Err e) (r/Err e))
+      ((r/Ok dn)
+       (if (or (not (fx= (tlv-class dn) 0)) (not (tlv-constructed dn)) (not (fx= (tlv-tag dn) 16)))
+         (r/Err "x509_ext: directoryName must contain SEQUENCE")
+         (check-dn-rdns raw (tlv-val-start dn) (tlv-val-end dn) 64)))))
+
   ;; Parse SubjectAlternativeName (OID 2.5.29.17) entries under max-san-entries cap.
   (def- parse-san-loop ((raw str) (p i64) (end i64) (left i64) (crit bool)
                         (dns (list str)) (ipb (list str)) (ips (list str))
@@ -538,8 +643,31 @@
                        ((r/Err e) (r/Err e))
                        ((r/Ok ip-str)
                         (parse-san-loop raw nxt end (fx- left 1) crit dns (cons val ipb) (cons ip-str ips) emails uris other)))))
-                ((0 3 4 5 8)
-                 (parse-san-loop raw nxt end (fx- left 1) crit dns ipb ips emails uris t))
+                (0
+                 (if (not cons?)
+                   (r/Err "x509_ext: SAN GeneralName must be constructed")
+                   (match (check-other-name raw (tlv-val-start item) (tlv-val-end item))
+                     ((r/Err e) (r/Err e))
+                     ((r/Ok _) (parse-san-loop raw nxt end (fx- left 1) crit dns ipb ips emails uris t)))))
+                ((3 5)
+                 (if (or (not cons?) (fx= (tlv-val-start item) (tlv-val-end item)))
+                   (r/Err "x509_ext: SAN GeneralName must be non-empty constructed")
+                   (match (check-der-tlvs raw (tlv-val-start item) (tlv-val-end item) 64)
+                     ((r/Err e) (r/Err e))
+                     ((r/Ok _) (parse-san-loop raw nxt end (fx- left 1) crit dns ipb ips emails uris t)))))
+                (4
+                 (if (not cons?)
+                   (r/Err "x509_ext: SAN directoryName must be constructed")
+                   (match (check-dir-name raw (tlv-val-start item) (tlv-val-end item))
+                     ((r/Err e) (r/Err e))
+                     ((r/Ok _) (parse-san-loop raw nxt end (fx- left 1) crit dns ipb ips emails uris t)))))
+                (8
+                 (if cons?
+                   (r/Err "x509_ext: SAN registeredID must be primitive")
+                   (match (asn1/oid-decode val)
+                     ((r/None) (r/Err "x509_ext: invalid SAN registeredID OID"))
+                     ((r/Some _oid)
+                      (parse-san-loop raw nxt end (fx- left 1) crit dns ipb ips emails uris t)))))
                 (else (r/Err "x509_ext: unknown GeneralName tag in SAN"))))))))))
 
   ;; Parse SubjectAlternativeName extension value.
@@ -561,7 +689,7 @@
          (r/Ok (sub raw (tlv-val-start os) (tlv-val-end os)))))))
 
   ;; Validate AKI [1] authorityCertIssuer GeneralNames with exact RFC 5280 primitive/constructed encodings.
-  (def- check-aki-issuer-gns ((raw str) (p i64) (end i64) (left i64)) -> (r/Result bool str)
+  (def check-aki-issuer-gns ((raw str) (p i64) (end i64) (left i64)) -> (r/Result bool str)
     (cond
       ((fx= p end) (r/Ok t))
       ((fx<= left 0) (r/Err "x509_ext: AKI authorityCertIssuer entry count exceeds limit"))
@@ -569,27 +697,39 @@
        (match (read-tlv raw p end)
          ((r/Err e) (r/Err e))
          ((r/Ok gn)
-          (let ((tag (tlv-tag gn)) (cons? (tlv-constructed gn)))
+          (let ((tag (tlv-tag gn)) (cons? (tlv-constructed gn))
+                (vs (tlv-val-start gn)) (ve (tlv-val-end gn)) (nxt (tlv-next gn)))
             (if (not (fx= (tlv-class gn) 2))
               (r/Err "x509_ext: invalid GeneralName in AKI authorityCertIssuer")
               (case tag
-                ((1 2 6 7 8)
+                ((1 2 6 7)
                  (if cons?
                    (r/Err "x509_ext: AKI GeneralName must be primitive")
-                   (check-aki-issuer-gns raw (tlv-next gn) end (fx- left 1))))
-                ((0 3 5)
+                   (check-aki-issuer-gns raw nxt end (fx- left 1))))
+                (8
+                 (if cons?
+                   (r/Err "x509_ext: AKI registeredID must be primitive")
+                   (match (asn1/oid-decode (sub raw vs ve))
+                     ((r/None) (r/Err "x509_ext: invalid AKI registeredID OID"))
+                     ((r/Some _oid) (check-aki-issuer-gns raw nxt end (fx- left 1))))))
+                (0
                  (if (not cons?)
                    (r/Err "x509_ext: AKI GeneralName must be constructed")
-                   (check-aki-issuer-gns raw (tlv-next gn) end (fx- left 1))))
+                   (match (check-other-name raw vs ve)
+                     ((r/Err e) (r/Err e))
+                     ((r/Ok _) (check-aki-issuer-gns raw nxt end (fx- left 1))))))
+                ((3 5)
+                 (if (or (not cons?) (fx= vs ve))
+                   (r/Err "x509_ext: AKI GeneralName must be non-empty constructed")
+                   (match (check-der-tlvs raw vs ve 64)
+                     ((r/Err e) (r/Err e))
+                     ((r/Ok _) (check-aki-issuer-gns raw nxt end (fx- left 1))))))
                 (4
                  (if (not cons?)
                    (r/Err "x509_ext: AKI directoryName must be constructed")
-                   (match (read-exact-tlv raw (tlv-val-start gn) (tlv-val-end gn))
+                   (match (check-dir-name raw vs ve)
                      ((r/Err e) (r/Err e))
-                     ((r/Ok dn)
-                      (if (or (not (fx= (tlv-class dn) 0)) (not (tlv-constructed dn)) (not (fx= (tlv-tag dn) 16)))
-                        (r/Err "x509_ext: AKI directoryName must contain SEQUENCE")
-                        (check-aki-issuer-gns raw (tlv-next gn) end (fx- left 1)))))))
+                     ((r/Ok _) (check-aki-issuer-gns raw nxt end (fx- left 1))))))
                 (else (r/Err "x509_ext: invalid GeneralName in AKI authorityCertIssuer"))))))))))
 
   ;; Parse AuthorityKeyIdentifier (OID 2.5.29.35) SEQUENCE fields [0], [1], [2] in strictly ascending tag order.
@@ -1265,7 +1405,7 @@
           (or (fx> (bytes-find-byte cn 0 46) 0)
               (and (fx> (len c) 0) (fx>= (count-valid-labels c 0 (len c) 0 0 t) 1)))))))
 
-  ;; Enforce one CA's NameConstraints against a certificate's SANs (and CN / emailAddress DN fallback when absent). Unsupported or malformed subtree types in either permitted or excluded fail closed.
+  ;; Enforce one CA's NameConstraints against a certificate's SANs (plus Subject DN emailAddress attributes and CN fallback when SAN is absent). Unsupported or malformed subtree types in either permitted or excluded fail closed.
   (def x509-check-name-constraints ((nc NameConstraints) (leaf X509Cert)) -> (r/Result bool str)
     (cond
       ((not (nameconstraints-present? nc)) (r/Ok t))
@@ -1283,8 +1423,12 @@
                   ((and (not (subjectaltname-present? san)) (not (null cn)) (cn-hostname-like? cn)) (list cn))
                   (t nil)))
               (raw-emails (subjectaltname-emails san))
-              (emails (if (not (null raw-emails)) raw-emails
-                        (dn-email-attrs (x509name-attrs (x509cert-subject leaf)) nil))))
+              (dn-emails (dn-email-attrs (x509name-attrs (x509cert-subject leaf)) nil))
+              (emails
+                (cond
+                  ((null raw-emails) dn-emails)
+                  ((null dn-emails) raw-emails)
+                  (t (append raw-emails dn-emails)))))
          (match (check-nc-dns dns (nameconstraints-permitted-dns nc) (nameconstraints-excluded-dns nc))
            ((r/Err e) (r/Err e))
            ((r/Ok _)
