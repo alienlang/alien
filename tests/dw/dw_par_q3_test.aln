@@ -17,6 +17,7 @@
 (import dw.exec_agg :as ea)
 (import dw.exec_join :as ej)
 (import dw.exec_par :as ep)
+(import dw.aql_exec_par :as ap)
 (import dw_test_helpers :as th)
 (import sh :as sh)
 
@@ -1249,6 +1250,64 @@
   (and (subproc-ok "threads-w2" "268435456" "THR_OK")
        (subproc-ok "threads-w3" "268435456" "THR_OK")))
 
+;; Schema of the AQL join below.
+(def q14-schema ((nm str) (cols (list s/DwColDef))) -> s/DwSchema
+  (match (s/dw-make-schema nm (s/dw-pvec-from-list cols) (pvec-empty)) ((res/Ok sc) sc) ((res/Err e) (error (s/dw-err-msg e)))))
+
+;; Lanes (b + i) * mul mod m.
+(def q14-i64 ((v !i64-vec) (i i64) (n i64) (b i64) (mul i64) (m i64)) -> i64-vec
+  (if (fx>= i n) v (q14-i64 (i64-vec-set v i (fxmod (fx* (fx+ b i) mul) m)) (fx+ i 1) n b mul m)))
+
+;; Lanes off + (b + i) mod m.
+(def q14-i32 ((v !i32-vec) (i i64) (n i64) (b i64) (m i64) (off i64)) -> i32-vec
+  (if (fx>= i n) v (q14-i32 (i32-vec-set v i (fx+ off (fxmod (fx+ b i) m))) (fx+ i 1) n b m off)))
+
+;; part(p_partkey = 0, 1, .., p_type = p_partkey mod 150) in chunks of 2048 rows, an identity index for the join.
+(def q14-parts ((i i64) (n i64) (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
+  (if (fx>= i n) acc
+    (let ((m (if (fx< (fx- n i) 2048) (fx- n i) 2048)))
+      (q14-parts (fx+ i m) n
+                 (pvec-push acc (c/make-dwchunk m (pvec-push (pvec-push (pvec-empty) (c/ChunkI64 (q14-i64 (i64-vec-make m 0) 0 m i 1 1000000000) nil))
+                                                             (c/ChunkI32 (q14-i32 (i32-vec-make m 0) 0 m i 150 0) nil))))))))
+
+;; lineitem(l_partkey = i * 7919 mod np, l_shipdate = 1330 + i mod 60, price 64, discount 0.5) in chunks of 2048 rows.
+(def q14-lines ((i i64) (n i64) (np i64) (acc (pvec c/DwChunk))) -> (pvec c/DwChunk)
+  (if (fx>= i n) acc
+    (let ((m (if (fx< (fx- n i) 2048) (fx- n i) 2048)))
+      (q14-lines (fx+ i m) n np
+                 (pvec-push acc (c/make-dwchunk m (pvec-push (pvec-push (pvec-push (pvec-push (pvec-empty) (c/ChunkI64 (q14-i64 (i64-vec-make m 0) 0 m i 7919 np) nil))
+                                                                                   (c/ChunkI32 (q14-i32 (i32-vec-make m 0) 0 m i 60 1330) nil))
+                                                                        (c/ChunkF64 (f64-vec-make m 64.0) nil))
+                                                             (c/ChunkF64 (f64-vec-make m 0.5) nil))))))))
+
+;; Expected row counts over line rows [i..n) with 1340 <= l_shipdate < 1370: (p_type < 30 . all).
+(def q14-counts ((i i64) (n i64) (np i64) (promo i64) (all i64)) -> (pair i64 i64)
+  (if (fx>= i n) (cons promo all)
+    (let ((d (fxmod i 60)))
+      (if (or (fx< d 10) (fx>= d 40)) (q14-counts (fx+ i 1) n np promo all)
+        (q14-counts (fx+ i 1) n np (if (fx< (fxmod (fxmod (fx* i 7919) np) 150) 30) (fx+ promo 1) promo) (fx+ all 1))))))
+
+;; TPC-H Q14 aggregates through the parallel AQL executor for nl lines, np parts and nw workers.
+(def q14-ok ((nl i64) (np i64) (nw i64)) -> bool (!actors)
+  (let* ((psc (q14-schema "part" (list (s/make-dwcoldef "p_partkey" (s/DwI64) nil) (s/make-dwcoldef "p_type" (s/DwI32) nil))))
+         (lsc (q14-schema "lineitem" (list (s/make-dwcoldef "l_partkey" (s/DwI64) nil) (s/make-dwcoldef "l_shipdate" (s/DwI32) nil)
+                                           (s/make-dwcoldef "l_extendedprice" (s/DwF64) nil) (s/make-dwcoldef "l_discount" (s/DwF64) nil))))
+         (tbl (lambda ((sc s/DwSchema) (chs (pvec c/DwChunk))) -> c/DwTable
+                (c/dw-table-from-stripes sc (pvec-push (pvec-empty) (c/dw-stripe-from-chunks (i64-vec-make 0 0) sc chs 0)))))
+         (cat0 (map-put (map-put (make-map) "part" (tbl psc (q14-parts 0 np (pvec-empty)))) "lineitem" (tbl lsc (q14-lines 0 nl np (pvec-empty)))))
+         (want (q14-counts 0 nl np 0 0)))
+    (match (ap/dw-aql-exec-par nw (s/dw-default-config) cat0
+             "(query :from lineitem :where (and (>= l_shipdate 1340) (< l_shipdate 1370)) :join ((inner part :on (= lineitem.l_partkey part.p_partkey))) :select ((as (sum (case (< p_type 30) (* l_extendedprice (- 1.0 l_discount)) 0.0)) promo) (as (sum (* l_extendedprice (- 1.0 l_discount))) tot)))")
+      ((res/Err _) nil)
+      ((res/Ok rows)
+       (and (not (null rows))
+            (match (pvec-ref (car rows) 0) ((s/DwValF64 x) (same x (f64* 32.0 (f64 (car want))))) (_ nil))
+            (match (pvec-ref (car rows) 1) ((s/DwValF64 x) (same x (f64* 32.0 (f64 (cdr want))))) (_ nil)))))))
+
+;; Q14 with more and with fewer build rows than one probe chunk holds, on one and on several workers.
+(def test-q14 () -> bool (!actors)
+  (and (q14-ok 12000 5000 1) (q14-ok 12000 5000 4) (q14-ok 12000 500 1) (q14-ok 12000 500 4)))
+
 ;; Run all parallel edge and parity tests.
 (def main () -> i64 (!io !exec !actors !try)
   (let* ((sc (q3-schema))
@@ -1331,19 +1390,20 @@
          (stripes (test-stripes sbbf cfg))
          (threads (test-threads))
          (q1-edges (test-q1-edge-mutants))
+         (q14 (test-q14))
          ;; 12. Nullable chunks of one, several and partial windows, then under a capped heap.
          (nulls (and (nulls-ok 72 2048 268435456 (widths)) (nulls-ok 30 6000 268435456 (widths))
                      (nulls-ok 72 2048 8388608 (widths)) (nulls-ok 30 6000 8388608 (widths))
                      (nulls-ok 30 6000 1048576 (widths)) (test-heap)))
          (all-ok (and ok-empty ok-sm ok-md ok-few ok-neg ok-t2 ok-t2-ovf ok-hi ok-negk
                       ok-bigk ok-ns many top tiles groups q4-lut specials config wrap limits
-                      large-k stripes threads q1-edges nulls)))
+                      large-k stripes threads q1-edges q14 nulls)))
     (print "empty=" ok-empty " sm=" ok-sm " md=" ok-md " few=" ok-few
            " neg=" ok-neg " t2=" ok-t2 " t2_ovf=" ok-t2-ovf " hi=" ok-hi " negk=" ok-negk
            " bigk=" ok-bigk " nostrict=" ok-ns " many=" many " top=" top " tiles=" tiles
            " groups=" groups " q4_lut=" q4-lut " specials=" specials " config=" config
            " wrap=" wrap " limits=" limits " large_k=" large-k " stripes=" stripes
-           " threads=" threads " q1_edges=" q1-edges " nulls=" nulls)
+           " threads=" threads " q1_edges=" q1-edges " q14=" q14 " nulls=" nulls)
     (if all-ok
       (progn (print "DW_PAR_Q3_OK ALL_TESTS_PASSED") 0)
       (error "DW_PAR_Q3_FAIL"))))

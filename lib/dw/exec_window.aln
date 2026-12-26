@@ -42,6 +42,7 @@
     (n-parts i64))
 
   ;; Scan min/max of part-keys[0..n) for adaptive O(N) dense counting-scatter eligibility (ok-fx nil on any BigInt).
+  ;; @opt-hot
   (def- part-minmax-loop ((pk i64-vec) (i i64) (n i64) (mn i64) (mx i64)) -> (tuple bool i64 i64)
     (if (fx>= i n)
       (vec t mn mx)
@@ -51,6 +52,7 @@
           (part-minmax-loop pk (fx+ i 1) n (if (fx< v mn) v mn) (if (fx> v mx) v mx))))))
 
   ;; Count histogram of dense partition keys into `cnts[pk - mn]`.
+  ;; @opt-hot
   (def- dense-count-loop ((pk i64-vec) (cnts !i64-vec) (mn i64) (i i64) (n i64)) -> !i64-vec
     (if (fx>= i n)
       cnts
@@ -58,6 +60,7 @@
         (dense-count-loop pk (i64-vec-set cnts slot (fx+ (i64-vec-ref cnts slot) 1)) mn (fx+ i 1) n))))
 
   ;; Convert bucket counts into exclusive prefix offsets + compact non-empty partition starts.
+  ;; @opt-hot
   (def- dense-prefix-loop ((cnts i64-vec) (offs !i64-vec) (starts !i64-vec) (i i64) (span i64)
                            (acc i64) (np i64)) -> (tuple i64-vec i64-vec i64)
     (if (fx>= i span)
@@ -69,6 +72,7 @@
                              (fx+ i 1) span (fx+ acc c) (fx+ np 1))))))
 
   ;; Scatter row indices into contiguous partition buckets in O(N).
+  ;; @opt-hot
   (def- dense-scatter-loop ((pk i64-vec) (cur !i64-vec) (perm !i64-vec) (mn i64) (i i64) (n i64)) -> !i64-vec
     (if (fx>= i n)
       perm
@@ -77,6 +81,7 @@
         (dense-scatter-loop pk (i64-vec-set cur slot (fx+ pos 1)) (i64-vec-set perm pos i) mn (fx+ i 1) n))))
 
   ;; Copy i64-vec slice [0..k) into a unique affine !i64-vec.
+  ;; @opt-hot
   (def- copy-i64-prefix-mut ((src i64-vec) (dst !i64-vec) (i i64) (k i64)) -> !i64-vec
     (if (fx>= i k) dst (copy-i64-prefix-mut src (i64-vec-set dst i (i64-vec-ref src i)) (fx+ i 1) k)))
 
@@ -143,6 +148,7 @@
   ;; ---------------------------------------------------------------------------
 
   ;; Fill ROW_NUMBER() = 1..cnt inside partition slice perm[lo..hi).
+  ;; @opt-hot
   (def- rn-slice-loop ((perm i64-vec) (out !i64-vec) (lo i64) (i i64) (hi i64)) -> !i64-vec
     (if (fx>= i hi)
       out
@@ -201,6 +207,7 @@
                                  (i64-vec-make n 0) 0 (dwwinlayout-n-parts lay) t)))))
 
   ;; Fill running sum inside one partition slice perm[lo..hi).
+  ;; @opt-hot
   (def- rsum-slice-loop ((perm i64-vec) (vals f64-vec) (out !f64-vec) (i i64) (hi i64) (acc f64)) -> !f64-vec
     (if (fx>= i hi)
       out
@@ -225,6 +232,7 @@
                                  (s/dw-make-f64-vec-mut n 0.0) 0 (dwwinlayout-n-parts lay))))))
 
   ;; Direct window sum over perm[a..b) (zero subtraction, zero cancellation, zero Inf/NaN poisoning).
+  ;; @opt-hot
   (def- mavg-direct-sum ((perm i64-vec) (vals f64-vec) (a i64) (b i64) (acc f64)) -> f64
     (if (fx>= a b) acc (mavg-direct-sum perm vals (fx+ a 1) b (f64+ acc (f64-vec-ref vals (i64-vec-ref perm a))))))
 
@@ -239,6 +247,7 @@
         (mavg-direct-loop perm vals (f64-vec-set out ridx (f64/ wsum (f64 wlen))) lo (fx+ j 1) cnt k))))
 
   ;; Van Herk block-prefix fill: pfx[j] = sum of elements from start of block (j - j%w) through j.
+  ;; @opt-hot
   (def- vh-fill-pfx ((perm i64-vec) (vals f64-vec) (pfx !f64-vec) (lo i64) (j i64) (cnt i64) (w i64) (acc f64)) -> f64-vec
     (if (fx>= j cnt)
       pfx
@@ -247,6 +256,7 @@
         (vh-fill-pfx perm vals (f64-vec-set pfx j ns) lo (fx+ j 1) cnt w ns))))
 
   ;; Van Herk block-suffix fill: sfx[j] = sum of elements from j through end of block.
+  ;; @opt-hot
   (def- vh-fill-sfx ((perm i64-vec) (vals f64-vec) (sfx !f64-vec) (lo i64) (j i64) (cnt i64) (w i64) (acc f64)) -> f64-vec
     (if (fx< j 0)
       sfx
@@ -257,6 +267,7 @@
 
   ;; Van Herk subtraction-free O(N) sliding AVG emit: EVERY window is exact sfx[wlo] + pfx[j] (or pfx[j])!
   ;; Zero subtraction => immune to catastrophic cancellation ([1e17, 1, 1]) AND Inf/NaN cross-window poisoning!
+  ;; @opt-hot
   (def- vh-emit-loop ((perm i64-vec) (pfx f64-vec) (sfx f64-vec) (out !f64-vec)
                       (lo i64) (j i64) (cnt i64) (k i64) (w i64)) -> !f64-vec
     (if (fx>= j cnt)
@@ -297,6 +308,7 @@
                                   (s/dw-make-f64-vec-mut n 0.0) 0 (dwwinlayout-n-parts lay) k-preceding))))))
 
   ;; Fill LAG/LEAD inside one partition slice perm[lo..hi) (`offset >= 0`, `back-p` true for LAG).
+  ;; @opt-hot
   (def- shift-slice-loop ((perm i64-vec) (vals f64-vec) (out !f64-vec) (lo i64) (i i64) (hi i64)
                           (offset i64) (back-p bool) (defv f64)) -> !f64-vec
     (if (fx>= i hi)
@@ -399,6 +411,7 @@
 
   ;; Zero-copy range loop updating L1-resident `u8-vec` HLL registers for keys[i..hi).
   ;; Uses a full 61-bit bijective SplitMix finalizer (avoids high-bit truncation & low-bit collapse) + 256B LUT fast path.
+  ;; @opt-hot
   (def- hll-fast-loop ((keys i64-vec) (i i64) (hi i64) (p i64) (sh-top i64) (mask i64) (hmask i64)
                        (seed i64) (lut u8-vec) (regs !u8-vec)) -> u8-vec
     (if (fx>= i hi)
@@ -442,6 +455,7 @@
       (and (fx>= m 1024) (fx<= m 32768) (fx= (fxand m (fx- m 1)) 0) (hll-regs-valid-lp regs 0 m))))
 
   ;; Elementwise max-merge loop for two L1-resident HLL `u8-vec` register arrays.
+  ;; @opt-hot
   (def- hll-fast-merge-lp ((a u8-vec) (b u8-vec) (out !u8-vec) (i i64) (m i64)) -> u8-vec
     (if (fx>= i m)
       out
@@ -460,6 +474,7 @@
     (if (fx>= r 42) lut (build-inv2-lut (fx+ r 1) (f64* p2 0.5) (f64-vec-set lut r p2))))
 
   ;; Sum harmonic mean denominators and count empty registers across validated regs[0..m).
+  ;; @opt-hot
   (def- hll-fast-sum-lp ((regs u8-vec) (inv2 f64-vec) (i i64) (m i64) (z i64) (sm f64)) -> (pair i64 f64)
     (if (fx>= i m)
       (cons z sm)
@@ -549,32 +564,54 @@
            ((res/Err msg) (res/Err (s/DwErrInvalidArg msg)))
            ((res/Ok b1) (res/Ok b1)))))))
 
-  ;; Collect probe-side row indices passing Bloom filter semi-join pushdown.
-  (def- bloom-probe-loop ((bf i64-vec) (keys i64-vec) (out !i32-vec) (i i64) (n i64) (cnt i64))
-                          -> (res/Result (pair i32-vec i64) s/DwErr)
-    (if (fx>= i n)
-      (res/Ok (cons out cnt))
-      (match (sk/bloom-contains? bf (i64-vec-ref keys i))
-        ((res/Err msg) (res/Err (s/DwErrInvalidArg msg)))
-        ((res/Ok hit)
-         (if hit
-           (bloom-probe-loop bf keys (i32-vec-set out cnt i) (fx+ i 1) n (fx+ cnt 1))
-           (bloom-probe-loop bf keys out (fx+ i 1) n cnt))))))
+  ;; Single-loop Bloom filter probe over keys[i..n) using exact sketch MurmurHash64A + bit layout (i=-1 validates header).
+  ;; @opt-hot
+  (def- bloom-probe-loop ((bf i64-vec) (keys i64-vec) (out !i32-vec) (i i64) (n i64) (cnt i64)
+                          (m i64) (k i64) (sl i64) (sh i64) (rem i64) (pos i64) (step i64)) -> (res/Result i32-vec s/DwErr)
+    (cond
+      ((fx> rem 0)
+       (let ((w (i64-vec-ref bf (fx+ 5 (fxshr pos 5)))))
+         (if (not (and (fixnump w) (fx= (fxshr w 32) 0)))
+           (bloom-probe-loop bf keys out i -1 cnt m k sl sh 0 0 0)
+           (let ((hit (not (fx= (fxand w (fxshl 1 (fxand pos 31))) 0))))
+             (if (or (not hit) (fx= rem 1))
+               (bloom-probe-loop bf keys (if hit (i32-vec-set out cnt i) out) (fx+ i 1) n (if hit (fx+ cnt 1) cnt) m k sl sh 0 0 0)
+               (let ((np (fx- (fx+ pos step) m)))
+                 (bloom-probe-loop bf keys out i n cnt m k sl sh (fx- rem 1) (fx+ np (fxand m (fxshr np 60))) step)))))))
+      ;; Both sketch errors leave through one exit: n = -1 is a corrupt word, n = -2 a corrupt header.
+      ((fx< n 0) (res/Err (s/DwErrInvalidArg (cat "bloom: " (if (fx= n -1) "invalid word" "invalid state")))))
+      ((fx>= i n) (res/Ok (if (fx= cnt n) out (copy-i32-prefix out (i32-vec-make cnt 0) 0 cnt))))
+      ((fx< i 0)
+       (if (fx= n 0) (res/Ok out)
+         (let* ((bl (i64-vec-len bf)) (big (fx>= bl 5)) (tg (if big (i64-vec-ref bf 0) 0)) (w (if big (i64-vec-ref bf 1) 0))
+                (kk (if big (i64-vec-ref bf 2) 0)) (s0 (if big (i64-vec-ref bf 3) 0)) (s1 (if big (i64-vec-ref bf 4) 0)))
+           (if (and (fixnump tg) (fx= tg 4344909) (fixnump w) (fx>= w 1) (fx<= w 524288)
+                    (fixnump kk) (fx>= kk 1) (fx<= kk 32) (fixnump s0) (fixnump s1)
+                    (fx= (fxshr (fxor s0 s1) 32) 0) (fx= bl (fx+ 5 w)))
+             (bloom-probe-loop bf keys out 0 n 0 (fxshl w 5) kk s0 s1 0 0 0)
+             (bloom-probe-loop bf keys out 0 -2 0 0 0 0 0 0 0 0)))))
+      (t
+       (let* ((sd (u64-xor (u64-or (u64 sl) (u64-shl (u64 sh) 32)) 3829533694005038248))
+              (k0 (u64* (u64 (i64-vec-ref keys i)) 14313749767032793493))
+              (k1 (u64* (u64-xor k0 (u64-shr k0 47)) 14313749767032793493))
+              (h0 (u64* (u64-xor sd k1) 14313749767032793493))
+              (h1 (u64* (u64-xor h0 (u64-shr h0 47)) 14313749767032793493))
+              (h (u64-xor h1 (u64-shr h1 47)))
+              (lo0 (u64-and h 4294967295))
+              (hi0 (u64-shr h 32))
+              (p0 (fxmod (if (fixnump lo0) lo0 0) m))
+              (st (fxmod (fxor (if (fixnump hi0) hi0 0) 1) m)))
+         (bloom-probe-loop bf keys out i n cnt m k sl sh k p0 st)))))
 
   ;; Copy exact length prefix of i32-vec [0..cnt).
+  ;; @opt-hot
   (def- copy-i32-prefix ((src i32-vec) (dst !i32-vec) (i i64) (cnt i64)) -> i32-vec
     (if (fx>= i cnt) dst (copy-i32-prefix src (i32-vec-set dst i (i32-vec-ref src i)) (fx+ i 1) cnt)))
 
   ;; Probe `keys` against a Bloom filter, returning a compact selection vector of surviving row indices.
   (def dw-bloom-filter-sel-i64 ((bf i64-vec) (keys i64-vec)) -> (res/Result i32-vec s/DwErr)
     (let ((n (i64-vec-len keys)))
-      (match (bloom-probe-loop bf keys (i32-vec-make n 0) 0 n 0)
-        ((res/Err e) (res/Err e))
-        ((res/Ok pr)
-         (let ((cnt (cdr pr)))
-           (if (fx= cnt n)
-             (res/Ok (car pr))
-             (res/Ok (copy-i32-prefix (car pr) (i32-vec-make cnt 0) 0 cnt))))))))
+      (bloom-probe-loop bf keys (i32-vec-make n 0) -1 n 0 0 0 0 0 0 0 0)))
 
   ;; Exact zero-false-positive dense bitset semi-join pushdown filter for bounded integer join keys!
   (struct DwBitsetFilter
@@ -583,6 +620,7 @@
     (bits u8-vec))
 
   ;; Populate byte-addressed L1/L2 presence table for build-side keys.
+  ;; @opt-hot
   (def- bitset-fill-loop ((keys i64-vec) (bits !u8-vec) (base i64) (i i64) (n i64)) -> u8-vec
     (if (fx>= i n)
       bits
@@ -614,6 +652,7 @@
               (res/Ok (make-dwbitsetfilter mn span bits)))))))))
 
   ;; Tight inner probe loop returning surviving row indices from DwBitsetFilter (signed wrap- and 64-bit-safe!).
+  ;; @opt-hot
   (def- bitset-probe-loop ((base i64) (max-key i64) (bits u8-vec) (keys i64-vec) (out !i32-vec)
                            (i i64) (n i64) (cnt i64)) -> (pair i32-vec i64)
     (if (fx>= i n)
