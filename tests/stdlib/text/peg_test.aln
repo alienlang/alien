@@ -975,6 +975,63 @@
          (fx< (pfast/fastout-end-pos vm-bad) 0)
          (r/err-p ast-bad))))
 
+;; Scans stride-4 FastPlan bytecode for any instruction matching op (and a when want-a >= 0) or fused WRAP2 (op=-29).
+(def- fp-has-op? ((code i32-vec) (pc i64) (end i64) (want-op i64) (want-a i64)) -> bool
+  (if (fx>= pc end) nil
+    (let ((op (i32-vec-ref code pc)) (a (i32-vec-ref code (fx+ pc 1))))
+      (if (if (fx= want-op -29) (and (fx= (fxand op 31) 29) (fx> op 31))
+            (and (fx= op want-op) (or (fx< want-a 0) (fx= a want-a))))
+        t
+        (fp-has-op? code (fx+ pc 4) end want-op want-a)))))
+
+;; Builds a non-inlined n-rule ascending chain (indeg=5 per rule defeats mark-acyclic-inline & mark-cg-inline!).
+(def- build-tall-asc-chain ((i i64) (n i64) (base-rhs str) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let* ((nm (cat "R" (str i)))
+           (prev (cat "R" (str (fx- i 1))))
+           (rhs (if (fx= i 0) base-rhs
+                  (cat "'a' " prev " ';' / 'b' " prev " ';' / 'c' " prev " ';' / 'd' " prev " ';' / 'e' " prev " ';'"))))
+      (build-tall-asc-chain (fx+ i 1) n base-rhs
+        (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb nm) " <- ") rhs) "\n")))))
+
+;; Verifies nc-sweep exact in-place Gauss-Seidel convergence on a non-inlined 40-rule ascending chain wrapped by
+;; left-recursive E <- <add: E WS '+' WS R39> / <sub: E WS '-' WS R39> / R39 (kills all 4 nc-sweep mutants!).
+(def- test-nc-sweep-tall-chain () -> bool
+  (let* ((co (peg/default-compile-opts))
+         (po (peg/default-parse-opts))
+         (lim (psyn/default-peg-limits))
+         (lr-src (cat "S <- WS E WS\nE <- <add: E WS '+' WS R39> / <sub: E WS '-' WS R39> / R39\nWS <- [ \\t]*\n"
+                      (build-tall-asc-chain 0 40 "<n: [0-9]+>" (strbuf-new 2048))))
+         (a39 (rep-str "a" 39)) (b39 (rep-str "b" 39)) (c39 (rep-str "c" 39)) (s39 (rep-str ";" 39))
+         (sample (cat a39 "1" s39 " + " b39 "2" s39 " - " c39 "3" s39))
+         (ok-diff (diff-opt-pair? lr-src sample co po))
+         (ok-fp (match (psyn/parse-grammar lr-src lim)
+                  ((r/Ok rs)
+                   (match (psyn/validate-rules rs co)
+                     ((r/Ok vg)
+                      (let* ((nr (vec-len (psyn/validatedgrammar-rules vg)))
+                             (fp0 (popt/compile-fast-plan vg 'explicit (psyn/peglimits-max-instructions lim) (i32-vec-make nr 1))))
+                        (and (not (null fp0))
+                             (let* ((cd0 (popt/fastplan-code fp0)) (n0 (i32-vec-len cd0))
+                                    (fp (pfast/optimize-fastplan fp0))
+                                    (cd (popt/fastplan-code fp)) (n (i32-vec-len cd)))
+                               ;; When nc-sweep converges nc(R39)=1, compile-direct-lr emits zero-MARK WRAP2
+                               ;; (exact n0=3736, pre-fusion op=26 a=4, zero op=26 a=0; post-fusion fused WRAP2, zero op=26).
+                               (and (fx= n0 3736)
+                                    (fp-has-op? cd0 0 n0 26 4)
+                                    (not (fp-has-op? cd0 0 n0 26 0))
+                                    (not (fp-has-op? cd 0 n 26 -1))
+                                    (fp-has-op? cd 0 n -29 -1))))))
+                     (_ nil)))
+                  (_ nil)))
+         (ok-parse (match (peg/peg-compile lr-src)
+                     ((r/Ok g) (match (peg/peg-parse g sample)
+                                 ((r/Ok nd) (fx= (peg/pegnode-end nd) (string-length sample)))
+                                 (_ nil)))
+                     (_ nil))))
+    (and ok-diff ok-fp ok-parse)))
+
 (def main () -> str
   (let* ((r-self (test-self-hosting))
          (r-lr (test-left-recursion))
@@ -989,6 +1046,7 @@
          (ok-aud (test-fastplan-audit-regressions))
          (ok-rr (test-fastplan-review-regressions))
          (ok-hb (test-hostile-boundary-seals))
+         (ok-nc (test-nc-sweep-tall-chain))
          (dig (mix-digest (mix-digest (cdr r-self) (cdr r-lr)) (mix-digest (cdr r-json) (cdr r-deep)))))
     (cond
       ((not (car r-self)) "FAIL: self-hosting")
@@ -1004,4 +1062,5 @@
       ((not ok-aud) "FAIL: fastplan-audit-regressions")
       ((not ok-rr) "FAIL: fastplan-review-regressions")
       ((not ok-hb) "FAIL: hostile-boundary-seals")
+      ((not ok-nc) "FAIL: nc-sweep-tall-chain")
       (t (cat "ALL_TESTS_PASSED digest=" (str dig))))))
