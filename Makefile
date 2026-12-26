@@ -4284,8 +4284,8 @@ TV_X86_LEAN_FILES := bench/verify/tv/x86/X64Syntax.lean bench/verify/tv/x86/X64D
 	bench/verify/tv/x86/X64Elf.lean bench/verify/tv/x86/X64Mir.lean \
 	bench/verify/tv/x86/X64Bridge.lean bench/verify/tv/x86/X64MutantsNeg.lean
 
-# Verify H1 clean-room Lean 4.36.0 x86-64 Tier-1 codec, LA48 semantics, packed ELF64, and concrete MIR proofs (0 sorry, standard axioms only).
-verify-tv-x86: build/alien-compiler build/alien build/alien-run
+# Verify H1 clean-room Lean 4.36.0 x86-64 Tier-1 108-opcode codec, LA48 semantics, packed ELF64, concrete MIR proofs, and pinned-model differential harness (0 sorry, standard axioms only).
+verify-tv-x86: build/alien-compiler build/alien build/alien-run build/alien-ir-verify
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	LEAN_BIN="$$(command -v lean || true)"; \
 	if [ -z "$$LEAN_BIN" ] || ! "$$LEAN_BIN" --version | grep -Eq 'version 4\.36\.0([,[:space:]]|$$)'; then \
@@ -4299,8 +4299,9 @@ verify-tv-x86: build/alien-compiler build/alien build/alien-run
 		[ -f "$$req" ] || { echo "ERROR: missing $$req" >&2; exit 1; }; \
 	done; \
 	./bench/verify/run_verify.aln --lean "$$LEAN_BIN" --verify-acr-file bench/verify/tv/x86/X64MutantsNeg.lean
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/tv/tv_x86_model_test.aln
 
-# Run Wave 2A H1 x86-64 differential codec, unmodified real-ELF, runtime-premise, and 40-vector silicon parity tests.
+# Run Wave 2A H1 x86-64 differential codec, unmodified real-ELF, runtime-premise, and 44-vector silicon parity tests.
 test-tv-x86: build/alien-compiler build/alien build/alien-run build/alien-ir-verify
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/tv/tv_x86_model_test.aln
 
@@ -5210,7 +5211,7 @@ air-m6-selfhost: build/alien-compiler build/alien build/alien-run
 # Run the consolidated full verification gate (test + examples + test-db-mobile + verify + stage0-smoke, zero duplicate
 # runs): the W7 vector check, `alien-runner all` (test + examples + one core run_verify.aln reusing the test-wave
 # lean/ir-verify logs, in gate mode so tracked verif_results.json, SVGs and Markdown stay untouched), the AlienDB
-# Mobile suites, the domain Lean proof gates, `test-tv`, and `test-tv-x86` (on Linux x86_64 hosts).
+# Mobile suites, the domain Lean proof gates (including `verify-tv-x86`, which runs `tv_x86_model_test.aln`), and `test-tv`.
 check: all $(SELFTEST_COMPILER_DEP) stage0-smoke
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/gen-w7-vectors.aln --check
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/gen-w8-vectors.aln --check
@@ -5225,12 +5226,6 @@ check: all $(SELFTEST_COMPILER_DEP) stage0-smoke
 		UPDATE_BENCH_DOCS=0 $(MAKE) --no-print-directory test-tv; \
 	else \
 		echo "[SKIP] check: skipping test-tv runtime-oracle matrix (missing optional tool(s):$$_miss); verify-tv Lean proof gate ran above"; \
-	fi
-	@set -eu; \
-	if [ "$$(uname -s)" = "Linux" ] && [ "$$(uname -m)" = "x86_64" ]; then \
-		UPDATE_BENCH_DOCS=0 $(MAKE) --no-print-directory test-tv-x86; \
-	else \
-		echo "[SKIP] check: skipping test-tv-x86 real-ELF & silicon parity gate (requires Linux x86_64 host; verify-tv-x86 Lean proof gate ran above)"; \
 	fi
 
 # Run pure-Alien differential fuzzer with Lean 4 oracle

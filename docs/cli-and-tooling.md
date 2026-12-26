@@ -801,23 +801,26 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     negation of its pinned statement. Run `./build/alien-run --lib-dir lib tests/run_pkg_test.aln mysql_checked`
     for [native and cross-target fixtures](../tests/stdlib/checked/mysql_checked_test.aln) without Lean.
   - `verify-tv-x86` runs [`./bench/verify/run_verify.aln`](../bench/verify/run_verify.aln)
-    `--verify-acr-file` on the clean-room Lean 4.36.0 x86-64 Tier-1 subset codec, `LA48` concrete hardware
-    semantics, packed ELF64 validator (5-qword closure descriptor `10272#64`, derived `BTBL2`/`BTBL3` VA,
-    Route B arity, proof-carrying `RwConstIndex`), concrete MIR (`HelperMachineExec`,
-    `X64RuntimeContract_satisfiable_v1`, `X64RuntimeContract_satisfiable_stage3`), unconditional
-    launch-to-bisimulation Layer-3A bridge (`startup_establishes_X64Stage3Rel`, `checkX64ElfStage3_sound`,
-    `X64Stage3Rel_inhabited`, `checkRxCompleteCoverage` on `[codeOff, textEnd)`, exhaustive 101-constructor
-    `stepInitNonTerm` + SysV 16B alignment + closed init allowlist, explicit verifier-owned `StubTier` +
-    linear two-pointer `@LBL` relocations + Tier-1 `checkWrSlowInst`, cached
+    `--verify-acr-file` on the clean-room Lean 4.36.0 x86-64 Tier-1 108-opcode subset codec (including `cmpRM64`
+    across all 7 encoding forms), `LA48` concrete hardware semantics, packed ELF64 validator (5-qword closure
+    descriptor `10272#64`, derived `BTBL2`/`BTBL3` VA, Route B arity, proof-carrying `RwConstIndex`), concrete
+    MIR (`HelperMachineExec`, `X64RuntimeContract_satisfiable_v1`, `X64RuntimeContract_satisfiable_stage3`),
+    unconditional launch-to-bisimulation Layer-3A bridge (`startup_establishes_X64Stage3Rel`,
+    `checkX64ElfStage3_sound`, `X64Stage3Rel_inhabited`, `checkRxCompleteCoverage` on `[codeOff, textEnd)`,
+    exhaustive 102-constructor `stepInitNonTerm` + SysV 16B alignment + closed init allowlist, explicit
+    verifier-owned `StubTier` + linear two-pointer `@LBL` relocations + Tier-1 `checkWrSlowInst`, cached
     `SymIndex.findJumpTableWithLen`, zero `CertifiedTraceCont`/`hTraceClosed`), and `65/65`
-    `xm*_pos`/`xm*_neg` mutant + audit-regression suite
-    (`bench/verify/tv/x86/X64{Syntax,Decode,Encode,Sem,Elf,Mir,Bridge,MutantsNeg}.lean`; `331` public /
-    `825` total theorems, `0 sorry`, `0` custom axioms). Run `make test-tv-x86` (also run automatically by
-    `make check` on Linux `x86_64` hosts) for the
-    [`tests/tv/tv_x86_model_test.aln`](../tests/tv/tv_x86_model_test.aln) differential codec, unmodified
-    real-ELF (`get42`, `add2`, `fcall`, `loopsum`) non-circular compiler-MIR-dump `checkX64ElfStage3` +
-    complete RX coverage (67..296 grounded stubs) + live `@LBL` relocations, runtime-premise, and 40-vector
-    x86-64 physical CPU silicon + 26 EFLAGS + `bsf`/`tzcnt` parity gate.
+    `xm*_pos`/`xm*_neg` mutant + `cmpRM64_7forms_and_mutants_pos_neg` + audit-regression suite
+    (`bench/verify/tv/x86/X64{Syntax,Decode,Encode,Sem,Elf,Mir,Bridge,MutantsNeg}.lean`; `336` public /
+    `830` total theorems, `0 sorry`, `0` custom axioms), followed unconditionally by the wired `pinned-model`
+    differential harness [`tests/tv/tv_x86_model_test.aln`](../tests/tv/tv_x86_model_test.aln) (also runnable
+    directly via `make test-tv-x86`) covering Leg 1B live compiler-vs-model differential (`xa-emit-elf-packed`,
+    7 `cmpRM64` forms + `ret` + 3 byte-mutation + swapped-operand + equal + nonzero-displacement controls),
+    Leg 2 (`alien-ir-verify --check-encoder` + 52 pos / 8 neg edge cases + 7/7 `objdump`), Leg 3 unmodified
+    real-ELF (`get42`, `add2`, `fcall`, `loopsum`) non-circular compiler-MIR-dump `checkX64ElfStage3`
+    (`rtClosure=true` + literal Tier-1/Tier-2 `.cmpRM64` decode check) + complete RX coverage (67..296 grounded stubs) + live `@LBL`
+    relocations + runtime-premise checks, and Leg 4 44-vector x86-64 physical CPU silicon + 30 EFLAGS +
+    `bsf`/`tzcnt` parity gate.
   - `verify-tv-validators` runs [`./bench/verify/run_verify.aln`](../bench/verify/run_verify.aln)
     `--verify-acr-file` on the standalone Rideau-Leroy register allocation validator
     ([`bench/verify/tv/TvCheckAlloc.lean`](../bench/verify/tv/TvCheckAlloc.lean),

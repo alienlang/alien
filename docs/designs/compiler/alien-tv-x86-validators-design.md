@@ -15,7 +15,7 @@
 Core Translation Validation ([`alien-tv-design.md`](alien-tv-design.md)) proves `AIR-H -> AIR-L -> Native MIR` and Wasm32 Stage-3 (`TvWasmDecode.lean`), leaving two gaps on Linux x86-64: (1) trusting GNU binutils (`as`/`ld`/`objcopy`/`objdump`/`nm`/`readelf`) and GAS formatting, and (2) tight 1-to-1 coupling to RA and CFG passes. Five decisions close both:
 
 - **D1. Two-layer x86-64 Stage-3 (`X64Mir.lean` + `X64Bridge.lean`):**
-  - Introduces concrete numeric `X64MirMod` matching `(rt-air-v1 ...)` (`107` Tier-1 opcodes + `9` layout/data pseudo-ops).
+  - Introduces concrete numeric `X64MirMod` matching `(rt-air-v1 ...)` (`108` Tier-1 opcodes + `9` layout/data pseudo-ops).
   - **Layer 3A (`checkX64ElfStage3`):** Decodes raw ELF64 bytes from a verified `ByteTree`, proves canonicality, closed packed ELF64 layout (`LA48`), Tier-1 user bodies + grounded runtime/startup closure, and non-empty static `LauncherCoverage` (`routeA`/`routeB`/`routeC`).
   - **Layer 3B (`source_to_x64_elf_sound`):** Bridges the certified pure-scalar/direct-call/guarded-div fragment of `X64MirMod` to `TvStage2.MirMod` over `ObsRel` (`AirLauncherObs` / `ProjProcObs`), emitting `X64_LEAN_ELF_FULL_TCB` (or `X64_LEAN_ELF_STAGE3A_TCB` outside Layer 3B).
 - **D2. Byte-distinguishable canonical codec & `hw` silicon semantics:** `X64Inst` carries zero MIR provenance; both round-trip theorems (`decode_encode_roundtrip`, `encode_decode_canonical`) are proved; `stepX64 hw` tracks bit-granular `Val64 { val, defMask }`, six `Option Bool` flags, and hardware faults strictly disjoint from Alien `.rtTrap`.
@@ -47,15 +47,15 @@ Core Translation Validation ([`alien-tv-design.md`](alien-tv-design.md)) proves 
 - `X64Encode.lean`: Canonical `encodeInst` matching `src/ir/xa_ir_asm_enc.aln` + `decode_encode_roundtrip` and `encode_decode_canonical`.
 - `X64Sem.lean`: Concrete `hw`-parameterized `Val64`/`X64Flags`/`X64Mem`/`X64HwFault`/`X64StepRes`, `stepX64 hw`, `tzcnt_profile_invariant`, and 9 fusion/narrowing/compaction/NOP equivalence theorems.
 - `X64Elf.lean`: Closed packed ELF64 validator (`parseElf64Packed`), RX/RW page mapping, `.bss` zero-fill, 24-byte `xa_exports_table` + `BTBL2` + `@LBL` grounding, 3-class RW manifest (`rwConst`, `rwInitOnce` = `rwInitCpu` + `rwInitConst`, `rwRuntimeMut`).
-- `X64Mir.lean`: Concrete `X64MirMod` (107 Tier-1 opcodes + 9 pseudo-ops), `X64HelperAbi`, `ProjProcObs`/`AirLauncherObs`, `ValidPCs`, `FrameState`, and split `(stackInit, extraSafe : SafePrefixTree)`.
+- `X64Mir.lean`: Concrete `X64MirMod` (108 Tier-1 opcodes + 9 pseudo-ops), `X64HelperAbi`, `ProjProcObs`/`AirLauncherObs`, `ValidPCs`, `FrameState`, and split `(stackInit, extraSafe : SafePrefixTree)`.
 - `X64Bridge.lean`: Layer-3A `checkX64ElfStage3_sound` and Layer-3B `source_to_x64_elf_sound`.
 - `X64MutantsNeg.lean`: 65 atomic planted-fault mutant proofs (`0 sorry`).
 
-### 2.2 Exact Tier-1 Certified Instruction Subset (107 MIR Opcodes + 5 Fusions + 2 Narrowings + 1 TC-Store Compaction + Canonical NOPs)
+### 2.2 Exact Tier-1 Certified Instruction Subset (108 MIR Opcodes + 5 Fusions + 2 Narrowings + 1 TC-Store Compaction + Canonical NOPs)
 
 Matches `xa-op-id` (`src/ir/xa_ir_asm.aln`) and `xa-enc-inst-raw` (`src/ir/xa_ir_asm_enc.aln:423`):
 
-- **107 Tier-1 opcodes:** Moves (`30`), Address (`5`: `lea*` ), 64-bit ALU/Cmp/Test (`26`, incl. closed 5-op `alu-idx-mr` op `190` ), 32-bit Zero-Ext ALU/Div (`11`), Shifts/Rotates/Bit-Ops/BMI2 (`18`, incl. `popcnt`, `bsf`, `bsr`, `tzcnt`, `bt`, `shlx` /`shrx`/`sarx`), Control/Cond (`11`: `jcc`, `jmp`, `call`, `ret`, `jmp-r`, `pause`, `cmovcc`, `setcc`; `call-r` decoded & rejected in Tier-1), Stack (`3`: `push`, `pop`,
+- **108 Tier-1 opcodes:** Moves (`30`), Address (`5`: `lea*` ), 64-bit ALU/Cmp/Test (`27`, incl. `cmpRM64` and closed 5-op `alu-idx-mr` op `190` ), 32-bit Zero-Ext ALU/Div (`11`), Shifts/Rotates/Bit-Ops/BMI2 (`18`, incl. `popcnt`, `bsf`, `bsr`, `tzcnt`, `bt`, `shlx` /`shrx`/`sarx`), Control/Cond (`11`: `jcc`, `jmp`, `call`, `ret`, `jmp-r`, `pause`, `cmovcc`, `setcc`; `call-r` decoded & rejected in Tier-1), Stack (`3`: `push`, `pop`,
   `push-i` ), GS TC (`3`: `mov-rgs`, `mov-gsr`, `mov-gsi64` ).
 - **9 pseudo-ops:** `label`, `quad-data`, `quad-label`, `ascii`, `zero-bytes`, `align{8,16,32,64}`.
 - **5 streaming fusions (resolved in `X64Bridge`):** `leave` (`0xC9`), `and32-ri` (`128 <= imm <= 2^31-1`), `lea-tag` (`addend 1..6`, dead `RFlags`), `rip-cmp` (exact one `r11` operand, dead `r11`), `stk-guard` (`gs:[504]`, dead `r11`).
@@ -150,8 +150,8 @@ Adds `--check-alloc[-pair]` and `--check-reshape[-pair]` to `tools/xa_ir_verify.
   - H1: `ByteTree.wf` `O(|nodes| + B)`, lookup `O(log B)`, symbol trie `O(K_sym)`, CFG/flag/`FrameState` worklists `O((I + E) log B_cfg)`, `SafePrefixTree` TC writes `O(log(2 + extra_argc_max))` worst-case.
   - H2-A: Lean `SlotTree` `O(log(2 + M_slots))` point / `O(M_slots)` merge; Alien `!vec` `O(1)` point / `O(M_slots)` merge with direct in-place edge checks.
   - H2-B: `O((|Src| + |Tgt| + |Wit| + W_ops) * log N)` with `maxThread <= 8`, `L_br <= 16`.
-- **Differential silicon, real-ELF & sealed no-binutils gate (`tests/tv/tv_x86_model_test.aln`):**
-  - 107-opcode + REX/ModR/M/SIB edge-case matrix parity against `src/ir/xa_ir_asm_enc.aln`; 38+ concrete silicon execution vectors; Route A/B/C CLI, formatter-alias, trap-provenance, and startup helper fidelity controls.
+- **Differential silicon, real-ELF & sealed no-binutils gate (`tests/tv/tv_x86_model_test.aln`, wired unconditionally into `make verify-tv-x86` as the `pinned-model` harness for `X64{Syntax,Decode,Encode,Sem,Bridge}.lean`):**
+  - 108-opcode model codec round-trip proofs (`decode_encode_roundtrip` / `encode_decode_canonical` across all 108 Tier-1 opcodes, including `cmpRM64` across all 7 encoding forms), 52 pos / 8 neg REX/ModR/M/SIB edge-case matrix + `alien-ir-verify --check-encoder` + `objdump` parity, and live `xa-emit-elf-packed` compiler-vs-model byte parity (Leg 1B across all 7 `cmpRM64` forms + `ret`, plus 3 byte-mutation, swapped-operand, equality, and nonzero-displacement controls); 44 concrete silicon execution vectors (30 EFLAGS); Route A/B/C CLI, formatter-alias, trap-provenance, and startup helper fidelity controls.
   - Wave 2A real unmodified Alien ELF64 + `(rt-air-v1 ...)` Layer-3A pilots (`k_scalar_arith`, `k_scalar_loop_div`, ML-KEM, AES, Zstd, dual Route B+C, `k_vec_alloc_gc`, `k_fbip_vec_inc`).
   - Wave 4 immutable sealed-environment `execve`/`execveat` allowlist audit verifying zero binutils (`as`/`readelf`/alias/`#!` disallowed-interpreter controls) on both Lean ELF routes.
 - **125 strictly atomic planted-fault mutants (1 mutation + 1 positive partner each):**
@@ -168,7 +168,7 @@ Adds `--check-alloc[-pair]` and `--check-reshape[-pair]` to `tools/xa_ir_verify.
 - **Budget (`+0` `src/` LOC, zero waivers):** H1 Lean 8 files `4,450-6,000` LOC; H2 Lean 4 files `2,950-4,450` LOC; `xa_irv_validators.aln` `650-900` + tests `400-550` + `xa_ir_verify.aln` `+55` (`xa_irv_selftest.aln` untouched); `tools/tv/` `+475..625`; `tv_x86_model_test.aln` `500-700`. Warm `.olean` Lean check latency target `< 5 s`.
 - **Waves:**
   - **Wave 1 (standalone):** H1 core Lean modules (`X64{Syntax,Decode,Encode,Sem,Elf,Mir}`), codec/equivalence proofs, `#print axioms` wiring, latency spike.
-  - **Wave 2A (standalone):** Layer-3A `X64Bridge`, 65 `XM*` mutants, 107-opcode parity & unmodified real-ELF Layer-3A gate.
+  - **Wave 2A (standalone):** Layer-3A `X64Bridge`, 65 `XM*` + `cmpRM64` mutants, 108-opcode model codec + live compiler/model byte parity (`7 cmpRM64` forms + `ret`) & unmodified real-ELF Layer-3A gate (`pinned-model` for `X64{Syntax,Decode,Encode,Sem,Bridge}.lean`).
   - **Wave 3A (standalone):** H2-A `TvCheckAlloc` + 36 `AM*` mutants + native `xa_irv_validators.aln` (`--check-alloc`, `--check-reshape`).
   - **Wave 0 (prerequisite):** Core TV freeze (`bench/verify/tv/`, `tools/tv/`, `ObsRel`).
   - **Waves 2B & 3B (post-Wave-0):** Layer-3B `source_to_x64_elf_sound` and Lean `TvCheckReshape` + 24 `RM*` mutants.

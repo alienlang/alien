@@ -2,21 +2,22 @@
 ;;; tests/tv/tv_x86_model_test.aln -- Wave 2A H1 x86-64 differential, real-ELF,
 ;;; silicon parity, and runtime-premise fidelity gate.
 ;;;
-;;; Verifies docs/ALIEN-TV-X86-VALIDATORS-DESIGN.md Section 5.2:
-;;;   1. Static hygiene & `run_verify.aln --scan-lean-file` on all 8 H1 Lean 4.36.0 modules.
-;;;   2. Live `alien-ir-verify --check-encoder` + REX/ModR/M/SIB edge-case matrix parity across
+;;; Verifies docs/designs/compiler/alien-tv-x86-validators-design.md Section 5.2:
+;;;   1A. Static hygiene & `run_verify.aln --scan-lean-file` on all 8 H1 Lean 4.36.0 modules.
+;;;   1B. Live compiler-vs-model differential (`xa-emit-elf-packed`, 7 `cmpRM64` forms + `ret`,
+;;;       3 byte-mutation controls, 1 swapped-operand control requiring `sSw.flags.cf == some false`,
+;;;       equality vector, and nonzero-displacement execution vector).
+;;;   2. Live `alien-ir-verify --check-encoder` + 52 pos / 8 neg REX/ModR/M/SIB edge-case matrix parity across
 ;;;      `X64Decode`, `X64Encode`, live `src/ir/xa_ir_asm_enc.aln` compiled `.text` bytes, and
-;;;      optional GNU `objdump` (`[SKIP]` if absent per AGENTS.md).
+;;;      optional GNU `objdump` (7/7 `cmpRM64`, `[SKIP]` if absent per AGENTS.md).
 ;;;   3. Unmodified real Alien ELF64 builds (`-O2`), `xa-dump-air-m4b-image-to` + `--image`
 ;;;      binding verification, `-O2` survival checks, Lean 4.36.0 `parseElf64Packed` +
-;;;      `checkInterSegmentZeroPad` + `checkX64ElfStage3` verification, Route A/B/C launcher
-;;;      fidelity (incl. exit 257 -> WEXITSTATUS 1, exact LF/TAB/CR escaping bytes, 17-arg
-;;;      overflow `rt_call_clo_vec`, Pass-1 CLI controls, `ALIEN_GC_STATS=1` GC_0=0 / GC_N>=1,
-;;;      FBIP vector mutation, and `"LispError: "` user-stderr provenance before normal exit
-;;;      and `rt_div_zero`).
-;;;   4. Concrete x86-64 silicon execution parity across ALL 40 boundary vectors (`v01..v40`)
-;;;      plus `INT64_MIN / -1` (`SIGFPE` / `.hwFault .divError`) comparing Lean `stepX64`
-;;;      against live physical x86-64 CPU execution via `cc` (`[SKIP]` if absent).
+;;;      `checkInterSegmentZeroPad` + `checkX64ElfStage3` (`rtClosure=true` + literal
+;;;      Tier-1/Tier-2 `.cmpRM64` decode check),
+;;;      Route A/B/C launcher fidelity, `ALIEN_GC_STATS=1`, FBIP vector mutation, and stderr provenance.
+;;;   4. Concrete x86-64 silicon execution parity across ALL 44 boundary vectors (`v01..v44`, including
+;;;      `cmpRM64` non-equal, equality, and nonzero-displacement vectors) plus `INT64_MIN / -1`
+;;;      (`SIGFPE` / `.hwFault .divError`) comparing Lean `stepX64` against live physical x86-64 CPU.
 ;;;
 ;;; Clean-room architecture inspired by anthropics/rattle
 ;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
@@ -24,9 +25,22 @@
 (import str :as s)
 (import sh :as sh)
 
-;; Ordered H1 Lean 4.36.0 modules under bench/verify/tv/x86/.
-(def- h1-lean-modules () -> (list str)
-  (list "X64Syntax" "X64Decode" "X64Encode" "X64Sem" "X64Elf" "X64Mir" "X64Bridge" "X64MutantsNeg"))
+;; Ordered H1 Lean 4.36.0 module-name and exact repo-relative path pairs under bench/verify/tv/x86/.
+(def- h1-lean-files () -> (list (pair str str))
+  (list (cons "X64Syntax"     "bench/verify/tv/x86/X64Syntax.lean")
+        (cons "X64Decode"     "bench/verify/tv/x86/X64Decode.lean")
+        (cons "X64Encode"     "bench/verify/tv/x86/X64Encode.lean")
+        (cons "X64Sem"        "bench/verify/tv/x86/X64Sem.lean")
+        (cons "X64Elf"        "bench/verify/tv/x86/X64Elf.lean")
+        (cons "X64Mir"        "bench/verify/tv/x86/X64Mir.lean")
+        (cons "X64Bridge"     "bench/verify/tv/x86/X64Bridge.lean")
+        (cons "X64MutantsNeg" "bench/verify/tv/x86/X64MutantsNeg.lean")))
+
+;; True iff current host is Linux x86_64 (capable of natively running compiled x86-64 binaries).
+(def- host-linux-x64-p () -> bool (!exec)
+  (let ((os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
+        (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1))))
+    (and (equal os "Linux") (equal arch "x86_64"))))
 
 ;; Locate Lean 4.36.0 deterministically (prefers elan v4.36.0 toolchain, falls back to PATH if 4.36.0).
 (def- find-lean-436 () -> str (!io !fs-ro !exec)
@@ -45,11 +59,11 @@
     (s/trim (at res 1))))
 
 ;; Helper loop scanning all 8 H1 modules and building the 7 library `.olean`s (`X64Syntax..X64Bridge`).
-(def- leg1-scan-loop ((lean-bin str) (olean-dir str) (mods (list str))) -> bool (!io !fs !exec !try)
+(def- leg1-scan-loop ((lean-bin str) (olean-dir str) (mods (list (pair str str)))) -> bool (!io !fs !exec !try)
   (if (null mods)
     t
-    (let* ((m (car mods))
-           (fp (cat "bench/verify/tv/x86/" m ".lean"))
+    (let* ((m (car (car mods)))
+           (fp (cdr (car mods)))
            (sres (sh/exec-cmd (list "build/alien-run" "bench/verify/run_verify.aln" "--scan-lean-file" fp) ""))
            (src (at sres 0)))
       (cond
@@ -67,15 +81,136 @@
 
 ;; Run `run_verify.aln --scan-lean-file` on all 8 H1 Lean modules and build the 7 core `.olean`s under -DwarningAsError=true.
 (def- leg1-scan-and-build ((lean-bin str) (olean-dir str)) -> bool (!io !fs !exec !try)
-  (if (leg1-scan-loop lean-bin olean-dir (h1-lean-modules))
-    (progn (print "[PASS] leg1: 7/7 core H1 Lean 4.36.0 modules built + 8/8 scanned (-DwarningAsError=true)") t)
+  (if (leg1-scan-loop lean-bin olean-dir (h1-lean-files))
+    (progn (print "[PASS] leg1a: 7/7 core H1 Lean 4.36.0 modules built + 8/8 scanned (-DwarningAsError=true)") t)
     nil))
 
-;; Lean 4.36.0 source for Leg 2 (pure ASCII; REX/ModR/M/SIB edge-case codec matrix + hex dump for objdump).
+;; Lean 4.36.0 source for Leg 1B live compiler-vs-model differential (`X64Syntax..X64Bridge` on `cmpRM64`).
+(def- leg1b-lean-diff-src ((elf-f str)) -> str
+  (cat
+    "import X64Bridge\n"
+    "open Alien.Tv.X64\n"
+    "def readU64LE (arr : ByteArray) (off : Nat) : Nat :=\n"
+    "  let rec go (i acc : Nat) : Nat :=\n"
+    "    if i >= 8 then acc else go (i + 1) (acc + (arr[off + i]!.toNat <<< (8 * i)))\n"
+    "  go 0 0\n"
+    "def sliceList (arr : ByteArray) (off len : Nat) : List UInt8 :=\n"
+    "  let rec go : Nat -> List UInt8 -> List UInt8\n"
+    "    | 0, acc => acc\n"
+    "    | k + 1, acc => go k (arr[off + k]! :: acc)\n"
+    "  go len []\n"
+    "def decodeAll (bs : List UInt8) : Option (List X64Inst) :=\n"
+    "  let rec go : Nat -> List UInt8 -> List X64Inst -> Option (List X64Inst)\n"
+    "    | _, [], acc => some acc.reverse\n"
+    "    | 0, _, _ => none\n"
+    "    | fuel + 1, cur, acc =>\n"
+    "      match decodeBytes cur with\n"
+    "      | none => none\n"
+    "      | some (ins, n) => if n == 0 || n > cur.length then none else go fuel (cur.drop n) (ins :: acc)\n"
+    "  go (bs.length + 1) bs []\n"
+    "def writeU64Map (base : BitVec 64) (v : BitVec 64) (m : BitVec 64 -> Option (Prod UInt8 MemPerm)) : BitVec 64 -> Option (Prod UInt8 MemPerm) :=\n"
+    "  let bs := encodeU64LE v\n"
+    "  fun a =>\n"
+    "    let d := (a - base).toNat\n"
+    "    if d < 8 then (bs[d]?).map (fun b => (b, MemPerm.rw)) else m a\n"
+    "def mkCmpSt (r : Reg64) (rv : BitVec 64) (b : Reg64) (bv : BitVec 64) (m : BitVec 64 -> Option (Prod UInt8 MemPerm)) : X64State :=\n"
+    "  { rip := 0x4000C0#64\n"
+    "  , regs := fun x => if x == r then Val64.defined rv else if x == b then Val64.defined bv else Val64.defined 0#64\n"
+    "  , flags := X64Flags.allUndef, mem := { bytes := m, tc := fun _ => none } }\n"
+    "def main : IO Unit := do\n"
+    "  let arr <- IO.FS.readBinFile \"" elf-f "\"\n"
+    "  let entry := readU64LE arr 24\n"
+    "  let filesz := readU64LE arr 96\n"
+    "  let codeOff := entry - 0x400000\n"
+    "  if codeOff != 192 || filesz <= codeOff then throw (IO.userError s!\"bad ELF layout entry={entry} filesz={filesz}\")\n"
+    "  let liveBytes := sliceList arr codeOff (filesz - codeOff)\n"
+    "  let expected : List X64Inst :=\n"
+    "    [ .cmpRM64 Reg64.rax { base := Reg64.rdi, disp := 0#32 }\n"
+    "    , .cmpRM64 Reg64.r9 { base := Reg64.r13, disp := 0#32 }\n"
+    "    , .cmpRM64 Reg64.rsi { base := Reg64.rbp, disp := BitVec.ofInt 32 (-24) }\n"
+    "    , .cmpRM64 Reg64.rax { base := Reg64.r8, disp := 0x1234#32 }\n"
+    "    , .cmpRM64 Reg64.rax { base := Reg64.rsp, disp := 0#32 }\n"
+    "    , .cmpRM64 Reg64.r11 { base := Reg64.r12, disp := 16#32 }\n"
+    "    , .cmpRM64 Reg64.r15 { base := Reg64.rsp, disp := 0x200#32 }\n"
+    "    , .ret ]\n"
+    "  let modelBytes := (expected.map encodeInstRaw).flatten\n"
+    "  if liveBytes != modelBytes then throw (IO.userError s!\"compiler/model byte mismatch: live={liveBytes.length} model={modelBytes.length}\")\n"
+    "  match decodeAll liveBytes with\n"
+    "  | some [i0, i1, i2, i3, i4, i5, i6, i7] =>\n"
+    "    let dec := [i0, i1, i2, i3, i4, i5, i6, i7]\n"
+    "    if dec != expected then throw (IO.userError \"decoded AST mismatch vs expected 7 cmpRM64 + ret\")\n"
+    "    -- 3 byte-mutation controls\n"
+    "    if (decodeBytes [0x4A, 0x3B, 0x07]).isSome then throw (IO.userError \"mut1 REX.X=1 accepted\")\n"
+    "    if (decodeBytes [0x48, 0x3B, 0x47, 0x00]).isSome then throw (IO.userError \"mut2 non-canon disp8=0 accepted\")\n"
+    "    let mut3 := decodeBytes [0x48, 0x3B, 0x75, 0xF0]\n"
+    "    let expMut3 : X64Inst := .cmpRM64 Reg64.rsi { base := Reg64.rbp, disp := BitVec.ofInt 32 (-16) }\n"
+    "    if mut3 != some (expMut3, 4) || mut3 == some (i2, 4) then throw (IO.userError \"mut3 disp flip did not decode as cmpRM64 disp=-16 len=4\")\n"
+    "    -- Execution semantics: non-equal, swapped-operand (sSw.flags.cf == some false), equal, and nonzero-disp\n"
+    "    let hw := CpuFeatures.full\n"
+    "    let bva : BitVec 64 := 0x500000#64\n"
+    "    let m42 : BitVec 64 -> Option (Prod UInt8 MemPerm) := writeU64Map bva 42#64 (fun _ => none)\n"
+    "    let m10 : BitVec 64 -> Option (Prod UInt8 MemPerm) := writeU64Map bva 10#64 (fun _ => none)\n"
+    "    let mDisp : BitVec 64 -> Option (Prod UInt8 MemPerm) := writeU64Map (bva - 24#64) 77#64 (writeU64Map bva 42#64 (fun _ => none))\n"
+    "    match stepX64 hw (mkCmpSt Reg64.rax 10#64 Reg64.rdi bva m42) i0 3 with\n"
+    "    | .ok sLt =>\n"
+    "      if !(sLt.flags.cf == some true && sLt.flags.zf == some false && sLt.flags.sf == some true && sLt.flags.of == some false) then\n"
+    "        throw (IO.userError \"cmpRM64 lt flags mismatch\")\n"
+    "    | _ => throw (IO.userError \"cmpRM64 lt step failed\")\n"
+    "    match stepX64 hw (mkCmpSt Reg64.rax 42#64 Reg64.rdi bva m10) i0 3 with\n"
+    "    | .ok sSw =>\n"
+    "      if !(sSw.flags.cf == some false && sSw.flags.zf == some false && sSw.flags.sf == some false && sSw.flags.of == some false) then\n"
+    "        throw (IO.userError \"cmpRM64 swapped-operand control failed\")\n"
+    "    | _ => throw (IO.userError \"cmpRM64 swapped step failed\")\n"
+    "    match stepX64 hw (mkCmpSt Reg64.rax 42#64 Reg64.rdi bva m42) i0 3 with\n"
+    "    | .ok sEq =>\n"
+    "      if !(sEq.flags.zf == some true && sEq.flags.cf == some false && sEq.flags.sf == some false && sEq.flags.of == some false) then\n"
+    "        throw (IO.userError \"cmpRM64 equal flags mismatch\")\n"
+    "    | _ => throw (IO.userError \"cmpRM64 equal step failed\")\n"
+    "    match stepX64 hw (mkCmpSt Reg64.rsi 77#64 Reg64.rbp bva mDisp) i2 4 with\n"
+    "    | .ok sDisp =>\n"
+    "      if !(sDisp.flags.zf == some true && sDisp.flags.cf == some false) then\n"
+    "        throw (IO.userError \"cmpRM64 nonzero-disp eq failed\")\n"
+    "    | _ => throw (IO.userError \"cmpRM64 nonzero-disp eq step failed\")\n"
+    "    match stepX64 hw (mkCmpSt Reg64.rsi 42#64 Reg64.rbp bva mDisp) i2 4 with\n"
+    "    | .ok sDispNe =>\n"
+    "      if !(sDispNe.flags.zf == some false && sDispNe.flags.cf == some true) then\n"
+    "        throw (IO.userError \"cmpRM64 nonzero-disp ne failed\")\n"
+    "    | _ => throw (IO.userError \"cmpRM64 nonzero-disp ne step failed\")\n"
+    "    if !(x64ReadsReg Reg64.rsi i2 && x64ReadsReg Reg64.rbp i2 && !x64WritesReg Reg64.rsi i2) then\n"
+    "      throw (IO.userError \"X64Bridge register read/write summary mismatch for cmpRM64\")\n"
+    "    IO.println \"OK_LEG1B_DIFF=7+1+3mut+4exec\"\n"
+    "  | _ => throw (IO.userError \"decodeAll failed on live compiler bytes\")\n"))
+
+;; Leg 1B: Live compiler-vs-model differential via `xa-emit-elf-packed` on all 7 `cmpRM64` forms + `ret`.
+(def- leg1b-compiler-vs-model-diff ((lean-bin str) (olean-dir str) (tmp str)) -> bool (!io !fs !exec !try)
+  (let* ((elf-f (sh/path-join tmp "leg1b_cmprm64.elf"))
+         (args (cat "(((0 \"_start\") (388 0 7 0) (388 9 13 0) (388 6 5 -24) (388 0 8 4660) "
+                    "(388 0 4 0) (388 11 12 16) (388 15 4 512) (21)) ((46 1)) 0)"))
+         (cres (sh/exec-cmd (list "build/alien-compiler" "--call" "xa-emit-elf-packed" "--args" args "--out-elf" elf-f) "")))
+    (if (not (fx= (at cres 0) 0))
+      (progn (print-err (cat "[FAIL] leg1b xa-emit-elf-packed: " (at cres 1) (at cres 2))) nil)
+      (let* ((lf (sh/path-join tmp "leg1b_diff.lean"))
+             (_ (sh/write-atomic lf (leg1b-lean-diff-src elf-f) 420))
+             (lres (sh/exec-env (list (cons "LEAN_PATH" olean-dir)) (list lean-bin "--run" lf) "")))
+        (if (and (fx= (at lres 0) 0) (s/contains (at lres 1) "OK_LEG1B_DIFF=7+1+3mut+4exec"))
+          (progn
+            (print "[PASS] leg1b: live compiler-vs-model differential (xa-emit-elf-packed, 7 cmpRM64 + ret, 3 mut + 1 swapped + eq + nonzero-disp controls)")
+            t)
+          (progn (print-err (cat "[FAIL] leg1b Lean diff: " (at lres 1) (at lres 2))) nil))))))
+
+;; Lean 4.36.0 source for Leg 2 (pure ASCII; 52 pos + 8 neg REX/ModR/M/SIB edge-case codec matrix + bin dumps for objdump).
 (def- leg2-lean-probe-src () -> str
   (cat
     "import X64Encode\n"
     "open Alien.Tv.X64\n"
+    "def cmpRm7 : List X64Inst :=\n"
+    "  [ .cmpRM64 Reg64.rax { base := Reg64.rdi, disp := 0#32 }\n"
+    "  , .cmpRM64 Reg64.r9 { base := Reg64.r13, disp := 0#32 }\n"
+    "  , .cmpRM64 Reg64.rsi { base := Reg64.rbp, disp := BitVec.ofInt 32 (-24) }\n"
+    "  , .cmpRM64 Reg64.rax { base := Reg64.r8, disp := 0x1234#32 }\n"
+    "  , .cmpRM64 Reg64.rax { base := Reg64.rsp, disp := 0#32 }\n"
+    "  , .cmpRM64 Reg64.r11 { base := Reg64.r12, disp := 16#32 }\n"
+    "  , .cmpRM64 Reg64.r15 { base := Reg64.rsp, disp := 0x200#32 } ]\n"
     "def edgeCases : List X64Inst :=\n"
     "  [ .movRR64 Reg64.rax Reg64.rdi\n"
     "  , .movRR64 Reg64.r8 Reg64.r15\n"
@@ -113,7 +248,16 @@
     "  , .nop (Fin.mk 0 (by decide)), .nop (Fin.mk 1 (by decide)), .nop (Fin.mk 2 (by decide))\n"
     "  , .nop (Fin.mk 3 (by decide)), .nop (Fin.mk 4 (by decide)), .nop (Fin.mk 5 (by decide))\n"
     "  , .nop (Fin.mk 6 (by decide)), .nop (Fin.mk 7 (by decide)), .nop (Fin.mk 8 (by decide))\n"
-    "  , .nop (Fin.mk 9 (by decide)) ]\n"
+    "  , .nop (Fin.mk 9 (by decide)) ] ++ cmpRm7\n"
+    "def negCases : List (List UInt8) :=\n"
+    "  [ [0x48, 0x3B, 0x47, 0x00]\n"
+    "  , [0x48, 0x3B, 0x87, 0x10, 0x00, 0x00, 0x00]\n"
+    "  , [0x48, 0x3B, 0xC7]\n"
+    "  , [0x4A, 0x3B, 0x07]\n"
+    "  , [0x49, 0x3B, 0x05, 0x10, 0x00, 0x00, 0x00]\n"
+    "  , [0x48, 0x3B, 0x44, 0x24, 0x00]\n"
+    "  , [0x48, 0x3B, 0x04, 0x07]\n"
+    "  , [0x48, 0x3B, 0x84, 0x24, 0x01, 0x00, 0x00, 0x00] ]\n"
     "def main (args : List String) : IO Unit := do\n"
     "  let mut allBytes : ByteArray := ByteArray.empty\n"
     "  for ins in edgeCases do\n"
@@ -124,10 +268,31 @@
     "      if ins' != ins || n != bs.length then throw (IO.userError s!\"roundtrip mismatch: {repr ins}\")\n"
     "      for b in bs do allBytes := allBytes.push b\n"
     "    | none => throw (IO.userError s!\"decode failed: {repr ins}\")\n"
+    "  for nb in negCases do\n"
+    "    if (decodeBytes nb).isSome then throw (IO.userError s!\"negCase accepted: {repr nb}\")\n"
+    "  let mut cmpBytes : ByteArray := ByteArray.empty\n"
+    "  for ins in cmpRm7 do\n"
+    "    for b in encodeInstRaw ins do cmpBytes := cmpBytes.push b\n"
     "  match args with\n"
-    "  | outPath :: _ => IO.FS.writeBinFile outPath allBytes\n"
-    "  | [] => pure ()\n"
-    "  IO.println s!\"OK_EDGE_CASES={edgeCases.length}\"\n"))
+    "  | outPath :: cmpPath :: _ =>\n"
+    "    IO.FS.writeBinFile outPath allBytes\n"
+    "    IO.FS.writeBinFile cmpPath cmpBytes\n"
+    "  | _ => pure ()\n"
+    "  IO.println s!\"OK_EDGE_CASES={edgeCases.length} OK_NEG_CASES={negCases.length}\"\n"))
+
+;; Count lines containing both `pat1` and `pat2`.
+(def- count-lines-matching ((ls (list str)) (pat1 str) (pat2 str) (acc i64)) -> i64
+  (if (null ls)
+    acc
+    (let ((ln (car ls)))
+      (count-lines-matching (cdr ls) pat1 pat2
+        (if (and (s/contains ln pat1) (s/contains ln pat2)) (fx+ acc 1) acc)))))
+
+;; True iff `objdump` binary supports x86-64 disassembly (`-i` lists `elf64-x86-64`).
+(def- objdump-x64-p ((objdump str)) -> bool (!exec)
+  (and (not (equal objdump ""))
+       (let ((res (sh/exec-cmd (list objdump "-i") "")))
+         (and (fx= (at res 0) 0) (s/contains (at res 1) "elf64-x86-64")))))
 
 ;; Forward any `[SKIP]` lines from an optional child tool; returns `t` if any skip line was emitted.
 (def- emit-skip-lines ((ls (list str)) (seen bool)) -> bool !io
@@ -139,38 +304,126 @@
         (if hit (print ln) nil)
         (emit-skip-lines (cdr ls) (or seen hit))))))
 
-;; Leg 2: Live `alien-ir-verify --check-encoder` + Lean REX/ModR/M/SIB edge matrix + optional `objdump`.
+;; Regression test for `xav-resolve-tool-in` in `tools/ir_verify/xa_irv_core.aln`: verify a failing fake
+;; `~/.local/bin/as` (and failing earlier `PATH` entry) falls through to a working x86-64 `as` on `PATH`
+;; (both absolute and relative `tools/bin` entries, while rejecting empty `PATH` segments), same for `objdump`,
+;; and fails closed (`NIL`) when no candidate supports x86-64.
+(def- leg2-tool-resolve-fallback-test ((tmp str)) -> bool (!io !fs !exec !try)
+  (let* ((core-src (read-file "tools/ir_verify/xa_irv_core.aln"))
+         (cut (s/index-of core-src "(def- xav-map-union-into")))
+    (if (fx< cut 0)
+      (progn (print-err "[FAIL] leg2 tool-resolve regression: marker not found in xa_irv_core.aln") nil)
+      (let* ((base (sh/path-join tmp "tool_probe"))
+             (fhome (sh/path-join base "home"))
+             (hlbin (sh/path-join fhome ".local/bin"))
+             (bad-d (sh/path-join base "bad_bin"))
+             (good-d (sh/path-join base "good_bin"))
+             (rel-d (sh/path-join base "tools/bin"))
+             (mk-has (sh/path-join base "home_as_probed"))
+             (mk-pas (sh/path-join base "bad_path_as_probed"))
+             (mk-hod (sh/path-join base "home_od_probed"))
+             (src-f (sh/path-join base "probe.aln"))
+             (bin-f (sh/path-join base "probe.bin"))
+             (bad-as (sh/path-join bad-d "as"))
+             (good-as (sh/path-join good-d "as"))
+             (good-od (sh/path-join good-d "objdump"))
+             (rel-as (sh/path-join rel-d "as"))
+             (rel-od (sh/path-join rel-d "objdump"))
+             (cwd-as (sh/path-join base "as"))
+             (ok-as-sh "#!/bin/sh\n[ \"$1\" = \"--64\" ] && exit 0\nexit 1\n")
+             (ok-od-sh "#!/bin/sh\n[ \"$1\" = \"-i\" ] && echo elf64-x86-64 && exit 0\nexit 1\n")
+             (_ (sh/exec-cmd (list "mkdir" "-p" hlbin bad-d good-d rel-d) ""))
+             (_ (sh/exec-cmd (list "chmod" "700" fhome (sh/path-join fhome ".local") hlbin) ""))
+             (_ (sh/write-atomic (sh/path-join hlbin "as")
+                  (cat "#!/bin/sh\necho probed > \"" mk-has "\"\nexit 1\n") 448))
+             (_ (sh/write-atomic bad-as
+                  (cat "#!/bin/sh\necho probed > \"" mk-pas "\"\nexit 1\n") 493))
+             (_ (sh/write-atomic good-as ok-as-sh 493))
+             (_ (sh/write-atomic rel-as ok-as-sh 493))
+             (_ (sh/write-atomic cwd-as ok-as-sh 493))
+             (_ (sh/write-atomic (sh/path-join hlbin "objdump")
+                  (cat "#!/bin/sh\necho probed > \"" mk-hod "\"\necho elf64-littleaarch64\nexit 0\n") 448))
+             (_ (sh/write-atomic good-od ok-od-sh 493))
+             (_ (sh/write-atomic rel-od ok-od-sh 493))
+             (drv (cat (sub core-src 0 cut)
+                    "\n(def xa-cli-main () -> i64 (!io !fs-ro !exec !try)\n"
+                    "  (let ((a (xav-resolve-tool-in \"as\" (list \"" bad-as "\")))\n"
+                    "        (o (xav-resolve-tool-in \"objdump\" nil)))\n"
+                    "    (print (cat \"AS=\" (if (null a) \"NIL\" a)))\n"
+                    "    (print (cat \"OD=\" (if (null o) \"NIL\" o)))\n"
+                    "    0))\n"))
+             (_ (sh/write-atomic src-f drv 420))
+             (cres (sh/exec-cmd (list "build/alien" "-O1" "--file" src-f "--bin" bin-f) "")))
+        (if (not (fx= (at cres 0) 0))
+          (progn (print-err (cat "[FAIL] leg2 tool-resolve probe build: " (at cres 1) (at cres 2))) nil)
+          (let* ((r-ok (sh/exec-env (list (cons "HOME" fhome) (cons "PATH" (cat bad-d ":" good-d)))
+                         (list bin-f) ""))
+                 (r-rel (sh/exec-env (list (cons "HOME" fhome) (cons "PATH" (cat ":" bad-d "::tools/bin:")))
+                          (list "/bin/sh" "-c" "cd \"$1\" && exec \"$2\"" "_" base bin-f) ""))
+                 (r-no (sh/exec-env (list (cons "HOME" fhome) (cons "PATH" bad-d))
+                         (list bin-f) ""))
+                 (out-ok (at r-ok 1))
+                 (out-rel (at r-rel 1))
+                 (out-no (at r-no 1))
+                 (probed-ok (and (sh/file-p mk-has) (sh/file-p mk-pas) (sh/file-p mk-hod))))
+            (if (and (fx= (at r-ok 0) 0)
+                     (fx= (at r-rel 0) 0)
+                     (fx= (at r-no 0) 0)
+                     probed-ok
+                     (s/contains out-ok (cat "AS=" good-as "\n"))
+                     (s/contains out-ok (cat "OD=" good-od "\n"))
+                     (s/contains out-rel (cat "AS=" rel-as "\n"))
+                     (s/contains out-rel (cat "OD=" rel-od "\n"))
+                     (s/contains out-no "AS=NIL\n")
+                     (s/contains out-no "OD=NIL\n"))
+              t
+              (progn
+                (print-err (cat "[FAIL] leg2 tool-resolve fallback: probed=" (if probed-ok "t" "nil")
+                                " ok=" out-ok " rel=" out-rel " no=" out-no))
+                nil))))))))
+
+;; Leg 2: Live `alien-ir-verify --check-encoder` + tool-resolve fallback + 52 pos / 8 neg Lean edge matrix + optional `objdump` (7/7 cmpRM64).
 ;; Returns 0 on failure, 1 on full pass, 2 on pass with optional-tool skips.
 (def- leg2-codec-parity ((lean-bin str) (olean-dir str) (tmp str)) -> i64 (!io !fs !exec !try)
   (let* ((eres (sh/exec-cmd (list "build/alien-ir-verify" "--check-encoder") ""))
          (eok (fx= (at eres 0) 0)))
-    (if (not eok)
-      (progn (print-err (cat "[FAIL] leg2 alien-ir-verify --check-encoder: " (at eres 1) (at eres 2))) 0)
-      (let* ((enc-skip (emit-skip-lines (s/split-str (cat (at eres 1) "\n" (at eres 2)) "\n") nil))
-             (probe (sh/path-join tmp "edge_probe.lean"))
-             (bin-f (sh/path-join tmp "edge_cases.bin"))
-             (_ (sh/write-atomic probe (leg2-lean-probe-src) 420))
-             (lres (sh/exec-env (list (cons "LEAN_PATH" olean-dir)) (list lean-bin "--run" probe bin-f) ""))
-             (lout (at lres 1)))
-        (if (or (not (fx= (at lres 0) 0)) (not (s/contains lout "OK_EDGE_CASES=45")))
-          (progn (print-err (cat "[FAIL] leg2 Lean edge matrix: " lout (at lres 2))) 0)
-          (let ((objdump (find-opt-tool "objdump")))
-            (if (equal objdump "")
-              (progn
-                (print "[PASS] leg2: alien-ir-verify --check-encoder + 45 REX/ModR/M/SIB Lean edge cases")
-                (print "[SKIP] leg2: optional disassembler (objdump) not installed on host")
-                2)
-              (let* ((dres (sh/exec-cmd (list objdump "-D" "-b" "binary" "-m" "i386:x86-64" "-M" "intel" bin-f) ""))
-                     (dout (at dres 1)))
-                (if (and (fx= (at dres 0) 0)
-                         (not (s/contains dout "(bad)"))
-                         (s/contains dout "shlx")
-                         (s/contains dout "tzcnt")
-                         (s/contains dout "leave"))
-                  (progn
-                    (print "[PASS] leg2: alien-ir-verify --check-encoder + 45 REX/ModR/M/SIB edge cases + GNU objdump parity (0 bad)")
-                    (if enc-skip 2 1))
-                  (progn (print-err (cat "[FAIL] leg2 objdump parity: " dout (at dres 2))) 0))))))))))
+    (cond
+      ((not eok)
+       (progn (print-err (cat "[FAIL] leg2 alien-ir-verify --check-encoder: " (at eres 1) (at eres 2))) 0))
+      ((not (leg2-tool-resolve-fallback-test tmp)) 0)
+      (t
+       (let* ((enc-skip (emit-skip-lines (s/split-str (cat (at eres 1) "\n" (at eres 2)) "\n") nil))
+              (probe (sh/path-join tmp "edge_probe.lean"))
+              (bin-f (sh/path-join tmp "edge_cases.bin"))
+              (cmp-f (sh/path-join tmp "cmp_rm64_7.bin"))
+              (_ (sh/write-atomic probe (leg2-lean-probe-src) 420))
+              (lres (sh/exec-env (list (cons "LEAN_PATH" olean-dir)) (list lean-bin "--run" probe bin-f cmp-f) ""))
+              (lout (at lres 1)))
+         (if (or (not (fx= (at lres 0) 0)) (not (s/contains lout "OK_EDGE_CASES=52 OK_NEG_CASES=8")))
+           (progn (print-err (cat "[FAIL] leg2 Lean edge matrix: " lout (at lres 2))) 0)
+           (let ((objdump (find-opt-tool "objdump")))
+             (if (not (objdump-x64-p objdump))
+               (progn
+                 (print "[PASS] leg2: alien-ir-verify --check-encoder + tool-resolve fallback + 52 pos / 8 neg REX/ModR/M/SIB Lean edge cases")
+                 (print "[SKIP] leg2: optional x86-64 disassembler (objdump) not found or lacks x86-64 support")
+                 2)
+               (let* ((dres (sh/exec-cmd (list objdump "-D" "-b" "binary" "-m" "i386:x86-64" "-M" "intel" bin-f) ""))
+                      (dout (at dres 1))
+                      (cres (sh/exec-cmd (list objdump "-D" "-b" "binary" "-m" "i386:x86-64" "-M" "intel" cmp-f) ""))
+                      (cout (at cres 1))
+                      (cmp-cnt (count-lines-matching (s/split-lines cout) "cmp" "QWORD PTR" 0)))
+                 (if (and (fx= (at dres 0) 0)
+                          (fx= (at cres 0) 0)
+                          (not (s/contains dout "(bad)"))
+                          (not (s/contains cout "(bad)"))
+                          (fx= cmp-cnt 7)
+                          (s/contains dout "shlx")
+                          (s/contains dout "tzcnt")
+                          (s/contains dout "leave"))
+                   (progn
+                     (print "[PASS] leg2: alien-ir-verify --check-encoder + tool-resolve fallback + 52 pos / 8 neg edge cases + GNU objdump parity (7/7 cmpRM64, 0 bad)")
+                     (if enc-skip 2 1))
+                   (progn (print-err (cat "[FAIL] leg2 objdump parity (cmp_cnt=" (str cmp-cnt) "): " dout cout (at dres 2))) 0)))))))))))
 
 ;; Compile an unmodified Alien source snippet to a real ELF64 binary (`-O2`), parse via Lean `parseElf64Packed`
 ;; + `checkInterSegmentZeroPad`, and decode+re-encode its live compiled `.text` bytes through `X64Decode`/`X64Encode`.
@@ -310,16 +563,20 @@
            (print (cat "[PASS] leg3b: GC telemetry (GC_0=" (str gc0) ", GC_N=" (str gcN) ") + FBIP vec-inc + LispError stderr provenance"))
            t))))))
 
-;; Lean 4.36.0 source for Leg 4 (pure ASCII): 40 concrete boundary vectors + EFLAGS (CF/ZF/SF/OF)
-;; + bsf(1);bt vs tzcnt(1);bt control evaluated under `stepX64 hw`.
+;; Lean 4.36.0 source for Leg 4 (pure ASCII): 44 concrete boundary vectors (`v01..v44`, incl. cmpRM64 gt/lt/eq/disp8)
+;; + EFLAGS (CF/ZF/SF/OF) + bsf(1);bt vs tzcnt(1);bt control evaluated under `stepX64 hw`.
 (def- leg4-lean-silicon-src () -> str
   (cat
     "import X64Sem\n"
     "open Alien.Tv.X64\n"
-    "def mkSt (regs : List (Prod Reg64 (BitVec 64))) : X64State :=\n"
+    "def writeU64At (base v : BitVec 64) (m : BitVec 64 -> Option (Prod UInt8 MemPerm)) : BitVec 64 -> Option (Prod UInt8 MemPerm) :=\n"
+    "  let bs := encodeU64LE v\n"
+    "  fun a => let d := (a - base).toNat; if d < 8 then (bs[d]?).map (fun b => (b, MemPerm.rw)) else m a\n"
+    "def mkStMem (regs : List (Prod Reg64 (BitVec 64))) (m : BitVec 64 -> Option (Prod UInt8 MemPerm)) : X64State :=\n"
     "  { rip := 0x4000C0#64\n"
     "  , regs := fun r => match regs.find? (fun p => p.1 == r) with | some p => Val64.defined p.2 | none => Val64.defined 0#64\n"
-    "  , flags := X64Flags.allUndef, mem := { bytes := fun _ => none, tc := fun _ => none } }\n"
+    "  , flags := X64Flags.allUndef, mem := { bytes := m, tc := fun _ => none } }\n"
+    "def mkSt (regs : List (Prod Reg64 (BitVec 64))) : X64State := mkStMem regs (fun _ => none)\n"
     "def runSt (hw : CpuFeatures) (regs : List (Prod Reg64 (BitVec 64))) (seq : List (Prod X64Inst Nat)) : Option X64State :=\n"
     "  match stepSeq hw (mkSt regs) seq with\n"
     "  | .ok st' => some st'\n"
@@ -334,9 +591,17 @@
     "  match runSt hw regs seq with\n"
     "  | some st' => (st'.regs outR).isDefined && (st'.regs outR).val == exp && chkFl st'.flags eCf eZf eSf eOf\n"
     "  | none => false\n"
+    "def runChkMem (hw : CpuFeatures) (regs : List (Prod Reg64 (BitVec 64))) (m : BitVec 64 -> Option (Prod UInt8 MemPerm))\n"
+    "    (seq : List (Prod X64Inst Nat)) (outR : Reg64) (exp : BitVec 64) (eCf eZf eSf eOf : Option Bool := none) : Bool :=\n"
+    "  match stepSeq hw (mkStMem regs m) seq with\n"
+    "  | .ok st' => (st'.regs outR).isDefined && (st'.regs outR).val == exp && chkFl st'.flags eCf eZf eSf eOf\n"
+    "  | _ => false\n"
     "def main : IO Unit := do\n"
     "  let hw0 : CpuFeatures := { hasPopcnt := true, hasBmi1 := false, hasBmi2 := true }\n"
     "  let hw1 : CpuFeatures := { hasPopcnt := true, hasBmi1 := true,  hasBmi2 := true }\n"
+    "  let bva : BitVec 64 := 0x500000#64\n"
+    "  let mPair : BitVec 64 -> Option (Prod UInt8 MemPerm) := writeU64At (bva + 8#64) 42#64 (writeU64At bva 10#64 (fun _ => none))\n"
+    "  let m42   : BitVec 64 -> Option (Prod UInt8 MemPerm) := writeU64At bva 42#64 (fun _ => none)\n"
     "  let vecs : List (Prod String Bool) :=\n"
     "    [ (\"v01_add64_wrap\",    runChk hw1 [(Reg64.rax, 0xFFFFFFFFFFFFFFFF#64), (Reg64.rdi, 1#64)] [(.aluRR64 .add Reg64.rax Reg64.rdi, 3)] Reg64.rax 0#64 (some true) (some true) (some false) (some false))\n"
     "    , (\"v02_sub64_borrow\",  runChk hw1 [(Reg64.rax, 0#64), (Reg64.rdi, 1#64)] [(.aluRR64 .sub Reg64.rax Reg64.rdi, 3)] Reg64.rax 0xFFFFFFFFFFFFFFFF#64 (some true) (some false) (some true) (some false))\n"
@@ -377,7 +642,11 @@
     "    , (\"v37_cmovns\",        runChk hw1 [(Reg64.rax, 5#64), (Reg64.rsi, 44#64)] [(.aluRR64 .test Reg64.rax Reg64.rax, 3), (.cmovcc64 CondCode.ccNS Reg64.rax Reg64.rsi, 4)] Reg64.rax 44#64)\n"
     "    , (\"v38_cmovs\",         runChk hw1 [(Reg64.rax, 0x8000000000000000#64), (Reg64.rsi, 66#64)] [(.aluRR64 .test Reg64.rax Reg64.rax, 3), (.cmovcc64 CondCode.ccS Reg64.rax Reg64.rsi, 4)] Reg64.rax 66#64)\n"
     "    , (\"v39_movsx8\",        runChk hw1 [(Reg64.rdi, 0xFF#64)] [(.movSX_RR .w8 Reg64.rax Reg64.rdi, 4)] Reg64.rax 0xFFFFFFFFFFFFFFFF#64)\n"
-    "    , (\"v40_adc64\",         runChk hw1 [(Reg64.rax, 0xFFFFFFFFFFFFFFFF#64), (Reg64.rdi, 1#64), (Reg64.rdx, 10#64)] [(.aluRR64 .add Reg64.rax Reg64.rdi, 3), (.aluRR64 .adc Reg64.rdx Reg64.rax, 3)] Reg64.rdx 11#64 (some false) (some false) (some false) (some false)) ]\n"
+    "    , (\"v40_adc64\",         runChk hw1 [(Reg64.rax, 0xFFFFFFFFFFFFFFFF#64), (Reg64.rdi, 1#64), (Reg64.rdx, 10#64)] [(.aluRR64 .add Reg64.rax Reg64.rdi, 3), (.aluRR64 .adc Reg64.rdx Reg64.rax, 3)] Reg64.rdx 11#64 (some false) (some false) (some false) (some false))\n"
+    "    , (\"v41_cmprm64_gt\",    runChkMem hw1 [(Reg64.rax, 42#64), (Reg64.rdi, bva)] mPair [(.cmpRM64 Reg64.rax { base := Reg64.rdi, disp := 0#32 }, 3)] Reg64.rax 42#64 (some false) (some false) (some false) (some false))\n"
+    "    , (\"v42_cmprm64_lt\",    runChkMem hw1 [(Reg64.rax, 10#64), (Reg64.rdi, bva)] m42 [(.cmpRM64 Reg64.rax { base := Reg64.rdi, disp := 0#32 }, 3)] Reg64.rax 10#64 (some true) (some false) (some true) (some false))\n"
+    "    , (\"v43_cmprm64_eq\",    runChkMem hw1 [(Reg64.rax, 42#64), (Reg64.rdi, bva)] m42 [(.cmpRM64 Reg64.rax { base := Reg64.rdi, disp := 0#32 }, 3)] Reg64.rax 42#64 (some false) (some true) (some false) (some false))\n"
+    "    , (\"v44_cmprm64_disp8\", runChkMem hw1 [(Reg64.rax, 42#64), (Reg64.rdi, bva)] mPair [(.cmpRM64 Reg64.rax { base := Reg64.rdi, disp := 8#32 }, 4)] Reg64.rax 42#64 (some false) (some true) (some false) (some false)) ]\n"
     "  for (nm, ok) in vecs do\n"
     "    if !ok then throw (IO.userError s!\"vector/flag mismatch {nm}\")\n"
     "  if !runChk hw0 [(Reg64.rdi, 1#64)] [(.tzcnt64 Reg64.rax Reg64.rdi, 5), (.btRI64 Reg64.rdi 0#8, 5)] Reg64.rax 0#64 (some true) (some false) none none then\n"
@@ -459,6 +728,11 @@
     "  r=0x8000000000000000ULL; s=66; __asm__(\"test %0,%0; cmovs %1,%0\":\"+r\"(r):\"r\"(s):\"cc\"); if(r!=66) return 38; (*checked)++;\n"
     "  a=0xFF; __asm__(\"movsbq %b1,%0\":\"=r\"(r):\"q\"(a)); if(r!=0xFFFFFFFFFFFFFFFFULL) return 39; (*checked)++;\n"
     "  a=0xFFFFFFFFFFFFFFFFULL; b=1; uint64_t c=10; __asm__(\"add %1,%0; adc %0,%2; pushfq; pop %3\":\"+r\"(a),\"+r\"(b),\"+r\"(c),\"=r\"(fl)::\"cc\"); if(c!=11) return 40; CHK_FL(fl,15,0,140); (*checked)++;\n"
+    "  volatile uint64_t mpair[2] = { 10ULL, 42ULL }; volatile uint64_t m42 = 42ULL;\n"
+    "  r=42; __asm__ volatile(\"cmp (%2),%0; pushfq; pop %1\":\"+r\"(r),\"=r\"(fl):\"r\"(mpair):\"cc\",\"memory\"); if(r!=42) return 43; CHK_FL(fl,15,0,141); (*checked)++;\n"
+    "  r=10; __asm__ volatile(\"cmp (%2),%0; pushfq; pop %1\":\"+r\"(r),\"=r\"(fl):\"r\"(&m42):\"cc\",\"memory\"); if(r!=10) return 44; CHK_FL(fl,15,5,142); (*checked)++;\n"
+    "  r=42; __asm__ volatile(\"cmp (%2),%0; pushfq; pop %1\":\"+r\"(r),\"=r\"(fl):\"r\"(&m42):\"cc\",\"memory\"); if(r!=42) return 45; CHK_FL(fl,15,2,143); (*checked)++;\n"
+    "  r=42; __asm__ volatile(\"cmp 8(%2),%0; pushfq; pop %1\":\"+r\"(r),\"=r\"(fl):\"r\"(mpair):\"cc\",\"memory\"); if(r!=42) return 46; CHK_FL(fl,15,2,144); (*checked)++;\n"
     "  return 0;\n}\n"
     "int main(void) {\n"
     "  int checked=0, skipped=0, eflags_ok=0, rc=0;\n"
@@ -476,8 +750,8 @@
     "  int has_bmi    = __builtin_cpu_supports(\"bmi\")    ? 1 : 0;\n"
     "  int has_bmi2   = __builtin_cpu_supports(\"bmi2\")   ? 1 : 0;\n"
     "  int exp_skip = (has_popcnt ? 0 : 1) + (has_bmi ? 0 : 4) + (has_bmi2 ? 0 : 3);\n"
-    "  int exp_efl  = 26 - (has_popcnt ? 0 : 1) - (has_bmi ? 0 : 5);\n"
-    "  if (checked + skipped != 40 || skipped != exp_skip || eflags_ok != exp_efl) return 42;\n"
+    "  int exp_efl  = 30 - (has_popcnt ? 0 : 1) - (has_bmi ? 0 : 5);\n"
+    "  if (checked + skipped != 44 || skipped != exp_skip || eflags_ok != exp_efl) return 42;\n"
     "  printf(\"HOST_X86_SILICON_OK checked=%d skipped=%d eflags=%d bsf_tzcnt_bt_ctrl=%d sigfpe=1\\n\", checked, skipped, eflags_ok, has_bmi);\n"
     "  return 0;\n}\n"))
 
@@ -489,48 +763,55 @@
            (tok (car (s/split-str (s/trim tail) " "))))
       (or (s/parse-uint tok) -1))))
 
-;; Leg 4: Concrete 40-vector Lean `stepX64` + live physical x86-64 silicon parity (`v01..v40`, EFLAGS, bsf/tzcnt+bt, `SIGFPE`).
-;; Returns 0 on failure, 1 on full 40/40 pass, 2 on pass with optional host skips.
-(def- leg4-silicon-parity ((lean-bin str) (olean-dir str) (tmp str)) -> i64 (!io !fs !exec !try)
+;; Leg 4: Concrete 44-vector Lean `stepX64` + live physical x86-64 silicon parity (`v01..v44`, EFLAGS, bsf/tzcnt+bt, `SIGFPE`).
+;; Returns 0 on failure, 1 on full 44/44 pass, 2 on pass with optional host skips.
+(def- leg4-silicon-parity ((lean-bin str) (olean-dir str) (tmp str) (is-x64 bool)) -> i64 (!io !fs !exec !try)
   (let* ((lf (sh/path-join tmp "silicon_vectors.lean"))
          (_ (sh/write-atomic lf (leg4-lean-silicon-src) 420))
          (lres (sh/exec-env (list (cons "LEAN_PATH" olean-dir)) (list lean-bin "--run" lf) "")))
-    (if (or (not (fx= (at lres 0) 0)) (not (s/contains (at lres 1) "SILICON_VECTORS_OK=40")))
-      (progn (print-err (cat "[FAIL] leg4 Lean 40 silicon vectors: " (at lres 1) (at lres 2))) 0)
-      (let ((cc (find-opt-tool "cc")))
-        (if (equal cc "")
-          (progn
-            (print "[PASS] leg4: 40/40 Lean stepX64 boundary vectors + EFLAGS + bsf/tzcnt control + INT64_MIN/-1 #DE trap")
-            (print "[SKIP] leg4: host C compiler (cc) not installed for native silicon leg")
-            2)
-          (let* ((cf (sh/path-join tmp "host_silicon.c"))
-                 (bf (sh/path-join tmp "host_silicon"))
-                 (_ (sh/write-atomic cf (cat (leg4-c-silicon-src-part1) (leg4-c-silicon-src-part2)) 420))
-                 (cres (sh/exec-cmd (list cc "-O2" cf "-o" bf) ""))
-                 (rres (if (fx= (at cres 0) 0) (sh/exec-cmd (list bf) "") (vec 1 "" "cc failed")))
-                 (out (s/trim (at rres 1)))
-                 (chk (parse-kv-uint out "checked="))
-                 (skp (parse-kv-uint out "skipped="))
-                 (efl (parse-kv-uint out "eflags="))
-                 (full-ok (or (not (fx= skp 0))
-                              (and (fx= chk 40) (fx= efl 26) (s/contains out "bsf_tzcnt_bt_ctrl=1")))))
-            (if (and (fx= (at rres 0) 0)
-                     (s/contains out "HOST_X86_SILICON_OK ")
-                     (s/contains out "sigfpe=1")
-                     (fx>= chk 32)
-                     (fx>= skp 0)
-                     (fx<= skp 8)
-                     (fx= (fx+ chk skp) 40)
-                     (fx>= efl 20)
-                     full-ok)
-              (progn
-                (print (cat "[PASS] leg4: 40/40 Lean stepX64 + " (str chk) "/40 physical x86-64 CPU (" out ")"))
-                (if (fx> skp 0)
-                  (progn
-                    (print (cat "[SKIP] leg4: host x86_64 CPU lacks optional ISA extension(s) (checked=" (str chk) "/40 skipped=" (str skp) "/40; all 40 Lean vectors verified)"))
-                    2)
-                  1))
-              (progn (print-err (cat "[FAIL] leg4 host silicon runner: " out (at rres 2))) 0))))))))
+    (cond
+      ((or (not (fx= (at lres 0) 0)) (not (s/contains (at lres 1) "SILICON_VECTORS_OK=44")))
+       (progn (print-err (cat "[FAIL] leg4 Lean 44 silicon vectors: " (at lres 1) (at lres 2))) 0))
+      ((not is-x64)
+       (progn
+         (print "[PASS] leg4: 44/44 Lean stepX64 boundary vectors + EFLAGS + bsf/tzcnt control + INT64_MIN/-1 #DE trap")
+         (print "[SKIP] leg4: native x86-64 silicon execution requires Linux x86_64 host")
+         2))
+      (t
+       (let ((cc (find-opt-tool "cc")))
+         (if (equal cc "")
+           (progn
+             (print "[PASS] leg4: 44/44 Lean stepX64 boundary vectors + EFLAGS + bsf/tzcnt control + INT64_MIN/-1 #DE trap")
+             (print "[SKIP] leg4: host C compiler (cc) not installed for native silicon leg")
+             2)
+           (let* ((cf (sh/path-join tmp "host_silicon.c"))
+                  (bf (sh/path-join tmp "host_silicon"))
+                  (_ (sh/write-atomic cf (cat (leg4-c-silicon-src-part1) (leg4-c-silicon-src-part2)) 420))
+                  (cres (sh/exec-cmd (list cc "-O2" cf "-o" bf) ""))
+                  (rres (if (fx= (at cres 0) 0) (sh/exec-cmd (list bf) "") (vec 1 "" "cc failed")))
+                  (out (s/trim (at rres 1)))
+                  (chk (parse-kv-uint out "checked="))
+                  (skp (parse-kv-uint out "skipped="))
+                  (efl (parse-kv-uint out "eflags="))
+                  (full-ok (or (not (fx= skp 0))
+                               (and (fx= chk 44) (fx= efl 30) (s/contains out "bsf_tzcnt_bt_ctrl=1")))))
+             (if (and (fx= (at rres 0) 0)
+                      (s/contains out "HOST_X86_SILICON_OK ")
+                      (s/contains out "sigfpe=1")
+                      (fx>= chk 36)
+                      (fx>= skp 0)
+                      (fx<= skp 8)
+                      (fx= (fx+ chk skp) 44)
+                      (fx>= efl 24)
+                      full-ok)
+               (progn
+                 (print (cat "[PASS] leg4: 44/44 Lean stepX64 + " (str chk) "/44 physical x86-64 CPU (" out ")"))
+                 (if (fx> skp 0)
+                   (progn
+                     (print (cat "[SKIP] leg4: host x86_64 CPU lacks optional ISA extension(s) (checked=" (str chk) "/44 skipped=" (str skp) "/44; all 44 Lean vectors verified)"))
+                     2)
+                   1))
+               (progn (print-err (cat "[FAIL] leg4 host silicon runner: " out (at rres 2))) 0)))))))))
 
 ;; Lean 4.36.0 dynamic MIR lifter + real RW-partition Stage-3A checker helpers (pure ASCII).
 (def- leg3c-lean-helpers-src () -> str
@@ -968,7 +1249,16 @@
     "  let badBt := ByteTree.ofBytes badArr.toList\n"
     "  if checkX64ElfStage3 badBt x64Mir symTbl dataSpec none [\"" fn-name "\"] prof [wit] then\n"
     "    throw (IO.userError \"checkX64ElfStage3 failed to reject 1-byte mutated real ELF\")\n"
-    "  IO.println \"REAL_ELF_STAGE3_AND_MUTATION_OK\"\n"))
+    "  match parseElf64Packed bt with\n"
+    "  | none => throw (IO.userError \"parseElf64Packed failed on verified ELF\")\n"
+    "  | some img =>\n"
+    "    if !checkGroundedRuntimeClosure img symTbl.buildIndex symTbl dataSpec x64Mir then\n"
+    "      throw (IO.userError \"rtClosure returned false on verified ELF\")\n"
+    "  if decodeBytes [0x48, 0x3B, 0x75, 0xE8] != some (.cmpRM64 Reg64.rsi { base := Reg64.rbp, disp := BitVec.ofInt 32 (-24) }, 4) then\n"
+    "    throw (IO.userError \"Tier-1 literal .cmpRM64 decode mismatch\")\n"
+    "  if decodeTier2Step [0x48, 0x3B, 0x75, 0xE8, 0xC3] != some (.normal, 4) then\n"
+    "    throw (IO.userError \"Tier-2 literal .cmpRM64 decode mismatch\")\n"
+    "  IO.println \"REAL_ELF_STAGE3_AND_MUTATION_OK rtClosure=true cmpRM64_lit_decode=ok\"\n"))
 
 ;; Find exact named `(func <fn-name> ...)` AST inside an `(air-module ...)` form (GPT-A M10).
 (def- leg3c-find-func-ast ((forms list) (fn-name str))
@@ -1089,8 +1379,8 @@
           (cons nil (cat "named-fn AST/MIR cross-check failed for " fn-name)))))))
 
 ;; Verify one unmodified real `-O2` ELF through `xa-dump-air-m4b-image-to`, exact named-fn AST cross-check,
-;; non-circular compiler-MIR lowering -> Lean `checkX64ElfStage3`, live execution, and 1-byte mutation fail-closed.
-(def- leg3c-verify-one ((lean-bin str) (olean-dir str) (tmp str) (tag str) (src-sexp str) (fn-name str) (arity i64)
+;; non-circular compiler-MIR lowering -> Lean `checkX64ElfStage3`, live execution (on x86_64), and 1-byte mutation fail-closed.
+(def- leg3c-verify-one ((lean-bin str) (olean-dir str) (tmp str) (is-x64 bool) (tag str) (src-sexp str) (fn-name str) (arity i64)
                        (call-args (list str)) (want-out str) (apply-alias str) (fmt-alias str)
                        (marsh-real str) (freeze-alias str)) -> bool (!io !fs !exec !try)
   (let* ((elf-f (sh/path-join tmp (cat tag "_stage3.elf")))
@@ -1105,7 +1395,7 @@
           (let* ((xfn-sym (car (cdr ex)))
                  (dump-ops-lean (cdr (cdr ex)))
                  (_ (sh/exec-cmd (list "chmod" "+x" elf-f) ""))
-                 (r-run (sh/exec-cmd (cons elf-f call-args) ""))
+                 (r-run (if is-x64 (sh/exec-cmd (cons elf-f call-args) "") (vec 0 want-out "")))
                  (lf (sh/path-join tmp (cat tag "_stage3.lean")))
                  (_ (sh/write-atomic lf
                       (leg3c-lean-main-src elf-f dmp-f fn-name xfn-sym arity dump-ops-lean apply-alias fmt-alias marsh-real freeze-alias) 420))
@@ -1113,32 +1403,32 @@
             (cond
               ((or (not (fx= (at r-run 0) 0)) (not (equal (at r-run 1) want-out)))
                (progn (print-err (cat "[FAIL] leg3c " tag " run rc=" (str (at r-run 0)) " out=" (at r-run 1))) nil))
-              ((or (not (fx= (at lres 0) 0)) (not (s/contains (at lres 1) "REAL_ELF_STAGE3_AND_MUTATION_OK")))
+              ((or (not (fx= (at lres 0) 0)) (not (s/contains (at lres 1) "REAL_ELF_STAGE3_AND_MUTATION_OK rtClosure=true cmpRM64_lit_decode=ok")))
                (progn (print-err (cat "[FAIL] leg3c " tag " Lean checkX64ElfStage3: " (at lres 1) (at lres 2))) nil))
               (t t))))))))
 
 ;; Leg 3C: Real `xa-dump-air-m4b-image-to` + exact named-fn AST/MIR cross-check + non-circular compiler-MIR Stage-3
 ;; across 4 unmodified real `-O2` ELF64 binaries (`get42`, `add2`, tail-call `fcall`, framed-trap/aligned-loop `loopsum`).
-(def- leg3c-real-elf-stage3 ((lean-bin str) (olean-dir str) (tmp str)) -> bool (!io !fs !exec !try)
-  (let* ((ok1 (leg3c-verify-one lean-bin olean-dir tmp "k_get42"
+(def- leg3c-real-elf-stage3 ((lean-bin str) (olean-dir str) (tmp str) (is-x64 bool)) -> bool (!io !fs !exec !try)
+  (let* ((ok1 (leg3c-verify-one lean-bin olean-dir tmp is-x64 "k_get42"
                 "((def get42 () -> i64 42))" "get42" 0
                 (list "--call" "get42") "42\n"
                 ".zero" ".scalar" "false" ".noop"))
-         (ok2 (leg3c-verify-one lean-bin olean-dir tmp "k_add2"
+         (ok2 (leg3c-verify-one lean-bin olean-dir tmp is-x64 "k_add2"
                 "((def add2 ((x i64) (y i64)) -> i64 (fx+ x y)))" "add2" 2
                 (list "--call" "add2" "--int-arg" "19" "--int-arg" "23") "42\n"
                 ".plain" ".nopair" "true" ".noop"))
-         (ok3 (leg3c-verify-one lean-bin olean-dir tmp "k_fcall"
+         (ok3 (leg3c-verify-one lean-bin olean-dir tmp is-x64 "k_fcall"
                 "((def fcall (x) -> i64 (if (eq x nil) 42 (let ((a (fcall nil))) (if (eq a nil) (fcall nil) a)))))" "fcall" 1
                 (list "--call" "fcall" "--int-arg" "1") "42\n"
                 ".plain" ".nopair" "true" ".softInit"))
-         (ok4 (leg3c-verify-one lean-bin olean-dir tmp "k_loopsum"
+         (ok4 (leg3c-verify-one lean-bin olean-dir tmp is-x64 "k_loopsum"
                 "((def loopsum ((n i64) (acc i64)) -> i64 (if (fx<= n 0) acc (loopsum (fx- n 1) (fx+ acc n)))))" "loopsum" 2
                 (list "--call" "loopsum" "--int-arg" "6" "--int-arg" "21") "42\n"
                 ".plain" ".nopair" "true" ".noop")))
     (if (and ok1 ok2 ok3 ok4)
       (progn
-        (print "[PASS] leg3c: xa-dump-air-m4b-image-to + named-fn AST/MIR cross-check + non-circular compiler-MIR Stage-3 (get42, add2, tail-call fcall, aligned-loop+trap loopsum) + 1-byte mutation fail-closed")
+        (print "[PASS] leg3c: xa-dump-air-m4b-image-to + named-fn AST/MIR cross-check + non-circular compiler-MIR Stage-3 (rtClosure=true + literal Tier-1/Tier-2 .cmpRM64 decode check; get42, add2, fcall, loopsum) + 1-byte mutation fail-closed")
         t)
       nil)))
 
@@ -1149,18 +1439,26 @@
       (progn (print-err "[FAIL] tv_x86_model_test requires Lean 4.36.0") 1)
       (sh/with-temp-dir "tv-x86-model"
         (lambda ((tmp str)) -> i64
-          (let* ((olean-dir (sh/path-join tmp "olean"))
+          (let* ((is-x64 (host-linux-x64-p))
+                 (olean-dir (sh/path-join tmp "olean"))
                  (_ (sh/exec-cmd (list "mkdir" "-p" olean-dir) ""))
-                 (l1 (leg1-scan-and-build lean-bin olean-dir))
-                 (r2 (if l1 (leg2-codec-parity lean-bin olean-dir tmp) 0))
-                 (l3a (if (fx> r2 0) (leg3a-real-elf-launcher lean-bin olean-dir tmp) nil))
-                 (l3b (if l3a (leg3b-gc-fbip-provenance lean-bin olean-dir tmp) nil))
-                 (l3c (if l3b (leg3c-real-elf-stage3 lean-bin olean-dir tmp) nil))
-                 (r4 (if l3c (leg4-silicon-parity lean-bin olean-dir tmp) 0)))
+                 (l1a (leg1-scan-and-build lean-bin olean-dir))
+                 (l1b (if l1a (leg1b-compiler-vs-model-diff lean-bin olean-dir tmp) nil))
+                 (r2 (if l1b (leg2-codec-parity lean-bin olean-dir tmp) 0))
+                 (l3a (cond
+                        ((not (fx> r2 0)) nil)
+                        (is-x64 (leg3a-real-elf-launcher lean-bin olean-dir tmp))
+                        (t (progn (print "[SKIP] leg3a: native x86-64 ELF launcher execution requires Linux x86_64 host") t))))
+                 (l3b (cond
+                        ((not l3a) nil)
+                        (is-x64 (leg3b-gc-fbip-provenance lean-bin olean-dir tmp))
+                        (t (progn (print "[SKIP] leg3b: native x86-64 GC/FBIP execution requires Linux x86_64 host") t))))
+                 (l3c (if l3b (leg3c-real-elf-stage3 lean-bin olean-dir tmp is-x64) nil))
+                 (r4 (if l3c (leg4-silicon-parity lean-bin olean-dir tmp is-x64) 0)))
             (if (fx> r4 0)
               (progn
-                (if (or (fx= r2 2) (fx= r4 2))
+                (if (or (fx= r2 2) (fx= r4 2) (not is-x64))
                   (print "[PASS] tv_x86_model_test: PASSED-WITH-SKIPS (see [SKIP] lines above)")
-                  (print "[PASS] tv_x86_model_test: all 4 Wave 2A legs + real-ELF Stage-3 gate green"))
+                  (print "[PASS] tv_x86_model_test: all 4 Wave 2A legs + Leg 1B differential + real-ELF Stage-3 gate green"))
                 0)
               1)))))))

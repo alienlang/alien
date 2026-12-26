@@ -6,6 +6,18 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Extended the clean-room Lean 4.36.0 x86-64 translation validation model to 108 Tier-1 opcodes by adding
+  `cmpRM64` (`0x3B` reg-mem 64-bit compare across all 7 disp0/disp8/disp32/SIB/REX forms, with non-equal,
+  equality, and nonzero-displacement semantic theorems plus positive/negative mutants) and upgraded
+  `X64{Syntax,Decode,Encode,Sem,Bridge}.lean` from `debt:unbound-tv` to `pinned-model`
+  (`pinned:tv_x86_model_test`) via [`tests/tv/tv_x86_model_test.aln`](../tests/tv/tv_x86_model_test.aln) wired
+  unconditionally into `make verify-tv-x86` (Leg 1B live `xa-emit-elf-packed` compiler-vs-model differential
+  with 3 byte-mutation + swapped-operand + equal + nonzero-displacement controls, Leg 2 52 pos / 8 neg + 7/7
+  `objdump`, Leg 3C `rtClosure=true` + literal Tier-1/Tier-2 `.cmpRM64` decode check, and Leg 4 44-vector physical x86-64 CPU parity
+  with 30 EFLAGS checks). Added x86-64 `as --64` / `objdump` capability preflight directly inside
+  `tools/ir_verify/xa_irv_core.aln` across every candidate binary path in search order so broken or non-x86-64
+  binaries fall through to working tools on `PATH` and non-x86-64 hosts skip only the binutils comparison leg
+  while still running all binutils-independent byte checks.
 - **x86-64 Adler-32 NMAX chunk caps:** Raised `rt_adler32_hw` outer-loop modulo-65521 deferral caps to provable unsigned 32-bit NMAX limits (VNNI 48 -> 86, AVX2 128 -> 173, SSSE3 128 -> 347), lifting AVX-512 VNNI throughput +15.4% at 64 KiB (+13.5% at 1 MiB) and SSSE3 +10.0% with +0 B code size.
 - **Training arena C diet:** Deleted the dead internal `at_arena_manifest.h` C wrappers. The Typed Alien-S arena leaves already own the 672-byte sublayout bundle and the engine calls them directly, while the public training header now carries the `AtConfig` and `AtArenaPlan` layout assertions itself. A focused Alien test pins every bundle field offset and the small-config plan.
 - **C test programs in Alien:** The packed-PTX codec checks and the AlienDW-GPU header checks now run as Alien host programs

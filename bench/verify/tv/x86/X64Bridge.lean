@@ -1,6 +1,5 @@
--- @alien-proof: design-model-only
--- This file does not detect regressions in shipped .aln code.
--- Tests under tests/tv/ run its definitions on real compiler output. That is a separate check, not one made here.
+-- @alien-proof: pinned-model
+-- @alien-diff-harness: tests/tv/tv_x86_model_test.aln
 /-
   Alien Translation Validation: Layer-3A Concrete x86-64 ELF64 Stage-3 Bridge
   ===========================================================================
@@ -458,7 +457,7 @@ private inductive StackCtrl where
 @[inline] private def isCanonicalStackAlignMask32 (imm : BitVec 32) : Bool :=
   imm == 0xFFFFFFF8#32 || imm == 0xFFFFFFF0#32 || imm == 0xFFFFFFE0#32 || imm == 0xFFFFFFC0#32
 
-/-- Exhaustive `O(1)` stack-effect classifier over ALL 107 Tier-1 `X64Inst` constructors (Claude M-1,
+/-- Exhaustive `O(1)` stack-effect classifier over ALL 108 Tier-1 `X64Inst` constructors (Claude M-1,
     GPT H1, Claude LOW-2, Claude LOW-3). -/
 private def stackOpOfInst : X64Inst → StackOp
   | .pushReg _ | .pushImm8 _ | .pushImm32 _ => .push8
@@ -534,7 +533,7 @@ private def stackOpOfInst : X64Inst → StackOp
   | .leaSIB64 d m | .leaSIB32 d m =>
     if d == Reg64.rbp && m.base == Reg64.rsp then .taintRbp else regWriteStackOp d
   | .movRipStore _ _ | .testRI8 _ _ | .testRI32 _ _ | .cqo | .div32 _
-  | .cmpRipRM _ _ | .cmpRipMR _ _
+  | .cmpRM64 _ _ | .cmpRipRM _ _ | .cmpRipMR _ _
   | .cmpMI64_i8 _ _ | .cmpMI64_i32 _ _ | .cmpMI32_i8 _ _ | .cmpMI32_i32 _ _
   | .cmpMI16_i8 _ _ | .cmpMI16_i16 _ _ | .cmpMI8 _ _
   | .btRR64 _ _ | .btRI64 _ _ | .gsCmpStk _ | .gsStore64 _ _ | .gsStoreImm64 _ _
@@ -1167,7 +1166,7 @@ private def checkWrSlowInst : X64Inst → Bool
     | .div | .idiv => false
   | .cqo => true
   -- Read-only compares, bit tests, internal conditional/direct branches, return, alignment NOPs
-  | .testRI8 _ _ | .testRI32 _ _ | .cmpRipRM _ _ | .cmpRipMR _ _
+  | .testRI8 _ _ | .testRI32 _ _ | .cmpRM64 _ _ | .cmpRipRM _ _ | .cmpRipMR _ _
   | .cmpMI64_i8 _ _ | .cmpMI64_i32 _ _ | .cmpMI32_i8 _ _ | .cmpMI32_i32 _ _
   | .cmpMI16_i8 _ _ | .cmpMI16_i16 _ _ | .cmpMI8 _ _
   | .btRR64 _ _ | .btRI64 _ _ | .gsCmpStk _
@@ -2188,7 +2187,7 @@ private def stepInitNonTerm (initDataIdx : InitDataIndex) (pc : BitVec 64) (len 
     | .div | .idiv => none
   | .div32 _ => none
   -- Read-only compares, bit tests, alignment NOPs
-  | .testRI8 _ _ | .testRI32 _ _ | .cmpRipRM _ _ | .cmpRipMR _ _
+  | .testRI8 _ _ | .testRI32 _ _ | .cmpRM64 _ _ | .cmpRipRM _ _ | .cmpRipMR _ _
   | .cmpMI64_i8 _ _ | .cmpMI64_i32 _ _ | .cmpMI32_i8 _ _ | .cmpMI32_i32 _ _
   | .cmpMI16_i8 _ _ | .cmpMI16_i16 _ _ | .cmpMI8 _ _
   | .btRR64 _ _ | .btRI64 _ _ | .gsCmpStk _ | .nop _ => some st
@@ -2394,7 +2393,7 @@ def stepFlagDef (m : FlagMask) (ins : X64Inst) : FlagMask :=
     match op with
     | .or_ | .and_ | .xor_ => flagMaskLogic
     | _ => FlagMask.all
-  | .cmpRipRM .. | .cmpRipMR ..
+  | .cmpRM64 .. | .cmpRipRM .. | .cmpRipMR ..
   | .cmpMI64_i8 .. | .cmpMI64_i32 .. | .cmpMI32_i8 .. | .cmpMI32_i32 ..
   | .cmpMI16_i8 .. | .cmpMI16_i16 .. | .cmpMI8 ..
   | .addRI32_i8 .. | .addRI32_i32 ..
@@ -2742,7 +2741,7 @@ def x64ReadsReg (r : Reg64) (ins : X64Inst) : Bool :=
   | .leaRM64 _ a | .leaRM32 _ a | .movMI64 a _
   | .cmpMI64_i8 a _ | .cmpMI64_i32 a _ | .cmpMI32_i8 a _ | .cmpMI32_i32 a _
   | .cmpMI16_i8 a _ | .cmpMI16_i16 a _ | .cmpMI8 a _ => a.base == r
-  | .movMR64 a s | .movMR32 a s | .movMR16 a s | .movMR8 a s => a.base == r || s == r
+  | .movMR64 a s | .movMR32 a s | .movMR16 a s | .movMR8 a s | .cmpRM64 s a => a.base == r || s == r
   | .movSIBLoad64 _ a | .movSIBLoad32 _ a | .movZX8SIB64 _ a | .movZX16SIB64 _ a
   | .movSXDSIB64 _ a | .leaSIB64 _ a | .leaSIB32 _ a => a.base == r || a.idx == r
   | .movSIBStore64 a s | .movSIBStore32 a s | .movSIBStore8 a s | .aluIdxMR64 _ a s =>
@@ -7290,7 +7289,7 @@ private theorem stepX64_congr_flags (hw : CpuFeatures) (ins : X64Inst) (len : Na
     | _ => exact resEqOn_refl _ _ _
   | aluRI64_i8 _ _ _ | aluRI64_i32 _ _ _ | testRI8 _ _ | testRI32 _ _
   | imulRR64 _ _ | imulRRI64_i8 _ _ _ | imulRRI64_i32 _ _ _
-  | aluIdxMR64 _ _ _ | cmpRipRM _ _ | cmpRipMR _ _
+  | aluIdxMR64 _ _ _ | cmpRM64 _ _ | cmpRipRM _ _ | cmpRipMR _ _
   | cmpMI64_i8 _ _ | cmpMI64_i32 _ _ | cmpMI32_i8 _ _ | cmpMI32_i32 _ _
   | cmpMI16_i8 _ _ | cmpMI16_i16 _ _ | cmpMI8 _ _
   | aluRR32 _ _ _ | addRI32_i8 _ _ | addRI32_i32 _ _ | andRI32_i8 _ _ | andRI32_i32 _ _
@@ -7657,6 +7656,15 @@ private theorem stepX64_congr_r11 (hw : CpuFeatures) (ins : X64Inst) (len : Nat)
       · cases mem.readU64 _ _ with
         | error _ => rfl
         | ok _ => dsimp only; cases mem.writeBytes _ _ _ <;> first | rfl | exact hSame _ _ _
+  | cmpRM64 r a =>
+    obtain ⟨hbF, hrF⟩ := hOrF _ _ hNoR11
+    have hb := hNe a.base hbF; have hr := hNe r hrF
+    dsimp only [stepX64, evalBaseDisp]; simp only [hb, hr]
+    cases (regs2 r).isDefined <;> simp only [↓reduceIte, Bool.not_true, Bool.not_false, Bool.false_eq_true]
+    · trivial
+    · cases (regs2 a.base).isDefined <;> simp only [↓reduceIte, Bool.false_eq_true]
+      · trivial
+      · cases mem.readU64 _ _ <;> first | rfl | exact hSame _ _ _
   | cmpRipRM r _ | cmpRipMR _ r =>
     have hr := hNe r hNoR11; dsimp only [stepX64]; simp only [hr]
     cases (regs2 r).isDefined <;> simp only [↓reduceIte, Bool.not_true, Bool.not_false, Bool.false_eq_true]
@@ -8239,6 +8247,9 @@ theorem stepX64_no_ub (prof hw : CpuFeatures) (abs : BlockExecState) (ins : X64I
       cases st.mem.readU64 _ _ with
       | error _ => simp
       | ok _ => dsimp only; cases st.mem.writeBytes _ _ _ <;> simp
+    | cmpRM64 r a =>
+      dsimp only [stepX64]; rw [hAll r, hBD a]; simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+      cases st.mem.readU64 (isStackBase a.base) ((st.regs a.base).val + BitVec.signExtend 64 a.disp) <;> simp
     | cmpRipRM r _ | cmpRipMR _ r =>
       dsimp only [stepX64]; rw [hAll r]; simp only [Bool.not_true, Bool.false_eq_true, ↓reduceIte]
       cases st.mem.readU64 false _ <;> simp
@@ -9291,7 +9302,7 @@ private theorem stepX64_untouched_reg (hw : CpuFeatures) (ins : X64Inst) (len : 
     intro a b h; cases a <;> cases b <;> simp at h ⊢
   cases ins with
   | nop _ | pause | jmpRel8 _ | jmpRel32 _ | jmpReg _
-  | cmpRipRM _ _ | cmpRipMR _ _ | cmpMI64_i8 _ _ | cmpMI64_i32 _ _ | cmpMI32_i8 _ _ | cmpMI32_i32 _ _
+  | cmpRM64 _ _ | cmpRipRM _ _ | cmpRipMR _ _ | cmpMI64_i8 _ _ | cmpMI64_i32 _ _ | cmpMI32_i8 _ _ | cmpMI32_i32 _ _
   | cmpMI16_i8 _ _ | cmpMI16_i16 _ _ | cmpMI8 _ _
   | testRI8 _ _ | testRI32 _ _ | btRR64 _ _ | btRI64 _ _ | gsCmpStk _
   | movMR64 _ _ | movMR32 _ _ | movMR16 _ _ | movMR8 _ _ | movMI64 _ _
@@ -11683,7 +11694,7 @@ private theorem stepX64_untouched_rsp (hw : CpuFeatures) (ins : X64Inst) (len : 
   | pushReg _ | pushImm8 _ | pushImm32 _ | popReg _ | leave | callRel32 _ | callReg _ | ret =>
     exact False.elim hNotStk
   | nop _ | pause | jmpRel8 _ | jmpRel32 _ | jmpReg _
-  | cmpRipRM _ _ | cmpRipMR _ _ | cmpMI64_i8 _ _ | cmpMI64_i32 _ _ | cmpMI32_i8 _ _ | cmpMI32_i32 _ _
+  | cmpRM64 _ _ | cmpRipRM _ _ | cmpRipMR _ _ | cmpMI64_i8 _ _ | cmpMI64_i32 _ _ | cmpMI32_i8 _ _ | cmpMI32_i32 _ _
   | cmpMI16_i8 _ _ | cmpMI16_i16 _ _ | cmpMI8 _ _
   | testRI8 _ _ | testRI32 _ _ | btRR64 _ _ | btRI64 _ _ | gsCmpStk _
   | movMR64 _ _ | movMR32 _ _ | movMR16 _ _ | movMR8 _ _ | movMI64 _ _
