@@ -1237,13 +1237,16 @@
 ;; Buckets are dense indices plus one, never addresses or owning references. Capacity is a power of two.
 (def- xa-air-rt-w1s-sbin-routines ()
   '(
+    ;; Drop unmarked holds and return the live slab bytes. An emptied table is unmapped unless its capacity is 256..4096
+    ;; entries (at most 112 KiB), outside ACR actors: such a caller refills it at once, and the unmap would interrupt every
+    ;; pool worker.
     (parse-s "rt_w1s_sbin_sweep" ((tc i64)) (i64) (attrs noguard)
       "(routine \"rt_w1s_sbin_sweep\" ((tc i64)) -> (i64) (attrs noguard) (let
       ((tb i64 (load i64 (i64->ptr (+ tc 69648)) 0)) (lv i64 0)) (if (!= tb 0) (let
       ((ln i64 (load i64 (i64->ptr tb) 8)) (ep i64 (+ tb 16)) (i i64 0) (w i64 0)) (while (< i ln) (let
       ((mk i64 (loadx i64 (i64->ptr ep) i 8 0))) (if (!= (and mk 1) 0) (let ((m i64 (and mk -2)))
       (storex i64 (i64->ptr ep) w 8 0 m) (set! lv (+ lv (load i64 (i64->ptr m) 0))) (set! w (+ w 1)))
-      (call-void \"rt_w1s_slab_drop_tc\" tc mk))) (set! i (+ i 1))) (if (== w 0) (let
+      (call-void \"rt_w1s_slab_drop_tc\" tc mk))) (set! i (+ i 1))) (if (and (== w 0) (or (u> (- (load i64 (i64->ptr tb) 0) 256) 3840) (!= (load i64 (i64->ptr (+ tc 122888)) 0) 0))) (let
       ((tb2 i64 (call \"rt_w1s_sbin_bytes\" (load i64 (i64->ptr tb) 0)))) (store i64 (i64->ptr (+ tc 69648)) 0 0)
       (impl (apple (call-void \"rt_pal_munmap_raw\" tb tb2)) (portable (sys-void munmap tb tb2))))
       (progn (store i64 (i64->ptr tb) 8 w) (if (!= w ln) (call-void \"rt_w1s_sbin_reindex\" tb w))))
@@ -1329,9 +1332,63 @@
           (call-void "rt_w1s_sbin_mark_in" tab m))))
    ))
 
-;; Compact exact-size slab pool (<= 256 slabs / <= 72 MiB single-thread, --lib & Apple + 1 oversized slot <= 128 MiB / 193 MiB static multicore cap) aliased when arena slabs are unreachable.
+;; Compact exact-size slab pool (<= 64 distinct size groups, <= 2400 slabs / <= 72 MiB single-thread, --lib & Apple + 1 oversized slot <= 128 MiB / 193 MiB static multicore cap) aliased when arena slabs are unreachable.
 (def- xa-air-rt-w1s-slab-pool-noar ()
   '(
+    ;; Under the pool lock:
+    ;; mode 1: pop head slab (LIFO) of smallest group in [a, lim] (returns 0 on miss).
+    ;; mode 0: detach whole group of exact size a (keeps cnt/tot, decrements ngroups, returns 0 on miss).
+    ;; mode 2: (a=0, lim=-1) pop oldest tail slab (FIFO) of the last (oldest) group in O(1) via tail_same.
+    ;; mode 3: (a=0, lim=-1) detach entire last (oldest) group (decrements cnt/tot/ngroups).
+    (parse-s "rt_w1s_slab_pool_take" (($x7 a lim mode)) (i64) (attrs noguard no-tc)
+      "(routine \"rt_w1s_slab_pool_take\" (($x7 a lim mode)) -> (i64) (attrs noguard no-tc) (let
+      ((p ptr (i64->ptr (sym-addr \"rt_slab_pool\"))) ($x2 prev 0 cur 0 v 0 vp 0 bb -1 n 64)) (set! cur (load i64 p 24))
+      (while (and (!= cur 0) (!= n 0)) ($x9 (eb (load i64 (i64->ptr cur) 8))
+      ($x11 (and (u>= eb a) (u<= eb lim) (u< eb bb)) ($x10 v cur vp prev)
+      (if (!= lim -1) (set! bb eb)) (if (== eb a) (break))))
+      ($x10 prev cur cur (load i64 (i64->ptr cur) 0)) ($x24 n 1))
+      ($x14 (== v 0) 0) (let* ((q ptr (i64->ptr v)) ($x2 x (load i64 q 0) eb (load i64 q 8)))
+      (if (== mode 0) (progn ($x13 vp (store i64 p 24 x) (store i64 (i64->ptr vp) 0 x))
+      (store i64 p 32 (- (load i64 p 32) 1)) (store i64 q 0 0) (ret v)))
+      (if (== mode 3) (let ((c i64 v) (kc i64 0))
+      (while (!= c 0) ($x23 kc 1) (set! c (load i64 (i64->ptr c) 40)))
+      (store-rel i64 p 8 (- (load i64 p 8) kc)) (store-rel i64 p 16 (- (load i64 p 16) (* kc eb)))
+      (if (u> eb 37748736) (store i64 p 40 0))
+      ($x13 vp (store i64 p 24 x) (store i64 (i64->ptr vp) 0 x))
+      (store i64 p 32 (- (load i64 p 32) 1)) (store i64 q 0 0) (ret v)))
+      (store-rel i64 p 8 (- (load i64 p 8) 1)) (store-rel i64 p 16 (- (load i64 p 16) eb))
+      (if (u> eb 37748736) (store i64 p 40 0))
+      (if (== mode 2) (let ((t i64 (load i64 q 32)))
+      (if (== t v) (progn ($x13 vp (store i64 p 24 x) (store i64 (i64->ptr vp) 0 x))
+      (store i64 p 32 (- (load i64 p 32) 1)))
+      (let ((pr i64 (load i64 (i64->ptr t) 24))) (store i64 (i64->ptr pr) 40 0) (store i64 q 32 pr)))
+      ($x3 (i64->ptr t) 0 0 24 0 32 0 40 0) (ret t)))
+      (let ((s i64 (load i64 q 40)))
+      (if (!= s 0) (let ((sp ptr (i64->ptr s)))
+      ($x3 sp 0 x 24 0 32 (load i64 q 32)) (set! x s))
+      (store i64 p 32 (- (load i64 p 32) 1)))
+      ($x13 vp (store i64 p 24 x) (store i64 (i64->ptr vp) 0 x))
+      ($x3 q 0 0 24 0 32 0 40 0) (ret v)))))")
+    ;; Under the pool lock: put slab a (b bytes) at the head of its size group (MRU), enforcing <= 64 distinct size
+    ;; groups by evicting the oldest size group when a 65th distinct size arrives, then evicting oldest tail slabs
+    ;; (FIFO within the LRU group) until count <= 2400 and bytes fit within `cap` / `lim`. Returns slabs to unmap.
+    (parse-s "rt_w1s_slab_pool_put" (($x7 a b cap)) (i64) (attrs noguard no-tc)
+      "(routine \"rt_w1s_slab_pool_put\" (($x7 a b cap)) -> (i64) (attrs noguard no-tc) (let
+      ((p ptr (i64->ptr (sym-addr \"rt_slab_pool\"))) (q ptr (i64->ptr a)) ($x2 ev 0 lim (select (u> cap 134217728) cap 134217728)))
+      (if (u> b 134217728) (progn ($x3 q 0 0 8 b 24 0 32 0 40 0) (ret a)))
+      (if (== cap lim) (store i64 p 40 0)
+      ($x11 (u> b 37748736) (set! ev (call \"rt_w1s_slab_pool_take\" 37748737 lim 1)) (store i64 p 40 b)))
+      ($x9 (same (call \"rt_w1s_slab_pool_take\" b b 0))
+      (if (and (== same 0) (u>= (load i64 p 32) 64))
+      ($x9 (g (call \"rt_w1s_slab_pool_take\" 0 -1 3)) ($x11 (!= g 0) (store i64 (i64->ptr g) 0 ev) (set! ev g))))
+      (let ((tail i64 a))
+      ($x11 (!= same 0) (let ((sp ptr (i64->ptr same))) (set! tail (load i64 sp 32)) (store i64 sp 24 a) (store i64 sp 32 0)))
+      ($x3 q 0 (load i64 p 24) 8 b 24 0 32 tail 40 same)))
+      (store i64 p 24 a) (store i64 p 32 (+ (load i64 p 32) 1))
+      ($x9 (cnt (+ (load i64 p 8) 1) tot (+ (load i64 p 16) b)) (store-rel i64 p 8 cnt) (store-rel i64 p 16 tot)
+      (while (and (> cnt 1) (or (> cnt 2400) (u> tot lim) (u> (- tot (load i64 p 40)) cap)))
+      ($x9 (v (call \"rt_w1s_slab_pool_take\" 0 -1 2)) (store i64 (i64->ptr v) 0 ev)
+      ($x10 ev v cnt (load i64 p 8) tot (load i64 p 16))))) (ret ev)))")
     (parse-s "rt_w1s_slab_pool_op_noar" (($x7 op a b)) (i64) (attrs noguard no-tc)
       "(routine \"rt_w1s_slab_pool_op_noar\" (($x7 op a b)) -> (i64) (attrs noguard no-tc) (impl (windows
       (if (and (== op 0) (!= b 0)) ($x9 (m (sys mmap 0 a 3 34 -1 0)) (ret (if (or (<= m 0) (u> m -4096)) 0 (or m (shr b 1))))))
@@ -1344,31 +1401,28 @@
       ((mp ptr (i64->ptr a))) ($x11 (== (load i64 mp 16) 0) (let ((ot i64 (shr (load i64 mp 48) 8)))
       (if (and (u>= ot 16) (u<= ot (- b 56))) (store i64 mp (+ ot 48) 0)) (store i64 mp 48 0) (store i64 mp 56 0)))))
       (if
-      (or (== op 1) (and (!= (load-acq i64 p 8) 0) (or (== op 2) (u<= (- a 131072) 134086656)))) (progn
-      (while (or (!= (load-acq i64 p 0) 0) (!= (xchg i64 p 0 1) 0)) (spin-hint)) ($x8
-      (cnt (load i64 p 8) tot (load i64 p 16) hd (load i64 p 24)) ($x13 op ($x9 (prev 0 cur hd) (while (!= cur 0)
-      ($x9 (nxt (load i64 (i64->ptr cur) 0)) ($x11 (== (load i64 (i64->ptr cur) 8) a)
-      ($x13 prev (set! hd nxt) (store i64 (i64->ptr prev) 0 nxt)) ($x10 cnt (- cnt 1) tot (- tot a) res cur)
-      (break)) ($x10 prev cur cur nxt)))) (if (== op 1) ($x9 (cap 75497472 mcnt 256) (impl (static (if
-      (> (load-acq i64 (i64->ptr (sym-addr \"rt_pool_nworkers\")) 0) 0) (set! cap 202375168))) (portable (progn)))
-      (if (u> b 134217728)
-      (progn ($x3 (i64->ptr a) 0 0 8 b) (set! ev_h a)) (progn (while
-      (and (!= hd 0) (or (>= cnt mcnt) (u> (+ tot b) cap))) ($x9
-      (nxt (load i64 (i64->ptr hd) 0) eb (load i64 (i64->ptr hd) 8)) (store i64 (i64->ptr hd) 0 ev_h)
-      ($x10 ev_h hd hd nxt cnt (- cnt 1) tot (- tot eb)))) ($x3 (i64->ptr a) 0 hd 8 b)
-      ($x10 cnt (+ cnt 1) tot (+ tot b) hd a)))) (progn ($x10 ev_h hd hd 0 cnt 0 tot 0)))) (store-rel i64 p 8 cnt) (store-rel i64 p 16 tot) (store i64 p 24 hd)) (store-rel i64 p 0 0)))
-      ($x11 (!= res 0) ($x3 (i64->ptr res) 0 0 8 0) (ret res)) (while (!= ev_h 0) ($x9
-      (nxt (load i64 (i64->ptr ev_h) 0) eb (load i64 (i64->ptr ev_h) 8)) (impl (apple (call-void \"rt_pal_munmap_raw\" ev_h eb)) (portable (sys-void munmap ev_h eb))) (set! res (+ res eb)) (set! ev_h nxt)))
+      (or (== op 1) (and (!= (load-acq i64 p 8) 0) (or (== op 2) (u<= (- a 65536) 134152192)))) (progn
+      (while (or (!= (load-acq i64 p 0) 0) (!= (xchg i64 p 0 1) 0)) (spin-hint))
+      (if (== op 2) (progn (set! ev_h (load i64 p 24)) (store-rel i64 p 8 0) (store-rel i64 p 16 0) ($x3 p 24 0 32 0 40 0))
+      (if (!= op 1) (set! res (call \"rt_w1s_slab_pool_take\" a a 1))
+      ($x9 (cap 75497472) (impl (static (if (> (load-acq i64 (i64->ptr (sym-addr \"rt_pool_nworkers\")) 0) 0) (set! cap 202375168))) (portable (progn)))
+      (set! ev_h (call \"rt_w1s_slab_pool_put\" a b cap))))) (store-rel i64 p 0 0)))
+      ($x11 (!= res 0) (store i64 (i64->ptr res) 8 0) (ret res)) (while (!= ev_h 0) ($x9
+      (nxt (load i64 (i64->ptr ev_h) 0) eb (load i64 (i64->ptr ev_h) 8) sn (load i64 (i64->ptr ev_h) 40))
+      ($x12 sn (progn (store i64 (i64->ptr sn) 0 nxt) (set! nxt sn))) (impl (apple (call-void \"rt_pal_munmap_raw\" ev_h eb)) (portable (sys-void munmap ev_h eb))) (set! res (+ res eb)) (set! ev_h nxt)))
       (if (or (== op 1) (== b 0)) (ret res)) (set! res (call \"rt_w1s_mmap_or_drain\" a))
       (ret (if (> res 0) (or res (shr b 1)) 0))))))")
   ))
 
-;; Bounded process-wide large-slab reuse pool: intrusive LIFO list, guarded TC drop, bucketing, and worker (non-main == 2) direct alloc.
-;; Layout of rt_slab_pool (544 B 16B-aligned in .bss): [0]=lock, [8]=cnt, [16]=total_bytes, [24]=head ([m+0]=next, [m+8]=bytes
-;; inside exclusively owned dead slabs), [64]=arena_epoch_gen (separate cache line for rt_w1d_arena_epoch_get),
+;; Bounded process-wide large-slab reuse pool: intrusive list with one entry per slab size (<= 64 groups), guarded TC drop, bucketing, and worker (non-main == 2) direct alloc.
+;; Layout of rt_slab_pool (544 B 16B-aligned in .bss): [0]=lock, [8]=cnt, [16]=total_bytes, [24]=head, [32]=ngroups (<= 64),
+;; [40]=bytes of the one oversized slab outside `cap`, or 0 (inside exclusively owned dead slabs: [m+0]=next group,
+;; [m+8]=bytes, [m+24]=prev_same, [m+32]=tail_same on group head, [m+40]=next_same),
+;; [64]=arena_epoch_gen (separate cache line for rt_w1d_arena_epoch_get),
 ;; [128]=no_prefault (separate read-mostly cache line set by rt_cli_env_telemetry when ALIEN_NO_PREFAULT=1, and by rt_lib_do_init in --lib builds).
-;; cnt is strictly bounded (<=256, <=72 MiB single-thread/--lib/apple + 1 oversized slot <=128 MiB, <=193 MiB static multicore), so
-;; O(1)-bounded traversal keeps rt_w1s_slab_pool_op compact for every compiled binary while eliminating mmap/munmap churn.
+;; cnt is strictly bounded (<=2400, <=72 MiB single-thread/--lib/apple + 1 oversized slot <=128 MiB, <=193 MiB static multicore).
+;; The list holds <= 64 distinct size groups, most recently freed size in front; same-size slabs form a doubly-linked
+;; chain behind their group head (LIFO pop on take for cache warmth, O(1) FIFO pop at tail_same on cap eviction).
 ;; [8]/[16] are store-released under the lock: the empty-pool probe and rt_w1s_gc_ring_trim load-acquire them unlocked.
 (def- xa-air-rt-w1s-slab-pool ()
   (append (xa-air-rt-w1s-slab-pool-noar)
@@ -1385,34 +1439,16 @@
       ((mp ptr (i64->ptr a))) ($x11 (== (load i64 mp 16) 0) (let ((ot i64 (shr (load i64 mp 48) 8)))
       (if (and (u>= ot 16) (u<= ot (- b 56))) (store i64 mp (+ ot 48) 0)) (store i64 mp 32 0) (store i64 mp 40 0) (store i64 mp 48 0) (store i64 mp 56 0)))))
       (if
-      (or (== op 1) (and (!= (load-acq i64 p 8) 0) (or (== op 2) (u<= (- a 131072) 134086656)))) (progn
-      (while (or (!= (load-acq i64 p 0) 0) (!= (xchg i64 p 0 1) 0)) (spin-hint)) ($x8
-      (cnt (load i64 p 8) tot (load i64 p 16) hd (load i64 p 24)) (if (== (and op 1) (shr op 1))
-      ($x8 (prev 0 cur hd bp 0 bc 0 bb -1 lim (select (== op 3) (shl a 1) a)) (while (!= cur 0)
-      ($x8 (nxt (load i64 (i64->ptr cur) 0) eb (load i64 (i64->ptr cur) 8))
-      ($x11 (and (u>= eb a) (u<= eb lim) (u< eb bb)) ($x10 bp prev bc cur bb eb) (if (== eb a) (break)))
-      ($x10 prev cur cur nxt))) ($x11 (!= bc 0) ($x9 (bn (load i64 (i64->ptr bc) 0))
-      ($x13 bp (store i64 p 24 bn) (store i64 (i64->ptr bp) 0 bn)) (store-rel i64 p 8
-      (- cnt 1)) (store-rel i64 p 16 (- tot bb)) (set! res bc))))
-      (if (== op 1) ($x9 (cap 75497472 mcnt 256) (impl (static (if
-      (> (load-acq i64 (i64->ptr (sym-addr \"rt_pool_nworkers\")) 0) 0) (set! cap 202375168))) (portable (progn)))
-      (if (u> b 134217728)
-      (progn ($x3 (i64->ptr a) 0 0 8 b) (set! ev_h a)) ($x8 (mcap (select (u> cap 134217728) cap 134217728)
-      kt a kcnt 1 ktot b kov (select (u> b 37748736) b 0) cur hd)
-      (store i64 (i64->ptr a) 8 b) (while (!= cur 0) ($x8 (nxt (load i64 (i64->ptr cur) 0)
-      eb (load i64 (i64->ptr cur) 8)) (let ((big b1 (u> eb 37748736)))
-      (if (and (< kcnt mcnt) (u<= (+ ktot eb) mcap)
-               (select big (== kov 0) (u<= (+ (- ktot kov) eb) cap)))
-      (progn (store i64 (i64->ptr kt) 0 cur) ($x10 kt cur kcnt (+ kcnt 1) ktot (+ ktot eb))
-      (set! kov (select big eb kov)))
-      (progn (if (or (not big) (== kov 0)) (set! mcnt 0)) (store i64 (i64->ptr cur) 0 ev_h) (set! ev_h cur))))
-      (set! cur nxt))) (store i64 (i64->ptr kt) 0 0) (store-rel i64 p 8 kcnt)
-      (store-rel i64 p 16 ktot) (store i64 p 24 a))))
-      (progn (set! ev_h hd) (store-rel i64 p 8 0) (store-rel i64 p 16 0)
-      (store i64 p 24 0))))) (store-rel i64 p 0 0)))
+      (or (== op 1) (and (!= (load-acq i64 p 8) 0) (or (== op 2) (u<= (- a 65536) 134152192)))) (progn
+      (while (or (!= (load-acq i64 p 0) 0) (!= (xchg i64 p 0 1) 0)) (spin-hint))
+      (if (== op 2) (progn (set! ev_h (load i64 p 24)) (store-rel i64 p 8 0) (store-rel i64 p 16 0) ($x3 p 24 0 32 0 40 0))
+      (if (!= op 1) (set! res (call \"rt_w1s_slab_pool_take\" a (select (== op 3) (shl a 1) a) 1))
+      ($x9 (cap 75497472) (impl (static (if (> (load-acq i64 (i64->ptr (sym-addr \"rt_pool_nworkers\")) 0) 0) (set! cap 202375168))) (portable (progn)))
+      (set! ev_h (call \"rt_w1s_slab_pool_put\" a b cap))))) (store-rel i64 p 0 0)))
       ($x11 (!= res 0) (store i64 (i64->ptr res) 0 (select (== op 3) (load i64 (i64->ptr res) 8) 0))
       (store i64 (i64->ptr res) 8 0) (ret res)) (while (!= ev_h 0) ($x9
-      (nxt (load i64 (i64->ptr ev_h) 0) eb (load i64 (i64->ptr ev_h) 8)) (impl (apple (call-void \"rt_pal_munmap_raw\" ev_h eb)) (portable (sys-void munmap ev_h eb))) (set! res (+ res eb)) (set! ev_h nxt)))
+      (nxt (load i64 (i64->ptr ev_h) 0) eb (load i64 (i64->ptr ev_h) 8) sn (load i64 (i64->ptr ev_h) 40))
+      ($x12 sn (progn (store i64 (i64->ptr sn) 0 nxt) (set! nxt sn))) (impl (apple (call-void \"rt_pal_munmap_raw\" ev_h eb)) (portable (sys-void munmap ev_h eb))) (set! res (+ res eb)) (set! ev_h nxt)))
       (if (or (== op 1) (== b 0)) (ret res)) (set! res (call \"rt_w1s_mmap_or_drain\" a))
       (ret (if (> res 0) (or res (shr b 1)) 0))))))")
     (routine "rt_w1s_slab_drop_tc" (($x7 tc m))
@@ -1424,7 +1460,7 @@
           ($x9 (bytes (load i64 mp 0))
             (if
               (and (!= tc 0)
-                (u<= (- bytes 131072) 134086656)
+                (u<= (- bytes 65536) 134152192)
                 (== (load i64 mp 16) 0)
                 (!= (and (load i64 mp 48) 4) 0)
                 (u>= (- (load i64 (i64->ptr (+ tc 320)) 0) 1) 2)
@@ -1437,10 +1473,10 @@
       ->
       (i64)
       (attrs noguard no-tc)
-      ($x9 (c 131072)
+      ($x9 (c 65536)
         (while (u<= c 8388608) (if (u<= need (+ c 16384)) (ret (+ c 16384))) (set! c (shl c 1))))
       (tailcall "rt_w1s_los_map_bytes" need))
-    ;; Allocate a non-moving LOS slab directly for large pointer-free leaves (1..16 MiB on pool workers from rt_slab_pool
+    ;; Allocate a non-moving LOS slab directly for large pointer-free leaves (64 KiB..16 MiB on pool workers from rt_slab_pool
     ;; or direct mmap on miss so large worker returns avoid nursery fault + snapshot memcpy, or >=12 MiB..512 MiB on
     ;; regular threads with 64-byte element alignment (`m[16]=0`, `obj = m + 48`, element 0 at `m + 64`, 0 mod 64 for
     ;; zero-split AVX-512/AVX2 loads and stores), object-bounded interior 2 MiB THP hints, exact-object
@@ -1449,7 +1485,8 @@
     ;; header bit 1 exclusive-LOS tag for regular packed vecs, adaptive LOS GC pressure max(24 MiB, (old_live +
     ;; surviving_los)/2), and one non-fatal zero-mmap LOS sweep retry on mmap OOM when slabs are held). Opts out ACR
     ;; green actors (TC+122888), ACR workers (TC+122904), and ACR native main (TC+123000) so linear-send mremap stays
-    ;; zero-copy. Returns (m+48)|fresh, or 0.
+    ;; zero-copy. Returns (m+48)|fresh, or 0. TC+77376 holds the smallest size the task's caller adopts (0 outside pool
+    ;; tasks: 1 MiB; see rt_w2p_pool_leaf_floor), and a worker whose hold table lists 16 slabs, dead or alive, gets no more, so its transient vectors stay young.
     (routine "rt_w1s_worker_slab_alloc" (($x7 totb sub n))
       ->
       (i64)
@@ -1464,14 +1501,17 @@
                  (sb i64 (tc-load sandbox))
                  (w2 b1 (== (tc-load non-main) 2))
                  (ta ptr (i64->ptr (+ tc 122880)))
+                 (fl0 i64 (load i64 (i64->ptr (+ tc 77376)) 0))
+                 (lo i64 (if w2 (if (== fl0 0) 1048576 fl0) 12582912)) (hi i64 (select w2 16777232 536870912))
                  (did_gc i64 0))
             (if
-              (and (u<= (- totb (select w2 1048576 12582912)) (select w2 15728656 524288000)) (u>= (- sb 1) 2)
+              (and (u>= totb lo) (u<= totb hi) (u>= (- sb 1) 2)
                 (== (or (tc-load arena-base) (or (tc-load arena-depth)
                       (or (load i64 ta 8) (or (load i64 ta 24) (load i64 ta 120))))) 0)
                 (u>= (- (tc-load nursery-size) 1) 1048575) (== (call "rt_w1s_max_heap_cap") 0))
-              (let ((tp ptr (i64->ptr (+ tc 69704))))
-                (if (or (not w2) (u< (load i64 tp 0) 16777216))
+              (let ((tp ptr (i64->ptr (+ tc 69704))) (occ i64 (load i64 (i64->ptr (+ tc 69648)) 0)))
+                (if (!= occ 0) (set! occ (load i64 (i64->ptr occ) 8)))
+                (if (or (not w2) (and (u< (load i64 tp 0) 16777216) (u< occ 16)))
                   (progn
                     (if (not w2)
                       ($x8 (sbb (load i64 tp 0)
@@ -1570,8 +1610,9 @@
          (if (== (and is_maj 1) 0) _) (ret 1)))
      ;; Promote a surviving >= 256 KiB pointer-free leaf (str, u8/i32/f32/i64/f64-vec) during major GC into a non-moving
      ;; page-backed LOS slab. On ACR actors (TC+122888 != 0), keep i64-vec/f64-vec (sub 136/56) in old-gen so O(1)
-     ;; linear-send detach (rt_acr_mv_detach) and acr_linear/recv-*-vec keep hdr bit 2 clear. Returns tagged LOS value,
-     ;; or 0 to fall back to copying.
+     ;; linear-send detach (rt_acr_mv_detach) and acr_linear/recv-*-vec keep hdr bit 2 clear. On fork-join pool workers
+     ;; (non-main == 2), enforce the 16-live-slab cap (TC+69648 len < 16) so major GC never bypasses the worker cap.
+     ;; Returns tagged LOS value, or 0 to fall back to copying.
      (routine "rt_w1s_los_try_promote" ((op_i i64) (chdr i64) (tg i64) (is_maj i64)) -> (i64)
        (attrs noguard)
        (impl (wasm32 (ret 0))
@@ -1579,8 +1620,10 @@
            (let ((out i64 0))
              (if (and (!= is_maj 0) (== (call "rt_w1s_max_heap_cap") 0))
                (let* ((sub i64 (and chdr 248)) (totb i64 (shr chdr 8)) (tc i64 (tc-load base))
-                      (ta ptr (i64->ptr (+ tc 122880))) (sb i64 (tc-load sandbox)))
-                 (if (and (== (and chdr 7) 0) (u<= (- totb 262144) 536608768)
+                      (ta ptr (i64->ptr (+ tc 122880))) (sb i64 (tc-load sandbox))
+                      (occ i64 (if (== (tc-load non-main) 2) (load i64 (i64->ptr (+ tc 69648)) 0) 0)))
+                 (if (!= occ 0) (set! occ (load i64 (i64->ptr occ) 8)))
+                 (if (and (u< occ 16) (== (and chdr 7) 0) (u<= (- totb 262144) 536608768)
                          (u>= (- sb 1) 2) (== (load i64 ta 24) 0)
                          (or (== (load i64 ta 8) 0) (and (!= sub 56) (!= sub 136)))
                          (or (and (== tg 2) (== sub 16))

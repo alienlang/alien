@@ -202,7 +202,7 @@ taskset -c 0-7 /tmp/pmap-retained --call main --args '(131072 400 64)'
 /tmp/pmap-retained --call wire --args '(25600)'
 ```
 
-The retained join keeps 25,600 results (3.125 GiB of payload) live. The `wire` case keeps the same number of distinct 8 KiB shared binaries live, isolating the hold table from the join's 1 MiB snapshot threshold.
+The retained join keeps 25,600 results (3.125 GiB of payload) live. The `wire` case keeps the same number of distinct 8 KiB shared binaries live, isolating the hold table from the join's snapshot threshold.
 
 [`pmap_alloc_scaling.aln`](../bench/pmap_alloc_scaling.aln) separates the cost of allocating inside a task from returning what it allocated, printing best and total round times in microseconds.
 
@@ -510,7 +510,7 @@ The application suite times different jobs from the multicore suite. Its eight-w
 - Linux ARM64 was noisier: 9 of its 39 medians exceed the fastest repetition by over 8%, versus none on the other hosts.
 - The [x86-64 run](../bench/multicore/README.md#recorded-run) passed all 26 regression floors. Some of those floors are less demanding than the scaling targets.
   - `dw_q3` reached **1.76x** at four workers, above its `1.53x` floor but below its `2.20x` target. At eight workers, its batch timings varied widely (upper quartile `1.87x` the lower quartile).
-  - The 512 KiB vector-return workload uses deferred copying, not the zero-copy path for returns of at least 1 MiB. Its eight-worker speedup remains below the `3.50x` target.
+  - In this run the 512 KiB vector-return workload used deferred copying; its results now move without a copy. Its eight-worker speedup remains below the `3.50x` target.
 - The ARM64 runs predate the current [result handoff](internals.md#zero-copy-borrowed-fork-join-parallelism), so vector-return rows need a rerun (Active WIP).
 - We omit the ARM64 application suite's `pfold` and Linux `db_pk` ratios. At **11x** to **27x** they far exceed the worker count, so they do not measure scaling alone.
 

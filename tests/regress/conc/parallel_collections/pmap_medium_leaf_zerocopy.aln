@@ -1,0 +1,253 @@
+;; regress: modes=o1,o2,gc64k,a64
+;; Regression: pooled 64 KiB..512 KiB zero-copy pmap-vec / pmap / par-let / future leaf handoff
+;; across i64-vec, f64-vec, i32-vec, f32-vec, u8-vec, and str, including slab reuse scrubbing,
+;; affine updates, transient worker slab cap (>16), nested graph snapshots, and trap unwinds.
+;; Values only: multi_target/runtime/par_pool_handoff_unwind_test.aln pins which path runs (slab and major GC counts).
+
+;; Doubles a single-byte string until it reaches length n.
+(def- mk-str ((n i64) (b i64) (acc str)) -> str
+  (if (fx>= (len acc) n) (sub acc 0 n) (mk-str n b (cat acc acc))))
+
+;; Builds a byte-filled string of exact length n.
+(def- str-of ((n i64) (b i64)) -> str (mk-str n b (bytes-byte b)))
+
+;; Fills an affine i64-vec in place with deterministic lane values.
+(def- fill-i64 ((v !i64-vec) (i i64) (n i64) (base i64)) -> i64-vec
+  (if (fx>= i n) v (fill-i64 (i64-vec-set v i (fx+ base i)) (fx+ i 1) n base)))
+
+;; Fills an affine f64-vec in place with deterministic lane values.
+(def- fill-f64 ((v !f64-vec) (i i64) (n i64) (base f64)) -> f64-vec
+  (if (fx>= i n) v (fill-f64 (f64-vec-set v i (f64+ base (f64 i))) (fx+ i 1) n base)))
+
+;; Checks all six leaf types at byte size n across 8 lanes via pmap-vec, pmap, par-let and future.
+(def- check-size ((n i64)) -> bool !actors
+  (let* ((n8 (fxshr n 3)) (n4 (fxshr n 2)) (l8 (fx- n8 1)) (l4 (fx- n4 1)) (l1 (fx- n 1))
+         (ids (vec 0 1 2 3 4 5 6 7))
+         (vi (pmap-vec (lambda ((w i64)) -> i64-vec (fill-i64 (i64-vec-make n8 0) 0 n8 (fx* w 100))) ids))
+         (vf (pmap-vec (lambda ((w i64)) -> f64-vec (fill-f64 (f64-vec-make n8 0.0) 0 n8 (f64 (fx* w 10)))) ids))
+         (vi32 (pmap-vec (lambda ((w i64)) -> i32-vec (i32-vec-make n4 (fx+ w 20))) ids))
+         (vf32 (pmap-vec (lambda ((w i64)) -> f32-vec (f32-vec-make n4 (f64 (fx+ w 3)))) ids))
+         (vu8 (pmap-vec (lambda ((w i64)) -> u8-vec (u8-vec-make n (fx+ w 40))) ids))
+         (vs (pmap-vec (lambda ((w i64)) -> str (str-of n (fx+ w 65))) ids))
+         (pl (par-let ((a (i64-vec-make n8 11)) (b (f64-vec-make n8 2.5))
+                       (c (u8-vec-make n 77)) (d (str-of n 90)))
+               (and (fx= (i64-vec-ref a l8) 11) (f64= (f64-vec-ref b l8) 2.5)
+                    (fx= (u8-vec-ref c l1) 77) (fx= (byte d l1) 90))))
+         (pm (pmap (lambda ((w i64)) -> str (str-of n (fx+ w 97))) (list 0 1 2 3)))
+         (ft (future (str-of n 88)))
+         (fs (force ft))
+         (v0 (at vi 0)) (v7 (at vi 7))
+         (v7m (i64-vec-set v7 l8 -999))
+         (f7 (at vf 7))
+         (f7m (f64-vec-set f7 l8 -1.5)))
+    (and pl
+         (fx= (i64-vec-len v0) n8) (fx= (i64-vec-ref v0 0) 0) (fx= (i64-vec-ref v0 l8) l8)
+         (fx= (i64-vec-ref v7 0) 700) (fx= (i64-vec-ref v7 l8) (fx+ 700 l8))
+         (fx= (i64-vec-ref v7m l8) -999) (fx= (i64-vec-ref v7 l8) (fx+ 700 l8))
+         (f64= (f64-vec-ref f7 0) 70.0) (f64= (f64-vec-ref f7 l8) (f64+ 70.0 (f64 l8)))
+         (f64= (f64-vec-ref f7m l8) -1.5) (f64= (f64-vec-ref f7 l8) (f64+ 70.0 (f64 l8)))
+         (fx= (i32-vec-ref (at vi32 7) l4) 27) (f64= (f32-vec-ref (at vf32 7) l4) 10.0)
+         (fx= (u8-vec-ref (at vu8 7) l1) 47) (fx= (len (at vs 7)) n) (fx= (byte (at vs 7) l1) 72)
+         (fx= (byte (nth 3 pm) l1) 100) (fx= (len fs) n) (fx= (byte fs l1) 88)
+         (fx= (byte (force ft) 0) 88))))
+
+;; Cycles 28 waves of 8 x n-byte slabs, alternating non-zero and zero init to verify slab reuse scrubbing.
+(def- reuse-waves ((n i64) (round i64) (limit i64)) -> bool !actors
+  (if (fx>= round limit) t
+    (let* ((n8 (fxshr n 3)) (l8 (fx- n8 1)) (odd (fx= (fxand round 1) 1))
+           (ids (vec 0 1 2 3 4 5 6 7))
+           (res (pmap-vec
+                  (lambda ((w i64)) -> i64-vec
+                    (let (((v !i64-vec) (i64-vec-make n8 0)))
+                      (if odd (fill-i64 v 0 n8 (fx+ (fx* round 16) w)) v)))
+                  ids))
+           (v0 (at res 0)) (v7 (at res 7))
+           (e0 (if odd (fx* round 16) 0))
+           (e7 (if odd (fx+ (fx+ (fx* round 16) 7) l8) 0)))
+      (and (fx= (i64-vec-ref v0 0) e0) (fx= (i64-vec-ref v7 l8) e7)
+           (reuse-waves n (fx+ round 1) limit)))))
+
+;; Allocates transient 64 KiB byte vectors inside a worker to exercise the per-worker slab count cap (>16).
+(def- worker-transient ((i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let ((tmp (u8-vec-make 65536 (fxand i 255))))
+      (worker-transient (fx+ i 1) n (fx+ acc (u8-vec-ref tmp 65535))))))
+
+;; Exercises nested graph snapshots, repeated-leaf aliasing, transient worker cap, and trap cleanup.
+(def- graph-cap-and-trap () -> bool (!actors !try)
+  (let* ((ids (vec 0 1 2 3 4 5 6 7))
+         (nested (pmap-vec
+                   (lambda ((w i64)) -> (pair (pair f64-vec f64-vec) str)
+                     (let* ((fv (f64-vec-make 32768 (f64 (fx+ w 1))))
+                            (sv (str-of 65536 (fx+ w 48))))
+                       (cons (cons fv fv) sv)))
+                   ids))
+         (p5 (at nested 5))
+         (capped (pmap-vec
+                   (lambda ((w i64)) -> (pair i64 i64-vec)
+                     (let ((s (worker-transient 0 24 0)))
+                       (cons s (i64-vec-make 8192 (fx+ w 5)))))
+                   (vec 0 1 2 3)))
+         (tr (xa-try
+               (lambda ()
+                 (pmap-vec (lambda ((w i64)) -> i64-vec
+                             (if (fx= w 3) (error "boom") (i64-vec-make 65536 w)))
+                           ids))))
+         (after (pmap-vec (lambda ((w i64)) -> i64-vec (i64-vec-make 8192 (fx+ w 90))) ids)))
+    (and (eq (car (car p5)) (cdr (car p5)))
+         (f64= (f64-vec-ref (car (car p5)) 32767) 6.0)
+         (fx= (byte (cdr p5) 65535) 53)
+         (fx= (car (at capped 2)) 276)
+         (fx= (i64-vec-ref (cdr (at capped 2)) 8191) 7)
+         (eq (at tr 0) 'err)
+         (fx= (i64-vec-ref (at after 7) 8191) 97))))
+
+;; Builds n live 64 KiB byte vectors filled with tag + index.
+(def- held-leaves ((i i64) (n i64) (tag i64)) -> (list u8-vec)
+  (if (fx>= i n) nil (cons (u8-vec-make 65536 (fx+ tag i)) (held-leaves (fx+ i 1) n tag))))
+
+;; Checks the first and last byte of every leaf made by held-leaves.
+(def- held-ok ((xs (list u8-vec)) (i i64) (tag i64)) -> bool
+  (cond ((null xs) (fx= i 17))
+        ((and (fx= (u8-vec-ref (car xs) 0) (fx+ tag i)) (fx= (u8-vec-ref (car xs) 65535) (fx+ tag i)))
+         (held-ok (cdr xs) (fx+ i 1) tag))
+        (t nil)))
+
+;; Returns 17 live leaves per lane: one more than a worker may hold as slabs, so the last is a nursery vector.
+(def- past-slab-cap () -> bool !actors
+  (let ((r (pmap-vec (lambda ((w i64)) -> (list u8-vec) (held-leaves 0 17 (fx* w 20))) (vec 0 1 2 3))))
+    (and (held-ok (at r 0) 0 0) (held-ok (at r 1) 0 20) (held-ok (at r 2) 0 40) (held-ok (at r 3) 0 60))))
+
+;; Builds the list 1..i.
+(def- cells ((i i64) (acc (list i64))) -> (list i64) (if (fx<= i 0) acc (cells (fx- i 1) (cons i acc))))
+
+;; Last lane of one 8 x 64 KiB batch: 7 + r.
+(def- wave ((r i64)) -> i64 !actors
+  (i64-vec-ref (at (pmap-vec (lambda ((w i64)) -> i64-vec (i64-vec-make 8192 (fx+ w r))) (vec 0 1 2 3 4 5 6 7)) 7) 8191))
+
+;; Sums n waves, each inside its own arena when `arena` is set.
+(def- waves ((r i64) (n i64) (arena bool) (acc i64)) -> i64 !actors
+  (if (fx>= r n) acc (waves (fx+ r 1) n arena (fx+ acc (if arena (with-arena (wave r)) (wave r))))))
+
+;; Runs both kinds of wave beside a 33 MiB live list, where results are nursery copies instead of slabs.
+(def- beside-live-heap () -> bool !actors
+  (let* ((xs (cells 1400000 nil)) (a (waves 0 60 nil 0)) (b (waves 0 60 t 0)))
+    (and (fx= a 2190) (fx= b 2190) (fx= (len xs) 1400000) (fx= (car xs) 1))))
+
+;; Checks length, first, middle and last byte of every u8-vec made by mixed-rounds.
+(def- mixed-ok ((v (vec u8-vec)) (r i64) (i i64)) -> bool
+  (if (fx>= i (len v)) t
+    (let* ((x (at v i)) (k (fx+ i r)) (n (fxshl 65536 (fxand k 3))) (b (fxand k 127)))
+      (and (fx= (u8-vec-len x) n) (fx= (u8-vec-ref x 0) b) (fx= (u8-vec-ref x (fxshr n 1)) b)
+           (fx= (u8-vec-ref x (fx- n 1)) b) (mixed-ok v r (fx+ i 1))))))
+
+;; Runs batches of 300 results in four sizes, so the pool of dead slabs chains many slabs behind each of its entries.
+(def- mixed-rounds ((ids (vec i64)) (r i64)) -> bool !actors
+  (if (fx<= r 0) t
+    (and (mixed-ok (pmap-vec (lambda ((w i64)) -> u8-vec
+                               (u8-vec-make (fxshl 65536 (fxand (fx+ w r) 3)) (fxand (fx+ w r) 127))) ids) r 0)
+         (mixed-rounds ids (fx- r 1)))))
+
+;; Allocates n vectors of exact size sz filled with base + i, verifies ends, and returns them live.
+(def- mk-same-sz ((i i64) (n i64) (sz i64) (base i64) (acc (list u8-vec))) -> (list u8-vec)
+  (if (fx>= i n) acc
+    (mk-same-sz (fx+ i 1) n sz base (cons (u8-vec-make sz (fxand (fx+ base i) 127)) acc))))
+
+;; Verifies first, middle, and last bytes of each vector produced by mk-same-sz.
+(def- same-sz-ok ((xs (list u8-vec)) (i i64) (sz i64) (base i64)) -> bool
+  (if (null xs) t
+    (let ((v (car xs)) (b (fxand (fx+ base i) 127)))
+      (and (fx= (u8-vec-len v) sz) (fx= (u8-vec-ref v 0) b)
+           (fx= (u8-vec-ref v (fxshr sz 1)) b) (fx= (u8-vec-ref v (fx- sz 1)) b)
+           (same-sz-ok (cdr xs) (fx- i 1) sz base)))))
+
+;; Exercises same-size tail eviction (5 x 16 MiB = 80 MiB > 72 MiB pool cap) across repeated waves.
+(def- same-size-eviction ((r i64)) -> bool
+  (if (fx<= r 0) t
+    (let ((xs (mk-same-sz 0 5 16777216 (fx* r 7) nil)))
+      (and (same-sz-ok xs 4 16777216 (fx* r 7))
+           (same-size-eviction (fx- r 1))))))
+
+;; Builds n distinct >= 256 KiB vectors (16 KiB steps so every slab size is distinct on x86-64 and AArch64).
+(def- mk-distinct ((i i64) (n i64) (acc (list u8-vec))) -> (list u8-vec)
+  (if (fx>= i n) acc
+    (mk-distinct (fx+ i 1) n (cons (u8-vec-make (fx+ 262144 (fx* i 16384)) (fxand (fx+ i 1) 127)) acc))))
+
+;; Verifies every vector produced by mk-distinct.
+(def- distinct-ok ((xs (list u8-vec)) (i i64)) -> bool
+  (if (null xs) (fx< i 0)
+    (let ((v (car xs)) (sz (fx+ 262144 (fx* i 16384))) (b (fxand (fx+ i 1) 127)))
+      (and (fx= (u8-vec-len v) sz) (fx= (u8-vec-ref v 0) b) (fx= (u8-vec-ref v (fx- sz 1)) b)
+           (distinct-ok (cdr xs) (fx- i 1))))))
+
+;; Allocates one vector of exact size sz filled with tag, verifies its ends, and lets it become dead on return.
+(def- touch-vec ((sz i64) (tag i64)) -> bool
+  (let ((v (u8-vec-make sz tag)))
+    (and (fx= (u8-vec-len v) sz) (fx= (u8-vec-ref v 0) tag) (fx= (u8-vec-ref v (fx- sz 1)) tag))))
+
+;; Drops dead LOS slabs into rt_slab_pool via normal LOS pressure (40 MiB > max(24 MiB, live/2)) without draining.
+(def- sweep-los-only ((tag i64)) -> bool
+  (and (touch-vec 20971520 tag)
+       (touch-vec 20971520 (fx+ tag 1))
+       (touch-vec 13631488 (fx+ tag 2))))
+
+;; Builds 75 distinct >= 256 KiB vectors, promotes them via normal major GC, verifies all 75, then lets them die on return.
+(def- build-and-check-distinct () -> bool
+  (let* ((ds (mk-distinct 0 75 nil))
+         (ok1 (sweep-los-only 14)))
+    (and ok1 (distinct-ok ds 74))))
+
+;; Exercises > 70 distinct slab sizes (<= 64 group cap) and oversized (> 36 MiB) slab replacement/eviction.
+(def- distinct-sizes-and-oversized () -> bool
+  (and (touch-vec 39845888 11)
+       (sweep-los-only 12)
+       (build-and-check-distinct)
+       (sweep-los-only 18)
+       (touch-vec 41943040 21)
+       (sweep-los-only 22)
+       (touch-vec 44040192 25)
+       (sweep-los-only 26)
+       (touch-vec 44040192 29)))
+
+;; Builds n live 256 KiB vectors filled with tag + i (eligible for major-GC LOS promotion).
+(def- held-256k ((i i64) (n i64) (tag i64)) -> (list u8-vec)
+  (if (fx>= i n) nil (cons (u8-vec-make 262144 (fxand (fx+ tag i) 127)) (held-256k (fx+ i 1) n tag))))
+
+;; Verifies n live 256 KiB vectors produced by held-256k.
+(def- held-256k-ok ((xs (list u8-vec)) (i i64) (n i64) (tag i64)) -> bool
+  (cond ((null xs) (fx= i n))
+        ((let ((b (fxand (fx+ tag i) 127)))
+           (and (fx= (u8-vec-ref (car xs) 0) b) (fx= (u8-vec-ref (car xs) 262143) b)))
+         (held-256k-ok (cdr xs) (fx+ i 1) n tag))
+        (t nil)))
+
+;; Exercises worker major-GC promotion cap: 16 x 64 KiB slabs + 20 x 256 KiB nursery leaves across gc-trim!.
+(def- worker-promote-cap () -> bool !actors
+  (let ((r (pmap-vec
+             (lambda ((w i64)) -> (pair (list u8-vec) (list u8-vec))
+               (let* ((a (held-leaves 0 16 (fx* w 16)))
+                      (b (held-256k 0 20 (fx+ (fx* w 20) 5)))
+                      (_g (gc-trim!)))
+                 (cons a b)))
+             (vec 0 1 2 3))))
+    (and (held-256k-ok (cdr (at r 0)) 0 20 5)
+         (held-256k-ok (cdr (at r 1)) 0 20 25)
+         (held-256k-ok (cdr (at r 2)) 0 20 45)
+         (held-256k-ok (cdr (at r 3)) 0 20 65))))
+
+;; Runs the full 64 KiB..512 KiB pooled zero-copy handoff matrix.
+(def main () -> bool (!actors !try)
+  (and (same-size-eviction 3)
+       (distinct-sizes-and-oversized)
+       (check-size 65520)
+       (check-size 65536)
+       (check-size 131072)
+       (check-size 262144)
+       (check-size 524288)
+       (reuse-waves 65536 0 28)
+       (reuse-waves 524288 0 16)
+       (graph-cap-and-trap)
+       (past-slab-cap)
+       (worker-promote-cap)
+       (mixed-rounds (apply vec (cons 0 (cells 299 nil))) 8)
+       (beside-live-heap)))

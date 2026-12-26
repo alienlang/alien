@@ -3,7 +3,7 @@
 ;;; Multi-target GC64K, HAMT key-edge / affine !map FBIP / map-keys, and packed-vector regression suite.
 ;;; Verifies exact parity across x86-64 (-O1, -O2 --verify-ir, -O2 --gc-size 65536),
 ;;; AArch64 (qemu-aarch64 default and GC64K), Wasm32 (node and bun), and sandbox mode 2.
-;;; Pins the LOS slab gate of the typed-vector allocators: one compare for every vector below 1 MiB.
+;;; Pins the LOS slab gate of the typed-vector allocators: one compare for every vector below 64 KiB.
 
 (import sh :as sh)
 (import str :as s)
@@ -249,8 +249,8 @@
          (p (s/trim (at w 1))))
     (if (fx> (len p) 0) p (safe-home-exe (list (cat "bin/" name))))))
 
-;; Fixture calling all five typed-vector allocators one step below and at the 1 MiB and 12 MiB object sizes, on the
-;; caller and on pool workers. Prints the number of vectors whose length, first or last element is wrong.
+;; Fixture calling all five typed-vector allocators one step below and at the 64 KiB, 1 MiB and 12 MiB object sizes,
+;; on the caller and on pool workers. Prints the number of vectors whose length, first or last element is wrong.
 (def- src-los-gate () -> str
   (cat "(def- bad ((b i64)) -> i64\n"
        "  (let* ((n8 (fxshr b 3)) (n4 (fxshr b 2)) (l8 (fx- n8 1)) (l4 (fx- n4 1))\n"
@@ -263,11 +263,12 @@
        "            (if (and (fx= (u8-vec-len u) b) (fx= (u8-vec-ref u 0) 7) (fx= (u8-vec-ref u (fx- b 1)) 7)) 0 1)))))))\n"
        "(def- sum-l ((xs (list i64)) (a i64)) -> i64 (if (null xs) a (sum-l (cdr xs) (fx+ a (car xs)))))\n"
        "(def xa-cli-main () -> i64 (!io !actors)\n"
-       "  (let ((bs (list 1048552 1048560 12582888 12582896)))\n"
-       "    (print (str (fx+ (sum-l (list (bad (nth 0 bs)) (bad (nth 1 bs)) (bad (nth 2 bs)) (bad (nth 3 bs))) 0)\n"
+       "  (let ((bs (list 65512 65520 1048552 1048560 12582888 12582896)))\n"
+       "    (print (str (fx+ (sum-l (list (bad (nth 0 bs)) (bad (nth 1 bs)) (bad (nth 2 bs))\n"
+       "                                  (bad (nth 3 bs)) (bad (nth 4 bs)) (bad (nth 5 bs))) 0)\n"
        "                     (sum-l (pmap bad bs) 0)))) 0))\n"))
 
-;; Typed-vector allocators in `syms` that do not test the 1 MiB immediate `lo` exactly once and ahead of the 12 MiB
+;; Typed-vector allocators in `syms` that do not test the 64 KiB immediate `lo` exactly once and ahead of the 12 MiB
 ;; immediate `hi` in disassembly `dis`: every smaller vector must leave the LOS slab gate after one compare.
 ;; The u8 allocator must not save %r15 either: its gate runs before the padding temporaries are live.
 (def- bad-los-gates ((dis str) (lo str) (hi str) (syms (list str))) -> str
@@ -286,7 +287,7 @@
          (r (if (car c)
               (run-bin (append (list "/usr/bin/env" "ALIEN_POOL_MAX_WORKERS=4" "ALIEN_PAR_WORKERS=4") (append runner (list bin))))
               c))
-         (f1 (ck-indented (and (car r) (equal (cdr r) "0")) (cat "typed-vector 1 MiB / 12 MiB boundaries " target) (cdr r))))
+         (f1 (ck-indented (and (car r) (equal (cdr r) "0")) (cat "typed-vector 64 KiB / 1 MiB / 12 MiB boundaries " target) (cdr r))))
     (if (or (not (stringp objd)) (fx= (len objd) 0))
       (progn (print (cat "  [SKIP] LOS gate compare order " target ": objdump not found")) f1)
       (let* ((d (run-bin (list objd "-d" bin)))
@@ -294,7 +295,7 @@
                     (list "rt_b_i64_vec_make" "rt_b_f64_vec_make" "rt_b_i32_vec_make" "rt_b_f32_vec_make" "rt_b_u8_vec_make"
                           "rt_w1d_i64_vec_make_slow" "rt_w1d_f64_vec_make_slow" "rt_w1d_i32_vec_make_slow"
                           "rt_w1d_f32_vec_make_slow" "rt_w1d_u8_vec_make_slow"))))
-        (fx+ f1 (ck-indented (and (car d) (equal bad "")) (cat "one compare below 1 MiB in 10 allocators " target) bad))))))
+        (fx+ f1 (ck-indented (and (car d) (equal bad "")) (cat "one compare below 64 KiB in 10 allocators " target) bad))))))
 
 ;; Compiles and executes the multi-target GC/HAMT/PVec parity matrix across x86-64, AArch64, Wasm32, and sandbox.
 (def xa-cli-main () (!io !fs !exec !try)
@@ -338,10 +339,10 @@
              (fails (fx+ fails (ck-indented (and (car r-sb) (equal (cdr r-sb) "1")) "sandbox mode 2 parity" (cdr r-sb))))
              (fails (fx+ fails (ck-indented (and (car r-cap) (equal (cdr r-cap) "8388609:16777217:8388609")) "pvec 4x grow cap clamp (8.39M distinct)" (cdr r-cap))))
              (od (or (sh/which "llvm-objdump") (find-a64-objdump)))
-             (fails (fx+ fails (check-los-gate td "x86_64-linux" nil (or (sh/which "objdump") od) "$0x100000," "$0xc00000,")))
+             (fails (fx+ fails (check-los-gate td "x86_64-linux" nil (or (sh/which "objdump") od) "$0x10000," "$0xc00000,")))
              (q-bin (or (sh/find-qemu-aarch64) (find-tool "qemu-aarch64")))
              (fails (if (and (stringp q-bin) (fx> (len q-bin) 0))
-                      (fx+ fails (check-los-gate td "aarch64-linux" (list q-bin) od "#0x100, lsl #12" "#0xc00, lsl #12"))
+                      (fx+ fails (check-los-gate td "aarch64-linux" (list q-bin) od "#0x10, lsl #12" "#0xc00, lsl #12"))
                       fails))
              (fails (if (and (stringp q-bin) (fx> (len q-bin) 0))
                       (let* ((ra (run-bin (list q-bin b-a64)))

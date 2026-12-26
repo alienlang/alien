@@ -6,6 +6,12 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- [`pmap`, `pmap-vec` and `par-let`](internals.md#zero-copy-borrowed-fork-join-parallelism) now return strings and typed
+  vectors of 64 KiB to 1 MiB without copying them once the caller has allocated 4 MiB. A caller with a large live heap or
+  an open arena still gets copies, because freeing dead large objects would cost it a full collection.
+- The pool that reuses dead large objects now holds up to 2,400 of them instead of 256, within the same byte limit, and
+  finds one by size without walking the others. Repeated batches of 400 to 2,000 results of 64 KiB no longer map and
+  unmap memory every time.
 - Added native Lean proofs for SwissTable control/key/value offset safety and exact six-bit privacy purpose
   admission, without replacing any existing boxed obligations.
 - **Smaller compiler ELF data:** Pack compiler-host exports into 12-byte records and materialize unreferenced closures in a sparse, lock-free cache on x86-64 and AArch64.
