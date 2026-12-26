@@ -78,17 +78,17 @@
                    (let ((v (col12 col12 (fx/ idx 6) (fxmod idx 6) 0 0)))
                      (self self (+ idx 1) (cons (bytes-byte (fxshr v 8)) (cons (bytes-byte (fxand v 255)) acc))))))))
       (go go 0 nil)))
-  ;; One 8-byte u64 SWAR mask step supporting both 0/1 wr (tpl?=0) and 0/1/2/3 tpl (tpl?=1: only 0 writable!) with zero extra alloc!
-  (def- mask8! ((o !u8-vec) (base &u8-vec) (wr &u8-vec) (p i64) (w8 i64) (tpl? i64)) -> !u8-vec
-    (let* ((v (u8-vec-u64-at wr p))
-           (wb (if (fx= tpl? 0) v (u64-not (u64-or v (u64-shr v 1))))))
-      (u8-vec-set-u64 o p (u64-xor (u8-vec-u64-at base p) (u64-and wb w8)))))
-  ;; Hoisted 24-byte (3x u64, period-6 aligned -> zero per-chunk shifts!) inner row loop taking precomputed w8a/w8b/w8c.
+  ;; Inline 8-byte u64 SWAR mask step supporting both 0/1 wr (tpl?=0) and 0/1/2/3 tpl (tpl?=1: only 0 writable!) with zero call overhead.
+  (defmacro mask8-step! (o base wr p w8 tpl?)
+    `(let* ((v# (u8-vec-u64-at ,wr ,p))
+            (wb# (if (fx= ,tpl? 0) v# (u64-not (u64-or v# (u64-shr v# 1))))))
+       (u8-vec-set-u64 ,o ,p (u64-xor (u8-vec-u64-at ,base ,p) (u64-and wb# ,w8)))))
+  ;; Hoisted 24-byte (3x u64, period-6 aligned -> zero per-chunk shifts, PWF-hoisted!) inner row loop taking precomputed w8a/w8b/w8c.
   (def- mask-row24! ((o !u8-vec) (base &u8-vec) (wr &u8-vec) (p i64) (lim24 i64) (w8a i64) (w8b i64) (w8c i64) (tpl? i64)) -> !u8-vec
     (if (fx> p lim24) o
-      (let* (((o1 !u8-vec) (mask8! o base wr p w8a tpl?))
-             ((o2 !u8-vec) (mask8! o1 base wr (fx+ p 8) w8b tpl?)))
-        (mask-row24! (mask8! o2 base wr (fx+ p 16) w8c tpl?) base wr (fx+ p 24) lim24 w8a w8b w8c tpl?))))
+      (let* (((o1 !u8-vec) (mask8-step! o base wr p w8a tpl?))
+             ((o2 !u8-vec) (mask8-step! o1 base wr (fx+ p 8) w8b tpl?)))
+        (mask-row24! (mask8-step! o2 base wr (fx+ p 16) w8c tpl?) base wr (fx+ p 24) lim24 w8a w8b w8c tpl?))))
   ;; 6-param zero-TLS matrix masker: expands 6-bit row pattern via SWAR multiply, hoists w8a/w8b/w8c once per row into mask-row24!.
   ;; rmeta packs: (row-end << 30) | (total << 15) | (m << 12) | (n << 4) | (y12 + 1); p6 bit 58 = tpl? flag.
   (def- mask-mat-v! ((o !u8-vec) (base &u8-vec) (wr &u8-vec) (p i64) (rmeta i64) (p6f i64)) -> !u8-vec
@@ -108,7 +108,7 @@
            (mask-mat-v! o1 base wr (fx+ p (fx* cnt24 24)) rmeta p6f)))
         ((fx<= (fx+ p 8) row-end)
          (let* ((lo2 (fxand p6 65535)) (w8 (fxor p6 (fxshl lo2 48))))
-           (mask-mat-v! (mask8! o base wr p w8 tpl?) base wr (fx+ p 8) rmeta (fxor (fxshl tpl? 58) (fxor (fxshr p6 16) (fxshl lo2 32))))))
+           (mask-mat-v! (mask8-step! o base wr p w8 tpl?) base wr (fx+ p 8) rmeta (fxor (fxshl tpl? 58) (fxor (fxshr p6 16) (fxshl lo2 32))))))
         ((fx< p row-end)
          (let* ((rv (u8-vec-ref wr p))
                 (wb
@@ -191,71 +191,73 @@
             (t (u8-vec-set-u64 dst dp (u64-or (load16 m p row-end total tgt)
                  (u64-or (u64-shl (load16 m (fx+ p 16) row-end total tgt) 16)
                          (u64-or (u64-shl (load16 m (fx+ p 32) row-end total tgt) 32) (u64-shl (load16 m (fx+ p 48) row-end total tgt) 48)))))))))
-  ;; 6-GPR inline SIMD row packer: avoids ~1000 pack-word64! calls/symbol on interior rows (meta=(total<<16)|(n<<8)|(tsh<<1)|tgt)!
-  (def- pack-bits-mat! ((dst !u8-vec) (m &u8-vec) (p i64) (dp i64) (meta i64)) -> !u8-vec
-    (let ((total (fxshr meta 16))
-          (n (fxand (fxshr meta 8) 255)))
-      (if (fx>= p total)
-        dst
-        (let* ((re (fx+ p n))
-               (tgt (fxand meta 1))
-               (tsh (fxand (fxshr meta 1) 127)))
-          (if (fx<=
-                (fx+
-                  (fx+ p
-                    (cond
-                      ((fx> n 128) 128)
-                      ((fx> n 64) 64)
-                      (t 0)))
-                  64)
-                total)
-            (let* ((tm (u64-shr (u64-not 0) tsh)) (v0 (pack4x16 m p tgt))
-                   ((o1 !u8-vec) (u8-vec-set-u64 dst dp (if (fx> n 64) v0 (u64-and v0 tm))))
-                   ((o2 !u8-vec) (if (fx> n 64) (let ((v1 (pack4x16 m (fx+ p 64) tgt))) (u8-vec-set-u64 o1 (fx+ dp 8) (if (fx> n 128) v1 (u64-and v1 tm)))) o1))
-                   ((o3 !u8-vec) (if (fx> n 128) (u8-vec-set-u64 o2 (fx+ dp 16) (u64-and (pack4x16 m (fx+ p 128) tgt) tm)) o2)))
-              (pack-bits-mat! o3 m re (fx+ dp 24) meta))
-            (let* (((o1 !u8-vec) (pack-word64! dst dp m p re total tgt))
-                   ((o2 !u8-vec) (if (fx> n 64) (pack-word64! o1 (fx+ dp 8) m (fx+ p 64) re total tgt) o1))
-                   ((o3 !u8-vec) (if (fx> n 128) (pack-word64! o2 (fx+ dp 16) m (fx+ p 128) re total tgt) o2)))
-              (pack-bits-mat! o3 m re (fx+ dp 24) meta)))))))
-  ;; Shared 5-GPR zero-TLS PWF bit-matrix masking step (nw in 1..3, row or transposed period; zero `if n>64/128` inside loop!).
-  (defmacro mask-bits-step (self cb bb wb dp meta idx m0-expr nw s2-sh s2-lsh lim)
-    (let ((tail `(,bb ,wb (fx+ ,dp 24) (fxor (fxand ,meta -16) (if (fx= ,idx ,lim) 0 (fx+ ,idx 1))))))
-      (cond
-        ((fx= nw 1)
-         `(if (fx>= ,dp (fxshr ,meta 16)) ,cb
-            (let* ((,idx (fxand ,meta 15)) (m0# ,m0-expr))
-              (,self (u8-vec-set-u64 ,cb ,dp (u64-xor (u8-vec-u64-at ,bb ,dp) (u64-and (u8-vec-u64-at ,wb ,dp) m0#))) ,@tail))))
-        ((fx= nw 2)
-         `(if (fx>= ,dp (fxshr ,meta 16)) ,cb
-            (let* ((,idx (fxand ,meta 15)) (m0# ,m0-expr) (s4# (u64-shr m0# 4)) (p1# (fx+ ,dp 8))
-                   ((o1# !u8-vec) (u8-vec-set-u64 ,cb ,dp (u64-xor (u8-vec-u64-at ,bb ,dp) (u64-and (u8-vec-u64-at ,wb ,dp) m0#)))))
-              (,self (u8-vec-set-u64 o1# p1# (u64-xor (u8-vec-u64-at ,bb p1#) (u64-and (u8-vec-u64-at ,wb p1#) (u64-or s4# (u64-shl s4# 60))))) ,@tail))))
-        (t
-         `(if (fx>= ,dp (fxshr ,meta 16)) ,cb
-            (let* ((,idx (fxand ,meta 15)) (m0# ,m0-expr) (s4# (u64-shr m0# 4)) (s2# (u64-shr m0# ,s2-sh)) (p1# (fx+ ,dp 8)) (p2# (fx+ ,dp 16))
-                   ((o1# !u8-vec) (u8-vec-set-u64 ,cb ,dp (u64-xor (u8-vec-u64-at ,bb ,dp) (u64-and (u8-vec-u64-at ,wb ,dp) m0#))))
-                   ((o2# !u8-vec) (u8-vec-set-u64 o1# p1# (u64-xor (u8-vec-u64-at ,bb p1#) (u64-and (u8-vec-u64-at ,wb p1#) (u64-or s4# (u64-shl s4# 60)))))))
-              (,self (u8-vec-set-u64 o2# p2# (u64-xor (u8-vec-u64-at ,bb p2#) (u64-and (u8-vec-u64-at ,wb p2#) (u64-or s2# (u64-shl s2# ,s2-lsh))))) ,@tail)))))))
-  ;; 5-GPR zero-TLS PWF horizontal & transposed bit-matrix maskers specialized by word count (reuses dead cb -> ZERO tb alloc!).
-  (def- mask-bits-1! ((cb !u8-vec) (bb &u8-vec) (wb &u8-vec) (dp i64) (meta i64)) -> !u8-vec (mask-bits-step mask-bits-1! cb bb wb dp meta y12 (let ((b6 (byte (qr-row-p6-bits96) (fx+ (fxand (fxshr meta 4) 255) y12)))) (u64-or (u64* b6 18300341342965825) (u64-shl b6 60))) 1 0 0 11))
-  (def- mask-bits-2! ((cb !u8-vec) (bb &u8-vec) (wb &u8-vec) (dp i64) (meta i64)) -> !u8-vec (mask-bits-step mask-bits-2! cb bb wb dp meta y12 (let ((b6 (byte (qr-row-p6-bits96) (fx+ (fxand (fxshr meta 4) 255) y12)))) (u64-or (u64* b6 18300341342965825) (u64-shl b6 60))) 2 0 0 11))
-  (def- mask-bits-3! ((cb !u8-vec) (bb &u8-vec) (wb &u8-vec) (dp i64) (meta i64)) -> !u8-vec (mask-bits-step mask-bits-3! cb bb wb dp meta y12 (let ((b6 (byte (qr-row-p6-bits96) (fx+ (fxand (fxshr meta 4) 255) y12)))) (u64-or (u64* b6 18300341342965825) (u64-shl b6 60))) 3 2 60 11))
-  (def- mask-bits-t1! ((tb !u8-vec) (bbt &u8-vec) (wbt &u8-vec) (dp i64) (meta i64)) -> !u8-vec (mask-bits-step mask-bits-t1! tb bbt wbt dp meta x6 (let ((b12 (bytes-u16-at (qr-col-p12-bits48) (fxshl (fx+ (fxand (fxshr meta 4) 255) x6) 1)))) (u64-or (u64* b12 281543712968705) (u64-shl b12 60))) 1 0 0 5))
-  (def- mask-bits-t2! ((tb !u8-vec) (bbt &u8-vec) (wbt &u8-vec) (dp i64) (meta i64)) -> !u8-vec (mask-bits-step mask-bits-t2! tb bbt wbt dp meta x6 (let ((b12 (bytes-u16-at (qr-col-p12-bits48) (fxshl (fx+ (fxand (fxshr meta 4) 255) x6) 1)))) (u64-or (u64* b12 281543712968705) (u64-shl b12 60))) 2 0 0 5))
-  (def- mask-bits-t3! ((tb !u8-vec) (bbt &u8-vec) (wbt &u8-vec) (dp i64) (meta i64)) -> !u8-vec (mask-bits-step mask-bits-t3! tb bbt wbt dp meta x6 (let ((b12 (bytes-u16-at (qr-col-p12-bits48) (fxshl (fx+ (fxand (fxshr meta 4) 255) x6) 1)))) (u64-or (u64* b12 281543712968705) (u64-shl b12 60))) 3 8 48 5))
-  ;; Sets one bit at (x, y) inside 24B/row little-endian bit-matrix cb (or transposed (y, x) when tr? is true; zero idiv!).
-  (def- set-bit-xy! ((cb !u8-vec) (x i64) (y i64) (b i64) (tr? bool)) -> !u8-vec
-    (let* ((r (if tr? x y)) (c (if tr? y x))
-           (off (fx+ (fx* r 24) (fxshr c 3))) (bit (fxshl 1 (fxand c 7))) (old (u8-vec-ref cb off)))
-      (u8-vec-set cb off (if (fx= b 1) (fxor old bit) (fxand old (fxxor bit 255))))))
-  ;; Stamps all 30 format bits directly into bit-matrix cb (or transposed tb) with zero idiv and zero cross-module calls!
+  ;; Call-free PWF-hoisted interior SIMD row packer (canonical IV `rem` -> 0 write barriers, 0 spills inside loop!).
+  (defmacro pack-bits-loop (self dst m p dp rem nt nw)
+    (let ((tail `(,m (fx+ ,p (fxshr ,nt 8)) (fx+ ,dp 24) (fx- ,rem 1) ,nt)))
+      `(if (fx<= ,rem 0) ,dst
+         (let* ((pbl--tgt (fxand ,nt 1)) (pbl--tm (u64-shr (u64-not 0) (fxand (fxshr ,nt 1) 127)))
+                ,@(cond
+                    ((fx= nw 1) `(((pbl--o !u8-vec) (u8-vec-set-u64 ,dst ,dp (u64-and (pack4x16 ,m ,p pbl--tgt) pbl--tm)))))
+                    ((fx= nw 2) `(((pbl--o1 !u8-vec) (u8-vec-set-u64 ,dst ,dp (pack4x16 ,m ,p pbl--tgt)))
+                                  ((pbl--o !u8-vec) (u8-vec-set-u64 pbl--o1 (fx+ ,dp 8) (u64-and (pack4x16 ,m (fx+ ,p 64) pbl--tgt) pbl--tm)))))
+                    (t `(((pbl--o1 !u8-vec) (u8-vec-set-u64 ,dst ,dp (pack4x16 ,m ,p pbl--tgt)))
+                         ((pbl--o2 !u8-vec) (u8-vec-set-u64 pbl--o1 (fx+ ,dp 8) (pack4x16 ,m (fx+ ,p 64) pbl--tgt)))
+                         ((pbl--o !u8-vec) (u8-vec-set-u64 pbl--o2 (fx+ ,dp 16) (u64-and (pack4x16 ,m (fx+ ,p 128) pbl--tgt) pbl--tm)))))))
+           (,self pbl--o ,@tail)))))
+  ;; 1-word (n<=64) PWF-hoisted interior SIMD row packer.
+  (def- pack-bits-1! ((dst !u8-vec) (m &u8-vec) (p i64) (dp i64) (rem i64) (nt i64)) -> !u8-vec (pack-bits-loop pack-bits-1! dst m p dp rem nt 1))
+  ;; 2-word (65<=n<=128) PWF-hoisted interior SIMD row packer.
+  (def- pack-bits-2! ((dst !u8-vec) (m &u8-vec) (p i64) (dp i64) (rem i64) (nt i64)) -> !u8-vec (pack-bits-loop pack-bits-2! dst m p dp rem nt 2))
+  ;; 3-word (n>=129) PWF-hoisted interior SIMD row packer.
+  (def- pack-bits-3! ((dst !u8-vec) (m &u8-vec) (p i64) (dp i64) (rem i64) (nt i64)) -> !u8-vec (pack-bits-loop pack-bits-3! dst m p dp rem nt 3))
+  ;; Cold tail packer for final 1..3 rows where 64-byte SIMD load would pass total.
+  (def- pack-bits-tail! ((dst !u8-vec) (m &u8-vec) (p i64) (dp i64) (total i64) (n i64) (tgt i64)) -> !u8-vec
+    (if (fx>= p total) dst
+      (let* ((re (fx+ p n)) ((o1 !u8-vec) (pack-word64! dst dp m p re total tgt))
+             ((o2 !u8-vec) (if (fx> n 64) (pack-word64! o1 (fx+ dp 8) m (fx+ p 64) re total tgt) o1))
+             ((o3 !u8-vec) (if (fx> n 128) (pack-word64! o2 (fx+ dp 16) m (fx+ p 128) re total tgt) o2)))
+        (pack-bits-tail! o3 m re (fx+ dp 24) total n tgt))))
+  ;; Dispatches interior rows to zero-call PWF SIMD packer, then finishes trailing 1..3 rows safely.
+  (def- pack-bits-mat! ((dst !u8-vec) (m &u8-vec) (total i64) (n i64) (tsh i64) (tgt i64)) -> !u8-vec
+    (let* ((span (cond ((fx> n 128) 192) ((fx> n 64) 128) (t 64)))
+           (fr0 (if (fx>= total span) (fx+ (fx/ (fx- total span) n) 1) 0)) (fr (if (fx< fr0 n) fr0 n))
+           (nt (fxor (fxshl n 8) (fxor (fxshl tsh 1) tgt)))
+           ((d1 !u8-vec) (cond ((fx<= n 64) (pack-bits-1! dst m 0 0 fr nt)) ((fx<= n 128) (pack-bits-2! dst m 0 0 fr nt)) (t (pack-bits-3! dst m 0 0 fr nt)))))
+      (pack-bits-tail! d1 m (fx* fr n) (fx* fr 24) total n tgt)))
+  ;; Shared 6-GPR zero-TLS PWF-hoisted bit-matrix masking step (sequential live ranges -> zero stack spills inside loop!).
+  (defmacro mask-bits-step (self cb bb wb dp rem meta idx m0-expr nw s2-sh s2-lsh lim)
+    (let ((tail `(,bb ,wb (fx+ ,dp 24) (fx- ,rem 1) (fxor (fxand ,meta -16) (if (fx= ,idx ,lim) 0 (fx+ ,idx 1))))))
+      `(if (fx<= ,rem 0) ,cb
+         (let* ((,idx (fxand ,meta 15)) (mbs--m0 ,m0-expr)
+                ((mbs--o1 !u8-vec) (u8-vec-set-u64 ,cb ,dp (u64-xor (u8-vec-u64-at ,bb ,dp) (u64-and (u8-vec-u64-at ,wb ,dp) mbs--m0))))
+                ,@(if (fx>= nw 2)
+                    `((mbs--s4 (u64-shr mbs--m0 4)) (mbs--p1 (fx+ ,dp 8))
+                      ((mbs--o2 !u8-vec) (u8-vec-set-u64 mbs--o1 mbs--p1 (u64-xor (u8-vec-u64-at ,bb mbs--p1) (u64-and (u8-vec-u64-at ,wb mbs--p1) (u64-or mbs--s4 (u64-shl mbs--s4 60)))))))
+                    nil)
+                ,@(if (fx>= nw 3)
+                    `((mbs--s2 (u64-shr mbs--m0 ,s2-sh)) (mbs--p2 (fx+ ,dp 16))
+                      ((mbs--o3 !u8-vec) (u8-vec-set-u64 mbs--o2 mbs--p2 (u64-xor (u8-vec-u64-at ,bb mbs--p2) (u64-and (u8-vec-u64-at ,wb mbs--p2) (u64-or mbs--s2 (u64-shl mbs--s2 ,s2-lsh)))))))
+                    nil))
+           (,self ,(cond ((fx= nw 1) 'mbs--o1) ((fx= nw 2) 'mbs--o2) (t 'mbs--o3)) ,@tail)))))
+  ;; 6-GPR zero-TLS PWF horizontal & transposed bit-matrix maskers specialized by word count (reuses dead cb -> ZERO tb alloc!).
+  (def- mask-bits-1! ((cb !u8-vec) (bb &u8-vec) (wb &u8-vec) (dp i64) (rem i64) (meta i64)) -> !u8-vec (mask-bits-step mask-bits-1! cb bb wb dp rem meta y12 (let ((b6 (byte (qr-row-p6-bits96) (fx+ (fxshr meta 4) y12)))) (u64-or (u64* b6 18300341342965825) (u64-shl b6 60))) 1 0 0 11))
+  (def- mask-bits-2! ((cb !u8-vec) (bb &u8-vec) (wb &u8-vec) (dp i64) (rem i64) (meta i64)) -> !u8-vec (mask-bits-step mask-bits-2! cb bb wb dp rem meta y12 (let ((b6 (byte (qr-row-p6-bits96) (fx+ (fxshr meta 4) y12)))) (u64-or (u64* b6 18300341342965825) (u64-shl b6 60))) 2 0 0 11))
+  (def- mask-bits-3! ((cb !u8-vec) (bb &u8-vec) (wb &u8-vec) (dp i64) (rem i64) (meta i64)) -> !u8-vec (mask-bits-step mask-bits-3! cb bb wb dp rem meta y12 (let ((b6 (byte (qr-row-p6-bits96) (fx+ (fxshr meta 4) y12)))) (u64-or (u64* b6 18300341342965825) (u64-shl b6 60))) 3 2 60 11))
+  (def- mask-bits-t1! ((tb !u8-vec) (bbt &u8-vec) (wbt &u8-vec) (dp i64) (rem i64) (meta i64)) -> !u8-vec (mask-bits-step mask-bits-t1! tb bbt wbt dp rem meta x6 (let ((b12 (bytes-u16-at (qr-col-p12-bits48) (fxshl (fx+ (fxshr meta 4) x6) 1)))) (u64-or (u64* b12 281543712968705) (u64-shl b12 60))) 1 0 0 5))
+  (def- mask-bits-t2! ((tb !u8-vec) (bbt &u8-vec) (wbt &u8-vec) (dp i64) (rem i64) (meta i64)) -> !u8-vec (mask-bits-step mask-bits-t2! tb bbt wbt dp rem meta x6 (let ((b12 (bytes-u16-at (qr-col-p12-bits48) (fxshl (fx+ (fxshr meta 4) x6) 1)))) (u64-or (u64* b12 281543712968705) (u64-shl b12 60))) 2 0 0 5))
+  (def- mask-bits-t3! ((tb !u8-vec) (bbt &u8-vec) (wbt &u8-vec) (dp i64) (rem i64) (meta i64)) -> !u8-vec (mask-bits-step mask-bits-t3! tb bbt wbt dp rem meta x6 (let ((b12 (bytes-u16-at (qr-col-p12-bits48) (fxshl (fx+ (fxshr meta 4) x6) 1)))) (u64-or (u64* b12 281543712968705) (u64-shl b12 60))) 3 8 48 5))
+  ;; Stamps all 30 format bits directly into bit-matrix cb (or transposed tb) with zero calls, zero idiv, and PWF hoisted!
   (def- format-bits! ((cb !u8-vec) (n i64) (w i64) (i i64) (tr? bool)) -> !u8-vec
-    (if (fx= i 15) cb
+    (if (fx>= i 15) cb
       (let* ((b (fxand (fxshr w i) 1)) (x0 (cond ((fx< i 8) 8) ((fx= i 8) 7) (t (fx- 14 i))))
              (y0 (cond ((fx< i 6) i) ((fx< i 8) (fx+ i 1)) (t 8)))
-             ((o1 !u8-vec) (set-bit-xy! cb x0 y0 b tr?)))
-        (format-bits! (set-bit-xy! o1 (if (fx< i 8) (fx- (fx- n 1) i) 8) (if (fx< i 8) 8 (fx+ (fx- n 15) i)) b tr?) n w (fx+ i 1) tr?))))
+             (r0 (if tr? x0 y0)) (c0 (if tr? y0 x0)) (off0 (fx+ (fx* r0 24) (fxshr c0 3))) (bit0 (fxshl 1 (fxand c0 7)))
+             (old0 (u8-vec-ref cb off0))
+             ((o1 !u8-vec) (u8-vec-set cb off0 (if (fx= b 1) (fxor old0 bit0) (fxand old0 (fxxor bit0 255)))))
+             (x1 (if (fx< i 8) (fx- (fx- n 1) i) 8)) (y1 (if (fx< i 8) 8 (fx+ (fx- n 15) i)))
+             (r1 (if tr? x1 y1)) (c1 (if tr? y1 x1)) (off1 (fx+ (fx* r1 24) (fxshr c1 3))) (bit1 (fxshl 1 (fxand c1 7)))
+             (old1 (u8-vec-ref o1 off1)))
+        (format-bits! (u8-vec-set o1 off1 (if (fx= b 1) (fxor old1 bit1) (fxand old1 (fxxor bit1 255)))) n w (fx+ i 1) tr?))))
   ;; Cold outlined scaled-finder (u >= 2) detector reloading w from L1D (sound z4 quiet-zone filter kills >90% u=2 false positives!).
   (def- has-scaled-finder? ((bm &u8-vec) (dp i64) (off i64)) -> bool
     (let* ((w (if (fx= off 0) (u64-shl (u8-vec-u64-at bm dp) 5) (u8-vec-u64-at bm (fx+ dp off))))
@@ -275,100 +277,101 @@
                                       (u64-shl 127 49))))))
       (not (u64= (u64-or u2 (u64-or u3 u4)) 0))))
   ;; Cold row-level fallback when ORed d6l pre-filter flags a rare u>=2 scaled-finder candidate on row dp (overlap-safe offsets 0/5/10/15!).
-  (def- score-row-scaled ((bm &u8-vec) (dp i64) (n i64) (fast-sc i64) (nw i64)) -> i64
+  (def- score-row-scaled ((bm &u8-vec) (dp i64) (end-dp i64) (fast-sc i64) (nw i64)) -> i64
     (if (or (has-scaled-finder? bm dp 0)
             (and (fx>= nw 2) (has-scaled-finder? bm dp 5))
             (and (fx>= nw 3) (or (has-scaled-finder? bm dp 10) (has-scaled-finder? bm dp 15))))
-      (score-bitrow-exact bm dp 0 n 0 0) fast-sc))
-  ;; Branchless N1+N3+d6l window scorer binding (vsc vd) directly ((z2<<2) implies w[j-1]=0 so ~(d6<<1) is redundant -> -12 ops/row!).
-  (defmacro with-win (vsc vd w e0m n1m cm d6m body)
-    `(let* ((w# ,w) (e# (u64-and (u64-not (u64-xor w# (u64-shl w# 1))) ,e0m))
-            (e2# (u64-and e# (u64-shl e# 1))) (r5# (u64-and e2# (u64-shl e2# 2))) (r5r# (u64-and r5# ,n1m))
-            (n1# (fx+ (i64-popcnt r5r#) (fxshl (i64-popcnt (u64-and r5r# (u64-not (u64-shl r5# 1)))) 1)))
-            (nb# (u64-not w#)) (d2# (u64-and w# (u64-shr w# 1))) (d3# (u64-and d2# (u64-shr w# 2)))
-            (p010# (u64-and (u64-and nb# (u64-shr w# 1)) (u64-shr nb# 2)))
-            (core# (u64-and (u64-and (u64-and p010# (u64-shr d3# 3)) (u64-shr p010# 6)) ,cm))
-            (z2# (u64-and nb# (u64-shr nb# 1)))
-            (n3# (if (u64= core# 0) 0
-                   (let ((z3# (u64-and z2# (u64-shr nb# 2))))
-                     (fx* 40 (fx+ (i64-popcnt (u64-and core# (u64-shl z3# 3))) (i64-popcnt (u64-and core# (u64-shr z3# 9))))))))
-            (,vsc (fx+ n1# n3#))
-            (d6# (u64-and d3# (u64-shr d3# 3)))
-            (,vd (u64-and (u64-and d6# (u64-and (u64-shl z2# 2) ,d6m))
-                          (u64-or (u64-and (u64-shr z2# 6) (u64-shl d2# 4)) (u64-shr d3# 6)))))
-       ,body))
-  ;; Computes hoisted N1 bitmask of low cnt bits (cnt in 0..59; shifted left in-loop).
-  (defmacro n1-mask (cnt) `(let ((c# ,cnt)) (cond ((fx<= c# 0) 0) ((fx>= c# 59) 576460752303423487) (t (fx- (fxshl 1 c#) 1)))))
-  ;; 6-GPR zero-TLS flat row-at-a-time N1+N3 scorers (end_n = (end-dp << 8) | n; 55/45/48/29-bit N1 windows: v1..9=1w, v10..20=2w, v21..32=3w, v33..40=4w!).
-  (def- score-rows-1 ((bm &u8-vec) (dp i64) (end-n i64) (m0 i64) (sc i64) (lim i64)) -> i64
-    (if (or (fx>= dp (fxshr end-n 8)) (fx>= sc lim)) sc
-      (with-win s0 d0 (u64-shl (u8-vec-u64-at bm dp) 5) (u64-shl (u64-not 0) 6) (u64-shl m0 5) (u64-shl 562949953421311 4) (u64-shl 140737488355327 9)
-        (score-rows-1 bm (fx+ dp 24) end-n m0 (fx+ sc (if (u64= d0 0) s0 (score-row-scaled bm dp (fxand end-n 255) s0 1))) lim))))
-  (def- score-rows-2 ((bm &u8-vec) (dp i64) (end-n i64) (m1 i64) (sc i64) (lim i64)) -> i64
-    (if (or (fx>= dp (fxshr end-n 8)) (fx>= sc lim)) sc
-      (let ((all (u64-not 0)))
-        (with-win s0 d0 (u64-shl (u8-vec-u64-at bm dp) 5) (u64-shl all 6) (u64-shl 36028797018963967 5) (u64-shl 562949953421311 4) (u64-shl 140737488355327 9)
-          (with-win s1 d1 (u8-vec-u64-at bm (fx+ dp 5)) all (u64-shl m1 15) (u64-shl 35184372088831 8) (u64-shl 35184372088831 11)
-            (let ((rs (fx+ s0 s1)))
-              (score-rows-2 bm (fx+ dp 24) end-n m1 (fx+ sc (if (u64= (u64-or d0 d1) 0) rs (score-row-scaled bm dp (fxand end-n 255) rs 2))) lim)))))))
-  (def- score-rows-3 ((bm &u8-vec) (dp i64) (end-n i64) (m2 i64) (sc i64) (lim i64)) -> i64
-    (if (or (fx>= dp (fxshr end-n 8)) (fx>= sc lim)) sc
-      (let ((all (u64-not 0)))
-        (with-win s0 d0 (u64-shl (u8-vec-u64-at bm dp) 5) (u64-shl all 6) (u64-shl 36028797018963967 5) (u64-shl 562949953421311 4) (u64-shl 140737488355327 9)
-          (with-win s1 d1 (u8-vec-u64-at bm (fx+ dp 5)) all (u64-shl 35184372088831 15) (u64-shl 35184372088831 8) (u64-shl 35184372088831 11)
-            (let ((sa (fx+ s0 s1)) (sd (u64-or d0 d1)))
-              (with-win s2 d2 (u8-vec-u64-at bm (fx+ dp 11)) all (u64-shl m2 12) (u64-shl 281474976710655 5) (u64-shl 281474976710655 8)
-                (let ((rs (fx+ sa s2)))
-                  (score-rows-3 bm (fx+ dp 24) end-n m2 (fx+ sc (if (u64= (u64-or sd d2) 0) rs (score-row-scaled bm dp (fxand end-n 255) rs 3))) lim)))))))))
-  (def- score-rows-4 ((bm &u8-vec) (dp i64) (end-n i64) (m3 i64) (sc i64) (lim i64)) -> i64
-    (if (or (fx>= dp (fxshr end-n 8)) (fx>= sc lim)) sc
-      (let ((all (u64-not 0)) (cm48 (u64-shl 281474976710655 5)) (dm48 (u64-shl 281474976710655 8)))
-        (with-win s0 d0 (u64-shl (u8-vec-u64-at bm dp) 5) (u64-shl all 6) (u64-shl 36028797018963967 5) (u64-shl 562949953421311 4) (u64-shl 140737488355327 9)
-          (with-win s1 d1 (u8-vec-u64-at bm (fx+ dp 5)) all (u64-shl 35184372088831 15) (u64-shl 35184372088831 8) (u64-shl 35184372088831 11)
-            (let ((sa1 (fx+ s0 s1)) (sd1 (u64-or d0 d1)))
-              (with-win s2 d2 (u8-vec-u64-at bm (fx+ dp 11)) all (u64-shl 281474976710655 12) cm48 dm48
-                (let ((sa2 (fx+ sa1 s2)) (sd2 (u64-or sd1 d2)))
-                  (with-win s3 d3 (u8-vec-u64-at bm (fx+ dp 17)) all (u64-shl m3 12) cm48 dm48
-                    (let ((rs (fx+ sa2 s3)))
-                      (score-rows-4 bm (fx+ dp 24) end-n m3 (fx+ sc (if (u64= (u64-or sd2 d3) 0) rs (score-row-scaled bm dp (fxand end-n 255) rs 4))) lim)))))))))))
+      (score-bitrow-exact bm dp 0 (fx/ end-dp 24) 0 0) fast-sc))
+  ;; Branchless N1+N3+d6l window scorer reusing ne#/e#/e2#/r5#/r5s# across N1, N3, and d6l (zero d6 branch mispredicts on padded QR!).
+  (defmacro with-win (vsc vd w e0m n1m cm1 d6m5 body)
+    (let ((e-expr (if (null e0m) `(u64-not ne#) `(u64-and (u64-not ne#) ,e0m))))
+      `(let* ((w# ,w) (ne# (u64-xor w# (u64-shl w# 1))) (e# ,e-expr)
+              (e2# (u64-and e# (u64-shl e# 1))) (r5# (u64-and e2# (u64-shl e2# 2)))
+              (r5r# (u64-and r5# ,n1m)) (r5s# (u64-shl r5# 1))
+              (n1# (fx+ (i64-popcnt r5r#) (fxshl (i64-popcnt (u64-and r5r# (u64-not r5s#))) 1)))
+              (p010# (u64-and (u64-and ne# (u64-shr ne# 1)) w#))
+              (d3s# (u64-and e2# w#))
+              (core# (u64-and (u64-and (u64-and p010# (u64-shr d3s# 4)) (u64-shr p010# 6)) ,cm1))
+              (nb# (u64-not w#))
+              (n3# (if (u64= core# 0) 0
+                     (let* ((z2# (u64-and nb# (u64-shr nb# 1))) (z3# (u64-and z2# (u64-shr nb# 2))))
+                       (fx* 40 (fx+ (i64-popcnt (u64-and core# (u64-shl z3# 4))) (i64-popcnt (u64-and core# (u64-shr z3# 8))))))))
+              (,vsc (fx+ n1# n3#))
+              (d6s# (u64-and (u64-and (u64-and r5# r5s#) w#) ,d6m5))
+              (z2s# (u64-and e# nb#))
+              (,vd (u64-and (u64-and d6s# (u64-shl z2s# 6))
+                            (u64-or (u64-and (u64-shr z2s# 2) (u64-shl (u64-and e# w#) 8)) (u64-shr d3s# 3)))))
+         ,body)))
+  ;; Computes hoisted N1 bitmask of low cnt bits (cnt in 0..55; pre-shifted by sh into 60-bit fixnum before entering loop!).
+  (defmacro n1-mask (cnt sh) `(let ((c# ,cnt)) (fxshl (cond ((fx<= c# 0) 0) ((fx>= c# 55) 36028797018963967) (t (fx- (fxshl 1 c#) 1))) ,sh)))
+  ;; 6-GPR zero-TLS canonical-IV flat row-at-a-time N1+N3 scorers (compile-time folded masks -> zero constant spills!).
+  (def- score-rows-1 ((bm &u8-vec) (dp i64) (end-dp i64) (m0 i64) (sc i64) (lim i64)) -> i64
+    (if (or (fx>= dp end-dp) (fx>= sc lim)) sc
+      (with-win s0 d0 (u64-shl (u8-vec-u64-at bm dp) 5) -64 m0 18014398509481952 (u64-shl 140737488355327 14)
+        (score-rows-1 bm (fx+ dp 24) end-dp m0 (fx+ sc (if (u64= d0 0) s0 (score-row-scaled bm dp end-dp s0 1))) lim))))
+  (def- score-rows-2 ((bm &u8-vec) (dp i64) (end-dp i64) (m1 i64) (sc i64) (lim i64)) -> i64
+    (if (or (fx>= dp end-dp) (fx>= sc lim)) sc
+      (with-win s0 d0 (u64-shl (u8-vec-u64-at bm dp) 5) -64 1152921504606846944 18014398509481952 (u64-shl 140737488355327 14)
+        (with-win s1 d1 (u8-vec-u64-at bm (fx+ dp 5)) nil m1 18014398509481472 (u64-shl 35184372088831 16)
+          (let ((rs (fx+ s0 s1)))
+            (score-rows-2 bm (fx+ dp 24) end-dp m1 (fx+ sc (if (u64= (u64-or d0 d1) 0) rs (score-row-scaled bm dp end-dp rs 2))) lim))))))
+  (def- score-rows-3 ((bm &u8-vec) (dp i64) (end-dp i64) (m2 i64) (sc i64) (lim i64)) -> i64
+    (if (or (fx>= dp end-dp) (fx>= sc lim)) sc
+      (with-win s0 d0 (u64-shl (u8-vec-u64-at bm dp) 5) -64 1152921504606846944 18014398509481952 (u64-shl 140737488355327 14)
+        (with-win s1 d1 (u8-vec-u64-at bm (fx+ dp 5)) nil 1152921504606814208 18014398509481472 (u64-shl 35184372088831 16)
+          (let ((sa (fx+ s0 s1)) (sd (u64-or d0 d1)))
+            (with-win s2 d2 (u8-vec-u64-at bm (fx+ dp 11)) nil m2 18014398509481920 (u64-shl 281474976710655 13)
+              (let ((rs (fx+ sa s2)))
+                (score-rows-3 bm (fx+ dp 24) end-dp m2 (fx+ sc (if (u64= (u64-or sd d2) 0) rs (score-row-scaled bm dp end-dp rs 3))) lim))))))))
+  (def- score-rows-4 ((bm &u8-vec) (dp i64) (end-dp i64) (m3 i64) (sc i64) (lim i64)) -> i64
+    (if (or (fx>= dp end-dp) (fx>= sc lim)) sc
+      (with-win s0 d0 (u64-shl (u8-vec-u64-at bm dp) 5) -64 1152921504606846944 18014398509481952 (u64-shl 140737488355327 14)
+        (with-win s1 d1 (u8-vec-u64-at bm (fx+ dp 5)) nil 1152921504606814208 18014398509481472 (u64-shl 35184372088831 16)
+          (let ((sa1 (fx+ s0 s1)) (sd1 (u64-or d0 d1)))
+            (with-win s2 d2 (u8-vec-u64-at bm (fx+ dp 11)) nil 1152921504606842880 18014398509481920 (u64-shl 281474976710655 13)
+              (let ((sa2 (fx+ sa1 s2)) (sd2 (u64-or sd1 d2)))
+                (with-win s3 d3 (u8-vec-u64-at bm (fx+ dp 17)) nil m3 18014398509481920 (u64-shl 281474976710655 13)
+                  (let ((rs (fx+ sa2 s3)))
+                    (score-rows-4 bm (fx+ dp 24) end-dp m3 (fx+ sc (if (u64= (u64-or sd2 d3) 0) rs (score-row-scaled bm dp end-dp rs 4))) lim))))))))))
   ;; Dispatches once per matrix to the exact 6-GPR 1/2/3/4-window flat scorer (v1..9=1w, v10..20=2w, v21..32=3w, v33..40=4w!).
   (def- score-bitrows ((bm &u8-vec) (end-dp i64) (n i64) (sc i64) (lim i64)) -> i64
-    (let ((en (fxor (fxshl end-dp 8) n)))
-      (cond ((fx<= n 55) (score-rows-1 bm 0 en (n1-mask n) sc lim))
-            ((fx<= n 99) (score-rows-2 bm 0 en (n1-mask (fx- n 55)) sc lim))
-            ((fx<= n 147) (score-rows-3 bm 0 en (n1-mask (fx- n 100)) sc lim))
-            (t (score-rows-4 bm 0 en (n1-mask (fx- n 148)) sc lim)))))
-  ;; Shared N2+N4 finalizer & inline 2x2 block match helper for word-count specialized N2+N4 scorers (tsh hoisted!).
-  (def- cells-fin ((n i64) (dark i64) (blks i64)) -> i64
-    (let* ((total (fx* n n)) (delta (fx- (fx* dark 20) (fx* total 10))) (abs (if (fx< delta 0) (fx- 0 delta) delta)))
+    (cond ((fx<= n 55) (score-rows-1 bm 0 end-dp (n1-mask n 5) sc lim))
+          ((fx<= n 99) (score-rows-2 bm 0 end-dp (n1-mask (fx- n 55) 15) sc lim))
+          ((fx<= n 147) (score-rows-3 bm 0 end-dp (n1-mask (fx- n 100) 12) sc lim))
+          (t (score-rows-4 bm 0 end-dp (n1-mask (fx- n 148) 12) sc lim))))
+  ;; Shared N2+N4 finalizer & inline 2x2 block match helper for word-count specialized N2+N4 scorers (tm hoisted!).
+  (def- cells-fin ((n i64) (pk i64)) -> i64
+    (let* ((dark (fxand pk 65535)) (blks (fxshr pk 16))
+           (total (fx* n n)) (delta (fx- (fx* dark 20) (fx* total 10))) (abs (if (fx< delta 0) (fx- 0 delta) delta)))
       (fx+ (fx* blks 3) (fx* 10 (fx/ (if (fx= abs 0) 0 (fx- abs 1)) total)))))
   (defmacro eq2x2-cnt (c cl u ul m) `(i64-popcnt (u64-and (u64-not (u64-or (u64-or (u64-xor ,c ,cl) (u64-xor ,c ,u)) (u64-xor ,c ,ul))) ,m)))
-  ;; 5-GPR zero-TLS word-count specialized N2+N4 scorers (meta = (end-dp<<16)|(n<<8)|tsh -> ZERO stack params!).
-  (def- score-cells-1 ((cb &u8-vec) (dp i64) (meta i64) (dark i64) (blks i64)) -> i64
-    (if (fx>= dp (fxshr meta 16)) (cells-fin (fxand (fxshr meta 8) 255) dark blks)
+  ;; 6-GPR zero-TLS canonical-IV word-count specialized N2+N4 scorers (invariant end-dp & tsh -> hoisted BCE & LICM-hoisted tm!).
+  (def- score-cells-1 ((cb &u8-vec) (dp i64) (end-dp i64) (tsh i64) (dark i64) (blks i64)) -> i64
+    (if (fx>= dp end-dp) (fxor (fxshl blks 16) dark)
       (let* ((c0 (u8-vec-u64-at cb dp)) (u0 (u8-vec-u64-at cb (fx- dp 24))))
-        (score-cells-1 cb (fx+ dp 24) meta (fx+ dark (i64-popcnt c0))
-          (fx+ blks (eq2x2-cnt c0 (u64-shl c0 1) u0 (u64-shl u0 1) (u64-and (u64-shr (u64-not 0) (fxand meta 255)) (u64-not 1))))))))
-  (def- score-cells-2 ((cb &u8-vec) (dp i64) (meta i64) (dark i64) (blks i64)) -> i64
-    (if (fx>= dp (fxshr meta 16)) (cells-fin (fxand (fxshr meta 8) 255) dark blks)
+        (score-cells-1 cb (fx+ dp 24) end-dp tsh (fx+ dark (i64-popcnt c0))
+          (fx+ blks (eq2x2-cnt c0 (u64-shl c0 1) u0 (u64-shl u0 1) (u64-and (u64-shr (u64-not 0) tsh) (u64-not 1))))))))
+  (def- score-cells-2 ((cb &u8-vec) (dp i64) (end-dp i64) (tsh i64) (dark i64) (blks i64)) -> i64
+    (if (fx>= dp end-dp) (fxor (fxshl blks 16) dark)
       (let* ((c0 (u8-vec-u64-at cb dp)) (c1 (u8-vec-u64-at cb (fx+ dp 8))) (up (fx- dp 24))
              (u0 (u8-vec-u64-at cb up)) (u1 (u8-vec-u64-at cb (fx+ up 8))))
-        (score-cells-2 cb (fx+ dp 24) meta (fx+ dark (fx+ (i64-popcnt c0) (i64-popcnt c1)))
+        (score-cells-2 cb (fx+ dp 24) end-dp tsh (fx+ dark (fx+ (i64-popcnt c0) (i64-popcnt c1)))
           (fx+ blks (fx+ (eq2x2-cnt c0 (u64-shl c0 1) u0 (u64-shl u0 1) (u64-not 1))
-                         (eq2x2-cnt c1 (u64-or (u64-shl c1 1) (u64-shr c0 63)) u1 (u64-or (u64-shl u1 1) (u64-shr u0 63)) (u64-shr (u64-not 0) (fxand meta 255)))))))))
-  (def- score-cells-3 ((cb &u8-vec) (dp i64) (meta i64) (dark i64) (blks i64)) -> i64
-    (if (fx>= dp (fxshr meta 16)) (cells-fin (fxand (fxshr meta 8) 255) dark blks)
+                         (eq2x2-cnt c1 (u64-or (u64-shl c1 1) (u64-shr c0 63)) u1 (u64-or (u64-shl u1 1) (u64-shr u0 63)) (u64-shr (u64-not 0) tsh))))))))
+  (def- score-cells-3 ((cb &u8-vec) (dp i64) (end-dp i64) (tsh i64) (dark i64) (blks i64)) -> i64
+    (if (fx>= dp end-dp) (fxor (fxshl blks 16) dark)
       (let* ((c0 (u8-vec-u64-at cb dp)) (c1 (u8-vec-u64-at cb (fx+ dp 8))) (c2 (u8-vec-u64-at cb (fx+ dp 16)))
              (up (fx- dp 24)) (u0 (u8-vec-u64-at cb up)) (u1 (u8-vec-u64-at cb (fx+ up 8))) (u2 (u8-vec-u64-at cb (fx+ up 16))))
-        (score-cells-3 cb (fx+ dp 24) meta (fx+ dark (fx+ (i64-popcnt c0) (fx+ (i64-popcnt c1) (i64-popcnt c2))))
+        (score-cells-3 cb (fx+ dp 24) end-dp tsh (fx+ dark (fx+ (i64-popcnt c0) (fx+ (i64-popcnt c1) (i64-popcnt c2))))
           (fx+ blks (fx+ (eq2x2-cnt c0 (u64-shl c0 1) u0 (u64-shl u0 1) (u64-not 1))
                          (fx+ (eq2x2-cnt c1 (u64-or (u64-shl c1 1) (u64-shr c0 63)) u1 (u64-or (u64-shl u1 1) (u64-shr u0 63)) (u64-not 0))
-                              (eq2x2-cnt c2 (u64-or (u64-shl c2 1) (u64-shr c1 63)) u2 (u64-or (u64-shl u2 1) (u64-shr u1 63)) (u64-shr (u64-not 0) (fxand meta 255))))))))))
+                              (eq2x2-cnt c2 (u64-or (u64-shl c2 1) (u64-shr c1 63)) u2 (u64-or (u64-shl u2 1) (u64-shr u1 63)) (u64-shr (u64-not 0) tsh)))))))))
   (def- score-cells-bits ((cb &u8-vec) (n i64) (end-dp i64)) -> i64
-    (let* ((r64 (fxand n 63)) (tsh (if (fx= r64 0) 0 (fx- 64 r64))) (meta (fxor (fxshl end-dp 16) (fxor (fxshl n 8) tsh))))
-      (cond ((fx<= n 64) (score-cells-1 cb 24 meta (i64-popcnt (u8-vec-u64-at cb 0)) 0))
-            ((fx<= n 128) (score-cells-2 cb 24 meta (fx+ (i64-popcnt (u8-vec-u64-at cb 0)) (i64-popcnt (u8-vec-u64-at cb 8))) 0))
-            (t (score-cells-3 cb 24 meta (fx+ (i64-popcnt (u8-vec-u64-at cb 0)) (fx+ (i64-popcnt (u8-vec-u64-at cb 8)) (i64-popcnt (u8-vec-u64-at cb 16)))) 0)))))
+    (let* ((r64 (fxand n 63)) (tsh (if (fx= r64 0) 0 (fx- 64 r64))))
+      (cells-fin n
+        (cond ((fx<= n 64) (score-cells-1 cb 24 end-dp tsh (i64-popcnt (u8-vec-u64-at cb 0)) 0))
+              ((fx<= n 128) (score-cells-2 cb 24 end-dp tsh (fx+ (i64-popcnt (u8-vec-u64-at cb 0)) (i64-popcnt (u8-vec-u64-at cb 8))) 0))
+              (t (score-cells-3 cb 24 end-dp tsh (fx+ (i64-popcnt (u8-vec-u64-at cb 0)) (fx+ (i64-popcnt (u8-vec-u64-at cb 8)) (i64-popcnt (u8-vec-u64-at cb 16)))) 0))))))
   ;; Zero-alloc 5-GPR 8x8 bit-block transpose (dropped unused nb param!): packs 8 bytes of cb, 9-op HD xpose, stores 8 bytes into tb!
   (def- xpose-8x8-bits! ((tb !u8-vec) (cb &u8-vec) (dp i64) (off i64) (rem i64)) -> !u8-vec
     (if (fx<= rem 0) tb
@@ -400,11 +403,10 @@
   ;; Tries all 8 masks reusing ONE L1d-hot cb buffer for BOTH horiz and vert (ZERO tb alloc, cb param 0 PWF!).
   (def- choose-bits ((cb !u8-vec) (bb &u8-vec) (wb &u8-vec) (bbt &u8-vec) (wbt &u8-vec) (n i64) (e i64) (i i64) (best i64) (bi i64)) -> i64
     (if (fx= i 8) bi
-      (let* ((end-dp (fx* n 24)) (fw (q/qr-format-word e i))
-             (hm (fxor (fxshl end-dp 16) (fxshl (fx* i 12) 4)))
-             ((c0 !u8-vec) (cond ((fx<= n 64) (mask-bits-1! cb bb wb 0 hm))
-                                 ((fx<= n 128) (mask-bits-2! cb bb wb 0 hm))
-                                 (t (mask-bits-3! cb bb wb 0 hm))))
+      (let* ((end-dp (fx* n 24)) (fw (q/qr-format-word e i)) (hm (fxshl (fx* i 12) 4))
+             ((c0 !u8-vec) (cond ((fx<= n 64) (mask-bits-1! cb bb wb 0 n hm))
+                                 ((fx<= n 128) (mask-bits-2! cb bb wb 0 n hm))
+                                 (t (mask-bits-3! cb bb wb 0 n hm))))
              ((c1 !u8-vec) (format-bits! c0 n fw 0 nil))
              (sc0 (score-cells-bits c1 n end-dp)))
         (if (fx>= sc0 best)
@@ -412,10 +414,10 @@
           (let ((sc1 (score-bitrows c1 end-dp n sc0 best)))
             (if (fx>= sc1 best)
               (choose-bits c1 bb wb bbt wbt n e (fx+ i 1) best bi)
-              (let* ((vm (fxor (fxshl end-dp 16) (fxshl (fx* i 6) 4)))
-                     ((t0 !u8-vec) (cond ((fx<= n 64) (mask-bits-t1! c1 bbt wbt 0 vm))
-                                         ((fx<= n 128) (mask-bits-t2! c1 bbt wbt 0 vm))
-                                         (t (mask-bits-t3! c1 bbt wbt 0 vm))))
+              (let* ((vm (fxshl (fx* i 6) 4))
+                     ((t0 !u8-vec) (cond ((fx<= n 64) (mask-bits-t1! c1 bbt wbt 0 n vm))
+                                         ((fx<= n 128) (mask-bits-t2! c1 bbt wbt 0 n vm))
+                                         (t (mask-bits-t3! c1 bbt wbt 0 n vm))))
                      ((t1 !u8-vec) (format-bits! t0 n fw 0 t))
                      (score (score-bitrows t1 end-dp n sc1 best)))
                 (if (fx< score best)
@@ -425,9 +427,8 @@
   (def- choose ((base &u8-vec) (n i64) (e i64) (wr &u8-vec) (tpl? bool)) -> QrMask
     (let* ((total (len base)) (rows8 (fxand (fx+ n 7) -8)) (bsize (fx+ (fx* rows8 24) 8))
            (nb (fxshr (fx+ n 7) 3)) (r64 (fxand n 63)) (tsh (if (fx= r64 0) 0 (fx- 64 r64)))
-           (pm (fxor (fxshl total 16) (fxor (fxshl n 8) (fxshl tsh 1))))
-           (bb (pack-bits-mat! (u8-vec-make bsize 0) base 0 0 (fxor pm 1)))
-           (wb (pack-bits-mat! (u8-vec-make bsize 0) wr 0 0 (if tpl? pm (fxor pm 1))))
+           (bb (pack-bits-mat! (u8-vec-make bsize 0) base total n tsh 1))
+           (wb (pack-bits-mat! (u8-vec-make bsize 0) wr total n tsh (if tpl? 0 1)))
            (bbt (transpose-bits! (u8-vec-make bsize 0) bb n nb 0 0))
            (wbt (transpose-bits! (u8-vec-make bsize 0) wb n nb 0 0))
            (bi (choose-bits (u8-vec-make bsize 0) bb wb bbt wbt n e 0 2147483647 0))

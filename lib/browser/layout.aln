@@ -719,70 +719,74 @@
   (def layout-aml-doc ((doc ast/AmlDoc) (env LayoutEnv)) -> LayoutBox
     (layout-aml-node (ast/amldoc-root doc) (ast/amldoc-styles doc) (ast/amldoc-actn doc) env))
   ;; Local-struct vertical ink-hull helpers for paint viewport culling (`q4-end-v`, `box-self-ink`, `box-ink-work`).
-  (def- q4-end-v ((v i64) (d i64)) -> i64
-    (cond ((and (fx>= v 0) (fx>= d 0)) (if (or (fx> v 536870911) (fx> d 536870911)) 536870911 (qclamp (fx+ v d))))
-          ((and (fx< v 0) (fx< d 0)) (if (or (fx< v -536870912) (fx< d -536870912)) -536870912 (qclamp (fx+ v d))))
-          (t (qclamp (fx+ v d)))))
-  (def- box-self-ink ((bx LayoutBox) (vy0 i64) (vy1 i64) (acc i64)) -> i64
-    (let* ((r (layoutbox-rect bx)) (st (layoutbox-style bx)) (bw (ast/computedstyle-border-w-q4 st)) (ry (rectq4-y r)) (rh (rectq4-h r))
+  (def- q4-end-v ((v i64) (d i64)) -> i64 (cond ((and (fx>= v 0) (fx>= d 0)) (if (or (fx> v 536870911) (fx> d 536870911)) 536870911 (qclamp (fx+ v d))))
+      ((and (fx< v 0) (fx< d 0)) (if (or (fx< v -536870912) (fx< d -536870912)) -536870912 (qclamp (fx+ v d)))) (t (qclamp (fx+ v d)))))
+  (def- box-self-ink ((bx LayoutBox) (vy0 i64) (vy1 i64) (acc i64)) -> i64 (let* ((r (layoutbox-rect bx)) (st (layoutbox-style bx))
+           (bw (ast/computedstyle-border-w-q4 st)) (ry (rectq4-y r)) (rh (rectq4-h r))
            (b0 (if (or (not (fx= (fxand acc 1) 0)) (fx< (if (fx= bw 0) ry (qclamp (fx- ry bw))) vy1)) 1 0))
            (b1 (if (or (not (fx= (fxand acc 2) 0)) (and (fx> ry vy0) (fx< vy0 536870911) (fx>= rh 0) (fx>= bw 0))) 2
                  (let* ((y1-box (q4-end-v ry (fx+ rh bw))) (lines (layoutbox-lines bx))
                         (y1 (if (or (fx> y1-box vy0) (null lines)) y1-box
-                              (let* ((fs0 (ast/computedstyle-font-size-q4 st)) (fs (if (fx> fs0 0) fs0 256))
-                                     (lh (if (fx= fs 256) 341 (fx+ fs (fx/ fs 3))))
-                                     (y1-txt (q4-end-v ry (fx+ (ast/computedstyle-pad-t-q4 st) (fx+ fs (fx* (len lines) lh))))))
-                                (if (fx> y1-txt y1-box) y1-txt y1-box)))))
-                   (if (fx> y1 vy0) 2 0)))))
-      (fxor b0 b1)))
+                              (let* ((fs0 (ast/computedstyle-font-size-q4 st)) (fs (if (fx> fs0 0) fs0 256)) (lh (if (fx= fs 256) 341 (fx+ fs (fx/ fs 3))))
+                                     (y1-txt (q4-end-v ry (fx+ (ast/computedstyle-pad-t-q4 st) (fx+ fs (fx* (len lines) lh)))))) (if (fx> y1-txt y1-box) y1-txt y1-box)))))
+                   (if (fx> y1 vy0) 2 0))))) (fxor b0 b1)))
   (def- box-ink-work ((cur (list LayoutBox)) (stk (list (list LayoutBox))) (vy0 i64) (vy1 i64) (acc i64)) -> i64
     (cond ((fx= acc 3) 3) ((null cur) (if (null stk) acc (box-ink-work (car stk) (cdr stk) vy0 vy1 acc)))
-      (t (let* (((bx LayoutBox) (car cur)) (rst (cdr cur)) (acc1 (box-self-ink bx vy0 vy1 acc)))
-           (if (fx= acc1 3) 3
-             (let* ((st (layoutbox-style bx))
-                    (cs (if (or (fx= (layoutbox-kind bx) (ast/NK-SCROLL)) (not (fx= (fxand (ast/computedstyle-text-weight-flags st) 16) 0))) nil (layoutbox-children bx))))
-               (cond ((null cs) (box-ink-work rst stk vy0 vy1 acc1)) ((null rst) (box-ink-work cs stk vy0 vy1 acc1))
-                     (t (box-ink-work cs (cons rst stk) vy0 vy1 acc1)))))))))
+      (t (let* (((bx LayoutBox) (car cur)) (rst (cdr cur)) (acc1 (box-self-ink bx vy0 vy1 acc))) (if (fx= acc1 3) 3
+             (let* ((st (layoutbox-style bx)) (cs (if (or (fx= (layoutbox-kind bx) (ast/NK-SCROLL)) (not (fx= (fxand (ast/computedstyle-text-weight-flags st) 16) 0))) nil (layoutbox-children bx))))
+               (cond ((null cs) (box-ink-work rst stk vy0 vy1 acc1)) ((null rst) (box-ink-work cs stk vy0 vy1 acc1)) (t (box-ink-work cs (cons rst stk) vy0 vy1 acc1)))))))))
   ;; Typed-parameter above-viewport scan: inlines 1-child leaf check + exploits `clip?(pst)==nil` invariant to skip cross-module style reads!
-  (def- box-has-above-bx? ((bx LayoutBox) (rst (list LayoutBox)) (stk (list (list LayoutBox)))
-                           (vy1 i64) (pst ast/ComputedStyle) (pbw i64)) -> bool
-    (let* ((r (layoutbox-rect bx)) (st (layoutbox-style bx)) (same? (eq st pst))
-           (ry (rectq4-y r)) (bw (if same? pbw (ast/computedstyle-border-w-q4 st))))
+  (def- box-has-above-bx? ((bx LayoutBox) (rst (list LayoutBox)) (stk (list (list LayoutBox))) (vy1 i64) (pst ast/ComputedStyle) (pbw i64)) -> bool
+    (let* ((r (layoutbox-rect bx)) (st (layoutbox-style bx)) (same? (eq st pst)) (ry (rectq4-y r)) (bw (if same? pbw (ast/computedstyle-border-w-q4 st))))
       (if (fx< (if (fx= bw 0) ry (qclamp (fx- ry bw))) vy1) t
         (let ((raw-cs (layoutbox-children bx)))
-          (if (or (null raw-cs) (fx= (layoutbox-kind bx) (ast/NK-SCROLL))
-                  (and (not same?) (not (fx= (fxand (ast/computedstyle-text-weight-flags st) 16) 0))))
-            (cond ((not (null rst)) (box-has-above-bx? (car rst) (cdr rst) stk vy1 pst pbw))
-                  ((null stk) nil)
+          (if (or (null raw-cs) (fx= (layoutbox-kind bx) (ast/NK-SCROLL)) (and (not same?) (not (fx= (fxand (ast/computedstyle-text-weight-flags st) 16) 0))))
+            (cond ((not (null rst)) (box-has-above-bx? (car rst) (cdr rst) stk vy1 pst pbw)) ((null stk) nil)
                   (t (let ((nxt (car stk))) (box-has-above-bx? (car nxt) (cdr nxt) (cdr stk) vy1 pst pbw))))
             (let ((lr (if (null (cdr raw-cs))
-                        (let (((c0 LayoutBox) (car raw-cs)))
-                          (if (not (null (layoutbox-children c0))) -1
+                        (let (((c0 LayoutBox) (car raw-cs))) (if (not (null (layoutbox-children c0))) -1
                             (let ((cr (layoutbox-rect c0)) (cst (layoutbox-style c0)))
-                              (if (and (eq cr r) (eq cst st)) 0
-                                (let ((cy (rectq4-y cr)) (cbw (if (eq cst st) bw (ast/computedstyle-border-w-q4 cst))))
-                                  (if (fx< (if (fx= cbw 0) cy (qclamp (fx- cy cbw))) vy1) 1 0))))))
-                        -1)))
-              (cond ((fx= lr 1) t)
-                    ((fx= lr 0)
-                     (cond ((not (null rst)) (box-has-above-bx? (car rst) (cdr rst) stk vy1 st bw))
-                           ((null stk) nil)
-                           (t (let ((nxt (car stk))) (box-has-above-bx? (car nxt) (cdr nxt) (cdr stk) vy1 st bw)))))
-                    ((null rst) (box-has-above-bx? (car raw-cs) (cdr raw-cs) stk vy1 st bw))
-                    (t (box-has-above-bx? (car raw-cs) (cdr raw-cs) (cons rst stk) vy1 st bw)))))))))
-  ;; Local-struct visibility test & batch collector exported for browser.paint viewport culling.
-  (def layoutbox-visible-in-y? ((cb LayoutBox) (vy0 i64) (vy1 i64)) -> bool
-    (let* ((r (layoutbox-rect cb)) (st (layoutbox-style cb)) (bw (ast/computedstyle-border-w-q4 st))
-           (ry (rectq4-y r)) (rh (rectq4-h r)) (top-ok (fx< (if (fx= bw 0) ry (qclamp (fx- ry bw))) vy1))
+                              (if (and (eq cst st) (or (eq cr r) (fx= (rectq4-y cr) ry))) 0
+                                (let ((cy (rectq4-y cr)) (cbw (if (eq cst st) bw (ast/computedstyle-border-w-q4 cst)))) (if (fx< (if (fx= cbw 0) cy (qclamp (fx- cy cbw))) vy1) 1 0)))))) -1)))
+              (cond ((fx= lr 1) t) ((fx= lr 0) (cond ((not (null rst)) (box-has-above-bx? (car rst) (cdr rst) stk vy1 st bw)) ((null stk) nil)
+                                                     (t (let ((nxt (car stk))) (box-has-above-bx? (car nxt) (cdr nxt) (cdr stk) vy1 st bw)))))
+                    ((null rst) (box-has-above-bx? (car raw-cs) (cdr raw-cs) stk vy1 st bw)) (t (box-has-above-bx? (car raw-cs) (cdr raw-cs) (cons rst stk) vy1 st bw)))))))))
+  ;; Local-struct visibility test & cached-style batch collector exported for browser.paint viewport culling.
+  (def- box-vis-cached? ((cb LayoutBox) (vy0 i64) (vy1 i64) (bw i64) (clip? bool)) -> bool
+    (let* ((r (layoutbox-rect cb)) (ry (rectq4-y r)) (rh (rectq4-h r)) (top-ok (fx< (if (fx= bw 0) ry (qclamp (fx- ry bw))) vy1))
            (bot-fast (and (fx> ry vy0) (fx< vy0 536870911) (fx>= rh 0) (fx>= bw 0))))
       (cond ((and top-ok bot-fast) t)
-            ((and (not top-ok) bot-fast)
-             (if (or (fx= (layoutbox-kind cb) (ast/NK-SCROLL)) (not (fx= (fxand (ast/computedstyle-text-weight-flags st) 16) 0)))
-               nil (let ((cs (layoutbox-children cb))) (if (null cs) nil (box-has-above-bx? (car cs) (cdr cs) nil vy1 st bw)))))
-            (t (let ((m0 (box-self-ink cb vy0 vy1 0)))
-                 (if (fx= m0 3) t
-                   (let ((cs (if (or (fx= (layoutbox-kind cb) (ast/NK-SCROLL)) (not (fx= (fxand (ast/computedstyle-text-weight-flags st) 16) 0))) nil (layoutbox-children cb))))
-                     (cond ((null cs) nil) ((fx= m0 2) (box-has-above-bx? (car cs) (cdr cs) nil vy1 st bw))
-                           (t (fx= (box-ink-work cs nil vy0 vy1 m0) 3))))))))))
-  (def layoutbox-collect-visible-rev ((cs (list LayoutBox)) (vy0 i64) (vy1 i64) (rev (list LayoutBox))) -> (list LayoutBox)
-    (if (null cs) rev (let (((cb LayoutBox) (car cs))) (layoutbox-collect-visible-rev (cdr cs) vy0 vy1 (if (layoutbox-visible-in-y? cb vy0 vy1) (cons cb rev) rev))))))
+            ((and (not top-ok) bot-fast) (if (or clip? (fx= (layoutbox-kind cb) (ast/NK-SCROLL))) nil
+               (let ((cs (layoutbox-children cb))) (if (null cs) nil (box-has-above-bx? (car cs) (cdr cs) nil vy1 (layoutbox-style cb) bw)))))
+            (t (let ((m0 (box-self-ink cb vy0 vy1 0))) (if (fx= m0 3) t
+                   (let ((cs (if (or clip? (fx= (layoutbox-kind cb) (ast/NK-SCROLL))) nil (layoutbox-children cb))))
+                     (cond ((null cs) nil) ((fx= m0 2) (box-has-above-bx? (car cs) (cdr cs) nil vy1 (layoutbox-style cb) bw)) (t (fx= (box-ink-work cs nil vy0 vy1 m0) 3))))))))))
+  ;; Exported vertical viewport visibility test for one LayoutBox (delegates to cached-style helper).
+  (def layoutbox-visible-in-y? ((cb LayoutBox) (vy0 i64) (vy1 i64)) -> bool (let ((st (layoutbox-style cb))) (box-vis-cached? cb vy0 vy1 (ast/computedstyle-border-w-q4 st) (not (fx= (fxand (ast/computedstyle-text-weight-flags st) 16) 0)))))
+  ;; Fast cached-style check for 2-child off-screen cards (h3/p -> single leaf #text): 0 cross-module calls on cards 1..171!
+  (def- collect-vis-go ((cs (list LayoutBox)) (vy0 i64) (vy1 i64) (rev (list LayoutBox)) (lst (? ast/ComputedStyle)) (lbw i64) (lclip? bool) (lcst (? ast/ComputedStyle))) -> (list LayoutBox)
+    (if (null cs) rev
+      (let* (((cb LayoutBox) (car cs)) (st (layoutbox-style cb)) (same? (and (not (null lst)) (eq st lst)))
+             (bw (if same? lbw (ast/computedstyle-border-w-q4 st))) (clip? (if same? lclip? (not (fx= (fxand (ast/computedstyle-text-weight-flags st) 16) 0))))
+             (r (layoutbox-rect cb)) (ry (rectq4-y r)) (rh (rectq4-h r)) (top-ok (fx< (if (fx= bw 0) ry (qclamp (fx- ry bw))) vy1))
+             (bot-fast (and (fx> ry vy0) (fx< vy0 536870911) (fx>= rh 0) (fx>= bw 0))))
+        (cond ((and top-ok bot-fast) (collect-vis-go (cdr cs) vy0 vy1 (cons cb rev) st bw clip? lcst))
+          ((and (not top-ok) bot-fast)
+           (if (or clip? (fx= (layoutbox-kind cb) (ast/NK-SCROLL))) (collect-vis-go (cdr cs) vy0 vy1 rev st bw clip? lcst)
+             (let ((kids (layoutbox-children cb)))
+               (cond ((null kids) (collect-vis-go (cdr cs) vy0 vy1 rev st bw clip? lcst))
+                 ((and (not (null (cdr kids))) (null (cdr (cdr kids))) (not (null lcst)))
+                  (let* (((k0 LayoutBox) (car kids)) ((k1 LayoutBox) (car (cdr kids))) (s0 (layoutbox-style k0)) (s1 (layoutbox-style k1)))
+                    (if (and (eq s0 lcst) (eq s1 lcst) (fx>= (rectq4-y (layoutbox-rect k0)) vy1) (fx>= (rectq4-y (layoutbox-rect k1)) vy1)
+                             (let ((g0s (layoutbox-children k0)) (g1s (layoutbox-children k1)))
+                               (and (not (null g0s)) (null (cdr g0s)) (not (null g1s)) (null (cdr g1s))
+                                    (let (((g0 LayoutBox) (car g0s)) ((g1 LayoutBox) (car g1s)))
+                                      (and (null (layoutbox-children g0)) (null (layoutbox-children g1)) (eq (layoutbox-style g0) lcst) (eq (layoutbox-style g1) lcst)
+                                           (fx>= (rectq4-y (layoutbox-rect g0)) vy1) (fx>= (rectq4-y (layoutbox-rect g1)) vy1))))))
+                      (collect-vis-go (cdr cs) vy0 vy1 rev st bw clip? lcst)
+                      (collect-vis-go (cdr cs) vy0 vy1 (if (box-has-above-bx? (car kids) (cdr kids) nil vy1 st bw) (cons cb rev) rev) st bw clip? lcst))))
+                 (t (let* (((k0 LayoutBox) (car kids)) (ks0 (layoutbox-style k0))
+                           (ncst (if (and (null lcst) (fx= (ast/computedstyle-border-w-q4 ks0) 0) (fx= (fxand (ast/computedstyle-text-weight-flags ks0) 16) 0)) ks0 lcst)))
+                      (collect-vis-go (cdr cs) vy0 vy1 (if (box-has-above-bx? k0 (cdr kids) nil vy1 st bw) (cons cb rev) rev) st bw clip? ncst)))))))
+          (t (collect-vis-go (cdr cs) vy0 vy1 (if (box-vis-cached? cb vy0 vy1 bw clip?) (cons cb rev) rev) st bw clip? lcst))))))
+  (def layoutbox-collect-visible-rev ((cs (list LayoutBox)) (vy0 i64) (vy1 i64) (rev (list LayoutBox))) -> (list LayoutBox) (collect-vis-go cs vy0 vy1 rev nil 0 nil nil)))
