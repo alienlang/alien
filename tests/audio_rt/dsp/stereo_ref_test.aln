@@ -1,0 +1,218 @@
+;;; tests/audio_rt/dsp/stereo_ref_test.aln -- Gains, delays, filters, dynamics and effects with two channels against scalar f64 references
+;;; Run with: build/alien --lib-dir lib --lib-dir tests/audio_rt --file tests/audio_rt/dsp/stereo_ref_test.aln --run main -O2 --caps none --strict-types
+;;; Each side carries a signal of its own and is compared on its own, sample by sample and at its absolute level. Every gain, pan, mix, time and
+;;; smoothing parameter is away from its default, 0, 1 and the centre, and changes while the program runs where it may.
+;;; 1. Graph nodes: gain, mix, pan, DC blocker, parameter smoother, biquad cascade, waveshapers and both delays, and the two-bus gain kernel.
+;;; 2. The voice bank: saw, filter and envelope of eight voices, the even ones on the left.
+;;; 3. Compressor, limiter and meter. Both sides share one envelope.
+;;; 4. Chorus and flanger with their two oscillators a quarter turn apart.
+;;; 5. The multiband compressor: crossover, three compressors, sum and limiter.
+;;; 6. Convolution with one impulse response per side.
+;;; 7. The pitch shifter: swapped inputs give swapped outputs, a silent side stays silent, at ratio 1 each side
+;;;    comes back 1024 frames later, and quiet noise on one side does not disturb the pitch of the other.
+;;; 8. The music chain is its voice bank, reverb and limiter in a row.
+;;; main returns 0 when every group passes, else the 1-based index of the first failing group.
+
+(import result :as res)
+(import ml.math_pure :as mp)
+(import audio_rt.sched :as sc)
+(import audio_rt.graph :as gr)
+(import audio_rt.lower :as lw)
+(import audio_rt.gain_kernel :as gk)
+(import audio_rt.kernels_w2 :as kw2)
+(import audio_rt.nodes_studio :as nst)
+(import audio_rt.nodes_reverb :as nrv)
+(import audio_rt.nodes_spectral :as nsc)
+(import audio_rt.nodes_spatial :as nsp)
+(import audio_rt_ref_helpers :only (noise-list f64v start near-abs setp collect played gap at0))
+(import audio_rt_test_helpers :only (first-fail rep-f fabs))
+
+(type Params (list (pair i64 f64)))
+;; ---- Signals ----
+
+;; Noise of n numbers for side c, and slow sines for effects that read between frames.
+(def- noise ((n i64) (amp f64) (c i64)) -> f64-vec (f64v (car (noise-list n amp (fx+ 101 (fx* 977 c)) nil))))
+(def- hum ((n i64) (c i64)) -> f64-vec (hums n c 0 (f64-vec-make n 0.0)))
+(def- hums ((n i64) (c i64) (i i64) (out !f64-vec)) -> f64-vec
+  (if (fx= i n) out (let ((x (f64 (fx+ i (fx* 211 c)))) (k (if (fx= c 0) 1.0 1.37))) (hums n c (fx+ i 1) (f64-vec-set out i (f64+ (f64* 0.45 (mp/sin (f64* (f64* 0.021 k) x))) (f64* 0.3 (mp/sin (f64* 0.0067 x)))))))))
+;; Block of frame i, and the signal f of a frame over n frames.
+(def- block ((i i64)) -> i64 (fx/ i 128))
+(def- made ((n i64) (i i64) (f (fn (i64) f64)) (out !f64-vec)) -> f64-vec (if (fx= i n) out (made n (fx+ i 1) f (f64-vec-set out i (funcall f i)))))
+(def- signal ((n i64) (f (fn (i64) f64))) -> f64-vec (made n 0 f (f64-vec-make n 0.0)))
+;; Channel c of the outputs is the wanted signal.
+(def- agree ((out f64-vec) (c i64) (want f64-vec) (tol f64) (i i64)) -> bool
+  (let ((n (f64-vec-len want))) (or (fx>= i n) (and (near-abs (f64-vec-ref out (fx+ (fx* c n) i)) (f64-vec-ref want i) tol) (agree out c want tol (fx+ i 1))))))
+(def- both ((out f64-vec) (l f64-vec) (r f64-vec) (tol f64)) -> bool (and (agree out 0 l tol 0) (agree out 1 r tol 0)))
+;; Outputs of a program for the inputs, with parameters that may change with every block.
+(def- outputs ((p sc/Program) (rate i64) (chans i64) (f (fn (i64) Params)) (xs (list f64-vec)) (n i64)) -> f64-vec (played p (start p rate) f xs 0 (fx/ n 128) (f64-vec-make (fx* chans n) 0.0)))
+
+;; ---- 1. Graph nodes ----
+
+(def- param ((id i64) (lo f64) (hi f64) (stable f64)) -> gr/GParam (gr/make-gparam id (cat "p" (str id)) lo hi lo stable))
+(def- ports ((c i64) (n i64)) -> (list gr/GPort) (if (fx= c n) nil (cons (gr/GNodePort 0 c) (ports (fx+ c 1) n))))
+(def- wires ((c i64) (n i64)) -> (list gr/GPort) (if (fx= c n) nil (cons (gr/GIn c) (wires (fx+ c 1) n))))
+(def- node ((fused bool) (ci i64) (co i64) (ps (list gr/GParam)) (bs (list gr/GBank)) (k gr/NodeKind)) -> sc/Program
+  (match (lw/lower-graph (gr/make-graph "one" 128 ci co (list 48000) 6 16 8 fused 1048576 ps bs (list (gr/make-gnode 0 "n0" k (wires 0 ci))) (ports 0 co))) ((res/Ok p) p) ((res/Err m) (error m))))
+;; One value in even blocks and another in odd ones.
+(def- turns ((a f64) (b f64) (k i64)) -> f64 (if (fx= (fxand k 1) 0) a b))
+(def- t-levels ((fused bool)) -> bool
+  (let* ((n 512) (l (noise n 0.9 0)) (r (noise n 0.7 1)) (a (noise n 0.5 2)) (b (noise n 0.8 3)) (xs (list l r)) (g (lambda ((k i64)) -> f64 (turns 0.3 1.7 k))) (ps (lambda ((k i64)) -> Params (list (cons 0 (turns 0.3 1.7 k)) (cons 1 (turns 1.4 0.6 k)))))
+         (gain (outputs (node fused 2 2 (list (param 0 0.0 2.0 0.0)) nil (gr/NGain 2 0)) 48000 2 ps xs n)) (mix (outputs (node fused 4 2 nil nil (gr/NMix 2 2)) 48000 2 (lambda ((k i64)) -> Params nil) (list l r a b) n))
+         (kernel (outputs (gk/gain-mix-program "gk" fused) 48000 2 ps (list l r a b) n)) (pan (outputs (node fused 1 2 (list (param 0 -1.0 1.0 0.0)) nil (gr/NPan 0)) 48000 2 (lambda ((k i64)) -> Params (list (cons 0 (turns -0.35 0.6 k)))) (list l) n))
+         (bus (lambda ((x f64-vec) (y f64-vec)) -> f64-vec (signal n (lambda ((i i64)) -> f64 (f64+ (f64* (funcall g (block i)) (f64-vec-ref x i)) (f64* (turns 1.4 0.6 (block i)) (f64-vec-ref y i)))))))
+         (side (lambda ((c i64)) -> f64-vec (signal n (lambda ((i i64)) -> f64 (f64* (f64-vec-ref l i) (f64sqrt (f64* 0.5 (f64+ 1.0 (f64* (if (fx= c 0) -1.0 1.0) (turns -0.35 0.6 (block i)))))))))))
+         (scaled (lambda ((x f64-vec)) -> f64-vec (signal n (lambda ((i i64)) -> f64 (f64* (funcall g (block i)) (f64-vec-ref x i)))))) (sum (lambda ((x f64-vec) (y f64-vec)) -> f64-vec (signal n (lambda ((i i64)) -> f64 (f64+ (f64-vec-ref x i) (f64-vec-ref y i)))))))
+    (and (both gain (funcall scaled l) (funcall scaled r) 0.000001) (both mix (funcall sum l a) (funcall sum r b) 0.000001) (both kernel (funcall bus l a) (funcall bus r b) 0.000001) (both pan (funcall side 0) (funcall side 1) 0.000001))))
+;; y = x - x' + r y'.
+(def- unbiased ((x f64-vec) (r f64) (i i64) (y f64) (out !f64-vec)) -> f64-vec
+  (if (fx= i (f64-vec-len x)) out (let ((y1 (f64+ (f64- (f64-vec-ref x i) (at0 x (fx- i 1))) (f64* r y)))) (unbiased x r (fx+ i 1) y1 (f64-vec-set out i y1)))))
+;; One second-order section y = b0 x + b1 x' + b2 x'' - a1 y' - a2 y''.
+(def- section ((x f64-vec) (c (list f64)) (i i64) (y1 f64) (y2 f64) (out !f64-vec)) -> f64-vec
+  (if (fx= i (f64-vec-len x)) out
+    (let ((y (f64- (f64+ (f64* (nth 0 c) (f64-vec-ref x i)) (f64+ (f64* (nth 1 c) (at0 x (fx- i 1))) (f64* (nth 2 c) (at0 x (fx- i 2))))) (f64+ (f64* (nth 3 c) y1) (f64* (nth 4 c) y2))))) (section x c (fx+ i 1) y y1 (f64-vec-set out i y)))))
+(def- through ((x f64-vec) (cs (list (list f64)))) -> f64-vec (if (null cs) x (through (section x (car cs) 0 0.0 0.0 (f64-vec-make (f64-vec-len x) 0.0)) (cdr cs))))
+;; Tap d frames back between two frames, on a line that holds x + fb times the tap. frac says whether the fraction of d counts.
+(def- echo ((x f64-vec) (d (fn (i64) f64)) (fb (fn (i64) f64)) (i i64) (line !f64-vec) (out !f64-vec)) -> f64-vec
+  (if (fx= i (f64-vec-len x)) out
+    (let* ((e (funcall d i)) (k (f64->int e)) (fr (f64- e (f64 k))) (a (if (fx< (fx- i k) 0) 0.0 (f64-vec-ref line (fx- i k)))) (b (if (fx< (fx- (fx- i k) 1) 0) 0.0 (f64-vec-ref line (fx- (fx- i k) 1)))) (y (f64+ a (f64* fr (f64- b a)))))
+      (echo x d fb (fx+ i 1) (f64-vec-set line i (f64+ (f64-vec-ref x i) (f64* (funcall fb i) y))) (f64-vec-set out i y)))))
+(def- soft ((x f64)) -> f64 (let* ((z (cond ((f64> x 3.0) 3.0) ((f64< x -3.0) -3.0) (t x))) (q (f64* z z))) (f64/ (f64* z (f64+ 27.0 q)) (f64+ 27.0 (f64* 9.0 q)))))
+(def- hard ((x f64)) -> f64 (cond ((f64> x 1.0) 1.0) ((f64< x -1.0) -1.0) (t x)))
+(def- t-nodes ((fused bool)) -> bool
+  (let* ((n 640) (l (noise n 0.9 0)) (r (noise n 0.7 1)) (xs (list l r)) (cs (list (list 0.3 -0.2 0.1 -0.9 0.4) (list 0.6 0.25 -0.35 0.5 0.3))) (fixed (lambda ((ps Params)) -> (fn (i64) Params) (lambda ((k i64)) -> Params ps)))
+         (dc (outputs (node fused 2 2 (list (param 0 0.0 0.999 1.0)) nil (gr/NDcBlock 2 0)) 48000 2 (funcall fixed (list (cons 0 0.8))) xs n)) (dcs (lambda ((x f64-vec)) -> f64-vec (unbiased x 0.8 0 0.0 (f64-vec-make n 0.0))))
+         (bq (outputs (node fused 2 2 nil (list (gr/make-gbank 0 "b0" 2 t 100.0 0.001 (append (nth 0 cs) (nth 1 cs)) 0 0)) (gr/NBiquad 2 2 0)) 48000 2 (funcall fixed nil) xs n))
+         (ps (list (param 0 1.0 256.0 0.0) (param 1 -0.95 0.95 1.0))) (d (lambda ((k i64)) -> f64 (turns 37.25 90.5 k))) (fb (lambda ((k i64)) -> f64 (turns 0.6 -0.45 k))) (live (lambda ((k i64)) -> Params (list (cons 0 (turns 37.25 90.5 k)) (cons 1 (turns 0.6 -0.45 k)))))
+         (frac (outputs (node fused 2 2 ps nil (gr/NDelayFrac 2 256 0 1)) 48000 2 live xs n)) (int (outputs (node fused 2 2 ps nil (gr/NDelayInt 2 256 0 1)) 48000 2 live xs n))
+         (tapped (lambda ((x f64-vec) (whole bool)) -> f64-vec (echo x (lambda ((i i64)) -> f64 (let ((e (funcall d (block i)))) (if whole (f64 (f64->int e)) e))) (lambda ((i i64)) -> f64 (funcall fb (block i))) 0 (f64-vec-make n 0.0) (f64-vec-make n 0.0))))
+         (shape (lambda ((m i64)) -> f64-vec (outputs (node fused 2 2 (list (param 0 0.1 20.0 0.0)) nil (gr/NWaveshaper 2 0 m)) 48000 2 (funcall fixed (list (cons 0 4.5))) xs n))) (bent (lambda ((x f64-vec) (m i64)) -> f64-vec (signal n (lambda ((i i64)) -> f64 (let ((u (f64* 4.5 (f64-vec-ref x i)))) (if (fx= m 0) (soft u) (hard u)))))))
+         (sm (outputs (node fused 0 1 (list (param 0 -2.0 2.0 0.0)) nil (gr/NSmooth 0 0.03)) 48000 1 (lambda ((k i64)) -> Params (list (cons 0 (turns 1.3 -0.4 k)))) nil n)))
+    (and (both dc (funcall dcs l) (funcall dcs r) 0.000003) (both bq (through l cs) (through r cs) 0.000003) (both frac (funcall tapped l nil) (funcall tapped r nil) 0.000003) (both int (funcall tapped l t) (funcall tapped r t) 0.000003)
+         (both (funcall shape 0) (funcall bent l 0) (funcall bent r 0) 0.000001) (both (funcall shape 1) (funcall bent l 1) (funcall bent r 1) 0.000001) (agree sm 0 (glide n 0 0.0 (f64-vec-make n 0.0)) 0.000005 0))))
+;; A value that moves 3/100 of the way to its target with every frame. It keeps the rounding errors of about 33 frames.
+(def- glide ((n i64) (i i64) (s f64) (out !f64-vec)) -> f64-vec (if (fx= i n) out (let ((s1 (f64+ (f64* 0.03 (turns 1.3 -0.4 (block i))) (f64* 0.97 s)))) (glide n (fx+ i 1) s1 (f64-vec-set out i s1)))))
+
+;; ---- 2. Voice bank ----
+
+;; State of a voice: phase, two filter memories, envelope and its stage (1 rises, 2 falls to the held level, 3 holds, 4 fades, 0 is off).
+(struct Voice (ph f64) (a f64) (b f64) (e f64) (stage i64))
+;; Speed of voice v in periods per frame, and the blocks in which it is on.
+(def- speed ((v i64)) -> f64 (f64/ (f64 (fx+ 5 (fx* 9 v))) 1024.0))
+(def- on ((v i64) (k i64)) -> bool (fx< k (fx+ 1 (fxmod v 3))))
+;; A falling edge of the saw is rounded over the frame before it and the frame after it.
+(def- saw ((x f64) (d f64)) -> f64
+  (f64- (f64- (f64* 2.0 x) 1.0) (cond ((f64< x d) (let ((u (f64/ x d))) (f64- (f64- (f64* 2.0 u) (f64* u u)) 1.0))) ((f64< (f64- 1.0 d) x) (let ((u (f64/ (f64- x 1.0) d))) (f64+ (f64* u u) (f64+ (f64* 2.0 u) 1.0)))) (t 0.0))))
+(def- voice-step ((w Voice) (d f64) (gate bool) (g f64) (k f64)) -> Voice
+  (let* ((x (Voice-ph w)) (den (f64+ 1.0 (f64* g (f64+ g k)))) (v3 (f64- (saw x d) (Voice-b w))) (v1 (f64/ (f64+ (Voice-a w) (f64* g v3)) den)) (v2 (f64+ (Voice-b w) (f64* g v1))) (e (Voice-e w)) (s (Voice-stage w)) (nx (f64+ x d))
+         (go (cond ((not gate) (if (fx= s 0) 0 4)) ((or (fx= s 0) (fx= s 4)) 1) (t s))) (z (lambda ((e1 f64) (s1 i64)) -> Voice (make-Voice (if (f64< nx 1.0) nx (f64- nx 1.0)) (f64- (f64* 2.0 v1) (Voice-a w)) (f64- (f64* 2.0 v2) (Voice-b w)) e1 s1))))
+    (case go (0 (funcall z 0.0 0)) (1 (if (f64< (f64+ e 0.0625) 1.0) (funcall z (f64+ e 0.0625) 1) (funcall z 1.0 2))) (2 (if (f64< 0.375 (f64- e 0.0078125)) (funcall z (f64- e 0.0078125) 2) (funcall z 0.375 3))) (3 (funcall z 0.375 3))
+      (else (if (f64< 0.0 (f64- e 0.015625)) (funcall z (f64- e 0.015625) 4) (funcall z 0.0 0))))))
+;; Its sound: the filter's low output, which is half the sum of its second memory before and after, times the envelope.
+(def- voice-out ((w Voice) (w1 Voice)) -> f64 (f64* (Voice-e w1) (f64* 0.5 (f64+ (Voice-b w) (Voice-b w1)))))
+(def- step-all ((ws (list Voice)) (v i64) (k i64) (l f64) (r f64) (acc (list Voice))) -> (pair (pair f64 f64) (list Voice))
+  (if (null ws) (cons (cons l r) (reverse acc))
+    (let* ((w1 (voice-step (car ws) (speed v) (on v k) (if (fx< k 2) 0.4 0.9) 0.55)) (y (voice-out (car ws) w1))) (step-all (cdr ws) (fx+ v 1) k (if (fx= (fxand v 1) 0) (f64+ l y) l) (if (fx= (fxand v 1) 1) (f64+ r y) r) (cons w1 acc)))))
+(def- bank-ok ((out f64-vec) (n i64) (i i64) (ws (list Voice))) -> bool
+  (or (fx= i n) (let ((y (step-all ws 0 (block i) 0.0 0.0 nil))) (and (near-abs (f64-vec-ref out i) (f64* 0.25 (car (car y))) 0.00002) (near-abs (f64-vec-ref out (fx+ n i)) (f64* 0.25 (cdr (car y))) 0.00002) (bank-ok out n (fx+ i 1) (cdr y))))))
+(def- fresh ((v i64)) -> (list Voice) (if (fx= v 8) nil (cons (make-Voice (f64/ (f64 v) 8.0) 0.0 0.0 0.0 0) (fresh (fx+ v 1)))))
+(def- phases ((v i64)) -> (list f64) (if (fx= v 8) nil (cons (f64/ (f64 v) 8.0) (phases (fx+ v 1)))))
+(def- knobs ((i i64)) -> (list gr/GParam) (if (fx= i 22) nil (cons (param i 0.0 4.0 0.0) (knobs (fx+ i 1)))))
+(def- voice-params ((v i64) (k i64)) -> Params (if (fx= v 8) nil (cons (cons v (speed v)) (cons (cons (fx+ 8 v) (if (on v k) 1.0 0.0)) (voice-params (fx+ v 1) k)))))
+(def- t-bank ((fused bool)) -> bool
+  (let ((p (node fused 0 2 (knobs 0) nil (gr/NVoiceBank 8 0 8 16 17 18 19 20 21 (phases 0)))))
+    (bank-ok (outputs p 48000 2 (lambda ((k i64)) -> Params (append (voice-params 0 k) (list (cons 16 (if (fx< k 2) 0.4 0.9)) (cons 17 0.55) (cons 18 0.0625) (cons 19 0.0078125) (cons 20 0.375) (cons 21 0.015625)))) nil 512) 512 0 (fresh 0))))
+
+;; ---- 3. Dynamics ----
+
+(def- larger ((a f64) (b f64)) -> f64 (if (f64< a b) b a))
+;; Loudest of both sides at frame i and 16 frames before.
+(def- peak ((l f64-vec) (r f64-vec) (i i64)) -> f64 (larger (larger (fabs (f64-vec-ref l i)) (fabs (f64-vec-ref r i))) (larger (fabs (at0 l (fx- i 16))) (fabs (at0 r (fx- i 16))))))
+;; Threshold, ratio, attack, release and level of a compressor.
+(struct Comp (thr f64) (ratio f64) (atk f64) (rel f64) (up f64))
+;; Gain of a compressor for every frame: the envelope follows a rising peak, holds for 16 frames, and falls back.
+(def- pressed ((c Comp) (l f64-vec) (r f64-vec) (i i64) (e f64) (hold i64) (out !f64-vec)) -> f64-vec
+  (if (fx= i (f64-vec-len l)) out
+    (let* ((pk (peak l r i)) (up (f64< e pk)) (e1 (cond (up (f64+ (f64* (Comp-atk c) e) (f64* (f64- 1.0 (Comp-atk c)) pk))) ((fx> hold 0) e) (t (f64+ (f64* (Comp-rel c) e) (f64* (f64- 1.0 (Comp-rel c)) pk)))))
+           (g (if (f64< (Comp-thr c) e1) (mp/exp (f64* (f64- 1.0 (f64/ 1.0 (Comp-ratio c))) (mp/log (f64/ (Comp-thr c) e1)))) 1.0)))
+      (pressed c l r (fx+ i 1) e1 (cond (up 16) ((fx> hold 0) (fx- hold 1)) (t 0)) (f64-vec-set out i (f64* (Comp-up c) g))))))
+;; Gain of a limiter: the envelope jumps to a peak, holds for 16 frames, and falls by the release, but never below the peak.
+(def- capped ((ceil f64) (rel f64) (l f64-vec) (r f64-vec) (i i64) (e f64) (hold i64) (out !f64-vec)) -> f64-vec
+  (if (fx= i (f64-vec-len l)) out
+    (let* ((pk (peak l r i)) (up (not (f64< pk e))) (e1 (cond (up pk) ((fx> hold 0) e) (t (larger pk (f64* rel e)))))) (capped ceil rel l r (fx+ i 1) e1 (cond (up 16) ((fx> hold 0) (fx- hold 1)) (t 0)) (f64-vec-set out i (if (f64< ceil e1) (f64/ ceil e1) 1.0))))))
+;; The signal 16 frames back, times the gain.
+(def- under ((g f64-vec) (x f64-vec)) -> f64-vec (signal (f64-vec-len x) (lambda ((i i64)) -> f64 (f64* (f64-vec-ref g i) (at0 x (fx- i 16))))))
+(def- gains ((n i64)) -> !f64-vec (f64-vec-make n 0.0))
+;; Bursts: noise that is loud in some stretches, at different times on each side.
+(def- bursts ((n i64) (c i64)) -> f64-vec (let ((x (noise n 1.0 c))) (signal n (lambda ((i i64)) -> f64 (f64* (if (fx< (fxmod (fx+ i (fx* 90 c)) 256) 60) 0.95 0.08) (f64-vec-ref x i))))))
+;; Peak that falls by the factor 0.97, and the root of the mean square of both sides smoothed by the same factor.
+(def- meter-ok ((out f64-vec) (l f64-vec) (r f64-vec) (i i64) (p f64) (m f64)) -> bool
+  (let ((n (f64-vec-len l)))
+    (or (fx= i n)
+      (let* ((a (f64-vec-ref l i)) (b (f64-vec-ref r i)) (p1 (larger (larger (fabs a) (fabs b)) (f64* 0.97 p))) (m1 (f64+ (f64* 0.97 m) (f64* 0.03 (f64* 0.5 (f64+ (f64* a a) (f64* b b))))))) (and (near-abs (f64-vec-ref out i) p1 0.000001) (near-abs (f64-vec-ref out (fx+ n i)) (f64sqrt m1) 0.000001) (meter-ok out l r (fx+ i 1) p1 m1))))))
+(def- ranges () -> (list gr/GParam) (list (param 0 0.001 1.0 0.0) (param 1 1.0 100.0 0.0) (param 2 0.0 0.999 0.0) (param 3 0.0 0.9999 0.0) (param 4 0.1 16.0 0.0)))
+(def- t-dynamics ((fused bool)) -> bool
+  (let* ((n 1024) (l (bursts n 0)) (r (bursts n 1)) (xs (list l r)) (c (make-Comp 0.2 3.5 0.7 0.96 1.8)) (g (pressed c l r 0 0.0 0 (gains n))) (h (capped 0.35 0.98 l r 0 0.0 0 (gains n)))
+         (comp (outputs (node fused 2 2 (ranges) nil (gr/NComp 2 32 16 0 1 2 3 4)) 48000 2 (lambda ((k i64)) -> Params (list (cons 0 0.2) (cons 1 3.5) (cons 2 0.7) (cons 3 0.96) (cons 4 1.8))) xs n))
+         (lim (outputs (node fused 2 2 (list (param 0 0.05 1.0 0.0) (param 1 0.0 0.9999 0.0)) nil (gr/NLimiter 2 32 16 0 1)) 48000 2 (lambda ((k i64)) -> Params (list (cons 0 0.35) (cons 1 0.98))) xs n))
+         (meter (outputs (node fused 2 2 (list (param 0 0.0 0.9999 0.0)) nil (gr/NMeter 2 0)) 48000 2 (lambda ((k i64)) -> Params (list (cons 0 0.97))) xs n)))
+    (and (both comp (under g l) (under g r) 0.0003) (both lim (under h l) (under h r) 0.000003) (meter-ok meter l r 0 0.0 0.0))))
+
+;; ---- 4. Chorus and flanger ----
+
+;; Delay of side c at frame i in frames: base plus depth times a sine on the left and a cosine on the right.
+(def- swing ((rate i64) (hz f64) (depth f64) (base f64) (c i64) (i i64)) -> f64
+  (let ((w (f64/ (f64* (f64* 6.283185307179586 hz) (f64 i)) (f64 rate)))) (f64* (f64/ (f64 rate) 1000.0) (f64+ base (f64* depth (if (fx= c 0) (mp/sin w) (mp/cos w)))))))
+(def- modulated ((p sc/Program) (rate i64) (hz f64) (depth f64) (base f64) (fb f64) (mix f64)) -> bool
+  (let* ((n 2560) (l (hum n 0)) (r (hum n 1))
+         (side (lambda ((x f64-vec) (c i64)) -> f64-vec
+                 (let ((y (echo x (lambda ((i i64)) -> f64 (swing rate hz depth base c i)) (lambda ((i i64)) -> f64 fb) 0 (f64-vec-make n 0.0) (f64-vec-make n 0.0)))) (signal n (lambda ((i i64)) -> f64 (f64+ (f64* mix (f64-vec-ref y i)) (f64* (f64- 1.0 mix) (f64-vec-ref x i)))))))))
+    (both (outputs p rate 2 (lambda ((k i64)) -> Params (list (cons 0 hz) (cons 1 depth) (cons 2 base) (cons 3 fb) (cons 4 mix))) (list l r) n) (funcall side l 0) (funcall side r 1) 0.0002)))
+(def- t-modulated () -> bool (and (modulated (nst/chorus-program 48000 t) 48000 7.0 2.5 9.0 0.45 0.35) (modulated (nst/chorus-program 96000 nil) 96000 4.0 1.5 6.0 -0.3 0.6) (modulated (nst/flanger-program 44100 t) 44100 9.0 0.75 2.0 -0.7 0.3)))
+
+;; ---- 5. Multiband ----
+
+;; Second-order Butterworth low-pass (0), high-pass (1) and all-pass (2) at hz for 48 kHz.
+(def- butter ((kind i64) (hz f64)) -> (list f64)
+  (let* ((w (f64/ (f64* 6.283185307179586 hz) 48000.0)) (c (mp/cos w)) (al (f64/ (mp/sin w) (f64sqrt 2.0))) (a0 (f64+ 1.0 al)) (q (lambda ((x f64)) -> f64 (f64/ x a0))) (a1 (funcall q (f64* -2.0 c))) (a2 (funcall q (f64- 1.0 al))) (lo (f64- 1.0 c)) (hi (f64+ 1.0 c)))
+    (case kind (0 (list (funcall q (f64* 0.5 lo)) (funcall q lo) (funcall q (f64* 0.5 lo)) a1 a2)) (1 (list (funcall q (f64* 0.5 hi)) (funcall q (f64* -1.0 hi)) (funcall q (f64* 0.5 hi)) a1 a2)) (else (list a2 a1 1.0 a1 a2)))))
+;; Low band below 250 Hz, middle band up to 2500 Hz and high band. The low band passes the all-pass of the second split.
+(def- band ((x f64-vec) (b i64)) -> f64-vec
+  (let ((l1 (butter 0 250.0)) (h1 (butter 1 250.0)) (l2 (butter 0 2500.0)) (h2 (butter 1 2500.0))) (case b (0 (through x (list l1 l1 (butter 2 2500.0)))) (1 (through x (list h1 h1 l2 l2))) (else (through x (list h1 h1 h2 h2))))))
+(def- comp-of ((b i64)) -> Comp (case b (0 (make-Comp 0.15 2.5 0.8 0.97 1.6)) (1 (make-Comp 0.1 4.0 0.6 0.98 0.7)) (else (make-Comp 0.05 6.0 0.4 0.95 2.2))))
+(def- comp-params ((b i64)) -> Params (if (fx= b 3) nil (let ((c (comp-of b)) (i (fx* 5 b))) (append (list (cons i (Comp-thr c)) (cons (fx+ i 1) (Comp-ratio c)) (cons (fx+ i 2) (Comp-atk c)) (cons (fx+ i 3) (Comp-rel c)) (cons (fx+ i 4) (Comp-up c))) (comp-params (fx+ b 1))))))
+(def- plus ((a f64-vec) (b f64-vec)) -> f64-vec (signal (f64-vec-len a) (lambda ((i i64)) -> f64 (f64+ (f64-vec-ref a i) (f64-vec-ref b i)))))
+(def- squeezed ((l f64-vec) (r f64-vec) (b i64)) -> (pair f64-vec f64-vec) (let* ((bl (band l b)) (br (band r b)) (g (pressed (comp-of b) bl br 0 0.0 0 (gains (f64-vec-len l))))) (cons (under g bl) (under g br))))
+(def- t-multiband ((fused bool)) -> bool
+  (let* ((n 2048) (l (plus (bursts n 0) (hum n 0))) (r (plus (bursts n 1) (hum n 1))) (a (squeezed l r 0)) (b (squeezed l r 1)) (c (squeezed l r 2)) (sl (plus (plus (car a) (car b)) (car c))) (sr (plus (plus (cdr a) (cdr b)) (cdr c))) (g (capped 0.5 0.99 sl sr 0 0.0 0 (gains n))))
+    (both (outputs (nst/multiband-comp3-program 48000 fused) 48000 2 (lambda ((k i64)) -> Params (append (comp-params 0) (list (cons 15 0.5) (cons 16 0.99)))) (list l r) n) (under g sl) (under g sr) 0.001)))
+
+;; ---- 6. Convolution ----
+
+(def- fir ((h f64-vec) (x f64-vec) (i i64) (j i64) (acc f64)) -> f64 (if (or (fx< i 0) (fx= j (f64-vec-len h))) acc (fir h x (fx- i 1) (fx+ j 1) (f64+ acc (f64* (f64-vec-ref h j) (at0 x i))))))
+(def- t-convolution ((fused bool)) -> bool
+  (let* ((n 1024) (l (noise n 0.6 0)) (r (noise n 0.8 1)) (hl (noise 384 0.1 2)) (hr (noise 384 0.07 3)) (side (lambda ((h f64-vec) (x f64-vec)) -> f64-vec (signal n (lambda ((i i64)) -> f64 (fir h x (fx- i 128) 0 0.0))))))
+    (both (outputs (nsc/w4-conv-reverb-program "conv" hl hr 3 fused) 48000 2 (lambda ((k i64)) -> Params nil) (list l r) n) (funcall side hl l) (funcall side hr r) 0.00001)))
+
+;; ---- 7. Pitch shifter ----
+
+(def- zeros ((n i64)) -> f64-vec (f64v (rep-f n 0.0 nil)))
+(def- half ((v f64-vec) (c i64)) -> f64-vec (let ((n (fx/ (f64-vec-len v) 2))) (signal n (lambda ((i i64)) -> f64 (f64-vec-ref v (fx+ (fx* c n) i))))))
+(def- power ((v f64-vec) (i i64) (acc f64)) -> f64 (if (fx= i (f64-vec-len v)) acc (power v (fx+ i 1) (f64+ acc (f64* (f64-vec-ref v i) (f64-vec-ref v i))))))
+;; Noise, because the nearest bin of a peak must not hang on rounding.
+(def- t-shifter () -> bool
+  (let* ((p (nsp/pitch-shift-program 48000 2 t)) (n 4096) (l (noise n 0.5 0)) (r (noise n 0.4 1)) (go (lambda ((ratio f64) (a f64-vec) (b f64-vec)) -> f64-vec (outputs p 48000 2 (lambda ((k i64)) -> Params (list (cons 0 ratio))) (list a b) n)))
+         (late (lambda ((x f64-vec)) -> f64-vec (signal n (lambda ((i i64)) -> f64 (at0 x (fx- i 1024)))))) (a (funcall go 1.4 l r)) (b (funcall go 1.4 r l)) (one (funcall go 1.4 l (zeros n))) (same (funcall go 1.0 l r)) (both-on (funcall go 1.4 l (noise n 0.002 1))))
+    (and (both same (funcall late l) (funcall late r) 0.000001) (both b (half a 1) (half a 0) 0.00001) (f64< (gap (half one 1) (zeros n) 0 0.0) 0.00001) (f64> (power (half one 0) 0 0.0) 50.0) (f64> (gap (half a 0) (half a 1) 0 0.0) 0.2) (f64< (gap (half one 0) (half both-on 0) 0 0.0) 0.00001))))
+
+;; ---- 8. Music chain ----
+
+(def- shifted ((from i64) (to i64) (vs (list f64))) -> Params (if (null vs) nil (cons (cons (fx+ from to) (car vs)) (shifted (fx+ from 1) to (cdr vs)))))
+(def- t-chain () -> bool
+  (let* ((n 1280) (still (lambda ((ps Params)) -> (fn (i64) Params) (lambda ((k i64)) -> Params ps))) (voice (list 0.4 0.55 0.05 0.004 0.6 0.01)) (room (list 0.7 0.3 0.45 0.25 0.35 0.0)) (lim (list 0.3 0.98))
+         (a (outputs (kw2/w3-synth64 t) 48000 2 (funcall still (shifted 0 128 voice)) nil n)) (b (outputs (nrv/w5-freeverb-program t) 48000 2 (funcall still (shifted 0 0 room)) (list (half a 0) (half a 1)) n)) (bl (half b 0)) (br (half b 1)) (g (capped 0.3 0.98 bl br 0 0.0 0 (gains n)))
+         (all (outputs (nrv/w10a-music-chain-program t) 48000 2 (funcall still (append (shifted 0 128 voice) (append (shifted 0 134 room) (shifted 0 140 lim)))) nil n)))
+    (and (both all (under g bl) (under g br) 0.00001) (f64> (gap (half all 0) (half all 1) 0 0.0) 0.05))))
+
+;; Entry point: 0 when every group passes.
+(def main () -> i64
+  (first-fail (list (and (t-levels t) (t-levels nil) (t-nodes t) (t-nodes nil)) (and (t-bank t) (t-bank nil)) (and (t-dynamics t) (t-dynamics nil)) (t-modulated) (and (t-multiband t) (t-multiband nil)) (and (t-convolution t) (t-convolution nil)) (t-shifter) (t-chain)) 1))

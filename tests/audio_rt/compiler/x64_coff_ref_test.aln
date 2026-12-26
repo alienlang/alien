@@ -89,12 +89,15 @@
 
 ;; test a,b; je z; cmp ecx,m1; jne n; cmp eax,min; je q; cdq; idiv ecx. The branches skip z, n and q bytes from 30 bytes of code: 24 to the end from
 ;; the first, 12 to the sign extension from the second, 3 to the end from the third.
-(def- division ((ab i64) (z i64) (m1 i64) (n i64) (lo i64) (q i64)) -> (list i64)
-  (cat-all (list (list 133 ab) (list 15 132) (w32 z) (list 131 249 (fxand m1 255)) (list 15 133) (w32 n) (list 129 248) (w32 lo) (list 15 132) (w32 q) (list 153 247 249))))
+(def- division ((ab i64) (z i64) (m1 i64) (n i64) (lo i64) (q i64)) -> (list i64) (division-by ab z m1 n 248 lo q))
+;; The same with the last comparison of the register in cmp: 248 for eax, 249 for ecx.
+(def- division-by ((ab i64) (z i64) (m1 i64) (n i64) (cmp i64) (lo i64) (q i64)) -> (list i64)
+  (cat-all (list (list 133 ab) (list 15 132) (w32 z) (list 131 249 (fxand m1 255)) (list 15 133) (w32 n) (list 129 cmp) (w32 lo) (list 15 132) (w32 q) (list 153 247 249))))
 (def- t-idiv ((p sc/Program)) -> bool
   (let* ((st (site p "_process" 32 44)) (bad (lambda ((code (list i64))) -> bool (raised p st "idiv missing" code))) (min -2147483648))
     (and (not (funcall bad (division 201 24 -1 12 min 3))) (funcall bad (division 201 24 -2 12 min 3)) (funcall bad (division 201 24 1 12 min 3)) (funcall bad (division 201 24 -1 12 -2147483647 3)) (funcall bad (division 201 24 -1 12 -1 3))
          (funcall bad (division 210 24 -1 12 min 3)) (funcall bad (division 201 22 -1 12 min 3)) (funcall bad (division 201 21 -1 12 min 3)) (funcall bad (division 201 -8 -1 12 min 3)) (funcall bad (division 201 24 -1 13 min 3)) (funcall bad (division 201 24 -1 12 min 1)) (funcall bad (division 201 24 -1 12 min 0))
+         (funcall bad (division-by 201 24 -1 12 249 min 3))
          ;; A jump from outside to the division, past every guard.
          (funcall bad (append (jump 30) (division 201 24 -1 12 min 3))) (not (funcall bad (append (jump 0) (division 201 24 -1 12 min 3)))))))
 
@@ -106,10 +109,12 @@
          (not (funcall pd 132 27 "relocation count")) (funcall pd 132 26 "relocation count mismatch"))))
 (def- u32-at ((bs str) (i i64)) -> i64 (fx+ (byte bs i) (fx+ (fxshl (byte bs (fx+ i 1)) 8) (fx+ (fxshl (byte bs (fx+ i 2)) 16) (fxshl (byte bs (fx+ i 3)) 24)))))
 (def- says-after ((p sc/Program) (bs str) (o cd/CoffDecObj)) -> (fn (i64 i64 str) bool) (lambda ((off i64) (b i64) (msg str)) -> bool (says (au/audit-x64-coff p (put-at bs off (bytes (list b) (strbuf-new 1)))) msg)))
-;; A jump back to instruction i of the function is a way into the prologue for i below 25.
-(def- t-prologue ((p sc/Program)) -> bool
-  (let* ((st (site p "_process" 32 21)) (into (lambda ((i i64)) -> bool (raised p st "enters Win64 prologue" (jump (fx- (dec/decinsn-off (nth i (Site-insns st))) (fx+ (Site-at st) 5)))))))
-    (and (funcall into 0) (funcall into 8) (funcall into 9) (funcall into 18) (funcall into 24) (not (funcall into 25)))))
+;; A jump back to instruction i of the function is a way into the prologue for i below n: 25 where floating point is used, else 9.
+(def- closed ((p sc/Program) (sfx str) (n i64) (is (list i64))) -> bool
+  (let* ((st (site p sfx (fx+ n 7) 21)) (into (lambda ((i i64)) -> bool (raised p st "enters Win64 prologue" (jump (fx- (dec/decinsn-off (nth i (Site-insns st))) (fx+ (Site-at st) 5)))))))
+    (and (not (funcall into n)) (every-one into is))))
+(def- every-one ((f (fn (i64) bool)) (is (list i64))) -> bool (or (null is) (and (funcall f (car is)) (every-one f (cdr is)))))
+(def- t-prologue ((p sc/Program)) -> bool (and (closed p "_process" 25 (list 0 8 9 18 24)) (closed p "_table_set" 9 (list 0 4 8)) (closed p "_ring_push_n" 9 (list 0 4 8))))
 
 ;; ---- 5. Frame size ----
 

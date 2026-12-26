@@ -5,7 +5,8 @@
 ;;; 2. The phase vocoder at ratio 1: the overlap-add gives the input back 1024 frames later, a click in the middle of the window has a real
 ;;;    spectrum, and the move between dry and shifted sound takes 1024 frames in either direction, sample by sample.
 ;;; 3. The spectral core on spectra made for it: frequency of every bin from its phase advance, the peak nearest to each bin, and the peak
-;;;    that wins a target, with equal distances and equal energies going to the lower bin.
+;;;    that wins a target, with equal distances and equal energies going to the lower bin. The bins around a peak move with it, the mirror half
+;;;    is the conjugate, and peaks more than 120 dB below the loudest bin do not count.
 ;;; 4. The three bands of the compressor are as late as the program says.
 ;;; main returns 0 when every group passes, else the 1-based index of the first failing group.
 
@@ -123,6 +124,21 @@
         (t (winner en tf ratio q (fx+ p 1) best))))
 (def- winners-ok ((en f64-vec) (tf f64-vec) (best f64-vec) (ratio f64) (q i64)) -> bool
   (or (fx>= q 512) (and (f64= (f64-vec-ref best q) (f64 (winner en tf ratio q 1 -1))) (winners-ok en tf best ratio (fx+ q 1)))))
+;; Bin that ends up at target q where no peak does: the loudest of those that move with a winning peak, and the first of equals.
+(def- follower ((en f64-vec) (tf f64-vec) (cur f64-vec) (best f64-vec) (ratio f64) (q i64) (k i64) (top i64)) -> i64
+  (if (fx> k 511) top
+    (let* ((p (f64->int (f64-vec-ref cur k))) (to (if (fx< p 1) -1 (target tf p ratio))))
+      (follower en tf cur best ratio q (fx+ k 1)
+        (if (and (not (peak-p en k)) (fx>= to 1) (fx<= to 511) (f64= (f64-vec-ref best to) (f64 p)) (fx= (fx+ k (fx- to p)) q) (or (fx< top 0) (f64> (f64-vec-ref en k) (f64-vec-ref en top)))) k top)))))
+(def- followers-ok ((en f64-vec) (tf f64-vec) (cur f64-vec) (best f64-vec) (src f64-vec) (ratio f64) (q i64) (n i64)) -> i64
+  (cond
+    ((fx> q 511) n)
+    ((f64> (f64-vec-ref best q) -0.5)
+     (followers-ok en tf cur best src ratio (fx+ q 1) n))
+    (t
+     (let ((k (follower en tf cur best ratio q 1 -1))) (if (f64= (f64-vec-ref src q) (f64 k)) (followers-ok en tf cur best src ratio (fx+ q 1) (if (fx> k 0) (fx+ n 1) n)) -1)))))
+;; The spectrum of a real signal: bin 1024 - k is the conjugate of bin k.
+(def- mirrored ((re f64-vec) (im f64-vec) (k i64)) -> bool (or (fx> k 511) (and (f64= (f64-vec-ref re (fx- 1024 k)) (f64-vec-ref re k)) (f64= (f64-vec-ref im (fx- 1024 k)) (f64- 0.0 (f64-vec-ref im k))) (mirrored re im (fx+ k 1)))))
 ;; Two frames of a spectrum. Returns the state after the second.
 (def- core-run ((p sc/Program) (mags f64-vec) (p0 f64-vec) (p1 f64-vec)) -> sc/SchedState
   (let ((st1 (sc/schedout-state (run-block p (start p 48000) (list (polar mags p0 nil 0) (polar mags p0 t 0)) 1024))))
@@ -130,15 +146,20 @@
 ;; Random spectra. Peaks with a middle bin between them must occur.
 (def- core-noise ((ratio f64) (s i64)) -> bool
   (let* ((m (noise-list 513 1.0 s nil)) (a (noise-list 513 3.1 (cdr m) nil)) (b (noise-list 513 3.1 (cdr a) nil)) (st (core-run (core-program ratio) (f64v (car m)) (f64v (car a)) (f64v (car b)))) (en (region st "en")) (tf (region st "tf_0")))
-    (and (freqs-ok tf (f64v (shift-neg (car m) (car a))) (f64v (shift-neg (car m) (car b))) 0) (fx> (owners-ok en (region st "cur_pk") 1 0) 20) (winners-ok en tf (region st "best_pk") ratio 1))))
+    (and (freqs-ok tf (f64v (shift-neg (car m) (car a))) (f64v (shift-neg (car m) (car b))) 0) (fx> (owners-ok en (region st "cur_pk") 1 0) 20) (winners-ok en tf (region st "best_pk") ratio 1)
+         (fx> (followers-ok en tf (region st "cur_pk") (region st "best_pk") (region st "sk_src") ratio 1 0) 20) (mirrored (region st "syn_re_0") (region st "syn_im_0") 1))))
 ;; A negative magnitude is a turn of half a circle.
 (def- shift-neg ((ms (list f64)) (ps (list f64))) -> (list f64) (if (null ms) nil (cons (if (f64< (car ms) 0.0) (wrap (f64+ (car ps) 3.141592653589793)) (car ps)) (shift-neg (cdr ms) (cdr ps)))))
 ;; Phase steps for peaks 10 and 12 that send both to bin 22 at ratio 2, with magnitudes x and y. Returns the winner.
 (def- duel ((x f64) (y f64)) -> f64
   (let* ((z (rep-f 513 0.0 nil)) (mags (f64-vec-set (f64-vec-set (f64v z) 10 x) 12 y)) (p1 (f64-vec-set (f64-vec-set (f64v z) 10 (wrap (f64+ 3.141592653589793 2.9))) 12 -2.9)))
     (f64-vec-ref (region (core-run (core-program 2.0) mags (f64v z) p1) "best_pk") 22)))
+;; Beside a bin of magnitude 1, one of 2e-6 is a peak and one of 5e-7 is not: the floor is 120 dB down.
+(def- floor-ok () -> bool
+  (let* ((z (f64v (rep-f 513 0.0 nil))) (st (core-run (core-program 1.5) (f64-vec-set (f64-vec-set (f64-vec-set (f64v (rep-f 513 0.0 nil)) 10 1.0) 100 0.000002) 200 0.0000005) z z)) (pk (region st "is_pk")))
+    (and (f64= (f64-vec-ref pk 10) 1.0) (f64= (f64-vec-ref pk 100) 1.0) (f64= (f64-vec-ref pk 200) 0.0))))
 (def- t-core () -> bool
-  (and (core-noise 1.5 21) (core-noise 0.5 33) (core-noise 0.75 34) (core-noise 2.0 90) (f64= (duel 1.0 1.0) 10.0) (f64= (duel 1.0 0.9) 10.0) (f64= (duel 0.9 1.0) 12.0)))
+  (and (floor-ok) (core-noise 1.5 21) (core-noise 0.5 33) (core-noise 0.75 34) (core-noise 2.0 90) (f64= (duel 1.0 1.0) 10.0) (f64= (duel 1.0 0.9) 10.0) (f64= (duel 0.9 1.0) 12.0)))
 
 ;; ---- 4. Latency ----
 

@@ -1,10 +1,10 @@
 ;;; tests/audio_rt/dsp/voice_ref_test.aln -- Reverb, three-band filter bank and echo canceller state against scalar f64 references
 ;;; Run with: build/alien --lib-dir lib --lib-dir tests/audio_rt --file tests/audio_rt/dsp/voice_ref_test.aln --run main -O2 --caps none --strict-types
 ;;; 1. The reverb at both rates, longer than its rings of 2048 frames: eight damped combs and four allpass sections per side, on whole
-;;;    signals with the published delays.
+;;;    signals with the published delays, then frozen.
 ;;; 2. The 48 kHz filter bank as a cosine-modulated FIR filter of 48 taps, in both directions.
-;;; 3. The echo canceller: after every block the double-talk and divergence counters have moved by one of their rules, and the partition that
-;;;    was trimmed to 128 taps is the next one in turn. Counters are also started outside their range.
+;;; 3. The echo canceller on a plan of echo, own speech, a gap and silence: the double-talk and divergence counters and the partition whose
+;;;    turn it is to be trimmed to 128 taps have the expected value after every block. They are also started outside their range.
 ;;; main returns 0 when every group passes, else the 1-based index of the first failing group.
 
 (import ml.math_pure :as mp)
@@ -14,7 +14,7 @@
 (import audio_rt.nodes_reverb :as nrv)
 (import audio_rt.nodes_ns_bands :as nb)
 (import audio_rt.nodes_aec :as aec)
-(import audio_rt_ref_helpers :only (poke-ints noise-list f64v region start run-block out-chan near-abs))
+(import audio_rt_ref_helpers :only (poke poke-ints noise-list f64v region start run-block out-chan near-abs))
 (import audio_rt_test_helpers :only (first-fail rep-f fabs))
 
 ;; Numbers i..i+n-1 of x.
@@ -32,15 +32,15 @@
     (let* ((o (sig m k (fx- i (car ds)))) (f (f64+ (f64* d (sig m (fx+ k 8) (fx- i 1))) (f64* (f64- 1.0 d) o)))) (combs (keep (keep m (fx+ k 8) i f) k i (f64+ in (f64* fb f))) (fx+ k 1) i (cdr ds) in fb d (f64+ acc o)))))
 (def- passes ((m Sig) (k i64) (i i64) (ds (list i64)) (x f64)) -> (pair f64 Sig)
   (if (null ds) (cons x m) (let ((b (sig m k (fx- i (car ds))))) (passes (keep m k i (f64+ x (f64* 0.5 b))) (fx+ k 1) i (cdr ds) (f64- b x)))))
-(def- side ((m Sig) (s i64) (i i64) (cs (list i64)) (as (list i64)) (in f64)) -> (pair f64 Sig) (let ((c (combs m (fx* 32 s) i cs in 0.924 0.12 0.0))) (passes (cdr c) (fx+ (fx* 32 s) 16) i as (car c))))
+(def- side ((m Sig) (s i64) (i i64) (cs (list i64)) (as (list i64)) (in f64) (still bool)) -> (pair f64 Sig) (let ((c (combs m (fx* 32 s) i cs in (if still 1.0 0.924) (if still 0.0 0.12) 0.0))) (passes (cdr c) (fx+ (fx* 32 s) 16) i as (car c))))
 (def- later ((xs (list i64)) (n i64)) -> (list i64) (if (null xs) nil (cons (fx+ (car xs) n) (later (cdr xs) n))))
-;; Room 0.8, damping 0.3, wet 0.5, dry 0.25 and width 0.6. The right side's delays are longer by spread.
+;; Room 0.8, damping 0.3, wet 0.5, dry 0.25 and width 0.6. From frame 2560 on the room is frozen: no input, no damping, and full feedback. The right side's delays are longer by spread.
 (def- reverb-ok ((p sc/Program) (st sc/SchedState) (m Sig) (xl f64-vec) (xr f64-vec) (cs (list i64)) (as (list i64)) (spread i64) (i i64) (o (? (pair f64-vec f64-vec)))) -> bool
   (if (fx>= i 4096) t
     (let ((j (fxmod i 128)))
       (if (null o)
-        (let ((r (run-block p st (list (part xl i 128) (part xr i 128)) 128))) (reverb-ok p (sc/schedout-state r) m xl xr cs as spread i (cons (out-chan r 0) (out-chan r 1))))
-        (let* ((l (f64-vec-ref xl i)) (r (f64-vec-ref xr i)) (in (f64* 0.015 (f64+ l r))) (a (side m 0 i cs as in)) (b (side (cdr a) 1 i (later cs spread) (later as spread) in)))
+        (let ((r (run-block p (if (fx= i 2560) (setp p st 5 (list 1.0)) st) (list (part xl i 128) (part xr i 128)) 128))) (reverb-ok p (sc/schedout-state r) m xl xr cs as spread i (cons (out-chan r 0) (out-chan r 1))))
+        (let* ((l (f64-vec-ref xl i)) (r (f64-vec-ref xr i)) (still (fx>= i 2560)) (in (if still 0.0 (f64* 0.015 (f64+ l r)))) (a (side m 0 i cs as in still)) (b (side (cdr a) 1 i (later cs spread) (later as spread) in still)))
           (and (near-abs (f64-vec-ref (car o) j) (f64+ (f64* 1.2 (car a)) (f64+ (f64* 0.3 (car b)) (f64* 0.5 l))) 0.00001) (near-abs (f64-vec-ref (cdr o) j) (f64+ (f64* 1.2 (car b)) (f64+ (f64* 0.3 (car a)) (f64* 0.5 r))) 0.00001)
                (reverb-ok p st (cdr b) xl xr cs as spread (fx+ i 1) (if (fx= j 127) nil o))))))))
 (def- setp ((p sc/Program) (st sc/SchedState) (i i64) (vs (list f64))) -> sc/SchedState (if (null vs) st (setp p (cdr (sc/sched-param-set p st i (car vs))) (fx+ i 1) (cdr vs))))
@@ -61,9 +61,12 @@
                         (append (nb/ns-bands-const-regions 48000) (append (nb/ns-bands-state-regions 48000 "tb" "tmp") (list (funcall scratch "full" 480) (funcall scratch "b0" 160) (funcall scratch "b1" 160) (funcall scratch "b2" 160) (funcall scratch "back" 480))))
                         (list (ir/make-step "tb" (ir/SKBlock 480) 1 0 body) (ir/make-step "tb" (ir/SKFrame) 0 1 (list (ir/SOut 0 (ir/XF32 0))))))
       0 nil nil nil nil (list (list (sc/WireIn 0)) nil) (list (sc/WireOut 1 0)) nil (nb/ns-bands-const-inits 48000) nil)))
-;; The 40 stored coefficients, four for each of ten filters.
-(def- stored () -> f64-vec (f64v (floats (sc/constinit-values (car (nb/ns-bands-const-inits 48000))))))
-(def- floats ((vs (list ev/Val))) -> (list f64) (if (null vs) nil (cons (match (car vs) ((ev/VF x) x) (_ (error "not a float"))) (floats (cdr vs)))))
+;; kFilterCoeffs of WebRTC's three_band_filter_bank.cc, four for each of ten filters. Written out here, not read from the program under test.
+(def- published () -> f64-vec
+  (f64v (list -0.00047749 -0.00496888 0.16547118 0.00425496 -0.00173287 -0.01585778 0.14989004 0.00994113 -0.00304815 -0.02536082 0.12154542 0.01157993
+              -0.00346946 -0.02587886 0.04760441 0.00607594 -0.00154717 -0.01136076 0.01387458 0.00186353 0.00186353 0.01387458 -0.01136076 -0.00154717
+              0.00607594 0.04760441 -0.02587886 -0.00346946 0.00983212 0.08543175 -0.02982767 -0.00383509 0.00994113 0.14989004 -0.01585778 -0.00173287
+              0.00425496 0.16547118 -0.00496888 -0.00047749)))
 ;; Tap n of the prototype filter: filter n mod 12, whose taps are 12 apart. Filters 3 and 9 meet a zero of every cosine and are not stored.
 (def- tap ((c f64-vec) (n i64)) -> f64 (let ((q (fxmod n 12))) (if (fx= (fxmod q 6) 3) 0.0 (f64-vec-ref c (fx+ (fx* 4 (fx- q (cond ((fx< q 3) 0) ((fx< q 9) 1) (t 2)))) (fx/ n 12))))))
 (def- wave ((n i64) (b i64)) -> f64 (f64* 2.0 (mp/cos (f64/ (f64* (f64* 6.283185307179586 (f64 n)) (f64 (fx+ (fx* 2 b) 1))) 12.0))))
@@ -83,18 +86,26 @@
       (and (equal-part (region s "b0") (nth 0 bs) (fx* 160 k) 0) (equal-part (region s "b1") (nth 1 bs) (fx* 160 k) 0) (equal-part (region s "b2") (nth 2 bs) (fx* 160 k) 0)
            (equal-part (region s "back") y (fx* 480 k) 0) (bands-run p s x bs y (fx+ k 1))))))
 (def- t-bands ((fused bool)) -> bool
-  (let* ((c (stored)) (x (f64v (car (noise-list 1440 0.9 12 nil)))) (bs (list (whole c x 0 0 (f64-vec-make 480 0.0)) (whole c x 1 0 (f64-vec-make 480 0.0)) (whole c x 2 0 (f64-vec-make 480 0.0)))) (p (band-program fused)))
+  (let* ((c (published)) (x (f64v (car (noise-list 1440 0.9 12 nil)))) (bs (list (whole c x 0 0 (f64-vec-make 480 0.0)) (whole c x 1 0 (f64-vec-make 480 0.0)) (whole c x 2 0 (f64-vec-make 480 0.0)))) (p (band-program fused)))
     (bands-run p (start p 48000) x bs (joined c bs 0 (f64-vec-make 1440 0.0)) 0)))
 
 ;; ---- 3. Echo canceller ----
 
 (def- clamp ((x i64) (hi i64)) -> i64 (cond ((fx< x 0) 0) ((fx> x hi) hi) (t x)))
 (def- meta ((st sc/SchedState) (i i64)) -> i64 (f64->int (f64-vec-ref (region st "aec_meta") i)))
-;; Rules by which a counter moved from c to d, as bits: 1 cleared, 2 one up, 4 held at 24 in the first; 1 cleared, 8 two up, 16 to its end 6,
-;; 32 one down in the second. 0 is no rule. From 6 the second counter stays or clears.
-(def- dt-rule ((c i64) (d i64)) -> i64 (cond ((and (fx= c 24) (fx= d 24)) 4) ((fx= d 0) 1) ((and (fx< c 24) (fx= d (fx+ c 1))) 2) (t 0)))
-(def- dv-rule ((c i64) (d i64)) -> i64
-  (cond ((and (fx= c 6) (fx= d 6)) 16) ((fx= c 6) (if (fx= d 0) 1 0)) ((and (fx< c 4) (fx= d (fx+ c 2))) 8) ((and (fx>= c 4) (fx= d 6)) 16) ((and (fx> c 0) (fx= d (fx- c 1))) 32) ((fx= d 0) 1) (t 0)))
+;; Blocks in which the detector hears own speech over the echo: while the filter is still cold, and under real speech.
+(def- talk ((k i64)) -> bool (or (and (fx>= k 1) (fx<= k 11)) (and (fx>= k 60) (fx< k 110))))
+;; The first counter counts them up to 24, but starts over when the second filter takes over from the cold one in block 11.
+(def- dt-next ((k i64) (c i64)) -> i64 (if (and (talk k) (not (fx= k 11))) (if (fx= c 24) 24 (fx+ c 1)) 0))
+;; The second goes two up in blocks where the filter's output does not match the microphone, else one down, and stays at 6 once there.
+(def- dv-next ((k i64) (c i64)) -> i64
+  (cond
+    ((not (talk k)) 0)
+    ((fx= c 6) 6)
+    ((or (fx<= k 3) (fx= k 71) (fx= k 79) (fx= k 87))
+     (if (fx< c 4) (fx+ c 2) 6))
+    ((fx= c 0) 0)
+    (t (fx- c 1))))
 ;; Tap n of partition q of the main filter, from its spectrum of 129 bins.
 (def- weight ((wr f64-vec) (wm f64-vec) (q i64) (n i64) (k i64) (acc f64)) -> f64
   (if (fx> k 128) (f64/ acc 256.0)
@@ -108,24 +119,26 @@
 ;; Echo of 40 frames and half the level, with own speech of the given size on top.
 (def- mic ((far (list f64)) (old (list f64)) (own (list f64)) (size f64)) -> (list f64) (if (null far) nil (cons (f64+ (f64* 0.5 (car old)) (f64* size (car own))) (mic (cdr far) (cdr old) (cdr own) size))))
 (def- last-40 ((xs (list f64)) (i i64)) -> (list f64) (cond ((null xs) nil) ((fx< i 88) (last-40 (cdr xs) (fx+ i 1))) (t (cons (car xs) (last-40 (cdr xs) (fx+ i 1))))))
-;; Block k of a plan: own speech from 60 on, a gap in the capture at 75 to 77, silence from 110 on. Counters are set at a few blocks.
-(def- plan-size ((k i64)) -> f64 (if (and (fx>= k 60) (fx< k 110)) 1.5 0.0))
+;; Block k of a plan: own speech from 60 on and again from 128 on, a gap in the capture at 75 to 77, a silent far end from 110 on. Counters are
+;; set at a few blocks, also far outside their range. At 128 the filter counts as adapted, so that the detector hears the speech.
+(def- plan-size ((k i64)) -> f64 (if (or (and (fx>= k 60) (fx< k 110)) (fx>= k 128)) 1.5 0.0))
 (def- valid ((k i64)) -> bool (or (fx< k 75) (fx> k 77)))
 (def- forced ((st sc/SchedState) (k i64)) -> sc/SchedState
   (let ((both (lambda ((a i64) (b i64) (c i64)) -> sc/SchedState (poke-ints st "aec_meta" 2 (list a b c)))) (second (lambda ((c i64)) -> sc/SchedState (poke-ints st "aec_meta" 4 (list c)))))
     (cond ((fx= k 62) (funcall second 5)) ((fx= k 75) (funcall both 500 99 7)) ((fx= k 76) (funcall both 7 5 3)) ((fx= k 78) (funcall both -3 -8 -1)) ((fx= k 84) (funcall second 3))
+          ((fx= k 40) (poke-ints st "aec_meta" 3 (list 2147483647))) ((fx= k 48) (poke-ints st "aec_meta" 3 (list -5))) ((fx= k 128) (poke st "aec_sm" 3 (list 1.0)))
           ((fx= k 90) (poke-ints st "aec_meta" 2 (list 22))) ((fx= k 100) (funcall second 6)) ((or (fx= k 1) (fx= k 61) (fx= k 66) (fx= k 71) (and (fx> k 90) (fx< k 99))) (funcall second -1)) (t st))))
-;; Runs the plan. rules collects the counter rules seen, turns the partitions trimmed.
-(def- aec-run ((p sc/Program) (st0 sc/SchedState) (k i64) (s i64) (tail (list f64)) (rules i64) (turns i64)) -> i64
-  (if (fx>= k 116) (if (fx= turns 4094) rules (fx- 0 turns))
+;; Runs the plan. The partition moves on while far sound is left in the 12 partitions, which reach back over 12 blocks. turns collects the
+;; partitions trimmed. Every partition from 1 to 11 gets its turn.
+(def- aec-run ((p sc/Program) (st0 sc/SchedState) (k i64) (s i64) (tail (list f64)) (turns i64)) -> bool
+  (if (fx>= k 134) (fx= turns 4094)
     (let* ((st (forced st0 k)) (fr (noise-list 128 (if (fx< k 110) 0.4 0.0) s nil)) (own (noise-list 128 1.0 (cdr fr) nil)) (ok (valid k))
            (st1 (sc/schedout-state (run-block p st (list (mic (car fr) (append tail (car fr)) (car own) (plan-size k)) (car fr) (rep-f 128 (if ok 1.0 0.0) nil)) 128)))
-           (c (clamp (meta st 2) 24)) (d (meta st1 2)) (e (clamp (meta st 4) 6)) (f (meta st1 4)) (q (clamp (meta st 3) 10)) (q1 (meta st1 3)) (turned (fx= q1 (if (fx= q 10) 0 (fx+ q 1)))) (ra (dt-rule c d)) (rb (dv-rule e f)))
-      (cond ((not (if ok (and (fx> ra 0) (fx> rb 0)) (and (fx= d c) (fx= f e)))) -1) ((not (or turned (fx= q1 q) (fx= q1 (meta st 3)))) -2)
-            ((and turned (moved st st1) (fx< k 60) (not (trimmed st1 (fx+ q 1)))) -3)
-            (t (aec-run p st1 (fx+ k 1) (cdr own) (last-40 (car fr) 0) (if ok (fxor rules (fxor ra rb)) rules) (if turned (fxor turns (fxshl 1 (fx+ q 1))) turns)))))))
-;; Every rule shows up.
-(def- t-aec () -> bool (let ((p (aec/w9-aec-program 16000 t))) (fx= (aec-run p (start p 16000) 0 2 (rep-f 40 0.0 nil) 0 0) 63)))
+           (c (clamp (meta st 2) 24)) (e (clamp (meta st 4) 6)) (q (clamp (meta st 3) 10)) (turn (and ok (fx<= k 121))))
+      (and (fx= (meta st1 2) (if ok (dt-next k c) c)) (fx= (meta st1 4) (if ok (dv-next k e) e)) (fx= (meta st1 3) (cond ((not turn) (meta st 3)) ((fx= q 10) 0) (t (fx+ q 1))))
+               (or (not turn) (fx>= k 60) (not (moved st st1)) (trimmed st1 (fx+ q 1)))
+        (aec-run p st1 (fx+ k 1) (cdr own) (last-40 (car fr) 0) (if turn (fxor turns (fxshl 1 (fx+ q 1))) turns))))))
+(def- t-aec () -> bool (let ((p (aec/w9-aec-program 16000 t))) (aec-run p (start p 16000) 0 2 (rep-f 40 0.0 nil) 0)))
 
 ;; Entry point: 0 when every group passes.
 (def main () -> i64 (first-fail (list (t-reverb) (and (t-bands t) (t-bands nil)) (t-aec)) 1))

@@ -30,6 +30,8 @@
 (import browser.web_audio_dsp :as wad)
 (import audio_pcm :as pcm)
 (import wav :as wav)
+(import audio_rt_ref_helpers :only (noise-list f64v start near-abs played))
+(import audio_rt_test_helpers :only (fabs))
 (import audio_rt_host_helpers :only (repo-root tok-at first-defined-dynsym))
 
 ;; Abort test immediately with diagnostic message if condition `ok` is false.
@@ -755,11 +757,29 @@
                              (cat "qemu-aarch64 litmus failed rc=" (str (at rc-q 0)) " err=" (at rc-q 2)))))
               (progn (print "[PASS] Test 2: AArch64 freestanding symbol audit + concurrent seqlock litmus on qemu-aarch64") 0)))))))))
 
+(def- larger ((a f64) (b f64)) -> f64 (if (f64< a b) b a))
+;; Noise of n numbers for channel c of the mixer.
+(def- mix-noise ((n i64) (c i64)) -> f64-vec (f64v (car (noise-list n 0.3 (fx+ 101 (fx* 977 c)) nil))))
+;; Sum of four sources at levels of their own on one side, times the master level.
+(def- blend ((xs (list f64-vec)) (n i64)) -> f64-vec (mixed-into xs n 0 (f64-vec-make n 0.0)))
+(def- mixed-into ((xs (list f64-vec)) (n i64) (i i64) (out !f64-vec)) -> f64-vec
+  (if (fx= i n) out (mixed-into xs n (fx+ i 1) (f64-vec-set out i (f64* 1.3 (f64+ (f64+ (f64* 0.6 (f64-vec-ref (nth 0 xs) i)) (f64* 1.7 (f64-vec-ref (nth 1 xs) i))) (f64+ (f64* 0.35 (f64-vec-ref (nth 2 xs) i)) (f64* 1.2 (f64-vec-ref (nth 3 xs) i)))))))))
+;; Limiter without delay: the envelope follows the louder side at once and falls by the release. The ceiling is 0.8.
+(def- mixed-ok ((out f64-vec) (l f64-vec) (r f64-vec) (i i64) (e f64)) -> bool
+  (let ((n (f64-vec-len l)))
+    (or (fx= i n)
+      (let* ((a (f64-vec-ref l i)) (b (f64-vec-ref r i)) (e1 (larger (larger (fabs a) (fabs b)) (f64* 0.99 e))) (g (if (f64< 0.8 e1) (f64/ 0.8 e1) 1.0))) (and (near-abs (f64-vec-ref out i) (f64* g a) 0.000002) (near-abs (f64-vec-ref out (fx+ n i)) (f64* g b) 0.000002) (mixed-ok out l r (fx+ i 1) e1))))))
+(def- mixer-levels-ok ((fused bool)) -> bool
+  (let* ((p (omb/os-media-mixer-program fused)) (n 640) (x (lambda ((c i64)) -> f64-vec (mix-noise n c))) (l (list (funcall x 0) (funcall x 2) (funcall x 4) (funcall x 6))) (r (list (funcall x 1) (funcall x 3) (funcall x 5) (funcall x 7)))
+         (xs (list (nth 0 l) (nth 0 r) (nth 1 l) (nth 1 r) (nth 2 l) (nth 2 r) (nth 3 l) (nth 3 r))))
+    (mixed-ok (played p (start p 48000) (lambda ((k i64)) -> (list (pair i64 f64)) (list (cons 0 0.6) (cons 1 1.7) (cons 2 0.35) (cons 3 1.2) (cons 4 1.3) (cons 5 0.8) (cons 6 0.99))) xs 0 5 (f64-vec-make 1280 0.0)) (blend l n) (blend r n) 0 0.0)))
+
 ;; Run Test 3: Pure `os_media_bridge.aln` opaque broker step-publish + permit-check + AArch64/Wasm32 audits.
 (def- test-os-media-bridge-pure () -> i64 !io
   (let* ((gb0 (match (omb/os-media-gate-broker-new 1 1 (osm/LED-HARDWIRED) t t 10 20 t 1 t)
                 ((res/Ok b) b)
                 ((res/Err e) (error (cat "broker-new failed: " e)))))
+         (_m (need (and (mixer-levels-ok t) (mixer-levels-ok nil)) "mixer must give both sides their own sources, levels and shared limiter"))
          (_1 (need (not (omb/os-media-gate-broker-valid-p gb0)) "boot snapshot must be revoked"))
          (_2 (need (fx= (omb/os-media-gate-broker-seq gb0) 2) "initial even seq=2"))
          ;; Open MIC session (CLOSED -> PENDING-INDICATOR)
