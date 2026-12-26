@@ -62,6 +62,24 @@
       "sub_word_sbox" "sub_word_lanes"
       "crypto_aes_ct_aes_ct_sub_word_typed 1 % 256 = 124"
       "exact ((sub_word_sbox 1 (by decide)).trans (congrArg (fun n : Nat => (n : Int)) (sbox_spec_table 1 (by decide)))).trans (by decide)")
+    (make-Probe "rot-r1" "AesCtExtracted" "crypto_aes_ct"
+      "(fxor (fxand (fxshr p 4) 17588159451135) (fxand (fxshl p 12) 263886817259520))"
+      "(fxor (fxand (fxshr p 4) 17588159451135) (fxand (fxshl p 11) 263886817259520))"
+      "rot_r1_exact" ""
+      "crypto_aes_ct_rot_r1_typed 1 = 4096"
+      "exact (rot_r1_exact 1 (by decide)).trans (by decide)")
+    (make-Probe "rot-r2" "AesCtExtracted" "crypto_aes_ct"
+      "(fxor (fxand (fxshr p 8) 1095233372415) (fxand (fxshl p 8) 280379743338240))"
+      "(fxor (fxand (fxshr p 8) 1095233372415) (fxand (fxshl p 7) 280379743338240))"
+      "rot_r2_exact" ""
+      "crypto_aes_ct_rot_r2_typed 1 = 256"
+      "exact (rot_r2_exact 1 (by decide)).trans (by decide)")
+    (make-Probe "mix-out" "AesCtExtracted" "crypto_aes_ct"
+      "(fxxor (fxxor xt v) (fxxor (rot-r2 tt) rk))"
+      "(fxxor (fxxor xt v) (fxxor (rot-r2 tt) 0))"
+      "mix_out_exact" ""
+      "crypto_aes_ct_mix_out_typed 0 0 0 1 = 1"
+      "exact (mix_out_exact 0 0 0 1 (by decide) (by decide) (by decide) (by decide)).trans (by decide)")
     (make-Probe "chacha20-qr-word" "ChaChaGhashExtracted" "crypto" "(rot 'qrx 7)" "(rot 'qrx 8)"
       "chacha20_qr_word_exact" ""
       "chacha20_qr_word_typed 1 0x11111111 0x01020304 0x9b8d6f43 0x01234567 = 0xcb1cf8ce"
@@ -76,6 +94,37 @@
       "ghash_reduce_monomial128" ""
       "ghash_reduce_word_typed 0 0 0 0 0x40000000 0 0 0 0 = 0xe1000000"
       "exact ghash_reduce_monomial128.1")
+    (make-Probe "ghash-reduce-word__exact" "ChaChaGhashExtracted" "crypto_hpke"
+      "(fxshl d0 30)) (fxshl d0 25))"
+      "(fxshl d0 30)) (fxshl d0 24))"
+      "ghash_reduce_monomial" "ghash_reduce_basis_table"
+      (cat "(((((ghash_reduce_word_typed 0 1 0 0 0 0 0 0 0).toNat <<< 96) ^^^ "
+           "((ghash_reduce_word_typed 1 1 0 0 0 0 0 0 0).toNat <<< 64)) ^^^ "
+           "((ghash_reduce_word_typed 2 1 0 0 0 0 0 0 0).toNat <<< 32)) ^^^ "
+           "(ghash_reduce_word_typed 3 1 0 0 0 0 0 0 0).toNat) = 305763977405398929388903867835113013251")
+      "exact (ghash_reduce_monomial 254 (by decide)).trans (by decide +kernel)")
+    (make-Probe "clmul-32x16" "ChaChaGhashExtracted" "crypto_hpke"
+      "(ya (fxand y 37449)) (yb (fxand y 9362)) (yc (fxand y 18724))"
+      "(ya (fxand y 37448)) (yb (fxand y 9362)) (yc (fxand y 18724))"
+      "clmul_32x16_exact" "clmul_leaf_stripe"
+      "clmul_32x16_typed 1 0 0 1 = 1"
+      "exact (clmul_32x16_exact 1 1 (by decide) (by decide)).trans (by decide)")
+    (make-Probe "ghash-mul-word" "ChaChaGhashExtracted" "crypto_hpke"
+      "(p2 (fxxor pl2 (fxxor pm0 (fxxor pl0 ph0))))"
+      "(p2 (fxxor pl2 (fxxor pl0 ph0)))"
+      "ghash_degree254" ""
+      (cat "(((((ghash_mul_word_typed 0 0 0 0 1 0 0 0 1).toNat <<< 96) ||| "
+           "((ghash_mul_word_typed 1 0 0 0 1 0 0 0 1).toNat <<< 64)) ||| "
+           "((ghash_mul_word_typed 2 0 0 0 1 0 0 0 1).toNat <<< 32)) ||| "
+           "(ghash_mul_word_typed 3 0 0 0 1 0 0 0 1).toNat) = 305763977405398929388903867835113013251")
+      (cat "have h := ghash_degree254.trans (by decide +kernel : ChaChaGhashAesProofs.gfmul 1 1 = 305763977405398929388903867835113013251)\n"
+           "  unfold ghashMulExt ChaChaGhashAesProofs.lanes ChaChaGhashAesProofs.unlanes at h\n"
+           "  have h0 : (((1 >>> 96) &&& 4294967295 : Nat) : Int) = 0 := by decide\n"
+           "  have h1 : (((1 >>> 64) &&& 4294967295 : Nat) : Int) = 0 := by decide\n"
+           "  have h2 : (((1 >>> 32) &&& 4294967295 : Nat) : Int) = 0 := by decide\n"
+           "  have h3 : ((1 &&& 4294967295 : Nat) : Int) = 1 := by decide\n"
+           "  simp only [h0, h1, h2, h3] at h\n"
+           "  exact h"))
     ;; The first little-endian word of the valid key [1, 0, ..., 0] gives the low limb of clampE.
     (make-Probe "poly1305-clamp-limb" "Poly1305Extracted" "crypto" "(fxand w 67108863)" "(fxand w 67108862)"
       "clamp_exact" "clampE_fx" "poly1305_clamp_limb_typed 1 0 = 1"
@@ -113,8 +162,8 @@
            "  dsimp only [mulredE, Poly1305Proofs.toFx] at h0\n"
            "  exact h0.trans (by decide +kernel)"))))
 
-;; Curve25519 (field/scalar) and NIST P-256 live semantic probes.
-(def- probes-ecc () -> (list Probe)
+;; Curve25519 field arithmetic (Field25519Extracted, 9/9 roots) live semantic probes.
+(def- probes-field25519 () -> (list Probe)
   (list
     (make-Probe "fp-add" "Field25519Extracted" "crypto_field25519"
       "(fp-binop fx+ a b field-v0 field-v1 field-v2 field-v3 field-v4)"
@@ -149,6 +198,56 @@
       (cat "exact (fp_sub_extracted (Field25519Proofs.Field51.mk 0 0 0 0 0) (Field25519Proofs.Field51.mk 0 0 0 0 1) "
            "(by simp [Field25519Proofs.BoundedField, Field25519Proofs.R]) "
            "(by simp [Field25519Proofs.BoundedField, Field25519Proofs.R])).1"))
+    (make-Probe "fp-mul" "Field25519Extracted" "crypto_field25519"
+      "(fp-wide a b mul field-v0 field-v1 field-v2 field-v3 field-v4)"
+      "(make-field (fx+ (field-v0 a) 3) 0 0 0 0)"
+      "fp_mul_extracted" "fp_mul_bridge"
+      (cat "let f := fun v0 v4 => AVal.rawStruct 0 \"__struct_crypto_field25519/field\" "
+           "[.int v0,.int 0,.int 0,.int 0,.int v4]; "
+           "crypto_field25519_fp_mul (f 0 1) (f 1 0) = f 0 1")
+      (cat "exact (fp_mul_extracted (Field25519Proofs.Field51.mk 0 0 0 0 1) (Field25519Proofs.Field51.mk 1 0 0 0 0) "
+           "(by simp [Field25519Proofs.BoundedField, Field25519Proofs.R]) "
+           "(by simp [Field25519Proofs.BoundedField, Field25519Proofs.R])).1"))
+    (make-Probe "fp-square" "Field25519Extracted" "crypto_field25519"
+      "(fp-wide a a sq field-v0 field-v1 field-v2 field-v3 field-v4)"
+      "(make-field (fx+ (field-v0 a) 3) 0 0 0 0)"
+      "fp_square_extracted" "fp_square_bridge"
+      (cat "let f := fun v3 v4 => AVal.rawStruct 0 \"__struct_crypto_field25519/field\" "
+           "[.int 0,.int 0,.int 0,.int v3,.int v4]; "
+           "crypto_field25519_fp_square (f 0 1) = f 19 0")
+      (cat "exact (fp_square_extracted (Field25519Proofs.Field51.mk 0 0 0 0 1) "
+           "(by simp [Field25519Proofs.BoundedField, Field25519Proofs.R])).1"))
+    (make-Probe "fp-a24" "Field25519Extracted" "crypto_field25519"
+      "(fp-wide a a scale field-v0 field-v1 field-v2 field-v3 field-v4)"
+      "(make-field (fx+ (field-v0 a) 3) 0 0 0 0)"
+      "fp_a24_extracted" "fp_a24_bridge"
+      (cat "let f := fun n => AVal.rawStruct 0 \"__struct_crypto_field25519/field\" "
+           "[.int 0,.int 0,.int 0,.int 0,.int n]; "
+           "crypto_field25519_fp_a24 (f 1) = f 121665")
+      (cat "exact (fp_a24_extracted (Field25519Proofs.Field51.mk 0 0 0 0 1) "
+           "(by simp [Field25519Proofs.BoundedField, Field25519Proofs.R])).1"))
+    (make-Probe "fp-chain250" "Field25519Extracted" "crypto_field25519"
+      "(cons p250 z11)" "(cons p250 z9)"
+      "chain250_extracted" "chain250_bridge"
+      (cat "let f := fun n => AVal.rawStruct 0 \"__struct_crypto_field25519/field\" "
+           "[.int n,.int 0,.int 0,.int 0,.int 0]; "
+           "aCdr (crypto_field25519_fp_chain250 101 (f 2)) = f 2048")
+      (cat "exact (congrArg aCdr (chain250_extracted (Field25519Proofs.Field51.mk 2 0 0 0 0) "
+           "(by simp [Field25519Proofs.BoundedField, Field25519Proofs.R]) 101 (by decide)).1).trans (by decide +kernel)"))
+    (make-Probe "fp-inv" "Field25519Extracted" "crypto_field25519"
+      "(fp-mul (fp-squares (car chain) 5) (cdr chain))"
+      "(fp-mul (fp-squares (car chain) 4) (cdr chain))"
+      "fp_inv_extracted" "inv_bridge"
+      (cat "let f := fun v0 v1 v2 v3 v4 => AVal.rawStruct 0 \"__struct_crypto_field25519/field\" "
+           "[.int v0,.int v1,.int v2,.int v3,.int v4]; "
+           "crypto_field25519_fp_inv 101 (f 2 0 0 0 0) = "
+           "f 2251799813685239 2251799813685247 2251799813685247 2251799813685247 1125899906842623")
+      (cat "exact (fp_inv_extracted (Field25519Proofs.Field51.mk 2 0 0 0 0) "
+           "(by simp [Field25519Proofs.BoundedField, Field25519Proofs.R]) 101 (by decide)).1.trans (by decide +kernel)"))))
+
+;; Curve25519 scalar arithmetic (3/3 roots) and NIST P-256 live semantic probes.
+(def- probes-ecc () -> (list Probe)
+  (list
     (make-Probe "cond-add-l" "Scalar25519Extracted" "crypto_scalar25519" "(mask (fxshr s12 60))"
       "(mask (fxxor -1 (fxshr s12 60)))" "extracted_cond_add_l" ""
       "let v := AVal.i64vec (List.replicate 25 0); crypto_scalar25519_cond_add_l v = v"
@@ -161,6 +260,16 @@
       (cat "crypto_scalar25519_sub_l_borrow 14 (AVal.i64vec "
            "[1430509, 1626855, 1442968, 997804, 1960495, 683900, 0, 0, 0, 0, 0, 0, 1]) (AVal.int 0) (AVal.int 0) = AVal.int 0")
       "exact (extracted_scalar_lt_l Ed25519Proofs.L (by decide) (by decide)).1.trans (by decide)")
+    (make-Probe "muladd-inner" "Scalar25519Extracted" "crypto_scalar25519"
+      "(muladd-inner k a i (fx+ j 1) hi (fx+ acc (fx* (at k j) (at a (fx- i j)))))"
+      "(muladd-inner k a i (fx+ j 1) hi (fx+ acc (fx+ (fx* (at k j) (at a (fx- i j))) 1)))"
+      "extracted_muladd_coeff" "muladd_inner_eq"
+      (cat "let z := AVal.i64vec (List.replicate 13 0); "
+           "crypto_scalar25519_muladd_inner 14 z z (AVal.int 0) (AVal.int 0) (AVal.int 0) (AVal.int 0) = AVal.int 0")
+      (cat "exact (extracted_muladd_coeff (List.replicate 13 0) (List.replicate 13 0) (by decide) (by decide) "
+           "(by intro x hx; rw [List.mem_replicate] at hx; rw [hx.2]; exact And.intro (by decide) (by decide)) "
+           "(by intro x hx; rw [List.mem_replicate] at hx; rw [hx.2]; exact And.intro (by decide) (by decide)) "
+           "0 0 (by decide) (by decide)).1.trans (by decide)"))
     (make-Probe "borrow52" "P256Extracted" "crypto_p256" "(fxand (fxshr r 52) 1)" "(fxand (fxshr r 51) 1)"
       "borrow_spec" "borrow_div" "borrow52_typed 2251799813685248 = 0"
       "exact (borrow_spec 2251799813685248 (by omega)).trans (by decide)")
@@ -175,7 +284,13 @@
       "(if (fx< i 63) (fx- (fxshl v 1) 14) (fx+ (fxshl v 1) 1))"
       "odd_digit_odd_and_bounded" ""
       "Not (odd_digit_typed 0 0 0 0 0 0 % 2 = 0)"
-      "exact (odd_digit_odd_and_bounded 0 0 0 0 0 0 (by decide) (by decide)).1")))
+      "exact (odd_digit_odd_and_bounded 0 0 0 0 0 0 (by decide) (by decide)).1")
+    (make-Probe "limb-at" "P256Extracted" "crypto_p256"
+      "(case q (0 k0) (1 k1) (2 k2) (3 k3) (4 k4) (else 0))"
+      "(case q (0 k0) (1 k1) (2 k2) (3 k3) (4 k3) (else 0))"
+      "limb_at_spec" ""
+      "limb_at_typed 4 0 0 0 0 1 = 1"
+      "exact (limb_at_spec 4 0 0 0 0 1).trans (by decide)")))
 
 ;; Lattice PQC (ML-DSA and ML-KEM) live semantic probes.
 (def- probes-pqc () -> (list Probe)
@@ -225,6 +340,24 @@
       "hint_scan_code 6 (AVal.str [1, 2]) (.int 0) (.int 1) (.int 1) (.int 0) aTrue = AVal.int 1"
       (cat "exact (hint_scan_code_endpoint_reject_codes 6 [1, 2] 0 1 1 0 aTrue "
            "(by decide) (by decide) (by decide) (by decide) (by decide)).1 (by decide)"))
+    (make-Probe "reduce32" "MlDsaNttExtracted" "crypto_mldsa_ntt"
+      "(fx- a (fx* (fxshr (fx+ a 4194304) 23) 8380417))"
+      "(fx- a (fx* (fxshr (fx+ a 4194304) 23) 8380416))"
+      "reduce32_typed_spec" ""
+      "reduce32_typed 8380417 = 0"
+      "have h := reduce32_typed_spec 8380417 (by decide)\n  unfold Q at h\n  omega")
+    (make-Probe "caddq" "MlDsaNttExtracted" "crypto_mldsa_ntt"
+      "(fx+ a (fxand (sign-mask a) 8380417))"
+      "(fx+ a (fxand (sign-mask a) 8380416))"
+      "caddq_typed_spec" ""
+      "caddq_typed (-1) = 8380416"
+      "have h := caddq_typed_spec (-1) (by decide)\n  unfold Q at h\n  omega")
+    (make-Probe "freeze" "MlDsaNttExtracted" "crypto_mldsa_ntt"
+      "(def freeze ((a i64)) -> i64 (caddq (reduce32 a)))"
+      "(def freeze ((a i64)) -> i64 (reduce32 a))"
+      "freeze_typed_spec" ""
+      "freeze_typed (-1) = 8380416"
+      "exact (freeze_typed_spec (-1) (by decide)).1.trans (by decide)")
     (make-Probe "mlkem-q" "MlKemNttExtracted" "crypto_mlkem_ntt" "(def mlkem-q () -> i64 3329)" "(def mlkem-q () -> i64 3330)"
       "mlkem_q_eq" "" "crypto_mlkem_ntt_mlkem_q = AVal.int 3329" "")
     (make-Probe "compress-d" "MlKemNttExtracted" "crypto_mlkem_ntt"
@@ -247,7 +380,13 @@
       "(fxshr (fx+ (fx* y 3329) (fxshl 1 d)) d)"
       "extracted_decompress_fips" "decompress_d_eq"
       "crypto_mlkem_ntt_decompress_d_typed 0 1 = 0"
-      "exact (extracted_decompress_fips 0 1 (by decide) (by decide) (by decide)).1.trans (by decide)")))
+      "exact (extracted_decompress_fips 0 1 (by decide) (by decide) (by decide)).1.trans (by decide)")
+    (make-Probe "fqmul" "MlKemNttExtracted" "crypto_mlkem_ntt"
+      "(mont-red (fx* a b))"
+      "(mont-red (fx+ (fx* a b) 1))"
+      "extracted_fqmul" "fqmul_eq"
+      "crypto_mlkem_ntt_fqmul_typed 0 0 = 0"
+      "have h := extracted_fqmul 0 0 (by decide) (by decide)\n  unfold MlKemProofs.Q at h\n  omega")))
 
 ;; Noise and TLS/QUIC protocol live semantic probes.
 (def- probes-tls-quic () -> (list Probe)
@@ -274,9 +413,21 @@
       "aval_write_overhead_xx_exact" ""
       "write_overhead 8 (pattern_tokens (AVal.sym \"xx\") (AVal.int 1)) AVal.nil (AVal.int 0) = AVal.int 96"
       "exact aval_write_overhead_xx_exact.2.1")
+    (make-Probe "nonce-halves-valid?" "NoiseExtracted" "noise"
+      "(and (fx>= hi 0) (fx<= hi (u32-max)) (fx>= lo 0) (fx<= lo (u32-max)))"
+      "(and (fx>= hi 0) (fx<= hi (u32-max)) (fx>= lo 0) (fx< lo (u32-max)))"
+      "nonce_halves_valid_iff" ""
+      "nonce_halves_valid_p_typed 0 4294967295 = true"
+      "exact (nonce_halves_valid_iff 0 4294967295 (by decide) (by decide)).mpr (And.intro (by unfold isValidU32; decide) (by unfold isValidU32; decide))")
     (make-Probe "tls-record-limit" "TlsQuicKeyScheduleExtracted" "acr_tls_msg" "8388608 68719476736" "68719476736 8388608"
       "tls_record_limit_spec" "" "tls_record_limit_typed 16 false = 8388608"
       "exact (tls_record_limit_spec 16 false (And.intro (by decide) (by decide))).trans (by decide)")
+    (make-Probe "tls-seq-ok" "TlsQuicKeyScheduleExtracted" "acr_tls_msg"
+      "(not (and (fx= (word64-hi seq) 4294967295) (fx= (word64-lo seq) 4294967295)))"
+      "(not (and (fx= (word64-hi seq) 4294967295) (fx= (word64-lo seq) 4294967294)))"
+      "tls_seq_ok_iff" ""
+      "Not (tls_seq_ok (make_word64 (AVal.int 4294967295) (AVal.int 4294967295)) = aTrue)"
+      "intro h; exact ((tls_seq_ok_iff 4294967295 4294967295 (by decide) (by decide)).mp h) (And.intro rfl rfl)")
     (make-Probe "pn-window-dup" "TlsQuicKeyScheduleExtracted" "acr_quic_wire" "(fx< pn floor)" "(fx<= pn floor)"
       "quic_replay_window_iff" "" "Not (pn_window_dup 1 .nil (.int 7) (.int 7) = aTrue)"
       (cat "have h := (quic_replay_window_iff [] 7 7 1 (by decide) (by decide) (by decide) (by simp)).mp; "
@@ -312,7 +463,13 @@
       "record_len_ok_iff_exact_bounds" "" "sansio_record_len_ok_p_typed 16646 16641 = false"
       (cat "have h := (record_len_ok_iff_exact_bounds 16646 16641 (by omega) (by omega)).mp; "
            "cases hv : sansio_record_len_ok_p_typed 16646 16641 with | false => rfl "
-           "| true => exfalso; have hle := (h hv).2.1; omega"))))
+           "| true => exfalso; have hle := (h hv).2.1; omega"))
+    (make-Probe "sansio-hrr-stage-ok-p" "TlsSansIoExtracted" "acr_tls_sansio_core"
+      "(def sansio-hrr-stage-ok-p ((stage i64)) -> bool (fx= stage (SANSIO-STAGE-CH-SENT)))"
+      "(def sansio-hrr-stage-ok-p ((stage i64)) -> bool (or (fx= stage (SANSIO-STAGE-CH-SENT)) (fx= stage (SANSIO-STAGE-HRR-SENT))))"
+      "hrr_forbidden_after_hrr_sent" ""
+      "sansio_hrr_stage_ok_p_typed sansio_stage_hrr_sent_typed = false"
+      "exact hrr_forbidden_after_hrr_sent")))
 
 ;; FIPS 205 SLH-DSA live semantic probes.
 (def- probes-slhdsa () -> (list Probe)
@@ -453,10 +610,11 @@
 ;; bounds on a TLS record, both QUIC replay paths, and the carry out of a full low nonce word.
 (def- probes () -> (list Probe)
   (append (probes-symmetric)
-    (append (probes-ecc)
-      (append (probes-pqc)
-        (append (probes-tls-quic)
-          (append (probes-slhdsa) (probes-asn1)))))))
+    (append (probes-field25519)
+      (append (probes-ecc)
+        (append (probes-pqc)
+          (append (probes-tls-quic)
+            (append (probes-slhdsa) (probes-asn1))))))))
 
 ;; A redundant addition changes the reduction steps of the proof, but is an identity on fixnums.
 (def- control () -> Probe
@@ -698,7 +856,7 @@
     (values t used "")
     (let ((pid (car pids)))
       (if (not (has pmap pid))
-        (values nil used (cat "missing mandatory Wave A/B probe: " pid))
+        (values nil used (cat "missing mandatory live probe: " pid))
         (let* ((p (get pmap pid))
                (want-file (cat "lib/" (probe-file p) ".aln"))
                (want-owner (if (equal kind "export-group") want-file (probe-mod p)))
@@ -891,13 +1049,13 @@
 ;; missing ref file).
 (def- manifest-negative-controls ((repo str) (dir str) (ps (list Probe))) -> bool (!fs !exec !try)
   (and
-    (manifest-neg-case repo dir ps "swap-fp-add-fp-mul"
-      "root-group|Field25519Extracted|probed|fp-add|wave-a-live-semantic-mutant|fp-add\nroot-group|Field25519Extracted|probed|fp-sub|wave-c-live-semantic-mutant|fp-sub\nroot-group|Field25519Extracted|probed|fp-select|wave-c-live-semantic-mutant|fp-select\nroot-group|Field25519Extracted|probed|ct-eq-mask|wave-c-live-semantic-mutant|ct-eq-mask\nroot-group|Field25519Extracted|extracted-root-pending|tests/run_pkg_test.aln:crypto|wave-a-root-pending-follow-on-mutant|fp-mul,"
-      "root-group|Field25519Extracted|probed|fp-add|wave-a-live-semantic-mutant|fp-mul\nroot-group|Field25519Extracted|probed|fp-sub|wave-c-live-semantic-mutant|fp-sub\nroot-group|Field25519Extracted|probed|fp-select|wave-c-live-semantic-mutant|fp-select\nroot-group|Field25519Extracted|probed|ct-eq-mask|wave-c-live-semantic-mutant|ct-eq-mask\nroot-group|Field25519Extracted|extracted-root-pending|tests/run_pkg_test.aln:crypto|wave-a-root-pending-follow-on-mutant|fp-add,"
+    (manifest-neg-case repo dir ps "swap-caddq-power2-round"
+      "root-group|MlDsaNttExtracted|probed|caddq|wave-d-live-semantic-mutant|caddq\nroot-group|MlDsaNttExtracted|probed|freeze|wave-d-live-semantic-mutant|freeze\nroot-group|MlDsaNttExtracted|extracted-root-pending|tests/crypto/openssl_diff/diff_mldsa_openssl.aln|wave-a-root-pending-follow-on-mutant|mldsa-q,sign-mask,eq-mask,select-mask,montgomery-reduce,power2-round"
+      "root-group|MlDsaNttExtracted|probed|caddq|wave-d-live-semantic-mutant|power2-round\nroot-group|MlDsaNttExtracted|probed|freeze|wave-d-live-semantic-mutant|freeze\nroot-group|MlDsaNttExtracted|extracted-root-pending|tests/crypto/openssl_diff/diff_mldsa_openssl.aln|wave-a-root-pending-follow-on-mutant|mldsa-q,sign-mask,eq-mask,select-mask,montgomery-reduce,caddq"
       "probed symbol mismatch")
     (manifest-neg-case repo dir ps "root-as-out-of-scope"
-      "export-group|lib/crypto_field25519.aln|extracted-root-pending|Field25519Extracted:tests/run_pkg_test.aln:crypto|wave-a-exported-root-pending-follow-on-mutant|fp-mul,fp-square,"
-      "export-group|lib/crypto_field25519.aln|out-of-scope-non-extracted|tests/run_pkg_test.aln:crypto|bogus|fp-mul\nexport-group|lib/crypto_field25519.aln|extracted-root-pending|Field25519Extracted:tests/run_pkg_test.aln:crypto|wave-a-exported-root-pending-follow-on-mutant|fp-square,"
+      "export-group|lib/crypto_p256.aln|extracted-root-pending|P256Extracted:tests/run_pkg_test.aln:crypto|wave-a-exported-root-pending-follow-on-mutant|p256-fe-add,p256-fe-sub,"
+      "export-group|lib/crypto_p256.aln|out-of-scope-non-extracted|tests/run_pkg_test.aln:crypto|bogus|p256-fe-add\nexport-group|lib/crypto_p256.aln|extracted-root-pending|P256Extracted:tests/run_pkg_test.aln:crypto|wave-a-exported-root-pending-follow-on-mutant|p256-fe-sub,"
       "marked out-of-scope")
     (manifest-neg-case repo dir ps "credit-compress-d-to-mlkem-q"
       "root-group|MlKemNttExtracted|probed|mlkem-q|wave-a-live-semantic-mutant|mlkem-q\nroot-group|MlKemNttExtracted|probed|compress-d|wave-a-live-semantic-mutant|compress-d"
@@ -908,8 +1066,8 @@
       "export-group|lib/acr_quic_wire.aln|out-of-scope-non-extracted|tests/run_pkg_test.aln:crypto|pending|ranges-has"
       "exported probed helper not marked probed: lib/acr_quic_wire.aln|ranges-has")
     (manifest-neg-case repo dir ps "missing-ref-file"
-      "tests/crypto/constant_time/aes_ct_test.aln|wave-a-root-pending-follow-on-mutant"
-      "tests/crypto/does_not_exist_r3.aln|wave-a-root-pending-follow-on-mutant"
+      "tests/crypto/openssl_diff/diff_mldsa_openssl.aln|wave-a-root-pending-follow-on-mutant|decompose"
+      "tests/crypto/does_not_exist_r3.aln|wave-a-root-pending-follow-on-mutant|decompose"
       "missing manifest reference file")))
 
 ;; Import only regular Lean sources (plus reviewed coverage manifest), not stale build products.
@@ -1230,7 +1388,7 @@
 ;; A fresh snapshot must include exactly the reviewed set of output modules.
 (def- prepare ((dir str) (lean LeanRun) (base str) (mods (list str)) (probe-count i64)) -> bool (!io !fs !exec !actors !try)
   (let* ((deps (list "ChaChaGhashAesProofs" "Field25519Proofs" "MlKemProofs" "Poly1305Proofs" "Ed25519Proofs"))
-         (_ (require-ok (and (fx= (len mods) 14) (fx= probe-count 60)) "incomplete probe inventory"))
+         (_ (require-ok (and (fx= (len mods) 14) (fx= probe-count 80)) "incomplete probe inventory"))
          (_ (mapcar (lambda ((m str)) (clean dir m)) mods))
          (_ (check-jobs lean (list (job lean base base "AlienPrelude" "AlienPrelude" t)) nil))
          (_ (check-jobs lean (list (job lean base base "AlienTypedPrelude" "AlienTypedPrelude" t)) nil)))
