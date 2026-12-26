@@ -90,7 +90,7 @@
       (if (fx< m 0) ""
         (let ((e (string-find dump "\n  (func " (fx+ m 1)))) (sub dump m (if (fx< e 0) (len dump) e))))))
 
-  ;; Specs whose function is absent from the AIR dump or only builds nil results.
+  ;; Specs whose function is absent from the AIR dump, binds nothing or only builds nil results.
   (def hollow-specs ((dump str) (specs (list str)) (acc (list str))) -> (list str)
     (if (null specs)
       (reverse acc)
@@ -99,4 +99,4 @@
              (defs (count-of b "\n      (= " 0 0))
              (nils (count-of b "(h.const nil)" 0 0)))
         (hollow-specs dump (cdr specs)
-                      (if (or (equal b "") (and (fx> defs 0) (fx= defs nils))) (cons (cat sp " checks a hollow function") acc) acc))))))
+                      (if (or (equal b "") (fx<= defs nils)) (cons (cat sp " checks a hollow function") acc) acc))))))

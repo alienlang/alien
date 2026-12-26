@@ -2484,6 +2484,15 @@
          (f2 (fold-neg out finds (car tg) (fold-neg out finds (nth 1 tg) f1))))
     (cons f2 (fx+ 1 (fx* 2 (fx+ (len pass) (len finds)))))))
 
+;; Path of the ct_xb3 fixture written with its library modules inline, as the compiler's dump entry point needs it.
+(def- xb3-bundled ((dir str) (repo str)) -> str (!fs-ro !fs)
+  (let* ((path (cat dir "/ct_xb3_all.aln"))
+         (_w (write-file path (cat (bundle repo (list "lib/result.aln" "lib/ct.aln" "lib/crypto_hash.aln" "lib/crypto_ecc_vm.aln"
+                                                      "lib/crypto_field25519.aln" "lib/crypto_scalar25519.aln" "lib/crypto.aln"
+                                                      "lib/crypto_xeddsa.aln" "lib/crypto_blake3.aln"))
+                                   (xb3-fixture)))))
+    path))
+
 ;; All live crypto audits on one target: (pair fails count).
 (def- check-audits ((ivf str) (comp str) (dir str) (repo str) (a64-p bool)) -> (pair (list str) i64) (!fs-ro !fs !exec)
   (sum-groups
@@ -2501,8 +2510,10 @@
                           (append (hollow-in comp (cat dir "/ct_x509.aln") (x509-pass-specs))
                                   (append (hollow-in comp (cat dir "/ct_p384.aln") (p384-pass-specs))
                                           (append (hollow-in comp (cat dir "/ct_cov.aln") (cov-pass-specs))
-                                                  (hollow-in comp (cat dir "/ct_struct.aln") (st-pass-specs))))))
-                  5)))
+                                                  (append (hollow-in comp (cat dir "/ct_struct.aln") (st-pass-specs))
+                                                          (append (hollow-in comp (cat dir "/ct_newb.aln") (newb-pass-specs))
+                                                                  (hollow-in comp (xb3-bundled dir repo) (xb3-pass-specs))))))))
+                  7)))
     nil 0))
 
 ;; Report block of spec at optimization tag ("O1", "O2" or "dump") in the verifier output: the header line and
