@@ -244,7 +244,7 @@ static inline Pr1Range rt_pr1_range(int64_t tot, int tid, int nt) {
     return rg;
 }
 
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#if defined(__x86_64__) && defined(__SSE2__) && (defined(__GNUC__) || defined(__clang__))
 #define RT_PR1_CAN_AVX512 1
 #define RT_PR1_AVX512_FN __attribute__((target("avx512f,avx512dq,avx512vl,fma")))
 static inline bool rt_pr1_has_avx512(void) {
