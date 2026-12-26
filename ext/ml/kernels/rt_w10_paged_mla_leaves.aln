@@ -3,7 +3,7 @@
 ;;; Ports pure-integer geometry, bit-ops, variant indexing, kernel-name formatting, overlap checks,
 ;;; split-KV launch/workspace planning, per-stream workspace lookup, strict integer parsing,
 ;;; compressed-tensors/MoE slice planning, tensor-name formatting, and verb classification out of
-;;; ext/ml/rt_cuda_paged_attn.h and ext/ml/rt_cuda_deepseek_mla.h (17 hidden w10_pm_* exports).
+;;; ext/ml/rt_cuda_paged_attn.h and ext/ml/rt_cuda_deepseek_mla.h (24 hidden w10_pm_* exports).
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--quoted-def auto --strict-unpriv
 ;;; --verify-ir --visibility hidden; standalone, @fs-prelude groups only).
 ;; @fs-prelude: dec32
@@ -23,19 +23,30 @@
     (struct-layout PaStreamWs
       (stream u64) (ws u64) (ws_bytes u64))
 
-    ;; PAGED_KV_WRITE launch plan matching C RtPaWritePlan (32 bytes, 4 x i64).
+    ;; Legacy compact PAGED_KV_WRITE launch plan output (32 bytes, 4 x i64; superseded in C by RtPaExec).
     (struct-layout PaWritePlan
       (ntok i64) (cpr i64) (nslots i64) (gx i64))
 
-    ;; PAGED_ATTN_DECODE launch plan matching C RtPaDecodePlan (96 bytes, 12 x i64/u64).
+    ;; Legacy compact PAGED_ATTN_DECODE launch plan output (96 bytes, 12 x i64/u64; superseded in C by RtPaExec).
     (struct-layout PaDecodePlan
       (g i64) (gc i64) (nc i64) (pb i64) (np i64) (nblocks i64)
       (bf16 i64) (dec_threads i64) (grid_y i64)
       (ws_bytes u64) (mp_off u64) (lp_off u64))
 
-    ;; ROPE_PAGED_KV_WRITE launch plan matching C RtPaRopePlan (40 bytes, 5 x i64).
+    ;; Legacy compact ROPE_PAGED_KV_WRITE launch plan output (40 bytes, 5 x i64; superseded in C by RtPaExec).
     (struct-layout PaRopePlan
       (nslots i64) (np i64) (flags i64) (gx i64) (threads i64))
+
+    ;; Packed CUDA kernel launch step matching C RtPaStep (168 bytes).
+    (struct-layout PaStep
+      (gx u32) (gy u32) (gz u32) (bx u32) (argc u32) (pad u32)
+      (a0 u64) (a1 u64) (a2 u64) (a3 u64) (a4 u64) (a5 u64)
+      (a6 u64) (a7 u64) (a8 u64) (a9 u64) (a10 u64) (a11 u64)
+      (a12 u64) (a13 u64) (a14 u64) (a15 u64) (a16 u64) (a17 u64))
+
+    ;; Unified launch-ready PagedAttention execution plan matching C RtPaExec (384 bytes: 48B hdr + 2 x 168B PaStep).
+    (struct-layout PaExec
+      (nsteps i64) (bf16 i64) (gc i64) (ws_bytes u64) (mp_off u64) (lp_off u64))
 
     ;; DS_LOAD_WINDOW validation request matching C RtDsWinReq (88 bytes, 11 x i64/u64).
     (struct-layout DsWinReq
@@ -245,7 +256,8 @@
               (field-put! PaPlan ctas pl 0 ctas)
               (return 0))))))
 
-    ;; Validates PAGED_KV_WRITE slots [kn, vn, kc, vc, slots] (120B) and dims; outputs PaWritePlan (32B).
+    ;; Validates PAGED_KV_WRITE slots [kn, vn, kc, vc, slots] (120B) and dims;
+    ;; outputs PaExec (384B) or legacy PaWritePlan (32B).
     ;; Returns 0 ok, -1 dtype, -2 dims, -3 shape, -4 overlap, -5 slots/ovf, -6 alignment, -7 slice.
     (def w10_pm_pa_write_plan ((slots (slice u8)) (hkv i64) (d i64) (bs i64) (sms i64)
                                (out (slice u8 mut))) -> i64
@@ -297,10 +309,19 @@
                   (return -5))
                 (if (= ntok 0)
                   (progn
-                    (field-put! PaWritePlan ntok out 0 0)
-                    (field-put! PaWritePlan cpr out 0 cpr)
-                    (field-put! PaWritePlan nslots out 0 (* nblocks bs))
-                    (field-put! PaWritePlan gx out 0 0)
+                    (if (>= (len out) 384)
+                      (progn
+                        (field-put! PaExec nsteps out 0 0)
+                        (field-put! PaExec bf16 out 0 0)
+                        (field-put! PaExec gc out 0 0)
+                        (field-put! PaExec ws_bytes out 0 0)
+                        (field-put! PaExec mp_off out 0 0)
+                        (field-put! PaExec lp_off out 0 0))
+                      (progn
+                        (field-put! PaWritePlan ntok out 0 0)
+                        (field-put! PaWritePlan cpr out 0 cpr)
+                        (field-put! PaWritePlan nslots out 0 (* nblocks bs))
+                        (field-put! PaWritePlan gx out 0 0)))
                     (return 0)))
                 (if (or (!= (bit-and (bit-or (bit-or kn_p vn_p) (bit-or kc_p vc_p)) 15) 0)
                         (!= (bit-and sl_p 3) 0))
@@ -308,17 +329,36 @@
                 (let* ((tot i64 (* (* ntok hkv) cpr))
                        (gx0 i64 (shr (+ tot 255) 8))
                        (gmax i64 (shl sms 5))
-                       (gx i64 (if (> gx0 gmax) gmax gx0)))
-                  (field-put! PaWritePlan ntok out 0 ntok)
-                  (field-put! PaWritePlan cpr out 0 cpr)
-                  (field-put! PaWritePlan nslots out 0 (* nblocks bs))
-                  (field-put! PaWritePlan gx out 0 gx)
+                       (gx i64 (if (> gx0 gmax) gmax gx0))
+                       (nslots i64 (* nblocks bs)))
+                  (if (>= (len out) 384)
+                    (progn
+                      (field-put! PaExec nsteps out 0 1)
+                      (field-put! PaExec bf16 out 0 (if (= kc_dt 8) 1 0))
+                      (field-put! PaExec gc out 0 0)
+                      (field-put! PaExec ws_bytes out 0 0)
+                      (field-put! PaExec mp_off out 0 0)
+                      (field-put! PaExec lp_off out 0 0)
+                      (field-put! PaStep gx out 48 gx) (field-put! PaStep gy out 48 1)
+                      (field-put! PaStep gz out 48 1) (field-put! PaStep bx out 48 256)
+                      (field-put! PaStep argc out 48 10) (field-put! PaStep pad out 48 0)
+                      (field-put! PaStep a0 out 48 kn_p) (field-put! PaStep a1 out 48 vn_p)
+                      (field-put! PaStep a2 out 48 kc_p) (field-put! PaStep a3 out 48 vc_p)
+                      (field-put! PaStep a4 out 48 sl_p) (field-put! PaStep a5 out 48 ntok)
+                      (field-put! PaStep a6 out 48 hkv) (field-put! PaStep a7 out 48 cpr)
+                      (field-put! PaStep a8 out 48 bs) (field-put! PaStep a9 out 48 nslots))
+                    (progn
+                      (field-put! PaWritePlan ntok out 0 ntok)
+                      (field-put! PaWritePlan cpr out 0 cpr)
+                      (field-put! PaWritePlan nslots out 0 nslots)
+                      (field-put! PaWritePlan gx out 0 gx)))
                   (return 0))))))))))
 
 ;; PagedAttention decode plan leaves (finish helper + decode planner).
 (def xa-w10-pa-plan-b-src ()
   '(
-    ;; Helper: computes decode split-KV plan, validates grid/workspace bounds, and writes PaDecodePlan.
+    ;; Helper: computes decode split-KV plan, validates grid/workspace bounds,
+    ;; and writes PaExec (384B) or legacy PaDecodePlan (96B).
     (def- w10_pm_pa_finish_decode ((out (slice u8 mut)) (bf16 i64) (b i64) (hq i64) (hkv i64) (g i64)
                                    (d i64) (mbps i64) (sms i64) (pbo i64) (nblocks i64)) -> i64
       (if (or (> hkv 65535) (> hq 2147483647) (> pbo 2147483647)) (return -7))
@@ -343,19 +383,47 @@
         (let* ((nml i64 (* bhq np))
                (ws i64 (if (> np 1) (shl (* nml (+ d 2)) 2) 0))
                (mp_off i64 (if (> np 1) (shl (* nml d) 2) 0))
-               (lp_off i64 (if (> np 1) (+ mp_off (shl nml 2)) 0)))
-          (field-put! PaDecodePlan g out 0 g)
-          (field-put! PaDecodePlan gc out 0 gc)
-          (field-put! PaDecodePlan nc out 0 nc)
-          (field-put! PaDecodePlan pb out 0 pb)
-          (field-put! PaDecodePlan np out 0 np)
-          (field-put! PaDecodePlan nblocks out 0 nblocks)
-          (field-put! PaDecodePlan bf16 out 0 bf16)
-          (field-put! PaDecodePlan dec_threads out 0 (if (and (!= bf16 0) (= d 128)) 64 128))
-          (field-put! PaDecodePlan grid_y out 0 hnc)
-          (field-put! PaDecodePlan ws_bytes out 0 ws)
-          (field-put! PaDecodePlan mp_off out 0 mp_off)
-          (field-put! PaDecodePlan lp_off out 0 lp_off)
+               (lp_off i64 (if (> np 1) (+ mp_off (shl nml 2)) 0))
+               (thr i64 (if (and (!= bf16 0) (= d 128)) 64 128)))
+          (if (>= (len out) 384)
+            (progn
+              (field-put! PaExec nsteps out 0 (if (> np 1) 2 1))
+              (field-put! PaExec bf16 out 0 bf16)
+              (field-put! PaExec gc out 0 gc)
+              (field-put! PaExec ws_bytes out 0 ws)
+              (field-put! PaExec mp_off out 0 mp_off)
+              (field-put! PaExec lp_off out 0 lp_off)
+              (field-put! PaStep gx out 48 np) (field-put! PaStep gy out 48 hnc)
+              (field-put! PaStep gz out 48 b) (field-put! PaStep bx out 48 thr)
+              (field-put! PaStep argc out 48 18) (field-put! PaStep pad out 48 0)
+              (field-put! PaStep a6 out 48 0) (field-put! PaStep a7 out 48 0) (field-put! PaStep a8 out 48 0)
+              (field-put! PaStep a9 out 48 hq) (field-put! PaStep a10 out 48 hkv)
+              (field-put! PaStep a11 out 48 g) (field-put! PaStep a12 out 48 nc)
+              (field-put! PaStep a13 out 48 mbps) (field-put! PaStep a14 out 48 nblocks)
+              (field-put! PaStep a15 out 48 pb) (field-put! PaStep a16 out 48 np)
+              (field-put! PaStep a17 out 48 0)
+              (if (> np 1)
+                (progn
+                  (field-put! PaStep gx out 216 hq) (field-put! PaStep gy out 216 b)
+                  (field-put! PaStep gz out 216 1) (field-put! PaStep bx out 216 256)
+                  (field-put! PaStep argc out 216 10) (field-put! PaStep pad out 216 0)
+                  (field-put! PaStep a1 out 216 0) (field-put! PaStep a2 out 216 0) (field-put! PaStep a3 out 216 0)
+                  (field-put! PaStep a5 out 216 hq) (field-put! PaStep a6 out 216 d)
+                  (field-put! PaStep a7 out 216 np) (field-put! PaStep a8 out 216 pb)
+                  (field-put! PaStep a9 out 216 mbps))))
+            (progn
+              (field-put! PaDecodePlan g out 0 g)
+              (field-put! PaDecodePlan gc out 0 gc)
+              (field-put! PaDecodePlan nc out 0 nc)
+              (field-put! PaDecodePlan pb out 0 pb)
+              (field-put! PaDecodePlan np out 0 np)
+              (field-put! PaDecodePlan nblocks out 0 nblocks)
+              (field-put! PaDecodePlan bf16 out 0 bf16)
+              (field-put! PaDecodePlan dec_threads out 0 thr)
+              (field-put! PaDecodePlan grid_y out 0 hnc)
+              (field-put! PaDecodePlan ws_bytes out 0 ws)
+              (field-put! PaDecodePlan mp_off out 0 mp_off)
+              (field-put! PaDecodePlan lp_off out 0 lp_off)))
           (return 0))))
 
     ;; Validates PAGED_ATTN_DECODE slots [out, q, kc, vc, bt, cl] (144B) and dims [B, Hq, Hkv, D, bs, mbps, pbo, sms, sbits] (72B).
@@ -425,7 +493,18 @@
                   (if (or (!= (umulh nblocks hkv) 0) (> (* nblocks hkv) 2147483647)
                           (> bm 2147483647) (> mbps 134217727) (> qn 2147483647))
                     (return -6))
-                  (return (call-leaf w10_pm_pa_finish_decode out (if (= kc_dt 8) 1 0) b hq hkv g d mbps sms pbo nblocks)))))))))))
+                  (let ((rc i64 (call-leaf w10_pm_pa_finish_decode out (if (= kc_dt 8) 1 0)
+                                           b hq hkv g d mbps sms pbo nblocks)))
+                    (if (and (= rc 0) (>= (len out) 384))
+                      (progn
+                        (field-put! PaStep a0 out 48 op) (field-put! PaStep a1 out 48 qp)
+                        (field-put! PaStep a2 out 48 kcp) (field-put! PaStep a3 out 48 vcp)
+                        (field-put! PaStep a4 out 48 btp) (field-put! PaStep a5 out 48 clp)
+                        (if (> (field-get PaExec nsteps out 0) 1)
+                          (progn
+                            (field-put! PaStep a0 out 216 op)
+                            (field-put! PaStep a4 out 216 clp)))))
+                    (return rc)))))))))))
 
 ;; PagedAttention fused RoPE+KV-write overlap and planning leaves.
 (def xa-w10-pa-plan-c-src ()
@@ -518,14 +597,225 @@
               (return -3))
             (if (!= (call-leaf w10_pm_pa_rope_overlaps slots qkv_need qo_need tc (if (= dt 0) 4 2)) 0)
               (return -4))
-            (field-put! PaRopePlan nslots out 0 nslots)
-            (field-put! PaRopePlan np out 0 np)
-            (field-put! PaRopePlan flags out 0
-                        (bit-or (if (= dt 8) 1 0)
-                                (bit-or (if (!= inter 0) 2 0) (if (= n6 1) 4 0))))
-            (field-put! PaRopePlan gx out 0 (* tc (+ hq hkv)))
-            (field-put! PaRopePlan threads out 0 (bit-and (+ hd 31) -32))
-            (return 0)))))))
+            (let* ((fl i64 (bit-or (if (= dt 8) 1 0) (bit-or (if (!= inter 0) 2 0) (if (= n6 1) 4 0))))
+                   (gx i64 (* tc (+ hq hkv)))
+                   (thr i64 (bit-and (+ hd 31) -32)))
+              (if (>= (len out) 384)
+                (let ((p0 i64 (field-get PaSlot ptr slots 0)) (p1 i64 (field-get PaSlot ptr slots 24))
+                      (p2 i64 (field-get PaSlot ptr slots 48)) (p3 i64 (field-get PaSlot ptr slots 72))
+                      (p4 i64 (field-get PaSlot ptr slots 96)) (p5 i64 (field-get PaSlot ptr slots 120))
+                      (p6 i64 (field-get PaSlot ptr slots 144)) (p7 i64 (field-get PaSlot ptr slots 168)))
+                  (field-put! PaExec nsteps out 0 1) (field-put! PaExec bf16 out 0 (if (= dt 8) 1 0))
+                  (field-put! PaExec gc out 0 0) (field-put! PaExec ws_bytes out 0 0)
+                  (field-put! PaExec mp_off out 0 0) (field-put! PaExec lp_off out 0 0)
+                  (field-put! PaStep gx out 48 gx) (field-put! PaStep gy out 48 1)
+                  (field-put! PaStep gz out 48 1) (field-put! PaStep bx out 48 thr)
+                  (field-put! PaStep argc out 48 16) (field-put! PaStep pad out 48 0)
+                  (field-put! PaStep a0 out 48 p0) (field-put! PaStep a1 out 48 p1)
+                  (field-put! PaStep a2 out 48 p2) (field-put! PaStep a3 out 48 p3)
+                  (field-put! PaStep a4 out 48 p4) (field-put! PaStep a5 out 48 p5)
+                  (field-put! PaStep a6 out 48 p6) (field-put! PaStep a7 out 48 p7)
+                  (field-put! PaStep a8 out 48 hq) (field-put! PaStep a9 out 48 hkv)
+                  (field-put! PaStep a10 out 48 d) (field-put! PaStep a11 out 48 ld)
+                  (field-put! PaStep a12 out 48 bs) (field-put! PaStep a13 out 48 nslots)
+                  (field-put! PaStep a14 out 48 np) (field-put! PaStep a15 out 48 fl))
+                (progn
+                  (field-put! PaRopePlan nslots out 0 nslots)
+                  (field-put! PaRopePlan np out 0 np)
+                  (field-put! PaRopePlan flags out 0 fl)
+                  (field-put! PaRopePlan gx out 0 gx)
+                  (field-put! PaRopePlan threads out 0 thr)))
+              (return 0))))))))
+
+;; PagedAttention PTX overlay slicing, ensure gating, workspace planning,
+;; launch packing, RPC parsing, and plan formatting.
+(def xa-w10-pa-exec-src ()
+  '(
+    ;; Validates PTX overlay text (rejects NULL, negative len, and packed LZMA 0x7f sentinel) and returns
+    ;; the starting byte offset into src (0 when with_header != 0; past 3 header lines + blank lines otherwise), or -1.
+    (def w10_pm_pa_ptx_slice ((src (slice u8)) (with_header i64)) -> i64
+      (if (or (slice-null? src) (< (len src) 0)) (return -1))
+      (let ((n i64 (len src)))
+        (if (= n 0) (return 0))
+        (if (= (at src 0) 127) (return -1))
+        (if (!= with_header 0) (return 0))
+        (let ((p i64 0) (nl i64 0))
+          (while (and (< nl 3) (< p n))
+            (if (= (at src p) 10) (set! nl (+ nl 1)))
+            (set! p (+ p 1)))
+          (while (and (< p n) (= (at src p) 10))
+            (set! p (+ p 1)))
+          (return p))))
+
+    ;; Validates decode PTX variant parameters (mma_only=0: D in {64,128}, GC in {1,2,4,8}, !(D==128 && GC>4);
+    ;; mma_only!=0: D in {64,128} -> bf16=1, GC=8) and returns variant index in [0..15] or -1.
+    (def w10_pm_pa_decode_var_idx ((bf16 i64) (d i64) (gc i64) (mma_only i64)) -> i64
+      (if (and (!= d 64) (!= d 128)) (return -1))
+      (let ((eb i64 (if (!= mma_only 0) 1 bf16))
+            (eg i64 (if (!= mma_only 0) 8 gc)))
+        (if (= mma_only 0)
+          (if (or (and (!= gc 1) (!= gc 2) (!= gc 4) (!= gc 8))
+                  (and (= d 128) (> gc 4)))
+            (return -1)))
+        (return (+ (shl (+ (if (!= eb 0) 2 0) (if (= d 128) 1 0)) 2)
+                   (call-leaf w10_pm_pa_log2i eg)))))
+
+    ;; Evaluates rt_pa_ensure (mode=0) and rt_pa_ensure_decode (mode=1) preconditions and error classification.
+    ;; mode=0 flags: b0=cuda_loaded, b1=has_base_mod, b2=is_capturing, b3=have_gen_ptx.
+    ;;   Returns: 1 ready, 2 proceed, -1 NO_CUDA, -2 capturing, -3 no PTX overlay.
+    ;; mode=1 flags: b0=has_dec_fn, b1=is_capturing, b2=have_gen_ptx, b3=has_dec_ptx; vi = variant index.
+    ;;   Returns: 1 ready, 2 proceed, -4 bad variant, -5 capturing, -6 no PTX overlay, -7 unsupported variant.
+    (def w10_pm_pa_ensure_gate ((mode i64) (flags i64) (vi i64)) -> i64
+      (if (= mode 0)
+        (progn
+          (if (= (bit-and flags 1) 0) (return -1))
+          (if (!= (bit-and flags 2) 0) (return 1))
+          (if (!= (bit-and flags 4) 0) (return -2))
+          (if (= (bit-and flags 8) 0) (return -3))
+          (return 2)))
+      (if (= mode 1)
+        (progn
+          (if (or (< vi 0) (>= vi 16)) (return -4))
+          (if (!= (bit-and flags 1) 0) (return 1))
+          (if (!= (bit-and flags 2) 0) (return -5))
+          (if (= (bit-and flags 4) 0) (return -6))
+          (if (= (bit-and flags 8) 0) (return -7))
+          (return 2)))
+      (return -4))
+
+    ;; Plans per-stream / graph-capture workspace acquisition for rt_pa_ensure_ws.
+    ;; flags: b0=is_capturing, b1=poisoned. Writes matched index (or -1) to out[0..8).
+    ;; Returns: 1 reuse sws[idx], 2 capture graph-private ws, 3 eager grow (sync+free+alloc),
+    ;;          4 eager fill empty sws[idx], 5 eager miss (reclaim dead streams + append + alloc),
+    ;;         -1 capture unavailable (OOM), -2 capture unavailable (poisoned), -3 bad slice/args.
+    (def w10_pm_pa_ws_action ((sws (slice u8)) (n_sws i64) (cap i64) (flags i64) (gid i64)
+                              (max_cg i64) (stream_addr i64) (need i64) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? out) (< (len out) 8) (< n_sws 0) (<= cap 0) (< max_cg 0))
+        (return -3))
+      (if (and (> n_sws 0) (or (slice-null? sws) (< (len sws) 24)))
+        (return -3))
+      (let* ((is_cap i64 (bit-and flags 1))
+             (pois i64 (bit-and flags 2))
+             (sc i64 (if (or (= n_sws 0) (slice-null? sws) (< (len sws) 24)) 0 (udiv (len sws) 24)))
+             (lim0 i64 (if (< n_sws cap) n_sws cap))
+             (lim i64 (if (< lim0 sc) lim0 sc)))
+        (if (!= is_cap 0)
+          (progn
+            (if (= gid 0)
+              (let ((i i64 0))
+                (while (< i lim)
+                  (let ((off i64 (* i 24)))
+                    (if (and (= (field-get PaStreamWs stream sws off) stream_addr)
+                             (!= (field-get PaStreamWs ws sws off) 0)
+                             (u>= (field-get PaStreamWs ws_bytes sws off) need))
+                      (progn (put-u64! out 0 i) (return 1))))
+                  (set! i (+ i 1)))))
+            (put-u64! out 0 -1)
+            (if (and (> gid 0) (< gid max_cg)) (return 2))
+            (return (if (!= pois 0) -2 -1))))
+        (let ((i i64 0))
+          (while (< i lim)
+            (let ((off i64 (* i 24)))
+              (if (= (field-get PaStreamWs stream sws off) stream_addr)
+                (let ((ws i64 (field-get PaStreamWs ws sws off))
+                      (wsb i64 (field-get PaStreamWs ws_bytes sws off)))
+                  (put-u64! out 0 i)
+                  (if (and (!= ws 0) (u<= need wsb)) (return 1))
+                  (if (!= ws 0) (return 3))
+                  (return 4))))
+            (set! i (+ i 1))))
+        (put-u64! out 0 -1)
+        (return 5)))
+
+    ;; Binds split-KV workspace pointers (checked against u64 wrap) and finite f32 sl2_bits into RtPaExec (384B).
+    ;; Returns 0 ok, -2 non-finite sl2, -1 invalid plan/workspace (never mutates ex on error).
+    (def w10_pm_pa_bind_decode ((ex (slice u8 mut)) (tmp i64) (sl2_bits i64)) -> i64
+      (if (or (slice-null? ex) (< (len ex) 384)) (return -1))
+      (if (= (bit-and sl2_bits 2139095040) 2139095040) (return -2))
+      (let* ((ns i64 (field-get PaExec nsteps ex 0))
+             (mp_off i64 (field-get PaExec mp_off ex 0))
+             (lp_off i64 (field-get PaExec lp_off ex 0)))
+        (if (and (!= ns 1) (!= ns 2)) (return -1))
+        (if (= ns 2)
+          (let ((mp i64 (+ tmp mp_off)) (lp i64 (+ tmp lp_off)))
+            (if (or (= tmp 0) (u< mp tmp) (u< lp tmp)) (return -1))
+            (field-put! PaStep a6 ex 48 tmp) (field-put! PaStep a7 ex 48 mp) (field-put! PaStep a8 ex 48 lp)
+            (field-put! PaStep a1 ex 216 tmp) (field-put! PaStep a2 ex 216 mp) (field-put! PaStep a3 ex 216 lp))
+          (progn
+            (field-put! PaStep a6 ex 48 0) (field-put! PaStep a7 ex 48 0) (field-put! PaStep a8 ex 48 0)))
+        (field-put! PaStep a17 ex 48 (bit-and sl2_bits 4294967295))
+        (return 0)))))
+
+;; PagedAttention RPC dispatch spec validator and plan payload formatter.
+(def xa-w10-pa-rpc-src ()
+  '(
+    ;; Validates ntoks and (for vid=4) f32|bf16 dtype token for PagedAttention RPC verb vid in [1..4].
+    ;; Returns -1 on invalid vid/argc/dtype, else packed descriptor:
+    ;;   vid | (nh << 4) | (ni << 8) | (ioff << 12) | (has_opt << 16) | (is_bf16 << 17).
+    (def w10_pm_pa_dispatch_spec ((vid i64) (ntoks i64) (tok3 (slice u8))) -> i64
+      (if (= vid 1)
+        (return (if (= ntoks 18) (bit-or 1 (bit-or (shl 8 4) (bit-or (shl 7 8) (shl 11 12)))) -1)))
+      (if (= vid 2)
+        (return (if (= ntoks 11) (bit-or 2 (bit-or (shl 5 4) (bit-or (shl 3 8) (shl 8 12)))) -1)))
+      (if (= vid 3)
+        (if (or (= ntoks 16) (= ntoks 17))
+          (return (bit-or 3 (bit-or (shl 6 4) (bit-or (shl 6 8)
+                    (bit-or (shl 9 12) (if (= ntoks 17) (shl 1 16) 0))))))
+          (return -1)))
+      (if (= vid 4)
+        (progn
+          (if (or (and (!= ntoks 9) (!= ntoks 10)) (slice-null? tok3)) (return -1))
+          (let ((n i64 (len tok3)) (bf i64 -1))
+            (if (and (= n 3) (= (load-u16 tok3 0) 13158) (= (at tok3 2) 50)) (set! bf 0))
+            (if (and (= n 4) (= (load-u32 tok3 0) 909207138)) (set! bf 1))
+            (if (< bf 0) (return -1))
+            (return (bit-or 4 (bit-or (shl 5 8)
+                      (bit-or (shl 4 12)
+                        (bit-or (if (= ntoks 10) (shl 1 16) 0) (shl bf 17)))))))))
+      (return -1))
+
+    ;; Appends unsigned 64-bit decimal integer v into out[pos..lim) with snprintf-style truncation.
+    (def- w10_pm_put_u64_trunc ((out (slice u8 mut)) (pos i64) (lim i64) (v i64)) -> i64
+      (if (>= pos lim) (return pos))
+      (let ((tmp i64 v) (nd i64 1))
+        (while (u>= tmp 10)
+          (set! tmp (udiv tmp 10))
+          (set! nd (+ nd 1)))
+        (let ((idx i64 (+ pos (- nd 1))) (cur i64 v))
+          (while (>= idx pos)
+            (let ((q i64 (udiv cur 10)))
+              (if (< idx lim) (put-u8! out idx (+ 48 (- cur (* q 10)))))
+              (set! cur q))
+            (set! idx (- idx 1)))
+          (let ((end_p i64 (+ pos nd)))
+            (return (if (> end_p lim) lim end_p))))))
+
+    ;; Formats RtPagedAttnPlan ("GC NC PB NP ws_bytes ctas") as NUL-terminated ASCII into out.
+    ;; Matches snprintf truncation semantics; returns bytes written (excluding NUL) or -1 on invalid slices.
+    (def w10_pm_pa_fmt_plan ((pl (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (slice-null? pl) (< (len pl) (sizeof PaPlan))
+              (slice-null? out) (<= (len out) 0))
+        (return -1))
+      (let* ((gc i64 (field-get PaPlan GC pl 0))
+             (nc i64 (field-get PaPlan NC pl 0))
+             (pb i64 (field-get PaPlan PB pl 0))
+             (np i64 (field-get PaPlan NP pl 0))
+             (ws i64 (field-get PaPlan ws_bytes pl 0))
+             (ctas i64 (field-get PaPlan ctas pl 0))
+             (lim i64 (- (len out) 1))
+             (p i64 (call-leaf w10_pm_put_u64_trunc out 0 lim gc)))
+        (if (< p lim) (progn (put-u8! out p 32) (set! p (+ p 1))))
+        (set! p (call-leaf w10_pm_put_u64_trunc out p lim nc))
+        (if (< p lim) (progn (put-u8! out p 32) (set! p (+ p 1))))
+        (set! p (call-leaf w10_pm_put_u64_trunc out p lim pb))
+        (if (< p lim) (progn (put-u8! out p 32) (set! p (+ p 1))))
+        (set! p (call-leaf w10_pm_put_u64_trunc out p lim np))
+        (if (< p lim) (progn (put-u8! out p 32) (set! p (+ p 1))))
+        (set! p (call-leaf w10_pm_put_u64_trunc out p lim ws))
+        (if (< p lim) (progn (put-u8! out p 32) (set! p (+ p 1))))
+        (set! p (call-leaf w10_pm_put_u64_trunc out p lim ctas))
+        (put-u8! out p 0)
+        (return p)))))
 
 ;; DeepSeek MLA pure-integer helpers, window/CT/MoE slice planners, tensor-name formatters, and verb classifier.
 (def xa-w10-ds-src ()
