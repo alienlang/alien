@@ -23,7 +23,9 @@
 (import str :as strx)
 (import sjson :as sjson)
 (import sh :as sh)
+(import ml.cabi_harness :as ch)
 (import ml.runtime :as rt)
+(import ml.runtime_build :as rb)
 (import ml.tensor :as ten)
 (import ml.quant :as qnt)
 (import ml.infer_model :as mdl)
@@ -519,7 +521,15 @@
 ;; Verifies warm-pool FP control propagation (x87 rounding + MXCSR), exact +0.0f under FE_DOWNWARD,
 ;; and real-daemon FTZ+DAZ + unmasked FE_INVALID packed-vs-unpacked Q8_VNNI bit-identity on K=17.
 (def- gate-fp-env! ((tmpdir str) (rt-bin str) (vnni bool)) -> bool (!io !fs !fs-ro !net !exec !try)
-  (let* ((cc (let ((c (sh/sys-which "cc"))) (if (null c) (sh/sys-which "gcc") c)))
+  (let* ((cc-cmd (match (ch/resolve-cc-cmd "GAP4")
+                   ((ch/CcOk cmd) cmd)
+                   ((ch/CcMissing r)
+                    (let ((e1 (sh/getenv "GAP4_CC"))
+                          (e2 (sh/getenv "CC")))
+                      (if (or (and (stringp e1) (fx> (len e1) 0)) (and (stringp e2) (fx> (len e2) 0)))
+                        (error (cat "m14_gap4_cpu_bf16_prefill_test: explicit C compiler not found: " r))
+                        nil)))
+                   ((ch/CcErr msg) (error (cat "m14_gap4_cpu_bf16_prefill_test: " msg)))))
          (src (sh/path-join tmpdir "fp_env_probe.c"))
          (bin (sh/path-join tmpdir "fp_env_probe"))
          (code
@@ -551,14 +561,18 @@
              "    fesetround(FE_TONEAREST); rt_pool_destroy(&p);\n"
              "    return 0;\n"
              "}\n")))
-    (if (null cc) (progn (print "  [SKIP] Gate 6: no C compiler found") t)
-      (let* ((_w (write-file src code))
-             (cb (sh/exec-cmd (list cc "-std=c11" "-O2" "-march=native" "-ffp-contract=off" "-Wall" "-Wextra" "-Werror"
-                                    "-I." src "-o" bin "-pthread" "-lm") ""))
+    (if (null cc-cmd) (progn (print "  [SKIP] Gate 6: no C compiler found") t)
+      (let* ((w2h (assert-ok "build W2H common leaves for fp_env_probe" (rb/emit-ptx-overlays-into "." tmpdir "common")))
+             (opt (let ((v (sh/getenv "GAP4_OPT"))) (if (and (stringp v) (fx> (len v) 0)) v "-O2")))
+             (_w (write-file src code))
+             (cb (sh/exec-cmd (append cc-cmd
+                                      (append (list "-std=c11" opt "-march=native" "-ffp-contract=off" "-Wall" "-Wextra" "-Werror"
+                                                    "-I." src)
+                                              (append w2h (list "-o" bin "-pthread" "-lm")))) ""))
              (_ok1 (assert-true (cat "compile fp_env_probe: " (at cb 2)) (fx= (at cb 0) 0)))
              (rr (sh/exec-cmd (list bin) ""))
              (_ok2 (assert-true (cat "run fp_env_probe rc=" (str (at rr 0)) " " (at rr 2)) (fx= (at rr 0) 0)))
-             (ran-daemon (if vnni (gate-fp-daemon! tmpdir cc rt-bin)
+             (ran-daemon (if vnni (gate-fp-daemon! tmpdir cc-cmd rt-bin)
                            (progn (print "  [SKIP] Gate 6 daemon: AVX-512 VNNI unavailable") nil))))
         (print (if ran-daemon
                  "  [PASS] Gate 6: 4-thread warm-pool FP propagation, FE_DOWNWARD +0.0f, and FTZ+DAZ+FE_INVALID K=17 daemon parity"
@@ -580,7 +594,7 @@
 ;; proves the constructor took effect (add(1,-1)==-0.0f, add(FLT_TRUE_MIN,0)==0.0f, sqrt(-1) traps),
 ;; and asserts bit-identical packed vs unpacked Q8_VNNI on M=1 N=20 K=17 (all FLT_MIN & active 0.0f)
 ;; and exact +0.0f on zero-dot under FE_DOWNWARD. Fails closed on build/start/parity errors on Linux x86-64.
-(def- gate-fp-daemon! ((tmpdir str) (cc str) (rt-bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
+(def- gate-fp-daemon! ((tmpdir str) (cc-cmd (list str)) (rt-bin str)) -> bool (!io !fs !fs-ro !net !exec !try)
   (let* ((uname-b (sh/sys-which "uname"))
          (ldd-b (sh/sys-which "ldd"))
          (chmod-b (sh/sys-which "chmod"))
@@ -614,7 +628,7 @@
                  "    __asm__ volatile(\"ldmxcsr %0\" :: \"m\"(m));\n"
                  "}\n"))
              (_w1 (write-file psrc pcode))
-             (cb (sh/exec-cmd (list cc "-std=c11" "-O2" "-shared" "-fPIC" psrc "-o" pso "-lm") ""))
+             (cb (sh/exec-cmd (append cc-cmd (list "-std=c11" "-O2" "-shared" "-fPIC" psrc "-o" pso "-lm")) ""))
              (_okc (assert-true (cat "compile fp_preload.so: " (at cb 2)) (fx= (at cb 0) 0)))
              (_w2 (write-file wrap (cat "#!/bin/sh\nALIEN_ML_QGEMM_IMPL=avx512 LD_PRELOAD=" (sh-squote pso) " exec " (sh-squote rt-bin) " \"$@\"\n")))
              (ch (sh/exec-cmd (list chmod-b "+x" wrap) ""))
