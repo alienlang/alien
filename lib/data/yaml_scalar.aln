@@ -25,78 +25,53 @@
   (import json_scan :as jscan)
   (import data.yaml_lex :as lex)
   ;; Converts nibble 0..15 to uppercase ASCII hex byte code.
-  (def- hex-upper-byte ((v i64)) -> i64
-    (if (fx< v 10) (fx+ 48 v) (fx+ 55 v)))
+  (def- hex-upper-byte ((v i64)) -> i64 (if (fx< v 10) (fx+ 48 v) (fx+ 55 v)))
   ;; Returns t when every byte in s[i..n) is an ASCII decimal digit.
   (def- all-digits? ((s str) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) t)
-      ((lex/digit-byte? (byte s i)) (all-digits? s (fx+ i 1) n))
-      (t nil)))
+    (cond ((fx>= i n) t) ((lex/digit-byte? (byte s i)) (all-digits? s (fx+ i 1) n)) (t nil)))
   ;; Returns t when every byte in s[i..n) is an ASCII octal digit.
   (def- all-oct? ((s str) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) t)
-      ((lex/oct-byte? (byte s i)) (all-oct? s (fx+ i 1) n))
-      (t nil)))
+    (cond ((fx>= i n) t) ((lex/oct-byte? (byte s i)) (all-oct? s (fx+ i 1) n)) (t nil)))
   ;; Returns t when every byte in s[i..n) is an ASCII hex digit.
   (def- all-hex? ((s str) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) t)
-      ((fx>= (lex/hex-val (byte s i)) 0) (all-hex? s (fx+ i 1) n))
-      (t nil)))
+    (cond ((fx>= i n) t) ((fx>= (lex/hex-val (byte s i)) 0) (all-hex? s (fx+ i 1) n)) (t nil)))
   ;; Classifies s against YAML 1.2.2 section 10.3.2 integer forms: 0=none, 1=dec-pos, 2=dec-neg, 3=oct, 4=hex.
   (def- core-int-kind ((s str)) -> i64
     (let ((n (len s)))
-      (if (fx= n 0)
-        0
+      (if (fx= n 0) 0
         (let ((b0 (byte s 0)))
           (cond
             ((and (fx>= b0 48) (fx<= b0 57))
-             (cond
-               ((and (fx= b0 48) (fx>= n 3) (fx= (byte s 1) 111) (all-oct? s 2 n)) 3)
-               ((and (fx= b0 48) (fx>= n 3) (fx= (byte s 1) 120) (all-hex? s 2 n)) 4)
-               ((all-digits? s 1 n) 1)
-               (t 0)))
+             (cond ((and (fx= b0 48) (fx>= n 3) (fx= (byte s 1) 111) (all-oct? s 2 n)) 3)
+                   ((and (fx= b0 48) (fx>= n 3) (fx= (byte s 1) 120) (all-hex? s 2 n)) 4)
+                   ((all-digits? s 1 n) 1) (t 0)))
             ((fx= b0 45) (if (and (fx>= n 2) (all-digits? s 1 n)) 2 0))
-            ((fx= b0 43) (if (and (fx>= n 2) (all-digits? s 1 n)) 1 0))
-            (t 0))))))
+            ((fx= b0 43) (if (and (fx>= n 2) (all-digits? s 1 n)) 1 0)) (t 0))))))
   ;; Returns t when s matches YAML 1.2.2 Core Schema finite float syntax (requiring '.' or exponent).
   (def- core-regular-float? ((s str)) -> bool
     (let ((n (len s)))
-      (if (fx= n 0)
-        nil
-        (let* ((b0 (byte s 0))
-               (p0 (if (or (fx= b0 43) (fx= b0 45)) 1 0)))
-          (if (fx>= p0 n)
-            nil
-            (let* ((p1 (lex/scan-digits s p0 n))
-                   (has-int (fx> p1 p0))
+      (if (fx= n 0) nil
+        (let* ((b0 (byte s 0)) (p0 (if (or (fx= b0 43) (fx= b0 45)) 1 0)))
+          (if (fx>= p0 n) nil
+            (let* ((p1 (lex/scan-digits s p0 n)) (has-int (fx> p1 p0))
                    (has-dot (and (fx< p1 n) (fx= (byte s p1) 46)))
                    (p2 (if has-dot (lex/scan-digits s (fx+ p1 1) n) p1))
                    (has-frac (and has-dot (fx> p2 (fx+ p1 1)))))
               (cond
                 ((not (or has-int has-frac)) nil)
                 ((fx= p2 n) has-dot)
-                (t
-                 (let ((eb (byte s p2)))
-                   (if (or (fx= eb 101) (fx= eb 69))
-                     (let* ((e1 (fx+ p2 1))
-                            (e2 (if (and (fx< e1 n)
-                                         (let ((sb (byte s e1))) (or (fx= sb 43) (fx= sb 45))))
-                                  (fx+ e1 1)
-                                  e1))
-                            (e3 (lex/scan-digits s e2 n)))
-                       (and (fx> e3 e2) (fx= e3 n)))
-                     nil))))))))))
+                (t (let ((eb (byte s p2)))
+                     (if (or (fx= eb 101) (fx= eb 69))
+                       (let* ((e1 (fx+ p2 1))
+                              (e2 (if (and (fx< e1 n) (let ((sb (byte s e1))) (or (fx= sb 43) (fx= sb 45)))) (fx+ e1 1) e1))
+                              (e3 (lex/scan-digits s e2 n)))
+                         (and (fx> e3 e2) (fx= e3 n)))
+                       nil))))))))))
   ;; Returns t when s matches YAML 1.2 Core Schema null spellings.
   (def- core-null-str? ((s str)) -> bool
     (let ((n (len s)))
-      (cond
-        ((fx= n 0) t)
-        ((fx= n 1) (fx= (byte s 0) 126))
-        ((fx= n 4) (or (equal s "null") (equal s "Null") (equal s "NULL")))
-        (t nil))))
+      (cond ((fx= n 0) t) ((fx= n 1) (fx= (byte s 0) 126))
+            ((fx= n 4) (or (equal s "null") (equal s "Null") (equal s "NULL"))) (t nil))))
   ;; Returns t when s matches YAML 1.2 Core Schema true spellings (no YAML 1.1 yes/on/y).
   (def- core-true-str? ((s str)) -> bool
     (and (fx= (len s) 4) (or (equal s "true") (equal s "True") (equal s "TRUE"))))
@@ -137,38 +112,23 @@
            (if (all-digits? s (fx+ i 1) n) (values -1 0) (values 0 0)))
           (t (scan-neg-int s (fx+ i 1) n (fx- (fx* acc 10) d)))))))
   ;; Returns t when an unquoted string s would resolve to a non-string type under YAML 1.2 Core Schema.
-  (def- core-non-str? ((s str)) -> bool
-    (bind (k _iv _fv) (classify-core-slice s 0 (len s))
-      (not (fx= k 0))))
+  (def- core-non-str? ((s str)) -> bool (bind (k _iv _fv) (classify-core-slice s 0 (len s)) (not (fx= k 0))))
   ;; Normalizes supported YAML 1.2 Core Schema tags to short names, returning "" for untagged or nil for unknown tags.
   (def- normalize-tag ((tag str)) -> (? str)
-    (cond
-      ((fx= (len tag) 0) "")
-      ((equal tag "!") "!")
-      ((or (equal tag "!!str") (equal tag "!<tag:yaml.org,2002:str>")) "str")
-      ((or (equal tag "!!null") (equal tag "!<tag:yaml.org,2002:null>")) "null")
-      ((or (equal tag "!!bool") (equal tag "!<tag:yaml.org,2002:bool>")) "bool")
-      ((or (equal tag "!!int") (equal tag "!<tag:yaml.org,2002:int>")) "int")
-      ((or (equal tag "!!float") (equal tag "!<tag:yaml.org,2002:float>")) "float")
-      ((or (equal tag "!!seq") (equal tag "!<tag:yaml.org,2002:seq>")) "seq")
-      ((or (equal tag "!!map") (equal tag "!<tag:yaml.org,2002:map>")) "map")
-      (t nil)))
-  ;; ---------------------------------------------------------------------------
-  ;; Canonical YAML 1.2 Core Schema Emitter (pre-checked <= 64 MiB cap)
-  ;; ---------------------------------------------------------------------------
+    (cond ((fx= (len tag) 0) "") ((equal tag "!") "!")
+          ((or (equal tag "!!str") (equal tag "!<tag:yaml.org,2002:str>")) "str")
+          ((or (equal tag "!!null") (equal tag "!<tag:yaml.org,2002:null>")) "null")
+          ((or (equal tag "!!bool") (equal tag "!<tag:yaml.org,2002:bool>")) "bool")
+          ((or (equal tag "!!int") (equal tag "!<tag:yaml.org,2002:int>")) "int")
+          ((or (equal tag "!!float") (equal tag "!<tag:yaml.org,2002:float>")) "float")
+          ((or (equal tag "!!seq") (equal tag "!<tag:yaml.org,2002:seq>")) "seq")
+          ((or (equal tag "!!map") (equal tag "!<tag:yaml.org,2002:map>")) "map") (t nil)))
   ;; Formats a float canonically matching YAML 1.2 Core Schema (.inf, -.inf, .nan, -0.0, finite decimal).
   (def- format-yaml-f64 ((x f64)) -> str
-    (cond
-      ((not (f64= x x)) ".nan")
-      ((not (f64= (f64- x x) 0.0)) (if (f64> x 0.0) ".inf" "-.inf"))
-      ((and (f64= x 0.0) (f64< (f64/ 1.0 x) 0.0)) "-0.0")
-      (t
-       (let ((s (f64->str x)))
-         (if (or (fx>= (bytes-find-byte s 0 46) 0)
-                 (fx>= (bytes-find-byte s 0 101) 0)
-                 (fx>= (bytes-find-byte s 0 69) 0))
-           s
-           (cat s ".0"))))))
+    (cond ((not (f64= x x)) ".nan") ((not (f64= (f64- x x) 0.0)) (if (f64> x 0.0) ".inf" "-.inf"))
+          ((and (f64= x 0.0) (f64< (f64/ 1.0 x) 0.0)) "-0.0")
+          (t (let ((s (f64->str x)))
+               (if (or (fx>= (bytes-find-byte s 0 46) 0) (fx>= (bytes-find-byte s 0 101) 0) (fx>= (bytes-find-byte s 0 69) 0)) s (cat s ".0"))))))
   ;; Two-level O(N) string accumulator flushing 64-chunk blocks without re-copying prior blocks.
   ;; Scans s[i..n) checking whether every byte is safe inside an unquoted YAML 1.2 plain scalar.
   (def- plain-body-safe? ((s str) (i i64) (n i64)) -> bool
@@ -948,8 +908,8 @@
              (out (cond ((fx= eb 34) 34) ((fx= eb 92) 92) ((fx= eb 110) 10) ((fx= eb 116) 9) (t (dq-esc eb)))))
         (if (fx< out 0) (values "" -1)
           (let* ((plen (fx- j start))
-                 ((sb0 !strbuf) (if (fx= plen 8) (strbuf-push-u64! (strbuf-new 72) (bytes-u64-at s start))
-                                  (strbuf-push-slice! (strbuf-new (fx+ plen 64)) s start j))))
+                 ((sb0 !strbuf) (if (fx= plen 8) (strbuf-push-u64! (strbuf-new 64) (bytes-u64-at s start))
+                                  (strbuf-push-slice! (strbuf-new (fx+ plen 56)) s start j))))
             (bind (txt p2) (scan-fast-dq-sb (strbuf-push-byte! sb0 out) s (fx+ j 2) n)
               (if (fx< p2 0) (values "" -1)
                 (values txt (if (and (fx< p2 n) (fx= (byte s p2) 10)) (fx+ p2 1) (fast-tail-ok? s p2 n))))))))
@@ -976,13 +936,20 @@
           (if (and (fx< (fx+ j 1) n) (fx= (byte s (fx+ j 1)) 39))
             (scan-fast-sq-sb (strbuf-push-byte! s1 39) s (fx+ j 2) n)
             (values (strbuf-to-str s1) (fx+ j 1)))))))
-  ;; Fast single-line single-quoted scalar starting at '\'' (p) within s[p..n); 1-pass 16B SWAR, zero strbuf when no `''`.
+  ;; Fast single-line single-quoted scalar starting at '\'' (p) within s[p..n); 1-pass 16B SWAR, zero-slack exact strbuf on 1-'' strings.
   (def- scan-fast-squote ((s str) (p i64) (n i64)) -> (values str i64)
     (let* ((start (fx+ p 1)) (j (find-sq-nl-swar s start n)))
       (cond
         ((or (fx>= j n) (not (fx= (byte s j) 39))) (values "" -1))
         ((and (fx< (fx+ j 1) n) (fx= (byte s (fx+ j 1)) 39))
-         (scan-fast-sq-sb (strbuf-push-slice! (strbuf-new (fx+ (fx- j start) 64)) s start (fx+ j 1)) s (fx+ j 2) n))
+         (let* ((p2 (fx+ j 2)) (j2 (find-sq-nl-swar s p2 n)))
+           (cond
+             ((or (fx>= j2 n) (not (fx= (byte s j2) 39))) (values "" -1))
+             ((and (fx< (fx+ j2 1) n) (fx= (byte s (fx+ j2 1)) 39))
+              (scan-fast-sq-sb
+                (strbuf-push-slice! (strbuf-push-slice! (strbuf-new (fx+ (fx- j2 start) 48)) s start (fx+ j 1)) s p2 (fx+ j2 1))
+                s (fx+ j2 2) n))
+             (t (values (strbuf-to-str (strbuf-push-slice! (strbuf-push-slice! (strbuf-new (fx- j2 start)) s start (fx+ j 1)) s p2 j2)) (fx+ j2 1))))))
         (t (values (sub s start j) (fx+ j 1))))))
   ;; Static 64-LF string for O(1) inline blank-line pushes without touching !strbuf in a user helper (keeps rt_fbip_strbuf_to_str!).
   (def- nls64 () -> str "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n")
@@ -1004,7 +971,16 @@
              (if (fx< nl 0)
                (values (strbuf-to-str (strbuf-push-slice! sb s (if lit? (fx+ p 6) (fx+ p 5)) n)) n)
                (scan-fast-bs-loop (strbuf-push-slice! sb s (if lit? (fx+ p 6) (fx+ p 5)) (if lit? (fx+ nl 1) nl)) s (fx+ nl 1) n cfb))))
-          ((fx= (fxand w7 255) 10) (scan-fast-bs-loop sb s (fx+ p 1) n (fx+ cfb 67108864)))
+          ((fx= (fxand w7 255) 10)
+           (let ((p1 (fx+ p 1)))
+             (if (and (fx<= (fx+ p1 7) n)
+                      (let* ((wn (bytes-u56-at s p1)) (bn (fxshr wn 48)))
+                        (and (fx= (fxand wn 281474976710655) 35322350018592) (not (fx= bn 32)) (not (fx= bn 9)) (not (fx= bn 10)))))
+               (let* ((nl0 (bytes-find-byte s (fx+ p1 7) 10)) (nl (if (or (fx< nl0 0) (fx>= nl0 n)) -1 nl0))
+                      (lit? (fx= cfb 33554438))
+                      ((s1 !strbuf) (strbuf-push-slice! (strbuf-push-byte! sb 10) s (fx+ p1 6) (cond ((fx< nl 0) n) (lit? (fx+ nl 1)) (t nl)))))
+                 (if (fx< nl 0) (values (strbuf-to-str s1) n) (scan-fast-bs-loop s1 s (fx+ nl 1) n cfb)))
+               (scan-fast-bs-loop sb s p1 n (fx+ cfb 67108864)))))
           ((let* ((d (fxxor lo6 35322350018592)) (k (if (fx= d 0) 6 (fxshr (i64-ctz d) 3)))
                   (bk (fxand (fxshr w7 (fxshl k 3)) 255)))
              (and (fx< k 6) (not (fx= bk 10)) (not (fx= bk 9))))
@@ -1049,7 +1025,7 @@
                        ((s2 !strbuf) (strbuf-push-slice! s1 s (fx+ p cind) end)))
                   (if (fx< nl 0) (values (strbuf-to-str s2) n)
                     (scan-fast-bs-loop s2 s (fx+ nl 1) n (fxor (fxand cfb 33554431) 33554432))))))))))))
-  ;; Fast clip-chomp literal '|' or folded '>' block scalar scanner at s[p] (SIMD '\n', zero realloc for <= 288B blocks).
+  ;; Fast clip-chomp literal '|' or folded '>' block scalar scanner at s[p] (SIMD '\n', zero realloc for <= 272B blocks).
   (def- scan-fast-block-scalar ((s str) (p i64) (n i64) (parent-indent i64)) -> (values str i64)
     (let* ((folded? (fx= (byte s p) 62))
            (nl0 (if (and (fx< (fx+ p 1) n) (fx= (byte s (fx+ p 1)) 10)) (fx+ p 1) (find-nl-swar s (fx+ p 1) n))))
@@ -1074,7 +1050,7 @@
                                ((fx< nl1 0) n)
                                (folded? nl1)
                                (t (fx+ nl1 1))))
-                           ((sb0 !strbuf) (strbuf-push-slice! (strbuf-new 288) s sp1 end1)))
+                           ((sb0 !strbuf) (strbuf-push-slice! (strbuf-new 272) s sp1 end1)))
                       (if (fx< nl1 0)
                         (values (strbuf-to-str sb0) n)
                         (scan-fast-bs-loop sb0 s (fx+ nl1 1) n (fxor cind (if folded? 50331648 33554432))))))))))))))
@@ -1092,6 +1068,12 @@
        (and (u64= (bytes-u64-at s a) (bytes-u64-at s b))
             (cond ((fx<= n 16) (u64= (bytes-u64-at s (fx- (fx+ a n) 8)) (bytes-u64-at s (fx- (fx+ b n) 8))))
                   ((fx<= n 32) (and (u64= (bytes-u64-at s (fx+ a 8)) (bytes-u64-at s (fx+ b 8))) (u64= (bytes-u64-at s (fx- (fx+ a n) 16)) (bytes-u64-at s (fx- (fx+ b n) 16))) (u64= (bytes-u64-at s (fx- (fx+ a n) 8)) (bytes-u64-at s (fx- (fx+ b n) 8)))))
+                  ((fx<= n 48)
+                   (and (u64= (bytes-u64-at s (fx+ a 8)) (bytes-u64-at s (fx+ b 8)))
+                        (u64= (bytes-u64-at s (fx+ a 16)) (bytes-u64-at s (fx+ b 16)))
+                        (u64= (bytes-u64-at s (fx- (fx+ a n) 24)) (bytes-u64-at s (fx- (fx+ b n) 24)))
+                        (u64= (bytes-u64-at s (fx- (fx+ a n) 16)) (bytes-u64-at s (fx- (fx+ b n) 16)))
+                        (u64= (bytes-u64-at s (fx- (fx+ a n) 8)) (bytes-u64-at s (fx- (fx+ b n) 8)))))
                   (t (same-slice-eq? s (fx+ a 8) (fx+ b 8) (fx- n 8))))))
       ((fx>= n 4) (and (fx= (bytes-u32-at s a) (bytes-u32-at s b)) (fx= (bytes-u32-at s (fx- (fx+ a n) 4)) (bytes-u32-at s (fx- (fx+ b n) 4)))))
       ((fx>= n 2) (and (fx= (bytes-u16-at s a) (bytes-u16-at s b)) (or (fx= n 2) (fx= (byte s (fx+ a 2)) (byte s (fx+ b 2))))))
