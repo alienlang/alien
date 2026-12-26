@@ -949,7 +949,7 @@
 
   ;; Constant-time scalar inverse a^-1 mod N of a canonical scalar a in [1, N) via compiled VM safegcd (`invn`).
   (def- sn-inv-std ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> (values i64 i64 i64 i64 i64)
-    (let (((st i64-vec) (p256-vm-run (vm-put5 (i64-vec-make 5 0) 0 a0 a1 a2 a3 a4) invn)))
+    (let (((st i64-vec) (p256-vm-run-san (vm-put5 (i64-vec-make 5 0) 0 a0 a1 a2 a3 a4) invn)))
       (values (at st 0) (at st 1) (at st 2) (at st 3) (at st 4))))
 
   ;; Public-data scalar inverse a^-1 mod N for ECDSA verification (variable-time binary EGCD in compiled AIR).

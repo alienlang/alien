@@ -21,7 +21,8 @@
   (def- kerns () -> (list Kern)
     (list (make-kern "fe-sub-p-if-ge" "" 6) (make-kern "sn-sub-n-if-ge" "" 6) (make-kern "fe-wide" "" 5)
           (make-kern "divsteps" "0 " 7) (make-kern "sn-neg" "" 5) (make-kern "fe-mul" "" 10) (make-kern "fe-sqr" "" 5)
-          (make-kern "fe-add" "" 10) (make-kern "fe-sub" "" 10) (make-kern "fe-inv" "" 5) (make-kern "sn-mul" "" 10)))
+          (make-kern "fe-add" "" 10) (make-kern "fe-sub" "" 10) (make-kern "fe-inv" "" 5) (make-kern "sn-mul" "" 10)
+          (make-kern "sn-inv-std" "" 5)))
 
   ;; Probe definition of one kernel.
   (def- kern-probe ((k Kern)) -> str
