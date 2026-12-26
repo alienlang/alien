@@ -969,6 +969,7 @@
       (_ sel)))
 
   ;; Fast ChunkStrView equality/inequality filter directly over flat byte buffer (e.g. col <> '' or col = 'foo').
+  ;; @opt-hot
   (def- filter-str-view-eq-loop ((offs i64-vec) (bs str) (val (? i64-vec)) (k str) (klen i64) (want-eq bool)
                                  (in-idx i32-vec) (in-len i64) (i i64) (out !i32-vec) (o i64)) -> c/DwSelVec
     (if (fx>= i in-len)
@@ -994,6 +995,7 @@
       (_ sel)))
 
   ;; Fast vectorized ChunkStrView prefix filter using u56 prefix7 pre-filter + string-eq-at (Q10!).
+  ;; @opt-hot
   (def- filter-str-view-pfx-loop ((offs i64-vec) (bs str) (pfx7-v i64-vec) (val (? i64-vec))
                                   (pfx str) (plen i64) (p7-target i64) (p7-mask i64)
                                   (in-idx i32-vec) (in-len i64) (i i64) (out !i32-vec) (o i64)) -> c/DwSelVec
@@ -1319,6 +1321,7 @@
     (match col ((c/ChunkFixedF32 _ _ _) nil) ((c/ChunkListI64 _ _ _) nil) (_ t)))
 
   ;; Vectorized sorted-SelVec union for 3VL-exact total PredOr (0 row boxing!).
+  ;; @opt-hot
   (def- sel-union-lp ((a i32-vec) (na i64) (ia i64) (b i32-vec) (nb i64) (ib i64) (out !i32-vec) (o i64)) -> c/DwSelVec
     (cond
       ((and (fx>= ia na) (fx>= ib nb)) (c/make-dwselvec out o))
@@ -1348,6 +1351,8 @@
         (match op (p/CmpEq (fx= cm 0)) (p/CmpNe (not (fx= cm 0))) (p/CmpLt (fx< cm 0))
                   (p/CmpLe (fx<= cm 0)) (p/CmpGt (fx> cm 0)) (p/CmpGe (fx>= cm 0))))))
 
+  ;; Non-null vectorized i32 column-to-column comparison filter over in-idx[i..n).
+  ;; @opt-hot
   (def- filter-i32-colcmp-nn ((da i32-vec) (db i32-vec) (op p/DwCmpOp) (in-idx i32-vec) (n i64) (i i64)
                               (out !i32-vec) (o i64)) -> c/DwSelVec
     (if (fx>= i n) (c/make-dwselvec out o)
@@ -1356,6 +1361,8 @@
           (filter-i32-colcmp-nn da db op in-idx n (fx+ i 1) (i32-vec-set out o r) (fx+ o 1))
           (filter-i32-colcmp-nn da db op in-idx n (fx+ i 1) out o)))))
 
+  ;; Nullable vectorized i32 column-to-column comparison filter over in-idx[i..n).
+  ;; @opt-hot
   (def- filter-i32-colcmp-nl ((da i32-vec) (va (? i64-vec)) (db i32-vec) (vb (? i64-vec)) (op p/DwCmpOp)
                               (in-idx i32-vec) (n i64) (i i64) (out !i32-vec) (o i64)) -> c/DwSelVec
     (if (fx>= i n) (c/make-dwselvec out o)
@@ -1364,6 +1371,8 @@
           (filter-i32-colcmp-nl da va db vb op in-idx n (fx+ i 1) (i32-vec-set out o r) (fx+ o 1))
           (filter-i32-colcmp-nl da va db vb op in-idx n (fx+ i 1) out o)))))
 
+  ;; Nullable vectorized i64 column-to-column comparison filter over in-idx[i..n).
+  ;; @opt-hot
   (def- filter-i64-colcmp-nl ((da i64-vec) (va (? i64-vec)) (db i64-vec) (vb (? i64-vec)) (op p/DwCmpOp)
                               (in-idx i32-vec) (n i64) (i i64) (out !i32-vec) (o i64)) -> c/DwSelVec
     (if (fx>= i n) (c/make-dwselvec out o)
@@ -1372,6 +1381,8 @@
           (filter-i64-colcmp-nl da va db vb op in-idx n (fx+ i 1) (i32-vec-set out o r) (fx+ o 1))
           (filter-i64-colcmp-nl da va db vb op in-idx n (fx+ i 1) out o)))))
 
+  ;; Nullable vectorized f64 column-to-column comparison filter over in-idx[i..n).
+  ;; @opt-hot
   (def- filter-f64-colcmp-nl ((da f64-vec) (va (? i64-vec)) (db f64-vec) (vb (? i64-vec)) (op p/DwCmpOp)
                               (in-idx i32-vec) (n i64) (i i64) (out !i32-vec) (o i64)) -> c/DwSelVec
     (if (fx>= i n) (c/make-dwselvec out o)
@@ -1388,9 +1399,13 @@
         ((s/DwValI32 k) (extract-in-i64s vs (fx+ i 1) n (i64-vec-set out i k)))
         (_ nil))))
 
+  ;; Linear membership test for fixnum x in small IN-list vector ks[j..nk).
+  ;; @opt-hot
   (def- i64-in-vec-p ((x i64) (ks i64-vec) (j i64) (nk i64)) -> bool
     (cond ((fx>= j nk) nil) ((fx= x (i64-vec-ref ks j)) t) (t (i64-in-vec-p x ks (fx+ j 1) nk))))
 
+  ;; Vectorized i32 IN / NOT IN filter loop over in-idx[i..n) against small integer set ks[0..nk).
+  ;; @opt-hot
   (def- filter-i32-in-lp ((d i32-vec) (val (? i64-vec)) (ks i64-vec) (nk i64) (neg bool)
                           (in-idx i32-vec) (n i64) (i i64) (out !i32-vec) (o i64)) -> c/DwSelVec
     (if (fx>= i n) (c/make-dwselvec out o)

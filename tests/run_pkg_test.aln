@@ -3687,6 +3687,7 @@
     ;; Section pure: str/sjson/cli, prof and stdlib regression tests, in every mode, plus the str and
     ;; prof heap bounds (each case in its own process, PEAK_LIVE <= 96 MiB).
     (sec "pure" '((ra run-modes "script_pure --caps none" "tests/core/script_pure_test.aln" ("--caps" "none") "wave1-cli-ok)" all)
+      (ra run-opt-fallback-dual "db.embed_wasm_accounts (9 @opt-hot)" "lib/db/embed_wasm_accounts.aln")
       (ra run-modes "script_pure --caps none --check-contracts" "tests/core/script_pure_test.aln" ("--caps" "none" "--check-contracts") "wave1-cli-ok)"
         (o1))
       (ra run-modes "r8_json_scan_strict --strict-types --caps none" "tests/core/r8_json_scan_strict_test.aln" strict "ALL_TESTS_PASSED" all)
@@ -4337,7 +4338,10 @@
       (ra run-opt-fallback-dual "dw.aql_exec_util (16 @opt-hot)" "lib/dw/aql_exec_util.aln")
       (ra run-opt-fallback-dual "dw.format_core (8 @opt-hot)" "lib/dw/format_core.aln")
       (ra run-opt-fallback-dual "dw.exec_agg (15 @opt-hot)" "lib/dw/exec_agg.aln")
-      (ra run-opt-fallback-dual "dw.codec_parquet (15 @opt-hot)" "lib/dw/codec_parquet.aln")))
+      (ra run-opt-fallback-dual "dw.codec_parquet (15 @opt-hot)" "lib/dw/codec_parquet.aln")
+      (ra run-opt-fallback-dual "dw.aql_exec_vec (11 @opt-hot)" "lib/dw/aql_exec_vec.aln")
+      (ra run-opt-fallback-dual "dw.exec_scan (9 @opt-hot)" "lib/dw/exec_scan.aln")
+      (ra run-opt-fallback-dual "dw.codec_arrow (8 @opt-hot)" "lib/dw/codec_arrow.aln")))
     (sec (list "dw" "dw_suite") '((ra run-modes "dw M1a-W12 suite" "tests/dw/run_dw_tests.aln" nil "ALIEN-DW M1a-W12 TEST SUITE: 34 / 34 PASS" all)))
     (sec (list "dw" "dw_core") '((ra run-modes "dw_par_q3 parity & edge --strict-types" "tests/dw/dw_par_q3_test.aln" ("--strict-types") "DW_PAR_Q3_OK ALL_TESTS_PASSED" all)
       (ra run-modes "dw_r54 regressions --strict-types --caps none" "tests/dw/dw_r54_regress_test.aln" strict "DW_R54_OK ALL_TESTS_PASSED" all)
@@ -5049,6 +5053,7 @@
     (sec "jsonschema" '((rat run-pdf-compiles
                           ("jtools.jsonpatch" "jsonschema_format" "jsonschema_dfa" "jsonschema_compile" "jsonschema_fast" "jsonschema" "query.jmespath_parse" "query.jmespath"))
       (ra run-opt-fallback-dual "jsonschema_fast (13 @opt-hot)" "lib/document_mods/jsonschema_fast.aln")
+      (ra run-opt-fallback-dual "jtools.jsonpatch (9 @opt-hot)" "lib/jtools/jsonpatch.aln")
       (r run-marker-check "jsonschema/jsonpatch/jmespath hot kernels x86-64 -O2 --opt-notes --fail-on-opt-fallback"
         (alien "-O2" "--target" "x86-64-linux" "--check-only" "--strict-types" "--caps" "none" "--opt-notes" "--fail-on-opt-fallback"
           "--opt-notes-fn" "jsonschema/fd-obj-loop" "--opt-notes-fn" "jsonschema/fd-plan-obj" "--opt-notes-fn" "jsonschema/fd-plan-obj-found"
