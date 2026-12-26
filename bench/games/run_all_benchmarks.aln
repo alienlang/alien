@@ -25,9 +25,8 @@
 (import result_io :as rio)
 (import sh :as sh)
 
-;; Resolved run: where children run, Node, the executable search path, and TMPDIR as an
-;; absolute path or "".
-(struct Run (on host/Host) (node str) (path str) (tmp str))
+;; Resolved run: where children run, Node and the executable search path.
+(struct Run (on host/Host) (node str) (path str))
 
 ;; Checkout of a run.
 (def- run-root ((run Run)) -> str (host/host-root (run-on run)))
@@ -142,16 +141,12 @@
     ((rp/Skipped _) nil)
     ((rp/Ran _) (car (measure-sizes run (list (rp/go-wasm)))))))
 
-;; Compile times and live edits, from the G4 runner. It gets this run's Node, and TMPDIR as an absolute path because it
-;; starts in the checkout.
+;; Compile times and live edits, from the G4 runner. It gets this run's Node.
 (def- run-g4 ((run Run)) -> ck/G4 (!io !fs-ro !exec !try)
-  (let* ((tmp (run-tmp run))
-         ((env host/EnvPairs)
-          (cons (cons "NODE_BIN" (run-node run)) (if (equal tmp "") nil (list (cons "TMPDIR" tmp))))))
-    (host/need
-      (ck/parse-g4
-        (host/json-from (run-on run) env
-          (list "./build/alien-run" "--lib-dir" "lib" "bench/games/bench_g4.aln" "--no-write"))))))
+  (host/need
+    (ck/parse-g4
+      (host/json-from (run-on run) (list (cons "NODE_BIN" (run-node run)))
+        (list "./build/alien-run" "--lib-dir" "lib" "bench/games/bench_g4.aln" "--no-write")))))
 
 ;; Build and run everything, then check the comparators against each other.
 (def- measure ((run Run) (bun-bin (? str))) -> rp/Measured (!io !fs-ro !exec !try)
@@ -199,8 +194,8 @@
          (node (if (equal named "") (host/on-path "node" path 0 nil) (host/named-exe "NODE_BIN" named dir path)))
          (bun (bun-exe env dir path))
          (named-tmp (get-or env "TMPDIR" ""))
-         (tmp (if (equal named-tmp "") "" (sh/path-join dir named-tmp)))
-         (scratch (sh/path-join (if (equal tmp "") "/tmp" tmp) (cat "alien-games." (sh/rand-hex 8))))
+         (tmp (sh/path-join dir (if (equal named-tmp "") "/tmp" named-tmp)))
+         (scratch (sh/path-join tmp (cat "alien-games." (sh/rand-hex 8))))
          (out (if (equal out-dir "") (sh/path-join root "bench/games") (sh/path-join dir out-dir))))
     (cond
       ((null node) (error "node not found in PATH (install Node.js or set NODE_BIN)"))
@@ -209,7 +204,7 @@
        (error (cat "no executable build/alien and build/alien-run in " root " (run make)")))
       ((not (sh/dir-p out)) (error (cat "no such directory: " out)))
       (t
-       (bench root scratch out (lambda ((h host/Host)) -> Run (make-run h node path tmp)) bun)))))
+       (bench root scratch out (lambda ((h host/Host)) -> Run (make-run h node path)) bun)))))
 
 ;; Run the validator controls, then the requested mode.
 (def- dispatch ((mode rp/Mode)) -> i64 (!io !fs !fs-ro !exec !try)

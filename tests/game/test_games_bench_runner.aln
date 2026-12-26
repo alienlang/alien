@@ -337,9 +337,10 @@
     t))
 
 ;; Shell line that logs the time limit of a stand-in, read from the timeout command that started it, its name and its
-;; arguments.
+;; arguments, and its TMPDIR if a log for that exists.
 (def- log-line () -> str
-  "echo \"$(tr '\\000' ' ' </proc/$PPID/cmdline | cut -d' ' -f2-5) ${0##*/} $*\" >>\"$ROOT/log\"")
+  (cat "echo \"$(tr '\\000' ' ' </proc/$PPID/cmdline | cut -d' ' -f2-5) ${0##*/} $*\" >>\"$ROOT/log\"\n"
+       "[ ! -e \"$ROOT/tmpdirs\" ] || echo \"$TMPDIR\" >>\"$ROOT/tmpdirs\""))
 
 ;; Build a checkout whose compiler, Node, Bun and Go are scripts that log their arguments and print fixed results. The
 ;; real bridge measures sizes on the real Node.
@@ -470,6 +471,7 @@
          (at-root (run-logged ctx root))
          (log (read-file (cat root "/log")))
          (inside (cat root "/build/games_bench")))
+    (write-file (cat root "/tmpdirs") "")
     (and (expect-golden "root" at-root games want want-g4)
          (chk (equal log (expected-log root)) (cat "commands differ:\n" log))
          (chk (equal (read-file (cat root "/go.env")) "js wasm C unset\n")
@@ -484,6 +486,9 @@
          (chk (equal (read-file (cat root "/g4.env")) (cat root "/bin/node|" games "/deep/../deep/it's\n"))
               (cat "bench_g4.aln did not get this run's Node and an absolute TMPDIR: "
                    (read-file (cat root "/g4.env"))))
+         (chk (equal (swap-all (read-file (cat root "/tmpdirs")) (cat games "/deep/../deep/it's\n") "." 0) "..........")
+              (cat "a child did not get an absolute TMPDIR: " (read-file (cat root "/tmpdirs"))))
+         (progn (sys-unlink (cat root "/tmpdirs")) t)
          (chk (null (sys-readdir (cat games "/deep/it's"))) "a run left files in TMPDIR")
          (chk (sh/cp-file (ctx-elf ctx) inside) "copy into the checkout")
          (expect-golden "program inside the checkout, started in /"
