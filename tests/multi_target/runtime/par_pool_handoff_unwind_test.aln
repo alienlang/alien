@@ -1,8 +1,8 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
 ;;; tests/multi_target/runtime/par_pool_handoff_unwind_test.aln
-;;; Regression suite for the deferred L0 result handoff (workers keep 16 KiB..<1 MiB leaves in their own
-;;; heaps until the caller copies them out, through a kind-5 job from 32 KiB in total). Every batch has one
-;;; item per lane, so it defers at 8 lanes and at 4:
+;;; Regression suite for the deferred L0 result handoff (workers keep leaves from 16 KiB up to the caller's
+;;; zero-copy floor of 64 KiB..1 MiB in their own heaps until the caller copies them out, through a kind-5 job from
+;;; 32 KiB in total). Every batch has one item per lane, so it defers at 8 lanes and at 4:
 ;;;   (a) str / u8-vec / i64-vec / f64-vec results from 4 KiB to 1 MiB through pmap-vec, pmap and par-let,
 ;;;       on both sides of the 16 KiB handoff floor.
 ;;;   (b) Traps beside deferred results release every worker, 50 times in a row.
@@ -15,6 +15,10 @@
 ;;;       slabs are reused and live young inputs are not copied to large-object space (peak LOS bounds).
 ;;;   (h) An actor that keeps only a number from each large message frees the dead ones as it receives (peak LOS bound,
 ;;;       stock and --acr).
+;;;   (i) 64 KiB..512 KiB results are adopted as large-object slabs (exact peak LOS), a worker holds at most 16 of them,
+;;;       also across major collections inside a task, and a caller with a 36 MiB live heap or an open arena keeps
+;;;       nursery copies, so it runs no extra major GC.
+;;;   (j) Batches of 500 results of 64 KiB reuse their slabs instead of mapping new ones (page-fault bound), in both pools.
 
 (import sh :as sh)
 (import str :as s)
@@ -151,6 +155,8 @@
     "          ((equal cmd \"young\") (print (cat \"YOUNG \" (str (young w 4 0)))))\n"
     "          ((equal cmd \"msg\") (print (cat \"MSG \" (str (msgs w 24 4194304)))))\n"
     "          ((equal cmd \"msg-many\") (print (cat \"MSG \" (str (msgs w 400 1310720)))))\n"
+    "          ((equal cmd \"medium-wide\") (wide-run))\n"
+    "          ((fx= (string-find cmd \"medium-\" 0) 0) (print (cat \"MEDIUM bad=\" (str (medium w cmd)))))\n"
     "          (t (print (cat \"SMALL \" (str (small w 20000 0))))\n"
     "             (print (hwm-kb (s/split-lines (read-file \"/proc/self/status\"))))))\n"
     "    0))\n"))
@@ -192,6 +198,74 @@
     "      (drain from n (fx- i 1) (if (and (stringp m) (fx= (len m) n)) (fx+ acc (byte m (fx- n 1))) -1000000)))))\n"
     "(def- msgs ((w i64) (k i64) (n i64)) -> i64 !actors (fx+ w (drain (spawn feeder (list (self) n)) n k 0)))\n"))
 
+;; Fixture part 4: 64 KiB..512 KiB results. Modes print the number of wrong values, or -1 for an unknown mode.
+(def- src-medium () -> str
+  (cat
+    ;; All four batches stay live, so the peak is one slab per result.
+    "(def- adopt ((w i64) (n i64)) -> i64 !actors\n"
+    "  (if (fx> n 524288) 0\n"
+    "    (let* ((v (mk w n 4)) (r (adopt w (fx* n 2)))) (if (vec-ok n 4 v 0) r (fx+ r 1)))))\n"
+    "(def- churn ((k i64) (acc i64)) -> i64\n"
+    "  (if (fx= k 0) acc (churn (fx- k 1) (fx+ acc (u8-vec-ref (u8-vec-make 65536 k) 65535)))))\n"
+    "(def- churned ((v vec) (i i64) (bad i64)) -> i64\n"
+    "  (if (fx= i (len v)) bad (churned v (fx+ i 1) (if (equal (vec-ref v i) 300) bad (fx+ bad 1)))))\n"
+    ;; Each task holds 16 leaves across a worker major collection (gc-trim!), twice, before it builds more.
+    "(def- keep ((i i64) (n i64) (acc (list u8-vec))) -> (list u8-vec)\n"
+    "  (if (fx= i n) acc (keep (fx+ i 1) n (cons (u8-vec-make 65536 i) acc))))\n"
+    "(def- tails ((xs (list u8-vec)) (acc i64)) -> i64\n"
+    "  (if (null xs) acc (tails (cdr xs) (fx+ acc (u8-vec-ref (car xs) 65535)))))\n"
+    "(def- capped ((i i64)) -> i64\n"
+    "  (let* ((a (keep 0 16 nil)) (_g (gc-trim!)) (b (keep 16 32 nil)) (_h (gc-trim!)) (c (keep 32 49 nil)))\n"
+    "    (fx+ (fx- (tails a (tails b (tails c 0))) 1176) 300)))\n"
+    ;; Each task holds 16 x 64 KiB slabs plus 24 live 256 KiB vectors across a worker major collection (gc-trim!):
+    ;; rt_w1s_los_try_promote must honor the 16-slab cap so major GC does not promote those 24 vectors to LOS.
+    "(def- keep256 ((i i64) (n i64) (acc (list u8-vec))) -> (list u8-vec)\n"
+    "  (if (fx= i n) acc (keep256 (fx+ i 1) n (cons (u8-vec-make 262144 (fxand i 127)) acc))))\n"
+    "(def- tails256 ((xs (list u8-vec)) (acc i64)) -> i64\n"
+    "  (if (null xs) acc (tails256 (cdr xs) (fx+ acc (u8-vec-ref (car xs) 262143)))))\n"
+    "(def- capped-promote ((i i64)) -> i64\n"
+    "  (let* ((a (keep 0 16 nil)) (b (keep256 0 24 nil)) (_g (gc-trim!)))\n"
+    "    (fx+ (fx- (fx+ (tails a 0) (tails256 b 0)) 396) 300)))\n"
+    ;; The 17th leaf of each item is built in the worker's nursery and must still arrive intact.
+    "(def- leaves ((js (list i64))) -> (list any)\n"
+    "  (if (null js) nil (cons (leaf 65536 (car js)) (leaves (cdr js)))))\n"
+    "(def- packs ((v vec) (i i64) (bad i64)) -> i64\n"
+    "  (if (fx= i (len v)) bad (packs v (fx+ i 1) (if (vec-ok 65536 i (vec-ref v i) 0) bad (fx+ bad 1)))))\n"
+    "(def- cells ((i i64) (acc (list i64))) -> (list i64) (if (fx= i 0) acc (cells (fx- i 1) (cons i acc))))\n"
+    "(def- wave ((w i64) (k i64)) -> i64 !actors (if (vec-ok 65536 k (mk w 65536 k) 0) 0 1))\n"
+    "(def- waves ((w i64) (k i64) (arena bool) (bad i64)) -> i64 !actors\n"
+    "  (if (fx= k 0) bad\n"
+    "    (waves w (fx- k 1) arena (fx+ bad (if arena (with-arena (wave w k)) (wave w k))))))\n"
+    ;; 1,500,000 pairs keep 36 MiB live in the old generation.
+    "(def- beside-live ((w i64) (k i64) (arena bool)) -> i64 !actors\n"
+    "  (let* ((xs (cells 1500000 nil)) (bad (waves w k arena 0))) (if (fx= (len xs) 1500000) bad -1)))\n"
+    "(def- medium ((w i64) (cmd str)) -> i64 !actors\n"
+    "  (cond ((equal cmd \"medium-cold\") (adopt w 65536))\n"
+    ;; 8 MiB of dead vectors in the caller's nursery opens the zero-copy path.
+    "        ((and (fx>= (string-find \"medium-adopt medium-churn medium-major medium-promote-cap medium-held\" cmd 0) 0) (fx< (churn 128 0) 0)) -1)\n"
+    "        ((equal cmd \"medium-adopt\") (adopt w 65536))\n"
+    "        ((equal cmd \"medium-churn\") (churned (pmap-vec (lambda ((i i64)) (churn 24 0)) (ids 0 w)) 0 0))\n"
+    "        ((equal cmd \"medium-major\") (churned (pmap-vec capped (ids 0 w)) 0 0))\n"
+    "        ((equal cmd \"medium-promote-cap\") (churned (pmap-vec capped-promote (ids 0 w)) 0 0))\n"
+    "        ((equal cmd \"medium-held\")\n"
+    "         (packs (pmap-vec (lambda ((i i64)) (apply vec (leaves (id-list i 17)))) (ids 0 w)) 0 0))\n"
+    "        ((equal cmd \"medium-live-0\") (beside-live w 0 nil))\n"
+    "        ((equal cmd \"medium-live\") (beside-live w 400 nil))\n"
+    "        ((equal cmd \"medium-arena\") (beside-live w 400 t))\n"
+    "        (t -1)))\n"))
+
+;; Fixture part 5: batches of 500 results of 64 KiB, about 39 MiB of slabs each. Prints the wrong batches, then the minor
+;; page faults of all threads during 20 batches that follow 8 warm-up batches (-1 when /proc has no count).
+(def- src-wide () -> str
+  (cat
+    "(def- minflt () -> i64 !fs-ro (string-to-number (nth 9 (s/split-ws (read-file \"/proc/self/stat\")))))\n"
+    "(def- wide ((n i64) (k i64) (bad i64)) -> i64 !actors\n"
+    "  (if (fx= k 0) bad (wide n (fx- k 1) (if (vec-ok 65536 k (mk n 65536 k) 0) bad (fx+ bad 1)))))\n"
+    "(def- wide-run () -> any (!actors !io !fs-ro)\n"
+    ;; 6 MiB in the caller's nursery opens the zero-copy path.
+    "  (let* ((x (u8-vec-ref (u8-vec-make 6291456 1) 9)) (a (wide 500 8 x)) (f0 (minflt)) (b (wide 500 20 0)) (f1 (minflt)))\n"
+    "    (print (cat \"MEDIUM bad=\" (str (fx+ (fx- a 1) b)))) (print (str (if (fx> f0 0) (fx- f1 f0) -1)))))\n"))
+
 ;; Runs one fixture mode with `w` pool lanes and `w` items per batch, an optional stack ulimit in KiB (0 = inherit)
 ;; and extra runtime flags.
 (def- run-mode ((bin str) (w i64) (mode str) (stack-kb i64) (flags (list str))) -> str !exec
@@ -223,15 +297,23 @@
     (print (cat "PASS " tag " lanes=4 SMALL 20000 VmHWM=" (str kb) " KiB"))
     0))
 
-;; Requires a mode of the program `run` (argv prefix) to print `want` and to keep the main thread's `--gc-stats`
-;; large-object peak at or below `max-mib`.
-(def- check-los ((run (list str)) (tag str) (w i64) (mode str) (want str) (max-mib i64)) -> i64 (!io !exec)
+;; Runs a mode of the program `run` (argv prefix) under `--gc-stats`, requires it to print `want`, and returns all output.
+(def- run-stats ((run (list str)) (tag str) (w i64) (mode str) (want str)) -> str !exec
   (let* ((r (sys-exec (append (list "/usr/bin/env" (cat "ALIEN_POOL_MAX_WORKERS=" (str w)) (cat "ALIEN_PAR_WORKERS=" (str w)))
                               (append run (list "--gc-stats" "--call" "main" "--" mode (str w)))) ""))
-         (out (cat (nth 1 r) (nth 2 r))) (p (string-find out "PEAK_LOS=" 0))
-         (peak (if (fx< p 0) nil (s/parse-uint (car (s/split-ws (sub out (fx+ p 9) (len out))))))))
+         (out (cat (nth 1 r) (nth 2 r))))
     (if (or (not (fx= (nth 0 r) 0)) (not (equal (first-line out) want)))
       (error (cat tag " " mode ": rc=" (str (nth 0 r)) " got " out ", want " want)))
+    out))
+
+;; The main thread's `--gc-stats` counter `key` (such as " PEAK_LOS=") in `out`, or nil.
+(def- gc-stat ((out str) (key str)) -> any
+  (let ((p (string-find out key 0)))
+    (if (fx< p 0) nil (s/parse-uint (car (s/split-ws (sub out (fx+ p (len key)) (len out))))))))
+
+;; Requires a mode to print `want` and to keep the main thread's large-object peak at or below `max-mib`.
+(def- check-los ((run (list str)) (tag str) (w i64) (mode str) (want str) (max-mib i64)) -> i64 (!io !exec)
+  (let* ((out (run-stats run tag w mode want)) (peak (gc-stat out " PEAK_LOS=")))
     (if (or (null peak) (fx> peak (fx* max-mib 1048576)))
       (error (cat tag " " mode " lanes=" (str w) ": large-object peak over " (str max-mib) " MiB: " out)))
     (print (cat "PASS " tag " lanes=" (str w) " " want " PEAK_LOS=" (str (fxshr peak 20)) " MiB"))
@@ -249,6 +331,47 @@
     (progn (print (cat "[SKIP] par_pool_handoff_unwind " tag " batch bounds: need 2 or more CPUs")) 0)
     (progn (check-los run tag w "held" held 224) (check-los run tag w "young" young 80))))
 
+;; Requires a medium-leaf mode to return correct values and to peak at exactly `want` large-object bytes on the main thread.
+(def- check-peak ((run (list str)) (tag str) (w i64) (mode str) (want i64)) -> i64 (!io !exec)
+  (let ((peak (gc-stat (run-stats run tag w mode "MEDIUM bad=0") " PEAK_LOS=")))
+    (if (not (equal peak want)) (error (cat tag " " mode " lanes=" (str w) ": PEAK_LOS=" (str peak) ", want " (str want))))
+    (print (cat "PASS " tag " lanes=" (str w) " " mode " PEAK_LOS=" (str peak)))
+    0))
+
+;; Requires 400 waves beside a 36 MiB live heap to hold no slab and to run at most `extra` more major collections than the
+;; heap build alone. Copied results may promote once; adopting them collected every 192 slabs (16 times).
+(def- check-majors ((run (list str)) (tag str) (w i64) (mode str) (extra i64)) -> i64 (!io !exec)
+  (let* ((base (gc-stat (run-stats run tag w "medium-live-0" "MEDIUM bad=0") " MAJOR="))
+         (out (run-stats run tag w mode "MEDIUM bad=0")) (n (gc-stat out " MAJOR=")))
+    (if (or (null base) (null n) (fx> (fx- n base) extra) (not (equal (gc-stat out " PEAK_LOS=") 0)))
+      (error (cat tag " " mode " lanes=" (str w) ": MAJOR " (str base) " -> " (str n) ", want +" (str extra) " and no slab: " out)))
+    (print (cat "PASS " tag " lanes=" (str w) " " mode " MAJOR " (str base) " -> " (str n)))
+    0))
+
+;; Medium results: none adopted by a caller that has allocated under 4 MiB, then slabs of 80, 144, 272 and 528 KiB per lane, the
+;; 16-slab worker cap, and callers that must keep copies.
+(def- check-medium ((run (list str)) (tag str) (w i64)) -> i64 (!io !exec)
+  (if (equal (s/trim (run-ok (list "nproc") "nproc")) "1")
+    (progn (print (cat "[SKIP] par_pool_handoff_unwind " tag " medium results: need 2 or more CPUs")) 0)
+    (progn
+      (check-peak run tag w "medium-cold" 0)
+      (check-peak run tag w "medium-adopt" (fx* w 1048576))
+      (check-peak run tag w "medium-churn" (fx* 16 81920))
+      (check-peak run tag w "medium-major" (fx* 16 81920))
+      (check-peak run tag w "medium-promote-cap" (fx* 16 81920))
+      (check-peak run tag w "medium-held" (fx* (fx* w 17) 81920))
+      (check-majors run tag w "medium-live" 1)
+      (check-majors run tag w "medium-arena" 0))))
+
+;; Requires 20 warm batches of 500 x 64 KiB results to reuse their slabs. A fresh slab costs 17 page faults, so a pool that
+;; cannot hold a whole batch takes over 80,000; reuse takes a few hundred.
+(def- check-wide ((bin str) (tag str) (w i64)) -> i64 (!io !exec)
+  (let* ((ls (s/split-lines (run-mode bin w "medium-wide" 0 nil))) (n (s/parse-uint (s/trim (nth 1 ls)))))
+    (if (or (not (equal (car ls) "MEDIUM bad=0")) (null n) (fx> n 8500))
+      (error (cat tag " medium-wide lanes=" (str w) ": " (join-sp ls) ", want bad=0 and at most 8500 page faults")))
+    (print (cat "PASS " tag " lanes=" (str w) " medium-wide page faults=" (str n)))
+    0))
+
 ;; Large-result batches: correct values with live young inputs, then the large-object bounds.
 (def- check-batches ((bin str) (tag str) (gc64 (list str))) -> i64 (!io !exec)
   (progn
@@ -257,6 +380,9 @@
     (expect bin tag 8 "cross" 0 gc64 "CROSS bad=0")
     (check-bounds (list bin) tag 8 "HELD 41" "YOUNG 32")
     (check-bounds (list bin) tag 4 "HELD 21" "YOUNG 16")
+    (check-medium (list bin) tag 8)
+    (check-medium (list bin) tag 4)
+    (check-wide bin tag 8)
     (check-msgs (list bin) tag)))
 
 ;; Sweeps `ulimit -v` from `lim` to 28000 KiB over a job of `n` items with two lanes. VmSize must stay flat at every limit;
@@ -282,11 +408,15 @@
     0))
 
 ;; Runs the whole matrix for one optimization level.
-(def- check-level ((alien str) (td str) (src str) (opt str)) -> i64 (!io !exec)
+(def- check-level ((alien str) (td str) (src str) (opt str)) -> i64 (!io !exec !fs)
   (let ((bin (sh/path-join td (cat "handoff" opt))) (gc64 (list "--gc-size" "65536")) (bcap (sh/path-join td (cat "handoff_cap" opt)))
-        (bacr (sh/path-join td (cat "handoff_acr" opt))))
+        (bacr (sh/path-join td (cat "handoff_acr" opt))) (wsrc (sh/path-join td "wide.aln")) (bwide (sh/path-join td (cat "wide" opt))))
     (run-ok (list alien opt "--verify-ir" "--lib-dir" "lib" "--file" src "--bin" bin) (cat "compile " opt))
     (run-ok (list alien opt "--gc-max-heap" "268435456" "--lib-dir" "lib" "--file" src "--bin" bcap) (cat "compile capped " opt))
+    ;; Without `with-arena` the program links the compact slab pool.
+    (write-file wsrc (cat (src-payloads) (src-wide) "(def main () -> i64 (!actors !io !fs-ro) (progn (wide-run) 0))\n"))
+    (run-ok (list alien opt "--verify-ir" "--lib-dir" "lib" "--file" wsrc "--bin" bwide) (cat "compile wide " opt))
+    (check-wide bwide (cat opt " no-arena") 8)
     (expect bin opt 8 "sweep" 0 nil "SWEEP bad=0")
     (expect bin opt 8 "sweep" 0 gc64 "SWEEP bad=0")
     (expect bcap (cat opt " --gc-max-heap") 8 "sweep" 0 nil "SWEEP bad=0")
@@ -326,7 +456,7 @@
     (sh/with-temp-dir "par-pool-handoff-"
       (lambda ((td str)) -> i64
         (let ((src (sh/path-join td "handoff.aln")) (ba64 (sh/path-join td "handoff_a64")))
-          (write-file src (cat (src-payloads) (src-batches) (src-modes)))
+          (write-file src (cat (src-payloads) (src-batches) (src-medium) (src-wide) (src-modes)))
           (check-level alien td src "-O1")
           (check-level alien td src "-O2")
           (run-ok (list alien "-O2" "--target" "aarch64-linux" "--verify-ir" "--lib-dir" "lib" "--file" src "--bin" ba64)
@@ -336,6 +466,7 @@
             (progn (check-a64 qemu ba64 "sweep" "SWEEP bad=0") (check-a64 qemu ba64 "traps" "TRAPS 50")
                    (check-a64 qemu ba64 "dives" "DIVES 50") (check-a64 qemu ba64 "cross" "CROSS bad=0")
                    (check-bounds (list qemu ba64) "aarch64" 4 "HELD 21" "YOUNG 16")
+                   (check-medium (list qemu ba64) "aarch64" 4)
                    (check-msgs (list qemu ba64) "aarch64")))
           (print "PASS par_pool_handoff_unwind_test: all checks verified")
           0)))))

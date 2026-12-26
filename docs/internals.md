@@ -850,9 +850,9 @@ Each thread owns a private heap and **thread context** (TC: the `gs:` base on x8
 - **Main thread**: demand-paged **`32 MiB`** nursery (backed by an adaptive old generation via Cheney
   copying collection; `--gc-size` overrides it). Once the init prefix retires, the program allocates in a
   **soft `1 MiB` young space** at its base
-  ([`rt_w1s_nursery_soft0`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1957)) that each minor collection reuses
+  ([`rt_w1s_nursery_soft0`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L2000)) that each minor collection reuses
   while survivors stay few, so a program with a small live set keeps a small resident set.
-  [`rt_w1s_nursery_next_end`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1970) grows it after a costly
+  [`rt_w1s_nursery_next_end`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L2013) grows it after a costly
   collection: `4*surv + 6*stk >= cur` (heap survival `>= 1/4` of `cur`, or main stack bytes / 8 `>= 1/6`)
   doubles `cur`, jumping to the whole nursery only after proven sustained multi-collection survival (either
   no temporary lift with `cur >= 2 MiB`, `surv >= cur/4`, prior old live `prev_gl >= 512 KiB`, and either
@@ -867,7 +867,7 @@ Each thread owns a private heap and **thread context** (TC: the `gs:` base on x8
   so repeated medium-buffer loops avoid GC churn without overshooting to `nursery-size`). Programs whose
   startup prefaults the nursery (compiler-sized static quote images of 64Ki+ cells, a large init program,
   or 4+ MiB of constants) prefault growth in a background helper
-  ([`rt_w1s_nursery_grow_pf`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L2040)); on Linux x86-64/AArch64, bulk
+  ([`rt_w1s_nursery_grow_pf`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L2083)); on Linux x86-64/AArch64, bulk
   virgin-page write population in [`rt_w1s_thp_hint`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L433)
   inward-aligns to page granularity (4 KiB x86-64, 16 KiB AArch64) and honors `ALIEN_NO_PREFAULT=1` in O(1)
   via `rt_slab_pool+128` in static binaries (`--lib` objects do not read `ALIEN_NO_PREFAULT`). A compile run
@@ -886,25 +886,29 @@ Each thread owns a private heap and **thread context** (TC: the `gs:` base on x8
   `>= 256 KiB` (`str`, `u8-vec`, `f64`/`f32`/`i64`/`i32`-vec) promote during major GC into page-aligned
   non-moving `xf_leaf` slabs (`TC+69648`, `m[16]=0`, `obj = m + 48`, element 0 at `m + 64` for 64-byte SIMD
   alignment), avoiding repeated semi-space copying of large buffers. On Linux and Apple, eligible dead leaf slabs
-  (`128 KiB..128 MiB`, strictly guarded by `m[16] == 0` so `SHARED_BIN` subtag-144 slabs are never pooled)
+  (`64 KiB..128 MiB`, strictly guarded by `m[16] == 0` so `SHARED_BIN` subtag-144 slabs are never pooled)
   are metadata-scrubbed and returned to a thread-safe bounded process reuse pool
   ([`rt_slab_pool`](../src/be/a64/xa_be_a64_prog_a.aln#L178) /
-  [`rt_w1s_slab_pool_op`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1376): normal cap of 256 slabs /
+  [`rt_w1s_slab_pool_op`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1430): normal cap of 2400 slabs /
   `<= 72 MiB` single-threaded (and `--lib`/Apple), mixed cap `<= 128 MiB` when holding at most one oversized
-  slab in `(36 MiB, 128 MiB]` with normal slabs always `<= 72 MiB`, or 256 slabs / `<= 193 MiB` static
-  multicore when `rt_pool_nworkers > 0` (still capped at one oversized slab); supporting best-fit
-  `[need, 2 * need]` reuse for arena slabs with single-pass O(N) least-recently-released tail eviction via
-  `munmap` outside the spinlock and `MADV_DONTNEED` tail trimming on escape promotion, bypassed under
-  `GC64K` / `--gc-max-heap` / sandboxes / ACR actors, and drained on `--lib` shutdown, `(gc-trim!)`, Linux
+  slab in `(36 MiB, 128 MiB]` with normal slabs always `<= 72 MiB`, or 2400 slabs / `<= 193 MiB` static
+  multicore when `rt_pool_nworkers > 0`, whatever their sizes. The list holds at most 64 distinct size groups
+  (most recently freed size first; a 65th distinct size evicts the oldest size group before insertion), and
+  same-size slabs form a doubly-linked chain behind their group head with a per-group `tail_same` pointer:
+  `take` pops the head LIFO for cache warmth, cap pressure evicts the oldest slab from the LRU group's tail
+  FIFO in O(1); each group-list search visits at most 64 entries, and whole-group eviction walks that group's
+  same-size chain (amortized O(1) per slab). It supports best-fit
+  `[need, 2 * need]` reuse for arena slabs, eviction via `munmap` outside the spinlock and `MADV_DONTNEED` tail
+  trimming on escape promotion, bypassed under `GC64K` / `--gc-max-heap` / sandboxes / ACR actors, and drained on `--lib` shutdown, `(gc-trim!)`, Linux
   static Path C major GC after a `>= 32 MiB` LOS drop when pooled bytes exceed the active pool cap
   (`72 MiB` single-threaded, `193 MiB` when pool workers are active, with `> 1` slab pooled; the pure-LOS
   major sweep does not perform that drain), or Linux/Apple `ENOMEM` for valid sizes).
-  [`rt_w1s_worker_slab_alloc`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1453) allocates non-moving slabs
-  directly both for `pmap-vec` workers (`1..16 MiB` from `rt_slab_pool` or direct `mmap` on pool miss
+  [`rt_w1s_worker_slab_alloc`](../src/air/rt/xa_air_rt_w1_sys_gc.aln#L1490) allocates non-moving slabs
+  directly both for `pmap-vec` workers (`64 KiB..16 MiB` from `rt_slab_pool` or direct `mmap` on pool miss
   without batched `MADV_POPULATE_WRITE` so parallel workers fault under per-VMA locks without `mmap_lock`
   serialization or sparse RSS blowup, enabling zero-copy exclusive hold transfer via `rt_w2p_sbin_take` in
   `rt_w2p_xfer_pack_opt`, O(1) for a sole slab and O(cap) reindex when other holds remain, and hold
-  adoption in `rt_w2p_xfer_unpack_refs` with `1..8 MiB + 16 KiB` power-of-two pool buckets) and for non-ACR
+  adoption in `rt_w2p_xfer_unpack_refs` with `64 KiB..8 MiB + 16 KiB` power-of-two pool buckets) and for non-ACR
   regular-thread pointer-free leaves `>= 12 MiB` (exact page-aligned `rt_w1s_los_map_bytes` slabs reused
   from `rt_slab_pool`, opting out ACR actors/workers/native main via `TC+122888`/`TC+122904`/`TC+123000` so
   linear-send `mremap(MREMAP_DONTUNMAP)` stays zero-copy; `read-file` snapshots and packed typed vectors use
@@ -957,19 +961,19 @@ Each thread owns a private heap and **thread context** (TC: the `gs:` base on x8
   and slices avoid copying large payloads. Only a collection drops a thread's holds on the binaries and
   future results it no longer references, and a thread that takes holds from off-heap images (task results,
   mailbox messages, spawn arguments) may allocate too little to ever collect. So
-  [`rt_w2p_hold_gc_pressure`](../src/air/rt/xa_air_rt_w2_par_pool.aln#L229) runs a major collection once the
+  [`rt_w2p_hold_gc_pressure`](../src/air/rt/xa_air_rt_w2_par_pool.aln#L237) runs a major collection once the
   holds registered since the last sweep reach an adaptive 48-128 MiB or 192 mappings. The adaptive limit is what
   that collection may have to copy: live old generation plus used nursery, clamped to the range. Live slabs do
-  not count because they are marked in place. The mapping limit stays below the slab pool's 256-slab cap, so one
+  not count because they are marked in place. Both limits stay below the slab pool's caps with pool workers active, so one
   sweep returns every dead slab for reuse:
   - On top-level (L0) stock-pool dispatch, `pmap`, `pmap-vec`, `pfold`, `par-run` and `par-let` check the
     adaptive limits before they dispatch a batch, when the previous batch is usually dead (nested L1
     `par-run` dispatches publish directly without L0's adaptive pre-dispatch check).
-  - While a batch's own results are adopted, only fixed limits of 128 MiB and 256 mappings apply. A collection
+  - While a batch's own results are adopted, only fixed limits of 128 MiB and 2048 mappings apply. A collection
     at that point frees little and copies any large leaf still in the nursery into a new slab.
   - Future results and messages use the adaptive limits before each adoption.
   - Heaps with a nursery under 1 MiB (`--gc-size 65536`) always use the fixed limits.
-  [`rt_w2p_fut_gc_pressure`](../src/air/rt/xa_air_rt_w2_par_pool.aln#L225), which every future creation
+  [`rt_w2p_fut_gc_pressure`](../src/air/rt/xa_air_rt_w2_par_pool.aln#L233), which every future creation
   (stock and `--acr`) also runs, collects once the weak future table holds 64 entries and twice the
   survivors of its last major sweep. Tier-1 sandboxes skip both collections and only free the result images
   earlier sweeps deferred.
@@ -1035,32 +1039,45 @@ Pure-by-default semantics unlock **zero-copy borrowed fork-join parallelism**:
   small-message slab and block paths.
 - **Deferred-copy result handoff**: when every task of a `pmap`, `pmap-vec` or `par-let` job has its own lane
   (`job[16] == -2`), a worker whose result is one pointer-free leaf (`str` or a typed numeric vector) from
-  16 KiB up to 1 MiB publishes a tagged pointer into its own heap instead of packing an image. Smaller leaves
-  are packed into the result image, which measured faster at 8 to 12 KiB.
+  16 KiB up to the caller's zero-copy floor (below) publishes a tagged pointer into its own heap instead of
+  packing an image. Smaller leaves are packed into the result image, which measured faster at 8 to 12 KiB.
   - The worker keeps that heap frozen until the caller runs a copy job or releases the L0 lock, then resets it.
-    [`rt_w2p_pool_decode_par`](../src/air/rt/xa_air_rt_w2_par_pool.aln#L201) keeps the lock, reserves
+    [`rt_w2p_pool_decode_par`](../src/air/rt/xa_air_rt_w2_par_pool.aln#L209) keeps the lock, reserves
     one caller-heap block for all deferred leaves and copies each payload once. At 32 KiB or more in total, the
     workers do the copying. Only batches of 512 KiB or more may lift the caller's soft nursery, so small
     batches stay in its 1 MiB young space.
   - A trap in any task, or in the caller before the copy starts, just releases the lock. Workers then drop their
     leaves and nothing leaks.
   - The copy job itself must not trap: its workers read and write caller memory with no steal frame for an
-    unwinder to drain. [`rt_w2p_pool_run_copy`](../src/air/rt/xa_air_rt_w2_par_pool.aln#L184) and all its callees
+    unwinder to drain. [`rt_w2p_pool_run_copy`](../src/air/rt/xa_air_rt_w2_par_pool.aln#L186) and all its callees
     are `noguard`, so they run inside the stack reserve and always join the workers, even at the stack limit.
-  - Zero-copy adoption applies to eligible typed numeric vectors of 1 MiB or more that a pool worker allocates
-    directly in a non-moving LOS slab: the slab changes owner and no payload moves. Other leaves of 1 MiB to
+  - Zero-copy adoption applies to eligible typed numeric vectors that a pool worker allocates directly in a
+    non-moving LOS slab: the slab changes owner and no payload moves. Other leaves from the same size up to
     512 MiB (such as strings, or vectors built in the worker heap) fall back to a snapshot: one copy into a
     slab, which the caller then adopts. When no slab is available either, the leaf is packed like any other
     value. A heap cap (`--gc-max-heap`) turns deferral and snapshots off.
+  - The caller sets the smallest leaf it adopts before it publishes the job
+    (`rt_w2p_pool_leaf_floor`). Only a major collection frees dead slabs, and its cost follows the live old
+    generation, so the floor is half the old generation plus 32 KiB, clamped to 64 KiB..1 MiB. It is always 1 MiB
+    inside `with-arena`, in sandboxes, and for futures, nested `par-let` and actor messages. It is also 1 MiB until
+    the caller has 4 MiB in its nursery or has collected: a short program would map a new slab per leaf and save
+    nothing.
+    A worker allocates or major-GC-promotes no slab while its hold table lists 16 (`rt_w1s_worker_slab_alloc` and
+    `rt_w1s_los_try_promote`), dead or alive, so its short-lived vectors stay in the nursery or old generation. The
+    table is checked, not a counter, so a collection inside the task does not reset the limit.
+    Tradeoff on small 8-lane batches: at 64 KiB, 256 KiB, and 512 KiB leaves, single-call median latency can be
+    slightly slower than a warm-cache nursery copy (adoption adds a hold per result, and amortizes periodic major-GC
+    sweeps into the GC-inclusive mean), while larger or repeated batches (240..2000 results at 64 KiB, or
+    `par_pmap_vec_large_ret`) eliminate nursery copy/fault traffic and win substantially.
 - **Parallel result decode**: after a `pmap`, `pmap-vec` or `par-let` job, when the reference-free result images
   hold at least 256 KiB, the pool has two or more workers and no heap cap is set, the caller reserves one heap block for all
   their payloads and a second L0 job copies and relocates every image into place across the pool
-  ([`rt_w2p_pool_decode_par`](../src/air/rt/xa_air_rt_w2_par_pool.aln#L201)). The caller stores every placed
+  ([`rt_w2p_pool_decode_par`](../src/air/rt/xa_air_rt_w2_par_pool.aln#L209)). The caller stores every placed
   value before it allocates again (nothing else roots the block), then decodes the remaining images (those
   holding shared leaves) one by one. This second job is the copy step of the deferred handoff above:
-  [`rt_w2p_pool_run_dec`](../src/air/rt/xa_air_rt_w2_par_pool.aln#L191) runs all three primitives through one
+  [`rt_w2p_pool_run_dec`](../src/air/rt/xa_air_rt_w2_par_pool.aln#L199) runs all three primitives through one
   decoder, which first copies deferred leaves, or else qualifying images.
-- **Idle-worker grace period**: a parked worker trims its dead heap with `MADV_DONTNEED` (and closes its output arena) only after 250 ms without a new job ([`rt_w2p_pool_park`](../src/air/rt/xa_air_rt_w2_par_pool.aln#L154)), so back-to-back jobs no longer fault the trimmed huge pages back in on every call; an idle pool still returns its memory.
+- **Idle-worker grace period**: a parked worker trims its dead heap with `MADV_DONTNEED` (and closes its output arena) only after 250 ms without a new job ([`rt_w2p_pool_park`](../src/air/rt/xa_air_rt_w2_par_pool.aln#L156)), so back-to-back jobs no longer fault the trimmed huge pages back in on every call; an idle pool still returns its memory.
 - **Primitives**:
   - [`pmap`](api-reference.md#os-thread-actors--distributed-tcp-nodes): parallel map over lists (powers the `parallel-batch` benchmark).
   - [`par-let`](api-reference.md#zero-capability-pure-concurrency): zero-annotation structured concurrency with 2-level nested divide-and-conquer, `!T` unique bindings, and direct Lean 4 extraction.

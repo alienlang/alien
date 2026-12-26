@@ -90,11 +90,11 @@
         (let ((mask i64 (if (== (arch-id) 1) 16383 4095))) (ret (and (+ need mask) (xor mask -1))))))
     (parse-s "rt_w2p_xf_leaf_snapshot" (($x7 st obj hdr)) (i64) (attrs noguard)
       "(routine\"rt_w2p_xf_leaf_snapshot\"(($x7 st obj hdr))i64($x8(totb(shr hdr 8)sub(and hdr 248)sb(
-  tc-load sandbox)out 0)(if(and(u>= totb 1048576)(u<= totb 536870912)(u>=(- sb 1)2)(==(call
-  \"rt_w1s_max_heap_cap\")0)(!=(and(shr 2156005508(shr sub 3))1)0))(let*(
-  (sp ptr(i64->ptr st))(total i64(+(load i64 sp 112)totb)))(if(u<=(+ total(load i64 sp 16))536870912)($x8(
-  bytes(call\"rt_w1s_slab_leaf_bytes\"(+ totb 56))m(call\"rt_w1s_slab_pool_op\"0 bytes 1))(if(!= m 0)(let((
-  mp ptr(i64->ptr m)))($x3 mp 0 bytes 8 1 16 0 32 0 40 0 48(or hdr 4))(impl(aarch64-os(call-void\"rt_w2p_copy\"(+ m 56)(+ obj 8)(- totb 8)))(aarch64(call-void\"rt_w1f_u8_copy_avx\"(+ m 56)(+ obj 8)(- totb 8)))(portable(call-void\"rt_w2p_copy\"(+ m 56)(+ obj 8)(- totb 8))))(store i64 mp(+ totb 48)0)($x45 st 112 total)(set! out m)))))))(ret out)))")
+  tc-load sandbox)w($x6(+(tc-load base)77376)0)out 0)(if(and(u>= totb(if(and(==(tc-load non-main)2)(!=(and w 1)0))(- w 1)1048576))(u<= totb 536870912)(u>=(- sb 1)2)(==(call
+  \"rt_w1s_max_heap_cap\")0)(!=(and(shr 2156005508(shr sub 3))1)0))($x9(total 0 ok 1)($x12 st(progn(set!
+  total(+($x6 st 112)totb))(if(u>(+ total($x6 st 16))536870912)(set! ok 0))))($x12 ok($x8(bytes(call
+  \"rt_w1s_slab_leaf_bytes\"(+ totb 56))m(call\"rt_w1s_slab_pool_op\"0 bytes 1))(if(!= m 0)(let((mp ptr(
+  i64->ptr m)))($x3 mp 0 bytes 8 1 16 0 32 0 40 0 48(or hdr 4))(impl(aarch64-os(call-void\"rt_w2p_copy\"(+ m 56)(+ obj 8)(- totb 8)))(aarch64(call-void\"rt_w1f_u8_copy_avx\"(+ m 56)(+ obj 8)(- totb 8)))(portable(call-void\"rt_w2p_copy\"(+ m 56)(+ obj 8)(- totb 8))))(store i64 mp(+ totb 48)0)($x12 st($x45 st 112 total))(set! out m)))))))(ret out)))")
     (parse-s "rt_w2p_xf_leaf_valid" (($x7 obj hdr)) (b1) (attrs noguard)
       "(routine\"rt_w2p_xf_leaf_valid\"(($x7 obj hdr))b1($x14(or(!=(and obj 4095)48)(u<(- obj(tc-load
   nursery-start))(-(hp-get)(tc-load nursery-start)))(u<(- obj(tc-load old-start))(-(tc-load old-bump)(
@@ -115,7 +115,7 @@
   i64->ptr(+ ht(shl cap 3))))($x2 mask(- cap 1)j(and(shr(*(shr obj 3)-7046029254386353131)32)mask)k(loadx
   i64 keys j 8 0)))(while(and(!= k 0)(!= k obj))($x10 j(and(+ j 1)mask)k(loadx i64 keys j 8 0)))($x14(== k
   obj)(loadx i64 vals j 8 0))(if(u<=(shl(+(load i64 stp 40)1)1)cap)($x8(totb(shr hdr 8)snap(if(and(not
-  is_sbin)(u>= totb 1048576))(call\"rt_w2p_xf_leaf_snapshot\"st obj hdr)0))(if(or is_sbin(!= snap 0))($x8(m(
+  is_sbin)(u>= totb 65536))(call\"rt_w2p_xf_leaf_snapshot\"st obj hdr)0))(if(or is_sbin(!= snap 0))($x8(m(
   if is_sbin(and obj -4096)snap)off(if(and is_sbin(not is_leaf))16 48)xw(or(+ m off)tg)rk(if(and is_sbin(not is_leaf))1 3))(if is_leaf($x45 st 112(+($x6
   st 112)totb)))(if is_leaf(call-void\"rt_w2p_los_share\"m))($x13(call\"rt_w2p_xf_addref\"st
   (or m rk))(progn($x12 snap(call-void\"rt_w2p_sbin_drop\"snap
@@ -230,8 +230,11 @@
   all_imm 1)(while(u< f fe)($x9(el($x6 vobj f))($x11(not(or(==(and el 7)0)(and(>= el 0)(==(and el 3)3))))(
   set! all_imm 0)(break)))($x23 f 8))(set! flat all_imm))))))($x12 flat($x9(msg1(call\"rt_w2p_xf_small_msg\"
   poa allow_small(+ 24 vtotb)))($x13 msg1(ret 0 2))(let((mp ptr(i64->ptr msg1)))(impl(aarch64-os(call-void\"rt_w2p_copy\"(+ msg1 48)vobj vtotb))(aarch64(if(u>= vtotb 64)(call-void\"rt_w1f_u8_copy_avx\"(+ msg1 48)vobj vtotb)(call-void\"rt_w2p_copy\"(+ msg1 48)vobj vtotb)))(portable(call-void\"rt_w2p_copy\"(+ msg1 48)vobj vtotb)))($x3 mp 16(or(+ 24 vtotb)576460752303423488)24(or vtg -9223372036854775808)32 vtotb
-  40 0)(ret msg1 0))))))($x16(and(u> vtotb 4048)(u< vtotb 1048576)(!=(and(shr 2156005508(shr vsub 3))1)0))
-  \"rt_w2p_xf_pack_medium\"vobj vtg vtotb poa)))))(impl(windows(tailcall\"rt_w2p_xf_pack_graph_small\"v allow_small))(portable(let((slim i64(tc-load
+  40 0)(ret msg1 0))))))(if(and(u> vtotb 4048)(!=(and(shr 2156005508(shr vsub 3))1)0))(progn(if(u>= vtotb
+  65536)($x9(snap(call\"rt_w2p_xf_leaf_snapshot\"0 vobj vhdr))($x12 snap($x9(msgS(call\"rt_w2p_xf_small_msg\"
+  poa allow_small 32))($x13 msgS(progn(call-void\"rt_w2p_sbin_drop\"snap)(ret 0 2)))(let((mp ptr(i64->ptr
+  msgS)))($x3 mp 16(or 32 288230376151711744)24(or(+ snap 48)vtg)32 0 40 1 48(or snap 3))(ret msgS 0))))))(
+  $x16(u< vtotb 1048576)\"rt_w2p_xf_pack_medium\"vobj vtg vtotb poa)))))))(impl(windows(tailcall\"rt_w2p_xf_pack_graph_small\"v allow_small))(portable(let((slim i64(tc-load
   stack-limit)))(if(or(== slim 0)(and(u<= slim -81921)(u>(fp-get)(+ slim 81920))))(tailcall
   \"rt_w2p_xf_pack_graph_big\"v allow_small)(tailcall\"rt_w2p_xf_pack_graph_small\"v allow_small)))))
   )")

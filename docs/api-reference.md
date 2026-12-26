@@ -2339,11 +2339,11 @@ Under `--acr`, the parallel forms use the [green-actor scheduler](acr.md#structu
   - **Signature:** `(par-let ((x e1) (y e2) ...) body...)`
   - **Cap:** `pure`
   - **Description:** Structured fork-join with 2-level nested divide-and-conquer, `!T` unique bindings, and Lean 4 extraction.
-- **[`pmap-vec`](../src/air/rt/xa_air_rt_w2_par_pool.aln#L215):**
+- **[`pmap-vec`](../src/air/rt/xa_air_rt_w2_par_pool.aln#L223):**
   - **Signature:** `(pmap-vec f v)`
   - **Cap:** `pure`
   - **Description:** Chunked parallel map of pure function `f` over vector `v`.
-- **[`pfold`](../src/air/rt/xa_air_rt_w2_par_pool.aln#L217):**
+- **[`pfold`](../src/air/rt/xa_air_rt_w2_par_pool.aln#L225):**
   - **Signature:** `(pfold f c e xs)`
   - **Cap:** `pure`
   - **Description:** Deterministic parallel map-reduce with fixed `K = clamp(n/32, 1, 4096)` chunk tree; bit-identical across cores and `alien-eval`. The result joins `e` with the combiner's result as `map-fold` joins its sides.
@@ -2351,11 +2351,11 @@ Under `--acr`, the parallel forms use the [green-actor scheduler](acr.md#structu
   - **Signature:** `(future expr)`
   - **Cap:** `pure`
   - **Description:** Start an asynchronous pure computation on the current runtime (inline fallback inside sandboxes). Statically infers `(future T)` from `expr : T`.
-- **[`force`](../src/air/rt/xa_air_rt_w2_par_pool.aln#L235):**
+- **[`force`](../src/air/rt/xa_air_rt_w2_par_pool.aln#L243):**
   - **Signature:** `(force fut)`
   - **Cap:** `pure`
   - **Description:** Wait for and return the result of a `future`. Unwraps `(future T) -> T` (or gradual `future -> any`) and statically rejects non-future arguments.
-- **[`futurep`](../src/air/rt/xa_air_rt_w2_par_pool.aln#L223):**
+- **[`futurep`](../src/air/rt/xa_air_rt_w2_par_pool.aln#L231):**
   - **Signature:** `(futurep x)`
   - **Cap:** `pure`
   - **Description:** `t` iff `x` is a `future` (tag `5`, subtag `176`; runtime guard on both targets and in `alien-eval`). Narrows `(? (future T))` to `(future T)` and `any` to `future`.
@@ -2365,7 +2365,7 @@ Under `--acr`, the parallel forms use the [green-actor scheduler](acr.md#structu
 - **Typed actors (`(pid M)`):** Actor handles may be typed as `(pid M)` or left as bare untyped `pid` (rejected under `--strict-types`; see [Language Guide: Typed Actors](language-guide.md#typed-actors-pid-m)).
 - **Effect-parameterized types:** `struct`, `data`, and `type` declarations storing callbacks can abstract over capabilities (`(struct (Router !e) (handle (fn (str) i64 !e)))`, applied as `(Router !io)` or `(Router !pure)`; see [Language Guide: Effect-Parameterized Types](language-guide.md#effect-parameterized-struct-data--type-e)).
 
-- **[`pmap`](../src/air/rt/xa_air_rt_w2_par_pool.aln#L213):**
+- **[`pmap`](../src/air/rt/xa_air_rt_w2_par_pool.aln#L221):**
   - **Signature:** `(pmap f xs)`
   - **Cap:** `!actors`
   - **Description:** Parallel map of pure function `f` over list `xs`. Stock `pmap` borrows read-only inputs (`<= 126` items, no `mmap`/`munmap`); ACR maps with green actors.
@@ -2406,11 +2406,11 @@ Under `--acr`, the parallel forms use the [green-actor scheduler](acr.md#structu
   - **Signature:** `(make-pid node-id actor-id)`
   - **Cap:** `!net`
   - **Description:** Construct a remote `pid` targeting `actor-id` on connected node `node-id`.
-- **[`node-listen`](../src/air/rt/xa_air_rt_w2_par_tcp.aln#L614):**
+- **[`node-listen`](../src/air/rt/xa_air_rt_w2_par_tcp.aln#L617):**
   - **Signature:** `(node-listen node-id port)`
   - **Cap:** `!net`
   - **Description:** Listen for authenticated TCP actor connections on `127.0.0.1:port` (or `ALIEN_NODE_BIND`). Requires env `ALIEN_NODE_COOKIE` (16..256 bytes). A process listens once: a second call raises and leaves the first listener and node id unchanged, while a call that fails to bind or to start its accept thread leaves the process on node `0` and can be retried.
-- **[`node-connect`](../src/air/rt/xa_air_rt_w2_par_tcp.aln#L652):**
+- **[`node-connect`](../src/air/rt/xa_air_rt_w2_par_tcp.aln#L655):**
   - **Signature:** `(node-connect remote-node-id host port)`
   - **Cap:** `!net`
   - **Description:** Connect to a remote actor node with mandatory mutual HMAC-SHA256 challenge-response (`ALIEN_NODE_COOKIE`).
