@@ -877,8 +877,8 @@
             (dry-run-rebuilds-p moe (list "-W" (sh/path-join (sh/cwd) (mp/locate "." "lib/ml/ptx_mods/ptx_emit_sm80.aln")))))
     (check! "touching local zz_dep.aln, reached only via a MULTILINE (import\n zz_dep) in amoe_launch.aln, rebuilds amoe_host_engine.o"
             (dry-run-rebuilds-p moe (list "-W" "zz_dep.aln")))
-    (check! "touching lib/gpu_bank_sm90a.aln, reached only via the MULTILINE gpu_verify_sm90a import, rebuilds amoe_host_engine.o"
-            (dry-run-rebuilds-p moe (list "-W" (sh/path-join (sh/cwd) (mp/locate "." "lib/gpu_bank_sm90a.aln")))))
+    (check! "touching lib/ptx_mods/gpu_bank_sm90a.aln, reached only via the MULTILINE gpu_verify_sm90a import, rebuilds amoe_host_engine.o"
+            (dry-run-rebuilds-p moe (list "-W" (sh/path-join (sh/cwd) (mp/locate "." "lib/ptx_mods/gpu_bank_sm90a.aln")))))
     (check! "a module named only inside a comment (zz_decoy.aln) is NOT a dependency"
             (not (dry-run-rebuilds-p moe (list "-W" "zz_decoy.aln"))))
     (check! "a build goal fails LOUDLY when the closure walker cannot run (no silently dropped deps)"

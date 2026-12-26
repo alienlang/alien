@@ -1,7 +1,7 @@
 ;;; ext/ml/hopper/hopper_rmsnorm.aln -- Pure-Alien Hopper sm_90a Streaming BF16 Residual+RMSNorm GIR.
 ;;;
 ;;; 100% pure (--caps none, zero effects, zero !dyn, zero raw PTX strings). Emits both zero-spill
-;;; Hopper sm_90a PTX 8.5 kernels via lib/ptx_emit_cabi.aln (zero .local, zero bra.uni):
+;;; Hopper sm_90a PTX 8.5 kernels via lib/ptx_mods/ptx_emit_cabi.aln (zero .local, zero bra.uni):
 ;;;   * alien_hopper_res_rmsnorm_bf16_d8192 (512T, 16-warp single-barrier, register-resident s[16])
 ;;;   * alien_hopper_res_rmsnorm_bf16_gen   (256T, 8-warp single-barrier, D in [2048..8192])
 

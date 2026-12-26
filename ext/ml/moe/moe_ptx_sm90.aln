@@ -1,7 +1,7 @@
 ;;; ext/ml/moe/moe_ptx_sm90.aln -- Pure-Alien (--caps none) Hopper sm_90a 4-stage Warp-Specialized TMA + WGMMA MoE kernels.
 ;;;
 ;;; Emits all 9 Hopper sm_90a BF16 & FP8 E4M3 4-stage monotonic-step warp-specialized TMA + WGMMA kernels
-;;; via lib/ptx_emit_cabi.aln (zero raw PTX strings, zero .local, zero bra.uni, zero textual rewriting;
+;;; via lib/ptx_mods/ptx_emit_cabi.aln (zero raw PTX strings, zero .local, zero bra.uni, zero textual rewriting;
 ;;; fail-closed verified by ptx_emit_cabi_verify + gpu_verify_sm90a/verify-lowered-sm90a-ptx +
 ;;; ml.ptx_verify_o2/verify-lowered-ptx-structure-sm90a + ml.ptx_verify_isa + ml.ptx_parse):
 ;;;   BF16 (3): amoe_sm90_bf16_gate_up_prefill64_kernel (384 th, 2 CWG + 1 Prod, 4-stage, 164,864 B),

@@ -1,6 +1,6 @@
 ;;; ext/ml/moe/moe_ptx_perm_comb.aln -- Pure-Alien (--caps none) GIR -> PTX emitters for Permute, Combine, Split-K & W4T Pack.
 ;;;
-;;; Emits 6 sm_80/sm_90a zero-spill kernels via lib/ptx_emit_cabi.aln (zero raw PTX strings, zero .local):
+;;; Emits 6 sm_80/sm_90a zero-spill kernels via lib/ptx_mods/ptx_emit_cabi.aln (zero raw PTX strings, zero .local):
 ;;;   1. amoe_permute_prefill_kernel    2. amoe_permute_m40_kernel
 ;;;   3. amoe_combine_bf16_kernel       4. amoe_splitk_reduce_swiglu_kernel
 ;;;   5. amoe_splitk_reduce_down_kernel 6. amoe_pack_w4_kernel

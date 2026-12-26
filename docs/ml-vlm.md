@@ -16,22 +16,22 @@ multimodal LLM prefill, and CUDA-Graph paged KV-cache decode in BF16) and `SigLI
   arena ledgers, O(M)-time O(1)-space 2D NaViT window bijections, exact IEEE-754 binary32 video M-RoPE
   schedules, production unchunked SigLIP alias extents, and checkpoint schema validation without Python at
   runtime.
-- **Pure-Alien GPU Backend (`lib/vlm_ptx_*.aln` + `ext/ml/vlm/vlm_*.aln`):** Pure-C11 ABI headers
+- **Pure-Alien GPU Backend (`lib/ptx_models_mods/vlm_ptx_*.aln` + `ext/ml/vlm/vlm_*.aln`):** Pure-C11 ABI headers
   (`vlm_arena_manifest.h`, `alien_vlm_cuda.h`) paired with 9 pure `--caps none` PTX emitters in
-  `lib/vlm_ptx_{preproc,ops,rope,flash,siglip_flash,decode,sampler,sm90,all}.aln` (41 kernels: 38 `sm_80`
+  `lib/ptx_models_mods/vlm_ptx_{preproc,ops,rope,flash,siglip_flash,decode,sampler,sm90,all}.aln` (41 kernels: 38 `sm_80`
   PTX 7.0 + 3 `sm_90a` PTX 8.5) and 10 Pure-Alien host runtime modules
   (`vlm_{cuda_ffi,state,mrope,gemm,json_strict,safetensors,vit,decode,llm,engine}.aln`) linked with
   `vlm_arena_leaves.o` and the shared `ext/ml/hopper/h100_cu_driver.c` (`-DALIEN_H100_DRV_ONLY`) driver shim
   via `vlm_exports.map` (`DF_1_NODELETE`, zero `nvcc`, zero `libcudart`). Every kernel compiles with zero
   stack frames and zero register spills (`0 / 0 / 0` under `ptxas -O3 -v`).
-- **Ampere `sm_80` Kernels (`lib/vlm_ptx_*.aln`):** Tensor Core `mma.sync.aligned.m16n8k16` + `ldmatrix.x4`
+- **Ampere `sm_80` Kernels (`lib/ptx_models_mods/vlm_ptx_*.aln`):** Tensor Core `mma.sync.aligned.m16n8k16` + `ldmatrix.x4`
   / `ldmatrix.x4.trans` variable-length FlashAttention-2 with causal/segment NaN V-isolation
-  (`lib/vlm_ptx_flash.aln`), zero-bounce 2-stage `cp.async` SigLIP FlashAttention-2 and exact MAP attention
-  (`lib/vlm_ptx_siglip_flash.aln`), GQA-grouped SMEM-cached Split-KV Paged Flash-Decode and vectorized
-  decode GEMVs (`lib/vlm_ptx_decode.aln`), parallel 256-slice `Q18.110` `uint128_t` radix top-p and greedy
-  samplers (`lib/vlm_ptx_sampler.aln`), plus preprocessing, norms, and 2D/3D RoPE
-  (`lib/vlm_ptx_{preproc,ops,rope}.aln`).
-- **Native Hopper `sm_90a` Kernels (`lib/vlm_ptx_sm90.aln`):** 3-warpgroup (`Br=128`, 2 consumer
+  (`lib/ptx_models_mods/vlm_ptx_flash.aln`), zero-bounce 2-stage `cp.async` SigLIP FlashAttention-2 and exact MAP attention
+  (`lib/ptx_models_mods/vlm_ptx_siglip_flash.aln`), GQA-grouped SMEM-cached Split-KV Paged Flash-Decode and vectorized
+  decode GEMVs (`lib/ptx_models_mods/vlm_ptx_decode.aln`), parallel 256-slice `Q18.110` `uint128_t` radix top-p and greedy
+  samplers (`lib/ptx_models_mods/vlm_ptx_sampler.aln`), plus preprocessing, norms, and 2D/3D RoPE
+  (`lib/ptx_models_mods/vlm_ptx_{preproc,ops,rope}.aln`).
+- **Native Hopper `sm_90a` Kernels (`lib/ptx_models_mods/vlm_ptx_sm90.aln`):** 3-warpgroup (`Br=128`, 2 consumer
   warpgroups + 1 producer warpgroup with `setmaxnreg`) split-box `CU_TENSOR_MAP_SWIZZLE_128B` TMA + mbarrier
   (`fence.mbarrier_init.release.cluster`) + `wgmma.mma_async.sync.aligned.m64n64k16` FlashAttention-3
   (`k_vlm_sm90_fa3_varlen_bf16_d128`), plus rowwise FP8 E4M3 quantization (`k_vlm_bf16_to_fp8_rowwise`) and
@@ -85,7 +85,7 @@ multimodal LLM prefill, and CUDA-Graph paged KV-cache decode in BF16) and `SigLI
   `cos = 0.999693`, `rel_l2 = 0.029755`, `KL = 2.51e-5`; 448x448 ViT `cos = 0.997995`; 224x448 asymmetric
   ViT `cos = 0.999682`; 64-token greedy decode `common_prefix = 48/64`, teacher-forced per-step argmax
   `64/64` (`100.0%`); SigLIP `B=1` `cos = 0.999954`, `B=16` `cos = 0.999950`.
-- **Hopper FA3 & FP8 Kernel Verification:** All 3 native `sm_90a` PTX 8.5 kernels in `lib/vlm_ptx_sm90.aln`
+- **Hopper FA3 & FP8 Kernel Verification:** All 3 native `sm_90a` PTX 8.5 kernels in `lib/ptx_models_mods/vlm_ptx_sm90.aln`
   (`k_vlm_sm90_fa3_varlen_bf16_d128`, `k_vlm_bf16_to_fp8_rowwise`, `k_vlm_decode_gemv_fp8`) are
   `--caps none` pure and compile with `0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads` under
   `ptxas -O3 -arch=sm_90a -v`. The Pure-Alien Driver-API Hopper numerical oracle
@@ -143,7 +143,7 @@ Measured on exclusive NVIDIA H100 (`cc 9.0`, `132` SMs, `232,448 B` opt-in SMEM,
 
 In addition to the frozen `ext/ml/vlm/` checkpoint serving engine, AlienVLM ships a decoupled 100%
 Pure-Alien (`.aln -> PTX`) dual-arch kernel and paired ABBA certification stack
-(`lib/vlm_ptx_bench_sm80.aln`, `lib/vlm_ptx_sm90_ext.aln`, `tests/ml/llm/vlm_sm90a_ptxas_test.aln`,
+(`lib/ptx_models_mods/vlm_ptx_bench_sm80.aln`, `lib/ptx_models_mods/vlm_ptx_sm90_ext.aln`, `tests/ml/llm/vlm_sm90a_ptxas_test.aln`,
 `tests/ml/llm/vlm_sm90a_cert.aln`, `bench/ml/vlm/bench_vlm_pure_aln.aln`, and
 `bench/ml/vlm/bench_vlm_pt_worker.py`), specified in
 [`designs/ml/alien-vlm-pure-aln-design.md`](designs/ml/alien-vlm-pure-aln-design.md). All measurements below
@@ -157,8 +157,8 @@ between `reduce-overhead` and `max-autotune` on primary E2E).
 
 - **Layer 1 & Layer 2 PTX Kernels:** Upgraded `k_vlm_rmsnorm` (single-pass register-cached path) and
   `k_vlm_decode_gemv_fp8` (3-tier alignment-safe dispatch with odd-address rejection) ABI-preserving in
-  `lib/vlm_ptx_{ops,sm90}.aln`; added 15 portable `sm_80` benchmark kernels (`lib/vlm_ptx_bench_sm80.aln`)
-  and 4 Deep Hopper `sm_90a` PTX 8.5 extension kernels (`lib/vlm_ptx_sm90_ext.aln`: 3-stage `98,368 B`
+  `lib/ptx_models_mods/vlm_ptx_{ops,sm90}.aln`; added 15 portable `sm_80` benchmark kernels (`lib/ptx_models_mods/vlm_ptx_bench_sm80.aln`)
+  and 4 Deep Hopper `sm_90a` PTX 8.5 extension kernels (`lib/ptx_models_mods/vlm_ptx_sm90_ext.aln`: 3-stage `98,368 B`
   TMA+WGMMA `k_vlm_sm90_fa3_d128_3s`, 3-stage `61,504 B` 2-box `SWIZZLE_128B+32B` `k_vlm_sm90_fa3_d80_full`,
   1-warpgroup ragged windowed `k_vlm_sm90_fa3_d80_win`, and fused `k_vlm_sm90_decode_swiglu_fp8`;
   all three Hopper attention kernels enforce PAG-3 `mbarrier.inval` retirement and `.align 1024` shared

@@ -3,7 +3,7 @@
 - Status: Approved
 - Target Branch: `alien-audio-pure-aln` (local snapshot `b9c0c1f21b07591c4b493448f21b5f50c49ed2f6` of `origin/main` `287bd30d64b21ddf14b9679ab83186696dd1df55`)
 - Scope: 100% Pure-Alien (`.aln -> PTX`) upgrades limited to:
-  - `lib/audio_gpu_ptx_*.aln` and `ext/ml/audio_gpu/{audio_drv.aln,audio_layout.aln,audio_lt_cache.aln,audio_pipeline.aln,audio_engine.aln,audio_ptx_mod.aln}`.
+  - `lib/ptx_models_mods/audio_gpu_ptx_*.aln` and `ext/ml/audio_gpu/{audio_drv.aln,audio_layout.aln,audio_lt_cache.aln,audio_pipeline.aln,audio_engine.aln,audio_ptx_mod.aln}`.
   - Pure-Alien certification/differential tests in `bench/ml/audio_gpu/` and `tests/ml/llm/multimodal/m34_audio_gpu_ptx_test.aln`.
   - A minimal `<= 902` LOC and `<= 48,562` B update to `bench/ml/audio_gpu/bench_whisper_v3_e2e.py`.
   - Refreshed scorecards `bench/ml/audio_gpu/certified_{a100_sm80,h100_sm90a}.json` and `docs/ml-audio-gpu.md`.
@@ -12,7 +12,7 @@
 
 ## 1. Motivation & Baseline Gap Analysis
 
-`origin/main` already ships a 100% Pure-Alien `AlienAudio-GPU` Whisper-large-v3 engine (`ext/ml/audio_gpu/*.aln` + `lib/audio_gpu_ptx_*.aln`, zero `.cu`/`.cuh`/`.c`/`.h`) that beats HuggingFace PyTorch Eager and CTranslate2. Four concrete gaps remain before full dual-architecture certification:
+`origin/main` already ships a 100% Pure-Alien `AlienAudio-GPU` Whisper-large-v3 engine (`ext/ml/audio_gpu/*.aln` + `lib/ptx_models_mods/audio_gpu_ptx_*.aln`, zero `.cu`/`.cuh`/`.c`/`.h`) that beats HuggingFace PyTorch Eager and CTranslate2. Four concrete gaps remain before full dual-architecture certification:
 
 1. **Historical H100 Scorecard Caveat:** `docs/ml-audio-gpu.md` explicitly flags `bench/ml/audio_gpu/certified_h100_sm90a.json` as an un-revalidated "Historical Pre-Upgrade Snapshot" captured before the 4-call counterbalanced A-B-B-A, exact paired sign-test, feature-matched HF boundary, and `gate_b_status` schema upgrade (its HF rows timed Alien from host PCM rather than feature-matched input).
 2. **Historical Hopper Target Gap vs External `.cu` Certification Snapshot:** The external read-only `.cu` certification snapshot (`../ref_cu_spec/certified_h100_sm90a.json`, SHA-256 `ae4d439ad797d3ef1a0710d0a077819b1423dff4b21aea467a73ad80b6abf21b`) records `W1 = 192.5 ms`, `W2 = 266.1 ms`, `W3 = 464.5 ms`, `W4 = 906.5 ms`.
@@ -37,7 +37,7 @@ Static PTX and pipeline inspection identifies five candidate optimization levers
 
 All upgrades preserve the exact public C11 ABI in `ext/ml/audio_gpu/audio_c_abi.aln` (`AgConfig` 64 B, `AudioArenaPlan` 256 B with digest over bytes `0..223`, `AgTranscribeReq` 120 B, `AgFeatureBenchReq` 80 B, **`AgTranscribeOut`** 80 B), exact Class 1b `!isfinite` fault propagation, exact Class 3 fatal-latch custody, and zero post-`READY` C-heap/CUDA allocations (Gate Z).
 
-### 3.1 Software-Pipelined Unrolled Decode MR-GEMV & Warp-Per-Row Fused LN (`lib/audio_gpu_ptx_decode_gemv.aln`)
+### 3.1 Software-Pipelined Unrolled Decode MR-GEMV & Warp-Per-Row Fused LN (`lib/ptx_models_mods/audio_gpu_ptx_decode_gemv.aln`)
 - **Upfront 5x-MLP Streaming Weight Loads (`W` only) & 3-Stage Pipelined `fc2`:** Fully unroll all 5 K-steps (`K=1280`) in `ag_dec_ln_gemv_mr_*`, `ag_dec_res_gemv_mr_*`, and `ag_lm_head_mr_*`, issuing all 5 `ld.global.cs.v4.u32` streaming weight loads upfront (5x memory-level parallelism, reusing dead LN registers).
   Fully unroll the 10-step `K=5120` loop in `ag_dec_fc2_mr_*` with a 3-stage software-pipelined ring buffer.
   Use `.cs` strictly on large weight matrices `W` and the LM-head table (never `.cs` on activations `X` or KV caches), preserving exact per-lane FMA accumulation order.
@@ -46,7 +46,7 @@ All upgrades preserve the exact public C11 ABI in `ext/ml/audio_gpu/audio_c_abi.
   - **Barrier Convergence (`synccheck`):** Warps `R..7` skip normalization and **all 8 warps unconditionally reach the single `bar.sync 0` BEFORE any `n >= N` early exit**, guaranteeing zero barrier divergence.
   - **Numerical Contract:** Changing from 256-thread strided accumulation to 32-lane warp-butterfly accumulation changes FP32 reduction order (not bit-identical to the prior build). We verify against an output-FP16-rounded FP32 reference oracle (`<= 1 ULP` in FP16 for normalized outputs, plus exact end-to-end 64/64 greedy token parity and Beam-5 token + bounded length-normalized score parity).
 
-### 3.2 Per-Kernel 128-bit Vectorization Contracts & Exact Launch Grids (`lib/audio_gpu_ptx_mel_conv.aln`, `lib/audio_gpu_ptx_decode_gemv.aln`, `ext/ml/audio_gpu/audio_pipeline.aln`)
+### 3.2 Per-Kernel 128-bit Vectorization Contracts & Exact Launch Grids (`lib/ptx_models_mods/audio_gpu_ptx_mel_conv.aln`, `lib/ptx_models_mods/audio_gpu_ptx_decode_gemv.aln`, `ext/ml/audio_gpu/audio_pipeline.aln`)
 All 6 vectorized kernels preserve exact 16-byte alignment (Whisper hidden/projection widths 1280, 2560, 3840, 5120, 51968 and `Dh=64` are exact multiples of 8 FP16 = 16 B), exact per-kernel existing semantics, and updated launch grids in `audio_pipeline.aln`:
 - `ag_layernorm_kernel_{0,1}`: 8 rows per 256-thread CTA (1 warp = 1 row of `D=1280`), 5x `ld.global.v4.u32` / `st.global.v4.u32` held as 20 packed-FP16 `u32` registers, 0 SMEM, 0 `bar.sync`, `vote.sync.any.pred` + lane-0 `atom.global.exch` fault reporting, consistent `rsqrt.approx.f32`.
   Clamp selection (`_0` = **unclamped**, `_1` = **clamped**) and residual-delta fusion (`p_del != 0`) are strictly **independent** across both variants (`audio_gpu_ptx_mel_conv.aln:541-688`, `audio_pipeline.aln:467,479,690,700`):
@@ -61,7 +61,7 @@ All 6 vectorized kernels preserve exact 16-byte alignment (Whisper hidden/projec
 - `ag_cross_kv_scatter_kernel`: 8-FP16 `v4.u32` per thread (8 vectors per `Dh=64` head, never crossing K/V boundary at 1280). Verified via **bit-exact** differential test (`0` differing bits). Launch grid: `cdiv(b * 480000, 256)` CTAs x `256` threads.
 - `ag_f16_to_f32_logits_kernel`: `ld.global.v4.u32` (8 FP16) -> 2x `st.global.v4.f32` (8 FP32, `51968` divisible by 8). Preserves exact existing semantics (`audio_gpu_ptx_decode_gemv.aln:479-491`): no `row_live` or fault parameter, widens FP16->FP32 preserving nonfinite bit semantics unchanged. Verified via **bit-exact** differential test (`0` differing bits). Launch grid: `cdiv(r_phys * 6496, 256)` CTAs x `256` threads.
 
-### 3.3 Bounds-Safe Software-Pipelined Flash-Decode & Architecture-Aware Adaptive Split-K (`lib/audio_gpu_ptx_flash_decode.aln`, `ext/ml/audio_gpu/audio_pipeline.aln`)
+### 3.3 Bounds-Safe Software-Pipelined Flash-Decode & Architecture-Aware Adaptive Split-K (`lib/ptx_models_mods/audio_gpu_ptx_flash_decode.aln`, `ext/ml/audio_gpu/audio_pipeline.aln`)
 - **L2-Friendly Cache Policy (No `.cs` on KV Cache):** Keep default `.ca` loads for both Cross-KV (shared across all 5 beams in `W2`) and Self-KV (re-read every step). Reserve `.cs` exclusively for streaming GEMV/LM-head weight reads in Section 3.1.
 - **Bounds-Safe 4x-Batched Block-of-4 Software Pipeline & 4-Warp/CTA Packing (`memcheck=0`):**
   - Pack 4 warps per 128-thread CTA in `ag_dec_cross_attn_splitk_kernel`, `ag_dec_self_attn_splitk_kernel`, and `ag_dec_splitk_merge_kernel` (doubling hardware SM warp occupancy from 32 to 64 warps/SM on A100 and H100).
@@ -71,11 +71,11 @@ All 6 vectorized kernels preserve exact 16-byte alignment (Whisper hidden/projec
 - **Adaptive Cross-Attention `split_k` by `R_phys` (Self-Attention `sk = 4` Unchanged):**
   - Compute `sk` via a single shared `cross-splitk-for-r` helper in `audio_pipeline.aln` (`sk = 32` for `R_phys <= 5`, `16` for `R_phys <= 8`, `8` for `R_phys > 8`) passed identically to BOTH `launch-cross-splitk!` and `launch-splitk-merge!` on both MR and general decoder paths (always `sk <= 32`, fitting within the unchanged pre-allocated `so`/`sml` arena).
 
-### 3.4 Hopper `sm_90a` FA3 & Ampere `sm_80` FA2 Interior-Tile Fast Paths (`lib/audio_gpu_ptx_fa3_sm90a.aln`, `lib/audio_gpu_ptx_fa2_sm80.aln`)
+### 3.4 Hopper `sm_90a` FA3 & Ampere `sm_80` FA2 Interior-Tile Fast Paths (`lib/ptx_models_mods/audio_gpu_ptx_fa3_sm90a.aln`, `lib/ptx_models_mods/audio_gpu_ptx_fa2_sm80.aln`)
 - **Hopper FA3 (`ag_fa3_sm90a_encoder_kernel`, `S = 1500, Bc = 128`):**
   - Constant interior-tile fast path applies **strictly to FA3**: for `t < 11` (`col_base <= 1280`, `col_base + 127 <= 1407 < 1500`), skip the 32 bounds comparisons (`setp.lt.s32 1500`) and 64 mask selects (`selp.f32`) while **keeping Class 1b `!isfinite` checks active on all 64 interior elements** (un-ANDed from bounds predicates). Execute the masked tail block strictly on `t = 11` (`cols 1408..1535`).
   - Tile-0 rescale skip: `%o0..%o31` are explicitly zero-initialized at the start of every persistent work item; on `t == 0`, skip the redundant `O *= 0` rescale loop while preserving identical first-tile softmax and fault state.
-  - **Strict Two-Sided Register-Pool & Gate P Invariants (NO `.maxnreg` Workaround):** Do NOT add `.maxnreg` (which `lib/gpu_verify_sm90a.aln:136-140` forbids alongside `setmaxnreg.dec`/`.inc`).
+  - **Strict Two-Sided Register-Pool & Gate P Invariants (NO `.maxnreg` Workaround):** Do NOT add `.maxnreg` (which `lib/ptx_mods/gpu_verify_sm90a.aln:136-140` forbids alongside `setmaxnreg.dec`/`.inc`).
     Require BOTH `ptxas` 12.8 AND `ptxas` 13.0 to compile the modified FA3 kernel spill-free (`0` stack, `0` spills) with exact `round_up_8(raw_regs) == 168` (`161 <= raw_regs <= 168`), zero `bra.uni`, `384` threads, and `114,752 B` dynamic SMEM.
     Keep exact `60` (`sm_80`) / `61` (`sm_90a`) entry counts, `--caps none` purity, every `lib/*.aln <= 2,000` LOC, and exact SASS thresholds (`>= 64 HMMA.168 + 11 LDGSTS` per `ag_fa2_sm80_{0,1}`; `>= 12 HGMMA + 3 UTMALDG + 2 USETMAXREG` in `ag_fa3_sm90a_encoder_kernel`).
     If either toolkit fails `round_up_8(raw_regs) == 168` or spills, retain the existing certified FA3 PTX path unchanged rather than landing the fast path.

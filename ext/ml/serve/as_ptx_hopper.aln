@@ -1,5 +1,5 @@
 ;;; ext/ml/serve/as_ptx_hopper.aln -- Pure-Alien (--caps none) Hopper sm_90a RS-mode BF16 WGMMA + TMA
-;;; AWQ W4A16 GEMM kernels for AlienServe (100% Pure-Alien GIR -> lib/ptx_emit_sm90a.aln).
+;;; AWQ W4A16 GEMM kernels for AlienServe (100% Pure-Alien GIR -> lib/ptx_mods/ptx_emit_sm90a.aln).
 ;;;
 ;;; Emits all 4 Hopper sm_90a RS-mode BF16 WGMMA + 2D-TMA kernels:
 ;;;   - k_awq_hopper_wgmma_bn64_16   (BM=16,  BN=64,  1 warpgroup = 128T, m64n16k16  RS BF16)

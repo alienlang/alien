@@ -1,6 +1,6 @@
 ;;; ext/ml/moe/moe_ptx_common.aln -- Shared Pure-Alien (--caps none) GIR helpers & FP8 quantization kernels for AlienMoE.
 ;;;
-;;; Zero raw PTX strings, zero .local. All ops compile through lib/ptx_emit_cabi.aln and verify
+;;; Zero raw PTX strings, zero .local. All ops compile through lib/ptx_mods/ptx_emit_cabi.aln and verify
 ;;; via ptx_emit_cabi_verify + ml.ptx_verify_o2 + ml.ptx_verify_isa.
 
 (module moe_ptx_common

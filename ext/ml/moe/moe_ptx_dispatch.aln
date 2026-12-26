@@ -1,6 +1,6 @@
 ;;; ext/ml/moe/moe_ptx_dispatch.aln -- Pure-Alien (--caps none) GIR -> PTX emitters for AlienMoE Zero-Atomic Dispatch.
 ;;;
-;;; Emits all 7 zero-atomic deterministic chunked dispatch kernels via lib/ptx_emit_cabi.aln (zero raw PTX strings):
+;;; Emits all 7 zero-atomic deterministic chunked dispatch kernels via lib/ptx_mods/ptx_emit_cabi.aln (zero raw PTX strings):
 ;;;   1. amoe_dispatch_c1_kernel        2. amoe_dispatch_s1_hist_kernel
 ;;;   3. amoe_dispatch_s2a_scan_kernel  4. amoe_dispatch_s2b_merge_kernel
 ;;;   5. amoe_dispatch_s2c_offsets_kernel 6. amoe_dispatch_s2d_tilemap_kernel

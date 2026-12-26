@@ -2307,7 +2307,7 @@
   (let* ((gif (module-text wt "gif_checked")) (cbor (module-text wt "cbor_checked")) (wasm (module-text wt "wasm_checked")) (mark "lib/TOPIC-FOLDERS")
          (weak (replace-once cbor "(u8-vec-ref buf i) 0)" "(u8-vec-ref buf i) 1)"))
          (gf (mp/flat-path "lib/gif_checked.aln")) (gt "lib/trial_mods/gif_checked.aln") (cf (mp/flat-path "lib/cbor_checked.aln")) (ct "lib/trial_mods/cbor_checked.aln")
-         (wf (mp/flat-path "lib/wasm_checked.aln")) (wt1 "lib/trial_mods/wasm_checked.aln") (ef (mp/flat-path "lib/dw_gpu_engine_ptx_agg_a.aln")) (emit (module-text wt "dw_gpu_engine_ptx_agg_a"))
+         (wf (mp/flat-path "lib/wasm_checked.aln")) (wt1 "lib/trial_mods/wasm_checked.aln") (ef (mp/flat-path "lib/ptx_dw_mods/dw_gpu_engine_ptx_agg_a.aln")) (emit (module-text wt "dw_gpu_engine_ptx_agg_a"))
          ;; Start flat whatever the checkout does, so that the cases do not depend on a later wave. The move tool rewrites the
          ;; paths above, hence flat-path.
          (flat (layout-commit wt base (list (cons (mp/locate wt gf) nil) (cons (mp/locate wt cf) nil) (cons (mp/locate wt wf) nil) (cons (mp/locate wt ef) nil) (cons ef emit) (cons gf gif) (cons cf cbor) (cons wf wasm))))

@@ -2,7 +2,7 @@
 ;;; tests/ml/llm/m35_vlm_cuda_pure_aln_test.aln -- Wave 3C (P2-W10) Pure-Alien AlienVLM CUDA test suite.
 ;;;
 ;;; Verifies:
-;;;   1. --caps none purity on all 9 lib/vlm_ptx_*.aln modules + ext/ml/vlm/vlm_json_strict.aln.
+;;;   1. --caps none purity on all 9 lib/ptx_models_mods/vlm_ptx_*.aln modules + ext/ml/vlm/vlm_json_strict.aln.
 ;;;   2. All 41 emitted PTX kernels (38 sm_80 PTX 7.0 + 3 sm_90a PTX 8.5) structurally:
 ;;;      zero .local, zero bra.uni, zero %pm0/%pm1, exact .visible .entry names,
 ;;;      mma.sync.aligned.m16n8k16, ldmatrix.x4{.trans}, cp.async.cg, wgmma.mma_async,
@@ -365,9 +365,9 @@
       (check! "zero nvcc in ext/ml/vlm/Makefile" (equal (s/trim (at nvcc-h 1)) "")))
     ;; 2. --caps none purity on all 9 PTX emitters + vlm_json_strict
     (check-caps-none alien
-      (list "lib/vlm_ptx_preproc.aln" "lib/vlm_ptx_ops.aln" "lib/vlm_ptx_rope.aln"
-            "lib/vlm_ptx_flash.aln" "lib/vlm_ptx_siglip_flash.aln" "lib/vlm_ptx_decode.aln"
-            "lib/vlm_ptx_sampler.aln" "lib/vlm_ptx_sm90.aln" "lib/vlm_ptx_all.aln"
+      (list "lib/ptx_models_mods/vlm_ptx_preproc.aln" "lib/ptx_models_mods/vlm_ptx_ops.aln" "lib/ptx_models_mods/vlm_ptx_rope.aln"
+            "lib/ptx_models_mods/vlm_ptx_flash.aln" "lib/ptx_models_mods/vlm_ptx_siglip_flash.aln" "lib/ptx_models_mods/vlm_ptx_decode.aln"
+            "lib/ptx_models_mods/vlm_ptx_sampler.aln" "lib/ptx_models_mods/vlm_ptx_sm90.aln" "lib/ptx_models_mods/vlm_ptx_all.aln"
             "ext/ml/vlm/vlm_json_strict.aln"))
     ;; 3. Emit & structurally verify all 41 PTX kernels (38 sm_80 + 3 sm_90a)
     (let* ((p80 (sh/path-join dir "vlm_sm80.ptx"))

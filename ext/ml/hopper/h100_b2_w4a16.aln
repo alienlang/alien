@@ -2,7 +2,7 @@
 ;;;
 ;;; 100% pure (--caps none, zero effects, zero !dyn, zero raw PTX strings). Emits one PTX 8.5 /
 ;;; sm_90a module containing all 5 zero-spill Hopper W4A16 (INT4, group_size=128, signed q in
-;;; [-8, +7]) BF16 kernels via lib/ptx_emit_cabi.aln (zero .local, zero bra.uni):
+;;; [-8, +7]) BF16 kernels via lib/ptx_mods/ptx_emit_cabi.aln (zero .local, zero bra.uni):
 ;;;   * k_h100_w4a16_gemv_128b_bf16_m1 / _m2 (128T, 8 CTAs/SM, zero-SMEM zero-barrier LDG.128)
 ;;;   * k_h100_w4a16_tc_gemm_bf16_bm1 / _bm2 (128T, 4 CTAs/SM, 4-way K-split m16n8k16 TC GEMM)
 ;;;   * k_h100_w4a16_dequant_bf16            (256T, 4 CTAs/SM, 64-bit vectorized STG.128)

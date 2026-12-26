@@ -1,6 +1,6 @@
 ;;; ext/ml/moe/moe_ptx_router.aln -- Pure-Alien (--caps none) GIR -> PTX emitters for AlienMoE Top-K Router & Aux-Loss.
 ;;;
-;;; Emits 3 sm_80/sm_90a zero-spill kernels via lib/ptx_emit_cabi.aln (zero raw PTX strings, zero .local):
+;;; Emits 3 sm_80/sm_90a zero-spill kernels via lib/ptx_mods/ptx_emit_cabi.aln (zero raw PTX strings, zero .local):
 ;;;   1. amoe_router_topk_kernel (Softmax + DeepSeek-V3 Sigmoid/Bias Group-Limited Top-K)
 ;;;   2. amoe_aux_loss_part_kernel (FP64 partial expert probability sums)
 ;;;   3. amoe_aux_loss_finalize_kernel (FP64 load-balance auxiliary loss reduction)

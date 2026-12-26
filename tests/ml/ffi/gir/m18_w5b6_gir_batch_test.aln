@@ -1,7 +1,7 @@
 #!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/ml/ffi
 ;;; tests/ml/ffi/gir/m18_w5b6_gir_batch_test.aln -- Wave 5B-6 Pure-Alien GIR 9-emitter batch parity & ptxas gate.
 ;;;
-;;; Verifies all 9 emitters converted to 100% Pure-Alien structured GIR (lib/ptx_emit_cabi.aln):
+;;; Verifies all 9 emitters converted to 100% Pure-Alien structured GIR (lib/ptx_mods/ptx_emit_cabi.aln):
 ;;;   * ext/ml/kernels/emit_sm90a_wgmma_fb_gemm.aln (5x2 = 10 entries in SM89/SM80 FB PTX)
 ;;;   * ext/ml/kernels/emit_sm90a_wgmma_fb_attn.aln (12x2 = 24 entries in SM89/SM80 FB PTX)
 ;;;   * ext/ml/hopper/h100_b2_moe.aln + h100_b2_moe_perm.aln (11 entries in h100_b2_moe.ptx)

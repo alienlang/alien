@@ -3,7 +3,7 @@
 ;;;
 ;;; Verifies:
 ;;; 1. Zero .cu/.cuh files remain in ext/ml/diffusion/, zero nvcc/libcudart in Makefile.
-;;; 2. All 11 PTX emitter modules in lib/diffusion_ptx_*.aln are --caps none pure, zero bra.uni/.local/%pm0/%pm1.
+;;; 2. All 11 PTX emitter modules in lib/ptx_models_mods/diffusion_ptx_*.aln are --caps none pure, zero bra.uni/.local/%pm0/%pm1.
 ;;; 3. All 67 kernels compile with 0 bytes stack frame & 0 spills under ptxas -O3 (when ptxas is available).
 ;;; 4. Pure-Alien libalien_diffusion_cuda.so links cleanly with exact 19 ad_* symbols, DF_1_NODELETE, zero libcudart.
 ;;; 5. Live C11 ABI + mock CUDA Driver + mock cuBLASLt test exercises ad_validate_slab_plan, ad_validate_schedule,
@@ -496,10 +496,10 @@
     (check! "libalien_diffusion_cuda.so uses driver API only"
       (fx<= (count-sub mk "cudart" 0 0) 1))
     (check-caps-none alien
-      (list "lib/diffusion_ptx_norm.aln" "lib/diffusion_ptx_ops.aln" "lib/diffusion_ptx_sched.aln"
-            "lib/diffusion_ptx_text.aln" "lib/diffusion_ptx_vae.aln" "lib/diffusion_ptx_vae2.aln"
-            "lib/diffusion_ptx_flash.aln" "lib/diffusion_ptx_flash_d128.aln" "lib/diffusion_ptx_sm90.aln"
-            "lib/diffusion_ptx_sm90_d72.aln" "lib/diffusion_ptx_all.aln"
+      (list "lib/ptx_models_mods/diffusion_ptx_norm.aln" "lib/ptx_models_mods/diffusion_ptx_ops.aln" "lib/ptx_models_mods/diffusion_ptx_sched.aln"
+            "lib/ptx_models_mods/diffusion_ptx_text.aln" "lib/ptx_models_mods/diffusion_ptx_vae.aln" "lib/ptx_models_mods/diffusion_ptx_vae2.aln"
+            "lib/ptx_models_mods/diffusion_ptx_flash.aln" "lib/ptx_models_mods/diffusion_ptx_flash_d128.aln" "lib/ptx_models_mods/diffusion_ptx_sm90.aln"
+            "lib/ptx_models_mods/diffusion_ptx_sm90_d72.aln" "lib/ptx_models_mods/diffusion_ptx_all.aln"
             "ext/ml/diffusion/ad_json_strict.aln"))
     (check! "core PTX has 38 entries" (fx= (count-sub p1 ".visible .entry " 0 0) 38))
     (check! "vae_text PTX has 20 entries" (fx= (count-sub p2 ".visible .entry " 0 0) 20))

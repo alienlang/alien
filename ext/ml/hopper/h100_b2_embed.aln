@@ -1,7 +1,7 @@
 ;;; ext/ml/hopper/h100_b2_embed.aln -- Pure-Alien GIR Hopper sm_90a Batch 2 Embed + QKV RoPE D=64 PTX 8.5.
 ;;;
 ;;; 100% pure (--caps none, zero raw PTX strings, zero .local, zero bra.uni). Emits ONE PTX 8.5 / sm_90a
-;;; module containing all 7 Hopper Batch 2 Embed + RoPE kernels via lib/ptx_emit_cabi.aln GIR:
+;;; module containing all 7 Hopper Batch 2 Embed + RoPE kernels via lib/ptx_mods/ptx_emit_cabi.aln GIR:
 ;;;   * k_h100_embed_validate_cu
 ;;;   * k_h100_embed_pool_l2norm_bf16
 ;;;   * k_h100_qkv_rope_d64_bf16
@@ -296,7 +296,7 @@
         4)))
 
   ;; Returns complete PTX 8.5 sm_90a module containing all 7 Batch 2 Embed + QKV RoPE kernels
-  ;; (100% Pure-Alien typed GIR via lib/ptx_emit_cabi.aln, verified by verify-cabi-ptx).
+  ;; (100% Pure-Alien typed GIR via lib/ptx_mods/ptx_emit_cabi.aln, verified by verify-cabi-ptx).
   (def h100-b2-embed-ptx () -> str
     (let ((r (cg/emit-cabi-module-ver 'sm_90a "8.5"
                (list (build-validate-cu)

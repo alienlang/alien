@@ -18,22 +18,22 @@ LEAF_TARGET ?= $(if $(filter Darwin,$(shell uname -s)),aarch64-apple-darwin,$(if
 LEAF_BUILD = "$(ALIEN)" --alien-s --hidden --allow-fp-simd -O2 --verify-ir --target "$(LEAF_TARGET)" --file $(LEAF_SRC) --out-obj
 
 ENGINE_ALN := dw_cuda_ffi.aln dw_state.aln dw_ops_rel.aln dw_ops_vec.aln dw_ffi_reg.aln dw_engine.aln
-PTX_ALN := $(ALIEN_LIB_DIR)/dw_gpu_engine_ptx_core.aln \
-           $(ALIEN_LIB_DIR)/dw_gpu_engine_ptx_filter.aln \
-           $(ALIEN_LIB_DIR)/dw_gpu_engine_ptx_filter_lb.aln \
-           $(ALIEN_LIB_DIR)/dw_gpu_engine_ptx_sort_prep.aln \
-           $(ALIEN_LIB_DIR)/dw_gpu_engine_ptx_sort_radix.aln \
-           $(ALIEN_LIB_DIR)/dw_gpu_engine_ptx_join.aln \
-           $(ALIEN_LIB_DIR)/dw_gpu_engine_ptx_join_b.aln \
-           $(ALIEN_LIB_DIR)/dw_gpu_engine_ptx_agg_a.aln \
-           $(ALIEN_LIB_DIR)/dw_gpu_engine_ptx_agg_q6.aln \
-           $(ALIEN_LIB_DIR)/dw_gpu_engine_ptx_q6.aln \
-           $(ALIEN_LIB_DIR)/dw_gpu_engine_ptx_vec_score.aln \
-           $(ALIEN_LIB_DIR)/dw_gpu_engine_ptx_vec_merge.aln \
-           $(ALIEN_LIB_DIR)/dw_gpu_engine_ptx_ivf.aln \
-           $(ALIEN_LIB_DIR)/dw_gpu_engine_ptx_graph.aln \
-           $(ALIEN_LIB_DIR)/dw_gpu_engine_ptx_graph_b.aln \
-           $(ALIEN_LIB_DIR)/dw_gpu_engine_ptx_all.aln
+PTX_ALN := $(ALIEN_LIB_DIR)/ptx_dw_mods/dw_gpu_engine_ptx_core.aln \
+           $(ALIEN_LIB_DIR)/ptx_dw_mods/dw_gpu_engine_ptx_filter.aln \
+           $(ALIEN_LIB_DIR)/ptx_dw_mods/dw_gpu_engine_ptx_filter_lb.aln \
+           $(ALIEN_LIB_DIR)/ptx_dw_mods/dw_gpu_engine_ptx_sort_prep.aln \
+           $(ALIEN_LIB_DIR)/ptx_dw_mods/dw_gpu_engine_ptx_sort_radix.aln \
+           $(ALIEN_LIB_DIR)/ptx_dw_mods/dw_gpu_engine_ptx_join.aln \
+           $(ALIEN_LIB_DIR)/ptx_dw_mods/dw_gpu_engine_ptx_join_b.aln \
+           $(ALIEN_LIB_DIR)/ptx_dw_mods/dw_gpu_engine_ptx_agg_a.aln \
+           $(ALIEN_LIB_DIR)/ptx_dw_mods/dw_gpu_engine_ptx_agg_q6.aln \
+           $(ALIEN_LIB_DIR)/ptx_dw_mods/dw_gpu_engine_ptx_q6.aln \
+           $(ALIEN_LIB_DIR)/ptx_dw_mods/dw_gpu_engine_ptx_vec_score.aln \
+           $(ALIEN_LIB_DIR)/ptx_dw_mods/dw_gpu_engine_ptx_vec_merge.aln \
+           $(ALIEN_LIB_DIR)/ptx_dw_mods/dw_gpu_engine_ptx_ivf.aln \
+           $(ALIEN_LIB_DIR)/ptx_dw_mods/dw_gpu_engine_ptx_graph.aln \
+           $(ALIEN_LIB_DIR)/ptx_dw_mods/dw_gpu_engine_ptx_graph_b.aln \
+           $(ALIEN_LIB_DIR)/ptx_dw_mods/dw_gpu_engine_ptx_all.aln
 HEADERS := alien_dw_gpu_cuda.h dw_abi_types.h dw_arena_manifest.h dw_guards.h
 
 .PHONY: all line-gate c11-check host-test aln-test aln-ffi-check spill-gate lean-gate lib-cuda aln-ffi-build run-aln-ffi live-test gate-z sanitize clean

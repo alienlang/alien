@@ -1,7 +1,7 @@
 ;;; ext/ml/hopper/h100_b2_embed_fa_ops.aln -- Pure-Alien GIR Hopper sm_90a WGMMA Varlen FA sub-emitters.
 ;;;
 ;;; 100% pure (--caps none, zero raw PTX strings, zero .local, zero bra.uni). Emits typed GIR
-;;; statements via lib/ptx_emit_cabi.aln for k_h100_embed_varlen_fa_bf16_{d64,d128}_c{0,1}:
+;;; statements via lib/ptx_mods/ptx_emit_cabi.aln for k_h100_embed_varlen_fa_bf16_{d64,d128}_c{0,1}:
 ;;;   * fail-closed entry traps, cu_seqlens validation (d_bad or CTA bar.red.or), NaN fill
 ;;;   * stride-incremented SW128 cp.async.cg (L2::128B for D=64, L2::256B for D=128) + scalar fallback
 ;;;   * causal diagonal CTA-wide bar.red.or non-finite V check + in-place sV sanitization for bit-exact prefix WGMMA

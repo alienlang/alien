@@ -1,6 +1,6 @@
 ;;; ext/ml/moe/moe_ptx_sm80_bf16.aln -- Pure-Alien (--caps none) sm_80 BF16 Tensor Core MoE Grouped-GEMM & Shared-Expert kernels.
 ;;;
-;;; Emits 8 sm_80/sm_90a zero-spill Tensor Core kernels via lib/ptx_emit_cabi.aln (zero raw PTX strings):
+;;; Emits 8 sm_80/sm_90a zero-spill Tensor Core kernels via lib/ptx_mods/ptx_emit_cabi.aln (zero raw PTX strings):
 ;;;   1. amoe_shared_bf16_gu_kernel               2. amoe_shared_bf16_dn_kernel
 ;;;   3. amoe_sm80_bf16_gate_up_tm16_g0_kernel    4. amoe_sm80_bf16_gate_up_tm16_g1_kernel
 ;;;   5. amoe_sm80_bf16_down_tm16_p0_kernel       6. amoe_sm80_bf16_down_tm16_p1_kernel

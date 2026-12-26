@@ -1,6 +1,6 @@
 ;;; ext/ml/vlm/test_vlm_sm90_ptx.aln -- Pure-Alien Driver-API Hopper sm_90a FA3 + FP8 Numerical Oracle.
 ;;;
-;;; Zero nvcc, zero libcudart, zero .cu/.cuh. Exercises emitted PTX 8.5 kernels from lib/vlm_ptx_sm90.aln
+;;; Zero nvcc, zero libcudart, zero .cu/.cuh. Exercises emitted PTX 8.5 kernels from lib/ptx_models_mods/vlm_ptx_sm90.aln
 ;;; (k_vlm_sm90_fa3_varlen_bf16_d128, k_vlm_bf16_to_fp8_rowwise, k_vlm_decode_gemv_fp8) against
 ;;; sm_80 baselines (k_vlm_flash_varlen_bf16_d128, k_vlm_decode_gemv_bf16) on NVIDIA H100 (sm_90 / cc 9.x).
 ;;; Exits cleanly with code 77 ([SKIP]) on non-Hopper GPUs.

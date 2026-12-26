@@ -11,12 +11,12 @@ BUILD_DIR      ?= build
 HOST_BUILD_DIR ?= ../../../build/ml-diffusion-host
 HOST_ABS       := $(abspath $(HOST_BUILD_DIR))
 
-AD_PTX_SRCS := $(ALIEN_LIB)/common_util.aln $(ALIEN_LIB)/diffusion_ptx_all.aln \
-               $(ALIEN_LIB)/diffusion_ptx_norm.aln $(ALIEN_LIB)/diffusion_ptx_ops.aln \
-               $(ALIEN_LIB)/diffusion_ptx_sched.aln $(ALIEN_LIB)/diffusion_ptx_text.aln \
-               $(ALIEN_LIB)/diffusion_ptx_vae.aln $(ALIEN_LIB)/diffusion_ptx_vae2.aln \
-               $(ALIEN_LIB)/diffusion_ptx_flash.aln $(ALIEN_LIB)/diffusion_ptx_flash_d128.aln \
-               $(ALIEN_LIB)/diffusion_ptx_sm90.aln $(ALIEN_LIB)/diffusion_ptx_sm90_d72.aln \
+AD_PTX_SRCS := $(ALIEN_LIB)/common_util.aln $(ALIEN_LIB)/ptx_models_mods/diffusion_ptx_all.aln \
+               $(ALIEN_LIB)/ptx_models_mods/diffusion_ptx_norm.aln $(ALIEN_LIB)/ptx_models_mods/diffusion_ptx_ops.aln \
+               $(ALIEN_LIB)/ptx_models_mods/diffusion_ptx_sched.aln $(ALIEN_LIB)/ptx_models_mods/diffusion_ptx_text.aln \
+               $(ALIEN_LIB)/ptx_models_mods/diffusion_ptx_vae.aln $(ALIEN_LIB)/ptx_models_mods/diffusion_ptx_vae2.aln \
+               $(ALIEN_LIB)/ptx_models_mods/diffusion_ptx_flash.aln $(ALIEN_LIB)/ptx_models_mods/diffusion_ptx_flash_d128.aln \
+               $(ALIEN_LIB)/ptx_models_mods/diffusion_ptx_sm90.aln $(ALIEN_LIB)/ptx_models_mods/diffusion_ptx_sm90_d72.aln \
                $(ALIEN_LIB)/ml/ptx_mods/ae_ptx_common.aln $(ALIEN_LIB)/ml/cuda_ptx_util.aln \
                $(ALIEN_LIB)/ml/cuda_ops_mods/cuda_hopper_sm90a_isa.aln
 
