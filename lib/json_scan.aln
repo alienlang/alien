@@ -75,9 +75,8 @@
          0))
       ((fx<= b 244)
        (if (fx< (fx+ i 3) hi)
-         (let ((b1 (byte s (fx+ i 1)))
-               (w23 (bytes-u16-at s (fx+ i 2))))
-           (if (and (fx= (fxand w23 49344) 32896)
+         (let* ((w (bytes-u32-at s i)) (b1 (fxand (fxshr w 8) 255)))
+           (if (and (fx= (fxand (fxshr w 16) 49344) 32896)
                     (fx>= b1 (if (fx= b 240) 144 128))
                     (fx<= b1 (if (fx= b 244) 143 191)))
              4
@@ -192,24 +191,37 @@
         ((fx= hi sn) (scan-utf8-full s i sn))
         (t (scan-utf8-slice s i hi)))))
 
-  ;; Non-acyclic worker for valid-utf8-range-p (1 copy across exported and internal callers).
+  ;; Non-acyclic worker for valid-utf8-range-p (1 copy across exported and internal callers). Spans up to 16 bytes
+  ;; first try overlapping in-bounds loads, which settle every ASCII span without entering the scanner.
   (def- valid-utf8-range-impl ((s str) (i i64) (end i64)) -> bool
     (cond
       ((fx< (len s) 0) (valid-utf8-range-impl s i end))
       ((or (fx< i 0) (fx> i end) (fx> end (len s))) nil)
-      ((fx= i end) t)
-      ((and (fx= (fx- end i) 1) (fx< (byte s i) 128)) t)
-      ((and (fx= (fx- end i) 4) (fx= (fxand (bytes-u32-at s i) 2155905152) 0)) t)
-      (t (fx= (scan-utf8 s i end) end))))
+      (t
+       (let* ((k (fx- end i))
+              (ascii (cond
+                       ((fx= k 0) t)
+                       ((fx< k 4)
+                        (fx< (fxor (byte s i)
+                                   (fxor (byte s (fx- end 1)) (byte s (fxshr (fx+ i (fx- end 1)) 1)))) 128))
+                       ((fx<= k 8)
+                        (fx= (fxand (fxor (bytes-u32-at s i) (bytes-u32-at s (fx- end 4))) 2155905152) 0))
+                       ((fx<= k 16)
+                        (u64= (u64-and (u64-or (bytes-u64-at s i) (bytes-u64-at s (fx- end 8))) (swar8-msb)) 0))
+                       (t nil))))
+         (if ascii t (fx= (scan-utf8 s i end) end))))))
 
   ;; Fast path for short ASCII fields, rejecting negative, reversed, wrapped, or out-of-bounds spans without raising.
   (def valid-utf8-range-p ((s str) (i i64) (end i64)) -> bool
     (valid-utf8-range-impl s i end))
 
+  ;; Whole-string UTF-8 check above the short-load sizes.
+  (def- valid-utf8-long ((s str) (n i64)) -> bool (fx= (scan-utf8-full s 0 n) n))
+
   ;; Returns t iff the entire byte string s is valid RFC 3629 UTF-8.
   (def valid-utf8-p ((s str)) -> bool
     (let ((n (len s)))
-      (if (fx< n 16) (valid-utf8-range-impl s 0 n) (fx= (scan-utf8-full s 0 n) n))))
+      (if (fx<= n 16) (valid-utf8-range-impl s 0 n) (valid-utf8-long s n))))
 
   ;; Emits '.' followed by 1..6 trimmed fractional digits of r in 1..999999 with 0 idiv (1-push u56 for 6d).
   (def- push-frac6! ((out !strbuf) (r i64)) -> !strbuf
@@ -275,13 +287,14 @@
   ;; Decode four hex digits s[i..i+4) as a 16-bit code unit, or -1 if out of range or invalid.
   (def- jv-hex4 ((s str) (i i64) (n i64)) -> i64
     (if (fx> (fx+ i 4) n) -1
-      (let ((h0 (jv-hex (byte s i))) (h1 (jv-hex (byte s (fx+ i 1))))
-            (h2 (jv-hex (byte s (fx+ i 2)))) (h3 (jv-hex (byte s (fx+ i 3)))))
-        (if (or (fx< h0 0) (fx< h1 0) (fx< h2 0) (fx< h3 0)) -1
+      (let* ((w (bytes-u32-at s i))
+             (h0 (jv-hex (fxand w 255))) (h1 (jv-hex (fxand (fxshr w 8) 255)))
+             (h2 (jv-hex (fxand (fxshr w 16) 255))) (h3 (jv-hex (fxshr w 24))))
+        (if (fx< (fxor h0 (fxor h1 (fxor h2 h3))) 0) -1
           (fxor (fxshl h0 12) (fxor (fxshl h1 8) (fxor (fxshl h2 4) h3)))))))
 
   ;; Validate a JSON string starting at the byte AFTER the opening '"'; returns index past closing '"' or -1.
-  ;; Enforces RFC 8259 escapes, strict UTF-16 surrogate pairs, and RFC 3629 UTF-8 via scan-plain/utf8-step.
+  ;; Enforces RFC 8259 escapes, strict UTF-16 surrogate pairs, and RFC 3629 UTF-8 via scan-plain, which stops on a non-ASCII byte only when that scalar is invalid.
   (def- jv-str ((s str) (i i64) (n i64)) -> i64
     (let ((j (scan-plain s i n)))
       (if (fx>= j n) -1
@@ -299,14 +312,13 @@
                       (cond
                         ((fx< u1 0) -1)
                         ((and (fx>= u1 55296) (fx<= u1 56319))
-                         (if (and (fx<= (fx+ j 12) n) (fx= (byte s (fx+ j 6)) 92) (fx= (byte s (fx+ j 7)) 117))
+                         (if (and (fx<= (fx+ j 12) n) (fx= (bytes-u16-at s (fx+ j 6)) 30044))
                            (let ((u2 (jv-hex4 s (fx+ j 8) n)))
                              (if (and (fx>= u2 56320) (fx<= u2 57343)) (jv-str s (fx+ j 12) n) -1))
                            -1))
                         ((and (fx>= u1 56320) (fx<= u1 57343)) -1)
                         (t (jv-str s (fx+ j 6) n)))))
                    (t -1)))))
-            ((fx>= b 128) (let ((k (utf8-step s j n b))) (if (fx= k 0) -1 (jv-str s (fx+ j k) n))))
             (t -1))))))
 
   ;; Advance past ASCII decimal digits [0-9] starting at i.
@@ -314,6 +326,8 @@
     (if (and (fx< i n) (let ((b (byte s i))) (and (fx>= b 48) (fx<= b 57)))) (jv-digits s (fx+ i 1) n) i))
 
   ;; Validate a strict RFC 8259 number at start (matching json/json-parse: <= 4300 int digits, finite f64).
+  ;; A fraction or exponent needs no f64 parse when integer digits plus a two-digit exponent's worst case (99)
+  ;; stay at or below 308, because the magnitude is then below 10^308; every other shape keeps the exact parse.
   (def- jv-num ((s str) (start i64) (n i64)) -> i64
     (let* ((i0 (if (and (fx< start n) (fx= (byte s start) 45)) (fx+ start 1) start)))
       (if (fx>= i0 n) -1
@@ -325,7 +339,7 @@
             (let* ((has-frac (and (fx< i1 n) (fx= (byte s i1) 46)))
                    (i2 (if has-frac (jv-digits s (fx+ i1 1) n) i1)))
               (if (and has-frac (fx= i2 (fx+ i1 1))) -1
-                (let* ((has-exp (and (fx< i2 n) (let ((eb (byte s i2))) (or (fx= eb 101) (fx= eb 69)))))
+                (let* ((has-exp (and (fx< i2 n) (fx= (fxor (byte s i2) 32) 101)))
                        (es (if has-exp
                              (let ((e1 (fx+ i2 1)))
                                (if (and (fx< e1 n) (let ((sb (byte s e1))) (or (fx= sb 43) (fx= sb 45)))) (fx+ e1 1) e1))
@@ -333,11 +347,10 @@
                        (i3 (if has-exp (jv-digits s es n) i2)))
                   (cond
                     ((and has-exp (fx= i3 es)) -1)
-                    ((or has-frac has-exp)
-                     (let* ((fv (f64 (sub s start i3))) (d (f64- fv fv)))
-                       (if (f64= d d) i3 -1)))
-                    ((fx> (fx- i1 i0) 4300) -1)
-                    (t i3))))))))))
+                    ((fx= i3 i1) (if (fx> (fx- i1 i0) 4300) -1 i3))
+                    ((fx<= (fx+ (fx- i1 i0) (if has-exp (if (fx<= (fx- i3 es) 2) 99 1000) 0)) 308) i3)
+                    (t (let* ((fv (f64 (sub s start i3))) (d (f64- fv fv)))
+                         (if (f64= d d) i3 -1))))))))))))
 
   ;; Validate object key string + optional ws + ':' starting at quote index qp; returns index after ':' or -1.
   (def- jv-key ((s str) (qp i64) (n i64)) -> i64
@@ -356,24 +369,19 @@
           (let ((b (byte s p0)))
             (cond
               ((fx= b 34) (let ((nx (jv-str s (fx+ p0 1) n))) (if (fx< nx 0) nil (jv-vm s nx n depth 1 stk))))
-              ((fx= b 123)
+              ((or (fx= b 123) (fx= b 91))
                (if (fx>= depth 128) nil
                  (let ((p1 (jv-ws s (fx+ p0 1) n)))
                    (cond
                      ((fx>= p1 n) nil)
-                     ((fx= (byte s p1) 125) (jv-vm s (fx+ p1 1) n depth 1 stk))
+                     ((fx= (byte s p1) (fx+ b 2)) (jv-vm s (fx+ p1 1) n depth 1 stk))
+                     ((fx= b 91) (jv-vm s p1 n (fx+ depth 1) 0 (cons 0 stk)))
                      (t (let ((vp (jv-key s p1 n)))
                           (if (fx< vp 0) nil (jv-vm s vp n (fx+ depth 1) 0 (cons 1 stk)))))))))
-              ((fx= b 91)
-               (if (fx>= depth 128) nil
-                 (let ((p1 (jv-ws s (fx+ p0 1) n)))
-                   (cond
-                     ((fx>= p1 n) nil)
-                     ((fx= (byte s p1) 93) (jv-vm s (fx+ p1 1) n depth 1 stk))
-                     (t (jv-vm s p1 n (fx+ depth 1) 0 (cons 0 stk)))))))
-              ((and (fx= b 116) (fx<= (fx+ p0 4) n) (string-eq-at s p0 "true")) (jv-vm s (fx+ p0 4) n depth 1 stk))
-              ((and (fx= b 102) (fx<= (fx+ p0 5) n) (string-eq-at s p0 "false")) (jv-vm s (fx+ p0 5) n depth 1 stk))
-              ((and (fx= b 110) (fx<= (fx+ p0 4) n) (string-eq-at s p0 "null")) (jv-vm s (fx+ p0 4) n depth 1 stk))
+              ((and (or (fx= b 116) (fx= b 110)) (fx<= (fx+ p0 4) n)
+                    (fx= (bytes-u32-at s p0) (if (fx= b 116) 1702195828 1819047278)))
+               (jv-vm s (fx+ p0 4) n depth 1 stk))
+              ((and (fx= b 102) (fx<= (fx+ p0 5) n) (fx= (bytes-u32-at s (fx+ p0 1)) 1702063201)) (jv-vm s (fx+ p0 5) n depth 1 stk))
               ((or (fx= b 45) (and (fx>= b 48) (fx<= b 57)))
                (let ((nx (jv-num s p0 n))) (if (fx< nx 0) nil (jv-vm s nx n depth 1 stk))))
               (t nil)))))
@@ -381,18 +389,14 @@
         (cond
           ((null stk) (fx= j n))
           ((fx>= j n) nil)
-          ((fx= (car stk) 0)
-           (let ((b (byte s j)))
-             (cond ((fx= b 93) (jv-vm s (fx+ j 1) n (fx- depth 1) 1 (cdr stk)))
-                   ((fx= b 44) (jv-vm s (fx+ j 1) n depth 0 stk)) (t nil))))
           (t
-           (let ((b (byte s j)))
+           (let ((b (byte s j)) (arr (fx= (car stk) 0)))
              (cond
-               ((fx= b 125) (jv-vm s (fx+ j 1) n (fx- depth 1) 1 (cdr stk)))
-               ((fx= b 44)
-                (let ((vp (jv-key s (jv-ws s (fx+ j 1) n) n)))
-                  (if (fx< vp 0) nil (jv-vm s vp n depth 0 stk))))
-               (t nil))))))))
+               ((fx= b (if arr 93 125)) (jv-vm s (fx+ j 1) n (fx- depth 1) 1 (cdr stk)))
+               ((not (fx= b 44)) nil)
+               (arr (jv-vm s (fx+ j 1) n depth 0 stk))
+               (t (let ((vp (jv-key s (jv-ws s (fx+ j 1) n) n)))
+                    (if (fx< vp 0) nil (jv-vm s vp n depth 0 stk)))))))))))
 
   ;; Zero-AST-allocation strict RFC 8259 JSON validator (exact parity with json/json-parse: depth <= 128,
   ;; integer literals <= 4300 digits, finite f64 numbers, strict UTF-8 and UTF-16 surrogate pairs, O(1) stack).
