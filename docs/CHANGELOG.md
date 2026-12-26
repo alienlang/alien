@@ -31,6 +31,23 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   AIR before tree shaking, checks slab release operands and old-space mapping, and tests rejection of missing rewrite
   anchors and unauthorized entries into escape consumers. New COFF controls cover unwind code offsets, the 255-byte
   prologue cap, REL32 trailing counts, relocation targets, duplicate labels, and mutated unwind and relocation records.
+- Ported the [DiT-XL/2-256 checkpoint converter](../bench/ml/diffusion/convert_dit_safetensors.aln) from Python
+  (`108 -> 0` LOC Python) to pure Alien (`convert_dit_safetensors_core.aln` with `--caps none` and syscall-native
+  runner `convert_dit_safetensors.aln`). It parses modern PyTorch ZIP/ZIP64 and legacy 5-pickle `.bin` checkpoints
+  via a strict allowlisted `weights_only=True` Pickle VM (binary Protocols 1..5, `OrderedDict._metadata` `BUILD`
+  support, `torch.storage.UntypedStorage` byte-aligned `_rebuild_tensor_v3` conversion, fail-closed tensor metadata
+  validation, and shared-storage rejection), streams lossless contiguous, strided/transposed, and DEFLATE F32 tensors
+  in bounded RAM past 60 MiB into byte-exact 8-byte aligned HuggingFace safetensors files, accepts a caller-supplied
+  symlink for `--dit-dir` and HuggingFace-cache symlinked input `.bin` files while keeping `transformer/`, `vae/`,
+  output leaves, stale BF16 paths, and all `--out-json` segments strictly `O_NOFOLLOW`, enforces closed-stdio pinning
+  (failing closed when parent `alien-run` `/proc/<ppid>/fd/1` is closed or unreadable) and fail-closed `RLIMIT_FSIZE`
+  guards, stages both models and `--out-json` with explicit `0600 -> fchmod 0644` (including under `umask 0277`/`0777`),
+  bounded-chunk `fd-pread` readback verification, ancestor directory `fd-fsync`, rollback-safe multi-output
+  `RENAME_EXCHANGE`/`RENAME_NOREPLACE` publication with deferred `--remove-old-bf16`, and an isolated `setsid`
+  dirfd-anchored `--internal-guard` watchdog that cleans staged temps/probes and rolls back partial commits on
+  `SIGINT`/`SIGHUP`/`SIGTERM`/`SIGKILL` (on filesystems lacking `renameat2` flags/`RENAME_EXCHANGE`, fresh outputs
+  still roll back via unlink while overwriting pre-existing outputs falls back to a non-reversible plain rename),
+  wired into `make check-diffusion`.
 - The [speculative decoding benchmark](ml-serve.md) for AlienServe is now pure Alien. It fails when a completion differs
   from the target, and stops every tracked server process even if the benchmark itself is killed.
 - Fixed `rt_b_par_run` AlienOS serial fallback, AArch64 `ldr19` probe and POSIX CPU-affinity check in `par_pool_nursery_perf_test`, and deterministic THP Case B static lane dispatch in `gc_los_nonmoving_test`.

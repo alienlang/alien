@@ -1,0 +1,1317 @@
+;;; tests/ml/diffusion/convert_dit_safetensors_core_checks.aln -- Pure (--caps none) unit, security, parity,
+;;; and mutant-killer checks for bench/ml/diffusion/convert_dit_safetensors_core.aln, plus deterministic
+;;; PyTorch .bin ZIP/legacy fixture builders shared with convert_dit_safetensors_test.aln.
+;;;
+;;; Compiles cleanly with: --lib-dir lib --lib-dir bench/ml/diffusion --lib-dir tests/ml/diffusion
+;;;                        --caps none --strict-types -O2 --verify-ir
+
+(module convert_dit_safetensors_core_checks
+  (export core-checks
+          pack-u16-le pack-u32-le pack-u64-le
+          build-zip-stored build-zip-entries
+          pkl-proto2-state-dict pkl-proto4-state-dict
+          build-fixture-transformer-bin build-fixture-vae-bin
+          build-fixture-legacy-bin build-fixture-legacy-le-false-bin
+          build-fixture-bigendian-bin
+          build-fixture-deflate-bin build-fixture-bad-dtype-bin
+          build-fixture-evil-pickle-bin build-fixture-non-tensor-bin
+          build-fixture-torch-module-zip-bin build-fixture-torch-module-legacy-bin
+          build-fixture-torch-lazy-neg-bin
+          build-fixture-tied-bin build-fixture-overlap-bin
+          build-fixture-hostile-ctrl-bin build-fixture-hostile-global-bin
+          build-fixture-hostile-c1-bidi-bin build-fixture-hostile-raw9b-global-bin
+          build-fixture-untyped-v3-bin build-fixture-legacy-ovf-numel-bin
+          build-fixture-deflate-bad-crc-bin build-fixture-deflate-bad-size-bin
+          build-fixture-deflate-trailing-bin build-fixture-short-zip-storage-bin
+          build-fixture-trunc-extra-lfh-bin build-fixture-trunc-extra-cd-bin
+          build-fixture-trunc-extra-dd-bin
+          expected-transformer-safetensors expected-vae-safetensors
+          expected-torch-module-zip-safetensors expected-torch-module-legacy-safetensors)
+
+  (import convert_dit_safetensors_core :as core)
+  (import crypto :as crypto)
+  (import deflate :as z)
+  (import result :as res)
+
+  ;; Raises immediately with a descriptive label when an invariant fails.
+  (def- require ((ok bool) (label str)) -> bool
+    (if ok t (error (cat "convert_dit_safetensors_core_checks: " label))))
+
+  ;; Asserts exact string equality with diagnostic context.
+  (def- same ((got str) (want str) (label str)) -> bool
+    (require (equal got want) (cat label ": got " (format-sexp got) ", want " (format-sexp want))))
+
+  ;; ---- Binary / ZIP / Pickle Fixture Builders (100% Pure, --caps none) ----
+
+  ;; Encodes a 16-bit little-endian unsigned integer.
+  (def pack-u16-le ((v i64)) -> str
+    (cat (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))))
+
+  ;; Encodes a 32-bit little-endian unsigned integer.
+  (def pack-u32-le ((v i64)) -> str
+    (bytes-u32 (fxand v 4294967295)))
+
+  ;; Encodes a 64-bit little-endian unsigned integer.
+  (def pack-u64-le ((v i64)) -> str
+    (bytes-u64 v))
+
+  ;; Builds a 4-byte F32 pattern from an exact 32-bit IEEE-754 word (little-endian).
+  (def- f32w ((w i64)) -> str
+    (pack-u32-le w))
+
+  ;; Concatenates a list of 32-bit IEEE-754 F32 words into little-endian bytes.
+  (def- f32-words ((ws (list i64)) (acc (list str))) -> str
+    (if (null ws) (bytes-concat (reverse acc)) (f32-words (cdr ws) (cons (f32w (car ws)) acc))))
+
+  ;; Encodes one ZIP entry specification: (vec name method raw-plain comp-bytes lfh-extra).
+  (def- build-zip-loop ((ents (list (tuple str i64 str str str))) (off i64)
+                        (lfhs (list str)) (cds (list str)) (cnt i64)) -> str
+    (if (null ents)
+      (let* ((cd-bytes (bytes-concat (reverse cds)))
+             (eocd (bytes-concat (list (pack-u32-le 101010256) (pack-u16-le 0) (pack-u16-le 0)
+                                       (pack-u16-le cnt) (pack-u16-le cnt)
+                                       (pack-u32-le (len cd-bytes)) (pack-u32-le off) (pack-u16-le 0)))))
+        (bytes-concat (append (reverse lfhs) (list cd-bytes eocd))))
+      (let* ((e (car ents))
+             (name (at e 0))
+             (meth (at e 1))
+             (plain (at e 2))
+             (comp (at e 3))
+             (xtra (at e 4))
+             (crc (z/crc32 plain))
+             (lfh (bytes-concat (list (pack-u32-le 67324752) (pack-u16-le 20) (pack-u16-le 0)
+                                      (pack-u16-le meth) (pack-u16-le 0) (pack-u16-le 0)
+                                      (pack-u32-le crc) (pack-u32-le (len comp)) (pack-u32-le (len plain))
+                                      (pack-u16-le (len name)) (pack-u16-le (len xtra))
+                                      name xtra comp)))
+             (cd (bytes-concat (list (pack-u32-le 33639248) (pack-u16-le 20) (pack-u16-le 20)
+                                     (pack-u16-le 0) (pack-u16-le meth) (pack-u16-le 0) (pack-u16-le 0)
+                                     (pack-u32-le crc) (pack-u32-le (len comp)) (pack-u32-le (len plain))
+                                     (pack-u16-le (len name)) (pack-u16-le 0) (pack-u16-le 0)
+                                     (pack-u16-le 0) (pack-u16-le 0) (pack-u32-le 0) (pack-u32-le off)
+                                     name))))
+        (build-zip-loop (cdr ents) (fx+ off (len lfh)) (cons lfh lfhs) (cons cd cds) (fx+ cnt 1)))))
+
+  ;; Builds a valid PKZIP archive from (name, method, plain, comp, lfh-extra) tuples.
+  (def build-zip-entries ((ents (list (tuple str i64 str str str)))) -> str
+    (build-zip-loop ents 0 nil nil 0))
+
+  ;; Builds a STORED PKZIP archive from (name . bytes) pairs with PyTorch-style FB alignment extra fields.
+  (def- stored-tuples ((ps (list (pair str str))) (acc (list (tuple str i64 str str str))))
+    -> (list (tuple str i64 str str str))
+    (if (null ps)
+      (reverse acc)
+      (let* ((p (car ps))
+             (xtra (cat "FB" (pack-u16-le 4) (pack-u32-le 0))))
+        (stored-tuples (cdr ps) (cons (vec (car p) 0 (cdr p) (cdr p) xtra) acc)))))
+
+  ;; Builds a STORED PyTorch-style PKZIP archive from (name . bytes) pairs.
+  (def build-zip-stored ((ps (list (pair str str)))) -> str
+    (build-zip-entries (stored-tuples ps nil)))
+
+  ;; Encodes a Protocol 2 BINUNICODE string opcode (0x58 + u32 len + utf8).
+  (def- p2-str ((s str)) -> str
+    (cat (bytes-byte 88) (pack-u32-le (len s)) s))
+
+  ;; Encodes a Protocol 4 SHORT_BINUNICODE string opcode (0x8c + u8 len + utf8).
+  (def- p4-str ((s str)) -> str
+    (cat (bytes-byte 140) (bytes-byte (len s)) s))
+
+  ;; Encodes a small integer as BININT1 (0x4b) or BININT (0x4a).
+  (def- p-int ((v i64)) -> str
+    (if (and (fx>= v 0) (fx<= v 255))
+      (cat (bytes-byte 75) (bytes-byte v))
+      (cat (bytes-byte 74) (pack-u32-le v))))
+
+  ;; Encodes a list of ints as a Pickle tuple (EMPTY_TUPLE / TUPLE1 / TUPLE2 / TUPLE3 / MARK..TUPLE).
+  (def- p-int-tuple ((xs (list i64))) -> str
+    (let ((k (length xs)))
+      (cond
+        ((fx= k 0) (bytes-byte 41))
+        ((fx= k 1) (cat (p-int (nth 0 xs)) (bytes-byte 133)))
+        ((fx= k 2) (cat (p-int (nth 0 xs)) (p-int (nth 1 xs)) (bytes-byte 134)))
+        ((fx= k 3) (cat (p-int (nth 0 xs)) (p-int (nth 1 xs)) (p-int (nth 2 xs)) (bytes-byte 135)))
+        (t (bytes-concat (append (list (bytes-byte 40)) (p-int-list xs nil) (list (bytes-byte 116))))))))
+
+  ;; Helper encoding each int in xs into opcodes.
+  (def- p-int-list ((xs (list i64)) (acc (list str))) -> (list str)
+    (if (null xs) (reverse acc) (p-int-list (cdr xs) (cons (p-int (car xs)) acc))))
+
+  ;; Encodes one Protocol 2 _rebuild_tensor_v2 entry: (name, storage-cls, key, snumel, soff, shape, stride).
+  (def- p2-tensor-kv ((name str) (st-cls str) (skey str) (snumel i64) (soff i64)
+                      (shape (list i64)) (stride (list i64))) -> str
+    (bytes-concat
+      (list (p2-str name)
+            (cat "ctorch._utils\n_rebuild_tensor_v2\n")
+            (bytes-byte 40)
+            (bytes-byte 40)
+            (p2-str "storage")
+            (cat "ctorch\n" st-cls "\n")
+            (p2-str skey)
+            (p2-str "cpu")
+            (p-int snumel)
+            (bytes-byte 116)
+            (bytes-byte 81)
+            (p-int soff)
+            (p-int-tuple shape)
+            (p-int-tuple stride)
+            (bytes-byte 137)
+            (cat "ccollections\nOrderedDict\n" (bytes-byte 41) "R")
+            (bytes-byte 116)
+            "R")))
+
+  ;; Encodes a Protocol 2 OrderedDict pickle from tensor descriptor tuples.
+  (def- p2-kvs ((ts (list (tuple str str str i64 i64 (list i64) (list i64)))) (acc (list str))) -> str
+    (if (null ts)
+      (bytes-concat (reverse acc))
+      (let ((e (car ts)))
+        (p2-kvs (cdr ts) (cons (p2-tensor-kv (at e 0) (at e 1) (at e 2) (at e 3) (at e 4) (at e 5) (at e 6)) acc)))))
+
+  ;; Builds a complete PyTorch Protocol 2 data.pkl byte stream for an OrderedDict of tensors.
+  (def pkl-proto2-state-dict ((ts (list (tuple str str str i64 i64 (list i64) (list i64))))) -> str
+    (bytes-concat
+      (list (bytes-byte 128) (bytes-byte 2)
+            "ccollections\nOrderedDict\n" (bytes-byte 41) "R" (bytes-byte 113) (bytes-byte 0)
+            (bytes-byte 40)
+            (p2-kvs ts nil)
+            "u.")))
+
+  ;; Encodes one Protocol 4 STACK_GLOBAL + MEMOIZE tensor kv pair.
+  (def- p4-tensor-kv ((name str) (st-cls str) (skey str) (snumel i64) (soff i64)
+                      (shape (list i64)) (stride (list i64))) -> str
+    (bytes-concat
+      (list (p4-str name)
+            (p4-str "torch._utils") (p4-str "_rebuild_tensor_v2") (bytes-byte 147) (bytes-byte 148)
+            (bytes-byte 40)
+            (bytes-byte 40)
+            (p4-str "storage")
+            (p4-str "torch") (p4-str st-cls) (bytes-byte 147)
+            (p4-str skey)
+            (p4-str "cuda:0")
+            (p-int snumel)
+            (bytes-byte 116)
+            (bytes-byte 81)
+            (p-int soff)
+            (p-int-tuple shape)
+            (p-int-tuple stride)
+            (bytes-byte 137)
+            (p4-str "collections") (p4-str "OrderedDict") (bytes-byte 147) (bytes-byte 41) "R"
+            (bytes-byte 116)
+            "R")))
+
+  ;; Encodes Protocol 4 tensor kv pairs.
+  (def- p4-kvs ((ts (list (tuple str str str i64 i64 (list i64) (list i64)))) (acc (list str))) -> str
+    (if (null ts)
+      (bytes-concat (reverse acc))
+      (let ((e (car ts)))
+        (p4-kvs (cdr ts) (cons (p4-tensor-kv (at e 0) (at e 1) (at e 2) (at e 3) (at e 4) (at e 5) (at e 6)) acc)))))
+
+  ;; Builds a complete PyTorch Protocol 4 data.pkl byte stream with FRAME + STACK_GLOBAL + MEMOIZE.
+  (def pkl-proto4-state-dict ((ts (list (tuple str str str i64 i64 (list i64) (list i64))))) -> str
+    (let ((body (bytes-concat
+                  (list (p4-str "collections") (p4-str "OrderedDict") (bytes-byte 147) (bytes-byte 148)
+                        (bytes-byte 41) "R" (bytes-byte 148)
+                        (bytes-byte 40)
+                        (p4-kvs ts nil)
+                        "u."))))
+      (bytes-concat (list (bytes-byte 128) (bytes-byte 4) (bytes-byte 149) (pack-u64-le (len body)) body))))
+
+  ;; ---- Deterministic Golden Test Fixtures ----
+
+  ;; Raw F32 words for transformer fixture:
+  ;;   z.weight: [2, 3] = [1.0, -2.0, 0.5, -0.0, subnormal 0x00000001, NaN payload 0x7fc01234]
+  ;;   a.bias:   [3]    = [0.25, -0.5, 3.5]
+  ;;   m.scalar: []     = [42.0]
+  ;;   empty.z:  [0, 4] = []
+  ;;   t.transp: [3, 2] stride [1, 3] offset 1 over 7-element storage [99.0, 10, 20, 30, 40, 50, 60]
+  ;;             -> contiguous row-major: [10, 40, 20, 50, 30, 60]
+  ;;   b.expand: [2, 2] stride [0, 1] over 2-element storage [7.0, 8.0] -> [7.0, 8.0, 7.0, 8.0]
+  (def- tr-w-bytes () -> str
+    (f32-words (list 1065353216 3221225472 1056964608 2147483648 1 2143294004) nil))
+
+  (def- tr-b-bytes () -> str
+    (f32-words (list 1048576000 3204448256 1080033280) nil))
+
+  (def- tr-s-bytes () -> str
+    (f32-words (list 1109917696) nil))
+
+  (def- tr-t-storage () -> str
+    (f32-words (list 1120272384 1092616192 1101004800 1106247680 1109393408 1112014848 1114636288) nil))
+
+  (def- tr-t-contig () -> str
+    (f32-words (list 1092616192 1109393408 1101004800 1112014848 1106247680 1114636288) nil))
+
+  (def- tr-exp-storage () -> str
+    (f32-words (list 1088421888 1090519040) nil))
+
+  (def- tr-exp-contig () -> str
+    (f32-words (list 1088421888 1090519040 1088421888 1090519040) nil))
+
+  ;; Builds deterministic Protocol-2 PyTorch ZIP transformer .bin (unsorted keys, strided, broadcast, scalar, empty, NaN/-0.0).
+  (def build-fixture-transformer-bin () -> str
+    (let ((pkl (pkl-proto2-state-dict
+                 (list (vec "z.weight" "FloatStorage" "0" 6 0 (list 2 3) (list 3 1))
+                       (vec "a.bias" "FloatStorage" "1" 3 0 (list 3) (list 1))
+                       (vec "m.scalar" "FloatStorage" "2" 1 0 nil nil)
+                       (vec "empty.z" "FloatStorage" "3" 0 0 (list 0 4) (list 4 1))
+                       (vec "t.transp" "FloatStorage" "4" 7 1 (list 3 2) (list 1 3))
+                       (vec "b.expand" "FloatStorage" "5" 2 0 (list 2 2) (list 0 1))))))
+      (build-zip-stored
+        (list (cons "archive/data.pkl" pkl)
+              (cons "archive/byteorder" "little")
+              (cons "archive/version" "3\n")
+              (cons "archive/data/0" (tr-w-bytes))
+              (cons "archive/data/1" (tr-b-bytes))
+              (cons "archive/data/2" (tr-s-bytes))
+              (cons "archive/data/3" "")
+              (cons "archive/data/4" (tr-t-storage))
+              (cons "archive/data/5" (tr-exp-storage))))))
+
+  ;; Raw F32 words for VAE fixture (Protocol 4 with FRAME + STACK_GLOBAL + MEMOIZE + shared disjoint storage slices).
+  (def- vae-shared-storage () -> str
+    (f32-words (list 1065353216 1073741824 1077936128 1082130432 1084227584 1086324736) nil))
+
+  (def- vae-conv-w () -> str
+    (f32-words (list 1065353216 1073741824 1077936128 1082130432) nil))
+
+  (def- vae-conv-b () -> str
+    (f32-words (list 1084227584 1086324736) nil))
+
+  ;; Builds deterministic Protocol-4 PyTorch ZIP VAE .bin (cuda:0 map_location, shared storage disjoint slices).
+  (def build-fixture-vae-bin () -> str
+    (let ((pkl (pkl-proto4-state-dict
+                 (list (vec "decoder.conv_out.weight" "FloatStorage" "0" 6 0 (list 2 2) (list 2 1))
+                       (vec "decoder.conv_out.bias" "FloatStorage" "0" 6 4 (list 2) (list 1))))))
+      (build-zip-stored
+        (list (cons "vae/data.pkl" pkl)
+              (cons "vae/byteorder" "little\n")
+              (cons "vae/data/0" (vae-shared-storage))))))
+
+  ;; Independently constructs the exact byte-for-byte HuggingFace safetensors.torch.save_file image for transformer fixture.
+  (def expected-transformer-safetensors () -> str
+    (let* ((in-sha (crypto/hex-encode (sha256 (build-fixture-transformer-bin))))
+           ;; Sorted ascending UTF-8 byte order: a.bias, b.expand, empty.z, m.scalar, t.transp, z.weight
+           (hdr-raw (cat "{\"__metadata__\":{\"format\":\"pt\",\"source_sha256\":\"" in-sha "\"},"
+                         "\"a.bias\":{\"dtype\":\"F32\",\"shape\":[3],\"data_offsets\":[0,12]},"
+                         "\"b.expand\":{\"dtype\":\"F32\",\"shape\":[2,2],\"data_offsets\":[12,28]},"
+                         "\"empty.z\":{\"dtype\":\"F32\",\"shape\":[0,4],\"data_offsets\":[28,28]},"
+                         "\"m.scalar\":{\"dtype\":\"F32\",\"shape\":[],\"data_offsets\":[28,32]},"
+                         "\"t.transp\":{\"dtype\":\"F32\",\"shape\":[3,2],\"data_offsets\":[32,56]},"
+                         "\"z.weight\":{\"dtype\":\"F32\",\"shape\":[2,3],\"data_offsets\":[56,80]}}"))
+           (pad (fxmod (fx- 8 (fxmod (len hdr-raw) 8)) 8))
+           (hdr (cat hdr-raw (sub "        " 0 pad))))
+      (bytes-concat (list (pack-u64-le (len hdr)) hdr
+                          (tr-b-bytes) (tr-exp-contig) "" (tr-s-bytes) (tr-t-contig) (tr-w-bytes)))))
+
+  ;; Independently constructs the exact byte-for-byte HuggingFace safetensors.torch.save_file image for VAE fixture.
+  (def expected-vae-safetensors () -> str
+    (let* ((in-sha (crypto/hex-encode (sha256 (build-fixture-vae-bin))))
+           (hdr-raw (cat "{\"__metadata__\":{\"format\":\"pt\",\"source_sha256\":\"" in-sha "\"},"
+                         "\"decoder.conv_out.bias\":{\"dtype\":\"F32\",\"shape\":[2],\"data_offsets\":[0,8]},"
+                         "\"decoder.conv_out.weight\":{\"dtype\":\"F32\",\"shape\":[2,2],\"data_offsets\":[8,24]}}"))
+           (pad (fxmod (fx- 8 (fxmod (len hdr-raw) 8)) 8))
+           (hdr (cat hdr-raw (sub "        " 0 pad))))
+      (bytes-concat (list (pack-u64-le (len hdr)) hdr (vae-conv-b) (vae-conv-w)))))
+
+  ;; Builds a legacy (non-ZIP) 5-pickle PyTorch .bin containing the exact same VAE tensors.
+  (def build-fixture-legacy-bin () -> str
+    (let* (;; Pickle 1: MAGIC_NUMBER = 0x1950a86a20f9469cfc6c (10-byte LE LONG1)
+           (magic-bytes (bytes-concat (list (bytes-byte 108) (bytes-byte 252) (bytes-byte 156) (bytes-byte 70)
+                                            (bytes-byte 249) (bytes-byte 32) (bytes-byte 106) (bytes-byte 168)
+                                            (bytes-byte 80) (bytes-byte 25))))
+           (p1 (cat (bytes-byte 128) (bytes-byte 2) (bytes-byte 138) (bytes-byte 10) magic-bytes "."))
+           ;; Pickle 2: PROTOCOL_VERSION = 1001
+           (p2 (cat (bytes-byte 128) (bytes-byte 2) (bytes-byte 77) (pack-u16-le 1001) "."))
+           ;; Pickle 3: sys_info = {"little_endian": True}
+           (p3 (cat (bytes-byte 128) (bytes-byte 2) "}" (p2-str "little_endian") (bytes-byte 136) "s."))
+           ;; Pickle 4: state_dict
+           (p4 (pkl-proto2-state-dict
+                 (list (vec "decoder.conv_out.weight" "FloatStorage" "0" 6 0 (list 2 2) (list 2 1))
+                       (vec "decoder.conv_out.bias" "FloatStorage" "0" 6 4 (list 2) (list 1)))))
+           ;; Pickle 5: deserialized_storage_keys = ["0"]
+           (p5 (cat (bytes-byte 128) (bytes-byte 2) "]" (p2-str "0") "a.")))
+      (bytes-concat (list p1 p2 p3 p4 p5 (pack-u64-le 6) (vae-shared-storage)))))
+
+  ;; Builds a big-endian PyTorch ZIP .bin with byteorder="big" storing the exact same VAE F32 values in BE.
+  (def build-fixture-bigendian-bin () -> str
+    (let ((pkl (pkl-proto2-state-dict
+                 (list (vec "decoder.conv_out.weight" "FloatStorage" "0" 6 0 (list 2 2) (list 2 1))
+                       (vec "decoder.conv_out.bias" "FloatStorage" "0" 6 4 (list 2) (list 1)))))
+          (be-bytes (core/bswap32-chunk (vae-shared-storage))))
+      (build-zip-stored
+        (list (cons "archive/data.pkl" pkl)
+              (cons "archive/byteorder" "big")
+              (cons "archive/data/0" be-bytes)))))
+
+  ;; Builds a DEFLATE-compressed (method 8) PyTorch ZIP .bin storing the exact same VAE tensors.
+  (def build-fixture-deflate-bin () -> str
+    (let* ((pkl (pkl-proto2-state-dict
+                  (list (vec "decoder.conv_out.weight" "FloatStorage" "0" 6 0 (list 2 2) (list 2 1))
+                        (vec "decoder.conv_out.bias" "FloatStorage" "0" 6 4 (list 2) (list 1)))))
+           (st-raw (vae-shared-storage))
+           (pkl-c (z/deflate-compress pkl))
+           (st-c (z/deflate-compress st-raw)))
+      (build-zip-entries
+        (list (vec "archive/data.pkl" 8 pkl pkl-c "")
+              (vec "archive/data/0" 8 st-raw st-c "")))))
+
+  ;; Builds a PyTorch ZIP .bin containing a BF16 tensor (must be rejected with Expected F32 error).
+  (def build-fixture-bad-dtype-bin () -> str
+    (let ((pkl (pkl-proto2-state-dict
+                 (list (vec "bad.bf16" "BFloat16Storage" "0" 2 0 (list 2) (list 1))))))
+      (build-zip-stored
+        (list (cons "archive/data.pkl" pkl)
+              (cons "archive/data/0" (pack-u32-le 0))))))
+
+  ;; Builds a hostile PyTorch ZIP .bin calling os.system (must be rejected by weights_only=True allowlist).
+  (def build-fixture-evil-pickle-bin () -> str
+    (let ((pkl (cat (bytes-byte 128) (bytes-byte 2) "cos\nsystem\n" (p2-str "id") (bytes-byte 133) "R.")))
+      (build-zip-stored (list (cons "archive/data.pkl" pkl)))))
+
+  ;; Builds a PyTorch ZIP .bin with a non-tensor float entry (BINFLOAT 0x47 -> must fail with Non-tensor entry).
+  (def build-fixture-non-tensor-bin () -> str
+    (let ((pkl (cat (bytes-byte 128) (bytes-byte 2) "}" (p2-str "lr") "G" (pack-u64-le 0) "s.")))
+      (build-zip-stored (list (cons "archive/data.pkl" pkl)))))
+
+  ;; Decodes a validated embedded hex fixture string cleanly.
+  (def- must-unhex ((chunks (list str))) -> str
+    (match (core/hex-to-bytes (bytes-concat chunks))
+      ((res/Ok b) b)
+      ((res/Err e) (error (cat "embedded fixture hex invalid: " e)))))
+
+  ;; Authentic PyTorch 2.8.0+cpu torch.save(nn.Sequential(nn.Linear(2, 1), nn.LayerNorm(1)).state_dict()) ZIP fixture
+  ;; carrying real OrderedDict._metadata BUILD state, 64-byte "FB" alignment extras, data descriptors (0x0808), and ZIP64 EOCD.
+  (def build-fixture-torch-module-zip-bin () -> str
+    (must-unhex
+      (list
+        "504b03040000080800000000000000000000000000000000000010001200617263686976652f646174612e706b6c46420e00"
+        "5a5a5a5a5a5a5a5a5a5a5a5a5a5a800263636f6c6c656374696f6e730a4f726465726564446963740a710029527101285808"
+        "000000302e776569676874710263746f7263682e5f7574696c730a5f72656275696c645f74656e736f725f76320a71032828"
+        "580700000073746f72616765710463746f7263680a466c6f617453746f726167650a71055801000000307106580300000063"
+        "707571074b02747108514b004b014b028671094b024b0186710a8968002952710b74710c52710d5806000000302e62696173"
+        "710e6803282868046805580100000031710f68074b01747110514b004b018571114b01857112896800295271137471145271"
+        "155808000000312e77656967687471166803282868046805580100000032711768074b01747118514b004b018571194b0185"
+        "711a8968002952711b74711c52711d5806000000312e62696173711e6803282868046805580100000033711f68074b017471"
+        "20514b004b018571214b0185712289680029527123747124527125757d712658090000005f6d657461646174617127680029"
+        "52712828580000000071297d712a580700000076657273696f6e712b4b0173580100000030712c7d712d682b4b0173580100"
+        "000031712e7d712f682b4b01737573622e504b0708d2ee9c2bc5010000c5010000504b030400000808000000000000000000"
+        "00000000000000000017003600617263686976652f2e666f726d61745f76657273696f6e464232005a5a5a5a5a5a5a5a5a5a"
+        "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a31504b0708b7efdc8301"
+        "00000001000000504b0304000008080000000000000000000000000000000000001a003700617263686976652f2e73746f72"
+        "6167655f616c69676e6d656e74464233005a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+        "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a3634504b07083f7771e90200000002000000504b030400000808000000000000"
+        "00000000000000000000000011003f00617263686976652f627974656f7264657246423b005a5a5a5a5a5a5a5a5a5a5a5a5a"
+        "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a6c697474"
+        "6c65504b0708853de3190600000006000000504b0304000008080000000000000000000000000000000000000e003e006172"
+        "63686976652f646174612f3046423a005a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+        "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a0000803f000000c0504b0708562687c30800000008000000504b"
+        "0304000008080000000000000000000000000000000000000e003c00617263686976652f646174612f31464238005a5a5a5a"
+        "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+        "5a5a0000003f504b070821f222970400000004000000504b0304000008080000000000000000000000000000000000000e00"
+        "4000617263686976652f646174612f3246423c005a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+        "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a00004040504b070889d1e1a70400000004000000"
+        "504b0304000008080000000000000000000000000000000000000e004000617263686976652f646174612f3346423c005a5a"
+        "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+        "5a5a5a5a5a5a5a5a000080be504b0708dcd91e360400000004000000504b0304000008080000000000000000000000000000"
+        "000000000f003f00617263686976652f76657273696f6e46423b005a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+        "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a330a504b0708d19e675502000000"
+        "02000000504b0304000008080000000000000000000000000000000000001e003200617263686976652f2e646174612f7365"
+        "7269616c697a6174696f6e5f696446422e005a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+        "5a5a5a5a5a5a5a5a5a5a5a5a5a5a313037373836323732393739393835343136323531363832393633373635393238313736"
+        "33313534504b0708560d1d672800000028000000504b0102000000000808000000000000d2ee9c2bc5010000c50100001000"
+        "00000000000000000000000000000000617263686976652f646174612e706b6c504b0102000000000808000000000000b7ef"
+        "dc830100000001000000170000000000000000000000000015020000617263686976652f2e666f726d61745f76657273696f"
+        "6e504b01020000000008080000000000003f7771e902000000020000001a0000000000000000000000000091020000617263"
+        "686976652f2e73746f726167655f616c69676e6d656e74504b0102000000000808000000000000853de31906000000060000"
+        "00110000000000000000000000000012030000617263686976652f627974656f72646572504b010200000000080800000000"
+        "0000562687c308000000080000000e0000000000000000000000000096030000617263686976652f646174612f30504b0102"
+        "00000000080800000000000021f2229704000000040000000e0000000000000000000000000018040000617263686976652f"
+        "646174612f31504b010200000000080800000000000089d1e1a704000000040000000e000000000000000000000000009404"
+        "0000617263686976652f646174612f32504b0102000000000808000000000000dcd91e3604000000040000000e0000000000"
+        "000000000000000014050000617263686976652f646174612f33504b0102000000000808000000000000d19e675502000000"
+        "020000000f0000000000000000000000000094050000617263686976652f76657273696f6e504b0102000000000808000000"
+        "000000560d1d6728000000280000001e0000000000000000000000000012060000617263686976652f2e646174612f736572"
+        "69616c697a6174696f6e5f6964504b06062c000000000000001e032d0000000000000000000a000000000000000a00000000"
+        "0000008302000000000000b806000000000000504b0607000000003b0900000000000001000000504b0506000000000a000a"
+        "0083020000b80600000000")))
+
+  ;; Authentic PyTorch 2.8.0+cpu legacy 5-pickle torch.save(nn.Sequential(...).state_dict(), _use_new_zipfile_serialization=False).
+  (def build-fixture-torch-module-legacy-bin () -> str
+    (must-unhex
+      (list
+        "80028a0a6cfc9c46f9206aa850192e80024de9032e80027d710028581000000070726f746f636f6c5f76657273696f6e7101"
+        "4de903580d0000006c6974746c655f656e6469616e710288580a000000747970655f73697a657371037d7104285805000000"
+        "73686f727471054b025803000000696e7471064b0458040000006c6f6e6771074b0475752e800263636f6c6c656374696f6e"
+        "730a4f726465726564446963740a710029527101285808000000302e776569676874710263746f7263682e5f7574696c730a"
+        "5f72656275696c645f74656e736f725f76320a71032828580700000073746f72616765710463746f7263680a466c6f617453"
+        "746f726167650a7105580e00000039343338313535383533363137367106580300000063707571074b024e747108514b004b"
+        "014b028671094b024b0186710a8968002952710b74710c52710d5806000000302e62696173710e6803282868046805580e00"
+        "00003934333831353530393234333230710f68074b014e747110514b004b018571114b018571128968002952711374711452"
+        "71155808000000312e77656967687471166803282868046805580e0000003934333831353538353338383634711768074b01"
+        "4e747118514b004b018571194b0185711a8968002952711b74711c52711d5806000000312e62696173711e68032828680468"
+        "05580e0000003934333831343932383239373932711f68074b014e747120514b004b018571214b0185712289680029527123"
+        "747124527125757d712658090000005f6d65746164617461712768002952712828580000000071297d712a58070000007665"
+        "7273696f6e712b4b0173580100000030712c7d712d682b4b0173580100000031712e7d712f682b4b01737573622e80025d71"
+        "0028580e00000039343338313439323832393739327101580e00000039343338313535303932343332307102580e00000039"
+        "343338313535383533363137367103580e00000039343338313535383533383836347104652e0100000000000000000080be"
+        "01000000000000000000003f02000000000000000000803f000000c0010000000000000000004040")))
+
+  ;; Authentic PyTorch 2.8.0+cpu torch.save({"neg": x.t()._neg_view()}) carrying {'neg': True} tensor metadata.
+  (def build-fixture-torch-lazy-neg-bin () -> str
+    (must-unhex
+      (list
+        "504b03040000080800000000000000000000000000000000000010001200617263686976652f646174612e706b6c46420e00"
+        "5a5a5a5a5a5a5a5a5a5a5a5a5a5a80027d710058030000006e6567710163746f7263682e5f7574696c730a5f72656275696c"
+        "645f74656e736f725f76320a71022828580700000073746f72616765710363746f7263680a466c6f617453746f726167650a"
+        "71045801000000307105580300000063707571064b06747107514b004b034b028671084b014b038671098963636f6c6c6563"
+        "74696f6e730a4f726465726564446963740a710a2952710b7d710c58030000006e6567710d887374710e52710f732e504b07"
+        "08d0d7069eb7000000b7000000504b0304000008080000000000000000000000000000000000001700040061726368697665"
+        "2f2e666f726d61745f76657273696f6e4642000031504b0708b7efdc830100000001000000504b0304000008080000000000"
+        "000000000000000000000000001a003700617263686976652f2e73746f726167655f616c69676e6d656e74464233005a5a5a"
+        "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a3634"
+        "504b07083f7771e90200000002000000504b03040000080800000000000000000000000000000000000011003f0061726368"
+        "6976652f627974656f7264657246423b005a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+        "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a6c6974746c65504b0708853de3190600000006000000504b"
+        "0304000008080000000000000000000000000000000000000e003e00617263686976652f646174612f3046423a005a5a5a5a"
+        "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+        "5a5a5a5a0000803f0000004000004040000080400000a0400000c040504b070824e539191800000018000000504b03040000"
+        "08080000000000000000000000000000000000000f002b00617263686976652f76657273696f6e464227005a5a5a5a5a5a5a"
+        "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a330a504b0708d19e67550200000002000000"
+        "504b0304000008080000000000000000000000000000000000001e003200617263686976652f2e646174612f73657269616c"
+        "697a6174696f6e5f696446422e005a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a"
+        "5a5a5a5a5a5a5a5a5a5a31353732383139393531313835343634333032363036303230313030303130323233373232363835"
+        "504b0708d2f4c2472800000028000000504b0102000000000808000000000000d0d7069eb7000000b7000000100000000000"
+        "000000000000000000000000617263686976652f646174612e706b6c504b0102000000000808000000000000b7efdc830100"
+        "000001000000170000000000000000000000000007010000617263686976652f2e666f726d61745f76657273696f6e504b01"
+        "020000000008080000000000003f7771e902000000020000001a000000000000000000000000005101000061726368697665"
+        "2f2e73746f726167655f616c69676e6d656e74504b0102000000000808000000000000853de3190600000006000000110000"
+        "0000000000000000000000d2010000617263686976652f627974656f72646572504b010200000000080800000000000024e5"
+        "391918000000180000000e0000000000000000000000000056020000617263686976652f646174612f30504b010200000000"
+        "0808000000000000d19e675502000000020000000f00000000000000000000000000e8020000617263686976652f76657273"
+        "696f6e504b0102000000000808000000000000d2f4c24728000000280000001e000000000000000000000000005203000061"
+        "7263686976652f2e646174612f73657269616c697a6174696f6e5f6964504b06062c000000000000001e032d000000000000"
+        "00000007000000000000000700000000000000cf01000000000000f803000000000000504b060700000000c7050000000000"
+        "0001000000504b05060000000007000700cf010000f80300000000")))
+
+  ;; Exact HuggingFace safetensors oracle output for build-fixture-torch-module-zip-bin.
+  (def expected-torch-module-zip-safetensors () -> str
+    (must-unhex
+      (list
+        "68010000000000007b225f5f6d657461646174615f5f223a7b22666f726d6174223a227074222c22736f757263655f736861"
+        "323536223a223965393433663363373236383734373031633535323132633064386138396137303137363966643235373330"
+        "6339363235323264393939393334356336616265227d2c22302e62696173223a7b226474797065223a22463332222c227368"
+        "617065223a5b315d2c22646174615f6f666673657473223a5b302c345d7d2c22302e776569676874223a7b22647479706522"
+        "3a22463332222c227368617065223a5b312c325d2c22646174615f6f666673657473223a5b342c31325d7d2c22312e626961"
+        "73223a7b226474797065223a22463332222c227368617065223a5b315d2c22646174615f6f666673657473223a5b31322c31"
+        "365d7d2c22312e776569676874223a7b226474797065223a22463332222c227368617065223a5b315d2c22646174615f6f66"
+        "6673657473223a5b31362c32305d7d7d20200000003f0000803f000000c0000080be00004040")))
+
+  ;; Exact HuggingFace safetensors oracle output for build-fixture-torch-module-legacy-bin.
+  (def expected-torch-module-legacy-safetensors () -> str
+    (must-unhex
+      (list
+        "68010000000000007b225f5f6d657461646174615f5f223a7b22666f726d6174223a227074222c22736f757263655f736861"
+        "323536223a226237623166653236303831383532356330353532666639363064396534336266396230343739643064336639"
+        "3738313563333736366634343933306564656430227d2c22302e62696173223a7b226474797065223a22463332222c227368"
+        "617065223a5b315d2c22646174615f6f666673657473223a5b302c345d7d2c22302e776569676874223a7b22647479706522"
+        "3a22463332222c227368617065223a5b312c325d2c22646174615f6f666673657473223a5b342c31325d7d2c22312e626961"
+        "73223a7b226474797065223a22463332222c227368617065223a5b315d2c22646174615f6f666673657473223a5b31322c31"
+        "365d7d2c22312e776569676874223a7b226474797065223a22463332222c227368617065223a5b315d2c22646174615f6f66"
+        "6673657473223a5b31362c32305d7d7d20200000003f0000803f000000c0000080be00004040")))
+
+  ;; Builds a legacy 5-pickle .bin with sys_info.little_endian=False (must still read LE payload without byte-swapping!).
+  (def build-fixture-legacy-le-false-bin () -> str
+    (let* ((magic-bytes (bytes-concat (list (bytes-byte 108) (bytes-byte 252) (bytes-byte 156) (bytes-byte 70)
+                                            (bytes-byte 249) (bytes-byte 32) (bytes-byte 106) (bytes-byte 168)
+                                            (bytes-byte 80) (bytes-byte 25))))
+           (p1 (cat (bytes-byte 128) (bytes-byte 2) (bytes-byte 138) (bytes-byte 10) magic-bytes "."))
+           (p2 (cat (bytes-byte 128) (bytes-byte 2) (bytes-byte 77) (pack-u16-le 1001) "."))
+           ;; Pickle 3: sys_info = {"little_endian": False} (NEWFALSE = 0x89 = 137)
+           (p3 (cat (bytes-byte 128) (bytes-byte 2) "}" (p2-str "little_endian") (bytes-byte 137) "s."))
+           (p4 (pkl-proto2-state-dict
+                 (list (vec "decoder.conv_out.weight" "FloatStorage" "0" 6 0 (list 2 2) (list 2 1))
+                       (vec "decoder.conv_out.bias" "FloatStorage" "0" 6 4 (list 2) (list 1)))))
+           (p5 (cat (bytes-byte 128) (bytes-byte 2) "]" (p2-str "0") "a.")))
+      (bytes-concat (list p1 p2 p3 p4 p5 (pack-u64-le 6) (vae-shared-storage)))))
+
+  ;; Builds a PyTorch ZIP .bin with two tied identical contiguous tensors sharing the same storage range.
+  (def build-fixture-tied-bin () -> str
+    (let ((pkl (pkl-proto2-state-dict
+                 (list (vec "a.weight" "FloatStorage" "0" 6 0 (list 2 3) (list 3 1))
+                       (vec "b.weight" "FloatStorage" "0" 6 0 (list 2 3) (list 3 1))))))
+      (build-zip-stored (list (cons "archive/data.pkl" pkl) (cons "archive/data/0" (vae-shared-storage))))))
+
+  ;; Builds a PyTorch ZIP .bin with two partially overlapping contiguous slices [0..4) and [2..6).
+  (def build-fixture-overlap-bin () -> str
+    (let ((pkl (pkl-proto2-state-dict
+                 (list (vec "a.slice" "FloatStorage" "0" 6 0 (list 4) (list 1))
+                       (vec "b.slice" "FloatStorage" "0" 6 2 (list 4) (list 1))))))
+      (build-zip-stored (list (cons "archive/data.pkl" pkl) (cons "archive/data/0" (vae-shared-storage))))))
+
+  ;; Builds a PyTorch ZIP .bin with a hostile tensor name containing ESC, CR, LF, and DEL (non-F32 triggers stderr output).
+  (def build-fixture-hostile-ctrl-bin () -> str
+    (let* ((bad-name (cat "w" (bytes-byte 27) "[31m\r\nFAKE" (bytes-byte 127)))
+           (pkl (pkl-proto2-state-dict
+                  (list (vec bad-name "BFloat16Storage" "0" 2 0 (list 2) (list 1))))))
+      (build-zip-stored (list (cons "archive/data.pkl" pkl) (cons "archive/data/0" (pack-u32-le 0))))))
+
+  ;; Builds a PyTorch ZIP .bin with a disallowed STACK_GLOBAL containing ESC, CR, LF, and DEL.
+  (def build-fixture-hostile-global-bin () -> str
+    (let* ((bad-mod (cat "evil" (bytes-byte 27) "[31m"))
+           (bad-attr (cat "fn\r\nINJECT" (bytes-byte 127)))
+           (pkl (bytes-concat (list (bytes-byte 128) (bytes-byte 4)
+                                    (p4-str bad-mod) (p4-str bad-attr) (bytes-byte 147) "."))))
+      (build-zip-stored (list (cons "archive/data.pkl" pkl)))))
+
+  ;; Builds a PyTorch ZIP .bin with UTF-8 C1 control U+009B and bidi RLO U+202E / LRI U+2066 in a tensor name.
+  (def build-fixture-hostile-c1-bidi-bin () -> str
+    (let* ((c1-csi (cat (bytes-byte 194) (bytes-byte 155)))
+           (bidi-rlo (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte 174)))
+           (bidi-lri (cat (bytes-byte 226) (bytes-byte 129) (bytes-byte 166)))
+           (bad-name (cat "w" c1-csi "31m" bidi-rlo "spoof" bidi-lri))
+           (pkl (pkl-proto2-state-dict
+                  (list (vec bad-name "BFloat16Storage" "0" 2 0 (list 2) (list 1))))))
+      (build-zip-stored (list (cons "archive/data.pkl" pkl) (cons "archive/data/0" (pack-u32-le 0))))))
+
+  ;; Builds a PyTorch ZIP .bin with a raw non-UTF-8 0x9b byte inside a disallowed Protocol-2 GLOBAL line.
+  (def build-fixture-hostile-raw9b-global-bin () -> str
+    (let ((pkl (cat (bytes-byte 128) (bytes-byte 2) "cevil" (bytes-byte 155) "mod\nfn\n.")))
+      (build-zip-stored (list (cons "archive/data.pkl" pkl)))))
+
+  ;; Builds an authentic _rebuild_tensor_v3 PyTorch ZIP .bin using torch.storage.UntypedStorage + nbytes (24 bytes = 6 F32s).
+  (def build-fixture-untyped-v3-bin () -> str
+    (let* ((mk-kv (lambda ((nm str) (soff i64) (sh (list i64)) (st (list i64))) -> str
+                    (bytes-concat
+                      (list (p2-str nm)
+                            "ctorch._utils\n_rebuild_tensor_v3\n"
+                            (bytes-byte 40) (bytes-byte 40)
+                            (p2-str "storage")
+                            "ctorch.storage\nUntypedStorage\n"
+                            (p2-str "0") (p2-str "cpu") (p-int 24) ;; 24 BYTES == 6 F32 elements!
+                            (bytes-byte 116) (bytes-byte 81)
+                            (p-int soff) (p-int-tuple sh) (p-int-tuple st)
+                            (bytes-byte 137) "N" "ctorch\nfloat32\n"
+                            (bytes-byte 116) "R"))))
+           (pkl (bytes-concat
+                  (list (bytes-byte 128) (bytes-byte 2)
+                        "ccollections\nOrderedDict\n" (bytes-byte 41) "R"
+                        (bytes-byte 40)
+                        (mk-kv "decoder.conv_out.weight" 0 (list 2 2) (list 2 1))
+                        (mk-kv "decoder.conv_out.bias" 4 (list 2) (list 1))
+                        "u."))))
+      (build-zip-stored
+        (list (cons "vae/data.pkl" pkl)
+              (cons "vae/byteorder" "little\n")
+              (cons "vae/data/0" (vae-shared-storage))))))
+
+  ;; Builds a legacy 5-pickle .bin whose storage header declares numel = 2^58 - 1 (nbytes = 2^60 - 4) to test fx+ wraparound.
+  (def build-fixture-legacy-ovf-numel-bin () -> str
+    (let* ((magic-bytes (bytes-concat (list (bytes-byte 108) (bytes-byte 252) (bytes-byte 156) (bytes-byte 70)
+                                            (bytes-byte 249) (bytes-byte 32) (bytes-byte 106) (bytes-byte 168)
+                                            (bytes-byte 80) (bytes-byte 25))))
+           (p1 (cat (bytes-byte 128) (bytes-byte 2) (bytes-byte 138) (bytes-byte 10) magic-bytes "."))
+           (p2 (cat (bytes-byte 128) (bytes-byte 2) (bytes-byte 77) (pack-u16-le 1001) "."))
+           (p3 (cat (bytes-byte 128) (bytes-byte 2) "}" (p2-str "little_endian") (bytes-byte 136) "s."))
+           (p4 (pkl-proto2-state-dict (list (vec "w" "FloatStorage" "0" 1 0 (list 1) (list 1)))))
+           (p5 (cat (bytes-byte 128) (bytes-byte 2) "]" (p2-str "0") "a.")))
+      (bytes-concat (list p1 p2 p3 p4 p5 (pack-u64-le 288230376151711743) (pack-u32-le 1065353216)))))
+
+  ;; Builds a ZIP with a single custom STORED/DEFLATE entry carrying caller-supplied CRC, comp, and uncomp fields.
+  (def- build-custom-zip-2 ((n1 str) (m1 i64) (p1 str) (c1 str)
+                            (n2 str) (m2 i64) (crc2 i64) (comp2 str) (uncomp2 i64)) -> str
+    (let* ((crc1 (z/crc32 p1))
+           (lfh1 (bytes-concat (list (pack-u32-le 67324752) (pack-u16-le 20) (pack-u16-le 0)
+                                     (pack-u16-le m1) (pack-u16-le 0) (pack-u16-le 0)
+                                     (pack-u32-le crc1) (pack-u32-le (len c1)) (pack-u32-le (len p1))
+                                     (pack-u16-le (len n1)) (pack-u16-le 0) n1 c1)))
+           (lfh2 (bytes-concat (list (pack-u32-le 67324752) (pack-u16-le 20) (pack-u16-le 0)
+                                     (pack-u16-le m2) (pack-u16-le 0) (pack-u16-le 0)
+                                     (pack-u32-le crc2) (pack-u32-le (len comp2)) (pack-u32-le uncomp2)
+                                     (pack-u16-le (len n2)) (pack-u16-le 0) n2 comp2)))
+           (cd1 (bytes-concat (list (pack-u32-le 33639248) (pack-u16-le 20) (pack-u16-le 20)
+                                    (pack-u16-le 0) (pack-u16-le m1) (pack-u16-le 0) (pack-u16-le 0)
+                                    (pack-u32-le crc1) (pack-u32-le (len c1)) (pack-u32-le (len p1))
+                                    (pack-u16-le (len n1)) (pack-u16-le 0) (pack-u16-le 0)
+                                    (pack-u16-le 0) (pack-u16-le 0) (pack-u32-le 0) (pack-u32-le 0) n1)))
+           (cd2 (bytes-concat (list (pack-u32-le 33639248) (pack-u16-le 20) (pack-u16-le 20)
+                                    (pack-u16-le 0) (pack-u16-le m2) (pack-u16-le 0) (pack-u16-le 0)
+                                    (pack-u32-le crc2) (pack-u32-le (len comp2)) (pack-u32-le uncomp2)
+                                    (pack-u16-le (len n2)) (pack-u16-le 0) (pack-u16-le 0)
+                                    (pack-u16-le 0) (pack-u16-le 0) (pack-u32-le 0) (pack-u32-le (len lfh1)) n2)))
+           (cd (cat cd1 cd2))
+           (cd-off (fx+ (len lfh1) (len lfh2)))
+           (eocd (bytes-concat (list (pack-u32-le 101010256) (pack-u16-le 0) (pack-u16-le 0)
+                                     (pack-u16-le 2) (pack-u16-le 2)
+                                     (pack-u32-le (len cd)) (pack-u32-le cd-off) (pack-u16-le 0)))))
+      (bytes-concat (list lfh1 lfh2 cd eocd))))
+
+  ;; Builds a DEFLATE ZIP .bin whose storage CRC-32 does not match the inflated payload.
+  (def build-fixture-deflate-bad-crc-bin () -> str
+    (let* ((pkl (pkl-proto2-state-dict (list (vec "w" "FloatStorage" "0" 6 0 (list 6) (list 1)))))
+           (st (vae-shared-storage))
+           (comp (z/deflate-compress st)))
+      (build-custom-zip-2 "archive/data.pkl" 0 pkl pkl "archive/data/0" 8 (fxxor (z/crc32 st) 1) comp (len st))))
+
+  ;; Builds a DEFLATE ZIP .bin whose header declares a larger uncompressed size than the DEFLATE stream produces.
+  (def build-fixture-deflate-bad-size-bin () -> str
+    (let* ((pkl (pkl-proto2-state-dict (list (vec "w" "FloatStorage" "0" 6 0 (list 6) (list 1)))))
+           (st (vae-shared-storage))
+           (comp (z/deflate-compress st)))
+      (build-custom-zip-2 "archive/data.pkl" 0 pkl pkl "archive/data/0" 8 (z/crc32 st) comp (fx+ (len st) 4))))
+
+  ;; Builds a DEFLATE ZIP .bin with trailing garbage bytes appended after the final DEFLATE block.
+  (def build-fixture-deflate-trailing-bin () -> str
+    (let* ((pkl (pkl-proto2-state-dict (list (vec "w" "FloatStorage" "0" 6 0 (list 6) (list 1)))))
+           (st (vae-shared-storage))
+           (comp (cat (z/deflate-compress st) "TAIL")))
+      (build-custom-zip-2 "archive/data.pkl" 0 pkl pkl "archive/data/0" 8 (z/crc32 st) comp (len st))))
+
+  ;; Builds a STORED ZIP .bin whose data/0 payload is shorter than declared storage_numel * 4.
+  (def build-fixture-short-zip-storage-bin () -> str
+    (let ((pkl (pkl-proto2-state-dict (list (vec "w" "FloatStorage" "0" 6 0 (list 6) (list 1))))))
+      (build-zip-stored (list (cons "archive/data.pkl" pkl) (cons "archive/data/0" (sub (vae-shared-storage) 0 16))))))
+
+  ;; Builds a ZIP .bin with a truncated 2-byte extra-field TLV on a non-sentinel LFH (Sol M5).
+  (def build-fixture-trunc-extra-lfh-bin () -> str
+    (let ((pkl (pkl-proto2-state-dict (list (vec "w" "FloatStorage" "0" 1 0 (list 1) (list 1))))))
+      (build-zip-entries
+        (list (vec "archive/data.pkl" 0 pkl pkl (pack-u16-le 1234))
+              (vec "archive/data/0" 0 (pack-u32-le 1065353216) (pack-u32-le 1065353216) "")))))
+
+  ;; Builds a ZIP .bin with a truncated 3-byte extra-field TLV on a non-sentinel Central Directory entry (Sol M5).
+  (def build-fixture-trunc-extra-cd-bin () -> str
+    (let* ((pkl (pkl-proto2-state-dict (list (vec "w" "FloatStorage" "0" 1 0 (list 1) (list 1)))))
+           (name "archive/data.pkl")
+           (crc (z/crc32 pkl))
+           (lfh (bytes-concat (list (pack-u32-le 67324752) (pack-u16-le 20) (pack-u16-le 0)
+                                    (pack-u16-le 0) (pack-u16-le 0) (pack-u16-le 0)
+                                    (pack-u32-le crc) (pack-u32-le (len pkl)) (pack-u32-le (len pkl))
+                                    (pack-u16-le (len name)) (pack-u16-le 0) name pkl)))
+           (bad-xtra "ABC")
+           (cd (bytes-concat (list (pack-u32-le 33639248) (pack-u16-le 20) (pack-u16-le 20)
+                                   (pack-u16-le 0) (pack-u16-le 0) (pack-u16-le 0) (pack-u16-le 0)
+                                   (pack-u32-le crc) (pack-u32-le (len pkl)) (pack-u32-le (len pkl))
+                                   (pack-u16-le (len name)) (pack-u16-le (len bad-xtra)) (pack-u16-le 0)
+                                   (pack-u16-le 0) (pack-u16-le 0) (pack-u32-le 0) (pack-u32-le 0)
+                                   name bad-xtra)))
+           (eocd (bytes-concat (list (pack-u32-le 101010256) (pack-u16-le 0) (pack-u16-le 0)
+                                     (pack-u16-le 1) (pack-u16-le 1)
+                                     (pack-u32-le (len cd)) (pack-u32-le (len lfh)) (pack-u16-le 0)))))
+      (bytes-concat (list lfh cd eocd))))
+
+  ;; Builds a ZIP .bin with a truncated extra-field TLV on a data-descriptor (gpbf=8) LFH (Sol M5).
+  (def build-fixture-trunc-extra-dd-bin () -> str
+    (let* ((pkl (pkl-proto2-state-dict (list (vec "w" "FloatStorage" "0" 1 0 (list 1) (list 1)))))
+           (name "archive/data.pkl")
+           (crc (z/crc32 pkl))
+           (bad-xtra (cat "FB" (pack-u16-le 10) "ZZ")) ;; declares dlen=10 with only 2 payload bytes!
+           (lfh (bytes-concat (list (pack-u32-le 67324752) (pack-u16-le 20) (pack-u16-le 8)
+                                    (pack-u16-le 0) (pack-u16-le 0) (pack-u16-le 0)
+                                    (pack-u32-le 0) (pack-u32-le 0) (pack-u32-le 0)
+                                    (pack-u16-le (len name)) (pack-u16-le (len bad-xtra)) name bad-xtra pkl)))
+           (dd (bytes-concat (list (pack-u32-le 134695760) (pack-u32-le crc)
+                                   (pack-u32-le (len pkl)) (pack-u32-le (len pkl)))))
+           (cd-off (fx+ (len lfh) (len dd)))
+           (cd (bytes-concat (list (pack-u32-le 33639248) (pack-u16-le 20) (pack-u16-le 20)
+                                   (pack-u16-le 8) (pack-u16-le 0) (pack-u16-le 0) (pack-u16-le 0)
+                                   (pack-u32-le crc) (pack-u32-le (len pkl)) (pack-u32-le (len pkl))
+                                   (pack-u16-le (len name)) (pack-u16-le 0) (pack-u16-le 0)
+                                   (pack-u16-le 0) (pack-u16-le 0) (pack-u32-le 0) (pack-u32-le 0) name)))
+           (eocd (bytes-concat (list (pack-u32-le 101010256) (pack-u16-le 0) (pack-u16-le 0)
+                                     (pack-u16-le 1) (pack-u16-le 1)
+                                     (pack-u32-le (len cd)) (pack-u32-le cd-off) (pack-u16-le 0)))))
+      (bytes-concat (list lfh dd cd eocd))))
+
+  ;; ---- Unit Test Groups ----
+
+  ;; Tests pinned constants, path validation, split-output-path, join-path, and normpath-abs.
+  (def- check-paths () -> bool
+    (let ((bad-out (lambda ((p str) (lbl str)) -> bool
+                     (match (core/validate-output-path "--out-json" p)
+                       ((res/Err _e) t)
+                       ((res/Ok _) (require nil (cat "expected bad output path: " lbl))))))
+          (ok-out (lambda ((p str) (lbl str)) -> bool
+                    (match (core/validate-output-path "--out-json" p)
+                      ((res/Ok v) (same v p lbl))
+                      ((res/Err e) (require nil (cat "expected valid output path " lbl ": " e)))))))
+      (require (fx= (len (core/pinned-transformer-sha256)) 64) "pinned transformer sha len")
+      (require (fx= (len (core/pinned-vae-sha256)) 64) "pinned vae sha len")
+      (require (fx= (length (core/old-bf16-rel-paths)) 3) "old bf16 count")
+      (bad-out "" "empty")
+      (bad-out "/" "root slash")
+      (bad-out "a/b/" "trailing slash")
+      (bad-out "." "dot")
+      (bad-out ".." "dotdot")
+      (bad-out "a/." "trailing dot leaf")
+      (bad-out "a/.." "trailing dotdot leaf")
+      (bad-out "a/../b.json" "interior dotdot")
+      (bad-out "../b.json" "leading dotdot")
+      (bad-out "a\nb.json" "LF")
+      (bad-out "a\rb.json" "CR")
+      (bad-out (cat "a" (bytes-byte 0) "b.json") "NUL")
+      (bad-out (cat "a" (bytes-byte 31) "b.json") "0x1f")
+      (bad-out (cat "a" (bytes-byte 127) "b.json") "DEL 0x7f")
+      (bad-out (cat "a" (bytes-byte 255) "b.json") "invalid UTF-8 0xff")
+      (bad-out (cat (bytes-byte 192) (bytes-byte 175) "b.json") "overlong UTF-8")
+      (ok-out "summary.json" "simple leaf")
+      (ok-out "./summary.json" "dot-slash leaf")
+      (ok-out "/abs/a/./b/out.json" "abs nested")
+      (ok-out (cat "caf" (bytes-byte 195) (bytes-byte 169) "/out.json") "valid utf8")
+      (let ((p1 (core/split-output-path "/a/./b/out.json"))
+            (p2 (core/split-output-path "./out.json")))
+        (require (and (at p1 0) (equal (at p1 1) (list "a" "b")) (equal (at p1 2) "out.json")) "split abs")
+        (require (and (not (at p2 0)) (null (at p2 1)) (equal (at p2 2) "out.json")) "split rel"))
+      (same (core/normpath-abs "/") "/" "normpath root")
+      (same (core/normpath-abs "//a/b/") "//a/b" "normpath double slash")
+      (same (core/normpath-abs "///a/b/../c/./d/") "/a/c/d" "normpath triple + dotdot")
+      (same (core/normpath-abs "/../a") "/a" "normpath clamp root")
+      (same (core/join-path "/d/" "transformer/a.bin") "/d/transformer/a.bin" "join trailing slash")
+      (same (core/join-path "/d" "transformer/a.bin") "/d/transformer/a.bin" "join plain")))
+
+  ;; Helper summarizing core/parse-args outcome as a compact string for assertions.
+  (def- cli-tag ((args (list str))) -> str
+    (match (core/parse-args args)
+      ((core/Help) "HELP")
+      ((core/Bad msg) (cat "BAD:" msg))
+      ((core/Run a)
+       (string-join (list "RUN" (core/args-dit-dir a)
+                          (if (core/args-skip-sha-pin a) "skip" "pin")
+                          (if (core/args-remove-old-bf16 a) "rm" "keep")
+                          (core/args-out-json a)) "|"))))
+
+  ;; Tests strict CLI parsing including invalid path/flag rejection BEFORE --help.
+  (def- check-cli () -> bool
+    (same (cli-tag (list "--help")) "HELP" "bare --help")
+    (same (cli-tag (list "-h")) "HELP" "bare -h")
+    (same (cli-tag (list "--dit-dir" "/d")) "RUN|/d|pin|keep|" "minimal valid")
+    (same (cli-tag (list "--dit-dir=-d" "--skip-sha-pin" "--remove-old-bf16" "--out-json=-o.json"))
+          "RUN|-d|skip|rm|-o.json" "inline dashed values + switches")
+    (same (cli-tag (list "--dit-dir" "/d" "--out-json" "a/b.json" "--help")) "HELP" "valid args + --help")
+    ;; Invalid flags and output/dir paths MUST fail BEFORE --help!
+    (require (string-eq-at (cli-tag (list "--bogus" "--help")) 0 "BAD:unrecognized") "unknown before help")
+    (require (string-eq-at (cli-tag (list "--out-json" "bad/" "--help")) 0 "BAD:--out-json") "trailing slash before help")
+    (require (string-eq-at (cli-tag (list "--out-json" "." "--help")) 0 "BAD:--out-json") "dot before help")
+    (require (string-eq-at (cli-tag (list "--out-json" ".." "--help")) 0 "BAD:--out-json") "dotdot before help")
+    (require (string-eq-at (cli-tag (list "--out-json" "a/../b" "--help")) 0 "BAD:--out-json") "interior dotdot before help")
+    (require (string-eq-at (cli-tag (list "--out-json" "a\nb" "--help")) 0 "BAD:--out-json") "LF before help")
+    (require (string-eq-at (cli-tag (list "--out-json" "a\rb" "--help")) 0 "BAD:--out-json") "CR before help")
+    (require (string-eq-at (cli-tag (list "--out-json" (cat "a" (bytes-byte 0) "b") "--help")) 0 "BAD:--out-json") "NUL before help")
+    (require (string-eq-at (cli-tag (list "--out-json" (cat "a" (bytes-byte 255) "b") "--help")) 0 "BAD:--out-json") "utf8 before help")
+    (require (string-eq-at (cli-tag (list "--dit-dir=" "--help")) 0 "BAD:--dit-dir") "empty dit-dir before help")
+    (require (string-eq-at (cli-tag nil) 0 "BAD:the following arguments are required: --dit-dir") "missing dit-dir")
+    (require (string-eq-at (cli-tag (list "-h" "--help")) 0 "BAD:argument -h/--help: given more than once") "dup help")
+    (require (string-eq-at (cli-tag (list "--dit-dir" "a" "--dit-dir=b")) 0 "BAD:argument --dit-dir: given more than once") "dup dit")
+    (require (string-eq-at (cli-tag (list "--help=1")) 0 "BAD:argument -h/--help: ignored explicit") "inline help")
+    (require (string-eq-at (cli-tag (list "--skip-sha-pin=1")) 0 "BAD:argument --skip-sha-pin: ignored explicit") "inline switch")
+    (require (string-eq-at (cli-tag (list "--dit-dir" "--skip-sha-pin")) 0 "BAD:argument --dit-dir: expected one") "dashed val")
+    (require (string-eq-at (cli-tag (list "--dit-dir" "d" "--" "--help")) 0 "BAD:unrecognized") "after --"))
+
+  ;; Tests unsigned 64-bit rlim_t limits, signed loff_t effective-fsize clamp, fdinfo u32 octal, and stat ppid.
+  (def- check-proc-parsers () -> bool
+    (let ((lim (lambda ((soft str) (hard str)) -> str
+                 (cat "Limit                     Soft Limit           Hard Limit           Units     \n"
+                      "Max file size             " soft " " hard " bytes     \n")))
+          (lim-err (lambda ((txt str) (lbl str)) -> bool
+                     (match (core/parse-fsize-limit txt)
+                       ((res/Err _e) t)
+                       ((res/Ok _) (require nil (cat "expected limits err: " lbl))))))
+          (fdi-err (lambda ((txt str) (lbl str)) -> bool
+                     (match (core/parse-fdinfo txt)
+                       ((res/Err _e) t)
+                       ((res/Ok _) (require nil (cat "expected fdinfo err: " lbl)))))))
+      ;; Valid unsigned 64-bit rlim_t limits & effective-fsize signed loff_t clamp!
+      (require (equal (core/parse-fsize-limit (lim "unlimited" "unlimited")) (res/Ok -1)) "unlim/unlim")
+      (require (equal (core/parse-fsize-limit (lim "4096" "18446744073709551614")) (res/Ok 4096)) "4096/u64-1")
+      (require (equal (core/parse-fsize-limit (lim "9223372036854775807" "18446744073709551614"))
+                      (res/Ok 9223372036854775807)) "INT64_MAX/u64-1")
+      (require (equal (core/parse-fsize-limit (lim "9223372036854775808" "18446744073709551614"))
+                      (res/Ok 9223372036854775808)) "INT64_MAX+1/u64-1 parsed as valid rlim_t")
+      (require (equal (core/parse-fsize-limit (lim "18446744073709551614" "18446744073709551614"))
+                      (res/Ok 18446744073709551614)) "u64-1/u64-1 parsed")
+      (require (equal (core/parse-fsize-limit (lim "18446744073709551614" "unlimited"))
+                      (res/Ok 18446744073709551614)) "u64-1/unlim parsed")
+      ;; effective-fsize clamp: soft > INT64_MAX -> 0!
+      (require (= (core/effective-fsize -1) -1) "effective unlimited")
+      (require (= (core/effective-fsize 4096) 4096) "effective 4096")
+      (require (= (core/effective-fsize 9223372036854775807) 9223372036854775807) "effective INT64_MAX")
+      (require (= (core/effective-fsize 9223372036854775808) 0) "effective INT64_MAX+1 -> 0")
+      (require (= (core/effective-fsize 18446744073709551614) 0) "effective u64-1 -> 0")
+      ;; limit-admits boundaries
+      (require (core/limit-admits (lim "4096" "18446744073709551614") 4096) "admits exact soft")
+      (require (not (core/limit-admits (lim "4096" "18446744073709551614") 4097)) "rejects soft+1")
+      (require (core/limit-admits (lim "9223372036854775808" "18446744073709551614") 0) "clamped soft admits 0")
+      (require (not (core/limit-admits (lim "9223372036854775808" "18446744073709551614") 1)) "clamped soft rejects 1")
+      ;; Limits rejections (mutant killers!)
+      (lim-err "" "empty")
+      (lim-err "Max file size 4096 4096 bytes" "unterminated")
+      (lim-err "Max file size 4096 4096 bytes\r\n" "CRLF")
+      (lim-err (cat (lim "4096" "4096") " Max file size 4096 4096 bytes\n") "indented duplicate")
+      (lim-err (cat (lim "4096" "4096") "Max file size 4096 4096 bytes\n") "col-0 duplicate")
+      (lim-err (lim "4097" "4096") "soft > hard")
+      (lim-err (lim "18446744073709551614" "18446744073709551613") "u64 soft > hard")
+      (lim-err (lim "unlimited" "18446744073709551614") "unlim soft finite hard")
+      (lim-err (lim "18446744073709551615" "unlimited") "RLIM_INFINITY decimal soft")
+      (lim-err (lim "0" "18446744073709551615") "RLIM_INFINITY decimal hard")
+      (lim-err "Max file size 4096 4096 kbytes\n" "wrong units")
+      (lim-err "Max file size 4096 4096 bytes extra\n" "trailing garbage")
+      ;; fdinfo valid & rejections
+      (require (equal (core/parse-fdinfo "pos:\t123\nflags:\t037777777777\n") (res/Ok (cons 123 4294967295))) "max u32 octal")
+      (require (equal (core/parse-fdinfo "pos:\t9223372036854775807\nflags:\t02000\n")
+                      (res/Ok (cons 9223372036854775807 1024))) "max pos + O_APPEND")
+      (fdi-err "" "empty")
+      (fdi-err "pos:\t0\nflags:\t0\r\n" "CRLF")
+      (fdi-err "pos:\t0\nflags:\t0" "unterminated")
+      (fdi-err "pos:\t0\nflags:\t040000000000\n" "octal > u32 max")
+      (fdi-err "pos:\t0\nflags:\t08\n" "non-octal digit 8")
+      (fdi-err "pos:\t9223372036854775808\nflags:\t0\n" "pos > INT64_MAX")
+      (fdi-err "pos: 0\nflags:\t0\n" "space instead of tab")
+      (fdi-err " pos:\t0\npos:\t0\nflags:\t0\n" "indented pos")
+      (fdi-err "pos:\t0\npos:\t0\nflags:\t0\n" "dup pos")
+      (fdi-err "pos:\t0\nflags:\t0\nflags:\t0\n" "dup flags")
+      (fdi-err "pos:\t0\n" "missing flags")
+      ;; output-admits O_APPEND vs non-append
+      (require (core/output-admits (lim "15" "15") "pos:\t10\nflags:\t0100001\n" 100 5) "non-append uses pos")
+      (require (not (core/output-admits (lim "15" "15") "pos:\t10\nflags:\t0100001\n" 100 6)) "non-append pos overflow")
+      (require (core/output-admits (lim "105" "105") "pos:\t0\nflags:\t0102001\n" 100 5) "O_APPEND uses fsize")
+      (require (not (core/output-admits (lim "105" "105") "pos:\t0\nflags:\t0102001\n" 100 6)) "O_APPEND fsize overflow")
+      ;; /proc/self/stat ppid parser
+      (same (core/parse-stat-ppid "1234 (script-abc) S 5678 1234 1234\n") "5678" "normal stat ppid")
+      (same (core/parse-stat-ppid "1234 (weird ) name (1)) R 9999 1234\n") "9999" "paren-in-comm stat ppid")
+      (same (core/parse-stat-ppid "1234 (x) S abc\n") "" "non-digit ppid rejected")))
+
+  ;; Tests ZIP/ZIP64 parsing, Pickle VM (Proto 2/4, legacy, security rejections), strided F32, header, and summary JSON.
+  (def- check-codecs-and-parity () -> bool
+    (let* ((tr-bin (build-fixture-transformer-bin))
+           (vae-bin (build-fixture-vae-bin))
+           (leg-bin (build-fixture-legacy-bin)))
+      ;; Parse transformer ZIP EOCD + CD + data.pkl + header parity!
+      (let* ((eocd (match (core/parse-zip-eocd tr-bin 0 (len tr-bin)) ((res/Ok e) e) ((res/Err e) (error e))))
+             (cd (sub tr-bin (core/zipeocd-cd-off eocd) (fx+ (core/zipeocd-cd-off eocd) (core/zipeocd-cd-size eocd))))
+             (ents (match (core/parse-zip-cd cd (core/zipeocd-entries eocd) (core/zipeocd-cd-off eocd))
+                     ((res/Ok m) m) ((res/Err e) (error e))))
+             (pfx (match (core/find-pytorch-archive-prefix ents) ((res/Ok p) p) ((res/Err e) (error e))))
+             (pkl-e (get ents (cat pfx "data.pkl")))
+             (pkl-off (match (core/validate-zip-lfh (sub tr-bin (core/zipentry-lh-off pkl-e) (len tr-bin))
+                                                    pkl-e (core/zipeocd-cd-off eocd))
+                        ((res/Ok o) o) ((res/Err e) (error e))))
+             (pkl (sub tr-bin pkl-off (fx+ pkl-off (core/zipentry-comp-size pkl-e))))
+             (specs (match (core/parse-pickle-state-dict pkl "tr.bin") ((res/Ok s) s) ((res/Err e) (error e))))
+             (in-sha (crypto/hex-encode (sha256 tr-bin)))
+             (hdr (match (core/encode-safetensors-header specs in-sha) ((res/Ok h) h) ((res/Err e) (error e))))
+             (want-st (expected-transformer-safetensors)))
+        (same pfx "archive/" "transformer archive prefix")
+        (require (fx= (length specs) 6) "transformer tensor count")
+        ;; Verify sorted order: a.bias, b.expand, empty.z, m.scalar, t.transp, z.weight
+        (same (core/tensorspec-name (nth 0 specs)) "a.bias" "sorted 0")
+        (same (core/tensorspec-name (nth 4 specs)) "t.transp" "sorted 4")
+        (same (core/tensorspec-name (nth 5 specs)) "z.weight" "sorted 5")
+        (require (not (core/tensorspec-contiguous (nth 4 specs))) "t.transp is non-contiguous")
+        (require (not (core/tensorspec-contiguous (nth 1 specs))) "b.expand is non-contiguous")
+        (require (core/tensorspec-contiguous (nth 5 specs)) "z.weight is contiguous")
+        ;; Verify strided extraction matches exact contiguous target bytes!
+        (same (core/extract-strided-f32-chunk (tr-t-storage) (nth 4 specs) 0 6 t) (tr-t-contig) "strided transposed")
+        (same (core/extract-strided-f32-chunk (tr-exp-storage) (nth 1 specs) 0 4 t) (tr-exp-contig) "strided broadcast")
+        ;; Split-chunk strided extraction (elements [0..2) + [2..6)) must equal full extraction!
+        (same (cat (core/extract-strided-f32-chunk (tr-t-storage) (nth 4 specs) 0 2 t)
+                   (core/extract-strided-f32-chunk (tr-t-storage) (nth 4 specs) 2 4 t))
+              (tr-t-contig) "chunked strided continuity")
+        ;; Verify big-endian strided extraction matches exact LE bytes!
+        (same (core/extract-strided-f32-chunk (core/bswap32-chunk (tr-t-storage)) (nth 4 specs) 0 6 nil)
+              (tr-t-contig) "big-endian strided")
+        ;; Verify exact byte-for-byte header parity (including 8-byte space padding)!
+        (same hdr (sub want-st 0 (len hdr)) "exact safetensors header parity")
+        (require (fx= (fxmod (fx- (len hdr) 8) 8) 0) "safetensors header 8-byte aligned"))
+      ;; Parse Protocol 4 VAE pickle & legacy 5-pickle header!
+      (let* ((lp (match (core/parse-legacy-bin-header leg-bin "leg.bin") ((res/Ok p) p) ((res/Err e) (error e)))))
+        (require (and (fx= (length (core/legacyplan-specs lp)) 2)
+                      (equal (core/legacyplan-keys lp) (list "0"))
+                      (core/legacyplan-little-endian lp))
+                 "legacy 5-pickle header parsed"))
+      ;; Security & validation rejections (mutant killers!)
+      (let* ((bad-dt (build-fixture-bad-dtype-bin))
+             (evil (build-fixture-evil-pickle-bin))
+             (nont (build-fixture-non-tensor-bin))
+             (extract-pkl (lambda ((zbuf str)) -> str
+                            (let* ((e (match (core/parse-zip-eocd zbuf 0 (len zbuf)) ((res/Ok x) x) ((res/Err m) (error m))))
+                                   (cd (sub zbuf (core/zipeocd-cd-off e) (fx+ (core/zipeocd-cd-off e) (core/zipeocd-cd-size e))))
+                                   (m (match (core/parse-zip-cd cd (core/zipeocd-entries e) (core/zipeocd-cd-off e))
+                                        ((res/Ok x) x) ((res/Err msg) (error msg))))
+                                   (pe (get m "archive/data.pkl"))
+                                   (o (match (core/validate-zip-lfh (sub zbuf (core/zipentry-lh-off pe) (len zbuf)) pe (core/zipeocd-cd-off e))
+                                        ((res/Ok x) x) ((res/Err msg) (error msg)))))
+                              (sub zbuf o (fx+ o (core/zipentry-comp-size pe)))))))
+        (match (core/parse-pickle-state-dict (extract-pkl bad-dt) "bad_dt.bin")
+          ((res/Err msg) (require (fx>= (string-find msg "Expected F32 tensor" 0) 0) "bad dtype err"))
+          ((res/Ok _) (require nil "must reject BF16 tensor")))
+        (match (core/parse-pickle-state-dict (extract-pkl evil) "evil.bin")
+          ((res/Err msg) (require (fx>= (string-find msg "weights_only rejected" 0) 0) "evil pickle err"))
+          ((res/Ok _) (require nil "must reject os.system")))
+        (match (core/parse-pickle-state-dict (extract-pkl nont) "nont.bin")
+          ((res/Err msg) (require (fx>= (string-find msg "Non-tensor entry" 0) 0) "non-tensor err"))
+          ((res/Ok _) (require nil "must reject non-tensor float"))))
+      ;; Mutant killer: overflowing shape prefix [10^12, 10^12, 0] must be rejected even with trailing 0 dim!
+      (let* ((ovf-pkl (bytes-concat
+                        (list (bytes-byte 128) (bytes-byte 2)
+                              "}" (p2-str "ovf")
+                              "ctorch._utils\n_rebuild_tensor_v2\n"
+                              (bytes-byte 40) (bytes-byte 40)
+                              (p2-str "storage") "ctorch\nFloatStorage\n" (p2-str "0") (p2-str "cpu") (p-int 0)
+                              (bytes-byte 116) (bytes-byte 81)
+                              (p-int 0)
+                              ;; LONG1 6-byte 10^12 (0xE8D4A51000 = 00 10 a5 d4 e8 00) x 2 + 0
+                              (bytes-byte 138) (bytes-byte 6)
+                              (bytes-byte 0) (bytes-byte 16) (bytes-byte 165) (bytes-byte 212) (bytes-byte 232) (bytes-byte 0)
+                              (bytes-byte 138) (bytes-byte 6)
+                              (bytes-byte 0) (bytes-byte 16) (bytes-byte 165) (bytes-byte 212) (bytes-byte 232) (bytes-byte 0)
+                              (p-int 0) (bytes-byte 135)
+                              (p-int-tuple (list 1 1 1))
+                              (bytes-byte 137) "N" (bytes-byte 116) "Rs."))))
+        (match (core/parse-pickle-state-dict ovf-pkl "ovf.bin")
+          ((res/Err msg) (require (fx>= (string-find msg "overflows" 0) 0) (cat "ovf prefix msg: " msg)))
+          ((res/Ok _) (require nil "must reject overflowing shape prefix before 0"))))
+      ;; Mutant killer: mixed BINPUT 0 + MEMOIZE stores at memo[1] (matching CPython len(memo)), not memo[0]!
+      (let* ((mix-pkl (bytes-concat
+                        (list (bytes-byte 128) (bytes-byte 4)
+                              "}" (bytes-byte 113) (bytes-byte 0) ;; BINPUT 0 -> dict at memo[0]
+                              (p4-str "k") (bytes-byte 148)       ;; MEMOIZE -> "k" at memo[1], NOT overwriting memo[0]!
+                              (bytes-byte 104) (bytes-byte 0)     ;; BINGET 0 -> still the dict!
+                              (bytes-byte 48) (bytes-byte 48) ".")))) ;; POP dict, POP "k", STOP -> returns memo[0] dict
+        (match (core/parse-pickle-state-dict mix-pkl "mix.bin")
+          ((res/Ok xs) (require (null xs) "mixed BINPUT+MEMOIZE empty dict"))
+          ((res/Err e) (require nil (cat "mixed BINPUT+MEMOIZE failed: " e)))))
+      ;; Verify ZIP64 EOCD parser directly on a synthetic 56-byte ZIP64 EOCD record.
+      (let ((z64 (bytes-concat (list (pack-u32-le 101075792) (pack-u64-le 44) (pack-u16-le 45) (pack-u16-le 45)
+                                     (pack-u32-le 0) (pack-u32-le 0) (pack-u64-le 2) (pack-u64-le 2)
+                                     (pack-u64-le 120) (pack-u64-le 1000)))))
+        (match (core/parse-zip64-eocd z64 2000 2100)
+          ((res/Ok ze) (require (and (fx= (core/zipeocd-entries ze) 2)
+                                     (fx= (core/zipeocd-cd-off ze) 1000)
+                                     (fx= (core/zipeocd-cd-size ze) 120)) "zip64 eocd"))
+          ((res/Err e) (require nil (cat "zip64 eocd failed: " e)))))
+      ;; Verify byteorder parser
+      (require (equal (core/parse-byteorder "little\n") (res/Ok t)) "byteorder little")
+      (require (equal (core/parse-byteorder "big") (res/Ok nil)) "byteorder big")
+      (require (match (core/parse-byteorder "pdp11") ((res/Err _) t) (_ nil)) "byteorder invalid")
+      ;; Verify Python ensure_ascii=True JSON summary formatting (including non-ASCII BMP + astral code points).
+      (let* ((utf-dir (cat "/caf" (bytes-byte 195) (bytes-byte 169) "/" (bytes-byte 240) (bytes-byte 159) (bytes-byte 154) (bytes-byte 128)))
+             (r1 (core/make-convertresult "/d/t.bin" "aa" "/d/t.st" "bb" 6))
+             (r2 (core/make-convertresult "/d/v.bin" "cc" "/d/v.st" "dd" 2))
+             (js (core/format-summary-json utf-dir r1 r2)))
+        (require (fx>= (string-find js "\"dit_dir\": \"/caf\\u00e9/\\ud83d\\ude80\"" 0) 0)
+                 (cat "ensure_ascii summary mismatch: " js))
+        (require (not (fx= (byte js (fx- (len js) 1)) 10)) "summary has no trailing newline"))
+      (require (fx> (len vae-bin) 0) "vae fixture non-empty")))
+
+  ;; Helper: extracts data.pkl bytes from a ZIP or ZIP64 buffer via core parsers.
+  (def- extract-zip-pkl ((zbuf str)) -> (res/Result str str)
+    (match (core/parse-zip-eocd zbuf 0 (len zbuf))
+      ((res/Err e) (res/Err e))
+      ((res/Ok e0)
+       (let ((er (if (core/zipeocd-need-zip64 e0)
+                   (let ((zo (core/zipeocd-zip64-off e0)))
+                     (core/parse-zip64-eocd (sub zbuf zo (fx+ zo 56)) zo (len zbuf)))
+                   (res/Ok e0))))
+         (match er
+           ((res/Err e) (res/Err e))
+           ((res/Ok e)
+            (let ((cd (sub zbuf (core/zipeocd-cd-off e) (fx+ (core/zipeocd-cd-off e) (core/zipeocd-cd-size e)))))
+              (match (core/parse-zip-cd cd (core/zipeocd-entries e) (core/zipeocd-cd-off e))
+                ((res/Err msg) (res/Err msg))
+                ((res/Ok m)
+                 (match (core/find-pytorch-archive-prefix m)
+                   ((res/Err msg) (res/Err msg))
+                   ((res/Ok pfx)
+                    (let ((pe (get m (cat pfx "data.pkl"))))
+                      (match (core/validate-zip-lfh (sub zbuf (core/zipentry-lh-off pe) (len zbuf))
+                                                    pe (core/zipeocd-cd-off e))
+                        ((res/Err msg) (res/Err msg))
+                        ((res/Ok o) (res/Ok (sub zbuf o (fx+ o (core/zipentry-comp-size pe))))))))))))))))))
+
+  ;; Tests all 8 safetensors header length mod-8 residues (kills the "pad==8 on already-aligned header" mutant!).
+  (def- check-alignment-residues ((k i64)) -> bool
+    (if (fx>= k 8)
+      t
+      (let* ((nm (sub "aaaaaaaa" 0 (fx+ k 1)))
+             (sp (core/make-tensorspec nm "0" 1 0 (list 1) (list 1) 1 4 t))
+             (sha (sub "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" 0 64))
+             (hdr (match (core/encode-safetensors-header (list sp) sha)
+                    ((res/Ok h) h) ((res/Err e) (error e))))
+             (hlen (bytes-u32-at hdr 0))
+             (body (sub hdr 8 (len hdr)))
+             (trimmed-end (trim-spaces-end body (len body)))
+             (pad (fx- hlen trimmed-end)))
+        (require (fx= (len hdr) (fx+ 8 hlen)) (cat "align k=" (str k) " total len"))
+        (require (fx= (fxmod hlen 8) 0) (cat "align k=" (str k) " mod 8 == 0"))
+        (require (and (fx>= pad 0) (fx< pad 8)) (cat "align k=" (str k) " pad strictly in 0..7 (never 8!)"))
+        (require (fx= pad (fxmod (fx- 8 (fxmod trimmed-end 8)) 8)) (cat "align k=" (str k) " exact pad"))
+        (check-alignment-residues (fx+ k 1)))))
+
+  ;; Trims trailing ASCII space bytes (0x20) from s[0..n).
+  (def- trim-spaces-end ((s str) (n i64)) -> i64
+    (if (and (fx> n 0) (fx= (byte s (fx- n 1)) 32)) (trim-spaces-end s (fx- n 1)) n))
+
+  ;; R2 adversarial & mutant-killer checks: authentic torch.save BUILD _metadata, _rebuild_tensor_v2/v3 metadata
+  ;; fail-closed, legacy little_endian=False, ZIP TLV validation, shared storage rejection, alignment residues,
+  ;; storage bounds off-by-1, stderr sanitization, hex codec, and streaming gather-plan parity!
+  (def- check-r2-mutant-killers () -> bool
+    ;; 1. Authentic PyTorch 2.8 nn.Sequential ZIP & Legacy fixtures (OrderedDict._metadata BUILD!)
+    (let* ((mz (build-fixture-torch-module-zip-bin))
+           (ml (build-fixture-torch-module-legacy-bin))
+           (mn (build-fixture-torch-lazy-neg-bin))
+           (mz-pkl (match (extract-zip-pkl mz) ((res/Ok p) p) ((res/Err e) (error (cat "torch zip pkl: " e)))))
+           (mz-specs (match (core/parse-pickle-state-dict mz-pkl "torch_zip.bin") ((res/Ok s) s) ((res/Err e) (error e))))
+           (ml-lp (match (core/parse-legacy-bin-header ml "torch_leg.bin") ((res/Ok p) p) ((res/Err e) (error e))))
+           (mn-pkl (match (extract-zip-pkl mn) ((res/Ok p) p) ((res/Err e) (error (cat "torch neg pkl: " e))))))
+      (require (fx= (length mz-specs) 4) "authentic torch ZIP module tensor count")
+      (same (core/tensorspec-name (nth 0 mz-specs)) "0.bias" "authentic torch ZIP sorted 0")
+      (same (core/tensorspec-name (nth 3 mz-specs)) "1.weight" "authentic torch ZIP sorted 3")
+      (require (and (fx= (length (core/legacyplan-specs ml-lp)) 4)
+                    (core/legacyplan-little-endian ml-lp)) "authentic torch legacy module parsed")
+      ;; Authentic PyTorch lazy-negative MUST fail closed with metadata error (Sol H1)!
+      (match (core/parse-pickle-state-dict mn-pkl "lazy_neg.bin")
+        ((res/Err msg) (require (fx>= (string-find msg "metadata" 0) 0) (cat "lazy-neg err: " msg)))
+        ((res/Ok _) (require nil "must reject authentic PyTorch lazy-negative metadata"))))
+    ;; 2. Synthetic _rebuild_tensor_v2 / _rebuild_tensor_v3 / _rebuild_parameter* metadata & hooks rejection (Sol H1)
+    (let* ((mk-v2 (lambda ((hooks-code str) (meta-code str)) -> str
+                    (bytes-concat
+                      (list (bytes-byte 128) (bytes-byte 2) "}" (p2-str "w")
+                            "ctorch._utils\n_rebuild_tensor_v2\n"
+                            (bytes-byte 40) (bytes-byte 40)
+                            (p2-str "storage") "ctorch\nFloatStorage\n" (p2-str "0") (p2-str "cpu") (p-int 2)
+                            (bytes-byte 116) (bytes-byte 81)
+                            (p-int 0) (p-int-tuple (list 2)) (p-int-tuple (list 1))
+                            (bytes-byte 137) hooks-code meta-code (bytes-byte 116) "Rs."))))
+           (mk-v3 (lambda ((st-mod str) (nbytes i64) (shape-dim i64) (dt-attr str) (meta-code str)) -> str
+                    (bytes-concat
+                      (list (bytes-byte 128) (bytes-byte 2) "}" (p2-str "w")
+                            "ctorch._utils\n_rebuild_tensor_v3\n"
+                            (bytes-byte 40) (bytes-byte 40)
+                            (p2-str "storage") (cat "c" st-mod "\nUntypedStorage\n")
+                            (p2-str "0") (p2-str "cpu") (p-int nbytes)
+                            (bytes-byte 116) (bytes-byte 81)
+                            (p-int 0) (p-int-tuple (list shape-dim)) (p-int-tuple (list 1))
+                            (bytes-byte 137) "N" (cat "ctorch\n" dt-attr "\n") meta-code (bytes-byte 116) "Rs."))))
+           (non-empty-d (cat "}" (p2-str "conj") (bytes-byte 136) "s")))
+      ;; v2 accepts empty dict/None metadata, rejects non-empty metadata & non-empty hooks!
+      (require (match (core/parse-pickle-state-dict (mk-v2 "N" "N") "v2_ok") ((res/Ok _) t) (_ nil)) "v2 None metadata ok")
+      (require (match (core/parse-pickle-state-dict (mk-v2 "}" "}") "v2_ok2") ((res/Ok _) t) (_ nil)) "v2 empty dict metadata ok")
+      (require (match (core/parse-pickle-state-dict (mk-v2 "N" non-empty-d) "v2_conj") ((res/Err _) t) (_ nil)) "v2 conj metadata rejected")
+      (require (match (core/parse-pickle-state-dict (mk-v2 non-empty-d "") "v2_hooks") ((res/Err _) t) (_ nil)) "v2 non-empty hooks rejected")
+      ;; v3 with torch.storage.UntypedStorage + nbytes (8 bytes == 2 F32 elements) + metadata checks (Neon M1)!
+      (match (core/parse-pickle-state-dict (mk-v3 "torch.storage" 8 2 "float32" "") "v3_7ok")
+        ((res/Ok xs) (require (and (fx= (length xs) 1) (fx= (core/tensorspec-storage-numel (nth 0 xs)) 2))
+                              "v3 UntypedStorage 8 bytes -> 2 F32 elements"))
+        ((res/Err e) (require nil (cat "v3 7-arg torch.storage.UntypedStorage failed: " e))))
+      (require (match (core/parse-pickle-state-dict (mk-v3 "torch" 8 2 "float32" "N") "v3_8ok") ((res/Ok _) t) (_ nil))
+        "v3 8-arg torch.UntypedStorage None ok")
+      (require (match (core/parse-pickle-state-dict (mk-v3 "torch.storage" 8 3 "float32" "") "v3_oob") ((res/Err _) t) (_ nil))
+        "v3 UntypedStorage 8 bytes rejects 3-element shape (catches 4x nbytes-vs-numel bug)")
+      (require (match (core/parse-pickle-state-dict (mk-v3 "torch.storage" 6 1 "float32" "") "v3_unalign") ((res/Err _) t) (_ nil))
+        "v3 UntypedStorage unaligned 6 bytes rejected")
+      (require (match (core/parse-pickle-state-dict (mk-v3 "torch.storage" 8 2 "float16" "") "v3_f16") ((res/Err _) t) (_ nil))
+        "v3 UntypedStorage non-F32 float16 rejected")
+      (require (match (core/parse-pickle-state-dict (mk-v3 "torch.storage" 8 2 "UntypedStorage" "") "v3_bad_dt") ((res/Err _) t) (_ nil))
+        "v3 UntypedStorage as dtype rejected")
+      (require (match (core/parse-pickle-state-dict (mk-v3 "torch.storage" 8 2 "float32" non-empty-d) "v3_conj") ((res/Err _) t) (_ nil))
+        "v3 conj metadata rejected")
+      ;; UntypedStorage passed to _rebuild_tensor_v2 (no dtype) must fail closed!
+      (let ((v2-ut (bytes-concat
+                     (list (bytes-byte 128) (bytes-byte 2) "}" (p2-str "w")
+                           "ctorch._utils\n_rebuild_tensor_v2\n"
+                           (bytes-byte 40) (bytes-byte 40)
+                           (p2-str "storage") "ctorch.storage\nUntypedStorage\n" (p2-str "0") (p2-str "cpu") (p-int 8)
+                           (bytes-byte 116) (bytes-byte 81)
+                           (p-int 0) (p-int-tuple (list 2)) (p-int-tuple (list 1))
+                           (bytes-byte 137) "N" (bytes-byte 116) "Rs."))))
+        (require (match (core/parse-pickle-state-dict v2-ut "v2_ut") ((res/Err _) t) (_ nil))
+          "UntypedStorage in _rebuild_tensor_v2 rejected"))
+      ;; _rebuild_parameter_with_state rejects non-empty state!
+      (let* ((param-pkl (lambda ((st-code str)) -> str
+                          (bytes-concat
+                            (list (bytes-byte 128) (bytes-byte 2) "}" (p2-str "p")
+                                  "ctorch._utils\n_rebuild_parameter_with_state\n"
+                                  (bytes-byte 40)
+                                  "ctorch._utils\n_rebuild_tensor\n"
+                                  (bytes-byte 40) (bytes-byte 40)
+                                  (p2-str "storage") "ctorch\nFloatStorage\n" (p2-str "0") (p2-str "cpu") (p-int 2)
+                                  (bytes-byte 116) (bytes-byte 81)
+                                  (p-int 0) (p-int-tuple (list 2)) (p-int-tuple (list 1)) (bytes-byte 116) "R"
+                                  (bytes-byte 137) "N" st-code (bytes-byte 116) "Rs.")))))
+        (require (match (core/parse-pickle-state-dict (param-pkl "N") "p_ok") ((res/Ok _) t) (_ nil)) "param None state ok")
+        (require (match (core/parse-pickle-state-dict (param-pkl non-empty-d) "p_bad") ((res/Err _) t) (_ nil)) "param non-empty state rejected")))
+    ;; 3. BUILD state variations: accept dict / (None, dict) / (dict, None); reject PInt / PListRef / non-dict target!
+    (let ((mk-build (lambda ((state-ops str)) -> str
+                      (cat (bytes-byte 128) (bytes-byte 2) "ccollections\nOrderedDict\n" (bytes-byte 41) "R" state-ops "b."))))
+      (require (match (core/parse-pickle-state-dict (mk-build (cat "}" (p2-str "_metadata") "}" "s")) "b_dict") ((res/Ok _) t) (_ nil)) "BUILD dict ok")
+      (require (match (core/parse-pickle-state-dict (mk-build (cat "N}" (bytes-byte 134))) "b_t0") ((res/Ok _) t) (_ nil)) "BUILD (None, dict) ok")
+      (require (match (core/parse-pickle-state-dict (mk-build (cat "}N" (bytes-byte 134))) "b_t1") ((res/Ok _) t) (_ nil)) "BUILD (dict, None) ok")
+      (require (match (core/parse-pickle-state-dict (mk-build (p-int 7)) "b_int") ((res/Err _) t) (_ nil)) "BUILD int rejected")
+      (require (match (core/parse-pickle-state-dict (mk-build "]") "b_list") ((res/Err _) t) (_ nil)) "BUILD list rejected"))
+    ;; 4. Legacy sys_info.little_endian=False MUST still report little-endian=t (Opus M1)!
+    (let ((lp-f (match (core/parse-legacy-bin-header (build-fixture-legacy-le-false-bin) "le_false.bin")
+                  ((res/Ok p) p) ((res/Err e) (error e)))))
+      (require (core/legacyplan-little-endian lp-f) "legacy sys_info little_endian=False ignored (always LE)"))
+    ;; 5. ZIP extra-field TLV truncation rejected in CD, LFH, and data-descriptor LFH (Sol M5)!
+    (require (match (extract-zip-pkl (build-fixture-trunc-extra-lfh-bin)) ((res/Err _) t) (_ nil)) "trunc LFH extra rejected")
+    (require (match (extract-zip-pkl (build-fixture-trunc-extra-cd-bin)) ((res/Err _) t) (_ nil)) "trunc CD extra rejected")
+    (require (match (extract-zip-pkl (build-fixture-trunc-extra-dd-bin)) ((res/Err _) t) (_ nil)) "trunc DD LFH extra rejected")
+    ;; 6. Storage bounds exact off-by-1 (kills storage-bounds-removed mutant!)
+    (let ((mk-bnd (lambda ((snumel i64) (soff i64) (sh (list i64)) (st (list i64))) -> str
+                    (pkl-proto2-state-dict (list (vec "w" "FloatStorage" "0" snumel soff sh st))))))
+      (require (match (core/parse-pickle-state-dict (mk-bnd 4 0 (list 4) (list 1)) "b_exact") ((res/Ok _) t) (_ nil)) "exact bounds ok")
+      (require (match (core/parse-pickle-state-dict (mk-bnd 4 1 (list 4) (list 1)) "b_off1") ((res/Err _) t) (_ nil)) "off+len > snumel rejected")
+      (require (match (core/parse-pickle-state-dict (mk-bnd 4 0 (list 2) (list 4)) "b_str1") ((res/Err _) t) (_ nil)) "max_idx == snumel rejected")
+      (require (match (core/parse-pickle-state-dict (mk-bnd 4 4 (list 0) (list 1)) "b_z_ok") ((res/Ok _) t) (_ nil)) "zero-dim soff==snumel ok")
+      (require (match (core/parse-pickle-state-dict (mk-bnd 4 5 (list 0) (list 1)) "b_z_bad") ((res/Err _) t) (_ nil)) "zero-dim soff>snumel rejected"))
+    ;; 7. Tied & overlapping contiguous tensors rejected; disjoint/non-contiguous accepted (Opus L2)!
+    (let ((t-pkl (match (extract-zip-pkl (build-fixture-tied-bin)) ((res/Ok p) p) ((res/Err e) (error e))))
+          (o-pkl (match (extract-zip-pkl (build-fixture-overlap-bin)) ((res/Ok p) p) ((res/Err e) (error e)))))
+      (require (match (core/parse-pickle-state-dict t-pkl "tied.bin")
+                 ((res/Err m) (fx>= (string-find m "share memory" 0) 0)) (_ nil)) "tied contiguous rejected")
+      (require (match (core/parse-pickle-state-dict o-pkl "overlap.bin")
+                 ((res/Err m) (fx>= (string-find m "share memory" 0) 0)) (_ nil)) "overlapping contiguous rejected")
+      ;; Two non-contiguous views over same storage MUST succeed (Python v.contiguous() clones them)
+      (let ((nc-pkl (pkl-proto2-state-dict
+                      (list (vec "t1" "FloatStorage" "0" 6 0 (list 3 2) (list 1 3))
+                            (vec "t2" "FloatStorage" "0" 6 0 (list 3 2) (list 1 3))))))
+        (require (match (core/parse-pickle-state-dict nc-pkl "nc_shared.bin") ((res/Ok xs) (fx= (length xs) 2)) (_ nil))
+          "shared non-contiguous accepted")))
+    ;; 8. Safetensors 8-byte alignment across ALL 8 residues 0..7 (kills extra-8-byte-pad mutant!)
+    (check-alignment-residues 0)
+    ;; 9. Diagnostic sanitization (C0, DEL, C1 U+0080..U+009F, raw invalid UTF-8 0x9b, bidi controls) & hex codec (Opus L1)!
+    (let* ((c1-csi (cat (bytes-byte 194) (bytes-byte 155)))
+           (c1-pad (cat (bytes-byte 194) (bytes-byte 128)))
+           (bidi-rlo (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte 174)))
+           (bidi-lri (cat (bytes-byte 226) (bytes-byte 129) (bytes-byte 166)))
+           (bidi-alm (cat (bytes-byte 216) (bytes-byte 156)))
+           (bidi-rlm (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte 143)))
+           (line-sep (cat (bytes-byte 226) (bytes-byte 128) (bytes-byte 168)))
+           (cafe (cat "caf" (bytes-byte 195) (bytes-byte 169)))
+           (raw-hostile (cat "a" (bytes-byte 27) "[31m\r\n\t" (bytes-byte 0) (bytes-byte 127) "\\z"))
+           (s1 (core/sanitize-diag-str raw-hostile))
+           (s2 (core/sanitize-stderr-msg raw-hostile))
+           (s3 (core/sanitize-diag-str (cat cafe c1-csi c1-pad (bytes-byte 155) bidi-rlo bidi-lri bidi-alm bidi-rlm line-sep))))
+      (same s1 "a\\x1b[31m\\r\\n\\t\\x00\\x7f\\\\z" "sanitize-diag-str exact C0/DEL/bs escapes")
+      (same s2 "a\\x1b[31m\\r\\n\\t\\x00\\x7f\\z" "sanitize-stderr-msg preserves backslash")
+      (same s3 (cat cafe "\\x9b\\x80\\x9b\\u202e\\u2066\\u061c\\u200f\\u2028")
+        "sanitize-diag-str escapes C1, raw 0x9b, bidi, and line-sep while preserving valid UTF-8"))
+    (let ((hx (core/bytes-to-hex (cat (bytes-byte 0) (bytes-byte 15) (bytes-byte 160) (bytes-byte 255)))))
+      (same hx "000fa0ff" "bytes-to-hex")
+      (require (equal (core/hex-to-bytes hx) (res/Ok (cat (bytes-byte 0) (bytes-byte 15) (bytes-byte 160) (bytes-byte 255)))) "hex round-trip")
+      (require (match (core/hex-to-bytes "abc") ((res/Err _) t) (_ nil)) "odd hex rejected")
+      (require (match (core/hex-to-bytes "zz") ((res/Err _) t) (_ nil)) "non-hex rejected"))
+    ;; 10. Streaming strided collapse-contig-tail & GatherPlan chunk continuity (kills Opus M1 chunk-start-0 mutant!)
+    (let* ((ct1 (core/collapse-contig-tail (list 4 1 8) (list 100 999 1)))
+           (ct2 (core/collapse-contig-tail (list 3 2) (list 1 3)))
+           (sp-t (core/make-tensorspec "t" "4" 7 1 (list 3 2) (list 1 3) 6 24 nil))
+           (gp (core/build-strided-gather-plan sp-t 0 6))
+           (gp0 (core/build-strided-gather-plan sp-t 0 2))
+           (gp2 (core/build-strided-gather-plan sp-t 2 4))
+           (u0 (core/scatter-f32-run (u8-vec-make 24 0) (tr-t-storage) 0 gp 0 6 t))
+           (u-be (core/scatter-f32-run (u8-vec-make 24 0) (core/bswap32-chunk (tr-t-storage)) 0 gp 0 6 nil))
+           (ua (core/scatter-f32-run (u8-vec-make 8 0) (tr-t-storage) 0 gp0 0 2 t))
+           (ub (core/scatter-f32-run (u8-vec-make 16 0) (tr-t-storage) 0 gp2 0 4 t)))
+      (require (and (equal (at ct1 0) (list 4)) (equal (at ct1 1) (list 100)) (fx= (at ct1 2) 8)) "collapse-contig-tail")
+      (require (fx= (core/outer-slice-offset 2 (at ct1 0) (at ct1 1) 5) 205) "outer-slice-offset")
+      (require (fx= (at ct2 2) 1) "transposed run-elems == 1")
+      (require (fx= (core/gatherplan-count gp) 6) "gatherplan count")
+      (same (bytes-from-tvec u0 0 24) (tr-t-contig) "gather-plan LE transposed parity")
+      (same (bytes-from-tvec u-be 0 24) (tr-t-contig) "gather-plan BE transposed parity")
+      (same (cat (bytes-from-tvec ua 0 8) (bytes-from-tvec ub 0 16)) (tr-t-contig)
+        "gather-plan split chunks (0,2)+(2,4) == (0,6)")
+      (require (not (fx= (core/gather-src-at gp2 0) (core/gather-src-at gp0 0)))
+        "gather-plan chunk 2 does not start at chunk 0 offset"))
+    ;; 11. Stale BF16 leaf matcher
+    (require (core/old-bf16-leaf-match? t "diffusion_pytorch_model.bf16.safetensors") "bf16 tr match")
+    (require (not (core/old-bf16-leaf-match? t "decoder.bf16.safetensors")) "bf16 tr non-match")
+    (require (core/old-bf16-leaf-match? nil "decoder.bf16.safetensors") "bf16 vae decoder match")
+    (require (core/old-bf16-leaf-match? nil "diffusion_pytorch_model.bf16.safetensors") "bf16 vae model match"))
+
+  ;; R3 regression & mutant-killer checks: 61-bit fx+ wraparound in ZIP64/CD/LFH bounds (Neon M2),
+  ;; Protocol 0 opcode rejection I/L/p/g (Neon L1), and LFH-vs-CD cross-checks (Opus M1).
+  (def- check-r3-regressions () -> bool
+    ;; 1. Neon M2: 61-bit fx+ wraparound bounds checks MUST fail closed!
+    ;; 1a. parse-zip64-eocd with record_size = 2^60 - 1 (1152921504606846975)
+    (let ((z64-ovf (bytes-concat (list (pack-u32-le 101075792) (pack-u64-le 1152921504606846975)
+                                       (pack-u16-le 45) (pack-u16-le 45)
+                                       (pack-u32-le 0) (pack-u32-le 0) (pack-u64-le 1) (pack-u64-le 1)
+                                       (pack-u64-le 60) (pack-u64-le 1000)))))
+      (require (match (core/parse-zip64-eocd z64-ovf 2000 2100) ((res/Err _) t) (_ nil))
+        "ZIP64 record_size = 2^60 - 1 rejected"))
+    ;; 1b. parse-zip-eocd with ZIP64 EOCD locator z64-off = 2^60 - 10 (1152921504606846966)
+    (let ((tail-ovf (bytes-concat (list (pack-u32-le 117853008) (pack-u32-le 0)
+                                        (pack-u64-le 1152921504606846966) (pack-u32-le 1)
+                                        (pack-u32-le 101010256) (pack-u16-le 65535) (pack-u16-le 65535)
+                                        (pack-u16-le 65535) (pack-u16-le 65535)
+                                        (pack-u32-le 4294967295) (pack-u32-le 4294967295) (pack-u16-le 0)))))
+      (require (match (core/parse-zip-eocd tail-ovf 100 142) ((res/Err _) t) (_ nil))
+        "ZIP64 locator z64-off = 2^60 - 10 rejected"))
+    ;; 1c. parse-zip-cd with ZIP64 extra lhoff = 2^60 - 10 (1152921504606846966)
+    (let* ((nm "a/data.pkl")
+           (x64 (cat (pack-u16-le 1) (pack-u16-le 8) (pack-u64-le 1152921504606846966)))
+           (cd-ovf (bytes-concat (list (pack-u32-le 33639248) (pack-u16-le 45) (pack-u16-le 45)
+                                       (pack-u16-le 0) (pack-u16-le 0) (pack-u16-le 0) (pack-u16-le 0)
+                                       (pack-u32-le 0) (pack-u32-le 0) (pack-u32-le 0)
+                                       (pack-u16-le (len nm)) (pack-u16-le (len x64)) (pack-u16-le 0)
+                                       (pack-u16-le 0) (pack-u16-le 0) (pack-u32-le 0)
+                                       (pack-u32-le 4294967295) nm x64))))
+      (require (match (core/parse-zip-cd cd-ovf 1 500) ((res/Err _) t) (_ nil))
+        "CD lhoff = 2^60 - 10 rejected"))
+    ;; 2. Neon L1: Protocol 0 opcodes I (0x49), L (0x4c), p (0x70), g (0x67) rejected!
+    (let ((reject-op (lambda ((pkl str) (lbl str)) -> bool
+                       (match (core/parse-pickle-state-dict pkl lbl)
+                         ((res/Err msg) (require (fx>= (string-find msg "unsupported opcode" 0) 0)
+                                          (cat lbl " err: " msg)))
+                         ((res/Ok _) (require nil (cat "must reject Protocol 0 opcode: " lbl)))))))
+      (reject-op (cat (bytes-byte 128) (bytes-byte 2) "I42\n.") "opcode I")
+      (reject-op (cat (bytes-byte 128) (bytes-byte 2) "L42L\n.") "opcode L")
+      (reject-op (cat (bytes-byte 128) (bytes-byte 2) "}p0\n.") "opcode p")
+      (reject-op (cat (bytes-byte 128) (bytes-byte 2) "}" (bytes-byte 113) (bytes-byte 0) "g0\n.") "opcode g"))
+    ;; 3. Opus M1: LFH-vs-CD cross-check unit tests (signature, method, gpbf, filename, CRC, comp, uncomp, overflow, wrap)
+    (let* ((nm "archive/data.pkl")
+           (mk-lfh (lambda ((sig i64) (gpbf i64) (meth i64) (crc i64) (comp i64) (uncomp i64) (lname str)) -> str
+                     (bytes-concat (list (pack-u32-le sig) (pack-u16-le 20) (pack-u16-le gpbf)
+                                         (pack-u16-le meth) (pack-u16-le 0) (pack-u16-le 0)
+                                         (pack-u32-le crc) (pack-u32-le comp) (pack-u32-le uncomp)
+                                         (pack-u16-le (len lname)) (pack-u16-le 0) lname))))
+           (good-lfh (mk-lfh 67324752 0 0 12345 16 16 nm))
+           (good-ent (core/make-zipentry nm 0 0 12345 16 16 0)))
+      (require (equal (core/validate-zip-lfh good-lfh good-ent 200) (res/Ok (fx+ 30 (len nm)))) "LFH valid ok")
+      (require (match (core/validate-zip-lfh (mk-lfh 67324753 0 0 12345 16 16 nm) good-ent 200) ((res/Err _) t) (_ nil))
+        "LFH bad sig rejected")
+      (require (match (core/validate-zip-lfh (mk-lfh 67324752 0 8 12345 16 16 nm) good-ent 200) ((res/Err _) t) (_ nil))
+        "LFH method mismatch rejected")
+      (require (match (core/validate-zip-lfh (mk-lfh 67324752 2 0 12345 16 16 nm) good-ent 200) ((res/Err _) t) (_ nil))
+        "LFH gpbf mismatch rejected")
+      (require (match (core/validate-zip-lfh (mk-lfh 67324752 0 0 12345 16 16 "archive/data.pkX") good-ent 200) ((res/Err _) t) (_ nil))
+        "LFH filename mismatch rejected")
+      (require (match (core/validate-zip-lfh (mk-lfh 67324752 0 0 99999 16 16 nm) good-ent 200) ((res/Err _) t) (_ nil))
+        "LFH CRC mismatch rejected")
+      (require (match (core/validate-zip-lfh (mk-lfh 67324752 0 0 12345 12 16 nm) good-ent 200) ((res/Err _) t) (_ nil))
+        "LFH comp-size mismatch rejected")
+      (require (match (core/validate-zip-lfh (mk-lfh 67324752 0 0 12345 16 20 nm) good-ent 200) ((res/Err _) t) (_ nil))
+        "LFH uncomp-size mismatch rejected")
+      (require (match (core/validate-zip-lfh good-lfh good-ent (fx+ 30 (len nm))) ((res/Err _) t) (_ nil))
+        "LFH payload overflow CD rejected")
+      (require (match (core/validate-zip-lfh good-lfh (core/make-zipentry nm 0 0 12345 16 16 1152921504606846966) 200)
+                 ((res/Err _) t) (_ nil))
+        "LFH lhoff = 2^60 - 10 wraparound rejected"))
+    ;; 4. ascii-digits? helper
+    (require (core/ascii-digits? "12345") "ascii-digits? valid")
+    (require (not (core/ascii-digits? "")) "ascii-digits? empty")
+    (require (not (core/ascii-digits? "12a3")) "ascii-digits? alpha")
+    ;; 5. Opus R3 L1: --help accurately qualifies renameat2/RENAME_EXCHANGE rollback limits on pre-existing vs fresh outputs
+    (let ((ht (core/help-text)))
+      (require (and (fx>= (string-find ht "RENAME_EXCHANGE" 0) 0)
+                    (fx>= (string-find ht "fresh outputs still roll back via" 0) 0)
+                    (fx>= (string-find ht "cannot roll back a replaced file" 0) 0))
+        "help-text documents renameat2/RENAME_EXCHANGE rollback limitations")))
+
+  ;; Runs all pure (--caps none) core checks and returns t on success.
+  (def core-checks () -> bool
+    (and (check-paths)
+         (check-cli)
+         (check-proc-parsers)
+         (check-codecs-and-parity)
+         (check-r2-mutant-killers)
+         (check-r3-regressions))))
