@@ -391,7 +391,15 @@
                     (width (fx- (fx* (fx- n 1) 8) unused)))
                (if (or (fx> unused 7) (fx<= width 0) (not (fx= (fxand last pad-mask) 0)))
                  (r/Err "x509_ext: malformed KeyUsage BIT STRING padding")
-                 (r/Ok (ku-bits-loop raw vs width 0 0))))))))))
+                 (let ((bits (ku-bits-loop raw vs width 0 0)))
+                   (cond
+                     ((fx= bits 0)
+                      (r/Err "x509_ext: KeyUsage BIT STRING must assert at least one bit"))
+                     ((or (fx> n 3) (fx> width 9))
+                      (r/Err "x509_ext: KeyUsage BIT STRING exceeds 9 defined bits"))
+                     ((fx= (fxand last (fxshl 1 unused)) 0)
+                      (r/Err "x509_ext: non-canonical KeyUsage BIT STRING trailing zero bit"))
+                     (t (r/Ok bits))))))))))))
 
   ;; Parse BasicConstraints (OID 2.5.29.19): SEQUENCE { cA BOOLEAN DEFAULT FALSE, pathLenConstraint INTEGER OPTIONAL }.
   (def- parse-basic-constraints ((raw str)) -> (r/Result BasicConstraints str)
@@ -552,27 +560,66 @@
          (r/Err "x509_ext: SubjectKeyIdentifier must be OCTET STRING")
          (r/Ok (sub raw (tlv-val-start os) (tlv-val-end os)))))))
 
-  ;; Parse AuthorityKeyIdentifier (OID 2.5.29.35) SEQUENCE fields [0], [1], [2].
-  (def- parse-aki-loop ((raw str) (p i64) (end i64) (kid (? str)) (has-iss bool)
+  ;; Validate AKI [1] authorityCertIssuer GeneralNames with exact RFC 5280 primitive/constructed encodings.
+  (def- check-aki-issuer-gns ((raw str) (p i64) (end i64) (left i64)) -> (r/Result bool str)
+    (cond
+      ((fx= p end) (r/Ok t))
+      ((fx<= left 0) (r/Err "x509_ext: AKI authorityCertIssuer entry count exceeds limit"))
+      (t
+       (match (read-tlv raw p end)
+         ((r/Err e) (r/Err e))
+         ((r/Ok gn)
+          (let ((tag (tlv-tag gn)) (cons? (tlv-constructed gn)))
+            (if (not (fx= (tlv-class gn) 2))
+              (r/Err "x509_ext: invalid GeneralName in AKI authorityCertIssuer")
+              (case tag
+                ((1 2 6 7 8)
+                 (if cons?
+                   (r/Err "x509_ext: AKI GeneralName must be primitive")
+                   (check-aki-issuer-gns raw (tlv-next gn) end (fx- left 1))))
+                ((0 3 5)
+                 (if (not cons?)
+                   (r/Err "x509_ext: AKI GeneralName must be constructed")
+                   (check-aki-issuer-gns raw (tlv-next gn) end (fx- left 1))))
+                (4
+                 (if (not cons?)
+                   (r/Err "x509_ext: AKI directoryName must be constructed")
+                   (match (read-exact-tlv raw (tlv-val-start gn) (tlv-val-end gn))
+                     ((r/Err e) (r/Err e))
+                     ((r/Ok dn)
+                      (if (or (not (fx= (tlv-class dn) 0)) (not (tlv-constructed dn)) (not (fx= (tlv-tag dn) 16)))
+                        (r/Err "x509_ext: AKI directoryName must contain SEQUENCE")
+                        (check-aki-issuer-gns raw (tlv-next gn) end (fx- left 1)))))))
+                (else (r/Err "x509_ext: invalid GeneralName in AKI authorityCertIssuer"))))))))))
+
+  ;; Parse AuthorityKeyIdentifier (OID 2.5.29.35) SEQUENCE fields [0], [1], [2] in strictly ascending tag order.
+  (def- parse-aki-loop ((raw str) (p i64) (end i64) (prev-tag i64) (kid (? str)) (has-iss bool)
                         (ser (? int))) -> (r/Result AuthorityKeyId str)
     (if (fx= p end)
-      (r/Ok (make-authoritykeyid t kid has-iss ser))
+      (if (not (eq has-iss (not (null ser))))
+        (r/Err "x509_ext: AKI authorityCertIssuer and authorityCertSerialNumber must both be present or both absent")
+        (r/Ok (make-authoritykeyid t kid has-iss ser)))
       (match (read-tlv raw p end)
         ((r/Err e) (r/Err e))
         ((r/Ok item)
-         (if (not (fx= (tlv-class item) 2))
-           (r/Err "x509_ext: invalid field in AuthorityKeyIdentifier")
-           (let ((tag (tlv-tag item)) (vs (tlv-val-start item)) (ve (tlv-val-end item)) (nxt (tlv-next item)))
+         (let ((tag (tlv-tag item)) (vs (tlv-val-start item)) (ve (tlv-val-end item)) (nxt (tlv-next item)))
+           (if (or (not (fx= (tlv-class item) 2)) (fx<= tag prev-tag))
+             (r/Err "x509_ext: invalid or out-of-order field in AuthorityKeyIdentifier")
              (case tag
                (0 (if (or (tlv-constructed item) (not (null kid)))
                     (r/Err "x509_ext: AKI keyIdentifier invalid or duplicated")
-                    (parse-aki-loop raw nxt end (sub raw vs ve) has-iss ser)))
-               (1 (if (or (not (tlv-constructed item)) has-iss)
+                    (parse-aki-loop raw nxt end tag (sub raw vs ve) has-iss ser)))
+               (1 (if (or (not (tlv-constructed item)) (fx= vs ve) has-iss)
                     (r/Err "x509_ext: AKI authorityCertIssuer invalid or duplicated")
-                    (parse-aki-loop raw nxt end kid t ser)))
-               (2 (if (or (tlv-constructed item) (not (null ser)) (fx<= (fx- ve vs) 0) (fx> (fx- ve vs) 20))
-                    (r/Err "x509_ext: AKI authorityCertSerialNumber invalid")
-                    (parse-aki-loop raw nxt end kid has-iss (xcrypto/bytes->uint (sub raw vs ve)))))
+                    (match (check-aki-issuer-gns raw vs ve 128)
+                      ((r/Err e) (r/Err e))
+                      ((r/Ok _) (parse-aki-loop raw nxt end tag kid t ser)))))
+               (2 (let ((slen (fx- ve vs)))
+                    (if (or (tlv-constructed item) (not (null ser)) (fx<= slen 0) (fx> slen 20)
+                            (fx>= (byte raw vs) 128)
+                            (and (fx> slen 1) (fx= (byte raw vs) 0) (fx< (byte raw (fx+ vs 1)) 128)))
+                      (r/Err "x509_ext: AKI authorityCertSerialNumber invalid")
+                      (parse-aki-loop raw nxt end tag kid has-iss (xcrypto/bytes->uint (sub raw vs ve))))))
                (else (r/Err "x509_ext: unknown tag in AuthorityKeyIdentifier")))))))))
 
   ;; Parse AuthorityKeyIdentifier extension value.
@@ -582,7 +629,7 @@
       ((r/Ok seq)
        (if (or (not (fx= (tlv-class seq) 0)) (not (tlv-constructed seq)) (not (fx= (tlv-tag seq) 16)))
          (r/Err "x509_ext: AuthorityKeyIdentifier must be SEQUENCE")
-         (parse-aki-loop raw (tlv-val-start seq) (tlv-val-end seq) nil nil nil)))))
+         (parse-aki-loop raw (tlv-val-start seq) (tlv-val-end seq) -1 nil nil nil)))))
 
   ;; Check that an IP netmask is a valid contiguous prefix mask (all 1-bits followed by all 0-bits).
   (def- valid-ip-mask-loop ((mask str) (i i64) (n i64) (seen-zero bool)) -> bool

@@ -1532,6 +1532,243 @@
          (a4 (fuzz-age-noise (age/ageidentity-identity-str aid) age-ct ts-r n-ct (car a3) 400 (cdr a3))))
     (cons (cdr a4) (cdr c7))))
 
+;; ---------------------------------------------------------------------------
+;; 13. Wave 3 Hostile-Input Hardening (CSR, PKCS#1/8 RSA, X.509 AKI/KU, PEM, JWT, age)
+;; ---------------------------------------------------------------------------
+
+;; Minimal DER TLV wrapper for Wave 3 negative/positive fixtures.
+(def- w3-der ((tag i64) (body str)) -> str
+  (let ((n (len body)))
+    (cat (bytes-byte tag)
+         (cond
+           ((fx< n 128) (bytes-byte n))
+           ((fx< n 256) (cat (bytes-byte 129) (bytes-byte n)))
+           (t (cat (bytes-byte 130) (bytes-byte (fxshr n 8)) (bytes-byte (fxand n 255)))))
+         body)))
+
+;; Wave 3 X.509 CSR and PKCS#1/PKCS#8 RSA key consistency & DER attribute regressions.
+(def- test-wave3-x509-pkcs-csr ((n i64)) -> i64
+  (let* (
+         ;; 1. PKCS#10 CSR duplicate/multi-value extensionRequest, empty & malformed Attribute.values SETs
+         (seed (seed32 "w3-csr-seed"))
+         (pk (need (c/ed25519-public-key seed) "w3-csr-pk"))
+         (ed-alg (w3-der 48 (w3-der 6 (hx "2b6570"))))
+         (spki (w3-der 48 (cat ed-alg (w3-der 3 (cat (bytes-byte 0) pk)))))
+         (subj (w3-der 48 (w3-der 49 (w3-der 48 (cat (w3-der 6 (hx "550403")) (w3-der 12 "w3.example"))))))
+         (san1 (w3-der 48 (w3-der 48 (cat (w3-der 6 (hx "551d11")) (w3-der 4 (w3-der 48 (w3-der 130 "evil.example")))))))
+         (san2 (w3-der 48 (w3-der 48 (cat (w3-der 6 (hx "551d11")) (w3-der 4 (w3-der 48 (w3-der 130 "good.example")))))))
+         (attr1 (w3-der 48 (cat (w3-der 6 (hx "2a864886f70d01090e")) (w3-der 49 san1))))
+         (attr2 (w3-der 48 (cat (w3-der 6 (hx "2a864886f70d01090e")) (w3-der 49 san2))))
+         (attr-multi-ext (w3-der 48 (cat (w3-der 6 (hx "2a864886f70d01090e")) (w3-der 49 (cat san1 san2)))))
+         (empty-attr (w3-der 48 (cat (w3-der 6 (hx "2a864886f70d010907")) (w3-der 49 ""))))
+         (bad-unk-attr (w3-der 48 (cat (w3-der 6 (hx "2a864886f70d010907")) (w3-der 49 (hx "0c056162")))))
+         (eoc-unk-attr (w3-der 48 (cat (w3-der 6 (hx "2a864886f70d010907")) (w3-der 49 (hx "0000")))))
+         (ok-unk-attr (w3-der 48 (cat (w3-der 6 (hx "2a864886f70d010907")) (w3-der 49 (w3-der 12 "ok-pass")))))
+         (mk-csr (lambda ((attrs str)) -> str
+                   (let* ((cri (w3-der 48 (cat (w3-der 2 (bytes-byte 0)) subj spki (w3-der 160 attrs))))
+                          (sig (need (c/ed25519-sign seed cri) "w3-csr-sig")))
+                     (w3-der 48 (cat cri ed-alg (w3-der 3 (cat (bytes-byte 0) sig)))))))
+         (csr-ok (need (x509/csr-parse-der (funcall mk-csr (cat ok-unk-attr attr2))) "w3-csr-ok"))
+         ;; 2. PKCS#1 RSA key math invariants, tag checks, primality & PKCS#8 v1 [1] / [0] binding
+         ;; Toy exact RSA key: p=61, q=53, n=3233 (0x0ca1), e=17 (0x11), d=2753 (0x0ac1), dP=53 (0x35), dQ=49 (0x31), qInv=38 (0x26)
+         (mk-p1 (lambda ((nb str) (eb str) (db str) (pb str) (qb str) (dpb str) (dqb str) (qib str)) -> str
+                  (w3-der 48 (cat (w3-der 2 (bytes-byte 0)) (w3-der 2 nb) (w3-der 2 eb) (w3-der 2 db)
+                                  (w3-der 2 pb) (w3-der 2 qb) (w3-der 2 dpb) (w3-der 2 dqb) (w3-der 2 qib)))))
+         (p1-ok (funcall mk-p1 (hx "0ca1") (hx "11") (hx "0ac1") (hx "3d") (hx "35") (hx "35") (hx "31") (hx "26")))
+         (p1-p1 (funcall mk-p1 (hx "0ca1") (hx "11") (hx "0ac1") (hx "01") (hx "0ca1") (hx "01") (hx "01") (hx "01")))
+         (p1-comp (funcall mk-p1 (hx "2d") (hx "03") (hx "03") (hx "09") (hx "05") (hx "03") (hx "03") (hx "02")))
+         (p1-d-ge-n (funcall mk-p1 (hx "0ca1") (hx "11") (hx "16f1") (hx "3d") (hx "35") (hx "35") (hx "31") (hx "26")))
+         (p1-qi-ge-p (funcall mk-p1 (hx "0ca1") (hx "11") (hx "0ac1") (hx "3d") (hx "35") (hx "35") (hx "31") (hx "63")))
+         (p1-p-eq-q (funcall mk-p1 (hx "0e89") (hx "11") (hx "35") (hx "3d") (hx "3d") (hx "35") (hx "35") (hx "01")))
+         (p1-bad-d (funcall mk-p1 (hx "0ca1") (hx "11") (hx "0ac2") (hx "3d") (hx "35") (hx "36") (hx "32") (hx "26")))
+         (p1-bad-dp (funcall mk-p1 (hx "0ca1") (hx "11") (hx "0ac1") (hx "3d") (hx "35") (hx "34") (hx "31") (hx "26")))
+         (p1-bad-dq (funcall mk-p1 (hx "0ca1") (hx "11") (hx "0ac1") (hx "3d") (hx "35") (hx "35") (hx "30") (hx "26")))
+         (p1-bad-qi (funcall mk-p1 (hx "0ca1") (hx "11") (hx "0ac1") (hx "3d") (hx "35") (hx "35") (hx "31") (hx "27")))
+         ;; 66-bit composite {2,3,5} strong pseudoprime p = 4295899921 * 8591799841 = 36909512258199712561, q = 1000000007
+         (p1-spsp (funcall mk-p1 (hx "7742d54acac7638d8fced057") (hx "11") (hx "311b84ffdaef5da501b478d1")
+                           (hx "020038edd806eb7331") (hx "3b9aca07") (hx "00b4c8cc6a5ccb9211")
+                           (hx "2d947c5f") (hx "00fbb875584c91e6a7")))
+         (p1-tag-dp (w3-der 48 (cat (w3-der 2 (bytes-byte 0)) (w3-der 2 (hx "0ca1")) (w3-der 2 (hx "11"))
+                                    (w3-der 2 (hx "0ac1")) (w3-der 2 (hx "3d")) (w3-der 2 (hx "35"))
+                                    (w3-der 4 (hx "35")) (w3-der 2 (hx "31")) (w3-der 2 (hx "26")))))
+         (p1-tag-n (w3-der 48 (cat (w3-der 2 (bytes-byte 0)) (w3-der 4 (hx "0ca1")) (w3-der 2 (hx "11"))
+                                   (w3-der 2 (hx "0ac1")) (w3-der 2 (hx "3d")) (w3-der 2 (hx "35"))
+                                   (w3-der 2 (hx "35")) (w3-der 2 (hx "31")) (w3-der 2 (hx "26")))))
+         (rsa-alg (w3-der 48 (cat (w3-der 6 (hx "2a864886f70d010101")) (w3-der 5 ""))))
+         (rsa-pub-ok (w3-der 48 (cat (w3-der 2 (hx "0ca1")) (w3-der 2 (hx "11")))))
+         (p8-v1-ok (w3-der 48 (cat (w3-der 2 (bytes-byte 1)) rsa-alg (w3-der 4 p1-ok) (w3-der 129 (cat (bytes-byte 0) rsa-pub-ok)))))
+         (p8-v1-forged (w3-der 48 (cat (w3-der 2 (bytes-byte 1)) rsa-alg (w3-der 4 p1-ok) (w3-der 129 (cat (bytes-byte 0) "FORGED")))))
+         (p8-bad-a0 (w3-der 48 (cat (w3-der 2 (bytes-byte 0)) rsa-alg (w3-der 4 p1-ok) (w3-der 160 (hx "0402dead")))))
+         (p8-eoc-a0 (w3-der 48 (cat (w3-der 2 (bytes-byte 0)) rsa-alg (w3-der 4 p1-ok) (w3-der 160 eoc-unk-attr))))
+         (p8-ok-a0 (w3-der 48 (cat (w3-der 2 (bytes-byte 0)) rsa-alg (w3-der 4 p1-ok) (w3-der 160 ok-unk-attr))))
+         (p8-of (lambda ((p1 str)) -> str (w3-der 48 (cat (w3-der 2 (bytes-byte 0)) rsa-alg (w3-der 4 p1)))))
+         ;; 3. Realistic 1024-bit OpenSSL RSA PKCS#8 v1 [1] (MSB-set modulus + 0x00 sign byte + 0x81 long-form DER)
+         (p1-1024 (hx (cat "3082025d02010002818100d26ce475d7a8cc96047152cbc90adfa581a7de024d"
+                           "591456c6b75632b92ebcc8f32bd6dc156caf8f822936a6de2d34db6fbe95f929"
+                           "f49aca49a93a86b30577433acb4eecc5f0ead6183977c904ca66a09fd3cc7e39"
+                           "b13dc18fe8fdafd0ed3a3aa520fbd8e333ab3e11e954435ca70e50826bf3af4c"
+                           "70c49ffaa58498ae1ae647020301000102818100bf7174b545fcfc0d2c8391a9"
+                           "78025d912d91f56930c7efba3756cba4a0584647a8fd64a09d1961ec75a65b63"
+                           "9bd5933665c70699473394b4a029c7e68eef551d7d8c3f6325d4f3b76d4eecb7"
+                           "19830afda2103e5f0b13a37bde15a0ad653d8981a48597313ee8fa33a315f423"
+                           "bf2906173ee79bd6a31ec5d51c20dbc1373f37c1024100f3773a5aa33bf2db0f"
+                           "9ad41c46a85a1e5616cbd36b0a65a537dffc22fe0e9c0f3c6458486d9b46ffd1"
+                           "79478eb70427c3a6281329d39f16286089d009e23013a1024100dd4234f016dd"
+                           "70ef7bea754bd89378f03b42d9c337d921ad7ccfa9bf762c570339e3b4eb5919"
+                           "2dcfd36fa0be188171cdf32d073351fdbddb090c527b252b30e7024100ac1b04"
+                           "6d3e270aae4081ba9fa273300171e9fb7c2096e0f3c263dbe100a7633a81fe8d"
+                           "49e5f1766730b50318a7d7902486389e135b3d8274588a133e695e8301024007"
+                           "5613a5464ccf5ad17403b1a11bbaadd47931f93c17d1fb0ba163127b1b9b42fb"
+                           "1f66b74afbffbddd57dd2f9066725c8ecc966988356e9f1d9caffb6f4f104f02"
+                           "4056220519f2ee607cccee671de1ff72f8b4aebf54287dd8b327475c9e59e86d"
+                           "28f81829327cab6451d51d6d242deb415976064b6232e4a979eccc8e6b59e25a22")))
+         (pub-1024-ok (hx (cat "30818902818100d26ce475d7a8cc96047152cbc90adfa581a7de024d591456c6"
+                               "b75632b92ebcc8f32bd6dc156caf8f822936a6de2d34db6fbe95f929f49aca49"
+                               "a93a86b30577433acb4eecc5f0ead6183977c904ca66a09fd3cc7e39b13dc18f"
+                               "e8fdafd0ed3a3aa520fbd8e333ab3e11e954435ca70e50826bf3af4c70c49ffa"
+                               "a58498ae1ae6470203010001")))
+         (pub-1024-diff (hx (cat "30818902818100c0767529884825060479ab056ef9452e6a5c6de604ad7fe709"
+                                 "3c7399bbe06bd18bbf3c44c717aa31192755edd0d582c80668a894f733bc32ce"
+                                 "9b59f92e14d47654f5a4102082c194953df056029be59b5901eecddb5b61f45f"
+                                 "930b28e58df9c3065d67c5d4e9f3b9713cbfe9b5b8b2526fb1e41f35110fa5d8"
+                                 "9a7b8438adca0d0203010001")))
+         (p8-1024-ok (w3-der 48 (cat (w3-der 2 (bytes-byte 1)) rsa-alg (w3-der 4 p1-1024) (w3-der 129 (cat (bytes-byte 0) pub-1024-ok)))))
+         (p8-1024-diff (w3-der 48 (cat (w3-der 2 (bytes-byte 1)) rsa-alg (w3-der 4 p1-1024) (w3-der 129 (cat (bytes-byte 0) pub-1024-diff)))))
+         (n (chk n "w3-csr-valid-verify" (need (x509/csr-verify csr-ok) "w3-csr-verify")))
+         (n (chk n "w3-csr-dup-extreq-rejected" (is-err-has (x509/csr-parse-der (funcall mk-csr (cat attr1 attr2))) "duplicate CSR extensionRequest")))
+         (n (chk n "w3-csr-multi-extreq-set-rejected" (is-err (x509/csr-parse-der (funcall mk-csr attr-multi-ext)))))
+         (n (chk n "w3-csr-empty-attr-set-rejected" (is-err-has (x509/csr-parse-der (funcall mk-csr empty-attr)) "must not be empty")))
+         (n (chk n "w3-csr-malformed-unk-attr-rejected" (is-err (x509/csr-parse-der (funcall mk-csr bad-unk-attr)))))
+         (n (chk n "w3-csr-ber-eoc-unk-attr-rejected" (is-err-has (x509/csr-parse-der (funcall mk-csr eoc-unk-attr)) "BER end-of-contents")))
+         (n (chk n "w3-pkcs8-rsa-valid-ok" (not (is-err (x509/pkcs8-parse-der (funcall p8-of p1-ok))))))
+         (n (chk n "w3-pkcs8-v1-rsa-matching-pub-ok" (not (is-err (x509/pkcs8-parse-der p8-v1-ok)))))
+         (n (chk n "w3-pkcs8-v1-rsa-forged-pub-rejected" (is-err-has (x509/pkcs8-parse-der p8-v1-forged) "does not match privateKey")))
+         (n (chk n "w3-pkcs8-v1-rsa1024-matching-pub-ok" (not (is-err (x509/pkcs8-parse-der p8-1024-ok)))))
+         (n (chk n "w3-pkcs8-v1-rsa1024-diff-pub-rejected" (is-err-has (x509/pkcs8-parse-der p8-1024-diff) "does not match privateKey")))
+         (n (chk n "w3-pkcs8-a0-valid-attr-ok" (not (is-err (x509/pkcs8-parse-der p8-ok-a0)))))
+         (n (chk n "w3-pkcs8-a0-malformed-attr-rejected" (is-err-has (x509/pkcs8-parse-der p8-bad-a0) "must be SEQUENCE")))
+         (n (chk n "w3-pkcs8-a0-ber-eoc-attr-rejected" (is-err-has (x509/pkcs8-parse-der p8-eoc-a0) "BER end-of-contents")))
+         (n (chk n "w3-pkcs1-rsa-p1-degen-rejected" (is-err-has (x509/pkcs8-parse-der (funcall p8-of p1-p1)) "primes must be > 1")))
+         (n (chk n "w3-pkcs1-rsa-composite-factor-rejected" (is-err-has (x509/pkcs8-parse-der (funcall p8-of p1-comp)) "must be prime")))
+         (n (chk n "w3-pkcs1-rsa-66bit-spsp-235-rejected" (is-err-has (x509/pkcs8-parse-der (funcall p8-of p1-spsp)) "must be prime")))
+         (n (chk n "w3-pkcs1-rsa-d-ge-n-rejected" (is-err-has (x509/pkcs8-parse-der (funcall p8-of p1-d-ge-n)) "must be < modulus")))
+         (n (chk n "w3-pkcs1-rsa-qinv-ge-p-rejected" (is-err-has (x509/pkcs8-parse-der (funcall p8-of p1-qi-ge-p)) "CRT parameters")))
+         (n (chk n "w3-pkcs1-rsa-p-eq-q-rejected" (is-err-has (x509/pkcs8-parse-der (funcall p8-of p1-p-eq-q)) "must be distinct")))
+         (n (chk n "w3-pkcs1-rsa-bad-d-rejected" (is-err-has (x509/pkcs8-parse-der (funcall p8-of p1-bad-d)) "private exponent")))
+         (n (chk n "w3-pkcs1-rsa-bad-dp-rejected" (is-err-has (x509/pkcs8-parse-der (funcall p8-of p1-bad-dp)) "CRT parameters")))
+         (n (chk n "w3-pkcs1-rsa-bad-dq-rejected" (is-err-has (x509/pkcs8-parse-der (funcall p8-of p1-bad-dq)) "CRT parameters")))
+         (n (chk n "w3-pkcs1-rsa-bad-qinv-rejected" (is-err-has (x509/pkcs8-parse-der (funcall p8-of p1-bad-qi)) "CRT parameters")))
+         (n (chk n "w3-pkcs1-rsa-tag-dp-rejected" (is-err-has (x509/pkcs8-parse-der (funcall p8-of p1-tag-dp)) "universal DER INTEGER")))
+         (n (chk n "w3-pkcs1-rsa-tag-n-rejected" (is-err-has (x509/pkcs8-parse-der (funcall p8-of p1-tag-n)) "universal DER INTEGER"))))
+    n))
+
+;; Wave 3 X.509 AuthorityKeyIdentifier RFC 5280 pairing/GeneralNames and canonical KeyUsage regressions.
+(def- test-wave3-x509-aki-ku ((n i64)) -> i64
+  (let* ((lim (xext/x509-default-limits))
+         (wrap-ext (lambda ((oid-hex str) (val str)) -> str
+                     (w3-der 48 (w3-der 48 (cat (w3-der 6 (hx oid-hex)) (w3-der 4 val))))))
+         (aki-ok (funcall wrap-ext "551d23" (w3-der 48 (cat (w3-der 128 (hx "01020304"))
+                                                            (w3-der 161 (w3-der 130 "a.example"))
+                                                            (w3-der 130 (bytes-byte 7))))))
+         (aki-unpaired-02 (funcall wrap-ext "551d23" (w3-der 48 (cat (w3-der 128 (hx "01020304")) (w3-der 130 (bytes-byte 7))))))
+         (aki-unpaired-01 (funcall wrap-ext "551d23" (w3-der 48 (cat (w3-der 128 (hx "01020304")) (w3-der 161 (w3-der 130 "a.example"))))))
+         (aki-bad-a1-ff (funcall wrap-ext "551d23" (w3-der 48 (cat (hx "a102ffff") (w3-der 130 (bytes-byte 7))))))
+         (aki-bad-a1-int (funcall wrap-ext "551d23" (w3-der 48 (cat (hx "a103020101") (w3-der 130 (bytes-byte 7))))))
+         (aki-prim-dir (funcall wrap-ext "551d23" (w3-der 48 (cat (w3-der 161 (hx "84023000")) (w3-der 130 (bytes-byte 7))))))
+         (aki-dir-nonseq (funcall wrap-ext "551d23" (w3-der 48 (cat (w3-der 161 (hx "a403020101")) (w3-der 130 (bytes-byte 7))))))
+         (aki-cons-dns (funcall wrap-ext "551d23" (w3-der 48 (cat (w3-der 161 (hx "a203666f6f")) (w3-der 130 (bytes-byte 7))))))
+         (aki-dir-ok (funcall wrap-ext "551d23" (w3-der 48 (cat (w3-der 161 (hx "a4023000")) (w3-der 130 (bytes-byte 7))))))
+         (aki-dup-0 (funcall wrap-ext "551d23" (w3-der 48 (cat (w3-der 128 (hx "0102")) (w3-der 128 (hx "0304"))))))
+         (aki-ooo-21 (funcall wrap-ext "551d23" (w3-der 48 (cat (w3-der 130 (bytes-byte 7)) (w3-der 161 (w3-der 130 "a.example"))))))
+         (aki-ooo-20 (funcall wrap-ext "551d23" (w3-der 48 (cat (w3-der 130 (bytes-byte 7)) (w3-der 128 (hx "01020304"))))))
+         (aki-ooo-10 (funcall wrap-ext "551d23" (w3-der 48 (cat (w3-der 161 (w3-der 130 "a.example")) (w3-der 128 (hx "01020304"))))))
+         (aki-empty-iss (funcall wrap-ext "551d23" (w3-der 48 (w3-der 161 ""))))
+         (aki-neg-ser (funcall wrap-ext "551d23" (w3-der 48 (w3-der 130 (bytes-byte 128)))))
+         (aki-pad-ser (funcall wrap-ext "551d23" (w3-der 48 (w3-der 130 (hx "0001")))))
+         (ku-zero (funcall wrap-ext "551d0f" (w3-der 3 (hx "0000"))))
+         (ku-zero-3b (funcall wrap-ext "551d0f" (w3-der 3 (hx "000000"))))
+         (ku-noncanon (funcall wrap-ext "551d0f" (w3-der 3 (hx "0080"))))
+         (ku-over9 (funcall wrap-ext "551d0f" (w3-der 3 (hx "0600c0"))))
+         (ku-ok (funcall wrap-ext "551d0f" (w3-der 3 (hx "0780"))))
+         (ku-ok-9b (funcall wrap-ext "551d0f" (w3-der 3 (hx "070080"))))
+         (n (chk n "w3-aki-ordered-ok" (not (is-err (xext/parse-extensions-der aki-ok 0 (len aki-ok) lim t)))))
+         (n (chk n "w3-aki-unpaired-02-rejected" (is-err-has (xext/parse-extensions-der aki-unpaired-02 0 (len aki-unpaired-02) lim t) "must both be present")))
+         (n (chk n "w3-aki-unpaired-01-rejected" (is-err-has (xext/parse-extensions-der aki-unpaired-01 0 (len aki-unpaired-01) lim t) "must both be present")))
+         (n (chk n "w3-aki-malformed-a1-ff-rejected" (is-err (xext/parse-extensions-der aki-bad-a1-ff 0 (len aki-bad-a1-ff) lim t))))
+         (n (chk n "w3-aki-malformed-a1-int-rejected" (is-err-has (xext/parse-extensions-der aki-bad-a1-int 0 (len aki-bad-a1-int) lim t) "GeneralName")))
+         (n (chk n "w3-aki-prim-dir-rejected" (is-err-has (xext/parse-extensions-der aki-prim-dir 0 (len aki-prim-dir) lim t) "must be constructed")))
+         (n (chk n "w3-aki-dir-nonseq-rejected" (is-err-has (xext/parse-extensions-der aki-dir-nonseq 0 (len aki-dir-nonseq) lim t) "must contain SEQUENCE")))
+         (n (chk n "w3-aki-cons-dns-rejected" (is-err-has (xext/parse-extensions-der aki-cons-dns 0 (len aki-cons-dns) lim t) "must be primitive")))
+         (n (chk n "w3-aki-dir-seq-ok" (not (is-err (xext/parse-extensions-der aki-dir-ok 0 (len aki-dir-ok) lim t)))))
+         (n (chk n "w3-aki-dup-tag-rejected" (is-err-has (xext/parse-extensions-der aki-dup-0 0 (len aki-dup-0) lim t) "out-of-order")))
+         (n (chk n "w3-aki-ooo-21-rejected" (is-err-has (xext/parse-extensions-der aki-ooo-21 0 (len aki-ooo-21) lim t) "out-of-order")))
+         (n (chk n "w3-aki-ooo-20-rejected" (is-err-has (xext/parse-extensions-der aki-ooo-20 0 (len aki-ooo-20) lim t) "out-of-order")))
+         (n (chk n "w3-aki-ooo-10-rejected" (is-err-has (xext/parse-extensions-der aki-ooo-10 0 (len aki-ooo-10) lim t) "out-of-order")))
+         (n (chk n "w3-aki-empty-issuer-rejected" (is-err-has (xext/parse-extensions-der aki-empty-iss 0 (len aki-empty-iss) lim t) "authorityCertIssuer")))
+         (n (chk n "w3-aki-neg-serial-rejected" (is-err-has (xext/parse-extensions-der aki-neg-ser 0 (len aki-neg-ser) lim t) "authorityCertSerialNumber")))
+         (n (chk n "w3-aki-noncanon-serial-rejected" (is-err-has (xext/parse-extensions-der aki-pad-ser 0 (len aki-pad-ser) lim t) "authorityCertSerialNumber")))
+         (n (chk n "w3-ku-all-zero-rejected" (is-err-has (xext/parse-extensions-der ku-zero 0 (len ku-zero) lim t) "at least one bit")))
+         (n (chk n "w3-ku-all-zero-3b-rejected" (is-err-has (xext/parse-extensions-der ku-zero-3b 0 (len ku-zero-3b) lim t) "at least one bit")))
+         (n (chk n "w3-ku-noncanon-trailing-zero-rejected" (is-err-has (xext/parse-extensions-der ku-noncanon 0 (len ku-noncanon) lim t) "non-canonical KeyUsage")))
+         (n (chk n "w3-ku-over-9bits-rejected" (is-err-has (xext/parse-extensions-der ku-over9 0 (len ku-over9) lim t) "exceeds 9 defined bits")))
+         (n (chk n "w3-ku-valid-ok" (not (is-err (xext/parse-extensions-der ku-ok 0 (len ku-ok) lim t)))))
+         (n (chk n "w3-ku-valid-9b-ok" (not (is-err (xext/parse-extensions-der ku-ok-9b 0 (len ku-ok-9b) lim t))))))
+    n))
+
+;; Wave 3 PEM, JWT/JWKS, and age hostile-input boundary regressions.
+(def- test-wave3-pem-jwt-age ((n i64)) -> i64
+  (let* (
+         ;; PEM: non-canonical base64 trailing bits, nested BEGIN, bare CR strict, trailing END garbage
+         (pem-malleable "-----BEGIN TEST-----\nAR==\n-----END TEST-----\n")
+         (pem-nested "-----BEGIN TEST-----\nAQ==\n-----BEGIN TEST-----\nAQ==\n-----END TEST-----\n")
+         (pem-bare-cr "-----BEGIN TEST-----\rAQ==\r-----END TEST-----\r")
+         (pem-end-junk "-----BEGIN TEST-----\nAQ==\n-----END TEST----- junk\n")
+         ;; JWT: \u0061lg duplicate escape, mixed-case nOnE, non-canonical base64url trailing bits
+         (dup-alg-hdr (c/base64url-nopad-encode "{\"alg\":\"EdDSA\",\"\\u0061lg\":\"HS256\"}"))
+         (none-hdr (c/base64url-nopad-encode "{\"alg\":\"nOnE\"}"))
+         (pay-ok (c/base64url-nopad-encode "{\"sub\":\"u1\"}"))
+         (tok-dup-alg (u8s (cat dup-alg-hdr "." pay-ok ".AAAA")))
+         (tok-none (u8s (cat none-hdr "." pay-ok ".AAAA")))
+         (tok-malleable (u8s (cat (c/base64url-nopad-encode "{\"alg\":\"EdDSA\"}") "." pay-ok ".AR")))
+         ;; age: stanza arg injection, header MAC truncation/trailing garbage, STREAM chunk reorder & empty non-first final
+         (aid (need (age/age-identity-from-secret (seed32 "w3-age-id")) "w3-age-id"))
+         (id-str (age/ageidentity-identity-str aid))
+         (rec-str (age/ageidentity-recipient aid))
+         (big-pt (rep-byte 65 70000 (strbuf-new 70000)))
+         (ct2 (need (age/age-encrypt-x25519 rec-str big-pt (sub (seed32 "w3-fk") 0 16) (seed32 "w3-ep") (sub (seed32 "w3-n") 0 16)) "w3-age-ct2"))
+         (hdr2 (need (age/age-parse-header ct2) "w3-age-hdr2"))
+         (poff (age/ageheader-payload-offset hdr2))
+         (c0-start (fx+ poff 16))
+         (c1-start (fx+ c0-start 65552))
+         (ct2-swapped (cat (sub ct2 0 c0-start) (sub ct2 c1-start (len ct2)) (sub ct2 c0-start c1-start)))
+         (ct2-empty-final (cat (sub ct2 0 c1-start) (rep-byte 0 16 (strbuf-new 16))))
+         (ct2-trunc-final (sub ct2 0 (fx- (len ct2) 1)))
+         (bad-hdr-mac-short (cat (age/ageheader-header-no-mac hdr2) " AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n"))
+         (bad-hdr-mac-space (cat (age/ageheader-header-no-mac hdr2) " AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA \n"))
+         (bad-stanza-dblsp "age-encryption.org/v1\n-> X25519  AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\nAQ\n--- AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n")
+         (bad-stanza-trailsp "age-encryption.org/v1\n-> X25519 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA \nAQ\n--- AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n")
+         (bad-stanza-b64bits "age-encryption.org/v1\n-> X25519 AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\nAR\n--- AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n")
+         (n (chk n "w3-pem-malleable-b64-rejected" (is-err (pem/pem-decode-strict pem-malleable "TEST"))))
+         (n (chk n "w3-pem-nested-begin-rejected" (is-err (pem/pem-decode-one pem-nested "TEST"))))
+         (n (chk n "w3-pem-bare-cr-strict-rejected" (is-err (pem/pem-decode-strict pem-bare-cr "TEST"))))
+         (n (chk n "w3-pem-end-trailing-garbage-rejected" (is-err (pem/pem-decode-one pem-end-junk "TEST"))))
+         (n (chk n "w3-jwt-dup-alg-unicode-escape-rejected"
+                  (fx= (jwtc/jwt-validate-compact tok-dup-alg 0 (u8-vec-len tok-dup-alg) 12 4097 4096 1024 4096 60) -16)))
+         (n (chk n "w3-jwt-mixed-case-none-rejected"
+                  (fx= (jwtc/jwt-validate-compact tok-none 0 (u8-vec-len tok-none) 12 8191 4096 1024 4096 60) -13)))
+         (n (chk n "w3-jwt-malleable-b64url-sig-rejected"
+                  (fx= (jwtc/jwt-validate-compact tok-malleable 0 (u8-vec-len tok-malleable) 12 4096 4096 1024 4096 60) -4)))
+         (n (chk n "w3-age-2chunk-roundtrip-ok" (equal (need (age/age-decrypt-x25519 id-str ct2) "w3-age-dec2") big-pt)))
+         (n (chk n "w3-age-stream-chunk-reorder-rejected" (is-err (age/age-decrypt-x25519 id-str ct2-swapped))))
+         (n (chk n "w3-age-stream-empty-nonfirst-final-rejected" (is-err-has (age/age-decrypt-x25519 id-str ct2-empty-final) "empty non-first final")))
+         (n (chk n "w3-age-stream-trunc-final-rejected" (is-err (age/age-decrypt-x25519 id-str ct2-trunc-final))))
+         (n (chk n "w3-age-hdr-mac-trunc-rejected" (is-err (age/age-parse-header bad-hdr-mac-short))))
+         (n (chk n "w3-age-hdr-mac-trailing-space-rejected" (is-err (age/age-parse-header bad-hdr-mac-space))))
+         (n (chk n "w3-age-stanza-double-space-rejected" (is-err (age/age-parse-header bad-stanza-dblsp))))
+         (n (chk n "w3-age-stanza-trailing-space-rejected" (is-err (age/age-parse-header bad-stanza-trailsp))))
+         (n (chk n "w3-age-stanza-malleable-b64-rejected" (is-err (age/age-parse-header bad-stanza-b64bits)))))
+    n))
+
 ;; Entry point: run all named CVE-class suites + 3,600 deterministic mutations and report exact check count.
 (def main () -> str
   (let* ((n0 0)
@@ -1547,8 +1784,11 @@
          (n10 (test-jwt-extended-hardening n9))
          (n11 (test-cose-cbor-hardening n10))
          (n12 (test-ssh-and-x509-extended-hardening n11))
+         (n13 (test-wave3-x509-pkcs-csr n12))
+         (n14 (test-wave3-x509-aki-ku n13))
+         (n15 (test-wave3-pem-jwt-age n14))
          (fz (run-mutation-fuzzer)))
-    (cat "ADVERSARIAL_CVE_SUITE_OK cve_checks=" (str n12) " asserted=" (str (car fz))
+    (cat "ADVERSARIAL_CVE_SUITE_OK cve_checks=" (str n15) " asserted=" (str (car fz))
          " crash_only=" (str (cdr fz)))))
 
 (print (main))

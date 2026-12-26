@@ -312,7 +312,8 @@
          (u128 (rep-byte 97 128)) (u129 (rep-byte 97 129))
          (utf8-ok (list "20" "7e" "4a6f73c3a9" "c2a0" "c380" "e0a080" "ed9fbf" "ee8080" "efbfbf" "f0908080" "f48fbfbf"))
          (utf8-bad (list "1f" "7f" "c080" "c280" "c29f" "c1bf" "c3" "c3c0" "e09fbf" "eda080" "edbfbf"
-                         "e282" "e28241" "e282c0" "f08fbfbf" "f4908080" "f5808080" "f09f4180" "f09fc080" "f09f98" "f09f9841" "f09f98c0"))
+                         "e282" "e28241" "e282c0" "f08fbfbf" "f4908080" "f5808080" "f09f4180" "f09fc080" "f09f98" "f09f9841" "f09f98c0"
+                         "edb080" "f0808080" "f7bfbfbf" "f09f" "80"))
          (f1 (->> fails
                ;; Exact-byte assertions on RFC 4252 userauth & OpenSSH SSHSIG builders
                (chk (equal (ok-str (vssh/vlt-ssh-build-userauth-blob sid "alice" "ssh-ed25519" ed-wire)) ua-exp) "vssh: userauth exact bytes")
