@@ -3566,24 +3566,25 @@
     (run-steps repo alien tmp (cdr fns) (cdr specs) (run-step repo alien tmp (car fns) (car specs) tally))))
 
 ;; Number of chunks in section-rows-chunk, shared by dispatch and argument validation.
-(def- section-chunk-count () -> i64 13)
+(def- section-chunk-count () -> i64 14)
 
 ;; Returns one chunk (1..section-chunk-count) of the section table in `all` order via an O(1) jump-table case.
 (def- section-rows-chunk ((cid i64)) (!io !fs !exec !dyn)
   (case cid
     (1 (section-rows-1))
-    (2 (section-rows-2))
-    (3 (section-rows-3))
-    (4 (section-rows-4))
-    (5 (section-rows-5))
-    (6 (append (section-rows-6) (section-rows-6b)))
-    (7 (section-rows-7))
-    (8 (section-rows-8))
-    (9 (section-rows-8b))
-    (10 (section-rows-9))
-    (11 (section-rows-9b))
-    (12 (section-rows-10))
-    (13 (section-rows-11))
+    (2 (section-rows-1b))
+    (3 (section-rows-2))
+    (4 (section-rows-3))
+    (5 (section-rows-4))
+    (6 (section-rows-5))
+    (7 (append (section-rows-6) (section-rows-6b)))
+    (8 (section-rows-7))
+    (9 (section-rows-8))
+    (10 (section-rows-8b))
+    (11 (section-rows-9))
+    (12 (section-rows-9b))
+    (13 (section-rows-10))
+    (14 (section-rows-11))
     (else nil)))
 
 ;; Prepends rows of chunk cid..1 into acc in O(S) total time, returning all rows in forward table order.
@@ -3782,6 +3783,11 @@
       (ra run-modes "stdlib_macros --strict-types --caps none" "tests/core/stdlib_macros_strict_test.aln" strict "(t t t t t t t t t t)" all)
       (ra run-modes "prof --strict-types --caps none" "tests/prof_test.aln" strict "\"PROF_TESTS_PASSED " all)
       (ra run-modes "lsp --strict-types --caps none" "tests/stdlib/text/lsp_test.aln" strict "ALL_TESTS_PASSED" all)
+      (ra run-opt-fallback-dual "devtools.lsp_util" "lib/devtools/lsp_util.aln")
+      (ra run-modes "lsp_util_w8r Wave-8R SWAR/wire/URI/EditRope parity --strict-types --caps none"
+        "tests/stdlib/text/lsp_util_w8r_test.aln" strict "ALL_TESTS_PASSED" all)
+      (rat run-pure-a64 "lsp_util_w8r" "tests/stdlib/text/lsp_util_w8r_test.aln")
+      (rat run-pure-wasm32-compact "lsp_util_w8r" "tests/stdlib/text/lsp_util_w8r_test.aln")
       (ra run-modes-call "lsp index-mini --strict-types --caps none" "tests/stdlib/text/lsp_test.aln" strict "index-mini"
         ("--file-arg" "bench/mini_alien.aln") "ALL_TESTS_PASSED" all)
       (ra run-modes-call "lsp index-result --strict-types --caps none" "tests/stdlib/text/lsp_test.aln" strict "index-result"
@@ -3814,7 +3820,11 @@
       (ra run-opt-fallback-check "wire_checked -O2 --fail-on-opt-fallback" "tests/core/wire_checked_test.aln" nil)
       (rat run-pure-a64 "wire_checked" "tests/core/wire_checked_test.aln")
       (rat run-checked-codec "dns_checked" "tests/stdlib/net/dns_checked_test.aln" "DNS_CHECKED_OK ALL_TESTS_PASSED")
-      (rat run-checked-codec "ws_checked" "tests/stdlib/net/ws_checked_test.aln" "WS_CHECKED_OK ALL_TESTS_PASSED")))
+      (rat run-checked-codec "ws_checked" "tests/stdlib/net/ws_checked_test.aln" "WS_CHECKED_OK ALL_TESTS_PASSED")))))
+
+;; Section rows, part 1b (os, fastpaths, lsp, mcp, prop, regex), in `all` execution order (see section-rows-chunk).
+(def- section-rows-1b () (!io !fs !exec !dyn)
+  (list
     (sec "os" run-os)
     ;; Section fastpaths: cross-library fast-path checks, atomic replacement at NAME_MAX, and the deleted-cwd contract.
     (sec "fastpaths" '((ra run-modes "lib_fastpaths" "tests/core/lib_fastpaths_test.aln" nil "ALL_TESTS_PASSED" all)

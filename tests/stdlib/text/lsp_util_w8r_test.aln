@@ -1,0 +1,334 @@
+;;; Wave-8R differential, carry-free 8B SWAR, wire-header, URI, reader, and O(1)-stack EditRope parity test for lsp_util.
+
+(import devtools.lsp_util :as lu)
+(import result :as r)
+
+;; Raises on failed assertion so every backend exits non-zero on mismatch.
+(def- assert-eq ((ok bool) (msg str)) -> i64
+  (if ok 0 (error (cat "lsp_util_w8r_test FAIL: " msg))))
+
+;; Converts a binary byte string to lowercase hex.
+(def- hex-str ((s str) (i i64) (out !strbuf)) -> str
+  (if (fx>= i (len s))
+    (strbuf-to-str out)
+    (let ((b (byte s i)) (d "0123456789abcdef"))
+      (hex-str s (fx+ i 1)
+               (strbuf-push-byte! (strbuf-push-byte! out (byte d (fxshr b 4))) (byte d (fxand b 15)))))))
+
+;; Repeats string s k times into out.
+(def- rep-str ((s str) (k i64) (out !strbuf)) -> str
+  (if (fx<= k 0) (strbuf-to-str out) (rep-str s (fx- k 1) (strbuf-push-str! out s))))
+
+;; Appends a length-prefixed string "<len>:<bytes>;" to out for unambiguous serialization.
+(def- push-lstr ((out !strbuf) (s str)) -> !strbuf
+  (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! (strbuf-push-str! out (str (len s))) 58) s) 59))
+
+;; Appends an integer followed by ';' to out.
+(def- push-int ((out !strbuf) (v i64)) -> !strbuf
+  (strbuf-push-byte! (strbuf-push-str! out (str v)) 59))
+
+;; Appends a list of i64 values unambiguously to out.
+(def- push-ints ((out !strbuf) (xs (list i64))) -> !strbuf
+  (if (null xs) (strbuf-push-byte! out 93) (push-ints (push-int out (car xs)) (cdr xs))))
+
+;; Appends a Result str str value unambiguously to out.
+(def- push-res ((out !strbuf) (x (r/Result str str))) -> !strbuf
+  (match x
+    ((r/Ok s) (push-lstr (strbuf-push-byte! out 79) s))
+    ((r/Err e) (push-lstr (strbuf-push-byte! out 69) e))))
+
+;; Sweeps all 256 byte values across SWAR lanes 0..7 and scalar tail 8, including walk-units with want >= 16.
+(def- sweep-swar-lanes ((lane i64) (b i64) (out !strbuf) (cnt i64)) -> (values str i64)
+  (cond
+    ((fx> lane 8) (values (strbuf-to-str out) cnt))
+    ((fx>= b 256) (sweep-swar-lanes (fx+ lane 1) 0 out cnt))
+    (t (let* ((pre (rep-str "a" lane (strbuf-new 10)))
+              (suf (rep-str "z" (fx- 9 lane) (strbuf-new 10)))
+              (s (cat pre (bytes-byte b) suf))
+              (n (len s))
+              (s18 (cat "01234567" s))
+              (c1 (if (lu/ctl-in-p s 0 n) 1 0))
+              (t1 (if (lu/tchars-p s 0 n) 1 0))
+              (ls (lu/ls-any s 0 n (list 0)))
+              (u16 (lu/units s 0 n 16 0))
+              (w16 (lu/walk-units s 0 n 16 (fx+ lane 2)))
+              (w16b (lu/walk-units s18 0 18 16 17))
+              (pe (lu/cat-rev (lu/pct-enc-loop s 0 n 0 nil)))
+              (pr (lu/pct-loop s 0 n 0 (strbuf-new 16)))
+              (want-ctl (if (or (and (fx< b 32) (not (fx= b 9))) (fx= b 127)) 1 0))
+              (_1 (assert-eq (fx= c1 want-ctl) (cat "ctl-in-p lane=" (cat (str lane) (cat " b=" (str b))))))
+              ((o1 !strbuf) (push-res (push-lstr (push-int (push-int (push-int (push-ints (push-int (push-int
+                              (strbuf-push-byte! out 76) c1) t1) ls) u16) w16) w16b) pe) pr)))
+         (sweep-swar-lanes lane (fx+ b 1) o1 (fx+ cnt 8))))))
+
+;; Tests intra-word carry-trap byte pairs at offsets 0/1..6/7 and word boundary 7/8 with >= 16B total length.
+(def- sweep-carry-traps ((pairs (vec i64)) (pi i64) (off i64) (out !strbuf) (cnt i64)) -> (values str i64)
+  (cond
+    ((fx>= pi (len pairs)) (values (strbuf-to-str out) cnt))
+    ((fx> off 7) (sweep-carry-traps pairs (fx+ pi 2) 0 out cnt))
+    (t (let* ((b0 (at pairs pi)) (b1 (at pairs (fx+ pi 1)))
+              (s (cat (rep-str "A" off (strbuf-new 10)) (bytes-byte b0) (bytes-byte b1)
+                      (rep-str "B" (fx- 14 off) (strbuf-new 16))))
+              (n (len s))
+              (c1 (if (lu/ctl-in-p s 0 n) 1 0))
+              (t1 (if (lu/tchars-p s 0 n) 1 0))
+              (ls (lu/ls-any s 0 n (list 0)))
+              (u16 (lu/units s 0 n 16 0))
+              (pe (lu/cat-rev (lu/pct-enc-loop s 0 n 0 nil)))
+              ((o1 !strbuf) (push-lstr (push-int (push-ints (push-int (push-int (strbuf-push-byte! out 84) c1) t1) ls) u16) pe)))
+         (sweep-carry-traps pairs pi (fx+ off 1) o1 (fx+ cnt 5))))))
+
+;; Tests wire headers, Content-Length, Content-Type charset (incl. >1 KiB multi-window), and oversized header skip.
+(def- test-wire-headers ((out !strbuf) (cnt i64)) -> (values str i64)
+  (let* ((clens (vec "" "0" "0000" "42" "000042" "33554432" "33554433" "99999999999999999999" "-1" "+1" "12a" " 5"))
+         (ctypes (vec "application/vscode-jsonrpc; charset=utf-8" "text/plain; charset=\"utf8\""
+                      "text/plain; charset=latin1" "text/plain; CHARSET=UTF-8" "text/plain; CHARSET=ISO-8859-1"
+                      "application/json; foo=bar; charset = \"utf-8\" "))
+         (glued (vec "junk}Content-Length: 42" "  Content-Length: 42" "\tContent-Length: 42"
+                     "x:Content-Length: 42" "Content-Length: 0" "abcCONTENT-LENGTH: 100" "abcContent-Length: bad"))
+         ((o1 !strbuf) (test-clen-loop clens 0 out))
+         ((o2 !strbuf) (test-ct-loop ctypes 0 o1))
+         ((o3 !strbuf) (test-glued-loop glued 0 o2))
+         (f1 (lu/find-clen "ccccContent-Length: 10" 0))
+         (f2 (lu/find-clen "CCCCcOnTeNt-LeNgTh: 5" 0))
+         (f3 (lu/find-clen "no match here" 0))
+         (hc1 (lu/hskip-clen -1 "Content-Length: 128"))
+         (hc2 (lu/hskip-clen 128 "Content-Length: 128"))
+         (hc3 (lu/hskip-clen 128 "Content-Length: 256"))
+         (hc4 (lu/hskip-clen -1 (cat "Content-Length: 10" (bytes-byte 13))))
+         (hl1 (lu/hskip-line-hcl -1 "Content-Type: text/plain; CHARSET=UTF-8" 40))
+         (hl2 (lu/hskip-line-hcl -1 "Content-Type: text/plain; CHARSET=latin1" 40))
+         (hl3 (lu/hskip-line-hcl -1 "Content-Type: text/plain; charset=utf-8" 9000))
+         (cs-pad (rep-str "a=b;" 400 (strbuf-new 2048)))
+         (cs-ok (if (lu/charset-ok-p (cat cs-pad "charset=utf-8")) 1 0))
+         (cs-bad (if (lu/charset-ok-p (cat cs-pad "charset=latin1")) 1 0))
+         ((o4 !strbuf) (push-int (push-int (push-int (push-int (push-int (push-int (push-int (push-int (push-int (push-int
+                         (push-int (push-int o3 f1) f2) f3) hc1) hc2) hc3) hc4) hl1) hl2) hl3) cs-ok) cs-bad)))
+    (values (strbuf-to-str o4) (fx+ cnt (fx+ (len clens) (fx+ (fx* (len ctypes) 2) (fx+ (len glued) 12)))))))
+
+;; Records parse-clen over xs.
+(def- test-clen-loop ((xs (vec str)) (i i64) (out !strbuf)) -> !strbuf
+  (if (fx>= i (len xs)) out (test-clen-loop xs (fx+ i 1) (push-int out (lu/parse-clen (at xs i))))))
+
+;; Records charset-ok-p and hskip-line-hcl over xs.
+(def- test-ct-loop ((xs (vec str)) (i i64) (out !strbuf)) -> !strbuf
+  (if (fx>= i (len xs))
+    out
+    (let ((s (at xs i)))
+      (test-ct-loop xs (fx+ i 1)
+                    (push-int (push-int out (if (lu/charset-ok-p s) 1 0))
+                              (lu/hskip-line-hcl -1 (cat "Content-Type: " s) 64))))))
+
+;; Records glued-clen over xs.
+(def- test-glued-loop ((xs (vec str)) (i i64) (out !strbuf)) -> !strbuf
+  (if (fx>= i (len xs)) out (test-glued-loop xs (fx+ i 1) (push-int out (lu/glued-clen (at xs i))))))
+
+;; Tests file:// URI decoding, adversarial delim-end escapes, >4 KiB chunked buffers, bounds clamps, and unsorted ls.
+(def- test-uri-reader-misc ((out !strbuf) (cnt i64)) -> (values str i64)
+  (let* ((uris (vec "file:///a/b/c.aln" "FILE://LOCALHOST/a/b%20c/caf%C3%A9.aln" "http:///a"
+                    "file://remote/a" "file://localhost" "file:///a?q=1" "file:///a#frag"
+                    "file:///a%00b" "file:///a%2fb" "file:///a%09b" "file:///a%7fb" "file:///a%zzb"
+                    "file:///a/./b" "file:///a/../b" "file:///a/%ff" (cat "file:///a" (bytes-byte 1) "b")))
+         ((o1 !strbuf) (test-uri-loop uris 0 out))
+         (d1 (lu/delim-end "hello world\"rest" 0 16 34))
+         (d2 (lu/delim-end "a\\\"b\\\\c\"d" 0 9 34))
+         (d3 (lu/delim-end "abc\\" 0 4 34))
+         (d4 (lu/delim-end "a\"b" 0 1 34))
+         (d5 (lu/delim-end "abc\\def" 0 7 92))
+         (de6 (lu/delim-end (cat (rep-str "\\a" 500 (strbuf-new 1024)) "\"tail") 0 1005 34))
+         (de7 (lu/delim-end (cat (rep-str "\\\"" 500 (strbuf-new 1024)) "\"tail") 0 1005 34))
+         (de8 (lu/delim-end (cat (rep-str "\\a" 500 (strbuf-new 1024)) "\\") 0 1001 34))
+         (de9 (lu/delim-end "0123456\\\"7890123\"x" 0 18 34))
+         (de10 (lu/delim-end "abc\\|def|rest" 0 13 124))
+         (de11 (lu/delim-end "abc\"def" 0 7 300))
+         (u1 (lu/unescape "plain string"))
+         (u2 (lu/unescape "a\\nb\\tc\\rd\\\\e\\\"f\\"))
+         (u3 (lu/unescape (rep-str "\\nabc" 1200 (strbuf-new 6144))))
+         (t1 (lu/trim "  \t\r\n  hello  \n\t  "))
+         (t2 (lu/trim "already"))
+         (cw1 (lu/collapse-ws "  a  \t\n b   c  " 0 15))
+         (cw2 (lu/collapse-ws "   \t  " 0 6))
+         (cw3 (lu/collapse-ws "single" 0 6))
+         (cw-in (rep-str "ab  \t " 1500 (strbuf-new 9216)))
+         (cw4 (lu/collapse-ws cw-in 0 (len cw-in)))
+         (pc-in (rep-str "%41xyz" 1500 (strbuf-new 9216)))
+         (pc4 (lu/pct-loop pc-in 0 (len pc-in) 0 (strbuf-new 9216)))
+         (h1 (lu/hex4 "01aF" 0 4))
+         (h2 (lu/hex4 "01aF" 1 4))
+         (h3 (lu/hex4 "01gF" 0 4))
+         (sc1 (lu/safe-caps "io,fs-ro,exec"))
+         (sc2 (lu/safe-caps "1bad"))
+         (sd1 (if (lu/safe-abs-dir-p "/a/b/c") 1 0))
+         (sd2 (if (lu/safe-abs-dir-p "/a/../c") 1 0))
+         (sd-big (rep-str "/seg" 400 (strbuf-new 2048)))
+         (sd3 (if (lu/safe-abs-dir-p sd-big) 1 0))
+         (sd4 (if (lu/safe-abs-dir-p (cat sd-big "/../tail")) 1 0))
+         (mr1 (lu/module-rel-path-u "devtools.lsp_util"))
+         (mr2 (lu/module-rel-path-u "bad..mod"))
+         (ca1 (lu/cands-locals (list "Alpha" "alpha" "beta" "ALPHABET") "alp" (cons (make-map) nil)))
+         (ca2 (lu/cands-locals (list "Alpha" "alpha") "Alp" (cons (make-map) nil)))
+         (ci1 (if (lu/ctl-in-p (bytes-byte 0) 0 8) 1 0))
+         (tc1 (if (lu/tchars-p " " 0 8) 1 0))
+         (op1 (lu/offset-to-pos-u "abcdefghij" (vec 0 9 1 2) 3 16))
+         (_a (assert-eq (and (fx= ci1 1) (fx= tc1 0)) "ctl-in-p/tchars-p 1-byte n=8 bounds parity"))
+         (_b (assert-eq (and (fx= (car op1) 3) (fx= (cdr op1) 1)) "offset-to-pos-u unsorted ls (vec 0 9 1 2) parity"))
+         (_c (assert-eq (and (fx= de6 1001) (fx= de7 1001) (fx= de8 -1) (fx= de9 17) (fx= de10 9) (fx= de11 -1))
+                        "delim-end adversarial escape runs"))
+         ((o2 !strbuf) (push-int (push-int (push-int (push-int (push-int (push-int (push-lstr (push-lstr
+                         (push-int (push-int (push-int (push-int (push-lstr (push-lstr (push-int (push-int (push-int
+                         (push-res (push-lstr (push-lstr (push-lstr (push-lstr (push-lstr (push-lstr (push-lstr
+                         (push-lstr (push-lstr (push-int (push-int (push-int (push-int (push-int (push-int (push-int
+                         (push-int (push-int (push-int (push-int o1
+                         d1) d2) d3) d4) d5) de6) de7) de8) de9) de10) de11)
+                         u1) u2) u3) t1) t2) cw1) cw2) cw3) cw4) pc4) h1) h2) h3)
+                         sc1) sc2) sd1) sd2) sd3) sd4) (if (null mr1) "" mr1)) (if (null mr2) "" mr2))
+                         (length (cdr ca1))) (length (cdr ca2))) ci1) tc1) (car op1)) (cdr op1)))
+         ((o3 !strbuf) (test-ck-utf8-loop -1 o2))
+         ((o4 !strbuf) (test-prefix-loop 0 o3))
+         ((o5 !strbuf) (test-win-and-guards o4)))
+    (values (strbuf-to-str o5) (fx+ cnt (fx+ (len uris) (fx+ 56 (fx+ 40 256)))))))
+
+;; Tests 127/128 delim-end & 511/512 find-byte-win window boundaries, >4 KiB wide slices, fn-kind-p >11B, and max-ln.
+(def- test-win-and-guards ((out !strbuf)) -> !strbuf
+  (let* ((d127 (lu/delim-end (cat (rep-str "a" 127 (strbuf-new 128)) "\"x") 0 129 34))
+         (d128 (lu/delim-end (cat (rep-str "a" 128 (strbuf-new 128)) "\"x") 0 130 34))
+         (d127e (lu/delim-end (cat (rep-str "a" 127 (strbuf-new 128)) "\\\"z\"x") 0 132 34))
+         (u511 (lu/unescape (cat (rep-str "a" 511 (strbuf-new 512)) "\\nb")))
+         (u512 (lu/unescape (cat (rep-str "a" 512 (strbuf-new 512)) "\\nb")))
+         (c511 (if (lu/charset-ok-p (cat (rep-str "a" 511 (strbuf-new 512)) ";charset=latin1")) 1 0))
+         (c512 (if (lu/charset-ok-p (cat (rep-str "a" 512 (strbuf-new 512)) ";charset=latin1")) 1 0))
+         (wu (lu/unescape (cat (rep-str "p" 5000 (strbuf-new 5120)) "\\n" (rep-str "q" 5000 (strbuf-new 5120)))))
+         (wp-in (cat (rep-str "p" 5000 (strbuf-new 5120)) "%41" (rep-str "q" 5000 (strbuf-new 5120))))
+         (wp (lu/pct-loop wp-in 0 (len wp-in) 0 (strbuf-push-str! (strbuf-new 16) "PFX:")))
+         (wp-ge (lu/pct-loop "abcd" 3 2 0 (strbuf-new 64)))
+         (wp-pfx (lu/pct-loop "plain" 0 5 0 (strbuf-push-str! (strbuf-new 16) "PFX:")))
+         (wp-bad1 (lu/pct-loop (bytes-byte 255) 1 1 0 (strbuf-new 16)))
+         (wp-bad2 (lu/pct-loop "ok" 2 2 2 (strbuf-push-byte! (strbuf-new 16) 255)))
+         (wc-in (cat (rep-str "r" 5000 (strbuf-new 5120)) "   \t  " (rep-str "s" 5000 (strbuf-new 5120))))
+         (wc (lu/collapse-ws wc-in 0 (len wc-in)))
+         (fk1 (if (lu/fn-kind-p "defun") 1 0))
+         (fk2 (if (lu/fn-kind-p "defun-local-extra") 1 0))
+         (fk3 (if (lu/fn-kind-p (rep-str "a" 64 (strbuf-new 64))) 1 0))
+         (lce (lu/line-content-end "hello\nworld" (vec) 1152921504606846975))
+         (_w (assert-eq (and (fx= d127 128) (fx= d128 129) (fx= d127e 131) (fx= c511 0) (fx= c512 0)
+                             (equal wp-ge (r/Ok "abc")) (equal wp-pfx (r/Ok "PFX:plain"))
+                             (equal wp-bad1 (r/Err "URI path is not valid UTF-8"))
+                             (equal wp-bad2 (r/Err "URI path is not valid UTF-8"))
+                             (fx= fk1 1) (fx= fk2 0) (fx= fk3 0) (fx= lce 11))
+                        "window boundaries, pct-loop i>=n/prefix/utf8, fn-kind-p >11B, and empty-table max-ln line-content-end")))
+    (push-int (push-int (push-int (push-int (push-lstr (push-res (push-res (push-res (push-res (push-res (push-lstr
+      (push-int (push-int (push-lstr (push-lstr (push-int (push-int (push-int out
+        d127) d128) d127e) u511) u512) c511) c512) wu) wp) wp-ge) wp-pfx) wp-bad1) wp-bad2) wc) fk1) fk2) fk3) lce)))
+
+;; Records uri-to-path-u over xs.
+(def- test-uri-loop ((xs (vec str)) (i i64) (out !strbuf)) -> !strbuf
+  (if (fx>= i (len xs)) out (test-uri-loop xs (fx+ i 1) (push-res out (lu/uri-to-path-u (at xs i))))))
+
+;; Records completion-kind across -1..30 (32 outputs) and utf8-enc across scalar boundaries (8 outputs).
+(def- test-ck-utf8-loop ((k i64) (out !strbuf)) -> !strbuf
+  (if (fx> k 30)
+    (push-lstr (push-lstr (push-lstr (push-lstr (push-lstr (push-lstr (push-lstr (push-lstr out
+      (lu/utf8-enc 0)) (lu/utf8-enc 127)) (lu/utf8-enc 128)) (lu/utf8-enc 2047))
+      (lu/utf8-enc 2048)) (lu/utf8-enc 65535)) (lu/utf8-enc 65536)) (lu/utf8-enc 1114111))
+    (test-ck-utf8-loop (fx+ k 1) (push-int out (lu/completion-kind k)))))
+
+;; Records prefix-start across all 256 single-byte delimiters.
+(def- test-prefix-loop ((b i64) (out !strbuf)) -> !strbuf
+  (if (fx>= b 256)
+    out
+    (test-prefix-loop (fx+ b 1) (push-int out (lu/prefix-start (cat "x" (bytes-byte b) "ab") 4)))))
+
+;; Exercises UTF-8/UTF-16/UTF-32 differential position parity, 6-leaf 20,481 B UTF-8 splice, and 9-leaf AVL balance.
+(def- test-edit-rope-utf ((out !strbuf) (cnt i64)) -> (values str i64)
+  (let* ((emj (lu/utf8-enc 128512))
+         (e2 (lu/utf8-enc 233))
+         (e3 (lu/utf8-enc 8364))
+         (chunk (cat "line " e2 " " e3 " " emj " ascii-tail-0123456789\r\nsecond-line\nthird\r"))
+         (doc (rep-str chunk 450 (strbuf-new 32768)))
+         (ls (apply vec (reverse (lu/ls-any doc 0 (len doc) (list 0)))))
+         (rp0 (lu/er-from-str doc))
+         (_1 (assert-eq (equal (lu/er-to-str rp0) doc) "er-from-str/er-to-str roundtrip 24 KiB"))
+         ((o1 !strbuf) (diff-rope-pos doc ls rp0 0 out))
+         (off1 (lu/er-pos-to-offset rp0 120 10 16))
+         (rp1 (lu/er-splice rp0 off1 (fx+ off1 6) (cat "SPLICE" emj "\r\n")))
+         (doc1 (lu/splice-bounded doc off1 (fx+ off1 6) (cat "SPLICE" emj "\r\n")))
+         (_2 (assert-eq (equal (lu/er-to-str rp1) doc1) "er-splice parity 1"))
+         (off2 (lu/er-pos-to-offset rp1 600 5 32))
+         (rp2 (lu/er-splice rp1 off2 (fx+ off2 12) ""))
+         (doc2 (lu/splice-bounded doc1 off2 (fx+ off2 12) ""))
+         (_3 (assert-eq (equal (lu/er-to-str rp2) doc2) "er-splice delete parity 2"))
+         ((o2 !strbuf) (push-int (push-int (push-int (push-int o1 (len doc)) off1) off2) (len doc2)))
+         ((o3 !strbuf) (test-rope-6-and-9 emj e2 e3 o2)))
+    (values (strbuf-to-str o3) (fx+ cnt 74))))
+
+;; Tests 6-leaf 20,481 B UTF-8 splice coalescing and 9-leaf (32,868 B) AVL split-shape balance.
+(def- test-rope-6-and-9 ((emj str) (e2 str) (e3 str) (out !strbuf)) -> !strbuf
+  (let* ((u8seg (cat (rep-str "x" 4087 (strbuf-new 4096)) e2 e3 emj))
+         (d6 (cat (rep-str u8seg 5 (strbuf-new 20480)) "Z"))
+         (_l6 (assert-eq (fx= (len d6) 20481) "6-leaf doc must be 20481 bytes"))
+         (r6 (lu/er-from-str d6))
+         (_r6 (assert-eq (equal (lu/er-to-str r6) d6) "6-leaf 20481B roundtrip"))
+         (r6s (lu/er-splice r6 4090 12290 (cat "MID" emj "\r\n" e3)))
+         (d6s (lu/splice-bounded d6 4090 12290 (cat "MID" emj "\r\n" e3)))
+         (_s6 (assert-eq (equal (lu/er-to-str r6s) d6s) "6-leaf 20481B UTF-8 splice parity"))
+         (ls6 (apply vec (reverse (lu/ls-any d6s 0 (len d6s) (list 0)))))
+         (o6a (lu/er-pos-to-offset r6s 0 4093 16))
+         (o6b (lu/er-pos-to-offset r6s 1 4095 16))
+         (o6c (lu/er-pos-to-offset r6s 1 4095 32))
+         (_p6 (assert-eq (and (fx= o6a (lu/pos-to-offset-u d6s ls6 0 4093 16))
+                              (fx= o6b (lu/pos-to-offset-u d6s ls6 1 4095 16))
+                              (fx= o6c (lu/pos-to-offset-u d6s ls6 1 4095 32)))
+                         "6-leaf post-splice UTF-16/UTF-32 pos parity"))
+         (d9 (cat (rep-str (cat (rep-str "a" 4094 (strbuf-new 4096)) "\r\n") 8 (strbuf-new 32768))
+                  (rep-str "b" 100 (strbuf-new 128))))
+         (r9 (lu/er-from-str d9))
+         (_r9 (assert-eq (equal (lu/er-to-str r9) d9) "9-leaf 32868B roundtrip"))
+         (r9s (lu/er-splice r9 28660 32775 (cat "TAIL" emj "\n")))
+         (d9s (lu/splice-bounded d9 28660 32775 (cat "TAIL" emj "\n")))
+         (_s9 (assert-eq (equal (lu/er-to-str r9s) d9s) "9-leaf splice parity"))
+         (ls9 (apply vec (reverse (lu/ls-any d9s 0 (len d9s) (list 0)))))
+         (o9a (lu/er-pos-to-offset r9s 7 12 16))
+         (o9b (lu/er-pos-to-offset r9s 8 20 8))
+         (o9c (lu/er-pos-to-offset r9s 7 12 32))
+         (_p9 (assert-eq (and (fx= o9a (lu/pos-to-offset-u d9s ls9 7 12 16))
+                              (fx= o9b (lu/pos-to-offset-u d9s ls9 8 20 8))
+                              (fx= o9c (lu/pos-to-offset-u d9s ls9 7 12 32)))
+                         "9-leaf post-splice pos parity")))
+    (push-int (push-int (push-int (push-int (push-int (push-int (push-int (push-int (push-int (push-int out
+      (len d6)) o6a) o6b) o6c) (len d6s)) (len d9)) o9a) o9b) o9c) (len d9s))))
+
+;; Differential checks er-pos-to-offset against pos-to-offset-u across lines and encodings 8/16/32.
+(def- diff-rope-pos ((doc str) (ls (vec i64)) (rp lu/EditRope) (k i64) (out !strbuf)) -> !strbuf
+  (if (fx>= k 20)
+    out
+    (let* ((ln (fx* k 67))
+           (ch (fx+ (fxmod (fx* k 7) 25) 1))
+           (o8 (lu/er-pos-to-offset rp ln ch 8))
+           (p8 (lu/pos-to-offset-u doc ls ln ch 8))
+           (o16 (lu/er-pos-to-offset rp ln ch 16))
+           (p16 (lu/pos-to-offset-u doc ls ln ch 16))
+           (o32 (lu/er-pos-to-offset rp ln ch 32))
+           (p32 (lu/pos-to-offset-u doc ls ln ch 32))
+           (_1 (assert-eq (and (fx= o8 p8) (fx= o16 p16) (fx= o32 p32))
+                          (cat "rope pos parity ln=" (str ln)))))
+      (diff-rope-pos doc ls rp (fx+ k 1) (push-int (push-int (push-int out o8) o16) o32)))))
+
+;; Builds intra-word SWAR carry-trap byte pairs tested at offsets 0/1..6/7 and 7/8.
+(def- carry-pairs () -> (vec i64)
+  (vec 127 128 128 127 0 128 255 9 9 255 9 10 10 9 13 10 10 13 31 32 32 31
+       37 127 127 37 44 45 45 46 46 47 47 48 126 127 138 141 193 218))
+
+;; Runs all Wave-8R SWAR, carry-trap, wire-header, URI, reader, and O(1)-stack EditRope suites and verifies SHA-256.
+(def main () -> str
+  (bind (s1 c1) (sweep-swar-lanes 0 0 (strbuf-new 65536) 0)
+    (bind (s2 c2) (sweep-carry-traps (carry-pairs) 0 0 (strbuf-new 16384) c1)
+      (bind (s3 c3) (test-wire-headers (strbuf-new 2048) c2)
+        (bind (s4 c4) (test-uri-reader-misc (strbuf-new 16384) c3)
+          (bind (s5 c5) (test-edit-rope-utf (strbuf-new 2048) c4)
+            (let* (((sb !strbuf) (push-int (push-lstr (push-lstr (push-lstr (push-lstr (push-lstr
+                                   (strbuf-new 131072) s1) s2) s3) s4) s5) c5))
+                   (digest (hex-str (sha256 (strbuf-to-str sb)) 0 (strbuf-new 64)))
+                   (want "c8377d88fe0ed8d66639b8f441d7a3a3085dce1091980aeabb7a9db12da90889")
+                   (_0 (assert-eq (fx= c5 19717) (cat "exact case count mismatch: got " (str c5))))
+                   (_1 (assert-eq (equal digest want) (cat "golden digest mismatch: got " digest))))
+              (cat "CASES=" (cat (str c5) (cat " SHA256=" (cat digest " ALL_TESTS_PASSED")))))))))))
