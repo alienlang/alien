@@ -1554,22 +1554,67 @@
 (def xa-comp-sort-exports-cstr (names)
   (if (or (null names) (null (cdr names))) names (xa-comp-cstr-msort (xa-comp-cstr-runs names nil))))
 
-;; Compiler-host-only `rt_find_export`: unsigned-byte lower-bound binary search when `tbl == xa_exports_table`
-;; (preserving first-declaration precedence across C-string NUL ties), with NULL-terminated linear fallback otherwise.
+;; Emit compact 12-byte sorted host export entries `(rel32 xen, rel32 xclo-or-xfn, u32 arity-or-clo-bit)` onto `acc`.
+;; Sets bit 31 on the arity word when `clbl` is already live in `.data`, else targets `flbl` for on-demand materialization.
+(def xa-emit-data-host-exports-body (names mod live-m acc)
+  (if (null names)
+    acc
+    (let* ((fname (car names))
+           (frec (cdr (xa-sb-get fname (xa-cmod-xcmfuns mod))))
+           (fid (car frec))
+           (arity (nth 1 frec))
+           (_ok (if (or (fx< arity 0) (fx>= arity 2147483648))
+                  (error (cat "xa-emit-data-host-exports-body: arity out of 31-bit range for " fname))
+                  t))
+           (elbl (xa-obj-sym "xen_" fid mod))
+           (clbl (xa-clo-lbl-of fid fname mod))
+           (has-clo (or (null live-m) (xa-sb-has-p clbl live-m)))
+           (tlbl (if has-clo clbl (xa-fn-lbl-of fid fname mod)))
+           (af (if has-clo (fx+ arity 2147483648) arity)))
+      (xa-emit-data-host-exports-body (cdr names) mod live-m
+        (cons (list 46 af 'u32) (cons (list 47 tlbl 'rel32) (cons (list 47 elbl 'rel32) acc)))))))
+
+;; Map zero-filled backing lazily; only touched pages become resident. Use one slot per export index.
+;; Unmap losing mappings and publish the closure header last. A racer can finish the same slot without waiting.
+(def- xa-comp-rt-host-fexp-mat-body ()
+  '(let* ((bp ptr (i64->ptr (sym-addr "xa_host_exp_cache")))
+          (base i64 (load-acq i64 bp 0)))
+     (if (== base 0)
+       (let* ((nb i64 (* n 40))
+              (m i64 (sys mmap 0 nb 3 34 -1 0)))
+         (if (or (<= m 0) (u> m -4096))
+           (progn
+             (set! base (load-acq i64 bp 0))
+             (if (== base 0) (progn (sys-void exit_group 137) (ret (i64->val 0)))))
+           (let-mv ((other i64) (won b1)) (cas i64 bp 0 0 m)
+             (if won (set! base m)
+               (progn (sys-void munmap m nb) (set! base other)))))))
+     (let* ((p i64 (+ base (* lo 40)))
+            (cp ptr (i64->ptr p)))
+       (if (== (load-acq i64 cp 0) 0)
+         (progn
+           (let-mv ((_fn i64) (_fn-ok b1)) (cas i64 cp 8 0 tgt) (progn))
+           (if (!= af 0) (let-mv ((_ar i64) (_ar-ok b1)) (cas i64 cp 16 0 af) (progn)))
+           (let-mv ((_nil i64) (_nil-ok b1)) (cas i64 cp 32 0 7) (progn))
+           (let-mv ((_hdr i64) (_hdr-ok b1)) (cas i64 cp 0 0 10272) (progn))))
+       (ret (i64->val (+ p 4))))))
+
+;; Binary-search the host table, returning static or on-demand closures. Foreign tables keep the legacy linear lookup.
 (def xa-comp-rt-host-find-export-rform ()
-  '(routine "rt_find_export" ((tbl i64) (name_cstr i64)) -> (val) (attrs noguard)
-     (if (or (== tbl 0) (== name_cstr 0)) (ret (i64->val 0)))
-     (let ((name_p ptr (i64->ptr name_cstr)))
-       (if (== tbl (sym-addr "xa_exports_table"))
-         (let ((n i64 (load i64 (i64->ptr (sym-addr "xa_exports_count")) 0))
-               (lo i64 0)
-               (hi i64 0))
-           (if (<= n 0) (ret (i64->val 0)))
-           (set! hi n)
-           (while (< lo hi)
+  (list 'routine "rt_find_export" '((tbl i64) (name_cstr i64)) '-> '(val) '(attrs noguard)
+    '(if (or (== tbl 0) (== name_cstr 0)) (ret (i64->val 0)))
+    (list 'let '((name_p ptr (i64->ptr name_cstr)))
+      (list 'if '(== tbl (sym-addr "xa_exports_table"))
+        (list 'let '((n i64 (load i64 (i64->ptr (sym-addr "xa_exports_count")) 0))
+                     (htab i64 (sym-addr "xa_exports_host_tab"))
+                     (lo i64 0)
+                     (hi i64 0))
+          '(if (<= n 0) (ret (i64->val 0)))
+          '(set! hi n)
+          '(while (< lo hi)
              (let* ((mid i64 (+ lo (shr (- hi lo) 1)))
-                    (ent i64 (+ tbl (+ (shl mid 4) (shl mid 3))))
-                    (nm_p ptr (i64->ptr (load i64 (i64->ptr ent) 0)))
+                    (ent i64 (+ htab (+ (shl mid 3) (shl mid 2))))
+                    (nm_p ptr (i64->ptr (+ ent (sext i64 (load i32 (i64->ptr ent) 0)))))
                     (i i64 0)
                     (lt i64 0))
                (while (== 1 1)
@@ -1580,18 +1625,22 @@
                      (if (== ca 0) (break)))
                    (set! i (+ i 1))))
                (if (!= lt 0) (set! lo (+ mid 1)) (set! hi mid))))
-           (if (>= lo n) (ret (i64->val 0)))
-           (let* ((ent i64 (+ tbl (+ (shl lo 4) (shl lo 3))))
-                  (nm_p ptr (i64->ptr (load i64 (i64->ptr ent) 0)))
-                  (i i64 0))
-             (while (== 1 1)
-               (let ((ca i64 (zext i64 (load i8 nm_p i)))
-                     (cb i64 (zext i64 (load i8 name_p i))))
-                 (if (!= ca cb) (ret (i64->val 0)))
-                 (if (== ca 0) (ret (i64->val (+ (load i64 (i64->ptr ent) 8) 4))))
-                 (set! i (+ i 1)))))
-           (ret (i64->val 0)))
-         (let ((cur ptr (i64->ptr tbl)))
+          '(if (>= lo n) (ret (i64->val 0)))
+          (list 'let* '((ent i64 (+ htab (+ (shl lo 3) (shl lo 2))))
+                        (nm_p ptr (i64->ptr (+ ent (sext i64 (load i32 (i64->ptr ent) 0)))))
+                        (i i64 0))
+            (list 'while '(== 1 1)
+              (list 'let '((ca i64 (zext i64 (load i8 nm_p i)))
+                           (cb i64 (zext i64 (load i8 name_p i))))
+                '(if (!= ca cb) (ret (i64->val 0)))
+                (list 'if '(== ca 0)
+                  (list 'let* '((tgt i64 (+ (+ ent 4) (sext i64 (load i32 (i64->ptr ent) 4))))
+                                (af i64 (sext i64 (load i32 (i64->ptr ent) 8))))
+                    '(if (< af 0) (ret (i64->val (+ tgt 4))))
+                    (xa-comp-rt-host-fexp-mat-body)))
+                '(set! i (+ i 1)))))
+          '(ret (i64->val 0)))
+        '(let ((cur ptr (i64->ptr tbl)))
            (if (== (load i64 cur 0) 0) (ret (i64->val 0)))
            (let ((first i64 (zext i64 (load i8 name_p 0))))
              (while (== 1 1)
@@ -1610,6 +1659,27 @@
                  (set! cur (i64->ptr (+ (ptr->i64 cur) 24))))))
            (ret (i64->val 0)))))))
 
+;; Resolve lazy closure names in O(1) by exact cache slot before scanning the legacy table for static or foreign closures.
+;; Never dereference arbitrary values or match code pointers.
+(def xa-comp-rt-host-clo-name-rform ()
+  '(routine "rt_clo_name_in_table" ((w i64) (tbl i64)) -> (i64) (attrs noguard)
+     (if (== tbl 0) (ret 0))
+     (if (== tbl (sym-addr "xa_exports_table"))
+       (let* ((base i64 (load-acq i64 (i64->ptr (sym-addr "xa_host_exp_cache")) 0))
+              (p i64 (- w 4))
+              (off i64 (- p base))
+              (n i64 (load i64 (i64->ptr (sym-addr "xa_exports_count")) 0)))
+         (if (and (!= base 0) (u< off (* n 40)))
+           (let ((idx i64 (udiv off 40)))
+             (if (and (== off (* idx 40)) (== (load-acq i64 (i64->ptr p) 0) 10272))
+               (let ((ent i64 (+ (sym-addr "xa_exports_host_tab") (* idx 12))))
+                 (ret (+ ent (sext i64 (load i32 (i64->ptr ent) 0))))))))))
+     (let ((cur i64 tbl))
+       (while (!= (load i64 (i64->ptr cur) 0) 0)
+         (if (== (+ (load i64 (i64->ptr cur) 8) 4) w) (ret (load i64 (i64->ptr cur) 0)))
+         (set! cur (+ cur 24))))
+     (ret 0)))
+
 ;; Filter routine named `nm` out of raw routine list `rforms`, preserving order.
 (def xa-comp-rt-drop-rform (rforms nm acc)
   (if (null rforms)
@@ -1618,10 +1688,11 @@
       (xa-comp-rt-drop-rform (cdr rforms) nm
         (if (equal (if (stringp f) f (xa-air-rt-routine-name f)) nm) acc (cons f acc))))))
 
-;; Drop compiler-host overridden routines (`rt_w1s_compile_run_p` when `crp-p`, `rt_find_export` when `fexp-p`).
-(def xa-comp-rt-drop-host-rforms (rforms crp-p fexp-p)
-  (let ((r1 (if crp-p (xa-comp-rt-drop-rform rforms "rt_w1s_compile_run_p" nil) rforms)))
-    (if fexp-p (xa-comp-rt-drop-rform r1 "rt_find_export" nil) r1)))
+;; Drop compiler-host overridden routines (`rt_w1s_compile_run_p`, `rt_find_export`, and `rt_clo_name_in_table`).
+(def xa-comp-rt-drop-host-rforms-ext (rforms crp-p fexp-p clonm-p)
+  (let* ((r1 (if crp-p (xa-comp-rt-drop-rform rforms "rt_w1s_compile_run_p" nil) rforms))
+         (r2 (if fexp-p (xa-comp-rt-drop-rform r1 "rt_find_export" nil) r1)))
+    (if clonm-p (xa-comp-rt-drop-rform r2 "rt_clo_name_in_table" nil) r2)))
 
 ;; Compile and append one compiler-host routine form onto x86-64 stream `(mf csst sdefs)` at base `vbase`.
 (def- xa-comp-rt-host-emit-one-x64 (rform sigs lbls dm mf csst sdefs (vbase i64))
@@ -1657,15 +1728,20 @@
     (xa-comp-rt-host-emit-one-x64 (xa-comp-rt-host-crp-rform) sigs lbls dm mf csst sdefs vbase)))
 
 ;; Compile and append the compiler-host-only binary-search `rt_find_export` onto x86-64 stream `(mf csst sdefs)`.
-(def xa-comp-rt-host-find-export-emit-x64 (mf csst sdefs (vbase i64))
+(def- xa-comp-rt-host-find-export-emit-x64 (mf csst sdefs (vbase i64))
   (xa-comp-rt-host-emit-one-x64 (xa-comp-rt-host-find-export-rform) (map)
     (xa-sb-put "rt_find_export" '("rt_find_export") (map)) (map) mf csst sdefs vbase))
 
-;; Emit enabled compiler-host runtime overrides (`crp-p` -> `rt_w1s_compile_run_p`, `fexp-p` -> `rt_find_export`).
-(def xa-comp-rt-host-emit-x64-opts (crp-p fexp-p mf csst sdefs (vbase i64))
+;; Compile and append the compiler-host-only `rt_clo_name_in_table` onto x86-64 stream `(mf csst sdefs)`.
+(def xa-comp-rt-host-clo-name-emit-x64 (mf csst sdefs (vbase i64))
+  (xa-comp-rt-host-emit-one-x64 (xa-comp-rt-host-clo-name-rform) (map)
+    (xa-sb-put "rt_clo_name_in_table" '("rt_clo_name_in_table") (map)) (map) mf csst sdefs vbase))
+
+;; Emit the selected compiler-host runtime overrides.
+(def xa-comp-rt-host-emit-x64-ext (crp-p fexp-p clonm-p mf csst sdefs (vbase i64))
   (let* ((r1 (if crp-p (xa-comp-rt-host-crp-emit-x64 mf csst sdefs vbase) (list mf csst sdefs)))
          (r2 (if fexp-p (xa-comp-rt-host-find-export-emit-x64 (nth 0 r1) (nth 1 r1) (nth 2 r1) vbase) r1)))
-    r2))
+    (if clonm-p (xa-comp-rt-host-clo-name-emit-x64 (nth 0 r2) (nth 1 r2) (nth 2 r2) vbase) r2)))
 
 ;; Cold helper for `xa-air-opt-l-sr-rpo-loop`: drop `(lv-bce-disp ...)` when a terminator rewrite fires.
 (def xa-air-opt-l-sr-drop-disp (battrs)

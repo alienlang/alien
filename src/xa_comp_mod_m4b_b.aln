@@ -160,8 +160,10 @@
          (host-p (xa-comp-rt-host-crp-enabled-p cmod0b))
          (host-crp-p (and uses-jit-p host-p))
          (host-fexp-p (and host-p (or uses-jit-p (xa-sb-has-p "rt_find_export" (nth 4 raw)))))
+         (host-clonm-p (and host-p (or uses-jit-p (xa-sb-has-p "rt_clo_name_in_table" (nth 4 raw)))))
          (rt-data (if host-crp-p (xa-append-fast (xa-comp-rt-host-crp-data) (nth 0 raw)) (nth 0 raw)))
-         (rt-rforms (if (or host-crp-p host-fexp-p) (xa-comp-rt-drop-host-rforms (nth 1 raw) host-crp-p host-fexp-p) (nth 1 raw)))
+         (rt-rforms (if (or host-crp-p host-fexp-p host-clonm-p)
+                      (xa-comp-rt-drop-host-rforms-ext (nth 1 raw) host-crp-p host-fexp-p host-clonm-p) (nth 1 raw)))
          (rt-fn-lbl-map (nth 3 raw))
          (rt-kept (if uses-jit-p nil (nth 4 raw)))
          (cli-main-p (and (not uses-jit-p) (xa-air-m4b-main-export-p cmod0b)))
@@ -180,8 +182,9 @@
          (sst1 (if (null stub-ir) sst1a (xa-stream-add-ir stub-ir 4194304 sst1a)))
          (rpr0 (xa-air-par-lower-compile-rt rt-rforms "x86-64" (nth 2 raw) (if uses-jit-p nil bclo-tbl)
                  rt-data rt-fn-lbl-map nil cmod0b sst1 index))
-         (rpr (if (or host-crp-p host-fexp-p)
-                (let ((hc (xa-comp-rt-host-emit-x64-opts host-crp-p host-fexp-p (nth 0 rpr0) (nth 1 rpr0) nil 4194304)))
+         (rpr (if (or host-crp-p host-fexp-p host-clonm-p)
+                (let ((hc (xa-comp-rt-host-emit-x64-ext host-crp-p host-fexp-p host-clonm-p
+                            (nth 0 rpr0) (nth 1 rpr0) nil 4194304)))
                   (list (nth 0 hc) (nth 1 hc) (nth 2 rpr0)))
                 rpr0))
          (cmod0d (nth 0 rpr))
@@ -673,7 +676,7 @@
          (host-crp-p (nth 2 task))
          (rt-fast (xa-comp-rt-full-fast-otel (xa-cmod-otel-p mod1b)))
          (rt-data (if host-crp-p (xa-append-fast (xa-comp-rt-host-crp-data) (nth 0 rt-fast)) (nth 0 rt-fast)))
-         (rt-rforms (if host-crp-p (xa-comp-rt-drop-host-rforms (nth 1 rt-fast) t t) (nth 1 rt-fast)))
+         (rt-rforms (if host-crp-p (xa-comp-rt-drop-host-rforms-ext (nth 1 rt-fast) t t t) (nth 1 rt-fast)))
          (rt-fn-lbl-map (nth 3 rt-fast))
          (m0a (xa-cmod-clear-vbc (xa-cmod-upd mod1b :code nil :cold nil :id base-id :lams nil
                 :symord nil :strord nil :bigord nil :quos nil :data nil)))
@@ -689,7 +692,7 @@
                         (target (xa-air-ra-target-x64)))
                    (xa-air-par-rt-lower-compile-loop (xa-air-rt-w1n-expand-lazy-forms rt-rforms nil) "x86-64" sigs nil full-lbl-map rt-dm m0
                      (xa-stream-new 0 nil) nil target nil tmpl))))
-         (res (if host-crp-p (xa-comp-rt-host-emit-x64-opts t t (nth 0 res0) (nth 1 res0) (nth 2 res0) 0) res0))
+         (res (if host-crp-p (xa-comp-rt-host-emit-x64-ext t t t (nth 0 res0) (nth 1 res0) (nth 2 res0) 0) res0))
          (mf (nth 0 res))
          (csst (nth 1 res))
          (cpos0 (car csst))
@@ -1665,7 +1668,10 @@
          (bclo-refs-f (if uses-jit-p
                         bclo-refs
                         (xa-air-m4b-merge-bclos bclo-refs (xa-air-m4b-cmod-bclos-tbl modf bclo-tbl))))
-         (udata (xa-build-user-data-pooled modf))
+         (udata (if (xa-comp-rt-host-crp-enabled-p modf)
+                  (xa-build-user-data-opts-live modf t 'btbl3
+                    (xa-air-m4b-collect-udata-lbls (xa-cmod-xcmdata modf) (xa-air-m4b-collect-codeacc-lbls (nth 2 sstf) (map))))
+                  (xa-build-user-data-pooled modf)))
          (rtdata (xa-air-m4b-rt-data-for-live-tbl bclo-refs-f jit-syms uses-jit-p sstf udata bclo-tbl))
          (note-desc (if jit-note-p (cat "M4B_X64_" "JIT_V01") nil)))
     (if (and tv-p (null (xa-cmod-xcmdbg modf)))
