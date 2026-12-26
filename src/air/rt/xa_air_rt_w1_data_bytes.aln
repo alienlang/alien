@@ -659,6 +659,18 @@
                     (hit i64 (shr (vmask (31 w)) (- lo base))))
                    ($x12 hit ($x9 (idx (+ lo (ctz hit))) (ret (fix-word (shl (select (< idx hi) idx hi) 3)))))
                    (ret (fix-word (shl hi 3)))))))
+            (aarch64-os (if (>= (- hi lo) 16) (tailcall "rt_w1d_json_special" (+ ws 14) lo hi)))
+            (aarch64
+              (if (>= (- hi lo) 16)
+                (progn
+                  ($x8
+                    (w (load i64 sp lo) q (xor w 2459565876494606882) b (xor w 6655295901103053916)
+                     low (or w (- w 2314885530818453536))
+                     m (or low (or (and (- q 72340172838076673) (xor q -1))
+                                   (and (- b 72340172838076673) (xor b -1))))
+                     hit (and m -9187201950435737472))
+                    ($x14 (!= hit 0) (fix-word (shl (+ lo (shr (ctz hit) 3)) 3))))
+                  (tailcall "rt_w1d_json_special" (+ ws 14) (+ lo 8) hi))))
             (portable (if (>= (- hi lo) 16) (tailcall "rt_w1d_json_special" (+ ws 14) lo hi))))
           (while (< lo hi)
            (let ((c i64 (zext i64 (load i8 sp lo))))

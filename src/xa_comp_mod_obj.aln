@@ -1532,7 +1532,7 @@
                         (xa-obj-a64-jit-roots-otel uses-jit-p (xa-cmod-otel-p cmod0)
                           (xa-obj-a64-darwin-main-roots apple-p lib-p (xa-obj-rt-roots-for-opts cmod2-lits lib-p has-ffi exact-p nil ir-refs bclo-flbls))))))
          (ffi-fl (if uses-jit-p (cons t t) (xa-obj-ffi-ty-flags exps exts cbs)))
-         (tgt-desc1 (xa-air-rt-target-with-otel tgt-desc (xa-cmod-otel-p cmod0))) (btbl-p (xa-obj-keep-btbl-p lib-p lmod1 cmod0 tgt-desc1))
+         (tgt-desc1 (xa-air-rt-target-with-opts tgt-desc (xa-cmod-otel-p cmod0) (xa-cmod-opt-size-p cmod0))) (btbl-p (xa-obj-keep-btbl-p lib-p lmod1 cmod0 tgt-desc1))
          (obj-alts (if uses-jit-p nil
                      (xa-lrt-append-obj-alts lmod1
                        (and (null exts) (null cbs) (not (xa-ffi-cmod-ind-used-p cmod0)) (not (xa-air-rt-refs-use-par-p u-refs0)))

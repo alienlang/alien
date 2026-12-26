@@ -799,8 +799,9 @@
 ;; Select the full raw runtime for JIT, or compactly shake with full module/export/profile context,
 ;; returning raw `(rt-data rforms sigs lbl-map)` so workers lower and compile in one fused parallel wave.
 (def- xa-be-a64-elf-rt-plan-ext (uses-jit-p refs u-all roots bclo-refs cmod cli-main-p daemon-p o0-p)
+  (let ((rt-tgt (xa-air-rt-target-with-opts "aarch64" (xa-cmod-otel-p cmod) (xa-cmod-opt-size-p cmod))))
   (if uses-jit-p
-    (let ((raw (xa-air-rt-full-raw-and-lbl-map-for (xa-air-rt-target-with-otel "aarch64" (xa-cmod-otel-p cmod)))))
+    (let ((raw (xa-air-rt-full-raw-and-lbl-map-for rt-tgt)))
       (if (and daemon-p (xa-cmod-compiler-host-p cmod))
         (list (xa-append-fast (xa-comp-rt-host-crp-data) (nth 0 raw))
               (cons (xa-comp-rt-host-crp-rform)
@@ -817,18 +818,18 @@
            (alts0 (xa-air-rt-compact-elf-alts-ext refs u-all extra-roots daemon-p cmod cli-main-p all-zero-p has-repl-p))
            (alts (if o0-p (xa-air-rt-o0-gc-diet-alts alts0) alts0))
            (link-mode (cons 'compact alts))
-           (raw0 (xa-air-rt-shaken-raw-from-refs-opts "aarch64" refs extra-roots link-mode nil))
+           (raw0 (xa-air-rt-shaken-raw-from-refs-opts rt-tgt refs extra-roots link-mode nil))
            (names0 (xa-air-rt-rform-names-map (nth 1 raw0) (map)))
            (raw (if (and (xa-sb-has-p "rt_b_xa_jit_sandbox_isolated" names0)
                          (not (xa-sb-has-p "rt_sandbox_worker_main" names0)))
-                  (xa-air-rt-shaken-raw-from-refs-opts "aarch64" refs (cons "rt_sandbox_worker_main" extra-roots) link-mode nil)
+                  (xa-air-rt-shaken-raw-from-refs-opts rt-tgt refs (cons "rt_sandbox_worker_main" extra-roots) link-mode nil)
                   raw0)))
       (if (and daemon-p (xa-cmod-compiler-host-p cmod) (xa-sb-has-p "rt_find_export" (nth 4 raw)))
         (list (nth 0 raw)
               (cons (xa-comp-rt-host-find-export-rform) (xa-comp-rt-drop-rform (nth 1 raw) "rt_find_export" nil))
               (nth 2 raw)
               (nth 3 raw))
-        raw))))
+        raw)))))
 
 ;; End-to-end Linux AArch64 static ELF64 compiler from Alien AST forms (fused parallel pipeline for >=64 defs)
 ;; honoring `--profile` (per-function fids, no inlining), `--check-contracts`, and `--trace`.

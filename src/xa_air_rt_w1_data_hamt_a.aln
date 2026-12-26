@@ -90,12 +90,51 @@
       )))
 
 ;; Typed Alien-S raw byte-slice equality leaf (`rt_w1d_eq_bytes_raw`, 4-i64 flattened slice ABI, noguard).
-;; On x86-64 it tail-calls rt_w1x_eq_bytes; on other targets it uses the typed Alien-S 8B word loop.
+;; On x86-64 it tail-calls rt_w1x_eq_bytes; on AArch64 (`-O1`/`-O2`) it stays frameless for < 128B (8/4/2/1 checks)
+;; and tail-calls rt_w1x_eq_bytes_avx (64B/iter NEON) for >= 128B; on `-Os` and other targets it uses the 8B word loop.
 (def xa-air-rt-w1d-eq-bytes-raw-routine ()
-  (xa-air-rt-w1d-with-arch-arms
-    (xa-air-rt-w1d-eq-bytes-raw-portable)
-    '((tailcall "rt_w1x_eq_bytes" xa-s-base-a xa-s-len-a xa-s-base-b xa-s-len-b))
-    nil))
+  (let* ((rform (xa-air-rt-w1d-eq-bytes-raw-portable))
+         (rest (cdr (cdr (cdr (cdr (cdr (cdr rform))))))))
+    (append (list (nth 0 rform) (nth 1 rform) (nth 2 rform) (nth 3 rform) (nth 4 rform) (nth 5 rform))
+      (list (list 'impl
+              '(x86-64 (tailcall "rt_w1x_eq_bytes" xa-s-base-a xa-s-len-a xa-s-base-b xa-s-len-b))
+              (cons 'aarch64-os rest)
+              (cons 'aarch64 (xa-air-rt-w1d-eq-bytes-raw-a64))
+              (cons 'portable rest))))))
+
+;; Frameless AArch64 fast path for `rt_w1d_eq_bytes_raw`: compact pointer-advancing 16/8/4/2/1 GPR checks for < 128B
+;; (0-prologue leaf, no vector registers), tail-calling `rt_w1x_eq_bytes_avx` (64B/iter NEON) for >= 128B.
+(def- xa-air-rt-w1d-eq-bytes-raw-a64 ()
+  '((let ((n i64 xa-s-len-a))
+      (if (!= n xa-s-len-b) (ret 0))
+      (let ((a ptr (i64->ptr xa-s-base-a)) (b ptr (i64->ptr xa-s-base-b)))
+        (if (>= n 8)
+          (progn
+            (if (>= n 128) (tailcall "rt_w1x_eq_bytes_avx" xa-s-base-a xa-s-base-b n))
+            (let ((ap ptr a) (bp ptr b) (rem i64 n))
+              (while (> rem 24)
+                (if (!= (or (xor (load i64 ap 0) (load i64 bp 0))
+                            (xor (load i64 ap 8) (load i64 bp 8))) 0)
+                  (ret 0))
+                (set! ap (ptr+ ap 16))
+                (set! bp (ptr+ bp 16))
+                (set! rem (- rem 16)))
+              (if (> rem 16)
+                (progn
+                  (if (!= (or (xor (load i64 ap 0) (load i64 bp 0))
+                              (xor (load i64 ap 8) (load i64 bp 8))) 0)
+                    (ret 0))
+                  (ret (select (== (load i64 ap (- rem 8)) (load i64 bp (- rem 8))) 1 0))))
+              (ret (select (== (or (xor (load i64 ap 0) (load i64 bp 0))
+                                   (xor (load i64 ap (- rem 8)) (load i64 bp (- rem 8)))) 0) 1 0)))))
+        (if (>= n 4)
+          (ret (select (== (or (xor (zext i64 (load i32 a 0)) (zext i64 (load i32 b 0)))
+                               (xor (zext i64 (load i32 a (- n 4))) (zext i64 (load i32 b (- n 4))))) 0) 1 0)))
+        (if (>= n 2)
+          (ret (select (== (or (xor (zext i64 (load i16 a 0)) (zext i64 (load i16 b 0)))
+                               (xor (zext i64 (load i16 a (- n 2))) (zext i64 (load i16 b (- n 2))))) 0) 1 0)))
+        (if (== n 0) (ret 1))
+        (ret (select (== (zext i64 (load i8 a 0)) (zext i64 (load i8 b 0))) 1 0))))))
 
 ;; Wraps a `(routine name params -> rets (attrs ...) stmts...)` form's statements as the portable arm of an
 ;; `(impl ...)` with `x86-64` and optional `aarch64` arms.

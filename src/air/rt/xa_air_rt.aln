@@ -494,11 +494,31 @@
                (if (fx> (xa-list-len target) 8) (nth 8 target) nil)))))
     ((equal target "x86-64") "x86-64+otel")
     ((equal target "aarch64") "aarch64+otel")
+    ((equal target "aarch64+os") "aarch64+otel+os")
     (t target)))
+
+;; Append `"aarch64-os"` to an AArch64 target's impl chain when `opt-size-p` is true (`-Os`), leaving x86-64/Wasm32 untouched.
+(def xa-air-rt-target-with-size (target opt-size-p)
+  (cond
+    ((null opt-size-p) target)
+    ((and (pairp target) (fx>= (xa-list-len target) 8))
+     (let ((ch (xa-tgt-impl-chain target)))
+       (if (or (null (xa-air-rt-in-list-p "aarch64" ch)) (xa-air-rt-in-list-p "aarch64-os" ch))
+         target
+         (list (nth 0 target) (nth 1 target) (nth 2 target) (nth 3 target)
+               (nth 4 target) (nth 5 target) (nth 6 target) (cons "aarch64-os" ch)
+               (if (fx> (xa-list-len target) 8) (nth 8 target) nil)))))
+    ((equal target "aarch64") "aarch64+os")
+    ((equal target "aarch64+otel") "aarch64+otel+os")
+    (t target)))
+
+;; Append `"otel"` and/or `"aarch64-os"` impl tags to `target` for runtime shaking and lowering.
+(def xa-air-rt-target-with-opts (target otel-p opt-size-p)
+  (xa-air-rt-target-with-size (xa-air-rt-target-with-otel target otel-p) opt-size-p))
 
 ;; Reports whether a target string or descriptor enables `(impl (otel ...))` runtime hooks.
 (def xa-air-rt-target-otel-p (target)
-  (or (equal target "x86-64+otel") (equal target "aarch64+otel")
+  (or (equal target "x86-64+otel") (equal target "aarch64+otel") (equal target "aarch64+otel+os")
       (and (pairp target) (fx>= (xa-list-len target) 8)
            (not (null (xa-air-rt-in-list-p "otel" (xa-tgt-impl-chain target)))))))
 
@@ -513,6 +533,10 @@
      '("static" "aarch64-linux" "linux-glibc" "linux" "linux-kernel" "aarch64" "portable"))
     ((equal target "aarch64+otel")
      '("otel" "static" "aarch64-linux" "linux-glibc" "linux" "linux-kernel" "aarch64" "portable"))
+    ((equal target "aarch64+os")
+     '("aarch64-os" "static" "aarch64-linux" "linux-glibc" "linux" "linux-kernel" "aarch64" "portable"))
+    ((equal target "aarch64+otel+os")
+     '("aarch64-os" "otel" "static" "aarch64-linux" "linux-glibc" "linux" "linux-kernel" "aarch64" "portable"))
     ((stringp target)
      (let ((td (xa-tgt-lookup target)))
        (if (not (null td)) (xa-tgt-impl-chain td) (list target "portable"))))

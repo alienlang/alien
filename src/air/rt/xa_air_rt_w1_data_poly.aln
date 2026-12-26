@@ -1601,8 +1601,9 @@
   )(fix-word(shl idx 3)))))(ret(i64->val -8))))(tailcall\"rt_w1d_find_byte_words\"sp p hi target))))(let*((
   base i64(select(<=(+ lo 16)n)lo(- n 16)))(mt i64(shr(vmask(veq(vload(vec i8 16)sp base)vt))(- lo base))))(
   if(!= mt 0)(let((idx i64(+ lo(ctz mt))))($x14(< idx hi)(fix-word(shl idx 3)))))(ret(i64->val -8))))))(
-  portable(if(>=(- hi lo)16)(tailcall\"rt_w1d_find_byte_words\"sp lo hi target))))(while(< lo hi)($x14(==(
-  $x5 sp lo)target)(fix-word(shl lo 3)))($x23 lo 1))(ret(i64->val -8)))))))")
+  aarch64(if(>=(- hi lo)16)(tailcall\"rt_w1x_find_byte_sse\"sp lo hi target)))(portable(if(>=(- hi lo)16)(
+  tailcall\"rt_w1d_find_byte_words\"sp lo hi target))))(while(<
+  lo hi)($x14(==($x5 sp lo)target)(fix-word(shl lo 3)))($x23 lo 1))(ret(i64->val -8)))))))")
 
     ;; Frameless 8-byte SWAR short-range string-find for 8..15 candidate positions (7 <= lim - si < 15).
     (parse-s "rt_w1d_sfind_tail8" ((hp ptr) (np ptr) (si i64) (lim i64) (nlen i64)) (val) (attrs noguard)

@@ -9,7 +9,7 @@ Closes every item the [Alien Mobile Media Design](alien-mobile-media-design.md) 
 - **Golden YUV manifest:** [`tests/data/media/yuv_golden.manifest`](../../../tests/data/media/yuv_golden.manifest) and [`bench/media/c/yuv_arm.c`](../../../bench/media/c/yuv_arm.c#L114).
 - **Execution-mode and arena scope (applies uniformly to all admission bounds in Sections 3, 4, 5, and 6):** bounds apply to AOT native (`sandbox = 0`) and `wasm32` builds outside any open `with-arena` frame (`arena-depth = 0`), where FBIP updates affine `!u8-vec` and `!strbuf` in place (as Design Section 9.5).
   - Pure `--caps none` code cannot query sandbox mode or arena depth, so no memory or work bound is claimed under JIT sandbox mode 2 (`sandbox = 2`), `--acr` parallel builds (Design Section 4.6), or calls under an open `with-arena` frame (`arena-depth > 0`) on pre-arena, outer, or sibling buffers.
-  - Arena-born old-gen and LOS `!u8-vec` / `!strbuf` stamped with the active `arena-epoch` stay writable in place inside their arena via [`rt_w1d_vec_writable`](../../../src/air/rt/xa_air_rt_w1_data.aln#L476) and [`rt_w1d_strbuf_writable`](../../../src/air/rt/xa_air_rt_w1_data_bytes.aln#L685); pre-arena, outer, and sibling buffers copy on first write.
+  - Arena-born old-gen and LOS `!u8-vec` / `!strbuf` stamped with the active `arena-epoch` stay writable in place inside their arena via [`rt_w1d_vec_writable`](../../../src/air/rt/xa_air_rt_w1_data.aln#L476) and [`rt_w1d_strbuf_writable`](../../../src/air/rt/xa_air_rt_w1_data_bytes.aln#L697); pre-arena, outer, and sibling buffers copy on first write.
 
 ---
 
