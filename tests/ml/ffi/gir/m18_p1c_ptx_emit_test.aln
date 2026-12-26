@@ -220,10 +220,488 @@
       '(".reqntid 512, 1, 1" ".minnctapersm 1" "match.any.sync.b32" "%lanemask_lt;"
         "red.shared.add.u32" "atom.shared.add.u32" "vote.sync.ballot.b32"))))
 
-;; CLI entrypoint verifying all 12 P2-W3E (P1C) Pure-Alien PTX overlays (38 kernels).
+;; Copies a list of strings into a fixed-size vector for O(1) indexed scanning.
+(def- fill-str-vec! ((xs (list str)) (v (!vec str)) (i i64)) -> (vec str)
+  (if (null xs) v (fill-str-vec! (cdr xs) (vec-set v i (car xs)) (fx+ i 1))))
+
+;; Collects trimmed lines of a single entry up to the next .visible .entry or EOF.
+(def- collect-entry-lines ((ls (list str)) (acc (list str))) -> (vec str)
+  (if (or (null ls) (s/starts-with (s/trim (car ls)) ".visible .entry "))
+    (let ((rev (reverse acc)))
+      (fill-str-vec! rev (vec-make (len rev) "") 0))
+    (collect-entry-lines (cdr ls) (cons (s/trim (car ls)) acc))))
+
+;; Finds the .visible .entry line matching want and returns its trimmed lines as a vector.
+(def- find-entry-lines ((ls (list str)) (want str) (name str)) -> (vec str)
+  (cond
+    ((null ls) (error (cat "entry not found: " name)))
+    ((equal (s/trim (car ls)) want) (collect-entry-lines (cdr ls) (list (s/trim (car ls)))))
+    (t (find-entry-lines (cdr ls) want name))))
+
+;; Extracts lines of a single .visible .entry kernel from ptx as a vector for O(1) structural indexing.
+(def- entry-line-vec ((ptx str) (name str)) -> (vec str)
+  (find-entry-lines (s/split-lines ptx) (cat ".visible .entry " name "(") name))
+
+;; Finds the first index in [lo, hi) where (pred (at v i)) holds, or -1 if absent.
+(def- find-idx ((v (vec str)) (lo i64) (hi i64) (pred (fn (str) bool))) -> i64
+  (cond
+    ((fx>= lo hi) -1)
+    ((pred (at v lo)) lo)
+    (t (find-idx v (fx+ lo 1) hi pred))))
+
+;; Extracts the substring between prefix and suffix in line ln, or "" if unmatched.
+(def- between ((ln str) (pre str) (suf str)) -> str
+  (if (and (s/starts-with ln pre) (s/ends-with ln suf))
+    (sub ln (len pre) (fx- (len ln) (len suf)))
+    ""))
+
+;; Parses a TMEM address setup line pair before a tcgen05 ld/st into its integer offset from ts, or -1.
+(def- parse-tmem-off ((v (vec str)) (addr-idx i64) (ts str)) -> i64
+  (let ((ln (at v addr-idx)))
+    (cond
+      ((equal ln (cat "mov.b32 %trb0, " ts ";")) 0)
+      ((and (equal ln "mov.b32 %trb0, %tru0;") (fx> addr-idx 0))
+       (let ((add-ln (at v (fx- addr-idx 1)))
+             (pre (cat "add.u32 %tru0, " ts ", ")))
+         (cond
+           ((equal add-ln (cat pre "16;")) 16)
+           ((equal add-ln (cat pre "32;")) 32)
+           ((equal add-ln (cat pre "64;")) 64)
+           ((equal add-ln (cat pre "96;")) 96)
+           (t -1))))
+      (t -1))))
+
+;; Checks that 32 consecutive mov.b32 lines unpack %trb1..%trb32 into %ra_<arr>_0..31.
+(def- check-ld-unpack ((v (vec str)) (base i64) (arr str) (j i64)) -> bool
+  (if (fx>= j 32)
+    t
+    (and (equal (at v (fx+ base j)) (cat "mov.b32 %ra_" arr "_" (str j) ", %trb" (str (fx+ j 1)) ";"))
+         (check-ld-unpack v base arr (fx+ j 1)))))
+
+;; Checks that w consecutive mov.b32 lines pack %ra_pq_0..w-1 into %trb1..%trb<w>.
+(def- check-st-pack ((v (vec str)) (base i64) (w i64) (j i64)) -> bool
+  (if (fx>= j w)
+    t
+    (and (equal (at v (fx+ base j)) (cat "mov.b32 %trb" (str (fx+ j 1)) ", %ra_pq_" (str j) ";"))
+         (check-st-pack v base w (fx+ j 1)))))
+
+;; Asserts v[i..] equals want line for line; a trailing "*" in a want entry matches any suffix (labels, long operands).
+(def- expect-seq! ((tag str) (v (vec str)) (i i64) (want (list str))) -> bool !io
+  (if (null want)
+    t
+    (let* ((w (car want)) (got (if (and (fx>= i 0) (fx< i (vec-len v))) (at v i) "<out of range>")))
+      (check! (cat tag ": line " (str i) " want [" w "] got [" got "]")
+              (if (s/ends-with w "*") (s/starts-with got (sub w 0 (fx- (len w) 1))) (equal got w)))
+      (expect-seq! tag v (fx+ i 1) (cdr want)))))
+
+;; Returns the register the entry prologue loads scalar parameter pname into.
+(def- param-reg ((v (vec str)) (pname str)) -> str !io
+  (let* ((suf (cat ", [p_" pname "];"))
+         (i (find-idx v 0 (vec-len v)
+              (lambda ((l str)) (and (s/starts-with l "ld.param.s32 ") (s/ends-with l suf))))))
+    (check! (cat "param load present: " pname) (fx>= i 0))
+    (between (at v i) "ld.param.s32 " suf)))
+
+;; Verifies [lo, hi) rebuilds each launch constant from params and special registers at its use site. Registers held
+;; across the consumer loop for these values are what made ptxas 13.5 spill.
+(def- check-fa4-launch-remat ((tag str) (v (vec str)) (lo i64) (hi i64)) -> bool !io
+  (let* ((b (param-reg v "B")) (hq (param-reg v "Hq")) (hkv (param-reg v "Hkv"))
+         (sq (param-reg v "Sq")) (ca (param-reg v "causal"))
+         (find-ln (lambda ((want str)) (find-idx v lo hi (lambda ((l str)) (equal l want)))))
+         (i-ncl (find-ln "mov.u32 %tru0, %nctaid.x;"))
+         (i-cid (find-idx v lo hi (lambda ((l str)) (s/ends-with l ", %ctaid.x;"))))
+         (i-bht (find-ln (cat "mul.lo.s32 %tr0, " b ", " hq ";")))
+         (i-nqp (find-ln (cat "add.s32 %tr0, " sq ", 511;")))
+         (i-grp (find-ln (cat "div.s32 %tr0, " hq ", " hkv ";"))))
+    (check! (cat tag ": nclusters and cid read from special registers") (and (fx>= i-ncl 0) (fx>= i-cid 0)))
+    (expect-seq! (cat tag " nclusters") v (fx+ i-ncl 1) '("shr.b32 %tru1, %tru0, 1;" "mov.b32 %tr0, %tru1;"))
+    (expect-seq! (cat tag " bh_tot") v (fx- i-bht 1)
+                 (list "@!%tp0 bra *" (cat "mul.lo.s32 %tr0, " b ", " hq ";") "div.s32 %tr1, *"))
+    (expect-seq! (cat tag " nqp") v (fx- i-nqp 1)
+                 (list (cat "setp.ne.s32 %tp0, " ca ", 0;") (cat "add.s32 %tr0, " sq ", 511;")
+                       "shr.s32 %tr1, %tr0, 9;" "sub.s32 %tr2, %tr1, 1;" "sub.s32 %tr3, %tr2, *"))
+    (expect-seq! (cat tag " groups") v i-grp (list (cat "div.s32 %tr0, " hq ", " hkv ";") "div.s32 %tr1, *"))))
+
+;; Verifies the MMA issuer advances the per-Q wait counter w only under its own nt > 0 guard.
+(def- check-fa4-wait-advance ((tag str) (v (vec str)) (lo i64) (hi i64) (w str) (nt str)) -> bool !io
+  (let ((i (find-idx v lo hi (lambda ((l str)) (equal l (cat "add.u32 %tru0, " w ", 1;"))))))
+    (expect-seq! tag v (fx- i 2)
+                 (list (cat "setp.gt.s32 %tp0, " nt ", 0;") "@!%tp0 bra *"
+                       (cat "add.u32 %tru0, " w ", 1;") (cat "mov.u32 " w ", %tru0;")))))
+
+;; Verifies QK priming: Q0 wait on w0_it, QK0(0) MMA + commits to Q0 barriers, then Q1 wait on w1_it, then QK1(0).
+(def- check-fa4-q1-wait-order ((tag str) (v (vec str)) (fp8p bool)) -> bool !io
+  (let* ((n (vec-len v))
+         (find-pre (lambda ((lo i64) (hi i64) (p str)) (find-idx v lo hi (lambda ((l str)) (s/starts-with l p)))))
+         (find-ln (lambda ((lo i64) (hi i64) (w str)) (find-idx v lo hi (lambda ((l str)) (equal l w)))))
+         (mb-s0 (if fp8p 288 192))
+         (commit "tcgen05.commit.cta_group::2.mbarrier::arrive::one.shared::cluster.multicast::cluster.b64 [%tru0], *")
+         (i-mb (find-pre 0 n "mbarrier.init.shared::cta.b64 ["))
+         (mb (if (fx>= i-mb 0) (between (at v i-mb) "mbarrier.init.shared::cta.b64 [" "], %tru0;") ""))
+         (i-ld (find-ln 0 n "ld.shared.u32 %tru1, [%tru0];"))
+         (tb (if (fx>= i-ld 0) (between (at v (fx+ i-ld 1)) "mov.u32 " ", %tru1;") ""))
+         (i-dec (find-ln 0 n "setmaxnreg.dec.sync.aligned.u32 80;"))
+         (i-inc (find-ln 0 n "setmaxnreg.inc.sync.aligned.u32 208;"))
+         (_r0 (check! (cat tag ": extracted mb_base/tmem_base/setmaxnreg bounds")
+                      (and (fx> (len mb) 0) (fx> (len tb) 0) (fx> i-dec 0) (fx> i-inc i-dec))))
+         ;; The MMA warp opens with cmask = 3, then w0_it = 0 and w1_it = 0 in that order.
+         (i-cmask (find-idx v i-dec i-inc
+                    (lambda ((l str)) (and (s/starts-with l "mov.b16 ") (s/ends-with l ", 3;")))))
+         (w0 (between (at v (fx+ i-cmask 1)) "mov.u32 " ", 0;"))
+         (w1 (between (at v (fx+ i-cmask 2)) "mov.u32 " ", 0;"))
+         (i-q0w (find-pre i-cmask i-inc (cat "mbarrier.try_wait.parity.shared::cta.b64 %tp0, [" mb "], ")))
+         (nt0 (between (at v (fx- i-q0w 4)) "setp.gt.s32 %tp0, " ", 0;"))
+         (i-qk0 (find-ln (fx+ i-q0w 1) i-inc (cat "add.u32 %tru0, " tb ", 256;")))
+         (i-cm0 (find-pre (fx+ i-qk0 1) i-inc "tcgen05.commit.cta_group::2."))
+         (i-q1-early (find-ln i-cmask i-cm0 (cat "add.u32 %tru0, " mb ", 16;")))
+         (i-q1m (find-ln (fx+ i-cm0 1) i-inc (cat "add.u32 %tru0, " mb ", 16;")))
+         (nt1 (between (at v (fx- i-q1m 2)) "setp.gt.s32 %tp0, " ", 0;"))
+         (i-qk1 (find-ln (fx+ i-q1m 1) i-inc (cat "add.u32 %tru0, " tb ", 384;")))
+         (i-cm1 (find-pre (fx+ i-qk1 1) i-inc "tcgen05.commit.cta_group::2.")))
+    (check! (cat tag ": distinct w0_it/w1_it phase and wnt0/wnt1 guard registers")
+            (and (fx> i-cmask 0) (fx> (len w0) 0) (fx> (len w1) 0) (not (equal w0 w1))
+                 (fx> (len nt0) 0) (fx> (len nt1) 0) (not (equal nt0 nt1))))
+    (check! (cat tag ": Q0 wait < QK0(0) MMA < QK0(0) commit < Q1 wait < QK1(0) MMA < QK1(0) commit")
+            (and (fx> i-qk0 i-q0w) (fx> i-cm0 i-qk0) (fx> i-q1m i-cm0) (fx> i-qk1 i-q1m) (fx> i-cm1 i-qk1)))
+    (check! (cat tag ": Q1 mbar+16 must not precede the QK0(0) commit (overlap required)") (fx= i-q1-early -1))
+    (expect-seq! (cat tag " Q0 wait on w0_it") v (fx- i-q0w 4)
+                 (list (cat "setp.gt.s32 %tp0, " nt0 ", 0;") "@!%tp0 bra *" (cat "and.b32 %tru0, " w0 ", 1;") "L_*"
+                       (cat "mbarrier.try_wait.parity.shared::cta.b64 %tp0, [" mb "], %tru0, 10000000;")))
+    (expect-seq! (cat tag " QK0(0) commits to Q0 score-full, then Q0-free") v (fx- i-cm0 1)
+                 (list (cat "add.u32 %tru0, " mb ", " (str mb-s0) ";") commit
+                       (cat "setp.eq.s32 %tp0, " nt0 ", 1;") "@!%tp0 bra *"
+                       (cat "add.u32 %tru0, " mb ", 8;") commit "L_*" "L_*"
+                       (cat "setp.gt.s32 %tp0, " nt1 ", 0;") "@!%tp0 bra *"
+                       (cat "add.u32 %tru0, " mb ", 16;") (cat "and.b32 %tru1, " w1 ", 1;") "L_*"
+                       "mbarrier.try_wait.parity.shared::cta.b64 %tp0, [%tru0], %tru1, 10000000;"))
+    (expect-seq! (cat tag " QK1(0) commits to Q1 score-full, then Q1-free") v (fx- i-cm1 1)
+                 (list (cat "add.u32 %tru0, " mb ", " (str (fx+ mb-s0 8)) ";") commit
+                       (cat "setp.eq.s32 %tp0, " nt1 ", 1;") "@!%tp0 bra *"
+                       (cat "add.u32 %tru0, " mb ", 24;") commit))
+    (check-fa4-wait-advance (cat tag " w0_it advance") v i-cm1 i-inc w0 nt0)
+    (check-fa4-wait-advance (cat tag " w1_it advance") v i-cm1 i-inc w1 nt1)
+    (check-fa4-launch-remat (cat tag " mma warp") v i-cmask i-q0w)))
+
+;; Verifies the exact hoisted lim_k and k_full_hi select chains before the ti loop; returns #(k0 lim_k fence bef full).
+(def- check-fa4-hoisted-bounds ((tag str) (v (vec str)) (i-inc i64)) -> (vec any) !io
+  (let* ((n (vec-len v))
+         (sq (param-reg v "Sq")) (sk (param-reg v "Sk")) (ca (param-reg v "causal"))
+         (i-shl (find-idx v i-inc n
+                  (lambda ((l str)) (and (s/starts-with l "shl.b32 %tr0, ") (s/ends-with l ", 7;")))))
+         (_s (check! (cat tag ": found consumer k0 = ti << 7") (fx> i-shl (fx+ i-inc 25))))
+         (k0 (between (at v (fx+ i-shl 1)) "mov.s32 " ", %tr0;"))
+         (i-f (find-idx v (fx+ i-shl 1) n (lambda ((l str)) (equal l "tcgen05.fence::after_thread_sync;"))))
+         (i-b (find-idx v (fx+ i-f 1) n (lambda ((l str)) (equal l "tcgen05.fence::before_thread_sync;"))))
+         ;; qi, lim_k, k_full_hi, m_row, l_row, ti and the loop header are the 23 lines above k0.
+         (i0 (fx- i-shl 23))
+         (ltid (between (at v (fx+ i-inc 2)) "mov.s32 " ", %tr0;"))
+         (qb (between (at v (fx+ i0 9)) "add.s32 %tr0, " ", 128;"))
+         (qi (between (at v (fx+ i0 1)) "mov.s32 " ", %tr0;"))
+         (lim (between (at v (fx+ i0 8)) "mov.s32 " ", %tr3;"))
+         (kfh (between (at v (fx+ i0 16)) "mov.s32 " ", %tr4;"))
+         (full (between (at v (fx+ i-f 3)) "or.pred " ", %tp0, %tp0;"))
+         (redef (lambda ((r str)) (find-idx v i-shl i-b (lambda ((l str)) (s/starts-with l (cat "mov.s32 " r ",")))))))
+    (check! (cat tag ": distinct ltid, q_base, qi, lim_k, k_full_hi and full registers")
+            (and (fx> (len k0) 0) (fx> (len ltid) 0) (fx> (len qb) 0) (fx> (len qi) 0) (fx> (len lim) 0)
+                 (fx> (len kfh) 0) (fx> (len full) 0) (not (equal qb qi)) (not (equal lim kfh))))
+    (expect-seq! (cat tag " qi and lim_k = qi < Sq ? (causal ? min(qi+1, Sk) : Sk) : 0") v i0
+                 (list (cat "add.s32 %tr0, " qb ", " ltid ";") (cat "mov.s32 " qi ", %tr0;")
+                       (cat "setp.lt.s32 %tp0, " qi ", " sq ";") (cat "setp.ne.s32 %tp1, " ca ", 0;")
+                       (cat "add.s32 %tr0, " qi ", 1;") (cat "min.s32 %tr1, %tr0, " sk ";")
+                       (cat "selp.s32 %tr2, %tr1, " sk ", %tp1;") "selp.s32 %tr3, %tr2, 0, %tp0;"
+                       (cat "mov.s32 " lim ", %tr3;")))
+    (expect-seq! (cat tag " k_full_hi = q_base+128 <= Sq ? (causal ? min(q_base+1, Sk) : Sk) : 0") v (fx+ i0 9)
+                 (list (cat "add.s32 %tr0, " qb ", 128;") (cat "setp.le.s32 %tp0, %tr0, " sq ";")
+                       (cat "setp.ne.s32 %tp1, " ca ", 0;") (cat "add.s32 %tr1, " qb ", 1;")
+                       (cat "min.s32 %tr2, %tr1, " sk ";") (cat "selp.s32 %tr3, %tr2, " sk ", %tp1;")
+                       "selp.s32 %tr4, %tr3, 0, %tp0;" (cat "mov.s32 " kfh ", %tr4;")))
+    (expect-seq! (cat tag " full = k0+128 <= k_full_hi") v (fx+ i-f 1)
+                 (list (cat "add.s32 %tr0, " k0 ", 128;") (cat "setp.le.s32 %tp0, %tr0, " kfh ";")
+                       (cat "or.pred " full ", %tp0, %tp0;")))
+    (check! (cat tag ": lim_k and k_full_hi are loop invariant") (and (fx= (redef lim) -1) (fx= (redef kfh) -1)))
+    (check-fa4-launch-remat (cat tag " consumer") v i-inc i0)
+    (vec k0 lim i-f i-b full)))
+
+;; Collects all tmem_s tcgen05 ld/st ops in [lo, hi) as list of (op width off arr line-idx).
+(def- collect-tmem-ops ((v (vec str)) (i i64) (hi i64) (ts str) (st-w i64) (acc (list any))) -> (list any)
+  (if (fx>= i hi)
+    (reverse acc)
+    (let ((ln (at v i)))
+      (cond
+        ((s/starts-with ln "tcgen05.ld.sync.aligned.32x32b.x32.b32 ")
+         (let* ((off (parse-tmem-off v (fx- i 1) ts))
+                (arr (cond ((check-ld-unpack v (fx+ i 2) "s0" 0) "s0")
+                           ((check-ld-unpack v (fx+ i 2) "s1" 0) "s1")
+                           ((check-ld-unpack v (fx+ i 2) "st" 0) "st")
+                           (t "bad"))))
+           (collect-tmem-ops v (fx+ i 1) hi ts st-w (cons (list 'ld 32 off arr i) acc))))
+        ((s/starts-with ln "tcgen05.st.sync.aligned.32x32b.")
+         (let* ((w (cond ((s/contains ln ".x32.b32") 32) ((s/contains ln ".x16.b32") 16) (t 0)))
+                (off (if (fx> w 0) (parse-tmem-off v (fx- (fx- i w) 1) ts) -1))
+                (okp (and (fx= w st-w) (check-st-pack v (fx- i w) w 0))))
+           (collect-tmem-ops v (fx+ i 1) hi ts st-w (cons (list 'st w off (if okp "pq" "bad") i) acc))))
+        (t (collect-tmem-ops v (fx+ i 1) hi ts st-w acc))))))
+
+;; Strips trailing line indices from collected TMEM ops to produce comparable (op width off arr) tuples.
+(def- ops-sig ((ops (list any)) (acc (list any))) -> (list any)
+  (if (null ops)
+    (reverse acc)
+    (let ((op (car ops)))
+      (ops-sig (cdr ops) (cons (list (nth 0 op) (nth 1 op) (nth 2 op) (nth 3 op)) acc)))))
+
+;; Verifies exact ordered 9-op TMEM ld/st sequence for Pass 1 (6 static ld) + Pass 2 (st0, reload +64->s0, st1).
+(def- check-fa4-tmem-ld-st ((tag str) (v (vec str)) (i-f i64) (i-end i64) (fp8p bool)) -> (vec any) !io
+  (let* ((st-w (if fp8p 16 32))
+         (i-ld1 (find-idx v i-f i-end (lambda ((l str)) (s/starts-with l "tcgen05.ld.sync.aligned.32x32b.x32.b32 "))))
+         (ts (if (fx> i-ld1 i-f) (between (at v (fx- i-ld1 1)) "mov.b32 %trb0, " ";") ""))
+         (_ts (check! (cat tag ": extracted tmem_s reg before ld #1") (fx> (len ts) 0)))
+         (ops (collect-tmem-ops v i-f i-end ts st-w nil))
+         (sig (ops-sig ops nil))
+         (want (list (list 'ld 32 0 "s0") (list 'ld 32 32 "s1")
+                     (list 'ld 32 64 "st") (list 'ld 32 96 "st")
+                     (list 'ld 32 64 "st") (list 'ld 32 96 "st")
+                     (list 'st st-w 0 "pq") (list 'ld 32 64 "s0") (list 'st st-w st-w "pq"))))
+    (check! (cat tag ": exact 9-op TMEM ld/st offset & reg-array sequence (got " (str sig) ")") (equal sig want))
+    (vec i-ld1 (nth 4 (nth 4 ops)) (nth 4 (nth 5 ops)) (nth 4 (nth 6 ops)) (nth 4 (nth 7 ops)) (nth 4 (nth 8 ops)))))
+
+;; Tail helper checking 32 consecutive mask guards for offsets k-off..k-off+31 into arr[0..31].
+(def- check-fa4-mask-32-loop ((tag str) (v (vec str)) (pos i64) (hi i64) (j i64)
+                              (k0 str) (lim str) (ninf str) (arr str) (k-off i64)) -> i64 !io
+  (if (fx>= j 32)
+    pos
+    (let ((i (find-idx v pos hi (lambda ((l str)) (s/starts-with l (cat "add.s32 %tr0, " k0 ", "))))))
+      (check! (cat tag ": mask " arr "[" (str j) "] off=" (str (fx+ k-off j)) " present") (fx>= i 0))
+      (check! (cat tag ": exact mask guard for " arr "[" (str j) "] off=" (str (fx+ k-off j)))
+              (and (equal (at v i) (cat "add.s32 %tr0, " k0 ", " (str (fx+ k-off j)) ";"))
+                   (equal (at v (fx+ i 1)) (cat "setp.ge.s32 %tp0, %tr0, " lim ";"))
+                   (s/starts-with (at v (fx+ i 2)) "@!%tp0 bra ")
+                   (equal (at v (fx+ i 3)) (cat "mov.f32 %ra_" arr "_" (str j) ", " ninf ";"))))
+      (check-fa4-mask-32-loop tag v (fx+ i 4) hi (fx+ j 1) k0 lim ninf arr k-off))))
+
+;; Verifies 32 consecutive mask guards starting at first match in [lo, hi) for offsets k-off..k-off+31 into arr[0..31].
+(def- check-fa4-mask-32 ((tag str) (v (vec str)) (lo i64) (hi i64)
+                         (k0 str) (lim str) (ninf str) (arr str) (k-off i64)) -> i64 !io
+  (check-fa4-mask-32-loop tag v lo hi 0 k0 lim ninf arr k-off))
+
+;; Tail helper checking 32 consecutive max.NaN.f32 reductions for arr[0..31] into mx.
+(def- check-fa4-max-32-loop ((tag str) (v (vec str)) (pos i64) (hi i64) (j i64) (mx str) (arr str)) -> i64 !io
+  (if (fx>= j 32)
+    pos
+    (let ((i (find-idx v pos hi (lambda ((l str)) (s/starts-with l "max.NaN.f32 %tf0, ")))))
+      (check! (cat tag ": max-block " arr "[" (str j) "] into " mx)
+              (and (fx>= i 0)
+                   (equal (at v i) (cat "max.NaN.f32 %tf0, " mx ", %ra_" arr "_" (str j) ";"))
+                   (equal (at v (fx+ i 1)) (cat "mov.f32 " mx ", %tf0;"))))
+      (check-fa4-max-32-loop tag v (fx+ i 2) hi (fx+ j 1) mx arr))))
+
+;; Verifies 32 consecutive max.NaN.f32 reductions for arr[0..31] into mx-reg in [lo, hi).
+(def- check-fa4-max-32 ((tag str) (v (vec str)) (lo i64) (hi i64) (mx str) (arr str)) -> i64 !io
+  (check-fa4-max-32-loop tag v lo hi 0 mx arr))
+
+;; Verifies Pass 1 mask offsets (0..127), Pass 2 reload mask (64..95), and 4-way max tree (mx0..mx3).
+(def- check-fa4-masks-and-max4 ((tag str) (v (vec str)) (k0 str) (lim str) (full str) (tinfo (vec any))) -> i64 !io
+  (let* ((i-ld1 (at tinfo 0)) (i-ld5 (at tinfo 1)) (i-ld6 (at tinfo 2))
+         (i-st0 (at tinfo 3)) (i-ld8 (at tinfo 4)) (i-st1 (at tinfo 5))
+         (ln-mx0 (at v (fx- i-ld1 5)))
+         (p-mx0 (string-find ln-mx0 ", " 0))
+         (mx0-r (if (fx> p-mx0 0) (sub ln-mx0 8 p-mx0) ""))
+         (mx0-src (if (fx> p-mx0 0) (sub ln-mx0 (fx+ p-mx0 2) (fx- (len ln-mx0) 1)) ""))
+         (ln-mx1 (at v (fx- i-ld1 4)))
+         (p-mx1 (string-find ln-mx1 ", " 0))
+         (ninf (if (fx> p-mx1 0) (sub ln-mx1 (fx+ p-mx1 2) (fx- (len ln-mx1) 1)) ""))
+         (mx1 (between ln-mx1 "mov.f32 " (cat ", " ninf ";")))
+         (mx2 (between (at v (fx- i-ld1 3)) "mov.f32 " (cat ", " ninf ";")))
+         (mx3 (between (at v (fx- i-ld1 2)) "mov.f32 " (cat ", " ninf ";")))
+         (_d (check! (cat tag ": 4 distinct mx0..mx3 regs initialized (mx0=m_row, mx1..3=ninf)")
+                     (and (fx> (len mx0-r) 0) (fx> (len mx1) 0) (fx> (len mx2) 0) (fx> (len mx3) 0)
+                          (not (equal mx0-src ninf))
+                          (not (equal mx0-r mx1)) (not (equal mx0-r mx2)) (not (equal mx0-r mx3))
+                          (not (equal mx1 mx2)) (not (equal mx1 mx3)) (not (equal mx2 mx3)))))
+         ;; Pass 1 takes the unmasked branch iff full; Pass 2 masks the reloaded blk2 iff !full.
+         (i-br (find-idx v i-ld1 i-ld5 (lambda ((l str)) (s/contains l " bra "))))
+         (_g1 (expect-seq! (cat tag " Pass 1 full guard") v i-br (list (cat "@!" full " bra *"))))
+         (_g2 (expect-seq! (cat tag " Pass 2 reload guard is !full") v (fx+ i-ld8 34)
+                           (list (cat "not.pred %tp0, " full ";") "@!%tp0 bra *" (cat "add.s32 %tr0, " k0 ", 64;"))))
+         ;; Full branch: 4-way max across s0->mx0, s1->mx1, st->mx2, st->mx3 with zero masks.
+         (p-f0 (check-fa4-max-32 (cat tag " full") v i-ld1 i-ld5 mx0-r "s0"))
+         (p-f1 (check-fa4-max-32 (cat tag " full") v p-f0 i-ld5 mx1 "s1"))
+         (p-f2 (check-fa4-max-32 (cat tag " full") v p-f1 i-ld5 mx2 "st"))
+         (p-f3 (check-fa4-max-32 (cat tag " full") v p-f2 i-ld5 mx3 "st"))
+         (i-full-mask (find-idx v i-ld1 p-f3 (lambda ((l str)) (s/starts-with l (cat "add.s32 %tr0, " k0 ", ")))))
+         (_nm (check! (cat tag ": full branch has zero mask guards") (fx= i-full-mask -1)))
+         ;; Masked branch: exact offsets 0..31 (s0), 32..63 (s1), 64..95 (st), 96..127 (st) + 4-way max.
+         (p-m0 (check-fa4-mask-32 (cat tag " p1") v p-f3 i-ld5 k0 lim ninf "s0" 0))
+         (p-x0 (check-fa4-max-32 (cat tag " mask") v p-m0 i-ld5 mx0-r "s0"))
+         (p-m1 (check-fa4-mask-32 (cat tag " p1") v p-x0 i-ld5 k0 lim ninf "s1" 32))
+         (p-x1 (check-fa4-max-32 (cat tag " mask") v p-m1 i-ld5 mx1 "s1"))
+         (p-m2 (check-fa4-mask-32 (cat tag " p1") v i-ld5 i-ld6 k0 lim ninf "st" 64))
+         (p-x2 (check-fa4-max-32 (cat tag " mask") v p-m2 i-ld6 mx2 "st"))
+         (p-m3 (check-fa4-mask-32 (cat tag " p1") v i-ld6 i-st0 k0 lim ninf "st" 96))
+         (p-x3 (check-fa4-max-32 (cat tag " mask") v p-m3 i-st0 mx3 "st"))
+         ;; Balanced 4-way max tree right after masked branch merge label.
+         (i-mc (find-idx v p-x3 i-st0 (lambda ((l str)) (equal l (cat "max.NaN.f32 %tf0, " mx0-r ", " mx1 ";")))))
+         ;; Pass 2 reload mask for reloaded blk2 (offsets 64..95 into s0) between ld #8 and st #1.
+         (p-m4 (check-fa4-mask-32 (cat tag " p2-reload") v i-ld8 i-st1 k0 lim ninf "s0" 64))
+         (i-m4-extra (find-idx v p-m4 i-st1 (lambda ((l str)) (s/starts-with l (cat "add.s32 %tr0, " k0 ", "))))))
+    (check! (cat tag ": balanced 4-way max tree max(max(mx0,mx1), max(mx2,mx3))")
+            (and (fx>= i-mc 0)
+                 (equal (at v (fx+ i-mc 1)) (cat "max.NaN.f32 %tf1, " mx2 ", " mx3 ";"))
+                 (equal (at v (fx+ i-mc 2)) "max.NaN.f32 %tf2, %tf0, %tf1;")))
+    (check! (cat tag ": Pass 2 reload has exact 32 mask guards (no extra)") (fx= i-m4-extra -1))
+    p-m4))
+
+;; Builds the 5-line FP8 exponent sequence ea = ex2((ra_<arr>_<k> + neg_m) * sl2 + 7).
+(def- fa4-fp8-exp-lines ((arr str) (k i64) (sl2 str) (nm str) (ea str)) -> (list str)
+  (list (cat "add.rn.f32 %tf0, %ra_" arr "_" (str k) ", " nm ";") "mov.f32 %tf1, 0f40E00000;"
+        (cat "fma.rn.f32 %tf2, %tf0, " sl2 ", %tf1;") "ex2.approx.ftz.f32 %tf3, %tf2;" (cat "mov.f32 " ea ", %tf3;")))
+
+;; Builds the 3-line BF16 exponent sequence ea = ex2(ra_<arr>_<k> * sl2 + neg_mm).
+(def- fa4-bf16-exp-lines ((arr str) (k i64) (sl2 str) (nmm str) (ea str)) -> (list str)
+  (list (cat "fma.rn.f32 %tf0, %ra_" arr "_" (str k) ", " sl2 ", " nmm ";")
+        "ex2.approx.ftz.f32 %tf1, %tf0;" (cat "mov.f32 " ea ", %tf1;")))
+
+;; Builds the 2-line accumulator update la += ea.
+(def- fa4-acc-lines ((la str) (ea str)) -> (list str)
+  (list (cat "add.rn.f32 %tf0, " la ", " ea ";") (cat "mov.f32 " la ", %tf0;")))
+
+;; Builds the exact PTX of cg2-pack-into iteration j: exponents, 4-way sums, and little-endian packing into pq[slot].
+(def- fa4-pack-iter-lines ((arr str) (j i64) (slot i64) (las (vec str)) (eas (vec str))
+                           (sl2 str) (nm str) (fp8p bool)) -> (list str)
+  (if fp8p
+    (append (fa4-fp8-exp-lines arr (fx* 4 j) sl2 nm (at eas 0))
+            (fa4-fp8-exp-lines arr (fx+ (fx* 4 j) 1) sl2 nm (at eas 1))
+            (fa4-fp8-exp-lines arr (fx+ (fx* 4 j) 2) sl2 nm (at eas 2))
+            (fa4-fp8-exp-lines arr (fx+ (fx* 4 j) 3) sl2 nm (at eas 3))
+            (fa4-acc-lines (at las 0) (at eas 0)) (fa4-acc-lines (at las 1) (at eas 1))
+            (fa4-acc-lines (at las 2) (at eas 2)) (fa4-acc-lines (at las 3) (at eas 3))
+            (list (cat "cvt.rn.satfinite.e4m3x2.f32 %trhb0, " (at eas 1) ", " (at eas 0) ";") "mov.b16 %trhu0, %trhb0;"
+                  (cat "cvt.rn.satfinite.e4m3x2.f32 %trhb1, " (at eas 3) ", " (at eas 2) ";") "mov.b16 %trhu1, %trhb1;"
+                  "mov.b16 %trhb2, %trhu0;" "mov.b16 %trhb3, %trhu1;" "mov.b32 %trb0, {%trhb2, %trhb3};"
+                  "mov.b32 %tru0, %trb0;" (cat "mov.u32 %ra_pq_" (str slot) ", %tru0;")))
+    (let ((h (fx* 2 (fxand j 1))))
+      (append (fa4-bf16-exp-lines arr (fx* 2 j) sl2 nm (at eas 0))
+              (fa4-bf16-exp-lines arr (fx+ (fx* 2 j) 1) sl2 nm (at eas 1))
+              (fa4-acc-lines (at las h) (at eas 0)) (fa4-acc-lines (at las (fx+ h 1)) (at eas 1))
+              (list (cat "cvt.rn.bf16x2.f32 %trb0, " (at eas 1) ", " (at eas 0) ";")
+                    "mov.b32 %tru0, %trb0;" (cat "mov.u32 %ra_pq_" (str slot) ", %tru0;"))))))
+
+;; Verifies iterations j..cnt-1 of one 32-element cg2-pack-into block, contiguous from pos; returns the next line index.
+(def- check-fa4-pack-block ((tag str) (v (vec str)) (pos i64) (arr str) (pq-base i64) (j i64)
+                            (las (vec str)) (eas (vec str)) (sl2 str) (nm str) (fp8p bool)) -> i64 !io
+  (if (fx>= j (if fp8p 8 16))
+    pos
+    (let ((want (fa4-pack-iter-lines arr j (fx+ pq-base j) las eas sl2 nm fp8p)))
+      (expect-seq! (cat tag " iter " (str j)) v pos want)
+      (check-fa4-pack-block tag v (fx+ pos (len want)) arr pq-base (fx+ j 1) las eas sl2 nm fp8p))))
+
+;; Extracts the four (FP8) or two (BF16) exponent temporaries written by the first pack iteration at pos.
+(def- fa4-exp-regs ((v (vec str)) (pos i64) (fp8p bool)) -> (vec str)
+  (if fp8p
+    (vec (between (at v (fx+ pos 4)) "mov.f32 " ", %tf3;") (between (at v (fx+ pos 9)) "mov.f32 " ", %tf3;")
+         (between (at v (fx+ pos 14)) "mov.f32 " ", %tf3;") (between (at v (fx+ pos 19)) "mov.f32 " ", %tf3;"))
+    (vec (between (at v (fx+ pos 2)) "mov.f32 " ", %tf1;") (between (at v (fx+ pos 5)) "mov.f32 " ", %tf1;"))))
+
+;; Returns true iff every string in xs is non-empty and no two are equal.
+(def- distinct-regs-p ((xs (list str))) -> bool
+  (cond ((null xs) t)
+        ((or (fx= (len (car xs)) 0) (not (null (member (car xs) (cdr xs))))) nil)
+        (t (distinct-regs-p (cdr xs)))))
+
+;; Copies vector elements v[i..n-1] into a list.
+(def- vec-tail ((v (vec str)) (i i64)) -> (list str)
+  (if (fx>= i (vec-len v)) nil (cons (at v i) (vec-tail v (fx+ i 1)))))
+
+;; Verifies exact Pass 2 packing, 4-way sums (la0..la3) and the balanced tree into l_row, with no unaccounted lines.
+(def- check-fa4-pack-and-sum4 ((tag str) (v (vec str)) (i-inc i64) (i-f i64) (p-m4 i64)
+                               (tinfo (vec any)) (fp8p bool)) -> bool !io
+  (let* ((i-st0 (at tinfo 3)) (i-st1 (at tinfo 5))
+         (pstride (if fp8p 8 16)) (st-w (if fp8p 16 32))
+         (i-sl2 (find-idx v i-inc i-f (lambda ((l str)) (s/ends-with l ", 0f3FB8AA3B;"))))
+         (_sl (check! (cat tag ": found sl2 = scale * log2(e)") (fx>= i-sl2 0)))
+         (sl2 (between (at v (fx+ i-sl2 1)) "mov.f32 " ", %tf0;"))
+         (i-la (find-idx v i-f i-st0
+                 (lambda ((l str)) (and (s/starts-with l "mov.f32 ") (s/ends-with l ", 0f00000000;")))))
+         (_la (check! (cat tag ": found la0..la3 initialization") (fx> i-la i-f)))
+         (lrow (between (at v (fx- i-la 1)) "mov.f32 " ", %tf0;"))
+         ;; neg_mm (BF16) or neg_m (FP8) is the last value set before l_row is rescaled.
+         (nm (between (at v (fx- i-la 3)) "mov.f32 " (if fp8p ", %tf1;" ", %tf2;")))
+         (la-reg (lambda ((k i64)) (between (at v (fx+ i-la k)) "mov.f32 " ", 0f00000000;")))
+         (las (vec (la-reg 0) (la-reg 1) (la-reg 2) (la-reg 3)))
+         (eas (fa4-exp-regs v (fx+ i-la 4) fp8p))
+         (_ld (check! (cat tag ": distinct la0..la3, exponent, l_row, sl2 and neg_m registers")
+                      (distinct-regs-p (append (list lrow sl2 nm) (vec-tail las 0) (vec-tail eas 0)))))
+         (_lr (expect-seq! (cat tag " l_row *= alpha") v (fx- i-la 2) (list (cat "mul.rn.f32 %tf0, " lrow ", *"))))
+         ;; Half 0 packs blk0 (s0) then blk1 (s1). Half 1 packs reloaded blk2 (s0) then resident blk3 (st).
+         (p0 (check-fa4-pack-block (cat tag " h0-s0") v (fx+ i-la 4) "s0" 0 0 las eas sl2 nm fp8p))
+         (p1 (check-fa4-pack-block (cat tag " h0-s1") v p0 "s1" pstride 0 las eas sl2 nm fp8p))
+         (_rl (expect-seq! (cat tag " reload mask merge labels") v p-m4 '("L_*" "L_*")))
+         (p2 (check-fa4-pack-block (cat tag " h1-s0") v (fx+ p-m4 2) "s0" 0 0 las eas sl2 nm fp8p))
+         (p3 (check-fa4-pack-block (cat tag " h1-st") v p2 "st" pstride 0 las eas sl2 nm fp8p)))
+    (check! (cat tag ": each half's packs run straight into its TMEM store")
+            (and (fx= p1 (fx- i-st0 (fx+ st-w 1))) (fx= p3 (fx- i-st1 (fx+ st-w 2)))))
+    (expect-seq! (cat tag " l_row += (la0+la1)+(la2+la3)") v (fx+ i-st1 1)
+                 (list "tcgen05.wait::st.sync.aligned;"
+                       (cat "add.rn.f32 %tf0, " (at las 0) ", " (at las 1) ";")
+                       (cat "add.rn.f32 %tf1, " (at las 2) ", " (at las 3) ";")
+                       "add.rn.f32 %tf2, %tf0, %tf1;"
+                       (cat "add.rn.f32 %tf3, " lrow ", %tf2;") (cat "mov.f32 " lrow ", %tf3;")))))
+
+;; Runs all structural PTX invariants on one Blackwell CG2 FA4 entry.
+(def- verify-fa4-cg2-entry ((ptx str) (name str) (fp8p bool)) -> bool !io
+  (let* ((v (entry-line-vec ptx name))
+         (n (vec-len v))
+         (pq-decl (if fp8p ".reg .u32 %ra_pq_<16>;" ".reg .u32 %ra_pq_<32>;"))
+         (i-inc (find-idx v 0 n (lambda ((l str)) (equal l "setmaxnreg.inc.sync.aligned.u32 208;")))))
+    (check! (cat name ": per-entry s0/s1/st/pq reg-array declarations")
+            (and (fx>= (find-idx v 0 80 (lambda ((l str)) (equal l ".reg .f32 %ra_s0_<32>;"))) 0)
+                 (fx>= (find-idx v 0 80 (lambda ((l str)) (equal l ".reg .f32 %ra_s1_<32>;"))) 0)
+                 (fx>= (find-idx v 0 80 (lambda ((l str)) (equal l ".reg .f32 %ra_st_<32>;"))) 0)
+                 (fx>= (find-idx v 0 80 (lambda ((l str)) (equal l pq-decl))) 0)))
+    (check-fa4-q1-wait-order name v fp8p)
+    (let* ((binfo (check-fa4-hoisted-bounds name v i-inc))
+           (k0 (at binfo 0)) (lim (at binfo 1)) (i-f (at binfo 2)) (i-b (at binfo 3)) (full (at binfo 4))
+           (i-or (find-idx v i-f i-b (lambda ((l str)) (s/starts-with l "setp.gt.s32 %tp0, "))))
+           (tinfo (check-fa4-tmem-ld-st name v i-f i-or fp8p))
+           (p-m4 (check-fa4-masks-and-max4 name v k0 lim full tinfo)))
+      (check-fa4-pack-and-sum4 name v i-inc i-f p-m4 tinfo fp8p))))
+
+;; Verifies Blackwell sm_100f 2-CTA cluster FA4 forward overlay (3-block resident streaming, coalesced TMEM stores).
+(def- verify-fa4-cg2-sm100 ((td str)) -> bool (!io !fs-ro !exec !try)
+  (let* ((r (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/emit_ml_ptx.aln"
+                               "--out-dir" td "--only" "flash-fa4-cg2-sm100") ""))
+         (_rc (check! (cat "flash-fa4-cg2-sm100: emit exit 0: " (at r 2)) (fx= (at r 0) 0)))
+         (hdr (sh/read-file-or (sh/path-join td "rt_cuda_flash_fa4_cg2_sm100_ptx.h") ""))
+         (ptx (extract-c-array hdr "RT_FLASH_FA4_CG2_SM100_PTX"))
+         (_hd (check! "flash-fa4-cg2-sm100: PTX 9.0 sm_100f header"
+                      (s/starts-with ptx ".version 9.0\n.target sm_100f\n.address_size 64\n")))
+         (_nl (check! "flash-fa4-cg2-sm100: zero .local" (not (s/contains ptx ".local"))))
+         (_nx8 (check! "flash-fa4-cg2-sm100: zero uncoalesced tcgen05.st x8"
+                       (not (s/contains ptx "tcgen05.st.sync.aligned.32x32b.x8.b32"))))
+         (vr (cv/verify-cabi-ptx ptx))
+         (_v1 (check! (cat "flash-fa4-cg2-sm100: verify-cabi-ptx ok: " (str vr)) (equal vr (cons 'ok 3))))
+         (o2r (o2/verify-lowered-ptx-cabi ptx))
+         (_v2 (check! (cat "flash-fa4-cg2-sm100: verify-lowered-ptx-cabi ok: " (str o2r)) (eq (car o2r) 'ok)))
+         (isar (o2/verify-lowered-ptx-isa ptx))
+         (_v3 (check! (cat "flash-fa4-cg2-sm100: verify-lowered-ptx-isa ok: " (str isar)) (eq (car isar) 'ok))))
+    (check-contains-all "flash-fa4-cg2-sm100" ptx
+      '(".visible .entry fa4_fwd_cg2_bf16_bhsd_d128("
+        ".visible .entry fa4_fwd_cg2_bf16_bshd_d128("
+        ".visible .entry fa4_fwd_cg2_fp8_bhsd_d128("
+        ".reg .f32 %ra_s1_<32>;"
+        ".reg .u32 %ra_pq_<32>;"
+        "tcgen05.st.sync.aligned.32x32b.x32.b32"
+        "tcgen05.st.sync.aligned.32x32b.x16.b32"
+        "setmaxnreg.inc.sync.aligned.u32 208;"))
+    (verify-fa4-cg2-entry ptx "fa4_fwd_cg2_bf16_bhsd_d128" nil)
+    (verify-fa4-cg2-entry ptx "fa4_fwd_cg2_bf16_bshd_d128" nil)
+    (verify-fa4-cg2-entry ptx "fa4_fwd_cg2_fp8_bhsd_d128" t)
+    (print (cat "[PASS] flash-fa4-cg2-sm100: 3 entries, " (str (len ptx)) " B + structural invariants verified"))
+    t))
+
+;; CLI entrypoint verifying all 12 P2-W3E (P1C) Pure-Alien PTX overlays (38 kernels) + Blackwell FA4 CG2 (3 kernels).
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((td (sh/mktemp-dir "alien_p1c_ptx_"))
-         (r (xa-try (lambda () (and (verify-batch-a td) (verify-batch-b td)))))
+         (r (xa-try (lambda () (and (verify-batch-a td) (verify-batch-b td) (verify-fa4-cg2-sm100 td)))))
          (_rm (sh/rm-rf td)))
     (if (and (vecp r) (eq (at r 0) 'ok) (at r 1))
       (progn (print "M18_P1C_PTX_EMIT_TEST_ALL_PASSED") 0)
