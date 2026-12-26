@@ -739,7 +739,8 @@
   (def- parse-aki-loop ((raw str) (p i64) (end i64) (prev-tag i64) (kid (? str)) (has-iss bool)
                         (ser (? int))) -> (r/Result AuthorityKeyId str)
     (if (fx= p end)
-      (if (not (eq has-iss (not (null ser))))
+      ;; An issuer without a serial violates RFC 5280 Section 4.2.1.1 but is accepted, as in OpenSSL: neither selects an issuer.
+      (if (and (not (null ser)) (not has-iss))
         (r/Err "x509_ext: AKI authorityCertIssuer and authorityCertSerialNumber must both be present or both absent")
         (r/Ok (make-authoritykeyid t kid has-iss ser)))
       (match (read-tlv raw p end)
