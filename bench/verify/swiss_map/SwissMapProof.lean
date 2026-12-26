@@ -807,6 +807,53 @@ theorem i64_u32_roundtrip (x : Int) (hx0 : -aFxHalf <= x) (hx1 : x < aFxHalf) :
       simp [hk, show 32 <= k by omega, Nat.testBit_lt_two_pow hlt]
   rw [hor]; exact aFxWrap_toU61 hx0 hx1
 
+private theorem native_layout_add (a b : Int64) (ha : 0 <= a.toInt) (hb : 0 <= b.toInt)
+    (hs : a.toInt + b.toInt < aFxHalf) : (aFx61Add a b).toInt = a.toInt + b.toInt := by
+  apply aFx61Add_no_wrap <;> simp only [alienInFix61I64, alienInFix61, aFxHalf] at * <;> omega
+
+private theorem native_layout_shl4 (a : Int64) (ha : 0 <= a.toInt) (hs : 16 * a.toInt < aFxHalf) :
+    (aFx61ShlLit a 4).toInt = 16 * a.toInt := by
+  have hn : a.toInt = (a.toInt.toNat : Int) := (Int.toNat_of_nonneg ha).symm
+  have hshift := fxShl_n (a := a.toInt.toNat) (s := 4) (by simp only [aFxHalf] at hs; omega)
+    (by decide) (by rw [Nat.shiftLeft_eq]; simp only [aFxHalf] at hs; omega)
+  rw [Nat.shiftLeft_eq] at hshift
+  change aFxShlInt (a.toInt.toNat : Int) 4 = ((a.toInt.toNat * 16 : Nat) : Int) at hshift
+  simp only [Int.natCast_mul, Int.cast_ofNat_Int, <- hn] at hshift
+  rw [aFx61ShlLit, aFx61OfInt_toInt, hshift, fxW (by simp [aFxHalf]; omega) (by omega)]
+  omega
+
+/-- The native offsets keep a 16-byte control scan and the selected key/value pair in disjoint regions.
+    The caller supplies a valid group and slot for a capacity of at most 2^23 slots. -/
+theorem native_slot_layout (gmask group slot : Int64)
+    (hm0 : 0 <= gmask.toInt) (hm : gmask.toInt < 524288)
+    (hg0 : 0 <= group.toInt) (hg : group.toInt <= gmask.toInt)
+    (hs0 : 0 <= slot.toInt) (hs : slot.toInt < 16 * (gmask.toInt + 1)) :
+    let cap := 16 * (gmask.toInt + 1)
+    let base := AlienNative.swiss_map_swiss_group_base group
+    let ctrl := (AlienNative.swiss_map_swiss_ctrl_off base).toInt
+    let key := (AlienNative.swiss_map_swiss_kv_off gmask slot).toInt
+    let value := (AlienNative.swiss_map_swiss_val_off gmask slot).toInt
+    ctrl = 16 + 16 * group.toInt /\ 16 <= ctrl /\ ctrl + 15 < 16 + cap /\
+    key = 16 + cap + 16 * slot.toInt /\ ctrl + 15 < key /\ key + 7 < value /\
+    value = key + 8 /\ value + 7 < 16 + 17 * cap := by
+  have half : aFxHalf = 1152921504606846976 := rfl
+  have c2 : (Int64.ofInt 2).toInt = 2 := by decide
+  have c8 : (Int64.ofInt 8).toInt = 8 := by decide
+  have c16 : (Int64.ofInt 16).toInt = 16 := by decide
+  have base := native_layout_shl4 group hg0 (by omega)
+  have ctrl := native_layout_add (Int64.ofInt 16) (aFx61ShlLit group 4) (by omega) (by omega) (by omega)
+  have start := native_layout_add gmask (Int64.ofInt 2) hm0 (by omega) (by omega)
+  have pair := native_layout_add (aFx61Add gmask (Int64.ofInt 2)) slot (by omega) hs0 (by omega)
+  have key := native_layout_shl4 (aFx61Add (aFx61Add gmask (Int64.ofInt 2)) slot) (by omega) (by omega)
+  have value := native_layout_add (aFx61ShlLit (aFx61Add (aFx61Add gmask (Int64.ofInt 2)) slot) 4)
+    (Int64.ofInt 8) (by omega) (by omega) (by omega)
+  simp only [AlienNative.swiss_map_swiss_group_base, AlienNative.swiss_map_swiss_ctrl_off,
+    AlienNative.swiss_map_swiss_kv_off, AlienNative.swiss_map_swiss_val_off]
+  rw [ctrl, value, key, pair, base, start, c2, c8, c16]
+  omega
+
+#print axioms native_slot_layout
+
 #print axioms swiss_hash_bijective
 #print axioms ctrl_sentinels_pinned
 #print axioms h2_disjoint_from_sentinels

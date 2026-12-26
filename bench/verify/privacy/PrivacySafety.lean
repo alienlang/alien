@@ -22,6 +22,7 @@ import PrivacyPolicyExtracted
     - P8: Role strictness (`vis = 4` requires valid viewer, `0 < req_roles <= 2^30-1`, all bits present).
     - P9: Projection non-leakage directly over the extracted `privacy_filter_field_pairs` function.
     - P11: Exact decision tables for all three gates; P9c, P9d: exact rule lookup and projection steps.
+    - native_purpose_ok_iff: Exact native purpose admission, with a boxed representation bridge on fix61 inputs.
     - P10: Abstract durable erasure & consent-withdrawal state-machine model theorem (explicitly
            scoped as a model theorem, distinct from extracted P1-P9).
 -/
@@ -94,6 +95,67 @@ def PurposeAdmits (ap purp : Int) : Prop :=
 /-- Consent is not required, the purpose is core or security, or the subject opted in to the purpose. -/
 def ConsentAdmits (rc cm purp : Int) : Prop :=
   (0 <= cm /\ cm <= 63) /\ (rc = 0 \/ (rc = 1 /\ (purp = 1 \/ purp = 32 \/ aFxAndInt cm purp = purp)))
+
+/-- The native purpose gate admits only a known one-bit request contained in a valid six-bit mask.
+    This is the common purpose check used by the field, public sink, and shared export decisions. -/
+theorem native_purpose_ok_iff (mask purpose : Int64) :
+    AlienNative.privacy_policy_privacy_purpose_ok mask purpose = true <->
+    (0 <= mask.toInt /\ mask.toInt <= 63) /\
+    (purpose.toInt = 1 \/ purpose.toInt = 2 \/ purpose.toInt = 4 \/
+      purpose.toInt = 8 \/ purpose.toInt = 16 \/ purpose.toInt = 32) /\
+    (mask.toInt.toNat &&& purpose.toInt.toNat) = purpose.toInt.toNat := by
+  simp only [AlienNative.privacy_policy_privacy_purpose_ok,
+    AlienNative.privacy_policy_privacy_valid_purp_mask_p, AlienNative.privacy_policy_privacy_single_purpose_p,
+    AlienTypedPrelude.aFx61Ge, AlienTypedPrelude.aFx61Le, AlienTypedPrelude.aFx61Eq,
+    Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq]
+  change ((0 <= mask.toInt /\ mask.toInt <= 63) /\
+    (purpose.toInt = 1 \/ purpose.toInt = 2 \/ purpose.toInt = 4 \/
+      purpose.toInt = 8 \/ purpose.toInt = 16 \/ purpose.toInt = 32) /\
+    (AlienTypedPrelude.aFx61And mask purpose).toInt = purpose.toInt) <-> _
+  refine and_congr_right (fun hm => and_congr_right (fun hp => ?_))
+  have hp0 : 0 <= purpose.toInt := by omega
+  have residue (n : Int) (h0 : 0 <= n) (h63 : n <= 63) : (Int.emod n aFxModVal).toNat = n.toNat := by
+    change (n % aFxModVal).toNat = n.toNat
+    rw [Int.emod_eq_of_lt h0 (by simp only [aFxModVal]; omega)]
+  have hbits : mask.toInt.toNat &&& purpose.toInt.toNat <= 63 :=
+    Nat.le_trans Nat.and_le_left (by omega)
+  have hfix : AlienTypedPrelude.alienInFix61 ((mask.toInt.toNat &&& purpose.toInt.toNat : Nat) : Int) := by
+    unfold AlienTypedPrelude.alienInFix61
+    simp only [aFxHalf]
+    omega
+  simp only [AlienTypedPrelude.aFx61And, AlienTypedPrelude.aFx61OfInt_toInt, aFxAndInt,
+    residue _ hm.1 hm.2, residue _ hp0 (by omega : purpose.toInt <= 63), Int.ofNat_eq_natCast,
+    AlienTypedPrelude.alien_fxWrap_of_bounds hfix]
+  conv => lhs; rhs; rw [<- Int.toNat_of_nonneg hp0]
+  exact Int.ofNat_inj
+
+#print axioms native_purpose_ok_iff
+
+/-- Match the boxed purpose checker on its signed fix61 input domain, where neither entry guard traps. -/
+private theorem privacy_purpose_ok_aval_bridge [AValModel] (mask purpose : Int64)
+    (hm : AlienTypedPrelude.alienInFix61I64 mask) (hp : AlienTypedPrelude.alienInFix61I64 purpose) :
+    privacy_policy_privacy_purpose_ok (AlienTypedPrelude.aOfI64 mask) (AlienTypedPrelude.aOfI64 purpose) =
+      AlienTypedPrelude.aOfBool (AlienNative.privacy_policy_privacy_purpose_ok mask purpose) := by
+  open AlienTypedPrelude in
+  simp only [privacy_policy_privacy_purpose_ok, AlienNative.privacy_policy_privacy_purpose_ok,
+    aIn61_aOfI64 hm, aIn61_aOfI64 hp, alien_aGuard_true,
+    AlienNative.privacy_policy_privacy_valid_purp_mask_p_aval_bridge mask hm,
+    AlienNative.privacy_policy_privacy_single_purpose_p_aval_bridge purpose hp, aTruth_aOfBool,
+    aFxAnd_aOfI64 mask purpose hm hp, aFxEq_aOfI64 _ purpose (aFx61And_inFix61 mask purpose) hp,
+    aOfBool_and_ite]
+
+/-- The boxed purpose checker has the same exact admission rule on representable inputs. -/
+theorem boxed_purpose_ok_iff [AValModel] (mask purpose : Int64)
+    (hm : AlienTypedPrelude.alienInFix61I64 mask) (hp : AlienTypedPrelude.alienInFix61I64 purpose) :
+    aTruth (privacy_policy_privacy_purpose_ok (AlienTypedPrelude.aOfI64 mask) (AlienTypedPrelude.aOfI64 purpose)) = true <->
+    (0 <= mask.toInt /\ mask.toInt <= 63) /\
+    (purpose.toInt = 1 \/ purpose.toInt = 2 \/ purpose.toInt = 4 \/
+      purpose.toInt = 8 \/ purpose.toInt = 16 \/ purpose.toInt = 32) /\
+    (mask.toInt.toNat &&& purpose.toInt.toNat) = purpose.toInt.toNat := by
+  rw [privacy_purpose_ok_aval_bridge mask purpose hm hp, AlienTypedPrelude.aTruth_aOfBool]
+  exact native_purpose_ok_iff mask purpose
+
+#print axioms boxed_purpose_ok_iff
 
 /-- Helper: `valid_id_p_typed` on fix61 implies `1 <= id <= 4503599627370495`. -/
 private theorem valid_id_bounds {id : Int} (hf : inFix61 id)

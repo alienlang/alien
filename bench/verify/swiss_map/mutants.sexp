@@ -54,4 +54,6 @@
     ("M25_ctrl_off_hdr32" "ctrl_group_in_bounds" "(defmacro sw-hdr-bytes-expr () `16)" "(defmacro sw-hdr-bytes-expr () `32)")
     ("M26_val_off_4" "kv_off_in_bounds"
       "(defmacro sw-kv-val-off-expr (off) `(fx+ ,off 8))" "(defmacro sw-kv-val-off-expr (off) `(fx+ ,off 4))")
-    ("M27_ctrl_msb_thresh_129" "simd16_msb_mask_exact" "(fx>= (fxand b 255) 128)" "(fx>= (fxand b 255) 129)"))))
+    ("M27_ctrl_msb_thresh_129" "simd16_msb_mask_exact" "(fx>= (fxand b 255) 128)" "(fx>= (fxand b 255) 129)")
+    ("M28_native_val_off_12" "native_slot_layout"
+      "(defmacro sw-kv-val-off-expr (off) `(fx+ ,off 8))" "(defmacro sw-kv-val-off-expr (off) `(fx+ ,off 12))"))))
