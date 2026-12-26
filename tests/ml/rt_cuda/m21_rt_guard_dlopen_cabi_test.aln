@@ -175,6 +175,22 @@
     (drv-close lib)
     (check! (lib-mapped?) "dlopen host: stuck capture keeps the library mapped")))
 
+;; A tensor exported through DLPack outlives its session and dlclose: the library stays mapped, and the consumer can still run the
+;; deleter.
+(def- export-pin! () -> any (!io !ffi)
+  (bus-dfl!)
+  (let* ((lib (lib-load)) (st (lib-create lib "cpu" 1)) (h (lib-op lib st "V1 1 FILL f32 4 2.5")) (c (alloc! 2 8 "exported tensor"))
+         (_n (ffi-write-i64 c 8 4))
+         (rc (call-c-fn (c-fn (c-ptr u64 i32 c-ptr c-ptr) -> i32) (lib-fn lib "alien_ml_ffi_dlpack_export") st h 1 (+ c 8) c))
+         (mt (ffi-read-u64 c 0)))
+    (free! c)
+    (check! (and (= rc 0) (not (= mt 0))) "dlopen host: DLPack export")
+    (lib-destroy! lib st)
+    (drv-close lib)
+    (check! (lib-mapped?) "dlopen host: an exported tensor keeps the library mapped")
+    (check! (f64= (f32-at (ffi-read-u64 mt 0) 3) 2.5) "dlopen host: the exported tensor keeps its values")
+    (call-deleter mt)))
+
 ;; dlclose with a session left live (a contract violation) still hands SIGBUS back to the host, also for a later child.
 (def- close-live! () -> any (!io !ffi)
   (let ((lib (lib-load)))
@@ -222,6 +238,7 @@
     (lib-destroy! lib st)
     (check! (act-is? (hk "bus_jump")) "dlopen host: destroy restores the host handler")
     (drv-close lib)
+    (check! (lib-mapped?) "dlopen host: a library whose handler ran stays mapped after dlclose")
     (check! (host-fault?) "dlopen host: host fault after dlclose reaches the host handler"))
   "SIGBUS chaining across destroy and dlclose")
 
@@ -229,10 +246,11 @@
 (def- run-host! ((vg bool)) -> any (!io !ffi)
   (let* ((a (run-clean! "clean unload" "clean 0-stuck dlclose unloads DSO (RTLD_NOLOAD == NULL)" vg clean-unload!))
          (b (run-clean! "plan cycles" "5x clean mock-CUDA PLAN_RUN capture+replay destroy+dlclose unloads cleanly" vg (lambda () (plan-clean! vg))))
+         (p (run-clean! "exported tensor pin" "an exported tensor outlives destroy and dlclose" vg export-pin!))
          (c (run-live! "stuck-capture pin" "live Graph A + stuck-capture CGRAPH_END 908 dlclose keeps DSO pinned (RTLD_NOLOAD != NULL)" vg stuck-pin!))
          (_h (host-act! "bus_jump" 0 nil))
          (d (run-live! "live-session dlclose" "dlclose without destroy restores the host handler" vg close-live!))
          (e (chain-host!))
          (f (st-cycles! 5)))
     (release-scratch!)
-    (print (cat "[PASS] m21_rt_cuda_dlopen: " (s/join-nonempty (list a b c d e f) ", ")))))
+    (print (cat "[PASS] m21_rt_cuda_dlopen: " (s/join-nonempty (list a b p c d e f) ", ")))))

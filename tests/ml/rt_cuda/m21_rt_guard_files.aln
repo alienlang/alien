@@ -7,7 +7,8 @@
   (import str :as s)
   (import m21_rt_cuda_kit)
   (import m21_rt_guard_kit)
-  (export st-file-new! guard-safetensors! guard-fork-contexts! guard-lt-cap! guard-quota! guard-fork-ckpt! guard-fork-ackpt!)
+  (export st-file-new! guard-safetensors! guard-fork-contexts! guard-lt-cap! guard-quota! guard-fork-ckpt! guard-fork-ackpt!
+          ackpt-cycle? save-open! pg-empty?)
 
   ;; The six f32 values of every fixture tensor.
   (def- vals-new () -> int (!io !ffi)
@@ -67,7 +68,7 @@
   (def- nsess () -> int (!io !ffi) (gu64 "g_rt_pg_nsess"))
 
   ;; True when the PathGuard tracks nothing and holds no storage.
-  (def- pg-empty? () -> bool (!io !ffi)
+  (def pg-empty? () -> bool (!io !ffi)
     (and (= (nsess) 0) (not (= (call-c-fn (c-fn () -> u8) (cfn "rt_pg_buckets_empty_locked")) 0))))
 
   ;; Guarded copies out of a truncated mapping report the fault, and the host handler still sees its own faults afterwards.
@@ -304,7 +305,7 @@
 
   ;; Uploads a 4-float tensor, saves it as <nm>.safetensors and reopens it; returns (tensor text . open file id), the id 0 when any
   ;; verb failed.
-  (def- save-open! ((st int) (rb int) (nm str)) -> (pair str i64) (!io !ffi)
+  (def save-open! ((st int) (rb int) (nm str)) -> (pair str i64) (!io !ffi)
     (let* ((u (ffi-upload-f32 st (vals-new) 4)) (h (str (cdr u)))
            (sid (rpc-ok-pos st (cat "V1 1 SAFETENSORS_SAVE_BEGIN " nm ".safetensors") rb))
            (saved (and (= (car u) 0) (> sid 0) (rpc-ok? st (cat "V1 2 SAFETENSORS_SAVE_ADD " (str sid) " w " h) rb)
@@ -312,7 +313,7 @@
       (cons h (if saved (open-first st (cat "V1 4 SAFETENSORS_OPEN " nm ".safetensors") rb) 0))))
 
   ;; BEGIN / ADD / COMMIT of tensor h into leaf, then during, then WAIT; true when all succeed.
-  (def- ackpt-cycle? ((st int) (rb int) (leaf str) (step i64) (h str) (during (fn () bool (!io !ffi)))) -> bool (!io !ffi)
+  (def ackpt-cycle? ((st int) (rb int) (leaf str) (step i64) (h str) (during (fn () bool (!io !ffi)))) -> bool (!io !ffi)
     (let* ((jid (rpc-ok-pos st (cat "V1 5 CKPT_ASYNC_BEGIN " leaf " " (str step) " 0 1 0 0") rb)) (j (str jid)))
       (and (> jid 0) (rpc-ok? st (cat "V1 6 CKPT_ASYNC_ADD " j " w " h) rb) (rpc-ok? st (cat "V1 7 CKPT_ASYNC_COMMIT " j) rb)
            (during) (rpc-ok? st (cat "V1 8 CKPT_ASYNC_WAIT " j) rb))))

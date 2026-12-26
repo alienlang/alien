@@ -1,0 +1,212 @@
+;;; tests/ml/rt_cuda/m21_rt_guard_fork.aln
+;;; What a fork() child does with the state it inherits, for the m21 guard suite. Each check holds one lock or plants one value in
+;;; the parent, forks once from this single thread, and reads the result in the child, so no race decides the outcome.
+
+(module m21_rt_guard_fork
+  (import str :as s)
+  (import m21_rt_cuda_kit)
+  (import m21_rt_guard_kit)
+  (import m21_rt_guard_files)
+  (export guard-fork-held! guard-fork-busy! guard-fork-depth! guard-fork-forget! guard-fork-drop!)
+
+  (extern-c x-mutex-trylock "pthread_mutex_trylock" ((m c-ptr)) -> i32)
+  (extern-c x-fcntl "fcntl" ((fd i32) (cmd i32)) -> i32)
+  (extern-c x-was-reset "c6b_lock_was_reset" ((m c-ptr)) -> void)
+  (extern-c x-wire "c6b_wire_cell" () -> c-ptr)
+
+  ;; Child body: 0 when mutex m, which the parent held when held, is free again and the runtime refuses a new session because a
+  ;; call may have been cut off.
+  (def- refused! ((m int) (held bool)) -> i64 (!io !ffi)
+    (if held (x-was-reset m) nil)
+    (if (not (= (x-mutex-trylock m) 0))
+      2
+      (progn
+        (mutex-unlock! m)
+        (clear-last-err!)
+        (cond ((not (= (ffi-create "cpu" 1) 0)) 3)
+              ((s/contains (last-err) "forked while another thread was inside") 0)
+              (t 4)))))
+
+  ;; Forks a refused! child and checks its verdict; why names what the parent held.
+  (def- check-refused! ((m int) (held bool) (why str)) -> any (!io !ffi)
+    (let ((st (child! 20 (lambda () (refused! m held)))))
+      (check! (= st 0) (cat "fork-state: a child forked while " why " frees the lock and refuses a new session (status " (str st)
+                            ": 2 lock still held, 3 session created, 4 wrong message)"))))
+
+  ;; Holds each process-wide lock in turn across a fork().
+  (def- held-each! ((nms (list str))) -> any (!io !ffi)
+    (if (null nms)
+      nil
+      (let ((m (gaddr (car nms))))
+        (mutex-lock! m)
+        (check-refused! m t (cat (car nms) " was held"))
+        (mutex-unlock! m)
+        (held-each! (cdr nms)))))
+
+  ;; A child whose parent held the entry, SIGBUS, PathGuard or safetensors lock gets a free lock, but no new session: the state
+  ;; behind the lock may be half-updated.
+  (def guard-fork-held! () -> any (!io !ffi)
+    (let ((st (ffi-create "cpu" 1)))
+      (check! (not (= st 0)) "fork-state: create")
+      (held-each! (list "g_ffi_mu" "g_rt_sigbus_mu" "g_rt_pg_sess_mu" "g_rt_st_mu"))
+      (check! (= (ffi-destroy st) 0) "fork-state: parent destroy after forks with a held lock")))
+
+  ;; Sets the checkpoint writer's busy flag under its lock.
+  (def- writer-busy! ((a int) (mu int) (v i64)) -> any (!io !ffi)
+    (mutex-lock! mu)
+    (fset! a "RtAsyncCkptState.writer_busy" v)
+    (mutex-unlock! mu))
+
+  ;; A child forked while the checkpoint writer is busy, or while its lock is held, refuses a new session.
+  (def guard-fork-busy! () -> any (!io !ffi)
+    (let* ((rb (rb-new)) (st (ffi-gpu-create "cpu" 0 1)) (h (op! st "V1 1 FILL f32 4 1.0" rb)))
+      (check! (ackpt-cycle? st rb "busy.ackpt" 1 (str h) (lambda () t)) "fork-state: checkpoint writer started")
+      (wb-lock)
+      (let* ((a (sth (wb-find-rt st) "ackpt_state")) (mu (faddr a "RtAsyncCkptState.mu")))
+        (wb-unlock)
+        (writer-busy! a mu 1)
+        (check-refused! mu nil "the checkpoint writer was busy")
+        (writer-busy! a mu 0)
+        (mutex-lock! mu)
+        (check-refused! mu t "the checkpoint lock was held")
+        (mutex-unlock! mu))
+      (check! (ackpt-cycle? st rb "busy2.ackpt" 2 (str h) (lambda () t)) "fork-state: the parent's writer still works")
+      (check! (= (ffi-destroy st) 0) "fork-state: checkpoint session destroy")))
+
+  ;; rt_sigbus_reconcile_tls(): subtracts this thread's handler depth from the in-flight count.
+  (def- reconcile! () -> any (!io !ffi) (call-c-fn (c-fn () -> void) (cfn "rt_sigbus_reconcile_tls")))
+
+  ;; Handlers in flight over all threads.
+  (def- in-flight () -> i64 (!io !ffi) (gi "g_rt_sigbus_in_flight"))
+
+  ;; A host handler that leaves through siglongjmp keeps the in-flight count and this thread's depth at 1. A child starts with both
+  ;; at 0: a leftover count would make its exit wait, and a leftover depth would take the count below 0.
+  (def guard-fork-depth! () -> any (!io !ffi)
+    (let ((saved (host-act! "bus_jump" 0 nil)) (st (ffi-create "cpu" 1)))
+      (check! (and (not (= st 0)) (sigbus-init?)) "fork-state: install the guard")
+      (reconcile!)
+      (check! (and (= (in-flight) 0) (host-fault?) (= (in-flight) 1)) "fork-state: a handler left through siglongjmp counts as in flight")
+      (let ((rc (child! 20 (lambda () (cond ((not (= (in-flight) 0)) 2) ((progn (reconcile!) (= (in-flight) 0)) 0) (t 3))))))
+        (check! (= rc 0) (cat "fork-state: a child starts with no handler in flight (status " (str rc) ": 2 count, 3 thread depth)")))
+      (reconcile!)
+      (check! (= (in-flight) 0) "fork-state: the parent's count is its own")
+      (check! (= (ffi-destroy st) 0) "fork-state: destroy after a fork with a handler in flight")
+      (act-restore! saved)))
+
+  ;; Globals that a child must find zero: the per-session kernel tables of the inherited sessions and the state of the call that
+  ;; was running.
+  (def- forgotten () -> (list str)
+    (list "g_ffi_shampoo_cus" "g_ffi_shampoo_states" "g_ffi_shampoo_states_cap" "g_ffi_shampoo_states_live" "g_ffi_swish_ln"
+          "g_ffi_wgmma" "g_ffi_prev_ctx" "g_ffi_prev_known" "g_ffi_ctx_swapped" "g_ffi_bind_failed" "g_ffi_active_slot"
+          "g_ffi_pinned" "g_ffi_pinned_len" "g_ffi_pinned_cap" "g_ffi_live_count" "g_ffi_singleton_live" "g_ffi_live"))
+
+  ;; Fills the w bytes at p with v.
+  (def- bytes-fill! ((p int) (i i64) (w i64) (v i64)) -> any !ffi
+    (if (>= i w) nil (progn (ffi-write-u8 p i v) (bytes-fill! p (+ i 1) w v))))
+
+  ;; True when the w bytes at p are 0.
+  (def- bytes-zero? ((p int) (i i64) (w i64)) -> bool !ffi
+    (or (>= i w) (and (= (ffi-read-u8 p i) 0) (bytes-zero? p (+ i 1) w))))
+
+  ;; 1-based position of the first global of nms that is not all zero, or 0.
+  (def- first-kept ((nms (list str)) (i i64)) -> i64 (!io !ffi)
+    (cond ((null nms) 0)
+          ((not (bytes-zero? (gaddr (car nms)) 0 (szof (car nms)))) i)
+          (t (first-kept (cdr nms) (+ i 1)))))
+
+  ;; Copies the bytes of each global to b, one 64-byte cell per name, and fills the global with 1; or copies them back when back.
+  (def- swap-each! ((nms (list str)) (b int) (back bool)) -> any (!io !ffi)
+    (if (null nms)
+      nil
+      (let ((g (gaddr (car nms))) (w (szof (car nms))))
+        (check! (<= w 64) (cat "fork-state: cell size of " (car nms)))
+        (if back (copy! g b w) (progn (copy! b g w) (bytes-fill! g 0 w 1)))
+        (swap-each! (cdr nms) (+ b 64) back))))
+
+  ;; The child forgets every table and flag that pointed into the inherited sessions, and this thread's registry owner.
+  (def guard-fork-forget! () -> any (!io !ffi)
+    (let* ((st (ffi-create "cpu" 1)) (nms (forgotten)) (b (scratch! (* 64 (length nms)) "saved globals"))
+           (own (owner-get)) (wire (x-wire)) (was (ffi-read-u64 wire 0)))
+      (check! (not (= st 0)) "fork-state: create for the inherited tables")
+      (swap-each! nms b nil)
+      (owner-set! 1)
+      (ffi-write-u64 wire 0 1)
+      (let ((rc (child! 20 (lambda () (cond ((not (= (owner-get) 0)) 99) ((not (= (ffi-read-u64 wire 0) 0)) 98) (t (first-kept nms 1)))))))
+        (owner-set! own)
+        (ffi-write-u64 wire 0 was)
+        (swap-each! nms b t)
+        (check! (= rc 0) (cat "fork-state: a child keeps no pointer into the inherited sessions ("
+                              (cond ((= rc 0) "none") ((= rc 99) "g_rt_reg_owner") ((= rc 98) "g_wire_st")
+                                    ((and (> rc 0) (<= rc (length nms))) (nth (- rc 1) nms)) (t (cat "status " (str rc))))
+                              ")")))
+      (check! (= (ffi-destroy st) 0) "fork-state: parent destroy after the inherited tables")))
+
+  ;; True when descriptor fd is open: fcntl(fd, F_GETFD) succeeds.
+  (def- fd-open? ((fd i64)) -> bool !ffi (>= (x-fcntl fd 1) 0))
+
+  ;; Entries from i to n, sz bytes each from table tbl, whose field fld is not 0.
+  (def- live ((tbl int) (sz i64) (fld str) (i i64) (n i64)) -> i64 (!io !ffi)
+    (if (>= i n) 0 (+ (if (= (fget (+ tbl (* i sz)) fld) 0) 0 1) (live tbl sz fld (+ i 1) n))))
+
+  ;; Live ANN indexes.
+  (def- ann-live () -> i64 (!io !ffi) (live (gaddr "g_rt_ann") (szof "g_rt_ann[0]") "RtAnnIndex.in_use" 0 (kc "RT_ANN_MAX_INDEXES")))
+
+  ;; Live dynamic embedding tables.
+  (def- dyn-live () -> i64 (!io !ffi)
+    (live (gaddr "g_dyn_emb") (szof "g_dyn_emb[0]") "RtDynEmb.in_use" 0 (kc "RT_DYN_EMB_MAX_TABLES")))
+
+  ;; Sessions with a table of open safetensors files.
+  (def- st-live () -> i64 (!io !ffi)
+    (live (gaddr "g_rt_st_slots") (szof "g_rt_st_slots[0]") "RtStSideSlot.state" 0 (kc "RT_ST_SIDETABLE_CAP")))
+
+  ;; Registers a CPU weight pack of session rt; the CPU_WPACK verb would need an AVX-512 build.
+  (def- wpack-add! ((rt int)) -> bool (!io !ffi)
+    (not (= (call-c-fn (c-fn (c-ptr u64 c-ptr c-ptr u64 i32 i64 i64) -> u8) (cfn "rt_wpack_register") rt 1 0 0 2 1 1 1) 0)))
+
+  ;; Child body: marks a process group and a columnar reader live, creates a session, which drops everything inherited, and returns
+  ;; 0 when nothing is left, or the number of the first registry that kept its entry.
+  (def- dropped! ((dir str)) -> i64 (!io !ffi)
+    (let ((g (gaddr "g_dist_groups")) (r (gaddr "pq_readers")) (sfd (dir-open! dir)) (rfd (dir-open! dir)))
+      (fset! g "RtDistGroup.active" 1)
+      (fset! g "RtDistGroup.aborted" 1)
+      (fset! g "RtDistGroup.send_fd" sfd)
+      (fset! g "RtDistGroup.recv_fd" rfd)
+      (fset! r "PqReader.id" 7)
+      (cond ((<= (ann-live) 0) 11)
+            ((<= (dyn-live) 0) 12)
+            ((pg-empty?) 13)
+            ((not (= (gi "g_ffi_abandoned_n") 1)) 14)
+            ((not (= (gu64 "g_ffi_abandoned_pinned_len") 1)) 15)
+            ((<= (st-live) 0) 16)
+            ((<= (gi "rt_wpack_live") 0) 17)
+            ((= (ffi-create "cpu" 1) 0) 10)
+            ((not (= (ann-live) 0)) 1)
+            ((not (= (dyn-live) 0)) 2)
+            ((not (pg-empty?)) 3)
+            ((not (= (gi "g_ffi_abandoned_n") 0)) 4)
+            ((not (and (= (gptr "g_ffi_abandoned_pinned") 0) (= (gu64 "g_ffi_abandoned_pinned_len") 0))) 5)
+            ((not (= (fgeti r "PqReader.id") 0)) 6)
+            ((not (and (= (fgeti g "RtDistGroup.active") 0) (= (fgeti g "RtDistGroup.aborted") 0))) 7)
+            ((or (fd-open? sfd) (fd-open? rfd)) 8)
+            ((not (= (st-live) 0)) 9)
+            ((not (= (gi "rt_wpack_live") 0)) 20)
+            (t 0))))
+
+  ;; The first session a child creates releases every registry entry of the inherited one: ANN index, dynamic embedding table,
+  ;; session file, context, pinned buffer, columnar reader, process group, safetensors table and weight pack. The parent keeps its own.
+  (def guard-fork-drop! () -> any (!io !ffi)
+    (let* ((rb (rb-new)) (st (ffi-gpu-create "cpu" 0 1)) (dir (file-new-dir! "fdrop")))
+      (check! (not (= st 0)) "fork-state: create for the inherited registries")
+      (op! st "V1 1 ANN_CREATE flat l2 8" rb)
+      (op! st "V1 2 DYN_EMB_CREATE 16 4 f32 lru 0.01 3" rb)
+      (check! (> (cdr (save-open! st rb "fdrop")) 0) "fork-state: session file")
+      (wb-lock)
+      (let ((rt (wb-find-rt st))) (wb-unlock) (check! (wpack-add! rt) "fork-state: register a weight pack"))
+      (let* ((p (ffi-pinned-alloc st 4096)) (ann (ann-live)) (dyn (dyn-live)) (rc (child! 60 (lambda () (dropped! dir)))))
+        (check! (= rc 0) (cat "fork-state: the child's first session drops every inherited registry entry (status " (str rc)
+                              ": 1 ANN, 2 embedding, 3 session file, 4 context, 5 pinned, 6 reader, 7 group, "
+                              "8 group descriptors, 9 safetensors, 20 weight pack, 10 no session, 11 to 17 setup)"))
+        (check! (and (= (ann-live) ann) (= (dyn-live) dyn) (not (pg-empty?))) "fork-state: the parent keeps its registry entries")
+        (check! (= (car p) 0) "fork-state: pinned buffer"))
+      (check! (= (ffi-destroy st) 0) "fork-state: destroy after the inherited registries")
+      (check! (= (dir-remove! dir) 0) "fork-state: remove the fixture directory"))))

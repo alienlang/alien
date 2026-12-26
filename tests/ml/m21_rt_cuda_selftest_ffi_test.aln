@@ -67,6 +67,7 @@
       "_Static_assert(sizeof(RtDlPtrArg) == 24, \"RtDlPtrArg ABI mismatch\");"
       "typedef struct { const char *n; uint64_t v; const void *p; } C6bK;"
       "#define C6B_N(a) (sizeof(a) / sizeof((a)[0]))"
+      "#define C6B_CELL(g) KA(g), KS(g)"
       "#define KC(c) { #c, (uint64_t)(c), NULL }"
       "#define KS(e) { \"sizeof(\" #e \")\", (uint64_t)sizeof(e), NULL }"
       "#define KA(g) { \"&\" #g, 0u, (const void *)&(g) }"
@@ -801,6 +802,18 @@
       "  KA(g_c6b_bus_addr), KA(g_c6b_bus_code), KA(g_c6b_bus_cycles), KA(g_c6b_bus_hits), KA(g_c6b_bus_state), KA(g_c6b_bus_usr1),"
       "  KA(g_c6b_bus_chained), KA(g_c6b_bus_failed),"
       "  KA(g_ffi_atfork_once), KA(g_rt_pg_nsess), KA(g_rt_sigbus_chains), KA(g_rt_sigbus_fail_init), KA(g_rt_sigbus_mu),"
+      "  KC(RT_ANN_MAX_INDEXES), KA(g_ffi_mu), KA(g_rt_pg_sess_mu), KA(g_rt_st_mu), KA(g_rt_ann), KA(pq_readers),"
+      "  KA(g_rt_sigbus_in_flight), KA(g_ffi_abandoned_n), KA(g_ffi_abandoned_pinned), KA(g_ffi_abandoned_pinned_len),"
+      "  C6B_CELL(g_ffi_shampoo_cus), C6B_CELL(g_ffi_shampoo_states), C6B_CELL(g_ffi_shampoo_states_cap),"
+      "  C6B_CELL(g_ffi_shampoo_states_live), C6B_CELL(g_ffi_swish_ln), C6B_CELL(g_ffi_wgmma), C6B_CELL(g_ffi_prev_ctx),"
+      "  C6B_CELL(g_ffi_prev_known), C6B_CELL(g_ffi_ctx_swapped), C6B_CELL(g_ffi_bind_failed), C6B_CELL(g_ffi_active_slot),"
+      "  KS(g_ffi_pinned), KS(g_ffi_pinned_len), C6B_CELL(g_ffi_pinned_cap), C6B_CELL(g_ffi_live_count),"
+      "  C6B_CELL(g_ffi_singleton_live), C6B_CELL(g_ffi_live),"
+      "  KS(g_rt_sigbus_in_flight), KS(g_ffi_abandoned_n), KS(g_rt_ann[0]), KO(RtAnnIndex, in_use), KO(PqReader, id),"
+      "  KO(RtAsyncCkptState, mu), KO(RtAsyncCkptState, writer_busy), KC(RT_DYN_EMB_MAX_TABLES), KA(g_dyn_emb), KS(g_dyn_emb[0]),"
+      "  KC(RT_ST_SIDETABLE_CAP), KA(g_rt_st_slots), KS(g_rt_st_slots[0]), KO(RtStSideSlot, state), KA(rt_wpack_live), KS(rt_wpack_live),"
+      "  KF(rt_wpack_register),"
+      "  KO(RtDynEmb, in_use),"
       "  KS(RtDlPlanStats), KS(RtPathRef), KS(g_c6b_bus_code), KS(g_rt_sigbus_fail_init), KS(siginfo_t), KS(sigset_t), KS(struct sigaction),"
       "  KO(RtDlPlanStats, cg_captured), KO(RtDlPlanStats, cg_captures), KO(RtDlPlanStats, cg_replays), KO(RtSigbusChain, next),"
       "  KO(RtState, session_dir), KO(siginfo_t, si_code), KO(siginfo_t, si_signo), KO(struct sigaction, sa_flags),"
@@ -924,7 +937,16 @@
       "int32_t c6b_bind_cuda(void *st) { return ffi_bind_cuda((RtState *)st); }"
       "void c6b_unbind_cuda(void *st) { ffi_unbind_cuda((RtState *)st); }"
       "void *c6b_owner_get(void) { return (void *)(uintptr_t)g_rt_reg_owner; }"
-      "void c6b_owner_set(void *p) { g_rt_reg_owner = p; }")
+      "void c6b_owner_set(void *p) { g_rt_reg_owner = p; }"
+      "void *c6b_wire_cell(void) { return &g_wire_st; }"
+      "/* A fork() child frees a lock its parent held by overwriting it, which TSan cannot see: report it as released. */"
+      "#if defined(RT_HAS_TSAN)"
+      "extern int __tsan_mutex_pre_unlock(void *addr, unsigned flags);"
+      "extern void __tsan_mutex_post_unlock(void *addr, unsigned flags);"
+      "void c6b_lock_was_reset(void *m) { (void)__tsan_mutex_pre_unlock(m, 0); __tsan_mutex_post_unlock(m, 0); }"
+      "#else"
+      "void c6b_lock_was_reset(void *m) { (void)m; }"
+      "#endif")
     "\n"))
 
 ;; Concatenates all C whitebox bridge shim sections into one C11 translation unit.
@@ -1040,14 +1062,15 @@
   (cat "[PASS] m21_rt_cuda_" label ":"
        (cond
          ((equal label "guard")
-          (cat " abi, sigbus chaining, safetensors, host mask, fork contexts, scratch cap, install failure, chain reuse, displaced handler, quota"
+          (cat " abi, sigbus chaining, safetensors, host mask, fork contexts, scratch cap, install failure, chain reuse, displaced handler, quota, "
+               "fork with a lock held, fork with a handler in flight, fork forgets sessions, fork drops registries"
                (if vg
                  "\n"
                  (cat ", install race, one-shot handler, " (if (darwin?) "" "async signals, ")
                       "fork under the guard lock, fork inside a call, fork with checkpoint state, fork during checkpoint writes, "
-                      "fork during SIGBUS traffic\n"))))
+                      "fork during SIGBUS traffic, fork with a busy checkpoint writer\n"))))
          ((equal label "dlopen")
-          (cat " clean unload, plan cycles, " (if vg "" "stuck-capture pin, live-session dlclose, ") "SIGBUS chaining across destroy and dlclose, safetensors cycles\n"))
+          (cat " clean unload, plan cycles, exported tensor pin, " (if vg "" "stuck-capture pin, live-session dlclose, ") "SIGBUS chaining across destroy and dlclose, safetensors cycles\n"))
          (t ""))))
 
 ;; Runs one compiled suite binary (optionally under Valgrind) with the mock-CUDA env, the fixture dir and native / valgrind as
