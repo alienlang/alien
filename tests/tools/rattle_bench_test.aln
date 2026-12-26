@@ -1,0 +1,254 @@
+#!/usr/bin/env alien-run
+;;; tests/tools/rattle_bench_test.aln -- End-to-end regression tests for the Rattle
+;;; benchmark tools under bench/rattle/: the SVG chart generator, the measurement
+;;; runner, and the five standalone harnesses.
+;;;
+;;; The chart cases mutate the live results.json structurally, in a private temp
+;;; root that also holds copies of the checked-in cards, so they don't depend on
+;;; any recorded number staying where it is. The measurement success case needs a
+;;; working perf stat and /usr/bin/time, and it reports a skip where those aren't.
+;;; Run with: ./build/alien-run --lib-dir lib tests/tools/rattle_bench_test.aln
+
+(import sh :as sh)
+(import str :as s)
+(import sjson :as j)
+
+;; Walk up from dir until bench/rattle/gen_charts.aln turns up, or return nil.
+(def- find-root ((dir (? str))) -> (? str) !fs-ro
+  (cond
+    ((or (null dir) (equal dir "")) nil)
+    ((sh/file-p (sh/path-join dir "bench/rattle/gen_charts.aln")) dir)
+    (t (let ((p (sh/dirname dir)))
+         (if (or (equal p dir) (equal p "")) nil (find-root p))))))
+
+;; Print one case's outcome, with the child's output when it failed, and return 0 or 1.
+(def- report ((label str) (ok bool) (r (tuple i64 str str))) -> i64 !io
+  (if ok
+    (progn (print (cat "  [PASS] " label)) 0)
+    (progn
+      (print-err (cat "  [FAIL] " label ": rc=" (str (at r 0)) "\n" (at r 1) "\n" (at r 2)))
+      1)))
+
+;; Check that a child failed closed: a non-zero exit, the expected error, and no success output.
+(def- expect-fail ((label str) (r (tuple i64 str str)) (fragment str) (forbidden str)) -> i64 !io
+  (report label
+    (and (not (fx= (at r 0) 0))
+         (s/contains (cat (at r 1) "\n" (at r 2)) fragment)
+         (not (s/contains (at r 1) forbidden)))
+    r))
+
+;; Run one repository .aln script through alien-run, with lib/ on its library path.
+(def- run-aln ((runner str) (root str) (rel str) (args (list str))) -> (tuple i64 str str) !exec
+  (sh/exec-cmd (append (list runner "--lib-dir" (sh/path-join root "lib") (sh/path-join root rel)) args) ""))
+
+;; Read a nested JSON object, or an empty map where results.json doesn't have one.
+(def- obj ((m (map str any)) (k str)) -> (map str any)
+  (j/jget-map m k (map)))
+
+;; Return doc with the Storage AWFY row replaced, which is the first row the generator renders.
+(def- with-storage ((doc (map str any)) (row (map str any))) -> (map str any)
+  (put doc "awfy" (put (obj doc "awfy") "Storage" row)))
+
+;; The live Storage row, whose own status and arms the mutations below work from.
+(def- storage ((doc (map str any))) -> (map str any)
+  (obj (obj doc "awfy") "Storage"))
+
+;; Return doc with its AWFY summary tally replaced.
+(def- with-awfy-tally ((doc (map str any)) (tally (map str any))) -> (map str any)
+  (let* ((summary (obj doc "summary"))
+         (cats (obj summary "categories")))
+    (put doc "summary" (put summary "categories" (put cats "awfy_14" tally)))))
+
+;; The live AWFY tally, so a mutation can break it by exactly one whatever it says today.
+(def- awfy-tally ((doc (map str any))) -> (map str any)
+  (obj (obj (obj doc "summary") "categories") "awfy_14"))
+
+;; Claim a win for Storage while handing Alien the Rattle-best arm itself, so the
+;; values tie exactly and a win can't be honest whatever the recorded medians are.
+(def- dishonest-win ((doc (map str any))) -> (map str any)
+  (let* ((row (storage doc))
+         (best (j/jget-str row "rattle_best_arm" "")))
+    (with-storage doc (put (put row "status" "win") "alien" (get row best)))))
+
+;; Move Storage to a tie and move its tally count with it, keeping the document
+;; self-consistent so only the rendered badge is under test.
+(def- storage-tie ((doc (map str any))) -> (map str any)
+  (let* ((row (storage doc))
+         (was (j/jget-str row "status" ""))
+         (tally (awfy-tally doc))
+         (moved (if (equal was "tie")
+                  tally
+                  (put (put tally was (fx- (j/jget-int tally was 0) 1))
+                       "tie" (fx+ (j/jget-int tally "tie" 0) 1)))))
+    (with-awfy-tally (with-storage doc (put row "status" "tie")) moved)))
+
+;; Copy the checked-in cards into a fixture root, because --check there should mean
+;; what it means here: these results against these cards.
+(def- copy-cards ((root str) (dir str) (names (list str))) -> i64 !exec
+  (if (null names)
+    0
+    (let ((rel (cat "docs/assets/bench/lang/" (car names))))
+      (if (sh/cp-file (sh/path-join root rel) (sh/path-join dir rel))
+        (copy-cards root dir (cdr names))
+        (error (cat "rattle_bench_test: could not copy " rel))))))
+
+;; Build one private fixture root holding doc as its results.json plus the live cards.
+(def- make-root ((root str) (work str) (name str) (doc (map str any))) -> str (!io !fs !exec)
+  (let ((dir (sh/path-join work name)))
+    (sh/mkdir-p (sh/path-join dir "bench/rattle"))
+    (sh/mkdir-p (sh/path-join dir "docs/assets/bench/lang"))
+    (write-file (sh/path-join dir "bench/rattle/results.json") (j/encode doc))
+    (copy-cards root dir (list "rattle-awfy-light.svg" "rattle-awfy-dark.svg"
+                               "rattle-toolchain-light.svg" "rattle-toolchain-dark.svg"))
+    dir))
+
+;; Run the generator's --check against one mutated fixture and expect it to fail closed.
+(def- chart-fail ((runner str) (root str) (work str) (name str) (doc (map str any)) (label str) (fragment str)) -> i64 (!io !fs !exec)
+  (let ((dir (make-root root work name doc)))
+    (expect-fail label (run-aln runner root "bench/rattle/gen_charts.aln" (list "--root" dir "--check"))
+      fragment "[OK]")))
+
+;; A tied row has to render as a slate Tie in both themes, rather than folding into WIP.
+(def- chart-tie ((runner str) (root str) (work str) (doc (map str any))) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((dir (make-root root work "tie" (storage-tie doc)))
+         (r (run-aln runner root "bench/rattle/gen_charts.aln" (list "--root" dir)))
+         (cards (sh/path-join dir "docs/assets/bench/lang"))
+         (light (if (fx= (at r 0) 0) (read-file (sh/path-join cards "rattle-awfy-light.svg")) ""))
+         (dark (if (fx= (at r 0) 0) (read-file (sh/path-join cards "rattle-awfy-dark.svg")) "")))
+    (report "gen_charts renders a tied row as a slate Tie in both themes"
+      (and (fx= (at r 0) 0)
+           (s/contains light "fill=\"#475569\">Tie</text>")
+           (s/contains dark "fill=\"#94a3b8\">Tie</text>"))
+      r)))
+
+;; The live charts pass, and every dishonest or incomplete variant of the results stops the generator.
+(def- chart-cases ((runner str) (root str) (work str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((dec (j/decode (read-file (sh/path-join root "bench/rattle/results.json"))))
+         (doc (if (and (eq (car dec) 'ok) (mapp (cdr dec)))
+                (cdr dec)
+                (error "rattle_bench_test: bench/rattle/results.json does not decode")))
+         (tally (awfy-tally doc))
+         (live (run-aln runner root "bench/rattle/gen_charts.aln" (list "--root" root "--check"))))
+    (+ (report "gen_charts --check passes on the live results and cards"
+         (and (fx= (at live 0) 0) (s/contains (at live 1) "[OK] all 4 Alien vs Rattle SVG charts"))
+         live)
+       (chart-fail runner root work "unknown-status"
+         (with-storage doc (put (storage doc) "status" "leading"))
+         "gen_charts rejects an unknown status" "unknown status for Storage: leading")
+       (chart-fail runner root work "bad-tally"
+         (with-awfy-tally doc (put tally "total" (fx+ (j/jget-int tally "total" 0) 1)))
+         "gen_charts rejects a tally that does not add up" "inconsistent tally for awfy_14")
+       (chart-fail runner root work "dishonest-win"
+         (dishonest-win doc)
+         "gen_charts rejects a win whose Alien value is not lower" "status is win but Alien is not lower: Storage")
+       (chart-fail runner root work "missing-arm"
+         (with-storage doc (del (storage doc) "alien"))
+         "gen_charts rejects a row with a missing arm" "missing or non-positive alien median")
+       (chart-tie runner root work doc))))
+
+;; Run measure.aln over one /bin/sh child, pinned to no CPU and given no warmups.
+(def- run-measure ((runner str) (root str) (flags (list str)) (script str)) -> (tuple i64 str str) !exec
+  (run-aln runner root "bench/rattle/measure.aln"
+    (append (append (list "--warmup" "0" "--reps" "3") flags) (list "--" "/bin/sh" "-c" script))))
+
+;; True when this host can run the telemetry stages measure.aln insists on, since
+;; containers often refuse perf counters even where the tool itself is installed.
+(def- telemetry-ok? () -> bool !exec
+  (let* ((p (sh/exec-cmd (list "perf" "stat" "-x," "-e"
+                               "instructions,cycles,branches,branch-misses,L1-dcache-load-misses,cache-misses"
+                               "--" "/bin/sh" "-c" "exit 0") ""))
+         (tm (sh/exec-cmd (list "/usr/bin/time" "-v" "/bin/sh" "-c" "exit 0") "")))
+    (and (fx= (at p 0) 0) (fx= (at tm 0) 0))))
+
+;; A child that prints elapsed_us=12345 measures exactly 12.345 ms, and an explicit
+;; --bin counts the file it's given. Without one, a command found on PATH still runs.
+(def- measure-success ((runner str) (root str) (work str)) -> i64 (!io !fs !exec)
+  (let* ((bin (sh/path-join work "sized-binary"))
+         (_w (write-file bin (s/repeat "x" 123)))
+         (r (run-measure runner root (list "--parse-us" "elapsed_us" "--bin" bin) "echo elapsed_us=12345"))
+         (p (run-aln runner root "bench/rattle/measure.aln"
+              (list "--warmup" "0" "--reps" "1" "--parse-us" "elapsed_us"
+                    "--" "sh" "-c" "echo elapsed_us=12345"))))
+    (+ (report "measure reads elapsed_us=12345 as 12.345 ms and sizes --bin"
+         (and (fx= (at r 0) 0)
+              (s/contains (at r 1) "\"median_ms\":12.345")
+              (s/contains (at r 1) "\"min_ms\":12.345")
+              (s/contains (at r 1) "\"max_ms\":12.345")
+              (s/contains (at r 1) "\"raw_bytes\":123"))
+         r)
+       (report "measure still runs a PATH command with no --bin"
+         (and (fx= (at p 0) 0) (s/contains (at p 1) "\"median_ms\":12.345"))
+         p))))
+
+;; Every way a measurement can be untrustworthy ends in an error, never in a JSON row.
+(def- measure-failures ((runner str) (root str) (work str)) -> i64 (!io !exec)
+  (let ((missing (sh/path-join work "no-such-binary")))
+    (+ (expect-fail "measure rejects a timed run with no --parse-us key"
+         (run-measure runner root (list "--parse-us" "elapsed_us") "echo checksum=1")
+         "is missing or unparseable in timed-run stdout" "median_ms")
+       (expect-fail "measure rejects elapsed_us=12x"
+         (run-measure runner root (list "--parse-us" "elapsed_us") "echo elapsed_us=12x")
+         "is missing or unparseable in timed-run stdout" "median_ms")
+       (expect-fail "measure rejects elapsed_us=abc"
+         (run-measure runner root (list "--parse-us" "elapsed_us") "echo elapsed_us=abc")
+         "is missing or unparseable in timed-run stdout" "median_ms")
+       (expect-fail "measure rejects a child that exits non-zero"
+         (run-measure runner root (list "--parse-us" "elapsed_us") "echo elapsed_us=12345; exit 3")
+         "timed run failed rc=3" "median_ms")
+       (expect-fail "measure rejects a --bin path that does not exist"
+         (run-measure runner root (list "--parse-us" "elapsed_us" "--bin" missing) "echo elapsed_us=12345")
+         (cat "--bin " missing ": binary does not exist") "median_ms"))))
+
+;; One harness invocation with arguments it shouldn't accept, which mustn't run a pass.
+(def- harness-fail ((runner str) (root str) (name str) (usage str) (args (list str))) -> i64 (!io !exec)
+  (let ((r (run-aln runner root (cat "bench/rattle/harnesses/" name ".aln") args)))
+    (report (cat name " rejects " (string-join args " "))
+      (and (fx= (at r 0) 1) (s/contains (at r 1) usage) (not (s/contains (at r 1) "elapsed_us=")))
+      r)))
+
+;; The three no-argument harnesses reject a flag and a bare positional alike.
+(def- plain-harnesses ((runner str) (root str) (names (list str))) -> i64 (!io !exec)
+  (if (null names)
+    0
+    (let* ((name (car names))
+           (usage (cat "usage: " name " (no arguments)")))
+      (+ (harness-fail runner root name usage (list "--bogus"))
+         (harness-fail runner root name usage (list "42"))
+         (plain-harnesses runner root (cdr names))))))
+
+;; The vec harnesses take the one word "coupled", so a flag, a near miss and an extra word all fail.
+(def- vec-harnesses ((runner str) (root str) (names (list str))) -> i64 (!io !exec)
+  (if (null names)
+    0
+    (let* ((name (car names))
+           (usage (cat "usage: " name " [coupled]")))
+      (+ (harness-fail runner root name usage (list "--bogus"))
+         (harness-fail runner root name usage (list "coupledx"))
+         (harness-fail runner root name usage (list "coupled" "extra"))
+         (vec-harnesses runner root (cdr names))))))
+
+;; Entry point: find the checkout, run every case in private scratch, and say plainly whether one was skipped.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((sc (sh/getenv "ALIEN_SCRIPT_PATH"))
+         (root (or (if (null sc) nil (find-root (sh/dirname sc))) (find-root (sh/cwd)))))
+    (if (null root)
+      (progn (print-err "[FAIL] rattle_bench_test: could not find the checkout") 1)
+      (let* ((built (sh/path-join root "build/alien-run"))
+             (runner (if (sh/exec-p built) built (or (sh/which "alien-run") "alien-run")))
+             (telemetry (telemetry-ok?))
+             (fails (sh/with-temp-dir "rattle-bench"
+                      (lambda ((work str)) -> i64
+                        (+ (chart-cases runner root work)
+                           (measure-failures runner root work)
+                           (if telemetry
+                             (measure-success runner root work)
+                             (progn
+                               (print "[SKIP] measure --parse-us success: perf stat or /usr/bin/time not usable")
+                               0))
+                           (plain-harnesses runner root (list "fib42" "hashmap_u64" "json_xlang"))
+                           (vec-harnesses runner root (list "vec_f64_scalar" "vec_f64_simd")))))))
+        (cond
+          ((fx> fails 0)
+           (progn (print (cat "[FAIL] rattle_bench_test: " (str fails) " FAILED")) 1))
+          (telemetry (progn (print "[PASS] rattle_bench_test: ALL PASSED") 0))
+          (t (progn (print "[PASS] rattle_bench_test: PASSED-WITH-SKIPS") 0)))))))

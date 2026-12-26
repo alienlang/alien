@@ -8,7 +8,7 @@
 ;;; peak_rss_kib, raw_bytes, stripped_bytes, text_bytes, and stdout_first_line.
 ;;; The runner fails closed and prints no JSON when any warmup, timed, perf stat or /usr/bin/time run exits non-zero.
 ;;; A requested --parse-us key must appear in every timed run as KEY=<unsigned decimal microseconds>. A missing key
-;;; or a malformed value is an error, never a quiet fall back to wall time.
+;;; or a malformed value is an error, never a quiet fall back to wall time. An explicit --bin path must exist too.
 
 (import sh :as sh)
 (import str :as s)
@@ -284,6 +284,15 @@
      (parse-cli (cdr (cdr args)) pin w reps parse-us (cli-text "--bin" (flag-value args))))
     (t (error (cat "unknown arg: " (car args) " (expected --pin, --warmup, --reps, --parse-us, --bin or -- CMD)")))))
 
+;; Return a binary's size in bytes. A command found on PATH may not be sizeable as written, so that case keeps
+;; the -1 telemetry, but an explicit --bin path that does not exist is a typo and stops the measurement.
+(def- bin-size ((bin str) (explicit bool)) -> i64 !fs-ro
+  (let ((sz (sh/file-size bin)))
+    (cond
+      ((not (null sz)) sz)
+      (explicit (error (cat "--bin " bin ": binary does not exist")))
+      (t -1))))
+
 ;; Entry point for pinned measurement + perf stat + RSS + binary size telemetry.
 (def xa-cli-main () -> i64 (!io !fs !exec)
   (let* ((p (parse-cli (cdr (sys-argv)) "" 2 7 "" ""))
@@ -294,7 +303,9 @@
          (bin-opt (nth 4 p))
          (cmd (nth 5 p))
          (bin (if (fx> (len bin-opt) 0) bin-opt (car cmd)))
-         (pinned (if (fx> (len pin) 0) (cons "taskset" (cons "-c" (cons pin cmd))) cmd)))
+         (pinned (if (fx> (len pin) 0) (cons "taskset" (cons "-c" (cons pin cmd))) cmd))
+         ;; Check --bin before any run, so a typo costs nothing, and again when sizing below.
+         (_bin-ok (bin-size bin (fx> (len bin-opt) 0))))
     (run-warmups pinned warmup)
     (let* ((res (run-timed-loop pinned reps parse-us nil ""))
            (samples (sort-f64 (nth 0 res)))
@@ -324,7 +335,7 @@
            (time-cmd (if (fx> (len pin) 0) (cons "taskset" (cons "-c" (cons pin time-base))) time-base))
            (tr (checked-run "/usr/bin/time run" (sh/exec-cmd time-cmd "")))
            (rss (parse-rss-kib (at tr 2)))
-           (raw-sz (let ((s0 (sh/file-size bin))) (if (null s0) -1 s0)))
+           (raw-sz (bin-size bin (fx> (len bin-opt) 0)))
            (str-sz (measure-stripped bin raw-sz))
            (txt-sz (parse-text-bytes bin)))
       (print (cat "{\"median_ms\":" (fmt3 med-ms)
