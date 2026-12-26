@@ -258,6 +258,16 @@ typedef struct AtVramStats {
     double   graph_capture_ms;
 } AtVramStats;
 
+/* The freestanding arena leaves hard-code these layouts, so the public header pins them. */
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+_Static_assert(sizeof(AtConfig) == 176u && offsetof(AtConfig, mode) == 8u && offsetof(AtConfig, rope_orig_max_pos) == 104u &&
+               offsetof(AtConfig, lora_alpha) == 108u && offsetof(AtConfig, vram_budget_bytes) == 168u, "AtConfig ABI pin");
+_Static_assert(sizeof(AtArenaPlan) == 1136u && offsetof(AtArenaPlan, n_decay_elems) == 8u && offsetof(AtArenaPlan, off_w_base) == 40u &&
+               offsetof(AtArenaPlan, off_work) == 232u && offsetof(AtArenaPlan, layer_bufs) == 248u &&
+               offsetof(AtArenaPlan, head_bufs) == 1016u && offsetof(AtArenaPlan, off_w_fp8) == 1064u &&
+               offsetof(AtArenaPlan, total_slab_bytes) == 1128u, "AtArenaPlan ABI pin");
+#endif
+
 /* Core C-ABI v1 engine functions */
 int32_t at_compute_plan(const AtConfig *cfg, AtArenaPlan *out_plan);
 int32_t at_engine_create(const AtConfig *cfg, const AtArenaPlan *plan, AtEngine **out_eng);
