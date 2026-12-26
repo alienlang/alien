@@ -314,6 +314,196 @@
       (assert-equal "sjson accepts [1234.5]" t (and (eq (car r1234) 'ok) (equal (at (cdr r1234) 0) 1234.5)))
       (assert-equal "sjson accepts [1.2e3]" t (and (eq (car r12e) 'ok) (equal (at (cdr r12e) 0) 1200.0))))))
 
+;; Builds a 6-element homogeneous shaped object array exercising a given key name and values.
+(def- shaped-arr6 ((k str)) -> str
+  (let ((row (cat "{\"" k "\":1,\"mid\":\"ok\",\"sub\":{\"x\":2,\"y\":-3.076121},\"arr\":[{\"p\":1.25,\"q\":9}],\"e\":[],\"b\":true,\"f\":false,\"n\":null}")))
+    (cat "[" row "," row "," row "," row "," row "," row "]")))
+
+;; Verifies shaped parsing across all key-literal length classes (ll=4..68), boundary buffer sizes, transitions, and errors.
+(def- test-shaped-parse-adversarial () (!io !try)
+  (progn
+    ;; Key lengths 0,1,2,3,4,5,6,7,8,9,10,11,12,15,16,31,32,64 -> literal lengths 4..68 (u32, u56, ll==7, >14 span-eq).
+    (let ((ks (list "" "a" "ab" "abc" "abcd" "abcde" "abcdef" "abcdefg" "abcdefgh"
+                    "abcdefghi" "abcdefghij" "abcdefghijk" "abcdefghijkl"
+                    "0123456789abcde" "0123456789abcdef"
+                    "0123456789abcdef0123456789abcde" "0123456789abcdef0123456789abcdef"
+                    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")))
+      (test-shaped-key-lens ks))
+    ;; Boundary buffer sizes 0, 1, 7, 8, 15, 16, 31, 32, 64 (valid & invalid JSON).
+    (assert-equal "buf len 0 rejected" nil (car (json/parse "")))
+    (assert-equal "buf len 1 digit" t (and (car (json/parse "7")) (equal (cdr (json/parse "7")) 7)))
+    (assert-equal "buf len 7 obj" "{\"a\":1}" (json/stringify (cdr (json/parse "{\"a\":1}"))))
+    (assert-equal "buf len 8 str" "\"123456\"" (json/stringify (cdr (json/parse "\"123456\""))))
+    (assert-equal "buf len 15 arr" "[1,2,3,4,5,6,7]" (json/stringify (cdr (json/parse "[1,2,3,4,5,6,7]"))))
+    (assert-equal "buf len 16 obj" "{\"abcdefghi\":12}" (json/stringify (cdr (json/parse "{\"abcdefghi\":12}"))))
+    (let* ((s31 (cat "\"" (sub "0123456789abcdef0123456789abcde" 0 29) "\""))
+           (s32 (cat "\"" (sub "0123456789abcdef0123456789abcdef" 0 30) "\""))
+           (s64 (cat "\"" (sub "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef" 0 62) "\"")))
+      (assert-equal "buf len 31" s31 (json/stringify (cdr (json/parse s31))))
+      (assert-equal "buf len 32" s32 (json/stringify (cdr (json/parse s32))))
+      (assert-equal "buf len 64" s64 (json/stringify (cdr (json/parse s64)))))
+    ;; Mid-array transitions: reordered keys, extra key, missing key, whitespace, escaped key.
+    (let* ((base4 "{\"a\":1,\"b\":2},{\"a\":3,\"b\":4},{\"a\":5,\"b\":6},{\"a\":7,\"b\":8},")
+           (reord (json/parse (cat "[" base4 "{\"b\":10,\"a\":9}]")))
+           (extra (json/parse (cat "[" base4 "{\"a\":9,\"b\":10,\"c\":11}]")))
+           (miss (json/parse (cat "[" base4 "{\"a\":9}]")))
+           (wsp (json/parse (cat "[" base4 "{\"a\" : 9 , \"b\" : 10 } ]")))
+           (esck (json/parse (cat "[" base4 "{\"\\u0061\":9,\"b\":10}]"))))
+      (assert-equal "shaped->reordered" t (and (car reord) (equal (get (at (cdr reord) 4) "a") 9) (equal (get (at (cdr reord) 4) "b") 10)))
+      (assert-equal "shaped->extra" t (and (car extra) (equal (get (at (cdr extra) 4) "c") 11)))
+      (assert-equal "shaped->missing" t (and (car miss) (equal (len (at (cdr miss) 4)) 1)))
+      (assert-equal "shaped->whitespace" t (and (car wsp) (equal (get (at (cdr wsp) 4) "b") 10)))
+      (assert-equal "shaped->escaped key" t (and (car esck) (equal (get (at (cdr esck) 4) "a") 9))))
+    ;; parse-unique duplicate key parity on shaped prefix + trailing duplicate or escaped duplicate.
+    (let ((base4 "{\"a\":1,\"b\":2},{\"a\":3,\"b\":4},{\"a\":5,\"b\":6},{\"a\":7,\"b\":8},"))
+      (assert-equal "unique shaped valid" t (car (json/parse-unique (cat "[" base4 "{\"a\":9,\"b\":10}]"))))
+      (assert-equal "unique shaped dup trailing" nil (car (json/parse-unique (cat "[" base4 "{\"a\":9,\"b\":10,\"a\":11}]"))))
+      (assert-equal "unique shaped dup escaped" nil (car (json/parse-unique (cat "[" base4 "{\"a\":9,\"\\u0061\":10}]"))))
+      (assert-equal "unique shaped dup in elem0" nil (car (json/parse-unique "[{\"a\":1,\"a\":2},{\"a\":3,\"a\":4},{\"a\":5,\"a\":6},{\"a\":7,\"a\":8}]")))
+      (let ((pdup (json/parse "[{\"a\":1,\"a\":2},{\"a\":3,\"a\":4},{\"a\":5,\"a\":6},{\"a\":7,\"a\":8}]")))
+        (assert-equal "non-unique dup in elem0 last-wins" t
+          (and (car pdup) (equal (get (at (cdr pdup) 0) "a") 2) (equal (get (at (cdr pdup) 3) "a") 8)))))
+    ;; Malformed inputs mid-shaped-object must fail cleanly with nil.
+    (let ((base4 "{\"a\":1,\"b\":2},{\"a\":3,\"b\":4},{\"a\":5,\"b\":6},{\"a\":7,\"b\":8},"))
+      (assert-equal "malformed truncated after key" nil (car (json/parse (cat "[" base4 "{\"a\":"))))
+      (assert-equal "malformed leading zero" nil (car (json/parse (cat "[" base4 "{\"a\":01,\"b\":2}]"))))
+      (assert-equal "malformed trailing dot" nil (car (json/parse (cat "[" base4 "{\"a\":1.,\"b\":2}]"))))
+      (assert-equal "malformed empty exp" nil (car (json/parse (cat "[" base4 "{\"a\":1e,\"b\":2}]"))))
+      (assert-equal "malformed lone minus" nil (car (json/parse (cat "[" base4 "{\"a\":-,\"b\":2}]"))))
+      (assert-equal "malformed trailing comma" nil (car (json/parse (cat "[" base4 "{\"a\":1,\"b\":2,}]"))))
+      (assert-equal "malformed unpaired high surrogate" nil (car (json/parse (cat "[" base4 "{\"a\":\"\\uD800\",\"b\":2}]"))))
+      (assert-equal "malformed unpaired low surrogate" nil (car (json/parse (cat "[" base4 "{\"a\":\"\\uDC00\",\"b\":2}]"))))
+      (assert-equal "malformed raw invalid utf8" nil (car (json/parse (cat "[" base4 "{\"a\":\"" (bytes-byte 255) "\",\"b\":2}]"))))
+      (assert-equal "malformed raw ctrl char" nil (car (json/parse (cat "[" base4 "{\"a\":\"" (bytes-byte 7) "\",\"b\":2}]"))))
+      (assert-equal "malformed ctrl char after colon" nil (car (json/parse (cat "[" base4 "{\"a\":" (bytes-byte 7) "1,\"b\":2}]")))))
+    ;; Depth-capped shaped array tests: cap 2/4 (deep VM) + cap 118/119 (starts in shaped parser, hands off to deep VM).
+    (let* ((d4 (shaped-arr6 "k"))
+           (nest116 (cat (repeat-str "[" 116) "1" (repeat-str "]" 116)))
+           (nest117 (cat (repeat-str "[" 117) "1" (repeat-str "]" 117)))
+           (r116 (cat "{\"a\":1,\"d\":" nest116 "}"))
+           (r117 (cat "{\"a\":1,\"d\":" nest117 "}"))
+           (doc118 (cat "[" r116 "," r116 "," r116 "," r116 "," r116 "," r116 "]"))
+           (doc119 (cat "[" r116 "," r117 "," r116 "," r116 "," r116 "," r116 "]")))
+      (assert-equal "parse-capped 2 rejects depth-4 shaped" nil (car (json/parse-capped d4 2)))
+      (assert-equal "parse-capped 4 accepts depth-4 shaped" t (car (json/parse-capped d4 4)))
+      (assert-equal "parse-capped 118 shaped->deep accepts shaped-arr6" t (car (json/parse-capped d4 118)))
+      (assert-equal "parse-capped 119 shaped->deep accepts shaped-arr6" t (car (json/parse-capped d4 119)))
+      (assert-equal "parse-capped 118 shaped->deep accepts exact depth-118" t (car (json/parse-capped doc118 118)))
+      (assert-equal "parse-capped 118 shaped->deep rejects depth-119 elem1" nil (car (json/parse-capped doc119 118)))
+      (assert-equal "parse-capped 119 shaped->deep accepts depth-119 elem1" t (car (json/parse-capped doc119 119))))))
+
+;; Repeats string s n times (strictly tail-recursive helper for depth tests).
+(def- repeat-str-go ((s str) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (repeat-str-go s (fx- n 1) (strbuf-push-str! sb s))))
+
+;; Returns s repeated n times.
+(def- repeat-str ((s str) (n i64)) -> str (repeat-str-go s n (strbuf-new (fx* (len s) (if (fx> n 0) n 1)))))
+
+;; Verifies whitespace (space, tab, LF, CR) after ':' in shaped elements across idx=0, idx>0, nested obj/arr, unique, range, and L1 end guard.
+(def- test-shaped-ws-and-deep-tail () (!io !try)
+  (let* ((w0 (json/parse "[{\"a\":1},{\"a\": 2},{\"a\": 3},{\"a\": 4}]"))
+         (w1 (json/parse "[{\"a\":1,\"b\":2},{\"a\":1,\"b\": 2},{\"a\":1,\"b\":2},{\"a\":1,\"b\":2},{\"a\":1,\"b\":2}]"))
+         (wt (json/parse "[{\"a\":1,\"b\":2},{\"a\":\t3,\"b\":\n4},{\"a\":\r5,\"b\": \t\r\n6},{\"a\":7,\"b\":8}]"))
+         (wn-row "{\"a\":1,\"sub\":{\"x\":2,\"y\":3},\"arr\":[{\"p\":4,\"q\":5}]}")
+         (wn-ws "{\"a\": 1,\"sub\":{\"x\":\t2,\"y\":\n3},\"arr\":[{\"p\":\r4,\"q\": 5}]}")
+         (wn (json/parse (cat "[" wn-row "," wn-row "," wn-ws "," wn-row "," wn-row "]")))
+         (wu-ok (json/parse-unique "[{\"a\":1,\"b\":2},{\"a\": 3,\"b\":\t4},{\"a\":\n5,\"b\":\r6},{\"a\":7,\"b\":8}]"))
+         (wu-dup (json/parse-unique "[{\"a\":1,\"b\":2},{\"a\": 3,\"b\": 4,\"a\": 5},{\"a\":7,\"b\":8},{\"a\":9,\"b\":10}]"))
+         (rsrc (cat "XX[{\"a\":1,\"b\":2},{\"a\": 3,\"b\":\t4},{\"a\":\n5,\"b\":\r6},{\"a\":7,\"b\":8}]YY"))
+         (wr (json/parse-range rsrc 2 (fx- (len rsrc) 2)))
+         ;; L1 logical-end guard: pad whitespace after elem 0 comma so n - nk0 > 3*(nk0 - i) learns shape,
+         ;; then cut n mid-literal inside elem 1 while backing buffer holds matching bytes past n.
+         (l1-buf (cat "[{\"longkeyname\":1}," (repeat-str " " 50) "{\"longkeyname\":2},{\"longkeyname\":3}]"))
+         (l1-cut (json/parse-range l1-buf 0 76))
+         (l1-cut2 (json/parse-range l1-buf 0 84))
+         ;; M1 ht>=1 array fallback: elem 0 has ht=1 array elem shape, elem 1 starts array with non-object scalar 0.
+         (m1-short "[{\"a\":[{\"b\":{\"c\":0}}]},{\"a\":[0,{\"b\":{\"c\":0}}]}]")
+         (m1-shaped "[{\"a\":[{\"b\":{\"c\":0}}]},{\"a\":[0,{\"b\":{\"c\":0}}]},{\"a\":[{\"b\":{\"c\":1}}]},{\"a\":[{\"b\":{\"c\":2}}]},{\"a\":[{\"b\":{\"c\":3}}]},{\"a\":[{\"b\":{\"c\":4}}]}]")
+         (m1-p1 (json/parse m1-short))
+         (m1-p2 (json/parse m1-shaped))
+         ;; Deep height-3/4 shaped array exercising SFObj + SFArr + parse-shaped-ret + copy-shape-map (idx > 0 + nested arrays).
+         (d-row "{\"k\":1,\"h2\":{\"m\":2,\"h1\":{\"n\":3,\"h0\":{\"z\":4}},\"ha\":[{\"u\":5,\"h0\":{\"z\":6}},{\"u\":7,\"h0\":{\"z\":8}}]}}")
+         (d-ws  "{\"k\": 1,\"h2\":{\"m\":\t2,\"h1\":{\"n\":\n3,\"h0\":{\"z\":\r4}},\"ha\":[{\"u\": 5,\"h0\":{\"z\": 6}},42,{\"u\":\t7,\"h0\":{\"z\":\n8}}]}}")
+         (d-pr (json/parse (cat "[" d-row "," d-row "," d-row "," d-ws "," d-row "]"))))
+    (progn
+      (assert-equal "ws after colon idx=0" "[{\"a\":1},{\"a\":2},{\"a\":3},{\"a\":4}]"
+        (if (car w0) (json/stringify (cdr w0)) "ERR"))
+      (assert-equal "ws after colon idx>0" "[{\"a\":1,\"b\":2},{\"a\":1,\"b\":2},{\"a\":1,\"b\":2},{\"a\":1,\"b\":2},{\"a\":1,\"b\":2}]"
+        (if (car w1) (json/stringify (cdr w1)) "ERR"))
+      (assert-equal "ws tab/lf/cr after colon" "[{\"a\":1,\"b\":2},{\"a\":3,\"b\":4},{\"a\":5,\"b\":6},{\"a\":7,\"b\":8}]"
+        (if (car wt) (json/stringify (cdr wt)) "ERR"))
+      (assert-equal "ws nested shaped obj+arr" t
+        (and (car wn)
+             (equal (get (get (at (cdr wn) 2) "sub") "x") 2)
+             (equal (get (get (at (cdr wn) 2) "sub") "y") 3)
+             (equal (get (at (get (at (cdr wn) 2) "arr") 0) "p") 4)
+             (equal (get (at (get (at (cdr wn) 2) "arr") 0) "q") 5)))
+      (assert-equal "ws parse-unique valid" t (and (car wu-ok) (equal (get (at (cdr wu-ok) 2) "b") 6)))
+      (assert-equal "ws parse-unique dup rejected" nil (car wu-dup))
+      (assert-equal "ws parse-range sub-slice" "[{\"a\":1,\"b\":2},{\"a\":3,\"b\":4},{\"a\":5,\"b\":6},{\"a\":7,\"b\":8}]"
+        (if (car wr) (json/stringify (cdr wr)) "ERR"))
+      (assert-equal "L1 parse-range truncated mid-literal rejected" nil (car l1-cut))
+      (assert-equal "L1 parse-range truncated after colon rejected" nil (car l1-cut2))
+      (assert-equal "M1 ht>=1 array fallback short roundtrip" m1-short (if (car m1-p1) (json/stringify (cdr m1-p1)) "ERR"))
+      (assert-equal "M1 ht>=1 array fallback shaped roundtrip" m1-shaped (if (car m1-p2) (json/stringify (cdr m1-p2)) "ERR"))
+      (assert-equal "height-3/4 shaped SFObj+SFArr+ws+hetero" t
+        (and (car d-pr)
+             (equal (get (get (get (get (at (cdr d-pr) 3) "h2") "h1") "h0") "z") 4)
+             (equal (at (get (get (at (cdr d-pr) 3) "h2") "ha") 1) 42)
+             (equal (get (get (at (get (get (at (cdr d-pr) 3) "h2") "ha") 2) "h0") "z") 8))))))
+
+;; Loops over key list testing full parse + stringify parity on 6-element shaped arrays.
+(def- test-shaped-key-lens ((ks (list str))) (!io !try)
+  (if (null ks) nil
+    (let* ((k (car ks)) (doc (shaped-arr6 k)) (pr (json/parse doc)))
+      (progn
+        (assert-equal (cat "shaped parse keylen " (str (len k))) t (car pr))
+        (assert-equal (cat "shaped key value keylen " (str (len k))) 1 (get (at (cdr pr) 5) k))
+        (assert-equal (cat "shaped nested arr keylen " (str (len k))) 9 (get (at (get (at (cdr pr) 5) "arr") 0) "q"))
+        (assert-equal (cat "shaped roundtrip keylen " (str (len k))) (json/stringify (cdr pr)) (json/stringify (cdr (json/parse (json/stringify (cdr pr))))))
+        (test-shaped-key-lens (cdr ks))))))
+
+;; Verifies exact zero-idiv push-frac6!/push-frac-tail! float formatting and SWAR scan-int-fast integer boundaries.
+(def- test-float-int-boundaries () (!io !try)
+  (let* ((doc (cat "[0,1,9,10,99,100,999,1000,9999,10000,99999,100000,1234567,12345678,1234567890,123456789012345678,"
+                   "-1,-9999,-1234567890,"
+                   "0.01,0.1,1.05,1.1,1.12,1.123,1.1234,1.12345,1.123456,1.000001,1.00001,1.0001,1.001,"
+                   "999.999999,-16.076121,26.484293,7855.09,8465.2,0.009999,0.5,"
+                   "\"\\b\\f\\n\\r\\t\\\"\\\\\\u0001\"]"))
+         (pr (json/parse doc))
+         (u8-src "\"\\u00e9\\u65e5\\u672c\\uD83D\\uDE00\"")
+         (u8-pr (json/parse u8-src))
+         (u8-rt (json/parse (json/stringify (cdr u8-pr)))))
+    (assert-equal "float/int/esc boundary parse ok" t (car pr))
+    (assert-equal "float/int/esc boundary exact stringify" doc (json/stringify (cdr pr)))
+    (assert-equal "utf8 surrogate pair roundtrip" t (and (car u8-pr) (car u8-rt) (equal (cdr u8-pr) (cdr u8-rt))))))
+
+;; Builds a 32-key nested object string exercising wide shallow learn-shape-vm LFObj transitions.
+(def- build-wide-obj ((i i64) (sb !strbuf)) -> str
+  (if (fx>= i 32)
+    (strbuf-to-str (strbuf-push-byte! sb 125))
+    (build-wide-obj (fx+ i 1)
+      (strbuf-push-str!
+        (if (fx= i 0) (strbuf-push-byte! sb 123) (strbuf-push-byte! sb 44))
+        (cat "\"k" (str i) "\":{\"x\":{\"y\":" (str i) "}}")))))
+
+;; Verifies O(1) Wasm call stack on 5000-element ht>=1 nested array (parse-shaped-vm) and 32-key nested learner (learn-shape-vm).
+(def- test-wide-shallow-wasm () (!io !try)
+  (let* ((item "{\"b\":{\"c\":0}}")
+         (big-arr (cat "[" item (repeat-str (cat "," item) 4999) "]"))
+         (wide-arr-doc (cat "[{\"a\":[" item "]},{\"a\":" big-arr "}]"))
+         (pr-arr (json/parse wide-arr-doc))
+         (wobj (build-wide-obj 0 (strbuf-new 1024)))
+         (wide-obj-doc (cat "[" wobj "," wobj "," wobj "," wobj "," wobj "]"))
+         (pr-obj (json/parse wide-obj-doc)))
+    (progn
+      (assert-equal "wide shallow 5000-elem nested array ok" t (car pr-arr))
+      (assert-equal "wide shallow 5000-elem nested array len" 5000 (len (get (at (cdr pr-arr) 1) "a")))
+      (assert-equal "wide shallow 5000-elem last item c=0" 0 (get (get (at (get (at (cdr pr-arr) 1) "a") 4999) "b") "c"))
+      (assert-equal "wide shallow 32-key learner ok" t (car pr-obj))
+      (assert-equal "wide shallow 32-key learner len" 5 (len (cdr pr-obj)))
+      (assert-equal "wide shallow 32-key learner k31.x.y" 31 (get (get (get (at (cdr pr-obj) 4) "k31") "x") "y")))))
+
 ;; Runs every regression and returns the success marker.
 (def main () (!io !try)
   (progn
@@ -323,4 +513,8 @@
     (test-parse-capped)
     (test-rfc8259-edges)
     (test-swar-u64-paths)
+    (test-shaped-parse-adversarial)
+    (test-shaped-ws-and-deep-tail)
+    (test-wide-shallow-wasm)
+    (test-float-int-boundaries)
     "ALL_TESTS_PASSED"))
