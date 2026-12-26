@@ -28,4 +28,5 @@
     (target "test-browser-macos" subset-covered-by:test-browser "Suite of the V18 Mac benchmark runner, run by gate 23 of make test-browser in CI")
     (target "test-lib-fast" subset-covered-by:test-lib "Fast -O2/GC64K subset of full sharded make test-lib invoked in CI")
     (target "test-mvc-fast" subset-covered-by:test-mvc "Fast -O2 subset of full make test-mvc invoked in CI")
+    (target "test-ml-w6" subset-covered-by:test-ml-cpu "Vision benchmark CLI suite run as a prerequisite of make test-ml-cpu in CI")
     (target "test-touch-kit" subset-covered-by:test-touch "Directly invoked as a sub-step of make test-touch in CI")))

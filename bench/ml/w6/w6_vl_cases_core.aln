@@ -1,0 +1,587 @@
+;;; Pure CLI, case generation, JSON output and Linux procfs parsers (--caps none).
+(module w6_vl_cases_core
+  (import w6_vl_cases_images :as images)
+  (import w6_vl_cases_model :as tok)
+  (import base64 :as b64)
+  (import png :as png)
+  (import image :as image)
+  (import json :as j)
+  (import result :as r)
+  (import unicode_utf8 :as u)
+  (import unicode :as unicode)
+  (import unicode_data_prop :as prop)
+  (import text.automata_limits :as lim)
+  (import text.automata_trie :as tr)
+  (export Command Bad Help Render Decode parse-args help-text path-valid? path-parts
+    dir-path-valid? dir-path-parts
+    parse-fsize-limit effective-fsize parse-fdinfo output-admits? parse-proc-stat
+    Fixture fixture-id fixture-width fixture-height fixtures file-name fixture-bytes
+    Rendered rendered-manifest rendered-summary render-spec decode-report)
+
+  ;; Rejects the bytes the native filesystem boundary must not interpret as path text.
+  (def- clean-bytes? ((s str) (i i64) (n i64)) -> bool
+    (or (fx= i n)
+        (let ((b (byte s i)))
+          (and (fx>= b 32) (not (fx= b 127)) (clean-bytes? s (fx+ i 1) n)))))
+
+  ;; Finds the last path separator without splitting the path first.
+  (def- last-slash ((p str) (i i64)) -> i64
+    (cond ((fx< i 0) -1) ((fx= (byte p i) 47) i) (t (last-slash p (fx- i 1)))))
+
+  ;; Validates the whole path and rejects a missing, dot, or dot-dot leaf.
+  (def path-valid? ((p str)) -> bool
+    (let ((n (len p)))
+      (and (fx> n 0) (not (fx= (byte p (fx- n 1)) 47)) (clean-bytes? p 0 n) (fx= (u/valid-to p 0 n) n)
+           (let ((leaf (sub p (fx+ (last-slash p (fx- n 1)) 1) n)))
+             (not (or (equal leaf ".") (equal leaf "..")))))))
+
+  ;; Splits only parent components, preserving the meaning of interior dot-dot.
+  (def- parents ((p str) (i i64) (end i64) (acc (list str))) -> (list str)
+    (if (fx>= i end) (reverse acc)
+      (let* ((next (bytes-find-byte-in p i end 47)) (j (if (fx< next 0) end next)) (seg (sub p i j)))
+        (parents p (fx+ j 1) end (if (or (fx= i j) (equal seg ".")) acc (cons seg acc))))))
+
+  ;; Returns (absolute?, parent components, leaf) for an already validated path.
+  (def path-parts ((p str)) -> (tuple bool (list str) str)
+    (let* ((n (len p)) (sl (last-slash p (fx- n 1))))
+      (vec (fx= (byte p 0) 47) (parents p 0 sl nil) (sub p (fx+ sl 1) n))))
+
+  ;; Validates a directory operand: accepts trailing '/', '.', and '..' (resolved via O_DIRECTORY|O_NOFOLLOW),
+  ;; while rejecting empty, control bytes, and invalid UTF-8.
+  (def dir-path-valid? ((p str)) -> bool
+    (let ((n (len p)))
+      (and (fx> n 0) (clean-bytes? p 0 n) (fx= (u/valid-to p 0 n) n))))
+
+  ;; Returns (absolute? . directory components) for an already validated directory operand.
+  (def dir-path-parts ((p str)) -> (pair bool (list str))
+    (cons (fx= (byte p 0) 47) (parents p 0 (len p) nil)))
+
+  ;; Procfs separators are horizontal ASCII whitespace, never CR.
+  (def- hspace? ((x i64)) -> bool (or (fx= x 9) (fx= x 32)))
+
+  ;; Advances to the next field or the end of the row.
+  (def- hskip ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (hspace? (byte s i))) (hskip s (fx+ i 1) n) i))
+
+  ;; Finds the exclusive end of one procfs field.
+  (def- word-end ((s str) (i i64) (n i64)) -> i64
+    (if (or (fx= i n) (hspace? (byte s i))) i (word-end s (fx+ i 1) n)))
+
+  ;; Accumulates with a bounded integer, including values wider than signed 64 bits.
+  (def- digits ((s str) (i i64) (n i64) (base i64) (max int) (v int)) -> (? int)
+    (if (fx= i n) v
+      (let* ((d (fx- (byte s i) 48)) (next (+ (* v base) d)))
+        (if (or (fx< d 0) (fx>= d base) (> next max)) nil (digits s (fx+ i 1) n base max next)))))
+
+  ;; Empty fields are not zero.
+  (def- uint ((s str) (i i64) (n i64) (base i64) (max int)) -> (? int)
+    (if (and (fx< i n) (fx<= (fx- n i) (if (fx= base 8) 32 20))) (digits s i n base max 0) nil))
+
+  ;; RLIM_INFINITY is printed as a word; the maximum finite bound is UINT64_MAX - 1.
+  (def- bound ((s str) (i i64) (n i64)) -> (? int)
+    (if (and (fx= (fx- n i) 9) (string-eq-at s i "unlimited")) -1
+      (uint s i n 10 18446744073709551614)))
+
+  ;; Reads both bounds, checks units and checks their unsigned ordering.
+  (def- size-line ((s str) (i i64) (n i64)) -> (? int)
+    (let* ((a (hskip s i n)) (b (word-end s a n)) (c (hskip s b n)) (d (word-end s c n))
+           (e (hskip s d n)) (f (word-end s e n)) (soft (bound s a b)) (hard (bound s c d)))
+      (if (and (fx> a i) (fx> c b) (fx> e d) (fx= (fx- f e) 5) (string-eq-at s e "bytes")
+               (fx= (hskip s f n) n) (not (null soft)) (not (null hard))
+               (or (= hard -1) (and (>= soft 0) (<= soft hard)))) soft nil)))
+
+  ;; Scans entire records to detect CR, unterminated lines, and indented or duplicate keys.
+  (def- limits-loop ((s str) (i i64) (got (? int))) -> (? int)
+    (if (fx= i (len s))
+      got
+      (let* ((n (bytes-find-byte s i 10))
+             (j (if (fx< n 0) i (hskip s i n))))
+        (cond
+          ((or (fx< n 0)
+             (fx>= (bytes-find-byte-in s i n 13) 0)
+             (fx>= (bytes-find-byte-in s i n 0) 0))
+           nil)
+          ((and (fx>= (fx- n j) 13) (string-eq-at s j "Max file size"))
+           (if (or (fx> j i) (not (null got))) nil
+             (let ((v (size-line s (fx+ j 13) n)))
+               (if (null v) nil (limits-loop s (fx+ n 1) v)))))
+          (t (limits-loop s (fx+ n 1) got))))))
+
+  ;; Returns nil for malformed procfs, -1 for infinity, or the original unsigned soft limit.
+  (def parse-fsize-limit ((s str)) -> (? int) (limits-loop s 0 nil))
+
+  ;; Linux compares the finite size limit as signed loff_t when admitting a write.
+  (def effective-fsize ((soft int)) -> int (if (> soft 9223372036854775807) 0 soft))
+
+  ;; Requires exactly one decimal position and one octal flags row in the Linux format.
+  (def- info-loop ((s str) (i i64) (pos (? int)) (flags (? int))) -> (? (pair int int))
+    (if (fx= i (len s))
+      (if (or (null pos) (null flags)) nil (cons pos flags))
+      (let* ((n (bytes-find-byte s i 10))
+             (j (if (fx< n 0) i (hskip s i n))))
+        (cond
+          ((or (fx< n 0)
+             (fx>= (bytes-find-byte-in s i n 13) 0)
+             (fx>= (bytes-find-byte-in s i n 0) 0))
+           nil)
+          ((string-eq-at s j "pos:")
+           (if (or (fx> j i) (not (null pos)) (not (string-eq-at s i "pos:\t"))) nil
+             (let ((v (uint s (fx+ i 5) n 10 9223372036854775807)))
+               (if (null v) nil (info-loop s (fx+ n 1) v flags)))))
+          ((string-eq-at s j "flags:")
+           (if (or (fx> j i) (not (null flags)) (not (string-eq-at s i "flags:\t"))) nil
+             (let ((v (uint s (fx+ i 7) n 8 4294967295)))
+               (if (null v) nil (info-loop s (fx+ n 1) pos v)))))
+          (t (info-loop s (fx+ n 1) pos flags))))))
+
+  ;; Returns (position . flags) or nil, even when fsize is unlimited.
+  (def parse-fdinfo ((s str)) -> (? (pair int int)) (info-loop s 0 nil nil))
+
+  ;; O_APPEND changes the start offset from the descriptor position to the file size.
+  (def output-admits? ((soft int) (info (pair int int)) (size int) (count i64)) -> bool
+    (let* ((lim (effective-fsize soft)) (append? (not (= (mod (/ (cdr info) 1024) 2) 0)))
+           (start (if append? size (car info))))
+      (and (fx>= count 0) (>= start 0) (<= (+ start count) 9223372036854775807)
+           (or (= lim -1) (<= (+ start count) lim)))))
+
+  ;; Searches from the end, since the kernel does not escape ')' or LF in comm.
+  (def- close-paren ((s str) (i i64)) -> i64
+    (cond ((fx< i 0) -1) ((fx= (byte s i) 41) i) (t (close-paren s (fx- i 1)))))
+
+  ;; Validates the numeric suffix after PPid. The kernel prints 48 more signed/unsigned fields.
+  (def- stat-tail? ((s str) (i i64) (n i64) (left i64)) -> bool
+    (if (fx= left 0) (fx= i n)
+      (and (fx< i n) (fx= (byte s i) 32)
+           (let* ((k (fx+ i 1)) (j (word-end s k n)) (neg (and (fx< k j) (fx= (byte s k) 45))))
+             (and (not (null (uint s (if neg (fx+ k 1) k) j 10 (if neg 9223372036854775808 18446744073709551615))))
+                  (stat-tail? s j n (fx- left 1)))))))
+
+  ;; Returns (pid, comm, ppid) from one complete Linux stat record; PPid can be zero in a PID namespace.
+  (def parse-proc-stat ((s str)) -> (? (tuple int str int))
+    (let* ((size (len s)) (n (fx- size 1)) (a (bytes-find-byte s 0 32)) (b (close-paren s n))
+           (c (fx+ b 4)))
+      (if (and (fx> a 0) (fx< c n) (fx>= b (fx+ a 2)) (fx= (byte s n) 10)
+               (string-eq-at s a " (") (fx= (byte s (fx+ b 1)) 32) (fx= (byte s (fx+ b 3)) 32)
+               (fx>= (bytes-find-byte "RSDZTtXxKWPI" 0 (byte s (fx+ b 2))) 0)
+               (fx< (bytes-find-byte s 0 0) 0))
+        (let* ((pid (uint s 0 a 10 2147483647)) (d (word-end s c n)) (ppid (uint s c d 10 2147483647)))
+          (if (and (not (null pid)) (> pid 0) (not (null ppid)) (stat-tail? s d n 48))
+            (vec pid (sub s (fx+ a 2) b) ppid) nil)) nil)))
+
+  ;; Maintains the legacy subcommands and default, with validation ahead of help.
+  (data Command (Bad (why str)) (Help (mode str)) (Render (model str) (out str) (cap int))
+    (Decode (model str) (cases str) (results str)))
+
+  ;; Documents the host-independent CLI rather than the retired Python implementation.
+  (def help-text ((mode str)) -> str
+    (cond ((equal mode "render")
+           "usage: w6_vl_cases.aln render --model-dir DIR --out-dir DIR [--max-new N]\n\nWrite six canonical PNG/RGB pairs and cases.json. Default --max-new: 160.\n")
+          ((equal mode "decode")
+           "usage: w6_vl_cases.aln decode --model-dir DIR --cases CASES.json --results RESULTS.json\n\nDecode generated answers and check the expected substrings.\n")
+          (t (cat (help-text "render") "\n" (help-text "decode")))))
+
+  ;; Unicode decimal digit runs consist of one or more adjacent sets of ten, in numeric order.
+  (def- digit-value ((cp i64) (distance i64)) -> i64
+    (if (fx= (prop/gc-of (fx- cp 1)) 13) (digit-value (fx- cp 1) (fx+ distance 1)) (fxmod distance 10)))
+
+  ;; Accepts Python's decimal digits and single underscores; only digits count against the conversion bound.
+  (def- cap-digits ((s str) (i i64) (n i64) (acc int) (after-digit bool) (left i64)) -> (? int)
+    (cond ((fx= i n) (if after-digit acc nil))
+          ((fx= left 0) nil)
+          (t
+           (let* ((d (u/dec s i n)) (cp (fxshr d 3)) (next (fx+ i (fxand d 7))))
+             (cond ((and (fx>= cp 48) (fx<= cp 57))
+                    (cap-digits s next n (+ (* acc 10) (fx- cp 48)) t (fx- left 1)))
+                   ((and (fx>= cp 128) (fx= (prop/gc-of cp) 13))
+                    (cap-digits s next n (+ (* acc 10) (digit-value cp 0)) t (fx- left 1)))
+                   ((and after-digit (fx= cp 95)) (cap-digits s next n acc nil left))
+                   (t nil))))))
+
+  ;; Python int() trims Unicode whitespace excluding ASCII information separators U+001C..U+001F.
+  (def- int-space? ((cp i64)) -> bool
+    (or (and (fx>= cp 9) (fx<= cp 13)) (fx= cp 32) (fx= cp 133)
+        (fx= cp 160) (fx= cp 5760) (and (fx>= cp 8192) (fx<= cp 8202)) (fx= cp 8232)
+        (fx= cp 8233) (fx= cp 8239) (fx= cp 8287) (fx= cp 12288)))
+
+  ;; Trims surrounding int()-compatible Unicode whitespace without allocating per code point.
+  (def- strip-int-scan ((s str) (i i64) (start i64) (end i64)) -> str
+    (if (fx= i (len s)) (if (fx< start 0) "" (sub s start end))
+      (let* ((d (u/dec s i (len s))) (j (fx+ i (fxand d 7))))
+        (if (int-space? (fxshr d 3)) (strip-int-scan s j start end)
+          (strip-int-scan s j (if (fx< start 0) i start) j)))))
+
+  ;; Matches Python argparse's separate-argument negative integer rule (^-\d+$, no underscores).
+  (def- neg-digits-only? ((s str) (i i64) (n i64)) -> bool
+    (if (fx= i n) t
+      (let* ((d (u/dec s i n)) (cp (fxshr d 3)) (next (fx+ i (fxand d 7))))
+        (and (fx> d 0)
+             (or (and (fx>= cp 48) (fx<= cp 57)) (and (fx>= cp 128) (fx= (prop/gc-of cp) 13)))
+             (neg-digits-only? s next n)))))
+
+  ;; Matches Python argparse's separate-argument negative integer rule: contains ASCII space, or matches ^-\d+\n?$.
+  (def- separate-neg-ok? ((v str)) -> bool
+    (let ((n (len v)))
+      (and (fx= (u/valid-to v 0 n) n)
+           (or (fx>= (bytes-find-byte v 0 32) 0)
+               (let ((end (if (and (fx> n 2) (fx= (byte v (fx- n 1)) 10)) (fx- n 1) n)))
+                 (neg-digits-only? v 1 end))))))
+
+  ;; Strips surrounding int()-compatible Unicode whitespace and checks an optional ASCII sign.
+  (def- parse-cap ((s str)) -> (? int)
+    (let* ((p (if (fx= (u/valid-to s 0 (len s)) (len s)) (strip-int-scan s 0 -1 0) "")) (n (len p)))
+      (if (fx= n 0) nil
+        (let* ((b (byte p 0)) (v (cap-digits p (if (or (fx= b 43) (fx= b 45)) 1 0) n 0 nil 4300)))
+          (if (and (not (null v)) (fx= b 45)) (- 0 v) v)))))
+
+  ;; Resolves the unambiguous long option abbreviations accepted by argparse.
+  (def- option ((a str) (opts (list str)) (found str)) -> str
+    (cond ((null opts) found)
+          ((equal a (car opts)) a)
+          ((string-eq-at (car opts) 0 a) (if (equal found "") (option a (cdr opts) (car opts)) ""))
+          (t (option a (cdr opts) found))))
+
+  ;; Performs all option and path validation before returning a help or execution request.
+  (def- scan ((mode str) (xs (list str)) (wants-help bool) (md str) (first str) (second str) (cap int)) -> Command
+    (if (null xs)
+      (cond (wants-help (Help mode)) ((equal mode "") (Bad "expected render or decode"))
+            ((or (equal md "") (equal first "") (and (equal mode "decode") (equal second "")))
+             (Bad "missing required options; see --help"))
+            ((equal mode "render") (Render md first cap)) (t (Decode md first second)))
+      (let* ((a (car xs))
+             (rest (cdr xs))
+             (eqi (bytes-find-byte a 0 61))
+             (name (if (fx< eqi 0) a (sub a 0 eqi)))
+             (opts (cond ((equal mode "render") (list "--help" "--model-dir" "--out-dir" "--max-new"))
+                         ((equal mode "decode") (list "--help" "--model-dir" "--cases" "--results"))
+                         (t (list "--help"))))
+             (key (if (and (fx> (len name) 2) (string-eq-at name 0 "--")) (option name opts "") "")))
+        (cond
+          ((and (fx< eqi 0) (or (equal name "-h") (equal key "--help"))) (scan mode rest t md first second cap))
+          ((and (equal mode "") (or (equal a "render") (equal a "decode"))) (scan a rest wants-help md first second cap))
+          ((or (equal key "") (equal key "--help")) (Bad "invalid option or mode; see --help"))
+          ((and (fx< eqi 0) (or (null rest) (string-eq-at (car rest) 0 "--") (equal (car rest) "-h")))
+           (Bad (cat "missing value for " key)))
+          (t
+           (let ((v (if (fx< eqi 0) (car rest) (sub a (fx+ eqi 1) (len a))))
+                 (tail (if (fx< eqi 0) (cdr rest) rest)))
+             (cond
+               ((equal key "--max-new")
+                (if (and (fx< eqi 0) (fx> (len v) 1) (fx= (byte v 0) 45) (not (separate-neg-ok? v)))
+                  (Bad "invalid --max-new")
+                  (let ((c (parse-cap v))) (if (null c) (Bad "invalid --max-new") (scan mode tail wants-help md first second c)))))
+               ((or (equal key "--model-dir") (equal key "--out-dir"))
+                (cond
+                  ((not (dir-path-valid? v))
+                   (Bad (cat "invalid path for " key)))
+                  ((equal key "--model-dir")
+                   (scan mode tail wants-help v first second cap))
+                  (t (scan mode tail wants-help md v second cap))))
+               ((not (path-valid? v)) (Bad (cat "invalid path for " key)))
+               ((equal key "--results") (scan mode tail wants-help md first v cap))
+               (t (scan mode tail wants-help md v second cap)))))))))
+
+  ;; Parses the arguments after argv[0]; no paths are opened while interpreting options.
+  (def parse-args ((args (list str))) -> Command (scan "" args nil "" "" "" 160))
+
+  ;; Fixed content shared by metadata, prompt generation and the pinned PNG snapshots.
+  (struct Fixture (index i64) (id str) (width i64) (height i64) (question str) (expect (list (list str))))
+
+  ;; Preserves the exact order, dimensions, questions and alternative groups of the six legacy fixtures.
+  (def fixtures () -> (list Fixture)
+    (list
+      (make-fixture 0 "ocr_passkey" 448 448 "Read the exact ACCESS CODE and SECTOR shown on this card. Reply in one short sentence."
+        '(("ORION-8472") ("NORDIC-9")))
+      (make-fixture 1 "bar_chart" 512 448 "Which bar is the tallest in this bar chart, and what is its exact numeric value? Reply concisely."
+        '(("Delta") ("85")))
+      (make-fixture 2 "shapes_count" 448 448 "Count the exact number of red circles, blue squares, and green triangles in this image. Reply concisely."
+        '(("3 red" "three red") ("2 blue" "two blue") ("1 green" "one green")))
+      (make-fixture 3 "code_snippet" 640 384 "Read the Python function in the image. What exact integer does compute(7) return? Show the brief calculation."
+        '(("52")))
+      (make-fixture 4 "data_table" 768 512 "From the table in this image, list the exact Q1, Q2, and Q3 values for Beta and compute their sum. Reply concisely."
+        '(("15") ("25") ("30") ("70")))
+      (make-fixture 5 "flowchart_math" 768 512
+        (cat "Follow the arrows from START through every connected box in order, applying each operation to the "
+             "running value (ignore any box that no arrow reaches). What number arrives at END? Show each "
+             "intermediate value briefly, then give the final number.") '(("144")))))
+
+  ;; Returns the original basename for a stageable PNG or RGB file.
+  (def file-name ((f Fixture) (ext str)) -> str
+    (cat "img_" (str (fixture-index f)) "_" (fixture-id f) "." ext))
+
+  ;; Unwraps a checked codec, turning any fixture-integrity error into a CLI error.
+  (def- (must a) ((v (r/Result a str))) -> a
+    (match v ((r/Ok x) x) ((r/Err e) (error e))))
+
+  ;; Derives the row-major RGB bytes from the exact pinned PNG stream, not a second copy of the raster.
+  (def fixture-bytes ((f Fixture)) -> (pair str str)
+    (let* ((raw (must (b64/base64-decode (images/image-base64 (fixture-index f)))))
+           (im (must (png/png-decode-image raw))) (pixels (image/image-bytes im))
+           (size (fx* 3 (fx* (fixture-width f) (fixture-height f)))))
+      (if (and (fx= (image/image-width im) (fixture-width f)) (fx= (image/image-height im) (fixture-height f))
+               (fx= (image/image-channels im) 3) (fx= (image/image-depth im) 8) (fx= (len pixels) size))
+        (cons raw (bytes-from-tvec pixels 0 size)) (error "canonical PNG has unexpected RGB geometry"))))
+
+  ;; Repeats a literal one time per merged vision token, preserving the template's byte boundaries.
+  (def- repeat-pad ((n i64) (out (list str))) -> (list str)
+    (if (fx= n 0) out (repeat-pad (fx- n 1) (cons "<|image_pad|>" out))))
+
+  ;; Emits one escaped UTF-16 code unit with lowercase hex, as json.dump's ensure_ascii does.
+  (def- hex-unit ((cp i64) (digits i64) (out !strbuf)) -> !strbuf
+    (if (fx< digits 0) out
+      (hex-unit cp (fx- digits 4) (strbuf-push-byte! out (byte "0123456789abcdef" (fxand (fxshr cp digits) 15))))))
+
+  ;; Converts non-ASCII scalars already checked by the CLI/JSON parser to JSON escapes.
+  (def- ascii-json ((s str) (i i64) (out !strbuf)) -> str
+    (if (fx= i (len s)) (strbuf-to-str out)
+      (let ((b (byte s i)))
+        (if (fx< b 127) (ascii-json s (fx+ i 1) (strbuf-push-byte! out b))
+          (let* ((d (u/dec s i (len s))) (cp (fxshr d 3)) ((pre !strbuf) (strbuf-push-str! out "\\u")))
+            (cond ((fx< d 0) (error "invalid UTF-8 in JSON string"))
+                  ((fx< cp 65536) (ascii-json s (fx+ i (fxand d 7)) (hex-unit cp 12 pre)))
+                  (t (let* ((p (fx- cp 65536)) ((high !strbuf) (hex-unit (fx+ 55296 (fxshr p 10)) 12 pre)))
+                       (ascii-json s (fx+ i (fxand d 7)) (hex-unit (fx+ 56320 (fxand p 1023)) 12 (strbuf-push-str! high "\\u")))))))))))
+
+  ;; Writes quoted JSON text, with Python's original ASCII-only wire format.
+  (def- json-string ((s str)) -> str
+    (let ((q (j/json-quote-str s))) (ascii-json q 0 (strbuf-new (len q)))))
+
+  ;; Formats one array without relying on hash-map iteration order.
+  (def- array-text ((xs (list str))) -> str (cat "[" (string-join xs ", ") "]"))
+
+  ;; Transforms a list without relying on the dynamic prelude or growing the stack.
+  (def- (map-list a b) ((f (fn (a) b !pure)) (xs (list a)) (acc (list b))) -> (list b)
+    (if (null xs) (reverse acc) (map-list f (cdr xs) (cons (funcall f (car xs)) acc))))
+
+  ;; Converts packed IDs once and verifies the actual image-token count.
+  (def- unpack ((packed str) (i i64) (pad i64) (remaining i64) (out (list str))) -> (list str)
+    (if (fx= i (len packed))
+      (if (fx= remaining 0) (reverse out) (error "tokenizer produced an incorrect image pad count"))
+      (let ((id (bytes-u32-at packed i)))
+        (unpack packed (fx+ i 4) pad (if (fx= id pad) (fx- remaining 1) remaining) (cons (str id) out)))))
+
+  ;; Serializes the legacy manifest entry and summary using the checkpoint's actual encoded prompt.
+  (def- case-spec ((f Fixture) (model tok/Tokenizer) (dir str) (cap int)) -> (pair str str)
+    (let* ((w (fixture-width f)) (h (fixture-height f)) (n (fx* (fx/ w 32) (fx/ h 32))) (q (fixture-question f))
+           (prompt (cat "<|im_start|>user\n<|vision_start|>" (string-join (repeat-pad n nil) "") "<|vision_end|>"
+                     q "<|im_end|>\n<|im_start|>assistant\n"))
+           (ids (unpack (tok/prompt-ids model prompt) 0 (tok/marker-id model "<|image_pad|>") n nil))
+           (prefix (if (or (equal dir "/") (equal dir "//")) dir (cat dir "/"))))
+      (cons (cat "{\"id\": " (json-string (fixture-id f)) ", \"rgb\": " (json-string (cat prefix (file-name f "rgb")))
+                 ", \"png\": " (json-string (cat prefix (file-name f "png"))) ", \"width\": " (str w) ", \"height\": " (str h)
+                 ", \"question\": " (json-string q) ", \"prompt_ids\": " (array-text ids) ", \"max_new\": " (str cap)
+                 ", \"expect\": " (array-text (map-list (lambda ((g (list str))) -> str (array-text (map-list json-string g nil))) (fixture-expect f) nil)) "}")
+            (cat (fixture-id f) ": " (str w) "x" (str h) " prompt_tokens=" (str (length ids)) "\n"))))
+
+  ;; The manifest and stdout are generated together so they cannot disagree about counts.
+  (struct Rendered (manifest str) (summary str))
+
+  ;; Builds manifest and summary without filesystem or environment dependencies.
+  (def render-spec ((model tok/Tokenizer) (dir str) (cap int)) -> Rendered
+    (let ((spec (map-list (lambda ((f Fixture)) -> (pair str str) (case-spec f model dir cap)) (fixtures) nil)))
+      (make-rendered
+        (cat "{\"cases\": " (array-text (map-list (lambda ((p (pair str str))) -> str (car p)) spec nil))
+             ", \"stop_ids\": [" (str (tok/marker-id model "<|im_end|>")) ", " (str (tok/marker-id model "<|endoftext|>")) "]}")
+        (string-join (map-list (lambda ((p (pair str str))) -> str (cdr p)) spec nil) ""))))
+
+  ;; Narrows a value only after checking its JSON tag, without a coercion.
+  (def- (narrow a b) ((x a)) -> b (let ((k 1)) (vec-ref (vec 0 x) k)))
+
+  ;; Reads a required typed JSON string field.
+  (def- (text a) ((x a)) -> str (if (stringp x) (str x) (error "expected JSON string")))
+
+  ;; Reads a required typed JSON integer field.
+  (def- (integer a) ((x a)) -> int (if (integerp x) (narrow x) (error "expected JSON integer")))
+
+  ;; Reads a required typed JSON object field.
+  (def- (obj a) ((x a)) -> (map str a) (if (mapp x) (narrow x) (error "expected JSON object")))
+
+  ;; Reads a required typed JSON array field.
+  (def- (arr a) ((x a)) -> (vec a) (if (vecp x) (narrow x) (error "expected JSON array")))
+
+  ;; Rejects duplicate object keys, invalid UTF-8 and trailing data before interpreting a report.
+  (def- (array-field a) ((raw str) (key str)) -> (vec a)
+    (let ((p (j/parse-unique raw)))
+      (if (car p) (arr (get (obj (cdr p)) key)) (error "invalid or ambiguous JSON input"))))
+
+  ;; Python strip uses Unicode whitespace plus ASCII information separators U+001C..U+001F.
+  (def- py-space? ((cp i64)) -> bool
+    (or (and (fx>= cp 9) (fx<= cp 13)) (and (fx>= cp 28) (fx<= cp 32)) (fx= cp 133)
+        (fx= cp 160) (fx= cp 5760) (and (fx>= cp 8192) (fx<= cp 8202)) (fx= cp 8232)
+        (fx= cp 8233) (fx= cp 8239) (fx= cp 8287) (fx= cp 12288)))
+
+  ;; Finds the first and last non-whitespace scalar without slicing in the scan.
+  (def- strip-scan ((s str) (i i64) (start i64) (end i64)) -> str
+    (if (fx= i (len s)) (if (fx< start 0) "" (sub s start end))
+      (let* ((d (u/dec s i (len s))) (j (fx+ i (fxand d 7))))
+        (if (py-space? (fxshr d 3)) (strip-scan s j start end)
+          (strip-scan s j (if (fx< start 0) i start) j)))))
+
+  ;; Lowercases scalars, not UTF-8 bytes, using the same case mapping as Python's str.lower.
+  (def- lower ((s str)) -> str (must (unicode/to-lower s)))
+
+  ;; Checks and formats an alternative exactly as a Python list item in the decode report.
+  (def- repr-loop ((s str) (i i64) (quote i64) (out !strbuf)) -> str
+    (if (fx= i (len s))
+      (strbuf-to-str (strbuf-push-byte! out quote))
+      (let* ((d (u/dec s i (len s)))
+             (cp (fxshr d 3))
+             (next (fx+ i (fxand d 7)))
+             (gc (prop/gc-of cp)))
+        (cond
+          ((or (fx= cp 39) (fx= cp 34) (fx= cp 92))
+           (repr-loop s next quote (strbuf-push-byte! (if (or (fx= cp quote) (fx= cp 92)) (strbuf-push-byte! out 92) out) cp)))
+          ((fx= cp 9) (repr-loop s next quote (strbuf-push-str! out "\\t")))
+          ((fx= cp 10) (repr-loop s next quote (strbuf-push-str! out "\\n")))
+          ((fx= cp 13) (repr-loop s next quote (strbuf-push-str! out "\\r")))
+          ((or (fx= gc 0) (fx= gc 1) (fx= gc 2) (fx= gc 3) (fx= gc 4) (and (fx>= gc 27) (not (fx= cp 32))))
+           (let* ((prefix
+                    (cond
+                      ((fx< cp 256) "\\x")
+                      ((fx< cp 65536) "\\u")
+                      (t "\\U")))
+                  (shift
+                    (cond
+                      ((fx< cp 256) 4)
+                      ((fx< cp 65536) 12)
+                      (t 28))))
+             (repr-loop s next quote (hex-unit cp shift (strbuf-push-str! out prefix)))))
+          (t (repr-loop s next quote (strbuf-push-slice! out s i next)))))))
+
+  ;; Chooses double quotes only when this avoids escaping a single quote, like Python repr.
+  (def- repr ((s str)) -> str
+    (let ((q (if (and (fx>= (bytes-find-byte s 0 39) 0) (fx< (bytes-find-byte s 0 34) 0)) 34 39)))
+      (repr-loop s 0 q (strbuf-push-byte! (strbuf-new (fx+ (len s) 2)) q))))
+
+  ;; Binary search over sorted BFS child edges in the hoisted Trie shape vector.
+  (def- ac-arc ((shape i32-vec) (b i64) (lo i64) (hi i64)) -> i64
+    (if (fx>= lo hi) 0
+      (let* ((m (fxshr (fx+ lo hi) 1)) (c (fxand (i32-vec-ref shape (fx+ (fx* m 5) 2)) 255)))
+        (cond ((fx= c b) m) ((fx< c b) (ac-arc shape b (fx+ m 1) hi)) (t (ac-arc shape b lo m))))))
+
+  ;; Follows Aho-Corasick failure links until byte b matches or root is reached.
+  (def- ac-step ((shape i32-vec) (root i32-vec) (fail &i32-vec) (state i64) (b i64)) -> i64
+    (if (fx= state 0) (i32-vec-ref root b)
+      (let* ((lane (fx* state 5))
+             (next (ac-arc shape b (i32-vec-ref shape lane) (i32-vec-ref shape (fx+ lane 1)))))
+        (if (fx> next 0) next (ac-step shape root fail (i32-vec-ref fail state) b)))))
+
+  ;; Fills the 256-entry root transition table for O(1) root steps.
+  (def- ac-roots ((shape i32-vec) (i i64) (end i64) (out !i32-vec)) -> i32-vec
+    (if (fx= i end) out
+      (ac-roots shape (fx+ i 1) end (i32-vec-set out (fxand (i32-vec-ref shape (fx+ (fx* i 5) 2)) 255) i))))
+
+  ;; Computes BFS failure links in O(total pattern bytes); parent and fail targets always have smaller IDs.
+  (def- ac-build-fail ((shape i32-vec) (root i32-vec) (node i64) (n i64) (fail !i32-vec)) -> i32-vec
+    (if (fx= node n) fail
+      (let* ((packed (i32-vec-ref shape (fx+ (fx* node 5) 2)))
+             (p (fxshr packed 8))
+             (f (if (fx= p 0) 0 (ac-step shape root fail (i32-vec-ref fail p) (fxand packed 255)))))
+        (ac-build-fail shape root (fx+ node 1) n (i32-vec-set fail node f)))))
+
+  ;; Single O(len(s)) pass over the answer recording every reached automaton state without suffix walks.
+  (def- ac-scan ((shape i32-vec) (root i32-vec) (fail i32-vec) (s str) (i i64) (n i64)
+                 (state i64) (seen !u8-vec)) -> !u8-vec
+    (if (fx= i n) seen
+      (let ((next (ac-step shape root fail state (byte s i))))
+        (ac-scan shape root fail s (fx+ i 1) n next
+          (if (fx= next 0) seen (u8-vec-set seen next 1))))))
+
+  ;; Marks every group satisfied by one matched pattern.
+  (def- ac-mark-groups ((gs (list i64)) (hit !u8-vec)) -> !u8-vec
+    (if (null gs) hit (ac-mark-groups (cdr gs) (u8-vec-set hit (car gs) 1))))
+
+  ;; Reverse BFS propagation marks all suffix-reachable terminals in O(nodes + total alternatives) worst case.
+  (def- ac-propagate ((shape i32-vec) (fail i32-vec) (pats (vec (pair str (list i64))))
+                      (node i64) (seen !u8-vec) (hit !u8-vec)) -> !u8-vec
+    (cond
+      ((fx<= node 0) hit)
+      ((fx= (u8-vec-ref seen node) 0)
+       (ac-propagate shape fail pats (fx- node 1) seen hit))
+      (t
+       (let* ((f (i32-vec-ref fail node))
+              ((seen1 !u8-vec) (if (fx> f 0) (u8-vec-set seen f 1) seen))
+              (t0 (i32-vec-ref shape (fx+ (fx* node 5) 3)))
+              ((hit1 !u8-vec) (if (fx< t0 0) (ac-mark-groups (cdr (at pats (fx- -1 t0))) hit) hit)))
+         (ac-propagate shape fail pats (fx- node 1) seen1 hit1)))))
+
+  ;; Packs sorted pattern keys and their target group lists into a contiguous vector for Trie construction.
+  (def- ordered-pats ((ks (list str)) (m (map str (list i64))) (i i64)
+                      (out (!vec (pair str (list i64))))) -> (vec (pair str (list i64)))
+    (if (null ks) out
+      (let ((k (car ks)))
+        (ordered-pats (cdr ks) m (fx+ i 1) (put out i (cons k (get-or m k nil)))))))
+
+  ;; Verifies that every expected group matched at least one alternative.
+  (def- all-hit? ((hit &u8-vec) (i i64) (n i64)) -> bool
+    (or (fx= i n) (and (not (fx= (u8-vec-ref hit i) 0)) (all-hit? hit (fx+ i 1) n))))
+
+  ;; Collects one group's alternatives for both report formatting and linear multi-pattern matching.
+  (def- (collect-alts a) ((g (vec a)) (gi i64) (j i64) (empty-hit bool) (names (list str))
+                          (pm (map str (list i64)))) -> (values bool str (map str (list i64)))
+    (if (fx= j (len g)) (values empty-hit (array-text (reverse names)) pm)
+      (let ((alt (text (at g j))))
+        (if (equal alt "")
+          (collect-alts g gi (fx+ j 1) t (cons (repr alt) names) pm)
+          (let* ((low (lower alt))
+                 (pm1 (if empty-hit pm (put pm low (cons gi (get-or pm low nil))))))
+            (collect-alts g gi (fx+ j 1) empty-hit (cons (repr alt) names) pm1))))))
+
+  ;; Validates and formats all expected groups, recording empty-string matches and deduplicated non-empty patterns.
+  (def- (collect-groups a) ((xs (vec a)) (i i64) (dead bool) (out (list str)) (hit-ids (list i64))
+                            (pm (map str (list i64)))) -> (values bool str (list i64) (map str (list i64)))
+    (if (fx= i (len xs)) (values dead (array-text (reverse out)) hit-ids pm)
+      (let ((g (arr (at xs i))))
+        (bind ((eh bool) (gstr str) (pm1 (map str (list i64)))) (collect-alts g i 0 nil nil pm)
+          (collect-groups xs (fx+ i 1) (or dead (fx= (len g) 0)) (cons gstr out)
+            (if eh (cons i hit-ids) hit-ids) pm1)))))
+
+  ;; Tests every answer group in O(len(answer) + total pattern bytes) via Aho-Corasick and formats expect=.
+  (def- (groups a) ((xs (vec a)) (s str)) -> (pair bool str)
+    (let ((ng (len xs)))
+      (bind ((dead bool) (desc str) (hit-ids (list i64)) (pm (map str (list i64))))
+        (collect-groups xs 0 nil nil nil (map))
+        (let (((hit0 !u8-vec) (ac-mark-groups hit-ids (u8-vec-make ng 0))))
+          (cond
+            (dead (cons nil desc))
+            ((all-hit? hit0 0 ng) (cons t desc))
+            ((fx= (len pm) 0) (cons nil desc))
+            ((fx= (len pm) 1)
+             (let* ((k (car (map-keys pm)))
+                    ((hit1 !u8-vec) (if (fx>= (string-find s k 0) 0) (ac-mark-groups (get-or pm k nil) hit0) hit0)))
+               (cons (all-hit? hit1 0 ng) desc)))
+            (t
+             (let* ((ks (map-keys pm))
+                    (pats (ordered-pats ks pm 0 (vec-make (len pm) (cons "" nil))))
+                    (limits (must (lim/automata-limits 33554431 33554432 1048576 67108864)))
+                    (tree (must (tr/build pats limits)))
+                    (shape (tr/trie-shape tree))
+                    (nodes (tr/node-count tree))
+                    (root (ac-roots shape (i32-vec-ref shape 0) (i32-vec-ref shape 1) (i32-vec-make 256 0)))
+                    (fail (ac-build-fail shape root 1 nodes (i32-vec-make nodes 0)))
+                    ((seen !u8-vec) (ac-scan shape root fail s 0 (len s) 0 (u8-vec-make nodes 0)))
+                    ((hit1 !u8-vec) (ac-propagate shape fail pats (fx- nodes 1) seen hit0)))
+               (cons (all-hit? hit1 0 ng) desc))))))))
+
+  ;; Builds the same last-ID-wins index as the legacy cases dictionary.
+  (def- (index-cases a) ((xs (vec a)) (i i64) (m (!map str a))) -> (map str a)
+    (if (fx= i (len xs)) m
+      (let ((x (at xs i))) (index-cases xs (fx+ i 1) (put m (text (get (obj x) "id")) x)))))
+
+  ;; Retains the legacy distinction: missing results make the banner FAIL, not the exit status.
+  (def- (report-loop a) ((model tok/Tokenizer) (m (map str a)) (rows (vec a)) (i i64) (all bool) (out !strbuf)) -> (pair i64 str)
+    (if (fx= i (len rows))
+      (cons (if all 0 1) (strbuf-to-str (strbuf-push-str! out
+        (if (and all (fx= i (len m))) "W6_VL_ANSWERS PASS\n" "W6_VL_ANSWERS FAIL\n"))))
+      (let* ((row (obj (at rows i))) (id (text (get row "id"))) (c (obj (get m id)))
+             ((ids (vec int)) (arr (get row "gen_ids"))) (answer (strip-scan (tok/decode-ids model ids) 0 -1 0))
+             (b (groups (arr (get c "expect")) (lower answer)))
+             (line (cat "=== [" id "] " (str (integer (get c "width"))) "x" (str (integer (get c "height")))
+                        " prompt_tokens=" (str (integer (get row "prompt_len"))) " gen_tokens=" (str (len ids))
+                        " expect=" (cdr b) (if (car b) " PASS\n" " FAIL\n")
+                        "Q: " (text (get c "question")) "\n" answer "\n")))
+        (report-loop model m rows (fx+ i 1) (and all (car b)) (strbuf-push-str! out line)))))
+
+  ;; Checks generated continuations and returns (legacy exit status . stdout).
+  (def decode-report ((model tok/Tokenizer) (cases-json str) (results-json str)) -> (pair i64 str)
+    (report-loop model (index-cases (array-field cases-json "cases") 0 (map))
+      (array-field results-json "results") 0 t (strbuf-new 1024))))

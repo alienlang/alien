@@ -1,7 +1,7 @@
 ;;; bench/ml/multimodal/bench_qwen3_vl_235b.aln -- Wave 6: Qwen3-VL-235B-A22B-Instruct multimodal serving on W CUDA ranks (default 8)
 ;;;
 ;;;   --mode gen   --weights DIR --cases cases.json --out OUT.json
-;;;       Every image case of cases.json (bench/ml/w6/w6_vl_cases.py render): RGB upload, per-resolution ViT CUDA Graph
+;;;       Every image case of cases.json (bench/ml/w6/w6_vl_cases.aln render): RGB upload, per-resolution ViT CUDA Graph
 ;;;       (replicated on every rank), timed vision encode, multimodal prefill (3D MRoPE + DeepStack) and greedy
 ;;;       CUDA-Graph decode on a B = 1 engine. Each rank writes its generated IDs and the raw bytes of its visual tokens
 ;;;       + DeepStack tensors; the coordinator requires all of them bit-identical across ranks. Rank 0 writes OUT.json

@@ -1,0 +1,907 @@
+#!/usr/bin/env alien-run
+;;; Linux integration tests for the Wave 6 visual case CLI (standalone ELF and alien-run).
+(import w6_vl_cases_core :as core)
+(import w6_vl_cases_model :as tok)
+(import w6_vl_cases_core_checks :as checks)
+(import result :as r)
+(import result_io :as rio)
+(import sh :as sh)
+
+(type Args (list str))
+(type Run (tuple i64 str str))
+
+;; Carries one suite's paths and invocations without changing the test process's working directory.
+(struct Suite (dir str) (repo str) (model str) (elf Args) (script Args))
+
+;; Optional features are probed once, and each unavailable feature produces a visible skip.
+(struct Tools (bash bool) (limit bool) (trace bool) (jail bool) (hide-parent bool) (hidepid2 bool) (py3 str) (python str))
+
+;; Executes with an explicit timeout so no probe or workload can strand children.
+(def- exec-sec ((secs str) (args Args)) -> Run !exec
+  (sh/exec-cmd (append (list "timeout" "-k" "2" secs) args) ""))
+
+;; Default 60s timeout for runtime probes and CLI invocations.
+(def- exec ((args Args)) -> Run !exec (exec-sec "60" args))
+
+;; 180s per-compile cap (Opus L5) so slow or half-core hosts never flake.
+(def- exec-build ((args Args)) -> Run !exec (exec-sec "180" args))
+
+;; Requires the exit status and exposes any child diagnostic.
+(def- must-sec ((secs str) (args Args)) -> bool !exec
+  (let ((r (exec-sec secs args)))
+    (checks/require-check (fx= (at r 0) 0) (cat (string-join args " ") ": " (at r 2)))))
+
+(def- must ((args Args)) -> bool !exec (must-sec "60" args))
+(def- must-build ((args Args)) -> bool !exec (must-sec "180" args))
+
+;; Uses existing helper binaries only when they have the required feature set.
+(def- available? ((args Args)) -> bool !exec (fx= (at (exec args) 0) 0))
+
+;; Reports optional omissions according to the repository's startup tool policy.
+(def- skip ((label str) (tool str)) -> i64 !io
+  (print (cat "[SKIP] " label ": " tool " not found or not permitted"))
+  1)
+
+;; Requires a controlled failure, never a timeout, signal, or accidental success.
+(def- expect-error ((args Args) (msg str)) -> bool !exec
+  (let ((r (exec args)))
+    (checks/require-check (and (fx= (at r 0) 1) (equal (at r 1) "") (fx>= (string-find (at r 2) msg 0) 0))
+      (cat "expected " msg ", got rc=" (str (at r 0)) " " (at r 2)))))
+
+;; Requires an exact exit status (such as usage error rc 2) and optional stderr substring.
+(def- expect-rc ((args Args) (want-rc i64) (msg str)) -> bool !exec
+  (let ((r (exec args)))
+    (checks/require-check (and (fx= (at r 0) want-rc) (equal (at r 1) "") (fx>= (string-find (at r 2) msg 0) 0))
+      (cat "expected rc=" (str want-rc) " msg=" msg ", got rc=" (str (at r 0)) " out=" (at r 1) " err=" (at r 2)))))
+
+;; Requires an in-process thunk to raise an error, killing fail-open validation mutants.
+(def- expect-raises ((label str) (f (fn () bool !pure))) -> bool !try
+  (match (rio/try-result f)
+    ((r/Err _) t)
+    ((r/Ok _) (checks/require-check nil (cat "expected error for: " label)))))
+
+;; Replaces the first occurrence of old in s with new (used to craft negative JSON fixtures).
+(def- subst-once ((s str) (old str) (new str)) -> str
+  (let ((i (string-find s old 0)))
+    (if (fx< i 0) (error (cat "fixture pattern not found: " old))
+      (cat (sub s 0 i) new (sub s (fx+ i (len old)) (len s))))))
+
+;; ---- In-process negative validation & linear scaling checks ----
+
+;; Kills fail-open pipeline, added-token, merge, config-override, JSON and decode-ID mutants in milliseconds.
+(def- negative-inproc-checks () -> bool !try
+  (let* ((base (checks/tokenizer-json))
+         (t0 (tok/load-tokenizer base "{}" t)))
+    ;; Bad string and list merges (M06 negative controls).
+    (expect-raises "empty string merge" (lambda () -> bool (progn (tok/load-tokenizer (subst-once base "[\"R e\",\"Re a\",\"Rea d\"]" "[\"\"]") "{}" t) t)))
+    (expect-raises "no-space string merge" (lambda () -> bool (progn (tok/load-tokenizer (subst-once base "[\"R e\",\"Re a\",\"Rea d\"]" "[\"Re\"]") "{}" t) t)))
+    (expect-raises "leading-space merge" (lambda () -> bool (progn (tok/load-tokenizer (subst-once base "[\"R e\",\"Re a\",\"Rea d\"]" "[\" Re\"]") "{}" t) t)))
+    (expect-raises "trailing-space merge" (lambda () -> bool (progn (tok/load-tokenizer (subst-once base "[\"R e\",\"Re a\",\"Rea d\"]" "[\"Re \"]") "{}" t) t)))
+    (expect-raises "1-elem list merge" (lambda () -> bool (progn (tok/load-tokenizer (subst-once base "[\"R e\",\"Re a\",\"Rea d\"]" "[[\"R\"]]") "{}" t) t)))
+    (expect-raises "3-elem list merge" (lambda () -> bool (progn (tok/load-tokenizer (subst-once base "[\"R e\",\"Re a\",\"Rea d\"]" "[[\"R\",\"e\",\"a\"]]") "{}" t) t)))
+    ;; Bad pipeline fields (check-pipeline negative controls).
+    (expect-raises "non-BPE model" (lambda () -> bool (progn (tok/load-tokenizer (subst-once base "\"type\":\"BPE\"" "\"type\":\"WordPiece\"") "{}" t) t)))
+    (expect-raises "non-ByteLevel decoder" (lambda () -> bool (progn (tok/load-tokenizer (subst-once base "\"decoder\":{\"type\":\"ByteLevel\"" "\"decoder\":{\"type\":\"Metaspace\"") "{}" t) t)))
+    (expect-raises "bad pretok regex" (lambda () -> bool (progn (tok/load-tokenizer (subst-once base "\\\\p{N}|" "\\\\p{N}+|") "{}" t) t)))
+    (expect-raises "invert true" (lambda () -> bool (progn (tok/load-tokenizer (subst-once base "\"invert\":false" "\"invert\":true") "{}" t) t)))
+    (expect-raises "add_prefix_space true" (lambda () -> bool (progn (tok/load-tokenizer (subst-once base "\"add_prefix_space\":false" "\"add_prefix_space\":true") "{}" t) t)))
+    (expect-raises "use_regex true" (lambda () -> bool (progn (tok/load-tokenizer (subst-once base "\"use_regex\":false" "\"use_regex\":true") "{}" t) t)))
+    (expect-raises "bad normalizer" (lambda () -> bool (progn (tok/load-tokenizer (subst-once base "\"type\":\"NFC\"" "\"type\":\"Lowercase\"") "{}" t) t)))
+    (expect-raises "non-null padding" (lambda () -> bool (progn (tok/load-tokenizer (subst-once base "\"padding\":null" "\"padding\":{}") "{}" t) t)))
+    (expect-raises "non-null truncation" (lambda () -> bool (progn (tok/load-tokenizer (subst-once base "\"truncation\":null" "\"truncation\":{}") "{}" t) t)))
+    (expect-raises "non-null dropout" (lambda () -> bool (progn (tok/load-tokenizer (subst-once base "\"dropout\":null" "\"dropout\":0.1") "{}" t) t)))
+    (expect-raises "non-null unk_token" (lambda () -> bool (progn (tok/load-tokenizer (subst-once base "\"unk_token\":null" "\"unk_token\":\"<unk>\"") "{}" t) t)))
+    (expect-raises "continuing_subword_prefix" (lambda () -> bool (progn (tok/load-tokenizer (subst-once base "\"continuing_subword_prefix\":\"\"" "\"continuing_subword_prefix\":\"##\"") "{}" t) t)))
+    (expect-raises "end_of_word_suffix" (lambda () -> bool (progn (tok/load-tokenizer (subst-once base "\"end_of_word_suffix\":\"\"" "\"end_of_word_suffix\":\"</w>\"") "{}" t) t)))
+    (expect-raises "byte_fallback true" (lambda () -> bool (progn (tok/load-tokenizer (subst-once base "\"byte_fallback\":false" "\"byte_fallback\":true") "{}" t) t)))
+    (expect-raises "fuse_unk true" (lambda () -> bool (progn (tok/load-tokenizer (subst-once base "\"fuse_unk\":false" "\"fuse_unk\":true") "{}" t) t)))
+    ;; Bad added_tokens and tokenizer_config.json overrides.
+    (expect-raises "added lstrip true" (lambda () -> bool (progn (tok/load-tokenizer (subst-once base "\"lstrip\":false" "\"lstrip\":true") "{}" t) t)))
+    (expect-raises "added rstrip true" (lambda () -> bool (progn (tok/load-tokenizer (subst-once base "\"rstrip\":false" "\"rstrip\":true") "{}" t) t)))
+    (expect-raises "added single_word true" (lambda () -> bool (progn (tok/load-tokenizer (subst-once base "\"single_word\":false" "\"single_word\":true") "{}" t) t)))
+    (expect-raises "added empty content" (lambda () -> bool (progn (tok/load-tokenizer (subst-once base "\"<think>\"" "\"\"") "{}" t) t)))
+    (expect-raises "config bad decoder id" (lambda () -> bool (progn (tok/load-tokenizer base "{\"added_tokens_decoder\":{\"abc\":{\"content\":\"x\",\"special\":true}}}" nil) t)))
+    (expect-raises "config oob decoder id" (lambda () -> bool (progn (tok/load-tokenizer base "{\"added_tokens_decoder\":{\"1048576\":{\"content\":\"x\",\"special\":true}}}" nil) t)))
+    (expect-raises "config conflicting id" (lambda () -> bool (progn (tok/load-tokenizer base "{\"added_tokens_decoder\":{\"265\":{\"content\":\"<other>\",\"special\":true}}}" nil) t)))
+    (expect-raises "config duplicate content" (lambda () -> bool (progn (tok/load-tokenizer base "{\"added_tokens_decoder\":{\"300\":{\"content\":\"<think>\",\"special\":true}}}" nil) t)))
+    (expect-raises "config lstrip true" (lambda () -> bool (progn (tok/load-tokenizer base "{\"added_tokens_decoder\":{\"300\":{\"content\":\"<x>\",\"lstrip\":true,\"special\":true}}}" nil) t)))
+    (expect-raises "config bad eos_token type" (lambda () -> bool (progn (tok/load-tokenizer base "{\"eos_token\":123}" nil) t)))
+    ;; Non-GPT2 vocab entry not in added_tokens, missing marker, malformed/duplicate JSON, bad gen_ids.
+    (expect-raises "bad vocab unicode" (lambda () -> bool (progn (tok/load-tokenizer (subst-once base "\"Read\":258" "\"<bad_unlisted>\":258") "{}" t) t)))
+    (expect-raises "missing marker" (lambda () -> bool (progn (tok/marker-id t0 "<|absent|>") t)))
+    (expect-raises "duplicate JSON key in config" (lambda () -> bool (progn (tok/load-tokenizer base "{\"a\":1,\"a\":2}" nil) t)))
+    (expect-raises "negative gen_id" (lambda () -> bool (progn (tok/decode-ids t0 (vec -1)) t)))
+    (expect-raises "u32 overflow gen_id" (lambda () -> bool (progn (tok/decode-ids t0 (vec 4294967296)) t)))
+    (expect-raises "string gen_id" (lambda () -> bool (progn (core/decode-report t0 "{\"cases\":[{\"id\":\"a\",\"width\":32,\"height\":32,\"question\":\"q\",\"expect\":[[\"x\"]]}]}" "{\"results\":[{\"id\":\"a\",\"prompt_len\":1,\"gen_ids\":[\"bad\"]}]}") t)))
+    (expect-raises "missing case id in report" (lambda () -> bool (progn (core/decode-report t0 "{\"cases\":[]}" "{\"results\":[{\"id\":\"missing\",\"prompt_len\":1,\"gen_ids\":[]}]}") t)))
+    (expect-raises "duplicate key in cases.json" (lambda () -> bool (progn (core/decode-report t0 "{\"cases\":[],\"cases\":[]}" "{\"results\":[]}") t)))
+    ;; unpack image pad count mismatch: adding "<|image_pad|><|image_pad|>" as one literal halves the pad count -> MUST error!
+    (let* ((dbl-pad (cat (checks/markers-json 259 '("<|endoftext|>" "<|im_start|>" "<|im_end|>" "<|vision_start|>" "<|vision_end|>" "<|image_pad|>" "<|image_pad|><|image_pad|>") t)))
+           (t-bad-pad (tok/load-tokenizer (checks/tokenizer-json-custom dbl-pad "" "[]" nil) "{}" t)))
+      (expect-raises "wrong image pad count in unpack" (lambda () -> bool (progn (core/render-spec t-bad-pad "/tmp" 160) t))))))
+
+;; Builds a JSON array of n absent 20-byte needle alternatives for Sol M3 scaling verification.
+(def- absent-alts ((i i64) (n i64) (out !strbuf)) -> str
+  (if (fx= i n) (strbuf-to-str out)
+    (let* ((sep (if (fx= i 0) "" ","))
+           (tok (cat sep "\"needle_" (str (fx+ 100000 i)) "_absent\"")))
+      (absent-alts (fx+ i 1) n (strbuf-push-str! out tok)))))
+
+;; Builds a JSON array of n repeated ASCII 'a' (97) byte token IDs.
+(def- repeat-97 ((i i64) (n i64) (out !strbuf)) -> str
+  (if (fx= i n) (strbuf-to-str out)
+    (repeat-97 (fx+ i 1) n (strbuf-push-str! out (if (fx= i 0) "97" ",97")))))
+
+;; Measures min-of-3 nanoseconds for decode-report on (ans-len bytes, n-alts absent alternatives).
+(def- time-decode-min ((t0 tok/Tokenizer) (cases-json str) (res-json str) (reps i64) (best i64)) -> i64 !io
+  (if (fx= reps 0) best
+    (let* ((t-start (sys-time-ns))
+           (rep (core/decode-report t0 cases-json res-json))
+           (dt (fx- (sys-time-ns) t-start)))
+      (checks/require-check (fx= (car rep) 1) "scaling decode must fail when all alts absent")
+      (time-decode-min t0 cases-json res-json (fx- reps 1) (if (or (fx< best 0) (fx< dt best)) dt best)))))
+
+;; Sol M3: doubling BOTH answer length and absent alternative count scales linearly (~2x), not quadratically (~4x).
+(def- scaling-check () -> bool !io
+  (let* ((t0 (tok/load-tokenizer (checks/tokenizer-json) "{}" nil))
+         (mk-cases (lambda ((k i64)) -> str
+                     (cat "{\"cases\":[{\"id\":\"s\",\"width\":32,\"height\":32,\"question\":\"q\",\"expect\":[["
+                          (absent-alts 0 k (strbuf-new (fx* k 24))) "]]}]}")))
+         (mk-res (lambda ((n i64)) -> str
+                   (cat "{\"results\":[{\"id\":\"s\",\"prompt_len\":1,\"gen_ids\":["
+                        (repeat-97 0 n (strbuf-new (fx* n 3))) "]}]}")))
+         (t1 (time-decode-min t0 (funcall mk-cases 4096) (funcall mk-res 200000) 3 -1))
+         (t2 (time-decode-min t0 (funcall mk-cases 8192) (funcall mk-res 400000) 3 -1))
+         (t4 (time-decode-min t0 (funcall mk-cases 16384) (funcall mk-res 800000) 3 -1)))
+    ;; Linear 2x growth stays around 2.0x (cap < 3.2x) and 4x stays around 4.0x (cap < 8.5x); quadratic is ~4x / ~16x.
+    (checks/require-check (and (fx> t1 0) (fx> t2 0) (fx< (fx* t4 10) (fx* t2 32)) (fx< (fx* t4 10) (fx* t1 85)))
+      (cat "non-linear decode scaling (ns): t1=" (str t1) " t2=" (str t2) " t4=" (str t4)))))
+
+;; ---- Oracle & tool preflight ----
+
+;; Font choices are pinned because the old renderer varied by distro and installed tools.
+;; Extract the two unmodified renderer functions without importing the rival's Torch model.
+(def- oracle-driver () -> str
+  (cat
+    "import ast, hashlib, os, pathlib, runpy, sys, types\n"
+    "import numpy as np\n"
+    "from PIL import Image, ImageDraw, ImageFont, features\n"
+    "from transformers import AutoTokenizer\n"
+    "assert (features.version('freetype2'), features.version('zlib')) == ('2.13.3', '1.2.11')\n"
+    "fonts = []\n"
+    "for filename, digest in (\n"
+    "    ('DejaVuSans-Bold.ttf', '6e118ccd0d61f948ee8fe7674efd977e319929a81c0a92bd3081676cbd9e7d6e'),\n"
+    "    ('DejaVuSans.ttf', '66b8a8ee0a4d1d46ff40f3352b05dbaffb63669c0577096f4a513772d21290f1'),\n"
+    "    ('LiberationMono-Bold.ttf', '54333129a82f9201457380c5f9c18487cb1575a69c1aeab84b0896b506282584'),\n"
+    "):\n"
+    "    dirs = [os.getenv('W6_VL_FONT_DIR', '/usr/share/fonts'), '/usr/share/fonts']\n"
+    "    fonts.append(next(str(p) for d in dirs for p in pathlib.Path(d).rglob(filename)\n"
+    "                      if hashlib.sha256(p.read_bytes()).hexdigest() == digest))\n"
+    "if sys.argv[1] == 'check':\n"
+    "    AutoTokenizer.from_pretrained(sys.argv[2], local_files_only=True)\n"
+    "    sys.exit(0)\n"
+    "rival, legacy = sys.argv[1:3]\n"
+    "source = ast.parse(pathlib.Path(rival).read_bytes())\n"
+    "names = ('_load_font', 'generate_test_images')\n"
+    "renderer = types.ModuleType('bench_qwen3_vl_pt')\n"
+    "renderer.__dict__.update(os=os, np=np, Image=Image, ImageDraw=ImageDraw)\n"
+    "exec(compile(ast.Module(body=[n for n in source.body if isinstance(n, ast.FunctionDef) and n.name in names],\n"
+    "                            type_ignores=[]), rival, 'exec'), renderer.__dict__)\n"
+    "renderer._load_font = lambda bold=True, mono=False, size=28: ImageFont.truetype(fonts[2 if mono else 0 if bold else 1], size)\n"
+    "sys.modules[renderer.__name__] = renderer\n"
+    "sys.argv = sys.argv[2:]\n"
+    "runpy.run_path(legacy, run_name='__main__')\n"))
+
+;; Reads the legacy blob from its last upstream commit on any branch. The oracle is skipped when a shallow clone lacks that commit.
+(def- legacy-source () -> Run !exec
+  (exec (list "git" "show" "421209ecf8a4ec3abdce00e6a8931f4353f8eb5c:bench/ml/w6/w6_vl_cases.py")))
+
+;; Probes real kernel hidepid=2 support (requires host user with /etc/subuid, newuidmap, newgidmap, setpriv) by mapping
+;; a throwaway user namespace and mounting procfs in it: containers can ship the tools but refuse either step.
+;; Teardown closes the pipe and waits for unshare to reap its child; SIGKILL is only the fallback after 10 s.
+(def- probe-hidepid2 () -> bool !exec
+  (available? (list "bash" "-c" (cat
+    "set -eu; test \"$(id -u)\" -ne 0; "
+    "for x in newuidmap newgidmap setpriv; do command -v $x >/dev/null; done; "
+    "first() { while IFS=: read -r n s _ || test -n \"$n\"; do if test \"$n\" = \"$2\"; then echo \"$s\"; return; fi; done <\"$1\"; return 1; }; "
+    "u=$(id -un); su=$(first /etc/subuid \"$u\"); sg=$(first /etc/subgid \"$u\"); "
+    "coproc P { exec unshare --user --mount --pid --fork --kill-child bash -ec "
+    "'echo ready; read -r go; test \"$go\" = go; mount -t proc -o hidepid=2 proc /proc; echo mounted'; }; "
+    "p=$P_PID; exec 3<&\"${P[0]}\"- 4>&\"${P[1]}\"-; "
+    "trap 'exec 4>&-; while read -r -t 10 l <&3; do :; done; kill -s KILL \"$p\" 2>/dev/null || :; wait \"$p\" 2>/dev/null || :' EXIT; "
+    "read -r -t 10 l <&3; "
+    "newuidmap \"$p\" 0 \"$(id -u)\" 1 1 \"$su\" 10; newgidmap \"$p\" 0 \"$(id -g)\" 1 1 \"$sg\" 10; "
+    "echo go >&4; read -r -t 10 l <&3; test \"$l\" = mounted"))))
+
+;; Uses a real static ELF to preflight chroot; a dynamic /bin/true would require shared libraries in the jail.
+(def- preflight-tools ((s Suite)) -> Tools (!exec !fs)
+  (let* ((dir (suite-dir s)) (py (sh/getenv "W6_VL_PYTHON")) (python (if (null py) "python3" py))
+         (py3 (cond ((available? (list python "-c" "pass")) python)
+                    ((and (not (equal python "python3")) (available? (list "python3" "-c" "pass"))) "python3")
+                    (t "")))
+         (probe (cat dir "/jail")) (legacy (legacy-source)))
+    (must (list "mkdir" "-p" probe))
+    (must (list "cp" (cat dir "/core") (cat probe "/probe")))
+    (if (fx= (at legacy 0) 0) (write-file (cat dir "/legacy.py") (at legacy 1)))
+    (make-tools
+      (available? (list "bash" "-c" "set -eu; :"))
+      (available? (list "prlimit" "--fsize=64:" "--" "true"))
+      (and (available? (list "strace" "-qq" "-o" "/dev/null" "-e" "inject=pread64:error=EIO:when=5" "--" "true"))
+           (available? (list "strace" "-qq" "-o" "/dev/null" "-e" "inject=pread64:retval=7:when=12" "--" "true"))
+           (available? (list "strace" "-qq" "-o" "/dev/null" "-e" "inject=pread64:poke_exit=@arg2=00:when=5" "--" "true"))
+           (available? (list "strace" "-qq" "-o" "/dev/null" "-e" "inject=fsync:delay_enter=1000:when=1" "--" "true")))
+      (available? (list "unshare" "-r" "chroot" probe "/probe"))
+      (available? (list "unshare" "-rm" "bash" "-c" "set -eu; mount -t tmpfs none /proc/$$; test ! -r /proc/$$/stat"))
+      (probe-hidepid2)
+      py3
+      (if (and (fx= (at legacy 0) 0) (available? (list python "-c" (oracle-driver) "check" (suite-model s)))) python ""))))
+
+;; Formats the absolute render arguments identically for the independent reference.
+(def- render-args ((s Suite) (out str) (tail Args)) -> Args
+  (append (list "render" "--model-dir" (suite-model s) "--out-dir" out) tail))
+
+;; Directly executes the retired CLI from its tracked blob; Python is never in the production path.
+(def- oracle ((s Suite) (py str) (args Args)) -> Run !exec
+  (exec (append (list py "-c" (oracle-driver) (cat (suite-repo s) "/bench/ml/bench_qwen3_vl_pt.py")
+                  (cat (suite-dir s) "/legacy.py")) args)))
+
+;; Each result uses byte IDs; inserted EOS, non-special <think> (265) when requested, and leading/trailing space.
+(def- ids ((s str) (i i64) (out Args)) -> str
+  (if (fx= i (len s)) (cat "[259,32, " (string-join (reverse out) ",") ", 255, 9, 32, 261]")
+    (ids s (fx+ i 1) (cons (str (byte s i)) out))))
+
+;; Builds a pass/fail report independently of the code being tested.
+(def- result-rows ((cases Args) (answers Args) (out Args)) -> str
+  (if (null cases) (cat "{\"results\":[" (string-join (reverse out) ",") "]}")
+    (result-rows (cdr cases) (cdr answers)
+      (cons (cat "{\"id\":\"" (car cases) "\",\"prompt_len\":17,\"gen_ids\":" (ids (car answers) 0 nil) "}") out))))
+
+;; Exercises full success, answer failure, K18 fail-then-pass, and partial-report banner/exit distinction.
+(def- decode-checks ((s Suite) (cmd Args) (cases str) (py str)) -> bool (!exec !fs)
+  (let* ((result (cat (suite-dir s) "/results.json")) (names '("ocr_passkey" "bar_chart" "shapes_count" "code_snippet" "data_table" "flowchart_math"))
+         (args (list "decode" (cat "--model-dir=" (suite-model s)) "--cases" cases "--results" result))
+         (pass (result-rows names '("orion-8472 NORDIC-9" "DELTA 85" "Three Red, 2 BLUE, ONE GREEN" "52" "15 25 30 70" "144") nil))
+         (fail (result-rows (list "flowchart_math") (list "145") nil))
+         ;; Opus M2 K18: a failing row followed by a passing row MUST return non-zero rc 1!
+         (fail-then-pass (result-rows '("flowchart_math" "code_snippet") '("145" "52") nil)))
+    (check-report s cmd args result pass py 0 "W6_VL_ANSWERS PASS\n")
+    (check-report s cmd args result fail py 1 "W6_VL_ANSWERS FAIL\n")
+    (check-report s cmd args result fail-then-pass py 1 "W6_VL_ANSWERS FAIL\n")
+    (check-report s cmd args result "{\"results\":[]}" py 0 "W6_VL_ANSWERS FAIL\n")))
+
+;; Checks status plus output. Compare every byte with the retired CLI whenever it is available.
+(def- check-report ((s Suite) (cmd Args) (args Args) (result str) (body str) (py str) (status i64) (end str)) -> bool (!exec !fs)
+  (write-file result body)
+  (let* ((a (exec (append cmd args))) (text (at a 1)))
+    (checks/require-check (and (fx= (at a 0) status) (equal (at a 2) "")
+                               (fx>= (len text) (len end)) (string-eq-at text (fx- (len text) (len end)) end))
+      (cat "decode status/banner " (str (at a 0)) ": " (at a 2) text))
+    (if (equal py "") t
+      (let ((b (oracle s py args)))
+        (checks/require-check (and (fx= (at b 0) status) (equal text (at b 1))) (cat "decode differential parity: " (at b 2)))))))
+
+;; Compares all 13 files directly; moving the oracle's directory keeps both manifest paths the same.
+(def- render-parity ((s Suite) (cmd Args) (args Args) (out str) (py str)) -> bool (!exec !fs !fs-ro)
+  (let* ((saved (cat out ".oracle")) (b (oracle s py args)))
+    (checks/require-check (fx= (at b 0) 0) (cat "reference render failed: " (at b 2)))
+    (must (list "mv" "--" out saved))
+    (let ((a (exec (append cmd args))))
+      (checks/require-check (and (fx= (at a 0) 0) (equal (at a 1) (at b 1)) (equal (at a 2) ""))
+        (cat "render differential stdout/status: " (at a 2))))
+    (must (list "diff" "-r" "--" saved out))
+    (must (list "rm" "-r" "--" saved))))
+
+;; Covers default/explicit caps, trailing '/', '.', and '..' dir operands, --max-new edges,
+;; literal-bytelevel config-added token decoding, and Qwen2-VL config-only <|image_pad|> + cleanup + <think>.
+(def- parity ((s Suite) (cmd Args) (py str) (t0 Tools)) -> bool (!exec !fs !fs-ro)
+  (let* ((root (suite-dir s)) (out (cat root "/render")) (cases (cat out "/cases.json"))
+         (relative (cat out "/../escaped-\"-" (bytes-concat (list (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128)))))
+         (actual (cat root "/" (at (core/path-parts relative) 2)))
+         (dot-dir (cat root "/dot-out"))
+         (dd-out (cat root "/dd-out"))
+         (dd-nested (cat dd-out "/nested"))
+         (q2-model (cat root "/q2-model"))
+         (q2-out (cat root "/q2-out"))
+         (bl-model (cat root "/bl-model")))
+    (if (equal py "")
+      (progn
+        (must (append cmd (list "render" "--model-dir" (cat (suite-model s) "/") "--out-dir" (cat out "/"))))
+        (must (append cmd (list "render" "--model-dir" (suite-model s) "--out-dir" (cat "/" out))))
+        (must (append cmd (list "render" "--max-new" "-1\n" "--out-dir" out "--model-dir" (suite-model s))))
+        (must (append cmd (list "render" "--max-new" "-1 " "--out-dir" out "--model-dir" (suite-model s)))))
+      (progn
+        (render-parity s cmd (render-args s out nil) out py)
+        ;; Trailing '/' on both --model-dir and --out-dir matches Python byte-exact.
+        (render-parity s cmd (list "render" "--model-dir" (cat (suite-model s) "/") "--out-dir" (cat out "/")) out py)
+        (render-parity s cmd (list "render" "--max-new" "7" (cat "--out-dir=" out) "--model-dir" (suite-model s)) out py)
+        (render-parity s cmd (list "render" "--max-new" "-3" "--out-dir" out "--model-dir" (suite-model s)) out py)
+        (render-parity s cmd (list "render" "--max-new" "-1\n" "--out-dir" out "--model-dir" (suite-model s)) out py)
+        (render-parity s cmd (list "render" "--max-new" "-1 " "--out-dir" out "--model-dir" (suite-model s)) out py)
+        (render-parity s cmd (list "render" "--max-new=-1_00" "--out-dir" out "--model-dir" (suite-model s)) out py)
+        (render-parity s cmd (list "render" (cat "--out=" relative) (cat "--max-new=-" (bytes-byte 217) (bytes-byte 163))
+                                   (cat "--model=" (suite-model s))) actual py)))
+    (checks/require-check (fx= (length (sys-readdir-result out)) 13) "render file count")
+    ;; Terminal '..' on existing --out-dir and --model-dir matches Python byte-exact.
+    (must (list "rm" "-rf" "--" dd-out))
+    (must (list "mkdir" "-p" dd-nested (cat (suite-model s) "/sub")))
+    (let ((dd-args (list "render" "--model-dir" (cat (suite-model s) "/sub/..") "--out-dir" (cat dd-nested "/.."))))
+      (if (equal py "")
+        (progn
+          (must (append cmd dd-args))
+          (checks/require-check (fx= (length (sys-readdir-result dd-out)) 14) "terminal .. render count"))
+        (let ((saved (cat dd-out ".oracle")))
+          (must (list "rm" "-rf" "--" saved))
+          (let ((b (oracle s py dd-args)))
+            (checks/require-check (fx= (at b 0) 0) (cat "reference terminal .. render failed: " (at b 2)))
+            (must (list "mv" "--" dd-out saved))
+            (must (list "mkdir" "-p" dd-nested))
+            (let ((a (exec (append cmd dd-args))))
+              (checks/require-check (and (fx= (at a 0) 0) (equal (at a 1) (at b 1)) (equal (at a 2) ""))
+                (cat "terminal .. render parity: " (at a 2))))
+            (must (list "diff" "-r" "--" saved dd-out))
+            (must (list "rm" "-rf" "--" saved))))))
+    (must (list "rm" "-rf" "--" dd-out (cat (suite-model s) "/sub")))
+    ;; --out-dir . works inside a real directory.
+    (if (tools-bash t0)
+      (progn
+        (must (list "rm" "-rf" "--" dot-dir))
+        (must (list "mkdir" "-p" dot-dir))
+        (must (append (list "bash" "-c" "set -eu; d=$1; shift; cd \"$d\"; exec \"$@\"" "bash" dot-dir)
+                (append cmd (list "render" "--model-dir" (cat (suite-model s) "/.") "--out-dir" "."))))
+        (checks/require-check (fx= (length (sys-readdir-result dot-dir)) 13) "--out-dir . file count")
+        (must (list "rm" "-rf" "--" dot-dir))))
+    ;; Separate --max-new -1_00, -1_00 LF, double LF, and U+001C prefix MUST exit 2 (matching HEAD^ argparse).
+    (expect-rc (append cmd (render-args s out '("--max-new" "-1_00"))) 2 "invalid --max-new")
+    (expect-rc (append cmd (render-args s out '("--max-new" "-1_00\n"))) 2 "invalid --max-new")
+    (expect-rc (append cmd (render-args s out '("--max-new" "-1\n\n"))) 2 "invalid --max-new")
+    (expect-rc (append cmd (render-args s out (list (cat "--max-new=" (bytes-byte 28) "1")))) 2 "invalid --max-new")
+    (if (not (equal py ""))
+      (progn
+        (checks/require-check (fx= (at (oracle s py (render-args s out '("--max-new" "-1_00"))) 0) 2) "oracle rejects separate -1_00")
+        (checks/require-check (fx= (at (oracle s py (render-args s out '("--max-new" "-1_00\n"))) 0) 2) "oracle rejects separate -1_00 LF")
+        (checks/require-check (fx= (at (oracle s py (render-args s out '("--max-new" "-1\n\n"))) 0) 2) "oracle rejects separate -1 double LF")
+        (checks/require-check (fx= (at (oracle s py (render-args s out (list (cat "--max-new=" (bytes-byte 28) "1")))) 0) 2) "oracle rejects U+001C")))
+    ;; Non-special vs special config-added tokens under ByteLevel decoder (literal-bytelevel witness + literal fallback).
+    (must (list "rm" "-rf" "--" bl-model))
+    (must (list "mkdir" "-p" bl-model))
+    (write-file (cat bl-model "/tokenizer.json") (checks/tokenizer-json))
+    (write-file (cat bl-model "/tokenizer_config.json")
+      (cat "{\"tokenizer_class\":\"PreTrainedTokenizerFast\",\"added_tokens_decoder\":{"
+           "\"266\":{\"content\":\"\\u0120auditword20261225\",\"lstrip\":false,\"rstrip\":false,\"single_word\":false,\"normalized\":false,\"special\":false},"
+           "\"267\":{\"content\":\"\\u0120sp_cfg\",\"lstrip\":false,\"rstrip\":false,\"single_word\":false,\"normalized\":false,\"special\":true},"
+           "\"268\":{\"content\":\"\\u0120cfg space\",\"lstrip\":false,\"rstrip\":false,\"single_word\":false,\"normalized\":false,\"special\":false}}}"))
+    (let* ((bl-cases (cat root "/bl-cases.json"))
+           (bl-res (cat root "/bl-results.json"))
+           (bl-args (list "decode" "--model-dir" bl-model "--cases" bl-cases "--results" bl-res))
+           (gdot (bytes-concat (list (bytes-byte 196) (bytes-byte 160)))))
+      (write-file bl-cases
+        "{\"cases\":[{\"id\":\"literal-bytelevel\",\"width\":32,\"height\":32,\"question\":\"q\",\"expect\":[[\"A auditword20261225\"]]}]}")
+      (check-report s cmd bl-args bl-res
+        "{\"results\":[{\"id\":\"literal-bytelevel\",\"prompt_len\":3,\"gen_ids\":[65,267,266]}]}"
+        py 0 "W6_VL_ANSWERS PASS\n")
+      (write-file bl-cases
+        "{\"cases\":[{\"id\":\"literal-fallback\",\"width\":32,\"height\":32,\"question\":\"q\",\"expect\":[[\"A\\u0120cfg space\"]]}]}")
+      (check-report s cmd bl-args bl-res
+        "{\"results\":[{\"id\":\"literal-fallback\",\"prompt_len\":2,\"gen_ids\":[65,268]}]}"
+        py 0 "W6_VL_ANSWERS PASS\n")
+      (let ((got-fb (at (exec (append cmd bl-args)) 1)))
+        (checks/require-check (fx>= (string-find got-fb (cat "\nA" gdot "cfg space\n") 0) 0)
+          "literal-bytelevel fallback output"))
+      (must (list "rm" "-f" "--" bl-cases bl-res)))
+    (must (list "rm" "-rf" "--" bl-model))
+    ;; Qwen2-VL config-only <|image_pad|> + clean_up_tokenization_spaces=true + non-special <think>.
+    (must (list "rm" "-rf" "--" q2-model q2-out))
+    (must (list "mkdir" "-p" q2-model))
+    (write-file (cat q2-model "/tokenizer.json")
+      (checks/tokenizer-json-custom
+        (cat (checks/markers-json 259 '("<|endoftext|>" "<|im_start|>" "<|im_end|>" "<|vision_start|>" "<|vision_end|>") t)
+             "," (checks/markers-json 264 '("<think>") nil))
+        "\"Re\":256,\"Rea\":257,\"Read\":258" "[\"R e\",\"Re a\",\"Rea d\"]" nil))
+    (write-file (cat q2-model "/tokenizer_config.json")
+      "{\"tokenizer_class\":\"PreTrainedTokenizerFast\",\"clean_up_tokenization_spaces\":true,\"added_tokens_decoder\":{\"265\":{\"content\":\"<|image_pad|>\",\"lstrip\":false,\"rstrip\":false,\"single_word\":false,\"normalized\":false,\"special\":true}}}")
+    (if (equal py "")
+      (must (append cmd (list "render" "--model-dir" q2-model "--out-dir" q2-out)))
+      (render-parity s cmd (list "render" "--model-dir" q2-model "--out-dir" q2-out) q2-out py))
+    (let* ((q2-res (cat root "/q2-results.json"))
+           (q2-args (list "decode" "--model-dir" q2-model "--cases" (cat q2-out "/cases.json") "--results" q2-res))
+           ;; [260(<|im_start|>), 264(<think>), "52 .", 265(<|image_pad|>), 261(<|im_end|>)] -> "<think>52."
+           (q2-body "{\"results\":[{\"id\":\"code_snippet\",\"prompt_len\":5,\"gen_ids\":[260,264,53,50,32,46,265,261]}]}"))
+      (check-report s cmd q2-args q2-res q2-body py 0 "W6_VL_ANSWERS FAIL\n")
+      (let ((got (at (exec (append cmd q2-args)) 1)))
+        (checks/require-check (fx>= (string-find got "\n<think>52.\n" 0) 0) "config-only pad, non-special <think> and cleanup")))
+    (must (list "rm" "-rf" "--" q2-model q2-out))
+    (decode-checks s cmd cases py)))
+
+;; Refuses unsafe types before opening the deliberately absent checkpoint or creating temp files.
+;; Verifies Opus L3 clear symlink-rejection diagnostics on output leaves, ancestors, and HF-cache inputs.
+(def- preflight-output ((s Suite) (cmd Args)) -> bool (!exec !fs !fs-ro)
+  (let* ((root (cat (suite-dir s) "/preflight")) (leaf (cat root "/cases.json")) (other (cat root "-target"))
+         (hf-dir (cat (suite-dir s) "/hf-sym-model"))
+         (dotdot-missing (cat (suite-dir s) "/never-made"))
+         (args (list "render" "--model-dir" "/nonexistent" "--out-dir" root)))
+    (must (list "rm" "-rf" "--" root other hf-dir dotdot-missing))
+    (must (list "mkdir" "-p" root other))
+    (must (list "chmod" "0555" root))
+    (expect-error (append cmd args) "output directory is not writable")
+    (expect-error (append cmd (list "render" "--model-dir" "/nonexistent" "--out-dir" (cat root "/child"))) "permission denied")
+    (must (list "chmod" "0755" root))
+    (must (list "mkfifo" leaf))
+    (expect-error (append cmd args) "output is not a regular file")
+    (must (list "rm" leaf))
+    (must (list "ln" "-s" (cat other "/absent") leaf))
+    (expect-error (append cmd args) "symlink")
+    (must (list "rm" leaf))
+    (must (list "mkdir" leaf))
+    (expect-error (append cmd args) "output is not a regular file")
+    (must (list "rmdir" leaf root))
+    (must (list "ln" "-s" other root))
+    (expect-error (append cmd args) "symlink")
+    (expect-error (append cmd (list "render" "--model-dir" "/nonexistent" "--out-dir" (cat root "/sub"))) "symlink")
+    (expect-error (append cmd (list "render" "--model-dir" "/nonexistent" "--out-dir" (cat root "/.."))) "symlink")
+    (expect-error (append cmd (list "render" "--model-dir" root "--out-dir" other)) "symlink")
+    (checks/require-check (null (sys-readdir-result other)) "symlink target untouched")
+    (must (list "rm" root))
+    ;; HF cache snapshot layout with symlinked tokenizer.json emits clear symlink diagnostic.
+    (must (list "mkdir" "-p" hf-dir))
+    (must (list "ln" "-s" (cat (suite-model s) "/tokenizer.json") (cat hf-dir "/tokenizer.json")))
+    (expect-error (append cmd (list "render" "--model-dir" hf-dir "--out-dir" other)) "symlink")
+    (must (list "rm" "-rf" "--" hf-dir other))
+    ;; Interior and terminal '..' must never speculatively create a missing segment before '..'.
+    (expect-error (append cmd (list "render" "--model-dir" (suite-model s) "--out-dir" (cat dotdot-missing "/../real"))) "does not exist")
+    (checks/require-check (null (sys-stat dotdot-missing)) "missing segment before interior .. not created")
+    (expect-error (append cmd (list "render" "--model-dir" (suite-model s) "--out-dir" (cat dotdot-missing "/.."))) "does not exist")
+    (checks/require-check (null (sys-stat dotdot-missing)) "missing segment before terminal .. not created")))
+
+;; Closed stdio (including decode closed stdout), pre-existing dir 0644 under restrictive umasks,
+;; and absent-dir umask handling (077 creates 700 + 644 files; 0200/0400/0777 fail cleanly with no stub).
+(def- stdio-checks ((s Suite) (cmd Args) (t0 Tools)) -> i64 (!exec !fs !fs-ro !io)
+  (if (not (tools-bash t0)) (skip "closed stdio and umask" "bash")
+    (let* ((closed (list "bash" "-c" "set -eu; exec 0<&- 1>&- 2>&-; exec \"$@\"" "bash"))
+           (cases (cat (suite-dir s) "/render/cases.json"))
+           (res (cat (suite-dir s) "/results.json"))
+           (new077 (cat (suite-dir s) "/umask-new-077")))
+      (checks/require-check (fx= (at (exec (append closed (append cmd (list "--help")))) 0) 1) "closed stdout help")
+      (checks/require-check (fx= (at (exec (append closed (append cmd (list "--unknown")))) 0) 2) "closed stderr diagnostic")
+      (write-file res "{\"results\":[]}")
+      (checks/require-check (fx= (at (exec (append closed (append cmd (list "decode" "--model-dir" (suite-model s) "--cases" cases "--results" res)))) 0) 1) "closed stdout decode")
+      (umask-loop s cmd '("077" "000" "0200" "0400" "0777"))
+      ;; Absent output directory under private umask 077: creates 700 dir and 644 files.
+      (must (list "rm" "-rf" "--" new077))
+      (must (append (list "bash" "-c" "set -eu; umask 077; exec \"$@\"" "bash") (append cmd (render-args s new077 nil))))
+      (must (list "bash" "-c"
+              "set -eu; test \"$(stat -c %a -- \"$1\")\" = 700; set -- \"$1\"/*; test \"$#\" = 13; for f; do test \"$(stat -c %a -- \"$f\")\" = 644; done" "bash" new077))
+      (must (list "rm" "-rf" "--" new077))
+      ;; Absent output directory under owner-rwx-stripping umasks: fail closed and leave no empty stub directory.
+      (umask-absent-reject-loop s cmd '("0200" "0400" "0777"))
+      0)))
+
+;; Verifies absent --out-dir under owner-rwx-stripping umasks fails with permission denied and removes empty stub.
+(def- umask-absent-reject-loop ((s Suite) (cmd Args) (masks Args)) -> bool (!exec !fs !fs-ro)
+  (if (null masks) t
+    (let* ((m (car masks)) (out (cat (suite-dir s) "/umask-absent-" m))
+           (run (list "bash" "-c" (cat "set -eu; umask " m "; exec \"$@\"") "bash")))
+      (must (list "rm" "-rf" "--" out))
+      (expect-error (append run (append cmd (render-args s out nil))) "permission denied")
+      (checks/require-check (null (sys-stat out)) (cat "absent dir stub removed under umask " m))
+      (umask-absent-reject-loop s cmd (cdr masks)))))
+
+;; Verifies exact mode 0644 and zero staging residue in a pre-existing writable dir under every umask.
+(def- umask-loop ((s Suite) (cmd Args) (masks Args)) -> bool (!exec !fs)
+  (if (null masks) t
+    (let* ((m (car masks)) (out (cat (suite-dir s) "/umask-" m))
+           (run (list "bash" "-c" (cat "set -eu; umask " m "; exec 0<&- 1>&-; exec \"$@\"") "bash")))
+      (must (list "rm" "-rf" "--" out))
+      (must (list "mkdir" "-p" out))
+      (must (append run (append cmd (render-args s out nil))))
+      (must (list "bash" "-c"
+              "set -eu; test \"$(ls -A \"$1\" | wc -l)\" = 13; set -- \"$1\"/*; test \"$#\" = 13; for f; do test \"$(stat -c %a -- \"$f\")\" = 644; done" "bash" out))
+      (must (list "rm" "-rf" "--" out))
+      (umask-loop s cmd (cdr masks)))))
+
+;; RLIMIT exact-fit/one-short, append offset, and pre-publish stdout summary RLIMIT guard.
+(def- size-checks ((s Suite) (cmd Args) (t0 Tools)) -> i64 (!exec !fs !fs-ro !io)
+  (if (not (and (tools-limit t0) (tools-bash t0))) (skip "RLIMIT_FSIZE" "prlimit and bash")
+    (let* ((root (suite-dir s)) (out (cat root "/limits")) (file (cat root "/limited-stdout"))
+           (help (core/help-text "")) (n (len help)) (go (append cmd (list "--help"))))
+      (must (list "rm" "-rf" "--" out))
+      (must (list "mkdir" "-p" out))
+      (write-file (cat out "/cases.json") "prior")
+      (expect-error (append (list "prlimit" "--fsize=100000:" "--") (append cmd (render-args s out nil))) "RLIMIT_FSIZE")
+      (checks/require-check (and (equal (read-file (cat out "/cases.json")) "prior")
+                                 (equal (sys-readdir-result out) (list "cases.json"))) "limited render preserves outputs")
+      ;; Pre-publish stdout summary RLIMIT guard: all 13 output files fit (< 2,000,010 B), only appended stdout summary exceeds limit!
+      (must (list "truncate" "-s" "2000000" file))
+      (expect-error (limited (append cmd (render-args s out nil)) file 2000010 t) "standard output does not admit summary")
+      (checks/require-check (and (equal (read-file (cat out "/cases.json")) "prior")
+                                 (equal (sys-readdir-result out) (list "cases.json"))) "stdout summary limit blocks before publish")
+      (must (limited go file n nil))
+      (checks/require-check (equal (read-file file) help) "exact limit help")
+      (expect-error (limited go file (fx- n 1) nil) "")
+      (checks/require-check (equal (read-file file) "") "no partial bounded stream output")
+      (write-file file "existing\n")
+      (expect-error (limited go file n t) "")
+      (checks/require-check (equal (read-file file) "existing\n") "O_APPEND starts at EOF")
+      0)))
+
+;; The shell opens the redirected file before exec, with a strict inherited soft limit.
+(def- limited ((cmd Args) (file str) (n i64) (append? bool)) -> Args
+  (append (list "bash" "-c" (if append?
+      "set -eu; f=$1; shift; exec \"$@\" >>\"$f\"" "set -eu; f=$1; shift; exec \"$@\" >\"$f\"") "bash" file
+      "prlimit" (cat "--fsize=" (str n) ":") "--") cmd))
+
+;; Opus M1: hidden parent (/proc/PPID unreadable) and exited parent must work for --help, render, decode, and usage errors.
+(def- hidden-parent-checks ((s Suite) (cmd Args) (t0 Tools)) -> i64 (!exec !fs !io)
+  (if (not (and (tools-bash t0) (tools-hide-parent t0))) (skip "hidden parent /proc/PPID" "unshare -rm with tmpfs mount")
+    (let* ((root (suite-dir s)) (out (cat root "/hideparent")) (res (cat root "/hp-res.json"))
+           (script (cat
+             "set -eu\n"
+             "out=$1; mdir=$2; res=$3; shift 3\n"
+             "mount -t tmpfs none /proc/$$\n"
+             "test ! -r \"/proc/$$/stat\"\n"
+             "\"$@\" --help | grep -q 'w6_vl_cases.aln render'\n"
+             "\"$@\" render --model-dir \"$mdir\" --out-dir \"$out\" >/dev/null\n"
+             "test \"$(ls -A \"$out\" | wc -l)\" = 13\n"
+             "\"$@\" decode --model-dir \"$mdir\" --cases \"$out/cases.json\" --results \"$res\" | grep -q 'W6_VL_ANSWERS FAIL'\n"
+             "rc=0; err=$(\"$@\" --unknown 2>&1) || rc=$?\n"
+             "test \"$rc\" -eq 2\n"
+             "echo \"$err\" | grep -q 'w6_vl_cases.aln: error:'\n")))
+      (must (list "rm" "-rf" "--" out))
+      (must (list "mkdir" "-p" out))
+      (write-file res "{\"results\":[]}")
+      (must (append (list "unshare" "-rm" "bash" "-c" script "bash" out (suite-model s) res) cmd))
+      ;; Exited parent test: launching subshell exits immediately while child runs, reparenting child.
+      (let ((exited-script (cat
+              "set -eu\n"
+              "flag=$1; shift\n"
+              "bash -c '(\"$@\" --help >\"$0.out\" 2>\"$0.err\"; echo $? >\"$0.rc\") &' \"$flag\" \"$@\"\n"
+              "for _ in $(seq 1 200); do test -s \"$flag.rc\" && break; sleep 0.02; done\n"
+              "test \"$(cat \"$flag.rc\")\" = 0\n"
+              "grep -q 'w6_vl_cases.aln render' \"$flag.out\"\n")))
+        (must (list "rm" "-f" "--" (cat root "/ep.out") (cat root "/ep.err") (cat root "/ep.rc")))
+        (must (append (list "bash" "-c" exited-script "bash" (cat root "/ep")) cmd)))
+      (must (list "rm" "-rf" "--" out))
+      0)))
+
+;; Real kernel hidepid=2 test (uid 1 child of hidden uid 0 parent) when host supports newuidmap/subuid.
+;; Reports an explicit [SKIP] under uid 0 (for example unshare -r) or when python3 is absent.
+(def- hidepid2-check ((s Suite) (t0 Tools)) -> i64 (!exec !fs !io)
+  (cond
+    ((not (tools-hidepid2 t0)) (skip "hidepid=2 cross-uid procfs" "non-root newuidmap/newgidmap mapping, proc mount or setpriv"))
+    ((equal (tools-py3 t0) "") (skip "hidepid=2 cross-uid procfs" "python3"))
+    (t
+     (let* ((root (suite-dir s)) (out (cat root "/hidepid2")) (py (tools-py3 t0))
+            (driver (cat
+              "import os, pwd, subprocess, sys\n"
+              "cli, mdir, out = sys.argv[1:4]\n"
+              "uid, gid = os.getuid(), os.getgid()\n"
+              "user = pwd.getpwuid(uid).pw_name\n"
+              "su = next(int(l.split(':')[1]) for l in open('/etc/subuid') if l.startswith(user + ':'))\n"
+              "sg = next(int(l.split(':')[1]) for l in open('/etc/subgid') if l.startswith(user + ':'))\n"
+              "r1, w1 = os.pipe(); r2, w2 = os.pipe()\n"
+              "body = f'''set -eu\n"
+              "echo ready >&{w1}; read -r go <&{r2}\n"
+              "mount -t proc -o hidepid=2 proc /proc\n"
+              "setpriv --reuid=1 --regid=1 --clear-groups bash -c '\n"
+              "  set -eu; test ! -r \"/proc/$PPID/stat\"\n"
+              "  \"{cli}\" --help | grep -q \"w6_vl_cases.aln render\"\n"
+              "  \"{cli}\" render --model-dir \"{mdir}\" --out-dir \"{out}\" >/dev/null\n"
+              "  test \"$(ls -A \"{out}\" | wc -l)\" = 13\n"
+              "  rc=0; err=$(\"{cli}\" --unknown 2>&1) || rc=$?\n"
+              "  test \"$rc\" -eq 2; echo \"$err\" | grep -q \"w6_vl_cases.aln: error:\"\n"
+              "'\n'''\n"
+              "p = subprocess.Popen(['unshare','--user','--mount','--pid','--fork','bash','-c',body],\n"
+              "                     pass_fds=(w1, r2), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)\n"
+              "os.close(w1); os.close(r2)\n"
+              "assert os.read(r1, 64).strip() == b'ready'; os.close(r1)\n"
+              "subprocess.run(['newuidmap', str(p.pid), '0', str(uid), '1', '1', str(su), '10'], check=True)\n"
+              "subprocess.run(['newgidmap', str(p.pid), '0', str(gid), '1', '1', str(sg), '10'], check=True)\n"
+              "os.write(w2, b'go\\n'); os.close(w2)\n"
+              "o, e = p.communicate(timeout=30)\n"
+              "if p.returncode != 0: sys.stderr.write(e); sys.exit(p.returncode)\n")))
+       (must (list "rm" "-rf" "--" out))
+       (must (list "mkdir" "-p" out))
+       (must (list "chmod" "0777" out))
+       (must (list "chmod" "0755" root (suite-model s)))
+       (must (list "chmod" "0644" (cat (suite-model s) "/tokenizer.json") (cat (suite-model s) "/tokenizer_config.json")))
+       (must (list "chmod" "0755" (car (suite-elf s))))
+       (must (list py "-c" driver (car (suite-elf s)) (suite-model s) out))
+       (must (list "rm" "-rf" "--" out))
+       0))))
+
+;; The missing-proc jail has a fake Apple marker: emits diagnostics when fd 2 is a pipe (Opus M1),
+;; and stays silent when fd 2 is a regular file (never risking SIGXFSZ without /proc/self/limits).
+(def- jail-check ((s Suite) (t0 Tools)) -> i64 (!exec !fs !fs-ro !io)
+  (if (not (tools-jail t0)) (skip "no-proc chroot" "unshare -r and chroot")
+    (let* ((j (cat (suite-dir s) "/jail")) (fake (cat j "/System/Library/CoreServices"))
+           (errf (cat (suite-dir s) "/jail-reg.err")))
+      (must (list "mkdir" "-p" (cat j "/proc") fake))
+      (write-file (cat fake "/SystemVersion.plist") "fake\n")
+      (must (list "cp" (car (suite-elf s)) (cat j "/program")))
+      (let* ((cli (list "unshare" "-r" "chroot" j "/program")) (r (exec (append cli (list "--help")))))
+        (checks/require-check (and (fx= (at r 0) 1) (equal (at r 1) "")
+                                   (fx>= (string-find (at r 2) "w6_vl_cases.aln: error:" 0) 0))
+          "no-proc chroot must fail closed and emit diagnostic on non-regular fd 2")
+        (expect-error (append cli '("render" "--model-dir" "/model" "--out-dir" "/out")) "w6_vl_cases.aln: error:")
+        (checks/require-check (null (sys-stat (cat j "/out"))) "no-proc render must fail before mkdir")
+        (if (tools-bash t0)
+          (let ((rf (exec (append (list "bash" "-c" "set -eu; f=$1; shift; exec \"$@\" 2>\"$f\"" "bash" errf)
+                            (append cli (list "--help"))))))
+            (checks/require-check (and (fx= (at rf 0) 1) (equal (at rf 1) "") (equal (read-file errf) ""))
+              "no-proc chroot must stay silent when fd 2 is a regular file"))))
+      0)))
+
+;; Injects syscall faults into the strict ELF: readback, fchmod:EPERM (C05), stage fsync/pwrite64,
+;; publication order renameat2 at call 5 and call 13 (C13: cases.json strictly last), and mkdir ancestor fsync (C12).
+(def- fault-checks ((s Suite) (t0 Tools)) -> i64 (!exec !fs !fs-ro !io)
+  (if (not (tools-trace t0)) (skip "syscall fault injection" "strace with inject support")
+    (let* ((dir (suite-dir s)) (out (cat dir "/fault")) (trace (cat dir "/trace"))
+           (cmd (append (suite-elf s) (render-args s out nil))))
+      (must (list "rm" "-rf" "--" out))
+      (must (list "mkdir" "-p" out))
+      (write-file (cat out "/cases.json") "prior manifest")
+      (write-file (cat out "/img_0_ocr_passkey.png") "prior PNG")
+      ;; Pre-commit faults: all must leave prior bytes intact and 0 staging names.
+      (fault-loop cmd trace out '("pread64:error=EIO:when=5" "pread64:poke_exit=@arg2=00:when=5" "pread64:retval=7:when=12"
+                                  "pread64:retval=0:when=12" "pread64:retval=1:when=6" "fchmod:error=EPERM:when=1"
+                                  "pwrite64:error=EIO:when=1" "fdatasync:error=EIO:when=1" "fsync:error=EIO:when=1"
+                                  "renameat2:error=EIO:when=1"))
+      ;; Opus C13: renameat2:EIO at call 5 and call 13 proves cases.json is published strictly LAST, with 0 orphans.
+      (expect-error (append (list "strace" "-qq" "-yy" "-o" trace "-e" "inject=renameat2:error=EIO:when=5" "--") cmd)
+        "atomic output rename failed")
+      (checks/require-check (and (fx>= (string-find (read-file trace) "(INJECTED)" 0) 0)
+                                 (equal (read-file (cat out "/cases.json")) "prior manifest")
+                                 (no-staging-files? out))
+        "C13 renameat2@5 keeps prior manifest and leaves 0 orphans")
+      (expect-error (append (list "strace" "-qq" "-yy" "-o" trace "-e" "inject=renameat2:error=EIO:when=13" "--") cmd)
+        "atomic output rename failed")
+      (let ((log13 (read-file trace)))
+        (checks/require-check (and (fx>= (string-find log13 "(INJECTED)" 0) 0)
+                                   (fx>= (string-find log13 "\"cases.json\"" 0) 0)
+                                   (equal (read-file (cat out "/cases.json")) "prior manifest")
+                                   (no-staging-files? out))
+          "C13 renameat2@13 targets cases.json last, keeps prior manifest, and leaves 0 orphans"))
+      ;; Opus C12: mkdir ancestor fsync fault (when=1 child dir fsync, when=2 parent dir fsync) blocks before staging.
+      (mkdir-fsync-fault s trace "1")
+      (mkdir-fsync-fault s trace "2")
+      ;; Post-commit dir fsync failure leaves published files intact.
+      (must (list "rm" "-rf" "--" out))
+      (must (list "mkdir" "-p" out))
+      (write-file (cat out "/cases.json") "prior manifest")
+      (expect-error (append (list "strace" "-qq" "-yy" "-o" trace "-e" "inject=fsync:error=EIO:when=14" "--") cmd)
+        "directory fsync failed after publish")
+      (checks/require-check (and (fx>= (string-find (read-file trace) "(INJECTED)" 0) 0)
+                                 (fx= (length (sys-readdir-result out)) 13)
+                                 (not (equal (read-file (cat out "/cases.json")) "prior manifest")))
+        "post-commit failure leaves the published files intact")
+      ;; SIGTERM, SIGHUP, SIGKILL, setsid pgid kill, direct --internal-guard invariants, and EMFILE rollback.
+      (signal-and-emfile-checks s t0))))
+
+;; True when no ".vl-cases.*" staging files remain in dir.
+(def- no-staging-files? ((dir str)) -> bool !fs-ro
+  (no-staging-loop (sys-readdir-result dir)))
+
+(def- no-staging-loop ((xs (list str))) -> bool
+  (cond ((null xs) t)
+        ((string-eq-at (car xs) 0 ".vl-cases.") nil)
+        (t (no-staging-loop (cdr xs)))))
+
+;; Verifies mkdir-next fsync(child) (when=1) and fsync(parent) (when=2) fail closed (Opus C12).
+(def- mkdir-fsync-fault ((s Suite) (trace str) (when-n str)) -> bool (!exec !fs !fs-ro)
+  (let* ((base (cat (suite-dir s) "/mkfsync-" when-n))
+         (target (cat base "/a/b"))
+         (cmd (append (suite-elf s) (render-args s target nil))))
+    (must (list "rm" "-rf" "--" base))
+    (must (list "mkdir" "-p" base))
+    (expect-error (append (list "strace" "-qq" "-o" trace "-e" (cat "inject=fsync:error=EIO:when=" when-n) "--") cmd)
+      "cannot open directory")
+    (checks/require-check (and (fx>= (string-find (read-file trace) "(INJECTED)" 0) 0)
+                               (null (sys-stat target)))
+      (cat "C12 mkdir ancestor fsync fault when=" when-n))
+    (must (list "rm" "-rf" "--" base))))
+
+;; Every pre-commit fault must be hit, leave previous bytes intact and leave no staging names.
+(def- fault-loop ((cmd Args) (trace str) (out str) (faults Args)) -> bool (!exec !fs-ro)
+  (if (null faults) t
+    (progn
+      (expect-error (append (list "strace" "-qq" "-yy" "-o" trace "-e" (cat "inject=" (car faults)) "--") cmd) "")
+      (let* ((log (read-file trace)) (hit (string-find log "(INJECTED" 0)))
+        (checks/require-check (fx>= hit 0) (cat "fault not reached: " (car faults)))
+        ;; An EOF-skip mutant shifts the injection to the next file, which must not count as coverage.
+        (if (equal (car faults) "pread64:retval=1:when=6")
+          (let ((eof (string-find log ", 1, 18755)" 0)))
+            (checks/require-check (and (fx>= eof 0) (fx= (bytes-find-byte-in log eof hit 10) -1))
+              "EOF injection must land on the final PNG probe"))))
+      (checks/require-check (and (equal (read-file (cat out "/cases.json")) "prior manifest")
+                                 (equal (read-file (cat out "/img_0_ocr_passkey.png")) "prior PNG")
+                                 (fx= (length (sys-readdir-result out)) 2)) (cat "fault cleanup: " (car faults)))
+      (fault-loop cmd trace out (cdr faults)))))
+
+;; Kills the exact suite-created renderer ELF (verified via /proc/<pid>/exe, /proc/<pid>/cmdline, and ppid)
+;; inside the staging window with SIGTERM, SIGHUP, SIGKILL, and setsid process-group killpg, exercises
+;; --internal-guard directly (pre-pin st_size == 0 preservation and pinned inode check), and checks EMFILE rollback.
+(def- signal-and-emfile-checks ((s Suite) (t0 Tools)) -> i64 (!exec !fs !fs-ro !io)
+  (let* ((root (suite-dir s)) (cli (car (suite-elf s))) (mdir (suite-model s))
+         (py (tools-py3 t0))
+         (sig-driver (cat
+           "import os, signal, subprocess, sys, time\n"
+           "cli, mdir, root = sys.argv[1:4]\n"
+           "want_exe = os.path.realpath(cli)\n"
+           "def child_of(ppid, target_dir):\n"
+           "    need = target_dir.encode()\n"
+           "    for nm in os.listdir('/proc'):\n"
+           "        if not nm.isdigit(): continue\n"
+           "        try:\n"
+           "            if os.path.realpath(f'/proc/{nm}/exe') != want_exe: continue\n"
+           "            argv = open(f'/proc/{nm}/cmdline', 'rb').read().split(b'\\x00')\n"
+           "            if b'render' not in argv or need not in argv: continue\n"
+           "            st = open(f'/proc/{nm}/stat').read()\n"
+           "            if int(st[st.rfind(')')+2:].split()[1]) == ppid: return int(nm)\n"
+           "        except OSError: pass\n"
+           "    return None\n"
+           "for name, sig in (('SIGTERM', signal.SIGTERM), ('SIGHUP', signal.SIGHUP), ('SIGKILL', signal.SIGKILL)):\n"
+           "    d = os.path.join(root, 'sig-' + name)\n"
+           "    subprocess.run(['rm', '-rf', '--', d], check=True); os.makedirs(d)\n"
+           "    open(os.path.join(d, 'cases.json'), 'w').write('prior manifest')\n"
+           "    open(os.path.join(d, 'img_0_ocr_passkey.png'), 'w').write('prior PNG')\n"
+           "    p = subprocess.Popen(['strace', '-qq', '-o', '/dev/null', '-e', 'trace=fsync',\n"
+           "                          '-e', 'inject=fsync:delay_enter=2000000:when=13', '--',\n"
+           "                          cli, 'render', '--model-dir', mdir, '--out-dir', d],\n"
+           "                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+           "    dl = time.monotonic() + 15.0\n"
+           "    while time.monotonic() < dl:\n"
+           "        if len([x for x in os.listdir(d) if x.startswith('.vl-cases.')]) == 13: break\n"
+           "        time.sleep(0.01)\n"
+           "    assert len([x for x in os.listdir(d) if x.startswith('.vl-cases.')]) == 13, name\n"
+           "    time.sleep(0.05)\n"
+           "    cpid = child_of(p.pid, d); assert cpid is not None, name\n"
+           "    os.kill(cpid, sig); p.wait(timeout=10)\n"
+           "    dl2 = time.monotonic() + 3.0\n"
+           "    while time.monotonic() < dl2 and any(x.startswith('.vl-cases.') for x in os.listdir(d)):\n"
+           "        time.sleep(0.01)\n"
+           "    assert sorted(os.listdir(d)) == ['cases.json', 'img_0_ocr_passkey.png'], (name, os.listdir(d))\n"
+           "    assert open(os.path.join(d, 'cases.json')).read() == 'prior manifest'\n"
+           "    assert open(os.path.join(d, 'img_0_ocr_passkey.png')).read() == 'prior PNG'\n"
+           "    subprocess.run(['rm', '-rf', '--', d], check=True)\n"
+           "# Process-group killpg proves setsid isolates the cleanup guard from parent pgid kills.\n"
+           "dpg = os.path.join(root, 'sig-pgid')\n"
+           "subprocess.run(['rm', '-rf', '--', dpg], check=True); os.makedirs(dpg)\n"
+           "open(os.path.join(dpg, 'cases.json'), 'w').write('prior manifest')\n"
+           "p = subprocess.Popen(['strace', '-qq', '-o', '/dev/null', '-e', 'trace=fsync',\n"
+           "                      '-e', 'inject=fsync:delay_enter=2000000:when=13', '--',\n"
+           "                      cli, 'render', '--model-dir', mdir, '--out-dir', dpg],\n"
+           "                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)\n"
+           "dl = time.monotonic() + 15.0\n"
+           "while time.monotonic() < dl:\n"
+           "    if len([x for x in os.listdir(dpg) if x.startswith('.vl-cases.')]) == 13: break\n"
+           "    time.sleep(0.01)\n"
+           "assert len([x for x in os.listdir(dpg) if x.startswith('.vl-cases.')]) == 13, 'pgid'\n"
+           "time.sleep(0.05)\n"
+           "cpid = child_of(p.pid, dpg); assert cpid is not None, 'pgid'\n"
+           "os.killpg(p.pid, signal.SIGKILL); p.wait(timeout=10)\n"
+           "dl2 = time.monotonic() + 3.0\n"
+           "while time.monotonic() < dl2 and any(x.startswith('.vl-cases.') for x in os.listdir(dpg)):\n"
+           "    time.sleep(0.01)\n"
+           "assert sorted(os.listdir(dpg)) == ['cases.json'], ('pgid orphans', os.listdir(dpg))\n"
+           "assert open(os.path.join(dpg, 'cases.json')).read() == 'prior manifest'\n"
+           "subprocess.run(['rm', '-rf', '--', dpg], check=True)\n"
+           "# Pre-registered unpinned window: calibrate 1st .vl-cases.* openat index, delay_exit, SIGKILL before pin\n"
+           "d2 = os.path.join(root, 'sig-pre-openat')\n"
+           "tr2 = os.path.join(root, 'sig-pre-openat.tr')\n"
+           "subprocess.run(['rm', '-rf', '--', d2, tr2], check=True); os.makedirs(d2)\n"
+           "subprocess.run(['strace', '-qq', '-o', tr2, '-e', 'trace=openat', '--',\n"
+           "                cli, 'render', '--model-dir', mdir, '--out-dir', d2], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+           "k_open = next(i + 1 for i, ln in enumerate(open(tr2)) if '.vl-cases.' in ln)\n"
+           "subprocess.run(['rm', '-rf', '--', d2], check=True); os.makedirs(d2)\n"
+           "open(os.path.join(d2, 'cases.json'), 'w').write('prior manifest')\n"
+           "p = subprocess.Popen(['strace', '-qq', '-o', '/dev/null', '-e', 'trace=openat',\n"
+           "                      f'-e', f'inject=openat:delay_exit=2000000:when={k_open}', '--',\n"
+           "                      cli, 'render', '--model-dir', mdir, '--out-dir', d2],\n"
+           "                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+           "dl = time.monotonic() + 15.0\n"
+           "while time.monotonic() < dl:\n"
+           "    if any(x.startswith('.vl-cases.') for x in os.listdir(d2)): break\n"
+           "    time.sleep(0.01)\n"
+           "assert any(x.startswith('.vl-cases.') for x in os.listdir(d2)), 'pre-openat window not reached'\n"
+           "cpid = child_of(p.pid, d2); assert cpid is not None\n"
+           "os.kill(cpid, signal.SIGKILL); p.wait(timeout=10)\n"
+           "dl2 = time.monotonic() + 3.0\n"
+           "while time.monotonic() < dl2 and any(x.startswith('.vl-cases.') for x in os.listdir(d2)):\n"
+           "    time.sleep(0.01)\n"
+           "assert sorted(os.listdir(d2)) == ['cases.json'], ('pre-openat orphan', os.listdir(d2))\n"
+           "assert open(os.path.join(d2, 'cases.json')).read() == 'prior manifest'\n"
+           "subprocess.run(['rm', '-rf', '--', d2, tr2], check=True)\n"
+           "# Direct --internal-guard checks: pre-pin preserves non-empty same-UID file (st_size == 0 required),\n"
+           "# unlinks empty pre-pin file, preserves replaced pinned inode, and unlinks matching pinned non-empty file.\n"
+           "dg = os.path.join(root, 'guard-direct')\n"
+           "subprocess.run(['rm', '-rf', '--', dg], check=True); os.makedirs(dg)\n"
+           "dst = os.stat(dg)\n"
+           "gp = subprocess.Popen([cli, '--internal-guard', dg, str(dst.st_dev), str(dst.st_ino)],\n"
+           "                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)\n"
+           "assert gp.stdout.readline().strip() == 'ready'\n"
+           "def gcmd(line):\n"
+           "    gp.stdin.write(line + '\\n'); gp.stdin.flush()\n"
+           "    assert gp.stdout.readline().strip() == 'ok', line\n"
+           "f_nonempty = os.path.join(dg, '.vl-cases.foreignnonempty1')\n"
+           "f_empty = os.path.join(dg, '.vl-cases.emptyprepin1234')\n"
+           "f_pfor = os.path.join(dg, '.vl-cases.pinnedforeign1')\n"
+           "f_pkeep = os.path.join(dg, '.keep-orig-inode')\n"
+           "f_pown = os.path.join(dg, '.vl-cases.pinnedowned123')\n"
+           "gcmd('pre .vl-cases.foreignnonempty1'); open(f_nonempty, 'w').write('foreign bytes')\n"
+           "gcmd('pre .vl-cases.emptyprepin1234'); open(f_empty, 'w').close()\n"
+           "gcmd('pre .vl-cases.pinnedforeign1'); open(f_pfor, 'w').write('orig')\n"
+           "os.link(f_pfor, f_pkeep); pst = os.stat(f_pfor)\n"
+           "gcmd(f'pin .vl-cases.pinnedforeign1 {pst.st_dev} {pst.st_ino}')\n"
+           "open(f_pfor + '.new', 'w').write('replaced foreign'); os.replace(f_pfor + '.new', f_pfor)\n"
+           "gcmd('pre .vl-cases.pinnedowned123'); open(f_pown, 'w').write('staged bytes')\n"
+           "ost = os.stat(f_pown); gcmd(f'pin .vl-cases.pinnedowned123 {ost.st_dev} {ost.st_ino}')\n"
+           "gp.stdin.write('quit\\n'); gp.stdin.flush(); assert gp.wait(timeout=10) == 0\n"
+           "assert os.path.exists(f_nonempty) and open(f_nonempty).read() == 'foreign bytes', 'pre-pin deleted non-empty file'\n"
+           "assert not os.path.exists(f_empty), 'pre-pin did not unlink empty staging file'\n"
+           "assert os.path.exists(f_pfor) and open(f_pfor).read() == 'replaced foreign', 'pinned deleted replaced inode'\n"
+           "assert not os.path.exists(f_pown), 'pinned did not unlink owned non-empty staging file'\n"
+           "subprocess.run(['rm', '-rf', '--', dg], check=True)\n"))
+         (py-skip (if (equal py "") (skip "signal and guard rollback" "python3")
+                    (progn (must (list py "-c" sig-driver cli mdir root)) 0))))
+    ;; EMFILE rollback: tight RLIMIT_NOFILE fails mid-staging -> rc 1, 0 .vl-cases.* orphans, prior manifest intact!
+    (if (tools-bash t0)
+      (let ((ed (cat root "/emfile")))
+        (must (list "rm" "-rf" "--" ed))
+        (must (list "mkdir" "-p" ed))
+        (write-file (cat ed "/cases.json") "prior manifest")
+        (expect-error (list "bash" "-c" "set -eu; ulimit -n 14; exec \"$@\"" "bash"
+                            cli "render" "--model-dir" mdir "--out-dir" ed) "w6_vl_cases.aln: error:")
+        (checks/require-check (and (equal (read-file (cat ed "/cases.json")) "prior manifest")
+                                   (equal (sys-readdir-result ed) (list "cases.json")))
+          "EMFILE rollback leaves 0 orphans and preserves prior manifest")
+        (must (list "rm" "-rf" "--" ed))))
+    py-skip))
+
+;; Runs the full cases on one CLI launcher.
+(def- exercise ((s Suite) (cmd Args) (t0 Tools)) -> i64 (!exec !fs !fs-ro !io)
+  (parity s cmd (tools-python t0) t0)
+  (preflight-output s cmd)
+  (let ((bad (exec (append cmd (list "render" "--help" "--out-dir" (bytes-byte 255))))))
+    (checks/require-check (and (fx= (at bad 0) 2) (equal (at bad 1) "")) "invalid UTF-8 before --help"))
+  (fx+ (fx+ (stdio-checks s cmd t0) (size-checks s cmd t0)) (hidden-parent-checks s cmd t0)))
+
+;; Compiles all strict targets with 180s cap (Opus L5), including the pure caps-none core and checks.
+(def- compile-suite ((s Suite)) -> bool (!exec !io !try)
+  (let* ((dir (suite-dir s)) (build (list "build/alien" "--strict-types" "-O2" "--verify-ir" "--lib-dir" "lib"
+                                      "--lib-dir" "bench/ml/w6" "--lib-dir" "tests/ml/w6")))
+    (must-build (append build (list "--caps" "none" "--file" "bench/ml/w6/w6_vl_cases_core.aln" "--out-elf" (cat dir "/core"))))
+    (must-build (append build (list "--caps" "none" "--file" "tests/ml/w6/w6_vl_cases_core_checks.aln" "--out-elf" (cat dir "/pure"))))
+    (must-build (append build (list "--file" "bench/ml/w6/w6_vl_cases.aln" "--out-elf" (car (suite-elf s)))))
+    (checks/check-all)
+    (negative-inproc-checks)
+    (scaling-check)))
+
+;; Initializes synthetic checkpoint data and a private runner cache. The size tests must restrict the
+;; script and its relay, not force a cold compiler to write an ELF under the small file-size limit.
+(def- run-suite ((dir str) (subject str)) -> i64 (!exec !fs !fs-ro !io !try)
+  (let* ((cwd (sh/cwd))
+         (root (if (null cwd) (error "run from the checkout root") cwd))
+         (model (cat dir "/model"))
+         (runner (list "/usr/bin/env" "-u" "ALIEN_SCRIPT_NO_CACHE" (cat root "/build/alien-run") "--cache-dir" (cat dir "/cache")
+                   "--strict-types" "-O2" "--lib-dir" (cat root "/lib") "--lib-dir" (cat root "/bench/ml/w6")))
+         (script (cat root "/bench/ml/w6/w6_vl_cases.aln"))
+         (s (make-suite dir root model (list (cat dir "/cli"))
+              (append runner (list script)))))
+    (must (list "mkdir" "-p" model))
+    (write-file (cat model "/tokenizer.json") (checks/tokenizer-json))
+    (write-file (cat model "/tokenizer_config.json") "{\"tokenizer_class\":\"PreTrainedTokenizerFast\"}")
+    (compile-suite s)
+    (if (not (equal subject "elf")) (must-build (append runner (list "--build-only" script))))
+    (let* ((t0 (preflight-tools s)) (py (if (equal (tools-python t0) "") (skip "live legacy differential" "Python oracle dependencies, pinned fonts or Git history") 0))
+           (a (if (equal subject "script") 0 (exercise s (suite-elf s) t0)))
+           (b (if (equal subject "elf") 0 (exercise s (suite-script s) t0)))
+           (hp2 (hidepid2-check s t0)))
+      (fx+ (fx+ py (fx+ a b)) (fx+ hp2 (fx+ (jail-check s t0) (fault-checks s t0)))))))
+
+;; Makes skip counts visible and supports a separate verification run for each launcher.
+(def xa-cli-main () -> i64 (!exec !fs !fs-ro !io !try)
+  (let* ((args (cdr (sys-argv)))
+         (subject (cond ((null args) "both") ((equal args '("--subject" "elf")) "elf")
+                        ((equal args '("--subject" "script")) "script") (t (error "expected --subject elf or script"))))
+         (skips (sh/with-temp-dir "vl-cases-test" (lambda ((dir str)) -> i64 (run-suite dir subject)))))
+    (if (fx= skips 0) (print "W6_VL_CASES_ALL_PASSED") (print (cat "W6_VL_CASES_PASSED_WITH_SKIPS " (str skips))))
+    0))
