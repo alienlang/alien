@@ -1269,8 +1269,9 @@
          ((r/Err err) (r/Err err))
          ((r/Ok et) (r/Ok (der-seq (list nt et))))))))
 
-  ;; Validate PKCS#8 [0] Attributes (DER SET OF SEQUENCE { OID, non-empty SET OF ANY }).
-  (def- validate-pkcs8-attrs ((s str) (p i64) (end i64) (left i64) (prev (? str))) -> (r/Result bool str)
+  ;; Validate PKCS#8 [0] Attributes: SEQUENCE { OID, non-empty SET OF ANY } items in any order. DER requires sorting,
+  ;; but OpenSSL accepts any order, and the attributes are only checked for structure, then discarded.
+  (def- validate-pkcs8-attrs ((s str) (p i64) (end i64) (left i64)) -> (r/Result bool str)
     (cond
       ((fx= p end) (r/Ok t))
       ((fx<= left 0) (r/Err "x509: PKCS#8 attribute count exceeds limit"))
@@ -1278,32 +1279,26 @@
        (match (read-tlv s p end)
          ((r/Err e) (r/Err e))
          ((r/Ok attr)
-          (let ((cur (sub s (tlv-tlv-start attr) (tlv-next attr))))
-            (cond
-              ((not (tlv-is? attr 0 t 16))
-               (r/Err "x509: PKCS#8 Attribute must be SEQUENCE"))
-              ((and (not (null prev)) (not (der-bytes-le? prev cur)))
-               (r/Err "x509: non-canonical DER SET ordering in PKCS#8 attributes"))
-              (t
-               (match (read-tlv s (tlv-val-start attr) (tlv-val-end attr))
+          (if (not (tlv-is? attr 0 t 16))
+            (r/Err "x509: PKCS#8 Attribute must be SEQUENCE")
+            (match (read-tlv s (tlv-val-start attr) (tlv-val-end attr))
+              ((r/Err e) (r/Err e))
+              ((r/Ok oid-tlv)
+               (match (decode-oid-tlv s oid-tlv)
                  ((r/Err e) (r/Err e))
-                 ((r/Ok oid-tlv)
-                  (match (decode-oid-tlv s oid-tlv)
+                 ((r/Ok _oid)
+                  (match (read-exact-tlv s (tlv-next oid-tlv) (tlv-val-end attr))
                     ((r/Err e) (r/Err e))
-                    ((r/Ok _oid)
-                     (match (read-exact-tlv s (tlv-next oid-tlv) (tlv-val-end attr))
-                       ((r/Err e) (r/Err e))
-                       ((r/Ok set-tlv)
-                        (cond
-                          ((not (tlv-is? set-tlv 0 t 17))
-                           (r/Err "x509: PKCS#8 Attribute values must be SET"))
-                          ((fx= (tlv-val-start set-tlv) (tlv-val-end set-tlv))
-                           (r/Err "x509: PKCS#8 Attribute values SET must not be empty"))
-                          (t
-                           (match (validate-der-elems s (tlv-val-start set-tlv) (tlv-val-end set-tlv) 16 64 t nil)
-                             ((r/Err e) (r/Err e))
-                             ((r/Ok _)
-                              (validate-pkcs8-attrs s (tlv-next attr) end (fx- left 1) cur)))))))))))))))))))
+                    ((r/Ok set-tlv)
+                     (cond
+                       ((not (tlv-is? set-tlv 0 t 17))
+                        (r/Err "x509: PKCS#8 Attribute values must be SET"))
+                       ((fx= (tlv-val-start set-tlv) (tlv-val-end set-tlv))
+                        (r/Err "x509: PKCS#8 Attribute values SET must not be empty"))
+                       (t
+                        (match (validate-der-elems s (tlv-val-start set-tlv) (tlv-val-end set-tlv) 16 64 t nil)
+                          ((r/Err e) (r/Err e))
+                          ((r/Ok _) (validate-pkcs8-attrs s (tlv-next attr) end (fx- left 1))))))))))))))))))
 
   ;; Check optional PKCS#8 [0] attributes and v1-only [1] publicKey BIT STRING up to exact end ce.
   (def- check-pkcs8-tail ((der str) (pos i64) (ce i64) (ver i64) (expect-pub (? str))) -> (r/Result bool str)
@@ -1314,7 +1309,7 @@
         ((r/Ok t1)
          (cond
            ((tlv-is? t1 2 t 0)
-            (match (validate-pkcs8-attrs der (tlv-val-start t1) (tlv-val-end t1) 64 nil)
+            (match (validate-pkcs8-attrs der (tlv-val-start t1) (tlv-val-end t1) 64)
               ((r/Err e) (r/Err e))
               ((r/Ok _) (check-pkcs8-pub-only der (tlv-next t1) ce ver expect-pub))))
            (t (check-pkcs8-pub-only der pos ce ver expect-pub)))))))
