@@ -55,7 +55,7 @@
     "bench/multicore/bench_acr_scale.aln": "196eca83299e94a2791b862f8cac4f3291aec8f1353a7fb6cdca6fb041489d2f",
     "bench/multicore/bench_primitives.aln": "f58f9fd7dd3f544a74c0582aca89638c358bb6af04c69c78844488c68c951605",
     "bench/multicore/bench_subsystems.aln": "8e2f068baf7202dd763126bf339aceca9ca4dba9bba1f8d4bd7ae04356129792",
-    "bench/multicore/floors.json": "062a74c07e98cab0ee32230a569c9eecf9f9a812e2af1b82e58f6189926d2e44",
+    "bench/multicore/floors.json": "9f9701df260a0e0f9c55d1ba42c693ef2e53cb3e6eb36f61b88c2f77797c776e",
     "bench/multicore/mc_host.aln": "2ee56b656943aca62ff5d97f6e6bd3ee005b0aa558ab26dad7f50e9adfa7fd39",
     "bench/multicore/run_multicore_bench.aln": "a85bb1f7657508302e66d385d3b61156f949c10287982541ce6c5a2bb36a0aac",
     "bench/perf_guard/actors.aln": "0a61eae87060f6b130937948a70c5bf640a85fb6900a33fea3e1eb84b952b86e",
