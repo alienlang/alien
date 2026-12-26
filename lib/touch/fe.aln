@@ -1488,10 +1488,10 @@
   (def- local-eq? ((nm str) (xs (list str))) -> bool
     (cond ((null xs) nil) ((eq nm (car xs)) t) (t (local-eq? nm (cdr xs)))))
 
-  ;; Fast all-lowercase-ASCII [a-z] identifier check (guarantees valid 1..255 user ident with zero Res/None alloc).
+  ;; Fast [a-z][a-z0-9-]* identifier check (guarantees valid 1..255 user ident with zero Option alloc, handles t1..t30/btn-ok).
   (def- lower-ident-ok? ((s str) (i i64) (n i64)) -> bool
     (if (fx>= i n) t
-      (let ((b (byte s i))) (if (and (fx>= b 97) (fx<= b 122)) (lower-ident-ok? s (fx+ i 1) n) nil))))
+      (let ((b (byte s i))) (if (or (and (fx>= b 97) (fx<= b 122)) (and (fx> i 0) (or (and (fx>= b 48) (fx<= b 57)) (fx= b 45)))) (lower-ident-ok? s (fx+ i 1) n) nil))))
 
   ;; Lower a simple leaf SExpr (SSym, SInt, SStr) without stack traffic; returns nil if non-leaf or invalid.
   ;; Valid locals never start with '!' (enforced by check-user-ident); pointer-eq fast path avoids cross-mod sx/str-in-list?.
