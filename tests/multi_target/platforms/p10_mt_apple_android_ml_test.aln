@@ -74,6 +74,7 @@
          (imp (read-file "ext/ml/rt_vulkan_ops.c"))
          (disp (read-file "ext/ml/rt_vulkan_dispatch.c"))
          (mdisp (read-file "ext/ml/rt_metal_dispatch.h"))
+         (mleaf (read-file "ext/ml/kernels/rt_w4e_metal_ffi_leaves.aln"))
          (mtl (read-file "ext/ml/rt_metal_ops.h"))
          (bad (p10-forbidden-hit (p10-vk-files)))
          (s0 (p10-check st "Vulkan sources: zero Vulkan SDK / NDK / shaderc / glslang headers, no -lvulkan"
@@ -87,15 +88,19 @@
          (need-imp (list "rt_vulkan_embed_ids_ok(si->map" "RT_SPV_K_EMBED" "RT_SPV_K_Q4_G32_GEMV" "RT_SPV_K_SDPA"
                          "\"libvulkan.so\""))
          (need-disp (list "case RT_VK_EMBED:" "case RT_VK_Q4_GEMV:" "case RT_VK_SDPA:"))
-         (need-mdisp (list ".op = RT_VK_EMBED" ".op = (op == 2) ? RT_VK_Q8_GEMV : RT_VK_Q4_GEMV" ".op = RT_VK_SDPA"
+         (need-mdisp (list "RT_VK_EMBED == 8 && RT_VK_Q4_GEMV == 9 && RT_VK_SDPA == 10"
+                           "int64_t vk = w4e_as_mtl_vk_plan(op," ".op = (RtVulkanOp)vk,"
                            "RtVulkanIdKind must mirror RtMetalIdKind"))
+         (need-mleaf (list "def w4e_as_mtl_vk_plan" "(if (= op 3) (let () (set! vk 9)"
+                           "(if (= op 8) (let () (set! vk 10)" "(if (= op 10) (let () (set! vk 8)"))
          (need-mtl (list "rt_metal_embed_f32(" "rt_metal_q4_g32_gemv(" "rt_metal_sdpa_strided_f32(")))
     (p10-check s0 "kernel registry, host API, run_job and --device vulkan daemon wiring of embed / q4_g32 / sdpa"
       (and (all-substr-p spv need-spv) (all-substr-p spv-aln need-spv-aln) (all-substr-p hdr need-api) (all-substr-p imp need-imp)
-           (all-substr-p disp need-disp) (all-substr-p mdisp need-mdisp) (all-substr-p mtl need-mtl))
+           (all-substr-p disp need-disp) (all-substr-p mdisp need-mdisp) (all-substr-p mleaf need-mleaf)
+           (all-substr-p mtl need-mtl))
       (cat (first-missing spv need-spv) (first-missing spv-aln need-spv-aln) (first-missing hdr need-api)
            (first-missing imp need-imp) (first-missing disp need-disp) (first-missing mdisp need-mdisp)
-           (first-missing mtl need-mtl)))))
+           (first-missing mleaf need-mleaf) (first-missing mtl need-mtl)))))
 
 ;; Shader overlay emitter this suite runs and audits.
 (def- p10-shader-cli () -> str "ext/ml/kernels/emit_shaders_cli.aln")
