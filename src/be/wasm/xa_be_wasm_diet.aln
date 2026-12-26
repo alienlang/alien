@@ -785,81 +785,75 @@
                          (let ((hs i64 (+ (+ tc 72704) (shl hi 4))))
                            (call-void "rt_w1s_gc_scan_range_2gen" hs (+ hs 8) ns ne os oe to_slot is_maj)))
                        (set! hi (+ hi 1)))))))))
-         (cmp-rts (if emb-p (xa-be-wasm-diet-gc-compact-routines uses-syms uses-arena uses-heap peak-p ctc-p has-fs fast-gc-p) nil)))
+         (cmp-rts
+           (if emb-p
+             (xa-be-wasm-diet-gc-compact-routines
+               uses-syms uses-arena uses-heap peak-p ctc-p has-fs fast-gc-p)
+             (xa-be-wasm-diet-gc-compact-fb-routines uses-syms uses-arena peak-p ctc-p))))
     (xa-append-fast (xa-be-wasm-diet-gc-mem-helpers emb-p)
       (xa-append-fast cmp-rts
         (list
-          (if (not emb-p)
-            '(routine "rt_w1s_gc_copy_2gen" ((v i64) (ns i64) (ne i64) (os i64) (oe i64) (to_slot i64) (is_maj i64)) -> (i64) (attrs noguard wasm-unchecked)
-               (let ((tg i64 (and v 7)))
-                 (if (u>= (- tg 1) 6) (ret v))
-                 (let* ((obj i64 (- v tg)) (nsz i64 (select (!= ns 0) (select (u> ne ns) (- ne ns) 0) 0))
-                        (osz i64 (select (!= is_maj 0) (select (!= os 0) (select (u> oe os) (- oe os) 0) 0) 0)))
-                   (if (not (or (u< (- obj os) osz) (u< (- obj ns) nsz))) (ret v))
-                   (let ((hdr i64 (load i64 (i64->ptr obj) 0)))
-                     (if (!= (and hdr 1) 0) (ret (or (- hdr 1) tg)))
-                     (let ((totb i64 (shr hdr 8)) (dst i64 (load i64 (i64->ptr to_slot) 0)))
-                       (store i64 (i64->ptr to_slot) 0 (+ dst totb))
-                       (memcpy (i64->ptr dst) (i64->ptr obj) totb) (store i64 (i64->ptr obj) 0 (or dst 1)) (ret (or dst tg)))))))
-            `(routine "rt_w1s_gc_scan_range_2gen" ((s_i i64) (e_i i64) (ns i64) (ne i64) (os i64) (oe i64) (to_slot i64) (is_maj i64)) -> () (attrs noguard wasm-unchecked)
-               (let* ((cur i64 s_i) (tp ptr (i64->ptr to_slot))
-                      (nsz i64 (select (u> ne ns) (- ne ns) 0))
-                      (osz i64 (select (and (!= is_maj 0) (u> oe os)) (- oe os) 0)))
-                 (while (u< cur e_i)
-                   (let* ((cp ptr (i64->ptr cur)) (ov i64 (load i64 cp 0)) (tg i64 (and ov 7)))
-                     (if (u< (- tg 1) 6)
-                       (let ((obj i64 (- ov tg)))
-                         (if (or (u< (- obj ns) nsz) (u< (- obj os) osz))
-                           (let* ((op ptr (i64->ptr obj)) (hdr i64 (load i64 op 0)))
-                             (if (== is_maj 4)
-                               (if (== (and hdr 1) 0)
-                                 ,(if fast-gc-p
-                                    '(let ((oe1 i64 (+ obj (shr hdr 8))))
-                                       (if (u< (- obj ns) nsz)
-                                         (if (u> oe1 (load i64 tp 8)) (store i64 tp 8 oe1))
-                                         (if (u> oe1 (load i64 tp 16)) (store i64 tp 16 oe1)))
-                                       (if (== (and (shr 577282362 (and (shr hdr 3) 31)) 1) 0)
-                                         (store i64 op 0 (or hdr 1))
-                                         (let ((hd i64 (load i64 tp 0)))
-                                           (store i64 op 0 (or (or (or 1 (and hdr 248)) (shl (shr hdr 11) 8)) (shl (shr hd 3) 35)))
-                                           (store i64 tp 0 obj))))
-                                    '(if (== (and (shr 577282362 (and (shr hdr 3) 31)) 1) 0)
-                                       (store i64 op 0 (or hdr 1))
-                                       (let ((hd i64 (load i64 tp 0)))
-                                         (store i64 op 0 (or (or (or 1 (and hdr 248)) (shl (shr hdr 11) 8)) (shl (shr hd 3) 35)))
-                                         (store i64 tp 0 obj)))))
-                               (if (== is_maj 5)
-                                 (progn (store i64 cp 0 hdr) (store i64 op 0 (or (or cur tg) (shl 1 63))))
-                                 (let ((dst i64 (- hdr 1)))
-                                   (if (== (and hdr 1) 0)
-                                     (let ((totb i64 (shr hdr 8)))
-                                       (set! dst (load i64 tp 0)) (store i64 tp 0 (+ dst totb))
-                                       (memcpy (i64->ptr dst) op totb) (store i64 op 0 (or dst 1))))
-                                   (store i64 cp 0 (or dst tg))))))))))
-                   (set! cur (+ cur 8))))))
-          (if (not emb-p)
-            '(routine "rt_w1s_gc_scan_range_2gen" ((s_i i64) (e_i i64) (ns i64) (ne i64) (os i64) (oe i64) (to_slot i64) (is_maj i64)) -> () (attrs noguard wasm-unchecked)
-               (let ((cur i64 s_i))
-                 (while (u< cur e_i)
-                   (let* ((ov i64 (load i64 (i64->ptr cur) 0)) (tg i64 (and ov 7)))
-                     (if (u< (- tg 1) 6)
-                       (let ((nv i64 (call "rt_w1s_gc_copy_2gen" ov ns ne os oe to_slot is_maj)))
-                         (if (!= nv ov) (store i64 (i64->ptr cur) 0 nv)))))
-                   (set! cur (+ cur 8)))))
-            '(routine "rt_w1s_gc_copy_2gen" ((v i64) (ns i64) (ne i64) (os i64) (oe i64) (to_slot i64) (is_maj i64)) -> (i64) (attrs noguard wasm-unchecked) (ret v)))
-        (list 'routine "rt_wasm_gc_scan_fp" '((fp_in i64) (ns i64) (ne i64) (os i64) (oe i64) (to_slot i64) (is_maj i64)) '-> nil
-          (if emb-p '(attrs noguard wasm-unchecked) '(attrs noguard))
-          '(let ((fp i64 fp_in))
-             (while (and (!= fp 0) (== (and fp 7) 0))
-               (let ((nsl i64 (load i64 (i64->ptr (- fp 8)) 0)))
-                 (if (u< (- nsl 1) 65535)
-                   (call-void "rt_w1s_gc_scan_range_2gen" (- fp (shl (+ nsl 1) 3)) (- fp 8) ns ne os oe to_slot is_maj)))
-               (set! fp (load i64 (i64->ptr fp) 0)))))
-        (xa-append-fast
-          (list 'routine "rt_w1s_gc_scan_all_roots"
-            '((tc i64) (ns i64) (ne i64) (os i64) (oe i64) (to_slot i64) (is_maj i64) (scan_rem i64)) '-> nil
-            (if emb-p '(attrs noguard wasm-unchecked) '(attrs noguard))
-            '(call-void "rt_wasm_gc_scan_fp" (fp-get) ns ne os oe to_slot is_maj))
+          `(routine "rt_w1s_gc_scan_range_2gen"
+             ((s_i i64) (e_i i64) (ns i64) (ne i64) (os i64) (oe i64)
+              (to_slot i64) (is_maj i64))
+             -> () (attrs noguard wasm-unchecked)
+             (let* ((cur i64 s_i) (tp ptr (i64->ptr to_slot))
+                    (nsz i64 (select (u> ne ns) (- ne ns) 0))
+                    (osz i64 (select (and (!= is_maj 0) (u> oe os)) (- oe os) 0)))
+               (while (u< cur e_i)
+                 (let* ((cp ptr (i64->ptr cur)) (ov i64 (load i64 cp 0)) (tg i64 (and ov 7)))
+                   (if (u< (- tg 1) 6)
+                     (let ((obj i64 (- ov tg)))
+                       (if (or (u< (- obj ns) nsz) (u< (- obj os) osz))
+                         (let* ((op ptr (i64->ptr obj)) (hdr i64 (load i64 op 0)))
+                           (if (== is_maj 4)
+                             (if (== (and hdr 1) 0)
+                               (progn
+                                 ,@(if (and emb-p fast-gc-p)
+                                     '((let ((oe1 i64 (+ obj (shr hdr 8))))
+                                         (if (u< (- obj ns) nsz)
+                                           (if (u> oe1 (load i64 tp 8)) (store i64 tp 8 oe1))
+                                           (if (u> oe1 (load i64 tp 16))
+                                             (store i64 tp 16 oe1)))))
+                                     nil)
+                                 (if (== (and (shr 577282362 (and (shr hdr 3) 31)) 1) 0)
+                                   (store i64 op 0 (or hdr 1))
+                                   (let ((hd i64 (load i64 tp 0)))
+                                     (store i64 op 0
+                                       (or (or (or 1 (and hdr 248)) (shl (shr hdr 11) 8))
+                                           (shl (shr hd 3) 35)))
+                                     (store i64 tp 0 obj)))))
+                             (if (== is_maj 5)
+                               (progn (store i64 cp 0 hdr)
+                                      (store i64 op 0 (or (or cur tg) (shl 1 63))))
+                               (let ((dst i64 (- hdr 1)))
+                                 (if (== (and hdr 1) 0)
+                                   (let ((totb i64 (shr hdr 8)))
+                                     (set! dst (load i64 tp 0))
+                                     (store i64 tp 0 (+ dst totb))
+                                     (memcpy (i64->ptr dst) op totb)
+                                     (store i64 op 0 (or dst 1))))
+                                 (store i64 cp 0 (or dst tg))))))))))
+                 (set! cur (+ cur 8)))))
+          '(routine "rt_w1s_gc_copy_2gen"
+             ((v i64) (ns i64) (ne i64) (os i64) (oe i64) (to_slot i64) (is_maj i64))
+             -> (i64) (attrs noguard wasm-unchecked) (ret v))
+          '(routine "rt_wasm_gc_scan_fp"
+             ((fp_in i64) (ns i64) (ne i64) (os i64) (oe i64) (to_slot i64) (is_maj i64))
+             -> () (attrs noguard wasm-unchecked)
+             (let ((fp i64 fp_in))
+               (while (and (!= fp 0) (== (and fp 7) 0))
+                 (let ((nsl i64 (load i64 (i64->ptr (- fp 8)) 0)))
+                   (if (u< (- nsl 1) 65535)
+                     (call-void "rt_w1s_gc_scan_range_2gen"
+                       (- fp (shl (+ nsl 1) 3)) (- fp 8) ns ne os oe to_slot is_maj)))
+                 (set! fp (load i64 (i64->ptr fp) 0)))))
+          (xa-append-fast
+            (list 'routine "rt_w1s_gc_scan_all_roots"
+              '((tc i64) (ns i64) (ne i64) (os i64) (oe i64) (to_slot i64)
+                (is_maj i64) (scan_rem i64))
+              '-> nil '(attrs noguard wasm-unchecked)
+              '(call-void "rt_wasm_gc_scan_fp" (fp-get) ns ne os oe to_slot is_maj))
           (xa-append-fast hi-roots
             (xa-append-fast
               (xa-append-fast
@@ -1085,11 +1079,7 @@
                              (call-void "rt_gc_entry")
                              (let* ((c1 i64 (hp-get)) (l1 i64 (hl-get)) (n1 i64 (+ c1 sz)))
                                (if (not (and (u>= n1 c1) (u<= n1 l1)))
-                                 ,(if emb-p '(ret (call "rt_w2s_alloc_old_large" sz))
-                                    '(progn (if (!= (call "rt_w2s_large_old_p" sz) 0) (ret (call "rt_w2s_alloc_old_large" sz)))
-                                       (call-void "rt_gc_grow_for" sz)
-                                       (let* ((c2 i64 (hp-get)) (l2 i64 (hl-get)) (n2 i64 (+ c2 sz)))
-                                         (if (not (and (u>= n2 c2) (u<= n2 l2))) (ret (call "rt_w2s_alloc_old_large" sz))) (hp-set n2) (ret c2)))))
+                                 (ret (call "rt_w2s_alloc_old_large" sz)))
                                (hp-set n1) (ret c1))))
                          (hp-set n0) (ret c0)))
                     (if emb-p
@@ -1105,14 +1095,30 @@
                            (if (u>= i vlen) (progn (if (< i 0) (set! i (+ i vlen))) (if (u>= i vlen) (tailcall "rt_prim_oob_val"))))
                            (let ((c val (if (and (!= (tc-load sandbox) 2) (!= (call "rt_w1d_vec_writable" (- wv 5)) 0)) v (call "rt_tvec_copy_wasm" v))))
                              (storex f32 (i64->ptr (- (val->i64 c) 5)) i 4 16 (f64->f32 x)) (ret c))))))))
-         (base (xa-be-wasm-diet-live-ovr (xa-be-wasm-diet-rem-grow-rt uses-arena uses-rem-mut emb-p compact-p) rt-set
-                 (if (not emb-p) base0
-                   (cons '(routine "rt_old_alloc" ((nbytes i64)) -> (i64) (attrs noguard wasm-unchecked)
-                            (if (u> nbytes 536870912) (progn (call-void "rt_prim_oob") (ret 0)))
-                            (let* ((sz i64 (select (<= nbytes 0) 8 (and (+ nbytes 7) -8))) (ob i64 (tc-load old-bump)) (oe i64 (tc-load old-end)))
-                              (if (u> (+ ob sz) oe) (progn (tc-store is-major sz) (call-void "rt_gc_entry") (set! ob (tc-load old-bump)) (set! oe (tc-load old-end)) (if (u> (+ ob sz) oe) (progn (call-void "rt_gc_oom") (ret 0)))))
-                              (tc-store old-bump (+ ob sz)) (tc-store gc-bytes-alloc (+ (tc-load gc-bytes-alloc) sz)) (ret ob)))
-                       base0))))
+         (base (xa-be-wasm-diet-live-ovr
+                 (xa-be-wasm-diet-rem-grow-rt uses-arena uses-rem-mut emb-p compact-p) rt-set
+                 (cons `(routine "rt_old_alloc" ((nbytes i64)) -> (i64)
+                          (attrs noguard wasm-unchecked)
+                          (if (u> nbytes 536870912) (progn (call-void "rt_prim_oob") (ret 0)))
+                          (let* ((sz i64 (select (<= nbytes 0) 8 (and (+ nbytes 7) -8)))
+                                 (ob i64 (tc-load old-bump)) (oe i64 (tc-load old-end)))
+                            ,@(if emb-p nil
+                                '((if (== (tc-load old-start) 0)
+                                    (let* ((isz i64 (and (+ sz 4095) -4096))
+                                           (m i64 (sys mmap 0 isz 3 34 -1 0)))
+                                      (if (> m 0)
+                                        (progn (tc-store old-start m) (tc-store old-bump m)
+                                          (tc-store old-end (+ m isz))
+                                          (set! ob m) (set! oe (+ m isz))))))))
+                            (if (u> (+ ob sz) oe)
+                              (progn (tc-store is-major sz) (call-void "rt_gc_entry")
+                                (set! ob (tc-load old-bump)) (set! oe (tc-load old-end))
+                                (if (u> (+ ob sz) oe)
+                                  (progn (call-void "rt_gc_oom") (ret 0)))))
+                            (tc-store old-bump (+ ob sz))
+                            (tc-store gc-bytes-alloc (+ (tc-load gc-bytes-alloc) sz))
+                            (ret ob)))
+                   base0)))
          (noar-ovs
            '((routine "rt_w1d_vec_writable" ((obj i64)) -> (i64) (attrs noguard nogc wasm-unchecked) (ret (if (or (and (u>= obj (tc-load nursery-start)) (u< obj (tc-load nursery-end))) (and (u>= obj (tc-load old-start)) (u< obj (tc-load old-bump)))) 1 0)))
              (routine "rt_w1d_vec_set_long" ((cur i64) (ov i64) (totb i64) (i i64) (val_v val)) -> (val) (attrs noguard wasm-unchecked) (memcpy (i64->ptr cur) (i64->ptr ov) totb) (storex val (i64->ptr cur) i 8 16 val_v) (ret (i64->val (or cur 5))))
@@ -1132,41 +1138,6 @@
                  (cons '(routine "rt_w1d_i64_vec_set_slow" ((v val) (i i64) (val_v val)) -> (val) (let* ((n i64 (load i64 (i64->ptr (- (val->i64 v) 5)) 8)) (nv i64 (call "rt_w1d_val_to_i64" val_v)) (base i64 (+ 16 (shl n 3))) (p i64 (call "rt_alloc" base)) (pp ptr (i64->ptr p)) (ov i64 (- (val->i64 v) 5))) (store i64 pp 0 (or (shl base 8) 136)) (store i64 pp 8 n) (memcpy (i64->ptr (+ p 16)) (i64->ptr (+ ov 16)) (- base 16)) (storex i64 pp i 8 16 nv) (ret (i64->val (or p 5)))))
                    noar-ovs))))))
     (if uses-arena base (xa-be-wasm-diet-live-ovr noar-nc rt-set base))))
-
-;; Compact Wasm32 2-gen `rt_gc_run` under `--wasm-compact` / `--wasm-embedded`: exact 2-gen minor promotion, major
-;; compaction (atomic grow-in-place + Jonkers in-place fallback under `emb-p`), staged nursery swap, weak-sym sweep, peak live tracking (`peak-p`), and adaptive nursery scaling.
-(def- xa-be-wasm-diet-compact-gc-run (emb-p adapt-p peak-p cmem-p max-b imp-p uses-syms uses-arena oom-surv-p)
-  (let ((min-g (if emb-p 16384 65536))
-        (al-op (car (xa-std-parse-lisp (if emb-p "(call \"rt_wasm_gc_alloc_raw\" isz 0)" "(sys mmap 0 isz 3 34 -1 0)"))))
-        (init-o-fail (car (xa-std-parse-lisp (if emb-p "(progn)" "(progn (call-void \"rt_gc_oom\") (ret))"))))
-        (min-alt (if emb-p nil
-                   (xa-std-parse-lisp
-                     "(let ((alt_s i64 (tc-load old-alt-start)) (alt_e i64 (tc-load old-alt-end))) (if (and (!= alt_s 0) (!= alt_s os) (u> alt_e alt_s)) (progn (if (u> (- alt_e alt_s) nsz) (progn (sys-void munmap ns (- ne ns)) (set! ns alt_s) (set! ne alt_e) (tc-store nursery-start alt_s) (tc-store nursery-end alt_e) (tc-store nursery-size (- alt_e alt_s))) (sys-void munmap alt_s (- alt_e alt_s))) (tc-store old-alt-start 0) (tc-store old-alt-end 0))))")))
-        (init-ns0 (if emb-p nil
-                    (xa-std-parse-lisp
-                      (cat "(if (and (== os 0) (== ns 0)) (let ((to_s i64 (tc-load old-alt-start)) (to_e i64 (tc-load old-alt-end))) (if (or (== to_s 0) (u< (- to_e to_s) nsz)) (progn (tc-store old-alt-start 0) (tc-store old-alt-end 0) (if (u> to_e to_s) (sys-void munmap to_s (- to_e to_s))) (let ((m i64 (sys mmap 0 nsz 3 34 -1 0))) (if (<= m 0) (progn (call-void \"rt_gc_oom\") (ret))) (set! to_s m) (set! to_e (+ m nsz))))) (tc-store nursery-start to_s) (tc-store nursery-end to_e) (tc-store nursery-size (- to_e to_s)) (tc-store old-alt-start 0) (tc-store old-alt-end 0) (tc-store old-bump 0) (tc-store remset-count 0) (tc-store gc-minor-cnt (+ (tc-load gc-minor-cnt) 1)) (tc-store gc-bytes-live 0) (hp-set to_s) (hl-set to_e) "
-                           (if uses-arena "(call-void \"rt_w1s_sync_arenas\" tc to_s) " "")
-                           "(ret)))"))))
-        (pe (if peak-p
-              (xa-std-parse-lisp
-                (if cmem-p
-                  "(let* ((pn i64 (if (and (!= ns 0) (u>= cur_hp ns) (u<= cur_hp ne)) (- cur_hp ns) 0)) (po i64 (if (and (!= os 0) (u>= ob os) (u<= ob oe)) (- ob os) 0)) (gl i64 (tc-load gc-bytes-live)) (pl i64 (+ (if (u> po gl) po gl) pn)) (pkp ptr (i64->ptr (+ (sym-addr \"rt_wasm_scratch_cells\") 64)))) (if (u> pl (load i64 pkp 0)) (store i64 pkp 0 pl)))"
-                  "(let* ((pn i64 (if (and (!= ns 0) (u>= cur_hp ns) (u<= cur_hp ne)) (- cur_hp ns) 0)) (po i64 (if (and (!= os 0) (u>= ob os) (u<= ob oe)) (- ob os) 0)) (gl i64 (tc-load gc-bytes-live)) (pl i64 (+ (+ (if (u> po gl) po gl) pn) (load i64 (i64->ptr (+ tc 69992)) 0))) (pkp ptr (i64->ptr (+ (sym-addr \"rt_wasm_scratch_cells\") 64)))) (if (u> pl (load i64 pkp 0)) (store i64 pkp 0 pl)))"))
-              nil))
-        (sw0 (if uses-syms (xa-std-parse-lisp "(call-void \"rt_w1s_gc_sweep_syms_2gen\" tc ns ne 0 0 0)") nil))
-        (sa0 (if uses-arena (xa-std-parse-lisp "(call-void \"rt_w1s_sync_arenas\" tc ns)") nil))
-        (pm (xa-std-parse-lisp
-              (if peak-p
-                (if cmem-p
-                  "(let* ((lv i64 (- new_ob os)) (tl i64 lv) (pkp ptr (i64->ptr (+ (sym-addr \"rt_wasm_scratch_cells\") 64)))) (tc-store gc-bytes-live lv) (if (u> tl (load i64 pkp 0)) (store i64 pkp 0 tl)))"
-                  "(let* ((lv i64 (- new_ob os)) (tl i64 (+ lv (load i64 (i64->ptr (+ tc 69992)) 0))) (pkp ptr (i64->ptr (+ (sym-addr \"rt_wasm_scratch_cells\") 64)))) (tc-store gc-bytes-live lv) (if (u> tl (load i64 pkp 0)) (store i64 pkp 0 tl)))")
-                "(tc-store gc-bytes-live (- new_ob os))"))))
-    (xa-air-rt-tmpl-p
-      "((routine \"rt_gc_run\" () -> () (attrs noguard wasm-unchecked) (let* ((tc i64 (tc-load base)) (ns i64 (tc-load nursery-start)) (ne i64 (tc-load nursery-end)) (sz0 i64 (tc-load nursery-size)) (nsz i64 (select (== sz0 0) (select (u> ne ns) (- ne ns) $mg) sz0)) (cur_hp i64 (hp-get)) (used_n i64 (select (u> cur_hp ns) (- cur_hp ns) 0)) (os i64 (tc-load old-start)) (oe i64 (tc-load old-end)) (ob i64 (tc-load old-bump)) (maj_req i64 (tc-load is-major))) (if (== os -1) (progn (call-void \"rt_gc_oom\") (ret))) (tc-store is-major 0) (tc-store gc-bytes-alloc (+ (tc-load gc-bytes-alloc) used_n)) ($@ $pe) (if (and (== os 0) (!= ns 0) (== maj_req 0) ($@ $eg)) (let* ((isz i64 (select (u< nsz $mg) $mg nsz)) (m i64 $ao) (me i64 (+ m isz))) (if (<= m 0) $of (progn (tc-store old-start m) (tc-store old-bump m) (tc-store old-end me) ($@ $ss) (set! os m) (set! ob m) (set! oe me))))) ($@ $n0) (if (and (== maj_req 0) (!= ns 0) (!= os 0) (u<= (+ ob used_n) oe)) (let ((nsz_cur i64 (select (u> ne ns) (- ne ns) 0))) (call-void \"rt_w1s_gc_scan_all_roots\" tc ns ne 0 0 (+ tc 56) 0 1) (let ((new_ob i64 (call \"rt_w1s_gc_scan_major_loop\" ob (tc-load old-bump) ns nsz_cur 0 0))) (tc-store old-bump new_ob) ($@ $s0) (tc-store remset-count 0) (tc-store gc-minor-cnt (+ (tc-load gc-minor-cnt) 1)) ($@ $pm) ($@ $ma) (hp-set ns) (hl-set ne) ($@ $sa) (ret)))) ($@ $mb))))"
-      "$mg $pe $eg $ao $of $ss $n0 $s0 $pm $ma $sa $mb"
-      (list min-g pe (if emb-p (xa-std-parse-lisp "(u<= nsz 65536)") nil) al-op init-o-fail
-            (if emb-p nil (xa-std-parse-lisp "(if (== (tc-load semi-size) 0) (tc-store semi-size isz))")) init-ns0 sw0 pm min-alt sa0
-            (xa-be-wasm-diet-gc-major-body emb-p adapt-p peak-p cmem-p max-b imp-p uses-syms uses-arena oom-surv-p)))))
 
 ;; Compact no-BigInt `rt_w1n_f64_unbox_slow` and `rt_w1d_val_to_f32_bits` when BigInts are provably unconstructible.
 (def- xa-be-wasm-diet-nobig-flt-routines ()
@@ -1330,8 +1301,7 @@
                              (xa-be-wasm-diet-sym-routines t emb-p dyn-syms sym-hash))))))))))
          (uses-try (not (null (get caps "uses-try"))))
          (uses-arena (not (null (get caps "uses-arena"))))
-         (oom-surv-p (and (or uses-try (not (null (get caps "oom-survive"))))
-                          (or uses-arena (not (null (get caps "uses-rem-mut"))))))
+         (oom-surv-p (or uses-try (not (null (get caps "oom-survive")))))
          (r0a0 (if uses-arena r0
                  (xa-append-fast '((routine "rt_w1s_arena_grow" ((need i64)) -> (i64) (attrs noguard) (ret 0))
                                    (routine "rt_w1s_sync_arenas" ((tc i64) (base_hp i64)) -> () (attrs noguard) (ret))) r0)))

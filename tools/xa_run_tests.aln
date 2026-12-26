@@ -1802,6 +1802,7 @@
             (list "--require-live-a64") nil))
         env wd 300)
       (xrt-cmd-job "wasm-embedded-gc-peak" "" (xrt-aln-script repo "tests/multi_target/wasm32/wasm_embedded_gc_peak_test.aln" nil) env wd 180)
+      (xrt-cmd-job "wasm32-gc-compact-oom" "" (xrt-aln-script repo "tests/multi_target/wasm32/wasm32_gc_compact_oom_test.aln" nil) env wd 180)
       (xrt-cmd-job "wasm32-strip-embedded-parity" "" (xrt-aln-script repo "tests/multi_target/wasm32/wasm32_strip_embedded_parity_test.aln" nil) env wd 180)
       (xrt-cmd-job "wasm32-embedded-switch-data-order" "" (xrt-aln-script repo "tests/multi_target/wasm32/wasm32_embedded_switch_data_order_test.aln" nil) env wd 180)
       (xrt-cmd-job "a64-branch-mulovf-pairing" "" (xrt-aln-script repo "tests/multi_target/aarch64/a64_branch_mulovf_pairing_test.aln" nil) env wd 300)

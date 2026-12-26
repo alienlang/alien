@@ -1,0 +1,455 @@
+#!/usr/bin/env alien-run
+;;; tests/multi_target/wasm32/wasm32_gc_compact_oom_test.aln -- Regression suite for
+;;; Wasm32 `--wasm-compact` and default-preset GC permanent-OOM after peak allocation +
+;;; drop (`keep(0)`), plus Jonkers in-place compaction soundness across all object kinds,
+;;; cycles, dynamic weak symbols, split generations, arenas, and genuine OOM recovery.
+
+(import sh :as sh)
+(import str :as s)
+
+;; Compile `src` with `flags` (`--verify-ir`), execute `js-src` under `node`, return 0 on pass.
+(def- run-wasm-case
+  ((name str) (flags (list str)) (src str) (js-src str) (node str)) -> i64
+  (!io !fs-ro !fs-rw !exec !try)
+  (sh/with-temp-dir "alien-wasm-gc-oom."
+    (lambda (td)
+      (let* ((aln (cat td "/" name ".aln"))
+             (wasm (cat td "/" name ".wasm"))
+             (js (cat td "/run.mjs"))
+             (cmd (append (list "./build/alien" "-O2" "--target" "wasm32-unknown-unknown")
+                    (append flags (list "--verify-ir" "--file" aln "--out-obj" wasm)))))
+        (write-file aln src)
+        (write-file js js-src)
+        (let ((cr (sh/exec-cmd cmd "")))
+          (if (not (fx= (at cr 0) 0))
+            (progn (print-err (cat "[FAIL] compile " name ":\n" (at cr 1) (at cr 2))) 1)
+            (let ((rr (sh/exec-cmd (list node js wasm) "")))
+              (if (not (fx= (at rr 0) 0))
+                (progn (print-err (cat "[FAIL] run " name ":\n" (at rr 1) (at rr 2))) 1)
+                (progn (print (cat "[PASS] " name ": " (s/trim (at rr 1)))) 0)))))))))
+
+;; Fixture 1: `keep(n)` storing `n` x 1 MiB verified `u8-vec` chunks in `ffi-state`, plus
+;; single-shot `alloc_one(sz)` and `check_kept(n)` to verify byte integrity after OOM/GC.
+(def- keep-chunks-src () -> str
+  (string-join
+    (list
+      "(def- mk-chunk ((id i64)) -> u8-vec"
+      "  (let* ((b (fxand (fx+ (fx* id 37) 13) 255))"
+      "         ((v !u8-vec) (u8-vec-make 1048576 b)))"
+      "    (u8-vec-set (u8-vec-set v 0 (fxand id 255)) 1048575 (fxand (fx+ id 99) 255))))"
+      "(def- mk-chunks ((n i64) (acc any)) -> any"
+      "  (if (fx<= n 0) acc (mk-chunks (fx- n 1) (cons (mk-chunk n) acc))))"
+      "(def- chk-chunks ((xs any) (i i64) (n i64)) -> i64"
+      "  (if (fx> i n) (if (null xs) 1 0)"
+      "    (if (not (pairp xs)) 0"
+      "      (let* ((v (car xs)) (b (fxand (fx+ (fx* i 37) 13) 255)))"
+      "        (if (and (fx= (u8-vec-len v) 1048576)"
+      "                 (fx= (u8-vec-ref v 0) (fxand i 255))"
+      "                 (fx= (u8-vec-ref v 524288) b)"
+      "                 (fx= (u8-vec-ref v 1048575) (fxand (fx+ i 99) 255)))"
+      "          (chk-chunks (cdr xs) (fx+ i 1) n) 0)))))"
+      "(def keep ((n i64)) -> i64 (!ffi)"
+      "  (if (fx<= n 0) (progn (ffi-state-set nil) 0)"
+      "    (let ((xs (mk-chunks n nil))) (ffi-state-set xs) n)))"
+      "(def check-kept ((n i64)) -> i64 (!ffi) (chk-chunks (ffi-state-get) 1 n))"
+      "(def alloc-one ((sz i64)) -> i64 (u8-vec-len (u8-vec-make sz 7)))"
+      "(export-c \"keep\" keep ((n i64)) -> i64)"
+      "(export-c \"check_kept\" check-kept ((n i64)) -> i64)"
+      "(export-c \"alloc_one\" alloc-one ((sz i64)) -> i64)")
+    "\n"))
+
+;; JS harness: warm peak -> keep(0) -> keep(1) -> peak >50% -> drop -> true OOM -> recover.
+(def- keep-chunks-js ((p1 str) (p2 str) (oom-n str) (no-eh bool)) -> str
+  (string-join
+    (list
+      "import fs from 'node:fs';"
+      "const mod = new WebAssembly.Module(fs.readFileSync(process.argv[2]));"
+      "const inst = new WebAssembly.Instance(mod, {});"
+      "const ex = inst.exports;"
+      "const rerr = () => {"
+      "  const p = ex.alien_last_error ? ex.alien_last_error() : 0;"
+      "  if (!p) return '';"
+      "  const b = new Uint8Array(ex.memory.buffer);"
+      "  let s = ''; for (let q = p; b[q]; ++q) s += String.fromCharCode(b[q]); return s;"
+      "};"
+      "const mustOk = (fn, want, tag) => {"
+      "  const r = fn(); const e = rerr();"
+      "  if (r !== want || e !== '') throw new Error(tag + ' got=' + r + ' err=' + e);"
+      "};"
+      "const mustOom = (fn, tag) => {"
+      (if no-eh
+        (cat "  let tr = false; try { fn(); } catch (_) { tr = true; } const e = rerr();\n"
+             "  if (ex.alien_wasm_reset) ex.alien_wasm_reset();\n"
+             "  if (!tr || !e.includes('Out of memory'))\n"
+             "    throw new Error(tag + ' tr=' + tr + ' err=' + e);")
+        (cat "  const r = fn(); const e = rerr();\n"
+             "  if (r !== 0n || !e.includes('Out of memory'))\n"
+             "    throw new Error(tag + ' r=' + r + ' err=' + e);"))
+      "};"
+      (cat "const P1 = " p1 "n, P2 = " p2 "n, OOM = " oom-n "n;")
+      "mustOk(() => ex.keep(35n), 35n, 'keep(35)');"
+      "mustOk(() => ex.keep(0n), 0n, 'keep(0)_0');"
+      "for (let k = 1; k <= 3; k++) mustOk(() => ex.keep(1n), 1n, 'keep(1)_0_' + k);"
+      "mustOk(() => ex.keep(P1), P1, 'keep(P1)');"
+      "mustOk(() => ex.check_kept(P1), 1n, 'chk(P1)');"
+      "mustOk(() => ex.keep(0n), 0n, 'keep(0)_1');"
+      "for (let k = 1; k <= 3; k++) {"
+      "  mustOk(() => ex.keep(1n), 1n, 'keep(1)_a_' + k);"
+      "  mustOk(() => ex.check_kept(1n), 1n, 'chk(1)_a_' + k);"
+      "}"
+      "mustOk(() => ex.keep(P2), P2, 'keep(P2)');"
+      "mustOk(() => ex.check_kept(P2), 1n, 'chk(P2)');"
+      "mustOk(() => ex.keep(0n), 0n, 'keep(0)_2');"
+      "mustOk(() => ex.keep(1n), 1n, 'keep(1)_b');"
+      "mustOk(() => ex.keep(P1), P1, 'keep(P1)_2');"
+      "mustOk(() => ex.check_kept(P1), 1n, 'chk(P1)_2');"
+      "// Genuine OOM (>max heap live) must fail cleanly without corrupting kept data:"
+      "mustOom(() => ex.alloc_one(OOM * 1048576n), 'single_oom');"
+      "mustOk(() => ex.check_kept(P1), 1n, 'chk_after_single_oom');"
+      "mustOom(() => ex.keep(OOM), 'keep_oom');"
+      "mustOk(() => ex.keep(0n), 0n, 'keep(0)_after_oom');"
+      "mustOk(() => ex.keep(1n), 1n, 'keep(1)_after_oom');"
+      "mustOk(() => ex.keep(P1), P1, 'keep(P1)_after_oom');"
+      "mustOk(() => ex.check_kept(P1), 1n, 'chk(P1)_after_oom');"
+      "console.log('KEEP_OK pages=' + (ex.memory.buffer.byteLength >>> 16));")
+    "\n"))
+
+;; Fixture 2: Rich object graph (strings, u8/i32/f64 vecs, boxed vecs, deep lists, closures,
+;; structs, HAMT maps, boxed f64, BigInt, fwd/bwd DAG, dynamic weak symbols, shadow roots).
+(def- rich-graph-src () -> str
+  (string-join
+    (list
+      "(defstruct BoxedRec (tag str) (val i64) (flt f64))"
+      "(def- mk-list ((n i64) (acc any)) -> any"
+      "  (if (fx<= n 0) acc (mk-list (fx- n 1) (cons (fx+ n 100) acc))))"
+      "(def- sum-list ((xs any) (acc i64)) -> i64"
+      "  (if (pairp xs) (sum-list (cdr xs) (fx+ acc (int (car xs)))) acc))"
+      "(def- mk-payload ((n i64) (acc any)) -> any"
+      "  (if (fx<= n 0) acc"
+      "    (mk-payload (fx- n 1) (cons (u8-vec-make 262144 (fxand (fx+ n 19) 255)) acc))))"
+      "(def- chk-payload ((xs any) (i i64) (n i64)) -> bool"
+      "  (if (fx> i n) (null xs)"
+      "    (and (pairp xs) (fx= (u8-vec-len (car xs)) 262144)"
+      "         (fx= (u8-vec-ref (car xs) 131071) (fxand (fx+ i 19) 255))"
+      "         (chk-payload (cdr xs) (fx+ i 1) n))))"
+      "(def- mk-syms ((i i64) (n i64) (acc any)) -> any"
+      "  (if (fx>= i n) acc"
+      "    (mk-syms (fx+ i 1) n (cons (sym (cat \"live_sym_\" (str i))) acc))))"
+      "(def- drop-dead-syms ((i i64)) -> i64"
+      "  (if (fx<= i 0) 0"
+      "    (let ((_d (sym (cat \"dead_sym_\" (str i))))) (drop-dead-syms (fx- i 1)))))"
+      "(def- chk-syms ((xs any) (i i64)) -> bool"
+      "  (if (fx< i 0) (null xs)"
+      "    (and (pairp xs) (eq (car xs) (sym (cat \"live_sym_\" (str i))))"
+      "         (chk-syms (cdr xs) (fx- i 1)))))"
+      "(def- mk-map ((i i64) (m any)) -> any"
+      "  (if (fx<= i 0) m"
+      "    (mk-map (fx- i 1) (put m (cat \"k\" (str i)) (cat \"val_\" (str (fx* i 7)))))))"
+      "(def- chk-map ((i i64) (m any)) -> bool"
+      "  (if (fx<= i 0) t"
+      "    (and (equal (get m (cat \"k\" (str i))) (cat \"val_\" (str (fx* i 7))))"
+      "         (chk-map (fx- i 1) m))))"
+      "(def- mk-graph ((chunks i64)) -> any"
+      "  (let* ((s (cat \"hello-\" (str chunks)))"
+      "         (i32v (i32-vec-make 128 42))"
+      "         (f64v (f64-vec-make 64 3.25))"
+      "         (bx (f64 (fx+ chunks 100)))"
+      "         (big (+ 1000000000000000000000000000000 chunks))"
+      "         (rec (make-boxedrec s (fx* chunks 11) 2.5))"
+      "         (lst (mk-list 1200 nil))"
+      "         (hm (mk-map 40 (make-map)))"
+      "         (clo (lambda ((x i64)) -> i64 (fx+ (fx+ x (len s)) (i32-vec-ref i32v 63))))"
+      "         ((fwd !vec) (vec-make 3 nil))"
+      "         (shared (vec s 111 i32v))"
+      "         (fwd1 (vec-set (vec-set (vec-set fwd 0 shared) 1 s) 2 hm))"
+      "         (bwd (vec shared fwd1 s 222))"
+      "         (syms (mk-syms 0 24 nil))"
+      "         (_ds (drop-dead-syms 40))"
+      "         (pay (mk-payload chunks nil)))"
+      "    (vec s i32v f64v bx big rec lst hm clo fwd1 bwd syms pay chunks)))"
+      "(def- verify-graph ((g any) (want-c i64)) -> i64"
+      "  (let* ((s (vec-ref g 0)) (i32v (vec-ref g 1)) (f64v (vec-ref g 2))"
+      "         (bx (vec-ref g 3)) (big (vec-ref g 4)) (rec (vec-ref g 5))"
+      "         (lst (vec-ref g 6)) (hm (vec-ref g 7)) (clo (vec-ref g 8))"
+      "         (fwd (vec-ref g 9)) (bwd (vec-ref g 10)) (syms (vec-ref g 11))"
+      "         (pay (vec-ref g 12)) (ch (vec-ref g 13))"
+      "         (sh1 (vec-ref fwd 0)) (sh2 (vec-ref bwd 0)))"
+      "    (if (and (fx= ch want-c)"
+      "             (equal s (cat \"hello-\" (str want-c)))"
+      "             (fx= (i32-vec-ref i32v 0) 42) (fx= (i32-vec-ref i32v 127) 42)"
+      "             (f64= (f64-vec-ref f64v 63) 3.25)"
+      "             (f64= (f64 bx) (f64 (fx+ want-c 100)))"
+      "             (= big (+ 1000000000000000000000000000000 want-c))"
+      "             (equal (boxedrec-tag rec) s) (fx= (boxedrec-val rec) (fx* want-c 11))"
+      "             (f64= (boxedrec-flt rec) 2.5)"
+      "             (fx= (sum-list lst 0) 840600)"
+      "             (chk-map 40 hm)"
+      "             (fx= (funcall clo 10) (fx+ (fx+ 10 (len s)) 42))"
+      "             (eq sh1 sh2) (eq (vec-ref bwd 1) fwd) (eq (vec-ref fwd 2) hm)"
+      "             (equal (vec-ref sh1 0) s) (fx= (vec-ref sh1 1) 111)"
+      "             (eq (vec-ref sh1 2) i32v) (fx= (vec-ref bwd 3) 222)"
+      "             (chk-syms syms 23)"
+      "             (chk-payload pay 1 want-c))"
+      "      1 0)))"
+      "(def- take-n ((xs any) (n i64)) -> any"
+      "  (if (or (fx<= n 0) (null xs)) nil (cons (car xs) (take-n (cdr xs) (fx- n 1)))))"
+      "(def set-graph ((chunks i64)) -> i64 (!ffi)"
+      "  (if (fx<= chunks 0) (progn (ffi-state-set nil) 0)"
+      "    (let ((g (mk-graph chunks))) (ffi-state-set g) chunks)))"
+      "(def trim-graph ((keep-c i64)) -> i64 (!ffi)"
+      "  (let* ((g (ffi-state-get))"
+      "         (g2 (vec-set (vec-set g 12 (take-n (vec-ref g 12) keep-c)) 13 keep-c)))"
+      "    (ffi-state-set g2) keep-c))"
+      "(def check-graph ((chunks i64)) -> i64 (!ffi)"
+      "  (verify-graph (ffi-state-get) chunks))"
+      "(def shadow-compact ((keep-c i64) (churn-c i64)) -> i64"
+      "  (let* ((local-g (mk-graph keep-c))"
+      "         (_tmp (mk-payload churn-c nil)))"
+      "    (verify-graph local-g keep-c)))"
+      "(export-c \"set_graph\" set-graph ((chunks i64)) -> i64)"
+      "(export-c \"trim_graph\" trim-graph ((keep_c i64)) -> i64)"
+      "(export-c \"check_graph\" check-graph ((chunks i64)) -> i64)"
+      "(export-c \"shadow_compact\" shadow-compact ((keep_c i64) (churn_c i64)) -> i64)")
+    "\n"))
+
+;; JS harness for Fixture 2: peak (>50%) -> partial retain -> live+alloc -> 0 -> 1 -> shadow.
+(def- rich-graph-js ((peak-c str) (part-c str) (sh-keep str) (sh-churn str)) -> str
+  (string-join
+    (list
+      "import fs from 'node:fs';"
+      "const buf = fs.readFileSync(process.argv[2]);"
+      "const ex = new WebAssembly.Instance(new WebAssembly.Module(buf), {}).exports;"
+      "const ok = (c, m) => { if (!c) throw new Error(m); };"
+      (cat "const PK = " peak-c "n, PT = " part-c "n, SK = " sh-keep "n, SC = " sh-churn "n;")
+      "for (let r = 0; r < 2; r++) {"
+      "  ok(ex.set_graph(PK) === PK, 'set PK r=' + r);"
+      "  ok(ex.check_graph(PK) === 1n, 'chk PK r=' + r);"
+      "  // Drop half of peak (retaining PT chunks + full rich graph), then allocate PT more:"
+      "  ok(ex.trim_graph(PT) === PT, 'trim PT r=' + r);"
+      "  ok(ex.set_graph(PT) === PT, 'set PT over retained PT r=' + r);"
+      "  ok(ex.check_graph(PT) === 1n, 'chk PT r=' + r);"
+      "  ok(ex.set_graph(0n) === 0n, 'set 0 r=' + r);"
+      "  ok(ex.set_graph(1n) === 1n, 'set 1 r=' + r);"
+      "  ok(ex.check_graph(1n) === 1n, 'chk 1 r=' + r);"
+      "}"
+      "ok(ex.set_graph(0n) === 0n, 'drop before shadow');"
+      "ok(ex.shadow_compact(SK, SC) === 1n, 'shadow_compact');"
+      "console.log('GRAPH_OK pages=' + (ex.memory.buffer.byteLength >>> 16));")
+    "\n"))
+
+;; Fixture 3: Small-object contiguous compaction, split-gen FFI pin + live nursery evacuation,
+;; `with-arena` across compaction, tight small-object OOM, and `alien_gc_stats` monotonicity.
+(def- split-arena-src () -> str
+  (string-join
+    (list
+      "(def- mk-pairs ((n i64) (acc any)) -> any"
+      "  (if (fx<= n 0) acc (mk-pairs (fx- n 1) (cons (cons n (fx+ n 1)) acc))))"
+      "(def- sum-pairs ((xs any) (acc i64)) -> i64"
+      "  (if (pairp xs)"
+      "    (let ((p (car xs)))"
+      "      (sum-pairs (cdr xs) (fx+ acc (fx+ (int (car p)) (int (cdr p)))))) acc))"
+      "(def- mk-bigs ((n i64) (acc any)) -> any"
+      "  (if (fx<= n 0) acc"
+      "    (mk-bigs (fx- n 1) (cons (u8-vec-make 131072 (fxand n 255)) acc))))"
+      "(def keep-small ((n i64)) -> i64 (!ffi)"
+      "  (if (fx<= n 0) (progn (ffi-state-set nil) 0)"
+      "    (let ((xs (mk-pairs n nil))) (ffi-state-set xs) (sum-pairs xs 0))))"
+      "(def keep-mixed ((nbig i64) (nsmall i64)) -> i64 (!ffi)"
+      "  (let* ((bs (mk-bigs nbig nil)) (ps (mk-pairs nsmall nil)))"
+      "    (ffi-state-set (cons bs ps)) (sum-pairs ps 0)))"
+      "(def check-mixed ((nbig i64) (nsmall i64)) -> i64 (!ffi)"
+      "  (let* ((st (ffi-state-get)) (bs (car st)) (ps (cdr st)))"
+      "    (if (and (fx= (length bs) nbig)"
+      "             (fx= (sum-pairs ps 0) (fx* nsmall (fx+ nsmall 2)))) 1 0)))"
+      "(def arena-compact ((nbig i64)) -> i64 (!ffi)"
+      "  (with-arena"
+      "    (let* ((tmp (mk-pairs 400 nil))"
+      "           (bs (mk-bigs nbig nil))"
+      "           (ok (and (fx= (length bs) nbig) (fx= (sum-pairs tmp 0) 160800))))"
+      "      (if ok 77 0))))"
+      "(def oom-small () -> i64 (length (mk-pairs 500000 nil)))"
+      "(export-c \"keep_small\" keep-small ((n i64)) -> i64)"
+      "(export-c \"keep_mixed\" keep-mixed ((nbig i64) (nsmall i64)) -> i64)"
+      "(export-c \"check_mixed\" check-mixed ((nbig i64) (nsmall i64)) -> i64)"
+      "(export-c \"arena_compact\" arena-compact ((nbig i64)) -> i64)"
+      "(export-c \"oom_small\" oom-small () -> i64)")
+    "\n"))
+
+;; JS harness for Fixture 3: pins FFI block between nursery & old-gen, verifies split evac,
+;; contiguous small-object cycles, arena compaction, small-object true OOM, and gc_stats.
+(def- split-arena-js () -> str
+  (string-join
+    (list
+      "import fs from 'node:fs';"
+      "const buf = fs.readFileSync(process.argv[2]);"
+      "const ex = new WebAssembly.Instance(new WebAssembly.Module(buf), {}).exports;"
+      "const ok = (c, m) => { if (!c) throw new Error(m); };"
+      "const rerr = () => {"
+      "  const p = ex.alien_last_error(); if (!p) return '';"
+      "  const b = new Uint8Array(ex.memory.buffer);"
+      "  let s = ''; for (let q = p; b[q]; ++q) s += String.fromCharCode(b[q]); return s;"
+      "};"
+      "// Pin an FFI block right after nursery so old-gen and nursery become split:"
+      "const pin = ex.alien_wasm_alloc(90000);"
+      "ok(pin > 0, 'ffi pin alloc');"
+      "// Peak small objects (>50% of 4 MiB heap) -> drop -> small -> repeated:"
+      "for (let r = 0; r < 3; r++) {"
+      "  ok(ex.keep_small(42000n) === 42000n * 42002n, 'keep_small peak r=' + r);"
+      "  ok(ex.keep_small(0n) === 0n, 'keep_small 0 r=' + r);"
+      "  ok(ex.keep_small(100n) === 100n * 102n, 'keep_small 100 r=' + r);"
+      "}"
+      "// Split compaction with BOTH large old-gen (18x128K = 2.25M) AND live nursery pairs:"
+      "for (let r = 0; r < 3; r++) {"
+      "  ok(ex.keep_mixed(18n, 500n) === 500n * 502n, 'keep_mixed peak r=' + r);"
+      "  ok(ex.check_mixed(18n, 500n) === 1n, 'check_mixed peak r=' + r);"
+      "  ok(ex.keep_small(0n) === 0n, 'drop mixed r=' + r);"
+      "  ok(ex.keep_mixed(10n, 400n) === 400n * 402n, 'keep_mixed part r=' + r);"
+      "  ok(ex.check_mixed(10n, 400n) === 1n, 'check_mixed part r=' + r);"
+      "  ok(ex.keep_mixed(10n, 400n) === 400n * 402n, 'keep_mixed live+live r=' + r);"
+      "  ok(ex.check_mixed(10n, 400n) === 1n, 'check_mixed live+live r=' + r);"
+      "  ok(ex.keep_small(0n) === 0n, 'drop mixed2 r=' + r);"
+      "}"
+      "// Compaction while inside with-arena:"
+      "ok(ex.arena_compact(18n) === 77n, 'arena_compact_1');"
+      "ok(ex.arena_compact(18n) === 77n, 'arena_compact_2');"
+      "// Small-object genuine OOM must trap cleanly (no infinite loop) and recover:"
+      "const ro = ex.oom_small();"
+      "ok(ro === 0n && rerr().includes('Out of memory'), 'oom_small err=' + rerr());"
+      "ok(ex.keep_small(500n) === 500n * 502n, 'recover after oom_small');"
+      "// alien_gc_stats sanity (monotonic peak >= live, major >= 1):"
+      "const sp = ex.alien_wasm_alloc(64);"
+      "ok(ex.alien_gc_stats(sp) === 0, 'gc_stats rc');"
+      "const dv = new DataView(ex.memory.buffer);"
+      "const live = dv.getBigInt64(sp + 8, true);"
+      "const peak = dv.getBigInt64(sp + 16, true);"
+      "const maj = dv.getBigInt64(sp + 32, true);"
+      "ok(peak >= live && peak > 1000000n && maj >= 1n, 'gc_stats');"
+      "ex.alien_wasm_free(sp, 64); ex.alien_wasm_free(pin, 90000);"
+      "const pg = ex.memory.buffer.byteLength >>> 16;"
+      "console.log('SPLIT_ARENA_OK maj=' + maj + ' pages=' + pg);")
+    "\n"))
+
+;; Fixture 4: Large nursery (`--gc-size 2097152`) with `os == 0` in 3.5 MiB cap (`56` pages),
+;; verifying initial old-gen `mmap` ENOMEM falls through cleanly to in-place compaction.
+(def- large-nur-src () -> str
+  (string-join
+    (list
+      "(def- churn ((k i64) (acc i64)) -> i64"
+      "  (if (fx<= k 0) acc"
+      "    (let ((v (u8-vec-make 65536 (fxand k 255))))"
+      "      (churn (fx- k 1) (fx+ acc (u8-vec-ref v 65535))))))"
+      "(def run () -> i64 (churn 80 0))"
+      "(export-c \"run\" run () -> i64)")
+    "\n"))
+
+;; Fixture 5: Contiguous exact-4KiB boundary probe (filling up to exact `av - 4 KiB` in 4 KiB
+;; + 64 B chunks) verifying nursery-reserve guard prevents `old-bump > old-end` corruption.
+(def- boundary-4k-src () -> str
+  (string-join
+    (list
+      "(def- mk-4k ((id i64)) -> u8-vec"
+      "  (let* (((v !u8-vec) (u8-vec-make 4080 (fxand (fx+ (fx* id 29) 7) 255))))"
+      "    (u8-vec-set (u8-vec-set v 0 (fxand id 255)) 4079 (fxand (fx+ id 55) 255))))"
+      "(def- chk-4k ((xs any) (i i64)) -> i64"
+      "  (if (fx<= i 0) (if (null xs) 1 0)"
+      "    (if (not (pairp xs)) 0"
+      "      (let* ((v (car xs)) (b (fxand (fx+ (fx* i 29) 7) 255)))"
+      "        (if (and (fx= (u8-vec-len v) 4080) (fx= (u8-vec-ref v 0) (fxand i 255))"
+      "                 (fx= (u8-vec-ref v 2040) b)"
+      "                 (fx= (u8-vec-ref v 4079) (fxand (fx+ i 55) 255)))"
+      "          (chk-4k (cdr xs) (fx- i 1)) 0)))))"
+      "(def- chk-64 ((xs any) (i i64)) -> i64"
+      "  (if (fx<= i 0) (if (null xs) 1 0)"
+      "    (if (not (pairp xs)) 0"
+      "      (let ((v (car xs)) (b (fxand (fx+ i 17) 255)))"
+      "        (if (and (fx= (u8-vec-len v) 64) (fx= (u8-vec-ref v 0) b)"
+      "                 (fx= (u8-vec-ref v 63) b))"
+      "          (chk-64 (cdr xs) (fx- i 1)) 0)))))"
+      "(def push-4k ((id i64)) -> i64 (!ffi)"
+      "  (let* ((st (ffi-state-get)) (xs (if (pairp st) (car st) nil))"
+      "         (ps (if (pairp st) (cdr st) nil)))"
+      "    (ffi-state-set (cons (cons (mk-4k id) xs) ps)) 1))"
+      "(def push-64 ((id i64)) -> i64 (!ffi)"
+      "  (let* ((st (ffi-state-get)) (xs (car st)) (ps (cdr st))"
+      "         (v (u8-vec-make 64 (fxand (fx+ id 17) 255))))"
+      "    (ffi-state-set (cons xs (cons v ps))) 1))"
+      "(def verify-all ((n4 i64) (n64 i64)) -> i64 (!ffi)"
+      "  (let* ((st (ffi-state-get)) (xs (car st)) (ps (cdr st)))"
+      "    (if (and (fx= (chk-4k xs n4) 1) (fx= (chk-64 ps n64) 1)) 1 0)))"
+      "(def clear-all () -> i64 (!ffi) (ffi-state-set nil) 1)"
+      "(export-c \"push_4k\" push-4k ((id i64)) -> i64)"
+      "(export-c \"push_64\" push-64 ((id i64)) -> i64)"
+      "(export-c \"verify_all\" verify-all ((n4 i64) (n64 i64)) -> i64)"
+      "(export-c \"clear_all\" clear-all () -> i64)")
+    "\n"))
+
+;; Execute all Wasm32 GC compact/default OOM & compaction correctness regression cases.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs-rw !exec !try)
+  (let* ((node (or (sh/which "node")
+                   (if (sh/file-p "/usr/local/bin/node") "/usr/local/bin/node" ""))))
+    (if (fx= (len node) 0)
+      (progn (print "[SKIP] wasm32_gc_compact_oom_test: node not found") 0)
+      (let* ((ks (keep-chunks-src))
+             (gs (rich-graph-src))
+             (ss (split-arena-src))
+             (f1 (run-wasm-case "compact_80m_keep"
+                   (list "--lib" "--wasm-compact" "--wasm-max-pages" "1280")
+                   ks (keep-chunks-js "55" "75" "85" nil) node))
+             (f2 (run-wasm-case "compact_80m_noeh_keep"
+                   (list "--lib" "--wasm-compact" "--wasm-no-eh" "--wasm-max-pages" "1280")
+                   ks (keep-chunks-js "55" "75" "85" t) node))
+             (f3 (run-wasm-case "default_96m_keep"
+                   (list "--lib" "--wasm-max-pages" "1536")
+                   ks (keep-chunks-js "60" "82" "100" nil) node))
+             (f4 (run-wasm-case "embedded_100m_keep"
+                   (list "--lib" "--wasm-embedded" "--wasm-max-pages" "1600")
+                   ks (keep-chunks-js "65" "80" "105" t) node))
+             (f5 (run-wasm-case "compact_16m_rich_graph"
+                   (list "--lib" "--wasm-compact" "--wasm-max-pages" "256")
+                   gs (rich-graph-js "44" "22" "20" "36") node))
+             (f6 (run-wasm-case "default_24m_rich_graph"
+                   (list "--lib" "--wasm-max-pages" "384")
+                   gs (rich-graph-js "52" "26" "24" "40") node))
+             (f7 (run-wasm-case "embedded_16m_rich_graph"
+                   (list "--lib" "--wasm-embedded" "--wasm-max-pages" "256")
+                   gs (rich-graph-js "44" "22" "20" "36") node))
+             (f8 (run-wasm-case "compact_4m_split_arena"
+                   (list "--lib" "--wasm-compact" "--wasm-min-pages" "16"
+                         "--wasm-max-pages" "64")
+                   ss (split-arena-js) node))
+             (f9 (run-wasm-case "compact_large_nur_init_old"
+                   (list "--lib" "--wasm-compact" "--gc-size" "2097152"
+                         "--wasm-min-pages" "16" "--wasm-max-pages" "56")
+                   (large-nur-src)
+                   (cat "import fs from 'node:fs';\n"
+                        "const b = fs.readFileSync(process.argv[2]);\n"
+                        "const ex = new WebAssembly.Instance("
+                        "new WebAssembly.Module(b), {}).exports;\n"
+                        "if (ex.run() !== 3240n) throw new Error('bad sum');\n"
+                        "const pg = ex.memory.buffer.byteLength >>> 16;\n"
+                        "console.log('LARGE_NUR_OK pages=' + pg);")
+                   node))
+             (f10 (run-wasm-case "compact_2m_boundary_4k"
+                    (list "--lib" "--wasm-compact" "--caps" "ffi"
+                          "--wasm-min-pages" "16" "--wasm-max-pages" "32")
+                    (boundary-4k-src)
+                    (cat "import fs from 'node:fs';\n"
+                         "const b = fs.readFileSync(process.argv[2]);\n"
+                         "const ex = new WebAssembly.Instance("
+                         "new WebAssembly.Module(b), {}).exports;\n"
+                         "let n4 = 0n, n64 = 0n;\n"
+                         "while (ex.push_4k(n4 + 1n) === 1n) n4++;\n"
+                         "while (ex.push_64(n64 + 1n) === 1n) n64++;\n"
+                         "if (n4 <= 200n || ex.verify_all(n4, n64) !== 1n)\n"
+                         "  throw new Error('corrupt n4=' + n4 + ' n64=' + n64);\n"
+                         "ex.clear_all();\n"
+                         "for (let k = 1n; k <= 100n; k++) {\n"
+                         "  if (ex.push_4k(k) !== 1n) throw new Error('recover k=' + k);\n"
+                         "}\n"
+                         "if (ex.verify_all(100n, 0n) !== 1n) throw new Error('bad rec');\n"
+                         "console.log('BOUNDARY_4K_OK n4=' + n4 + ' n64=' + n64);")
+                    node))
+             (fails (+ f1 f2 f3 f4 f5 f6 f7 f8 f9 f10)))
+        (if (fx= fails 0)
+          (progn (print "wasm32_gc_compact_oom_test: ALL PASS") 0)
+          (progn (print-err (cat "wasm32_gc_compact_oom_test: FAIL=" (str fails))) 1))))))

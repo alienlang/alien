@@ -2891,39 +2891,6 @@
   (let* ((al (xa-be-wasm-rts-al rt-fns (map) (map))) (g (xa-be-wasm-rts-build rt-fns (car al) nil (map) (map))))
     (xa-be-wasm-rts-kahn (nth 0 g) nil (nth 1 g) (nth 2 g) (cdr al) (map))))
 
-;; Jonkers two-pass threaded sliding compaction kernel (`rt_wasm_gc_compact_span`), with zero-live skip, tight
-;; dead-run coalescing, optional `-O2` inlined pass-0 threading (`fast-p`), and two-bin low-hole spill (`+128/+136`).
-(def xa-be-wasm-diet-gc-compact-span (sym-th fast-p)
-  (cat
-    "(routine \"rt_wasm_gc_compact_span\" ((r1_s i64) (r1_u i64) (r2_s i64) (r2_u i64) (o_s i64) (o_u i64) (o_all i64) (dst0 i64)) -> (i64) (attrs noguard wasm-unchecked) "
-    "(let* ((sp ptr (i64->ptr (+ (sym-addr \"rt_wasm_scratch_cells\") 128))) (l0 i64 (load i64 sp 0)) (lim1 i64 (and l0 -2)) (sp_on i64 (!= lim1 0)) (max1 i64 (select (and l0 1) 16384 lim1)) (dst1 i64 (load i64 sp 8)) "
-    (if fast-p "(r1z i64 (select (u> r1_u r1_s) (- r1_u r1_s) 0)) (r2z i64 (select (u> r2_u r2_s) (- r2_u r2_s) 0)) " "")
-    "(d1 i64 dst0) (d2 i64 (select sp_on dst1 dst0)) (pass i64 0)) "
-    (if fast-p "(if (== (or r1z r2z) 0) (progn (if sp_on (store i64 sp 8 dst0)) (ret d2))) " "")
-    "(call-void \"rt_w1s_gc_scan_all_roots\" (tc-load base) r1_s r1_u r2_s r2_u 0 5 0) " sym-th
-    "(while (u< o_s o_u) (let* ((hdr i64 (load i64 (i64->ptr o_s) 0)) (sz i64 (shr hdr 8))) "
-    "(if (or o_all (and hdr 1)) (set! o_s (call \"rt_w1s_gc_scan_obj_2gen\" o_s r1_s r1_u r2_s r2_u 0 5)) (set! o_s (+ o_s (select (== sz 0) 8 sz)))))) "
-    "(while (< pass 2) (set! d1 dst0) (set! d2 (select sp_on dst1 dst0)) (let ((ri i64 0)) (while (< ri 2) "
-    "(let ((p i64 (select ri r2_s r1_s)) (pe i64 (select ri r2_u r1_u))" (if fast-p "" " (d0 i64 0)") ") (while (u< p pe) "
-    "(let* ((pp ptr (i64->ptr p)) (w i64 (load i64 pp 0))) (if (or (< w 0) (and w 1)) (let ((cur i64 w) (dst i64 d2))" (if fast-p " " " (set! d0 0) ")
-    "(if sp_on (let ((t i64 w)) (while (< t 0) (set! t (load i64 (i64->ptr (and t -8)) 0))) (let ((tsz i64 (shr t 8))) (if (and (u<= tsz max1) (u<= (+ d1 tsz) lim1)) (set! dst d1))))) "
-    "(while (< cur 0) (let* ((tg i64 (and cur 7)) (sl ptr (i64->ptr (and cur -8))) (nx i64 (load i64 sl 0))) (store i64 sl 0 (or dst tg)) (set! cur nx))) "
-    "(let ((totb i64 (shr cur 8))) (store i64 pp 0 (select pass (and cur -2) cur)) "
-    "(if pass (if (!= dst p) (memcpy (i64->ptr dst) pp totb)) "
-    (if fast-p
-      (cat "(let* ((k i64 (and (shr cur 3) 31)) (sb i64 8) (se i64 24)) "
-           "(if (!= k 1) (if (== k 13) (progn (set! sb 16) (set! se (+ 16 (shl (load i64 pp 8) 3)))) "
-           "(progn (set! sb (select (== k 4) 32 (select (or (== k 29) (== k 21)) 16 8))) (set! se (select (or (== k 29) (== k 4)) totb (select (== k 21) 24 (select (and (shr 38306088 k) 1) 16 0))))))) "
-           "(set! sb (+ p sb)) (set! se (+ p se)) (while (u< sb se) (let* ((sbp ptr (i64->ptr sb)) (ov i64 (load i64 sbp 0)) (tg i64 (and ov 7))) "
-           "(if (u< (- tg 1) 6) (let ((obj i64 (- ov tg))) (if (or (u< (- obj r1_s) r1z) (u< (- obj r2_s) r2z)) "
-           "(let ((op ptr (i64->ptr obj))) (store i64 sbp 0 (load i64 op 0)) (store i64 op 0 (or (or sb tg) (shl 1 63))))))) (set! sb (+ sb 8)))))) ")
-      "(call \"rt_w1s_gc_scan_obj_2gen\" p r1_s r1_u r2_s r2_u 0 5)) ")
-    "(if (== dst d2) (set! d2 (+ d2 totb)) (set! d1 (+ d1 totb))) (set! p (+ p totb)))) "
-    (if fast-p
-      "(let ((d0 i64 p) (sz i64 (shr w 8))) (set! p (+ p (select (== sz 0) 8 sz))) (if (== pass 0) (progn (let ((go i64 1)) (while (and go (u< p pe)) (let ((w2 i64 (load i64 (i64->ptr p) 0))) (if (or (< w2 0) (and w2 1)) (set! go 0) (let ((s2 i64 (shr w2 8))) (set! p (+ p (select (== s2 0) 8 s2)))))))) (store i64 (i64->ptr d0) 0 (shl (- p d0) 8))))))))) "
-      "(let ((sz i64 (shr w 8))) (if (== d0 0) (set! d0 p)) (set! p (+ p (select (== sz 0) 8 sz))) (if (== pass 0) (store i64 (i64->ptr d0) 0 (shl (- p d0) 8)))))))) ")
-    "(set! ri (+ ri 1)))) (set! pass (+ pass 1))) (if sp_on (store i64 sp 8 d1)) (ret d2))) "))
-
 ;; Bucketed no-GC allowlist for `rt_wasm_*` helpers (keyed by 9th byte `nm[8]`).
 (def- xa-be-wasm-rt-nogc-wasm-p (nm)
   (let ((c (char-code-at nm 8)))
@@ -2946,8 +2913,10 @@
            (xa-set-has nm
              " rt_wasm_ffi_sz rt_wasm_ffi_take rt_wasm_ffi_unlink rt_wasm_fl_put ")))
       ((fx= c 103)
-       (xa-set-has nm
-         " rt_wasm_gc_alloc_raw rt_wasm_gc_grow_top rt_wasm_gc_trim_hi "))
+       (or (xa-set-has nm
+             " rt_wasm_gc_alloc_raw rt_wasm_gc_grow_best rt_wasm_gc_grow_top ")
+           (xa-set-has nm
+             " rt_wasm_gc_ll_take rt_wasm_gc_scan_live rt_wasm_gc_trim_hi ")))
       ((fx<= c 105)
        (or (xa-set-has nm
              " rt_wasm_host_exit rt_wasm_host_read rt_wasm_host_return ")

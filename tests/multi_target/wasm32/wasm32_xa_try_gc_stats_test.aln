@@ -1019,7 +1019,7 @@
                     "(def step2-pre () -> i64 (churn 5000 nil))\n"
                     "(def step3-oom () -> i64 !try\n"
                     "  (let ((r (xa-try (lambda () -> i64\n"
-                    "                     (u8-vec-len (u8-vec-make 500000 0))))))\n"
+                    "                     (u8-vec-len (u8-vec-make 600000 0))))))\n"
                     "    (if (eq (at r 0) 'err) 1 0)))\n"
                     "(def step4-post () -> i64 !try\n"
                     "  (let ((r (xa-try (lambda () -> i64 (churn 5000 nil)))))\n"
