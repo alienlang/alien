@@ -62,7 +62,7 @@ Run the full AlienDW test suite, Zero-ETL HTAP benchmark, and verification gates
 
 ```bash
 # 1. Core AlienDW test suite: differential parity, fault-injection, CDC, ASOF, AlienQL + sql_render,
-#    ALNR wire, Iceberg v2, disk-spill HashAgg/Grace join/sort, 26 PTX kernels, Nimble & CLI checks (34/34 PASS)
+#    ALNR wire, Iceberg v2, disk-spill HashAgg/Grace join/sort, 26 PTX kernels, Nimble & CLI checks (35/35 PASS)
 build/alien -O2 --lib-dir lib --file tests/dw/run_dw_tests.aln --run main
 
 # 2. All 4 verification modes (-O1, -O2, -O1 GC64K, -O2 GC64K) + AArch64 qemu + strict pure regressions (88/88 PASS)

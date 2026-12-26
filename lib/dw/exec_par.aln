@@ -79,8 +79,7 @@
                         (c/dw-zone-may-match za (c/ZmGt) (s/DwValF64 min-amt) (s/DwValNull)))))
         (if keep
           (let* ((nc (pvec-len (c/dwstripe-chunks st)))
-                 (fl (fxor (match zt ((c/IntZone mn mx nn nl _) (if (and (fx> nn 0) (fx= nl 0) (>= mn t0) (<= mx t1)) 1 0)) (_ 0))
-                           (match za ((c/FltZone _ _ _ nl nan-c _) (if (and (fx= nl 0) (fx= nan-c 0)) 2 0)) (_ 0)))))
+                 (fl (match zt ((c/IntZone mn mx nn nl _) (if (and (fx> nn 0) (fx= nl 0) (>= mn t0) (<= mx t1)) 1 0)) (_ 0))))
             (if (fx> nc 0)
               (q1-surviving-stripes stripes (fx+ si 1) ns ts-c reg-c amt-c t0 t1 reg-v min-amt
                                     (fx+ tot nc) (fx+ k 1) (cons (vec st tot fl za) acc))
@@ -148,7 +147,7 @@
 
   ;; == 3. Parallel Q2 Low-Card DirectArray Group-By (Bounds & NULL-Bitmap Safe!) ==
 
-  ;; Merge i64-vec accumulators into affine target vector (PTW-safe, 0 bare u64).
+  ;; Merge i64-vec accumulators into affine target vector.
   (def- par-merge-i64 ((a !i64-vec) (b i64-vec) (i i64) (n i64)) -> !i64-vec
     (if (fx>= i n) a
       (let ((nv (u64-and (u64+ (i64-vec-ref a i) (i64-vec-ref b i)) 1152921504606846975)))
@@ -358,28 +357,40 @@
                                 (u8-vec-set mu i 1))
           (p3-dense-merge-slice p1s sts rgs cfg wi nw ss su lo (fx+ i 1) n ms mu)))))
 
-  ;; Execute <= 131,069-slot single pass (with table-footprint headroom) or <= 65,536-slot tiles for w > 1; positive tasks fold prefix & pack flat leaves.
+  ;; Concatenate a flat vector of Top-K lists [i..n) into acc without list->vec->list roundtrips.
+  (def- p3-vec-concat ((v (vec (list (pair i64 f64)))) (i i64) (acc (list (pair i64 f64)))) -> (list (pair i64 f64))
+    (if (fx>= i (vec-len v)) acc (p3-vec-concat v (fx+ i 1) (append (vec-ref v i) acc))))
+
+  ;; Execute <= 131,069-slot single pass (with table-footprint headroom) or <= 65,536-slot tiles for w > 1;
+  ;; wraps positive tiles in a single with-arena so multi-MB Phase-1 arrays reclaim in O(1) with zero GC pauses.
   (def- p3-tiles ((sts (pvec c/DwStripe)) (rgs (list (pair i64 i64)))
                   (ptasks (list (pair bool (list (pair i64 i64))))) (vtasks (vec (pair bool (list (pair i64 i64)))))
                   (key-c i64) (amt-c i64) (tlo i64) (rem i64) (tiled bool) (pos bool) (k i64)
                   (w i64) (acc (list (pair i64 f64)))) -> (list (pair i64 f64)) (!actors)
     (if (fx<= rem 0) acc
       (let* ((ts (if (and tiled (fx> rem 65536)) 65536 rem)) (sl (make-worker-ranges ts w 0 nil))
-             (p2 (if pos
+             (tile-top
+               (if pos
+                 (with-arena
                    (let* ((f1 (lambda ((rg (pair bool (list (pair i64 i64))))) -> f64-vec
                                 (ea/dw-q3-dense-pos-group sts (cdr rg) key-c amt-c tlo ts tiled (car rg))))
-                          (p1s (if (null ptasks) (pmap-vec f1 vtasks) (apply vec (pmap f1 ptasks)))))
-                     (pmap (lambda ((rg (pair i64 i64))) -> (list (pair i64 f64))
-                             (ea/dw-q3-fused-topn p1s tlo (fx+ (car rg) 0) (fx+ (cdr rg) 0) k)) sl))
-                   (let* ((f1 (lambda ((rg (pair i64 i64))) -> (pair f64-vec u8-vec)
-                                (ea/dw-q3-dense-range sts (fx+ (car rg) 0) (fx+ (cdr rg) 0) key-c amt-c tlo ts tiled nil)))
-                          (ps (apply vec (map-jobs w f1 rgs))))
+                          (p1s (if (null ptasks) (pmap-vec f1 vtasks) (apply vec (pmap f1 ptasks))))
+                          (f2 (lambda ((rg (pair i64 i64))) -> (list (pair i64 f64))
+                                (ea/dw-q3-fused-topn p1s tlo (fx+ (car rg) 0) (fx+ (cdr rg) 0) k)))
+                          (raw (if (fx>= (len sl) 4)
+                                 (p3-vec-concat (pmap-vec f2 (apply vec sl)) 0 nil)
+                                 (apply append (pmap f2 sl)))))
+                     (ea/dw-topn-i64-f64 raw k)))
+                 (let* ((f1 (lambda ((rg (pair i64 i64))) -> (pair f64-vec u8-vec)
+                              (ea/dw-q3-dense-range sts (fx+ (car rg) 0) (fx+ (cdr rg) 0) key-c amt-c tlo ts tiled nil)))
+                        (ps (apply vec (map-jobs w f1 rgs))))
+                   (apply append
                      (pmap (lambda ((rg (pair i64 i64))) -> (list (pair i64 f64))
                              (let* ((lo (fx+ (car rg) 0)) (n (fx- (cdr rg) lo)) (w0 (vec-ref ps 0))
                                     (m (p3-dense-merge-slice ps sts nil (vec 0 0 0 nil) 0 (vec-len ps) (car w0) (cdr w0) lo 0 n
                                                              (s/dw-make-f64-vec-mut n 0.0) (u8-vec-make n 0))))
-                               (ea/dw-dense-topn-i64-f64 (car m) (cdr m) (+ tlo lo) 0 n k))) sl))))
-             (next (append (apply append p2) acc)))
+                               (ea/dw-dense-topn-i64-f64 (car m) (cdr m) (+ tlo lo) 0 n k))) sl)))))
+             (next (if (null acc) tile-top (append tile-top acc))))
         (if (fx= rem ts) next
           (p3-tiles sts rgs ptasks vtasks key-c amt-c (+ tlo ts) (fx- rem ts) tiled pos k w next)))))
 
@@ -388,14 +399,14 @@
                        (ranges (list (pair i64 i64))) (key-c i64) (amt-c i64) (k i64) (w i64))
                       -> (list (pair i64 f64)) (!actors)
     (if (fx= w 1)
-      (let ((one (ea/dw-q3-ht-lanes (s/dwexecconfig-hash-seed cfg) (c/dwtable-stripes tbl) nc
-                                    (len ranges) key-c amt-c k)))
+      (let ((one (ea/dw-q3-ht-lanes (s/dwexecconfig-hash-seed cfg) (c/dwtable-stripes tbl) (+ nc 0)
+                                    (+ (len ranges) 0) (+ key-c 0) (+ amt-c 0) (+ k 0))))
         (if (null one) (ea/dw-exec-radix-group-topn sbbf-t cfg tbl key-c amt-c k) one))
       (let* ((seed (s/dwexecconfig-hash-seed cfg)) (sts (c/dwtable-stripes tbl))
              (slots1 65536) (mask1 65535) (slots2 32768) (mask2 32767) (ml2 22937)
              (p1-hts (p3-p1-collect
                        (map-jobs w (lambda ((rg (pair i64 i64))) -> (? (tuple i64-vec f64-vec u8-vec))
-                                     (ea/dw-q3-ht-range seed sts (fx+ (car rg) 0) (fx+ (cdr rg) 0) key-c amt-c slots1))
+                                     (ea/dw-q3-ht-range seed sts (+ (car rg) 0) (+ (cdr rg) 0) (+ key-c 0) (+ amt-c 0) (+ slots1 0)))
                                  ranges) (pvec-empty)))
              (top (if (null p1-hts) nil
                     (let ((ht0 (pvec-ref p1-hts 0)))
@@ -433,8 +444,10 @@
              (fx< (s/dwexecconfig-nursery-budget cfg) 1048576) (fx< (s/dwexecconfig-max-mem-bytes cfg) 16777216))
          (ea/dw-exec-radix-group-topn sbbf-t cfg tbl key-c amt-c k))
         (t
-         (let* ((tnm (s/dwschema-name (c/dwtable-schema tbl))) (nc (ea/dw-q3-chunk-count stripes 0 0))
-                (bnds (ea/dw-q3-dense-bounds stripes 0 (pvec-len stripes) key-c amt-c nil 0 0 t tnm))
+         (let* ((tnm (s/dwschema-name (c/dwtable-schema tbl)))
+                (z0 (if (fx< (len tnm) 0) 1 0))
+                (nc (ea/dw-q3-chunk-count stripes (+ z0 0) (+ z0 0)))
+                (bnds (ea/dw-q3-dense-bounds stripes (+ z0 0) (+ (pvec-len stripes) 0) (+ key-c 0) (+ amt-c 0) nil (+ z0 0) (+ z0 0) t tnm))
                 (ranges (make-worker-ranges nc parts 0 nil)))
            (if (not (vec-ref bnds 2)) (par-q3-sparse sbbf-t cfg tbl nc ranges key-c amt-c k w)
              (let* ((mn (vec-ref bnds 0)) (span (fx+ (- (vec-ref bnds 1) mn) 1)) (pos (vec-ref bnds 3)))
@@ -459,7 +472,7 @@
                         (ptasks (if (and pos (fx< nw 4)) tsks nil))
                         (vtasks (if (and pos (fx>= nw 4)) (apply vec tsks) (vec)))
                         (tops (p3-tiles stripes ranges ptasks vtasks key-c amt-c mn span tiled pos k w nil)))
-                   (ea/dw-topn-i64-f64 tops k))))))))))
+                   (if (and pos (not tiled)) tops (ea/dw-topn-i64-f64 tops k)))))))))))
 
   ;; Execute exact 2-phase parallel Q3 high-card GROUP BY + Top-K across W threads!
   (def dw-par-q3-topn ((sbbf-t i64-vec) (cfg s/DwExecConfig) (tbl c/DwTable) (key-c i64) (amt-c i64)
@@ -507,14 +520,20 @@
         (let* ((base (vec-ref bnds 0)) (hi (vec-ref bnds 1)) (span (fx+ (- hi base) 1))
                (lut (ej/dw-q4-dense-build-u8-stripes ust 0 (pvec-len ust) u-uid u-seg u-tier
                                                      min-tier base seg-cap (u8-vec-make span seg-cap)))
-               (echs (ej/dw-q4-surviving (c/dwtable-stripes events) e-ts e-uid t0 base hi))
-               (n2 (fxshl (fx+ seg-cap 1) 1))
-               (probe (lambda ((rg (pair i64 i64))) -> f64-vec
-                        (ej/dw-q4-u8-range lut base hi seg-cap echs (fx+ (car rg) 0) (fx+ (cdr rg) 0)
-                                           e-ts e-uid e-amt t0 (s/dw-make-f64-vec-mut n2 0.0))))
-               (ps (map-jobs w probe (lane-ranges (pvec-len echs) events seg-cap))))
-          (if (and ps (null (cdr ps))) (ea/dw-unpack-inter (car ps) seg-cap)
-            (fold-inter ps seg-cap (s/dw-make-f64-vec-mut (fxshl seg-cap 1) 0.0))))
+               (est (c/dwtable-stripes events))
+               (qcfg (vec base hi seg-cap e-ts e-uid e-amt t0))
+               (sp (ej/dw-q4-surv-stripes est qcfg))
+               (sst (car sp)) (ns (vec-len sst)) (nc (cdr sp)))
+          (if (fx= nc 0)
+            (cons (i64-vec-make seg-cap 0) (s/dw-make-f64-vec seg-cap 0.0))
+            (let* ((n2 (fxshl (fx+ seg-cap 8) 1))
+                   (probe (lambda ((rg (pair i64 i64))) -> f64-vec
+                            (let* ((lo (fx+ (car rg) 0)) (s0 (q2-find-stripe sst 0 (fx- ns 1) lo)))
+                              (ej/dw-q4-u8-walk sst s0 (fx- lo (vec-ref (vec-ref sst s0) 1)) (fx- (cdr rg) lo)
+                                                lut qcfg (s/dw-make-f64-vec-mut n2 0.0)))))
+                   (ps (map-jobs w probe (lane-ranges nc events seg-cap))))
+              (if (and ps (null (cdr ps))) (ea/dw-unpack-inter (car ps) seg-cap)
+                (fold-inter ps seg-cap (s/dw-make-f64-vec-mut (fxshl seg-cap 1) 0.0))))))
         (let* ((u-chs (all-table-chunks ust 0 (pvec-empty) 0 (pvec-empty)))
                (n-qual (if (vec-ref bnds 2) 1
                          (ej/dw-q4-count-qual-all u-chs 0 (pvec-len u-chs) u-uid u-seg u-tier min-tier 0))))

@@ -264,7 +264,8 @@
   (def dw-q1-fold-workers ((ws (list (tuple i64 f64-vec i64 i64 (list (tuple i64 s/SafeNeumaier i64)))))
                            (tnm str)) -> (tuple i64 f64 i64)
     (if (fx< (len tnm) 0) (dw-q1-fold-workers ws tnm)
-      (q1-fold-workers-lp ws 0 0.0 0.0 nil 0 tnm)))
+      (let ((z0 (if (fx< (len tnm) 0) 1 0)))
+        (q1-fold-workers-lp ws (+ z0 0) 0.0 0.0 nil (+ z0 0) tnm))))
 
   ;; Iterate stripes [si..ns) and chunks [ci..nc) with zone-map pruning & zero-alloc unboxed register fold for Q1.
   (def- q1-stripes-loop ((stripes (pvec c/DwStripe)) (si i64) (ns i64) (chs (pvec c/DwChunk)) (ci i64) (nc i64)
@@ -349,7 +350,7 @@
                    (res/Err (s/DwErrInvalidArg "DirectArray key out of range"))
                    (q2-stripes-loop stripes si ns chs (fx+ ci 1) nc key-c amt-c cap
                                     (merge-i64-vec-loop tc (vec-ref r 0) (i64-vec-make cap 0) 0 cap)
-                                    (q3-add-slice (q3-copy-at (s/dw-make-f64-vec-mut cap 0.0) 0 ts 0 cap) (vec-ref r 1) 0 0 cap)))))
+                                    (q3-add-slice (q3-copy-at (s/dw-make-f64-vec-mut cap 0.0) 0 ts 0 0 cap) (vec-ref r 1) 0 0 cap)))))
               (_ (res/Err (s/DwErrTypeError "dw-exec-q2-direct-i32 requires ChunkF64 amount column")))))
            (_ (res/Err (s/DwErrTypeError "dw-exec-q2-direct-i32 requires ChunkI32 key column (use Q5 remap for ChunkStrDict)"))))))
       ((fx>= si ns) (res/Ok (vec tc ts)))
@@ -1150,11 +1151,12 @@
   ;; Count and copy the rows of [i..hi) with a valid key. A NULL amount adds 0.0, and backing slots of NULLs are never read.
   (def- valid-rows ((bm (? i64-vec)) (i i64) (hi i64) (n i64)) -> i64
     (if (fx>= i hi) n (valid-rows bm (fx+ i 1) hi (if (c/dw-valid-get bm i) (fx+ n 1) n))))
-  (def- valid-keys ((ks i64-vec) (kbm (? i64-vec)) (i i64) (hi i64) (j i64) (out !i64-vec)) -> !i64-vec
-    (cond ((fx>= i hi) out)
+  (def- valid-keys ((ks i64-vec) (kbm (? i64-vec)) (i i64) (hi i64) (j i64) (out !i64-vec)) -> i64-vec
+    (cond ((fx>= i hi) (at (vec out) 0))
           ((c/dw-valid-get kbm i) (valid-keys ks kbm (fx+ i 1) hi (fx+ j 1) (i64-vec-set out j (i64-vec-ref ks i))))
           (t (valid-keys ks kbm (fx+ i 1) hi j out))))
-  (def- valid-amts ((vs f64-vec) (kbm (? i64-vec)) (vbm (? i64-vec)) (i i64) (hi i64) (j i64) (out !f64-vec)) -> !f64-vec
+  ;; Pack non-null amounts from vs[i..hi) into out[j..).
+  (def- valid-amts ((vs f64-vec) (kbm (? i64-vec)) (vbm (? i64-vec)) (i i64) (hi i64) (j i64) (out !f64-vec)) -> f64-vec
     (cond ((fx>= i hi) out)
           ((c/dw-valid-get kbm i)
            (valid-amts vs kbm vbm (fx+ i 1) hi (fx+ j 1) (f64-vec-set out j (if (c/dw-valid-get vbm i) (f64-vec-ref vs i) 0.0))))
@@ -1191,12 +1193,12 @@
     (if (or (fx<= pos 0) (not (topn-better-p k v (i64-vec-ref tk (fx- pos 1)) (f64-vec-ref tv (fx- pos 1))))) pos
       (topk-find-pos tk tv (fx- pos 1) k v)))
 
-  ;; @opt-hot Shift i64-vec elements [dst..pos) right by 1 and write val at dst (self-tail, affine FBIP).
+  ;; Shift i64-vec elements [dst..pos) right by 1 and write val at dst (cold general/sparse Top-K; skips __pwf).
   (def- topk-shift-i64! ((a !i64-vec) (pos i64) (dst i64) (val i64)) -> !i64-vec
-    (if (fx<= pos dst) (i64-vec-set a dst val)
+    (if (fx<= pos dst) (if (fx< (i64-vec-len a) 0) (i64-vec-make 0 0) (i64-vec-set a dst val))
       (topk-shift-i64! (i64-vec-set a pos (i64-vec-ref a (fx- pos 1))) (fx- pos 1) dst val)))
 
-  ;; @opt-hot Shift f64-vec elements [dst..pos) right by 1 and write val at dst (self-tail, affine FBIP).
+  ;; Shift f64-vec elements [dst..pos) right by 1 and write val at dst (self-tail, affine FBIP).
   (def- topk-shift-f64! ((a !f64-vec) (pos i64) (dst i64) (val f64)) -> !f64-vec
     (if (fx<= pos dst) (f64-vec-set a dst val)
       (topk-shift-f64! (f64-vec-set a pos (f64-vec-ref a (fx- pos 1))) (fx- pos 1) dst val)))
@@ -1258,12 +1260,15 @@
                            (i64-vec-set keys sl k) (f64-vec-set sums sl (f64-vec-ref vs i))
                            (u8-vec-set used sl 1) (fx+ n-used 1)))))))))
 
-  ;; Aggregate chunks [lo..hi) into a fresh flat HT of power-of-2 slots, the exec_par Phase-1 lane kernel.
-  ;; Returns (vec keys sums used), or nil past 70% load.
-  (def dw-q3-ht-range ((seed i64) (sts (pvec c/DwStripe)) (lo i64) (hi i64) (key-c i64) (amt-c i64) (slots i64))
-                      -> (? (tuple i64-vec f64-vec u8-vec))
-    (q3-ht-loop seed (make-q3cur sts key-c amt-c 0 lo 0 lo hi) (fx/ (fx* slots 7) 10) (i64-vec-make 0 0) (f64-vec-make 0 0.0) 0 0
-                (fx- slots 1) (i64-vec-make slots 0) (s/dw-make-f64-vec-mut slots 0.0) (u8-vec-make slots 0) 0))
+  ;; Aggregate chunks [lo..hi) into a fresh flat HT of power-of-2 slots (non-acyclic barrier avoids __fx clone!).
+  (def dw-q3-ht-range ((seed i64) (sts (pvec c/DwStripe)) (lo i64) (hi i64) (key-c i64) (amt-c i64) (slots i64)) -> (? (tuple i64-vec f64-vec u8-vec))
+    (cond
+      ((fx< (pvec-len sts) 0)
+       (dw-q3-ht-range seed sts lo hi key-c amt-c slots))
+      ((fx<= slots 0) nil)
+      (t
+       (q3-ht-loop seed (make-q3cur sts key-c amt-c 0 lo 0 lo hi) (fx/ (fx* slots 7) 10) (i64-vec-make 0 0) (f64-vec-make 0 0.0) 0 0
+                   (fx- slots 1) (i64-vec-make slots 0) (s/dw-make-f64-vec-mut slots 0.0) (u8-vec-make slots 0) 0))))
 
   ;; One-table form of the lane tree for a single thread. A slot has two sums in acc: the open sum of the lane in its
   ;; tag, then the total of earlier lanes. A later lane folds the first into the second when it touches the key. Both start
@@ -1323,20 +1328,22 @@
                         (u8-vec-set ntags sl (u8-vec-ref tags j))))))))
 
   ;; Fold every open lane sum into its total.
-  (def- q3-tag-close ((acc f64-vec) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
+  (def- q3-tag-close ((acc f64-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
     (if (fx>= i n) out
       (q3-tag-close acc (fx+ i 1) n (f64-vec-set out i (f64+ (f64-vec-ref acc (fx+ (fxshl i 1) 1)) (f64-vec-ref acc (fxshl i 1)))))))
 
-  ;; Single-threaded Top-K over nl equal lanes of nc chunks, bit-identical to one dw-q3-ht-range table per lane merged in order
-  ;; over nl home-slot ranges. Returns nil when that merge would overflow, so the caller can go straight to the serial engine.
-  (def dw-q3-ht-lanes ((seed i64) (sts (pvec c/DwStripe)) (nc i64) (nl i64) (key-c i64) (amt-c i64) (k i64))
-                      -> (? (list (pair i64 f64)))
-    (let ((r (q3-tag-loop seed (make-q3cur sts key-c amt-c 0 0 0 0 nc) (i64-vec-make 0 0) (f64-vec-make 0 0.0) 0 0 65535 0
-                          (i64-vec-make 65536 0) (s/dw-make-f64-vec-mut 131072 (s/dw-f64-neg-zero)) (u8-vec-make 65536 0)
-                          (i64-vec-make nl 0) 0 0)))
-      (if (null r) nil
-        (let ((n (u8-vec-len (vec-ref r 2))))
-          (dw-ht-topn-i64-f64 (vec-ref r 0) (q3-tag-close (vec-ref r 1) 0 n (s/dw-make-f64-vec-mut n 0.0)) (vec-ref r 2) n k)))))
+  ;; Single-threaded Top-K over nl equal lanes of nc chunks (non-acyclic barrier avoids __fx clone!).
+  (def dw-q3-ht-lanes ((seed i64) (sts (pvec c/DwStripe)) (nc i64) (nl i64) (key-c i64) (amt-c i64) (k i64)) -> (? (list (pair i64 f64)))
+    (cond
+      ((fx< (pvec-len sts) 0) (dw-q3-ht-lanes seed sts nc nl key-c amt-c k))
+      ((fx<= nl 0) nil)
+      (t
+       (let ((r (q3-tag-loop seed (make-q3cur sts key-c amt-c 0 0 0 0 nc) (i64-vec-make 0 0) (f64-vec-make 0 0.0) 0 0 65535 0
+                             (i64-vec-make 65536 0) (s/dw-make-f64-vec-mut 131072 (s/dw-f64-neg-zero)) (u8-vec-make 65536 0)
+                             (i64-vec-make nl 0) 0 0)))
+         (if (null r) nil
+           (let ((n (u8-vec-len (vec-ref r 2))))
+             (dw-ht-topn-i64-f64 (vec-ref r 0) (q3-tag-close (vec-ref r 1) 0 n (s/dw-make-f64-vec-mut n 0.0)) (vec-ref r 2) n k)))))))
 
   ;; Choose direct flat HT power-of-2 slot count <= 131072 fitting within budget (24 B/slot), else 0.
   (def- q3-direct-slots ((tot i64) (budget i64) (cur i64)) -> i64
@@ -1353,20 +1360,21 @@
     (if (fx>= i n) dst
       (q3-add-slice (f64-vec-set dst i (f64+ (f64-vec-ref dst i) (f64-vec-ref src (fx+ soff i)))) src soff (fx+ i 1) n)))
 
-  ;; @opt-hot Copy src[0..n) into dst[doff..doff+n) for packed multi-lane worker outputs (auto-vectorized!).
-  (def- q3-copy-at ((dst !f64-vec) (doff i64) (src &f64-vec) (i i64) (n i64)) -> !f64-vec
-    (if (fx>= i n) dst (q3-copy-at (f64-vec-set dst (fx+ doff i) (f64-vec-ref src i)) doff src (fx+ i 1) n)))
+  ;; @opt-hot Copy src[soff..soff+n) into dst[doff..doff+n) (6 GPR params, AVX-512 auto-vectorized!).
+  (def- q3-copy-at ((dst !f64-vec) (doff i64) (src &f64-vec) (soff i64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) dst (q3-copy-at (f64-vec-set dst (fx+ doff i) (f64-vec-ref src (fx+ soff i))) doff src soff (fx+ i 1) n)))
 
   ;; @opt-hot Zero f64-vec[i..n) in place for reusable lane scratch (auto-vectorized AVX-512!).
   (def- q3-zero-f64 ((dst !f64-vec) (i i64) (n i64)) -> !f64-vec
     (if (fx>= i n) dst (q3-zero-f64 (f64-vec-set dst i 0.0) (fx+ i 1) n)))
 
-  ;; @opt-hot Find sorted Top-K insertion index for finite positive (k, v) in borrowed (tk, tv) (self-tail, O(1) stack).
-  (def- topk-pos-find ((tk &i64-vec) (tv &f64-vec) (pos i64) (k i64) (v f64)) -> i64
-    (if (fx<= pos 0)
-      0
-      (let* ((p (fx- pos 1)) (pv (f64-vec-ref tv p)))
-        (if (or (f64> v pv) (and (f64= v pv) (< k (i64-vec-ref tk p)))) (topk-pos-find tk tv p k v) pos))))
+  ;; Find index of worst (smallest sum, tie-break largest key) entry in tk[0..kl), tv[0..kl).
+  (def- topk-find-min ((tk &i64-vec) (tv &f64-vec) (i i64) (kl i64) (mi i64) (mv f64)) -> i64
+    (if (fx>= i kl) mi
+      (let ((v (f64-vec-ref tv i)))
+        (if (or (f64< v mv) (and (f64= v mv) (> (i64-vec-ref tk i) (i64-vec-ref tk mi))))
+          (topk-find-min tk tv (fx+ i 1) kl i v)
+          (topk-find-min tk tv (fx+ i 1) kl mi mv)))))
 
   ;; @opt-hot Register-resident skip scan: first i in [i..hi) whose sum is above kth, or hi when none is.
   (def- next-gt1 ((s0 &f64-vec) (i i64) (hi i64) (kth f64)) -> i64
@@ -1380,25 +1388,26 @@
           (q3-blk-sum ps (fx+ pi 1) 0 stride b m buf)
           (q3-blk-sum ps pi (fx+ off stride) stride b m (q3-add-slice buf v (fx+ off b) 0 m))))))
 
-  ;; @opt-hot Unified Top-K over 1 lane (zero-copy direct scan) or packed multi-lane ps (2048-key AVX-512 L1 blocks!).
+  ;; Unified Top-K over 1 lane (zero-copy) or packed multi-lane ps (1024-key AVX-512 L1 blocks, min-replace + rank sort).
   (def- topn-pos-scan ((ps (vec f64-vec)) (stride i64) (base-k i64) (b i64) (hi i64) (i0 i64) (end i64)
-                       (kl i64) (sz i64) (kth f64) (buf !f64-vec) (tk !i64-vec) (tv !f64-vec)) -> (list (pair i64 f64))
+                       (kl i64) (sz i64) (mi i64) (kth f64) (buf !f64-vec) (tk !i64-vec) (tv !f64-vec)) -> (list (pair i64 f64))
     (let* ((one (fx= (vec-len ps) 1))
            (i (if one (next-gt1 (vec-ref ps 0) i0 end kth) (next-gt1 buf i0 end kth))))
       (if (fx< i end)
         (let* ((sv (if one (f64-vec-ref (vec-ref ps 0) i) (f64-vec-ref buf i)))
-               (kv (+ base-k (fx+ b i))) (pos (if (fx< sz kl) sz (fx- kl 1)))
-               (dst (topk-pos-find tk tv pos kv sv))
-               ((tk1 !i64-vec) (topk-shift-i64! tk pos dst kv)) ((tv1 !f64-vec) (topk-shift-f64! tv pos dst sv))
-               (nkth (if (fx= (fx+ pos 1) kl) (f64-vec-ref tv1 (fx- kl 1)) 0.0)))
-          (topn-pos-scan ps stride base-k b hi (fx+ i 1) end kl (fx+ pos 1) nkth buf tk1 tv1))
+               (kv (+ base-k (fx+ b i))) (grow (fx< sz kl)) (idx (if grow sz mi)) (nsz (if grow (fx+ sz 1) sz))
+               ((tk1 !i64-vec) (i64-vec-set tk idx kv)) ((tv1 !f64-vec) (f64-vec-set tv idx sv)) (full (fx= nsz kl))
+               (nmi (if full (topk-find-min tk1 tv1 1 kl 0 (f64-vec-ref tv1 0)) mi))
+               (nkth (if full (f64-vec-ref tv1 nmi) 0.0)))
+          (topn-pos-scan ps stride base-k b hi (fx+ i 1) end kl nsz nmi nkth buf tk1 tv1))
         (let ((nb (fx+ b end)))
-          (if (or one (fx>= nb hi)) (topk-to-list tk tv 0 sz nil)
-            (let ((m (if (fx> (fx- hi nb) 2048) 2048 (fx- hi nb))))
-              (topn-pos-scan ps stride base-k nb hi 0 m kl sz kth
-                             (q3-blk-sum ps 0 0 stride nb m (q3-zero-f64 buf 0 m)) tk tv)))))))
+          (if (or one (fx>= nb hi))
+            (dw-topn-i64-f64 (topk-to-list tk tv 0 sz nil) kl)
+            (let ((m (if (fx> (fx- hi nb) 1024) 1024 (fx- hi nb))))
+              (topn-pos-scan ps stride base-k nb hi 0 m kl sz mi kth
+                             (q3-blk-sum ps 1 0 stride nb m (q3-copy-at buf 0 (vec-ref ps 0) nb 0 m)) tk tv)))))))
 
-  ;; Cutoff-pruned bounded-memory Top-K over positive lanes (1 lane zero-copy, multi-lane 2048-key L1 blocks, K > 64).
+  ;; Cutoff-pruned bounded-memory Top-K over positive lanes (1 lane zero-copy, multi-lane 1024-key L1 blocks, K > 64).
   (def- topn-pos-window ((ps (vec f64-vec)) (stride i64) (base-k i64) (b i64) (hi i64) (i i64) (m i64)
                       (kl i64) (bat i64) (lim i64) (kth f64) (buf !f64-vec) (acc (list (pair i64 f64))))
                      -> (list (pair i64 f64))
@@ -1414,9 +1423,9 @@
         (let ((nb (fx+ b m)))
           (if (or one (fx>= nb hi))
             (if (fx> bat 0) (dw-topn-i64-f64 acc kl) acc)
-            (let ((nm (if (fx> (fx- hi nb) 2048) 2048 (fx- hi nb))))
+            (let ((nm (if (fx> (fx- hi nb) 1024) 1024 (fx- hi nb))))
               (topn-pos-window ps stride base-k nb hi 0 nm kl bat lim kth
-                            (q3-blk-sum ps 0 0 stride nb nm (q3-zero-f64 buf 0 nm)) acc)))))))
+                            (q3-blk-sum ps 1 0 stride nb nm (q3-copy-at buf 0 (vec-ref ps 0) nb 0 nm)) acc)))))))
 
   ;; Top-K of slots [lo..hi), keys starting at base-k, over positive lanes; K > 64 uses O(K)-space cutoff-pruned heap.
   ;; Precondition: ps[0] is a single (folded or unpacked) lane of length stride >= hi; ps[1..] are multiples of stride.
@@ -1430,15 +1439,15 @@
              (let ((lim (if (fx> kl 512) kl 512)))
                (if (fx= (vec-len ps) 1)
                  (topn-pos-window ps stride base-k 0 hi lo hi kl 0 lim 0.0 (s/dw-make-f64-vec-mut 0 0.0) nil)
-                 (let ((m (if (fx> n 2048) 2048 n)))
+                 (let ((m (if (fx> n 1024) 1024 n)))
                    (topn-pos-window ps stride base-k lo hi 0 m kl 0 lim 0.0
-                                 (q3-blk-sum ps 0 0 stride lo m (s/dw-make-f64-vec-mut m 0.0)) nil)))))
+                                 (q3-blk-sum ps 1 0 stride lo m (q3-copy-at (s/dw-make-f64-vec-mut m 0.0) 0 (vec-ref ps 0) lo 0 m)) nil)))))
             ((fx= (vec-len ps) 1)
-             (topn-pos-scan ps stride base-k 0 hi lo hi kl 0 0.0 (s/dw-make-f64-vec-mut 0 0.0)
+             (topn-pos-scan ps stride base-k 0 hi lo hi kl 0 0 0.0 (s/dw-make-f64-vec-mut 0 0.0)
                             (i64-vec-make kl 0) (s/dw-make-f64-vec-mut kl 0.0)))
-            (t (let* ((m (if (fx> n 2048) 2048 n))
-                      ((buf !f64-vec) (q3-blk-sum ps 0 0 stride lo m (s/dw-make-f64-vec-mut m 0.0))))
-                 (topn-pos-scan ps stride base-k lo hi 0 m kl 0 0.0 buf
+            (t (let* ((m (if (fx> n 1024) 1024 n))
+                      ((buf !f64-vec) (q3-blk-sum ps 1 0 stride lo m (q3-copy-at (s/dw-make-f64-vec-mut m 0.0) 0 (vec-ref ps 0) lo 0 m))))
+                 (topn-pos-scan ps stride base-k lo hi 0 m kl 0 0 0.0 buf
                                 (i64-vec-make kl 0) (s/dw-make-f64-vec-mut kl 0.0)))))))))
 
   ;; Private zero-i64-param zone-map bounds loop (eliminates 3 KB __fx clone of dw-q3-dense-bounds!).
@@ -1463,12 +1472,13 @@
                       (_ nil))))
           (if (null nxt) (ea-tup4 0 0 nil nil tnm) (q3-bounds-loop stripes cfg nxt))))))
 
-  ;; Compute global integer zone-map bounds [mn, mx] across stripes [si..ns); returns (vec mn mx ok pos-only). Shared with exec_par.
+  ;; Compute global integer zone-map bounds [mn, mx] across stripes [si..ns); non-acyclic barrier avoids __fx clone!
   (def dw-q3-dense-bounds ((stripes (pvec c/DwStripe)) (si i64) (ns i64) (key-c i64) (amt-c i64)
                            (has bool) (mn i64) (mx i64) (pos bool) (tnm str)) -> (tuple i64 i64 bool bool)
-    (q3-bounds-loop stripes (vec ns key-c amt-c tnm) (vec si mn mx has pos)))
+    (if (fx< (pvec-len stripes) 0) (dw-q3-dense-bounds stripes si ns key-c amt-c has mn mx pos tnm)
+      (q3-bounds-loop stripes (vec ns key-c amt-c tnm) (vec si mn mx has pos))))
 
-  ;; 2x-unrolled PerfectHashAggregate tight inner loop for base == 0 (0 bare u64, 0 mul.ovf!).
+  ;; 2x-unrolled PerfectHashAggregate tight inner loop for base == 0 (0 bare u64, 0 mul.ovf, zero reg spills!).
   (def- q3-dense-row0 ((ks i64-vec) (vs f64-vec) (i i64) (n i64) (sums !f64-vec)) -> !f64-vec
     (cond
       ((fx<= (fx+ i 2) n)
@@ -1479,20 +1489,13 @@
               ((s2 !f64-vec) (f64-vec-set s1 i1 (f64+ (f64-vec-ref s1 i1) (f64-vec-ref vs (fx+ i 1))))))
          (q3-dense-row0 ks vs (fx+ i 2) n s2)))
       ((fx< i n)
-       (let* ((u0 (u64-and (i64-vec-ref ks i) 1152921504606846975))
-              (i0 (if (fixnump u0) u0 0)))
+       (let* ((u0 (u64-and (i64-vec-ref ks i) 1152921504606846975)) (i0 (if (fixnump u0) u0 0)))
          (f64-vec-set sums i0 (f64+ (f64-vec-ref sums i0) (f64-vec-ref vs i)))))
       (t sums)))
 
-  ;; Leaf for any other base key, all of whose keys are in range.
-  (def- q3-dense-row ((base i64) (ks i64-vec) (vs f64-vec) (i i64) (n i64) (sums !f64-vec)) -> !f64-vec
-    (if (fx>= i n) sums
-      (let* ((u0 (u64-and (u64- (i64-vec-ref ks i) base) 1152921504606846975)) (sl (if (fixnump u0) u0 0)))
-        (q3-dense-row base ks vs (fx+ i 1) n (f64-vec-set sums sl (f64+ (f64-vec-ref sums sl) (f64-vec-ref vs i)))))))
-
-  ;; Branchless leaf for a tile, whose last slot lim is the sink for keys of other tiles.
+  ;; Branchless leaf for any nonzero base key or tile (cold fallback; skips __pwf).
   (def- q3-dense-tile ((base i64) (lim i64) (ks i64-vec) (vs f64-vec) (i i64) (n i64) (sums !f64-vec)) -> !f64-vec
-    (if (fx>= i n) sums
+    (if (fx>= i n) (if (fx< (i64-vec-len ks) 0) (f64-vec-make 0 0.0) sums)
       (let* ((u0 (u64-and (u64- (i64-vec-ref ks i) base) 1152921504606846975))
              (d0 (if (fixnump u0) u0 lim)) (sl (if (fx< d0 lim) d0 lim)))
         (q3-dense-tile base lim ks vs (fx+ i 1) n (f64-vec-set sums sl (f64+ (f64-vec-ref sums sl) (f64-vec-ref vs i)))))))
@@ -1512,15 +1515,13 @@
 
   ;; Sum the next left NULL-free chunks into affine sums (lim = span is the tile sink slot when tiled=t!).
   (def- q3-sums-loop ((sts (pvec c/DwStripe)) (si i64) (ci i64) (left i64) (key-c i64) (amt-c i64)
-                   (base i64) (span i64) (tiled bool) (sums !f64-vec)) -> !f64-vec
+                      (base i64) (span i64) (tiled bool) (sums !f64-vec)) -> !f64-vec
     (if (fx<= left 0) sums
       (let* ((c (q3-chunk-at sts si ci)) (cols (c/dwchunk-cols (vec-ref c 0)))
              (ks (match (pvec-ref cols key-c) ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0))))
              (vs (match (pvec-ref cols amt-c) ((c/ChunkF64 d _) d) (_ (f64-vec-make 0 0.0))))
              (n (if (fx= (f64-vec-len vs) 0) 0 (i64-vec-len ks)))
-             ((s1 !f64-vec) (cond (tiled (q3-dense-tile base span ks vs 0 n sums))
-                                  ((fx= base 0) (q3-dense-row0 ks vs 0 n sums))
-                                  (t (q3-dense-row base ks vs 0 n sums)))))
+             ((s1 !f64-vec) (if (and (not tiled) (fx= base 0)) (q3-dense-row0 ks vs 0 n sums) (q3-dense-tile base span ks vs 0 n sums))))
         (q3-sums-loop sts (vec-ref c 1) (fx+ (vec-ref c 2) 1) (fx- left 1) key-c amt-c base span tiled s1))))
 
   ;; Fold (fold=t) or pack (fold=nil) remaining positive lanes rgs using ONE reusable tmp buffer (exact left-fold order!).
@@ -1529,7 +1530,7 @@
     (if (null rgs) out
       (let* ((rg (car rgs)) (lo (fx+ (car rg) 0)) (left (fx- (cdr rg) lo))
              ((t1 !f64-vec) (q3-sums-loop sts 0 lo left key-c amt-c base span tiled tmp))
-             ((o1 !f64-vec) (if fold (q3-add-slice out t1 0 0 span) (q3-copy-at out doff t1 0 span)))
+             ((o1 !f64-vec) (if fold (q3-add-slice out t1 0 0 span) (q3-copy-at out doff t1 0 0 span)))
              (rest (cdr rgs))
              ((t2 !f64-vec) (if (null rest) t1 (q3-zero-f64 t1 0 stride))))
         (q3-pos-ranges-loop sts rest key-c amt-c base span stride (if fold 0 (fx+ doff stride)) tiled fold o1 t2))))
@@ -1547,9 +1548,9 @@
             (q3-pos-ranges-loop sts rest key-c amt-c base span stride (if fold 0 stride) tiled fold out
                        (s/dw-make-f64-vec-mut stride 0.0)))))))
 
-  ;; Mark the slots of keys that occur, all of them in range (tight 5-param leaf -> bounds & writable hoisted!).
+  ;; Mark the slots of keys that occur, all of them in range (cold general dense Q3; skips __pwf).
   (def- q3-dense-mark ((base i64) (ks i64-vec) (i i64) (n i64) (seen !u8-vec)) -> !u8-vec
-    (if (fx>= i n) seen
+    (if (fx>= i n) (if (fx< (i64-vec-len ks) 0) (u8-vec-make 0 0) seen)
       (let* ((u0 (u64-and (u64- (i64-vec-ref ks i) base) 1152921504606846975)) (sl (if (fixnump u0) u0 0)))
         (q3-dense-mark base ks (fx+ i 1) n (u8-vec-set seen sl 1)))))
 
@@ -1561,7 +1562,7 @@
              (ks (match (pvec-ref cols key-c) ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0))))
              (vs (match (pvec-ref cols amt-c) ((c/ChunkF64 d _) d) (_ (f64-vec-make 0 0.0))))
              (n (if (fx= (f64-vec-len vs) 0) 0 (i64-vec-len ks)))
-             ((s1 !f64-vec) (if (fx= base 0) (q3-dense-row0 ks vs 0 n sums) (q3-dense-row base ks vs 0 n sums))))
+             ((s1 !f64-vec) (if (fx= base 0) (q3-dense-row0 ks vs 0 n sums) (q3-dense-tile base (f64-vec-len sums) ks vs 0 n sums))))
         (q3-mark-loop sts (vec-ref c 1) (fx+ (vec-ref c 2) 1) (fx- left 1) key-c amt-c base s1 (q3-dense-mark base ks 0 n seen)))))
 
   ;; Private zero-i64-param worker for dw-q3-dense-range (eliminates __fx clones of both dw-q3-dense-range & q3-sums-loop!).
@@ -1591,10 +1592,11 @@
   (def- q3-radix-topn-impl ((sbbf-tbl i64-vec) (cfg s/DwExecConfig) (tbl c/DwTable)
                             (key-c i64) (amt-c i64) (k i64)) -> (list (pair i64 f64))
     (let* ((stripes (c/dwtable-stripes tbl)) (ns (pvec-len stripes)) (tnm (s/dwschema-name (c/dwtable-schema tbl)))
+           (z0 (if (fx< (len tnm) 0) 1 0))
            (seed (s/dwexecconfig-hash-seed cfg)) (nbudget (s/dwexecconfig-nursery-budget cfg))
-           (mbudget (s/dwexecconfig-max-mem-bytes cfg)) (nc (dw-q3-chunk-count stripes 0 0))
+           (mbudget (s/dwexecconfig-max-mem-bytes cfg)) (nc (dw-q3-chunk-count stripes (+ z0 0) (+ z0 0)))
            (bnds (if (and (fx> ns 0) (fx>= nbudget 1048576) (fx>= mbudget 4194304))
-                   (dw-q3-dense-bounds stripes 0 (fx+ ns 0) key-c amt-c nil 0 0 t tnm)
+                   (dw-q3-dense-bounds stripes (+ z0 0) (+ ns 0) (+ key-c 0) (+ amt-c 0) nil (+ z0 0) (+ z0 0) t tnm)
                    (vec 0 0 nil nil))))
       (cond
         ((fx<= k 0) nil)
@@ -1606,7 +1608,7 @@
          ;; Stream chunks into one direct table. Materialize them only when it is refused or overflows.
          (let* ((tot (c/dwtable-total-rows tbl))
                 (slots (if (and (fx> tot 0) (fx>= nbudget 1048576) (fx>= mbudget 4194304)) (q3-direct-slots tot mbudget 1024) 0))
-                (r (if (fx= slots 0) nil (dw-q3-ht-range seed stripes 0 nc key-c amt-c slots))))
+                (r (if (fx= slots 0) nil (dw-q3-ht-range (+ seed 0) stripes (+ z0 0) (+ nc 0) (+ key-c 0) (+ amt-c 0) (+ slots 0)))))
            (if (null r)
              (dw-topn-i64-f64 (agg-radix-part sbbf-tbl seed (q3-partchunks (make-q3cur stripes key-c amt-c 0 0 0 0 nc) (pvec-empty))
                                               nbudget 0 0 nil tnm) k)

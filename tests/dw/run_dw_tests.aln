@@ -4246,7 +4246,199 @@
               (audit-wasm-stack-and-snappy-bomb-ok) (audit-d2q1-and-fj-ok) (audit-dec64-join-agg-ok)
               (audit-cte-dec64-and-proj-oob-ok) (audit-sql-render-bigo-and-session-ok))))
 
-;; Execute all 34 DW test suites in order using a single per-run temporary root directory and count the passes.
+;; Build an i32-vec of length n via fn(i) for W3D parallel Q3/Q4 parity fixtures.
+(def- w3d-mk-i32 ((i i64) (n i64) (f (fn (i64) i64)) (v !i32-vec)) -> i32-vec
+  (if (fx>= i n) v (w3d-mk-i32 (fx+ i 1) n f (i32-vec-set v i (f i)))))
+
+;; Build an f64-vec of length n via fn(i) for W3D parallel Q3/Q4 parity fixtures.
+(def- w3d-mk-f64 ((i i64) (n i64) (f (fn (i64) f64)) (v !f64-vec)) -> f64-vec
+  (if (fx>= i n) v (w3d-mk-f64 (fx+ i 1) n f (f64-vec-set v i (f i)))))
+
+;; Build a 2-col Q3 table with nc chunks of n rows across 2 stripes (covering 1024-key block & tie boundaries).
+(def- w3d-q3-table ((sc s/DwSchema) (sbbf-t i64-vec) (nc i64) (n i64) (base i64) (span i64) (neg bool)) -> col/DwTable
+  (let* ((half (fx/ nc 2))
+         (mk-c (lambda ((ci i64)) -> col/DwChunk
+                 (let* ((off (fx* ci n))
+                        (ks (i64-tab-lp 0 n (lambda ((j i64)) -> i64 (+ base (fxmod (fx+ off j) span))) (i64-vec-make n 0)))
+                        (vs (w3d-mk-f64 0 n (lambda ((j i64)) -> f64
+                                              (let ((k (fxmod (fx+ off j) span)))
+                                                (cond
+                                                  ((and (fx>= k 1022) (fx<= k 1026)) 50000.0)
+                                                  ((and (fx>= k 2046) (fx<= k 2050)) 50000.0)
+                                                  ((and neg (fx= (fxand k 7) 0)) -10.0)
+                                                  (t (f64 (fx+ 1 (fxmod k 97))))))) (s/dw-make-f64-vec-mut n 0.0))))
+                   (col/make-dwchunk n (pvec-push (pvec-push (pvec-empty) (col/ChunkI64 ks nil)) (col/ChunkF64 vs nil))))))
+         (cs0 (pvec-for (i half) (mk-c i)))
+         (cs1 (pvec-for (i (fx- nc half)) (mk-c (fx+ half i))))
+         (s0 (col/dw-stripe-from-chunks sbbf-t sc cs0 0))
+         (s1 (col/dw-stripe-from-chunks sbbf-t sc cs1 0)))
+    (col/dw-table-from-stripes sc (pvec-push (pvec-push (pvec-empty) s0) s1))))
+
+;; Build a Q4 users table with 8 chunks of 1024 rows exercising disjoint, gapped, overlapping, dup, or NULL LUT paths.
+(def- w3d-q4-users ((sc s/DwSchema) (sbbf-t i64-vec) (mode i64)) -> col/DwTable
+  (let* ((mk-c
+           (lambda ((ci i64)) -> col/DwChunk
+             (let* ((base (cond ((fx= mode 1) (if (fx< ci 4) (fx+ -4096 (fx* ci 1024)) (fx+ 100 (fx* (fx- ci 4) 1024))))
+                                ((fx= mode 2) (fx* (fx- 7 ci) 1024))
+                                ((fx= mode 3) (fx* (fxand ci 3) 1024))
+                                (t (fx* ci 1024))))
+                    (ks (i64-tab-lp 0 1024 (lambda ((j i64)) -> i64 (+ base j)) (i64-vec-make 1024 0)))
+                    (ss
+                      (w3d-mk-i32 0
+                        1024
+                        (lambda ((j i64)) -> i64
+                          (cond
+                            ((and (fx= mode 4) (fx= (fxand j 31) 0)) -1)
+                            ((and (fx= mode 3) (fx>= ci 4))
+                             (fxand (fx+ j 3) 15))
+                            (t (fxand j 15))))
+                        (i32-vec-make 1024 0)))
+                    (ts (w3d-mk-i32 0 1024 (lambda ((j i64)) -> i64
+                                             (if (and (fx= mode 3) (fx>= ci 4) (fx= (fxand j 1) 0)) 0
+                                               (fxand (fx+ ci j) 3))) (i32-vec-make 1024 0)))
+                    (ubm (if (and (fx= mode 4) (fx= ci 2)) (i64-vec-make 19 -2) nil)))
+               (col/make-dwchunk 1024
+                 (pvec-push (pvec-push (pvec-push (pvec-empty) (col/ChunkI64 ks ubm)) (col/ChunkI32 ss nil))
+                            (col/ChunkI32 ts nil))))))
+         (cs (pvec-for (i 8) (mk-c i))))
+    (col/dw-table-from-stripes sc (pvec-push (pvec-empty) (col/dw-stripe-from-chunks sbbf-t sc cs 0)))))
+
+;; Build a Q4 events table with 2 stripes (one pruned/mixed, one surviving) matching users key range for mode 0..4.
+(def- w3d-q4-events ((sc s/DwSchema) (sbbf-t i64-vec) (mode i64)) -> col/DwTable
+  (let* ((mk-s (lambda ((si i64)) -> col/DwStripe
+                 (let ((cs (pvec-for (ci 8)
+                             (let* ((ts (i64-tab-lp 0 512 (lambda ((j i64)) -> i64
+                                                            (if (fx= si 0) (fx+ 100 j) (fx+ 2000 (fx+ (fx* ci 512) j))))
+                                                    (i64-vec-make 512 0)))
+                                    (ks (i64-tab-lp 0 512 (lambda ((j i64)) -> i64
+                                                            (let ((x (fxmod (fx+ (fx* ci 512) j) 9000)))
+                                                              (if (fx= mode 1) (fx- x 4200) x))) (i64-vec-make 512 0)))
+                                    (as (w3d-mk-f64 0 512 (lambda ((j i64)) -> f64 (f64 (fx+ 1 (fxand j 63))))
+                                                    (s/dw-make-f64-vec-mut 512 0.0)))
+                                    (rs (w3d-mk-i32 0 512 (lambda ((j i64)) -> i64 (fxand j 7)) (i32-vec-make 512 0)))
+                                    (abm (if (and (fx= mode 4) (fx= ci 1)) (i64-vec-make 10 -2) nil)))
+                               (col/make-dwchunk 512
+                                 (pvec-push (pvec-push (pvec-push (pvec-push (pvec-empty) (col/ChunkI64 ts nil))
+                                                                  (col/ChunkI64 ks nil)) (col/ChunkF64 as abm))
+                                            (col/ChunkI32 rs nil)))))))
+                   (col/dw-stripe-from-chunks sbbf-t sc cs 0)))))
+    (col/dw-table-from-stripes sc (pvec-push (pvec-push (pvec-empty) (mk-s 0)) (mk-s 1)))))
+
+;; Check serial == T=1 == T=2 == T=4 == T=8 parity on Q4 star-join mode m with seg-cap and cutoff t0.
+(def- w3d-chk-q4 ((sbbf-t i64-vec) (cfg s/DwExecConfig) (u-sc s/DwSchema) (e-sc s/DwSchema)
+                  (m i64) (cap i64) (t0 i64)) -> bool (!actors)
+  (let* ((us (w3d-q4-users u-sc sbbf-t m)) (ev (w3d-q4-events e-sc sbbf-t m))
+         (rs (join/dw-exec-q4-star-join sbbf-t cfg ev us 0 1 2 0 1 2 2 t0 cap))
+         (r1 (ep/dw-par-q4-star-join sbbf-t cfg ev us 0 1 2 0 1 2 2 t0 cap 1)))
+    (and (equal rs r1)
+         (equal r1 (ep/dw-par-q4-star-join sbbf-t cfg ev us 0 1 2 0 1 2 2 t0 cap 2))
+         (equal r1 (ep/dw-par-q4-star-join sbbf-t cfg ev us 0 1 2 0 1 2 2 t0 cap 4))
+         (equal r1 (ep/dw-par-q4-star-join sbbf-t cfg ev us 0 1 2 0 1 2 2 t0 cap 8)))))
+
+;; Check fixed-expected-result Q4 boundary at exact ts == t0 hitting q4-dense-leaf-u8-ts (catches >= -> > mutation!).
+(def- w3d-chk-q4-ts-eq ((sbbf-t i64-vec) (cfg s/DwExecConfig) (u-sc s/DwSchema) (e-sc s/DwSchema)) -> bool (!actors)
+  (let* ((uk (i64-tab-lp 0 4 (lambda ((j i64)) -> i64 j) (i64-vec-make 4 0)))
+         (us (w3d-mk-i32 0 4 (lambda ((j i64)) -> i64 j) (i32-vec-make 4 0)))
+         (ut (i32-vec-make 4 2))
+         (uc (col/make-dwchunk 4 (pvec-push (pvec-push (pvec-push (pvec-empty) (col/ChunkI64 uk nil))
+                                                       (col/ChunkI32 us nil)) (col/ChunkI32 ut nil))))
+         (utbl (col/dw-table-from-stripes u-sc (pvec-push (pvec-empty) (col/dw-stripe-from-chunks sbbf-t u-sc (pvec-push (pvec-empty) uc) 0))))
+         (ets (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 3 0) 0 999) 1 1000) 2 1001))
+         (euid (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 3 0) 0 1) 1 1) 2 2))
+         (eamt (f64-vec-set (f64-vec-set (f64-vec-set (s/dw-make-f64-vec-mut 3 0.0) 0 10.0) 1 25.0) 2 40.0))
+         (ec (col/make-dwchunk 3 (pvec-push (pvec-push (pvec-push (pvec-push (pvec-empty) (col/ChunkI64 ets nil))
+                                                                  (col/ChunkI64 euid nil)) (col/ChunkF64 eamt nil))
+                                            (col/ChunkI32 (i32-vec-make 3 0) nil))))
+         (etbl (col/dw-table-from-stripes e-sc (pvec-push (pvec-empty) (col/dw-stripe-from-chunks sbbf-t e-sc (pvec-push (pvec-empty) ec) 0))))
+         (rs (join/dw-exec-q4-star-join sbbf-t cfg etbl utbl 0 1 2 0 1 2 2 1000 4))
+         (r1 (ep/dw-par-q4-star-join sbbf-t cfg etbl utbl 0 1 2 0 1 2 2 1000 4 1))
+         (r4 (ep/dw-par-q4-star-join sbbf-t cfg etbl utbl 0 1 2 0 1 2 2 1000 4 4))
+         (cs (car rs)) (ss (cdr rs)))
+    (and (equal rs r1) (equal rs r4)
+         (fx= (i64-vec-ref cs 0) 0) (fx= (i64-vec-ref cs 1) 1) (fx= (i64-vec-ref cs 2) 1) (fx= (i64-vec-ref cs 3) 0)
+         (f64= (f64-vec-ref ss 0) 0.0) (f64= (f64-vec-ref ss 1) 25.0)
+         (f64= (f64-vec-ref ss 2) 40.0) (f64= (f64-vec-ref ss 3) 0.0))))
+
+;; Check R2 edge invariants: empty/all-NULL IntZone, sorted multi-lane fused Top-K, empty surviving Q4 stripe, & -1 barriers.
+(def- w3d-chk-edge-invariants ((sbbf-t i64-vec) (cfg s/DwExecConfig) (u-sc s/DwSchema) (e-sc s/DwSchema)) -> bool (!actors)
+  (let* ((z-empty (col/dw-zone-build-i64 (i64-vec-make 0 0) nil))
+         (z-null (col/dw-zone-build-i64 (i64-vec-make 8 99999) (i64-vec-make 1 0)))
+         (zm-ok (and (match z-empty ((col/IntZone mn mx nn nl fl) (and (= mn 0) (= mx 0) (= nn 0) (= nl 0) (= fl 7))) (_ nil))
+                     (match z-null ((col/IntZone mn mx nn nl fl) (and (= mn 0) (= mx 0) (= nn 0) (= nl 8) (= fl 0))) (_ nil))))
+         (l0 (w3d-mk-f64 0 32 (lambda ((j i64)) -> f64
+                                (cond ((fx= j 3) 200.0) ((fx= j 5) 350.0) ((fx= j 12) 400.0)
+                                      ((fx= j 19) 100.0) ((fx= j 27) 500.0) (t (f64 (fx+ 1 j)))))
+                         (s/dw-make-f64-vec-mut 32 0.0)))
+         (l1 (w3d-mk-f64 0 32 (lambda ((j i64)) -> f64
+                                (cond ((fx= j 3) 300.0) ((fx= j 5) 250.0) ((fx= j 12) 500.0)
+                                      ((fx= j 19) 400.0) ((fx= j 27) 300.0) (t 10.0)))
+                         (s/dw-make-f64-vec-mut 32 0.0)))
+         (ft (agg/dw-q3-fused-topn (vec l0 l1) 100 0 32 10))
+         (ft-ok (and (fx= (len ft) 10) (equal ft (agg/dw-topn-i64-f64 ft 10))
+                     (fx= (car (car ft)) 112) (fx= (car (car (cdr ft))) 127)
+                     (fx= (car (car (cdr (cdr ft)))) 105)
+                     (fx= (car (car (cdr (cdr (cdr ft))))) 103)
+                     (fx= (car (car (cdr (cdr (cdr (cdr ft)))))) 119)))
+         (ezms (pvec-push (pvec-push (pvec-push (pvec-push (pvec-empty) (col/IntZone 2000 3000 1 0 7))
+                                                (col/IntZone 0 100 1 0 7)) (col/FltZone 1.0 2.0 1 0 0 7))
+                          (col/IntZone 0 7 1 0 7)))
+         (ebfs (pvec-push (pvec-push (pvec-push (pvec-push (pvec-empty) nil) nil) nil) nil))
+         (edms (pvec-push (pvec-push (pvec-push (pvec-push (pvec-empty) (col/DictLocal)) (col/DictLocal))
+                                    (col/DictLocal)) (col/DictLocal)))
+         (est-0 (col/make-dwstripe 0 (pvec-empty) ezms ebfs edms))
+         (us (w3d-q4-users u-sc sbbf-t 0))
+         (ev0 (col/dw-table-from-stripes e-sc (pvec-push (pvec-empty) est-0)))
+         (ev-base (w3d-q4-events e-sc sbbf-t 0))
+         (ev1 (col/dw-table-from-stripes e-sc (pvec-push (pvec-push (pvec-empty) est-0) (pvec-ref (col/dwtable-stripes ev-base) 1))))
+         (es-ok (and (equal (join/dw-exec-q4-star-join sbbf-t cfg ev0 us 0 1 2 0 1 2 2 1000 16)
+                            (ep/dw-par-q4-star-join sbbf-t cfg ev0 us 0 1 2 0 1 2 2 1000 16 8))
+                     (equal (join/dw-exec-q4-star-join sbbf-t cfg ev1 us 0 1 2 0 1 2 2 1000 16)
+                            (ep/dw-par-q4-star-join sbbf-t cfg ev1 us 0 1 2 0 1 2 2 1000 16 1))
+                     (equal (join/dw-exec-q4-star-join sbbf-t cfg ev1 us 0 1 2 0 1 2 2 1000 16)
+                            (ep/dw-par-q4-star-join sbbf-t cfg ev1 us 0 1 2 0 1 2 2 1000 16 8))))
+         (b-ok (and (not (vec-ref (agg/dw-q3-dense-bounds (pvec-empty) 0 -1 0 1 nil 0 0 t "t") 2))
+                    (null (agg/dw-q3-ht-lanes 1 (pvec-empty) -1 1 0 1 10))
+                    (null (agg/dw-q3-ht-lanes 1 (pvec-empty) 0 -1 0 1 10))
+                    (null (agg/dw-q3-ht-range 1 (pvec-empty) 0 0 0 1 -1))
+                    (fx= (vec-ref (join/dw-q4-build-all 1 (pvec-empty) 0 -1 0 1 2 0 7
+                                                        (i64-vec-make 8 0) (i32-vec-make 8 0) (u8-vec-make 8 0) 0 0 0) 5) 0)
+                    (fx= (i32-vec-len (join/dw-q4-dense-build-all (pvec-empty) 0 -1 0 1 2 0 0 8 (i32-vec-make 8 -1))) 8))))
+    (and zm-ok ft-ok es-ok b-ok)))
+
+;; Verify strict T=1 == T=2 == T=4 == T=8 parity for W3D Q1/Q3/Q4 fast paths, fallbacks, and edge invariants.
+(def- test-w3d-par-q3-q4-parity () -> i64 (!io !actors)
+  (let* ((sbbf-t (s/dw-sbbf-make-table))
+         (cfg (s/dw-default-config))
+         (q3-sc (dw-schema "w3d_q3" ("k" i64) ("v" f64)))
+         (t3-pos (w3d-q3-table q3-sc sbbf-t 32 1024 0 5000 nil))
+         (t3-neg (w3d-q3-table q3-sc sbbf-t 64 1024 -2500 5000 t))
+         (q3-ok
+           (and (equal (ep/dw-par-q3-topn sbbf-t cfg t3-pos 0 1 1 1) (ep/dw-par-q3-topn sbbf-t cfg t3-pos 0 1 1 8))
+                (equal (ep/dw-par-q3-topn sbbf-t cfg t3-pos 0 1 20 1) (ep/dw-par-q3-topn sbbf-t cfg t3-pos 0 1 20 2))
+                (equal (ep/dw-par-q3-topn sbbf-t cfg t3-pos 0 1 20 1) (ep/dw-par-q3-topn sbbf-t cfg t3-pos 0 1 20 4))
+                (equal (ep/dw-par-q3-topn sbbf-t cfg t3-pos 0 1 20 1) (ep/dw-par-q3-topn sbbf-t cfg t3-pos 0 1 20 8))
+                (equal (ep/dw-par-q3-topn sbbf-t cfg t3-pos 0 1 64 1) (ep/dw-par-q3-topn sbbf-t cfg t3-pos 0 1 64 8))
+                (equal (ep/dw-par-q3-topn sbbf-t cfg t3-pos 0 1 65 1) (ep/dw-par-q3-topn sbbf-t cfg t3-pos 0 1 65 8))
+                (equal (ep/dw-par-q3-topn sbbf-t cfg t3-neg 0 1 20 1) (ep/dw-par-q3-topn sbbf-t cfg t3-neg 0 1 20 4))
+                (equal (ep/dw-par-q3-topn sbbf-t cfg t3-neg 0 1 20 1) (ep/dw-par-q3-topn sbbf-t cfg t3-neg 0 1 20 8))
+                (fx= (car (car (ep/dw-par-q3-topn sbbf-t cfg t3-pos 0 1 20 8))) 1022)))
+         (u-sc (dw-schema "w3d_u" ("uid" i64) ("seg" i32) ("tier" i32)))
+         (e-sc (dw-schema "w3d_e" ("ts" i64) ("uid" i64) ("amt" f64) ("reg" i32)))
+         (q4-ok (and (w3d-chk-q4 sbbf-t cfg u-sc e-sc 0 16 0) (w3d-chk-q4 sbbf-t cfg u-sc e-sc 0 16 350)
+                     (w3d-chk-q4 sbbf-t cfg u-sc e-sc 0 16 1000) (w3d-chk-q4 sbbf-t cfg u-sc e-sc 0 16 3500)
+                     (w3d-chk-q4 sbbf-t cfg u-sc e-sc 0 1 1000) (w3d-chk-q4 sbbf-t cfg u-sc e-sc 0 255 1000)
+                     (w3d-chk-q4 sbbf-t cfg u-sc e-sc 0 256 1000) (w3d-chk-q4 sbbf-t cfg u-sc e-sc 0 16 999999)
+                     (w3d-chk-q4 sbbf-t cfg u-sc e-sc 1 16 1000) (w3d-chk-q4 sbbf-t cfg u-sc e-sc 2 16 1000)
+                     (w3d-chk-q4 sbbf-t cfg u-sc e-sc 3 16 1000) (w3d-chk-q4 sbbf-t cfg u-sc e-sc 4 16 1000)))
+         (q1-ev (w3d-q4-events e-sc sbbf-t 0))
+         (q1-ok (and (equal (ep/dw-par-q1 q1-ev 0 3 2 3 1000 999999 3 10.0 1)
+                            (ep/dw-par-q1 q1-ev 0 3 2 3 1000 999999 3 10.0 8))
+                     (equal (ep/dw-par-q1 q1-ev 0 3 2 3 999999 1000000 3 10.0 1)
+                            (ep/dw-par-q1 q1-ev 0 3 2 3 999999 1000000 3 10.0 8))))
+         (edge-ok (and (w3d-chk-edge-invariants sbbf-t cfg u-sc e-sc) (w3d-chk-q4-ts-eq sbbf-t cfg u-sc e-sc))))
+    (check "w3d-par-q3-q4-parity" (and q3-ok q4-ok q1-ok edge-ok))))
+
+;; Execute all 35 DW test suites in order using a single per-run temporary root directory and count the passes.
 (def- run-all-suites ((tmp-root str)) -> i64 (!io !fs !fs-ro !actors !exec !try)
   (+ (test-sbbf-and-crc) (test-arithmetic) (test-3vl-joins-optimizer) (test-asof-complete)
      (test-format-storage-faults tmp-root) (test-cdc-fence-and-merge) (test-differential-and-gc64k)
@@ -4260,10 +4452,11 @@
      (test-w8b-parquet-pushdown-uring tmp-root) (test-w9-all-frontiers tmp-root) (test-w10a-fused-semi-anti-count)
      (test-w10b-null-and-empty-semi-anti) (test-w10c-plain-semi-anti-keys) (test-w10-duplicate-merge)
      (test-w10d-sorted-key-split-cd) (test-w10e-multi-probe-chain) (test-w10-par-fast-paths)
-     (test-w12-jagged-ptx-kernels) (test-m1-storage-net-cli-hardening tmp-root) (test-audit-exec-codec-hardening)))
+     (test-w12-jagged-ptx-kernels) (test-m1-storage-net-cli-hardening tmp-root) (test-audit-exec-codec-hardening)
+     (test-w3d-par-q3-q4-parity)))
 
-;; Entry point: run all 34 suites inside an isolated temporary directory and fail closed unless 34/34 pass.
+;; Entry point: run all 35 suites inside an isolated temporary directory and fail closed unless 35/35 pass.
 (def main () -> i64 (!io !fs !fs-ro !actors !exec !try)
   (let ((passed (sh/with-temp-dir "alien_dw_suite" (lambda ((tmp-root str)) -> i64 (run-all-suites tmp-root)))))
-    (print "ALIEN-DW M1a-W12 TEST SUITE:" passed "/ 34 PASS")
-    (if (fx= passed 34) 0 (error (cat "ALIEN-DW M1a-W12 TEST SUITE FAILED: " (str passed) " / 34 PASS")))))
+    (print "ALIEN-DW M1a-W12 TEST SUITE:" passed "/ 35 PASS")
+    (if (fx= passed 35) 0 (error (cat "ALIEN-DW M1a-W12 TEST SUITE FAILED: " (str passed) " / 35 PASS")))))

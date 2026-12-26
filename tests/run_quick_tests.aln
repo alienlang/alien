@@ -151,7 +151,7 @@
          env root 240)
     (aln-job root alien env "lib/script_os_test" (list "-O1") "tests/core/script_os_test.aln" "main" "ALL PASS" 120)
     ;; 3. AlienDW (compiled at -O1 to keep peak RSS <= 1.5 GiB inside small containers)
-    (aln-job root alien env "dw/run_dw_tests" (list "-O1") "tests/dw/run_dw_tests.aln" "main" "34 / 34 PASS" 120)
+    (aln-job root alien env "dw/run_dw_tests" (list "-O1") "tests/dw/run_dw_tests.aln" "main" "35 / 35 PASS" 120)
     (aln-job root alien env "dw/dw_dist_net_test" (list "--acr" "-O1") "tests/dw/dw_dist_net_test.aln" "main" "DW_DIST_NET_OK" 120)
     (aln-job root alien env "dw/dw_r54_regress_test" (list "--strict-types" "--caps" "none" "-O1")
              "tests/dw/dw_r54_regress_test.aln" "main" "DW_R54_OK ALL_TESTS_PASSED" 120)
