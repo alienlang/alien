@@ -2123,3 +2123,174 @@
         ((eq (car a) 'blk-ref) (xa-air-ra-remat-all-vars (xa-append-fast (nth 2 a) (cdr args)) acc))
         ((eq (car a) 'sw-arm) (xa-air-ra-remat-all-vars (cons (nth 2 a) (cdr args)) acc))
         (t (xa-air-ra-remat-all-vars (cdr args) acc))))))
+
+;; AIR-H Multi-Block Inliner `h.div`/`h.mod` Numeric Kind Classifier (`0` unknown, `1` fix/raw-int, `2` f64).
+;; Numeric kind (`0`/`1`/`2`) directly implied by AIR type `ty` and fact list `flist`.
+(def- xa-air-opt-h-dm-tf-kind (ty flist) -> i64
+  (cond
+    ((or (xa-air-v-float-type-p ty) (xa-air-opt-h-facts-satisfy-p flist "f64")) 2)
+    ((or (xa-air-v-raw-int-type-p ty) (xa-air-opt-h-facts-satisfy-p flist "fix")) 1)
+    (t 0)))
+
+;; Numeric kind (`0`/`1`/`2`) of operand `opnd` given kind map `km` and module `data-kinds`.
+(def xa-air-opt-h-dm-op-kind (opnd km data-kinds) -> i64
+  (if (null opnd)
+    0
+    (let ((tg (xa-air-v-op-tag opnd)))
+      (cond
+        ((eq tg 'imm-f) 2)
+        ((eq tg 'imm-i) (if (xa-air-l-fixnum-fits (xa-air-v-op-arg1 opnd)) 1 0))
+        ((eq tg 'imm-data)
+         (if (and (mapp data-kinds) (equal (get data-kinds (str (xa-air-v-op-arg1 opnd))) "f64")) 2 0))
+        ((eq tg 'var) (let ((k (get km (xa-air-v-op-arg1 opnd)))) (if (null k) 0 k)))
+        (t 0)))))
+
+;; Collects incoming edge argument lists per target block name from terminator operands `ops`.
+(def- xa-air-opt-h-dm-inc-ops (ops (pbid i64) blkidx inc has-back)
+  (if (null ops)
+    (cons inc has-back)
+    (let* ((o (car ops)) (tg (xa-air-v-op-tag o))
+           (bref (cond ((eq tg 'blk-ref) o)
+                       ((and (eq tg 'sw-arm) (eq (xa-air-v-op-tag (xa-air-v-op-arg2 o)) 'blk-ref)) (xa-air-v-op-arg2 o))
+                       (t nil))))
+      (if (null bref)
+        (xa-air-opt-h-dm-inc-ops (cdr ops) pbid blkidx inc has-back)
+        (let* ((tnm (xa-air-v-op-arg1 bref)) (tbid (get blkidx tnm))
+               (args (nth 2 bref))
+               (inc1 (if (pairp args) (put inc tnm (cons args (get inc tnm))) inc))
+               (hb1 (or has-back (and (numberp tbid) (fx>= pbid tbid)))))
+          (xa-air-opt-h-dm-inc-ops (cdr ops) pbid blkidx inc1 hb1))))))
+
+;; Collects incoming edge argument lists across `blocks[b..nb)` into `(cons inc-map has-backedge-p)`.
+(def- xa-air-opt-h-dm-inc-blks ((blocks vec) (b i64) (nb i64) blkidx inc has-back)
+  (if (fx>= b nb)
+    (cons inc has-back)
+    (let* ((term (xa-air-blk-term (vec-ref blocks b)))
+           (r (if (null term) (cons inc has-back)
+                (xa-air-opt-h-dm-inc-ops (xa-air-term-args term) b blkidx inc has-back))))
+      (xa-air-opt-h-dm-inc-blks blocks (fx+ b 1) nb blkidx (car r) (cdr r)))))
+
+;; Meets the numeric kind of parameter slot `j` across all incoming edge arg lists `edges` (0 if any differs/missing).
+(def- xa-air-opt-h-dm-edge-kind (edges (j i64) km data-kinds (cur i64)) -> i64
+  (if (null edges)
+    cur
+    (let ((ea (car edges)))
+      (if (fx>= j (xa-list-len ea))
+        0
+        (let ((ek (xa-air-opt-h-dm-op-kind (nth j ea) km data-kinds)))
+          (cond
+            ((fx= ek 0) 0)
+            ((fx= cur 0) (xa-air-opt-h-dm-edge-kind (cdr edges) j km data-kinds ek))
+            ((fx= cur ek) (xa-air-opt-h-dm-edge-kind (cdr edges) j km data-kinds cur))
+            (t 0)))))))
+
+;; Records known numeric kinds for block parameters `ps[j..]` from types/facts, or incoming edges when `b > 0`.
+(def- xa-air-opt-h-dm-params (ps (j i64) (b i64) edges valtbl data-kinds km chg)
+  (if (null ps)
+    (cons km chg)
+    (let* ((p (car ps)) (nm (xa-air-v-param-name p)) (prev (get km nm)))
+      (if (not (null prev))
+        (xa-air-opt-h-dm-params (cdr ps) (fx+ j 1) b edges valtbl data-kinds km chg)
+        (let* ((ve (xa-air-v-val-entry nm valtbl))
+               (k0 (xa-air-opt-h-dm-tf-kind (xa-air-v-param-type p) (xa-air-v-param-facts p)))
+               (k1 (if (and (fx= k0 0) (not (null ve))) (xa-air-opt-h-dm-tf-kind (cadr ve) (nth 2 ve)) k0))
+               (k2 (if (and (fx= k1 0) (fx> b 0) (pairp edges))
+                     (xa-air-opt-h-dm-edge-kind edges j km data-kinds 0)
+                     k1)))
+          (if (fx> k2 0)
+            (xa-air-opt-h-dm-params (cdr ps) (fx+ j 1) b edges valtbl data-kinds (put km nm k2) t)
+            (xa-air-opt-h-dm-params (cdr ps) (fx+ j 1) b edges valtbl data-kinds km chg)))))))
+
+;; Numeric kind (`0`/`1`/`2`) produced by single-result AIR-H instruction `ins` under `km` and `data-kinds`.
+(def- xa-air-opt-h-dm-inst-kind (ins d0 valtbl km data-kinds) -> i64
+  (let* ((nm (xa-air-v-dst-name d0)) (dty (xa-air-v-param-type d0)) (ve (xa-air-v-val-entry nm valtbl))
+         (k0 (xa-air-opt-h-dm-tf-kind dty (xa-air-inst-facts ins)))
+         (k1 (if (and (fx= k0 0) (not (null ve))) (xa-air-opt-h-dm-tf-kind (cadr ve) (nth 2 ve)) k0)))
+    (if (fx> k1 0)
+      k1
+      (let* ((op (xa-air-inst-op ins)) (opstr (if (stringp op) op (str op))) (args (xa-air-inst-args ins)))
+        (cond
+          ((equal opstr "h.f64.box") 2)
+          ((and (equal opstr "h.const") (pairp args)) (xa-air-opt-h-dm-op-kind (car args) km data-kinds))
+          ((and (equal opstr "h.check") (pairp args) (pairp (cdr args)))
+           (let ((ck (str (xa-air-v-op-arg1 (car args)))))
+             (cond ((equal ck "f64") 2) ((equal ck "fix") 1)
+                   (t (xa-air-opt-h-dm-op-kind (cadr args) km data-kinds)))))
+          ((and (equal opstr "h.refine") (pairp args) (pairp (cdr args)))
+           (let ((rf (list (xa-air-v-op-arg1 (cadr args)))))
+             (cond ((xa-air-opt-h-facts-satisfy-p rf "f64") 2)
+                   ((xa-air-opt-h-facts-satisfy-p rf "fix") 1)
+                   (t (xa-air-opt-h-dm-op-kind (car args) km data-kinds)))))
+          ((and (or (equal opstr "h.copy") (equal opstr "l.copy") (equal opstr "h.neg") (equal opstr "h.abs")) (pairp args))
+           (xa-air-opt-h-dm-op-kind (car args) km data-kinds))
+          ((or (equal opstr "h.sqrt") (and (string-eq-at opstr 0 "h.f64.") (equal (str dty) "val"))) 2)
+          ((or (and (string-eq-at opstr 0 "h.fx.") (equal (str dty) "val"))
+               (equal opstr "h.str.len") (equal opstr "h.str.byte") (equal opstr "h.vec.len")) 1)
+          ((and (or (equal opstr "h.add") (equal opstr "h.sub") (equal opstr "h.mul") (equal opstr "h.div")
+                    (equal opstr "h.min") (equal opstr "h.max"))
+                (pairp args) (pairp (cdr args)))
+           (let ((ak0 (xa-air-opt-h-dm-op-kind (car args) km data-kinds))
+                 (ak1 (xa-air-opt-h-dm-op-kind (cadr args) km data-kinds)))
+             (cond ((or (fx= ak0 2) (fx= ak1 2)) 2)
+                   ((and (fx= ak0 1) (fx= ak1 1)) 1)
+                   (t 0))))
+          ((and (equal opstr "h.mod") (pairp args) (pairp (cdr args)))
+           (if (and (fx= (xa-air-opt-h-dm-op-kind (car args) km data-kinds) 1)
+                    (fx= (xa-air-opt-h-dm-op-kind (cadr args) km data-kinds) 1)) 1 0))
+          (t 0))))))
+
+;; Scans `insts[i..n)` recording numeric kinds (`1` fix, `2` f64) for single-dst definitions into `(cons km chg)`.
+(def- xa-air-opt-h-dm-insts ((insts vec) (i i64) (n i64) valtbl data-kinds km chg)
+  (if (fx>= i n)
+    (cons km chg)
+    (let* ((ins (vec-ref insts i)) (dsts (xa-air-inst-dsts ins)))
+      (if (or (null dsts) (pairp (cdr dsts)))
+        (xa-air-opt-h-dm-insts insts (fx+ i 1) n valtbl data-kinds km chg)
+        (let* ((d0 (car dsts)) (nm (xa-air-v-dst-name d0)))
+          (if (not (null (get km nm)))
+            (xa-air-opt-h-dm-insts insts (fx+ i 1) n valtbl data-kinds km chg)
+            (let ((k (xa-air-opt-h-dm-inst-kind ins d0 valtbl km data-kinds)))
+              (if (fx> k 0)
+                (xa-air-opt-h-dm-insts insts (fx+ i 1) n valtbl data-kinds (put km nm k) t)
+                (xa-air-opt-h-dm-insts insts (fx+ i 1) n valtbl data-kinds km chg)))))))))
+
+;; Runs one forward sweep across `blocks[b..nb)` propagating numeric kinds through params, consts, checks, and refines.
+(def- xa-air-opt-h-dm-blks ((blocks vec) (b i64) (nb i64) inc valtbl data-kinds km chg)
+  (if (fx>= b nb)
+    (cons km chg)
+    (let* ((blk (vec-ref blocks b))
+           (pr (xa-air-opt-h-dm-params (xa-air-blk-params blk) 0 b (get inc (xa-air-blk-name blk)) valtbl data-kinds km chg))
+           (insts (xa-air-blk-insts blk))
+           (ir (xa-air-opt-h-dm-insts insts 0 (vec-len insts) valtbl data-kinds (car pr) (cdr pr))))
+      (xa-air-opt-h-dm-blks blocks (fx+ b 1) nb inc valtbl data-kinds (car ir) (cdr ir)))))
+
+;; Bounded fixpoint loop (<= 3 extra passes) used only when a callee has non-topological block edges (`pred >= dst`).
+(def- xa-air-opt-h-dm-fp ((blocks vec) (nb i64) inc valtbl data-kinds km (rem i64))
+  (if (fx<= rem 0)
+    km
+    (let ((r (xa-air-opt-h-dm-blks blocks 0 nb inc valtbl data-kinds km nil)))
+      (if (cdr r) (xa-air-opt-h-dm-fp blocks nb inc valtbl data-kinds (car r) (fx- rem 1)) (car r)))))
+
+;; Lazily builds the numeric kind map (`vname -> 1 fix / 2 f64`) for a multi-block callee containing `h.div`/`h.mod`.
+(def xa-air-opt-h-dm-build-km ((blocks vec) valtbl blkidx data-kinds)
+  (let* ((nb (vec-len blocks))
+         (ir (xa-air-opt-h-dm-inc-blks blocks 0 nb blkidx (map) nil))
+         (inc (car ir))
+         (p1 (xa-air-opt-h-dm-blks blocks 0 nb inc valtbl data-kinds (map) nil)))
+    (if (and (cdr ir) (cdr p1))
+      (xa-air-opt-h-dm-fp blocks nb inc valtbl data-kinds (car p1) 3)
+      (car p1))))
+
+;; True when `h.div`/`h.mod` instruction `ins` is genuinely generic (not proven `f64` or `fix`/raw-int).
+(def xa-air-opt-h-dm-generic-p (ins opstr km data-kinds) -> bool
+  (let* ((args (xa-air-inst-args ins)) (attrs (xa-air-inst-attrs ins))
+         (a0 (if (pairp args) (car args) nil))
+         (a1 (if (and (pairp args) (pairp (cdr args))) (cadr args) nil))
+         (ak0 (xa-air-v-get-attr attrs "k0")) (ak1 (xa-air-v-get-attr attrs "k1"))
+         (k0s (if (null ak0) "" (cdr ak0))) (k1s (if (null ak1) "" (cdr ak1)))
+         (k0 (cond ((equal k0s "f64") 2) ((equal k0s "fix") 1) (t (xa-air-opt-h-dm-op-kind a0 km data-kinds))))
+         (k1 (cond ((equal k1s "f64") 2) ((equal k1s "fix") 1) (t (xa-air-opt-h-dm-op-kind a1 km data-kinds))))
+         (f64-ok (and (fx= (byte opstr 2) 100)
+                      (or (xa-air-opt-h-facts-satisfy-p (xa-air-inst-facts ins) "f64") (fx= k0 2) (fx= k1 2))))
+         (fix-ok (and (not f64-ok) (fx= k0 1) (fx= k1 1))))
+    (not (or f64-ok fix-ok))))

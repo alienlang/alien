@@ -1434,12 +1434,21 @@
           ((not (xa-air-opt-h-inline-data-ok-p args data-kinds)) nil)
           (t t))))))
 
-;; Verifies that every instruction in a candidate callee block passes AIR-H inline safety checks.
-(def- xa-air-opt-h-inline-insts-ok-p (insts i n valtbl data-kinds allow-refine-p callee-name)
+;; Verifies `insts[i..n)` passes AIR-H inline safety checks and counts generic (non-`f64`, non-`fix`/raw-int)
+;; `h.div`/`h.mod` ops in multi-block callees, returning `-1` on reject or once `>= 4` (else `dm` or `(dm . km)`).
+(def- xa-air-opt-h-inline-insts-dm (insts (i i64) (n i64) blocks valtbl blkidx data-kinds allow-refine-p callee-name (dm i64) km)
   (cond
-    ((fx>= i n) t)
-    ((not (xa-air-opt-h-inline-inst-ok-p (vec-ref insts i) valtbl data-kinds allow-refine-p callee-name)) nil)
-    (t (xa-air-opt-h-inline-insts-ok-p insts (fx+ i 1) n valtbl data-kinds allow-refine-p callee-name))))
+    ((fx>= i n) (if (null km) dm (cons dm km)))
+    ((not (xa-air-opt-h-inline-inst-ok-p (vec-ref insts i) valtbl data-kinds allow-refine-p callee-name)) -1)
+    ((not allow-refine-p)
+     (xa-air-opt-h-inline-insts-dm insts (fx+ i 1) n blocks valtbl blkidx data-kinds allow-refine-p callee-name dm km))
+    (t (let* ((ins (vec-ref insts i)) (op (xa-air-inst-op ins)) (opstr (if (stringp op) op (str op))))
+         (if (not (and (fx= (len opstr) 5) (fx= (byte opstr 0) 104) (or (equal opstr "h.div") (equal opstr "h.mod"))))
+           (xa-air-opt-h-inline-insts-dm insts (fx+ i 1) n blocks valtbl blkidx data-kinds allow-refine-p callee-name dm km)
+           (let* ((km1 (if (null km) (xa-air-opt-h-dm-build-km blocks valtbl blkidx data-kinds) km))
+                  (ndm (if (xa-air-opt-h-dm-generic-p ins opstr km1 data-kinds) (fx+ dm 1) dm)))
+             (if (fx>= ndm 4) -1
+               (xa-air-opt-h-inline-insts-dm insts (fx+ i 1) n blocks valtbl blkidx data-kinds allow-refine-p callee-name ndm km1))))))))
 
 ;; Validates a candidate callee terminator: arity-matching ret, or jump/br/switch (and `trap` for a callee marked
 ;; `trap-ok` by `xa-air-opt-sroa-inl-kinds`) when multi-block inlining is enabled. Also accepts a direct `tailcall` /
@@ -1522,21 +1531,24 @@
 ;; Validates the instruction budget (`max-insts` whole-callee cap), presence of at least one return, and clone
 ;; safety of a DAG candidate. Multiple `ret` blocks are allowed: `xa-air-opt-h-inline-clone-term` converts each
 ;; into a jump passing all return values to the caller's split continuation block.
-(def- xa-air-opt-h-inline-multi-blks-ok-p (blocks b nb nrets valtbl blkidx data-kinds tot-insts ret-count max-insts callee-name)
+(def- xa-air-opt-h-inline-multi-blks-ok-p (blocks b nb nrets valtbl blkidx data-kinds tot-insts ret-count max-insts callee-name (dm i64) km)
   (if (fx>= b nb)
     (fx>= ret-count 1)
     (let* ((blk (vec-ref blocks b))
            (insts (xa-air-blk-insts blk))
            (ni (vec-len insts))
-           (ntot (fx+ tot-insts ni))
            (term (xa-air-blk-term blk))
            (nret (if (equal (str (xa-air-term-op term)) "ret") (fx+ ret-count 1) ret-count)))
-      (if (and (fx<= (fx+ ntot nb) max-insts) (not (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler"))
+      (if (and (fx<= (fx+ (fx+ tot-insts ni) nb) max-insts)
+               (not (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "handler"))
                (xa-air-opt-h-inline-params-ok-p (xa-air-blk-params blk) valtbl)
-               (xa-air-opt-h-inline-insts-ok-p insts 0 ni valtbl data-kinds t callee-name)
                (xa-air-opt-h-inline-term-ok-p term nrets data-kinds t callee-name)
                (xa-air-opt-h-inline-term-refs-valid-p (xa-air-term-args term) blkidx))
-        (xa-air-opt-h-inline-multi-blks-ok-p blocks (fx+ b 1) nb nrets valtbl blkidx data-kinds ntot nret max-insts callee-name)
+        (let* ((r (xa-air-opt-h-inline-insts-dm insts 0 ni blocks valtbl blkidx data-kinds t callee-name dm km))
+               (ndm (if (pairp r) (car r) r))
+               (nkm (if (pairp r) (cdr r) km)))
+          (if (fx< ndm 0) nil
+            (xa-air-opt-h-inline-multi-blks-ok-p blocks (fx+ b 1) nb nrets valtbl blkidx data-kinds (fx+ tot-insts ni) nret max-insts callee-name ndm nkm)))
         nil))))
 
 ;; True when `insts[i..n)` has no heavy generic BigInt/box op (`h.div`, `h.mod`, `h.f64.box`).
@@ -1567,7 +1579,7 @@
               (xa-air-opt-h-inline-term-ok-p term nrets dk-fn nil (xa-air-fn-name fn))
               (fx= (xa-list-len (xa-air-blk-params blk0)) (xa-list-len (xa-air-fn-params fn)))
               (xa-air-opt-h-inline-params-ok-p (xa-air-fn-params fn) valtbl)
-              (xa-air-opt-h-inline-insts-ok-p insts 0 (vec-len insts) valtbl dk-fn nil (xa-air-fn-name fn)))))
+              (fx>= (xa-air-opt-h-inline-insts-dm insts 0 (vec-len insts) blocks valtbl nil dk-fn nil (xa-air-fn-name fn) 0 nil) 0))))
       ((and (not (xa-air-v-has-attr-p fattrs "opt-size")) (fx>= nb 2) (fx<= nrets 4))
        (let* ((mv-fast (and pure-p (fx> nrets 1) (not size-p) (fx<= nb 44) (xa-air-opt-h-mv-no-heavy-p blocks 0 nb)))
               (mv-bfast (and mv-fast (not (and (mapp dk-fn) (not (null (get dk-fn 'wasm-compact)))))
@@ -1582,7 +1594,7 @@
                                    ((fx> nrets 1) 160) (t 180)))
                   (blk0 (vec-ref blocks 0)) (blkidx (xa-air-fn-blkidx fn)))
              (and (fx= (xa-list-len (xa-air-blk-params blk0)) (xa-list-len (xa-air-fn-params fn)))
-                  (xa-air-opt-h-inline-multi-blks-ok-p blocks 0 nb nrets valtbl blkidx dk-fn 0 0 max-insts (xa-air-fn-name fn))
+                  (xa-air-opt-h-inline-multi-blks-ok-p blocks 0 nb nrets valtbl blkidx dk-fn 0 0 max-insts (xa-air-fn-name fn) 0 nil)
                   (xa-air-opt-h-inline-acyclic-p blocks blkidx))))))
       (t nil))))
 

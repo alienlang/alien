@@ -7,6 +7,9 @@
 ;;; 3. L2: zero-stub aliases (`rt_sb_unlock_locks_nopar`, `rt_cli_no_comp_daemon`, `rt_apply_list_plain`) grounded by
 ;;;    `alien-ir-verify --image`, `rt_cli_cstr_in_words` CLI flag parsing (value/bool/error flags), and compile-time
 ;;;    plus runtime `--gc-size 65536` on both x86-64 and AArch64.
+;;; 4. L21: AIR-H multi-block inliner keeps typed `f64` `/` (`norm2`, `f64-div5`) and `i64` `mod` helpers inlined
+;;;    while skipping BigInt-heavy callees (`>= 4` generic `h.div`/`h.mod`), and AArch64 actor-free binaries shake
+;;;    `rt_actor_buckets`, `rt_pool_l0_inline_job`, and `rt_pool_l1_inline_job` while `pmap`/`spawn` retain them.
 ;;; Usage: [COMPILER=...] [ALIEN=...] [IRV=...] ./tests/compiler/binary_size/p2_rt_shake_test.aln [work-dir]
 
 (import str :as s)
@@ -214,7 +217,175 @@
        f0)
       (t f0))))
 
-;; Entrypoint: run C1, M1, and L2 regression checks in a fresh temporary workspace.
+;; Extract `(func <name> ...)` slice from `--emit-air-l` dump `air`, or `""` when absent.
+(def- air-fn-slice ((air str) (name str)) -> str
+  (let* ((hdr (cat "(func " name " "))
+         (i (string-find air hdr 0)))
+    (if (fx< i 0)
+      ""
+      (let ((j (string-find air "\n  (func " (fx+ i 1))))
+        (sub air i (if (fx< j 0) (len air) j))))))
+
+;; Read little-endian unsigned 64-bit integer from binary string `b` at byte offset `off`.
+(def- u64-le ((b str) (off i64)) -> i64
+  (fxor (fxor (fxor (byte b off) (fxshl (byte b (fx+ off 1)) 8))
+              (fxor (fxshl (byte b (fx+ off 2)) 16) (fxshl (byte b (fx+ off 3)) 24)))
+        (fxor (fxor (fxshl (byte b (fx+ off 4)) 32) (fxshl (byte b (fx+ off 5)) 40))
+              (fxor (fxshl (byte b (fx+ off 6)) 48) (fxshl (byte b (fx+ off 7)) 56)))))
+
+;; Read little-endian unsigned 32-bit integer from binary string `b` at byte offset `off`.
+(def- u32-le ((b str) (off i64)) -> i64
+  (fxor (fxor (byte b off) (fxshl (byte b (fx+ off 1)) 8))
+        (fxor (fxshl (byte b (fx+ off 2)) 16) (fxshl (byte b (fx+ off 3)) 24))))
+
+;; Read little-endian unsigned 16-bit integer from binary string `b` at byte offset `off`.
+(def- u16-le ((b str) (off i64)) -> i64
+  (fxor (byte b off) (fxshl (byte b (fx+ off 1)) 8)))
+
+;; Sum `(p_memsz - p_filesz)` across all writable `PT_LOAD` ELF64 program headers in `b`.
+(def- elf64-rw-bss-loop ((b str) (phoff i64) (phent i64) (i i64) (phnum i64) (acc i64)) -> i64
+  (if (fx>= i phnum)
+    acc
+    (let* ((off (fx+ phoff (fx* i phent)))
+           (ptype (u32-le b off))
+           (pflags (u32-le b (fx+ off 4)))
+           (add (if (and (fx= ptype 1) (not (fx= (fxand pflags 2) 0)))
+                  (fx- (u64-le b (fx+ off 40)) (u64-le b (fx+ off 32)))
+                  0)))
+      (elf64-rw-bss-loop b phoff phent (fx+ i 1) phnum (fx+ acc add)))))
+
+;; Return total writable `PT_LOAD` `.bss` bytes for an ELF64 executable image `b`.
+(def- elf64-rw-bss ((b str)) -> i64
+  (elf64-rw-bss-loop b (u64-le b 32) (u16-le b 54) 0 (u16-le b 56) 0))
+
+;; Fixture 5 (L21a): multi-block helpers covering runtime-arg `i64` `mod`/`/`, constant-divisor `(mod x 60)`,
+;; `f64` `/` (`norm2`, `f64-div5`, `(/ a 7.0)`, `f64`-param + untyped-arg), and generic `big-heavy`.
+(def- fixture-l21-divmod () -> str
+  (cat "(def norm2 ((x f64) (y f64)) -> (values f64 f64)\n"
+       "  (let ((m (+ (* x x) (* y y))))\n"
+       "    (if (< m 0.000001) (values 0.0 0.0) (values (/ x m) (/ y m)))))\n"
+       "(def f64-div5 ((x f64) (y f64)) -> f64\n"
+       "  (let ((m (+ (* x x) (* y y) 1.0)))\n"
+       "    (if (< m 2.0) (+ (/ x m) (/ y m))\n"
+       "      (+ (/ x m) (/ y m) (/ (+ x 1.0) m) (/ (+ y 1.0) m) (/ (+ x y) m)))))\n"
+       "(def wrap-i64 ((x i64) (n i64)) -> i64\n"
+       "  (if (< x 0) (mod (+ x n) n) (mod x n)))\n"
+       "(def wrap2-i64 ((x i64) (n i64)) -> (values i64 i64)\n"
+       "  (if (< x 0) (values (mod (+ x n) n) (mod (- n x) n)) (values (mod x n) (mod (+ x 1) n))))\n"
+       "(def mod-div-rt ((x i64) (n i64)) -> i64\n"
+       "  (if (< x 0)\n"
+       "    (+ (mod (+ x n) n) (/ (+ x n) n) (mod (- n x) n) (/ (- n x) n))\n"
+       "    (+ (mod x n) (/ x n) (mod (+ x 1) n) (/ (+ x 1) n))))\n"
+       "(def mod-const-rt ((x i64)) -> i64\n"
+       "  (if (< x 0)\n"
+       "    (+ (mod (+ x 60) 60) (mod (+ x 120) 60) (mod (- 60 x) 60) (mod (- 120 x) 60))\n"
+       "    (+ (mod x 60) (mod (+ x 1) 60) (mod (+ x 2) 60) (mod (+ x 3) 60))))\n"
+       "(def f64-const-rt (a c (b f64)) -> f64\n"
+       "  (if (< b 0.0)\n"
+       "    (+ (/ a 7.0) (/ c 7.0) (/ (+ a c) 7.0) (/ (- a c) 7.0))\n"
+       "    (+ (/ a b) (/ c b) (/ (+ a c) b) (/ (- a c) b))))\n"
+       "(def f64-mix-rt ((b f64) a c) -> f64\n"
+       "  (if (< b 0.0)\n"
+       "    (+ (/ a b) (/ c b) (/ (+ a c) b) (/ (- a c) b))\n"
+       "    (+ (/ b a) (/ b c) (/ b (+ a c)) (/ b (- a c)))))\n"
+       "(def big-heavy (a b c)\n"
+       "  (if (= c 0)\n"
+       "    (+ (mod a b) (/ a b) (mod (+ a 1) b) (/ (+ a 1) b))\n"
+       "    (+ (mod a c) (/ a c) (mod b c) (/ b c))))\n"
+       "(def drv-f64 (fx fy)\n"
+       "  (mv-let (a b) (norm2 fx fy) (list (+ a b) (f64-div5 fx fy))))\n"
+       "(def drv-i64 (ix n)\n"
+       "  (mv-let (p q) (wrap2-i64 ix n) (list (wrap-i64 ix n) (+ p q) (mod-div-rt ix n))))\n"
+       "(def drv-const (ix ua uc fy)\n"
+       "  (list (mod-const-rt ix) (f64-const-rt ua uc fy)))\n"
+       "(def drv-mix (fy ua uc)\n"
+       "  (f64-mix-rt fy ua uc))\n"
+       "(def drv-big (u n c)\n"
+       "  (big-heavy u n c))\n"
+       "(def main () !io\n"
+       "  (print (list (drv-f64 3.0 4.0) (drv-i64 -3 10) (drv-const 17 100.0 21.0 4.0) (drv-mix 4.0 100.0 21.0) (drv-big 100 7 3)\n"
+       "               (drv-f64 1.5 -2.5) (drv-i64 17 5) (drv-const -5 25.0 7.0 -2.0) (drv-mix -2.0 25.0 7.0) (drv-big 25 5 0))))\n"))
+
+;; Check 5 (L21a): typed `f64` `/` and `i64` `mod`/`/` helpers inline cleanly under runtime arguments at `-O2`,
+;; while a multi-block callee with >= 4 generic (possibly BigInt) `h.div`/`h.mod` ops stays out-of-line.
+(def- check-airh-divmod-inline ((alien str) (wd str)) -> i64 (!io !fs !exec)
+  (let* ((src-p (cat wd "/l21_divmod_inl.aln"))
+         (air-p (cat wd "/l21_divmod_inl.airl"))
+         (b1 (cat wd "/l21_divmod_o1"))
+         (b2 (cat wd "/l21_divmod_o2"))
+         (_w (write-file src-p (fixture-l21-divmod)))
+         (ca (sh/exec-cmd (list alien "-O2" "--emit-air-l" "--file" src-p "--out" air-p) ""))
+         (air (if (fx= (at ca 0) 0) (read-file air-p) ""))
+         (df64 (air-fn-slice air "drv-f64"))
+         (di64 (air-fn-slice air "drv-i64"))
+         (dcst (air-fn-slice air "drv-const"))
+         (dmix (air-fn-slice air "drv-mix"))
+         (dbig (air-fn-slice air "drv-big"))
+         (c1 (sh/exec-cmd (list alien "-O1" "--file" src-p "--bin" b1) ""))
+         (c2 (sh/exec-cmd (list alien "-O2" "--file" src-p "--bin" b2) ""))
+         (r1 (if (fx= (at c1 0) 0) (sh/exec-cmd (list b1 "--call" "main") "") (vec 1 "" "")))
+         (r2 (if (fx= (at c2 0) 0) (sh/exec-cmd (list b2 "--call" "main") "") (vec 1 "" "")))
+         (rg (if (fx= (at c2 0) 0) (sh/exec-cmd (list b2 "--gc-size" "65536" "--call" "main") "") (vec 1 "" ""))))
+    (+ (ck (and (fx= (at ca 0) 0) (fx> (len df64) 0) (fx> (len di64) 0) (fx> (len dcst) 0)
+                (fx> (len dmix) 0) (fx> (len dbig) 0))
+           "L21 -O2 --emit-air-l divmod inliner fixture" (cat (at ca 1) (at ca 2)))
+       (ck (and (not (s/contains df64 "(sym norm2)")) (not (s/contains df64 "(sym __air_lam_norm2_f64)"))
+                (not (s/contains df64 "(sym f64-div5)")))
+           "L21 norm2 and f64-div5 inline under runtime args at -O2" df64)
+       (ck (and (not (s/contains di64 "(sym wrap-i64)")) (not (s/contains di64 "(sym wrap2-i64)"))
+                (not (s/contains di64 "(sym mod-div-rt)")))
+           "L21 wrap-i64/wrap2-i64/mod-div-rt (>= 4 distinct i64 mod/div) inline under runtime args at -O2" di64)
+       (ck (and (not (s/contains dcst "(sym mod-const-rt)")) (not (s/contains dcst "(sym f64-const-rt)")))
+           "L21 mod-const-rt (mod x 60) and f64-const-rt (/ a 7.0) inline under runtime args at -O2" dcst)
+       (ck (not (s/contains dmix "(sym f64-mix-rt)"))
+           "L21 f64-mix-rt (f64 param + untyped arg) inlines under runtime args at -O2" dmix)
+       (ck (s/contains dbig "(sym big-heavy)")
+           "L21 big-heavy (>= 4 generic h.div/h.mod) stays out-of-line at -O2" dbig)
+       (ck (and (fx= (at r1 0) 0) (fx= (at r2 0) 0) (fx= (at rg 0) 0)
+                (equal (at r1 1) (at r2 1)) (equal (at r1 1) (at rg 1)))
+           "L21 divmod inliner fixture -O1 == -O2 == GC64K parity" (cat (at r1 1) " | " (at r2 1) " | " (at rg 1))))))
+
+;; Check 6 (L21b): AArch64 actor-free binaries shake `rt_actor_buckets`/`rt_pool_l0_inline_job`/`rt_pool_l1_inline_job`
+;; out of `.bss`/`.data` (keeping `.bss <= 2048 B`), while `pmap`/`spawn` binaries retain them and execute cleanly.
+(def- check-a64-bss-shake ((alien str) (wd str)) -> i64 (!io !fs !exec)
+  (let* ((psrc (cat wd "/l21_pure_a64.aln"))
+         (pelf (cat wd "/l21_pure_a64.elf"))
+         (pobj (cat wd "/l21_pure_a64.o"))
+         (msrc (cat wd "/l21_par_a64.aln"))
+         (melf (cat wd "/l21_par_a64.elf"))
+         (mobj (cat wd "/l21_par_a64.o"))
+         (_w1 (write-file psrc "(def main () (+ 20 22))\n"))
+         (_w2 (write-file msrc "(def w () (!actors) 1)\n(def main () (!io !actors) (progn (spawn w (list)) (print (pmap (lambda (x) (+ x 1)) (list 1 2 3 4)))))\n"))
+         (bp (sh/exec-cmd (list alien "-O2" "--target" "aarch64-linux" "--file" psrc "--bin" pelf) ""))
+         (bo (sh/exec-cmd (list alien "-O2" "--target" "aarch64-linux" "--file" psrc "--out-obj" pobj) ""))
+         (bm (sh/exec-cmd (list alien "-O2" "--target" "aarch64-linux" "--file" msrc "--bin" melf) ""))
+         (mo (sh/exec-cmd (list alien "-O2" "--target" "aarch64-linux" "--file" msrc "--out-obj" mobj) ""))
+         (pbss (if (fx= (at bp 0) 0) (elf64-rw-bss (read-file pelf)) 999999))
+         (pbytes (if (fx= (at bo 0) 0) (read-file pobj) ""))
+         (mbytes (if (fx= (at mo 0) 0) (read-file mobj) ""))
+         (f0 (+ (ck (and (fx= (at bp 0) 0) (fx<= pbss 2048))
+                    (cat "L21 AArch64 actor-free ELF .bss shaken to " (str pbss) " B (<= 2048 B)") (cat (at bp 1) (at bp 2)))
+                (ck (and (fx= (at bo 0) 0)
+                         (not (s/contains pbytes "rt_actor_buckets"))
+                         (not (s/contains pbytes "rt_pool_l0_inline_job"))
+                         (not (s/contains pbytes "rt_pool_l1_inline_job")))
+                    "L21 AArch64 actor-free .o omits rt_actor_buckets and rt_pool_l{0,1}_inline_job" (cat (at bo 1) (at bo 2)))
+                (ck (and (fx= (at mo 0) 0) (s/contains mbytes "rt_actor_buckets")
+                         (s/contains mbytes "rt_pool_l0_inline_job")
+                         (s/contains mbytes "rt_pool_l1_inline_job"))
+                    "L21 AArch64 spawn+pmap .o retains rt_actor_buckets and rt_pool_l{0,1}_inline_job" (cat (at mo 1) (at mo 2)))))
+         (qemu (or (sh/which "qemu-aarch64") "")))
+    (cond
+      ((and (fx= (at bm 0) 0) (stringp qemu) (fx> (len qemu) 0))
+       (let ((rm (sh/exec-cmd (list qemu melf "--call" "main") "")))
+         (+ f0 (ck (and (fx= (at rm 0) 0) (s/contains (at rm 1) "(2 3 4 5)"))
+                   "L21 AArch64 spawn+pmap ELF runs cleanly under qemu" (cat (at rm 1) (at rm 2))))))
+      ((or (not (stringp qemu)) (fx= (len qemu) 0))
+       (print "[SKIP] L21 AArch64 spawn+pmap qemu run: qemu-aarch64 not found")
+       f0)
+      (t (+ f0 (ck nil "L21 AArch64 spawn+pmap ELF build" (cat (at bm 1) (at bm 2))))))))
+
+;; Entrypoint: run C1, M1, L2, and L21 regression checks in a fresh temporary workspace.
 (def xa-cli-main () -> i64 (!io !fs !exec)
   (let* ((argv (cdr (sys-argv)))
          (alien (env-or "ALIEN" "./build/alien"))
@@ -223,7 +394,8 @@
          (custom (and (pairp argv) (stringp (car argv)) (fx> (len (car argv)) 0)))
          (wd (if custom (car argv) (sh/mktemp-dir "p2-rt-shake")))
          (_mk (sh/mkdir-p wd))
-         (fails (+ (check-c1 alien wd) (check-m1-f64 alien comp irv wd) (check-l2 alien comp irv wd) (check-a64-dotted-wide-vec alien wd))))
+         (fails (+ (check-c1 alien wd) (check-m1-f64 alien comp irv wd) (check-l2 alien comp irv wd)
+                   (check-a64-dotted-wide-vec alien wd) (check-airh-divmod-inline alien wd) (check-a64-bss-shake alien wd))))
     (if custom nil (sh/rm-rf wd))
     (print (if (fx= fails 0) "p2_rt_shake_test: PASS" (cat "p2_rt_shake_test: FAIL (" (cat (str fails) ")"))))
     (if (fx= fails 0) 0 1)))
