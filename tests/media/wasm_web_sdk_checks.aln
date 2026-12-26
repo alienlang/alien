@@ -420,22 +420,26 @@
                    (print (cat "[PASS] studio dist: active index.html + commented-script neg-ctrl + "
                                (s/trim (at hb 1)))) 0)))))))))
 
-  ;; Builds Studio v2 via build_studio.aln (8192-page heap) into tmp and runs examples/media/studio/e2e_test.mjs.
+  ;; Builds Studio v2 via build_studio.aln (8192-page heap) into tmp, ratchets its core module size, and runs
+  ;; tests/media/studio_suite.aln on it.
   (def- run-studio-e2e-check ((alien str) (tmp str) (node-st (pair str str)) (bun-st (pair str str)))
     -> i64 (!io !fs !fs-ro !exec)
     (let ((eng (cond ((equal (car node-st) "ok") (cdr node-st)) ((equal (car bun-st) "ok") (cdr bun-st)) (t ""))))
       (if (fx= (len eng) 0)
-        (progn (print "[SKIP] studio e2e_test.mjs: no node/bun runtime found") 0)
+        (progn (print "[SKIP] studio_suite.aln: no node/bun runtime found") 0)
         (let* ((sdist (sh/path-join tmp "studio_e2e_dist")) (_ (sh/mkdir-p sdist))
                (sb (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib"
                                       "examples/media/studio/build_studio.aln" sdist alien) "")))
           (if (not (= (at sb 0) 0))
             (progn (print (cat "[FAIL] studio build_studio.aln: " (s/trim (cat (at sb 2) (at sb 1))))) 1)
-            (let ((f-dist (check-studio-dist tmp sdist eng))
-                  (r (sh/exec-cmd (list eng "examples/media/studio/e2e_test.mjs" sdist) "")))
-              (if (= (at r 0) 0)
-                (progn (print (cat "[PASS] studio e2e_test.mjs: " (s/trim (at r 1)))) f-dist)
-                (progn (print (cat "[FAIL] studio e2e_test.mjs: " (s/trim (cat (at r 2) (at r 1)))))
+            (let ((f-dist (fx+ (check-studio-dist tmp sdist eng)
+                               (check-wasm-size-ratchet "studio_core" (sh/path-join sdist "studio_core.wasm") 140000 58000)))
+                  (r (sh/exec-cmd (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "tests/web"
+                                        "--lib-dir" "examples/media/studio" "tests/media/studio_suite.aln"
+                                        "--engine" eng sdist) "")))
+              (if (and (= (at r 0) 0) (s/contains (at r 1) "[PASS] studio_suite"))
+                (progn (print (s/trim (at r 1))) f-dist)
+                (progn (print (cat "[FAIL] studio_suite.aln: " (s/trim (cat (at r 2) (at r 1)))))
                        (fx+ f-dist 1)))))))))
 
   ;; Builds zero-import Wasm32 SDK modules and runs tests/media/web_sdk_suite.aln on available engines.
