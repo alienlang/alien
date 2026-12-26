@@ -296,7 +296,7 @@ function W3Build(scrollY) {
 function W4Build(bump) {
     const total = 10000;
     const itemH = 640;    /* q4 units: matches w4_bump10k.aln v-lazy-list arg */
-    const vpH = 1968;     /* q4 units: W4 viewport from bench_engine.c */
+    const vpH = 1968;     /* q4 units: W4 viewport from bench_engine.aln */
     const baseOv = 1;     /* overscan rows on each side (matches Alien workload) */
     const scrollY = 0;
     const visFirst = Math.floor(scrollY / itemH);

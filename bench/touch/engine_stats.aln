@@ -1,0 +1,37 @@
+;;; bench/touch/engine_stats.aln -- Pure latency statistics shared by bench_engine.aln and run_touch_bench.aln.
+
+(module engine_stats
+  (export sorted percentile)
+
+  ;; Merge two ascending lists onto `acc` in descending order.
+  (def- merge-onto ((a (list i64)) (b (list i64)) (acc (list i64))) -> (list i64)
+    (cond
+      ((null a) (append (reverse b) acc))
+      ((null b) (append (reverse a) acc))
+      ((fx<= (car a) (car b)) (merge-onto (cdr a) b (cons (car a) acc)))
+      (t (merge-onto a (cdr b) (cons (car b) acc)))))
+
+  ;; Merge neighbouring ascending lists onto `acc`.
+  (def- merge-pairs ((runs (list (list i64))) (acc (list (list i64)))) -> (list (list i64))
+    (cond
+      ((null runs) acc)
+      ((null (cdr runs)) (cons (car runs) acc))
+      (t (merge-pairs (cddr runs) (cons (reverse (merge-onto (car runs) (cadr runs) nil)) acc)))))
+
+  ;; Merge ascending lists until at most one is left.
+  (def- merge-all ((runs (list (list i64)))) -> (list i64)
+    (cond
+      ((null runs) nil)
+      ((null (cdr runs)) (car runs))
+      (t (merge-all (merge-pairs runs nil)))))
+
+  ;; Prepend each element of `xs` to `acc` as a one-element list.
+  (def- singletons ((xs (list i64)) (acc (list (list i64)))) -> (list (list i64))
+    (if (null xs) acc (singletons (cdr xs) (cons (list (car xs)) acc))))
+
+  ;; Sort samples ascending into a vector.
+  (def sorted ((xs (list i64))) -> i64-vec (i64-vec-from-list (merge-all (singletons xs nil))))
+
+  ;; Sample at index n * pct / 100 of a sorted vector, or 0 when it is empty. pct = 50 is the upper median.
+  (def percentile ((v i64-vec) (pct i64)) -> i64
+    (if (fx= (len v) 0) 0 (at v (fx/ (fx* (len v) pct) 100)))))
