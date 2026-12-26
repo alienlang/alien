@@ -6,6 +6,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- `num.rational` now honours its digit limit at the edge: `1e-64` at limit 64 no longer returns a 65-digit denominator, while `5e-64` stays legal because reduction brings it back inside, and a literal with two full components is no longer refused for its separator. Literal text may run to four times the digit limit plus 64 characters.
 - **Faster compiles, same output:** The compiler executes about 7% fewer branches on the WebP-only AArch64 library and
   about 6% fewer on the leaf C-ABI library, with byte-identical objects. AArch64 opcode dispatch now tests the most frequent opcodes
   first, branch-tail deduplication rejects functions without a repeated tail in one scan, `ldp`/`stp` pairing skips its

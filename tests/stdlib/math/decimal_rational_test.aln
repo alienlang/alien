@@ -450,8 +450,7 @@
 
 ;; Boundary cases the rest of the suite never reaches: both sides of each documented rational limit,
 ;; rounding and approximation ties, and the exported operations no other check calls. Expected values
-;; come from the documentation and Python fractions. Three documented-limit cases are absent because
-;; shipped code fails them today (a 65-digit denominator at limit 64, and 64 digits over 64 digits).
+;; come from the documentation and Python fractions.
 (def- rat-boundary-checks ((fails (list str))) -> (list str)
   (let* ((l64 (q/rat-limits 64)) (nines (rep "9" 64))
          (over (q/rat-sub (q/rat-from-int (pow2-fast 1024)) (q/rat-from-int (pow2-fast 970)))))
@@ -508,7 +507,28 @@
                   (equal (qshow (q/rat-limit-denom (qx "1/4") 2)) "0")
                   (equal (qshow (q/rat-limit-denom (qx "3/4") 2)) "1")
                   (equal (q/rat-convergents (qx "-7/5")) (list (qx "-2") (qx "-1") (qx "-3/2") (qx "-7/5"))))
-             "boundary approximation ties"))))
+             "boundary approximation ties")
+      (check (and (equal (qshow (q/rat-from-str l64 "1e-64")) "ERR")
+                  (equal (qshow (q/rat-from-dec l64 (dx "1E-64"))) "ERR")
+                  (equal (qshow (q/rat-from-str l64 (cat nines "/" nines))) "1")
+                  ;; Reduction brings these back inside the limit, so they must stay legal.
+                  (equal (qshow (q/rat-from-str l64 "5e-64")) (cat "1/2" (rep "0" 63)))
+                  (equal (qshow (q/rat-from-dec l64 (dx "5E-64"))) (cat "1/2" (rep "0" 63)))
+                  (equal (qshow (q/rat-from-str l64 "10e-64")) (cat "1/1" (rep "0" 63)))
+                  ;; Two full underscored components, then the text bound itself (4 * 64 + 64 characters).
+                  (equal (qshow (q/rat-from-str l64 (cat (cat (rep "9_" 63) "9") "/" (cat (rep "9_" 63) "9")))) "1")
+                  (equal (qshow (q/rat-from-str l64 (cat (rep " " 256) nines))) nines)
+                  (equal (qshow (q/rat-from-str l64 (cat (rep " " 257) nines))) "ERR")
+                  ;; Zero is zero in both parsers, while a written shift past the limit stays refused.
+                  (equal (qshow (q/rat-from-str l64 "0e-65")) "0")
+                  (equal (qshow (q/rat-from-str l64 "0e65")) "0")
+                  ;; The text of an exponent stops at 18 significant digits, also for zero.
+                  (equal (qshow (q/rat-from-str l64 "0e-999999999999999999")) "0")
+                  (equal (qshow (q/rat-from-str l64 "0e-1000000000000000000")) "ERR")
+                  (equal (qshow (q/rat-from-str l64 "5.0e-64")) "ERR")
+                  (equal (qshow (q/rat-from-str (q/rat-limits-default) "1e-20000")) "ERR")
+                  (equal (qshow (q/rat-from-dec (q/rat-limits-default) (dx "1E-20000"))) "ERR"))
+             "boundary digit limit, reduced result"))))
 
 ;; Runs every deterministic + hostile check; returns DECIMAL_RATIONAL_OK or failure list.
 (def main () -> str
