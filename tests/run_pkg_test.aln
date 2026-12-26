@@ -4811,6 +4811,13 @@
       (ra run-modes "xlsx_r65_regress shared-formula and aliased-sheet budgets, reference aggregates" "tests/stdlib/formats/xlsx_r65_regress_test.aln"
         strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "xlsx_r65_regress" "tests/stdlib/formats/xlsx_r65_regress_test.aln")
+      (ra run-modes "xlsx_xml_stream_w8l --strict-types --caps none" "tests/stdlib/formats/xlsx_xml_stream_w8l_test.aln"
+        strict "ALL_TESTS_PASSED" all)
+      (r run-marker-check "xlsx_xml_stream_w8l -O2 --opt-notes --fail-on-opt-fallback"
+        (alien "-O2" "--check-only" "--strict-types" "--caps" "none" "--opt-notes" "--fail-on-opt-fallback"
+               "--lib-dir" "lib" "--file" "tests/stdlib/formats/xlsx_xml_stream_w8l_test.aln") nil nil)
+      (rat run-pure-a64 "xlsx_xml_stream_w8l" "tests/stdlib/formats/xlsx_xml_stream_w8l_test.aln")
+      (rat run-pure-wasm32-compact "xlsx_xml_stream_w8l" "tests/stdlib/formats/xlsx_xml_stream_w8l_test.aln")
       (ra run-modes "xlsx_hostile crafted attacks + 55,000 mutants (0 raises, <5 ms bombs)" "tests/stdlib/formats/xlsx_hostile_test.aln"
         ("--strict-types" "--caps" "io,fs-ro,try") "ALL_TESTS_PASSED" all)
       (rat run-a64-file nil "[SKIP] xlsx_hostile aarch64 -O2: qemu-aarch64 not found" "xlsx_hostile_a64" "xlsx_hostile build aarch64 -O2"
