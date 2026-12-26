@@ -2,7 +2,7 @@
 import AlienPrelude
 import AlienTypedPrelude
 
-namespace MlMobileVisionContracts
+namespace MlMobileVisionTypedExtracted
 
 set_option linter.unusedVariables false
 set_option linter.unusedSectionVars false
@@ -377,4 +377,4 @@ def ml_mobile_verify_vision_norm_index (__xal_var_k : _root_.Int64) : _root_.Int
 
 end AlienNative
 
-end MlMobileVisionContracts
+end MlMobileVisionTypedExtracted

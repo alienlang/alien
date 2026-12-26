@@ -59,7 +59,7 @@ tiff-checked|roots|bench/verify/tiff_checked/tiff_roots.txt|typed
 mqtt-checked|roots|bench/verify/mqtt_checked/mqtt_roots.txt|typed
 parquet-checked|roots|bench/verify/parquet_checked/parquet_roots.txt|typed
 ebml-checked|roots|bench/verify/ebml_checked/ebml_roots.txt|typed
-# Quantization, layout and control share the typed roots suite.
+# Quantization, layout, control, plan and vision share the typed roots suite.
 ml-mobile-typed|roots|bench/verify/ml_mobile/typed_roots.txt|typed
 resp-checked|roots|bench/verify/resp_checked/resp_roots.txt|typed
 pdf-checked|roots|bench/verify/pdf_checked/pdf_roots.txt|typed

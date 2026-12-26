@@ -22,7 +22,7 @@
 ;; Feed the pre-round cubic numerators through both extracted rounding stages.
 ;; The reference independently computes the entire kernel from the axis geometry.
 (def- probes () -> str
-  (cat "import MlMobileVisionContracts\nopen MlMobileVisionContracts\n"
+  (cat "import MlMobileVisionTypedExtracted\nopen MlMobileVisionTypedExtracted\n"
        "def coefs (ns : List Int) : List Int :=\n"
        "  let ws := ns.map ml_mobile_verify_vision_weight_typed\n"
        "  ws.map fun w => ml_mobile_verify_vision_normalize_typed w ws.sum\n"

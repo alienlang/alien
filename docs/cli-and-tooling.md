@@ -1253,7 +1253,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   - Validates source rules, required theorems (`voice_alloc_unique`, `voice_alloc_bounded`, `voice_alloc_steals_oldest`, 48 shared-model and 18 per-kernel theorems), frozen contracts (`AdspContract.txt` with 20 negatives; `AdspHelpersContract.txt` with 8 negatives; `AdspWave345Contract.txt` with 4 negatives; `AdspPhase2Contract.txt` with 4 negatives; `AdspPhase3Contract.txt` with 12 negatives), and runs `run_verify.aln --verify-acr-file` (**251 public** theorems: 151 + 27 + 23 + 31 Init-only + 19 `AlienPrelude`, 100% axiom-audited, rejecting `sorry`/dropped axioms/broken proofs, plus emitted zero-step, `SIf`, and deep straight-line certificate compilation). Fails closed without `lean`.
 - **`make verify-ml-mobile`:**
   - Runs [`bench/verify/ml_mobile/check_manifest.aln`](../bench/verify/ml_mobile/check_manifest.aln) on the
-    ten `ml_mobile` Lean 4 files (three typed extracts, two contracts and five proofs): verifies the pinned
+    ten `ml_mobile` Lean 4 files (five typed extracts and five companions): verifies the pinned
     Lean 4.36.0 version + commit in
     [`bench/verify/ml_mobile/theorems.txt`](../bench/verify/ml_mobile/theorems.txt) and byte-exact
     `alien-lean --typed --import-prelude` extraction freshness of
@@ -1267,11 +1267,17 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     [shared Lean anchors](../bench/verify/ml_anchors/verify_ml_anchors.aln) outside the runtime library.
   - Runs `run_verify.aln --verify-acr-file` with exact public-theorem counts (`0 sorry`, zero skipped proof steps
     inside Lean, standard axioms only). The gate pins the kernel-elaborated SHA-256 closures of all
-    **131 public** theorems: 33 generated specifications, two representation bridges, 44 quantization and
-    layout proofs, 19 control proofs and 33 plan and vision proofs. The **178 total** include 47 private helpers.
-    All five proof files retain live pins. B13 and B17 keep their original manifest IDs across the module rename.
-  - Replays quantization, layout and scratch vectors in both `Int` and `Int64`. Scratch checks call
-    `per-thread-scratch` on the matching META prefix. The manifest runs 18 self-tests and requires `lean`.
+    **132 public** theorems: 33 generated specifications, two generated representation bridges, 44 quantization
+    and layout theorems, 19 control theorems, 22 Plan theorems and 12 Vision theorems. The **179 total** include
+    47 private helpers. All five companions retain live pins. Existing manifest IDs survive module renames.
+    Plan retains pinned-model evidence for its original 21 obligations and adds `scratch_alignment_agrees` over
+    `MlMobilePlanTypedExtracted`. The `verify_plan.aln` projections are model-level with no direct production
+    callers. Retiring the last four `debt:*` rows leaves zero under `bench/verify/ml_mobile/` in the
+    [structural lock](../bench/verify/proof_value.lock); this is not a per-theorem production guarantee.
+  - Replays quantization, layout and scratch vectors in both `Int` and `Int64`. Scratch checks compare the
+    projection with `per-thread-scratch` and, on supported Linux hosts, with native `ampk_view_scratch` on
+    three META prefixes (including an already-aligned 3,072-byte vision request). The manifest runs 18
+    self-tests and requires `lean`.
   - [Control vectors](../bench/verify/ml_mobile/control_vectors.aln) compare fresh Lean results with Pure Alien
     on 154 transitions, three traces and 53 boundaries. The native probe checks Whisper, BPE and sampling,
     including byte-boundary suppression and heap ties. The self-test requires 28 native kills, one re-extracted

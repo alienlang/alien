@@ -7,13 +7,14 @@ This document defines Alien's canonical 3-tier Lean 4 proof provenance policy, t
 - **Repo-wide Lean 4 toolchain pin**: [`lean-toolchain`](../../../lean-toolchain) pins the default Elan toolchain to `leanprover/lean4:v4.36.0` (exact commit `611c117bfaf7b7ae1cfcf246ce6fba31e8f509e9`), unifying default `make verify-*` runs under Lean 4.36.0; `LEAN=` overrides stay optional in `Makefile`.
 - **Reusable `.pins` verifier**: [`check-lean-pins.aln`](../../../bench/verify/check-lean-pins.aln) verifies
   prefix-SHA-256 manifests (`AlienWebWave7Safety.pins`, `AlienWebWave8Safety.pins`), `(ml-mobile-pin ...)`
-  manifests (`MlMobile{Control,Layout,Plan,Quant,Vision}Proofs.pins`), `(pure-aln-gpu-sm90a-pin ...)` manifests
-  (`PureAlnGpuSm90aProofs.pins`), `(db-mobile-pin ...)` manifests (`DbMobileProofs.pins`), and structured
+  manifests (`MlMobile{Control,Layout,Plan,Quant}Proofs.pins` and `MlMobileVisionTypedProofs.pins`),
+  `(pure-aln-gpu-sm90a-pin ...)` manifests (`PureAlnGpuSm90aProofs.pins`), `(db-mobile-pin ...)` manifests
+  (`DbMobileProofs.pins`), and structured
   `(lean-pins ...)` (`AlienOSModel.pins`) or `key = value` manifests.
   - Pins live constants, struct offsets, enum tags, whole-prefix SHA-256 digests, and wired differential harnesses across `.aln`, `.h`, `.c`, `.cu`, `.cuh`, and `.lean` files.
   - Enforces repo containment, C whole-file `#ifndef` include guards, lexical comment/string/char/guillemet/raw-string masking, C octal/unsigned/width rules, Lean balanced expressions and inner/declared integer width bounds, `O(N+K)` cached per-file symbol indexing, strict clause kinds, and proof-binding `--expect-lean-file`; fails closed on any 1-value mismatch or missing symbol.
   - Check all 11 manifests, including [Control](../../../bench/verify/ml_mobile/MlMobileControlProofs.pins),
-    [Vision](../../../bench/verify/ml_mobile/MlMobileVisionProofs.pins), `AlienOSModel.pins` and
+    [Vision](../../../bench/verify/ml_mobile/MlMobileVisionTypedProofs.pins), `AlienOSModel.pins` and
     `verify_touch_theorems.pins`: `build/alien-run --lib-dir lib bench/verify/check-lean-pins.aln --all --require-lean`
   - Run the 183 positive and negative self-tests:
     `build/alien-run --lib-dir lib bench/verify/check-lean-pins.aln --self-test`
@@ -45,7 +46,9 @@ Once wired into `check_pre_push.aln` via `--provenance-ratchet`, all newly added
   - Used for abstract protocol theorems, mathematical reference specs imported by extracted proofs, or machine-model comparison benchmarks.
   - Must never contain `-- BEGIN EXTRACTED` blocks or mechanical extraction generator headers (negated prose explaining a model is not extracted is allowed).
 - **Strict exemption rules (zero basename wildcards)**:
-  - Generated files (see the live snapshot below): either in the explicit static prelude/contract manifest (`AlienPrelude.lean`, `AlienSModel.lean`, `alien_extracted.lean`, `contracts_demo.lean`, `AdspCertificates.lean`, `MlMobilePlanContracts.lean`) OR carrying a verified mechanical generator header in lines 1..10 (never hybrid files with inline `-- BEGIN EXTRACTED`) AND wired in live extraction runners.
+  - Generated files either belong to the static prelude/contract manifest or carry a verified mechanical generator
+    header in lines 1..10 and are wired into live extraction runners. Files with inline `-- BEGIN EXTRACTED` blocks
+    are not generated-file exemptions.
   - Negative fixtures (`14` files): strictly enumerated by exact repo-relative path in the 14-file negative-fixture manifest inside [`bench/verify/rv_provenance.aln`](../../../bench/verify/rv_provenance.aln) (new files named `*Neg.lean` or `*_neg_*.lean` cannot bypass provenance checks).
   - Invalid, duplicate, or misplaced (`> line 30`) `-- @alien-proof:` headers fail closed even on exempt files.
 
@@ -53,11 +56,11 @@ Once wired into `check_pre_push.aln` via `--provenance-ratchet`, all newly added
 
 - **`--provenance-audit`** scans `bench/verify/` and `lib/`: 446 Lean files, including 157 generated files
   and preludes, two support libraries and tactics, and 14 negative fixtures.
-  - Of 273 proof files, 138 carry `extracted`, 7 carry `pinned-model` and 22 carry `design-spec`.
+  - Of 273 proof files, 140 carry `extracted`, 5 carry `pinned-model` and 22 carry `design-spec`.
   - The 106 untagged legacy files comprise 23 extracted, 10 pinned and 73 unpinned files. No tags are invalid.
 - **[Proof value](../../../bench/verify/audit_proof_value.aln)** covers 448 Lean files, including the U64
-  benchmark and diffusion driver outside those two trees. This structural audit records 158 quarantined
-  extracts, 176 support files and 114 debt files. No claims qualify for Tier A, Tier B-TV or Tier B-DIFF.
+  benchmark and diffusion driver outside those two trees. This structural audit records 160 quarantined
+  extracts, 178 support files and 110 debt files. No claims qualify for Tier A, Tier B-TV or Tier B-DIFF.
   It reports 21 resource overrides across 14 files.
 - **[Extraction manifest](../../../bench/verify/check-lean-extraction.aln)**: `--check-manifest` reports
   155 checks covering all registered extraction targets.
@@ -126,25 +129,28 @@ Each entry names a proof file and its imported module, with the extraction check
   - `bench/verify/game/GameProofs.lean` (`GameExtracted`; check `bench/verify/game/check-game-extraction.aln`), `bench/verify/media/MediaProofs.lean` (`MediaExtracted`; check `bench/verify/media/check-media-extraction.aln`); `bench/verify/privacy/PrivacySafety.lean` (`PrivacyPolicyExtracted`; check `Makefile` `verify-mvc`, live privacy cert re-emission)
   - `bench/verify/touch/TouchExtractedProof.lean` (`TouchExtracted`; check `bench/verify/run_verify.aln` `--touch-extract`), `bench/verify/touch_kit/TouchKitExtractedProof.lean` (`TouchKitExtracted`; check `bench/verify/run_verify.aln` `--touch-kit-extract`)
 
-- **ML Mobile:** `MlMobile{Quant,Layout,Control}Proofs.lean` import their paired `*TypedExtracted` modules.
-  The [131 obligations](../../../bench/verify/ml_mobile/theorems.txt) include 33 generated specifications,
-  two representation bridges and 96 companion theorems. B13 and B17 keep their stable registry IDs.
-  Control pins three production modules and their projections. Its replay rejects 28 native mutations and
-  one re-extracted sampler fault on the tested inputs.
-  The `extract:*` classification records a structural link, not per-claim production mutation coverage.
+- **ML Mobile:** All five companions import their paired `*TypedExtracted` modules and retain independent pins.
+  The [132 public obligations](../../../bench/verify/ml_mobile/theorems.txt) include 33 generated specifications,
+  two generated representation bridges and 97 companion theorems. The obligation registry preserves existing IDs.
+  Plan keeps pinned-model evidence for its original 21 obligations and adds `scratch_alignment_agrees` over
+  `MlMobilePlanTypedExtracted`. Its `verify_plan.aln` projections are model-level and have no direct production
+  callers. Native scratch replay checks three META inputs against the shipped allocator, including an
+  already-aligned request.
+  Control replay rejects 28 native mutations and one re-extracted sampler fault. Vision replay rejects 30 native
+  faults on the tested inputs. Retiring the last four `debt:*` rows leaves zero under `bench/verify/ml_mobile/`
+  in [`proof_value.lock`](../../../bench/verify/proof_value.lock). That is a structural result, not per-claim
+  production coverage.
 
-## Currently Pinned-Model Proof Files (16)
+## Currently Pinned-Model Proof Files (15)
 
 These files pair hand-written models with live pins, an elaborated obligation manifest or a differential harness
-(6 tagged `-- @alien-proof: pinned-model`, 10 untagged legacy).
+(5 tagged `-- @alien-proof: pinned-model`, 10 untagged legacy).
 
-- **ML/GPU** (11 files, including three `diff_planner_check.lean` harnesses)
+- **ACR** (1 file: tagged `-- @alien-proof: pinned-model`): [`bench/verify/acr/ChaseLevDequeSafety.lean`](../../../bench/verify/acr/ChaseLevDequeSafety.lean).
+
+- **ML/GPU** (9 files, including three `diff_planner_check.lean` harnesses)
   - [`PureAlnGpuSm90aProofs.lean`](../../../bench/verify/ml/PureAlnGpuSm90aProofs.lean): live constants and [differential bridge](../../../tests/ml/pure_aln_gpu_sm90a_bridge_test.aln).
   - `bench/verify/dw_gpu/DwArenaProofs.lean`: covered by `bench/verify/dw_gpu/diff_planner_check.lean` (itself a live differential planner check, `rfl`)
-  - `bench/verify/ml_mobile/MlMobile{Plan,Vision}Proofs.lean`:
-    [obligation manifest](../../../bench/verify/ml_mobile/theorems.txt) and
-    [live vectors](../../../bench/verify/ml_mobile/check-ml-mobile-vectors.aln).
-    [Vision](../../../bench/verify/ml_mobile/MlMobileVisionProofs.lean) also pins the native leaf and contract sources for [differential replay](../../../bench/verify/ml_mobile/vision_replay.aln).
   - `bench/verify/train/TrainArenaProofs.lean`, `bench/verify/train/TrainLoraGrpoProofs.lean`: covered by `bench/verify/train/diff_planner_check.lean` (itself a live differential planner check, `rfl`)
   - `bench/verify/vlm/VlmArenaProofs.lean`, `bench/verify/vlm/VlmGeometryProofs.lean`: 3-way live conformance via `bench/verify/vlm/check_vlm_conformance.aln` + `bench/verify/vlm/diff_planner_check.lean` (itself a live differential planner check, `rfl`, + `check_vlm_conformance.aln`)
 - **OS/XR** (1 file: tagged `-- @alien-proof: pinned-model`)

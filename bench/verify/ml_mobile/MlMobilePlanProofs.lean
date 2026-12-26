@@ -1,5 +1,7 @@
--- @alien-proof: pinned-model
+-- @alien-proof: extracted
 -- @alien-pins: bench/verify/ml_mobile/MlMobilePlanProofs.pins
+import MlMobilePlanTypedExtracted
+
 /-
   bench/verify/ml_mobile/MlMobilePlanProofs.lean -- Wave 1 Init-only Lean 4 proofs for
   PLAN/MEMPLAN validation, buffer non-aliasing, latest-writer initialization coverage,
@@ -9,6 +11,7 @@
 -/
 
 namespace MlMobilePlanProofs
+open MlMobilePlanTypedExtracted
 
 -- =============================================================================
 -- B21 [M] W1: Byte-range disjointness predicate
@@ -1200,5 +1203,18 @@ theorem whitespace_cut_bounds (family : Nat) (run : List Char) (stop : Int) (h :
   split
   next => omega
   next => split <;> omega
+
+/-- B34: Alignment-identity bridge over `MlMobilePlanTypedExtracted`, not a native allocator proof.
+    For every scratch projection input, including all four admitted kinds, the rounding depends only on
+    the unrounded demand. Only its bound is needed to call the extracted alignment helper. -/
+theorem scratch_alignment_agrees (kind qpk hdim attn emb fft mel stft : Int)
+    (ch0 kw0 c0 ch1 kw1 c1 ch2 kw2 c2 ch3 kw3 c3 patch pe need opScratch : Int)
+    (h : 64 <= need /\ need <= 4194304) :
+    let aligned := ml_mobile_verify_plan_align_up_correct_typed need 64 4194304 (by
+      have hmod : Int.fmod 4194304 64 = 0 := by decide
+      omega)
+    ml_mobile_verify_plan_scratch_fits_int kind qpk hdim attn emb fft mel stft
+      ch0 kw0 c0 ch1 kw1 c1 ch2 kw2 c2 ch3 kw3 c3 patch pe need opScratch = aligned := by
+  rfl
 
 end MlMobilePlanProofs

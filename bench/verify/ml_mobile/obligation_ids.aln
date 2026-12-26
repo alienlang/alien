@@ -1,27 +1,46 @@
-;;; The registry freezes the original B13 and B17 IDs, not their physical module locations.
+;;; Keep original obligation IDs independent of their physical module locations.
 (module obligation_ids
   (export resolve stable)
 
-  ;; Translate only the two exact file/name pairs. Never rewrite arbitrary paths or suffixes.
-  (def- translate ((file str) (name str) (src str) (dst str)) -> (pair str str)
-    (let* ((base "bench/verify/ml_mobile/MlMobile")
-           (kind (cond
-                   ((and (equal file (cat base "Quant" src ".lean"))
-                         (equal name (cat "MlMobileQuant" src ".ml_mobile_verify_quant_kv_row_index_bound_spec")))
-                    "Quant")
-                   ((and (equal file (cat base "Layout" src ".lean"))
-                         (equal name (cat "MlMobileLayout" src ".ml_mobile_verify_layout_scale_index_bound_spec")))
-                    "Layout")
-                   (t ""))))
-      (if (equal kind "") (cons file name)
-        (cons (cat base kind dst ".lean")
-              (cat "MlMobile" kind dst (sub name (len (cat "MlMobile" kind src)) (len name)))))))
+  ;; Only existing IDs survive a module move; unknown paths or names must not resolve.
+  (def- moved-ids () -> (list any)
+    (list (list "Quant" "quant" "kv_row_index_bound") (list "Layout" "layout" "scale_index_bound")
+          (list "Plan" "plan" "bounds_check_no_overflow" "align_up_correct" "regions_fit" "context_guard"
+                "scratch_fits" "encoder_kv_index_bound")
+          (list "Vision" "vision" "axis_count" "tap_byte" "clip8" "segment_one" "simd_end" "rgb_index" "norm_index")))
+
+  ;; Translate an exact file and declaration pair, preserving any other pair for normal validation.
+  (def- translate ((file str) (name str) (src str) (dst str) (rows (list any))) -> (pair str str)
+    (if (null rows) (cons file name)
+      (let* ((r (car rows)) (base (cat "MlMobile" (car r))) (from (cat base src))
+             (prefix (cat from ".ml_mobile_verify_" (cadr r) "_")) (n (len name)) (p (len prefix)))
+        (if (and (equal file (cat "bench/verify/ml_mobile/" from ".lean"))
+                 (>= n (+ p 5)) (equal (sub name 0 p) prefix) (equal (sub name (- n 5) n) "_spec")
+                 (member (sub name p (- n 5)) (cddr r)))
+          (cons (cat "bench/verify/ml_mobile/" base dst ".lean")
+                (cat base dst (sub name (len from) n)))
+          (translate file name src dst (cdr rows))))))
+
+  ;; The 12 existing companion IDs are frozen independently of the new namespace.
+  (def- vision-proof-ids () -> (list str)
+    (list "axis_taps" "horizontal_loads" "weight_rounding" "q22_rounding" "clip8_saturation" "ring_scan"
+          "ring_bytes" "patch_gather" "simd_partition" "pool_stride" "image_norm" "norm_buffers"))
+
+  ;; Translate only known Vision companion obligations, not arbitrary declarations in the moved file.
+  (def- translate-vision-proof ((file str) (name str) (src str) (dst str)) -> (pair str str)
+    (let* ((dir "bench/verify/ml_mobile/") (prefix (cat src ".")) (p (len prefix)))
+      (if (and (equal file (cat dir src ".lean")) (>= (len name) p) (equal (sub name 0 p) prefix)
+               (member (sub name p (len name)) (vision-proof-ids)))
+        (cons (cat dir dst ".lean") (cat dst (sub name (len src) (len name))))
+        (cons file name))))
 
   ;; Resolve before duplicate and domain checks, so a second spelling cannot count twice.
   (def resolve ((file str) (name str)) -> (pair str str)
-    (translate file name "Contracts" "TypedExtracted"))
+    (let ((id (translate file name "Contracts" "TypedExtracted" (moved-ids))))
+      (translate-vision-proof (car id) (cdr id) "MlMobileVisionProofs" "MlMobileVisionTypedProofs")))
 
   ;; The hash exporter prints stable IDs with hashes computed on the current kernel declarations.
   (def stable ((file str) (name str)) -> (pair str str)
-    (translate file name "TypedExtracted" "Contracts"))
+    (let ((id (translate file name "TypedExtracted" "Contracts" (moved-ids))))
+      (translate-vision-proof (car id) (cdr id) "MlMobileVisionTypedProofs" "MlMobileVisionProofs")))
 )

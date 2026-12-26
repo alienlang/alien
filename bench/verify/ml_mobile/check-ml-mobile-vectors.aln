@@ -5,9 +5,9 @@
 ;;; Verifies (fail closed, control replay requires Lean):
 ;;;   1. Full structure of `bench/verify/ml_mobile/theorems.txt` (unique valid `lean_version: version X.Y.Z,
 ;;;      commit <hex>` header, 3-token 64-hex obligation lines, no duplicates, canonical 10 ml_mobile Lean
-;;;      files only, exact per-file obligation counts totaling 131).
-;;;   2. Quant, layout and control are extracted, plan and vision pinned-model. Each proof retains exactly
-;;;      one `-- @alien-pins: <path>` within its first 30 lines.
+;;;      files only, exact per-file obligation counts totaling 132).
+;;;   2. All five companions are extracted and retain exactly one independent `-- @alien-pins: <path>`
+;;;      within their first 30 lines.
 ;;;   3. Every .pins file parses strictly as `(ml-mobile-pin ...)` with no unknown or duplicate fields,
 ;;;      matches `theorems.txt`'s Lean version, matches the exact SHA-256 of the normalized LF contents
 ;;;      of its Lean file, agrees with live constants derived from `lib/ml_mobile/*.aln`, and verifies
@@ -17,7 +17,7 @@
 ;;;      from `MlMobile{Quant,Layout,Plan}Proofs.lean` directly against `lib/ml_mobile/{ref_numerics,
 ;;;      kernels_q8,ref_layout,ampk_defs,ampk_plan_check,ref_sample}.aln` and the local verify_*.aln
 ;;;      modules. Vision compares the paired contracts to ref_vision and independent
-;;;      boundaries; the Lean manifest additionally replays the pinned native leaf. Control compares
+;;;      boundaries; the Lean manifest also replays native vision and Plan scratch checks. Control compares
 ;;;      a fresh Lean extraction with Pure Alien, independent answers and native execution.
 ;;;
 ;;; Usage: check-ml-mobile-vectors.aln [--check | --self-test | --emit-replay] [--require-native]
@@ -34,7 +34,6 @@
 (import ml_mobile.ampk_check :as ac)
 (import ml_mobile.ampk_defs :as ad)
 (import ml_mobile.ampk_plan_check :as ap)
-(import ml_mobile.ampk_plan_ops_check :as ops)
 (import ml_mobile.kernels_q8 :as kq8)
 (import ml_mobile.ref_layout :as rl)
 (import ml_mobile.ref_numerics :as rn)
@@ -49,12 +48,15 @@
 (def- plan-lean-path () -> str "bench/verify/ml_mobile/MlMobilePlanProofs.lean")
 
 ;; Vision pins cover both the entire native leaf and the extractable contract.
-(def- vision-lean-path () -> str "bench/verify/ml_mobile/MlMobileVisionProofs.lean")
+(def- vision-lean-path () -> str "bench/verify/ml_mobile/MlMobileVisionTypedProofs.lean")
+
+;; Locate the Vision model pin next to the companion proof.
+(def- vision-pins-path () -> str "bench/verify/ml_mobile/MlMobileVisionTypedProofs.pins")
 
 ;; Control pins bind three native leaves and their integer projections.
 (def- control-lean-path () -> str "bench/verify/ml_mobile/MlMobileControlProofs.lean")
 
-;; Both extracted and pinned-model proofs retain independent domain pins.
+;; Each extracted companion retains independent domain pins.
 (def- pinned-pairs () -> (list (pair str str))
   (list
     (cons "bench/verify/ml_mobile/MlMobileQuantProofs.lean"
@@ -63,7 +65,7 @@
           "bench/verify/ml_mobile/MlMobileLayoutProofs.pins")
     (cons "bench/verify/ml_mobile/MlMobilePlanProofs.lean"
           "bench/verify/ml_mobile/MlMobilePlanProofs.pins")
-    (cons (vision-lean-path) "bench/verify/ml_mobile/MlMobileVisionProofs.pins")
+    (cons (vision-lean-path) (vision-pins-path))
     (cons (control-lean-path) "bench/verify/ml_mobile/MlMobileControlProofs.pins")))
 
 ;; Exact expected obligation counts per canonical ml_mobile Lean file in theorems.txt.
@@ -71,11 +73,11 @@
   (list
     (cons "bench/verify/ml_mobile/MlMobileQuantTypedExtracted.lean" 6)
     (cons "bench/verify/ml_mobile/MlMobileLayoutTypedExtracted.lean" 1)
-    (cons "bench/verify/ml_mobile/MlMobilePlanContracts.lean" 6)
+    (cons "bench/verify/ml_mobile/MlMobilePlanTypedExtracted.lean" 6)
     (cons "bench/verify/ml_mobile/MlMobileQuantProofs.lean" 28)
     (cons "bench/verify/ml_mobile/MlMobileLayoutProofs.lean" 16)
-    (cons "bench/verify/ml_mobile/MlMobilePlanProofs.lean" 21)
-    (cons "bench/verify/ml_mobile/MlMobileVisionContracts.lean" 7)
+    (cons "bench/verify/ml_mobile/MlMobilePlanProofs.lean" 22)
+    (cons "bench/verify/ml_mobile/MlMobileVisionTypedExtracted.lean" 7)
     (cons (vision-lean-path) 12)
     (cons "bench/verify/ml_mobile/MlMobileControlTypedExtracted.lean" 15)
     (cons (control-lean-path) 19)))
@@ -186,7 +188,7 @@
               ver
               "")))))))
 
-;; Strictly validate theorems.txt (unique valid lean_version, canonical 10 files only, exact 131 obligations).
+;; Strictly validate theorems.txt (unique valid lean_version, canonical 10 files only, exact 132 obligations).
 (def- parse-theorems-manifest ((raw str)) -> (pair bool str)
   (let ((exp-map (manifest-expected-map (manifest-expected-counts) (map))))
     (parse-manifest-loop (s/split-lines (normalize-lf raw)) 1 "" (map) (map) exp-map 0)))
@@ -199,8 +201,8 @@
       (cond
         ((fx= (len ver) 0) (cons nil "theorems.txt missing valid lean_version: line"))
         ((not (null cerr)) (cons nil cerr))
-        ((not (fx= cnt 131))
-         (cons nil (cat "theorems.txt total obligation count mismatch: got " (str cnt) ", expected 131")))
+        ((not (fx= cnt 132))
+         (cons nil (cat "theorems.txt total obligation count mismatch: got " (str cnt) ", expected 132")))
         (t (cons t ver))))
     (let ((tr (s/trim (car lines))))
       (cond
@@ -572,8 +574,7 @@
   (let* ((norm (normalize-lf lean-raw))
          (lines (s/split-lines norm))
          (got-sha (crypto/sha256-hex norm))
-         (tag (if (or (equal lean-file (plan-lean-path)) (equal lean-file (vision-lean-path)))
-                "-- @alien-proof: pinned-model" "-- @alien-proof: extracted"))
+         (tag "-- @alien-proof: extracted")
          (parsed (parse-pins pins-raw))
          (lcr (live-consts-for lean-file)))
     (cond
@@ -659,7 +660,7 @@
     (cons "ml_mobile/ampk_check" "e05fb47e977eba21e797df4ff251eb2bd6f79fa2b0c6bf6914b48568324e6676")
     (cons "ml_mobile/ampk_defs" "08c873c778a51ed6975930f96cd8504782ca35319bbbad49e5ac5ac0bddb02ff")))
 
-;; Pin the exact same Typed Alien-S text that is compiled by the live differential.
+;; Pin the native tensor and pool inputs independently of the scratch differential.
 (def- native-pins () -> (list (pair str str))
   (list (cons "ext/ml_mobile/ampk_view_s.aln" "155374edf36483d07abb98c914f021719fa46a8d221b9aa3aa328f82ac269f1b")
         (cons "lib/ml_mobile_host_native.aln" "5f66685778afb3927122c5e36b3cf99cf7648f0d326df112480e6b8604fa00ea")))
@@ -675,7 +676,7 @@
      (source-group src "(def ampk_pool_e11_plan " "(def ampk_pool_e11_plan " 2))
     (t src)))
 
-;; Report every missing or drifted input before failing. Never execute unpinned native code.
+;; Report every missing or drifted pinned input before running the comparisons.
 (def- check-sources ((xs (list (pair str str)))) -> i64 (!fs-ro !io !try)
   (if (null xs)
     0
@@ -1378,36 +1379,18 @@
          (equal stream (cat (ad/zeros i) mark (ad/zeros (- size i 2))))
          (probe emit call (vl/scale-index-bound rg lane b 2 rp 2 rows total size) (fx/ i 2)))))
 
-;; META kind 1, embedding 512, eight query heads and two KV heads of width 64. Four queries per
-;; KV head need 2080 bytes before rounding, distinguishing 32-byte from 64-byte alignment.
-(def- probe-scratch ((emit bool)) -> bool !io
-  (let* ((prefix (cat (ad/zeros (ad/meta-offset)) (ad/le32 1) (ad/zeros 40) (ad/le32 512) (ad/le32 0)
-                      (ad/le32 8) (ad/le32 2) (ad/le32 64) (ad/zeros 448)))
-         (got (ops/per-thread-scratch prefix))
-         (want (vp/scratch-fits 1 4 64 2080 512 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 2080 2080)))
-    (if (not (fx= got want))
-      (progn (print-err (cat "[FAIL] production scratch: got " (str got) ", expected " (str want))) nil)
-      (probe emit "plan_scratch_fits_typed 1 4 64 2080 512 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 2080 2080" want got))))
-
-;; Exercise first, interior and last scales for both pack widths and the live scratch high-water mark.
+;; Exercise first, interior and last scales for both pack widths and three scratch demands.
 (def- probe-bounds ((emit bool)) -> bool !io
   (and (bounds/row-guards emit 0)
        (probe-scale emit 4 0 0 0) (probe-scale emit 4 1 2 0) (probe-scale emit 4 1 3 1)
        (probe-scale emit 8 0 0 0) (probe-scale emit 8 0 3 1) (probe-scale emit 8 1 7 1)
-       (probe-scratch emit)))
+       (bounds/scratch-guards emit)))
 
 ;; Compare both half-open endpoints with the packed return from the production static scheduling leaf.
 (def- pool-case ((total i64) (nt i64) (tid i64)) -> str
   (let ((b (vl/thread-rg-begin tid nt total)) (e (vl/thread-rg-end tid nt total)))
     (cat "  (if (!= (call-leaf ampk_pool_e11_plan " (str total) " " (str nt) " " (str tid)
          " 0) (bit-or " (str b) " (shl " (str e) " 32))) (return (fail-exit)))\n")))
-
-;; Materialize the same little-endian section in zeroed native scratch, without allocating the weights.
-(def- section-stores ((sec str) (buf str) (i i64) (acc (list str))) -> str
-  (if (fx>= i (len sec)) (bytes-concat (reverse acc))
-    (let ((v (ad/u32 sec i)))
-      (section-stores sec buf (fx+ i 4)
-        (if (fx= v 0) acc (cons (cat "  (put-u32! " buf " " (str i) " " (str v) ")\n") acc))))))
 
 ;; Compare the full packed native verdict, including the failing record index, not just acceptance.
 (def- tensor-cases ((xs (list (vec i64))) (i i64) (acc (list str))) -> str
@@ -1416,7 +1399,7 @@
            (sec (tensor-section (at x 0) (at x 1) (at x 2) (at x 3)))
            (v (ac/check-tensors sec (len sec) w))
            (want (fx+ (ac/verdict-check v) (fx* 256 (ac/verdict-where v))))
-           (body (cat "  (local-buf " buf " " (str (len sec)) ")\n" (section-stores sec buf 0 nil)
+           (body (cat "  (local-buf " buf " " (str (len sec)) ")\n" (bounds/section-stores sec buf 0 nil)
                       "  (let ((rc i64 (call-leaf ampk_view_tensors " buf " " (str w) ")))\n"
                       "    (if (!= rc " (str want) ") (return (fail-exit))))\n")))
       (tensor-cases (cdr xs) (fx+ i 1) (cons body acc)))))
@@ -1425,10 +1408,11 @@
 (def- exit-call ((arm bool) (status str)) -> str
   (if arm (cat "(a64-svc0 93 " status " 0 0 0)") (cat "(x64-syscall0 60 " status ")")))
 
-;; Return both endpoints of (10,3,0) in the exit byte. Guard against truncation and reserve 41 for failure.
+;; Return both pool endpoints in the exit byte. Reserve 41 for pool/tensor and 42 for scratch failure.
 (def- native-run ((dir str) (leaves str) (arm bool) (cases str)) -> i64 (!fs !exec !io)
   (let* ((src (cat dir "/probe.aln")) (exe (cat dir "/probe")) (bad (exit-call arm "41"))
-         (_ (write-file src (cat leaves "\n(def check () -> i64\n" (s/replace-all cases "(fail-exit)" bad)
+         (body (s/replace-all (s/replace-all cases "(fail-exit)" bad) "(scratch-exit)" (exit-call arm "42")))
+         (_ (write-file src (cat leaves "\n(def check () -> i64\n" body
                                  "  (let* ((p i64 (call-leaf ampk_pool_e11_plan 10 3 0 0))\n"
                                  "         (b i64 (bit-and p 4294967295)) (e i64 (shr p 32)))\n"
                                  "    (if (or (> b 10) (> e 10)) (return " bad "))\n"
@@ -1449,21 +1433,27 @@
 ;; a smaller ceiling rejects the exact 1 GiB input with rule 67. Replay clean after all mutants.
 (def- check-native ((dir str) (arm bool)) -> i64 (!fs-ro !fs !io !exec !try)
   (let* ((tensor (read-leaf (car (native-pins)))) (pool (read-leaf (cadr (native-pins))))
-         (leaves (cat tensor "\n" pool)) (mut (s/replace-all pool "(if (< tid r) 1 0)" "0"))
+         (view (normalize-lf (read-file "ext/ml_mobile/ampk_view_s.aln")))
+         (scratch (source-group view "    (def ampk_view_scratch " "    (def ampk_view_scratch " 2))
+         (leaves (cat tensor "\n" pool "\n" scratch)) (mut (s/replace-all pool "(if (< tid r) 1 0)" "0"))
          (small (s/replace-all tensor "(u>= (- size 1) 1073741824)" "(u>= (- size 1) 1073741823)"))
          (inclusive (s/replace-all pool "(u< tid nt)" "(u<= tid nt)"))
          (invalid (cat "  (if (!= (call-leaf ampk_pool_e11_plan 10 3 3 0) 0) (return (fail-exit)))\n"
                        "  (if (!= (call-leaf ampk_pool_e11_plan 10 3 4 0) 0) (return (fail-exit)))\n"))
          (cases (cat invalid (pool-case 10 3 1) (pool-case 10 3 2) (pool-case 2 4 3)
-                     (pool-case 0 64 63) (pool-case 4294967295 64 63) (tensor-cases (spans) 0 nil)))
+                     (pool-case 0 64 63) (pool-case 4294967295 64 63) (tensor-cases (spans) 0 nil)
+                     (bounds/scratch-cases)))
          (ceiling (tensor-cases (list (car (spans))) 0 nil))
          (reject (s/replace-all ceiling "(!= rc 0)" "(!= rc 67)")))
     (if (or (equal pool mut) (equal pool inclusive) (equal tensor small) (equal ceiling reject)) -1
       (let ((clean (native-run dir leaves arm cases)))
-        (if (and (fx= clean 4) (fx= (native-run dir mut arm "") 3)
-                 (fx= (native-run dir inclusive arm invalid) 41)
-                 (fx= (native-run dir (cat small "\n" pool) arm reject) clean)
-                 (fx= (native-run dir leaves arm cases) clean)) clean -1)))))
+        (cond
+          ((fx= clean 42) clean)
+          ((and (fx= clean 4) (fx= (native-run dir mut arm "") 3)
+                (fx= (native-run dir inclusive arm invalid) 41)
+                (fx= (native-run dir (cat small "\n" pool) arm reject) clean)
+                (fx= (native-run dir leaves arm cases) clean)) clean)
+          (t -1))))))
 
 ;; A failed uname probe is never a license to run a foreign executable.
 (def- uname ((flag str)) -> str !exec
@@ -1473,8 +1463,8 @@
 ;; Shared replay corpus. The manifest evaluates the emitted guards against private contract snapshots.
 (def- replay-cases ((emit bool) (endpoints i64)) -> bool !io
   (if emit (print (cat "import MlMobileQuantTypedExtracted\nimport MlMobileLayoutTypedExtracted\n"
-                       "import MlMobilePlanContracts\nimport MlMobilePlanProofs\n"
-                       "open MlMobileQuantTypedExtracted MlMobileLayoutTypedExtracted MlMobilePlanContracts")) nil)
+                       "import MlMobilePlanTypedExtracted\nimport MlMobilePlanProofs\n"
+                       "open MlMobileQuantTypedExtracted MlMobileLayoutTypedExtracted MlMobilePlanTypedExtracted")) nil)
   (and (probe-bounds emit) (probe-four emit) (probe-headers emit) (probe-six emit 0)
        (probe-acc emit 0 t) (probe-acc emit 0 nil)
        (not (vq/smmla-acc-ok -1 0)) (not (vq/smmla-acc-ok 5 0))
@@ -1885,7 +1875,7 @@
 
 ;; Reject either source drifting and a valid target-limit masquerading as axis-limit.
 (def- vision-pin-fixtures ((mver str)) -> i64 (!io !fs-ro)
-  (let* ((pf "bench/verify/ml_mobile/MlMobileVisionProofs.pins") (pins (read-file pf))
+  (let* ((pf (vision-pins-path)) (pins (read-file pf))
          (lf (vision-lean-path)) (proof (read-file lf))
          (native (read-file "lib/ml_mobile_vision_native.aln"))
          (contract (read-file "bench/verify/ml_mobile/verify_vision.aln")))
@@ -1936,6 +1926,7 @@
          (parsed (parse-theorems-manifest mf)))
     (cond
       ((fx= result -1) (print-err "[FAIL] native pool/tensor differential or semantic mutant") 1)
+      ((fx= result 42) (print-err "[FAIL] native allocator scratch differs from verify_plan") 1)
       ((not (car parsed)) (print-err (cat "[FAIL] " (cdr parsed))) 1)
       ((not (replay-cases emit (if (fx= result -2) (lean-slice-end 0 3 10) result))) (print-err "[FAIL] differential replay") 1)
       (t (let ((ok (or emit (and (fx= (check-all-pins (pinned-pairs) (cdr parsed) host self-t) 0)
@@ -1943,14 +1934,14 @@
            (cond ((not ok) 1)
                  ((equal (cdr host) "") (print-err "[PASS-WITH-SKIPS] ml_mobile vectors: native checks incomplete") 0)
                  (emit 0)
-                 (t (print "[PASS] ml_mobile vectors: KV, scale, scratch, stack, tensor and pool checks")
+                 (t (print "[PASS] ml_mobile vectors: KV, scale, native scratch, stack, tensor and pool checks")
                     0)))))))
 
 ;; Only Linux x86-64 and AArch64 can run the freestanding syscall probes.
 (def- supported? ((os str) (arch str)) -> bool
   (and (equal os "Linux") (or (equal arch "aarch64") (equal arch "x86_64"))))
 
-;; Skip only LLVM-dependent checks. Still run the Alien pool/tensor leaves and Q4_K controls on Linux.
+;; Skip only LLVM-dependent checks. Still run the native scratch/pool/tensor leaves and Q4_K controls on Linux.
 (def- run-host ((os str) (arch str) (required bool) (self bool) (emit bool)) -> i64 (!fs-ro !fs !io !exec !try)
   (let ((tag (if required "[FAIL]" "[SKIP]")) (arm (equal arch "aarch64")))
     (if (not (supported? os arch))

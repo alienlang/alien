@@ -147,13 +147,18 @@ All CPU tiers match `lib/ml_mobile/ref_*.aln` bit-for-bit on successful calls.
 ### 10.1 Proofs
 
 - **Extracted contracts:** In [`bench/verify/ml_mobile/`](../../../bench/verify/ml_mobile/),
-  `alien-lean --typed --import-prelude` translates `verify_{quant,layout,control}.aln` into
-  `MlMobile{Quant,Layout,Control}TypedExtracted.lean` and `verify_{plan,vision}.aln` into
-  `MlMobile{Plan,Vision}Contracts.lean`.
-- **Hand-written proofs:** `bench/verify/ml_mobile/MlMobile{Quant,Layout,Plan}Proofs.lean` cover nonlinear products, block sums and layout bijections.
-  Quant and Layout import their paired typed contracts. The gate replays the same operands in the `Int` and
-  `Int64` views. It checks B17 against packed FP16 scale positions and B34 against `per-thread-scratch`
-  on the same META fields. Linux x86-64 and AArch64 also run native pool and tensor boundary checks.
+  `alien-lean --typed --import-prelude` translates `verify_{quant,layout,control,plan,vision}.aln` into
+  the five `MlMobile*TypedExtracted.lean` modules checked by `ml-mobile-typed`.
+- **Hand-written proofs:** All five companions import their paired typed contracts and retain live pins.
+  Plan retains pinned-model evidence for its original 21 obligations. It adds `scratch_alignment_agrees`
+  over `MlMobilePlanTypedExtracted`.
+  Retiring the last four `debt:*` rows leaves zero under `bench/verify/ml_mobile/` in the
+  [structural lock](../../../bench/verify/proof_value.lock). The `verify_plan.aln` projections remain
+  model-level with no direct production callers.
+  The gate replays the same operands in the `Int` and `Int64` views. It checks B17 against packed FP16 scale
+  positions and B34 against `per-thread-scratch` on the same META fields. Linux x86-64 and AArch64 also compare
+  B34 with the shipped `ampk_view_scratch` allocator and run native pool and tensor boundary checks.
+  The three scratch inputs exercise rounding up and preserving an already-aligned 3,072-byte request.
   With Clang and `ld.lld`, the gate compares B13 offsets with live `ampk_op_elem` KV writes and evaluates
   `i8mmPathStack` using conservative frame sizes from Clang's AArch64 `-fstack-usage` reports.
   These LLVM checks are mandatory in `lean-verify` CI and with `MLM_REQUIRE_NATIVE=1`. They cover the
@@ -165,12 +170,12 @@ All CPU tiers match `lib/ml_mobile/ref_*.aln` bit-for-bit on successful calls.
     53 boundary cases in Pure Alien and Lean. The probe checks blank suppression across a byte boundary and
     distinguishes valid BPE ranks from a synthetic full-width load. With Clang and `ld.lld`, it rejects 28
     native faults and one re-extracted sampler fault. It does not verify floating-point arithmetic.
-  - [Vision proofs](../../../bench/verify/ml_mobile/MlMobileVisionProofs.lean) import `MlMobileVisionContracts`
-    and its typed prelude to prove signed resize rounding and tensor bounds.
+  - [Vision proofs](../../../bench/verify/ml_mobile/MlMobileVisionTypedProofs.lean) use the typed extract to prove
+    signed resize rounding and tensor bounds. Linux x86-64 replay rejects 30 native faults.
   - AArch64 and Wasm SIMD rows of at least 4 bytes use C `vi_vrow4_simd`, outside the `ampk_vis_e10_vrow` ring proof.
 - **Fail-closed gate (`make verify-ml-mobile`):** Requires `lean`, checks byte-exact extraction freshness and
-  verifies `0 sorry` (zero skipped proof steps inside Lean). Across 10 files it audits 131 public theorems
-  (178 total including private helpers) against the [manifest](../../../bench/verify/ml_mobile/theorems.txt)
+  verifies `0 sorry` (zero skipped proof steps inside Lean). Across 10 files it audits 132 public theorems
+  (179 total including private helpers) against the [manifest](../../../bench/verify/ml_mobile/theorems.txt)
   with `run_verify.aln --verify-acr-file`. Linux x86-64 requires native vision replay with the
   [Pure Alien ELF linker](../../../bench/alien_os/uk_web/uk_elf_link.aln).
 - **Tests (`tests/ml_mobile/run_ml_mobile_tests.aln`, `--fast`/`--full`, parallel):**

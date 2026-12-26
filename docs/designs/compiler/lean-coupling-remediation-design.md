@@ -1535,7 +1535,7 @@ without charging their lines to the decision totals. Apply the removal transacti
   `run_os_typed_verify.aln`, `verify-os`, `verify-os-typed-extract` and the formal runner's native and Lean jobs.
   Keep any independently useful verifier fixture explicitly test-only, not a production extraction.
 - **Mobile ML owner, Waves B and C2:** `MlMobile{Layout,Quant}TypedExtracted.lean` and
-  `MlMobilePlanContracts.lean` come from `bench/verify/ml_mobile/verify_{layout,plan,quant}.aln`, with zero
+  `MlMobilePlanTypedExtracted.lean` come from `bench/verify/ml_mobile/verify_{layout,plan,quant}.aln`, with zero
   production callers. In B demonstrate actual allocator, planning and quantization callers using the extracted
   decisions, with live kills, or default to retirement in C2. No dummy calls. Test real offsets, overlap,
   scratch limits and KV and scale indices against widened arithmetic under `test-ml-mobile`; catch one-past-end
