@@ -1033,10 +1033,18 @@ at 6))got 0)))))(sys-void close afd)($x14(or(== pg 4096)(== pg 16384)(== pg 6553
         ;; Pre-expand the kernel fd table once while single-threaded so live multi-worker TCP/HTTP traffic
         ;; never hits ~250ms kernel expand_fdtable stalls at 64/128/256 fds. Best-effort (no-op if RLIMIT_NOFILE < 513).
         (let ((tfd i64 (sys fcntl 0 1030 512))) (if (>= tfd 0) (sys-void close tfd)))
-        (let* ((ncpu i64 (call "rt_w2p_count_online_cpus"))
-               (ncpu_al i64 (call "rt_w2p_count_allowed_cpus"))
-               ;; Leave 0 (unknown) when /proc/thread-self/status is unavailable (e.g. Apple); otherwise min(allowed, online).
-               (ncpu_eff i64 (if (<= ncpu_al 0) 0 (if (and (> ncpu 0) (< ncpu ncpu_al)) ncpu ncpu_al)))
+        (let ((ncpu i64 0) (ncpu_al i64 0))
+          (impl
+            (apple
+              (let ((np i64 (call "rt_pal_online_cpus")))
+                (set! ncpu (if (> np 0) np 4))
+                (set! ncpu_al np)))
+            (portable
+              (set! ncpu (call "rt_w2p_count_online_cpus"))
+              (set! ncpu_al (call "rt_w2p_count_allowed_cpus"))))
+          (let* (;; Leave ncpu_eff = 0 (unknown) when the OS CPU probe fails (Apple sysconf <= 0 or unavailable
+                 ;; /proc/thread-self/status on Linux); otherwise min(allowed, online).
+                 (ncpu_eff i64 (if (<= ncpu_al 0) 0 (if (and (> ncpu 0) (< ncpu ncpu_al)) ncpu ncpu_al)))
                (def_w i64 (if (> ncpu_eff 0) (if (> ncpu_eff 4) 4 ncpu_eff) (if (<= ncpu 0) 1 (if (> ncpu 4) 4 ncpu))))
                (sim_seed i64 (call "rt_acr_parse_sim_seed"))
                (nw_env i64 (call "rt_acr_parse_env_u64" (val->i64 (data "acr_d_env_workers")) 18 def_w 1 256))
@@ -1122,7 +1130,7 @@ at 6))got 0)))))(sys-void close afd)($x14(or(== pg 4096)(== pg 16384)(== pg 6553
           (@gsr "acr_guard_bytes" guard_bytes)
           (@gsr "acr_max_live" max_live)
           (call "rt_acr_ensure_max_mbox")
-          ,(xa-acr-rt-sched-startup-workers))))))
+          ,(xa-acr-rt-sched-startup-workers)))))))
 
 ;; Emit heap reclamation and actor exception handling.
 (def- xa-acr-rt-sched-actor-catch ()

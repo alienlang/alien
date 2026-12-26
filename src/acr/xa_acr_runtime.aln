@@ -506,7 +506,7 @@ kept)($x12 kept($x45(+ stc 126480)0($x6(+ stc 126512)0)))(ret requeued now)))"))
             ;; The deterministic simulator batches initial main-thread spawns. Its first blocking
             ;; wait releases the sole scheduler worker after the whole ready set exists.
             (call-void "rt_acr_sim_release")
-            ;; Native main spins up to 4096 probes when spare CPUs exist (nw < allowed CPUs or unknown/non-Linux).
+            ;; Native main spins up to 4096 probes when spare CPUs exist (nw < allowed CPUs or unknown).
             ;; Under oversubscription (nw >= allowed CPUs): park immediately if awake workers already fill all
             ;; allowed CPUs; while at least one worker is asleep, spin briefly (128 probes) by default so
             ;; long parallel barriers never starve co-located shards, and adaptively widen to 4096 probes (with
