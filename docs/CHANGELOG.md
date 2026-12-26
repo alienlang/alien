@@ -6,6 +6,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- `alien-link --prebuild-stdlib`: include `internal_util.aln` so `sjson` stdlib caches prebuild with zero misses on first strict build.
 - DLPack tensor and argument validation and output overlap planning in the ML runtime now run on native 64-bit words in
   Typed Alien-S (`ext/ml/kernels/rt_w7_dlpack_leaves.aln`) with bounds-checked shape and stride reads. Planning 16 or more
   disjoint buffers takes 0.20x to 0.40x the time, and checking two or more plan arguments 0.56x to 0.73x.

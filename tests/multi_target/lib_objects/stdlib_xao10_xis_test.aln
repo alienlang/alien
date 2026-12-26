@@ -1917,6 +1917,23 @@
       (cat "dt=" (at (at dt 1) 1) " rt=" (at rt 2) " l2=" (str (jint jt "stdlib_units_layer2_bypass"))
            " dt0=" (at (at dt0 1) 1) " rt0=" (at rt0 2) " l20=" (str (jint jt0 "stdlib_units_layer2_bypass"))) f2)))
 
+;; A0: `alien-link --prebuild-stdlib` (`make stdlib-cache`) lists every import of its modules, so a first sjson + crypto
+;; build finds each unit prebuilt. The cache key is a private file outside the store, never the caller's own key.
+(def- test-a0-prebuild ((alien str) (tmp str) (fail i64)) -> i64 (!io !fs !exec)
+  (let* ((st (cat tmp "/a0_store")) (src (cat tmp "/a0_app.aln")) (kd (cat tmp "/a0_key")) (_m (and (mkdir700 st) (mkdir700 kd)))
+         (env (list "/usr/bin/env" (cat "ALIEN_XAO_KEY_FILE=" kd "/xao.key")))
+         (_w (write-txt src "(import sjson :as j)\n(import crypto :as c)\n(def xa-cli-main () -> i64 (!io) (print (c/sha256-hex (j/encode (cdr (j/decode \"[1,2]\"))))) 0)\n"))
+         (rp (sh/exec-cmd (append env (list "build/alien-link" "--prebuild-stdlib" "--stdlib-cache" st "--stdlib-root" "lib"
+                                            "--compiler" "build/alien-compiler" "--cli-bin" alien "-O2")) ""))
+         (rb (sh/exec-cmd (append env (list alien "--lib-dir" "lib" "--file" src "-O2" "--stdlib-cache" st "--stdlib-cache-strict"
+                                            "--json" "--bin" (cat tmp "/a0.elf"))) ""))
+         (jm (parse-json-obj (at rb 1))) (total (jint jm "stdlib_units_total")))
+    (chk-full-detail (and (fx= (at rp 0) 0) (fx= (at rb 0) 0) (fx> total 0)
+                          (fx= (jint jm "stdlib_units_miss") 0) (fx= (jint jm "stdlib_units_hit") total)
+                          (sh/file-p (cat kd "/xao.key")))
+      "A0: --prebuild-stdlib succeeds and the first sjson + crypto build has zero stdlib misses over a positive unit count"
+      (cat "prebuild rc=" (str (at rp 0)) " " (at rp 2) " build=" (at rb 1) (at rb 2)) fail)))
+
 ;; Entry point running Groups A..H inside an isolated private mode-0700 scratch directory.
 (def xa-cli-main () -> i64 (!io !fs !exec)
   (let* ((alien "build/alien")
@@ -1926,7 +1943,8 @@
     (if (not (and (mkdir700 tmp) (mkdir700 store)))
       (progn (print "FAIL: cannot create private temp dir") 1)
       (let* ((_h1 (print "=== T3 Group A: Positive Hit, Shaking, Total .xis, GC Witness, Golden & AArch64 ==="))
-             (f1 (test-a1-positive-sjson-crypto alien tmp store 0))
+             (f0 (test-a0-prebuild alien tmp 0))
+             (f1 (test-a1-positive-sjson-crypto alien tmp store f0))
              (f2 (test-a2-diamond-init alien tmp f1))
              (f3 (test-a3-a4-xis-semantics alien tmp f2))
              (f4 (test-a5-a6-exports-and-gc alien tmp store f3))
