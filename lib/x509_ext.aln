@@ -376,7 +376,8 @@
         (ku-bits-loop s vs width (fx+ i 1) (if (fx= bit 1) (fxor acc (fxshl 1 i)) acc)))))
 
   ;; Parse KeyUsage (OID 2.5.29.15) into the mask of its 9 defined bits. Untrimmed trailing zero bits are accepted because
-  ;; public roots carry them. Bits past the 9th are ignored, as in OpenSSL: they never satisfy a usage check.
+  ;; public roots carry them. Bits past the 9th are ignored and never satisfy a usage check; a value that sets no defined
+  ;; bit is rejected (OpenSSL accepts one that sets only undefined bits).
   (def- parse-key-usage ((raw str)) -> (r/Result i64 str)
     (match (read-exact-tlv raw 0 (len raw))
       ((r/Err e) (r/Err e))
