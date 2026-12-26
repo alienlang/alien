@@ -11,11 +11,11 @@
   (def- imin ((x i64) (y i64)) -> i64 (if (fx< x y) x y))
   ;; Larger of two fixnums.
   (def- imax ((x i64) (y i64)) -> i64 (if (fx> x y) x y))
-  ;; @opt-hot Copies src[i..n) into dst[i..n) in place.
-  (def- copy-i32 ((src i32-vec) (i i64) (n i64) (dst !i32-vec)) -> !i32-vec
-    (if (fx>= i n) dst (copy-i32 src (fx+ i 1) n (i32-vec-set dst i (i32-vec-ref src i)))))
+  ;; @opt-hot Copies src[i..n) into dst[i..n) in place (dst at param 0 -> __pwf).
+  (def- copy-i32 ((dst !i32-vec) (src i32-vec) (i i64) (n i64)) -> !i32-vec
+    (if (fx>= i n) dst (copy-i32 (i32-vec-set dst i (i32-vec-ref src i)) src (fx+ i 1) n)))
   ;; Doubles flat !i32-vec v preserving [0..used).
-  (def- grow-i32 ((v !i32-vec) (used i64) (ncap i64)) -> !i32-vec (copy-i32 v 0 used (i32-vec-make ncap 0)))
+  (def- grow-i32 ((v !i32-vec) (used i64) (ncap i64)) -> !i32-vec (copy-i32 (i32-vec-make ncap 0) v 0 used))
   ;; @opt-hot Byte tail for scan-offs-fast when fewer than 8 bytes remain (5 params, offs at param 0 -> __pwf).
   (def- scan-offs-tail ((offs !i32-vec) (s str) (p i64) (idx i64) (stop i64)) -> !i32-vec
     (let ((n (len s)))
@@ -198,21 +198,21 @@
         (i32-vec-set (i32-vec-set ht2 off ref) (fx+ off 1) h)
         (rehash-ins ht2 mask2 (fxand (fx+ slot 1) mask2) ref h))))
 
-  ;; @opt-hot Copies all non-empty entries from ht[0..2*cap) into ht2[0..4*cap) without rehashing bytes.
-  (def- rehash-loop ((ht i32-vec) (i i64) (cap i64) (ht2 !i32-vec) (mask2 i64)) -> !i32-vec
+  ;; @opt-hot Copies all non-empty entries from ht[0..2*cap) into ht2[0..4*cap) without rehashing bytes (ht2 at param 0 -> __pwf).
+  (def- rehash-loop ((ht2 !i32-vec) (ht i32-vec) (i i64) (cap i64) (mask2 i64)) -> !i32-vec
     (if (fx>= i cap)
       ht2
       (let* ((off (fxshl i 1))
              (ref (i32-vec-ref ht off)))
         (if (fx= ref 0)
-          (rehash-loop ht (fx+ i 1) cap ht2 mask2)
+          (rehash-loop ht2 ht (fx+ i 1) cap mask2)
           (let ((h (i32-vec-ref ht (fx+ off 1))))
-            (rehash-loop ht (fx+ i 1) cap (rehash-ins ht2 mask2 (fxand h mask2) ref h) mask2))))))
+            (rehash-loop (rehash-ins ht2 mask2 (fxand h mask2) ref h) ht (fx+ i 1) cap mask2))))))
 
   ;; Doubles open-addressed hash table ht from cap to 2*cap slots.
   (def- rehash-ht ((ht i32-vec) (cap i64)) -> !i32-vec
     (let ((ncap (fxshl cap 1)))
-      (rehash-loop ht 0 cap (i32-vec-make (fxshl ncap 1) 0) (fx- ncap 1))))
+      (rehash-loop (i32-vec-make (fxshl ncap 1) 0) ht 0 cap (fx- ncap 1))))
 
   ;; Longest linear-probe chain the fast interner walks before falling back to the HAMT interner.
   (def- probe-cap () -> i64 64)
@@ -282,7 +282,7 @@
     (let ((cap (fxshr (i32-vec-len ht) 1)))
       (cond
         ((fx>= i na)
-         (intern-b-fast a oa na (sideb-b sb) (sideb-ob sb) (sideb-nb sb) 0 0 next ht cap 0 ids))
+         (intern-b-fast ids ht a oa na (sideb-b sb) (sideb-ob sb) (sideb-nb sb) 0 0 next cap 0))
         ((fx>= (fxshl next 1) cap)
          (intern-a-fast ids (rehash-ht ht cap) a oa na i pa next sb))
         (t
@@ -314,29 +314,27 @@
                       (intern-a-fast (i32-vec-set ids i (i32-vec-ref ids (fx- ref 1)))
                                      ht a oa na (fx+ i 1) ea next sb))))))))))))
 
-  ;; Counts matched lines oa[ai..ailim) whose end offset <= pe and copies ids[ai..] into ids[na+j..] in one register loop.
-  (def- copy-ids-match ((oa i32-vec) (ids !i32-vec) (j i64) (jlim i64) (na i64) (ai i64) (pe i64)) -> !i32-vec
+  ;; Counts matched lines oa[ai..ailim) whose end offset <= pe and copies ids[ai..] into ids[na+j..] (ids at param 0 -> __pwf).
+  (def- copy-ids-match ((ids !i32-vec) (oa i32-vec) (j i64) (jlim i64) (na i64) (ai i64) (pe i64)) -> !i32-vec
     (if (and (fx< j jlim) (fx<= (i32-vec-ref oa (fx+ ai 1)) pe))
-      (copy-ids-match oa (i32-vec-set ids (fx+ na j) (i32-vec-ref ids ai)) (fx+ j 1) jlim na (fx+ ai 1) pe)
+      (copy-ids-match (i32-vec-set ids (fx+ na j) (i32-vec-ref ids ai)) oa (fx+ j 1) jlim na (fx+ ai 1) pe)
       (i32-vec-set ids (fx- (i32-vec-len ids) 1) j)))
 
   ;; Advances one matched multi-line run starting at (j1, ai1) via match-bytes-u64 + copy-ids-match; stores jend at ids[na+nb].
-  (def- bulk-match-b ((a str) (oa i32-vec) (na i64) (b str) (nb i64) (j1 i64) (ai1 i64)
-                      (ea i64) (eb i64) (ids0 !i32-vec)) -> !i32-vec
+  (def- bulk-match-b ((ids0 !i32-vec) (a str) (oa i32-vec) (na i64) (b str) (nb i64) (j1 i64) (ai1 i64)
+                      (ea i64) (eb i64)) -> !i32-vec
     (let* ((lim (fx+ ea (imin (fx- (len a) ea) (fx- (len b) eb))))
            (pe (match-bytes-u64 a ea b eb (fx- lim 8) lim))
            (ai-cap (if (or (fx= (byte a (fx- (len a) 1)) 10) (fx= (fx+ (len a) (fx- eb ea)) (len b)))
                      na (fx- na 1)))
            (jlim (imin nb (fx+ j1 (fx- ai-cap ai1)))))
       (if (and (fx< ai1 ai-cap) (fx<= (i32-vec-ref oa (fx+ ai1 1)) pe))
-        (copy-ids-match oa ids0 j1 jlim na ai1 pe)
+        (copy-ids-match ids0 oa j1 jlim na ai1 pe)
         (i32-vec-set ids0 (fx+ na nb) j1))))
 
-  ;; Strictly self-tail-recursive side-b interner returning single i32-vec ids (zero pair-return IPA clone bloat,
-  ;; O(1) Wasm32 stack, full 61-bit j/next/align): packs consecutive match streak (0..2) in the guaranteed-zero low
-  ;; 3 bits of power-of-2 table capacity cs (cap = cs & -8 >= 16), delegating to bulk-match-b when streak >= 2 & nb >= 64.
-  (def- intern-b-fast ((a str) (oa i32-vec) (na i64) (b str) (ob i32-vec) (nb i64)
-                       (j i64) (pb i64) (next i64) (ht !i32-vec) (cs i64) (align i64) (ids !i32-vec)) -> i32-vec
+  ;; Strictly self-tail-recursive side-b interner with ids at param 0 (__pwf!) returning single i32-vec ids.
+  (def- intern-b-fast ((ids !i32-vec) (ht !i32-vec) (a str) (oa i32-vec) (na i64) (b str) (ob i32-vec) (nb i64)
+                       (j i64) (pb i64) (next i64) (cs i64) (align i64)) -> i32-vec
     (if (fx>= j nb)
       (i32-vec-set ids (fx+ na nb) next)
       (let* ((eb (i32-vec-ref ob (fx+ j 1)))
@@ -352,12 +350,12 @@
                   (j1 (fx+ j 1))
                   (ai1 (fx+ ai 1)))
              (if (and (fx>= (fxand cs 7) 2) (fx>= wb 8) (fx>= nb 64) (fx< j1 nb) (fx< ai1 na))
-               (let* (((ids1 !i32-vec) (bulk-match-b a oa na b nb j1 ai1 (i32-vec-ref oa ai1) eb ids0))
+               (let* (((ids1 !i32-vec) (bulk-match-b ids0 a oa na b nb j1 ai1 (i32-vec-ref oa ai1) eb))
                       (jend (i32-vec-ref ids1 (fx+ na nb))))
-                 (intern-b-fast a oa na b ob nb jend (i32-vec-ref ob jend) next ht cap align ids1))
-               (intern-b-fast a oa na b ob nb j1 eb next ht (if (fx< (fxand cs 7) 2) (fx+ cs 1) cs) align ids0))))
+                 (intern-b-fast ids1 ht a oa na b ob nb jend (i32-vec-ref ob jend) next cap align))
+               (intern-b-fast ids0 ht a oa na b ob nb j1 eb next (if (fx< (fxand cs 7) 2) (fx+ cs 1) cs) align))))
           ((fx>= (fxshl next 1) cap)
-           (intern-b-fast a oa na b ob nb j pb next (rehash-ht ht cap) (fxshl cap 1) align ids))
+           (intern-b-fast ids (rehash-ht ht cap) a oa na b ob nb j pb next (fxshl cap 1) align))
           (t
            (let* ((mask (fx- cap 1))
                   (h (hash-range b pb wb))
@@ -372,14 +370,14 @@
                (i32-vec-set ids 0 -1)
                (let* ((off (fxshl slot 1)) (ref (i32-vec-ref ht off)))
                  (if (fx= ref 0)
-                   (intern-b-fast a oa na b ob nb (fx+ j 1) eb (fx+ next 1)
-                                  (i32-vec-set (i32-vec-set ht off (fx- 0 (fx+ j 1))) (fx+ off 1) h) cap align
-                                  (i32-vec-set ids (fx+ na j) next))
+                   (intern-b-fast (i32-vec-set ids (fx+ na j) next)
+                                  (i32-vec-set (i32-vec-set ht off (fx- 0 (fx+ j 1))) (fx+ off 1) h)
+                                  a oa na b ob nb (fx+ j 1) eb (fx+ next 1) cap align)
                    (let ((id (if (fx> ref 0) (i32-vec-ref ids (fx- ref 1))
                                (i32-vec-ref ids (fx+ na (fx- (fx- 0 ref) 1)))))
                          (al1 (if (fx> ref 0) (fx- (fx- ref 1) j) align)))
-                     (intern-b-fast a oa na b ob nb (fx+ j 1) eb next ht cap al1
-                                    (i32-vec-set ids (fx+ na j) id))))))))))))
+                     (intern-b-fast (i32-vec-set ids (fx+ na j) id) ht
+                                    a oa na b ob nb (fx+ j 1) eb next cap al1)))))))))))
 
   ;; Lines [i..n) of s as substrings (cold fallback input for the HAMT interner).
   (def- offs-lines ((s str) (offs i32-vec) (i i64) (n i64) (dst (!vec str))) -> (vec str)
@@ -407,13 +405,13 @@
        (same-run mk na nb (fx+ i 1) (fx+ j 1) (fx+ k 1)))
       (t k)))
 
-  ;; @opt-hot Collects change boxes [x0, x1, y0, y1] into flat !i32-vec chs; returns (values chs count-boxes).
-  (def- marks-to-chs ((mk u8-vec) (na i64) (nb i64) (i i64) (j i64) (chs !i32-vec) (n4 i64)) -> (values i32-vec i64)
+  ;; @opt-hot Collects change boxes [x0, x1, y0, y1] into flat !i32-vec chs (chs at param 0 -> __pwf); returns (values chs count-boxes).
+  (def- marks-to-chs ((chs !i32-vec) (mk u8-vec) (na i64) (nb i64) (i i64) (j i64) (n4 i64)) -> (values i32-vec i64)
     (cond
       ((and (fx>= i na) (fx>= j nb)) (values chs (fxshr n4 2)))
       ((and (fx< i na) (fx< j nb) (fx= (u8-vec-ref mk (fx+ 1 i)) 0) (fx= (u8-vec-ref mk (fx+ (fx+ na 3) j)) 0))
        (let ((k (same-run mk na nb (fx+ i 1) (fx+ j 1) 1)))
-         (marks-to-chs mk na nb (fx+ i k) (fx+ j k) chs n4)))
+         (marks-to-chs chs mk na nb (fx+ i k) (fx+ j k) n4)))
       (t
        (let* ((ei (if (and (fx< i na) (fx= (u8-vec-ref mk (fx+ 1 i)) 1)) (run-end mk 1 (fx+ i 1) na) i))
               (ej (if (and (fx< j nb) (fx= (u8-vec-ref mk (fx+ (fx+ na 3) j)) 1))
@@ -424,7 +422,7 @@
               ((c1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set c0 n4 i) (fx+ n4 1) ei)
                                                        (fx+ n4 2) j)
                                           (fx+ n4 3) ej)))
-         (marks-to-chs mk na nb ei ej c1 (fx+ n4 4))))))
+         (marks-to-chs c1 mk na nb ei ej (fx+ n4 4))))))
 
   ;; Decimal digit count of non-negative integer n.
   (def- dec-len ((n i64)) -> i64
@@ -520,7 +518,7 @@
   ;; Renders shifted marks m2 directly into a unified diff string using zero-copy slices of a and b.
   (def- render-fast ((a str) (oa i32-vec) (na i64) (b str) (ob i32-vec) (nb i64) (m2 u8-vec)
                      (ctx i64) (cap i64) (old-label str) (new-label str)) -> (res/Result str str)
-    (bind ((chs i32-vec) (nch i64)) (marks-to-chs m2 na nb 0 0 (i32-vec-make 256 0) 0)
+    (bind ((chs i32-vec) (nch i64)) (marks-to-chs (i32-vec-make 256 0) m2 na nb 0 0 0)
       (if (fx= nch 0) (res/Ok "")
         (let* ((c (imin (imax ctx 0) 1073741824)) (gap (fx+ (fxshl c 1) 1))
                (anl (and (fx> na 0) (fx= (byte a (fx- (len a) 1)) 10)))
