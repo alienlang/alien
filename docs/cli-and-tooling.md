@@ -196,7 +196,9 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   long-prefix and multi-turn Radix KV benchmark suite
   ([`tests/ml/serve/bench_radix_multiturn_test.aln`](../tests/ml/serve/bench_radix_multiturn_test.aln)), the AlienServe-Scale
   TP=2 `ar_cutoff_bytes` calibration suite
-  ([`tests/ml/serve_scale/calibrate_ar_cutoff_test.aln`](../tests/ml/serve_scale/calibrate_ar_cutoff_test.aln)), and the ACR
+  ([`tests/ml/serve_scale/calibrate_ar_cutoff_test.aln`](../tests/ml/serve_scale/calibrate_ar_cutoff_test.aln)), the structured JSON
+  benchmark runner against a mock server
+  ([`tests/ml/serve/bench_fsm_structured_test.aln`](../tests/ml/serve/bench_fsm_structured_test.aln)), and the ACR
   HTTP / SSE E2E suite
   ([`tests/ml/llm/alien_serve_e2e_test.aln`](../tests/ml/llm/alien_serve_e2e_test.aln), which builds
   `make -C ext/ml/serve server` and drives the real server linked against `libalien_serve_cuda.a`). It also runs the

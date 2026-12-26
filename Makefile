@@ -1407,6 +1407,7 @@ test-ml-serve: build/alien build/alien-run build/alien-ir-verify $(ML_DLPACK_LIV
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir bench/ml/serve --lib-dir tests/ml/serve tests/ml/serve/bench_spec_decode_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir bench/ml/serve --lib-dir tests/ml/serve tests/ml/serve/bench_harness_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir bench/ml/embed --lib-dir tests/ml/embed tests/ml/embed/gen_corpora_test.aln
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir bench/ml/serve --lib-dir tests/ml/serve tests/ml/serve/bench_fsm_structured_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir bench/ml/serve --lib-dir tests/ml/serve tests/ml/serve/bench_radix_multiturn_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); \
 	if [ -n "$(DARWIN_HOST)" ]; then \

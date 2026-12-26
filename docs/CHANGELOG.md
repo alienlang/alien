@@ -83,6 +83,9 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - The AlienTrain ABBA and PyTorch references now share one Alien lookup for GPU architecture and dense BF16/FP8
   peaks, without guessing peaks for unknown GPUs. The PyTorch training reference resolves specs before warmup and
   can still use an explicit BF16 peak when the helper is unavailable.
+- The [structured JSON benchmark](ml-serve.md) for AlienServe is now pure Alien and needs no Python. It rejects truncated
+  streams and duplicate JSON keys, and tracks and stops server process trees via `/proc` even if the benchmark itself is
+  killed.
 - Ported the AlienGames G1/G2A benchmark harness ([`bench/games/bench_w4.aln`](../bench/games/bench_w4.aln)) to pure
   Alien with a `--caps none` core (`bench_w4_core.aln`), linear-time selection, exact binary64 rounding, and signed
   zeros kept apart across the worker wire so `+0` and `-0` don't pass as one checksum. The runner reuses the shared
