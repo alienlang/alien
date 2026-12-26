@@ -352,7 +352,10 @@
       (list "bench/verify/arrow_ipc_checked/ArrowIpcCheckedProof.lean"))
     (suite-entry "mysql-checked" "roots" "typed" (list "bench/verify/mysql_checked/MysqlCheckedExtracted.lean")
       (list "lib/checked_mods/mysql_checked.aln" "bench/verify/mysql_checked/mysql_roots.txt")
-      (list "bench/verify/mysql_checked/MysqlCheckedProof.lean"))))
+      (list "bench/verify/mysql_checked/MysqlCheckedProof.lean"))
+    (suite-entry "kafka-checked" "roots" "typed" (list "bench/verify/kafka_checked/KafkaCheckedExtracted.lean")
+      (list "lib/checked_mods/kafka_checked.aln" "bench/verify/kafka_checked/kafka_roots.txt")
+      (list "bench/verify/kafka_checked/KafkaCheckedProof.lean"))))
 
 ;; Watched source and caller paths for MediaExtracted + structural caller drift checks.
 (def- media-watched-paths () -> (list str)

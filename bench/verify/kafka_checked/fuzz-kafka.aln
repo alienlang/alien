@@ -1,0 +1,182 @@
+#!/usr/bin/env alien-run
+;;; Deterministic Apache Kafka wire + RecordBatch v2 property fuzz (500K) and raw sweep (10K).
+(import kafka_checked :as k)
+
+;; Nonzero xorshift32 PRNG step.
+(def- draw ((s i64)) -> i64
+  (let* ((a (fxxor s (fxand (fxshl s 13) 4294967295))) (b (fxxor a (fxshr a 17))))
+    (fxxor b (fxand (fxshl b 5) 4294967295))))
+
+;; Fill a byte vector with pseudorandom bytes.
+(def- rand-bytes ((b !u8-vec) (n i64) (s i64)) -> !u8-vec
+  (if (<= n 0) b (rand-bytes (u8-vec-set b (- n 1) (fxshr s 24)) (- n 1) (draw s))))
+
+;; Fill a byte vector with printable ASCII [65..90].
+(def- ascii-bytes ((b !u8-vec) (n i64) (s i64)) -> !u8-vec
+  (if (<= n 0) b (ascii-bytes (u8-vec-set b (- n 1) (+ 65 (mod (fxshr s 16) 26))) (- n 1) (draw s))))
+
+;; Copy src into dst starting at p.
+(def- copy-at ((dst !u8-vec) (p i64) (src &u8-vec) (i i64)) -> !u8-vec
+  (if (>= i (u8-vec-len src)) dst
+    (copy-at (u8-vec-set dst p (u8-vec-ref src i)) (+ p 1) src (+ i 1))))
+
+;; Concatenate two byte vectors.
+(def- cat2 ((a &u8-vec) (b &u8-vec)) -> !u8-vec
+  (let ((na (u8-vec-len a)) (nb (u8-vec-len b)))
+    (copy-at (copy-at (u8-vec-make (+ na nb) 0) 0 a 0) na b 0)))
+
+;; Validate single encoded frame, check metadata slots, canary, and 1-byte truncation rejection.
+(def- accept-frame ((b &u8-vec) (fl i64) (lk i64) (lc i64) (tags i64) (la i64)) -> bool
+  (let* ((n (u8-vec-len b))
+         ((m !i64-vec) (k/kafka-validate-into b 0 n fl n 1 n (i64-vec-make 9 77))))
+    (and (> n 4) (= (k/kafka-meta-rc m) 0) (= (i64-vec-ref m 1) 1) (= (i64-vec-ref m 2) n)
+         (= (i64-vec-ref m 3) lk) (= (i64-vec-ref m 4) lc) (= (i64-vec-ref m 5) tags)
+         (= (i64-vec-ref m 6) la) (= (i64-vec-ref m 8) 77)
+         (= (k/kafka-validate b 0 n fl n 1 n) 0)
+         (< (k/kafka-validate b 0 (- n 1) fl n 1 n) 0))))
+
+;; Verify atomic rollback on a failing stream: exact rc < 0, slots 1..7 zeroed, canary intact.
+(def- assert-rollback ((b &u8-vec) (fl i64) (mf i64) (mfs i64) (want i64)) -> bool
+  (let* ((n (u8-vec-len b))
+         ((m !i64-vec) (k/kafka-validate-into b 0 n fl mf mfs n (i64-vec-make 9 66))))
+    (and (= (k/kafka-meta-rc m) want) (= (i64-vec-ref m 1) 0) (= (i64-vec-ref m 2) 0)
+         (= (i64-vec-ref m 3) 0) (= (i64-vec-ref m 4) 0) (= (i64-vec-ref m 5) 0)
+         (= (i64-vec-ref m 6) 0) (= (i64-vec-ref m 7) 0) (= (i64-vec-ref m 8) 66))))
+
+;; Build a valid 2-tag TAG_BUFFER with strictly increasing tag IDs (t0 < t1).
+(def- two-tags ((t0 i64) (t1 i64) (v i64)) -> !u8-vec
+  (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 6 0) 0 2) 1 t0) 2 1) 3 v) 4 t1))
+
+;; Exercise RequestHeader v0/v1/v2 and ResponseHeader v0/v1 roundtrips and multi-frame rollback.
+(def- hdr-scenario ((bucket i64) (x i64) (y i64) (z i64)) -> bool
+  (let* ((ak (mod x 23)) (av (mod y 16)) (cid (- (mod z 2000000) 1000000))
+         (clen (mod x 12)) ((cid-b !u8-vec) (ascii-bytes (u8-vec-make clen 0) clen (draw y)))
+         ((empty !u8-vec) (u8-vec-make 0 0)) ((t0 !u8-vec) (u8-vec-make 1 0))
+         (id0 (mod x 30)) (id1 (+ id0 (+ 1 (mod y 30))))
+         ((t2 !u8-vec) (two-tags id0 id1 (fxand z 255))))
+    (case bucket
+      (0 (accept-frame (k/kafka-encode-request-header 0 ak av cid nil empty empty) 2 ak cid 0 0))
+      (1 (accept-frame (k/kafka-encode-request-header 1 ak av cid t cid-b empty) 6 ak cid 0 1))
+      (2 (accept-frame (k/kafka-encode-request-header 1 ak av cid nil empty empty) 6 ak cid 0 1))
+      (3 (accept-frame (k/kafka-encode-request-header 2 ak av cid t cid-b t0) 10 ak cid 0 2))
+      (4 (accept-frame (k/kafka-encode-request-header 2 ak av cid nil empty t2) 10 ak cid 2 2))
+      (5 (accept-frame (k/kafka-encode-response-header 0 cid empty) 3 -1 cid 0 0))
+      (6 (accept-frame (k/kafka-encode-response-header 1 cid t2) 7 -1 cid 2 1))
+      (7 (let* (((f1 !u8-vec) (k/kafka-encode-request-header 2 ak av cid t cid-b t0))
+                ((f2 !u8-vec) (k/kafka-encode-request-header 2 ak av (+ cid 1) nil empty t2))
+                ((s !u8-vec) (cat2 f1 f2)) (n (u8-vec-len s))
+                ((m !i64-vec) (k/kafka-validate-into s 0 n 10 n 2 n (i64-vec-make 9 44))))
+           (and (= (k/kafka-meta-rc m) 0) (= (i64-vec-ref m 1) 2) (= (i64-vec-ref m 2) n)
+                (= (i64-vec-ref m 5) 2) (= (i64-vec-ref m 8) 44))))
+      (8 (let* (((f1 !u8-vec) (k/kafka-encode-request-header 1 ak av cid t cid-b empty))
+                ((bad !u8-vec) (u8-vec-set (k/kafka-encode-request-header 1 ak av cid t cid-b empty) 4 255)))
+           (assert-rollback (cat2 f1 bad) 6 1024 4 -7)))
+      (else (let* (((f1 !u8-vec) (k/kafka-encode-response-header 0 cid empty))
+                   ((f2 !u8-vec) (k/kafka-encode-response-header 0 (+ cid 1) empty)))
+              (assert-rollback (cat2 f1 f2) 3 1024 1 -11))))))
+
+;; Exercise RecordBatch v2 + Record v2 roundtrips, CRC-32C toggles, and strict fault injection.
+(def- batch-scenario ((bucket i64) (x i64) (y i64) (z i64)) -> bool
+  (let* ((kl (mod x 9)) (vl (mod y 13))
+         ((kb !u8-vec) (rand-bytes (u8-vec-make kl 0) kl (draw x)))
+         ((vb !u8-vec) (rand-bytes (u8-vec-make vl 0) vl (draw y)))
+         (td (- (mod z 200000) 100000)) (od (mod x 4))
+         ((r0 !u8-vec) (k/kafka-encode-record-v2 0 td 0 (= (fxand x 1) 1) (if (= (fxand x 1) 1) kb (u8-vec-make 0 0))
+                                                 (= (fxand y 1) 1) (if (= (fxand y 1) 1) vb (u8-vec-make 0 0))))
+         (bts (+ 1700000000000 (mod x 100000))) (mts (+ bts (mod y 1000)))
+         ((rb !u8-vec) (k/kafka-encode-record-batch-v2 (mod z 50000) (mod x 10) 0 od bts mts -1 -1 -1 1 r0))
+         (n (u8-vec-len rb)))
+    (case bucket
+      (10 (and (> n 61) (= (k/kafka-validate-batch rb 0 n 18) 0)
+               (= (k/kafka-validate-batch rb 0 (- n 1) 18) -8)))
+      (11 (let (((fr !u8-vec) (k/kafka-encode-frame rb 4096)))
+            (and (= (k/kafka-validate fr 0 (u8-vec-len fr) 50 4096 1 4096) 0)
+                 (assert-rollback (cat2 fr (k/kafka-encode-frame (u8-vec-set rb 22 8) 4096)) 50 4096 4 -9))))
+      (12 (let (((flipped !u8-vec) (u8-vec-set rb 22 (fxxor (u8-vec-ref rb 22) 8))))
+            (and (= (k/kafka-validate-batch flipped 0 n 18) -9)
+                 (= (k/kafka-validate-batch flipped 0 n 2) 0))))
+      (13 (= (k/kafka-validate-batch (u8-vec-set rb 16 (+ 3 (mod x 250))) 0 n 2) -8))
+      (14 (= (k/kafka-validate-batch (u8-vec-set rb 22 (+ 5 (mod x 3))) 0 n 0) -8))
+      (15 (let* ((rmask (* 128 (+ 1 (mod x 511))))
+                 ((r1 !u8-vec) (u8-vec-set rb 21 (fxand (fxshr rmask 8) 255)))
+                 ((res !u8-vec) (u8-vec-set r1 22 (fxand rmask 255))))
+            (and (= (k/kafka-validate-batch res 0 n 2) -8)
+                 (= (k/kafka-validate-batch res 0 n 0) 0))))
+      (16 (let* ((mode (mod x 3))
+                 (a (cond ((= mode 0) 32) ((= mode 1) 64) (t 8)))
+                 (hi (+ bts (+ 1 (mod y 500))))
+                 ((b2 !u8-vec) (k/kafka-encode-record-batch-v2 0 0 a 0 (if (= mode 0) bts hi) bts -1 -1 -1 0 (u8-vec-make 0 0))))
+            (= (k/kafka-validate-batch b2 0 (u8-vec-len b2) 18) 0)))
+      (17 (let* ((comp (+ 1 (mod x 4)))
+                 ((cb !u8-vec) (k/kafka-encode-record-batch-v2 0 0 comp 0 bts mts -1 -1 -1 1 (u8-vec-make (+ 1 (mod y 8)) 42))))
+            (= (k/kafka-validate-batch cb 0 (u8-vec-len cb) 18) 0)))
+      (else (let (((bad-attr !u8-vec) (u8-vec-set rb 62 (+ 1 (mod x 255)))))
+              (and (= (k/kafka-validate-batch bad-attr 0 n 2) -10)
+                   (= (k/kafka-validate-batch bad-attr 0 n 0) 0)))))))
+
+;; Exercise varint, zigzag, compact primitives, TAG_BUFFER faults, and API key helpers.
+(def- prim-scenario ((bucket i64) (x i64) (y i64) (z i64)) -> bool
+  (case bucket
+    (19 (let* ((u (fxand (+ (* x 257) y) 4294967295))
+               ((e !u8-vec) (k/kafka-encode-uvarint32 u)) (w (u8-vec-len e)))
+          (and (= w (k/kafka-uvarint32-size u)) (= (k/kafka-read-uvarint32 e 0 w) u))))
+    (20 (let* ((v (- (fxand (+ (* x 131) y) 4294967295) 2147483648))
+               ((e !u8-vec) (k/kafka-encode-varint32 v)) (w (u8-vec-len e))
+               (u (k/kafka-read-uvarint32 e 0 w)))
+          (and (>= u 0) (= (k/kafka-zigzag-decode u) v))))
+    (21 (let* ((v (- (* (- (mod x 65536) 32768) 1099511627) (mod y 1000000)))
+               ((e !u8-vec) (k/kafka-encode-varlong56 v)) (w (u8-vec-len e))
+               (u (k/kafka-read-uvarint56 e 0 w)))
+          (and (>= u 0) (= (k/kafka-zigzag-decode u) v))))
+    (22 (let* ((tid (mod x 100))
+               ((dup !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 5 0) 0 2) 1 tid) 3 tid)))
+          (= (k/kafka-validate-tag-buffer dup 0 5) -6)))
+    (23 (let* ((hi (+ 1 (mod x 100))) (lo (mod y hi))
+               ((ooo !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-make 5 0) 0 2) 1 hi) 3 lo)))
+          (= (k/kafka-validate-tag-buffer ooo 0 5) -6)))
+    (else (let* ((k0 (mod x 65)) (v0 (mod y 20))
+                 (rq (k/kafka-request-header-version k0 v0))
+                 (rh (k/kafka-response-header-version k0 v0)))
+            (if (k/kafka-api-known? k0)
+              (and (>= rq 0) (>= rh 0) (or (not (= k0 18)) (= rh 0)))
+              (and (= rq -1) (= rh -1)))))))
+
+;; Dispatch across 25 disjoint property buckets.
+(def- properties ((left i64) (s i64) (mask i64)) -> i64
+  (if (= left 0) mask
+    (let* ((bucket (mod s 25)) (x (draw s)) (y (draw x)) (z (draw y))
+           (ok (cond ((< bucket 10) (hdr-scenario bucket x y z))
+                     ((< bucket 19) (batch-scenario bucket x y z))
+                     (t (prim-scenario bucket x y z)))))
+      (if ok (properties (- left 1) (draw z) (fxor mask (fxshl 1 bucket)))
+        (error (cat "Kafka property violation: bucket=" (str bucket) " state=" (str s)))))))
+
+;; Arbitrary-byte robustness sweep (10K): zero overflow traps, exact atomic rollback, intact canary.
+(def- raw ((left i64) (s i64)) -> bool
+  (if (= left 0) t
+    (let* ((x (draw s)) (y (draw x)) (z (draw y)) (n (mod x 257)) (p (mod y 5)) (end (+ p n))
+           (fl (mod z 128)) (mf (+ 1 (mod x 128))) (mfs (mod y 9))
+           ((b !u8-vec) (rand-bytes (u8-vec-make (+ end 1) 0) (+ end 1) (draw z)))
+           ((m !i64-vec) (k/kafka-validate-into b p end fl mf mfs n (i64-vec-make 9 123)))
+           (rc (k/kafka-meta-rc m))
+           ((mb !i64-vec) (k/kafka-validate-batch-into b p end fl (i64-vec-make 9 123)))
+           (rcb (k/kafka-meta-rc mb))
+           (u32 (k/kafka-read-uvarint32 b p end)) (u56 (k/kafka-read-uvarint56 b p end))
+           (ok-stream (and (>= rc -11) (<= rc 0) (= rc (k/kafka-validate b p end fl mf mfs n))
+                           (= (i64-vec-ref m 8) 123)
+                           (if (< rc 0)
+                             (and (= (i64-vec-ref m 1) 0) (= (i64-vec-ref m 2) 0) (= (i64-vec-ref m 5) 0))
+                             (and (>= (i64-vec-ref m 1) 1) (<= (i64-vec-ref m 1) mfs) (= (i64-vec-ref m 2) n)))))
+           (ok-batch (and (>= rcb -10) (<= rcb 0) (= rcb (k/kafka-validate-batch b p end fl))
+                          (= (i64-vec-ref mb 8) 123)
+                          (or (= rcb 0) (and (= (i64-vec-ref mb 1) 0) (= (i64-vec-ref mb 2) 0))))))
+      (if (and ok-stream ok-batch (or (= u32 -4) (and (>= u32 0) (<= u32 4294967295)))
+               (or (= u56 -4) (and (>= u56 0) (<= u56 72057594037927935))))
+        (raw (- left 1) (draw (fxxor z 1431655765)))
+        (error (cat "Kafka raw violation: state=" (str s)))))))
+
+;; Production fuzz gate: 500,000 structured property cases (25/25 buckets) + 10,000 raw sweeps.
+(def xa-cli-main () -> i64 !io
+  (if (and (= (properties 500000 2463534242 0) 33554431) (raw 10000 401238965))
+    (progn (print "[PASS] Kafka: 500000 property iterations, 25/25 buckets, 10000 raw sweeps, 0 violations") 0)
+    (progn (print-err "[FAIL] Kafka fuzz coverage or invariant") 1)))

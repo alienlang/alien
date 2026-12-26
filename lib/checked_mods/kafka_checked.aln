@@ -1,0 +1,574 @@
+;;; Apache Kafka binary wire protocol and RecordBatch v2 (KIP-98 / KIP-482).
+;;; Clean-room methodology inspired by https://github.com/anthropics/rattle.
+;;; Pure, zero-allocation, fail-closed framing, canonical varints/varlongs,
+;;; compact primitives, TAG_BUFFER, RequestHeader v0-v2, ResponseHeader v0-v1
+;;; (bare-header mode by default, or header+body streams with FLAG-ALLOW-BODY),
+;;; and RecordBatch v2 with CRC-32C (Castagnoli) and uncompressed Record v2.
+;;; Metadata uses eight caller-owned i64 slots: [rc, frames, bytes,
+;;; last-api/magic, last-corr/recs, tags/total-recs, hdr-ver/attrs, last-crc].
+;;; Multi-frame streams enforce atomic rollback: any failure zeros slots 1..7.
+;;; Errors: 0 ok, -1 args/policy, -2 span/max-bytes, -3 frame, -4 varint,
+;;; -5 string/UTF-8/compact, -6 TAG_BUFFER, -7 header, -8 RecordBatch header,
+;;; -9 CRC-32C mismatch, -10 Record v2, -11 max-frames.
+(module kafka_checked
+  (export FLAG-RESPONSE FLAG-STRICT FLAG-HEADER-V1 FLAG-HEADER-V2 FLAG-CHECK-CRC
+          FLAG-RECORD-BATCH FLAG-ALLOW-BODY kafka-meta-new kafka-meta-rc kafka-api-known?
+          kafka-api-flexible-min kafka-api-flexible? kafka-request-header-version
+          kafka-response-header-version kafka-uvarint32-size kafka-uvarint56-size
+          kafka-read-uvarint32 kafka-read-uvarint56 kafka-zigzag-encode
+          kafka-zigzag-decode kafka-crc32c kafka-validate-nullable-string
+          kafka-validate-compact-string kafka-validate-compact-array-len
+          kafka-validate-tag-buffer kafka-parse-request-header
+          kafka-parse-response-header kafka-validate-batch-into kafka-validate-batch
+          kafka-validate-into kafka-validate kafka-encode-frame kafka-encode-uvarint32
+          kafka-encode-varint32 kafka-encode-varlong56 kafka-encode-request-header
+          kafka-encode-response-header kafka-encode-record-v2
+          kafka-encode-record-batch-v2)
+
+  ;; Validate ResponseHeader frames instead of RequestHeader frames.
+  (def FLAG-RESPONSE () -> i64 1)
+
+  ;; Enforce strict UTF-8 control checks, reserved bits, timestamps, and record attrs.
+  (def FLAG-STRICT () -> i64 2)
+
+  ;; Select RequestHeader v1 or ResponseHeader v1.
+  (def FLAG-HEADER-V1 () -> i64 4)
+
+  ;; Select RequestHeader v2 (flexible version with TAG_BUFFER).
+  (def FLAG-HEADER-V2 () -> i64 8)
+
+  ;; Validate exact CRC-32C (Castagnoli) over RecordBatch v2 bytes [21 .. 12+len); no-op on header streams.
+  (def FLAG-CHECK-CRC () -> i64 16)
+
+  ;; Validate each length-prefixed frame payload as a RecordBatch v2.
+  (def FLAG-RECORD-BATCH () -> i64 32)
+
+  ;; Allow non-empty API request/response bodies after validated headers in stream mode.
+  (def FLAG-ALLOW-BODY () -> i64 64)
+
+  ;; Test a policy or wire bitmask.
+  (def- bit? ((v i64) (mask i64)) -> bool (not (= (fxand v mask) 0)))
+
+  ;; Total bounded byte reader.
+  (def- oct ((b &u8-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (u8-vec-len b))) (u8-vec-ref b i) 0))
+
+  ;; Total bounded metadata slot reader.
+  (def- slot ((m &i64-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-ref m i) -1))
+
+  ;; Total bounded metadata slot writer.
+  (def- store ((m !i64-vec) (i i64) (x i64)) -> !i64-vec
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-set m i x) m))
+
+  ;; Total bounded byte writer.
+  (def- emit ((d !u8-vec) (i i64) (x i64)) -> !u8-vec
+    (if (and (>= i 0) (< i (u8-vec-len d)) (>= x 0) (<= x 255)) (u8-vec-set d i x) d))
+
+  ;; Bounded zero-initialized byte buffer allocator (<= 256 MiB).
+  (def- buf ((n i64)) -> !u8-vec
+    (if (and (>= n 0) (<= n 268435456)) (u8-vec-make n 0) (u8-vec-make 0 0)))
+
+  ;; Allocate an 8-slot metadata buffer once outside the validation loop.
+  (def kafka-meta-new () -> !i64-vec (i64-vec-make 8 0))
+
+  ;; Read status code; undersized metadata buffers always fail closed with -1.
+  (def kafka-meta-rc ((m &i64-vec)) -> i64 (if (< (i64-vec-len m) 8) -1 (slot m 0)))
+
+  ;; Write all 8 metadata slots atomically, leaving tail canaries untouched.
+  (def- result ((m !i64-vec) (rc i64) (frames i64) (used i64) (k i64) (c i64)
+                (tags i64) (attrs i64) (crc i64)) -> !i64-vec
+    (let* (((a !i64-vec) (store (store m 0 rc) 1 frames))
+           ((b !i64-vec) (store (store a 2 used) 3 k))
+           ((d !i64-vec) (store (store b 4 c) 5 tags)))
+      (store (store d 6 attrs) 7 crc)))
+
+  ;; Big-endian unsigned 16-bit integer.
+  (def- u16be ((b &u8-vec) (p i64)) -> i64 (+ (* 256 (oct b p)) (oct b (+ p 1))))
+
+  ;; Big-endian signed 16-bit integer in [-32768, 32767].
+  (def- i16be ((b &u8-vec) (p i64)) -> i64
+    (let ((u (u16be b p))) (if (>= u 32768) (- u 65536) u)))
+
+  ;; Big-endian unsigned 32-bit integer in [0, 4294967295].
+  (def- u32be ((b &u8-vec) (p i64)) -> i64 (+ (* 65536 (u16be b p)) (u16be b (+ p 2))))
+
+  ;; Big-endian signed 32-bit integer in [-2147483648, 2147483647].
+  (def- i32be ((b &u8-vec) (p i64)) -> i64
+    (let ((u (u32be b p))) (if (>= u 2147483648) (- u 4294967296) u)))
+
+  ;; Overflow-free comparison of two full 64-bit signed big-endian integers: [p1] >= [p2].
+  (def- i64be-ge? ((b &u8-vec) (p1 i64) (p2 i64)) -> bool
+    (let ((h1 (i32be b p1)) (h2 (i32be b p2)))
+      (or (> h1 h2) (and (= h1 h2) (>= (u32be b (+ p1 4)) (u32be b (+ p2 4)))))))
+
+  ;; First KIP-482 flexible version for 19 standard Kafka 3.9 API keys, or -1 if unknown.
+  (def kafka-api-flexible-min ((key i64)) -> i64
+    (cond ((or (= key 0) (= key 3)) 9) ((= key 1) 12)
+          ((or (= key 2) (= key 9) (= key 11)) 6) ((= key 8) 8)
+          ((or (= key 7) (= key 10) (= key 18)) 3) ((or (= key 15) (= key 19)) 5)
+          ((or (= key 22) (= key 36)) 2) ((= key 60) 0)
+          ((or (= key 12) (= key 13) (= key 14) (= key 20)) 4) (t -1)))
+
+  ;; True iff key is one of the 19 standard Kafka 3.9 API keys.
+  (def kafka-api-known? ((key i64)) -> bool (>= (kafka-api-flexible-min key) 0))
+
+  ;; True iff (key, ver) uses KIP-482 flexible encoding.
+  (def kafka-api-flexible? ((key i64) (ver i64)) -> bool
+    (let ((m (kafka-api-flexible-min key))) (and (>= m 0) (>= ver m))))
+
+  ;; RequestHeader version (0, 1, or 2) for (key, ver), or -1 on unknown key / negative ver.
+  (def kafka-request-header-version ((key i64) (ver i64)) -> i64
+    (let ((m (kafka-api-flexible-min key)))
+      (cond ((or (< m 0) (< ver 0)) -1) ((and (= key 7) (= ver 0)) 0) ((>= ver m) 2) (t 1))))
+
+  ;; ResponseHeader version (0 or 1); ApiVersions (18) always uses v0; -1 on unknown/neg.
+  (def kafka-response-header-version ((key i64) (ver i64)) -> i64
+    (let ((m (kafka-api-flexible-min key)))
+      (cond ((or (< m 0) (< ver 0)) -1) ((= key 18) 0) ((>= ver m) 1) (t 0))))
+
+  ;; Canonical width (1..5) of a 32-bit UNSIGNED_VARINT, or -4 if out of u32 range.
+  (def kafka-uvarint32-size ((v i64)) -> i64
+    (cond ((< v 0) -4) ((< v 128) 1) ((< v 16384) 2) ((< v 2097152) 3)
+          ((< v 268435456) 4) ((<= v 4294967295) 5) (t -4)))
+
+  ;; Canonical width (1..8) of a 56-bit safe UNSIGNED_VARINT, or -4 if out of range.
+  (def kafka-uvarint56-size ((v i64)) -> i64
+    (cond ((< v 0) -4) ((< v 128) 1) ((< v 16384) 2) ((< v 2097152) 3)
+          ((< v 268435456) 4) ((< v 34359738368) 5) ((< v 4398046511104) 6)
+          ((< v 562949953421312) 7) ((<= v 72057594037927935) 8) (t -4)))
+
+  ;; Canonical LEB128 decoder; final byte enforces 1 <= x <= top (zero i64 overflow).
+  (def- uvar-loop ((b &u8-vec) (p i64) (end i64) (acc i64) (scale i64) (top i64) (fuel i64)) -> i64
+    (requires (>= fuel 0)) (decreases fuel)
+    (cond ((<= fuel 0) -4) ((>= p end) -4)
+          (t (let ((x (oct b p)))
+               (cond ((= fuel 1) (if (or (= x 0) (> x top)) -4 (+ acc (* scale x))))
+                     ((>= x 128) (uvar-loop b (+ p 1) end (+ acc (* scale (- x 128))) (* scale 128) top (- fuel 1)))
+                     ((and (> scale 1) (= x 0)) -4) (t (+ acc (* scale x))))))))
+
+  ;; Decode one canonical 32-bit UNSIGNED_VARINT in [0, 4294967295], or -4.
+  (def kafka-read-uvarint32 ((b &u8-vec) (p i64) (end i64)) -> i64
+    (if (or (< p 0) (> end (u8-vec-len b))) -4 (uvar-loop b p end 0 1 15 5)))
+
+  ;; Decode one canonical 56-bit safe UNSIGNED_VARINT in [0, 2^56-1], or -4.
+  (def kafka-read-uvarint56 ((b &u8-vec) (p i64) (end i64)) -> i64
+    (if (or (< p 0) (> end (u8-vec-len b))) -4 (uvar-loop b p end 0 1 127 8)))
+
+  ;; Skip one canonical 1..10-byte 64-bit VARLONG in [p, end), returning next cursor or -4.
+  (def- skip-varlong64-loop ((b &u8-vec) (p i64) (end i64) (fuel i64)) -> i64
+    (requires (>= fuel 0)) (decreases fuel)
+    (cond ((<= fuel 0) -4) ((>= p end) -4)
+          (t (let ((x (oct b p)))
+               (cond ((= fuel 1) (if (= x 1) (+ p 1) -4))
+                     ((>= x 128) (skip-varlong64-loop b (+ p 1) end (- fuel 1)))
+                     ((and (< fuel 10) (= x 0)) -4) (t (+ p 1)))))))
+
+  ;; Validate and skip one canonical 64-bit VARLONG at [p, end) without i64 overflow.
+  (def- skip-varlong64 ((b &u8-vec) (p i64) (end i64)) -> i64
+    (if (or (< p 0) (> end (u8-vec-len b))) -4 (skip-varlong64-loop b p end 10)))
+
+  ;; Signed zigzag encoding in [-2^59, 2^59 - 1] (zero i64 overflow), or -1 if out of range.
+  (def kafka-zigzag-encode ((v i64)) -> i64
+    (cond ((or (< v -576460752303423488) (> v 576460752303423487)) -1)
+          ((>= v 0) (* 2 v)) (t (+ (* -2 (+ v 1)) 1))))
+
+  ;; Signed zigzag decoding: (u >>> 1) ^ -(u & 1), overflow-free for u >= 0.
+  (def kafka-zigzag-decode ((u i64)) -> i64 (if (= (fxand u 1) 0) (fxshr u 1) (- -1 (fxshr u 1))))
+
+  ;; Single reflected CRC-32C (Castagnoli, poly 0x82F63B78 = 2197175160) bit step.
+  (def- crc-bit ((c i64)) -> i64 (if (= (fxand c 1) 1) (fxxor (fxshr c 1) 2197175160) (fxshr c 1)))
+
+  ;; Fold one octet into a running reflected CRC-32C state without table allocation.
+  (def- crc-byte ((c i64) (x i64)) -> i64
+    (crc-bit (crc-bit (crc-bit (crc-bit (crc-bit (crc-bit (crc-bit (crc-bit (fxxor c x))))))))))
+
+  ;; Fold bytes [p, end) into CRC-32C state.
+  (def- crc-loop ((b &u8-vec) (p i64) (end i64) (c i64) (rem i64)) -> i64
+    (requires (>= rem 0)) (decreases rem)
+    (cond ((<= rem 0) c) ((>= p end) c) (t (crc-loop b (+ p 1) end (crc-byte c (oct b p)) (- rem 1)))))
+
+  ;; Compute exact CRC-32C (Castagnoli) over b[p..end), or -2 on invalid span.
+  (def kafka-crc32c ((b &u8-vec) (p i64) (end i64)) -> i64
+    (if (or (< p 0) (< end p) (> end (u8-vec-len b))) -2
+      (let ((span (- end p)))
+        (fxxor (crc-loop b p end 4294967295 span) 4294967295))))
+
+  ;; UTF-8 continuation byte predicate (0x80..0xBF).
+  (def- tail? ((x i64)) -> bool (and (>= x 128) (<= x 191)))
+
+  ;; Non-ASCII UTF-8 scalar width from lead pair, rejecting overlongs and surrogates.
+  (def- utf8-pair-width ((x i64) (y i64)) -> i64
+    (cond ((or (< x 194) (> x 244) (not (tail? y))) -5) ((< x 224) 2)
+          ((and (= x 224) (< y 160)) -5) ((and (= x 237) (>= y 160)) -5) ((< x 240) 3)
+          ((and (= x 240) (< y 144)) -5) ((and (= x 244) (>= y 144)) -5) (t 4)))
+
+  ;; Validate one UTF-8 scalar at p within [p, end); reject NUL/C0/DEL under strict.
+  (def- utf8-scalar-width ((b &u8-vec) (p i64) (end i64) (strict bool)) -> i64
+    (let ((x (oct b p)))
+      (cond ((and strict (or (< x 32) (= x 127))) -5) ((< x 128) 1) ((>= (+ p 1) end) -5)
+            (t (let ((w (utf8-pair-width x (oct b (+ p 1)))))
+                 (if (or (< w 0) (> w (- end p))
+                         (and (>= w 3) (not (tail? (oct b (+ p 2)))))
+                         (and (= w 4) (not (tail? (oct b (+ p 3)))))) -5 w))))))
+
+  ;; Validate UTF-8 span [p, end), returning end on success or -5 on error.
+  (def- utf8-loop ((b &u8-vec) (p i64) (end i64) (strict bool) (rem i64)) -> i64
+    (requires (>= rem 0)) (decreases rem)
+    (cond ((= p end) end) ((<= rem 0) -5) ((> p end) -5)
+          (t (let ((w (utf8-scalar-width b p end strict)))
+               (if (< w 0) -5 (utf8-loop b (+ p w) end strict (- rem 1)))))))
+
+  ;; Validate NULLABLE_STRING (int16be len -1 or >= 0); returns next cursor or -5.
+  (def kafka-validate-nullable-string ((b &u8-vec) (p i64) (end i64) (strict bool)) -> i64
+    (cond ((or (< p 0) (< end p) (> end (u8-vec-len b))) -5)
+          ((< (- end p) 2) -5)
+          (t (let ((n (i16be b p)) (q (+ p 2)))
+               (cond ((= n -1) q) ((< n 0) -5) ((> n (- end q)) -5)
+                     (t (utf8-loop b q (+ q n) strict n)))))))
+
+  ;; Validate COMPACT_STRING / COMPACT_NULLABLE_STRING (uvarint len+1); next cursor or <0.
+  (def kafka-validate-compact-string ((b &u8-vec) (p i64) (end i64) (nullable bool) (strict bool)) -> i64
+    (let ((u (kafka-read-uvarint32 b p end)))
+      (if (< u 0) -4
+        (let ((q (+ p (kafka-uvarint32-size u))) (n (- u 1)))
+          (cond ((= u 0) (if nullable q -5)) ((< n 0) -5) ((> n (- end q)) -5)
+                (t (utf8-loop b q (+ q n) strict n)))))))
+
+  ;; Decode COMPACT_ARRAY length in [0, 2^31-1]: count >= 0, -1 if nullable null, -4/-5 on err.
+  (def kafka-validate-compact-array-len ((b &u8-vec) (p i64) (end i64) (nullable bool)) -> i64
+    (let ((u (kafka-read-uvarint32 b p end)))
+      (cond ((< u 0) -4) ((= u 0) (if nullable -1 -5)) ((> u 2147483648) -5) (t (- u 1)))))
+
+  ;; Advance past tag_size and tag payload after reading tag_id at p.
+  (def- tag-after-id ((b &u8-vec) (p i64) (end i64) (tid i64)) -> i64
+    (let* ((q (+ p (kafka-uvarint32-size tid))) (tsz (kafka-read-uvarint32 b q end)))
+      (if (< tsz 0) -4
+        (let ((r (+ q (kafka-uvarint32-size tsz)))) (if (> tsz (- end r)) -6 (+ r tsz))))))
+
+  ;; Walk TAG_BUFFER entries enforcing strictly monotonic 31-bit tag_id and bounded tag_size.
+  (def- tag-loop ((b &u8-vec) (p i64) (end i64) (prev i64) (rem i64)) -> i64
+    (requires (>= rem 0)) (decreases rem)
+    (if (<= rem 0) p
+      (let ((tid (kafka-read-uvarint32 b p end)))
+        (cond ((< tid 0) -4) ((or (<= tid prev) (> tid 2147483647)) -6)
+              (t (let ((nxt (tag-after-id b p end tid)))
+                   (if (< nxt 0) nxt (tag-loop b nxt end tid (- rem 1)))))))))
+
+  ;; Validate KIP-482 TAG_BUFFER at [p, end); returns next cursor >= 0 or -4/-6.
+  (def kafka-validate-tag-buffer ((b &u8-vec) (p i64) (end i64)) -> i64
+    (let ((cnt (kafka-read-uvarint32 b p end)))
+      (if (< cnt 0) -4
+        (let ((q (+ p (kafka-uvarint32-size cnt)))) (if (> cnt (- end q)) -6 (tag-loop b q end -1 cnt))))))
+
+  ;; Parse RequestHeader v0/v1/v2 prefix in [p, end); returns header end offset >= 0 or < 0.
+  (def kafka-parse-request-header ((b &u8-vec) (p i64) (end i64) (ver i64) (strict bool)) -> i64
+    (cond ((or (< p 0) (< end p) (> end (u8-vec-len b))) -2)
+          ((or (< ver 0) (> ver 2)) -1) ((< (- end p) 8) -7)
+          (t (let ((ak (i16be b p)) (av (i16be b (+ p 2))))
+               (cond ((or (< ak 0) (< av 0)) -7) ((= ver 0) (+ p 8))
+                     (t (let ((q (kafka-validate-nullable-string b (+ p 8) end strict)))
+                          (cond ((< q 0) q) ((= ver 1) q)
+                                (t (kafka-validate-tag-buffer b q end))))))))))
+
+  ;; Parse ResponseHeader v0/v1 prefix in [p, end); returns header end offset >= 0 or < 0.
+  (def kafka-parse-response-header ((b &u8-vec) (p i64) (end i64) (ver i64)) -> i64
+    (cond ((or (< p 0) (< end p) (> end (u8-vec-len b))) -2)
+          ((or (< ver 0) (> ver 1)) -1) ((< (- end p) 4) -7)
+          ((= ver 0) (+ p 4)) (t (kafka-validate-tag-buffer b (+ p 4) end))))
+
+  ;; Validate RequestHeader v0/v1/v2 in frame [p, end); returns tag count or <0.
+  (def- req-header ((b &u8-vec) (p i64) (end i64) (ver i64) (strict bool) (allow-body bool)) -> i64
+    (let ((r (kafka-parse-request-header b p end ver strict)))
+      (cond ((< r 0) r) ((and (not allow-body) (not (= r end))) -7)
+            ((= ver 2)
+             (let ((clen (i16be b (+ p 8))))
+               (kafka-read-uvarint32 b (+ (+ p 10) (if (= clen -1) 0 clen)) end)))
+            (t 0))))
+
+  ;; Validate ResponseHeader v0/v1 in frame [p, end); returns tag count or <0.
+  (def- resp-header ((b &u8-vec) (p i64) (end i64) (ver i64) (allow-body bool)) -> i64
+    (let ((r (kafka-parse-response-header b p end ver)))
+      (cond ((< r 0) r) ((and (not allow-body) (not (= r end))) -7)
+            ((= ver 1) (kafka-read-uvarint32 b (+ p 4) end)) (t 0))))
+
+  ;; Validate RecordBatch v2 attributes u16 (codec 0..4; strict reserved bits 7..15 = 0xFF80).
+  (def- batch-attrs-check ((attrs i64) (strict bool)) -> i64
+    (cond ((or (< attrs 0) (> attrs 65535) (> (fxand attrs 7) 4)) -8)
+          ((and strict (bit? attrs 65408)) -8) (t 0)))
+
+  ;; Skip a nullable zigzag varint-prefixed byte field (key, value, or header value).
+  (def- rec-bytes-end ((b &u8-vec) (p i64) (end i64)) -> i64
+    (let ((u (kafka-read-uvarint32 b p end)))
+      (if (< u 0) -4
+        (let ((n (kafka-zigzag-decode u)) (q (+ p (kafka-uvarint32-size u))))
+          (cond ((= n -1) q) ((or (< n -1) (> n (- end q))) -10) (t (+ q n)))))))
+
+  ;; Validate one Record v2 header entry (non-null UTF-8 key + nullable value bytes).
+  (def- rec-header-step ((b &u8-vec) (p i64) (end i64) (strict bool)) -> i64
+    (let ((ku (kafka-read-uvarint32 b p end)))
+      (if (< ku 0) -4
+        (let ((klen (kafka-zigzag-decode ku)) (q (+ p (kafka-uvarint32-size ku))))
+          (cond ((< klen 0) -10) ((> klen (- end q)) -10)
+                (t (let ((q2 (utf8-loop b q (+ q klen) strict klen)))
+                     (if (< q2 0) -5 (rec-bytes-end b q2 end)))))))))
+
+  ;; Walk headersCount Record v2 headers.
+  (def- rec-headers-loop ((b &u8-vec) (p i64) (end i64) (strict bool) (rem i64)) -> i64
+    (requires (>= rem 0)) (decreases rem)
+    (if (<= rem 0) p
+      (let ((q (rec-header-step b p end strict))) (if (< q 0) q (rec-headers-loop b q end strict (- rem 1))))))
+
+  ;; Validate Record v2 key, value, and headers tail within [p, rec-end).
+  (def- rec-tail-check ((b &u8-vec) (p i64) (rec-end i64) (strict bool)) -> i64
+    (let ((q1 (rec-bytes-end b p rec-end)))
+      (if (< q1 0) q1
+        (let ((q2 (rec-bytes-end b q1 rec-end)))
+          (if (< q2 0) q2
+            (let ((hu (kafka-read-uvarint32 b q2 rec-end)))
+              (if (< hu 0) -4
+                (let ((hc (kafka-zigzag-decode hu)) (q3 (+ q2 (kafka-uvarint32-size hu))))
+                  (cond ((< hc 0) -10) ((> hc (- rec-end q3)) -10)
+                        (t (let ((q4 (rec-headers-loop b q3 rec-end strict hc)))
+                             (cond ((< q4 0) q4) ((= q4 rec-end) rec-end) (t -10)))))))))))))
+
+  ;; Validate one Record v2 body inside [p, rec-end) after its length prefix.
+  (def- rec-body-check ((b &u8-vec) (p i64) (rec-end i64) (max-off i64) (strict bool)) -> i64
+    (if (or (>= p rec-end) (and strict (not (= (oct b p) 0)))) -10
+      (let ((q1 (skip-varlong64 b (+ p 1) rec-end)))
+        (if (< q1 0) -4
+          (let ((ou (kafka-read-uvarint32 b q1 rec-end)))
+            (if (< ou 0) -4
+              (let ((off (kafka-zigzag-decode ou)) (q2 (+ q1 (kafka-uvarint32-size ou))))
+                (if (or (< off 0) (> off max-off)) -10 (rec-tail-check b q2 rec-end strict)))))))))
+
+  ;; Validate one Record v2 (length varint + exact body) starting at p.
+  (def- record-v2-end ((b &u8-vec) (p i64) (end i64) (max-off i64) (strict bool)) -> i64
+    (let ((lu (kafka-read-uvarint32 b p end)))
+      (if (< lu 0) -4
+        (let ((rlen (kafka-zigzag-decode lu)) (q (+ p (kafka-uvarint32-size lu))))
+          (if (or (<= rlen 0) (> rlen (- end q))) -10 (rec-body-check b q (+ q rlen) max-off strict))))))
+
+  ;; Walk exact recordsCount uncompressed Record v2 entries in [p, end).
+  (def- records-loop ((b &u8-vec) (p i64) (end i64) (max-off i64) (strict bool) (rem i64)) -> i64
+    (requires (>= rem 0)) (decreases rem)
+    (if (<= rem 0) (if (= p end) 0 -10)
+      (let ((q (record-v2-end b p end max-off strict)))
+        (if (< q 0) q (records-loop b q end max-off strict (- rem 1))))))
+
+  ;; Validate a single RecordBatch v2 spanning exact [p, end); returns 0 or <0.
+  (def- batch-check ((b &u8-vec) (p i64) (end i64) (strict bool) (chk-crc bool)) -> i64
+    (let ((avail (- end p)))
+      (if (< avail 61) -8
+        (let ((blen (i32be b (+ p 8))) (magic (oct b (+ p 16))) (crc (u32be b (+ p 17)))
+              (attrs (u16be b (+ p 21))) (lod (i32be b (+ p 23))) (rcnt (i32be b (+ p 57))))
+          (cond ((< rcnt 0) -8)
+                ((or (< blen 49) (not (= (+ 12 blen) avail)) (not (= magic 2))
+                     (not (= (batch-attrs-check attrs strict) 0)) (< lod 0)
+                     (and strict (not (bit? attrs 72)) (not (i64be-ge? b (+ p 35) (+ p 27))))) -8)
+                ((and chk-crc (not (= (kafka-crc32c b (+ p 21) end) crc))) -9)
+                ((= (fxand attrs 7) 0)
+                 (if (> rcnt (- end (+ p 61))) -10 (records-loop b (+ p 61) end lod strict rcnt)))
+                ((or (and (> rcnt 0) (= blen 49)) (and (= rcnt 0) (> blen 49))) -8) (t 0))))))
+
+  ;; Validate a standalone RecordBatch v2 into reusable metadata m (0 B GC).
+  (def kafka-validate-batch-into ((b &u8-vec) (p i64) (end i64) (flags i64) (m !i64-vec)) -> !i64-vec
+    (cond ((< (i64-vec-len m) 8) m)
+          ((or (< flags 0) (> flags 63) (bit? flags 13)) (result m -1 0 0 0 0 0 0 0))
+          ((or (< p 0) (< end p) (> end (u8-vec-len b)) (= p end)) (result m -2 0 0 0 0 0 0 0))
+          (t (let ((rc (batch-check b p end (bit? flags (FLAG-STRICT)) (bit? flags (FLAG-CHECK-CRC)))))
+               (if (< rc 0) (result m rc 0 0 0 0 0 0 0)
+                 (let ((rcnt (i32be b (+ p 57))))
+                   (result m 0 1 (- end p) 2 rcnt rcnt (u16be b (+ p 21)) (u32be b (+ p 17)))))))))
+
+  ;; Convenience wrapper validating a standalone RecordBatch v2.
+  (def kafka-validate-batch ((b &u8-vec) (p i64) (end i64) (flags i64)) -> i64
+    (kafka-meta-rc (kafka-validate-batch-into b p end flags (kafka-meta-new))))
+
+  ;; Check stream arguments, policy combinations (FLAG-CHECK-CRC is a no-op without FLAG-RECORD-BATCH), span, and frame budget.
+  (def- preflight ((size i64) (p i64) (end i64) (flags i64) (max-frame i64)
+                   (max-frames i64) (max-bytes i64)) -> i64
+    (let ((rb (bit? flags (FLAG-RECORD-BATCH))) (resp (bit? flags (FLAG-RESPONSE)))
+          (v1 (bit? flags (FLAG-HEADER-V1))) (v2 (bit? flags (FLAG-HEADER-V2)))
+          (ab (bit? flags (FLAG-ALLOW-BODY))))
+      (cond ((or (< p 0) (< end p) (< flags 0) (> flags 127)
+                 (<= max-frame 0) (> max-frame 2147483647) (< max-frames 0) (< max-bytes 0)
+                 (and v1 v2) (and resp v2) (and rb (or resp v1 v2 ab))) -1)
+            ((or (> end size) (= p end) (> (- end p) max-bytes)) -2)
+            ((= max-frames 0) -11) (t 0))))
+
+  ;; Validate length-prefixed frame size (reject negative/high-bit, zero, over-budget, truncated).
+  (def- frame-size-check ((b &u8-vec) (p i64) (end i64) (max-frame i64)) -> i64
+    (if (or (< (- end p) 4) (>= (oct b p) 128)) -3
+      (let ((sz (u32be b p)))
+        (if (or (<= sz 0) (> sz max-frame) (> sz (- end (+ p 4)))) -3 sz))))
+
+  ;; Header version implied by flags (0, 1, or 2).
+  (def- header-ver ((flags i64)) -> i64
+    (cond ((bit? flags (FLAG-HEADER-V2)) 2) ((bit? flags (FLAG-HEADER-V1)) 1) (t 0)))
+
+  ;; Validate one length-prefixed frame at p; stores next cursor (>=0) or error (<0) in slot 0.
+  (def- frame-step ((b &u8-vec) (p i64) (end i64) (flags i64) (max-frame i64)
+                    (tags i64) (m !i64-vec)) -> !i64-vec
+    (let ((sz (frame-size-check b p end max-frame)))
+      (if (< sz 0) (store m 0 -3)
+        (let ((body (+ p 4)) (fend (+ (+ p 4) sz)) (strict (bit? flags (FLAG-STRICT)))
+              (ab (bit? flags (FLAG-ALLOW-BODY))))
+          (cond
+            ((bit? flags (FLAG-RECORD-BATCH))
+             (let ((rc (batch-check b body fend strict (bit? flags (FLAG-CHECK-CRC)))))
+               (if (< rc 0) (store m 0 rc)
+                 (let ((rcnt (i32be b (+ body 57))))
+                   (result m fend 0 0 2 rcnt (+ tags rcnt) (u16be b (+ body 21)) (u32be b (+ body 17)))))))
+            ((bit? flags (FLAG-RESPONSE))
+             (let* ((hv (header-ver flags)) (tc (resp-header b body fend hv ab)))
+               (if (< tc 0) (store m 0 tc) (result m fend 0 0 -1 (i32be b body) (+ tags tc) hv 0))))
+            (t (let* ((hv (header-ver flags)) (tc (req-header b body fend hv strict ab)))
+                 (if (< tc 0) (store m 0 tc)
+                   (result m fend 0 0 (i16be b body) (i32be b (+ body 4)) (+ tags tc) hv 0)))))))))
+
+  ;; Walk length-prefixed TCP stream frames with atomic rollback on any failure.
+  (def- stream-loop ((b &u8-vec) (start i64) (p i64) (end i64) (flags i64) (max-frame i64)
+                     (max-frames i64) (frames i64) (m !i64-vec) (rem i64)) -> !i64-vec
+    (requires (>= rem 0)) (decreases rem)
+    (cond ((= p end) (store (store (store m 0 0) 1 frames) 2 (- end start)))
+          ((<= rem 0) (result m -3 0 0 0 0 0 0 0))
+          ((>= frames max-frames) (result m -11 0 0 0 0 0 0 0))
+          (t (let* (((a !i64-vec) (frame-step b p end flags max-frame (slot m 5) m)) (nxt (slot a 0)))
+               (if (< nxt 0) (result a nxt 0 0 0 0 0 0 0)
+                 (stream-loop b start nxt end flags max-frame max-frames (+ frames 1) a (- rem 1)))))))
+
+  ;; Validate a multi-frame Kafka TCP stream into reusable metadata m (0 B GC).
+  (def kafka-validate-into ((b &u8-vec) (p i64) (end i64) (flags i64) (max-frame i64)
+                            (max-frames i64) (max-bytes i64) (m !i64-vec)) -> !i64-vec
+    (if (< (i64-vec-len m) 8) m
+      (let ((rc (preflight (u8-vec-len b) p end flags max-frame max-frames max-bytes)))
+        (cond ((< rc 0) (result m rc 0 0 0 0 0 0 0))
+              ((or (< p 0) (< end p) (> end (u8-vec-len b))) (result m -2 0 0 0 0 0 0 0))
+              (t (stream-loop b p p end flags max-frame max-frames 0
+                              (result m 0 0 0 0 0 0 0 0) (- end p)))))))
+
+  ;; Convenience wrapper returning status code 0 or -1..-11.
+  (def kafka-validate ((b &u8-vec) (p i64) (end i64) (flags i64) (max-frame i64)
+                       (max-frames i64) (max-bytes i64)) -> i64
+    (kafka-meta-rc (kafka-validate-into b p end flags max-frame max-frames max-bytes (kafka-meta-new))))
+
+  ;; Write big-endian 16-bit integer at p.
+  (def- put16 ((d !u8-vec) (p i64) (v i64)) -> !u8-vec (emit (emit d p (fxand (fxshr v 8) 255)) (+ p 1) (fxand v 255)))
+
+  ;; Write big-endian 32-bit integer at p.
+  (def- put32 ((d !u8-vec) (p i64) (v i64)) -> !u8-vec (put16 (put16 d p (fxand (fxshr v 16) 65535)) (+ p 2) (fxand v 65535)))
+
+  ;; Write big-endian signed 64-bit integer from 61-bit Alien i64 at p.
+  (def- put64 ((d !u8-vec) (p i64) (v i64)) -> !u8-vec (put32 (put32 d p (fxand (fxshr v 32) 4294967295)) (+ p 4) (fxand v 4294967295)))
+
+  ;; Write canonical unsigned LEB128 of v >= 0 into d at p.
+  (def- put-uvar ((d !u8-vec) (p i64) (v i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0)) (decreases rem)
+    (cond ((<= rem 0) d) ((< v 128) (emit d p v))
+          (t (put-uvar (emit d p (+ (fxand v 127) 128)) (+ p 1) (fxshr v 7) (- rem 1)))))
+
+  ;; Copy n bytes from src[0..n) into dst[p..p+n).
+  (def- copy-bytes ((dst !u8-vec) (p i64) (src &u8-vec) (i i64) (rem i64)) -> !u8-vec
+    (requires (>= rem 0)) (decreases rem)
+    (if (<= rem 0) dst (copy-bytes (emit dst p (oct src i)) (+ p 1) src (+ i 1) (- rem 1))))
+
+  ;; Copy entire src into dst starting at p.
+  (def- copy-vec ((dst !u8-vec) (p i64) (src &u8-vec)) -> !u8-vec
+    (let ((n (u8-vec-len src))) (if (< n 0) dst (copy-bytes dst p src 0 n))))
+
+  ;; Encode one length-prefixed Kafka frame (int32be message_size || payload), or empty on err.
+  (def kafka-encode-frame ((payload &u8-vec) (max-frame i64)) -> !u8-vec
+    (let ((n (u8-vec-len payload)))
+      (if (or (<= n 0) (<= max-frame 0) (> max-frame 268435452) (> n max-frame)) (u8-vec-make 0 0)
+        (copy-vec (put32 (buf (+ 4 n)) 0 n) 4 payload))))
+
+  ;; Encode canonical 32-bit UNSIGNED_VARINT in [0, 4294967295], or empty on err.
+  (def kafka-encode-uvarint32 ((v i64)) -> !u8-vec
+    (let ((w (kafka-uvarint32-size v))) (if (< w 0) (u8-vec-make 0 0) (put-uvar (buf w) 0 v 5))))
+
+  ;; Encode canonical 32-bit signed zigzag VARINT, or empty on err.
+  (def kafka-encode-varint32 ((v i64)) -> !u8-vec
+    (if (or (< v -2147483648) (> v 2147483647)) (u8-vec-make 0 0)
+      (kafka-encode-uvarint32 (kafka-zigzag-encode v))))
+
+  ;; Encode canonical 56-bit safe signed zigzag VARLONG, or empty on err.
+  (def kafka-encode-varlong56 ((v i64)) -> !u8-vec
+    (if (or (< v -36028797018963968) (> v 36028797018963967)) (u8-vec-make 0 0)
+      (let* ((u (kafka-zigzag-encode v)) (w (kafka-uvarint56-size u)))
+        (if (< w 0) (u8-vec-make 0 0) (put-uvar (buf w) 0 u 8)))))
+
+  ;; Fail-closed encoder gate: return d iff strict validation accepts it, else empty.
+  (def- checked-frame ((d !u8-vec) (flags i64)) -> !u8-vec
+    (let ((n (u8-vec-len d))) (if (and (> n 4) (= (kafka-validate d 0 n flags (- n 4) 1 n) 0)) d (u8-vec-make 0 0))))
+
+  ;; Encode a length-prefixed RequestHeader v0/v1/v2 frame, fail-closed under FLAG-STRICT.
+  (def kafka-encode-request-header ((ver i64) (api-key i64) (api-ver i64) (corr-id i64)
+                                    (has-client bool) (client-id &u8-vec) (tags &u8-vec)) -> !u8-vec
+    (let ((clen (u8-vec-len client-id)) (tlen (u8-vec-len tags)))
+      (if (or (< ver 0) (> ver 2) (< api-key 0) (> api-key 32767) (< api-ver 0) (> api-ver 32767)
+              (< corr-id -2147483648) (> corr-id 2147483647) (and (not has-client) (> clen 0)) (> clen 32767)
+              (and (= ver 0) (or has-client (> clen 0) (> tlen 0))) (and (< ver 2) (> tlen 0)) (and (= ver 2) (= tlen 0)))
+        (u8-vec-make 0 0)
+        (let* ((cn (if (= ver 0) 0 (+ 2 (if has-client clen 0)))) (sz (+ (+ 8 cn) (if (= ver 2) tlen 0)))
+               ((a !u8-vec) (put32 (put16 (put16 (put32 (buf (+ 4 sz)) 0 sz) 4 api-key) 6 api-ver) 8 corr-id))
+               ((b !u8-vec) (cond ((= ver 0) a) (has-client (copy-vec (put16 a 12 clen) 14 client-id))
+                                  (t (put16 a 12 -1))))
+               ((d !u8-vec) (if (= ver 2) (copy-vec b (+ 12 cn) tags) b))
+               (fl (+ (FLAG-STRICT) (cond ((= ver 2) (FLAG-HEADER-V2)) ((= ver 1) (FLAG-HEADER-V1)) (t 0)))))
+          (checked-frame d fl)))))
+
+  ;; Encode a length-prefixed ResponseHeader v0/v1 frame, fail-closed under FLAG-STRICT.
+  (def kafka-encode-response-header ((ver i64) (corr-id i64) (tags &u8-vec)) -> !u8-vec
+    (let ((tlen (u8-vec-len tags)))
+      (if (or (< ver 0) (> ver 1) (< corr-id -2147483648) (> corr-id 2147483647)
+              (and (= ver 0) (> tlen 0)) (and (= ver 1) (= tlen 0))) (u8-vec-make 0 0)
+        (let* ((sz (+ 4 (if (= ver 1) tlen 0)))
+               ((a !u8-vec) (put32 (put32 (buf (+ 4 sz)) 0 sz) 4 corr-id))
+               ((d !u8-vec) (if (= ver 1) (copy-vec a 8 tags) a))
+               (fl (+ (+ (FLAG-RESPONSE) (FLAG-STRICT)) (if (= ver 1) (FLAG-HEADER-V1) 0))))
+          (checked-frame d fl)))))
+
+  ;; Encode one canonical Record v2 (0 headers), fail-closed under strict Record v2 checks.
+  (def kafka-encode-record-v2 ((attrs i64) (ts-delta i64) (off-delta i64) (has-key bool)
+                               (key &u8-vec) (has-val bool) (val &u8-vec)) -> !u8-vec
+    (let ((kl (if has-key (u8-vec-len key) -1)) (vl (if has-val (u8-vec-len val) -1)))
+      (if (or (not (= attrs 0)) (< ts-delta -36028797018963968) (> ts-delta 36028797018963967)
+              (< off-delta 0) (> off-delta 2147483647) (and (not has-key) (> (u8-vec-len key) 0))
+              (> kl 2147483647) (and (not has-val) (> (u8-vec-len val) 0)) (> vl 2147483647))
+        (u8-vec-make 0 0)
+        (let* ((tu (kafka-zigzag-encode ts-delta)) (tw (kafka-uvarint56-size tu))
+               (ou (kafka-zigzag-encode off-delta)) (ow (kafka-uvarint32-size ou))
+               (ku (kafka-zigzag-encode kl)) (kw (kafka-uvarint32-size ku))
+               (vu (kafka-zigzag-encode vl)) (vw (kafka-uvarint32-size vu))
+               (kb (if has-key kl 0)) (vb (if has-val vl 0))
+               (blen (+ (+ (+ (+ 2 tw) ow) (+ kw kb)) (+ vw vb)))
+               (lu (kafka-zigzag-encode blen)) (lw (kafka-uvarint32-size lu)))
+          (if (or (< lw 0) (> (+ lw blen) 268435456)) (u8-vec-make 0 0)
+            (let* (((a !u8-vec) (put-uvar (buf (+ lw blen)) 0 lu 5))
+                   ((b !u8-vec) (put-uvar (emit a lw 0) (+ lw 1) tu 8)) (p2 (+ (+ lw 1) tw))
+                   ((c !u8-vec) (put-uvar (put-uvar b p2 ou 5) (+ p2 ow) ku 5)) (p3 (+ (+ p2 ow) kw))
+                   ((e !u8-vec) (put-uvar (copy-vec c p3 key) (+ p3 kb) vu 5)) (p4 (+ (+ p3 kb) vw))
+                   ((d !u8-vec) (emit (copy-vec e p4 val) (+ p4 vb) 0)))
+              (if (= (record-v2-end d 0 (+ lw blen) off-delta t) (+ lw blen)) d (u8-vec-make 0 0))))))))
+
+  ;; Encode a RecordBatch v2 with live CRC-32C (Castagnoli), fail-closed under strict+CRC.
+  (def kafka-encode-record-batch-v2 ((base-off i64) (leader-epoch i64) (attrs i64) (last-off-delta i64)
+                                     (base-ts i64) (max-ts i64) (prod-id i64) (prod-epoch i64)
+                                     (base-seq i64) (rec-count i64) (records &u8-vec)) -> !u8-vec
+    (let ((rlen (u8-vec-len records)))
+      (if (or (< leader-epoch -2147483648) (> leader-epoch 2147483647) (not (= (batch-attrs-check attrs t) 0))
+              (< last-off-delta 0) (> last-off-delta 2147483647)
+              (and (not (bit? attrs 72)) (< max-ts base-ts))
+              (< prod-epoch -32768) (> prod-epoch 32767) (< base-seq -2147483648) (> base-seq 2147483647)
+              (< rec-count 0) (> rec-count 2147483647) (> (+ 61 rlen) 268435456))
+        (u8-vec-make 0 0)
+        (let* ((tot (+ 61 rlen)) (blen (+ 49 rlen))
+               ((a !u8-vec) (put32 (put64 (buf tot) 0 base-off) 8 blen))
+               ((b !u8-vec) (emit (put32 a 12 leader-epoch) 16 2))
+               ((c !u8-vec) (put32 (put16 b 21 attrs) 23 last-off-delta))
+               ((e !u8-vec) (put64 (put64 (put64 c 27 base-ts) 35 max-ts) 43 prod-id))
+               ((f !u8-vec) (put32 (put32 (put16 e 51 prod-epoch) 53 base-seq) 57 rec-count))
+               ((g !u8-vec) (copy-vec f 61 records)) (crc (kafka-crc32c g 21 tot))
+               ((d !u8-vec) (put32 g 17 crc)))
+          (if (= (kafka-validate-batch d 0 tot (+ (FLAG-STRICT) (FLAG-CHECK-CRC))) 0) d (u8-vec-make 0 0)))))))

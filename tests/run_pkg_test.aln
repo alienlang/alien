@@ -345,6 +345,9 @@
 ;;;   arrow_ipc_checked arrow_ipc_checked Apache Arrow IPC Stream & File Format + FlatBuffers hardened
 ;;;         validator and canonical minimal Arrow IPC Stream encoder (--strict-types --caps none,
 ;;;         -O2 --fail-on-opt-fallback, AArch64 -O2 under qemu-aarch64, and Wasm32 compact).
+;;;   kafka_checked kafka_checked Apache Kafka binary wire protocol and RecordBatch v2 (KIP-98 / KIP-482)
+;;;         checked validator and canonical encoders (--strict-types --caps none, -O2 --fail-on-opt-fallback,
+;;;         AArch64 -O2 under qemu-aarch64, and Wasm32 compact).
 ;;;   jpeg_checked jpeg_checked ITU-T T.81 JPEG anti-CVE marker/frame/DQT/DHT/SOS/DRI/RST validator and
 ;;;         checked 1x1 baseline encoder (--strict-types --caps none, -O2 --fail-on-opt-fallback,
 ;;;         AArch64 -O2 under qemu-aarch64, and Wasm32 compact; also run under jpeg and all without duplication).
@@ -4942,6 +4945,8 @@
     (sec "pdf_checked" '((rat run-checked-codec "pdf_checked" "tests/stdlib/checked/pdf_checked_test.aln" "PDF_CHECKED_OK ALL_TESTS_PASSED")))
     ;; Section arrow_ipc_checked: Arrow IPC conformance on x86-64, AArch64, and Wasm32 compact.
     (sec "arrow_ipc_checked" '((rat run-checked-codec "arrow_ipc_checked" "tests/stdlib/checked/arrow_ipc_checked_test.aln" "ARROW_IPC_CHECKED_OK ALL_TESTS_PASSED")))
+    ;; Section kafka_checked: Apache Kafka wire protocol and RecordBatch v2 conformance.
+    (sec "kafka_checked" '((rat run-checked-codec "kafka_checked" "tests/stdlib/checked/kafka_checked_test.aln" "KAFKA_CHECKED_OK ALL_TESTS_PASSED")))
     ;; Section peg: zero-caps strict compiles of text.peg_syntax/text.peg_opt/text.peg_fast/text.peg_vm/text.peg,
     ;; dual-target --opt-notes --fail-on-opt-fallback, deterministic self-hosting/JSON-oracle/LR suite,
     ;; FastPlan optimization & security regressions (x86-64/AArch64/Wasm32 compact with --verify-ir & strict marker checks),
@@ -5402,7 +5407,7 @@
     "image" "gif" "gif_checked" "webp" "webp_checked" "media" "sqlite" "git" "flatbuffers" "arrow"
     "pdf" "fft" "linalg" "autodiff" "ann" "stats" "trees" "binfmt" "bpe" "audio"
     "tsdb" "search" "xlsx" "raster" "x509" "automata" "raft" "ropecrdt" "tls13" "http2"
-    "jwt" "ssh_checked" "elf_checked" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked" "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "brotli_checked" "tiff_checked" "pgwire_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "mysql_checked" "jpeg_checked" "peg"
+    "jwt" "ssh_checked" "elf_checked" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked" "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "brotli_checked" "tiff_checked" "pgwire_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "mysql_checked" "kafka_checked" "jpeg_checked" "peg"
     "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "datalog" "vector" "textidx"
     "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "wav_checked" "bmp_checked" "zstd_checked" "flac_checked" "ttf_checked"
     "snappy_checked" "sqlite_checked" "stack_depth"))
@@ -5455,7 +5460,7 @@
     "linalg" "autodiff" "ann" "stats" "textidx" "trees" "binfmt" "stack_depth" "bpe" "audio"
     "tsdb" "search" "xlsx" "raster" "x509" "gif" "media" "automata" "raft" "cryptoproto"
     "ropecrdt" "tls13" "http2" "jwt" "ssh_checked" "elf_checked" "pe_checked" "macho_checked" "ogg_checked" "mp4_checked"
-    "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "brotli_checked" "tiff_checked" "pgwire_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "mysql_checked" "peg" "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "datalog"
+    "pcap_checked" "net_pkt_checked" "rtp_rtcp_checked" "brotli_checked" "tiff_checked" "pgwire_checked" "mqtt_checked" "parquet_checked" "ebml_checked" "pdf_checked" "resp_checked" "arrow_ipc_checked" "mysql_checked" "kafka_checked" "peg" "scicomp" "vision" "pathfind" "cas" "dsp" "html5" "jsonschema" "datalog"
     "vector" "audio_rt" "cose_checked" "multipart_checked" "tar_checked" "zip_checked" "bmp_checked"))
 
 ;; Expand umbrella aliases ("all", "dw") into individual section names, deduplicating in deterministic order.
