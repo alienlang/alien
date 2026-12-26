@@ -27,123 +27,55 @@
           eval-quant-metrics
           pack-i8-to-u8-vec unpack-u8-vec-to-i8)
   ;; Symmetric per-channel INT8 weight tensor with shape [rows, cols] and per-row positive scales.
-  (struct QuantWeightPC
-    (rows i64)
-    (cols i64)
-    (qdata i64-vec)
-    (scales f64-vec)
-    (method sym))
+  (struct QuantWeightPC (rows i64) (cols i64) (qdata i64-vec) (scales f64-vec) (method sym))
   ;; Symmetric INT8 activation tensor with per-row scales (dynamic) or a single per-tensor scale (static).
-  (struct QuantAct
-    (rows i64)
-    (cols i64)
-    (qdata i64-vec)
-    (scales f64-vec)
-    (dynamic-p bool))
+  (struct QuantAct (rows i64) (cols i64) (qdata i64-vec) (scales f64-vec) (dynamic-p bool))
   ;; Calibration accuracy metrics comparing a quantized approximation against an f64 reference.
-  (struct QuantMetrics
-    (sqnr-db f64)
-    (cosine-sim f64)
-    (max-abs-err f64)
-    (mean-abs-err f64)
-    (rmse f64))
+  (struct QuantMetrics (sqnr-db f64) (cosine-sim f64) (max-abs-err f64) (mean-abs-err f64) (rmse f64))
   ;; Configuration for per-channel MSE clip-threshold calibration over [alpha-min, 1.0].
-  (struct MseCalibCfg
-    (alpha-min f64)
-    (num-steps i64)
-    (refine-iters i64))
-  ;; Internal validation, rounding, and scaling helpers
+  (struct MseCalibCfg (alpha-min f64) (num-steps i64) (refine-iters i64))
   ;; Checks exact shape length == rows * cols without fixnum multiplication overflow.
-  (def- shape-matches-p ((total i64) (rows i64) (cols i64)) -> bool
-    (and (fx> rows 0)
-         (fx> cols 0)
-         (fx= (fxmod total cols) 0)
-         (fx= (fx/ total cols) rows)))
-  ;; Fast canonical stride-1 early-exit check returning index of first |x| >= 1e305 or NaN (4-wide AVX2 vmovmskpd!).
-  (def- check-quant-safe-scan ((v f64-vec) (i i64) (n i64)) -> i64
-    (if (fx>= i n) n
-      (let ((x (f64-vec-ref v i)))
-        (if (and (f64> x -1.0e305) (f64< x 1.0e305)) (check-quant-safe-scan v (fx+ i 1) n) i))))
+  (def- shape-matches-p ((total i64) (rows i64) (cols i64)) -> bool (and (fx> rows 0) (fx> cols 0) (fx= (fxmod total cols) 0) (fx= (fx/ total cols) rows)))
+  ;; Fast canonical stride-1 early-exit check returning t iff every |x| < 1e305 and non-NaN (AVX2 vmovmskpd, 0 spills).
+  (def- check-quant-safe-scan ((v f64-vec) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t (let ((x (f64-vec-ref v i))) (if (and (f64> x -1.0e305) (f64< x 1.0e305)) (check-quant-safe-scan v (fx+ i 1) n) nil))))
   ;; Single-pass check returning 0 (ok), 1 (non-finite), or 2 (INT8 dequant overflow); preserves non-finite precedence.
   (def- check-quant-safe-f64 ((v f64-vec) (i i64) (n i64) (ovf bool)) -> i64
-    (let ((bad (check-quant-safe-scan v i n)))
-      (if (fx>= bad n) (if ovf 2 0) (check-quant-safe-slow v bad n ovf))))
+    (if (check-quant-safe-scan v i n) (if ovf 2 0) (check-quant-safe-slow v i n ovf)))
   ;; Slow scalar path for check-quant-safe-f64 when any value has |x| >= 1e305 or is non-finite.
   (def- check-quant-safe-slow ((v f64-vec) (i i64) (n i64) (ovf bool)) -> i64
     (if (fx>= i n) (if ovf 2 0)
       (let ((x (f64-vec-ref v i)))
-        (cond
-          ((not (num/f64-finite-p x)) 1)
-          ((not (num/f64-finite-p (f64* 127.0 (f64/ (num/f64-abs x) 127.0))))
-           (check-quant-safe-f64 v (fx+ i 1) n t))
-          (t (check-quant-safe-f64 v (fx+ i 1) n ovf))))))
+        (cond ((not (num/f64-finite-p x)) 1)
+              ((not (num/f64-finite-p (f64* 127.0 (f64/ (num/f64-abs x) 127.0)))) (check-quant-safe-slow v (fx+ i 1) n t))
+              (t (check-quant-safe-slow v (fx+ i 1) n ovf))))))
   ;; Scalar fallback finiteness scan for all-finite-f64-p (handles finite vectors whose sum overflows f64).
   (def- all-finite-f64-scan ((v f64-vec) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) t)
-      ((not (num/f64-finite-p (f64-vec-ref v i))) nil)
-      (t (all-finite-f64-scan v (fx+ i 1) n))))
+    (cond ((fx>= i n) t) ((not (num/f64-finite-p (f64-vec-ref v i))) nil) (t (all-finite-f64-scan v (fx+ i 1) n))))
   ;; Returns t iff every element of f64-vec v[i..n) is finite (SIMD f64-vec-sum fast path, exact scalar fallback).
   (def- all-finite-f64-p ((v f64-vec) (i i64) (n i64)) -> bool
-    (if (and (fx= i 0) (fx= n (f64-vec-len v)) (let ((s (f64-vec-sum v))) (f64= (f64- s s) 0.0)))
-      t
-      (all-finite-f64-scan v i n)))
+    (if (and (fx= i 0) (fx= n (f64-vec-len v)) (let ((s (f64-vec-sum v))) (f64= (f64- s s) 0.0))) t (all-finite-f64-scan v i n)))
   ;; Returns t iff every scale in v[i..n) is finite and strictly positive.
   (def- all-pos-finite-p ((v f64-vec) (i i64) (n i64)) -> bool
-    (cond
-      ((fx>= i n) t)
-      (t
-       (let ((s (f64-vec-ref v i)))
-         (if (and (num/f64-finite-p s) (f64> s 0.0))
-           (all-pos-finite-p v (fx+ i 1) n)
-           nil)))))
+    (if (fx>= i n) t (let ((s (f64-vec-ref v i))) (if (and (num/f64-finite-p s) (f64> s 0.0)) (all-pos-finite-p v (fx+ i 1) n) nil))))
   ;; Returns t iff every integer in v[i..n) lies within [lo, hi].
   (def- all-i64-in-range-p ((v i64-vec) (i i64) (n i64) (lo i64) (hi i64)) -> bool
-    (cond
-      ((fx>= i n) t)
-      (t
-       (let ((x (i64-vec-ref v i)))
-         (if (and (fx>= x lo) (fx<= x hi))
-           (all-i64-in-range-p v (fx+ i 1) n lo hi)
-           nil)))))
+    (if (fx>= i n) t (let ((x (i64-vec-ref v i))) (if (and (fx>= x lo) (fx<= x hi)) (all-i64-in-range-p v (fx+ i 1) n lo hi) nil))))
   ;; Rounds a finite f64 within Alien's signed fixnum range (|x| < 2^60) to nearest even integer.
   (def round-even-i64 ((x f64)) -> i64
-    (let* ((fl (f64-floor x))
-           (frac (f64- x fl))
-           (fi (f64->int fl)))
-      (cond
-        ((f64< frac 0.5) fi)
-        ((f64> frac 0.5) (fx+ fi 1))
-        ((fx= (fxand fi 1) 0) fi)
-        (t (fx+ fi 1)))))
+    (let* ((fl (f64-floor x)) (frac (f64- x fl)) (fi (f64->int fl)))
+      (cond ((f64< frac 0.5) fi) ((f64> frac 0.5) (fx+ fi 1)) ((fx= (fxand fi 1) 0) fi) (t (fx+ fi 1)))))
   ;; Converts a non-negative row absmax into a strictly positive INT8 scale (1.0 when all-zero).
-  (def- amax-to-scale ((amax f64)) -> f64
-    (if (f64= amax 0.0)
-      1.0
-      (let ((s (f64/ amax 127.0)))
-        (if (f64> s 0.0) s amax))))
+  (def- amax-to-scale ((amax f64)) -> f64 (if (f64= amax 0.0) 1.0 (let ((s (f64/ amax 127.0))) (if (f64> s 0.0) s amax))))
   ;; Converts a positive row absmax and clip ratio alpha into a strictly positive INT8 scale.
   (def- alpha-to-scale ((amax f64) (alpha f64)) -> f64
-    (let* ((clipped (f64* alpha amax))
-           (s (f64/ clipped 127.0)))
-      (cond
-        ((f64> s 0.0) s)
-        ((f64> clipped 0.0) clipped)
-        (t (amax-to-scale amax)))))
+    (let* ((clipped (f64* alpha amax)) (s (f64/ clipped 127.0))) (cond ((f64> s 0.0) s) ((f64> clipped 0.0) clipped) (t (amax-to-scale amax)))))
   ;; Canonical Family-5 SIMD max/min reductions for exact branchless max(|x|) == max(max(x), -min(x)).
-  (def- row-max-simd ((v &f64-vec) (i i64) (end i64) (mx f64)) -> f64
-    (if (fx>= i end) mx
-      (let ((x (f64-vec-ref v i))) (row-max-simd v (fx+ i 1) end (if (f64> x mx) x mx)))))
-  ;; Canonical Family-5 SIMD min reduction over f64-vec slice [i..end).
-  (def- row-min-simd ((v f64-vec) (i i64) (end i64) (mn f64)) -> f64
-    (if (fx>= i end) mn
-      (let ((x (f64-vec-ref v i))) (row-min-simd v (fx+ i 1) end (if (f64< x mn) x mn)))))
+  (def- row-max-simd ((v &f64-vec) (i i64) (end i64) (mx f64)) -> f64 (if (fx>= i end) mx (let ((x (f64-vec-ref v i))) (row-max-simd v (fx+ i 1) end (if (f64> x mx) x mx)))))
+  (def- row-min-simd ((v f64-vec) (i i64) (end i64) (mn f64)) -> f64 (if (fx>= i end) mn (let ((x (f64-vec-ref v i))) (row-min-simd v (fx+ i 1) end (if (f64< x mn) x mn)))))
   ;; Computes max|v[base+j..base+k)| using SIMD max & min reductions (0-ULP exact on finite values).
   (def- row-amax ((v f64-vec) (base i64) (j i64) (k i64) (acc f64)) -> f64
-    (let* ((s (fx+ base j)) (e (fx+ base k))
-           (mx (row-max-simd v s e acc))
-           (mn (f64- 0.0 (row-min-simd v s e (f64- 0.0 acc)))))
-      (if (f64> mx mn) mx mn)))
+    (let* ((s (fx+ base j)) (e (fx+ base k)) (mx (row-max-simd v s e acc)) (mn (f64- 0.0 (row-min-simd v s e (f64- 0.0 acc))))) (if (f64> mx mn) mx mn)))
   ;; 8-wide AVX-512 / 4-wide AVX2 branchless IEEE-754 RNE quantization storing shifted (qi + 1.5*2^52 + 128) in tmp[0..k) (0-ULP exact).
   (def- quant-row-rne-f64 ((v f64-vec) (base i64) (j i64) (k i64) (scale f64) (tmp !f64-vec)) -> !f64-vec
     (if (fx>= j k) tmp
@@ -169,21 +101,20 @@
        (f64v-to-i64v tmp base (fx+ j 1) k
          (i64-vec-set qdata (fx+ base j) (fx- (u64->fx (u64-and (f64->bits (f64-vec-ref tmp j)) 255)) 128))))
       (t qdata)))
-  ;; 4x-unrolled row dequantization qdata[base..base+k) * scale into out (0 ULP).
-  (def- dequant-row-loop ((qdata i64-vec) (base i64) (j i64) (k i64) (scale f64) (out !f64-vec)) -> !f64-vec
-    (cond
-      ((fx<= (fx+ j 4) k)
-       (let* ((idx (fx+ base j))
-              (v0 (f64* (f64 (i64-vec-ref qdata idx)) scale))
-              (v1 (f64* (f64 (i64-vec-ref qdata (fx+ idx 1))) scale))
-              (v2 (f64* (f64 (i64-vec-ref qdata (fx+ idx 2))) scale))
-              (v3 (f64* (f64 (i64-vec-ref qdata (fx+ idx 3))) scale))
-              ((o1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out idx v0) (fx+ idx 1) v1) (fx+ idx 2) v2) (fx+ idx 3) v3)))
-         (dequant-row-loop qdata base (fx+ j 4) k scale o1)))
-      ((fx< j k)
-       (let ((idx (fx+ base j)))
-         (dequant-row-loop qdata base (fx+ j 1) k scale (f64-vec-set out idx (f64* (f64 (i64-vec-ref qdata idx)) scale)))))
-      (t out)))
+  ;; Single-latch scalar tail for dequant-row-4.
+  (def- dequant-row-tail ((qdata i64-vec) (base i64) (j i64) (k i64) (scale f64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= j k) out
+      (let ((idx (fx+ base j)))
+        (dequant-row-tail qdata base (fx+ j 1) k scale (f64-vec-set out idx (f64* (f64 (i64-vec-ref qdata idx)) scale))))))
+  ;; Single-latch 4x-unrolled row dequantization qdata[base..base+k) * scale into out (0 ULP, slim codegen).
+  (def- dequant-row-4 ((qdata i64-vec) (base i64) (j i64) (k4 i64) (k i64) (scale f64) (out !f64-vec)) -> !f64-vec
+    (if (fx>= j k4) (dequant-row-tail qdata base j k scale out)
+      (let* ((idx (fx+ base j)) (v0 (f64* (f64 (i64-vec-ref qdata idx)) scale))
+             (v1 (f64* (f64 (i64-vec-ref qdata (fx+ idx 1))) scale))
+             (v2 (f64* (f64 (i64-vec-ref qdata (fx+ idx 2))) scale))
+             (v3 (f64* (f64 (i64-vec-ref qdata (fx+ idx 3))) scale)))
+        (dequant-row-4 qdata base (fx+ j 4) k4 k scale
+          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set out idx v0) (fx+ idx 1) v1) (fx+ idx 2) v2) (fx+ idx 3) v3)))))
   ;; Weight quantization: symmetric per-channel INT8 (absmax and MSE clipping)
   ;; Iterates over output channels to build a QuantWeightPC using per-channel absmax scaling.
   (def- quant-weight-absmax-rows ((w f64-vec) (n i64) (k i64) (c i64)
@@ -354,7 +285,7 @@
   ;; Dequantizes all channels of a QuantWeightPC into out.
   (def- dequant-weight-rows ((qdata i64-vec) (scales f64-vec) (n i64) (k i64) (c i64) (out !f64-vec)) -> !f64-vec
     (if (fx>= c n) out
-      (dequant-weight-rows qdata scales n k (fx+ c 1) (dequant-row-loop qdata (fx* c k) 0 k (f64-vec-ref scales c) out))))
+      (dequant-weight-rows qdata scales n k (fx+ c 1) (dequant-row-4 qdata (fx* c k) 0 (fxand k -4) k (f64-vec-ref scales c) out))))
   ;; Reconstructs an f64-vec weight matrix [N, K] from a symmetric per-channel QuantWeightPC.
   (def dequantize-weight-pc ((qw QuantWeightPC)) -> f64-vec
     (let* ((n (quantweightpc-rows qw)) (k (quantweightpc-cols qw))
@@ -404,113 +335,72 @@
   ;; Symmetric per-tensor static INT8 activation quantization with a pre-calibrated positive scale.
   (def quantize-act-static ((a f64-vec) (m i64) (k i64) (scale f64)) -> (pair sym any)
     (let ((total (f64-vec-len a)))
-      (cond
-        ((or (fx<= m 0) (fx<= k 0)) (cons 'err "quantize-act-static: m and k must be positive"))
-        ((not (shape-matches-p total m k)) (cons 'err "quantize-act-static: activation length does not match m * k"))
-        ((or (not (num/f64-finite-p scale)) (num/f64-le scale 0.0) (not (num/f64-finite-p (f64* 127.0 scale))))
-         (cons 'err "quantize-act-static: scale must be finite, positive, and dequant-safe"))
-        ((not (all-finite-f64-p a 0 total)) (cons 'err "quantize-act-static: activation contains non-finite value"))
-        (t
-         (let* ((tlen (if (fx< total 4096) total 4096))
-                ((q1 !i64-vec) (quant-static-chunks a 0 total scale (f64-vec-make tlen 0.0) (i64-vec-make total 0))))
-           (cons 'ok (make-quantact m k q1 (f64-vec-make 1 scale) nil)))))))
+      (cond ((or (fx<= m 0) (fx<= k 0)) (cons 'err "quantize-act-static: m and k must be positive"))
+            ((not (shape-matches-p total m k)) (cons 'err "quantize-act-static: activation length does not match m * k"))
+            ((or (not (num/f64-finite-p scale)) (num/f64-le scale 0.0) (not (num/f64-finite-p (f64* 127.0 scale)))) (cons 'err "quantize-act-static: scale must be finite, positive, and dequant-safe"))
+            ((not (all-finite-f64-p a 0 total)) (cons 'err "quantize-act-static: activation contains non-finite value"))
+            (t (cons 'ok (make-quantact m k (quant-static-chunks a 0 total scale (f64-vec-make (if (fx< total 4096) total 4096) 0.0) (i64-vec-make total 0)) (f64-vec-make 1 scale) nil))))))
   ;; Dequantizes all rows of a dynamic or static QuantAct into out.
   (def- dequant-act-rows ((qdata i64-vec) (scales f64-vec) (dyn bool) (m i64) (k i64) (r i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= r m) out
-      (dequant-act-rows qdata scales dyn m k (fx+ r 1) (dequant-row-loop qdata (fx* r k) 0 k (f64-vec-ref scales (if dyn r 0)) out))))
+    (if (fx>= r m) out (dequant-act-rows qdata scales dyn m k (fx+ r 1) (dequant-row-4 qdata (fx* r k) 0 (fxand k -4) k (f64-vec-ref scales (if dyn r 0)) out))))
   ;; Reconstructs an f64-vec activation matrix [M, K] from a dynamic or static QuantAct.
   (def dequantize-act ((qa QuantAct)) -> f64-vec
-    (let* ((m (quantact-rows qa)) (k (quantact-cols qa)) (qdata (quantact-qdata qa))
-           (scales (quantact-scales qa)) (dyn (quantact-dynamic-p qa)) (total (i64-vec-len qdata)))
-      (cond
-        ((not (shape-matches-p total m k)) (error "dequantize-act: invalid activation shape"))
-        ((not (fx= (f64-vec-len scales) (if dyn m 1))) (error "dequantize-act: scales length mismatch"))
-        (t (dequant-act-rows qdata scales dyn m k 0 (f64-vec-make total 0.0))))))
-  ;; Pure reference matmuls: f64, W8A16, and W8A8
+    (let* ((m (quantact-rows qa)) (k (quantact-cols qa)) (qdata (quantact-qdata qa)) (scales (quantact-scales qa)) (dyn (quantact-dynamic-p qa)) (total (i64-vec-len qdata)))
+      (cond ((not (shape-matches-p total m k)) (error "dequantize-act: invalid activation shape"))
+            ((not (fx= (f64-vec-len scales) (if dyn m 1))) (error "dequantize-act: scales length mismatch"))
+            (t (dequant-act-rows qdata scales dyn m k 0 (f64-vec-make total 0.0))))))
   ;; Validates an optional bias argument (nil or finite f64-vec of length n).
   (def- validate-bias ((where str) (bias any) (n i64)) -> (pair sym any)
-    (cond
-      ((null bias) (cons 'ok nil))
-      ((not (f64-vecp bias))
-       (cons 'err (cat where ": bias must be nil or f64-vec")))
-      ((not (fx= (f64-vec-len bias) n))
-       (cons 'err (cat where ": bias length does not match n")))
-      ((not (all-finite-f64-p bias 0 n))
-       (cons 'err (cat where ": bias contains non-finite value")))
-      (t (cons 'ok bias))))
+    (cond ((null bias) (cons 'ok nil)) ((not (f64-vecp bias)) (cons 'err (cat where ": bias must be nil or f64-vec")))
+          ((not (fx= (f64-vec-len bias) n)) (cons 'err (cat where ": bias length does not match n")))
+          ((not (all-finite-f64-p bias 0 n)) (cons 'err (cat where ": bias contains non-finite value"))) (t (cons 'ok bias))))
   ;; Checks that every scale in sc[i..n) lies strictly in (1e-145, 1e145) so s1*s2 is guaranteed finite and > 1e-290.
   (def- all-safe-scale-p ((sc f64-vec) (i i64) (n i64)) -> bool
-    (if (fx>= i n) t
-      (let ((v (f64-vec-ref sc i)))
-        (if (and (f64> v 1.0e-145) (f64< v 1.0e145))
-          (all-safe-scale-p sc (fx+ i 1) n)
-          nil))))
+    (if (fx>= i n) t (let ((v (f64-vec-ref sc i))) (if (and (f64> v 1.0e-145) (f64< v 1.0e145)) (all-safe-scale-p sc (fx+ i 1) n) nil))))
   ;; Single-pass validate [-127, 127] (BigInt-safe via fixnump) and pack i64-vec into !u8-vec (returns nil on out-of-range).
   (def- val-pack-i8-u8 ((qd i64-vec) (i i64) (n i64) (dst !u8-vec)) -> (? u8-vec)
-    (if (fx>= i n) dst
-      (let ((v (i64-vec-ref qd i)))
-        (if (and (fixnump v) (fx>= v -127) (fx<= v 127))
-          (val-pack-i8-u8 qd (fx+ i 1) n (u8-vec-set dst i (fxand v 255)))
-          nil))))
+    (if (fx>= i n) dst (let ((v (i64-vec-ref qd i))) (if (and (fixnump v) (fx>= v -127) (fx<= v 127)) (val-pack-i8-u8 qd (fx+ i 1) n (u8-vec-set dst i (fxand v 255))) nil))))
   ;; Padded row stride avoiding power-of-2 L1d cache-set aliasing on 32 KiB 8-way L1d (4 KiB set stride).
-  (def- ptq-pad-ld-f64 ((n i64)) -> i64
-    (if (fx= (fxand n 15) 0) (fx+ n 8) n))
-  ;; Single-pass validate [-127, 127] (BigInt-safe via fixnump, 0 rt_w1d_val_to_low_u64!) and transpose i64-vec [rows, cols] into !f64-vec [cols, ld].
-  (def- val-pack-tr-i8-f64 ((qd i64-vec) (r i64) (c i64) (so i64) (to i64) (rows i64) (cols i64) (ld i64) (dst !f64-vec)) -> (? f64-vec)
-    (cond
-      ((fx>= r rows) dst)
-      ((fx<= (fx+ c 4) cols)
-       (let ((v0 (i64-vec-ref qd so)) (v1 (i64-vec-ref qd (fx+ so 1))) (v2 (i64-vec-ref qd (fx+ so 2))) (v3 (i64-vec-ref qd (fx+ so 3))))
-         (if (and (fixnump v0) (fx>= v0 -127) (fx<= v0 127) (fixnump v1) (fx>= v1 -127) (fx<= v1 127)
-                  (fixnump v2) (fx>= v2 -127) (fx<= v2 127) (fixnump v3) (fx>= v3 -127) (fx<= v3 127))
-           (let* ((t1 (fx+ to ld)) (t2 (fx+ t1 ld)) (t3 (fx+ t2 ld))
-                  ((d3 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set dst to (f64 v0)) t1 (f64 v1)) t2 (f64 v2))))
-             (val-pack-tr-i8-f64 qd r (fx+ c 4) (fx+ so 4) (fx+ t3 ld) rows cols ld (f64-vec-set d3 t3 (f64 v3))))
-           nil)))
-      ((fx< c cols)
-       (let ((v (i64-vec-ref qd so)))
-         (if (and (fixnump v) (fx>= v -127) (fx<= v 127))
-           (val-pack-tr-i8-f64 qd r (fx+ c 1) (fx+ so 1) (fx+ to ld) rows cols ld (f64-vec-set dst to (f64 v)))
-           nil)))
-      (t (let ((nr (fx+ r 1))) (val-pack-tr-i8-f64 qd nr 0 so nr rows cols ld dst)))))
-  ;; Single-pass validate [-127, 127] (BigInt-safe via fixnump, 0 rt_w1d_val_to_low_u64!) and pack i64-vec into !f64-vec.
-  (def- val-pack-i8-f64 ((qd i64-vec) (i i64) (n i64) (dst !f64-vec)) -> (? f64-vec)
-    (cond
-      ((fx<= (fx+ i 4) n)
-       (let ((v0 (i64-vec-ref qd i)) (v1 (i64-vec-ref qd (fx+ i 1))) (v2 (i64-vec-ref qd (fx+ i 2))) (v3 (i64-vec-ref qd (fx+ i 3))))
-         (if (and (fixnump v0) (fx>= v0 -127) (fx<= v0 127) (fixnump v1) (fx>= v1 -127) (fx<= v1 127)
-                  (fixnump v2) (fx>= v2 -127) (fx<= v2 127) (fixnump v3) (fx>= v3 -127) (fx<= v3 127))
-           (val-pack-i8-f64 qd (fx+ i 4) n (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dst i (f64 v0)) (fx+ i 1) (f64 v1)) (fx+ i 2) (f64 v2)) (fx+ i 3) (f64 v3)))
-           nil)))
-      ((fx< i n)
-       (let ((v (i64-vec-ref qd i)))
-         (if (and (fixnump v) (fx>= v -127) (fx<= v 127)) (val-pack-i8-f64 qd (fx+ i 1) n (f64-vec-set dst i (f64 v))) nil)))
-      (t dst)))
+  (def- ptq-pad-ld-f64 ((n i64)) -> i64 (if (fx= (fxand n 15) 0) (fx+ n 8) n))
+  ;; 4-row streaming transpose inner loop: 4 sequential reads -> 4 contiguous stores into dst[c*ld + r..r+3] (empty vec = err).
+  (def- val-pack-tr4-c ((qd i64-vec) (s0 i64) (s1 i64) (s2 i64) (s3 i64) (to i64) (c i64) (cols i64) (ld i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= c cols) dst
+      (let ((v0 (i64-vec-ref qd (fx+ s0 c))) (v1 (i64-vec-ref qd (fx+ s1 c))) (v2 (i64-vec-ref qd (fx+ s2 c))) (v3 (i64-vec-ref qd (fx+ s3 c))))
+        (if (and (fixnump v0) (fx>= v0 -127) (fx<= v0 127) (fixnump v1) (fx>= v1 -127) (fx<= v1 127) (fixnump v2) (fx>= v2 -127) (fx<= v2 127) (fixnump v3) (fx>= v3 -127) (fx<= v3 127))
+          (val-pack-tr4-c qd s0 s1 s2 s3 (fx+ to ld) (fx+ c 1) cols ld (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dst to (f64 v0)) (fx+ to 1) (f64 v1)) (fx+ to 2) (f64 v2)) (fx+ to 3) (f64 v3)))
+          (f64-vec-make 0 0.0)))))
+  ;; 1-row tail for val-pack-tr-i8-f64 (empty vec = err).
+  (def- val-pack-tr1-c ((qd i64-vec) (so i64) (to i64) (c i64) (cols i64) (ld i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= c cols) dst (let ((v (i64-vec-ref qd (fx+ so c)))) (if (and (fixnump v) (fx>= v -127) (fx<= v 127)) (val-pack-tr1-c qd so (fx+ to ld) (fx+ c 1) cols ld (f64-vec-set dst to (f64 v))) (f64-vec-make 0 0.0)))))
+  ;; Single-pass validate [-127, 127] (BigInt-safe via fixnump) and 4-row-tiled transpose i64-vec [rows, cols] -> !f64-vec [cols, ld].
+  (def- val-pack-tr-i8-f64 ((qd i64-vec) (r i64) (so i64) (rows i64) (cols i64) (ld i64) (dst !f64-vec)) -> (? f64-vec)
+    (cond ((fx<= (fx+ r 4) rows)
+           (let* ((s1 (fx+ so cols)) (s2 (fx+ s1 cols)) (s3 (fx+ s2 cols)) ((d1 !f64-vec) (val-pack-tr4-c qd so s1 s2 s3 r 0 cols ld dst)))
+             (if (fx= (f64-vec-len d1) 0) nil (val-pack-tr-i8-f64 qd (fx+ r 4) (fx+ s3 cols) rows cols ld d1))))
+          ((fx< r rows) (let (((d1 !f64-vec) (val-pack-tr1-c qd so r 0 cols ld dst))) (if (fx= (f64-vec-len d1) 0) nil (val-pack-tr-i8-f64 qd (fx+ r 1) (fx+ so cols) rows cols ld d1))))
+          (t dst)))
+  ;; Single-latch scalar tail + 4x validate [-127, 127] (BigInt-safe via fixnump) and pack i64-vec into !f64-vec.
+  (def- val-pack-i8-1 ((qd i64-vec) (i i64) (n i64) (dst !f64-vec)) -> (? f64-vec)
+    (if (fx>= i n) dst (let ((v (i64-vec-ref qd i))) (if (and (fixnump v) (fx>= v -127) (fx<= v 127)) (val-pack-i8-1 qd (fx+ i 1) n (f64-vec-set dst i (f64 v))) nil))))
+  (def- val-pack-i8-f64 ((qd i64-vec) (i i64) (n4 i64) (n i64) (dst !f64-vec)) -> (? f64-vec)
+    (if (fx>= i n4) (val-pack-i8-1 qd i n dst)
+      (let ((v0 (i64-vec-ref qd i)) (v1 (i64-vec-ref qd (fx+ i 1))) (v2 (i64-vec-ref qd (fx+ i 2))) (v3 (i64-vec-ref qd (fx+ i 3))))
+        (if (and (fixnump v0) (fx>= v0 -127) (fx<= v0 127) (fixnump v1) (fx>= v1 -127) (fx<= v1 127) (fixnump v2) (fx>= v2 -127) (fx<= v2 127) (fixnump v3) (fx>= v3 -127) (fx<= v3 127))
+          (val-pack-i8-f64 qd (fx+ i 4) n4 n (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set dst i (f64 v0)) (fx+ i 1) (f64 v1)) (fx+ i 2) (f64 v2)) (fx+ i 3) (f64 v3)))
+          nil))))
   ;; Validates shape, scale vector, and [-127, 127] range in one fused pass (mode: 0=f64, 1=u8, 2=tr-f64).
-  (def- validate-quant-mode ((where str) (what str) (qd i64-vec) (sc f64-vec)
-                             (rows i64) (cols i64) (need-s i64) (mode i64)) -> (pair sym any)
+  (def- validate-quant-mode ((where str) (what str) (qd i64-vec) (sc f64-vec) (rows i64) (cols i64) (need-s i64) (mode i64)) -> (pair sym any)
     (let ((n (i64-vec-len qd)))
-      (cond
-        ((not (shape-matches-p n rows cols))
-         (cons 'err (cat where ": invalid " what " shape")))
-        ((not (fx= (f64-vec-len sc) need-s))
-         (cons 'err (cat where ": " what " scales length mismatch")))
-        ((not (all-pos-finite-p sc 0 need-s))
-         (cons 'err (cat where ": " what " scales must be finite and positive")))
-        (t
-         (let ((res (cond
-                      ((fx= mode 1) (val-pack-i8-u8 qd 0 n (u8-vec-make n 0)))
-                      ((fx= mode 2)
-                       (let ((ld (ptq-pad-ld-f64 rows)))
-                         (val-pack-tr-i8-f64 qd 0 0 0 0 rows cols ld (f64-vec-make (fx* cols ld) 0.0))))
-                      (t (val-pack-i8-f64 qd 0 n (f64-vec-make n 0.0))))))
-           (if (null res)
-             (cons 'err (cat where ": " what " data out of [-127, 127]"))
-             (cons 'ok res)))))))
+      (cond ((not (shape-matches-p n rows cols)) (cons 'err (cat where ": invalid " what " shape")))
+            ((not (fx= (f64-vec-len sc) need-s)) (cons 'err (cat where ": " what " scales length mismatch")))
+            ((not (all-pos-finite-p sc 0 need-s)) (cons 'err (cat where ": " what " scales must be finite and positive")))
+            (t (let ((res (cond ((fx= mode 1) (val-pack-i8-u8 qd 0 n (u8-vec-make n 0)))
+                                ((fx= mode 2) (let ((ld (ptq-pad-ld-f64 rows))) (val-pack-tr-i8-f64 qd 0 0 rows cols ld (f64-vec-make (fx* cols ld) 0.0))))
+                                (t (val-pack-i8-f64 qd 0 (fxand n -4) n (f64-vec-make n 0.0))))))
+                 (if (null res) (cons 'err (cat where ": " what " data out of [-127, 127]")) (cons 'ok res)))))))
   ;; Validates a QuantWeightPC operand and packs validated qdata into f64-vec in a single pass.
   (def- validate-quant-weight-f64 ((where str) (qw QuantWeightPC)) -> (pair sym any)
-    (validate-quant-mode where "quantized weight" (quantweightpc-qdata qw) (quantweightpc-scales qw)
-                         (quantweightpc-rows qw) (quantweightpc-cols qw) (quantweightpc-rows qw) 0))
+    (validate-quant-mode where "quantized weight" (quantweightpc-qdata qw) (quantweightpc-scales qw) (quantweightpc-rows qw) (quantweightpc-cols qw) (quantweightpc-rows qw) 0))
   ;; Transposes f64 matrix w[n, k] into padded wt[k, ld] (4x unrolled, zero inner imul).
   (def- transpose-f64-row ((w f64-vec) (so i64) (to i64) (j i64) (k i64) (ld i64) (wt !f64-vec)) -> !f64-vec
     (cond
@@ -1373,15 +1263,17 @@
   ;; 8-wide AVX-512 / 4-wide AVX2 abs-diff into L1D chunk buffer buf[0..tc) (0-ULP exact).
   (def- diff-abs-simd ((r f64-vec) (a f64-vec) (off i64) (j i64) (tc i64) (buf !f64-vec)) -> !f64-vec
     (if (fx>= j tc) buf (let* ((k (fx+ off j)) (d (f64- (f64-vec-ref r k) (f64-vec-ref a k))) (nd (f64- 0.0 d))) (diff-abs-simd r a off (fx+ j 1) tc (f64-vec-set buf j (if (f64> d nd) d nd))))))
-  ;; Single-pass L1d-chunked 8-wide AVX-512 max|ref|, max|approx|, max|ref-approx| reusing 768-elem buf (streams r & a ONCE!).
+  ;; Single-pass L1d-chunked finiteness + 8-wide AVX-512 max|ref|, max|approx|, max|ref-approx| reusing 792-elem buf (streams r & a ONCE!).
   (def- metrics-prescan ((r f64-vec) (a f64-vec) (i i64) (n i64) (rmx f64) (rmn f64) (amx f64) (amn f64) (me f64) (buf !f64-vec)) -> !f64-vec
     (if (fx>= i n)
       (let* ((nrmn (f64- 0.0 rmn)) (mr (if (f64> rmx nrmn) rmx nrmn)) (namn (f64- 0.0 amn)) (ma (if (f64> amx namn) amx namn)))
-        (f64-vec-set (f64-vec-set (f64-vec-set buf 765 mr) 766 ma) 767 me))
-      (let* ((rem (fx- n i)) (tc (if (fx> rem 760) 760 rem)) (e (fx+ i tc))
-             (rmx1 (row-max-simd r i e rmx)) (rmn1 (row-min-simd r i e rmn)) (amx1 (row-max-simd a i e amx)) (amn1 (row-min-simd a i e amn))
-             ((b1 !f64-vec) (diff-abs-simd r a i 0 tc buf)))
-        (metrics-prescan r a e n rmx1 rmn1 amx1 amn1 (row-max-simd b1 0 tc me) b1))))
+        (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set buf 764 1.0) 765 mr) 766 ma) 767 me))
+      (let* ((rem (fx- n i)) (tc (if (fx> rem 760) 760 rem)) (e (fx+ i tc)))
+        (if (or (not (all-finite-f64-scan r i e)) (not (all-finite-f64-scan a i e)))
+          (f64-vec-set buf 764 0.0)
+          (let* ((rmx1 (row-max-simd r i e rmx)) (rmn1 (row-min-simd r i e rmn)) (amx1 (row-max-simd a i e amx)) (amn1 (row-min-simd a i e amn))
+                 ((b1 !f64-vec) (diff-abs-simd r a i 0 tc buf)))
+            (metrics-prescan r a e n rmx1 rmn1 amx1 amn1 (row-max-simd b1 0 tc me) b1))))))
   ;; Clamps a cosine similarity scalar into [-1.0, 1.0].
   (def- clamp-cos ((c f64)) -> f64 (cond ((f64> c 1.0) 1.0) ((f64< c -1.0) -1.0) (t c)))
   ;; Finalizes QuantMetrics from accumulated normalized sums.
@@ -1431,14 +1323,14 @@
   ;; Computes SQNR (dB), cosine similarity, max abs error, MAE, and RMSE between ref and approx.
   (def eval-quant-metrics ((ref f64-vec) (approx f64-vec)) -> (pair sym any)
     (let ((nr (f64-vec-len ref)) (na (f64-vec-len approx)))
-      (cond ((or (fx<= nr 0) (not (fx= nr na))) (cons 'err "eval-quant-metrics: vectors must be non-empty with equal length"))
-            ((or (not (all-finite-f64-p ref 0 nr)) (not (all-finite-f64-p approx 0 na))) (cons 'err "eval-quant-metrics: inputs must contain only finite values"))
-            (t (let* (((mbuf !f64-vec) (metrics-prescan ref approx 0 nr 0.0 0.0 0.0 0.0 0.0 (f64-vec-make 792 0.0)))
-                      (mr (f64-vec-ref mbuf 765)) (ma (f64-vec-ref mbuf 766)) (me (f64-vec-ref mbuf 767)))
-                 (cond ((not (num/f64-finite-p me)) (cons 'err "eval-quant-metrics: difference overflows finite f64"))
-                       ((and (f64= mr 0.0) (f64= ma 0.0)) (cons 'ok (make-quantmetrics 120.0 1.0 0.0 0.0 0.0)))
-                       ((and (f64> mr 0.0) (f64> ma 0.0) (f64> me 0.0)) (cons 'ok (eval-metrics-chunks ref approx 0 nr mr ma me mbuf (f64-vec-make 5 0.0))))
-                       (t (cons 'ok (eval-metrics-loop ref approx 0 nr mr ma me 0.0 0.0 0.0 0.0 0.0)))))))))
+      (if (or (fx<= nr 0) (not (fx= nr na))) (cons 'err "eval-quant-metrics: vectors must be non-empty with equal length")
+        (let* (((mbuf !f64-vec) (metrics-prescan ref approx 0 nr 0.0 0.0 0.0 0.0 0.0 (f64-vec-make 792 0.0)))
+               (ok (f64= (f64-vec-ref mbuf 764) 1.0)) (mr (f64-vec-ref mbuf 765)) (ma (f64-vec-ref mbuf 766)) (me (f64-vec-ref mbuf 767)))
+          (cond ((not ok) (cons 'err "eval-quant-metrics: inputs must contain only finite values"))
+                ((not (num/f64-finite-p me)) (cons 'err "eval-quant-metrics: difference overflows finite f64"))
+                ((and (f64= mr 0.0) (f64= ma 0.0)) (cons 'ok (make-quantmetrics 120.0 1.0 0.0 0.0 0.0)))
+                ((and (f64> mr 0.0) (f64> ma 0.0) (f64> me 0.0)) (cons 'ok (eval-metrics-chunks ref approx 0 nr mr ma me mbuf (f64-vec-make 5 0.0))))
+                (t (cons 'ok (eval-metrics-loop ref approx 0 nr mr ma me 0.0 0.0 0.0 0.0 0.0))))))))
   ;; Signed int8 <-> two's-complement u8-vec packing for FFI interop
   ;; Packs signed int8 elements qv[i..n) into two's-complement bytes in out.
   (def- pack-i8-loop ((qv i64-vec) (i i64) (n i64) (out !u8-vec)) -> !u8-vec
