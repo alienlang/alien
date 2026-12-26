@@ -1427,6 +1427,32 @@
     (check "fin-exit: listener closed" (q/quic-listener-close l))
     (if (eq (at tr 0) 'ok) t (error (str (at tr 1))))))
 
+;; Build n strictly increasing MAX_DATA frames (1..n).
+(def- maxdata-frames ((k i64) (n i64) (acc (list q/QFrame))) -> (list q/QFrame)
+  (if (fx>= k n) (reverse acc) (maxdata-frames (fx+ k 1) n (cons (q/FMaxData (fx+ 1 k)) acc))))
+
+;; Best-of-reps wall time in microseconds for processing fs in space 2 on a config allowing max-s streams.
+(def- maxdata-best-us ((max-s i64) (fs (list q/QFrame)) (reps i64) (best i64)) -> i64 !io
+  (if (fx<= reps 0) best
+    (let* ((cfg (q/make-quicconfig "" "" "fc-md" 0 30000 1048576 262144 max-s))
+           (t0 (sys-time-ns))
+           (r (q/quic-debug-frames cfg nil 2 fs))
+           (us (fx/ (fx- (sys-time-ns) t0) 1000)))
+      (if (fx>= (nth 0 r) 0) -1
+        (maxdata-best-us max-s fs (fx- reps 1) (if (or (fx< best 0) (fx< us best)) us best))))))
+
+;; MAX_DATA updates with zero sendable streams must not scan all open streams on every frame (O(frames * streams)).
+(def- max-data-scaling-check () -> bool !io
+  (let* ((md (maxdata-frames 0 4000 nil))
+         (u1 (maxdata-best-us 2048 (cons (q/FStream 0 0 "x" nil) md) 3 -1))
+         (u100 (maxdata-best-us 2048 (cons (q/FStream 396 0 "x" nil) md) 3 -1))
+         (u1000 (maxdata-best-us 2048 (cons (q/FStream 3996 0 "x" nil) md) 3 -1))
+         (ratio-x10 (if (or (fx< u1 0) (fx< u1000 0)) -1 (fx/ (fx* 10 u1000) (if (fx< u1 1) 1 u1)))))
+    (check (cat "MAX_DATA x4000 cost must not scale linearly with idle open streams (limit 8x; 1-stream="
+                (str u1) "us, 100-streams=" (str u100) "us, 1000-streams=" (str u1000)
+                "us, ratio-x10=" (str ratio-x10) ")")
+      (and (fx>= ratio-x10 0) (fx<= ratio-x10 80)))))
+
 ;; Entry point: handle --exit-client and --hold-tok modes, else run all flow-control checks.
 (def xa-cli-main () -> i64 (!io !actors !fs !exec !try)
   (let* ((av (sys-argv))
@@ -1444,6 +1470,7 @@
        (let* ((id (q/quic-new-identity))
               (t0 (sys-time-ns))
               (exe (resolve-self-exe (car av))))
+         (max-data-scaling-check)
          (burst-cap-tests id)
          (one-stream id "stream window" 1048576 1000 16000)
          (one-stream id "connection window" 1000 1048576 16000)

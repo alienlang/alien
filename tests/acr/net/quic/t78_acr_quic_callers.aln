@@ -346,6 +346,22 @@
 (def- flow-at ((read i64)) -> w/QFlow
   (w/make-qflow 0 0 (fx+ read 100) read read 0 0 0 0 0 0 0 0 0 100 100 0 0 2 nil nil 1200))
 
+;; Which streams wait for MAX_DATA (RFC 9000 Section 4.1): one with bytes to send once the connection credit is used up, not
+;; an idle one and not one that only its own limit holds back. Waking puts each stream into the send queue once.
+(def- test-blocked-streams () -> bool
+  (let* ((idle (w/new-stream 0 100 100))
+         (busy (qtx/stream-append-tx idle "abc" nil))
+         (used (w/qflow-with-tx-data (w/qflow-with-peer-max-data (flow-at 0) 50) 50))
+         (left (w/qflow-with-peer-max-data used 51))
+         (p1 (w/sidq-pop (qcc/wake-blocked (w/sidq-push (w/sidq-single 4) 8) (list 8 12))))
+         (p2 (w/sidq-pop (cdr p1)))
+         (p3 (w/sidq-pop (cdr p2))))
+    (check "bytes to send and no connection credit" (qcc/conn-blocked-p busy used))
+    (check "an idle stream does not wait" (not (qcc/conn-blocked-p idle used)))
+    (check "connection credit left" (not (qcc/conn-blocked-p busy left)))
+    (check "woken streams follow the queued ones, once each"
+      (and (fx= (car p1) 4) (fx= (car p2) 8) (fx= (car p3) 12) (w/sidq-empty-p (cdr p3))))))
+
 ;; Entry point.
 (def xa-cli-main () -> i64 (!io !actors !fs-ro)
   (test-path-budget)
@@ -358,5 +374,6 @@
   (test-key-discard-keeps-data)
   (test-receive-limits)
   (test-number-range)
-  (print "PASS t78_acr_quic_callers: path-budget=ok rtt=ok loss=ok packet-numbers=ok key-discard=ok limits=ok range=ok")
+  (test-blocked-streams)
+  (print "PASS t78_acr_quic_callers: path-budget=ok rtt=ok loss=ok packet-numbers=ok key-discard=ok limits=ok range=ok blocked=ok")
   0)

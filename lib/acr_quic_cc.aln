@@ -15,7 +15,7 @@
     cids-on-peer-new cids-pop-peer
     icbrt cubic-k-ms cubic-w-cubic cubic-new-cong cubic-on-path-change cubic-rtt-update
     cubic-on-ack cubic-on-loss cubic-burst-cap
-    stream-sendable-delta stream-del-delta close-tx-drained
+    stream-sendable-delta stream-del-delta close-tx-drained conn-blocked-p wake-blocked
     PendQ pendq-n pendq-raised pendq-with-raised pendq-empty pendq-empty-p pendq-list pendq-push
     pendq-push-all pendq-requeue pendq-raise pendq-take pendq-cap credit-withheld)
   (import acr_quic_wire :as w)
@@ -425,6 +425,15 @@
   (def (close-tx-drained f) ((q w/SidQ) (pend (list f)) (sent (w/SentTree f))
                              (sendable-n i64)) -> bool
     (and (w/sidq-empty-p q) (null pend) (fx= (w/sn-count sent) 0) (fx<= sendable-n 0)))
+
+  ;; True when stream st has something to send but the connection flow control credit of fl is used up, so it leaves the
+  ;; send queue until MAX_DATA. A stream held back only by its own limit waits for MAX_STREAM_DATA instead.
+  (def conn-blocked-p ((st w/QStream) (fl w/QFlow)) -> bool
+    (and (w/stream-sendable st) (fx>= (w/qflow-tx-data fl) (w/qflow-peer-max-data fl))))
+
+  ;; Put the streams ks that waited for connection credit back into send queue q.
+  (def wake-blocked ((q w/SidQ) (ks (list i64))) -> w/SidQ
+    (if (null ks) q (wake-blocked (w/sidq-push q (car ks)) (cdr ks))))
 
   ;; ==========================================================================
   ;; 5. Queued control frames

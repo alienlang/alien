@@ -114,12 +114,6 @@
   (def quic-encode-frames ((fs (list QFrame))) -> str
     (cond ((null fs) "") ((null (cdr fs)) (quic-encode-frame (car fs))) (t (enc-frames-loop fs nil))))
 
-  ;; Decode a STREAM frame body using the OFF/LEN/FIN bits of its type byte.
-  (def- dec-stream ((s str) (p i64) (end i64) (ft i64)) -> (? (pair QFrame i64))
-    (let ((r (dec-stream-raw s p end ft)))
-      (if (null r) nil
-        (cons (FStream (car (car (car r))) (cdr (car (car r))) (car (cdr (car r))) (cdr (cdr (car r)))) (cdr r)))))
-
   ;; Decode a frame whose body is n varints, building it with mk.
   (def- dec-ints ((s str) (p i64) (end i64) (n i64) (mk (fn ((list i64)) QFrame))) -> (? (pair QFrame i64))
     (let ((r (vlqs s p end n nil))) (if (null r) nil (cons (mk (car r)) (cdr r)))))
@@ -140,7 +134,10 @@
       ((fx= ft 7)
        (let ((rs (dec-lenbytes s p end)))
          (if (or (null rs) (fx= (len (car rs)) 0)) nil (cons (FNewToken (car rs)) (cdr rs)))))
-      ((and (fx>= ft 8) (fx<= ft 15)) (dec-stream s p end ft))
+      ;; The OFF, LEN and FIN bits are in the type byte.
+      ((and (fx>= ft 8) (fx<= ft 15))
+       (let ((r (dec-stream-raw s p end ft)))
+         (if (null r) nil (cons (FStream (car (car (car r))) (cdr (car (car r))) (car (cdr (car r))) (cdr (cdr (car r)))) (cdr r)))))
       ((fx= ft 16) (dec-ints s p end 1 (lambda ((v (list i64))) -> QFrame (FMaxData (nth 0 v)))))
       ((fx= ft 17) (dec-ints s p end 2 (lambda ((v (list i64))) -> QFrame (FMaxStreamData (nth 0 v) (nth 1 v)))))
       ((or (fx= ft 18) (fx= ft 19) (fx= ft 22) (fx= ft 23))
@@ -373,11 +370,12 @@
 
   ;; Complete connection actor state; born, rx-bytes, tx-bytes and validated drive the server
   ;; handshake timeout and the RFC 9000 Section 8.1 anti-amplification limit, and path-resps counts
-  ;; queued PATH_RESPONSE frames so a PATH_CHALLENGE flood cannot grow the send queue.
+  ;; queued PATH_RESPONSE frames so a PATH_CHALLENGE flood cannot grow the send queue. blocked holds the streams that left
+  ;; sendq for lack of connection credit.
   (struct QConn
     (client bool) (fd i64) (ip str) (port i64) (dcid str) (scid str) (odcid str) (cfg QuicConfig)
     (state i64) (sp0 QSpace) (sp1 QSpace) (sp2 QSpace)
-    (streams (map i64 QStream)) (tx-sendable-n i64) (sendq SidQ) (new-streams (list i64))
+    (streams (map i64 QStream)) (tx-sendable-n i64) (sendq SidQ) (blocked (map i64 bool)) (new-streams (list i64))
     (flow QFlow) (cc QCong) (cnt QCnt) (hs QHs)
     (reads (list QPend)) (accepts (list QPend)) (readys (list QPend))
     (endpoint (? (pid QMsg))) (early (list str)) (last-rx i64)
@@ -410,7 +408,7 @@
       (make-qconn client fd ip port dcid scid odcid cfg 0
                   (if client (new-space ck sk) (new-space sk ck)) (new-space (no-keys) (no-keys))
                   (new-space (no-keys) (no-keys))
-                  (map) 0 (sidq-empty) nil flow (qcc/cubic-new-cong)
+                  (map) 0 (sidq-empty) (map) nil flow (qcc/cubic-new-cong)
                   (make-qcnt 0 0 0 0 0 0) hs nil nil nil endpoint nil now -1 "" -1 -1 nil 0 "" "" 0 nil 0 0
                   nil now 0 0 client 0 (qcc/empty-path (seed-bytes seed "path-secret")) (qcc/cids-init scid) rd
                   (qtx/sku-empty) -1 (qtx/make-qgso t nil 0 0) -1)))
@@ -688,11 +686,6 @@
   (def- enqueue-send ((c QConn) (sid i64)) -> QConn
     (qconn-with-sendq c (sidq-push (qconn-sendq c) sid)))
 
-  ;; Re-enqueue every stream with pending data (after a MAX_DATA credit increase).
-  (def- enqueue-all ((c QConn) (ks (list i64))) -> QConn
-    (if (null ks) c
-      (enqueue-all (if (stream-sendable (get (qconn-streams c) (car ks))) (enqueue-send c (car ks)) c) (cdr ks))))
-
   ;; Validate a receive- or send-side stream frame and apply any implicitly opened peer streams.
   (def- check-part-frame ((c QConn) (send-side bool) (sid i64) (what str)) -> QConn
     (let ((r (qtx/stream-part-check (qconn-client c) send-side sid what (quicconfig-max-stream-data (qconn-cfg c))
@@ -707,15 +700,19 @@
   ;; Garbage collect a finished stream; peer streams return MAX_STREAMS credit.
   (def- maybe-gc ((c QConn) (sid i64)) -> QConn
     (let ((sm (qconn-streams c)))
-      (if (not (has sm sid)) c
-        (let ((local (local-sid c sid)) (uni (uni-sid sid)))
-          (if (not (qtx/stream-gc-ready (get sm sid) local uni)) c
+      (if (not (has sm sid))
+        c
+        (let ((local (local-sid c sid))
+              (uni (uni-sid sid)))
+          (if (not (qtx/stream-gc-ready (get sm sid) local uni))
+            c
             (let* ((d (qcc/stream-del-delta sm sid))
                    (c0 (qconn-with-new-streams (qconn-with-streams c (del sm sid))
                          (drop-sid (qconn-new-streams c) sid nil)))
                    (c1 (if (fx= d 0) c0
-                         (qconn-with-tx-sendable-n c0 (fx+ (qconn-tx-sendable-n c0) d)))))
-              (if local c1 (credit-streams c1 uni))))))))
+                         (qconn-with-tx-sendable-n c0 (fx+ (qconn-tx-sendable-n c0) d))))
+                   (c2 (if (has (qconn-blocked c1) sid) (qconn-with-blocked c1 (del (qconn-blocked c1) sid)) c1)))
+              (if local c2 (credit-streams c2 uni))))))))
 
   ;; Count a closed peer stream and raise MAX_STREAMS when half the window has been used, or only count it (window 0)
   ;; while too many frames wait to be sent; next-packet makes up for that once they went out.
@@ -808,7 +805,8 @@
       ((FMaxData n)
        (let ((fl (qconn-flow c)))
          (if (fx<= n (qflow-peer-max-data fl)) c
-           (enqueue-all (qconn-with-flow c (qflow-with-peer-max-data fl n)) (map-keys (qconn-streams c))))))
+           (let ((c1 (qconn-with-flow c (qflow-with-peer-max-data fl n))) (b (qconn-blocked c)))
+             (if (fx= (len b) 0) c1 (qconn-with-blocked (qconn-with-sendq c1 (qcc/wake-blocked (qconn-sendq c) (map-keys b))) (map)))))))
       ((FMaxStreamData sid n)
        (let ((c1 (check-part-frame c t sid "MAX_STREAM_DATA"))) (if (conn-done c1) c1 (on-max-stream-data c1 sid n))))
       ;; Every count up to 2^60 is legal (larger ones fail decoding); keep at most the count we can open.
@@ -1169,7 +1167,8 @@
           (if (not (has (qconn-streams c) sid)) (fill-streams (qconn-with-sendq c rest) room acc tries)
             (let ((fs (qtx/fill-one-stream (get (qconn-streams c) sid) (qconn-flow c) sid room)))
               (if (not (qtx/fillstep-ok fs))
-                (fill-streams (qconn-with-sendq c rest) room acc (fx+ tries 1))
+                (fill-streams (qconn-with-sendq (if (qcc/conn-blocked-p (qtx/fillstep-st fs) (qconn-flow c))
+                                                  (qconn-with-blocked c (put (qconn-blocked c) sid t)) c) rest) room acc (fx+ tries 1))
                 (let* ((nq (if (qtx/fillstep-more fs) (sidq-push rest sid) rest))
                        (c1 (qconn-with-flow (qconn-with-sendq (put-stream c (qtx/fillstep-st fs)) nq) (qtx/fillstep-fl fs)))
                        (c2 (if (qtx/fillstep-fin fs) (maybe-gc c1 sid) c1)))
