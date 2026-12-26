@@ -17,13 +17,29 @@
 ;;;   (i) AArch64 cross-compile + qemu-aarch64 cold4x2, matrix, traps, and worker-count check.
 ;;; Aggressive stress modes (all verified at -O1, -O2, and -O2 --gc-size 65536):
 ;;;   sat16:      16x16 L1 saturation, n=17 serial fallback, and widths 1,2,3,7,15,16,17.
-;;;   depth4:     depth-3/4 nested storm (2x2x2x2, 4x2x2x2) exercising TC+70008 = -1.
+;;;   depth4:     depth-3/4 nested storm (2x2x2x2, 4x2x2x2), split while the fan-out product is below the thread count.
 ;;;   pmap_l1:    nested par-let inside pmap, pmap-vec, and pfold L0 jobs.
 ;;;   skew:       asymmetric 20x straggler across 4x16 (16 rounds) stressing M5 l1_clr.
 ;;;   multi_trap: simultaneous traps across all 4 outer bindings interleaved with leaves (60 rounds).
-;;;   actor_race: 8 concurrent actors x 12 waves (96 actors) competing for slot 0 + l1_scratch.
+;;;   actor_race: 8 concurrent actors x 12 waves (96 actors) competing for the 16 L1 slots and scratch heaps.
 ;;;   heap_mix:   mixed 64 KiB u8-vec, f64-vec, nested cons, str, and pvec across 4x4 + GC churn.
 ;;;   fut_storm:  8 concurrent futures running 16-way par-let racing 40 outer L0+L1 rounds.
+;;; A blocked force or join runs no unrelated work (x86-64 and qemu-aarch64, every run time-limited):
+;;;   dag:        future chain, future shared by a 2x2 par-let, par-let future forced from L1 leaves, and a future run by
+;;;               its forcer while workers wait for it, at w=1..8.
+;;;   catch:      catch-return and unwind-protect frames live across par-let, future and force (also with --otel).
+;;;   deep:       forcing from 24K-28K frames while an unrelated 20K-frame future is queued.
+;;;   deepbusy:   a future that needs its own 20K frames, forced from 26K frames while every worker is busy or holds a
+;;;               deferred leaf until the enclosing job retires.
+;;;   hol:        a 5 ms future forced while a long one is queued.
+;;;   strand:     an actor that traps right after claiming a future still resolves it.
+;;;   stkbound:   321-depth boundary sweep across rt_b_force -> rt_w2p_fut_run_claimed (H1).
+;;;   defrst_wake: w=3 2-way L0 deferred-leaf par-let + idle Worker 2 + delay sweep under --gc-size 524288 (H2).
+;;;   m1_peer:    w=2 25K-frame future forced from 24K frames while peer worker runs 10K tiny (force (future 1)) x150 (M1).
+;;;   chain:      deep recursive future chain(200/1000, 4us) and chain(500, 135us) plus par8-chain(200) latency/parity (R5).
+;;;   grow_race:  live multi-thread cold w=1->w=4 pool-grow stress complementing the deterministic started=2/published=1/blocked=1
+;;;               rt_w2p_fut_wait unit proof in tests/compiler/selftest/xa_air_ra_rt_selftest.aln (R5/R6).
+;;;   fan_200_7:  4-way par-let spawning 200 ~7 us futures per branch (800 total) parity + T8 latency regression check (R6).
 
 (import sh :as sh)
 (import str :as s)
@@ -446,6 +462,248 @@
     "                        (fx+ (if (fx= (force f6) want-f) 1 0) (if (fx= (force f7) want-f) 1 0))))))\n"
     "    (fx+ lok fok)))\n"))
 
+;; Fixture part 7: acyclic future graphs that deadlock when a blocked force or join runs unrelated work:
+;; a chain, a future shared by a 2x2 par-let, a par-let future forced from L1 leaves, and a future that runs its own
+;; par-let on its forcer while pool workers wait for it.
+(def- fixture-dag () -> str
+  (cat
+    "(def- lp-dag ((sel i64) (k i64) (n i64) (acc i64)) -> i64\n"
+    "  (if (fx= k 0) acc\n"
+    "    (lp-dag sel (fx- k 1) n\n"
+    "      (fxand (fx+ acc (cond ((fx= sel 0) (dag-chain n)) ((fx= sel 1) (dag-shared n)) ((fx= sel 2) (dag-p n)) (t (dag-held n)))) 1048575))))\n"
+    "(def- dag-chain ((n i64)) -> i64\n"
+    "  (let* ((g (future (burn-hp n 1))) (a (future (fx+ 1 (force g)))) (b (future (fx+ 1 (force a)))) (c (future (fx+ 1 (force b)))))\n"
+    "    (fx+ (burn-hp (fx/ n 4) 2) (fx+ (force b) (force c)))))\n"
+    "(def- dag-shared ((n i64)) -> i64\n"
+    "  (let* ((g (future (burn-hp n 1))) (a (future (fx+ 1 (force g)))))\n"
+    "    (par-let ((x (par-let ((p (force a)) (q (force a))) (fx+ p q))) (y (par-let ((p (force a)) (q (force a))) (fx+ p q)))) (fx+ x y))))\n"
+    "(def- dag-p ((n i64)) -> i64\n"
+    "  (let* ((a (future (par-let ((p (burn-hp (fx/ n 4) 1)) (q (burn-hp n 2))) (fx+ p q)))) (_w (burn-hp (fx/ n 8) 9)))\n"
+    "    (par-let ((u (par-let ((x (burn-hp (fx/ n 2) 3)) (y (force a)) (z (force a)) (w (force a))) (fx+ (fx+ x y) (fx+ z w))))\n"
+    "              (v (burn-hp (fx/ n 2) 4))) (fx+ u v))))\n"
+    "(def- dag-held ((n i64)) -> i64\n"
+    "  (let* ((h (future (let ((z (burn-hp n 5))) (par-let ((a (burn-hp n z)) (b (burn-hp n 2)) (c (burn-hp n 3)) (d (burn-hp n 4))) (fx+ (fx+ a b) (fx+ c d))))))\n"
+    "         (g1 (future (fx+ 1 (force h)))) (g2 (future (fx+ 1 (force h)))) (r (force h)))\n"
+    "    (fx+ r (fx+ (force g1) (force g2)))))\n"
+    "(def- fut4-hp ((k i64) (id i64)) -> i64\n"
+    "  (let ((a (future (burn-hp k id))) (b (future (burn-hp k (fx+ id 1)))) (c (future (burn-hp k (fx+ id 2)))) (d (future (burn-hp k (fx+ id 3)))))\n"
+    "    (fx+ (fx+ (force a) (force b)) (fx+ (force c) (force d)))))\n"
+    "(def- fut2-fut4-hp ((k i64)) -> i64 (let ((a (future (fut4-hp k 1))) (b (future (fut4-hp k 5)))) (fx+ (force a) (force b))))\n"
+    "(def- par2-fut4-hp ((k i64)) -> i64 (par-let ((a (fut4-hp k 1)) (b (fut4-hp k 5))) (fx+ a b)))\n"))
+
+;; Fixture part 8: catch-return and unwind-protect frames live across par-let, future and force, whose tasks use
+;; catch-return themselves.
+(def- fixture-catch () -> str
+  (cat
+    "(def- esc ((k i64)) -> i64 (if (fx> k 0) (return-val (fx* k 2)) 0))\n"
+    "(def- ct-in ((k i64)) -> i64 (catch-return (fx+ (esc k) 1000000)))\n"
+    "(def- ct-pl ((k i64)) -> i64 (par-let ((a (ct-in k)) (b (ct-in (fx+ k 1)))) (fx+ a b)))\n"
+    "(def- ct-work ((k i64)) -> i64\n"
+    "  (let ((f (future (ct-in k))) (g (future (ct-pl k))))\n"
+    "    (fx+ (par-let ((a (ct-pl k)) (b (ct-pl (fx+ k 2)))) (fx+ a b)) (fx+ (force f) (force g)))))\n"
+    "(def- ct-one ((k i64)) -> i64 (catch-return (fx+ 7000000 (esc (ct-work k)))))\n"
+    "(def- ct-two ((k i64)) -> i64\n"
+    "  (catch-return (let ((u (catch-return (fx+ 5000000 (esc (ct-work k)))))) (fx+ 7000000 (esc (fx+ u (ct-work (fx+ k 1))))))))\n"
+    "(def- ct-lp ((n i64) (acc i64)) -> i64\n"
+    "  (if (fx= n 0) acc (ct-lp (fx- n 1) (fxand (fx+ acc (fx+ (ct-one n) (fx* 3 (ct-two n)))) 1048575))))\n"
+    "(def- ct-up ((k i64)) -> i64 !io\n"
+    "  (catch-return (unwind-protect (fx+ 7000000 (esc (fx+ (ct-one k) (ct-work k)))) (print (cat \"CLEAN \" (str k))))))\n"
+    "(def- ct-bad ((k i64)) -> i64 !io\n"
+    "  (catch-return (unwind-protect (let ((f (future (if (fx> (ct-in k) 0) (error \"ct-boom\") 0)))) (fx+ (ct-work k) (force f))) (print (cat \"CLEAN-ERR \" (str k))))))\n"
+    "(def- ct-pool ((n i64)) -> i64 (par-let ((x (ct-lp n 0)) (y (ct-lp n 1)) (z (ct-lp n 2))) (fx+ x (fx+ y z))))\n"
+    "(def- ct-run () -> i64 (!io !try)\n"
+    "  (print (cat \"CATCH \" (str (ct-one 3)) \" \" (str (ct-two 3)) \" \" (str (ct-lp 60 0)) \" \" (str (ct-pool 20))))\n"
+    "  (print (cat \"UP \" (str (ct-up 4))))\n"
+    "  (let ((r (xa-try (lambda () (ct-bad 5))))) (print (cat \"UP-ERR \" (str (vec-ref r 1)))))\n"
+    "  (print (cat \"AFTER \" (str (ct-one 9))))\n"
+    "  0)\n"))
+
+;; Fixture part 9: a 26K-frame caller beside idle, busy or parked workers, a short future queued beside a long one, and
+;; an actor that traps between claiming a future and entering its task (catch stack full), which must still resolve it.
+(def- fixture-stack () -> str
+  (cat
+    "(def- frames ((d i64)) -> i64 (if (fx= d 0) 0 (fx+ 1 (frames (fx- d 1)))))\n"
+    "(def- deep-force ((d i64) (g (future i64))) -> i64 (if (fx= d 0) (force g) (fx+ 1 (deep-force (fx- d 1) g))))\n"
+    "(def- deep-one ((d i64) (n i64)) -> i64\n"
+    "  (let* ((g (future (burn-hp n 1))) (g2 (future (burn-hp n 2))) (g3 (future (burn-hp n 3))) (h (future (frames 20000)))\n"
+    "         (r (deep-force d g)))\n"
+    "    (fx+ (fx+ r (force h)) (fx+ (force g2) (force g3)))))\n"
+    "(def- deep-run ((ds (list i64)) (acc str)) -> str !try\n"
+    "  (if (null ds) acc (deep-run (cdr ds) (cat acc \" \" (str (vec-ref (xa-try (lambda () (deep-one (car ds) 20000000))) 1))))))\n"
+    "(def- busy-force ((d i64) (n i64)) -> i64\n"
+    "  (let* ((b0 (future (burn-hp 1000 1))) (b1 (future (burn-hp n 1))) (b2 (future (burn-hp n 2))) (b3 (future (burn-hp n 3)))\n"
+    "         (w (burn-hp 3000000 4)) (h (future (frames 20000))) (r (deep-force d h)))\n"
+    "    (if (fx= -1 (fx+ (fx+ w (force b0)) (fx+ (force b1) (fx+ (force b2) (force b3))))) 0 r)))\n"
+    "(def- held-leaf ((k i64)) -> f64-vec\n"
+    "  (f64-vec-make 32768 (f64 (if (fx= k 0) (let ((g (future (burn-hp 1000 7)))) (deep-force 26000 g)) k))))\n"
+    "(def- held-lp ((n i64) (acc i64)) -> i64\n"
+    "  (if (fx= n 0) acc\n"
+    "    (held-lp (fx- n 1)\n"
+    "      (par-let ((a (held-leaf 0)) (b (held-leaf 1)) (c (held-leaf 2)) (d (held-leaf 3)))\n"
+    "        (fx+ acc (f64->int (f64+ (f64+ (f64-vec-ref a 5) (f64-vec-ref b 6)) (f64+ (f64-vec-ref c 7) (f64-vec-ref d 8)))))))))\n"
+    "(def- hol-ms () -> str !io\n"
+    "  (let* ((a (future (burn-hp 3000000 1))) (b (future (burn-hp 3000000 2))) (c (future (burn-hp 3000000 3)))\n"
+    "         (big (future (burn-hp 360000000 4))) (t0 (sys-time-ns)) (_w (burn-hp 100000 1)) (v (force a)) (t1 (sys-time-ns))\n"
+    "         (vs (fx+ v (fx+ (force b) (fx+ (force c) (force big))))) (t2 (sys-time-ns)))\n"
+    "    (cat (str vs) \" \" (str (fx/ (fx- t1 t0) 1000000)) \" \" (str (fx/ (fx- t2 t0) 1000000)))))\n"
+    "(def- st-pm ((p i64) (f (future i64))) -> i64\n"
+    "  (if (fx= p 0) (force f) (fx+ 1 (vec-ref (pmap-vec (lambda ((x i64)) -> i64 (fx+ x (st-pm (fx- p 1) f))) (vec 0)) 0))))\n"
+    "(def- st-ct ((d i64) (p i64) (f (future i64))) -> i64\n"
+    "  (if (fx= d 0) (st-pm p f) (catch-return (fx+ (esc 0) (fx+ 1 (st-ct (fx- d 1) p f))))))\n"
+    "(def- st-act ((parent pid) (f (future i64))) -> i64 !actors (let ((_s (send parent (st-ct 1708 94 f)))) 0))\n"
+    "(def- st-run () -> str (!actors !try)\n"
+    "  (let* ((z (future 1)) (busy (future (burn-hp 300000000 2))) (f (future (burn-hp 1000 3))) (_m (monitor (spawn st-act (list (self) f))))\n"
+    "         (d (recv)) (r (xa-try (lambda () (force f)))) (_b (fx+ (force z) (force busy))))\n"
+    "    (cat (if (pairp d) \"down \" \"value \") (str (vec-ref r 0)) \" \" (str (vec-ref r 1)))))\n"))
+
+;; Fixture part 10: R3 regressions (H1 stack-guard boundary sweep, H2 def_rst wake stealing, M1 exact hp+896).
+(def- fixture-r3-regressions () -> str
+  (cat
+    "(def- sb-par-one ((d i64) (g (future i64))) -> i64\n"
+    "  (par-let ((a (let ((_w (burn-hp 600000 1))) (deep-force d g)))\n"
+    "            (b (f64-vec-make 32768 1.0)))\n"
+    "    (if (fx= (f64-vec-len b) 32768) a -1)))\n"
+    "(def- sb-try-one ((d i64)) -> i64 !try\n"
+    "  (let* ((b0 (future 0))\n"
+    "         (b1 (future (burn-hp 300000 1)))\n"
+    "         (g (future 42))\n"
+    "         (r1 (xa-try (lambda () (sb-par-one d g))))\n"
+    "         (r2 (xa-try (lambda () (force g))))\n"
+    "         (_b (fx+ (force b0) (force b1))))\n"
+    "    (if (and (eq (vec-ref r1 0) 'ok) (fx= (vec-ref r1 1) (fx+ d 42)) (eq (vec-ref r2 0) 'ok) (fx= (vec-ref r2 1) 42)) 1\n"
+    "      (if (and (eq (vec-ref r1 0) 'err) (or (and (eq (vec-ref r2 0) 'ok) (fx= (vec-ref r2 1) 42))\n"
+    "                                            (eq (vec-ref r2 0) 'err))) 2 0))))\n"
+    "(def- sb-find-lim ((lo i64) (hi i64) (done-f (future i64))) -> i64 !try\n"
+    "  (if (fx>= lo hi) lo\n"
+    "    (let* ((mid (fxshr (fx+ lo hi) 1))\n"
+    "           (r (xa-try (lambda () (sb-par-one mid done-f)))))\n"
+    "      (if (eq (vec-ref r 0) 'ok) (sb-find-lim (fx+ mid 1) hi done-f) (sb-find-lim lo mid done-f)))))\n"
+    "(def- sb-sweep ((d i64) (hi i64) (ok i64)) -> i64 !try\n"
+    "  (if (fx> d hi) ok\n"
+    "    (let ((st (sb-try-one d)))\n"
+    "      (if (fx= st 0) -1 (sb-sweep (fx+ d 1) hi (fx+ ok 1))))))\n"
+    "(def- sb-run () -> i64 !try\n"
+    "  (let* ((done-f (future 0))\n"
+    "         (_d (force done-f))\n"
+    "         (lim (sb-find-lim 0 262144 done-f))\n"
+    "         (lo (if (fx> lim 160) (fx- lim 160) 0)))\n"
+    "    (sb-sweep lo (fx+ lim 160) 0)))\n"
+    "(def- defrst-one ((b i64)) -> i64\n"
+    "  (par-let ((a (let* ((_w (burn-hp b 1)) (g (future 1))) (deep-force 26000 g)))\n"
+    "            (v (f64-vec-make 32768 1.0)))\n"
+    "    (if (fx= (f64-vec-len v) 32768) a -1)))\n"
+    "(def- defrst-sweep ((b i64)) -> i64\n"
+    "  (if (fx> b 600000) 1\n"
+    "    (if (fx= (defrst-one b) 26001) (defrst-sweep (fx+ b 600)) 0)))\n"
+    "(def- defrst-lp ((n i64) (ok i64)) -> i64\n"
+    "  (if (fx= n 0) ok (defrst-lp (fx- n 1) (fx+ ok (defrst-sweep 0)))))\n"
+    "(def- defrst-run () -> i64\n"
+    "  (let ((_warm (par-let ((a (burn-hp 1000 1)) (b (burn-hp 1000 2)) (c (burn-hp 1000 3))) (fx+ (fx+ a b) c))))\n"
+    "    (defrst-lp 5 0)))\n"
+    "(def- peer-small-futs ((k i64) (acc i64)) -> i64\n"
+    "  (if (fx= k 0) acc\n"
+    "    (let ((sf (future 1)))\n"
+    "      (peer-small-futs (fx- k 1) (fxand (fx+ acc (force sf)) 1048575)))))\n"
+    "(def- m1-peer-lp ((n i64) (ok i64)) -> i64 !try\n"
+    "  (if (fx= n 0) ok\n"
+    "    (let* ((z (future 1))\n"
+    "           (peer (future (peer-small-futs 10000 n)))\n"
+    "           (_b (burn-hp 100000 2))\n"
+    "           (h (future (frames 25000)))\n"
+    "           (r (xa-try (lambda () (deep-force 24000 h))))\n"
+    "           (_z (force z))\n"
+    "           (_p (force peer))\n"
+    "           (good (and (eq (vec-ref r 0) 'ok) (fx= (vec-ref r 1) 49000))))\n"
+    "      (m1-peer-lp (fx- n 1) (if good (fx+ ok 1) ok)))))\n"
+    "(def- chain-rec ((n i64) (k i64)) -> i64\n"
+    "  (if (fx<= n 0) 0\n"
+    "    (let ((f (future (fx+ (burn-hp k n) (chain-rec (fx- n 1) k)))))\n"
+    "      (fx+ 1 (force f)))))\n"
+    "(def- par8-chain ((n i64) (k i64)) -> i64\n"
+    "  (par-let ((a (chain-rec n k)) (b (chain-rec n k)) (c (chain-rec n k)) (d (chain-rec n k))\n"
+    "            (e (chain-rec n k)) (f (chain-rec n k)) (g (chain-rec n k)) (h (chain-rec n k)))\n"
+    "    (fx+ (fx+ (fx+ a b) (fx+ c d)) (fx+ (fx+ e f) (fx+ g h)))))\n"
+    "(def- chain-run () -> str !io\n"
+    "  (let* ((_w (force (future (burn-hp 1000 1))))\n"
+    "         (t0 (sys-time-ns)) (v1 (chain-rec 200 2000)) (t1 (sys-time-ns))\n"
+    "         (v2 (chain-rec 1000 2000)) (t2 (sys-time-ns))\n"
+    "         (v3 (chain-rec 500 68000)) (t3 (sys-time-ns))\n"
+    "         (v4 (par8-chain 200 2000)) (t4 (sys-time-ns)))\n"
+    "    (cat (str v1) \":\" (str v2) \":\" (str v3) \":\" (str v4) \" \"\n"
+    "         (str (fx/ (fx- t1 t0) 1000)) \" \" (str (fx/ (fx- t2 t1) 1000)) \" \"\n"
+    "         (str (fx/ (fx- t3 t2) 1000)) \" \" (str (fx/ (fx- t4 t3) 1000)))))\n"
+    "(def- grow-race-act ((parent pid) (h (future i64))) -> i64 (!actors !try)\n"
+    "  (let ((r (xa-try (lambda () (deep-force 24000 h)))))\n"
+    "    (send parent (if (and (eq (vec-ref r 0) 'ok) (fx= (vec-ref r 1) 49000)) 1 0))\n"
+    "    0))\n"
+    "(def- grow-race-run () -> i64 (!actors !try)\n"
+    "  (let* ((_w1 (par-let ((a (burn-hp 1000 1)) (b (burn-hp 1000 2))) (fx+ a b)))\n"
+    "         (b0 (future 1))\n"
+    "         (busy (future (burn-hp 40000000 3)))\n"
+    "         (h (future (frames 25000)))\n"
+    "         (_a (spawn grow-race-act (list (self) h)))\n"
+    "         (_g (par-let ((x (burn-hp 20000 4)) (y (burn-hp 20000 5))\n"
+    "                       (z (burn-hp 20000 6)) (w (burn-hp 20000 7)))\n"
+    "               (fx+ (fx+ x y) (fx+ z w))))\n"
+    "         (ok (recv))\n"
+    "         (_b (fx+ (force b0) (force busy))))\n"
+    "    ok))\n"
+    "(def- fan-mk ((n i64) (k i64) (acc (list (future i64)))) -> (list (future i64))\n"
+    "  (if (fx<= n 0) acc (fan-mk (fx- n 1) k (cons (future (burn-hp k n)) acc))))\n"
+    "(def- fan-rv ((xs (list (future i64))) (acc (list (future i64)))) -> (list (future i64))\n"
+    "  (if (null xs) acc (fan-rv (cdr xs) (cons (car xs) acc))))\n"
+    "(def- fan-sum ((xs (list (future i64))) (acc i64)) -> i64\n"
+    "  (if (null xs) acc (fan-sum (cdr xs) (fxand (fx+ acc (force (car xs))) 268435455))))\n"
+    "(def- fan-fw ((n i64) (k i64)) -> i64 (fan-sum (fan-rv (fan-mk n k nil) nil) 0))\n"
+    "(def- fan4-once ((n i64) (k i64)) -> i64\n"
+    "  (par-let ((x (fan-fw n k)) (y (fan-fw n k)) (z (fan-fw n k)) (w (fan-fw n k)))\n"
+    "    (fx+ (fx+ x y) (fx+ z w))))\n"
+    "(def- fan4-rep ((r i64) (n i64) (k i64) (acc i64)) -> i64\n"
+    "  (if (fx<= r 0) acc (fan4-rep (fx- r 1) n k (fxand (fx+ acc (fan4-once n k)) 268435455))))\n"
+    "(def- fan-200-7-run () -> str !io\n"
+    "  (let* ((_w (fan4-once 200 4100))\n"
+    "         (t0 (sys-time-ns)) (v (fan4-rep 5 200 4100 0)) (t1 (sys-time-ns)))\n"
+    "    (cat (str v) \" \" (str (fx/ (fx- t1 t0) 5000)))))\n"))
+
+;; Fixture helpers for R7 regressions: chain3000 (t1), dbl60 (t2), coarse_fan (100x0.54ms), fullq_err (unforced+forced).
+(def- fixture-r7-regressions () -> str
+  (cat
+    "(def- ch3k ((n i64) (p (future i64))) -> (future i64)\n"
+    "  (if (fx= n 0) p (ch3k (fx- n 1) (future (fx+ 1 (force p))))))\n"
+    "(def- chain3000-run () -> i64 (force (future (force (ch3k 3000 (future 0))))))\n"
+    "(def- dbl ((n i64) (p (future i64))) -> (future i64)\n"
+    "  (if (fx= n 0) p (dbl (fx- n 1) (future (fxand (fx+ (force p) (force p)) 1023)))))\n"
+    "(def- dbl60-run () -> str !io\n"
+    "  (let* ((t0 (sys-time-ns))\n"
+    "         (v (par-let ((a (force (dbl 60 (future 1)))) (b (force (dbl 9 (future 1))))) (fx+ a (fx+ b 5))))\n"
+    "         (t1 (sys-time-ns)))\n"
+    "    (cat (str v) \" \" (str (fx/ (fx- t1 t0) 1000)))))\n"
+    "(def- coarse-fan-run () -> str !io\n"
+    "  (let* ((_w (force (future (burn-hp 1000 1))))\n"
+    "         (t0 (sys-time-ns)) (v1 (force (future (fan-fw 100 320000)))) (t1 (sys-time-ns))\n"
+    "         (v2 (par-let ((a (fan-fw 100 320000)) (b 1)) (fx+ a b))) (t2 (sys-time-ns)))\n"
+    "    (cat (str v1) \" \" (str v2) \" \" (str (fx/ (fx- t1 t0) 1000)) \" \" (str (fx/ (fx- t2 t1) 1000)))))\n"
+    "(def- fullq-err-run () -> str !try\n"
+    "  (let* ((fill (fan-mk 320 40000 nil))\n"
+    "         (unforced (let ((fe (future (error \"boom\"))))\n"
+    "                     (if (futurep fe) 42 0)))\n"
+    "         (fe2 (future (error \"boom\")))\n"
+    "         (r1 (xa-try (lambda () (force fe2))))\n"
+    "         (r2 (xa-try (lambda () (force fe2))))\n"
+    "         (s (fan-sum fill 0))\n"
+    "         (ok (if (and (fx= unforced 42)\n"
+    "                      (eq (vec-ref r1 0) 'err) (equal (vec-ref r1 1) \"boom\")\n"
+    "                      (eq (vec-ref r2 0) 'err) (equal (vec-ref r2 1) \"boom\"))\n"
+    "               1 0)))\n"
+    "    (cat (str ok) \" \" (str s))))\n"
+    "(def- dp ((n i64)) -> i64 (if (fx= n 0) 0 (let ((r (dp (fx- n 1)))) (fx+ 1 (fxand r 1048575)))))\n"
+    "(def- mk ((n i64) (acc (list (future i64)))) -> (list (future i64))\n"
+    "  (if (fx= n 0) acc (mk (fx- n 1) (cons (future (dp 45000)) acc))))\n"
+    "(def- at ((d i64)) -> (list (future i64))\n"
+    "  (if (fx= d 0) (mk 400 nil) (let ((r (at (fx- d 1)))) (if (fx= d -1) (cdr r) r))))\n"
+    "(def- sm ((l (list (future i64))) (a i64)) -> i64 (if (null l) a (sm (cdr l) (fx+ a (force (car l))))))\n"
+    "(def t3 () -> i64 (par-let ((x (sm (at 16000) 0)) (y (sm (at 16000) 0))) (fx+ x y)))\n"))
+
 ;; Fixture CLI dispatcher for all original and aggressive modes.
 (def- fixture-main () -> str
   (cat
@@ -456,6 +714,36 @@
     "    (fx+ (fx+ a b) (fx+ c d))))\n"
     "(def- outer-l1-hp ((k i64)) -> i64\n"
     "  (par-let ((x (l1-4-hp k)) (y 1)) (fx+ x y)))\n"
+    "(def- tree-2x2x2-hp ((k i64)) -> i64\n"
+    "  (par-let ((a (par-let ((p (par-let ((x (burn-hp k 1)) (y (burn-hp k 2))) (fx+ x y)))\n"
+    "                         (q (par-let ((x (burn-hp k 3)) (y (burn-hp k 4))) (fx+ x y))))\n"
+    "                 (fx+ p q)))\n"
+    "            (b (par-let ((p (par-let ((x (burn-hp k 5)) (y (burn-hp k 6))) (fx+ x y)))\n"
+    "                         (q (par-let ((x (burn-hp k 7)) (y (burn-hp k 8))) (fx+ x y))))\n"
+    "                 (fx+ p q))))\n"
+    "    (fx+ a b)))\n"
+    "(def- fut-2x4-hp ((k i64)) -> i64\n"
+    "  (let ((f1 (future (l1-4-hp k)))\n"
+    "        (f2 (future (par-let ((a (burn-hp k 5)) (b (burn-hp k 6))\n"
+    "                              (c (burn-hp k 7)) (d (burn-hp k 8)))\n"
+    "                      (fx+ (fx+ a b) (fx+ c d))))))\n"
+    "    (fx+ (force f1) (force f2))))\n"
+    "(def- fut4-chk ((base i64) (n i64)) -> i64\n"
+    "  (let ((a (future (chunk base n))) (b (future (chunk (fx+ base 1) n)))\n"
+    "        (c (future (chunk (fx+ base 2) n))) (d (future (chunk (fx+ base 3) n))))\n"
+    "    (fx+ (fx+ (force a) (force b)) (fx+ (force c) (force d)))))\n"
+    "(def- fut2x4-parity ((n i64)) -> i64\n"
+    "  (let* ((a (let ((f1 (future (par-let ((x (chunk 1 n)) (y (chunk 2 n))\n"
+    "                                        (z (chunk 3 n)) (w (chunk 4 n)))\n"
+    "                                (fx+ (fx+ x y) (fx+ z w)))))\n"
+    "                  (f2 (future (par-let ((x (chunk 5 n)) (y (chunk 6 n))\n"
+    "                                        (z (chunk 7 n)) (w (chunk 8 n)))\n"
+    "                                (fx+ (fx+ x y) (fx+ z w))))))\n"
+    "              (fx+ (force f1) (force f2))))\n"
+    "         (b (let ((f1 (future (fut4-chk 1 n))) (f2 (future (fut4-chk 5 n))))\n"
+    "              (fx+ (force f1) (force f2))))\n"
+    "         (c (par-let ((x (fut4-chk 1 n)) (y (fut4-chk 5 n))) (fx+ x y))))\n"
+    "    (if (and (fx= a b) (fx= b c)) a (error \"fut2x4-mismatch\"))))\n"
     "(def- rfind-rparen ((s str) (i i64)) -> i64\n"
     "  (cond ((fx< i 0) -1) ((fx= (byte s i) 41) i) (t (rfind-rparen s (fx- i 1)))))\n"
     "(def- skip-sp ((s str) (i i64) (n i64)) -> i64\n"
@@ -485,6 +773,42 @@
     "  (let* ((args (sys-argv)) (cmd (last-str args \"vmlim\")))\n"
     "    (cond ((equal cmd \"cold4x2\")\n"
     "           (print (cat (str (nested4x2 32768)) \" \" (read-proc-field \"Threads:\"))))\n"
+    "          ((equal cmd \"cold2x2x2\")\n"
+    "           (print (cat (str (nested2x2x2 32768)) \" \" (read-proc-field \"Threads:\"))))\n"
+    "          ((equal cmd \"fut2x4\")\n"
+    "           (print (cat \"FUT2X4 \" (str (fut2x4-parity 8192)) \" \" (read-proc-field \"Threads:\"))))\n"
+    "          ((equal cmd \"tree_hp\")\n"
+    "           (let ((v (tree-2x2x2-hp 60000000)))\n"
+    "             (print (cat \"TREE_HP \" (str v) \" \" (peak-thread-utime)))))\n"
+    "          ((equal cmd \"fut2x4_hp\")\n"
+    "           (let ((v (fut-2x4-hp 60000000)))\n"
+    "             (print (cat \"FUT2X4_HP \" (str v) \" \" (peak-thread-utime)))))\n"
+    "          ((equal cmd \"fut2fut4_hp\")\n"
+    "           (let ((v (fut2-fut4-hp 60000000)))\n"
+    "             (print (cat \"FUT2FUT4_HP \" (str v) \" \" (peak-thread-utime)))))\n"
+    "          ((equal cmd \"par2fut4_hp\")\n"
+    "           (let ((v (par2-fut4-hp 60000000)))\n"
+    "             (print (cat \"PAR2FUT4_HP \" (str v) \" \" (peak-thread-utime)))))\n"
+    "          ((equal cmd \"dag\")\n"
+    "           (print (cat \"DAG \" (str (lp-dag 0 20 200000 0)) \" \" (str (lp-dag 1 20 200000 0)) \" \"\n"
+    "                       (str (lp-dag 2 20 200000 0)) \" \" (str (lp-dag 3 20 200000 0)))))\n"
+    "          ((equal cmd \"catch\") (ct-run))\n"
+    "          ((equal cmd \"deep\") (print (cat \"DEEP\" (deep-run (list 24000 26000 28000 10000) \"\"))))\n"
+    "          ((equal cmd \"deepbusy\")\n"
+    "           (print (cat \"DEEPBUSY \" (str (vec-ref (xa-try (lambda () (busy-force 26000 500000000))) 1)) \" \" (str (held-lp 8 0)))))\n"
+    "          ((equal cmd \"hol\") (print (cat \"HOL \" (hol-ms))))\n"
+    "          ((equal cmd \"strand\") (print (cat \"STRAND \" (st-run))))\n"
+    "          ((equal cmd \"stkbound\") (print (cat \"STKBOUND \" (str (sb-run)))))\n"
+    "          ((equal cmd \"defrst_wake\") (print (cat \"DEFRST_WAKE \" (str (defrst-run)))))\n"
+    "          ((equal cmd \"m1_peer\") (print (cat \"M1_PEER \" (str (m1-peer-lp 150 0)))))\n"
+    "          ((equal cmd \"chain\") (print (cat \"CHAIN \" (chain-run))))\n"
+    "          ((equal cmd \"grow_race\") (print (cat \"GROW_RACE \" (str (grow-race-run)))))\n"
+    "          ((equal cmd \"fan_200_7\") (print (cat \"FAN_200_7 \" (fan-200-7-run))))\n"
+    "          ((equal cmd \"chain3000\") (print (cat \"CHAIN3000 \" (str (chain3000-run)))))\n"
+    "          ((equal cmd \"dbl60\") (print (cat \"DBL60 \" (dbl60-run))))\n"
+    "          ((equal cmd \"coarse_fan\") (print (cat \"COARSE_FAN \" (coarse-fan-run))))\n"
+    "          ((equal cmd \"fullq_err\") (print (cat \"FULLQ_ERR \" (fullq-err-run))))\n"
+    "          ((equal cmd \"t3\") (print (cat \"T3 \" (str (t3)))))\n"
     "          ((equal cmd \"matrix\")\n"
     "           (print (cat (str (nested4x2 4096)) \":\" (str (nested2x2 4096)) \":\"\n"
     "                       (str (nested4x3 2048)) \":\" (str (nested4x4 2048)) \":\"\n"
@@ -556,48 +880,53 @@
   (let* ((got (first-line (run-mode bin w "cold4x2" 0 0 flags)))
          (parts (s/split-str got " "))
          (sum (car parts))
-         (tstr (nth 1 parts)))
+         (tstr (nth 1 parts))
+         (sk (if (equal tstr "NA") 1 0)))
     (if (not (equal sum want-sum))
       (error (cat tag " w=" (str w) " cold4x2 sum: got " sum ", want " want-sum)))
-    (if (equal tstr "NA")
+    (if (fx> sk 0)
       (print (cat "[SKIP] " tag " w=" (str w) " thread-count check (no /proc/self/status)"))
       (let ((thr (s/parse-uint tstr)))
         (if (or (null thr) (fx< thr min-thr))
           (error (cat tag " w=" (str w) " cold4x2 threads: got " tstr ", want >=" (str min-thr))))))
     (print (cat "PASS " tag " w=" (str w) " cold4x2 sum=" sum " threads=" tstr))
-    0))
+    sk))
 
 ;; Check H1 repeated short-lived actor nested par-let checksums and flat VmSize on Linux.
 (def- check-actor-leak ((bin str) (tag str) (w i64)) -> i64 (!io !exec)
   (let* ((got (first-line (run-mode bin w "actorleak" 0 0 nil)))
          (parts (s/split-str got " "))
          (ok (nth 1 parts))
-         (dstr (nth 2 parts)))
+         (dstr (nth 2 parts))
+         (sk (if (equal dstr "NA") 1 0)))
     (if (not (equal ok "44"))
       (error (cat tag " w=" (str w) " actorleak ok: got " ok ", want 44")))
-    (if (equal dstr "NA")
+    (if (fx> sk 0)
       (print (cat "[SKIP] " tag " w=" (str w) " actorleak VmSize delta (no /proc/self/status)"))
       (let ((delta (s/parse-uint dstr)))
         (if (or (null delta) (fx> delta 65536))
           (error (cat tag " w=" (str w) " actorleak VmSize grew by " dstr " KiB (limit 65536 KiB)")))))
     (print (cat "PASS " tag " w=" (str w) " actorleak ok=" ok " delta_kb=" dstr))
-    0))
+    sk))
 
 ;; Check cold-start future-vs-L0 race checksums and pool growth (when /proc/self/status readable).
 (def- check-fut-mode ((bin str) (tag str) (w i64) (mode str) (want-pfx str) (ncpu i64) (flags (list str))) -> i64 (!io !exec)
   (let* ((got (first-line (run-mode bin w mode 0 0 flags)))
          (parts (s/split-str got " "))
          (head (cat (car parts) " " (nth 1 parts)))
-         (tstr (nth 2 parts)))
+         (tstr (nth 2 parts))
+         (sk (if (or (equal tstr "NA") (fx< ncpu 2)) 1 0)))
     (if (not (equal head want-pfx))
       (error (cat tag " w=" (str w) " " mode ": got " got ", want " want-pfx)))
-    (if (equal tstr "NA")
-      (print (cat "[SKIP] " tag " w=" (str w) " " mode " growth check (no /proc/self/status)"))
-      (let ((thr (s/parse-uint tstr)))
-        (if (and (fx>= ncpu 2) (or (null thr) (fx< thr 2)))
-          (error (cat tag " w=" (str w) " " mode " threads: got " tstr ", want >=2")))))
+    (cond ((equal tstr "NA")
+           (print (cat "[SKIP] " tag " w=" (str w) " " mode " growth check (no /proc/self/status)")))
+          ((fx< ncpu 2)
+           (print (cat "[SKIP] " tag " w=" (str w) " " mode " growth check (ncpu=" (str ncpu) ")")))
+          (t (let ((thr (s/parse-uint tstr)))
+               (if (or (null thr) (fx< thr 2))
+                 (error (cat tag " w=" (str w) " " mode " threads: got " tstr ", want >=2"))))))
     (print (cat "PASS " tag " w=" (str w) " " mode " " head " threads=" tstr))
-    0))
+    sk))
 
 ;; Check tight virtual-memory serial fallback parity (122880..180224 KiB on Linux).
 (def- check-vmlim ((bin str) (tag str) (want str) (is-linux bool)) -> i64 (!io !exec)
@@ -606,7 +935,7 @@
       (if (not (equal got want))
         (error (cat tag " vmlim parity: got " got ", want " want)))
       (print (cat "[SKIP] " tag " ulimit -v limit enforcement (non-Linux host); parity PASS"))
-      0)
+      1)
     (let ((g1 (first-line (run-mode bin 4 "vmlim" 0 122880 nil)))
           (g2 (first-line (run-mode bin 4 "vmlim" 0 131072 nil)))
           (g3 (first-line (run-mode bin 4 "vmlim" 0 147456 nil)))
@@ -623,16 +952,17 @@
   (let* ((got (first-line (run-mode bin w "actor_race" 0 0 flags)))
          (parts (s/split-str got " "))
          (ok (nth 1 parts))
-         (dstr (nth 2 parts)))
+         (dstr (nth 2 parts))
+         (sk (if (equal dstr "NA") 1 0)))
     (if (not (equal ok "96"))
       (error (cat tag " w=" (str w) " actor_race ok: got " ok ", want 96")))
-    (if (equal dstr "NA")
+    (if (fx> sk 0)
       (print (cat "[SKIP] " tag " w=" (str w) " actor_race VmSize delta (no /proc/self/status)"))
       (let ((delta (s/parse-uint dstr)))
         (if (or (null delta) (fx> delta 65536))
           (error (cat tag " w=" (str w) " actor_race VmSize grew by " dstr " KiB (limit 65536 KiB)")))))
     (print (cat "PASS " tag " w=" (str w) " actor_race ok=" ok " delta_kb=" dstr))
-    0))
+    sk))
 
 ;; Prove non-owner L1 leaf execution via peak single-thread Linux utime (conservation of CPU work:
 ;; a single owner running all 4 leaves burns >=100% of w=1 utime, while helping splits it <=70%, immune to quota & spinning).
@@ -647,17 +977,21 @@
       (error (cat tag " help_proof w=1 parity failed: " g1)))
     (if (or (not (equal (car p8) "HELP_PROOF")) (not (equal (nth 1 p8) "553012235")))
       (error (cat tag " help_proof w=8 parity failed: " g8)))
-    (if (or (equal b1 "NA") (equal b8 "NA"))
-      (print (cat "[SKIP] " tag " help_proof peak-thread utime check (no /proc/self/task)"))
-      (let ((u1 (s/parse-uint b1)) (u8 (s/parse-uint b8)))
-        (if (or (null u1) (null u8))
-          (error (cat tag " help_proof unparseable utime: w1=" b1 " w8=" b8)))
-        (if (fx< u1 10)
-          (print (cat "[SKIP] " tag " help_proof peak-thread utime too small: w1=" b1))
-          (if (and (fx>= ncpu 2) (fx> (fx* u8 10) (fx* u1 7)))
-            (error (cat tag " help_proof w=8 peak-thread utime not split across helpers: w1=" b1 " w8=" b8))))))
-    (print (cat "PASS " tag " help_proof peak_utime_w1=" b1 " peak_utime_w8=" b8))
-    0))
+    (let ((sk (cond ((or (equal b1 "NA") (equal b8 "NA"))
+                     (print (cat "[SKIP] " tag " help_proof peak-thread utime check (no /proc/self/task)")) 1)
+                    ((fx< ncpu 2)
+                     (print (cat "[SKIP] " tag " help_proof split check (ncpu=" (str ncpu) ")")) 1)
+                    (t (let ((u1 (s/parse-uint b1)) (u8 (s/parse-uint b8)))
+                         (if (or (null u1) (null u8))
+                           (error (cat tag " help_proof unparseable utime: w1=" b1 " w8=" b8)))
+                         (if (fx< u1 10)
+                           (progn (print (cat "[SKIP] " tag " help_proof peak-thread utime too small: w1=" b1)) 1)
+                           (progn
+                             (if (fx> (fx* u8 10) (fx* u1 7))
+                               (error (cat tag " help_proof w=8 peak-thread utime not split across helpers: w1=" b1 " w8=" b8)))
+                             0)))))))
+      (print (cat "PASS " tag " help_proof peak_utime_w1=" b1 " peak_utime_w8=" b8))
+      sk)))
 
 ;; Run the 8 aggressive L1 stress modes across w=4, w=8, w=16, and --gc-size 65536.
 (def- check-aggressive ((bin str) (opt str) (ncpu i64)) -> i64 (!io !exec)
@@ -682,15 +1016,242 @@
     (expect bin opt 8 "skew" 0 gc64 want-sk)
     (expect bin opt 8 "multi_trap" 0 nil "MULTI_TRAP 60")
     (expect bin opt 8 "multi_trap" 0 gc64 "MULTI_TRAP 60")
-    (check-actor-race bin opt 8 nil)
-    (check-actor-race bin opt 8 gc64)
-    (expect bin opt 8 "heap_mix" 0 nil "HEAP_MIX 16")
-    (expect bin opt 8 "heap_mix" 0 gc64 "HEAP_MIX 16")
-    (check-fut-mode bin opt 8 "fut_storm" "FUT_STORM 48" ncpu nil)
-    (check-fut-mode bin opt 8 "fut_storm" "FUT_STORM 48" ncpu gc64)
-    (check-fut-mode bin opt 16 "fut_storm" "FUT_STORM 48" ncpu nil)))
+    (let ((s1 (check-actor-race bin opt 8 nil))
+          (s2 (check-actor-race bin opt 8 gc64)))
+      (expect bin opt 8 "heap_mix" 0 nil "HEAP_MIX 16")
+      (expect bin opt 8 "heap_mix" 0 gc64 "HEAP_MIX 16")
+      (fx+ (fx+ s1 s2)
+           (fx+ (check-fut-mode bin opt 8 "fut_storm" "FUT_STORM 48" ncpu nil)
+                (fx+ (check-fut-mode bin opt 8 "fut_storm" "FUT_STORM 48" ncpu gc64)
+                     (check-fut-mode bin opt 16 "fut_storm" "FUT_STORM 48" ncpu nil)))))))
 
-;; Run the full matrix for one optimization level against the T=1 baseline outputs.
+;; Prove that a nested mode of 8 equal leaves runs on more than 4 threads at w=8 when ncpu>=8. With 4 threads some thread
+;; burns >=25% of the w=1 time and with 8 each burns 12.5%, so the peak must be <=22%. A host stall can make one leaf
+;; wait for a second, so `tries` runs are allowed.
+(def- check-nested-scale ((bin str) (tag str) (mode str) (pfx str) (ncpu i64) (tries i64)) -> i64 (!io !exec)
+  (let* ((g1 (first-line (run-mode bin 1 mode 0 0 nil)))
+         (p1 (s/split-str g1 " "))
+         (g8 (first-line (run-mode bin 8 mode 0 0 nil)))
+         (p8 (s/split-str g8 " "))
+         (b1 (nth 2 p1))
+         (b8 (nth 2 p8))
+         (u1 (s/parse-uint b1))
+         (u8 (s/parse-uint b8)))
+    (if (or (not (equal (car p1) pfx)) (not (equal (car p8) pfx)) (not (equal (nth 1 p1) (nth 1 p8))))
+      (error (cat tag " " mode " parity failed: " g1 " vs " g8)))
+    (cond ((or (equal b1 "NA") (equal b8 "NA"))
+           (print (cat "[SKIP] " tag " " mode " peak-thread utime check (no /proc/self/task)")) 1)
+          ((or (null u1) (null u8)) (error (cat tag " " mode " unparseable utime: w1=" b1 " w8=" b8)))
+          ((or (fx< ncpu 8) (fx< u1 40))
+           (print (cat "[SKIP] " tag " " mode " peak-thread utime check: ncpu=" (str ncpu) " w1=" b1)) 1)
+          ((fx<= (fx* u8 100) (fx* u1 22))
+           (print (cat "PASS " tag " " mode " peak_utime_w1=" b1 " peak_utime_w8=" b8)) 0)
+          ((fx> tries 1) (check-nested-scale bin tag mode pfx ncpu (fx- tries 1)))
+          (t (error (cat tag " " mode " w=8 runs on 4 threads or fewer: peak utime w1=" b1 " w8=" b8))))))
+
+;; Check cold-start 2x2x2 thread count (growth to 8) and future_nested_2x4 parity.
+(def- check-tree-and-fut2x4 ((bin str) (opt str) (want-cold str) (want-t8 i64) (ncpu i64)) -> i64 (!io !exec)
+  (let* ((gc64 (list "--gc-size" "65536"))
+         (t8 (s/split-str (first-line (run-mode bin 8 "cold2x2x2" 0 0 nil)) " "))
+         (f1 (s/split-str (first-line (run-mode bin 1 "fut2x4" 0 0 nil)) " "))
+         (want-f (cat (car f1) " " (nth 1 f1)))
+         (thr8 (s/parse-uint (nth 1 t8)))
+         (sk0 (if (equal (nth 1 t8) "NA") 1 0)))
+    (if (not (equal (car t8) want-cold))
+      (error (cat opt " w=8 cold2x2x2 sum: got " (car t8) ", want " want-cold)))
+    (if (fx> sk0 0)
+      (print (cat "[SKIP] " opt " w=8 cold2x2x2 thread-count check (no /proc/self/status)"))
+      (if (or (null thr8) (fx< thr8 want-t8))
+        (error (cat opt " w=8 cold2x2x2 threads: got " (nth 1 t8) ", want >=" (str want-t8)))))
+    (print (cat "PASS " opt " w=8 cold2x2x2 sum=" (car t8) " threads=" (nth 1 t8)))
+    (fx+ sk0
+         (fx+ (fx+ (check-fut-mode bin opt 4 "fut2x4" want-f ncpu nil)
+                   (fx+ (check-fut-mode bin opt 8 "fut2x4" want-f ncpu nil)
+                        (check-fut-mode bin opt 8 "fut2x4" want-f ncpu gc64)))
+              (fx+ (fx+ (check-nested-scale bin opt "tree_hp" "TREE_HP" ncpu 4)
+                        (check-nested-scale bin opt "fut2x4_hp" "FUT2X4_HP" ncpu 4))
+                   (fx+ (check-nested-scale bin opt "fut2fut4_hp" "FUT2FUT4_HP" ncpu 4)
+                        (check-nested-scale bin opt "par2fut4_hp" "PAR2FUT4_HP" ncpu 4)))))))
+
+;; Run `runner` + `bin` in `mode` with `w` threads, killed after 60 s so a deadlock fails instead of hanging the suite.
+(def- run-limited ((runner (list str)) (bin str) (w i64) (mode str)) -> str (!fs-ro !exec)
+  (let* ((argv (append (list "/usr/bin/env" (cat "ALIEN_POOL_MAX_WORKERS=" (str w)))
+                       (append runner (list bin "--call" "main" "--" mode))))
+         (r (if (or (sh/which "timeout") (sh/which "gtimeout")) (sh/exec-timeout 60 nil argv nil) nil)))
+    (cond ((null r) (run-ok argv (cat mode " w=" (str w))))
+          ((fx= (vec-ref r 0) 0) (vec-ref r 1))
+          (t (error (cat mode " w=" (str w) " failed or hung (rc=" (str (vec-ref r 0)) "): " (vec-ref r 1) (vec-ref r 2)))))))
+
+;; Run `mode` for each thread count in `ws`; the whole output must equal `want`.
+(def- expect-limited ((runner (list str)) (bin str) (tag str) (mode str) (ws (list i64)) (want str)) -> i64 (!fs-ro !io !exec)
+  (if (null ws) 0
+    (let ((got (run-limited runner bin (car ws) mode)))
+      (if (not (equal got want))
+        (error (cat tag " w=" (str (car ws)) " " mode ": got " got ", want " want)))
+      (print (cat "PASS " tag " w=" (str (car ws)) " " mode))
+      (expect-limited runner bin tag mode (cdr ws) want))))
+
+;; Output of the `catch` mode: exact values, one cleanup per unwind-protect, and a live catch frame after each join.
+(def- catch-want () -> str
+  "CATCH 112 364 534240 198243\nCLEAN 4\nUP 420\nCLEAN-ERR 5\nUP-ERR ct-boom\nAFTER 280\n0\n")
+
+;; Check the `dag`, `catch`, `deep`, `deepbusy` and `strand` modes, `rep` times each, natively or under `runner`.
+(def- check-blocked-waits ((runner (list str)) (bin str) (tag str) (rep i64)) -> i64 (!fs-ro !io !exec)
+  (if (fx= rep 0) 0
+    (let ((dag (run-limited runner bin 1 "dag"))
+          (deep (run-limited runner bin 1 "deep"))
+          (st (first-line (run-limited runner bin 2 "strand"))))
+      (if (not (equal dag "DAG 880340 107168 951712 68336\n0\n")) (error (cat tag " w=1 dag: got " dag)))
+      (if (or (fx>= (string-find deep "overflow" 0) 0) (not (fx= (string-find deep "DEEP " 0) 0)))
+        (error (cat tag " w=1 deep: got " deep)))
+      (if (and (not (equal st "STRAND down err Catch-return nesting depth exceeded"))
+               (not (equal (sub st (fx- (len st) 11) (len st)) "ok 34595959")))
+        (error (cat tag " w=2 strand: got " st)))
+      (print (cat "PASS " tag " w=2 strand"))
+      (expect-limited runner bin tag "dag" (list 2 3 4 6 8) dag)
+      (expect-limited runner bin tag "catch" (list 1 2 3 4 8) (catch-want))
+      (expect-limited runner bin tag "deep" (list 2 4) deep)
+      (expect-limited runner bin tag "deepbusy" (list 2 4) "DEEPBUSY 46000 497501320\n0\n")
+      (check-blocked-waits runner bin tag (fx- rep 1)))))
+
+;; Check that forcing a short future at w=4 does not wait for an unrelated long one queued beside it.
+(def- check-hol ((bin str) (tag str) (ncpu i64) (rep i64)) -> i64 (!fs-ro !io !exec)
+  (cond ((fx< ncpu 4)
+         (print (cat "[SKIP] " tag " hol: need ncpu>=4 (have " (str ncpu) ")")) 1)
+        ((fx= rep 0) 0)
+        (t (let* ((p (s/split-str (first-line (run-limited nil bin 4 "hol")) " "))
+                  (short (s/parse-uint (nth 2 p))) (long (s/parse-uint (nth 3 p))))
+             (if (or (null short) (null long) (fx> (fx* short 4) long))
+               (error (cat tag " hol: short future took " (nth 2 p) " ms beside a long one of " (nth 3 p) " ms")))
+             (print (cat "PASS " tag " w=4 hol short_ms=" (nth 2 p) " long_ms=" (nth 3 p)))
+             (check-hol bin tag ncpu (fx- rep 1))))))
+
+;; Run `bin` with optional stack limit (KiB), extra flags, and 60 s timeout so any deadlock fails loudly.
+(def- run-limited-ex ((runner (list str)) (bin str) (w i64) (mode str) (stack-kb i64) (flags (list str))) -> str (!fs-ro !exec)
+  (let* ((argv (if (fx> stack-kb 0)
+                 (append (list "/usr/bin/env" (cat "ALIEN_POOL_MAX_WORKERS=" (str w))
+                               "/bin/sh" "-c" (cat "ulimit -s " (str stack-kb) " && exec \"$@\"") "_")
+                         (append runner (append (list bin) (append flags (list "--call" "main" "--" mode)))))
+                 (append (list "/usr/bin/env" (cat "ALIEN_POOL_MAX_WORKERS=" (str w)))
+                         (append runner (append (list bin) (append flags (list "--call" "main" "--" mode)))))))
+         (r (if (or (sh/which "timeout") (sh/which "gtimeout")) (sh/exec-timeout 60 nil argv nil) nil)))
+    (cond ((null r) (run-ok argv (cat mode " w=" (str w))))
+          ((fx= (vec-ref r 0) 0) (vec-ref r 1))
+          (t (error (cat mode " w=" (str w) " failed or hung (rc=" (str (vec-ref r 0)) "): " (vec-ref r 1) (vec-ref r 2)))))))
+
+;; Check live cold-start grow-race stress across `k` processes (deterministic started=2/published=1/blocked=1 proof lives
+;; in tests/compiler/selftest/xa_air_ra_rt_selftest.aln).
+(def- check-grow-race ((runner (list str)) (bin str) (tag str) (k i64)) -> i64 (!fs-ro !io !exec)
+  (if (fx<= k 0) 0
+    (let ((g (first-line (run-limited-ex runner bin 4 "grow_race" 0 nil))))
+      (if (not (equal g "GROW_RACE 1"))
+        (error (cat tag " grow_race w=4: got " g ", want GROW_RACE 1")))
+      (check-grow-race runner bin tag (fx- k 1)))))
+
+;; Check R5 deep recursive future chain parity (and native w=8 latency ceiling when ncpu>=8).
+(def- check-chain ((runner (list str)) (bin str) (tag str) (ncpu i64)) -> i64 (!fs-ro !io !exec)
+  (let* ((c1 (s/split-str (first-line (run-limited-ex runner bin 1 "chain" 0 nil)) " "))
+         (c8 (s/split-str (first-line (run-limited-ex runner bin 8 "chain" 0 nil)) " "))
+         (us1000 (s/parse-uint (nth 3 c8)))
+         (uspar8 (s/parse-uint (nth 5 c8)))
+         (sk (if (and (null runner) (fx< ncpu 8)) 1 0)))
+    (if (or (not (equal (car c1) "CHAIN")) (not (equal (car c8) "CHAIN")) (not (equal (nth 1 c1) (nth 1 c8))))
+      (error (cat tag " chain parity failed: " (str c1) " vs " (str c8))))
+    (if (fx> sk 0)
+      (print (cat "[SKIP] " tag " chain w=8 latency ceiling: need ncpu>=8 (have " (str ncpu) ")"))
+      (if (and (null runner) (or (null us1000) (null uspar8) (fx> us1000 50000) (fx> uspar8 80000)))
+        (error (cat tag " chain w=8 too slow (deep-force stall?): c1000_us=" (nth 3 c8) " par8_us=" (nth 5 c8)))))
+    (print (cat "PASS " tag " chain w=8 c200_us=" (nth 2 c8) " c1000_us=" (nth 3 c8)
+                " c500_us=" (nth 4 c8) " par8_us=" (nth 5 c8)))
+    sk))
+
+;; Check R6 4-way par-let spawning 200 ~7 us futures/branch parity and native -O2 T8 latency regression ceiling.
+(def- check-fan-200-7 ((runner (list str)) (bin str) (tag str) (ncpu i64)) -> i64 (!fs-ro !io !exec)
+  (let* ((f1 (s/split-str (first-line (run-limited-ex runner bin 1 "fan_200_7" 0 nil)) " "))
+         (f4 (s/split-str (first-line (run-limited-ex runner bin 4 "fan_200_7" 0 nil)) " "))
+         (f8 (s/split-str (first-line (run-limited-ex runner bin 8 "fan_200_7" 0 nil)) " "))
+         (u1 (s/parse-uint (nth 2 f1)))
+         (u8 (s/parse-uint (nth 2 f8)))
+         (chk-lat (and (null runner) (equal tag "-O2")))
+         (sk (if (and chk-lat (fx< ncpu 8)) 1 0)))
+    (if (or (not (equal (car f1) "FAN_200_7")) (not (equal (car f4) "FAN_200_7")) (not (equal (car f8) "FAN_200_7"))
+            (not (equal (nth 1 f1) (nth 1 f4))) (not (equal (nth 1 f1) (nth 1 f8))))
+      (error (cat tag " fan_200_7 parity failed: " (str f1) " vs " (str f4) " vs " (str f8))))
+    (if (fx> sk 0)
+      (print (cat "[SKIP] " tag " fan_200_7 w=8 latency ceiling: need ncpu>=8 (have " (str ncpu) ")"))
+      (if (and chk-lat (or (null u1) (null u8) (fx> u8 3500) (fx>= u8 u1)))
+        (error (cat tag " fan_200_7 w=8 regression: w1=" (nth 2 f1) "us w8=" (nth 2 f8) "us (limit <=3500us and <w1)"))))
+    (print (cat "PASS " tag " fan_200_7 w1=" (nth 2 f1) "us w4=" (nth 2 f4) "us w8=" (nth 2 f8) "us"))
+    sk))
+
+;; Check R7/R8 regressions: t1 (chain 3000 at w=2/4/8), t2 (dbl 60 inside par-let <200ms), t3 (deep-stack
+;; full-queue lazy fallback at w=2/4/8), coarse_fan (100x0.54ms parallel scaling), and fullq_err.
+(def- check-r7-regressions ((runner (list str)) (bin str) (tag str) (ncpu i64)) -> i64 (!fs-ro !io !exec)
+  (let* ((_c2 (expect-limited runner bin tag "chain3000" (list 2 4 8) "CHAIN3000 3000\n0\n"))
+         (_t3 (expect-limited runner bin tag "t3" (list 2 4 8) "T3 36000000\n0\n"))
+         (d1 (s/split-str (first-line (run-limited-ex runner bin 1 "dbl60" 0 nil)) " "))
+         (d4 (s/split-str (first-line (run-limited-ex runner bin 4 "dbl60" 0 nil)) " "))
+         (d8 (s/split-str (first-line (run-limited-ex runner bin 8 "dbl60" 0 nil)) " "))
+         (du8 (s/parse-uint (nth 2 d8)))
+         (e1 (s/split-str (first-line (run-limited-ex runner bin 1 "fullq_err" 0 nil)) " "))
+         (e2 (s/split-str (first-line (run-limited-ex runner bin 2 "fullq_err" 0 nil)) " "))
+         (e4 (s/split-str (first-line (run-limited-ex runner bin 4 "fullq_err" 0 nil)) " "))
+         (e8 (s/split-str (first-line (run-limited-ex runner bin 8 "fullq_err" 0 nil)) " "))
+         (cf1 (s/split-str (first-line (run-limited-ex runner bin 1 "coarse_fan" 0 nil)) " "))
+         (cf8 (s/split-str (first-line (run-limited-ex runner bin 8 "coarse_fan" 0 nil)) " "))
+         (chk-cf (and (null runner) (equal tag "-O2")))
+         (sk-cf (if (and chk-cf (fx< ncpu 8)) 1 0)))
+    (if (or (not (equal (car d1) "DBL60")) (not (equal (nth 1 d1) "517"))
+            (not (equal (nth 1 d4) "517")) (not (equal (nth 1 d8) "517")))
+      (error (cat tag " dbl60 parity failed: " (str d1) " / " (str d4) " / " (str d8))))
+    (if (or (null du8) (fx> du8 200000))
+      (error (cat tag " dbl60 w=8 too slow (exponential re-eval?): " (nth 2 d8) "us (limit <=200000us)")))
+    (if (or (not (equal (car e1) "FULLQ_ERR")) (not (equal (nth 1 e1) "1"))
+            (not (equal (nth 1 e2) "1")) (not (equal (nth 1 e4) "1")) (not (equal (nth 1 e8) "1"))
+            (not (equal (nth 2 e1) (nth 2 e2))) (not (equal (nth 2 e1) (nth 2 e4)))
+            (not (equal (nth 2 e1) (nth 2 e8))))
+      (error (cat tag " fullq_err failed: " (str e1) " / " (str e2) " / " (str e4) " / " (str e8))))
+    (if (or (not (equal (car cf1) "COARSE_FAN")) (not (equal (car cf8) "COARSE_FAN"))
+            (not (equal (nth 1 cf1) (nth 1 cf8))) (not (equal (nth 2 cf1) (nth 2 cf8))))
+      (error (cat tag " coarse_fan parity failed: " (str cf1) " vs " (str cf8))))
+    (if (fx> sk-cf 0)
+      (print (cat "[SKIP] " tag " coarse_fan w=8 scaling check: need ncpu>=8 (have " (str ncpu) ")"))
+      (if chk-cf
+        (let ((f1u (s/parse-uint (nth 3 cf1))) (b1u (s/parse-uint (nth 4 cf1)))
+              (f8u (s/parse-uint (nth 3 cf8))) (b8u (s/parse-uint (nth 4 cf8))))
+          (if (or (null f1u) (null b1u) (null f8u) (null b8u)
+                  (fx> (fx* f8u 3) f1u) (fx> (fx* b8u 3) b1u))
+            (error (cat tag " coarse_fan w=8 starved: fut w1=" (nth 3 cf1) "us w8=" (nth 3 cf8)
+                        "us, branch w1=" (nth 4 cf1) "us w8=" (nth 4 cf8) "us (need >=3x)"))))))
+    (print (cat "PASS " tag " r7-regressions chain3000=3000 t3=36000000 dbl60=" (nth 2 d8) "us fullq_err=ok coarse_fan_w8="
+                (nth 3 cf8) "us/" (nth 4 cf8) "us"))
+    sk-cf))
+
+;; Check R3/R4/R5/R6/R7 regressions: stack-guard, def_rst wake, m1_peer, chain, fan_200_7, grow_race, and R7 suite.
+(def- check-r3-regressions ((runner (list str)) (bin str) (tag str) (ncpu i64)) -> i64 (!fs-ro !io !exec)
+  (let* ((g1 (first-line (run-limited-ex runner bin 2 "stkbound" 1024 nil)))
+         (g2 (first-line (run-limited-ex runner bin 2 "stkbound" 0 nil)))
+         (g4 (first-line (run-limited-ex runner bin 2 "m1_peer" 0 nil)))
+         (_gr (check-grow-race runner bin tag (if (null runner) 10 2)))
+         (sk-ch (check-chain runner bin tag ncpu))
+         (sk-fn (check-fan-200-7 runner bin tag ncpu))
+         (sk-r7 (check-r7-regressions runner bin tag ncpu))
+         (sk-ds (if (fx>= ncpu 3)
+                  (let ((g3 (first-line (run-limited-ex runner bin 3 "defrst_wake" 0 (list "--gc-size" "524288")))))
+                    (if (not (equal g3 "DEFRST_WAKE 5"))
+                      (error (cat tag " defrst_wake w=3 gc512k: got " g3 ", want DEFRST_WAKE 5")))
+                    0)
+                  (progn
+                    (print (cat "[SKIP] " tag " defrst_wake: need ncpu>=3 (have " (str ncpu) ")"))
+                    1))))
+    (if (not (equal g1 "STKBOUND 321")) (error (cat tag " stkbound ulimit-1024: got " g1 ", want STKBOUND 321")))
+    (if (not (equal g2 "STKBOUND 321")) (error (cat tag " stkbound default: got " g2 ", want STKBOUND 321")))
+    (if (not (equal g4 "M1_PEER 150")) (error (cat tag " m1_peer w=2: got " g4 ", want M1_PEER 150")))
+    (print (cat "PASS " tag " r3-regressions stkbound(1024+def)=321 defrst_wake="
+                (if (fx= sk-ds 0) "5" "skipped") " m1_peer=150 grow_race=ok (ncpu=" (str ncpu) ")"))
+    (fx+ sk-ds (fx+ sk-ch (fx+ sk-fn sk-r7)))))
+
+;; Run the full matrix for one optimization level against the T=1 baseline outputs; returns skip count.
 (def- check-level ((alien str) (td str) (src str) (opt str) (ncpu i64) (is-linux bool)) -> i64 (!io !exec)
   (let* ((bin (sh/path-join td (cat "l1_nested" opt)))
          (gc64 (list "--gc-size" "65536"))
@@ -703,22 +1264,28 @@
          (want-t8 (if (fx>= ncpu 8) 8 ncpu)))
     (if (and (not (equal (nth 1 c1) "NA")) (not (equal (nth 1 c1) "1")))
       (error (cat opt " w=1 cold4x2 expected 1 thread, got " (nth 1 c1))))
-    (check-cold4x2 bin opt 4 want-cold want-t4 nil)
-    (check-cold4x2 bin opt 8 want-cold want-t8 nil)
-    (check-cold4x2 bin opt 8 want-cold want-t8 gc64)
-    (expect bin opt 4 "matrix" 0 nil want-mat)
-    (expect bin opt 8 "matrix" 0 nil want-mat)
-    (expect bin opt 8 "matrix" 0 gc64 want-mat)
-    (expect bin opt 8 "traps" 0 nil "TRAPS 40")
-    (expect bin opt 8 "traps" 0 gc64 "TRAPS 40")
-    (expect bin opt 8 "dives" 512 nil "DIVES 20")
-    (expect bin opt 4 "dives" 512 nil "DIVES 20")
-    (check-fut-mode bin opt 8 "futrace" "FUTRACE 20" ncpu nil)
-    (check-actor-leak bin opt 8)
-    (expect bin opt 8 "actorunwind" 512 nil "ACTORUNWIND 20")
-    (check-vmlim bin opt want-vm is-linux)
-    (check-help-proof bin opt ncpu)
-    (check-aggressive bin opt ncpu)))
+    (let ((sk1 (fx+ (check-cold4x2 bin opt 4 want-cold want-t4 nil)
+                    (fx+ (check-cold4x2 bin opt 8 want-cold want-t8 nil)
+                         (check-cold4x2 bin opt 8 want-cold want-t8 gc64)))))
+      (expect bin opt 4 "matrix" 0 nil want-mat)
+      (expect bin opt 8 "matrix" 0 nil want-mat)
+      (expect bin opt 8 "matrix" 0 gc64 want-mat)
+      (expect bin opt 8 "traps" 0 nil "TRAPS 40")
+      (expect bin opt 8 "traps" 0 gc64 "TRAPS 40")
+      (expect bin opt 8 "dives" 512 nil "DIVES 20")
+      (expect bin opt 4 "dives" 512 nil "DIVES 20")
+      (let ((sk2 (fx+ (check-fut-mode bin opt 8 "futrace" "FUTRACE 20" ncpu nil)
+                      (check-actor-leak bin opt 8))))
+        (expect bin opt 8 "actorunwind" 512 nil "ACTORUNWIND 20")
+        (let ((sk3 (fx+ (check-vmlim bin opt want-vm is-linux)
+                        (fx+ (check-help-proof bin opt ncpu)
+                             (check-tree-and-fut2x4 bin opt want-cold want-t8 ncpu)))))
+          (check-blocked-waits nil bin opt 3)
+          (fx+ (fx+ sk1 sk2)
+               (fx+ sk3
+                    (fx+ (check-r3-regressions nil bin opt ncpu)
+                         (fx+ (check-hol bin opt ncpu 3)
+                              (check-aggressive bin opt ncpu))))))))))
 
 ;; Popcount one hex nibble character (0-9, a-f, A-F).
 (def- hex-popcnt ((ch i64)) -> i64
@@ -753,6 +1320,16 @@
             (if (or (null n) (fx<= n 0)) 1 n))
           1)))))
 
+;; Format a concise comma-separated summary of any skipped checks for the footer.
+(def- skip-summary ((ncpu i64) (is-linux bool) (has-qemu bool)) -> str
+  (let* ((r0 (if has-qemu nil (list "qemu-aarch64")))
+         (r1 (if is-linux r0 (cons "non-linux-ulimit-v" r0)))
+         (r2 (if (fx>= ncpu 8) r1 (cons "8-cpu-scaling+latency" r1)))
+         (r3 (if (fx>= ncpu 4) r2 (cons "4-cpu-hol" r2)))
+         (r4 (if (fx>= ncpu 3) r3 (cons "3-cpu-defrst_wake" r3)))
+         (r5 (if (fx>= ncpu 2) r4 (cons "2-cpu-growth+help_proof" r4))))
+    (if (null r5) "runtime-proc-or-utime" (string-join r5 ", "))))
+
 ;; Entry point: x86-64/host -O1/-O2/GC64K matrix plus AArch64 compile and optional qemu run.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)
   (let* ((alien (sh/path-join (sys-getcwd) "build/alien"))
@@ -764,6 +1341,7 @@
     (sh/with-temp-dir "par-pool-l1-nested-"
       (lambda ((td str)) -> i64
         (let ((src (sh/path-join td "l1_nested.aln"))
+              (bot (sh/path-join td "l1_nested_otel"))
               (ba64 (sh/path-join td "l1_nested_a64")))
           (write-file src (cat (fixture-core)
                                  (cat (fixture-leaves-and-traps)
@@ -771,52 +1349,63 @@
                                            (cat (fixture-sat-depth-pmap)
                                                 (cat (fixture-skew-and-traps)
                                                      (cat (fixture-actors-heap-fut)
-                                                          (fixture-main))))))))
-          (check-level alien td src "-O1" ncpu is-linux)
-          (check-level alien td src "-O2" ncpu is-linux)
-          (run-ok (list alien "-O2" "--target" "aarch64-linux" "--verify-ir" "--lib-dir" "lib"
-                        "--file" src "--bin" ba64)
-                  "compile a64")
-          (if (null qemu)
-            (let ((fail (skip-or-fail "par_pool_l1_nested aarch64 run" "qemu-aarch64 not found" no-skip 0)))
-              (if (fx> fail 0)
-                1
-                (progn
-                  (print (cat "PASSED-WITH-SKIPS par_pool_l1_nested_test: ncpu=" (str ncpu)))
-                  0)))
-            (let* ((a1 (s/split-str (first-line (run-ok (list "/usr/bin/env" "ALIEN_POOL_MAX_WORKERS=1"
-                                                              qemu ba64 "--call" "main" "--" "cold4x2")
-                                                        "run a64 w=1")) " "))
-                   (a4 (s/split-str (first-line (run-ok (list "/usr/bin/env" "ALIEN_POOL_MAX_WORKERS=4"
-                                                              qemu ba64 "--call" "main" "--" "cold4x2")
-                                                        "run a64 w=4")) " "))
-                   (m1 (first-line (run-ok (list "/usr/bin/env" "ALIEN_POOL_MAX_WORKERS=1"
-                                                 qemu ba64 "--call" "main" "--" "matrix")
-                                           "run a64 matrix w=1")))
-                   (m4 (first-line (run-ok (list "/usr/bin/env" "ALIEN_POOL_MAX_WORKERS=4"
-                                                 qemu ba64 "--call" "main" "--" "matrix")
-                                           "run a64 matrix w=4")))
-                   (t4 (first-line (run-ok (list "/usr/bin/env" "ALIEN_POOL_MAX_WORKERS=4"
-                                                 qemu ba64 "--call" "main" "--" "traps")
-                                           "run a64 traps w=4")))
-                   (s1 (first-line (run-ok (list "/usr/bin/env" "ALIEN_POOL_MAX_WORKERS=1"
-                                                 qemu ba64 "--call" "main" "--" "sat16")
-                                           "run a64 sat16 w=1")))
-                   (s4 (first-line (run-ok (list "/usr/bin/env" "ALIEN_POOL_MAX_WORKERS=4"
-                                                 qemu ba64 "--call" "main" "--" "sat16")
-                                           "run a64 sat16 w=4")))
-                   (want-t4 (if (fx>= ncpu 4) 4 ncpu))
-                   (thr4 (s/parse-uint (nth 1 a4))))
-              (if (not (equal (car a1) (car a4)))
-                (error (cat "a64 cold4x2 mismatch: " (car a1) " vs " (car a4))))
-              (if (and (not (equal (nth 1 a4) "NA")) (or (null thr4) (fx< thr4 want-t4)))
-                (error (cat "a64 cold4x2 threads: got " (nth 1 a4) ", want >=" (str want-t4))))
-              (if (not (equal m1 m4))
-                (error (cat "a64 matrix mismatch: " m1 " vs " m4)))
-              (if (not (equal t4 "TRAPS 40"))
-                (error (cat "a64 traps failed: " t4)))
-              (if (not (equal s1 s4))
-                (error (cat "a64 sat16 mismatch: " s1 " vs " s4)))
-              (print (cat "PASS aarch64 cold4x2/matrix/traps/sat16 sum=" (car a4) " threads=" (nth 1 a4)))
-              (print (cat "PASS par_pool_l1_nested_test: ncpu=" (str ncpu) " all checks verified"))
-              0)))))))
+                                                          (cat (fixture-dag) (cat (fixture-catch) (cat (fixture-stack)
+                                                            (cat (fixture-r3-regressions) (cat (fixture-r7-regressions) (fixture-main)))))))))))))
+          (let ((sk-host (fx+ (check-level alien td src "-O1" ncpu is-linux)
+                              (check-level alien td src "-O2" ncpu is-linux))))
+            (run-ok (list alien "-O2" "--otel" "--lib-dir" "lib" "--file" src "--bin" bot) "compile --otel")
+            (check-blocked-waits nil bot "-O2 --otel" 1)
+            (run-ok (list alien "-O2" "--target" "aarch64-linux" "--verify-ir" "--lib-dir" "lib"
+                          "--file" src "--bin" ba64)
+                    "compile a64")
+            (if (null qemu)
+              (let ((fail (skip-or-fail "par_pool_l1_nested aarch64 run" "qemu-aarch64 not found" no-skip 0)))
+                (if (fx> fail 0)
+                  1
+                  (progn
+                    (print (cat "PASSED-WITH-SKIPS par_pool_l1_nested_test: ncpu=" (str ncpu)
+                                " skips=" (str (fx+ sk-host 1)) " (" (skip-summary ncpu is-linux nil) ")"))
+                    0)))
+              (let* ((a1 (s/split-str (first-line (run-ok (list "/usr/bin/env" "ALIEN_POOL_MAX_WORKERS=1"
+                                                                qemu ba64 "--call" "main" "--" "cold4x2")
+                                                          "run a64 w=1")) " "))
+                     (a4 (s/split-str (first-line (run-ok (list "/usr/bin/env" "ALIEN_POOL_MAX_WORKERS=4"
+                                                                qemu ba64 "--call" "main" "--" "cold4x2")
+                                                          "run a64 w=4")) " "))
+                     (m1 (first-line (run-ok (list "/usr/bin/env" "ALIEN_POOL_MAX_WORKERS=1"
+                                                   qemu ba64 "--call" "main" "--" "matrix")
+                                             "run a64 matrix w=1")))
+                     (m4 (first-line (run-ok (list "/usr/bin/env" "ALIEN_POOL_MAX_WORKERS=4"
+                                                   qemu ba64 "--call" "main" "--" "matrix")
+                                             "run a64 matrix w=4")))
+                     (t4 (first-line (run-ok (list "/usr/bin/env" "ALIEN_POOL_MAX_WORKERS=4"
+                                                   qemu ba64 "--call" "main" "--" "traps")
+                                             "run a64 traps w=4")))
+                     (s1 (first-line (run-ok (list "/usr/bin/env" "ALIEN_POOL_MAX_WORKERS=1"
+                                                   qemu ba64 "--call" "main" "--" "sat16")
+                                             "run a64 sat16 w=1")))
+                     (s4 (first-line (run-ok (list "/usr/bin/env" "ALIEN_POOL_MAX_WORKERS=4"
+                                                   qemu ba64 "--call" "main" "--" "sat16")
+                                             "run a64 sat16 w=4")))
+                     (want-t4 (if (fx>= ncpu 4) 4 ncpu))
+                     (thr4 (s/parse-uint (nth 1 a4))))
+                (if (not (equal (car a1) (car a4)))
+                  (error (cat "a64 cold4x2 mismatch: " (car a1) " vs " (car a4))))
+                (if (and (not (equal (nth 1 a4) "NA")) (or (null thr4) (fx< thr4 want-t4)))
+                  (error (cat "a64 cold4x2 threads: got " (nth 1 a4) ", want >=" (str want-t4))))
+                (if (not (equal m1 m4))
+                  (error (cat "a64 matrix mismatch: " m1 " vs " m4)))
+                (if (not (equal t4 "TRAPS 40"))
+                  (error (cat "a64 traps failed: " t4)))
+                (if (not (equal s1 s4))
+                  (error (cat "a64 sat16 mismatch: " s1 " vs " s4)))
+                (check-blocked-waits (list qemu) ba64 "aarch64" 1)
+                (let* ((sk-a64 (check-r3-regressions (list qemu) ba64 "aarch64" ncpu))
+                       (sk-a64-thr (if (equal (nth 1 a4) "NA") 1 0))
+                       (sk-tot (fx+ sk-host (fx+ sk-a64 sk-a64-thr))))
+                  (print (cat "PASS aarch64 cold4x2/matrix/traps/sat16 sum=" (car a4) " threads=" (nth 1 a4)))
+                  (if (fx> sk-tot 0)
+                    (print (cat "PASSED-WITH-SKIPS par_pool_l1_nested_test: ncpu=" (str ncpu)
+                                " skips=" (str sk-tot) " (" (skip-summary ncpu is-linux t) ")"))
+                    (print (cat "PASS par_pool_l1_nested_test: ncpu=" (str ncpu) " all checks verified")))
+                  0)))))))))

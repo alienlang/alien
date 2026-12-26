@@ -6,6 +6,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Fixed deadlocks and crashes in nested [`par-let`](api-reference.md#zero-capability-pure-concurrency) and `future`.
+  `catch-return` frames now survive a `par-let`, `pmap` or `force` whose tasks use `catch-return` themselves. A blocked
+  `force` or join no longer runs unrelated work, and a future that runs `par-let` on its forcer no longer hangs when a
+  pool worker waits for it. With 8 threads, `2x2x2` `par-let` trees and two futures (or branches) of four futures now
+  run about 8x faster than with one thread, up from 4x.
 - [`pmap`, `pmap-vec` and `par-let`](internals.md#zero-copy-borrowed-fork-join-parallelism) now return strings and typed
   vectors of 64 KiB to 1 MiB without copying them once the caller has allocated 4 MiB. A caller with a large live heap or
   an open arena still gets copies, because freeing dead large objects would cost it a full collection.

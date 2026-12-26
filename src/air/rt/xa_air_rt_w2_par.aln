@@ -74,17 +74,19 @@
 ;;;                            +0 what main writes together per wave, so it moves as one line: +0 L0 lock, +8 main's consecutive L0
 ;;;                            spin-miss count (lock holder only: 0 after a hit, else >= 2 cuts the next L0 spin to 64 except on probe
 ;;;                            waves 2/4/8/16 and every 32nd), +16 L0 generation, +24 L0 job ([job+16] < 0 enables 1:1 worker affinity)
+;;;                            +256 deferred-reset wake futex (low 32b seq counter, high 32b workers parked behind a held L0 lock),
+;;;                            +264 bitmask of workers (bits 1..15) currently counted in +896 for deferred-reset sleep
 ;;;                            +384 L0 done (low 30b completed worker count, bit 30 = main futex-waiter flag, high 32b = published nw)
-;;;                            +512 wake futex (low 32b seq counter, high 32b parked sleepers); +640 L1 active-slot bitmask; +768 unused (per-slot done@320); +896 unused (per-slot helpers@384))
+;;;                            +512 idle wake futex (low 32b seq counter, high 32b parked idle sleepers); +640 L1 active-slot bitmask;
+;;;                            +768 L1 slot-alloc bitmask; +896 pool workers currently inside an unsatisfied force/L1-join/def_rst sleep;
+;;;                            +904 monotonic worker wake/enqueue epoch; +912 started/live pool workers (incremented before thread spawn))
 ;;;     rt_pool_l0_scratch    (8B, init 0)
 ;;;     rt_pool_l0_inline_job (2112B, init 0; 64B hdr + 128 in + 128 out qwords)
-;;;     rt_pool_l1_scratch    (8B, init 0; rt_pool_l0_lock-owned L1 scratch for wid==0)
-;;;     rt_pool_l1_inline_job (8B, init 0; lazy mmap(8192) ptr to 16 x 512B slots: 64B hdr + 16 in + 16 out + done@320 + helpers@384 + active@448)
-;;;     rt_pool_fut_lock      (8B, init 0; static because futures take it before any pool exists; the four futures words are
+;;;     rt_pool_l1_inline_job (8B, init 0; lazy mmap(8192) ptr to 16 x 512B slots: 64B hdr + 16 in + 16 out + done@320 + wait@328 + helpers@384 + active@448 + scratch@456)
+;;;     rt_pool_fut_lock      (8B, init 0; static because futures take it before any pool exists; the three futures words are
 ;;;                            laid out among cold globals, off the line that holds rt_pool_nworkers and rt_pool_hot)
-;;;     rt_pool_fut_ring      (8B, init 0)
-;;;     rt_pool_fut_head      (8B, init 0)
-;;;     rt_pool_fut_tail      (8B, init 0)
+;;;     rt_pool_fut_ring      (8B, init 0; 4096 B dual 256-slot circular ring: [0..255] untagged FIFO, [256..511] creator-first FIFO)
+;;;     rt_pool_fut_tail      (8B, init 0; packed ucnt[0..15] | (tcnt[0..15]<<16) | (uhd[0..15]<<32) | (thd[0..15]<<48), 0 when both empty)
 ;;;   Distributed TCP & Peer Transport:
 ;;;     rt_peer_lock          (8B, init 0)
 ;;;     rt_peer_buckets       (2048B = 256 qwords, init 0)
