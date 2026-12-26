@@ -186,7 +186,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   ([`ext/ml/serve/Makefile`](../ext/ml/serve/Makefile) `test-host`: the production Pure-Alien
   `libalien_serve_cuda.so` linked with `CUDA_LIBS=` against the strict mock `libcuda.so.1` of
   [`tests/ml/llm/alien_serve_mock_libcuda.aln`](../tests/ml/llm/alien_serve_mock_libcuda.aln), run natively
-  and under Valgrind Memcheck), the AlienFSM leaf suite, the cache and sampling invariant checks
+  and under Valgrind Memcheck), the [certification gate suite](../tests/ml/serve/gate_a_test.aln) on the same library, the AlienFSM leaf suite, the cache and sampling invariant checks
   ([`tests/ml/serve/verify_invariants_test.aln`](../tests/ml/serve/verify_invariants_test.aln)), the
   [speculative decoding benchmark suite](../tests/ml/serve/bench_spec_decode_test.aln) and
   [tie-break probe suite](../tests/ml/serve/probe_spec_tiebreak_test.aln), the pure-Alien

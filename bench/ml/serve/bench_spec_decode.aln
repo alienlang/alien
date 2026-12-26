@@ -18,664 +18,36 @@
 ;;; Exit status: 0 success, 1 a completion that differs from the target or any other failure, 2 a malformed command line.
 (import bench_spec_decode_core :as core)
 (import acr_net :as net)
-(import crypto :as crypto)
-(import crypto_stream :as cs)
 (import result :as res)
-(import result_io :as rio)
+(import serve_runner :as sr)
 (import sh :as sh)
 
 (type StrList (list str))
 
 ;; ---- Files ----
 
-;; Flags of fd-open: NOFOLLOW, NONBLOCK and REGONLY, so that no link is followed and no FIFO blocks.
-(def- read-flags () -> i64 448)
-
-;; True for the mode of a regular file.
-(def- regular-p ((mode i64)) -> bool
-  (fx= (fxand mode 61440) 32768))
-
-;; "errno N" for the result -N of a failed call.
-(def- errno ((r i64)) -> str
-  (cat "errno " (str (fx- 0 r))))
-
-;; The same for the result of any call, or nil if it did not fail.
-(def- failure ((r i64)) -> (? str)
-  (if (fx< r 0) (errno r) nil))
-
-;; Open each directory of a path in turn without following links, and return a descriptor of the last one, or -errno.
-;; Consumes dir, which may itself be -errno.
-(def- walk ((dir i64) (path str) (i i64)) -> i64 !fs
-  (let ((slash (string-find path "/" i)))
-    (cond ((or (fx< dir 0) (fx< slash 0)) dir)
-          ((fx= slash i) (walk dir path (fx+ i 1)))
-          (t (let ((next (fd-openat dir (sub path i slash) 576 0)))
-               (fd-close dir)
-               (walk next path (fx+ slash 1)))))))
-
-;; Open a regular file for reading. what names it in the error.
-(def- open-file ((what str) (path str)) -> i64 !fs
-  (let ((fd (fd-open path (read-flags) 0)))
-    (if (fx< fd 0) (error (cat "ERROR: " what " is not a readable regular file (" (errno fd) "): " path)) fd)))
-
-;; Use an open file of a known size, and close it. It must have the same size and time stamp afterwards.
-(def- (with-file !e) ((what str) (path str) (body (fn (i64 i64) str !e))) -> str (!fs !try !e)
-  (let ((fd (open-file what path)))
-    (match (rio/try-result
-             (lambda () -> str
-               (unwind-protect
-                 (let ((st (fd-fstat fd)))
-                   (if (not (vecp st)) (error "cannot read the file status"))
-                   (let ((r (body fd (at st 4)))) (if (equal (fd-fstat fd) st) r (error "file changed while it was read"))))
-                 (fd-close fd))))
-      ((res/Ok r) r)
-      ((res/Err e) (error (cat "ERROR: cannot read " what " " path ": " e))))))
-
-;; Hash the rest of an open file in blocks of 1 MiB. Each block is freed before the next one is read.
-(def- hash-blocks ((fd i64) (size i64) (sha cs/Sha256Stream)) -> str (!fs-ro)
-  (let ((off (cs/sha256stream-total-bytes sha)))
-    (if (fx>= off size)
-      (crypto/hex-encode (cs/sha256-stream-final sha))
-      (let ((next (with-arena
-                    (match (cs/sha256-stream-update sha (fd-pread fd (if (fx< (fx- size off) 1048576) (fx- size off) 1048576) off))
-                      ((res/Ok st) st)
-                      ((res/Err e) (error e))))))
-        (if (fx= (cs/sha256stream-total-bytes next) off) (error "unexpected end of file") (hash-blocks fd size next))))))
-
 ;; SHA-256 digest of the server binary, or "" without a path.
 (def- binary-digest ((path str)) -> str (!fs !exec !try)
   (cond ((equal path "") "")
-        ((not (executable-p path)) (error (cat "ERROR: --binary-path is not an executable regular file: " path)))
-        (t (with-file "--binary-path" path
-             (lambda ((fd i64) (size i64)) -> str (hash-blocks fd size (cs/sha256-stream-init)))))))
+        ((not (sr/executable-p path)) (error (cat "ERROR: --binary-path is not an executable regular file: " path)))
+        (t (sr/file-digest "--binary-path" path))))
 
 ;; Texts of the target, or none without a path.
 (def- read-reference ((path str)) -> core/Reference (!fs !try)
   (if (equal path "")
     (map)
     (match (core/parse-reference
-             (with-file "--ref-json" path
+             (sr/with-file "--ref-json" path
                (lambda ((fd i64) (size i64)) -> str
                  (if (fx> size 16777216) (error "larger than 16 MiB") (fd-pread fd size 0)))))
       ((res/Ok ref) ref)
       ((res/Err e) (error (cat "ERROR: --ref-json " path ": " e))))))
 
-;; ---- Report file ----
-
-;; True on macOS, which has no /proc: its version file is there, and /proc/self is not.
-(def- macos-p () -> bool (!fs-ro)
-  (let ((st (fd-fstatat -100 "/System/Library/CoreServices/SystemVersion.plist" 1)))
-    (and (equal (fd-fstatat -100 "/proc/self" 1) -2) (vecp st) (regular-p (at st 3)))))
-
-;; True when RLIMIT_FSIZE admits a file of size bytes. Beyond the limit, SIGXFSZ would end the process and leave the
-;; temporary file behind, so an unknown limit admits nothing. Only macOS, which cannot tell, relies on the check of each write.
-(def- size-admitted ((size i64)) -> bool (!fs-ro !try)
-  (match (rio/try-result (lambda () -> str (read-file "/proc/self/limits")))
-    ((res/Ok limits) (core/limit-admits limits size))
-    ((res/Err _e) (macos-p))))
-
-;; True when a name in a directory still refers to an open file. The open descriptor keeps the inode from being reused.
-(def- same-file ((fd i64) (dir i64) (name str)) -> bool (!fs-ro)
-  (let ((a (fd-fstat fd)) (b (fd-fstatat dir name 1)))
-    (and (vecp a) (vecp b) (= (at a 0) (at b 0)) (= (at a 1) (at b 1)))))
-
-;; Write all of text to an empty file and to the disk, and read it back. The result is the cause of a failure, or nil.
-(def- write-all ((fd i64) (text str)) -> (? str) (!fs !try)
-  (let ((n (fd-pwrite fd text 0)))
-    (cond ((fx< n 0) (errno n))
-          ((fx< n (len text)) "incomplete write")
-          (t (match (rio/try-result (lambda () -> str (fd-pread fd (fx+ (len text) 1) 0)))
-               ((res/Err _e) "readback failed")
-               ((res/Ok back) (if (equal back text) (failure (fd-fdatasync fd)) "incomplete write")))))))
-
-;; True when dir/tmp refers to the exact (want-dev, want-ino) inode.
-(def- same-stage ((dir i64) (tmp str) (want-dev str) (want-ino str)) -> bool (!fs-ro)
-  (let ((b (fd-fstatat dir tmp 1)))
-    (and (vecp b) (equal (str (at b 0)) want-dev) (equal (str (at b 1)) want-ino))))
-
-;; Unlink dir/tmp only when it still refers to (want-dev, want-ino).
-(def- unlink-stage-if-same ((dir i64) (tmp str) (want-dev str) (want-ino str)) -> bool !fs
-  (if (same-stage dir tmp want-dev want-ino) (progn (fd-unlinkat dir tmp 0) t) t))
-
-;; Write the open temporary file tmp and rename it to name, or remove it.
-;; Single-writer trusted output directory contract: atomic publish assumes no concurrent untrusted writer modifies the
-;; output directory during publish; if tmp is nonetheless replaced before rename, it is neither published nor removed.
-;; fd-renameat2 returning 0 (followed by dir fsync) is the commit point: any error, exception, or fatal signal before
-;; commit unlinks tmp if it still refers to fd (with the guard cleaning up on fatal signals).
-(def- fill-and-rename ((fd i64) (dir i64) (tmp str) (name str) (text str)) -> (? str) (!fs !try)
-  (unwind-protect
-    (or (write-all fd text)
-        (if (same-file fd dir tmp)
-          (let ((rc (fd-renameat2 dir tmp dir name 0)))
-            (if (fx= rc 0) (progn (fd-fsync dir) nil) (errno rc)))
-          "temporary file was replaced"))
-    (if (and (not (equal tmp name)) (same-file fd dir tmp)) (fd-unlinkat dir tmp 0))))
-
-;; Open the guard-created staging file without O_CREAT, verify its (dev, ino) matches the guard's pinned identity,
-;; write and rename it, or unlink it only if it still matches (sdev, sino).
-(def- open-and-publish ((dir i64) (tmp str) (name str) (text str) (sdev str) (sino str)) -> (? str) (!fs !try)
-  (let ((fd (fd-openat dir tmp 450 0)))
-    (if (fx< fd 0)
-      (if (same-stage dir tmp sdev sino)
-        (progn (fd-unlinkat dir tmp 0) (errno fd))
-        "temporary file was replaced")
-      (unwind-protect
-        (let ((st (fd-fstat fd)))
-          (cond ((not (vecp st))
-                 (unlink-stage-if-same dir tmp sdev sino)
-                 "cannot stat temporary file")
-                ((not (and (equal (str (at st 0)) sdev) (equal (str (at st 1)) sino)))
-                 "temporary file was replaced")
-                (t (fill-and-rename fd dir tmp name text))))
-        (fd-close fd)))))
-
-;; Publish text under a name in an open directory, or only check the name if text is nil. Only a regular file is
-;; replaced, and it is unchanged after a failure. When guard >= 0, the guard creates and pins tmp before replying with
-;; its (dev, ino), and clear-stage runs only after rename + dir fsync commit (or cleanup on error).
-(def- publish-in ((dir i64) (name str) (text (? str)) (guard i64)) -> (? str) (!fs !exec !try)
-  (let ((old (fd-fstatat dir name 1)))
-    (cond
-      ((and (vecp old) (not (regular-p (at old 3)))) "not a regular file")
-      ((not (or (vecp old) (equal old -2))) (errno old))
-      ((null text) nil)
-      ((fx< guard 0)
-       (let* ((tmp (cat ".bench_spec_decode." (sh/rand-hex 12)))
-              (fd (fd-openat dir tmp 78 420)))
-         (if (fx< fd 0) (errno fd) (unwind-protect (fill-and-rename fd dir tmp name text) (fd-close fd)))))
-      (t (let ((tmp (cat ".bench_spec_decode." (sh/rand-hex 12)))
-               (dst (fd-fstat dir)))
-           (if (not (vecp dst))
-             "cannot stat output directory"
-             (match (guard-stage guard tmp (str (at dst 0)) (str (at dst 1)))
-               ((res/Err cause) cause)
-               ((res/Ok id)
-                (unwind-protect
-                  (open-and-publish dir tmp name text (car id) (cdr id))
-                  (guard-call-quiet guard "clear-stage"))))))))))
-
-;; Write the report, or only check its path if text is nil. No directory of the path may be a link, and it must not end
-;; in "/".
-(def- publish ((path str) (text (? str)) (guard i64)) -> bool (!fs !exec !try)
-  (let* ((size (if (null text) 1 (len text)))
-         (dir (walk (fd-open (if (fx= (byte path 0) 47) "/" ".") 512 0) path 0)))
-    (if (not (size-admitted size))
-      (progn (if (fx>= dir 0) (fd-close dir)) (error (cat "ERROR: file size limit is unknown or too small for " path))))
-    (let ((cause (cond ((fx< dir 0) (cat "cannot open its directory, " (errno dir)))
-                       ((fx= (byte path (fx- (len path) 1)) 47) (fd-close dir) "not a regular file")
-                       (t (unwind-protect (publish-in dir (sh/basename path) text guard) (fd-close dir))))))
-      (or (null cause)
-          (error (cat "ERROR: cannot write " path " (" cause "): it must be a new or regular file, and its directories must be"
-                      " readable and not links"))))))
-
-;; True when writing count bytes to fd cannot exceed RLIMIT_FSIZE. Fails closed if fd-fstat fails or if fd is a regular
-;; file and /proc/self/limits or /proc/self/fdinfo/<fd> cannot be read or parsed.
-(def- fd-admits ((fd i64) (count i64)) -> bool (!io !fs !try)
-  (let ((st (fd-fstat fd)))
-    (cond ((not (vecp st)) nil)
-          ((not (regular-p (at st 3))) t)
-          (t (let ((limits (proc-file "self" "/limits")))
-               (cond ((equal limits "") nil)
-                     ((core/limit-unlimited-p limits) t)
-                     (t (let* ((info (proc-file "self" (cat "/fdinfo/" (str fd))))
-                               (end (core/fd-write-end info (at st 4) count)))
-                          (and (>= end 0) (core/limit-admits limits end))))))))))
-
-;; Write all bytes of text to fd (1 or 2) after checking RLIMIT_FSIZE. Returns t on full write, nil otherwise.
-(def- write-fd ((fd i64) (text str)) -> bool (!io !fs !try)
-  (or (fx= (len text) 0)
-      (and (fd-admits fd (len text))
-           (match (rio/try-result (lambda () -> i64 (sys-fd-write-bytes fd text 0 (len text))))
-             ((res/Ok n) (fx= n (len text)))
-             ((res/Err _e) nil)))))
-
-;; Write a line to standard output. Fails if the write is refused or incomplete.
-(def- say ((text str)) -> bool (!io !fs !try)
-  (or (write-fd 1 (cat text "\n")) (error "ERROR: cannot write to standard output")))
-
-;; Best-effort write of a line to standard error, guarded against RLIMIT_FSIZE / SIGXFSZ.
-(def- complain ((text str)) -> bool (!io !fs !try)
-  (write-fd 2 (cat text "\n")))
-
-;; ---- Programs ----
-
-;; True for a regular file that this process may execute. test decides on kernels without faccessat2.
-(def- executable-p ((path str)) -> bool (!fs-ro !exec)
-  (let ((st (fd-fstatat -100 path 0)))
-    (and (vecp st) (regular-p (at st 3))
-         (case (sys-eaccess-x-status path)
-           (1 t)
-           (0 nil)
-           (else (fx= (at (sh/exec-cmd (list "test" "-x" path) "") 0) 0))))))
-
-;; First executable of a name in the directories of a search path from byte i on, or nil.
-(def- find-in ((path str) (i i64) (name str)) -> (? str) (!fs-ro !exec)
-  (let* ((colon (string-find path ":" i)) (end (if (fx< colon 0) (len path) colon))
-         (file (cat (if (fx= end i) "." (sub path i end)) "/" name)))
-    (cond ((executable-p file) file) ((fx< colon 0) nil) (t (find-in path (fx+ end 1) name)))))
-
-;; Path of a system tool.
-(def- tool ((name str)) -> str (!fs-ro !exec)
-  (or (find-in "/usr/bin:/bin" 0 name) (error (cat "ERROR: required tool not found: " name))))
-
-;; Command words with the path of the program in front, which always has a "/" and never starts with "-".
-;; Honors any leading PATH=... override in env before falling back to the inherited PATH.
-(def- resolve ((env StrList) (argv StrList)) -> StrList (!fs-ro !exec)
-  (let* ((name (car argv)) (local (fx>= (string-find name "/" 0) 0))
-         (search (or (core/launch-env-value env "PATH=" nil) (sh/getenv "PATH") "/usr/bin:/bin"))
-         (found (cond ((not local) (find-in search 0 name)) ((executable-p name) name) (t nil)))
-         (path (or found (error (cat "ERROR: --launch-cmd: not an executable regular file: " name)))))
-    (cons (if (fx= (byte path 0) 45) (cat "./" path) path) (cdr argv))))
-
-;; ---- Processes ----
-
-;; Rest of an open file via sequential read(2). Files in /proc have no size.
-(def- read-rest ((fd i64) (acc StrList)) -> str (!io !fs-ro)
-  (let* ((part (sys-fd-read-bytes fd 4096)) (n (u8-vec-len part)))
-    (if (fx= n 0) (string-join (reverse acc) "") (read-rest fd (cons (bytes-from-tvec part 0 n) acc)))))
-
-;; File of a process in /proc, or "" when it cannot be read, as for a process that just exited. Unlike read-file, this
-;; does not switch threads, which would dominate a scan of all processes.
-(def- proc-file ((pid str) (name str)) -> str (!io !fs !try)
-  (let ((fd (fd-open (cat "/proc/" pid name) 0 0)))
-    (if (fx< fd 0) ""
-      (match (rio/try-result (lambda () -> str (unwind-protect (read-rest fd nil) (fd-close fd))))
-        ((res/Ok text) text)
-        ((res/Err _e) "")))))
-
-;; Row of a process in /proc, or "".
-(def- stat-row ((pid str)) -> str (!io !fs !try)
-  (proc-file pid "/stat"))
-
-;; This process.
-(def- myself () -> core/Proc (!io !fs !try)
-  (or (core/parse-proc (stat-row "self")) (error "ERROR: /proc is not available")))
-
-;; True while a process with this pid and start time runs.
-(def- alive-p ((pid str) (start str)) -> bool (!io !fs !try)
-  (and (not (equal start "")) (equal (core/alive-start (stat-row pid)) start)))
-
-;; All processes among the names of /proc entries. The tagged ones have the entry in their environment, or are in known,
-;; which maps pids to start times.
-(def- processes ((names StrList) (entry str) (known (map str str)) (acc (list core/Proc))) -> (list core/Proc) (!io !fs !try)
-  (if (null names)
-    acc
-    (let* ((pid (car names)) (digit (and (fx>= (byte pid 0) 48) (fx<= (byte pid 0) 57)))
-           (p (core/parse-proc (if digit (stat-row pid) "")))
-           (start (if (null p) "" (core/proc-start p))))
-      (processes (cdr names) entry known
-        (cond ((null p) acc)
-              ((and (not (equal start ""))
-                    (or (equal (get-or known pid "") start) (core/tagged-p (proc-file pid "/environ") entry)))
-               (cons (core/tag p) acc))
-              (t (cons p acc)))))))
-
-;; Running processes of a server, and those of known that still run.
-(def- family ((entry str) (session str) (known (map str str))) -> (list core/Proc) (!io !fs !try)
-  (core/family (processes (sys-readdir "/proc") entry known nil) session))
-
-;; Pids of those processes that still run.
-(def- running ((ps (list core/Proc)) (acc StrList)) -> StrList (!io !fs !try)
-  (if (null ps) acc
-    (running (cdr ps) (if (alive-p (core/proc-pid (car ps)) (core/proc-start (car ps))) (cons (core/proc-pid (car ps)) acc) acc))))
-
-;; Add processes to a map of start times.
-(def- remember ((ps (list core/Proc)) (known (map str str))) -> (map str str)
-  (if (null ps) known (remember (cdr ps) (put known (core/proc-pid (car ps)) (core/proc-start (car ps))))))
-
-;; Send a signal to processes, unless there are none.
-(def- signal! ((sig str) (pids StrList)) -> bool !exec
-  (or (null pids) (progn (sh/exec-cmd (append (list "kill" "-s" sig) pids) "") t)))
-
-;; Sleep. The exit status of the server, which is the only message, stays in the mailbox.
-(def- nap ((ms i64)) -> bool !actors
-  (recv-match ((:after ms) t)))
-
-;; Wait up to ms milliseconds until none of the processes runs any more.
-(def- wait-gone ((ps (list core/Proc)) (ms i64)) -> bool (!io !fs !try !actors)
-  (cond ((null (running ps nil)) t) ((fx<= ms 0) nil) (t (nap 10) (wait-gone ps (fx- ms 10)))))
-
-;; SIGKILL whatever is left of a server until a scan finds nothing.
-(def- kill-left! ((entry str) (session str) (known (map str str)) (tries i64)) -> bool (!io !fs !exec !try !actors)
-  (let ((ps (family entry session known)))
-    (cond ((null ps) t)
-          ((fx<= tries 0) (error (cat "ERROR: server processes survived SIGKILL: " (string-join (running ps nil) " "))))
-          (t (signal! "KILL" (running ps nil)) (wait-gone ps 1000) (kill-left! entry session (remember ps known) (fx- tries 1))))))
-
-;; Stop all processes of a server: SIGTERM, up to 15 seconds to exit, then SIGKILL. They are listed before the first
-;; signal, because one that has left the session and has another environment cannot be found once its parent is gone. known
-;; are those of an earlier list.
-(def- stop-server! ((entry str) (session str) (known (map str str))) -> bool (!io !fs !exec !try !actors)
-  (let ((ps (family entry session known)))
-    (signal! "TERM" (running ps nil))
-    (wait-gone ps 15000)
-    (kill-left! entry session (remember ps (map)) 20)))
-
-;; ---- Guard ----
-
-;; True while all processes in a list of pid and start words run.
-(def- all-alive-p ((ids StrList)) -> bool (!io !fs !try)
-  (or (null ids) (null (cdr ids)) (and (alive-p (car ids) (cadr ids)) (all-alive-p (cddr ids)))))
-
-;; True when the first pid and start words name the running parent of this process. So no user can reach an internal mode.
-(def- from-parent-p ((ids StrList)) -> bool (!io !fs !try)
-  (and (not (null ids)) (not (null (cdr ids))) (equal (core/proc-parent (myself)) (car ids)) (alive-p (car ids) (cadr ids))))
-
-;; Command sent from the benchmark to its guard process.
-(data GuardCmd
-  (GuardServer (session str) (pid str) (start str))
-  (GuardClearServer)
-  (GuardStage (tmp str) (dir-dev str) (dir-ino str))
-  (GuardClearStage)
-  (GuardQuit)
-  (GuardBad)
-  (GuardEof))
-
-;; State carried by the guard loop across synchronous registrations and launcher polls.
-(struct GuardState
-  (out-path str)
-  (server-active bool)
-  (session str)
-  (known (map str str))
-  (stage-dir i64)
-  (stage-tmp str)
-  (stage-dev str)
-  (stage-ino str))
-
-;; Direct children of parent, mapping pid to start time ("" for zombies).
-(def- children-of ((ps (list core/Proc)) (parent str) (acc (map str str))) -> (map str str)
-  (if (null ps) acc
-    (children-of (cdr ps) parent
-      (if (equal (core/proc-parent (car ps)) parent)
-        (put acc (core/proc-pid (car ps)) (core/proc-start (car ps)))
-        acc))))
-
-;; True when p matches a pre-existing child identity (same pid and either same start time or now a zombie).
-(def- excluded-p ((before (map str str)) (p core/Proc)) -> bool
-  (let ((pid (core/proc-pid p)) (start (core/proc-start p)))
-    (and (has before pid)
-         (or (equal start "") (equal (get-or before pid "") start)))))
-
-;; Send one command line to the guard and return its reply line, distinguishing explicit rejection from guard EOF.
-(def- guard-request ((guard i64) (cmd str)) -> str !exec
-  (progn
-    (proc-write guard (cat cmd "\n"))
-    (let ((reply (proc-read-line guard)))
-      (cond ((null reply) (error "ERROR: the guard process has ended"))
-            ((equal reply "err") (error "ERROR: the guard rejected the request"))
-            ((string-eq-at reply 0 "err ") (error (cat "ERROR: the guard rejected the request: " (sub reply 4 (len reply)))))
-            (t reply)))))
-
-;; Send one command line to the guard and require a synchronous "ok" acknowledgement.
-(def- guard-call ((guard i64) (cmd str)) -> bool !exec
-  (let ((reply (guard-request guard cmd)))
-    (if (equal reply "ok") t (error (cat "ERROR: the guard rejected the request: " reply)))))
-
-;; Ask the guard to create and pin the staging file in dir, returning (Ok (dev . ino)) on success or (Err cause) on a
-;; staging failure. Raises if the guard process ended or rejected the protocol request.
-(def- guard-stage ((guard i64) (tmp str) (dir-dev str) (dir-ino str)) -> (res/Result (pair str str) str) !exec
-  (progn
-    (proc-write guard (cat "stage " tmp " " dir-dev " " dir-ino "\n"))
-    (let ((reply (proc-read-line guard)))
-      (cond ((null reply) (error "ERROR: the guard process has ended"))
-            ((equal reply "err") (error "ERROR: the guard rejected the request"))
-            ((string-eq-at reply 0 "err ") (res/Err (sub reply 4 (len reply))))
-            (t (let ((ws (split-words reply 0 nil)))
-                 (if (and (fx= (len ws) 3) (equal (nth 0 ws) "ok"))
-                   (res/Ok (cons (nth 1 ws) (nth 2 ws)))
-                   (error (cat "ERROR: the guard rejected the request: " reply)))))))))
-
-;; Best-effort command to the guard during cleanup; never masks an earlier error.
-(def- guard-call-quiet ((guard i64) (cmd str)) -> bool (!exec !try)
-  (match (rio/try-result (lambda () -> bool (guard-call guard cmd)))
-    ((res/Ok ok) ok)
-    ((res/Err _e) nil)))
-
-;; Split a line on single ASCII spaces into words.
-(def- split-words ((s str) (i i64) (acc StrList)) -> StrList
-  (let ((sp (bytes-find-byte s i 32)))
-    (if (fx< sp 0)
-      (reverse (cons (sub s i (len s)) acc))
-      (split-words s (fx+ sp 1) (cons (sub s i sp) acc)))))
-
-;; Parse one guard protocol line.
-(def- parse-guard-cmd ((line str)) -> GuardCmd
-  (let* ((ws (split-words line 0 nil)) (n (len ws)) (op (if (fx> n 0) (nth 0 ws) "")))
-    (cond
-      ((and (equal op "server") (fx= n 4)) (GuardServer (nth 1 ws) (nth 2 ws) (nth 3 ws)))
-      ((and (equal op "clear-server") (fx= n 1)) (GuardClearServer))
-      ((and (equal op "stage") (fx= n 4)) (GuardStage (nth 1 ws) (nth 2 ws) (nth 3 ws)))
-      ((and (equal op "clear-stage") (fx= n 1)) (GuardClearStage))
-      ((and (equal op "quit") (fx= n 1)) (GuardQuit))
-      (t (GuardBad)))))
-
-;; Actor that reads guard protocol commands from standard input and forwards them to the watch actor.
-(def- read-commands ((to (pid GuardCmd))) -> bool (!io !actors)
-  (let ((line (read-line)))
-    (if (null line)
-      (progn (send to (GuardEof)) t)
-      (let ((cmd (parse-guard-cmd line)))
-        (send to cmd)
-        (match cmd
-          ((GuardQuit) t)
-          (_ (read-commands to)))))))
-
-;; Open the output directory pinned by out-path without following links, verifying its (dev, ino) matches the benchmark.
-(def- open-stage-dir ((out-path str) (want-dev str) (want-ino str)) -> i64 !fs
-  (let ((dir (walk (fd-open (if (fx= (byte out-path 0) 47) "/" ".") 512 0) out-path 0)))
-    (if (fx< dir 0)
-      -1
-      (let ((st (fd-fstat dir)))
-        (if (and (vecp st) (equal (str (at st 0)) want-dev) (equal (str (at st 1)) want-ino))
-          dir
-          (progn (fd-close dir) -1))))))
-
-;; Close dir if it is a valid descriptor.
-(def- close-stage-dir ((dir i64)) -> bool !fs
-  (if (fx>= dir 0) (progn (fd-close dir) t) t))
-
-;; Restore owner read/write bits (0600) on an open staging descriptor when ambient umask stripped them, operating
-;; directly on /proc/<pid>/fd/<tfd> via trusted /usr/bin:/bin chmod.
-(def- ensure-stage-rw ((tfd i64) (mode i64)) -> bool (!io !fs !exec !try)
-  (if (fx= (fxand mode 384) 384)
-    t
-    (match (rio/try-result
-             (lambda () -> i64
-               (at (sh/exec-cmd (list (tool "chmod") "0600" (cat "/proc/" (core/proc-pid (myself)) "/fd/" (str tfd))) "") 0)))
-      ((res/Ok rc) (fx= rc 0))
-      ((res/Err _e) nil))))
-
-;; Unlink the staged report file only when it still matches the guard-pinned (dev, ino), then fsync and close the
-;; pinned directory descriptor.
-(def- cleanup-stage! ((st GuardState)) -> bool !fs
-  (let ((dir (guardstate-stage-dir st)) (tmp (guardstate-stage-tmp st)))
-    (if (fx< dir 0) t
-      (unwind-protect
-        (if (not (equal tmp ""))
-          (if (same-stage dir tmp (guardstate-stage-dev st) (guardstate-stage-ino st))
-            (progn (fd-unlinkat dir tmp 0) (fd-fsync dir) t)
-            (progn (fd-fsync dir) t))
-          t)
-        (fd-close dir)))))
-
-;; Wait up to ms milliseconds until pid with start time has stopped running.
-(def- wait-dead ((pid str) (start str) (ms i64)) -> bool (!io !fs !try !actors)
-  (cond ((not (alive-p pid start)) t)
-        ((fx<= ms 0) nil)
-        (t (nap 10) (wait-dead pid start (fx- ms 10)))))
-
-;; Stop the benchmark (if still alive), remove any uncommitted staged report, and stop the managed server.
-(def- cleanup-on-death! ((entry str) (ids StrList) (st GuardState)) -> i64 (!io !fs !exec !try !actors)
-  (let ((bench-pid (car ids)) (bench-start (cadr ids)))
-    (if (alive-p bench-pid bench-start)
-      (if (all-alive-p (cddr ids))
-        (if (not (wait-dead bench-pid bench-start 500))
-          (progn (signal! "KILL" (list bench-pid)) (wait-dead bench-pid bench-start 5000)))
-        (progn (signal! "KILL" (list bench-pid)) (wait-dead bench-pid bench-start 5000))))
-    (cleanup-stage! st)
-    (if (guardstate-server-active st)
-      (let ((session (guardstate-session st)) (known (guardstate-known st)))
-        (stop-server! entry session known)
-        (nap 200)
-        (stop-server! entry session known)))
-    0))
-
-;; Guard loop: accept synchronous registration commands while polling the benchmark process (first id) and its launchers.
-;; When one of them dies (or stdin closes unexpectedly), kill the benchmark, remove any uncommitted staged report, and
-;; stop the server (by tag, session, and known (pid, start) identity).
-(def- watch ((entry str) (ids StrList) (st GuardState)) -> i64 (!io !fs !exec !try !actors)
-  (if (not (all-alive-p ids))
-    (cleanup-on-death! entry ids st)
-    (recv-match
-      ((GuardServer session pid start)
-       (write-fd 1 "ok\n")
-       (watch entry ids
-         (make-guardstate (guardstate-out-path st) t session (put (map) pid start)
-           (guardstate-stage-dir st) (guardstate-stage-tmp st)
-           (guardstate-stage-dev st) (guardstate-stage-ino st))))
-      ((GuardClearServer)
-       (write-fd 1 "ok\n")
-       (watch entry ids
-         (make-guardstate (guardstate-out-path st) nil "" (map)
-           (guardstate-stage-dir st) (guardstate-stage-tmp st)
-           (guardstate-stage-dev st) (guardstate-stage-ino st))))
-      ((GuardStage tmp dir-dev dir-ino)
-       (close-stage-dir (guardstate-stage-dir st))
-       (let* ((d (open-stage-dir (guardstate-out-path st) dir-dev dir-ino))
-              (cleared (make-guardstate (guardstate-out-path st) (guardstate-server-active st) (guardstate-session st)
-                         (guardstate-known st) -1 "" "" "")))
-         (if (fx< d 0)
-           (progn (write-fd 1 "err cannot open output directory\n") (watch entry ids cleared))
-           (let ((tfd (fd-openat d tmp 78 420)))
-             (if (fx< tfd 0)
-               (progn (fd-close d) (write-fd 1 (cat "err " (errno tfd) "\n")) (watch entry ids cleared))
-               (let ((info (fd-fstat tfd)))
-                 (if (not (vecp info))
-                   (progn (fd-close tfd) (fd-close d) (write-fd 1 "err cannot stat temporary file\n") (watch entry ids cleared))
-                   (let ((sdev (str (at info 0))) (sino (str (at info 1))) (mode (at info 3)))
-                     (if (not (ensure-stage-rw tfd mode))
-                       (progn
-                         (unlink-stage-if-same d tmp sdev sino)
-                         (fd-close tfd)
-                         (fd-close d)
-                         (write-fd 1 "err cannot set temporary file permissions\n")
-                         (watch entry ids cleared))
-                       (progn
-                         (fd-close tfd)
-                         (write-fd 1 (cat "ok " sdev " " sino "\n"))
-                         (watch entry ids
-                           (make-guardstate (guardstate-out-path st) (guardstate-server-active st) (guardstate-session st)
-                             (guardstate-known st) d tmp sdev sino))))))))))))
-      ((GuardClearStage)
-       (close-stage-dir (guardstate-stage-dir st))
-       (write-fd 1 "ok\n")
-       (watch entry ids
-         (make-guardstate (guardstate-out-path st) (guardstate-server-active st) (guardstate-session st)
-           (guardstate-known st) -1 "" "" "")))
-      ((GuardQuit)
-       (cleanup-stage! st)
-       (if (guardstate-server-active st)
-         (stop-server! entry (guardstate-session st) (guardstate-known st)))
-       (write-fd 1 "ok\n")
-       0)
-      ((GuardBad)
-       (write-fd 1 "err\n")
-       (watch entry ids st))
-      ((GuardEof)
-       (cleanup-on-death! entry ids st))
-      ((:after 100)
-       (watch entry ids st)))))
-
-;; Run body while a guard watches this process and its launchers. The guard is this program again, in its own session, so
-;; that the signal that ends a run cannot end its cleanup too. body gets the handle of the guard. No server outlives this
-;; call, no staged report survives a fatal signal, and the guard itself is always stopped and reaped even if cleanup raises.
-(def- (with-guard a !e) ((entry str) (out-path str) (ids StrList) (body (fn (i64) a !e))) -> a (!io !fs !exec !try !actors !e)
-  (let* ((h (proc-spawn (append (list (tool "setsid") (tool "env") "ALIEN_ACR_WORKERS=1" (cat "/proc/" (car ids) "/exe")
-                                      "--internal-guard" entry out-path) ids)))
-         (pid (proc-read-line h)))
-    (if (null pid)
-      (progn (proc-write h nil) (proc-wait h) (error "ERROR: cannot start the guard process"))
-      (unwind-protect
-        (body h)
-        (unwind-protect
-          (stop-server! entry "" (map))
-          (unwind-protect
-            (match (rio/try-result (lambda () -> bool (guard-call h "quit")))
-              ((res/Ok _ok) t)
-              ((res/Err _e) (progn (rio/try-result (lambda () -> bool (signal! "KILL" (list pid)))) t)))
-            (proc-wait h)))))))
-
-;; Close every descriptor in fds.
-(def- close-all ((fds (list i64))) -> bool !fs
-  (or (null fds) (progn (fd-close (car fds)) (close-all (cdr fds)))))
-
-;; Close up to n descriptors from the front of fds, returning the rest.
-(def- release-few ((fds (list i64)) (n i64)) -> (list i64) !fs
-  (if (or (null fds) (fx<= n 0)) fds (progn (fd-close (car fds)) (release-few (cdr fds) (fx- n 1)))))
-
-;; Open up to left temporary descriptors on /proc/self until EMFILE or left reaches 0.
-(def- fill-fds ((left i64) (acc (list i64))) -> (list i64) !fs
-  (if (fx<= left 0) acc
-    (let ((fd (fd-open "/proc/self" 512 0)))
-      (if (fx< fd 0) acc (fill-fds (fx- left 1) (cons fd acc))))))
-
-;; Under low RLIMIT_NOFILE (<= 64), initialize the ACR reactor while keeping at most 5 free descriptors so it uses a
-;; single 2-FD fallback shard instead of allocating 8 extra worker-shard FDs that would starve teardown subprocesses.
-(def- warm-reactor () -> bool (!io !fs !try)
-  (let ((nf (core/open-files-limit (proc-file "self" "/limits"))))
-    (if (and (>= nf 0) (<= nf 64))
-      (let ((held (release-few (fill-fds 64 nil) 5)))
-        (unwind-protect
-          (let ((l (net/acr-tcp-listen-opt 0)))
-            (if (not (null l))
-              (unwind-protect (progn (net/acr-tcp-accept-opt (car l) 1) t) (net/acr-tcp-close (car l)))
-              t))
-          (close-all held)))
-      t)))
-
-;; ---- HTTP ----
-
-;; Read a response until it is complete or a monotonic time in nanoseconds is over.
-(def- receive ((fd i64) (r core/Reader) (limit i64)) -> (res/Result core/Reply str) !io
-  (let* ((ms (fx/ (fx- limit (net/acr-monotonic-ns)) 1000000))
-         (data (if (fx> ms 0) (net/acr-tcp-read-opt fd 65536 ms) nil)))
-    (if (null data)
-      (res/Err "no complete response: timeout or connection reset")
-      (match (if (equal data "") (core/finish r) (core/feed r data))
-        ((core/More next) (receive fd next limit))
-        ((core/Done reply) (res/Ok reply))
-        ((core/Fail e) (res/Err (cat "malformed response: " e)))))))
-
-;; Send a request to the server on a new connection, and return its response.
-(def- exchange ((port i64) (request str) (ms i64)) -> (res/Result core/Reply str) !io
-  (let ((limit (fx+ (net/acr-monotonic-ns) (fx* ms 1000000))) (fd (net/acr-tcp-connect-opt "127.0.0.1" port ms)))
-    (if (null fd)
-      (res/Err "cannot connect")
-      (let ((r (if (equal (net/acr-tcp-write-opt fd request ms) (len request))
-                 (receive fd (core/reader-new) limit)
-                 (res/Err "cannot send the request"))))
-        (net/acr-tcp-close fd)
-        r))))
-
-;; Poll the server until it lists its model, and return the name. While it loads, it may refuse connections or send any
-;; other response, but one with status 200 is final, even without a model.
-(def- await-model ((port i64) (server core/Proc) (limit i64) (cause str)) -> str (!io !fs !try !actors)
-  (cond
-    ((not (alive-p (core/proc-pid server) (core/proc-start server))) (error "ERROR: server exited early"))
-    ((fx> (net/acr-monotonic-ns) limit) (error (cat "ERROR: server did not become ready within 300 s: " cause)))
-    (t (match (exchange port (core/get-request port "/v1/models") 2000)
-         ((res/Err e) (nap 100) (await-model port server limit e))
-         ((res/Ok reply)
-          (if (fx= (core/reply-status reply) 200)
-            (match (core/parse-models (core/reply-body reply))
-              ((res/Ok model) model)
-              ((res/Err e) (error (cat "ERROR: /v1/models: " e))))
-            (progn (nap 100) (await-model port server limit (cat "HTTP status " (str (core/reply-status reply)))))))))))
-
 ;; Measure one completion, from the connection to the parsed response.
 (def- complete ((port i64) (model str) (prompt str) (max-tokens i64) (what str)) -> core/Sample (!io)
   (let* ((request (core/post-request port "/v1/completions" (core/completion-body model prompt max-tokens)))
          (start (net/acr-monotonic-ns))
-         (r (match (exchange port request 60000)
+         (r (match (sr/exchange port request 60000)
               ((res/Err e) (res/Err e))
               ((res/Ok reply)
                (if (fx= (core/reply-status reply) 200)
@@ -687,6 +59,21 @@
       ((res/Err e) (error (cat "ERROR: " what ": " e))))))
 
 ;; ---- Benchmark ----
+
+;; Poll the server until it lists its model, and return the name. While it loads, it may refuse connections or send any
+;; other response, but one with status 200 is final, even without a model.
+(def- await-model ((port i64) (server core/Proc) (limit i64) (cause str)) -> str (!io !fs !try !actors)
+  (cond
+    ((not (sr/alive-p (core/proc-pid server) (core/proc-start server))) (error "ERROR: server exited early"))
+    ((fx> (net/acr-monotonic-ns) limit) (error (cat "ERROR: server did not become ready within 300 s: " cause)))
+    (t (match (sr/exchange port (core/get-request port "/v1/models") 2000)
+         ((res/Err e) (sr/nap 100) (await-model port server limit e))
+         ((res/Ok reply)
+          (if (fx= (core/reply-status reply) 200)
+            (match (core/parse-models (core/reply-body reply))
+              ((res/Ok model) model)
+              ((res/Err e) (error (cat "ERROR: /v1/models: " e))))
+            (progn (sr/nap 100) (await-model port server limit (cat "HTTP status " (str (core/reply-status reply)))))))))))
 
 ;; Samples of one workload from case i on.
 (def- samples ((port i64) (model str) (w core/Workload) (i i64) (acc (list core/Sample))) -> (list core/Sample) !io
@@ -702,87 +89,8 @@
     (let* ((name (core/workload-name (car ws)))
            (ss (samples (core/args-port a) model (car ws) 0 nil))
            (row (core/make-row name ss (if (has ref name) (core/compare (core/texts-of ss nil) (get-or ref name nil) nil) nil))))
-      (say (core/progress-line (core/args-engine a) row))
+      (sr/say (core/progress-line (core/args-engine a) row))
       (measure a model ref (cdr ws) (cons row acc)))))
-
-;; Discard the output of the server until it ends, and send its exit status.
-(def- drain ((h i64) (to (pid i64))) -> bool (!exec !actors)
-  (progn (send to (proc-wait h)) t))
-
-;; Read the gated server's pid, verify it is not a pre-existing child, register its session and (pid, start) identity
-;; with the guard, and only then open the gate so the server execs.
-(def- start-gated ((h i64) (before (map str str)) (guard i64)) -> (res/Result core/Proc str) (!io !fs !exec !try)
-  (rio/try-result
-    (lambda () -> core/Proc
-      (let* ((sid (proc-read-line h))
-             (p (if (null sid) nil (core/parse-proc (stat-row sid)))))
-        (if (null p)
-          (error "ERROR: cannot start the server")
-          (progn
-            (if (or (equal (core/proc-start p) "") (excluded-p before p))
-              (error "ERROR: cannot start the server"))
-            (guard-call guard (cat "server " (core/proc-pid p) " " (core/proc-pid p) " " (core/proc-start p)))
-            (proc-write h "\n")
-            (proc-write h nil)
-            p))))))
-
-;; Error of a run. If the server has exited, that is the cause, so wait for it up to ms milliseconds.
-(def- explain ((server core/Proc) (e str) (ms i64)) -> str (!io !fs !try !actors)
-  (cond ((not (alive-p (core/proc-pid server) (core/proc-start server))) "")
-        ((fx<= ms 0) e)
-        (t (nap 10) (explain server e (fx- ms 10)))))
-
-;; Launch the server, wait for it, run body with the name of its model, and always stop it. Pre-existing direct children
-;; are snapshotted and excluded, and the server only execs once the guard acknowledges its session and (pid, start).
-(def- (with-server a !e) ((command StrList) (entry str) (guard i64) (port i64) (body (fn (str) a !e))) -> a (!io !fs !exec !try !actors !e)
-  (let* ((me-pid (core/proc-pid (myself)))
-         (before (children-of (processes (sys-readdir "/proc") entry (map) nil) me-pid (map)))
-         (h (proc-spawn command)))
-    (match (start-gated h before guard)
-      ((res/Err e)
-       (rio/try-result (lambda () -> bool (progn (proc-write h nil) t)))
-       (rio/try-result (lambda () -> i64 (proc-wait h)))
-       (error e))
-      ((res/Ok server)
-       (let* ((session (core/proc-pid server))
-              (base-known (put (map) (core/proc-pid server) (core/proc-start server)))
-              ((me (pid i64)) (self))
-              (d-res (rio/try-result (lambda () -> bool (progn (spawn (lambda () -> bool (drain h me)) nil) t))))
-              (limit (fx+ (net/acr-monotonic-ns) 300000000000))
-              (ready (match d-res ((res/Ok _ok) (rio/try-result (lambda () -> str (await-model port server limit "")))) ((res/Err e) (res/Err e))))
-              (known (match ready
-                       ((res/Ok _m)
-                        (match (rio/try-result (lambda () -> (map str str) (remember (family entry session base-known) base-known)))
-                          ((res/Ok k) k)
-                          ((res/Err _e) base-known)))
-                       ((res/Err _e) base-known)))
-              (r (match ready ((res/Ok model) (rio/try-result (lambda () -> a (body model)))) ((res/Err e) (res/Err e))))
-              (cause (match r
-                       ((res/Ok _v) "")
-                       ((res/Err e)
-                        (match (rio/try-result (lambda () -> str (explain server e 300)))
-                          ((res/Ok c) c)
-                          ((res/Err _e2) e))))))
-         (stop-server! entry session known)
-         (let ((drained (match d-res
-                          ((res/Ok _ok) (recv-timeout 2000))
-                          ((res/Err _e) (progn (rio/try-result (lambda () -> i64 (proc-wait h))) nil)))))
-           (guard-call-quiet guard "clear-server")
-           (match r
-             ((res/Ok v) v)
-             ((res/Err _e)
-              (if (equal cause "")
-                (error (cat "ERROR: server exited early" (if (null drained) "" (cat " with status " (str (cdr drained))))))
-                (error cause))))))))))
-
-;; Command that starts the server in a new session with a tag in its environment, behind a gate so the guard learns its
-;; identity before the server execs.
-(def- server-command ((launch core/Launch) (entry str)) -> StrList (!fs !exec)
-  (append (cons (tool "env")
-                (append (core/launch-env launch)
-                        (list entry (tool "setsid") (tool "sh") "-c"
-                              "printf '%s\\n' \"$$\" && IFS= read -r _ && exec \"$@\" </dev/null" "sh")))
-          (resolve (core/launch-env launch) (core/launch-argv launch))))
 
 ;; Lines for all texts that differ from the target.
 (def- mismatches ((rows (list core/Row)) (ref core/Reference) (acc StrList)) -> StrList
@@ -804,290 +112,43 @@
 ;; Run the benchmark and return its exit status. launchers are pid and start words of the processes above this one that
 ;; wait for it. All that can be checked without the server is checked first.
 (def- bench ((a core/Args) (launchers StrList)) -> i64 (!io !fs !exec !try !actors)
-  (let* ((_out (publish (core/args-out a) nil -1))
-         (me (myself))
-         (_warm (warm-reactor))
+  (let* ((_out (sr/check-path "bench_spec_decode" (core/args-out a)))
+         (me (sr/myself))
+         (_warm (sr/warm-reactor))
          (ids (cons (core/proc-pid me) (cons (core/proc-start me) launchers)))
          (entry (cat "BENCH_SPEC_DECODE_RUN=" (car ids) "." (cadr ids) "." (sh/rand-hex 8)))
-         (command (server-command (core/args-launch a) entry))
-         (_kill (tool "kill"))
+         (command (sr/server-command (core/args-launch a) entry))
+         (_kill (sr/tool "kill"))
          (ref (read-reference (core/args-ref a)))
          (sha (binary-digest (core/args-binary a)))
          (port (core/args-port a))
-         (busy (net/acr-tcp-connect-opt "127.0.0.1" port 2000))
-         (_busy (if (null busy) t (progn (net/acr-tcp-close busy) (error (cat "ERROR: port " (str port) " is already in use")))))
-         (r (with-guard entry (core/args-out a) ids
+         (_free (sr/require-free-port port))
+         (r (sr/with-guard entry (core/args-out a) ids
               (lambda ((guard i64)) -> Outcome
-                (let ((out (with-server command entry guard port (lambda ((model str)) -> Outcome (use-server a ref sha model)))))
-                  (publish (core/args-out a) (outcome-report out) guard)
+                (let ((out (sr/with-server command entry guard
+                             (lambda ((server core/Proc)) -> str
+                               (await-model port server (fx+ (net/acr-monotonic-ns) 300000000000) ""))
+                             (lambda ((model str)) -> Outcome (use-server a ref sha model)))))
+                  (sr/publish "bench_spec_decode" (core/args-out a) (outcome-report out) guard)
                   out))))
          (bad (mismatches (outcome-rows r) ref nil)))
-    (if (not (write-fd 1 (cat "Saved " (core/args-out a) "\n")))
-      (complain "WARNING: report published, but cannot write to standard output"))
-    (if (null bad) 0 (progn (complain (string-join bad "\n")) 1))))
-
-;; ---- Run under alien-run ----
-
-;; True when this program was compiled with --acr. Otherwise a listener has no port.
-(def- sockets-p () -> bool !io
-  (let ((l (net/acr-tcp-listen-opt 0)))
-    (if (or (null l) (fx= (cdr l) 0)) nil (progn (net/acr-tcp-close (car l)) t))))
-
-;; Copy the output of a child line by line, and return its exit status.
-(def- relay ((h i64)) -> i64 (!io !fs !exec !try)
-  (let ((line (proc-read-line h)))
-    (if (null line) (proc-wait h) (progn (say line) (relay h)))))
-
-;; Strip trailing "/" bytes from a directory path, keeping "/" as "/".
-(def- trim-slashes ((s str)) -> str
-  (if (and (fx> (len s) 1) (fx= (byte s (fx- (len s) 1)) 47))
-    (trim-slashes (sub s 0 (fx- (len s) 1))) s))
-
-;; Create a private mode-0700 subdirectory inside base-fd (or via AT_FDCWD when base-fd < 0), retrying on EEXIST.
-(def- make-private-subdir ((base-fd i64) (prefix str) (tries i64)) -> str !fs
-  (if (fx<= tries 0)
-    (error "ERROR: cannot create private temporary directory")
-    (let* ((name (cat "bench_spec_decode." (sh/rand-hex 12)))
-           (target (if (fx>= base-fd 0) name (cat prefix "/" name)))
-           (rc (fd-mkdirat (if (fx>= base-fd 0) base-fd -100) target 448)))
-      (cond ((fx= rc 0) name)
-            ((fx= rc -17) (make-private-subdir base-fd prefix (fx- tries 1)))
-            (t (error (cat "ERROR: cannot create private temporary directory (" (errno rc) ")")))))))
-
-;; Remove all entries inside an open directory descriptor without following links or calling getcwd.
-(def- unlink-entries ((dir-fd i64) (names StrList)) -> bool !fs
-  (if (null names) t
-    (let* ((name (car names)) (st (fd-fstatat dir-fd name 1)))
-      (if (and (vecp st) (fx= (fxand (at st 3) 61440) 16384))
-        (let ((sub-fd (fd-openat dir-fd name 576 0)))
-          (if (fx>= sub-fd 0)
-            (unwind-protect
-              (let ((kids (fd-readdir sub-fd)))
-                (if (pairp kids) (unlink-entries sub-fd kids)))
-              (fd-close sub-fd)))
-          (fd-unlinkat dir-fd name 512))
-        (fd-unlinkat dir-fd name 0))
-      (unlink-entries dir-fd (cdr names)))))
-
-;; Clear all entries inside an open directory descriptor.
-(def- clear-dir ((dir-fd i64)) -> bool !fs
-  (let ((entries (fd-readdir dir-fd)))
-    (if (pairp entries) (unlink-entries dir-fd entries) t)))
-
-;; Run body with a fresh private mode-0700 directory under TMPDIR (or /tmp), opened and cleaned up without ever calling
-;; sh/cwd or getcwd. Falls back to AT_FDCWD when TMPDIR is write+execute-only (mode 0311, EACCES on O_RDONLY).
-(def- (with-private-dir a !e) ((body (fn (str) a !e))) -> a (!fs !exec !try !e)
-  (let* ((raw (or (sh/getenv "TMPDIR") ""))
-         (base0 (if (equal raw "") "/tmp" raw))
-         (base (if (fx= (byte base0 0) 45) (cat "./" base0) base0))
-         (trimmed (trim-slashes base))
-         (prefix (if (equal trimmed "/") "" trimmed))
-         (base-fd (fd-open base 512 0)))
-    (if (and (fx< base-fd 0) (not (fx= base-fd -13)))
-      (error (cat "ERROR: cannot open temporary directory " base " (" (errno base-fd) ")")))
-    (unwind-protect
-      (let* ((name (make-private-subdir base-fd prefix 8))
-             (parent-fd (if (fx>= base-fd 0) base-fd -100))
-             (rel (if (fx>= base-fd 0) name (cat prefix "/" name)))
-             (dir-path (cat prefix "/" name))
-             (dir-fd (fd-openat parent-fd rel 576 0)))
-        (if (fx< dir-fd 0)
-          (progn (fd-unlinkat parent-fd rel 512)
-                 (error (cat "ERROR: cannot open private temporary directory (" (errno dir-fd) ")"))))
-        (unwind-protect
-          (if (not (same-file dir-fd parent-fd rel))
-            (error "ERROR: private temporary directory was replaced")
-            (unwind-protect
-              (body dir-path)
-              (progn
-                (clear-dir dir-fd)
-                (if (same-file dir-fd parent-fd rel) (fd-unlinkat parent-fd rel 512)))))
-          (fd-close dir-fd)))
-      (if (fx>= base-fd 0) (fd-close base-fd)))))
-
-;; Shared POSIX /bin/sh (dash-safe) /proc/<pid>/stat helpers for supervisor and watcher: one shell read and one open of
-;; /proc/$1/stat (dash uses bytewise read(2), while bash reads in one syscall) stripped through the last ") " so bash
-;; never re-seeks /proc/PID/status and spaces or parens in comm never corrupt fields. Verifies supervisor PPID == $ppid,
-;; and when $check_gp = 1 also verifies $ppid's PPID == $gppid and that none of $sup_pid, $ppid, or $gppid is
-;; dead/zombie.
-(def- proc-stat-helpers () -> str
-  (cat "stat_of() {\n"
-       "  st=\n"
-       "  pp=\n"
-       "  row=\n"
-       "  { IFS= read -r row < \"/proc/$1/stat\"; } 2>/dev/null || [ -n \"$row\" ] || return 1\n"
-       "  case \"$row\" in *') '*) ;; *) return 1 ;; esac\n"
-       "  row=${row##*) }\n"
-       "  case \"$row\" in *' '*) ;; *) return 1 ;; esac\n"
-       "  st=${row%% *}\n"
-       "  row=${row#* }\n"
-       "  pp=${row%% *}\n"
-       "}\n"
-       "parents_alive() {\n"
-       "  stat_of \"$sup_pid\" || return 1\n"
-       "  case \"$st\" in \"\"|Z|X) return 1 ;; esac\n"
-       "  if [ \"$pp\" != \"$ppid\" ]; then return 1; fi\n"
-       "  if [ \"$check_gp\" = 1 ]; then\n"
-       "    stat_of \"$ppid\" || return 1\n"
-       "    case \"$st\" in \"\"|Z|X) return 1 ;; esac\n"
-       "    if [ \"$pp\" != \"$gppid\" ]; then return 1; fi\n"
-       "    stat_of \"$gppid\" || return 1\n"
-       "    case \"$st\" in \"\"|Z|X) return 1 ;; esac\n"
-       "  fi\n"
-       "  return 0\n"
-       "}\n"))
-
-;; POSIX /bin/sh (dash-safe) watcher launched in its own setsid session so SIGKILL on -$wpid stops both watcher and
-;; any child sleep without needing a watcher signal trap.
-(def- compile-watcher-script () -> str
-  (cat "set -u\n"
-       "sup_pid=$1; ppid=$2; gppid=$3; check_gp=$4\n"
-       (proc-stat-helpers)
-       "while :; do\n"
-       "  if ! parents_alive; then\n"
-       "    kill -s TERM -- \"$sup_pid\" 2>/dev/null || true\n"
-       "    exit 0\n"
-       "  fi\n"
-       "  sleep 0.05\n"
-       "done\n"))
-
-;; POSIX /bin/sh (dash-safe) supervisor for on-demand helper compilation: runs in its own session (via setsid), isolates
-;; TMPDIR and BUILD_CACHE_DIR inside the private dir $1, runs the compiler and watcher in their own sessions so SIGKILL
-;; stops every child cleanly, and kills + removes $1 atomically on TERM/INT/HUP or if the parent script ($2) or
-;; alien-run launcher ($3) dies.
-(def- compile-supervisor-script () -> str
-  (cat "set -u\n"
-       "dir=$1; ppid=$2; gppid=$3; setsid_bin=$4; sh_bin=$5; watch_sh=$6; shift 6\n"
-       "sup_pid=$$\n"
-       "cpid=\n"
-       "wpid=\n"
-       "bgc=\n"
-       "bgw=\n"
-       "stop_all() {\n"
-       "  set +u\n"
-       "  bang=$!\n"
-       "  set -u\n"
-       "  if [ -z \"$cpid\" ] && [ -n \"$bgc\" ] && [ -n \"$bang\" ]; then cpid=$bang; fi\n"
-       "  if [ -z \"$wpid\" ] && [ -n \"$bgw\" ] && [ -n \"$bang\" ] && [ \"$bang\" != \"$cpid\" ]; then wpid=$bang; fi\n"
-       "  if [ -n \"$cpid\" ]; then\n"
-       "    kill -s KILL -- \"-$cpid\" 2>/dev/null || true\n"
-       "    kill -s KILL -- \"$cpid\" 2>/dev/null || true\n"
-       "    kill -s KILL -- \"-$cpid\" 2>/dev/null || true\n"
-       "  fi\n"
-       "  if [ -n \"$wpid\" ]; then\n"
-       "    kill -s KILL -- \"-$wpid\" 2>/dev/null || true\n"
-       "    kill -s KILL -- \"$wpid\" 2>/dev/null || true\n"
-       "    kill -s KILL -- \"-$wpid\" 2>/dev/null || true\n"
-       "  fi\n"
-       "  if [ -n \"$cpid\" ]; then\n"
-       "    wait \"$cpid\" 2>/dev/null || true\n"
-       "    cpid=\n"
-       "  fi\n"
-       "  if [ -n \"$wpid\" ]; then\n"
-       "    wait \"$wpid\" 2>/dev/null || true\n"
-       "    wpid=\n"
-       "  fi\n"
-       "}\n"
-       "purge_dir() {\n"
-       "  rm -rf -- \"$dir\" 2>/dev/null || true\n"
-       "  if [ -e \"$dir\" ]; then sleep 0.05 2>/dev/null || true; rm -rf -- \"$dir\" 2>/dev/null || true; fi\n"
-       "}\n"
-       "trap 'trap \"\" TERM INT HUP; stop_all; purge_dir; exit 143' TERM\n"
-       "trap 'trap \"\" TERM INT HUP; stop_all; purge_dir; exit 130' INT\n"
-       "trap 'trap \"\" TERM INT HUP; stop_all; purge_dir; exit 129' HUP\n"
-       "check_gp=0\n"
-       "if [ -n \"$gppid\" ] && [ -r \"/proc/$$/stat\" ]; then check_gp=1; fi\n"
-       (proc-stat-helpers)
-       "if ! parents_alive; then\n"
-       "  purge_dir\n"
-       "  exit 143\n"
-       "fi\n"
-       "mkdir -m 0700 -- \"$dir/work\" \"$dir/cache\" || {\n"
-       "  if ! parents_alive; then purge_dir; exit 143; fi\n"
-       "  exit 1\n"
-       "}\n"
-       "bgc=1\n"
-       "TMPDIR=\"$dir/work\" BUILD_CACHE_DIR=\"$dir/cache\" \"$setsid_bin\" \"$@\" &\n"
-       "cpid=$!\n"
-       "bgc=\n"
-       "bgw=1\n"
-       "\"$setsid_bin\" \"$sh_bin\" -c \"$watch_sh\" sh \"$sup_pid\" \"$ppid\" \"$gppid\" \"$check_gp\" </dev/null >/dev/null 2>&1 &\n"
-       "wpid=$!\n"
-       "bgw=\n"
-       "rc=0\n"
-       "wait \"$cpid\" || rc=$?\n"
-       "cpid=\n"
-       "stop_all\n"
-       "if ! parents_alive; then\n"
-       "  purge_dir\n"
-       "  exit 143\n"
-       "fi\n"
-       "rm -rf -- \"$dir/work\" \"$dir/cache\"\n"
-       "exit \"$rc\"\n"))
-
-;; Compile this program with sockets, run it with the same arguments, and return its exit status. It removes its file at
-;; once, so nothing is left behind if this process is killed later.
-(def- run-with-sockets ((args StrList)) -> i64 (!io !fs !exec !try !actors)
-  (let* ((script (or (sh/getenv "ALIEN_SCRIPT_PATH") "")) (rel "/bench/ml/serve/bench_spec_decode.aln")
-         (end (fx- (len script) (len rel)))
-         (root (if (and (fx>= end 0) (string-eq-at script end rel)) (sub script 0 end)
-                 (error "ERROR: this program has no sockets: compile it with --acr, or run it with alien-run")))
-         (_lim (if (size-admitted 4194304) t (error "ERROR: file size limit is unknown or too small to compile helper")))
-         (me (myself)) (parent (core/proc-parent me)) (setsid (tool "setsid")) (sh-bin (tool "sh")))
-    (with-private-dir
-      (lambda ((dir str)) -> i64
-        (let* ((exe (cat dir "/bench_spec_decode"))
-               (r (sh/exec-cmd (list setsid sh-bin "-c" (compile-supervisor-script) "sh" dir (core/proc-pid me) parent
-                                     setsid sh-bin (compile-watcher-script)
-                                     (cat root "/build/alien") "--acr" "--strict-types" "-O2"
-                                     "--lib-dir" (cat root "/lib") "--lib-dir" (cat root "/bench/ml/serve")
-                                     "--file" script "--bin" exe) "")))
-          (if (not (fx= (at r 0) 0)) (error (cat "ERROR: cannot compile " script "\n" (at r 2))))
-          (if (not (executable-p exe)) (error (cat "ERROR: cannot execute compiled helper " exe)))
-          (let* ((h (proc-spawn (append (list exe "--internal-run" (core/proc-pid me) (core/proc-start me)
-                                              parent (core/alive-start (stat-row parent)) "--")
-                                        args)))
-                 (_in (proc-write h nil))
-                 (rc (relay h)))
-            (if (or (fx= rc 126) (fx= rc 127))
-              (error (cat "ERROR: cannot execute compiled helper " exe))
-              rc)))))))
-
-;; Remove the file of this program, which run-with-sockets has made, and its directory.
-(def- remove-program () -> bool !fs
-  (let ((path (or (sys-readlink "/proc/self/exe") "")))
-    (if (equal (sh/basename path) "bench_spec_decode") (progn (sys-unlink path) (fd-unlinkat -100 (sh/dirname path) 512) t) nil)))
+    (if (not (sr/write-fd 1 (cat "Saved " (core/args-out a) "\n")))
+      (sr/complain "WARNING: report published, but cannot write to standard output"))
+    (if (null bad) 0 (progn (sr/complain (string-join bad "\n")) 1))))
 
 ;; ---- Entry ----
 
-;; End of a message without its trailing newlines, which errors of the runtime have.
-(def- line-end ((s str) (n i64)) -> i64
-  (if (and (fx> n 0) (fx= (byte s (fx- n 1)) 10)) (line-end s (fx- n 1)) n))
-
-;; Run body, and turn an error into a message and exit status 1.
-(def- (guarded !e) ((body (fn () i64 !e))) -> i64 (!io !fs !try !e)
-  (match (rio/try-result body)
-    ((res/Ok rc) rc)
-    ((res/Err e) (complain (sub e 0 (line-end e (len e)))) 1)))
+;; True for arguments that start no server.
+(def- plain-p ((args StrList)) -> bool
+  (match (core/parse-args args) ((core/Run _a) nil) (_ t)))
 
 ;; Run a command line, below the given launchers.
 (def- run ((args StrList) (launchers StrList)) -> i64 (!io !fs !exec !try !actors)
   (match (core/parse-args args)
-    ((core/Help) (guarded (lambda () -> i64 (progn (say (core/help-text)) 0))))
-    ((core/Bad msg) (complain (cat (core/usage-text) "\nbench_spec_decode.aln: error: " msg)) 2)
-    ((core/Run a)
-     (guarded (lambda () -> i64 (if (sockets-p) (bench a launchers) (run-with-sockets args)))))))
+    ((core/Help) (sr/guarded (lambda () -> i64 (progn (sr/say (core/help-text)) 0))))
+    ((core/Bad msg) (sr/complain (cat (core/usage-text) "\nbench_spec_decode.aln: error: " msg)) 2)
+    ((core/Run a) (sr/guarded (lambda () -> i64 (bench a launchers))))))
 
 ;; Run the command line, or an internal mode if the parent of this process is this program too.
 (def xa-cli-main () -> i64 (!io !fs !exec !try !actors)
-  (let* ((args (cdr (sys-argv))) (mode (if (null args) "" (car args))))
-    (cond
-      ((and (equal mode "--internal-guard") (fx> (len args) 4) (from-parent-p (cdr (cddr args))))
-       (let (((me (pid GuardCmd)) (self)))
-         (spawn (lambda () -> bool (read-commands me)) nil)
-         (write-fd 1 (cat (core/proc-pid (myself)) "\n"))
-         (watch (nth 1 args) (cdr (cddr args)) (make-guardstate (nth 2 args) t "" (map) -1 "" "" ""))))
-      ((and (equal mode "--internal-run") (fx> (len args) 5) (from-parent-p (cdr args)))
-       (remove-program)
-       (run (cddr (cddr (cddr args))) (list (nth 1 args) (nth 2 args) (nth 3 args) (nth 4 args))))
-      (t (run args nil)))))
+  (sr/program-main "bench_spec_decode" plain-p run))

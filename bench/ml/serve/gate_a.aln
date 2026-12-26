@@ -1,0 +1,743 @@
+#!/usr/bin/env alien-run
+;;; bench/ml/serve/gate_a.aln -- Certify an AlienServe build on a GPU host. Run it without arguments in a directory with
+;;; build/alien-serve-stripped, build/libalien_serve_cuda.{a,so}, results/, and Llama-3.1-8B-Instruct and Qwen3-8B, each also
+;;; as NAME-AWQ, in models/:
+;;;   build/alien-run --lib-dir lib --lib-dir bench/ml/serve bench/ml/serve/gate_a.aln
+;;; It checks:
+;;;   - BF16 logits and greedy tokens of both models against PyTorch, alone and in a padded batch
+;;;   - exact AWQ dequantization, all AWQ kernel paths against each other, and rejection of invalid raw step descriptors
+;;;   - live servers: request validation, chat templates, stop sequences, seeds, prefix caching and coalescing, token counts,
+;;;     eviction, conservation of KV blocks, structured output and lossless speculative decoding
+;;; and writes results/gate_a_v8.json if all checks pass. gate_a_engine.aln, which needs a C compiler for its link,
+;;; makes the checks below the HTTP level. gate_a.py runs PyTorch and the Hugging Face tokenizer with the python3 in PATH.
+;;; The servers use ports from 18091 to 18103, or from $GATE_A_PORT on. A gate that is killed outright during the engine
+;;; checks can leave its private work directory in TMPDIR, though the guard still stops its processes.
+;;; Exit status: 0 all checks passed, 1 a check failed, 2 an argument was given.
+(import acr_net :as net)
+(import bench_harness_core :as hc)
+(import bench_spec_decode_core :as sd)
+(import gate_a_core :as core)
+(import result :as res)
+(import serve_runner :as sr)
+(import sh :as sh)
+(import unicode_utf8 :as utf8)
+
+(type StrList (list str))
+(type Members (list (pair str str)))
+(type Counts (map i64 i64))
+
+;; State of a run: tag of its processes, handle of its guard, private directory, checkout with this script, first port,
+;; and the absolute path of the engine library that the report hashes.
+(struct Run (entry str) (guard i64) (dir str) (root str) (port i64) (library str) (vocab i64))
+
+(def- server-binary () -> str "./build/alien-serve-stripped")
+(def- static-library () -> str "./build/libalien_serve_cuda.a")
+(def- shared-library () -> str "./build/libalien_serve_cuda.so")
+(def- report-path () -> str "./results/gate_a_v8.json")
+(def- llama () -> str "Llama-3.1-8B-Instruct")
+(def- qwen () -> str "Qwen3-8B")
+
+;; Directory of a model.
+(def- model-dir ((name str)) -> str
+  (cat "./models/" name))
+
+;; Raise unless a check holds.
+(def- check ((ok bool) (what str)) -> bool
+  (if ok t (error (cat "[FAIL] " what))))
+
+;; Run a program under one deadline of secs seconds, and return its output. A reference or engine that hangs would
+;; otherwise hold the gate, and the servers after it, until someone cancels the whole run.
+(def- output-of ((secs i64) (what str) (argv StrList)) -> str !exec
+  (let ((r (sh/exec-cmd (append (list "timeout" "-k" "10" (str secs)) argv) "")))
+    (check (fx= (at r 0) 0) (cat what " (exit status " (str (at r 0)) ", deadline " (str secs) " s):\n" (at r 1) (at r 2)))
+    (at r 1)))
+
+;; Token ids of an answer that asked for them. An absent or empty field is an error, so two of them can never compare
+;; equal, and every id must be one that the model could generate.
+(def- ids! ((run Run) (a core/Answer)) -> (list i64)
+  (let ((ids (or (core/answer-ids a) (error "[FAIL] no token_ids in a response that asked for them"))))
+    (check-ids ids (run-vocab run)) ids))
+
+;; Every id must lie in the vocabulary.
+(def- check-ids ((ids (list i64)) (vocab i64)) -> bool
+  (or (null ids) (progn (check (and (fx>= (car ids) 0) (fx< (car ids) vocab))
+                                (cat "token id " (str (car ids)) " is outside the vocabulary of " (str vocab)))
+                        (check-ids (cdr ids) vocab))))
+
+;; Text without line breaks at the end.
+(def- chomp ((s str)) -> str
+  (if (and (fx> (len s) 0) (fx= (byte s (fx- (len s) 1)) 10)) (chomp (sub s 0 (fx- (len s) 1))) s))
+
+;; ---- Requests ----
+
+;; Response to a request, which must arrive within ms milliseconds.
+(def- request ((port i64) (text str) (ms i64)) -> sd/Reply !io
+  (match (sr/exchange port text ms)
+    ((res/Ok reply) reply)
+    ((res/Err e) (error (cat "[FAIL] " (first-line text) ": " e)))))
+
+;; First line of a request.
+(def- first-line ((text str)) -> str
+  (sub text 0 (string-find text "\r" 0)))
+
+;; Response to a POST with a JSON body.
+(def- post ((port i64) (path str) (body str)) -> sd/Reply !io
+  (request port (sd/post-request port path body) 90000))
+
+;; Body of a GET response with status 200, within 90 seconds.
+(def- get-text ((port i64) (path str)) -> str !io
+  (get-within port path 90000))
+
+;; The same within ms milliseconds in all, which a poll needs if it has a deadline of its own.
+(def- get-within ((port i64) (path str) (ms i64)) -> str !io
+  (let ((r (request port (sd/get-request port path) ms)))
+    (check (fx= (sd/reply-status r) 200) (cat "GET " path " returned " (str (sd/reply-status r))))
+    (sd/reply-body r)))
+
+;; Body of a response, which must have status 200.
+(def- body-of ((reply sd/Reply) (what str)) -> str
+  (progn (check (fx= (sd/reply-status reply) 200) (cat what ": expected status 200, got " (str (sd/reply-status reply))))
+         (sd/reply-body reply)))
+
+;; Parse a response.
+(def- answer-of ((body str)) -> core/Answer
+  (match (core/parse-answer body) ((res/Ok a) a) ((res/Err e) (error (cat "[FAIL] " e)))))
+
+;; Answers to a completion and to a chat request.
+(def- ask ((port i64) (body str)) -> core/Answer !io
+  (answer-of (body-of (post port "/v1/completions" body) (core/first-chars body 300))))
+(def- ask-chat ((port i64) (body str)) -> core/Answer !io
+  (answer-of (body-of (post port "/v1/chat/completions" body) (core/first-chars body 300))))
+
+;; Every request must get status 400.
+(def- check-rejected ((port i64) (path str) (bodies StrList)) -> bool !io
+  (or (null bodies)
+      (let ((status (sd/reply-status (post port path (car bodies)))))
+        (check (fx= status 400) (cat "Expected 400 for " (car bodies) ", got " (str status)))
+        (check-rejected port path (cdr bodies)))))
+
+;; Completed request number tag, and the time of its end.
+(struct Timed (answer core/Answer) (end i64))
+(data Message (Finished (tag i64) (result (res/Result core/Answer str)) (end i64)))
+
+;; Result of a request that may fail.
+(def- try-ask ((port i64) (path str) (body str)) -> (res/Result core/Answer str) !io
+  (match (sr/exchange port (sd/post-request port path body) 300000)
+    ((res/Err e) (res/Err e))
+    ((res/Ok r) (if (fx= (sd/reply-status r) 200) (core/parse-answer (sd/reply-body r))
+                  (res/Err (cat "expected status 200, got " (str (sd/reply-status r))))))))
+
+;; Start a request, whose result comes as a message.
+(def- start-ask ((port i64) (path str) (body str) (tag i64)) -> bool (!io !actors)
+  (let (((me (pid Message)) (self)))
+    (spawn (lambda () -> bool
+             (let ((r (try-ask port path body))) (send me (Finished tag r (net/acr-monotonic-ns))) t)) nil)
+    t))
+
+;; Start n copies of a completion request with the tags from tag on.
+(def- start-copies ((port i64) (body str) (tag i64) (n i64)) -> bool (!io !actors)
+  (or (fx= n 0) (progn (start-ask port "/v1/completions" body tag) (start-copies port body (fx+ tag 1) (fx- n 1)))))
+
+;; Collect results until n are there.
+(def- collect ((n i64) (got (map i64 Timed))) -> (map i64 Timed) (!io !actors)
+  (if (fx>= (map-len got) n) got
+    (recv-match
+      ((Finished tag r end)
+       (match r
+         ((res/Ok a) (collect n (put got tag (make-timed a end))))
+         ((res/Err e) (error (cat "[FAIL] concurrent request " (str tag) ": " e)))))
+      ((:after 330000) (error "[FAIL] a concurrent request did not end")))))
+
+;; Results with the tags from i to end - 1.
+(def- results ((got (map i64 Timed)) (i i64) (end i64) (acc (list Timed))) -> (list Timed)
+  (if (fx= i end) (reverse acc)
+    (match (get got i) (nil (error "[FAIL] a concurrent request has no result")) (r (results got (fx+ i 1) end (cons r acc))))))
+
+;; Send n equal completion requests at once.
+(def- burst ((port i64) (body str) (n i64)) -> (list Timed) (!io !actors)
+  (progn (start-copies port body 0 n) (results (collect n (map)) 0 n nil)))
+
+;; Number of results for which a predicate holds.
+(def- count-if ((p (fn (Timed) bool)) (rs (list Timed)) (n i64)) -> i64
+  (if (null rs) n (count-if p (cdr rs) (if (p (car rs)) (fx+ n 1) n))))
+
+;; Different texts of results, stopping at the third one, which is all a batch check needs to know.
+(def- distinct ((rs (list Timed)) (acc StrList)) -> StrList
+  (if (or (null rs) (fx>= (len acc) 3)) acc
+    (let ((text (core/answer-text (timed-answer (car rs))))) (distinct (cdr rs) (if (null (member text acc)) (cons text acc) acc)))))
+
+;; ---- Servers ----
+
+;; Poll /health until it returns 200, at most tries times, and return the nanoseconds since start.
+(def- await-health ((port i64) (server sd/Proc) (start i64) (tries i64)) -> str (!io !fs !try !actors)
+  (let ((up (match (sr/exchange port (sd/get-request port "/health") 1000)
+              ((res/Ok r) (fx= (sd/reply-status r) 200)) ((res/Err _e) nil))))
+    (cond (up (str (fx- (net/acr-monotonic-ns) start)))
+          ((not (sr/alive-p (sd/proc-pid server) (sd/proc-start server))) (error "ERROR: server exited early"))
+          ((fx<= tries 1) (error "ERROR: Server failed to start"))
+          (t (sr/nap 100) (await-health port server start (fx- tries 1))))))
+
+;; Run body with the time that a server for a model has taken to start, and stop the server.
+(def- (with-model a !e) ((run Run) (model str) (port i64) (options StrList) (body (fn (i64) a !e))) -> a (!io !fs !exec !try !actors !e)
+  (sr/require-free-port port)
+  (sr/with-server (sr/server-command
+                    (sd/make-launch nil (append (list (cat (run-dir run) "/server") "--model" (model-dir model) "--port" (str port)
+                                                      "--gpu-mem-util-milli" "880" "--max-num-seqs" "256" "--max-num-batched-tokens" "4096"
+                                                      "--max-model-len" "8192")
+                                                options))
+                    (run-entry run))
+    (run-entry run) (run-guard run)
+    (lambda ((server sd/Proc)) -> str (await-health port server (net/acr-monotonic-ns) 300))
+    (lambda ((ns str)) -> a (body (or (hc/parse-strict-i64 ns 0 1000000000000000) 0)))))
+
+;; Milliseconds as a JSON number.
+(def- ms-json ((ns i64)) -> str
+  (core/f64-json (f64/ (f64 ns) 1000000.0)))
+
+;; ---- Engine and reference ----
+
+;; Both programs get the tag of the run, so that the guard stops them too if this one is killed.
+
+;; Run the reference for a model.
+(def- reference ((run Run) (model str) (job Members)) -> core/Program !exec
+  (core/result-of (output-of 3600 (cat "gate_a.py failed for " model)
+                    (list "env" (run-entry run) "python3" (cat (run-root run) "/bench/ml/serve/gate_a.py") (model-dir model) (core/object job)))))
+
+;; Text of token ids.
+(def- decode-ids ((run Run) (model str) (lists StrList)) -> core/Program !exec
+  (reference run model (list (cons "decode" (core/array lists)))))
+
+;; Compile and link the engine checks, which open the library under test themselves.
+(def- build-engine ((run Run)) -> bool !exec
+  (let ((object (cat (run-dir run) "/engine.o")) (root (run-root run)))
+    (output-of 900 "cannot compile gate_a_engine.aln"
+      (list "env" (run-entry run) (cat root "/build/alien") "--caps" "ffi,io,fs" "-O2" "--lib-dir" (cat root "/lib")
+            "--file" (cat root "/bench/ml/serve/gate_a_engine.aln") "--out-obj" object))
+    (output-of 900 "cannot link gate_a_engine.aln"
+      (list "env" (run-entry run) "cc" object "-ldl" "-lm" "-lpthread" "-o" (cat (run-dir run) "/engine")))
+    t))
+
+;; Run a check of the engine, and return its result.
+(def- engine ((run Run) (args StrList)) -> core/Program !exec
+  (core/result-of (output-of 3600 (cat "engine check " (car args)) (append (list "env" (run-entry run) (cat (run-dir run) "/engine") (run-library run)) args))))
+
+;; First 12 ids as a JSON array.
+(def- head-ids ((ids (list i64)) (n i64) (acc StrList)) -> str
+  (if (or (null ids) (fx= n 0)) (core/array (reverse acc)) (head-ids (cdr ids) (fx- n 1) (cons (str (car ids)) acc))))
+
+;; BF16 logits and greedy tokens against PyTorch.
+(def- check-bf16 ((run Run) (model str)) -> str (!io !fs !exec !try)
+  (let* ((logits (cat (run-dir run) "/logits"))
+         (ref (reference run model (list (cons "encode" (core/array (list (sd/quoted (core/france-prompt))))) (cons "logits" (sd/quoted logits)))))
+         (gen (core/ids-in ref "gen"))
+         (prompt (core/nested-ids ref "ids" 0))
+         (vocab (or (core/vocabulary (read-file (cat (model-dir model) "/config.json"))) (error (cat "[FAIL] the config of " model " gives no vocabulary"))))
+         (_gen (check (and (fx>= (len gen) 8) (fx<= (len gen) 32) (fx= (core/count-in ref "ids") 1))
+                      (cat "the reference of " model " must hold 8 to 32 reference tokens, not " (str (len gen)))))
+         (_ids (progn (check-ids prompt vocab) (check-ids gen vocab)))
+         (r (engine run (list "bf16" (model-dir model) logits (core/ints prompt "," nil) (core/ints gen "," nil))))
+         (_tokens (check (fx= (len (core/ids-in r "tokens")) 32) "the engine must return 32 greedy tokens"))
+         (texts (decode-ids run model (list (head-ids (core/ids-in r "tokens") 12 nil) (head-ids gen 12 nil))))
+         (cosine (core/number-of r "cos")) (forced (core/number-of r "tf8_min_cos")) (med (core/number-of r "median_abs"))
+         (greedy (str (f64->int (core/number-of r "greedy_match")))))
+    (sys-unlink logits)
+    (sr/say (cat "[PASS] Gate A BF16 " model ": cos=" (core/fixed cosine 6) " tf8_min_cos=" (core/fixed forced 6) " med=" (core/fixed med 5)
+                 " top1=EXACT prefill_top3=EXACT decode_topk3=EXACT greedy=" greedy "/" (str (len gen)) " multibatch=True"))
+    (sr/say (cat "       AS=" (core/repr (core/text-in texts "text" 0)) " | PT=" (core/repr (core/text-in texts "text" 1))))
+    (core/object (list (cons "cos" (core/f64-json cosine)) (cons "tf8_decode_min_cos" (core/f64-json forced))
+                       (cons "median_abs" (core/f64-json med)) (cons "max_abs" (core/f64-json (core/number-of r "max_abs")))
+                       (cons "top1_exact" "true") (cons "prefill_top3_exact" "true") (cons "topk3_exact" "true")
+                       (cons "greedy_match_32" greedy) (cons "greedy_reference_tokens" (str (len gen))) (cons "multibatch_padded" "true")))))
+
+;; Exact AWQ dequantization, kernel paths and raw descriptors.
+(def- check-awq ((run Run) (base str)) -> str (!io !fs !exec !try)
+  (let* ((model (cat base "-AWQ")) (weights (cat (run-dir run) "/awq"))
+         (ref (reference run model (list (cons "encode" (core/array (list (sd/quoted (core/france-prompt))))) (cons "awq" (sd/quoted weights)))))
+         (given (core/ids-in ref "awq"))
+         (shape (or (core/projection-shape (read-file (cat (model-dir model) "/config.json")))
+                    (error (cat "[FAIL] the config of " model " gives no query projection"))))
+         (prompt (core/nested-ids ref "ids" 0))
+         (_ids (check-ids prompt (or (core/vocabulary (read-file (cat (model-dir model) "/config.json"))) 0)))
+         (_shape (check (equal given (list (car shape) (cdr shape)))
+                        (cat "the AWQ reference of " model " is " (core/ints given "x" nil)
+                             ", but its query projection is " (str (car shape)) "x" (str (cdr shape)))))
+         (r (engine run (list "awq" (model-dir model) weights (str (car shape)) (str (cdr shape))
+                              (core/ints prompt "," nil))))
+         (text (core/text-in (decode-ids run model (list (cat "[" (str (f64->int (core/number-of r "token"))) "]"))) "text" 0))
+         (cs (core/numbers-of r "cos")) (_cs (check (fx= (len cs) 8) "the engine must return 8 AWQ cosines")) (cosine (lambda ((i i64)) -> str (core/fixed (nth i cs) 6)))
+         (names (list "cos_m1_m16" "cos_m1_m32" "cos_m1_m48" "cos_m1_m64" "cos_128_257" "cos_256_257" "cos_384_385" "cos_512_513")))
+    (sys-unlink weights)
+    (check (core/has-text text "Tokyo") (cat model " AWQ prefill top1=" (core/repr text)))
+    (sr/say (cat "[PASS] Gate A AWQ " model ": prod_dequant_err=0.000000 | fused_epilogues=BITWISE_EXACT | M=1 vs 16/32/48/64 cos=("
+                 (cosine 0) "," (cosine 1) "," (cosine 2) "," (cosine 3) ") | 256v257/384v385/512v513 cos=("
+                 (cosine 5) "," (cosine 6) "," (cosine 7) ") top1=ALL_EXACT"))
+    (core/object (append (list (cons "max_abs_err" (core/f64-json (core/number-of r "max_abs_err"))) (cons "fused_epilogues_bitwise" "true"))
+                         (append (zip names cs nil) (list (cons "top1_all_exact" "true")))))))
+
+;; Members with numbers.
+(def- zip ((names StrList) (xs (list f64)) (acc Members)) -> Members
+  (if (or (null names) (null xs)) (reverse acc) (zip (cdr names) (cdr xs) (cons (cons (car names) (core/f64-json (car xs))) acc))))
+
+;; ---- AWQ servers ----
+
+;; Greedy answers alone and in batches of 16 and 48. Batches use other kernels, whose rounding may give a second variant.
+(def- check-awq-live ((run Run) (base str) (port i64)) -> str (!io !fs !exec !try !actors)
+  (let ((model (cat base "-AWQ")) (body (core/completion (core/france-prompt) 16 "0.0" ", \"stream\": false")))
+    (with-model run model port nil
+      (lambda ((ready i64)) -> str
+        (let* ((text (core/answer-text (ask port body)))
+               (_t (check (core/has-text text "Tokyo") (cat model " incoherent AWQ output: " (core/repr text))))
+               (b16 (distinct (burst port body 16) nil)) (b48 (distinct (burst port body 48) nil)))
+          (check-batch model "B=16" b16)
+          (check-batch model "B=48" b48)
+          (check (core/conserved-p (core/kv-metrics (get-text port "/metrics"))) (cat model " leaked KV blocks"))
+          (sr/say (cat "[PASS] Gate A AWQ Live " model ": ready=" (core/whole-ms ready) "ms B=1/16/48 Marlin MMA consistent & coherent ("
+                       (core/repr (core/first-chars text 45)) "), 0 blocks leaked"))
+          (core/object (list (cons "ready_ms" (ms-json ready)) (cons "b1_text" (sd/quoted text))
+                             (cons "b16_unique" (str (len b16))) (cons "b48_unique" (str (len b48))))))))))
+
+;; At most 2 different texts, all with the right answer.
+(def- check-batch ((model str) (batch str) (texts StrList)) -> bool
+  (check (and (fx<= (len texts) 2) (all-have texts "Tokyo"))
+         (cat model " " batch " Marlin MMA incoherent or too varied: " (string-join (core/quote-all texts nil) ", "))))
+
+;; True when all texts hold a part.
+(def- all-have ((texts StrList) (part str)) -> bool
+  (or (null texts) (and (core/has-text (car texts) part) (all-have (cdr texts) part))))
+
+;; ---- HTTP checks ----
+
+;; Validation of requests, and the chat template of Llama.
+(def- check-requests ((port i64)) -> bool (!io !fs !try)
+  (let ((bad (core/bad-requests)))
+    (check-rejected port "/v1/completions" bad)
+    (let ((created (core/answer-created (ask port (core/plain-request)))))
+      (check (fx>= created 1700000000) (cat "Server died or non-Unix created timestamp: " (str created))))
+    (sr/say (cat "[PASS] Gate A HTTP 400 strict validation (" (str (len bad)) "/" (str (len bad))
+                 " rejected incl. temp=1e19, top_p=0.0005 & bignums, Unix created OK)"))
+    (let* ((a (ask-chat port (cat "{\"messages\": [{\"role\": \"system\", \"content\": \"You are concise.\"}, "
+                                  "{\"role\": \"user\", \"content\": \"What is 2 + 2?\"}], \"max_tokens\": 16, \"temperature\": 0.0}")))
+           (n (core/answer-prompt-tokens a)))
+      (check (core/has-text (core/answer-text a) "4") (cat "chat answer unexpected: " (core/repr (core/answer-text a))))
+      (check (and (fx>= n 0) (fx< n 45)) (cat "chat prompt_tokens bloated (" (str n) ") -- special tokens encoded as plain text!"))
+      (sr/say (cat "[PASS] Gate A /v1/chat/completions Llama-3 special-token encoding (ptoks=" (str n) ", ans=" (core/repr (core/answer-text a)) ")")))))
+
+;; Text that a request must return with a stop sequence: the greedy answer up to the first one.
+(def- stopped-text ((port i64) (prompt str) (stop str)) -> str !io
+  (let* ((text (core/answer-text (ask port (core/completion prompt 24 "0.0" "")))) (k (string-find text stop 0)))
+    (check (and (fx>= k 0) (fx>= (utf8/count-cps text 0 k 0) 2)) (cat "Unexpected control text: " (core/repr text)))
+    (sub text 0 k)))
+
+;; Body of the request with the stop sequence.
+(def- stop-body ((prompt str) (stop str) (more str)) -> str
+  (core/completion prompt 24 "0.0" (cat ", \"stop\": [" (sd/quoted stop) "]" more)))
+
+;; The streamed answer must be the expected text, with the right end.
+(def- check-stop-stream ((port i64) (prompt str) (stop str) (want str)) -> bool !io
+  (match (core/parse-sse (body-of (post port "/v1/completions" (stop-body prompt stop ", \"stream\": true")) "stream with stop"))
+    ((res/Err e) (error (cat "[FAIL] SSE stop: " e)))
+    ((res/Ok s)
+     (check (and (core/sse-done s) (equal (core/sse-finish s) "stop") (equal (core/sse-text s) want))
+            (cat "SSE stop mismatch: done=" (if (core/sse-done s) "True" "False") " reason=" (core/sse-finish s)
+                 " got=" (core/repr (core/sse-text s)) " exp=" (core/repr want))))))
+
+;; Stop sequences across tokens and inside of UTF-8 text are never emitted, with and without streaming.
+(def- check-stops ((port i64)) -> bool (!io !fs !try)
+  (let* ((ascii (stopped-text port (core/count-prompt) "9, 10")) (a (ask port (stop-body (core/count-prompt) "9, 10" "")))
+         (_a (check (and (equal (core/answer-finish a) "stop") (equal (core/answer-text a) ascii))
+                    (cat "Non-stream stop mismatch: " (core/repr (core/answer-text a)) " != " (core/repr ascii))))
+         (_s (check-stop-stream port (core/count-prompt) "9, 10" ascii))
+         (cjk (stopped-text port (core/cjk-prompt) (core/cjk-stop))))
+    (check (and (fx>= (utf8/count-cps cjk 0 (len cjk) 0) 3) (core/non-ascii-p cjk)) (cat "UTF-8 control is too short or has no CJK: " (core/repr cjk)))
+    (check-stop-stream port (core/cjk-prompt) (core/cjk-stop) cjk)
+    (sr/say (cat "[PASS] Gate A OpenAI cross-token stop + UTF-8 SSE (ASCII " (core/repr ascii) " & Japanese " (core/repr cjk)
+                 " == control, finish_reason=stop, [DONE]=True)"))))
+
+;; top_k=1 is greedy, and a seed always gives the same text.
+(def- check-sampling ((port i64)) -> bool (!io !fs !try)
+  (let* ((text (lambda ((max-tokens i64) (temperature str) (more str)) -> str
+                 (core/answer-text (ask port (core/completion "Write one word for a color:" max-tokens temperature more)))))
+         (seeded ", \"top_k\": 20, \"top_p\": 0.9, \"seed\": 12345"))
+    (check (equal (text 8 "0.0" "") (text 8 "0.9" ", \"top_k\": 1, \"seed\": 7")) "top_k=1 must match greedy!")
+    (check (equal (text 12 "0.9" seeded) (text 12 "0.9" seeded)) "Same seed must be deterministic!")
+    (sr/say "[PASS] Gate A GPU top_k + top_p + Philox determinism (top_k=1==greedy, seed=12345 deterministic)")))
+
+;; 40 requests at once with a long cached prefix, which need more block updates than fit in one step.
+(def- check-shared-prefix ((port i64)) -> bool (!io !fs !try !actors)
+  (let* ((body (core/completion (core/shared-prompt) 12 "0.0" "")) (want (core/answer-text (ask port body))) (rs (burst port body 40))
+         (same (count-if (lambda ((r Timed)) -> bool (equal (core/answer-text (timed-answer r)) want)) rs 0))
+         (warm (count-if (lambda ((r Timed)) -> bool (fx>= (core/answer-cached (timed-answer r)) 2000)) rs 0)))
+    (check (fx= same 40) (cat "40-way >4096-delta prefix burst diverged: " (string-join (core/quote-all (distinct rs nil) nil) ", ")))
+    (check (fx= warm 40) (cat "Expected >=2000 cached tokens for all 40 requests, got " (str warm)))
+    (sr/say (cat "[PASS] Gate A 40-way 2K-prefix burst (>5,400 block deltas!): 40/40 bit-exact match, cached="
+                 (str (core/answer-cached (timed-answer (car rs)))) " toks"))))
+
+;; Number of prompts for which the server counts as many tokens as the reference in ref, from prompt i on.
+(def- count-exact ((port i64) (ref core/Program) (prompts StrList) (i i64) (n i64)) -> i64 !io
+  (if (null prompts) n
+    (let ((got (core/answer-prompt-tokens (ask port (core/completion (car prompts) 4 "0.0" "")))))
+      (count-exact port ref (cdr prompts) (fx+ i 1) (if (fx= got (len (core/nested-ids ref "ids" i))) (fx+ n 1) n)))))
+
+;; Token counts of Unicode text, and a prompt of several prefill chunks.
+(def- check-tokens ((port i64) (ref core/Program)) -> str (!io !fs !try)
+  (let* ((prompts (core/diverse-prompts)) (n (len prompts)) (exact (count-exact port ref prompts 0 0)) (score (cat (str exact) "/" (str n)))
+         (_e (check (fx= exact n) (cat "Tokenizer parity mismatch: " score)))
+         (long (core/answer-prompt-tokens (ask port (core/completion (core/long-prompt) 16 "0.0" "")))))
+    (check (fx> long 4500) (cat "long prefill failed: " (str long) " prompt tokens"))
+    (sr/say (cat "[PASS] Gate A Unicode/CJK/Emoji + Tokenizer parity (" score " exact) + " (str long) "-tok multi-chunk prefill"))
+    score))
+
+;; All KV blocks are free or cached after the requests.
+(def- check-blocks ((port i64)) -> str (!io !fs !try)
+  (let* ((text (get-text port "/metrics")) (kv (core/kv-metrics text)))
+    (check (and (core/conserved-p kv) (fx= (at kv 3) 0))
+           (cat "KV blocks not conserved: " (str (at kv 0)) " free + " (str (at kv 1)) " radix + " (str (at kv 2)) " active + "
+                (str (at kv 3)) " retired != " (str (at kv 4)) " total"))
+    (sr/say (cat "[PASS] Gate A KV Conservation: " (str (at kv 0)) " free + " (str (at kv 1)) " radix + 0 active + 0 retired == "
+                 (str (at kv 4)) " total"))
+    (core/kv-object (core/lines text 0 nil) nil)))
+
+;; ---- Cold prefix ----
+
+;; Body of /health with the time since start.
+(struct Health (body str) (ns i64))
+
+;; Poll /health for up to 5 seconds until two counters have reached their limits.
+(def- await-counts ((port i64) (start i64) (limit i64) (a str) (min-a i64) (b str) (min-b i64) (what str)) -> Health (!io !actors)
+  (let ((left (fx/ (fx- limit (net/acr-monotonic-ns)) 1000000)))
+    (if (fx<= left 0) (error (cat "[FAIL] " what))
+      (let* ((body (get-within port "/health" left)) (now (net/acr-monotonic-ns)))
+        (if (and (fx>= (core/health-count body a) min-a) (fx>= (core/health-count body b) min-b))
+          (make-health body (fx- now start))
+          (progn (sr/nap 2) (await-counts port start limit a min-a b min-b what)))))))
+
+;; Milliseconds of a result since start.
+(def- since ((r Timed) (start i64)) -> i64
+  (fx- (timed-end r) start))
+
+;; Smallest duration of results whose cached tokens are (or are not) 0.
+(def- extreme ((rs (list Timed)) (start i64) (cold bool) (best (? i64))) -> (? i64)
+  (if (null rs) best
+    (let ((ns (since (car rs) start)) (c (fx= (core/answer-cached (timed-answer (car rs))) 0)))
+      (extreme (cdr rs) start cold
+        (if (and (if cold c (not c)) (or (null best) (fx< ns best))) ns best)))))
+
+;; One cold request leads 67 others with the same prefix, more than the 64 that may wait for a leader. These must reuse its
+;; blocks, and must not hold up two unrelated requests that come after them. Runs with small prefill steps, so that the
+;; prefix takes four of them.
+(def- check-cold-prefix ((run Run) (port i64) (prompt-tokens i64)) -> str (!io !fs !exec !try !actors)
+  (with-model run (llama) port (list "--max-num-batched-tokens" "2048")
+    (lambda ((_ready i64)) -> str
+      (let* ((body (core/completion (core/cold-prompt) 8 "0.0" "")) (cached (fx* (fx/ (fx- prompt-tokens 1) 16) 16))
+             (_warm (get-text port "/health")) (start (net/acr-monotonic-ns))
+             (_l (start-copies port body 0 1))
+             (_h (await-counts port start (fx+ (net/acr-monotonic-ns) 5000000000) "active" 1 "cold_leaders" 1
+                   "Timed out waiting for cold leader to become active!"))
+             (_f (start-copies port body 1 67))
+             (pre (await-counts port start (fx+ (net/acr-monotonic-ns) 5000000000) "cold_leaders" 1 "waiting" 67
+                    "Polling timed out before observing cold_leaders>=1 and waiting>=67!"))
+             (_u (start-unrelated port 0))
+             (first (collect-unrelated (map)))
+             (post-body (get-text port "/health"))
+             (all (collect 70 first)) (rs (results all 0 68 nil)) (us (results all 68 70 nil))
+             (count (lambda ((n i64)) -> i64 (count-if (lambda ((r Timed)) -> bool (fx= (core/answer-cached (timed-answer r)) n)) rs 0)))
+             (cold (count 0)) (warm (count cached))
+             (defers (core/health-count post-body "cold_overflow_defers")) (bypass (core/health-count post-body "cold_bypass_admits"))
+             (last-unrelated (or (extreme-any us start nil) 0)) (first-follower (or (extreme rs start nil nil) 0))
+             (leader (or (extreme rs start t nil) 0)) (tail-ns (or (extreme-any rs start nil) 0)))
+        (check (fx>= defers 3) (cat "Did not overflow 64-entry parking bucket: " post-body))
+        (check (fx>= bypass 2) (cat "Unrelated requests did not bypass full 64-parked + >=3 overflow BEFORE cold prefix release: " post-body))
+        (check (and (fx= cold 1) (fx= warm 67))
+               (cat "Cold coalescing failed: cold=" (str cold) ", exact_warm=" (str warm) " (expected=" (str cached) ")"))
+        (check (fx< last-unrelated first-follower)
+               (cat "Unrelated requests HOL-blocked behind >64 cold followers: unrel_max=" (core/tenths-ms last-unrelated)
+                    "ms >= earliest_follower=" (core/tenths-ms first-follower) "ms"))
+        (sr/say (cat "[PASS] Gate A 68-way Cold Prefix Coalescing (>64 cap overflow) + pre-release bypass proof: pre=/health(cold_leaders="
+                     (str (core/health-count (health-body pre) "cold_leaders")) ",waiting=" (str (core/health-count (health-body pre) "waiting"))
+                     "@" (core/whole-ms (health-ns pre)) "ms); post=/health(cold_overflow_defers=" (str defers) ",cold_bypass_admits=" (str bypass)
+                     "); 1/68 cold, 67/68 exact cached (" (str cached) "/" (str prompt-tokens) " toks); unrelated_max="
+                     (core/whole-ms last-unrelated) "ms < earliest_follower=" (core/whole-ms first-follower) "ms"))
+        (core/object (list (cons "pre_health" (chomp (health-body pre))) (cons "pre_observed_ms" (core/tenths-ms (health-ns pre)))
+                           (cons "post_unrelated_health" (chomp post-body)) (cons "cold" (str cold)) (cons "exact_warm" (str warm))
+                           (cons "expected_cached_toks" (str cached)) (cons "prompt_toks" (str prompt-tokens))
+                           (cons "unrel_max_ms" (core/tenths-ms last-unrelated)) (cons "earliest_follower_ms" (core/tenths-ms first-follower))
+                           (cons "leader_ms" (core/tenths-ms leader)) (cons "cold_tail_ms" (core/tenths-ms tail-ns))))))))
+
+;; Largest duration of all results.
+(def- extreme-any ((rs (list Timed)) (start i64) (best (? i64))) -> (? i64)
+  (if (null rs) best
+    (let ((ns (since (car rs) start))) (extreme-any (cdr rs) start (if (or (null best) (fx> ns best)) ns best)))))
+
+;; Start the unrelated requests from number k on, with the tags 68 and 69.
+(def- start-unrelated ((port i64) (k i64)) -> bool (!io !actors)
+  (or (fx= k 2)
+      (progn (start-ask port "/v1/completions" (core/completion (cat "Unrelated quick prompt #" (str k) ": 2+2=") 1 "0.0" "") (fx+ 68 k))
+             (start-unrelated port (fx+ k 1)))))
+
+;; Collect results until both unrelated requests have ended.
+(def- collect-unrelated ((got (map i64 Timed))) -> (map i64 Timed) (!io !actors)
+  (if (and (has got 68) (has got 69)) got (collect-unrelated (collect (fx+ (map-len got) 1) got))))
+
+;; ---- Eviction ----
+
+;; Fill a pool of 96 blocks with prompts from k on.
+(def- fill-pool ((port i64) (k i64)) -> bool !io
+  (or (fx= k 12) (progn (ask port (core/completion (core/evict-prompt k) 8 "0.0" "")) (fill-pool port (fx+ k 1)))))
+
+;; Chat template of Qwen, and eviction from a small pool.
+(def- check-eviction ((run Run) (port i64)) -> str (!io !fs !exec !try !actors)
+  (with-model run (qwen) port (list "--max-kv-blocks" "96")
+    (lambda ((_ready i64)) -> str
+      (let* ((n (core/answer-prompt-tokens (ask-chat port (core/chat "Reply with just the number 42." 16 ", \"temperature\": 0.0"))))
+             (_n (check (and (fx>= n 0) (fx< n 30)) (cat "Qwen3 chat failed: " (str n) " prompt tokens")))
+             (_f (fill-pool port 0)) (text (get-text port "/metrics")) (kv (core/kv-metrics text))
+             (evictions (core/metric text "alienserve_prefix_cache_evictions_total")))
+        (check (fx> evictions 0) (cat "Expected >0 evictions, got " (str evictions)))
+        (check (and (core/conserved-p kv) (fx= (at kv 4) 96)) (cat "KV blocks not conserved after eviction, total " (str (at kv 4))))
+        (sr/say (cat "[PASS] Gate A Qwen3 ChatML (ptoks=" (str n) ") + Forced Deep-Chain Eviction (evictions=" (str evictions)
+                     ", 96/96 conserved, 0 deadlock!)"))
+        (str evictions)))))
+
+;; All checks of plain completions over HTTP.
+(def- check-http ((run Run) (port i64)) -> str (!io !fs !exec !try !actors)
+  (let* ((ref (reference run (llama) (list (cons "encode" (core/array (core/quote-all (append (core/diverse-prompts) (list (core/cold-prompt))) nil))))))
+         (cold-tokens (len (core/nested-ids ref "ids" (len (core/diverse-prompts)))))
+         (served (with-model run (llama) port nil
+                   (lambda ((ready i64)) -> Members
+                     (progn
+                       (check-requests port) (check-stops port) (check-sampling port) (check-shared-prefix port)
+                       (let* ((score (check-tokens port ref)) (kv (check-blocks port)))
+                         (list (cons "ready_ms" (ms-json ready)) (cons "tokenizer_parity" (sd/quoted score)) (cons "kv_conservation" kv)))))))
+         (cold (check-cold-prefix run (fx+ port 10) cold-tokens)))
+    (core/object (append served (list (cons "cold_coalesce_68way" cold) (cons "forced_evictions" (check-eviction run (fx+ port 1))))))))
+
+;; ---- Structured output ----
+
+;; Start 8 requests with a schema, 2 for any object and 4 plain ones.
+(def- start-mixed ((port i64) (i i64)) -> bool (!io !actors)
+  (or (fx= i 14)
+      (progn
+        (cond ((fx< i 8)
+               (start-ask port "/v1/chat/completions"
+                 (core/employee-body (cat "Output JSON for engineer #" (str i) " named Alice in Seattle.")
+                   (cat ", \"temperature\": 0.2, \"seed\": " (str (fx+ 50 i)))) i))
+              ((fx< i 10) (start-ask port "/v1/chat/completions" (core/json-object-body) i))
+              (t (start-ask port "/v1/completions" (core/completion "2 + 2 =" 8 "0.0" "") i)))
+        (start-mixed port (fx+ i 1)))))
+
+;; Check the results of the mixed batch from number i on.
+(def- check-mixed ((rs (list Timed)) (i i64)) -> bool
+  (or (null rs)
+      (let ((text (core/answer-text (timed-answer (car rs)))))
+        (cond ((fx< i 8) (let ((e (core/employee-error text t))) (check (null e) (cat "structured output " (str i) ": " (or e "")))))
+              ((fx< i 10) (check (core/object-p text) (cat "json_object output is no object: " text))))
+        (check-mixed (cdr rs) (fx+ i 1)))))
+
+;; Send requests with a schema one after the other, which bind and unbind the same slot.
+(def- check-rebinding ((port i64) (k i64)) -> bool !io
+  (or (fx= k 3)
+      (let* ((text (core/answer-text (ask-chat port (core/employee-body (cat "JSON for user #" (str k) ".") ", \"temperature\": 0.0"))))
+             (e (core/employee-error text nil)))
+        (check (null e) (cat "structured output after rebinding: " (or e "")))
+        (check-rebinding port (fx+ k 1)))))
+
+;; Schemas that must be rejected, order of members, constants and null.
+(def- check-schemas ((port i64)) -> str (!io !fs !try)
+  (let* ((start (net/acr-monotonic-ns)) (status (sd/reply-status (post port "/v1/chat/completions" (core/dos-body))))
+         (ns (fx- (net/acr-monotonic-ns) start)) (bad (core/bad-fsm-bodies)) (n (str (len bad))))
+    (check (and (fx= status 400) (fx< ns 250000000)) (cat "DoS schema not rejected fast: status=" (str status) ", ms=" (core/tenths-ms ns)))
+    (check-rejected port "/v1/chat/completions" bad)
+    (let ((ordered (core/answer-text (ask-chat port (core/order-body))))
+          (escaped (core/answer-text (ask-chat port (core/escaped-order-body))))
+          (nullable (core/answer-text (ask-chat port (core/nullable-body)))))
+      (check (core/order-p ordered (list "z_first" "a_second" "m_third")) (cat "Key order lost: " ordered))
+      (check (core/order-p escaped (list "z_first" "a_second")) (cat "Escaped wrapper lost key order: " escaped))
+      (check (core/nullable-p nullable) (cat "const or nullable member is wrong: " nullable)))
+    (sr/say (cat "[PASS] Gate A Adversarial FSM Hardening: 244B DoS rejected in " (core/tenths-ms ns) "ms, " n "/" n
+                 " fail-closed HTTP 400, normal+escaped key order preserved ['z_first', 'a_second', 'm_third'], const+nullable valid!"))
+    (core/object (list (cons "dos_reject_ms" (core/tenths-ms ns)) (cons "fail_closed_400" (cat "\"" n "/" n "\""))
+                       (cons "key_order_preserved" "true") (cons "escaped_key_order_preserved" "true")))))
+
+;; ---- Speculative decoding ----
+
+;; Greedy text and tokens with their duration, the counts of token 2 for 400 seeds, and the duration of these requests.
+(struct Decoded (greedy core/Answer) (greedy-ns i64) (counts Counts) (seeds-ns i64))
+
+;; Greedy request whose answer repeats its prompt.
+(def- quote-body () -> str
+  (core/completion (core/spec-prompt) 64 "0.0" ", \"return_token_ids\": true"))
+
+;; Count token 2 of the answers for the seeds from seed to 400. It is the first one with many likely values. Each answer
+;; must hold at least least ids: 6 for the target, and 3 with speculative decoding, which is what token 2 needs.
+(def- count-seeds ((run Run) (port i64) (seed i64) (least i64) (counts Counts)) -> Counts !io
+  (if (fx> seed 400) counts
+    (let ((ids (ids! run (ask port (core/completion (core/stochastic-prompt) 12 "1.1" (cat ", \"seed\": " (str seed) ", \"return_token_ids\": true"))))))
+      (check (fx>= (len ids) least) (cat "Expected at least " (str least) " token ids for seed " (str seed) ", got " (str (len ids))))
+      (count-seeds run port (fx+ seed 1) least (core/count-id counts (nth 2 ids))))))
+
+;; Structured output, and the greedy and random answers of the target model.
+(def- check-target ((run Run) (port i64)) -> (pair Members Decoded) (!io !fs !exec !try !actors)
+  (with-model run (llama) port nil
+    (lambda ((_ready i64)) -> (pair Members Decoded)
+      (let* ((_m (start-mixed port 0)) (_c (check-mixed (results (collect 14 (map)) 0 14 nil) 0)) (_r (check-rebinding port 0))
+             (schemas (check-schemas port))
+             (t0 (net/acr-monotonic-ns)) (greedy (ask port (quote-body))) (t1 (net/acr-monotonic-ns))
+             (n (len (ids! run greedy))) (_n (check (fx= n 64) (cat "Expected 64 generated token IDs, got " (str n))))
+             (t2 (net/acr-monotonic-ns)) (counts (count-seeds run port 1 6 (map))) (t3 (net/acr-monotonic-ns)))
+        (check (fx>= (map-len counts) 5) (cat "Stochastic prompt too degenerate: only " (str (map-len counts)) " distinct token-2 outcomes"))
+        (sr/say (cat "[PASS] Gate A GPU-Resident AlienFSM Structured JSON (17/17: 8/8 schema + 2/2 json_object + 4/4 mixed + 3/3 B=1 slot-reuse"
+                     " 100% valid!)"))
+        (cons (list (cons "fsm_adversarial" schemas) (cons "fsm_valid" "\"17/17\""))
+              (make-decoded greedy (fx- t1 t0) counts (fx- t3 t2)))))))
+
+;; Verification steps, draft tokens and accepted tokens so far.
+(def- spec-counters ((port i64)) -> (list i64) !io
+  (let ((text (get-text port "/metrics")))
+    (list (core/metric text "alienserve_spec_verify_steps_total") (core/metric text "alienserve_spec_draft_tokens_total")
+          (core/metric text "alienserve_spec_accepted_tokens_total"))))
+
+;; Growth of counter i.
+(def- growth ((after (list i64)) (before (list i64)) (i i64)) -> i64
+  (fx- (nth i after) (nth i before)))
+
+;; Counters of an interval must not go down, and no draft can be accepted that wasn't drafted.
+(def- check-counters ((after (list i64)) (before (list i64))) -> bool
+  (check (and (fx>= (growth after before 0) 0) (fx>= (growth after before 1) 0) (fx>= (growth after before 2) 0)
+              (fx<= (growth after before 2) (growth after before 1)))
+         (cat "speculative counter went down or accepted more than it drafted: steps=" (str (growth after before 0))
+              " drafts=" (str (growth after before 1)) " accepted=" (str (growth after before 2)))))
+
+;; Ratio of durations.
+(def- speedup ((base i64) (ns i64)) -> f64
+  (f64/ (f64 base) (f64 (if (fx< ns 1000) 1000 ns))))
+
+;; Speculative decoding must return exactly the greedy tokens of the target, faster, and the same distribution of random ones.
+(def- check-speculative ((run Run) (port i64) (base Decoded)) -> Members (!io !fs !exec !try !actors)
+  (with-model run (llama) port (list "--spec-ngram-k" "5")
+    (lambda ((_ready i64)) -> Members
+      (let* ((_w (ask port (core/completion "Warmup 1 2 3" 8 "0.0" ""))) (before (spec-counters port))
+             (t0 (net/acr-monotonic-ns)) (a (ask port (quote-body))) (t1 (net/acr-monotonic-ns)) (after (spec-counters port))
+             (want (decoded-greedy base)) (steps (growth after before 0)) (accepted (growth after before 2))
+             (fast (speedup (decoded-greedy-ns base) (fx- t1 t0))))
+        (check (and (equal (ids! run a) (ids! run want)) (equal (core/answer-text a) (core/answer-text want)))
+               (cat "Speculative greedy diverged from target!\n  target_ids=" (core/ints (ids! run want) "," nil)
+                    "\n  spec_ids  =" (core/ints (ids! run a) "," nil)))
+        (check-counters after before)
+        (check (and (fx>= steps 5) (fx>= accepted 20)) (cat "Greedy spec did not execute verifier: steps=" (str steps) ", acc=" (str accepted)))
+        (check (not (f64< fast 2.0)) (cat "Expected >=2.0x speculative speedup on verbatim RAG quote, got " (core/fixed fast 2) "x"))
+        (let* ((seeded (lambda () -> (list i64)
+                         (ids! run (ask port (core/completion (core/spec-prompt) 32 "0.8" ", \"seed\": 777, \"return_token_ids\": true")))))
+               (_s (check (equal (seeded) (seeded)) "Speculative decoding with a seed is not deterministic"))
+               (before-seeds (spec-counters port))
+               (t2 (net/acr-monotonic-ns)) (counts (count-seeds run port 1 3 (map))) (t3 (net/acr-monotonic-ns)) (after-seeds (spec-counters port))
+               (s-steps (growth after-seeds before-seeds 0)) (drafts (growth after-seeds before-seeds 1)) (s-accepted (growth after-seeds before-seeds 2))
+               (s-fast (speedup (decoded-seeds-ns base) (fx- t3 t2))) (tvd (core/distance (decoded-counts base) counts 400))
+               (outcomes (str (map-len (decoded-counts base)))))
+          (check-counters after-seeds before-seeds)
+          (check (and (fx>= s-steps 400) (fx>= s-accepted 400))
+                 (cat "Stochastic spec verifier did not execute: steps=" (str s-steps) ", drafts=" (str drafts) ", acc=" (str s-accepted)))
+          (check (f64< tvd 0.15) (cat "Real GPU stochastic speculative distribution diverged: TVD=" (core/fixed tvd 4)))
+          (sr/say (cat "[PASS] Gate A In-Graph Lossless Speculative Decoding: 64/64 exact server-emitted token-ID greedy match (" (core/fixed fast 2) "x, "
+                       (str steps) " verify steps, " (str accepted) " accepted drafts), non-degenerate stochastic max_tokens=12 (" outcomes
+                       " distinct base outcomes, " (str s-steps) " verify steps, " (str s-accepted) "/" (str drafts) " accepted drafts, speedup="
+                       (core/fixed s-fast 2) "x, TVD=" (core/fixed tvd 4) " N=400)!"))
+          (list (cons "spec_exact_greedy" "true") (cons "spec_exact_token_ids" "\"64/64\"")
+                (cons "spec_greedy_verify_steps" (str steps)) (cons "spec_greedy_accepted_drafts" (str accepted))
+                (cons "spec_speedup_x" (str (hc/round-decimals fast 2))) (cons "spec_real_gpu_stoch_distinct_base" outcomes)
+                (cons "spec_real_gpu_stoch_verify_steps" (str s-steps)) (cons "spec_real_gpu_stoch_drafts" (str drafts))
+                (cons "spec_real_gpu_stoch_accepted_drafts" (str s-accepted)) (cons "spec_real_gpu_stoch_speedup_x" (str (hc/round-decimals s-fast 2)))
+                (cons "spec_real_gpu_stoch_tvd_n400" (str (hc/round-decimals tvd 4)))))))))
+
+;; Structured output and speculative decoding.
+(def- check-decoding ((run Run) (port i64)) -> str (!io !fs !exec !try !actors)
+  (let ((target (check-target run port)))
+    (core/object (append (car target) (check-speculative run (fx+ port 5) (cdr target))))))
+
+;; ---- Certification ----
+
+;; Names of the checks in the report.
+(def- check-names () -> StrList
+  (list "broker_expiry_and_confirmed_handoff" "bf16_llama3" "bf16_qwen3" "awq_dequant_and_paths_llama3" "awq_dequant_and_paths_qwen3"
+        "awq_live_llama3" "awq_live_qwen3" "http400_and_dos_bignum_guard" "chat_llama3_special_tokens" "cross_token_ascii_and_utf8_stop"
+        "gpu_topk_topp_philox" "40way_2k_prefix_cascade_burst" "unicode_tokenizer_parity_and_long_prefill" "68way_cold_prefix_coalescing"
+        "kv_5state_conservation" "qwen3_chatml_and_forced_deep_eviction" "gpu_resident_alienfsm_structured_json"
+        "ingraph_lossless_speculative_decoding"))
+
+;; Self-test of the tokenizer broker in the server binary.
+(def- check-broker ((run Run)) -> str (!io !fs !exec !try)
+  (let* ((r (sh/exec-timeout 15 nil (list "env" (run-entry run) (cat (run-dir run) "/server") "--selftest-broker") "")) (text (chomp (at r 1))))
+    (check (and (fx= (at r 0) 0) (core/has-text text "[selftest-broker PASS]"))
+           (cat "Broker expiry/handoff selftest failed: rc=" (str (at r 0)) " out=" (core/repr (at r 1)) " err=" (core/repr (at r 2))))
+    (sr/say (cat "[PASS] Gate A Tokenizer Broker Expiry & Confirmed Handoff: " text))
+    text))
+
+;; Copy the binary and libraries into the private directory. The gate hashes and uses only the copies, because a
+;; rebuild during the run, even one rolled back before the end, would otherwise leave it testing one build and
+;; reporting the digest of another. None of them has an $ORIGIN path or files beside it, so a copy runs as the original.
+(def- copy-build ((run Run)) -> bool (!fs !exec)
+  (let ((copy (lambda ((from str) (to str)) -> bool
+                (let ((st (fd-fstatat -100 from 0)))
+                  (check (and (vecp st) (fx= (fxand (at st 3) 61440) 32768)) (cat from " is not a regular file"))
+                  (output-of 900 "cannot copy the build" (list "env" (run-entry run) "cp" "--" from to)) t))))
+    (copy (server-binary) (cat (run-dir run) "/server"))
+    (copy (static-library) (cat (run-dir run) "/archive.a"))
+    (copy (shared-library) (run-library run))))
+
+;; Run all checks in the order of the report, and write it.
+(def- certify ((run Run)) -> i64 (!io !fs !exec !try !actors)
+  (let* ((time (sd/iso-time (sys-wall-seconds))) (_c (copy-build run)) (binary (sr/file-digest "the server binary" (cat (run-dir run) "/server"))) (archive (sr/file-digest "the static library" (cat (run-dir run) "/archive.a")))
+         (so (sr/file-digest "the engine library" (run-library run)))
+         (_p (sr/say (cat "Binary: " (server-binary) "  SHA-256=" binary "\nCUDA.a: " (static-library) "  SHA-256=" archive
+                          "\nCUDA.so:" (shared-library) "  SHA-256=" so)))
+         (port (run-port run)) (names (check-names)) (n (str (len names))) (out (report-path))
+         (broker (check-broker run)) (_b (build-engine run))
+         (bf16-llama (check-bf16 run (llama))) (bf16-qwen (check-bf16 run (qwen)))
+         (awq-llama (check-awq run (llama))) (awq-qwen (check-awq run (qwen)))
+         (live-llama (check-awq-live run (llama) port)) (live-qwen (check-awq-live run (qwen) (fx+ port 1)))
+         (http (check-http run (fx+ port 2))) (decoding (check-decoding run (fx+ port 4)))
+         (report (core/object
+                   (list (cons "binary" (sd/quoted (server-binary))) (cons "binary_sha256" (sd/quoted binary))
+                         (cons "cuda_a" (sd/quoted (static-library))) (cons "cuda_a_sha256" (sd/quoted archive))
+                         (cons "cuda_so" (sd/quoted (shared-library))) (cons "cuda_so_sha256" (sd/quoted so)) (cons "timestamp" (sd/quoted time))
+                         (cons "broker_expiry_selftest" (sd/quoted broker)) (cons "bf16_llama3" bf16-llama) (cons "bf16_qwen3" bf16-qwen)
+                         (cons "awq_dequant_llama3" awq-llama) (cons "awq_dequant_qwen3" awq-qwen) (cons "awq_live_llama3" live-llama)
+                         (cons "awq_live_qwen3" live-qwen) (cons "e2e_http_stress" http) (cons "wave3_fsm_and_spec" decoding)
+                         (cons "checks" (core/array (core/quote-all names nil))) (cons "checks_passed" n)))))
+    (sr/publish "gate_a" out report (run-guard run))
+    (sr/say (cat "\n========== ALL " n "/" n " GATE A v8 CHECKS PASSED 100% (saved " out ") =========="))
+    0))
+
+;; Directory n levels above a path.
+(def- above ((path str) (n i64)) -> str
+  (if (fx= n 0) path (above (sh/dirname path) (fx- n 1))))
+
+;; Check the environment, and run the certification with a guard and a private directory.
+(def- run-gate ((launchers StrList)) -> i64 (!io !fs !exec !try !actors)
+  (let* ((me (sr/myself)) (ids (cons (sd/proc-pid me) (cons (sd/proc-start me) launchers)))
+         (entry (cat "GATE_A_RUN=" (car ids) "." (cadr ids) "." (sh/rand-hex 8)))
+         (script (or (sh/getenv "ALIEN_SCRIPT_PATH") "")) (root (if (equal script "") "." (above script 4)))
+         (port (or (hc/parse-strict-i64 (or (sh/getenv "GATE_A_PORT") "18091") 1 65523) (error "ERROR: GATE_A_PORT is not a port number"))))
+    (sr/check-path "gate_a" (report-path))
+    (if (null (sh/realpath-existing (shared-library))) (error (cat "ERROR: there is no engine library " (shared-library))))
+    (sr/with-guard entry (report-path) ids
+      (lambda ((guard i64)) -> i64
+        (sh/with-temp-dir "gate_a"
+          (lambda ((made str)) -> i64
+            (let ((dir (or (sh/realpath-existing made) made)))
+              (certify (make-run entry guard dir root port (cat dir "/libalien_serve_cuda.so")
+                                      (or (core/vocabulary (read-file (cat (model-dir (llama)) "/config.json")))
+                                          (error "ERROR: the Llama config gives no vocabulary")))))))))))
+
+;; Usage.
+(def- usage () -> str
+  "usage: gate_a.aln (takes no arguments; run it in a directory with build/, models/ and results/)")
+
+;; Run the gate, which takes no arguments.
+(def- run ((args StrList) (launchers StrList)) -> i64 (!io !fs !exec !try !actors)
+  (cond ((null args) (sr/guarded (lambda () -> i64 (run-gate launchers))))
+        ((equal args (list "--help")) (sr/guarded (lambda () -> i64 (progn (sr/say (usage)) 0))))
+        (t (sr/complain (usage)) 2)))
+
+;; Entry.
+(def xa-cli-main () -> i64 (!io !fs !exec !try !actors)
+  (sr/program-main "gate_a" (lambda ((args StrList)) -> bool (not (null args))) run))

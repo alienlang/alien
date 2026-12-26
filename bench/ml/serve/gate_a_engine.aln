@@ -1,0 +1,540 @@
+;;; bench/ml/serve/gate_a_engine.aln -- Checks of the AlienServe engine through its C ABI, for gate_a.aln:
+;;;   LIBRARY bf16 MODEL_DIR LOGITS PROMPT_IDS REFERENCE_IDS   logits and greedy tokens against those of PyTorch. LOGITS holds 9 rows
+;;;                                                    of raw f32: the prompt, then 8 teacher-forced steps
+;;;   LIBRARY awq MODEL_DIR REFERENCE N K PROMPT_IDS   exact dequantization against the [N, K] raw f32 AutoAWQ weights in
+;;;                              REFERENCE, which gate_a.py computes from the checkpoint with NumPy, all kernel paths
+;;;                              against each other, and the raw descriptor checks
+;;; LIBRARY is the absolute path of the library that the gate hashed. This program opens it with dlopen and resolves
+;;; every function on that handle, as the Python gate did, so a library preloaded to replace single functions supplies
+;;; none of them. It also checks in /proc/self/maps that the loader mapped that file. Id lists are separated by commas,
+;;; and it prints one JSON object. gate_a.aln compiles and links it:
+;;;   build/alien --caps ffi,io,fs -O2 --lib-dir lib --file bench/ml/serve/gate_a_engine.aln --out-obj engine.o
+;;;   cc engine.o -ldl -lm -lpthread -o engine
+(import result :as res)
+(import stats.sample :as sample)
+(import str :as s)
+
+(extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+(extern-c c-memset "memset" ((p c-ptr) (v i32) (n u64)) -> c-ptr)
+(extern-c c-dlopen "dlopen" ((path c-str) (mode i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((h c-ptr) (sym c-str)) -> c-ptr)
+(extern-c c-dlerror "dlerror" () -> c-ptr)
+
+;; Functions of the library under test, resolved on its own dlopen handle as the Python gate resolved them. A library
+;; that was preloaded to replace single functions therefore supplies none of them.
+(struct Api (create int) (destroy int) (info int) (reset int) (delta int) (token int) (decode int) (prefill int)
+             (logits int) (launch int) (wait int) (sampled int) (compile-fsm int) (release-fsm int) (copy int)
+             (dequant int) (epilogues int) (desc int) (launch-raw int))
+
+(type Ids (list i64))
+
+;; ---- Helpers ----
+
+;; Raise unless a check holds.
+(def- check ((ok bool) (what str)) -> bool
+  (if ok t (error what)))
+
+;; True when a number is not below a limit. NaN fails.
+(def- at-least ((x f64) (limit f64)) -> bool
+  (or (f64< limit x) (f64= limit x)))
+
+;; Zeroed memory, which lives until the program ends.
+(def- alloc ((bytes i64)) -> int !ffi
+  (let ((p (c-calloc bytes 1))) (if (= p 0) (error "out of memory") p)))
+
+;; Integers of a list separated by commas.
+(def- parse-ids ((text str)) -> Ids
+  (map-list (lambda ((x str)) -> i64 (or (s/parse-int-strict x) (error (cat "not an integer: " x)))) (s/split-char text 44)))
+
+;; Apply a function to all elements.
+(def- (map-list a b !e) ((f (fn (a) b !e)) (xs (list a))) -> (list b) !e
+  (if (null xs) nil (map-onto f xs nil)))
+
+;; The same in reverse onto acc, and back.
+(def- (map-onto a b !e) ((f (fn (a) b !e)) (xs (list a)) (acc (list b))) -> (list b) !e
+  (if (null xs) (reverse acc) (map-onto f (cdr xs) (cons (f (car xs)) acc))))
+
+;; Number i of a row of f32.
+(def- at-f32 ((row int) (i i64)) -> f64 !ffi
+  (ffi-read-f32 row (fx* i 4)))
+
+;; True when all numbers of a row are finite.
+(def- finite-p ((row int) (i i64) (n i64)) -> bool !ffi
+  (or (fx= i n) (let ((x (at-f32 row i))) (and (f64= (f64- x x) 0.0) (finite-p row (fx+ i 1) n)))))
+
+;; Cosine of two rows. The sums are binary64, where NumPy's float32 dot that this replaced kept float32, so a cosine
+;; within float32 rounding of a limit below can fall on the other side of it. The median difference is binary64 too,
+;; and a tie in top3 keeps the earlier id, where NumPy's argsort left the order of equal logits unspecified.
+(def- cosine ((a int) (b int) (n i64)) -> f64 !ffi
+  (cosine-from a b 0 n 0.0 0.0 0.0))
+
+;; The same with the sums of the first i products.
+(def- cosine-from ((a int) (b int) (i i64) (n i64) (ab f64) (aa f64) (bb f64)) -> f64 !ffi
+  (if (fx= i n)
+    (f64/ ab (f64sqrt (f64* aa bb)))
+    (let ((x (at-f32 a i)) (y (at-f32 b i)))
+      (cosine-from a b (fx+ i 1) n (f64+ ab (f64* x y)) (f64+ aa (f64* x x)) (f64+ bb (f64* y y))))))
+
+;; Median and maximum of the absolute differences of two rows.
+(def- differences ((a int) (b int) (n i64)) -> (pair f64 f64) !ffi
+  (let ((r (fill-differences a b 0 n (f64-vec-make n 0.0) 0.0)))
+    (match (sample/median (car r)) ((res/Ok m) (cons m (cdr r))) ((res/Err e) (error e)))))
+
+;; Fill a vector with them.
+(def- fill-differences ((a int) (b int) (i i64) (n i64) (out !f64-vec) (top f64)) -> (pair f64-vec f64) !ffi
+  (if (fx= i n) (cons out top)
+    (let* ((d (f64- (at-f32 a i) (at-f32 b i))) (x (if (f64< d 0.0) (f64- 0.0 d) d)))
+      (fill-differences a b (fx+ i 1) n (f64-vec-set out i x) (if (f64< top x) x top)))))
+
+;; Indexes of the 3 largest numbers in descending order.
+(def- top3 ((row int) (n i64)) -> Ids !ffi
+  (top3-from row 0 n -1 -1 -1))
+
+;; The same behind the first i numbers, of which a, b and c are the largest.
+(def- top3-from ((row int) (i i64) (n i64) (a i64) (b i64) (c i64)) -> Ids !ffi
+  (if (fx= i n) (list a b c)
+    (let ((above (lambda ((k i64)) -> bool (or (fx< k 0) (f64< (at-f32 row k) (at-f32 row i))))))
+      (cond ((above a) (top3-from row (fx+ i 1) n i a b))
+            ((above b) (top3-from row (fx+ i 1) n a i b))
+            ((above c) (top3-from row (fx+ i 1) n a b i))
+            (t (top3-from row (fx+ i 1) n a b c))))))
+
+;; True when two lists of 3 ids hold the same ones.
+(def- same-ids-p ((xs Ids) (ys Ids)) -> bool
+  (or (null xs) (and (not (null (member (car xs) ys))) (same-ids-p (cdr xs) ys))))
+
+;; Text of ids.
+(def- show ((xs Ids)) -> str
+  (cat "{" (string-join (map-list (lambda ((x i64)) -> str (str x)) xs) ", ") "}"))
+
+;; Number of equal ids at equal places.
+(def- count-equal ((xs Ids) (ys Ids) (n i64)) -> i64
+  (if (or (null xs) (null ys)) n (count-equal (cdr xs) (cdr ys) (if (fx= (car xs) (car ys)) (fx+ n 1) n))))
+
+;; ---- Steps ----
+
+;; Engine under test: handle, name for errors, and size of the vocabulary.
+(struct Engine (api Api) (h i64) (name str) (vocab i64))
+
+
+;; One function of the library, which must be there.
+(def- sym ((dl int) (name str)) -> int !ffi
+  (let ((fp (c-dlsym dl name))) (if (= fp 0) (error (cat "the engine library has no " name)) fp)))
+
+;; Open the library at an absolute path and resolve all of its functions on that handle.
+(def- load-api ((path str)) -> Api (!ffi !fs)
+  (let ((dl (c-dlopen path 2)))
+    (if (= dl 0)
+      (let ((ep (c-dlerror))) (error (cat "cannot open the engine library " path ": " (if (= ep 0) "unknown error" (or (ffi-read-cstr ep 1024) "unknown error")))))
+      (progn (check-library path) (make-api (sym dl "as_ffi_create") (sym dl "as_ffi_destroy") (sym dl "as_ffi_get_info") (sym dl "as_ffi_reset_step")
+                (sym dl "as_ffi_add_block_delta") (sym dl "as_ffi_add_token") (sym dl "as_ffi_add_decode_row")
+                (sym dl "as_ffi_add_prefill_seq") (sym dl "as_ffi_add_logits_row") (sym dl "as_ffi_launch") (sym dl "as_ffi_wait")
+                (sym dl "as_ffi_get_sampled") (sym dl "as_ffi_compile_fsm") (sym dl "as_ffi_fsm_release")
+                (sym dl "as_engine_copy_logits_fp32") (sym dl "as_engine_verify_awq_dequant")
+                (sym dl "as_engine_verify_fused_epilogues") (sym dl "as_engine_get_desc_buf") (sym dl "as_engine_launch_step"))))))
+
+;; Calls into the library. The flat helpers take the int64_t handle of alien_serve_cuda.h, and the engine functions
+;; take that same handle as the AsEngine pointer it is.
+(def- as-destroy ((e Engine)) -> bool !ffi (progn (call-c-fn (c-fn (i64) -> void) (api-destroy (engine-api e)) (engine-h e)) t))
+(def- as-reset ((e Engine) (slot i64) (decode i64)) -> bool !ffi
+  (progn (call-c-fn (c-fn (i64 i64 i64) -> void) (api-reset (engine-api e)) (engine-h e) slot decode) t))
+(def- as-add-delta ((e Engine) (slot i64) (seq i64) (logical i64) (physical i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 i64 i64 i64) -> i64) (api-delta (engine-api e)) (engine-h e) slot seq logical physical))
+(def- as-add-token ((e Engine) (slot i64) (token i64) (pos i64) (seq i64) (prev i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 i64 i64 i64 i64) -> i64) (api-token (engine-api e)) (engine-h e) slot token pos seq prev))
+(def- as-add-decode ((e Engine) (slot i64) (seq i64) (kv i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 i64 i64) -> i64) (api-decode (engine-api e)) (engine-h e) slot seq kv))
+(def- as-add-prefill ((e Engine) (slot i64) (seq i64) (off i64) (n i64) (kv i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 i64 i64 i64 i64) -> i64) (api-prefill (engine-api e)) (engine-h e) slot seq off n kv))
+(def- as-add-logits ((e Engine) (slot i64) (token i64) (temp i64) (top-p i64) (top-k i64) (seed i64) (pos i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64 i64 i64 i64 i64 i64 i64) -> i64) (api-logits (engine-api e)) (engine-h e) slot token temp top-p top-k seed pos))
+(def- as-launch ((e Engine) (slot i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64) -> i64) (api-launch (engine-api e)) (engine-h e) slot))
+(def- as-wait ((e Engine) (slot i64)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 i64) -> i64) (api-wait (engine-api e)) (engine-h e) slot))
+(def- as-sampled ((e Engine) (slot i64) (row i64)) -> i64 !ffi
+  (let ((id (call-c-fn (c-fn (i64 i64 i64) -> i64) (api-sampled (engine-api e)) (engine-h e) slot row)))
+    (check (and (fx>= id 0) (fx< id (engine-vocab e))) (cat (engine-name e) " generated token id " (str id) " is outside its vocabulary"))
+    id))
+(def- as-compile-fsm ((e Engine) (schema str)) -> i64 !ffi
+  (call-c-fn (c-fn (i64 c-str) -> i64) (api-compile-fsm (engine-api e)) (engine-h e) schema))
+(def- as-release-fsm ((e Engine) (id i64)) -> bool !ffi
+  (progn (call-c-fn (c-fn (i64 i64) -> void) (api-release-fsm (engine-api e)) (engine-h e) id) t))
+(def- as-copy-logits ((e Engine) (row i64) (out int) (vocab i64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr i32 c-ptr i32) -> i32) (api-copy (engine-api e)) (engine-h e) row out vocab))
+(def- as-verify-dequant ((e Engine) (layer i64) (ref int) (rows i64) (cols i64)) -> f64 !ffi
+  (call-c-fn (c-fn (c-ptr i32 c-ptr i32 i32) -> f32) (api-dequant (engine-api e)) (engine-h e) layer ref rows cols))
+(def- as-verify-epilogues ((e Engine)) -> i64 !ffi
+  (call-c-fn (c-fn () -> i32) (api-epilogues (engine-api e))))
+(def- as-desc ((e Engine) (slot i64)) -> int !ffi
+  (call-c-fn (c-fn (c-ptr i32) -> c-ptr) (api-desc (engine-api e)) (engine-h e) slot))
+(def- as-launch-raw ((e Engine) (slot i64)) -> i64 !ffi
+  (call-c-fn (c-fn (c-ptr i32) -> i32) (api-launch-raw (engine-api e)) (engine-h e) slot))
+
+;; Load a model.
+(def- open-engine ((api Api) (dir str) (blocks i64)) -> Engine !ffi
+  (let ((h (call-c-fn (c-fn (c-str i64 i64 i64) -> i64) (api-create api) dir 850 blocks 1)))
+    (check (not (fx= h 0)) (cat "create failed for " dir))
+    (let ((vocab (call-c-fn (c-fn (i64 i64) -> i64) (api-info api) h 4)))
+      (check (and (fx>= vocab 3) (fx<= vocab 1048576)) (cat "the engine reports a vocabulary of " (str vocab)))
+      (make-engine api h (last-name dir) vocab))))
+
+;; Last component of a path.
+(def- last-name ((path str)) -> str
+  (let ((slash (s/last-index-of path "/"))) (sub path (fx+ slash 1) (len path))))
+
+;; Map the logical blocks from b to end - 1 of a sequence to the physical blocks from base + b on. Returns end.
+(def- add-blocks ((e Engine) (slot i64) (seq i64) (b i64) (end i64) (base i64)) -> i64 !ffi
+  (if (fx>= b end) b
+    (progn (check (fx= (as-add-delta e slot seq b (fx+ base b)) 0) "as_ffi_add_block_delta failed")
+           (add-blocks e slot seq (fx+ b 1) end base))))
+
+;; Add tokens at the positions from pos on. first is the index of the first one in the step.
+(def- add-tokens ((e Engine) (slot i64) (seq i64) (ids Ids) (pos i64) (first i64)) -> bool !ffi
+  (or (null ids)
+      (progn (check (fx= (as-add-token e slot (car ids) pos seq -1) (fx+ first pos)) "as_ffi_add_token failed")
+             (add-tokens e slot seq (cdr ids) (fx+ pos 1) first))))
+
+;; Request logits and a sample of token number index at position pos.
+(def- add-logits ((e Engine) (slot i64) (index i64) (temp i64) (top-k i64) (seed i64) (pos i64)) -> bool !ffi
+  (check (fx= (as-add-logits e slot index temp 1000 top-k seed pos) 0) "as_ffi_add_logits_row failed"))
+
+;; Blocks of n tokens.
+(def- blocks-of ((n i64)) -> i64
+  (fx/ (fx+ n 15) 16))
+
+;; Add a whole prompt as a prefill sequence whose first token has the index off.
+(def- add-prompt ((e Engine) (slot i64) (seq i64) (ids Ids) (off i64) (base i64) (logits bool)) -> bool !ffi
+  (let ((n (len ids)))
+    (add-blocks e slot seq 0 (blocks-of n) base)
+    (add-tokens e slot seq ids 0 off)
+    (check (fx= (as-add-prefill e slot seq off n n) 0) "as_ffi_add_prefill_seq failed")
+    (or (not logits) (add-logits e slot (fx- (fx+ off n) 1) 0 0 42 (fx- n 1)))))
+
+;; Add one decode row for a token at position pos.
+(def- add-row ((e Engine) (slot i64) (row i64) (seq i64) (token i64) (pos i64) (temp i64) (top-k i64) (seed i64)) -> bool !ffi
+  (check (fx= (as-add-token e slot token pos seq -1) row) "as_ffi_add_token failed")
+  (check (fx= (as-add-decode e slot seq (fx+ pos 1)) 0) "as_ffi_add_decode_row failed")
+  (add-logits e slot row temp top-k seed pos))
+
+;; Run a step.
+(def- run-step ((e Engine) (slot i64)) -> bool !ffi
+  (check (fx= (as-launch e slot) 0) "as_ffi_launch failed")
+  (check (fx= (as-wait e slot) 0) "as_ffi_wait failed"))
+
+;; Copy a row of logits, which must be finite, to memory. The destination is poisoned with NaN bytes first, so a copy
+;; that reports success after writing only part of the row leaves non-finite logits rather than plausible zeros.
+(def- copy-row ((e Engine) (row i64) (out int) (what str)) -> int !ffi
+  (c-memset out 255 (fx* 4 (engine-vocab e)))
+  (check (fx= (as-copy-logits e row out (engine-vocab e)) 0) "as_engine_copy_logits_fp32 failed")
+  (check (finite-p out 0 (engine-vocab e)) (cat (engine-name e) " non-finite logits: " what " row " (str row)))
+  out)
+
+;; Memory for a row of logits.
+(def- new-row ((e Engine)) -> int !ffi
+  (alloc (fx* 4 (engine-vocab e))))
+
+;; Sampled tokens of the first n rows.
+(def- samples ((e Engine) (slot i64) (n i64) (acc Ids)) -> Ids !ffi
+  (if (fx= n 0) acc (samples e slot (fx- n 1) (cons (as-sampled e slot (fx- n 1)) acc))))
+
+;; True when all ids are equal.
+(def- uniform-p ((xs Ids)) -> bool
+  (or (null xs) (null (cdr xs)) (and (fx= (car xs) (cadr xs)) (uniform-p (cdr xs)))))
+
+;; ---- BF16 ----
+
+;; Decode the reference tokens and compare the logits of each step with row 1 to 8 of the reference. The last ones stay in
+;; row. Returns the smallest cosine.
+(def- teacher-forced ((e Engine) (ref int) (row int) (tokens Ids) (step i64) (pos i64) (blocks i64) (low f64)) -> f64 !ffi
+  (if (fx= step 8) low
+    (let ((slot (fxand (fx+ step 1) 1)) (v (engine-vocab e)))
+      (as-reset e slot 1)
+      (let ((end (add-blocks e slot 0 blocks (fx+ (fx/ pos 16) 1) 0)))
+        (add-row e slot 0 0 (car tokens) pos 0 0 42)
+        (run-step e slot)
+        (copy-row e 0 row (cat "teacher-forced step " (str step)))
+        (let ((c (cosine row (ffi-ptr-add ref (fx* 4 (fx* v (fx+ step 1)))) v)))
+          (check (f64= (f64- c c) 0.0) (cat (engine-name e) " teacher-forced decode non-finite cosine at step " (str step)))
+          (teacher-forced e ref row (cdr tokens) (fx+ step 1) (fx+ pos 1) end (if (f64< c low) c low)))))))
+
+;; Sample the last step again with top_k=3 for the seeds from seed to 107. Every token must be one of the reference top 3.
+(def- check-top-k ((e Engine) (token i64) (pos i64) (allowed Ids) (seed i64)) -> bool !ffi
+  (or (fx= seed 108)
+      (progn
+        (as-reset e 0 1)
+        (add-row e 0 0 0 token pos 1000 3 seed)
+        (run-step e 0)
+        (let ((got (as-sampled e 0 0)))
+          (check (not (null (member got allowed)))
+                 (cat (engine-name e) " top_k=3 violation: sampled " (str got) " not in PyTorch ref top3 " (show allowed))))
+        (check-top-k e token pos allowed (fx+ seed 1)))))
+
+;; Decode greedily in sequence 1 up to 32 tokens; acc holds the reversed ones so far.
+(def- greedy ((e Engine) (step i64) (pos i64) (blocks i64) (acc Ids)) -> Ids !ffi
+  (if (fx= step 32) (reverse acc)
+    (let ((slot (fxand step 1)))
+      (as-reset e slot 1)
+      (let ((end (add-blocks e slot 1 blocks (fx+ (fx/ pos 16) 1) 32)))
+        (add-row e slot 0 1 (car acc) pos 0 0 42)
+        (run-step e slot)
+        (greedy e (fx+ step 1) (fx+ pos 1) end (cons (as-sampled e slot 0) acc))))))
+
+;; Apply a step function to the rows from r to end - 1.
+(def- (each-row !e) ((r i64) (end i64) (f (fn (i64) bool !e))) -> bool !e
+  (or (fx>= r end) (progn (f r) (each-row (fx+ r 1) end f))))
+
+;; Three equal sequences in a graph bucket of 4 rows: the unused row must not change the others, nor may the batch differ
+;; from a single sequence.
+(def- check-padded ((e Engine) (ids Ids) (single int) (token i64)) -> bool !ffi
+  (let* ((n (len ids)) (first (new-row e)) (row (new-row e)) (v (engine-vocab e)))
+    (as-reset e 0 0)
+    (each-row 0 3 (lambda ((r i64)) -> bool (add-prompt e 0 (fx+ r 2) ids (fx* r n) (fx+ 64 (fx* r 16)) t)))
+    (run-step e 0)
+    (each-row 0 3 (lambda ((r i64)) -> bool (progn (copy-row e r (if (fx= r 0) first row) "B=3 prefill") t)))
+    (let ((got (samples e 0 3 nil)) (c (cosine first single v)))
+      (check (and (uniform-p got) (at-least c 0.9998)) (cat "B=3 prefill mismatch: " (show got) " cos=" (str c))))
+    (as-reset e 1 1)
+    (each-row 0 3 (lambda ((r i64)) -> bool
+                    (progn (add-blocks e 1 (fx+ r 2) (blocks-of n) (fx+ (fx/ n 16) 1) (fx+ 64 (fx* r 16)))
+                           (add-row e 1 r (fx+ r 2) token n 0 0 42))))
+    (run-step e 1)
+    (each-row 0 3 (lambda ((r i64)) -> bool (progn (copy-row e r row "padded bucket-4 decode") t)))
+    (let ((got (samples e 1 3 nil))) (check (uniform-p got) (cat "Padded bucket-4 decode mismatch: " (show got))))))
+
+;; Copy a file into memory in blocks, from byte off on.
+(def- copy-blocks ((fd i64) (p int) (off i64) (size i64)) -> bool (!ffi !fs)
+  (or (fx>= off size)
+      (let ((part (fd-pread fd (if (fx< (fx- size off) 1048576) (fx- size off) 1048576) off)))
+        (check (fx> (len part) 0) "the reference file ended early")
+        (ffi-write-bytes (ffi-ptr-add p off) (len part) part)
+        (copy-blocks fd p (fx+ off (len part)) size))))
+
+;; Read a file of numbers f32 values, which gate_a.py wrote, into memory. Its size is checked on the open file before
+;; anything is allocated, and it is copied in blocks rather than held twice.
+(def- load-reference ((path str) (numbers i64)) -> int (!ffi !fs)
+  (let* ((size (fx* 4 numbers)) (fd (fd-open path 448 0)))
+    (check (fx>= fd 0) (cat "cannot open the reference file " path))
+    (let ((st (fd-fstat fd)))
+      (check (and (fx> numbers 0) (fx<= numbers 268435456) (vecp st) (= (at st 4) size))
+             (cat "the reference has " (if (vecp st) (str (at st 4)) "?") " bytes instead of " (str size)))
+      (let ((p (alloc size))) (copy-blocks fd p 0 size) (fd-close fd) p))))
+
+;; Compare the logits and greedy tokens of a BF16 model with PyTorch.
+(def- bf16 ((api Api) (dir str) (logits str) (ids Ids) (tokens Ids)) -> str (!ffi !fs)
+  (let* ((e (open-engine api dir 256)) (v (engine-vocab e)) (n (len ids)) (name (engine-name e))
+         (ref (load-reference logits (fx* 9 v))) (first (new-row e)) (row (new-row e)) (last-ref (ffi-ptr-add ref (fx* 32 v))))
+    (check (fx>= (len tokens) 8) "the reference has less than 8 tokens")
+    (as-reset e 0 0)
+    (add-prompt e 0 0 ids 0 0 t)
+    (run-step e 0)
+    (copy-row e 0 first "BF16 prefill")
+    (let* ((c (cosine first ref v)) (d (differences first ref v)) (top (top3 first v)) (want (top3 ref v)))
+      (check (same-ids-p top want) (cat name " prefill top-3 mismatch: AS=" (show top) " vs PT=" (show want)))
+      (let ((low (teacher-forced e ref row tokens 0 n (blocks-of n) 1.0)) (got3 (top3 row v)) (want3 (top3 last-ref v)))
+        (check (at-least low 0.9997) (cat name " teacher-forced decode min_cos=" (str low)))
+        (check (same-ids-p got3 want3) (cat name " top_k=3 ref mismatch: AS=" (show got3) " vs PT=" (show want3)))
+        (check-top-k e (nth 7 tokens) (fx+ n 7) want3 100)
+        (as-reset e 0 0)
+        (add-prompt e 0 1 ids 0 32 t)
+        (run-step e 0)
+        (let ((gen (greedy e 1 n (blocks-of n) (samples e 0 1 nil))))
+          (check-padded e ids first (car gen))
+          (as-destroy e)
+          (check (and (at-least c 0.9998) (fx= (car top) (car want)) (at-least 0.05 (car d)))
+                 (cat name " failed: cos=" (str c) " med=" (str (car d)) " top1=" (str (car top)) "/" (str (car want))))
+          (cat "{\"cos\":" (str c) ",\"tf8_min_cos\":" (str low) ",\"median_abs\":" (str (car d)) ",\"max_abs\":" (str (cdr d))
+               ",\"greedy_match\":" (str (count-equal gen tokens 0)) ",\"tokens\":[" (string-join (map-list (lambda ((x i64)) -> str (str x)) gen) ",") "]}"))))))
+
+;; ---- AWQ dequantization ----
+
+;; The verifier must fail when the first number of the reference has these bits.
+(def- reject ((e Engine) (ref int) (n i64) (k i64) (bits i64) (what str)) -> bool !ffi
+  (ffi-write-i32 ref 0 bits)
+  (let ((rc (as-verify-dequant e 0 ref n k)))
+    (check (f64< rc 0.0) (cat (engine-name e) " AWQ verifier failed to reject " what ": rc=" (str rc)))))
+
+;; Compare the production dequantization of the first query projection with the AutoAWQ weights in a file, bit for
+;; bit. The verifier must also reject a reference that is not finite.
+(def- check-dequant ((e Engine) (path str) (n i64) (k i64)) -> f64 (!ffi !fs)
+  (check (and (fx> n 0) (fx<= n 65536) (fx> k 0) (fx<= k 65536)) "the query projection has impossible dimensions")
+  (let* ((ref (load-reference path (fx* n k))) (err (as-verify-dequant e 0 ref n k)))
+    (check (f64= err 0.0) (cat (engine-name e) " AWQ exact FP16 dequant err=" (str err)))
+    (reject e ref n k 2143289344 "NaN")
+    (reject e ref n k 2139095040 "Inf")
+    err))
+
+;; ---- AWQ kernel paths ----
+
+;; Logits of a path, and its token.
+(struct Path (row int) (token i64))
+
+;; Decode one token in b equal sequences. All rows must agree.
+(def- decode-batch ((e Engine) (ids Ids) (token i64) (b i64) (row int)) -> Path !ffi
+  (let* ((n (len ids)) (first (new-row e)))
+    (as-reset e 1 1)
+    (each-row 0 b (lambda ((r i64)) -> bool
+                    (progn (add-blocks e 1 r (blocks-of n) (fx+ (fx/ n 16) 1) (fx* r 4))
+                           (add-row e 1 r r token n 0 0 42))))
+    (run-step e 1)
+    (let ((want (as-sampled e 1 0)))
+      (each-row 0 b (lambda ((r i64)) -> bool
+                      (progn (copy-row e r (if (fx= r 0) first row) (cat "AWQ decode at B=" (str b)))
+                             (check (fx= (as-sampled e 1 r) want) (cat (engine-name e) " AWQ decode row " (str r) " top1 mismatch at B=" (str b))))))
+      (make-path first want))))
+
+;; First n ids.
+(def- take ((xs Ids) (n i64) (acc Ids)) -> Ids
+  (if (or (null xs) (fx= n 0)) (reverse acc) (take (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+;; Fill a step with prompts from token off on, up to a total number of tokens. Only the first one gets logits.
+(def- add-prompts ((e Engine) (ids Ids) (off i64) (total i64) (seq i64) (block i64)) -> bool !ffi
+  (or (fx= off total)
+      (let* ((left (fx- total off)) (chunk (if (fx>= left (len ids)) ids (take ids left nil))) (n (len chunk)))
+        (add-prompt e 0 seq chunk off block (fx= off 0))
+        (add-prompts e ids (fx+ off n) total (fx+ seq 1) (fx+ block (blocks-of n))))))
+
+;; Prefill exactly total tokens, which selects the kernel.
+(def- prefill-path ((e Engine) (ids Ids) (total i64)) -> Path !ffi
+  (as-reset e 0 0)
+  (add-prompts e ids 0 total 70 300)
+  (run-step e 0)
+  (let ((row (copy-row e 0 (new-row e) (cat "AWQ prefill of " (str total)))))
+    (make-path row (as-sampled e 0 0))))
+
+;; Cosine of two paths by their numbers.
+(def- compare ((e Engine) (ps (list Path)) (a i64) (b i64)) -> f64 !ffi
+  (cosine (path-row (nth a ps)) (path-row (nth b ps)) (engine-vocab e)))
+
+;; ---- Raw descriptors ----
+
+;; Byte offsets in AsStepDesc of ext/ml/serve/alien_serve_cuda.h, and its size.
+(defmacro raw-size () 179312)
+(defmacro raw-fsm-binds () 177264)
+
+;; Write an i32 array element for each of the values.
+(def- put-i32s ((d int) (off i64) (xs Ids)) -> bool !ffi
+  (or (null xs) (progn (ffi-write-i32 d off (car xs)) (put-i32s d (fx+ off 4) (cdr xs)))))
+
+;; The same for the numbers x in the first n elements of an f32 array.
+(def- put-f32s ((d int) (off i64) (x f64) (n i64)) -> bool !ffi
+  (or (fx= n 0) (progn (ffi-write-f32 d off x) (put-f32s d (fx+ off 4) x (fx- n 1)))))
+
+;; Clear a descriptor, and describe a prefill of tokens in sequence 0 with logits of the tokens in rows.
+(def- raw-prefill ((d int) (tokens Ids) (rows Ids)) -> bool !ffi
+  (let ((n (len tokens)))
+    (c-memset d 0 (raw-size))
+    (put-i32s d 8 (list n 0 1 (len rows)))
+    (put-i32s d 108 tokens)
+    (put-i32s d 16492 (take (list 0 1) n nil))
+    (put-i32s d 49260 (take (list -1 -1) n nil))
+    (put-i32s d 69740 (list n))
+    (put-i32s d 70764 (list n))
+    (put-i32s d 71788 rows)
+    (put-f32s d 73836 1.0 (len rows))))
+
+;; Describe a speculative step with one draft token.
+(def- raw-spec ((d int) (prob f64) (draft i64) (rows Ids) (temp f64) (top-k i64)) -> bool !ffi
+  (raw-prefill d (list 100 200) rows)
+  (put-i32s d 40 (list 1 draft))
+  (ffi-write-f32 d 76 prob)
+  (put-f32s d 72812 temp 2)
+  (put-i32s d 74860 (list top-k top-k))
+  (ffi-write-u64 d 75888 1)
+  (ffi-write-u64 d 75896 1)
+  (put-i32s d 77936 (list 0 1)))
+
+;; Bind sequence 0 to a schema.
+(def- raw-bind ((d int) (schema i64) (state i64)) -> bool !ffi
+  (ffi-write-i32 d 32 1)
+  (ffi-write-u16 d (raw-fsm-binds) 0)
+  (ffi-write-u16 d (fx+ (raw-fsm-binds) 2) (fxand schema 65535))
+  (ffi-write-i32 d (fx+ (raw-fsm-binds) 4) state)
+  t)
+
+;; The engine must reject invalid descriptors that no setter has seen, and a rejected one must change nothing.
+(def- check-raw ((e Engine)) -> bool !ffi
+  (let* ((d (as-desc e 0)) (_d (check (not (= d 0)) "as_engine_get_desc_buf returned NULL"))
+         (rejected (lambda ((what str)) -> bool (check (fx< (as-launch-raw e 0) 0) what)))
+         (accepted (lambda ((what str)) -> bool
+                     (progn (check (fx= (as-launch-raw e 0) 0) what) (check (fx= (as-wait e 0) 0) (cat what " (wait)"))))))
+    (raw-spec d 0.9999 200 (list 0 1) 0.0 0)
+    (rejected "Raw C-ABI failed to reject spec_draft_probs=0.9999f")
+    (raw-spec d 1.0 999 (list 0 1) 0.0 0)
+    (rejected "Raw C-ABI failed to reject mismatched spec_draft_tokens vs token_ids")
+    (raw-spec d 1.0 200 (list 1 0) 0.0 0)
+    (rejected "Raw C-ABI failed to reject unordered logits_tok_idx")
+    (raw-spec d 1.0 200 (list 0 1) 0.7 10)
+    (rejected "Raw C-ABI failed to reject filtered stochastic spec")
+    (let ((schema (as-compile-fsm e "{\"type\":\"object\",\"properties\":{\"a\":{\"type\":\"integer\"}},\"required\":[\"a\"],\"additionalProperties\":false}")))
+      (check (fx>= schema 0) "as_ffi_compile_fsm failed")
+      ;; Two rows of logits for one sequence are only valid while no schema is bound to it.
+      (raw-spec d 0.9999 200 (list 0 1) 0.0 0)
+      (raw-bind d schema -3)
+      (rejected "Raw C-ABI accepted a bad descriptor with an FSM binding")
+      (raw-prefill d (list 100 200) (list 0 1))
+      (accepted "Rejected raw descriptor poisoned h_fsm_bound!")
+      (raw-prefill d (list 100) (list 0))
+      (ffi-write-u64 d 75888 1)
+      (raw-bind d schema -3)
+      (accepted "Raw C-ABI rejected a valid FSM binding")
+      (raw-prefill d (list 100 200) (list 0 1))
+      (rejected "Raw C-ABI failed to enforce persisted raw FSM binding across launches")
+      (raw-prefill d (list 100 200) (list 0 1))
+      (raw-bind d -1 -1)
+      (accepted "Raw C-ABI rejected an FSM unbinding")
+      (as-release-fsm e schema)
+      t)))
+
+;; Check an AWQ model.
+(def- awq ((api Api) (dir str) (path str) (n i64) (k i64) (ids Ids)) -> str (!ffi !fs)
+  (let* ((e (open-engine api dir 512)) (name (engine-name e)) (err (check-dequant e path n k)))
+    (as-reset e 0 0)
+    (each-row 0 64 (lambda ((r i64)) -> bool (add-prompt e 0 r ids (fx* r (len ids)) (fx* r 4) t)))
+    (run-step e 0)
+    (let* ((token (as-sampled e 0 0)) (scratch (new-row e))
+           (ms (map-list (lambda ((b i64)) -> Path (decode-batch e ids token b scratch)) (list 1 16 32 48 64)))
+           (ps (map-list (lambda ((n i64)) -> Path (prefill-path e ids n)) (list 128 256 257 384 385 512 513)))
+           (cs (append (map-list (lambda ((i i64)) -> f64 (compare e ms 0 i)) (list 1 2 3 4))
+                       (list (compare e ps 0 2) (compare e ps 1 2) (compare e ps 3 4) (compare e ps 5 6))))
+           (decoded (map-list (lambda ((p Path)) -> i64 (path-token p)) ms))
+           (prefilled (map-list (lambda ((p Path)) -> i64 (path-token p)) ps)))
+      (check-raw e)
+      (as-destroy e)
+      (check (fx= (as-verify-epilogues e) 0) (cat name " fused split-K epilogue bitwise check failed!"))
+      (check (and (all-close cs) (uniform-p decoded) (uniform-p (cons token prefilled)))
+             (cat name " AWQ kernel mismatch: cos=(" (string-join (map-list (lambda ((c f64)) -> str (str c)) cs) ",") ") top1=" (show decoded) (show prefilled)))
+      (cat "{\"max_abs_err\":" (str err) ",\"token\":" (str token) ",\"cos\":["
+           (string-join (map-list (lambda ((c f64)) -> str (str c)) cs) ",") "]}"))))
+
+;; True when all cosines are at least 0.9995.
+(def- all-close ((cs (list f64))) -> bool
+  (or (null cs) (and (at-least (car cs) 0.9995) (all-close (cdr cs)))))
+
+;; True when a line of /proc/self/maps maps the file at path with the given inode.
+(def- mapped-line-p ((line str) (path str) (inode str)) -> bool
+  (and (fx> (len line) (len path)) (equal (sub line (fx- (len line) (len path)) (len line)) path)
+       (fx>= (string-find line (cat " " inode " ") 0) 0)))
+
+;; True when any line of a text from byte i on maps the file.
+(def- mapped-from ((text str) (i i64) (path str) (inode str)) -> bool
+  (and (fx< i (len text))
+       (let* ((nl (string-find text "\n" i)) (end (if (fx< nl 0) (len text) nl)))
+         (or (mapped-line-p (sub text i end) path inode) (mapped-from text (fx+ end 1) path inode)))))
+
+;; The loader must have mapped the library copy that was opened, inode and all.
+(def- check-library ((path str)) -> bool !fs
+  (let ((st (fd-fstatat -100 path 0)))
+    (check (vecp st) (cat "cannot stat the engine library " path))
+    (check (mapped-from (read-file "/proc/self/maps") 0 path (str (at st 1)))
+           (cat "the mapped engine library is not the library that was hashed: " path))))
+
+;; Run a check, and print its result.
+(def xa-cli-main () -> i64 (!io !ffi !fs)
+  (let* ((args (cdr (sys-argv))) (n (len args)) (mode (if (fx> n 2) (nth 1 args) "")))
+    (cond
+      ((and (equal mode "bf16") (fx= n 6))
+       (print (bf16 (load-api (car args)) (nth 2 args) (nth 3 args) (parse-ids (nth 4 args)) (parse-ids (nth 5 args)))) 0)
+      ((and (equal mode "awq") (fx= n 7))
+       (print (awq (load-api (car args)) (nth 2 args) (nth 3 args) (car (parse-ids (nth 4 args))) (car (parse-ids (nth 5 args))) (parse-ids (nth 6 args)))) 0)
+      (t (print-err "usage: gate_a_engine LIBRARY bf16 MODEL_DIR LOGITS PROMPT_IDS REFERENCE_IDS | LIBRARY awq MODEL_DIR REFERENCE N K PROMPT_IDS") 2))))
