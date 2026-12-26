@@ -355,9 +355,10 @@ Alien's cryptography assurance is continuously enforced by [`make verify-crypto`
   complemented by 96/96 decoder/taint unit tests in `alien-ir-verify --selftest`.
 - **Zero-residue `SecretSlot` verification:** [`tests/crypto/secret_slot_residue_test.aln`](../tests/crypto/secret_slot_residue_test.aln) scans live `/proc/self/mem` to confirm zero traffic-key residue on the GC heap and scrubbed slots after wipe.
 - **Hostile CVE fuzzing & repo footgun linting:**
-  [`tests/crypto/adversarial_cve_suite.aln`](../tests/crypto/adversarial_cve_suite.aln) (190 CVE checks +
-  2,800 fuzz mutations), [`tests/crypto/crypto_footgun_audit.aln`](../tests/crypto/crypto_footgun_audit.aln)
-  (39 `--caps none` modules + Web Live import-size budget `62,920 <= 819,200 B`),
+  [`tests/crypto/adversarial_cve_suite.aln`](../tests/crypto/adversarial_cve_suite.aln) (444 CVE checks +
+  3,600 fuzz mutations: 1,600 asserted + 2,000 crash-only),
+  [`tests/crypto/crypto_footgun_audit.aln`](../tests/crypto/crypto_footgun_audit.aln)
+  (18 rules / 301 v2 self-test cases, 39 `--caps none` modules + Web Live import-size budget `62,920 <= 819,200 B`),
   [`tests/crypto/zc_runtime_test.aln`](../tests/crypto/zc_runtime_test.aln) (`nm` dead-stripping proof of
   zero `rt_zc_*` / `rt_aead_*` symbols in x86-64 and AArch64 hello-world ELFs), AArch64 SIMD parity
   ([`a64_simd_crypto_test.aln`](../tests/crypto/a64_simd_crypto_test.aln)), Wasm32 parity
@@ -702,7 +703,7 @@ build/alien --strict-types -O2 --file tests/crypto/constant_time/ct_leaf_audit_t
   mismatches**).
 - **6. CT-Taint & Machine-Code Leaf Audit:** Runs `ct_taint_test.aln` (**3,926** checks), `slhdsa_ct_taint_test.aln` (**20** checks), and `ct_leaf_audit_test.aln` (**864** checks: `608` ELF/object/negative + `1` JIT fuel + `255` synthetic `--ct-leaf-hex`; the 96 decoder/taint unit tests run separately inside `alien-ir-verify --selftest`).
 - **7. Post-Quantum ACR TLS 1.3 & QUIC:** Runs [`t63_acr_tls_aes256_mldsa_pq.aln`](../tests/acr/t63_acr_tls_aes256_mldsa_pq.aln) and [`t64_acr_quic_pq_hw_aead.aln`](../tests/acr/t64_acr_quic_pq_hw_aead.aln) on x86-64 (`-O1`, `-O2`) and AArch64 (`qemu-aarch64`) with live OpenSSL interop.
-- **8. Static Crypto Footgun Audit:** Runs `crypto_footgun_audit.aln` enforcing repo-wide source footgun rules, **39** pure `--caps none` modules, and the Web Live import-size budget (`62,920 <= 819,200 B`); hello-world dead-stripping of `rt_zc_*` / `rt_aead_*` symbols on x86-64 and AArch64 ELFs is verified separately by [`tests/crypto/zc_runtime_test.aln`](../tests/crypto/zc_runtime_test.aln).
+- **8. Static Crypto Footgun Audit:** Runs `crypto_footgun_audit.aln` enforcing **18** repo-wide source footgun rules (**301** v2 self-test cases), **39** pure `--caps none` modules, and the Web Live import-size budget (`62,920 <= 819,200 B`); hello-world dead-stripping of `rt_zc_*` / `rt_aead_*` symbols on x86-64 and AArch64 ELFs is verified separately by [`tests/crypto/zc_runtime_test.aln`](../tests/crypto/zc_runtime_test.aln).
 
 ```bash
 # Lean 4 proof & extraction provenance gate only (zero python3; also run by `make verify`)
