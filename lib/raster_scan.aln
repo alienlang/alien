@@ -14,7 +14,7 @@
           clip-rect clip-full
           FillOp fillop-p make-fillop fillop-edges fillop-fill-rule fillop-paint fillop-clip
           px32-make px32-clear px32-fill-edges px32-fill-ops px32-to-u8vec px32-to-rgba-str u8vec-to-px32
-          raster-clear-buf raster-fill-edges-buf)
+          raster-clear-buf raster-fill-edges-buf px32-fill-ops-band)
 
   (import raster_math :as m)
   (import raster_path :as rp)
@@ -1917,4 +1917,83 @@
       (let* (((px !i32-vec) (u8vec-to-px32 buf))
              ((px !i32-vec) (px32-fill-edges px w h clip ed fill-rule paint))
              (n (i32-vec-len px)))
-        (px32-to-u8-chunk-mut px 0 n (u8-vec-make (fxshl n 2) 0))))))
+        (px32-to-u8-chunk-mut px 0 n (u8-vec-make (fxshl n 2) 0)))))
+
+  ;; Steps linear gradient t0 by k exact additions of dtdy (0-ULP sequential strip-offset parity).
+  (def- step-lin-t0 ((t0 f64) (dtdy f64) (k i64)) -> f64 (if (fx<= k 0) t0 (step-lin-t0 (f64+ t0 dtdy) dtdy (fx- k 1))))
+
+  ;; Sweeps general linear band rows [sy0..sy0+rh) from strip offset r0 into local band rows [py0..py0+rh).
+  (def- sweep-lin-gen-band! ((px !i32-vec) (delta &f64-vec) (stride i64) (w i64) (bx0 i64) (bw i64) (sy0 i64) (py0 i64) (r0 i64) (ry i64) (rh i64) (eo bool) (x0 f64) (y0 f64) (dtdx f64) (dtdy f64) (lut i64-vec) (spread sym)) -> !i32-vec
+    (if (fx>= ry rh) px
+      (let ((t0 (f64+ (f64* (f64- (f64+ (f64 bx0) 0.5) x0) dtdx) (f64* (f64- (f64+ (f64 (fx+ sy0 ry)) 0.5) y0) dtdy))))
+        (sweep-lin-gen-band! (sweep-row-linear! px delta (fx+ (fx* (fx+ r0 ry) stride) 2) (fx+ (fx* (fx+ py0 ry) w) bx0) bw 0.0 eo t0 dtdx lut spread) delta stride w bx0 bw sy0 py0 r0 (fx+ ry 1) rh eo x0 y0 dtdx dtdy lut spread))))
+
+  ;; Sweeps rows [dr..dr1) of a mid-strip linear pad gradient band via single-row sweep-strip-lin-zmm! calls.
+  (def- sweep-lin-zmm-rows! ((px !i32-vec) (delta &f64-vec) (stride i64) (w i64) (bx0 i64) (bw i64) (dr i64) (dr1 i64) (pr i64) (tc f64) (dtfp i64) (dtdy f64) (lut i64-vec) (cpl i64-vec)) -> !i32-vec
+    (if (fx>= dr dr1) px
+      (let* ((roff (fx+ (fx* dr stride) 2)) (rb (row-active-bounds delta roff bx0 bw 0)) (rlo (pk-lo rb)) (rhi (fxshr rb 28))
+             ((px1 !i32-vec) (if (fx>= rlo rhi) px (sweep-strip-lin-zmm! px (i64-vec-make 0 0) (i64-vec-make 0 0) delta (fxor bx0 (fxshl bw 28)) (fxor stride (fxshl w 28)) (fxor pr (fxshl (fx+ dr 1) 28)) dr (fx+ roff rlo) (fx+ roff rhi) (fx+ (fx+ (fx* pr w) bx0) rlo) (fx+ (f64->int (f64* tc 1073741824.0)) (fx* rlo dtfp)) dtfp cpl lut nil 0.0 tc dtdy))))
+        (sweep-lin-zmm-rows! px1 delta stride w bx0 bw (fx+ dr 1) dr1 (fx+ pr 1) (f64+ tc dtdy) dtfp dtdy lut cpl))))
+
+  ;; Sweeps one linear gradient band strip [sy0..sy0+rh) from full scalar strip [s0..s0+srh) with 0-ULP parity.
+  (def- sweep-lin-band! ((px !i32-vec) (delta &f64-vec) (stride i64) (w i64) (bx0 i64) (bw i64) (sy0 i64) (py0 i64) (rh i64) (s0 i64) (srh i64) (eo bool) (x0 f64) (y0 f64) (dtdx f64) (dtdy f64) (lut i64-vec) (cpl i64-vec) (spread sym)) -> !i32-vec
+    (let* ((ts0 (f64+ (f64* (f64- (f64+ (f64 bx0) 0.5) x0) dtdx) (f64* (f64- (f64+ (f64 s0) 0.5) y0) dtdy))) (tlast (f64+ ts0 (f64* (f64 (fx- srh 1)) dtdy))) (r0 (fx- sy0 s0)))
+      (if (and (not eo) (eq spread 'pad) (fx<= bw 4194304) (fx= (i64-vec-len cpl) 513) (fx< w 268435456) (fx< stride 268435456) (f64> ts0 -1000.0) (f64< ts0 1000.0) (f64> tlast -1000.0) (f64< tlast 1000.0) (f64> dtdx -100.0) (f64< dtdx 100.0))
+        (let* ((t0 (step-lin-t0 ts0 dtdy r0)) (dtfp (f64->int (f64* dtdx 1073741824.0))))
+          (if (fx> r0 0) (sweep-lin-zmm-rows! px delta stride w bx0 bw r0 (fx+ r0 rh) py0 t0 dtfp dtdy lut cpl)
+            (let* ((pi0 (fx+ (fx* py0 w) bx0)) (rb (row-active-bounds delta 2 bx0 bw 0)) (rlo (pk-lo rb)) (rhi (fxshr rb 28)))
+              (sweep-strip-lin-zmm! px (i64-vec-make 0 0) (i64-vec-make 0 0) delta (fxor bx0 (fxshl bw 28)) (fxor stride (fxshl w 28)) (fxor py0 (fxshl rh 28)) 0 (fx+ 2 rlo) (fx+ 2 rhi) (fx+ pi0 rlo) (fx+ (f64->int (f64* t0 1073741824.0)) (fx* rlo dtfp)) dtfp cpl lut nil 0.0 t0 dtdy))))
+        (sweep-lin-gen-band! px delta stride w bx0 bw sy0 py0 r0 0 rh eo x0 y0 dtdx dtdy lut spread))))
+
+  ;; Sweeps general radial band rows [sy0..sy0+rh) from strip offset r0 into local band rows [py0..py0+rh).
+  (def- sweep-rad-gen-band! ((px !i32-vec) (delta &f64-vec) (stride i64) (w i64) (bx0 i64) (bw i64) (sy0 i64) (py0 i64) (r0 i64) (ry i64) (rh i64) (eo bool) (cx f64) (cy f64) (r f64) (fx f64) (fy f64) (centered bool) (lut i64-vec) (spread sym)) -> !i32-vec
+    (if (fx>= ry rh) px (sweep-rad-gen-band! (sweep-row-radial! px delta (fx+ (fx* (fx+ r0 ry) stride) 2) (fx+ (fx* (fx+ py0 ry) w) bx0) bw 0.0 eo (f64+ (f64 bx0) 0.5) (f64+ (f64 (fx+ sy0 ry)) 0.5) cx cy r fx fy centered lut spread) delta stride w bx0 bw sy0 py0 r0 (fx+ ry 1) rh eo cx cy r fx fy centered lut spread)))
+
+  ;; Sweeps rows [dr..dr1) of a mid-strip radial pad gradient band via single-row sweep-strip-rad-cp! calls.
+  (def- sweep-rad-cp-rows! ((px !i32-vec) (iota &f64-vec) (delta &f64-vec) (stride i64) (w i64) (bx0 i64) (bw i64) (dr i64) (dr1 i64) (pr i64) (mcap i64) (dx0 f64) (dyc f64) (r f64) (r2 f64) (lut i64-vec) (cpl i64-vec)) -> !i32-vec
+    (if (fx>= dr dr1) px
+      (let* ((roff (fx+ (fx* dr stride) 2)) (rb (row-active-bounds delta roff bx0 bw 0)) (rlo (pk-lo rb)) (rhi (fxshr rb 28))
+             ((px1 !i32-vec) (if (fx>= rlo rhi) px (sweep-strip-rad-cp! px (i64-vec-make 0 0) (i64-vec-make 0 0) (f64-vec-make (if (fx> mcap 0) 256 0) 0.0) iota delta (fxor bx0 (fxshl bw 28)) (fxor stride (fxshl w 28)) (fxor pr (fxshl (fx+ dr 1) 28)) (fxor dr (fxshl mcap 16)) (fx+ roff rlo) (fx+ roff rhi) (fx+ (fx+ (fx* pr w) bx0) rlo) cpl lut nil 0.0 (f64+ dx0 (f64 rlo)) dx0 dyc (f64* dyc dyc) r r2))))
+        (sweep-rad-cp-rows! px1 iota delta stride w bx0 bw (fx+ dr 1) dr1 (fx+ pr 1) mcap dx0 (f64+ dyc 1.0) r r2 lut cpl))))
+
+  ;; Sweeps one radial gradient band strip [sy0..sy0+rh) from full scalar strip [s0..s0+srh) with 0-ULP parity.
+  (def- sweep-rad-band! ((px !i32-vec) (iota &f64-vec) (delta &f64-vec) (stride i64) (w i64) (bx0 i64) (bw i64) (sy0 i64) (py0 i64) (rh i64) (s0 i64) (srh i64) (eo bool) (cx f64) (cy f64) (r f64) (r2 f64) (fx f64) (fy f64) (centered bool) (lut i64-vec) (cpl i64-vec) (spread sym)) -> !i32-vec
+    (let* ((dx0 (f64- (f64+ (f64 bx0) 0.5) cx)) (ds0 (f64- (f64+ (f64 s0) 0.5) cy)) (ds1 (f64+ ds0 (f64 (fx- srh 1)))) (dy2s0 (f64* ds0 ds0)) (dy2s1 (f64* ds1 ds1)) (r0 (fx- sy0 s0)))
+      (if (and centered (not eo) (eq spread 'pad) (f64> r 1.0e-12) (f64< r 1.0e140) (fx= (i64-vec-len cpl) 513) (fx< w 268435456) (fx< stride 268435456) (f64= (f64- dx0 dx0) 0.0) (f64= (f64- dy2s0 dy2s0) 0.0) (f64= (f64- dy2s1 dy2s1) 0.0) (f64< (f64* dx0 dx0) 1.0e150) (f64< dy2s0 1.0e150) (f64< dy2s1 1.0e150))
+        (let* ((dy0 (step-lin-t0 ds0 1.0 r0)) (m0 (if (and (fx= (i64-vec-ref cpl 512) 0) (fx>= bw 8) (fx>= (f64-vec-len iota) 256)) (fxshr (fx+ bw 1) 1) 0)) (mcap (fxand (fx+ (if (fx> m0 128) 128 m0) 7) -8)))
+          (if (fx> r0 0) (sweep-rad-cp-rows! px iota delta stride w bx0 bw r0 (fx+ r0 rh) py0 mcap dx0 dy0 r r2 lut cpl)
+            (let* ((pi0 (fx+ (fx* py0 w) bx0)) (rb (row-active-bounds delta 2 bx0 bw 0)) (rlo (pk-lo rb)) (rhi (fxshr rb 28)))
+              (sweep-strip-rad-cp! px (i64-vec-make 0 0) (i64-vec-make 0 0) (f64-vec-make (if (fx> mcap 0) 256 0) 0.0) iota delta (fxor bx0 (fxshl bw 28)) (fxor stride (fxshl w 28)) (fxor py0 (fxshl rh 28)) (fxshl mcap 16) (fx+ 2 rlo) (fx+ 2 rhi) (fx+ pi0 rlo) cpl lut nil 0.0 (f64+ dx0 (f64 rlo)) dx0 dy0 (f64* dy0 dy0) r r2))))
+        (sweep-rad-gen-band! px delta stride w bx0 bw sy0 py0 r0 0 rh eo cx cy r fx fy centered lut spread))))
+
+  ;; Self-tail-recursive band rasterizer over ops for canvas rows [band-y0..band-y1) into local w*(band-y1-band-y0) !i32-vec.
+  (def- fill-ops-band-loop! ((ops (list FillOp)) (work OpWork) (sy0 i64) (need-zero bool) (px !i32-vec) (delta !f64-vec) (cfg !i64-vec) (iota f64-vec) (w i64) (h i64) (band-y0 i64) (band-y1 i64)) -> !i32-vec
+    (match work
+      ((OpSkip)
+       (if (null ops) px
+         (let* ((op (car ops)) (w1 (prepare-op w h (fillop-clip op) (fillop-edges op) (fillop-fill-rule op) (fillop-paint op))))
+           (fill-ops-band-loop! (cdr ops) w1 (let ((y (op-work-by0 w1))) (if (fx> y band-y0) y band-y0)) t px delta cfg iota w h band-y0 band-y1))))
+      ((OpSolid edata ecnt bx0 bx1 bw stride oby0 oby1 eo _sr _sg _sb sa cpack opw fsa)
+       (let ((ey1 (if (fx< oby1 band-y1) oby1 band-y1)))
+         (if (fx>= sy0 ey1) (fill-ops-band-loop! ops (OpSkip) 0 t px delta cfg iota w h band-y0 band-y1)
+           (let* ((sh (strip-height stride)) (s0 (fx- sy0 (fxmod (fx- sy0 oby0) sh))) (s1 (let ((t1 (fx+ s0 sh))) (if (fx< t1 oby1) t1 oby1))) (sy1 (if (fx< s1 ey1) s1 ey1)) (r0 (fx- sy0 s0)) (r1 (fx- sy1 s0)) (bpy (fx- s0 band-y0))
+                  ((delta !f64-vec) (prep-strip-delta! delta need-zero edata ecnt bx0 bx1 stride s0 s1)) ((c2 !i64-vec) (set-cfg! cfg bx0 bw stride w bpy (fx- sy1 sy0)))
+                  ((px1 !i32-vec) (if eo (sweep-strip-solid-eo-rows! px delta stride w bx0 bw bpy r0 r1 sa opw fsa) (sweep-strip-solid-dopq! px delta c2 r0 r1 cpack opw fsa))))
+             (fill-ops-band-loop! ops work sy1 t px1 delta c2 iota w h band-y0 band-y1)))))
+      ((OpLinear edata ecnt bx0 bx1 bw stride oby0 oby1 eo x0 y0 dtdx dtdy lut cpl spread)
+       (let ((ey1 (if (fx< oby1 band-y1) oby1 band-y1)))
+         (if (fx>= sy0 ey1) (fill-ops-band-loop! ops (OpSkip) 0 t px delta cfg iota w h band-y0 band-y1)
+           (let* ((sh (strip-height stride)) (s0 (fx- sy0 (fxmod (fx- sy0 oby0) sh))) (s1 (let ((t1 (fx+ s0 sh))) (if (fx< t1 oby1) t1 oby1))) (sy1 (if (fx< s1 ey1) s1 ey1)) ((delta !f64-vec) (prep-strip-delta! delta need-zero edata ecnt bx0 bx1 stride s0 s1)))
+             (fill-ops-band-loop! ops work sy1 t (sweep-lin-band! px delta stride w bx0 bw sy0 (fx- sy0 band-y0) (fx- sy1 sy0) s0 (fx- s1 s0) eo x0 y0 dtdx dtdy lut cpl spread) delta cfg iota w h band-y0 band-y1)))))
+      ((OpRadial edata ecnt bx0 bx1 bw stride oby0 oby1 eo cx cy r r2 fx fy centered lut cpl spread)
+       (let ((ey1 (if (fx< oby1 band-y1) oby1 band-y1)))
+         (if (fx>= sy0 ey1) (fill-ops-band-loop! ops (OpSkip) 0 t px delta cfg iota w h band-y0 band-y1)
+           (let* ((sh (strip-height stride)) (s0 (fx- sy0 (fxmod (fx- sy0 oby0) sh))) (s1 (let ((t1 (fx+ s0 sh))) (if (fx< t1 oby1) t1 oby1))) (sy1 (if (fx< s1 ey1) s1 ey1)) ((delta !f64-vec) (prep-strip-delta! delta need-zero edata ecnt bx0 bx1 stride s0 s1)))
+             (fill-ops-band-loop! ops work sy1 t (sweep-rad-band! px iota delta stride w bx0 bw sy0 (fx- sy0 band-y0) (fx- sy1 sy0) s0 (fx- s1 s0) eo cx cy r r2 fx fy centered lut cpl spread) delta cfg iota w h band-y0 band-y1)))))))
+
+  ;; Rasterizes FillOps clipped to horizontal band [band-y0..band-y1) into tight local w*(band-y1-band-y0) !i32-vec (0-ULP exact).
+  (def px32-fill-ops-band ((px !i32-vec) (w i64) (h i64) (band-y0 i64) (band-y1 i64) (ops (list FillOp))) -> !i32-vec
+    (if (or (null ops) (fx<= w 0) (fx<= h 0) (fx>= band-y0 band-y1)) px
+      (let* ((use-ops (if (fx> w 33554429) (split-wide-ops ops w h nil) ops)) (mbw (max-op-bw use-ops w 0))
+             (dneed (if (fx<= mbw 0) 0 (let* ((st (fx+ mbw 3)) (sh (strip-height st))) (fx* (if (fx< h sh) h sh) st)))))
+        (fill-ops-band-loop! use-ops (OpSkip) 0 nil px (f64-vec-make dneed 0.0) (i64-vec-make 8 0) (m/init-iota! (f64-vec-make 256 0.0) 0 256) w h band-y0 band-y1)))))

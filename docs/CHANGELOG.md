@@ -35,6 +35,51 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   `.bss` by `-124,176 B` with `0` x86-64 template drift; verified by
   `tests/multi_target/aarch64/a64_rt_sys_gc_test.aln`, `xa-air-rt-selftest`, `alien-ir-verify`, and AArch64
   TV binding (68/68 tamper kills).
+- Scaled pure-stdlib image codecs and 2D vector rasterizer (`lib/png.aln`, `lib/png_enc.aln`, `lib/png_decode.aln`,
+  `lib/jpeg.aln`, `lib/jpeg_enc.aln`, `lib/jpeg_fdct.aln`, `lib/jpeg_color.aln`, `lib/raster.aln`,
+  `lib/raster_scan.aln`) across `T = 1, 2, 3, 4, 8, 16` cores with explicit statically-separated `pmap-vec` `-par`
+  entry points, 100% bit-exact pixel/wire parity, exact sequential first-error order, `T=2`/`T=3` sentinel padding,
+  strict `<= +64 MiB` extra parallel RSS even on high-entropy pseudo-random noise 4K images and 16x 1024x1024 batches
+  (5-run fresh-process medians at T=16 vs T=1: uncapped `-10.5 MiB` on 4096x4096 q90 noise JPEG `DRI=0` opt Huffman
+  and fast, `+0.0 MiB` on 4096x4096 q90 noise JPEG `DRI=256`, `-3.0 MiB` on 3840x2160 q90 noise JPEG fast, `+6.0 MiB`
+  on 4096x4096 48-shape Raster, `+20.9 MiB` on 16x 1024x1024 RGBA noise PNG batch encode, `-5.7 MiB` on 16x 1024x1024
+  RGB noise JPEG batch encode; under hard cap `ALIEN_MAX_HEAP=200000000`: `+9.0 MiB` on 4096x4096 q90 noise JPEG
+  `DRI=0` opt Huffman and `+0.0 MiB` on fast), `0` new `--opt-notes --fail-on-opt-fallback` fallbacks across all 9
+  modified `lib/` modules on both `x86-64-linux` and `aarch64-linux`, and `+0 B` SHA-256 byte-identical binaries on
+  all 6 dual-arch scalar `-Os` wrappers plus `app_dw_x64 -O2` (zero new structs, zero new files in `lib/`, zero
+  `src/` or `budgets.json` edits):
+  - **PNG**: `png-encode-par` / `png-encode-opts-par` (wave-bounded `<= 16 MiB`/wave parallel row-strip filtering:
+    4.78x on 2048x2048 L0 adaptive at T=16), `png-encode-batch-par` / `png-encode-batch-opts-par` (per-item arena
+    reclamation and 3x+512 KiB working-set wave budgeting: 12.49x on 32x 256x256 RGBA L6 and 2.57x at `+20.9 MiB` RSS
+    on 16x 1024x1024 RGBA noise L6 at T=16), and `png-decode-batch-par` / `png-decode-batch-opts-par` /
+    `png-decode-image-batch-par` / `png-decode-image-batch-opts-par` (IHDR-peeked `<= 48 MiB`/wave: 11.39x on 32x
+    256x256 at T=16).
+  - **JPEG**: `jpeg-encode-par` / `jpeg-encode-fast-par` / `jpeg-encode-opts-par` (arena-scoped wave-bounded Pass-1
+    R5 FDCT+quant with 5.7 KiB histogram-only trimming, O(T) DC-predictor boundary stitching, and Wave-1-sized
+    `!strbuf` parallel bit-aligned Pass-2 Huffman emission even at `DRI=0`: 10.01x at `DRI=0` and 8.97x at `DRI=128`
+    on 2048x2048 RGB8; on 4096x4096 q90 noise `DRI=0`, 10.65x-11.09x opt Huffman at `-10.5 MiB` uncapped / `+9.0 MiB`
+    under `ALIEN_MAX_HEAP=200000000` and 1.55x-1.56x fast at `-10.5 MiB` uncapped / `+0.0 MiB` under
+    `ALIEN_MAX_HEAP=200000000` -- candid note: 4K noise scalar opt takes the streaming scalar path while parallel uses
+    R5 multi-wave with 4-worker wave cap to stay strictly within `<= +64 MiB` under hard heap caps; `DRI>0` frames
+    above scalar's `worst-tok-bytes <= 32 MiB` cap fall back to streaming scalar at `+0.0 MiB` RSS, and 1-pass
+    `DRI=0` `T<=3` delegates to fused scalar for 1.00x parity; 100% byte-identical), `jpeg-decode-par` /
+    `jpeg-decode-opts-par` / `jpeg-decode-image-par` / `jpeg-decode-image-opts-par` (parallel baseline 4:2:0 DRI bands
+    with exact 2-row fancy-upsampling seam stitching: 7.43x on 2048x2048 at T=16), plus wave-bounded
+    `jpeg-encode-batch-par` / `jpeg-decode-batch-par` (14.15x encode and 7.51x decode on 32x 512x512, and 4.04x at
+    `-5.7 MiB` RSS on 16x 1024x1024 RGB noise encode at T=16).
+  - **2D Rasterizer**: `canvas-fill-path-par`, `canvas-stroke-path-par`, and `canvas-render-scene-par` (parallel
+    path/stroke prep preserving exact first-error order even before `DrawClear`, f64-clamped edge bounds matching
+    scalar on extreme coordinates such as `1.0e19` and `5.0e18`, 0-ULP exact scalar 64-row strip edge accumulation
+    swept across band-local row offsets in `raster_scan/px32-fill-ops-band` with upfront `max-op-bw` strip buffer
+    sizing and exact `step-lin-t0` linear/radial seam stepping across all `T=1..16`, `<= 4 MiB`/wave band pixels:
+    8.62x on 1024x1024, 10.16x on 2048x2048, and 10.02x on 4096x4096 48-shape mixed scenes at T=16).
+  - Expanded `tests/stdlib/media/{png_test,jpeg_test,raster_test}.aln` with boundary dimensions (`1x1`, `1x17`, `17x1`,
+    `33x65`, `128x65`, `131x197`), huge-f64 coordinate fill/stroke regressions (`1.0e19`, `5.0e18`, `-1.0e19`), 0-ULP
+    radial gradient seam `y=33` and single-shape diagonal edge regressions across `T=1,2,3,4,5,8,9,10,11,12,13,15,16`,
+    targeted `q=100` `0xFF` seam byte-stuffing and multi-wave R5 noise mutant killers (`8192x176 q90 fast`,
+    `8192x352 q100 opt` at `T=4`, empirically killing cross-wave DC carry, histogram DC carry, bit carry, and
+    histogram merge mutations), dual-error-order, hostile 16384x16384 bombs, nested `pmap-vec`, and `-O1`/`-O2`/GC64K/
+    live `qemu-aarch64` parity.
 - Compacted AArch64 Mach-O object emission and Darwin trampoline/epilogue codegen (`src/obj/xa_obj_macho.aln`,
   `src/be/a64/xa_be_a64_tramp.aln`, `src/air/rt/xa_air_rt_link_b.aln`): added intra-atom ADRP+ADD -> ADR+NOP,
   LDR-literal, and `ARM64_RELOC_ADDEND` folding with `-dead_strip` atom isolation, 5-bit packed `ALIEN_GC_STATS`

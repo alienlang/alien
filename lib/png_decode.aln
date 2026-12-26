@@ -4,7 +4,9 @@
 (module png_decode
   (export PngDecoded pngdecoded-p pngdecoded-image pngdecoded-gamma pngdecoded-gamma-f64
           pngdecoded-srgb-intent pngdecoded-interlaced pngdecoded-color-type pngdecoded-bit-depth
-          png-decode png-decode-opts png-decode-image png-decode-image-opts)
+          png-decode png-decode-opts png-decode-image png-decode-image-opts
+          png-decode-batch-opts-par png-decode-batch-par
+          png-decode-image-batch-opts-par png-decode-image-batch-par)
 
   (import result :as res)
   (import image :as img)
@@ -359,4 +361,183 @@
 
   ;; Decodes PNG bytes under default limits and returns the Image directly.
   (def png-decode-image ((data str)) -> (res/Result img/Image str)
-    (png-decode-image-opts data (img/image-default-limits))))
+    (png-decode-image-opts data (img/image-default-limits)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Wave-bounded parallel batch PNG decode (pmap-vec, exact first-error order)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Zero-alloc IHDR peek estimating per-item decoded working-set bytes for wave RSS bounding.
+  (def- peek-png-work-bytes ((data str) (lim img/ImageLimits)) -> i64
+    (let* ((n (len data))
+           (min-b (if (fx> (fxshl n 1) 4096) (fxshl n 1) 4096)))
+      (if (or (not (valid-png-sig? data)) (fx< n 33)
+              (not (fx= (be32 data 8) 13)) (not (fx= (be32 data 12) 1229472850)))
+        min-b
+        (let ((w (be32 data 16)) (h (be32 data 20)) (bd (byte data 24)) (ct (byte data 25))
+              (mw (img/imagelimits-max-width lim)) (mh (img/imagelimits-max-height lim))
+              (mp (img/imagelimits-max-pixels lim)) (mb (img/imagelimits-max-bytes lim)))
+          (if (or (fx<= w 0) (fx<= h 0) (fx> w mw) (fx> h mh) (not (valid-ct-bd? ct bd))
+                  (fx> w (fx/ mp h)))
+            min-b
+            (let* ((ch (out-channels ct t))
+                   (bpc (if (fx= bd 16) 2 1))
+                   (px (fx* w h))
+                   (raw-b (fx* px (fx* ch bpc)))
+                   (est (fxshl raw-b 1))
+                   (c1 (if (fx> est mb) mb est)))
+              (if (fx> c1 min-b) c1 min-b)))))))
+
+  ;; Collects per-item working-set estimates into a reversed list (avoids calls inside !i64-vec mutation loop).
+  (def- build-png-est-list ((datas (vec str)) (lim img/ImageLimits) (i i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx>= i n) (reverse acc)
+      (build-png-est-list datas lim (fx+ i 1) n (cons (peek-png-work-bytes (vec-ref datas i) lim) acc))))
+
+  ;; Copies an i64 list into an affine !i64-vec (call-free for clean PWF ownership).
+  (def- fill-png-est! ((xs (list i64)) (i i64) (dst !i64-vec)) -> i64-vec
+    (if (null xs) dst (fill-png-est! (cdr xs) (fx+ i 1) (i64-vec-set dst i (car xs)))))
+
+  ;; Precomputes per-item working-set estimates into an i64-vec.
+  (def- build-png-est ((datas (vec str)) (lim img/ImageLimits) (n i64)) -> i64-vec
+    (fill-png-est! (build-png-est-list datas lim 0 n nil) 0 (i64-vec-make n 0)))
+
+  ;; Finds wave end index and exact cumulative weight keeping working-set bytes <= cap.
+  (def- png-wave-end ((est i64-vec) (idx i64) (n i64) (j i64) (acc i64) (cap i64)) -> (pair i64 i64)
+    (if (fx>= j n)
+      (cons j acc)
+      (let ((e (i64-vec-ref est j)))
+        (if (and (fx> j idx) (fx> (fx+ acc e) cap))
+          (cons j acc)
+          (png-wave-end est idx n (fx+ j 1) (fx+ acc e) cap)))))
+
+  ;; Splits wave [lo..hi) into up to nc work-balanced non-empty (a . b) index ranges using est weights.
+  (def- png-balance-ranges ((est i64-vec) (lo i64) (hi i64) (nc i64) (ci i64) (rem-tot i64)
+                            (acc (list (pair i64 i64)))) -> (vec (pair i64 i64))
+    (cond
+      ((or (fx>= ci nc) (fx>= lo hi)) (apply vec (reverse acc)))
+      ((fx= (fx+ ci 1) nc) (apply vec (reverse (cons (cons lo hi) acc))))
+      (t
+       (let* ((left (fx- nc ci))
+              (max-end (fx- hi (fx- left 1)))
+              (target (fx/ rem-tot left)))
+         (png-balance-step est lo hi max-end nc ci rem-tot target (fx+ lo 1) (i64-vec-ref est lo) acc)))))
+
+  ;; Advances one balanced range boundary from j while staying close to target weight.
+  (def- png-balance-step ((est i64-vec) (lo i64) (hi i64) (max-end i64) (nc i64) (ci i64)
+                          (rem-tot i64) (target i64) (j i64) (cur i64)
+                          (acc (list (pair i64 i64)))) -> (vec (pair i64 i64))
+    (if (or (fx>= j max-end) (fx>= cur target))
+      (png-balance-ranges est j hi nc (fx+ ci 1) (fx- rem-tot cur) (cons (cons lo j) acc))
+      (png-balance-step est lo hi max-end nc ci rem-tot target (fx+ j 1) (fx+ cur (i64-vec-ref est j)) acc)))
+
+  ;; Pads 2..3 ranges to 4 with (0 . 0) no-ops so rt_b_pmap_vec forks cleanly for T=2 and T=3.
+  (def- png-dec-pad-ranges ((ranges (vec (pair i64 i64)))) -> (vec (pair i64 i64))
+    (let ((n (vec-len ranges)))
+      (cond
+        ((fx= n 2) (vec (vec-ref ranges 0) (vec-ref ranges 1) (cons 0 0) (cons 0 0)))
+        ((fx= n 3) (vec (vec-ref ranges 0) (vec-ref ranges 1) (vec-ref ranges 2) (cons 0 0)))
+        (t ranges))))
+
+  ;; Decodes datas[i..hi) sequentially into reversed list, stopping at the exact first error.
+  (def- png-dec-chunk ((datas (vec str)) (lim img/ImageLimits) (i i64) (hi i64)
+                       (acc (list PngDecoded))) -> (res/Result (list PngDecoded) str)
+    (if (fx>= i hi)
+      (res/Ok (reverse acc))
+      (match (png-decode-opts (vec-ref datas i) lim)
+        ((res/Err e) (err-r e))
+        ((res/Ok d) (png-dec-chunk datas lim (fx+ i 1) hi (cons d acc))))))
+
+  ;; Copies a decoded list into affine out starting at index idx.
+  (def- png-store-list! ((xs (list PngDecoded)) (idx i64) (out (!vec PngDecoded))) -> (!vec PngDecoded)
+    (if (null xs) out (png-store-list! (cdr xs) (fx+ idx 1) (vec-set out idx (car xs)))))
+
+  ;; Collects one wave's chunk results in ascending order (exact first-error order), then tail-calls png-dec-waves.
+  (def- png-dec-collect-wave ((datas (vec str)) (lim img/ImageLimits) (est i64-vec) (wend i64) (n i64) (max-nc i64)
+                              (ranges (vec (pair i64 i64))) (parts (vec (res/Result (list PngDecoded) str)))
+                              (k i64) (nk i64) (out (!vec PngDecoded))) -> (res/Result (vec PngDecoded) str)
+    (if (fx>= k nk)
+      (png-dec-waves datas lim est wend n max-nc out)
+      (let* ((rg (vec-ref ranges k)) (lo (car rg)) (hi (cdr rg)))
+        (if (fx>= lo hi)
+          (png-dec-collect-wave datas lim est wend n max-nc ranges parts (fx+ k 1) nk out)
+          (match (vec-ref parts k)
+            ((res/Err e) (err-r e))
+            ((res/Ok xs)
+             (png-dec-collect-wave datas lim est wend n max-nc ranges parts (fx+ k 1) nk
+                                   (png-store-list! xs lo out))))))))
+
+  ;; Sequential batch decode into affine out starting at i.
+  (def- png-dec-batch-seq ((datas (vec str)) (lim img/ImageLimits) (i i64) (n i64)
+                           (out (!vec PngDecoded))) -> (res/Result (vec PngDecoded) str)
+    (if (fx>= i n)
+      (res/Ok out)
+      (match (png-decode-opts (vec-ref datas i) lim)
+        ((res/Err e) (err-r e))
+        ((res/Ok d) (png-dec-batch-seq datas lim (fx+ i 1) n (vec-set out i d))))))
+
+  ;; Runs wave-bounded parallel batch PNG decode from idx..n keeping per-wave live working-set <= 48 MiB.
+  (def- png-dec-waves ((datas (vec str)) (lim img/ImageLimits) (est i64-vec) (idx i64) (n i64)
+                       (max-nc i64) (out (!vec PngDecoded))) -> (res/Result (vec PngDecoded) str)
+    (if (fx>= idx n)
+      (res/Ok out)
+      (let* ((e0 (i64-vec-ref est idx))
+             (wpr (if (fx>= e0 25165824) (cons (fx+ idx 1) e0) (png-wave-end est idx n idx 0 50331648)))
+             (wend (car wpr))
+             (wtot (cdr wpr))
+             (cnt (fx- wend idx))
+             (nc (if (fx< max-nc cnt) max-nc cnt)))
+        (if (fx< nc 2)
+          (match (png-decode-opts (vec-ref datas idx) lim)
+            ((res/Err e) (err-r e))
+            ((res/Ok d) (png-dec-waves datas lim est (fx+ idx 1) n max-nc (vec-set out idx d))))
+          (let* ((ranges (png-balance-ranges est idx wend nc 0 wtot nil))
+                 (nk (vec-len ranges))
+                 (parts (pmap-vec
+                          (lambda ((rg (pair i64 i64))) -> (res/Result (list PngDecoded) str)
+                            (let ((lo (car rg)) (hi (cdr rg)))
+                              (if (fx>= lo hi) (res/Ok nil) (png-dec-chunk datas lim lo hi nil))))
+                          (png-dec-pad-ranges ranges))))
+            (png-dec-collect-wave datas lim est wend n max-nc ranges parts 0 nk out))))))
+
+  ;; Placeholder PngDecoded value used solely to pre-size the affine output vector before filling every slot [0..n).
+  (def- empty-png-decoded () -> PngDecoded
+    (match (img/image-make 1 1 1 8 (u8-vec-make 1 0))
+      ((res/Ok im) (make-pngdecoded im -1 -1 nil 0 8))
+      ((res/Err _) (empty-png-decoded))))
+
+  ;; Parallel wave-bounded batch PNG decoder under explicit ImageLimits (bit-exact, exact first-error order, <= 48 MiB/wave).
+  (def png-decode-batch-opts-par ((datas (vec str)) (lim img/ImageLimits) (threads i64)) -> (res/Result (vec PngDecoded) str)
+    (let ((n (vec-len datas)))
+      (cond
+        ((or (fx< threads 1) (fx> threads 256)) (err-r "png: threads out of range (1..256)"))
+        ((fx= n 0) (res/Ok (vec)))
+        (t
+         (let* ((dummy (empty-png-decoded))
+                ((out (!vec PngDecoded)) (vec-make n dummy)))
+           (if (or (fx<= threads 1) (fx< n 2))
+             (png-dec-batch-seq datas lim 0 n out)
+             (let ((est (build-png-est datas lim n))
+                   (max-nc (if (fx> threads 16) 16 threads)))
+               (png-dec-waves datas lim est 0 n max-nc out))))))))
+
+  ;; Parallel wave-bounded batch PNG decoder under default ImageLimits.
+  (def png-decode-batch-par ((datas (vec str)) (threads i64)) -> (res/Result (vec PngDecoded) str)
+    (png-decode-batch-opts-par datas (img/image-default-limits) threads))
+
+  ;; Projects a vector of PngDecoded into a vector of Images.
+  (def- project-png-imgs ((ds (vec PngDecoded)) (i i64) (n i64) (out (!vec img/Image))) -> (vec img/Image)
+    (if (fx>= i n) out
+      (project-png-imgs ds (fx+ i 1) n (vec-set out i (pngdecoded-image (vec-ref ds i))))))
+
+  ;; Parallel wave-bounded batch PNG decoder returning Images directly under explicit ImageLimits.
+  (def png-decode-image-batch-opts-par ((datas (vec str)) (lim img/ImageLimits) (threads i64)) -> (res/Result (vec img/Image) str)
+    (match (png-decode-batch-opts-par datas lim threads)
+      ((res/Err e) (err-r e))
+      ((res/Ok ds)
+       (let ((n (vec-len ds)))
+         (if (fx= n 0) (res/Ok (vec))
+           (res/Ok (project-png-imgs ds 0 n (vec-make n (pngdecoded-image (vec-ref ds 0))))))))))
+
+  ;; Parallel wave-bounded batch PNG decoder returning Images directly under default ImageLimits.
+  (def png-decode-image-batch-par ((datas (vec str)) (threads i64)) -> (res/Result (vec img/Image) str)
+    (png-decode-image-batch-opts-par datas (img/image-default-limits) threads)))
