@@ -18,6 +18,8 @@
 /* Shared distributed driver ABI. Pass actual objects, not caller-supplied byte lengths. */
 #define DIST_IN(x) (const uint8_t *)&(x), (int64_t)sizeof(x)
 #define DIST_OUT(x) (uint8_t *)&(x), (int64_t)sizeof(x)
+#define DIST_U64(x) (uint64_t *)&(x), (int64_t)sizeof(x)
+#define DIST_STR(s) (const uint8_t *)((s) ? (s) : ""), (int64_t)((s) ? strlen(s) : 0)
 #define DIST_ERRORS char *errcode, char *errbuf, size_t errsz
 #define DIST_ERR errcode, errbuf, errsz
 #define DIST_ERR_AT(e) (e)->code, (e)->buf, (e)->sz
@@ -94,15 +96,13 @@ static bool rt_nccl_load(char *errbuf, size_t errsz) {
     g_nccl.dl_handle = h;
     /* Bits 0..6 required; 7..10 optional P2P symbols (non-fatal if absent in minimal mock NCCL);
      * 11..12 optional (present since NCCL 2.4): needed to bound collectives by timeout_ms. */
+#define NCCL_SYM(fn) { &g_nccl.fn, #fn, NULL }
     const RtDistDlSym syms[13] = {
-        { &g_nccl.ncclGetUniqueId, "ncclGetUniqueId", NULL }, { &g_nccl.ncclCommInitRank, "ncclCommInitRank", NULL },
-        { &g_nccl.ncclAllReduce, "ncclAllReduce", NULL }, { &g_nccl.ncclAllGather, "ncclAllGather", NULL },
-        { &g_nccl.ncclReduceScatter, "ncclReduceScatter", NULL }, { &g_nccl.ncclBroadcast, "ncclBroadcast", NULL },
-        { &g_nccl.ncclCommDestroy, "ncclCommDestroy", NULL }, { &g_nccl.ncclGroupStart, "ncclGroupStart", NULL },
-        { &g_nccl.ncclGroupEnd, "ncclGroupEnd", NULL }, { &g_nccl.ncclSend, "ncclSend", NULL },
-        { &g_nccl.ncclRecv, "ncclRecv", NULL }, { &g_nccl.ncclCommAbort, "ncclCommAbort", NULL },
-        { &g_nccl.ncclCommGetAsyncError, "ncclCommGetAsyncError", NULL }
+        NCCL_SYM(ncclGetUniqueId), NCCL_SYM(ncclCommInitRank), NCCL_SYM(ncclAllReduce), NCCL_SYM(ncclAllGather),
+        NCCL_SYM(ncclReduceScatter), NCCL_SYM(ncclBroadcast), NCCL_SYM(ncclCommDestroy), NCCL_SYM(ncclGroupStart),
+        NCCL_SYM(ncclGroupEnd), NCCL_SYM(ncclSend), NCCL_SYM(ncclRecv), NCCL_SYM(ncclCommAbort), NCCL_SYM(ncclCommGetAsyncError)
     };
+#undef NCCL_SYM
     if ((rt_dist_dl_load(h, syms, 13) & 0x7full) != 0x7full) {
         dlclose(h);
         memset(&g_nccl, 0, sizeof(g_nccl));
@@ -115,10 +115,10 @@ static bool rt_nccl_load(char *errbuf, size_t errsz) {
 
 /* Pinned flat layout matching DistA2avCtx in ext/ml/kernels/rt_dist_leaves.aln. */
 typedef struct {
-    int64_t w, r, es, in_numel, qmode, row_dim, out_recv_tot, out_wire_bytes;
+    int64_t w, r, es, in_numel, qmode, row_dim, out_recv_tot, out_wire_bytes, dtype, nccl, p2p, slot_bytes, hdr, packet;
 } DistA2avCtx;
-_Static_assert(sizeof(DistA2avCtx) == 64 && offsetof(DistA2avCtx, qmode) == 32 &&
-               offsetof(DistA2avCtx, out_wire_bytes) == 56, "DistA2avCtx layout must match .aln");
+_Static_assert(sizeof(DistA2avCtx) == 112 && offsetof(DistA2avCtx, qmode) == 32 && offsetof(DistA2avCtx, out_wire_bytes) == 56 &&
+               offsetof(DistA2avCtx, dtype) == 64 && offsetof(DistA2avCtx, packet) == 104, "DistA2avCtx layout must match .aln");
 
 #ifndef ALIEN_ML_HAVE_W2H_LEAVES
 #error "rt_dist.h requires -DALIEN_ML_HAVE_W2H_LEAVES and rt_dist_leaves.o"
@@ -134,7 +134,6 @@ typedef struct { int64_t off, n; } DistShard;
 _Static_assert(sizeof(DistShard) == 16 && offsetof(DistShard, n) == 8, "ring shard ABI");
 extern int64_t dist_as_ring_plan(int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);
 extern int64_t dist_as_allgather_plan(const uint8_t *, int64_t, uint8_t *, int64_t, int64_t, int64_t);
-extern int64_t w8c_dist_ag_ring_step(int64_t, const uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t);
 extern int64_t w8c_dist_f32_all_finite(const uint8_t *, int64_t, int64_t);
 extern int64_t c9e_wire_offsets(int64_t *, int64_t, int64_t, int64_t, int64_t, int64_t);
 extern int64_t dist_as_ring_buf_sizes(int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);
@@ -144,7 +143,7 @@ extern int64_t dist_as_hello_build(uint8_t *, int64_t, const uint8_t *, int64_t,
 extern int64_t dist_as_hello_verify(const uint8_t *, int64_t, const uint8_t *, int64_t, int64_t);
 extern int64_t dist_as_relay_vote(const uint8_t *, int64_t, const uint8_t *, int64_t, int64_t, int64_t);
 extern int64_t dist_as_preflight_check_all(const uint8_t *, int64_t, const uint8_t *, int64_t, int64_t);
-extern int64_t dist_as_a2av_plan(uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t);
+extern int64_t dist_as_a2av_prepare(uint8_t *, int64_t, const uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t, uint8_t *, int64_t);
 extern int64_t dist_as_a2av_peer_verify(const uint8_t *, int64_t, const uint8_t *, int64_t, int64_t, int64_t);
 extern int64_t dist_as_reduce_int(uint8_t *, int64_t, const uint8_t *, int64_t, int64_t, int64_t);
 extern int64_t dist_as_a2a_equal_splits(int64_t, int64_t, uint8_t *, int64_t);
@@ -169,7 +168,6 @@ typedef struct {
     int64_t pf_seq, pf_meta1;
     int32_t pf_meta2, pf_meta3;
 } W8cDistCollPlan;
-typedef struct { int64_t w, rank, n_splits, in_dt, in_numel, is_nccl, has_p2p_syms, qmode, row_dim; } W8cDistA2avReq;
 typedef struct { int64_t is_recv, peer, byte_off, count; } W8cDistNcclOp;
 
 /* Flat leaf records pin each 64-bit field, including unused words between payloads. */
@@ -185,9 +183,7 @@ _Static_assert(sizeof(W8cDistInitIn) == 64 && DIST_WORDS4(W8cDistInitIn, 0, pg_i
                offsetof(W8cDistCollPlan, pf_pg) == 48 && offsetof(W8cDistCollPlan, pf_op) == 52 &&
                offsetof(W8cDistCollPlan, pf_seq) == 56 && offsetof(W8cDistCollPlan, pf_meta1) == 64 &&
                offsetof(W8cDistCollPlan, pf_meta2) == 72 && offsetof(W8cDistCollPlan, pf_meta3) == 76 &&
-               sizeof(W8cDistA2avReq) == 72 && DIST_WORDS4(W8cDistA2avReq, 0, w, rank, n_splits, in_dt) &&
-               DIST_WORDS4(W8cDistA2avReq, 32, in_numel, is_nccl, has_p2p_syms, qmode) &&
-               offsetof(W8cDistA2avReq, row_dim) == 64 && sizeof(W8cDistNcclOp) == 32 &&
+               sizeof(W8cDistNcclOp) == 32 &&
                DIST_WORDS4(W8cDistNcclOp, 0, is_recv, peer, byte_off, count) &&
                RT_MAX_DIST_GROUPS == 16 && RT_DIST_MAX_WORLD == 256 && RT_DIST_CAP_VALID == 128 &&
                ncclSum == 0 && ncclMax == 2 && ncclAvg == 4 &&
@@ -204,7 +200,6 @@ extern int64_t w8c_dist_listen_plan(const uint8_t *, int64_t, int64_t);
 extern int64_t w8c_dist_connect_plan(const uint8_t *, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);
 extern int64_t w8c_dist_coll_plan(const uint8_t *, int64_t, int64_t, uint8_t *, int64_t);
 extern int64_t w8c_dist_bcast_role(int64_t, int64_t, int64_t);
-extern int64_t w8c_dist_a2av_precheck(const uint8_t *, int64_t, int64_t, uint8_t *, int64_t);
 extern int64_t w8c_dist_a2av_relay_step(int64_t, int64_t, int64_t, int64_t);
 extern int64_t w8c_dist_a2av_nccl_ops(int64_t, int64_t, const uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t);
 extern int64_t w8c_dist_parse_launch_wait(const uint8_t *, int64_t, int64_t);
@@ -327,14 +322,12 @@ static uint64_t g_dist_close_gen[RT_MAX_DIST_GROUPS];
 #define RT_DIST_FAULT_NONE 0
 #define RT_DIST_FAULT_UID_DROP 1
 #define RT_DIST_FAULT_GO_SKIP 2
-#define RT_DIST_FAULT_GO_LATE 3
 #define RT_DIST_FAULT_GRAPH_REJECT 4
 #define RT_DIST_FAULT_GRAPH_SKIP 5
 #define RT_DIST_FAULT_ONESHOT_NOWATCH 6
 #define RT_DIST_FAULT_ONESHOT_DIE 7
 #define RT_DIST_FAULT_ONESHOT_SETUP 8
 #define RT_DIST_FAULT_ONESHOT_SETUP_SKIP 9
-#define RT_DIST_FAULT_BOOT_TRANSIENT 10
 
 typedef struct {
     bool env_parsed;
@@ -1514,9 +1507,10 @@ static bool rt_dist_allgather_into(RtState *st, int pg_id, int64_t seq_num,
     }
 
     int64_t deadline = dist_now_ms() + (int64_t)pg->timeout_ms;
-    int64_t numels[RT_DIST_MAX_WORLD] = {0}, ol[2 * RT_DIST_MAX_WORLD];
+    int64_t numels[RT_DIST_MAX_WORLD] = {0};
+    DistShard p[RT_DIST_MAX_WORLD];
     if (!dist_preflight_ring(pg, &pf, false, numels, deadline, &err)) return false;
-    int64_t total = dist_as_allgather_plan(DIST_IN(numels), DIST_OUT(ol), W, es);
+    int64_t total = dist_as_allgather_plan(DIST_IN(numels), DIST_OUT(p), W | (r << 16), (int64_t)es);
     if (total < 0) return dist_err_abort_ring(NULL, pg, &err, "ERR_OOM", "allgather size overflow");
     int out_slot = rt_alloc_slot(st, in->dtype, total, out_h, errbuf, errsz);
     if (out_slot < 0) {
@@ -1524,14 +1518,8 @@ static bool rt_dist_allgather_into(RtState *st, int pg_id, int64_t seq_num,
         return dist_alloc_failed(st, errcode);
     }
     size_t bytes = (size_t)total * es;
-    uint8_t *buf = dist_tcp_stage_buf(st, pg, in, bytes, ol[r], true, &err);
-    if (!buf) return dist_fail_slot(st, out_slot, NULL, NULL);
-    for (int64_t s = 0; s < W - 1; ++s) {
-        int64_t step[6], key = r | (s << 16) | ((int64_t)W << 32);
-        if (w8c_dist_ag_ring_step(key, (const uint8_t *)ol, W * 8, (const uint8_t *)(ol + W), W * 8, DIST_OUT(step)))
-            dist_err_abort_ring(st, pg, &err, "ERR_DIST_INVALID", "invalid allgather step");
-        else if (dist_ring_sr_checked(st, pg, buf + step[2], step[3], buf + step[4], step[5], deadline,
-                                      "allgather ring step failed", &err)) continue;
+    uint8_t *buf = dist_tcp_stage_buf(st, pg, in, bytes, (size_t)p[0].off * es, true, &err);
+    if (!buf || !dist_ring_run(st, pg, p, buf, es, NULL, in->dtype, 0, deadline, "allgather ring step failed", &err)) {
         free(buf);
         return dist_fail_slot(st, out_slot, NULL, NULL);
     }
@@ -1849,8 +1837,8 @@ static uint8_t *dist_stage_slot_buf(const RtSlot *slot, uint8_t **stage_out, RtD
     return buf;
 }
 
-/* Keep grouped NCCL launch, drain and output ownership together. */
-static bool dist_a2av_nccl(RtState *st, RtDistGroup *pg, RtSlot *in, ncclDataType_t ndt, int64_t seq_num,
+/* Keep grouped NCCL launch, drain and output ownership together; noinline keeps its 16 KiB ops buffer off callers. */
+static RT_NOINLINE bool dist_a2av_nccl(RtState *st, RtDistGroup *pg, RtSlot *in, ncclDataType_t ndt, int64_t seq_num,
                            const DistA2avCtx *ctx, const int64_t *sp_pair, const int64_t *offs,
                            uint64_t *out_h, const DistErr *err) {
     int W = pg->world_size;
@@ -1888,7 +1876,7 @@ static bool dist_a2av_nccl(RtState *st, RtDistGroup *pg, RtSlot *in, ncclDataTyp
 }
 
 /* Unified core for variable-split AllToAllv (qmode < 0) and QComms (qmode >= 0). */
-static bool dist_a2av_core(RtState *st, int pg_id, int64_t seq_num, uint64_t in_h,
+static RT_NOINLINE bool dist_a2av_core(RtState *st, int pg_id, int64_t seq_num, uint64_t in_h,
                            int qmode, int64_t row_dim, int n_splits,
                            const int64_t *send_splits, const int64_t *recv_splits,
                            uint64_t *out_h, uint64_t *out_wire_bytes, DIST_ERRORS) {
@@ -1904,43 +1892,28 @@ static bool dist_a2av_core(RtState *st, int pg_id, int64_t seq_num, uint64_t in_
     const bool is_q = (qmode >= 0);
     const char *tag = is_q ? "all_to_all_v_quant" : "all_to_all_v";
     ncclDataType_t ndt = ncclFloat32;
-    bool has_p2p = !is_q && rt_dtype_to_nccl(in->dtype, &ndt) && g_nccl.ncclGroupStart &&
-                   g_nccl.ncclGroupEnd && g_nccl.ncclSend && g_nccl.ncclRecv;
-    W8cDistA2avReq req = { W, r, n_splits, (int64_t)in->dtype, in->numel, pg->is_nccl ? 1 : 0, has_p2p ? 1 : 0, qmode, row_dim };
-    int64_t pout[3] = {0};
-    int64_t pr0 = (!send_splits || !recv_splits)
-        ? -1
-        : w8c_dist_a2av_precheck(DIST_IN(req), is_q ? 0 : (int64_t)in->nbytes, (uint8_t *)pout, 24);
-    if (pr0 != 0 && pr0 != -5) {
-        const char *pre = (pr0 == -1) ? "invalid " : (pr0 == -3) ? "int8 " : (pr0 == -2 && !pg->is_nccl) ? "unsupported dtype for " : "";
-        const char *suf = (pr0 == -1) ? " world/splits"
-                        : (pr0 == -2) ? (pg->is_nccl ? " is supported on TCP process groups" : "")
-                        : (pr0 == -3) ? " requires row_dim >= 3"
-                                      : " packet size overflow";
-        return dist_err_fmt(err, "ERR_INVALID_ARG", "%s%s%s", pre, tag, suf);
-    }
-
     int64_t sp_pair[2 * RT_DIST_MAX_WORLD], offs[3 * RT_DIST_MAX_WORLD];
-    memcpy(sp_pair, send_splits, (size_t)W * sizeof(int64_t));
-    memcpy(sp_pair + W, recv_splits, (size_t)W * sizeof(int64_t));
-    size_t es = (pr0 == 0) ? (size_t)pout[0] : rt_dtype_size(in->dtype);
-    DistA2avCtx ctx = { W, r, (int64_t)es, in->numel, qmode, row_dim, 0, 0 };
-    int64_t prc = dist_as_a2av_plan(DIST_OUT(ctx), DIST_IN(sp_pair), DIST_OUT(offs));
-    if (prc != 0) {
-        static const char *const perrs[6] = {
-            "negative split", "splits not divisible by row_dim", "split sum overflow",
-            "send_splits sum != input numel", "self send_split != self recv_split", "wire payload overflow"
+    DistA2avCtx ctx = { .w = W, .r = r, .es = (int64_t)rt_dtype_size(in->dtype), .in_numel = in->numel, .qmode = qmode,
+                        .row_dim = row_dim, .dtype = in->dtype, .nccl = pg->is_nccl, .slot_bytes = (int64_t)in->nbytes,
+                        .p2p = !is_q && rt_dtype_to_nccl(in->dtype, &ndt) && g_nccl.ncclGroupStart && g_nccl.ncclGroupEnd &&
+                               g_nccl.ncclSend && g_nccl.ncclRecv };
+    int64_t rc = dist_as_a2av_prepare(DIST_OUT(ctx), (const uint8_t *)send_splits, n_splits * INT64_C(8),
+                                      (const uint8_t *)recv_splits, n_splits * INT64_C(8), DIST_OUT(sp_pair), DIST_OUT(offs));
+    if (rc < 0) {
+        static const char *const errs[17] = {
+            [1] = "%s: invalid world/splits", [2] = "%s: unsupported dtype", [3] = "%s: int8 requires row_dim >= 3",
+            [4] = "%s: packet size overflow", [5] = "NCCL P2P symbols or dtype unavailable for %s",
+            [6] = "%s is supported on TCP process groups", [11] = "%s: negative split",
+            [12] = "%s: splits not divisible by row_dim", [13] = "%s: split sum overflow",
+            [14] = "%s: send_splits sum != input numel", [15] = "%s: self send_split != self recv_split",
+            [16] = "%s: wire payload overflow"
         };
-        return dist_err_fmt(err, "ERR_INVALID_ARG", "%s: %s", tag,
-                            (prc <= -1 && prc >= -6) ? perrs[-prc - 1] : "plan error");
+        const char *fmt = (rc <= -1 && rc >= -16 && errs[-rc]) ? errs[-rc] : "%s: plan error";
+        return dist_err_fmt(err, rc == -5 ? "ERR_DIST_NCCL" : "ERR_INVALID_ARG", fmt, tag);
     }
-    if (pr0 == -5) return dist_err_fmt(err, "ERR_DIST_NCCL", "NCCL P2P symbols or dtype unavailable for %s", tag);
     const int64_t *send_off = offs, *recv_off = offs + W;
     int64_t *wire = offs + 2 * W;
-    size_t wire_pay = is_q ? (size_t)ctx.out_wire_bytes : in->nbytes;
-    if (is_q && w8c_dist_a2av_precheck(DIST_IN(req), (int64_t)wire_pay, (uint8_t *)pout, 24) != 0)
-        return dist_err_fmt(err, "ERR_INVALID_ARG", "%s packet size overflow", tag);
-    size_t hdr_bytes = (size_t)pout[1], cur_len = (size_t)pout[2];
+    size_t es = (size_t)ctx.es, hdr_bytes = (size_t)ctx.hdr, cur_len = (size_t)ctx.packet;
 
     if (!is_q && pg->is_nccl) {
         if (!dist_a2av_nccl(st, pg, in, ndt, seq_num, &ctx, sp_pair, offs, out_h, err)) return false;
@@ -2019,7 +1992,7 @@ fail:
     free(send_stage);
     free(recv_stage);
     if (!ok) return dist_fail_slot(st, out_slot, out_h, NULL);
-    if (out_wire_bytes) *out_wire_bytes = f32_quant ? (uint64_t)ctx.out_wire_bytes : (uint64_t)wire_pay;
+    if (out_wire_bytes) *out_wire_bytes = f32_quant ? (uint64_t)ctx.out_wire_bytes : (uint64_t)(cur_len - hdr_bytes);
     return true;
 }
 

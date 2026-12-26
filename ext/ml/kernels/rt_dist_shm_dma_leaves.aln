@@ -74,39 +74,26 @@
           (put-u64! out 16 b) (put-u64! out 24 mid) (put-u64! out 32 rs)
           (return (if (> route 6) 2 1)))))
 
-    ;; Map each upload/download to [SHM offset, input/output offset, source rank].
-    ;; The first 8 entries are uploads, the next 8 are downloads. W8C supplies RS subslot offsets.
-    (def dma_as_cap_moves ((req (slice u8)) (step (slice u8)) (out (slice u8 mut))) -> i64
-      (if (or (slice-null? req) (slice-null? step) (slice-null? out)
-              (< (len req) 80) (< (len step) 256) (< (len out) 384)) (return -1))
-      (let* ((mode i64 (load-u64 req 0)) (r i64 (load-u64 req 8)) (w i64 (load-u64 req 16))
-             (total i64 (load-u64 req 48)) (slot i64 (load-u64 step 0)) (off i64 (load-u64 step 8))
-             (size i64 (load-u64 step 16)) (count i64 (load-u64 step 24))
-             (base i64 (call-leaf dma_as_offset 9 r slot 0 0)) (i i64 0))
-        (if (or (< w 2) (> w 8) (u>= r w) (u> mode 2) (and (= mode 2) (!= w 2))
-                (!= count (- w 1)) (u>= slot 4) (<= size 0) (> size 2097152) (<= total 0)
-                (u>= off total) (> size (- total off)) (!= (umulh total w) 0) (< (* total w) 0))
-          (return -1))
-        (while (< i count)
-          (let* ((j i64 (* i 24)) (peer i64 (+ (+ r 1) i))
-                 (up i64 (load-u64 step (+ 128 (shl i 3)))) (dn i64 (load-u64 step (+ 192 (shl i 3)))))
-            (if (>= peer w) (set! peer (- peer w)))
-            (if (or (u> up (- 2097152 size)) (u> dn (- 2097152 size))) (return -1))
-            (if (or (= i 0) (= mode 1))
-              (progn
-                (put-u64! out j (+ base up))
-                (put-u64! out (+ j 8) (if (= mode 1) (+ (* peer total) off) off))
-                (put-u64! out (+ j 16) (if (= mode 1) peer r))))
-            (put-u64! out (+ 192 j) (+ (call-leaf dma_as_offset 9 peer slot 0 0) dn))
-            (put-u64! out (+ 200 j) (+ (* peer total) off))
-            (put-u64! out (+ 208 j) peer))
-          (set! i (+ i 1)))
-        (return (if (= mode 1) count 1))))
-
     ;; Collective routing query for rt_dma_cap_coll (72 bytes).
     (struct-layout DmaCollPlanIn
       (w i64) (kind i64) (dtype i64) (op_code i64) (ptr_or i64)
       (in_bytes i64) (out_bytes i64) (cfg_has_min i64) (cfg_min_bytes i64))
+
+    ;; One graph-safe program for dma_as_ops (120 bytes). chunk = configured chunk bytes, stage = VRAM staging,
+    ;; fbits = f32 reduction scale, dev = control page.
+    (struct-layout DmaRun
+      (kind i64) (w i64) (rank i64) (bytes i64) (chunk i64) (dev i64) (map i64) (src i64) (dst i64) (stage i64)
+      (seq i64) (tmo_ms i64) (op i64) (fbits i64) (bf16 i64))
+
+    ;; One context-parallel transfer for dma_as_cp_ops (112 bytes), with the channel's generations by value.
+    (struct-layout DmaCpRun
+      (op i64) (rank i64) (w i64) (kv_st i64) (dkv_st i64) (a0 i64) (a1 i64) (n i64) (dev i64) (map i64)
+      (gen0 i64) (gen1 i64) (dkv_seq i64) (dkv_job i64))
+
+    ;; One driver call (32 bytes), code = op | stream << 32. wait64/write64 use n as the value,
+    ;; and a wait covers the counter dev + 8q for every bit q of host. A launch uses dev
+    ;; as the function index, host as argument row | count << 8 and n as blocks | threads << 32. Stream 0 uploads, 1 downloads.
+    (struct-layout DmaOp (code i64) (dev i64) (host i64) (n i64))
 
     ;; Eligibility query for rt_dma_cap_ar_rmsnorm (72 bytes).
     (struct-layout DmaRmsCheckIn
@@ -159,17 +146,9 @@
         (return -2))
       (return 0))
 
-    ;; Plan the subslot and chunk count once before the graph forks. Avoid ceil-add overflow.
-    (def dma_as_pass_chunks ((mode i64) (w i64) (cfg i64) (bytes i64) (out (slice u8 mut))) -> i64
-      (if (or (slice-null? out) (u> mode 2) (< w 2) (> w 8) (< bytes 0) (u> cfg 2097152) (< (len out) 16)) (return -1))
-      (let* ((sub i64 (if (= mode 1) (bit-and (call-leaf ml_udiv64 2097152 (- w 1)) -4096) 2097152))
-             (ch i64 (call-leaf dma_as_cap_chunk_bytes cfg bytes sub)))
-        (put-u64! out 0 ch) (put-u64! out 8 sub)
-        (return (if (= bytes 0) 0 (+ 1 (call-leaf ml_udiv64 (- bytes 1) ch))))))
-
-    ;; Compute the worker's local result and all W sources together after W8C validates the chunk.
+    ;; Compute the worker's local result and all W sources together after dma_as_rs_work validates the chunk.
     ;; AR reads diagonal uploads, RS reads the owner's row. Return the number of elements to reduce.
-    (def dma_as_worker_span ((flags i64) (slot i64) (bytes i64) (out (slice u8 mut))) -> i64
+    (def- dma_worker_span ((flags i64) (slot i64) (bytes i64) (out (slice u8 mut))) -> i64
       (let* ((r i64 (bit-and flags 255)) (w i64 (bit-and (shr flags 8) 255))
              (ar i64 (bit-and (shr flags 16) 255)) (shift i64 (if (= (shr flags 24) 0) 2 1))
              (lo i64 0) (hi i64 bytes) (i i64 0))
@@ -403,10 +382,6 @@
           (set! j (+ j 1)))
         (return 1)))
 
-    ;; Verifies W 256-byte RtDmaCapRec entries match magic, rank == j, phase, and ok != 0; returns 1 ok / 0 fail.
-    (def dma_as_cap_recs_ok ((all (slice u8)) (w i64) (magic i64) (phase i64)) -> i64
-      (return (call-leaf dma_as_recs_ok all w magic phase)))
-
     ;; Full fail-closed Phase-1 DMA cap negotiation validation across W 256-byte RtDmaCapRec entries:
     ;; magic/rank/phase/ok, non-zero identical boot_id, all eligible, identical chunk_kb/zc_ctas/min_bytes/
     ;; force_local, non-zero PCI BDF & GPU UUID, and pairwise distinct GPU UUIDs & PCI BDFs.
@@ -510,3 +485,261 @@
                 (u> in_b 1048576) (!= (bit-and am 15) 0))
           (return 0))
         (return 1)))))
+
+;; Stream programs. C only executes the returned driver calls in order, one chunk at a time.
+(def xa-dma-ops-src ()
+  '(
+    ;; Append one driver call and return the next index. Callers bound i by the capacity checked at entry.
+    (def- dma_op ((ops (ptr u64 mut)) (i i64) (code i64) (dev i64) (host i64) (n i64)) -> i64
+      (let ((o i64 (shl i 2)))
+        (ptr-put-u64! ops o code) (ptr-put-u64! ops (+ o 1) dev)
+        (ptr-put-u64! ops (+ o 2) host) (ptr-put-u64! ops (+ o 3) n))
+      (return (+ i 1)))
+
+    ;; Write four kernel arguments starting at word o. Every launch owns a 17-word row.
+    (def- dma_args4 ((args (ptr u64 mut)) (o i64) (a i64) (b i64) (c i64) (d i64)) -> i64
+      (ptr-put-u64! args o a) (ptr-put-u64! args (+ o 1) b) (ptr-put-u64! args (+ o 2) c) (ptr-put-u64! args (+ o 3) d)
+      (return 0))
+
+    ;; Vectors of 16 bytes to 256-thread blocks, at least one and at most cap.
+    (def- dma_blocks ((nv i64) (cap i64)) -> i64
+      (let ((b i64 (shr (+ nv 255) 8)))
+        (return (if (> b cap) cap (if (= b 0) 1 b)))))
+
+    ;; One thread block per row for the local RMSNorm, between 1 and 108.
+    (def dma_as_row_blocks ((rows i64)) -> i64
+      (return (if (u> rows 108) 108 (if (= rows 0) 1 rows))))
+
+    ;; Watchdog nanoseconds: 60 s by default and never above 30 days.
+    (def dma_as_tmo_ns ((ms i64)) -> i64
+      (if (<= ms 0) (return 60000000000))
+      (return (* (if (> ms 2592000000) 2592000000 ms) 1000000)))
+
+    ;; Graph-safe AG (kind 0), RS (1) and two-rank AR (2) chunk k. Kernels: 0 wait slot, 1 signal up, 2 wait up,
+    ;; 3 signal down, 4/5 reduce BF16/F32 and signal down, 6 copy. Reductions use one subslot per source.
+    ;; Argument row 0 serves the slot wait and both signals (its prefix), row 1 the upload wait.
+    (def- dma_cap_ops ((in (slice u8)) (k i64) (ops (ptr u64 mut)) (args (ptr u64 mut))) -> i64
+      (let* ((mode i64 (field-get DmaRun kind in 0)) (w i64 (field-get DmaRun w in 0))
+             (r i64 (field-get DmaRun rank in 0)) (total i64 (field-get DmaRun bytes in 0))
+             (dev i64 (field-get DmaRun dev in 0)) (map i64 (field-get DmaRun map in 0))
+             (src i64 (field-get DmaRun src in 0)) (dst i64 (field-get DmaRun dst in 0))
+             (stage i64 (field-get DmaRun stage in 0)) (seq i64 (field-get DmaRun seq in 0))
+             (cfg i64 (field-get DmaRun chunk in 0)) (tmo i64 (call-leaf dma_as_tmo_ns (field-get DmaRun tmo_ms in 0)))
+             (rs i64 (if (= mode 1) 1 0)) (slot i64 (bit-and k 3)) (i i64 0) (j i64 1) (row i64 2) (p i64 r)
+             (sub i64 2097152) (ch i64 0) (own i64 0) (from i64 0) (dn i64 0)
+             (base i64 (+ map (call-leaf dma_as_offset 9 0 slot 0 0))) (off i64 0) (n i64 0) (nv i64 0) (blk i64 0))
+        (if (= k 0)
+          (progn
+            (if (= rs 1) (set! sub (bit-and (call-leaf ml_udiv64 2097152 (- w 1)) -4096)))
+            (set! ch (call-leaf dma_as_cap_chunk_bytes cfg total sub))
+            (ptr-put-u64! args 8 ch) (ptr-put-u64! args 9 sub))
+          (progn (set! ch (ptr-load-u64 args 8)) (set! sub (ptr-load-u64 args 9))))
+        (if (or (u> cfg 2097152) (and (= mode 2) (!= w 2)) (<= ch 0) (> ch 2097152) (u> sub 2097152) (!= (umulh k ch) 0)
+                (< (* k ch) 0) (!= (umulh total w) 0) (< (* total w) 0)) (return -1))
+        (set! off (* k ch))
+        (if (>= off total) (return 0))
+        (set! n (if (< (- total off) ch) (- total off) ch))
+        (set! nv (shr n 4))
+        (if (= k 0)
+          (progn
+            (call-leaf dma_args4 args 0 dev seq slot r)
+            (call-leaf dma_args4 args 4 w tmo 0 0)
+            ;; An in-place pair must also wait for its own upload before overwriting the input.
+            (call-leaf dma_args4 args 17 dev seq slot w)
+            (call-leaf dma_args4 args 21 (if (and (= mode 2) (= src dst)) w r) tmo 0 0)
+            (if (!= mode 0)
+              (progn
+                (if (< w 8) (progn (call-leaf dma_args4 args 34 0 0 0 0) (call-leaf dma_args4 args 38 0 0 0 0)))
+                (call-leaf dma_args4 args 42 0 0 w (field-get DmaRun op in 0))
+                (call-leaf dma_args4 args 46 (field-get DmaRun fbits in 0) dev seq slot)
+                (ptr-put-u64! args 50 r))))
+          (progn
+            (ptr-put-u64! args 2 slot)
+            (ptr-put-u64! args 19 slot)))
+        (set! i (call-leaf dma_op ops i 4 0 1536 4294967297))
+        ;; Ranks are four 2 MiB slots apart. RS packs one subslot per peer in rank order, skipping the owner.
+        (if (= rs 1)
+          (progn
+            (set! own (+ (+ base (shl r 23)) (* r sub)))
+            (set! from (+ src (+ (* r total) off)))
+            (while (< j w)
+              (set! p (+ p 1))
+              (set! from (+ from total))
+              (if (= p w) (progn (set! p 0) (set! from (+ src off)) (set! own (+ base (shl r 23)))))
+              (let ((o i64 (* i 4)))
+                (ptr-put-u64! ops o 2) (ptr-put-u64! ops (+ o 1) from)
+                (ptr-put-u64! ops (+ o 2) own) (ptr-put-u64! ops (+ o 3) n))
+              (set! i (+ i 1))
+              (set! own (+ own sub))
+              (set! j (+ j 1))))
+          (set! i (call-leaf dma_op ops i 2 (+ src off) (+ base (shl r 23)) n)))
+        (set! i (call-leaf dma_op ops i 4 1 1024 4294967297))
+        (set! i (call-leaf dma_op ops i 4294967300 2 1537 4294967297))
+        (if (= mode 0)
+          (progn
+            (if (and (= k 0) (!= (+ dst (* r total)) src) (u>= total 16))
+              (progn
+                (call-leaf dma_args4 args 34 src (+ dst (* r total)) (shr total 4) seq)
+                (set! i (call-leaf dma_op ops i 4294967300 6 1026 (+ (call-leaf dma_blocks (shr total 4) 128) 1099511627776)))
+                (set! row 3)))
+            (set! blk (+ (call-leaf dma_blocks nv 128) 1099511627776)))
+          (ptr-put-u64! args (+ 34 r) (+ src (+ (if (= rs 1) (* r total) 0) off))))
+        (set! j 1)
+        (set! dn (* r sub))
+        (while (< j w)
+          (set! p (if (>= (+ r j) w) (- (+ r j) w) (+ r j)))
+          (if (= mode 0)
+            (progn
+              (set! i (call-leaf dma_op ops i 4294967299 stage (+ base (shl p 23)) n))
+              (if (> nv 0)
+                (progn
+                  (call-leaf dma_args4 args (* row 17) stage (+ dst (+ (* p total) off)) nv seq)
+                  (set! i (call-leaf dma_op ops i 4294967300 6 (+ row 1024) blk))
+                  (set! row (+ row 1)))))
+            (let ((o i64 (* i 4)) (to i64 stage) (at_peer i64 (+ base (shl p 23))))
+              (if (= rs 1)
+                (progn
+                  (set! to (+ stage (* (if (< p r) p (- p 1)) sub)))
+                  (set! at_peer (+ at_peer (if (< r p) dn (- dn sub))))))
+              (ptr-put-u64! ops o 4294967299) (ptr-put-u64! ops (+ o 1) to)
+              (ptr-put-u64! ops (+ o 2) at_peer) (ptr-put-u64! ops (+ o 3) n)
+              (set! i (+ i 1))
+              ;; Staging addresses are the same for every chunk.
+              (if (= k 0) (ptr-put-u64! args (+ 34 p) to))))
+          (set! j (+ j 1)))
+        (if (or (= mode 0) (= nv 0))
+          (set! i (call-leaf dma_op ops i 4294967300 3 1024 4294967297))
+          (progn
+            (ptr-put-u64! args 42 (+ dst off))
+            (ptr-put-u64! args 43 nv)
+            (ptr-put-u64! args 49 slot)
+            (set! i (call-leaf dma_op ops i 4294967300 (if (!= (field-get DmaRun bf16 in 0) 0) 4 5) 4354
+                               (+ (call-leaf dma_blocks nv 216) 1099511627776)))))
+        (return (if (= n (- total off)) (+ i 256) i))))
+
+    ;; Driver calls for chunk k of one graph-safe program: count, plus 256 on the last chunk. 0 = past the end,
+    ;; -1 = bad request. Needs room for 20 calls and 10 rows of 17 kernel arguments. Chunk 0 writes the arguments
+    ;; that later chunks reuse, so one caller must run a program in order with the same argument buffer.
+    (def dma_as_ops ((in (slice u8)) (k i64) (ops (ptr u64 mut)) (ops_len i64) (args (ptr u64 mut)) (args_len i64)) -> i64
+      (if (or (slice-null? in) (ptr-null? ops) (ptr-null? args) (< (len in) (sizeof DmaRun))
+              (< ops_len 640) (< args_len 1360) (< k 0)) (return -1))
+      (let ((kind i64 (field-get DmaRun kind in 0)) (w i64 (field-get DmaRun w in 0)))
+        (if (or (u> kind 2) (< (field-get DmaRun bytes in 0) 0) (< w 2) (> w 8) (u>= (field-get DmaRun rank in 0) w))
+          (return -1))
+        (return (call-leaf dma_cap_ops in k ops args))))
+
+    ;; Driver calls for one context-parallel op: 0 = KV put, 1 = KV get, 2 = KV done, 3 = dKV put, 4 = dKV get.
+    ;; -1 = bad request (checked before any tensor), -(16 + i) = bad tensor i.
+    ;; Each 24-byte tensor is [device pointer, bytes, 1 = live CUDA slot | 2 = F32].
+    (def dma_as_cp_ops ((in (slice u8)) (tens (slice u8)) (ops (ptr u64 mut)) (ops_len i64)) -> i64
+      (if (or (slice-null? in) (ptr-null? ops) (< (len in) (sizeof DmaCpRun)) (< ops_len 384) (< (len tens) 0))
+        (return -1))
+      (let* ((op i64 (field-get DmaCpRun op in 0)) (r i64 (field-get DmaCpRun rank in 0)) (w i64 (field-get DmaCpRun w in 0))
+             (kv i64 (field-get DmaCpRun kv_st in 0)) (dkv i64 (field-get DmaCpRun dkv_st in 0))
+             (a0 i64 (field-get DmaCpRun a0 in 0)) (a1 i64 (field-get DmaCpRun a1 in 0)) (n i64 (field-get DmaCpRun n in 0))
+             (dev i64 (field-get DmaCpRun dev in 0)) (map i64 (field-get DmaCpRun map in 0))
+             (gen i64 0) (put i64 (if (or (= op 0) (= op 3)) 1 0)) (s i64 (if (= put 1) 0 1))
+             (stride i64 (if (>= op 3) dkv kv)) (i i64 0) (j i64 0) (off i64 0) (sl i64 0))
+        (if (or (u> op 4) (< w 2) (> w 8) (u>= r w) (u> kv 17179869184) (u> dkv 17179869184)) (return -1))
+        (if (and (<= op 2) (u> a0 1)) (return -1))
+        (set! gen (load-u64 in (+ 80 (shl (if (<= op 2) a0 (- op 1)) 3))))
+        (if (or (< gen 0) (= gen 9223372036854775807) (and (= gen 0) (= put 0))) (return -1))
+        (if (= op 2) (return (call-leaf dma_op ops 0 4294967297 (+ (+ dev 576) (shl (+ (shl a0 3) r) 3)) 0 gen)))
+        (if (or (< n 1) (> n 4) (and (= op 1) (u>= a1 w)) (and (>= op 3) (!= n 2) (!= n 4))) (return -1))
+        (if (and (= op 3) (or (u>= a0 w) (= a0 r) (< a1 1) (>= a1 w) (and (< r a0) (!= n 4)))) (return -1))
+        (if (or (slice-null? tens) (< (len tens) (* n 24))) (return -1))
+        ;; Waits: a producer needs its slot drained, a consumer needs the matching generation.
+        (if (= op 0)
+          (progn
+            (if (> gen 0)
+              (set! i (call-leaf dma_op ops i 0 (+ (+ dev 576) (shl a0 6)) (bit-xor (- (shl 1 w) 1) (shl 1 r)) gen)))
+            (set! map (+ map (call-leaf dma_as_offset 6 kv r a0 0)))))
+        (if (= op 1)
+          (progn
+            (set! i (call-leaf dma_op ops i 4294967296 (+ (+ dev 448) (shl (+ (shl a0 3) a1) 3)) 1 gen))
+            (set! map (+ map (call-leaf dma_as_offset 6 kv a1 a0 0)))))
+        (if (= op 3)
+          (progn
+            (set! sl (bit-and (+ gen 1) 1))
+            (if (> gen 1)
+              (set! i (call-leaf dma_op ops i 0 (+ (+ dev 832) (shl (+ (shl sl 3) a0) 3)) 1 (- gen 1))))
+            (set! map (+ map (call-leaf dma_as_offset 7 w kv dkv (bit-or a0 (shl sl 16)))))))
+        (if (= op 4)
+          (progn
+            (set! i (call-leaf dma_op ops i 4294967296 (+ (+ dev 960) (shl r 3)) 1 gen))
+            (set! map (+ map (call-leaf dma_as_offset 8 w kv dkv r)))))
+        (while (< j n)
+          (let* ((o i64 (* j 24)) (nb i64 (load-u64 tens (+ o 8))) (fl i64 (load-u64 tens (+ o 16))))
+            (if (or (= (bit-and fl 1) 0) (and (>= op 3) (= (bit-and fl 2) 0)) (< nb 0) (> nb (- stride off)))
+              (return (- -16 j)))
+            (set! i (call-leaf dma_op ops i (+ (if (= put 1) 2 3) (shl s 32)) (load-u64 tens o) (+ map off) nb))
+            (set! off (+ off nb)))
+          (set! j (+ j 1)))
+        (if (= op 0)
+          (return (call-leaf dma_op ops i 1 (+ (+ dev 448) (shl (+ (shl a0 3) r) 3)) 0 (+ gen 1))))
+        (if (= op 3)
+          (return (call-leaf dma_op ops i 1 (+ (+ dev 704) (shl (+ (shl sl 3) a0) 3)) 0 (+ gen 1))))
+        (if (= op 4) (return (call-leaf dma_op ops i 4294967297 (+ (+ dev 1024) (shl r 3)) 0 gen)))
+        (return i)))
+
+    ;; Background reducer programs. Offsets are relative to the control page (wait, store) or the segment (memory).
+    ;; op 0 = wait for dev + 8q >= n for every bit q of host, 1 = release-store n at dev, 2 = reduce n elements of every source into host,
+    ;; 3 = accumulate n F32 from host into dev (s = overwrite), 4 = clear n bytes at dev.
+
+    ;; RS/AR job chunk k: 0 past the last chunk, -1 on a bad job. rw = rank | w << 8. last and ar hold each
+    ;; slot's previous generation and mode. A shared output on either side of reuse needs every downloader.
+    (def dma_as_rs_work ((job (slice u8)) (k i64) (rw i64) (last (slice u8 mut)) (ar (slice u8 mut))
+                         (ops (ptr u64 mut)) (ops_len i64) (srcs (slice u8 mut))) -> i64
+      (if (or (slice-null? job) (slice-null? last) (slice-null? ar) (slice-null? srcs)
+              (< (len job) 48) (< (len last) 64) (< (len ar) 8) (ptr-null? ops) (< ops_len 256) (< (len srcs) 72) (< k 0) (u> rw 65535))
+        (return -1))
+      (let* ((r i64 (bit-and rw 255)) (w i64 (shr rw 8)) (nch i64 (load-u64 job 8)) (total i64 (load-u64 job 16))
+             (ch i64 (load-u64 job 24)) (mode i64 (load-u32 job 32)) (bf i64 (at job 36))
+             (g i64 (+ (load-u64 job 0) k)) (off i64 0) (n i64 0) (slot i64 0) (prev i64 0) (all i64 (- (shl 1 w) 1))
+             (count i64 0) (i i64 0))
+        (if (or (< w 2) (> w 8) (>= r w) (> mode 2) (> bf 1) (< nch 0) (< total 0) (<= ch 0) (> ch 1048576)
+                (< (load-u64 job 0) 1) (< g 1) (!= (umulh k ch) 0)) (return -1))
+        (if (>= k nch) (return 0))
+        (set! off (* k ch))
+        (if (or (< off 0) (>= off total)) (return -1))
+        (set! n (if (< (- total off) ch) (- total off) ch))
+        (set! slot (bit-and (- g 1) 7))
+        (set! count (call-leaf dma_worker_span (bit-or (bit-or r (shl w 8)) (bit-or (shl mode 16) (shl bf 24))) slot n srcs))
+        (if (< count 0) (return -1))
+        (set! i (call-leaf dma_op ops i 0 128 all g))
+        (set! prev (load-u64 last (shl slot 3)))
+        (if (!= prev -1)
+          (set! i (call-leaf dma_op ops i 0 256 (if (or (!= mode 0) (!= (at ar slot) 0)) all (shl 1 r)) prev)))
+        (if (> count 0) (set! i (call-leaf dma_op ops i 2 0 (load-u64 srcs 64) count)))
+        (put-u64! last (shl slot 3) g)
+        (put! ar slot (if (!= mode 0) 1 0))
+        (if (= mode 0) (set! i (call-leaf dma_op ops i 1 (+ 384 (shl r 3)) 0 g)))
+        (set! i (call-leaf dma_op ops i 1 (+ 192 (shl r 3)) 0 g))
+        (set! i (call-leaf dma_op ops i 0 192 all g))
+        (if (!= mode 0) (set! i (call-leaf dma_op ops i 1 (+ 384 (shl r 3)) 0 g)))
+        (return (call-leaf dma_op ops i 1 (+ 320 (shl r 3)) 0 (+ g 8)))))
+
+    ;; dKV job step k + 1: 0 past the last step, -1 on a bad job. The first step waits for the previous layer's
+    ;; download, the last publishes the result. Every sender adds the first half, senders below rank the second.
+    (def dma_as_cp_work ((job (slice u8)) (k i64) (rw i64) (kv i64) (dkv i64) (ops (ptr u64 mut)) (ops_len i64)) -> i64
+      (if (or (slice-null? job) (< (len job) 40) (ptr-null? ops) (< ops_len 224) (< k 0) (u> rw 65535) (u> kv 17179869184) (u> dkv 17179869184))
+        (return -1))
+      (let* ((r i64 (bit-and rw 255)) (w i64 (shr rw 8)) (gen i64 (load-u64 job 0)) (steps i64 (load-u32 job 8))
+             (u i64 (load-u64 job 16)) (base i64 (load-u64 job 24)) (s i64 (+ k 1)) (first i64 (- w r)) (i i64 0))
+        (if (or (< w 2) (> w 8) (>= r w) (< steps 1) (>= steps w) (< gen 1) (<= u 0) (> u (shr dkv 4))
+                (< base 0) (> base 9223372036854775799)) (return -1))
+        (if (>= k steps) (return 0))
+        (let* ((want i64 (+ base s)) (sl i64 (bit-and want 1)) (ctl i64 (+ 704 (shl (+ (shl sl 3) r) 3)))
+               (acc i64 (call-leaf dma_as_offset 8 w kv dkv r)) (half i64 (shl u 3))
+               (src i64 (call-leaf dma_as_offset 7 w kv dkv (bit-or r (shl sl 16)))))
+          (if (and (= k 0) (> gen 1)) (set! i (call-leaf dma_op ops i 0 (+ 1024 (shl r 3)) 1 (- gen 1))))
+          (set! i (call-leaf dma_op ops i 0 ctl 1 want))
+          (set! i (call-leaf dma_op ops i (+ 3 (shl (if (= k 0) 1 0) 32)) acc src (shl u 1)))
+          (if (>= s first)
+            (set! i (call-leaf dma_op ops i (+ 3 (shl (if (= s first) 1 0) 32)) (+ acc half) (+ src half) (shl u 1))))
+          (set! i (call-leaf dma_op ops i 1 (+ ctl 128) 0 want))
+          (if (= s steps)
+            (progn
+              (if (and (> r 0) (< steps first)) (set! i (call-leaf dma_op ops i 4 (+ acc half) 0 half)))
+              (set! i (call-leaf dma_op ops i 1 (+ 960 (shl r 3)) 0 gen))))
+          (return i))))))

@@ -121,9 +121,9 @@
       "}"
       "int32_t c6a_shm_name_ok(const char *nm, const char *pfx) { return rt_dma_shm_name_ok(nm, pfx) ? 1 : 0; }"
       "int32_t c6a_shm_create_sized(const char *nm, uint64_t bytes, uint64_t pre, uint8_t *linked) {"
-      "  bool l = false; bool ok = rt_dma_shm_create_sized(nm, (size_t)bytes, (size_t)pre, &l); *linked = l ? 1u : 0u; return ok ? 1 : 0;"
+      "  bool l = false; bool ok = rt_dma_shm_name_ok(nm, \"/alien-\") && rt_dist_shm_create_sized(nm, (size_t)bytes, (size_t)pre, &l, NULL); *linked = l ? 1u : 0u; return ok ? 1 : 0;"
       "}"
-      "int32_t c6a_shm_open_verified(const char *nm, const char *pfx, uint64_t bytes) { return (int32_t)rt_dma_shm_open_verified(nm, pfx, (size_t)bytes); }")
+      "int32_t c6a_shm_open_verified(const char *nm, const char *pfx, uint64_t bytes) { return rt_dma_shm_name_ok(nm, pfx) ? (int32_t)rt_dist_shm_open_verified(nm, (size_t)bytes, 0) : -1; }")
     "\n"))
 
 ;; Shim forwarders for the DMA pool, host-reduce channel, and CPU-affinity probes.

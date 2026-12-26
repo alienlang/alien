@@ -2,10 +2,10 @@
 ;;; for ext/ml/rt_dist_shm_dma.h (prefix w8c_dma_*).
 ;;;
 ;;; Strictly complements existing Wave 2H dma_as_* leaves (zero duplicate exports):
-;;; implements RPC verb/arg parsing, AG/RS/AR/CP chunk & ctl-offset planners, RS/CP
-;;; job & worker step planners, RtDmaRec / RtDmaCapRec encoders, PCI-BDF & env flag
-;;; decoding, UUID-based P2P NVLink peer matching, CUDA Graph DMA validation, and
-;;; capture-safe emit step & grid planners.
+;;; implements RPC verb/arg parsing, AG/RS/AR chunk planners, RS/CP
+;;; job encoders, RtDmaRec / RtDmaCapRec encoders, PCI-BDF & env flag
+;;; decoding, UUID-based P2P NVLink peer matching and CUDA Graph DMA validation.
+;;; Graph-safe and CP driver-call programs live in rt_dist_shm_dma_leaves.aln (dma_as_ops, dma_as_cp_ops).
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--prelude rt_w3_common_leaves.aln
 ;;; --strict-unpriv --verify-ir --visibility hidden).
 ;; @fs-prelude: span
@@ -41,21 +41,6 @@
     (struct-layout W8cDmaCpJob
       (gen u64) (n_steps u32) (p0 u32) (unit_elems u64) (base_step_seq u64) (timeout_ms u64))
 
-    ;; CP transfer plan input (80 bytes, 10 x i64).
-    (struct-layout W8cDmaCpIn
-      (op_kind i64) (rank i64) (w i64) (stride i64) (cur_gen i64)
-      (arg0 i64) (arg1 i64) (n i64) (kv_st i64) (dkv_st i64))
-
-    ;; CP transfer plan output (144 bytes, 18 x i64; SHM offset resolved via W2H dma_as_offset from shm_rank/ctl_slot).
-    (struct-layout W8cDmaCpPlan
-      (next_gen i64) (wait_ctl_off i64) (sig_ctl_off i64) (wait_val i64) (sig_val i64)
-      (need_wait i64) (wait_all_peers i64) (shm_rank i64) (n i64) (ctl_slot i64)
-      (o0 i64) (o1 i64) (o2 i64) (o3 i64) (l0 i64) (l1 i64) (l2 i64) (l3 i64))
-
-    ;; CP worker step output (48 bytes, 6 x i64; SHM offsets resolved via W2H dma_as_offset).
-    (struct-layout W8cDmaCpWork
-      (want i64) (slot i64) (sender i64) (do_second i64) (ctl_up_off i64) (ctl_dn_off i64))
-
     ;; DMA cap PCI BDF & env flag decode output (48 bytes, 6 x i64).
     (struct-layout W8cDmaCapPciOut
       (cap_off i64) (single_hw_q i64) (force i64) (pci_bdf i64) (eligible i64) (pad0 i64))
@@ -68,23 +53,7 @@
 
     ;; DMA cap graph validation entry per pg_id (32 bytes, 4 x i64).
     (struct-layout W8cDmaCapGEnt
-      (g_gen i64) (c_state i64) (c_gen i64) (flags i64))
-
-    ;; DMA cap emit step input (80 bytes, 10 x i64).
-    (struct-layout W8cDmaCapStepIn
-      (mode i64) (rank i64) (w i64) (k i64) (ch i64)
-      (max_sub i64) (total_b i64) (in_ptr i64) (out_ptr i64) (dev_stage i64))
-
-    ;; DMA cap emit step output (256 bytes, 32 x i64).
-    (struct-layout W8cDmaCapStepOut
-      (slot i64) (off i64) (clen i64) (n_steps i64) (peer0 i64) (pad0 i64) (pad1 i64) (pad2 i64)
-      (pr0 i64) (pr1 i64) (pr2 i64) (pr3 i64) (pr4 i64) (pr5 i64) (pr6 i64) (pr7 i64)
-      (u0 i64) (u1 i64) (u2 i64) (u3 i64) (u4 i64) (u5 i64) (u6 i64) (u7 i64)
-      (d0 i64) (d1 i64) (d2 i64) (d3 i64) (d4 i64) (d5 i64) (d6 i64) (d7 i64))
-
-    ;; DMA cap grid/launch params output (48 bytes, 6 x i64; zc_base via W2H dma_as_offset).
-    (struct-layout W8cDmaCapGridOut
-      (nv i64) (blocks i64) (threads i64) (tmo_ns i64) (seq_off i64) (pad0 i64))))
+      (g_gen i64) (c_state i64) (c_gen i64) (flags i64))))
 
 ;; Private integer parsing, span slicing, and byte-copy helpers.
 (def xa-w8c-dma-priv-src ()
@@ -414,91 +383,9 @@
               (field-put! W8cDmaRsStep wait_all_dn out 0 (if (or (!= ar_m 0) (!= par 0)) 1 0))
               (return 0))))))))
 
-;; Context-Parallel (CP) KV/dKV op planner, job init, and worker step.
+;; Context-Parallel (CP) dKV job init.
 (def xa-w8c-dma-cp-src ()
   '(
-    ;; Unified validator & planner for CP ops: 0=KV_PUT, 1=KV_GET, 2=KV_DONE, 3=DKV_PUT, 4=DKV_GET.
-    (def w8c_dma_cp_plan_op ((in (slice u8)) (slot_lens (slice u8)) (out (slice u8 mut))) -> i64
-      (if (or (< (len in) (sizeof W8cDmaCpIn)) (< (len out) (sizeof W8cDmaCpPlan)) (< (len slot_lens) 0)) (return -1))
-      (let ((zi i64 0)) (while (< zi 144) (put-u64! out zi 0) (set! zi (+ zi 8))))
-      (let* ((op i64 (field-get W8cDmaCpIn op_kind in 0))
-             (rk i64 (field-get W8cDmaCpIn rank in 0))
-             (w i64 (field-get W8cDmaCpIn w in 0))
-             (stride i64 (field-get W8cDmaCpIn stride in 0))
-             (cgen i64 (field-get W8cDmaCpIn cur_gen in 0))
-             (a0 i64 (field-get W8cDmaCpIn arg0 in 0))
-             (a1 i64 (field-get W8cDmaCpIn arg1 in 0))
-             (n i64 (field-get W8cDmaCpIn n in 0))
-             (kv_st i64 (field-get W8cDmaCpIn kv_st in 0))
-             (dkv_st i64 (field-get W8cDmaCpIn dkv_st in 0)))
-        (if (or (< op 0) (> op 4) (< w 2) (> w 8) (< rk 0) (>= rk w) (< cgen 0) (>= cgen 9223372036854775807)
-                (< stride 0) (u> kv_st 17179869184) (u> dkv_st 17179869184))
-          (return -1))
-        (if (= op 2)
-          (progn
-            (if (or (< a0 0) (> a0 1) (= cgen 0)) (return -1))
-            (field-put! W8cDmaCpPlan sig_ctl_off out 0 (+ 576 (shl (+ (shl a0 3) rk) 3)))
-            (field-put! W8cDmaCpPlan sig_val out 0 cgen)
-            (return 0)))
-        (if (or (< n 1) (> n 4) (< (len slot_lens) (shl n 3))) (return -1))
-        (if (and (or (= op 0) (= op 1)) (or (< a0 0) (> a0 1))) (return -1))
-        (if (and (= op 1) (or (< a1 0) (>= a1 w) (= cgen 0))) (return -1))
-        (if (and (= op 3) (or (and (!= n 2) (!= n 4)) (< a0 0) (>= a0 w) (= a0 rk)
-                              (< a1 1) (>= a1 w) (and (< rk a0) (!= n 4)))) (return -1))
-        (if (and (= op 4) (or (and (!= n 2) (!= n 4)) (= cgen 0))) (return -1))
-        (let ((off i64 0) (i i64 0))
-          (while (< i n)
-            (let ((nb i64 (load-u64 slot_lens (shl i 3))))
-              (if (or (< nb 0) (> nb (- stride off))) (return -2))
-              (put-u64! out (+ 80 (shl i 3)) off)
-              (put-u64! out (+ 112 (shl i 3)) nb)
-              (set! off (+ off nb)))
-            (set! i (+ i 1))))
-        (field-put! W8cDmaCpPlan n out 0 n)
-        (if (= op 0)
-          (let ((ng i64 (+ cgen 1)))
-            (field-put! W8cDmaCpPlan next_gen out 0 ng)
-            (field-put! W8cDmaCpPlan wait_ctl_off out 0 (+ 576 (shl a0 6)))
-            (field-put! W8cDmaCpPlan sig_ctl_off out 0 (+ 448 (shl (+ (shl a0 3) rk) 3)))
-            (field-put! W8cDmaCpPlan wait_val out 0 cgen)
-            (field-put! W8cDmaCpPlan sig_val out 0 ng)
-            (field-put! W8cDmaCpPlan need_wait out 0 (if (> ng 1) 1 0))
-            (field-put! W8cDmaCpPlan wait_all_peers out 0 1)
-            (field-put! W8cDmaCpPlan shm_rank out 0 rk)
-            (field-put! W8cDmaCpPlan ctl_slot out 0 a0)
-            (return 0)))
-        (if (= op 1)
-          (progn
-            (field-put! W8cDmaCpPlan next_gen out 0 cgen)
-            (field-put! W8cDmaCpPlan wait_ctl_off out 0 (+ 448 (shl (+ (shl a0 3) a1) 3)))
-            (field-put! W8cDmaCpPlan wait_val out 0 cgen)
-            (field-put! W8cDmaCpPlan need_wait out 0 1)
-            (field-put! W8cDmaCpPlan wait_all_peers out 0 0)
-            (field-put! W8cDmaCpPlan shm_rank out 0 a1)
-            (field-put! W8cDmaCpPlan ctl_slot out 0 a0)
-            (return 0)))
-        (if (= op 3)
-          (let* ((seq i64 (+ cgen 1)) (sl i64 (bit-and seq 1)))
-            (field-put! W8cDmaCpPlan next_gen out 0 seq)
-            (field-put! W8cDmaCpPlan ctl_slot out 0 sl)
-            (field-put! W8cDmaCpPlan wait_ctl_off out 0 (+ 832 (shl (+ (shl sl 3) a0) 3)))
-            (field-put! W8cDmaCpPlan sig_ctl_off out 0 (+ 704 (shl (+ (shl sl 3) a0) 3)))
-            (field-put! W8cDmaCpPlan wait_val out 0 (if (> seq 2) (- seq 2) 0))
-            (field-put! W8cDmaCpPlan sig_val out 0 seq)
-            (field-put! W8cDmaCpPlan need_wait out 0 (if (> seq 2) 1 0))
-            (field-put! W8cDmaCpPlan wait_all_peers out 0 0)
-            (field-put! W8cDmaCpPlan shm_rank out 0 a0)
-            (return 0)))
-        (field-put! W8cDmaCpPlan next_gen out 0 cgen)
-        (field-put! W8cDmaCpPlan wait_ctl_off out 0 (+ 960 (shl rk 3)))
-        (field-put! W8cDmaCpPlan sig_ctl_off out 0 (+ 1024 (shl rk 3)))
-        (field-put! W8cDmaCpPlan wait_val out 0 cgen)
-        (field-put! W8cDmaCpPlan sig_val out 0 cgen)
-        (field-put! W8cDmaCpPlan need_wait out 0 1)
-        (field-put! W8cDmaCpPlan wait_all_peers out 0 0)
-        (field-put! W8cDmaCpPlan shm_rank out 0 rk)
-        (return 0)))
-
     ;; Validates SHM_CP_DKV_START and fills 40B RtDmaCpJob (full 64-bit cur_gen); w_ns_tmo = w | (n_steps << 8) | (tmo_ms << 16).
     (def w8c_dma_cp_dkv_job_init ((w_ns_tmo i64) (unit_elems i64) (dkv_stride i64) (cur_gen i64)
                                   (base_seq i64) (job (slice u8 mut))) -> i64
@@ -517,29 +404,6 @@
           (field-put! W8cDmaCpJob unit_elems job 0 unit_elems)
           (field-put! W8cDmaCpJob base_step_seq job 0 base_seq)
           (field-put! W8cDmaCpJob timeout_ms job 0 (if (> tmo 0) tmo 60000))
-          (return 0))))
-
-    ;; Plans CP dKV worker step s (1..n_steps) into 48B W8cDmaCpWork; rk_w_s = rank | (w << 8) | (s << 16).
-    (def w8c_dma_cp_worker_step ((base_seq i64) (rk_w_s i64) (kv_st i64) (dkv_st i64)
-                                 (out (slice u8 mut))) -> i64
-      (let ((rk i64 (bit-and rk_w_s 255))
-            (w i64 (bit-and (shr rk_w_s 8) 255))
-            (s i64 (bit-and (shr rk_w_s 16) 255)))
-        (if (or (< (len out) (sizeof W8cDmaCpWork)) (!= (shr rk_w_s 24) 0)
-                (< w 2) (> w 8) (< rk 0) (>= rk w) (< s 1) (>= s w)
-                (< base_seq 0) (> base_seq (- 9223372036854775807 8))
-                (u> kv_st 17179869184) (u> dkv_st 17179869184))
-          (return -1))
-        (let* ((want i64 (+ base_seq s))
-               (sl i64 (bit-and want 1))
-               (rs i64 (+ rk s))
-               (sender i64 (if (>= rs w) (- rs w) rs)))
-          (field-put! W8cDmaCpWork want out 0 want)
-          (field-put! W8cDmaCpWork slot out 0 sl)
-          (field-put! W8cDmaCpWork sender out 0 sender)
-          (field-put! W8cDmaCpWork do_second out 0 (if (< sender rk) 1 0))
-          (field-put! W8cDmaCpWork ctl_up_off out 0 (+ 704 (shl (+ (shl sl 3) rk) 3)))
-          (field-put! W8cDmaCpWork ctl_dn_off out 0 (+ 832 (shl (+ (shl sl 3) rk) 3)))
           (return 0))))))
 
 ;; DMA record builders and PCI-BDF / env-flag decoder.
@@ -559,35 +423,29 @@
       (call-leaf w8c_dma_copy_cstr64 rec 32 shm_name)
       (return 0))
 
-    ;; Decodes 3 env strings [cap, mc, force] via spans + pci[dom,bus,dev,sm_ok] + extra_ok_mask into 48B W8cDmaCapPciOut.
-    (def w8c_dma_cap_pci_env ((buf (slice u8)) (spans (slice u8)) (pci (slice u8))
+    ;; Decodes the raw cap, max-connections and force env strings + pci[dom,bus,dev,sm_ok] + extra_ok into 48B W8cDmaCapPciOut.
+    (def w8c_dma_cap_pci_env ((cap (slice u8)) (mc (slice u8)) (force (slice u8)) (pci (slice u8))
                               (extra_ok i64) (out (slice u8 mut))) -> i64
-      (if (or (< (len buf) 0) (< (len spans) 24) (< (len pci) 32) (< (len out) (sizeof W8cDmaCapPciOut))) (return 0))
-      (let ((cap_off i64 0) (shwq i64 0) (force i64 0))
-        (if (!= (call-leaf ml_span_ok buf spans 0) 0)
-          (let ((o i64 (load-u32 spans 0)) (l i64 (load-u32 spans 4)))
-            (if (and (= l 1) (= (at buf o) 48)) (set! cap_off 1))))
-        (if (!= (call-leaf ml_span_ok buf spans 1) 0)
-          (let ((o i64 (load-u32 spans 8)) (l i64 (load-u32 spans 12)))
-            (if (> l 0) (set! shwq (call-leaf w8c_dma_parse_atoi_le1 buf o l)))))
-        (if (!= (call-leaf ml_span_ok buf spans 2) 0)
-          (let ((o i64 (load-u32 spans 16)) (l i64 (load-u32 spans 20)))
-            (if (and (= l 1) (= (at buf o) 49)) (set! force 1))))
-        (let* ((dom i64 (load-u64 pci 0)) (bus i64 (load-u64 pci 8))
-               (dev i64 (load-u64 pci 16)) (sm_ok i64 (load-u64 pci 24))
-               (bdf i64 (if (and (!= sm_ok 0) (>= dom 0) (>= bus 0) (>= dev 0))
-                          (bit-or (bit-or (shl (bit-and dom 4294967295) 32)
-                                          (shl (bit-and bus 4294967295) 16))
-                                  (bit-or (bit-and dev 4294967295) (shl 1 63)))
-                          0))
-               (elig i64 (if (and (= cap_off 0) (= shwq 0) (!= bdf 0) (!= extra_ok 0)) 1 0)))
-          (field-put! W8cDmaCapPciOut cap_off out 0 cap_off)
-          (field-put! W8cDmaCapPciOut single_hw_q out 0 shwq)
-          (field-put! W8cDmaCapPciOut force out 0 force)
-          (field-put! W8cDmaCapPciOut pci_bdf out 0 bdf)
-          (field-put! W8cDmaCapPciOut eligible out 0 elig)
-          (field-put! W8cDmaCapPciOut pad0 out 0 0)
-          (return elig))))
+      (if (or (slice-null? cap) (slice-null? mc) (slice-null? force) (slice-null? pci) (slice-null? out)
+              (< (len cap) 0) (< (len mc) 0) (< (len force) 0) (< (len pci) 32) (< (len out) (sizeof W8cDmaCapPciOut))) (return 0))
+      (let* ((cap_off i64 (if (= (len cap) 1) (if (= (at cap 0) 48) 1 0) 0))
+             (shwq i64 (call-leaf w8c_dma_parse_atoi_le1 mc 0 (len mc)))
+             (frc i64 (if (= (len force) 1) (if (= (at force 0) 49) 1 0) 0))
+             (dom i64 (load-u64 pci 0)) (bus i64 (load-u64 pci 8))
+             (dev i64 (load-u64 pci 16)) (sm_ok i64 (load-u64 pci 24))
+             (bdf i64 (if (and (!= sm_ok 0) (>= dom 0) (>= bus 0) (>= dev 0))
+                        (bit-or (bit-or (shl (bit-and dom 4294967295) 32)
+                                        (shl (bit-and bus 4294967295) 16))
+                                (bit-or (bit-and dev 4294967295) (shl 1 63)))
+                        0))
+             (elig i64 (if (and (= cap_off 0) (= shwq 0) (!= bdf 0) (!= extra_ok 0)) 1 0)))
+        (field-put! W8cDmaCapPciOut cap_off out 0 cap_off)
+        (field-put! W8cDmaCapPciOut single_hw_q out 0 shwq)
+        (field-put! W8cDmaCapPciOut force out 0 frc)
+        (field-put! W8cDmaCapPciOut pci_bdf out 0 bdf)
+        (field-put! W8cDmaCapPciOut eligible out 0 elig)
+        (field-put! W8cDmaCapPciOut pad0 out 0 0)
+        (return elig)))
 
     ;; Zeroes and initializes 256B RtDmaCapRec from 96B W8cDmaCapRecIn + shm_name.
     (def w8c_dma_cap_rec_init ((rec (slice u8 mut)) (in (slice u8)) (shm_name (slice u8))) -> i64
@@ -676,85 +534,3 @@
         (if (or (!= c_state 1) (!= c_gen close_gen)) (return 0))
         (if (!= ab 0) (return -1))
         (return 2)))))
-
-;; DMA cap emit step & grid launch planners (complements W2H dma_as_offset / dma_as_cap_chunk_bytes / dma_as_cap_zc_nctas).
-(def xa-w8c-dma-cap-c-src ()
-  '(
-    ;; Plans emit step k for mode 0=AG, 1=RS, 2=AR2 into 256B W8cDmaCapStepOut.
-    ;; u[i]/d[i] hold intra-slot sub-offsets (0 for AG/AR2, idx*msub / sidx*msub for RS); caller adds W2H rt_dma_cap_slot_off.
-    (def w8c_dma_cap_emit_step ((in (slice u8)) (out (slice u8 mut))) -> i64
-      (if (or (< (len in) (sizeof W8cDmaCapStepIn)) (< (len out) (sizeof W8cDmaCapStepOut))) (return -1))
-      (let* ((mode i64 (field-get W8cDmaCapStepIn mode in 0))
-             (rk i64 (field-get W8cDmaCapStepIn rank in 0))
-             (w i64 (field-get W8cDmaCapStepIn w in 0))
-             (k i64 (field-get W8cDmaCapStepIn k in 0))
-             (ch i64 (field-get W8cDmaCapStepIn ch in 0))
-             (msub i64 (field-get W8cDmaCapStepIn max_sub in 0))
-             (tot i64 (field-get W8cDmaCapStepIn total_b in 0))
-             (inp i64 (field-get W8cDmaCapStepIn in_ptr in 0))
-             (stg i64 (field-get W8cDmaCapStepIn dev_stage in 0)))
-        (if (or (< mode 0) (> mode 2) (< w 2) (> w 8) (< rk 0) (>= rk w)
-                (and (= mode 2) (!= w 2)) (< k 0) (<= ch 0) (<= tot 0)
-                (u> msub 2097152) (!= (umulh k ch) 0) (!= (umulh rk tot) 0))
-          (return -1))
-        (let ((off i64 (* k ch)))
-          (if (or (< off 0) (>= off tot)) (return -1))
-          (let* ((slot i64 (bit-and k 3))
-                 (rem i64 (- tot off))
-                 (clen i64 (if (< rem ch) rem ch)))
-            (let ((zi i64 0)) (while (< zi 256) (put-u64! out zi 0) (set! zi (+ zi 8))))
-            (field-put! W8cDmaCapStepOut slot out 0 slot)
-            (field-put! W8cDmaCapStepOut off out 0 off)
-            (field-put! W8cDmaCapStepOut clen out 0 clen)
-            (field-put! W8cDmaCapStepOut n_steps out 0 (- w 1))
-            (field-put! W8cDmaCapStepOut peer0 out 0 (if (= mode 2) (- 1 rk) rk))
-            (if (= mode 2)
-              (let ((peer i64 (- 1 rk)))
-                (put-u64! out (+ 64 (shl rk 3)) (+ inp off))
-                (put-u64! out (+ 64 (shl peer 3)) stg)
-                (return 0)))
-            (if (= mode 0)
-              (let ((st i64 1))
-                (while (< st w)
-                  (let* ((rs i64 (+ rk st)) (src i64 (if (>= rs w) (- rs w) rs)))
-                    (put-u64! out (+ 64 (shl (- st 1) 3)) src))
-                  (set! st (+ st 1)))
-                (return 0)))
-            (put-u64! out (+ 64 (shl rk 3)) (+ (+ inp (* rk tot)) off))
-            (let ((st i64 1))
-              (while (< st w)
-                (let* ((rs i64 (+ rk st)) (peer i64 (if (>= rs w) (- rs w) rs))
-                       (idx i64 (if (< peer rk) peer (- peer 1)))
-                       (sidx i64 (if (< rk peer) rk (- rk 1))))
-                  (put-u64! out (+ 128 (shl (- st 1) 3)) (* idx msub))
-                  (put-u64! out (+ 192 (shl (- st 1) 3)) (* sidx msub))
-                  (put-u64! out (+ 64 (shl peer 3)) (+ stg (* idx msub))))
-                (set! st (+ st 1))))
-            (return 0)))))
-
-    ;; Plans launch grid/timeout/offset parameters for DMA cap kernels into 48B W8cDmaCapGridOut.
-    ;; kind: 0=zc_ag/red/rms, 1=rmsnorm_fb, 2=red_v4, 3=copy_v4. k_w = kind | (w << 8).
-    (def w8c_dma_cap_grid_plan ((k_w i64) (bytes i64) (rows i64) (pg_tmo_ms i64)
-                                (out (slice u8 mut))) -> i64
-      (if (or (< (len out) (sizeof W8cDmaCapGridOut)) (< bytes 0) (< rows 0)) (return -1))
-      (let* ((kind i64 (bit-and k_w 255))
-             (w i64 (bit-and (shr k_w 8) 255))
-             (nv i64 (shr bytes 4))
-             (tmo_ms i64 (if (> pg_tmo_ms 0) pg_tmo_ms 60000))
-             (tmo_c i64 (if (> tmo_ms 2592000000) 2592000000 tmo_ms))
-             (tmo_ns i64 (* tmo_c 1000000))
-             (blocks i64 1))
-        (if (or (< kind 0) (> kind 3) (< w 1) (> w 8)) (return -1))
-        (if (= kind 1)
-          (set! blocks (if (> rows 108) 108 (if (< rows 1) 1 rows)))
-          (if (or (= kind 2) (= kind 3))
-            (let* ((cap i64 (if (= kind 2) 216 128))
-                   (b0 i64 (if (= nv 0) 0 (shr (+ nv 255) 8))))
-              (set! blocks (if (> b0 cap) cap (if (and (= kind 2) (= b0 0)) 1 b0))))))
-        (field-put! W8cDmaCapGridOut nv out 0 nv)
-        (field-put! W8cDmaCapGridOut blocks out 0 blocks)
-        (field-put! W8cDmaCapGridOut threads out 0 256)
-        (field-put! W8cDmaCapGridOut tmo_ns out 0 tmo_ns)
-        (field-put! W8cDmaCapGridOut seq_off out 0 64)
-        (field-put! W8cDmaCapGridOut pad0 out 0 0)
-        (return 0)))))

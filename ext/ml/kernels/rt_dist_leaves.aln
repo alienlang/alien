@@ -34,10 +34,12 @@
       (armed_kind u32)
       (armed_rank u32))
 
-    ;; Pinned AllToAllv / QComms planner context (64 bytes).
+    ;; Pinned AllToAllv / QComms planner context (112 bytes). dtype, nccl, p2p and slot_bytes describe the input.
+    ;; The plan fills the totals, the split header size and this rank's packet length.
     (struct-layout DistA2avCtx
       (w i64) (r i64) (es i64) (in_numel i64)
-      (qmode i64) (row_dim i64) (out_recv_tot i64) (out_wire_bytes i64))))
+      (qmode i64) (row_dim i64) (out_recv_tot i64) (out_wire_bytes i64)
+      (dtype i64) (nccl i64) (p2p i64) (slot_bytes i64) (hdr i64) (packet i64))))
 
 ;; Core math, dtype and reduction parsing, group membership, and initialization checks.
 (def xa-dist-core-src ()
@@ -151,20 +153,22 @@
         (put-u64! out (+ (shl w 4) 8) (load-u64 out 8))
         (return total)))
 
-    ;; Uneven gather uses W8C's rank-indexed byte offsets and lengths. One division bounds
-    ;; both the prefix sum and every product, including the final byte of the last rank.
-    (def dist_as_allgather_plan ((counts (slice u8)) (out (slice u8 mut)) (w i64) (es i64)) -> i64
-      (if (or (slice-null? counts) (slice-null? out) (< w 1) (> w 256) (<= es 0)
-              (< (len counts) (shl w 3)) (< (len out) (shl w 4))) (return -1))
-      (let ((cap i64 (/ 9223372036854775807 es)) (total i64 0) (i i64 0))
-        (while (< i w)
-          (let ((cnt i64 (load-u64 counts (shl i 3))))
-            (if (u> cnt (- cap total)) (return -1))
-            (put-u64! out (shl i 3) (* total es))
-            (put-u64! out (shl (+ w i) 3) (* cnt es))
-            (set! total (+ total cnt)))
-          (set! i (+ i 1)))
-        (return total)))
+    ;; Uneven gather shards [offset,count] in the ring order of dist_as_ring_plan: own shard first, then each
+    ;; predecessor. One division bounds the prefix sum and every byte offset. w_r = w | rank << 16.
+    (def dist_as_allgather_plan ((counts (slice u8)) (out (slice u8 mut)) (w_r i64) (es i64)) -> i64
+      (let ((w i64 (bit-and w_r 65535)) (r i64 (shr w_r 16)))
+        (if (or (slice-null? counts) (slice-null? out) (< w 1) (> w 256) (u>= r w) (<= es 0)
+                (< (len counts) (shl w 3)) (< (len out) (shl w 4))) (return -1))
+        (let ((cap i64 (/ 9223372036854775807 es)) (total i64 0) (i i64 0) (j i64 r))
+          (while (< i w)
+            (let ((cnt i64 (load-u64 counts (shl i 3))))
+              (if (u> cnt (- cap total)) (return -1))
+              (put-u64! out (shl j 4) total)
+              (put-u64! out (+ (shl j 4) 8) cnt)
+              (set! total (+ total cnt)))
+            (set! j (- (if (= j 0) w j) 1))
+            (set! i (+ i 1)))
+          (return total))))
 
     ;; Computes overflow-checked ring scratch sizes into out[0..16): [acc_bytes, tmp_bytes]; returns 0 ok / -1 ovf.
     (def dist_as_ring_buf_sizes ((numel i64) (w i64) (es i64) (is_lowp i64) (out (slice u8 mut))) -> i64
@@ -395,7 +399,7 @@
     ;; Emit send/receive offsets, wire counts and peer-only byte totals in one pass.
     ;; C9E converts the counts into checked packet offsets after the header has been copied.
     ;; Returns 0 ok, -1 neg split, -2 int8 div, -3 overflow, -4 send_tot mismatch, -5 self mismatch, -6 wire overflow.
-    (def dist_as_a2av_plan ((ctx (slice u8 mut)) (splits (slice u8)) (offs (slice u8 mut))) -> i64
+    (def- dist_a2av_plan ((ctx (slice u8 mut)) (splits (slice u8)) (offs (slice u8 mut))) -> i64
       (if (or (slice-null? ctx) (slice-null? splits) (slice-null? offs) (< (len ctx) (sizeof DistA2avCtx))) (return -3))
       (let* ((w i64 (field-get DistA2avCtx w ctx 0))
              (r i64 (field-get DistA2avCtx r ctx 0))
@@ -437,7 +441,41 @@
               (if (< wbytes 0) (return -6))))
           (field-put! DistA2avCtx out_recv_tot ctx 0 rt)
           (field-put! DistA2avCtx out_wire_bytes ctx 0 wbytes)
-          (return 0))))))
+          (return 0))))
+
+    ;; Validate an AllToAllv (qmode < 0) or QComms request, gather both split lists into pair[0..2w) and plan it.
+    ;; Returns 0, -1 world/splits, -2 dtype, -3 row_dim, -4 packet overflow, -5 NCCL P2P unavailable,
+    ;; -6 QComms over NCCL, or -(10 + e) for error e of dist_a2av_plan. Shape errors precede missing symbols.
+    (def dist_as_a2av_prepare ((ctx (slice u8 mut)) (sends (slice u8)) (recvs (slice u8))
+                               (pair (slice u8 mut)) (offs (slice u8 mut))) -> i64
+      (if (or (slice-null? ctx) (slice-null? sends) (slice-null? recvs) (slice-null? pair) (slice-null? offs)
+              (< (len ctx) (sizeof DistA2avCtx))) (return -1))
+      (let* ((w i64 (field-get DistA2avCtx w ctx 0)) (hdr i64 (shl w 3)) (i i64 0) (rc i64 0) (pay i64 0)
+             (qm i64 (field-get DistA2avCtx qmode ctx 0)) (rdim i64 (field-get DistA2avCtx row_dim ctx 0))
+             (nccl i64 (field-get DistA2avCtx nccl ctx 0)))
+        (if (or (<= w 0) (> w 256) (u>= (field-get DistA2avCtx r ctx 0) w) (< (field-get DistA2avCtx in_numel ctx 0) 0)
+                (!= (len sends) hdr) (!= (len recvs) hdr) (< (len pair) (shl hdr 1)) (< (len offs) (* hdr 3))) (return -1))
+        (if (>= qm 0)
+          (progn
+            (if (!= nccl 0) (return -6))
+            (if (!= (field-get DistA2avCtx dtype ctx 0) 0) (return -2))
+            (if (or (<= rdim 0) (and (= qm 3) (< rdim 3))) (return -3)))
+          (progn
+            (if (<= (field-get DistA2avCtx es ctx 0) 0) (return -2))
+            (set! pay (field-get DistA2avCtx slot_bytes ctx 0))
+            (if (u> pay (- 9223372036854775807 hdr)) (return -4))))
+        (while (< i hdr)
+          (put-u64! pair i (load-u64 sends i))
+          (put-u64! pair (+ hdr i) (load-u64 recvs i))
+          (set! i (+ i 8)))
+        (set! rc (call-leaf dist_a2av_plan ctx pair offs))
+        (if (< rc 0) (return (- rc 10)))
+        (if (and (< qm 0) (!= nccl 0) (= (field-get DistA2avCtx p2p ctx 0) 0)) (return -5))
+        (if (>= qm 0) (set! pay (field-get DistA2avCtx out_wire_bytes ctx 0)))
+        (if (u> pay (- 9223372036854775807 hdr)) (return -4))
+        (field-put! DistA2avCtx hdr ctx 0 hdr)
+        (field-put! DistA2avCtx packet ctx 0 (+ hdr pay))
+        (return 0)))))
 
 ;; Peer packet verification, integer reductions, and equal-split helpers.
 (def xa-dist-plan-b-src ()

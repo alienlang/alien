@@ -30,11 +30,6 @@
       (nop i64) (es i64) (out_numel i64) (need_uneven_rs i64) (ndt_ok i64) (pad0 i64)
       (pf_pg u32) (pf_op u32) (pf_seq i64) (pf_meta1 i64) (pf_meta2 u32) (pf_meta3 u32))
 
-    ;; AllToAllv / QComms precheck request (72 bytes, 9 x i64).
-    (struct-layout W8cDistA2avReq
-      (w i64) (rank i64) (n_splits i64) (in_dt i64) (in_numel i64)
-      (is_nccl i64) (has_p2p_syms i64) (qmode i64) (row_dim i64))
-
     ;; Flat NCCL P2P transfer descriptor (32 bytes, 4 x i64).
     (struct-layout W8cDistNcclOp
       (is_recv i64) (peer i64) (byte_off i64) (count i64))))
@@ -268,26 +263,6 @@
           (field-put! W8cDistCollPlan pf_meta3 out 0 (bit-and m3 4294967295))
           (return 0))))
 
-    ;; Plans one TCP AllGather ring relay step into out[0..48): [sr, rr, soff, slen, roff, rlen].
-    (def w8c_dist_ag_ring_step ((r_s_w i64) (boffs (slice u8)) (blens (slice u8))
-                                (out (slice u8 mut))) -> i64
-      (let ((rk i64 (bit-and r_s_w 65535))
-            (s i64 (bit-and (shr r_s_w 16) 65535))
-            (w i64 (shr r_s_w 32)))
-        (if (or (< w 2) (> w 256) (< rk 0) (>= rk w) (< s 0) (>= s (- w 1))
-                (< (len boffs) (shl w 3)) (< (len blens) (shl w 3)) (< (len out) 48))
-          (return -1))
-        (let* ((sr0 i64 (- (+ rk (shl w 1)) s))
-               (sr i64 (- sr0 (* (call-leaf ml_udiv64 sr0 w) w)))
-               (rr i64 (if (= sr 0) (- w 1) (- sr 1))))
-          (put-u64! out 0 sr)
-          (put-u64! out 8 rr)
-          (put-u64! out 16 (load-u64 boffs (shl sr 3)))
-          (put-u64! out 24 (load-u64 blens (shl sr 3)))
-          (put-u64! out 32 (load-u64 boffs (shl rr 3)))
-          (put-u64! out 40 (load-u64 blens (shl rr 3)))
-          (return 0))))
-
     ;; Broadcast ring role: 0=noop (W<2), 1=root_send, 2=mid_recv_send, 3=last_recv.
     (def w8c_dist_bcast_role ((rank i64) (src_rank i64) (w i64)) -> i64
       (if (or (< w 2) (< rank 0) (>= rank w) (< src_rank 0) (>= src_rank w)) (return 0))
@@ -295,38 +270,9 @@
       (let ((last i64 (if (= src_rank 0) (- w 1) (- src_rank 1))))
         (return (if (= rank last) 3 2))))))
 
-;; AllToAllv / QComms precheck, relay step, and NCCL P2P op emission (complements dist_as_a2av_plan).
+;; AllToAllv / QComms relay step and NCCL P2P op emission (complements dist_as_a2av_prepare).
 (def xa-w8c-dist-a2av-src ()
   '(
-    ;; Validates AllToAllv (qmode<0) or QComms (qmode>=0) world/dtype/nccl/row_dim & writes [es, hdr_bytes, cur_len] to out[0..24).
-    ;; Returns 0 ok, -1 bad world/splits, -2 bad dtype/qcomms-nccl, -3 bad row_dim, -4 packet len overflow, -5 bad NCCL P2P.
-    (def w8c_dist_a2av_precheck ((req (slice u8)) (payload_bytes i64) (out (slice u8 mut))) -> i64
-      (if (or (< (len req) (sizeof W8cDistA2avReq)) (< (len out) 24)) (return -1))
-      (let* ((w i64 (field-get W8cDistA2avReq w req 0))
-             (rk i64 (field-get W8cDistA2avReq rank req 0))
-             (nsp i64 (field-get W8cDistA2avReq n_splits req 0))
-             (dt i64 (field-get W8cDistA2avReq in_dt req 0))
-             (in_n i64 (field-get W8cDistA2avReq in_numel req 0))
-             (nccl i64 (field-get W8cDistA2avReq is_nccl req 0))
-             (p2p i64 (field-get W8cDistA2avReq has_p2p_syms req 0))
-             (qm i64 (field-get W8cDistA2avReq qmode req 0))
-             (rdim i64 (field-get W8cDistA2avReq row_dim req 0))
-             (es i64 (call-leaf ml_rt_dtype_size dt)))
-        (if (or (<= w 0) (> w 256) (< rk 0) (>= rk w) (!= nsp w) (< in_n 0)) (return -1))
-        (if (>= qm 0)
-          (progn
-            (if (or (!= dt 0) (!= nccl 0)) (return -2))
-            (if (or (<= rdim 0) (and (= qm 3) (< rdim 3))) (return -3)))
-          (progn
-            (if (= es 0) (return -2))
-            (if (and (!= nccl 0) (= p2p 0)) (return -5))))
-        (let ((hdr_b i64 (shl w 3)))
-          (if (or (< payload_bytes 0) (u> payload_bytes (- 9223372036854775807 hdr_b))) (return -4))
-          (put-u64! out 0 es)
-          (put-u64! out 8 hdr_b)
-          (put-u64! out 16 (+ hdr_b payload_bytes))
-          (return 0))))
-
     ;; Validates AllToAllv/QComms received packet length & computes source rank = (r - step - 1 + 2W) % W.
     (def w8c_dist_a2av_relay_step ((r_step_w i64) (rlen64 i64) (hdr_bytes i64) (max_slot_bytes i64)) -> i64
       (let ((rk i64 (bit-and r_step_w 65535))

@@ -1816,7 +1816,7 @@ $(ML_CMN_LEAVES_O): $(ML_RT_DIR)/kernels/rt_common_leaves.aln $(ML_FS_LEAF_DEPS)
 $(ML_DIST_LEAVES_O): $(ML_RT_DIR)/kernels/rt_dist_leaves.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,xa-dist-layout-src xa-dist-core-src xa-dist-ring-src xa-dist-fault-src xa-dist-wire-src xa-dist-plan-src xa-dist-plan-b-src)
 $(ML_DMA_LEAVES_O): $(ML_RT_DIR)/kernels/rt_dist_shm_dma_leaves.aln $(ML_FS_LEAF_DEPS)
-	$(call ML_BUILD_FS_LEAF_CMD,xa-dma-layout-src xa-dma-geom-src xa-dma-sched-src xa-dma-verify-src)
+	$(call ML_BUILD_FS_LEAF_CMD,xa-dma-layout-src xa-dma-geom-src xa-dma-sched-src xa-dma-verify-src xa-dma-ops-src)
 $(ML_DG_LEAVES_O): $(ML_RT_DIR)/kernels/rt_dist_graph_leaves.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,xa-dg-layout-src xa-dg-hash-src xa-dg-policy-a-src xa-dg-policy-b-src)
 # Validate warm hits and explicit leaf requests too, without forcing a rebuild of a fresh object.
@@ -2022,7 +2022,7 @@ $(ML_W8B_B_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w8b_cuda_core_leaves_b.aln $(ML_FS
 $(ML_W8B_C_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w8b_cuda_core_leaves_c.aln $(ML_FS_LEAF_DEPS)
 	$(call ML_BUILD_FS_LEAF_CMD,xa-w8b-cg-layout-src xa-w8b-cg-table-src xa-w8b-cg-life-src)
 
-# Freestanding Typed Alien-S Wave 8C distributed-suite leaves (50 hidden globals, --strict-unpriv, 0 UND, 0 relocs).
+# Freestanding Typed Alien-S Wave 8C distributed-suite leaves (44 hidden globals, --strict-unpriv, 0 UND, 0 relocs).
 $(ML_W8C_DIST_A_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w8c_dist_leaves_a.aln $(ML_W3_LEAF_DEPS)
 	$(call ML_BUILD_W3_LEAF_CMD,auto)
 $(ML_W8C_DIST_B_LEAVES_O): $(ML_RT_DIR)/kernels/rt_w8c_dist_leaves_b.aln $(ML_W3_LEAF_DEPS)

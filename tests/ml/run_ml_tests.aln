@@ -2564,6 +2564,7 @@
              ("Wave 8B CUDA Core freestanding Typed Alien-S leaves (m18_w8b_cuda_core_fs_test)" "runtime_leaves" "m18_w8b_cuda_core_fs_test" ok)
              ("Wave 8A freestanding Typed Alien-S cuBLAS/cuBLASLt/FP8/FP4 leaves (m18_w8a_cublas_fs_test)" "runtime_leaves" "m18_w8a_cublas_fs_test" ok)
              ("Wave 8C Distributed Suite freestanding Typed Alien-S leaves (m18_w8c_dist_suite_fs_test)" "runtime_leaves" "m18_w8c_dist_suite_fs_test" ok)
+             ("SHM DMA driver-call and reducer programs: golden traces and planted faults (m18_bd2)" "runtime_leaves" "m18_bd2_dma_ops_fs_test" ok)
              ("Wave 9D dist+LLM freestanding Typed Alien-S leaves (m18_w9d_dist_llm_fs_test)" "ffi/cuda_leaves" "m18_w9d_dist_llm_fs_test" ok)
              ("Wave 8F Shampoo/SwishLN/Pretrain/Skinny-GEMM/AWQ-GPTQ leaves (m18_w8f)" "runtime_leaves" "m18_w8f_shampoo_pretrain_fs_test" ok)
              ("Wave 10D CUDA Shampoo & CG-Patch freestanding Typed Alien-S leaves (m18_w10d_cuda_shampoo_cg_fs_test)" "runtime_leaves" "m18_w10d_cuda_shampoo_cg_fs_test" ok)
