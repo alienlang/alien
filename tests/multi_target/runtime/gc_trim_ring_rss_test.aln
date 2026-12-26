@@ -462,6 +462,26 @@
       "28"
       "27263016")))
 
+;; Lazy futures that fail inside xa-try, with a 64 KiB heap so that the collector runs while force formats the error.
+;; One worker runs them in force itself; four workers give the reference output.
+(def- check-lazy-error-gc ((alien str) (wd str) (fail i64)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((sf (sh/path-join wd "lazy_error_gc.aln")) (bf (sh/path-join wd "lazy_error_gc"))
+         (_w (write-file sf (cat
+               "(def- ints ((n i64) (acc (list i64))) -> (list i64) (if (fx= n 0) acc (ints (fx- n 1) (cons (fx* n 7919) acc))))\n"
+               "(def- junk ((n i64) (acc (list str))) -> (list str) (if (fx= n 0) acc (junk (fx- n 1) (cons (cat \"j\" (str n)) acc))))\n"
+               "(def- shape ((i i64)) -> any (let ((n (fxand (fx* i 37) 1023)))\n"
+               "  (if (fx= (fxand i 1) 0) (ints n nil) (vec i (ints n nil) (junk (fxand n 255) nil)))))\n"
+               "(def- once ((i i64)) -> i64 !try\n"
+               "  (let* ((g (future (if (fx> i 0) (error (shape i)) 0))) (a (xa-try (lambda () (force g)))) (b (xa-try (lambda () (force g)))))\n"
+               "    (if (and (eq (at a 0) 'err) (equal (at a 1) (format-sexp (shape i))) (equal a b)) (len (at a 1)) (error \"wrong error\"))))\n"
+               "(def- go ((i i64) (a i64)) -> i64 !try (if (fx= i 0) a (go (fx- i 1) (fx+ a (once i)))))\n"
+               "(def main () -> i64 (!io !try) (progn (print (str (go 1000 0))) 0))\n")))
+         (c (sh/exec-cmd (list alien "-O2" "--gc-size" "65536" "--file" sf "--bin" bf) ""))
+         (run (lambda ((w str)) (sh/exec-cmd (list "env" (cat "ALIEN_POOL_MAX_WORKERS=" w) bf "--call" "main") "")))
+         (one (if (fx= (at c 0) 0) (run "1") (vec 1 "" ""))) (many (if (fx= (at c 0) 0) (run "4") (vec 2 "" ""))))
+    (chk-opt-detail (and (fx= (at c 0) 0) (fx= (at one 0) 0) (fx= (at many 0) 0) (equal (at one 1) (at many 1)))
+      "x86-64 -O2 failing lazy futures under a 64 KiB heap" (cat (at c 2) " " (at one 1) " " (at one 2)) fail)))
+
 ;; Extract the complete numeric MAJOR=<digits> field from --gc-stats stderr.
 (def- extract-gc-major ((s str)) -> i64
   (let ((p (string-find s "MAJOR=" 0)))
@@ -642,7 +662,7 @@
            (f4 (check-nursery-rewind-helper root f3))
            (f5 (check-slab-pool-cap alien wd f4))
            (f6 (check-oversized-slab-reuse alien wd f5))
-           (f7 (check-arena-peak-order alien wd f6))
+           (f7 (check-lazy-error-gc alien wd (check-arena-peak-order alien wd f6)))
            (f8 (check-st-path-c-drain alien wd f7))
            (f9 (check-mcore-pmap-slab-reuse alien wd f8))
            (_rm (sh/rm-rf wd)))

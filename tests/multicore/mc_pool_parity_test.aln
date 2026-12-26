@@ -104,6 +104,24 @@
               (cat "expected " reason ", got " (str r)))
     (mc/check (mc/same (pmap work xs) (reference xs nil)) "reuse after unwind")))
 
+;; Each future forces another one, one level per nested parallel call.
+(def- chain ((d i64)) -> i64
+  (if (fx= d 0) 1 (let ((f (future (chain (fx- d 1))))) (fx+ 1 (force f)))))
+
+;; Force a failing future n times and require the same error each time.
+(def- refuse ((f (future i64)) (n i64)) -> bool !try
+  (if (fx= n 0) t
+    (progn (mc/check (equal (at (xa-try (lambda () (force f))) 1) "slow") "same error on each force")
+      (refuse f (fx- n 1)))))
+
+;; A failed future keeps its error, so forcing it forty more times costs less than ten runs of its body. Nested calls
+;; inside xa-try must not use up its catch records. With one worker every future runs in force itself.
+(def- lazy-errors () -> bool (!io !try)
+  (let* ((f (future (if (fx= (mc/burn 7 100000) 0) 0 (error "slow")))) (t0 (sys-time-ns)) (_a (refuse f 1))
+         (t1 (sys-time-ns)) (_b (refuse f 40)) (t2 (sys-time-ns)))
+    (mc/check (fx< (fx- t2 t1) (fx* 10 (fx- t1 t0))) "failed future runs once")
+    (mc/check (equal (xa-try (lambda () (chain 1900))) (vec 'ok 1901)) "nested force inside xa-try")))
+
 ;; Fixed work per task for the opt-in timing gate. No allocation in the hot loop.
 (def- cpu ((x i64)) -> i64
   (mc/burn x 1000000))
@@ -132,6 +150,7 @@
     (recover 0 "one")
     (recover 1 "many-2")
     (recover 2 "inner")
+    (lazy-errors)
     (cons h seen)))
 
 ;; The opt-in timing mode prints its own record.

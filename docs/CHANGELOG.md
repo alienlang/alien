@@ -457,6 +457,12 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - DLPack tensor and argument validation and output overlap planning in the ML runtime now run on native 64-bit words in
   Typed Alien-S (`ext/ml/kernels/rt_w7_dlpack_leaves.aln`) with bounds-checked shape and stride reads. Planning 16 or more
   disjoint buffers takes 0.20x to 0.40x the time, and checking two or more plan arguments 0.56x to 0.73x.
+- **Parallel builtins on stock Windows x64:** `pmap`, `pmap-vec`, `pfold`, `par-let` and `future` raised
+  `Thread spawn/pool error`, which also broke the parallel paths of compression, linear algebra and other libraries.
+  They now run sequentially in the caller with the same values and errors.
+- A [`future`](api-reference.md#zero-capability-pure-concurrency) that runs in `force` itself, as with one pool worker,
+  now keeps its error, so forcing it again no longer repeats the work or holds its captured data. Nested parallel calls
+  inside `xa-try` no longer fail at about 1,800 levels with `Catch-return nesting depth exceeded`.
 - **CPU ANN and embedding tables:** Move index and scratch planning to Typed Alien-S, bound HNSW result
   selection by the requested top-k, and report allocated upper-link capacity in `ANN_INFO`.
 - **TP4 OpenAI server tail latency:** Idle wake now coalesces concurrent HTTP arrivals for up to 12 ms before the
