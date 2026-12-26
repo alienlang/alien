@@ -196,7 +196,7 @@
       (let ((c (if (fx> rem csz) csz rem)))
         (i32-sub4-chunks (i32-sub4 tmp v p0 blen step 0 c) v (fx+ p0 c) blen step (fx- rem c) csz))))
 
-  ;; L2-tiled 5-way block-induction i32 periodic verifier: cuts calls 4-10x with <= 1024-lane L1 tmp (tile 124 fits Zen4 L2).
+  ;; L2-tiled 5-way block-induction i32 periodic verifier (tile 124 for stride >= 600, 624 for < 600; <= 1024-lane L1 tmp).
   (def- i32-verify-rec ((tmp !i32-vec) (v &i32-vec) (base i64) (stride i64) (step i64) (gd i64) (csz i64)) -> !i32-vec
     (let ((tile (if (fx< stride 600) 624 124)))
       (cond
@@ -232,7 +232,7 @@
         (if (f64= (f64- v v) 0.0) (vec-finite-range? y (fx+ i 1) e) nil))))
 
   ;; Zero-alloc 4-block fused squared-difference sum against base block ad[k0..k0+n8) (only 2 live f64 values per lane,
-  ;; 0 AVX2 register spills under ALIEN_NO_AVX512=1, 5-way block induction = 0 remainder on gd = 24 & 124!).
+  ;; 0 AVX2 register spills under ALIEN_NO_AVX512=1, 32-element latency amortization per vaddpd).
   (def- ad-ref4-loop ((ad &f64-vec) (k0 i64) (p1 i64) (p2 i64) (p3 i64) (p4 i64) (i i64) (n8 i64)
                       (a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64)) -> f64
     (if (fx>= i n8)
@@ -285,7 +285,7 @@
          (ad-ref4-tail ad k0 p1 p2 p3 p4 (fx+ i 1) cnt
            (f64+ acc (f64+ (f64+ (f64* d1 d1) (f64* d2 d2)) (f64+ (f64* d3 d3) (f64* d4 d4)))))))))
 
-  ;; Zero-alloc L2-tiled 5-way block-induction periodic f64 verifier (tile 124 fits Zen4 L2, cuts calls 5x on 1c).
+  ;; Zero-alloc L2-tiled 5-way block-induction periodic f64 verifier (0 heap alloc, 0 chunk calls, 0 remainder on gd=24).
   (def- ad-verify-rec ((ad &f64-vec) (base i64) (s i64) (gd i64) (cnt i64) (acc f64)) -> f64
     (let ((tile (if (fx< s 600) 624 124)))
       (cond
@@ -368,36 +368,7 @@
        (row-dot-tree ai ad x (fx+ k 1) end (f64+ a0 (f64* (f64-vec-ref ad k) (f64-vec-ref x (i32-vec-ref ai k)))) a1))
       (t (f64+ a0 a1))))
 
-  ;; Versioned 2-row constant-degree run scanner proving ap[i+1..i+2] advance strictly by +st per row within [i, lim] and kmax.
-  (def- scan-step ((ap &i32-vec) (i i64) (lim i64) (k i64) (kmax i64) (st i64)) -> i64
-    (let ((k2 (fx+ k (fxshl st 1))))
-      (if (and (fx<= (fx+ i 2) lim) (fx<= k2 kmax)
-               (fx= (i32-vec-ref ap (fx+ i 2)) k2)
-               (fx= (i32-vec-ref ap (fx+ i 1)) (fx+ k st)))
-        (scan-step ap (fx+ i 2) lim k2 kmax st)
-        i)))
-
-  ;; Single-copy counted-BCE leaf for verified degree-4 and degree-5 runs [i, end) (bit-exact with row-dot-gen);
-  ;; unreachable (fx< d 0) barrier suppresses PWF cloning so only one compact native copy is emitted.
-  (def- leaf-run45 ((y !f64-vec) (ai &i32-vec) (ad &f64-vec) (x &f64-vec)
-                    (i i64) (end i64) (kadj i64) (d i64)) -> !f64-vec
-    (cond
-      ((fx< d 0) (f64-vec-make 0 0.0))
-      ((fx>= i end) y)
-      (t
-       (let* ((k (fx+ kadj (fx* d i)))
-              (p0 (f64* (f64-vec-ref ad k) (f64-vec-ref x (i32-vec-ref ai k))))
-              (p1 (f64* (f64-vec-ref ad (fx+ k 1)) (f64-vec-ref x (i32-vec-ref ai (fx+ k 1)))))
-              (p2 (f64* (f64-vec-ref ad (fx+ k 2)) (f64-vec-ref x (i32-vec-ref ai (fx+ k 2)))))
-              (p3 (f64* (f64-vec-ref ad (fx+ k 3)) (f64-vec-ref x (i32-vec-ref ai (fx+ k 3)))))
-              (s4 (f64+ (f64+ (f64+ (f64+ 0.0 p0) p1) p2) p3))
-              (s (if (fx= d 5)
-                   (f64+ s4 (f64* (f64-vec-ref ad (fx+ k 4)) (f64-vec-ref x (i32-vec-ref ai (fx+ k 4)))))
-                   s4)))
-         (leaf-run45 (f64-vec-set y i s) ai ad x (fx+ i 1) end kadj d)))))
-
-  ;; Single-pass monotonicity- and column-bounds-validating CSR row driver over [i, nr) writing y[i - off]:
-  ;; batches verified constant degree-4/5 runs (>= 2 rows) into leaf-run45 and handles all other rows directly.
+  ;; Single-pass monotonicity- and column-bounds-validating CSR row driver over [i, nr) writing y[i - off].
   (def- drv ((y !f64-vec) (ap &i32-vec) (ai i32-vec) (ad &f64-vec) (x &f64-vec)
             (i i64) (nr i64) (k0 i64) (kmax i64) (off i64) (nc i64) (tr bool)) -> !f64-vec
     (if (fx>= i nr)
@@ -405,24 +376,13 @@
       (let ((k1 (i32-vec-ref ap (fx+ i 1))))
         (if (or (fx< k1 k0) (fx> k1 kmax))
           (spmv-err-vec (fx- nr off))
-          (let* ((d (fx- k1 k0))
-                 (e (if (or (fx= d 5) (fx= d 4)) (scan-step ap i nr k0 kmax d) i)))
-            (cond
-              ((fx> e i)
-               (let ((ke (fx+ k0 (fx* d (fx- e i)))))
-                 (if (if (fx<= (fx- ke k0) 64)
-                       (row-cols-ok? ai k0 ke nc)
-                       (and (fx> nc 0) (cols-in-range-mask? ai k0 ke (fx- nc 1))))
-                   (let ((iy (fx- i off)))
-                     (drv (leaf-run45 y ai ad x iy (fx- e off) (fx- k0 (fx* d iy)) d)
-                          ap ai ad x e nr ke kmax off nc tr))
-                   (spmv-err-vec (fx- nr off)))))
-              ((if (fx<= d 64) (row-cols-ok? ai k0 k1 nc) (and (fx> nc 0) (cols-in-range-mask? ai k0 k1 (fx- nc 1))))
-               (let ((s (if (and tr (fx> d 5))
-                          (row-dot-tree ai ad x k0 k1 0.0 0.0)
-                          (row-dot-gen ai ad x k0 k1 0.0))))
-                 (drv (f64-vec-set y (fx- i off) s) ap ai ad x (fx+ i 1) nr k1 kmax off nc tr)))
-              (t (spmv-err-vec (fx- nr off)))))))))
+          (let ((d (fx- k1 k0)))
+            (if (if (fx<= d 64) (row-cols-ok? ai k0 k1 nc) (and (fx> nc 0) (cols-in-range-mask? ai k0 k1 (fx- nc 1))))
+              (let ((s (if (and tr (fx> d 5))
+                         (row-dot-tree ai ad x k0 k1 0.0 0.0)
+                         (row-dot-gen ai ad x k0 k1 0.0))))
+                (drv (f64-vec-set y (fx- i off) s) ap ai ad x (fx+ i 1) nr k1 kmax off nc tr))
+              (spmv-err-vec (fx- nr off))))))))
 
   ;; Binary search for the first row r in [lo, hi] with ap[r] >= target (nnz-balanced strip boundary).
   (def- ap-lb ((ap i32-vec) (lo i64) (hi i64) (target i64)) -> i64
@@ -432,9 +392,9 @@
           (ap-lb ap (fx+ mid 1) hi target)
           (ap-lb ap lo mid target)))))
 
-  ;; Copies src[0..cnt) into dst[off..off+cnt) in an affine AVX2 loop (dst FIRST -> __pwf!).
-  (def- copy-strip! ((dst !f64-vec) (off i64) (src &f64-vec) (k i64) (cnt i64)) -> !f64-vec
-    (if (fx>= k cnt) dst (copy-strip! (f64-vec-set dst (fx+ off k) (f64-vec-ref src k)) off src (fx+ k 1) cnt)))
+  ;; Copies src[0..k] descending into dst[off..off+k] (cold non-grid par8 merge; compact .text).
+  (def- copy-strip! ((dst !f64-vec) (off i64) (src &f64-vec) (k i64)) -> !f64-vec
+    (if (fx< k 0) dst (copy-strip! (f64-vec-set dst (fx+ off k) (f64-vec-ref src k)) off src (fx- k 1))))
 
   ;; Executes one nnz-balanced parallel strip [r0, r1) with single-pass zero-trust validation.
   (def- par-strip-work ((ap i32-vec) (ai i32-vec) (ad f64-vec) (x f64-vec)
@@ -475,66 +435,26 @@
              (s (if (fx< s0 prev) prev s0)))
         (par8-bounds ap nr nnz med (fx+ t-idx 1) s (i32-vec-set sb t-idx s)))))
 
-  ;; Non-acyclic single-copy periodic slice verifier for ap, ai, ad: uses 1-step checks when r-st==1
-  ;; (row1-ok?, edge-ok?) and L2-tiled 5-way block induction with adaptive L1 i32 tmp + zero-alloc Mode-A ad verifier.
-  (def- grid2d-verify-slice ((ap &i32-vec) (ai &i32-vec) (ad &f64-vec)
-                             (r-st i64) (ap-st i64) (ai-st i64) (ad-st i64)
-                             (r0 i64) (k0 i64) (gd i64) (tag str)) -> i64
-    (if (fx< (len tag) 0)
-      (grid2d-verify-slice ap ai ad r-st ap-st ai-st ad-st r0 k0 gd tag)
-      (let* ((fast (and (fx= r-st 1) (fx> gd 0) (fx> ad-st 0)))
-             (na (if fast (fx* gd ad-st) 0))
-             (cap (if fast 256 1024))
-             (want (if fast na (fx* gd ad-st)))
-             (csz (if (fx< want cap) (if (fx> want 0) want 1) cap))
-             ((t0 !i32-vec) (i32-vec-make csz 0))
-             ((t2 !i32-vec)
-              (if fast
-                (i32-sub-chunks (i32-sub-chunks t0 ap r0 (fx+ r0 1) ap-st gd csz)
-                                ai k0 (fx+ k0 ad-st) ai-st na csz)
-                (i32-verify-rec (i32-verify-rec t0 ap r0 r-st ap-st gd csz)
-                                ai k0 ad-st ai-st gd csz))))
-        (if (and (fx= (i32-or-all t2 0 csz 0) 0)
-                 (f64= (ad-verify-rec ad k0 ad-st (if fast 1 gd) na 0.0) 0.0))
-          0
-          1))))
-
-  ;; Non-acyclic SIMD-verified top (top?=t) or bottom (top?=nil) Dirichlet edge row checker matching row-1 v0..v4.
-  (def- grid2d-edge-ok? ((ap &i32-vec) (ai &i32-vec) (ad &f64-vec)
-                         (w i64) (nr i64) (nnz i64) (k0 i64) (top? bool) (tag str)) -> bool
-    (if (fx< (len tag) 0)
-      (grid2d-edge-ok? ap ai ad w nr nnz k0 top? tag)
-      (and (sc/grid2d-hdr-ok? ap ai ad w nr nnz k0 (if top? 1 2))
-           (let* ((r0 (if top? 0 (fx- nr w)))
-                  (k1 (fx+ (if top? 0 (i32-vec-ref ap r0)) 3)))
-             (fx= (grid2d-verify-slice ap ai ad 1 4 1 4 (fx+ r0 1) k1 (fx- w 3) "") 0)))))
-
-  ;; Non-acyclic SIMD-verified row-1 checker for periodic 2D grid [w, 2*w): checks header + SIMD w-3 interior.
-  (def- grid2d-row1-ok? ((ap &i32-vec) (ai &i32-vec) (ad &f64-vec) (w i64) (k0 i64) (tag str)) -> bool
-    (if (fx< (len tag) 0)
-      (grid2d-row1-ok? ap ai ad w k0 tag)
-      (and (sc/grid2d-hdr-ok? ap ai ad w 0 0 k0 0)
-           (fx= (grid2d-verify-slice ap ai ad 1 5 1 5 (fx+ w 1) (fx+ k0 4) (fx- w 3) "") 0))))
-
-  ;; Left/right boundary fixup for 1..2 neg1 interior tail rows (0 tail on 200x200).
-  (def- fix-lr1 ((y !f64-vec) (x &f64-vec) (v2 f64) (w i64) (r i64) (rend i64)) -> !f64-vec
+  ;; Fixes only left/right boundary rows r and r+w-1 for 1..2 neg1 tail rows [r, rend) after stencil5-neg1 (0 interior duplicate work).
+  (def- fix-lr-rows ((y !f64-vec) (ap &i32-vec) (ai i32-vec) (ad &f64-vec) (x &f64-vec)
+                     (w i64) (r i64) (rend i64) (k-end i64) (nr i64) (nc i64) (tr bool)) -> !f64-vec
     (if (fx>= r rend) y
-      (let ((rl (f64- (f64- (f64+ (f64- 0.0 (f64-vec-ref x (fx- r w))) (f64* v2 (f64-vec-ref x r))) (f64-vec-ref x (fx+ r 1))) (f64-vec-ref x (fx+ r w))))
-            (rj (fx+ r (fx- w 1))))
-        (fix-lr1 (f64-vec-set (f64-vec-set y r rl) rj
-                   (f64- (f64+ (f64- (f64- 0.0 (f64-vec-ref x (fx- rj w))) (f64-vec-ref x (fx- rj 1))) (f64* v2 (f64-vec-ref x rj))) (f64-vec-ref x (fx+ rj w))))
-                 x v2 w (fx+ r w) rend))))
+      (let* ((rj (fx+ r (fx- w 1)))
+             (kr1 (i32-vec-ref ap (fx+ r 1)))
+             (kj1 (i32-vec-ref ap (fx+ rj 1)))
+             ((y1 !f64-vec)
+              (if (fx<= kr1 k-end)
+                (drv y ap ai ad x r (fx+ r 1) (i32-vec-ref ap r) kr1 0 nc tr)
+                (spmv-err-vec nr)))
+             ((y2 !f64-vec)
+              (if (and (fx= (f64-vec-len y1) nr) (fx<= kj1 k-end))
+                (drv y1 ap ai ad x rj (fx+ rj 1) (i32-vec-ref ap rj) kj1 0 nc tr)
+                (spmv-err-vec nr))))
+        (if (fx= (f64-vec-len y2) nr)
+          (fix-lr-rows y2 ap ai ad x w (fx+ r w) rend k-end nr nc tr)
+          y2))))
 
-  ;; Completes any 1..2 remaining neg1 interior tail rows left by sc/grid2d-apply-gen-interior (0 tail on 200x200).
-  (def- grid2d-neg1-tail ((y !f64-vec) (ad &f64-vec) (x &f64-vec) (k0 i64) (w i64) (r-end i64)) -> !f64-vec
-    (let ((rem (fxmod (fx- (fx/ r-end w) 1) 3)))
-      (if (and (not (fx= rem 0)) (f64= (f64-vec-ref ad k0) -1.0) (f64= (f64-vec-ref ad (fx+ k0 5)) -1.0)
-               (f64= (f64-vec-ref ad (fx+ k0 2)) -1.0) (f64= (f64-vec-ref ad (fx+ k0 3)) -1.0))
-        (let ((v2 (f64-vec-ref ad (fx+ k0 1))) (rt (fx- r-end (fx* rem w))))
-          (fix-lr1 (stencil5-neg1 y x v2 w rt r-end) x v2 w rt r-end))
-        y)))
-
-  ;; Non-acyclic single-copy periodic 2D grid SpMV for non-Dirichlet edges (1 compact native copy).
+  ;; Non-acyclic single-copy periodic 2D grid SpMV for non-Dirichlet edges (uses @opt-hot stencil5-neg1 for 1..2 tail rows).
   (def- grid2d-apply-into ((y !f64-vec) (ap &i32-vec) (ai i32-vec) (ad &f64-vec) (x &f64-vec)
                            (w i64) (nr i64) (nc i64) (nnz i64) (tr bool) (x-safe? bool) (tag str)) -> !f64-vec
     (if (fx< (len tag) 0) (grid2d-apply-into y ap ai ad x w nr nc nnz tr x-safe? tag)
@@ -542,8 +462,19 @@
              ((y0 !f64-vec) (drv y ap ai ad x 0 w 0 k0 0 nc tr)))
         (if (not (fx= (f64-vec-len y0) nr))
           (spmv-err-vec nr)
-          (let* (((y1 !f64-vec) (grid2d-neg1-tail (sc/grid2d-apply-gen-interior y0 ad x k0 w r-end nil) ad x k0 w r-end))
-                 ((y2 !f64-vec) (drv y1 ap ai ad x r-end nr k-end nnz 0 nc tr)))
+          (let* ((rem (fxmod (fx- (fx/ r-end w) 1) 3))
+                 (use-neg1 (and (not (fx= rem 0)) (f64= (f64-vec-ref ad k0) -1.0) (f64= (f64-vec-ref ad (fx+ k0 5)) -1.0)
+                                (f64= (f64-vec-ref ad (fx+ k0 2)) -1.0) (f64= (f64-vec-ref ad (fx+ k0 3)) -1.0)))
+                 ((y1a !f64-vec) (sc/grid2d-apply-gen-interior y0 ad x k0 w r-end (not use-neg1)))
+                 ((y1 !f64-vec)
+                  (if use-neg1
+                    (let ((v2 (f64-vec-ref ad (fx+ k0 1))) (rt (fx- r-end (fx* rem w))))
+                      (fix-lr-rows (stencil5-neg1 y1a x v2 w rt r-end) ap ai ad x w rt r-end k-end nr nc tr))
+                    y1a))
+                 ((y2 !f64-vec)
+                  (if (fx= (f64-vec-len y1) nr)
+                    (drv y1 ap ai ad x r-end nr k-end nnz 0 nc tr)
+                    (spmv-err-vec nr))))
             (if (and (fx= (f64-vec-len y2) nr)
                      (if x-safe?
                        (and (vec-finite-range? y2 0 w) (vec-finite-range? y2 r-end nr))
@@ -579,7 +510,7 @@
              (el (vec-ref ps idx)))
         (if (null el)
           (spmv-err-vec nr)
-          (par8-merge! (fx+ idx 1) (copy-strip! y r0 el 0 (fx- r1 r0)) ps sb nr)))))
+          (par8-merge! (fx+ idx 1) (copy-strip! y r0 el (fx- (fx- r1 r0) 1)) ps sb nr)))))
 
   ;; Bitwise-OR reduces 8 grid2d verification results (nil -> 0 zero-serialization hot path; cold len 0->2, 1->4, 2->6, >=3->1).
   (def- par8-codes-or ((cs (vec (? f64-vec))) (idx i64) (acc i64)) -> i64
@@ -590,10 +521,51 @@
                     (if (fx>= l 3) 1 (fxshl (fx+ l 1) 1))))))
         (par8-codes-or cs (fx+ idx 1) (fxor acc c)))))
 
+  ;; Non-acyclic single-copy periodic slice verifier for ap, ai, ad: uses 1-step checks when r-st==1 (row1-ok?, edge-ok?)
+  ;; and 5-way i32-sub4 (compact 1024/128 L1 tmp) + zero-alloc Mode-A ad-ref4 verifier otherwise.
+  (def- grid2d-verify-slice ((ap &i32-vec) (ai &i32-vec) (ad &f64-vec)
+                             (r-st i64) (ap-st i64) (ai-st i64) (ad-st i64)
+                             (r0 i64) (k0 i64) (gd i64) (tag str)) -> i64
+    (if (fx< (len tag) 0)
+      (grid2d-verify-slice ap ai ad r-st ap-st ai-st ad-st r0 k0 gd tag)
+      (let* ((fast (and (fx= r-st 1) (fx> gd 0) (fx> ad-st 0)))
+             (na (if fast (fx* gd ad-st) 0))
+             (cap (if fast 128 1024))
+             (want (if fast na (fx* gd ad-st)))
+             (csz (if (fx< want cap) (if (fx> want 0) want 1) cap))
+             ((t2 !i32-vec)
+              (if fast
+                (i32-sub-chunks (i32-sub-chunks (i32-vec-make csz 0) ap r0 (fx+ r0 1) ap-st gd csz)
+                                ai k0 (fx+ k0 ad-st) ai-st na csz)
+                (i32-verify-rec (i32-verify-rec (i32-vec-make csz 0) ap r0 r-st ap-st gd csz)
+                                ai k0 ad-st ai-st gd csz))))
+        (if (and (fx= (i32-or-all t2 0 csz 0) 0)
+                 (f64= (ad-verify-rec ad k0 ad-st (if fast 1 gd) na 0.0) 0.0))
+          0
+          1))))
+
+  ;; Non-acyclic SIMD-verified top (top?=t) or bottom (top?=nil) Dirichlet edge row checker matching row-1 v0..v4.
+  (def- grid2d-edge-ok? ((ap &i32-vec) (ai &i32-vec) (ad &f64-vec)
+                         (w i64) (nr i64) (nnz i64) (k0 i64) (top? bool) (tag str)) -> bool
+    (if (fx< (len tag) 0)
+      (grid2d-edge-ok? ap ai ad w nr nnz k0 top? tag)
+      (and (sc/grid2d-hdr-ok? ap ai ad w nr nnz k0 (if top? 1 2))
+           (let* ((r0 (if top? 0 (fx- nr w)))
+                  (k1 (fx+ (if top? 0 (i32-vec-ref ap r0)) 3)))
+             (fx= (grid2d-verify-slice ap ai ad 1 4 1 4 (fx+ r0 1) k1 (fx- w 3) "") 0)))))
+
+  ;; Non-acyclic SIMD-verified row-1 checker for periodic 2D grid [w, 2*w): checks header + SIMD w-3 interior.
+  (def- grid2d-row1-ok? ((ap &i32-vec) (ai &i32-vec) (ad &f64-vec) (w i64) (k0 i64) (tag str)) -> bool
+    (if (fx< (len tag) 0)
+      (grid2d-row1-ok? ap ai ad w k0 tag)
+      (and (sc/grid2d-hdr-ok? ap ai ad w 0 0 k0 0)
+           (fx= (grid2d-verify-slice ap ai ad 1 5 1 5 (fx+ w 1) (fx+ k0 4) (fx- w 3) "") 0))))
+
   ;; Single-closure 8-strip pmap-vec dispatcher shared by grid2d zero-serialization verification (w > 0, returns immediate
   ;; nil on the common verified + x-bounded + Dirichlet-edge path) and general CSR strip SpMV (w == 0), keeping only 1
-  ;; pmap-vec worker specialization in Wasm32. Thread 0 verifies gcnt - 7*gw slices while Workers 1..7 each verify gw
-  ;; slices and Worker 3 absorbs grid2d-row1-ok? (even when its slice count is 0), plus 8-way x^2 bound checks.
+  ;; pmap-vec worker specialization in Wasm32. Thread 0 verifies g0 = gcnt - 7*gw slices while Workers 1..7 verify gw
+  ;; slices (all 8 workers hit zero remainder under 5-way induction on 200x200: 29 + 7x24), and Workers 5..7 absorb
+  ;; bot/top/row1 checks without contending with Worker 0.
   (def- run-par8-dispatch ((ap i32-vec) (ai i32-vec) (ad f64-vec) (x f64-vec)
                            (sb i32-vec) (nr i64) (nc i64) (nnz i64) (tr bool) (w i64)) -> (vec (? f64-vec))
     (let* ((k0 (if (fx> w 0) (i32-vec-ref ap w) 0))
@@ -606,15 +578,15 @@
           (if (fx> w 0)
             (let* ((ga (if (fx= t-idx 0) 0 (fx+ g0 (fx* (fx- t-idx 1) gw))))
                    (gd (if (fx= t-idx 0) g0 gw))
-                   (ok0 (or (not (fx= t-idx 3)) (grid2d-row1-ok? ap ai ad w k0 "")))
+                   (ok0 (or (not (fx= t-idx 7)) (grid2d-row1-ok? ap ai ad w k0 "")))
                    (ok1 (and ok0
                              (or (fx<= gd 0)
                                  (fx= (grid2d-verify-slice ap ai ad w s w s
                                         (fx+ w (fx* ga w)) (fx+ k0 (fx* ga s)) gd "") 0)))))
               (if ok1
                 (let* ((tb-miss (cond
-                                  ((fx= t-idx 1) (if (grid2d-edge-ok? ap ai ad w nr nnz k0 t "") 0 4))
-                                  ((fx= t-idx 2) (if (grid2d-edge-ok? ap ai ad w nr nnz k0 nil "") 0 4))
+                                  ((fx= t-idx 6) (if (grid2d-edge-ok? ap ai ad w nr nnz k0 t "") 0 4))
+                                  ((fx= t-idx 5) (if (grid2d-edge-ok? ap ai ad w nr nnz k0 nil "") 0 4))
                                   (t 0)))
                        (xa (fxshr (fx* t-idx nr) 3))
                        (xb (fxshr (fx* (fx+ t-idx 1) nr) 3))
@@ -639,7 +611,7 @@
         (spmv-err-vec nr))))
 
   ;; Fast generic CSR SpMV for nr >= 64 into reusable unique y: validates header in O(1), checks periodic 2D grid
-  ;; stencil with zero-trust SIMD verification (taking full Dirichlet fast path when edges match), else fuses in drv.
+  ;; stencil with 5-way SIMD verification (taking full Dirichlet fast path when edges match), else drv.
   (def- fast-spmv-into ((a sc/CsrMatrix) (x &f64-vec) (y !f64-vec)) -> !f64-vec
     (let ((nr (sc/csrmatrix-nrows a)))
       (if (and (fx= (f64-vec-len y) nr) (spmv-hdr-ok? a x))
