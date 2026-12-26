@@ -91,15 +91,14 @@
                   (t (strbuf-push-u16! o1 29788)))
             s (fx+ e 1) n)))))
 
-  ;; Inline macro pushing a double-quoted ALMAP1 escaped string into `out` (keeps callers like `ser-rows` 100% `__pwf`).
+  ;; Inline macro pushing a double-quoted ALMAP1 escaped string into `out` (100% `__pwf`: pure intrinsic fast scan).
   (defmacro push-qstr-m! (out-e s-e)
     `(let* (((pq--o !strbuf) ,out-e) ((pq--s str) ,s-e) (pq--n (string-length pq--s)))
-       (if (fx= pq--n 0)
-         (strbuf-push-u16! pq--o 8738)
-         (let ((pq--e (qstr-esc-pos pq--s 0 pq--n)))
-           (if (fx= pq--e pq--n)
-             (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! pq--o 34) pq--s) 34)
-             (strbuf-push-byte! (push-qstr-body (strbuf-push-byte! pq--o 34) pq--s 0 pq--n) 34))))))
+       (cond
+         ((fx= pq--n 0) (strbuf-push-u16! pq--o 8738))
+         ((fx>= (bytes-find-json-special pq--s 0 pq--n) pq--n)
+          (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! pq--o 34) pq--s) 34))
+         (t (strbuf-push-byte! (push-qstr-body (strbuf-push-byte! pq--o 34) pq--s 0 pq--n) 34)))))
 
   ;; Appends a double-quoted ALMAP1 escaped string directly into out.
   (def- push-qstr ((out !strbuf) (s str)) -> !strbuf (push-qstr-m! out s))
@@ -247,24 +246,28 @@
              ((o3 !strbuf) (push-sp-dec! (push-sp-dec! o2 (vec-ref lr 6)) (vec-ref lr 7))))
         (ser-loops (strbuf-push-byte! o3 10) lrecs (fx+ i 1) n))))
 
-  ;; Appends all M mapping rows from rows[i..n) into out (`out` arg 0 -> `__pwf`, fused `" K \""` u32 + `"\"\n"` u16).
+  ;; Appends all M mapping rows from rows[i..n) into out (`out` arg 0 -> `__pwf`; `bytes-find-json-special` hoisted before mutations).
   (def- ser-rows ((out !strbuf) (rows (vec any)) (i i64) (n i64)) -> !strbuf
     (if (fx>= i n) out
       (let* (((r (vec any)) (vec-ref rows i))
+             ((kd str) (vec-ref r 9)) ((sym str) (vec-ref r 10))
+             (sn (string-length sym)) (k1 (fx= (string-length kd) 1))
+             (clean-p (or (fx= sn 0) (fx>= (bytes-find-json-special sym 0 sn) sn)))
              ((o1 !strbuf) (push-sp-dec! (push-sp-dec! (push-sp-dec! (strbuf-push-byte! out 77) (vec-ref r 0)) (vec-ref r 1)) (vec-ref r 2)))
              ((o2 !strbuf) (push-sp-dec! (push-sp-dec! (push-sp-dec! o1 (vec-ref r 3)) (vec-ref r 4)) (vec-ref r 5)))
              ((o3 !strbuf) (push-sp-dec! (push-sp-dec! (push-sp-dec! o2 (vec-ref r 6)) (vec-ref r 7)) (vec-ref r 8)))
-             ((kd str) (vec-ref r 9))
-             ((sym str) (vec-ref r 10))
-             (sn (string-length sym))
              ((o4 !strbuf)
-              (if (fx= (string-length kd) 1)
+              (if k1
                 (let (((okd !strbuf) (strbuf-push-u32! o3 (fxor 572522528 (fxshl (byte kd 0) 8)))))
                   (cond
                     ((fx= sn 0) (strbuf-push-u16! okd 2594))
-                    ((fx= (qstr-esc-pos sym 0 sn) sn) (strbuf-push-u16! (strbuf-push-str! okd sym) 2594))
+                    (clean-p (strbuf-push-u16! (strbuf-push-str! okd sym) 2594))
                     (t (strbuf-push-u16! (push-qstr-body okd sym 0 sn) 2594))))
-                (strbuf-push-byte! (push-qstr-m! (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! o3 32) kd) 32) sym) 10))))
+                (let (((okd !strbuf) (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! o3 32) kd) 32)))
+                  (cond
+                    ((fx= sn 0) (strbuf-push-byte! (strbuf-push-u16! okd 8738) 10))
+                    (clean-p (strbuf-push-u16! (strbuf-push-str! (strbuf-push-byte! okd 34) sym) 2594))
+                    (t (strbuf-push-u16! (push-qstr-body (strbuf-push-byte! okd 34) sym 0 sn) 2594)))))))
         (ser-rows o4 rows (fx+ i 1) n))))
 
   ;; Serializes a SourceMap record into canonical ALMAP1 text format in O(output).
@@ -633,7 +636,7 @@
 
   ;; ---- ASCII & JSON helpers for diagnostic remapping ----
 
-  ;; Zero-alloc 8B u64 SWAR scan for any uppercase ASCII byte ('A'..'Z') in s[i..n); returns t iff found.
+  ;; Zero-alloc 8B u64 + 4B pure-fixnum SWAR scan for any uppercase ASCII byte ('A'..'Z') in s[i..n); returns t iff found.
   (def- has-upper-p ((s str) (i i64) (n i64)) -> bool
     (cond
       ((fx<= (fx+ i 8) n)
@@ -642,6 +645,11 @@
               (hi (u64+ (u64-and w 9187201950435737471) 2676586395008836901)))
          (if (not (u64= (u64-and (u64-and (u64-not w) (u64-and lo (u64-not hi))) c80) 0))
            t (has-upper-p s (fx+ i 8) n))))
+      ((fx<= (fx+ i 4) n)
+       (let* ((w (bytes-u32-at s i)) (lo (fxand w 2139062143))
+              (hit (fxand (fxand (fxxor w 2155905152) (fxand (fx+ lo 1061109567) (fxxor (fx+ lo 623191333) 2155905152)))
+                          2155905152)))
+         (if (not (fx= hit 0)) t (has-upper-p s (fx+ i 4) n))))
       ((fx>= i n) nil)
       (t (let ((b (byte s i))) (if (and (fx>= b 65) (fx<= b 90)) t (has-upper-p s (fx+ i 1) n))))))
 
@@ -714,60 +722,41 @@
 
   ;; Appends a quoted RFC 8259 JSON string directly into out.
   (def- push-json-str ((s str) (out !strbuf)) -> !strbuf
-    (let* (((o1 !strbuf) (strbuf-push-byte! out 34))
-           ((o2 !strbuf) (push-json-body s 0 (len s) o1)))
-      (strbuf-push-byte! o2 34)))
+    (strbuf-push-byte! (push-json-body s 0 (len s) (strbuf-push-byte! out 34)) 34))
 
   ;; ---- Diagnostic span matching & snippet rendering ----
 
   ;; True iff ASCII byte b is a decimal digit '0'..'9'.
-  (def- digit-p ((b i64)) -> bool
-    (and (fx>= b 48) (fx<= b 57)))
+  (def- digit-p ((b i64)) -> bool (and (fx>= b 48) (fx<= b 57)))
 
   ;; Skips horizontal whitespace (space 32 or tab 9) in s[i..n), returning the first non-whitespace offset.
   (def- skip-hws ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (or (fx= (byte s i) 32) (fx= (byte s i) 9)))
-      (skip-hws s (fx+ i 1) n)
-      i))
+    (if (and (fx< i n) (or (fx= (byte s i) 32) (fx= (byte s i) 9))) (skip-hws s (fx+ i 1) n) i))
 
   ;; Skips ASCII decimal digits in s[i..n), returning the first non-digit offset.
   (def- skip-digits ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (digit-p (byte s i)))
-      (skip-digits s (fx+ i 1) n)
-      i))
+    (if (and (fx< i n) (digit-p (byte s i))) (skip-digits s (fx+ i 1) n) i))
 
   ;; True iff line looks like an old rendered compiler snippet gutter line (`  12 | ...` or `     | ^^^`).
   (def- snippet-gutter-line-p ((line str)) -> bool
-    (let* ((n (len line))
-           (p0 (skip-hws line 0 n))
-           (p1 (skip-digits line p0 n)))
+    (let* ((n (len line)) (p0 (skip-hws line 0 n)) (p1 (skip-digits line p0 n)))
       (cond
         ((and (fx= p1 p0) (fx< p1 n) (fx= (byte line p1) 124)) t)
         ((fx> p1 p0)
          (let ((p2 (skip-hws line p1 n)))
-           (and (fx> p2 p1)
-                (fx< p2 n)
-                (fx= (byte line p2) 124)
-                (or (fx= (fx+ p2 1) n)
-                    (fx= (byte line (fx+ p2 1)) 32)
-                    (fx= (byte line (fx+ p2 1)) 9)))))
+           (and (fx> p2 p1) (fx< p2 n) (fx= (byte line p2) 124)
+                (or (fx= (fx+ p2 1) n) (fx= (byte line (fx+ p2 1)) 32) (fx= (byte line (fx+ p2 1)) 9)))))
         (t nil))))
 
   ;; True iff pos is at end-of-line or points to ASCII whitespace (space, tab, CR, LF).
   (def- coord-ws-or-eol-p ((line str) (pos i64) (n i64)) -> bool
-    (if (fx>= pos n)
-      t
-      (let ((b (byte line pos)))
-        (or (fx= b 32) (fx= b 9) (fx= b 13) (fx= b 10)))))
+    (if (fx>= pos n) t (let ((b (byte line pos))) (or (fx= b 32) (fx= b 9) (fx= b 13) (fx= b 10)))))
 
   ;; True iff pos terminates an arrow `--> file:L[:C]` coordinate strictly at EOL (optional trailing hws + LF or CRLF only).
   (def- coord-arrow-end-p ((line str) (pos i64) (n i64)) -> bool
     (let ((p (skip-hws line pos n)))
-      (cond
-        ((fx>= p n) t)
-        ((fx= (byte line p) 10) t)
-        ((and (fx= (byte line p) 13) (fx< (fx+ p 1) n) (fx= (byte line (fx+ p 1)) 10)) t)
-        (t nil))))
+      (or (fx>= p n) (fx= (byte line p) 10)
+          (and (fx= (byte line p) 13) (fx< (fx+ p 1) n) (fx= (byte line (fx+ p 1)) 10)))))
 
   ;; True iff pos terminates a :L[:C] coordinate cleanly (arrow requires EOL; col-0 allows whitespace or ':' + ws/EOL).
   (def- coord-msg-sep-p ((line str) (pos i64) (n i64) (arrow-p bool)) -> bool
@@ -782,80 +771,41 @@
     (bind ((ok1 bool) (ln i64) (p1 i64)) (parse-uint-loop line (fx+ after 1) n 0 0)
       (cond
         ((or (not ok1) (fx<= ln 0)) nil)
-        ((and (fx< p1 n)
-              (fx= (byte line p1) 58)
-              (fx< (fx+ p1 1) n)
-              (digit-p (byte line (fx+ p1 1))))
+        ((and (fx< p1 n) (fx= (byte line p1) 58) (fx< (fx+ p1 1) n) (digit-p (byte line (fx+ p1 1))))
          (bind ((ok2 bool) (col i64) (p2 i64)) (parse-uint-loop line (fx+ p1 1) n 0 0)
-           (if (and ok2 (fx> col 0) (coord-msg-sep-p line p2 n arrow-p))
-             (vec hit p2 ln col arrow-p)
-             nil)))
+           (if (and ok2 (fx> col 0) (coord-msg-sep-p line p2 n arrow-p)) (vec hit p2 ln col arrow-p) nil)))
         ((coord-msg-sep-p line p1 n arrow-p) (vec hit p1 ln 0 arrow-p))
         (t nil))))
 
   ;; Matches gen-path:L[:C] strictly in genuine diagnostic position (col 0 or leading hws + "-->" + hws).
   (def- find-gen-span ((line str) (gen-path str)) -> any
-    (let ((glen (len gen-path))
-          (n (len line)))
+    (let ((glen (len gen-path)) (n (len line)))
       (cond
         ((or (fx= glen 0) (fx= n 0)) nil)
-        ((and (fx< glen n)
-              (string-eq-at line 0 gen-path)
-              (fx= (byte line glen) 58))
+        ((and (fx< glen n) (string-eq-at line 0 gen-path) (fx= (byte line glen) 58))
          (parse-gen-coord line 0 glen n nil))
         (t
-         (let* ((p (skip-hws line 0 n))
-                (after-arr (fx+ p 3))
-                (hit (if (and (fx<= after-arr n) (string-eq-at line p "-->"))
-                       (skip-hws line after-arr n)
-                       -1))
+         (let* ((p (skip-hws line 0 n)) (after-arr (fx+ p 3))
+                (hit (if (and (fx<= after-arr n) (string-eq-at line p "-->")) (skip-hws line after-arr n) -1))
                 (after (fx+ hit glen)))
-           (if (and (fx> hit after-arr)
-                    (fx< after n)
-                    (string-eq-at line hit gen-path)
-                    (fx= (byte line after) 58))
-             (parse-gen-coord line hit after n t)
-             nil))))))
+           (if (and (fx> hit after-arr) (fx< after n) (string-eq-at line hit gen-path) (fx= (byte line after) 58))
+             (parse-gen-coord line hit after n t) nil))))))
 
   ;; Appends the 2-line .alh source snippet and caret (plus optional "  --> ..." header) into out using eol.
   (def- push-al-snippet ((src-bytes str) (src-idx any) (src-path str) (row any)
                          (with-arrow bool) (eol str) (out !strbuf)) -> !strbuf
-    (let* ((l0 (at row 5))
-           (c0 (at row 6))
-           (l1 (at row 7))
-           (c1 (at row 8))
-           (ltxt (get-line-text src-bytes src-idx l0))
-           (llen (len ltxt))
-           (lstr (str l0))
+    (let* ((l0 (at row 5)) (c0 (at row 6)) (l1 (at row 7)) (c1 (at row 8))
+           (ltxt (get-line-text src-bytes src-idx l0)) (llen (len ltxt)) (lstr (str l0))
            (col0 (if (fx> (fx- c0 1) llen) llen (fx- c0 1)))
            (avail (if (fx> llen col0) (fx- llen col0) 1))
            (raw-w (if (fx= l1 l0) (fx- c1 c0) avail))
-           (w0
-             (cond
-               ((fx< raw-w 1) 1)
-               ((fx> raw-w avail) avail)
-               (t raw-w)))
+           (w0 (cond ((fx< raw-w 1) 1) ((fx> raw-w avail) avail) (t raw-w)))
            (w (if (fx> w0 64) 64 w0))
            ((o0 !strbuf) (if with-arrow
-                           (strbuf-push-str!
-                             (strbuf-push-i64!
-                               (strbuf-push-byte!
-                                 (strbuf-push-i64!
-                                   (strbuf-push-byte!
-                                     (strbuf-push-str! (strbuf-push-str! out "  --> ") src-path)
-                                     58)
-                                   l0)
-                                 58)
-                               c0)
-                             eol)
+                           (strbuf-push-str! (strbuf-push-i64! (strbuf-push-byte! (strbuf-push-i64!
+                             (strbuf-push-byte! (strbuf-push-str! (strbuf-push-str! out "  --> ") src-path) 58) l0) 58) c0) eol)
                            out))
-           ((o1 !strbuf) (strbuf-push-str!
-                           (strbuf-push-str!
-                             (strbuf-push-str!
-                               (strbuf-push-str! (strbuf-push-str! o0 "  ") lstr)
-                               " | ")
-                             ltxt)
-                           eol))
+           ((o1 !strbuf) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! o0 "  ") lstr) " | ") ltxt) eol))
            ((o2 !strbuf) (push-rep 32 (len lstr) (strbuf-push-str! o1 "  ")))
            ((o3 !strbuf) (push-rep 32 col0 (strbuf-push-str! o2 " | ")))
            ((o4 !strbuf) (push-rep 94 w o3)))
@@ -869,54 +819,37 @@
 
   ;; Scans forward from i while ident-byte-p holds.
   (def- scan-ident-end ((s str) (i i64) (n i64)) -> i64
-    (if (and (fx< i n) (ident-byte-p (byte s i)))
-      (scan-ident-end s (fx+ i 1) n)
-      i))
+    (if (and (fx< i n) (ident-byte-p (byte s i))) (scan-ident-end s (fx+ i 1) n) i))
 
   ;; Tail-recursively decodes a |...| bar-quoted identifier body starting after opening '|'.
   (def- scan-bar-ident-loop ((s str) (i i64) (n i64) (out !strbuf)) -> any
-    (if (fx>= i n)
-      (let ((_ (strbuf-to-str out))) nil)
+    (if (fx>= i n) (let ((_ (strbuf-to-str out))) nil)
       (let ((b (byte s i)))
         (cond
           ((fx= b 124) (vec (strbuf-to-str out) (fx+ i 1)))
           ((fx= b 92)
-           (if (fx>= (fx+ i 1) n)
-             (let ((_ (strbuf-to-str out))) nil)
+           (if (fx>= (fx+ i 1) n) (let ((_ (strbuf-to-str out))) nil)
              (let* ((e (byte s (fx+ i 1)))
-                    (ch (cond
-                          ((fx= e 124) 124)
-                          ((fx= e 92) 92)
-                          ((fx= e 110) 10)
-                          ((fx= e 116) 9)
-                          ((fx= e 114) 13)
-                          (t e))))
+                    (ch (case e ((124) 124) ((92) 92) ((110) 10) ((116) 9) ((114) 13) (else e))))
                (scan-bar-ident-loop s (fx+ i 2) n (strbuf-push-byte! out ch)))))
           (t (scan-bar-ident-loop s (fx+ i 1) n (strbuf-push-byte! out b)))))))
 
   ;; Scans a reader-consistent |...| bar-quoted identifier at open-i, returning (vec decoded end-pos) or nil.
   (def- scan-bar-ident ((s str) (open-i i64) (n i64)) -> any
-    (if (or (fx>= open-i n) (not (fx= (byte s open-i) 124)))
-      nil
-      (scan-bar-ident-loop s (fx+ open-i 1) n (strbuf-new 32))))
+    (if (or (fx>= open-i n) (not (fx= (byte s open-i) 124))) nil (scan-bar-ident-loop s (fx+ open-i 1) n (strbuf-new 32))))
 
   ;; Rebuilds a HAMT byte-prefix trie path from zipper stack back to root in O(depth) tail-recursive steps.
   (def- ltrie-zip-up ((stk (list any)) (cur any)) -> any
-    (if (null stk)
-      cur
-      (let ((fr (car stk)))
-        (ltrie-zip-up (cdr stk) (vec (put (at fr 0) (at fr 2) cur) (at fr 1))))))
+    (if (null stk) cur (let ((fr (car stk))) (ltrie-zip-up (cdr stk) (vec (put (at fr 0) (at fr 2) cur) (at fr 1))))))
 
   ;; Builds a fresh single-path suffix trie for s[i..n) -> lr bottom-up in O(n - i) with zero empty-map copies or zipper vecs.
   (def- ltrie-build-tail ((s str) (i i64) (j i64) (cur any)) -> any
-    (if (fx< j i) cur
-      (ltrie-build-tail s i (fx- j 1) (vec (put (make-map) (byte s j) cur) nil))))
+    (if (fx< j i) cur (ltrie-build-tail s i (fx- j 1) (vec (put (make-map) (byte s j) cur) nil))))
 
   ;; Tail-recursively inserts lowercase suffix s[i..n) -> lr into HAMT byte-prefix trie node in O(n - i) time.
   (def- ltrie-insert-loop ((node any) (s str) (i i64) (n i64) (lr any) (stk (list any))) -> any
     (let ((ch (at node 0)) (val (at node 1)))
-      (if (fx>= i n)
-        (ltrie-zip-up stk (vec ch lr))
+      (if (fx>= i n) (ltrie-zip-up stk (vec ch lr))
         (let* ((b (byte s i)) (sub-nd (get ch b)))
           (if (null sub-nd)
             (ltrie-zip-up (cons (vec ch val b) stk) (ltrie-build-tail s (fx+ i 1) (fx- n 1) (vec (make-map) lr)))
@@ -925,65 +858,43 @@
   ;; Walks HAMT byte-prefix trie from lower-line[pos..n), returning longest valid (vec lr end-pos) or nil.
   (def- ltrie-match ((node any) (lower-line str) (pos i64) (n i64) (best any)) -> any
     (let* ((val (at node 1))
-           (nbest (if (and (not (null val)) (right-bound-ok-p lower-line pos n))
-                    (vec val pos)
-                    best)))
-      (if (fx>= pos n)
-        nbest
+           (nbest (if (and (not (null val)) (right-bound-ok-p lower-line pos n)) (vec val pos) best)))
+      (if (fx>= pos n) nbest
         (let ((next (get (at node 0) (byte lower-line pos))))
-          (if (null next)
-            nbest
-            (ltrie-match next lower-line (fx+ pos 1) n nbest))))))
+          (if (null next) nbest (ltrie-match next lower-line (fx+ pos 1) n nbest))))))
 
   ;; Builds HAMT indices (lmap: lower-name -> LoopRec, ltrie: byte-prefix trie of suffixes after "__al_loop_").
   (def- build-loop-index ((lrecs any) (i i64) (n i64) (lmap any) (ltrie any)) -> (values any any)
-    (if (fx>= i n)
-      (values lmap ltrie)
-      (let* ((lr (at lrecs i))
-             (lh (ascii-lower (at lr 0)))
-             (lh-len (len lh))
-             (nlmap (put lmap lh lr))
+    (if (fx>= i n) (values lmap ltrie)
+      (let* ((lr (at lrecs i)) (lh (ascii-lower (at lr 0))) (lh-len (len lh)) (nlmap (put lmap lh lr))
              (nltrie (if (and (fx>= lh-len 10) (string-eq-at lh 0 "__al_loop_"))
-                       (ltrie-insert-loop ltrie lh 10 lh-len lr nil)
-                       ltrie)))
+                       (ltrie-insert-loop ltrie lh 10 lh-len lr nil) ltrie)))
         (build-loop-index lrecs (fx+ i 1) n nlmap nltrie))))
 
   ;; True iff lower-line mentions an arity diagnostic.
-  (def- arity-line-p ((lower-line str)) -> bool
-    (fx>= (string-find lower-line "arity" 0) 0))
+  (def- arity-line-p ((lower-line str)) -> bool (fx>= (string-find lower-line "arity" 0) 0))
 
   ;; Appends note to rev-notes if not already present in note-set.
   (def- add-note ((note str) (rev-notes (list str)) (nset any)) -> (values (list str) any)
-    (if (has nset note)
-      (values rev-notes nset)
-      (values (cons note rev-notes) (put nset note t))))
+    (if (has nset note) (values rev-notes nset) (values (cons note rev-notes) (put nset note t))))
 
   ;; True iff position pos has a valid identifier boundary immediately to its left in s.
-  (def- left-bound-ok-p ((s str) (pos i64)) -> bool
-    (or (fx<= pos 0) (not (ident-byte-p (byte s (fx- pos 1))))))
+  (def- left-bound-ok-p ((s str) (pos i64)) -> bool (or (fx<= pos 0) (not (ident-byte-p (byte s (fx- pos 1))))))
 
   ;; True iff position pos has a valid identifier boundary immediately to its right in s[0..n).
-  (def- right-bound-ok-p ((s str) (pos i64) (n i64)) -> bool
-    (or (fx>= pos n) (not (ident-byte-p (byte s pos)))))
+  (def- right-bound-ok-p ((s str) (pos i64) (n i64)) -> bool (or (fx>= pos n) (not (ident-byte-p (byte s pos)))))
 
   ;; Attempts a full-token case-insensitive (bar-quoted |...| or O(match_len) trie) loop helper match at k.
   (def- try-match-loop-at ((line str) (lower-line str) (pos i64) (k i64) (n i64) (lmap any) (ltrie any)) -> any
     (cond
       ((and (fx> k pos) (fx= (byte line (fx- k 1)) 124))
-       (let* ((open-i (fx- k 1))
-              (br (if (left-bound-ok-p line open-i) (scan-bar-ident line open-i n) nil)))
-         (if (null br)
-           nil
-           (let ((decoded (at br 0))
-                 (end-pos (at br 1)))
+       (let* ((open-i (fx- k 1)) (br (if (left-bound-ok-p line open-i) (scan-bar-ident line open-i n) nil)))
+         (if (null br) nil
+           (let ((decoded (at br 0)) (end-pos (at br 1)))
              (if (right-bound-ok-p line end-pos n)
-               (let ((lr (get lmap (ascii-lower decoded))))
-                 (if (null lr) nil (vec lr open-i end-pos)))
-               nil)))))
+               (let ((lr (get lmap (ascii-lower decoded)))) (if (null lr) nil (vec lr open-i end-pos))) nil)))))
       ((not (left-bound-ok-p lower-line k)) nil)
-      (t
-       (let ((tm (ltrie-match ltrie lower-line (fx+ k 10) n nil)))
-         (if (null tm) nil (vec (at tm 0) k (at tm 1)))))))
+      (t (let ((tm (ltrie-match ltrie lower-line (fx+ k 10) n nil))) (if (null tm) nil (vec (at tm 0) k (at tm 1)))))))
 
   ;; Rewrites all registered __al_loop_* helper symbols in line, returning (values new-line notes nset hit-p).
   (def- rewrite-loops-loop ((line str) (lower-line str) (pos i64) (n i64) (lmap any) (ltrie any)
@@ -991,39 +902,28 @@
                             (hit bool)) -> (values str (list str) any bool)
     (let ((k (string-find lower-line "__al_loop_" pos)))
       (if (fx< k 0)
-        (let (((o1 !strbuf) (strbuf-push-slice! out line pos n)))
-          (values (strbuf-to-str o1) notes nset hit))
+        (let (((o1 !strbuf) (strbuf-push-slice! out line pos n))) (values (strbuf-to-str o1) notes nset hit))
         (let ((m (try-match-loop-at line lower-line pos k n lmap ltrie)))
           (if (null m)
             (let ((skip-to (scan-ident-end lower-line k n)))
               (rewrite-loops-loop line lower-line skip-to n lmap ltrie src-path is-arity
                                   (strbuf-push-slice! out line pos skip-to) notes nset hit))
-            (let* ((lr (at m 0))
-                   (mstart (at m 1))
-                   (mend (at m 2))
-                   (enc (at lr 1))
-                   (lname (at lr 2))
-                   (cap (at lr 3))
-                   (l0 (at lr 4))
-                   (c0 (at lr 5))
-                   (lbl (cat enc " (loop " lname ")"))
-                   ((o1 !strbuf) (strbuf-push-str! (strbuf-push-slice! out line pos mstart) lbl))
+            (let* ((lr (at m 0)) (mstart (at m 1)) (mend (at m 2))
+                   (enc (at lr 1)) (lname (at lr 2)) (cap (at lr 3)) (l0 (at lr 4)) (c0 (at lr 5))
+                   ((o1 !strbuf) (strbuf-push-str! (strbuf-push-slice! out line pos mstart) (cat enc " (loop " lname ")")))
                    (n1 (cat "note: loop '" lname "' at " src-path ":" (str l0) ":" (str c0))))
               (bind ((ns1 (list str)) (s1 any)) (add-note n1 notes nset)
                 (if (and is-arity (fx> cap 0))
-                  (let ((n2 (cat "note: loop '" lname "' captures " (str cap) " outer variable(s)")))
-                    (bind ((ns2 (list str)) (s2 any)) (add-note n2 ns1 s1)
-                      (rewrite-loops-loop line lower-line mend n lmap ltrie src-path is-arity o1 ns2 s2 t)))
+                  (bind ((ns2 (list str)) (s2 any)) (add-note (cat "note: loop '" lname "' captures " (str cap) " outer variable(s)") ns1 s1)
+                    (rewrite-loops-loop line lower-line mend n lmap ltrie src-path is-arity o1 ns2 s2 t))
                   (rewrite-loops-loop line lower-line mend n lmap ltrie src-path is-arity o1 ns1 s1 t)))))))))
 
   ;; Rewrites lifted-loop helper names on line case-insensitively with full token boundary enforcement.
   (def- rewrite-line-loops ((line str) (lmap any) (ltrie any) (has-loops bool) (src-path str)
                             (notes (list str)) (nset any)) -> (values str (list str) any bool)
-    (if (not has-loops)
-      (values line notes nset nil)
+    (if (not has-loops) (values line notes nset nil)
       (let ((lower-line (ascii-lower line)))
-        (if (fx< (string-find lower-line "__al_loop_" 0) 0)
-          (values line notes nset nil)
+        (if (fx< (string-find lower-line "__al_loop_" 0) 0) (values line notes nset nil)
           (rewrite-loops-loop line lower-line 0 (len line) lmap ltrie src-path
                               (arity-line-p lower-line) (strbuf-new (len line)) notes nset nil)))))
 
@@ -1031,65 +931,43 @@
 
   ;; Returns the unique kind-D MapRow matching lower-name in O(1) via decl-idx, or nil if absent/ambiguous.
   (def- find-unique-decl ((rows any) (didx any) (lname str)) -> any
-    (let ((idx (get didx lname)))
-      (if (and (not (null idx)) (fx>= idx 0))
-        (at rows idx)
-        nil)))
+    (let ((idx (get didx lname))) (if (and (not (null idx)) (fx>= idx 0)) (at rows idx) nil)))
 
   ;; Returns the first (smallest-index) C or U row matching lname in O(1) via sorted cidx / uidx vectors.
   (def- find-first-cu ((rows any) (cidx any) (uidx any) (lname str)) -> any
-    (let ((cv (get cidx lname))
-          (uv (get uidx lname)))
+    (let ((cv (get cidx lname)) (uv (get uidx lname)))
       (cond
-        ((and (null cv) (null uv)) nil)
-        ((null cv) (at rows (at uv 0)))
-        ((null uv) (at rows (at cv 0)))
-        (t (let ((ci (at cv 0))
-                 (ui (at uv 0)))
-             (at rows (if (fx< ci ui) ci ui)))))))
+        ((and (null cv) (null uv)) nil) ((null cv) (at rows (at uv 0))) ((null uv) (at rows (at cv 0)))
+        (t (let ((ci (at cv 0)) (ui (at uv 0))) (at rows (if (fx< ci ui) ci ui)))))))
 
   ;; Returns the first C row (or else first U row) matching lname in O(1) via HAMT indices.
   (def- find-first-c-or-u ((rows any) (cidx any) (uidx any) (lname str)) -> any
     (let ((cv (get cidx lname)))
-      (if (not (null cv))
-        (at rows (at cv 0))
-        (let ((uv (get uidx lname)))
-          (if (null uv) nil (at rows (at uv 0)))))))
+      (if (not (null cv)) (at rows (at cv 0)) (let ((uv (get uidx lname))) (if (null uv) nil (at rows (at uv 0)))))))
 
   ;; True iff row r's aln span lies inside scope-row's aln span.
   (def- in-scope-row-p ((r any) (scope any)) -> bool
-    (and (span-le (at scope 1) (at scope 2) (at r 1) (at r 2))
-         (span-le (at r 3) (at r 4) (at scope 3) (at scope 4))))
+    (and (span-le (at scope 1) (at scope 2) (at r 1) (at r 2)) (span-le (at r 3) (at r 4) (at scope 3) (at scope 4))))
 
   ;; Binary search in ascending i64 vector v for the smallest value strictly greater than target, or -1.
   (def- bsearch-gt-i64 ((v any) (target i64) (lo i64) (hi i64) (ans i64)) -> i64
-    (if (fx> lo hi)
-      ans
-      (let* ((mid (fxshr (fx+ lo hi) 1))
-             (x (at v mid)))
-        (if (fx> x target)
-          (bsearch-gt-i64 v target lo (fx- mid 1) x)
-          (bsearch-gt-i64 v target (fx+ mid 1) hi ans)))))
+    (if (fx> lo hi) ans
+      (let* ((mid (fxshr (fx+ lo hi) 1)) (x (at v mid)))
+        (if (fx> x target) (bsearch-gt-i64 v target lo (fx- mid 1) x) (bsearch-gt-i64 v target (fx+ mid 1) hi ans)))))
 
   ;; Finds the smallest row index > fn-idx in sorted vector v whose row lies inside scope, or -1 in O(log K).
   (def- first-idx-in-scope ((rows any) (v any) (fn-idx i64) (scope any)) -> i64
-    (if (null v)
-      -1
+    (if (null v) -1
       (let ((idx (bsearch-gt-i64 v fn-idx 0 (fx- (len v) 1) -1)))
-        (if (and (fx>= idx 0) (in-scope-row-p (at rows idx) scope))
-          idx
-          -1))))
+        (if (and (fx>= idx 0) (in-scope-row-p (at rows idx) scope)) idx -1))))
 
   ;; Finds the first C or U row for lname contained in fn-idx's span in strict O(log M) time.
   (def- find-scope-cu ((rows any) (cidx any) (uidx any) (lname str) (fn-idx i64)) -> any
     (let* ((scope (at rows fn-idx))
            (ci (first-idx-in-scope rows (get cidx lname) fn-idx scope))
            (ui (first-idx-in-scope rows (get uidx lname) fn-idx scope)))
-      (cond
-        ((and (fx< ci 0) (fx< ui 0)) nil)
-        ((fx< ci 0) (at rows ui))
-        ((fx< ui 0) (at rows ci))
-        (t (at rows (if (fx< ci ui) ci ui))))))
+      (cond ((and (fx< ci 0) (fx< ui 0)) nil) ((fx< ci 0) (at rows ui)) ((fx< ui 0) (at rows ci))
+            (t (at rows (if (fx< ci ui) ci ui))))))
 
   ;; True iff s[pos..n) starts with pfx.
   (def- starts-with-at-p ((s str) (pos i64) (n i64) (pfx str)) -> bool
@@ -1098,190 +976,130 @@
   ;; True iff line[pos..n) starts with pfx followed by ':' or " in " (exact stock error header grammar).
   (def- stock-err-kind-p ((line str) (pos i64) (n i64) (pfx str)) -> bool
     (let ((ep (fx+ pos (len pfx))))
-      (and (starts-with-at-p line pos n pfx)
-           (or (starts-with-at-p line ep n ":")
-               (starts-with-at-p line ep n " in ")))))
+      (and (starts-with-at-p line pos n pfx) (or (starts-with-at-p line ep n ":") (starts-with-at-p line ep n " in ")))))
 
   ;; True iff line[pos..n) begins with a recognized stock Alien compiler diagnostic header prefix.
   (def- starts-with-stock-prefix-p ((line str) (pos i64) (n i64)) -> bool
-    (or (starts-with-at-p line pos n "LispError:")
-        (starts-with-at-p line pos n "Unbound variable:")
-        (stock-err-kind-p line pos n "Type error")
-        (stock-err-kind-p line pos n "Capability error")
-        (stock-err-kind-p line pos n "Effect error")
-        (starts-with-at-p line pos n "Arity mismatch:")
-        (starts-with-at-p line pos n "Non-exhaustive match on ")
-        (starts-with-at-p line pos n "Warning:")
-        (starts-with-at-p line pos n "Error:")
-        (stock-err-kind-p line pos n "Compile error")
-        (stock-err-kind-p line pos n "Module error")
-        (stock-err-kind-p line pos n "Ownership error")
-        (stock-err-kind-p line pos n "Borrow error")
-        (stock-err-kind-p line pos n "Linearity error")
-        (stock-err-kind-p line pos n "Refinement error")
-        (stock-err-kind-p line pos n "Macro error")
-        (stock-err-kind-p line pos n "Parse error")
-        (stock-err-kind-p line pos n "Syntax error")
-        (stock-err-kind-p line pos n "Trait error")
-        (stock-err-kind-p line pos n "Match error")
-        (stock-err-kind-p line pos n "Linear error")
-        (stock-err-kind-p line pos n "Contract error")
-        (stock-err-kind-p line pos n "Exhaustiveness")
-        (starts-with-at-p line pos n "warning:")
+    (or (starts-with-at-p line pos n "LispError:") (starts-with-at-p line pos n "Unbound variable:")
+        (stock-err-kind-p line pos n "Type error") (stock-err-kind-p line pos n "Capability error")
+        (stock-err-kind-p line pos n "Effect error") (starts-with-at-p line pos n "Arity mismatch:")
+        (starts-with-at-p line pos n "Non-exhaustive match on ") (starts-with-at-p line pos n "Warning:")
+        (starts-with-at-p line pos n "Error:") (stock-err-kind-p line pos n "Compile error")
+        (stock-err-kind-p line pos n "Module error") (stock-err-kind-p line pos n "Ownership error")
+        (stock-err-kind-p line pos n "Borrow error") (stock-err-kind-p line pos n "Linearity error")
+        (stock-err-kind-p line pos n "Refinement error") (stock-err-kind-p line pos n "Macro error")
+        (stock-err-kind-p line pos n "Parse error") (stock-err-kind-p line pos n "Syntax error")
+        (stock-err-kind-p line pos n "Trait error") (stock-err-kind-p line pos n "Match error")
+        (stock-err-kind-p line pos n "Linear error") (stock-err-kind-p line pos n "Contract error")
+        (stock-err-kind-p line pos n "Exhaustiveness") (starts-with-at-p line pos n "warning:")
         (starts-with-at-p line pos n "error:")))
 
   ;; Scans forward from col 0 over a non-whitespace path prefix until ':' or whitespace, returning ':' index or -1.
   (def- scan-path-colon ((line str) (i i64) (n i64)) -> i64
-    (if (fx>= i n)
-      -1
+    (if (fx>= i n) -1
       (let ((b (byte line i)))
-        (cond
-          ((fx= b 58) (if (fx> i 0) i -1))
-          ((or (fx= b 32) (fx= b 9) (fx= b 13) (fx= b 10)) -1)
-          (t (scan-path-colon line (fx+ i 1) n))))))
+        (cond ((fx= b 58) (if (fx> i 0) i -1))
+              ((or (fx= b 32) (fx= b 9) (fx= b 13) (fx= b 10)) -1)
+              (t (scan-path-colon line (fx+ i 1) n))))))
 
   ;; If line begins with a valid `file:L[:C]: ` coordinate header, returns offset of the message after ': ', else -1.
   (def- after-coord-prefix ((line str) (n i64)) -> i64
     (let ((ci (scan-path-colon line 0 n)))
-      (if (fx< ci 0)
-        -1
+      (if (fx< ci 0) -1
         (let ((sp (parse-gen-coord line 0 ci n nil)))
-          (if (null sp)
-            -1
-            (let ((p (at sp 1)))
-              (if (and (fx< p n) (fx= (byte line p) 58))
-                (skip-hws line (fx+ p 1) n)
-                -1)))))))
+          (if (null sp) -1
+            (let ((p (at sp 1))) (if (and (fx< p n) (fx= (byte line p) 58)) (skip-hws line (fx+ p 1) n) -1)))))))
 
   ;; True iff line is a recognized stock diagnostic header anchored at col 0 or a valid coordinate header.
   (def- is-stock-diag-header-p ((line str) (gen-path str)) -> bool
     (let ((n (len line)))
-      (cond
-        ((not (null (find-gen-span line gen-path))) t)
-        ((starts-with-stock-prefix-p line 0 n) t)
-        (t
-         (let ((ap (after-coord-prefix line n)))
-           (and (fx>= ap 0) (starts-with-stock-prefix-p line ap n)))))))
+      (cond ((not (null (find-gen-span line gen-path))) t) ((starts-with-stock-prefix-p line 0 n) t)
+            (t (let ((ap (after-coord-prefix line n))) (and (fx>= ap 0) (starts-with-stock-prefix-p line ap n)))))))
 
   ;; True iff line is a compiler backtrace frame line anchored at column 0 (`  at ...`).
-  (def- is-backtrace-at-line-p ((line str)) -> bool
-    (and (fx>= (len line) 5) (string-eq-at line 0 "  at ")))
+  (def- is-backtrace-at-line-p ((line str)) -> bool (and (fx>= (len line) 5) (string-eq-at line 0 "  at ")))
 
   ;; Extracts a single identifier token (plain or bar-quoted |...|) immediately after prefix in line, or nil.
   (def- extract-after ((line str) (prefix str)) -> any
     (let ((hit (string-find line prefix 0)))
-      (if (fx< hit 0)
-        nil
-        (let* ((n (len line))
-               (start (fx+ hit (len prefix))))
-          (cond
-            ((fx>= start n) nil)
-            ((fx= (byte line start) 124)
-             (let ((br (scan-bar-ident line start n)))
-               (if (and (not (null br)) (fx> (len (at br 0)) 0)) (at br 0) nil)))
-            (t
-             (let ((end (scan-ident-end line start n)))
-               (if (fx> end start) (sub line start end) nil))))))))
+      (if (fx< hit 0) nil
+        (let* ((n (len line)) (start (fx+ hit (len prefix))))
+          (cond ((fx>= start n) nil)
+                ((fx= (byte line start) 124)
+                 (let ((br (scan-bar-ident line start n))) (if (and (not (null br)) (fx> (len (at br 0)) 0)) (at br 0) nil)))
+                (t (let ((end (scan-ident-end line start n))) (if (fx> end start) (sub line start end) nil))))))))
 
   ;; True iff pos in s[0..n) is a valid scope-name terminator (EOL, CR/LF, or ':' followed by ws/CR/LF/EOL).
   (def- scope-end-ok-p ((s str) (pos i64) (n i64)) -> bool
-    (if (fx>= pos n)
-      t
+    (if (fx>= pos n) t
       (let ((b (byte s pos)))
         (or (fx= b 13) (fx= b 10)
-            (and (fx= b 58)
-                 (or (fx>= (fx+ pos 1) n)
-                     (let ((nb (byte s (fx+ pos 1))))
-                       (or (fx= nb 32) (fx= nb 9) (fx= nb 13) (fx= nb 10)))))))))
+            (and (fx= b 58) (or (fx>= (fx+ pos 1) n)
+                                (let ((nb (byte s (fx+ pos 1)))) (or (fx= nb 32) (fx= nb 9) (fx= nb 13) (fx= nb 10)))))))))
 
   ;; Walks byte-prefix HAMT dtrie over line[start..n) in O(match_len) zero-copy, requiring a unique boundary match.
   (def- resolve-colon-trie ((line str) (start i64) (pos i64) (n i64) (node any) (hit-end i64) (cnt i64)) -> any
     (let* ((ok (and (fx> pos start) (not (null (at node 1))) (scope-end-ok-p line pos n)))
-           (hit1 (if ok pos hit-end))
-           (cnt1 (if ok (fx+ cnt 1) cnt)))
+           (hit1 (if ok pos hit-end)) (cnt1 (if ok (fx+ cnt 1) cnt)))
       (if (or (fx>= pos n) (fx= (byte line pos) 13) (fx= (byte line pos) 10))
         (if (fx= cnt1 1) (vec 'found (sub line start hit1)) (vec 'unresolved ""))
-        (let* ((b (byte line pos))
-               (lo (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
-               (child (get (at node 0) lo)))
-          (if (null child)
-            (if (fx= cnt1 1) (vec 'found (sub line start hit1)) (vec 'unresolved ""))
+        (let* ((b (byte line pos)) (lo (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b)) (child (get (at node 0) lo)))
+          (if (null child) (if (fx= cnt1 1) (vec 'found (sub line start hit1)) (vec 'unresolved ""))
             (resolve-colon-trie line start (fx+ pos 1) n child hit1 cnt1))))))
 
   ;; Parses a single scope function name at start in line[start..n) (bar-quoted or O(match_len) dtrie walk), validating uniquely.
   (def- parse-and-resolve-scope ((line str) (start i64) (n i64) (didx any) (dtrie any)) -> any
     (cond
-      ((or (fx>= start n) (fx= (byte line start) 13) (fx= (byte line start) 10))
-       (vec 'unresolved ""))
+      ((or (fx>= start n) (fx= (byte line start) 13) (fx= (byte line start) 10)) (vec 'unresolved ""))
       ((fx= (byte line start) 124)
        (let ((br (scan-bar-ident line start n)))
-         (if (null br)
-           (vec 'unresolved "")
-           (let ((nm (at br 0))
-                 (ep (at br 1)))
-             (if (and (fx> (len nm) 0) (has didx (ascii-lower nm)) (scope-end-ok-p line ep n))
-               (vec 'found nm)
-               (vec 'unresolved ""))))))
+         (if (null br) (vec 'unresolved "")
+           (let ((nm (at br 0)) (ep (at br 1)))
+             (if (and (fx> (len nm) 0) (has didx (ascii-lower nm)) (scope-end-ok-p line ep n)) (vec 'found nm) (vec 'unresolved ""))))))
       (t (resolve-colon-trie line start start n dtrie start 0))))
 
   ;; Returns byte offset of the inner diagnostic kind after optional gen-path/coord prefix and LispError/Error/Warning wrappers.
   (def- diag-kind-pos ((line str) (n i64) (gen-path str)) -> i64
     (let* ((gs (find-gen-span line gen-path))
            (gp (if (and (not (null gs)) (not (at gs 4)) (fx< (at gs 1) n) (fx= (byte line (at gs 1)) 58))
-                 (skip-hws line (fx+ (at gs 1) 1) n)
-                 -1))
+                 (skip-hws line (fx+ (at gs 1) 1) n) -1))
            (cp (if (fx>= gp 0) gp (after-coord-prefix line n)))
            (p0 (if (fx>= cp 0) cp (skip-hws line 0 n))))
       (cond
         ((starts-with-at-p line p0 n "LispError:") (skip-hws line (fx+ p0 10) n))
-        ((starts-with-at-p line p0 n "Error:") (skip-hws line (fx+ p0 6) n))
-        ((starts-with-at-p line p0 n "error:") (skip-hws line (fx+ p0 6) n))
-        ((starts-with-at-p line p0 n "Warning:") (skip-hws line (fx+ p0 8) n))
-        ((starts-with-at-p line p0 n "warning:") (skip-hws line (fx+ p0 8) n))
+        ((or (starts-with-at-p line p0 n "Error:") (starts-with-at-p line p0 n "error:")) (skip-hws line (fx+ p0 6) n))
+        ((or (starts-with-at-p line p0 n "Warning:") (starts-with-at-p line p0 n "warning:")) (skip-hws line (fx+ p0 8) n))
         (t p0))))
 
   ;; Returns byte offset right after "Arity mismatch: " iff it sits at the diagnostic-kind position, else -1.
   (def- arity-diag-start ((line str) (gen-path str)) -> i64
-    (let* ((n (len line))
-           (p (diag-kind-pos line n gen-path)))
+    (let* ((n (len line)) (p (diag-kind-pos line n gen-path)))
       (if (starts-with-at-p line p n "Arity mismatch: ") (fx+ p 16) -1)))
 
   ;; Extracts `<fn>` from stock `... in <fn>[: ]` in O(match_len) (skipping top-level Arity mismatch and Unbound variable token).
   (def- extract-in-fn ((line str) (from i64) (gen-path str) (didx any) (dtrie any) (saw-cand bool)) -> any
-    (if (fx>= (arity-diag-start line gen-path) 0)
-      nil
-      (let* ((n (len line))
-             (ub (string-find line "Unbound variable: " from))
+    (if (fx>= (arity-diag-start line gen-path) 0) nil
+      (let* ((n (len line)) (ub (string-find line "Unbound variable: " from))
              (in-pos
                (if (fx>= ub 0)
                  (let* ((vs (fx+ ub 18))
-                        (ve (cond
-                              ((fx>= vs n) n)
-                              ((fx= (byte line vs) 124)
-                               (let ((br (scan-bar-ident line vs n))) (if (null br) n (at br 1))))
-                              (t (scan-ident-end line vs n)))))
+                        (ve (cond ((fx>= vs n) n)
+                                  ((fx= (byte line vs) 124) (let ((br (scan-bar-ident line vs n))) (if (null br) n (at br 1))))
+                                  (t (scan-ident-end line vs n)))))
                    (if (starts-with-at-p line ve n " in ") ve -1))
                  (string-find line " in " from))))
-        (if (fx< in-pos 0)
-          (if saw-cand (vec 'unresolved "") nil)
-          (parse-and-resolve-scope line (fx+ in-pos 4) n didx dtrie)))))
+        (if (fx< in-pos 0) (if saw-cand (vec 'unresolved "") nil) (parse-and-resolve-scope line (fx+ in-pos 4) n didx dtrie)))))
 
   ;; True iff line[pos..n) matches the exact stock arity suffix `[at least ]<N>[ to <M>] argument[s], got <K>` at EOL.
   (def- arity-suffix-ok-p ((line str) (pos i64) (n i64)) -> bool
     (let ((p0 (if (starts-with-at-p line pos n "at least ") (fx+ pos 9) pos)))
       (bind ((ok1 bool) (_1 i64) (p1 i64)) (parse-uint-loop line p0 n 0 0)
-        (if (not ok1)
-          nil
+        (if (not ok1) nil
           (let ((p2 (if (starts-with-at-p line p1 n " to ")
-                      (bind ((ok2 bool) (_2 i64) (q2 i64)) (parse-uint-loop line (fx+ p1 4) n 0 0)
-                        (if ok2 q2 -1))
-                      p1)))
-            (if (or (fx< p2 0) (not (starts-with-at-p line p2 n " argument")))
-              nil
-              (let* ((p3 (fx+ p2 9))
-                     (p4 (if (and (fx< p3 n) (fx= (byte line p3) 115)) (fx+ p3 1) p3)))
-                (if (not (starts-with-at-p line p4 n ", got "))
-                  nil
+                      (bind ((ok2 bool) (_2 i64) (q2 i64)) (parse-uint-loop line (fx+ p1 4) n 0 0) (if ok2 q2 -1)) p1)))
+            (if (or (fx< p2 0) (not (starts-with-at-p line p2 n " argument"))) nil
+              (let* ((p3 (fx+ p2 9)) (p4 (if (and (fx< p3 n) (fx= (byte line p3) 115)) (fx+ p3 1) p3)))
+                (if (not (starts-with-at-p line p4 n ", got ")) nil
                   (bind ((ok3 bool) (_3 i64) (p5 i64)) (parse-uint-loop line (fx+ p4 6) n 0 0)
                     (and ok3 (coord-arrow-end-p line p5 n)))))))))))
 
@@ -1291,9 +1109,7 @@
       (cond
         ((fx< exp 0) (if (fx= cnt 1) hit nil))
         ((and (fx> exp start) (arity-suffix-ok-p line (fx+ exp 9) n))
-         (let* ((cand (sub line start exp))
-                (lc (ascii-lower cand))
-                (ok (or (has cidx lc) (has didx lc))))
+         (let* ((cand (sub line start exp)) (lc (ascii-lower cand)) (ok (or (has cidx lc) (has didx lc))))
            (scan-arity-cands line start (fx+ exp 1) n cidx didx (if ok cand hit) (if ok (fx+ cnt 1) cnt))))
         (t (scan-arity-cands line start (fx+ exp 1) n cidx didx hit cnt)))))
 

@@ -479,9 +479,9 @@
     (if (fx= lines 1) (strbuf-push-byte! (strbuf-push-str! data first) 10) (strbuf-push-byte! data 10)))
 
   ;; Scans decoded SSE text in O(N) via monotonic CR/LF cursors (`data` arg 0 -> `__pwf`), zero-alloc first-line
-  ;; slice bounds `(d0, d1)`, inline u32/u16 field matching, and zero-alloc reuse of unchanged `id:` values.
+  ;; slice bounds `(d0, d1)`, inline u32/u16 field matching, and shared `tmpl` map (`{"event":"message","id":last-id}`).
   (def- parse-events-scan ((data !strbuf) (s str) (pos i64) (n i64) (next-lf i64) (next-cr i64)
-                           (lines i64) (d0 i64) (d1 i64) (ev-type str) (last-id str) (acc (list EventMap)))
+                           (lines i64) (d0 i64) (d1 i64) (ev-type str) (tmpl EventMap) (acc (list EventMap)))
     -> (list EventMap)
     (if (fx>= pos n) (reverse acc)
       (let ((lf (if (and (fx>= next-lf 0) (fx< next-lf pos)) (if (fx= (byte s pos) 10) pos (bytes-find-byte s pos 10)) next-lf))
@@ -490,37 +490,37 @@
           (let* ((use-cr (and (fx>= cr 0) (or (fx< lf 0) (fx< cr lf)))) (eol (if use-cr cr lf))
                  (next-pos (if use-cr (if (fx= lf (fx+ cr 1)) (fx+ cr 2) (fx+ cr 1)) (fx+ lf 1))))
             (if (fx= eol pos)
-              (if (fx= lines 0) (parse-events-scan data s next-pos n lf cr 0 0 0 "" last-id acc)
-                (let* ((ev-name (if (fx= (len ev-type) 0) "message" ev-type))
-                       (data-str (cond ((fx= lines 1) (sub s d0 d1))
+              (if (fx= lines 0) (parse-events-scan data s next-pos n lf cr 0 0 0 "" tmpl acc)
+                (let* ((data-str (cond ((fx= lines 1) (sub s d0 d1))
                                        ((fx> (strbuf-len data) (max-str-bytes)) (str-limit-error))
                                        (t (strbuf-to-str data))))
-                       ((cleared !strbuf) (if (fx= lines 1) data (strbuf-clear! data))))
-                  (parse-events-scan cleared s next-pos n lf cr 0 0 0 "" last-id
-                                     (cons (map "event" ev-name "data" data-str "id" last-id) acc))))
+                       ((cleared !strbuf) (if (fx= lines 1) data (strbuf-clear! data)))
+                       (ev-m (if (fx= (len ev-type) 0) (put tmpl "data" data-str) (put (put tmpl "event" ev-type) "data" data-str))))
+                  (parse-events-scan cleared s next-pos n lf cr 0 0 0 "" tmpl (cons ev-m acc))))
               (case (byte s pos)
                 ((100)
                  (if (and (field-end-p s (fx+ pos 4) eol) (fx= (bytes-u32-at s pos) 1635017060))
                    (let ((start (field-start s (fx+ pos 4) eol)))
                      (cond
                        ((and (fx= lines 0) (not use-cr) (fx< next-pos n) (fx= (byte s next-pos) 10))
-                        (parse-events-scan data s (fx+ next-pos 1) n next-pos cr 0 0 0 "" last-id
-                                           (cons (map "event" (if (fx= (len ev-type) 0) "message" ev-type) "data" (sub s start eol) "id" last-id) acc)))
-                       ((fx= lines 0) (parse-events-scan data s next-pos n lf cr 1 start eol ev-type last-id acc))
+                        (let ((ds (sub s start eol)))
+                          (parse-events-scan data s (fx+ next-pos 1) n next-pos cr 0 0 0 "" tmpl
+                                             (cons (if (fx= (len ev-type) 0) (put tmpl "data" ds) (put (put tmpl "event" ev-type) "data" ds)) acc))))
+                       ((fx= lines 0) (parse-events-scan data s next-pos n lf cr 1 start eol ev-type tmpl acc))
                        (t (let (((db !strbuf) (if (fx= lines 1) (strbuf-push-byte! (strbuf-push-slice! data s d0 d1) 10) (strbuf-push-byte! data 10))))
-                            (parse-events-scan (if (fx< start eol) (strbuf-push-slice! db s start eol) db) s next-pos n lf cr 2 0 0 ev-type last-id acc)))))
-                   (parse-events-scan data s next-pos n lf cr lines d0 d1 ev-type last-id acc)))
+                            (parse-events-scan (if (fx< start eol) (strbuf-push-slice! db s start eol) db) s next-pos n lf cr 2 0 0 ev-type tmpl acc)))))
+                   (parse-events-scan data s next-pos n lf cr lines d0 d1 ev-type tmpl acc)))
                 ((105)
-                 (let ((id1 (if (and (field-end-p s (fx+ pos 2) eol) (fx= (bytes-u16-at s pos) 25705))
-                              (let* ((st (field-start s (fx+ pos 2) eol)) (vl (fx- eol st)))
-                                (cond ((and (fx= vl (len last-id)) (string-eq-at s st last-id)) last-id)
-                                      ((fx< (bytes-find-byte-in s st eol 0) 0) (sub s st eol)) (t last-id)))
-                              last-id)))
-                   (parse-events-scan data s next-pos n lf cr lines d0 d1 ev-type id1 acc)))
+                 (let ((tmpl1 (if (and (field-end-p s (fx+ pos 2) eol) (fx= (bytes-u16-at s pos) 25705))
+                                (let* ((st (field-start s (fx+ pos 2) eol)) (vl (fx- eol st)) (last-id (get tmpl "id")))
+                                  (cond ((and (fx= vl (len last-id)) (string-eq-at s st last-id)) tmpl)
+                                        ((fx< (bytes-find-byte-in s st eol 0) 0) (put tmpl "id" (sub s st eol))) (t tmpl)))
+                                tmpl)))
+                   (parse-events-scan data s next-pos n lf cr lines d0 d1 ev-type tmpl1 acc)))
                 ((101) (parse-events-scan data s next-pos n lf cr lines d0 d1
                                           (if (and (field-end-p s (fx+ pos 5) eol) (fx= (bytes-u32-at s pos) 1852143205) (fx= (byte s (fx+ pos 4)) 116))
-                                            (field-value s (fx+ pos 5) eol) ev-type) last-id acc))
-                (else (parse-events-scan data s next-pos n lf cr lines d0 d1 ev-type last-id acc)))))))))
+                                            (field-value s (fx+ pos 5) eol) ev-type) tmpl acc))
+                (else (parse-events-scan data s next-pos n lf cr lines d0 d1 ev-type tmpl acc)))))))))
 
   ;; Zero-copy O(1) FBIP freeze of `!u8-vec` prefix `out[0..olen)` into a `str`.
   ;; Non-acyclic guard keeps `pwf` from demoting `rt_fbip_bytes_from_tvec` on loop-carried buffers.
@@ -561,7 +561,7 @@
           ;; Minimum-capacity initial `!strbuf` avoids reserving 64 B on single-line events.
           (parse-events-scan (strbuf-new 0) clean 0 n
                              (bytes-find-byte clean 0 10)
-                             (bytes-find-byte clean 0 13) 0 0 0 "" "" nil)))))
+                             (bytes-find-byte clean 0 13) 0 0 0 "" (map "event" "message" "id" "") nil)))))
 
   ;; Creates an empty byte-chunk streaming SSE parser state handling split UTF-8, split BOM, and split CRLF.
   (def (sse-chunk-state-init v) () -> (SseMap v)
@@ -600,17 +600,17 @@
     (if (fx>= field-end eol) eol
       (let ((start (fx+ field-end 1))) (if (and (fx< start eol) (fx= (byte s start) 32)) (fx+ start 1) start))))
 
-  ;; Scans one decoded chunk slice with monotonic CR/LF cursors and register-threaded SSE state.
+  ;; Scans one decoded chunk slice with monotonic CR/LF cursors, shared `tmpl` map, and register-threaded SSE state.
   (def- (scan-chunk-loop v) ((s str) (pos i64) (n i64) (next-lf i64) (next-cr i64)
-                             (prev (list str)) (lines i64) (first str) (data !strbuf) (ev-type str) (last-id str)
+                             (prev (list str)) (lines i64) (first str) (data !strbuf) (ev-type str) (tmpl EventMap)
                              (retry (? i64)) (line-parts (list str)) (ev-rev (list EventMap)))
     -> (values (SseMap v) (list str) bool (list EventMap))
     (if (fx>= pos n)
-      (values (pack-sse-state (chunk-data-parts prev lines first data) ev-type last-id retry) line-parts nil ev-rev)
+      (values (pack-sse-state (chunk-data-parts prev lines first data) ev-type (get tmpl "id") retry) line-parts nil ev-rev)
       (let ((lf (if (and (fx>= next-lf 0) (fx< next-lf pos)) (if (fx= (byte s pos) 10) pos (bytes-find-byte s pos 10)) next-lf))
             (cr (if (and (fx>= next-cr 0) (fx< next-cr pos)) (bytes-find-byte s pos 13) next-cr)))
         (if (and (fx< lf 0) (fx< cr 0))
-          (values (pack-sse-state (chunk-data-parts prev lines first data) ev-type last-id retry)
+          (values (pack-sse-state (chunk-data-parts prev lines first data) ev-type (get tmpl "id") retry)
                   (cons (sub s pos n) line-parts) nil ev-rev)
           (let* ((use-cr (and (fx>= cr 0) (or (fx< lf 0) (fx< cr lf))))
                  (eol (if use-cr cr lf))
@@ -625,50 +625,50 @@
             (cond
               ((and (fx>= lpos leol) (null prev) (fx= lines 0))
                (if trail-cr
-                 (values (pack-sse-state nil "" last-id retry) nil t ev-rev)
-                 (scan-chunk-loop s next-pos n lf cr nil 0 "" data "" last-id retry nil ev-rev)))
+                 (values (pack-sse-state nil "" (get tmpl "id") retry) nil t ev-rev)
+                 (scan-chunk-loop s next-pos n lf cr nil 0 "" data "" tmpl retry nil ev-rev)))
               ((and (fx>= lpos leol) (null prev) (fx= lines 1))
-               (let ((ev-rev1 (cons (map "event" (if (fx= (len ev-type) 0) "message" ev-type) "data" first "id" last-id) ev-rev)))
-                 (if trail-cr (values (pack-sse-state nil "" last-id retry) nil t ev-rev1)
-                   (scan-chunk-loop s next-pos n lf cr nil 0 "" data "" last-id retry nil ev-rev1))))
+               (let ((ev-rev1 (cons (if (fx= (len ev-type) 0) (put tmpl "data" first) (put (put tmpl "event" ev-type) "data" first)) ev-rev)))
+                 (if trail-cr (values (pack-sse-state nil "" (get tmpl "id") retry) nil t ev-rev1)
+                   (scan-chunk-loop s next-pos n lf cr nil 0 "" data "" tmpl retry nil ev-rev1))))
               ((fx>= lpos leol)
-               (let ((ev-rev1 (cons (map "event" (if (fx= (len ev-type) 0) "message" ev-type)
-                                         "data" (chunk-event-data prev lines first data) "id" last-id) ev-rev)))
-                 (if trail-cr (values (pack-sse-state nil "" last-id retry) nil t ev-rev1)
-                   (scan-chunk-loop s next-pos n lf cr nil 0 "" (strbuf-new 0) "" last-id retry nil ev-rev1))))
+               (let* ((ds (chunk-event-data prev lines first data))
+                      (ev-rev1 (cons (if (fx= (len ev-type) 0) (put tmpl "data" ds) (put (put tmpl "event" ev-type) "data" ds)) ev-rev)))
+                 (if trail-cr (values (pack-sse-state nil "" (get tmpl "id") retry) nil t ev-rev1)
+                   (scan-chunk-loop s next-pos n lf cr nil 0 "" (strbuf-new 0) "" tmpl retry nil ev-rev1))))
               ((and (fx= (byte ls lpos) 100) (field-end-p ls (fx+ lpos 4) leol) (fx= (bytes-u32-at ls lpos) 1635017060))
                (let ((start (field-start ls (fx+ lpos 4) leol)))
                  (cond
                    ((and (null line-parts) (null prev) (fx= lines 0) (not use-cr) (fx< next-pos n) (fx= (byte s next-pos) 10))
-                    (scan-chunk-loop s (fx+ next-pos 1) n next-pos cr nil 0 "" data "" last-id retry nil
-                                     (cons (map "event" (if (fx= (len ev-type) 0) "message" ev-type)
-                                                "data" (sub s start eol) "id" last-id) ev-rev)))
+                    (scan-chunk-loop s (fx+ next-pos 1) n next-pos cr nil 0 "" data "" tmpl retry nil
+                                     (cons (let ((ds (sub s start eol))) (if (fx= (len ev-type) 0) (put tmpl "data" ds) (put (put tmpl "event" ev-type) "data" ds))) ev-rev)))
                    ((and (fx= lines 0) trail-cr)
-                    (values (pack-sse-state (cons (sub ls start leol) prev) ev-type last-id retry) nil t ev-rev))
+                    (values (pack-sse-state (cons (sub ls start leol) prev) ev-type (get tmpl "id") retry) nil t ev-rev))
                    ((fx= lines 0)
-                    (scan-chunk-loop s next-pos n lf cr prev 1 (sub ls start leol) data ev-type last-id retry nil ev-rev))
+                    (scan-chunk-loop s next-pos n lf cr prev 1 (sub ls start leol) data ev-type tmpl retry nil ev-rev))
                    (t
                     (let* (((d0 !strbuf) (data-sep data lines first))
                            ((d1 !strbuf) (strbuf-push-slice! d0 ls start leol)))
                       (if trail-cr
-                        (values (pack-sse-state (chunk-data-parts prev 2 "" d1) ev-type last-id retry) nil t ev-rev)
-                        (scan-chunk-loop s next-pos n lf cr prev 2 "" d1 ev-type last-id retry nil ev-rev)))))))
+                        (values (pack-sse-state (chunk-data-parts prev 2 "" d1) ev-type (get tmpl "id") retry) nil t ev-rev)
+                        (scan-chunk-loop s next-pos n lf cr prev 2 "" d1 ev-type tmpl retry nil ev-rev)))))))
               (t
                (let* ((b (byte ls lpos))
                       (et1 (if (and (fx= b 101) (field-end-p ls (fx+ lpos 5) leol) (fx= (bytes-u32-at ls lpos) 1852143205) (fx= (byte ls (fx+ lpos 4)) 116))
                              (field-value ls (fx+ lpos 5) leol)
                              ev-type))
-                      (id1 (if (and (fx= b 105) (field-end-p ls (fx+ lpos 2) leol) (fx= (bytes-u16-at ls lpos) 25705))
-                             (let ((val (field-value ls (fx+ lpos 2) leol)))
-                               (if (fx< (bytes-find-byte val 0 0) 0) val last-id))
-                             last-id))
+                      (tmpl1 (if (and (fx= b 105) (field-end-p ls (fx+ lpos 2) leol) (fx= (bytes-u16-at ls lpos) 25705))
+                               (let* ((st (field-start ls (fx+ lpos 2) leol)) (vl (fx- leol st)) (last-id (get tmpl "id")))
+                                 (cond ((and (fx= vl (len last-id)) (string-eq-at ls st last-id)) tmpl)
+                                       ((fx< (bytes-find-byte-in ls st leol 0) 0) (put tmpl "id" (sub ls st leol))) (t tmpl)))
+                               tmpl))
                       (r1 (if (and (fx= b 114) (field-end-p ls (fx+ lpos 5) leol) (fx= (bytes-u32-at ls lpos) 1920230770) (fx= (byte ls (fx+ lpos 4)) 121))
                             (let ((ms (parse-retry-ms (field-value ls (fx+ lpos 5) leol))))
                               (if (fx>= ms 0) ms retry))
                             retry)))
                  (if trail-cr
-                   (values (pack-sse-state (chunk-data-parts prev lines first data) et1 id1 r1) nil t ev-rev)
-                   (scan-chunk-loop s next-pos n lf cr prev lines first data et1 id1 r1 nil ev-rev))))))))))
+                   (values (pack-sse-state (chunk-data-parts prev lines first data) et1 (get tmpl1 "id") r1) nil t ev-rev)
+                   (scan-chunk-loop s next-pos n lf cr prev lines first data et1 tmpl1 r1 nil ev-rev))))))))))
 
   ;; Feeds one raw byte chunk into streaming SSE chunk state, returning (cons next-st emitted-events-list).
   ;; Handles arbitrary splits across multi-byte UTF-8 sequences, leading UTF-8 BOM, and CRLF boundaries.
@@ -706,7 +706,7 @@
                           (scan-chunk-loop s0 start-pos n0 init-lf init-cr
                                            (if (pairp dp-raw) (sse-node dp-raw) nil) 0 "" (strbuf-new 0)
                                            (if (stringp et-raw) (sse-node et-raw) "")
-                                           (if (stringp id-raw) (sse-node id-raw) "")
+                                           (map "event" "message" "id" (if (stringp id-raw) (sse-node id-raw) ""))
                                            (if (fixnump rt-raw) (sse-node rt-raw) nil)
                                            (if (pairp lp-raw) (sse-node lp-raw) nil) nil)
                       (let* ((chunk-events (reverse chunk-ev-rev))
