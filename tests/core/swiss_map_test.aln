@@ -349,6 +349,37 @@
          (_ (verify-colliders c0 0 4096 0)))
     (sm/sm-len c0)))
 
+;; Fold control bytes ctrl[i..cap) of m into an order-sensitive checksum (pins exact slot placement).
+(def- ctrl-checksum ((m &sm/SwissMapI64) (cap i64) (i i64) (acc i64)) -> i64
+  (if (fx>= i cap)
+    acc
+    (ctrl-checksum m cap (fx+ i 1) (fxand (fx+ (fx* acc 1000003) (fx+ (sm/ctrl-at m i) 1)) 1152921504606846975))))
+
+;; Insert colliders [i..n), key i landing on home group (i * i) mod 8 (skewed overlap across overflowing homes).
+(def- insert-multi-home ((m sm/SwissMapI64) (i i64) (n i64)) -> sm/SwissMapI64
+  (if (fx>= i n)
+    m
+    (insert-multi-home (sm/put! m (collider-key i (fxand (fx* i i) 7)) (fx+ (fx* i 13) 5)) (fx+ i 1) n)))
+
+;; Verify every key of insert-multi-home [i..n) via Dual-Body check-key.
+(def- verify-multi-home ((m &sm/SwissMapI64) (i i64) (n i64)) -> i64
+  (if (fx>= i n)
+    0
+    (progn
+      (check-key m (collider-key i (fxand (fx* i i) 7)) t (fx+ (fx* i 13) 5))
+      (verify-multi-home m (fx+ i 1) n))))
+
+;; Regression test for per-home overflow cursors in rehash-loop: 6,000 keys over skewed home groups (i*i) mod 8
+;; grow 16 -> 8192 so overflowing homes collide with other overflowing homes; verify both lookups and exact ctrl bytes.
+(def- test-multi-home-overflow-cursors () -> i64
+  (let* (((m0 sm/SwissMapI64) (insert-multi-home (sm/new) 0 6000))
+         (_ (check-invariants m0))
+         (_ (assert-eq (sm/sm-len m0) 6000 "6000 multi-home colliders inserted"))
+         (_ (assert-eq (sm/sm-cap m0) 8192 "6000 multi-home colliders fit in cap 8192"))
+         (_ (verify-multi-home m0 0 6000))
+         (_ (assert-eq (ctrl-checksum m0 8192 0 0) 571082288362826974 "multi-home control bytes pinned")))
+    (sm/sm-len m0)))
+
 ;; Regression test for del-slow!: insert 20 same-(h1=0, h2=77) colliders into (with-capacity 28)
 ;; (filling all 16 lanes of group 0 and overflowing 4 into group 1), delete non-lowest lane 3 via
 ;; del-slow! (assert ctrl[3] == 254 DELETED, growth_left unchanged, all 19 remaining keys found),
@@ -539,9 +570,10 @@
          (c1 (test-unit-edges))
          (c2 (test-rehash-boundaries))
          (c3 (test-deleted-reuse-and-colliders))
+         (c3m (test-multi-home-overflow-cursors))
          (c3d (test-del-slow-regression))
          (c4 (test-deletion-storm))
          (dsum (diff-loop (sm/new) (make-map) 0 20000 31415926535 0 0 0 0 0 0 0)))
     (cat "ALL_TESTS_PASSED swiss_map hash_pairs=" (str c0)
          " unit=" (str c1) " cap=" (str c2) " colliders=" (str c3)
-         " del_slow=" (str c3d) " storm_cap=" (str c4) " " dsum)))
+         " multi_home=" (str c3m) " del_slow=" (str c3d) " storm_cap=" (str c4) " " dsum)))
