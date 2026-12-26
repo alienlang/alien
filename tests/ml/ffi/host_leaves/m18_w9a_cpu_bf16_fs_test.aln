@@ -518,6 +518,7 @@
       "  assert(bf16ffi_as_hstu_rhs_nonfinite((const uint8_t *)&one_fin, 2, INT64_MAX, 1, 1) == 0);"
       "  assert(bf16ffi_as_hstu_rhs_nonfinite((const uint8_t *)&one_nan, 2, INT64_MAX, 1, 1) == 1);"
       "}"
+      "/* Needs -ffp-contract=off. For 604x453 on 7 threads the costs tie at 3624/7, so the last rounding decides. */"
       "__attribute__((noinline)) static int64_t ref_directa_tc(int64_t M, int64_t N, int64_t K, int64_t np64, int64_t nt) {"
       "  if (nt < 4 || np64 < 4) return 1;"
       "  int64_t tc = 1; double best = 1e30;"
@@ -700,7 +701,7 @@
     (if (stringp gcc)
       (let* ((bin (sh/path-join tmp "w9a_gcc_ssp"))
              (po (if is-x64 (build-prod-fenv-rm-obj! tmp (str gcc) "gcc") ""))
-             (base-args (list (str gcc) "-std=c11" "-O2" "-g" "-frounding-math" "-Wall" "-Wextra" "-Werror"
+             (base-args (list (str gcc) "-std=c11" "-O2" "-g" "-ffp-contract=off" "-frounding-math" "-Wall" "-Wextra" "-Werror"
                               "-D_FORTIFY_SOURCE=2" "-fstack-protector-all" csrc o1))
              (args (append base-args (if is-x64 (list po "-lm" "-o" bin) (list "-lm" "-o" bin))))
              (cr (sh/exec-cmd args ""))
@@ -720,7 +721,7 @@
     (if (stringp clang)
       (let* ((bin (sh/path-join tmp "w9a_clang_ubsan"))
              (po (if is-x64 (build-prod-fenv-rm-obj! tmp (str clang) "clang") ""))
-             (base-args (list (str clang) "-std=c11" "-O2" "-frounding-math" "-Wall" "-Wextra" "-Werror"
+             (base-args (list (str clang) "-std=c11" "-O2" "-ffp-contract=off" "-frounding-math" "-Wall" "-Wextra" "-Werror"
                               "-fsanitize=undefined" "-fsanitize-trap=undefined" csrc o1))
              (args (append base-args (if is-x64 (list po "-lm" "-o" bin) (list "-lm" "-o" bin))))
              (cr (sh/exec-cmd args ""))
