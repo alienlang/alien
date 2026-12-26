@@ -1,0 +1,289 @@
+;;; Pure-Alien (--strict-types --caps none, Wasm32 --wasm-compact --wasm-no-tail-call safe) regression & adversarial
+;;; suite for compress.snappy Wave-7W optimizations: zero-LUT algebraic Copy1/Copy2 decode, 8-tag (512B/iter) Copy2
+;;; run coalescing, O(log k) copy-doubling!, zero-STLF short-overlap copy, 64B/iter long-match encode, and O(1) stack.
+(import compress.snappy :as s)
+(import data.columnar_wire :as w)
+(import result :as r)
+
+;; Deterministic 31-bit xorshift PRNG.
+(def- rng ((x i64)) -> i64
+  (let* ((a (fxand (fxxor x (fxshl x 13)) 2147483647))
+         (b (fxxor a (fxshr a 17))))
+    (fxand (fxxor b (fxshl b 5)) 2147483647)))
+
+;; Generates a deterministic pseudo-random byte string of length n.
+(def- gen-rand ((n i64) (seed i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb)
+    (let ((nx (rng seed)))
+      (gen-rand (fx- n 1) nx (strbuf-push-byte! sb (fxand nx 255))))))
+
+;; Generates a periodic byte string of length n with period p >= 1.
+(def- gen-per ((n i64) (p i64) (seed i64) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (gen-per n p seed (fx+ i 1) (strbuf-push-byte! sb (fxand (fx+ seed (fx* (fxmod i p) 41)) 255)))))
+
+;; Appends cnt Copy2(k, d) tags to sb.
+(def- push-c2 ((sb !strbuf) (cnt i64) (d i64) (k i64)) -> !strbuf
+  (if (fx<= cnt 0) sb
+    (let* (((s1 !strbuf) (strbuf-push-byte! sb (fxor 2 (fxshl (fx- k 1) 2))))
+           ((s2 !strbuf) (strbuf-push-byte! s1 (fxand d 255))))
+      (push-c2 (strbuf-push-byte! s2 (fxand (fxshr d 8) 255)) (fx- cnt 1) d k))))
+
+;; Appends a Snappy literal tag + payload for 1 <= len(lit) <= 256.
+(def- push-lit ((sb !strbuf) (lit str)) -> !strbuf
+  (let ((n (len lit)))
+    (if (fx<= n 60)
+      (strbuf-push-str! (strbuf-push-byte! sb (fxshl (fx- n 1) 2)) lit)
+      (strbuf-push-str! (strbuf-push-byte! (strbuf-push-byte! sb 240) (fx- n 1)) lit))))
+
+;; Verifies exact byte equality between string s[0..n) and u8-vec v[0..n).
+(def- u8-eq-str? ((v &u8-vec) (s str) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((fx= (u8-vec-ref v i) (byte s i)) (u8-eq-str? v s (fx+ i 1) n))
+    (t nil)))
+
+;; Verifies exact Err message string from Result<str, str>.
+(def- err-eq? ((x (r/Result str str)) (want str)) -> bool
+  (match x ((r/Err msg) (equal msg want)) (_ nil)))
+
+;; Verifies s[i] == s[i - d] for all i in [i, end).
+(def- period-ok? ((s str) (i i64) (d i64) (end i64)) -> bool
+  (cond
+    ((fx>= i end) t)
+    ((fx= (byte s i) (byte s (fx- i d))) (period-ok? s (fx+ i 1) d end))
+    (t nil)))
+
+;; Verifies round-trip across decompress, decompress-limit, decompress-range (padded), decompress-into-u8!, and decompress-to-u8-cap.
+(def- rt-all-apis? ((src str)) -> bool
+  (match (s/compress src)
+    ((r/Err _) nil)
+    ((r/Ok wire)
+     (let* ((n (len src))
+            (pad (cat "PRE" wire "SUF"))
+            (e (fx+ 3 (len wire)))
+            (ok1 (match (s/decompress wire) ((r/Ok v) (equal v src)) (_ nil)))
+            (ok2 (match (s/decompress-limit wire n) ((r/Ok v) (equal v src)) (_ nil)))
+            (ok3 (match (s/decompress-range pad 3 e n) ((r/Ok v) (equal v src)) (_ nil)))
+            ((u0 !u8-vec) (s/decompress-into-u8! pad 3 e n (u8-vec-make (fx+ n 16) 165)))
+            (u1 (s/decompress-to-u8 pad 3 e n))
+            ((u2 !u8-vec) (s/decompress-to-u8-cap pad 3 e n (fx+ n 12))))
+       (and ok1 ok2 ok3
+            (fx= (u8-vec-len u0) (fx+ n 16)) (u8-eq-str? u0 src 0 n)
+            (fx= (u8-vec-len u1) (fx+ n 16)) (u8-eq-str? u1 src 0 n)
+            (fx= (u8-vec-len u2) (fx+ n 28)) (u8-eq-str? u2 src 0 n))))))
+
+;; Checks 8-tag (512B/iter) copy2-run-scan and copy-doubling! across period d and run counts 1, 7, 8, 9, 16, 25, 64.
+(def- check-c2-run ((d i64) (cnt i64) (tail-k i64)) -> bool
+  (let* ((seed-n (fx+ d 4))
+         (seed-bytes (gen-rand seed-n (fx+ 101 (fx* d 17)) (strbuf-new seed-n)))
+         (tot (fx+ seed-n (fx+ (fx* cnt 64) tail-k)))
+         ((sb0 !strbuf) (strbuf-push-str! (strbuf-push-byte! (strbuf-push-str! (strbuf-new 256) (w/uvar tot))
+                                                             (fxshl (fx- seed-n 1) 2))
+                                          seed-bytes))
+         ((sb1 !strbuf) (push-c2 sb0 cnt d 64))
+         (wire (strbuf-to-str (if (fx> tail-k 0) (push-c2 sb1 1 d tail-k) sb1)))
+         (pad (cat "XX" wire "YY"))
+         (e (fx+ 2 (len wire))))
+    (match (s/decompress wire)
+      ((r/Err _) nil)
+      ((r/Ok out)
+       (let* (((u !u8-vec) (s/decompress-into-u8! pad 2 e tot (u8-vec-make (fx+ tot 16) 90)))
+              (ok-pref (equal (sub out 0 seed-n) seed-bytes))
+              (ok-per (period-ok? out seed-n d tot)))
+         (and (fx= (len out) tot) ok-pref ok-per
+              (fx= (u8-vec-len u) (fx+ tot 16)) (u8-eq-str? u out 0 tot)))))))
+
+;; Sweeps copy2-run-scan and copy-doubling! over d in 1..17 and run counts around 8-tag burst boundaries including 64.
+(def- periodic-runs-ok? ((d i64)) -> bool
+  (cond
+    ((fx> d 17) t)
+    ((and (check-c2-run d 1 0) (check-c2-run d 7 0) (check-c2-run d 8 0)
+          (check-c2-run d 9 13) (check-c2-run d 16 1) (check-c2-run d 25 37) (check-c2-run d 64 11))
+     (periodic-runs-ok? (fx+ d 1)))
+    (t nil)))
+
+;; Builds a prefix with inline 20B-random + 4B-match chunks so scan-enc-fast! climbs near olim before a long run.
+(def- build-olim-pref ((sb !strbuf) (chunks i64) (seed i64)) -> !strbuf
+  (if (fx<= chunks 0) sb
+    (let* ((chunk (gen-rand 20 seed (strbuf-new 20)))
+           ((s1 !strbuf) (strbuf-push-str! sb chunk)))
+      (build-olim-pref (strbuf-push-str! s1 "W7W!") (fx- chunks 1) (rng (fx+ seed 19))))))
+
+;; Tests directed encoder boundaries: long-match mismatches at k=64/65/67/68, offset 65534/65535/65536, and op > olim bailout.
+(def- enc-directed-ok? () -> bool
+  (let* ((tail (gen-rand 128 8191 (strbuf-new 128)))
+         ;; Exact long-match lengths 64, 65, 67, 68 (plus 52, 66, 128, 129, 131, 132) inside p<0 continuation.
+         (lm-ok
+           (and (rt-all-apis? (cat (gen-per 53 1 65 0 (strbuf-new 53)) tail))
+                (rt-all-apis? (cat (gen-per 65 1 65 0 (strbuf-new 65)) tail))
+                (rt-all-apis? (cat (gen-per 66 1 65 0 (strbuf-new 66)) tail))
+                (rt-all-apis? (cat (gen-per 67 1 65 0 (strbuf-new 67)) tail))
+                (rt-all-apis? (cat (gen-per 68 1 65 0 (strbuf-new 68)) tail))
+                (rt-all-apis? (cat (gen-per 69 1 65 0 (strbuf-new 69)) tail))
+                (rt-all-apis? (cat (gen-per 129 1 65 0 (strbuf-new 129)) tail))
+                (rt-all-apis? (cat (gen-per 130 1 65 0 (strbuf-new 130)) tail))
+                (rt-all-apis? (cat (gen-per 132 1 65 0 (strbuf-new 132)) tail))
+                (rt-all-apis? (cat (gen-per 133 1 65 0 (strbuf-new 133)) tail))
+                (rt-all-apis? (cat (gen-per 72 8 33 0 (strbuf-new 72)) tail))
+                (rt-all-apis? (cat (gen-per 73 8 33 0 (strbuf-new 73)) tail))
+                (rt-all-apis? (cat (gen-per 75 8 33 0 (strbuf-new 75)) tail))
+                (rt-all-apis? (cat (gen-per 76 8 33 0 (strbuf-new 76)) tail))))
+         ;; Real 32B pattern at offset 0 repeated at exact 65534, 65535 (max valid u16 ring offset), and 65536 (wrap -> no match).
+         (pat (gen-rand 32 7777 (strbuf-new 32)))
+         (s65534 (cat pat (gen-rand 65502 10534 (strbuf-new 65502)) pat tail))
+         (s65535 (cat pat (gen-rand 65503 10535 (strbuf-new 65503)) pat tail))
+         (s65536 (cat pat (gen-rand 65504 10536 (strbuf-new 65504)) pat tail))
+         (off-ok
+           (and (rt-all-apis? s65534) (rt-all-apis? s65535) (rt-all-apis? s65536)
+                (match (s/compress s65535)
+                  ((r/Ok w5) (match (s/compress s65536) ((r/Ok w6) (fx< (len w5) (len w6))) (_ nil)))
+                  (_ nil))))
+         ;; op > olim bailout during p<0 long-match continuation: 1535 inline chunks (~35.3 KiB out) + 4096B run + tail.
+         ((sb0 !strbuf) (strbuf-push-str! (strbuf-new 42000) "W7W!"))
+         ((sb1 !strbuf) (build-olim-pref sb0 1535 4242))
+         (run4k (gen-per 4096 1 65 0 (strbuf-new 4096)))
+         (olim-src (strbuf-to-str (strbuf-push-str! (strbuf-push-str! sb1 run4k) tail))))
+    (and lm-ok off-ok (rt-all-apis? olim-src))))
+
+;; Sweeps 64B/iter long-match encoder + emit-outer-match! flim boundary across exact lengths 0..260 and large RLE/periodic sizes.
+(def- enc-boundaries-ok? ((n i64)) -> bool
+  (cond
+    ((fx> n 260)
+     (and (enc-directed-ok?)
+          (rt-all-apis? (gen-per 1024 1 65 0 (strbuf-new 1024)))
+          (rt-all-apis? (gen-per 4096 3 19 0 (strbuf-new 4096)))
+          (rt-all-apis? (gen-per 16384 7 42 0 (strbuf-new 16384)))
+          (rt-all-apis? (gen-per 131072 1 0 0 (strbuf-new 131072)))
+          (rt-all-apis? (gen-per 131072 8 77 0 (strbuf-new 131072)))
+          (rt-all-apis? (gen-rand 65536 999 (strbuf-new 65536)))))
+    ((rt-all-apis? (gen-per n (fx+ 1 (fxmod n 9)) (fx+ 7 n) 0 (strbuf-new n)))
+     (enc-boundaries-ok? (fx+ n 1)))
+    (t nil)))
+
+;; Tests Copy1 (high offset bits >= 256), Copy2, Copy4, and short overlaps inside replay-fast via >= 80B trailing literal.
+(def- copy124-ok? () -> bool
+  (let* ((head (gen-rand 2100 31415 (strbuf-new 2100)))
+         (trail (gen-rand 90 27182 (strbuf-new 90)))
+         ;; Lit(2100) + C1(11,2047) + C2(64,2099) + C1(8,12) + C1(9,5) + C1(10,1) + C4(17,13) + C1(4,256)
+         ;; + C2(33,5) + C2(28,2) + Lit("X") + C2(20,3) + Lit("Y") + C2(28,6) + Lit("Z") + C2(20,12) + Lit(90)
+         (tot (fx+ 2100 (fx+ 11 (fx+ 64 (fx+ 8 (fx+ 9 (fx+ 10 (fx+ 17 (fx+ 4
+                (fx+ 33 (fx+ 28 (fx+ 1 (fx+ 20 (fx+ 1 (fx+ 28 (fx+ 1 (fx+ 20 90)))))))))))))))))
+         ((sb0 !strbuf) (strbuf-push-str! (strbuf-new 2400) (w/uvar tot)))
+         ((sb1 !strbuf) (strbuf-push-str! (strbuf-push-u16! (strbuf-push-byte! sb0 244) 2099) head))
+         ;; Copy1(k=11, d=2047): tag = 1 | (7<<2) | (7<<5) = 253, lo = 255 -> executes inside replay-fast!
+         ((sb2 !strbuf) (strbuf-push-byte! (strbuf-push-byte! sb1 253) 255))
+         ;; Copy2(k=64, d=2099) -> executes inside replay-fast!
+         ((sb3 !strbuf) (push-c2 sb2 1 2099 64))
+         ;; Copy1(k=8, d=12), Copy1(k=9, d=5), Copy1(k=10, d=1) -> inline d>=8, d>=4, d==1 arms in replay-fast!
+         ((sb4 !strbuf) (strbuf-push-byte! (strbuf-push-byte! sb3 (fxor 1 (fxshl 4 2))) 12))
+         ((sb5 !strbuf) (strbuf-push-byte! (strbuf-push-byte! sb4 (fxor 1 (fxshl 5 2))) 5))
+         ((sb6 !strbuf) (strbuf-push-byte! (strbuf-push-byte! sb5 (fxor 1 (fxshl 6 2))) 1))
+         ;; Copy4(k=17, d=13): kind=3 -> exits replay-fast cleanly (err=0), decoded in replay-u8, re-enters replay-fast!
+         ((sb7 !strbuf) (strbuf-push-u32! (strbuf-push-byte! sb6 67) 13))
+         ;; Copy1(k=4, d=256): hi=1 (bit 5 = 32), lo=0 -> tag = 33, lo = 0 -> executes inside replay-fast!
+         ((sb8 !strbuf) (strbuf-push-byte! (strbuf-push-byte! sb7 33) 0))
+         ;; Short overlapping Copy2s (d=5,2,3,6,12) exercising copy-match-slow zero-STLF word paths + 90B trailing literal.
+         ((sb9 !strbuf) (push-c2 (push-c2 sb8 1 5 33) 1 2 28))
+         ((sb10 !strbuf) (push-c2 (push-lit sb9 "X") 1 3 20))
+         ((sb11 !strbuf) (push-c2 (push-lit sb10 "Y") 1 6 28))
+         ((sb12 !strbuf) (push-c2 (push-lit sb11 "Z") 1 12 20))
+         (wire (strbuf-to-str (push-lit sb12 trail))))
+    (match (s/decompress wire)
+      ((r/Err _) nil)
+      ((r/Ok out)
+       (let (((u !u8-vec) (s/decompress-into-u8! wire 0 (len wire) tot (u8-vec-make (fx+ tot 16) 77))))
+         (and (fx= (len out) tot)
+              (fx= (u8-vec-len u) (fx+ tot 16))
+              (u8-eq-str? u out 0 tot)
+              (equal (sub out 0 2100) head)
+              (equal (sub out 2100 2111) (sub out 53 64))
+              (equal (sub out 2111 2175) (sub out 12 76))
+              (period-ok? out 2175 12 2183)
+              (period-ok? out 2183 5 2192)
+              (period-ok? out 2192 1 2202)
+              (period-ok? out 2202 13 2219)
+              (equal (sub out 2219 2223) (sub out 1963 1967))
+              (period-ok? out 2223 5 2256)
+              (period-ok? out 2256 2 2284)
+              (equal (sub out 2284 2285) "X")
+              (period-ok? out 2285 3 2305)
+              (equal (sub out 2305 2306) "Y")
+              (period-ok? out 2306 6 2334)
+              (equal (sub out 2334 2335) "Z")
+              (period-ok? out 2335 12 2355)
+              (equal (sub out 2355 2445) trail)))))))
+
+;; Builds a compressible (>256B output, >=80B valid trailing literal) stream placing bad-tag inside replay-fast.
+(def- mk-fast-bad ((bad-tag str)) -> (values str i64)
+  (let* ((want 361)
+         (trail (gen-rand 90 13579 (strbuf-new 90)))
+         ((sb0 !strbuf) (strbuf-push-str! (strbuf-new 256) (w/uvar want)))
+         ((sb1 !strbuf) (push-lit sb0 "0123456789"))
+         ((sb2 !strbuf) (push-c2 sb1 4 1 64))
+         ((sb3 !strbuf) (push-lit sb2 "Q"))
+         ((sb4 !strbuf) (strbuf-push-str! sb3 bad-tag)))
+    (values (strbuf-to-str (push-lit sb4 trail)) want)))
+
+;; Checks that a directed replay-fast invalid-copy stream returns exact Err from decompress and empty !u8-vec from decompress-into-u8!.
+(def- fast-bad-ok? ((bad-tag str)) -> bool
+  (bind ((wire str) (want i64)) (mk-fast-bad bad-tag)
+    (let (((u !u8-vec) (s/decompress-into-u8! wire 0 (len wire) want (u8-vec-make (fx+ want 16) 0))))
+      (and (err-eq? (s/decompress wire) "snappy: invalid copy offset or length")
+           (fx= (u8-vec-len u) 0)))))
+
+;; Verifies exact error strings and precedence across malformed, truncated, over-cap, mid-run, and replay-fast corrupt streams.
+(def- exact-errors-ok? () -> bool
+  (let* ((c2-overflow
+           (strbuf-to-str (push-c2 (strbuf-push-str! (strbuf-push-byte! (strbuf-push-str! (strbuf-new 64) (w/uvar 600)) 0) "A") 10 1 64)))
+         (c2-short
+           (strbuf-to-str (push-c2 (strbuf-push-str! (strbuf-push-byte! (strbuf-push-str! (strbuf-new 64) (w/uvar 700)) 0) "A") 10 1 64)))
+         (c2-trail
+           (strbuf-to-str (strbuf-push-byte!
+                            (push-c2 (strbuf-push-str! (strbuf-push-byte! (strbuf-push-str! (strbuf-new 64) (w/uvar 641)) 0) "A") 10 1 64) 0)))
+         (c2-mid-d0
+           (strbuf-to-str (push-c2 (push-c2 (strbuf-push-str! (strbuf-push-byte! (strbuf-push-str! (strbuf-new 64) (w/uvar 705)) 0) "A") 10 1 64) 1 0 64)))
+         (c2-trunc
+           (let ((full (strbuf-to-str (push-c2 (strbuf-push-str! (strbuf-push-byte! (strbuf-push-str! (strbuf-new 64) (w/uvar 641)) 0) "A") 10 1 64))))
+             (sub full 0 (fx- (len full) 1))))
+         (c4-d0
+           (strbuf-to-str (strbuf-push-u32! (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! (strbuf-push-str! (strbuf-new 32) (w/uvar 10)) 0) "A") 35) 0)))
+         (c4-oob
+           (strbuf-to-str (strbuf-push-u32! (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! (strbuf-push-str! (strbuf-new 32) (w/uvar 10)) 0) "A") 35) 99)))
+         (lit-trunc (cat (w/uvar 20) (bytes-byte 240)))
+         (valid-small (cat (w/uvar 5) (bytes-byte 16) "hello"))
+         ;; Directed replay-fast bad tags (o = 267 at tag, want = 361 > 256, >= 80B trailing literal):
+         (rf-c1-d0 (cat (bytes-byte 1) (bytes-byte 0)))
+         (rf-c1-oob (cat (bytes-byte 65) (bytes-byte 0)))
+         (rf-c2-d0 (strbuf-to-str (push-c2 (strbuf-new 4) 1 0 4)))
+         (rf-c2-oob (strbuf-to-str (push-c2 (strbuf-new 4) 1 1000 4))))
+    (and (err-eq? (s/decompress-range "abc" -1 2 100) "snappy: invalid input extent")
+         (err-eq? (s/decompress-range "abc" 2 1 100) "snappy: invalid input extent")
+         (err-eq? (s/decompress-range "abc" 0 4 100) "snappy: invalid input extent")
+         (err-eq? (s/decompress (bytes-byte 128)) "snappy: invalid size")
+         (err-eq? (s/decompress (cat (w/uvar 67108865) (bytes-byte 0))) "String length limit exceeded (limit 67108864 bytes)")
+         (err-eq? (s/decompress-limit valid-small 4) "snappy: output limit exceeded")
+         (err-eq? (s/decompress (cat (w/uvar 0) (bytes-byte 0))) "snappy: trailing bytes after declared output")
+         (err-eq? (s/decompress (cat (w/uvar 1000) (bytes-byte 0) "a")) "snappy: impossible output size")
+         (err-eq? (s/decompress lit-trunc) "snappy: invalid literal")
+         (err-eq? (s/decompress c2-overflow) "snappy: invalid copy offset or length")
+         (err-eq? (s/decompress c2-short) "snappy: output shorter than declared")
+         (err-eq? (s/decompress c2-trail) "snappy: trailing bytes after declared output")
+         (err-eq? (s/decompress c2-mid-d0) "snappy: invalid copy offset or length")
+         (err-eq? (s/decompress c2-trunc) "snappy: invalid copy offset or length")
+         (err-eq? (s/decompress c4-d0) "snappy: invalid copy offset or length")
+         (err-eq? (s/decompress c4-oob) "snappy: invalid copy offset or length")
+         (fx= (u8-vec-len (s/decompress-into-u8! c2-mid-d0 0 (len c2-mid-d0) 705 (u8-vec-make 721 0))) 0)
+         (fast-bad-ok? rf-c1-d0)
+         (fast-bad-ok? rf-c1-oob)
+         (fast-bad-ok? rf-c2-d0)
+         (fast-bad-ok? rf-c2-oob))))
+
+;; Runs all Wave-7W Snappy regression and Wasm32 stack-safety checks.
+(def main () -> str
+  (cond
+    ((not (periodic-runs-ok? 1)) "FAIL: periodic Copy2 run-coalescing / copy-doubling!")
+    ((not (enc-boundaries-ok? 0)) "FAIL: 64B/iter long-match encoder & flim boundary round-trips")
+    ((not (copy124-ok?)) "FAIL: interleaved Copy1/Copy2/Copy4 decode")
+    ((not (exact-errors-ok?)) "FAIL: exact error string & precedence parity")
+    (t "ALL_TESTS_PASSED")))
