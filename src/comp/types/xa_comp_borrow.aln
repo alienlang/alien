@@ -7,7 +7,7 @@
 ;;; A `def` / `def-` parameter may be typed `(&vec T)`, `(&map K V)`, `(&record ...)`, `&strbuf`, a packed `&*-vec`
 ;;; or `(&f64-vec N)`: exactly the spellings `!` accepts, with `&` in place of `!`. The qualifier is static: types
 ;;; erase it to the base type before lowering, so a borrow costs nothing at run time and adds no tag. The affine
-;;; checker (`src/comp/xa_comp_caps_check.aln`) gives such a parameter the uniqueness slot `(bor . base)` and checks the
+;;; checker (`src/comp/types/xa_comp_caps_check.aln`) gives such a parameter the uniqueness slot `(bor . base)` and checks the
 ;;; callee rules (no return, store, capture, assignment, update or non-borrowing pass) and the caller rules (a lent
 ;;; `!T` variable stays owned, and no sibling argument may consume or update it) through the helpers below.
 ;;; =====================================================================

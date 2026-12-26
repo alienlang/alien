@@ -493,7 +493,7 @@
       (equal nm "rt_ffi_zc_hkdf_sha256_extract") (equal nm "rt_ffi_zc_hkdf_sha256_expand")
       (equal nm "rt_ffi_zc_hkdf_sha256_expand_label")))
 
-;; Tier A FFI allowlist: the exact `rt_ffi_*` entrypoints the compiler emits for user MIR (src/comp/xa_comp_mac.aln,
+;; Tier A FFI allowlist: the exact `rt_ffi_*` entrypoints the compiler emits for user MIR (src/comp/macro/xa_comp_mac.aln,
 ;; src/xa_air_lower*.aln, src/xa_be_x64*.aln), dispatched in O(1) on byte 7, so a new internal FFI helper (`*_raw`,
 ;; `*_slow`, cleanup, trap or sandbox-cap routines) is never user-callable by accident.
 (def- xav-amir-rt-ffi-allow-p ((lbl str)) -> bool
@@ -1059,7 +1059,7 @@
     (else -1)))
 
 ;; Exact GPR arity (`0..8`, capped at 8 AAPCS64 GPRs; x86-64 SysV clamps `>= 6` to 6; `-1` if unknown) for
-;; Tier A `rt_ffi_*` helpers (matches `src/air/rt/xa_air_rt_pal_ffi.aln` and `src/comp/xa_comp_mac.aln`; `rt_ffi_box_f64`
+;; Tier A `rt_ffi_*` helpers (matches `src/air/rt/xa_air_rt_pal_ffi.aln` and `src/comp/macro/xa_comp_mac.aln`; `rt_ffi_box_f64`
 ;; takes its `f64` argument in `xmm0`, so its GPR arity is 0).
 (def- xav-amir-rt-arity-ffi ((nm str)) -> i64
   (if (fx< (len nm) 9)

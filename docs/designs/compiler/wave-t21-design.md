@@ -15,7 +15,7 @@ Pillars A-D: Sections 2-5.
 
 ## 1. Ground Truth: What Exists Today
 
-Baseline `d18880a76` (182 `COMPILER_MODULES`: 162 core + 20 ACR): `xa-air-prep-cmod-head`, boxing `newtype` macro in `lib/macros.aln`, `par-let` thunk expansion, Wave-T18 borrows, length-indexed vectors (`src/comp/xa_comp_vecn.aln`), `tools/{verify,lean}/`.
+Baseline `d18880a76` (182 `COMPILER_MODULES`: 162 core + 20 ACR): `xa-air-prep-cmod-head`, boxing `newtype` macro in `lib/macros.aln`, `par-let` thunk expansion, Wave-T18 borrows, length-indexed vectors (`src/comp/types/xa_comp_vecn.aln`), `tools/{verify,lean}/`.
 
 ## 2. Pillar A: Zero-Cost Nominal Newtypes
 
@@ -27,7 +27,7 @@ Baseline `d18880a76` (182 `COMPILER_MODULES`: 162 core + 20 ACR): `xa-air-prep-c
 
 ### 2.6 Collection, Layout and Erasure
 
-`xa-nt-collect-bases` resolves chains recursively with cycle detection, recording `?ntmeta:<n>` and `?ntrep:<n>` so structs of `f64`/`i64`-based newtypes keep `RAW_F64_STRUCT` / `RAW_I64_STRUCT` layouts (raw reads wrapped in `__xa_ntwrap` before erasure). One shared stage (`src/comp/xa_comp_nt_erase.aln`, called from `xa-infer-types-mod-core`) erases every newtype to its exact base representation before AIR lowering on `-O1`, `-O2`, JIT, and XAO.
+`xa-nt-collect-bases` resolves chains recursively with cycle detection, recording `?ntmeta:<n>` and `?ntrep:<n>` so structs of `f64`/`i64`-based newtypes keep `RAW_F64_STRUCT` / `RAW_I64_STRUCT` layouts (raw reads wrapped in `__xa_ntwrap` before erasure). One shared stage (`src/comp/types/xa_comp_nt_erase.aln`, called from `xa-infer-types-mod-core`) erases every newtype to its exact base representation before AIR lowering on `-O1`, `-O2`, JIT, and XAO.
 
 - **2.7 Affine and Borrowed Newtypes:** `!N` over FBIP bases, `&N` over any borrowable base, rewritten into internal affine/borrow wrappers preserving FBIP uniqueness. **2.8 Traits, `dyn`, Effects and Claims:** newtypes implement traits distinctly from their bases and join `(dyn Trait)` and effect polymorphism.
 - **2.9 Proof Tools and Views:** refined newtypes attach implicit `requires`/`ensures` in `alien-verify`/`alien-lean`; `alien-render` maps them per target language. **2.10 Diagnostics (Exact Text):** pinned errors for cyclic newtypes, invalid type parameters, inadmissible predicates, `any -> refined newtype`.

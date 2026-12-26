@@ -1147,12 +1147,12 @@
 
 ;; Node budget of the free-variable scan of an alias predicate; a predicate past the budget is accepted, so
 ;; the check never turns a pathological but legal predicate into an evaluation error.  Mirrors
-;; `xa-ref-fv-lim` in `src/comp/xa_comp_refine.aln`.
+;; `xa-ref-fv-lim` in `src/comp/types/xa_comp_refine.aln`.
 (def xae-t12-fv-lim () 2048)
 
 ;; Binding and clause special forms the free-variable scan models exactly: their binders extend the scope and only
 ;; their expression positions are scanned (a `case` key and a `match` pattern are data). Mirrors the compiler's
-;; `xa-ref-fv-binder-head-p` in `src/comp/xa_comp_refine.aln`.
+;; `xa-ref-fv-binder-head-p` in `src/comp/types/xa_comp_refine.aln`.
 (def xae-t12-fv-binder-head-p ((s str)) -> bool
   (or (equal s "let") (equal s "let*") (equal s "lambda") (equal s "par-let") (equal s "bind") (equal s "mv-let")
       (equal s "if-some") (equal s "when-some") (equal s "if-match") (equal s "when-match")

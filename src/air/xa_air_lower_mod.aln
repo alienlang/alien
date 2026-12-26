@@ -993,7 +993,7 @@
          (t 'none)))
       (t (let ((bi (xa-air-l-rt-builtin bn))) (if (null bi) 'none (xa-word-u64-cw-rt-kind (nth 2 bi))))))))
 
-;; (xa-air-l-cw-raw-ctor-kind and xa-air-l-cw-vec-lit-kind moved to src/comp/xa_comp_rec.aln for 3000-LOC cap)
+;; (xa-air-l-cw-raw-ctor-kind and xa-air-l-cw-vec-lit-kind moved to src/comp/types/xa_comp_rec.aln for 3000-LOC cap)
 
 ;; Result kind of a direct call to `nm`: the kind of a single-value scalar return guard (which the callee checks on
 ;; every value it returns), else the kind inferred for an unguarded body (`ret-kinds`), else unknown.

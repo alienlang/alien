@@ -116,7 +116,7 @@ Every `.aln` target type/effect/refinement form below is verified with `./build/
 
 ### 4.2 Effects & Exact Canonical Preservation
 
-- Any `!name` token (assembled from adjacent `!`, identifier, and `-` spans) is an effect: all 12 built-in capabilities of `src/comp/xa_comp_caps.aln` (`!io`, `!fs`, `!fs-ro`, `!fs-rw`, `!net`, `!exec`, `!try`, `!trace`, `!actors`, `!jit`, `!dyn`, `!ffi`) plus effect variables (`!e`, `!e1`, ...).
+- Any `!name` token (assembled from adjacent `!`, identifier, and `-` spans) is an effect: all 12 built-in capabilities of `src/comp/types/xa_comp_caps.aln` (`!io`, `!fs`, `!fs-ro`, `!fs-rw`, `!net`, `!exec`, `!try`, `!trace`, `!actors`, `!jit`, `!dyn`, `!ffi`) plus effect variables (`!e`, `!e1`, ...).
 - **Pure functions vs pure callable types:** `def`/`def-` headers of pure functions **omit effects** (`alien-compiler` removes `!pure` there; `!pure` on a `fn`/`pub fn` header is rejected); callable types keep both `fn(A) !pure -> R` <-> `(fn (A) R !pure)` and `fn(A) () -> R` <-> `(fn (A) R ())` 1:1.
 - **Single vs grouped:** `!io` <-> `!io`; `(!io !fs)` <-> `(!io !fs)`; `(!fs)` <-> `(!fs)` (multi-effect headers always use parens; Alien rejects unparenthesized `!io !fs`).
 - **Fixed function header order:** `[pub] fn name<TypeLenEffParams>(params) [-> RetType] [Effects] [where TraitBounds] { body }`. Inline return refinements are ALWAYS parenthesized inside `RetType` (`-> (i64 where result >= 0)`); unparenthesized `where` after `[Effects]` is EXCLUSIVELY generic `:where` trait & associated-type bounds (`where Convert<a, b>, Elem<c> == i64`).

@@ -79,7 +79,7 @@ SECTION 1: CORE -- src/ COMPILER, RUNTIME, AUDIO_RT, DB, NET, MVC
   Complexity : O(L^2) -> O(L)
   Fix Sketch : Accumulate into a `strbuf` via `strbuf-push-byte!` / `strbuf-finish!`.
 
-[CORE-07] [P1] src/comp/xa_comp_newtype.aln:1289 (xa-nt-strip-struct-pfx)
+[CORE-07] [P1] src/comp/types/xa_comp_newtype.aln:1289 (xa-nt-strip-struct-pfx)
   Trap Class : D (Repeated suffix slicing + growing prefix concat)
   Code       : (xa-nt-strip-struct-pfx (sub s (+ i 7) (len s)) (cat acc (sub s 0 i)))
   Bound      : Unbounded nested generic type display string length N with K prefixes

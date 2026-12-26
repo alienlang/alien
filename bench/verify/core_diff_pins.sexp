@@ -282,14 +282,14 @@
     ("xao-expr-has-relevant-op-loop" "bc62cf0799bf92f574528aba3a21c9f29cb92af4e4a30443a1040d721099b037")
     ("xao-lambda-moved-p" "e1895c07392ead954c4921097cad4757aca5cf01f19e5e9d6a953b089fa1da4a")
     ("xao-vec-tag-created-p" "c966dbf9136253b5f37bee27533dc5a5766cb74f8978567841c12c4b1002c8aa"))
-  (production "src/comp/xa_comp_mac_expand_b.aln"
+  (production "src/comp/macro/xa_comp_mac_expand_b.aln"
     ("xa-fev-call-macro" "e889d45cf4ef50531ca3b4fb7c05fcac72d3746adc3b405bb1f620169620f537"))
-  (production "src/comp/xa_comp_mac_module.aln"
+  (production "src/comp/macro/xa_comp_mac_module.aln"
     ("xa-mod-priv-of-fn" "d4a1f28fb59f418da044cdd3104ff4509341d8302f61ee553cd89a2455102d4b")
     ("xa-mod-xam-mangled-p" "5eb1a5ed3b134a86165ea64f2cb103c031214d743ee4416ed02caf4aff0306bc"))
-  (production "src/comp/xa_comp_rec_ty.aln"
+  (production "src/comp/types/xa_comp_rec_ty.aln"
     ("xa-air-s3-fixnum-p" "66f154b4b7001fbfddf454e623de4b99d9d8c9d072d1a6703816a7346c18669a"))
-  (production "src/comp/xa_comp_modscope.aln"
+  (production "src/comp/macro/xa_comp_modscope.aln"
     ("xa-expand-program-if" "cef41a1d3c25fc05cf8f24ea02b6d15d45eaeb3deafdb55eded44e33c9e5ff6e")
     ("xa-expand-program-pm" "5c86e217465d399cb655d92fb4b9e2dd9c341f84ecca9be547b204fa5d357974"))
   (production "src/ir/xa_ir_asm.aln"

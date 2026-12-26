@@ -281,13 +281,13 @@
        "3e7d9c8f4d671dbfb2fcafb557e4a1315cf88e86e58182031d37c6b69dcc7076")
       (production "tools/opt/xa_opt_rewrite.aln"
        "c81525fe60798779d919cc2ea225656b41cc2584b5fc656c51cd7f7647f160c2")
-      (production "src/comp/xa_comp_mac_expand_b.aln"
+      (production "src/comp/macro/xa_comp_mac_expand_b.aln"
        "c6db828479ffda88c35982a32e70af208749678aabc9894243bd37bea716d4c1")
-      (production "src/comp/xa_comp_mac_module.aln"
+      (production "src/comp/macro/xa_comp_mac_module.aln"
        "b71b25247541f18ca73d43419eab1aa2d73a8a5be4622fed61b565676063f7ff")
-      (production "src/comp/xa_comp_rec_ty.aln"
+      (production "src/comp/types/xa_comp_rec_ty.aln"
        "c19ee76f1707685bbb192d36008c827cc3daefc9fe541c063e2ed3c187384e1f")
-      (production "src/comp/xa_comp_modscope.aln"
+      (production "src/comp/macro/xa_comp_modscope.aln"
        "88abf942fc3c6b67257b31c1c6c1e0a2a2e555f88183d40398d8c420d4e150a3")
       (production "src/ir/xa_ir_asm.aln"
        "9128a01999a0575b5b576cf1b200d1faad469a3f432fe79f8ec50a00ec29929e")

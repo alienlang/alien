@@ -3,7 +3,7 @@
 Status: **Shipped / Archived Historical Design Record** (v3 unanimously approved and fully merged on `main` across `T18A..T18F2` plus `Wave-T19` codebase porting; see live language docs in [`docs/language-guide.md`](../../language-guide.md)).
 
 - **Landed commits:** `T18A` (`652fc2cda`, `82fb29c23`), `T18B` (`7c40b769b`), `T18C` (`3977d24ac`), `T18D` (`deaf3cb35`), `T18E` (`aba5d9f5e`), `T18F1` (`1eda3fd69`), `T18F2` (`d2c3e82e5`), and `T19` Tracks 1-3 (`c41b93f2b`, `1045fe2f7`).
-- **Landed compiler modules:** `src/comp/xa_comp_mpat.aln`, `src/comp/xa_comp_mty.aln`, `src/comp/xa_comp_tref.aln`, `src/comp/xa_comp_trdyn.aln`, and `src/comp/xa_comp_borrow.aln` (plus `_t18b` tool shards).
+- **Landed compiler modules:** `src/comp/macro/xa_comp_mpat.aln`, `src/comp/types/xa_comp_mty.aln`, `src/comp/traits/xa_comp_tref.aln`, `src/comp/traits/xa_comp_trdyn.aln`, and `src/comp/types/xa_comp_borrow.aln` (plus `_t18b` tool shards).
 
 ## Table of Contents
 
@@ -38,7 +38,7 @@ Status: **Shipped / Archived Historical Design Record** (v3 unanimously approved
 
 ## 1. Ground Truth: What Exists Today
 
-Audited against baseline `68c9a1ec6` / `c855db90d` (168 `COMPILER_MODULES`) across `src/comp/xa_comp_mac_match.aln`, trait lowering, uniqueness/FBIP, and heterogeneous list typing.
+Audited against baseline `68c9a1ec6` / `c855db90d` (168 `COMPILER_MODULES`) across `src/comp/macro/xa_comp_mac_match.aln`, trait lowering, uniqueness/FBIP, and heterogeneous list typing.
 
 ---
 

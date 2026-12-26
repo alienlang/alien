@@ -422,9 +422,9 @@
       (xa-be-leaf-ub-r5a17-cands (nth 0 s1a) (get (nth 0 s1a) "order") nil (xa-air-cap-allowed-p (xa-air-cap-bit "ffi") (let ((c (get (nth 0 s1a) "caps"))) (if (null c) 0 c))) nil nil))
     (call "src/be/xa_be_leaf_unify.aln" xa-be-leaf-ub-final-ok-p
       (or _ (xa-air-cap-allowed-p (xa-air-cap-bit "ffi") (let ((c (get ref1 "caps"))) (if (null c) 0 c)))))
-    (call "src/comp/xa_comp_modscope.aln" xa-air-cwclo-match-call
+    (call "src/comp/macro/xa_comp_modscope.aln" xa-air-cwclo-match-call
       (and (not (null lfn)) _ (pairp dsts) (null (cdr dsts)) (equal (str (xa-air-v-param-type (car dsts))) "val") (xa-air-ipa-call-ok-p ins vt) (xa-air-sroa-clo-attrs-ok (xa-air-inst-attrs ins)) (xa-air-ipa-ops-all-val-p cargs vt) (xa-air-cap-allowed-p lcaps caller-caps)))
-    (call "src/comp/xa_comp_modscope.aln" xa-air-cwclo-match-tail
+    (call "src/comp/macro/xa_comp_modscope.aln" xa-air-cwclo-match-tail
       (and (not (null lfn)) _ (xa-air-ipa-ops-all-val-p cargs vt) (xa-air-cap-allowed-p lcaps caller-caps)))
     (call "src/obj/xa_obj_wasm.aln" xa-be-wasm-fns-have-ffi-p
       ((xa-air-cap-allowed-p 512 (xa-air-fn-caps (car fns))) t)))

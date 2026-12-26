@@ -1,6 +1,6 @@
 ;;; tools/link/xa_xao_t15.aln -- alien-link Wave-T15 trait metadata: meta2 validation, members and manifest-wide overlap.
 ;;; Concatenated ahead of the linker shards by the Makefile `XAO_LINKER_MODULES` rule (after xa_xao_scope.aln), so it
-;;; shares the linker's single compilation unit and type aliases. The compiler side is src/comp/xa_comp_traits_mp.aln.
+;;; shares the linker's single compilation unit and type aliases. The compiler side is src/comp/traits/xa_comp_traits_mp.aln.
 ;;; Records (docs/WAVE-T15-DESIGN.md Section 3.5):
 ;;;   (__xa_trait_meta2 "<trait>" "<Disp>" ("<tp>" ...) (("<m>" (("<p>" <type>) ...) <ret> ("<eff>" ...) (<ctr> ...)) ...)
 ;;;                     (("<super>" <idx> ...) ...) (("<assoc>" ("<bound>" ...)) ...) ("<defaulted>" ...))

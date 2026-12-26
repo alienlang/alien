@@ -35,7 +35,7 @@ Most managed runtimes pay a permanent tax for mutability: concurrent GC write ba
 
 ### Affine Uniqueness (`!T`) and Borrows (`&T`): Value Semantics With In-Place Machine Code
 
-Immutability alone would still pay copy overhead on container updates. Alien closes that gap through **Functional-But-In-Place (FBIP)** linear ownership ([`xa_comp_o2_fbip.aln`](../src/comp/xa_comp_o2_fbip.aln), [`xa_comp_borrow.aln`](../src/comp/xa_comp_borrow.aln)):
+Immutability alone would still pay copy overhead on container updates. Alien closes that gap through **Functional-But-In-Place (FBIP)** linear ownership ([`xa_comp_o2_fbip.aln`](../src/comp/xa_comp_o2_fbip.aln), [`xa_comp_borrow.aln`](../src/comp/types/xa_comp_borrow.aln)):
 
 - **Compile-time single ownership:** Affine containers (`!vec`, `!map`, `!strbuf`, `!u8-vec`, `!i32-vec`, `!i64-vec`, `!f32-vec`, `!f64-vec`) lower updates to destructive in-place reuse ops (`h.vec.set.reuse`, `h.map.put.reuse`, `h.rev.reuse`, `rt_fbip_strbuf_to_str`).
 - **Zero GC tracing on packed scalars:** Homogeneous packed vectors store raw unboxed scalars with zero GC scanning and zero write barriers even in old space.
@@ -96,17 +96,17 @@ In Alien, verification does not compete with optimization; it makes aggressive o
 
 ### Type System and Compiler Interplay
 
-Alien's type system is not a separate linter bolted onto a dynamic runtime; it directly feeds facts into AIR lowering and optimization so stronger types translate straight into faster machine code ([`xa_comp_types.aln`](../src/comp/xa_comp_types.aln), [`xa_air_lower.aln`](../src/air/xa_air_lower.aln)):
+Alien's type system is not a separate linter bolted onto a dynamic runtime; it directly feeds facts into AIR lowering and optimization so stronger types translate straight into faster machine code ([`xa_comp_types.aln`](../src/comp/types/xa_comp_types.aln), [`xa_air_lower.aln`](../src/air/xa_air_lower.aln)):
 
-- **Zero-cost nominal `newtype` and effect-parameter erasure ([`xa_comp_newtype.aln`](../src/comp/xa_comp_newtype.aln)):**
+- **Zero-cost nominal `newtype` and effect-parameter erasure ([`xa_comp_newtype.aln`](../src/comp/types/xa_comp_newtype.aln)):**
   - `newtype` wrappers are checked nominally by the typechecker and erased inside `xa-infer-types-mod-core` before codegen type tables and unboxed `f64` lowering, emitting byte-identical AIR-L to their raw underlying types.
   - Effect parameters on `struct`, `data`, and `type` (such as `(Router !io)` vs `(Router !pure)`) erase completely before lowering, preserving static effect variance at zero runtime cost.
 - **Type-directed unboxed `f64` calling convention ([`xa_comp_o2_rewrite.aln`](../src/comp/xa_comp_o2_rewrite.aln), [`xa_air_lower_dual.aln`](../src/air/xa_air_lower_dual.aln)):**
   - Static `f64` parameter and return types feed `xa-o2-attach-f64abi` so internal `def-` callers jump directly to raw XMM/D-register workers (`__air_lam_<name>_f64`) while exported functions expose a dual entry (raw worker plus guarded boxed wrapper).
   - Running with `--no-typecheck` explicitly turns off both closed-world guard elision and the unboxed `f64` ABI while retaining safety via runtime guards, illustrating how directly typechecking drives codegen speed.
-- **Static monomorphization of traits and constrained generics ([`xa_comp_traits_mono.aln`](../src/comp/xa_comp_traits_mono.aln)):**
+- **Static monomorphization of traits and constrained generics ([`xa_comp_traits_mono.aln`](../src/comp/traits/xa_comp_traits_mono.aln)):**
   - `trait` and `impl` calls, multi-parameter traits, associated types, and constrained generic headers (`(a Ord)`) monomorphize statically into direct calls with zero runtime dictionaries and zero vtables (dynamic dispatch is strictly opt-in via `(dyn Trait)`).
-- **Closed-world guard elision, self-tail bypass, and parameter-kind inference ([`xa_comp_rec.aln`](../src/comp/xa_comp_rec.aln), [`internals.md`](internals.md)):**
+- **Closed-world guard elision, self-tail bypass, and parameter-kind inference ([`xa_comp_rec.aln`](../src/comp/types/xa_comp_rec.aln), [`internals.md`](internals.md)):**
   - Public entry guards enforce safety once at module boundaries, while closed-world `def-` helpers drop parameter and return guards that every call site provably satisfies.
   - Self-recursive guarded functions compile a second loop header (`xa-air-l-s1-*`) entered by self-tail calls that forward guarded struct, record, or length-indexed vector parameters unchanged, running entry checks once per outer call instead of once per iteration.
   - Closed-world hypothesis solving (`xa-cwh-solve`) infers canonical record and plain-vector kinds even for unannotated `def-` loops from their typed call sites:
@@ -119,7 +119,7 @@ Alien's type system is not a separate linter bolted onto a dynamic runtime; it d
 - **Guard-to-fact handshake for unboxed structs and singleton unions:**
   - Even when a public `struct` parameter guard stays, its success edge pins a known-struct fact onto the refined SSA value so every subsequent `SUBTAG_RAW_F64_STRUCT` and `SUBTAG_RAW_I64_STRUCT` field read compiles to an unchecked, unboxed scalar load; statically rejecting `vec-set` on declared `struct`/`data` types prevents raw-struct forgery without extra runtime tags.
   - Singleton symbol unions (`(or 'get 'post 'put 'delete)`) check `case` exhaustiveness statically before lowering to O(1) multiplicative perfect-hash jump tables, and each membership check reduces to one tag test plus one interned-pointer compare.
-- **Affine `!T`, borrows `&T`, and capability types steering optimization ([`xa_comp_borrow.aln`](../src/comp/xa_comp_borrow.aln), [`xa_comp_caps_check.aln`](../src/comp/xa_comp_caps_check.aln)):**
+- **Affine `!T`, borrows `&T`, and capability types steering optimization ([`xa_comp_borrow.aln`](../src/comp/types/xa_comp_borrow.aln), [`xa_comp_caps_check.aln`](../src/comp/types/xa_comp_caps_check.aln)):**
   - Uniqueness and borrow types directly emit FBIP destructive reuse ops (`h.vec.set.reuse`, `rt_fbip_strbuf_to_str`) and zero-copy concurrent `par-let` borrows.
   - Static capability/effect types (`--caps none`, cross-unit `XIF1` effect stubs) populate compiler purity and totality tables (`totaltbl`) for safe CSE, dead-call elimination, and lock-free parallelization.
 

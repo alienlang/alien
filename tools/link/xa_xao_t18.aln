@@ -283,7 +283,7 @@
   (or (equal m "(__xa_xif_feat \"t15\")") (equal m "(__xa_xif_feat \"t18\")")
       (equal m "(__xa_xif_feat \"t21\")") (equal m "(__xa_xif_feat \"otel\")")))
 
-;; Whitelist of valid capability base names, mirroring `xa-cap-name-valid-p` in src/comp/xa_comp_mac_struct.aln.
+;; Whitelist of valid capability base names, mirroring `xa-cap-name-valid-p` in src/comp/macro/xa_comp_mac_struct.aln.
 (def xal-t18-cap-base-p ((low str)) -> bool
   (or (equal low "io")
       (equal low "fs-ro")
@@ -298,7 +298,7 @@
       (equal low "ffi")
       (equal low "trace")))
 
-;; FBIP-capable container base names, mirroring `xa-type-fbip-base-p` in src/comp/xa_comp_mac.aln.
+;; FBIP-capable container base names, mirroring `xa-type-fbip-base-p` in src/comp/macro/xa_comp_mac.aln.
 (def xal-t18-fbip-base-p ((low str)) -> bool
   (or (equal low "strbuf")
       (equal low "vec")

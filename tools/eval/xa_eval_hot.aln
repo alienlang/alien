@@ -1,4 +1,4 @@
-;; The monomorphization chain cap, shared with xa-tr-depth-cap in src/comp/xa_comp_traits.aln.
+;; The monomorphization chain cap, shared with xa-tr-depth-cap in src/comp/traits/xa_comp_traits.aln.
 (def xae-xat-depth-cap () 16)
 
 ;; Adds the still unseen constrained generics one instance calls to the next breadth-first frontier.
