@@ -614,7 +614,7 @@
                             "--wasm-strip" "--target" "wasm32-unknown-unknown" "--file" ssp "--out-obj" swp)))
          (sz-w (if (fx= (nth 0 cs) 0) (len (read-file swp)) 9999999))
          (s1b (check-st "w3-wasm32-sdk-strict-types-and-stripped-size"
-                (and (fx= (nth 0 cs) 0) (fx< sz-w 300000))
+                (and (fx= (nth 0 cs) 0) (fx< sz-w 250000))
                 (cat "size=" (str sz-w) " " (nth 3 cs)) s1))
          (fsp (cat dir "/wasm_ffi.aln")) (fwp (cat dir "/wasm_ffi.wasm"))
          (_w2 (write-file fsp (wasm-ffi-src)))
