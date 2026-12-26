@@ -1,0 +1,434 @@
+;;; tests/stdlib/data/datalog_w8h_test.aln -- Wave-8H soundness, carry-free SWAR, wrap-free bounds,
+;;; parity, and O(1)-stack Wasm32 suite for query.datalog_ast / query.datalog_parse.
+;;; Compile with: ./build/alien --lib-dir lib --caps none --strict-types -O2 --file tests/stdlib/data/datalog_w8h_test.aln
+
+(import result :as r)
+(import query.datalog :as dl)
+(import query.datalog_ast :as ast)
+(import query.datalog_parse :as par)
+
+;; Records one boolean check into (count . failure-labels).
+(def- ck ((label str) (ok bool) (tl (pair i64 (list str)))) -> (pair i64 (list str))
+  (cons (fx+ (car tl) 1) (if ok (cdr tl) (cons label (cdr tl)))))
+
+;; Repeats byte b k times into a fresh string.
+(def- rep-b ((b i64) (k i64) (sb !strbuf)) -> str
+  (if (fx<= k 0) (strbuf-to-str sb) (rep-b b (fx- k 1) (strbuf-push-byte! sb b))))
+
+;; Builds a k-byte string filled with byte b.
+(def- mk-b ((b i64) (k i64)) -> str
+  (rep-b b k (strbuf-new (if (fx> k 0) k 1))))
+
+;; True iff byte b is ASCII whitespace (space, tab, LF, CR).
+(def- oracle-ws? ((b i64)) -> bool
+  (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
+
+;; True iff byte b is an ASCII identifier continuation byte [A-Za-z0-9_].
+(def- oracle-ident? ((b i64)) -> bool
+  (or (and (fx>= b 65) (fx<= b 90))
+      (and (fx>= b 97) (fx<= b 122))
+      (and (fx>= b 48) (fx<= b 57))
+      (fx= b 95)))
+
+;; Oracle for Datalog string formatting of a single byte b inside "x<b>y".
+(def- oracle-esc-byte ((b i64)) -> str
+  (cond
+    ((fx= b 34) "\\\"")
+    ((fx= b 92) "\\\\")
+    ((fx= b 10) "\\n")
+    ((fx= b 13) "\\r")
+    ((fx= b 9) "\\t")
+    (t (bytes-byte b))))
+
+;; Verifies ws8-bad, ident8-bad, str8-hit, esc8-hit, and cmp-bytes-8 on all 256 bytes at all 8 wide-word lanes 0..7.
+(def- swar-256-ok? ((idx i64)) -> bool
+  (if (fx>= idx 2048)
+    t
+    (let* ((b (fxshr idx 3))
+           (lane (fxand idx 7))
+           (rem (fx- 7 lane))
+           (ch (bytes-byte b))
+           (ws-src (cat " " (mk-b 32 lane) ch (mk-b 32 rem) (if (fx= b 37) "!sentinel" "") "\np(1)."))
+           (ws-ok (match (par/dl-parse ws-src)
+                    ((r/Ok _) (or (oracle-ws? b) (fx= b 37)))
+                    ((r/Err _) (not (or (oracle-ws? b) (fx= b 37))))))
+           (id-want (cat "a" (mk-b 97 lane) ch (mk-b 97 rem) "z"))
+           (id-ok (match (par/dl-parse (cat id-want "(1)."))
+                    ((r/Ok prog)
+                     (and (oracle-ident? b)
+                          (equal (ast/dlfact-pred (car (ast/dlprogram-facts prog))) id-want)))
+                    ((r/Err _) (not (oracle-ident? b)))))
+           (pre-x (mk-b 120 lane))
+           (post-x (mk-b 120 rem))
+           (s-mid (cat pre-x ch post-x "z"))
+           (str-ok (match (par/dl-parse (cat "p(\"" s-mid "\")."))
+                     ((r/Ok prog)
+                      (and (not (fx= b 0)) (not (fx= b 34)) (not (fx= b 92))
+                           (equal (vec-ref (ast/dlfact-args (car (ast/dlprogram-facts prog))) 0)
+                                  (ast/DlStr s-mid))))
+                     ((r/Err _) (or (fx= b 0) (fx= b 34) (fx= b 92)))))
+           (fmt-got (ast/dl-format-val (ast/DlStr s-mid)))
+           (fmt-want (cat "\"" pre-x (oracle-esc-byte b) post-x "z\""))
+           (pre-0 (mk-b 48 lane))
+           (post-0 (mk-b 48 rem))
+           (cmp-got (ast/dl-val-cmp (ast/DlStr (cat pre-0 ch post-0))
+                                    (ast/DlStr (cat pre-0 (bytes-byte 128) post-0))))
+           (cmp-want (cond ((fx< b 128) -1) ((fx> b 128) 1) (t 0))))
+      (if (and ws-ok id-ok str-ok (equal fmt-got fmt-want) (fx= cmp-got cmp-want))
+        (swar-256-ok? (fx+ idx 1))
+        nil))))
+
+;; Expected outcome of parsing `p("012345" a b "6789").`: true iff it should succeed.
+(def- pair-str-valid? ((a i64) (b i64)) -> bool
+  (cond
+    ((fx= a 92) (or (fx= b 34) (fx= b 92) (fx= b 110) (fx= b 114) (fx= b 116)))
+    ((or (fx= a 0) (fx= a 34)) nil)
+    ((or (fx= b 0) (fx= b 34) (fx= b 92)) nil)
+    (t t)))
+
+;; Tests all 32x32=1024 critical adjacent byte pairs for zero cross-lane SWAR carry bleed.
+(def- swar-carry-ok? ((idx i64) (cs (vec i64)) (nc i64)) -> bool
+  (if (fx>= idx (fx* nc nc))
+    t
+    (let* ((a (vec-ref cs (fx/ idx nc)))
+           (b (vec-ref cs (fxmod idx nc)))
+           (ab (cat (bytes-byte a) (bytes-byte b)))
+           (s-in (cat "012345" ab "6789"))
+           (fmt-got (ast/dl-format-val (ast/DlStr s-in)))
+           (fmt-want (cat "\"012345" (oracle-esc-byte a) (oracle-esc-byte b) "6789\""))
+           (want-ok (pair-str-valid? a b))
+           (p-ok (match (par/dl-parse (cat "p(\"" s-in "\")."))
+                   ((r/Ok prog)
+                    (and want-ok
+                         (or (fx= a 92)
+                             (equal (vec-ref (ast/dlfact-args (car (ast/dlprogram-facts prog))) 0)
+                                    (ast/DlStr s-in)))))
+                   ((r/Err _) (not want-ok))))
+           (c-got (ast/dl-val-cmp (ast/DlStr (cat "abcdef" ab)) (ast/DlStr (cat "abcdef" (bytes-byte 128) (bytes-byte 128)))))
+           (c-want (cond ((fx< a 128) -1) ((fx> a 128) 1) ((fx< b 128) -1) ((fx> b 128) 1) (t 0))))
+      (if (and (equal fmt-got fmt-want) p-ok (fx= c-got c-want))
+        (swar-carry-ok? (fx+ idx 1) cs nc)
+        nil))))
+
+;; Verifies SWAR scanners at boundary lengths 0..17, 23..25, and 31..33.
+(def- boundary-offsets-ok? ((os (vec i64)) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let* ((k (vec-ref os i))
+           (ws (mk-b 32 k))
+           (id (cat "a" (mk-b 122 k)))
+           (st (mk-b 120 k))
+           (src (cat ws id "(\"" st "\\n" st "\", " (str k) ")."))
+           (ok1 (match (par/dl-parse src)
+                  ((r/Ok prog)
+                   (let ((f (car (ast/dlprogram-facts prog))))
+                     (and (equal (ast/dlfact-pred f) id)
+                          (equal (vec-ref (ast/dlfact-args f) 0) (ast/DlStr (cat st "\n" st)))
+                          (equal (vec-ref (ast/dlfact-args f) 1) (ast/DlInt k)))))
+                  ((r/Err _) nil)))
+           (ok2 (match (par/dl-parse (cat "p(\"" st (bytes-byte 0) "z\")."))
+                  ((r/Err _) t)
+                  ((r/Ok _) nil)))
+           (ok3 (equal (ast/dl-format-val (ast/DlStr (cat st "\t" st))) (cat "\"" st "\\t" st "\"")))
+           (ok4 (fx= (ast/dl-val-cmp (ast/DlStr (cat st "a")) (ast/DlStr (cat st "b"))) -1)))
+      (if (and ok1 ok2 ok3 ok4) (boundary-offsets-ok? os (fx+ i 1) n) nil))))
+
+;; Helper asserting that parsing src yields one fact whose first argument equals want.
+(def- parse-int-ok? ((src str) (want i64)) -> bool
+  (match (par/dl-parse src)
+    ((r/Ok prog) (equal (vec-ref (ast/dlfact-args (car (ast/dlprogram-facts prog))) 0) (ast/DlInt want)))
+    ((r/Err _) nil)))
+
+;; Helper asserting that parsing src yields an Err.
+(def- parse-err? ((src str)) -> bool
+  (match (par/dl-parse src) ((r/Err _) t) ((r/Ok _) nil)))
+
+;; Helper asserting that parsing src yields an Err matching exact string and byte offset.
+(def- parse-err-eq? ((src str) (want str)) -> bool
+  (match (par/dl-parse src) ((r/Err e) (equal e want)) ((r/Ok _) nil)))
+
+;; Tests 4-byte SWAR integer parsing, exact 61-bit fixnum overflow, and pinned error offsets.
+(def- t-ints ((tl (pair i64 (list str)))) -> (pair i64 (list str))
+  (->> tl
+    (ck "int 0 / -0 / leading zeros"
+      (and (parse-int-ok? "p(0)." 0) (parse-int-ok? "p(-0)." 0)
+           (parse-int-ok? "p(0000000042)." 42) (parse-int-ok? "p(-0000000042)." -42)))
+    (ck "int 4/8/12/16-digit SWAR chunks"
+      (and (parse-int-ok? "p(1234)." 1234) (parse-int-ok? "p(-12345678)." -12345678)
+           (parse-int-ok? "p(123456789012)." 123456789012)
+           (parse-int-ok? "p(-1234567890123456)." -1234567890123456)))
+    (ck "int exact 61-bit min/max fixnum"
+      (and (parse-int-ok? "p(1152921504606846975)." 1152921504606846975)
+           (parse-int-ok? "p(-1152921504606846976)." -1152921504606846976)))
+    (ck "int exact 61-bit overflow / underflow / malformed"
+      (and (parse-err? "p(1152921504606846976).")
+           (parse-err? "p(-1152921504606846977).")
+           (parse-err? "p(-11529215046068469760).")
+           (parse-err? "p(99999999999999999999).")
+           (parse-err? "p(-).") (parse-err? "p(-a).") (parse-err? "p(1234a).")))
+    (ck "exact error strings + byte offsets (int overflow, malformed, strings, comments, syntax)"
+      (and (parse-err-eq? "p(1152921504606846976)."
+             "datalog: parse error at offset 20: integer literal out of 61-bit fixnum range")
+           (parse-err-eq? "p(-1152921504606846977)."
+             "datalog: parse error at offset 21: integer literal out of 61-bit fixnum range")
+           (parse-err-eq? "p(-11529215046068469760)."
+             "datalog: parse error at offset 21: integer literal out of 61-bit fixnum range")
+           (parse-err-eq? "p(-)."
+             "datalog: parse error at offset 2: expected integer digits")
+           (parse-err-eq? "p(-a)."
+             "datalog: parse error at offset 2: expected integer digits")
+           (parse-err-eq? "p(1234a)."
+             "datalog: parse error at offset 6: expected ',' or ')' in head")
+           (parse-err-eq? "p(\"hello"
+             "datalog: parse error at offset 8: unterminated string literal")
+           (parse-err-eq? (cat "p(\"abc" (bytes-byte 0) "z\").")
+             "datalog: parse error at offset 6: NUL byte in string literal")
+           (parse-err-eq? "p(\"ab\\q\")."
+             "datalog: parse error at offset 5: invalid escape sequence")
+           (parse-err-eq? "p(\"ab\\"
+             "datalog: parse error at offset 5: unterminated escape sequence")
+           (parse-err-eq? "p(1). /* unterm"
+             "datalog: parse error at offset 5: unterminated block comment")
+           (parse-err-eq? "/*/ p(1)."
+             "datalog: parse error at offset 0: unterminated block comment")
+           (parse-err-eq? "123(1)."
+             "datalog: parse error at offset 0: expected lowercase identifier")
+           (parse-err-eq? "p(1) ?"
+             "datalog: parse error at offset 5: expected '.' or ':-' after head")
+           (parse-err-eq? "q(X) :- p(X), X ?? 1."
+             "datalog: parse error at offset 16: expected comparison operator")))))
+
+;; Tests ground-fact fast path, promotion to rule heads, comments, aggregates, and operators.
+(def- t-parser-edges ((tl (pair i64 (list str)))) -> (pair i64 (list str))
+  (let* ((prog-src
+          (cat "/* c1 */ p(). % c2\n // c3\n"
+               "e(1, 2). e(2, 3). e(3, 4). e(4, 1).\n"
+               "g(a, \"x\\ty\", -99, z) :- e(1, 2).\n"
+               "r(X, Y) :- e(X, Y), !blk(Y).\n"
+               "r(X, Z) :- e(X, Y), r(Y, Z), not blk(Z), X != 0, Z >= 1, Z <= 99, X > 0, Y < 99.\n"
+               "s(X, count(Y), sum(Y), min(Y), max(Y)) :- r(X, Y).\n"
+               "blk(99).\n"))
+         (ev-ok (match (dl/dl-eval-src prog-src)
+                  ((r/Ok db)
+                   (and (fx= (dl/dl-rel-count db "r") 16)
+                        (fx= (dl/dl-rel-count db "s") 4)
+                        (fx= (dl/dl-rel-count db "g") 1)
+                        (fx= (dl/dl-rel-count db "p") 1)))
+                  ((r/Err _) nil))))
+    (->> tl
+      (ck "fact fast path + ground-head rule + neg + cmp + aggs" ev-ok)
+      (ck "fact with var / agg rejected cleanly"
+        (and (parse-err? "p(X).") (parse-err? "p(1, X).") (parse-err? "p(count(X)).")))
+      (ck "block comment edge cases"
+        (and (match (par/dl-parse "/***/ p(1). /* a * b */") ((r/Ok _) t) ((r/Err _) nil))
+             (parse-err? "/*/ p(1).") (parse-err? "p(1). /* unterminated")))
+      (ck "not keyword vs not symbol"
+        (match (dl/dl-eval-src "p(not). q(X) :- p(X), not = X.")
+          ((r/Ok db) (fx= (dl/dl-rel-count db "q") 1))
+          ((r/Err _) nil))))))
+
+;; Tests wrap-free bounds, forged DlRel overflow/OOB, stable relation sort, and DoS caps.
+(def- t-bounds-and-caps ((tl (pair i64 (list str)))) -> (pair i64 (list str))
+  (let* ((d (ast/default-datalog-limits))
+         (cap-ok (and (match (par/dl-parse-limits "a(1). b(2)." (ast/dataloglimits-with-max-source-bytes d 5))
+                        ((r/Err _) t) ((r/Ok _) nil))
+                      (match (par/dl-parse-limits "a(1). a(2)." (ast/dataloglimits-with-max-tuples d 1))
+                        ((r/Err _) t) ((r/Ok _) nil))
+                      (match (par/dl-parse-limits "a(1). r(X) :- a(X). s(X) :- r(X)." (ast/dataloglimits-with-max-rules d 1))
+                        ((r/Err _) t) ((r/Ok _) nil))
+                      (match (par/dl-parse-limits "a(1, 2, 3)." (ast/dataloglimits-with-max-arity d 2))
+                        ((r/Err _) t) ((r/Ok _) nil))
+                      (match (par/dl-parse-limits "a(1)." (ast/dataloglimits-with-max-tuples d -1))
+                        ((r/Err _) t) ((r/Ok _) nil))))
+         (db0 (match (dl/dl-eval-src "v(0). v(1). v(2). v(3). v(4).") ((r/Ok db) db) ((r/Err _) (error "unreachable"))))
+         (tab (ast/dldb-interner db0))
+         (im (ast/dlinterner-int-ids tab))
+         (bad-rel (ast/make-dlrel "a" 1000000000 1000000000 (i32-vec-make 2 0)))
+         (bad-rel2 (ast/make-dlrel "a" -1 5 (i32-vec-make 2 0)))
+         (bad-rel3 (ast/make-dlrel "a" 1 1 (i32-vec-make 1 9999)))
+         (bad-wrap1 (ast/make-dlrel "a" 2 576460752303423488 (i32-vec-make 2 0)))
+         (bad-wrap2 (ast/make-dlrel "a" 576460752303423488 2 (i32-vec-make 2 0)))
+         (bad-zero (ast/make-dlrel "a" 0 33554433 (i32-vec-make 0 0)))
+         (bad-ar65 (ast/make-dlrel "a" 65 1 (i32-vec-make 65 0)))
+         (bad-ar-big (ast/make-dlrel "a" 33554433 1 (i32-vec-make 0 0)))
+         (good-zero (ast/make-dlrel "z0" 0 1 (i32-vec-make 0 0)))
+         (bad-db (ast/make-dldb tab (ast/dldb-preds db0) (ast/dldb-pred-map db0)
+                                (vec bad-wrap1 bad-wrap2 bad-zero bad-ar65 bad-ar-big) 0 0 0))
+         (wrap-ok (and (null (ast/dl-rel-sorted-rows db0 bad-rel))
+                       (null (ast/dl-rel-sorted-rows db0 bad-rel2))
+                       (null (ast/dl-rel-sorted-rows db0 bad-rel3))
+                       (null (ast/dl-rel-sorted-rows db0 bad-wrap1))
+                       (null (ast/dl-rel-sorted-rows db0 bad-wrap2))
+                       (null (ast/dl-rel-sorted-rows db0 bad-zero))
+                       (null (ast/dl-rel-sorted-rows db0 bad-ar65))
+                       (null (ast/dl-rel-sorted-rows db0 bad-ar-big))
+                       (fx= (len (ast/dl-rel-sorted-rows db0 good-zero)) 1)
+                       (equal (ast/dl-format-db bad-db) "")
+                       (equal (ast/dl-db-digest bad-db)
+                              "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")))
+         (r-p1 (ast/make-dlrel "p" 1 1 (i32-vec-make 1 (get im 1))))
+         (r-p2 (ast/make-dlrel "p" 1 1 (i32-vec-make 1 (get im 2))))
+         (r-p3 (ast/make-dlrel "p" 1 1 (i32-vec-make 1 (get im 3))))
+         (r-p4 (ast/make-dlrel "p" 1 1 (i32-vec-make 1 (get im 4))))
+         (r-p0 (ast/make-dlrel "p" 1 1 (i32-vec-make 1 (get im 0))))
+         (r-z0 (ast/make-dlrel "z" 1 1 (i32-vec-make 1 (get im 0))))
+         (r-a0 (ast/make-dlrel "a" 1 1 (i32-vec-make 1 (get im 0))))
+         (r-m0 (ast/make-dlrel "m" 1 1 (i32-vec-make 1 (get im 0))))
+         (r-b0 (ast/make-dlrel "b" 1 1 (i32-vec-make 1 (get im 0))))
+         (stab1 (ast/make-dldb tab (ast/dldb-preds db0) (ast/dldb-pred-map db0)
+                               (vec r-p1 r-z0 r-a0 r-p2) 0 0 4))
+         (stab2 (ast/make-dldb tab (ast/dldb-preds db0) (ast/dldb-pred-map db0)
+                               (vec r-p1 r-z0 r-a0 r-p2 r-m0 r-p3 r-b0 r-p4 r-p0) 0 0 9))
+         (stab-ok (and (equal (ast/dl-format-db stab1) "a(0).\np(1).\np(2).\nz(0).\n")
+                       (equal (ast/dl-format-db stab2)
+                              "a(0).\nb(0).\nm(0).\np(1).\np(2).\np(3).\np(4).\np(0).\nz(0).\n")))
+         (hex-ok (and (equal (ast/dl-bytes-hex "") "")
+                      (equal (ast/dl-bytes-hex (cat (bytes-byte 0) (bytes-byte 15) (bytes-byte 16) (bytes-byte 255)))
+                             "000f10ff"))))
+    (->> tl
+      (ck "DoS limit caps enforced cleanly" cap-ok)
+      (ck "dl-rel-sorted-rows wrap-free 61-bit wrap / 0-arity / OOB guard" wrap-ok)
+      (ck "sort-rels-vec equal-name stability parity ([p(1), z(0), a(0), p(2)] + 9-rel)" stab-ok)
+      (ck "dl-bytes-hex edge bytes" hex-ok))))
+
+;; Builds n deterministic mixed rows for O(1)-stack sort and format stress.
+(def- build-stress-src ((i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (let* ((k (fxmod (fx* (fx+ i 1) 7919) n))
+           (s (cat "row(" (str k) ", sym_" (str (fxmod k 97)) ", \"p_" (str i) "\\tval\").\n")))
+      (build-stress-src (fx+ i 1) n (strbuf-push-str! sb s)))))
+
+;; Builds a k-predicate multi-stratum DAG to stress O(1)-stack Tarjan SCC & bucketed stratification.
+(def- build-dag-src ((i i64) (k i64) (sb !strbuf)) -> str
+  (if (fx>= i k)
+    (strbuf-to-str sb)
+    (build-dag-src (fx+ i 1) k
+      (strbuf-push-str! sb (cat "p" (str i) "(X) :- p" (str (fx- i 1)) "(X).\n")))))
+
+;; Verifies sorted order on a list of 3-element DlVal rows.
+(def- sorted-rows? ((xs (list (vec ast/DlVal))) (prev (vec ast/DlVal)) (has-prev bool)) -> bool
+  (if (null xs)
+    t
+    (let ((cur (car xs)))
+      (if (and has-prev (fx> (ast/dl-val-cmp (vec-ref prev 0) (vec-ref cur 0)) 0))
+        nil
+        (sorted-rows? (cdr xs) cur t)))))
+
+;; Builds n rows of (vec (DlInt (mod (i*7+3) 5)) (DlInt i)) to verify multi-chunk sort stability.
+(def- mk-stab-rows ((i i64) (n i64) (acc (list (vec ast/DlVal)))) -> (list (vec ast/DlVal))
+  (if (fx< i 0)
+    acc
+    (mk-stab-rows (fx- i 1) n
+      (cons (vec (ast/DlInt (fxmod (fx+ (fx* i 7) 3) 5)) (ast/DlInt i)) acc))))
+
+;; Verifies that rows are sorted ascending by key (col 0) and strictly stable on tag (col 1).
+(def- stab-rows-ok? ((xs (list (vec ast/DlVal))) (prev (vec ast/DlVal)) (has-prev bool)) -> bool
+  (if (null xs)
+    t
+    (let* ((cur (car xs))
+           (ok (if (not has-prev)
+                 t
+                 (let ((c0 (ast/dl-val-cmp (vec-ref prev 0) (vec-ref cur 0))))
+                   (or (fx< c0 0)
+                       (and (fx= c0 0) (fx< (ast/dl-val-cmp (vec-ref prev 1) (vec-ref cur 1)) 0)))))))
+      (if ok (stab-rows-ok? (cdr xs) cur t) nil))))
+
+;; Tests dl-sort-tuples and sort-tuples-chunked on 0/1/2/odd counts, duplicates, ordering, and balanced merge stability.
+(def- t-sort-tuples ((tl (pair i64 (list str)))) -> (pair i64 (list str))
+  (let* ((r-i0 (vec (ast/DlInt 0) (ast/DlSym "b")))
+         (r-i1a (vec (ast/DlInt 1) (ast/DlSym "a")))
+         (r-i1b (vec (ast/DlInt 1) (ast/DlSym "b")))
+         (r-s1 (vec (ast/DlSym "a") (ast/DlInt 2)))
+         (r-s2 (vec (ast/DlSym "b") (ast/DlInt 1)))
+         (r-q1 (vec (ast/DlStr "a") (ast/DlInt 0)))
+         (r-q2 (vec (ast/DlStr "z") (ast/DlInt -1)))
+         (s0 (ast/dl-sort-tuples nil 2))
+         (s1 (ast/dl-sort-tuples (list r-s1) 2))
+         (s2a (ast/dl-sort-tuples (list r-i0 r-s1) 2))
+         (s2b (ast/dl-sort-tuples (list r-s1 r-i0) 2))
+         (odd5 (list r-q1 r-i1b r-i0 r-s2 r-i1a))
+         (want5 (list r-i0 r-i1a r-i1b r-s2 r-q1))
+         (dup7 (list r-q2 r-i1a r-s1 r-i1a r-i0 r-q1 r-i1b))
+         (want7 (list r-i0 r-i1a r-i1a r-i1b r-s1 r-q1 r-q2))
+         (basic-ok (and (null s0)
+                        (equal s1 (list r-s1))
+                        (equal s2a (list r-i0 r-s1))
+                        (equal s2b (list r-i0 r-s1))
+                        (equal (ast/dl-sort-tuples odd5 2) want5)
+                        (equal (ast/dl-sort-tuples dup7 2) want7)
+                        (equal (ast/dl-sort-tuples (list r-q2 r-i0 r-s1) 0) (list r-q2 r-i0 r-s1))))
+         (stab15 (mk-stab-rows 14 15 nil))
+         (stab100 (mk-stab-rows 99 100 nil))
+         (chunk-ok (and (equal (ast/sort-tuples-chunked dup7 2 1) want7)
+                        (equal (ast/sort-tuples-chunked dup7 2 2) want7)
+                        (equal (ast/sort-tuples-chunked dup7 2 3) want7)
+                        (equal (ast/sort-tuples-chunked dup7 2 4) want7)
+                        (equal (ast/sort-tuples-chunked dup7 2 0) want7)
+                        (equal (ast/sort-tuples-chunked dup7 2 -5) want7)
+                        (let ((ref15 (ast/dl-sort-tuples stab15 1)))
+                          (and (fx= (len ref15) 15)
+                               (stab-rows-ok? ref15 (vec) nil)
+                               (equal (ast/sort-tuples-chunked stab15 1 2) ref15)
+                               (equal (ast/sort-tuples-chunked stab15 1 3) ref15)
+                               (equal (ast/sort-tuples-chunked stab15 1 4) ref15)))
+                        (let ((c100 (ast/sort-tuples-chunked stab100 1 3)))
+                          (and (fx= (len c100) 100)
+                               (stab-rows-ok? c100 (vec) nil)
+                               (equal c100 (ast/dl-sort-tuples stab100 1)))))))
+    (->> tl
+      (ck "dl-sort-tuples 0/1/2/odd counts, duplicates, mixed multi-row ordering" basic-ok)
+      (ck "sort-tuples-chunked balanced pairwise chunk merge parity + stability (chunks 0..4, 100 rows)" chunk-ok))))
+
+;; Stress tests O(1)-stack bottom-up mergesort, SWAR scanners, and Tarjan SCC on Wasm32 no-tail-call.
+(def- t-o1-stack ((tl (pair i64 (list str)))) -> (pair i64 (list str))
+  (let* ((src (build-stress-src 0 2000 (strbuf-new 65536)))
+         (ev-ok (match (dl/dl-eval-src src)
+                  ((r/Ok db)
+                   (let* ((rel (vec-ref (ast/dldb-rels db) 0))
+                          (rows (ast/dl-rel-sorted-rows db rel))
+                          (txt (ast/dl-format-db db))
+                          (dig (ast/dl-db-digest db)))
+                     (and (fx= (len rows) 2000)
+                          (sorted-rows? rows (vec) nil)
+                          (fx> (len txt) 30000)
+                          (fx= (len dig) 64))))
+                  ((r/Err _) nil)))
+         (dag-src (build-dag-src 1 250 (strbuf-push-str! (strbuf-new 8192) "p0(1).\n")))
+         (dag-ok (match (dl/dl-eval-src dag-src)
+                   ((r/Ok db)
+                    (and (fx= (vec-len (ast/dldb-rels db)) 250)
+                         (fx= (len (ast/dl-db-digest db)) 64)))
+                   ((r/Err _) nil)))
+         (long-ws (cat (mk-b 32 4096) "p(\"" (mk-b 97 4096) "\")."))
+         (long-ok (match (par/dl-parse long-ws)
+                    ((r/Ok prog)
+                     (equal (vec-ref (ast/dlfact-args (car (ast/dlprogram-facts prog))) 0)
+                            (ast/DlStr (mk-b 97 4096))))
+                    ((r/Err _) nil))))
+    (->> tl
+      (ck "O(1)-stack 2,000-row sort + format + digest" ev-ok)
+      (ck "O(1)-stack 250-predicate DAG stratify + sort-rels" dag-ok)
+      (ck "O(1)-stack 4KiB SWAR ws + string scan" long-ok))))
+
+;; Joins failure labels for error reporting.
+(def- join-errs ((xs (list str)) (sb !strbuf)) -> str
+  (if (null xs) (strbuf-to-str sb)
+    (join-errs (cdr xs) (strbuf-push-str! (strbuf-push-str! sb "\n  - ") (car xs)))))
+
+;; Runs the Wave-8H Datalog soundness, carry-free SWAR, bounds, and O(1)-stack suite.
+(def main () -> str
+  (let* ((cs (vec 0 1 9 10 13 31 32 33 34 37 42 47 48 57 58 64 65 90 91 92 95 96 97 122 126 127 128 129 194 223 254 255))
+         (os (vec 0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 23 24 25 31 32 33))
+         (tl (->> (cons 0 nil)
+               (ck "SWAR exhaustive 256-byte x 8-lane wide-word check (ws, ident, str, esc, cmp)" (swar-256-ok? 0))
+               (ck "SWAR 1024 carry-pair cross-lane check" (swar-carry-ok? 0 cs (vec-len cs)))
+               (ck "SWAR boundary offsets 0..17, 23..25, 31..33" (boundary-offsets-ok? os 0 (vec-len os)))
+               (t-ints)
+               (t-parser-edges)
+               (t-bounds-and-caps)
+               (t-sort-tuples)
+               (t-o1-stack))))
+    (if (null (cdr tl))
+      (cat "ALL_TESTS_PASSED (" (str (car tl)) " checks)")
+      (error (cat "datalog_w8h_test failed:" (join-errs (reverse (cdr tl)) (strbuf-new 256)))))))
