@@ -693,14 +693,15 @@ verification test and AArch64 lowering check:
   - **Allocation Accounting Boundary:**
     - The allocation counters used for `alloc_ratio_8` in `ALIEN_GC_STATS=1`
       ([`src/xa_comp_mod_tramp.aln`](../../../src/xa_comp_mod_tramp.aln),
-      [`src/be/a64/xa_be_a64_prog_a.aln`](../../../src/be/a64/xa_be_a64_prog_a.aln)) currently
-      cover only the main TC (whereas globals such as `rt_weak_swept` are process-wide), and
-      standalone Darwin `_main` omits the GC-stats epilogue. Current `ALIEN_GC_STATS=1`
-      allocation output is therefore recorded strictly as a **main-TC-only diagnostic** (no
-      process-wide `alloc_ratio_8` gate). Enabling any process-wide allocation gate in Wave W4
-      requires worker-inclusive counters (aggregating active workers, retired workers, and
-      scratch heaps, validated by a worker-only allocation positive control) plus the Darwin
-      epilogue.
+      [`src/be/a64/xa_be_a64_prog_a.aln`](../../../src/be/a64/xa_be_a64_prog_a.aln),
+      [`src/be/a64/xa_be_a64_tramp.aln`](../../../src/be/a64/xa_be_a64_tramp.aln)) currently
+      cover only the main TC (whereas globals such as `rt_weak_swept` are process-wide);
+      standalone Darwin `_main` now emits the same main-TC `ALIEN_GC_STATS=1` epilogue on
+      normal return. Current `ALIEN_GC_STATS=1` allocation output is therefore recorded strictly
+      as a **main-TC-only diagnostic** (no process-wide `alloc_ratio_8` gate). Enabling any
+      process-wide allocation gate in Wave W4 requires worker-inclusive counters (aggregating
+      active workers, retired workers, and scratch heaps, validated by a worker-only allocation
+      positive control).
   - **Floors, Perf-Guard, and Waiver Expiry:**
     - Initial homogeneous target floors on verified `>= 8` pinned physical cores (Linux):
       `scale_4 >= 2.8x` / `scale_8 >= 5.0x` (compute-bound) and `scale_4 >= 2.2x` /

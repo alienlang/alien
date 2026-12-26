@@ -177,10 +177,249 @@
   (cat "(def xa-cli-main () -> i64 (!io)\n"
        "  (if (null (cli-args)) 42 0))\n"))
 
+;; Read a NUL-trimmed fixed-width ASCII field from Mach-O section header `b` at `[off, off + lim)`.
+(def- macho-cstr16 ((b str) (off i64) (i i64) (lim i64)) -> str
+  (if (or (fx>= i lim) (fx= (at b (fx+ off i)) 0))
+    (sub b off (fx+ off i))
+    (macho-cstr16 b off (fx+ i 1) lim)))
+
+;; Walk Mach-O64 `LC_SEGMENT_64` sections into a map `sectname -> #(fileoff size)` (plus `symtab` / `strtab` metadata).
+(def- macho-scan-sects ((b str) (so i64) (n i64) (m (map str (vec i64)))) -> (map str (vec i64))
+  (if (fx<= n 0)
+    m
+    (let* ((sn (macho-cstr16 b so 0 16))
+           (sz (u64-le b (fx+ so 40)))
+           (fo (u32-le b (fx+ so 48))))
+      (macho-scan-sects b (fx+ so 80) (fx- n 1) (map-put m sn (vec fo sz))))))
+
+;; Scan Mach-O64 load commands for `__text`/`__const`/`__data` offsets & sizes.
+(def- macho-scan-cmds ((b str) (off i64) (ncmds i64) (m (map str (vec i64)))) -> (map str (vec i64))
+  (if (fx<= ncmds 0)
+    m
+    (let* ((cmd (u32-le b off))
+           (csz (u32-le b (fx+ off 4)))
+           (m1 (if (fx= cmd 25)
+                 (macho-scan-sects b (fx+ off 72) (u32-le b (fx+ off 64)) m)
+                 m)))
+      (macho-scan-cmds b (fx+ off csz) (fx- ncmds 1) m1))))
+
+;; Scan AArch64 code words in `[off, end)` counting:
+;;   0: `svc` (`0xd4000001`),
+;;   1: exact `"--"` byte-scan 4-insn sequence `cmp xN, #0x2d; b.ne; ldurb; cmp xN, #0x2d`,
+;;   2: Darwin AArch64 spin-backoff `cmp xN, #0x400; b.lt; bl` (`0` in base, `2` patched),
+;;   3: Linux AArch64 spin-backoff `cmp xN, #0x400; b.lt; mov x8, #0x7c; svc #0` (`0` in base, `2` patched),
+;;   4: `cmp xN, #0x800` (2048 worker pre-spin),
+;;   5: `yield` (`0xd503203f`).
+(def- scan-a64-text-words ((b str) (off i64) (end i64) (nsvc i64) (ncc i64) (nc4bl i64) (nc4sv i64)
+                           (nc800 i64) (nyld i64)) -> (list i64)
+  (if (fx>= off end)
+    (list nsvc ncc nc4bl nc4sv nc800 nyld)
+    (let* ((w0 (u32-le b off))
+           (has3 (fx<= (fx+ off 16) end))
+           (w1 (if has3 (u32-le b (fx+ off 4)) 0))
+           (w2 (if has3 (u32-le b (fx+ off 8)) 0))
+           (w3 (if has3 (u32-le b (fx+ off 12)) 0))
+           (is-svc (fx= (fxand w0 4292870175) 3556769793))
+           (op-cmpi (fxand w0 4294966303))
+           (is-c2d-seq (and has3 (fx= op-cmpi 4043355167) (fx= (fxand w1 4278190111) 1409286145)
+                            (fx= (fxand w2 4292873216) 943718400) (fx= (fxand w3 4294966303) 4043355167)))
+           (is-c400-lt (and has3 (fx= op-cmpi 4044357663) (fx= (fxand w1 4278190111) 1409286155)))
+           (is-c4-bl (and is-c400-lt (fx= (fxand w2 4227858432) 2483027968)))
+           (is-c4-sv (and is-c400-lt (fx= w2 3531607944) (fx= w3 3556769793)))
+           (is-c800 (fx= op-cmpi 4045406239))
+           (is-yld (fx= w0 3573751871)))
+      (scan-a64-text-words b (fx+ off 4) end
+        (if is-svc (fx+ nsvc 1) nsvc)
+        (if is-c2d-seq (fx+ ncc 1) ncc)
+        (if is-c4-bl (fx+ nc4bl 1) nc4bl)
+        (if is-c4-sv (fx+ nc4sv 1) nc4sv)
+        (if is-c800 (fx+ nc800 1) nc800)
+        (if is-yld (fx+ nyld 1) nyld)))))
+
+;; Scan the Darwin `_main` body `[off, off + 960)` for:
+;;   0: `sxtw x19, w0` (`0x93407c13`) in prologue (`< 64` B, before `rt_init_main_tc`),
+;;   1: `add x29, sp, #32` (`0x910083fd`) before exit-path C calls,
+;;   2: `sigaction(SIGXFSZ=25, &{SIG_IGN=1, 0, 0}, &old_sa=[sp+#448])` + `sxtw x23, w0` (8-insn sequence),
+;;   3: `sigaction(SIGXFSZ=25, &old_sa=[sp+#448], NULL)` restore (4-insn sequence).
+(def- scan-darwin-main-seq
+  ((b str) (base i64) (i i64) (lim i64) (nsxtw i64) (nfp i64) (nsig i64) (nrst i64)) -> (list i64)
+  (if (fx>= i lim)
+    (list nsxtw nfp nsig nrst)
+    (let* ((p (fx+ base i))
+           (w0 (u32-le b p))
+           (has8 (fx<= (fx+ i 32) lim))
+           (has4 (fx<= (fx+ i 16) lim))
+           (is-sxtw (and (fx< i 64) (fx= w0 2470476819)))
+           (is-fp (fx= w0 2432730109))
+           (is-sig (and has8
+                        (fx= w0 3531604768)
+                        (fx= (u32-le b (fx+ p 4)) 3531604001)
+                        (fx= (u32-le b (fx+ p 8)) 4177527777)
+                        (fx= (u32-le b (fx+ p 12)) 4177528831)
+                        (fx= (u32-le b (fx+ p 16)) 2432697313)
+                        (fx= (u32-le b (fx+ p 20)) 2433156066)
+                        (fx= (fxand (u32-le b (fx+ p 24)) 4227858432) 2483027968)
+                        (fx= (u32-le b (fx+ p 28)) 2470476823)))
+           (is-rst (and has4
+                        (fx= w0 3531604768)
+                        (fx= (u32-le b (fx+ p 4)) 2433156065)
+                        (fx= (u32-le b (fx+ p 8)) 3531603970)
+                        (fx= (fxand (u32-le b (fx+ p 12)) 4227858432) 2483027968))))
+      (scan-darwin-main-seq b base (fx+ i 4) lim
+        (if is-sxtw (fx+ nsxtw 1) nsxtw)
+        (if is-fp (fx+ nfp 1) nfp)
+        (if is-sig (fx+ nsig 1) nsig)
+        (if is-rst (fx+ nrst 1) nrst)))))
+
+;; Scan ELF64 RX `PT_LOAD` segment bounds `(cons off end)` for Linux AArch64 binaries.
+(def- elf-rx-bounds ((b str) (phoff i64) (phent i64) (phnum i64) (i i64)) -> (pair i64 i64)
+  (if (fx>= i phnum)
+    (cons 0 0)
+    (let* ((o (fx+ phoff (fx* i phent)))
+           (pty (u32-le b o))
+           (pflg (u32-le b (fx+ o 4))))
+      (if (and (fx= pty 1) (not (fx= (fxand pflg 1) 0)))
+        (let ((poff (u64-le b (fx+ o 8))) (pfsz (u64-le b (fx+ o 32))))
+          (cons poff (fx+ poff pfsz)))
+        (elf-rx-bounds b phoff phent phnum (fx+ i 1))))))
+
+;; Extract substring starting at first occurrence of `needle` up to next `stop` (or end of string).
+(def- slice-between ((s str) (needle str) (stop str)) -> str
+  (let ((i (string-find s needle 0)))
+    (if (fx< i 0)
+      ""
+      (let ((j (string-find s stop (fx+ i (len needle)))))
+        (if (fx< j 0) (sub s i (len s)) (sub s i j))))))
+
+;; Extract the SSA ptr var name (`ip_N`) defined by the `l.i64.to.ptr` immediately following `(imm-sym "<sym>")`.
+(def- air-sym-ptr-var ((fn-ir str) (sym str)) -> str
+  (let* ((k (cat "(imm-sym \"" sym "\")"))
+         (i (string-find fn-ir k 0)))
+    (if (fx< i 0)
+      ""
+      (let* ((p (string-find fn-ir "#(air-inst ((\"" (fx+ i (len k))))
+             (v0 (if (fx< p 0) -1 (fx+ p 14)))
+             (v1 (if (fx< v0 0) -1 (string-find fn-ir "\" \"ptr\")) \"l.i64.to.ptr\"" v0))))
+        (if (fx< v1 0) "" (sub fn-ir v0 v1))))))
+
+;; Extract the SSA var name passed to the last `l.val.from.i64` in `s` (e.g. `"wap_104"`).
+(def- air-last-val-from-i64-var ((s str) (pos i64) (acc str)) -> str
+  (let* ((k "\"l.val.from.i64\" ((var \"")
+         (i (string-find s k pos)))
+    (if (fx< i 0)
+      acc
+      (let* ((v0 (fx+ i (len k)))
+             (v1 (string-find s "\"))" v0)))
+        (if (fx< v1 0) acc (air-last-val-from-i64-var s v1 (sub s v0 v1)))))))
+
+;; Verify Darwin standalone `(cli-args)` (single-initializer CAS cache in `rt_user_cli_list`), Darwin `_main`
+;; (`sxtw`, native `x29`, `SIGXFSZ` ignore, `ALIEN_GC_STATS` with `+0 B` `__const`), `hello_darwin_a64` Gate 1/2
+;; budgets, `rt_spin_lock` freestanding Apple isolation, and AArch64 ACR spin/yield/oversubscription lowering.
+(def- check-darwin-cli-gcstats-and-acr ((alien str) (comp str) (dir str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((dcli-src (cat dir "/darwin_cli_args.aln"))
+         (dcli-o (cat dir "/darwin_cli_args.o"))
+         (dacr-cli-o (cat dir "/darwin_acr_cli_args.o"))
+         (hello-o (cat dir "/hello_darwin_a64.o"))
+         (acr-dar-o (cat dir "/bench_mc_acr_darwin.o"))
+         (acr-lin-bin (cat dir "/bench_mc_acr_linux")))
+    (write-file dcli-src
+      (cat "(def main () -> i64 (!io)\n"
+           "  (let ((args (cli-args)))\n"
+           "    (print (format-sexp args))\n"
+           "    (len args)))\n"))
+    (run-ok (list alien "--target" "aarch64-apple-darwin" "-O2" "--verify-ir" "--file" dcli-src "--out-obj" dcli-o))
+    (run-ok (list alien "--target" "aarch64-apple-darwin" "-O2" "--acr" "--file" dcli-src "--out-obj" dacr-cli-o))
+    (run-ok (list alien "--target" "aarch64-apple-darwin" "-O2" "--verify-ir"
+                  "--file" "examples/hello_pure.aln" "--out-obj" hello-o))
+    (run-ok (list alien "--target" "aarch64-apple-darwin" "-O2" "--acr" "--lib-dir" "lib"
+                  "--file" "bench/aarch64/bench_mc_acr.aln" "--out-obj" acr-dar-o))
+    (run-ok (list alien "--target" "aarch64-linux" "-O2" "--acr" "--lib-dir" "lib"
+                  "--file" "bench/aarch64/bench_mc_acr.aln" "--bin" acr-lin-bin))
+    (let* ((hb (read-file hello-o))
+           (hm (macho-scan-cmds hb 32 (u32-le hb 16) (make-map)))
+           (htxt (map-get hm "__text"))
+           (hcon (map-get hm "__const"))
+           (hdat (map-get hm "__data"))
+           (hs (scan-a64-text-words hb (at htxt 0) (fx+ (at htxt 0) (at htxt 1)) 0 0 0 0 0 0))
+           (hmseq (scan-darwin-main-seq hb (at htxt 0) 0 960 0 0 0 0))
+           (cb (read-file dcli-o))
+           (cm (macho-scan-cmds cb 32 (u32-le cb 16) (make-map)))
+           (ctxt (map-get cm "__text"))
+           (cs (scan-a64-text-words cb (at ctxt 0) (fx+ (at ctxt 0) (at ctxt 1)) 0 0 0 0 0 0))
+           (acb (read-file dacr-cli-o))
+           (acm (macho-scan-cmds acb 32 (u32-le acb 16) (make-map)))
+           (actxt (map-get acm "__text"))
+           (acs (scan-a64-text-words acb (at actxt 0) (fx+ (at actxt 0) (at actxt 1)) 0 0 0 0 0 0))
+           (ab (read-file acr-dar-o))
+           (am (macho-scan-cmds ab 32 (u32-le ab 16) (make-map)))
+           (atxt (map-get am "__text"))
+           (as (scan-a64-text-words ab (at atxt 0) (fx+ (at atxt 0) (at atxt 1)) 0 0 0 0 0 0))
+           (lb (read-file acr-lin-bin))
+           (lrx (elf-rx-bounds lb (u64-le lb 32) (u16-le lb 54) (u16-le lb 56) 0))
+           (ls (scan-a64-text-words lb (car lrx) (cdr lrx) 0 0 0 0 0 0))
+           ;; Symbol-scoped AIR-L checks using canonical `xa-tgt-lookup` target descriptors:
+           (dar-td (s/trim (run-ok (list comp "--call" "xa-tgt-lookup" "--args" "(\"aarch64-apple-darwin\")"))))
+           (fs-td (s/trim (run-ok (list comp "--call" "xa-tgt-lookup" "--args" "(\"aarch64-apple-none\")"))))
+           (dar-cli-ir (run-ok (list comp "--call" "xa-air-rt-shaken-mod-from-refs-mode"
+                                     "--args" (cat "(" dar-td " nil (\"rt_init_main_tc\" \"rt_b_cli_args\") nil nil)"))))
+           (fn-init (slice-between dar-cli-ir "(air-fn \"rt_init_main_tc\"" "(air-fn "))
+           (init-up (air-sym-ptr-var fn-init "rt_user_cli_list"))
+           (fn-cli (slice-between dar-cli-ir "(air-fn \"rt_b_cli_args\"" "(air-fn "))
+           (cli-up (air-sym-ptr-var fn-cli "rt_user_cli_list"))
+           (cli-plk (air-sym-ptr-var fn-cli "rt_perm_lock"))
+           (cli-fast (slice-between fn-cli "(imm-sym \"rt_user_cli_list\")" "(imm-sym \"rt_cli_argc\")"))
+           (cli-lock (slice-between fn-cli "(imm-sym \"rt_perm_lock\")" "(imm-sym \"rt_w1s_perm_alloc_grow_try_nolock\")"))
+           (cli-pub (slice-between fn-cli "\"l.memcpy\"" "#<map:"))
+           (pub-val (air-last-val-from-i64-var cli-pub 0 ""))
+           (fs-spin-ir (run-ok (list comp "--call" "xa-air-rt-shaken-mod-from-refs-mode"
+                                     "--args" (cat "(" fs-td " nil (\"rt_spin_lock\") nil nil)"))))
+           (fn-fspin (slice-between fs-spin-ir "(air-fn \"rt_spin_lock\"" "(air-fn "))
+           (acr-sched-src (run-ok (list comp "--call" "xa-acr-rt-sched-routines")))
+           (fn-sched (slice-between acr-sched-src "\"rt_acr_ensure_sched\"" "(routine ")))
+      (chk (cat "hello_darwin_a64 Mach-O passes Gate 1/2 with +0 B __const/__data (bytes=" (str (len hb))
+                " text=" (str (at htxt 1)) " const=" (str (at hcon 1)) " data=" (str (at hdat 1)) ")")
+        (and (fx<= (len hb) 105394) (fx<= (at htxt 1) 75630)
+             (fx<= (at hcon 1) 4746) (fx<= (at hdat 1) 1496)))
+      (chk "hello_darwin_a64 _main emits sxtw(argc), native x29 (add x29,sp,#32), SIGXFSZ ignore+restore sigaction, _getenv/_write/___error, 0 svc"
+        (and (fx= (nth 0 hs) 0) (fx= (nth 0 hmseq) 1) (fx>= (nth 1 hmseq) 1)
+             (fx= (nth 2 hmseq) 1) (fx= (nth 3 hmseq) 1)
+             (s/contains hb "_getenv") (s/contains hb "_sigaction")
+             (s/contains hb "_write") (s/contains hb "___error")))
+      (chk "Darwin rt_init_main_tc stores literal 0 to rt_user_cli_list; rt_b_cli_args lowers wait-free l.load.acq, rt_perm_lock/TC+432 DCL, rt_w1s_perm_alloc_grow_try_nolock, and exact l.store.rel(cli-up, pub-val)"
+        (and (fx> (len init-up) 0) (fx> (len cli-up) 0) (fx> (len cli-plk) 0)
+             (not (equal cli-up cli-plk)) (fx> (len pub-val) 0)
+             (s/contains fn-init (cat "\"l.store\" ((imm-type \"i64\") (var \"" init-up "\") (imm-i 0) (imm-i 0))"))
+             (s/contains cli-fast (cat "\"l.load.acq\" ((imm-type \"i64\") (var \"" cli-up "\") (imm-i 0))"))
+             (s/contains fn-cli (cat "\"l.store.rel\" ((imm-type \"i64\") (var \"" cli-up "\") (imm-i 0) (imm-i 7))"))
+             (s/contains cli-lock "(imm-i 432)")
+             (s/contains cli-lock (cat "\"l.cas\" ((imm-type \"i64\") (var \"" cli-plk "\") (imm-i 0) (imm-i 0) (imm-i 1))"))
+             (s/contains cli-lock "(imm-sym \"sched_yield\")")
+             (s/contains fn-cli "(imm-sym \"rt_w1s_perm_alloc_grow_try_nolock\")")
+             (not (s/contains fn-cli "rt_w1s_freeze_val"))
+             (s/contains cli-pub (cat "\"l.store.rel\" ((imm-type \"i64\") (var \"" cli-up "\") (imm-i 0) (var \"" pub-val "\"))"))
+             (s/contains cli-pub "(imm-i -2)")
+             (s/contains cli-pub (cat "\"l.store.rel\" ((imm-type \"i64\") (var \"" cli-plk "\") (imm-i 0) (imm-i 0))"))))
+      (chk "Darwin standalone (cli-args) --verify-ir & --acr emit exact `--` scan sequence (cmp #0x2d;b.ne;ldurb;cmp #0x2d) and 0 svc"
+        (and (fx= (nth 0 cs) 0) (fx>= (nth 1 cs) 1)
+             (fx= (nth 0 acs) 0) (fx>= (nth 1 acs) 1)))
+      (chk "rt_acr_ensure_sched publishes raw rt_pal_online_cpus (0 when <=0, fallback 4 for ncpu only) to acr_allowed_cpus on Apple; Darwin ACR emits 2x cmp #0x400;b.lt;bl + #0x800 + yield + _sched_yield + _sysconf + 0 svc"
+        (and (s/contains fn-sched "(apple (let ((np i64 (call \"rt_pal_online_cpus\"))) (set! ncpu (if (> np 0) np 4)) (set! ncpu_al np)))")
+             (s/contains fn-sched "(ncpu_eff i64 (if (<= ncpu_al 0) 0 ")
+             (s/contains fn-sched "(store-rel i64 (i64->ptr (sym-addr \"acr_allowed_cpus\")) 0 ncpu_eff)")
+             (fx= (nth 0 as) 0) (fx= (nth 2 as) 2) (fx>= (nth 4 as) 1) (fx>= (nth 5 as) 4)
+             (s/contains ab "_sched_yield") (s/contains ab "_sysconf")))
+      (chk "Linux AArch64 ACR bench_mc_acr emits exact spin-backoff (2x cmp #0x400;b.lt;mov x8,#124;svc #0 + #0x800 + yield)"
+        (and (fx= (nth 3 ls) 2) (fx>= (nth 4 ls) 1) (fx>= (nth 5 ls) 4)))
+      (chk "aarch64-apple-none freestanding rt_spin_lock emits l.spin-hint with 0 sched_yield and 0 l.sys"
+        (and (s/contains fn-fspin "\"l.spin-hint\"")
+             (not (s/contains fn-fspin "sched_yield"))
+             (not (s/contains fn-fspin "\"l.sys\"")))))))
+
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let* ((env-b (sh/getenv "BUILD"))
          (build (if (and (stringp env-b) (fx> (len env-b) 0)) env-b "build"))
          (alien (cat (sh/abs-path build) "/alien"))
+         (comp (cat (sh/abs-path build) "/alien-compiler"))
          (qemu (sh/find-qemu-aarch64))
          (dir (sh/mktemp-dir "a64-cli-tramp-compact"))
          (src (cat dir "/a64_cli_tramp.aln"))
@@ -238,8 +477,7 @@
         (and (fx> nw 500) (fx>= n-lrx 40) (fx>= n-lrb 1) (fx>= n-cbz 40)))
       (chk (cat "_start has zero redundant cmp #0 ; b.eq/b.ne pairs (got " (str n-cmp0) ")")
         (fx= n-cmp0 0)))
-    (let* ((comp "build/alien-compiler")
-           (u1 (sh/exec-cmd (list comp "--call" "xa-be-a64-data-seg-layout-pg" "--args" "(93440 4194304 21600)") ""))
+    (let* ((u1 (sh/exec-cmd (list comp "--call" "xa-be-a64-data-seg-layout-pg" "--args" "(93440 4194304 21600)") ""))
            (u2 (sh/exec-cmd (list comp "--call" "xa-be-a64-data-seg-layout-pg" "--args" "(93120 4194304 21600)") ""))
            (u3 (sh/exec-cmd (list comp "--call" "xa-be-a64-data-seg-layout-pg" "--args" "(243040 4194304 39936)") ""))
            (u4 (sh/exec-cmd (list comp "--call" "xa-be-a64-data-seg-layout-pg" "--args" "(93120 4194304 20736)") ""))
@@ -283,6 +521,7 @@
           (and (fx= (at r-ex42 0) 42) (fx= (at r-ex0 0) 0)))
         (chk "AArch64 -O2 crypto_ct_verified executes cleanly under qemu-aarch64"
           (fx= (at r-cr 0) 0))))
+    (check-darwin-cli-gcstats-and-acr alien comp dir)
     (sh/rm-rf dir)
     (print "=== a64_cli_tramp_compact_test: ALL PASSED ===")
     0))

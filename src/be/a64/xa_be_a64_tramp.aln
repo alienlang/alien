@@ -158,6 +158,81 @@
                (xa-be-a64-emit-add-off-onto 31 31 176 17)
                (xa-rev-prepend '((movz 0 0 0) (ret))))))
     (reverse a1)))
+;; Read one packed byte from compile-time string `s` (`|` maps to NUL terminator, past end maps to 0).
+(def- xa-be-a64-gcstr-byte (s i n)
+  (if (fx>= i n) 0 (let ((b (at s i))) (if (fx= b 124) 0 b))))
+;; Pack two adjacent bytes of `s` at `i..i+1` into a 16-bit little-endian immediate for `movz`/`movk`.
+(def- xa-be-a64-gcstr-u16 (s i n)
+  (fxor (xa-be-a64-gcstr-byte s i n) (fxshl (xa-be-a64-gcstr-byte s (fx+ i 1) n) 8)))
+;; Materialize compile-time string `s` (`|` -> NUL) onto `[sp + off]` using pure `movz`/`movk`/`str-x` instructions
+;; (zero `__TEXT,__const` / `__DATA,__data` bytes and zero raw non-instruction data in `__TEXT,__text`).
+(def- xa-be-a64-emit-stack-cstr-loop (rd s i n sp-off acc)
+  (if (fx>= i n)
+    (reverse acc)
+    (let* ((w0 (xa-be-a64-gcstr-u16 s i n))
+           (w1 (xa-be-a64-gcstr-u16 s (fx+ i 2) n))
+           (w2 (xa-be-a64-gcstr-u16 s (fx+ i 4) n))
+           (w3 (xa-be-a64-gcstr-u16 s (fx+ i 6) n))
+           (a0 (xa-cl4 'movz rd w0 0 acc))
+           (a1 (if (fx= w1 0) a0 (xa-cl4 'movk rd w1 1 a0)))
+           (a2 (if (fx= w2 0) a1 (xa-cl4 'movk rd w2 2 a1)))
+           (a3 (if (fx= w3 0) a2 (xa-cl4 'movk rd w3 3 a2))))
+      (xa-be-a64-emit-stack-cstr-loop rd s (fx+ i 8) n (fx+ sp-off 8) (xa-cl4 'str-x rd 31 sp-off a3)))))
+;; Emit Darwin `_main` normal-exit `ALIEN_GC_STATS=1` check, `SIGXFSZ` ignore, stack-buffered formatter, and `_write`.
+(def- xa-be-a64-emit-darwin-gc-stats-body (ret-lbl)
+  (let* ((env-k "ALIEN_GC_STATS|")
+         (gc-ks "GC_COLLECTIONS=| MINOR=| MAJOR=| ALLOC_BYTES=| LIVE_BYTES=| WEAK_SWEPT=| TRUE_PEAK_LIVE=| PEAK_LOS=| ARENA_PEAK=|")
+         (env-init (xa-be-a64-emit-stack-cstr-loop 1 env-k 0 (len env-k) 0 nil))
+         (keys-init (xa-be-a64-emit-stack-cstr-loop 1 gc-ks 0 (len gc-ks) 320 nil)))
+    (xa-append-fast
+      (cons '(sub-i 31 31 16)
+        (xa-append-fast env-init
+          (list '(add-i 0 31 0) '(bl "getenv") '(add-i 31 31 16)
+            (list 'cbz 0 ret-lbl)
+            '(ldr-b 1 0 0) '(cmp-i 1 49) (list 'bcond "ne" ret-lbl)
+            '(ldr-b 1 0 1) (list 'cbnz 1 ret-lbl)
+            '(sub-i 31 31 464)
+            ;; Ignore SIGXFSZ (25) via POSIX sigaction(25, &{SIG_IGN=1, 0, 0}, &old_sa) so an RLIMIT_FSIZE-capped
+            ;; regular-file stderr returns EFBIG cleanly; save old_sa at [sp+448] and restore after _write.
+            '(movz 0 25 0) '(movz 1 1 0) '(str-x 1 31 0) '(str-x 31 31 8) '(add-i 1 31 0) '(add-i 2 31 448)
+            '(bl "sigaction") '(sbfm 23 0 0 31))))
+      (xa-append-fast keys-init
+        '((add-i 19 31 0) (add-i 20 31 0) (add-i 21 31 320)
+          (ldr-x 0 28 144) (ldr-x 1 28 152) (add-r 0 0 1) (bl ".Ldarwin_gc_kv")
+          (ldr-x 0 28 144) (bl ".Ldarwin_gc_kv")
+          (ldr-x 0 28 152) (bl ".Ldarwin_gc_kv")
+          (ldr-x 0 28 160) (ldr-x 1 28 16) (sub-r 2 27 1) (add-r 0 0 2) (bl ".Ldarwin_gc_kv")
+          (ldr-x 0 28 168) (bl ".Ldarwin_gc_kv")
+          (adr-lbl 16 "rt_weak_swept") (ldr-x 0 16 0) (bl ".Ldarwin_gc_kv")
+          (movz 22 4432 0) (movk 22 1 1) (add-r 22 28 22)
+          (ldr-x 0 22 0) (bl ".Ldarwin_gc_kv")
+          (ldr-x 0 22 8) (bl ".Ldarwin_gc_kv")
+          (ldr-x 0 22 16) (bl ".Ldarwin_gc_kv")
+          (movz 1 10 0) (str-b 1 20 0) (add-i 20 20 1)
+          (sub-r 20 20 19)
+          (lbl ".Ldarwin_gc_wr")
+          (cbz 20 ".Ldarwin_gc_wd")
+          (movz 0 2 0) (mov-rr 1 19) (mov-rr 2 20) (bl "write")
+          (cmp-i 0 0) (bcond "gt" ".Ldarwin_gc_wa") (bcond "eq" ".Ldarwin_gc_wd")
+          (bl "__error") (ldr-w 1 0 0) (cmp-i 1 4) (bcond "eq" ".Ldarwin_gc_wr") (b ".Ldarwin_gc_wd")
+          (lbl ".Ldarwin_gc_wa") (add-r 19 19 0) (sub-r 20 20 0) (b ".Ldarwin_gc_wr")
+          (lbl ".Ldarwin_gc_wd")
+          (cbnz 23 ".Ldarwin_gc_sd")
+          (movz 0 25 0) (add-i 1 31 448) (movz 2 0 0) (bl "sigaction")
+          (lbl ".Ldarwin_gc_sd") (add-i 31 31 464))))))
+;; Emit internal `.Ldarwin_gc_kv` helper appending a NUL-terminated key at `x21` and unsigned decimal `x0` into `[x20]`.
+(def- xa-be-a64-emit-darwin-gc-kv-helper ()
+  '((lbl ".Ldarwin_gc_kv")
+    (lbl ".Ldarwin_gc_kc") (ldr-b 1 21 0) (add-i 21 21 1) (cbz 1 ".Ldarwin_gc_kd")
+    (str-b 1 20 0) (add-i 20 20 1) (b ".Ldarwin_gc_kc")
+    (lbl ".Ldarwin_gc_kd") (mov-rr 2 20) (movz 3 10 0)
+    (lbl ".Ldarwin_gc_dl") (udiv 4 0 3) (msub 5 4 3 0) (add-i 5 5 48)
+    (str-b 5 20 0) (add-i 20 20 1) (mov-rr 0 4) (cbnz 0 ".Ldarwin_gc_dl")
+    (sub-i 3 20 1)
+    (lbl ".Ldarwin_gc_rv") (cmp-r 2 3) (bcond "hs" ".Ldarwin_gc_rd")
+    (ldr-b 4 2 0) (ldr-b 5 3 0) (str-b 5 2 0) (str-b 4 3 0)
+    (add-i 2 2 1) (sub-i 3 3 1) (b ".Ldarwin_gc_rv")
+    (lbl ".Ldarwin_gc_rd") (ret)))
 ;; Emit the Darwin standalone C-ABI `_main(argc, argv)` entrypoint using public libSystem APIs (zero `svc`, x18 preserved).
 (def xa-be-a64-emit-darwin-main-sized (entry-fn-lbl tgt-desc nursery-bytes)
   (let* ((_chk (if (and (not (null tgt-desc)) (xa-tgt-darwin-p tgt-desc)) t
@@ -166,15 +241,16 @@
                        (xa-be-a64-tramp-reg-pairs 19 28 48 nil)))
          (frame-sz 128)
          (fail-lbl ".Ldarwin_main_fail")
+         (ret-lbl ".Ldarwin_main_ret")
          (done-lbl ".Ldarwin_main_done")
          (a0 (list '(lbl "main")))
          ;; Save x29, x30, x19..x28 (never x18)
          (a1 (->> a0
                (xa-be-a64-emit-add-off-onto 31 31 (fx- 0 frame-sz) 17)
                (xa-be-a64-tramp-save-regs 'x saved-regs)
-               (cons '(mov-rr 19 0))   ;; x19 = argc
-               (cons '(mov-rr 20 1))   ;; x20 = argv
-               (cons '(mov-rr 23 2)))) ;; x23 = envp
+               (cons '(sbfm 19 0 0 31)) ;; x19 = sxtw(w0) (32-bit C int argc)
+               (cons '(mov-rr 20 1))    ;; x20 = argv
+               (cons '(mov-rr 23 2))))  ;; x23 = envp
          ;; Initialize 64-bucket Darwin futex parking table
          (a2 (->> a1
                (xa-rev-prepend '((bl "rt_pal_futex_table_init") (cmp-i 0 0)))
@@ -208,8 +284,12 @@
                 (xa-cl2 'bl entry-fn-lbl a5)
                 (cons '(movz 0 0 0) a5)))
          (a5c (->> a5b
-               ;; Unbox fixnum exit code if tag==0, else 0
-               (xa-rev-prepend '((tst-bm 0 0 2) (sbfm 16 0 3 63) (movz 17 0 0) (csel 0 16 17 "eq")))
+               ;; Unbox fixnum exit code into x24 if tag==0, else 0; restore native x29 frame record at sp+32
+               ;; before libSystem exit-path calls (`getenv`, `sigaction`, `write`, `__error`).
+               (xa-rev-prepend '((tst-bm 0 0 2) (sbfm 16 0 3 63) (movz 17 0 0) (csel 24 16 17 "eq") (add-i 29 31 32)))
+               (xa-rev-prepend (xa-be-a64-emit-darwin-gc-stats-body ret-lbl))
+               (xa-cl2 'lbl ret-lbl)
+               (cons '(mov-rr 0 24))
                (xa-cl2 'b done-lbl)))
          ;; Failure exit returns 1 in w0; common epilogue restores x19..x30 and returns
          (a6 (->> a5c
@@ -218,7 +298,8 @@
                (xa-cl2 'lbl done-lbl)
                (xa-be-a64-tramp-load-regs 'x saved-regs)
                (xa-be-a64-emit-add-off-onto 31 31 frame-sz 17)
-               (cons '(ret)))))
+               (cons '(ret))
+               (xa-rev-prepend (xa-be-a64-emit-darwin-gc-kv-helper)))))
     (reverse a6)))
 ;; Preserve the default nursery size for callers that emit a Darwin entrypoint directly.
 (def xa-be-a64-emit-darwin-main (entry-fn-lbl tgt-desc)

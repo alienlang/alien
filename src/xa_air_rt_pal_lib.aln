@@ -57,7 +57,7 @@
         (tc-store nursery-size nursery_bytes)(tc-store semi-size nursery_bytes)
         (tc-store ffi-saved-hp nur)(tc-store ffi-saved-hl end)(hp-set nur)(hl-set end))($x45
         (sym-addr\"rt_cli_argc\")0 argc)($x45(sym-addr\"rt_cli_argv\")0 argv)(impl(windows
-        (call-void\"rt_win_init_argv\"))(portable(progn)))($x45
+        (call-void\"rt_win_init_argv\"))(apple($x45(sym-addr\"rt_user_cli_list\")0 0))(portable(progn)))($x45
         (sym-addr\"rt_hash_seed\")0 -7046029254386353131)(let((tab i64
         (call\"rt_pal_mmap_anon_raw\"532480)))(if(or(<= tab 0)(u> tab -4096))
         (call-void\"rt_pal_exit\"1))($x45(sym-addr\"rt_sym_buckets\")0 tab))($x45

@@ -12,7 +12,7 @@
 (def- xa-air-rt-w2p-lock-g-1-11 ()
   '(
     (parse-s "rt_spin_lock" ((lock_ptr i64)) nil (attrs noguard no-tc)
-      "(routine\"rt_spin_lock\"((lock_ptr i64))-> nil(attrs noguard no-tc)(let((lp ptr(i64->ptr lock_ptr)))($x13(xchg i64 lp 0 1)(ret))(while(== 1 1)(while(!=(load-acq i64 lp 0)0)(spin-hint))($x13(xchg i64 lp 0 1)(ret)))))")
+      "(routine\"rt_spin_lock\"((lock_ptr i64))-> nil(attrs noguard no-tc)(impl(aarch64(let((lp ptr(i64->ptr lock_ptr)))($x13(xchg i64 lp 0 1)(ret))(let((sp i64 0))(while(== 1 1)(while(!=(load-acq i64 lp 0)0)(set! sp(+ sp 1))(if(>= sp 1024)(progn(impl(freestanding(spin-hint))(apple(call-ext-raw-void\"sched_yield\"0))(linux-kernel(sys-void sched_yield))(portable(spin-hint)))(set! sp 0))(spin-hint)))($x13(xchg i64 lp 0 1)(ret))))))(portable(let((lp ptr(i64->ptr lock_ptr)))($x13(xchg i64 lp 0 1)(ret))(while(== 1 1)(while(!=(load-acq i64 lp 0)0)(spin-hint))($x13(xchg i64 lp 0 1)(ret)))))))")
     (routine "rt_spin_unlock" ((lock_ptr i64)) -> nil (attrs noguard no-tc)
       (store-rel i64 (i64->ptr lock_ptr) 0 0))
     (routine "rt_w2p_tc_lock_set" ((bit i64))

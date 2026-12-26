@@ -6,6 +6,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Fixed standalone Darwin Mach-O `(cli-args)` and `ALIEN_GC_STATS=1` stderr reporting, enabled Darwin
+  `acr_allowed_cpus` oversubscription detection, added AArch64 TTAS `sched_yield` backoff in `rt_spin_lock`, and
+  calibrated AArch64 ACR spin thresholds (`rt_acr_pool_lock`, `xa-acr-links-worker-spin`), improving `bench_mc_acr`
+  T4 p95 by 2.97x and T8 by 1.22x on Apple M4 Pro (Virtual) and T4 by 1.20x and T8 by 1.22x on Grace Neoverse-V2.
+
 - Added AArch64 NEON indexed FP multiply fusion (`v-fmul-d2e`/`s4e`/`s2e`, zero FMA, bit-exact NaN parity),
   expanded 128-bit `ldr-rq`/`str-rq` -> `ldp q`/`stp q` pairing with live `x16` base reuse, `v-movi0`/`v-dup-elt`/`v-mov`
   peepholes, harmonized auxiliary AArch64 FP/NEON opcode tables, and `fcmp #0.0` (`fcmp-d0`/`s0`) encoder/peephole
