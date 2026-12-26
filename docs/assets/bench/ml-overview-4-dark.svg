@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 386 686" width="390" height="686" role="img" aria-label="ML Beyond LLMs vs Fastest Rival">
+  <title>ML Beyond LLMs vs Fastest Rival</title>
+  <desc>Geomean speedup, min-max range, (n) cells. Real model checkpoints: A100 diffusion* (6) 1.03x [1.001x-1.07x], A100 embeddings* (6) 1.57x [1.19x-2.14x]. Synthetic weights: H100 diffusion* (6) 1.12x [1.05x-1.22x], H100 embed blocks (6) 1.14x [1.08x-1.30x], A100 RecSys (5) 1.69x [1.35x-2.13x], A100 vision-language (7) 1.14x [1.04x-1.30x], H100 vision-language (7) 1.18x [1.02x-1.49x], A100 Whisper (4) 2.01x [1.34x-3.97x], H100 Whisper (4) 1.69x [1.32x-2.58x].</desc>
+  <style>text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }</style>
+  <rect x="2.0" y="2.0" width="382.0" height="682.0" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="16.0" y="29.0" font-size="16.5" font-weight="700" fill="#f0f6fc">ML Beyond LLMs vs Fastest Rival</text>
+  <text x="16.0" y="48.0" font-size="13.5" fill="#94a3b8">Geomean speedup, min-max range, (n) cells</text>
+  <text x="16.0" y="65.0" font-size="13.5" fill="#94a3b8">Amber tick = rival 1.0x | Higher is better</text>
+  <text x="16.0" y="88.0" font-size="13.0" font-style="italic" fill="#94a3b8">Real model checkpoints</text>
+  <text x="16.0" y="110.0" font-size="14.5" font-weight="600" fill="#f0f6fc">A100 diffusion* (6)</text>
+  <text x="318.0" y="110.0" text-anchor="end" font-size="13.0" fill="#94a3b8">1.001x-1.07x</text>
+  <text x="370.0" y="110.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">1.03x</text>
+  <rect x="16.0" y="117.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
+  <rect x="16.0" y="117.0" width="181.0" height="11.0" rx="4" fill="#2dd4bf"/>
+  <rect x="190.4" y="115.0" width="4.0" height="15.0" fill="#161b22"/>
+  <rect x="191.4" y="115.0" width="2.0" height="15.0" fill="#fbbf24"/>
+  <text x="16.0" y="145.0" font-size="14.5" font-weight="600" fill="#f0f6fc">A100 embeddings* (6)</text>
+  <text x="318.0" y="145.0" text-anchor="end" font-size="13.0" fill="#94a3b8">1.19x-2.14x</text>
+  <text x="370.0" y="145.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">1.57x</text>
+  <rect x="16.0" y="152.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
+  <rect x="16.0" y="152.0" width="277.9" height="11.0" rx="4" fill="#2dd4bf"/>
+  <rect x="190.4" y="150.0" width="4.0" height="15.0" fill="#161b22"/>
+  <rect x="191.4" y="150.0" width="2.0" height="15.0" fill="#fbbf24"/>
+  <line x1="16.0" y1="168.0" x2="370.0" y2="168.0" stroke="#30363d" stroke-width="1" stroke-dasharray="3,2"/>
+  <text x="16.0" y="185.0" font-size="13.0" font-style="italic" fill="#94a3b8">Synthetic weights</text>
+  <text x="16.0" y="207.0" font-size="14.5" font-weight="600" fill="#f0f6fc">H100 diffusion* (6)</text>
+  <text x="318.0" y="207.0" text-anchor="end" font-size="13.0" fill="#94a3b8">1.05x-1.22x</text>
+  <text x="370.0" y="207.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">1.12x</text>
+  <rect x="16.0" y="214.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
+  <rect x="16.0" y="214.0" width="198.0" height="11.0" rx="4" fill="#2dd4bf"/>
+  <rect x="190.4" y="212.0" width="4.0" height="15.0" fill="#161b22"/>
+  <rect x="191.4" y="212.0" width="2.0" height="15.0" fill="#fbbf24"/>
+  <text x="16.0" y="242.0" font-size="14.5" font-weight="600" fill="#f0f6fc">H100 embed blocks (6)</text>
+  <text x="318.0" y="242.0" text-anchor="end" font-size="13.0" fill="#94a3b8">1.08x-1.30x</text>
+  <text x="370.0" y="242.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">1.14x</text>
+  <rect x="16.0" y="249.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
+  <rect x="16.0" y="249.0" width="201.3" height="11.0" rx="4" fill="#2dd4bf"/>
+  <rect x="190.4" y="247.0" width="4.0" height="15.0" fill="#161b22"/>
+  <rect x="191.4" y="247.0" width="2.0" height="15.0" fill="#fbbf24"/>
+  <text x="16.0" y="277.0" font-size="14.5" font-weight="600" fill="#f0f6fc">A100 RecSys (5)</text>
+  <text x="318.0" y="277.0" text-anchor="end" font-size="13.0" fill="#94a3b8">1.35x-2.13x</text>
+  <text x="370.0" y="277.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">1.69x</text>
+  <rect x="16.0" y="284.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
+  <rect x="16.0" y="284.0" width="298.3" height="11.0" rx="4" fill="#2dd4bf"/>
+  <rect x="190.4" y="282.0" width="4.0" height="15.0" fill="#161b22"/>
+  <rect x="191.4" y="282.0" width="2.0" height="15.0" fill="#fbbf24"/>
+  <text x="16.0" y="312.0" font-size="14.5" font-weight="600" fill="#f0f6fc">A100 vision-language (7)</text>
+  <text x="318.0" y="312.0" text-anchor="end" font-size="13.0" fill="#94a3b8">1.04x-1.30x</text>
+  <text x="370.0" y="312.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">1.14x</text>
+  <rect x="16.0" y="319.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
+  <rect x="16.0" y="319.0" width="201.8" height="11.0" rx="4" fill="#2dd4bf"/>
+  <rect x="190.4" y="317.0" width="4.0" height="15.0" fill="#161b22"/>
+  <rect x="191.4" y="317.0" width="2.0" height="15.0" fill="#fbbf24"/>
+  <text x="16.0" y="347.0" font-size="14.5" font-weight="600" fill="#f0f6fc">H100 vision-language (7)</text>
+  <text x="318.0" y="347.0" text-anchor="end" font-size="13.0" fill="#94a3b8">1.02x-1.49x</text>
+  <text x="370.0" y="347.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">1.18x</text>
+  <rect x="16.0" y="354.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
+  <rect x="16.0" y="354.0" width="207.6" height="11.0" rx="4" fill="#2dd4bf"/>
+  <rect x="190.4" y="352.0" width="4.0" height="15.0" fill="#161b22"/>
+  <rect x="191.4" y="352.0" width="2.0" height="15.0" fill="#fbbf24"/>
+  <text x="16.0" y="382.0" font-size="14.5" font-weight="600" fill="#f0f6fc">A100 Whisper (4)</text>
+  <text x="318.0" y="382.0" text-anchor="end" font-size="13.0" fill="#94a3b8">1.34x-3.97x</text>
+  <text x="370.0" y="382.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">2.01x</text>
+  <rect x="16.0" y="389.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
+  <rect x="16.0" y="389.0" width="354.0" height="11.0" rx="4" fill="#2dd4bf"/>
+  <rect x="190.4" y="387.0" width="4.0" height="15.0" fill="#161b22"/>
+  <rect x="191.4" y="387.0" width="2.0" height="15.0" fill="#fbbf24"/>
+  <text x="16.0" y="417.0" font-size="14.5" font-weight="600" fill="#f0f6fc">H100 Whisper (4)</text>
+  <text x="318.0" y="417.0" text-anchor="end" font-size="13.0" fill="#94a3b8">1.32x-2.58x</text>
+  <text x="370.0" y="417.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">1.69x</text>
+  <rect x="16.0" y="424.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
+  <rect x="16.0" y="424.0" width="298.5" height="11.0" rx="4" fill="#2dd4bf"/>
+  <rect x="190.4" y="422.0" width="4.0" height="15.0" fill="#161b22"/>
+  <rect x="191.4" y="422.0" width="2.0" height="15.0" fill="#fbbf24"/>
+  <text x="16.0" y="454.0" font-size="13.0" fill="#94a3b8">Rivals: torch.compile, PyTorch eager and CUDA</text>
+  <text x="16.0" y="471.0" font-size="13.0" fill="#94a3b8">Graphs, vLLM, CTranslate2</text>
+  <text x="16.0" y="488.0" font-size="13.0" fill="#94a3b8">* Pre-port CUDA C++ engine; refresh pending</text>
+  <text x="16.0" y="505.0" font-size="13.0" fill="#94a3b8">A100 diffusion unresolved: 1.001x (near tie)</text>
+  <text x="16.0" y="522.0" font-size="13.0" fill="#94a3b8">Whisper vs CTranslate2: A100 3.52x, H100 2.65x</text>
+  <text x="16.0" y="539.0" font-size="13.0" fill="#94a3b8">GBDT kernels vs PyTorch: 3.05x-57.6x</text>
+  <text x="16.0" y="556.0" font-size="13.0" fill="#94a3b8">AlienVLM real-weight serving is unranked</text>
+  <text x="16.0" y="573.0" font-size="13.0" fill="#94a3b8">WIP: broaden the lead</text>
+  <rect x="16.0" y="622.0" width="354.0" height="48.0" rx="6" fill="#0f3d3b" stroke="#14b8a6" stroke-width="0.9"/>
+  <text x="193.0" y="641.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#2dd4bf">1,388 public Lean 4 GPU/ML proofs</text>
+  <text x="193.0" y="659.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#2dd4bf">0 .cu/.cuh files in the current runtime</text>
+</svg>

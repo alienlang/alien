@@ -1005,7 +1005,7 @@
          (script (cat root "/tools/scripts/update-bench-docs.aln"))
          (copy-root (cat work "/bench_repo")))
     (r13-assert-res (r13-exec (list runner script "--root" root "--check"))
-      0 (list "136 benchmark output files") nil "" nil nil "update-bench-docs live --check")
+      0 (list "144 benchmark output files") nil "" nil nil "update-bench-docs live --check")
     (r13-assert-res
       (r13-sh
         (cat "set -eu; root=$1; dst=$2; mkdir -p \"$dst/lib\" \"$dst/docs/assets/bench/touch\" \"$dst/bench/verify\" "
@@ -1023,6 +1023,7 @@
              "docs/ml.md README.md docs/benchmarks.md docs/concurrency-guide.md; do cp \"$root/$f\" \"$dst/$f\"; done")
         (list root copy-root))
       0 nil nil "" nil nil "update-bench-docs stage copy")
+    ;; This copy omits the README ML overview sources, so those 8 charts are skipped.
     ;; Generate all 12 combined SVGs, 128 responsive Light/Dark SVGs (120 core + 2 Touch clean AOT + 6 stdlib/verif), and 4 Markdown files from scratch and verify byte-for-byte equality with committed files.
     (r13-assert-res (r13-exec (list runner script "--root" copy-root))
       0 nil nil "" nil nil "update-bench-docs regenerate")

@@ -1,0 +1,86 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 386 686" width="390" height="686" role="img" aria-label="LLM Training: Speed, Startup, VRAM">
+  <title>LLM Training: Speed, Startup, VRAM</title>
+  <desc>Geomean vs chunked-loss torch.compile. Training throughput, range, (n) cells | WIP: A100 BF16 (5) 1.04x [0.997x-1.08x], H100 BF16 (5) 1.06x [1.006x-1.10x], H100 FP8, torchao (5) 1.15x [1.09x-1.20x]. Cold start, empty cache (own scale): A100 BF16 (5) 36.4x [12.6x-62.7x], H100 BF16 (5) 40.4x [12.5x-85.8x], H100 FP8, torchao (5) 76.0x [18.2x-187x]. Reserved VRAM saving, PyTorch / Alien | WIP: A100 BF16 (5) 1.30x [0.98x-1.68x], H100 BF16 (5) 1.34x [0.98x-1.68x], H100 FP8, torchao (5) 1.05x [1.007x-1.15x].</desc>
+  <style>text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }</style>
+  <rect x="2.0" y="2.0" width="382.0" height="682.0" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+  <text x="16.0" y="29.0" font-size="16.5" font-weight="700" fill="#f0f6fc">LLM Training: Speed, Startup, VRAM</text>
+  <text x="16.0" y="48.0" font-size="13.5" fill="#94a3b8">Geomean vs chunked-loss torch.compile</text>
+  <text x="16.0" y="65.0" font-size="13.5" fill="#94a3b8">Amber tick = PyTorch 1.0x | Higher is better</text>
+  <text x="16.0" y="88.0" font-size="13.0" font-style="italic" fill="#94a3b8">Training throughput, range, (n) cells | WIP</text>
+  <text x="16.0" y="110.0" font-size="14.5" font-weight="600" fill="#f0f6fc">A100 BF16 (5)</text>
+  <text x="318.0" y="110.0" text-anchor="end" font-size="13.0" fill="#94a3b8">0.997x-1.08x</text>
+  <text x="370.0" y="110.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">1.04x</text>
+  <rect x="16.0" y="117.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
+  <rect x="16.0" y="117.0" width="275.4" height="11.0" rx="4" fill="#2dd4bf"/>
+  <rect x="278.4" y="115.0" width="4.0" height="15.0" fill="#161b22"/>
+  <rect x="279.4" y="115.0" width="2.0" height="15.0" fill="#fbbf24"/>
+  <text x="16.0" y="145.0" font-size="14.5" font-weight="600" fill="#f0f6fc">H100 BF16 (5)</text>
+  <text x="318.0" y="145.0" text-anchor="end" font-size="13.0" fill="#94a3b8">1.006x-1.10x</text>
+  <text x="370.0" y="145.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">1.06x</text>
+  <rect x="16.0" y="152.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
+  <rect x="16.0" y="152.0" width="279.8" height="11.0" rx="4" fill="#2dd4bf"/>
+  <rect x="278.4" y="150.0" width="4.0" height="15.0" fill="#161b22"/>
+  <rect x="279.4" y="150.0" width="2.0" height="15.0" fill="#fbbf24"/>
+  <text x="16.0" y="180.0" font-size="14.5" font-weight="600" fill="#f0f6fc">H100 FP8, torchao (5)</text>
+  <text x="318.0" y="180.0" text-anchor="end" font-size="13.0" fill="#94a3b8">1.09x-1.20x</text>
+  <text x="370.0" y="180.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">1.15x</text>
+  <rect x="16.0" y="187.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
+  <rect x="16.0" y="187.0" width="303.4" height="11.0" rx="4" fill="#2dd4bf"/>
+  <rect x="278.4" y="185.0" width="4.0" height="15.0" fill="#161b22"/>
+  <rect x="279.4" y="185.0" width="2.0" height="15.0" fill="#fbbf24"/>
+  <line x1="16.0" y1="203.0" x2="370.0" y2="203.0" stroke="#30363d" stroke-width="1" stroke-dasharray="3,2"/>
+  <text x="16.0" y="220.0" font-size="13.0" font-style="italic" fill="#94a3b8">Cold start, empty cache (own scale)</text>
+  <text x="16.0" y="242.0" font-size="14.5" font-weight="600" fill="#f0f6fc">A100 BF16 (5)</text>
+  <text x="318.0" y="242.0" text-anchor="end" font-size="13.0" fill="#94a3b8">12.6x-62.7x</text>
+  <text x="370.0" y="242.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">36.4x</text>
+  <rect x="16.0" y="249.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
+  <rect x="16.0" y="249.0" width="169.5" height="11.0" rx="4" fill="#2dd4bf"/>
+  <rect x="18.7" y="247.0" width="4.0" height="15.0" fill="#161b22"/>
+  <rect x="19.7" y="247.0" width="2.0" height="15.0" fill="#fbbf24"/>
+  <text x="16.0" y="277.0" font-size="14.5" font-weight="600" fill="#f0f6fc">H100 BF16 (5)</text>
+  <text x="318.0" y="277.0" text-anchor="end" font-size="13.0" fill="#94a3b8">12.5x-85.8x</text>
+  <text x="370.0" y="277.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">40.4x</text>
+  <rect x="16.0" y="284.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
+  <rect x="16.0" y="284.0" width="188.2" height="11.0" rx="4" fill="#2dd4bf"/>
+  <rect x="18.7" y="282.0" width="4.0" height="15.0" fill="#161b22"/>
+  <rect x="19.7" y="282.0" width="2.0" height="15.0" fill="#fbbf24"/>
+  <text x="16.0" y="312.0" font-size="14.5" font-weight="600" fill="#f0f6fc">H100 FP8, torchao (5)</text>
+  <text x="318.0" y="312.0" text-anchor="end" font-size="13.0" fill="#94a3b8">18.2x-187x</text>
+  <text x="370.0" y="312.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">76.0x</text>
+  <rect x="16.0" y="319.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
+  <rect x="16.0" y="319.0" width="354.0" height="11.0" rx="4" fill="#2dd4bf"/>
+  <rect x="18.7" y="317.0" width="4.0" height="15.0" fill="#161b22"/>
+  <rect x="19.7" y="317.0" width="2.0" height="15.0" fill="#fbbf24"/>
+  <line x1="16.0" y1="335.0" x2="370.0" y2="335.0" stroke="#30363d" stroke-width="1" stroke-dasharray="3,2"/>
+  <text x="16.0" y="352.0" font-size="13.0" font-style="italic" fill="#94a3b8">Reserved VRAM saving, PyTorch / Alien | WIP</text>
+  <text x="16.0" y="374.0" font-size="14.5" font-weight="600" fill="#f0f6fc">A100 BF16 (5)</text>
+  <text x="318.0" y="374.0" text-anchor="end" font-size="13.0" fill="#94a3b8">0.98x-1.68x</text>
+  <text x="370.0" y="374.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">1.30x</text>
+  <rect x="16.0" y="381.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
+  <rect x="16.0" y="381.0" width="343.4" height="11.0" rx="4" fill="#2dd4bf"/>
+  <rect x="278.4" y="379.0" width="4.0" height="15.0" fill="#161b22"/>
+  <rect x="279.4" y="379.0" width="2.0" height="15.0" fill="#fbbf24"/>
+  <text x="16.0" y="409.0" font-size="14.5" font-weight="600" fill="#f0f6fc">H100 BF16 (5)</text>
+  <text x="318.0" y="409.0" text-anchor="end" font-size="13.0" fill="#94a3b8">0.98x-1.68x</text>
+  <text x="370.0" y="409.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">1.34x</text>
+  <rect x="16.0" y="416.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
+  <rect x="16.0" y="416.0" width="354.0" height="11.0" rx="4" fill="#2dd4bf"/>
+  <rect x="278.4" y="414.0" width="4.0" height="15.0" fill="#161b22"/>
+  <rect x="279.4" y="414.0" width="2.0" height="15.0" fill="#fbbf24"/>
+  <text x="16.0" y="444.0" font-size="14.5" font-weight="600" fill="#f0f6fc">H100 FP8, torchao (5)</text>
+  <text x="318.0" y="444.0" text-anchor="end" font-size="13.0" fill="#94a3b8">1.007x-1.15x</text>
+  <text x="370.0" y="444.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#2dd4bf">1.05x</text>
+  <rect x="16.0" y="451.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
+  <rect x="16.0" y="451.0" width="277.6" height="11.0" rx="4" fill="#2dd4bf"/>
+  <rect x="278.4" y="449.0" width="4.0" height="15.0" fill="#161b22"/>
+  <rect x="279.4" y="449.0" width="2.0" height="15.0" fill="#fbbf24"/>
+  <text x="16.0" y="481.0" font-size="13.0" fill="#94a3b8">Speed vs PyTorch&#39;s faster loss: A100 1.03x,</text>
+  <text x="16.0" y="498.0" font-size="13.0" fill="#94a3b8">H100 1.04x, H100 FP8 1.13x</text>
+  <text x="16.0" y="515.0" font-size="13.0" fill="#94a3b8">All 15 vs faster loss: 0.98x-1.19x (WIP)</text>
+  <text x="16.0" y="532.0" font-size="13.0" fill="#94a3b8">Cold start with a warm cache: 9.18x-48.6x</text>
+  <text x="16.0" y="549.0" font-size="13.0" fill="#94a3b8">VRAM saving vs std loss: 0.91x-2.38x (WIP)</text>
+  <text x="16.0" y="566.0" font-size="13.0" fill="#94a3b8">VRAM saving vs allocated: 0.67x-1.14x (WIP)</text>
+  <rect x="16.0" y="622.0" width="354.0" height="48.0" rx="6" fill="#0f3d3b" stroke="#14b8a6" stroke-width="0.9"/>
+  <text x="193.0" y="641.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#2dd4bf">Pre-port CUDA C++ engine; refresh pending</text>
+  <text x="193.0" y="659.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#2dd4bf">WIP: close trailing cells, broaden lead</text>
+</svg>

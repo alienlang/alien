@@ -5,6 +5,7 @@
 (import str :as s)
 (import sh :as sh)
 (import fs_safe :as fs)
+(import sjson :as j)
 
 ;; Return a non-empty environment variable value or fallback when unset or empty.
 (def env-nonempty (name fallback) !exec
@@ -1023,8 +1024,8 @@
                         (fx= (at r4o 0) 1) (s/contains (at r4o 2) mgpudiag))
                 "update-bench-docs rejects missing and non-regular explicit A100 multi-GPU ML files" f4g))
          (r5 (sh/exec-env env-base (append bench (list "--check")) "")))
-    (chk (and (fx= (at r5 0) 0) (s/contains (at r5 1) "136 benchmark output files"))
-         "update-bench-docs counts 12 combined SVGs, 120 responsive Light/Dark SVGs, plus 4 Markdown files (136 outputs)" f4h)))
+    (chk (and (fx= (at r5 0) 0) (s/contains (at r5 1) "144 benchmark output files"))
+         "update-bench-docs counts 12 combined SVGs, 128 responsive Light/Dark SVGs, plus 4 Markdown files (144 outputs)" f4h)))
 
 ;; Counts non-overlapping occurrences of needle in txt from byte offset pos.
 (def count-occurrences (txt needle pos acc)
@@ -1033,12 +1034,22 @@
       acc
       (count-occurrences txt needle (fx+ hit (len needle)) (fx+ acc 1)))))
 
+;; Independent list of the bench/ml JSON files behind the README overview charts (mk-bench-docs-root copies results_a100_infer).
+(def ml-overview-inputs ()
+  (list "results_a100_oss_frameworks" "results_h100_oss_frameworks" "results_msl_4gpu_live_serving_oss"
+        "results_msl_4gpu_235b_live_serving_oss" "results/results_qdecode_llamacpp" "results_msl_2xh100_sm90a_oss"
+        "results_msl_4xgb300_blackwell_oss" "results_8gpu_70b_oss" "results_4gpu_70b_oss" "results_8gpu_train_oss"
+        "results_msl_8gpu_cp_ring_oss" "results_msl_4gpu_70b_grpo_oss" "train/results" "train/results_h100"
+        "train/results_h100_fp8" "results_a100_recsys_fullstack_v2" "diffusion/results" "diffusion/results_h100"
+        "embed/results" "embed/results_h100" "audio_gpu/certified_a100_sm80" "audio_gpu/certified_h100_sm90a"
+        "results_a100_gbdt_oblivious" "vlm/results" "vlm/results_h100"))
+
 ;; Copies the benchmark docs, charts, and JSON inputs into a scratch --root for update-bench-docs attacks.
 (def mk-bench-docs-root (dir) (!io !exec)
   (let ((r (sh/exec-cmd
-             (list "/bin/sh" "-c"
+             (append (list "/bin/sh" "-c"
                    (cat "set -eu; d=$1; mkdir -p \"$d/docs/assets/bench\" \"$d/docs/assets/charts\" \"$d/bench/verify\" \"$d/bench/acr/conc_bench\" \"$d/bench/ml\" \"$d/bench/ml/results\" \"$d/bench/db\" \"$d/bench/web/techempower\" \"$d/bench/web/mvc\" \"$d/bench/dw\" \"$d/bench/alien_os\" \"$d/bench/alien_os/results\" \"$d/bench/crypto\"; "
-                        "cp README.md \"$d/\"; cp docs/benchmarks.md docs/concurrency-guide.md docs/ml.md \"$d/docs/\"; "
+                        "cp README.md \"$d/\"; cp docs/benchmarks.md docs/concurrency-guide.md docs/ml.md docs/verification-and-security.md \"$d/docs/\"; "
                         "cp docs/assets/charts/bench-*.svg \"$d/docs/assets/charts/\"; "
                         "if [ -d docs/assets/bench ]; then cp -R docs/assets/bench/. \"$d/docs/assets/bench/\"; fi; "
                         "cp bench/results.json \"$d/bench/\"; "
@@ -1054,8 +1065,10 @@
                         "if [ -f bench/alien_os/results/results.json ]; then cp bench/alien_os/results/results.json \"$d/bench/alien_os/results/\"; fi; "
                         "if [ -f bench/alien_os/results/kvm_md_results.json ]; then cp bench/alien_os/results/kvm_md_results.json \"$d/bench/alien_os/results/\"; fi; "
                         "if [ -f bench/alien_os/results/density_results.json ]; then cp bench/alien_os/results/density_results.json \"$d/bench/alien_os/results/\"; fi; "
-                        "if [ -f bench/crypto/results.json ]; then cp bench/crypto/results.json \"$d/bench/crypto/\"; fi")
-                   "sh" dir)
+                        "if [ -f bench/crypto/results.json ]; then cp bench/crypto/results.json \"$d/bench/crypto/\"; fi; "
+                        "shift; for f in \"$@\"; do mkdir -p \"$(dirname \"$d/bench/ml/$f\")\"; "
+                        "cp \"bench/ml/$f.json\" \"$d/bench/ml/$f.json\"; done")
+                   "sh" dir) (ml-overview-inputs))
              "")))
     (fx= (at r 0) 0)))
 
@@ -1171,6 +1184,399 @@
               (s/contains md2 "- **Python (CPython):**")
               (not (s/contains md2 "BEAM|26")) (not (s/contains md2 "CPython `3`")))
          "update-bench-docs falls back to default labels for unsafe ldd metadata" f5)))
+
+;; Runs update-bench-docs --check on root.
+(def ml-overview-check (bench env-base root) (!io !exec)
+  (sh/exec-env env-base (append bench (list "--root" root "--check")) ""))
+
+;; Deletes the files under root that match the shell pattern pat.
+(def ml-overview-rm (root pat) (!io !exec)
+  (sh/exec-cmd (list "/bin/sh" "-c" (cat "rm -f \"$1\"/" pat) "sh" root) ""))
+
+;; Reads the repo-relative file rel under root.
+(def ml-overview-read (root rel) !fs (read-file (sh/path-join root rel)))
+
+;; Runs update-bench-docs --check on root with txt in the repo-relative file rel, then restores the file.
+(def ml-overview-with (bench env-base root rel txt) (!io !fs !exec !try)
+  (let* ((p (sh/path-join root rel))
+         (raw (read-file p))
+         (_w (write-file p txt))
+         (r (ml-overview-check bench env-base root))
+         (_r (write-file p raw)))
+    (if (equal raw txt) (vec -1 "" "mutation did not apply") r)))
+
+;; Runs update-bench-docs --check on root with old replaced by new in the repo-relative file rel.
+(def ml-overview-mutant (bench env-base root rel old new) (!io !fs !exec !try)
+  (ml-overview-with bench env-base root rel (s/replace-all (read-file (sh/path-join root rel)) old new)))
+
+;; Runs each #(rel old new want) mutant and returns the first whose exit code or message is wrong, or nil.
+(def ml-overview-survivor (bench env-base root mutants) (!io !fs !exec !try)
+  (if (null mutants)
+    nil
+    (let* ((m (car mutants))
+           (r (ml-overview-mutant bench env-base root (at m 0) (at m 1) (at m 2))))
+      (if (and (fx= (at r 0) 1) (s/contains (at r 2) (at m 3)))
+        (ml-overview-survivor bench env-base root (cdr mutants))
+        (cat (at m 0) ": " (at m 1) " -> " (at m 2) ": " (at r 2))))))
+
+;; Source edits that must stop chart generation, each with the message it must give.
+(def ml-overview-mutants ()
+  (let ((h100 "bench/ml/results_h100_oss_frameworks.json") (b300 "bench/ml/results_msl_4xgb300_blackwell_oss.json"))
+    (list
+      (vec h100 "\"loss\": 6" "\"loss\": 5" "summary_vs_pytorch_strongest_cg.loss")
+      (vec h100 "\"speedup_vs_strongest\": 0.961" "\"speedup_vs_strongest\": 2.0" "disagrees with its PyTorch arms")
+      (vec h100 "\"classification_vs_strongest\": \"loss\"" "\"classification_vs_strongest\": \"tie\""
+           "summary_vs_pytorch_strongest_cg.tie")
+      (vec h100 "\"classification\": \"loss\"" "\"classification\": \"win\"" "disagrees with its PyTorch arms")
+      (vec h100 "\"min_pair_speedup_vs_strongest\"" "\"min_pair_gone\"" "missing JSON key min_pair_speedup_vs_strongest")
+      (vec h100 "\"pytorch_dequant_mm_cg\": {" "\"pytorch_other_cg\": {" "lacks a required PyTorch arm")
+      (vec h100 "\"cell\": \"s512\"" "\"cell\": \"s128\"" "duplicate row llama3_1b/bf16/s128")
+      (vec h100 "\"win\": 45" "\"win\": 44" "summary_vs_pytorch_native_cg.win")
+      (vec b300 "\"alien_wins\":32" "\"alien_wins\":38" "summary.alien_wins")
+      (vec "bench/ml/results_a100_oss_frameworks.json" "\"jax\":" "\"jax2\":" "missing JSON key jax")
+      (vec "bench/ml/results/results_a100_infer.json" "\"decode_aln\":36" "\"decode_aln\":35"
+           "A100 PyTorch summary disagrees with its cells")
+      (vec "bench/ml/results/results_a100_infer.json" "\"pt_cg_ms\":5.0724" "\"pt_cg_ms\":3.0"
+           "an A100 PyTorch cell does not use its faster graph mode")
+      (vec "bench/ml/results_8gpu_70b_oss.json" "\"total_cells\":5" "\"total_cells\":6" "summary.total_cells")
+      (vec "bench/ml/diffusion/results.json" "\"pytorch_eager_ms\":1156.71" "\"pytorch_eager_ms\":140.0"
+           "the speedup of dit_256_b1_dpm25 is outside its interval")
+      (vec "bench/ml/diffusion/results.json" "\"alien_ms\":135.86" "\"alien_ms\":0" "not a positive number: alien_ms")
+      (vec "bench/ml/train/results.json" "\"speedup_vs_pt_chunked\":0.9973" "\"speedup_vs_pt_chunked\":2.0"
+           "a training speedup is outside its interval")
+      (vec "bench/ml/train/results_h100.json" "\"speedup_vs_pt_chunked\":1.0056" "\"speedup_vs_pt_chunked\":1.0032"
+           "a training speedup is outside its interval")
+      (vec "bench/ml/diffusion/results.json" "\"alien_ms\":135.86" "\"alien_ms\":271.72"
+           "the speedup of dit_256_b1_dpm25 is outside its interval")
+      (vec h100 "\"phase\": \"decode\"" "\"phase\": \"prefill_typo\"" "not on the benchmark grid")
+      (vec "bench/ml/embed/results_h100.json" "\"speedup_x\": 1.303" "\"speedup_x\": 2.303"
+           "an H100 embedding workload: stored speedup disagrees with its timings")
+      (vec "docs/verification-and-security.md" "**Public Theorems:** 113\n" "**Public Theorems:** -113\n"
+           "no public theorem count for bench/verify/moe/")
+      (vec "bench/ml/vlm/results.json" "\"Unranked " "\"Ranked " "no longer marked unranked")
+      (vec "bench/ml/vlm/results_h100.json" "\"certified\": true" "\"certified\": false" "is not certified")
+      (vec "docs/verification-and-security.md" "[`bench/verify/moe/`]" "[`bench/verify/mo/`]"
+           "no public theorem count for bench/verify/moe/")
+      (vec "docs/verification-and-security.md" "**Public Theorems:** 113\n" "" "no public theorem count for bench/verify/moe/"))))
+
+;; Sets each Alien B300 time in keys ks to half its PyTorch time.
+(def ml-overview-halve (res ks)
+  (if (null ks)
+    res
+    (let* ((cell (get res (car ks)))
+           (ms (f64* 0.5 (f64 (get (get cell "pytorch") "ms_per_step")))))
+      (ml-overview-halve (put res (car ks) (put cell "alien_ml" (put (get cell "alien_ml") "ms_per_step" ms))) (cdr ks)))))
+
+;; Rewrites the B300 results so that Alien is exactly 2x faster in every cell, with a matching summary.
+(def ml-overview-all-wins (raw)
+  (let* ((d (cdr (j/decode raw)))
+         (res (get d "results"))
+         (sm (get d "summary"))
+         (sm2 (put (put sm "alien_wins" (get sm "cells_scored")) "geomean_speedup" 2.0)))
+    (j/encode (put (put d "results" (ml-overview-halve res (map-keys res))) "summary" sm2))))
+
+;; Drops the first A100 BF16 training workload.
+(def ml-overview-drop-workload (raw)
+  (let ((d (cdr (j/decode raw))))
+    (j/encode (put d "workloads" (del (get d "workloads") "W1_1B_none")))))
+
+;; Turns the first H100 cell into a lead that one paired block does not confirm, which the collector counts as a tie.
+(def ml-overview-inconclusive (raw)
+  (let* ((d (cdr (j/decode raw)))
+         (cells (get d "cells"))
+         (c (at cells 0))
+         (k (get c "strongest_baseline"))
+         (arm (put (put (get (get c "frameworks") k) "min_pair_speedup" 0.99) "classification" "inconclusive_fast"))
+         (c2 (put (put (put c "frameworks" (put (get c "frameworks") k arm)) "min_pair_speedup_vs_strongest" 0.99)
+               "classification_vs_strongest" "inconclusive_fast"))
+         (sm (get d "summary_vs_pytorch_strongest_cg"))
+         (sm2 (put (put sm "win" (- (get sm "win") 1)) "tie" (+ (get sm "tie") 1))))
+    (j/encode (put (put d "cells" (vec-set cells 0 c2)) "summary_vs_pytorch_strongest_cg" sm2))))
+
+;; Sets diffusion workload i of raw to Alien time ms, with interval lo to hi and verdict stored beside it.
+(def ml-overview-diffusion (raw i ms lo hi verdict)
+  (let* ((d (cdr (j/decode raw)))
+         (ws (get d "workloads"))
+         (w (put (put (put (at ws i) "alien_ms" ms) "speedup_vs_compile_conditional_ci95" (vec lo hi))
+              "verdict_compile" verdict)))
+    (j/encode (put d "workloads" (vec-set ws i w)))))
+
+;; Like ml-overview-diffusion, with both run blocks at Alien time ms and the both-blocks flag set by win.
+(def ml-overview-blocks (raw i ms lo hi verdict win)
+  (let* ((d (cdr (j/decode (ml-overview-flag (ml-overview-diffusion raw i ms lo hi verdict) i win))))
+         (ws (get d "workloads")))
+    (j/encode (put d "workloads" (vec-set ws i (put (at ws i) "alien_block_medians_ms" (vec ms ms)))))))
+
+;; Sets the both-blocks flag of diffusion workload i in raw.
+(def ml-overview-flag (raw i on)
+  (let* ((d (cdr (j/decode raw))) (ws (get d "workloads")))
+    (j/encode (put d "workloads"
+                (vec-set ws i (put (at ws i) "observed_faster_compile_both_blocks" (if on (j/json-true) (j/json-false))))))))
+
+;; Makes diffusion workloads i to 5 a win by the same near-parity ratio of 1.008.
+(def ml-overview-near-parity (raw i)
+  (if (fx>= i 6) raw
+    (let ((pt (f64 (get (at (get (cdr (j/decode raw)) "workloads") i) "pytorch_compile_ms"))))
+      (ml-overview-near-parity
+        (ml-overview-blocks raw i (f64/ pt 1.008) 1.007 1.009 "observed_faster_both_blocks" t) (fx+ i 1)))))
+
+;; Runs update-bench-docs in write mode on root.
+(def ml-overview-regen (bench env-base root) (!io !exec)
+  (sh/exec-env env-base (append bench (list "--root" root "--quiet")) ""))
+
+;; Regenerates chart 4 from txt in the A100 diffusion file, restores the inputs, and returns the new Light chart.
+(def ml-overview-chart4 (bench env-base root txt) (!io !fs !exec !try)
+  (let* ((src (sh/path-join root "bench/ml/diffusion/results.json"))
+         (raw (read-file src))
+         (_w (write-file src txt))
+         (_g (ml-overview-regen bench env-base root))
+         (svg (ml-overview-read root "docs/assets/bench/ml-overview-4-light.svg"))
+         (_r (write-file src raw))
+         (_h (ml-overview-regen bench env-base root)))
+    svg))
+
+;; True when check result r reports overview chart n stale without a generation error.
+(def ml-overview-stale-p (r n)
+  (and (fx= (at r 0) 1) (not (s/contains (at r 2) "generation failed"))
+       (s/contains (at r 2) (cat "[STALE] out of date: docs/assets/bench/ml-overview-" (str n) "-light.svg"))))
+
+;; The README overview charts must track their JSON, stay ASCII, accept valid refreshes, and refuse missing or
+;; inconsistent sources.
+(def run-ml-overview-group (alien-run tdir env-base fail) (!io !fs !exec !try)
+  (let* ((bench (list alien-run "--lib-dir" "lib" "tools/scripts/update-bench-docs.aln"))
+         (root (sh/path-join tdir "ml-overview"))
+         (made (mk-bench-docs-root root))
+         (survivor (ml-overview-survivor bench env-base root (ml-overview-mutants)))
+         (_p (if (null survivor) nil (print-err survivor)))
+         (f1 (chk (and made (null survivor)) "ML overview charts reject sources that disagree with their cells" fail))
+         (slow (ml-overview-mutant bench env-base root "bench/ml/results_a100_recsys_fullstack_v2.json"
+                 "\"alien_us\":217.99" "\"alien_us\":317.99"))
+         (f2 (chk (and (ml-overview-stale-p slow 4) (not (s/contains (at slow 2) "ml-overview-1-light.svg")))
+               "ML overview charts go stale when a source timing changes" f1))
+         (b300 "bench/ml/results_msl_4xgb300_blackwell_oss.json")
+         (h100 "bench/ml/results_h100_oss_frameworks.json")
+         (train "bench/ml/train/results.json")
+         (inv "docs/verification-and-security.md")
+         (wins (ml-overview-with bench env-base root b300 (ml-overview-all-wins (ml-overview-read root b300))))
+         (incl (ml-overview-with bench env-base root h100 (ml-overview-inconclusive (ml-overview-read root h100))))
+         (f3 (chk (and (ml-overview-stale-p wins 2) (ml-overview-stale-p incl 1))
+               "ML overview charts accept a suite with no losses and an inconclusive H100 lead" f2))
+         (drop (ml-overview-with bench env-base root train (ml-overview-drop-workload (ml-overview-read root train))))
+         (noinv (ml-overview-with bench env-base root inv ""))
+         (f4 (chk (and (fx= (at drop 0) 1) (s/contains (at drop 2) "A100 BF16: expected 5 cells, found 4")
+                       (fx= (at noinv 0) 1) (s/contains (at noinv 2) "no public theorem count for bench/verify/ml/"))
+               "ML overview charts reject a dropped workload and an empty proof inventory" f3))
+         (diff "bench/ml/diffusion/results.json")
+         (diff-raw (ml-overview-read root diff))
+         (win "observed_faster_both_blocks")
+         (near (ml-overview-chart4 bench env-base root (ml-overview-near-parity diff-raw 0)))
+         (f5 (chk (s/contains near ">1.008x</text>") "ML overview charts draw a near-parity average" f4))
+         ;; Workload 1 is the unresolved one (PyTorch 369.04 ms). Its interval decides the note, not its verdict.
+         (lost (ml-overview-chart4 bench env-base root (ml-overview-diffusion diff-raw 1 388.46 0.949 0.951 "observed_slower")))
+         (f6 (chk (and (s/contains lost ">A100 diffusion slower: 0.95x (WIP)</text>") (not (s/contains lost "unresolved")))
+               "ML overview charts take the diffusion note from the interval" f5))
+         (h100-diff "bench/ml/diffusion/results_h100.json")
+         (h100-pt (f64 (get (at (get (cdr (j/decode (ml-overview-read root h100-diff))) "workloads") 0) "pytorch_compile_ms")))
+         (even (ml-overview-with bench env-base root h100-diff
+                 (ml-overview-diffusion (ml-overview-read root h100-diff) 0 h100-pt 1.0002 1.0002 win)))
+         (clash (ml-overview-with bench env-base root diff
+                  (ml-overview-blocks diff-raw 0 135.86 0.949 0.951 "observed_slower" nil)))
+         (swapped (ml-overview-with bench env-base root diff
+                    (ml-overview-diffusion diff-raw 1 388.46 1.05 0.951 "observed_slower")))
+         (above (ml-overview-with bench env-base root diff
+                  (ml-overview-diffusion diff-raw 1 368.82 0.9996 0.9997 "observed_slower")))
+         (below (ml-overview-with bench env-base root diff (ml-overview-diffusion diff-raw 1 369.26 1.0002 1.0003 win)))
+         (f7 (chk (and (ml-overview-stale-p even 4)
+                       (s/contains (at above 2) "the speedup of dit_256_b4_dpm25 is outside its interval")
+                       (s/contains (at below 2) "the speedup of dit_256_b4_dpm25 is outside its interval")
+                       (s/contains (at clash 2) "the speedup of dit_256_b1_dpm25 is outside its interval")
+                       (s/contains (at swapped 2) "the speedup of dit_256_b4_dpm25 is outside its interval"))
+               "ML overview charts accept a rounded tie and reject a speedup outside its interval" f6))
+         ;; Claim a win for workload 1, which lost its second run block: by verdict alone, then with the flag set too.
+         (claim (ml-overview-diffusion diff-raw 1 368.69 1.0002 1.0011 win))
+         (claim1 (ml-overview-with bench env-base root diff claim))
+         (claim2 (ml-overview-with bench env-base root diff (ml-overview-flag claim 1 t)))
+         (noflag (ml-overview-mutant bench env-base root diff "\"observed_faster_compile_both_blocks\"" "\"gone\""))
+         (msg "disagrees with its run blocks")
+         (f8 (chk (and (s/contains (at claim1 2) msg) (s/contains (at claim2 2) msg) (s/contains (at noflag 2) msg))
+               "ML overview charts reject a diffusion win that its run blocks do not support" f7)))
+    (run-ml-overview-wip bench env-base root f8)))
+
+;; Applies each (old . new) edit to txt in order.
+(def ml-overview-edit (txt edits)
+  (if (null edits) txt (ml-overview-edit (s/replace-all txt (car (car edits)) (cdr (car edits))) (cdr edits))))
+
+;; Regenerates the charts in root with txt in rel, restores the inputs, and returns Light chart n.
+(def ml-overview-draw (bench env-base root rel txt n) (!io !fs !exec !try)
+  (let* ((src (sh/path-join root rel))
+         (raw (read-file src))
+         (_w (write-file src txt))
+         (_g (ml-overview-regen bench env-base root))
+         (svg (ml-overview-read root (cat "docs/assets/bench/ml-overview-" (str n) "-light.svg")))
+         (_r (write-file src raw))
+         (_h (ml-overview-regen bench env-base root)))
+    svg))
+
+;; Regenerates the charts in root with edits applied to rel and returns Light chart n.
+(def ml-overview-redraw (bench env-base root rel edits n) (!io !fs !exec !try)
+  (ml-overview-draw bench env-base root rel (ml-overview-edit (ml-overview-read root rel) edits) n))
+
+;; Marks the cells called names in res as ones where PyTorch ran out of memory, as the B300 collector does.
+(def ml-overview-unavailable (res names)
+  (if (null names)
+    res
+    (ml-overview-unavailable
+      (put res (car names) (put (get res (car names)) "pytorch" (cdr (j/decode "{\"unavailable\":\"out of memory\",\"layers\":126}"))))
+      (cdr names))))
+
+;; Records that PyTorch ran out of memory on the three single-GPU 405B cells of the B300 suite, with matching totals.
+(def ml-overview-b300-oom (raw)
+  (let* ((d (cdr (j/decode raw)))
+         (names '("llama3_405b_1gpu_nvfp4_decode_b1" "llama3_405b_1gpu_nvfp4_decode_b8" "llama3_405b_1gpu_nvfp4_prefill_s512"))
+         (res (ml-overview-unavailable (get d "results") names)))
+    (j/encode (put (put d "results" res) "summary"
+                (put (put (put (get d "summary") "cells_scored" 35) "alien_wins" 29) "geomean_speedup" 1.2608380104791295)))))
+
+;; Sets PyTorch's standard-loss step time of training workload wl to ms.
+(def ml-overview-std-loss (raw wl ms)
+  (let* ((d (cdr (j/decode raw))) (ws (get d "workloads")) (w (get ws wl)) (arm (get w "pytorch_standard_ce_compiled")))
+    (j/encode (put d "workloads" (put ws wl (put w "pytorch_standard_ce_compiled" (put arm "step_ms" ms)))))))
+
+;; Records that PyTorch's standard-loss run of training workload wl failed, as the training collector does.
+(def ml-overview-std-error (raw wl)
+  (let* ((d (cdr (j/decode raw))) (ws (get d "workloads")))
+    (j/encode (put d "workloads" (put ws wl (put (get ws wl) "pytorch_standard_ce_compiled" (cdr (j/decode "{\"error\":\"out of memory\"}"))))))))
+
+;; Turns the first H100 embedding workload from a win into class cls against one PyTorch mode: arm at time ms, with
+;; paired speedup x stored under xkey and the class under ckey, either in the arm (nested) or in the workload.
+(def ml-overview-embed (raw arm ms nested xkey x ckey cls sumkey)
+  (let* ((d (cdr (j/decode raw)))
+         (ws (get d "offline_workloads"))
+         (w (at ws 0))
+         (a (put (get w arm) "ms" ms))
+         (w2 (if nested
+               (put w arm (put (put a xkey x) ckey cls))
+               (put (put (put w arm a) xkey x) ckey cls)))
+         (sm (get d sumkey))
+         (sm2 (put (put sm "win" (- (get sm "win") 1)) cls (+ (get sm cls) 1))))
+    (j/encode (put (put d "offline_workloads" (vec-set ws 0 w2)) sumkey sm2))))
+
+;; Partial wins must keep the WIP marks, a new loss must add them, and "fastest rival" must follow the data.
+(def run-ml-overview-wip (bench env-base root fail) (!io !fs !exec !try)
+  (let* ((goal ">WIP: close trailing cells, broaden lead</text>")
+         (ring (ml-overview-redraw bench env-base root "bench/ml/results_msl_8gpu_cp_ring_oss.json"
+                 '(("\"vram_peak_gib\":14.4578" . "\"vram_peak_gib\":13.0")) 2))
+         (tail (ml-overview-redraw bench env-base root "bench/ml/results_msl_4gpu_live_serving_oss.json"
+                 '(("\"itl_p99_ms\":107.66" . "\"itl_p99_ms\":75.0")) 1))
+         (rec (ml-overview-redraw bench env-base root "bench/ml/results_a100_recsys_fullstack_v2.json"
+                '(("\"alien_us\":217.99" . "\"alien_us\":417.99")) 4))
+         (f1 (chk (and (s/contains ring ">Ring VRAM vs PyTorch: 0.95x-1.32x (WIP)</text>")
+                       (s/contains tail ">p99 ITL vs SGLang: 0.69x-1.04x (WIP)</text>")
+                       (s/contains rec ">Synthetic weights | WIP</text>") (s/contains rec goal))
+               "ML overview charts mark WIP whenever any cell trails" fail))
+         (erel "bench/ml/embed/results_h100.json")
+         (embed (ml-overview-draw bench env-base root erel
+                  (ml-overview-embed (ml-overview-read root erel) "pytorch_sorted_cg" 216.0 nil
+                    "speedup_vs_pytorch_sorted_cg" 0.959 "classification_vs_sorted" "loss" "summary_vs_sorted_cg") 4))
+         (f2 (chk (s/contains embed ">0.96x-1.30x</text>")
+               "ML overview charts compare H100 embeddings with the fastest PyTorch mode measured" f1))
+         (gbdt (ml-overview-redraw bench env-base root "bench/ml/results_a100_gbdt_oblivious.json"
+                 '(("\"pt_cudagraph_us\":8489.0" . "\"pt_cudagraph_us\":2564.8")) 4))
+         (f3 (chk (and (s/contains gbdt ">GBDT kernels vs PyTorch: 0.92x-57.6x (WIP)</text>") (s/contains gbdt goal))
+               "ML overview charts mark a trailing GBDT cell as WIP" f2)))
+    (run-ml-overview-ties bench env-base root f3)))
+
+;; Valid refreshes near parity must redraw: collectors count 2% and 3% ties, and round speedups before counting wins.
+;; Eager diffusion must be judged against its own paired Alien runs.
+(def run-ml-overview-ties (bench env-base root fail) (!io !fs !exec !try)
+  (let* ((erel "bench/ml/embed/results_h100.json")
+         (embed (ml-overview-draw bench env-base root erel
+                  (ml-overview-embed (ml-overview-read root erel) "pytorch_sorted_compile_cg" 226.923 t
+                    "speedup_x" 1.01 "classification" "tie" "summary_vs_sorted_compile_cg") 4))
+         ;; 19.6254 ms vs 19.57 ms is 0.997x, which this collector rounds to 1.0x and counts as a win.
+         (tp8 (ml-overview-redraw bench env-base root "bench/ml/results_8gpu_70b_oss.json"
+                '(("\"ms_per_step\":31.7698" . "\"ms_per_step\":19.57")) 2))
+         (f1 (chk (and (s/contains embed ">1.010x-1.30x</text>") (s/contains tp8 ">0.997x-1.59x</text>")
+                       (s/contains tp8 ">Offline LLM inference, tensor parallel | WIP</text>"))
+               "ML overview charts redraw valid near-parity refreshes" fail))
+         ;; Eager PyTorch becomes the stronger rival on one H100 diffusion workload and one A100 Llama-3 cell.
+         (eager (ml-overview-redraw bench env-base root "bench/ml/diffusion/results_h100.json"
+                  '(("\"alien_eager_ms\":54.95" . "\"alien_eager_ms\":70.0")
+                    ("\"pytorch_eager_ms\":200.91" . "\"pytorch_eager_ms\":67.0")
+                    ("[3.6462,3.7268]" . "[0.956,0.958]")) 4))
+         (llama (ml-overview-redraw bench env-base root "bench/ml/results/results_a100_infer.json"
+                  '(("\"pt_eager_ms\":16.3454" . "\"pt_eager_ms\":2.6")) 1))
+         (f2 (chk (and (s/contains eager ">H100 diffusion slower: 0.96x (WIP)</text>")
+                       (s/contains llama ">0.97x-4.32x</text>") (s/contains llama ">1x A100*, synthetic | 170/171 faster | WIP</text>"))
+               "ML overview charts switch to eager PyTorch when it is the stronger rival" f1))
+         ;; One B300 cell exactly at parity is a tie, not a trailing cell; 1072.9416 ms is Alien's stored time.
+         (even (ml-overview-redraw bench env-base root "bench/ml/results_msl_4xgb300_blackwell_oss.json"
+                 '(("\"ms_per_step\":1075.956" . "\"ms_per_step\":1072.9416")) 2))
+         ;; H100 dequantized matmul gives a smaller lead than the mode with the lowest latency in this cell.
+         (deq (ml-overview-redraw bench env-base root "bench/ml/results_h100_oss_frameworks.json"
+                '(("\"alien_speedup\": 0.995,\n          \"min_pair_speedup\": 0.994,\n          \"classification\": \"tie\"" . "\"alien_speedup\": 0.971,\n          \"min_pair_speedup\": 0.970,\n          \"classification\": \"loss\""))
+                1))
+         (f2b (chk (and (s/contains even ">B300 suite: 31/38 cells above 1.0x, 1 tied</text>")
+                        (s/contains even ">6 trail at 0.989x-0.998x: WIP, broaden lead</text>"))
+                "ML overview charts report exact parity as a tie" f2))
+         (f2c (chk (and (s/contains deq ">H100: 45/45 native PT, 29W/9T/7L fastest</text>")
+                        (s/contains deq "1x H100, synthetic fixed-KV forward pass | WIP: Fastest PyTorch"))
+                "ML overview charts score H100 cells against every PyTorch mode" f2b))
+         ;; Refreshes the collectors can write: a PyTorch arm timed against its own Alien run, a paired speedup that
+         ;; differs from the ratio of the medians, and PyTorch running out of memory.
+         (own (ml-overview-redraw bench env-base root "bench/ml/results_h100_oss_frameworks.json"
+                '(("\"alien_speedup\": 0.995,\n          \"min_pair_speedup\": 0.994,\n          \"classification\": \"tie\"" . "\"alien_speedup\": 0.920,\n          \"min_pair_speedup\": 0.920,\n          \"classification\": \"loss\""))
+                1))
+         (drift (ml-overview-redraw bench env-base root "bench/ml/train/results.json"
+                  '(("\"speedup_vs_pt_chunked\":0.9973" . "\"speedup_vs_pt_chunked\":1.0344")
+                    ("\"speedup_block_ci95\":[0.996,0.999]" . "\"speedup_block_ci95\":[0.897,1.171]")) 3))
+         (oom (ml-overview-draw bench env-base root "bench/ml/results_msl_4xgb300_blackwell_oss.json"
+                (ml-overview-b300-oom (ml-overview-read root "bench/ml/results_msl_4xgb300_blackwell_oss.json")) 2))
+         (f2d (chk (and (s/contains own "29W/9T/7L fastest") (s/contains drift ">1.009x-1.08x</text>")
+                        (s/contains oom ">All scored cells (35)</text>")
+                        (s/contains oom ">B300 suite, PyTorch could not run 3 | WIP</text>"))
+                "ML overview charts accept paired estimates and explicit out-of-memory records" f2c))
+         ;; A 3B cell that trails only PyTorch's standard loss still reaches the chart as WIP.
+         (std (ml-overview-draw bench env-base root "bench/ml/train/results.json"
+                (ml-overview-std-loss (ml-overview-read root "bench/ml/train/results.json") "W2_3B_full" 568.2182) 3))
+         (f2e (chk (s/contains std ">All 15 vs faster loss: 0.97x-1.19x (WIP)</text>")
+                "ML overview charts mark a loss to the faster PyTorch loss variant" f2d))
+         ;; The standard-loss run is optional: its collector stores an error when it fails.
+         (nostd (ml-overview-draw bench env-base root "bench/ml/train/results.json"
+                  (ml-overview-std-error (ml-overview-read root "bench/ml/train/results.json") "W2_3B_full") 3))
+         ;; An unresolved diffusion lead is not a win, and a suite that trails on average has no lead to broaden.
+         (h100-raw (ml-overview-read root "bench/ml/diffusion/results_h100.json"))
+         (split (ml-overview-draw bench env-base root "bench/ml/diffusion/results_h100.json"
+                  (ml-overview-edit (ml-overview-flag (ml-overview-diffusion h100-raw 0 60.0 0.98 1.16 "unresolved") 0 nil) '(("\"wins_vs_compile_both_blocks\":6" . "\"wins_vs_compile_both_blocks\":5"))) 4))
+         (f2f (chk (and (s/contains nostd ">14 of 15 vs faster loss: 0.98x-1.19x (WIP)</text>")
+                        (s/contains split "H100 diffusion unresolved: ") (s/contains split "no clear win"))
+                "ML overview charts disclose a missing PyTorch loss run and an unresolved lead" f2e))
+         (sizes (sh/exec-cmd (list "/bin/sh" "-c" "grep -ho 'viewBox=\"[^\"]*\"' docs/assets/bench/ml-overview-*.svg | sort -u | wc -l") "")))
+    (run-ml-overview-presence bench env-base root
+      (chk (equal (s/trim (at sizes 1)) "1") "ML overview charts share one height" f2f))))
+
+;; Deleting a source must fail while any overview chart or the generator module is present, even if chart 1 is gone
+;; too. Only a partial root with neither may skip the charts.
+(def run-ml-overview-presence (bench env-base root fail) (!io !fs !exec !try)
+  (let* ((src "bench/ml/results_h100_oss_frameworks.json")
+         (gen (sh/path-join root "tools/scripts/bench_docs/ml_overview_svg.aln"))
+         (gone-p (lambda (r) (and (fx= (at r 0) 1) (s/contains (at r 2) src))))
+         (_r1 (ml-overview-rm root src))
+         (gone (ml-overview-check bench env-base root))
+         (_r2 (ml-overview-rm root "docs/assets/bench/ml-overview-1-light.svg"))
+         (gone2 (ml-overview-check bench env-base root))
+         (_r3 (ml-overview-rm root "docs/assets/bench/ml-overview-*.svg"))
+         (_mk (sh/mkdir-p (sh/dirname gen)))
+         (_w (write-file gen "\n"))
+         (gone3 (ml-overview-check bench env-base root))
+         (_u (sys-unlink gen))
+         (skip (ml-overview-check bench env-base root))
+         (f1 (chk (and (funcall gone-p gone) (funcall gone-p gone2) (funcall gone-p gone3))
+               "ML overview charts fail closed when a source is missing" fail))
+         (f2 (chk (s/contains (at skip 1) (cat "[SKIP] Alien-ML overview charts: missing " src))
+               "ML overview charts skip only a partial root without the charts or their generator" f1))
+         (ascii (sh/exec-cmd (list "/bin/sh" "-c" "LC_ALL=C grep -l '[^ -~]' docs/assets/bench/ml-overview-*.svg") "")))
+    (chk (and (fx= (at ascii 0) 1) (equal (at ascii 1) "")) "ML overview charts are plain ASCII" f2)))
 
 ;; Builds a byte string from a list of byte values, for non-ASCII Markdown fixtures.
 (def bytes-str-loop (bs acc)
@@ -2106,7 +2512,7 @@
                                                           "cp bench/acr/conc_bench/results.json \"$d/bench/acr/conc_bench/\"")
                                     "sh" d0) ""))
          (r-ubd (sh/exec-env env-base (list alien-run "--lib-dir" "lib" "tools/scripts/update-bench-docs.aln" "--root" d0 "--quiet") ""))
-         ;; docs/assets/ must hold EXACTLY the independently declared 132-file update-bench-docs manifest, each byte-matching
+         ;; docs/assets/ must hold EXACTLY the independently declared 140-file update-bench-docs manifest, each byte-matching
          ;; its committed copy; negative controls prove a stray file, a mutated chart, and a deleted chart all fail closed.
          (ubd-want (ubd-expected-manifest))
          (ubd-ok (fresh-root-exact-p d0 ubd-want))
@@ -2153,7 +2559,7 @@
                                             "--top" "docs/assets/showcases/touch-iteration-ios.gif"
                                             "--bottom" "docs/assets/showcases/touch-iteration-android.gif"
                                             "--out" gif-out) "")))
-    (chk (and made (fx= (at r-wipe 0) 0) (fx= (at r-ubd 0) 0) (fx= (len ubd-want) 132) ubd-ok
+    (chk (and made (fx= (at r-wipe 0) 0) (fx= (at r-ubd 0) 0) (fx= (len ubd-want) 140) ubd-ok
               (not neg-stray) (not neg-mut) (not neg-del) restored empty-ok (not neg-locked) (not (sh/dir-p locked))
               g1 g2 g3 g4 g5 g6 g7
               (fx= (at r-gif 0) 0) (fx> (len (sh/read-file-or gif-out "")) 0))
@@ -2194,7 +2600,7 @@
     (expand-panel-stems dir (cdr stems)
       (cons (cat dir (car stems) "-light.svg") (cons (cat dir (car stems) "-dark.svg") acc)))))
 
-;; Independent manifest of the 132 files update-bench-docs writes under docs/assets/ (12 combined charts + 120 panels:
+;; Independent manifest of the 140 files update-bench-docs writes under docs/assets/ (12 combined charts + 128 panels:
 ;; README.md-linked panels flat in docs/assets/bench/, every other panel under its docs/assets/bench/<domain>/ subdir).
 (def- ubd-expected-manifest () -> (list str)
   (append
@@ -2206,6 +2612,7 @@
     (expand-panel-groups
       (list (cons "docs/assets/bench/" (list "conc-2" "db-1" "db-2" "db-3" "db-4" "dw-1" "dw-2" "dw-3" "dw-4"
                                              "lang-compile" "lang-parse" "ml-a100-1" "ml-a100-2" "ml-a100-3" "ml-a100-4"
+                                             "ml-overview-1" "ml-overview-2" "ml-overview-3" "ml-overview-4"
                                              "mvc-1" "mvc-3" "os-den-1" "os-den-3" "os-kvm-1" "os-kvm-3" "te-1" "te-5"
                                              "web-2" "web-3"))
             (cons "docs/assets/bench/conc/" (list "conc-1" "conc-3" "conc-4"))
@@ -3315,7 +3722,8 @@
              (f31 (run-air-refine-and-guard-group alien comp tdir env-base f30))
              (f32 (run-emit-air-l-regress-group alien comp air-eval tdir env-base f31))
              (f33 (run-bench-docs-attack-group alien-run tdir env-base f32))
-             (f34 (run-sync-doc-links-parity-group alien-run tdir env-base f33))
+             (f33b (run-ml-overview-group alien-run tdir env-base f33))
+             (f34 (run-sync-doc-links-parity-group alien-run tdir env-base f33b))
              (f35 (run-prune-alias-ref-group alien tdir env-base f34))
              (f36 (run-hello-budget-group alien tdir env-base f35))
              (f37 (run-render-sk-cli-group alien-render env-base f36))
