@@ -3987,6 +3987,17 @@
       (o1 o2))
     (rat run-checked-codec "http1_checked" "tests/stdlib/net/http1_checked_test.aln" "HTTP1_CHECKED_OK ALL_TESTS_PASSED"))))
 
+;; Section template: pure conformance, Wave-8G SWAR/parity suite across native/AArch64/Wasm32 compact, and bomb guards.
+(def- section-row-template () (!io !fs !exec !dyn)
+  (sec "template" '((rat run-pdf-compiles ("text.template"))
+    (ra run-modes "template --strict-types --caps none" "tests/stdlib/formats/template_test.aln" strict "ALL_TESTS_PASSED" all)
+    (rat run-pure-a64 "template" "tests/stdlib/formats/template_test.aln")
+    (ra run-modes "template_w8g --strict-types --caps none" "tests/stdlib/formats/template_w8g_test.aln" strict "ALL_TESTS_PASSED" all)
+    (rat run-pure-a64 "template_w8g" "tests/stdlib/formats/template_w8g_test.aln")
+    (rat run-pure-wasm32-compact "template_w8g" "tests/stdlib/formats/template_w8g_test.aln")
+    (ra run-modes "template_bomb partial and truncate budgets --strict-types --caps io" "tests/stdlib/formats/template_bomb_time.aln"
+      ("--strict-types" "--caps" "io") "TPL_BOMB_OK" (o1 o2)))))
+
 ;; Section rows, part 3 of 12, in `all` execution order (see section-table).
 (def- section-rows-3 () (!io !fs !exec !dyn)
   (list
@@ -4088,12 +4099,7 @@
       (rat run-pure-a64 "csv" "tests/stdlib/formats/csv_test.aln")
       (ra run-modes-call "csv hard allocation ceilings" "tests/stdlib/formats/csv_test.aln" strict "main-caps" nil "CSV_CAPS_OK" (o2))
       (ra run-modes "csv 100k rows in <100 ms" "tests/stdlib/formats/csv_scale_test.aln" ("--strict-types" "--caps" "io") "CSV_SCALE_OK" (o2))))
-    ;; Section template: pure suite in every mode plus clock-only partial expansion and truncate copy-budget guards.
-    (sec "template" '((rat run-pdf-compiles ("text.template"))
-      (ra run-modes "template --strict-types --caps none" "tests/stdlib/formats/template_test.aln" strict "ALL_TESTS_PASSED" all)
-      (rat run-pure-a64 "template" "tests/stdlib/formats/template_test.aln")
-      (ra run-modes "template_bomb partial and truncate budgets --strict-types --caps io" "tests/stdlib/formats/template_bomb_time.aln"
-        ("--strict-types" "--caps" "io") "TPL_BOMB_OK" (o1 o2))))
+    (section-row-template)
     ;; Section glob: zero-caps compile check of text.glob, pure suite in every mode and on AArch64, and ReDoS timing guard.
     (sec "glob" '((rat run-pdf-compiles ("text.glob"))
       (ra run-modes "glob --strict-types --caps none" "tests/stdlib/text/glob_test.aln" strict "ALL_TESTS_PASSED" all)

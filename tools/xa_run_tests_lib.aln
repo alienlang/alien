@@ -243,7 +243,7 @@
       "tests/stdlib/formats/markdown_redos_test.aln" "tests/stdlib/text/semver_test.aln" "tests/stdlib/net/http1_test.aln"
       "tests/stdlib/net/http1/http1_w8c_test.aln"
       "tests/stdlib/formats/csv_test.aln" "tests/stdlib/formats/csv_scale_test.aln" "tests/stdlib/formats/template_test.aln"
-      "tests/stdlib/formats/template_bomb_time.aln" "tests/stdlib/text/glob_test.aln" "tests/stdlib/text/glob_redos_test.aln"
+      "tests/stdlib/formats/template_w8g_test.aln" "tests/stdlib/formats/template_bomb_time.aln" "tests/stdlib/text/glob_test.aln" "tests/stdlib/text/glob_redos_test.aln"
       "tests/stdlib/codec/cbor_test.aln" "tests/stdlib/codec/cbor_bomb_time.aln" "tests/stdlib/formats/markup/xml_test.aln"
       "tests/stdlib/formats/markup/xml_scale_test.aln" "tests/stdlib/formats/markup/xml_swar_parity_test.aln" "tests/cidr_test.aln" "tests/stdlib/net/cidr_scale_test.aln"
       "tests/stdlib/formats/jsonpath_test.aln" "tests/stdlib/formats/jsonpath_dos_time.aln" "tests/stdlib/formats/yaml_test.aln"
