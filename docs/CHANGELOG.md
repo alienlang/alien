@@ -6,6 +6,16 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Improved AArch64 scalar and NEON post-RA codegen (`src/be/a64/`): generalized loop-invariant
+  `add x16, base, #disp` hoisting across rotated, branch-preheader, and multi-use natural loops while
+  preserving `cmp/cmn/tst + b.cond` macro-op fusion; added `sub/add + cmp/cmn` -> `subs/adds` fusion,
+  index-offset folding, 3-instruction `movemask_4s == 0` (`v-sminv + fmov + tbz/tbnz`) and
+  `popcnt(movemask)` lowering, `ldp-q`/`stp-q` vector pairing, and 3-instruction repeated-halfword
+  64-bit immediate materialization, cutting dynamic instructions across AWFY (`Sieve` -15.2%, `Bounce`
+  -8.2%, `Havlak` -5.0%, `DeltaBlue` -3.7%, `Richards` -2.5%, `CD` -1.3%, `Json` -0.6%) with real-silicon
+  wins on Grace Neoverse-V2 and Apple M4 Pro and zero x86-64/Wasm32 diff; also propagated IPRA `call-use-m`
+  clobber masks through post-RA liveness and recorded IPRA leaves under both entry IR labels and AIR names
+  (fixing a pre-existing `call.rt` IPRA clobber-mask drop that could clobber live `x12..x15` across leaf calls).
 - Ported the [gpt-oss Harmony BPE tokenizer](../bench/ml/llm/gpt_oss_tokenize.aln) from Python to pure Alien with a
   `--caps none` full-Unicode `o200k_base` core, `O(N log N)` batch-rank BPE merge engine, closed-stdio pinning,
   `RLIMIT_FSIZE`-guarded I/O, and atomic `0644` output publication.

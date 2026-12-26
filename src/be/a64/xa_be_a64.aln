@@ -7,11 +7,9 @@
 ;;; xa_be_a64_api_a.aln and xa_be_a64_api_b.aln (8), xa_be_a64_prog_a.aln and xa_be_a64_prog_b.aln (9-9c),
 ;;; xa_be_a64_tramp.aln (10: C-ABI/Darwin/Linux trampolines & parallel compile); built-in selftests live in
 ;;; tests/compiler/selftest/xa_be_a64_selftest_{a,b}.aln.
-
 ;;; ============================================================================
 ;;; 0. Pure Stage-0 Helpers
 ;;; ============================================================================
-
 ;; List of AArch64 register names, labels, or symbol strings.
 (type xa-be-a64-str-list (list str))
 ;; List of 64-bit integer register IDs, offsets, or immediates for AArch64 codegen.
@@ -107,7 +105,6 @@
 ;;; ============================================================================
 ;;; 1. AArch64 Instruction Set, ARMv8-A 32-bit LE Encoder & 2-Segment ELF64 Writer
 ;;; ============================================================================
-
 ;; Map AArch64 (and x86-alias) condition code strings or 4-bit integers to ARMv8 cond nibble 0..15 in O(1).
 (def xa-be-a64-cc-code (cc)
   (cond
@@ -909,6 +906,9 @@
             (cond
               ((not (null bm))
                (xa-cl5 (if (fx= (nth 0 bm) 1) 'orr-bm 'orr-bm0) rd 31 (nth 1 bm) (nth 2 bm) acc))
+              ((and (fx= n0 0) (fx= nf 0) (fx= (nth 0 cs) (nth 2 cs)) (fx= (nth 1 cs) (nth 3 cs)))
+               (let ((c0 (nth 0 cs)) (c1 (nth 1 cs)))
+                 (xa-cl5 'orr-r-lsl rd rd rd 32 (if (fx= c0 c1) (xa-cl5 'orr-r-lsl rd rd rd 16 (xa-cl4 'movz rd c0 0 acc)) (xa-cl4 'movk rd c1 1 (xa-cl4 'movz rd c0 0 acc))))))
               ((fx> nf n0) (xa-be-a64-emit-imm64-movk-loop rd cs 0 nil t acc))
               (t (xa-be-a64-emit-imm64-movk-loop rd cs 0 nil nil acc)))))
          ((fx> nf n0) (xa-be-a64-emit-imm64-movk-loop rd cs 0 nil t acc))
@@ -1679,7 +1679,6 @@
 (def xa-be-a64-obj-encode-code-gc (forms pos text-lbls data-lbls bss-lbls ext-set apple-p root-offs bytes-acc trels-acc exts-acc)
   (xa-be-a64-obj-encode-code-loop forms pos (vec text-lbls data-lbls bss-lbls apple-p root-offs)
     bytes-acc trels-acc (vec ext-set exts-acc)))
-
 (def xa-be-a64-obj-encode-code (forms pos text-lbls data-lbls bss-lbls ext-set apple-p bytes-acc trels-acc exts-acc)
   (xa-be-a64-obj-encode-code-gc forms pos text-lbls data-lbls bss-lbls ext-set apple-p nil bytes-acc trels-acc exts-acc))
 ;; Encode relocatable .data forms into bytes and collect 64-bit pointer relocations for u64-lbl/addr.
@@ -2025,7 +2024,6 @@
                    nil))))
         (t nil))
       (and (not (null root-offs)) (fx> (i64-vec-len root-offs) 1)))))
-
 ;; Collect relocatable AArch64 code/data/bss forms into a unified ObjBundle feeding both ELF64 and Mach-O emitters.
 (def xa-be-a64-emit-obj-bundle (code-forms0 data-forms0 bss-size0 global-defs ext-syms tgt-desc opts)
   (let* ((dsplit (xa-rt-bss-split data-forms0 'lbl 'zeros))
