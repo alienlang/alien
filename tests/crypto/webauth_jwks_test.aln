@@ -296,43 +296,59 @@
                                (sign-eddsa-jwt seed "{\"alg\":\"EdDSA\",\"kid\":\"a/b\"}" want) opts))
                      want)
               "signed EdDSA with sibling slash kid accepted")
-         (chk (bad-p (w/jwt-verify-jwks ks (list "EdDSA")
-                       (sign-eddsa-jwt seed (cat "{\"alg\":\"EdDSA\",\"kid\":\"" arn-kid "\",\"cty\":\"application/jwt\"}") want) opts))
-              "signed EdDSA cty=application/jwt rejected")
-         (chk (bad-p (w/jwt-verify-jwks ks (list "EdDSA")
-                       (sign-eddsa-jwt seed (cat "{\"alg\":\"EdDSA\",\"kid\":\"" arn-kid "\",\"cty\":\"application/JWT\"}") want) opts))
-              "signed EdDSA cty=application/JWT rejected")
-         (chk (bad-p (w/jwt-verify-jwks ks (list "EdDSA")
-                       (sign-eddsa-jwt seed (cat "{\"alg\":\"EdDSA\",\"kid\":\"" arn-kid "\",\"cty\":\"application/jwt; charset=utf-8\"}") want) opts))
-              "signed EdDSA cty=application/jwt;param rejected")
-         (chk (bad-p (w/jwt-verify-jwks ks (list "EdDSA")
-                       (sign-eddsa-jwt seed (cat "{\"alg\":\"EdDSA\",\"kid\":\"" arn-kid "\",\"cty\":\"JWE\"}") want) opts))
-              "signed EdDSA cty=JWE rejected")
-         (chk (bad-p (w/jwt-verify-jwks ks (list "EdDSA")
-                       (sign-eddsa-jwt seed (cat "{\"alg\":\"EdDSA\",\"kid\":\"" arn-kid "\",\"cty\":\"application/jwe; charset=utf-8\"}") want) opts))
-              "signed EdDSA cty=application/jwe;param rejected")
-         (chk (match (w/jwt-verify-jwks ks (list "EdDSA")
-                       (sign-eddsa-jwt seed (cat "{\"alg\":\"EdDSA\",\"kid\":\"" arn-kid "\",\"enc\":\"A256GCM\"}") want) opts)
-                ((r/Err e) (equal e "webauth: unsupported or untrusted JOSE header parameter"))
-                ((r/Ok _) nil))
-              "signed EdDSA JWE enc header rejected with exact policy error")
-         (chk (bad-p (w/jwt-verify-jwks ks (list "EdDSA")
-                       (sign-eddsa-jwt seed (cat "{\"alg\":\"EdDSA\",\"kid\":\"" arn-kid "\",\"zip\":\"DEF\"}") want) opts))
-              "signed EdDSA JWE zip header rejected")
-         (chk (bad-p (w/jwt-verify-jwks ks (list "EdDSA")
-                       (sign-eddsa-jwt seed (cat "{\"alg\":\"EdDSA\",\"kid\":\"" arn-kid "\",\"epk\":{\"kty\":\"OKP\"}}") want) opts))
-              "signed EdDSA JWE epk header rejected")
-         (chk (bad-p (w/jwt-verify-jwks ks (list "EdDSA")
-                       (sign-eddsa-jwt seed (cat "{\"alg\":\"EdDSA\",\"kid\":\"" arn-kid "\",\"iv\":\"AA\"}") want) opts))
-              "signed EdDSA JWE iv header rejected")
-         (chk (bad-p (w/jwt-verify-jwks ks (list "EdDSA")
-                       (sign-eddsa-jwt seed (cat "{\"alg\":\"EdDSA\",\"kid\":\"" arn-kid "\",\"p2c\":1000}") want) opts))
-              "signed EdDSA JWE p2c header rejected")
-         (chk (match (w/jwt-verify-jwks ks (list "EdDSA")
-                       (sign-eddsa-jwt seed (cat "{\"alg\":\"EdDSA\",\"kid\":\"" arn-kid "\",\"cty\":\"application/jwe+json\"}") want) opts)
-                ((r/Ok p) (equal p want))
-                ((r/Err _) nil))
-              "signed EdDSA non-JWE cty prefix application/jwe+json accepted"))))))
+         (check-eddsa-members ks seed want opts
+           (list "\"typ\":\"\"" "\"typ\":\" JWT\"" "\"cty\":\"\"" "\"cty\":\"text/jwt\"" "\"cty\":\"JWE\""
+                 "\"enc\":\"A256GCM\"" "\"zip\":\"DEF\"" "\"epk\":{\"kty\":\"OKP\"}" "\"iv\":\"AA\"" "\"tag\":\"AA\"" "\"p2c\":1000" "\"foo\":1")
+           want)
+         (check-eddsa-members ks seed want opts
+           (list "\"crit\":[]" "\"crit\":[\"b64\"],\"b64\":false" "\"b64\":false" "\"jku\":\"u\"" "\"jwk\":{}" "\"x5u\":\"u\"" "\"x5c\":[\"AA\"]")
+           "webauth: unsupported or untrusted JOSE header parameter")
+         (check-eddsa-members ks seed want opts
+           (list "\"cty\":\"JWT\"" "\"cty\":\"jWt\"" "\"cty\":\"application/jwt\"" "\"cty\":\"APPLICATION/JWT\"" "\"cty\":\"JWT \"" "\"cty\":\"application/jwt; charset=utf-8\"") "webauth: nested JWT is not supported")
+         (check-eddsa-members ks seed want opts (list "\"kid\":\"a/b\"" "\"enc\":\"a\",\"enc\":\"b\"" "\"\\u006bid\":\"a/b\"")
+           "webauth: invalid JOSE header JSON")
+         (check-eddsa-members ks seed (sign-eddsa-jwt seed "{\"alg\":\"EdDSA\"}" want) opts (list "\"typ\":\"JWT\"")
+           "webauth: invalid JWT claims object"))))))
+
+;; Require one exact outcome for a signed EdDSA token (kid a/b) with each extra header member.
+(def- check-eddsa-members ((ks w/Jwks) (seed str) (payload str) (opts w/JwtVerifyOpts) (members (list str)) (want str)) -> bool
+  (or (null members)
+      (and (chk (equal (ok-str (w/jwt-verify-jwks ks (list "EdDSA")
+                                 (sign-eddsa-jwt seed (cat "{\"alg\":\"EdDSA\",\"kid\":\"a/b\"," (car members) "}") payload) opts)) want)
+             (cat "signed EdDSA member " (car members)))
+           (check-eddsa-members ks seed payload opts (cdr members) want))))
+
+;; Sign an ES256 compact JWT with an arbitrary JOSE header.
+(def- sign-es256-jwt ((priv str) (hdr str) (payload str)) -> str
+  (let ((input (cat (c/base64url-nopad-encode hdr) "." (c/base64url-nopad-encode payload))))
+    (match (xc/p256-sign priv input)
+      ((r/Err e) (error e))
+      ((r/Ok rs) (cat input "." (c/base64url-nopad-encode (cat (car rs) (cdr rs))))))))
+
+;; Require one verdict from jwt-verify-es256, where the caller supplies the only key, for each extra header member.
+(def- check-es256-members ((priv str) (pub str) (members (list str)) (accept bool)) -> bool
+  (or (null members)
+      (let ((res (w/jwt-verify-es256 pub (sign-es256-jwt priv (cat "{\"alg\":\"ES256\"," (car members) "}") "{\"exp\":2000}") 1500)))
+        (and (chk (if accept (equal (ok-str res) "{\"exp\":2000}") (bad-p res)) (cat "direct ES256 member " (car members)))
+             (check-es256-members priv pub (cdr members) accept)))))
+
+;; Direct public-key verifiers ignore kid text and unknown headers, and never treat the public key as an HMAC secret.
+(def- t-direct-key-headers () -> bool
+  (let* ((priv (hx "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"))
+         (pub (match (xc/p256-public-key priv) ((r/Ok p) p) ((r/Err e) (error e))))
+         (hs (lambda ((secret str)) -> str
+               (let ((input (cat (c/base64url-nopad-encode "{\"alg\":\"HS256\"}") "." (c/base64url-nopad-encode "{\"exp\":2000}"))))
+                 (cat input "." (c/base64url-nopad-encode (c/hmac-sha256 secret input))))))
+         (n-bytes (match (c/base64url-nopad-decode (rsa1-n)) ((r/Ok b) b) ((r/Err e) (error e))))
+         (not-allowed "webauth: JOSE algorithm not allowed"))
+    (and (check-es256-members priv pub
+           (list "\"kid\":\"\"" "\"kid\":\"my key\"" "\"kid\":\"cl\\u00e9\"" (cat "\"kid\":\"" (rep-str "k" 300 "") "\"") "\"kid\":\"../k?a=1\""
+                 "\"typ\":\"\"" "\"cty\":\"\"" "\"iv\":\"AA\"" "\"enc\":\"A256GCM\"") t)
+         (check-es256-members priv pub
+           (list "\"kid\":7" "\"typ\":7" "\"cty\":7" "\"cty\":\"JWT\"" "\"crit\":[\"exp\"]" "\"b64\":false" "\"jwk\":{}" "\"kid\":\"a\",\"kid\":\"a\"" "\"alg\":\"none\"") nil)
+         (chk (equal (ok-str (w/jwt-verify-es256 pub (funcall hs pub) 1500)) not-allowed) "EC public key as HMAC secret")
+         (chk (equal (ok-str (w/jwt-verify-rs256 (rsa1-n-int) 65537 (funcall hs n-bytes) 1500)) not-allowed) "RSA modulus as HMAC secret")
+         (chk (equal (ok-str (w/jwt-verify-rs256 (rsa1-n-int) 65537 (funcall hs (rsa1-n)) 1500)) not-allowed) "RSA JWK text as HMAC secret"))))
 
 ;; 4. Hostile JOSE headers (jku/jwk/x5u/x5c/crit/b64) and JwtVerifyOpts enforcement.
 (def- t-headers-and-policy () -> bool
@@ -353,20 +369,8 @@
                     "{\"alg\":\"RS256\",\"kid\":\"\"}"
                     "{\"alg\":\"RS256\",\"kid\":123}"
                     "{\"alg\":\"RS256\",\"kid\":\"rsa-1\",\"typ\":99}"
-                    "{\"alg\":\"RS256\",\"kid\":\"rsa-1\",\"typ\":\"\"}"
-                    "{\"alg\":\"RS256\",\"kid\":\"rsa-1\",\"typ\":\"JWT\\u0000\"}"
-                    "{\"alg\":\"RS256\",\"kid\":\"rsa-1\",\"typ\":\" JWT\"}"
-                    "{\"alg\":\"RS256\",\"kid\":\"rsa-1\",\"typ\":\"JWT \"}"
-                    "{\"alg\":\"RS256\",\"kid\":\"rsa-1\",\"typ\":\"   \"}"
-                    "{\"alg\":\"RS256\",\"kid\":\"rsa-1\",\"typ\":\"J\\tWT\"}"
                     "{\"alg\":\"RS256\",\"kid\":\"rsa-1\",\"cty\":123}"
                     "{\"alg\":\"RS256\",\"kid\":\"rsa-1\",\"cty\":null}"
-                    "{\"alg\":\"RS256\",\"kid\":\"rsa-1\",\"cty\":\"\"}"
-                    "{\"alg\":\"RS256\",\"kid\":\"rsa-1\",\"cty\":\"JWT\"}"
-                    "{\"alg\":\"RS256\",\"kid\":\"rsa-1\",\"cty\":\"jwt\"}"
-                    "{\"alg\":\"RS256\",\"kid\":\"rsa-1\",\"cty\":\"application/jwt\"}"
-                    "{\"alg\":\"RS256\",\"kid\":\"rsa-1\",\"cty\":\"application/JWT\"}"
-                    "{\"alg\":\"RS256\",\"kid\":\"rsa-1\",\"cty\":\"application/jwt; charset=utf-8\"}"
                     "{\"alg\":\"RS256\",\"kid\":\"k\\u0000x\"}"
                     "{\"alg\":\"RS256\",\"kid\":\"k\\r\\n\"}"
                     "{\"alg\":\"RS256\",\"kid\":\"a b\"}"
@@ -374,6 +378,7 @@
        (and
          (check-bad-hdrs ks want sig opts bad-hdrs)
          (t-signed-asym-wave4)
+         (t-direct-key-headers)
          ;; Valid signature rejected when claims policy fails
          (chk (bad-p (w/jwt-verify-jwks ks (list "RS256") (tok-rs256) (w/make-jwtverifyopts 2500 30 "https://idp.example" "alice" "app-1" 1000 65536)))
               "expired token rejected")
@@ -389,6 +394,181 @@
   (or (null xs)
       (and (chk (bad-p (w/jwks-parse (car xs))) (cat "hostile jwks #" (str idx)))
            (check-bad-jwks (cdr xs) (fx+ idx 1)))))
+
+;; Seeds of the good key and of an attacker or retired key.
+(def- good-seed () -> str (rep-str (bytes-byte 7) 32 ""))
+(def- odd-seed () -> str (rep-str (bytes-byte 9) 32 ""))
+
+;; Ed25519 JWK for seed with extra raw members such as a kid.
+(def- ed-key-json ((seed str) (extra str)) -> str
+  (match (c/ed25519-public-key seed)
+    ((r/Ok p) (cat "{\"kty\":\"OKP\",\"crv\":\"Ed25519\"" extra ",\"x\":\"" (c/base64url-nopad-encode p) "\"}"))
+    ((r/Err e) (error e))))
+
+;; Verify a token signed by seed under raw extra header members against the JWKS holding the given key objects.
+(def- ed-verdict ((keys (list str)) (seed str) (extra str)) -> str
+  (ok-str (w/jwt-verify-jwks-json (cat "{\"keys\":[" (string-join keys ",") "]}") (list "EdDSA")
+            (sign-eddsa-jwt seed (cat "{\"alg\":\"EdDSA\"" extra "}") (expected-payload)) (good-opts))))
+
+;; Each unusable key fails alone, but beside a good key it is only skipped: the good key verifies its own kid, and the kid
+;; of the skipped key is refused even for a token the good key signed. named is nil for keys that carry their own kid.
+(def- check-odd-keys ((bodies (list str)) (named bool)) -> bool
+  (or (null bodies)
+      (let* ((body (car bodies)) (good (ed-key-json (good-seed) ",\"kid\":\"good\"")) (want (expected-payload))
+             (refused "webauth: JWS kid names an unusable JWKS key")
+             (odd (cat "{" body (if named ",\"kid\":\"odd\"}" "}")))
+             (shared (cat "{" body (if named ",\"kid\":\"good\"}" "}"))) (other (ed-key-json (odd-seed) ",\"kid\":\"other\""))
+             (alone (match (w/jwks-parse (cat "{\"keys\":[{" body "}]}")) ((r/Ok _) "accepted") ((r/Err e) e))))
+        (and (chk (string-eq-at alone 0 "webauth: ") (cat "unusable key alone: " body))
+             (chk (equal (ed-verdict (list good odd) (good-seed) ",\"kid\":\"good\"") want) (cat "good key before: " body))
+             (chk (equal (ed-verdict (list odd good) (good-seed) ",\"kid\":\"good\"") want) (cat "good key after: " body))
+             (chk (equal (ed-verdict (list odd good) (good-seed) "") want) (cat "only usable key, no kid: " body))
+             (or (not named)
+                 (and (chk (equal (ed-verdict (list good odd) (good-seed) ",\"kid\":\"odd\"") refused) (cat "skipped kid: " body))
+                      (chk (equal (ed-verdict (list good shared other) (good-seed) ",\"kid\":\"good\"") refused) (cat "shared kid after: " body))
+                      (chk (equal (ed-verdict (list shared other good) (good-seed) ",\"kid\":\"good\"") refused) (cat "shared kid before: " body))
+                      ;; The good key is dropped with its kid: a token without a kid cannot reach it, and nothing else is left without other.
+                      (chk (equal (ed-verdict (list good shared other) (good-seed) "") "webauth: JWT signature mismatch") (cat "shared kid, token without kid: " body))
+                      (chk (equal (ed-verdict (list good shared) (good-seed) "") alone) (cat "shared kid, nothing survives: " body))
+                      (chk (equal (ed-verdict (list shared good) (good-seed) ",\"kid\":\"good\"") alone) (cat "shared kid, nothing survives, named: " body))))
+             (check-odd-keys (cdr bodies) named)))))
+
+;; A key of an unsupported type or curve is ignored as if absent: it fails alone, a token naming only its kid finds no key,
+;; and it never blocks a usable key sharing its kid (RFC 7517 sections 4.5 and 5).
+(def- check-unsupported-keys ((bodies (list str))) -> bool
+  (or (null bodies)
+      (let* ((body (car bodies)) (good (ed-key-json (good-seed) ",\"kid\":\"good\"")) (want (expected-payload))
+             (odd (cat "{" body ",\"kid\":\"odd\"}")) (shared (cat "{" body ",\"kid\":\"good\"}")))
+        (and (chk (bad-p (w/jwks-parse (cat "{\"keys\":[" odd "]}"))) (cat "unsupported key alone: " body))
+             (chk (equal (ed-verdict (list good odd) (good-seed) ",\"kid\":\"good\"") want) (cat "beside unsupported: " body))
+             (chk (equal (ed-verdict (list odd good) (good-seed) ",\"kid\":\"odd\"") "webauth: no matching JWKS key") (cat "unsupported kid: " body))
+             (chk (equal (ed-verdict (list good shared) (good-seed) ",\"kid\":\"good\"") want) (cat "kid shared with unsupported after: " body))
+             (chk (equal (ed-verdict (list shared good) (good-seed) ",\"kid\":\"good\"") want) (cat "kid shared with unsupported before: " body))
+             (check-unsupported-keys (cdr bodies))))))
+
+;; Require one verdict for an ES256 token with this kid member against the JWKS holding keys.
+(def- es-verdict ((keys (list str)) (priv str) (extra str)) -> str
+  (ok-str (w/jwt-verify-jwks-json (cat "{\"keys\":[" (string-join keys ",") "]}") (list "ES256")
+            (sign-es256-jwt priv (cat "{\"alg\":\"ES256\"" extra "}") (expected-payload)) (good-opts))))
+
+;; Private key material in any entry, of any key type and with any value, fails the whole set, wherever it stands and however its public part is written.
+(def- check-private-entries ((bodies (list str))) -> bool
+  (or (null bodies)
+      (let ((entry (cat "{" (car bodies) "}")) (good (ed-key-json (good-seed) ",\"kid\":\"good\""))
+            (gone "webauth: JWKS publishes a private key, so the whole set is refused"))
+        (and (chk (equal (ed-verdict (list entry) (good-seed) "") gone) (cat "private entry alone: " (car bodies)))
+             (chk (equal (ed-verdict (list good entry) (good-seed) ",\"kid\":\"good\"") gone) (cat "private entry last: " (car bodies)))
+             (chk (equal (ed-verdict (list entry good) (good-seed) "") gone) (cat "private entry first: " (car bodies)))
+             (check-private-entries (cdr bodies))))))
+
+;; Private member names, encodings that hid a public copy, unsupported types, and the entries that are not private.
+(def- t-jwks-private-entry () -> bool
+  (let* ((x (match (c/ed25519-public-key (odd-seed)) ((r/Ok p) (c/base64url-nopad-encode p)) ((r/Err e) (error e))))
+         (okp (lambda ((rest str)) -> str (cat "\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"kid\":\"leak\"" rest)))
+         (rsa (lambda ((n str) (rest str)) -> str (cat "\"kty\":\"RSA\",\"n\":\"" n "\",\"e\":\"AQAB\"" rest)))
+         (good (ed-key-json (good-seed) ",\"kid\":\"good\"")) (copy (ed-key-json (odd-seed) ",\"kid\":\"copy\"")) (want (expected-payload)))
+    (and (check-private-entries
+           (list (funcall okp (cat ",\"x\":\"" x "\",\"d\":\"AA\"")) (funcall okp (cat ",\"x\":\"" x "\",\"d\":null")) (funcall okp (cat ",\"x\":\"" x "\",\"d\":\"\""))
+                 ;; Public parts a strict decoder cannot read: padded, standard base64, nonzero trailing bits, missing, mistyped, very long.
+                 (funcall okp (cat ",\"x\":\"" x "=\",\"d\":\"AA\"")) (funcall okp (cat ",\"x\":\"+/" (sub x 2 43) "=\",\"d\":\"AA\"")) (funcall okp (cat ",\"x\":\"" (sub x 0 42) "_\",\"d\":\"AA\""))
+                 (cat "\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"" (p256-x) "=\",\"y\":\"" (p256-y) "\",\"d\":\"AA\"")
+                 (funcall okp ",\"d\":\"AA\"") (funcall okp ",\"x\":7,\"d\":\"AA\"")
+                 (funcall okp (cat ",\"x\":\"" (rep-str "A" 3000 "") x "\",\"d\":\"AA\"")) (funcall okp (cat ",\"x\":\"" x "\",\"\\u0064\":7"))
+                 (funcall okp (cat ",\"x\":\"" x "\",\"use\":\"enc\",\"d\":\"AA\"")) (funcall okp (cat ",\"x\":\"" x "\",\"use\":\"bogus\",\"d\":\"AA\""))
+                 (cat "\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"" (p256-x) "\",\"y\":\"" (p256-y) "\",\"d\":\"AA\"")
+                 (funcall rsa (rsa1-n) ",\"d\":\"AA\"") (funcall rsa (cat (rsa1-n) "==") ",\"d\":\"AA\"") (funcall rsa (cat (rep-str "A" 2668 "") (rsa1-n)) ",\"d\":\"AA\"")
+                 (funcall rsa (rsa1-n) ",\"p\":\"AA\"") (funcall rsa (rsa1-n) ",\"q\":\"AA\"") (funcall rsa (rsa1-n) ",\"dp\":\"AA\"") (funcall rsa (rsa1-n) ",\"dq\":\"AA\"")
+                 (funcall rsa (rsa1-n) ",\"qi\":\"AA\"") (funcall rsa (rsa1-n) ",\"oth\":[]") "\"kty\":\"RSA\",\"p\":\"AA\",\"q\":\"AA\""
+                 ;; Unsupported, unknown, mistyped and missing key types are searched for private members before they are ignored or skipped.
+                 "\"kty\":\"OKP\",\"crv\":\"X25519\",\"x\":\"AA\",\"d\":\"AA\"" "\"kty\":\"OKP\",\"crv\":\"Ed448\",\"d\":\"AA\"" "\"kty\":\"EC\",\"crv\":\"secp256k1\",\"d\":\"AA\""
+                 "\"kty\":\"AKP\",\"alg\":\"ML-DSA-44\",\"pub\":\"AA\",\"priv\":\"AA\"" "\"kty\":\"AKP\",\"pr\\u0069v\":null"
+                 ;; priv counts whatever kty says, or without one.
+                 "\"alg\":\"ML-DSA-44\",\"pub\":\"AA\",\"priv\":\"AA\"" "\"kty\":7,\"priv\":\"AA\"" "\"kty\":\"akp\",\"priv\":\"AA\"" "\"kty\":\"AKP \",\"priv\":\"AA\""
+                 "\"kty\":\"zz\",\"priv\":\"AA\"" "\"kty\":\"oct\",\"k\":\"AA\",\"priv\":\"AA\"" (funcall okp (cat ",\"x\":\"" x "\",\"priv\":\"AA\""))
+                 (funcall rsa (rsa1-n) ",\"priv\":0") "\"kty\":\"AKP\",\"d\":\"AA\""
+                 "\"kty\":\"zz\",\"d\":\"AA\"" "\"kty\":7,\"d\":\"AA\"" "\"d\":\"AA\"" "\"kty\":\"oct\",\"k\":\"AA\",\"d\":\"AA\""))
+         (chk (equal (ed-verdict (list good copy (cat "{" (funcall okp (cat ",\"x\":\"" x "=\",\"d\":\"AA\"")) "}")) (odd-seed) ",\"kid\":\"copy\"")
+                     "webauth: JWKS publishes a private key, so the whole set is refused") "public copy of a leaked key")
+         ;; Not private: a public AKP key, and names in another case or nested deeper, which are not searched.
+         (chk (equal (ed-verdict (list good "{\"kty\":\"AKP\",\"kid\":\"pq\",\"pub\":\"AA\"}") (good-seed) ",\"kid\":\"good\"") want) "public AKP key")
+         (chk (equal (ed-verdict (list (ed-key-json (good-seed) ",\"kid\":\"good\",\"D\":0,\"PRIV\":0,\"x-note\":{\"d\":0}")) (good-seed) ",\"kid\":\"good\"") want) "not private names")
+         ;; An oct entry, or k on any entry, refuses only that entry and its kid.
+         (chk (equal (ed-verdict (list good "{\"kty\":\"oct\",\"kid\":\"odd\",\"k\":\"AA\"}") (good-seed) ",\"kid\":\"good\"") want) "oct entry keeps the set")
+         (chk (equal (ed-verdict (list good (ed-key-json (odd-seed) ",\"kid\":\"odd\",\"k\":\"AA\"")) (odd-seed) ",\"kid\":\"odd\"")
+                     "webauth: JWS kid names an unusable JWKS key") "k on an OKP entry"))))
+
+;; Members of another key type are ignored on usable keys (RFC 7517 section 4), and never replace the key's own members.
+(def- t-jwks-foreign-members () -> bool
+  (let* ((want (expected-payload))
+         (priv (hx "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20"))
+         (pub (match (xc/p256-public-key priv) ((r/Ok p) p) ((r/Err e) (error e))))
+         (es (cat "{\"kty\":\"EC\",\"crv\":\"P-256\",\"kid\":\"k\",\"n\":\"" (rsa1-n) "\",\"e\":\"AQAB\",\"x\":\"" (c/base64url-nopad-encode (sub pub 1 33))
+                  "\",\"y\":\"" (c/base64url-nopad-encode (sub pub 33 65)) "\"}"))
+         (rs (lambda ((extra str)) -> str
+               (ok-str (w/jwt-verify-jwks-json (cat "{\"keys\":[{\"kty\":\"RSA\",\"kid\":\"rsa-1\",\"n\":\"" (rsa1-n) "\",\"e\":\"AQAB\"" extra "}]}")
+                         (list "RS256") (tok-rs256) (good-opts))))))
+    (and (chk (equal (ed-verdict (list (ed-key-json (good-seed) ",\"kid\":\"k\",\"y\":\"\",\"n\":7,\"e\":\"AQAB\"")) (good-seed) ",\"kid\":\"k\"") want) "OKP with y, n and e")
+         (chk (equal (es-verdict (list es) priv ",\"kid\":\"k\"") want) "EC with n and e")
+         (chk (and (equal (funcall rs ",\"crv\":\"\"") want) (equal (funcall rs ",\"crv\":\"P-256\",\"x\":\"AA\",\"y\":7") want)) "RSA with crv, x and y")
+         (chk (bad-p (w/jwks-parse (cat "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"n\":\"" (rsa1-n) "\",\"e\":\"AQAB\"}]}"))) "foreign members do not make up for a missing x"))))
+
+;; web.oidc drops a key whose kid is refused as well, so an ID token without a kid cannot reach it.
+(def- t-oidc-refused-kid () -> bool
+  (let* ((cfg (oidc/make-oidcverifycfg "https://idp.example" "app-1" "nonce-1234567890abcdef" 1500 30 nil 3600))
+         (good (ed-key-json (good-seed) ",\"kid\":\"k1\"")) (weak "{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"kid\":\"k1\",\"x\":\"AA\"}")
+         (leak (ed-key-json (odd-seed) ",\"kid\":\"k1\",\"d\":\"AA\"")) (other (ed-key-json (odd-seed) ",\"kid\":\"k2\""))
+         (verdict (lambda ((keys (list str)) (extra str)) -> str
+                    (match (oidc/oidc-verify-id-token-jwks-json (sign-eddsa-jwt (good-seed) (cat "{\"alg\":\"EdDSA\"" extra "}") (expected-payload))
+                             (cat "{\"keys\":[" (string-join keys ",") "]}") (list "EdDSA") cfg)
+                      ((r/Ok cl) (oidc/oidcidtokenclaims-sub cl)) ((r/Err e) e)))))
+    (and (chk (equal (funcall verdict (list good) "") "alice") "OIDC control without a kid")
+         (chk (equal (funcall verdict (list good weak other) "") "oidc: signature verification failed") "OIDC token without a kid, malformed key shares it")
+         (chk (equal (funcall verdict (list good weak) "") "oidc: malformed JWKS: webauth: OKP Ed25519 JWK x must be 32 bytes") "OIDC set where nothing survives")
+         (chk (equal (funcall verdict (list leak good) "") "oidc: malformed JWKS: webauth: JWKS publishes a private key, so the whole set is refused") "OIDC set with a private key")
+         (chk (equal (funcall verdict (list good leak other) ",\"kid\":\"k1\"") "oidc: malformed JWKS: webauth: JWKS publishes a private key, so the whole set is refused")
+              "OIDC set with a private key among good keys")
+         (chk (equal (funcall verdict (list good weak other) ",\"kid\":\"k1\"")
+                     "oidc: signature verifier rejected token: webauth: JWS kid names an unusable JWKS key") "OIDC named refused kid"))))
+
+;; web.oidc returns claims too: cty JWT is refused on its JWKS and hook paths, and an unsupported key sharing the kid does not block a login.
+(def- t-oidc-cty-and-unsupported () -> bool
+  (let* ((cfg (oidc/make-oidcverifycfg "https://idp.example" "app-1" "nonce-1234567890abcdef" 1500 30 nil 3600))
+         (doc (cat "{\"keys\":[{\"kty\":\"EC\",\"crv\":\"secp256k1\",\"kid\":\"k1\"}," (ed-key-json (good-seed) ",\"kid\":\"k1\"") "]}"))
+         (verdict (lambda ((extra str)) -> str
+                    (match (oidc/oidc-verify-id-token-jwks-json
+                             (sign-eddsa-jwt (good-seed) (cat "{\"alg\":\"EdDSA\",\"kid\":\"k1\"" extra "}") (expected-payload)) doc (list "EdDSA") cfg)
+                      ((r/Ok cl) (oidc/oidcidtokenclaims-sub cl)) ((r/Err e) e))))
+         (nested "oidc: nested JWT refused (cty=JWT)"))
+    (and (chk (equal (funcall verdict "") "alice") "OIDC login with a kid shared by a secp256k1 key")
+         (chk (equal (funcall verdict ",\"cty\":\"text/plain\"") "alice") "OIDC other cty ignored")
+         (chk (equal (funcall verdict ",\"cty\":\"JWT\"") nested) "OIDC cty JWT")
+         (chk (equal (funcall verdict ",\"cty\":\"application/Jwt\"") nested) "OIDC cty application/Jwt")
+         (chk (and (equal (funcall verdict ",\"cty\":\"JWT \"") nested) (equal (funcall verdict ",\"cty\":\"application/jwt; charset=utf-8\"") nested)) "OIDC cty with a space or parameters")
+         (chk (and (equal (funcall verdict ",\"cty\":7") "oidc: malformed kid/typ/cty") (equal (funcall verdict ",\"cty\":null") "oidc: malformed kid/typ/cty")
+                   (equal (funcall verdict ",\"cty\":[\"JWT\"]") "oidc: malformed kid/typ/cty")) "OIDC cty that is not a string"))))
+
+;; A skipped key never verifies anything, a kid lookup is exact, and kid text that reads as a path or query selects nothing.
+(def- t-jwks-skip-policy () -> bool
+  (let* ((good (ed-key-json (good-seed) ",\"kid\":\"k1\"")) (want (expected-payload))
+         (weak (ed-key-json (odd-seed) ",\"kid\":\"k2\",\"use\":\"bogus\"")) (enc (ed-key-json (odd-seed) ",\"kid\":\"k1\",\"use\":\"enc\""))
+         (second (ed-key-json (odd-seed) ",\"kid\":\"k1\"")) (no-key "webauth: no matching JWKS key") (malformed "webauth: malformed JWS kid"))
+    (and (chk (equal (ed-verdict (list good weak) (odd-seed) ",\"kid\":\"k2\"") "webauth: JWS kid names an unusable JWKS key") "refused key, own kid")
+         (chk (equal (ed-verdict (list good weak) (odd-seed) ",\"kid\":\"k1\"") "webauth: JWT signature mismatch") "refused key, good kid")
+         (chk (equal (ed-verdict (list good weak) (odd-seed) "") "webauth: JWT signature mismatch") "refused key, no kid")
+         (chk (equal (ed-verdict (list good "7") (good-seed) ",\"kid\":\"k1\"") "webauth: JWKS entry must be a JSON object") "entry that is not a key")
+         ;; use="enc" declares a key that is no signing candidate, so it does not block the signing key sharing its kid.
+         (chk (equal (ed-verdict (list enc good) (good-seed) ",\"kid\":\"k1\"") want) "sig and enc keys sharing a kid")
+         (chk (equal (ed-verdict (list enc good) (odd-seed) ",\"kid\":\"k1\"") "webauth: JWT signature mismatch") "enc key never verifies")
+         ;; Two usable keys sharing a kid are both tried.
+         (chk (equal (ed-verdict (list good second) (good-seed) ",\"kid\":\"k1\"") want) "shared kid, first key")
+         (chk (equal (ed-verdict (list good second) (odd-seed) ",\"kid\":\"k1\"") want) "shared kid, second key")
+         (chk (equal (ed-verdict (list good second) (good-seed) "") "webauth: missing kid for multi-key JWKS") "two usable keys, no kid")
+         (chk (and (equal (ed-verdict (list good) (good-seed) ",\"kid\":\"K1\"") no-key) (equal (ed-verdict (list good) (good-seed) ",\"kid\":\"../k1\"") no-key)
+                   (equal (ed-verdict (list good) (good-seed) ",\"kid\":\"k1?x=1\"") no-key) (equal (ed-verdict (list good) (good-seed) ",\"kid\":\"k1#\"") no-key)
+                   (equal (ed-verdict (list good) (good-seed) ",\"kid\":\"k%31\"") no-key)) "kid lookup is exact")
+         (chk (and (equal (ed-verdict (list good) (good-seed) ",\"kid\":\"\"") malformed) (equal (ed-verdict (list good) (good-seed) ",\"kid\":\"k1 \"") malformed)
+                   (equal (ed-verdict (list good) (good-seed) ",\"kid\":\"k1\\u0000\"") malformed)
+                   (equal (ed-verdict (list good) (good-seed) (cat ",\"kid\":\"" (rep-str "k" 257 "") "\"")) malformed)) "kid lookup syntax"))))
 
 ;; 5. Hostile JWKS documents rejected at parse time (oct, private fields, weak RSA, off-curve EC, bad use/key_ops, etc.).
 (def- t-hostile-jwks-parse () -> bool
@@ -409,39 +589,56 @@
              "{\"keys\":[]}"
              "{\"keys\":\"not-array\"}"
              "{\"keys\":[123]}"
-             "{\"keys\":[{\"kty\":\"oct\",\"k\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"}]}"
-             (cat "{\"keys\":[{\"kty\":\"RSA\",\"n\":\"" (rsa1-n) "\",\"e\":\"" (rsa1-e) "\",\"d\":\"AQAB\"}]}")
-             (cat "{\"keys\":[{\"kty\":\"RSA\",\"n\":\"" (rsaw-n) "\",\"e\":\"" (rsaw-e) "\"}]}")
-             (cat "{\"keys\":[{\"kty\":\"RSA\",\"n\":\"" even-n-b64 "\",\"e\":\"" (rsa1-e) "\"}]}")
-             (cat "{\"keys\":[{\"kty\":\"RSA\",\"n\":\"" oversized-n-b64 "\",\"e\":\"" (rsa1-e) "\"}]}")
-             (cat "{\"keys\":[{\"kty\":\"RSA\",\"n\":\"" (rsa1-n) "\",\"e\":\"" lead0-e "\"}]}")
-             (cat "{\"keys\":[{\"kty\":\"RSA\",\"n\":\"" (rsa1-n) "\",\"e\":\"" even-e "\"}]}")
-             (cat "{\"keys\":[{\"kty\":\"RSA\",\"n\":\"" (rsa1-n) "\",\"e\":\"" huge-e "\"}]}")
-             (cat "{\"keys\":[{\"kty\":\"RSA\",\"alg\":\"ES256\",\"n\":\"" (rsa1-n) "\",\"e\":\"" (rsa1-e) "\"}]}")
-             (cat "{\"keys\":[{\"kty\":\"RSA\",\"alg\":\"HS256\",\"n\":\"" (rsa1-n) "\",\"e\":\"" (rsa1-e) "\"}]}")
-             (cat "{\"keys\":[{\"kty\":\"RSA\",\"crv\":\"P-256\",\"n\":\"" (rsa1-n) "\",\"e\":\"" (rsa1-e) "\"}]}")
-             (cat "{\"keys\":[{\"kty\":\"RSA\",\"x\":\"" (p256-x) "\",\"n\":\"" (rsa1-n) "\",\"e\":\"" (rsa1-e) "\"}]}")
-             (cat "{\"keys\":[{\"kty\":\"RSA\",\"use\":\"bogus\",\"n\":\"" (rsa1-n) "\",\"e\":\"" (rsa1-e) "\"}]}")
-             (cat "{\"keys\":[{\"kty\":\"RSA\",\"use\":\"sig\",\"key_ops\":[\"encrypt\"],\"n\":\"" (rsa1-n) "\",\"e\":\"" (rsa1-e) "\"}]}")
-             (cat "{\"keys\":[{\"kty\":\"RSA\",\"use\":\"enc\",\"key_ops\":[\"verify\"],\"n\":\"" (rsa1-n) "\",\"e\":\"" (rsa1-e) "\"}]}")
-             (cat "{\"keys\":[{\"kty\":\"RSA\",\"key_ops\":[\"verify\",\"encrypt\"],\"n\":\"" (rsa1-n) "\",\"e\":\"" (rsa1-e) "\"}]}")
-             (cat "{\"keys\":[{\"kty\":\"RSA\",\"key_ops\":[\"verify\",\"verify\"],\"n\":\"" (rsa1-n) "\",\"e\":\"" (rsa1-e) "\"}]}")
-             (cat "{\"keys\":[{\"kty\":\"EC\",\"crv\":\"P-256\",\"alg\":\"ES384\",\"x\":\"" (p256-x) "\",\"y\":\"" (p256-y) "\"}]}")
-             (cat "{\"keys\":[{\"kty\":\"EC\",\"crv\":\"P-256\",\"n\":\"" (rsa1-n) "\",\"x\":\"" (p256-x) "\",\"y\":\"" (p256-y) "\"}]}")
-             (cat "{\"keys\":[{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"" (p256-x) "\",\"y\":\"" off-curve-y "\"}]}")
-             (cat "{\"keys\":[{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"" short-x "\",\"y\":\"" (p256-y) "\"}]}")
-             (cat "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"alg\":\"RS256\",\"x\":\"" (ed-x) "\"}]}")
-             (cat "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"y\":\"" (p256-y) "\",\"x\":\"" (ed-x) "\"}]}")
-             (cat "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"n\":\"" (rsa1-n) "\",\"x\":\"" (ed-x) "\"}]}")
-             (cat "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"" short-x "\"}]}")
-             (cat "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"" ed-noncanon "\"}]}")
-             (cat "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"" ed-torsion-id "\"}]}")
-             (cat "{\"keys\":[{\"kty\":\"RSA\",\"kid\":\"\",\"n\":\"" (rsa1-n) "\",\"e\":\"" (rsa1-e) "\"}]}")
-             (cat "{\"keys\":[{\"kty\":\"RSA\",\"kid\":\"k\\u0000x\",\"n\":\"" (rsa1-n) "\",\"e\":\"" (rsa1-e) "\"}]}")
-             (cat "{\"keys\":[{\"kty\":\"RSA\",\"kid\":\"k\\r\\n\",\"n\":\"" (rsa1-n) "\",\"e\":\"" (rsa1-e) "\"}]}")
-             (cat "{\"keys\":[{\"kty\":\"RSA\",\"kid\":\"a b\",\"n\":\"" (rsa1-n) "\",\"e\":\"" (rsa1-e) "\"}]}")
-             "{\"keys\":[{\"kty\":\"RSA\"}],\"keys\":[{\"kty\":\"RSA\"}]}")))
+             "{\"keys\":[{\"kty\":\"RSA\"}],\"keys\":[{\"kty\":\"RSA\"}]}"
+             (cat "{\"keys\":[{\"kty\":\"RSA\",\"use\":\"enc\",\"n\":\"" (rsa1-n) "\",\"e\":\"" (rsa1-e) "\"}]}")))
+         ;; Members of keys that cannot be used, without a kid; the second list also has an unusable kid of its own.
+         (bad-keys
+           (list
+             "\"kty\":\"oct\",\"k\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\""
+             (cat "\"kty\":\"RSA\",\"n\":\"" (rsaw-n) "\",\"e\":\"" (rsaw-e) "\"")
+             (cat "\"kty\":\"RSA\",\"n\":\"" even-n-b64 "\",\"e\":\"" (rsa1-e) "\"")
+             (cat "\"kty\":\"RSA\",\"n\":\"" oversized-n-b64 "\",\"e\":\"" (rsa1-e) "\"")
+             (cat "\"kty\":\"RSA\",\"n\":\"" (rsa1-n) "\",\"e\":\"" lead0-e "\"")
+             (cat "\"kty\":\"RSA\",\"n\":\"" (rsa1-n) "\",\"e\":\"" even-e "\"")
+             (cat "\"kty\":\"RSA\",\"n\":\"" (rsa1-n) "\",\"e\":\"" huge-e "\"")
+             (cat "\"kty\":\"RSA\",\"alg\":\"ES256\",\"n\":\"" (rsa1-n) "\",\"e\":\"" (rsa1-e) "\"")
+             (cat "\"kty\":\"RSA\",\"alg\":\"HS256\",\"n\":\"" (rsa1-n) "\",\"e\":\"" (rsa1-e) "\"")
+             (cat "\"kty\":\"RSA\",\"use\":\"bogus\",\"n\":\"" (rsa1-n) "\",\"e\":\"" (rsa1-e) "\"")
+             (cat "\"kty\":\"RSA\",\"use\":\"sig\",\"key_ops\":[\"encrypt\"],\"n\":\"" (rsa1-n) "\",\"e\":\"" (rsa1-e) "\"")
+             (cat "\"kty\":\"RSA\",\"use\":\"enc\",\"key_ops\":[\"verify\"],\"n\":\"" (rsa1-n) "\",\"e\":\"" (rsa1-e) "\"")
+             (cat "\"kty\":\"RSA\",\"key_ops\":[\"verify\",\"encrypt\"],\"n\":\"" (rsa1-n) "\",\"e\":\"" (rsa1-e) "\"")
+             (cat "\"kty\":\"RSA\",\"key_ops\":[\"verify\",\"verify\"],\"n\":\"" (rsa1-n) "\",\"e\":\"" (rsa1-e) "\"")
+             (cat "\"kty\":\"EC\",\"crv\":\"P-256\",\"alg\":\"ES384\",\"x\":\"" (p256-x) "\",\"y\":\"" (p256-y) "\"")
+             (cat "\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"" (p256-x) "\",\"y\":\"" off-curve-y "\"")
+             (cat "\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"" short-x "\",\"y\":\"" (p256-y) "\"")
+             (cat "\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"alg\":\"RS256\",\"x\":\"" (ed-x) "\"")
+             (cat "\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"" short-x "\"")
+             (cat "\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"" ed-noncanon "\"")
+             (cat "\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"" ed-torsion-id "\"")
+             (cat "\"kty\":\"RSA\",\"n\":\"" (rsa1-n) "\"")
+             (cat "\"kty\":7,\"x\":\"" (ed-x) "\"")
+             (cat "\"x\":\"" (ed-x) "\"")
+             (cat "\"kty\":\"EC\",\"x\":\"" (p256-x) "\",\"y\":\"" (p256-y) "\"")
+             (cat "\"kty\":\"OKP\",\"crv\":7,\"x\":\"" (ed-x) "\"")))
+         ;; Key types and curves this library does not implement.
+         (unsupported-keys
+           (list
+             "\"kty\":\"AKP\",\"alg\":\"ML-DSA-44\",\"pub\":\"AA\""
+             "\"kty\":\"AKP\",\"pub\":\"AA\""
+             (cat "\"kty\":\"EC\",\"crv\":\"secp256k1\",\"x\":\"" (p256-x) "\",\"y\":\"" (p256-y) "\"")
+             (cat "\"kty\":\"OKP\",\"crv\":\"X25519\",\"x\":\"" (ed-x) "\"")
+             (cat "\"kty\":\"EC\",\"crv\":\"secp256k1\",\"alg\":\"ES256K\",\"use\":\"x\",\"x\":\"" (p256-x) "\"")
+             "\"kty\":\"OKP\",\"crv\":\"Ed448\",\"alg\":\"EdDSA\",\"x\":\"AA\""))
+         (bad-kid-keys
+           (list
+             (cat "\"kty\":\"RSA\",\"kid\":\"\",\"n\":\"" (rsa1-n) "\",\"e\":\"" (rsa1-e) "\"")
+             (cat "\"kty\":\"RSA\",\"kid\":\"k\\u0000x\",\"n\":\"" (rsa1-n) "\",\"e\":\"" (rsa1-e) "\"")
+             (cat "\"kty\":\"RSA\",\"kid\":\"k\\r\\n\",\"n\":\"" (rsa1-n) "\",\"e\":\"" (rsa1-e) "\"")
+             (cat "\"kty\":\"RSA\",\"kid\":\"a b\",\"n\":\"" (rsa1-n) "\",\"e\":\"" (rsa1-e) "\""))))
     (and (check-bad-jwks bad-docs 0)
+         (check-odd-keys bad-keys t)
+         (check-odd-keys bad-kid-keys nil)
+         (check-unsupported-keys unsupported-keys)
          (chk (match (w/jwks-parse oversized-n-doc)
                 ((r/Ok _) nil)
                 ((r/Err e) (equal e "webauth: JWK n exceeds size limit")))
@@ -454,6 +651,7 @@
            (t-oidc-hook-e2e)
            (t-pinning-and-confusion)
            (t-headers-and-policy)
-           (t-hostile-jwks-parse))
+           (t-hostile-jwks-parse)
+           (t-jwks-skip-policy) (t-jwks-private-entry) (t-jwks-foreign-members) (t-oidc-refused-kid) (t-oidc-cty-and-unsupported))
     "WEBAUTH_JWKS_ALL_PASSED"
     "WEBAUTH_JWKS_FAILED"))

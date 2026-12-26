@@ -864,7 +864,7 @@
   ;; JWKS protocol (plain data).
   (data JwksMsg
     (JwGet (ref i64) (provider str) (kid (? str)) (deadline-ms i64) (reply (pid JwksReply)))
-    (JwResult (provider str) (gen i64) (doc (? str)))
+    (JwResult (provider str) (gen i64) (doc (? ao/OidcJwks)))
     (JwExit (provider str) (gen i64))
     (JwProbe (ref i64) (provider str) (reply (pid JwksReply)))
     (JwStop (ref i64) (reply (pid JwksReply))))
@@ -876,8 +876,8 @@
   ;; One waiter of an in-flight fetch.
   (struct JwWait (ref i64) (kid (? str)) (deadline-ms i64) (reply (pid JwksReply)))
 
-  ;; One provider slot: 'idle, 'fetching or 'reclaiming; cached document and times; current fetch.
-  (struct JwSlot (state sym) (doc (? str)) (fetched-ms i64) (attempt-ms i64) (gen i64) (fetcher (? (pid sym))) (deadline-ms i64)
+  ;; One provider slot: 'idle, 'fetching or 'reclaiming; cached document (with its usable kids) and times; current fetch.
+  (struct JwSlot (state sym) (doc (? ao/OidcJwks)) (fetched-ms i64) (attempt-ms i64) (gen i64) (fetcher (? (pid sym))) (deadline-ms i64)
     (waiters (list JwWait)))
 
   ;; Fresh idle slot (its last attempt 60 s before monotonic time 0, so a fresh host never throttles a first fetch).
@@ -887,25 +887,21 @@
   (def- jw-with ((sl JwSlot) (state sym) (f (? (pid sym))) (dl i64) (ws (list JwWait))) -> JwSlot
     (make-jwslot state (jwslot-doc sl) (jwslot-fetched-ms sl) (jwslot-attempt-ms sl) (jwslot-gen sl) f dl ws))
 
-  ;; True iff the cached document is non-empty, <= 64 KiB, and younger than one hour (no 61-bit wraparound).
-  (def- jw-fresh-p ((doc (? str)) (fetched-ms i64) (now i64)) -> bool
-    (and (not (null doc)) (fx> (len doc) 0) (fx<= (len doc) 65536)
-         (fx>= fetched-ms 0) (fx>= now fetched-ms) (fx< (fx- now fetched-ms) 3600000)))
+  ;; True iff there is a cached document and it is younger than one hour (no 61-bit wraparound).
+  (def- jw-fresh-p ((doc (? ao/OidcJwks)) (fetched-ms i64) (now i64)) -> bool
+    (and (not (null doc)) (fx>= fetched-ms 0) (fx>= now fetched-ms) (fx< (fx- now fetched-ms) 3600000)))
 
-  ;; Select a successful refresh (non-empty, <= 64 KiB), or a still-fresh fallback for a failed refresh.
-  (def jwks-refresh-doc ((doc (? str)) (cached (? str)) (fetched-ms i64) (now i64)) -> (? str)
-    (if (or (null doc) (fx= (len doc) 0) (fx> (len doc) 65536))
-      (if (jw-fresh-p cached fetched-ms now) cached nil)
-      doc))
+  ;; Select a successful refresh (non-nil: oidc-jwks-index checked its size and keys), or a still-fresh fallback for a failed one.
+  (def jwks-refresh-doc ((doc (? ao/OidcJwks)) (cached (? ao/OidcJwks)) (fetched-ms i64) (now i64)) -> (? ao/OidcJwks)
+    (cond ((not (null doc)) doc) ((jw-fresh-p cached fetched-ms now) cached) (t nil)))
 
-  ;; Select refreshed (doc . fetched-ms): advances fetched-ms to now ONLY when doc is non-empty and <= 64 KiB.
-  (def jwks-refresh-entry ((doc (? str)) (cached (? str)) (fetched-ms i64) (now i64)) -> (pair (? str) i64)
-    (let ((fresh-ok (and (not (null doc)) (fx> (len doc) 0) (fx<= (len doc) 65536))))
-      (cons (jwks-refresh-doc doc cached fetched-ms now) (if fresh-ok now fetched-ms))))
+  ;; Select refreshed (doc . fetched-ms): advances fetched-ms to now ONLY for a successful refresh.
+  (def jwks-refresh-entry ((doc (? ao/OidcJwks)) (cached (? ao/OidcJwks)) (fetched-ms i64) (now i64)) -> (pair (? ao/OidcJwks) i64)
+    (cons (jwks-refresh-doc doc cached fetched-ms now) (if (null doc) fetched-ms now)))
 
-  ;; Return doc iff it is non-nil and satisfies the requested kid (or kid is nil); else nil.
-  (def jwks-doc-for-kid ((doc (? str)) (kid (? str))) -> (? str)
-    (if (and (not (null doc)) (or (null kid) (ao/oidc-jwks-has-kid doc kid))) doc nil))
+  ;; Return the document text iff doc is non-nil and satisfies the requested kid (or kid is nil); else nil.
+  (def jwks-doc-for-kid ((doc (? ao/OidcJwks)) (kid (? str))) -> (? str)
+    (if (and (not (null doc)) (or (null kid) (ao/oidc-jwks-has-kid doc kid))) (ao/oidcjwks-doc doc) nil))
 
   ;; True iff the slot is fresh and lists the requested key, when specified.
   (def- jw-slot-fresh-p ((sl JwSlot) (kid (? str)) (now i64)) -> bool
@@ -919,10 +915,11 @@
              (jw-answer (cdr ws) doc now))))
 
   ;; Fetcher body: one bounded GET of the JWKS URI, then the result and JwExit (both inside xa-try). Only a 200 body
-  ;; that parses to at least one usable key is a document; anything else is nil, so the cache keeps its last good one.
+  ;; that parses to at least one usable key is a document; anything else is nil, so the cache keeps its last good one. The
+  ;; one parse happens here, outside the cache actor, which only looks kids up.
   (def- jw-fetch ((c wc/Client) (cache (pid JwksMsg)) (p str) (url str) (gen i64)) -> bool (!io !actors !fs-ro !try)
     (let* ((r (wc/client-request c (cc/make-clientreq "GET" url (list (cons "accept" "application/json")) "" nil (cat "oidc:" p) nil)))
-           (doc (match r ((cc/ClientOk st _ body _ _) (if (and (fx= st 200) (fx<= (len body) 65536) (ao/oidc-jwks-usable-p body)) body nil)) (_ nil))))
+           (doc (match r ((cc/ClientOk st _ body _ _) (if (fx= st 200) (ao/oidc-jwks-index body) nil)) (_ nil))))
       (safe-send cache (JwResult p gen doc))
       (safe-send cache (JwExit p gen))))
 
@@ -1001,14 +998,14 @@
       (cons (jw-check-all slots (map-keys slots) now) now)))
 
   ;; Apply a fetch result: accepted only for the current gen; the slot stays 'reclaiming until JwExit (both paths).
-  (def- jw-result ((sl JwSlot) (gen i64) (doc (? str)) (now i64)) -> JwSlot (!actors !try)
+  (def- jw-result ((sl JwSlot) (gen i64) (doc (? ao/OidcJwks)) (now i64)) -> JwSlot (!actors !try)
     (if (or (not (fx= gen (jwslot-gen sl))) (not (eq (jwslot-state sl) 'fetching))) sl
       (let ((res-pair (jwks-refresh-entry doc (jwslot-doc sl) (jwslot-fetched-ms sl) now)))
         (jw-answer-kids (jwslot-waiters sl) (car res-pair) now)
         (make-jwslot 'reclaiming (car res-pair) (cdr res-pair) (jwslot-attempt-ms sl) gen (jwslot-fetcher sl) 0 nil))))
 
   ;; Answer each waiter with the document only when it lists the waiter's kid (else nil: the generic 401).
-  (def- jw-answer-kids ((ws (list JwWait)) (doc (? str)) (now i64)) -> bool (!actors !try)
+  (def- jw-answer-kids ((ws (list JwWait)) (doc (? ao/OidcJwks)) (now i64)) -> bool (!actors !try)
     (if (null ws) t
       (let* ((w (car ws)) (k (jwwait-kid w)))
         (jw-answer (list w) (jwks-doc-for-kid doc k) now)
@@ -1031,7 +1028,7 @@
                   (sl2 (cond
                          ((fx> now dl) sl1)
                          ((null pr) (progn (safe-send r (JwDoc ref nil)) sl1))
-                         ((jw-slot-fresh-p sl kid now) (progn (safe-send r (JwDoc ref (jwslot-doc sl))) sl1))
+                         ((jw-slot-fresh-p sl kid now) (progn (safe-send r (JwDoc ref (jwks-doc-for-kid (jwslot-doc sl) kid))) sl1))
                          ((fx>= (len (jwslot-waiters sl)) 64) (progn (safe-send r (JwDoc ref nil)) sl1))
                          (t (put sl1 p (jw-start c me pr p sl w to throttle-ms now)))))
                   (sw (jw-maybe-sweep sl2 now last-sweep)))

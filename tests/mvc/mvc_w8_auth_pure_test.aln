@@ -28,6 +28,14 @@
 (import mvc.auth_oidc :as ao)
 (import mvc_test_kit :only (chk must bs u32 ok-p))
 
+;; True iff body is indexed as a JWKS document, and the index keeps exactly that text.
+(def- index-p ((body str)) -> bool
+  (let ((d (ao/oidc-jwks-index body))) (and (not (null d)) (equal (ao/oidcjwks-doc d) body))))
+
+;; True iff body is indexed as a JWKS document in which a token can name kid.
+(def- index-has-p ((body str) (kid str)) -> bool
+  (let ((d (ao/oidc-jwks-index body))) (and (not (null d)) (ao/oidc-jwks-has-kid d kid))))
+
 ;; n copies of ch in O(n) tail-recursive time.
 (def- fill-loop ((ch str) (n i64) (acc (list str))) -> str
   (if (fx<= n 0) (bytes-concat acc) (fill-loop ch (fx- n 1) (cons ch acc))))
@@ -562,17 +570,32 @@
               (match (ao/oidc-link-decision 'login nil 7 t t t t) ((ao/LnRefuse 409) t) (_ nil))))
     (chk "tenant hosts" (and (equal (ao/oidc-host-tenant (list (cons "a.example" "t1")) "a.example") "t1") (null (ao/oidc-host-tenant (list (cons "a.example" "t1")) "b.example"))))
     (chk "JWKS kid lookup"
-         (and (ao/oidc-jwks-has-kid "{\"keys\":[{\"kid\":\"k1\"},{\"kid\":\"k2\"}]}" "k2")
-              (not (ao/oidc-jwks-has-kid "{\"keys\":[]}" "k1"))
-              (not (ao/oidc-jwks-has-kid "{\"keys\":[{\"kty\":\"OKP\"}]}" ""))))
+         (let* ((x (json/quote-str (b64 (must "ed pub" (crypto/ed25519-public-key (ed-seed))))))
+                (key (lambda ((kid str) (extra str)) -> str (cat "{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"kid\":\"" kid "\",\"x\":" x extra "}")))
+                (has-p (lambda ((keys str) (kid str)) -> bool (index-has-p (cat "{\"keys\":[" keys "]}") kid)))
+                (k1 (funcall key "k1" "")) (broken "{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"kid\":\"k2\",\"x\":\"AA\"}"))
+           (and (funcall has-p (cat k1 "," (funcall key "k2" "")) "k2") (funcall has-p (cat k1 "," broken) "k1")
+                (not (funcall has-p "" "k1")) (not (funcall has-p "{\"kty\":\"OKP\"}" ""))
+                ;; A kid whose key was refused, or that only an ignored key carries, is not present, so the cache fetches again.
+                (not (funcall has-p (cat k1 "," broken) "k2")) (not (funcall has-p (cat k1 "," broken "," (funcall key "k2" "")) "k2"))
+                (not (funcall has-p (cat k1 "," (funcall key "k2" ",\"d\":\"AA\"")) "k1"))
+                (not (funcall has-p (cat k1 ",{\"kty\":\"AKP\",\"kid\":\"k2\"}") "k2")) (funcall has-p (cat k1 ",{\"kty\":\"AKP\",\"kid\":\"k1\"}") "k1"))))
     (chk "a fetched JWKS needs at least one usable key (B-M4)"
-         (and (ao/oidc-jwks-usable-p (cat "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"kid\":\"k1\",\"x\":"
+         (and (index-p (cat "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"kid\":\"k1\",\"x\":"
                                           (json/quote-str (b64 (must "ed pub" (crypto/ed25519-public-key (ed-seed))))) "}]}"))
-              (not (ao/oidc-jwks-usable-p "<html>502 Bad Gateway</html>"))
-              (not (ao/oidc-jwks-usable-p "{\"keys\":[]}"))
-              (not (ao/oidc-jwks-usable-p "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"kid\":\"k1\""))
-              (not (ao/oidc-jwks-usable-p "{\"error\":\"temporarily_unavailable\"}"))
-              (not (ao/oidc-jwks-usable-p ""))))
+              ;; A good key whose kid a malformed key also carries is dropped, so the set never replaces a healthy cached one.
+              (not (index-p (cat "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"kid\":\"k1\",\"x\":"
+                                               (json/quote-str (b64 (must "ed pub" (crypto/ed25519-public-key (ed-seed)))))
+                                               "},{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"kid\":\"k1\",\"x\":\"AA\"}]}")))
+              ;; A set that publishes any private key is no document either.
+              (not (index-p (cat "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"kid\":\"k1\",\"x\":"
+                                               (json/quote-str (b64 (must "ed pub" (crypto/ed25519-public-key (ed-seed)))))
+                                               "},{\"kty\":\"AKP\",\"kid\":\"pq\",\"priv\":\"AA\"}]}")))
+              (not (index-p "<html>502 Bad Gateway</html>"))
+              (not (index-p "{\"keys\":[]}"))
+              (not (index-p "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"kid\":\"k1\""))
+              (not (index-p "{\"error\":\"temporarily_unavailable\"}"))
+              (not (index-p ""))))
     (chk "token kid" (equal (ao/oidc-token-kid (cat (b64 "{\"alg\":\"EdDSA\",\"kid\":\"k9\"}") ".e30.sig")) "k9"))
     (let* ((pol (whc/make-ssrfpolicy nil (list 443) nil 0 nil))
            (cli (must "oidc client" (oidc/oidc-client-cfg-build "cid" "https://app.example/auth/oidc/idp/callback" nil)))
@@ -691,7 +714,7 @@
                          (inp (cat hdr "." pay))
                          (sig (b64 (must "w16 ed sign" (crypto/ed25519-sign (ed-seed) inp)))))
                     (must "w16 verify claims" (ao/oidc-verify-claims p-ed (cat inp "." sig) jwks "nonce-0123456789abcdef" 1500)))))
-         (jpfx "{\"keys\":[{\"kid\":\"k1\"}],\"pad\":\"")
+         (jpfx (cat (sub jwks 0 (fx- (len jwks) 1)) ",\"pad\":\""))
          (jsfx "\"}")
          (j64k (cat jpfx (fill 97 (fx- 65536 (fx+ (len jpfx) (len jsfx)))) jsfx))
          (j64k1 (cat jpfx (fill 97 (fx- 65537 (fx+ (len jpfx) (len jsfx)))) jsfx))
@@ -757,15 +780,20 @@
            (null (ao/oidc-token-kid (cat (b64 "{\"alg\":\"EdDSA\",\"kid\":\"\"}") ".e30.sig")))
            (null (ao/oidc-token-kid (cat (b64 "{\"alg\":\"EdDSA\",\"kid\":\"a\\nb\"}") ".e30.sig")))
            (null (ao/oidc-token-kid (cat (b64 "{\"alg\":\"EdDSA\",\"kid\":\"a\\u007fb\"}") ".e30.sig")))
+           ;; The lookup rule web.oidc and the JWKS parser apply: no space and no byte from 128 up, 256 bytes at most.
+           (null (ao/oidc-token-kid (cat (b64 "{\"alg\":\"EdDSA\",\"kid\":\"k 1\"}") ".e30.sig")))
+           (null (ao/oidc-token-kid (cat (b64 "{\"alg\":\"EdDSA\",\"kid\":\"cl\\u00e9\"}") ".e30.sig")))
+           (null (ao/oidc-token-kid (cat (b64 "{\"alg\":\"EdDSA\",\"kid\":\"k1 \"}") ".e30.sig")))
+           (equal (ao/oidc-token-kid (cat (b64 (cat "{\"alg\":\"EdDSA\",\"kid\":\"" (fill 126 256) "\"}")) ".e30.sig")) (fill 126 256))
            (null (ao/oidc-token-kid (cat (b64 (cat "{\"alg\":\"EdDSA\",\"kid\":\"" (fill 107 257) "\"}")) ".e30.sig")))))
-    (chk "w16 oidc-jwks-has-kid rejects ctl/DEL kids present in JWKS and enforces exact 64 KiB cap"
+    (chk "w16 the JWKS index rejects ctl/DEL kids present in JWKS and enforces the exact 64 KiB cap"
       (and (fx= (len j64k) 65536)
            (fx= (len j64k1) 65537)
-           (ao/oidc-jwks-has-kid j64k "k1")
-           (not (ao/oidc-jwks-has-kid j64k1 "k1"))
-           (not (ao/oidc-jwks-has-kid "{\"keys\":[{\"kid\":\"\"}]}" ""))
-           (not (ao/oidc-jwks-has-kid "{\"keys\":[{\"kid\":\"k1\\u000a\"}]}" "k1\n"))
-           (not (ao/oidc-jwks-has-kid "{\"keys\":[{\"kid\":\"k1\\u007f\"}]}" (cat "k1" (bytes-byte 127))))))))
+           (index-has-p j64k "k1")
+           (not (index-has-p j64k1 "k1"))
+           (not (index-has-p (cat "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"kid\":\"\",\"x\":" (json/quote-str (b64 edpub)) "}]}") ""))
+           (not (index-has-p (cat "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"kid\":\"k1\\u000a\",\"x\":" (json/quote-str (b64 edpub)) "}]}") "k1\n"))
+           (not (index-has-p (cat "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"kid\":\"k1\\u007f\",\"x\":" (json/quote-str (b64 edpub)) "}]}") (cat "k1" (bytes-byte 127))))))))
 
 ;; Wave 16 hostile-input regressions for mvc.auth_mfa_core (overflows, all-zero secret, rc-display/match, shard cap).
 (def- test-wave16-mfa ((ks ac/AuthKeys)) -> bool

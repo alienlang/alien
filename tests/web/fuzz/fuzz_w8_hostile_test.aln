@@ -567,7 +567,7 @@
          (tok (cat (crypto/base64url-nopad-encode (pick (list "{\"kid\":\"k1\"}" "{\"kid\":1}" "{}" "x" (noise s 10 "{\"k:}")) (rnd s 2 5))) (pick (list "." "" "..") (rnd s 3 3)) "e30.sig")))
     (fx+ (check "token response: an id_token is a non-empty string" s (match (ao/oidc-token-id-token j) ((res/Ok t0) (fx> (len t0) 0)) ((res/Err _) t)))
       (fx+ (check "hostile JWT header kid is a string or nil" s (let ((k (ao/oidc-token-kid tok))) (or (null k) (fx>= (len k) 0))))
-        (check "hostile JWKS never matches an absent kid" s (not (ao/oidc-jwks-has-kid j "no-such-kid-0123")))))))
+        (check "hostile JWKS never matches an absent kid" s (let ((d (ao/oidc-jwks-index j))) (or (null d) (not (ao/oidc-jwks-has-kid d "no-such-kid-0123")))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 7. main

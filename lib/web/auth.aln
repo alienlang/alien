@@ -20,6 +20,7 @@
   (import crypto :as crypto)
   (import json :as json)
   (import jwt_checked :as jwtc)
+  (import webauth :as webauth)
   (import web.types :as wt)
   (import web.mw :as mw)
 
@@ -94,35 +95,15 @@
       (t nil)))
 
   ;; Run Lean-verified jwt_checked RFC 8259 JSON object validator on raw bytes (depth <= 60).
-  (def- jwt-checked-json-p ((s str) (check-alg bool) (reject-crit bool) (alg-mask i64)) -> bool
+  (def- jwt-checked-json-p ((s str)) -> bool
     (let ((n (len s)))
-      (fx>= (jwtc/jwt-validate-json-object (u8-vec-copy-str (u8-vec-make n 0) 0 s) 0 n 60 check-alg reject-crit alg-mask) 0)))
+      (fx>= (jwtc/jwt-validate-json-object (u8-vec-copy-str (u8-vec-make n 0) 0 s) 0 n 60 nil nil 0) 0)))
 
-  ;; Verify JOSE header via Lean-verified jwt_checked (alg==HS256, no alg:none/dup/non-str, no crit, depth<=60)
-  ;; plus unique keys, no b64 extension, no untrusted RFC 8725 key headers (jku/jwk/x5u/x5c), and typed kid/typ.
+  ;; Accept the header this module signs, or any header that passes the policy shared with webauth pinned to HS256.
   (def- jwt-hs256-header-ok-p ((token str) (d1 i64)) -> bool
     (let ((expected (jwt-hs256-hdr-b64)))
       (or (and (fx= d1 (len expected)) (auth-ct-eq (sub token 0 d1) expected))
-          (match (crypto/base64url-nopad-decode (sub token 0 d1))
-            ((res/Err _) nil)
-            ((res/Ok htxt)
-             (and (jwt-checked-json-p htxt t t 1)
-                  (let* ((hp (json/parse-unique htxt)) (hdr (cdr hp)))
-                    (and (car hp) (mapp hdr) (equal (get hdr "alg") "HS256")
-                         (not (has hdr "crit")) (not (has hdr "b64"))
-                         (not (has hdr "jku")) (not (has hdr "jwk"))
-                         (not (has hdr "x5u")) (not (has hdr "x5c"))
-                         (let ((rk (get hdr "kid"))) (or (null rk) (stringp rk)))
-                         (let ((rt (get hdr "typ"))) (or (null rt) (stringp rt)))))))))))
-
-  ;; True iff every byte of s[i..n) is 0 (constant-time full scan without early exit).
-  (def- all-zero-loop ((s str) (i i64) (n i64) (acc i64)) -> bool
-    (if (fx>= i n) (fx= acc 0)
-      (all-zero-loop s (fx+ i 1) n (fxor acc (byte s i)))))
-
-  ;; True iff s is non-empty and consists solely of zero bytes.
-  (def- all-zero-p ((s str)) -> bool
-    (let ((n (len s))) (and (fx> n 0) (all-zero-loop s 0 n 0))))
+          (res/ok-p (webauth/jose-header-check (sub token 0 d1) (list "HS256"))))))
 
   ;; True iff any byte in s[i..n) is whitespace, NUL, or ASCII control (<= 32 or >= 127).
   (def- origin-bad-byte-p ((s str) (i i64) (n i64)) -> bool
@@ -138,13 +119,11 @@
 
   ;; Sign a JSON claims object as a compact HS256 JWT, enforcing secret 32..65536 non-zero bytes and JSON depth <= 60.
   (def jwt-sign-hs256 ((secret str) (payload-json str)) -> (res/Result str str)
-    (let ((pn (len payload-json)) (sn (len secret)))
+    (let ((pn (len payload-json)) (serr (webauth/jwt-hmac-secret-error secret 32)))
       (cond
-        ((fx< sn 32) (res/Err "auth-jwt: HS256 secret must be at least 32 bytes"))
-        ((fx> sn 65536) (res/Err "auth-jwt: HS256 secret exceeds 65536 bytes"))
-        ((all-zero-p secret) (res/Err "auth-jwt: HS256 secret must not be all zero"))
+        ((not (null serr)) (res/Err (cat "auth-jwt: HS256 " serr)))
         ((fx> pn 8192) (res/Err "auth-jwt: payload exceeds 8192 bytes"))
-        ((not (jwt-checked-json-p payload-json nil nil 0))
+        ((not (jwt-checked-json-p payload-json))
          (res/Err "auth-jwt: invalid JWT claims JSON or depth exceeds 60"))
         (t
          (let* ((parsed (json/parse-unique payload-json)) (claims (cdr parsed)))
@@ -153,19 +132,17 @@
              (let ((input (cat (jwt-hs256-hdr-b64) "." (crypto/base64url-nopad-encode payload-json))))
                (res/Ok (cat input "." (crypto/base64url-nopad-encode (crypto/hmac-sha256 secret input)))))))))))
 
-  ;; Strictly verify a compact HS256 JWT, enforcing 3 nonempty canonical base64url segments, Lean-verified
-  ;; jwt_checked JSON/alg/crit validation (alg-mask=1, depth<=60), constant-time HMAC-SHA256 before payload
-  ;; decoding, secret 32..65536B non-zero, required exp, nbf, and iss/aud.
+  ;; Strictly verify a compact HS256 JWT: 3 nonempty canonical base64url segments, the header and secret policies
+  ;; shared with webauth, constant-time HMAC-SHA256 before payload decoding, Lean-verified jwt_checked claims JSON
+  ;; (depth <= 60), required exp, nbf, and iss/aud.
   (def jwt-verify-hs256 ((secret str) (token str) (now-unix i64)
                          (expected-iss (? str)) (expected-aud (? str))) -> (res/Result str str)
     (let* ((n (len token))
-           (sn (len secret))
-           (d1 (if (and (fx>= sn 32) (fx<= sn 65536) (fx> now-unix 0) (fx<= n 8192)) (bytes-find-byte token 0 46) -1))
+           (serr (webauth/jwt-hmac-secret-error secret 32))
+           (d1 (if (and (null serr) (fx> now-unix 0) (fx<= n 8192)) (bytes-find-byte token 0 46) -1))
            (d2 (if (fx> d1 0) (bytes-find-byte token (fx+ d1 1) 46) -1)))
       (cond
-        ((fx< sn 32) (res/Err "auth-jwt: HS256 secret must be at least 32 bytes"))
-        ((fx> sn 65536) (res/Err "auth-jwt: HS256 secret exceeds 65536 bytes"))
-        ((all-zero-p secret) (res/Err "auth-jwt: HS256 secret must not be all zero"))
+        ((not (null serr)) (res/Err (cat "auth-jwt: HS256 " serr)))
         ((fx<= now-unix 0) (res/Err "auth-jwt: trusted wall-clock time unavailable (fail-closed)"))
         ((fx> n 8192) (res/Err "auth-jwt: token exceeds 8192 bytes"))
         ((or (fx<= d1 0) (fx<= d2 (fx+ d1 1)) (fx>= (fx+ d2 1) n)
@@ -182,7 +159,7 @@
               (match (crypto/base64url-nopad-decode (sub token (fx+ d1 1) d2))
                 ((res/Err _) (res/Err "auth-jwt: invalid JWT payload encoding"))
                 ((res/Ok payload)
-                 (if (not (jwt-checked-json-p payload nil nil 0))
+                 (if (not (jwt-checked-json-p payload))
                    (res/Err "auth-jwt: invalid JWT claims JSON or depth exceeds 60")
                    (let* ((parsed (json/parse-unique payload)) (claims (cdr parsed)))
                      (if (not (and (car parsed) (mapp claims)))
@@ -211,7 +188,7 @@
     (cond
       ((fx< (len secret) 32) (res/Err "csrf: secret must be at least 32 bytes"))
       ((fx> (len secret) 65536) (res/Err "csrf: secret exceeds 65536 bytes"))
-      ((all-zero-p secret) (res/Err "csrf: secret must not be all zero"))
+      ((webauth/secret-all-zero-p secret) (res/Err "csrf: secret must not be all zero"))
       ((not (wt/valid-header-name-p cookie-name)) (res/Err "csrf: invalid cookie name"))
       ((not (wt/valid-header-name-p header-name)) (res/Err "csrf: invalid header name"))
       ((not (origin-ok-p expected-origin))
@@ -227,7 +204,7 @@
     (cond
       ((fx< (len secret) 32) (res/Err "csrf: secret must be at least 32 bytes"))
       ((fx> (len secret) 65536) (res/Err "csrf: secret exceeds 65536 bytes"))
-      ((all-zero-p secret) (res/Err "csrf: secret must not be all zero"))
+      ((webauth/secret-all-zero-p secret) (res/Err "csrf: secret must not be all zero"))
       ((or (fx= (len session-id) 0) (fx> (len session-id) 1024))
        (res/Err "csrf: session-id must be 1..1024 bytes"))
       ((or (fx< (len nonce) 16) (fx> (len nonce) 1024))
@@ -241,7 +218,7 @@
   ;; Authenticate the request token before testing equality with the cookie, so a bad request tag cannot
   ;; use MAC computation time to distinguish a matching cookie from a nonmatching cookie.
   (def csrf-verify ((secret str) (session-id str) (cookie-tok str) (req-tok str)) -> bool
-    (if (or (fx< (len secret) 32) (fx> (len secret) 65536) (all-zero-p secret)
+    (if (or (fx< (len secret) 32) (fx> (len secret) 65536) (webauth/secret-all-zero-p secret)
             (fx= (len session-id) 0) (fx> (len session-id) 1024)
             (fx= (len cookie-tok) 0) (fx> (len cookie-tok) 2048)
             (fx= (len req-tok) 0) (fx> (len req-tok) 2048))
@@ -348,7 +325,7 @@
            (bad-cfg (or (not (origin-ok-p exp-orig))
                         (not (wt/valid-header-name-p cname))
                         (not (wt/valid-header-name-p hname))
-                        (fx< (len secret) 32) (fx> (len secret) 65536) (all-zero-p secret))))
+                        (fx< (len secret) 32) (fx> (len secret) 65536) (webauth/secret-all-zero-p secret))))
       (lambda ((next (mw/WebHandler !e))) -> (mw/WebHandler !e)
         (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
           (cond

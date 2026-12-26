@@ -7,13 +7,15 @@
   (import webauth_jwks :as jwks)
   (import json :as json)
   (import json_scan :as scan)
+  (import jwt_checked :as jwtc)
   (export JwtVerifyOpts make-jwtverifyopts jwt-default-opts
-          Jwk Jwks jwks-parse jwks-keys jwks-key-count jwks-verify-sig jwks-verifier
+          Jwk Jwks jwks-parse jwks-keys jwks-key-count jwks-usable-kids jwks-kid-valid-p jwks-verify-sig jwks-verifier
           jwt-sign-hs256 jwt-sign-hs512 jwt-sign-ed25519 jwt-sign-es256
           jwt-verify-hs256 jwt-verify-hs512 jwt-verify-ed25519
           jwt-verify-hs256-opts jwt-verify-hs512-opts jwt-verify-ed25519-opts jwt-verify-opts
           jwt-verify-rs256 jwt-verify-ps256 jwt-verify-es256
           jwt-verify-jwks jwt-verify-jwks-json
+          jose-header-check jose-nested-cty-p jwt-hmac-secret-error secret-all-zero-p
           base32-encode base32-decode
           hotp-sha1 hotp-sha256 hotp-sha512
           totp-sha1 totp-sha256 totp-sha512
@@ -119,12 +121,26 @@
           ((or (equal algorithm "HS512") (equal algorithm "EdDSA")) 64)
           (t 0)))
 
-  ;; Enforce JWA HMAC key minima and raw Ed25519 key width.
+  ;; Fold every byte of s[i..n) without an early exit that would depend on secret bytes.
+  (def- zero-fold ((s str) (i i64) (n i64) (acc i64)) -> bool
+    (if (fx>= i n) (fx= acc 0) (zero-fold s (fx+ i 1) n (fxor acc (byte s i)))))
+
+  ;; True iff secret is non-empty and every byte is zero, as an uninitialized or wiped buffer would be.
+  (def secret-all-zero-p ((secret str)) -> bool
+    (let ((n (len secret))) (and (fx> n 0) (zero-fold secret 0 n 0))))
+
+  ;; The one HMAC secret policy for JWT signing and verification here and in web.auth: min-len..65536 bytes, not all zero. Returns nil when usable.
+  (def jwt-hmac-secret-error ((secret str) (min-len i64)) -> (? str)
+    (cond ((fx< (len secret) min-len) (cat "secret must be at least " (str min-len) " bytes"))
+          ((fx> (len secret) (byte-limit)) "secret exceeds 65536 bytes")
+          ((secret-all-zero-p secret) "secret must not be all zero")
+          (t nil)))
+
+  ;; Enforce the shared HMAC secret policy at the JWA minimum, or the raw Ed25519 key width.
   (def- jwt-key-p ((algorithm str) (key str)) -> bool
-    (let ((n (len key)) (width (signature-size algorithm)))
+    (let ((width (signature-size algorithm)))
       (and (fx> width 0)
-           (if (equal algorithm "EdDSA") (fx= n 32)
-             (and (fx>= n width) (fx<= n (byte-limit)))))))
+           (if (equal algorithm "EdDSA") (fx= (len key) 32) (null (jwt-hmac-secret-error key width))))))
 
   ;; Zero-allocation streaming JWT claims validator (sound subset of json/parse-unique)
 
@@ -607,59 +623,72 @@
          ((res/Err _e) (bad "JWT signing failed"))
          ((res/Ok sig) (res/Ok (cat input "." (crypto/base64url-nopad-encode sig))))))))
 
-  ;; True iff s[i..n) consists solely of printable ASCII bytes including space (0x20..0x7E).
-  (def- jose-printable-p ((s str) (i i64) (n i64)) -> bool
-    (if (fx>= i n) t
-      (let ((b (byte s i)))
-        (and (fx>= b 32) (fx<= b 126) (jose-printable-p s (fx+ i 1) n)))))
-
-  ;; True iff s[pos..pos+n) matches lowercase ASCII literal lit[0..n) case-insensitively.
-  (def- ascii-ci-eq-at ((s str) (pos i64) (lit str) (i i64) (n i64)) -> bool
-    (if (fx>= i n) t
-      (let* ((b (byte s (fx+ pos i)))
-             (lb (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b)))
-        (and (fx= lb (byte lit i)) (ascii-ci-eq-at s pos lit (fx+ i 1) n)))))
-
-  ;; True iff a JOSE typ header value is printable ASCII (0x20..0x7E, 1..256 bytes) with non-space endpoints.
-  (def- jose-typ-ok-p ((s str)) -> bool
-    (let ((n (len s)))
-      (and (fx> n 0) (fx<= n 256)
-           (not (fx= (byte s 0) 32)) (not (fx= (byte s (fx- n 1)) 32))
-           (jose-printable-p s 0 n))))
-
-  ;; True iff a JOSE cty header value is printable ASCII and not nested-JWT/JWE "JWT", "JWE", "application/jwt", or "application/jwe" (RFC 7515/7516/7519).
-  (def- jose-cty-ok-p ((s str)) -> bool
-    (and (jose-typ-ok-p s)
-         (let ((n (len s)))
-           (not (or (and (fx>= n 3)
-                         (or (ascii-ci-eq-at s 0 "jwt" 0 3) (ascii-ci-eq-at s 0 "jwe" 0 3))
-                         (or (fx= n 3) (fx= (byte s 3) 59) (fx= (byte s 3) 32)))
-                    (and (fx>= n 15)
-                         (or (ascii-ci-eq-at s 0 "application/jwt" 0 15) (ascii-ci-eq-at s 0 "application/jwe" 0 15))
-                         (or (fx= n 15) (fx= (byte s 15) 59) (fx= (byte s 15) 32))))))))
-
-  ;; Reject critical/unencoded extensions, untrusted RFC 8725 key headers, and RFC 7516/7518 JWE-only parameters.
+  ;; Headers refused on every path: no crit extension is implemented (RFC 7515 4.1.11), b64 is only legal when listed in crit (RFC 7797 6), and jku, jwk, x5u and x5c offer key material that is never fetched or trusted (RFC 8725 3.10).
   (def- (jose-forbidden-hdr-p v) ((hdr (map str v))) -> bool
-    (or (has hdr "crit") (has hdr "b64") (has hdr "jku") (has hdr "jwk") (has hdr "x5u") (has hdr "x5c")
-        (has hdr "enc") (has hdr "zip") (has hdr "epk")
-        (has hdr "p2s") (has hdr "p2c") (has hdr "iv") (has hdr "tag") (has hdr "apu") (has hdr "apv")))
+    (or (has hdr "crit") (has hdr "b64") (has hdr "jku") (has hdr "jwk") (has hdr "x5u") (has hdr "x5c")))
 
-  ;; Require strict JOSE header JSON and reject unsupported critical extensions, JWE-only parameters, and untrusted RFC 8725 key headers. The header this module signs is accepted by in-place prefix comparison without allocating a header slice.
+  ;; True iff header parameter name is absent or a JSON string.
+  (def- (jose-str-or-absent-p v) ((hdr (map str v)) (name str)) -> bool
+    (or (not (has hdr name)) (stringp (get hdr name))))
+
+  ;; Run the Lean-verified jwt_checked validator on decoded header bytes: RFC 8259 object, depth <= 60, one known string alg, never "none", no crit.
+  (def- jose-checked-p ((text str)) -> bool
+    (let ((n (len text)))
+      (fx> (jwtc/jwt-validate-json-object (u8-vec-copy-str (u8-vec-make n 0) 0 text) 0 n 60 t t 8191) 0)))
+
+  ;; True iff xs contains exact string x.
+  (def- alg-in-list-p ((xs (list str)) (x str)) -> bool
+    (cond ((null xs) nil) ((equal (car xs) x) t) (t (alg-in-list-p (cdr xs) x))))
+
+  ;; True iff s[i..end) equals lowercase ASCII literal lit from k on, ignoring the case of letters in s.
+  (def- ascii-ci-eq-p ((s str) (i i64) (end i64) (lit str) (k i64)) -> bool
+    (cond ((not (fx= (fx- end i) (fx- (len lit) k))) nil)
+          ((fx>= i end) t)
+          (t (let* ((b (byte s i)) (lower (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b)))
+               (and (fx= lower (byte lit k)) (ascii-ci-eq-p s (fx+ i 1) end lit (fx+ k 1)))))))
+
+  ;; True iff byte b is ASCII whitespace: space, tab, LF, VT, FF or CR.
+  (def- blank-p ((b i64)) -> bool (or (fx= b 32) (and (fx>= b 9) (fx<= b 13))))
+
+  ;; True iff s[i..end) without surrounding whitespace is "jwt" or "application/jwt" in any case.
+  (def- jwt-type-range-p ((s str) (i i64) (end i64)) -> bool
+    (cond ((fx>= i end) nil)
+          ((blank-p (byte s i)) (jwt-type-range-p s (fx+ i 1) end))
+          ((blank-p (byte s (fx- end 1))) (jwt-type-range-p s i (fx- end 1)))
+          (t (or (ascii-ci-eq-p s i end "jwt" 0) (ascii-ci-eq-p s i end "application/jwt" 0)))))
+
+  ;; True iff cty declares the payload to be another JWT (RFC 7519 5.2), which a function returning claims must not read as claims. Media type parameters after ";" do not matter.
+  (def jose-nested-cty-p ((cty str)) -> bool
+    (let ((semi (bytes-find-byte cty 0 59)))
+      (jwt-type-range-p cty 0 (if (fx< semi 0) (len cty) semi))))
+
+  ;; The one JOSE header policy behind every verifier here and in web.auth; returns (alg . kid) for alg in allowed-algs.
+  ;; Every caller returns claims, so cty JWT is refused. Other parameters are ignored (RFC 7515 4), JWE names included: a real JWE has five segments and an alg no caller allows.
+  ;; Size and nesting are bounded here, before parsing, because callers outside this module may pass unbounded text.
+  ;; kid is only type-checked: single-key callers never use it, and jwks-verify-sig checks its syntax before any lookup.
+  (def jose-header-check ((encoded str) (allowed-algs (list str))) -> (res/Result (pair str (? str)) str)
+    (if (fx> (len encoded) (byte-limit)) (bad "JOSE header exceeds byte limit")
+      (match (crypto/base64url-nopad-decode encoded)
+        ((res/Err _) (bad "invalid JOSE header encoding"))
+        ((res/Ok text)
+         (let* ((parsed (json/parse-unique-capped text 60)) (hdr (cdr parsed)))
+           (cond
+             ((not (and (car parsed) (mapp hdr))) (bad "invalid JOSE header JSON"))
+             ((not (stringp (get hdr "alg"))) (bad "missing or invalid JOSE alg"))
+             ((jose-forbidden-hdr-p hdr) (bad "unsupported or untrusted JOSE header parameter"))
+             ((not (jose-str-or-absent-p hdr "kid")) (bad "invalid JOSE kid"))
+             ((not (jose-str-or-absent-p hdr "typ")) (bad "invalid JOSE typ"))
+             ((not (jose-str-or-absent-p hdr "cty")) (bad "invalid JOSE cty"))
+             ((and (has hdr "cty") (jose-nested-cty-p (wa-narrow (get hdr "cty")))) (bad "nested JWT is not supported"))
+             ((not (alg-in-list-p allowed-algs (wa-narrow (get hdr "alg")))) (bad "JOSE algorithm not allowed"))
+             ((not (jose-checked-p text)) (bad "invalid JOSE header JSON"))
+             (t (res/Ok (cons (wa-narrow (get hdr "alg")) (if (has hdr "kid") (wa-narrow (get hdr "kid")) nil))))))))))
+
+  ;; Accept the header this module signs by in-place prefix comparison without allocating; every other header goes through jose-header-check pinned to algorithm.
   (def- jwt-header-slice-p ((token str) (d1 i64) (algorithm str)) -> bool
     (let ((expected (jwt-header-b64 algorithm)))
       (or (and (fx= d1 (len expected)) (string-eq-at token 0 expected))
-          (match (crypto/base64url-nopad-decode (sub token 0 d1))
-            ((res/Err _e) nil)
-            ((res/Ok text)
-             (let* ((parsed (json/parse-unique text)) (hdr (cdr parsed)))
-               (and (car parsed) (mapp hdr) (equal (get hdr "alg") algorithm)
-                    (not (jose-forbidden-hdr-p hdr))
-                    (let ((rk (get hdr "kid")))
-                      (or (null rk) (and (stringp rk) (jwks/jwks-kid-valid-p (wa-narrow rk)))))
-                    (let ((rt (get hdr "typ")))
-                      (or (null rt) (and (stringp rt) (jose-typ-ok-p (wa-narrow rt)))))
-                    (let ((rc (get hdr "cty")))
-                      (or (null rc) (and (stringp rc) (jose-cty-ok-p (wa-narrow rc))))))))))))
+          (res/ok-p (jose-header-check (sub token 0 d1) (list algorithm))))))
 
   ;; Decode claims only after authentication, then apply caller policy.
   (def- jwt-claims ((encoded str) (opts JwtVerifyOpts)) -> (res/Result str str)
@@ -776,6 +805,12 @@
   ;; Return the count of usable asymmetric signing keys in a parsed JWKS.
   (def jwks-key-count ((ks Jwks)) -> i64 (jwks/jwks-key-count ks))
 
+  ;; Every kid a token can name to select a usable key of a parsed JWKS (refused kids are not among them).
+  (def jwks-usable-kids ((ks Jwks)) -> (list str) (jwks/jwks-usable-kids ks))
+
+  ;; The one kid syntax for every key lookup: 1..256 printable ASCII bytes without space.
+  (def jwks-kid-valid-p ((kid str)) -> bool (jwks/jwks-kid-valid-p kid))
+
   ;; Verify a detached JWS signature against a parsed JWKS and pinned asymmetric algorithm allow-list.
   (def jwks-verify-sig ((ks Jwks) (allowed-algs (list str)) (alg str) (kid (? str))
                         (signing-input str) (sig-bytes str)) -> (res/Result bool str)
@@ -787,39 +822,6 @@
   (def jwks-verifier ((ks Jwks) (allowed-algs (list str)))
     -> (fn (str (? str) str str) (res/Result bool str) !pure)
     (jwks/jwks-verifier ks allowed-algs))
-
-  ;; True iff xs contains exact string x.
-  (def- alg-in-list-p ((xs (list str)) (x str)) -> bool
-    (cond ((null xs) nil) ((equal (car xs) x) t) (t (alg-in-list-p (cdr xs) x))))
-
-  ;; Decode and police an asymmetric JOSE header: requires alg in allowed-algs, valid optional kid/typ/cty, and forbids crit, b64, jku, jwk, x5u, x5c, enc, zip, epk. Returns (alg . kid).
-  (def- jwt-asym-header ((encoded str) (allowed-algs (list str))) -> (res/Result (pair str (? str)) str)
-    (match (crypto/base64url-nopad-decode encoded)
-      ((res/Err _) (bad "invalid JOSE header encoding"))
-      ((res/Ok text)
-       (let* ((parsed (json/parse-unique text)) (hdr (cdr parsed)))
-         (if (not (and (car parsed) (mapp hdr)))
-           (bad "invalid JOSE header JSON")
-           (let ((raw-alg (get hdr "alg"))
-                 (raw-kid (get hdr "kid"))
-                 (raw-typ (get hdr "typ"))
-                 (raw-cty (get hdr "cty")))
-             (cond
-               ((or (null raw-alg) (not (stringp raw-alg))) (bad "missing or invalid JOSE alg"))
-               ((jose-forbidden-hdr-p hdr)
-                (bad "unsupported or untrusted JOSE header parameter"))
-               ((and (not (null raw-kid)) (not (stringp raw-kid))) (bad "invalid JOSE kid"))
-               ((and (not (null raw-typ)) (or (not (stringp raw-typ)) (not (jose-typ-ok-p (wa-narrow raw-typ)))))
-                (bad "invalid JOSE typ"))
-               ((and (not (null raw-cty)) (or (not (stringp raw-cty)) (not (jose-cty-ok-p (wa-narrow raw-cty)))))
-                (bad "invalid JOSE cty"))
-               (t
-                (let ((alg (wa-narrow raw-alg))
-                      (kid (if (not (null raw-kid)) (wa-narrow raw-kid) nil)))
-                  (cond
-                    ((not (alg-in-list-p allowed-algs alg)) (bad "JOSE algorithm not allowed"))
-                    ((and (not (null kid)) (not (jwks/jwks-kid-valid-p kid))) (bad "malformed JOSE kid"))
-                    (t (res/Ok (cons alg kid)))))))))))))
 
   ;; Verify a compact JWT against a parsed JWKS and caller-pinned asymmetric algorithm allow-list. Enforces strict JOSE header checks, authenticates signature before reading claims, and checks opts.
   (def jwt-verify-jwks ((ks Jwks) (allowed-algs (list str)) (token str) (opts JwtVerifyOpts)) -> (res/Result str str)
@@ -837,7 +839,7 @@
            (if (or (fx<= d1 0) (fx<= d2 (fx+ d1 1)) (fx>= (fx+ d2 1) end)
                    (fx>= (bytes-find-byte token (fx+ d2 1) 46) 0))
              (bad "expected three nonempty JWT segments")
-             (match (jwt-asym-header (sub token 0 d1) allowed-algs)
+             (match (jose-header-check (sub token 0 d1) allowed-algs)
                ((res/Err e) (res/Err e))
                ((res/Ok ak)
                 (match (crypto/base64url-nopad-decode (sub token (fx+ d2 1) end))
@@ -884,7 +886,7 @@
         (if (or (fx<= d1 0) (fx<= d2 (fx+ d1 1)) (fx>= (fx+ d2 1) end)
                 (fx>= (bytes-find-byte token (fx+ d2 1) 46) 0))
           (bad "expected three nonempty JWT segments")
-          (match (jwt-asym-header (sub token 0 d1) (list alg))
+          (match (jose-header-check (sub token 0 d1) (list alg))
             ((res/Err e) (res/Err e))
             ((res/Ok _)
              (match (crypto/base64url-nopad-decode (sub token (fx+ d2 1) end))
