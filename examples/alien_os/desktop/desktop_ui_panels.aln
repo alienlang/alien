@@ -142,14 +142,15 @@
         (vec "button" (map "type" "button" "cls" "lab-btn lab-btn-primary wl-run-all-btn" "text" "Run All 8 Scenarios (v3+v4)" "ref" "all" "act" (vec "all"))))
       (vec "div" (map "cls" "wl-lab-host" "ref" "lab"))))
 
-  ;; Wireless scenario launcher body.
+  ;; Wireless scenario launcher body (single wrapper div matches .wl-lab-host > div CSS selectors).
   (def wireless-lab-view ((scens (vec any))) -> (vec any)
     (vec
-      (vec "div" (map "text" "Wireless Lab idle (lazy-loads 0-import wireless_lab.wasm on click)" "ref" "status"))
-      (v/elv "div" nil
-        (vec-push (v/rows-map (lambda (s) (vec "button" (map "type" "button" "text" (get s "label") "act" (vec "run" (get s "id") (get s "label"))))) scens)
-                  (vec "button" (map "type" "button" "text" "Latch One-Way RFKILL" "act" (vec "latch")))))
-      (vec "pre" (map "text" "{ \"loaded\": false }" "ref" "out"))))
+      (vec "div" nil
+        (vec "div" (map "text" "Wireless Lab idle (lazy-loads 0-import wireless_lab.wasm on click)" "ref" "status"))
+        (v/elv "div" nil
+          (vec-push (v/rows-map (lambda (s) (vec "button" (map "type" "button" "text" (get s "label") "act" (vec "run" (get s "id") (get s "label"))))) scens)
+                    (vec "button" (map "type" "button" "text" "Latch One-Way RFKILL" "act" (vec "latch")))))
+        (vec "pre" (map "text" "{ \"loaded\": false }" "ref" "out")))))
 
   ;; One spectrum column for a [band index, center frequency] pair.
   (def- band-col ((b any)) -> (vec any)
