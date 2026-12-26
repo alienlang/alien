@@ -135,17 +135,19 @@
              (bkt (meta-bkt (wref w off))))
         (i64-vec-set w off (pack-meta bkt new-ht)))))
 
-  ;; Compute target bucket index (0..160) for exp across the 5 wheel levels + overflow branchlessly via i64-clz.
+  ;; Compute target bucket index (0..160) for exp across the 5 wheel levels + overflow (fast L0/L1, i64-clz for L2..L4).
   (def- bucket-for ((cur i64) (exp i64)) -> i64
     (cond
       ((fx<= exp cur) (fxand (fx+ cur 1) 31))
       ((and (fx< cur 0) (fx> exp (fx+ 1152921504606846975 cur))) (w-bkt-ovf))
       (t
        (let ((d (fx- exp cur)))
-         (if (fx>= d 33554432)
-           (w-bkt-ovf)
-           (let ((lvl (fxshr (fx* (fx- 63 (i64-clz d)) 52) 8)))
-             (fxor (fxshl lvl 5) (fxand (fxshr exp (fx* lvl 5)) 31))))))))
+         (cond
+           ((fx< d 32) (fxand exp 31))
+           ((fx< d 1024) (fxor 32 (fxand (fxshr exp 5) 31)))
+           ((fx>= d 33554432) (w-bkt-ovf))
+           (t (let ((lvl (fxshr (fx* (fx- 63 (i64-clz d)) 52) 8)))
+                (fxor (fxshl lvl 5) (fxand (fxshr exp (fx* lvl 5)) 31)))))))))
 
   ;; Copy n words from src into dst in place (canonical counted loop: SIMD-vectorized on x86-64 and compact on Wasm32!).
   (def- copy-words ((dst !i64-vec) (src &i64-vec) (i i64) (n i64)) -> !i64-vec
@@ -161,7 +163,7 @@
                ((nw !i64-vec) (copy-words (i64-vec-make (fx+ (w-off-pool) (fxshl ncap 2)) 0) w 0 old-words)))
           (i64-vec-set nw (w-off-pcap) ncap)))))
 
-  ;; Link node nid at the head of bucket bkt and mark its level occupancy bitmap bit (high-offset-first BCE).
+  ;; Link node nid at head of bucket bkt and mark its level occupancy bitmap bit (high-offset-first BCE; compact Wasm32).
   (def- wheel-link ((w !i64-vec) (nid i64) (bkt i64) (ht i64) (exp i64)) -> !i64-vec
     (let* ((b-off (fx+ (w-off-buckets) bkt))
            (old-head (wref w b-off))
@@ -176,9 +178,8 @@
            ((w3 !i64-vec) (i64-vec-set w2 b-off nid)))
       (if (and (fx< bkt (w-bkt-ovf)) (fx< old-head 0))
         (let* ((bm-off (fx+ (w-off-bm0) (fxshr bkt 5)))
-               (bit (fxshl 1 (fxand bkt 31)))
-               (old-bm (wref w3 bm-off)))
-          (i64-vec-set w3 bm-off (fxor old-bm bit)))
+               (bit (fxshl 1 (fxand bkt 31))))
+          (i64-vec-set w3 bm-off (fxor (wref w3 bm-off) bit)))
         w3)))
 
   ;; Unlink node nid from its current bucket in O(1), clearing the bitmap bit if the bucket empties (high-offset BCE).
@@ -207,11 +208,8 @@
 
   ;; Push detached node nid onto the freelist (high-offset-first BCE).
   (def- wheel-free-node ((w !i64-vec) (nid i64)) -> !i64-vec
-    (let* ((fh (wref w (w-off-free)))
-           (nb (node-base nid)))
-      (i64-vec-set (i64-vec-set (i64-vec-set w (fx+ nb 3) (pack-meta (w-bkt-none) -1))
-                                (fx+ nb 2) fh)
-                   (w-off-free) nid)))
+    (let* ((fh (wref w (w-off-free))) (nb (node-base nid)))
+      (i64-vec-set (i64-vec-set (i64-vec-set w (fx+ nb 3) (pack-meta (w-bkt-none) -1)) (fx+ nb 2) fh) (w-off-free) nid)))
 
   ;; Unlink a pending expired node nid from the doubly-linked W-EXP-HEAD list in O(1) (high-offset-first BCE + unboxed wref).
   (def- wheel-unlink-exp ((w !i64-vec) (nid i64)) -> !i64-vec
@@ -229,7 +227,7 @@
       (i64-vec-set (i64-vec-set w2 (fx+ nb 3) (pack-meta (w-bkt-none) (meta-ht meta)))
                    (w-off-exp-cnt) (if (fx> ec 0) (fx- ec 1) 0))))
 
-  ;; Allocate a node id from freelist or bump pointer, link into bkt, increment live, and store nid in W-RET0 (0 ret0 reload!).
+  ;; Allocate a node id from freelist or bump pointer, link into bkt, increment live, and store nid in W-RET0.
   (def- wheel-alloc-link ((w !i64-vec) (bkt i64) (ht i64) (exp i64)) -> !i64-vec
     (let* ((fh (wref w (w-off-free)))
            (nid (if (fx>= fh 0) fh (wref w (w-off-plen))))
@@ -242,7 +240,7 @@
            (live (wref w2 (w-off-live))))
       (i64-vec-set (i64-vec-set w2 (w-off-ret0) nid) (w-off-live) (fx+ live 1))))
 
-  ;; Schedule or refresh a TTL for ht-slot; returns new/reused nid in wheel-ret0 (fast path for new old-nid < 0 & same-bucket).
+  ;; Schedule or refresh a TTL for ht-slot; returns new/reused nid in wheel-ret0 (skips meta store on same-bucket same-ht refresh).
   (def wheel-schedule ((w !i64-vec) (old-nid i64) (ht i64) (exp i64)) -> !i64-vec
     (let* ((cur (wref w (w-off-cur)))
            (bkt (bucket-for cur exp)))
@@ -253,8 +251,10 @@
                       (w-bkt-none))))
           (cond
             ((fx= obkt bkt)
-             (let ((nb (node-base old-nid)))
-               (i64-vec-set (i64-vec-set (i64-vec-set w (fx+ nb 3) (pack-meta bkt ht)) nb exp) (w-off-ret0) old-nid)))
+             (let* ((nb (node-base old-nid))
+                    (pm (pack-meta bkt ht))
+                    ((w1 !i64-vec) (if (fx= (wref w (fx+ nb 3)) pm) w (i64-vec-set w (fx+ nb 3) pm))))
+               (i64-vec-set (i64-vec-set w1 nb exp) (w-off-ret0) old-nid)))
             ((fx< obkt 161)
              (let* (((w1 !i64-vec) (wheel-unlink w old-nid))
                     ((w2 !i64-vec) (wheel-link w1 old-nid bkt ht exp)))
@@ -303,8 +303,17 @@
                  ((w1b !i64-vec) (if (fx>= eh 0) (i64-vec-set w1 (fx+ (node-base eh) 1) nid) w1)))
             (drain-chain-loop w1b nxt now nid (fx+ ec 1) (if (fx> live 0) (fx- live 1) 0)))
           (let* ((bkt (bucket-for now exp))
-                 ((w1 !i64-vec) (wheel-link w nid bkt ht exp)))
-            (drain-chain-loop w1 nxt now eh ec live))))))
+                 (b-off (fx+ (w-off-buckets) bkt)) (oh (wref w b-off))
+                 ((w1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set w (fx+ nb 3) (pack-meta bkt ht))
+                                                          (fx+ nb 2) oh)
+                                             (fx+ nb 1) -1))
+                 ((w2 !i64-vec) (if (fx>= oh 0) (i64-vec-set w1 (fx+ (node-base oh) 1) nid) w1))
+                 ((w3 !i64-vec) (i64-vec-set w2 b-off nid))
+                 ((w4 !i64-vec) (if (and (fx< bkt (w-bkt-ovf)) (fx< oh 0))
+                                  (let ((bm-off (fx+ (w-off-bm0) (fxshr bkt 5))))
+                                    (i64-vec-set w3 bm-off (fxor (wref w3 bm-off) (fxshl 1 (fxand bkt 31)))))
+                                  w3)))
+            (drain-chain-loop w4 nxt now eh ec live))))))
 
   ;; Walk a detached bucket chain: queue exp <= now nodes on doubly-linked W-EXP-HEAD and re-insert survivors at now (high-offset BCE).
   (def- drain-chain ((w !i64-vec) (nid i64) (now i64)) -> !i64-vec
@@ -353,13 +362,21 @@
           w
           (drain-chain (i64-vec-set w b-off -1) head now)))))
 
-  ;; Advance the timing wheel to now, queuing all due entries onto W-EXP-HEAD (1-tick L0 bit-test fast path!).
+  ;; Cold multi-level / rollover advance helper (keeps wheel-advance 1-tick fast path tiny, spill-free & inlineable!).
+  (def- wheel-advance-slow ((w !i64-vec) (cur i64) (now i64)) -> !i64-vec
+    (let (((w0 !i64-vec) (sweep-level w 0 cur now)))
+      (if (fx= (fxshr cur 5) (fxshr now 5)) (i64-vec-set w0 (w-off-cur) now)
+        (let (((w1 !i64-vec) (sweep-level w0 1 cur now)))
+          (if (fx= (fxshr cur 10) (fxshr now 10)) (i64-vec-set w1 (w-off-cur) now)
+            (i64-vec-set (sweep-overflow (sweep-level (sweep-level (sweep-level w1 2 cur now) 3 cur now) 4 cur now) cur now)
+              (w-off-cur) now))))))
+
+  ;; Advance the timing wheel to now, queuing all due entries onto W-EXP-HEAD (tiny 1-tick L0 fast path; cold rollover split out!).
   (def wheel-advance ((w !i64-vec) (now i64)) -> !i64-vec
     (let ((cur (wref w (w-off-cur))))
       (cond
         ((fx<= now cur) w)
-        ((fx= (wref w (w-off-live)) 0) (i64-vec-set w (w-off-cur) now))
-        ((and (fx= now (fx+ cur 1)) (fx= (fxshr cur 5) (fxshr now 5)))
+        ((and (fx= now (fx+ cur 1)) (not (fx= (fxand now 31) 0)))
          (let* ((bit-idx (fxand now 31)) (bit (fxshl 1 bit-idx)) (bm (wref w (w-off-bm0))))
            (if (fx= (fxand bm bit) 0)
              (i64-vec-set w (w-off-cur) now)
@@ -367,30 +384,18 @@
                     ((w1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set w b-off -1) (w-off-bm0) (fxand bm (fxxor 4294967295 bit)))
                                      (w-off-cur) now)))
                (drain-chain w1 head now)))))
-        (t
-         (let (((w0 !i64-vec) (sweep-level w 0 cur now)))
-           (if (fx= (fxshr cur 5) (fxshr now 5))
-             (i64-vec-set w0 (w-off-cur) now)
-             (let (((w1 !i64-vec) (sweep-level w0 1 cur now)))
-               (if (fx= (fxshr cur 10) (fxshr now 10))
-                 (i64-vec-set w1 (w-off-cur) now)
-                 (let* (((w2 !i64-vec) (sweep-level w1 2 cur now))
-                        ((w3 !i64-vec) (sweep-level w2 3 cur now))
-                        ((w4 !i64-vec) (sweep-level w3 4 cur now))
-                        ((w5 !i64-vec) (sweep-overflow w4 cur now)))
-                   (i64-vec-set w5 (w-off-cur) now))))))))))
+        ((fx= (wref w (w-off-live)) 0) (i64-vec-set w (w-off-cur) now))
+        (t (wheel-advance-slow w cur now)))))
 
-  ;; Pop one expired node from W-EXP-HEAD, free it, and return (ht-slot in ret0, nid in ret1; -1 when empty; high-offset BCE).
+  ;; Pop one expired node from W-EXP-HEAD, free it, and return (ht-slot in ret0, nid in ret1; -1 when empty; straight-line BCE!).
   (def wheel-pop-expired ((w !i64-vec)) -> !i64-vec
-    (let* ((ec (wref w (w-off-exp-cnt)))
-           (eh (wref w (w-off-exp-head))))
+    (let ((ec (wref w (w-off-exp-cnt))) (eh (wref w (w-off-exp-head))))
       (if (fx< eh 0)
         (i64-vec-set (i64-vec-set w (w-off-ret1) -1) (w-off-ret0) -1)
-        (let* ((nb (node-base eh))
-               (ht (meta-ht (wref w (fx+ nb 3))))
-               (nxt (wref w (fx+ nb 2)))
-               ((w0 !i64-vec) (if (fx>= nxt 0) (i64-vec-set w (fx+ (node-base nxt) 1) -1) w))
-               ((w1 !i64-vec) (i64-vec-set (i64-vec-set w0 (w-off-exp-cnt) (if (fx> ec 0) (fx- ec 1) 0))
-                                           (w-off-exp-head) nxt))
-               ((w2 !i64-vec) (wheel-free-node w1 eh)))
-          (i64-vec-set (i64-vec-set w2 (w-off-ret1) eh) (w-off-ret0) ht))))))
+        (let* ((nb (node-base eh)) (ht (meta-ht (wref w (fx+ nb 3)))) (nxt (wref w (fx+ nb 2))) (fh (wref w (w-off-free)))
+               ((w1 !i64-vec)
+                (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set
+                  (i64-vec-set w (fx+ nb 3) (pack-meta (w-bkt-none) -1)) (fx+ nb 2) fh)
+                  (w-off-exp-cnt) (if (fx> ec 0) (fx- ec 1) 0)) (w-off-exp-head) nxt)
+                  (w-off-ret1) eh) (w-off-ret0) ht) (w-off-free) eh)))
+          (if (fx>= nxt 0) (i64-vec-set w1 (fx+ (node-base nxt) 1) -1) w1))))))

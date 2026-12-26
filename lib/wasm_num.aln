@@ -302,81 +302,47 @@
                (2 (if neg (values 0 0 2147483648) (values 0 4294967295 2147483647)))
                (else (if neg (values 0 0 0) (values 0 4294967295 4294967295)))))))))
 
-  ;; Pure integer zero-alloc ro-fn for i32.trunc[_sat]_f32/f64_s/u (168..171, 208..211): zero f64->int / BigInt calls
-  ;; so run-hot__pwf stays 100% active! Returns u32 [0, 4294967295], or -1 on non-sat NaN/overflow trap.
+  ;; Pure integer zero-alloc ro-fn for i32.trunc[_sat]_f32/f64_s/u (168..171, 208..211): returns u32 or -1 on trap.
   (def f2i32-hot ((op i64) (a i64) (b i64)) -> i64
-    (let* ((src32 (fx= (fxand op 2) 0))
-           (uns (fx= (fxand op 1) 1))
-           (sat (fx>= op 208))
-           (hi (if src32 a b))
-           (neg (fx>= hi 2147483648))
-           (e (if src32 (fxand (fxshr a 23) 255) (fxand (fxshr b 20) 2047)))
-           (bias (if src32 127 1023)))
+    (let* ((src32 (fx= (fxand op 2) 0)) (uns (fx= (fxand op 1) 1)) (sat (fx>= op 208))
+           (hi (if src32 a b)) (neg (fx>= hi 2147483648))
+           (e (if src32 (fxand (fxshr a 23) 255) (fxand (fxshr b 20) 2047))) (bias (if src32 127 1023)))
       (cond
         ((fx< e bias) 0)
         ((fx<= e (fx+ bias 31))
          (let ((mag (if src32
-                      (let ((sig (fxor 8388608 (fxand a 8388607))))
-                        (if (fx<= e 150) (fxshr sig (fx- 150 e)) (fxshl sig (fx- e 150))))
+                      (let ((sig (fxor 8388608 (fxand a 8388607)))) (if (fx<= e 150) (fxshr sig (fx- 150 e)) (fxshl sig (fx- e 150))))
                       (fxshr (fxor 4503599627370496 (fxor (fxshl (fxand b 1048575) 32) a)) (fx- 1075 e)))))
            (cond
-             (uns
-              (cond
-                ((not neg) mag)
-                (sat 0)
-                (t -1)))
-             ((not neg)
-              (cond
-                ((fx<= mag 2147483647) mag)
-                (sat 2147483647)
-                (t -1)))
+             (uns (cond ((not neg) mag) (sat 0) (t -1)))
+             ((not neg) (cond ((fx<= mag 2147483647) mag) (sat 2147483647) (t -1)))
              ((fx<= mag 2147483648) (fxand (fx- 0 mag) 4294967295))
-             (sat 2147483648)
-             (t -1))))
-        ((and (fx= e (if src32 255 2047))
-              (not (fx= (if src32 (fxand a 8388607) (fxor (fxand b 1048575) a)) 0)))
-         (if sat 0 -1))
-        ((not sat) -1)
-        (uns (if neg 0 4294967295))
-        (t (if neg 2147483648 2147483647)))))
+             (sat 2147483648) (t -1))))
+        ((and (fx= e (if src32 255 2047)) (not (fx= (if src32 (fxand a 8388607) (fxor (fxand b 1048575) a)) 0))) (if sat 0 -1))
+        ((not sat) -1) (uns (if neg 0 4294967295)) (t (if neg 2147483648 2147483647)))))
 
-  ;; Pure integer single-return zero-alloc ro-fn for ALL 2^32 f32 / 2^64 f64 -> i64/u64 trunc[_sat] (174..177, 212..215):
-  ;; preserves run-hot__pwf and never touches XMM on sNaN/overflow (FE_INVALID safe).
-  ;; Encoding: tag bit 0 == 0 -> exact 60-bit signed v = r >> 1 (for ex <= 58);
-  ;;           tag bit 0 == 1 -> exact shifted v = (r >> 1) << 7 (for 59 <= ex <= 63, where low 7 bits are always 0!);
-  ;;           sentinel: -2^60 (-1152921504606846976) = cold fallback (trap or saturating overflow clamp).
+  ;; Pure integer single-return zero-alloc ro-fn for f32/f64 -> i64/u64 trunc[_sat] (174..177, 212..215); FE_INVALID safe.
   (def f2i64-hot ((op i64) (a i64) (b i64)) -> i64
     (let* ((src32 (or (fx= op 174) (fx= op 175) (fx= op 212) (fx= op 213))) (uns (fx= (fxand op 1) 1)) (sat (fx>= op 212))
            (hi (if src32 a b)) (neg (fx>= hi 2147483648))
-           (e (if src32 (fxand (fxshr a 23) 255) (fxand (fxshr b 20) 2047)))
-           (bias (if src32 127 1023)))
+           (e (if src32 (fxand (fxshr a 23) 255) (fxand (fxshr b 20) 2047))) (bias (if src32 127 1023)))
       (cond
         ((fx< e bias) 0)
         ((fx<= e (fx+ bias 58))
          (let* ((ex (fx- e bias))
-                (mag (if src32
-                       (let ((sig (fxor 8388608 (fxand a 8388607))))
-                         (if (fx<= ex 23) (fxshr sig (fx- 23 ex)) (fxshl sig (fx- ex 23))))
+                (mag (if src32 (let ((sig (fxor 8388608 (fxand a 8388607)))) (if (fx<= ex 23) (fxshr sig (fx- 23 ex)) (fxshl sig (fx- ex 23))))
                        (let ((sig (fxor 4503599627370496 (fxor (fxshl (fxand b 1048575) 32) a))))
                          (if (fx<= ex 52) (fxshr sig (fx- 52 ex)) (fxshl sig (fx- ex 52)))))))
-           (cond
-             ((not neg) (fxshl mag 1))
-             ((not uns) (fxshl (fx- 0 mag) 1))
-             (sat 0)
-             (t -1152921504606846976))))
+           (cond ((not neg) (fxshl mag 1)) ((not uns) (fxshl (fx- 0 mag) 1)) (sat 0) (t -1152921504606846976))))
         ((fx<= e (fx+ bias 63))
          (let* ((ex (fx- e bias))
-                (q (if src32
-                     (fxshl (fxor 8388608 (fxand a 8388607)) (fx- ex 30))
+                (q (if src32 (fxshl (fxor 8388608 (fxand a 8388607)) (fx- ex 30))
                      (fxshl (fxor 4503599627370496 (fxor (fxshl (fxand b 1048575) 32) a)) (fx- ex 59)))))
-           (cond
-             (uns (cond ((not neg) (fxor (fxshl q 1) 1)) (sat 0) (t -1152921504606846976)))
-             ((not neg) (if (fx< ex 63) (fxor (fxshl q 1) 1) -1152921504606846976))
-             ((or (fx< ex 63) (fx= q 72057594037927936)) (fxor (fxshl (fx- 0 q) 1) 1))
-             (sat -144115188075855871)
-             (t -1152921504606846976))))
-        ((and sat (fx= e (if src32 255 2047))
-              (not (fx= (if src32 (fxand a 8388607) (fxor (fxand b 1048575) a)) 0))) 0)
+           (cond (uns (cond ((not neg) (fxor (fxshl q 1) 1)) (sat 0) (t -1152921504606846976)))
+                 ((not neg) (if (fx< ex 63) (fxor (fxshl q 1) 1) -1152921504606846976))
+                 ((or (fx< ex 63) (fx= q 72057594037927936)) (fxor (fxshl (fx- 0 q) 1) 1))
+                 (sat -144115188075855871) (t -1152921504606846976))))
+        ((and sat (fx= e (if src32 255 2047)) (not (fx= (if src32 (fxand a 8388607) (fxor (fxand b 1048575) a)) 0))) 0)
         (t -1152921504606846976))))
 
   ;; Pure single-return zero-alloc ro-fn for ALL 64-bit i64/u64 -> f32/f64 conversions (180, 181, 185, 186):
@@ -529,25 +495,19 @@
   (def f64-binop ((tab f64-vec) (op i64) (al i64) (ah i64) (bl i64) (bh i64)) -> (values i64 i64)
     (cond
       ((fx<= op 163)
-       (let* ((x (bits->f64 (u64-or al (u64-shl ah 32))))
-              (y (bits->f64 (u64-or bl (u64-shl bh 32))))
+       (let* ((x (bits->f64 (u64-or al (u64-shl ah 32)))) (y (bits->f64 (u64-or bl (u64-shl bh 32))))
               (r (case op (160 (f64+ x y)) (161 (f64- x y)) (162 (f64* x y)) (else (f64/ x y)))))
          (cond
-           ((f64= r r)
-            (let* ((u (f64->bits r)) (rl (u64-and u 4294967295)) (rh (u64-shr u 32)))
-              (values (if (fixnump rl) rl 0) (if (fixnump rh) rh 0))))
+           ((f64= r r) (let* ((u (f64->bits r)) (rl (u64-and u 4294967295)) (rh (u64-shr u 32)))
+                         (values (if (fixnump rl) rl 0) (if (fixnump rh) rh 0))))
            ((nan64 al ah) (values al (fxor ah 524288)))
            ((nan64 bl bh) (values bl (fxor bh 524288)))
            (t (values 0 2146959360)))))
       ((fx= op 166) (values al (fxor (fxand ah 2147483647) (fxand bh 2147483648))))
       ((nan64 al ah) (values al (fxor ah 524288)))
       ((nan64 bl bh) (values bl (fxor bh 524288)))
-      (t (let ((k (f64-minmax-pick op al ah bl bh)))
-           (case k
-             (0 (values al ah))
-             (1 (values bl bh))
-             (2 (values 0 0))
-             (else (values 0 2147483648)))))))
+      (t (case (f64-minmax-pick op al ah bl bh)
+           (0 (values al ah)) (1 (values bl bh)) (2 (values 0 0)) (else (values 0 2147483648))))))
 
   ;; f32 binary operator (0x92..0x98) on bits via inline hardware f32 bitcasts (assumes default IEEE-754 RN-even;
   ;; NaN operands are quieted via integer bit-ops before widening so guest sNaN never traps under FE_INVALID).
@@ -666,80 +626,85 @@
     (if (fx>= i nw) mem
       (copy-words-canon (i32-vec-set mem (fx+ di i) (i32-vec-ref mem (fx+ si i))) di si (fx+ i 1) nw)))
 
-  ;; Unaligned 16B/4B-per-iter shifted word copy upward inside !i32-vec (d 4-byte aligned, s%4 in 1..3, di <= si or disjoint).
-  (def- copy-words-shift ((mem !i32-vec) (di i64) (si i64) (bsh i64) (rsh i64) (prev i64) (nw i64)) -> !i32-vec
+  ;; Copies nw aligned 4-byte words downward from si down to di (4x unrolled for overlapping co-aligned copy-down).
+  (def- copy-words-down ((mem !i32-vec) (di i64) (si i64) (nw i64)) -> !i32-vec
     (cond
       ((fx>= nw 4)
-       (let* ((c4 (fxand (i32-vec-ref mem (fx+ si 4)) 4294967295)) (c3 (fxand (i32-vec-ref mem (fx+ si 3)) 4294967295))
-              (c2 (fxand (i32-vec-ref mem (fx+ si 2)) 4294967295)) (c1 (fxand (i32-vec-ref mem (fx+ si 1)) 4294967295))
-              (w0 (fxshr (fxshl (fxor (fxshr prev bsh) (fxshl c1 rsh)) 29) 29))
-              (w1 (fxshr (fxshl (fxor (fxshr c1 bsh) (fxshl c2 rsh)) 29) 29))
-              (w2 (fxshr (fxshl (fxor (fxshr c2 bsh) (fxshl c3 rsh)) 29) 29))
-              (w3 (fxshr (fxshl (fxor (fxshr c3 bsh) (fxshl c4 rsh)) 29) 29)))
-         (copy-words-shift (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set mem (fx+ di 3) w3) (fx+ di 2) w2) (fx+ di 1) w1) di w0)
-           (fx+ di 4) (fx+ si 4) bsh rsh c4 (fx- nw 4))))
-      ((fx> nw 0)
-       (let* ((c1 (fxand (i32-vec-ref mem (fx+ si 1)) 4294967295))
-              (w0 (fxshr (fxshl (fxor (fxshr prev bsh) (fxshl c1 rsh)) 29) 29)))
-         (copy-words-shift (i32-vec-set mem di w0) (fx+ di 1) (fx+ si 1) bsh rsh c1 (fx- nw 1))))
-      (t mem)))
+       (let ((w0 (i32-vec-ref mem si)) (w1 (i32-vec-ref mem (fx- si 1)))
+             (w2 (i32-vec-ref mem (fx- si 2))) (w3 (i32-vec-ref mem (fx- si 3))))
+         (copy-words-down (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set mem di w0) (fx- di 1) w1) (fx- di 2) w2) (fx- di 3) w3)
+           (fx- di 4) (fx- si 4) (fx- nw 4))))
+      ((fx<= nw 0) mem)
+      (t (copy-words-down (i32-vec-set mem di (i32-vec-ref mem si)) (fx- di 1) (fx- si 1) (fx- nw 1)))))
 
-  ;; Unaligned 8B/4B-per-iter shifted word copy downward for overlapping copy-down ((d+n)%4==0, (s+n)%4 in 1..3, di >= si).
-  (def- copy-words-down-shift ((mem !i32-vec) (di i64) (si i64) (bsh i64) (rsh i64) (hi i64) (nw i64)) -> !i32-vec
+  ;; Generates a 5-param compile-time constant-shift 4x counted unaligned word copy loop (lives in macro-free wasm_num!).
+  (defmacro def-shift4 (nm dir bsh rsh)
+    (let ((op (if (fx= dir 0) 'fx+ 'fx-)))
+      `(def- ,nm ((mem !i32-vec) (di i64) (si i64) (i i64) (nw i64)) -> !i32-vec
+         (if (fx>= i nw) mem
+           (let* ((s (,op si i)) (d (,op di i)) (c0 (fxand (i32-vec-ref mem s) 4294967295))
+                  (c1 (fxand (i32-vec-ref mem (,op s 1)) 4294967295)) (c2 (fxand (i32-vec-ref mem (,op s 2)) 4294967295))
+                  (c3 (fxand (i32-vec-ref mem (,op s 3)) 4294967295)) (c4 (fxand (i32-vec-ref mem (,op s 4)) 4294967295)))
+             (,nm ,(if (fx= dir 0)
+                     `(i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set mem
+                        (fx+ d 3) (fxshr (fxshl (fxor (fxshr c3 ,bsh) (fxshl c4 ,rsh)) 29) 29))
+                        (fx+ d 2) (fxshr (fxshl (fxor (fxshr c2 ,bsh) (fxshl c3 ,rsh)) 29) 29))
+                        (fx+ d 1) (fxshr (fxshl (fxor (fxshr c1 ,bsh) (fxshl c2 ,rsh)) 29) 29))
+                        d (fxshr (fxshl (fxor (fxshr c0 ,bsh) (fxshl c1 ,rsh)) 29) 29))
+                     `(i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set mem
+                        d (fxshr (fxshl (fxor (fxshr c1 ,bsh) (fxshl c0 ,rsh)) 29) 29))
+                        (fx- d 1) (fxshr (fxshl (fxor (fxshr c2 ,bsh) (fxshl c1 ,rsh)) 29) 29))
+                        (fx- d 2) (fxshr (fxshl (fxor (fxshr c3 ,bsh) (fxshl c2 ,rsh)) 29) 29))
+                        (fx- d 3) (fxshr (fxshl (fxor (fxshr c4 ,bsh) (fxshl c3 ,rsh)) 29) 29)))
+               di si (fx+ i 4) nw))))))
+  (def-shift4 su4-8 0 8 24) (def-shift4 su4-16 0 16 16) (def-shift4 su4-24 0 24 8)
+  (def-shift4 sd4-8 1 8 24) (def-shift4 sd4-16 1 16 16) (def-shift4 sd4-24 1 24 8)
+
+  ;; Shifted upward word copy for 4-aligned d and unaligned s (4x constant-shift for >=20B, 1-word shifted tail for 8..19B).
+  (def- copy-up-shift ((mem !i32-vec) (d i64) (s i64) (n i64)) -> !i32-vec
     (cond
-      ((fx>= nw 2)
-       (let* ((lo1 (fxand (i32-vec-ref mem (fx- si 1)) 4294967295))
-              (lo2 (fxand (i32-vec-ref mem (fx- si 2)) 4294967295))
-              (w0 (fxshr (fxshl (fxor (fxshr lo1 bsh) (fxshl hi rsh)) 29) 29))
-              (w1 (fxshr (fxshl (fxor (fxshr lo2 bsh) (fxshl lo1 rsh)) 29) 29)))
-         (copy-words-down-shift (i32-vec-set (i32-vec-set mem di w0) (fx- di 1) w1)
-           (fx- di 2) (fx- si 2) bsh rsh lo2 (fx- nw 2))))
-      ((fx> nw 0)
-       (let* ((lo (fxand (i32-vec-ref mem (fx- si 1)) 4294967295))
-              (w (fxshr (fxshl (fxor (fxshr lo bsh) (fxshl hi rsh)) 29) 29)))
-         (i32-vec-set mem di w)))
-      (t mem)))
+      ((fx>= n 20)
+       (let* ((nw (fxand (fxshr (fx- n 4) 2) -4)) (adv (fxshl nw 2)) (di (fxshr d 2)) (si (fxshr s 2))
+              ((m1 !i32-vec) (case (fxand s 3) (1 (su4-8 mem di si 0 nw)) (2 (su4-16 mem di si 0 nw)) (else (su4-24 mem di si 0 nw)))))
+         (copy-up-shift m1 (fx+ d adv) (fx+ s adv) (fx- n adv))))
+      ((fx>= n 8)
+       (let* ((si (fxshr s 2)) (bsh (fxshl (fxand s 3) 3))
+              (w (fxshr (fxshl (fxor (fxshr (fxand (i32-vec-ref mem si) 4294967295) bsh)
+                                     (fxshl (fxand (i32-vec-ref mem (fx+ si 1)) 4294967295) (fx- 32 bsh))) 29) 29)))
+         (copy-up-shift (i32-vec-set mem (fxshr d 2) w) (fx+ d 4) (fx+ s 4) (fx- n 4))))
+      (t (copy-up mem d s n))))
 
-  ;; Copies n bytes from s to d upward (SIMD word loop when co-aligned; shifted word loop when d%4==0 & s%4!=0).
+  ;; Copies n bytes from s to d upward (compact co-aligned SIMD fast path; unaligned delegates to copy-up-shift).
   (def copy-up ((mem !i32-vec) (d i64) (s i64) (n i64)) -> !i32-vec
     (cond
       ((fx<= n 0) mem)
       ((and (fx>= n 4) (fx= (fxand d 3) 0) (fx= (fxand s 3) 0))
-       (let* ((nw (fxshr n 2)) (rem (fxand n 3))
-              ((m1 !i32-vec) (copy-words-canon mem (fxshr d 2) (fxshr s 2) 0 nw)))
+       (let* ((nw (fxshr n 2)) (rem (fxand n 3)) ((m1 !i32-vec) (copy-words-canon mem (fxshr d 2) (fxshr s 2) 0 nw)))
          (if (fx= rem 0) m1 (copy-up m1 (fx+ d (fxshl nw 2)) (fx+ s (fxshl nw 2)) rem))))
-      ((and (fx>= n 8) (fx= (fxand d 3) 0))
-       (let* ((nw (fxshr (fx- n 4) 2)) (adv (fxshl nw 2)) (si (fxshr s 2)) (bsh (fxshl (fxand s 3) 3))
-              (prev (fxand (i32-vec-ref mem si) 4294967295))
-              ((m1 !i32-vec) (copy-words-shift mem (fxshr d 2) si bsh (fx- 32 bsh) prev nw)))
-         (copy-up m1 (fx+ d adv) (fx+ s adv) (fx- n adv))))
-      (t (let* ((b (mem-byte (i32-vec-ref mem (fxshr s 2)) s))
-                (l (i32-vec-ref mem (fxshr d 2))))
+      ((and (fx>= n 8) (fx= (fxand d 3) 0)) (copy-up-shift mem d s n))
+      (t (let* ((b (mem-byte (i32-vec-ref mem (fxshr s 2)) s)) (l (i32-vec-ref mem (fxshr d 2))))
            (copy-up (i32-vec-set mem (fxshr d 2) (wr-lane-lo l b (fxand d 3) 1)) (fx+ d 1) (fx+ s 1) (fx- n 1))))))
 
-  ;; Copies n bytes ending before d+n from those before s+n, downward (delegates >=16B non-overlap to copy-up, shifted word loop for overlap!).
+  ;; Copies n bytes ending before d+n from those before s+n, downward (non-overlap >=16B -> copy-up; 4x aligned / 4x+1w shifted).
   (def copy-down ((mem !i32-vec) (d i64) (s i64) (n i64)) -> !i32-vec
     (cond
       ((fx<= n 0) mem)
-      ((and (fx>= d (fx+ s n)) (fx>= n 16))
-       (copy-up mem d s n))
-      ((and (fx>= n 16) (fx= (fxand (fx+ d n) 3) 0) (fx= (fxand (fx+ s n) 3) 0))
-       (let* ((si (fxshr (fx- (fx+ s n) 16) 2)) (di (fxshr (fx- (fx+ d n) 16) 2))
-              (v3 (i32-vec-ref mem (fx+ si 3))) (v2 (i32-vec-ref mem (fx+ si 2)))
-              (v1 (i32-vec-ref mem (fx+ si 1))) (v0 (i32-vec-ref mem si)))
-         (copy-down (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set mem (fx+ di 3) v3) (fx+ di 2) v2) (fx+ di 1) v1) di v0) d s (fx- n 16))))
+      ((and (fx>= d (fx+ s n)) (fx>= n 16)) (copy-up mem d s n))
       ((and (fx>= n 4) (fx= (fxand (fx+ d n) 3) 0) (fx= (fxand (fx+ s n) 3) 0))
-       (let ((v (i32-vec-ref mem (fxshr (fx- (fx+ s n) 4) 2))))
-         (copy-down (i32-vec-set mem (fxshr (fx- (fx+ d n) 4) 2) v) d s (fx- n 4))))
-      ((and (fx>= n 8) (fx= (fxand (fx+ d n) 3) 0))
-       (let* ((nw (fxshr n 2)) (se (fx+ s n)) (si (fxshr se 2)) (bsh (fxshl (fxand se 3) 3))
-              (hi (fxand (i32-vec-ref mem si) 4294967295))
-              ((m1 !i32-vec) (copy-words-down-shift mem (fx- (fxshr (fx+ d n) 2) 1) si bsh (fx- 32 bsh) hi nw)))
+       (let* ((nw (fxshr n 2))
+              ((m1 !i32-vec) (copy-words-down mem (fx- (fxshr (fx+ d n) 2) 1) (fx- (fxshr (fx+ s n) 2) 1) nw)))
          (copy-down m1 d s (fxand n 3))))
-      (t (let* ((sa (fx- (fx+ s n) 1))
-                (da (fx- (fx+ d n) 1))
-                (b (mem-byte (i32-vec-ref mem (fxshr sa 2)) sa))
-                (l (i32-vec-ref mem (fxshr da 2))))
+      ((and (fx>= n 16) (fx= (fxand (fx+ d n) 3) 0))
+       (let* ((nw (fxand (fxshr n 2) -4)) (se (fx+ s n)) (di (fx- (fxshr (fx+ d n) 2) 1)) (si (fxshr se 2))
+              ((m1 !i32-vec) (case (fxand se 3) (1 (sd4-8 mem di si 0 nw)) (2 (sd4-16 mem di si 0 nw)) (else (sd4-24 mem di si 0 nw)))))
+         (copy-down m1 d s (fx- n (fxshl nw 2)))))
+      ((and (fx>= n 4) (fx= (fxand (fx+ d n) 3) 0))
+       (let* ((se (fx+ s n)) (si (fxshr se 2)) (bsh (fxshl (fxand se 3) 3))
+              (w (fxshr (fxshl (fxor (fxshr (fxand (i32-vec-ref mem (fx- si 1)) 4294967295) bsh)
+                                     (fxshl (fxand (i32-vec-ref mem si) 4294967295) (fx- 32 bsh))) 29) 29)))
+         (copy-down (i32-vec-set mem (fx- (fxshr (fx+ d n) 2) 1) w) d s (fx- n 4))))
+      (t (let* ((sa (fx- (fx+ s n) 1)) (da (fx- (fx+ d n) 1))
+                (b (mem-byte (i32-vec-ref mem (fxshr sa 2)) sa)) (l (i32-vec-ref mem (fxshr da 2))))
            (copy-down (i32-vec-set mem (fxshr da 2) (wr-lane-lo l b (fxand da 3) 1)) d s (fx- n 1))))))
 
   ;; Canonical counted i32-vec fill loop (unlocks AVX-512/AVX2 SIMD auto-vectorization + __pwf zero-COW!).

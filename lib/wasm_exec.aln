@@ -5,7 +5,7 @@
           i32-binop i32-alu! store-word store-word-fast! simple-branch-pc zero-slots-hot!
           put4 cexpr-op st-exit-fn! st-exit! trap-code-msg fused-f64-hot! fused-f32-hot! f64-cvt-binop-hot! f32-cvt-binop-hot!
           f64-chain-hot! f32-chain-hot! f64-binop-hot! f32-binop-hot! hot-fused-at! hot-fused-top!
-          hot-select! hot-br-table! hot-load-op! hot-i64-op! hot-i32-ext! hot-flt-cmp! hot-flt-unop! hot-cvt-ro! hot-ext-ro! hot-mem-step!
+          hot-select! hot-br-table! hot-load-op! hot-i64-fast! hot-i64-op! hot-i32-ext! hot-flt-cmp! hot-flt-unop! hot-cvt-ro! hot-ext-ro! hot-mem-step!
           hot-call-gen! hot-call-ind-gen! hot-ret1-gen! hot-ret-gen! hot-tail-gen!
           hot-op20! hot-op21! hot-op22! hot-op199! hot-op200! hot-op201! hot-op205! hot-op206! hot-op207! hot-op246!
           run-arx-dec-loop! run-mem-load-loop! mem-store-plan run-mem-store-loop! run-fp-dec-loop! run-tail2-loop! run-binrec-self!
@@ -458,37 +458,44 @@
                 (,cont (fx+ ,pc 2) (sput-s (sput-s ,st ,sp (if (fx< v# 0) -1 0)) (fx- ,sp 1) v#) (fx+ ,sp 1) ,f1))
               ,cold-exit))))))
 
-  ;; Inline call-free unboxed u64 i64 cmp/arith/bit/shift/rot/div_u opcodes (81..90, 124..126, 128, 130..138) in run-hot.
+  ;; Direct-arm inline u64 add/sub/mul (124..126) and shl/shr_u (134, 136) for run-hot (0 secondary dispatch, compact block count!).
+  (defmacro hot-i64-fast! (st sp op f1 pc cont is-sh?)
+    (if is-sh?
+      `(let* ((k# (fxand (sref-s ,st (fx- ,sp 2)) 63)) (ah# (sref ,st (fx- ,sp 3))) (al# (sref ,st (fx- ,sp 4)))
+              (au# (u64-or al# (u64-shl ah# 32))) (ru# (if (fx= ,op 134) (u64-shl au# k#) (u64-shr au# k#)))
+              (rl0# (u64-and ru# 4294967295)) (rh0# (u64-shr ru# 32)))
+         (,cont (fx+ ,pc 1) (sput (sput ,st (fx- ,sp 3) (if (fixnump rh0#) rh0# 0)) (fx- ,sp 4) (if (fixnump rl0#) rl0# 0)) (fx- ,sp 2) ,f1))
+      `(let* ((bh# (sref ,st (fx- ,sp 1))) (bl# (sref ,st (fx- ,sp 2))) (ah# (sref ,st (fx- ,sp 3))) (al# (sref ,st (fx- ,sp 4)))
+              (au# (u64-or al# (u64-shl ah# 32))) (bu# (u64-or bl# (u64-shl bh# 32)))
+              (ru# (case ,op (124 (u64+ au# bu#)) (125 (u64- au# bu#)) (else (u64* au# bu#))))
+              (rl0# (u64-and ru# 4294967295)) (rh0# (u64-shr ru# 32)))
+         (,cont (fx+ ,pc 1) (sput (sput ,st (fx- ,sp 3) (if (fixnump rh0#) rh0# 0)) (fx- ,sp 4) (if (fixnump rl0#) rl0# 0)) (fx- ,sp 2) ,f1))))
+
+  ;; Inline call-free unboxed u64 i64 cmp/div_u/and/or/sar/rot opcodes (81..90, 128, 130..132, 135, 137..138) in run-hot.
   (defmacro hot-i64-op! (st sp op f1 pc cont cold-exit)
     `(cond
        ((fx<= ,op 90)
-        (let* ((bh# (sref ,st (fx- ,sp 1))) (bl# (sref ,st (fx- ,sp 2)))
-               (ah# (sref ,st (fx- ,sp 3))) (al# (sref ,st (fx- ,sp 4)))
+        (let* ((bh# (sref ,st (fx- ,sp 1))) (bl# (sref ,st (fx- ,sp 2))) (ah# (sref ,st (fx- ,sp 3))) (al# (sref ,st (fx- ,sp 4)))
                (s# (if (fx= (fxand ,op 1) 1) 2147483648 0))
                (au# (u64-or al# (u64-shl (fxxor ah# s#) 32))) (bu# (u64-or bl# (u64-shl (fxxor bh# s#) 32)))
                (r# (case ,op (81 (u64= au# bu#)) (82 (not (u64= au# bu#))) ((83 84) (u64< au# bu#))
                      ((85 86) (u64> au# bu#)) ((87 88) (u64<= au# bu#)) (else (u64>= au# bu#)))))
           (,cont (fx+ ,pc 1) (sput-s ,st (fx- ,sp 4) (if r# 1 0)) (fx- ,sp 3) ,f1)))
-       ((and (fx>= ,op 131) (fx<= ,op 133))
-        (let* ((bh# (sref-s ,st (fx- ,sp 1))) (bl# (sref-s ,st (fx- ,sp 2)))
-               (ah# (sref-s ,st (fx- ,sp 3))) (al# (sref-s ,st (fx- ,sp 4)))
-               (rh# (case ,op (131 (fxand ah# bh#)) (132 (fxor ah# bh#)) (else (fxxor ah# bh#))))
-               (rl# (case ,op (131 (fxand al# bl#)) (132 (fxor al# bl#)) (else (fxxor al# bl#)))))
+       ((or (fx= ,op 131) (fx= ,op 132))
+        (let* ((bh# (sref-s ,st (fx- ,sp 1))) (bl# (sref-s ,st (fx- ,sp 2))) (ah# (sref-s ,st (fx- ,sp 3))) (al# (sref-s ,st (fx- ,sp 4)))
+               (rh# (if (fx= ,op 131) (fxand ah# bh#) (fxor ah# bh#))) (rl# (if (fx= ,op 131) (fxand al# bl#) (fxor al# bl#))))
           (,cont (fx+ ,pc 1) (sput-s (sput-s ,st (fx- ,sp 3) rh#) (fx- ,sp 4) rl#) (fx- ,sp 2) ,f1)))
        ((or (fx= ,op 128) (fx= ,op 130))
         (let ((bh# (sref ,st (fx- ,sp 1))) (bl# (sref ,st (fx- ,sp 2))))
           (if (and (fx= bl# 0) (fx= bh# 0)) ,cold-exit
             (let* ((ah# (sref ,st (fx- ,sp 3))) (al# (sref ,st (fx- ,sp 4)))
                    (au# (u64-or al# (u64-shl ah# 32))) (bu# (u64-or bl# (u64-shl bh# 32)))
-                   (ru# (if (fx= ,op 128) (u64-div au# bu#) (u64-rem au# bu#)))
-                   (rl0# (u64-and ru# 4294967295)) (rh0# (u64-shr ru# 32)))
+                   (ru# (if (fx= ,op 128) (u64-div au# bu#) (u64-rem au# bu#))) (rl0# (u64-and ru# 4294967295)) (rh0# (u64-shr ru# 32)))
               (,cont (fx+ ,pc 1) (sput (sput ,st (fx- ,sp 3) (if (fixnump rh0#) rh0# 0)) (fx- ,sp 4) (if (fixnump rl0#) rl0# 0)) (fx- ,sp 2) ,f1)))))
        (else
-        (let* ((bh# (sref ,st (fx- ,sp 1))) (bl# (sref ,st (fx- ,sp 2)))
-               (ah# (sref ,st (fx- ,sp 3))) (al# (sref ,st (fx- ,sp 4)))
-               (au# (u64-or al# (u64-shl ah# 32))) (bu# (u64-or bl# (u64-shl bh# 32))) (k# (fxand bl# 63))
-               (ru# (case ,op (124 (u64+ au# bu#)) (125 (u64- au# bu#)) (126 (u64* au# bu#)) (134 (u64-shl au# k#))
-                      (135 (u64-sar au# k#)) (136 (u64-shr au# k#)) (137 (u64-rotl au# k#)) (else (u64-rotr au# k#))))
+        (let* ((k# (fxand (sref-s ,st (fx- ,sp 2)) 63)) (ah# (sref ,st (fx- ,sp 3))) (al# (sref ,st (fx- ,sp 4)))
+               (au# (u64-or al# (u64-shl ah# 32)))
+               (ru# (case ,op (135 (u64-sar au# k#)) (137 (u64-rotl au# k#)) (else (u64-rotr au# k#))))
                (rl0# (u64-and ru# 4294967295)) (rh0# (u64-shr ru# 32)))
           (,cont (fx+ ,pc 1) (sput (sput ,st (fx- ,sp 3) (if (fixnump rh0#) rh0# 0)) (fx- ,sp 4) (if (fixnump rl0#) rl0# 0)) (fx- ,sp 2) ,f1)))))
 
@@ -563,13 +570,11 @@
   (defmacro hot-cvt-ro! (st sp op f1 pc cont cold-exit)
     `(case ,op
        ((174 175 176 177 212 213 214 215)
-        (let* ((src32# (or (fx= ,op 174) (fx= ,op 175) (fx= ,op 212) (fx= ,op 213)))
-               (p0# (fx- ,sp (if src32# 1 2)))
+        (let* ((src32# (or (fx= ,op 174) (fx= ,op 175) (fx= ,op 212) (fx= ,op 213))) (p0# (fx- ,sp (if src32# 1 2)))
                (r# (f2i64-hot ,op (sref ,st p0#) (if src32# 0 (sref ,st (fx- ,sp 1))))))
           (if (fx= r# -1152921504606846976) ,cold-exit
             (let* ((q# (fxshr r# 1)) (sh# (not (fx= (fxand r# 1) 0)))
-                   (rl# (fxand (if sh# (fxshl q# 7) q#) 4294967295))
-                   (rh# (fxand (fxshr q# (if sh# 25 32)) 4294967295)))
+                   (rl# (fxand (if sh# (fxshl q# 7) q#) 4294967295)) (rh# (fxand (fxshr q# (if sh# 25 32)) 4294967295)))
               (,cont (fx+ ,pc 1) (sput (sput ,st (fx+ p0# 1) rh#) p0# rl#) (fx+ p0# 2) ,f1)))))
        (179 (,cont (fx+ ,pc 1) (sput ,st (fx- ,sp 1) (f64->f32-bits (f64 (sref ,st (fx- ,sp 1))))) ,sp ,f1))
        (else
@@ -581,7 +586,7 @@
                                            (fxor (fxshl (fx+ (fxand (fxshr r# 52) 127) 1022) 20) (fxshl (fxshr r# 59) 31))))))
               (,cont (fx+ ,pc 1) (sput (sput ,st (fx- ,sp 1) rh#) (fx- ,sp 2) rl#) ,sp ,f1)))))))
 
-  ;; Pure read-only (0 st-taking calls -> preserves PWF & %r14 code reg!) hot dispatch for div_s/rem_s/clz64/round/minmax/cvt/sext.
+  ;; Pure read-only (0 st-taking calls -> preserves PWF & %r14 code reg!) hot dispatch for div_s/rem_s/clz64/round/minmax/copysign/cvt/sext.
   (defmacro hot-ext-ro! (st sp op f1 pc cont cold-exit)
     `(case ,op
        ((109 111)
@@ -592,11 +597,9 @@
        ((121 122 123)
         (,cont (fx+ ,pc 1) (sput-s (sput-s ,st (fx- ,sp 1) 0) (fx- ,sp 2) (i64-unop-cnt ,op (sref ,st (fx- ,sp 2)) (sref ,st (fx- ,sp 1)))) ,sp ,f1))
        ((127 129)
-        (let ((bh# (sref ,st (fx- ,sp 1))) (bl# (sref ,st (fx- ,sp 2)))
-              (ah# (sref ,st (fx- ,sp 3))) (al# (sref ,st (fx- ,sp 4))))
+        (let ((bh# (sref ,st (fx- ,sp 1))) (bl# (sref ,st (fx- ,sp 2))) (ah# (sref ,st (fx- ,sp 3))) (al# (sref ,st (fx- ,sp 4))))
           (if (or (and (fx= bl# 0) (fx= bh# 0))
-                  (and (fx= ,op 127) (fx= al# 0) (fx= ah# 2147483648) (fx= bl# 4294967295) (fx= bh# 4294967295)))
-            ,cold-exit
+                  (and (fx= ,op 127) (fx= al# 0) (fx= ah# 2147483648) (fx= bl# 4294967295) (fx= bh# 4294967295))) ,cold-exit
             (let* ((au# (u64-or al# (u64-shl ah# 32))) (bu# (u64-or bl# (u64-shl bh# 32)))
                    (na# (fx>= ah# 2147483648)) (nb# (fx>= bh# 2147483648))
                    (ax# (if na# (u64- 0 au#) au#)) (bx# (if nb# (u64- 0 bu#) bu#))
@@ -604,29 +607,28 @@
                    (ru# (if (if (fx= ,op 127) (not (eq na# nb#)) na#) (u64- 0 q0#) q0#))
                    (rl0# (u64-and ru# 4294967295)) (rh0# (u64-shr ru# 32)))
               (,cont (fx+ ,pc 1) (sput (sput ,st (fx- ,sp 3) (if (fixnump rh0#) rh0# 0)) (fx- ,sp 4) (if (fixnump rl0#) rl0# 0)) (fx- ,sp 2) ,f1)))))
+       ((141 142 143 144)
+        (let ((b# (sref ,st (fx- ,sp 1))))
+          (cond ((fx> (fxand b# 2147483647) 2139095040) ,cold-exit)
+                ((fx>= (fxand (fxshr b# 23) 255) 150) (,cont (fx+ ,pc 1) ,st ,sp ,f1))
+                (t (let* ((x# (f32-bits->f64 b#))
+                          (r# (case ,op (141 (f64-ceil x#)) (142 (f64-floor x#)) (143 (f64-trunc x#))
+                                (else (if (f64< x# 0.0) (f64+ (f64- x# 4503599627370496.0) 4503599627370496.0)
+                                        (f64- (f64+ x# 4503599627370496.0) 4503599627370496.0))))))
+                     (,cont (fx+ ,pc 1) (sput ,st (fx- ,sp 1) (if (f64= r# 0.0) (fxand b# 2147483648) (f64->f32-bits r#))) ,sp ,f1))))))
+       ((155 156 157 158)
+        (let ((lo# (sref ,st (fx- ,sp 2))) (hi# (sref ,st (fx- ,sp 1))))
+          (cond ((nan64 lo# hi#) ,cold-exit)
+                ((fx>= (fxand (fxshr hi# 20) 2047) 1075) (,cont (fx+ ,pc 1) ,st ,sp ,f1))
+                (t (let* ((x# (bits->f64 (u64-or lo# (u64-shl hi# 32))))
+                          (r# (case ,op (155 (f64-ceil x#)) (156 (f64-floor x#)) (157 (f64-trunc x#))
+                                (else (if (f64< x# 0.0) (f64+ (f64- x# 4503599627370496.0) 4503599627370496.0)
+                                        (f64- (f64+ x# 4503599627370496.0) 4503599627370496.0))))))
+                     (if (f64= r# 0.0)
+                       (,cont (fx+ ,pc 1) (sput (sput ,st (fx- ,sp 1) (fxand hi# 2147483648)) (fx- ,sp 2) 0) ,sp ,f1)
+                       (let* ((u# (f64->bits r#)) (rl0# (u64-and u# 4294967295)) (rh0# (u64-shr u# 32)))
+                         (,cont (fx+ ,pc 1) (sput (sput ,st (fx- ,sp 1) (if (fixnump rh0#) rh0# 0)) (fx- ,sp 2) (if (fixnump rl0#) rl0# 0)) ,sp ,f1))))))))
        ((150 151) (,cont (fx+ ,pc 1) (sput ,st (fx- ,sp 2) (f32-minmax-bits ,op (sref ,st (fx- ,sp 2)) (sref ,st (fx- ,sp 1)))) (fx- ,sp 1) ,f1))
-       ((152 166)
-        (let ((d# (if (fx= ,op 152) 1 2)))
-          (,cont (fx+ ,pc 1) (sput ,st (fx- ,sp (fx+ d# 1)) (fxor (fxand (sref ,st (fx- ,sp (fx+ d# 1))) 2147483647) (fxand (sref ,st (fx- ,sp 1)) 2147483648))) (fx- ,sp d#) ,f1)))
-       ((141 142 143 144 155 156 157 158)
-        (let* ((f32p# (fx<= ,op 144)) (hi# (sref ,st (fx- ,sp 1))) (lo# (if f32p# 0 (sref ,st (fx- ,sp 2))))
-               (nan# (if f32p# (fx> (fxand hi# 2147483647) 2139095040)
-                       (and (fx= (fxand hi# 2146435072) 2146435072) (not (fx= (fxor (fxand hi# 1048575) lo#) 0)))))
-               (big# (if f32p# (fx>= (fxand (fxshr hi# 23) 255) 150) (fx>= (fxand (fxshr hi# 20) 2047) 1075))))
-          (cond
-            (nan# ,cold-exit)
-            (big# (,cont (fx+ ,pc 1) ,st ,sp ,f1))
-            (t (let* ((x# (if f32p# (f32-bits->f64 hi#) (bits->f64 (u64-or lo# (u64-shl hi# 32)))))
-                      (md# (if f32p# (fx- ,op 141) (fx- ,op 155)))
-                      (r# (case md# (0 (f64-ceil x#)) (1 (f64-floor x#)) (2 (f64-trunc x#))
-                            (else (if (f64< x# 0.0)
-                                    (f64+ (f64- x# 4503599627370496.0) 4503599627370496.0)
-                                    (f64- (f64+ x# 4503599627370496.0) 4503599627370496.0))))))
-                 (cond
-                   (f32p# (,cont (fx+ ,pc 1) (sput ,st (fx- ,sp 1) (if (f64= r# 0.0) (fxand hi# 2147483648) (f64->f32-bits r#))) ,sp ,f1))
-                   ((f64= r# 0.0) (,cont (fx+ ,pc 1) (sput (sput ,st (fx- ,sp 1) (fxand hi# 2147483648)) (fx- ,sp 2) 0) ,sp ,f1))
-                   (t (let* ((u# (f64->bits r#)) (rl0# (u64-and u# 4294967295)) (rh0# (u64-shr u# 32)))
-                        (,cont (fx+ ,pc 1) (sput (sput ,st (fx- ,sp 1) (if (fixnump rh0#) rh0# 0)) (fx- ,sp 2) (if (fixnump rl0#) rl0# 0)) ,sp ,f1)))))))))
        ((164 165)
         (let ((al# (sref ,st (fx- ,sp 4))) (ah# (sref ,st (fx- ,sp 3))) (bl# (sref ,st (fx- ,sp 2))) (bh# (sref ,st (fx- ,sp 1))))
           (if (or (nan64 al# ah#) (nan64 bl# bh#)) ,cold-exit
@@ -635,24 +637,22 @@
                 ((fx= k# 0) (,cont (fx+ ,pc 1) ,st (fx- ,sp 2) ,f1))
                 ((fx= k# 1) (,cont (fx+ ,pc 1) (sput (sput ,st (fx- ,sp 3) bh#) (fx- ,sp 4) bl#) (fx- ,sp 2) ,f1))
                 (t (,cont (fx+ ,pc 1) (sput (sput ,st (fx- ,sp 3) (if (fx= k# 2) 0 2147483648)) (fx- ,sp 4) 0) (fx- ,sp 2) ,f1)))))))
+       ((152 166)
+        (let ((d# (if (fx= ,op 152) 1 2)))
+          (,cont (fx+ ,pc 1) (sput ,st (fx- ,sp (fx+ d# 1)) (fxor (fxand (sref ,st (fx- ,sp (fx+ d# 1))) 2147483647) (fxand (sref ,st (fx- ,sp 1)) 2147483648))) (fx- ,sp d#) ,f1)))
        ((168 169 170 171 208 209 210 211)
-        (let* ((src32# (fx= (fxand ,op 2) 0))
-               (a# (sref ,st (fx- ,sp (if src32# 1 2))))
-               (b# (if src32# 0 (sref ,st (fx- ,sp 1))))
-               (r# (f2i32-hot ,op a# b#)))
-          (if (fx< r# 0) ,cold-exit
-            (,cont (fx+ ,pc 1) (sput ,st (fx- ,sp (if src32# 1 2)) r#) (if src32# ,sp (fx- ,sp 1)) ,f1))))
+        (let* ((src32# (fx= (fxand ,op 2) 0)) (d# (if src32# 1 2))
+               (r# (f2i32-hot ,op (sref ,st (fx- ,sp d#)) (if src32# 0 (sref ,st (fx- ,sp 1))))))
+          (if (fx< r# 0) ,cold-exit (,cont (fx+ ,pc 1) (sput ,st (fx- ,sp d#) r#) (fx- ,sp (fx- d# 1)) ,f1))))
        ((174 175 176 177 179 180 181 185 186 212 213 214 215)
         (hot-cvt-ro! ,st ,sp ,op ,f1 ,pc ,cont ,cold-exit))
-       (184 (let* ((u# (f64->bits (f64 (sref ,st (fx- ,sp 1))))) (rl0# (u64-and u# 4294967295)) (rh0# (u64-shr u# 32)))
-              (,cont (fx+ ,pc 1) (sput (sput ,st ,sp (if (fixnump rh0#) rh0# 0)) (fx- ,sp 1) (if (fixnump rl0#) rl0# 0)) (fx+ ,sp 1) ,f1)))
+       (184
+        (let* ((u# (f64->bits (f64 (sref ,st (fx- ,sp 1))))) (rl0# (u64-and u# 4294967295)) (rh0# (u64-shr u# 32)))
+          (,cont (fx+ ,pc 1) (sput (sput ,st ,sp (if (fixnump rh0#) rh0# 0)) (fx- ,sp 1) (if (fixnump rl0#) rl0# 0)) (fx+ ,sp 1) ,f1)))
        (else
-        (let* ((i64p# (fx>= ,op 194))
-               (a# (sref-s ,st (fx- ,sp (if i64p# 2 1))))
-               (v# (cond ((or (fx= ,op 192) (fx= ,op 194)) (fxshr (fxshl a# 53) 53))
-                         ((or (fx= ,op 193) (fx= ,op 195)) (fxshr (fxshl a# 45) 45)) (t a#))))
-          (if i64p#
-            (,cont (fx+ ,pc 1) (sput-s (sput-s ,st (fx- ,sp 1) (if (fx< v# 0) -1 0)) (fx- ,sp 2) v#) ,sp ,f1)
+        (let* ((i64p# (fx>= ,op 194)) (a# (sref-s ,st (fx- ,sp (if i64p# 2 1))))
+               (sh# (case ,op ((192 194) 53) ((193 195) 45) (else 0))) (v# (fxshr (fxshl a# sh#) sh#)))
+          (if i64p# (,cont (fx+ ,pc 1) (sput-s (sput-s ,st (fx- ,sp 1) (if (fx< v# 0) -1 0)) (fx- ,sp 2) v#) ,sp ,f1)
             (,cont (fx+ ,pc 1) (sput-s ,st (fx- ,sp 1) v#) ,sp ,f1))))))
 
   ;; True for the 8 core i32 ALU ops handled inline by mem-alu-fast (range check avoids switch->entry default edge!).
@@ -666,7 +666,35 @@
        (113 (fxand ,a ,b)) (114 (fxor ,a ,b)) (115 (fxxor ,a ,b))
        (116 (fxand (fxshl ,a (fxand ,b 31)) 4294967295)) (else (fxshr ,a (fxand ,b 31)))))
 
-  ;; Extended store-active ops (i32 cmp/alu, i64 load/store/local/alu/cvt, fused 229/241..243/245/252/255).
+  ;; Secondary store-active dispatch (i64 add/sub/mul/sh/rot, bulk copy/fill, fused 250; separate macro keeps frame < 32 KiB!).
+  (defmacro hot-mem-ext2! (op code st mem msz1 pc sp fp f1 cont-m cont-hot cont-sw)
+    `(case ,op
+       ((124 125 126)
+        (let* ((bh# (sref ,st (fx- ,sp 1))) (bl# (sref ,st (fx- ,sp 2))) (ah# (sref ,st (fx- ,sp 3))) (al# (sref ,st (fx- ,sp 4)))
+               (au# (u64-or al# (u64-shl ah# 32))) (bu# (u64-or bl# (u64-shl bh# 32)))
+               (ru# (case ,op (124 (u64+ au# bu#)) (125 (u64- au# bu#)) (else (u64* au# bu#))))
+               (rl0# (u64-and ru# 4294967295)) (rh0# (u64-shr ru# 32)))
+          (,cont-m (fx+ ,pc 1) (sput (sput ,st (fx- ,sp 3) (if (fixnump rh0#) rh0# 0)) (fx- ,sp 4) (if (fixnump rl0#) rl0# 0)) (fx- ,sp 2) ,mem ,f1)))
+       ((134 135 136 137 138)
+        (let* ((k# (fxand (sref-s ,st (fx- ,sp 2)) 63)) (ah# (sref ,st (fx- ,sp 3))) (al# (sref ,st (fx- ,sp 4)))
+               (au# (u64-or al# (u64-shl ah# 32)))
+               (ru# (case ,op (134 (u64-shl au# k#)) (135 (u64-sar au# k#)) (136 (u64-shr au# k#)) (137 (u64-rotl au# k#)) (else (u64-rotr au# k#))))
+               (rl0# (u64-and ru# 4294967295)) (rh0# (u64-shr ru# 32)))
+          (,cont-m (fx+ ,pc 1) (sput (sput ,st (fx- ,sp 3) (if (fixnump rh0#) rh0# 0)) (fx- ,sp 4) (if (fixnump rl0#) rl0# 0)) (fx- ,sp 2) ,mem ,f1)))
+       (218 (let* ((d# (sref ,st (fx- ,sp 3))) (s# (sref ,st (fx- ,sp 2))) (n# (sref ,st (fx- ,sp 1))) (cost# (fxshr n# 6)))
+              (if (and (fx< (fx+ s# n#) ,msz1) (fx< (fx+ d# n#) ,msz1) (fx>= ,f1 cost#))
+                (,cont-m (fx+ ,pc 1) ,st (fx- ,sp 3) (copy-words-fast! ,mem d# s# n#) (fx- ,f1 cost#))
+                (,cont-hot ,pc ,st ,sp ,mem (fx+ ,f1 1)))))
+       (219 (let* ((d# (sref ,st (fx- ,sp 3))) (v# (sref ,st (fx- ,sp 2))) (n# (sref ,st (fx- ,sp 1))) (cost# (fxshr n# 6)))
+              (if (and (fx< (fx+ d# n#) ,msz1) (fx>= ,f1 cost#))
+                (,cont-m (fx+ ,pc 1) ,st (fx- ,sp 3) (fill-mem ,mem d# (fxand v# 255) n#) (fx- ,f1 cost#))
+                (,cont-hot ,pc ,st ,sp ,mem (fx+ ,f1 1)))))
+       (250 (if (fx< ,f1 1) (,cont-hot ,pc ,st ,sp ,mem (fx+ ,f1 1))
+              (let ((k# (fxand (cref ,code (fx+ ,pc 1)) 31)) (a# (sref ,st (fx- ,sp 1))))
+                (,cont-m (fx+ ,pc 3) (sput ,st (fx- ,sp 1) (fxor (fxshl a# k#) (fxshr a# (fx- 32 k#)))) ,sp ,mem (fx- ,f1 1)))))
+       (else (,cont-sw ,pc ,st ,sp ,mem (fx+ ,f1 1)))))
+
+  ;; Extended store-active ops (i32 cmp/alu, i64 load/store/local/bitwise/ext, fused 229/241..243/245/252/255).
   (defmacro hot-mem-ext! (op code st mem msz1 pc sp fp f1 cont-m cont-hot cont-sw)
     `(case ,op
        ((108 113 114 115 116 118)
@@ -697,15 +725,16 @@
                (let ((w# (fxshr ea# 2)) (hi# (sref-s ,st (fx- ,sp 1))) (lo# (sref-s ,st (fx- ,sp 2))))
                  (,cont-m (fx+ ,pc 2) ,st (fx- ,sp 3) (i32-vec-set (i32-vec-set ,mem (fx+ w# 1) hi#) w# lo#) ,f1))
                (,cont-hot ,pc ,st ,sp ,mem (fx+ ,f1 1)))))
-       ((124 125 131 132 133)
-        (let* ((bh# (sref ,st (fx- ,sp 1))) (bl# (sref ,st (fx- ,sp 2)))
-               (ah# (sref ,st (fx- ,sp 3))) (al# (sref ,st (fx- ,sp 4)))
-               (lo# (cond ((fx= ,op 124) (fx+ al# bl#)) ((fx= ,op 125) (fx- al# bl#))
-                          ((fx= ,op 131) (fxand al# bl#)) ((fx= ,op 132) (fxor al# bl#)) (t (fxxor al# bl#))))
-               (hi# (cond ((fx= ,op 124) (fx+ (fx+ ah# bh#) (fxshr lo# 32)))
-                          ((fx= ,op 125) (fx- (fx- ah# bh#) (if (fx< lo# 0) 1 0)))
-                          ((fx= ,op 131) (fxand ah# bh#)) ((fx= ,op 132) (fxor ah# bh#)) (t (fxxor ah# bh#)))))
-          (,cont-m (fx+ ,pc 1) (sput (sput ,st (fx- ,sp 3) hi#) (fx- ,sp 4) lo#) (fx- ,sp 2) ,mem ,f1)))
+       (133
+        (let ((rh# (fxxor (sref-s ,st (fx- ,sp 3)) (sref-s ,st (fx- ,sp 1))))
+              (rl# (fxxor (sref-s ,st (fx- ,sp 4)) (sref-s ,st (fx- ,sp 2)))))
+          (,cont-m (fx+ ,pc 1) (sput-s (sput-s ,st (fx- ,sp 3) rh#) (fx- ,sp 4) rl#) (fx- ,sp 2) ,mem ,f1)))
+       ((131 132)
+        (let* ((bh# (sref-s ,st (fx- ,sp 1))) (bl# (sref-s ,st (fx- ,sp 2)))
+               (ah# (sref-s ,st (fx- ,sp 3))) (al# (sref-s ,st (fx- ,sp 4)))
+               (rh# (if (fx= ,op 131) (fxand ah# bh#) (fxor ah# bh#)))
+               (rl# (if (fx= ,op 131) (fxand al# bl#) (fxor al# bl#))))
+          (,cont-m (fx+ ,pc 1) (sput-s (sput-s ,st (fx- ,sp 3) rh#) (fx- ,sp 4) rl#) (fx- ,sp 2) ,mem ,f1)))
        ((172 173)
         (,cont-m (fx+ ,pc 1) (sput-s ,st ,sp (if (and (fx= ,op 172) (fx< (sref-s ,st (fx- ,sp 1)) 0)) -1 0)) (fx+ ,sp 1) ,mem ,f1))
        (229 (if (fx= ,f1 0) (,cont-hot ,pc ,st ,sp ,mem (fx+ ,f1 1))
@@ -729,7 +758,7 @@
               (let* ((ld# (cref ,code (fx+ ,pc 6))) (c# (cref ,code (fx+ ,pc 3)))
                      (v# (fxshr (fxshl (fx+ (sref-s ,st (fx+ ,fp (cref ,code (fx+ ,pc 1)))) c#) 29) 29)))
                 (,cont-m (fx+ ,pc 7) (sput-s (sput-s ,st (fx+ ,fp ld#) v#) ,sp v#) (fx+ ,sp 1) ,mem (fx- ,f1 3)))))
-       (else (,cont-sw ,pc ,st ,sp ,mem (fx+ ,f1 1)))))
+       (else (hot-mem-ext2! ,op ,code ,st ,mem ,msz1 ,pc ,sp ,fp ,f1 ,cont-m ,cont-hot ,cont-sw))))
 
   ;; Store-active step body expanded inside self-tail-recursive run (pc <= -2): keeps linear-memory store loops
   ;; bounce-free on owned (st !i32-vec, mem !i32-vec) with strict O(1) stack on --wasm-no-tail-call and compact Wasm32 code.
@@ -1202,7 +1231,7 @@
             (mem-store-msx-pos0-tail mem w0 i0 i1 (fx* i0 c1) c1 sh2)))
         (mem-store-msx-go mem w0 i0 i1 (fxand (fx* i0 c1) 4294967295) c1 sh2))))
 
-  ;; Fast memory.copy dispatcher delegating to SIMD-vectorized copy-up / copy-down in wasm_num (zero duplicate loop!).
+  ;; Fast memory.copy dispatcher delegating to SIMD/constant-shift-4x copy-up / copy-down in wasm_num (zero macro bloat!).
   (def copy-words-fast! ((mem !i32-vec) (d i64) (s i64) (n i64)) -> !i32-vec
     (if (fx<= d s) (copy-up mem d s n) (copy-down mem d s n)))
 
