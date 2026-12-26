@@ -7,7 +7,7 @@
 ;;;   3. Dark/Light prefers-color-scheme semantic ThemePalette tokens and form/selection helpers.
 
 (module browser.glyph_atlas
-  (export draw-text-fast-xy! glyph-atlas-draw-xy! make-glyph3x5-lut make-text-spans make-text-pat8-sc2 make-text-pat64-sc2 draw-text-fast-buf! draw-text-fast-spans-buf! draw-text-pat8-sc2! draw-text-pat8-sc2-range! draw-text-pat64-sc2! draw-text-pat64-sc2-range! AtlasGlyph GlyphAtlas glyphatlas-count glyph-atlas-new glyph-atlas-lookup glyph-atlas-warm-ascii glyph-atlas-warm-text glyph-atlas-warm-metrics glyph-atlas-ensure-text glyph-atlas-covers-text? glyph-atlas-draw-text! glyph-atlas-draw-text-fallback! glyph-atlas-measure-q4 ThemePalette themepalette-bg themepalette-surface themepalette-fg themepalette-accent themepalette-border themepalette-selection themepalette-focus theme-dark theme-light)
+  (export make-glyph3x5-lut make-text-spans make-text-pat8-sc2 make-text-pat64-sc2 draw-text-fast-buf! draw-text-fast-spans-buf! draw-text-pat8-sc2! draw-text-pat8-sc2-range! draw-text-pat64-sc2! draw-text-pat64-sc2-range! AtlasGlyph GlyphAtlas glyphatlas-count glyph-atlas-new glyph-atlas-lookup glyph-atlas-warm-ascii glyph-atlas-warm-text glyph-atlas-warm-metrics glyph-atlas-ensure-text glyph-atlas-covers-text? glyph-atlas-draw-text! glyph-atlas-draw-text-fallback! glyph-atlas-measure-q4 ThemePalette themepalette-bg themepalette-surface themepalette-fg themepalette-accent themepalette-border themepalette-selection themepalette-focus theme-dark theme-light draw-text-fast-xy! glyph-atlas-draw-xy!)
 
   (import result :as res)
   (import raster_scan :as r)
@@ -108,24 +108,20 @@
              ((s4 !strbuf) (strbuf-push-byte! s3 aa)))
         (make-px-run (fx- npx 1) rr gg bb aa s4))))
 
+  ;; Build an opaque RGBA pixel run string of length `npx` from packed `rgba`.
+  (def- px-run ((npx i64) (rgba i64)) -> str
+    (make-px-run npx (fxand (fxshr rgba 24) 255) (fxand (fxshr rgba 16) 255) (fxand (fxshr rgba 8) 255) 255
+                 (strbuf-new (if (fx> npx 0) (fxshl npx 2) 1))))
+
   ;; Build `(vec sp1 sp2 sp3)` solid opaque pixel spans for fast zero-alloc text blitting at scale `sc` (clamped to [0, 64]).
   (def- make-text-spans ((sc i64) (rgba i64)) -> (vec str)
-    (let* ((sc0 (cond ((fx<= sc 0) 0) ((fx> sc 64) 64) (t sc)))
-           (rr (fxand (fxshr rgba 24) 255))
-           (gg (fxand (fxshr rgba 16) 255))
-           (bb (fxand (fxshr rgba 8) 255))
-           (sp1 (make-px-run sc0 rr gg bb 255 (strbuf-new (if (fx> sc0 0) (fxshl sc0 2) 1))))
-           (sp2 (cat sp1 sp1))
-           (sp3 (cat sp2 sp1)))
-      (vec sp1 sp2 sp3)))
+    (let* ((sc0 (clamp-i sc 0 64)) (sp1 (px-run sc0 rgba)) (sp2 (cat sp1 sp1)))
+      (vec sp1 sp2 (cat sp2 sp1))))
 
   ;; Build 8 pre-baked 24-byte (6-pixel) sc=2 glyph-row pattern strings for opaque fg on known solid opaque bg.
   ;; Eliminates per-bit cond branches & 4-call pat=5 overhead with 100% pixel-exact output inside solid fills!
   (def- make-text-pat8-sc2 ((fg-rgba i64) (bg-rgba i64)) -> (vec str)
-    (let* ((f (make-px-run 2 (fxand (fxshr fg-rgba 24) 255) (fxand (fxshr fg-rgba 16) 255)
-                (fxand (fxshr fg-rgba 8) 255) 255 (strbuf-new 8)))
-           (b (make-px-run 2 (fxand (fxshr bg-rgba 24) 255) (fxand (fxshr bg-rgba 16) 255)
-                (fxand (fxshr bg-rgba 8) 255) 255 (strbuf-new 8))))
+    (let* ((f (px-run 2 fg-rgba)) (b (px-run 2 bg-rgba)))
       (vec "" (cat (cat b b) f) (cat (cat b f) b) (cat (cat b f) f)
            (cat (cat f b) b) (cat (cat f b) f) (cat (cat f f) b) (cat (cat f f) f))))
 
@@ -191,10 +187,7 @@
 
   ;; Build the 72-entry sc=2 character-pair pattern table for opaque `fg` text on a known solid opaque `bg`.
   (def- make-text-pat64-sc2 ((fg-rgba i64) (bg-rgba i64)) -> (vec str)
-    (let* ((p8 (make-text-pat8-sc2 fg-rgba bg-rgba))
-           (b (make-px-run 2 (fxand (fxshr bg-rgba 24) 255) (fxand (fxshr bg-rgba 16) 255)
-                (fxand (fxshr bg-rgba 8) 255) 255 (strbuf-new 8)))
-           (b0 (cat (cat b b) b))
+    (let* ((p8 (make-text-pat8-sc2 fg-rgba bg-rgba)) (b (px-run 2 bg-rgba)) (b0 (cat (cat b b) b))
            (pa (vec (cat b0 b) (cat (vec-ref p8 1) b) (cat (vec-ref p8 2) b) (cat (vec-ref p8 3) b)
                     (cat (vec-ref p8 4) b) (cat (vec-ref p8 5) b) (cat (vec-ref p8 6) b) (cat (vec-ref p8 7) b))))
       (fill-pat64-loop p8 pa b0 0 nil)))
@@ -305,21 +298,20 @@
       ((fx= pat 1) (u8-vec-copy-str-2d buf (fx+ base (fxshl scb 1)) stride sc sp1))
       (t buf)))
 
+  ;; Blit all 5 3-bit rows of a 3x5 glyph mask from MSB (`sh=12`) down to LSB (`sh=0`).
+  (def- blit-5rows! ((buf !u8-vec) (base i64) (stride i64) (rstep i64) (sc i64) (scb i64) (mask i64) (sh i64) (sp1 str) (sp2 str) (sp3 str)) -> !u8-vec
+    (if (fx< sh 0) buf
+      (let* ((p (fxand (fxshr mask sh) 7))
+             ((b1 !u8-vec) (if (fx= p 0) buf (blit-3bit-2d! buf base stride sc scb p sp1 sp2 sp3))))
+        (blit-5rows! b1 (fx+ base rstep) stride rstep sc scb mask (fx- sh 3) sp1 sp2 sp3))))
+
   ;; Fast interior opaque string blitter for arbitrary `sc` (`1..64`) using `u8-vec-copy-str-2d` over pre-built `sp1/sp2/sp3`.
   (def- draw-str-spans-int! ((buf !u8-vec) (base i64) (stride i64) (rstep i64) (advb i64) (sc i64) (scb i64)
                              (ro str) (txt str) (i i64) (n i64) (sp1 str) (sp2 str) (sp3 str)) -> !u8-vec
     (if (fx>= i n) buf
-      (let ((mask (g3x5-mask ro (byte txt i))))
-        (if (fx= mask 0)
-          (draw-str-spans-int! buf (fx+ base advb) stride rstep advb sc scb ro txt (fx+ i 1) n sp1 sp2 sp3)
-          (let* ((p0 (fxand (fxshr mask 12) 7)) (p1 (fxand (fxshr mask 9) 7))
-                 (p2 (fxand (fxshr mask 6) 7)) (p3 (fxand (fxshr mask 3) 7)) (p4 (fxand mask 7))
-                 ((b0 !u8-vec) (if (fx= p0 0) buf (blit-3bit-2d! buf base stride sc scb p0 sp1 sp2 sp3))) (y1 (fx+ base rstep))
-                 ((b1 !u8-vec) (if (fx= p1 0) b0 (blit-3bit-2d! b0 y1 stride sc scb p1 sp1 sp2 sp3))) (y2 (fx+ y1 rstep))
-                 ((b2 !u8-vec) (if (fx= p2 0) b1 (blit-3bit-2d! b1 y2 stride sc scb p2 sp1 sp2 sp3))) (y3 (fx+ y2 rstep))
-                 ((b3 !u8-vec) (if (fx= p3 0) b2 (blit-3bit-2d! b2 y3 stride sc scb p3 sp1 sp2 sp3))) (y4 (fx+ y3 rstep))
-                 ((b4 !u8-vec) (if (fx= p4 0) b3 (blit-3bit-2d! b3 y4 stride sc scb p4 sp1 sp2 sp3))))
-            (draw-str-spans-int! b4 (fx+ base advb) stride rstep advb sc scb ro txt (fx+ i 1) n sp1 sp2 sp3))))))
+      (let* ((mask (g3x5-mask ro (byte txt i)))
+             ((b1 !u8-vec) (if (fx= mask 0) buf (blit-5rows! buf base stride rstep sc scb mask 12 sp1 sp2 sp3))))
+        (draw-str-spans-int! b1 (fx+ base advb) stride rstep advb sc scb ro txt (fx+ i 1) n sp1 sp2 sp3))))
 
   ;; Body shared by `fb-clip-pk` and `fb-xy-pk`: the edges are read only once the framebuffer, text length and alpha are valid.
   (defmacro fb-pk-m (x0 y0 x1 y1)
@@ -357,7 +349,7 @@
           (fxand (fxshr rgba 24) 255) (fxand (fxshr rgba 16) 255) (fxand 255 (fxshr rgba 8)) (fxand rgba 255)))))
 
   ;; `draw-text-fast-buf!` clipped to `[x0, x1) x [y0, y1)`.
-  (def draw-text-fast-xy! ((buf !u8-vec) (w i64) (h i64) (x0 i64) (y0 i64) (x1 i64) (y1 i64) (txt str) (x i64) (y i64) (sc i64) (rgba i64)) -> !u8-vec
+  (def- draw-text-fast-xy! ((buf !u8-vec) (w i64) (h i64) (x0 i64) (y0 i64) (x1 i64) (y1 i64) (txt str) (x i64) (y i64) (sc i64) (rgba i64)) -> !u8-vec
     (let ((cpk (fb-xy-pk (u8-vec-len buf) w h x0 y0 x1 y1 rgba (len txt)))) (draw-text-fast-cpk! buf w cpk txt x y sc rgba)))
 
   ;; Clipped 3x5 bitmap string renderer reusing pre-built `(sp1 sp2 sp3)` spans (`sc` in `[1, 64]`).
@@ -759,7 +751,7 @@
       (atlas-draw-loop! buf w cpk at0 (ascii-table at0 px) font px (ttf/ttf-units-per-em font) txt 0 (len txt) x-q4 (fxshr y-q4 4) -1 rgba max-fb)))
 
   ;; `glyph-atlas-draw-text!` clipped to `[x0, x1) x [y0, y1)`.
-  (def glyph-atlas-draw-xy! ((buf !u8-vec) (w i64) (h i64) (x0 i64) (y0 i64) (x1 i64) (y1 i64) (at0 GlyphAtlas) (font ttf/TtfFont) (px i64) (txt str)
+  (def- glyph-atlas-draw-xy! ((buf !u8-vec) (w i64) (h i64) (x0 i64) (y0 i64) (x1 i64) (y1 i64) (at0 GlyphAtlas) (font ttf/TtfFont) (px i64) (txt str)
                              (x-q4 i64) (y-q4 i64) (rgba i64)) -> !u8-vec
     (let ((cpk (if (and (fx>= px 6) (fx<= px 96)) (fb-xy-pk (u8-vec-len buf) w h x0 y0 x1 y1 rgba (len txt)) -1)))
       (glyph-atlas-draw-cpk! buf w cpk at0 font px txt x-q4 y-q4 rgba 64)))

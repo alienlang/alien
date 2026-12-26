@@ -6,13 +6,13 @@
 ;;; (`U+061C`, `U+200E`, `U+200F`, `U+202A..U+202E`, `U+2066..U+2069`).
 
 (module browser.web_v18_bidi
-  (export
-          BIDI-CLS-L BIDI-CLS-R BIDI-CLS-AL BIDI-CLS-EN BIDI-CLS-AN BIDI-CLS-PDF BIDI-CLS-LRI BIDI-CLS-RLI BIDI-CLS-FSI BIDI-CLS-PDI BidiEntry bidientry-level BidiStack make-bidistack bidistack-entries bidistack-scope-floor bidistack-eov bidistack-iov BidiRun make-bidirun bidirun-p bidirun-start bidirun-end v18-bidi-class v18-strip-chrome-bidi v18-bidi-stack-new v18-bidi-enter-scope v18-bidi-push-embed v18-bidi-push-isolate v18-bidi-pop-pdf v18-bidi-pop-pdi v18-bidi-close-scope v18-bidi-resolve-levels v18-bidi-reorder-runs v18-bidi-visual-text v18-has-arabic? v18-shape-arabic)
+  (export BIDI-CLS-L BIDI-CLS-R BIDI-CLS-AL BIDI-CLS-EN BIDI-CLS-AN BIDI-CLS-PDF BIDI-CLS-LRI BIDI-CLS-RLI BIDI-CLS-FSI BIDI-CLS-PDI BidiEntry bidientry-level BidiStack make-bidistack bidistack-entries bidistack-scope-floor bidistack-eov bidistack-iov BidiRun make-bidirun bidirun-p bidirun-start bidirun-end v18-bidi-class v18-strip-chrome-bidi v18-bidi-stack-new v18-bidi-enter-scope v18-bidi-push-embed v18-bidi-push-isolate v18-bidi-pop-pdf v18-bidi-pop-pdi v18-bidi-close-scope v18-bidi-resolve-levels v18-bidi-reorder-runs v18-bidi-visual-text v18-has-arabic? v18-shape-arabic FltState v18-flt-add v18-flt-q v18-flt-band-h emit-run! v18-strip-shy)
 
   (import browser.verify_sec_v18 :as vs18)
   (import browser.limits :as lim)
   (import browser.web_v17 :as w17)
   (import html5_ent :as h5e)
+  (import common_util :as _cu)
 
   ;; Out-of-line list head/tail and pair field reads (deduplicates inline Wasm32 `-O1` shape guards and loop-tail copies).
   (def- (hd a) ((xs (list a))) -> a (if (eq xs "") (hd xs) (car xs)))
@@ -365,4 +365,136 @@ stop-pdi?))))))
     (if (not (v18-has-arabic? s))
       s
       (let* ((dp (decode-cps-pair s 0 (len s) 0 nil)) )
-        (if (cdr dp) s (shape-go (ka dp) 0 (len (car dp)) -1 (strbuf-new (fx+ (len s) 8))))))))
+        (if (cdr dp) s (shape-go (ka dp) 0 (len (car dp)) -1 (strbuf-new (fx+ (len s) 8)))))))
+  ;; --- Pure `i64` CSS 2.1 Multi-Band Float Exclusion & Margin Collapse Helpers (ZERO `vs18` refs) ---
+  ;; Pack two signed 28-bit integers `(a, b)` into one `i64`.
+  (def- p2 ((a i64) (b i64)) -> i64 (fxor (fxand (fx+ a 268435456) 536870911) (fxshl (fx+ b 268435456) 29)))
+  ;; Persistent lazy segment-tree node over `[lo, hi)` in `[0, 2^30)`: packed `(l<<30)|r` lazy `chmax` tags `tg`, subtree maxes `mx` and minima `mn`.
+  (struct Seg (tg i64) (mx i64) (mn i64) (lc (? Seg)) (rc (? Seg)))
+  ;; Persistent BFC float tracker: `(ml, mr, mtop)` O(1) bounds plus segment tree `t1`.
+  (struct FltState (ml i64) (mr i64) (mtop i64) (t1 (? Seg)))
+  ;; Halves of a packed `(l<<30)|r` pair, and the pairwise maximum of two such pairs.
+  (def- pkl ((pk i64)) -> i64 (fxshr pk 30))
+  (def- pkr ((pk i64)) -> i64 (fxand pk 1073741823))
+  (def- pk-max ((a i64) (b i64)) -> i64 (fxor (fxshl (_cu/imax (pkl a) (pkl b)) 30) (_cu/imax (pkr a) (pkr b))))
+  (def- pk-min ((a i64) (b i64)) -> i64 (fxor (fxshl (_cu/imin (pkl a) (pkl b)) 30) (_cu/imin (pkr a) (pkr b))))
+  ;; Apply packed `chmax` tag `v` to a whole subtree in O(1).
+  (def- seg-app ((nd (? Seg)) (v i64)) -> (? Seg)
+    (cond ((fx= v 0) nd) ((null nd) (make-seg v v v nil nil))
+          (t (make-seg (pk-max (seg-tg nd) v) (pk-max (seg-mx nd) v) (pk-max (seg-mn nd) v) (seg-lc nd) (seg-rc nd)))))
+  ;; Field `k` (`0` tag, `1` max, `2` min) of an optional node.
+  (def- seg-f ((nd (? Seg)) (k i64)) -> i64 (cond ((null nd) 0) ((fx= k 0) (seg-tg nd)) ((fx= k 1) (seg-mx nd)) (t (seg-mn nd))))
+  ;; Decode left (`r?=nil`) or right (`r?=t`) float edge X from shifted segment-tree value `v`.
+  (def- flt-edge ((v i64) (r? bool)) -> i64
+    (cond ((fx> v 0) (if r? (fx- 536870912 v) (fx- v 1048576))) (r? 1000000) (t -1000000)))
+  ;; Build clear-of-floats `(band . placement)` result at vertical coordinate `y`.
+  (def- flt-clear-res ((fx i64) (r0 i64) (w i64) (side i64) (y i64)) -> (pair i64 i64) (cons (p2 fx r0) (p2 (if (fx= side 2) (fx- r0 w) fx) y)))
+  ;; True when `(ll, rl)` float edges permit width `w` on `side` (`0|1|2`) inside `[fx, r0)`.
+  (def- flt-ok? ((ll i64) (rl i64) (fx i64) (r0 i64) (w i64) (side i64)) -> bool
+    (let* ((le (_cu/imax ll fx)) (re0 (_cu/imin rl r0)) (px (if (fx= side 2) (fx- re0 w) le)))
+      (cond ((fx= side 0) (or (fx<= w 0) (fx<= w (fx- re0 le)) (and (fx<= le fx) (fx>= re0 r0))))
+            ((fx= side 2) (and (fx>= px ll) (or (fx>= rl 999999) (fx>= px fx))))
+            (t (and (fx<= (fx+ px w) rl) (or (fx<= ll -999999) (fx<= (fx+ px w) r0)))))))
+  ;; O(log Y) persistent lazy range `chmax` of `[y0, y1)` with packed `v`.
+  (def- seg-add ((nd (? Seg)) (lo i64) (hi i64) (y0 i64) (y1 i64) (v i64)) -> (? Seg)
+    (cond
+      ((or (fx<= y1 lo) (fx<= hi y0)) nd)
+      ((and (fx<= y0 lo) (fx<= hi y1)) (seg-app nd v))
+      (t
+       (let* ((mid (fxshr (fx+ lo hi) 1)) (tg (seg-f nd 0))
+              (lc (seg-add (seg-app (if (null nd) nil (seg-lc nd)) tg) lo mid y0 y1 v)) (rc (seg-add (seg-app (if (null nd) nil (seg-rc nd)) tg) mid hi y0 y1 v)))
+         (make-seg 0 (pk-max (seg-f lc 1) (seg-f rc 1)) (pk-min (seg-f lc 2) (seg-f rc 2)) lc rc)))))
+  ;; Unified O(log Y) query on `[a, b)` for left (`r?=nil`) or right (`r?=t`) side: `v < 0` -> range max, `v >= 0` -> rightmost `t in [a, b)` with value `>= v` (`-1` if none).
+  (def- seg-q ((nd (? Seg)) (lo i64) (hi i64) (a i64) (b i64) (v i64) (r? bool)) -> i64
+    (cond
+      ((or (null nd) (fx<= b lo) (fx<= hi a)) (if (fx< v 0) 0 -1))
+      (t
+       (let ((tg (if r? (pkr (seg-tg nd)) (pkl (seg-tg nd)))) (mx (if r? (pkr (seg-mx nd)) (pkl (seg-mx nd)))) (mid (fxshr (fx+ lo hi) 1)))
+         (cond
+           ((fx< v 0) (if (or (and (fx<= a lo) (fx<= hi b)) (fx= tg mx)) mx (_cu/imax tg (_cu/imax (if (fx< a mid) (seg-q (seg-lc nd) lo mid a b v r?) 0) (if (fx> b mid) (seg-q (seg-rc nd) mid hi a b v r?) 0)))))
+           ((fx< mx v) -1)
+           ((fx>= tg v) (fx- (_cu/imin hi b) 1))
+           (t (let ((rr (if (fx> b mid) (seg-q (seg-rc nd) mid hi a b v r?) -1))) (cond ((fx>= rr 0) rr) ((fx< a mid) (seg-q (seg-lc nd) lo mid a b v r?)) (t -1)))))))))
+  ;; First row `>= y0` of `nd` whose edges, raised by the pushed-down tags `tg`, meet the bounds, or `-1 - f` with `f` of the `fuel` node visits left.
+  (def- seg-row ((nd (? Seg)) (lo i64) (hi i64) (y0 i64) (tg i64) (glc i64) (grc i64) (gbc i64) (fuel i64)) -> i64
+    (let* ((mn (pk-max tg (seg-f nd 2))) (l (pkl mn)) (r (pkr mn)))
+      (cond
+        ((or (fx<= hi y0) (fx<= fuel 0) (fx> l glc) (fx> r grc) (fx> (fx+ l r) gbc)) (fx- -1 (_cu/imax 0 fuel)))
+        ((or (null nd) (and (null (seg-lc nd)) (null (seg-rc nd)))) (_cu/imax lo y0))
+        (t (let* ((mid (fxshr (fx+ lo hi) 1)) (tg1 (pk-max tg (seg-tg nd))) (a (seg-row (seg-lc nd) lo mid y0 tg1 glc grc gbc (fx- fuel 1))))
+             (if (fx>= a 0) a (seg-row (seg-rc nd) mid hi y0 tg1 glc grc gbc (fx- -1 a))))))))
+  ;; Default empty `FltState` sentinel helper.
+  (def- flt-or ((flts (? FltState))) -> FltState
+    (if (null flts) (make-fltstate -1000000 -1000000 -1000000 nil) flts))
+  ;; Append float `(x0, x1, y0, y1, side)` (`side`: 1=left, 2=right) to persistent BFC float tracker in O(log Y).
+  ;; An empty margin box still counts for `clear` but takes no room on a line.
+  (def- v18-flt-add ((flts (? FltState)) (x0 i64) (x1 i64) (y0 i64) (y1 i64) (side i64)) -> FltState
+    (let* ((fs (flt-or flts)) (l? (fx= side 1)) (r? (fx= side 2))
+           (ml (fltstate-ml fs)) (mr (fltstate-mr fs))
+           (sy0 (_cu/clampi (fx+ y0 1048576) 0 1073741824)) (sy1 (_cu/clampi (fx+ y1 1048576) sy0 1073741824))
+           (v (_cu/clampi (if l? (fx+ x1 1048576) (fx- 536870912 x0)) 1 1073741823)))
+      (make-fltstate (if l? (_cu/imax y1 ml) ml) (if r? (_cu/imax y1 mr) mr) (_cu/imax y0 (fltstate-mtop fs))
+                     (if (and (fx> sy1 sy0) (fx> x1 x0) (or l? r?)) (seg-add (fltstate-t1 fs) 0 1073741824 sy0 sy1 (if l? (fxshl v 30) v)) (fltstate-t1 fs)))))
+  ;; Root `[0, 2^30)` wrapper for `seg-q` and conditional rightmost-blocker query.
+  (def- seg-q0 ((nd (? Seg)) (a i64) (b i64) (v i64) (r? bool)) -> i64 (seg-q nd 0 1073741824 a b v r?))
+  ;; Last row of `[a, b)` that rules out every window through it: a row past the single-side bound `gc`, else the window maximum `v`.
+  (def- flt-blk ((t1 (? Seg)) (a i64) (b i64) (v i64) (gc i64) (r? bool)) -> i64 (if (fx> v 0) (seg-q0 t1 a b (_cu/imin v (fx+ gc 1)) r?) -1))
+  ;; Last row that must be cleared when edges `lv` and `rv` fit alone but not together: a left row of at least `lt` and a right row of at least
+  ;; `gbc + 1 - lt` cannot share a window, tried with `lt = lv` and with the right maximum fixed.
+  (def- flt-blk2 ((t1 (? Seg)) (a i64) (b i64) (lv i64) (rv i64) (gbc i64)) -> i64
+    (let* ((over? (and (fx> (fx+ lv rv) gbc) (fx> lv 0) (fx> rv 0)))) (_cu/imax (_cu/imin (seg-q0 t1 a b lv nil) (seg-q0 t1 a b (if over? (_cu/imax 1 (fx- (fx+ gbc 1) lv)) rv) t)) (_cu/imin (seg-q0 t1 a b (if over? (_cu/imax 1 (fx- (fx+ gbc 1) rv)) lv) nil) (seg-q0 t1 a b rv t)))))
+  ;; A float wider than its container fits only where no float sits on its own side.
+  ;; Float-band search over `[y, y+qh)` returning `((p2 le re) . (p2 px y))` for `side` (`0|1|2`): `seg-row` finds the next row that fits by
+  ;; itself, exact range maxima check the whole box, and otherwise the search resumes below the last blocking row. Float
+  ;; tops never decrease, so from the latest top `mtop` down both edges only recede and the first row that fits is final. When `fuel` runs out
+  ;; after 32 rounds the search moves on to `mtop`, so any query costs O(log Y) with a fixed bound and only skips gaps between older floats.
+  (def- flt-band-go ((fs FltState) (y i64) (qh i64) (fx i64) (fw i64) (w i64) (side i64) (my i64) (fuel i64)) -> (pair i64 i64)
+    (let ((r0 (fx+ fx fw)))
+      (if (fx>= y my)
+        (flt-clear-res fx r0 w side y)
+        (let* ((t1 (fltstate-t1 fs)) (inf 2147483647) (any? (and (fx= side 0) (fx<= w 0)))
+               (w1 (if (fx= side 0) (_cu/imin w fw) w))
+               (gl0 (_cu/clampi (fx+ (fx- r0 w1) 1048576) 0 inf)) (gr0 (_cu/clampi (fx- 536870912 (fx+ fx w1)) 0 inf))
+               (wide? (fx> w fw)) (glc (if (and wide? (fx= side 1)) 48577 gl0)) (grc (if (and wide? (fx= side 2)) 535870913 gr0))
+               (gbc (if (or (and (fx= side 1) (fx< fx -999999)) (and (fx= side 2) (fx> r0 999999))) inf
+                      (_cu/imax glc (_cu/imax grc (_cu/clampi (fx- 537919488 w1) 0 inf)))))
+               (ye (if (fx<= fuel 0) (_cu/imax y (fltstate-mtop fs)) y)) (qy00 (_cu/clampi (fx+ ye 1048576) 0 1073741823)) (qa (if any? qy00 (seg-row t1 0 1073741824 qy00 0 glc grc gbc 2048)))
+               (y1 (if (fx< qa 0) my (fx- qa 1048576))))
+          (if (fx>= y1 my)
+            (flt-clear-res fx r0 w side my)
+            (let* ((qy1 (_cu/clampi (fx+ qa qh) (fx+ qa 1) 1073741824))
+                   (lv (seg-q0 t1 qa qy1 -1 nil)) (rv (seg-q0 t1 qa qy1 -1 t))
+                   (ll (flt-edge lv nil)) (rl (flt-edge rv t)) (le (_cu/imax ll fx)) (re0 (_cu/imin rl r0)))
+              (if (flt-ok? ll rl fx r0 w side)
+                (cons (p2 le (_cu/imax re0 le)) (p2 (if (fx= side 2) (fx- re0 w) le) y1))
+                (let* ((lb? (and (fx> lv 0) (not (flt-ok? ll 1000000 fx r0 w side)))) (rb? (and (fx> rv 0) (not (flt-ok? -1000000 rl fx r0 w side))))
+                       (jb (if (or lb? rb?) (_cu/imax (if lb? (flt-blk t1 qa qy1 lv glc nil) -1) (if rb? (flt-blk t1 qa qy1 rv grc t) -1))
+                             (flt-blk2 t1 qa qy1 lv rv gbc))))
+                  (flt-band-go fs (if (and (fx< jb 0) (fx<= fuel 0)) my (_cu/imax (fx+ y1 1) (fx- (fx+ jb 1) 1048576))) qh fx fw w side my (fx- fuel 128))))))))))
+  ;; Query float band over vertical slice `[y, y+max(1,h))` for probe width `pw` (`0`=peek), returning `((p2 le re) . ny)`.
+  (def- v18-flt-band-h ((flts (? FltState)) (y i64) (h i64) (fx i64) (fw i64) (pw i64)) -> (pair i64 i64)
+    (if (null flts) (cons (p2 fx (fx+ fx fw)) y)
+      (let ((r (flt-band-go flts y (_cu/imax 1 h) fx fw pw 0 (_cu/imax (fltstate-ml flts) (fltstate-mr flts)) 4096)))
+        (cons (lim/lim-p0i r) (fx- (fxand (fxshr (lim/lim-p1i r) 29) 536870911) 268435456)))))
+  ;; Unified float exclusion query (`mode`: `<0` -> O(1) maxy for `clr=-mode`; `3` -> `p2(le,re)` band at `y0`; `0..2` + `clr<<4` -> place `side=mode&3` of width `w`).
+  (def- v18-flt-q ((flts (? FltState)) (y0 i64) (fx i64) (fw i64) (w i64) (mode i64)) -> i64
+    (let* ((fs (flt-or flts)) (ml (fltstate-ml fs)) (mr (fltstate-mr fs)) (my (_cu/imax ml mr))
+           (clr (if (fx< mode 0) (fx- 0 mode) (fxshr mode 4)))
+           (cm (cond ((fx= clr 1) ml) ((fx= clr 2) mr) ((fx> clr 0) my) (t -1000000))))
+      (if (fx< mode 0) cm
+        (let* ((side (fxand mode 3)) (cy (_cu/imax cm y0))
+               (r (flt-band-go fs (cond ((fx= side 3) y0) ((fx= side 0) cy) (t (_cu/imax (fltstate-mtop fs) cy)))
+                    1 fx fw (if (fx= side 3) 0 w) (if (fx= side 3) 0 side) my 4096)))
+          (if (fx= side 3) (lim/lim-p0i r) (lim/lim-p1i r))))))
+  ;; Strip every UTF-8 U+00AD soft hyphen (`0xC2 0xAD`) from `s` in one pass.
+  (def- strip-shy-go ((s str) (i i64) (n i64) (st i64) (sb !strbuf)) -> str
+    (let ((p (bytes-find-byte s i 194)))
+      (cond
+        ((or (fx< p 0) (fx>= (fx+ p 1) n))
+         (if (fx= st 0) s (strbuf-to-str (if (fx< st n) (strbuf-push-slice! sb s st n) sb))))
+        ((fx= (lim/lim-b-at s (fx+ p 1)) 173)
+         (strip-shy-go s (fx+ p 2) n (fx+ p 2) (if (fx> p st) (strbuf-push-slice! sb s st p) sb)))
+        (t (strip-shy-go s (fx+ p 1) n st sb)))))
+  ;; Return `s` with all U+00AD soft hyphens removed (zero-alloc when absent).
+  (def- v18-strip-shy ((s str)) -> str
+    (if (fx< (bytes-find-byte s 0 194) 0) s (strip-shy-go s 0 (len s) 0 (strbuf-new (len s))))))

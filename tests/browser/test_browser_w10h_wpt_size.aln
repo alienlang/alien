@@ -99,14 +99,14 @@
       (make-case "64 items" (cat "<div class=g style='display:inline-flex;gap:1px;height:9px'>" (repeat-str "<div style='width:10px'></div>" 64 (strbuf-new 2048)) "</div>") "0,0 703x9;"))
     nil 0))
 
-;; Only in-flow blocks with `px` widths replace the text measure, and replaced content never collapses to 0 px.
+;; Only in-flow blocks with `px` widths replace the text measure, replaced content never collapses to 0 px, and floats take their max-content width.
 (def- page-boxes () -> i64 !io
   (run-cases
     (list
       (make-case "flex sidebar" "<div style='display:flex;width:600px'><div class=g><div style='width:100%'>Side bar</div></div><div class=g style='flex:1'>x</div></div>" "0,0 94x24;94,0 506x24;")
-      (make-case "flex basis in a float" "<div class=g style='float:left'><div style='flex:1'>hello there</div></div>" "0,0 120x24;")
-      (make-case "floated tabs" "<div style='display:flex'><div class=g><div style='float:left;width:120px'>One</div><div style='float:left;width:120px'>Two</div></div></div>" "0,0 76x48;")
-      (make-case "inline-block tabs" "<div class=g style='float:left'><div style='display:inline-block;width:120px'>One</div><div style='display:inline-block;width:120px'>Two</div></div>" "0,0 76x48;")
+      (make-case "flex basis in a float" "<div class=g style='float:left'><div style='flex:1'>hello there</div></div>" "0,0 96x24;")
+      (make-case "floated tabs" "<div style='display:flex'><div class=g><div style='float:left;width:120px'>One</div><div style='float:left;width:120px'>Two</div></div></div>" "0,0 240x24;")
+      (make-case "inline-block tabs" "<div class=g style='float:left'><div style='display:inline-block;width:120px'>One</div><div style='display:inline-block;width:120px'>Two</div></div>" "0,0 240x24;")
       (make-case "table row of inline text" "<div class=g style='display:table'><div style='display:table-row'><span>Label of the row</span></div></div>" "0,0 140x24;")
       (make-case "table row of a span with a width" "<div class=g style='display:table'><div style='display:table-row'><span style='width:10px'>Label of the row</span></div></div>" "0,0 140x24;")
       (make-case "table row of a span with a wide width" "<div class=g style='display:table'><div style='display:table-row'><span style='width:500px'>Label of the row</span></div></div>" "0,0 140x24;")

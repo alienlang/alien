@@ -3,7 +3,7 @@
 ;;; 100% pure (--caps none --strict-types), zero !dyn, Wasm32-clean.
 (module browser.web_v15
   (export
-    v15-div255-exact v15-blend-channel v15-eff-opacity v15-parse-opacity v15-parse-letter-spacing CssGradStop cssgradstop-rgba at-gs CssGradient make-cssgradient cssgradient-stops v15-parse-gradient v15-grad-sample v15-gradient-str-opaque? v15-gradient-alpha-at v15-rrect-row-inset v15-subst-cc-fg v15-eval-bg-decl v15-paint-gradient-clip! v15-paint-gradient-rrect-bg! CssShadow make-cssshadow cssshadow-ox cssshadow-oy cssshadow-blur cssshadow-spread cssshadow-inset v15-parse-box-shadow v15-parse-box-shadows v15-canon-shadows v15-shadow-flags v15-sanitize-pseudo-content v15-pseudo-prop-allowed? v15-parse-nth-child v15-match-nth-child? v15-match-simple-sel? v15-parse-aspect-ratio v15-aspect-ratio-resolve v15-object-fit-rects FrameBudget framebudget-fx-px framebudget-raster-px framebudget-fx-hit framebudget-raster-hit v15-budget-empty v15-budget-any-hit? v15-budget-charge-raster v15-budget-charge-fx v15-paint-shadow-clip! v15-paint-shadows-hollow! v15-paint-shadows-mode! v15-paint-inset-rrect! v15-shadow-work-px PresentedAction make-presentedaction v15-presented-action-eq? StreamEntry SEMarker SECov v15-stream-add-cov v15-stream-add-marker v15-trans-floor-step v15-hit-test v15-hit-test-marker-info)
+    v15-div255-exact v15-blend-channel v15-eff-opacity v15-parse-opacity v15-parse-letter-spacing CssGradStop cssgradstop-rgba at-gs CssGradient make-cssgradient cssgradient-stops v15-parse-gradient v15-grad-sample v15-gradient-str-opaque? v15-gradient-alpha-at v15-bgclip v15-surf-alpha-at v15-rrect-row-inset v15-subst-cc-fg v15-eval-bg-decl v15-paint-gradient-clip! v15-paint-gradient-rrect-bg! CssShadow make-cssshadow cssshadow-ox cssshadow-oy cssshadow-blur cssshadow-spread cssshadow-inset v15-parse-box-shadow v15-parse-box-shadows v15-canon-shadows v15-shadow-flags v15-sanitize-pseudo-content v15-pseudo-prop-allowed? v15-parse-nth-child v15-match-nth-child? v15-match-simple-sel? v15-parse-aspect-ratio v15-aspect-ratio-resolve v15-object-fit-rects FrameBudget framebudget-fx-px framebudget-raster-px framebudget-fx-hit framebudget-raster-hit v15-budget-empty v15-budget-any-hit? v15-budget-charge-raster v15-budget-charge-fx v15-paint-shadow-clip! v15-paint-shadows-hollow! v15-paint-shadows-mode! v15-paint-inset-rrect! v15-shadow-work-px PresentedAction make-presentedaction v15-presented-action-eq? StreamEntry SEMarker SECov v15-stream-add-cov v15-stream-add-marker v15-trans-floor-step v15-hit-test v15-hit-test-marker-info)
   (import browser.verify_sec :as vs)
   (import browser.limits :as lim)
   (import common_util :as _cu)
@@ -51,6 +51,8 @@
   ;; True when gradient string `s` is fully opaque.
   (def v15-gradient-str-opaque? ((s str)) -> bool (fx/v15-gradient-str-opaque? s))
   ;; Straight-alpha of gradient `g` at local pixel `(lx, ly)`.
+  (def v15-bgclip ((s str)) -> (pair i64 str) (fx/v15-bgclip s))
+  (def v15-surf-alpha-at ((s str) (ba i64) (w i64) (h i64) (rad i64) (x i64) (y i64) (q i64)) -> i64 (fx/v15-surf-alpha-at s ba w h rad x y q))
   (def v15-gradient-alpha-at ((g CssGradient) (eff-op i64) (gw0 i64) (gh0 i64) (lx i64) (ly i64)) -> i64 (fx/v15-gradient-alpha-at g eff-op gw0 gh0 lx ly))
   ;; Horizontal inset on row `ry` of rounded rect of height `hh` and radius `rad`.
   (def v15-rrect-row-inset ((ry i64) (hh i64) (rad i64)) -> i64 (fx/v15-rrect-row-inset ry hh rad))
@@ -67,7 +69,7 @@
   (def v15-paint-gradient-rrect-bg! ((buf !u8-vec) (bw i64) (bh i64) (x i64) (y i64) (w i64) (h i64) (rad0 i64)
                                      (g CssGradient) (bg0 i64) (eff-op i64) (use-fx? bool)
                                      (rx0 i64) (ry0 i64) (rx1 i64) (ry1 i64)) -> !u8-vec
-    (fx/v15-paint-gradient-rrect-bg! buf bw bh x y w h rad0 g bg0 eff-op use-fx? rx0 ry0 rx1 ry1))
+    (fx/v15-paint-gradient-rrect-bg! buf bw bh x y w h 0 rad0 g bg0 eff-op use-fx? rx0 ry0 rx1 ry1))
   ;; Construct a `CssShadow`.
   (def make-cssshadow ((ox i64) (oy i64) (bl i64) (sp i64) (rgba i64) (ins bool)) -> CssShadow (fx/make-cssshadow ox oy bl sp rgba ins))
   ;; Accessor for shadow `ox`.

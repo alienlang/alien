@@ -535,8 +535,8 @@
     (list "lib/browser/web_grid_table.aln" "clamp-content-w"
       (cat "(((st ws/Sty) (cap i64) (padh i64) (w i64)) -> i64 "
            "(if (not (ws/sty-has-box st)) w (let ((bb (bb? st))) "
-           "(clamp-b bb padh cap (ws/sg1 st \"minw\") (ws/sg0 st \"minwp\") nil "
-           "(clamp-b bb padh cap (ws/sg1 st \"maxw\") (ws/sg0 st \"maxwp\") t w)))))"))
+           "(clamp-b bb padh cap (ws/ig1 st 49) (ws/ig0 st 93) nil "
+           "(clamp-b bb padh cap (ws/ig1 st 50) (ws/ig0 st 94) t w)))))"))
     (list "lib/browser/web_v15f.aln" "div255-go"
       "(((x i64)) -> i64 (let* ((xc (_cu/clampi x 0 65025)) (t0 (fx+ xc 128))) (fxshr (fx+ t0 (fxshr t0 8)) 8)))")
     (list "lib/browser/web_v15f.aln" "v15-eff-opacity"

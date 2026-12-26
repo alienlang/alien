@@ -21,11 +21,20 @@
 (def- dg-str ((h i64) (s str)) -> i64 (dg-bytes (dg h (len s)) s 0))
 (def- dg-bool ((h i64) (b bool)) -> i64 (dg h (if b 1 0)))
 (def- dg-strs ((h i64) (xs (list str))) -> i64 (if (null xs) (dg h -7) (dg-strs (dg-str h (car xs)) (cdr xs))))
-;; Fold both maps of a style in sorted key order.
+;; Fold the custom properties of a style in sorted key order. Other keys of the map are private to the engine.
 (def- dg-smap ((h i64) (m (map str str)) (ks (list str))) -> i64
-  (if (null ks) (dg h -11) (dg-smap (dg-str (dg-str h (car ks)) (ws/gs m (car ks))) m (cdr ks))))
-(def- dg-imap ((h i64) (m (map str i64)) (ks (list str))) -> i64
-  (if (null ks) (dg h -13) (dg-imap (dg (dg-str h (car ks)) (ws/gi m (car ks) 0)) m (cdr ks))))
+  (cond ((null ks) (dg h -11)) ((or (fx< (len (car ks)) 2) (not (fx= (bytes-u16-at (car ks) 0) 11565))) (dg-smap h m (cdr ks))) (t (dg-smap (dg-str (dg-str h (car ks)) (ws/gs m (car ks))) m (cdr ks)))))
+;; Fold the fields `ks` of a style through the public accessor. An unset field counts as 0, its default; the transform fields `tr_*` count only when a
+;; transform is set.
+(def- dg-fields ((h i64) (st ws/Sty) (ks (list str))) -> i64
+  (if (null ks) (dg h -13) (dg-fields (dg (dg-str h (car ks)) (if (and (fx= (ws/sg st "tr_set" 0) 0) (fx> (len (car ks)) 2) (fx= (byte (car ks) 2) 95)) 0 (ws/sg st (car ks) 0))) st (cdr ks))))
+;; Words of `s` from byte `i` on.
+(def- words ((s str) (i i64)) -> (list str)
+  (let ((e (bytes-find-byte s i 32))) (if (fx< e 0) (list (sub s i (len s))) (cons (sub s i e) (words s (fx+ e 1))))))
+;; Names of the integer style fields.
+(def- fields () -> (list str)
+  (words (cat "ac ai align ar aself bbox bc bcol bg br bs bspc cbh cbw cdepth clr cside disp ecell fb fbp fdir fg fi flt fs fsh gacp gap glanes grow gtr h hp hrun hx ibg inline jc ji jself jst lc lca left lh liidx maxh maxhp maxw maxwp mb "
+                   "mcol minh minhp minw minwp ml mline mr mt mtrim op ord ovfx ovfy pb pbp pl pop pos pr pt ptp pwintr rad rgap rop shadow span tabsz taset tdec tdsp tlay top tovf tr_set tr_sy tr_yp twrp twrs vhcp vhid w wbo wbox wch wlc wp wrap ws wscol wsnw z") 0))
 
 ;; Seeded generator with a well-mixed high half; `pick` draws an index from it.
 (def- nx ((st i64)) -> i64 (fxand (fx+ (fx* st 1103515245) 12345) 2147483647))
@@ -112,8 +121,8 @@
     (css/css-flatten-rules-decls (css/css-sort-rules rs (len rs)) (css/css-parse-decls-fast inl))))
 
 (def- dg-sty ((h i64) (s ws/Sty)) -> i64
-  (let ((m (ws/sty-s s)) (v (ws/sty-vars s)))
-    (dg (dg (dg (dg (dg (dg (dg-str (dg-smap (dg-imap h m (lim/lim-mkeys-s m)) v (lim/lim-mkeys-s v)) (ws/sty-sh-s s)) (ws/sty-fg s)) (ws/sty-fs s))
+  (let ((v (ws/sty-vars s)))
+    (dg (dg (dg (dg (dg (dg (dg-str (dg-smap (dg-fields h s (fields)) v (lim/lim-mkeys-s v)) (ws/sty-sh-s s)) (ws/sty-fg s)) (ws/sty-fs s))
       (ws/sty-lh s)) (ws/sty-disp s)) (ws/sty-flags s)) (ws/sty-op s))))
 (def- cascade ((h i64) (st i64) (k i64)) -> i64
   (if (fx<= k 0) h
@@ -181,9 +190,9 @@
 (def main () -> i64 !io
   (let* ((np (fx* (len (props)) (len (vals)))) (ns (len (sels))) (doc (match (h5/html-parse (page)) ((res/Ok d) d) ((res/Err e) (error e)))))
     (fx+ (check "parsing" (parsing (basis) 11 1500) 66364760)
-      (fx+ (check "cascade" (cascade (basis) 23 2000) 349430346)
+      (fx+ (check "cascade" (cascade (basis) 23 2000) 4010863209)
         (fx+ (check "rollback" (rollback (basis) 0 (len (props))) 876530600)
-        (fx+ (check "applied" (applied (basis) 0 np) 2918255306)
+        (fx+ (check "applied" (applied (basis) 0 np) 1899163726)
           (fx+ (check "scans" (scans (basis) 37 6000) 4201825832)
             (fx+ (check "selected" (selected (basis) doc 0 (fx* 5 (fx* ns ns))) 537137135)
                  (check "pages" (pages (basis) 41 150) 1811922023)))))))))

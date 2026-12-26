@@ -110,8 +110,8 @@
 
 ;; Width clamping.
 (def- clamp-faults () -> (list Fault)
-  (let ((min-eq "clamp_b_min_eq") (max-eq "clamp_b_max_eq") (outer "(ws/sg1 st \"minw\") (ws/sg0 st \"minwp\") nil\n                 (clamp-b bb padh cap ")
-        (inner "(ws/sg1 st \"maxw\") (ws/sg0 st \"maxwp\") t") (ship-min "(ws/imax w (adj-box bb r padh))") (mir-min "(max2 w (adj-box bb r padh))"))
+  (let ((min-eq "clamp_b_min_eq") (max-eq "clamp_b_max_eq") (outer "(ws/ig1 st 49) (ws/ig0 st 93) nil\n                 (clamp-b bb padh cap ")
+        (inner "(ws/ig1 st 50) (ws/ig0 st 94) t") (ship-min "(ws/imax w (adj-box bb r padh))") (mir-min "(max2 w (adj-box bb r padh))"))
     (list
       (direct "web_grid_table" ship-min "w" (ship-clamp "0" "0" "0" "20" "0" "-1" "0" "5") (mirror-clamp "0" "0" "0" "20" "0" "-1" "0" "5")
         (row "min_width_ignored" "clamp_content_ge_min_px" mir-min "w" "@h 0 0 20 0 (-1) 0 5 false" min-eq))
@@ -126,7 +126,7 @@
       (same "web_grid_table" "max_one_percent_skipped" "clamp_content_le_max_pct" "(if (fx> p 0) (let" "(if (fx> p 1) (let"
         (ship-clamp "0" "0" "1000" "-1" "0" "-1" "1" "1000") (mirror-clamp "0" "0" "1000" "-1" "0" "-1" "1" "1000")
         "@h 0 1000 (-1) 0 (-1) 1 1000 false" max-eq)
-      (pinned "web_grid_table" (cat outer inner " w)") (cat inner "\n                 (clamp-b bb padh cap (ws/sg1 st \"minw\") (ws/sg0 st \"minwp\") nil w)")
+      (pinned "web_grid_table" (cat outer inner " w)") (cat inner "\n                 (clamp-b bb padh cap (ws/ig1 st 49) (ws/ig0 st 93) nil w)")
         (ship-clamp "0" "0" "0" "20" "0" "10" "0" "15") (mirror-clamp "0" "0" "0" "20" "0" "10" "0" "15")
         (row "max_beats_min" "clamp_content_min_beats_max" "(clamp-b bb padh cap mnw mnp nil (clamp-b bb padh cap mxw mxp t w))"
              "(clamp-b bb padh cap mxw mxp t (clamp-b bb padh cap mnw mnp nil w))" "@h 0 0 20 0 10 0 15 false" ""))
@@ -359,8 +359,8 @@
     (vec "band_caps_too_deep" "lib/browser/paint_band.aln" "(top-end0 (fx+ y0 ncap))" "(top-end0 (fx+ y0 100000))")
     (vec "band_cap_offset" "lib/browser/paint_band.aln" "(u8-vec-copy-str buf off row)" "(u8-vec-copy-str buf (fx+ off 4096) row)")
     (vec "band_body_offset" "lib/browser/paint_band.aln" "(u8-vec-copy-str-2d buf off stride rem s1))))" "(u8-vec-copy-str-2d buf 0 stride rem s1))))")
-    (vec "border_box_ignored" "lib/browser/web_grid_table.aln" "(def- bb? ((st ws/Sty)) -> bool (fx= (ws/g0 \"bbox\" st) 1))" "(def- bb? ((st ws/Sty)) -> bool nil)")
-    (vec "style_default_one" "lib/browser/web_style.aln" "(def sg0 ((st Sty) (k str)) -> i64 (sg st k 0))" "(def sg0 ((st Sty) (k str)) -> i64 (sg st k 1))")
+    (vec "border_box_ignored" "lib/browser/web_grid_table.aln" "(def- bb? ((st ws/Sty)) -> bool (fx= (ws/ig0 st 17) 1))" "(def- bb? ((st ws/Sty)) -> bool nil)")
+    (vec "style_default_one" "lib/browser/web_style.aln" "(def- ig0 ((st Sty) (k i64)) -> i64 (ig st k 0))" "(def- ig0 ((st Sty) (k i64)) -> i64 (ig st k 1))")
     ;; The constructor is positional, so the packed words change places.
     (vec "style_words_swapped" "lib/browser/web_style.aln" "(p1 i64) (p2 i64))\n" "(p2 i64) (p1 i64))\n")
     (vec "stop_channels_swapped" "lib/browser/web_v18.aln" "(def- rgba-g ((c i64)) -> i64 (fxand (fxshr c 16) 255))" "(def- rgba-g ((c i64)) -> i64 (fxand (fxshr c 8) 255))")
@@ -380,8 +380,8 @@
   (list
     (vec "dup_defun_local_ipv4" "lib/browser/sec_url.aln" "(def- ipv4-private? ((v i64)) -> bool"
          "(defun-local ipv4-private? ((v i64)) -> bool nil)\n  (def- ipv4-private? ((v i64)) -> bool")
-    (vec "dup_defun_pos0" "lib/browser/web_style.aln" "(def pos0 ((v i64)) -> i64 (if (fx> v 0) v 0))"
-         "(defun pos0 ((v i64)) -> i64 0)\n  (def pos0 ((v i64)) -> i64 (if (fx> v 0) v 0))")
+    (vec "dup_defun_pos0" "lib/browser/web_style.aln" "(def- pos0 ((v i64)) -> i64 (if (fx> v 0) v 0))"
+         "(defun pos0 ((v i64)) -> i64 0)\n  (def- pos0 ((v i64)) -> i64 (if (fx> v 0) v 0))")
     (vec "shadow_def_fxshl" "lib/browser/paint_fx.aln" "(defmacro u>= (a b)"
          "(def- fxshl ((a i64) (b i64)) -> i64 a)\n  (defmacro u>= (a b)")
     (vec "shadow_defun_local_fxeq" "lib/browser/web_v13.aln" "(def- (tl a) ((xs (list a)))"

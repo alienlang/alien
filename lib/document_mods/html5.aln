@@ -23,7 +23,8 @@
   ;; Intentional no-inline pair/list helpers for Wasm32 `-O1` code size.
   (def- (ka a b) ((p (pair a b))) -> a (if (eq p "") (ka p) (car p)))
   (def- (kd a b) ((p (pair a b))) -> b (if (eq p "") (kd p) (cdr p)))
-  (def- (rv a) ((xs (list a))) -> (list a) (if (eq xs "") (rv xs) (reverse xs)))
+  (def- (rv-go a) ((xs (list a)) (acc (list a))) -> (list a) (if (null xs) acc (rv-go (cdr xs) (cons (car xs) acc))))
+  (def- (rv a) ((xs (list a))) -> (list a) (rv-go xs nil))
 
   ;; Parser and serializer budgets, clamped to the runtime ceilings (64 MiB strings, 33,554,432-element vectors).
   (struct HtmlLimits (bytes i64) (depth i64) (nodes i64) (attrs i64) (output i64))
@@ -35,11 +36,11 @@
   ;; Unindexed parsed fragment arena strictly for html5_sanitize (distinct type so it cannot reach selector APIs).
   (struct HtmlRawFragRec (src str) (mem i64-vec) (strs d/StrArr) (ctags d/StrArr) (root i64))
   (type HtmlRawFrag HtmlRawFragRec)
-  (def htmlrawfrag-src ((f HtmlRawFrag)) -> str (htmlrawfragrec-src f))
-  (def htmlrawfrag-mem ((f HtmlRawFrag)) -> i64-vec (htmlrawfragrec-mem f))
-  (def htmlrawfrag-strs ((f HtmlRawFrag)) -> (pvec str) (d/strarr->pvec (htmlrawfragrec-strs f)))
-  (def htmlrawfrag-ctags ((f HtmlRawFrag)) -> (pvec str) (d/strarr->pvec (htmlrawfragrec-ctags f)))
-  (def htmlrawfrag-root ((f HtmlRawFrag)) -> i64 (htmlrawfragrec-root f))
+  (def- htmlrawfrag-src ((f HtmlRawFrag)) -> str (htmlrawfragrec-src f))
+  (def- htmlrawfrag-mem ((f HtmlRawFrag)) -> i64-vec (htmlrawfragrec-mem f))
+  (def- htmlrawfrag-strs ((f HtmlRawFrag)) -> (pvec str) (d/strarr->pvec (htmlrawfragrec-strs f)))
+  (def- htmlrawfrag-ctags ((f HtmlRawFrag)) -> (pvec str) (d/strarr->pvec (htmlrawfragrec-ctags f)))
+  (def- htmlrawfrag-root ((f HtmlRawFrag)) -> i64 (htmlrawfragrec-root f))
 
   ;; Private EOF wrapper letting one step driver produce either a full HtmlDoc or an HtmlRawFrag.
   (data ParseOut (OutDoc (doc HtmlDoc)) (OutRaw (frag HtmlRawFrag)))
@@ -52,17 +53,17 @@
     (cond ((fixnump v) (clamp-i64 v lo hi)) ((and (numberp v) (not (f64p v))) (if (< v 0) lo hi)) (t lo)))
 
   ;; Builds limits from i64 arguments without pulling polymorphic BigInt/int runtime into callers.
-  (def html-limits-i64 ((bytes i64) (depth i64) (nodes i64) (attrs i64) (output i64)) -> HtmlLimits
+  (def- html-limits-i64 ((bytes i64) (depth i64) (nodes i64) (attrs i64) (output i64)) -> HtmlLimits
     (make-htmllimits (clamp-i64 bytes 0 67108864) (clamp-i64 depth 1 100000) (clamp-i64 nodes 1 2000000)
       (clamp-i64 attrs 0 4096) (clamp-i64 output 0 67108864)))
 
   ;; Builds limits: input bytes, open-element depth, nodes, attributes per element and serialized output bytes.
-  (def (html-limits a b c e f) ((bytes a) (depth b) (nodes c) (attrs e) (output f)) -> HtmlLimits
+  (def- (html-limits a b c e f) ((bytes a) (depth b) (nodes c) (attrs e) (output f)) -> HtmlLimits
     (make-htmllimits (clamp bytes 0 67108864) (clamp depth 1 100000) (clamp nodes 1 2000000) (clamp attrs 0 4096)
       (clamp output 0 67108864)))
 
   ;; Default limits: 64 MiB input and output, depth 512, 2,000,000 nodes and 256 attributes per element.
-  (def html-default-limits () -> HtmlLimits
+  (def- html-default-limits () -> HtmlLimits
     (make-htmllimits 67108864 512 2000000 256 67108864))
 
   ;; Arena word ceiling: the runtime vector limit.
@@ -494,18 +495,18 @@
 
   ;; Hashes v[a..b) to two bloom bits (FNV-1a folded to 60 bits); the range is clamped to v, so any integers are
   ;; accepted.
-  (def html-class-bits ((v str) (a int) (b int)) -> i64
+  (def- html-class-bits ((v str) (a int) (b int)) -> i64
     (let* ((a1 (clamp-int a 0 (len v))) (b1 (clamp-int b a1 (len v))))
       (bloom2 (fnv v a1 b1 2166136261))))
 
   ;; Hashes an id value v[a..b) to two bloom bits, seeded apart from class tokens (range clamped like
   ;; html-class-bits).
-  (def html-id-bits ((v str) (a int) (b int)) -> i64
+  (def- html-id-bits ((v str) (a int) (b int)) -> i64
     (let* ((a1 (clamp-int a 0 (len v))) (b1 (clamp-int b a1 (len v))))
       (bloom2 (fnv v a1 b1 84696351))))
 
   ;; Maps a tag id to two non-negative bloom bits in [0, 59] with zero division for ancestor prefiltering.
-  (def html-tag-bit ((tag i64)) -> i64
+  (def- html-tag-bit ((tag i64)) -> i64
     (let ((t1 (fx+ tag 1)))
       (fxor (fxshl 1 (fxand (fxshr (fx* t1 2654435761) 26) 31))
             (fxshl 1 (fx+ 28 (fxand (fxshr (fx* t1 1597334677) 26) 31))))))
@@ -1384,7 +1385,7 @@
       (match (step s n m2 (d/make-parsesrc s (strs0)) (d/strarr-empty) (make-map) 0 nil) ((res/Err e) (res/Err e)) ((res/Ok out) (match out ((OutDoc d) (res/Ok d)) ((OutRaw _) (res/Err "html5: internal parse error")))))))
   ;; Parses a complete document using the canonical WHATWG tree builder (omits the speculative fast-path clone for compact Wasm32 builds)
   ;; under i64 caps clamped like `html-limits-i64`, so callers need not link the `HtmlLimits` record.
-  (def html-parse-std-i64 ((src str) (bytes i64) (depth i64) (nodes i64) (attrs i64)) -> (res/Result HtmlDoc str)
+  (def- html-parse-std-i64 ((src str) (bytes i64) (depth i64) (nodes i64) (attrs i64)) -> (res/Result HtmlDoc str)
     (if (fx> (len src) (clamp-i64 bytes 0 67108864)) (res/Err "html5: input exceeds max-bytes")
       (let ((s (tok/tok-normalize src)) (ln (clamp-i64 nodes 1 2000000))) (html-parse-std-go s (len s) (clamp-i64 depth 1 100000) ln (clamp-i64 attrs 0 4096) (tok/tok-arena-estimate s ln 18)))))
   ;; `html-parse-std-i64` under the default caps for markup written by a serializer. Its explicit tags need about nine arena words each,
@@ -1396,17 +1397,17 @@
              (std? (or (fx>= n 33554000) (fx>= (bytes-find-byte s 0 0) 0))) (est (tok/tok-arena-estimate s ln (if std? 18 9))))
         (html-parse-std-go s n (htmllimits-depth lim) ln (htmllimits-attrs lim) (if std? est (fx+ est (fx+ (fxshr est 7) 1)))))))
   ;; `html-parse-std-i64` under a caller-built `HtmlLimits`.
-  (def html-parse-opts-std ((src str) (lim HtmlLimits)) -> (res/Result HtmlDoc str)
+  (def- html-parse-opts-std ((src str) (lim HtmlLimits)) -> (res/Result HtmlDoc str)
     (html-parse-std-i64 src (htmllimits-bytes lim) (htmllimits-depth lim) (htmllimits-nodes lim) (htmllimits-attrs lim)))
   ;; Parses a complete document under limits (single-pass fast path with seamless WHATWG fallback).
-  (def html-parse-opts ((src str) (lim HtmlLimits)) -> (res/Result HtmlDoc str)
+  (def- html-parse-opts ((src str) (lim HtmlLimits)) -> (res/Result HtmlDoc str)
     (if (fx> (len src) (htmllimits-bytes lim)) (res/Err "html5: input exceeds max-bytes")
       (let* ((s (tok/tok-normalize src)) (n (len s)) (ld (htmllimits-depth lim)) (ln (htmllimits-nodes lim)) (la (htmllimits-attrs lim))
              (fast? (and (fx>= n 15) (fx< n 33554000) (fx= (byte s 0) 60) (fx= (byte s 1) 33) (fx>= ln 8) (fx>= ld 4) (fx< (bytes-find-byte s 0 0) 0))))
         (if fast? (html-parse-opts-fast s n ld ln la) (html-parse-std-go s n ld ln la (tok/tok-arena-estimate s ln 18))))))
 
   ;; Parses a complete document under the default limits.
-  (def (html-parse a) ((src a)) -> (res/Result HtmlDoc str)
+  (def- (html-parse a) ((src a)) -> (res/Result HtmlDoc str)
     (if (stringp src) (html-parse-opts (str src) (html-default-limits)) (res/Err "html5: input must be a string")))
 
   ;; Tokenizer state for a fragment context tag (13.4 step 4), with scripting disabled.
@@ -1431,60 +1432,60 @@
 
   ;; Parses an HTML fragment in the context of an element named ctx (HTML namespace, or "svg"/"math" roots), as for
   ;; innerHTML (13.4). The fragment is the children of the returned document's root element.
-  (def html-parse-fragment-opts ((src str) (ctx str) (lim HtmlLimits)) -> (res/Result HtmlDoc str)
+  (def- html-parse-fragment-opts ((src str) (ctx str) (lim HtmlLimits)) -> (res/Result HtmlDoc str)
     (match (parse-fragment-impl src ctx lim nil)
       ((res/Err e) (res/Err e))
       ((res/Ok out) (match out ((OutDoc d) (res/Ok d)) ((OutRaw _) (res/Err "html5: internal parse error"))))))
 
   ;; Parses an HTML fragment into an unindexed HtmlRawFrag for html5_sanitize (cannot be passed to selector APIs).
-  (def html-parse-fragment-raw ((src str) (ctx str) (lim HtmlLimits)) -> (res/Result HtmlRawFrag str)
+  (def- html-parse-fragment-raw ((src str) (ctx str) (lim HtmlLimits)) -> (res/Result HtmlRawFrag str)
     (match (parse-fragment-impl src ctx lim t)
       ((res/Err e) (res/Err e))
       ((res/Ok out) (match out ((OutRaw f) (res/Ok f)) ((OutDoc _) (res/Err "html5: internal parse error"))))))
 
   ;; Parses a fragment in a body context under the default limits.
-  (def (html-parse-fragment a) ((src a)) -> (res/Result HtmlDoc str)
+  (def- (html-parse-fragment a) ((src a)) -> (res/Result HtmlDoc str)
     (if (stringp src) (html-parse-fragment-opts (str src) "body" (html-default-limits))
       (res/Err "html5: input must be a string")))
 
   ;; Returns the arena of a document (read-only use by sibling modules).
-  (def html-doc-mem ((doc HtmlDoc)) -> i64-vec (htmldoc-mem doc))
+  (def- html-doc-mem ((doc HtmlDoc)) -> i64-vec (htmldoc-mem doc))
 
   ;; Returns the normalized source of a document.
-  (def html-doc-src ((doc HtmlDoc)) -> str (htmldoc-src doc))
+  (def- html-doc-src ((doc HtmlDoc)) -> str (htmldoc-src doc))
 
   ;; Returns the string table of a document.
-  (def html-doc-strs ((doc HtmlDoc)) -> (pvec str) (d/strarr->pvec (htmldoc-strs doc)))
+  (def- html-doc-strs ((doc HtmlDoc)) -> (pvec str) (d/strarr->pvec (htmldoc-strs doc)))
 
   ;; Returns the compact StrArr string table of a document in O(1) without pvec conversion.
-  (def html-doc-strarr ((doc HtmlDoc)) -> d/StrArr (htmldoc-strs doc))
+  (def- html-doc-strarr ((doc HtmlDoc)) -> d/StrArr (htmldoc-strs doc))
 
   ;; Returns the custom-tag name table of a document (indexed by tag - 4096).
-  (def html-doc-ctags ((doc HtmlDoc)) -> (pvec str) (d/strarr->pvec (htmldoc-ctags doc)))
+  (def- html-doc-ctags ((doc HtmlDoc)) -> (pvec str) (d/strarr->pvec (htmldoc-ctags doc)))
 
   ;; Returns the interned-name index of a document.
-  (def html-doc-names ((doc HtmlDoc)) -> (map str i64) (htmldoc-names doc))
+  (def- html-doc-names ((doc HtmlDoc)) -> (map str i64) (htmldoc-names doc))
 
   ;; Returns the exact-length document-order element index: one [id<<20|tag, cls, anc] triple per element.
-  (def html-doc-order ((doc HtmlDoc)) -> i64-vec
+  (def- html-doc-order ((doc HtmlDoc)) -> i64-vec
     (let ((ord (htmldoc-order doc)) (ok (htmldoc-order-len doc)))
       (if (fx= ok (len ord)) ord (bytes-to-i64-vec (bytes-from-tvec ord 0 ok) 0 ok))))
 
   ;; Returns the backing document-order element vector without trimming (length in html-doc-order-len).
-  (def html-doc-order-raw ((doc HtmlDoc)) -> i64-vec (htmldoc-order doc))
+  (def- html-doc-order-raw ((doc HtmlDoc)) -> i64-vec (htmldoc-order doc))
 
   ;; Returns the valid word count (3 * element count) of html-doc-order-raw.
-  (def html-doc-order-len ((doc HtmlDoc)) -> i64 (htmldoc-order-len doc))
+  (def- html-doc-order-len ((doc HtmlDoc)) -> i64 (htmldoc-order-len doc))
   ;; Returns the compact reverse per-tag index (0..159 heads, 160+ei prev).
-  (def html-doc-tidx ((doc HtmlDoc)) -> i32-vec (htmldoc-tidx doc))
+  (def- html-doc-tidx ((doc HtmlDoc)) -> i32-vec (htmldoc-tidx doc))
 
   ;; Returns the id a tag name has in doc (known or interned), or -1 when no element of doc can have it.
-  (def html-tag-id-of ((doc HtmlDoc) (name str)) -> i64
+  (def- html-tag-id-of ((doc HtmlDoc) (name str)) -> i64
     (let* ((lc (bytes-ascii-downcase name)) (k (tg/html-tag-id lc 0 (len lc))))
       (if (fx> k 0) k (get-or (htmldoc-names doc) lc -1))))
 
   ;; Returns the Document node, or for a fragment its root element.
-  (def html-document ((doc HtmlDoc)) -> i64 (htmldoc-root doc))
+  (def- html-document ((doc HtmlDoc)) -> i64 (htmldoc-root doc))
 
   ;; Returns id when it is a node record of doc, else -1: wide integers, positions below the node heap or too close
   ;; to the end for the node's record size (4 text1, 7 comment/doctype, 8 doc/elem/text), and non-header words are rejected.
@@ -1506,16 +1507,16 @@
         -1)))
 
   ;; True when id is a node record of doc.
-  (def html-node? ((doc HtmlDoc) (id int)) -> bool (fx>= (node-id doc id) 0))
+  (def- html-node? ((doc HtmlDoc) (id int)) -> bool (fx>= (node-id doc id) 0))
 
   ;; Returns the kind of a node: document, element, text, comment, doctype, or invalid for a foreign handle.
-  (def html-node-kind ((doc HtmlDoc) (id int)) -> sym
+  (def- html-node-kind ((doc HtmlDoc) (id int)) -> sym
     (let ((n (node-id doc id)))
       (if (fx< n 0) 'invalid
         (case (d/nd-kind (htmldoc-mem doc) n) ((0) 'document) ((1) 'element) ((2) 'text) ((3) 'comment) (else 'doctype)))))
 
   ;; Returns the lowercase local name of an element (the DOCTYPE name for a doctype node), or "".
-  (def html-tag-name ((doc HtmlDoc) (id int)) -> str
+  (def- html-tag-name ((doc HtmlDoc) (id int)) -> str
     (let ((n (node-id doc id)))
       (if (fx< n 0) ""
         (let* ((m (htmldoc-mem doc)) (k (d/nd-kind m n)))
@@ -1530,13 +1531,13 @@
         (if (fx< i (d/strarr-len ct)) (d/strarr-ref ct i) ""))))
 
   ;; Returns the namespace of an element: html, svg or mathml.
-  (def html-namespace ((doc HtmlDoc) (id int)) -> sym
+  (def- html-namespace ((doc HtmlDoc) (id int)) -> sym
     (let ((n (node-id doc id)))
       (if (fx< n 0) 'html
         (case (d/nd-ns (htmldoc-mem doc) n) ((1) 'svg) ((2) 'mathml) (else 'html)))))
 
   ;; Returns the value of attribute name (matched lowercase) on an element.
-  (def html-attr ((doc HtmlDoc) (id int) (name str)) -> (res/Option str)
+  (def- html-attr ((doc HtmlDoc) (id int) (name str)) -> (res/Option str)
     (let ((n (elem-id doc id)))
       (if (fx< n 0) (res/None)
         (let* ((m (htmldoc-mem doc)) (ps (d/make-parsesrc (htmldoc-src doc) (htmldoc-strs doc)))
@@ -1555,14 +1556,14 @@
                     (d/attr-value-str m ps r)) acc))))
 
   ;; Returns the attributes of an element in source order as (name . value) pairs.
-  (def html-attrs ((doc HtmlDoc) (id int)) -> (list (pair str str))
+  (def- html-attrs ((doc HtmlDoc) (id int)) -> (list (pair str str))
     (let ((n (elem-id doc id)))
       (if (fx< n 0) nil
         (let ((m (htmldoc-mem doc)))
           (attr-pairs m (d/make-parsesrc (htmldoc-src doc) (htmldoc-strs doc)) (d/nd-get m n y) (d/nd-get m n x) nil)))))
 
   ;; Returns the attribute names of an element in source order.
-  (def html-attr-names ((doc HtmlDoc) (id int)) -> (list str)
+  (def- html-attr-names ((doc HtmlDoc) (id int)) -> (list str)
     (names-of (html-attrs doc id) nil))
 
   ;; Maps attribute pairs to their names.
@@ -1570,12 +1571,12 @@
     (if (null xs) (rv acc) (names-of (kd xs) (cons (ka (ka xs)) acc))))
 
   ;; Returns the parent of a node, or -1.
-  (def html-parent ((doc HtmlDoc) (id int)) -> i64
+  (def- html-parent ((doc HtmlDoc) (id int)) -> i64
     (let ((n (node-id doc id))) (if (fx>= n 0) (d/nd-get (htmldoc-mem doc) n parent) -1)))
   ;; Previous sibling of a node in O(1) without allocating a child list, or -1.
-  (def html-prev-sibling ((doc HtmlDoc) (id int)) -> i64 (let ((n (node-id doc id))) (if (fx>= n 0) (d/nd-get (htmldoc-mem doc) n prev) -1)))
+  (def- html-prev-sibling ((doc HtmlDoc) (id int)) -> i64 (let ((n (node-id doc id))) (if (fx>= n 0) (d/nd-get (htmldoc-mem doc) n prev) -1)))
   ;; Next sibling of a node in O(1) without allocating a child list, or -1.
-  (def html-next-sibling ((doc HtmlDoc) (id int)) -> i64 (let ((n (node-id doc id))) (if (fx>= n 0) (d/nd-get (htmldoc-mem doc) n next) -1)))
+  (def- html-next-sibling ((doc HtmlDoc) (id int)) -> i64 (let ((n (node-id doc id))) (if (fx>= n 0) (d/nd-get (htmldoc-mem doc) n next) -1)))
   ;; Collects the children from c onward in reverse order, keeping elements only when elems? holds.
   (def- kids ((m i64-vec) (c i64) (elems? bool) (acc (list i64))) -> (list i64)
     (if (fx< c 0) acc
@@ -1584,11 +1585,11 @@
   (def- node-kids ((doc HtmlDoc) (id int) (elems? bool)) -> (list i64)
     (let ((n (node-id doc id))) (if (fx>= n 0) (let ((m (htmldoc-mem doc))) (if (fx<= (d/nd-kind m n) 1) (kids m (d/nd-get m n first) elems? nil) nil)) nil)))
   ;; Returns the child nodes of a node in order.
-  (def html-children ((doc HtmlDoc) (id int)) -> (list i64) (let ((ks (node-kids doc id nil))) (if (null ks) ks (rv ks))))
+  (def- html-children ((doc HtmlDoc) (id int)) -> (list i64) (let ((ks (node-kids doc id nil))) (if (null ks) ks (rv ks))))
   ;; Returns the child nodes of a node in reverse order, without the final reversal of `html-children`.
-  (def html-children-rev ((doc HtmlDoc) (id int)) -> (list i64) (node-kids doc id nil))
+  (def- html-children-rev ((doc HtmlDoc) (id int)) -> (list i64) (node-kids doc id nil))
   ;; Returns the element children of a node in order.
-  (def html-element-children ((doc HtmlDoc) (id int)) -> (list i64) (let ((ks (node-kids doc id t))) (if (null ks) ks (rv ks))))
+  (def- html-element-children ((doc HtmlDoc) (id int)) -> (list i64) (let ((ks (node-kids doc id t))) (if (null ks) ks (rv ks))))
 
   ;; Preorder walk of id's subtree collecting nodes (elements only when elems? holds), excluding id itself.
   (def- walk-collect ((m i64-vec) (root i64) (cur i64) (elems? bool) (acc (list i64))) -> (list i64)
@@ -1602,19 +1603,19 @@
           (t (let ((p (d/nd-get m node parent))) (if (or (fx< p 0) (fx= p root)) -1 (up-next m root p))))))
 
   ;; Returns all descendants of a node in document order.
-  (def html-descendants ((doc HtmlDoc) (id int)) -> (list i64)
+  (def- html-descendants ((doc HtmlDoc) (id int)) -> (list i64)
     (let ((n (node-id doc id))) (if (fx>= n 0) (let ((m (htmldoc-mem doc))) (if (fx<= (d/nd-kind m n) 1) (walk-collect m n (d/nd-get m n first) nil nil) nil)) nil)))
 
   ;; Returns every element of the document or fragment in document order.
-  (def html-elements ((doc HtmlDoc)) -> (list i64)
+  (def- html-elements ((doc HtmlDoc)) -> (list i64)
     (let* ((m (htmldoc-mem doc)) (r (htmldoc-root doc))) (walk-collect m r (d/nd-get m r first) t nil)))
 
   ;; Returns the first element child of the document (the html element), or -1.
-  (def html-root-element ((doc HtmlDoc)) -> i64
+  (def- html-root-element ((doc HtmlDoc)) -> i64
     (let ((xs (html-element-children doc (htmldoc-root doc)))) (if (null xs) -1 (ka xs))))
 
   ;; Returns the number of nodes created while parsing.
-  (def html-node-count ((doc HtmlDoc)) -> i64
+  (def- html-node-count ((doc HtmlDoc)) -> i64
     (let ((m (htmldoc-mem doc))) (d/reg m nodes)))
 
   ;; Appends the pieces of a text node from p to sb.
@@ -1632,7 +1633,7 @@
       (push-pieces m s st (d/nd-get m n x) sb)))
 
   ;; Returns the data of a text or comment node ("" for other kinds).
-  (def html-text ((doc HtmlDoc) (id int)) -> str
+  (def- html-text ((doc HtmlDoc) (id int)) -> str
     (let ((n (node-id doc id)))
       (if (fx< n 0) ""
         (let* ((m (htmldoc-mem doc)) (k (d/nd-kind m n)) (s (htmldoc-src doc)) (st (htmldoc-strs doc)))
@@ -1655,7 +1656,7 @@
         (text-walk m s st root (if (fx>= f 0) f (up-next m root cur)) sb1))))
 
   ;; Returns the concatenated data of all text nodes in a node's subtree (the node itself when it is text).
-  (def html-text-content ((doc HtmlDoc) (id int)) -> str
+  (def- html-text-content ((doc HtmlDoc) (id int)) -> str
     (let ((n (node-id doc id)))
       (cond ((fx< n 0) "")
             ((fx= (d/nd-kind (htmldoc-mem doc) n) 2) (html-text doc n))
@@ -1722,7 +1723,7 @@
         (t (esc-end-swar x (fx+ i 2) e lut cls)))))
 
   ;; Finds the next byte of x[i..e) needing escape for cls (1 text, 2 attr, 4 san-text, 8 san-attr), clamping to [0, len x].
-  (def html-esc-end ((x str) (i i64) (e i64) (cls i64)) -> i64
+  (def- html-esc-end ((x str) (i i64) (e i64) (cls i64)) -> i64
     (let* ((n (len x)) (e1 (if (fx< e 0) 0 e)) (e0 (if (fx> e1 n) n e1)) (i0 (if (fx< i 0) 0 i)))
       (esc-end-in x i0 e0 cls)))
 
@@ -1866,13 +1867,13 @@
       (emit-close sb2 doc m node cap)))
 
   ;; Serializes a document (or fragment) with the output limit of lim (13.3).
-  (def html-serialize-opts ((doc HtmlDoc) (lim HtmlLimits)) -> (res/Result str str) (serialize-node doc (htmldoc-root doc) nil (htmllimits-output lim)))
+  (def- html-serialize-opts ((doc HtmlDoc) (lim HtmlLimits)) -> (res/Result str str) (serialize-node doc (htmldoc-root doc) nil (htmllimits-output lim)))
 
   ;; Serializes a document (or fragment) under the default 64 MiB output limit.
-  (def html-serialize ((doc HtmlDoc)) -> (res/Result str str) (html-serialize-opts doc (html-default-limits)))
+  (def- html-serialize ((doc HtmlDoc)) -> (res/Result str str) (html-serialize-opts doc (html-default-limits)))
 
   ;; Serializes the children of a node (innerHTML).
-  (def html-inner-html ((doc HtmlDoc) (node int)) -> (res/Result str str) (serialize-node doc (node-id doc node) nil 67108864))
+  (def- html-inner-html ((doc HtmlDoc) (node int)) -> (res/Result str str) (serialize-node doc (node-id doc node) nil 67108864))
 
   ;; Serializes a node with its subtree (outerHTML).
-  (def html-outer-html ((doc HtmlDoc) (node int)) -> (res/Result str str) (serialize-node doc (node-id doc node) t 67108864)))
+  (def- html-outer-html ((doc HtmlDoc) (node int)) -> (res/Result str str) (serialize-node doc (node-id doc node) t 67108864)))

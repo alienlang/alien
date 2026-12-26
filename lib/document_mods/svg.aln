@@ -35,11 +35,11 @@
   (type SvgPaint sp/SvgPaint)
 
   ;; Re-exports color, transform, and path-d parsers for direct callers and tests.
-  (def svg-parse-color ((s str)) -> (? SvgPaint) (sp/svg-parse-color s))
+  (def- svg-parse-color ((s str)) -> (? SvgPaint) (sp/svg-parse-color s))
   ;; Re-exports SVG transform="..." parser.
-  (def svg-parse-transform ((s str)) -> m/Matrix (sp/svg-parse-transform s))
+  (def- svg-parse-transform ((s str)) -> m/Matrix (sp/svg-parse-transform s))
   ;; Re-exports SVG path d="..." parser with segment cap.
-  (def svg-parse-path-d ((d str) (max-segs i64)) -> (res/Result rp/Path str) (sp/svg-parse-path-d d max-segs))
+  (def- svg-parse-path-d ((d str) (max-segs i64)) -> (res/Result rp/Path str) (sp/svg-parse-path-d d max-segs))
 
   ;; Resource limits enforced before XML parsing, gradient expansion, or canvas allocation.
   (struct SvgLimits
@@ -54,11 +54,11 @@
     (max-defs i64))
 
   ;; Default SVG security limits: 16 MiB XML, depth 128, 100k elements, 4096x4096, 16 MP, 500k segs/edges, 4096 defs.
-  (def svg-default-limits () -> SvgLimits
+  (def- svg-default-limits () -> SvgLimits
     (make-svglimits 16777216 128 100000 4096 4096 16777216 500000 500000 4096))
 
   ;; Constructs clamped SvgLimits safely for any integer inputs.
-  (def (svg-limits a b c d e f g h i) ((xb a) (dp b) (el c) (mw d) (mh e) (mp f) (ms g) (me h) (md i)) -> SvgLimits
+  (def- (svg-limits a b c d e f g h i) ((xb a) (dp b) (el c) (mw d) (mh e) (mp f) (ms g) (me h) (md i)) -> SvgLimits
     (make-svglimits
       (m/clamp-cap xb 67108864)
       (m/clamp-cap dp 256)
@@ -958,7 +958,7 @@
       (svglimits-max-defs lim)))
 
   ;; Parses and renders an SVG document string with explicit output dimensions (0 = auto), SvgLimits, and optional TrueType font.
-  (def svg-render-opts ((xml-str str) (width i64) (height i64) (lim0 SvgLimits)
+  (def- svg-render-opts ((xml-str str) (width i64) (height i64) (lim0 SvgLimits)
                         (font (? ttf/TtfFont))) -> (res/Result r/Canvas str)
     (let ((lim (clamp-svg-limits lim0)))
       (if (fx> (len xml-str) (svglimits-max-xml-bytes lim))
@@ -994,16 +994,16 @@
                               (res/Ok (r/make-canvas-u8 ow oh (sc/px32-to-u8vec px1) rlim)))))))))))))))))
 
   ;; Parses and renders an SVG document string using default SvgLimits and automatic dimensions.
-  (def svg-render ((xml-str str)) -> (res/Result r/Canvas str)
+  (def- svg-render ((xml-str str)) -> (res/Result r/Canvas str)
     (svg-render-opts xml-str 0 0 (svg-default-limits) nil))
 
   ;; Parses, renders, and encodes an SVG document to PNG bytes with explicit options and optional TrueType font.
-  (def svg-render-to-png-opts ((xml-str str) (width i64) (height i64) (lim SvgLimits)
+  (def- svg-render-to-png-opts ((xml-str str) (width i64) (height i64) (lim SvgLimits)
                                (font (? ttf/TtfFont))) -> (res/Result str str)
     (match (svg-render-opts xml-str width height lim font)
       ((res/Err e) (res/Err e))
       ((res/Ok cv) (r/canvas-to-png cv))))
 
   ;; Parses, renders, and encodes an SVG document to PNG bytes using default options.
-  (def svg-render-to-png ((xml-str str)) -> (res/Result str str)
+  (def- svg-render-to-png ((xml-str str)) -> (res/Result str str)
     (svg-render-to-png-opts xml-str 0 0 (svg-default-limits) nil)))
