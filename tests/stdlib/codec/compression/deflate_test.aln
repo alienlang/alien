@@ -2995,7 +2995,7 @@
                        (rep "x" 63) "!" (rep "y" 66) "?" (rep "z" 200) "#"
                        (rep (cat "function encode_decode(x, y) { return x + y; }\n" p16 p8 p4 p1 "\n") 24)))
          (cm0-r (z/deflate-compress-level m0-body 6))
-         ;; Mode 1: dist==64 overlap + ln in 33..64, 65..128, 129..192, 193..258
+         ;; Mode 1: a dist=64 repeat with 150 and 210 byte runs.
          (s64 "0123456789abcdef0123456789ABCDEFghijklmnopqrstuvwxyzGHIJKLMNOPQR")
          (m1-rec (cat "{\"k\":\"" (rep "M" 150) "\",\"v\":\"" (rep "N" 210) "\",\"d\":\"" s64 s64 s64 s64 "\"}\n"))
          (m1-body (rep (cat m1-rec "A" m1-rec "BC") 40))
@@ -3170,15 +3170,15 @@
       ("deflate l1 w6 regime-transition (900K A + 2.2M hex + 900K A) ratio <= 1.4MB & roundtrip"
        (and (fx> (len reg-cs) 0) (fx<= (len reg-cs) 1400000) (zl-into-ok? reg-cs 0 5000000 reg-s))))))
 
-;; Emits k rounds of Mode-1 fused/unfused matches covering: Lit->Match fused ln=200 (copy-match! >192),
-;; lm-match fused ln=150 dist=40 (copy-match! 129..192 & lm-match dist<64), Lit->Match fused ln=140 dist=40 (dist<64),
-;; 11/12-bit secondary distances (d_sym 16..17, even ex=14), unfused ln=258 (copy-match! 4B tail), and unfused dist=17..20.
+;; Emits k rounds of Mode-1 matches after a literal: ln=200 at dist=75 and ln=130 at dist=40, which take
+;; the 145..208 and 129..144 copy-match! tiers, then 11/12-bit secondary distances (d_sym 16..17, even
+;; ex=14), ln=258 with the final 64B copy-match! store at offset 208, and short distances 17 and 20.
 (def- w7-m1-mats ((st W6S) (ll &i32-vec) (dt &i32-vec) (k i64)) -> W6S
   (if (fx<= k 0) st
-    (let* (;; Lit->Match FUSED (lu=4+5=9, dl=2 -> tot=11<=11): ln=200 (>192), dist=75 (sym 283, d_sym 12)
-           ;; lm-match FUSED (lu=4+4=8, dl=3 -> tot=11<=11): ln=130 (129..192), dist=40 (32..63; sym 280 eb=4, d_sym 10)
+    (let* (;; Literal, then ln=200 at dist=75 (145..208 copy-match! tier; sym 283, d_sym 12) and
+           ;; ln=130 at dist=40 (129..144 tier; sym 280 eb=4, d_sym 10).
            (s2 (w6-mats! (w6-push-lits st ll '(10)) ll dt (283 5 5 12 5 10 200 75) (280 4 15 10 4 7 130 40)))
-           ;; Lit->Match FUSED (lu=8, dl=3 -> tot=11<=11) + unfused ln=258/12 sec dist + dist=20/17
+           ;; Literal + ln=130 again, then ln=258 and ln=12 through secondary distances, then dist=20/17.
            (s7 (w6-mats! (w6-push-lits s2 ll '(11)) ll dt
                  (280 4 15 10 4 7 130 40) (285 0 0 17 7 14 258 399) (265 1 1 16 7 14 12 271)
                  (272 2 1 8 3 3 32 20) (265 1 1 8 3 0 12 17))))
@@ -3246,13 +3246,13 @@
          (c1 (raw-comp-into s 6 120000)))
     (and (fx> (len c1) 0) (raw-into-ok? c1 103000 200000 s) (raw-ok (z/deflate-compress-level s 6) s))))
 
-;; Wave-7 regressions: Mode-1 fused copy-match! (129..192 & >192, dist 32..63 on Lit->Match & lm-match),
-;; 11/12-bit secondary distances, unfused dist=17..20 & ln=258, Mode-0 fused dist=17..29, and L6 ring-wrap boundary.
+;; Wave-7 regressions: Mode-1 copy-match! at ln=130 and 200, 11/12-bit secondary distances,
+;; dist=17..20 and ln=258, Mode-0 fused dist=17..29, and the L6 ring-wrap boundary.
 (def- t-fused-inf-w7-regress ((tl Tally)) -> Tally
   (let* ((b1 (w7-build-m1-sec)) (raw (w6blk-raw b1)) (exp (w6blk-exp b1))
          (b0 (w7-build-m0-fused)))
     (checks tl
-      ("fused-inf w7 Mode-1 fused zmm255 (150/200, dist 40/75), 11/12b sec dist, dist=17..20 & ln=258"
+      ("fused-inf w7 Mode-1 copy-match! (130/200, dist 40/75), 11/12b sec dist, dist=17..20 & ln=258"
        (and (w6blk-ok b1) (raw-into-ok? raw 0 2000000 exp) (raw-into-ok? raw 40 2000000 exp)
             (raw-into-ok? raw 328 2000000 exp)
             (raw-into-err? (sub raw 0 (fx- (len raw) 2)) 512 2000000)
@@ -4002,7 +4002,7 @@
          ((sb !strbuf) (strbuf-push-str! (strbuf-new (fx+ 700 (fx* n 71))) dict)))
     (w7i-mlm-go dict sb 0 n 1234567)))
 
-;; Hand-built Mode-1 dynamic stream hitting lm-cont M+L+M(<=32B) with dist2=257 > ol2=137 (so2 < 0 fallback).
+;; Hand-built Mode-1 stream whose valid match, literal and carried match reach dist=257 with olen=137 in fused-loop-lm!.
 ;; 2400 trailing 2-bit literals keep payload >= 620 B (>= 512 B dyn-small? threshold) so into-ctx! enters fused-loop-lm!.
 (def- w7i-bad-dist2-stream () -> str
   (bdone (-> (dyn-head (lens! 274 65 2 66 2 256 3 264 3 273 2) (lens! 17 12 1 16 1))
@@ -4058,6 +4058,45 @@
          ((o !u8-vec) (z/deflate-decompress-into-ctx! bad 0 (len bad) (u8-vec-make 1024 0) 4096 cx)))
     (and (raw-err bad :dist-far) (fx= (z/deflate-into-len o) -9) (equal (z/deflate-into-err o) (e-msg :dist-far)))))
 
+;; Emits k Mode 1 db=25 rounds. Each round takes 32 bits and makes 76 bytes: 'B', a 12 byte match at
+;; dist=28, a 25 byte match at dist=25 and a 38 byte match at dist=100.
+(def- m1-db25-tokens ((w Bw) (k i64)) -> Bw
+  (if (fx<= k 0) w
+    (m1-db25-tokens (-> w
+                      (bcode 1 3)
+                      (bcode 5 3) (bput 1 1) (bcode 0 1) (bput 3 3)
+                      (bcode 6 3) (bput 2 2) (bcode 0 1) (bput 0 3)
+                      (bcode 7 3) (bput 3 3) (bcode 1 1) (bput 3 5)) (fx- k 1))))
+
+;; Emits k copies of ABCD, the seed literals for the Mode 1 db=25 stream below.
+(def- m1-db25-seed ((w Bw) (k i64)) -> Bw
+  (if (fx<= k 0) w (m1-db25-seed (bcodes w (0 3) (1 3) (2 3) (3 3)) (fx- k 1))))
+
+;; Wire-only copy of the r2 db=25 stream (dominant length 3, sym 273, dist 9/13): seed=32 is valid, while seed=1 carries 'B' as e0 above 2^31.
+;; That hand-off matters because the parallel dominant-length lookup sends dist=28 at olen=5 straight to lm-match; seed=0 takes the carried-match arm.
+(def- make-m1-db25-stream ((seed i64) (reps i64) (fin bool)) -> str
+  (let* ((w0 (dyn-head-ex (bw0) fin (lens! 274 65 3 66 3 67 3 68 3 256 3 265 3 270 3 273 3) (lens! 14 9 1 13 1)))
+         (w1 (-> (m1-db25-tokens (m1-db25-seed w0 seed) reps)
+               (bcode 2 3)
+               (bcode 5 3) (bput 0 1) (bcode 0 1) (bput 4 3)
+               (bcode 6 3) (bput 2 2) (bcode 0 1) (bput 0 3)
+               (bcodes (3 3) (4 3)))))
+    (if fin (bdone w1)
+      (let* ((w2 (bput w1 1 3)) (w3 (bput w2 0 (fxand (fx- 8 (bw-n w2)) 7))))
+        (cat (bdone (bput (bput w3 4 16) 65531 16)) "TAIL")))))
+
+;; Checks the dominant-literal to lm-match -9 exit, with seed=32 final and stored-tail controls in the same fixture.
+;; reps=140 keeps at least 512 payload bytes after the header, so dyn-small? stays false and -into! enters fused-loop-lm!.
+(def- m1-dom-lit-bad-dist-ok? ((cx z/DeflateCtx)) -> bool
+  (let* ((bad (make-m1-db25-stream 1 140 t)) (good (make-m1-db25-stream 32 140 t))
+         ((o !u8-vec) (z/deflate-decompress-into-ctx! bad 0 (len bad) (u8-vec-make 65536 0) 65536 cx))
+         ((g !u8-vec) (z/deflate-decompress-into-ctx! good 0 (len good) (u8-vec-make 65536 0) 65536 cx))
+         (tail (make-m1-db25-stream 32 140 nil))
+         ((h !u8-vec) (z/deflate-decompress-into-ctx! tail 0 (len tail) (u8-vec-make 65536 0) 65536 cx)))
+    (and (raw-err bad :dist-far) (fx= (z/deflate-into-len o) -9)
+         (equal (z/deflate-into-err o) (e-msg :dist-far)) (fx= (z/deflate-into-len g) 10806)
+         (fx= (z/deflate-into-len h) 10810))))
+
 ;; Wave 7I: L4/L5/L6-dense/L9 encoders, Mode 1 M+L+M(<=32B) capacity/malformed tests, and exact base pins.
 (def- t-w7i ((tl Tally)) -> Tally
   (let* ((med (w9b-med-text 140000 47)) (runs (w7h-run-text (strbuf-new 1024) 0 9000))
@@ -4091,7 +4130,9 @@
       ("deflate w7i Mode 1 M+L+M truncations and bad dist2"
        (and (w7i-trunc-sweep-ok? mlm-c6 (fx- (len mlm-c6) 40) (fx- (len mlm-c6) 1) (len mlm) cx)
             (w7i-trunc-sweep-ok? mlm-c9 (fx- (len mlm-c9) 40) (fx- (len mlm-c9) 1) (len mlm) cx)
-            (w7i-bad-dist2-ok? cx))))))
+            (w7i-bad-dist2-ok? cx)))
+      ("deflate Mode 1 dominant literal then invalid distance (seed=1, lm-match -9)"
+       (m1-dom-lit-bad-dist-ok? cx)))))
 
 ;; Builds an 8-byte word placing byte b at lane (0..7) flanked by 0x7E ('~') on the left and 0x20 (' ') on the right.
 (def- w7j-swar-word ((lane i64) (b i64)) -> str
@@ -4443,7 +4484,7 @@
       (w7l-m0-b2-tail base (fx+ k 1)
                       (strbuf-push-str! sb (sub base off (fx+ off (fx+ 12 (fxmod k 18)))))))))
 
-;; Builds a Mode 1 payload with long matches across all copy-long-zmm! tiers (33..64, 65..128, 129..192, 193..256, 257..258).
+;; Builds a Mode 1 payload from 18, 40, 80, 145, 200 and 258 byte repeats, covering the copy-match! stores up to 32, 64, 128, 208 and past 208 bytes.
 (def- w7l-m1-tiers-go ((pat str) (k i64) (sb !strbuf)) -> str
   (if (fx>= k 48) (strbuf-to-str sb)
     (let ((ln (vec-ref #(40 80 145 200 258 18) (fxmod k 6)))
@@ -4499,7 +4540,7 @@
     (and (fx>= (len body) 512) (w7l-direct-ok? lens 286 30 0 body exp)
          (raw-ok raw exp) (w7i-into-ok? raw exp (fx+ (len exp) 328) t))))
 
-;; Emits k rounds of Mode 1 all 5 copy-long-zmm! tiers (40, 80, 140, 210, 258) at dist=64 (periodic) & dist=200 (fused tiers 1..4, overlapping for len 210/258).
+;; Emits k rounds of Mode 1 matches of 40, 80, 140, 210 and 258 bytes at dist=64 and dist=200, so copy-match! sees its 64, 128, 144 and past-208 stores.
 (def- w7l-m1-det-mats ((st W6S) (ll &i32-vec) (dt &i32-vec) (k i64)) -> W6S
   (if (fx<= k 0) st
     (w7l-m1-det-mats
@@ -4510,12 +4551,12 @@
         (283 5 15 15 6 7 210 200) (285 0 0 15 6 7 258 200))
       ll dt (fx- k 1))))
 
-;; Runs Mode 1 deterministic 5-tier payload from initial Bw w0.
+;; Runs the deterministic Mode 1 long-match payload from initial Bw w0.
 (def- w7l-m1-det-emit ((w0 Bw) (ll &i32-vec) (dt &i32-vec)) -> W6S
   (let ((s2 (w7l-m1-det-mats (w6-emit-lits (make-w6s w0 (u8-vec-make 100000 0) 0) ll 0 256 136) ll dt 60)))
     (make-w6s (w6-put-sym (w6s-w s2) ll 256) (w6s-r s2) (w6s-p s2))))
 
-;; Verifies deterministic Mode 1 block (mode==1, body>=512B) across all 5 copy-long-zmm! tiers (dist=64 & dist=200).
+;; Verifies a deterministic Mode 1 block (mode==1, body>=512B) with 40..258 byte matches at dist=64 and dist=200.
 (def- w7l-m1-det-ok? () -> bool
   (let* (((lens !u8-vec)
            (u8-sets! (u8-fills! (u8-vec-make 302 0) (0 136 8) (136 151 9))
@@ -4572,8 +4613,8 @@
     (and (fx>= (len body) 512) (w7l-direct-ok? lens 286 10 0 body exp)
          (raw-ok raw exp) (w7i-into-ok? raw exp (fx+ (len exp) 328) t))))
 
-;; Verifies Mode 0 (b2<12 refill, bn<12 fallback, lit so=olen-64 at olen<64 and >=32768), Mode 1 (td in 0..4,
-;; e0 pre-lookup, all 5 copy-long-zmm! tiers), Mode 3 (enter-lit! parallel e0 pre-lookup), and short-dist 1..32 parity.
+;; Verifies Mode 0 (b2<12 refill, bn<12 fallback, lit so=olen-64 at olen<64 and >=32768), Mode 1
+;; copy-match! lengths, and short-dist 1..32 parity. This suite doesn't exercise Mode 3 loop-lit!.
 (def- t-w7l ((tl Tally)) -> Tally
   (let* ((cx (z/deflate-fixed-ctx))
          (base (w7l-m0-b2-corpus 0 33000 (strbuf-new 33000)))
@@ -4590,7 +4631,7 @@
             (w7i-into-ok? m0-c9 m0-plain (fx+ (len m0-plain) 328) t)
             (w7i-limit-err-ok? m0-c6 m0-plain cx)
             (w7i-trunc-sweep-ok? m0-c6 (fx- (len m0-c6) 40) (fx- (len m0-c6) 1) (len m0-plain) cx)))
-      ("deflate w7l Mode 1 td 0..4, copy-long-zmm! 5 tiers (40..258B), cap/trunc/limit-1"
+      ("deflate w7l Mode 1 copy-match! lengths (18..258B), cap/trunc/limit-1"
        (and (raw-ok m1-c6 m1-plain) (raw-ok (z/deflate-compress-level m1-plain 9) m1-plain)
             (zl-ok (z/zlib-compress-level m1-plain 6) m1-plain)
             (w7i-cap-sweep-ok? m1-c6 m1-plain 328 640 cx)
@@ -4599,7 +4640,7 @@
             (w7i-trunc-sweep-ok? m1-c6 (fx- (len m1-c6) 40) (fx- (len m1-c6) 1) (len m1-plain) cx)))
       ("deflate w7l det Mode 0 (mode==0, >=512B): olen<64, b2<12 tot=25 refill, bn<12 guard both sides (phases 0..7)"
        (w7l-m0-det-ok?))
-      ("deflate w7l det Mode 1 (mode==1, >=512B): all 5 copy-long-zmm! tiers (dist=64 & 200)"
+      ("deflate w7l det Mode 1 (mode==1, >=512B): copy-match! lengths 40..258B (dist=64 & 200)"
        (w7l-m1-det-ok?))
       ("deflate w7l det Mode 0 (mode==0, >=512B): short-dist 1..32 (len<=dist & len>dist)"
        (w7l-sd-det-ok?)))))
