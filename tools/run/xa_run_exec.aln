@@ -1137,6 +1137,18 @@
          (equal (vec-get-or r 1 "x") "")
          (xar-str-contains-p (vec-get-or r 2 "") diag-sub))))
 
+;; Declarations that generate only functions. A script of these alone does nothing.
+(def- xar-st-decl-srcs () -> xar-StrList
+  (list "(defstruct point x y)\n" "(newtype Uid i64)\n" "(trait (Area a) (area ((x a)) -> i64))\n(impl (Area i64) (def area ((x i64)) -> i64 x))\n"
+        "(module m (export h) (defstruct point x y) (def h () 1))\n"))
+
+;; True when a script of each declaration and a helper is rejected, and still runs with one expression added.
+(def- xar-st-decls-ok-p ((base xar-StrList) (cf xar-StrList) (path str) (srcs xar-StrList)) -> bool (!io !fs !exec !try)
+  (if (null srcs) t
+    (let* ((src (cat (car srcs) "(def helper () 1)\n")) (_w (write-file path src)) (rej (xar-st-entry-rejected-p base cf path "defines no xa-cli-main entrypoint"))
+           (_w2 (write-file path (cat src "(print \"decl-ran\")\n"))) (r (xar-st-exec (append base (append cf (list path))))))
+      (and rej (xar-m-ok-out r "decl-ran\n") (xar-st-decls-ok-p base cf path (cdr srcs))))))
+
 ;; Run self-test checks 24..26: scripts lacking an exported xa-cli-main fail closed instead of silently exiting 0,
 ;; a source edited while it compiles is never cached under the key alien-run hashed, and killed runs' temps are swept.
 (def xar-st-run-entry-checks ((cli str) (base xar-StrList) (work str) (st0 (vec i64))) -> (vec i64) (!io !fs !exec !try)
@@ -1166,7 +1178,8 @@
                       (xar-st-entry-rejected-p base cf ep-priv "defined with def- or defun-local")
                       (xar-st-entry-rejected-p base cf ep-unexp "omits xa-cli-main")
                       (xar-st-entry-rejected-p base cf ep-mod "module-scoped")
-                      (xar-st-entry-rejected-p base cf ep-none "defines no xa-cli-main entrypoint")))
+                      (xar-st-entry-rejected-p base cf ep-none "defines no xa-cli-main entrypoint")
+                      (xar-st-decls-ok-p base cf (xar-path-join work "ep_decl.aln") (xar-st-decl-srcs))))
          (r-top (xar-st-exec (append base (append cf (list ep-top)))))
          (r-call (xar-st-exec (append base (append cf (list ep-call)))))
          (r-mac (xar-st-exec (append base (append cf (list ep-mac)))))
@@ -1181,7 +1194,7 @@
                     (equal (vec-get-or r-gen 1 "") "generic-ran\n")))
          (st24 (xar-st-record ok24 "missing/private/unexported xa-cli-main fails closed (rc=1) instead of a silent exit 0"
                               (if ok24
-                                "5 no-op entrypoints rejected; top-level, (main) call, macro & generic entrypoints still run"
+                                "9 no-op scripts rejected; top-level, (main) call, macro & generic entrypoints still run"
                                 (cat "rejected=" (if rej-ok "ok" "FAIL") " top=" (xar-m-rc-str r-top)
                                      " call=" (xar-m-rc-str r-call) " macro=" (xar-m-rc-str r-mac)
                                      " generic=" (xar-m-rc-str r-gen) " cache-entries=" (str left)))

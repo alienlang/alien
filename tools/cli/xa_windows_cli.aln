@@ -1,0 +1,4 @@
+;;; tools/cli/xa_windows_cli.aln -- entry of alien.exe on Windows x64 (see xa_windows_driver.aln)
+
+;; Compile one program to an object or executable.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !ffi !try) (xawd-main nil))

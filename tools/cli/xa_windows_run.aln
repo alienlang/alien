@@ -1,0 +1,4 @@
+;;; tools/cli/xa_windows_run.aln -- entry of alien-run.exe on Windows x64 (see xa_windows_driver.aln)
+
+;; Compile, link and run one script.
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !ffi !try) (xawd-main t))

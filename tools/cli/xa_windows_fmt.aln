@@ -1,0 +1,39 @@
+;;; tools/cli/xa_windows_fmt.aln -- file replacement of alien-fmt.exe on Windows x64
+;;; tools/scripts/prepare_windows_host.aln appends xa_windows_host.aln and this file to the shared formatter. The Linux
+;;; formatter checks and replaces files through a POSIX shell; these definitions replace just those steps.
+;;; `pinned` and `watch` digests identify the shared text that this file was written against, see xa_windows_compiler.aln. The
+;;; rules for refusing and replacing a file are in the watched shell fragments. `detached` does not depend on the shared text.
+;; pinned: xaf-not-regular-p 92ed4bacde170a56
+;; pinned: xaf-write-atomic 666fbe09f89a1d4e
+;; watch: xaf-atomic-script 9af3d7674672c6af
+;; watch: xaf-sh-chk-pfx 79bf6e64861e1e33
+;; watch: xaf-sh-portable-fns 9fd7467d26f6b8b5
+;; detached: xaf-run-self-test
+
+;; True when -i must refuse `path`: a missing or special file, a link, or a file reached through a linked directory.
+(def xaf-not-regular-p ((path str)) -> bool (!fs-ro !ffi !try)
+  (let ((r (xa-try (lambda () (let ((full (xawh-full-path path))) (and (equal (xawh-link-in full) "") (xawh-file-p full)))))))
+    (not (and (eq (at r 0) 'ok) (at r 1)))))
+
+;; Write `out` beside the file and swap it in, keeping permissions. Raises when that would replace a link, break a hard link
+;; or override a read-only file. FILE_ATTRIBUTE_READONLY is 1. As on Linux, links are checked again here.
+(def- xaf-win-replace ((path str) (out str)) -> bool (!io !fs-ro !fs !ffi !try)
+  (let* ((full (xawh-full-path path)) (link (xawh-link-in full)) (info (if (equal link "") (xawh-info full) nil)))
+    (cond
+      ((not (equal link "")) (error (cat "refusing to overwrite a file behind a link: " link)))
+      ((xawh-dir-p info) (error "refusing to overwrite a directory"))
+      ((not (vecp info)) (error "the file disappeared"))
+      ((not (fx= (at info 4) 1)) (error "refusing to rewrite a file with multiple hard links"))
+      ((not (fx= (fxand (at info 0) 1) 0)) (error "refusing to overwrite a read-only file"))
+      (t (xawh-rewrite full out info)))))
+
+;; Replace a regular file in place, returning (values ok err).
+(def xaf-write-atomic ((path str) (out str)) (!io !fs-ro !fs !ffi !try)
+  (let ((r (xa-try (lambda () (xaf-win-replace path out)))))
+    (if (eq (at r 0) 'ok) (values t nil)
+      (values nil (cat "alien-fmt write error for " path ": " (if (stringp (at r 1)) (at r 1) (format-sexp (at r 1))))))))
+
+;; The self-test drives the command line through a POSIX shell. The formatter itself is identical and tested on Linux.
+(def xaf-run-self-test () -> i64 !io
+  (print-err "alien-fmt: --self-test needs a POSIX host")
+  2)

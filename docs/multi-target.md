@@ -975,6 +975,56 @@ make test-mt
   - The native runner executes the full source audit and portable subsets of the test stages (AIR verification, runtime/optimizer parity, kqueue actors, types, collections, stdlib, macros), reporting Linux-only fixtures as skips. `make test-mt` is the Apple SDK and multi-target smoke gate.
 - **Apple disassembly tools:** [`phase2b_apple_test.aln`](../tests/multi_target/platforms/phase2b_apple_test.aln) prefers `llvm-nm`/`llvm-objdump`/`llvm-readobj`, falling back to `xcrun --find` Xcode `nm`/`objdump` (using `objdump -r` when `llvm-readobj` is absent).
 
+### Native Windows x64 Host Build
+
+`alien.exe`, `alien-run.exe`, `alien-fmt.exe` and `alien-compiler.exe` are cross-built on x86-64 Linux.
+
+**Status:** these tools have run only under Wine 11.22, never on Windows. No package is published ([Install Alien](install.md)).
+
+```bash
+# COFF objects of the four tools in build/windows-host/obj (about five minutes and 10 GiB of memory)
+make windows-host
+
+# Also link them and lay out the installed tree in build/windows-host/alien
+make windows-host WINDOWS_HOST_FLAGS="--linker lld-link --lib-path <dir with kernel32.lib> --tag v0.1.0"
+```
+
+A complete result is exchanged for an earlier one in a single step, so a failed build keeps the last good one. The earlier one is then deleted. The build does this only if that directory holds exactly the files listed in its `.alien-windows-host` manifest, unchanged; otherwise it stops before compiling anything. Interrupting the build with a signal leaves its private directory `build/.alien-windows.*` behind. Delete it when no build is running; `make clean` also does.
+
+On Windows, link each object with `link.exe /subsystem:console /entry:main /nodefaultlib <tool>.obj kernel32.lib ws2_32.lib bcrypt.lib`. Add `/stack:268435456` for `alien-compiler.obj` and `/stack:16777216` for the others.
+
+```bat
+alien.exe --file app.aln --out-obj app.obj
+alien.exe --file app.aln --link-exe app.exe -O2
+alien.exe --acr --file actors.aln --link-exe actors.exe
+alien-run.exe script.aln arg1 arg2
+alien-fmt.exe -i script.aln
+```
+
+- **Driver:** [`xa_windows_driver.aln`](../tools/cli/xa_windows_driver.aln) resolves imports by the rules of the Linux runner, runs the `alien-compiler.exe` beside it and links if asked. It turns the source, every library directory and the output into full Windows paths first, so `T:app.aln`, `T:\` and paths with `..` mean the same to the module lookup as to Windows. It accepts only `--file`, `--lib-dir`, `-O1`, `-O2`, `--out-obj`, `--link-exe`, `--bin` (stock programs only) and `--acr` or `--runtime acr`. The target is fixed. Usage errors exit with status 2; a failing compiler or linker keeps its own status. Like the Linux runner, `alien-run.exe` refuses a script without `xa-cli-main`.
+- **Files:** Sources and objects go to a private temporary directory. The result is built next to its destination and renamed over it at the end, so a failed build leaves the old file alone. Interrupting the driver can leave a `.alien-*` directory behind. The driver refuses to replace a source, an imported module, one of its tools, a directory, a link (even a dangling one) or a device, and to write anywhere inside its own installation.
+- **Formatting in place:** `alien-fmt.exe -i` keeps the original as a backup until the new text has its name. If Windows fails half-way, it puts the original back. If that fails too, the error names the `.alien-*` directory with the copies.
+- **Linker:** `ALIEN_LINKER` (an absolute path) wins. Otherwise the driver uses `link.exe` from a `PATH` directory that also holds `cl.exe`, then `lld-link.exe`. Relative `PATH` entries are ignored. The linker finds its import libraries through `LIB`, as in an x64 Native Tools prompt.
+- **Linking contract:** Programs start at `main` without a C runtime and get an 8 MiB main stack. `--acr` adds `/cetcompat` and `synchronization.lib`; stock programs are never marked CET-compatible.
+
+**What works under Wine:**
+
+- Compiling to a COFF object at `-O1` and `-O2`, linking a console program with `lld-link.exe`, and running a script with its arguments, standard input and exit status.
+- Actor programs with `--acr`. The objects of ten actor test programs matched those of the cross compiler at both levels, and three of them were linked with the Windows tools and ran.
+- `alien-fmt.exe` with `--check` and `-i`.
+- The same output as the cross compiler. The native compiler wrote the same object, byte for byte, as `build/alien --target win64 --no-macro-cache` for every example and tutorial program that both accept, for 1,713 of 2,050 library modules, and for its own driver, runner and formatter.
+
+**What is refused:**
+
+- **Some macros.** The compiler evaluates macros in a bounded interpreter of its own and hands the rest to an in-process sandbox, which Windows does not have. The native compiler stops with `this program uses a macro that the native Windows compiler cannot evaluate`. This affects 336 of the 2,050 library modules. The largest groups import [`crypto_p256`](../lib/crypto_p256.aln) (144), [`html5_ent`](../lib/document_mods/html5_ent.aln) (54) or [`zstd_fse`](../lib/compressors_mods/zstd_fse.aln) (43), directly or not. Cross-compile those programs.
+- **Everything else outside the option list above:** libraries, other targets, `-O0`, `-Os`, debug information, `--caps`, the compile cache and daemon, and the formatter self-test.
+
+**How the build stays in step:** [`prepare_windows_host.aln`](../tools/scripts/prepare_windows_host.aln) adapts copies of the shared sources. The Windows files name each shared definition that they replace or rely on, with a digest of its text unless the replacement only raises an error. When such a definition is renamed, edited or defined a second time, in any spelling that the compiler accepts, the build stops and names it. Compare the two versions, then copy the new digest. Edits tagged `TEMPORARY(win64-readdir)` and `TEMPORARY(win64-pool)` stand in for runtime features and go away with them.
+
+The compiler object is built by a temporary compiler that optimizes 2,048 functions at a time ([`xa_windows_builder.aln`](../tools/cli/xa_windows_builder.aln)), because the whole-module passes exceed the 8 GiB heap limit. The shipped compilers do not contain that code.
+
+[`win64_native_host_test.aln`](../tests/multi_target/platforms/win64_native_host_test.aln) checks the adaptation and, with Wine, the tools. [`win64_host_builder_test.aln`](../tests/multi_target/platforms/win64_host_builder_test.aln) compares programs built in parts with the same programs built whole.
+
 ## 5. Runnable Quickstart: Linux x86-64 C + Alien `.a` / `.so`
 
 Save the Alien library as `calc.aln`:

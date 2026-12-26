@@ -1,0 +1,39 @@
+;;; tests/multi_target/fixtures/win64_host_stub.aln -- stand-in for alien-compiler.exe and the linker
+;;; Used by platforms/win64_native_host_test.aln, which appends it to tools/cli/xa_windows_host.aln. One program plays both
+;;; roles: it appends its arguments to STUB_LOG and copies STUB_OBJ or STUB_EXE to the output it was asked for.
+;;; STUB_COMPILE_RC and STUB_LINK_RC make a step fail; the value "none" makes it succeed without an output. The compiler copies
+;;; its source to STUB_SRC, if set, so that a test sees which modules the driver bundled.
+
+;; Value after flag `k`, or "".
+(def- flag-value ((av (list str)) (k str)) -> str
+  (cond ((or (null av) (null (cdr av))) "") ((equal (car av) k) (cadr av)) (t (flag-value (cdr av) k))))
+
+;; Path of the linker's /out: argument, or "".
+(def- link-output ((av (list str))) -> str
+  (cond ((null av) "") ((string-eq-at (car av) 0 "/out:") (sub (car av) 5 (len (car av)))) (t (link-output (cdr av)))))
+
+;; Append one line to the log.
+(def- log-args ((path str) (av (list str))) -> any (!fs !ffi)
+  (let ((old (if (xawh-file-p path) (read-file path) "")))
+    (write-file path (cat old (format-sexp av) "\n"))))
+
+;; Play one step and return its exit status.
+(def- play ((rc str) (from str) (to str)) -> i64 !fs
+  (cond
+    ((equal rc "none") 0)
+    ((not (equal rc "")) (string-to-number rc))
+    (t (bytes-write-file (read-file from) to 420) 0)))
+
+;; Keep the bundled source.
+(def- keep-source ((to str) (from str)) -> any !fs
+  (if (equal to "") nil (progn (write-file to (read-file from)) nil)))
+
+;; The linker is started with /out:, the compiler with --out-obj.
+(def xa-cli-main () -> i64 (!io !fs !ffi)
+  (let* ((av (sys-argv)) (out (link-output av)))
+    (log-args (xawh-getenv "STUB_LOG") (cdr av))
+    (if (equal out "")
+      (progn
+        (keep-source (xawh-getenv "STUB_SRC") (flag-value av "--file"))
+        (play (xawh-getenv "STUB_COMPILE_RC") (xawh-getenv "STUB_OBJ") (flag-value av "--out-obj")))
+      (play (xawh-getenv "STUB_LINK_RC") (xawh-getenv "STUB_EXE") out))))
