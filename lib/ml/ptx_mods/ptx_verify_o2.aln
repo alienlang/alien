@@ -285,7 +285,7 @@
     (cond ((eq mode 'full) '(max max min and and and or or or or max max or rmap proxy rmap rmap or))
           ((eq mode 'tmem) '(rmap rmap tmem-mma cbs wp or rmap rmap or))
           (t '(max grp grps max grp grps bools dirty alias rmap tlds wp rdy or max))))
-  ;; Elementwise lattice join of state vectors a and b into affine out per ops (validates k first; tlds always runs alist-join-go).
+  ;; Elementwise lattice join of state vectors a and b into affine out per ops (validates k before eq fast-path).
   (def- lat-join-go ((ops (list sym)) (i i64) (a any) (b any) (out (!vec any))) -> (vec any)
     (if (null ops)
       out
@@ -301,7 +301,7 @@
                  ((eq k 'grps) (if (eq va vb) va (fifo-join va vb nil nil)))
                  ((eq k 'bools) (if (eq va vb) va (fifo-join va vb t nil)))
                  ((eq k 'alias) (if (eq va vb) va (alias-join va vb)))
-                 ((eq k 'tlds) (alist-join-go va vb t))
+                 ((eq k 'tlds) (if (eq va vb) va (alist-join-go va vb t)))
                  ((eq k 'wp) (if (eq va vb) va (wp-join va vb)))
                  ((eq k 'rdy) (if (eq va vb) va (rdy-join va vb)))
                  ((eq k 'dirty) (if (eq va vb) va (sev-join va vb 'dirty)))
@@ -522,20 +522,29 @@
           (t nil)))
   ;; Extracts bracketed base token (e.g. "[%r1]" -> "%r1", "[%r1+8]" -> "%r1+8") for barrier matching.
   (def- bracket-inner-norm ((op str)) -> str (isa/trim-s (isa/unbracket op)))
-  ;; Returns t iff any register token in xs appears in list ys.
-  (def- toks-hit-list-p ((xs (list str)) (ys (list str))) -> bool
-    (cond ((null xs) nil) ((isa/str-in-p (car xs) ys) t) (t (toks-hit-list-p (cdr xs) ys))))
+  ;; Matches whole register token r in barrier operand cb from index i with zero allocation.
+  (def- cb-reg-hit-p ((cb str) (r str) (i i64)) -> bool
+    (if (fx= (len r) 0) nil
+      (let* ((p (string-find cb r i)) (end (fx+ p (len r))))
+        (cond ((fx< p 0) nil)
+              ((or (fx>= end (len cb)) (not (ident-ch-p (byte cb end) nil))) t)
+              (t (cb-reg-hit-p cb r end))))))
+  ;; Scans written register list dst-r against barrier operand cb with zero allocation.
+  (def- cb-written-go ((cb str) (dst-r (list str))) -> bool
+    (cond ((null dst-r) nil)
+          ((cb-reg-hit-p cb (car dst-r) 0) t)
+          (t (cb-written-go cb (cdr dst-r)))))
+  ;; Returns t iff any register in dst-r occurs as a whole token inside barrier operand cb.
+  (def- cb-written-p ((cb str) (dst-r (list str))) -> bool
+    (if (or (fx= (len cb) 0) (equal cb "__CLOBBERED__") (equal cb "__MULTI__") (null dst-r))
+      nil
+      (cb-written-go cb dst-r)))
   ;; Deletes every key in ks from map m.
   (def- map-del-keys ((ks (list str)) (m any)) -> any
     (if (null ks) m (map-del-keys (cdr ks) (if (has m (car ks)) (map-del m (car ks)) m))))
   ;; Invalidates barrier identity cb to "__CLOBBERED__" if any %reg inside cb is written in dst-r.
   (def- cb-step-clobber ((cb str) (dst-r (list str))) -> str
-    (cond
-      ((or (fx= (len cb) 0) (equal cb "__CLOBBERED__") (equal cb "__MULTI__") (null dst-r))
-       cb)
-      ((toks-hit-list-p (collect-reg-toks cb 0 (len cb) nil) dst-r)
-       "__CLOBBERED__")
-      (t cb)))
+    (if (cb-written-p cb dst-r) "__CLOBBERED__" cb))
   ;; Extracts the predicate register name after '|' in elect.sync operand 0 (e.g. "%r0|%p0" -> "%p0"), or "".
   (def- elect-pred-reg ((op0 str)) -> str
     (let ((bar (string-find op0 "|" 0)))
@@ -634,7 +643,7 @@
       (if (not (null rerr)) (cons 'err rerr)
         (cons 'ok (st-upd tmem st
                     (cbs (cbs-clobber cbs dst-r))
-                    (wp (if (and (not (null wp)) (isa/str-in-p (car wp) dst-r)) nil wp))
+                    (wp (wp-clobber wp dst-r nil))
                     (dirty (or dirty (sh-wr-p root mods) is-cp-wr gen-sh))
                     (ep ep1)
                     (shp (tmem-shp-step shp pred root mods ops dst-r)))))))
@@ -918,10 +927,11 @@
                               ((pairp os) os)
                               (t (cons os 'ge)))))
                (cons (cons (car e) ns) (objs-widen-mode (cdr xs) mode))))))
-  ;; Returns t iff entry (k . v) is covered by some matching key in assoc-list b (grp-p=t for tlds; nil for objs).
+  ;; True iff (k . v) is covered by matching key (or __MULTI__ when grp-p) in assoc-list b.
   (def- alist-has-le-p ((k str) (v any) (b (list any)) (grp-p bool)) -> bool
     (cond ((null b) nil)
-          ((and (equal (car (car b)) k) (if grp-p (grp-le-p v (cdr (car b))) (ooff-le-p v (cdr (car b))))) t)
+          ((and (or (equal (car (car b)) k) (and grp-p (equal (car (car b)) "__MULTI__")))
+                (if grp-p (grp-le-p v (cdr (car b))) (ooff-le-p v (cdr (car b))))) t)
           (t (alist-has-le-p k v (cdr b) grp-p))))
   ;; Returns t iff every (k . v) in assoc-list a is covered by b (grp-p=t for tlds; nil for objs).
   (def- alist-le-p ((a (list any)) (b (list any)) (grp-p bool)) -> bool
@@ -974,6 +984,16 @@
   ;; Joins two wait-predicate trackers (equal pair stays; otherwise nil).
   (def- wp-join ((a any) (b any)) -> any
     (if (and (not (null a)) (not (null b)) (equal (car a) (car b)) (equal (cdr a) (cdr b))) a nil))
+  ;; Invalidates wait-predicate wp when dst-r writes its predicate reg or any reg in its barrier operand.
+  (def- wp-clobber ((wp any) (dst-r (list str)) (is-cabi bool)) -> any
+    (if (or (null wp) (null dst-r)) wp
+      (let ((pr (car wp)) (wmb (if is-cabi (nth 1 wp) (cdr wp))))
+        (if (or (isa/str-in-p pr dst-r) (cb-written-p wmb dst-r)) nil wp))))
+  ;; Clears wait-predicate wp only when a new TMA load targets the same (or unidentifiable) barrier.
+  (def- wp-after-tma-load ((wp any) (mb str)) -> any
+    (if (null wp) nil
+      (let ((wmb (nth 1 wp)))
+        (if (or (cb-match-p mb wmb) (equal wmb "__CLOBBERED__") (equal wmb "__MULTI__")) nil wp))))
   ;; Returns t iff wmb strictly matches a valid single barrier identity cb (used by TMA-load mbarrier tracking).
   (def- cb-match-p ((cb str) (wmb str)) -> bool
     (and (fx> (len cb) 0) (not (equal cb "__CLOBBERED__")) (not (equal cb "__MULTI__")) (equal cb wmb)))
@@ -1050,22 +1070,47 @@
                    (t (kill-dst-regs am shp dst-r pred)))))
           (t (kill-dst-regs am shp dst-r pred))))))
   ;; --- TMA-Load Mbarrier Footprint Helpers (entries: (cons mbar-norm group)) ---
-  ;; Adds (mbar . grp) to bounded TMA-load list tlds (merging matching mbar; > 8 entries widens to universal).
-  (def- tlds-add ((tlds (list any)) (mb str) (g (list any))) -> (list any)
+  ;; Unions every TMA-load footprint in tlds into group acc.
+  (def- tlds-fold-grp ((tlds (list any)) (acc (list any))) -> (list any)
+    (if (null tlds) acc (tlds-fold-grp (cdr tlds) (grp-union acc (cdr (car tlds))))))
+  ;; Returns t iff barrier key mb is already present in tlds.
+  (def- tlds-has-p ((tlds (list any)) (mb str)) -> bool
+    (cond ((null tlds) nil)
+          ((equal (car (car tlds)) mb) t)
+          (t (tlds-has-p (cdr tlds) mb))))
+  ;; Returns t iff tlds has widened to the sticky __MULTI__ overflow sentinel.
+  (def- tlds-has-multi-p ((tlds (list any))) -> bool (tlds-has-p tlds "__MULTI__"))
+  ;; Merges group g into the existing entry for mb in tlds.
+  (def- tlds-merge-mb ((tlds (list any)) (mb str) (g (list any))) -> (list any)
     (cond ((null tlds) (list (cons mb g)))
           ((equal (car (car tlds)) mb) (cons (cons mb (grp-union (cdr (car tlds)) g)) (cdr tlds)))
-          ((fx>= (length tlds) 8) (list (cons "__MULTI__" (grp-union (cdr (car tlds)) g))))
-          (t (cons (car tlds) (tlds-add (cdr tlds) mb g)))))
+          (t (cons (car tlds) (tlds-merge-mb (cdr tlds) mb g)))))
+  ;; Adds (mbar . grp) to bounded tlds (merges existing mbar; > 8 distinct folds all into __MULTI__).
+  (def- tlds-add ((tlds (list any)) (mb str) (g (list any))) -> (list any)
+    (cond ((or (equal mb "__MULTI__") (tlds-has-multi-p tlds))
+           (list (cons "__MULTI__" (tlds-fold-grp tlds g))))
+          ((tlds-has-p tlds mb) (tlds-merge-mb tlds mb g))
+          ((fx>= (length tlds) 8) (list (cons "__MULTI__" (tlds-fold-grp tlds g))))
+          (t (cons (cons mb g) tlds))))
   ;; Clears TMA-load entries matching barrier wmb (never clearing __CLOBBERED__ / __MULTI__).
   (def- tlds-clear ((tlds (list any)) (wmb str)) -> (list any)
     (cond ((null tlds) nil)
           ((cb-match-p (car (car tlds)) wmb) (tlds-clear (cdr tlds) wmb))
           (t (cons (car tlds) (tlds-clear (cdr tlds) wmb)))))
-  ;; Clobbers mbar identity in tlds whenever a register inside its mbar operand is written.
-  (def- tlds-clobber ((tlds (list any)) (dst-r (list str))) -> (list any)
-    (if (or (null tlds) (null dst-r)) tlds
+  ;; Rebuilds tlds after clobbering dst-r, deduplicating __CLOBBERED__ entries via tlds-add.
+  (def- tlds-clobber-go ((tlds (list any)) (dst-r (list str)) (acc (list any))) -> (list any)
+    (if (null tlds) acc
       (let* ((e (car tlds)) (mb1 (cb-step-clobber (car e) dst-r)))
-        (cons (cons mb1 (cdr e)) (tlds-clobber (cdr tlds) dst-r)))))
+        (tlds-clobber-go (cdr tlds) dst-r (tlds-add acc mb1 (cdr e))))))
+  ;; Returns t iff dst-r writes any register referenced by a barrier key in tlds (zero-alloc).
+  (def- tlds-any-clob-p ((tlds (list any)) (dst-r (list str))) -> bool
+    (cond ((null tlds) nil)
+          ((cb-written-p (car (car tlds)) dst-r) t)
+          (t (tlds-any-clob-p (cdr tlds) dst-r))))
+  ;; Clobbers mbar identity in tlds when dst-r writes a barrier reg (zero-alloc no-hit fast path).
+  (def- tlds-clobber ((tlds (list any)) (dst-r (list str))) -> (list any)
+    (if (or (null tlds) (null dst-r) (not (tlds-any-clob-p tlds dst-r))) tlds
+      (tlds-clobber-go tlds dst-r nil)))
   ;; Returns t iff objs overlaps any active TMA-load footprint in tlds.
   (def- tlds-hit-objs-p ((tlds (list any)) (objs any) (w i64)) -> bool
     (cond ((null tlds) nil)
@@ -1102,15 +1147,18 @@
         (gs (fifo-widen (st-get cabi old gs) (st-get cabi j gs) vc nil))
         (trgs (fifo-widen (st-get cabi old trgs) (st-get cabi j trgs) vc nil))
         (tcgs (fifo-widen (st-get cabi old tcgs) (st-get cabi j tcgs) vc t)))))
-  ;; Returns error string iff C-ABI async state has any uncommitted or in-flight cp.async, TMA bulk store, or unsynced TMA load at exit.
+  ;; Returns error string iff C-ABI state has uncommitted/in-flight cp.async, TMA store, or unsynced TMA load.
+  ;; Rejecting sticky __MULTI__ here closes mbar.arrive, bar.sync, and post-arrive CFG-join overflow bypasses.
   (def- cabi-undrained-err ((st any) (where str)) -> any
-    (cond ((or (fx> (st-get cabi st u) 0) (not (null (st-get cabi st gs))))
-           (cat "Oracle 2: unbalanced cp.async before " where))
-          ((or (fx> (st-get cabi st tu) 0) (fifo-fold (st-get cabi st tcgs) t nil) (not (null (st-get cabi st trgs))))
-           (cat "Oracle 2: ordering violation: undrained TMA bulk store before " where))
-          ((and (not (null (st-get cabi st tlds))) (st-get cabi st tus))
-           (cat "Oracle 2: ordering violation: unawaited TMA bulk load before " where))
-          (t nil)))
+    (let ((tlds (st-get cabi st tlds)))
+      (cond ((or (fx> (st-get cabi st u) 0) (not (null (st-get cabi st gs))))
+             (cat "Oracle 2: unbalanced cp.async before " where))
+            ((or (fx> (st-get cabi st tu) 0) (fifo-fold (st-get cabi st tcgs) t nil)
+                 (not (null (st-get cabi st trgs))))
+             (cat "Oracle 2: ordering violation: undrained TMA bulk store before " where))
+            ((and (not (null tlds)) (or (st-get cabi st tus) (tlds-has-multi-p tlds)))
+             (cat "Oracle 2: ordering violation: unawaited TMA bulk load before " where))
+            (t nil))))
   ;; Handles cp.async / cp.async.bulk step for C-ABI async state st.
   (def- cabi-cp-step ((op str) (mods (list str)) (body str) (st any)) -> (pair sym any)
     (let ((cur (st-get cabi st cur)) (gs (st-get cabi st gs)) (tcur (st-get cabi st tcur))
@@ -1145,7 +1193,10 @@
                   (ord-err "fence.mbarrier_init.release.cluster and cluster arrive+wait rendezvous must precede cluster TMA load"))
                  ((grp-or-grps-hit-p tcur trgs objs 0 nil) (ord-err "TMA bulk load overwrites in-flight TMA bulk store source before wait"))
                  ((grp-or-grps-hit-p cur gs objs 0 nil) (ord-err "TMA bulk load overlaps in-flight cp.async destination before wait"))
-                 (t (cons 'ok (st-upd cabi st (tlds (tlds-add tlds mb (grp-add-objs (empty-grp) objs 0 t))) (tus t)))))))
+                 (t (cons 'ok (st-upd cabi st
+                                (tlds (tlds-add tlds mb (grp-add-objs (empty-grp) objs 0 t)))
+                                (wp (wp-after-tma-load (st-get cabi st wp) mb))
+                                (tus t)))))))
         ((and (fx>= (length mods) 2) (isa/str-in-p (nth 1 mods) '("cg" "ca")))
          (let* ((w (extract-int-arg body t)) (ops (split-ops body (len op)))
                 (objs (if (not (null ops)) (parse-mem-objs am (nth 0 ops)) 'dead)))
@@ -1276,7 +1327,7 @@
                     (cabi-async-step (cdr insns) fall cfg
                       (st-upd cabi st0 (dirty (if chk-wr 1 dirty)) (am (car as)) (shp (cdr as))
                               (tlds (tlds-clobber tlds dst-r))
-                              (wp (if (or chk-wr (and (not (null wp)) (isa/str-in-p (nth 0 wp) dst-r))) nil wp))
+                              (wp (if chk-wr nil (wp-clobber wp dst-r t)))
                               (rdy (if chk-wr (map) (cbs-clobber rdy dst-r))))
                       nil (rver-bump rv dst-r) rinfo bid))))))))))
   ;; Returns error string iff state st violates exit drain invariants for worklist mode ('full, 'tmem, or 'cabi).
@@ -1310,7 +1361,7 @@
             (cond ((null old)
                    (let ((pq (q-push q sb in-wl rpo)))
                      (rpo-prop (cdr edges) p-out cfg (put in-st sb st) vis (car pq) (cdr pq) rpo mode strict-proxy)))
-                  ((and (eq old st) (not (eq mode 'cabi)))
+                  ((eq old st)
                    (rpo-prop (cdr edges) p-out cfg in-st vis q in-wl rpo mode strict-proxy))
                   ((and is-full (cross-arm-race-p strict-proxy old st)) (cons 'err race-msg))
                   (t (let ((j (lat-join mode old st)))
