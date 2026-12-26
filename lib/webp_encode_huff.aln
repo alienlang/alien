@@ -203,9 +203,13 @@
   (def prefix-encode ((v i64)) -> i64
     (pfx-enc-inl v))
 
-  ;; Returns only the prefix symbol index (0..23 for length, 0..39 for distance) for v >= 1.
+  ;; Returns only the prefix symbol index (0..23 for length, 0..39 for distance) without computing unused extra bits.
   (def prefix-sym ((v i64)) -> i64
-    (fxshr (pfx-enc-inl v) 24))
+    (if (fx<= v 4)
+      (fx- v 1)
+      (let* ((v0 (fx- v 1))
+             (lg (fx- 63 (i64-clz v0))))
+        (fxor (fxshl lg 1) (fxand (fxshr v0 (fx- lg 1)) 1)))))
 
   ;; ---------------------------------------------------------------------------
   ;; Length-limited canonical Huffman construction (max_bits = 15 or 7)
@@ -458,11 +462,6 @@
        (ensure-cl-go! h (fx+ i 1) (fx+ act 1) i))
       (t (ensure-cl-go! h (fx+ i 1) act sole))))
 
-  ;; Ensures the 19-symbol CL histogram has >= 2 active symbols so the CL Huffman tree always has exact Kraft sum 1.
-  ;; Dummy symbol 0 (or 1 when 0 is sole) lies inside the mandatory first 4 cl-order slots (zero num-cl growth).
-  (def- ensure-cl-complete! ((h !i32-vec)) -> i32-vec
-    (ensure-cl-go! h 0 0 0))
-
   ;; Finds the number of CL code lengths to emit (>= 4) in RFC 9649 cl-order.
   (def- cl-num-codes ((cl-lens u8-vec) (ord str) (j i64)) -> i64
     (cond
@@ -482,11 +481,11 @@
       bw
       (let* ((tok (i32-vec-ref rle i))
              (s (fxand tok 31))
-             (bw1 (bitw-put-e bw (i32-vec-ref cl-codes s)))
-             (bw2 (if (fx>= s 16)
-                    (bitw-put bw1 (fxshr tok 5) (cond ((fx= s 16) 2) ((fx= s 17) 3) (t 7)))
-                    bw1)))
-        (write-rle-tokens bw2 rle (fx+ i 1) cnt cl-codes))))
+             (e (i32-vec-ref cl-codes s))
+             (cl (fxand e 15))
+             (eb (cond ((fx< s 16) 0) ((fx= s 16) 2) ((fx= s 17) 3) (t 7)))
+             (bits (if (fx= eb 0) (fxshr e 4) (fxor (fxshr e 4) (fxshl (fxshr tok 5) cl)))))
+        (write-rle-tokens (bitw-put bw bits (fx+ cl eb)) rle (fx+ i 1) cnt cl-codes))))
 
   ;; Computes selector in 0..7 such that cap < (1 << (2 + 2 * selector)).
   (def- cap-selector ((cap i64) (sel i64)) -> i64
@@ -500,17 +499,17 @@
            (use-max (and (fx< lim0 n) (fx>= cnt0 2) (fx<= cnt0 n)))
            (rle (if use-max rle0 (rle-encode-fast! lens 0 n 8 0 (i32-vec-make (fx+ n 1) 0))))
            (cnt (if use-max cnt0 (i32-vec-ref rle n)))
-           (cl-hist (ensure-cl-complete! (hist-rle! rle 0 cnt (i32-vec-make 19 0))))
+           (cl-hist (ensure-cl-go! (hist-rle! rle 0 cnt (i32-vec-make 19 0)) 0 0 0))
            (cl-lens (build-code-lengths cl-hist 0 19 7))
            (cl-codes (build-canonical-codes cl-lens 19))
            (ord (cl-order))
            (num-cl (cl-num-codes cl-lens ord 18))
-           (bw1 (bitw-put (bitw-put bw 0 1) (fx- num-cl 4) 4))
+           (bw1 (bitw-put bw (fxshl (fx- num-cl 4) 1) 5))
            (bw2 (write-cl-lens bw1 cl-lens ord 0 num-cl))
            (bw3 (if use-max
                   (let* ((cap (fx- cnt 2))
                          (sel (cap-selector cap 0)))
-                    (bitw-put (bitw-put (bitw-put bw2 1 1) sel 3) cap (fx+ 2 (fxshl sel 1))))
+                    (bitw-put bw2 (fxor 1 (fxor (fxshl sel 1) (fxshl cap 4))) (fx+ 6 (fxshl sel 1))))
                   (bitw-put bw2 0 1))))
       (write-rle-tokens bw3 rle 0 cnt cl-codes)))
 
@@ -524,13 +523,11 @@
       (cond
         ((fx= act 0) (bitw-put bw 1 4))
         ((and (fx= act 1) (fx< s0 256))
-         (if (fx< s0 2)
-           (bitw-put bw (fxor 1 (fxshl s0 3)) 4)
-           (bitw-put bw (fxor 5 (fxshl s0 3)) 11)))
+         (let ((sm (fx< s0 2)))
+           (bitw-put bw (fxor (if sm 1 5) (fxshl s0 3)) (if sm 4 11))))
         ((and (fx= act 2) (fx< s0 256) (fx< s1 256))
-         (if (fx< s0 2)
-           (bitw-put bw (fxor 3 (fxor (fxshl s0 3) (fxshl s1 4))) 12)
-           (bitw-put bw (fxor 7 (fxor (fxshl s0 3) (fxshl s1 11))) 19)))
+         (let ((sm (fx< s0 2)))
+           (bitw-put bw (fxor (if sm 3 7) (fxor (fxshl s0 3) (fxshl s1 (if sm 4 11)))) (if sm 12 19))))
         (t (write-normal-tree bw lens n last-nz)))))
 
   ;; ---------------------------------------------------------------------------
@@ -618,19 +615,21 @@
     (if (fx>= i n) dst (copy-ctab-seg! src (fx+ i 1) n doff (i32-vec-set dst (fx+ doff i) (i32-vec-ref src i)))))
 
   ;; Fills 8192-entry rgb13 combined LUT at ctab[832..9024) for G in [-16..+15], R,B in [-8..+7] (+ optional alpha=0 code a0e).
+  ;; Skips all 16 b entries at once whenever gl + rl + al > 26 (zero extra function/.data slot).
   (def- fill-rgb12! ((gt i32-vec) (rt i32-vec) (bt i32-vec) (a0e i64) (idx i64) (dst !i32-vec)) -> !i32-vec
     (if (fx>= idx 8192) dst
-      (let* ((r (fxand (fx- (fxshr idx 9) 8) 255)) (g (fxand (fx- (fxand (fxshr idx 4) 31) 16) 255))
-             (b (fxand (fx- (fxand idx 15) 8) 255))
-             (ge (i32-vec-ref gt g)) (re (i32-vec-ref rt r)) (be (i32-vec-ref bt b))
-             (gl (fxand ge 15)) (rl (fxand re 15)) (bl (fxand be 15)) (al (fxand a0e 15))
-             (tot (fx+ (fx+ gl rl) (fx+ bl al))))
-        (if (and (fx> tot 0) (fx<= tot 26))
-          (let* ((grl (fx+ gl rl)) (grbl (fx+ grl bl))
-                 (bits (fxor (fxshr ge 4) (fxor (fxshl (fxshr re 4) gl)
-                                               (fxor (fxshl (fxshr be 4) grl) (fxshl (fxshr a0e 4) grbl))))))
-            (fill-rgb12! gt rt bt a0e (fx+ idx 1) (i32-vec-set dst (fx+ 832 idx) (fxor (fxshl bits 5) tot))))
-          (fill-rgb12! gt rt bt a0e (fx+ idx 1) dst)))))
+      (let* ((ge (i32-vec-ref gt (fxand (fx- (fxand (fxshr idx 4) 31) 16) 255)))
+             (re (i32-vec-ref rt (fxand (fx- (fxshr idx 9) 8) 255)))
+             (gl (fxand ge 15)) (grl (fx+ gl (fxand re 15))) (al (fxand a0e 15)))
+        (if (fx> (fx+ grl al) 26)
+          (fill-rgb12! gt rt bt a0e (fx+ (fxand idx -16) 16) dst)
+          (let* ((be (i32-vec-ref bt (fxand (fx- (fxand idx 15) 8) 255)))
+                 (bl (fxand be 15)) (tot (fx+ (fx+ grl bl) al)))
+            (if (and (fx> tot 0) (fx<= tot 26))
+              (let ((bits (fxor (fxshr ge 4) (fxor (fxshl (fxshr re 4) gl)
+                                                  (fxor (fxshl (fxshr be 4) grl) (fxshl (fxshr a0e 4) (fx+ grl bl)))))))
+                (fill-rgb12! gt rt bt a0e (fx+ idx 1) (i32-vec-set dst (fx+ 832 idx) (fxor (fxshl bits 5) tot))))
+              (fill-rgb12! gt rt bt a0e (fx+ idx 1) dst)))))))
 
   ;; Packs gt[0..280] | rt[280..536] | bt[536..792] | dt[792..832] + optional rgb13[832..9024] (+ at0[9024..9280]).
   ;; mode: 0 = 832-slot compact, 1 = 9024/9280 zeroed rgb13 (fast skip on <8192 tokens), 2 = full rgb13 LUT.
@@ -1057,7 +1056,7 @@
   (def emit-pal-riff ((bw2 BitW) (tok-a i32-vec) (tok-b i32-vec) (ntok i64) (cap i64)) -> str
     (if (and (bitw-ok? bw2) (fx>= cap 0) (fx>= ntok 0) (fx<= ntok (i32-vec-len tok-a)) (fx<= ntok (i32-vec-len tok-b)))
       (let* ((hist (hist-pal-go! tok-a tok-b 0 ntok (i32-vec-make 1344 0) 0))
-             (gr (build-and-write-group (bitw-put (bitw-put bw2 0 1) 0 1) hist 0 280))
+             (gr (build-and-write-group (bitw-put bw2 0 2) hist 0 280))
              (bw (car gr)) (gc (cdr gr)) (wr (bitw-written bw)) (nb (bitw-nb bw)) (bb (bitw-bb bw))
              (exact-b (if (bitw-ok? bw) (exact-stream-bytes hist 0 gc wr nb) -1)))
         (if (and (fx>= exact-b wr) (fx<= exact-b cap) (fx= (bw-acc-len (bitw-acc bw) 0) wr))
@@ -1124,9 +1123,7 @@
   (def emit-tokens-meta-sb ((out !strbuf) (wr i64) (cap i64) (bb i64) (nb i64)
                             (tok-a i32-vec) (tok-b i32-vec) (ntok i64) (w i64) (tw i64)
                             (meta i32-vec) (groups (vec GroupCodes)) (i i64) (x i64) (y i64)) -> str
-    (if (or (fx< nb 0) (fx> nb 31)) ""
-      (emit-tok-meta-go out wr cap bb nb tok-a tok-b ntok (fxor (fxshl 5 32) (fxor (fxshl tw 16) w))
-                        meta groups i (fxor (fxshl y 16) x))))
+    (emit-tokens-meta-hb-sb out wr cap bb nb tok-a tok-b ntok w tw 5 meta groups i x y))
 
   ;; Appends one packed code entry (bits << 4) | len into BitW.
   (def- bitw-put-e ((bw BitW) (e i64)) -> BitW
@@ -1138,13 +1135,16 @@
       (let ((tb (i32-vec-ref tok-b i)) (gt (groupcodes-g gc)) (ta (i32-vec-ref tok-a i)))
         (emit-sub-tokens-bw
           (if (fx= tb 0)
-            (let* ((b1 (bitw-put-e bw (i32-vec-ref gt (fxand (fxshr ta 8) 255))))
-                   (b2 (bitw-put-e b1 (i32-vec-ref (groupcodes-r gc) (fxand (fxshr ta 16) 255))))
-                   (b3 (bitw-put-e b2 (i32-vec-ref (groupcodes-b gc) (fxand ta 255)))))
-              (bitw-put-e b3 (i32-vec-ref (groupcodes-a gc) (fxand (fxshr ta 24) 255))))
+            (let* ((ge (i32-vec-ref gt (fxand (fxshr ta 8) 255))) (gl (fxand ge 15))
+                   (re (i32-vec-ref (groupcodes-r gc) (fxand (fxshr ta 16) 255)))
+                   (b1 (bitw-put bw (fxor (fxshr ge 4) (fxshl (fxshr re 4) gl)) (fx+ gl (fxand re 15))))
+                   (be (i32-vec-ref (groupcodes-b gc) (fxand ta 255))) (bl (fxand be 15))
+                   (ae (i32-vec-ref (groupcodes-a gc) (fxand (fxshr ta 24) 255))))
+              (bitw-put b1 (fxor (fxshr be 4) (fxshl (fxshr ae 4) bl)) (fx+ bl (fxand ae 15))))
             (let* ((lp (pfx-enc-fn tb)) (dp (pfx-enc-fn ta))
-                   (b1 (bitw-put (bitw-put-e bw (i32-vec-ref gt (fx+ 256 (fxshr lp 24))))
-                                 (fxand lp 524287) (fxand (fxshr lp 19) 31))))
+                   (ge (i32-vec-ref gt (fx+ 256 (fxshr lp 24)))) (gl (fxand ge 15))
+                   (b1 (bitw-put bw (fxor (fxshr ge 4) (fxshl (fxand lp 524287) gl))
+                                 (fx+ gl (fxand (fxshr lp 19) 31)))))
               (bitw-put (bitw-put-e b1 (i32-vec-ref (groupcodes-d gc) (fxshr dp 24)))
                         (fxand dp 524287) (fxand (fxshr dp 19) 31))))
           tok-a tok-b ntok gc (fx+ i 1)))))

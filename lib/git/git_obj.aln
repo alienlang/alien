@@ -504,7 +504,11 @@
   ;; Zero-alloc fused timestamp + timezone parser starting at gt+1; returns (values ts tz-start tz-end err).
   ;; err: 0=ok, -3=missing tz, -4=empty tz, -5=empty ts, -6=invalid ts (tz-first? selects commit-meta vs parse-ident error order).
   (def- parse-ident-tail-v ((s str) (gt i64) (end i64) (tz-first? bool)) -> (values i64 i64 i64 i64)
-    (let* ((ts0 (let ((p (fx+ gt 1))) (if (and (fx< p end) (fx= (byte s p) 32)) (skip-spaces s (fx+ p 1) end) p)))
+    (let* ((ts0 (let ((p (fx+ gt 1)))
+                  (if (and (fx< p end) (fx= (byte s p) 32))
+                    (let ((p1 (fx+ p 1)))
+                      (if (and (fx< p1 end) (not (fx= (byte s p1) 32))) p1 (skip-spaces s p1 end)))
+                    p)))
            (neg (and (fx< ts0 end) (fx= (byte s ts0) 45)))
            (d0 (if neg (fx+ ts0 1) ts0)))
       (mv-let (acc sp) (parse-ts-to-sp s d0 end 0)
@@ -542,7 +546,9 @@
                   (cond
                     ((fx= err 0)
                      (let ((name-end (if (and (fx> lt start) (fx= (byte s (fx- lt 1)) 32))
-                                       (trim-right-spaces s start (fx- lt 1))
+                                       (let ((l1 (fx- lt 1)))
+                                         (if (and (fx> l1 start) (not (fx= (byte s (fx- l1 1)) 32))) l1
+                                           (trim-right-spaces s start l1)))
                                        lt)))
                        (res/Ok (make-gitident (sub s start name-end) (sub s (fx+ lt 1) gt) ts (sub s tzs tze)))))
                     ((fx= err -3) (res/Err "git: missing timezone in ident"))
@@ -551,15 +557,15 @@
                     (t (res/Err "git: invalid ident timestamp")))))))))))
 
   ;; Zero-alloc committer timestamp extractor returning (values ts err-code) where err-code==0 on success.
+  ;; Uses SIMD bytes-find-byte-in for '<' existence check in [start..gt) instead of scalar byte-by-byte rfind-byte.
   (def- parse-ident-time-v ((s str) (start i64) (end i64)) -> (values i64 i64)
     (let ((gt (rfind-byte s start (fx- end 1) 62)))
-      (if (fx< gt 0)
-        (values 0 -1)
-        (let ((lt (rfind-byte s start (fx- gt 1) 60)))
-          (if (fx< lt 0)
-            (values 0 -2)
-            (bind ((ts i64) (_tzs i64) (_tze i64) (err i64)) (parse-ident-tail-v s gt end t)
-              (values ts err)))))))
+      (cond
+        ((fx< gt 0) (values 0 -1))
+        ((fx< (bytes-find-byte-in s start gt 60) 0) (values 0 -2))
+        (t
+         (bind ((ts i64) (_tzs i64) (_tze i64) (err i64)) (parse-ident-tail-v s gt end t)
+           (values ts err))))))
 
   ;; Accumulate a multi-line commit header whose continuation lines begin with ASCII space (0x20).
   (def- read-cont-lines ((data str) (pos i64) (n i64) (sb !strbuf)) -> (pair str i64)

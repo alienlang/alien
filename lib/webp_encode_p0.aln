@@ -145,13 +145,10 @@
     (if (fx< k 0) (p0-err-k 0)
       (p0-err (if (fx= k 0) "webp: encode work budget exceeded" "webp: encoded output exceeds limits"))))
 
-  ;; Initializes a BitW with the 5-byte VP8L signature, 14-bit (w-1, h-1), alpha hint, and version 0.
+  ;; Initializes a BitW with the 5-byte VP8L signature, 14-bit (w-1, h-1), alpha hint, and version 0 (2 fused puts).
   (def vp8l-hdr-bw ((cap i64) (w i64) (h i64) (hint i64)) -> eh/BitW
-    (eh/bitw-put (eh/bitw-put (eh/bitw-put (eh/bitw-put (eh/bitw-put (eh/bitw-new cap) 47 8)
-                                                        (fx- w 1) 14)
-                                           (fx- h 1) 14)
-                              hint 1)
-                 0 3))
+    (eh/bitw-put (eh/bitw-put (eh/bitw-new cap) (fxor 47 (fxshl (fx- w 1) 8)) 22)
+                 (fxor (fx- h 1) (fxshl hint 14)) 18))
 
   ;; Appends five little-endian u32 words into !strbuf for compact static table construction.
   (def- push-u32-5! ((sb !strbuf) (a i64) (b i64) (c i64) (d i64) (e i64)) -> !strbuf
@@ -201,14 +198,11 @@
   ;; Packing, canonical Image validation, and admission bounds (Section 4.4)
   ;; ---------------------------------------------------------------------------
 
-  ;; Worst-case per-pixel work multiplier C_p for presets 0..6 (cond avoids a 56-byte .data jump table).
-  (def- work-factor ((preset i64)) -> i64
-    (cond ((fx= preset 0) 192) ((fx= preset 1) 336) ((fx= preset 2) 480)
-          ((fx= preset 3) 704) ((fx= preset 4) 928) ((fx= preset 5) 1408) (t 1920)))
-
-  ;; Worst-case default work bound W_max(preset, n) = 16384 + C_p * n.
+  ;; Worst-case default work bound W_max(preset, n) = 16384 + C_p * n (inlined cond avoids .data jump table & helper slot).
   (def webp-encode-work-max ((preset i64) (n i64)) -> i64
-    (fx+ 16384 (fx* (work-factor preset) n)))
+    (let ((cf (cond ((fx= preset 0) 192) ((fx= preset 1) 336) ((fx= preset 2) 480)
+                    ((fx= preset 3) 704) ((fx= preset 4) 928) ((fx= preset 5) 1408) (t 1920))))
+      (fx+ 16384 (fx* cf n))))
 
   ;; True iff colorspace matches channel count (preserving 8/16-bit 'cmyk compatibility).
   (def valid-cs? ((ch i64) (cs sym)) -> bool
@@ -229,22 +223,16 @@
           (check-chunks-len chunks (fx+ k 1) nchunks h crows row-b)
           nil))))
 
-  ;; Converts one raw RGBA u32 word to signed ARGB i32, zeroing RGB when exact=nil and alpha==0.
-  (def- rgba-to-argb ((v i64) (exact bool)) -> i64
-    (let ((a (fxshr v 24)))
-      (cond
-        ((fx= a 255) (fxor (fxand v 65280) (fxor -16777216 (fxor (fxshl (fxand v 255) 16) (fxand (fxshr v 16) 255)))))
-        ((and (not exact) (fx= a 0)) 0)
-        (t (fxor (fxand v 65280) (fxor (fxshl (fx- (fxxor a 128) 128) 24)
-                                       (fxor (fxshl (fxand v 255) 16) (fxand (fxshr v 16) 255))))))))
-
   ;; Packs RGBA u8-vec to signed i32 ARGB vector (writes alpha-used flag at out[n], zeroing RGB at alpha == 0 when exact=nil).
   (def pack-argb-u8! ((raw u8-vec) (i i64) (n i64) (exact bool) (a-used i64) (out !i32-vec)) -> i32-vec
     (if (fx>= i n)
       (i32-vec-set out n a-used)
-      (let ((v (u8-vec-u32-at raw (fxshl i 2))))
-        (pack-argb-u8! raw (fx+ i 1) n exact (if (fx>= v 4278190080) a-used 1)
-                       (i32-vec-set out i (rgba-to-argb v exact))))))
+      (let* ((v (u8-vec-u32-at raw (fxshl i 2)))
+             (a (fxshr v 24))
+             (px (if (and (not exact) (fx= a 0)) 0
+                   (fxor (fxand v 65280) (fxor (fxshl (fx- (fxxor a 128) 128) 24)
+                                               (fxor (fxshl (fxand v 255) 16) (fxand (fxshr v 16) 255)))))))
+        (pack-argb-u8! raw (fx+ i 1) n exact (if (fx>= v 4278190080) a-used 1) (i32-vec-set out i px)))))
 
   ;; Applies forward Subtract-Green (r -= g, b -= g) into out[0..n) when predictor is skipped (1px wide/tall).
   (def apply-sg! ((src i32-vec) (i i64) (n i64) (out !i32-vec)) -> i32-vec
@@ -404,7 +392,7 @@
   (def- pal-scan-p0 ((raw u8-vec) (exact bool) (n i64) (rem0 i64)) -> PalRes
     (let* ((pre? (and (fx> n 8192) (fx> rem0 0)))
            (pmax (if (fx< rem0 2048) rem0 2048))
-           (r (if pre? (pal-strided-ok? raw exact 0 (fxshr n 9) 512 (i64-vec-make 1024 0) 0 pmax) 0))
+           (r (if pre? (pal-strided-ok? raw exact 0 (fxor (fx- (fxshr n 9) 1) 1) 512 (i64-vec-make 1024 0) 0 pmax) 0))
            (rem1 (if pre? (fx- rem0 (fx- pmax (if (fx< r 0) (fx- -1 r) r))) rem0)))
       (cond
         ((and pre? (fx<= rem1 0)) (make-palres -1 (i32-vec-make 0 0) (u8-vec-make 0 0) 0))
@@ -753,7 +741,7 @@
                             (db (fxand (fx- (fx- ndb dbl) dg) 255)))
                        (fxor (fxshl dr 16) (fxor (fxshl dg 8) db)))
                      (m12-clamp-px u er eg eb))))
-          (tile-m12-raw! (i32-vec-set out i px) raw (fx+ i 1) end geom ndr ndg ndb))
+          (tile-m12-raw! (i32-vec-set out i (fxand px 16777215)) raw (fx+ i 1) end geom ndr ndg ndb))
         (let ((yr (fx- (fxand geom 31) 1)))
           (if (fx<= yr 0)
             out
@@ -780,13 +768,13 @@
              (u (u8-vec-u32-at raw o))
              (l (u8-vec-u32-at raw (fx- o 4)))
              (tu (u8-vec-u32-at raw (fx- o w4)))
-             (pr (case m
-                   (1 l)
-                   (2 tu)
-                   (7 (avg-argb l tu))
-                   (11 (let ((tl (u8-vec-u32-at raw (fx- (fx- o w4) 4))))
-                         (if (fx< (sad-argb-fn tu tl) (sad-argb-fn l tl)) l tu)))
-                   (else (mix-full-fn l tu (u8-vec-u32-at raw (fx- (fx- o w4) 4)))))))
+             (pr (cond
+                   ((fx= m 1) l)
+                   ((fx= m 2) tu)
+                   ((fx= m 7) (avg-argb l tu))
+                   ((fx= m 11) (let ((tl (u8-vec-u32-at raw (fx- (fx- o w4) 4))))
+                                 (if (fx< (sad-argb-fn tu tl) (sad-argb-fn l tl)) l tu)))
+                   (t (mix-full-fn l tu (u8-vec-u32-at raw (fx- (fx- o w4) 4)))))))
         (pred-apply-p0-raw-a-tile! (i32-vec-set out i (sub-rgba-sg u pr)) raw w4 (fx+ i 1) end geom))))
 
   ;; 4-pixel-unrolled 64-bit check: true iff every pixel in [x0-1..x1) x [y0-1..y1) has identical alpha byte a0 (bits 24..31).
@@ -895,17 +883,10 @@
   ;; True iff a match of length bl at distance d (with VP8L distance code dcode) beats emitting bl literals.
   (def match-worth? ((bl i64) (d i64) (dcode i64) (is-pal bool)) -> bool
     (cond
-      (is-pal
-       (cond
-         ((fx>= bl 5) t)
-         ((fx= bl 4) (fx<= d 16384))
-         ((fx= bl 3) (or (fx<= dcode 120) (fx<= d 1024)))
-         ((fx= bl 2) (fx<= dcode 32))
-         (t nil)))
       ((fx>= bl 5) t)
-      ((fx= bl 4) (or (fx<= dcode 120) (fx<= d 16384)))
-      ((fx= bl 3) (fx<= dcode 120))
-      ((fx= bl 2) (fx<= dcode 8))
+      ((fx= bl 4) (or (fx<= d 16384) (and (not is-pal) (fx<= dcode 120))))
+      ((fx= bl 3) (or (fx<= dcode 120) (and is-pal (fx<= d 1024))))
+      ((fx= bl 2) (fx<= dcode (if is-pal 32 8)))
       (t nil)))
 
   ;; Extends a verified 2-pixel match up to max-len while respecting work budget rem.
@@ -1013,9 +994,9 @@
             ((__h3 !i32-vec) (inc-h31 __h2 (fx+ 8984 (fxand __p 255)))))
        (inc-h31 __h3 (fx+ 9240 (fxand (fxshr __p 24) 255)))))
 
-  ;; Zero-call 5-GP-param Loop-BCE 3-pixel fast-skip leaf for sustained opaque miss streaks (miss >= 16, diff = ntok - i).
-  ;; Caller validated ht/src lengths and i >= 1; single linear IV i -> i + 3 enables full Loop-BCE; writes stop i to ht[5440].
-  (def- lz-p0-op-skip! ((ht !i32-vec) (src i32-vec) (n2 i64) (i i64) (diff i64)) -> !i32-vec
+  ;; Zero-call 5-GP-param Loop-BCE 3-pixel fast-skip leaf for sustained opaque miss streaks (miss >= 16, canonical IV pos).
+  ;; Passing pos directly (pos -> pos + 3) lets Loop-BCE hoist all 3 ht[pos..pos+2] bounds checks out of the loop!
+  (def- lz-p0-op-skip! ((ht !i32-vec) (src i32-vec) (n2 i64) (i i64) (pos i64)) -> !i32-vec
     (if (fx>= i n2)
       (i32-vec-set ht 5440 i)
       (let* ((px0 (i32-vec-ref src i))
@@ -1026,11 +1007,10 @@
              (e1 (i32-vec-ref ht hv)))
         (if (and (or (not (fx= px0 px1)) (not (fx= (i32-vec-ref src (fx- i 1)) px0)))
                  (or (not (fx= (fxshr e1 25) tag)) (fx= e1 0)))
-          (let* ((pos (fx+ i diff))
-                 ((h1 !i32-vec) (i32-vec-set ht hv (fxand (fxor (fxshl tag 25) (fx+ i 1)) 2147483647)))
-                 ((h2 !i32-vec) (emit-op-px h1 px0 pos))
+          (let* (((h1 !i32-vec) (i32-vec-set ht hv (fxand (fxor (fxshl tag 25) (fx+ i 1)) 2147483647)))
+                 ((h2 !i32-vec) (emit-op-px h1 px2 (fx+ pos 2)))
                  ((h3 !i32-vec) (emit-op-px h2 px1 (fx+ pos 1))))
-            (lz-p0-op-skip! (emit-op-px h3 px2 (fx+ pos 2)) src n2 (fx+ i 3) diff))
+            (lz-p0-op-skip! (emit-op-px h3 px0 pos) src n2 (fx+ i 3) (fx+ pos 3)))
           (i32-vec-set ht 5440 i)))))
 
   ;; Cold error constructor for merged ht LZ77 loops (non-acyclic so -Os keeps lz-p0-{op,alpha}-loop! compact).
@@ -1065,7 +1045,7 @@
                  (m1 (fx+ miss 1)))
             (if (fx>= m1 16)
               (let* ((diff (fx- ntok i))
-                     ((hs !i32-vec) (lz-p0-op-skip! h1 src n2 (fx+ i 1) diff))
+                     ((hs !i32-vec) (lz-p0-op-skip! h1 src n2 (fx+ i 1) (fx+ ntok 1)))
                      (i2 (i32-vec-ref hs 5440)))
                 (lz-p0-op-loop! hs cfg src n2 i2 (fx+ i2 diff) 16))
               (lz-p0-op-loop! h1 cfg src n2 (fx+ i 1) (fx+ ntok 1) m1)))))))
@@ -1083,9 +1063,9 @@
             ((__h2 !i32-vec) (inc-h31 __h1 (fx+ 8728 (fxand (fxshr __p 16) 255)))))
        (inc-h31 __h2 (fx+ 8984 (fxand __p 255)))))
 
-  ;; Zero-call 5-GP-param Loop-BCE 2-pixel fast-skip leaf for sustained alpha miss streaks (miss >= 24, diff = ntok - i).
-  ;; Batches ht[9240] += 2 on da0==da1==0 pairs (95%+ of alpha pixels, cuts store-forwarding stall + 2 ESC checks).
-  (def- lz-p0-alpha-skip! ((ht !i32-vec) (src i32-vec) (lim i64) (i i64) (diff i64)) -> !i32-vec
+  ;; Zero-call 5-GP-param Loop-BCE 2-pixel fast-skip leaf for sustained alpha miss streaks (miss >= 24, canonical IV pos).
+  ;; Batches ht[9240] += 2 on da0==da1==0 pairs; passing pos directly lets Loop-BCE hoist ht[pos..pos+1] bounds checks!
+  (def- lz-p0-alpha-skip! ((ht !i32-vec) (src i32-vec) (lim i64) (i i64) (pos i64)) -> !i32-vec
     (if (fx>= i lim)
       (i32-vec-set ht 9536 i)
       (let* ((px0 (i32-vec-ref src i))
@@ -1097,18 +1077,17 @@
              (e1 (i32-vec-ref ht hv)))
         (if (and (or (not (fx= px0 px1)) (not (fx= (i32-vec-ref src (fx- i 1)) px0)))
                  (or (not (fx= (fxshr e1 25) tag)) (fx= e1 0)))
-          (let ((pos (fx+ i diff))
-                (htval (fxand (fxor (fxshl tag 25) (fx+ i 1)) 2147483647)))
+          (let ((htval (fxand (fxor (fxshl tag 25) (fx+ i 1)) 2147483647)))
             (cond
               ((fx= (fxand (fxor px0 px1) -16777216) 0)
                (let* (((h1 !i32-vec) (i32-vec-set (hist-a0-px (i32-vec-set ht hv htval) px0) pos px0))
                       ((h2 !i32-vec) (i32-vec-set (hist-a0-px h1 px1) (fx+ pos 1) px1)))
                  (lz-p0-alpha-skip! (i32-vec-set h2 9240 (fxand (fx+ (i32-vec-ref h2 9240) 2) 2147483647))
-                                    src lim (fx+ i 2) diff)))
+                                    src lim (fx+ i 2) (fx+ pos 2))))
               ((and (not (fx= px0 -2147483648)) (not (fx= px1 -2147483648)))
                (let* (((h1 !i32-vec) (i32-vec-set (hist-a-px (i32-vec-set ht hv htval) px0) pos px0))
                       ((h2 !i32-vec) (i32-vec-set (hist-a-px h1 px1) (fx+ pos 1) px1)))
-                 (lz-p0-alpha-skip! h2 src lim (fx+ i 2) diff)))
+                 (lz-p0-alpha-skip! h2 src lim (fx+ i 2) (fx+ pos 2))))
               (t (i32-vec-set ht 9536 i))))
           (i32-vec-set ht 9536 i)))))
 
@@ -1171,7 +1150,7 @@
                  (let* ((diff (fx- ntok i))
                         (s1 (fx- (fx- tend 1) diff))
                         (slim (if (fx< s1 n2) s1 n2))
-                        ((hs !i32-vec) (lz-p0-alpha-skip! (i32-vec-set h5 ntok px0) src slim (fx+ i 1) diff))
+                        ((hs !i32-vec) (lz-p0-alpha-skip! (i32-vec-set h5 ntok px0) src slim (fx+ i 1) (fx+ ntok 1)))
                         (i2 (i32-vec-ref hs 9536)))
                    (lz-p0-alpha-loop! hs cfg src n2 i2 (fx+ i2 diff) 24)))
                 (t (lz-p0-alpha-loop! (i32-vec-set h5 ntok px0) cfg src n2 (fx+ i 1) (fx+ ntok 1) m1)))))))))
@@ -1195,7 +1174,9 @@
            (bl (if ok?
                  (let* ((left (fx- (lzcfg-n cfg) i))
                         (mlim (if (fx> left 4096) 4096 left)))
-                   (extend-match-bounded src i cand (if rle? 2 3) mlim rem))
+                   (if (fx> rem mlim)
+                     (extend-match-fast src i cand (if rle? 2 3) mlim)
+                     (extend-match-bounded src i cand (if rle? 2 3) mlim rem)))
                  0)))
       (cond
         ((fx< bl 0) (values -1 0 0))
@@ -1231,8 +1212,8 @@
                 (hv (lz-hash3 px0 px1 px2 (lzcfg-hmask cfg)))
                 (tag (fxand (fxxor px0 (fxshr px1 7)) 63))
                 (e1 (i32-vec-ref head hv))
-                ((h1 !i32-vec) (i32-vec-set head hv (fxor (fxshl tag 25) (fx+ i 1))))
-                (rle? (and (fx> i 0) (fx= (i32-vec-ref src (fx- i 1)) px0) (fx= px0 px1))))
+                ((h1 !i32-vec) (i32-vec-set head hv (fxand (fxor (fxshl tag 25) (fx+ i 1)) 2147483647)))
+                (rle? (and (fx= px0 px1) (fx> i 0) (fx= (i32-vec-ref src (fx- i 1)) px0))))
            (bind ((bl i64) (dcode i64) (rem1 i64))
              (if (and (not rle?) (or (fx= e1 0) (not (fx= (fxshr e1 25) tag))))
                (values 0 0 (fx- rem 2))
@@ -1268,7 +1249,7 @@
                 (hv (lz-hash px0 px1 (lzcfg-hmask cfg)))
                 (tag (fxand (fxxor px0 (fxshr px1 7)) 63))
                 (w (lzcfg-w cfg))
-                (rle? (and (fx> i 0) (fx= (i32-vec-ref src (fx- i 1)) px0) (fx= px0 px1)))
+                (rle? (and (fx= px0 px1) (fx> i 0) (fx= (i32-vec-ref src (fx- i 1)) px0)))
                 (up? (and (not rle?) (fx>= i w)
                           (fx= (i32-vec-ref src (fx- i w)) px0)
                           (fx= (i32-vec-ref src (fx+ (fx- i w) 1)) px1)))
@@ -1335,10 +1316,9 @@
         ((fx<= rem1 0) (p0-err-k 0))
         ((not (eh/bitw-ok? bw)) (p0-err-k 1))
         (t
-         (let* ((bw-cc (if (fx> cb 0) (eh/bitw-put (eh/bitw-put bw 1 1) cb 4) (eh/bitw-put bw 0 1)))
+         (let* ((bw1 (eh/bitw-put bw (if (fx> cb 0) (fxor 1 (fxshl cb 1)) 0) (if (fx> cb 0) 6 2)))
                 (gsz (if (fx> cb 0) (fx+ 280 (fxshl 1 cb)) 280))
                 (hist (eh/hist-tokens-single! tok-a tok-b 0 ntok (i32-vec-make 1344 0)))
-                (bw1 (eh/bitw-put bw-cc 0 1))
                 (gr (eh/build-and-write-group bw1 hist 0 gsz))
                 (bw2 (car gr))
                 (gc (cdr gr)))
@@ -1354,8 +1334,8 @@
 
   ;; Packages one VP8L chunk into RIFF, including its mandatory zero pad byte for odd lengths.
   (def riff ((s str) (n i64) (pad i64)) -> str
-    (let* (((s0 !strbuf) (strbuf-push-u32! (strbuf-push-str! (strbuf-new (fx+ (fx+ n pad) 20)) "RIFF")
-                                           (fx+ (fx+ n pad) 12)))
+    (let* ((np (fx+ n pad))
+           ((s0 !strbuf) (strbuf-push-u32! (strbuf-push-str! (strbuf-new (fx+ np 20)) "RIFF") (fx+ np 12)))
            ((s1 !strbuf) (strbuf-push-str! (strbuf-push-u32! (strbuf-push-str! s0 "WEBPVP8L") n) s)))
       (strbuf-to-str (if (fx= pad 0) s1 (strbuf-push-byte! s1 0)))))
 
@@ -1426,7 +1406,7 @@
                (shift (tr/bundle-bits cnt))
                (pw (p/ceil-shift w shift))
                (pn (fx* pw h))
-               (bw1 (eh/bitw-put (eh/bitw-put (eh/bitw-put bw0 1 1) 3 2) (fx- cnt 1) 8))
+               (bw1 (eh/bitw-put bw0 (fxor 7 (fxshl (fx- cnt 1) 3)) 11))
                (psub (write-subimage-p0 bw1 pcols cnt 1 dlut dmap rem1)))
           (if (fx<= (cdr psub) 0)
             (p0-err-k 0)
@@ -1452,7 +1432,7 @@
         ((fx<= rem1 0) (p0-err-k 0))
         ((not (eh/bitw-ok? bw)) (p0-err-k 1))
         (t
-         (let* ((bw1 (eh/bitw-put (eh/bitw-put bw 0 1) 0 1))
+         (let* ((bw1 (eh/bitw-put bw 0 2))
                 (gr (eh/build-and-write-group bw1 hh hoff 280))
                 (bw2 (car gr))
                 (gc (cdr gr)))
@@ -1486,11 +1466,11 @@
                (rem2 (predp0res-rem pr)))
           (if (fx<= rem2 0)
             (p0-err-k 0)
-            (let* ((bwa (eh/bitw-put (eh/bitw-put (eh/bitw-put bw0 1 1) 0 2) 2 3))
+            (let* ((bwa (eh/bitw-put bw0 17 6))
                    (pr-r (write-subimage-p0 bwa pred-sub ptw pth dlut dmap rem2)))
               (if (fx<= (cdr pr-r) 0)
                 (p0-err-k 0)
-                (let* ((bw2 (eh/bitw-put (eh/bitw-put (eh/bitw-put (car pr-r) 1 1) 2 2) 0 1))
+                (let* ((bw2 (eh/bitw-put (car pr-r) 5 4))
                        (rem3 (cdr pr-r)))
                   (if (and fused? (fx>= n 16384) (fx> rem3 (fx+ (fxshl n 1) 16400)))
                     (let* ((hcap (if alpha? 8192 4096))
@@ -1512,7 +1492,7 @@
     (let ((rem1 (fx- rem n)))
       (if (fx<= rem1 0)
         (p0-err-k 0)
-        (let ((bw2 (eh/bitw-put (eh/bitw-put (eh/bitw-put bw0 1 1) 2 2) 0 1)))
+        (let ((bw2 (eh/bitw-put bw0 5 4)))
           (emit-p0-lz-fallback bw2 (apply-sg! src 0 n (i32-vec-make n 0)) w h n cap dlut dmap rem1)))))
 
   ;; Runs validated Preset-0 encode pipeline after admission checks.
@@ -1587,22 +1567,18 @@
                            ((or palette (fx< w 2) (fx< h 2)) 0)
                            ((fx<= preset 1) 7)
                            (t 14)))
-               (preflight-min (fx+ cc (fx+ (fx* 5 n) (fx* pred-min n))))
-               (err1 (cond
-                       ((fx= crows 0)
-                        (if (or (not (fx= nchunks 0)) (not (fx= (u8-vec-len bytes) src-bytes)))
-                          "image codec: raster byte length mismatch"
-                          ""))
-                       ((or (not (fx= (u8-vec-len bytes) 0))
-                            (not (fx= nchunks (fx+ 1 (fx/ (fx- h 1) crows)))))
-                        "image codec: chunked raster size mismatch")
-                       ((and (fx> mw 0) (fx> nchunks mw))
-                        "webp: encode work budget exceeded")
-                       ((not (check-chunks-len chunks 0 nchunks h crows row-b))
-                        "image codec: chunked raster size mismatch")
-                       (t "")))
+               (preflight-min (fx+ cc (fx* (fx+ 5 pred-min) n)))
                (err-s (cond
-                        ((fx> (len err1) 0) err1)
+                        ((and (fx= crows 0) (or (not (fx= nchunks 0)) (not (fx= (u8-vec-len bytes) src-bytes))))
+                         "image codec: raster byte length mismatch")
+                        ((and (fx> crows 0)
+                              (or (not (fx= (u8-vec-len bytes) 0))
+                                  (not (fx= nchunks (fx+ 1 (fx/ (fx- h 1) crows))))))
+                         "image codec: chunked raster size mismatch")
+                        ((and (fx> crows 0) (fx> mw 0) (fx> nchunks mw))
+                         "webp: encode work budget exceeded")
+                        ((and (fx> crows 0) (not (check-chunks-len chunks 0 nchunks h crows row-b)))
+                         "image codec: chunked raster size mismatch")
                         ((and (fx> mw 0) (fx< mw preflight-min)) "webp: encode work budget exceeded")
                         ((not (peak-mem-ok? w h n src-bytes cc preset eff-file-cap lim))
                          "webp: dimensions or output exceed limits")
