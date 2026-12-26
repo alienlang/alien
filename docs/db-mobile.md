@@ -97,7 +97,8 @@ Three parity-verified harnesses measure AlienDB Mobile against SQLite `3.34.1` W
     `3.977 ms` open / `0.390 ms` `q100` (`0.376 ms` warm, `9,552 KiB` peak HWM), `alien_v2_lazy_mmap_on`
     `4.004 ms` open / `0.902 ms` `q100` (`0.600 ms` warm, `8,672 KiB` peak HWM, `-29.1%` vs `alien_mmap_off`
     `12,224 KiB`), vs SQLite `3.51.0` `mmap=0` (`2.030 ms` open, `0.486 ms` `q100`, `6,208 KiB` peak HWM)
-    and `mmap=512 MiB` (`4.886 ms` open, `0.579 ms` `q100`, `6,208 KiB` peak HWM)
+    and `mmap=512 MiB` (`4.886 ms` open, `0.579 ms` `q100`, `6,208 KiB` peak HWM). The R2 numbers come from the
+    C harness before the current drivers, which run on Linux only
 - **W4 10,000-Row Plaintext `ADMC` Sync Reconciliation (`2,000` shared + `10,000` divergent -> `12,000` exact row-by-row verified convergence)**:
   - **Total Reconciliation Time**: **`64.72 ms`** (**`154,509 diff rows/s`**; `14.35 ms` codec, `50.35 ms` merge)
   - **Wire Traffic**: `516` round trips, `2,031,198 B` total (`203.12 B / diff row`), `51.1 MiB` peak `VmHWM`
@@ -126,7 +127,7 @@ Three parity-verified harnesses measure AlienDB Mobile against SQLite `3.34.1` W
     `VmHWM = 23,792 KiB`, exact + shared-PK score parity PASS) using 4-row AVX2+FMA / NEON
     `ext-bytes-f32-dot-batch` + `ext-bytes-f32-{dot,l2}-at` + exact scalar `f64` top-k rescore (**7.52x
     faster** than uncertified strict serial `f64` `0.729 ms`, matching in-process `admv_heap` `0.096 ms` p50
-    / `0.151 ms` p99 across the C-host pthread RPC boundary).
+    / `0.151 ms` p99 across the host's pthread RPC boundary).
 
 **Honest scope notes and remaining tradeoffs**:
 - [Keystroke search](../bench/db_mobile/results.json) uses compact postings and precomputed top-200 lists. Match-set and static-rank queries use matched semantics. Product BM25 ranks separately (`8.80 us` p50 and `113.86 us` p99 at 100k).
@@ -144,7 +145,7 @@ Reproduce all benchmarks and refresh the SVG charts end-to-end with:
 ./build/alien-run --lib-dir lib bench/db_mobile/size_report.aln --out-json bench/db_mobile/results_sizes.json
 ./build/alien-run --lib-dir lib bench/db_mobile/run_bench.aln
 ./build/alien-run --lib-dir lib bench/db_mobile/run_w3w4_bench.aln
-./build/alien-run --lib-dir lib bench/db_mobile/run_r2_bench.aln
+./build/alien-run --lib-dir lib bench/db_mobile/run_r2_bench.aln          # --quick only checks the drivers
 ./build/alien-run --lib-dir lib bench/db_mobile/run_r2_vector_bench.aln
 ./build/alien-run --lib-dir lib bench/db_mobile/bench_w7_vector.aln --out-json bench/db_mobile/results_w7_vector.json
 ./build/alien-run --lib-dir lib bench/db_mobile/bench_seal.aln > bench/db_mobile/results_seal.json

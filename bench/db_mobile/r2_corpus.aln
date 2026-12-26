@@ -1,0 +1,132 @@
+;;; bench/db_mobile/r2_corpus.aln -- Deterministic rows, Zipf documents and search queries of the R2 reopen benchmark. The
+;;; runner builds the engine's search edition from them and r2_reopen_driver.aln the SQLite one, so a change here would reach
+;;; both sides alike. run_r2_bench.aln therefore compares the digests below with fixed ones first.
+
+(module r2_corpus
+  (import r2_abi :as a)
+  (export row-text row-score doc-seed build-vocab gen-doc query-count query-bytes query-table rows-digest docs-digest)
+
+  ;; Decimal n with leading zeros to at least seven digits.
+  (def- pad7 ((n i64)) -> str
+    (let ((d (str n)))
+      (if (fx>= (len d) 7) d (cat (sub "0000000" (len d) 7) d))))
+
+  ;; Text of row pk: its number and a hash of it.
+  (def row-text ((pk i64)) -> str
+    (cat "doc-" (pad7 pk) "-quantum-mobile-segment-payload-text-" (pad7 (fxand (fx* pk 2654435761) 268435455)) "-end"))
+
+  ;; Score of row or document pk.
+  (def row-score ((pk i64)) -> i64
+    (fxmod (fx* pk 37) 100000))
+
+  ;; Generator state before the first document.
+  (def doc-seed () -> i64 305419896)
+
+  ;; Deterministic 32-bit xorshift step.
+  (def- xorshift32 ((x i64)) -> i64
+    (let* ((x1 (fxxor x (fxand (fxshl x 13) 4294967295)))
+           (x2 (fxxor x1 (fxshr x1 17))))
+      (fxxor x2 (fxand (fxshl x2 5) 4294967295))))
+
+  ;; Vocabulary index in [0, 50000) for generator state x, skewed quadratically towards 0.
+  (def- zipf-index ((x i64)) -> i64
+    (let ((u (fxand x 65535)))
+      (fxshr (fx* (fx* u u) 50000) 32)))
+
+  ;; Append pseudo-random lowercase letters i..extra-1 of a word with hash h.
+  (def- fmt-word-extra ((h i64) (i i64) (extra i64) (sb !strbuf)) -> str
+    (if (fx>= i extra)
+      (strbuf-to-str sb)
+      (let (((s1 !strbuf) (strbuf-push-byte! sb (fx+ 97 (fxmod (fxshr h (fx* i 5)) 26)))))
+        (fmt-word-extra h (fx+ i 1) extra s1))))
+
+  ;; Vocabulary word v: five to eight lowercase letters.
+  (def- fmt-word ((v i64)) -> str
+    (let* ((extra (fx+ 1 (fxmod v 4)))
+           (h (fxand (fx* v 2654435761) 4294967295))
+           ((sb0 !strbuf) (strbuf-new 8))
+           ((sb1 !strbuf) (strbuf-push-byte! sb0 (fx+ 97 (fxmod v 26))))
+           ((sb2 !strbuf) (strbuf-push-byte! sb1 (fx+ 97 (fxmod (fx/ v 26) 26))))
+           ((sb3 !strbuf) (strbuf-push-byte! sb2 (fx+ 97 (fxmod (fx/ v 676) 26))))
+           ((sb4 !strbuf) (strbuf-push-byte! sb3 (fx+ 97 (fxmod (fx/ v 17576) 26)))))
+      (fmt-word-extra h 0 extra sb4)))
+
+  ;; Fill words i.. of the vocabulary.
+  (def- fill-vocab ((i i64) (out (!vec str))) -> (vec str)
+    (if (fx>= i (vec-len out)) out (fill-vocab (fx+ i 1) (vec-set out i (fmt-word i)))))
+
+  ;; The 50,000-word vocabulary.
+  (def build-vocab () -> (vec str)
+    (fill-vocab 0 (vec-make 50000 "")))
+
+  ;; Append words i..7 of a document to sb; returns its text and the next generator state.
+  (def- doc-words ((vocab (vec str)) (i i64) (rng i64) (sb !strbuf)) -> (pair str i64)
+    (if (fx>= i 8)
+      (cons (strbuf-to-str sb) rng)
+      (let* ((r1 (xorshift32 rng))
+             ((s1 !strbuf) (if (fx> i 0) (strbuf-push-byte! sb 32) sb))
+             ((s2 !strbuf) (strbuf-push-str! s1 (vec-ref vocab (zipf-index r1)))))
+        (doc-words vocab (fx+ i 1) r1 s2))))
+
+  ;; One document of eight words; returns its text and the generator state for the next one.
+  (def gen-doc ((vocab (vec str)) (rng i64)) -> (pair str i64)
+    (doc-words vocab 0 rng (strbuf-new 80)))
+
+  ;; Number of search queries and size of one query record.
+  (def query-count () -> i64 100)
+  (def query-bytes () -> i64 (a/size-of "R2Query"))
+
+  ;; Append n zero bytes.
+  (def- push-zeros! ((sb !strbuf) (n i64)) -> !strbuf
+    (if (fx<= n 0) sb (push-zeros! (strbuf-push-byte! sb 0) (fx- n 1))))
+
+  ;; Record of query i from its word w, the struct R2Query of bench_r2_reopen.c: 1 if unranked, the length of the engine
+  ;; text, that text and the NUL-terminated FTS5 text. Queries 0-49 rank a prefix of 1-2 letters, 50-74 match one of 3-4
+  ;; letters, and the rest match a whole word, which a trailing blank marks for the engine.
+  (def- push-query! ((sb !strbuf) (i i64) (w str)) -> !strbuf
+    (let* ((exact (fx>= i 75))
+           (k (fx+ (if (fx< i 50) 1 3) (fxmod i 2)))
+           (word (if exact w (sub w 0 k)))
+           (raw (if exact (cat word " ") word))
+           (fts (if exact word (cat word "*")))
+           ((s1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! sb (if (fx< i 50) 0 1)) (len raw)))
+           ((s2 !strbuf) (push-zeros! (strbuf-push-str! s1 raw) (fx- (a/width-of "R2Query" "raw") (len raw)))))
+      (push-zeros! (strbuf-push-str! s2 fts) (fx- (a/width-of "R2Query" "fts") (len fts)))))
+
+  ;; Append records i.. to sb. Each query draws two words and uses the first.
+  (def- push-queries! ((sb !strbuf) (i i64) (rng i64)) -> !strbuf
+    (if (fx>= i (query-count))
+      sb
+      (let ((r1 (xorshift32 rng)))
+        (push-queries! (push-query! sb i (fmt-word (zipf-index r1))) (fx+ i 1) (xorshift32 r1)))))
+
+  ;; All query records.
+  (def query-table () -> str
+    (strbuf-to-str (push-queries! (strbuf-new (fx* (query-count) (query-bytes))) 0 1369944077)))
+
+  ;; SHA-256 of s as hexadecimal digits.
+  (def- hex-digest ((s str)) -> str
+    (hex-bytes (sha256 s) 0 (strbuf-new 64)))
+  (def- hex-bytes ((s str) (i i64) (sb !strbuf)) -> str
+    (if (fx>= i (len s))
+      (strbuf-to-str sb)
+      (let ((b (char-code-at s i)))
+        (hex-bytes s (fx+ i 1) (strbuf-push-byte! (strbuf-push-byte! sb (hex-digit (fxshr b 4))) (hex-digit (fxand b 15)))))))
+  (def- hex-digit ((d i64)) -> i64 (if (fx< d 10) (fx+ d 48) (fx+ d 87)))
+
+  ;; Append the line "<text> <score>" for key pk to sb.
+  (def- push-line! ((sb !strbuf) (text str) (pk i64)) -> !strbuf
+    (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! (strbuf-push-str! sb text) 32) (str (row-score pk))) 10))
+  (def- push-rows! ((sb !strbuf) (pk i64) (n i64)) -> !strbuf
+    (if (fx> pk n) sb (push-rows! (push-line! sb (row-text pk) pk) (fx+ pk 1) n)))
+  (def- push-docs! ((sb !strbuf) (vocab (vec str)) (rng i64) (pk i64) (n i64)) -> !strbuf
+    (if (fx> pk n)
+      sb
+      (let ((d (gen-doc vocab rng)))
+        (push-docs! (push-line! sb (car d) pk) vocab (cdr d) (fx+ pk 1) n))))
+
+  ;; Digest of rows 1..n, and of documents 1..n and the query records.
+  (def rows-digest ((n i64)) -> str
+    (hex-digest (strbuf-to-str (push-rows! (strbuf-new (fx* n 80)) 1 n))))
+  (def docs-digest ((n i64)) -> str
+    (hex-digest (strbuf-to-str (strbuf-push-str! (push-docs! (strbuf-new (fx* n 72)) (build-vocab) (doc-seed) 1 n) (query-table))))))
