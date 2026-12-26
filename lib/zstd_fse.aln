@@ -652,6 +652,7 @@
         (let* ((c (i32-vec-ref fscr (fxand (fx+ (fxand cfg 255) i) 255)))
                (size (fxand szr 262143)) (k (fx+ cbase (fxand i 63))))
           (cond
+            ((fx= c 0) (prep-1280-clz fscr cfg (fx+ i 1) ar top szr tab))
             ((or (fx< c -1) (fx> c size)) (i64-vec-set tab (fx+ cbase 63) -1))
             ((fx= c -1)
              (let* ((loff (cond ((fx= o7 0) 0) ((fx= o7 512) 64) (t 36)))
