@@ -25,6 +25,7 @@
 (import web.types :as wt)
 (import web.server :as srv)
 (import web.client_core :as cc)
+(import web.client :as wc)
 (import web.oidc :as oidc)
 (import mvc.core :as core)
 (import mvc.types :as mvc)
@@ -163,6 +164,12 @@
       ((equal p "/jwks2") (progn (send c (JwksHit p)) (recv-match ((:after 300) t)) (wt/resp-json 200 (jwks-json))))
       ((equal p "/jwks-html") (progn (send c (JwksHit p)) (wt/resp-text 200 "<html><body>502 Bad Gateway</body></html>")))
       ((equal p "/jwks-slow") (progn (send c (JwksHit p)) (recv-match ((:after 8000) t)) (wt/resp-json 200 (jwks-json))))
+      ((equal p "/jwks-prime-slow")
+       (let ((seen (jwks-hits c p)))
+         (send c (JwksHit p))
+         (if (fx= seen 0)
+           (wt/resp-json 200 (jwks-json))
+           (progn (recv-match ((:after 8000) t)) (wt/resp-json 200 (jwks-json))))))
       (t (wt/resp-text 404 "not found")))))
 
 ;; Discovery document of one provider rooted at the IdP.
@@ -560,13 +567,87 @@
     (chk "a 200 non-JWKS body is never cached" (null d2))
     (chk "the good JWKS is still served for its provider" (not (null (as/jwks-get j "idp" "k1" 3000))))))
 
-;; A failed refresh keeps usable keys before expiry, but never returns them at or after the one-hour deadline.
+;; Repeat string s n times in O(n) via tail-recursive list accumulation + bytes-concat.
+(def- rep-str ((s str) (n i64) (acc (list str))) -> str
+  (if (fx<= n 0) (bytes-concat acc) (rep-str s (fx- n 1) (cons s acc))))
+
+;; A failed refresh keeps usable keys before expiry, but never returns them at or after the one-hour deadline,
+;; rejects 61-bit wraparound, future/negative fetched-ms, empty, and > 64 KiB documents, and never extends
+;; fetched-ms on an empty or oversize refresh.
 (def- test-jwks-refresh-expiry () -> bool
-  (let ((d (jwks-json)))
+  (let* ((d (jwks-json))
+         (over (rep-str "a" 65537 nil))
+         (e-empty (as/jwks-refresh-entry "" d 10 3599000))
+         (e-over (as/jwks-refresh-entry over d 10 3599000))
+         (e-nil (as/jwks-refresh-entry nil d 10 3599000))
+         (e-ok (as/jwks-refresh-entry d "old" 10 3600011))
+         (e-exp (as/jwks-refresh-entry nil d 10 3600010)))
     (chk "failed refresh can fall back to a still-fresh JWKS" (equal (as/jwks-refresh-doc nil d 10 3600009) d))
     (chk "failed refresh refuses a JWKS at exact expiry" (null (as/jwks-refresh-doc nil d 10 3600010)))
     (chk "failed refresh refuses an older JWKS" (null (as/jwks-refresh-doc nil d 10 3600011)))
-    (chk "a successful refresh replaces the expired JWKS" (equal (as/jwks-refresh-doc d "old" 10 3600011) d))))
+    (chk "a successful refresh replaces the expired JWKS" (equal (as/jwks-refresh-doc d "old" 10 3600011) d))
+    (chk "w18 future fetched-ms > now is never fresh" (null (as/jwks-refresh-doc nil d 5000 4999)))
+    (chk "w18 negative fetched-ms wraparound is never fresh" (null (as/jwks-refresh-doc nil d -1000000000000000000 1000000000000000000)))
+    (chk "w18 empty cached doc is never fresh" (null (as/jwks-refresh-doc nil "" 10 20)))
+    (chk "w18 >64KiB cached doc is never fresh" (null (as/jwks-refresh-doc nil over 10 20)))
+    (chk "w18 empty refresh falls back to fresh cache" (equal (as/jwks-refresh-doc "" d 10 20) d))
+    (chk "w18 >64KiB refresh falls back to fresh cache" (equal (as/jwks-refresh-doc over d 10 20) d))
+    (chk "w18 >64KiB refresh with expired cache returns nil" (null (as/jwks-refresh-doc over d 10 3600010)))
+    (chk "w18 empty refresh preserves fetched-ms (does not extend stale lifetime)"
+      (and (equal (car e-empty) d) (fx= (cdr e-empty) 10)))
+    (chk "w18 >64KiB refresh preserves fetched-ms (does not extend stale lifetime)"
+      (and (equal (car e-over) d) (fx= (cdr e-over) 10)))
+    (chk "w18 nil refresh preserves fetched-ms"
+      (and (equal (car e-nil) d) (fx= (cdr e-nil) 10)))
+    (chk "w18 valid refresh updates doc and fetched-ms to now"
+      (and (equal (car e-ok) d) (fx= (cdr e-ok) 3600011)))
+    (chk "w18 stale doc expires on schedule with preserved fetched-ms"
+      (and (null (car e-exp)) (fx= (cdr e-exp) 10)))
+    (chk "w18 jwks-doc-for-kid accepts matching kid" (equal (as/jwks-doc-for-kid d "k1") d))
+    (chk "w18 jwks-doc-for-kid rejects unknown kid" (null (as/jwks-doc-for-kid d "unknown-kid")))
+    (chk "w18 jwks-doc-for-kid accepts nil kid" (equal (as/jwks-doc-for-kid d nil) d))
+    (chk "w18 jwks-doc-for-kid rejects nil doc" (null (as/jwks-doc-for-kid nil "k1")))))
+
+;; Wave 18 hostile-input hardening for jwks-get: unknown kid on throttled warm cache and slow-fetch timeout
+;; never leak mismatched docs, and invalid wait-ms / provider / kid fail closed immediately.
+(def- test-jwks-hostile ((e Env)) -> bool (!io !actors !try !fs-ro !fs)
+  (let* ((j (authsvc-jwks-or-fail (env-svc e)))
+         (good (as/jwks-get j "idp" "k1" 3000))
+         (hits-before (jwks-hits (env-counter e) "/jwks"))
+         (miss-kid (as/jwks-get j "idp" "unknown-kid" 3000))
+         (hits-after (jwks-hits (env-counter e) "/jwks"))
+         (over257 (rep-str "x" 257 nil))
+         (port (srv/web-server-port (env-idp e)))
+         (http0 (cc/client-cfg-default))
+         (http1 (cc/make-clientcfg 0 0 200 1000 10000 16384 65536 1048576 (list port) t nil (cc/clientcfg-sensitive-headers http0) 5 30000 1 8 64
+                  16777216 64 16 4 30000))
+         (c2 (must "w18 jwks client" (wc/client-start http1 "")))
+         (j2 (as/jwks-start-with-throttle c2
+               (list (provider (env-base e) (app/mvc-app-origin (env-h e)) "idpslow" "/token" "/jwks-prime-slow" (list "EdDSA") t))
+               200 0 (self)))
+         (primed (as/jwks-get j2 "idpslow" "k1" 2000))
+         (_wait-idle (recv-match ((:after 50) t)))
+         (pr0 (as/jwks-probe j2 "idpslow"))
+         (slow-miss (as/jwks-get j2 "idpslow" "k-unknown" 1500))
+         (pr (as/jwks-probe j2 "idpslow"))
+         (still-k1 (as/jwks-get j2 "idpslow" "k1" 1000))
+         (_k (let ((f (cdr pr))) (if (null f) nil (sup/exit-actor f 'kill))))
+         (_sj (as/jwks-stop j2 1000))
+         (_sc (wc/client-stop c2 1000)))
+    (chk "w18 warm jwks-get positive control with k1" (not (null good)))
+    (chk "w18 throttled jwks-get with unknown kid returns nil (no kid bypass)" (null miss-kid))
+    (chk "w18 default jwks-start 60s throttle suppresses extra /jwks fetch on unknown kid"
+      (and (fx> hits-before 0) (fx= hits-before hits-after)))
+    (chk "w18 idpslow cache primed with k1 before hanging refresh" (and (not (null primed)) (eq (car pr0) 'idle)))
+    (chk "w18 idpslow timeout with primed cache and unknown kid returns nil via jw-check" (null slow-miss))
+    (chk "w18 idpslow timeout transitioned slot to reclaiming" (eq (car pr) 'reclaiming))
+    (chk "w18 idpslow primed k1 doc remains served after hanging unknown-kid timeout" (not (null still-k1)))
+    (chk "w18 jwks-get rejects wait-ms = 0" (null (as/jwks-get j "idp" "k1" 0)))
+    (chk "w18 jwks-get rejects negative wait-ms" (null (as/jwks-get j "idp" "k1" -50)))
+    (chk "w18 jwks-get rejects empty provider" (null (as/jwks-get j "" "k1" 1000)))
+    (chk "w18 jwks-get rejects >256B provider" (null (as/jwks-get j over257 "k1" 1000)))
+    (chk "w18 jwks-get rejects empty kid" (null (as/jwks-get j "idp" "" 1000)))
+    (chk "w18 jwks-get rejects >256B kid" (null (as/jwks-get j "idp" over257 1000)))))
 
 ;; Run n warm jwks-get cache hits alternating providers, returning count of non-nil hits.
 (def- jwks-warm-hits ((j (pid as/JwksMsg)) (n i64) (ok i64)) -> i64 (!io !actors !try)
@@ -608,6 +689,7 @@
     (test-hook-revocation e "sub-revoked-hook-create" "gated-create@example.com")
     (test-create-email e)
     (test-jwks-invalid e)
+    (test-jwks-hostile e)
     (test-jwks-refresh-expiry)
     (af/auth-flows-stop (env-svc e) 2000)
     (srv/web-server-stop (env-idp e))
