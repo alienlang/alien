@@ -158,7 +158,7 @@
 (def- xa-be-leaf-ub-r0-idx-pb (rs m)
   (if (null rs) (map-fold (lambda (acc k v) (put acc k (reverse v))) (map) m)
     (let* ((r (car rs)) (slot (nth 0 r)) (tgt (nth 1 r)))
-      (xa-be-leaf-ub-r0-idx-pb (cdr rs) (put m tgt (cons slot (if (has m tgt) (get m tgt) nil)))))))
+      (xa-be-leaf-ub-r0-idx-pb (cdr rs) (put m tgt (cons slot (get m tgt)))))))
 (def- xa-be-leaf-ub-r0-get-pb (pb cur-blks edits pbs stats)
   (if (has pbs pb) (list (get pbs pb) pbs stats)
     (let* ((b (get cur-blks pb))
@@ -174,11 +174,11 @@
 (def- xa-be-leaf-ub-r0-succs-of-tset (cpreds tset)
   (map-fold (lambda (sm tgt _t)
               (if (not (has cpreds tgt)) sm
-                (map-fold (lambda (sm1 p _c) (put sm1 p (cons tgt (if (has sm1 p) (get sm1 p) nil)))) sm (get cpreds tgt))))
+                (map-fold (lambda (sm1 p _c) (put sm1 p (cons tgt (get sm1 p)))) sm (get cpreds tgt))))
     (map) tset))
 (def- xa-be-leaf-ub-r0-add-tgts (ordp pid ts)
   (if (null ts) ordp
-    (xa-be-leaf-ub-r0-add-tgts (put ordp (car ts) (cons pid (if (has ordp (car ts)) (get ordp (car ts)) nil))) pid (cdr ts))))
+    (xa-be-leaf-ub-r0-add-tgts (put ordp (car ts) (cons pid (get ordp (car ts)))) pid (cdr ts))))
 (def- xa-be-leaf-ub-r0-build-ordp-loop (ids succs inm ordp)
   (if (null ids) (map-fold (lambda (acc k v) (put acc k (reverse v))) (map) ordp)
     (let* ((pid (car ids)) (pb (get inm pid))) (xa-be-leaf-ub-r0-build-ordp-loop (cdr ids) succs inm
@@ -191,7 +191,7 @@
 (def- xa-be-leaf-ub-r0-collect-rs (bn ps cur-blks edits pbs stats acc)
   (if (null ps) (list (reverse acc) pbs stats)
     (let* ((pb (car ps)) (gp (xa-be-leaf-ub-r0-get-pb pb cur-blks edits pbs stats))
-           (pm (nth 0 gp)) (ss (if (has pm bn) (get pm bn) nil)))
+           (pm (nth 0 gp)) (ss (get pm bn)))
       (xa-be-leaf-ub-r0-collect-rs bn (cdr ps) cur-blks edits (nth 1 gp) (nth 2 gp) (xa-be-leaf-ub-r0-emit-slots pb ss acc)))))
 (def- xa-be-leaf-ub-r0-useb-blk (ub b d)
   (let ((bn (xa-be-leaf-rb-name b)))
@@ -241,7 +241,7 @@
          (pbs (nth 4 bs)) (ordp (nth 5 bs)) (edits (nth 6 bs)) (splices (nth 7 bs))
          (odel (nth 8 bs)) (nblks (nth 9 bs)) (cid (nth 10 bs)) (inm (nth 11 bs))
          (nid (nth 12 bs)) (stats (nth 13 bs)) (exp (nth 14 bs)) (cpc (nth 15 bs))
-         (b (if (has cblks bn) (get cblks bn) nil))
+         (b (get cblks bn))
          (pm (if (and b (has cpreds bn)) (get cpreds bn) nil)))
     (if (or (null b) (not (xa-be-leaf-rw-cold-p b)) (equal bn entry) (null pm) (fx= (map-len pm) 0) (has pm bn))
       (list 'fail bs) (let* ((k (if (has cpc bn) (get cpc bn) 0))
@@ -256,7 +256,7 @@
                           (xa-be-leaf-ub-r0-build-ordp (xa-be-leaf-ub-r0-exp-ids init-ids splices nil) cpreds tset inm)))
                  (ps (if (fx= (map-len pm) 1) (map-keys pm)
                        (xa-be-leaf-ub-r0-ids-names
-                         (xa-be-leaf-ub-r0-exp-ids (if (has ordp1 bn) (get ordp1 bn) nil) splices nil) inm nil)))
+                         (xa-be-leaf-ub-r0-exp-ids (get ordp1 bn) splices nil) inm nil)))
                  (cr (xa-be-leaf-ub-r0-collect-rs bn ps cblks edits pbs stats nil))
                  (rs (nth 0 cr)) (pbs2 (nth 1 cr)) (st2 (nth 2 cr))
                  (bs-c (list cblks cdefm cuseb cpreds pbs2 ordp1 edits splices odel nblks cid inm nid st2 exp cpc)))
@@ -266,7 +266,7 @@
                      (st3 (xa-be-leaf-ub-r0-st-inc (if had-ed (xa-be-leaf-ub-r0-st-inc st2 3) st2) 1))
                      (b-mat (xa-be-leaf-rb-mk bn (xa-be-leaf-rb-params b) (xa-be-leaf-rb-insts b) tm-mat (xa-be-leaf-rb-attrs b)))
                      (ap (xa-be-leaf-ub-r0-apply-copies bn b-mat rs 0 nil nil cblks cdefm cuseb cpreds cpc
-                           pbs2 ordp1 (del edits bn) nblks cid inm nid (if (has pbs2 bn) (get pbs2 bn) nil)))
+                           pbs2 ordp1 (del edits bn) nblks cid inm nid (get pbs2 bn)))
                      (names (nth 0 ap)) (cids (nth 1 ap))
                      (out-cnt (xa-be-leaf-ub-r0-count-refs (xa-be-leaf-iv-term-refs tm-mat) (map)))
                      (exp2 (list (fx+ (nth 0 exp) db) (fx+ (nth 1 exp) di) (fx+ (nth 2 exp) do))))
@@ -319,14 +319,14 @@
 ;; (`O((m + n) * alpha(n))` amortized parent hops across arbitrary interleaved links, lookups, and rejected probes),
 ;; atomically validates `rp`/`vb` before committing any bindings, and rebuilds every touched block ONCE (zero closures).
 (def- xa-be-leaf-ub-r10s-get-edge (ref bn trefs pseen)
-  (let* ((pr (get ref "preds")) (pm (if (has pr bn) (get pr bn) nil)))
+  (let* ((pr (get ref "preds")) (pm (get pr bn)))
     (if (or (null pm) (not (fx= (map-len pm) 1))) (list nil trefs pseen)
       (let ((pbn (car (map-keys pm)))) (if (equal pbn bn)
           (list nil trefs pseen) (let* ((tp (if (has pseen pbn)
                        (cons trefs pseen) (let ((tm (xa-be-leaf-rb-term (xa-be-leaf-rw-blk ref pbn))))
                          (cons (xa-be-leaf-rw-idx-targs pbn (xa-air-term-args tm) trefs) (put pseen pbn t)))))
                  (trefs1 (car tp)) (pseen1 (cdr tp))
-                 (es (if (has trefs1 bn) (get trefs1 bn) nil)))
+                 (es (get trefs1 bn)))
             (if (and (pairp es) (null (cdr es))) (list (car es) trefs1 pseen1)
               (list nil trefs1 pseen1))))))))
 ;; Atomic three-phase `R10s` step planner backed by the shared union-by-rank + path-compression DSU
@@ -342,7 +342,7 @@
     (let* ((pn (xa-air-v-param-name (car ps))) (a0 (car as)) (an0 (xa-be-leaf-rw-vname a0))
            (arg (if (and an0 (has lmap an0)) (get lmap an0) a0))
            (an (xa-be-leaf-rw-vname arg))
-           (prp (if (has rp pn) (get rp pn) nil))
+           (prp (get rp pn))
            (arp (if (and an (has rp an)) (get rp an) nil)))
       (if (or (and prp (null an)) (and prp arp (not (eq prp arp)))) 'fail
         (let* ((rp1 (if prp (del (if (null arp) (put rp an prp) rp) pn) rp)) (v-hit (and an (has vb pn)))
@@ -630,7 +630,7 @@
   (if (null ps) m (xa-be-leaf-ub-ppos-build (cdr ps) (fx+ i 1) (put m (xa-air-v-param-name (car ps)) i))))
 (def- xa-be-leaf-ub-dps-enq-zeros (ref0 entry defm zs ppos seen wl)
   (if (null zs) (list ppos seen wl)
-    (let* ((v (car zs)) (d (if (has defm v) (get defm v) nil)))
+    (let* ((v (car zs)) (d (get defm v)))
       (if (and (pairp d) (eq (cdr d) 'param) (not (equal (car d) entry))) (let* ((bn2 (car d))
                (pm (if (has ppos bn2) (get ppos bn2)
                      (xa-be-leaf-ub-ppos-build (xa-be-leaf-rb-params (xa-be-leaf-rw-blk ref0 bn2)) 0 (map))))
@@ -1184,7 +1184,7 @@
 ;; Iterative Kosaraju SCC Pass 2: reverse DFS over `preds` (filtered to existing blocks in `bm`), marking every SCC of size >= 2 in `cm`.
 (def- xa-be-leaf-ub-ks2 (bm preds post work seen comp cm)
   (cond
-    ((pairp work) (let* ((u (car work)) (pm (if (has preds u) (get preds u) nil))
+    ((pairp work) (let* ((u (car work)) (pm (get preds u))
            (r (if (null pm) (cons (cdr work) seen)
                 (map-fold (lambda (acc p _c)
                             (if (or (has (cdr acc) p) (not (has bm p))) acc (cons (cons p (car acc)) (put (cdr acc) p t))))
@@ -1833,7 +1833,7 @@
       (if (not (or (equal op "ret") (equal op "trap"))) (xa-be-leaf-ub-exits-blks bs (fx+ i 1) lm mm rm r0s r8m memo)
         (let* ((bn (xa-air-blk-name b)) (om (xa-be-leaf-ub-owner-memo mm memo bn))
                (ow (car om)) (memo1 (cdr om))
-               (c (if (has lm ow) (get lm ow) nil))
+               (c (get lm ow))
                (cop (if c (str (xa-air-term-op (xa-air-blk-term c))) "")))
           (and
             (cond ((null c) (or (has rm bn) (has rm ow) (has r0s bn)))
@@ -2762,7 +2762,7 @@
 (def- xa-be-leaf-rw-uses-in2-p (ub b1 b2 ds)
   (cond
     ((null ds) t)
-    (t (let* ((nm (xa-air-v-dst-name (car ds))) (bm (if (has ub nm) (get ub nm) nil))
+    (t (let* ((nm (xa-air-v-dst-name (car ds))) (bm (get ub nm))
               (ok (or (null bm)
                       (let ((n (map-len bm)))
                         (or (and (fx= n 1) (or (has bm b1) (has bm b2)))

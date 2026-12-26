@@ -1304,7 +1304,7 @@
 ;; acyclic, using full path-compressing `eval` and persistent maps). Returns `(list n dfn vtx dom idom)` where
 ;; `dfn` maps reachable block id -> DFS preorder `1..n`, `vtx` maps `1..n` -> block id, `dom` maps `1..n` -> idom
 ;; DFS number (`1 -> 1`), and `idom` maps reachable block id -> immediate dominator block id (`0 -> 0`).
-(def- xa-be-leaf-rw-lt-get (m k) (if (has m k) (get m k) k))
+(def- xa-be-leaf-rw-lt-get (m k) (let ((v (get m k))) (if (null v) k v)))
 (def- xa-be-leaf-rw-lt-dfs (cfg stk n dfn vtx par)
   (if (null stk) (list n dfn vtx par)
     (let* ((top (car stk)) (b (car top)) (rs (cdr top))) (if (null rs)
@@ -1344,9 +1344,9 @@
     (let* ((pr (xa-be-leaf-rw-lt-preds (xa-be-leaf-iv-preds cfg (get vtx w)) dfn w semi anc lbl))
            (semi1 (nth 0 pr)) (anc1 (nth 1 pr)) (lbl1 (nth 2 pr))
            (sw (xa-be-leaf-rw-lt-get semi1 w)) (pw (get par w))
-           (bkt1 (put bkt sw (cons w (if (has bkt sw) (get bkt sw) nil))))
+           (bkt1 (put bkt sw (cons w (get bkt sw))))
            (anc2 (put anc1 w pw))
-           (bk (xa-be-leaf-rw-lt-bkt (if (has bkt1 pw) (get bkt1 pw) nil) pw semi1 anc2 lbl1 dom)))
+           (bk (xa-be-leaf-rw-lt-bkt (get bkt1 pw) pw semi1 anc2 lbl1 dom)))
       (xa-be-leaf-rw-lt-rev (fx- w 1) cfg dfn vtx par semi1 (nth 0 bk) (nth 1 bk) (del bkt1 pw) (nth 2 bk)))))
 (def- xa-be-leaf-rw-lt-fwd (w n vtx semi dom idom)
   (if (fx> w n) (cons dom idom)
@@ -1390,7 +1390,7 @@
 (def- xa-be-leaf-rw-dom-kids-lt (w dom kids)
   (if (fx< w 2) kids
     (let ((d (get dom w)))
-      (xa-be-leaf-rw-dom-kids-lt (fx- w 1) dom (put kids d (cons w (if (has kids d) (get kids d) nil)))))))
+      (xa-be-leaf-rw-dom-kids-lt (fx- w 1) dom (put kids d (cons w (get kids d)))))))
 (def- xa-be-leaf-rw-dt-euler (stk ref vtx nv kids tm tin tout rets)
   (if (null stk)
     (list tin tout (reverse rets) rets)
@@ -1405,13 +1405,13 @@
                 (rets1 (if (and bk (equal (xa-be-leaf-rw-top bk) "ret")) (cons (cons nm tm1) rets) rets)))
            (if (null ks) (xa-be-leaf-rw-dt-euler (cdr stk) ref vtx nv kids tm1 tin1 (put tout nm tm1) rets1)
              (let ((c (car ks))) (xa-be-leaf-rw-dt-euler
-                 (cons (cons c (if (has kids c) (get kids c) nil)) (cons (cons w (cdr ks)) (cdr stk)))
+                 (cons (cons c (get kids c)) (cons (cons w (cdr ks)) (cdr stk)))
                  ref vtx nv kids tm1 tin1 tout rets1)))))
         ((null ks)
          (xa-be-leaf-rw-dt-euler (cdr stk) ref vtx nv kids tm tin (put tout nm tm) rets))
         (t
          (let ((c (car ks))) (xa-be-leaf-rw-dt-euler
-             (cons (cons c (if (has kids c) (get kids c) nil)) (cons (cons w (cdr ks)) (cdr stk)))
+             (cons (cons c (get kids c)) (cons (cons w (cdr ks)) (cdr stk)))
              ref vtx nv kids tm tin tout rets)))))))
 (def- xa-be-leaf-rw-mark-doms-dfn (w vtx nv dom forb)
   (let ((nm (vec-ref nv (get vtx w)))) (if (has forb nm) forb
@@ -1445,7 +1445,7 @@
                  (vtx (nth 2 lt))
                  (dom (nth 3 lt))
                  (kids (xa-be-leaf-rw-dom-kids-lt n dom (map)))
-                 (eu (xa-be-leaf-rw-dt-euler (list (cons 1 (if (has kids 1) (get kids 1) nil)))
+                 (eu (xa-be-leaf-rw-dt-euler (list (cons 1 (get kids 1)))
                        ref1 vtx nv kids 0 (map) (map) nil))
                  (tin (nth 0 eu))
                  (tout (nth 1 eu))
@@ -1563,7 +1563,7 @@
                (attrs (xa-air-inst-attrs ins1))
                (spec (list op dty args1 attrs))
                (k (cat op "|" dty "|" (xa-be-leaf-rw-r18-ops-key args1 "")))
-               (h0 (if (has blk-env k) (get blk-env k) nil))
+               (h0 (get blk-env k))
                (loc-hit (and h0 (equal (cdr h0) spec)))
                (hd
                  (cond
@@ -1612,7 +1612,7 @@
                    (xa-be-leaf-rw-put-blk ref
                      (xa-be-leaf-rb-mk bn (xa-be-leaf-rb-params blk) is1 tm1 (xa-be-leaf-rb-attrs blk)))
                    ref))
-           (stk1 (xa-be-leaf-rw-r18-push-kids (if (has kids b) (get kids b) nil) dom1 repl1 dirty1 (cdr stk))))
+           (stk1 (xa-be-leaf-rw-r18-push-kids (get kids b) dom1 repl1 dirty1 (cdr stk))))
       (xa-be-leaf-rw-r18-walk ref1 kids bnames stk1 (or any-chg bchg) (or any-xblk xblk1) tvis1))))
 
 ;; Record each intra-block dropped def `d` into `all-repl`; deferred reader counts are built ONCE from final `useb`.
@@ -1854,7 +1854,7 @@
       (if (or (fx= n 0) (fx< t (vec-ref tv 0))) nil (xa-be-leaf-rw-w2i-bsearch tv (cdr p) t 0 (fx- n 1))))))
 (def- xa-be-leaf-rw-w2i-drain-one (es evm)
   (if (null es) evm
-    (let* ((p (car es)) (k (car p)) (ev (cdr p)) (cur (if (has evm k) (get evm k) nil)))
+    (let* ((p (car es)) (k (car p)) (ev (cdr p)) (cur (get evm k)))
       (xa-be-leaf-rw-w2i-drain-one (cdr es) (put evm k (cons ev cur))))))
 (def- xa-be-leaf-rw-w2i-drain (bkt t0 evm)
   (if (fx< t0 0) evm
@@ -1885,8 +1885,8 @@
                (pay (cons tn zok))
                (t-in (fx+ (fxshl (get tin nzbi) 1) 1))
                (t-out (fxshl (fx+ (get tout nzbi) 1) 1))
-               (b1 (put bkt t-in (cons (cons k (cons t-in pay)) (if (has bkt t-in) (get bkt t-in) nil))))
-               (b2 (put b1 t-out (cons (cons k (cons t-out pay)) (if (has b1 t-out) (get b1 t-out) nil)))))
+               (b1 (put bkt t-in (cons (cons k (cons t-in pay)) (get bkt t-in))))
+               (b2 (put b1 t-out (cons (cons k (cons t-out pay)) (get b1 t-out)))))
           (xa-be-leaf-rw-w2i-add-cms ref an cfg tin tout tn ta (cdr cms) b2 (if (fx> t-out maxt) t-out maxt)))
         (xa-be-leaf-rw-w2i-add-cms ref an cfg tin tout tn ta (cdr cms) bkt maxt)))))
 (def- xa-be-leaf-rw-w2i-ns (ref an cfg tin tout ns bkt maxt)
@@ -2023,7 +2023,7 @@
                 (cons (list 'B lo (fx- mid 1)) (cons (list 'B (fx+ mid 1) hi) (cons (cons 'J mid) wr))) rstk))))))))
 (def- xa-be-leaf-ub-eb-idx-collect (v i n step acc)
   (if (fx>= i n) acc (let* ((it (vec-ref v i)) (k (fx* (fx+ i 1) step))
-           (cur (if (has acc it) (get acc it) nil)))
+           (cur (get acc it)))
       (xa-be-leaf-ub-eb-idx-collect v (fx+ i 1) n step (put acc it (cons k cur))))))
 (def- xa-be-leaf-ub-eb-idx-build (rm)
   (map-fold (lambda (acc it rev-ks)
@@ -2083,7 +2083,7 @@
 (def- xa-be-leaf-ub-eb-ins-pairs (tr idx ps cur step)
   (if (null ps) (list 'eb tr idx)
     (let* ((it (cdr (car ps))) (nk (fx+ cur step)) (tr1 (xa-be-leaf-ub-avl-ins-key tr nk it nil))
-           (ks0 (if (has idx it) (get idx it) nil))
+           (ks0 (get idx it))
            (idx1 (put idx it (xa-be-leaf-ub-avl-ins-key ks0 nk t nil))))
       (xa-be-leaf-ub-eb-ins-pairs tr1 idx1 (cdr ps) nk step))))
 (def- xa-be-leaf-ub-eb-relabel (tr idx base-k)
@@ -2112,7 +2112,7 @@
               ((and (fx= p n) (fx< lo-k (fx- (xa-be-leaf-ub-eb-max) (fx+ es 1)))) (fx+ lo-k es))
               ((fx>= (fx- hi-k lo-k) 2) (fxshr (fx+ lo-k hi-k) 1)) (t nil))))
     (if (null k) (xa-be-leaf-ub-eb-ins-at (xa-be-leaf-ub-eb-relabel tr idx (if (fx> lo-k 0) lo-k hi-k)) p item)
-      (let* ((tr1 (xa-be-leaf-ub-avl-ins-key tr k item nil)) (ks0 (if (has idx item) (get idx item) nil))
+      (let* ((tr1 (xa-be-leaf-ub-avl-ins-key tr k item nil)) (ks0 (get idx item))
              (idx1 (put idx item (xa-be-leaf-ub-avl-ins-key ks0 k t nil))))
         (list 'eb tr1 idx1)))))
 ;; Bounded plain-list scan deleting the leftmost occurrence of `it` within `rem` cells (exact 32-cell cutoff), else `'slow`.

@@ -170,14 +170,6 @@
             (a1 (xa-be-wasm-p3-pop-one-res d1 (nth 1 rvts) (nth 1 rs32s) nil fx acc)))
        (xa-be-wasm-p3-pop-one-res d0 (nth 0 rvts) (nth 0 rs32s) t fx a1)))))
 
-;; Encode `target_features` custom section payload (`mutable-globals`, `sign-ext`, optional `simd128`, optional `multivalue`).
-(def xa-be-wasm-p3-target-features (has-simd has-mv)
-  (let* ((cnt (fx+ 2 (fx+ (if has-simd 1 0) (if has-mv 1 0))))
-         (t0 (xa-fs-wasm-name-pub "sign-ext" (cons 43 (xa-fs-wasm-name-pub "mutable-globals"
-               (cons 43 (xa-obj-wasm-uleb cnt nil))))))
-         (t1 (if has-simd (xa-fs-wasm-name-pub "simd128" (cons 43 t0)) t0)))
-    (if has-mv (xa-fs-wasm-name-pub "multivalue" (cons 43 t1)) t1)))
-
 ;; Build per-leaf linear-memory shadow-stack byte map (`fn-name -> alloca-bytes`) for Wasm32 stack-budget certification.
 (def- xa-be-wasm-p3-shadow-stack-map (lfuncs m)
   (if (null lfuncs)

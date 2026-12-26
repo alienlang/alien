@@ -2045,7 +2045,7 @@
     hmod))
 
 ;; Shake roots for a multi-target object frontend: export-c and ffi-callback functions (plus the CLI entry points for
-;; non-library objects), as in `xa-air-prep-cmod-mt`; a stock build (nil mt-opts) keeps std-roots.
+;; non-library objects), as in `xa-air-prep-cmod-mt-stash`; a stock build (nil mt-opts) keeps std-roots.
 (def- xa-air-mt-std-roots (mt-opts mod std-roots)
   (if (null mt-opts)
     std-roots
@@ -2193,8 +2193,6 @@
       (xa-on-ptw-twins-loop (cdr post) pm (if (stringp base) (cons (xa-on-ev-ofrom nm base) ev) ev)))))
 ;; Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions with configurable LPT parallel thresholds.
 (def xa-air-opt-hl-fns-opts (fns0 data-kinds0 mod-data (min-n i64) (min-w i64)) (xa-air-opt-hl-fns-opts-on fns0 data-kinds0 mod-data min-n min-w nil))
-;; Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions.
-(def- xa-air-opt-hl-fns (fns0 data-kinds0 mod-data) (xa-air-opt-hl-fns-opts-on fns0 data-kinds0 mod-data 24 2000 nil))
 ;; Core implementation of `xa-air-opt-compile-hmod-cw-on-pgo` with `no-ipa-p` and explicit profile `o2-opt`.
 (def- xa-air-opt-compile-hmod-core (fast-p hmod no-inline-p cw-p on-p pgo no-ipa-p o2-opt)
   (cond

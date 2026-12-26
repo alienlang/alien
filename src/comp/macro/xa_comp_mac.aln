@@ -2244,6 +2244,7 @@
 ;; Returns `(t . nstk)` for handled special forms or `nil` otherwise.
 (def- xa-mfl-scan-step (hn tl mode flag lex rem)
   (cond
+    ((not (xa-set-has hn " quote __xa_vec_lit quasiquote catch-return lambda cond case let let* par-let if-some when-some bind mv-let if-match when-match match recv-match pack-dyn call-c-fn if and or progn values with-arena future ")) nil)
     ((xa-set-has hn " quote __xa_vec_lit ") (cons t rem))
     ((equal hn "quasiquote")
      (cons t (if (and (pairp tl) (null (cdr tl)))
@@ -2371,7 +2372,7 @@
                             (null (xa-sb-has-p hn seen))))
                   (nstk
                     (cond
-                      ((xa-set-has hn " quote __xa_vec_lit ") rem)
+                      ((or (equal hn "quote") (equal hn "__xa_vec_lit")) rem)
                       ((equal hn "quasiquote")
                        (if (and (pairp tl) (null (cdr tl))) (xa-mfl-push-qq (list (cons (car tl) 0)) caught nil nil rem) rem))
                       ((equal hn "catch-return") (xa-mfl-push-xs tl t nil nil rem))

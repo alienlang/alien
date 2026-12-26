@@ -1691,7 +1691,7 @@
 (def- xa-air-opt-kd-has-div-blks ((blocks vec) (b i64) (nb i64))
   (if (fx>= b nb)
     nil
-    (let ((insts (xa-air-blk-insts (vec-ref blocks b))))
+    (let ((insts (vec-ref (vec-ref blocks b) 4)))
       (if (xa-air-opt-kd-has-div-insts insts 0 (vec-len insts))
         t
         (xa-air-opt-kd-has-div-blks blocks (fx+ b 1) nb)))))
@@ -1996,7 +1996,7 @@
           (let* ((sblk (vec-ref blocks s))
                  (can-ref (and (fx= (xa-air-opt-dp-pc-at pred-m s) 1)
                                (not (has back-m s)) (not (has spec-m s))
-                               (not (xa-air-opt-tags-has-p (xa-air-blk-attrs sblk) "handler"))))
+                               (not (xa-air-opt-tags-has-p (vec-ref sblk 6) "handler"))))
                  ((e1 !map) (if can-ref (put ed-m (fx+ (vec-len blocks) s) loc-rng) ed-m)))
             (put e1 s (cons evs (get e1 s)))))))))
 ;; True when `v` is a proven fixnum `val` or an `i64` alias (`l.val.bits`/`l.fix.word tag0`) of one (multiple of 8).
@@ -2716,9 +2716,9 @@
 ;; tracking `ku`, `tu`, `fu` separately so cross-arm def->use chains never split across arms.
 (def- xa-air-r3sb-part-iv ((iv vec) (i i64) (b i64) (t-arm i64) (f-arm i64) (nb i64) ub-m idom ku tu fu kept ts fs sm)
   (if (fx< i 0) (list kept ts fs sm)
-    (let* ((ins (vec-ref iv i)) (op (str (xa-air-inst-op ins))) (d (xa-air-sroa-dst1 ins))
-           (as (xa-air-inst-args ins))
-           (can (and (not (null d)) (xa-air-r3sb-pure-op-p op) (null (xa-air-inst-facts ins)) (not (has ku d))))
+    (let* ((ins (vec-ref iv i)) (op (let ((o0 (vec-ref ins 2))) (if (stringp o0) o0 (str o0)))) (d (xa-air-sroa-dst1 ins))
+           (as (vec-ref ins 3))
+           (can (and (not (null d)) (xa-air-r3sb-pure-op-p op) (null (vec-ref ins 4)) (not (has ku d))))
            (ubs (if can (get ub-m d) nil))
            (in-t (and can (has tu d))) (in-f (and can (has fu d)))
            (to-t (and can (fx>= t-arm 0) (not in-f) (xa-air-r3sb-ubs-in-arm-p ubs b t-arm idom nb in-t)))

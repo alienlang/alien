@@ -1412,7 +1412,7 @@
 ;; Per-block scan for `xa-air-u8t-cand`.
 (def- xa-air-u8t-cand-iv (iv i n vt fl lc)
   (if (fx>= i n) (cons fl lc)
-    (let* ((ins (vec-ref iv i)) (op (str (xa-air-inst-op ins))) (as (xa-air-inst-args ins))
+    (let* ((ins (vec-ref iv i)) (op (let ((o0 (vec-ref ins 2))) (if (stringp o0) o0 (str o0)))) (as (vec-ref ins 3))
            (f1 (cond ((and (equal op "l.zext") (pairp as) (pairp (cdr as))
                            (equal (str (xa-air-v-op-type (nth 1 as) vt)) "i8")) (fxor fl 1))
                      ((equal op "l.shl") (fxor fl 2)) (t fl)))

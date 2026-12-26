@@ -41,7 +41,6 @@
 
 ;; Byte-packing & string-table helpers delegating to `xa_obj_elf.aln` twins.
 (def- xa-macho-join-done (done) (xa-obj-elf-join-done done))
-(def- xa-macho-blist-str-loop (bs blk nblk done) (xa-obj-elf-blist-str-loop bs blk nblk done))
 (def- xa-macho-bytes-str (bs) (xa-obj-elf-payload-str bs))
 (def- xa-macho-zeros-str (n) (xa-obj-elf-zeros-str n))
 (def- xa-macho-u64-str (v) (xa-obj-elf-u64-str v))

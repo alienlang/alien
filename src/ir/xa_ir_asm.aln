@@ -42,8 +42,11 @@
 (def xa-rev-prepend ((xs list) acc) (if (null acc) (reverse xs) (xa-rev-prepend-pairs xs acc)))
 ;; Append two lists, copying only the first rather than building and then copying its reversal.
 (def xa-append-fast ((xs list) (ys list)) -> list (append xs ys))
-;; Count a proper compiler list using the native unrolled list traversal.
-(def xa-list-len ((xs list)) -> i64 (length xs))
+;; Count a proper compiler list: lists of up to three elements inline, longer ones by the native unrolled traversal.
+(def xa-list-len ((xs list)) -> i64
+  (if (null xs) 0
+    (let ((a (cdr xs)))
+      (if (null a) 1 (let ((b (cdr a))) (if (null b) 2 (let ((c (cdr b))) (if (null c) 3 (fx+ 3 (length c))))))))))
 ;; Abort compilation with an explicit diagnostic when an unknown x86-64 IR mnemonic is encountered.
 (def- xa-op-id-bad ((op str)) -> i64 (error (cat "Unknown IR opcode: " op)))
 ;; Fail closed on an x86-64 MIR opcode that no sizer, encoder or GAS printer arm names (an unassigned id from 227 up, a
@@ -2274,14 +2277,6 @@
              (xa-stream-ret-kills-scan (cdr xs) entry-lbl has59 hasll))))
         ((and (equal op 0) (not (xa-stream-local-lbl-p (nth 1 ins))) (not (xa-stream-xdbg-ins-p ins))) nil)
         (t (xa-stream-ret-kills-scan (cdr xs) entry-lbl has59 hasll))))))
-;; Return truthy (`entry-lbl` or `t`) when `ret` (21) in `insts` cannot return inside the same stream, else `nil`.
-(def- xa-stream-ret-kills-p (insts)
-  (if (null insts)
-    t
-    (let ((h (car insts)))
-      (if (and (pairp h) (equal (car h) 0))
-        (xa-stream-ret-kills-scan (cdr insts) (nth 1 h) nil nil)
-        (xa-stream-ret-kills-scan insts nil nil nil)))))
 ;; Return compared GPR `0..15` when `ins` + `rest` has the 9-byte `cmp reg, QWORD PTR gs:[off]` fusion shape, else `-1`:
 ;; matches canonical stack guard `(70 11 504) (22 4 11) (5 "be" "rt_sb_stack_err")` and canonical nursery-window checks
 ;; `(70 10 16) (22 r 10) (5|6 "b" L) (70 10 65488)` / `(70 10 65488) (22 r 10) (5|6 "b" L) (22 r 13)`.

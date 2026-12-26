@@ -396,7 +396,7 @@
 ;; unchecked f64 worker), else nil.
 (def xa-air-wproof-partner (s)
   (cond
-    ((not (stringp s)) nil)
+    ((or (not (stringp s)) (fx< (len s) 8) (not (fx= (byte s 0) 95))) nil)
     ((string-eq-at s 0 "__air_u_") (sub s 8 (len s)))
     ((string-eq-at s 0 "__air_lamu_") (cat "__air_lam_" (sub s 11 (len s))))
     (t nil)))
@@ -538,9 +538,9 @@
   (if (fx>= i n)
     acc
     (let* ((ins (vec-ref insts i))
-           (op (str (xa-air-inst-op ins)))
-           (args (xa-air-inst-args ins))
-           (dsts (xa-air-inst-dsts ins))
+           (op (let ((o0 (vec-ref ins 2))) (if (stringp o0) o0 (str o0))))
+           (args (vec-ref ins 3))
+           (dsts (vec-ref ins 1))
            (src (cond
                   ((and (equal op "h.refine") (pairp args) (eq (xa-air-v-op-tag (car args)) 'var)) (xa-air-v-op-arg1 (car args)))
                   ((and (equal op "h.check") (pairp args) (pairp (cdr args)) (eq (xa-air-v-op-tag (nth 1 args)) 'var))
@@ -2525,15 +2525,15 @@
              ((fx= c0 104)
               (cond
                 ((equal op "h.const")
-                 (and (or (eq dt0 'val) (equal dt0 "val")) (eq (xa-air-v-op-tag a0) 'imm-i)
+                 (and (or (eq dt0 'val) (equal dt0 "val")) (pairp a0) (eq (car a0) 'imm-i)
                       (let ((k (xa-air-v-op-arg1 a0))) (and (numberp k) (not (f64p k)) (>= k -140737488355328) (<= k 140737488355327)))))
-                ((equal op "h.refine") (and (eq (xa-air-v-op-tag a0) 'var) (has fx (xa-air-v-op-arg1 a0))))
+                ((equal op "h.refine") (and (pairp a0) (eq (car a0) 'var) (has fx (xa-air-v-op-arg1 a0))))
                 (t nil)))
              ((not (fx= c0 108)) nil)
              ((fx< (len op) 4) nil)
              (t (case (byte op 2)
-                  (118 (and (equal op "l.val.bits") (eq (xa-air-v-op-tag a0) 'var) (has fx (xa-air-v-op-arg1 a0))))
-                  (99 (and (equal op "l.copy") (eq (xa-air-v-op-tag a0) 'var) (has fx (xa-air-v-op-arg1 a0))))
+                  (118 (and (equal op "l.val.bits") (pairp a0) (eq (car a0) 'var) (has fx (xa-air-v-op-arg1 a0))))
+                  (99 (and (equal op "l.copy") (pairp a0) (eq (car a0) 'var) (has fx (xa-air-v-op-arg1 a0))))
                   (102 (and (equal op "l.fix.word") (xa-air-v-has-attr-p (xa-air-inst-attrs ins) "tag0") (xa-air-l-r1w-fx-arg-p a0 fx)))
                   (else
                     (if (not (or (eq dt0 'i64) (equal dt0 "i64"))) nil
@@ -2544,7 +2544,7 @@
                            ((not (pairp (cdr as))) nil)
                            ((equal op "l.shl")
                             (let ((a1 (nth 1 as)))
-                              (and (eq (xa-air-v-op-tag a1) 'imm-i) (xa-air-l-fixnum-fits (xa-air-v-op-arg1 a1))
+                              (and (pairp a1) (eq (car a1) 'imm-i) (xa-air-l-fixnum-fits (xa-air-v-op-arg1 a1))
                                    (fx>= (fxand (xa-air-v-op-arg1 a1) 63) 3))))
                            ((or (equal op "l.sub") (equal op "l.sub.ovf"))
                             (and (xa-air-l-r1w-fx-arg-p a0 fx) (xa-air-l-r1w-fx-arg-p (nth 1 as) fx)))
@@ -2574,10 +2574,10 @@
                         (else nil)))))))))))
 ;; Advance live `tag0` set `fx` across `insts[j]` with optional `fn` for pure-int `l.and` proofs, capping size at 512.
 (def xa-air-l-r1w-fx-step-fn ((insts vec) (j i64) fx fn)
-  (let* ((ins (vec-ref insts j)) (o0 (xa-air-inst-op ins)) (op (if (stringp o0) o0 (str o0))))
+  (let* ((ins (vec-ref insts j)) (o0 (vec-ref ins 2)) (op (if (stringp o0) o0 (str o0))))
     (cond ((and (xa-air-l-r1w-call-ins-p ins) (not (equal op "h.const")) (not (equal op "h.refine")) (not (equal op "l.alloca"))) (map))
           ((and (fx< (map-len fx) 512) (xa-air-l-r1w-fx-def-p insts j op ins fx fn))
-           (put fx (xa-air-v-dst-name (car (xa-air-inst-dsts ins))) t))
+           (put fx (xa-air-v-dst-name (car (vec-ref ins 1))) t))
           (t fx))))
 ;; Advance live `tag0` set `fx` across `insts[j]`, resetting on calls and capping set size at 512 for bounded joins.
 (def xa-air-l-r1w-fx-step (insts j fx) (xa-air-l-r1w-fx-step-fn insts j fx nil))

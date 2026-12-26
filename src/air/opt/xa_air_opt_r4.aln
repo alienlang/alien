@@ -1675,7 +1675,7 @@
         ((eq tg 'blk-ref)
          (let ((tid (get bi (str (xa-air-v-op-arg1 a)))))
            (xa-air-r4s3-prop-ops (cdr ops) blocks bi bw
-             (if (null tid) pm (xa-air-r4s3-prop-edge (xa-air-blk-params (vec-ref blocks tid)) (xa-air-v-op-arg2 a) bw pm)))))
+             (if (null tid) pm (xa-air-r4s3-prop-edge (vec-ref (vec-ref blocks tid) 3) (xa-air-v-op-arg2 a) bw pm)))))
         ((eq tg 'sw-arm) (xa-air-r4s3-prop-ops (cons (nth 2 a) (cdr ops)) blocks bi bw pm))
         (t (xa-air-r4s3-prop-ops (cdr ops) blocks bi bw pm))))))
 (def- xa-air-r4s3-scan-rpo (rpo (blocks vec) vt bi preds-m it seen bw sh-m as-m ps (pm !map))
@@ -2507,12 +2507,6 @@
     (if (fx= (map-len ptw-m) 0) fns
       (let ((uf-m (xa-air-r4uf-collect fns fns ptw-m (xa-air-r4dp-collect-bad fns (map)) (map))))
         (if (fx= (map-len uf-m) 0) fns (xa-air-r4uf-map-fns fns uf-m nil))))))
-
-;; Run R4 module passes followed by R5/R9/R10 post-mod with `mod-data` escape tracking.
-(def- xa-air-opt-r4-post-mod-data (fns mod-data)
-  (xa-air-opt-r5-post-mod-data
-    (xa-air-opt-r4-ge-leaf-spec-fns
-      (xa-air-opt-r4-unbox-fix-param-fns (xa-air-opt-r4-ptw-dead-ret-fns (xa-air-opt-r4-spec-rec-d2-fns fns)))) mod-data))
 
 ;; R7-4: 2-branch small-bitmask disjunction fusion -> single-branch LUT `((LUT >> (x & M)) & 1) != 0`
 ;;   Fuses `P: br ((x & M1) ==|!= V1) ...` + single-pred `B2: br ((x & M2) ==|!= V2) ...` sharing target `T`

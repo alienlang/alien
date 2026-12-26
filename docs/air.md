@@ -852,7 +852,7 @@ Instruction selection runs **before** register allocation and produces target MI
   ([`xa-air-ra-resolve-parcopy-fp`](../src/air/xa_air_ra_alloc.aln#L237)): a GPR cycle through `r11` unless
   one of its copies is slot-to-slot (which needs `r11` itself; a frame scratch slot then holds the broken
   value), and, in a function without SIMD values
-  ([`xa-be-x64-parcopy-fpo`](../src/be/x64/xa_be_x64_peep_b.aln#L153)), a scalar FP cycle through the
+  ([`xa-be-x64-parcopy-fpo`](../src/be/x64/xa_be_x64_peep_b.aln#L151)), a scalar FP cycle through the
   reserved free FP scratch `xmm15` on SysV and Android (`r11` on Win64, where `xmm15` is callee-saved,
   falling back to `fp-tmp` when a cycle has a slot-to-slot copy), with FP slot-to-slot moves through `r11`;
   SIMD cycles keep their 16-, 32-, and 64-byte frame temps (`simd-tmp`, `ymm-tmp`, `zmm-tmp`) and any x86-64
@@ -1338,9 +1338,9 @@ The runtime uses the asm-generic syscall set, which exists on both targets:
   trap-order-preserving `U_cold`/`U_join` bridge and `(cold)` edge-trampoline splitting for multi-successor
   cold predecessors).
 - **Leaf-loop inlining, generalized `pair-first`, and post-join string-byte bypass** (Passes C, D, and E in [`src/air/opt/xa_air_opt_ipa_ret.aln`](../src/air/opt/xa_air_opt_ipa_ret.aln)):
-  - **Pass C** ([`xa-air-opt-h-inline-leaf-loops-fns`](../src/air/opt/xa_air_opt_ipa_ret.aln#L1723), `-O2`, 2 rounds in `xa_air_opt_airh.aln`): inlines small pure (`caps == 0`, zero calls, zero allocations, zero stores) cyclic leaf loops directly into callers after checking caller argument facts and callee return-fact coverage.
-  - **Pass D** ([`xa-air-opt-l-pair-first`](../src/air/opt/xa_air_opt_ipa_ret.aln#L1815), AIR-L): extends pair-first tag-check specialization from function entry block `0` to all loop headers, halving per-iteration tag checks in inlined and inner list-traversal loops.
-  - **Pass E** ([`xa-air-opt-l-str-bypass-fn`](../src/air/opt/xa_air_opt_ipa_ret.aln#L2463), AIR-L via `xa_air_opt_airl_b.aln`): threads preloaded immutable string-byte reads past hot parser join blocks with a cold fallback to the join, paired with immutable string `+6`/`sar+d` BCE windowing (`src/air/opt/xa_air_opt_loop_bw.aln`).
+  - **Pass C** ([`xa-air-opt-h-inline-leaf-loops-fns`](../src/air/opt/xa_air_opt_ipa_ret.aln#L1720), `-O2`, 2 rounds in `xa_air_opt_airh.aln`): inlines small pure (`caps == 0`, zero calls, zero allocations, zero stores) cyclic leaf loops directly into callers after checking caller argument facts and callee return-fact coverage.
+  - **Pass D** ([`xa-air-opt-l-pair-first`](../src/air/opt/xa_air_opt_ipa_ret.aln#L1812), AIR-L): extends pair-first tag-check specialization from function entry block `0` to all loop headers, halving per-iteration tag checks in inlined and inner list-traversal loops.
+  - **Pass E** ([`xa-air-opt-l-str-bypass-fn`](../src/air/opt/xa_air_opt_ipa_ret.aln#L2460), AIR-L via `xa_air_opt_airl_b.aln`): threads preloaded immutable string-byte reads past hot parser join blocks with a cold fallback to the join, paired with immutable string `+6`/`sar+d` BCE windowing (`src/air/opt/xa_air_opt_loop_bw.aln`).
 - **Read-only PRE (partial redundancy elimination)**: If AIR-H GVN/jump threading changes CFG edges, the optimizer can reuse an available first instruction on some incoming edges and compute it only on the others. This is limited to `h.str.byte`, `h.str.len`, `h.vec.len`, `h.car`, and `h.cdr`, subject to edge and operand checks.
 - **Known-bits folding** ([`xa-air-opt-kb-fn`](../src/air/opt/xa_air_opt_kb.aln), right after
   kind-contradicted guard folding): a forward walk over live edges gives every `i64` value an abstract

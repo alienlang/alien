@@ -1651,8 +1651,6 @@
         (xa-cl3 (nth 0 f) (nth 1 f) (nth 0 fxr) acc)
         (cons (nth 1 fxr) dacc)
         (cons (cons (nth 4 f) (nth 2 fxr)) lacc)))))
-;; Like `xa-obj-wasm-pp-shake`, returning `(list funcs remap exact-dbg-rows lmaps)` with exact post-shake byte offsets.
-(def- xa-obj-wasm-pp-shake-dbg (fs nimp roots) (xa-obj-wasm-pp-shake-dbg-pgo fs nimp nimp nimp roots nil nil))
 ;; ---------------------------------------------------------------------------
 ;; WebAssembly DWARF v4 custom sections (params, locals via DW_OP_WASM_location,
 ;; inlined subroutines, compound struct/ADT DIEs, statement-level lines)

@@ -580,10 +580,10 @@
   (if (and (pairp args) (pairp (cdr args)) (null (cdr (cdr args))))
     (let ((a (car args)) (b (nth 1 args)))
       (cond
-        ((and (eq (xa-air-v-op-tag a) 'var) (eq (xa-air-v-op-tag b) 'imm-i)
+        ((and (pairp a) (eq (car a) 'var) (pairp b) (eq (car b) 'imm-i)
               (equal (xa-air-v-op-arg1 b) want))
          (xa-air-v-op-arg1 a))
-        ((and (eq (xa-air-v-op-tag b) 'var) (eq (xa-air-v-op-tag a) 'imm-i)
+        ((and (pairp b) (eq (car b) 'var) (pairp a) (eq (car a) 'imm-i)
               (equal (xa-air-v-op-arg1 a) want))
          (xa-air-v-op-arg1 b))
         (t nil)))
@@ -1726,7 +1726,7 @@
 ;; Scan instructions of one block for symbol escapes and direct call targets.
 (def- xa-air-ipa2-scan-insts (insts (i i64) (n i64) esc-m called-m)
   (if (fx>= i n) (cons esc-m called-m)
-    (let* ((ins (vec-ref insts i)) (op (str (xa-air-inst-op ins))) (args (xa-air-inst-args ins)))
+    (let* ((ins (vec-ref insts i)) (op (let ((o0 (vec-ref ins 2))) (if (stringp o0) o0 (str o0)))) (args (vec-ref ins 3)))
       (if (and (or (equal op "call") (equal op "call.u"))
                (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym))
         (let ((tgt (str (xa-air-v-op-arg1 (car args)))))
@@ -1737,9 +1737,9 @@
 (def- xa-air-ipa2-scan-blks (blks (b i64) (nb i64) esc-m called-m)
   (if (fx>= b nb) (cons esc-m called-m)
     (let* ((blk (vec-ref blks b))
-           (insts (xa-air-blk-insts blk))
+           (insts (vec-ref blk 4))
            (ir (xa-air-ipa2-scan-insts insts 0 (vec-len insts) esc-m called-m))
-           (tm (xa-air-blk-term blk))
+           (tm (vec-ref blk 5))
            (top (if (null tm) "" (str (xa-air-term-op tm))))
            (targs (if (null tm) nil (xa-air-term-args tm))))
       (if (and (or (equal top "tailcall") (equal top "tailcall.u"))
@@ -1790,7 +1790,7 @@
       (if (fx= (map-len cands) 0) funcs
         (let* ((rpos (xa-air-ipa-pl-rpos funcs (map)))
                (sd (xa-air-ipa-pl-seed-fns funcs rpos cands (map) (map) (map)))
-               (fxp (xa-air-ipa-pl-gfp funcs rpos cands (nth 0 sd) (nth 1 sd) (nth 2 sd) 12)))
+               (fxp (xa-air-ipa-pl-gfp funcs rpos cands (nth 0 sd) (nth 1 sd) (nth 2 sd) nil 12)))
           (if (null fxp) funcs
             (xa-air-ipa-pl-apply-fns funcs rpos cands (nth 0 fxp) (nth 1 fxp) (nth 2 fxp) nil)))))))
 ;; ---- 2. Closed-World AIR-L Exact Vector Length `(len-is K)` + Interval `(range lo hi)` IPA ----
@@ -1842,7 +1842,7 @@
          (hi (cond ((null (cdr v0)) (cdr v1)) ((null (cdr v1)) (cdr v0)) ((< (cdr v0) (cdr v1)) (cdr v0)) (t (cdr v1)))))
     (if (xa-air-ipa-lr-rng-ok-p lo hi) (cons lo hi) v0)))
 ;; Zero-alloc decimal string for common small parameter indices `0..15`, else `(str idx)`.
-(def- xa-air-ipa-lr-idx-s ((idx i64)) -> str
+(def xa-air-ipa-lr-idx-s ((idx i64)) -> str
   (case idx (0 "0") (1 "1") (2 "2") (3 "3") (4 "4") (5 "5") (6 "6") (7 "7")
             (8 "8") (9 "9") (10 "10") (11 "11") (12 "12") (13 "13") (14 "14") (15 "15") (else (str idx))))
 ;; Evaluate an `i64` operand's half-bounded signed interval under `rm` and `addk-m` (`'bot`, `(lo . hi)`, or `'top`).
@@ -1852,19 +1852,18 @@
       (cond
         ((eq tg 'imm-i) (let ((k (cadr op))) (if (and (numberp k) (not (f64p k))) (cons k k) 'top)))
         ((eq tg 'var)
-         (if (fx= (map-len rm) 0) 'top
-           (let* ((vn (cadr op)) (v0 (get rm vn))
-                  (ak (if (or (null addk-m) (fx= (map-len addk-m) 0)) nil (get addk-m vn)))
-                  (v1 (if (null ak) nil
-                        (let ((br (get rm (car ak))))
-                          (cond ((eq br 'bot) 'bot) ((pairp br) (xa-air-ipa-lr-shift-rng br (cdr ak))) (t nil))))))
-             (cond ((or (eq v0 'bot) (eq v1 'bot)) 'bot)
-                   ((and (pairp v0) (pairp v1)) (xa-air-ipa-lr-inter-rng v0 v1))
-                   ((pairp v1) v1) ((pairp v0) v0) (t 'top)))))
+         (let* ((vn (cadr op)) (v0 (get rm vn))
+                (ak (if (null addk-m) nil (get addk-m vn)))
+                (v1 (if (null ak) nil
+                      (let ((br (get rm (car ak))))
+                        (cond ((eq br 'bot) 'bot) ((pairp br) (xa-air-ipa-lr-shift-rng br (cdr ak))) (t nil))))))
+           (cond ((or (eq v0 'bot) (eq v1 'bot)) 'bot)
+                 ((and (pairp v0) (pairp v1)) (xa-air-ipa-lr-inter-rng v0 v1))
+                 ((pairp v1) v1) ((pairp v0) v0) (t 'top))))
         (t 'top)))))
 ;; Evaluate a `val` fixnum operand's half-bounded untagged integer interval (`'bot`, `(lo . hi)`, or `'top`) under `vrm`.
 (def xa-air-ipa-lr-val-rng (op vrm)
-  (if (and (fx> (map-len vrm) 0) (pairp op) (eq (car op) 'var))
+  (if (and (pairp op) (eq (car op) 'var))
     (let ((v (get vrm (cadr op)))) (cond ((eq v 'bot) 'bot) ((pairp v) v) (t 'top)))
     'top))
 ;; Evaluate a `val` vector operand's exact length lattice value under `lm`.
@@ -2090,13 +2089,13 @@
           ((and (equal op "l.and") (pairp args) (pairp (cdr args)))
            (let* ((a0 (nth 0 args)) (a1 (nth 1 args)) (r0 (xa-air-ipa-lr-i64-rng a0 rm addk-m)) (r1 (xa-air-ipa-lr-i64-rng a1 rm addk-m))
                   (nn0 (and (pairp r0) (not (null (car r0))) (>= (car r0) 0))) (nn1 (and (pairp r1) (not (null (car r1))) (>= (car r1) 0)))
-                  (k (cond ((and (eq (xa-air-v-op-tag a1) 'imm-i) (xa-air-opt-kb-word-p (xa-air-v-op-arg1 a1)) (>= (xa-air-v-op-arg1 a1) 0)) (xa-air-v-op-arg1 a1))
-                           ((and (eq (xa-air-v-op-tag a0) 'imm-i) (xa-air-opt-kb-word-p (xa-air-v-op-arg1 a0)) (>= (xa-air-v-op-arg1 a0) 0)) (xa-air-v-op-arg1 a0)) (t nil)))
+                  (k (cond ((and (pairp a1) (eq (car a1) 'imm-i) (xa-air-opt-kb-word-p (xa-air-v-op-arg1 a1)) (>= (xa-air-v-op-arg1 a1) 0)) (xa-air-v-op-arg1 a1))
+                           ((and (pairp a0) (eq (car a0) 'imm-i) (xa-air-opt-kb-word-p (xa-air-v-op-arg1 a0)) (>= (xa-air-v-op-arg1 a0) 0)) (xa-air-v-op-arg1 a0)) (t nil)))
                   (nhi (cond ((and (not (null k)) nn0 (not (null (cdr r0)))) (if (< (cdr r0) k) (cdr r0) k))
                              ((and (not (null k)) nn1 (not (null (cdr r1)))) (if (< (cdr r1) k) (cdr r1) k))
                              ((not (null k)) k) ((and nn0 (not (null (cdr r0)))) (cdr r0)) ((and nn1 (not (null (cdr r1)))) (cdr r1)) (t nil))))
-             (cond ((and nn0 (eq (xa-air-v-op-tag a1) 'imm-i) (equal (xa-air-v-op-arg1 a1) -8)) (put rm d0 (cons (if (>= (car r0) 7) (- (car r0) 7) 0) (cdr r0))))
-                   ((and nn1 (eq (xa-air-v-op-tag a0) 'imm-i) (equal (xa-air-v-op-arg1 a0) -8)) (put rm d0 (cons (if (>= (car r1) 7) (- (car r1) 7) 0) (cdr r1))))
+             (cond ((and nn0 (pairp a1) (eq (car a1) 'imm-i) (equal (xa-air-v-op-arg1 a1) -8)) (put rm d0 (cons (if (>= (car r0) 7) (- (car r0) 7) 0) (cdr r0))))
+                   ((and nn1 (pairp a0) (eq (car a0) 'imm-i) (equal (xa-air-v-op-arg1 a0) -8)) (put rm d0 (cons (if (>= (car r1) 7) (- (car r1) 7) 0) (cdr r1))))
                    ((or (not (null nhi)) nn0 nn1) (put rm d0 (cons 0 nhi))) (t rm)))) (t rm)))
     (115 (cond
            ((and (equal op "l.sub") (pairp args) (pairp (cdr args)))
@@ -2957,9 +2956,6 @@
          (ldks (if (or (eq want-ld 'none) (fx= (map-len ld0) 0)) nil (xa-air-r5ss-keep-ks (map-keys ld0) want-ld nil)))
          (ld1 (if (null ldks) ld0 (xa-air-r5ss-ldom-enrich rpo blks (if (vecp preds-m) (xa-air-opt-pv-to-map preds-m 0 nb (map)) preds-m) it euler (map) ldks ld0 256))))
     (list nn1 (car bd) ld1)))
-;; Compute full non-negative and length-bound context with GFP and join-enrichment enabled.
-(def- xa-air-r5ss-nonneg-ctx (rpo (blks vec) (nb i64) bi preds-m it def-m lm vt euler)
-  (xa-air-r5ss-nonneg-ctx-ex rpo blks nb bi preds-m it def-m lm vt euler nil t))
 ;; Fast 9-bit string hash in `[0, 511]` for 512-bit (`16`-word) Bloom filtering in `l-cbr-count-blks`.
 (def- xa-air-opt-cbr-bf-h ((nm str)) -> i64
   (let ((n (len nm)))

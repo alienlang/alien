@@ -1083,10 +1083,6 @@
                           (t (xa-be-x64-load-from-mem dst-xloc mty areg disp fr st1)))))
               (if use-t0 (xa-be-x64-emit (list 2 areg 5 tmp0) st2) st2)))))))))
 
-;; Lower `l.load*` without forced zero-extension via `xa-be-x64-emit-load-ex`.
-(def- xa-be-x64-emit-load (dst-xloc args dty atom-p loc-map vmap fr data-map st)
-  (xa-be-x64-emit-load-ex dst-xloc args dty atom-p nil loc-map vmap fr data-map st))
-
 ;; Emit a seq-cst memory barrier via locked `xchg [rbp+tmp2], r11`, initializing `[rbp+tmp2]` first for MIR R4.
 (def- xa-be-x64-emit-sc-fence (fr st)
   (let ((tmp2 (xa-be-x64-fr-tmp2 fr)))

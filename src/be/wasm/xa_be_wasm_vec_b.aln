@@ -1728,9 +1728,6 @@
       (xa-be-wasm-diet-guards-fns (cdr fns) dm dbg-p o2-p
         (cons (if cmp-p (xa-be-wasm-diet-guards-fn f dm dbg-p) f) acc)))))
 
-;; Apply compact Wasm32 guard/alloc outlining, cold-trap dedup, jump-chain merging, and immediate non-rooting to `lmod`.
-(def- xa-be-wasm-diet-guards-mod (lmod dm dbg-p) (xa-be-wasm-diet-guards-mod-o2 lmod dm dbg-p nil))
-
 ;; Apply Wasm32 guard/alloc outlining (skipping hot `-O2` functions when `o2-p` is set), cold-trap dedup,
 ;; jump-chain merging, and immediate non-rooting to `lmod` using data map `dm` and debug flag `dbg-p`.
 (def xa-be-wasm-diet-guards-mod-o2 (lmod dm dbg-p o2-p)

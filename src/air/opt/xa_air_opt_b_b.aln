@@ -606,7 +606,7 @@
                  (not (xa-air-opt-tags-has-p battrs "handler"))
                  (not (xa-air-opt-tags-has-p battrs "loop-header")))
           (let ((tgt (car targs)))
-            (if (and (eq (xa-air-v-op-tag tgt) 'blk-ref)
+            (if (and (pairp tgt) (eq (car tgt) 'blk-ref)
                      (not (equal (xa-air-v-op-arg1 tgt) (xa-air-blk-name blk))))
               (let ((pns (xa-air-opt-l-fwd-id-names bparams (xa-air-v-op-arg2 tgt) nil)))
                 (if (null pns) nil (cons (cons 'fwd-id (cons (xa-list-len pns) (xa-air-v-op-arg1 tgt))) pns)))
@@ -1308,7 +1308,7 @@
 
 ;; A substitution can also rename a retained fact peer. Never introduce a nominal name there (C-N1).
 (def xa-air-sf-peer-ok-p (o) -> bool
-  (not (and (eq (xa-air-v-op-tag o) 'var) (string-eq-at (str (cadr o)) 0 "nt:"))))
+  (not (and (pairp o) (eq (car o) 'var) (string-eq-at (str (cadr o)) 0 "nt:"))))
 
 ;; Synchronize function signature params with entry block 0 after substitution may rewrite entry-param facts.
 (def xa-air-opt-sync-sig-params (fn)

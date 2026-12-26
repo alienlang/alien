@@ -336,18 +336,18 @@
 (def- xa-air-r3sd-raw-u (rpo (blocks vec) vt (iv vec) (i i64) (ni i64) chk-as chk-d (m !map)) -> !map
   (cond ((pairp chk-as)
          (let ((a (car chk-as)))
-           (if (and (eq (xa-air-v-op-tag a) 'var) (has m (xa-air-v-op-arg1 a)))
+           (if (and (pairp a) (eq (car a) 'var) (has m (xa-air-v-op-arg1 a)))
              (xa-air-r3sd-raw-u rpo blocks vt iv i ni nil "" (put m chk-d t))
              (xa-air-r3sd-raw-u rpo blocks vt iv i ni (cdr chk-as) chk-d m))))
         ((fx< i ni)
-         (let* ((ins (vec-ref iv i)) (ds (xa-air-inst-dsts ins)) (one (and (pairp ds) (null (cdr ds)))))
+         (let* ((ins (vec-ref iv i)) (ds (vec-ref ins 1)) (one (and (pairp ds) (null (cdr ds)))))
            (if (not one) (xa-air-r3sd-raw-u rpo blocks vt iv (fx+ i 1) ni nil "" m)
              (let* ((dty0 (xa-air-v-param-type (car ds))) (dn (xa-air-v-dst-name (car ds)))
                     (is-ptr (or (eq dty0 'ptr) (and (stringp dty0) (equal dty0 "ptr"))))
                     (is-i64 (and (not is-ptr) (or (eq dty0 'i64) (and (stringp dty0) (equal dty0 "i64"))))))
                (cond (is-ptr (xa-air-r3sd-raw-u rpo blocks vt iv (fx+ i 1) ni nil "" (put m dn t)))
                      ((not is-i64) (xa-air-r3sd-raw-u rpo blocks vt iv (fx+ i 1) ni nil "" m))
-                     (t (let ((as (xa-air-inst-args ins)) (o (xa-air-inst-op ins)))
+                     (t (let ((as (vec-ref ins 3)) (o (vec-ref ins 2)))
                           (cond ((and (or (eq o 'l.val.bits) (and (stringp o) (equal o "l.val.bits")))
                                       (not (and (pairp as) (eq (xa-air-v-op-tag (car as)) 'var)
                                                 (xa-air-opt-licm-tag-p (xa-air-v-val-facts (xa-air-v-op-arg1 (car as)) vt) "fix"))))
@@ -537,7 +537,7 @@
 (def- xa-air-r2-has-lh-lp ((blks vec) (i i64) (n i64)) -> bool
   (cond
     ((fx>= i n) nil)
-    ((xa-air-v-has-attr-p (xa-air-blk-attrs (vec-ref blks i)) "loop-header") t)
+    ((xa-air-v-has-attr-p (vec-ref (vec-ref blks i) 6) "loop-header") t)
     (t (xa-air-r2-has-lh-lp blks (fx+ i 1) n))))
 ;; True when any block in `blks[i..n)` carries the `loop-header` attribute.
 (def xa-air-r2-has-lh-p ((blks vec) (i i64) (n i64)) -> bool
@@ -558,11 +558,6 @@
     (xa-air-r2-os-loop (cdr fns) (cons (xa-air-r2-par-map-os-one (car fns)) acc))))
 ;; Run R2/R3/R4/R5/R9/R10 post-splice module passes with `mod-data` escape tracking.
 (def- xa-air-r2-par-map-one (f) (xa-air-opt-r2-post-fn f))
-;; Run `xa-air-opt-r2-post-fn` sequentially (< 8 fns) or via `pmap-vec` across `fns`.
-(def- xa-air-r2-par-map (fns)
-  (if (fx< (xa-list-len fns) 8)
-    (xa-air-opt-r2-post-mod-loop fns nil)
-    (xa-be-x64-vec-to-list (pmap-vec xa-air-r2-par-map-one (xa-air-list-to-vec fns)))))
 ;; Public R2/R3 post-splice module driver (relocated single core `xa-air-opt-r2-post-mod-data-on` lives in `src/comp/xa_opt_notes.aln`).
 (def xa-air-opt-r2-post-mod-data (fns mod-data)
   (xa-air-opt-r2-post-mod-data-on fns mod-data nil))

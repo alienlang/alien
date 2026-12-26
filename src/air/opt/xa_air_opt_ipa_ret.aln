@@ -413,9 +413,9 @@
 
 ;; Adds the direct `call` callees of `insts` from `i` to the set `acc`.
 (def- xa-air-ipa-called-insts (insts (i i64) (n i64) acc)
-  (if (fx>= i n) acc (let* ((ins (vec-ref insts i)) (args (xa-air-inst-args ins)))
+  (if (fx>= i n) acc (let* ((ins (vec-ref insts i)) (args (vec-ref ins 3)))
       (xa-air-ipa-called-insts insts (fx+ i 1) n
-        (if (and (equal (str (xa-air-inst-op ins)) "call") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym))
+        (if (and (equal (str (vec-ref ins 2)) "call") (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym))
           (put acc (str (xa-air-v-op-arg1 (car args))) t) acc)))))
 
 ;; Local analyses of the functions named in `work` and, transitively, of their forwarding targets: name -> analysis
@@ -812,7 +812,7 @@
            (ss (if (xa-air-v-has-attr-p (xa-air-blk-attrs blk) "cold") nil (xa-air-ipa-site-spec ins (nth 0 cx) (nth 4 cx) (nth 1 cx) st)))
            (sp (if (null ss) nil (nth 1 ss)))
            (ok (and (not (null sp))
-                    (or (eq (car sp) 'mv) (xa-air-ipa-agg-site-ok-p sp (xa-air-v-dst-name (car (xa-air-inst-dsts ins))) cx))))
+                    (or (eq (car sp) 'mv) (xa-air-ipa-agg-site-ok-p sp (xa-air-v-dst-name (car (vec-ref ins 1))) cx))))
            (sr (if ok (xa-air-ipa-get-ret-spec-core (nth 0 ss) (xa-air-fn-name (nth 0 cx)) (xa-air-fn-attrs (nth 0 cx)) (nth 6 cx) st on-p) nil)))
       (if (or (null sr) (null (car sr)))
         (xa-air-ipa-rc-insts-on insts (fx+ i 1) n blk cx (xa-air-ipa-rc-push cur ins) out (if (pairp sr) (cdr sr) st) used cnt chg on-p)
@@ -1281,8 +1281,8 @@
   (if (fx>= i n)
     acc
     (let* ((ins (vec-ref insts i))
-           (op (xa-air-opt-licm-opstr (xa-air-inst-op ins)))
-           (as (xa-air-inst-args ins)))
+           (op (xa-air-opt-licm-opstr (vec-ref ins 2)))
+           (as (vec-ref ins 3)))
       (xa-air-opt-ll-cnt-insts insts (fx+ i 1) n
         (if (and (or (equal op "call") (equal op "call.u")) (pairp as) (eq (xa-air-v-op-tag (car as)) 'imm-sym))
           (let* ((nm (str (xa-air-v-op-arg1 (car as)))) (old (get acc nm)))
@@ -1488,9 +1488,6 @@
                          (xa-air-r3ip-blks-ok blocks 0 nb (xa-air-fn-valtbl fn) (xa-air-fn-blkidx fn) 0)) -1)))
       (xa-air-r3ip-cands (cdr fns) ptw-m bad-m cnts hot-p
         (if (and (fx>= ni 0) (or (null hot-p) (fx<= ni (if big-p (if one1 800 300) 140)))) (put acc nm (cons fn ni)) acc)))))
-
-;; Two-round `__pwf` leaf inliner + post-inline unroller (single implementation in `xa_opt_notes.aln`).
-(def- xa-air-opt-r3-inl-pwf-fns (fns) (xa-air-opt-r3-inl-pwf-fns-on fns nil))
 
 (def xa-air-opt-ll-facts-cover-p (need have)
   (cond
@@ -2497,7 +2494,7 @@
         (xa-air-ipa-hrel-merge-args tgt blk-edge-p next-a (cdr ps) (fx+ idx 1) vrm nprng widen-p chg)
         (let* ((a (if has-a (car args) nil)) (self-id (and blk-edge-p has-a (pairp a) (eq (car a) 'var) (equal (cadr a) (car p)))))
           (if self-id (xa-air-ipa-hrel-merge-args tgt blk-edge-p next-a (cdr ps) (fx+ idx 1) vrm nprng widen-p chg)
-            (let* ((k (cat tgt ":" (str idx))) (old-r (get nprng k))
+            (let* ((k (cat tgt ":" (xa-air-ipa-lr-idx-s idx))) (old-r (get nprng k))
                    (new-r (xa-air-ipa-lr-rng-join old-r (if has-a (xa-air-ipa-lr-val-rng a vrm) 'top) widen-p))
                    (r-chg (not (equal old-r new-r))))
               (xa-air-ipa-hrel-merge-args tgt blk-edge-p next-a (cdr ps) (fx+ idx 1) vrm

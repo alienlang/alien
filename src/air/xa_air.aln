@@ -1138,7 +1138,7 @@
       ((eq tag 'imm-data) "val")
       (t nil))))
 ;; Tests whether a non-nil AIR type equals a given scalar type name.
-(def xa-air-v-type-is-p (ty name) (and (not (null ty)) (equal (str ty) name)))
+(def xa-air-v-type-is-p (ty name) (if (stringp ty) (equal ty name) (and (not (null ty)) (equal (str ty) name))))
 ;; Checks whether a static data kind represents a tagged heap `val` constant.
 (def xa-air-v-data-kind-val-p (kind)
   (or (equal kind "string") (equal kind "bytes") (equal kind "symbol") (equal kind "bigint") (equal kind "u8-vec")
@@ -1295,7 +1295,7 @@
     nil
     (let* ((a0 (car args)) (tag (xa-air-v-op-tag a0)))
       (cond
-        ((or (eq tag 'imm-sym) (eq tag 'imm-str)) (str (xa-air-v-op-arg1 a0)))
+        ((or (eq tag 'imm-sym) (eq tag 'imm-str)) (let ((s (xa-air-v-op-arg1 a0))) (if (stringp s) s (str s))))
         ((stringp a0) a0)
         ((symbolp a0) (str a0))
         (t nil)))))

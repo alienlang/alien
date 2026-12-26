@@ -50,9 +50,9 @@
   (if (and (or (equal opstr "l.eq") (equal opstr "l.ne")) (pairp args) (pairp (cdr args)) (null (cdr (cdr args))))
     (let ((a0 (nth 0 args)) (a1 (nth 1 args)))
       (cond
-        ((and (eq (xa-air-v-op-tag a0) 'var) (eq (xa-air-v-op-tag a1) 'imm-i) (= (xa-air-v-op-arg1 a1) 7))
+        ((and (pairp a0) (eq (car a0) 'var) (pairp a1) (eq (car a1) 'imm-i) (= (xa-air-v-op-arg1 a1) 7))
          (xa-air-v-op-arg1 a0))
-        ((and (eq (xa-air-v-op-tag a1) 'var) (eq (xa-air-v-op-tag a0) 'imm-i) (= (xa-air-v-op-arg1 a0) 7))
+        ((and (pairp a1) (eq (car a1) 'var) (pairp a0) (eq (car a0) 'imm-i) (= (xa-air-v-op-arg1 a0) 7))
          (xa-air-v-op-arg1 a1))
         (t nil)))
     nil))
@@ -115,7 +115,7 @@
     (xa-air-mk-inst dsts "l.eq" rhs nil src attrs)))
 ;; Recognizes values owning a fixnum fact (params or dst 0) or made by l.fix.word, which masks off the tag bits.
 (def xa-air-opt-l-val-has-fix-p (opnd valtbl blocks)
-  (if (not (eq (xa-air-v-op-tag opnd) 'var))
+  (if (not (and (pairp opnd) (eq (car opnd) 'var)))
     nil
     (let* ((vn (xa-air-v-op-arg1 opnd)) (ent (xa-air-v-val-entry vn valtbl)))
       (cond
@@ -283,7 +283,7 @@
             (and (not (equal opstr "l.alloc")) (not (fx= (fxand eff 130) 0))))))))
 ;; Matches (l.val.bits (l.tag p k)) via def-m and returns tag k so (l.and ... 7) folds to a constant.
 (def- xa-air-opt-l-match-tag-valbits (x-op def-m)
-  (if (not (eq (xa-air-v-op-tag x-op) 'var))
+  (if (not (and (pairp x-op) (eq (car x-op) 'var)))
     nil
     (let ((dx (get def-m (xa-air-v-op-arg1 x-op))))
       (if (and (not (null dx)) (eq (car dx) 'val-bits) (eq (xa-air-v-op-tag (nth 1 dx)) 'var))
@@ -343,10 +343,10 @@
         nil))))
 ;; Records a type-safe copy/immediate replacement in subst and propagates tag0, ci64, def, and fit61 metadata.
 (def xa-air-opt-l-copy-to-op (d0 rep-op d0ty valtbl tag0-m ci64-m def-m fit61-m subst)
-  (let* ((is-var (eq (xa-air-v-op-tag rep-op) 'var))
+  (let* ((is-var (and (pairp rep-op) (eq (car rep-op) 'var)))
          (same-ty (and is-var (equal (str (xa-air-v-op-type rep-op valtbl)) d0ty)))
-         (is-i64-imm (and (equal d0ty "i64") (eq (xa-air-v-op-tag rep-op) 'imm-i)))
-         (is-f64-imm (and (equal d0ty "f64") (eq (xa-air-v-op-tag rep-op) 'imm-f)))
+         (is-i64-imm (and (equal d0ty "i64") (pairp rep-op) (eq (car rep-op) 'imm-i)))
+         (is-f64-imm (and (equal d0ty "f64") (pairp rep-op) (eq (car rep-op) 'imm-f)))
          (can-subst (and (or same-ty is-i64-imm is-f64-imm) (xa-air-sf-peer-ok-p rep-op)))
          (nsubst (if can-subst (put subst d0 rep-op) subst))
          (ntag0 (if (and (equal d0ty "i64") (xa-air-opt-l-op-tag0-p rep-op tag0-m)) (put tag0-m d0 t) tag0-m))
@@ -525,8 +525,8 @@
 ;; Finds the b1 underlying an i64 zero-extension tested against a bit constant.
 (def- xa-air-opt-l-match-zext-b1 (op a b ca cb def-m)
   (if (or (equal op "l.eq") (equal op "l.ne"))
-    (let* ((rhs-const (and (not (null cb)) (eq (xa-air-v-op-tag a) 'var)))
-           (lhs-const (and (not (null ca)) (eq (xa-air-v-op-tag b) 'var)))
+    (let* ((rhs-const (and (not (null cb)) (pairp a) (eq (car a) 'var)))
+           (lhs-const (and (not (null ca)) (pairp b) (eq (car b) 'var)))
            (d (cond (rhs-const (get def-m (xa-air-v-op-arg1 a)))
                     (lhs-const (get def-m (xa-air-v-op-arg1 b)))
                     (t nil)))
@@ -732,7 +732,7 @@
                                 subst ext1 tmp-id acc chg acc-keep nchg-keep d0 dsts args facts isrc attrs ins
                                 fit61-m alloc-m fstore1)
   (let* ((a0 (nth 0 args))
-         (a0-is-var (eq (xa-air-v-op-tag a0) 'var))
+         (a0-is-var (and (pairp a0) (eq (car a0) 'var)))
          (d (if a0-is-var (get def-m (xa-air-v-op-arg1 a0)) nil)))
     (cond
       ;; Round-trip: l.val.bits (l.fix.word w) when w is tag0 (in tag0-m or via (attr tag0 t)) -> w
@@ -786,7 +786,7 @@
               (nfit (if (xa-air-l-fixnum-fits w) (put fit61-m d0 t) fit61-m)))
          (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks ntag0 nci64 cb1-m not-b1-m def-m nsubst (xa-air-opt-l-sr-ext-sub ext1 nfit alloc-m fstore1 d0 nsubst) tmp-id
            (xa-air-opt-l-sr-acc insts i nins acc chg t) t)))
-      ((or (eq (xa-air-v-op-tag a0) 'imm-nil) (and (not (null d)) (eq (car d) 'const-nil)))
+      ((or (and (pairp a0) (eq (car a0) 'imm-nil)) (and (not (null d)) (eq (car d) 'const-nil)))
        (let* ((nins (xa-air-mk-inst dsts "l.add" (list (xa-air-iop 7) (xa-air-iop 0)) facts isrc attrs))
               (nsubst (put subst d0 (xa-air-iop 7)))
               (nci64 (put ci64-m d0 7))
@@ -2094,19 +2094,22 @@
                   (xa-air-ipa-pl-prune-rets nm nrets top targs is-tc tgt cfn lm1 rpl nrpl (cdr tc-pr)))))
       (xa-air-ipa-pl-fn-rpo nm blks blkidx nrets (cdr rpo) cands fn-ppl rpl fn-bpl (car tc-pr) (car rpr) fnb1 (cdr rpr) lm1))))
 
-;; One synchronous GFP round over all module functions.
-(def- xa-air-ipa-pl-round (fns rpos cands ppl rpl bpl nppl nrpl nbpl chg)
+;; One synchronous GFP round over all module functions. Pruning is idempotent and the maps only shrink, so a function whose
+;; `ppl`/`bpl` entries and `rpl` are the same objects as in round `prev` (`(ppl rpl bpl)`, or nil) cannot prune anything new.
+(def- xa-air-ipa-pl-round (fns rpos cands ppl rpl bpl prev nppl nrpl nbpl chg)
   (if (null fns) (list nppl nrpl nbpl chg)
     (let* ((fn (car fns)) (nm (str (xa-air-fn-name fn)))
-           (ri (get rpos nm)) (rpo (if (pairp ri) (car ri) nil)))
+           (ri (if (and (pairp prev) (eq rpl (cadr prev)) (eq (get ppl nm) (get (car prev) nm))
+                        (eq (get bpl nm) (get (car (cddr prev)) nm))) nil (get rpos nm)))
+           (rpo (if (pairp ri) (car ri) nil)))
       (if (null rpo)
-        (xa-air-ipa-pl-round (cdr fns) rpos cands ppl rpl bpl nppl nrpl nbpl chg)
+        (xa-air-ipa-pl-round (cdr fns) rpos cands ppl rpl bpl prev nppl nrpl nbpl chg)
         (let* ((fnb0 (get nbpl nm))
                (r (xa-air-ipa-pl-fn-rpo nm (xa-air-fn-blocks fn) (xa-air-fn-blkidx fn) (xa-list-len (xa-air-fn-rets fn))
                     rpo cands (get ppl nm) rpl (get bpl nm) nppl nrpl fnb0 chg (map)))
                (fnb1 (nth 2 r))
                (nbpl1 (cond ((eq fnb1 fnb0) nbpl) ((null fnb1) (del nbpl nm)) (t (put nbpl nm fnb1)))))
-          (xa-air-ipa-pl-round (cdr fns) rpos cands ppl rpl bpl (nth 0 r) (nth 1 r) nbpl1 (nth 3 r)))))))
+          (xa-air-ipa-pl-round (cdr fns) rpos cands ppl rpl bpl prev (nth 0 r) (nth 1 r) nbpl1 (nth 3 r)))))))
 
 ;; Build map `fn-name -> (rpo . inst-tgts)` (including handler AND `h.case`-reachable blocks!) once before the GFP loop.
 (def xa-air-ipa-pl-rpos (fns acc)
@@ -2120,12 +2123,12 @@
               (cons (car (xa-air-opt-blks-rpo-opt blks (xa-air-fn-blkidx fn) scan-i)) it))))))))
 
 ;; Run synchronous `plist` GFP up to 12 rounds; fail-closed returning nil if unconverged.
-(def xa-air-ipa-pl-gfp (fns rpos cands ppl rpl bpl (rem i64))
+(def xa-air-ipa-pl-gfp (fns rpos cands ppl rpl bpl prev (rem i64))
   (cond
     ((and (fx= (map-len ppl) 0) (fx= (map-len rpl) 0) (fx= (map-len bpl) 0)) (list ppl rpl bpl))
     ((fx<= rem 0) nil)
-    (t (let ((r (xa-air-ipa-pl-round fns rpos cands ppl rpl bpl ppl rpl bpl nil)))
-         (if (nth 3 r) (xa-air-ipa-pl-gfp fns rpos cands (nth 0 r) (nth 1 r) (nth 2 r) (fx- rem 1))
+    (t (let ((r (xa-air-ipa-pl-round fns rpos cands ppl rpl bpl prev ppl rpl bpl nil)))
+         (if (nth 3 r) (xa-air-ipa-pl-gfp fns rpos cands (nth 0 r) (nth 1 r) (nth 2 r) (list ppl rpl bpl) (fx- rem 1))
            (list (nth 0 r) (nth 1 r) (nth 2 r)))))))
 
 ;; Add `(kind list)` fact to param list `ps` for indices marked in integer-keyed index map `im`.
@@ -2244,7 +2247,7 @@
 
 ;; Resolve `(var v)` operand through `subst` (bounded by `fuel` steps).
 (def xa-air-bof-res-op (opnd subst (fuel i64))
-  (if (and (fx> fuel 0) (eq (xa-air-v-op-tag opnd) 'var) (has subst (xa-air-v-op-arg1 opnd)))
+  (if (and (fx> fuel 0) (pairp opnd) (eq (car opnd) 'var) (has subst (xa-air-v-op-arg1 opnd)))
     (xa-air-bof-res-op (get subst (xa-air-v-op-arg1 opnd)) subst (fx- fuel 1))
     opnd))
 
@@ -2533,10 +2536,10 @@
 ;; (`'kill-all` on fuel exhaustion or unrooted non-entry block param absent from `ent-ps`).
 (def- xa-air-bof-kill-raw-ubm (opnd def-m subst vt ent-ps ubm (fuel i64))
   (if (fx<= fuel 0) (put ubm 'kill-all t)
-    (let* ((u0 (if (eq (xa-air-v-op-tag opnd) 'var) (xa-air-bof-nraw-put ubm (xa-air-v-op-arg1 opnd)) ubm))
+    (let* ((u0 (if (and (pairp opnd) (eq (car opnd) 'var)) (xa-air-bof-nraw-put ubm (xa-air-v-op-arg1 opnd)) ubm))
            (ro (xa-air-bof-res-op opnd subst 8)))
       (cond
-        ((not (eq (xa-air-v-op-tag ro) 'var)) u0)
+        ((not (and (pairp ro) (eq (car ro) 'var))) u0)
         ((has subst (xa-air-v-op-arg1 ro)) (put u0 'kill-all t))
         (t (let* ((v (xa-air-v-op-arg1 ro))
                   (u1 (xa-air-bof-nraw-put u0 v))
@@ -2568,9 +2571,9 @@
   (if (not (and (pairp as) (pairp (cdr as)) (null (cddr as)))) nil
     (let ((a0 (xa-air-bof-res-op (car as) subst 8)) (a1 (xa-air-bof-res-op (cadr as) subst 8)))
       (cond
-        ((and (eq (xa-air-v-op-tag a0) 'var) (eq (xa-air-v-op-tag a1) 'imm-i))
+        ((and (pairp a0) (eq (car a0) 'var) (pairp a1) (eq (car a1) 'imm-i))
          (let ((k (xa-air-bof-s64 (xa-air-v-op-arg1 a1)))) (if (null k) nil (cons (xa-air-v-op-arg1 a0) k))))
-        ((and (eq (xa-air-v-op-tag a1) 'var) (eq (xa-air-v-op-tag a0) 'imm-i))
+        ((and (pairp a1) (eq (car a1) 'var) (pairp a0) (eq (car a0) 'imm-i))
          (let ((k (xa-air-bof-s64 (xa-air-v-op-arg1 a0)))) (if (null k) nil (cons (xa-air-v-op-arg1 a1) k))))
         (t nil)))))
 

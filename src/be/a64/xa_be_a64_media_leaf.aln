@@ -1048,10 +1048,6 @@
       (if (null r) nil
         (xa-be-a64-lh-check-entries-ex v (cdr llist) n h be jcnt jsrc lbl-m lin-m ex-lbl ex-jp (nth 0 r) (nth 1 r) (nth 2 r))))))
 
-;; Verify every label in `llist` inside `[h..be]` receives jumps ONLY from `[h..be]` or valid pure cold diamonds.
-(def- xa-be-a64-lh-check-entries (v llist n h be jcnt jsrc lbl-m lin-m eu ed ex)
-  (xa-be-a64-lh-check-entries-ex v llist n h be jcnt jsrc lbl-m lin-m nil -1 eu ed ex))
-
 ;; True when instruction `ins` terminates a call-free segment (allows `lbl` when verified as a cold diamond).
 (def- xa-be-a64-sb-barrier-p (ins)
   (case (car ins)
@@ -2224,9 +2220,26 @@
          (xa-be-a64-p3-padj-loop (cddr xs) sp-fsz gc-floor (cons p acc) t)
          (xa-be-a64-p3-padj-loop (cdr xs) sp-fsz gc-floor (cons (car xs) acc) chg))))))
 
-;; Pair newly-adjacent same-base 8B/16B loads and stores after scheduling (zero-alloc if unchanged).
+;; Class of an 8B/16B load or store (`x` 1/2, `d` 3/4, `q` 5/6 for load/store), or 0; mirrors `xa-be-a64-p3-padj-info`.
+(def- xa-be-a64-p3-padj-cls (op) -> i64
+  (case op
+    ((ldur-x ldr-x) 1) ((stur-x str-x) 2) ((ldr-d ldur-d) 3) ((str-d stur-d) 4) ((ldr-q ldur-q) 5) ((str-q stur-q) 6) (else 0)))
+
+;; Zero-alloc necessary condition for `xa-be-a64-p3-padj-try` on any adjacent pair of `xs`: equal class and base with offsets
+;; one access size apart. `(cls b off)` describe the previous instruction.
+(def xa-be-a64-p3-padj-cand-p (xs (cls i64) b off) -> bool
+  (if (null xs) nil
+    (let* ((ins (car xs)) (c (xa-be-a64-p3-padj-cls (car ins))))
+      (if (fx= c 0) (xa-be-a64-p3-padj-cand-p (cdr xs) 0 nil 0)
+        (let ((b1 (nth 2 ins)) (o1 (nth 3 ins)))
+          (if (and (fx= c cls) (equal b b1) (numberp off) (numberp o1)
+                   (let ((d (fx- o1 off)) (sz (if (fx>= c 5) 16 8))) (or (fx= d sz) (fx= d (fx- 0 sz)))))
+            t
+            (xa-be-a64-p3-padj-cand-p (cdr xs) c b1 o1)))))))
+
+;; Pair newly-adjacent same-base 8B/16B loads and stores after scheduling (zero-alloc if no adjacent pair qualifies).
 (def xa-be-a64-p3-pair-adj (xs (sp-fsz i64) (gc-floor i64))
-  (let ((r (xa-be-a64-p3-padj-loop xs sp-fsz gc-floor nil nil)))
+  (let ((r (if (xa-be-a64-p3-padj-cand-p xs 0 nil 0) (xa-be-a64-p3-padj-loop xs sp-fsz gc-floor nil nil) nil)))
     (if (null r) xs r)))
 
 ;; Post-diet `-O2` GPR+FP+NEON load-use latency scheduler and post-schedule adjacent `ldp`/`stp` pairer.

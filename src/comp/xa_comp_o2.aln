@@ -2942,8 +2942,8 @@
 ;; Collect variable names passed as length operand (arg0) to `call.rt rt_b_vec_make` inside `insts[i..n)`.
 (def- xa-air-kd-vmk-args-iv ((insts vec) (i i64) (n i64) acc)
   (if (fx>= i n) acc
-    (let* ((ins (vec-ref insts i)) (as (xa-air-inst-args ins)))
-      (if (and (equal (str (xa-air-inst-op ins)) "call.rt") (fx= (xa-list-len as) 3)
+    (let* ((ins (vec-ref insts i)) (as (vec-ref ins 3)))
+      (if (and (equal (str (vec-ref ins 2)) "call.rt") (fx= (xa-list-len as) 3)
                (eq (xa-air-v-op-tag (nth 0 as)) 'imm-sym) (equal (str (xa-air-v-op-arg1 (nth 0 as))) "rt_b_vec_make")
                (eq (xa-air-v-op-tag (nth 1 as)) 'var))
         (xa-air-kd-vmk-args-iv insts (fx+ i 1) n (put acc (xa-air-v-op-arg1 (nth 1 as)) t))

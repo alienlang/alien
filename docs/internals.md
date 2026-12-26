@@ -67,7 +67,7 @@ The compiler source is organized into **271 modular `.aln` files** (251 core mod
   - **Responsibility:** AIR-H / AIR-L data structures, op/type/effect/trap tables (`call.ext`/`call.ext.raw`), 10-bit capability mask (`0..1023`), header kinds and TC slots, parser, canonical printer, verifier
 - **n/a:**
   - **Module:** [`src/air/xa_air_lower.aln`](../src/air/xa_air_lower.aln)
-  - **Responsibility:** AST -> AIR-H lowering (continuation machine), closed-world `def-` guard elision and the unboxed `f64` internal calling convention, `(pvec T)`, struct and ADT guards, [`rt_tail_guard`](../src/air/rt/xa_air_rt_link_b.aln#L1055) classification, interprocedural effect fixpoint, and AIR-H -> AIR-L legalization (including vector shape facts)
+  - **Responsibility:** AST -> AIR-H lowering (continuation machine), closed-world `def-` guard elision and the unboxed `f64` internal calling convention, `(pvec T)`, struct and ADT guards, [`rt_tail_guard`](../src/air/rt/xa_air_rt_link_b.aln#L1057) classification, interprocedural effect fixpoint, and AIR-H -> AIR-L legalization (including vector shape facts)
 - **n/a:**
   - **Module:** [`src/comp/xa_ffi_abi.aln`](../src/comp/xa_ffi_abi.aln)
   - **Responsibility:** `(export-c ...)` / `(extern-c ...)` parsing, closed v1 FFI type and ABI validation, `--lib-prefix` collision checks, and deterministic C99/C++ `--emit-header` generation
@@ -442,8 +442,8 @@ Alien's frontend ([`src/comp/macro/xa_comp_mac.aln`](../src/comp/macro/xa_comp_m
     `-with-` updater, and `vec-set` is rejected statically on any value whose static type is a declared
     `struct` or `data` type, or a union containing one, so no path writes such a field around its invariant
     and a raw-struct forgery is impossible by construction.
-  - Lowered once by AIR ([`xa-air-l-emit-one-retguard`](../src/air/xa_air_lower.aln#L2374),
-    [`xa-air-l-emit-tup-retguard`](../src/air/xa_air_lower.aln#L2080),
+  - Lowered once by AIR ([`xa-air-l-emit-one-retguard`](../src/air/xa_air_lower.aln#L2363),
+    [`xa-air-l-emit-tup-retguard`](../src/air/xa_air_lower.aln#L2069),
     [`xa-air-l-cmod-struct-guard-expr`](../src/air/xa_air_lower_mod.aln#L259) in
     [`src/air/xa_air_lower.aln`](../src/air/xa_air_lower.aln)), so x86-64 and AArch64 enforce identical
     checks, and mirrored by `alien-eval`
@@ -832,7 +832,7 @@ It stays resident in every process, setting the startup time and memory floor of
   zero-on-disk `.bss` (`xa_qs_cells`, `SHT_NOBITS` in ELF64, `IMAGE_SCN_CNT_UNINITIALIZED_DATA` `.bss` in
   Win64 COFF, and `__DATA,__bss` `S_ZEROFILL` in Mach-O 64) and are materialized once on first access via a
   spin-locked lazy unpacker (`xa_qs_chk` / `xa_qs_fix`), costing neither init time nor GC heap.
-  On AArch64, [`xa-be-a64-qs-routines-ir`](../src/be/a64/xa_be_a64.aln#L1728) uses acquire/release ordering
+  On AArch64, [`xa-be-a64-qs-routines-ir`](../src/be/a64/xa_be_a64.aln#L1632) uses acquire/release ordering
   (`ldar`/`stlr`) and ARMv8.0 `ldaxr`/`stlxr` locking while preserving all registers and NZCV flags across
   frameless leaves and `csel` diamonds.
 - **Sharded images (x86-64 ELF64)**: a program with 4096+ quoted cells splits its DAG into lazy shards in
@@ -1206,7 +1206,7 @@ The runtime is written in two layers that both lower to AIR-L ([AIR §9](air.md#
   models. Unprivileged AIR-L that abuses them can still forge a val.
 
 - **Tail calls from `struct`/`data`/`pvec` (or multi-value) return-guarded functions to unverified
-  callees**: [`rt_tail_guard`](../src/air/rt/xa_air_rt_link_b.aln#L1055) gives O(1)-stack tail calls on both
+  callees**: [`rt_tail_guard`](../src/air/rt/xa_air_rt_link_b.aln#L1057) gives O(1)-stack tail calls on both
   targets for all primitive return guards (`-> any`, `-> i64`, `-> f64`, `-> str`, `-> list`, `-> vec`,
   `-> map`, packed vectors, etc.), including dynamic `funcall`/`apply` and multi-value callees, and direct
   mutual `struct`/`data`/`pvec` tail recursion sharing the same guard also runs in O(1) stack.
@@ -1343,7 +1343,7 @@ The runtime is written in two layers that both lower to AIR-L ([AIR §9](air.md#
     via portable `v.sdot`), and `gap-runtime-dispatch-q8` (AArch64 runtime `AT_HWCAP` multi-versioning).
 - **Wasm32 `i32-vec` arena-spill FBIP copy-on-write memory growth (resolved)**:
   [`rt_w1d_vec_writable`](../src/air/rt/xa_air_rt_w1_data.aln#L496) and its Wasm32 inline fast path
-  ([`xa-be-wasm-emit-call-inline`](../src/be/wasm/xa_be_wasm_cfg.aln#L1884)) now accept mutable thread-local
+  ([`xa-be-wasm-emit-call-inline`](../src/be/wasm/xa_be_wasm_cfg.aln#L1882)) now accept mutable thread-local
   old-space scalar packed vectors (`[old-start, old-bump)`) even when `arena-depth != 0` on single-threaded
   Wasm32 (every caller is a certified affine scalar-leaf mutation with zero GC pointers, while
   `rt_w1d_in_nursery` for boxed vectors still enforces `[max(ns, ab), ne)`). This eliminates the `O(N^2)`
@@ -1955,5 +1955,5 @@ The runtime is written in two layers that both lower to AIR-L ([AIR §9](air.md#
   - Helper-table parity ([`xat-phase0-irv-parity`](../tools/self_test/xa_st_phase0.aln#L2075)): `build/alien-test --only 0` checks bidirectional equality between `src/` (`xa-be-a64-rt-nogc-p`, `xa-air-ffi-nogc-p`, `xa-word-rt-*`, `xa-be-x64-fpx-soft-nogc-p`, `xa-air-rt-bclo-table-*`) and [`tools/ir_verify/`](../tools/ir_verify/).
   - Covered `tools/ir_verify/` tables: `xav-a64-csp-rt-nogc-names`, `xav-rt-strict-noalloc-set`, and `xav-air-builtin-clo-names`.
   - AArch64 `raw-mv`: [`xav-a64-exit-ptr-err`](../tools/ir_verify/xa_irv_a64_frame.aln#L887) rejects call-clobbered dead registers (`cd-m`) on every returned lane including `raw-mv` `x1..x7`, alongside inter-procedural callee live-in argument masks (`xav-a64-arg-masks`) on direct calls and tail branches.
-  - Wasm32 `--verify-ir` (`wasm32-wasi`, `wasm32-web`): runs user AIR checks plus [`xa-be-wasm-verify-ir-mod`](../src/be/wasm/xa_be_wasm_vec_b.aln#L2592) for target-sized shadow-stack frame caps over compacted interference-graph slots and independent binary section/function/code-framing/import/memory/data validation.
+  - Wasm32 `--verify-ir` (`wasm32-wasi`, `wasm32-web`): runs user AIR checks plus [`xa-be-wasm-verify-ir-mod`](../src/be/wasm/xa_be_wasm_vec_b.aln#L2589) for target-sized shadow-stack frame caps over compacted interference-graph slots and independent binary section/function/code-framing/import/memory/data validation.
 - `rt2_symbol_intern_hash_pattern` is skipped on AArch64 (a timing-based self-check under `qemu`), while its deterministic companion `rt2_symbol_intern_hash_safety` runs in every mode.

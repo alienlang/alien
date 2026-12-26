@@ -647,15 +647,6 @@
             (if (eq bg1 bg0) gw-m (put gw-m (xa-air-fn-name f1) (car bg1)))
             (cons f1 acc) (xa-on-cat ev (nth 1 r)) (or chg (not (eq f1 (nth 0 t0))))))))))
 
-;; Join the m4b bucket-mapped unbudgeted R2-post results (`sub-out`, `sub-ev`) with ledger-aware runs of the budgeted
-;; callers of split `sp` (parallel for `>= 8`); returns `(list fns ev gw-m)` with bucket events ahead of budgeted ones.
-(def- xa-air-twin-r2p-join (fns0 sp sub-out sub-ev gw-m)
-  (let* ((tv (car sp))
-         (bt (xa-air-list-to-vec (xa-air-twin-r2p-pick tv 0 (vec-len tv) t nil)))
-         (nb (vec-len bt))
-         (rv (if (fx< nb 8) (xa-air-twin-r2p-seq-run bt 0 nb nil) (pmap-vec xa-air-twin-r2p-task bt))))
-    (xa-air-twin-r2p-weave fns0 tv 0 (vec-len tv) sub-out rv 0 gw-m nil sub-ev nil)))
-
 ;;; ----------------------------------------------------------------------------
 ;;; Section 2: Component A2b -- Sound Post-Round Dead-Callee Pruning
 ;;; ----------------------------------------------------------------------------
@@ -997,9 +988,9 @@
   (if (fx>= i n)
     (list ucnt irefs cm)
     (let* ((ins (vec-ref is i))
-           (op (str (xa-air-inst-op ins)))
-           (as (xa-air-inst-args ins))
-           (ds (xa-air-inst-dsts ins))
+           (op (let ((o0 (vec-ref ins 2))) (if (stringp o0) o0 (str o0))))
+           (as (vec-ref ins 3))
+           (ds (vec-ref ins 1))
            (u1 (xa-air-hi-count-ops as ucnt))
            (ir1 (xa-air-h2l-mark-inst-blkrefs as irefs))
            (cm1 (if (and (or (equal op "h.refine") (equal op "l.copy"))
@@ -1044,8 +1035,8 @@
                     (equal (xa-air-v-op-arg1 (car jargs)) vnm))
                (cons bok-nm t))
               ((fx= ni 1)
-               (let* ((ins (vec-ref is 0)) (op (str (xa-air-inst-op ins)))
-                      (as (xa-air-inst-args ins)) (ds (xa-air-inst-dsts ins))
+               (let* ((ins (vec-ref is 0)) (op (let ((o0 (vec-ref ins 2))) (if (stringp o0) o0 (str o0))))
+                      (as (vec-ref ins 3)) (ds (vec-ref ins 1))
                       (f1 (if (and (fx= (xa-list-len as) 2) (eq (xa-air-v-op-tag (nth 1 as)) 'imm-fact))
                             (xa-air-v-op-arg1 (nth 1 as)) nil))
                       (fok (if want-fix-p (equal f1 "fix") (equal f1 '("kind" "bigint")))))
@@ -1295,8 +1286,8 @@
   (if (fx>= b nb)
     (list cands rdeps wl)
     (let* ((blk (vec-ref blocks b))
-           (ps (xa-air-blk-params blk))
-           (edges (get emap (xa-air-blk-name blk)))
+           (ps (vec-ref blk 3))
+           (edges (get emap (vec-ref blk 2)))
            (r (if (and (pairp ps) (pairp edges))
                 (xa-air-hi-bp-edges edges ps iset cm cands rdeps wl)
                 (list cands rdeps wl))))

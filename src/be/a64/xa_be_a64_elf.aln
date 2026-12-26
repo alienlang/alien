@@ -34,8 +34,8 @@
 (def- xa-be-a64-peep-live-prep (rev-blks lbl-m trap-live call-use-m acc)
   (if (null rev-blks)
     (reverse acc)
-    (let* ((blk (car rev-blks)) (bid (nth 0 blk)) (bu (nth 2 blk)) (nkill (fxxor 536870911 (nth 3 blk)))
-           (succ-lbls (nth 4 blk)) (exit-live (nth 5 blk)) (ft-bid (if (nth 6 blk) (fx+ bid 1) -1))
+    (let* ((blk (car rev-blks)) (bid (car blk)) (b2 (cddr blk)) (bu (car b2)) (b3 (cdr b2)) (nkill (fxxor 536870911 (car b3)))
+           (b4 (cdr b3)) (succ-lbls (car b4)) (b5 (cdr b4)) (exit-live (car b5)) (ft-bid (if (cadr b5) (fx+ bid 1) -1))
            (sl (if (null succ-lbls) nil (car succ-lbls))) (tbid0 (if (null sl) nil (get lbl-m sl)))
            (tgt-bid (if (null tbid0) -1 tbid0))
            (const-out
@@ -71,8 +71,8 @@
 (def- xa-be-a64-peep-live-prep-vec (rev-blks lbl-m (trap-live i64) call-use-m (sv !i64-vec) (pos i64))
   (if (null rev-blks)
     (cons pos sv)
-    (let* ((blk (car rev-blks)) (bid (nth 0 blk)) (bu (nth 2 blk)) (nkill (fxxor 536870911 (nth 3 blk)))
-           (succ-lbls (nth 4 blk)) (exit-live (nth 5 blk)) (ft-bid (if (nth 6 blk) (fx+ bid 1) -1))
+    (let* ((blk (car rev-blks)) (bid (car blk)) (b2 (cddr blk)) (bu (car b2)) (b3 (cdr b2)) (nkill (fxxor 536870911 (car b3)))
+           (b4 (cdr b3)) (succ-lbls (car b4)) (b5 (cdr b4)) (exit-live (car b5)) (ft-bid (if (cadr b5) (fx+ bid 1) -1))
            (sl (if (null succ-lbls) nil (car succ-lbls))) (tbid0 (if (null sl) nil (get lbl-m sl)))
            (tgt-bid (if (null tbid0) -1 tbid0))
            (const-out
@@ -878,12 +878,13 @@
   (if (null rev-blks)
     acc
     (let* ((blk (car rev-blks))
-           (bid (nth 0 blk))
-           (rins (nth 1 blk))
-           (lout (xa-be-a64-peep-blk-live-out (nth 4 blk) (nth 5 blk) (nth 6 blk) (fx+ bid 1) lbl-m lin-m trap-live call-use-m))
-           (ft-fdead (if (and (nth 6 blk) (pairp rins) (eq (car (car rins)) 'bcond))
+           (bid (car blk))
+           (rins (cadr blk))
+           (b4 (cddr (cddr blk))) (ft (car (cddr b4)))
+           (lout (xa-be-a64-peep-blk-live-out (car b4) (cadr b4) ft (fx+ bid 1) lbl-m lin-m trap-live call-use-m))
+           (ft-fdead (if (and ft (pairp rins) (eq (car (car rins)) 'bcond))
                        (xa-be-a64-peep-flags-dead-next-p acc flag-m 16)
-                       (not (nth 6 blk))))
+                       (not ft)))
            (bout (xa-be-a64-peep-bwd-blk rins lout nil nil bl-use trap-live call-use-m flag-m ft-fdead smin)))
       (xa-be-a64-peep-bwd-all (cdr rev-blks) lbl-m lin-m bl-use trap-live call-use-m flag-m smin (xa-append-fast bout acc)))))
 
@@ -1497,6 +1498,8 @@
     (let* ((ins (car xs)) (op (car ins)) (rest (cdr xs)))
       (cond
         ((and (eq op 'b) (equal (nth 1 ins) hdr) (xa-be-a64-peep-leading-lbl-p rest exit-lbl)) (cons rev-body rest))
+        ((case op ((mov-rr ldur-x movz stur-x add-i cmp-i bcond) t) (else nil))
+         (xa-be-a64-peep-loop-latch rest hdr exit-lbl (fx- fuel 1) (cons ins rev-body)))
         ;; Do not lay out a loop across alignment, inline data, or another function entry.
         ((or (eq op 'align8) (eq op 'align16) (eq op 'align32) (eq op 'zeros) (eq op 'u64-lbl) (eq op 'addr)
              (eq op 'u32) (eq op 'u64) (and (eq op 'lbl) (not (xa-be-x64-peep-local-lbl-p (nth 1 ins)))))

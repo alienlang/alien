@@ -340,6 +340,9 @@
     has-cand
     (let* ((ins (car xs)) (op (car ins)))
       (case op
+        (mov-rr (if (and (equal (nth 2 ins) 29) (not (equal (nth 1 ins) 31))) nil (xa-be-a64-tco-fn-ok-p (cdr xs) sv-m has-cand)))
+        ((ldur-x movz bcond cmp-i) (xa-be-a64-tco-fn-ok-p (cdr xs) sv-m has-cand))
+        ((stur-x str-x) (if (equal (nth 2 ins) 31) nil (xa-be-a64-tco-fn-ok-p (cdr xs) sv-m has-cand)))
         (bl
          (let ((tgt (cadr ins)))
            (if (and (stringp tgt) (xa-be-a64-str-pfx-p tgt "rt_acr_"))
@@ -349,23 +352,21 @@
                                   (or (xa-be-x64-tco-rt-ok-p tgt)
                                       (and (not (null sv-m)) (not (eq sv-m t)) (has sv-m tgt)))))))
                (xa-be-a64-tco-fn-ok-p (cdr xs) sv-m cand)))))
-        ((add-i sub-i add-i12 sub-i12 adds-i subs-i adds-i12 subs-i12)
-         (if (equal (nth 2 ins) 29) nil (xa-be-a64-tco-fn-ok-p (cdr xs) sv-m has-cand)))
-        ((add-r sub-r adds-r subs-r add-ext sub-ext
-          add-r-lsl add-r-lsr add-r-asr sub-r-lsl sub-r-lsr sub-r-asr
-          ldr-rx ldr-rw ldrsw-rx ldr-rh ldrsh-rx ldr-rb ldrsb-rx ldr-rd ldr-rs ldr-rq
-          str-rx str-rw str-rh str-rb str-rd str-rs str-rq adc)
+        ((add-i sub-i) (if (equal (nth 2 ins) 29) nil (xa-be-a64-tco-fn-ok-p (cdr xs) sv-m has-cand)))
+        ((lbl and-bm ldp-off cmp-r ubfm ldr-x sbfm b tst-bm csel) (xa-be-a64-tco-fn-ok-p (cdr xs) sv-m has-cand))
+        ((add-r sub-r)
          (if (or (equal (nth 2 ins) 29) (equal (nth 3 ins) 29) (equal (nth 2 ins) 31) (equal (nth 3 ins) 31))
            nil
            (xa-be-a64-tco-fn-ok-p (cdr xs) sv-m has-cand)))
-        (mov-rr
-         (if (and (equal (nth 2 ins) 29) (not (equal (nth 1 ins) 31)))
+        ((stp-off stp-q-off stp-d-off) (if (equal (nth 3 ins) 31) nil (xa-be-a64-tco-fn-ok-p (cdr xs) sv-m has-cand)))
+        ((add-i12 subs-i adds-i sub-i12 adds-i12 subs-i12) (if (equal (nth 2 ins) 29) nil (xa-be-a64-tco-fn-ok-p (cdr xs) sv-m has-cand)))
+        ((add-r-lsl ldr-rb ldr-rx ldr-rw str-rb str-rx add-r-asr str-rw sub-r-lsl add-r-lsr ldrsb-rx sub-r-lsr ldr-rq str-rq ldrsw-rx
+          ldr-rh str-rh subs-r sub-r-asr ldrsh-rx ldr-rd adds-r add-ext sub-ext ldr-rs str-rd str-rs adc)
+         (if (or (equal (nth 2 ins) 29) (equal (nth 3 ins) 29) (equal (nth 2 ins) 31) (equal (nth 3 ins) 31))
            nil
            (xa-be-a64-tco-fn-ok-p (cdr xs) sv-m has-cand)))
-        ((str-x stur-x str-w stur-w str-h stur-h str-b stur-b str-d stur-d str-s stur-s str-q stur-q)
+        ((stur-q stur-b stur-w str-b stur-h str-w str-h str-d stur-d str-s stur-s str-q)
          (if (equal (nth 2 ins) 31) nil (xa-be-a64-tco-fn-ok-p (cdr xs) sv-m has-cand)))
-        ((stp-off stp-d-off stp-q-off)
-         (if (equal (nth 3 ins) 31) nil (xa-be-a64-tco-fn-ok-p (cdr xs) sv-m has-cand)))
         (else (xa-be-a64-tco-fn-ok-p (cdr xs) sv-m has-cand))))))
 
 ;; Parse a canonical framed epilogue `[optional str xzr,[x28,#224]]; 0..8 cs restores; mov sp,x29; ldp x29,x30; ret`

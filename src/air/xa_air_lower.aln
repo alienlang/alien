@@ -164,17 +164,6 @@
 (def- xa-air-l-st-with-cold ((st vec) ncold)
   (vec (vec-ref st 0) (vec-ref st 1) (vec-ref st 2) (vec-ref st 3) ncold))
 
-;; Reset per-function lowering state (blocks, counters, caps, mutables) while preserving module-wide data
-;; and lifted lambdas.
-(def- xa-air-l-st-reset-fn (st fname arity retcnt used fn-caps ret-guards self-tgt pguards)
-  (let ((c (vec-ref st 4)))
-    (vec 0 nil nil nil
-      (vec fname arity retcnt
-        (vec-ref c 3) (vec-ref c 4) (vec-ref c 5) (vec-ref c 6)
-        0 used nil 0 nil 0 fn-caps ret-guards (cons self-tgt pguards)
-        (vec-ref c 16) (vec-ref c 17) (vec-ref c 18) (vec-ref c 19)
-        (vec-ref c 20) nil (map) 0 (vec-ref c 24) nil nil nil))))
-
 ;; Reset per-function lowering state and set `is-main`, `setq-names`, `root-fn`, and `dbg` in one allocation.
 (def xa-air-l-st-reset-fn-full (st fname arity retcnt used fn-caps ret-guards self-tgt pguards is-main sq root dbg)
   (let ((c (vec-ref st 4)))

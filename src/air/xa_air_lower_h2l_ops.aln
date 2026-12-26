@@ -2955,7 +2955,7 @@
 ;; Instruction scan for `xa-air-opt-h-u8f-has-p` (zero string allocation per instruction).
 (def- xa-air-opt-h-u8f-has-iv (iv (i i64) (n i64))
   (if (fx>= i n) nil
-    (let* ((ins (vec-ref iv i)) (op (xa-air-inst-op ins)) (as (xa-air-inst-args ins)))
+    (let* ((ins (vec-ref iv i)) (op (vec-ref ins 2)) (as (vec-ref ins 3)))
       (if (and (or (eq op 'call.rt) (equal op "call.rt")) (pairp as)
                (eq (xa-air-v-op-tag (car as)) 'imm-sym)
                (let ((rn (xa-air-v-op-arg1 (car as)))) (or (eq rn 'rt_b_u8_vec_make) (equal rn "rt_b_u8_vec_make"))))

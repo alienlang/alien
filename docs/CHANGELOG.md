@@ -6,6 +6,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- **Faster compiles, same output:** The compiler executes about 7% fewer branches on the WebP-only AArch64 library and
+  about 6% fewer on the leaf C-ABI library, with byte-identical objects. AArch64 opcode dispatch now tests the most frequent opcodes
+  first, branch-tail deduplication rejects functions without a repeated tail in one scan, `ldp`/`stp` pairing skips its
+  frame analysis when no adjacent pair exists, and leaf interval analysis does one lookup per map read.
 - The ML runtime's `guard` and `dlopen` suites now check what a `fork()` child does with inherited locks, counts, tables and
   registries, and which libraries stay mapped after `dlclose`. They catch 31 planted faults that they missed before.
 - Extended the clean-room Lean 4.36.0 x86-64 translation validation model to 108 Tier-1 opcodes by adding

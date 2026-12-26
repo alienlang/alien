@@ -48,8 +48,6 @@
     (let* ((sc (if (null sc0) (xa-be-x64-pp-r2-scan ir 0 nil nil (map) (map) (map) (map) (map) nil 0) sc0))
            (bk (nth 6 sc)) (off (if (fx= (map-len bk) 0) 0 (xa-be-x64-rosp-scan (cdr ir) bk t nil 0 (map) (map) (map)))))
       (if (fx= off 0) ir (xa-be-x64-rosp-rw ir off (nth 0 sc) no-mv-ret-p nil)))))
-;; Entry wrapper for `xa-be-x64-pp-ro-spill-r10-cached` without precomputed scan metadata.
-(def- xa-be-x64-pp-ro-spill-r10 (ir no-mv-ret-p) (xa-be-x64-pp-ro-spill-r10-cached ir no-mv-ret-p nil))
 
 ;; `(11 d k)` / `(12 d k)` add-ri/sub-ri arm.
 (def xa-be-x64-peep-arm-11-12 (ins op r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m (edge-cm !map) acc)

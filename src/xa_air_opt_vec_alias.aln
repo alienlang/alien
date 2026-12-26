@@ -880,10 +880,6 @@
   (if (null fns) (reverse acc)
     (xa-air-opt-l-sink-single-use-loop (cdr fns) (cons (xa-air-opt-l-sink-single-use-fn (car fns)) acc))))
 
-;; Module pass: sink intra-block single-use pure scalar ops to their sole use to eliminate loop register spills.
-(def- xa-air-opt-l-sink-single-use-fns (fns)
-  (xa-air-opt-l-sink-single-use-loop fns nil))
-
 ;;; ============================================================================
 ;;; 3. Fast O(N) Pre-Filters & O(deg_in) Stride-Shift Helpers for Round-2 Passes
 ;;; ============================================================================
@@ -1010,7 +1006,6 @@
                          (let ((rs (xa-air-r2h-shl3-blks b1 0 nb1 cx1 (xa-air-fn-valtbl f1) (map) nil nil)))
                            (if (not (cdr rs)) f1 (xa-air-opt-l-cfg-simp-dce (xa-air-opt-rebuild-fn f1 (car rs))))))))
               (if (eq f2 f1) f2 (xa-air-opt-r5-sink-cold-use-fn f2)))))))))
-(def- xa-air-opt-r2h-i32-shl3-fn (fn) (xa-air-opt-r2h-i32-shl3-pri fn nil nil nil nil))
 
 ;; Fast O(N) zero-alloc pre-check for `r2hb`: bit 1 = has `l.ult`, bit 2 = has `(l.load _ _ 3)` (vec length load).
 (def- xa-air-r2hb-cand-iv ((iv vec) (i i64) (n i64) (m i64)) -> i64

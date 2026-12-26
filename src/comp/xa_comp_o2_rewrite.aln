@@ -1774,7 +1774,7 @@
 ;; Collect single-dst defs across all blocks into linear `!map` `def-m`.
 (def- xa-air-r1-defm-insts ((insts vec) (i i64) (n i64) (def-m !map)) -> !map
   (if (fx>= i n) def-m
-    (let* ((ins (vec-ref insts i)) (ds (xa-air-inst-dsts ins)))
+    (let* ((ins (vec-ref insts i)) (ds (vec-ref ins 1)))
       (xa-air-r1-defm-insts insts (fx+ i 1) n
         (if (and (pairp ds) (null (cdr ds))) (put def-m (xa-air-v-dst-name (car ds)) ins) def-m)))))
 
@@ -1938,9 +1938,9 @@
   (if (fx>= i n)
     (cons t bmap)
     (let* ((ins (vec-ref insts i))
-           (op (str (xa-air-inst-op ins)))
-           (ds (xa-air-inst-dsts ins))
-           (as (xa-air-inst-args ins)))
+           (op (let ((o0 (vec-ref ins 2))) (if (stringp o0) o0 (str o0))))
+           (ds (vec-ref ins 1))
+           (as (vec-ref ins 3)))
       (cond
         ((and (equal op "l.val.bits") (pairp ds) (null (cdr ds)) (fx= (xa-list-len as) 1)
               (eq (xa-air-v-op-tag (nth 0 as)) 'var) (equal (xa-air-v-op-arg1 (nth 0 as)) pnm))
@@ -2524,8 +2524,8 @@
 ;; Find first multi-use `(v, s, db)` where `v` is `l.add`/`l.sub` with `m8(v)`, `sw(v) <= 62`, `s = (l.sar v 3)` in `db`.
 (def- xa-air-r1-ut-find-insts ((insts vec) (i i64) (n i64) (b i64) blocks (nb i64) def-m sw-m m8-m ucnt idom)
   (if (fx>= i n) nil
-    (let* ((ins (vec-ref insts i)) (ds (xa-air-inst-dsts ins)) (as (xa-air-inst-args ins)))
-      (if (not (and (equal (str (xa-air-inst-op ins)) "l.sar") (pairp ds) (null (cdr ds)) (fx= (xa-list-len as) 2)
+    (let* ((ins (vec-ref insts i)) (ds (vec-ref ins 1)) (as (vec-ref ins 3)))
+      (if (not (and (equal (str (vec-ref ins 2)) "l.sar") (pairp ds) (null (cdr ds)) (fx= (xa-list-len as) 2)
                     (eq (xa-air-v-op-tag (nth 0 as)) 'var) (eq (xa-air-v-op-tag (nth 1 as)) 'imm-i)
                     (equal (xa-air-v-op-arg1 (nth 1 as)) 3)))
         (xa-air-r1-ut-find-insts insts (fx+ i 1) n b blocks nb def-m sw-m m8-m ucnt idom)

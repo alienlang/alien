@@ -2790,7 +2790,7 @@
 ;; Zero-alloc 3-bit mask scan (`1=len-load`, `2=var-sub or shr/ipa-sar3`, `4=span/ult-cmp`) over one block `iv`.
 (def- xa-air-r2rb-iv-gate ((iv vec) (i i64) (n i64) vt has-ipa (m i64)) -> i64
   (if (or (fx>= i n) (fx= m 7)) m
-    (let* ((ins (vec-ref iv i)) (op0 (xa-air-inst-op ins)) (as (xa-air-inst-args ins))
+    (let* ((ins (vec-ref iv i)) (op0 (vec-ref ins 2)) (as (vec-ref ins 3))
            (b (cond ((and (if (stringp op0) (and (fx= (len op0) 6) (equal op0 "l.load")) (eq op0 '|l.load|))
                           (xa-air-opt-licm-vec-len-args-p as vt)) 1)
                     ((and (if (stringp op0) (and (fx= (len op0) 5) (equal op0 "l.sub")) (eq op0 '|l.sub|))

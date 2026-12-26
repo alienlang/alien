@@ -2061,23 +2061,6 @@
     (let ((d (fx- (byte s i) 48)))
       (if (or (fx< d 0) (fx> d 9)) -1
         (let ((nv (fx+ (fx* acc 10) d))) (if (fx>= nv lim) -1 (xa-air-opt-dce-digits s (fx+ i 1) n nv lim)))))))
-;; Parse positive/zero decimal suffix `nm[i..n)` in `[0, lim)` with `base` offset (rejecting leading zeros), else `-1`.
-(def- xa-air-opt-dce-vslot-at ((nm str) (i i64) (n i64) (lim i64) (base i64)) -> i64
-  (let ((d0 (fx- (byte nm i) 48)))
-    (cond ((or (fx< d0 0) (fx> d0 9)) -1) ((fx= d0 0) (if (fx= (fx+ i 1) n) base -1))
-          (t (let ((r (xa-air-opt-dce-digits nm (fx+ i 1) n d0 lim))) (if (fx< r 0) -1 (fx+ r base)))))))
-;; Injective 16K-bit slot: `l_<0..10239>`, `v<0..2047>`, `_r<0..2047>`, `c<0..1023>`, `r<0..1023>`, else `-1`.
-(def- xa-air-opt-dce-vslot (nm) -> i64
-  (if (not (stringp nm)) -1
-    (let ((n (len nm)))
-      (if (fx< n 2) -1
-        (case (byte nm 0)
-          (108 (if (and (fx>= n 3) (fx<= n 7) (fx= (byte nm 1) 95)) (xa-air-opt-dce-vslot-at nm 2 n 10240 0) -1))
-          (118 (if (fx<= n 5) (xa-air-opt-dce-vslot-at nm 1 n 2048 10240) -1))
-          (95 (if (and (fx>= n 3) (fx<= n 6) (fx= (byte nm 1) 114)) (xa-air-opt-dce-vslot-at nm 2 n 2048 12288) -1))
-          (99 (if (fx<= n 5) (xa-air-opt-dce-vslot-at nm 1 n 1024 14336) -1))
-          (114 (if (fx<= n 5) (xa-air-opt-dce-vslot-at nm 1 n 1024 15360) -1))
-          (else -1))))))
 ;; True when `blocks` has identical block IDs (`bid == b`), pointer-equal names as `old-blks`, and `obi[name] == b` (`0..nb-1`).
 (def xa-air-opt-same-blkidx-p ((old-blks vec) (blocks vec) obi (b i64) (nb i64)) -> bool
   (if (fx>= b nb) t

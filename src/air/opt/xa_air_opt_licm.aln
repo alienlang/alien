@@ -102,8 +102,10 @@
       ((or (< n -4294967296) (> n 4294967296)) nil) (t (not (fx= (fxand n mask) 0))))))
 ;; True when an item list (attributes, facts) contains a bare or keyed entry named `key`.
 (def xa-air-opt-licm-tag-p (items key)
-  (cond ((not (pairp items)) nil) ((equal (str (if (pairp (car items)) (car (car items)) (car items))) key) t)
-    (t (xa-air-opt-licm-tag-p (cdr items) key))))
+  (if (not (pairp items)) nil
+    (let* ((it (car items)) (h (if (pairp it) (car it) it)))
+      (if (if (stringp h) (and (fx= (len h) (len key)) (equal h key)) (equal (str h) key)) t
+        (xa-air-opt-licm-tag-p (cdr items) key)))))
 ;; Fact list of an SSA value from the value table, or nil.
 (def xa-air-opt-licm-facts-of (vn valtbl)
   (let ((e (if (null valtbl) nil (get valtbl vn)))) (if (pairp e) (nth 2 e) nil)))
@@ -149,7 +151,7 @@
 ;; Cheap necessary condition for a natural loop: some terminator edge retreats in block order (zero allocations).
 (def xa-air-opt-licm-has-retreat-p ((blocks vec) (b i64) (nb i64) blkidx)
   (if (or (fx>= b nb) (null blkidx)) nil
-    (let* ((blk (vec-ref blocks b)) (tm (if (vecp blk) (vec-ref blk 5) (xa-air-blk-term blk))))
+    (let* ((blk (vec-ref blocks b)) (tm (vec-ref blk 5)))
       (if (and (not (null tm))
                (xa-air-opt-licm-ops-retreat-p (if (vecp tm) (vec-ref tm 2) (xa-air-term-args tm)) b blkidx
                  (if (fx< (fx+ b 1) nb) (xa-air-blk-name (vec-ref blocks (fx+ b 1))) 0)))
@@ -300,13 +302,10 @@
 ;;; ============================================================================
 ;;; 4. Candidate Selection
 ;;; ============================================================================
-;; Loop context: (vec body hoist-overrides param-subst valtbl blocks sp mem jump-p merged blkidx call hot-call), where
-;; `merged` maps every hoisted duplicate merged so far (section 6b) to the operand of the copy that replaced it, `call`
-;; marks a loop with any call and `hot-call` one with a call outside its `cold` blocks.
 ;; Loop context: (vec body hoist-overrides param-subst valtbl blocks sp mem jump-p merged blkidx call hot-call cstr-cx vl-ok wmask tcfg fpu-bar o2-only)
-;; `cstr-cx` (12), raw-header-safe `vl-ok` (13: 0 off, 1 `-Os`, 2 `-O2`), `wmask` (14), `tcfg` (15), `fpu-bar` (16), `o2-only` (17).
-(def- xa-air-opt-licm-mk-cx-ex (body ovr ps valtbl blocks sp mem jump-p merged blkidx call hot-call cstr-cx vl-ok wmask tcfg)
-  (vec body ovr ps valtbl blocks sp mem jump-p merged blkidx call hot-call cstr-cx vl-ok wmask tcfg nil nil))
+;; `merged` maps every hoisted duplicate merged so far (section 6b) to the operand of the copy that replaced it, `call` marks a loop
+;; with any call and `hot-call` one with a call outside its `cold` blocks. `cstr-cx` (12), raw-header-safe `vl-ok` (13: 0 off, 1 `-Os`,
+;; 2 `-O2`), `wmask` (14), `tcfg` (15), `fpu-bar` (16), `o2-only` (17).
 (def- xa-air-opt-licm-mk-cx-fpu (body ovr ps valtbl blocks sp mem jump-p merged blkidx call hot-call cstr-cx vl-ok wmask tcfg fpu-bar o2-only)
   (vec body ovr ps valtbl blocks sp mem jump-p merged blkidx call hot-call cstr-cx vl-ok wmask tcfg fpu-bar o2-only))
 (def- xa-air-opt-licm-cx-fpu-bar-p ((cx vec)) -> bool
@@ -814,7 +813,7 @@
 (def xa-air-opt-licm-blks-hcase-p ((blocks vec) (b i64) (nb i64)) -> bool
   (cond
     ((fx>= b nb) nil)
-    ((let ((is (xa-air-blk-insts (vec-ref blocks b)))) (xa-air-opt-insts-has-hcase-p is 0 (vec-len is))) t)
+    ((let ((is (vec-ref (vec-ref blocks b) 4))) (xa-air-opt-insts-has-hcase-p is 0 (vec-len is))) t)
     (t (xa-air-opt-licm-blks-hcase-p blocks (fx+ b 1) nb))))
 ;; Public AIR-L LICM entry point with optional opt-notes (`on-p`).
 (def xa-air-opt-licm-fn-on (fn on-p)

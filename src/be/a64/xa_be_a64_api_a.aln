@@ -14,6 +14,7 @@
     cur
     (let ((op (car ins)))
       (cond
+        ((case op ((mov-rr movz lbl b bcond bl cmp-i cmp-r cbz cbnz ldr-x str-x add-i) t) (else nil)) cur)
         ((or (eq op 'ldur-x) (eq op 'stur-x) (eq op 'ldur-w) (eq op 'stur-w) (eq op 'ldursw-x)
              (eq op 'ldur-h) (eq op 'stur-h) (eq op 'ldursh-x) (eq op 'ldur-b) (eq op 'stur-b)
              (eq op 'ldursb-x) (eq op 'ldur-d) (eq op 'stur-d) (eq op 'ldur-s) (eq op 'stur-s)
@@ -118,44 +119,50 @@
     (cons used-m cands)
     (let* ((ins (car xs)) (op (car ins)))
       (case op
-        ((ldur-x ldur-w ldursw-x ldur-h ldursh-x ldur-b ldursb-x ldur-d ldur-s)
+        (mov-rr (if (and (equal (nth 2 ins) 29) (not (equal (nth 1 ins) 31))) 'bail (xa-be-a64-dss-scan (cdr xs) gc-floor safe-slot-min used-m cands)))
+        (ldur-x
          (if (equal (nth 2 ins) 29)
            (let ((off (nth 3 ins)))
              (xa-be-a64-dss-scan (cdr xs) gc-floor safe-slot-min (put (put used-m off t) (fxand off -8) t) cands))
+           (xa-be-a64-dss-scan (cdr xs) gc-floor safe-slot-min used-m cands)))
+        ((movz bcond cmp-i) (xa-be-a64-dss-scan (cdr xs) gc-floor safe-slot-min used-m cands))
+        ((add-i sub-i) (if (equal (nth 2 ins) 29) 'bail (xa-be-a64-dss-scan (cdr xs) gc-floor safe-slot-min used-m cands)))
+        ((lbl and-bm bl cmp-r stp-off str-x ubfm ldr-x sbfm b tst-bm csel) (xa-be-a64-dss-scan (cdr xs) gc-floor safe-slot-min used-m cands))
+        ((ldp-off ldp-d-off)
+         (if (equal (nth 3 ins) 29)
+           (let ((off (fx* (nth 4 ins) 8)))
+             (xa-be-a64-dss-scan (cdr xs) gc-floor safe-slot-min (put (put used-m off t) (fx+ off 8) t) cands))
+           (xa-be-a64-dss-scan (cdr xs) gc-floor safe-slot-min used-m cands)))
+        ((add-r sub-r) (if (or (equal (nth 2 ins) 29) (equal (nth 3 ins) 29)) 'bail (xa-be-a64-dss-scan (cdr xs) gc-floor safe-slot-min used-m cands)))
+        ((stur-x stur-b stur-w stur-h stur-d stur-s)
+         (if (and (equal (nth 2 ins) 29) (fx< (nth 3 ins) gc-floor) (fx>= (nth 3 ins) safe-slot-min))
+           (xa-be-a64-dss-scan (cdr xs) gc-floor safe-slot-min used-m (cons (nth 3 ins) cands))
            (xa-be-a64-dss-scan (cdr xs) gc-floor safe-slot-min used-m cands)))
         (ldur-q
          (if (equal (nth 2 ins) 29)
            (let ((off (nth 3 ins)))
              (xa-be-a64-dss-scan (cdr xs) gc-floor safe-slot-min (put (put used-m off t) (fx+ off 8) t) cands))
            (xa-be-a64-dss-scan (cdr xs) gc-floor safe-slot-min used-m cands)))
-        ((ldp-off ldp-d-off)
-         (if (equal (nth 3 ins) 29)
-           (let ((off (fx* (nth 4 ins) 8)))
-             (xa-be-a64-dss-scan (cdr xs) gc-floor safe-slot-min (put (put used-m off t) (fx+ off 8) t) cands))
+        (stur-q
+         (if (and (equal (nth 2 ins) 29) (fx< (fx+ (nth 3 ins) 8) gc-floor) (fx>= (nth 3 ins) safe-slot-min))
+           (xa-be-a64-dss-scan (cdr xs) gc-floor safe-slot-min used-m (cons (cons 'q (nth 3 ins)) cands))
            (xa-be-a64-dss-scan (cdr xs) gc-floor safe-slot-min used-m cands)))
+        ((add-i12 subs-i adds-i sub-i12 adds-i12 subs-i12)
+         (if (equal (nth 2 ins) 29) 'bail (xa-be-a64-dss-scan (cdr xs) gc-floor safe-slot-min used-m cands)))
+        ((add-r-lsl ldr-rb ldr-rx ldr-rw str-rb str-rx add-r-asr str-rw sub-r-lsl add-r-lsr ldrsb-rx sub-r-lsr ldr-rq str-rq ldrsw-rx
+          ldr-rh str-rh subs-r sub-r-asr ldrsh-rx ldr-rd adds-r add-ext sub-ext ldr-rs str-rd str-rs adc)
+         (if (or (equal (nth 2 ins) 29) (equal (nth 3 ins) 29)) 'bail (xa-be-a64-dss-scan (cdr xs) gc-floor safe-slot-min used-m cands)))
         (ldp-q-off
          (if (equal (nth 3 ins) 29)
            (let ((off (fx* (nth 4 ins) 16)))
              (xa-be-a64-dss-scan (cdr xs) gc-floor safe-slot-min
                (put (put (put (put used-m off t) (fx+ off 8) t) (fx+ off 16) t) (fx+ off 24) t) cands))
            (xa-be-a64-dss-scan (cdr xs) gc-floor safe-slot-min used-m cands)))
-        ((stur-x stur-w stur-h stur-b stur-d stur-s)
-         (if (and (equal (nth 2 ins) 29) (fx< (nth 3 ins) gc-floor) (fx>= (nth 3 ins) safe-slot-min))
-           (xa-be-a64-dss-scan (cdr xs) gc-floor safe-slot-min used-m (cons (nth 3 ins) cands))
+        ((ldur-b ldur-w ldursb-x ldursw-x ldur-h ldur-d ldursh-x ldur-s)
+         (if (equal (nth 2 ins) 29)
+           (let ((off (nth 3 ins)))
+             (xa-be-a64-dss-scan (cdr xs) gc-floor safe-slot-min (put (put used-m off t) (fxand off -8) t) cands))
            (xa-be-a64-dss-scan (cdr xs) gc-floor safe-slot-min used-m cands)))
-        (stur-q
-         (if (and (equal (nth 2 ins) 29) (fx< (fx+ (nth 3 ins) 8) gc-floor) (fx>= (nth 3 ins) safe-slot-min))
-           (xa-be-a64-dss-scan (cdr xs) gc-floor safe-slot-min used-m (cons (cons 'q (nth 3 ins)) cands))
-           (xa-be-a64-dss-scan (cdr xs) gc-floor safe-slot-min used-m cands)))
-        ((add-i sub-i add-i12 sub-i12 adds-i subs-i adds-i12 subs-i12)
-         (if (equal (nth 2 ins) 29) 'bail (xa-be-a64-dss-scan (cdr xs) gc-floor safe-slot-min used-m cands)))
-        ((add-r sub-r adds-r subs-r add-ext sub-ext
-          add-r-lsl add-r-lsr add-r-asr sub-r-lsl sub-r-lsr sub-r-asr
-          ldr-rx ldr-rw ldrsw-rx ldr-rh ldrsh-rx ldr-rb ldrsb-rx ldr-rd ldr-rs ldr-rq
-          str-rx str-rw str-rh str-rb str-rd str-rs str-rq adc)
-         (if (or (equal (nth 2 ins) 29) (equal (nth 3 ins) 29)) 'bail (xa-be-a64-dss-scan (cdr xs) gc-floor safe-slot-min used-m cands)))
-        (mov-rr
-         (if (and (equal (nth 2 ins) 29) (not (equal (nth 1 ins) 31))) 'bail (xa-be-a64-dss-scan (cdr xs) gc-floor safe-slot-min used-m cands)))
         (else (xa-be-a64-dss-scan (cdr xs) gc-floor safe-slot-min used-m cands))))))
 
 ;; Check whether any candidate non-GC store offset recorded by `dss-scan` is absent from `used-m`.
@@ -218,44 +225,28 @@
 ;; Verify `op` is handled by `xa-be-a64-rcs-subst-ins` so remapping never misses a GPR operand.
 (def xa-be-a64-rcs-known-op-p (op)
   (case op
-    ((ldur-x mov-rr ldr-x stur-x str-x movz add-i sub-i lbl b bcond cmp-i cmp-r bl cbz cbnz
-      stp-off ldp-off ret and-bm ubfm sbfm adr-lbl adr-ldr-x add-r sub-r orr-bm eor-bm
-      ldr-w ldur-w str-w stur-w ldr-b ldur-b str-b stur-b cset csel tbz tbnz tst-bm tst-r
-      movk movn b-far bcond-far stp-pre ldp-post adr-str-x adds-i subs-i and-r orr-r eor-r mul
-      add-i12 sub-i12 adr-lbl-add add-r-lsl sub-r-lsl ldr-rx
-      blr br nop brk dmb-oshld dmb-osh dmb-ishld dmb-ish dsb-ish dsb-ishst dsb-sy isb wfi yield clrex
-      mvn-r mvn-w neg-r clz rbit rev rev32 ror-i32 ror-i64
-      adds-i12 subs-i12
-      adds-r subs-r add-ext sub-ext
-      add-r-lsr add-r-asr sub-r-lsr sub-r-asr
-      bic-r orn-r
-      and-r-lsl and-r-lsr and-r-asr orr-r-lsl orr-r-lsr orr-r-asr eor-r-lsl eor-r-lsr eor-r-asr
-      and-bm0 orr-bm0 eor-bm0
-      smulh umulh sdiv udiv udiv32 madd msub lslv lsrv asrv rorv rorv32
-      cmn-i cmp-i12 cmn-i12 ccmp-i cmp-sp cmp-r-asr63 cmp-r-lsl cmp-r-lsr cmp-r-asr
-      tst-bm0 tst-r-lsl tst-r-lsr tst-r-asr
-      cbz-far cbnz-far tbz-far tbnz-far
-      csinc csinv csneg
-      ldrsw-x ldursw-x ldr-h ldur-h ldrsh-x ldursh-x ldrsb-x ldursb-x
-      str-h stur-h
-      ldr-rw ldrsw-rx ldr-rh ldrsh-rx ldr-rb ldrsb-rx str-rx str-rw str-rh str-rb
-      ldr-d ldur-d ldr-s ldur-s ldr-q ldur-q str-d stur-d str-s stur-s str-q stur-q
-      ldr-rd ldr-rs ldr-rq str-rd str-rs str-rq
-      stp-d-off ldp-d-off stp-q-off ldp-q-off
-      ldar-x stlr-x ldar-w stlr-w ldar-h stlr-h ldar-b stlr-b
-      ldaxr-x stlxr-x ldaxr-w stlxr-w ldaxr-h stlxr-h ldaxr-b stlxr-b
-      casal-x casal-w casal-h casal-b ldaddal-x ldaddal-w ldaddal-h ldaddal-b
-      swpal-x swpal-w swpal-h swpal-b ldsetal-x ldsetal-w ldclral-x ldclral-w
-      fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d frintm-d frintp-d frintz-d fmadd-d fmsub-d fcmp-d fcmp-d0 fcsel-d fmov-dd fmov-dx fmov-xd scvtf-dx fcvtzs-xd
-      fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fmadd-s fmsub-s fcmp-s fcmp-s0 fcsel-s fmov-ss fmov-sx fmov-xs fcvt-ds fcvt-sd
-      fcvt-sh fcvt-hs v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-ins-b1-8
-      cnt-8b addv-8b v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d v-dup-s v-dup-d v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2 fmov-di fmov-si
-      v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fmul-d2e v-fmul-s4e v-fmul-s2e v-fdiv v-fsqrt v-fmla v-fmls v-fcmeq v-fcmgt v-orr v-and
-      v-eor v-bsl v-rev32 v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha1h v-sha1su1 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1 crc32cb crc32ch crc32cw crc32cx
-      v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-addp-s4 v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-sdot-s4 v-zip1-d v-zip2-d v-tbl1-16b
-      v-ushr v-usra v-sshr v-shl v-addv v-sminv v-smaxv v-dup-gpr v-dup-elt
-      v-umov-b v-umov-h v-umov-s v-umov-d v-smov-b v-smov-h v-smov-s adc)
-     t)
+    ((mov-rr ldur-x movz bcond cmp-i stur-x lbl and-bm) t)
+    ((add-i bl ldp-off cmp-r stp-off str-x ubfm ldr-x sbfm sub-i add-r b tst-bm csel ldp-post movk sub-r) t)
+    ((stp-pre orr-r cmp-sp cbz adr-ldr-x mul add-r-lsl cbnz cset orr-r-lsl add-i12 adr-lbl-add ret movn ldr-rb brk cmp-r-asr orr-bm lslv
+      ldr-rx and-r ldr-rw madd subs-i tbnz ccmp-i stp-q-off asrv cmp-i12 ldur-q stur-q adr-lbl str-rb tbz lsrv cmp-r-lsl str-rx add-r-asr
+      v-dup-gpr eor-r stlr-x str-rw msub adds-i ldar-x cmn-i udiv stur-b ldur-b neg-r csinc and-r-lsr sdiv ldur-w eor-bm sub-i12 stur-w
+      and-r-lsl sub-r-lsl add-r-lsr bic-r cmp-r-lsr ldrsb-rx ldaxr-x stlxr-x orr-bm0 sub-r-lsr ldp-q-off ldr-rq dmb-ish and-r-asr str-rq
+      eor-r-lsl ldrsw-rx ldr-rh str-b ldursb-x stur-h tst-r rev32 v-cmeq clrex csinv csneg isb eor-r-asr cmn-i12 clz ldursw-x str-rh subs-r
+      ldur-h adr-str-x fcmp-d sub-r-asr v-add v-smaxv v-smov-b ldur-d eor-r-lsr ldrsh-rx mvn-r rbit smulh udiv32 ldr-rd ldr-b orr-r-lsr
+      ldursh-x str-w br ldr-q ldr-w b-far bcond-far blr nop dmb-oshld dmb-osh dmb-ishld dsb-ish dsb-ishst dsb-sy wfi yield mvn-w rev ror-i32
+      ror-i64 adds-i12 subs-i12 adds-r add-ext sub-ext orn-r orr-r-asr and-bm0 eor-bm0 umulh rorv rorv32 cmp-r-asr63 tst-bm0 tst-r-lsl
+      tst-r-lsr tst-r-asr cbz-far cbnz-far tbz-far tbnz-far ldrsw-x ldr-h ldrsh-x ldrsb-x str-h ldr-d ldr-s ldur-s str-d stur-d str-s stur-s
+      str-q ldr-rs str-rd str-rs stp-d-off ldp-d-off ldar-w stlr-w ldar-h stlr-h ldar-b stlr-b ldaxr-w stlxr-w ldaxr-h stlxr-h ldaxr-b
+      stlxr-b casal-x casal-w casal-h casal-b ldaddal-x ldaddal-w ldaddal-h ldaddal-b swpal-x swpal-w swpal-h swpal-b ldsetal-x ldsetal-w
+      ldclral-x ldclral-w fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d frintm-d frintp-d frintz-d fmadd-d fmsub-d fcmp-d0 fcsel-d
+      fmov-dd fmov-dx fmov-xd scvtf-dx fcvtzs-xd fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fmadd-s fmsub-s fcmp-s fcmp-s0 fcsel-s
+      fmov-ss fmov-sx fmov-xs fcvt-ds fcvt-sd fcvt-sh fcvt-hs v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-ins-b1-8 cnt-8b addv-8b v-mov
+      v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d v-dup-s v-dup-d v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2 fmov-di fmov-si v-sub v-mul v-mla
+      v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmgt v-fadd v-fsub v-fmul v-fmul-d2e v-fmul-s4e v-fmul-s2e v-fdiv v-fsqrt v-fmla
+      v-fmls v-fcmeq v-fcmgt v-orr v-and v-eor v-bsl v-rev32 v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha1h v-sha1su1 v-sha256h v-sha256h2
+      v-sha256su0 v-sha256su1 crc32cb crc32ch crc32cw crc32cx v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-addp-s4 v-saddlp-s4
+      v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-sdot-s4 v-zip1-d v-zip2-d v-tbl1-16b v-ushr v-usra v-sshr v-shl v-addv v-sminv v-dup-elt
+      v-umov-b v-umov-h v-umov-s v-umov-d v-smov-h v-smov-s adc) t)
     (else (xa-fs-a64-ord-atomic-p op))))
 
 ;; Verify every reference to a candidate callee-saved slot is strictly its canonical save/restore and check for
@@ -267,30 +258,18 @@
       (if (not (xa-be-a64-rcs-known-op-p op))
         (cons nil nil)
         (case op
-          (adr-lbl
-           (if (xa-be-x64-peep-local-lbl-p (nth 2 ins))
-             (cons nil nil)
-             (xa-be-a64-rcs-check (cdr xs) cs-off-m has-call)))
-          (blr (xa-be-a64-rcs-check (cdr xs) cs-off-m t))
-          (bl
-           (let ((is-trap (and (xa-be-a64-peep-noreturn-trap-p (nth 1 ins))
-                               (pairp (cdr xs)) (eq (car (car (cdr xs))) 'brk))))
-             (xa-be-a64-rcs-check (cdr xs) cs-off-m (or has-call (not is-trap)))))
-          (stp-pre
-           (if (equal ins '(stp-pre 29 30 31 -2))
-             (xa-be-a64-rcs-check (cdr xs) cs-off-m has-call)
-             (cons nil nil)))
-          (ldp-post
-           (if (equal ins '(ldp-post 29 30 31 2))
-             (xa-be-a64-rcs-check (cdr xs) cs-off-m has-call)
-             (cons nil nil)))
-          ((stur-x ldur-x)
+          ((ldur-x stur-x)
            (if (and (equal (nth 2 ins) 29) (has cs-off-m (nth 3 ins)))
              (if (equal (nth 1 ins) (get cs-off-m (nth 3 ins)))
                (xa-be-a64-rcs-check (cdr xs) cs-off-m has-call)
                (cons nil nil))
              (xa-be-a64-rcs-check (cdr xs) cs-off-m has-call)))
-          ((stp-off ldp-off)
+          ((movz bcond cmp-i lbl and-bm) (xa-be-a64-rcs-check (cdr xs) cs-off-m has-call))
+          (bl
+           (let ((is-trap (and (xa-be-a64-peep-noreturn-trap-p (nth 1 ins))
+                               (pairp (cdr xs)) (eq (car (car (cdr xs))) 'brk))))
+             (xa-be-a64-rcs-check (cdr xs) cs-off-m (or has-call (not is-trap)))))
+          ((ldp-off stp-off)
            (if (equal (nth 3 ins) 29)
              (let* ((o1 (fx* (nth 4 ins) 8))
                     (o2 (fx+ o1 8))
@@ -298,11 +277,27 @@
                     (ok2 (or (not (has cs-off-m o2)) (equal (nth 2 ins) (get cs-off-m o2)))))
                (if (and ok1 ok2) (xa-be-a64-rcs-check (cdr xs) cs-off-m has-call) (cons nil nil)))
              (xa-be-a64-rcs-check (cdr xs) cs-off-m has-call)))
-          ((ldur-w ldursw-x ldur-h ldursh-x ldur-b ldursb-x ldur-d ldur-s
-            stur-w stur-h stur-b stur-d stur-s)
-           (if (and (equal (nth 2 ins) 29) (has cs-off-m (fxand (nth 3 ins) -8)))
+          ((cmp-r str-x ubfm ldr-x sbfm b tst-bm csel movk) (xa-be-a64-rcs-check (cdr xs) cs-off-m has-call))
+          ((add-i sub-i) (if (equal (nth 2 ins) 29) (cons nil nil) (xa-be-a64-rcs-check (cdr xs) cs-off-m has-call)))
+          (ldp-post (if (equal ins '(ldp-post 29 30 31 2)) (xa-be-a64-rcs-check (cdr xs) cs-off-m has-call) (cons nil nil)))
+          (add-r (if (or (equal (nth 2 ins) 29) (equal (nth 3 ins) 29)) (cons nil nil) (xa-be-a64-rcs-check (cdr xs) cs-off-m has-call)))
+          (stp-pre (if (equal ins '(stp-pre 29 30 31 -2)) (xa-be-a64-rcs-check (cdr xs) cs-off-m has-call) (cons nil nil)))
+          (adr-lbl (if (xa-be-x64-peep-local-lbl-p (nth 2 ins)) (cons nil nil) (xa-be-a64-rcs-check (cdr xs) cs-off-m has-call)))
+          ((stp-q-off ldp-q-off)
+           (if (and (equal (nth 3 ins) 29)
+                    (let ((o1 (fx* (nth 4 ins) 16)))
+                      (or (has cs-off-m o1) (has cs-off-m (fx+ o1 8))
+                          (has cs-off-m (fx+ o1 16)) (has cs-off-m (fx+ o1 24)))))
              (cons nil nil)
              (xa-be-a64-rcs-check (cdr xs) cs-off-m has-call)))
+          ((add-i12 subs-i adds-i sub-i12 adds-i12 subs-i12)
+           (if (equal (nth 2 ins) 29) (cons nil nil) (xa-be-a64-rcs-check (cdr xs) cs-off-m has-call)))
+          ((sub-r add-r-lsl ldr-rb ldr-rw ldr-rx str-rb str-rx add-r-asr str-rw add-r-lsr sub-r-lsr sub-r-lsl ldrsw-rx ldrsb-rx adds-r
+            subs-r add-ext sub-ext sub-r-asr ldr-rh ldrsh-rx ldr-rd ldr-rs ldr-rq str-rh str-rd str-rs str-rq adc)
+           (if (or (equal (nth 2 ins) 29) (equal (nth 3 ins) 29)) (cons nil nil) (xa-be-a64-rcs-check (cdr xs) cs-off-m has-call)))
+          ((ldur-b stur-b stur-w ldur-w stur-h ldursw-x ldur-h ldursh-x ldursb-x ldur-d ldur-s stur-d stur-s)
+           (if (and (equal (nth 2 ins) 29) (has cs-off-m (fxand (nth 3 ins) -8))) (cons nil nil) (xa-be-a64-rcs-check (cdr xs) cs-off-m has-call)))
+          (blr (xa-be-a64-rcs-check (cdr xs) cs-off-m t))
           ((ldur-q stur-q)
            (if (and (equal (nth 2 ins) 29)
                     (or (has cs-off-m (nth 3 ins)) (has cs-off-m (fx+ (nth 3 ins) 8))))
@@ -313,26 +308,7 @@
                     (let ((o1 (fx* (nth 4 ins) 8))) (or (has cs-off-m o1) (has cs-off-m (fx+ o1 8)))))
              (cons nil nil)
              (xa-be-a64-rcs-check (cdr xs) cs-off-m has-call)))
-          ((stp-q-off ldp-q-off)
-           (if (and (equal (nth 3 ins) 29)
-                    (let ((o1 (fx* (nth 4 ins) 16)))
-                      (or (has cs-off-m o1) (has cs-off-m (fx+ o1 8))
-                          (has cs-off-m (fx+ o1 16)) (has cs-off-m (fx+ o1 24)))))
-             (cons nil nil)
-             (xa-be-a64-rcs-check (cdr xs) cs-off-m has-call)))
-          ((add-i sub-i add-i12 sub-i12 adds-i subs-i adds-i12 subs-i12)
-           (if (equal (nth 2 ins) 29) (cons nil nil) (xa-be-a64-rcs-check (cdr xs) cs-off-m has-call)))
-          ((add-r sub-r adds-r subs-r add-ext sub-ext
-            add-r-lsl add-r-lsr add-r-asr sub-r-lsl sub-r-lsr sub-r-asr
-            ldr-rx ldr-rw ldrsw-rx ldr-rh ldrsh-rx ldr-rb ldrsb-rx ldr-rd ldr-rs ldr-rq
-            str-rx str-rw str-rh str-rb str-rd str-rs str-rq adc)
-           (if (or (equal (nth 2 ins) 29) (equal (nth 3 ins) 29))
-             (cons nil nil)
-             (xa-be-a64-rcs-check (cdr xs) cs-off-m has-call)))
-          (mov-rr
-           (if (and (equal (nth 2 ins) 29) (not (equal (nth 1 ins) 31)))
-             (cons nil nil)
-             (xa-be-a64-rcs-check (cdr xs) cs-off-m has-call)))
+          (mov-rr (if (and (equal (nth 2 ins) 29) (not (equal (nth 1 ins) 31))) (cons nil nil) (xa-be-a64-rcs-check (cdr xs) cs-off-m has-call)))
           (else (xa-be-a64-rcs-check (cdr xs) cs-off-m has-call)))))))
 
 ;; Strip canonical saves/restores for candidate slots in `off-m`, splitting mixed `stp-off`/`ldp-off` pairs.
@@ -432,8 +408,8 @@
 (def- xa-be-a64-rcs-live-sweep (rev-blks lbl-m lin-m cs-mask call-use-m changed)
   (if (null rev-blks)
     (cons changed lin-m)
-    (let* ((blk (car rev-blks)) (bid (nth 0 blk))
-           (lout (xa-be-a64-rcs-blk-live-out (nth 4 blk) (nth 5 blk) (nth 6 blk) (fx+ bid 1) lbl-m lin-m cs-mask call-use-m))
+    (let* ((blk (car rev-blks)) (bid (car blk)) (b4 (cddr (cddr blk)))
+           (lout (xa-be-a64-rcs-blk-live-out (car b4) (cadr b4) (car (cddr b4)) (fx+ bid 1) lbl-m lin-m cs-mask call-use-m))
            (nlin (fxor (fxand lout (fxxor 536870911 (nth 3 blk))) (nth 2 blk))) (old (get lin-m bid)))
       (if (and (not (null old)) (fx= old nlin))
         (xa-be-a64-rcs-live-sweep (cdr rev-blks) lbl-m lin-m cs-mask call-use-m changed)
@@ -489,8 +465,8 @@
 (def- xa-be-a64-rcs-interf-blks (rev-blks lbl-m lin-m cs-list (cs-mask i64) call-use-m (interf !i64-vec)) -> !i64-vec
   (if (null rev-blks)
     interf
-    (let* ((blk (car rev-blks)) (bid (nth 0 blk))
-           (lout (xa-be-a64-rcs-blk-live-out (nth 4 blk) (nth 5 blk) (nth 6 blk) (fx+ bid 1) lbl-m lin-m cs-mask call-use-m))
+    (let* ((blk (car rev-blks)) (bid (car blk)) (b4 (cddr (cddr blk)))
+           (lout (xa-be-a64-rcs-blk-live-out (car b4) (cadr b4) (car (cddr b4)) (fx+ bid 1) lbl-m lin-m cs-mask call-use-m))
            ((i1 !i64-vec) (xa-be-a64-rcs-interf-blk (nth 1 blk) lout cs-list cs-mask call-use-m interf)))
       (xa-be-a64-rcs-interf-blks (cdr rev-blks) lbl-m lin-m cs-list cs-mask call-use-m i1))))
 
@@ -602,54 +578,51 @@
 (def xa-be-a64-rcs-uses-fp-sp-lr-p (ins)
   (let ((op (car ins)))
     (case op
-      ((lbl b b-far bcond bcond-far bl ret nop brk dmb-oshld dmb-osh dmb-ishld dmb-ish dsb-ish dsb-sy isb yield clrex)
-       nil)
-      ((mov-rr add-i sub-i add-i12 sub-i12 adds-i subs-i adds-i12 subs-i12)
-       (or (fx>= (nth 1 ins) 29) (fx>= (nth 2 ins) 29)))
-      ((add-ext sub-ext)
-       (or (fx>= (nth 1 ins) 29) (fx>= (nth 2 ins) 29) (fx= (nth 3 ins) 29) (fx= (nth 3 ins) 30)))
-      ((cmp-sp stp-pre ldp-post) t)
-      ((ldr-x ldur-x ldr-w ldur-w ldrsw-x ldursw-x ldr-h ldur-h ldrsh-x ldursh-x ldr-b ldur-b ldrsb-x ldursb-x
-        str-x stur-x str-w stur-w str-h stur-h str-b stur-b
-        ldar-x stlr-x ldar-w stlr-w ldar-h stlr-h ldar-b stlr-b ldaxr-x ldaxr-w ldaxr-h ldaxr-b ldxr-x ldxr-w ldxr-h ldxr-b)
-       (or (fx= (nth 1 ins) 29) (fx= (nth 1 ins) 30) (fx>= (nth 2 ins) 29)))
-      ((ldr-d ldur-d ldr-s ldur-s ldr-q ldur-q str-d stur-d str-s stur-s str-q stur-q)
-       (fx>= (nth 2 ins) 29))
-      ((ldr-rx ldr-rw ldrsw-rx ldr-rh ldrsh-rx ldr-rb ldrsb-rx str-rx str-rw str-rh str-rb)
-       (or (fx= (nth 1 ins) 29) (fx= (nth 1 ins) 30) (fx>= (nth 2 ins) 29) (fx>= (nth 3 ins) 29)))
-      ((ldr-rd ldr-rs ldr-rq str-rd str-rs str-rq) (or (fx>= (nth 2 ins) 29) (fx>= (nth 3 ins) 29)))
-      ((stp-off ldp-off casal-x casal-w casal-h casal-b ldaddal-x ldaddal-w ldaddal-h ldaddal-b
-        swpal-x swpal-w swpal-h swpal-b ldsetal-x ldsetal-w ldclral-x ldclral-w)
-       (or (fx= (nth 1 ins) 29) (fx= (nth 1 ins) 30) (fx= (nth 2 ins) 29) (fx= (nth 2 ins) 30) (fx>= (nth 3 ins) 29)))
-      ((stp-d-off ldp-d-off stp-q-off ldp-q-off) (fx>= (nth 3 ins) 29))
-      ((movz movk movn adr-lbl adr-lbl-add adr-ldr-x cset cbz cbnz cbz-far cbnz-far tbz tbnz tbz-far tbnz-far
-        cmp-i cmn-i cmp-i12 cmn-i12 ccmp-i tst-bm tst-bm0 br fmov-xd fmov-xs fcvtzs-xd
-        v-umov-b v-umov-h v-umov-s v-umov-d v-smov-b v-smov-h v-smov-s)
-       (or (fx= (nth 1 ins) 29) (fx= (nth 1 ins) 30)))
-      (blr t)
-      ((mvn-r mvn-w neg-r clz rbit rev rev32 ror-i32 ror-i64 and-bm and-bm0 orr-bm orr-bm0 eor-bm eor-bm0 ubfm sbfm
-        cmp-r cmp-r-asr63 cmp-r-lsl cmp-r-lsr cmp-r-asr tst-r tst-r-lsl tst-r-lsr tst-r-asr adr-str-x)
-       (or (fx= (nth 1 ins) 29) (fx= (nth 1 ins) 30) (fx= (nth 2 ins) 29) (fx= (nth 2 ins) 30)))
-      ((fmov-dx fmov-sx scvtf-dx) (or (fx= (nth 2 ins) 29) (fx= (nth 2 ins) 30)))
-      (v-dup-gpr (or (fx= (nth 3 ins) 29) (fx= (nth 3 ins) 30)))
-      ((add-r sub-r adds-r subs-r add-r-lsl add-r-lsr add-r-asr sub-r-lsl sub-r-lsr sub-r-asr
-        and-r bic-r orr-r eor-r orn-r
-        and-r-lsl and-r-lsr and-r-asr orr-r-lsl orr-r-lsr orr-r-asr eor-r-lsl eor-r-lsr eor-r-asr
-        mul smulh umulh sdiv udiv udiv32 lslv lsrv asrv rorv rorv32 csel csinc csinv csneg
-        stlxr-x stlxr-w stlxr-h stlxr-b stxr-x stxr-w stxr-h stxr-b)
-       (or (fx= (nth 1 ins) 29) (fx= (nth 1 ins) 30) (fx= (nth 2 ins) 29) (fx= (nth 2 ins) 30)
-           (fx= (nth 3 ins) 29) (fx= (nth 3 ins) 30)))
+      (mov-rr (or (fx>= (nth 1 ins) 29) (fx>= (nth 2 ins) 29))) ((ldur-x stur-x) (or (fx= (nth 1 ins) 29) (fx= (nth 1 ins) 30) (fx>= (nth 2 ins) 29)))
+      ((movz cmp-i) (or (fx= (nth 1 ins) 29) (fx= (nth 1 ins) 30))) ((bcond lbl) nil)
+      (and-bm (or (fx= (nth 1 ins) 29) (fx= (nth 1 ins) 30) (fx= (nth 2 ins) 29) (fx= (nth 2 ins) 30)))
+      ((ldp-off stp-off) (or (fx= (nth 1 ins) 29) (fx= (nth 1 ins) 30) (fx= (nth 2 ins) 29) (fx= (nth 2 ins) 30) (fx>= (nth 3 ins) 29)))
+      ((add-i sub-i) (or (fx>= (nth 1 ins) 29) (fx>= (nth 2 ins) 29))) ((bl b) nil)
+      ((cmp-r ubfm sbfm) (or (fx= (nth 1 ins) 29) (fx= (nth 1 ins) 30) (fx= (nth 2 ins) 29) (fx= (nth 2 ins) 30)))
+      ((str-x ldr-x) (or (fx= (nth 1 ins) 29) (fx= (nth 1 ins) 30) (fx>= (nth 2 ins) 29)))
+      ((add-r csel sub-r)
+       (or (fx= (nth 1 ins) 29) (fx= (nth 1 ins) 30) (fx= (nth 2 ins) 29) (fx= (nth 2 ins) 30) (fx= (nth 3 ins) 29) (fx= (nth 3 ins) 30)))
+      ((tst-bm movk) (or (fx= (nth 1 ins) 29) (fx= (nth 1 ins) 30))) ((ldp-post stp-pre cmp-sp) t)
       ((madd msub)
        (or (fx= (nth 1 ins) 29) (fx= (nth 1 ins) 30) (fx= (nth 2 ins) 29) (fx= (nth 2 ins) 30)
            (fx= (nth 3 ins) 29) (fx= (nth 3 ins) 30) (fx= (nth 4 ins) 29) (fx= (nth 4 ins) 30)))
-      ((fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d frintm-d frintp-d frintz-d fmadd-d fmsub-d fcmp-d fcmp-d0 fcsel-d fmov-dd
-        fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fmadd-s fmsub-s fcmp-s fcmp-s0 fcsel-s fmov-ss fcvt-ds fcvt-sd
-        fcvt-sh fcvt-hs v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-ins-b1-8
-        cnt-8b addv-8b v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d v-dup-s v-dup-d v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2 fmov-di fmov-si
-        v-add v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub v-uabd v-cmeq v-cmgt v-fadd v-fsub v-fmul v-fmul-d2e v-fmul-s4e v-fmul-s2e v-fdiv v-fsqrt v-fmla v-fmls v-fcmeq v-fcmgt v-orr v-and
-        v-eor v-bsl v-rev32 v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha1h v-sha1su1 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1 v-smull-h8 v-smull2-h8 v-smull-s4 v-smull2-s4 v-addp-s4 v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-sdot-s4 v-zip1-d v-zip2-d v-tbl1-16b
-        v-ushr v-usra v-sshr v-shl v-addv v-sminv v-smaxv v-dup-elt)
-       nil)
+      ((cbz adr-ldr-x cbnz cset adr-lbl-add movn tbnz ccmp-i cmp-i12 adr-lbl tbz cmn-i cmn-i12 v-smov-b br cbz-far cbnz-far tbz-far
+        tbnz-far tst-bm0 fmov-xd fmov-xs fcvtzs-xd v-umov-b v-umov-h v-umov-s v-umov-d v-smov-h v-smov-s)
+       (or (fx= (nth 1 ins) 29) (fx= (nth 1 ins) 30)))
+      ((add-i12 subs-i adds-i sub-i12 adds-i12 subs-i12) (or (fx>= (nth 1 ins) 29) (fx>= (nth 2 ins) 29)))
+      ((ldr-rb ldr-rx ldr-rw str-rb str-rx str-rw ldrsb-rx ldrsw-rx ldr-rh str-rh ldrsh-rx)
+       (or (fx= (nth 1 ins) 29) (fx= (nth 1 ins) 30) (fx>= (nth 2 ins) 29) (fx>= (nth 3 ins) 29)))
+      ((orr-r mul add-r-lsl orr-r-lsl lslv and-r asrv lsrv add-r-asr eor-r udiv csinc and-r-lsr sdiv and-r-lsl sub-r-lsl add-r-lsr bic-r
+        stlxr-x sub-r-lsr and-r-asr eor-r-lsl csinv csneg eor-r-asr subs-r sub-r-asr eor-r-lsr smulh udiv32 orr-r-lsr adds-r orn-r orr-r-asr
+        umulh rorv rorv32 stlxr-w stlxr-h stlxr-b stxr-x stxr-w stxr-h stxr-b)
+       (or (fx= (nth 1 ins) 29) (fx= (nth 1 ins) 30) (fx= (nth 2 ins) 29) (fx= (nth 2 ins) 30) (fx= (nth 3 ins) 29) (fx= (nth 3 ins) 30)))
+      (v-dup-gpr (or (fx= (nth 3 ins) 29) (fx= (nth 3 ins) 30)))
+      ((ret brk dmb-ish clrex isb b-far bcond-far nop dmb-oshld dmb-osh dmb-ishld dsb-ish dsb-sy yield) nil)
+      ((stp-q-off ldp-q-off stp-d-off ldp-d-off) (fx>= (nth 3 ins) 29))
+      ((cmp-r-asr orr-bm cmp-r-lsl neg-r eor-bm cmp-r-lsr orr-bm0 tst-r rev32 clz adr-str-x mvn-r rbit mvn-w rev ror-i32 ror-i64 and-bm0
+        eor-bm0 cmp-r-asr63 tst-r-lsl tst-r-lsr tst-r-asr) (or (fx= (nth 1 ins) 29) (fx= (nth 1 ins) 30) (fx= (nth 2 ins) 29) (fx= (nth 2 ins) 30)))
+      ((ldur-q stur-q ldur-d ldr-q ldr-d ldr-s ldur-s str-d stur-d str-s stur-s str-q) (fx>= (nth 2 ins) 29))
+      ((stlr-x ldar-x stur-b ldur-b ldur-w stur-w ldaxr-x str-b ldursb-x stur-h ldursw-x ldur-h ldr-b ldursh-x str-w ldr-w ldrsw-x ldr-h
+        ldrsh-x ldrsb-x str-h ldar-w stlr-w ldar-h stlr-h ldar-b stlr-b ldaxr-w ldaxr-h ldaxr-b ldxr-x ldxr-w ldxr-h ldxr-b)
+       (or (fx= (nth 1 ins) 29) (fx= (nth 1 ins) 30) (fx>= (nth 2 ins) 29)))
+      ((ldr-rq str-rq ldr-rd ldr-rs str-rd str-rs) (or (fx>= (nth 2 ins) 29) (fx>= (nth 3 ins) 29)))
+      ((v-cmeq fcmp-d v-add v-smaxv fadd-d fsub-d fmul-d fdiv-d fsqrt-d fneg-d fabs-d frintm-d frintp-d frintz-d fmadd-d fmsub-d fcmp-d0
+        fcsel-d fmov-dd fadd-s fsub-s fmul-s fdiv-s fsqrt-s fneg-s fabs-s fmadd-s fmsub-s fcmp-s fcmp-s0 fcsel-s fmov-ss fcvt-ds fcvt-sd
+        fcvt-sh fcvt-hs v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-ins-b1-8 cnt-8b addv-8b v-mov v-fcvtl v-fcvtl2 v-sxtl v-addp-d v-faddp-d
+        v-dup-s v-dup-d v-movi0 v-movi-b16 v-fmov-s4 v-fmov-d2 fmov-di fmov-si v-sub v-mul v-mla v-smin v-smax v-umin v-umax v-uqadd v-uqsub
+        v-uabd v-cmgt v-fadd v-fsub v-fmul v-fmul-d2e v-fmul-s4e v-fmul-s2e v-fdiv v-fsqrt v-fmla v-fmls v-fcmeq v-fcmgt v-orr v-and v-eor
+        v-bsl v-rev32 v-sha1c v-sha1p v-sha1m v-sha1su0 v-sha1h v-sha1su1 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1 v-smull-h8
+        v-smull2-h8 v-smull-s4 v-smull2-s4 v-addp-s4 v-saddlp-s4 v-uaddlp-h8 v-uaddlp-s4 v-uaddlp-d2 v-sdot-s4 v-zip1-d v-zip2-d v-tbl1-16b
+        v-ushr v-usra v-sshr v-shl v-addv v-sminv v-dup-elt) nil)
+      ((add-ext sub-ext) (or (fx>= (nth 1 ins) 29) (fx>= (nth 2 ins) 29) (fx= (nth 3 ins) 29) (fx= (nth 3 ins) 30)))
+      ((casal-x casal-w casal-h casal-b ldaddal-x ldaddal-w ldaddal-h ldaddal-b swpal-x swpal-w swpal-h swpal-b ldsetal-x ldsetal-w
+        ldclral-x ldclral-w) (or (fx= (nth 1 ins) 29) (fx= (nth 1 ins) 30) (fx= (nth 2 ins) 29) (fx= (nth 2 ins) 30) (fx>= (nth 3 ins) 29)))
+      (blr t) ((fmov-dx fmov-sx scvtf-dx) (or (fx= (nth 2 ins) 29) (fx= (nth 2 ins) 30)))
       (else (if (or (xa-fs-a64-lse-cas-p op) (xa-fs-a64-lse-rmw-p op))
               (or (fx= (nth 1 ins) 29) (fx= (nth 1 ins) 30) (fx= (nth 2 ins) 29) (fx= (nth 2 ins) 30) (fx>= (nth 3 ins) 29))
               t)))))
@@ -1031,13 +1004,13 @@
   (if (fx>= i n)
     (cons bad-m all-c)
     (let* ((ins (vec-ref insts i))
-           (op (str (xa-air-inst-op ins)))
-           (args (xa-air-inst-args ins))
-           (attrs (xa-air-inst-attrs ins)))
+           (op (let ((o0 (vec-ref ins 2))) (if (stringp o0) o0 (str o0))))
+           (args (vec-ref ins 3))
+           (attrs (vec-ref ins 6)))
       (if (and (or (equal op "call") (equal op "call.u"))
                (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym))
         (let* ((tgt (str (xa-air-v-op-arg1 (car args))))
-               (mv-p (or (fx> (xa-list-len (xa-air-inst-dsts ins)) 1)
+               (mv-p (or (fx> (xa-list-len (vec-ref ins 1)) 1)
                          (xa-air-v-has-attr-p attrs "ret-guard")
                          (xa-air-v-has-attr-p attrs "abi")))
                (bm1 (xa-air-ipa-svnm-esc-ops (cdr args) (if mv-p (put bad-m tgt t) bad-m)))
@@ -1301,32 +1274,28 @@
     nil
     (let ((op (car ins)))
       (case op
-        ((movz movn cset adr-ldr-x) (cons 0 (xa-be-a64-peep-gbit (nth 1 ins))))
-        ((adr-lbl adr-lbl-add)
-         (if (xa-be-x64-peep-local-lbl-p (nth 2 ins)) nil (cons 0 (xa-be-a64-peep-gbit (nth 1 ins)))))
-        (movk (let ((b (xa-be-a64-peep-gbit (nth 1 ins)))) (cons b b)))
-        ((mov-rr mvn-r mvn-w neg-r clz rbit rev rev32 ror-i32 ror-i64
-          add-i sub-i add-i12 sub-i12 adds-i subs-i adds-i12 subs-i12
-          and-bm and-bm0 orr-bm orr-bm0 eor-bm eor-bm0 ubfm sbfm
-          ldr-x ldur-x ldr-w ldur-w ldrsw-x ldursw-x ldr-h ldur-h ldrsh-x ldursh-x ldr-b ldur-b ldrsb-x ldursb-x)
-         (cons (xa-be-a64-peep-gbit (nth 2 ins)) (xa-be-a64-peep-gbit (nth 1 ins))))
-        ((add-r sub-r adds-r subs-r add-r-lsl add-r-lsr add-r-asr sub-r-lsl sub-r-lsr sub-r-asr
-          and-r bic-r orr-r eor-r orn-r
-          and-r-lsl and-r-lsr and-r-asr orr-r-lsl orr-r-lsr orr-r-asr eor-r-lsl eor-r-lsr eor-r-asr
-          mul smulh umulh lslv lsrv asrv rorv rorv32 csel csinc csinv csneg
-          ldr-rx ldr-rw ldrsw-rx ldr-rh ldrsh-rx ldr-rb ldrsb-rx)
-         (cons (fxor (xa-be-a64-peep-gbit (nth 2 ins)) (xa-be-a64-peep-gbit (nth 3 ins)))
-           (xa-be-a64-peep-gbit (nth 1 ins))))
+        ((mov-rr ldur-x and-bm) (cons (xa-be-a64-peep-gbit (nth 2 ins)) (xa-be-a64-peep-gbit (nth 1 ins))))
+        (movz (cons 0 (xa-be-a64-peep-gbit (nth 1 ins)))) ((bcond stur-x) nil) ((cmp-i tst-bm) (cons (xa-be-a64-peep-gbit (nth 1 ins)) 0))
+        (ldp-off (cons (xa-be-a64-peep-gbit (nth 3 ins)) (fxor (xa-be-a64-peep-gbit (nth 1 ins)) (xa-be-a64-peep-gbit (nth 2 ins)))))
+        (cmp-r (cons (fxor (xa-be-a64-peep-gbit (nth 1 ins)) (xa-be-a64-peep-gbit (nth 2 ins))) 0)) ((lbl bl stp-off str-x b) nil)
+        ((add-i ubfm ldr-x sbfm sub-i) (cons (xa-be-a64-peep-gbit (nth 2 ins)) (xa-be-a64-peep-gbit (nth 1 ins))))
+        ((add-r csel sub-r) (cons (fxor (xa-be-a64-peep-gbit (nth 2 ins)) (xa-be-a64-peep-gbit (nth 3 ins))) (xa-be-a64-peep-gbit (nth 1 ins))))
+        (movk (let ((b (xa-be-a64-peep-gbit (nth 1 ins)))) (cons b b))) ((adr-ldr-x cset movn) (cons 0 (xa-be-a64-peep-gbit (nth 1 ins))))
+        ((adr-lbl-add adr-lbl) (if (xa-be-x64-peep-local-lbl-p (nth 2 ins)) nil (cons 0 (xa-be-a64-peep-gbit (nth 1 ins)))))
         ((madd msub)
          (cons (fxor (xa-be-a64-peep-gbit (nth 2 ins))
                  (fxor (xa-be-a64-peep-gbit (nth 3 ins)) (xa-be-a64-peep-gbit (nth 4 ins))))
            (xa-be-a64-peep-gbit (nth 1 ins))))
-        ((cmp-i cmn-i cmp-i12 cmn-i12 ccmp-i tst-bm tst-bm0) (cons (xa-be-a64-peep-gbit (nth 1 ins)) 0))
-        ((cmp-r cmp-r-asr63 cmp-r-lsl cmp-r-lsr cmp-r-asr tst-r tst-r-lsl tst-r-lsr tst-r-asr)
+        ((orr-r mul add-r-lsl orr-r-lsl ldr-rb lslv ldr-rx and-r ldr-rw asrv lsrv add-r-asr eor-r csinc and-r-lsr and-r-lsl sub-r-lsl
+          add-r-lsr bic-r ldrsb-rx sub-r-lsr and-r-asr eor-r-lsl ldrsw-rx ldr-rh csinv csneg eor-r-asr subs-r sub-r-asr eor-r-lsr ldrsh-rx
+          smulh orr-r-lsr adds-r orn-r orr-r-asr umulh rorv rorv32)
+         (cons (fxor (xa-be-a64-peep-gbit (nth 2 ins)) (xa-be-a64-peep-gbit (nth 3 ins))) (xa-be-a64-peep-gbit (nth 1 ins))))
+        ((ccmp-i cmp-i12 cmn-i cmn-i12 tst-bm0) (cons (xa-be-a64-peep-gbit (nth 1 ins)) 0))
+        ((cmp-r-asr cmp-r-lsl cmp-r-lsr tst-r cmp-r-asr63 tst-r-lsl tst-r-lsr tst-r-asr)
          (cons (fxor (xa-be-a64-peep-gbit (nth 1 ins)) (xa-be-a64-peep-gbit (nth 2 ins))) 0))
-        (ldp-off
-         (cons (xa-be-a64-peep-gbit (nth 3 ins))
-           (fxor (xa-be-a64-peep-gbit (nth 1 ins)) (xa-be-a64-peep-gbit (nth 2 ins)))))
+        ((add-i12 orr-bm subs-i adds-i ldur-b neg-r ldur-w eor-bm sub-i12 orr-bm0 ldursb-x rev32 clz ldursw-x ldur-h mvn-r rbit ldr-b
+          ldursh-x mvn-w rev ror-i32 ror-i64 adds-i12 subs-i12 and-bm0 eor-bm0 ldr-w ldrsw-x ldr-h ldrsh-x ldrsb-x)
+         (cons (xa-be-a64-peep-gbit (nth 2 ins)) (xa-be-a64-peep-gbit (nth 1 ins))))
         (else nil)))))
 
 ;; Return true for integer local labels or in-function jump-table target labels (`xjtb_*`).

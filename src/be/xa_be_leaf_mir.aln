@@ -65,7 +65,7 @@
     m
     (let* ((ins (vec-ref code i)) (l (xa-be-leaf-mir-br-lbl ins isa)))
       (xa-be-leaf-mir-preds code (fx+ i 1) isa
-        (if (null l) m (put m l (cons i (if (has m l) (get m l) nil))))))))
+        (if (null l) m (put m l (cons i (get m l))))))))
 
 ;; The label a direct branch names, or nil (x86-64 `jcc`/`jmp`; AArch64 `b`, `bcond`, `cbz`/`cbnz`, `tbz`/`tbnz`).
 (def xa-be-leaf-mir-br-lbl (ins isa)
@@ -996,11 +996,11 @@
      (let* ((ins (vec-ref code p)) (op (if (pairp ins) (car ins) nil)))
        (cond
          ((equal op 0)
-          (let* ((l (nth 1 ins)) (prev (if (has seen l) (get seen l) nil)) (st (cons cur sar-p)))
+          (let* ((l (nth 1 ins)) (prev (get seen l)) (st (cons cur sar-p)))
             (cond
               ((member st prev) t)
               ((or (fx= p 0) (and (not (has preds l)) (fx< (xa-be-leaf-mir-fall-pred code p "x86-64") 0))) nil)
-              (t (xa-be-x64-leaf-wpreds code lbls preds (if (has preds l) (get preds l) nil) (xa-be-leaf-mir-fall-pred code p "x86-64")
+              (t (xa-be-x64-leaf-wpreds code lbls preds (get preds l) (xa-be-leaf-mir-fall-pred code p "x86-64")
                    cur sar-p w zin (put seen l (cons st prev)) (fx- fuel 1))))))
          ((fx< cur 0)
           (cond
@@ -1056,12 +1056,12 @@
      (let* ((ins (vec-ref code p)) (op (if (pairp ins) (car ins) nil)))
        (cond
          ((equal op 0)
-          (let* ((l (nth 1 ins)) (prev (if (has seen l) (get seen l) nil)) (fp (xa-be-leaf-mir-fall-pred code p "x86-64")))
+          (let* ((l (nth 1 ins)) (prev (get seen l)) (fp (xa-be-leaf-mir-fall-pred code p "x86-64")))
             (cond
               ((member r prev) t)
               ((fx= p 0) (and (not (has preds l)) (xa-be-x64-leaf-in-p r zin)))
               ((and (not (has preds l)) (fx< fp 0)) nil)
-              (t (xa-be-x64-leaf-zpreds code preds (if (has preds l) (get preds l) nil) fp r zin (put seen l (cons r prev)) (fx- fuel 1))))))
+              (t (xa-be-x64-leaf-zpreds code preds (get preds l) fp r zin (put seen l (cons r prev)) (fx- fuel 1))))))
          ((fx< r 0)
           (cond
             ((and (equal op 3) (equal (nth 1 ins) 5) (equal (nth 2 ins) r) (numberp (nth 3 ins)))
@@ -1135,7 +1135,7 @@
          (let ((l (nth 1 ins)) (fp (xa-be-leaf-mir-fall-pred code p "x86-64")))
            (if (or (has seen l) (fx= p 0) (and (not (has preds l)) (fx< fp 0)))
              nil
-             (xa-be-x64-leaf-bpreds code preds (if (has preds l) (get preds l) nil) fp cur loc ex dirty (put seen l t) (fx- fuel 1))))
+             (xa-be-x64-leaf-bpreds code preds (get preds l) fp cur loc ex dirty (put seen l t) (fx- fuel 1))))
          (let ((c1 (xa-be-x64-leaf-chain-src ins cur loc)))
            (cond
              ((and (not dirty) (not (xa-be-x64-leaf-rdx-shadow-p p loc ex)) (xa-be-x64-leaf-copy-into-loc-p ins cur loc)) t)
@@ -1269,7 +1269,7 @@
        (cond
          ((equal (car ins) 0)
           (if (or (null preds) (fx= p 0)) nil
-            (let* ((l (nth 1 ins)) (js (if (has preds l) (get preds l) nil))
+            (let* ((l (nth 1 ins)) (js (get preds l))
                    (fp (xa-be-leaf-mir-fall-pred code p "x86-64")))
               (cond
                 ((has seen l) nil)
@@ -1300,7 +1300,7 @@
 (def- xa-be-x64-leaf-sdiv-ex (code lbls preds i rd)
   (let* ((k (fx- i 2)) (lab (if (fx>= k 0) (vec-ref code k) nil)) (cq (cons (fx- i 1) (fx- i 1))))
     (if (and (pairp lab) (equal (car lab) 0))
-      (let* ((js (if (has preds (nth 1 lab)) (get preds (nth 1 lab)) nil))
+      (let* ((js (get preds (nth 1 lab)))
              (fp (xa-be-leaf-mir-fall-pred code k "x86-64"))
              (g (cond
                   ((and (pairp js) (pairp (cdr js)) (null (cdr (cdr js))) (fx< fp 0))
@@ -1646,19 +1646,19 @@
                  (xa-be-leaf-vec4-parse (cdr xs) idx lim boff a64-p (put senv d (list (list 'ld b) 1 1))
                    (if (xa-be-x64-leaf-in-p b bases) bases (cons b bases)) (fxor wmask (fxshl 1 d)) st (fx+ nlds 1)))))
             ((eq k 'bswap)
-             (let* ((d (nth 1 dec)) (s (nth 2 dec)) (e (if (has senv s) (get senv s) nil)) (nsz (if e (fx+ (nth 1 e) 1) 99)))
+             (let* ((d (nth 1 dec)) (s (nth 2 dec)) (e (get senv s)) (nsz (if e (fx+ (nth 1 e) 1) 99)))
                (if (fx> nsz 24) nil
                  (xa-be-leaf-vec4-parse (cdr xs) idx lim boff a64-p
                    (put senv d (list (list 'bswap (nth 0 e)) nsz (nth 2 e))) bases (fxor wmask (fxshl 1 d)) st nlds))))
             ((eq k 'im)
-             (let* ((d (nth 1 dec)) (s (nth 2 dec)) (e (if (has senv s) (get senv s) nil)) (nsz (if e (fx+ (nth 1 e) 2) 99)))
+             (let* ((d (nth 1 dec)) (s (nth 2 dec)) (e (get senv s)) (nsz (if e (fx+ (nth 1 e) 2) 99)))
                (if (fx> nsz 24) nil
                  (xa-be-leaf-vec4-parse (cdr xs) idx lim boff a64-p
                    (put senv d (list (list (nth 3 dec) (nth 0 e) (list 'imm (nth 4 dec))) nsz (nth 2 e)))
                    bases (fxor wmask (fxshl 1 d)) st nlds))))
             ((eq k 'rr)
              (let* ((d (nth 1 dec)) (s1 (nth 2 dec)) (s2 (nth 3 dec))
-                    (e1 (if (has senv s1) (get senv s1) nil)) (e2 (if (and e1 (has senv s2)) (get senv s2) nil))
+                    (e1 (get senv s1)) (e2 (if (and e1 (has senv s2)) (get senv s2) nil))
                     (nsz (if e2 (fx+ 1 (fx+ (nth 1 e1) (nth 1 e2))) 99)) (nld (if e2 (fx+ (nth 2 e1) (nth 2 e2)) 99)))
                (if (or (fx> nsz 24) (fx> nld nlds)) nil
                  (xa-be-leaf-vec4-parse (cdr xs) idx lim boff a64-p

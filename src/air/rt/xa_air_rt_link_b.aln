@@ -777,7 +777,9 @@
 
 ;; True when a runtime symbol name can initialize or spawn actors, nodes, futures, work-steal pool workers, or ACR threads.
 (def- xa-air-rt-ref-uses-par-p (nm)
-  (and (stringp nm)
+  (and (stringp nm) (fx>= (len nm) 7)
+       ;; Every name below continues `rt_` with `b_[fmnprs]`, `acr_`, `pal_` or `w2p_`.
+       (case (byte nm 3) (98 (case (byte nm 5) ((102 109 110 112 114 115) t) (else nil))) ((97 112 119) t) (else nil))
        (or (string-eq-at nm 0 "rt_b_spawn") (string-eq-at nm 0 "rt_b_send") (string-eq-at nm 0 "rt_b_recv")
            (string-eq-at nm 0 "rt_b_self") (string-eq-at nm 0 "rt_b_monitor") (string-eq-at nm 0 "rt_b_node_")
            (string-eq-at nm 0 "rt_b_par_") (string-eq-at nm 0 "rt_b_pmap") (string-eq-at nm 0 "rt_b_pfold")

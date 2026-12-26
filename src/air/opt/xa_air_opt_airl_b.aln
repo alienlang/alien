@@ -33,7 +33,7 @@
   (and (pairp attrs) (or (xa-air-opt-gvn-special-key-p (car attrs)) (xa-air-opt-gvn-special-attrs-p (cdr attrs)))))
 ;; Tests one attribute entry (an atom, or a list headed by its key) against eff/effects/safepoint/reuse.
 (def- xa-air-opt-gvn-special-key-p (it)
-  (let ((k (str (if (pairp it) (car it) it)))) (or (equal k "eff") (equal k "effects") (equal k "safepoint") (equal k "reuse"))))
+  (let* ((k0 (if (pairp it) (car it) it)) (k (if (stringp k0) k0 (str k0)))) (or (equal k "eff") (equal k "effects") (equal k "safepoint") (equal k "reuse"))))
 ;; Tests whether an attribute or fact list has an entry keyed `key` (an atom, or a list headed by it), fast-pathing strings.
 (def xa-air-opt-tags-has-p (items key)
   (if (not (pairp items)) nil
@@ -800,7 +800,7 @@
 (def- xa-air-opt-gvn-branch-u (term (uid i64) (av vec) tests)
   (if (and (not (null term)) (not (null tests)) (fx> (vec-ref av 2) 0) (equal (str (xa-air-term-op term)) "br"))
     (let* ((args (xa-air-term-args term)) (c (car args))
-           (name (if (eq (xa-air-v-op-tag c) 'var) (cadr c) nil))
+           (name (if (and (pairp c) (eq (car c) 'var)) (cadr c) nil))
            (key (if (null name) nil (xa-air-opt-gvn-br-key name uid tests)))
            (tn (cadr (cadr args))) (fn (cadr (car (cdr (cdr args))))))
       (if (and (stringp key) (not (equal tn fn)) (let ((en (car (get (vec-ref av 0) key)))) (or (eq en name) (equal en name))))
@@ -1032,7 +1032,7 @@
     (if (and (not (null term)) (equal (str (xa-air-term-op term)) "br") (fx<= (vec-len insts) lim)
              (not (xa-air-opt-tags-has-p battrs "handler")) (not (xa-air-opt-tags-has-p battrs "loop-header")))
       (let* ((targs (xa-air-term-args term)) (c (nth 0 targs)) (tr (nth 1 targs)) (fr (nth 2 targs)))
-        (if (and (eq (xa-air-v-op-tag c) 'var) (eq (xa-air-v-op-tag tr) 'blk-ref) (eq (xa-air-v-op-tag fr) 'blk-ref)
+        (if (and (pairp c) (eq (car c) 'var) (pairp tr) (eq (car tr) 'blk-ref) (pairp fr) (eq (car fr) 'blk-ref)
                  (not (equal (xa-air-v-op-arg1 tr) (xa-air-v-op-arg1 fr))) (not (equal (xa-air-v-op-arg1 tr) bname))
                  (not (equal (xa-air-v-op-arg1 fr) bname)) (xa-air-opt-jt-pure-insts-p insts 0 (vec-len insts) hi))
           (list (xa-air-v-op-arg1 c) tr fr) nil)) nil)))
@@ -1042,7 +1042,7 @@
 (def- xa-air-opt-jt-find-cands (blocks b nb pred-m rpo-num hi acc)
   (if (fx>= b nb) acc
     (let* ((blk (vec-ref blocks b)) (lim (if hi 8 4))
-           (ps (if (and (fx> b 0) (fx<= (vec-len (xa-air-blk-insts blk)) lim)) (xa-air-opt-gvn-tget pred-m b) nil))
+           (ps (if (and (fx> b 0) (fx<= (vec-len (vec-ref blk 4)) lim)) (xa-air-opt-gvn-tget pred-m b) nil))
            (cand (if (and (pairp ps) (pairp (cdr ps))
                           (not (xa-air-opt-h-has-backedge-p ps (xa-air-opt-rn-get rpo-num b) rpo-num)))
                    (xa-air-opt-jt-cand blk lim hi) nil)))

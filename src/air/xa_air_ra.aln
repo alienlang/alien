@@ -2845,7 +2845,7 @@
 ;; Scan direct calls in `insts[i..n)` of `caller` into `(list seen fwd-xs rev)`.
 (def- xa-air-ipa-lr-cg-insts (insts (i i64) (n i64) caller cands st)
   (if (fx>= i n) st
-    (let* ((ins (vec-ref insts i)) (op0 (xa-air-inst-op ins)) (op (if (stringp op0) op0 (str op0))) (args (xa-air-inst-args ins))
+    (let* ((ins (vec-ref insts i)) (op0 (vec-ref ins 2)) (op (if (stringp op0) op0 (str op0))) (args (vec-ref ins 3))
            (st1 (if (and (fx> (len op) 0) (fx= (char-code-at op 0) 99) (or (equal op "call") (equal op "call.u"))
                          (pairp args) (eq (xa-air-v-op-tag (car args)) 'imm-sym))
                   (xa-air-ipa-lr-cg-edge (str (xa-air-v-op-arg1 (car args))) caller cands st) st)))

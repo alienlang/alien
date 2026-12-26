@@ -1206,10 +1206,6 @@
                 (and (numberp off) (>= off 11) (<= off 2147483647))))))
       (t nil))))
 
-;; True when `l.store`/`l.storex`/`v.store` targets a `val` base at a canonical non-wrapping payload offset in `[11, 2^31-1]`.
-(def xa-air-opt-gvn-val-el-store-p (op args valtbl)
-  (xa-air-opt-gvn-val-el-store-c op args nil nil valtbl))
-
 ;; True when memory GVN key `k` survives a `val`-base element store at offset >= 11 (immutable header/length/tc/imm loads).
 (def xa-air-opt-gvn-valel-mem-keep-p (k valtbl)
   (cond

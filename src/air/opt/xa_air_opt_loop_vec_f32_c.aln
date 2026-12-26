@@ -1498,7 +1498,7 @@
          (let ((b2 (byte op 2))) (cond ((fx= b2 103) (or (equal op "l.ge") (equal op "l.gt"))) ((fx= b2 108) (or (equal op "l.le") (equal op "l.lt"))) (t nil))))
     (or (eq op 'l.ge) (eq op 'l.gt) (eq op 'l.le) (eq op 'l.lt))))
 
-;; Zero-alloc 2-block arm precheck for `xa-air-r8fr-has-p-ex`.
+;; Zero-alloc test that `br` arm `idx` is a lone signed-compare block branching to the same `sh-idx` target as `tas`.
 (def- xa-air-r8fr-has-arm-p ((blks vec) (b i64) (nb i64) tas (idx i64) (sh-idx i64) bi) -> bool
   (let* ((t1 (if (fx>= (xa-list-len tas) 3) (nth idx tas) nil))
          (tid (if (and (not (null t1)) (eq (xa-air-v-op-tag t1) 'blk-ref)) (get bi (str (xa-air-v-op-arg1 t1))) nil)))
@@ -1521,10 +1521,6 @@
                               (xa-air-r8fr-has-arm-p blks b nb tas 2 1 bi))))
                  (fxor m1 2) m1)))
       (xa-air-r8fr-has-mask blks (fx+ b 1) nb bi m2))))
-
-;; Fast O(nb) zero-alloc pre-check for `xa-air-opt-r8-fuse-range-fn` (2-block, sign-bit OR, and zext-bool forms).
-(def- xa-air-r8fr-has-p-ex ((blks vec) (b i64) (nb i64) bi) -> bool
-  (fx> (xa-air-r8fr-has-mask blks b nb bi 0) 0))
 
 ;; True when any param in `ps` is a tagged `(val ... (fix))` loop-header param eligible for `xa-air-opt-r3-ml-unbox-iv-fn`.
 (def- xa-air-r3mb-fix-ps-p (ps) -> bool
@@ -2896,7 +2892,7 @@
 ;; Zero-alloc `O(nb)` pre-gate for `xa-air-opt-l-norm-idx-fn`: true iff some block has a single `"i64"` block param.
 (def xa-air-ni-has-1i64-p ((blocks vec) (b i64) (nb i64)) -> bool
   (and (fx< b nb)
-       (or (let ((ps (xa-air-blk-params (vec-ref blocks b))))
+       (or (let ((ps (vec-ref (vec-ref blocks b) 3)))
              (and (pairp ps) (null (cdr ps)) (equal (str (xa-air-v-param-type (car ps))) "i64")))
            (xa-air-ni-has-1i64-p blocks (fx+ b 1) nb))))
 

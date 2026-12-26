@@ -1032,15 +1032,11 @@
            ((and (equal (xa-air-opt-loop-def-op i fx) "l.sar") (equal (nth 1 (xa-air-opt-loop-def-args i fx)) (xa-air-iop 3)))
             (let ((w (xa-air-opt-loop-lin (car (xa-air-opt-loop-def-args i fx)) 'x lp iv fx am 0))) (if (null w) nil (list w 'x t))))
            (t (let ((w (xa-air-opt-loop-lin i 'x lp iv fx am 0))) (if (null w) nil (list w 'x nil))))))))))
-;; Index spec `(l base sar)` for one IV `iv` (delegates to `xa-air-opt-loop-idx-one-am`).
-(def- xa-air-opt-loop-idx-one (i lp iv fx) (xa-air-opt-loop-idx-one-am i lp iv fx nil))
 ;; Index spec over primary IV `iv` and secondary IVs `sivs` using prebuilt `id-am`.
 (def xa-air-opt-loop-idx-am (i lp iv sivs fx id-am)
   (let* ((am (if (null id-am) (xa-air-opt-loop-identity-am lp fx) id-am))
          (r (xa-air-opt-loop-idx-one-am i lp iv fx am)))
     (if (not (null r)) r (xa-air-opt-loop-idx-siv-am i lp sivs fx am))))
-;; Index spec over primary IV `iv`, falling back to precomputed secondary affine IVs `sivs`.
-(def- xa-air-opt-loop-idx (i lp iv sivs fx) (xa-air-opt-loop-idx-am i lp iv sivs fx nil))
 ;; Bounds check `(bid cname n-opnd spec)` of body block `b` using prebuilt header-param map `id-am`.
 (def- xa-air-opt-loop-check (b lp iv sivs fx id-am)
   (let* ((term (xa-air-blk-term (vec-ref (vec-ref fx 0) b)))
@@ -1977,7 +1973,7 @@
 (def xa-air-opt-loop-attr-any-p (blocks (b i64) (nb i64) key)
   (cond
     ((fx>= b nb) nil)
-    ((xa-air-opt-licm-tag-p (xa-air-blk-attrs (vec-ref blocks b)) key) t)
+    ((xa-air-opt-licm-tag-p (vec-ref (vec-ref blocks b) 6) key) t)
     (t (xa-air-opt-loop-attr-any-p blocks (fx+ b 1) nb key))))
 ;; The blocks `b..nb-1` with every `lv-wdisp` dispatch `br c F S` replaced by an unmarked `jump S` that keeps its
 ;; parameters and instructions, as a list: LICM or GVN may have placed values there that the original loop uses.

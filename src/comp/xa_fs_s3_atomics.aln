@@ -565,17 +565,11 @@
 
 ;; Raw `__tsan_atomic*` symbol names referenced in `r4s`.
 (def xa-fs-macho-r4-tsan-syms (r4s seen acc) (xa-fs-r4-tsan-loop r4s "" seen acc))
-;; Underscore-prefixed `___tsan_atomic*` undefined Mach-O symbol names referenced in `r4s`.
-(def- xa-fs-macho-tsan-unds (r4s seen acc) (xa-fs-r4-tsan-loop r4s "_" seen acc))
 
 ;; Insert every string in `xs` into HAMT set `m`.
 (def- xa-fs-str-set (xs m) (if (null xs) m (xa-fs-str-set (cdr xs) (put m (car xs) t))))
 ;; True when every string in `xs` is present in HAMT set `m`.
 (def- xa-fs-all-in-set-p (xs m) (cond ((null xs) t) ((not (has m (car xs))) nil) (t (xa-fs-all-in-set-p (cdr xs) m))))
-;; Order-independent O(N) set equality on Mach-O undefined symbol lists `a` and `b`.
-(def- xa-fs-macho-und-set-eq-p (a b)
-  (let ((ma (xa-fs-str-set a (map))) (mb (xa-fs-str-set b (map))))
-    (and (fx= (map-len ma) (map-len mb)) (xa-fs-all-in-set-p a mb))))
 
 ;; Validate `--tsan-atomics` and `--allow-wasm-atomics` CLI flag combinations fail-closed.
 (def xa-fs-at-validate-cli (opts has-obj has-elf has-bin is-wasm)
@@ -602,11 +596,6 @@
 (def xa-fs-tsan-mark-ro-pack (ro-pack tsan-p)
   (if (not tsan-p) ro-pack
     (cons (nth 0 ro-pack) (cons (nth 1 ro-pack) (cons (put (nth 2 ro-pack) "__xa_tsan_on" t) (cdr (cdr (cdr ro-pack))))))))
-
-;; Build ELF64 external undefined symbol list (`trap-sym` if external trap, plus any `__tsan_atomic*` symbols in `r4s`).
-(def- xa-fs-tsan-exts (has-oob trap-mode trap-sym r4s)
-  (let ((e0 (if (and has-oob (not (eq trap-mode 'inline))) (list trap-sym) nil)))
-    (xa-append-fast e0 (xa-fs-macho-r4-tsan-syms r4s (map) nil))))
 
 ;; Encode x86-64 8/16/32-bit LOCK atomic ops (440/441 xadd8/16, 442/443/444 xchg8/16/32, 445/446 cmpxchg8/16).
 (def xa-enc-lock-sub-raw (op r base disp acc)

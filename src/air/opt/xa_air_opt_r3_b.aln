@@ -338,7 +338,7 @@
 ;; Zero-alloc precheck for `r3wc`: true iff `fn` contains at least 2 `l.ult` instructions.
 (def- xa-air-r3wc-has-2ult-p ((blks vec) (b i64) (nb i64) (iv vec) (i i64) (ni i64) (c i64)) -> bool
   (cond ((fx>= c 2) t) ((fx< i ni) (let ((o (xa-air-inst-op (vec-ref iv i)))) (xa-air-r3wc-has-2ult-p blks b nb iv (fx+ i 1) ni (if (or (eq o 'l.ult) (and (stringp o) (equal o "l.ult"))) (fx+ c 1) c))))
-        ((fx>= b nb) nil) (t (let ((is (xa-air-blk-insts (vec-ref blks b)))) (xa-air-r3wc-has-2ult-p blks (fx+ b 1) nb is 0 (vec-len is) c)))))
+        ((fx>= b nb) nil) (t (let ((is (vec-ref (vec-ref blks b) 4))) (xa-air-r3wc-has-2ult-p blks (fx+ b 1) nb is 0 (vec-len is) c)))))
 (def- xa-air-opt-r3-wrap-cse-fn (fn)
   (if (not (xa-air-opt-loop-enabled-p fn)) fn
     (let* ((blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks)))
@@ -1461,7 +1461,7 @@
 (def- xa-air-r3ml-back-ops-p (ops (rb i64) bi rn) -> bool
   (and (pairp ops) (let* ((a (car ops)) (tg (xa-air-v-op-tag a)))
                      (or (and (eq tg 'blk-ref) (let* ((tid (get bi (str (xa-air-v-op-arg1 a)))) (rt (if (null tid) nil (xa-air-opt-rn-get rn tid)))) (and (not (null rt)) (fx<= rt rb))))
-                         (and (eq tg 'sw-arm) (let ((br (nth 2 a))) (and (eq (xa-air-v-op-tag br) 'blk-ref) (let* ((tid (get bi (str (xa-air-v-op-arg1 br)))) (rt (if (null tid) nil (xa-air-opt-rn-get rn tid)))) (and (not (null rt)) (fx<= rt rb))))))
+                         (and (eq tg 'sw-arm) (let ((br (nth 2 a))) (and (pairp br) (eq (car br) 'blk-ref) (let* ((tid (get bi (str (xa-air-v-op-arg1 br)))) (rt (if (null tid) nil (xa-air-opt-rn-get rn tid)))) (and (not (null rt)) (fx<= rt rb))))))
                          (xa-air-r3ml-back-ops-p (cdr ops) rb bi rn)))))
 ;; True when any reachable block in `blocks[b..nb)` has a terminator edge back to `rn[t] <= rn[b]`.
 (def- xa-air-r3ml-has-back-p ((blocks vec) (b i64) (nb i64) bi rn) -> bool

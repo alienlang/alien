@@ -2008,7 +2008,7 @@
                (args (xa-air-inst-args inst))
                (d0 (if (pairp dsts) (xa-air-v-dst-name (car dsts)) nil))
                (a0 (if (pairp args) (car args) nil))
-               (sz (if (and (not (null a0)) (eq (xa-air-v-op-tag a0) 'imm-i)) (xa-air-v-op-arg1 a0) 0))
+               (sz (if (and (not (null a0)) (pairp a0) (eq (car a0) 'imm-i)) (xa-air-v-op-arg1 a0) 0))
                (asz (if (fx> sz 0) (xa-air-ra-align-up sz 16) 0))
                (al (xa-air-alloca-alias inst))
                (key (if (null al) d0 al)))
