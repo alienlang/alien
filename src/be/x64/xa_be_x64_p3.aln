@@ -1015,7 +1015,30 @@
         ((xa-be-x64-p3-tm-ins-ok-p x) (list x (cdr acc) dbg-rev))
         (t nil)))))
 
+;; True when block at leading labels `xs0` ends in `(10 r N); (5|6 "b" tgt)` targeting `xs0` or `mid-xs`
+;; (`r != rsp/rbp`, `0 < N <= 65536`, `N % 8 == 0`), matching `xav-amir-zinit-match-blk` self/two-block loops.
+(def- xa-be-x64-p3-zinit-self-loop-p (xs xs0 mid-xs in-body prev-c) -> bool
+  (if (null xs)
+    nil
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((and (not in-body) (or (fx= op 0) (fx= op 50) (fx= op 51) (fx= op 191) (fx= op 267)))
+         (xa-be-x64-p3-zinit-self-loop-p (cdr xs) xs0 mid-xs nil nil))
+        ((fx= op 0) nil)
+        ((or (fx= op 5) (fx= op 6))
+         (and (equal (nth 1 ins) "b")
+              (or (xa-be-x64-peep-leading-lbl-p xs0 (nth 2 ins))
+                  (and (not (null mid-xs)) (xa-be-x64-peep-leading-lbl-p mid-xs (nth 2 ins))))
+              (pairp prev-c) (fx= (car prev-c) 10)
+              (numberp (nth 1 prev-c)) (not (f64p (nth 1 prev-c)))
+              (not (fx= (nth 1 prev-c) 4)) (not (fx= (nth 1 prev-c) 5))
+              (numberp (nth 2 prev-c)) (not (f64p (nth 2 prev-c)))
+              (fx> (nth 2 prev-c) 0) (fx<= (nth 2 prev-c) 65536) (fx= (fxand (nth 2 prev-c) 7) 0)))
+        ((or (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 60)) nil)
+        (t (xa-be-x64-p3-zinit-self-loop-p (cdr xs) xs0 mid-xs t (if (fx= op 10) ins nil)))))))
+
 ;; Collapse `I; jmp L_join; [L_mid:]+; I; L_join:` (and 2-insn `I0; I1; jmp L_join; [L_mid:]+; I0; I1; L_join:`).
+;; Skips merges into `xav-amir-zinit-match-blk` zero-init loop headers (`xa-be-x64-p3-zinit-self-loop-p`).
 (def- xa-be-x64-p3-tail-merge (xs keep-lbl at-m acc chg)
   (if (null xs)
     (cons chg (reverse acc))
@@ -1031,10 +1054,12 @@
                    (b0 (car after-lbls)) (bt0 (cdr after-lbls))
                    (p0 (xa-be-x64-p3-tm-pop acc1 nil)))
               (cond
-                ((and (equal i1 b0) (xa-be-x64-peep-leading-lbl-p bt0 jlbl))
+                ((and (equal i1 b0) (xa-be-x64-peep-leading-lbl-p bt0 jlbl)
+                      (not (xa-be-x64-p3-zinit-self-loop-p bt0 bt0 r1 nil nil)))
                  (xa-be-x64-p3-tail-merge r1 keep-lbl at-m (xa-rev-prepend dbg1 acc1) t))
                 ((and (not (null p0)) (equal (nth 0 p0) b0) (pairp bt0)
-                      (equal i1 (car bt0)) (xa-be-x64-peep-leading-lbl-p (cdr bt0) jlbl))
+                      (equal i1 (car bt0)) (xa-be-x64-peep-leading-lbl-p (cdr bt0) jlbl)
+                      (not (xa-be-x64-p3-zinit-self-loop-p (cdr bt0) (cdr bt0) r1 nil nil)))
                  (xa-be-x64-p3-tail-merge r1 keep-lbl at-m (xa-rev-prepend dbg1 (xa-rev-prepend (nth 2 p0) (nth 1 p0))) t))
                 (t (xa-be-x64-p3-tail-merge r1 keep-lbl at-m (cons ins acc) chg))))))
         (xa-be-x64-p3-tail-merge r1 keep-lbl at-m (cons ins acc) chg)))))
@@ -1092,8 +1117,8 @@
          (xa-be-x64-p3-cfg-flags-dead-p (cdr xs) lt-m (fx- fuel 1)))
         (else nil)))))
 
-;; Thread `(4 r K | 163/27 r r); (7 L_join)` to `(7 L_tgt)` when `L_join` starts with `cmp/test r; jcc` whose
-;; static outcome (taken or fallthrough label/jmp) targets `L_tgt` and RFLAGS is proved dead at `L_tgt`.
+;; Thread constant `r=K; jmp L_join` past `L_join: cmp/test r; jcc` to its static target when RFLAGS is dead there.
+;; Keeps `r=0` entries to `cmp r, N; jb` headers (0 < N <= 65536, N % 8 == 0) for `xav-amir-zinit-match-blk`.
 (def- xa-be-x64-p3-thread-const-jmp (xs lt-m acc chg)
   (if (null xs)
     (cons chg (reverse acc))
@@ -1118,7 +1143,9 @@
                       (nth 2 c0))
                      ((and (pairp c0) (fx= (car c0) 28) (fx= (nth 1 c0) r) (fx= (nth 2 c0) r)) 0)
                      (t nil))))
-          (if (and (not (null k2)) (pairp j2) (or (fx= (car j2) 5) (fx= (car j2) 6)))
+          (if (and (not (null k2)) (pairp j2) (or (fx= (car j2) 5) (fx= (car j2) 6))
+                   (not (and (fx= k 0) (fx= (car c0) 10) (equal (nth 1 j2) "b")
+                             (fx> k2 0) (fx<= k2 65536) (fx= (fxand k2 7) 0))))
             (let* ((ev (xa-be-x64-p3-eval-cc (nth 1 j2) k k2))
                    (aft (xa-be-x64-p3-skip-xdbg-n (cdr tx1) 8))
                    (ntgt (cond
