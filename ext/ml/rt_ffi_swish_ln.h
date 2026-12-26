@@ -36,24 +36,7 @@
 #endif
 
 #ifndef ALIEN_ML_W2G_FFI_DECLS_DEFINED
-#define ALIEN_ML_W2G_FFI_DECLS_DEFINED
-typedef struct { uint64_t handle, addr, nbytes, alloc_bytes; int64_t numel; uint64_t meta; } W2gFfiSlot;
-typedef struct { int64_t v0, v1, v2, v3, v4, v5, v6, v7; } W2gFfiOut;
-_Static_assert(sizeof(W2gFfiSlot) == 48 && offsetof(W2gFfiSlot, handle) == 0 && offsetof(W2gFfiSlot, addr) == 8 &&
-                   offsetof(W2gFfiSlot, nbytes) == 16 && offsetof(W2gFfiSlot, alloc_bytes) == 24 &&
-                   offsetof(W2gFfiSlot, numel) == 32 && offsetof(W2gFfiSlot, meta) == 40 &&
-                   sizeof(W2gFfiOut) == 64 && offsetof(W2gFfiOut, v0) == 0 && offsetof(W2gFfiOut, v1) == 8 &&
-                   offsetof(W2gFfiOut, v2) == 16 && offsetof(W2gFfiOut, v3) == 24 && offsetof(W2gFfiOut, v4) == 32 &&
-                   offsetof(W2gFfiOut, v5) == 40 && offsetof(W2gFfiOut, v6) == 48 && offsetof(W2gFfiOut, v7) == 56,
-               "W2gFfi ABI layout mismatch");
-static inline void w2gf_pack_slot(W2gFfiSlot *dst, uint64_t h, const RtSlot *s) {
-    if (!s) { memset(dst, 0, sizeof(*dst)); return; }
-    size_t eb = rt_dtype_size(s->dtype);
-    dst->handle = h; dst->addr = s->is_cuda ? (uint64_t)s->dev_ptr : (uint64_t)(uintptr_t)s->host_ptr;
-    dst->nbytes = (uint64_t)s->nbytes; dst->alloc_bytes = (uint64_t)s->alloc_bytes; dst->numel = s->numel;
-    dst->meta = ((uint64_t)(uint8_t)s->dtype) | (((uint64_t)(uint8_t)eb) << 8) | (UINT64_C(1) << 16) |
-                (s->is_cuda ? (UINT64_C(1) << 17) : 0u) | (s->is_external ? (UINT64_C(1) << 18) : 0u);
-}
+#error "rt_ffi_swish_ln.h requires rt_ffi_shampoo.h first (W2gFfiSlot, W2gFfiOut, FfiSidTable)"
 #endif
 extern int64_t w2gf_as_e4m3_to_f32_bits(int64_t b);
 extern int64_t w2gf_as_f32_bits_to_e4m3(int64_t u);

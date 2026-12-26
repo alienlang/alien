@@ -36,9 +36,6 @@
 #define RT_QM_MODE_W8A8_STATIC  1u
 #define RT_QM_MODE_W8A8_DYNAMIC 2u
 
-#define RT_QM_MAX_MN      1048560
-#define RT_QM_MAX_K       1048576
-#define RT_QM_MAX_K_S8    131071 /* 131071 * 128 * 128 = 2,147,467,264 < INT32_MAX */
 #define RT_QM_MAX_STREAMS 16
 
 #define RT_QM_FN_W8A16      0

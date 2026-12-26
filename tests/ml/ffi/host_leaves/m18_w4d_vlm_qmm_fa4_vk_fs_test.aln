@@ -26,9 +26,6 @@
       "(extern-c c-rl-plan \"w4d_rl_plan_op\" ((r c-ptr) (rn i64) (s c-ptr) (sn i64) (o c-ptr) (on i64)) -> i64)"
       "(extern-c c-rl-chunk \"w4d_rl_w4_chunk\" ((rem i64)) -> i64)"
       "(extern-c c-qm-mode \"w4d_qm_parse_mode\" ((s c-ptr) (sn i64)) -> i64)"
-      "(extern-c c-qm-rto \"w4d_qm_f64_to_f32_rto_bits\" ((d i64)) -> i64)"
-      "(extern-c c-qm-ri8 \"w4d_qm_round_even_i8_f64_bits\" ((d i64)) -> i64)"
-      "(extern-c c-qm-dot \"w4d_qm_i8_dot_row\" ((a c-ptr) (an i64) (w c-ptr) (wn i64) (o c-ptr) (on i64)) -> i64)"
       "(extern-c c-qm-val \"w4d_qm_validate_op\" ((r c-ptr) (rn i64) (s c-ptr) (sn i64) (o c-ptr) (on i64)) -> i64)"
       "(extern-c c-qm-lt \"w4d_qm_lt_plan\" ((m i64) (n i64) (k i64) (ap i64) (wp i64)) -> i64)"
       "(extern-c c-qm-lru \"w4d_qm_lru_pick\" ((s c-ptr) (sn i64) (c i64)) -> i64)"
@@ -137,16 +134,6 @@
       "    (wbytes! b \"w8a8_static\" 0 11) (chk! \"qm mode w8a8_static\" (fx= (c-qm-mode b 11) 1))"
       "    (wbytes! b \"w8a8_dynamic\" 0 12) (chk! \"qm mode w8a8_dynamic\" (fx= (c-qm-mode b 12) 2))"
       "    (wbytes! b \"w8a8_bad\" 0 8) (chk! \"qm mode bad\" (fx= (c-qm-mode b 8) -1))"
-      "    (chk! \"qm ri8 0.5->0\" (fx= (c-qm-ri8 4602678819172646912) 0))"
-      "    (chk! \"qm ri8 1.5->2\" (fx= (c-qm-ri8 4609434218613702656) 2))"
-      "    (chk! \"qm ri8 -2.5->-2\" (fx= (c-qm-ri8 -4610560118520545280) -2))"
-      "    (chk! \"qm ri8 NaN->0\" (fx= (c-qm-ri8 9221120237041090560) 0))"
-      "    (chk! \"qm rto FLT_MAX->0x7f7fffff\" (fx= (c-qm-rto 5183643170835005439) 2139095039))"
-      "    (chk! \"qm rto overflow->+Inf\" (fx= (c-qm-rto 5183643170835005440) 2139095040))"
-      "    (chk! \"qm rto tiny->0x1\" (fx= (c-qm-rto 3936146074321813503) 1))"
-      "    (ffi-write-u8 b 0 128) (ffi-write-u8 b 1 255) (ffi-write-u8 b 2 10) (ffi-write-u8 b 3 5) (ffi-write-u8 b 4 2)"
-      "    (ffi-write-u8 w 0 128) (ffi-write-u8 w 1 255) (ffi-write-u8 w 2 3) (ffi-write-u8 w 3 254) (ffi-write-u8 w 4 7)"
-      "    (chk! \"qm i8 dot ok\" (and (fx= (c-qm-dot b 5 w 5 o 8) 1) (fx= (ffi-read-i64 o 0) 16419)))"
       "    (chk! \"qm lt eligible\" (fx= (c-qm-lt 16 16 16 256 512) 1024))"
       "    (chk! \"qm lt unaligned->0\" (fx= (c-qm-lt 16 16 16 260 512) 0))"
       "    (chk! \"qm lru huge count safe\" (fx= (c-qm-lru b 16 2305843009213693952) 0))"
@@ -158,7 +145,7 @@
       "    (chk! \"fp8 max neg -1>-2\" (fx= (c-fp8-max 3212836864 3221225472) 3212836864))"
       "    (chk! \"fp8 huge idx safe\" (and (fx= (c-fp8-ld b 8 4611686018427387904 4) 0) (fx= (c-fp8-st b 8 4611686018427387904 4 0) 0)))"
       "    (c-free b) (c-free w) (c-free o))"
-      "  (print \"[PASS] Direct Alien-S checks: QuantMatmul (mode, RTO, RN-i8, i8-dot, LRU) & FP8-Lt (OOM, max_nan, bounds)\") t)"
+      "  (print \"[PASS] Direct Alien-S checks: QuantMatmul (mode, LT, LRU) & FP8-Lt (OOM, max_nan, bounds)\") t)"
       "(def- test-fa4-shm-rq! () -> bool (!io !ffi)"
       "  (let ((r (c-calloc 24 8)) (s (c-calloc 48 8)) (o (c-calloc 16 8)))"
       "    ;; FA4 checked_nwork + TMA + launch planner"
@@ -211,9 +198,6 @@
       "#include <string.h>"
       "#define RT_VULKAN_WANT_ABI 1"
       "#include \"ext/ml/rt_vulkan_ops.h\""
-      "extern int64_t w4d_qm_f64_to_f32_rto_bits(int64_t d);"
-      "extern int64_t w4d_qm_round_even_i8_f64_bits(int64_t d);"
-      "extern int64_t w4d_qm_i8_dot_row(const uint8_t *a, int64_t al, const uint8_t *w, int64_t wl, uint8_t *o, int64_t ol);"
       "extern int64_t w4d_fp8_e4m3_to_f32_bits(int64_t b);"
       "extern int64_t w4d_fp8_f32_to_e4m3(int64_t u);"
       "extern int64_t w4d_fp8_f32_to_e5m2(int64_t u);"
@@ -236,21 +220,6 @@
       "extern int64_t w4d_rl_plan_op(const uint8_t *r, int64_t rl, const uint8_t *s, int64_t sl, uint8_t *o, int64_t ol);"
       "extern int64_t w4d_rq_plan_op(const uint8_t *r, int64_t rl, const uint8_t *s, int64_t sl, uint8_t *o, int64_t ol);"
       "static int r2_hostile_checks(void);"
-      "static uint32_t ref_rto(double d) {"
-      "  float f = (float)d; uint32_t u = 0; memcpy(&u, &f, 4);"
-      "  if (!isfinite(d) || !isfinite(f) || d == 0.0) return u;"
-      "  double df = (double)f; if (df == d) return u;"
-      "  uint32_t mag = u & 0x7fffffffu;"
-      "  if ((mag & 1u) == 0u) { mag = (fabs(df) < fabs(d)) ? (mag + 1u) : (mag - 1u); u = (u & 0x80000000u) | mag; }"
-      "  return u;"
-      "}"
-      "static int8_t ref_ri8(double x) {"
-      "  if (isnan(x)) return 0; if (x >= 127.0) return 127; if (x <= -127.0) return -127;"
-      "  double fl = floor(x), diff = x - fl; int32_t q;"
-      "  if (diff > 0.5) q = (int32_t)fl + 1; else if (diff < 0.5) q = (int32_t)fl;"
-      "  else { int32_t fi = (int32_t)fl; q = (fi & 1) ? (fi + 1) : fi; }"
-      "  return (int8_t)(q > 127 ? 127 : (q < -127 ? -127 : q));"
-      "}"
       "static uint32_t ref_e4m3_to_f32(uint8_t b) {"
       "  uint32_t sign = ((uint32_t)(b & 0x80u)) << 24, e = (b & 0x78u) >> 3, m = b & 7u;"
       "  if (e == 15u && m == 7u) return 0x7fc00000u;"
@@ -260,31 +229,6 @@
       "  return sign | ((121u - sh) << 23) | (((m << sh) & 7u) << 20);"
       "}"
       "int main(void) {"
-      "  /* 1. Bit-exact f64->f32 RTO and f64->i8 RN-even across edges + PRNG sweep */"
-      "  static const uint64_t edges[] = {"
-      "    0ULL, 0x8000000000000000ULL, 1ULL, 0x369fffffffffffffULL, 0x36a0000000000000ULL,"
-      "    0x36a0000000000001ULL, 0x380fffffffffffffULL, 0x3810000000000000ULL, 0x3fe0000000000000ULL,"
-      "    0x3fe0000000000001ULL, 0x3ff8000000000000ULL, 0x4004000000000000ULL, 0x405fc00000000000ULL,"
-      "    0x405fe00000000000ULL, 0x47efffffefffffffULL, 0x47effffff0000000ULL, 0x7ff0000000000000ULL,"
-      "    0xfff0000000000000ULL, 0x7ff8000000000000ULL, 0x7ff0000000000001ULL"
-      "  };"
-      "  for (size_t i = 0; i < sizeof(edges)/sizeof(edges[0]); ++i) {"
-      "    double d = 0.0; memcpy(&d, &edges[i], 8);"
-      "    uint32_t g1 = (uint32_t)w4d_qm_f64_to_f32_rto_bits((int64_t)edges[i]), w1 = ref_rto(d);"
-      "    if (!isnan(d) && g1 != w1) { fprintf(stderr, \"RTO edge %zu: %08x != %08x\\n\", i, g1, w1); return 1; }"
-      "    if (isnan(d) && (g1 & 0x7fffffffu) <= 0x7f800000u) return 2;"
-      "    if ((int8_t)w4d_qm_round_even_i8_f64_bits((int64_t)edges[i]) != ref_ri8(d)) return 3;"
-      "  }"
-      "  uint64_t rng = 0x123456789abcdef0ULL;"
-      "  for (int i = 0; i < 4096; ++i) {"
-      "    rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;"
-      "    double d = 0.0; memcpy(&d, &rng, 8);"
-      "    if (!isnan(d) && (uint32_t)w4d_qm_f64_to_f32_rto_bits((int64_t)rng) != ref_rto(d)) return 4;"
-      "    if ((int8_t)w4d_qm_round_even_i8_f64_bits((int64_t)rng) != ref_ri8(d)) return 5;"
-      "    double s = ((double)((int64_t)(rng & 0xffffu) - 32768)) / 256.0;"
-      "    int64_t sb = 0; memcpy(&sb, &s, 8);"
-      "    if ((int8_t)w4d_qm_round_even_i8_f64_bits(sb) != ref_ri8(s)) return 6;"
-      "  }"
       "  /* 2. Exhaustive 256-pattern E4M3 decode + round-trip & 65536-pattern FP16 round-trip */"
       "  for (int b = 0; b < 256; ++b) {"
       "    uint32_t u = (uint32_t)w4d_fp8_e4m3_to_f32_bits(b);"
@@ -325,7 +269,6 @@
       "  if (w4d_shm_check_upload(hd_in + 1, 12, 20, fi + 1, 24) != 0) return 13;"
       "  if (w4d_fp8_store_elem_bits(unal + 1, 16, 1, 4, 0x3f800000u) != 1) return 14;"
       "  if ((uint32_t)w4d_fp8_load_elem_bits(unal + 1, 16, 1, 4) != 0x3f800000u) return 15;"
-      "  if (w4d_qm_i8_dot_row(unal + 1, 4, unal + 7, 8, unal + 17, 16) != 1) return 16;"
       "  return r2_hostile_checks();"
       "}")
     "\n"))
@@ -346,7 +289,6 @@
       "  memcpy(req, &v1, 8); if (w4d_rl_plan_op(req, 88, &z, 0, out, 40) >= 0) return 24;"
       "  memcpy(req, &v0, 8); if (w4d_rq_plan_op(req, 72, &z, 0, out, 56) >= 0) return 25;"
       "  /* B. Negative slice lengths must never wrap or trap via SIGILL */"
-      "  if (w4d_qm_i8_dot_row(&z, 0, &z, 0, &z, -8) != 0) return 26;"
       "  if (w4d_qm_lru_pick(&z, -8, 1) != 0) return 27;"
       "  if (w4d_fp8_load_elem_bits(&z, -4, 0, 4) != 0) return 28;"
       "  if (w4d_fp8_store_elem_bits(&z, -4, 0, 4, 0x3f800000u) != 0) return 29;"
@@ -523,7 +465,7 @@
               (so-m (syms->map (parse-nm-posix-syms (s/split-lines (at r-so 1)) nil) (map)))
               (has-pub (or (has so-m "ml_test_pub_sentinel") (has so-m "_ml_test_pub_sentinel")))
               (leaked (find-leaked-syms w4d-ks so-m nil)))
-         (if (and (fx= (at r-so 0) 0) has-pub (fx>= (length w4d-ks) 39) (null leaked))
+         (if (and (fx= (at r-so 0) 0) has-pub (fx>= (length w4d-ks) 36) (null leaked))
            (progn (print (cat "[PASS] Symbol hygiene: 0 UND & " hid-lbl " across 3 W4D .o files, 0/" (str (length w4d-ks))
                               " W4D globals leaked in fresh " so-p)) t)
            (progn (print-err (cat "[FAIL] Symbol hygiene in " so-p " (w4d=" (str (length w4d-ks))
@@ -567,7 +509,7 @@
           (progn (print-err (cat "[FAIL] C11 parity/UBSan build failed: " (at rc 2))) nil)
           (let ((rr (sh/exec-cmd (list exe) "")))
             (if (fx= (at rr 0) 0)
-              (progn (print (cat "[PASS] C11 bit-exact parity (RTO, RN-i8, 256x E4M3, 65536x FP16, 2D-RoPE, Vulkan ABI, +1B unaligned) under " (str cc) (if (fx> (len trap-f) 0) " trapping UBSan" ""))) t)
+              (progn (print (cat "[PASS] C11 bit-exact parity (256x E4M3, 65536x FP16, 2D-RoPE, Vulkan ABI, +1B unaligned) under " (str cc) (if (fx> (len trap-f) 0) " trapping UBSan" ""))) t)
               (progn (print-err (cat "[FAIL] C11 parity/UBSan probe rc=" (str (at rr 0)) ": " (at rr 2))) nil))))))))
 
 ;; Builds one freestanding W4D leaf .o into tmp and returns (cons ok out-path).

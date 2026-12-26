@@ -1,6 +1,5 @@
 ;;; ext/ml/kernels/rt_w4d_quant_fp8_leaves.aln -- Freestanding Typed Alien-S leaves for:
-;;;   - ext/ml/rt_quant_matmul.h (w4d_qm_parse_mode, w4d_qm_f64_to_f32_rto_bits,
-;;;       w4d_qm_round_even_i8_f64_bits, w4d_qm_i8_dot_row, w4d_qm_validate_op,
+;;;   - ext/ml/rt_quant_matmul.h (w4d_qm_parse_mode, w4d_qm_validate_op,
 ;;;       w4d_qm_lt_plan, w4d_qm_lru_pick, w4d_qm_align256)
 ;;;   - ext/ml/rt_ffi_fp8_lt.h   (w4d_fp8_validate_desc, w4d_fp8_validate_slots,
 ;;;       w4d_fp8_err_is_oom, w4d_fp8_max_nan_f32_bits, w4d_fp8_load_elem_bits,
@@ -67,99 +66,6 @@
               (return 2))))
         (return -1)))
 
-    ;; Bit-exact IEEE-754 round-to-odd narrowing f64 bits -> f32 bits (zero double-rounding to f16/bf16).
-    (def w4d_qm_f64_to_f32_rto_bits ((d_bits i64)) -> i64
-      (let* ((sign i64 (shl (bit-and (shr d_bits 63) 1) 31))
-             (mag i64 (bit-and d_bits 9223372036854775807)))
-        (if (= mag 0) (return sign))
-        ;; NaN / Inf (exp == 0x7ff -> mag >= 0x7ff0000000000000)
-        (if (u>= mag 9218868437227405312)
-          (if (= mag 9218868437227405312)
-            (return (bit-or sign 2139095040))
-            (return (bit-or sign (bit-or 2143289344 (bit-and (shr mag 29) 4194303))))))
-        ;; Overflow to +/-Inf when RN f64->f32 rounds to Inf (mag >= 0x47effffff0000000)
-        (if (u>= mag 5183643170835005440)
-          (return (bit-or sign 2139095040)))
-        ;; Below binary32 FLT_TRUE_MIN (2^-149 = 0x36a0000000000000): truncated 0 | sticky 1 = 1
-        (if (u< mag 3936146074321813504)
-          (return (bit-or sign 1)))
-        ;; Binary32 subnormal range [2^-149, 2^-126): 0x36a0000000000000 <= mag < 0x3810000000000000
-        (if (u< mag 4039728865751334912)
-          (let* ((exp i64 (shr mag 52))
-                 (sig i64 (bit-or 4503599627370496 (bit-and mag 4503599627370495)))
-                 (sh i64 (- 926 exp))
-                 (tval i64 (shr sig sh))
-                 (mask i64 (- (shl 1 sh) 1))
-                 (sticky i64 (if (!= (bit-and sig mask) 0) 1 0)))
-            (return (bit-or sign (bit-or tval sticky)))))
-        ;; Binary32 normal range [2^-126, 2^128 - 2^103)
-        (let* ((exp i64 (shr mag 52))
-               (frac i64 (bit-and mag 4503599627370495))
-               (tval i64 (bit-or (shl (- exp 896) 23) (shr frac 29)))
-               (sticky i64 (if (!= (bit-and frac 536870911) 0) 1 0)))
-          (return (bit-or sign (bit-or tval sticky))))))
-
-    ;; Deterministic IEEE-754 round-to-nearest-even from f64 bits to signed int8 in [-127, 127] (NaN -> 0).
-    (def w4d_qm_round_even_i8_f64_bits ((d_bits i64)) -> i64
-      (let* ((sign i64 (bit-and (shr d_bits 63) 1))
-             (exp i64 (bit-and (shr d_bits 52) 2047))
-             (frac i64 (bit-and d_bits 4503599627370495)))
-        (if (= exp 2047)
-          (if (!= frac 0)
-            (return 0)
-            (return (if (!= sign 0) -127 127))))
-        (if (< exp 1022) (return 0))
-        (if (= exp 1022)
-          (if (= frac 0)
-            (return 0)
-            (return (if (!= sign 0) -1 1))))
-        (if (>= exp 1030)
-          (return (if (!= sign 0) -127 127)))
-        (let* ((sig i64 (bit-or 4503599627370496 frac))
-               (sh i64 (- 1075 exp))
-               (q i64 (shr sig sh))
-               (rem i64 (bit-and sig (- (shl 1 sh) 1)))
-               (half i64 (shl 1 (- sh 1))))
-          (if (or (u> rem half) (and (= rem half) (!= (bit-and q 1) 0)))
-            (set! q (+ q 1)))
-          (if (> q 127) (set! q 127))
-          (return (if (!= sign 0) (- 0 q) q)))))
-
-    ;; Computes exact signed int8*int8 -> int64 dot products for one activation row a_row[k] against
-    ;; n = len(out_row)/8 weight rows in w_mat[n*k], writing n i64 accumulators into out_row.
-    ;; Returns 1 on success, 0 on slice size mismatch.
-    (def w4d_qm_i8_dot_row ((a_row (slice u8)) (w_mat (slice u8)) (out_row (slice u8 mut))) -> i64
-      (let* ((k i64 (len a_row))
-             (olen i64 (len out_row)))
-        (if (or (< k 0) (or (< olen 0) (or (< (len w_mat) 0) (!= (bit-and olen 7) 0))))
-          (return 0))
-        (let ((n i64 (shr olen 3)))
-          (if (or (!= (umulh n k) 0) (or (< (* n k) 0) (< (len w_mat) (* n k))))
-            (return 0))
-          (let ((col i64 0) (woff i64 0))
-            (while (< col n)
-              (let ((acc i64 0) (j i64 0) (k4 i64 (bit-and k -4)))
-                (while (< j k4)
-                  (let* ((a0 i64 (sar (shl (at a_row j) 56) 56))
-                         (w0 i64 (sar (shl (at w_mat (+ woff j)) 56) 56))
-                         (a1 i64 (sar (shl (at a_row (+ j 1)) 56) 56))
-                         (w1 i64 (sar (shl (at w_mat (+ (+ woff j) 1)) 56) 56))
-                         (a2 i64 (sar (shl (at a_row (+ j 2)) 56) 56))
-                         (w2 i64 (sar (shl (at w_mat (+ (+ woff j) 2)) 56) 56))
-                         (a3 i64 (sar (shl (at a_row (+ j 3)) 56) 56))
-                         (w3 i64 (sar (shl (at w_mat (+ (+ woff j) 3)) 56) 56)))
-                    (set! acc (+ acc (+ (+ (* a0 w0) (* a1 w1)) (+ (* a2 w2) (* a3 w3))))))
-                  (set! j (+ j 4)))
-                (while (< j k)
-                  (let ((av i64 (sar (shl (at a_row j) 56) 56))
-                        (wv i64 (sar (shl (at w_mat (+ woff j)) 56) 56)))
-                    (set! acc (+ acc (* av wv))))
-                  (set! j (+ j 1)))
-                (put-u64! out_row (shl col 3) acc))
-              (set! woff (+ woff k))
-              (set! col (+ col 1))))
-          (return 1))))
-
     ;; Validates QUANT_MATMUL mode, dims, overflow, slot flags, and operand dtypes/shapes.
     ;; slots[0..5): 0=A, 1=W, 2=w_scale, 3=a_scale, 4=bias (each W4dQmSlot, 32 B).
     ;; Returns 0 on success (writes W4dQmPlan) or negative error code:
@@ -177,6 +83,7 @@
              (odt i64 (field-get W4dQmReq out_dt req 0))
              (scu i64 (if (!= (field-get W4dQmReq st_cuda req 0) 0) 1 0)))
         (if (u> mode 2) (return -1))
+        ;; An INT8 dot must fit i32: 131071 * 128 * 128 < 2^31.
         (let ((kmax i64 (if (= mode 0) 1048576 131071)))
           (if (or (<= m 0) (or (<= n 0) (or (<= k 0) (or (> m 1048560) (or (> n 1048560) (> k kmax))))))
             (return -2)))

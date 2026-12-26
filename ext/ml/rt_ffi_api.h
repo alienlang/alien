@@ -450,13 +450,6 @@ RT_FFI_API int32_t alien_ml_ffi_dw_next_batch(RtFfiState *handle, uint64_t strea
  * retry; a CUDA drain failure retires the stream but reports a CUDA error. */
 RT_FFI_API int32_t alien_ml_ffi_dw_close(RtFfiState *handle, uint64_t stream);
 
-#ifndef ALIEN_ML_RT_FFI_SHAMPOO_DECLS
-#define ALIEN_ML_RT_FFI_SHAMPOO_DECLS
-
-#ifdef __cplusplus
-extern "C" {
-#endif
-
 /* Shampoo grafting modes (match rt_shampoo_graft_t). */
 #define RT_FFI_SHAMPOO_GRAFT_ADAM    0u
 #define RT_FFI_SHAMPOO_GRAFT_RMSPROP 1u
@@ -530,12 +523,6 @@ RT_FFI_API int32_t alien_ml_ffi_rowwise_adagrad_step(RtFfiState *st, uint64_t we
                                                      uint64_t indices_h, uint64_t grad_h,
                                                      uint32_t rows, uint32_t cols, uint32_t count,
                                                      float lr, float eps, float weight_decay);
-
-#ifdef __cplusplus
-}
-#endif
-
-#endif /* ALIEN_ML_RT_FFI_SHAMPOO_DECLS */
 
 /* -------------------------------------------------------------------------
  * Generic INT8 Quantized Matmul (W8A16, W8A8 static, W8A8 dynamic)
