@@ -1,0 +1,754 @@
+;;; Parallel multi-core Bzip2 encoder and decoder using pmap-vec with bit-exact sequential parity and bounded waves.
+(module compress.bzip2_par
+  (export encode-par decode-par)
+  (import compress.bzip2_encode :as enc)
+  (import compress.bzip2_bits :as bits)
+  (import compress.bzip2_bwt :as bwt)
+  (import compress.bzip2_rle :as rle)
+  (import compress.bzip2_decode :as dec)
+  (import compress.codec_limits :as lim)
+  (import compress_bytes :as b)
+  (import internal_util :only (u64->fx))
+  (import result :as res)
+
+  ;; Byte-swaps a 32-bit unsigned word for big-endian strbuf-push-u32! emission.
+  (defmacro bswap32 (x)
+    `(fxor (fxor (fxshr ,x 24) (fxshl (fxand (fxshr ,x 16) 255) 8))
+           (fxor (fxshl (fxand (fxshr ,x 8) 255) 16) (fxshl (fxand ,x 255) 24))))
+
+  ;; Exact 8-byte u64 SWAR 4-run test mirroring compress.bzip2_rle/pack-bounded.
+  (defmacro no-run4-u56? (w)
+    `(let* ((nr-d1 (u64-xor ,w (u64-shr ,w (u64 8))))
+            (nr-d2 (u64-or nr-d1 (u64-shr nr-d1 (u64 8))))
+            (nr-d3 (u64-or nr-d2 (u64-shr nr-d1 (u64 16))))
+            (nr-lo (u64->fx (u64-and nr-d3 (u64 4294967295))))
+            (nr-z (fxand (fxand (fx- nr-lo 16843009) (fxxor nr-lo -1)) 2155905152)))
+       (and (fx= nr-z 0) (not (fx= (fxand (u64->fx (u64-shr nr-d1 (u64 48))) 255) 0)))))
+
+  ;; Finds the end of a homogeneous byte run of at most 255 bytes.
+  (def- run-end ((s str) (p i64) (end i64) (b i64)) -> i64
+    (if (or (fx= p end) (not (fx= (byte s p) b))) p (run-end s (fx+ p 1) end b)))
+
+  ;; Zero-allocation boundary scanner matching compress.bzip2_rle/pack-bounded byte-for-byte.
+  (def- scan-rle-end ((s str) (p i64) (end i64) (olen i64) (rle-cap i64)) -> i64
+    (cond
+      ((fx= p end) p)
+      ((and (fx<= (fx+ p 8) end) (fx<= (fx+ olen 7) rle-cap))
+       (let ((w (bytes-u64-at s p)))
+         (if (no-run4-u56? w)
+           (scan-rle-end s (fx+ p 7) end (fx+ olen 7) rle-cap)
+           (let* ((b0 (fxand (u64->fx (u64-and w (u64 255))) 255))
+                  (limit (if (fx< (fx+ p 255) end) (fx+ p 255) end))
+                  (q (run-end s (fx+ p 1) limit b0))
+                  (need (if (fx< (fx- q p) 4) (fx- q p) 5)))
+             (if (fx> (fx+ olen need) rle-cap) p
+               (scan-rle-end s q end (fx+ olen need) rle-cap))))))
+      (t
+       (let* ((b0 (byte s p))
+              (limit (if (fx< (fx+ p 255) end) (fx+ p 255) end))
+              (q (run-end s (fx+ p 1) limit b0))
+              (need (if (fx< (fx- q p) 4) (fx- q p) 5)))
+         (if (fx> (fx+ olen need) rle-cap) p
+           (scan-rle-end s q end (fx+ olen need) rle-cap))))))
+
+  ;; Copies i64-vec src[0..n) into a freshly grown !i64-vec.
+  (def- copy-i64 ((src &i64-vec) (i i64) (n i64) (dst !i64-vec)) -> !i64-vec
+    (if (fx>= i n) dst (copy-i64 src (fx+ i 1) n (i64-vec-set dst i (i64-vec-ref src i)))))
+
+  ;; Collects exact sequential Bzip2 RLE1 block start offsets across s[0..len(s)), aborting (cnt=-1) if cnt > max-cnt.
+  (def- collect-starts ((s str) (p i64) (rle-cap i64) (max-raw i64) (max-cnt i64) (cnt i64) (buf !i64-vec))
+      -> (pair i64-vec i64)
+    (cond
+      ((fx>= p (len s)) (cons buf cnt))
+      ((fx> cnt max-cnt) (cons buf -1))
+      (t
+       (let* (((b1 !i64-vec)
+               (if (fx< cnt (i64-vec-len buf)) buf
+                 (copy-i64 buf 0 cnt (i64-vec-make (fxshl (i64-vec-len buf) 1) 0))))
+              ((b2 !i64-vec) (i64-vec-set b1 cnt p))
+              (raw-end (b/min-size (len s) (fx+ p max-raw)))
+              (cap (if (fx< rle-cap 5) 5 rle-cap))
+              (nxt (scan-rle-end s p raw-end 0 cap)))
+         (collect-starts s nxt rle-cap max-raw max-cnt (fx+ cnt 1) b2)))))
+
+  ;; Splits [base..base+total) into nc balanced contiguous (lo . hi) block ranges.
+  (def- split-ranges ((base i64) (total i64) (nc i64) (ci i64) (lo i64) (acc (list (pair i64 i64))))
+      -> (vec (pair i64 i64))
+    (if (or (fx>= ci nc) (fx>= lo total))
+      (apply vec (reverse acc))
+      (let* ((rem (fx- total lo)) (left (fx- nc ci))
+             (step (fx/ (fx+ rem (fx- left 1)) left))
+             (hi (let ((h (fx+ lo step))) (if (fx< h total) h total))))
+        (split-ranges base total nc (fx+ ci 1) hi (cons (cons (fx+ base lo) (fx+ base hi)) acc)))))
+
+  ;; Pads 2..3 non-empty ranges to length 4 with empty (0 . 0) no-ops so pmap-vec forks on T=2..3.
+  (def- pad-ranges ((ranges (vec (pair i64 i64)))) -> (vec (pair i64 i64))
+    (let ((n (vec-len ranges)))
+      (cond
+        ((fx= n 2) (vec (vec-ref ranges 0) (vec-ref ranges 1) (cons 0 0) (cons 0 0)))
+        ((fx= n 3) (vec (vec-ref ranges 0) (vec-ref ranges 1) (vec-ref ranges 2) (cons 0 0)))
+        (t ranges))))
+
+  ;; Combines prior stream CRC with a k-block chunk CRC: rotl32(prior, k mod 32) ^ chunk-crc.
+  (def- combine-chunk-crc ((prior i64) (chunk-crc i64) (nblks i64)) -> i64
+    (let* ((r (fxand nblks 31))
+           (p (fxand prior 4294967295))
+           (rot (if (fx= r 0) p (fxand (fxor (fxshl p r) (fxshr p (fx- 32 r))) 4294967295))))
+      (fxxor rot (fxand chunk-crc 4294967295))))
+
+  ;; Flushes whole bytes from (bb, bc) into out until bc < 8, returning (out-str bb bc).
+  (def- flush-bits-str ((bb i64) (bc i64) (out !strbuf)) -> (values str i64 i64)
+    (if (fx< bc 8)
+      (values (strbuf-to-str out) bb bc)
+      (let* ((sh (fx- bc 8)) (bv (fxand (fxshr bb sh) 255))
+             (nb (if (fx= sh 0) 0 (fxand bb (fx- (fxshl 1 sh) 1)))))
+        (flush-bits-str nb sh (strbuf-push-byte! out bv)))))
+
+  ;; Appends byte-tail src[i..n) shifted by packed bbc = (bb << 3) | bc (bc in 1..7) into out (5 params, 0 LICM fallbacks).
+  (def- stitch-bytes-tail ((src str) (i i64) (n i64) (bbc i64) (out !strbuf)) -> (values str i64)
+    (let ((bc (fxand bbc 7)) (bb (fxshr bbc 3)))
+      (if (fx>= i n) (values (strbuf-to-str out) bb)
+        (let* ((comb (fxor (fxshl bb 8) (byte src i)))
+               (outb (fxand (fxshr comb bc) 255))
+               (nbb (fxand comb (fx- (fxshl 1 bc) 1))))
+          (stitch-bytes-tail src (fx+ i 1) n (fxor (fxshl nbb 3) bc) (strbuf-push-byte! out outb))))))
+
+  ;; Out-of-line big-endian u32 strbuf push so stitch-words stays register-lean (0 LICM fallbacks).
+  (def- push-be32 ((dst !strbuf) (w i64)) -> !strbuf
+    (strbuf-push-u32! dst (bswap32 w)))
+
+  ;; Appends 4-byte BE words src[i..n) shifted by packed bbc = (bb << 3) | bc (bc in 1..7) into out (0 LICM fallbacks).
+  (def- stitch-words ((src str) (i i64) (bbc i64) (out !strbuf)) -> (values str i64)
+    (let ((n (len src)))
+      (if (fx> (fx+ i 4) n)
+        (stitch-bytes-tail src i n bbc out)
+        (let* ((bc (fxand bbc 7))
+               (comb (fxor (fxshl (fxshr bbc 3) 32) (bytes-u32be-at src i)))
+               (nbb (fxand comb (fx- (fxshl 1 bc) 1))))
+          (stitch-words src (fx+ i 4) (fxor (fxshl nbb 3) bc)
+                        (push-be32 out (fxand (fxshr comb bc) 4294967295)))))))
+
+  ;; Pushes a list of string slices directly into dst !strbuf in ascending order.
+  (def- push-str-list! ((xs (list str)) (dst !strbuf)) -> !strbuf
+    (if (null xs) dst
+      (let ((s (car xs)))
+        (push-str-list! (cdr xs) (if (fx= (len s) 0) dst (strbuf-push-str! dst s))))))
+
+  ;; Shifts one encoded worker output pr = (bytes . ((bb<<6)|bc . ((nblks<<32)|crc))), returning chunks + next state.
+  (def- stitch-one-enc ((pr (pair str (pair i64 i64))) (crc i64) (bb i64) (bc i64) (olen i64) (cap i64))
+      -> (values str i64 i64 i64 i64 str str)
+    (let* ((bs (car pr)) (n (len bs))
+           (meta (cdr pr)) (bbc (car meta)) (nc (cdr meta))
+           (tbb (fxshr bbc 6)) (tbc (fxand bbc 63))
+           (ccrc (fxand nc 4294967295)) (nblks (fxshr nc 32)))
+      (if (fx> n (fx- cap olen))
+        (values "bzip2: output exceeds limit" crc bb bc olen "" "")
+        (bind ((shifted str) (bb1 i64))
+              (if (fx= bc 0)
+                (values bs 0)
+                (stitch-words bs 0 (fxor (fxshl bb 3) bc) (strbuf-new n)))
+          (bind ((tail-bs str) (bb2 i64) (bc2 i64))
+                (flush-bits-str (fxor (fxshl bb1 tbc) tbb) (fx+ bc tbc) (strbuf-new 8))
+            (let ((add (fx+ n (len tail-bs))))
+              (if (fx> add (fx- cap olen))
+                (values "bzip2: output exceeds limit" crc bb bc olen "" "")
+                (values "" (combine-chunk-crc crc ccrc nblks) bb2 bc2 (fx+ olen add) shifted tail-bs))))))))
+
+  ;; Stitches active worker outputs parts[i..active) into reversed chunk list acc (zero byte copy; pushed onto dst next).
+  (def- stitch-wave ((parts (vec (res/Result (pair str (pair i64 i64)) str))) (i i64) (active i64)
+                     (crc i64) (bb i64) (bc i64) (olen i64) (cap i64) (acc (list str)))
+      -> (values str i64 i64 i64 i64 (list str))
+    (if (fx>= i active)
+      (values "" crc bb bc olen (reverse acc))
+      (match (vec-ref parts i)
+        ((res/Err e) (values e crc bb bc olen nil))
+        ((res/Ok pr)
+         (bind ((err str) (crc1 i64) (bb1 i64) (bc1 i64) (olen1 i64) (s1 str) (s2 str))
+               (stitch-one-enc pr crc bb bc olen cap)
+           (if (fx> (len err) 0)
+             (values err crc1 bb1 bc1 olen1 nil)
+             (let* ((a1 (if (fx= (len s1) 0) acc (cons s1 acc)))
+                    (a2 (if (fx= (len s2) 0) a1 (cons s2 a1))))
+               (stitch-wave parts (fx+ i 1) active crc1 bb1 bc1 olen1 cap a2))))))))
+
+  ;; Emits the 48-bit EOS magic, 32-bit combined stream CRC, and zero-padded final byte onto dst.
+  (def- emit-eos ((crc i64) (bb i64) (bc i64) (olen i64) (cap i64) (dst !strbuf)) -> (res/Result str str)
+    (let ((magic (bits/eos-magic)))
+      (bind ((s1 str) (b1 i64) (c1 i64)) (flush-bits-str (fxor (fxshl bb 24) (fxshr magic 24)) (fx+ bc 24) (strbuf-new 8))
+        (bind ((s2 str) (b2 i64) (c2 i64)) (flush-bits-str (fxor (fxshl b1 24) (fxand magic 16777215)) (fx+ c1 24) (strbuf-new 8))
+          (bind ((s3 str) (b3 i64) (c3 i64)) (flush-bits-str (fxor (fxshl b2 16) (fxshr crc 16)) (fx+ c2 16) (strbuf-new 8))
+            (bind ((s4 str) (b4 i64) (c4 i64)) (flush-bits-str (fxor (fxshl b3 16) (fxand crc 65535)) (fx+ c3 16) (strbuf-new 8))
+              (let ((tail (cat s1 s2 s3 s4 (if (fx= c4 0) "" (bytes-byte (fxshl b4 (fx- 8 c4)))))))
+                (if (fx> (len tail) (fx- cap olen))
+                  (res/Err "bzip2: output exceeds limit")
+                  (res/Ok (strbuf-to-str (strbuf-push-str! dst tail)))))))))))
+
+  ;; Runs parallel waves over starts[base..nblks), bounding live worker memory and reclaiming between large waves.
+  (def- encode-waves ((s str) (starts i64-vec) (base i64) (nblks i64) (rle-cap i64) (max-raw i64)
+                      (nc i64) (wave-blks i64) (tab i32-vec) (crc i64)
+                      (bb i64) (bc i64) (olen i64) (cap i64) (dst !strbuf)) -> (res/Result str str)
+    (if (fx>= base nblks)
+      (emit-eos crc bb bc olen cap dst)
+      (let* ((rem (fx- nblks base))
+             (take (if (fx< rem wave-blks) rem wave-blks))
+             (next (fx+ base take))
+             (rem-cap (fx- cap olen)))
+        (if (fx<= take 1)
+          (match (with-arena (enc/encode-block-range s starts base next rle-cap max-raw rem-cap tab))
+            ((res/Err e) (res/Err e))
+            ((res/Ok pr)
+             (bind ((err str) (ncrc i64) (nb i64) (nbc i64) (no i64) (s1 str) (s2 str))
+                   (stitch-one-enc pr crc bb bc olen cap)
+               (if (fx> (len err) 0) (res/Err err)
+                 (let* (((d1 !strbuf) (if (fx= (len s1) 0) dst (strbuf-push-str! dst s1)))
+                        ((d2 !strbuf) (if (fx= (len s2) 0) d1 (strbuf-push-str! d1 s2))))
+                   (encode-waves s starts next nblks rle-cap max-raw nc wave-blks tab ncrc nb nbc no cap d2))))))
+          (let* ((wnc (if (fx< nc take) nc take))
+                 (ranges (split-ranges base take wnc 0 0 nil))
+                 (active (vec-len ranges))
+                 (empty-ok (res/Ok (cons "" (cons 0 0))))
+                 (parts (pmap-vec
+                          (lambda ((rg (pair i64 i64))) -> (res/Result (pair str (pair i64 i64)) str)
+                            (let ((lo (car rg)) (hi (cdr rg)))
+                              (if (fx>= lo hi) empty-ok
+                                (with-arena (enc/encode-block-range s starts lo hi rle-cap max-raw rem-cap tab)))))
+                          (pad-ranges ranges))))
+            (bind ((err str) (ncrc i64) (nb i64) (nbc i64) (no i64) (chunks (list str)))
+                  (stitch-wave parts 0 active crc bb bc olen cap nil)
+              (if (fx> (len err) 0) (res/Err err)
+                (let* (((d1 !strbuf) (push-str-list! chunks dst))
+                       (_ (if (and (fx< next nblks) (fx>= (fx* take rle-cap) 2000000)) (gc-trim!) 0)))
+                  (encode-waves s starts next nblks rle-cap max-raw nc wave-blks tab ncrc nb nbc no cap d1)))))))))
+
+  ;; Parallel Bzip2 encoder producing bit-for-bit identical output to compress.bzip2/bzip2-encode-opts.
+  (def encode-par ((s str) (level i64) (options lim/CodecLimits) (threads i64)) -> (res/Result str str)
+    (let ((cap (lim/codeclimits-max-output-bytes options))
+          (max (lim/codeclimits-max-block-bytes options)))
+      (cond
+        ((or (fx< threads 1) (fx> threads 256)) (res/Err "bzip2: threads out of allowed range"))
+        ((not (lim/valid-limits? options)) (res/Err "bzip2: invalid codec limits"))
+        ((or (fx< level 1) (fx> level 9)) (res/Err "bzip2: invalid block level"))
+        ((fx< cap 14) (res/Err "bzip2: output exceeds limit"))
+        ((and (fx< max 5) (fx> (len s) 0)) (res/Err "bzip2: block limit too small"))
+        ((or (fx<= threads 1) (fx= (len s) 0) (fx<= cap 262144) (fx< max 1000)) (enc/encode s level options))
+        (t
+         (let* ((rle-cap (b/min-size (fx* level 100000) max))
+                (max-blks (fx+ (fx/ cap 10) 4))
+                (st-pr (collect-starts s 0 rle-cap max max-blks 0 (i64-vec-make 16 0)))
+                (starts (car st-pr))
+                (nblks (cdr st-pr)))
+           (if (fx<= nblks 1)
+             (enc/encode s level options)
+             (let* ((nc-cap (cond ((fx>= rle-cap 700000) 4) ((fx>= rle-cap 550000) 6) (t 16)))
+                    (nc0 (if (fx> threads nc-cap) nc-cap threads))
+                    (nc (if (fx< nc0 nblks) nc0 nblks))
+                    (wave-blks (if (fx>= rle-cap 500000) nc (fxshl nc 1)))
+                    (tab (bits/crc-table (len s)))
+                    (init (b/min-size cap (fx+ 64 (fxshr (len s) 2))))
+                    ((dst !strbuf) (strbuf-push-byte! (strbuf-push-str! (strbuf-new init) "BZh") (fx+ 48 level))))
+               (encode-waves s starts 0 nblks rle-cap max nc wave-blks tab 0 0 0 4 cap dst))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Parallel Bzip2 decoder (bit-aligned magic scan + adaptive wave-bounded verified decode)
+  ;; Candidate result representation (zero structs): (text . i64-vec[ok, end-bit, crc, bwt-lim, room])
+  ;; ---------------------------------------------------------------------------
+
+  ;; Packs a decoded candidate result into (text . 5-slot i64-vec) with zero struct declarations.
+  (def- mk-cand ((ok i64) (end-bit i64) (crc i64) (text str) (bwt-lim i64) (room i64)) -> (pair str i64-vec)
+    (let* (((v !i64-vec) (i64-vec-make 5 0))
+           ((v1 !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-set v 0 ok) 1 end-bit) 2 crc)))
+      (cons text (i64-vec-set (i64-vec-set v1 3 bwt-lim) 4 room))))
+
+  ;; Builds a successful candidate decode result.
+  (def- mk-cand-ok ((end-bit i64) (crc i64) (data str) (bwt-lim i64) (room i64)) -> (pair str i64-vec)
+    (mk-cand 1 end-bit crc data bwt-lim room))
+
+  ;; Builds a failed candidate decode result carrying its exact sequential error message.
+  (def- mk-cand-err ((err str) (bwt-lim i64) (room i64)) -> (pair str i64-vec)
+    (mk-cand 0 0 0 err bwt-lim room))
+
+  ;; Appends decoded block bytes into capped zero-copy !u8-vec dst[0..olen) (never exceeds maxo + 64 bytes).
+  (def- append-dst! ((dst !u8-vec) (olen i64) (data str) (maxo i64)) -> !u8-vec
+    (let ((dn (len data)))
+      (if (fx= dn 0) dst
+        (let (((d0 !u8-vec) (bwt/ensure-dst0 dst olen dn (fx+ olen dn) maxo)))
+          (u8-vec-copy-str d0 olen data)))))
+
+  ;; Freezes !u8-vec dst[0..olen) into a string in place via zero-copy rt_fbip_bytes_from_tvec.
+  (def- finish-dst ((dst !u8-vec) (olen i64)) -> (res/Result str str)
+    (if (fx= olen 0) (res/Ok "") (res/Ok (bytes-from-tvec dst 0 olen))))
+
+  ;; Builds the 256-byte lookup table mapping shifted byte-1 of 0x314159265359 to shift r (0..7) or 255.
+  (def- make-magic-lut () -> u8-vec
+    (let* (((v !u8-vec) (u8-vec-make 256 255))
+           ((v !u8-vec) (u8-vec-set v 65 0))
+           ((v !u8-vec) (u8-vec-set v 160 1))
+           ((v !u8-vec) (u8-vec-set v 80 2))
+           ((v !u8-vec) (u8-vec-set v 40 3))
+           ((v !u8-vec) (u8-vec-set v 20 4))
+           ((v !u8-vec) (u8-vec-set v 138 5))
+           ((v !u8-vec) (u8-vec-set v 197 6)))
+      (u8-vec-set v 98 7)))
+
+  ;; Cold helper recording one verified candidate bit position bp into out (out[0] holds count, out[1..cnt] holds bits).
+  (def- push-cand-pos ((out !i64-vec) (bp i64)) -> !i64-vec
+    (let* ((cnt (i64-vec-ref out 0))
+           (slot (fx+ cnt 1))
+           ((o1 !i64-vec)
+            (if (fx< slot (i64-vec-len out)) out
+              (copy-i64 out 0 slot (i64-vec-make (fxshl (i64-vec-len out) 1) 0)))))
+      (i64-vec-set (i64-vec-set o1 slot bp) 0 slot)))
+
+  ;; Scans byte range s[i..hi) for 48-bit bit-aligned block magic 0x314159265359 (5 params, 0 LICM fallbacks).
+  ;; Stores candidate count at out[0] and sorted bit positions at out[1..cnt], bounded by 65536.
+  (def- scan-magic-range ((s str) (i i64) (hi i64) (lut &u8-vec) (out !i64-vec)) -> !i64-vec
+    (if (or (fx>= i hi) (fx>= (i64-vec-ref out 0) 65536))
+      out
+      (let ((r (u8-vec-ref lut (byte s i))))
+        (if (fx= r 255)
+          (scan-magic-range s (fx+ i 1) hi lut out)
+          (let ((bp (fx+ (fxshl (fx- i 1) 3) r)))
+            (if (fx= (bits/read-bits s bp 48) (bits/block-magic))
+              (scan-magic-range s (fx+ i 1) hi lut (push-cand-pos out bp))
+              (scan-magic-range s (fx+ i 1) hi lut out)))))))
+
+  ;; Flattens per-slice candidate vectors (out[0] = cnt, out[1..cnt] = bits) into one sorted i64-vec.
+  (def- concat-cands ((parts (vec i64-vec)) (w i64) (nw i64) (j i64) (off i64) (out !i64-vec)) -> i64-vec
+    (if (fx>= w nw) out
+      (let* ((v (vec-ref parts w)) (m (i64-vec-ref v 0)))
+        (if (fx>= j m)
+          (concat-cands parts (fx+ w 1) nw 0 (fx+ off m) out)
+          (concat-cands parts w nw (fx+ j 1) off (i64-vec-set out (fx+ off j) (i64-vec-ref v (fx+ j 1))))))))
+
+  ;; Sums total candidate counts across scanner partitions.
+  (def- sum-cands ((parts (vec i64-vec)) (w i64) (nw i64) (acc i64)) -> i64
+    (if (fx>= w nw) acc (sum-cands parts (fx+ w 1) nw (fx+ acc (i64-vec-ref (vec-ref parts w) 0)))))
+
+  ;; Strips slot-0 count header from a single-partition candidate buffer into out[0..cnt).
+  (def- copy-cands-1 ((src &i64-vec) (i i64) (n i64) (dst !i64-vec)) -> i64-vec
+    (if (fx>= i n) dst (copy-cands-1 src (fx+ i 1) n (i64-vec-set dst i (i64-vec-ref src (fx+ i 1))))))
+
+  ;; Finds candidate 48-bit block-magic bit offsets across s (parallelized via pmap-vec on large inputs).
+  (def- find-block-cands ((s str) (nc i64)) -> (pair i64-vec i64)
+    (let* ((n (len s)) (hi (fx- n 5)) (lut (make-magic-lut)))
+      (cond
+        ((fx<= hi 1) (cons (i64-vec-make 0 0) 0))
+        ((or (fx<= nc 1) (fx< n 262144))
+         (let* (((raw !i64-vec) (scan-magic-range s 1 hi lut (i64-vec-make 32 0)))
+                (cnt (i64-vec-ref raw 0)))
+           (cons (copy-cands-1 raw 0 cnt (i64-vec-make cnt 0)) cnt)))
+        (t
+         (let* ((ranges (split-ranges 1 (fx- hi 1) nc 0 0 nil))
+                (active (vec-len ranges))
+                (parts (pmap-vec
+                         (lambda ((rg (pair i64 i64))) -> i64-vec
+                           (let ((lo (car rg)) (rhi (cdr rg)))
+                             (if (fx>= lo rhi) (i64-vec-make 1 0)
+                               (let (((v !i64-vec) (scan-magic-range s lo rhi lut (i64-vec-make 16 0)))) v))))
+                         (pad-ranges ranges)))
+                (tot (sum-cands parts 0 active 0)))
+           (cons (concat-cands parts 0 active 0 0 (i64-vec-make tot 0)) tot))))))
+
+  ;; Pre-allocates worker RLE1 output buffer at min(est-out, out-room) when high expansion is expected, avoiding 1M->2M->4M->8M->16M arena doubling.
+  (def- pre-out-buf ((budget i64) (est-out i64) (out-room i64)) -> !u8-vec
+    (if (fx> est-out (fxshl budget 1))
+      (bwt/ensure-dst0 (u8-vec-make 0 0) 0 (b/min-size est-out out-room) out-room out-room)
+      (u8-vec-make 0 0)))
+
+  ;; Decodes one candidate block starting at bit offset cbit using bwt-room for BWT limit and out-room for RLE1 output cap.
+  (def- decode-one-cand ((s str) (cbit i64) (budget i64) (bwt-room i64) (out-room i64) (est-out i64) (lut u8-vec))
+      -> (pair str i64-vec)
+    (let* ((want (bits/read-bits s (fx+ cbit 48) 32))
+           (q (fx+ cbit 80))
+           (bwt-lim (let ((bl (fx+ bwt-room (fxshr bwt-room 2)))) (if (fx< bl budget) bl budget))))
+      (if (fx< want 0)
+        (mk-cand-err "bzip2: truncated block marker or CRC" bwt-lim out-room)
+        (let* (((tr1 !u8-vec) (dec/parse-block-reuse s q bwt-lim (u8-vec-make 0 0)))
+               (tail (fx- (u8-vec-len tr1) 1600))
+               (st (u8-vec-ref tr1 (fx+ tail 1576))))
+          (if (not (fx= st 0))
+            (mk-cand-err (dec/parse-err-msg st) bwt-lim out-room)
+            (let ((n1 (u8-vec-u56-at tr1 (fx+ tail 1536))) (o1 (u8-vec-u56-at tr1 (fx+ tail 1544)))
+                  (r1 (u8-vec-u56-at tr1 (fx+ tail 1552))) (end1 (u8-vec-u56-at tr1 (fx+ tail 1560))))
+              (cond
+                ((fx= r1 1)
+                 (match (rle/decode (bwt/inverse (bytes-from-tvec tr1 0 n1) o1) t out-room)
+                   ((res/Err err) (mk-cand-err err bwt-lim out-room))
+                   ((res/Ok data)
+                    (let ((got (bits/crc32 data 0 (len data) (bits/crc-table (len data)))))
+                      (if (not (fx= got want))
+                        (mk-cand-err "bzip2: block CRC mismatch" bwt-lim out-room)
+                        (mk-cand-ok end1 got data bwt-lim out-room))))))
+                ((or (fx< n1 16384) (fx> n1 1048575))
+                 (let* (((d1 !u8-vec) (bwt/walk-rle1-into-u8-tail tr1 n1 o1 0 out-room out-room (pre-out-buf budget est-out out-room)))
+                        (hdr (u8-vec-u56-at d1 (fx- (u8-vec-len d1) 48))))
+                   (cond
+                     ((fx= hdr 0) (mk-cand-err "bzip2: output exceeds limit" bwt-lim out-room))
+                     ((fx= hdr 1) (mk-cand-err "bzip2: truncated RLE count" bwt-lim out-room))
+                     (t (let* ((olen1 (fx- hdr 2))
+                               (got (if (fx< olen1 256)
+                                      (bits/crc32-u8vec-nibble d1 0 olen1)
+                                      (bits/crc32-hw-u8vec d1 0 olen1 lut))))
+                          (if (not (fx= got want))
+                            (mk-cand-err "bzip2: block CRC mismatch" bwt-lim out-room)
+                            (mk-cand-ok end1 got (if (fx= olen1 0) "" (bytes-from-tvec d1 0 olen1)) bwt-lim out-room)))))))
+                (t
+                 (let* ((k (if (fx>= n1 65536) 128 32))
+                        (need-t (fx+ n1 (fxshl k 1)))
+                        (need-r (fx+ 8208 (fxshl (fx+ (fx+ (fxshr n1 12) k) 2) 12)))
+                        ((t1 !i32-vec) (bwt/mark-cuts (bwt/scatter-lf-u8-tail tr1 n1 0 (i32-vec-make need-t 0)) n1 o1 k))
+                        ((r1 !u8-vec) (bwt/walk-cut12 t1 n1 k (u8-vec-make need-r 0))))
+                   (if (fx= (u8-vec-ref r1 68) 1)
+                     (let* (((d1 !u8-vec) (bwt/rle1-expand-paged-at0 r1 n1 0 out-room out-room (pre-out-buf budget est-out out-room)))
+                            (hdr (u8-vec-u56-at d1 (fx- (u8-vec-len d1) 48))))
+                       (cond
+                         ((fx= hdr 0) (mk-cand-err "bzip2: output exceeds limit" bwt-lim out-room))
+                         ((fx= hdr 1) (mk-cand-err "bzip2: truncated RLE count" bwt-lim out-room))
+                         (t (let* ((olen1 (fx- hdr 2)) (got (bits/crc32-hw-u8vec d1 0 olen1 lut)))
+                              (if (not (fx= got want))
+                                (mk-cand-err "bzip2: block CRC mismatch" bwt-lim out-room)
+                                (mk-cand-ok end1 got (if (fx= olen1 0) "" (bytes-from-tvec d1 0 olen1)) bwt-lim out-room))))))
+                     (let* (((t2 !i32-vec) (bwt/unmark-cuts t1 n1 k))
+                            ((d1 !u8-vec) (bwt/walk-rle1-resume-at0 t2 o1 n1 256 0 (fx+ n1 (fxshr n1 3)) out-room out-room (pre-out-buf budget est-out out-room)))
+                            (hdr (u8-vec-u56-at d1 (fx- (u8-vec-len d1) 48))))
+                       (cond
+                         ((fx= hdr 0) (mk-cand-err "bzip2: output exceeds limit" bwt-lim out-room))
+                         ((fx= hdr 1) (mk-cand-err "bzip2: truncated RLE count" bwt-lim out-room))
+                         (t (let* ((olen1 (fx- hdr 2)) (got (bits/crc32-hw-u8vec d1 0 olen1 lut)))
+                              (if (not (fx= got want))
+                                (mk-cand-err "bzip2: block CRC mismatch" bwt-lim out-room)
+                                (mk-cand-ok end1 got (if (fx= olen1 0) "" (bytes-from-tvec d1 0 olen1)) bwt-lim out-room))))))))))))))))
+
+  ;; Advances candidate index past false-positive bit positions strictly before target-bit.
+  (def- skip-cands-before ((cands i64-vec) (ci i64) (ncands i64) (target-bit i64)) -> i64
+    (if (or (fx>= ci ncands) (fx>= (i64-vec-ref cands ci) target-bit)) ci
+      (skip-cands-before cands (fx+ ci 1) ncands target-bit)))
+
+  ;; Builds a padded candidate-index task vector of length >= 4 for pmap-vec (negative slots are no-ops).
+  (def- make-cand-tasks ((cands i64-vec) (ci i64) (take i64) (i i64) (acc (list i64))) -> (vec i64)
+    (if (fx>= i take)
+      (let* ((xs (reverse acc)) (v (apply vec xs)))
+        (cond
+          ((fx= take 2) (vec (vec-ref v 0) (vec-ref v 1) -1 -1))
+          ((fx= take 3) (vec (vec-ref v 0) (vec-ref v 1) (vec-ref v 2) -1))
+          (t v)))
+      (make-cand-tasks cands ci take (fx+ i 1) (cons (i64-vec-ref cands (fx+ ci i)) acc))))
+
+  ;; Sequential tail decoder from any mid-stream bit/byte position so exact error messages never diverge.
+  (def- seq-finish ((s str) (p i64) (lim lim/CodecLimits) (budget i64) (crc i64) (lut u8-vec)
+                    (olen i64) (dst !u8-vec)) -> (res/Result str str)
+    (if (fx< budget 0)
+      (cond
+        ((fx= p (len s)) (finish-dst dst olen))
+        ((or (fx> (fx+ p 4) (len s)) (not (string-eq-at s p "BZh"))) (res/Err "bzip2: invalid stream header"))
+        (t (let* ((level (fx- (byte s (fx+ p 3)) 48)) (b0 (fx* level 100000)) (cap (lim/codeclimits-max-block-bytes lim)))
+             (if (or (fx< level 1) (fx> level 9)) (res/Err "bzip2: invalid block-size digit")
+               (seq-finish s (fxshl (fx+ p 4) 3) lim (if (fx< b0 cap) b0 cap) 0 lut olen dst)))))
+      (let ((magic (bits/read-bits s p 48)) (want (bits/read-bits s (fx+ p 48) 32)) (q (fx+ p 80)))
+        (cond
+          ((fx< want 0) (res/Err "bzip2: truncated block marker or CRC"))
+          ((fx= magic (bits/eos-magic))
+           (let ((pad (fxand (fx- 0 q) 7)))
+             (cond
+               ((not (fx= want crc)) (res/Err "bzip2: stream CRC mismatch"))
+               ((not (fx= (bits/read-bits s q pad) 0)) (res/Err "bzip2: invalid stream padding"))
+               (t (seq-finish s (fxshr (fx+ q pad) 3) lim -1 0 lut olen dst)))))
+          ((not (fx= magic (bits/block-magic))) (res/Err "bzip2: invalid block magic"))
+          (t
+           (let* ((cap (lim/codeclimits-max-block-bytes lim)) (maxo (lim/codeclimits-max-output-bytes lim))
+                  (left (fx- maxo olen)) (room (if (fx< cap left) cap left))
+                  (dc (with-arena (decode-one-cand s p budget room room 0 lut)))
+                  (mv (cdr dc)))
+             (if (fx= (i64-vec-ref mv 0) 0)
+               (res/Err (car dc))
+               (let ((data (car dc)))
+                 (seq-finish s (i64-vec-ref mv 1) lim budget (bits/combine crc (i64-vec-ref mv 2)) lut
+                             (fx+ olen (len data)) (append-dst! dst olen data maxo))))))))))
+
+  ;; Verifies EOS marker and optional next concatenated BZh member header at bit offset p.
+  ;; Returns (st exp-bit budget crc msg) where st: 0=Done, 1=Err, 2=Next.
+  (def- step-after-block ((s str) (p i64) (lim lim/CodecLimits) (budget i64) (crc i64)) -> (values i64 i64 i64 i64 str)
+    (let ((magic (bits/read-bits s p 48)) (want (bits/read-bits s (fx+ p 48) 32)) (q (fx+ p 80)))
+      (cond
+        ((fx< want 0) (values 1 0 0 0 "bzip2: truncated block marker or CRC"))
+        ((fx= magic (bits/eos-magic))
+         (let ((pad (fxand (fx- 0 q) 7)))
+           (cond
+             ((not (fx= want crc)) (values 1 0 0 0 "bzip2: stream CRC mismatch"))
+             ((not (fx= (bits/read-bits s q pad) 0)) (values 1 0 0 0 "bzip2: invalid stream padding"))
+             (t
+              (let ((np (fxshr (fx+ q pad) 3)))
+                (cond
+                  ((fx= np (len s)) (values 0 0 0 0 ""))
+                  ((or (fx> (fx+ np 4) (len s)) (not (string-eq-at s np "BZh")))
+                   (values 1 0 0 0 "bzip2: invalid stream header"))
+                  (t
+                   (let* ((level (fx- (byte s (fx+ np 3)) 48))
+                          (b0 (fx* level 100000)) (cap (lim/codeclimits-max-block-bytes lim)))
+                     (if (or (fx< level 1) (fx> level 9))
+                       (values 1 0 0 0 "bzip2: invalid block-size digit")
+                       (step-after-block s (fxshl (fx+ np 4) 3) lim (if (fx< b0 cap) b0 cap) 0))))))))))
+        ((fx= magic (bits/block-magic)) (values 2 p budget crc ""))
+        (t (values 1 0 0 0 "bzip2: invalid block magic")))))
+
+  ;; Computes max byte length across a list of decoded block strings.
+  (def- max-str-len ((xs (list str)) (m i64)) -> i64
+    (if (null xs) m
+      (let ((n (len (car xs))))
+        (max-str-len (cdr xs) (if (fx> n m) n m)))))
+
+  ;; Counts elements in a list of strings.
+  (def- count-strs ((xs (list str)) (c i64)) -> i64
+    (if (null xs) c (count-strs (cdr xs) (fx+ c 1))))
+
+  ;; Appends a list of verified decoded block strings directly into capped zero-copy !u8-vec dst.
+  ;; On the first wave of a multi-wave stream (olen == 0), pre-sizes dst from observed block density to avoid 32->64 MiB doubling.
+  (def- append-list-dst! ((dst !u8-vec) (olen i64) (xs (list str)) (rem-cands i64) (maxo i64)) -> !u8-vec
+    (if (null xs) dst
+      (let* (((d0 !u8-vec)
+              (if (and (fx= olen 0) (fx> rem-cands 0) (fx= (u8-vec-len dst) 0))
+                (let* ((wblks (count-strs xs 0))
+                       (wbytes (sum-str-lens xs 0))
+                       (tot-blks (fx+ wblks rem-cands))
+                       (est0 (if (fx> wblks 0) (fx/ (fx* wbytes tot-blks) wblks) wbytes))
+                       (est1 (fx+ est0 (fxshr est0 4)))
+                       (snap (fx- maxo (fxshr maxo 2)))
+                       (est (if (or (fx> est1 maxo) (fx>= est1 snap)) maxo est1)))
+                  (bwt/ensure-dst0 dst 0 est maxo maxo))
+                dst)))
+        (append-list-dst-loop! d0 olen xs maxo))))
+
+  ;; Sums byte lengths across a list of strings.
+  (def- sum-str-lens ((xs (list str)) (acc i64)) -> i64
+    (if (null xs) acc (sum-str-lens (cdr xs) (fx+ acc (len (car xs))))))
+
+  ;; Tail-recursive inner copy loop appending decoded block strings into !u8-vec dst.
+  (def- append-list-dst-loop! ((dst !u8-vec) (olen i64) (xs (list str)) (maxo i64)) -> !u8-vec
+    (if (null xs) dst
+      (let* ((data (car xs)) (dn (len data)))
+        (append-list-dst-loop! (append-dst! dst olen data maxo) (fx+ olen dn) (cdr xs) maxo))))
+
+  ;; Verifies wave worker results[wi..take) in strict stream order, collecting verified block pointers (zero copy).
+  ;; Returns (st exp-bit budget crc olen nci msg blocks) where st: 0=Done, 1=Err, 2=Next, 3=SingleSeqStep.
+  (def- stitch-dec-wave ((s str) (cands i64-vec) (ci0 i64) (results (vec (pair str i64-vec))) (wi i64) (take i64)
+                         (lim lim/CodecLimits) (wave-budget i64) (exp-bit i64) (budget i64) (crc i64)
+                         (olen i64) (acc (list str))) -> (values i64 i64 i64 i64 i64 i64 str (list str))
+    (cond
+      ((fx>= wi take) (values 2 exp-bit budget crc olen (fx+ ci0 take) "" (reverse acc)))
+      ((not (fx= budget wave-budget)) (values 2 exp-bit budget crc olen (fx+ ci0 wi) "" (reverse acc)))
+      (t
+       (let ((cbit (i64-vec-ref cands (fx+ ci0 wi))))
+         (cond
+           ((fx< cbit exp-bit)
+            (stitch-dec-wave s cands ci0 results (fx+ wi 1) take lim wave-budget exp-bit budget crc olen acc))
+           ((fx> cbit exp-bit)
+            (values 3 exp-bit budget crc olen (fx+ ci0 wi) "" (reverse acc)))
+           (t
+            (let* ((dc (vec-ref results wi))
+                   (mv (cdr dc))
+                   (ok (not (fx= (i64-vec-ref mv 0) 0)))
+                   (end-bit (i64-vec-ref mv 1))
+                   (ccrc (i64-vec-ref mv 2))
+                   (dc-bwt (i64-vec-ref mv 3))
+                   (dc-room (i64-vec-ref mv 4))
+                   (cap (lim/codeclimits-max-block-bytes lim))
+                   (maxo (lim/codeclimits-max-output-bytes lim))
+                   (left (fx- maxo olen))
+                   (room (if (fx< cap left) cap left))
+                   (bwt-lim (let ((bl (fx+ room (fxshr room 2)))) (if (fx< bl budget) bl budget))))
+              (cond
+                ((not ok)
+                 (if (and (fx= bwt-lim dc-bwt) (fx= room dc-room))
+                   (values 1 0 0 0 0 0 (car dc) nil)
+                   (values 3 exp-bit budget crc olen (fx+ ci0 wi) "" (reverse acc))))
+                ((fx> (len (car dc)) room)
+                 (if (and (fx= bwt-lim dc-bwt) (fx= room dc-room))
+                   (values 1 0 0 0 0 0 "bzip2: output exceeds limit" nil)
+                   (values 3 exp-bit budget crc olen (fx+ ci0 wi) "" (reverse acc))))
+                (t
+                 (let* ((data (car dc))
+                        (olen1 (fx+ olen (len data)))
+                        (crc1 (bits/combine crc ccrc))
+                        (acc1 (if (fx= (len data) 0) acc (cons data acc))))
+                   (bind ((st i64) (nb i64) (nbud i64) (ncrc i64) (msg str))
+                         (step-after-block s end-bit lim budget crc1)
+                     (if (fx= st 2)
+                       (stitch-dec-wave s cands ci0 results (fx+ wi 1) take lim wave-budget nb nbud ncrc olen1 acc1)
+                       (values st nb nbud ncrc olen1 (fx+ ci0 (fx+ wi 1)) msg (reverse acc1))))))))))))))
+
+  ;; Computes worker count for one wave under strict working-set cap (keeps large-decode and CRC-fail RSS <= +64 MiB).
+  ;; Caps L1..L5 waves at 8 workers, L6..L9 at 6, bounds high-expansion waves (est-out > 2 * budget) to 3 (or 2 when
+  ;; est-out > 6 MiB), and isolates single > 13 MiB blocks (1) so ordinary blocks immediately resume parallel waves.
+  (def- choose-wave-workers ((rem-c i64) (nc i64) (budget i64) (est-out i64)) -> i64
+    (if (fx> est-out 13631488)
+      1
+      (let* ((scratch (fx+ 65536 (fx* budget 6)))
+             (per-w (fx+ scratch est-out))
+             (mem-cap (if (fx>= budget 600000) 41943040 60817408))
+             (floor-w (if (fx> est-out 6291456) 2 3))
+             (mem-w0 (let ((m (fx/ mem-cap per-w))) (if (fx< m floor-w) floor-w m)))
+             (hi-cap (if (fx> est-out (fxshl budget 1)) 3 mem-w0))
+             (lvl-cap
+               (cond
+                 ((fx>= budget 600000) nc)
+                 ((fx< nc 8) nc)
+                 (t 8)))
+             (mem-w (if (fx< hi-cap mem-w0) hi-cap mem-w0))
+             (w0 (if (fx< rem-c lvl-cap) rem-c lvl-cap)))
+        (if (fx< mem-w w0) mem-w w0))))
+
+  ;; Decodes ONLY the single block at exp-bit sequentially (for oversized run-heavy blocks) and returns next state.
+  ;; Returns (st next-bit next-budget next-crc next-olen next-est-out msg data) where st: 0=Done, 1=Err, 2=Resume.
+  (def- decode-one-seq-step ((s str) (exp-bit i64) (lim lim/CodecLimits) (budget i64) (crc i64) (olen i64)
+                             (est-out i64) (lut u8-vec)) -> (values i64 i64 i64 i64 i64 i64 str str)
+    (let* ((cap (lim/codeclimits-max-block-bytes lim))
+           (maxo (lim/codeclimits-max-output-bytes lim))
+           (left (fx- maxo olen))
+           (room (if (fx< cap left) cap left))
+           (dc (decode-one-cand s exp-bit budget room room est-out lut))
+           (mv (cdr dc)))
+      (if (fx= (i64-vec-ref mv 0) 0)
+        (values 1 0 0 0 0 0 (car dc) "")
+        (let* ((data (car dc))
+               (blen (len data))
+               (olen1 (fx+ olen blen))
+               (crc1 (bits/combine crc (i64-vec-ref mv 2)))
+               (need-est (fx+ blen (fxshr blen 3)))
+               (est1 (if (fx> need-est est-out) (b/min-size need-est 16777216) est-out)))
+          (bind ((st i64) (nb i64) (nbud i64) (ncrc i64) (msg str))
+                (step-after-block s (i64-vec-ref mv 1) lim budget crc1)
+            (values st nb nbud ncrc olen1 est1 msg data))))))
+
+  ;; Wave-bounded parallel decode loop across candidate block positions; oversized blocks run singly then resume parallel.
+  ;; Negative est-out requests a tail-position gc-trim! on entry after the previous wave's results/blks are dead.
+  (def- decode-waves ((s str) (cands i64-vec) (ci i64) (ncands i64) (lim lim/CodecLimits)
+                      (exp-bit i64) (budget i64) (crc i64) (olen i64) (nc i64) (est-arg i64) (lut u8-vec)
+                      (dst !u8-vec)) -> (res/Result str str)
+    (let* ((_ (if (fx< est-arg 0) (gc-trim!) 0))
+           (est-out (if (fx< est-arg 0) (fx- 0 est-arg) est-arg))
+           (ci1 (skip-cands-before cands ci ncands exp-bit)))
+      (if (or (fx>= ci1 ncands) (not (fx= (i64-vec-ref cands ci1) exp-bit)))
+        (seq-finish s exp-bit lim budget crc lut olen dst)
+        (let* ((cap (lim/codeclimits-max-block-bytes lim))
+               (maxo (lim/codeclimits-max-output-bytes lim))
+               (left (fx- maxo olen))
+               (room (if (fx< cap left) cap left))
+               (rem-c (fx- ncands ci1))
+               (base-est (fx+ budget (fxshr budget 2)))
+               (take0 (choose-wave-workers rem-c nc budget est-out))
+               (take (if (and (fx= olen 0) (fx>= budget 600000))
+                       (cond
+                         ((and (fx<= ncands 8) (fx> take0 2)) 2)
+                         ((and (fx<= ncands 36) (fx> take0 3)) 3)
+                         (t take0))
+                       take0)))
+          (cond
+            ((or (fx<= rem-c 1) (fx<= take 0)) (seq-finish s exp-bit lim budget crc lut olen dst))
+            ((fx<= take 1)
+             (bind ((st i64) (nb i64) (nbud i64) (ncrc i64) (nolen i64) (_est i64) (msg str) (data str))
+                   (with-arena (decode-one-seq-step s exp-bit lim budget crc olen 0 lut))
+               (let* ((dlen (len data))
+                      ((d1 !u8-vec) (append-dst! dst olen data maxo))
+                      (hi-exp (fx> dlen (fxshl budget 1)))
+                      (obs (fx+ dlen (fxshr dlen 3)))
+                      (next-est0 (if hi-exp (b/min-size obs 16777216) base-est))
+                      (do-trim (and (fx= st 2) (fx> (fx- ncands (fx+ ci1 1)) 1)
+                                    (or (fx> dlen 13631488)
+                                        (and hi-exp (not (fx= (fxshr olen 24) (fxshr nolen 24)))))))
+                      (next-est (if do-trim (fx- 0 next-est0) next-est0)))
+                 (cond
+                   ((fx= st 0) (finish-dst d1 nolen))
+                   ((fx= st 1) (res/Err msg))
+                   (t (decode-waves s cands (fx+ ci1 1) ncands lim nb nbud ncrc nolen nc next-est lut d1))))))
+            (t
+             (let* ((empty-dc (mk-cand-err "" 0 0))
+                    (wcap0 (fx/ (if (fx= take 3) 35651584 25165824) take))
+                    (wcap (if (and (fx> take 3) (fx<= est-out (fxshl budget 1)))
+                            (b/min-size wcap0 (fxshl budget 1))
+                            wcap0))
+                    (out-room (if (fx< room wcap) room wcap))
+                    (tasks (make-cand-tasks cands ci1 take 0 nil))
+                    (results (pmap-vec
+                               (lambda ((cbit i64)) -> (pair str i64-vec)
+                                 (if (fx< cbit 0) empty-dc
+                                   (with-arena (decode-one-cand s cbit budget room out-room est-out lut))))
+                               tasks)))
+               (bind ((st i64) (nb i64) (nbud i64) (ncrc i64) (nolen i64) (nci i64) (msg str) (blks (list str)))
+                 (stitch-dec-wave s cands ci1 results 0 take lim budget exp-bit budget crc olen nil)
+                 (let* ((prev-cap (u8-vec-len dst))
+                        ((d1 !u8-vec) (append-list-dst! dst olen blks (if (fx= st 0) 0 (fx- ncands nci)) maxo))
+                        (dst-grew (and (fx>= prev-cap 16777216) (fx> (u8-vec-len d1) prev-cap))))
+                   (cond
+                     ((fx= st 0) (finish-dst d1 nolen))
+                     ((fx= st 1) (res/Err msg))
+                     ((fx= st 3)
+                      (let ((_ (if (fx>= (fx* take budget) 2000000) (gc-trim!) 0)))
+                        (bind ((st2 i64) (nb2 i64) (nbud2 i64) (ncrc2 i64) (nolen2 i64) (est2 i64) (msg2 str) (data2 str))
+                          (with-arena (decode-one-seq-step s nb lim nbud ncrc nolen est-out lut))
+                          (cond
+                            ((fx= st2 1) (res/Err msg2))
+                            ((and (fx= st2 0) (fx= nolen 0)) (res/Ok data2))
+                            ((fx= st2 0) (finish-dst (append-dst! d1 nolen data2 maxo) nolen2))
+                            (t
+                             (let* (((d1b !u8-vec)
+                                      (if (and (fx= nolen 0) (fx= (u8-vec-len d1) 0) (fx> (fx- ncands nci) 1) (fx> (len data2) 0))
+                                        (let* ((used-b (fx- nb2 nb))
+                                               (rem-b (fx- (fxshl (len s) 3) nb2))
+                                               (rem-est (if (fx> used-b 0) (fx/ (fx* (len data2) rem-b) used-b) (fx* (fx- ncands nci) base-est)))
+                                               (cap-est (fx+ (len data2) (fx+ rem-est (fxshr rem-est 3))))
+                                               (est (if (fx> cap-est maxo) maxo cap-est)))
+                                          (bwt/ensure-dst0 d1 0 est maxo maxo))
+                                        d1))
+                                    (d1b-cap (u8-vec-len d1b))
+                                    ((d2 !u8-vec) (append-dst! d1b nolen data2 maxo))
+                                    (do-trim (or (fx>= (len data2) 2097152)
+                                                 (and (fx>= d1b-cap 16777216) (fx> (u8-vec-len d2) d1b-cap))))
+                                    (next-est2 (if do-trim (fx- 0 est2) est2)))
+                               (decode-waves s cands nci ncands lim nb2 nbud2 ncrc2 nolen2 nc next-est2 lut d2)))))))
+                     (t
+                      (let* ((wmax (max-str-len blks 0))
+                             (hi-exp (fx> wmax (fxshl budget 1)))
+                             (obs (fx+ wmax (fxshr wmax 3)))
+                             (next-est0 (if (fx> obs base-est)
+                                          (b/min-size obs 16777216)
+                                          (let ((d (fxshr (fx+ est-out base-est) 1)))
+                                            (if (fx< d base-est) base-est d))))
+                             (do-trim (or dst-grew
+                                          (and hi-exp (fx> (fx- ncands nci) 1)
+                                               (not (fx= (fxshr olen 24) (fxshr nolen 24))))))
+                             (next-est (if do-trim (fx- 0 next-est0) next-est0)))
+                        (decode-waves s cands nci ncands lim nb nbud ncrc nolen nc next-est lut d1)))))))))))))
+
+  ;; Parallel Bzip2 decoder supporting multi-block and concatenated streams with exact sequential semantics and error order.
+  (def decode-par ((s str) (lim lim/CodecLimits) (threads i64)
+                   (seq-fallback (fn (str lim/CodecLimits) (res/Result str str)))) -> (res/Result str str)
+    (cond
+      ((or (fx< threads 1) (fx> threads 256)) (res/Err "bzip2: threads out of allowed range"))
+      ((not (lim/valid-limits? lim)) (res/Err "bzip2: invalid codec limits"))
+      ((or (fx<= threads 1) (fx< (len s) 1024)) (funcall seq-fallback s lim))
+      ((not (string-eq-at s 0 "BZh")) (res/Err "bzip2: invalid stream header"))
+      (t
+       (let* ((level (fx- (byte s 3) 48)) (b0 (fx* level 100000)) (cap (lim/codeclimits-max-block-bytes lim)))
+         (if (or (fx< level 1) (fx> level 9))
+           (res/Err "bzip2: invalid block-size digit")
+           (let* ((budget (if (fx< b0 cap) b0 cap))
+                  (lut (bits/make-rev-lut))
+                  (nc0 (if (fx> threads 16) 16 threads)))
+             (bind ((st i64) (nb i64) (nbud i64) (ncrc i64) (msg str))
+                   (step-after-block s 32 lim budget 0)
+               (cond
+                 ((fx= st 0) (res/Ok ""))
+                 ((fx= st 1) (res/Err msg))
+                 (t
+                  (let* ((cpr (find-block-cands s nc0))
+                         (cands (car cpr))
+                         (ncands (cdr cpr)))
+                    (if (or (fx< ncands 2) (and (fx<= ncands 3) (fx< (len s) 8192)))
+                      (funcall seq-fallback s lim)
+                      (let* ((base-est (fx+ nbud (fxshr nbud 2)))
+                             (est0 (if (and (fx>= nbud 600000) (fx<= ncands 12) (fx< (fx/ (len s) ncands) 4096))
+                                     (b/min-size (fx/ (lim/codeclimits-max-output-bytes lim) ncands) 10485760)
+                                     base-est))
+                             (init-est (if (fx> est0 base-est) est0 base-est)))
+                        (decode-waves s cands 0 ncands lim nb nbud ncrc 0 nc0
+                                      init-est lut (u8-vec-make 0 0)))))))))))))))

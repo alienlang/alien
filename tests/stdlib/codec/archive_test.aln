@@ -1502,6 +1502,128 @@
       (ck-err-ents "r5-r2-l3: tar-chksum-fast? rejects forged +32 checksum when dsum=35>=32 (kills 63->31)"
                    "checksum" (arc/tar-unpack (cat h-d35-forged (zeros 1024)))))))
 
+;; Checks Result str equality across T=1,2,3,4,8,16 against an expected Result.
+(def- zip-par-str-eq? ((ts (list i64)) (want (res/Result str str)) (f (fn (i64) (res/Result str str)))) -> bool
+  (if (null ts) t
+    (and (equal (funcall f (car ts)) want) (zip-par-str-eq? (cdr ts) want f))))
+
+;; Checks Result (list ArchiveEntry) equality across T=1,2,3,4,8,16 against an expected Result.
+(def- zip-par-ents-eq? ((ts (list i64)) (want (res/Result (list arc/ArchiveEntry) str))
+                        (f (fn (i64) (res/Result (list arc/ArchiveEntry) str)))) -> bool
+  (if (null ts) t
+    (and (equal (funcall f (car ts)) want) (zip-par-ents-eq? (cdr ts) want f))))
+
+;; Repeats unit k times into sb.
+(def- zip-par-rep ((unit str) (k i64) (sb !strbuf)) -> str
+  (if (fx<= k 0) (strbuf-to-str sb) (zip-par-rep unit (fx- k 1) (strbuf-push-str! sb unit))))
+
+;; Builds n diverse ArchiveEntry items with varying payload sizes, directories, modes, mtimes, and UTF-8 names.
+(def- make-par-zip-entries ((i i64) (n i64) (acc (list arc/ArchiveEntry))) -> (list arc/ArchiveEntry)
+  (if (fx>= i n) (reverse acc)
+    (let ((e (cond
+               ((fx= (fxmod i 5) 0) (arc/archive-dir-meta (cat "d" (str i)) 493 (fx+ 1700000000 i)))
+               ((fx= (fxmod i 5) 1) (arc/archive-file-meta (cat "d" (str i) "/empty.bin") "" 420 (fx+ 1700000100 i)))
+               (t (let ((sz (fx* (fx+ (fxmod i 4) 1) 4096)))
+                    (arc/archive-file-meta (cat "d" (str i) "/file_" (str i) ".txt")
+                                           (zip-par-rep (cat "zip-par-entry-" (str i) "-0123456789abcdef\n") (fx/ sz 36) (strbuf-new sz))
+                                           420 (fx+ 1700000200 i)))))))
+      (make-par-zip-entries (fx+ i 1) n (cons e acc)))))
+
+;; Finds offset of k-th occurrence (0-indexed) of 4-byte signature sig in raw.
+(def- find-sig-k ((raw str) (sig str) (pos i64) (k i64)) -> i64
+  (let ((hit (string-find raw sig pos)))
+    (cond ((fx< hit 0) -1) ((fx= k 0) hit) (t (find-sig-k raw sig (fx+ hit 1) (fx- k 1))))))
+
+;; Patches 4 little-endian bytes at pos in raw with u32 v.
+(def- patch-u32-at ((raw str) (pos i64) (v i64)) -> str
+  (cat (sub raw 0 pos) (bytes-u32 v) (sub raw (fx+ pos 4) (len raw))))
+
+;; Patches 1 byte at pos in raw with XOR mask m.
+(def- patch-xor-byte ((raw str) (pos i64) (m i64)) -> str
+  (cat (sub raw 0 pos) (bytes-byte (fxxor (byte raw pos) m)) (sub raw (fx+ pos 1) (len raw))))
+
+;; Parallel ZIP pack/unpack parity across T=1,2,3,4,8,16, byte-balanced heterogeneous entries,
+;; hostile limits, exact first-error order, and nested pmap-vec safety.
+(def- t-zip-par ((tl th/Tally)) -> th/Tally
+  (let* ((ts (list 1 2 3 4 8 16))
+         (e0 nil)
+         (e1 (list (arc/archive-file "one.txt" "hello parallel zip")))
+         (e3 (make-par-zip-entries 0 3 nil))
+         (e16 (make-par-zip-entries 0 16 nil))
+         (o-def (arc/make-zippackopts 8 6 "par-zip-comment"))
+         (o-st (arc/make-zippackopts 0 0 "stored-comment"))
+         (z0 (arc/zip-pack e0))
+         (z1 (arc/zip-pack e1))
+         (z3 (arc/zip-pack-opts e3 o-def))
+         (z16 (arc/zip-pack-opts e16 o-def))
+         (z16-st (arc/zip-pack-opts e16 o-st))
+         (raw0 (match z0 ((res/Ok w) w) ((res/Err _) "")))
+         (raw1 (match z1 ((res/Ok w) w) ((res/Err _) "")))
+         (raw3 (match z3 ((res/Ok w) w) ((res/Err _) "")))
+         (raw16 (match z16 ((res/Ok w) w) ((res/Err _) "")))
+         (raw16-st (match z16-st ((res/Ok w) w) ((res/Err _) "")))
+         ;; Corrupt entry 2's CRC in BOTH LFH and CD (passes LFH/CD cross-check -> fails CRC-32!)
+         ;; AND corrupt entry 5's compressed payload (fails DEFLATE!) -> entry 2 CRC error must win across all T.
+         (lfh-sig (bytes-u32 67324752))
+         (cdh-sig (bytes-u32 33639248))
+         (e6 (list (arc/archive-file "f0.txt" (zip-par-rep "aaaaabbbbbcccccddddd" 80 (strbuf-new 1600)))
+                   (arc/archive-file "f1.txt" (zip-par-rep "eeeeefffffggggghhhhh" 80 (strbuf-new 1600)))
+                   (arc/archive-file "f2.txt" (zip-par-rep "iiiiiijjjjjkkkkkllll" 80 (strbuf-new 1600)))
+                   (arc/archive-file "f3.txt" (zip-par-rep "mmmmmnnnnnoooooppppp" 80 (strbuf-new 1600)))
+                   (arc/archive-file "f4.txt" (zip-par-rep "qqqqqrrrrrsssssttttt" 80 (strbuf-new 1600)))
+                   (arc/archive-file "f5.txt" (zip-par-rep "uuuuuvvvvvwwwwwxxxxx" 80 (strbuf-new 1600)))))
+         (z6 (match (arc/zip-pack e6) ((res/Ok w) w) ((res/Err _) "")))
+         (l2 (find-sig-k z6 lfh-sig 0 2))
+         (c2 (find-sig-k z6 cdh-sig 0 2))
+         (l5 (find-sig-k z6 lfh-sig 0 5))
+         (bad-crc-val (fxxor (bytes-u32-at z6 (fx+ l2 14)) 1))
+         (l5-pay (fx+ (fx+ l5 30) (fx+ (bytes-u16-at z6 (fx+ l5 26)) (bytes-u16-at z6 (fx+ l5 28)))))
+         (z6-err (patch-xor-byte (patch-u32-at (patch-u32-at z6 (fx+ l2 14) bad-crc-val) (fx+ c2 16) bad-crc-val) l5-pay 255))
+         (seq-z6-err (arc/zip-unpack z6-err))
+         ;; ZIP uncompressed-size mutant killer: patch entry 1's uncomp from 1600 -> 1605 in BOTH LFH (+22) and CD (+24)
+         ;; while keeping DEFLATE payload and CRC-32 valid for the 1600 bytes -> ONLY uncompressed-size check catches it!
+         (l1 (find-sig-k z6 lfh-sig 0 1))
+         (c1 (find-sig-k z6 cdh-sig 0 1))
+         (z6-bad-uncomp (patch-u32-at (patch-u32-at z6 (fx+ l1 22) 1605) (fx+ c1 24) 1605))
+         (seq-z6-uncomp (arc/zip-unpack z6-bad-uncomp))
+         ;; Tight max-total-bytes limit rejection parity.
+         (tight-u (arc/make-archiveunpackopts 100 1048576 8000 t))
+         (seq-tight-u (arc/zip-unpack-opts raw16 tight-u))
+         ;; Nested pmap-vec safety check.
+         (nested-ok
+           (let ((resv (pmap-vec
+                         (lambda ((k i64)) -> bool
+                           (and (equal (arc/zip-pack-opts-par e16 o-def 4) z16)
+                                (equal (arc/zip-unpack-par raw16 4) (res/Ok e16))))
+                         (vec 0 1 2 3))))
+             (and (vec-ref resv 0) (vec-ref resv 1) (vec-ref resv 2) (vec-ref resv 3)))))
+    (->> tl
+      (th/ck "zip-par: rejects invalid threads 0 and 257"
+          (and (res/err-p (arc/zip-pack-par e3 0)) (res/err-p (arc/zip-pack-par e3 257))
+               (res/err-p (arc/zip-unpack-par raw3 0)) (res/err-p (arc/zip-unpack-par raw3 257))))
+      (th/ck "zip-par: bit-exact pack across T=1,2,3,4,8,16 (0,1,3,16 entries, deflate & stored)"
+          (and (zip-par-str-eq? ts z0 (lambda ((th i64)) -> (res/Result str str) (arc/zip-pack-par e0 th)))
+               (zip-par-str-eq? ts z1 (lambda ((th i64)) -> (res/Result str str) (arc/zip-pack-par e1 th)))
+               (zip-par-str-eq? ts z3 (lambda ((th i64)) -> (res/Result str str) (arc/zip-pack-opts-par e3 o-def th)))
+               (zip-par-str-eq? ts z16 (lambda ((th i64)) -> (res/Result str str) (arc/zip-pack-opts-par e16 o-def th)))
+               (zip-par-str-eq? ts z16-st (lambda ((th i64)) -> (res/Result str str) (arc/zip-pack-opts-par e16 o-st th)))))
+      (th/ck "zip-par: bit-exact unpack across T=1,2,3,4,8,16 (0,1,3,16 entries, deflate & stored)"
+          (and (zip-par-ents-eq? ts (res/Ok e0) (lambda ((th i64)) -> (res/Result (list arc/ArchiveEntry) str) (arc/zip-unpack-par raw0 th)))
+               (zip-par-ents-eq? ts (res/Ok e1) (lambda ((th i64)) -> (res/Result (list arc/ArchiveEntry) str) (arc/zip-unpack-par raw1 th)))
+               (zip-par-ents-eq? ts (res/Ok e3) (lambda ((th i64)) -> (res/Result (list arc/ArchiveEntry) str) (arc/zip-unpack-par raw3 th)))
+               (zip-par-ents-eq? ts (res/Ok e16) (lambda ((th i64)) -> (res/Result (list arc/ArchiveEntry) str) (arc/zip-unpack-par raw16 th)))
+               (zip-par-ents-eq? ts (res/Ok e16) (lambda ((th i64)) -> (res/Result (list arc/ArchiveEntry) str) (arc/zip-unpack-par raw16-st th)))))
+      (th/ck "zip-par: exact first-error order (entry 2 CRC mismatch beats entry 5 deflate corrupt across all T)"
+          (and (equal seq-z6-err (res/Err "archive: zip crc-32 mismatch"))
+               (zip-par-ents-eq? ts seq-z6-err (lambda ((th i64)) -> (res/Result (list arc/ArchiveEntry) str) (arc/zip-unpack-par z6-err th)))))
+      (th/ck "zip-par: rejects DEFLATE uncompressed-size mismatch even when CRC-32 matches actual bytes (kills uncomp mutant)"
+          (and (equal seq-z6-uncomp (res/Err "archive: zip uncompressed size mismatch"))
+               (zip-par-ents-eq? ts seq-z6-uncomp (lambda ((th i64)) -> (res/Result (list arc/ArchiveEntry) str) (arc/zip-unpack-par z6-bad-uncomp th)))))
+      (th/ck "zip-par: tight max-total-bytes limit matches sequential across all T"
+          (and (res/err-p seq-tight-u)
+               (zip-par-ents-eq? ts seq-tight-u (lambda ((th i64)) -> (res/Result (list arc/ArchiveEntry) str) (arc/zip-unpack-opts-par raw16 tight-u th)))))
+      (th/ck "zip-par: nested pmap-vec pack/unpack succeeds bit-exact without deadlock" nested-ok))))
+
 ;; Runs all pure archive tests and returns "ALL_TESTS_PASSED <count>" or "FAIL: <labels>".
 (def main () -> str
   (let* ((t0 (th/make-tally 0 nil))
@@ -1525,7 +1647,8 @@
                (t-swar-zip-slip-and-fallback-pins)
                (t-r3-chksum-and-dir-fallback-pins)
                (t-r5-swar-tail-octal-and-probe-pins)
-               (t-r5-r2-audit-mutant-pins))))
+               (t-r5-r2-audit-mutant-pins)
+               (t-zip-par))))
     (if (null (th/tally-fails t1))
       (cat "ALL_TESTS_PASSED " (str (th/tally-n t1)))
       (cat "FAIL (" (str (length (th/tally-fails t1))) "/" (str (th/tally-n t1)) "): "

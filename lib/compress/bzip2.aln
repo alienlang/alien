@@ -1,7 +1,9 @@
 ;;; Pure Bzip2 framing and bounded decoding of concatenated streams with MLP=12 cutpoint BWT, zero-copy freeze, and HW CRC32.
 (module compress.bzip2
-  (export bzip2-decode bzip2-decode-opts bzip2-encode bzip2-encode-opts)
+  (export bzip2-decode bzip2-decode-opts bzip2-encode bzip2-encode-opts
+          bzip2-decode-par bzip2-decode-opts-par bzip2-encode-par bzip2-encode-opts-par)
   (import compress.bzip2_encode :as enc)
+  (import compress.bzip2_par :as par)
   (import compress.codec_limits :as lim)
   (import compress.bzip2_bits :as bits)
   (import compress.bzip2_bwt :as bwt)
@@ -143,4 +145,20 @@
     (enc/encode s level options))
 
   ;; Emits a level-9 Bzip2 stream with the default limits.
-  (def bzip2-encode ((s str)) -> (res/Result str str) (enc/encode s 9 (lim/default-limits))))
+  (def bzip2-encode ((s str)) -> (res/Result str str) (enc/encode s 9 (lim/default-limits)))
+
+  ;; Encodes in parallel via pmap-vec with level 1..9, explicit limits, and threads 1..256 (bit-exact with bzip2-encode-opts).
+  (def bzip2-encode-opts-par ((s str) (level i64) (options lim/CodecLimits) (threads i64)) -> (res/Result str str)
+    (par/encode-par s level options threads))
+
+  ;; Emits a level-9 Bzip2 stream in parallel via pmap-vec with default limits (bit-exact with bzip2-encode).
+  (def bzip2-encode-par ((s str) (threads i64)) -> (res/Result str str)
+    (par/encode-par s 9 (lim/default-limits) threads))
+
+  ;; Decodes multi-block and concatenated Bzip2 streams in parallel via pmap-vec under explicit limits.
+  (def bzip2-decode-opts-par ((s str) (lim lim/CodecLimits) (threads i64)) -> (res/Result str str)
+    (par/decode-par s lim threads bzip2-decode-opts))
+
+  ;; Decodes multi-block and concatenated Bzip2 streams in parallel via pmap-vec with default 64 MiB limits.
+  (def bzip2-decode-par ((s str) (threads i64)) -> (res/Result str str)
+    (par/decode-par s (lim/default-limits) threads bzip2-decode-opts)))

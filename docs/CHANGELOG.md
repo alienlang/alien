@@ -172,6 +172,114 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
     `8192x352 q100 opt` at `T=4`, empirically killing cross-wave DC carry, histogram DC carry, bit carry, and
     histogram merge mutations), dual-error-order, hostile 16384x16384 bombs, nested `pmap-vec`, and `-O1`/`-O2`/GC64K/
     live `qemu-aarch64` parity.
+- Scaled pure `lib/compress/` (`bzip2`, `xz`, `snappy`, and `archive` PKZIP) multi-core `pmap-vec` pipelines across
+  `T=1..16` (including real `T=2` and `T=3` parallelism via 4-lane no-op padding while capping active tasks at
+  `min(threads, 16)`) with 100% bit-exact and error-exact parity, RFC/CLI interop (`bzip2 -dc`, `xz -dc`, `unzip -tq`,
+  and Lean-verified `snappy_checked`), zero `-Os` bloat on scalar-only callers (`+0 B` SHA-256 byte-identical on BOTH
+  `x86-64-linux` and `aarch64-linux` across all four scalar `-Os` binaries plus `app_dw_x64 -O2`), strict `<= +64 MiB`
+  extra parallel RSS across EVERY valid and error encode/decode path on 64 MiB inputs and hostile streams, zero `src/`
+  or `budgets.json` edits, and `0` opt fallbacks (`--opt-notes --fail-on-opt-fallback` exit `0` on all four new
+  parallel modules on both x86-64 and AArch64):
+  - Added dedicated pure `--caps none --strict-types` helper modules `compress.bzip2_par`, `compress.xz_par`,
+    `compress.snappy_framed`, and `compress.archive_par` (all zero-struct internally so AArch64 scalar `-Os` emits
+    zero unused struct tag strings) exporting explicit `-par` entry points on the parent modules:
+    - Bzip2: `bzip2-encode-par` / `bzip2-encode-opts-par` (delegates small caps `<= 256 KiB` or `max-block < 1000`
+      straight to scalar before pre-scanning + cap-bounded zero-alloc SWAR RLE1 boundary pre-scan + per-wave
+      `with-arena` and `gc-trim!` parallel BWT/MTF/Huffman capped at 16 workers on L1..L5, 6 on L6, and 4 on L7..L9 +
+      32-bit word bit-stream stitching, bit-identical to sequential) and `bzip2-decode-par` / `bzip2-decode-opts-par`
+      (delegates directly to zero-GC scalar `bzip2-decode-opts` at T=1 and on tiny `<= 3`-block `< 8 KiB` streams;
+      bit-aligned 48-bit magic scan + working-set-capped waves of up to 8 workers on L1..L5 and 6 workers on L6..L9
+      with Wave-0 output pre-sizing snapped to `maxo` above 75% of cap, bounding high-expansion waves (`est-out > 2 *
+      budget`) to 3 workers (or 2 workers when `est-out > 6 MiB`) with pre-sized worker RLE1 buffers, applying the
+      `2 * budget` per-worker cap only when `est-out <= 2 * budget`, calling tail-position `gc-trim!` ONLY on oversized
+      sparse-block fallback, `>= 16 MiB` `dst` growth, and 16 MiB output-boundary crossings of high-expansion waves
+      while ordinary decode waves never trim so large live caller heaps stay full speed, single-block isolation of
+      `> 13 MiB` oversized run-heavy blocks before immediately resetting `est-out` on ordinary blocks to resume
+      parallel waves, and exact sequential first-error order across multi-block and concatenated streams).
+    - XZ: `xz-encode-par` / `xz-encode-opts-par` (bit-identical and error-identical multi-block XZ across all 4 Check
+      IDs with per-block `with-arena` hash-chain reclamation, per-wave `gc-trim!`, and sequential fallback on errors or
+      output within 64 KiB of cap) and `xz-decode-par` / `xz-decode-opts-par` (O(num_blocks) backwards Stream Footer +
+      Index pre-validation validating 0-block empty members in O(1) memory without storing them, read-only header CRC
+      pass + flat stride-10 `i64-vec` jobs with 0 PWF/LICM fallbacks, pre-allocation delegation to scalar
+      `xz-decode-opts` whenever any block exceeds the 16 MiB single-block/wave budget so oversized `2 x 32 MiB` streams
+      add `+0.00 MiB` RSS, 16 MiB payload wave costing scaling real `xz -6` 8 MiB dict and `xz -9` 64 MiB dict streams,
+      `gc-trim!` ONLY after `>= 16 MiB` accumulated decoded waves on `> 32 MiB` streams and before sequential error
+      fallback for 100% exact first-error precedence).
+    - Snappy Framing Format v1.1: `compress-framed` / `compress-framed-par` (64 KiB chunks, hardware masked CRC-32C,
+      automatic `0x01` uncompressed fallback, <= 256-chunk / 16 MiB waves without 1-chunk `pmap-vec` tails) and
+      `decompress-framed` / `decompress-framed-limit` / `decompress-framed-par` / `decompress-framed-limit-par`
+      (zero-allocation O(num_chunks) Pass-1 pre-validation that validates and skips storing metadata for empty 0-byte
+      chunks, followed by fixed 8 KiB streaming <= 256-chunk / <= 16 MiB waves with zero inter-wave `gc-trim!` that
+      run tiny `< 64 KiB` byte-waves inline sequentially and preserve exact first-error order).
+    - PKZIP `.zip`: `zip-pack-par` / `zip-pack-opts-par` (byte-balanced wave-bounded parallel DEFLATE matching
+      `zip-pack-opts` bit-for-bit) and `zip-unpack-par` / `zip-unpack-opts-par` (full EOCD/CD/LFH/overlap/limit
+      pre-validation before byte-balanced wave-bounded parallel extraction and CRC-32 verification in exact first-error
+      order).
+  - Interleaved 5-round warm medians on 16 pinned cores atop `d3e96f75` (real `lib/` Alien source corpus,
+    `T1` / `T2` / `T3` / `T4` / `T8` / `T16`, bit-exact):
+    `zip-unpack-32x256K` 0.99x / 1.43x / 2.64x / 3.48x / 6.40x / 10.87x (12.76 ms -> 1.17 ms),
+    `xz-enc-8M-32blk` 1.01x / 1.94x / 2.75x / 3.57x / 5.51x / 10.74x (227.41 ms -> 21.18 ms),
+    `bz2-enc-L5-16blk` 1.02x / 1.83x / 2.73x / 3.25x / 5.96x / 9.91x (425.15 ms -> 42.90 ms),
+    `snappy-fenc-16M` 1.00x / 2.06x / 3.05x / 3.97x / 7.17x / 9.09x (48.78 ms -> 5.37 ms),
+    `xz6-dec-21M-256K` (real `xz -6`, 8 MiB dict) 0.98x / 1.79x / 2.45x / 3.45x / 6.17x / 7.98x (297.82 ms -> 37.33 ms),
+    `xz-dec-8M-32blk` 1.02x / 1.89x / 2.85x / 3.47x / 5.90x / 7.49x (126.29 ms -> 16.87 ms),
+    `zip-pack-32x256K` 1.00x / 1.86x / 2.65x / 3.20x / 5.04x / 7.31x (88.78 ms -> 12.14 ms),
+    `snappy-fdec-16M` 1.15x / 2.19x / 3.40x / 2.12x / 6.51x / 7.11x (26.22 ms -> 3.69 ms),
+    `bz2-dec-L5-16blk` 5.15x fresh / 4.94x warm at T=16 (8-worker L1..L5 cap; 21 MB L5 5.64x fresh / 5.54x warm at
+    +25.50 MiB RSS, 64 MiB L5 5.13x fresh / 6.27x warm at +0.77 MiB RSS),
+    `xz9-dec-21M-1M` (real `xz -9`, 64 MiB dict) 0.99x / 1.87x / 2.40x / 3.20x / 5.85x / 7.01x (276.90 ms -> 39.50 ms),
+    `xz6-dec-21M-1M` (real `xz -6`, 8 MiB dict) 0.98x / 1.84x / 2.42x / 3.20x / 5.86x / 6.59x (274.31 ms -> 41.63 ms),
+    `bz2-dec-L9-50M-sparse` (6 MiB sparse block + 44 MiB source corpus) 3.35x at T=16 (618.7 ms -> 184.6 ms; capped to
+    6 workers/wave on L6..L9 for strict RSS control),
+    `bz2-dec-L9-16M-all-sparse` (single-block all-zeros L9) 0.97x / 1.00x (11.21 ms -> 11.21 ms, scalar delegation),
+    `snappy-fdec-1Mx1B` (`1,000,000` x 1 B chunks) 1.00x at T=16 (29.85 ms -> 29.81 ms), and `snappy-fdec-100kx100B`
+    (`100,000` x 100 B chunks, `< 64 KiB` inline wave threshold) 1.07x at T=16 (7.32 ms -> 6.84 ms).
+  - Verified 64 MiB & hostile-stream MaxRSS (`<= +64 MiB` extra over scalar on EVERY path) and large-live-caller-heap
+    scaling (empty / 1M / 3M live list nodes kept alive across decode on 16 pinned cores):
+    - Snappy 64 MiB decode: +15.00 MiB RSS at T=16 (232.50 -> 247.50 MiB), 2.62x empty / 2.33x 1M live / 2.92x 3M live
+      (T=8: 2.51x / 2.16x / 2.61x; zero inter-wave `gc-trim!`).
+    - Bzip2 64 MiB L9 ordinary decode: +36.21 MiB RSS at T=16 (205.75 -> 241.96 MiB), 4.89x warm (4.27x fresh) empty /
+      4.48x warm (3.80x fresh) with 3M live nodes (zero trims on ordinary waves); ordinary L5 decode (capped at 8 workers
+      per wave): 21 MB L5 +25.50 MiB RSS (90.00 -> 115.50 MiB, 5.64x fresh / 5.54x warm) and 64 MiB L5 +0.77 MiB RSS
+      (219.92 -> 220.69 MiB, 5.13x fresh / 6.27x warm); zero-heavy & mixed oversized-block L9 decode (3-worker
+      high-expansion waves, 2 workers when `est-out > 6 MiB`, single-block isolation for `> 13 MiB` blocks): `GPT
+      random.Random(61)` 64 MiB L9 1.42x at +33.58 MiB RSS, `20 MB zeros + 44 MB corpus` 2.57x at +45.73 MiB RSS,
+      `16 MB zero gap in middle` 3.11x at +6.41 MiB RSS, `14 MB zero gap near start` 3.22x at +49.80 MiB RSS, `64 MiB
+      sparse` 1.72x at +44.38 MiB RSS, `50 MB sparse` 2.96x at +45.62 MiB RSS (1.30x at +17.33 MiB on repeating sparse),
+      `60 MB zero-padded text` 1.88x at +42.30 MiB RSS, and `alternating 3 MB zeros / 3 MB text` 2.09x at +22.76 MiB
+      RSS (candid live-heap tradeoff: high-expansion waves execute tail-position `gc-trim!` on oversized blocks and
+      16 MiB output boundaries -- at most 1-3 trims across 64 MiB -- which traces the caller's live GC heap, so
+      zero-heavy shapes with 3M live nodes can dip to 0.6x-1.2x while ordinary 64 MiB L9 stays 4.5x-5x+ with 0 trims,
+      keeping every measured shape strictly <= +50 MiB extra RSS); 21 MB / 64 MiB L9 encode +2.38 MiB / +33.84 MiB.
+    - XZ 64 MiB oversized `2 x 32 MiB` (`xz -1 --block-size=32MiB`) valid + final-block CRC64 flipped: +0.00 MiB RSS at
+      T=16 (189.14 -> 189.13 MiB valid; 141.00 -> 141.00 MiB error, exact `"xz: block check mismatch"`, scalar
+      delegation before `dst` allocation).
+    - XZ 64 MiB multi-wave decode (strict `16 MiB` wave budget): `16 x 4 MiB` `xz -1` valid +50.26 MiB (148.76 ->
+      199.02 MiB), `16 x 4 MiB` final-block CRC64 flipped +50.27 MiB corpus / +59.50 MiB high-entropy mix (exact `"xz:
+      block check mismatch"`), `xz -1 32 x 2 MiB` +40.16 MiB (163.51 -> 203.67 MiB; 4.14x empty / 3.54x 1M live /
+      2.76x 3M live), `xz -6 32 x 2 MiB` +59.88 MiB (143.15 -> 203.02 MiB; 3.78x empty / 3.32x 1M live / 2.54x 3M
+      live), 21 MB `xz -6` 256 KiB blocks +33.00 MiB (zero trims), 64 MiB XZ `32 x 2 MiB` encode +14.30 MiB. Candid
+      live-heap tradeoff: `bzip2-encode-opts-par` and `xz-encode-opts-par` call per-wave `gc-trim!` between multi-block
+      encode waves, `bzip2-decode-opts-par` trims only on oversized sparse fallback and high-expansion (`wmax > 2 *
+      budget`) waves (zero trims on ordinary decode), and `xz-decode-opts-par` retains `gc-trim!` after `>= 16 MiB`
+      decoded on `> 32 MiB` streams (at most 3 trims on 64 MiB; 0 trims on `<= 32 MiB` streams) to enforce the strict
+      `<= +64 MiB` RSS cap; each trim traces the caller's live GC heap (on 64 MiB XZ decode, trimming T=16 speedup from
+      2.71x-4.14x on an empty heap to 2.04x-2.76x with 3M live list nodes, still `> 2x` faster than scalar).
+    - Hostile caps under `ALIEN_MAX_HEAP=100000000` at T=16: `1,750,000` concatenated empty XZ members (`max-output=0`)
+      return `Ok ""` cleanly without OOM; 64 MiB Bzip2 L9 with `max-block-bytes=5`, `max-output-bytes=14` returns exact
+      `"bzip2: output exceeds limit"` in 0.06 ms and 63.00 MiB RSS without OOM.
+  - Expanded `tests/stdlib/codec/compression/bzip2_xz_regress_test.aln`, `tests/stdlib/codec/compression/run_bzip2_xz_oracle.aln`,
+    `tests/stdlib/codec/snappy_w7w_test.aln`, and `tests/stdlib/codec/archive_test.aln` with `T=1/2/3/4/8/16` bit-exact
+    parity, real `xz -6` (8 MiB dict) and `xz -9` (64 MiB dict) multi-block parallel decode checks, real `xz -1
+    --block-size=32MiB` (`2 x 32 MiB` valid + CRC64-flipped) oversized-block parity, XZ near-cap sweeps, corrupt
+    block-header CRC (killing disabled `check-all-hdr-crcs`), Delta filter `dist = 1` and `dist = 7` (killing broken
+    `dist > 1` `unfilter`), payload-level dual-error (killing returning parallel error without `seq-fallback`) and
+    forged-Index error-precedence pins, 4,096 concatenated empty XZ members, Bzip2 `>= 16 KiB` main-path CRC/room/
+    error-order pins, mixed normal + 2 MB oversized sparse Bzip2 18-block single-stream pins (killing `out-room` fatal
+    error and dropped `decode-one-seq-step` CRC update mutants), tight-cap Bzip2 encode guard, Snappy `300 x 512 B` /
+    `257 x 512 B` multi-wave `pmap-vec` + `600 x 1 B` / `300 x 128 B` tiny-wave + empty-chunk flood pins, ZIP
+    uncompressed-size mismatch pins (killing all 18/18 live verified mutants), and nested `pmap-vec` coverage across
+    `-O1`, `-O2`, `GC64K`, live `qemu-aarch64`, and `Wasm32 compact/no-tail-call`.
 - Compacted AArch64 Mach-O object emission and Darwin trampoline/epilogue codegen (`src/obj/xa_obj_macho.aln`,
   `src/be/a64/xa_be_a64_tramp.aln`, `src/air/rt/xa_air_rt_link_b.aln`): added intra-atom ADRP+ADD -> ADR+NOP,
   LDR-literal, and `ARM64_RELOC_ADDEND` folding with `-dead_strip` atom isolation, 5-bit packed `ALIEN_GC_STATS`
