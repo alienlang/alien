@@ -462,7 +462,7 @@
           ((not (fx= (byte et 0) b0)) (run-find-go (cdr rs) txt tl b0 fg bg))
           ((or (not (fx= (runent-fg e) fg)) (not (fx= (runent-bg e) bg))) (run-find-go (cdr rs) txt tl b0 fg bg))
           ((let ((el (len et)))
-             (or (and (fx= el tl) (equal et txt))
+             (or (and (fx= el tl) (string-eq-at et 0 txt))
                  (and (runent-pfx? e) (fx< el tl) (string-eq-at txt 0 et)))) e)
           (t (run-find-go (cdr rs) txt tl b0 fg bg))))))
   ;; Look up an exact or prefix cached text run matching `txt` and colors, or nil.
@@ -491,7 +491,7 @@
       (let* ((bt (car ts)) (s (bandtext-txt bt)) (sl (len s)))
         (if (and (fx= (bandtext-rgba bt) rgba) (fx>= sl 4) (fx= (byte s 0) b0))
           (cond
-            ((and (fx= sl tl) (equal s txt) (run-eligible? bt cx0 cy0 cx1 cy1 by0 by1)) tl)
+            ((and (fx= sl tl) (string-eq-at s 0 txt) (run-eligible? bt cx0 cy0 cx1 cy1 by0 by1)) tl)
             ((fx< best 4)
              (let ((p (common-pfx-len txt s 1 (if (fx< tl sl) tl sl))))
                (dup-or-pfx-len (cdr ts) txt tl b0 rgba cx0 cy0 cx1 cy1 by0 by1 (fx- rem 1)
@@ -505,7 +505,7 @@
         ((DDrawText _ _ fs cr s)
          (let ((sl (len s)))
            (if (and (fx= cr rgba) (fx= fs 256) (fx>= sl 4) (fx= (byte s 0) (byte txt 0)))
-             (if (and (fx= sl tl) (or (eq s txt) (equal s txt))) tl
+             (if (and (fx= sl tl) (or (eq s txt) (string-eq-at s 0 txt))) tl
                (let ((p (common-pfx-len txt s 1 (if (fx< tl sl) tl sl))))
                  (if (fx>= p 4) p (dup-in-cmds (cdr cmds) txt tl rgba (fx- rem 1)))))
              (dup-in-cmds (cdr cmds) txt tl rgba (fx- rem 1)))))
