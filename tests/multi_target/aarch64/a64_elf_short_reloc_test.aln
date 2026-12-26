@@ -1,0 +1,448 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/aarch64/a64_elf_short_reloc_test.aln -- AArch64 ELF64 Short Addressing, Compaction & Object Emitter Gate
+;;; Validates AArch64 ELF64 ET_REL same-section ADRP+ADD/LDR -> ADR/LDR-lit + NOP folding (exact +-1 MiB bounds,
+;;; exact word/offset/reloc-type checks on all negative controls including self-loading/cross-loading ADRP+LDR,
+;;; Xd!=Xn, rd==31, text-align<8, dup-reloc, R_AARCH64_NONE on raw B, unconditional unrelocated ADRP bail,
+;;; BC.cond, 64-bit LDR-lit width overlap, interior ADR, symbol/.data-reloc pc+4 fold-ban, ALNLEAF1 preservation,
+;;; --function-sections same-slice fold vs cross-slice fallback), static ELF64 production-linker align32 + short-mode
+;;; zero-pad align16 preservation, TBZ/CBZ near-limit + align32 overflow protection, BL .Lsub x16 liveness, ksrc word-0
+;;; & returning SVC safety, exact bidirectional +-1 MiB cross-chunk margin word checks, MOVZ+ASRV k>=64 guard,
+;;; xdbg_* debug remap, -O2 vs -O2 -g byte-identical .text parity, objdump/ir-verify, and live QEMU parity.
+;;; Usage: [ALIEN=...] [QEMU_AARCH64=...] [ALIEN_NO_SKIP=1] ./tests/multi_target/aarch64/a64_elf_short_reloc_test.aln
+
+(import str :as s)
+(import sh :as sh)
+(import mt_test_helpers :only (env-or join-path find-qemu no-skip-strict-mode-p rd-u16 rd-u32 rd-u64))
+
+;; Record a PASS/FAIL assertion in `#(pass fail skip)` state `st` and print a diagnostic line.
+(def- ef-chk ((st any) (ok bool) (label str) (detail str)) -> any !io
+  (if ok
+    (progn (print (cat "  [PASS] " label)) (vec (fx+ (at st 0) 1) (at st 1) (at st 2)))
+    (progn (print (cat "  [FAIL] " label ": " detail)) (vec (at st 0) (fx+ (at st 1) 1) (at st 2)))))
+
+;; Record a SKIP (or FAIL under ALIEN_NO_SKIP=1 / CI=1 / ALIEN_STRICT_TESTS=1 / --no-skip) in `#(pass fail skip)`.
+(def- ef-skip ((st any) (msg str)) -> any (!io !exec)
+  (if (no-skip-strict-mode-p)
+    (ef-chk st nil msg "strict no-skip mode forbids skipping")
+    (progn (print (cat "  [SKIP] " msg)) (vec (at st 0) (at st 1) (fx+ (at st 2) 1)))))
+
+;; Sign-extend an unsigned bitfield `v` given `sbit = 2^(bits-1)` and `modv = 2^bits`.
+(def- ef-sext ((v i64) (sbit i64) (modv i64)) -> i64 (if (fx>= v sbit) (fx- v modv) v))
+
+;; Read a NUL-terminated section name from `.shstrtab` at `p`.
+(def- ef-cstr ((bs str) (p i64) (lim i64) (i i64)) -> str
+  (if (or (fx>= (fx+ p i) lim) (fx= (byte bs (fx+ p i)) 0)) (sub bs p (fx+ p i)) (ef-cstr bs p lim (fx+ i 1))))
+
+;; Parse all ELF64 section headers into list of `#(idx name type flags off sz link info align entsz)`.
+(def- ef-parse-shdrs ((bs str) (shoff i64) (i i64) (shnum i64) (sto i64) (ste i64) (acc any)) -> any
+  (if (fx>= i shnum) (reverse acc)
+    (let* ((p (fx+ shoff (fx* i 64))) (nm (ef-cstr bs (fx+ sto (rd-u32 bs p)) ste 0)))
+      (ef-parse-shdrs bs shoff (fx+ i 1) shnum sto ste
+        (cons (vec i nm (rd-u32 bs (fx+ p 4)) (rd-u64 bs (fx+ p 8)) (rd-u64 bs (fx+ p 24))
+                   (rd-u64 bs (fx+ p 32)) (rd-u32 bs (fx+ p 40)) (rd-u32 bs (fx+ p 44))
+                   (rd-u64 bs (fx+ p 48)) (rd-u64 bs (fx+ p 56))) acc)))))
+
+;; Find section record by exact name inside parsed section header list.
+(def- ef-find-sec ((secs any) (nm str)) -> any
+  (cond ((null secs) nil) ((equal (at (car secs) 1) nm) (car secs)) (t (ef-find-sec (cdr secs) nm))))
+
+;; Collect `(off . rtype)` pairs across `.rela.text*` sections alongside `(tot . adrp)`.
+(def- ef-scan-rela-sec ((bs str) (off i64) (end i64) (tot i64) (adrp i64) (acc any)) -> any
+  (if (fx>= off end) (vec tot adrp acc)
+    (let ((ro (rd-u64 bs off)) (rt (fxand (rd-u64 bs (fx+ off 8)) 4294967295)))
+      (ef-scan-rela-sec bs (fx+ off 24) end (fx+ tot 1) (if (fx= rt 275) (fx+ adrp 1) adrp) (cons (cons ro rt) acc)))))
+
+;; Scan every `.rela.text*` section header, returning `#(tot-rel adrp-cnt all-pairs sec-pairs)` for `want-rela`.
+(def- ef-scan-text-relas ((bs str) (secs any) (want-rela str) (tot i64) (adrp i64) (acc any) (sacc any)) -> any
+  (if (null secs) (vec tot adrp (reverse acc) (reverse sacc))
+    (let* ((sc (car secs)) (nm (at sc 1)) (ty (at sc 2)))
+      (if (and (fx= ty 4) (fx>= (len nm) 10) (string-eq-at nm 0 ".rela.text"))
+        (let* ((r (ef-scan-rela-sec bs (at sc 4) (fx+ (at sc 4) (at sc 5)) tot adrp acc))
+               (sr (if (equal nm want-rela) (ef-scan-rela-sec bs (at sc 4) (fx+ (at sc 4) (at sc 5)) 0 0 sacc) (vec 0 0 sacc))))
+          (ef-scan-text-relas bs (cdr secs) want-rela (at r 0) (at r 1) (at r 2) (at sr 2)))
+        (ef-scan-text-relas bs (cdr secs) want-rela tot adrp acc sacc)))))
+
+;; Decode an AArch64 `ADR`, `LDR-lit`, `B.cond`/`BC.cond`, or `B` target byte offset relative to `pos`, or `-1`.
+(def- ef-short-tgt ((w i64) (pos i64)) -> i64
+  (cond
+    ((fx= (fxand w 2667577344) 268435456)
+     (let ((imm21 (fxor (fxshl (fxand (fxshr w 5) 524287) 2) (fxand (fxshr w 29) 3))))
+       (fx+ pos (ef-sext imm21 1048576 2097152))))
+    ((or (fx= (fxand w 4278190080) 1476395008) (fx= (fxand w 4278190080) 1409286144))
+     (fx+ pos (fx* (ef-sext (fxand (fxshr w 5) 524287) 262144 524288) 4)))
+    ((fx= (fxand w 4227858432) 335544320)
+     (fx+ pos (fx* (ef-sext (fxand w 67108863) 33554432 67108864) 4)))
+    (t -1)))
+
+;; Decode an AArch64 `ADRP + ADD` pair at virtual address `va` into its full target VA, or `-1`.
+(def- ef-adrp-add-tgt ((w0 i64) (w1 i64) (va i64)) -> i64
+  (if (and (fx= (fxand w0 2667577344) 2415919104) (fx= (fxand w1 4290772992) 2432696320))
+    (let* ((imm21 (fxor (fxshl (fxand (fxshr w0 5) 524287) 2) (fxand (fxshr w0 29) 3)))
+           (pg (fx+ (fxand va -4096) (fxshl (ef-sext imm21 1048576 2097152) 12)))
+           (lo (fxand (fxshr w1 10) 4095)))
+      (fx+ pg lo))
+    -1))
+
+;; Encode exact AArch64 `ADR Xrd, #disp` machine word.
+(def- ef-enc-adr ((rd i64) (disp i64)) -> i64
+  (let ((u (fxand disp 2097151))) (fxor 268435456 (fxor (fxshl (fxand u 3) 29) (fxor (fxshl (fxshr u 2) 5) rd)))))
+
+;; Encode exact AArch64 `B.<cc> #disp` machine word.
+(def- ef-enc-bcond ((cc i64) (disp i64)) -> i64
+  (fxor 1409286144 (fxor (fxshl (fxand (fxshr disp 2) 524287) 5) cc)))
+
+;; Encode exact AArch64 `ADRP Xrd, #page(tva)-page(va)` machine word.
+(def- ef-enc-adrp ((rd i64) (va i64) (tva i64)) -> i64
+  (let ((u (fxand (fxshr (fx- (fxand tva -4096) (fxand va -4096)) 12) 2097151)))
+    (fxor 2415919104 (fxor (fxshl (fxand u 3) 29) (fxor (fxshl (fxshr u 2) 5) rd)))))
+
+;; Encode exact AArch64 `ADD Xrd, Xrd, #(tva & 4095)` machine word.
+(def- ef-enc-add-lo ((rd i64) (tva i64)) -> i64
+  (fxor 2432696320 (fxor (fxshl (fxand tva 4095) 10) (fxor (fxshl rd 5) rd))))
+
+;; Encode exact AArch64 unconditional `B #disp` machine word.
+(def- ef-enc-b26 ((disp i64)) -> i64 (fxor 335544320 (fxand (fxshr disp 2) 67108863)))
+
+;; Audit an ELF64 ET_REL EM_AARCH64 `.o` file: `#(ok msg n-text-rel n-text-adrp text-off text-sz w0 w1 sec-rels)`.
+(def- audit-elf-obj ((path str) (sec-name str)) -> any !fs-ro
+  (let* ((bs (read-file path)) (nb (len bs)))
+    (if (or (fx< nb 64) (not (fx= (rd-u32 bs 0) 1179403647))
+            (not (fx= (rd-u16 bs 16) 1)) (not (fx= (rd-u16 bs 18) 183)))
+      (vec nil "invalid ELF64 ET_REL AArch64 header" 0 0 0 0 0 0 nil)
+      (let* ((shoff (rd-u64 bs 40)) (shnum (rd-u16 bs 60)) (shstr (rd-u16 bs 62))
+             (stp (fx+ shoff (fx* shstr 64))) (sto (rd-u64 bs (fx+ stp 24))) (ste (fx+ sto (rd-u64 bs (fx+ stp 32))))
+             (secs (ef-parse-shdrs bs shoff 0 shnum sto ste nil)) (ts (ef-find-sec secs sec-name))
+             (rc (ef-scan-text-relas bs secs (cat ".rela" sec-name) 0 0 nil nil)))
+        (if (null ts) (vec nil (cat "missing section " sec-name) (at rc 0) (at rc 1) 0 0 0 0 (at rc 3))
+          (let* ((toff (at ts 4)) (tsz (at ts 5))
+                 (w0 (if (fx>= tsz 4) (rd-u32 bs toff) 0)) (w1 (if (fx>= tsz 8) (rd-u32 bs (fx+ toff 4)) 0)))
+            (vec t "" (at rc 0) (at rc 1) toff tsz w0 w1 (at rc 3))))))))
+
+;; Scan static ELF64 RX PT_LOAD `.text` (`0xc0..p_filesz`) counting `ADRP+ADD`, `ADRP+LDR`, `ADR`, and `LDR-lit`.
+(def- ef-scan-exec-loop ((bs str) (p i64) (end i64) (aa i64) (al i64) (adr i64) (ll i64)) -> any
+  (if (fx>= p end) (vec aa al adr ll)
+    (let ((w0 (rd-u32 bs p)))
+      (cond
+        ((and (fx= (fxand w0 2667577344) 2415919104) (fx< (fx+ p 4) end))
+         (let* ((rd (fxand w0 31)) (w1 (rd-u32 bs (fx+ p 4)))
+                (is-add (fx= (fxand w1 4290774015) (fxor 2432696320 (fxor (fxshl rd 5) rd))))
+                (is-ldr (fx= (fxand w1 4290774015) (fxor 4181721088 (fxor (fxshl rd 5) rd)))))
+           (ef-scan-exec-loop bs (fx+ p 4) end (if is-add (fx+ aa 1) aa) (if is-ldr (fx+ al 1) al) adr ll)))
+        ((fx= (fxand w0 2667577344) 268435456) (ef-scan-exec-loop bs (fx+ p 4) end aa al (fx+ adr 1) ll))
+        ((fx= (fxand w0 4278190080) 1476395008) (ef-scan-exec-loop bs (fx+ p 4) end aa al adr (fx+ ll 1)))
+        (t (ef-scan-exec-loop bs (fx+ p 4) end aa al adr ll))))))
+
+;; Audit static AArch64 ELF64 executable: `#(ok entry p_filesz adrp-add adrp-ldr adr ldr-lit)`.
+(def- audit-elf-exec ((path str)) -> any !fs-ro
+  (let* ((bs (read-file path)) (nb (len bs)))
+    (if (or (fx< nb 192) (not (fx= (rd-u32 bs 0) 1179403647))
+            (not (fx= (rd-u16 bs 16) 2)) (not (fx= (rd-u16 bs 18) 183)))
+      (vec nil 0 0 0 0 0 0)
+      (let* ((ent (rd-u64 bs 24)) (fsz (rd-u64 bs 96)) (sc (ef-scan-exec-loop bs 192 fsz 0 0 0 0)))
+        (vec t ent fsz (at sc 0) (at sc 1) (at sc 2) (at sc 3))))))
+
+;; Build synthetic driver source exercising 27 ELF64 `.o` cases (including self-loading & cross-loading ADRP+LDR).
+(def- elf-driver-src-objs ((ps any)) -> str
+  (cat
+    "(def mk-nops ((n i64) (acc any)) (if (fx<= n 0) (bytes-concat acc) (mk-nops (fx- n 1) (cons (bytes-u32 3573751839) acc))))\n"
+    "(def emit-case ((path str) (txt str) (dat str) (trels any) (drels any) (locs any) (globs any) (leaf any) (gc any) (al4 any)) !fs-rw\n"
+    "  (let* ((b0 (xa-obj-mk-bundle \"aarch64\" \"linux\" \"elf64\" t \"\" 0 0 txt dat 0 trels drels locs globs nil))\n"
+    "         (b1 (cond ((not (null leaf)) (append b0 (list nil leaf))) ((not (null al4)) (append b0 (list (list \".text\" 4 nil nil)))) (t b0)))\n"
+    "         (b2 (if (not (null gc)) (xa-obj-set-a64-gc-roots (xa-obj-mark-ro-ok b1) 'a64-enc t) b1)))\n"
+    "    (xa-obj-elf-emit-file b2 path)))\n"
+    "(def mk-pair ((rd i64) (w1 i64) (pad-w i64))\n"
+    "  (bytes-concat (list (bytes-u32 (fxor 2415919104 rd)) (bytes-u32 w1) (mk-nops pad-w nil) (bytes-u32 3596551104))))\n"
+    "(def mk-neg-pair ((rd i64) (w1 i64) (pad-w i64))\n"
+    "  (bytes-concat (list (bytes-u32 3596551104) (mk-nops pad-w nil) (bytes-u32 (fxor 2415919104 rd)) (bytes-u32 w1) (bytes-u32 3596551104))))\n"
+    "(def run-obj-cases () !fs-rw\n"
+    "  (let ((w-add5 (fxor 2432696320 (fxor (fxshl 5 5) 5))) (w-add65 (fxor 2432696320 (fxor (fxshl 5 5) 6)))\n"
+    "        (w-add31 (fxor 2432696320 (fxor (fxshl 31 5) 31))) (w-ldr5 (fxor 4181721088 (fxor (fxshl 5 5) 5)))\n"
+    "        (w-ldr6 (fxor 4181721088 (fxor (fxshl 6 5) 6))) (s-fa (list (xa-obj-mk-sym \"fn_a\" 'text 0 0 'func)))\n"
+    "        (leaf-hdr (bytes-concat (list \"ALNLEAF1\" (bytes-u32 1) (bytes-u32 0)))))\n"
+    "    (emit-case \"" (at ps 0) "\" (mk-pair 5 w-add5 262141) \"\" (list (xa-obj-mk-treloc 0 'a64-adrp 'text \"fn_a\" 1048572 4) (xa-obj-mk-treloc 4 'a64-add-lo12 'text \"fn_a\" 1048572 8)) nil s-fa s-fa nil nil nil)\n"
+    "    (emit-case \"" (at ps 1) "\" (mk-pair 5 w-add5 262142) \"\" (list (xa-obj-mk-treloc 0 'a64-adrp 'text \"fn_a\" 1048576 4) (xa-obj-mk-treloc 4 'a64-add-lo12 'text \"fn_a\" 1048576 8)) nil s-fa s-fa nil nil nil)\n"
+    "    (emit-case \"" (at ps 2) "\" (mk-neg-pair 5 w-add5 262143) \"\" (list (xa-obj-mk-treloc 1048576 'a64-adrp 'text \"fn_a\" 0 1048580) (xa-obj-mk-treloc 1048580 'a64-add-lo12 'text \"fn_a\" 0 1048584)) nil s-fa s-fa nil nil nil)\n"
+    "    (emit-case \"" (at ps 3) "\" (mk-neg-pair 5 w-add5 262144) \"\" (list (xa-obj-mk-treloc 1048580 'a64-adrp 'text \"fn_a\" 0 1048584) (xa-obj-mk-treloc 1048584 'a64-add-lo12 'text \"fn_a\" 0 1048588)) nil s-fa s-fa nil nil nil)\n"
+    "    (emit-case \"" (at ps 4) "\" (mk-pair 5 w-ldr5 262140) \"\" (list (xa-obj-mk-treloc 0 'a64-adrp 'text \"fn_a\" 1048568 4) (xa-obj-mk-treloc 4 'a64-ldst64-lo12 'text \"fn_a\" 1048568 8)) nil s-fa s-fa nil nil nil)\n"
+    "    (emit-case \"" (at ps 5) "\" (mk-pair 5 w-ldr5 262142) \"\" (list (xa-obj-mk-treloc 0 'a64-adrp 'text \"fn_a\" 1048576 4) (xa-obj-mk-treloc 4 'a64-ldst64-lo12 'text \"fn_a\" 1048576 8)) nil s-fa s-fa nil nil nil)\n"
+    "    (emit-case \"" (at ps 6) "\" (mk-pair 5 w-add65 1) \"\" (list (xa-obj-mk-treloc 0 'a64-adrp 'text \"fn_a\" 12 4) (xa-obj-mk-treloc 4 'a64-add-lo12 'text \"fn_a\" 12 8)) nil s-fa s-fa nil nil nil)\n"
+    "    (emit-case \"" (at ps 7) "\" (bytes-concat (list (bytes-u32 (fxor 2415919104 5)) (bytes-u32 w-add5) (bytes-u32 (fxor 335544320 67108863)) (bytes-u32 3596551104))) \"\" (list (xa-obj-mk-treloc 0 'a64-adrp 'text \"fn_a\" 12 4) (xa-obj-mk-treloc 4 'a64-add-lo12 'text \"fn_a\" 12 8)) nil s-fa s-fa nil nil nil)\n"
+    "    (emit-case \"" (at ps 8) "\" (bytes-concat (list (bytes-u32 (fxor 2415919104 5)) (bytes-u32 w-add5) (bytes-u32 (fxor 3019898880 (fxshl 524287 5))) (bytes-u32 3596551104))) \"\" (list (xa-obj-mk-treloc 0 'a64-adrp 'text \"fn_a\" 12 4) (xa-obj-mk-treloc 4 'a64-add-lo12 'text \"fn_a\" 12 8)) nil s-fa s-fa nil nil nil)\n"
+    "    (emit-case \"" (at ps 9) "\" (bytes-concat (list (bytes-u32 (fxor 2415919104 5)) (bytes-u32 w-add5) (bytes-u32 (fxor 905969664 (fxshl 16383 5))) (bytes-u32 3596551104))) \"\" (list (xa-obj-mk-treloc 0 'a64-adrp 'text \"fn_a\" 12 4) (xa-obj-mk-treloc 4 'a64-add-lo12 'text \"fn_a\" 12 8)) nil s-fa s-fa nil nil nil)\n"
+    "    (emit-case \"" (at ps 10) "\" (bytes-concat (list (bytes-u32 (fxor 2415919104 5)) (bytes-u32 w-add5) (bytes-u32 (fxor 268435456 (fxor (fxshl 524287 5) 1))) (bytes-u32 3596551104))) \"\" (list (xa-obj-mk-treloc 0 'a64-adrp 'text \"fn_a\" 12 4) (xa-obj-mk-treloc 4 'a64-add-lo12 'text \"fn_a\" 12 8)) nil s-fa s-fa nil nil nil)\n"
+    "    (emit-case \"" (at ps 11) "\" (bytes-concat (list (bytes-u32 (fxor 2415919104 5)) (bytes-u32 w-add5) (bytes-u32 (fxor 2415919104 1)) (bytes-u32 3596551104))) \"\" (list (xa-obj-mk-treloc 0 'a64-adrp 'text \"fn_a\" 12 4) (xa-obj-mk-treloc 4 'a64-add-lo12 'text \"fn_a\" 12 8)) nil s-fa s-fa nil nil nil)\n"
+    "    (emit-case \"" (at ps 12) "\" (mk-pair 5 w-add5 1) \"\" (list (xa-obj-mk-treloc 0 'a64-adrp 'text \"fn_a\" 12 4) (xa-obj-mk-treloc 4 'a64-add-lo12 'text \"fn_a\" 12 8)) nil (list (xa-obj-mk-sym \"fn_a\" 'text 0 0 'func) (xa-obj-mk-sym \"mid_lbl\" 'text 4 0 'func)) s-fa nil nil nil)\n"
+    "    (emit-case \"" (at ps 13) "\" (mk-pair 5 w-add5 1) (bytes-u64 0) (list (xa-obj-mk-treloc 0 'a64-adrp 'text \"fn_a\" 12 4) (xa-obj-mk-treloc 4 'a64-add-lo12 'text \"fn_a\" 12 8)) (list (xa-obj-mk-dreloc 0 'text \"fn_a\" 4)) s-fa s-fa nil nil nil)\n"
+    "    (emit-case \"" (at ps 14) "\" (mk-pair 5 w-add5 1) \"\" (list (xa-obj-mk-treloc 0 'a64-adrp 'text \"fn_a\" 12 4) (xa-obj-mk-treloc 4 'a64-add-lo12 'text \"fn_a\" 12 8)) nil s-fa s-fa leaf-hdr nil nil)\n"
+    "    (emit-case \"" (at ps 15) "\" (bytes-concat (list (bytes-u32 (fxor 2415919104 5)) (bytes-u32 w-add5) (bytes-u32 3596551104) (bytes-u32 3596551104))) \"\" (list (xa-obj-mk-treloc 0 'a64-adrp 'text \"fn_b\" 0 4) (xa-obj-mk-treloc 4 'a64-add-lo12 'text \"fn_b\" 0 8)) nil (list (xa-obj-mk-sym \"fn_a\" 'text 0 0 'func) (xa-obj-mk-sym \"fn_b\" 'text 12 0 'func)) (list (xa-obj-mk-sym \"fn_a\" 'text 0 0 'func) (xa-obj-mk-sym \"fn_b\" 'text 12 0 'func)) nil t nil)\n"
+    "    (emit-case \"" (at ps 16) "\" (bytes-concat (list (bytes-u32 (fxor 2415919104 5)) (bytes-u32 w-add5) (bytes-u32 3596551104) (bytes-u32 3596551104))) \"\" (list (xa-obj-mk-treloc 0 'a64-adrp 'text \"fn_a\" 8 4) (xa-obj-mk-treloc 4 'a64-add-lo12 'text \"fn_a\" 8 8)) nil (list (xa-obj-mk-sym \"fn_a\" 'text 0 0 'func) (xa-obj-mk-sym \"fn_b\" 'text 12 0 'func)) (list (xa-obj-mk-sym \"fn_a\" 'text 0 0 'func) (xa-obj-mk-sym \"fn_b\" 'text 12 0 'func)) nil t nil)\n"
+    "    (emit-case \"" (at ps 17) "\" (mk-pair 5 w-add5 1) \"\" (list (xa-obj-mk-treloc 0 'a64-adrp 'text \"fn_a\" 12 4) (xa-obj-mk-treloc 4 'a64-add-lo12 'text \"fn_a\" 12 8) (xa-obj-mk-treloc 4 'elf-none 'text \"fn_a\" 0 4)) nil s-fa s-fa nil nil nil)\n"
+    "    (emit-case \"" (at ps 18) "\" (bytes-concat (list (bytes-u32 (fxor 2415919104 5)) (bytes-u32 w-add5) (bytes-u32 (fxor 335544320 67108863)) (bytes-u32 3596551104))) \"\" (list (xa-obj-mk-treloc 0 'a64-adrp 'text \"fn_a\" 12 4) (xa-obj-mk-treloc 4 'a64-add-lo12 'text \"fn_a\" 12 8) (xa-obj-mk-treloc 8 'elf-none 'text \"fn_a\" 0 8)) nil s-fa s-fa nil nil nil)\n"
+    "    (emit-case \"" (at ps 19) "\" (bytes-concat (list (bytes-u32 (fxor 2415919104 5)) (bytes-u32 w-add5) (bytes-u32 (fxor 2415919104 (fxor (fxshl 256 5) 1))) (bytes-u32 3596551104))) \"\" (list (xa-obj-mk-treloc 0 'a64-adrp 'text \"fn_a\" 12 4) (xa-obj-mk-treloc 4 'a64-add-lo12 'text \"fn_a\" 12 8)) nil s-fa s-fa nil nil nil)\n"
+    "    (emit-case \"" (at ps 20) "\" (bytes-concat (list (bytes-u32 (fxor 2415919104 5)) (bytes-u32 w-add5) (bytes-u32 (fxor 1409286160 (fxshl 524287 5))) (bytes-u32 3596551104))) \"\" (list (xa-obj-mk-treloc 0 'a64-adrp 'text \"fn_a\" 12 4) (xa-obj-mk-treloc 4 'a64-add-lo12 'text \"fn_a\" 12 8)) nil s-fa s-fa nil nil nil)\n"
+    "    (emit-case \"" (at ps 21) "\" (bytes-concat (list (bytes-u32 (fxor 2415919104 5)) (bytes-u32 w-add5) (bytes-u32 (fxor 1476395008 (fxshl 524286 5))) (bytes-u32 3596551104))) \"\" (list (xa-obj-mk-treloc 0 'a64-adrp 'text \"fn_a\" 12 4) (xa-obj-mk-treloc 4 'a64-add-lo12 'text \"fn_a\" 12 8)) nil s-fa s-fa nil nil nil)\n"
+    "    (emit-case \"" (at ps 22) "\" (bytes-concat (list (bytes-u32 (fxor 2415919104 5)) (bytes-u32 w-add5) (bytes-u32 (fxor 268435456 (fxor (fxshl 3 29) (fxor (fxshl 524286 5) 1)))) (bytes-u32 3596551104))) \"\" (list (xa-obj-mk-treloc 0 'a64-adrp 'text \"fn_a\" 12 4) (xa-obj-mk-treloc 4 'a64-add-lo12 'text \"fn_a\" 12 8)) nil s-fa s-fa nil nil nil)\n"
+    "    (emit-case \"" (at ps 23) "\" (mk-pair 5 w-ldr5 2) \"\" (list (xa-obj-mk-treloc 0 'a64-adrp 'text \"fn_a\" 16 4) (xa-obj-mk-treloc 4 'a64-ldst64-lo12 'text \"fn_a\" 16 8)) nil s-fa s-fa nil nil t)\n"
+    "    (emit-case \"" (at ps 24) "\" (mk-pair 31 w-add31 1) \"\" (list (xa-obj-mk-treloc 0 'a64-adrp 'text \"fn_a\" 12 4) (xa-obj-mk-treloc 4 'a64-add-lo12 'text \"fn_a\" 12 8)) nil s-fa s-fa nil nil nil)\n"
+    ;; 25: self-loading ADRP+LDR targeting fn_a+0; 26: cross-loading ADRP+LDR at +8 reading [0,8)
+    "    (emit-case \"" (at ps 25) "\" (mk-pair 5 w-ldr5 1) \"\" (list (xa-obj-mk-treloc 0 'a64-adrp 'text \"fn_a\" 0 4) (xa-obj-mk-treloc 4 'a64-ldst64-lo12 'text \"fn_a\" 0 8)) nil s-fa s-fa nil nil nil)\n"
+    "    (emit-case \"" (at ps 26) "\" (bytes-concat (list (bytes-u32 (fxor 2415919104 5)) (bytes-u32 w-add5) (bytes-u32 (fxor 2415919104 6)) (bytes-u32 w-ldr6) (bytes-u32 3596551104))) \"\" (list (xa-obj-mk-treloc 0 'a64-adrp 'text \"fn_a\" 16 4) (xa-obj-mk-treloc 4 'a64-add-lo12 'text \"fn_a\" 16 8) (xa-obj-mk-treloc 8 'a64-adrp 'text \"fn_a\" 0 12) (xa-obj-mk-treloc 12 'a64-ldst64-lo12 'text \"fn_a\" 0 16)) nil s-fa s-fa nil nil nil)))\n"))
+
+;; Build static ELF64 production-linker regressions (`align32`, short-mode `align16`, `TBZ`/`CBZ` overflow, `BL .Lsub`, `+-1 MiB`).
+(def- elf-driver-src-static ((es any)) -> str
+  (cat
+    "(def mk-pad-ir ((n i64) (acc any)) (if (fx<= n 0) acc (mk-pad-ir (fx- n 1) (cons '(nop) acc))))\n"
+    "(def link-one ((irs any) (dat any))\n"
+    "  (xa-be-a64-par-merge-packed-parts (list (xa-be-a64-stream-finish-chunk (xa-be-a64-stream-irs-loop irs (xa-be-a64-stream-new 0 nil)))) dat 0 nil 0 nil))\n"
+    "(def ef-run-all () !fs-rw\n"
+    "  (run-obj-cases)\n"
+    "  (let* ((ir-al '(((lbl \"_start\") (adr-lbl 0 \"v_al\") (ldr-x 0 0 0) (lbl \"xdbg_after\") (bl \"aligned_fn\") (movz 8 94 0) (svc 0)\n"
+    "                   (align32) (lbl \"aligned_fn\") (adr-lbl 1 \"v_al\") (ldr-x 1 1 0) (add-i 0 0 7) (ret))))\n"
+    "         (p-al (link-one ir-al '((align8) (lbl \"v_al\") (u64 15))))\n"
+    "         (t-al (at p-al 1)) (va-st (car (get t-al \"_start\"))) (va-af (car (get t-al \"xdbg_after\"))) (va-fn (car (get t-al \"aligned_fn\")))\n"
+    "         (_w1 (xa-obj-write-file \"" (at es 0) "\" (xa-chunks-to-bytes (cdr (at p-al 0)))))\n"
+    "         (ir-bl '(((lbl \"_start\") (adr-lbl 16 \"v_bl\") (ldr-x 0 16 0) (bl \".Lsub\") (movz 8 94 0) (svc 0) (lbl \".Lsub\") (ldr-x 1 16 0) (add-r 0 0 1) (ret))))\n"
+    "         (p-bl (link-one ir-bl '((align8) (lbl \"v_bl\") (u64 21))))\n"
+    "         (_w2 (xa-obj-write-file \"" (at es 1) "\" (xa-chunks-to-bytes (cdr (at p-bl 0)))))\n"
+    "         (ir-sv '(((lbl \"_start\") (b \"body\") (lbl \"body\") (adr-lbl 5 \"v_sv\") (movz 16 64 0) (asrv 0 5 16) (movz 8 172 0) (svc 0) (nop) (nop) (movz 0 33 0) (movz 8 94 0) (svc 0))))\n"
+    "         (p-sv (link-one ir-sv '((align8) (lbl \"v_sv\") (u64 9))))\n"
+    "         (_w3 (xa-obj-write-file \"" (at es 2) "\" (xa-chunks-to-bytes (cdr (at p-sv 0)))))\n"
+    ;; S4: short-mode (-Os) zero-pad align16 preservation (shrinkable prefix == 16B -> old_pad == 0)
+    "         (ir-o16 '(((lbl \"_start\") (adr-lbl 0 \"v_o16\") (ldr-x 0 0 0) (bl \"al16_fn\") (movz 8 94 0) (svc 0) (nop) (nop) (nop)\n"
+    "                    (align16) (lbl \"al16_fn\") (adr-lbl 1 \"v_o16\") (ldr-x 1 1 0) (add-i 0 0 11) (ret))))\n"
+    "         (p-o16 (xa-be-a64-par-merge-packed-parts (list (xa-be-a64-p3-par-asm-irs-short ir-o16)) '((align8) (lbl \"v_o16\") (u64 66)) 0 nil 0 nil))\n"
+    "         (va-o16 (car (get (at p-o16 1) \"al16_fn\")))\n"
+    "         (_w4 (xa-obj-write-file \"" (at es 3) "\" (xa-chunks-to-bytes (cdr (at p-o16 0)))))\n"
+    ;; S5: TBZ at +8191 words across align32 with prior compaction (must bail safely, exit 55)
+    "         (ir-tbz (list (append '((lbl \"_start\") (adr-lbl 0 \"v_tbz\") (ldr-x 0 0 0) (tbz 0 0 \"tbz_ok\") (movz 0 1 0) (movz 8 94 0) (svc 0) (align32))\n"
+    "                               (mk-pad-ir 8186 '((lbl \"tbz_ok\") (movz 0 55 0) (movz 8 94 0) (svc 0))))))\n"
+    "         (p-tbz (link-one ir-tbz '((align8) (lbl \"v_tbz\") (u64 0))))\n"
+    "         (_w5 (xa-obj-write-file \"" (at es 4) "\" (xa-chunks-to-bytes (cdr (at p-tbz 0)))))\n"
+    ;; S6: CBZ at +262143 words across align32 with prior compaction (must bail safely, exit 66)
+    "         (ir-cbz (list (append '((lbl \"_start\") (adr-lbl 0 \"v_cbz\") (ldr-x 0 0 0) (cbz 0 \"cbz_ok\") (movz 0 1 0) (movz 8 94 0) (svc 0) (align32))\n"
+    "                               (mk-pad-ir 262138 '((lbl \"cbz_ok\") (movz 0 66 0) (movz 8 94 0) (svc 0))))))\n"
+    "         (p-cbz (link-one ir-cbz '((align8) (lbl \"v_cbz\") (u64 0))))\n"
+    "         (_w6 (xa-obj-write-file \"" (at es 5) "\" (xa-chunks-to-bytes (cdr (at p-cbz 0)))))\n"
+    ;; S7/S8: Bidirectional +-1 MiB cross-chunk edge: inside (+-1048512 -> compacts!) vs outside (+-1048560 -> stays 2-word!)
+    "         (ch-a (xa-be-a64-stream-finish-chunk (xa-be-a64-stream-add-fn-ir '((lbl \"_start\") (adr-lbl 0 \"t_far\") (bcond-far \"eq\" \"t_far\") (movz 8 94 0) (svc 0)) 0 (xa-be-a64-stream-new 0 nil))))\n"
+    "         (ch-mi (xa-be-a64-stream-finish-chunk (xa-be-a64-stream-add-fn-ir (cons '(lbl \"mid\") (mk-pad-ir 262119 '((ret)))) 0 (xa-be-a64-stream-new 0 nil))))\n"
+    "         (ch-mo (xa-be-a64-stream-finish-chunk (xa-be-a64-stream-add-fn-ir (cons '(lbl \"mid\") (mk-pad-ir 262135 '((ret)))) 0 (xa-be-a64-stream-new 0 nil))))\n"
+    "         (ch-b (xa-be-a64-stream-finish-chunk (xa-be-a64-stream-add-fn-ir '((lbl \"t_far\") (adr-lbl 0 \"_start\") (bcond-far \"eq\" \"_start\") (ret)) 0 (xa-be-a64-stream-new 0 nil))))\n"
+    "         (p-in (xa-be-a64-par-merge-packed-parts (list ch-a ch-mi ch-b) '((align8) (lbl \"z\") (u64 0)) 0 nil 0 nil))\n"
+    "         (p-out (xa-be-a64-par-merge-packed-parts (list ch-a ch-mo ch-b) '((align8) (lbl \"z\") (u64 0)) 0 nil 0 nil))\n"
+    "         (_w7 (xa-obj-write-file \"" (at es 6) "\" (xa-chunks-to-bytes (cdr (at p-in 0)))))\n"
+    "         (_w8 (xa-obj-write-file \"" (at es 7) "\" (xa-chunks-to-bytes (cdr (at p-out 0))))))\n"
+    "    (if (not (fx= (fxand va-fn 31) 0)) (error (cat \"align32 broken: va=\" (str va-fn))) nil)\n"
+    "    (if (not (fx= (fxand va-o16 15) 0)) (error (cat \"short-mode align16 broken: va=\" (str va-o16))) nil)\n"
+    "    (if (not (fx= (- va-af va-st) 4)) (error (cat \"xdbg_after not remapped to +4: delta=\" (str (- va-af va-st)))) nil)\n"
+    "    (if (not (fx= (- (car (get (at p-in 1) \"t_far\")) (car (get (at p-in 1) \"_start\"))) 1048512)) (error \"t_far in offset mismatch\") nil)\n"
+    "    (if (not (fx= (- (car (get (at p-out 1) \"t_far\")) (car (get (at p-out 1) \"_start\"))) 1048576)) (error \"t_far out offset mismatch\") nil)\n"
+    "    \"OK\"))\n"))
+
+;; Loop checking each negative-control ELF64 `.o` pins exact complete per-section `(off . rtype)` list & untouched words.
+(def- check-neg-list ((st any) (ps any) (negs any)) -> any (!io !fs-ro)
+  (if (null negs) st
+    (let* ((it (car negs)) (au (audit-elf-obj (at ps (at it 0)) (at it 1)))
+           (rs (at au 8)) (exp-rs (at it 2)) (w0 (at au 6)) (w1 (at au 7))
+           (ok (and (at au 0) (fx= (at au 2) (len exp-rs)) (equal rs exp-rs) (fx= w0 (at it 3)) (fx= w1 (at it 4)))))
+      (check-neg-list (ef-chk st ok
+                        (cat "ELF .o neg: " (at it 5) " unfused (exact w0/w1 & full rels " (format-sexp exp-rs) ")")
+                        (cat "n=" (str (at au 2)) " rs=" (format-sexp rs) " w0=" (str w0) " w1=" (str w1))) ps (cdr negs)))))
+
+;; Validate all 27 synthetic ELF64 `.o` boundary, fold-ban, self/cross-load, ALNLEAF1, and `--function-sections` cases.
+(def- check-elf-boundary-objs ((st any) (ps any)) -> any (!io !fs-ro)
+  (let* ((a-ok (audit-elf-obj (at ps 0) ".text")) (a-far (audit-elf-obj (at ps 1) ".text"))
+         (an-ok (audit-elf-obj (at ps 2) ".text")) (an-far (audit-elf-obj (at ps 3) ".text"))
+         (l-ok (audit-elf-obj (at ps 4) ".text")) (l-far (audit-elf-obj (at ps 5) ".text"))
+         (bs-an (read-file (at ps 2))) (wan0 (rd-u32 bs-an (fx+ (at an-ok 4) 1048576))) (wan1 (rd-u32 bs-an (fx+ (at an-ok 4) 1048580)))
+         (wa5 (fxor 2415919104 5)) (wa31 (fxor 2415919104 31))
+         (wadd5 (fxor 2432696320 (fxor (fxshl 5 5) 5))) (wadd65 (fxor 2432696320 (fxor (fxshl 5 5) 6)))
+         (wadd31 (fxor 2432696320 (fxor (fxshl 31 5) 31))) (wldr5 (fxor 4181721088 (fxor (fxshl 5 5) 5)))
+         (r-add '((0 . 275) (4 . 277))) (r-ldr '((0 . 275) (4 . 286)))
+         (st (ef-chk st (and (at a-ok 0) (fx= (at a-ok 2) 0) (equal (at a-ok 8) nil) (fx= (ef-short-tgt (at a-ok 6) 0) 1048572) (fx= (at a-ok 7) 3573751839))
+               "ELF .o boundary ADR +1048572: 0 relocs, exact pc+imm==1048572, NOP pad" (str (at a-ok 2))))
+         (st (ef-chk st (and (at a-far 0) (fx= (at a-far 2) 2) (equal (at a-far 8) r-add) (fx= (at a-far 6) wa5) (fx= (at a-far 7) wadd5))
+               "ELF .o boundary ADR +1048576 (OOB): exact ADRP+ADD & full rels ((0 . 275) (4 . 277))" (format-sexp (at a-far 8))))
+         (st (ef-chk st (and (at an-ok 0) (fx= (at an-ok 2) 0) (equal (at an-ok 8) nil) (fx= (ef-short-tgt wan0 1048576) 0) (fx= wan1 3573751839))
+               "ELF .o boundary ADR -1048576 (exact -1 MiB): 0 relocs, exact pc+imm==0, NOP pad" (str (at an-ok 2))))
+         (st (ef-chk st (and (at an-far 0) (fx= (at an-far 2) 2) (equal (at an-far 8) '((1048580 . 275) (1048584 . 277))))
+               "ELF .o boundary ADR -1048580 (OOB): exact full rels ((1048580 . 275) (1048584 . 277))" (format-sexp (at an-far 8))))
+         (st (ef-chk st (and (at l-ok 0) (fx= (at l-ok 2) 0) (equal (at l-ok 8) nil) (fx= (ef-short-tgt (at l-ok 6) 0) 1048568) (fx= (at l-ok 7) 3573751839))
+               "ELF .o boundary LDR-lit +1048568 (8B-aligned): 0 relocs, exact pc+imm==1048568, NOP pad" (str (at l-ok 2))))
+         (st (ef-chk st (and (at l-far 0) (fx= (at l-far 2) 2) (equal (at l-far 8) r-ldr) (fx= (at l-far 6) wa5) (fx= (at l-far 7) wldr5))
+               "ELF .o boundary LDR-lit +1048576 (OOB): exact ADRP+LDR & full rels ((0 . 275) (4 . 286))" (format-sexp (at l-far 8))))
+         (negs (list (vec 6 ".text" r-add wa5 wadd65 "Xd != Xn") (vec 7 ".text" r-add wa5 wadd5 "B -> pc+4")
+                     (vec 8 ".text" r-add wa5 wadd5 "CBZ -> pc+4") (vec 9 ".text" r-add wa5 wadd5 "TBZ -> pc+4")
+                     (vec 10 ".text" r-add wa5 wadd5 "ADR -> pc+4") (vec 11 ".text" r-add wa5 wadd5 "unrelocated ADRP (in-sec)")
+                     (vec 12 ".text" r-add wa5 wadd5 "symbol at pc+4") (vec 13 ".text" r-add wa5 wadd5 ".data reloc at fn_a+4")
+                     (vec 14 ".text" r-add wa5 wadd5 "ALNLEAF1 leaf meta") (vec 15 ".text.fn_a" r-add wa5 wadd5 "--function-sections cross-slice")
+                     (vec 17 ".text" '((0 . 275) (4 . 277) (4 . 0)) wa5 wadd5 "duplicate reloc at pc+4")
+                     (vec 18 ".text" '((0 . 275) (4 . 277) (8 . 0)) wa5 wadd5 "R_AARCH64_NONE on raw B -> pc+4")
+                     (vec 19 ".text" r-add wa5 wadd5 "unrelocated ADRP (OOB page)") (vec 20 ".text" r-add wa5 wadd5 "BC.EQ -> pc+4")
+                     (vec 21 ".text" r-add wa5 wadd5 "64-bit LDR-lit overlapping [pc,pc+8)") (vec 22 ".text" r-add wa5 wadd5 "ADR targeting interior pc+3")
+                     (vec 23 ".text" r-ldr wa5 wldr5 "LDR-lit with text-align=4 (<8)") (vec 24 ".text" r-add wa31 wadd31 "rd == 31 (XZR)")
+                     (vec 25 ".text" r-ldr wa5 wldr5 "self-loading ADRP+LDR targeting [pc,pc+8)")
+                     (vec 26 ".text" r-add wa5 wadd5 "cross-loading ADRP+LDR keeps [0,8) unfused")))
+         (st (check-neg-list st ps negs))
+         (fs-same (audit-elf-obj (at ps 16) ".text.fn_a")))
+    (ef-chk st (and (at fs-same 0) (fx= (at fs-same 2) 0) (equal (at fs-same 8) nil) (fx= (ef-short-tgt (at fs-same 6) 0) 8) (fx= (at fs-same 7) 3573751839))
+      "ELF .o --function-sections pos: same-slice ADRP+ADD folds to ADR+NOP (0 relocs)" (str (at fs-same 2)))))
+
+;; Parity & compaction test program exercising globals, strings, closures, branches, and GC64K heap pressure.
+(def- elf-parity-src () -> str
+  (cat
+    "(def tbl-at ((k i64)) -> str\n"
+    "  (at (vec \"alpha\" \"beta\" \"gamma\" \"delta\" \"epsilon\" \"zeta\" \"eta\" \"theta\") (fxand k 7)))\n"
+    "(def hash-str ((s str) (i i64) (n i64) (h i64)) -> i64\n"
+    "  (if (fx>= i n) h (hash-str s (fx+ i 1) n (fxand (fx+ (fx* h 33) (byte s i)) 1073741823))))\n"
+    "(def work ((n i64) (acc i64) (xs any)) -> i64\n"
+    "  (if (fx<= n 0) (fx+ acc (len xs))\n"
+    "    (let* ((sv (tbl-at n)) (hv (hash-str sv 0 (len sv) (fx+ n 17)))\n"
+    "           (xs1 (cons (vec hv n (fxand acc 255) sv) (if (fx= (fxand n 63) 0) nil xs))))\n"
+    "      (work (fx- n 1) (fxand (fx+ acc hv) 1073741823) xs1))))\n"
+    "(def xa-cli-main () !io (print (str (work 5000 0 nil))))\n"))
+
+;; Parse unsigned decimal integer starting at index `i` of string `s`.
+(def- parse-uint ((s str) (i i64) (acc i64)) -> i64
+  (if (and (fx< i (len s)) (fx>= (byte s i) 48) (fx<= (byte s i) 57))
+    (parse-uint s (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte s i) 48))) acc))
+
+;; Parse `GC_COLLECTIONS=<N>` count from combined stdout/stderr string `s`, or `-1` when absent.
+(def- parse-gc-colls ((s str)) -> i64
+  (let ((p (string-find s "GC_COLLECTIONS=" 0))) (if (fx< p 0) -1 (parse-uint s (fx+ p 15) 0))))
+
+;; Locate `objdump` (or `llvm-objdump`) via `PATH`, or `nil` when absent.
+(def- find-objdump () -> any (!fs-ro !exec)
+  (let ((w0 (sh/which "objdump"))) (if (not (null w0)) w0 (sh/which "llvm-objdump"))))
+
+;; Pin exact full 32-bit words and decoded target addresses for both forward and backward +-1 MiB cross-chunk sites.
+(def- check-cross-chunk-1m ((st any) (bs-in str) (bs-out str)) -> any !io
+  (let* ((va0 (rd-u64 bs-in 24)) (o-in 1048704) (o-out 1048768)
+         (va-in-b (fx+ va0 (fx- o-in 192))) (va-out-b (fx+ va0 (fx- o-out 192)))
+         (win0 (rd-u32 bs-in 192)) (win1 (rd-u32 bs-in 196)) (wbin0 (rd-u32 bs-in o-in)) (wbin1 (rd-u32 bs-in (fx+ o-in 4)))
+         (wout0 (rd-u32 bs-out 192)) (wout1 (rd-u32 bs-out 196)) (wout2 (rd-u32 bs-out 200)) (wout3 (rd-u32 bs-out 204))
+         (wbout0 (rd-u32 bs-out o-out)) (wbout1 (rd-u32 bs-out (fx+ o-out 4)))
+         (wbout2 (rd-u32 bs-out (fx+ o-out 8))) (wbout3 (rd-u32 bs-out (fx+ o-out 12)))
+         (in-ok (and (fx= win0 (ef-enc-adr 0 (fx- o-in 192))) (fx= (ef-short-tgt win0 192) o-in)
+                     (fx= win1 (ef-enc-bcond 0 (fx- o-in 196))) (fx= (ef-short-tgt win1 196) o-in)
+                     (fx= wbin0 (ef-enc-adr 0 (fx- 192 o-in))) (fx= (ef-short-tgt wbin0 o-in) 192)
+                     (fx= wbin1 (ef-enc-bcond 0 (fx- 192 (fx+ o-in 4)))) (fx= (ef-short-tgt wbin1 (fx+ o-in 4)) 192)))
+         (out-ok (and (fx= wout0 (ef-enc-adrp 0 va0 va-out-b)) (fx= wout1 (ef-enc-add-lo 0 va-out-b))
+                      (fx= (ef-adrp-add-tgt wout0 wout1 va0) va-out-b) (fx= wout2 1409286209)
+                      (fx= wout3 (ef-enc-b26 (fx- o-out 204))) (fx= (ef-short-tgt wout3 204) o-out)
+                      (fx= wbout0 (ef-enc-adrp 0 va-out-b va0)) (fx= wbout1 (ef-enc-add-lo 0 va0))
+                      (fx= (ef-adrp-add-tgt wbout0 wbout1 va-out-b) va0) (fx= wbout2 1409286209)
+                      (fx= wbout3 (ef-enc-b26 (fx- 192 (fx+ o-out 12)))) (fx= (ef-short-tgt wbout3 (fx+ o-out 12)) 192)))
+         (st (ef-chk st in-ok
+               "Static ELF +-1 MiB inside margin (+-1048512): exact fwd+bwd ADR & B.EQ 32-bit words & targets"
+               (cat "fwd=(" (str win0) "," (str win1) ") bwd=(" (str wbin0) "," (str wbin1) ")"))))
+    (ef-chk st out-ok
+      "Static ELF +-1 MiB outside margin (+-1048576): exact fwd+bwd ADRP+ADD & B.NE+8;B 32-bit words & targets"
+      (cat "fwd=(" (str wout0) "," (str wout1) "," (str wout2) "," (str wout3)
+           ") bwd=(" (str wbout0) "," (str wbout1) "," (str wbout2) "," (str wbout3) ")"))))
+
+;; Inspect static regression ELFs (exact fold/unfused words, +-1 MiB edge, align32/align16, TBZ/CBZ) and run under QEMU.
+(def- check-static-regressions ((st any) (qemu any) (es any)) -> any (!io !fs-ro !exec)
+  (let* ((bs-al (read-file (at es 0))) (bs-bl (read-file (at es 1))) (bs-sv (read-file (at es 2)))
+         (bs-in (read-file (at es 6))) (bs-out (read-file (at es 7)))
+         (w-al0 (rd-u32 bs-al 192)) (w-bl0 (rd-u32 bs-bl 192)) (w-bl1 (rd-u32 bs-bl 196))
+         (w-sv2 (rd-u32 bs-sv 200)) (w-sv3 (rd-u32 bs-sv 204))
+         (st (ef-chk st (fx= (fxand w-al0 4278190080) 1476395008)
+               "Static ELF align32 + xdbg_after + fold-site: word 0 is LDR-lit X0 and aligned_fn&31==0" (str w-al0)))
+         (st (ef-chk st (and (fx= (fxand w-bl0 2667577344) 268435456) (fx= w-bl1 4181721600))
+               "Static ELF BL .Lsub live-x16 guard: keeps ADR x16 + LDR x0, [x16] unfused" (cat (str w-bl0) "," (str w-bl1))))
+         (st (ef-chk st (and (fx= w-sv2 3531606032) (fx= (fxand w-sv3 4292934656) 2596284416))
+               "Static ELF MOVZ x16,#64 + ASRV guard: k==64 stays unfused" (cat (str w-sv2) "," (str w-sv3))))
+         (st (check-cross-chunk-1m st bs-in bs-out)))
+    (if (null qemu)
+      (ef-skip st "live qemu-aarch64 static align32/align16/TBZ/CBZ/BL-.Lsub/SVC regressions: qemu-aarch64 not found")
+      (let* ((r-al (sys-exec (list qemu (at es 0)) "")) (r-bl (sys-exec (list qemu (at es 1)) ""))
+             (r-sv (sys-exec (list qemu (at es 2)) "")) (r-o16 (sys-exec (list qemu (at es 3)) ""))
+             (r-tbz (sys-exec (list qemu (at es 4)) "")) (r-cbz (sys-exec (list qemu (at es 5)) "")))
+        (ef-chk st (and (fx= (nth 0 r-al) 22) (fx= (nth 0 r-bl) 42) (fx= (nth 0 r-sv) 33)
+                        (fx= (nth 0 r-o16) 77) (fx= (nth 0 r-tbz) 55) (fx= (nth 0 r-cbz) 66))
+          "live qemu-aarch64 static regressions: align32(22), BL-.Lsub(42), SVC(33), -Os-align16(77), TBZ+8191(55), CBZ+262143(66)"
+          (cat "rc=(" (str (nth 0 r-al)) "," (str (nth 0 r-bl)) "," (str (nth 0 r-sv)) ","
+               (str (nth 0 r-o16)) "," (str (nth 0 r-tbz)) "," (str (nth 0 r-cbz)) ")"))))))
+
+;; Run live QEMU-AArch64 parity checks across `-O1`, `-O2`, `-O2 -g`, `-Os`, and `--gc-size 65536`.
+(def- run-qemu-suite ((st any) (qemu any) (b-o1 str) (b-o2 str) (b-o2g str) (b-os str)) -> any (!io !exec)
+  (if (null qemu)
+    (ef-skip st "live qemu-aarch64 -O1/-O2/-O2-g/-Os/GC64K parity: qemu-aarch64 not found on PATH/QEMU_AARCH64")
+    (let* ((r1 (sys-exec (list qemu b-o1) "")) (r2 (sys-exec (list qemu b-o2) ""))
+           (rg (sys-exec (list qemu b-o2g) "")) (rs (sys-exec (list qemu b-os) ""))
+           (rk (sys-exec (list "/usr/bin/env" "ALIEN_GC_STATS=1" qemu b-o2 "--gc-size" "65536") ""))
+           (v1 (s/trim (nth 1 r1))) (v2 (s/trim (nth 1 r2))) (vg (s/trim (nth 1 rg)))
+           (vs (s/trim (nth 1 rs))) (vk (s/trim (nth 1 rk)))
+           (gc-n (parse-gc-colls (cat (nth 1 rk) (nth 2 rk))))
+           (ok (and (fx= (nth 0 r1) 0) (fx= (nth 0 r2) 0) (fx= (nth 0 rg) 0) (fx= (nth 0 rs) 0) (fx= (nth 0 rk) 0)
+                    (fx> (len v1) 0) (equal v1 v2) (equal v1 vg) (equal v1 vs) (equal v1 vk) (fx>= gc-n 1))))
+      (ef-chk st ok
+        (cat "live qemu-aarch64 -O1==-O2==-O2-g==-Os==GC64K parity (val=" v1 ", GC_COLLECTIONS=" (str gc-n) ")")
+        (cat "rc=(" (str (nth 0 r1)) "," (str (nth 0 r2)) "," (str (nth 0 rg)) "," (str (nth 0 rs)) "," (str (nth 0 rk))
+             ") vals=(" v1 "," v2 "," vg "," vs "," vk ") gc=" (str gc-n))))))
+
+;; Build vector of `n` temp paths `<pfx><i><ext>` inside `tmp`.
+(def- mk-paths ((tmp str) (pfx str) (ext str) (i i64) (n i64) (v !vec)) -> !vec
+  (if (fx>= i n) v (mk-paths tmp pfx ext (fx+ i 1) n (vec-set v i (join-path tmp (cat pfx (str i) ext))))))
+
+;; Execute full test body inside `tmp` managed by `sh/with-temp-dir`; returns `#(pass fail skip)`.
+(def- run-all-in-tmp ((tmp str) (alien str) (irv str) (qemu any) (od any)) -> any (!io !fs !exec !try)
+  (let* ((ps (mk-paths tmp "c" ".o" 0 27 (vec-make 27 ""))) (es (mk-paths tmp "s" ".elf" 0 8 (vec-make 8 "")))
+         (drv (join-path tmp "drv.aln")) (drv-bin (join-path tmp "drv_bin")) (psrc (join-path tmp "parity.aln"))
+         (b-o1 (join-path tmp "p_o1")) (b-o2 (join-path tmp "p_o2")) (b-o2g (join-path tmp "p_o2g")) (b-os (join-path tmp "p_os"))
+         (o-lib (join-path tmp "hello_lib.o")) (o-fs (join-path tmp "hello_fs.o")) (st (vec 0 0 0)))
+    (write-file drv (cat (read-file "build/xa_compiler_all.aln") "\n" (elf-driver-src-objs ps) (elf-driver-src-static es)))
+    (write-file psrc (elf-parity-src))
+    (let* ((rc-drv (sys-exec (list alien "--file" drv "--out-elf" drv-bin) ""))
+           (r-drv (if (fx= (nth 0 rc-drv) 0) (sys-exec (list drv-bin "--call" "ef-run-all") "") rc-drv))
+           (drv-ok (and (fx= (nth 0 r-drv) 0) (not (fx< (string-find (nth 1 r-drv) "OK" 0) 0))))
+           (st (if drv-ok
+                 (progn (sys-exec (list "/bin/chmod" "+x" (at es 0) (at es 1) (at es 2) (at es 3) (at es 4) (at es 5)) "")
+                        (check-static-regressions (check-elf-boundary-objs st ps) qemu es))
+                 (ef-chk st nil "synthetic ELF64 .o + static linker driver" (cat (nth 1 r-drv) " " (nth 2 r-drv)))))
+           (r-o1 (sys-exec (list alien "--target" "aarch64-linux" "-O1" "--file" psrc "--out-elf" b-o1) ""))
+           (r-o2 (sys-exec (list alien "--target" "aarch64-linux" "-O2" "--file" psrc "--out-elf" b-o2) ""))
+           (r-o2g (sys-exec (list alien "--target" "aarch64-linux" "-O2" "-g" "--file" psrc "--out-elf" b-o2g) ""))
+           (r-os (sys-exec (list alien "--target" "aarch64-linux" "-Os" "--file" psrc "--out-elf" b-os) ""))
+           (st (ef-chk st (and (fx= (nth 0 r-o1) 0) (fx= (nth 0 r-o2) 0) (fx= (nth 0 r-o2g) 0) (fx= (nth 0 r-os) 0))
+                 "compile AArch64 Linux static ELF across -O1/-O2/-O2-g/-Os" (nth 2 r-o2)))
+           (e-o2 (audit-elf-exec b-o2)) (e-o2g (audit-elf-exec b-o2g)) (e-os (audit-elf-exec b-os))
+           (st (ef-chk st (and (at e-o2 0) (fx= (at e-o2 3) 0) (fx= (at e-o2 4) 0) (fx> (at e-o2 5) 50) (fx>= (at e-o2 6) 10))
+                 (cat "AArch64 -O2 static ELF compacts all ADRP+ADD/LDR -> ADR/LDR-lit (adr=" (str (at e-o2 5)) ", ldr-lit=" (str (at e-o2 6)) ", rx=" (str (at e-o2 2)) " B)")
+                 (cat "adrp-add=" (str (at e-o2 3)) " adrp-ldr=" (str (at e-o2 4)))))
+           (st (ef-chk st (and (at e-os 0) (fx= (at e-os 3) 0) (fx= (at e-os 4) 0) (fx< (at e-os 2) (at e-o2 2)))
+                 (cat "AArch64 -Os static ELF compacts ADRP/ADR+LDR and shrinks below -O2 (os=" (str (at e-os 2)) " B < o2=" (str (at e-o2 2)) " B)")
+                 (cat "os=" (str (at e-os 2)) " o2=" (str (at e-o2 2)))))
+           (bs-o2 (read-file b-o2)) (bs-o2g (read-file b-o2g))
+           (st (ef-chk st (and (fx= (at e-o2 1) (at e-o2g 1)) (fx= (at e-o2 2) (at e-o2g 2)) (equal (sub bs-o2 192 (at e-o2 2)) (sub bs-o2g 192 (at e-o2g 2))))
+                 "AArch64 -O2 stripped vs -O2 -g exact byte-for-byte .text and _start VA parity"
+                 (cat "ent=" (str (at e-o2 1)) "/" (str (at e-o2g 1)) " rx=" (str (at e-o2 2)) "/" (str (at e-o2g 2)))))
+           (r-lib (sys-exec (list alien "--target" "aarch64-linux" "--lib" "-O2" "--lib-dir" "lib" "--file" "examples/hello_pure.aln" "--out-obj" o-lib) ""))
+           (r-fs (sys-exec (list alien "--target" "aarch64-linux" "--lib" "--function-sections" "-Os" "--lib-dir" "lib" "--file" "examples/hello_pure.aln" "--out-obj" o-fs) ""))
+           (a-lib (if (fx= (nth 0 r-lib) 0) (audit-elf-obj o-lib ".text") (vec nil (nth 2 r-lib) 0 0 0 0 0 0 nil)))
+           (a-fs (if (fx= (nth 0 r-fs) 0) (audit-elf-obj o-fs ".text.rt_gc_entry") (vec nil (nth 2 r-fs) 0 0 0 0 0 0 nil)))
+           (st (ef-chk st (and (fx= (nth 0 r-lib) 0) (at a-lib 0))
+                 (cat "AArch64 --lib -O2 ELF64 .o valid direct Ehdr & !vec relocs (nrel=" (str (at a-lib 2)) ")") (at a-lib 1)))
+           (st (ef-chk st (and (fx= (nth 0 r-fs) 0) (at a-fs 0))
+                 (cat "AArch64 --lib --function-sections -Os ELF64 .o valid split sections (nrel=" (str (at a-fs 2)) ")") (at a-fs 1)))
+           (st (if (null od) (ef-skip st "objdump ELF64 .o header check: objdump/llvm-objdump not found on PATH")
+                 (let ((r-od (sys-exec (list od "-h" o-lib) "")))
+                   (ef-chk st (and (fx= (nth 0 r-od) 0) (not (fx< (string-find (nth 1 r-od) ".text" 0) 0)))
+                     "objdump -h validates emitted AArch64 ELF64 .o section headers" (nth 2 r-od)))))
+           (st (if (not (sh/exec-p irv)) (ef-skip st "alien-ir-verify check: build/alien-ir-verify not found")
+                 (let ((r-iv (sys-exec (list alien "--target" "aarch64-linux" "-O2" "--verify-ir" "--file" psrc "--out-elf" (join-path tmp "p_iv")) "")))
+                   (ef-chk st (fx= (nth 0 r-iv) 0) "AArch64 -O2 --verify-ir passes with compacted ELF emission" (nth 2 r-iv))))))
+      (run-qemu-suite st qemu b-o1 b-o2 b-o2g b-os))))
+
+;; Entrypoint: allocate isolated temp dir via `sh/with-temp-dir` and print summary status.
+(def xa-cli-main () (!io !fs !exec !try)
+  (let* ((alien (env-or "ALIEN" "./build/alien"))
+         (irv (env-or "ALIEN_IR_VERIFY" "./build/alien-ir-verify"))
+         (qemu (find-qemu))
+         (od (find-objdump))
+         (st (sh/with-temp-dir "a64_elf_short_reloc" (lambda (tmp) (run-all-in-tmp tmp alien irv qemu od))))
+         (pass (at st 0)) (fail (at st 1)) (skip (at st 2)))
+    (print (cat "=== a64_elf_short_reloc_test: PASS=" (str pass) " FAIL=" (str fail) " SKIP=" (str skip)
+                (if (and (fx= fail 0) (fx> skip 0)) " PASSED-WITH-SKIPS ===" " ===")))
+    (if (fx> fail 0) 1 0)))

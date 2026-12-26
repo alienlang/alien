@@ -6,6 +6,13 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Added AArch64 ELF short-relocation folding and split-chunk compaction across `src/be/a64/xa_be_a64_elf.aln`,
+  `src/be/a64/xa_be_a64_p3.aln`, and `src/obj/xa_obj_elf.aln`: folds intra-slice `ADRP+ADD` to `ADR` and `ADRP+LDR` to
+  literal `LDR` in `ET_REL` objects (rejecting self-overlapping and relocated-load spans), compacts `B.cond+8; B` /
+  `ADRP+ADD` pairs in executable ELF chunks while preserving exact `align8/16/32` alignment in both standard and
+  short-mode `-Os` emitters with 8-word re-pad safety margins and fail-closed overflow checks, and uses an amortized
+  O(1) monotonic slice cursor for split folding; verified by `tests/multi_target/aarch64/a64_elf_short_reloc_test.aln`
+  (`PASS=42 FAIL=0 SKIP=0`).
 - Accelerated AArch64 byte-scan, hash, and vector runtime kernels across `src/air/rt/`
   (`xa_air_rt_w1_data_bytes.aln`, `xa_air_rt_w1_data_str.aln`): added AArch64 NEON 64B Harley-Seal Carry-Save Adder
   Hamming (`u8-vec-hamming-rows`), 4-row simultaneous `f32` dot (`vfma`), single-`vmask` sparse `f64` range mask
