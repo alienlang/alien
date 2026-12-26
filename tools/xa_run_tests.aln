@@ -1730,11 +1730,14 @@
     (append src-fs tool-fs tool-main-fs lib-fs ml-fs pillar-fs ex-fs bench-fs script-fs test-fs)))
 
 ;; Turn pure library rows into ordinary runner command jobs, keeping submission order.
-(def- xrt-lib-cmd-jobs ((repo str) env-pairs cwd (specs (list exp-manifest/XrtLibJobSpec)) (acc (list xrt-job))) -> (list xrt-job)
+(def- xrt-lib-cmd-jobs-tmo ((repo str) env-pairs cwd (specs (list exp-manifest/XrtLibJobSpec)) tmo (acc (list xrt-job))) -> (list xrt-job)
   (if (null specs) (reverse acc)
     (let* ((spec (car specs))
-           (job (xrt-cmd-job (at spec 0) "" (xrt-aln-script repo (at spec 1) (at spec 2)) env-pairs cwd nil)))
-      (xrt-lib-cmd-jobs repo env-pairs cwd (cdr specs) (cons job acc)))))
+           (job (xrt-cmd-job (at spec 0) "" (xrt-aln-script repo (at spec 1) (at spec 2)) env-pairs cwd tmo)))
+      (xrt-lib-cmd-jobs-tmo repo env-pairs cwd (cdr specs) tmo (cons job acc)))))
+
+(def- xrt-lib-cmd-jobs ((repo str) env-pairs cwd (specs (list exp-manifest/XrtLibJobSpec)) (acc (list xrt-job))) -> (list xrt-job)
+  (xrt-lib-cmd-jobs-tmo repo env-pairs cwd specs nil acc))
 
 ;; Add the library compression gates after the regular test wave.
 (def xrt-compression-jobs (cfg)
@@ -1747,7 +1750,8 @@
 (def xrt-mt-ml-jobs (cfg) (!fs-ro !exec)
   (let* ((repo (get cfg "repo")) (wd (if (get cfg "need-cd") repo nil))
          (env (list (cons "PATH" (get cfg "script-path")))))
-    (list
+    (append
+      (list
       (xrt-cmd-job "p10-mt-apple-android-ml" "" (xrt-aln-script repo "tests/multi_target/platforms/p10_mt_apple_android_ml_test.aln" nil) env wd 300)
       (xrt-cmd-job "p11-mt-gpu-fp16-wasm" "" (xrt-aln-script repo "tests/multi_target/platforms/p11_mt_gpu_fp16_wasm_test.aln" nil) env wd 300)
       (xrt-cmd-job "p12-wasm32-opt-w2" "" (xrt-aln-script repo "tests/multi_target/wasm32/p12_wasm32_opt_w2_test.aln" nil) env wd 120)
@@ -1768,20 +1772,9 @@
       (xrt-cmd-job "wasm32-serial-par-r6" "" (xrt-aln-script repo "tests/multi_target/wasm32/wasm32_serial_par_r6_test.aln" nil) env wd 180)
       (xrt-cmd-job "r2-r3-crc32-adler32" "" (xrt-aln-script repo "tests/multi_target/runtime/r2_r3_crc32_adler32_test.aln" nil) env wd 180)
       (xrt-cmd-job "w13a-csp-targets" "" (xrt-aln-script repo "tests/multi_target/aarch64/w13a_csp_targets_test.aln" nil) env wd 300)
-      (xrt-cmd-job "a64-neon-autovec" "" (xrt-aln-script repo "tests/multi_target/aarch64/a64_neon_autovec_test.aln" nil) env wd 300)
-      (xrt-cmd-job "a64-neon-opt" "" (xrt-aln-script repo "tests/multi_target/aarch64/a64_neon_opt_test.aln" nil) env wd 300)
-      (xrt-cmd-job "a64-media-leaf-opt" "" (xrt-aln-script repo "tests/multi_target/aarch64/a64_media_leaf_opt_test.aln" nil) env wd 300)
-      (xrt-cmd-job "a64-scalar-codegen" "" (xrt-aln-script repo "tests/multi_target/aarch64/a64_scalar_codegen_test.aln" nil) env wd 300)
-      (xrt-cmd-job "a64-neon-runtime" "" (xrt-aln-script repo "tests/multi_target/aarch64/a64_neon_runtime_test.aln" nil) env wd 300)
-      (xrt-cmd-job "a64-rt-core-hamt" "" (xrt-aln-script repo "tests/multi_target/aarch64/a64_rt_core_hamt_test.aln" nil) env wd 300)
-      (xrt-cmd-job "a64-rt-num-vec" "" (xrt-aln-script repo "tests/multi_target/aarch64/a64_rt_num_vec_test.aln" nil) env wd 300)
-      (xrt-cmd-job "a64-rt-num-big-bytes" "" (xrt-aln-script repo "tests/multi_target/aarch64/a64_rt_num_big_bytes_test.aln" nil) env wd 300)
-      (xrt-cmd-job "a64-rt-gc-hash" "" (xrt-aln-script repo "tests/multi_target/aarch64/a64_rt_gc_hash_test.aln" nil) env wd 300)
-      (xrt-cmd-job "a64-rt-sys-gc" "" (xrt-aln-script repo "tests/multi_target/aarch64/a64_rt_sys_gc_test.aln" nil) env wd 300)
-      (xrt-cmd-job "a64-rt-poly-io" "" (xrt-aln-script repo "tests/multi_target/aarch64/a64_rt_poly_io_test.aln" nil) env wd 300)
-      (xrt-cmd-job "a64-rt-par-r5" "" (xrt-aln-script repo "tests/multi_target/aarch64/a64_rt_par_r5_test.aln" nil) env wd 300)
-      (xrt-cmd-job "a64-rt-str-data" "" (xrt-aln-script repo "tests/multi_target/aarch64/a64_rt_str_data_test.aln" nil) env wd 300)
-      (xrt-cmd-job "a64-rt-pal-lock-tcp" "" (xrt-aln-script repo "tests/multi_target/aarch64/a64_rt_pal_lock_tcp_test.aln" nil) env wd 300)
+      )
+      (xrt-lib-cmd-jobs-tmo repo env wd (exp-manifest/xrt-a64-mt-manifest) 300 nil)
+      (list
       (xrt-cmd-job "ffi-u16-u64-strict-on-error" "" (xrt-aln-script repo "tests/multi_target/ffi/ffi_u16_u64_strict_on_error_test.aln" nil) env wd 180)
       (xrt-cmd-job "ffi-u64-ptr-tbi" "" (xrt-aln-script repo "tests/multi_target/ffi/ffi_u64_ptr_tbi_test.aln" nil) env wd 180)
       (xrt-cmd-job "c-bytes-view" "" (xrt-aln-script repo "tests/multi_target/ffi/c_bytes_view_test.aln" nil) env wd 180)
@@ -1883,7 +1876,7 @@
       (xrt-cmd-job "w4sb-a64-sprel-deep-slots" "" (xrt-aln-script repo "tests/multi_target/aarch64/w4sb_a64_sprel_deep_slots_test.aln" nil) env wd 180)
       (xrt-cmd-job "w4sc-a64-peep-opt" "" (xrt-aln-script repo "tests/multi_target/aarch64/w4sc_a64_peep_opt_test.aln" nil) env wd 180)
       (xrt-cmd-job "w4sd-a64-peep-opt" "" (xrt-aln-script repo "tests/multi_target/aarch64/w4sd_a64_peep_opt_test.aln" nil) env wd 180)
-      (xrt-cmd-job "a64-p3-sched-abi" "" (xrt-aln-script repo "tests/multi_target/aarch64/a64_p3_sched_abi_test.aln" nil) env wd 180))))
+      (xrt-cmd-job "a64-p3-sched-abi" "" (xrt-aln-script repo "tests/multi_target/aarch64/a64_p3_sched_abi_test.aln" nil) env wd 180)))))
 
 ;; Build Wave 1 DWARF debug-info and compiler-maturation jobs in deterministic order.
 (def- xrt-wave1-dwarf-jobs (repo need-cd env-s)

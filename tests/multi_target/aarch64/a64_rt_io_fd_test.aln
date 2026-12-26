@@ -1,0 +1,467 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/aarch64/a64_rt_io_fd_test.aln -- End-to-end parity, GC64K stress,
+;;; HW/SW fallback, and AArch64 ELF codegen verification for AArch64 Runtime IO, FD & PAL
+;;; optimizations:
+;;;   1) NUL-in-path 64B/32B/16B NEON scan (rt_w1s_str_check_no_nul, rt_w1s_str_has_nul, fd-fstatat);
+;;;   2) read-line seekable buffered NEON \n scan + pipe 4 KiB stack-buffer fallback (0..5000B, CRLF, no-LF EOF);
+;;;   3) read-file, write-file, fd-pread, fd-pwrite, fd-pread-u8 (uninit + short/arena shrink), sys-fd-read-bytes;
+;;;   4) u8-vec word accessors (u16/u32/u56/u64 incl. 7B/8B edges), frameless FBIP word setters, 128B NEON copy/fill/blit2d;
+;;;   5) CRC32C, CRC32-IEEE, and Adler-32 dispatch (inline <=64B, HW >=16B, and SW fallback parity);
+;;;   6) AArch64 ELF & --emit-lib-rt codegen audit (frameless leaves + paired ldp/stp q NEON loops).
+;;; Usage: [ALIEN=...] [COMPILER=...] [IRV=...] [QEMU_AARCH64=...] ./tests/multi_target/aarch64/a64_rt_io_fd_test.aln [work-dir]
+
+(import str :as s)
+(import sh :as sh)
+(import mt_test_helpers :only (ck400 env-or join-path no-skip-strict-mode-p u16-le))
+
+;; Decode little-endian u32 at byte offset `o` in binary string `b`.
+(def- u32-le ((b str) (o i64)) -> i64
+  (fxor (u16-le b o) (fxshl (u16-le b (fx+ o 2)) 16)))
+
+;; Decode little-endian u64 at byte offset `o` in binary string `b`.
+(def- u64-le ((b str) (o i64)) -> i64
+  (fxor (u32-le b o) (fxshl (u32-le b (fx+ o 4)) 32)))
+
+;; Match NUL-terminated ASCII C-string at `b[off..]` against `want`.
+(def- cstr-eq-at ((b str) (off i64) (want str) (i i64)) -> bool
+  (if (fx>= i (len want))
+    (and (fx< (fx+ off i) (len b)) (fx= (char-code-at b (fx+ off i)) 0))
+    (and (fx< (fx+ off i) (len b))
+         (fx= (char-code-at b (fx+ off i)) (char-code-at want i))
+         (cstr-eq-at b off want (fx+ i 1)))))
+
+;; Locate `.symtab` (`sh_type == 2`) in an ELF64 section table: `(list off sz entsz link)`.
+(def- elf-find-symtab ((b str) (shoff i64) (shent i64) (shnum i64) (i i64)) -> (list i64)
+  (if (fx>= i shnum)
+    (list -1 0 0 -1)
+    (let* ((o (fx+ shoff (fx* i shent)))
+           (sty (u32-le b (fx+ o 4))))
+      (if (fx= sty 2)
+        (list (u64-le b (fx+ o 24)) (u64-le b (fx+ o 32))
+              (u64-le b (fx+ o 56)) (u32-le b (fx+ o 40)))
+        (elf-find-symtab b shoff shent shnum (fx+ i 1))))))
+
+;; Locate `.text` section file offset and virtual address in an ELF64 binary: `(list off va)`.
+(def- elf-find-text ((b str) (shoff i64) (shent i64) (shnum i64) (str-off i64) (i i64)) -> (list i64)
+  (if (fx>= i shnum)
+    (list -1 0)
+    (let* ((o (fx+ shoff (fx* i shent)))
+           (no (u32-le b o)))
+      (if (cstr-eq-at b (fx+ str-off no) ".text" 0)
+        (list (u64-le b (fx+ o 24)) (u64-le b (fx+ o 16)))
+        (elf-find-text b shoff shent shnum str-off (fx+ i 1))))))
+
+;; Find symbol `name` in `.symtab`/`.strtab`: returns `(list st-value st-size)` or `(list -1 0)`.
+(def- elf-find-sym ((b str) (off i64) (end i64) (entsz i64) (stroff i64) (name str)) -> (list i64)
+  (if (or (fx<= entsz 0) (fx> (fx+ off entsz) end))
+    (list -1 0)
+    (let ((no (u32-le b off)))
+      (if (cstr-eq-at b (fx+ stroff no) name 0)
+        (list (u64-le b (fx+ off 8)) (u64-le b (fx+ off 16)))
+        (elf-find-sym b (fx+ off entsz) end entsz stroff name)))))
+
+;; Return file range `(list file-off size)` for symbol `name` in an ELF64 binary or `.o` file.
+(def- elf-sym-file-range ((b str) (name str)) -> (list i64)
+  (let* ((shoff (u64-le b 40))
+         (shent (u16-le b 58))
+         (shnum (u16-le b 60))
+         (shstr (u16-le b 62))
+         (st (if (and (fx> shoff 0) (fx> shent 0) (fx> shnum 0))
+               (elf-find-symtab b shoff shent shnum 0)
+               (list -1 0 0 -1)))
+         (sym-off (nth 0 st))
+         (sym-sz (nth 1 st))
+         (sym-ent (nth 2 st))
+         (str-idx (nth 3 st)))
+    (if (or (fx< sym-off 0) (fx< str-idx 0) (fx>= str-idx shnum) (fx>= shstr shnum))
+      (list -1 0)
+      (let* ((str-off (u64-le b (fx+ (fx+ shoff (fx* str-idx shent)) 24)))
+             (shstr-off (u64-le b (fx+ (fx+ shoff (fx* shstr shent)) 24)))
+             (tx (elf-find-text b shoff shent shnum shstr-off 0))
+             (sv (elf-find-sym b sym-off (fx+ sym-off sym-sz) sym-ent str-off name)))
+        (if (or (fx< (nth 0 tx) 0) (fx< (nth 0 sv) 0))
+          (list -1 0)
+          (list (fx+ (nth 0 tx) (fx- (nth 0 sv) (nth 1 tx))) (nth 1 sv)))))))
+
+;; Decode AArch64 32-bit words in `[off, end)` counting:
+;;   0: `ldp q`, 1: `stp q`, 2: `bl`, 3: `stp x29, x30, [sp, #-16]!`, 4: `crc32c*`.
+(def- scan-a64-fn ((b str) (off i64) (end i64)
+                   (n-ldpq i64) (n-stpq i64) (n-bl i64) (n-pro i64) (n-crc i64)) -> (list i64)
+  (if (fx> (fx+ off 4) end)
+    (list n-ldpq n-stpq n-bl n-pro n-crc)
+    (let* ((w (u32-le b off))
+           (m22 (fxand w 4290772992))
+           (m26 (fxand w 4227858432))
+           (mcrc (fxand w 2145447936)))
+      (scan-a64-fn b (fx+ off 4) end
+        (if (fx= m22 2906652672) (fx+ n-ldpq 1) n-ldpq)
+        (if (fx= m22 2902458368) (fx+ n-stpq 1) n-stpq)
+        (if (fx= m26 2483027968) (fx+ n-bl 1) n-bl)
+        (if (fx= w 2847898621) (fx+ n-pro 1) n-pro)
+        (if (fx= mcrc 448811008) (fx+ n-crc 1) n-crc)))))
+
+;; Corpus part 1: builders, NUL-in-path 64B/32B/16B NEON scan, and read-line loop over stdin.
+(def- corpus-part-1 () -> str
+  (cat
+    "(def- mk-str-at-lp ((sb !strbuf) (i i64) (n i64) (fill i64) (pos i64) (ch i64)) -> str\n"
+    "  (if (fx>= i n) (strbuf-to-str sb)\n"
+    "    (mk-str-at-lp (strbuf-push-byte! sb (if (fx= i pos) ch fill)) (fx+ i 1) n fill pos ch)))\n"
+    "(def- mk-str-at ((n i64) (fill i64) (pos i64) (ch i64)) -> str\n"
+    "  (mk-str-at-lp (strbuf-new (if (fx> n 0) n 1)) 0 n fill pos ch))\n"
+    "(def- mk-pat-str-lp ((sb !strbuf) (i i64) (n i64) (seed i64)) -> str\n"
+    "  (if (fx>= i n) (strbuf-to-str sb)\n"
+    "    (mk-pat-str-lp (strbuf-push-byte! sb (fxand (fx+ (fx* i 37) seed) 255)) (fx+ i 1) n seed)))\n"
+    "(def- mk-pat-str ((n i64) (seed i64)) -> str\n"
+    "  (mk-pat-str-lp (strbuf-new (if (fx> n 0) n 1)) 0 n seed))\n"
+    "(def- mk-pat-u8-lp ((v !u8-vec) (i i64) (n i64) (seed i64)) -> u8-vec\n"
+    "  (if (fx>= i n) v\n"
+    "    (mk-pat-u8-lp (u8-vec-set v i (fxand (fx+ (fx* i 37) seed) 255)) (fx+ i 1) n seed)))\n"
+    "(def- mk-pat-u8 ((n i64) (seed i64)) -> u8-vec\n"
+    "  (mk-pat-u8-lp (u8-vec-make n 0) 0 n seed))\n"
+    "(def- nul-at-ok ((n i64) (pos i64)) -> bool (!fs-ro !try)\n"
+    "  (let* ((p (mk-str-at n 97 pos 0))\n"
+    "         (r1 (xa-try (lambda () (sys-stat p))))\n"
+    "         (r2 (sys-readdir-result p))\n"
+    "         (r3 (fd-fstatat -100 p 0)))\n"
+    "    (and (equal (at r1 0) 'err) (fx= r2 -22) (fx= r3 -22))))\n"
+    "(def- nul-len-lp ((lens (list i64)) (acc i64)) -> i64 (!fs-ro !try)\n"
+    "  (if (or (null lens) (fx< acc 0)) acc\n"
+    "    (let* ((n (car lens))\n"
+    "           (p32 (if (fx> n 32) 32 (fx- n 1)))\n"
+    "           (pm (fxshr n 1))\n"
+    "           (pe (fx- n 1))\n"
+    "           (ok (and (nul-at-ok n 0) (nul-at-ok n p32) (nul-at-ok n pm) (nul-at-ok n pe))))\n"
+    "      (if ok (nul-len-lp (cdr lens) (fx+ acc n)) -999))))\n"
+    "(def- test-nul-scan () -> i64 (!fs-ro !try)\n"
+    "  (nul-len-lp '(1 7 8 15 16 17 31 32 33 48 49 63 64 65 80 81 95 96 97 113 128 129 257) 0))\n"
+    "(def- rl-all ((acc i64) (cnt i64)) -> i64 !io\n"
+    "  (let ((ln (read-line)))\n"
+    "    (if (null ln)\n"
+    "      (fx+ (fx* cnt 100000) acc)\n"
+    "      (let* ((n (len ln))\n"
+    "             (h (if (fx> n 0) (fx+ (byte ln 0) (byte ln (fx- n 1))) 0)))\n"
+    "        (rl-all (fx+ acc (fx+ (fx* n 17) h)) (fx+ cnt 1))))))\n"))
+
+;; Corpus part 2: fd-pread / fd-pwrite / fd-pread-u8 (uninit + short/arena shrink) / sys-fd-read-bytes / read-file.
+(def- corpus-part-2 () -> str
+  (cat
+    "(def- pread-lp ((fd i64) (ref str) (u8ref u8-vec) (lens (list i64)) (acc i64)) -> i64 (!fs !fs-ro)\n"
+    "  (if (or (null lens) (fx< acc 0)) acc\n"
+    "    (let* ((n (car lens))\n"
+    "           (off (if (fx< n 500) (fxand (fx* n 13) 127) 3))\n"
+    "           (s1 (fd-pread fd n off))\n"
+    "           (u1 (fd-pread-u8 fd n off))\n"
+    "           (exp-s (substring ref off (fx+ off n)))\n"
+    "           (exp-u (u8-vec-copy (u8-vec-make n 0) 0 u8ref off n)))\n"
+    "      (if (and (equal s1 exp-s) (equal u1 exp-u))\n"
+    "        (pread-lp fd ref u8ref (cdr lens) (fx+ acc (fx+ n 1))) -999))))\n"
+    "(def- test-fd-io ((dir str)) -> i64 (!io !fs !fs-ro)\n"
+    "  (let* ((fpath (cat dir \"/fd_io_data.bin\"))\n"
+    "         (tot 8400)\n"
+    "         (payload (mk-pat-str tot 19))\n"
+    "         (u8ref (mk-pat-u8 tot 19))\n"
+    "         (_w0 (write-file fpath payload))\n"
+    "         (rf (read-file fpath))\n"
+    "         (fd (fd-open fpath 2 420))\n"
+    "         (r1 (pread-lp fd payload u8ref '(0 1 7 8 9 15 16 17 31 32 33 49 64 128 129 257 4096 8192) 0))\n"
+    "         (sh1 (fd-pread fd 12 (fx- tot 9)))\n"
+    "         (sh2 (fd-pread-u8 fd 12 (fx- tot 9)))\n"
+    "         (sh3 (fd-pread-u8 fd 1000 (fx- tot 17)))\n"
+    "         (sh4 (with-arena\n"
+    "                (let* ((a (fd-pread-u8 fd 17 (fx- tot 9)))\n"
+    "                       (e (u8-vec-copy (u8-vec-make 9 0) 0 u8ref (fx- tot 9) 9)))\n"
+    "                  (if (equal a e) 1 0))))\n"
+    "         (pw1 (fd-pwrite fd \"PATCH-STR!\" 77))\n"
+    "         (pw2 (fd-pwrite-u8 fd (mk-pat-u8 64 91) 8 32 200))\n"
+    "         (chk1 (fd-pread fd 10 77))\n"
+    "         (chk2 (fd-pread-u8 fd 32 200))\n"
+    "         (exp2 (u8-vec-copy (u8-vec-make 32 0) 0 (mk-pat-u8 64 91) 8 32))\n"
+    "         (_c1 (fd-close fd))\n"
+    "         (fd2 (fd-open fpath 0 0))\n"
+    "         (rb1 (sys-fd-read-bytes fd2 128))\n"
+    "         (rb2 (sys-fd-read-bytes fd2 5000))\n"
+    "         (_c2 (fd-close fd2))\n"
+    "         (_ul (sys-unlink fpath))\n"
+    "         (e9 (u8-vec-copy (u8-vec-make 9 0) 0 u8ref (fx- tot 9) 9))\n"
+    "         (e17 (u8-vec-copy (u8-vec-make 17 0) 0 u8ref (fx- tot 17) 17)))\n"
+    "    (if (and (fx> r1 0) (equal rf payload)\n"
+    "             (equal sh1 (substring payload (fx- tot 9) tot))\n"
+    "             (equal sh2 e9) (equal sh3 e17) (fx= sh4 1)\n"
+    "             (fx= pw1 10) (fx= pw2 32) (equal chk1 \"PATCH-STR!\") (equal chk2 exp2)\n"
+    "             (fx= (u8-vec-len rb1) 128) (fx= (u8-vec-len rb2) 5000))\n"
+    "      (fx+ r1 5128) -999)))\n"))
+
+;; Corpus part 3: u8-vec word accessors/setters (FBIP + non-FBIP + BigInt/old-gen), copy/fill/overlap/blit2d.
+(def- corpus-part-3 () -> str
+  (cat
+    "(def- churn ((n i64) (acc i64)) -> i64\n"
+    "  (if (fx<= n 0) acc (churn (fx- n 1) (fx+ acc (u8-vec-ref (u8-vec-make 128 (fxand n 255)) 0)))))\n"
+    "(def- test-u8-words () -> i64\n"
+    "  (let* (((v7 !u8-vec) (u8-vec-make 7 0))\n"
+    "         ((v7b !u8-vec) (u8-vec-set-u56 v7 0 72057594037927935))\n"
+    "         ((v8 !u8-vec) (u8-vec-make 8 0))\n"
+    "         ((v8b !u8-vec) (u8-vec-set-u56 v8 1 200000000000001))\n"
+    "         ((v8c !u8-vec) (u8-vec-set v8b 0 171))\n"
+    "         ((v64 !u8-vec) (u8-vec-make 64 0))\n"
+    "         ((v64a !u8-vec) (u8-vec-set-u16 v64 3 49374))\n"
+    "         ((v64b !u8-vec) (u8-vec-set-u32 v64a 9 305419896))\n"
+    "         ((v64c !u8-vec) (u8-vec-set-u56 v64b 17 50609752291423052))\n"
+    "         ((v64d !u8-vec) (u8-vec-set-u64 v64c 25 1143914305352105983))\n"
+    "         ((v64e !u8-vec) (u8-vec-set-u64 v64d 40 12345678901234567890))\n"
+    "         (_gc (churn 400 0))\n"
+    "         (v64s v64e)\n"
+    "         (vp (u8-vec-set-u64 v64s 48 987654321012345))\n"
+    "         (ok (and (fx= (u8-vec-u56-at v7b 0) 72057594037927935)\n"
+    "                  (fx= (u8-vec-ref v8c 0) 171)\n"
+    "                  (fx= (u8-vec-u56-at v8c 1) 200000000000001)\n"
+    "                  (fx= (u8-vec-u16-at v64s 3) 49374)\n"
+    "                  (fx= (u8-vec-u32-at v64s 9) 305419896)\n"
+    "                  (fx= (u8-vec-u56-at v64s 17) 50609752291423052)\n"
+    "                  (equal (u8-vec-u64-at v64s 25) 1143914305352105983)\n"
+    "                  (equal (u8-vec-u64-at v64s 40) 12345678901234567890)\n"
+    "                  (equal (u8-vec-u64-at vp 48) 987654321012345)\n"
+    "                  (equal (u8-vec-u64-at v64s 48) 0))))\n"
+    "    (if ok 1001 -999)))\n"
+    "(def- copy-fill-lp ((lens (list i64)) (acc i64)) -> i64\n"
+    "  (if (or (null lens) (fx< acc 0)) acc\n"
+    "    (let* ((n (car lens))\n"
+    "           (off (fxand (fx+ n 5) 15))\n"
+    "           (src (mk-pat-u8 (fx+ n 32) (fx+ n 7)))\n"
+    "           ((d0 !u8-vec) (u8-vec-make (fx+ n 32) 170))\n"
+    "           ((d1 !u8-vec) (u8-vec-copy d0 off src 3 n))\n"
+    "           (c2 (u8-vec-copy (u8-vec-make (fx+ n 32) 170) off src 3 n))\n"
+    "           ((f0 !u8-vec) (u8-vec-fill (u8-vec-make (fx+ n 32) 17) off n 93))\n"
+    "           (f-sum (u8-vec-sum f0))\n"
+    "           (exp-f (fx+ (fx* 32 17) (fx* n 93))))\n"
+    "      (if (and (equal d1 c2) (fx= f-sum exp-f)\n"
+    "               (or (fx= n 0) (and (fx= (u8-vec-ref d1 off) (u8-vec-ref src 3))\n"
+    "                                  (fx= (u8-vec-ref d1 (fx- (fx+ off n) 1)) (u8-vec-ref src (fx+ 2 n))))))\n"
+    "        (copy-fill-lp (cdr lens) (fx+ acc (fx+ n 1))) -999))))\n"
+    "(def- test-overlap-blit () -> i64\n"
+    "  (let* ((ov-src (mk-pat-u8 600 41))\n"
+    "         ((ov1 !u8-vec) (u8-vec-copy (u8-vec-make 600 0) 0 ov-src 0 600))\n"
+    "         ((ov2 !u8-vec) (u8-vec-copy ov1 16 ov1 144 300))\n"
+    "         (ov-exp (u8-vec-copy ov-src 16 ov-src 144 300))\n"
+    "         (bsrc (mk-pat-u8 2048 73))\n"
+    "         ((b1 !u8-vec) (u8-vec-blit-2d (u8-vec-make 2048 0) 0 16 bsrc 3 20 7 6))\n"
+    "         ((b2 !u8-vec) (u8-vec-blit-2d (u8-vec-make 2048 0) 0 300 bsrc 5 300 257 4))\n"
+    "         (ok (and (equal ov2 ov-exp)\n"
+    "                  (fx= (u8-vec-ref b1 0) (u8-vec-ref bsrc 3))\n"
+    "                  (fx= (u8-vec-ref b1 (fx+ (fx* 5 16) 6)) (u8-vec-ref bsrc (fx+ (fx* 5 20) 9)))\n"
+    "                  (fx= (u8-vec-ref b2 0) (u8-vec-ref bsrc 5))\n"
+    "                  (fx= (u8-vec-ref b2 (fx+ (fx* 3 300) 256)) (u8-vec-ref bsrc (fx+ (fx* 3 300) 261))))))\n"
+    "    (if ok (fx+ (u8-vec-sum b1) (u8-vec-sum b2)) -999)))\n"))
+
+;; Corpus part 4: CRC32C, CRC32-IEEE, and Adler-32 sweeps + main.
+(def- corpus-part-4 () -> str
+  (cat
+    "(def- cksum-lp ((s str) (u u8-vec) (lens (list i64)) (acc i64)) -> i64\n"
+    "  (if (or (null lens) (fx< acc 0)) acc\n"
+    "    (let* ((n (car lens))\n"
+    "           (off (if (fx< n 200) 5 0))\n"
+    "           (sd (fxand (fx+ (fx* n 2654435761) 12345) 4294967295))\n"
+    "           (c1 (crc32c-str sd s off n))\n"
+    "           (c2 (crc32c-u8-vec sd u off n))\n"
+    "           (i1 (crc32-ieee-str sd s off n))\n"
+    "           (i2 (crc32-ieee-u8-vec sd u off n))\n"
+    "           (a1 (adler32-update 1 s off n))\n"
+    "           (a2 (adler32-update 1 u off n))\n"
+    "           (ac (adler32-combine a1 a2 n)))\n"
+    "      (if (and (fx= c1 c2) (fx= i1 i2) (fx= a1 a2))\n"
+    "        (cksum-lp s u (cdr lens) (fxand (fxxor (fx+ acc (fx+ c1 (fx+ i1 ac))) n) 1152921504606846975))\n"
+    "        -999))))\n"
+    "(def- test-cksums () -> i64\n"
+    "  (let* ((s (mk-pat-str 4200 53))\n"
+    "         (u (mk-pat-u8 4200 53)))\n"
+    "    (cksum-lp s u '(0 1 2 3 4 7 8 9 15 16 17 31 32 33 48 63 64 65 80 127 128 129 256 257 1024 4096) 0)))\n"
+    "(def main () -> i64 (!io !fs !fs-ro !try)\n"
+    "  (let* ((args (cli-args))\n"
+    "         (dir (car args))\n"
+    "         (want (if (pairp (cdr args)) (cadr args) \"\"))\n"
+    "         (r1 (test-nul-scan))\n"
+    "         (r2 (rl-all 0 0))\n"
+    "         (r3 (test-fd-io dir))\n"
+    "         (r4 (test-u8-words))\n"
+    "         (r5 (copy-fill-lp '(0 1 2 3 4 7 8 9 15 16 17 31 32 33 63 64 65 127 128 129 143 144 145 256 257 513 2048) 0))\n"
+    "         (r6 (test-overlap-blit))\n"
+    "         (r7 (test-cksums))\n"
+    "         (line (cat \"nul=\" (str r1) \" rl=\" (str r2) \" fd=\" (str r3) \" wd=\" (str r4)\n"
+    "                    \" cf=\" (str r5) \" ob=\" (str r6) \" ck=\" (str r7))))\n"
+    "    (print line)\n"
+    "    (if (and (fx> r1 0) (fx> r2 0) (fx> r3 0) (fx> r4 0) (fx> r5 0) (fx> r6 0) (fx> r7 0)\n"
+    "             (or (fx= (len want) 0) (equal line want)))\n"
+    "      0\n"
+    "      (error (cat \"a64_rt_io_fd_corpus failed: got=\" line \" want=\" want)))))\n"
+    "(main)\n"))
+
+;; Push `n` copies of byte `ch` onto `!strbuf` `sb` tail-recursively.
+(def- push-rep-bytes ((sb !strbuf) (ch i64) (n i64)) -> !strbuf
+  (if (fx<= n 0) sb (push-rep-bytes (strbuf-push-byte! sb ch) ch (fx- n 1))))
+
+;; Build multi-line stdin fixture covering lengths 0..5000, CRLF, empty lines, and no-LF EOF.
+(def- build-rl-fixture-lp ((lens (list i64)) (idx i64) (sb !strbuf)) -> str
+  (if (null lens)
+    (strbuf-to-str (strbuf-push-str! sb "final_line_without_trailing_lf_0123456789abcdef"))
+    (let* ((n (car lens))
+           (ch (fx+ 65 (fxmod idx 26)))
+           ((sb1 !strbuf) (push-rep-bytes sb ch n))
+           ((sb2 !strbuf) (if (fx= (fxand idx 1) 1) (strbuf-push-byte! sb1 13) sb1))
+           ((sb3 !strbuf) (strbuf-push-byte! sb2 10)))
+      (build-rl-fixture-lp (cdr lens) (fx+ idx 1) sb3))))
+
+;; Return the canonical multi-line fixture used for both pipe stdin and seekable file stdin.
+(def- make-rl-fixture () -> str
+  (build-rl-fixture-lp '(0 1 7 15 16 17 31 32 33 49 63 64 65 128 257 4095 4096 4097 5000) 0 (strbuf-new 20000)))
+
+;; Resolve QEMU AArch64 binary honoring explicit QEMU_AARCH64 override first, then PATH discovery.
+(def- resolve-qemu () -> (? str) (!fs-ro !exec)
+  (let ((ov (sh/getenv "QEMU_AARCH64")))
+    (if (and (stringp ov) (fx> (len ov) 0)) ov (sh/find-qemu-aarch64))))
+
+;; Compile `src` to `bin` with `flags`; return `(cons ok err-msg)`.
+(def- build-bin ((alien str) (src str) (bin str) (flags (list str))) -> (pair bool str) !exec
+  (let ((cr (sh/exec-cmd (append (list alien "--file" src "--bin" bin) flags) "")))
+    (if (fx= (at cr 0) 0) (cons t "") (cons nil (cat (at cr 1) (at cr 2))))))
+
+;; Run `bin` with optional `runner`, `rargs`, and piped `stdin-s`; return `(cons ok out-or-err)`.
+(def- run-pipe ((bin str) (runner (list str)) (rargs (list str)) (stdin-s str)) -> (pair bool str) !exec
+  (let* ((rcmd (append (if (null runner) (list bin) (append runner (list bin))) rargs))
+         (rr (sh/exec-cmd rcmd stdin-s)))
+    (if (fx= (at rr 0) 0)
+      (cons t (s/trim (at rr 1)))
+      (cons nil (cat "rc=" (str (at rr 0)) ": " (at rr 1) (at rr 2))))))
+
+;; Run `bin` with seekable file redirection `< rl-file` and optional SW-fallback env; return `(cons ok out-or-err)`.
+(def- run-file-stdin ((bin str) (runner (list str)) (io-dir str) (rl-file str) (sw-p bool)) -> (pair bool str) !exec
+  (let* ((sc (if sw-p
+               "rl=\"$1\"; shift; ALIEN_A64_CRC32=0 ALIEN_NO_HW_MEDIA=1 exec \"$@\" < \"$rl\""
+               "rl=\"$1\"; shift; exec \"$@\" < \"$rl\""))
+         (argv (append (list "/bin/sh" "-c" sc "_" rl-file)
+                 (append (if (null runner) (list bin) (append runner (list bin))) (list "--" io-dir))))
+         (rr (sh/exec-cmd argv "")))
+    (if (fx= (at rr 0) 0)
+      (cons t (s/trim (at rr 1)))
+      (cons nil (cat "rc=" (str (at rr 0)) ": " (at rr 1) (at rr 2))))))
+
+;; Verify AArch64 ELF & `--emit-lib-rt` codegen invariants (frameless dispatch/setters + paired `ldp/stp q`).
+(def- check-a64-elf-codegen ((alien str) (src str) (work str)) -> i64 (!io !exec !fs !fs-ro)
+  (let* ((bin-g (join-path work "a64_o2_g"))
+         (rt-o (join-path work "a64_lib_rt.o"))
+         (cr1 (sh/exec-cmd (list alien "--target" "aarch64-linux" "-O2" "-g" "--file" src "--bin" bin-g) ""))
+         (cr2 (sh/exec-cmd (list alien "--target" "aarch64-linux" "-O2" "--lib" "--emit-lib-rt" "--out-obj" rt-o) "")))
+    (if (or (not (fx= (at cr1 0) 0)) (not (fx= (at cr2 0) 0)))
+      (ck400 nil "compile AArch64 -g / --emit-lib-rt for codegen audit" (cat (at cr1 2) (at cr2 2)))
+      (let* ((bg (read-file bin-g))
+             (br (read-file rt-o))
+             (r-cs (elf-sym-file-range bg "rt_b_crc32c_str"))
+             (r-ci (elf-sym-file-range bg "rt_crc32_ieee_raw"))
+             (r-u64 (elf-sym-file-range bg "rt_fbip_u8_vec_set_u64"))
+             (r-cp (elf-sym-file-range bg "rt_w1f_u8_copy_avx"))
+             (r-fl (elf-sym-file-range bg "rt_w1f_u8_fill_avx"))
+             (r-cr (elf-sym-file-range br "rt_crc32_ieee_raw"))
+             (s-cs (scan-a64-fn bg (nth 0 r-cs) (fx+ (nth 0 r-cs) (nth 1 r-cs)) 0 0 0 0 0))
+             (s-ci (scan-a64-fn bg (nth 0 r-ci) (fx+ (nth 0 r-ci) (nth 1 r-ci)) 0 0 0 0 0))
+             (s-u64 (scan-a64-fn bg (nth 0 r-u64) (fx+ (nth 0 r-u64) (nth 1 r-u64)) 0 0 0 0 0))
+             (s-cp (scan-a64-fn bg (nth 0 r-cp) (fx+ (nth 0 r-cp) (nth 1 r-cp)) 0 0 0 0 0))
+             (s-fl (scan-a64-fn bg (nth 0 r-fl) (fx+ (nth 0 r-fl) (nth 1 r-fl)) 0 0 0 0 0))
+             (s-cr (scan-a64-fn br (nth 0 r-cr) (fx+ (nth 0 r-cr) (nth 1 r-cr)) 0 0 0 0 0)))
+        (fx+
+          (ck400 (and (fx> (nth 1 r-cs) 0) (fx= (nth 2 s-cs) 0) (fx= (nth 3 s-cs) 0) (fx>= (nth 4 s-cs) 4))
+            "rt_b_crc32c_str is frameless call-free leaf with inline crc32c*" (format-sexp s-cs))
+          (fx+
+            (ck400 (and (fx> (nth 1 r-ci) 0) (fx= (nth 2 s-ci) 0) (fx= (nth 3 s-ci) 0))
+              "rt_crc32_ieee_raw is frameless call-free leaf" (format-sexp s-ci))
+            (fx+
+              (ck400 (and (fx> (nth 1 r-u64) 0) (fx= (nth 2 s-u64) 0) (fx= (nth 3 s-u64) 0))
+                "rt_fbip_u8_vec_set_u64 is frameless call-free nursery fast-path leaf" (format-sexp s-u64))
+              (fx+
+                (ck400 (and (fx>= (nth 0 s-cp) 4) (fx>= (nth 1 s-cp) 4))
+                  "rt_w1f_u8_copy_avx emits paired ldp/stp q NEON copy (>=4 each)" (format-sexp s-cp))
+                (fx+
+                  (ck400 (fx>= (nth 1 s-fl) 4)
+                    "rt_w1f_u8_fill_avx emits paired stp q NEON fill (>=4)" (format-sexp s-fl))
+                  (ck400 (and (fx> (nth 1 r-cr) 0) (fx= (nth 2 s-cr) 0) (fx= (nth 3 s-cr) 0))
+                    "rt_crc32_ieee_raw (--lib) is frameless call-free leaf" (format-sexp s-cr)))))))))))
+
+;; Run QEMU AArch64 parity checks across -O1, -O2 --verify-ir, -Os, GC64K, seekable file stdin, and SW fallback.
+(def- run-a64-qemu-matrix ((alien str) (src str) (work str) (io-dir str) (rl-file str)
+                           (rl-str str) (qemu str) (base str)) -> i64 (!io !exec)
+  (let* ((b1 (join-path work "a64_o1"))
+         (b2 (join-path work "a64_o2"))
+         (bs (join-path work "a64_os"))
+         (c1 (build-bin alien src b1 (list "--target" "aarch64-linux" "-O1")))
+         (c2 (build-bin alien src b2 (list "--target" "aarch64-linux" "-O2" "--verify-ir")))
+         (cs (build-bin alien src bs (list "--target" "aarch64-linux" "-Os")))
+         (r1 (if (car c1) (run-pipe b1 (list qemu) (list "--" io-dir) rl-str) c1))
+         (r2p (if (car c2) (run-pipe b2 (list qemu) (list "--" io-dir) rl-str) c2))
+         (r2f (if (car c2) (run-file-stdin b2 (list qemu) io-dir rl-file nil) c2))
+         (rs (if (car cs) (run-pipe bs (list qemu) (list "--" io-dir) rl-str) cs))
+         (r2g (if (car c2) (run-pipe b2 (list qemu) (list "--gc-size" "65536" "--" io-dir) rl-str) c2))
+         (rsg (if (car cs) (run-pipe bs (list qemu) (list "--gc-size" "65536" "--" io-dir) rl-str) cs))
+         (r2sw (if (car c2) (run-file-stdin b2 (list qemu) io-dir rl-file t) c2))
+         (neg (if (car c2) (run-pipe b2 (list qemu) (list "--" io-dir "nul=0") rl-str) (cons t ""))))
+    (fx+
+      (ck400 (and (car r1) (equal (cdr r1) base)) "aarch64 -O1 (pipe stdin) == x86-64 -O2" (cdr r1))
+      (fx+
+        (ck400 (and (car r2p) (equal (cdr r2p) base)) "aarch64 -O2 --verify-ir (pipe stdin) == x86-64 -O2" (cdr r2p))
+        (fx+
+          (ck400 (and (car r2f) (equal (cdr r2f) base)) "aarch64 -O2 (seekable file stdin) == x86-64 -O2" (cdr r2f))
+          (fx+
+            (ck400 (and (car rs) (equal (cdr rs) base)) "aarch64 -Os == x86-64 -O2" (cdr rs))
+            (fx+
+              (ck400 (and (car r2g) (equal (cdr r2g) base)) "aarch64 -O2 GC64K == x86-64 -O2" (cdr r2g))
+              (fx+
+                (ck400 (and (car rsg) (equal (cdr rsg) base)) "aarch64 -Os GC64K == x86-64 -O2" (cdr rsg))
+                (fx+
+                  (ck400 (and (car r2sw) (equal (cdr r2sw) base))
+                    "aarch64 -O2 SW fallback (ALIEN_A64_CRC32=0 ALIEN_NO_HW_MEDIA=1) == x86-64 -O2" (cdr r2sw))
+                  (ck400 (not (car neg))
+                    "negative control rejected mismatched checksum on aarch64 -O2" (cdr neg)))))))))))
+
+;; Execute full parity matrix, IR verification, and ELF codegen audit inside `work`.
+(def- run-suite ((work str)) -> i64 (!io !exec !fs !fs-ro)
+  (let* ((_mk (sh/mkdir-p work))
+         (io-dir (join-path work "io"))
+         (_mk2 (sh/mkdir-p io-dir))
+         (alien (env-or "ALIEN" "build/alien"))
+         (comp (env-or "COMPILER" "build/alien-compiler"))
+         (irv (env-or "IRV" "build/alien-ir-verify"))
+         (qemu (resolve-qemu))
+         (strict (no-skip-strict-mode-p))
+         (src (join-path work "a64_rt_io_fd_corpus.aln"))
+         (rl-file (join-path work "rl_stdin.txt"))
+         (rl-str (make-rl-fixture))
+         (_ws (write-file src (cat (corpus-part-1) (corpus-part-2) (corpus-part-3) (corpus-part-4))))
+         (_wr (write-file rl-file rl-str))
+         (xbin (join-path work "x64_o2"))
+         (cx (build-bin alien src xbin (list "-O2")))
+         (rxp (if (car cx) (run-pipe xbin nil (list "--" io-dir) rl-str) cx))
+         (rxf (if (car cx) (run-file-stdin xbin nil io-dir rl-file nil) cx))
+         (base (cdr rxp))
+         (f0 (fx+
+               (ck400 (and (car rxp) (s/contains base "nul=") (s/contains base "wd=1001"))
+                 "x86-64 -O2 baseline (pipe stdin)" base)
+               (ck400 (and (car rxf) (equal (cdr rxf) base))
+                 "x86-64 -O2 seekable file stdin == pipe stdin" (cdr rxf))))
+         (qres (if (null qemu)
+                 (if strict
+                   (cons (ck400 nil "qemu-aarch64 required under strict no-skip mode" "qemu-aarch64 not found") 0)
+                   (progn (print "[SKIP] qemu-aarch64 IO/FD/PAL parity: qemu-aarch64 not found") (cons 0 1)))
+                 (cons (run-a64-qemu-matrix alien src work io-dir rl-file rl-str qemu base) 0)))
+         (f1 (car qres))
+         (skips (cdr qres))
+         (iv (sh/exec-cmd (list irv "--arch" "aarch64" "--file" src "--compiler" comp) ""))
+         (f2 (ck400 (fx= (at iv 0) 0) "alien-ir-verify --arch aarch64" (cat (at iv 1) (at iv 2))))
+         (f3 (check-a64-elf-codegen alien src work))
+         (tot (fx+ f0 (fx+ f1 (fx+ f2 f3)))))
+    (cond
+      ((fx> tot 0) (print (cat "a64_rt_io_fd_test: FAIL (" (str tot) " check(s))")) 1)
+      ((fx> skips 0) (print (cat "a64_rt_io_fd_test: PASSED-WITH-SKIPS (" (str skips) " skipped)")) 0)
+      (t (print (cat "a64_rt_io_fd_test: PASS (" base ")")) 0))))
+
+;; Entry point: runs the suite in a caller-provided directory or an auto-cleaned temporary directory.
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
+  (let ((args (cdr (sys-argv))))
+    (if (and (pairp args) (not (equal (car (reverse args)) "--no-skip")))
+      (run-suite (car (reverse args)))
+      (sh/with-temp-dir "a64-rt-io-fd" (lambda ((wd str)) (run-suite wd))))))
