@@ -431,6 +431,30 @@ outcomes instead of pinning unrelated constants. For these records, ACR means `t
 - Existing check: `tests/acr/memory/t_hunta64_guard_frame.aln`.
 - Guard margin only; the register model does not see post-allocation spills. Force polls with live integer
   and FP sentinels on AArch64 and compare with a non-preempted checksum and stack alignment.
+- Covered on the host by `t102_acr_preempt_verify.aln` (146 faults, 142 caught, with record 10; one is caught
+  only by the compiler's self-tests), and `xa-acr-selftest-a64`; `t_hunta64_guard_frame.aln` runs the guard under QEMU.
+  Ready to delete. [The list of its theorems](lean-model-theorems.md) names a test for each or says why it goes.
+  - Verifier: 700 seeded machine programs with good and wrong polls, against a walk over single instructions: loops,
+    tail jumps, landing pads, jump tables, unresolved and indirect branches, stubs with two definitions or a taken
+    address, the limit of 100,000 instructions, and the test for a pending error that a stub may make on Windows only.
+  - Inline poll: run for budgets from -2^63 to 2^63 - 1. It takes the slow path exactly at a budget of at most 1 and
+    changes two scratch registers and the budget.
+  - Stack switch and new frames: preserved registers, context, 16-byte stacks, refused misalignment.
+  - First frames of both routines, the called poll and the trampoline: entry address, empty roots, no function, every
+    preserved register, exit code. The test resolves labels, shifts and system calls, and refuses to read memory that
+    nothing wrote. Nothing noticed another start address or roots of zero before.
+  - Roots: a second entry of a function, and a label whose address is taken in any of six ways. Five of them were not
+    tried before.
+  - Jump tables: a changed base register, an empty table, a frame of every size, and a table reached from another block.
+  - Not caught, because nothing changes: a label that keeps the base register of a table (the block before it ends
+    there), a large frame with the entry check of a small one (the margin has room for the largest frame), and a
+    refusal that the caller of the verifier ignores (the verifier stops the compiler by itself).
+  - Guard margin: both expressions of `rt_acr_init`, taken from the source, for every stack size and every frame of up
+    to two pages, for both architectures. Under QEMU, `t27_large_frame_stack_guard.aln` notices functions without the
+    check at their entry. It measured only a difference before, and passed without the check.
+  - Rewritten polls: no call of the poll is left, and each gives one stub.
+  - The boundary that the model states is real: `f: ret` followed by a block `xjta_0_1` that no jump table names and
+    that jumps out of the function is accepted for AArch64 and refused for x86-64.
 - References: `verify-acr`; `docs/acr.md:473`; `docs/designs/compiler/lean-provenance-audit.md:153`;
   `docs/verification-and-security.md:706`.
 
@@ -453,6 +477,17 @@ outcomes instead of pinning unrelated constants. For these records, ACR means `t
 - Existing check: `tests/acr/net/t32_acr_sharded_epoll.aln`.
 - Sharded reactor and keepalive only. Combine nursery pressure with close/reopen on the same descriptor and
   H3 reconnect; reject stale epoch delivery and verify pool credits return to baseline.
+- Covered by `t101_acr_rt_nursery.aln` and `t_w13d_linux_scale.aln` (14 faults, 12 caught), `t100_acr_rt_listener.aln`
+  (6, 5 caught) and `t_w13h_h3_browser_echo.aln` (20, all caught). Keep until `t100` and `t101` are on main.
+  - Actor nursery: every grown mapping is held once, counted, within the limit and given back, on seeded runs of the
+    emitted routines. A park maps nothing and ends in the small nursery. Lost, uncounted or oversized mappings went
+    unnoticed before.
+  - Shared listener: every schedule of two accepters with an emitted poll loop, link and dispatch, and three behind one
+    event. Faults: no epoch check, no epoch step, an epoch read after `accept4`, a spin after an error, an event without
+    a waiter forgotten. No test noticed any of them before.
+  - HTTP/3 responses: split frame headers, exactly the control frames refused, limits, abort and credit.
+  - Not caught, because nothing changes: growth at the limit (a second check stops it), a flag that the actor's end sets
+    anyway, and the epoch step at the first registration (the event itself steps it).
 - References: `verify-acr`; `docs/acr.md:475,493`; `docs/designs/compiler/lean-provenance-audit.md:153`;
   `docs/verification-and-security.md:706`.
 
@@ -539,6 +574,15 @@ outcomes instead of pinning unrelated constants. For these records, ACR means `t
 - Existing check: `tests/acr/t03_forced_budget1_stress.aln`.
 - Budget-one progress alone misses clobbers. Compare live register, stack and return-value checksums across
   every forced x86-64 poll, with a no-poll control and small-stack case.
+- Covered by `t102_acr_preempt_verify.aln` (see record 01), `t103_acr_rt_preempt.aln`, `t02_cpu_hog_fairness.aln` and
+  `t16_guard_headroom.aln` (10 faults, 7 caught). Keep until `t103` is on main.
+  - Encodings and verifier: exact bytes of both decrements, wrong offset, amount, condition, callee, resume point and
+    context register, for 700 seeded programs, and 150 whose called polls the compiler rewrites.
+  - Used-up budget (`t103`, on emitted code): native main goes on with 2^50, a protected section only marks, a killed
+    actor stops, any other one yields once. The scheduler gives exactly one slice.
+  - Not caught: a mark left over from the last run, which nothing reads. A guard margin without room for the largest
+    frame, or without any room, does not show at run time, because user frames and the recursive runtime routines check
+    the limit themselves. `t102` notices both in the source (see record 01).
 - References: `verify-acr`; `docs/acr.md:473`; `docs/designs/compiler/lean-provenance-audit.md:154`;
   `docs/verification-and-security.md:706`; `docs/why-alien-is-fast.md:226`.
 
@@ -701,19 +745,30 @@ outcomes instead of pinning unrelated constants. For these records, ACR means `t
 - Feature-pruning cases cover several binary variants. Generate combinations of links, reactor and dirty I/O;
   compare minimal and full images for identical replies and absence of unused subsystem symbols.
 - Covered by `t_w13b_tree_shake.aln` (11 faults: 7 caught, and with 2 more a program no longer builds) and by
-  `net/t_w13e_browser_pool.aln` and `net/t_w11e_http_pool_psk.aln` (30 faults, 25 caught). Ready to delete.
+  `t_w13e_browser_pool.aln` and `t_w11e_http_pool_psk.aln` (55 faults, 52 caught), and by
+  `t106_acr_pool_coord.aln`. Keep for now: its 192 theorems have not been gone through one by one. Open for sure: that
+  a program without network behaves the same step by step (`bisim_*`, `noReactor_*`, `noNode_*`), of which only whole
+  programs are compared.
   - Pruning: a pruned program behaves like the full one and holds no unused subsystem. Faults: features not derived from
     each other or from links and monitors, no second pass, a needed stub dropped, nothing dropped, nodes always kept.
     A library object keeps everything (new).
   - Pool keys: partition, authority, address, TLS trust, response limit. Another address and a second CA beside the same
     pin were not checked before.
+  - Client identity: a connection is never shared between two certificates, two keys, two kinds of key, their PEM
+    forms, or with a caller that has none, over HTTP/1.1 and HTTP/2. No test noticed any of these before.
+  - Every option counts by name and value. A request that does not check the server shares with none that does.
   - Refused dials: port, address, authority, partition, SNI, trust, insecure mode, a fixed key-exchange seed (new).
   - Tickets: never across partitions, and none from the caller.
+  - Leases (`LeaseConservationInv`, `t106`): the shipped handlers on seeded requests. Slots, connects and streams
+    equal the leases after every step, a killed caller holds nothing, nobody waits while there is room, a connection
+    that died or ends takes no new stream, and a second release does nothing. A caller killed during an HTTP/2 connect
+    kept its slot for ever before, without any test failing.
   - Leases: released slots, a dead holder, a close that waits, a TLS failure that would have unwound the pool.
   - Not caught, because another check has the same effect: two feature rules that the reachability scan repeats, the
     `dial:` prefix beside a different hash, and either of two checks for a lease that is already gone.
-  - Not caught: an empty ticket that replaces a stored one, and a ticket that counts as part of the TLS scope. Both cost
-    a resumption or a reuse, and never share a connection.
+  - Tickets and scope (`tlsScopeDigest_ignores_sessionTicket`, `cacheNonEmptyTicket_empty_noop`): a stored ticket and a
+    time limit are no part of the TLS scope, and an empty ticket does not replace a stored one. Both were open before.
+  - Not caught, because the TLS client checks it again: the age of a ticket.
   - The model accepts the authority `[1:2]`; the code refuses it, as it should.
 - References: `verify-acr`; `docs/acr.md:475,492`; `docs/changelog/2026-12-07.md:52`;
   `docs/designs/compiler/lean-provenance-audit.md:155`; `docs/verification-and-security.md:706`.

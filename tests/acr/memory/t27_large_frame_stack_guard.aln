@@ -1,7 +1,8 @@
 ;;; tests/acr/memory/t27_large_frame_stack_guard.aln -- >4 KiB frame-sized [TC+504] entry stack guard in ACR
 ;;; Verifies (1) deep recursion of a ~12 KiB (1500 live cons) frame under ALIEN_ACR_STACK_KB=64 yields
 ;;; (down error) while a healthy sibling finishes, and (2) entering the ~12 KiB leaf frame traps at least
-;;; 100 recursion frames earlier than a small leaf (proving the prologue adds frame size to [TC+504]).
+;;; 100 recursion frames earlier than a small leaf (proving the prologue adds frame size to [TC+504]), and (3) small
+;;; frames stop inside the 64 KiB of the stack, not somewhere in the guard margin below it.
 
 ;; Build `((v0 (mk-pair 0 0 seed)) ... (v{n-1} (mk-pair 0 {n-1} seed)))` in O(n) for compile-time frame macros.
 (def- mk-pair-bnds ((i i64) (n i64) (seed any) (acc (list any))) -> (list any)
@@ -124,6 +125,8 @@
     (assert-ok "big-rec-overflows" (eq rec-r (quote error)))
     (assert-ok "d-small-positive" (fx> d-small 150))
     (assert-ok "d-big-positive" (fx> d-big 0))
+    ;; A frame has at least 16 bytes. Without the check at the entry of small frames the search finds 8000.
+    (assert-ok (cat "small frames stop at the stack limit, not after d_small=" (str d-small)) (fx<= d-small 4096))
     (assert-ok (cat "frame-guard-margin delta=" (str delta) " d_small=" (str d-small) " d_big=" (str d-big))
       (fx>= delta 100))
     (assert-ok "sibling-survives" (fx= sib 20000))
