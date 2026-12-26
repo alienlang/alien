@@ -62,7 +62,7 @@
   (def- fused-span ((op i64)) -> i64
     (case op
       (20 13) ((21 27 28 30 226 241 245 247 248 251 252) 5) (22 14) ((23 25 26 29 238) 6) ((24 200 205) 8)
-      ((199 203 207) 12) (201 10) ((202 229 237 249 253) 4) ((204 227 228 244 246 255) 7) (206 11) ((230 242 243) 9)
+      ((199 203 207) 12) (201 10) ((19 31 202 229 237 249 253) 4) ((204 227 228 244 246 255) 7) (206 11) ((230 242 243) 9)
       ((231 234 239 250) 3) ((232 233 235 236 240) 5) (254 2) (else 0)))
 
   ;; True for the total binary float arithmetic opcodes (f32: 146..149, f64: 160..163).
@@ -103,6 +103,7 @@
            (65 (fuse-32-alu code p end t))
            (69 (if (and (fx< (fx+ p 4) end) (simple-branch? (i32-vec-ref code (fx+ p 3)))) 21 0))
            (40 (if (fx< (fx+ p 3) end) 229 0))
+           (41 (if (fx< (fx+ p 3) end) 31 0))
            (10 (if (and (fx< (fx+ p 4) end) (fx= (i32-vec-ref code (fx+ p 3)) 1)) 247 0))
            (2 (if (fx< (fx+ p 3) end)
                 (let ((tgt (i32-vec-ref code (fx+ p 3))))
@@ -144,8 +145,9 @@
            (let ((op3 (i32-vec-ref code (fx+ p 3))) (post (if (fx< (fx+ p 5) end) (i32-vec-ref code (fx+ p 4)) 0)))
              (cond
                ((f64-alu? op3) (if (or (fx= post 38) (fx= post 39)) 238 237))
-               ((and (fx= op3 126) (fx= post 38)) 26)
+               ((or (fx= op3 126) (fx= op3 137) (fx= op3 138)) (if (fx= post 38) 26 19))
                ((and (fx= op3 124) (fx= post 38)) 29)
+               ((or (fx= op3 124) (fx= op3 125) (and (fx>= op3 133) (fx<= op3 136))) 19)
                (t 0)))
            0))
         (106

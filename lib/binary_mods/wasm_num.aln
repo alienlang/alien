@@ -430,7 +430,7 @@
 
   (def- copy-words-down ((mem !i32-vec) (di i64) (si i64) (nw i64)) -> !i32-vec
     (cond
-      ((and (fx>= nw 64) (fx>= (fx- di si) 64)) (copy-words-down-chunk mem (fx+ di 1) (fx+ si 1) nw (fx- di si)))
+      ((and (fx>= nw 16) (fx>= (fx- di si) 16)) (copy-words-down-chunk mem (fx+ di 1) (fx+ si 1) nw (fx- di si)))
       ((fx>= nw 8) (let ((k (fxand nw -8))) (copy-words-down (copy-words-down8 mem di si 0 k) (fx- di k) (fx- si k) (fxand nw 7))))
       ((fx<= nw 0) mem)
       (t (copy-words-down (i32-vec-set mem di (i32-vec-ref mem si)) (fx- di 1) (fx- si 1) (fx- nw 1)))))

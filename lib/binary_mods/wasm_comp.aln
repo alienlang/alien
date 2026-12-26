@@ -101,19 +101,15 @@
   (def- cs-stack ((cs Cs) (vals (list i64)) (nvals i64) (slots i64)) -> Cs
     (make-cs (cs-p cs) (cs-err cs) vals nvals slots (if (fx> slots (cs-maxs cs)) slots (cs-maxs cs)) (cs-ctrls cs)
       (cs-cidx cs) (cs-nctrl cs) (cs-acc cs)))
-
   ;; Pushes a value type.
   (def- pushv ((cs Cs) (t i64)) -> Cs
     (cs-stack cs (cons t (cs-vals cs)) (fx+ (cs-nvals cs) 1) (fx+ (cs-slots cs) (tslots t))))
-
   ;; Pushes value types in order (0/1-element fast paths avoid recursion overhead).
   (def- pushvs ((cs Cs) (ts (list i64))) -> Cs
     (cond ((null ts) cs) ((null (cdr ts)) (pushv cs (car ts))) (t (pushvs (pushv cs (car ts)) (cdr ts)))))
-
   ;; Type of the top operand (0 when the frame is unreachable and empty).
   (def- peekv ((cs Cs)) -> i64
     (if (fx= (cs-nvals cs) (ctrl-height (top cs))) 0 (car (cs-vals cs))))
-
   ;; Pops an operand of type want (0 accepts any type); an underflow or mismatch records an error.
   (def- popv ((cs Cs) (want i64)) -> Cs
     (let ((f (top cs)))
@@ -123,21 +119,17 @@
           (if (and (not (fx= got want)) (not (fx= want 0)) (not (fx= got 0)))
             (cfail cs (cat "wasm: invalid: type mismatch: expected " (vt-name want) ", got " (vt-name got)))
             (cs-stack cs (cdr (cs-vals cs)) (fx- (cs-nvals cs) 1) (fx- (cs-slots cs) (tslots got))))))))
-
   ;; Pops value types given in reverse order (top first).
   (def- popvs-rev ((cs Cs) (rts (list i64))) -> Cs
     (if (null rts) cs (popvs-rev (popv cs (car rts)) (cdr rts))))
-
   ;; Pops value types given in stack order (deepest first; 0/1-element fast paths skip reverse allocation).
   (def- popvs ((cs Cs) (ts (list i64))) -> Cs
     (cond ((null ts) cs) ((null (cdr ts)) (popv cs (car ts))) (t (popvs-rev cs (reverse ts)))))
-
   ;; Marks the rest of the current frame unreachable, dropping its operands.
   (def- set-unreach ((cs Cs)) -> Cs
     (let ((f (top cs)))
       (make-cs (cs-p cs) (cs-err cs) (_cu/drop-n (cs-vals cs) (fx- (cs-nvals cs) (ctrl-height f))) (ctrl-height f)
         (ctrl-sh f) (cs-maxs cs) (cons (ctrl-with-unreach f t) (cdr (cs-ctrls cs))) (cs-cidx cs) (cs-nctrl cs) (cs-acc cs))))
-
   ;; Shallow control-frame walk (< 8) and lazy pvec index seeder (depth >= 8, 0 pvec alloc on shallow bodies!).
   (def- nth-ctrl ((cs (list Ctrl)) (d i64)) -> (? Ctrl) (cond ((null cs) nil) ((fx= d 0) (car cs)) (t (nth-ctrl (cdr cs) (fx- d 1)))))
   (def- seed-cidx ((ix (pvec Ctrl)) (fs (list Ctrl))) -> (pvec Ctrl) (if (null fs) ix (seed-cidx (pvec-push ix (car fs)) (cdr fs))))
@@ -150,7 +142,6 @@
            (ix (cond ((not (null ix0)) (if (fx< n (pvec-len ix0)) (pvec-set ix0 n f) (pvec-push ix0 f)))
                      ((fx< n 8) nil) (t (pvec-push (seed-cidx (pvec-empty) (reverse (cs-ctrls cs))) f)))))
       (make-cs (cs-p cs) (cs-err cs) (cs-vals cs) (cs-nvals cs) (cs-slots cs) (cs-maxs cs) (cons f (cs-ctrls cs)) ix (fx+ n 1) (cs-acc cs))))
-
   ;; Innermost try-body region at or outside label depth d (-1 when none): the target region of a delegate.
   (def- tr-at ((cs Cs) (d i64)) -> i64
     (let ((g (frame-at cs d)))
@@ -924,9 +915,57 @@
                   (if (or (null fx1#) (null cs1#)) (mod-err e1#)
                     (c-loop ,cbuf fx1# cs1# q1# nil 0 0 0 0 wn# 0)))))))))
 
+  ;; Append one (pos, lab) branch fixup and increment nlab by dlab in Acc.
+  (def- acc-add-fix ((ac Acc) (pos i64) (lab i64) (dlab i64)) -> Acc
+    (make-acc (acc-code ac) (wb-push2 (acc-fix ac) pos lab) (acc-labs ac) (fx+ (acc-nlab ac) dlab) (acc-regs ac) (acc-hnds ac) (acc-nreg ac)))
+  ;; Decode 1-byte void/valtype blocktype byte b, or 0 for multi-value/index blocktypes.
+  (def- c-bt-vt ((b i64)) -> i64 (if (or (fx= b 64) (and (fx>= b 124) (fx<= b 127))) b 0))
+  ;; Encode Wasm valtype vt (0=unknown, 123..127=v128/f64/f32/i64/i32) into 3-bit vstk tag 1..6.
+  (def- c-vt-tc ((vt i64)) -> i64 (if (fx= vt 0) 1 (fx- vt 121)))
+  ;; Match 0..2 numeric call params against top of vstk; returns (nparams | (nslots << 4)) or -1.
+  (def- c-vstk-match ((vstk i64) (avail i64) (ps (list i64))) -> i64
+    (cond
+      ((null ps) 0)
+      ((null (cdr ps))
+       (let ((p0 (car ps)))
+         (if (and (fx>= avail 1) (fx>= p0 123) (fx<= p0 127) (fx= (fxand vstk 7) (fx- p0 121))) (fxor 1 (fxshl (tslots p0) 4)) -1)))
+      ((null (cdr (cdr ps)))
+       (let ((p0 (car ps)) (p1 (car (cdr ps))))
+         (if (and (fx>= avail 2) (fx>= p0 123) (fx<= p0 127) (fx>= p1 123) (fx<= p1 127)
+                  (fx= (fxand vstk 63) (fxor (fxshl (fx- p0 121) 3) (fx- p1 121))))
+           (fxor 2 (fxshl (fx+ (tslots p0) (tslots p1)) 4)) -1)))
+      (t -1)))
+  ;; Open a void/single-result block/loop/if control frame directly on Cs without flushing vstk.
+  (def- c-hot-open-cs ((cs Cs) (op i64) (bt i64) (p2 i64) (vals (list i64)) (nv i64) (slots i64) (maxs i64) (wn i64)) -> Cs
+    (let* ((outs (if (fx= bt 64) nil (list bt))) (up (car (cs-ctrls cs))) (ac (cs-acc cs)) (lab (acc-nlab ac))
+           (trb (if (fx= (ctrl-kind up) 4) (ctrl-reg up) (ctrl-trb up))) (pc (fx+ (wb-base (acc-code ac)) wn))
+           (nv1 (if (fx= op 4) (fx- nv 1) nv)) (sl1 (if (fx= op 4) (fx- slots 1) slots))
+           (f (cond ((fx= op 3) (make-ctrl 1 nil outs nv nil t slots -1 -1 pc -1 trb))
+                    ((fx= op 2) (make-ctrl 0 nil outs nv nil t slots lab -1 -1 -1 trb))
+                    (t (make-ctrl 2 nil outs nv1 nil t sl1 lab (fx+ lab 1) -1 -1 trb))))
+           (ac1 (cond ((fx= op 3) ac) ((fx= op 2) (acc-with-nlab ac (fx+ lab 1))) (t (acc-add-fix ac (fx+ pc 1) (fx+ lab 1) 2)))))
+      (make-cs p2 "" vals nv1 sl1 maxs (cons f (cs-ctrls cs)) nil (fx+ (cs-nctrl cs) 1) ac1)))
+  ;; True when vstk holds exactly the 0 or 1 result type expected by os at block height lh.
+  (def- c-hot-res-ok ((os (list i64)) (vstk i64) (nv i64) (lh i64)) -> bool
+    (or (and (null os) (fx= nv lh)) (and (pairp os) (null (cdr os)) (fx= nv (fx+ lh 1)) (fx= (fxand vstk 7) (fx- (car os) 121)))))
+  ;; Transition an active if frame to else and record its jump fixup and else label in Acc.
+  (def- c-hot-else-cs ((cs Cs) (p1 i64) (vals (list i64)) (lh i64) (maxs i64) (wn i64)) -> Cs
+    (let* ((f (car (cs-ctrls cs))) (ac (cs-acc cs)) (pc (fx+ (wb-base (acc-code ac)) wn))
+           (ac1 (make-acc (acc-code ac) (wb-push2 (acc-fix ac) (fx+ pc 1) (ctrl-lab f))
+                  (wb-push2 (acc-labs ac) (ctrl-elab f) (fx+ pc 2)) (acc-nlab ac) (acc-regs ac) (acc-hnds ac) (acc-nreg ac))))
+      (make-cs p1 "" vals lh (ctrl-sh f) maxs
+        (cons (make-ctrl 3 nil (ctrl-outs f) lh nil t (ctrl-sh f) (ctrl-lab f) -1 -1 -1 (ctrl-trb f)) (cdr (cs-ctrls cs)))
+        (cs-cidx cs) (cs-nctrl cs) ac1)))
+  ;; Close a hot block/loop/if/else frame and bind its end (and if-without-else) label(s) in Acc.
+  (def- c-hot-end-cs ((cs Cs) (p1 i64) (vals (list i64)) (nv i64) (slots i64) (maxs i64) (wn i64)) -> Cs
+    (let* ((f (car (cs-ctrls cs))) (fk (ctrl-kind f)) (ac (cs-acc cs)) (pc (fx+ (wb-base (acc-code ac)) wn))
+           (ac1 (cond ((fx= fk 1) ac) ((fx= fk 2) (acc-with-labs ac (wb-push2 (wb-push2 (acc-labs ac) (ctrl-elab f) pc) (ctrl-lab f) pc)))
+                      (t (acc-with-labs ac (wb-push2 (acc-labs ac) (ctrl-lab f) pc))))))
+      (make-cs p1 "" vals nv slots maxs (cdr (cs-ctrls cs)) (cs-cidx cs) (fx- (cs-nctrl cs) 1) ac1)))
+
   ;; Strictly self-tail-recursive module+instruction compilation loop (O(1) Wasm32 --wasm-no-tail-call stack!) with ONE shared
-  ;; __pwf flat !i32-vec cbuf across all functions (0 per-fn cbuf, 0 ws/vals cons!), 60-bit 20x3-bit register type stack vstk,
-  ;; and lh<0 single-site cold/finish dispatch (lh>=0 guarantees not-err & non-null ctrls -> 0 error/ctrl loads per hot op!).
+  ;; __pwf flat !i32-vec cbuf across all functions, 60-bit 20x3-bit register type stack vstk, and zero-flush fast paths for
+  ;; multi-byte const/memarg, select, call, block/loop/if/else/end, and br_if.
   (def- c-loop ((cbuf !i32-vec) (fx Fx) (cs Cs) (p i64) (vals (list i64)) (vstk i64) (nv i64)
                 (slots i64) (maxs i64) (wn i64) (lh i64)) -> ModRaw
     (let ((end (fx-end fx)))
@@ -937,9 +976,8 @@
            ((or (fx= lh -3) (cerr-p cs) (null (cs-ctrls cs))) (c-fn-step! cbuf fx cs p maxs wn))
            ((fx>= p end)
             (mod-err (cat "wasm: malformed: unexpected end of function body (offset " (str p) ") in function " (str (fx-fidx fx)))))
-           (t (let ((op (byte (fx-s fx) p)))
-                (if (fx= op 1) (c-loop cbuf fx cs (fx+ p 1) vals vstk nv slots maxs wn lh)
-                  (c-loop cbuf fx cs p vals vstk nv slots maxs wn -2))))))
+           (t (if (fx= (byte (fx-s fx) p) 1) (c-loop cbuf fx cs (fx+ p 1) vals vstk nv slots maxs wn lh)
+                (c-loop cbuf fx cs p vals vstk nv slots maxs wn -2)))))
         ((fx>= p end)
          (mod-err (cat "wasm: malformed: unexpected end of function body (offset " (str p) ") in function " (str (fx-fidx fx)))))
         (t
@@ -950,7 +988,7 @@
               (let* ((x (byte s p1)) (l0 (fx-l0vt fx))
                      (r (if (fx> l0 0) 0 (run-of (fx-lrs fx) x 0 (fx- (i64-vec-len (fx-lrs fx)) 1))))
                      (vt (if (fx> l0 0) l0 (fx+ (i64-vec-ref (fx-lvt fx) r) 0)))
-                     (tc (if (fx= vt 0) 1 (fx- vt 121))) (ts (if (fx= vt 127) 1 (tslots vt)))
+                     (tc (c-vt-tc vt)) (ts (if (fx= vt 127) 1 (tslots vt)))
                      (w (case ts (2 (fx+ op 5)) (4 (fx+ op 188)) (else op)))
                      (slot (if (fx> l0 0) (if (fx= ts 1) x (fx* x ts))
                              (fx+ (fx+ (i64-vec-ref (fx-loff fx) r) 0) (fx* (fx- x (fx+ (i64-vec-ref (fx-lrs fx) r) 0)) ts)))))
@@ -960,9 +998,13 @@
                    (c-loop (cb-w2! cbuf wn w slot) fx cs (fx+ p1 1) vals (if (fx= op 33) (fxshr vstk 3) vstk)
                      (if (fx= op 33) (fx- nv 1) nv) (if (fx= op 33) (fx- slots ts) slots) maxs (fx+ wn 2) lh))
                   (t (c-loop cbuf fx cs p vals vstk nv slots maxs wn -2)))))
-             ((and hot (fx= op 65) (fx< p1 end) (fx< (byte s p1) 128))
-              (let* ((b (byte s p1)) (v (if (fx< b 64) b (fx- b 128))))
-                (c-push-t (cb-w2! cbuf wn 65 v) fx cs (fx+ p1 1) vals vstk nv slots maxs (fx+ wn 2) lh 6 1)))
+             ((and hot (fx= op 65) (fx< p1 end))
+              (if (fx< (byte s p1) 128)
+                (let* ((b (byte s p1)) (v (if (fx< b 64) b (fx- b 128))))
+                  (c-push-t (cb-w2! cbuf wn 65 v) fx cs (fx+ p1 1) vals vstk nv slots maxs (fx+ wn 2) lh 6 1))
+                (bind ((v i64) (q i64)) (rd-s32 s p1 end)
+                  (if (fx>= q 0) (c-push-t (cb-w2! cbuf wn 65 (fxshr (fxshl v 29) 29)) fx cs q vals vstk nv slots maxs (fx+ wn 2) lh 6 1)
+                    (c-loop cbuf fx cs p vals vstk nv slots maxs wn -2)))))
              ((and hot (or (and (fx>= op 106) (fx<= op 120)) (and (fx>= op 70) (fx<= op 79)))
                    (fx>= (fx- nv lh) 2) (fx= (fxand vstk 63) 54))
               (c-loop (i32-vec-set cbuf wn op) fx cs p1 vals (fxshr vstk 3) (fx- nv 1) (fx- slots 1) maxs (fx+ wn 1) lh))
@@ -976,8 +1018,7 @@
               (c-loop (i32-vec-set cbuf wn op) fx cs p1 vals (fxshr vstk 3) (fx- nv 1) (fx- slots 1) maxs (fx+ wn 1) lh))
              ((and hot (fx>= op 69) (fx<= op 191))
               (bind ((a i64) (b i64) (rt i64)) (numsig op)
-                (let ((avail (fx- nv lh)) (noop (and (fx>= op 188) (fx<= op 191)))
-                      (ac (if (fx= a 0) 1 (fx- a 121))) (rtc (if (fx= rt 0) 1 (fx- rt 121))))
+                (let ((avail (fx- nv lh)) (noop (and (fx>= op 188) (fx<= op 191))) (ac (c-vt-tc a)) (rtc (c-vt-tc rt)))
                   (cond
                     ((and (not (fx= b 0)) (fx>= avail 2) (fx= (fxand vstk 63) (fxor (fxshl ac 3) (fx- b 121))))
                      (let ((ns (fx+ (fx- slots (fx+ (tslots a) (tslots b))) (tslots rt))))
@@ -989,44 +1030,75 @@
                          (if (fx> ns maxs) ns maxs) (if noop wn (fx+ wn 1)) lh)))
                     (t (c-loop cbuf fx cs p vals vstk nv slots maxs wn -2))))))
              ((and hot (fx>= op 40) (fx<= op 62) (fx< (fx+ p1 1) end)
-                   (fx< (byte s p1) 64) (fx< (byte s (fx+ p1 1)) 128)
-                   (fx> (mv-nmems (fx-mv fx)) 0) (fx<= (byte s p1) (natural-align op)))
-              (let ((off (byte s (fx+ p1 1))) (vt (mem-vt op)) (avail (fx- nv lh)) (q (fx+ p1 2)))
+                   (fx< (byte s p1) 64) (fx> (mv-nmems (fx-mv fx)) 0) (fx<= (byte s p1) (natural-align op)))
+              (bind ((off i64) (q i64))
+                    (if (fx< (byte s (fx+ p1 1)) 128) (values (byte s (fx+ p1 1)) (fx+ p1 2)) (rd-u32 s (fx+ p1 1) end))
+                (let ((vt (mem-vt op)) (avail (fx- nv lh)))
+                  (cond
+                    ((fx< q 0) (c-loop cbuf fx cs p vals vstk nv slots maxs wn -2))
+                    ((and (fx< op 54) (fx>= avail 1) (fx= (fxand vstk 7) 6))
+                     (let ((ns (fx+ (fx- slots 1) (tslots vt))))
+                       (c-loop (cb-w2! cbuf wn (mem-op op) (fxshr (fxshl off 29) 29)) fx cs q vals (fx+ (fx- vstk 6) (fx- vt 121)) nv ns
+                         (if (fx> ns maxs) ns maxs) (fx+ wn 2) lh)))
+                    ((and (fx>= op 54) (fx>= avail 2) (fx= (fxand vstk 63) (fxor 48 (fx- vt 121))))
+                     (c-loop (cb-w2! cbuf wn (mem-op op) (fxshr (fxshl off 29) 29)) fx cs q vals (fxshr vstk 6) (fx- nv 2)
+                       (fx- slots (fx+ (tslots vt) 1)) maxs (fx+ wn 2) lh))
+                    (t (c-loop cbuf fx cs p vals vstk nv slots maxs wn -2))))))
+             ((and hot (fx= op 13) (fx< p1 end) (fx> nv lh) (fx= (fxand vstk 7) 6)
+                   (let ((d (byte s p1))) (or (fx= d 0) (and (fx= d 1) (fx> (cs-nctrl cs) 1)))))
+              (let* ((d (byte s p1)) (f (if (fx= d 0) (car (cs-ctrls cs)) (car (cdr (cs-ctrls cs))))) (fk (ctrl-kind f)))
                 (cond
-                  ((and (fx< op 54) (fx>= avail 1) (fx= (fxand vstk 7) 6))
-                   (let ((ns (fx+ (fx- slots 1) (tslots vt))))
-                     (c-loop (cb-w2! cbuf wn (mem-op op) off) fx cs q vals (fx+ (fx- vstk 6) (fx- vt 121)) nv ns
-                       (if (fx> ns maxs) ns maxs) (fx+ wn 2) lh)))
-                  ((and (fx>= op 54) (fx>= avail 2) (fx= (fxand vstk 63) (fxor 48 (fx- vt 121))))
-                   (c-loop (cb-w2! cbuf wn (mem-op op) off) fx cs q vals (fxshr vstk 6) (fx- nv 2)
-                     (fx- slots (fx+ (tslots vt) 1)) maxs (fx+ wn 2) lh))
+                  ((and (fx= fk 1) (null (ctrl-ins f)) (fx= (fx- slots 1) (ctrl-sh f)))
+                   (c-loop (cb-w2! cbuf wn 5 (ctrl-lpc f)) fx cs (fx+ p1 1) vals (fxshr vstk 3) (fx- nv 1) (fx- slots 1) maxs (fx+ wn 2) lh))
+                  ((and (fx= fk 0) (null (ctrl-outs f)) (fx= (fx- slots 1) (ctrl-sh f)))
+                   (let* ((ac (cs-acc cs)) (ac1 (acc-add-fix ac (fx+ (fx+ (wb-base (acc-code ac)) wn) 1) (ctrl-lab f) 0)))
+                     (c-loop (cb-w2! cbuf wn 5 0) fx (cs-with-acc cs ac1) (fx+ p1 1) vals (fxshr vstk 3) (fx- nv 1) (fx- slots 1) maxs (fx+ wn 2) lh)))
                   (t (c-loop cbuf fx cs p vals vstk nv slots maxs wn -2)))))
-             ((and hot (fx= op 13) (fx< p1 end) (fx= (byte s p1) 0) (fx> nv lh) (fx= (fxand vstk 7) 6)
-                   (let ((f (car (cs-ctrls cs))))
-                     (and (fx= (ctrl-kind f) 1) (null (ctrl-ins f)) (fx= (fx- slots 1) (ctrl-sh f)))))
-              (c-loop (cb-w2! cbuf wn 5 (ctrl-lpc (car (cs-ctrls cs)))) fx cs (fx+ p1 1) vals (fxshr vstk 3) (fx- nv 1)
-                (fx- slots 1) maxs (fx+ wn 2) lh))
              ((and hot (fx= op 26) (fx> nv lh) (not (fx= vstk 0)))
               (let* ((c (fxand vstk 7)) (ts (tslots (if (fx= c 1) 0 (fx+ c 121)))))
                 (c-loop (cb-w2! cbuf wn 15 ts) fx cs p1 vals (fxshr vstk 3) (fx- nv 1) (fx- slots ts) maxs (fx+ wn 2) lh)))
-             ((and hot (fx= op 66) (fx< p1 end) (fx< (byte s p1) 128))
-              (let* ((b (byte s p1)) (lo (if (fx< b 64) b (fx- b 128))) (hi (if (fx< b 64) 0 -1)))
-                (c-push-t (cb-w3! cbuf wn 66 lo hi) fx cs (fx+ p1 1) vals vstk nv slots maxs (fx+ wn 3) lh 5 2)))
+             ((and hot (fx= op 27) (fx>= (fx- nv lh) 3) (fx= (fxand vstk 7) 6)
+                   (let ((t1 (fxand (fxshr vstk 3) 7))) (and (fx>= t1 2) (fx= t1 (fxand (fxshr vstk 6) 7)))))
+              (let ((ts (tslots (fx+ (fxand (fxshr vstk 3) 7) 121))))
+                (c-loop (cb-w2! cbuf wn 16 ts) fx cs p1 vals (fxshr vstk 6) (fx- nv 2) (fx- (fx- slots ts) 1) maxs (fx+ wn 2) lh)))
+             ((and hot (fx= op 16) (fx< p1 end) (fx< (byte s p1) 128) (fx< (byte s p1) (mv-nfuncs (fx-mv fx))))
+              (let* ((fi (byte s p1)) (mv (fx-mv fx)) (ti (at (mv-ftypes mv) fi))
+                     (ps (at (mv-tparams mv) ti)) (rs (at (mv-tresults mv) ti)) (m (c-vstk-match vstk (fx- nv lh) ps)))
+                (if (or (fx< m 0) (and (pairp rs) (or (pairp (cdr rs)) (fx< (car rs) 123) (fx> (car rs) 127))))
+                  (c-loop cbuf fx cs p vals vstk nv slots maxs wn -2)
+                  (let* ((np (fxand m 15)) (vk1 (fxshr vstk (fx* np 3))) (nv1 (fx- nv np)) (sl1 (fx- slots (fxshr m 4))))
+                    (if (null rs) (c-loop (cb-w2! cbuf wn 11 fi) fx cs (fx+ p1 1) vals vk1 nv1 sl1 maxs (fx+ wn 2) lh)
+                      (c-push-t (cb-w2! cbuf wn 11 fi) fx cs (fx+ p1 1) vals vk1 nv1 sl1 maxs (fx+ wn 2) lh (fx- (car rs) 121) (tslots (car rs))))))))
+             ((and hot (fx= op 66) (fx< p1 end))
+              (if (fx< (byte s p1) 128)
+                (let* ((b (byte s p1)) (lo (if (fx< b 64) b (fx- b 128))) (hi (if (fx< b 64) 0 -1)))
+                  (c-push-t (cb-w3! cbuf wn 66 lo hi) fx cs (fx+ p1 1) vals vstk nv slots maxs (fx+ wn 3) lh 5 2))
+                (bind ((lo i64) (hi i64) (q i64)) (rd-s64 s p1 end)
+                  (if (fx>= q 0)
+                    (c-push-t (cb-w3! cbuf wn 66 (fxshr (fxshl lo 29) 29) (fxshr (fxshl hi 29) 29)) fx cs q vals vstk nv slots maxs (fx+ wn 3) lh 5 2)
+                    (c-loop cbuf fx cs p vals vstk nv slots maxs wn -2)))))
              ((and hot (fx= op 67) (fx<= (fx+ p1 4) end))
               (c-push-t (cb-w2! cbuf wn 65 (fxshr (fxshl (bytes-u32-at s p1) 29) 29)) fx cs (fx+ p1 4) vals vstk nv slots maxs (fx+ wn 2) lh 4 1))
              ((and hot (fx= op 68) (fx<= (fx+ p1 8) end))
               (c-push-t (cb-w3! cbuf wn 66 (fxshr (fxshl (bytes-u32-at s p1) 29) 29) (fxshr (fxshl (bytes-u32-at s (fx+ p1 4)) 29) 29))
                 fx cs (fx+ p1 8) vals vstk nv slots maxs (fx+ wn 3) lh 3 2))
-             ((and hot (fx= op 3) (fx< p1 end) (fx= (byte s p1) 64) (null (cs-cidx cs)) (fx< (cs-nctrl cs) 8))
-              (let* ((up (car (cs-ctrls cs))) (trb (if (fx= (ctrl-kind up) 4) (ctrl-reg up) (ctrl-trb up)))
-                     (f (make-ctrl 1 nil nil nv nil t slots -1 -1 (fx+ (wb-base (acc-code (cs-acc cs))) wn) -1 trb)))
-                (c-loop cbuf fx (make-cs (fx+ p1 1) "" vals nv slots maxs (cons f (cs-ctrls cs)) (cs-cidx cs) (fx+ (cs-nctrl cs) 1) (cs-acc cs))
-                  (fx+ p1 1) vals vstk nv slots maxs wn nv)))
+             ((and hot (fx>= op 2) (fx<= op 4) (fx< p1 end) (fx> (c-bt-vt (byte s p1)) 0) (null (cs-cidx cs)) (fx< (cs-nctrl cs) 8)
+                   (or (not (fx= op 4)) (and (fx> nv lh) (fx= (fxand vstk 7) 6))))
+              (let ((cs1 (c-hot-open-cs cs op (byte s p1) (fx+ p1 1) vals nv slots maxs wn)))
+                (if (fx= op 4)
+                  (c-loop (cb-w2! cbuf wn 6 0) fx cs1 (fx+ p1 1) vals (fxshr vstk 3) (fx- nv 1) (fx- slots 1) maxs (fx+ wn 2) (fx- nv 1))
+                  (c-loop cbuf fx cs1 (fx+ p1 1) vals vstk nv slots maxs wn nv))))
+             ((and hot (fx= op 5) (null (cs-cidx cs))
+                   (let ((f (car (cs-ctrls cs)))) (and (fx= (ctrl-kind f) 2) (null (ctrl-ins f)) (c-hot-res-ok (ctrl-outs f) vstk nv lh))))
+              (let ((f (car (cs-ctrls cs))))
+                (c-loop (cb-w2! cbuf wn 2 0) fx (c-hot-else-cs cs p1 vals lh maxs wn) p1 vals
+                  (if (null (ctrl-outs f)) vstk (fxshr vstk 3)) lh (ctrl-sh f) maxs (fx+ wn 2) lh)))
              ((and hot (fx= op 11) (fx> (cs-nctrl cs) 1)
-                   (let ((f (car (cs-ctrls cs)))) (and (fx= (ctrl-kind f) 1) (null (ctrl-outs f)) (fx= nv lh))))
-              (let* ((rem (cdr (cs-ctrls cs))) (up (car rem)))
-                (c-loop cbuf fx (make-cs p1 "" vals nv slots maxs rem (cs-cidx cs) (fx- (cs-nctrl cs) 1) (cs-acc cs))
-                  p1 vals vstk nv slots maxs wn (if (and (ctrl-live up) (not (ctrl-unreach up))) (ctrl-height up) -1))))
+                   (let* ((f (car (cs-ctrls cs))) (fk (ctrl-kind f)) (os (ctrl-outs f)))
+                     (and (fx<= fk 3) (or (not (fx= fk 2)) (and (null os) (null (ctrl-ins f)))) (c-hot-res-ok os vstk nv lh))))
+              (let ((up (car (cdr (cs-ctrls cs)))))
+                (c-loop cbuf fx (c-hot-end-cs cs p1 vals nv slots maxs wn) p1 vals vstk nv slots maxs wn
+                  (if (and (ctrl-live up) (not (ctrl-unreach up))) (ctrl-height up) -1))))
              ((and hot (fx= op 11) (fx= (cs-nctrl cs) 1)
                    (let ((rs (fx-results fx)))
                      (or (and (null rs) (fx= nv 0))
@@ -1303,7 +1375,7 @@
     (let* ((wb (acc-code ac)) (base (wb-base wb)) (tot (fx+ base wn))
            (canon (mv-canon mv)) (ftypes (mv-ftypes mv)) (nf (mv-nfuncs mv)) (ngslots (mv-ngslots mv)) (hid (mv-hid mv))
            ((code0 !i32-vec)
-            (if (and (null (wb-chunks wb)) (fx< wn (i32-vec-len cbuf)) (fx<= (fx- (i32-vec-len cbuf) wn) 32))
+            (if (and (null (wb-chunks wb)) (fx< wn (i32-vec-len cbuf)) (fx<= (fx- (i32-vec-len cbuf) wn) 64))
               cbuf
               (copy-words (copy-chunks (i32-vec-make (fx+ tot 1) 0) (wb-chunks wb) base) cbuf base 0 wn)))
            ((code1 !i32-vec)
@@ -1319,14 +1391,10 @@
           (make-modraw "" code
             (vec (func-frames mv infos) (func-vec mv infos 4) fcan zf (mv-gslot mv) (mv-tagslots mv))
             ngslots hid nil))
-        (let* ((fcan (func-canon-go (i64-vec-make nf 0) canon ftypes 0 nf))
-               (regs (reverse (acc-regs ac)))
-               (hs (reverse (acc-hnds ac)))
-               (hcount (handler-counts (i64-vec-make (fx+ nreg 1) 0) hs))
-               (hfirst (prefix-sums (i64-vec-make (fx+ nreg 1) 0) hcount 0 0))
-               (nh (fx+ 1 (fx/ (length hs) 3)))
-               (rfirst (func-vec mv infos 5))
-               (rcount (func-vec mv infos 6))
+        (let* ((fcan (func-canon-go (i64-vec-make nf 0) canon ftypes 0 nf)) (regs (reverse (acc-regs ac)))
+               (hs (reverse (acc-hnds ac))) (hcount (handler-counts (i64-vec-make (fx+ nreg 1) 0) hs))
+               (hfirst (prefix-sums (i64-vec-make (fx+ nreg 1) 0) hcount 0 0)) (nh (fx+ 1 (fx/ (length hs) 3)))
+               (rfirst (func-vec mv infos 5)) (rcount (func-vec mv infos 6))
                (rstart (region-field (i64-vec-make (fx+ nreg 1) 0) regs 1))
                (rend (region-field (i64-vec-make (fx+ nreg 1) 0) regs 2))
                (htag (place-handlers (i64-vec-make nh 0) (prefix-sums (i64-vec-make (fx+ nreg 1) 0) hcount 0 0) hs 1)))
