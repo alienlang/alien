@@ -1,6 +1,5 @@
 ;;; lib/store/sql_util.aln -- Pure affinity, function-code, ordinal and integer/string list helpers for sql
 ;;; Macro-free internal helper sub-module imported by lib/store/sql.aln (not a public API).
-
 (module store.sql_util
   (export decl-affinity cmp-aff remove-slot sort-slots str-pos agg-code scalar-spec list-min lower-all
           index-compatible ordinal nulls-first values-names zero-list count-sets aff-decl integer-type-p
@@ -12,7 +11,6 @@
           ColBank make-colbank colbank-kinds colbank-chunks colbank-nlen
           cb-copy-i64 cb-copy-f64 cb-kinds-match? cb-seed-i cb-seed-f cb-seed-d cb-seed-s CbInsCtx make-cbinsctx
           cb-ins-6d cb-ins-4d cb-ins-6r cb-ins-4r col-flatten-cb)
-
   ;; Three-valued AND of two truth codes (0 false, 1 true, 2 NULL).
   (def and3 ((a i64) (b i64)) -> i64 (cond ((or (fx= a 0) (fx= b 0)) 0) ((and (fx= a 1) (fx= b 1)) 1) (t 2)))
   ;; Three-valued NOT of a truth code (0 false, 1 true, 2 NULL).
@@ -102,7 +100,6 @@
   ;; Index map without the indexes of a dropped table.
   (def drop-table-indexes ((ixs (map str str)) (ks (list str)) (tk str)) -> (map str str)
     (cond ((null ks) ixs) ((equal (get ixs (car ks)) tk) (drop-table-indexes (del ixs (car ks)) (cdr ks) tk)) (t (drop-table-indexes ixs (cdr ks) tk))))
-
   ;; Skips ASCII spaces, tabs, CR, LF from i.
   (def fi-ws ((s str) (i i64) (n i64)) -> i64
     (if (and (fx< i n) (let ((b (byte s i))) (or (fx= b 32) (fx= b 10) (fx= b 9) (fx= b 13)))) (fi-ws s (fx+ i 1) n) i))
@@ -208,7 +205,6 @@
     (let ((mant (fxshr pk 26)) (fd (fxand (fxshr pk 24) 3)))
       (cond ((fx= mant 0) 0.0) ((and (fx= fd 2) (fx<= mant 100)) (f64-vec-ref htbl mant))
             ((and (fx= fd 1) (fx<= mant 10)) (f64-vec-ref htbl (fx* mant 10))) (t (f64/ (f64 mant) (if (fx= fd 1) 10.0 100.0))))))
-
   ;; Scans one comma-preceded single-quoted string with 64-slot interning cache & inline u32 word compare (4..12B -> zero string-eq-at!).
   (def cb-scan-str ((s str) (p i64) (n i64) (sc (vec str))) -> (values i64 str (vec str))
     (if (or (fx>= p n) (not (fx= (byte s p) 44))) (values -1 "" sc)
@@ -237,24 +233,20 @@
                        (values (fx+ ke 1) cached sc)
                        (let ((ns (sub s s0 ke))) (values (fx+ ke 1) ns (put sc slot ns))))))
                   (t (values (fx+ ke 1) (sub s s0 ke) sc))))))))))
-
   ;; Linear dictionary lookup returning index in dt[i..n) or -1.
   (def cb-dict-find ((dt (vec str)) (s str) (i i64) (n i64)) -> i64
     (cond
       ((fx>= i n) -1)
       ((let ((c (at dt i))) (or (eq c s) (equal c s))) i)
       (t (cb-dict-find dt s (fx+ i 1) n))))
-
   ;; Copies u8-vec src[0..n) into dst[off..off+n) via fast native u8-vec-copy.
   (def cb-u8-copy ((dst !u8-vec) (off i64) (src u8-vec) (n i64)) -> !u8-vec
     (if (fx<= n 0) dst (u8-vec-copy dst off src 0 n)))
-
   ;; Appends one string s to immutable dictionary dt (returning a new (vec str) of length len(dt)+1).
   (def- cb-dict-copy ((src (vec str)) (i i64) (n i64) (dst (!vec str))) -> (!vec str)
     (if (fx>= i n) dst (cb-dict-copy src (fx+ i 1) n (vec-set dst i (at src i)))))
   (def cb-dict-append ((dt (vec str)) (s str)) -> (vec str)
     (let ((n (vec-len dt))) (vec-set (cb-dict-copy dt 0 n (vec-make (fx+ n 1) "")) n s)))
-
   ;; Packs 1..14B string s[s0..s0+w) into a lossless (w0, w1) fixnum pair using inline word loads (0 byte loops!).
   (def- cb-pack-2w ((s str) (s0 i64) (w i64)) -> (values i64 i64)
     (cond
@@ -265,19 +257,16 @@
       ((fx= w 2) (values (bytes-u16-at s s0) 0))
       ((fx= w 1) (values (byte s s0) 0))
       (t (values (bytes-u16-at s s0) (byte s (fx+ s0 2))))))
-
   ;; Full-byte hash over packed (w, w0, w1) for 1..14B strings into 512 slots (all 56 bits of w0 & w1 mixed!).
   (def- cb-cw2-hash ((w i64) (w0 i64) (w1 i64)) -> i64
     (let* ((x (fxxor (fxxor w0 (fxxor (fxshr w0 17) (fxshr w0 34)))
                      (fxxor (fx* (fxxor w1 (fxshr w1 17)) 31) (fxshr w1 34))))
            (y (fxxor (fx* (fxand x 67108863) 16777619) (fxshl w 7))))
       (fxand (fxxor (fxshr y 10) (fxshr y 20)) 511)))
-
   ;; Full-string FNV/poly hash over s[i..end) for universal O(1) dict lookup (handles 0B & 15+B emails/text!).
   (def- cb-str-hash ((s str) (i i64) (end i64) (h i64)) -> i64
     (if (fx>= i end) (fxand (fxxor h (fxshr h 11)) 511)
       (cb-str-hash s (fx+ i 1) end (fxand (fxxor (fx* h 31) (byte s i)) 67108863))))
-
   ;; Linear-probing insert into secondary 512-slot table cw[64..575] (up to 16 probes, in-place affine !i64-vec).
   (def- cb-cw2-put ((cw !i64-vec) (h i64) (k i64) (hdr i64) (w0 i64) (w1 i64)) -> !i64-vec
     (if (fx>= k 16) cw
@@ -285,13 +274,11 @@
         (if (or (fx= eh 0) (and (fx= (fxand eh 255) (fxand hdr 255)) (fx= (i64-vec-ref cw (fx+ off 1)) w0) (fx= (i64-vec-ref cw (fx+ off 2)) w1)))
           (i64-vec-set (i64-vec-set (i64-vec-set cw off hdr) (fx+ off 1) w0) (fx+ off 2) w1)
           (cb-cw2-put cw h (fx+ k 1) hdr w0 w1)))))
-
   ;; Linear-probing insert into universal 512-slot dict-code table cw[1728..2240) (stores code+1; up to 32 probes!).
   (def- cb-cw3-put ((cw !i64-vec) (h i64) (k i64) (c1 i64)) -> !i64-vec
     (if (fx>= k 32) cw
       (let* ((idx (fx+ 1728 (fxand (fx+ h k) 511))) (ev (i64-vec-ref cw idx)))
         (if (or (fx= ev 0) (fx= ev c1)) (i64-vec-set cw idx c1) (cb-cw3-put cw h (fx+ k 1) c1)))))
-
   ;; Linear-probing lookup in secondary 512-slot table cw[64..575] (returns dict code >= 0 or -1).
   (def- cb-cw2-find ((cw &i64-vec) (h i64) (k i64) (w i64) (w0 i64) (w1 i64)) -> i64
     (if (fx>= k 16) -1
@@ -300,7 +287,6 @@
           ((fx= eh 0) -1)
           ((and (fx= (fxand eh 255) w) (fx= (i64-vec-ref cw (fx+ off 1)) w0) (fx= (i64-vec-ref cw (fx+ off 2)) w1)) (fxshr eh 8))
           (t (cb-cw2-find cw h (fx+ k 1) w w0 w1))))))
-
   ;; Universal O(1) lookup in cw[1728..2240) verified in-place via string-eq-at (0 sub alloc for 0B & 15+B strings!).
   (def- cb-cw3-find ((cw &i64-vec) (sd (vec str)) (s str) (s0 i64) (w i64) (h i64) (k i64)) -> i64
     (if (fx>= k 32) -1
@@ -311,7 +297,6 @@
               (let ((cand (at sd cd)))
                 (if (and (fx= (string-length cand) w) (or (fx= w 0) (string-eq-at s s0 cand))) cd
                   (cb-cw3-find cw sd s s0 w h (fx+ k 1))))))))))
-
   ;; Packs 1..12B primary-slot string into (p1, p2) including closing quote 39 (0 byte loops, 1-branch lookup!).
   (def- cb-pack-p12 ((st str) (w i64)) -> (values i64 i64)
     (if (fx<= w 5)
@@ -320,7 +305,6 @@
         (values (fxor w0 (fxshl 39 (fxshl w 3))) (fx- (fxshl 1 (fxshl (fx+ w 1) 3)) 1)))
       (values (fxor (bytes-u32-at st 0) (fxshl (bytes-u16-at st 4) 32))
               (fxor (fxor (bytes-u32-at st (fx- w 6)) (fxshl (bytes-u16-at st (fx- w 2)) 32)) (fxshl 39 48)))))
-
   ;; Inserts (st -> code) into 2240-word affine cwords cache: primary [0..63] (1..12B w/ quote), secondary [64..575] (1..14B), universal [1728..2240).
   (def cb-cwords-put ((cw !i64-vec) (st str) (code i64)) -> !i64-vec
     (let* ((w (string-length st))
@@ -478,18 +462,21 @@
           (let ((p0 (fxand pk 16777215)))
             (if (and (fx< p0 n) (fx= (byte s p0) 44)) (values (fi-dec2-f64 pk htbl) (fx+ p0 1)) (values 0.0 -1)))))))
 
-  ;; Pure leaf zero-call 0.d / 0.dd + comma scanner (caller guarantees i+7 <= n!); returns (values 0.0 -1) on cold/>=1.0/ws.
+  ;; Pure leaf zero-call 0.dd / 0.d + comma scanner (caller guarantees i+7 <= n!); 1-branch fast path for 0.dd, (most common!).
   (def- fi-dec2-swar ((s str) (i i64) (htbl f64-vec)) -> (values f64 i64)
     (let ((w (bytes-u56-at s i)))
-      (if (not (fx= (fxand w 65535) 11824)) (values 0.0 -1)
-        (let ((f1 (fx- (fxand (fxshr w 16) 255) 48)))
-          (if (or (fx< f1 0) (fx> f1 9)) (values 0.0 -1)
-            (let ((b3 (fxand (fxshr w 24) 255)))
-              (cond
-                ((fx= b3 44) (values (f64-vec-ref htbl (fx* f1 10)) (fx+ i 4)))
-                ((and (fx>= b3 48) (fx<= b3 57) (fx= (fxand (fxshr w 32) 255) 44))
-                 (values (f64-vec-ref htbl (fx+ (fx* f1 10) (fx- b3 48))) (fx+ i 5)))
-                (t (values 0.0 -1)))))))))
+      (cond
+        ((fx= (fxand w 1095216726015) 188978572848)
+         (let ((f1 (fx- (fxand (fxshr w 16) 255) 48)) (f2 (fx- (fxand (fxshr w 24) 255) 48)))
+           (if (fx>= (fxor (fxor f1 (fx- 9 f1)) (fxor f2 (fx- 9 f2))) 0)
+             (values (f64-vec-ref htbl (fx+ (fx* f1 10) f2)) (fx+ i 5))
+             (values 0.0 -1))))
+        ((fx= (fxand w 4278255615) 738209328)
+         (let ((f1 (fx- (fxand (fxshr w 16) 255) 48)))
+           (if (fx>= (fxor f1 (fx- 9 f1)) 0)
+             (values (f64-vec-ref htbl (fx* f1 10)) (fx+ i 4))
+             (values 0.0 -1))))
+        (t (values 0.0 -1)))))
 
   ;; Non-inlined read-only rcw probe so cb-ins-6d / cb-ins-4d inline cb-scan-qstr-code only ONCE!
   (def- cb-qstr-rcw ((s str) (i i64) (n i64) (sd (vec str)) (rcw i64-vec)) -> i64
@@ -827,20 +814,30 @@
             (and (fx= ,q (fx+ (i64-vec-ref ,cw (fx+ ,off 1)) 0))
                  (fx= (bytes-u56-at ,s (fx+ ,p (fx- ,w 5))) (fx+ (i64-vec-ref ,cw (fx+ ,off 2)) 0))))))
 
-  ;; 13-param 3-writable-vec exit loop: fills c0[i..end)=base+i and unpacks c2[i..end) -> (c2, c3) (eb=base<<10|end, kpos=kind<<36|pos).
+  ;; 4x-unrolled 3-writable-vec exit loop: fills c0[i..end)=base+i and unpacks c2[i..end) -> (c2, c3).
   (def- cb-unpack-023 ((c0 !i64-vec) (c2 !i64-vec) (c3 !i64-vec) (i i64) (eb i64) (kpos i64) (hl i64)
                        (ctx CbInsCtx) (cw !i64-vec) (s str) (c1 !i64-vec) (c4 !f64-vec) (cd5 !u8-vec))
                       -> (values ColBank i64 i64 (list i64) i64-vec)
     (let ((end (fxand eb 1023)) (base (fxshr eb 10)))
-      (if (fx>= i end)
-        (let* ((kind (fxshr kpos 36)) (pos (fxand kpos 68719476735)) (boff0 (fxand (fxshr hl 16) 511))
-               (hi0 (fxshr hl 25)) (n (string-length s)) (boff (if (fx= kind 0) end (fx- end 1))) (iv0 (fx+ base boff)))
-          (cond ((fx= kind 1) (cb-ins-6d-edge ctx cw s n pos boff iv0 c0 c1 c2 c3 c4 cd5))
-                ((fx= kind 2) (cb-ins-6d ctx cw s n pos end iv0 c0 c1 c2 c3 c4 cd5))
-                (t (cb-ins-6d-slow ctx cw s n pos boff (fx+ hi0 (fx- boff boff0)) c0 c1 c2 c3 c4 cd5))))
-        (let ((pk (fx+ (i64-vec-ref c2 i) 0)))
-          (cb-unpack-023 (i64-vec-set c0 i (fx+ base i)) (i64-vec-set c2 i (fxand pk 65535))
-            (i64-vec-set c3 i (fxshr pk 16)) (fx+ i 1) eb kpos hl ctx cw s c1 c4 cd5)))))
+      (cond
+        ((fx<= (fx+ i 4) end)
+         (let ((pk0 (fx+ (i64-vec-ref c2 i) 0)) (pk1 (fx+ (i64-vec-ref c2 (fx+ i 1)) 0))
+               (pk2 (fx+ (i64-vec-ref c2 (fx+ i 2)) 0)) (pk3 (fx+ (i64-vec-ref c2 (fx+ i 3)) 0))
+               (b0 (fx+ base i)))
+           (cb-unpack-023
+             (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set c0 i b0) (fx+ i 1) (fx+ b0 1)) (fx+ i 2) (fx+ b0 2)) (fx+ i 3) (fx+ b0 3))
+             (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set c2 i (fxand pk0 65535)) (fx+ i 1) (fxand pk1 65535)) (fx+ i 2) (fxand pk2 65535)) (fx+ i 3) (fxand pk3 65535))
+             (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set c3 i (fxshr pk0 16)) (fx+ i 1) (fxshr pk1 16)) (fx+ i 2) (fxshr pk2 16)) (fx+ i 3) (fxshr pk3 16))
+             (fx+ i 4) eb kpos hl ctx cw s c1 c4 cd5)))
+        ((fx>= i end)
+         (let* ((kind (fxshr kpos 36)) (pos (fxand kpos 68719476735)) (boff0 (fxand (fxshr hl 16) 511))
+                (hi0 (fxshr hl 25)) (n (string-length s)) (boff (if (fx= kind 0) end (fx- end 1))) (iv0 (fx+ base boff)))
+           (cond ((fx= kind 1) (cb-ins-6d-edge ctx cw s n pos boff iv0 c0 c1 c2 c3 c4 cd5))
+                 ((fx= kind 2) (cb-ins-6d ctx cw s n pos end iv0 c0 c1 c2 c3 c4 cd5))
+                 (t (cb-ins-6d-slow ctx cw s n pos boff (fx+ hi0 (fx- boff boff0)) c0 c1 c2 c3 c4 cd5)))))
+        (t (let ((pk (fx+ (i64-vec-ref c2 i) 0)))
+             (cb-unpack-023 (i64-vec-set c0 i (fx+ base i)) (i64-vec-set c2 i (fxand pk 65535))
+               (i64-vec-set c3 i (fxshr pk 16)) (fx+ i 1) eb kpos hl ctx cw s c1 c4 cd5))))))
 
   ;; Cold tail-exit wrapper for cb-ins-6d-lp: unpacks (c0,c2,c3) via cb-unpack-023 and dispatches edge/next/slow.
   (def- cb-ins-6d-exit ((kind i64) (ctx CbInsCtx) (cw !i64-vec) (s str) (pos i64) (boff i64) (hl i64)
@@ -874,20 +871,22 @@
                                (bad (fxand (fxor (fxor (fx+ p1d 1987475062) p1d)
                                              (fxor (fxor (fx+ pa 1987475062) pa) (fxor (fx+ pb 1987475062) pb))) 2155905152)))
                           (if (not (fx= bad 0)) (cb-ins-6d-exit 0 ctx cw s i boff hl c0 c1 c2 c3 c4 cd5)
-                            (let* ((u1 (fxand (fxshr (fx* p1d 2561) 8) 16711935)) (ua (fxand (fxshr (fx* pa 2561) 8) 16711935))
-                                   (ub (fxand (fxshr (fx* pb 2561) 8) 16711935))
-                                   ((nc1 !i64-vec) (i64-vec-set c1 boff (fxand (fxshr (fx* u1 6553601) 16) 65535)))
-                                   ((nc2 !i64-vec) (i64-vec-set c2 boff (fxor (fxand (fxshr (fx* ua 6553601) 16) 65535)
-                                                                          (fxshl (fxand (fxshr (fx* ub 6553601) 16) 65535) 16))))
-                                   (p4 (fx+ p2 (fx+ (fxshr c3z 3) 1))))
+                            (let ((p4 (fx+ p2 (fx+ (fxshr c3z 3) 1))))
                               (bind (fv4 p5) (fi-dec2-swar s p4 htbl)
-                                (if (fx< p5 0) (cb-ins-6d-exit 0 ctx cw s i boff hl c0 nc1 nc2 c3 c4 cd5)
-                                  (let* (((nc4 !f64-vec) (f64-vec-set c4 boff fv4)) (u (bytes-u56-at s p5)) (q (fxshr u 8)) (b0 (fxand q 255)))
-                                    (if (or (not (fx= (fxand u 255) 39)) (fx= b0 39)) (cb-ins-6d-exit 0 ctx cw s i boff hl c0 nc1 nc2 c3 nc4 cd5)
+                                (if (fx< p5 0) (cb-ins-6d-exit 0 ctx cw s i boff hl c0 c1 c2 c3 c4 cd5)
+                                  (let* ((u (bytes-u56-at s p5)) (q (fxshr u 8)) (b0 (fxand q 255)))
+                                    (if (or (not (fx= (fxand u 255) 39)) (fx= b0 39)) (cb-ins-6d-exit 0 ctx cw s i boff hl c0 c1 c2 c3 c4 cd5)
                                       (let* ((slot (fxand (fxxor b0 (fxshl (fxand (fxshr q 8) 255) 2)) 63)) (off (fx+ (fxshl slot 1) slot))
                                              (hdr (fx+ (i64-vec-ref cw off) 0)) (w (fxand hdr 255)) (p6 (fx+ p5 (fx+ w 2))))
-                                        (if (not (cb-cw-hit cw s p5 q off w)) (cb-ins-6d-exit 0 ctx cw s i boff hl c0 nc1 nc2 c3 nc4 cd5)
-                                          (let ((sep (bytes-u32-at s p6)) ((ncd5 !u8-vec) (u8-vec-set cd5 boff (fxshr hdr 8))))
+                                        (if (not (cb-cw-hit cw s p5 q off w)) (cb-ins-6d-exit 0 ctx cw s i boff hl c0 c1 c2 c3 c4 cd5)
+                                          (let* ((sep (bytes-u32-at s p6))
+                                                 (u1 (fxand (fxshr (fx* p1d 2561) 8) 16711935)) (ua (fxand (fxshr (fx* pa 2561) 8) 16711935))
+                                                 (ub (fxand (fxshr (fx* pb 2561) 8) 16711935))
+                                                 ((nc1 !i64-vec) (i64-vec-set c1 boff (fxand (fxshr (fx* u1 6553601) 16) 65535)))
+                                                 ((nc2 !i64-vec) (i64-vec-set c2 boff (fxor (fxand (fxshr (fx* ua 6553601) 16) 65535)
+                                                                                        (fxshl (fxand (fxshr (fx* ub 6553601) 16) 65535) 16))))
+                                                 ((nc4 !f64-vec) (f64-vec-set c4 boff fv4))
+                                                 ((ncd5 !u8-vec) (u8-vec-set cd5 boff (fxshr hdr 8))))
                                             (cond
                                               ((and (fx< (fx+ boff 1) lim1) (fx= (fxand sep 16777215) 2632745))
                                                (cond
