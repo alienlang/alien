@@ -6,6 +6,46 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Scaled `lib/query/graph*.aln` (`graph_comm.aln`, `graph_cent.aln`, `graph_cent_par.aln`, `graph_spectral.aln`)
+  multi-core `pmap-vec` pipelines across T=1, T=4, T=8, and T=16 (and `w > 16` up to 64) with 100% bit-exact
+  `f64->bits` parity across `-O1`, `-O2`, `GC64K`, AArch64, Wasm32, and all worker counts under both default and
+  tight `max-cells` limits while statically separating all sequential and `-par` call graphs (0 worker-pool runtime
+  linkage and `-2.40%..+0.07%` single-API wrapper `-Os` ELF size delta across all 9 scalar-only APIs vs `ae5755194c`,
+  `+0 B` on `app_dw_x64`, while pre-existing `workers`-arg `graph-closeness` shrank `-9.45%` by dropping Brandes/bp56
+  code; zero T=1 CSR validator regression at `1.01x-1.03x` on 1M ring, 60k/600k circulant, `graph-modularity`,
+  `graph-kcore`, and `graph-triangles`): kept `graph-hits` pure sequential and added `graph-hits-par` (deferring
+  incoming-CSR transpose past iteration 1 for zero 1-iter regular-graph overhead and rejecting degenerate
+  `max-deg > m/4` inbound/outbound stars for flat nested 16-way RSS; 3.03x faster at T=16 and 1.19x at T=1 on
+  50k/400k directed ER); added parallel L1d-tiled push (`n <= 65,536`) and incoming-CSR pull `graph-pagerank-par` /
+  `graph-ppr-par` (gated on `(not use-tile)` with shared sticky periodic mass guard matching `graph-pagerank` so
+  8-regular `10,000..65,536` graphs scale 1.84x at T=8/T=16; 1.72x faster at T=16 on 200k/2M ER, with an honest T=1
+  `-par` tradeoff of `74.0 ms` vs `56.5 ms` sequential from incoming-CSR construction); upgraded `graph-betweenness`
+  and `graph-closeness` in `graph_cent_par.aln` with packed non-isolated (`out-deg > 0`) active sources and
+  worker-count-independent canonical chunking (16 or 64 chunks over `active[0..na)`, single-worker `dag-ok` gate +
+  wave-width reduction for 0-ULP `T1==T4==T8==T16` parity even at tight `max-cells`), beating base on clustered
+  unweighted Brandes (1.60x faster at T=16 on 20k/src<1250/200k and 1.37x at T=16 on 8192/src<512/65k) while
+  preserving sparse wins (22.9x faster and 4.6x lower RSS at T=16 on 60k/m=300), and adding a capped hybrid
+  sparse-or-dense single accumulator per weighted chunk (switching once past `n/2` pairs to one `(n+1)`-lane dense
+  accumulator and zero-alloc coalescing multi-source sparse chunks through zeroed `d2[2n..3n)` for exact 0-ULP
+  `T1==T4==T8==T16` parity on sparse weighted graphs: connected 2k/16k T=16 `25.5 MB` RSS 1.17x faster, 3k/100k T=16
+  `30.0 MB` RSS 1.12x faster, `max-cells=1M` `25.5 MB`, nested 16-way 2k/16k `120.0 MB` vs `519.8 MB` base, and
+  nested sparse 5k/200 `< 2 MB` 2.9x faster; note: stricter `max-cells` accounting in weighted and unweighted Brandes
+  charges live `active[na]`, `cends[nch]`, and peak hybrid workspace, intentionally rejecting some tight budgets near
+  `6n` unweighted or between `7n+64` and `10n+69+na+nch` weighted that base previously accepted while exceeding
+  `max-cells`); added native-LOS-slab-modeled (`<= 64 MiB` live scratch including pow2+16 KiB LOS buckets up to 8 MiB
+  and 2 MiB THP alignment above; `34.1 MiB` live scratch on 540,672-vertex circulant at T=16) work-weighted
+  `pmap-vec` `graph-triangles-par` (3.15x at T=16 on 64k SBM; T=1 `-par` tradeoff `23.3 ms` vs `19.8 ms` seq),
+  `graph-clustering-par`, and `graph-modularity-par` in `graph_comm.aln`; added nnz-balanced parallel Laplacian SpMV
+  and parallel Lloyd assignment for `graph-fiedler-par` (2.00x at T=16 on 64k/1.6M SBM, T=1 neutral),
+  `graph-sweep-cut-par`, and `graph-spectral-cluster-par` in `graph_spectral.aln`; and added full threshold-crossing
+  bit-exact seq==par, analytical (`bt[1400]==189000`), `hits-iterations == 1`/`2`, rank pull-gate and
+  inbound/outbound star fast-path, tight-budget `2k/12k/400k` Brandes, clustered `w=32`, hybrid dense weighted,
+  sparse weighted 0-ULP coalescing (`n=400` 40-vtx component and `n=2000` `src<200` `m=3000`), weighted workspace
+  dispatch cutoff (`2,000`-vertex cycle `w=1, max-cells=16064` and `140`-vertex cycle `1672/1673`), unweighted
+  `140`-vertex cycle `max-cells` tier boundaries (`841/842`, `982/1045/1046`, `1404/1467/1468`), `n=300`
+  directed-path weighted betweenness `k*(n-1-k)` oracle, forged large-CSR, mutant-killing, and pinned
+  `T1 == T4 == T8 == T16` SHA-256 parity tests in `tests/stdlib/data/graph_comm_review_test.aln` and
+  `tests/run_pkg_test.aln` with 0 `@opt-hot` fallbacks on x86-64 and AArch64.
 - Optimized AArch64 R5/leaf peephole passes and private-frame reload forwarding across `src/be/a64/`
   (`xa_be_a64_r5_leaf.aln`, `xa_be_a64_r5_leaf_b.aln`): added NZCV-safe redundant compare deduplication (properly
   invalidating on `ccmp-i`/`msr-sysreg`), aliasing-safe store pairing and 8B-aligned FP reload forwarding (with
@@ -154,7 +194,6 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 - Improved AArch64 instruction selection and branch/flag fusion: fused `l.sub` + `cmp 0` + branch/select into `SUBS` (preserving `Rn != 31` for `0 - imm` and exact live `l.sub` `csp-v1` anchors), lowered `ADD`/`SUB` shifted-register and `SXTW`/`UXTW` addressing modes, fused `CBNZ`/`CBZ`/`TBNZ`/`TBZ` and `c2hsel` `fcmp`/`bcond` with intact `imap` ranges, and expanded `CSEL`/`CSINC`/`CSINV`/`CSNEG` lowering (`tests/multi_target/aarch64/a64_isel_fusion_test.aln`).
 - Fixed the intermittent 2-vCPU `cap_tlb_shoot_sync` SMP deadlock and BSP idle starvation in AlienOS `unified_x64`: restored the `percpu[c].timer_on` check on `VEC_TIMER` (48) and ignore classification on `VEC_SPURIOUS` (255) in `kc3_kern_trap_id`, unconditionally suppressed and restored `percpu[me].timer_on` under `cli` inside `cap_tlb_shoot_sync`, and added the freestanding Typed Alien-S leaf `kc3_kern_yield_bsp_idle` (gated strictly on Capstone CPU 0 timer ticks) with deterministic ABI/disassembly and dispatcher regression coverage (`test_kabi.aln`, `os_wave19c_probe.aln` Case 12).
 - Optimized AArch64 Darwin Mach-O code size (`-2.0%..-3.1%` `-Os`), trampolines, and register allocator compile speed: added same-atom `ADRP+ADD`/`ADRP+LDR` -> `ADR`/`LDR-lit` + `NOP` Mach-O folding guarded against referenced `pc+4` targets (symbols, relocations, PC-relative branches, `ADR`, and unrelocated `ADRP`) while preserving `__ALIEN,__leaf` twin qualification; compacted Darwin `_main` and lifecycle trampolines (`-72 B`); replaced sparse RCS liveness maps with dense `!i64-vec` bitsets and 29-entry interference tables; and removed the redundant post-MIR AIR call-use rescan in IPRA enrichment (`tests/multi_target/aarch64/a64_macho_short_tramp_test.aln`).
-
 - Scaled `lib/vision/` multi-core `pmap-vec` pipelines across T=1, T=4, T=8, and T=16 while preserving bit-exact
   parity across `-O1`, `-O2`, `GC64K`, and all worker counts: added balanced power-of-two `choose-par-strips` (8
   strips below 524,288 px, 16 strips at >= 524,288 px; >= 2,097,152 px for grayscale nearest resize, while keeping

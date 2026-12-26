@@ -3457,6 +3457,31 @@
         (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib" "--file" "tests/stdlib/data/graph_comm_test.aln" "--bin" bin) nil nil)
       (run-marker-check repo-dir "graph analytics planted and Karate community oracles" (list bin "--call" "main-quality") nil "GRAPH_QUALITY_OK"))))
 
+;; Runs check-par-digest under ALIEN_POOL_MAX_WORKERS=1,4,8,16 and requires exact bit-identical SHA-256 across all 4 pools.
+(def- run-graph-par-workers-parity ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
+  (let* ((bin (sh/path-join tmp-dir "graph-par-workers"))
+         (want "GRAPH_PAR_DIGEST=991fc2df32de0745b4908b8d5621a366cbe3f13fdcd80a812382fbe55e097e3d")
+         (built (run-marker-check repo-dir "graph_comm_review par-workers build -O2"
+                  (list alien "-O2" "--strict-types" "--caps" "none" "--lib-dir" "lib"
+                    "--file" "tests/stdlib/data/graph_comm_review_test.aln" "--bin" bin) nil nil tally)))
+    (if (not (sh/file-p bin)) built
+      (let* ((r1 (sh/exec-in-dir repo-dir (list (cons "ALIEN_POOL_MAX_WORKERS" "1")) (list bin "--call" "check-par-digest") ""))
+             (r4 (sh/exec-in-dir repo-dir (list (cons "ALIEN_POOL_MAX_WORKERS" "4")) (list bin "--call" "check-par-digest") ""))
+             (r8 (sh/exec-in-dir repo-dir (list (cons "ALIEN_POOL_MAX_WORKERS" "8")) (list bin "--call" "check-par-digest") ""))
+             (r16 (sh/exec-in-dir repo-dir (list (cons "ALIEN_POOL_MAX_WORKERS" "16")) (list bin "--call" "check-par-digest") ""))
+             (ok (and (fx= (at r1 0) 0) (s/contains (at r1 1) want)
+                      (fx= (at r4 0) 0) (s/contains (at r4 1) want)
+                      (fx= (at r8 0) 0) (s/contains (at r8 1) want)
+                      (fx= (at r16 0) 0) (s/contains (at r16 1) want))))
+        (if ok
+          (progn
+            (print "[PASS] graph_comm_review T1==T4==T8==T16 bit-exact SHA-256 parity -O2")
+            (cons (fx+ (car built) 1) (cdr built)))
+          (progn
+            (print (cat "[FAIL] graph_comm_review T1==T4==T8==T16 parity: T1="
+                        (cat (at r1 1) (cat " T4=" (cat (at r4 1) (cat " T8=" (cat (at r8 1) (cat " T16=" (at r16 1)))))))))
+            (cons (car built) (fx+ (cdr built) 1))))))))
+
 ;; Validates a step's inline role tag (r, ra, rat, rt) to its role string in O(1) at macro-expansion time.
 (def- step-role-tag (tag)
   (case tag
@@ -3990,7 +4015,7 @@
         "tests/stdlib/formats/toml/toml_mem_test.aln" strict "TOML_MEM_OK" 134217728 (o1 o2))))
     (sec "graph" run-graph)
     ;; Strict pure module builds, mathematical oracles, and a memory- and time-bounded validation campaign.
-    (sec "graph_comm" '((r run-catalog-count) (rat scicomp-compiles ("query.graph_comm" "query.graph_cent" "query.graph_spectral"))
+    (sec "graph_comm" '((r run-catalog-count) (rat scicomp-compiles ("query.graph_comm" "query.graph_cent_par" "query.graph_cent" "query.graph_spectral"))
       (ra run-modes "graph analytics independent oracles" "tests/stdlib/data/graph_comm_test.aln" strict
         "GRAPH_ANALYTICS_OK sha256=32aa87ed785b220dcf36048824c033cb28bd8684b0e5ea28e206def0df1baaf1" all)
       (rat run-pure-a64-marker "graph_analytics" "tests/stdlib/data/graph_comm_test.aln"
@@ -4001,6 +4026,7 @@
         "GRAPH_WASM32_OK" (o1 o2 o2gc))
       (rat run-wasm32-compact-marker "graph_comm_wasm32" "tests/stdlib/data/graph_comm_wasm32_test.aln" ("--strict-types" "--caps" "io") "GRAPH_WASM32_OK")
       (r run-wasm32-bun-marker (tmp "graph_comm_wasm32_cmp_w2.wasm") "graph_comm_wasm32" "GRAPH_WASM32_OK") (rat run-graph-analytics-quality)
+      (rat run-graph-par-workers-parity)
       (rat run-core-parity "graph-analytics-cores" "tests/stdlib/data/graph_comm_test.aln" "main" "GRAPH_ANALYTICS_OK sha256=32aa87ed785b220dcf36048824c033cb28bd8684b0e5ea28e206def0df1baaf1"
         "[SKIP] graph analytics core parity: taskset or CPUs 0-7 unavailable"
         "graph analytics core parity build" "graph analytics parity on 1 CPU" "graph analytics parity on 8 CPUs")

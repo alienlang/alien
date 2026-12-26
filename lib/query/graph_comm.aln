@@ -4,10 +4,10 @@
   (export GraphAnalyticsLimits graph-analytics-limits graph-default-limits
     graphanalyticslimits-max-vertices graphanalyticslimits-max-arcs graphanalyticslimits-max-cells
     AnalyticsGraph graph-build graph-validate graph-valid? graph-size graph-offsets graph-neighbors graph-weights graph-undirected? graph-simple?
-    graph-limits graph-strengths graph-modularity graph-louvain graph-leiden-refine
+    graph-limits graph-strengths graph-modularity graph-modularity-par graph-louvain graph-leiden-refine
     Community community-labels community-count community-modularity
-    Triangles triangles-total triangles-per-vertex graph-triangles
-    Clustering clustering-local clustering-transitivity graph-clustering graph-kcore)
+    Triangles triangles-total triangles-per-vertex graph-triangles graph-triangles-par
+    Clustering clustering-local clustering-transitivity graph-clustering graph-clustering-par graph-kcore)
 
   ;; Policies bound vertex and arc storage, and separately bound dense workspaces.
   (struct GraphAnalyticsLimits (max-vertices int) (max-arcs int) (max-cells int))
@@ -205,8 +205,84 @@
           (check-row-unit off a mates (fx+ p 1) end (if (fx= v u) (fx+ uc 1) uc))
           -1))))
 
-  ;; Bijection-certified validator for undirected unweighted CSR returning 0 (bad), 1 (ok, loop-free), or 2 (ok, has loop).
-  ;; Uses Loop-BCE check-row-lf for deg >= 4 rows inside arcs-undir-unit-flat and check-row-unit once a loop is seen.
+  ;; Binary searches monotone nondecreasing i32 prefix array off[lo..hi] for first index with off[idx] >= target.
+  (def- bsearch-i32 ((off i32-vec) (lo i64) (hi i64) (target i64)) -> i64
+    (if (fx>= lo hi) lo
+      (let ((mid (fxshr (fx+ lo hi) 1)))
+        (if (fx< (i32-vec-ref off mid) target) (bsearch-i32 off (fx+ mid 1) hi target) (bsearch-i32 off lo mid target)))))
+
+  ;; Binary searches monotone nondecreasing i64 prefix array wp[lo..hi] for first index with wp[idx] >= target.
+  (def- bsearch-i64 ((wp i64-vec) (lo i64) (hi i64) (target i64)) -> i64
+    (if (fx>= lo hi) lo
+      (let ((mid (fxshr (fx+ lo hi) 1)))
+        (if (fx< (i64-vec-ref wp mid) target) (bsearch-i64 wp (fx+ mid 1) hi target) (bsearch-i64 wp lo mid target)))))
+
+  ;; Packs non-empty ranges from prefix array off[0..n] into a compact vector of <= nb (lo . hi) pairs.
+  (def- nnz-ranges-loop ((off i32-vec) (n i64) (total i64) (nb i64) (k i64) (prev i64)
+                         (cnt i64) (out (!vec (pair i64 i64)))) -> (values (vec (pair i64 i64)) i64)
+    (cond
+      ((fx>= prev n) (values out cnt))
+      ((fx>= k nb) (values (put out cnt (cons prev n)) (fx+ cnt 1)))
+      (t (let* ((hi0 (bsearch-i32 off prev n (fx/ (fx* k total) nb))) (hi (if (fx<= hi0 prev) (fx+ prev 1) hi0)))
+           (if (fx>= hi n) (values (put out cnt (cons prev n)) (fx+ cnt 1))
+             (nnz-ranges-loop off n total nb (fx+ k 1) hi (fx+ cnt 1) (put out cnt (cons prev hi))))))))
+
+  ;; Copies the first cnt pairs from tmp into an exact-length range vector for pmap-vec.
+  (def- trim-ranges ((src (vec (pair i64 i64))) (i i64) (cnt i64) (dst (!vec (pair i64 i64)))) -> (vec (pair i64 i64))
+    (if (fx>= i cnt) dst (trim-ranges src (fx+ i 1) cnt (put dst i (at src i)))))
+
+  ;; Partitions [0, n) into at most nb (<= 16) non-empty nnz-balanced CSR vertex strips.
+  (def- make-nnz-ranges ((off i32-vec) (n i64) (nb i64)) -> (vec (pair i64 i64))
+    (let ((total (i32-vec-ref off n)))
+      (if (or (fx<= n 0) (fx<= nb 1) (fx<= total 0)) (vec-make 1 (cons 0 n))
+        (bind ((tmp (vec (pair i64 i64))) (cnt i64))
+          (nnz-ranges-loop off n total nb 1 0 0 (vec-make nb (cons 0 0)))
+          (if (fx= cnt nb) tmp (trim-ranges tmp 0 cnt (vec-make cnt (cons 0 0))))))))
+
+  ;; Packs non-empty work-balanced ranges from i64 prefix array wp[0..n] into <= nb (lo . hi) pairs.
+  (def- work-ranges-loop ((wp i64-vec) (n i64) (total i64) (nb i64) (k i64) (prev i64)
+                          (cnt i64) (out (!vec (pair i64 i64)))) -> (values (vec (pair i64 i64)) i64)
+    (cond
+      ((fx>= prev n) (values out cnt))
+      ((fx>= k nb) (values (put out cnt (cons prev n)) (fx+ cnt 1)))
+      (t (let* ((hi0 (bsearch-i64 wp prev n (fx/ (fx* k total) nb))) (hi (if (fx<= hi0 prev) (fx+ prev 1) hi0)))
+           (if (fx>= hi n) (values (put out cnt (cons prev n)) (fx+ cnt 1))
+             (work-ranges-loop wp n total nb (fx+ k 1) hi (fx+ cnt 1) (put out cnt (cons prev hi))))))))
+
+  ;; Partitions [0, n) into at most nb (<= 16) non-empty work-balanced vertex strips.
+  (def- make-work-ranges ((wp i64-vec) (n i64) (nb i64)) -> (vec (pair i64 i64))
+    (let ((total (i64-vec-ref wp n)))
+      (if (or (fx<= n 0) (fx<= nb 1) (fx<= total 0)) (vec-make 1 (cons 0 n))
+        (bind ((tmp (vec (pair i64 i64))) (cnt i64))
+          (work-ranges-loop wp n total nb 1 0 0 (vec-make nb (cons 0 0)))
+          (if (fx= cnt nb) tmp (trim-ranges tmp 0 cnt (vec-make cnt (cons 0 0))))))))
+
+  ;; Row-dispatching 6-GP-param loop-free strip validator across rows [u, end-u) for parallel -par validation.
+  (def- arcs-undir-range-flat ((off i32-vec) (a i32-vec) (mates i32-vec) (u i64) (end-u i64) (lo i64)) -> i64
+    (if (fx>= u end-u) 1
+      (let ((hi (i32-vec-ref off (fx+ u 1))))
+        (if (check-row-lf off a mates lo hi u) (arcs-undir-range-flat off a mates (fx+ u 1) end-u hi) (fx- -1 u)))))
+
+  ;; Validates undirected unweighted rows [u, end-u) for parallel -par strips: returns 0 (bad), 1 (loop-free), 2 (loop).
+  (def- arcs-undir-range-check ((off i32-vec) (a i32-vec) (mates i32-vec) (u i64) (end-u i64) (lo i64) (lp i64)) -> i64
+    (cond
+      ((fx>= u end-u) (fx+ 1 lp))
+      ((fx> lp 0)
+       (let ((hi (i32-vec-ref off (fx+ u 1))))
+         (if (fx< (check-row-unit off a mates lo hi (fxshl u 26)) 0) 0
+           (arcs-undir-range-check off a mates (fx+ u 1) end-u hi 1))))
+      (t (let ((r (arcs-undir-range-flat off a mates u end-u lo)))
+           (if (fx> r 0) 1
+             (let* ((fu (fx- -1 r)) (flo (i32-vec-ref off fu)) (fhi (i32-vec-ref off (fx+ fu 1))))
+               (if (fx<= (check-row-unit off a mates flo fhi (fxshl fu 26)) 0) 0
+                 (arcs-undir-range-check off a mates (fx+ fu 1) end-u fhi 1))))))))
+
+  ;; Combines per-strip validation codes (0=bad, 1=ok loop-free, 2=ok has loop) in canonical order.
+  (def- merge-check-codes ((res (vec i64)) (i i64) (acc i64)) -> i64
+    (if (fx>= i (len res)) acc
+      (let ((c (at res i))) (if (fx= c 0) 0 (merge-check-codes res (fx+ i 1) (if (fx> c acc) c acc))))))
+
+  ;; Bijection-certified sequential validator for undirected unweighted CSR returning 0 (bad), 1 (ok, loop-free), or 2 (ok, has loop).
   (def- arcs-undir-unit-check ((off i32-vec) (a i32-vec) (mates i32-vec) (u i64) (lo i64) (lp i64)) -> i64
     (let ((n (fx- (len off) 1)))
       (cond
@@ -216,12 +292,28 @@
          (let ((hi (i32-vec-ref off (fx+ u 1))))
            (if (fx< (check-row-unit off a mates lo hi (fxshl u 26)) 0) 0
              (arcs-undir-unit-check off a mates (fx+ u 1) hi 1))))
-        (t
-         (let ((r (arcs-undir-unit-flat off a mates lo (i32-vec-ref off (fx+ u 1)) u)))
-           (if (fx> r 0) 1
-             (let* ((fu (fx- -1 r)) (flo (i32-vec-ref off fu)) (fhi (i32-vec-ref off (fx+ fu 1))))
-               (if (fx<= (check-row-unit off a mates flo fhi (fxshl fu 26)) 0) 0
-                 (arcs-undir-unit-check off a mates (fx+ fu 1) fhi 1)))))))))
+        (t (let ((r (arcs-undir-unit-flat off a mates lo (i32-vec-ref off (fx+ u 1)) u)))
+             (if (fx> r 0) 1
+               (let* ((fu (fx- -1 r)) (flo (i32-vec-ref off fu)) (fhi (i32-vec-ref off (fx+ fu 1))))
+                 (if (fx<= (check-row-unit off a mates flo fhi (fxshl fu 26)) 0) 0
+                   (arcs-undir-unit-check off a mates (fx+ fu 1) fhi 1)))))))))
+
+  ;; Parallel pmap-vec bijection-certified validator for undirected unweighted CSR (nnz-balanced strips when m >= 262,144).
+  (def- arcs-undir-unit-check-par ((off i32-vec) (a i32-vec) (mates i32-vec)) -> i64
+    (let ((n (fx- (len off) 1)) (m (len a)))
+      (cond
+        ((not (fx= (fxand m 1) 0)) 0)
+        ((fx= n 0) 1)
+        ((and (fx>= m 262144) (fx>= n 4096))
+         (let* ((ranges (make-nnz-ranges off n (if (fx>= m 1048576) 16 8))))
+           (if (fx>= (len ranges) 4)
+             (merge-check-codes
+               (pmap-vec (lambda ((rg (pair i64 i64))) -> i64
+                           (arcs-undir-range-check off a mates (car rg) (cdr rg) (i32-vec-ref off (car rg)) 0))
+                         ranges)
+               0 1)
+             (arcs-undir-unit-check off a mates 0 0 0))))
+        (t (arcs-undir-unit-check off a mates 0 0 0)))))
 
   ;; Louvain validator variant that records per-vertex self-loop counts sl[u] and total loops in one pass (-1 on malformed CSR).
   (def- arcs-undir-unit-sl ((off i32-vec) (a i32-vec) (mates i32-vec) (u i64) (lo i64)
@@ -231,19 +323,16 @@
         ((not (fx= (fxand (len a) 1) 0)) (values sl -1))
         ((fx>= u n) (values sl tot-sl))
         ((fx> tot-sl 0)
-         (let* ((hi (i32-vec-ref off (fx+ u 1)))
-                (c (check-row-unit off a mates lo hi (fxshl u 26))))
-           (cond
-             ((fx< c 0) (values sl -1))
-             ((fx= c 0) (arcs-undir-unit-sl off a mates (fx+ u 1) hi tot-sl sl))
-             (t (arcs-undir-unit-sl off a mates (fx+ u 1) hi (fx+ tot-sl c) (i32-vec-set sl u c))))))
-        (t
-         (let ((r (arcs-undir-unit-flat off a mates lo (i32-vec-ref off (fx+ u 1)) u)))
-           (if (fx> r 0) (values sl 0)
-             (let* ((fu (fx- -1 r)) (flo (i32-vec-ref off fu)) (fhi (i32-vec-ref off (fx+ fu 1)))
-                    (c (check-row-unit off a mates flo fhi (fxshl fu 26))))
-               (if (fx<= c 0) (values sl -1)
-                 (arcs-undir-unit-sl off a mates (fx+ fu 1) fhi c (i32-vec-set (i32-vec-make n 0) fu c))))))))))
+         (let* ((hi (i32-vec-ref off (fx+ u 1))) (c (check-row-unit off a mates lo hi (fxshl u 26))))
+           (cond ((fx< c 0) (values sl -1))
+                 ((fx= c 0) (arcs-undir-unit-sl off a mates (fx+ u 1) hi tot-sl sl))
+                 (t (arcs-undir-unit-sl off a mates (fx+ u 1) hi (fx+ tot-sl c) (i32-vec-set sl u c))))))
+        (t (let ((r (arcs-undir-unit-flat off a mates lo (i32-vec-ref off (fx+ u 1)) u)))
+             (if (fx> r 0) (values sl 0)
+               (let* ((fu (fx- -1 r)) (flo (i32-vec-ref off fu)) (fhi (i32-vec-ref off (fx+ fu 1)))
+                      (c (check-row-unit off a mates flo fhi (fxshl fu 26))))
+                 (if (fx<= c 0) (values sl -1)
+                   (arcs-undir-unit-sl off a mates (fx+ fu 1) fhi c (i32-vec-set (i32-vec-make n 0) fu c))))))))))
 
   ;; Entrypoint for bijection-certified validator on undirected unweighted CSR.
   (def- arcs-undir-unit-ok? ((off i32-vec) (a i32-vec) (mates i32-vec) (n i64) (u i64) (lo i64)) -> bool
@@ -460,38 +549,255 @@
                  ((s1 !i32-vec) (i32-vec-set sda (fx+ n u1) q)))
             (orient-sda-loop off adj n u1 du1 (if (fx<= du1 1) hi end) hi q s1))))))
 
-  ;; Triangle counts use topology only and require a simple undirected graph.
+  ;; Sums forward wedge probe work sum_{v in N^+(u)} deg^+(v) for one vertex row sda[lo..hi).
+  (def- tri-row-work ((sda &i32-vec) (n i64) (p i64) (hi i64) (acc i64)) -> i64
+    (if (fx>= p hi) acc
+      (let* ((vo (fx+ n (i32-vec-ref sda p)))
+             (dv (fx- (i32-vec-ref sda (fx+ vo 1)) (i32-vec-ref sda vo))))
+        (tri-row-work sda n (fx+ p 1) hi (fx+ acc dv)))))
+
+  ;; Builds exact prefix sum wp[0..n] of per-vertex triangle probe work over read-only oriented DAG sda.
+  (def- tri-work-prefix ((sda &i32-vec) (n i64) (u i64) (lo i64) (acc i64) (wp !i64-vec)) -> i64-vec
+    (if (fx>= u n) (i64-vec-set wp n acc)
+      (let* ((hi (i32-vec-ref sda (fx+ n (fx+ u 1)))) (du (fx- hi lo))
+             (w (if (fx<= du 1) 0 (fx+ du (tri-row-work sda n lo hi 0)))))
+        (tri-work-prefix sda n (fx+ u 1) hi (fx+ acc w) (i64-vec-set wp u acc)))))
+
+  ;; 6-GP-param Loop-BCE zero-spill row orienter for single-buffer so=[seen(n)|out|q_slot] (n <= 65536, du < 65536, q < 16M).
+  ;; Packs duuq = (du << 40) | (u << 24) | q; stores final q (or -1 on loop/duplicate) in so[len(so)-1].
+  (def- orient-row-64k ((so !i32-vec) (off &i32-vec) (adj &i32-vec) (p i64) (end i64) (duuq i64)) -> !i32-vec
+    (if (fx>= p end)
+      (i32-vec-set so (fx- (i32-vec-len so) 1) (fxand duuq 16777215))
+      (let* ((v (i32-vec-ref adj p)) (duu (fxshr duuq 24)) (u (fxand duu 65535)) (st (fx+ u 1)))
+        (if (or (fx= v u) (fx= (i32-vec-ref so v) st))
+          (i32-vec-set so (fx- (i32-vec-len so) 1) -1)
+          (let* (((s1 !i32-vec) (i32-vec-set so v st))
+                 (dv (fx- (i32-vec-ref off (fx+ v 1)) (i32-vec-ref off v)))
+                 (keep (if (fx< duu (fxor (fxshl dv 16) v)) 1 0))
+                 (qo (fxand duuq 16777215)))
+            (orient-row-64k (if (fx= keep 1) (i32-vec-set s1 qo v) s1) off adj (fx+ p 1) end (fx+ duuq keep)))))))
+
+  ;; Outer row loop for 6-GP-param orient-row-64k over vertex strip [u, end-u) in single buffer so=[seen(n)|fo(cnt+1)|fa|meta].
+  (def- orient-rows-64k ((so !i32-vec) (off &i32-vec) (adj &i32-vec) (u0 i64) (u i64) (end-u i64)
+                         (n i64) (lo i64) (q i64)) -> i32-vec
+    (if (fx>= u end-u)
+      (let ((len-out (fx- q n)))
+        (slice-i32 (i32-vec-make len-out 0) (i32-vec-set so (fx+ n (fx- end-u u0)) len-out) n 0 len-out))
+      (let* ((hi (i32-vec-ref off (fx+ u 1))) (du (fx- hi lo))
+             ((s1 !i32-vec) (i32-vec-set so (fx+ n (fx- u u0)) (fx- q n))))
+        (if (fx<= du 1)
+          (let ((ok (or (fx= du 0) (not (fx= (i32-vec-ref adj lo) u)))))
+            (if ok (orient-rows-64k s1 off adj u0 (fx+ u 1) end-u n hi q) (i32-vec-make 0 0)))
+          (let* (((s2 !i32-vec) (orient-row-64k s1 off adj lo hi (fxor (fxshl du 40) (fxor (fxshl u 24) q))))
+                 (q1 (i32-vec-ref s2 (fx- (i32-vec-len s2) 1))))
+            (if (fx< q1 0) (i32-vec-make 0 0)
+              (orient-rows-64k s2 off adj u0 (fx+ u 1) end-u n hi q1)))))))
+
+  ;; Fused 9-param self-tail-recursive parallel triangle counter for vertex u (zero per-edge calls, zero cnt[n] traffic!).
+  (def- tri-u-par ((cnt !i32-vec) (sda &i32-vec) (seen &i32-vec) (st i64) (j i64) (hi i64)
+                   (p i64) (stop i64) (cvcu i64)) -> !i32-vec
+    (cond
+      ((fx< p stop)
+       (let ((w (i32-vec-ref sda p)))
+         (if (fx= (i32-vec-ref seen w) st)
+           (tri-u-par (i32-vec-set cnt w (fxand (fx+ 1 (i32-vec-ref cnt w)) 2147483647))
+             sda seen st j hi (fx+ p 1) stop (fx+ cvcu 1))
+           (tri-u-par cnt sda seen st j hi (fx+ p 1) stop cvcu))))
+      ((fx< j hi)
+       (let* ((v (i32-vec-ref sda j)) (vo (fx+ (i32-vec-len cnt) v))
+              (vp (i32-vec-ref sda vo)) (vs (i32-vec-ref sda (fx+ vo 1)))
+              (cv (fxand cvcu 33554431))
+              ((c1 !i32-vec) (if (fx= cv 0) cnt
+                               (let ((pv (i32-vec-ref sda (fx- j 1))))
+                                 (i32-vec-set cnt pv (fxand (fx+ cv (i32-vec-ref cnt pv)) 2147483647)))))
+              (cu1 (fx+ (fxshr cvcu 25) cv)))
+         (tri-u-par c1 sda seen st (fx+ j 1) hi vp vs (fxshl cu1 25))))
+      (t (let* ((cv (fxand cvcu 33554431))
+                ((c1 !i32-vec) (if (fx= cv 0) cnt
+                                 (let ((pv (i32-vec-ref sda (fx- j 1))))
+                                   (i32-vec-set cnt pv (fxand (fx+ cv (i32-vec-ref cnt pv)) 2147483647)))))
+                (cu1 (fx+ (fxshr cvcu 25) cv)))
+           (if (fx= cu1 0) c1
+             (let ((u (fx- st 1)))
+               (i32-vec-set c1 u (fxand (fx+ cu1 (i32-vec-ref c1 u)) 2147483647))))))))
+
+  ;; Marks forward neighbors sda[p..end) into private worker seen[0..n) with stamp st.
+  (def- mark-seen-par ((seen !i32-vec) (sda &i32-vec) (st i64) (p i64) (end i64)) -> !i32-vec
+    (if (fx>= p end) seen (mark-seen-par (i32-vec-set seen (i32-vec-ref sda p) st) sda st (fx+ p 1) end)))
+
+  ;; Counts triangles for vertex strip [u, end-u) over shared read-only sda using private seen and cnt (returns raw leaf cnt).
+  (def- tri-strip-loop ((sda i32-vec) (n i64) (u i64) (end-u i64) (lo i64) (seen !i32-vec) (cnt !i32-vec)) -> i32-vec
+    (if (fx>= u end-u) cnt
+      (let ((hi (i32-vec-ref sda (fx+ n (fx+ u 1)))))
+        (if (fx<= (fx- hi lo) 1)
+          (tri-strip-loop sda n (fx+ u 1) end-u hi seen cnt)
+          (let* ((st (fx+ u 1))
+                 ((s1 !i32-vec) (mark-seen-par seen sda st lo hi))
+                 ((c1 !i32-vec) (tri-u-par cnt sda s1 st lo hi 0 0 0)))
+            (tri-strip-loop sda n (fx+ u 1) end-u hi s1 c1))))))
+
+  ;; General strip orienter fallback for n > 65536; returns empty i32-vec on loop/duplicate.
+  (def- orient-strip-loop ((off i32-vec) (adj i32-vec) (u0 i64) (u i64) (end-u i64) (du i64) (p i64) (end i64)
+                           (q i64) (seen !i32-vec) (out !i32-vec)) -> i32-vec
+    (if (fx< p end)
+      (let ((v (i32-vec-ref adj p)) (st (fx+ u 1)))
+        (if (or (fx= v u) (fx= (i32-vec-ref seen v) st))
+          (i32-vec-make 0 0)
+          (let ((dv (fx- (i32-vec-ref off (fx+ v 1)) (i32-vec-ref off v)))
+                ((s1 !i32-vec) (i32-vec-set seen v st)))
+            (if (or (fx< du dv) (and (fx= du dv) (fx< u v)))
+              (orient-strip-loop off adj u0 u end-u du (fx+ p 1) end (fx+ q 1) s1 (i32-vec-set out q v))
+              (orient-strip-loop off adj u0 u end-u du (fx+ p 1) end q s1 out)))))
+      (let ((u1 (fx+ u 1)))
+        (if (fx>= u1 end-u)
+          (slice-i32 (i32-vec-make q 0) (i32-vec-set out (fx- end-u u0) q) 0 0 q)
+          (let* ((hi (i32-vec-ref off (fx+ u1 1))) (du1 (fx- hi end))
+                 ((o1 !i32-vec) (i32-vec-set out (fx- u1 u0) q)))
+            (orient-strip-loop off adj u0 u1 end-u du1 (if (fx<= du1 1) hi end) hi q seen o1))))))
+
+  ;; Checks if any orient strip returned empty error sentinel (loop or duplicate arc detected).
+  (def- orient-strips-ok? ((strips (vec i32-vec)) (k i64)) -> bool
+    (or (fx>= k (len strips))
+        (and (fx> (len (at strips k)) 0) (orient-strips-ok? strips (fx+ k 1)))))
+
+  ;; Copies shifted local-fo[0..cnt) from strip src into sda[n+u0 .. n+u0+cnt).
+  (def- copy-strip-fo ((sda !i32-vec) (src &i32-vec) (i i64) (cnt i64) (dst0 i64) (delta i64)) -> !i32-vec
+    (if (fx>= i cnt) sda
+      (copy-strip-fo (i32-vec-set sda (fx+ dst0 i) (fx+ (i32-vec-ref src i) delta)) src (fx+ i 1) cnt dst0 delta)))
+
+  ;; Copies local-fa[src0..src0+cnt) from strip src into sda[dst0..dst0+cnt).
+  (def- copy-strip-fa ((sda !i32-vec) (src &i32-vec) (i i64) (cnt i64) (src0 i64) (dst0 i64)) -> !i32-vec
+    (if (fx>= i cnt) sda
+      (copy-strip-fa (i32-vec-set sda (fx+ dst0 i) (i32-vec-ref src (fx+ src0 i))) src (fx+ i 1) cnt src0 dst0)))
+
+  ;; Assembles all oriented strips into flat sda = [unused(n) | fo(n+1) | fa(half)].
+  (def- assemble-sda ((sda !i32-vec) (ranges (vec (pair i64 i64))) (strips (vec i32-vec))
+                      (k i64) (n i64) (q i64)) -> !i32-vec
+    (if (fx>= k (len strips))
+      (i32-vec-set sda (fxshl n 1) q)
+      (let* ((rg (at ranges k)) (u0 (car rg)) (cnt (fx- (cdr rg) u0))
+             (st (at strips k)) (fa0 (fx+ cnt 1)) (flen (fx- (i32-vec-len st) fa0))
+             ((s1 !i32-vec) (copy-strip-fo sda st 0 cnt (fx+ n u0) (fx- q fa0)))
+             ((s2 !i32-vec) (copy-strip-fa s1 st 0 flen fa0 q)))
+        (assemble-sda s2 ranges strips (fx+ k 1) n (fx+ q flen)))))
+
+  ;; Models native allocator slab sizing (pow2 < 128 KiB, pow2 + 16 KiB LOS buckets up to 8 MiB, 2 MiB THP above).
+  (def- slab-bytes ((bytes i64)) -> i64
+    (let ((need (fx+ bytes 128)))
+      (cond ((fx<= bytes 0) 0)
+            ((fx<= need 131072) (fxshl 1 (fx- 64 (i64-clz (fx- need 1)))))
+            ((fx<= need 8404992) (fx+ (fxshl 1 (fx- 64 (i64-clz (fx- need 16385)))) 16384))
+            (t (fxand (fx+ need 2097151) -2097152)))))
+
+  ;; Builds oriented DAG sda in parallel via pmap-vec strips within <= 64 MiB live scratch (incl. slab rounding) and max-cells.
+  (def- orient-sda-par ((off i32-vec) (adj i32-vec) (n i64) (q0 i64) (half i64) (max-cells int)) -> !i32-vec
+    (let* ((m (len adj)) (mc (if (fixnump max-cells) max-cells 0))
+           (base-c (fx+ (fx+ q0 half) (fx+ n m)))
+           (cap-w (if (and (fx> n 0) (fx> mc base-c)) (fx/ (fx- mc base-c) (fx+ n 1)) 0))
+           (fixed-b (fx+ (slab-bytes (fxshl (fx+ q0 half) 2)) (fx+ (fxshl (fx+ n m) 3) 4096)))
+           (per-w (slab-bytes (fxshl n 2)))
+           (mem-w (if (and (fx> per-w 0) (fx< fixed-b 67108864)) (fx/ (fx- 67108864 fixed-b) per-w) 0))
+           (lim-w (if (fx< cap-w mem-w) cap-w mem-w)))
+      (if (and (fx>= m 262144) (fx>= n 4096) (fx>= lim-w 4))
+        (let* ((want (if (fx>= m 1048576) 16 8)) (nb (if (fx< want lim-w) want lim-w))
+               (ranges (make-nnz-ranges off n nb))
+               (fast64 (and (fx<= n 65536) (fx< (fx+ n (fx+ (fx/ m nb) n)) 16000000))))
+          (if (fx>= (len ranges) 4)
+            (let ((strips (pmap-vec
+                            (lambda ((rg (pair i64 i64))) -> i32-vec
+                              (let* ((u0 (car rg)) (u1 (cdr rg)) (cnt (fx- u1 u0))
+                                     (fa0 (fx+ cnt 1)) (lo0 (i32-vec-ref off u0))
+                                     (ecap (fx- (i32-vec-ref off u1) lo0)))
+                                (if (and fast64 (fx< (fx+ (fx+ n fa0) (fx+ ecap 1)) 16777215))
+                                  (orient-rows-64k (i32-vec-make (fx+ (fx+ n fa0) (fx+ ecap 1)) 0)
+                                    off adj u0 u0 u1 n lo0 (fx+ n fa0))
+                                  (orient-strip-loop off adj u0 (fx- u0 1) u1 0 lo0 lo0 fa0
+                                    (i32-vec-make n 0) (i32-vec-make (fx+ fa0 ecap) 0)))))
+                            ranges)))
+              (if (not (orient-strips-ok? strips 0))
+                (i32-vec-set (i32-vec-make (fx+ (fxshl n 1) 1) 0) (fxshl n 1) -1)
+                (assemble-sda (i32-vec-make (fx+ q0 half) 0) ranges strips 0 n q0)))
+            (orient-sda-loop off adj n -1 0 0 0 q0 (i32-vec-make (fx+ q0 half) 0))))
+        (orient-sda-loop off adj n -1 0 0 0 q0 (i32-vec-make (fx+ q0 half) 0)))))
+
+  ;; Folds all worker triangle count strips into dst in one single write pass (100% PWF, zero rt_b_i64_vec_ref!).
+  (def- merge-tri-strips-loop ((strips (vec i32-vec)) (ns i64) (i i64) (n i64) (k i64) (acc i64)
+                               (tot i64) (dst !i64-vec)) -> (values i64-vec i64)
+    (cond
+      ((fx>= i n) (values dst tot))
+      ((fx< k ns)
+       (merge-tri-strips-loop strips ns i n (fx+ k 1) (fx+ acc (i32-vec-ref (at strips k) i)) tot dst))
+      (t (merge-tri-strips-loop strips ns (fx+ i 1) n 0 0 (fx+ tot acc) (i64-vec-set dst i acc)))))
+
+  ;; Counts triangles sequentially over oriented DAG sda and widens per-vertex counts into i64-vec.
+  (def- count-triangles-seq ((sda !i32-vec) (n i64) (q0 i64)) -> (values i64-vec i64)
+    (widen-tri-sum (triangle-rows-sda sda n 0 q0 (i32-vec-make n 0)) (i64-vec-make n 0) 0 n 0))
+
+  ;; Counts triangles over oriented DAG sda via work-balanced pmap-vec within <= 64 MiB live scratch (incl. slab rounding).
+  (def- count-triangles-sda ((sda !i32-vec) (n i64) (q0 i64) (max-cells int)) -> (values i64-vec i64)
+    (let* ((half (fx- (i32-vec-ref sda (fxshl n 1)) q0)) (mc (if (fixnump max-cells) max-cells 0))
+           (base-c (fx+ (fx+ q0 half) (fx+ (fxshl n 2) 2)))
+           (cap-w (if (and (fx> n 0) (fx> mc base-c)) (fx/ (fx- mc base-c) (fxshl n 1)) 0))
+           (fixed-b (fx+ (slab-bytes (fxshl (fx+ q0 half) 2))
+                         (fx+ (slab-bytes (fxshl (fx+ n 1) 3)) (slab-bytes (fxshl n 3)))))
+           (per-w (fxshl (slab-bytes (fxshl n 2)) 1))
+           (mem-w (if (and (fx> per-w 0) (fx< fixed-b 67108864)) (fx/ (fx- 67108864 fixed-b) per-w) 0))
+           (lim-w (if (fx< cap-w mem-w) cap-w mem-w)))
+      (if (and (fx>= n 1024) (fx>= half 32768) (fx>= half (fxshl n 1)) (fx>= lim-w 4))
+        (let* ((wp (tri-work-prefix sda n 0 q0 0 (i64-vec-make (fx+ n 1) 0))) (tot-w (i64-vec-ref wp n))
+               (want (if (fx>= tot-w 2097152) 16 8)) (nb (if (fx< want lim-w) want lim-w))
+               (ranges (if (fx>= tot-w 524288) (make-work-ranges wp n nb) (vec))))
+          (if (fx>= (len ranges) 4)
+            (let* ((sda-ro sda)
+                   (strips (pmap-vec (lambda ((rg (pair i64 i64))) -> i32-vec
+                                       (let ((u0 (car rg)))
+                                         (tri-strip-loop sda-ro n u0 (cdr rg) (i32-vec-ref sda-ro (fx+ n u0))
+                                           (i32-vec-make n 0) (i32-vec-make n 0)))) ranges)))
+              (merge-tri-strips-loop strips (len strips) 0 n 0 0 0 (i64-vec-make n 0)))
+            (count-triangles-seq sda n q0)))
+        (count-triangles-seq sda n q0))))
+
+  ;; Pure sequential triangle-counting entrypoint (statically separated from pmap-vec for zero pool linkage).
   (def (graph-triangles a) ((raw a)) -> (r/Result Triangles str)
-    (if (not (graph-shape? raw))
-      (r/Err "graph: malformed CSR shape or limits")
+    (if (not (graph-shape? raw)) (r/Err "graph: malformed CSR shape or limits")
       (let (((g AnalyticsGraph) (narrow raw)))
-        (if (not (csr-header-ok? g))
-          (r/Err "graph: malformed CSR")
-          (let* ((off (graph-offsets g))
-                 (adj (graph-neighbors g))
-                 (w (graph-weights g))
-                 (mates (analyticsgraph-mates g))
-                 (n (fx- (len off) 1))
-                 (m (len adj))
-                 (both (graph-undirected? g)))
+        (if (not (csr-header-ok? g)) (r/Err "graph: malformed CSR")
+          (let* ((off (graph-offsets g)) (adj (graph-neighbors g)) (w (graph-weights g)) (mates (analyticsgraph-mates g))
+                 (n (fx- (len off) 1)) (m (len adj)) (both (graph-undirected? g)))
             (cond
               ((and both (fx= (len w) 0) (fx= (fxand m 1) 0))
-               (let ((chk (arcs-undir-unit-check off adj mates 0 0 0))
-                     (q0 (fx+ (fxshl n 1) 1)) (half (fxshr m 1)))
-                 (cond
-                   ((fx= chk 0) (r/Err "graph: malformed CSR"))
-                   ((fx= chk 2) (r/Err "graph: triangles require a simple undirected graph"))
-                   ((and (graph-simple? g) (fx>= n 2048) (fx<= n 16384) (fx<= (fx+ q0 half) 262140)
-                         (<= 278528 (graphanalyticslimits-max-cells (graph-limits g))))
-                    (let* (((sda !i32-vec) (orient-rows-16k (i32-vec-make 262144 0) off adj 0 n 0 q0))
-                           (qo (i32-vec-ref sda 262143)))
-                      (if (fx< qo 0)
-                        (r/Err "graph: triangles require a simple undirected graph")
-                        (let ((raw-cnt (triangle-rows-sda sda n 0 q0 (i32-vec-make n 0))))
-                          (bind ((cnt i64-vec) (tot i64)) (widen-tri-sum raw-cnt (i64-vec-make n 0) 0 n 0)
-                            (r/Ok (make-triangles (fx/ tot 3) cnt)))))))
-                   (t (triangles-checked g)))))
-              ((arcs-ok? off adj w mates n both) (triangles-checked g))
+               (let ((chk (arcs-undir-unit-check off adj mates 0 0 0)) (q0 (fx+ (fxshl n 1) 1)) (half (fxshr m 1)))
+                 (cond ((fx= chk 0) (r/Err "graph: malformed CSR"))
+                       ((fx= chk 2) (r/Err "graph: triangles require a simple undirected graph"))
+                       ((and (graph-simple? g) (fx>= n 2048) (fx<= n 16384) (fx<= (fx+ q0 half) 262140)
+                             (<= 278528 (graphanalyticslimits-max-cells (graph-limits g))))
+                        (let (((sda !i32-vec) (orient-rows-16k (i32-vec-make 262144 0) off adj 0 n 0 q0)))
+                          (if (fx< (i32-vec-ref sda 262143) 0) (r/Err "graph: triangles require a simple undirected graph")
+                            (bind ((cnt i64-vec) (tot i64)) (count-triangles-seq sda n q0) (r/Ok (make-triangles (fx/ tot 3) cnt))))))
+                       (t (triangles-checked-seq g)))))
+              ((arcs-ok? off adj w mates n both) (triangles-checked-seq g))
+              (t (r/Err "graph: malformed CSR"))))))))
+
+  ;; Parallel pmap-vec work-balanced triangle counts (100% bit-exact with graph-triangles across all worker counts).
+  (def (graph-triangles-par a) ((raw a)) -> (r/Result Triangles str)
+    (if (not (graph-shape? raw)) (r/Err "graph: malformed CSR shape or limits")
+      (let (((g AnalyticsGraph) (narrow raw)))
+        (if (not (csr-header-ok? g)) (r/Err "graph: malformed CSR")
+          (let* ((off (graph-offsets g)) (adj (graph-neighbors g)) (w (graph-weights g)) (mates (analyticsgraph-mates g))
+                 (n (fx- (len off) 1)) (m (len adj)) (both (graph-undirected? g)))
+            (cond
+              ((and both (fx= (len w) 0) (fx= (fxand m 1) 0))
+               (let ((chk (arcs-undir-unit-check-par off adj mates)) (q0 (fx+ (fxshl n 1) 1)) (half (fxshr m 1)))
+                 (cond ((fx= chk 0) (r/Err "graph: malformed CSR"))
+                       ((fx= chk 2) (r/Err "graph: triangles require a simple undirected graph"))
+                       ((and (graph-simple? g) (fx>= n 2048) (fx<= n 16384) (fx<= (fx+ q0 half) 262140)
+                             (<= 278528 (graphanalyticslimits-max-cells (graph-limits g))))
+                        (let (((sda !i32-vec) (orient-rows-16k (i32-vec-make 262144 0) off adj 0 n 0 q0)))
+                          (if (fx< (i32-vec-ref sda 262143) 0) (r/Err "graph: triangles require a simple undirected graph")
+                            (bind ((cnt i64-vec) (tot i64)) (count-triangles-sda sda n q0 (graphanalyticslimits-max-cells (graph-limits g)))
+                              (r/Ok (make-triangles (fx/ tot 3) cnt))))))
+                       (t (triangles-checked-par g)))))
+              ((arcs-ok? off adj w mates n both) (triangles-checked-par g))
               (t (r/Err "graph: malformed CSR"))))))))
 
   ;; Fallback fused per-vertex triangle counter for huge graphs (2n+1+m/2 > 33,554,432) with separate fo/fa buffers.
@@ -522,30 +828,41 @@
                  ((cnt1 !i32-vec) (tri-u-sep cnt off a s1 u lo hi 0 0 0 0)))
             (triangle-rows-sep off a n (fx+ u 1) hi s1 cnt1))))))
 
-  ;; Runs on the validated packed representation with flat orient-sda-loop + unpacked 3-arm tri-u-sda.
-  (def- triangles-checked ((g AnalyticsGraph)) -> (r/Result Triangles str)
+  ;; Fallback separate-buffer triangle solver for graphs exceeding the single-buffer 33.5M i32-vec ceiling.
+  (def- triangles-huge-sep ((off i32-vec) (a i32-vec) (n i64) (half i64)) -> (r/Result Triangles str)
+    (let ((hi0 (i32-vec-ref off 1)))
+      (bind ((fo i32-vec) (fa i32-vec))
+        (orient-simple-loop off a n 0 hi0 0 hi0 0 (i32-vec-make (len off) 0) (i32-vec-make (fx+ half 1) 0) (i32-vec-make n -1))
+        (if (fx< (i32-vec-ref fo n) 0) (r/Err "graph: triangles require a simple undirected graph")
+          (bind ((cnt i64-vec) (tot i64))
+            (widen-tri-sum (triangle-rows-sep fo fa n 0 0 (i32-vec-make n 0) (i32-vec-make n 0)) (i64-vec-make n 0) 0 n 0)
+            (r/Ok (make-triangles (fx/ tot 3) cnt)))))))
+
+  ;; Sequential validated triangle counting (zero pmap-vec reachability).
+  (def- triangles-checked-seq ((g AnalyticsGraph)) -> (r/Result Triangles str)
     (if (not (and (graph-undirected? g) (graph-simple? g)))
       (r/Err "graph: triangles require a simple undirected graph")
-      (let* ((off (graph-offsets g)) (a (graph-neighbors g)) (n (fx- (len off) 1)) (half (fxshr (len a) 1))
-             (q0 (fx+ (fxshl n 1) 1)))
-        (cond
-          ((fx= n 0) (r/Ok (make-triangles 0 (i64-vec-make 0 0))))
-          ((fx<= (fx+ q0 half) 33554432)
-           (let (((sda !i32-vec) (orient-sda-loop off a n -1 0 0 0 q0 (i32-vec-make (fx+ q0 half) 0))))
-             (if (fx< (i32-vec-ref sda (fxshl n 1)) 0)
-               (r/Err "graph: triangles require a simple undirected graph")
-               (let ((raw (triangle-rows-sda sda n 0 q0 (i32-vec-make n 0))))
-                 (bind ((cnt i64-vec) (tot i64)) (widen-tri-sum raw (i64-vec-make n 0) 0 n 0)
-                   (r/Ok (make-triangles (fx/ tot 3) cnt)))))))
-          (t (let ((hi0 (i32-vec-ref off 1)))
-               (bind ((fo i32-vec) (fa i32-vec))
-                 (orient-simple-loop off a n 0 hi0 0 hi0 0
-                   (i32-vec-make (len off) 0) (i32-vec-make (fx+ half 1) 0) (i32-vec-make n -1))
-                 (if (fx< (i32-vec-ref fo n) 0)
-                   (r/Err "graph: triangles require a simple undirected graph")
-                   (let ((raw (triangle-rows-sep fo fa n 0 0 (i32-vec-make n 0) (i32-vec-make n 0))))
-                     (bind ((cnt i64-vec) (tot i64)) (widen-tri-sum raw (i64-vec-make n 0) 0 n 0)
-                       (r/Ok (make-triangles (fx/ tot 3) cnt))))))))))))
+      (let* ((off (graph-offsets g)) (a (graph-neighbors g)) (n (fx- (len off) 1))
+             (half (fxshr (len a) 1)) (q0 (fx+ (fxshl n 1) 1)))
+        (cond ((fx= n 0) (r/Ok (make-triangles 0 (i64-vec-make 0 0))))
+              ((fx<= (fx+ q0 half) 33554432)
+               (let (((sda !i32-vec) (orient-sda-loop off a n -1 0 0 0 q0 (i32-vec-make (fx+ q0 half) 0))))
+                 (if (fx< (i32-vec-ref sda (fxshl n 1)) 0) (r/Err "graph: triangles require a simple undirected graph")
+                   (bind ((cnt i64-vec) (tot i64)) (count-triangles-seq sda n q0) (r/Ok (make-triangles (fx/ tot 3) cnt))))))
+              (t (triangles-huge-sep off a n half))))))
+
+  ;; Parallel validated triangle counting using work-balanced pmap-vec orient and counting.
+  (def- triangles-checked-par ((g AnalyticsGraph)) -> (r/Result Triangles str)
+    (if (not (and (graph-undirected? g) (graph-simple? g)))
+      (r/Err "graph: triangles require a simple undirected graph")
+      (let* ((off (graph-offsets g)) (a (graph-neighbors g)) (n (fx- (len off) 1))
+             (half (fxshr (len a) 1)) (q0 (fx+ (fxshl n 1) 1)) (mc (graphanalyticslimits-max-cells (graph-limits g))))
+        (cond ((fx= n 0) (r/Ok (make-triangles 0 (i64-vec-make 0 0))))
+              ((fx<= (fx+ q0 half) 33554432)
+               (let (((sda !i32-vec) (orient-sda-par off a n q0 half mc)))
+                 (if (fx< (i32-vec-ref sda (fxshl n 1)) 0) (r/Err "graph: triangles require a simple undirected graph")
+                   (bind ((cnt i64-vec) (tot i64)) (count-triangles-sda sda n q0 mc) (r/Ok (make-triangles (fx/ tot 3) cnt))))))
+              (t (triangles-huge-sep off a n half))))))
 
   ;; Computes local coefficients and the exact wedge denominator for transitivity.
   (def- cluster-rows ((off i32-vec) (cnt i64-vec) (n i64) (u i64) (wedges i64) (a !f64-vec)) -> (values f64-vec i64)
@@ -554,18 +871,23 @@
         (cluster-rows off cnt n (fx+ u 1) (fx+ wedges w)
           (put a u (if (fx= w 0) 0.0 (f64/ (f64 (i64-vec-ref cnt u)) (f64 w))))))))
 
-  ;; Returns the local coefficients and global transitivity, with zero for no wedges.
-  (def (graph-clustering a) ((raw a)) -> (r/Result Clustering str)
-    (match (graph-validate raw) ((r/Err e) (r/Err e)) ((r/Ok g) (clustering-checked g))))
+  ;; Converts validated triangle counts into local clustering coefficients and global transitivity.
+  (def- clustering-from-tri ((g AnalyticsGraph) (tri Triangles)) -> (r/Result Clustering str)
+    (let* ((off (graph-offsets g)) (n (fx- (len off) 1)))
+      (bind ((a f64-vec) (w i64)) (cluster-rows off (triangles-per-vertex tri) n 0 0 (f64-vec-make n 0.0))
+        (r/Ok (make-clustering a (if (fx= w 0) 0.0 (f64/ (f64 (* 3 (triangles-total tri))) (f64 w))))))))
 
-  ;; Runs on the validated packed representation without checking it again.
-  (def- clustering-checked ((g AnalyticsGraph)) -> (r/Result Clustering str)
-    (match (triangles-checked g)
+  ;; Returns the local coefficients and global transitivity, with zero for no wedges (pure sequential).
+  (def (graph-clustering a) ((raw a)) -> (r/Result Clustering str)
+    (match (graph-validate raw)
       ((r/Err e) (r/Err e))
-      ((r/Ok tri)
-       (let* ((off (graph-offsets g)) (n (fx- (len off) 1)))
-         (bind ((a f64-vec) (w i64)) (cluster-rows off (triangles-per-vertex tri) n 0 0 (f64-vec-make n 0.0))
-           (r/Ok (make-clustering a (if (fx= w 0) 0.0 (f64/ (f64 (* 3 (triangles-total tri))) (f64 w))))))))))
+      ((r/Ok g) (match (triangles-checked-seq g) ((r/Err e) (r/Err e)) ((r/Ok tri) (clustering-from-tri g tri))))))
+
+  ;; Parallel pmap-vec local clustering and global transitivity (100% bit-exact with graph-clustering).
+  (def (graph-clustering-par a) ((raw a)) -> (r/Result Clustering str)
+    (match (graph-triangles-par raw)
+      ((r/Err e) (r/Err e))
+      ((r/Ok tri) (clustering-from-tri (narrow raw) tri))))
 
   ;; Histograms degrees into packed ws = [deg | pos | vert | bin | meta], storing max-deg at ws[len-1].
   (def- core-hist-p ((ws !i32-vec) (off i32-vec) (u i64) (n i64) (b0 i64) (md i64)) -> !i32-vec
@@ -715,18 +1037,11 @@
 
   ;; Computes exact Batagelj-Zaversnik core numbers for simple undirected graphs.
   (def (graph-kcore a) ((raw a)) -> (r/Result i32-vec str)
-    (if (not (graph-shape? raw))
-      (r/Err "graph: malformed CSR shape or limits")
+    (if (not (graph-shape? raw)) (r/Err "graph: malformed CSR shape or limits")
       (let (((g AnalyticsGraph) (narrow raw)))
-        (if (not (csr-header-ok? g))
-          (r/Err "graph: malformed CSR")
-          (let* ((off (graph-offsets g))
-                 (adj (graph-neighbors g))
-                 (w (graph-weights g))
-                 (mates (analyticsgraph-mates g))
-                 (n (fx- (len off) 1))
-                 (m (len adj))
-                 (both (graph-undirected? g)))
+        (if (not (csr-header-ok? g)) (r/Err "graph: malformed CSR")
+          (let* ((off (graph-offsets g)) (adj (graph-neighbors g)) (w (graph-weights g))
+                 (mates (analyticsgraph-mates g)) (n (fx- (len off) 1)) (m (len adj)) (both (graph-undirected? g)))
             (cond
               ((and both (fx= (len w) 0) (graph-simple? g) (fx>= n 2048) (fx<= n 16384)
                     (fx= (fxand m 1) 0) (<= 65537 (graphanalyticslimits-max-cells (graph-limits g))))
@@ -735,10 +1050,8 @@
                    ((fx= chk 0) (r/Err "graph: malformed CSR"))
                    ((fx= chk 2) (r/Err "graph: cores require a simple undirected graph"))
                    (t (let (((ws !i32-vec) (simple-rows-16k (i32-vec-make 65537 0) off adj 0 n 0)))
-                        (if (fx< (i32-vec-ref ws 65536) 0)
-                          (r/Err "graph: cores require a simple undirected graph")
-                          (let* (((ws0 !i32-vec) (core-hist-p ws off 0 n 49152 0))
-                                 (md (i32-vec-ref ws0 65536))
+                        (if (fx< (i32-vec-ref ws 65536) 0) (r/Err "graph: cores require a simple undirected graph")
+                          (let* (((ws0 !i32-vec) (core-hist-p ws off 0 n 49152 0)) (md (i32-vec-ref ws0 65536))
                                  ((ws1 !i32-vec) (starts-at ws0 49152 0 (fx+ md 1) 0))
                                  ((ws2 !i32-vec) (restore-at (core-order-16k ws1 0 n) 49152 md)))
                             (r/Ok (peel-16k-loop ws2 off adj 0 n)))))))))
@@ -788,12 +1101,34 @@
       (internal-unit-row adj labels (fx+ p 1) end lu
         (if (fx= lu (i32-vec-ref labels (i32-vec-ref adj p))) (fx+ cnt 1) cnt))))
 
-  ;; Sums unweighted intra-community arcs across all rows.
-  (def- internal-unit ((off i32-vec) (adj i32-vec) (labels i32-vec) (u i64) (n i64) (lo i64) (cnt i64)) -> f64
-    (if (fx>= u n) (f64 cnt)
+  ;; Sums unweighted intra-community arcs across vertex range [u, end-u).
+  (def- internal-unit-range ((off i32-vec) (adj i32-vec) (labels i32-vec) (u i64) (end-u i64) (lo i64) (cnt i64)) -> i64
+    (if (fx>= u end-u) cnt
       (let ((hi (i32-vec-ref off (fx+ u 1))))
-        (internal-unit off adj labels (fx+ u 1) n hi
+        (internal-unit-range off adj labels (fx+ u 1) end-u hi
           (internal-unit-row adj labels lo hi (i32-vec-ref labels u) cnt)))))
+
+  ;; Sums a vector of exact integer strip counts.
+  (def- sum-i64-vec-boxed ((xs (vec i64)) (i i64) (acc i64)) -> i64
+    (if (fx>= i (len xs)) acc (sum-i64-vec-boxed xs (fx+ i 1) (fx+ acc (at xs i)))))
+
+  ;; Sums unweighted intra-community arcs across all rows (sequential).
+  (def- internal-unit ((off i32-vec) (adj i32-vec) (labels i32-vec) (u i64) (n i64) (lo i64) (cnt i64)) -> f64
+    (f64 (internal-unit-range off adj labels u n lo cnt)))
+
+  ;; Sums unweighted intra-community arcs across all rows using pmap-vec nnz-balanced strips when m >= 262,144.
+  (def- internal-unit-par ((off i32-vec) (adj i32-vec) (labels i32-vec) (n i64)) -> f64
+    (if (and (fx>= (len adj) 262144) (fx>= n 4096))
+      (let* ((nb (if (fx>= (len adj) 1048576) 16 8))
+             (ranges (make-nnz-ranges off n nb)))
+        (if (fx>= (len ranges) 4)
+          (f64 (sum-i64-vec-boxed
+                 (pmap-vec (lambda ((rg (pair i64 i64))) -> i64
+                             (internal-unit-range off adj labels (car rg) (cdr rg) (i32-vec-ref off (car rg)) 0))
+                           ranges)
+                 0 0))
+          (f64 (internal-unit-range off adj labels 0 n 0 0))))
+      (f64 (internal-unit-range off adj labels 0 n 0 0))))
 
   ;; Sums weighted intra-community arcs in one row in stored order.
   (def- internal-w-row ((adj i32-vec) (w f64-vec) (labels i32-vec) (lu i64) (p i64) (end i64) (s f64)) -> f64
@@ -820,6 +1155,26 @@
   ;; Recomputes Newman-Girvan modularity over the original arc sequence.
   (def (graph-modularity a) ((raw a) (labels i32-vec)) -> (r/Result f64 str)
     (match (graph-validate raw) ((r/Err e) (r/Err e)) ((r/Ok g) (modularity-checked g labels))))
+
+  ;; Parallel pmap-vec Newman-Girvan modularity (bit-exact with graph-modularity across all worker counts).
+  (def (graph-modularity-par a) ((raw a) (labels i32-vec)) -> (r/Result f64 str)
+    (if (not (graph-shape? raw)) (r/Err "graph: malformed CSR shape or limits")
+      (let (((g AnalyticsGraph) (narrow raw)))
+        (if (not (csr-header-ok? g)) (r/Err "graph: malformed CSR")
+          (let* ((off (graph-offsets g)) (adj (graph-neighbors g)) (w (graph-weights g))
+                 (mates (analyticsgraph-mates g)) (n (fx- (len off) 1)) (both (graph-undirected? g)))
+            (cond
+              ((and both (fx= (len w) 0))
+               (cond
+                 ((fx= (arcs-undir-unit-check-par off adj mates) 0) (r/Err "graph: malformed CSR"))
+                 ((not (and (fx= n (len labels)) (labels-ok? labels 0 n))) (r/Err "graph: invalid community labels"))
+                 ((fx= (len adj) 0) (r/Ok 0.0))
+                 (t (let* ((total (f64 (len adj)))
+                           (vol (volumes-unit off labels 0 n 0 total (f64-vec-make n 0.0)))
+                           (internal (internal-unit-par off adj labels n)))
+                      (r/Ok (f64- (f64/ internal total) (squares vol 0 n 0.0)))))))
+              ((arcs-ok? off adj w mates n both) (modularity-checked g labels))
+              (t (r/Err "graph: malformed CSR"))))))))
 
   ;; Scores an already checked graph using precomputed strengths and total strength.
   (def- modularity-with-strengths ((g AnalyticsGraph) (d f64-vec) (total f64) (labels i32-vec)) -> (r/Result f64 str)

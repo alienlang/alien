@@ -1,5 +1,6 @@
 ;;; Regression fixtures for spectral ordering, weighted sweeps, CSR validation and iteration budgets.
 (import result :as r)
+(import crypto :as crypto)
 (import query.graph_comm :as g)
 (import query.graph_cent :as c)
 (import query.graph_spectral :as s)
@@ -627,10 +628,617 @@
                  (check (reject (g/graph-triangles f-loop)) "forged simple=t self-loop at n=2048 rejected")
                  (check-m8-ties lim))))))))
 
+;; Deterministic 32-bit LCG for parallel scaling parity fixtures.
+(def- m9-rng ((st i64)) -> i64 (fxand (fx+ (fx* st 1664525) 1013904223) 4294967295))
+
+;; Bit-exact IEEE-754 comparison of two f64-vecs.
+(def- eq-f64v-bits ((a f64-vec) (b f64-vec) (i i64)) -> bool
+  (and (fx= (len a) (len b))
+       (or (fx>= i (len a))
+           (and (= (f64->bits (f64-vec-ref a i)) (f64->bits (f64-vec-ref b i)))
+                (eq-f64v-bits a b (fx+ i 1))))))
+
+;; Exact comparison of two i64-vecs.
+(def- eq-i64v ((a i64-vec) (b i64-vec) (i i64)) -> bool
+  (and (fx= (len a) (len b))
+       (or (fx>= i (len a))
+           (and (fx= (i64-vec-ref a i) (i64-vec-ref b i)) (eq-i64v a b (fx+ i 1))))))
+
+;; Builds a seeded directed or undirected ER graph with optional weights and dangling vertices.
+(def- m9-fill-er ((us !i32-vec) (vs !i32-vec) (ws !f64-vec) (n i64) (lim i64) (m i64)
+                  (weighted bool) (st i64) (i i64)) -> (values i32-vec i32-vec f64-vec)
+  (if (fx>= i m) (values us vs ws)
+    (let* ((s1 (m9-rng st)) (u (fxmod (fxshr s1 7) lim))
+           (s2 (m9-rng s1)) (v0 (fxmod (fxshr s2 7) n))
+           (v (if (fx= v0 u) (fxmod (fx+ u 1) n) v0))
+           (s3 (if weighted (m9-rng s2) s2))
+           ((ws1 !f64-vec) (if weighted (f64-vec-set ws i (f64+ 1.0 (f64 (fxmod (fxshr s3 11) 7)))) ws)))
+      (m9-fill-er (i32-vec-set us i u) (i32-vec-set vs i v) ws1 n lim m weighted s3 (fx+ i 1)))))
+
+;; Builds a validated AnalyticsGraph with ER topology.
+(def- m9-er ((n i64) (m i64) (both bool) (weighted bool) (seed i64) (dang i64)
+             (lim g/GraphAnalyticsLimits)) -> g/AnalyticsGraph
+  (bind ((us i32-vec) (vs i32-vec) (ws f64-vec))
+    (m9-fill-er (i32-vec-make m 0) (i32-vec-make m 0) (f64-vec-make (if weighted m 0) 0.0)
+      n (fx- n dang) m weighted seed 0)
+    (ok (g/graph-build n us vs ws both lim))))
+
+;; Builds a guaranteed-simple undirected block-ring SBM graph with rich triangles.
+(def- m9-fill-sbm ((us !i32-vec) (vs !i32-vec) (n i64) (bsize i64) (r-in i64) (u i64) (d i64) (idx i64))
+  -> (values i32-vec i32-vec)
+  (cond
+    ((fx>= u n) (values us vs))
+    ((fx> d r-in) (m9-fill-sbm us vs n bsize r-in (fx+ u 1) 1 idx))
+    (t (let* ((base (fx* (fx/ u bsize) bsize)) (j (fx- u base))
+              (v (fx+ base (fxmod (fx+ j d) bsize))))
+         (m9-fill-sbm (i32-vec-set us idx u) (i32-vec-set vs idx v) n bsize r-in u (fx+ d 1) (fx+ idx 1))))))
+
+;; Builds a simple undirected SBM graph with n vertices, blocks blocks, and r-in chords per vertex.
+(def- m9-simple-sbm ((n i64) (blocks i64) (r-in i64) (lim g/GraphAnalyticsLimits)) -> g/AnalyticsGraph
+  (let ((bsize (fx/ n blocks)) (m (fx* n r-in)))
+    (bind ((us i32-vec) (vs i32-vec))
+      (m9-fill-sbm (i32-vec-make m 0) (i32-vec-make m 0) n bsize r-in 0 1 0)
+      (ok (g/graph-build n us vs (f64-vec-make 0 0.0) t lim)))))
+
+;; Fills source endpoints for the guaranteed-simple skewed hub graph (6-GP zero-fallback loop).
+(def- m9-fill-skew-u ((out !i32-vec) (n i64) (hubs i64) (h i64) (u i64) (idx i64)) -> i32-vec
+  (cond
+    ((fx>= h hubs) out)
+    ((fx>= u n) (m9-fill-skew-u out n hubs (fx+ h 1) (fx+ h 2) idx))
+    ((or (fx< u hubs) (fx= (fxmod u (fx+ h 1)) 0))
+     (m9-fill-skew-u (i32-vec-set out idx h) n hubs h (fx+ u 1) (fx+ idx 1)))
+    (t (m9-fill-skew-u out n hubs h (fx+ u 1) idx))))
+
+;; Fills destination endpoints for the guaranteed-simple skewed hub graph (6-GP zero-fallback loop).
+(def- m9-fill-skew-v ((out !i32-vec) (n i64) (hubs i64) (h i64) (u i64) (idx i64)) -> i32-vec
+  (cond
+    ((fx>= h hubs) out)
+    ((fx>= u n) (m9-fill-skew-v out n hubs (fx+ h 1) (fx+ h 2) idx))
+    ((or (fx< u hubs) (fx= (fxmod u (fx+ h 1)) 0))
+     (m9-fill-skew-v (i32-vec-set out idx u) n hubs h (fx+ u 1) (fx+ idx 1)))
+    (t (m9-fill-skew-v out n hubs h (fx+ u 1) idx))))
+
+;; Counts edges in the skewed hub fixture.
+(def- m9-count-skew ((n i64) (hubs i64) (h i64) (u i64) (acc i64)) -> i64
+  (cond
+    ((fx>= h hubs) acc)
+    ((fx>= u n) (m9-count-skew n hubs (fx+ h 1) (fx+ h 2) acc))
+    (t (m9-count-skew n hubs h (fx+ u 1) (if (or (fx< u hubs) (fx= (fxmod u (fx+ h 1)) 0)) (fx+ acc 1) acc)))))
+
+;; Constructs a guaranteed-simple skewed hub graph (exercises work-balanced triangle strips).
+(def- m9-skewed ((n i64) (hubs i64) (lim g/GraphAnalyticsLimits)) -> g/AnalyticsGraph
+  (let* ((m (m9-count-skew n hubs 0 1 0))
+         (us (m9-fill-skew-u (i32-vec-make m 0) n hubs 0 1 0))
+         (vs (m9-fill-skew-v (i32-vec-make m 0) n hubs 0 1 0)))
+    (ok (g/graph-build n us vs (f64-vec-make 0 0.0) t lim))))
+
+;; Verifies an Err result carries the exact expected error message string.
+(def- (reject-msg a) ((p (r/Result a str)) (want str)) -> bool
+  (match p ((r/Err e) (equal e want)) ((r/Ok _) nil)))
+
+;; Builds a weighted diamond chain (sigma = 2^layers at merge) for weighted multiplicity sentinel tests.
+(def- diamond-w-graph ((layers i64)) -> g/AnalyticsGraph
+  (let* ((merge (fx+ (fxshl layers 1) 1)) (n (fx+ merge 1))
+         (e1 (fx+ 2 (fx* 4 (fx- layers 1)))) (m (fx+ e1 2))
+         (la (fx- merge 2)) (lb (fx- merge 1))
+         ((u0 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-make m 0) 0 0) 1 0))
+         ((u1 !i32-vec) (fill-diamond-u 1 layers 2 u0))
+         (uf (i32-vec-set (i32-vec-set u1 e1 la) (fx+ e1 1) lb))
+         ((v0 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-make m 0) 0 1) 1 2))
+         ((v1 !i32-vec) (fill-diamond-v 1 layers 2 v0))
+         (vf (i32-vec-set (i32-vec-set v1 e1 merge) (fx+ e1 1) merge)))
+    (ok (g/graph-build n uf vf (f64-vec-make m 1.0) nil (g/graph-default-limits)))))
+
+;; Fills a directed d-regular circulant graph (u -> (u+step) mod n for step=1..d).
+(def- m9-fill-reg-u ((out !i32-vec) (n i64) (d i64) (u i64) (k i64)) -> i32-vec
+  (if (fx>= u n) out
+    (m9-fill-reg-u (fill-reg-u-row out u 0 d k) n d (fx+ u 1) (fx+ k d))))
+
+;; Fills d copies of vertex u into out[k..k+d).
+(def- fill-reg-u-row ((out !i32-vec) (u i64) (s i64) (d i64) (k i64)) -> !i32-vec
+  (if (fx>= s d) out (fill-reg-u-row (i32-vec-set out (fx+ k s) u) u (fx+ s 1) d k)))
+
+;; Fills destination endpoints for a directed d-regular circulant graph.
+(def- m9-fill-reg-v ((out !i32-vec) (n i64) (d i64) (u i64) (k i64)) -> i32-vec
+  (if (fx>= u n) out
+    (m9-fill-reg-v (fill-reg-v-row out n u 1 d k) n d (fx+ u 1) (fx+ k d))))
+
+;; Fills destinations (u+s) mod n for s=1..d into out[k..k+d).
+(def- fill-reg-v-row ((out !i32-vec) (n i64) (u i64) (s i64) (d i64) (k i64)) -> !i32-vec
+  (if (fx> s d) out (fill-reg-v-row (i32-vec-set out (fx+ k (fx- s 1)) (fxmod (fx+ u s) n)) n u (fx+ s 1) d k)))
+
+;; Builds a directed d-regular circulant graph (tests 8-regular pull gate and 1-iter regular HITS).
+(def- m9-reg-dir ((n i64) (d i64) (lim g/GraphAnalyticsLimits)) -> g/AnalyticsGraph
+  (let* ((m (fx* n d)) (us (m9-fill-reg-u (i32-vec-make m 0) n d 0 0)) (vs (m9-fill-reg-v (i32-vec-make m 0) n d 0 0)))
+    (ok (g/graph-build n us vs (f64-vec-make 0 0.0) nil lim))))
+
+;; Builds a directed inbound star (1..m -> 0) for degenerate-transpose HITS-par checks.
+(def- m9-fill-in-star ((i i64) (m i64) (us !i32-vec) (vs !i32-vec)) -> (values i32-vec i32-vec)
+  (if (fx>= i m) (values us vs)
+    (m9-fill-in-star (fx+ i 1) m (i32-vec-set us i (fx+ i 1)) (i32-vec-set vs i 0))))
+
+;; Builds 16 disjoint csz-vertex cycles on n vertices (n=4096, k=16 -> n*k=65536 crosses parallel Lloyd threshold).
+(def- m9-fill-comp ((i i64) (n i64) (csz i64) (us !i32-vec) (vs !i32-vec)) -> (values i32-vec i32-vec)
+  (if (fx>= i n) (values us vs)
+    (let* ((base (fx* (fx/ i csz) csz)) (v (fx+ base (fxmod (fx+ (fx- i base) 1) csz))))
+      (m9-fill-comp (fx+ i 1) n csz (i32-vec-set us i i) (i32-vec-set vs i v)))))
+
+;; Builds a cloned i32-vec with one index overwritten for forged large-CSR corruption tests.
+(def- copy-i32-patch ((src i32-vec) (i i64) (n i64) (idx i64) (val i64) (dst !i32-vec)) -> i32-vec
+  (if (fx>= i n) dst
+    (copy-i32-patch src (fx+ i 1) n idx val (i32-vec-set dst i (if (fx= i idx) val (i32-vec-ref src i))))))
+
+;; Builds a 2-block expander SBM with clean spectral gap for parallel spectral parity checks.
+(def- m9-fill-exp ((us !i32-vec) (vs !i32-vec) (n i64) (m i64) (st i64) (i i64)) -> (values i32-vec i32-vec)
+  (if (fx>= i m) (values us vs)
+    (let* ((half (fxshr n 1)) (s1 (m9-rng st)) (u (fxmod (fxshr s1 7) n))
+           (s2 (m9-rng s1)) (same (fx< (fxmod (fxshr s2 11) 100) 96))
+           (s3 (m9-rng s2)) (v0 (if same (fx+ (if (fx< u half) 0 half) (fxmod (fxshr s3 7) half))
+                                  (fxmod (fxshr s3 7) n)))
+           (v (if (fx= v0 u) (fxmod (fx+ u 1) n) v0)))
+      (m9-fill-exp (i32-vec-set us i u) (i32-vec-set vs i v) n m s3 (fx+ i 1)))))
+
+;; Builds a validated 2-block expander SBM graph.
+(def- m9-exp-sbm ((n i64) (m i64) (seed i64) (lim g/GraphAnalyticsLimits)) -> g/AnalyticsGraph
+  (bind ((us i32-vec) (vs i32-vec))
+    (m9-fill-exp (i32-vec-make m 0) (i32-vec-make m 0) n m seed 0)
+    (ok (g/graph-build n us vs (f64-vec-make 0 0.0) t lim))))
+
+;; Builds a non-uniform positive preference vector for PPR parity checks.
+(def- m9-pref ((n i64) (i i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= i n) out (m9-pref n (fx+ i 1) (f64-vec-set out i (f64+ 1.0 (f64 (fxmod i 11)))))))
+
+;; Builds deterministic community labels [0..k) for modularity parity checks.
+(def- m9-labels ((n i64) (k i64) (i i64) (out !i32-vec)) -> i32-vec
+  (if (fx>= i n) out (m9-labels n k (fx+ i 1) (i32-vec-set out i (fxmod i k)))))
+
+;; Checks bit-exact parity of graph-triangles-par, graph-clustering-par, and graph-modularity-par.
+(def- check-m9-comm ((lim g/GraphAnalyticsLimits)) -> bool
+  (let* ((gsbm (m9-simple-sbm 4096 16 18 lim))
+         (gskew (m9-skewed 4096 64 lim))
+         (gempty (ok (g/graph-build 0 (i32-vec-make 0 0) (i32-vec-make 0 0) (f64-vec-make 0 0.0) t lim)))
+         (gtight (m9-simple-sbm 2048 8 10 (ok (g/graph-analytics-limits 4096 100000 16384))))
+         (t1 (ok (g/graph-triangles gsbm))) (t1p (ok (g/graph-triangles-par gsbm)))
+         (t2 (ok (g/graph-triangles gskew))) (t2p (ok (g/graph-triangles-par gskew)))
+         (te (ok (g/graph-triangles gempty))) (tep (ok (g/graph-triangles-par gempty)))
+         (tt (ok (g/graph-triangles gtight))) (ttp (ok (g/graph-triangles-par gtight)))
+         (c1 (ok (g/graph-clustering gsbm))) (c1p (ok (g/graph-clustering-par gsbm)))
+         (lbs (m9-labels 4096 16 0 (i32-vec-make 4096 0)))
+         (m1 (ok (g/graph-modularity gsbm lbs))) (m1p (ok (g/graph-modularity-par gsbm lbs)))
+         (bad (car (parse-lisp "#(__struct_query.graph_comm/analyticsgraph 1)"))))
+    (and (check (= (g/triangles-total t1) (g/triangles-total t1p)) "SBM triangles-par total")
+         (check (eq-i64v (g/triangles-per-vertex t1) (g/triangles-per-vertex t1p) 0) "SBM triangles-par per-vertex")
+         (check (= (g/triangles-total t2) (g/triangles-total t2p)) "skewed triangles-par total")
+         (check (eq-i64v (g/triangles-per-vertex t2) (g/triangles-per-vertex t2p) 0) "skewed triangles-par per-vertex")
+         (check (= (g/triangles-total te) (g/triangles-total tep)) "empty triangles-par")
+         (check (eq-i64v (g/triangles-per-vertex tt) (g/triangles-per-vertex ttp) 0) "tight max-cells triangles-par")
+         (check (eq-f64v-bits (g/clustering-local c1) (g/clustering-local c1p) 0) "clustering-par local bits")
+         (check (= (f64->bits (g/clustering-transitivity c1)) (f64->bits (g/clustering-transitivity c1p))) "clustering-par transitivity bits")
+         (check (= (f64->bits m1) (f64->bits m1p)) "modularity-par bits")
+         (check (reject (g/graph-triangles-par bad)) "triangles-par rejects malformed CSR")
+         (check (reject (g/graph-clustering-par bad)) "clustering-par rejects malformed CSR")
+         (check (reject (g/graph-modularity-par bad lbs)) "modularity-par rejects malformed CSR"))))
+
+;; Checks bit-exact parity of graph-pagerank-par, graph-ppr-par, graph-hits-par, and Brandes/closeness workers.
+(def- check-m9-cent ((lim g/GraphAnalyticsLimits)) -> bool
+  (let* ((gtile (m9-er 10240 81920 nil nil 11 32 lim))
+         (gpull (m9-er 4096 73728 nil nil 22 16 lim))
+         (gw (m9-er 4096 73728 nil t 33 16 lim))
+         (p10 (m9-pref 10240 0 (f64-vec-make 10240 0.0)))
+         (p4 (m9-pref 4096 0 (f64-vec-make 4096 0.0)))
+         (pr1 (ok (c/graph-pagerank gtile 0.85 1e-10 500))) (pr1p (ok (c/graph-pagerank-par gtile 0.85 1e-10 500)))
+         (pr2 (ok (c/graph-pagerank gpull 0.85 1e-10 500))) (pr2p (ok (c/graph-pagerank-par gpull 0.85 1e-10 500)))
+         (pr3 (ok (c/graph-pagerank gw 0.85 1e-10 500))) (pr3p (ok (c/graph-pagerank-par gw 0.85 1e-10 500)))
+         (pp1 (ok (c/graph-ppr gtile p10 0.85 1e-10 500))) (pp1p (ok (c/graph-ppr-par gtile p10 0.85 1e-10 500)))
+         (pp2 (ok (c/graph-ppr gw p4 0.85 1e-10 500))) (pp2p (ok (c/graph-ppr-par gw p4 0.85 1e-10 500)))
+         (h1 (ok (c/graph-hits gpull 1e-8 200))) (h1p (ok (c/graph-hits-par gpull 1e-8 200)))
+         (h2 (ok (c/graph-hits gw 1e-8 200))) (h2p (ok (c/graph-hits-par gw 1e-8 200)))
+         (gbu (m9-er 192 768 t nil 44 0 lim))
+         (gbd (m9-er 160 640 nil nil 55 0 lim))
+         (gbw (m9-er 64 256 t t 66 0 lim))
+         (bu1 (ok (c/graph-betweenness gbu nil 1))) (bu16 (ok (c/graph-betweenness gbu nil 16)))
+         (bd1 (ok (c/graph-betweenness gbd nil 1))) (bd16 (ok (c/graph-betweenness gbd nil 16)))
+         (bw1 (ok (c/graph-betweenness gbw t 1))) (bw16 (ok (c/graph-betweenness gbw t 16)))
+         (cu1 (ok (c/graph-closeness gbu nil 1))) (cu16 (ok (c/graph-closeness gbu nil 16)))
+         (cw1 (ok (c/graph-closeness gbw t 1))) (cw16 (ok (c/graph-closeness gbw t 16)))
+         ;; Weighted error-sentinel parity: strict distance ordering lost (1e17 + 1.0 == 1e17) on workers=1 and workers=8.
+         (gerr (weighted 3 '(0 1) '(1 2) '(1e17 1.0) nil))
+         (bad (car (parse-lisp "#(__struct_query.graph_comm/analyticsgraph 1)"))))
+    (and (check (eq-f64v-bits (c/ranking-scores pr1) (c/ranking-scores pr1p) 0) "tiled pagerank-par bits")
+         (check (eq-f64v-bits (c/ranking-scores pr2) (c/ranking-scores pr2p) 0) "pull pagerank-par bits")
+         (check (eq-f64v-bits (c/ranking-scores pr3) (c/ranking-scores pr3p) 0) "weighted pagerank-par bits")
+         (check (eq-f64v-bits (c/ranking-scores pp1) (c/ranking-scores pp1p) 0) "tiled ppr-par bits")
+         (check (eq-f64v-bits (c/ranking-scores pp2) (c/ranking-scores pp2p) 0) "weighted ppr-par bits")
+         (check (and (> (c/hits-iterations h1p) 1) (= (c/hits-iterations h1) (c/hits-iterations h1p))
+                     (eq-f64v-bits (c/hits-hubs h1) (c/hits-hubs h1p) 0)) "unweighted hits-par hubs bits + iter>1")
+         (check (eq-f64v-bits (c/hits-authorities h1) (c/hits-authorities h1p) 0) "unweighted hits-par auth bits")
+         (check (eq-f64v-bits (c/hits-hubs h2) (c/hits-hubs h2p) 0) "weighted hits-par hubs bits")
+         (check (eq-f64v-bits (c/hits-authorities h2) (c/hits-authorities h2p) 0) "weighted hits-par auth bits")
+         (check (eq-f64v-bits bu1 bu16 0) "bp56 betweenness 1c == 16c bits")
+         (check (eq-f64v-bits bd1 bd16 0) "directed DAG betweenness 1c == 16c bits")
+         (check (eq-f64v-bits bw1 bw16 0) "weighted betweenness 1c == 16c bits")
+         (check (eq-f64v-bits (c/closeness-harmonic cu1) (c/closeness-harmonic cu16) 0) "unweighted closeness 1c == 16c bits")
+         (check (eq-f64v-bits (c/closeness-classic cw1) (c/closeness-classic cw16) 0) "weighted classic closeness 1c == 16c bits")
+         (check (eq-f64v-bits (c/closeness-harmonic cw1) (c/closeness-harmonic cw16) 0) "weighted harmonic closeness 1c == 16c bits")
+         (check (and (reject (c/graph-betweenness gerr t 1)) (reject (c/graph-betweenness gerr t 8))
+                     (reject (c/graph-closeness gerr t 1)) (reject (c/graph-closeness gerr t 8)))
+           "weighted error sentinels match 1c == 8c")
+         (check (and (reject (c/graph-pagerank-par bad 0.85 1e-10 100))
+                     (reject (c/graph-ppr-par bad p4 0.85 1e-10 100))
+                     (reject (c/graph-hits-par bad 1e-8 100)))
+           "cent-par APIs reject malformed CSR"))))
+
+;; Checks bit-exact parity of graph-fiedler-par, graph-sweep-cut-par, and graph-spectral-cluster-par.
+(def- check-m9-spec ((lim g/GraphAnalyticsLimits)) -> bool
+  (let* ((gsp (m9-exp-sbm 2048 40000 77 lim))
+         (f1 (ok (s/graph-fiedler gsp 1e-6 500))) (f1p (ok (s/graph-fiedler-par gsp 1e-6 500)))
+         (c1 (ok (s/graph-sweep-cut gsp 1e-6 500))) (c1p (ok (s/graph-sweep-cut-par gsp 1e-6 500)))
+         (s1 (ok (s/graph-spectral-cluster gsp 2 1e-6 500 7)))
+         (s1p (ok (s/graph-spectral-cluster-par gsp 2 1e-6 500 7)))
+         (bad (car (parse-lisp "#(__struct_query.graph_comm/analyticsgraph 1)"))))
+    (and (check (= (f64->bits (s/fiedler-value f1)) (f64->bits (s/fiedler-value f1p))) "fiedler-par value bits")
+         (check (eq-f64v-bits (s/fiedler-vector f1) (s/fiedler-vector f1p) 0) "fiedler-par vector bits")
+         (check (eq-i32v (s/cut-labels c1) (s/cut-labels c1p) 0) "sweep-cut-par labels")
+         (check (= (f64->bits (s/cut-conductance c1)) (f64->bits (s/cut-conductance c1p))) "sweep-cut-par conductance bits")
+         (check (eq-i32v (s/spectral-labels s1) (s/spectral-labels s1p) 0) "spectral-cluster-par labels")
+         (check (eq-f64v-bits (s/spectral-eigenvalues s1) (s/spectral-eigenvalues s1p) 0) "spectral-cluster-par eigenvalues bits")
+         (check (and (reject (s/graph-fiedler-par bad 1e-6 100))
+                     (reject (s/graph-sweep-cut-par bad 1e-6 100))
+                     (reject (s/graph-spectral-cluster-par bad 2 1e-6 100 0)))
+           "spectral-par APIs reject malformed CSR"))))
+
+;; Threshold-crossing checks for >= 262,144 arcs (orient-rows-64k, orient-strip-loop, assemble-sda, par CSR validator, par modularity).
+(def- check-m9-comm-thresh ((lim g/GraphAnalyticsLimits)) -> bool
+  (let* (;; n=20,480 (> 16,384, <= 65,536), m=286,720 >= 262,144 -> crosses orient-rows-64k tie-break & par CSR validator!
+         (g64lo (m9-simple-sbm 20480 64 7 lim))
+         ;; n=65,600 (> 65,536), m=262,400 >= 262,144 -> crosses orient-strip-loop & assemble-sda!
+         (g64hi (m9-simple-sbm 65600 100 2 lim))
+         (tlo (ok (g/graph-triangles g64lo))) (tlop (ok (g/graph-triangles-par g64lo)))
+         (thi (ok (g/graph-triangles g64hi))) (thip (ok (g/graph-triangles-par g64hi)))
+         (chi (ok (g/graph-clustering g64hi))) (chip (ok (g/graph-clustering-par g64hi)))
+         ;; Labels with matching endpoints in the last strip (20478, 20479) plus varied strips to kill last-strip mutants.
+         (lbs8 (i32-vec-set (i32-vec-set (m9-labels 20480 32 0 (i32-vec-make 20480 0)) 20478 7) 20479 7))
+         (mq (ok (g/graph-modularity g64lo lbs8))) (mqp (ok (g/graph-modularity-par g64lo lbs8)))
+         ;; Large malformed CSR crossing parallel CSR validator (>= 262,144 arcs): corrupted mate in last strip + bad adj in mid strip.
+         (m8 (len (g/graph-neighbors g64lo)))
+         (bad-mate-hi (forged-graph (vec '__struct_query.graph_comm/analyticsgraph 20480
+                                      (raw-field g64lo 2) (raw-field g64lo 3) (raw-field g64lo 4) t t lim
+                                      (copy-i32-patch (raw-field g64lo 8) 0 m8 (fx- m8 1) 0 (i32-vec-make m8 0)))))
+         (bad-adj-mid (forged-graph (vec '__struct_query.graph_comm/analyticsgraph 20480
+                                      (raw-field g64lo 2)
+                                      (copy-i32-patch (raw-field g64lo 3) 0 m8 (fxshr m8 1) -1 (i32-vec-make m8 0))
+                                      (raw-field g64lo 4) t t lim (raw-field g64lo 8))))
+         ;; Forged simple=t duplicate edge at n=20,480, m >= 262,144 to exercise orient-rows-64k duplicate rejection.
+         (gdup-raw (bind ((su i32-vec) (sv i32-vec))
+                     (m9-fill-sbm (i32-vec-make 143360 0) (i32-vec-make 143360 0) 20480 320 7 0 1 0)
+                     (ok (g/graph-build 20480
+                           (fill-copy-prefix su 0 143360 (i32-vec-set (i32-vec-make 143361 0) 143360 10240))
+                           (fill-copy-prefix sv 0 143360 (i32-vec-set (i32-vec-make 143361 1) 143360 10241))
+                           (f64-vec-make 0 0.0) t lim))))
+         (fdup-big (forged-graph (vec '__struct_query.graph_comm/analyticsgraph 20480
+                                   (raw-field gdup-raw 2) (raw-field gdup-raw 3) (raw-field gdup-raw 4) t t lim (raw-field gdup-raw 8)))))
+    (and (check (= (g/triangles-total tlo) (g/triangles-total tlop)) "262k n<64k orient-rows-64k total")
+         (check (eq-i64v (g/triangles-per-vertex tlo) (g/triangles-per-vertex tlop) 0) "262k n<64k orient-rows-64k per-vertex")
+         (check (and (= (g/triangles-total thi) 65600) (= (g/triangles-total thi) (g/triangles-total thip))) "262k n>64k orient-strip total")
+         (check (eq-i64v (g/triangles-per-vertex thi) (g/triangles-per-vertex thip) 0) "262k n>64k assemble-sda per-vertex")
+         (check (eq-f64v-bits (g/clustering-local chi) (g/clustering-local chip) 0) "262k n>64k clustering-par bits")
+         (check (= (f64->bits mq) (f64->bits mqp)) "262k modularity-par last-strip bits")
+         (check (reject-msg (g/graph-triangles-par bad-mate-hi) "graph: malformed CSR") "262k par CSR validator rejects last-strip bad mate")
+         (check (reject-msg (g/graph-clustering-par bad-mate-hi) "graph: malformed CSR") "262k clustering-par rejects last-strip bad mate")
+         (check (reject-msg (g/graph-modularity-par bad-mate-hi lbs8) "graph: malformed CSR") "262k modularity-par rejects last-strip bad mate")
+         (check (reject-msg (g/graph-triangles-par bad-adj-mid) "graph: malformed CSR") "262k par CSR validator rejects mid-strip bad adj")
+         (check (reject-msg (g/graph-modularity-par bad-adj-mid lbs8) "graph: malformed CSR") "262k modularity-par rejects mid-strip bad adj")
+         (check (reject-msg (g/graph-triangles-par fdup-big) "graph: triangles require a simple undirected graph")
+           "262k orient-rows-64k rejects forged duplicate"))))
+
+;; Threshold-crossing checks for tiled PageRank/PPR (>= 8 tiles), unit PPR pull, 8-reg pull gate, HITS-par 1-iter/star,
+;; > 64 sources/worker Brandes, both exact weighted sentinel messages, sparse weighted Brandes, and parallel Lloyd (n=4096).
+(def- check-m9-cent-spec-thresh ((lim g/GraphAnalyticsLimits)) -> bool
+  (let* (;; n=16,384 (> 14,336 -> 8 tiles >= 8), odd m=98,305 -> exercises rank-tile-strip-tail! and scaled-offset!
+         (gtile16 (m9-er 16384 98305 nil nil 19 32 lim))
+         (p16 (m9-pref 16384 0 (f64-vec-make 16384 0.0)))
+         (pr16 (ok (c/graph-pagerank gtile16 0.85 1e-10 500)))
+         (pr16p (ok (c/graph-pagerank-par gtile16 0.85 1e-10 500)))
+         (pp16 (ok (c/graph-ppr gtile16 p16 0.85 1e-10 500)))
+         (pp16p (ok (c/graph-ppr-par gtile16 p16 0.85 1e-10 500)))
+         ;; Unit PPR pull row (n=4096 < 10000, m=73728 >= 65536 -> ppr-pull-strip unit branch!)
+         (gpull (m9-er 4096 73728 nil nil 22 16 lim))
+         (p4 (m9-pref 4096 0 (f64-vec-make 4096 0.0)))
+         (ppu (ok (c/graph-ppr gpull p4 0.85 1e-10 500)))
+         (ppup (ok (c/graph-ppr-par gpull p4 0.85 1e-10 500)))
+         ;; 8-regular n=16,384 (10k..65k): tests Neon L1 rank-pull-gate (not use-tile) AND 1-iter regular HITS-par!
+         (greg8 (m9-reg-dir 16384 8 lim))
+         (greg8-t (m9-reg-dir 16384 8 (ok (g/graph-analytics-limits 16384 131072 140000))))
+         (pr8 (ok (c/graph-pagerank greg8 0.85 1e-10 200)))
+         (pr8p (ok (c/graph-pagerank-par greg8 0.85 1e-10 200)))
+         (pr8pt (ok (c/graph-pagerank-par greg8-t 0.85 1e-10 200)))
+         (pp8 (ok (c/graph-ppr greg8 p16 0.85 1e-10 200)))
+         (pp8p (ok (c/graph-ppr-par greg8 p16 0.85 1e-10 200)))
+         (hr1 (ok (c/graph-hits greg8 1e-8 100))) (hr1p (ok (c/graph-hits-par greg8 1e-8 100)))
+         ;; Inbound star (n=65,537, m=65,536): tests HITS-par degenerate inbound-star transpose rejection (2 iters).
+         (gstar (bind ((su i32-vec) (sv i32-vec))
+                  (m9-fill-in-star 0 65536 (i32-vec-make 65536 0) (i32-vec-make 65536 0))
+                  (ok (g/graph-build 65537 su sv (f64-vec-make 0 0.0) nil lim))))
+         (hs1 (ok (c/graph-hits gstar 1e-8 100))) (hs1p (ok (c/graph-hits-par gstar 1e-8 100)))
+         ;; Outbound star (n=65,537, m=65,536): tests HITS-par degenerate outbound-star transpose rejection (2 iters).
+         (gostar (bind ((su i32-vec) (sv i32-vec))
+                   (fill-rev-star 0 65537 (i32-vec-make 65536 0) (i32-vec-make 65536 0))
+                   (ok (g/graph-build 65537 su sv (f64-vec-make 0 0.0) nil lim))))
+         (hos1 (ok (c/graph-hits gostar 1e-8 100))) (hos1p (ok (c/graph-hits-par gostar 1e-8 100)))
+         ;; Unweighted Brandes with > 64 sources per worker: n=1536 directed path has exact bt[k] = k*(n-1-k) (independent oracle!).
+         (gbd-path (bind ((cu i32-vec) (cv i32-vec)) (fill-chain 0 1535 (i32-vec-make 1535 0) (i32-vec-make 1535 0))
+                     (ok (g/graph-build 1536 cu cv (f64-vec-make 0 0.0) nil lim))))
+         (bdb1 (ok (c/graph-betweenness gbd-path nil 1)))
+         (bdb4 (ok (c/graph-betweenness gbd-path nil 4)))
+         (bdb16 (ok (c/graph-betweenness gbd-path nil 16)))
+         (bdb32 (ok (c/graph-betweenness gbd-path nil 32)))
+         ;; Both exact weighted error-sentinel strings (-1.0 ordering lost vs -2.0 multiplicity overflow).
+         (gerr-ord (weighted 3 '(0 1) '(1 2) '(1e17 1.0) nil))
+         (gerr-ovf (diamond-w-graph 997))
+         (e-ord "graph: weighted path lost strict distance ordering")
+         (e-ovf "graph: shortest-path multiplicity exceeds numeric range")
+         ;; Sparse weighted betweenness with mostly isolated (out-deg == 0) sources + multi-hop paths.
+         (gspw (m9-er 2000 80 nil t 99 0 lim))
+         (bwsp1 (ok (c/graph-betweenness gspw t 1)))
+         (bwsp4 (ok (c/graph-betweenness gspw t 4)))
+         (bwsp16 (ok (c/graph-betweenness gspw t 16)))
+         (cwsp1 (ok (c/graph-closeness gspw t 1)))
+         (cwsp16 (ok (c/graph-closeness gspw t 16)))
+         ;; Exact analytical sparse weighted graph with interleaved isolated sources (0,2,4,6,8) and equal-dist diamond.
+         (giso-w (weighted 10 '(1 3 1 5 7) '(3 5 7 9 9) '(1.0 1.0 2.0 1.0 1.0) nil))
+         (biso1 (ok (c/graph-betweenness giso-w t 1))) (biso8 (ok (c/graph-betweenness giso-w t 8)))
+         ;; Parallel Lloyd n=4096, k=16 (n*k=65536 >= 65536) across 16 disconnected cycles (fast exact nullspace + par Lloyd!).
+         (glloyd (bind ((su i32-vec) (sv i32-vec))
+                   (m9-fill-comp 0 4096 256 (i32-vec-make 4096 0) (i32-vec-make 4096 0))
+                   (ok (g/graph-build 4096 su sv (f64-vec-make 0 0.0) t lim))))
+         (sl1 (ok (s/graph-spectral-cluster glloyd 16 1e-6 100 7)))
+         (sl1p (ok (s/graph-spectral-cluster-par glloyd 16 1e-6 100 7)))
+         ;; Weighted spectral Fiedler crossing m >= 65,536 (exercises shifted-strip-w!).
+         (gsp-wt (bind ((su i32-vec) (sv i32-vec))
+                   (m9-fill-exp (i32-vec-make 34000 0) (i32-vec-make 34000 0) 2048 34000 77 0)
+                   (ok (g/graph-build 2048 su sv (f64-vec-make 34000 2.0) t lim))))
+         (fw1 (ok (s/graph-fiedler gsp-wt 1e-6 500))) (fw1p (ok (s/graph-fiedler-par gsp-wt 1e-6 500))))
+    (and (check (eq-f64v-bits (c/ranking-scores pr16) (c/ranking-scores pr16p) 0) "16k 8-tile pagerank-par bits")
+         (check (eq-f64v-bits (c/ranking-scores pp16) (c/ranking-scores pp16p) 0) "16k 8-tile ppr-par offset+tail bits")
+         (check (eq-f64v-bits (c/ranking-scores ppu) (c/ranking-scores ppup) 0) "4k unit ppr-par pull-row bits")
+         (check (and (eq-f64v-bits (c/ranking-scores pr8) (c/ranking-scores pr8p) 0)
+                     (eq-f64v-bits (c/ranking-scores pr8) (c/ranking-scores pr8pt) 0)
+                     (= (c/ranking-iterations pr8) (c/ranking-iterations pr8p))
+                     (= (f64->bits (c/ranking-residual pr8)) (f64->bits (c/ranking-residual pr8p))))
+           "16k 8-reg pagerank-par pull-gate + tight max-cells bits")
+         (check (eq-f64v-bits (c/ranking-scores pp8) (c/ranking-scores pp8p) 0) "16k 8-reg ppr-par pull bits")
+         (check (and (= (c/hits-iterations hr1) 1) (= (c/hits-iterations hr1p) 1)
+                     (eq-f64v-bits (c/hits-hubs hr1) (c/hits-hubs hr1p) 0)
+                     (eq-f64v-bits (c/hits-authorities hr1) (c/hits-authorities hr1p) 0)) "1-iter regular hits-par bits + iter==1")
+         (check (and (= (c/hits-iterations hs1) 2) (= (c/hits-iterations hs1p) 2)
+                     (= (f64->bits (c/hits-residual hs1)) (f64->bits (c/hits-residual hs1p)))
+                     (eq-f64v-bits (c/hits-hubs hs1) (c/hits-hubs hs1p) 0)
+                     (eq-f64v-bits (c/hits-authorities hs1) (c/hits-authorities hs1p) 0)) "inbound-star hits-par bits + iter==2")
+         (check (and (= (c/hits-iterations hos1) 2) (= (c/hits-iterations hos1p) 2)
+                     (= (f64->bits (c/hits-residual hos1)) (f64->bits (c/hits-residual hos1p)))
+                     (eq-f64v-bits (c/hits-hubs hos1) (c/hits-hubs hos1p) 0)
+                     (eq-f64v-bits (c/hits-authorities hos1) (c/hits-authorities hos1p) 0)) "outbound-star hits-par bits + iter==2")
+         (check (and (eq-f64v-bits bdb1 bdb4 0) (eq-f64v-bits bdb1 bdb16 0) (eq-f64v-bits bdb1 bdb32 0)
+                     (f64= (f64-vec-ref bdb16 768) 589056.0) (f64= (f64-vec-ref bdb16 100) 143500.0)
+                     (f64= (f64-vec-ref bdb16 1400) 189000.0))
+           "1536-node >64-src/worker Brandes 1c==4c==16c==32c + bt[1400]==189000 oracle")
+         (check (and (reject-msg (c/graph-betweenness gerr-ord t 1) e-ord)
+                     (reject-msg (c/graph-betweenness gerr-ord t 8) e-ord)
+                     (reject-msg (c/graph-closeness gerr-ord t 1) e-ord)
+                     (reject-msg (c/graph-closeness gerr-ord t 8) e-ord)) "weighted -1.0 exact sentinel msg 1c==8c")
+         (check (and (reject-msg (c/graph-betweenness gerr-ovf t 1) e-ovf)
+                     (reject-msg (c/graph-betweenness gerr-ovf t 8) e-ovf)) "weighted -2.0 exact sentinel msg 1c==8c")
+         (check (and (eq-f64v-bits bwsp1 bwsp4 0) (eq-f64v-bits bwsp1 bwsp16 0)
+                     (eq-f64v-bits (c/closeness-harmonic cwsp1) (c/closeness-harmonic cwsp16) 0))
+           "sparse weighted out-deg==0 betweenness+closeness 1c==4c==16c")
+         (check (and (eq-f64v-bits biso1 biso8 0) (f64= (f64-vec-ref biso1 3) 1.5)
+                     (f64= (f64-vec-ref biso1 5) 1.5) (f64= (f64-vec-ref biso1 7) 0.5)
+                     (f64= (f64-vec-ref biso1 0) 0.0)) "sparse isolated analytical weighted Brandes")
+         (check (eq-i32v (s/spectral-labels sl1) (s/spectral-labels sl1p) 0) "4096x16 parallel Lloyd strip-offset labels")
+         (check (and (= (f64->bits (s/fiedler-value fw1)) (f64->bits (s/fiedler-value fw1p)))
+                     (eq-f64v-bits (s/fiedler-vector fw1) (s/fiedler-vector fw1p) 0))
+           "weighted 68k-arc fiedler-par shifted-strip-w bits"))))
+
+;; Checks R3 boundaries: tight max-cells T1==T4==T8==T16 Brandes parity (2k/12k/400k), clustered sources + w>16, and hybrid weighted Brandes.
+(def- check-m9-r3-boundaries ((lim g/GraphAnalyticsLimits)) -> bool
+  (let* ((t400 (ok (g/graph-analytics-limits 2000 24000 400000)))
+         (gd2k (m9-er 2000 12000 nil nil 403 0 t400))
+         (gu2k (m9-er 2000 12000 t nil 404 0 t400))
+         (d1 (ok (c/graph-betweenness gd2k nil 1))) (d4 (ok (c/graph-betweenness gd2k nil 4)))
+         (d8 (ok (c/graph-betweenness gd2k nil 8))) (d16 (ok (c/graph-betweenness gd2k nil 16)))
+         (u1 (ok (c/graph-betweenness gu2k nil 1))) (u4 (ok (c/graph-betweenness gu2k nil 4)))
+         (u8 (ok (c/graph-betweenness gu2k nil 8))) (u16 (ok (c/graph-betweenness gu2k nil 16)))
+         ;; Clustered sources (< 64 out of 512) tested up to w=32 (w > 16!).
+         (gcl (m9-er 512 1024 nil nil 405 448 lim))
+         (c1 (ok (c/graph-betweenness gcl nil 1))) (c8 (ok (c/graph-betweenness gcl nil 8)))
+         (c16 (ok (c/graph-betweenness gcl nil 16))) (c32 (ok (c/graph-betweenness gcl nil 32)))
+         ;; Connected weighted graph (n=256 > 128) crossing sparse->dense hybrid switch under default and tight max-cells.
+         (gw256 (m9-er 256 2048 nil t 406 0 lim))
+         (gw256-t (m9-er 256 2048 nil t 406 0 (ok (g/graph-analytics-limits 256 4096 80000))))
+         (w1 (ok (c/graph-betweenness gw256 t 1))) (w4 (ok (c/graph-betweenness gw256 t 4)))
+         (w8 (ok (c/graph-betweenness gw256 t 8))) (w16 (ok (c/graph-betweenness gw256 t 16)))
+         (wt1 (ok (c/graph-betweenness gw256-t t 1))) (wt16 (ok (c/graph-betweenness gw256-t t 16))))
+    (and (check (and (eq-f64v-bits d1 d4 0) (eq-f64v-bits d1 d8 0) (eq-f64v-bits d1 d16 0))
+           "tight-budget dir 2k/12k/400k Brandes T1==T4==T8==T16 0-ULP")
+         (check (and (eq-f64v-bits u1 u4 0) (eq-f64v-bits u1 u8 0) (eq-f64v-bits u1 u16 0))
+           "tight-budget undir 2k/12k/400k Brandes T1==T4==T8==T16 0-ULP")
+         (check (and (eq-f64v-bits c1 c8 0) (eq-f64v-bits c1 c16 0) (eq-f64v-bits c1 c32 0))
+           "clustered unweighted Brandes active packing T1==T8==T16==T32")
+         (check (and (eq-f64v-bits w1 w4 0) (eq-f64v-bits w1 w8 0) (eq-f64v-bits w1 w16 0)
+                     (eq-f64v-bits w1 wt1 0) (eq-f64v-bits w1 wt16 0))
+           "hybrid dense weighted Brandes T1==T4==T8==T16 + tight max-cells"))))
+
+;; Builds a directed n-vertex cycle (0->1->...->n-1->0) for weighted workspace-budget boundary checks.
+(def- fill-dir-cycle ((i i64) (n i64) (u !i32-vec) (v !i32-vec)) -> (values i32-vec i32-vec)
+  (if (fx>= i n) (values u v)
+    (fill-dir-cycle (fx+ i 1) n (i32-vec-set u i i) (i32-vec-set v i (fxmod (fx+ i 1) n)))))
+
+;; Asserts exact directed-path betweenness bt[k] == k * (n - 1 - k) across EVERY lane k in [0, n).
+(def- path-bt-exact? ((bt f64-vec) (k i64) (n i64)) -> bool
+  (or (fx>= k n)
+      (and (f64= (f64-vec-ref bt k) (f64 (fx* k (fx- (fx- n 1) k))))
+           (path-bt-exact? bt (fx+ k 1) n))))
+
+;; Fills a 40-vertex weighted component (160 random undirected edges, weights in [1.0, 3.0], seed 12345) inside an n-vertex graph.
+(def- fill-sparse-w40 ((us !i32-vec) (vs !i32-vec) (ws !f64-vec) (comp i64) (m i64) (st i64) (i i64))
+  -> (values i32-vec i32-vec f64-vec)
+  (if (fx>= i m) (values us vs ws)
+    (let* ((s1 (m9-rng st)) (u (fxmod (fxshr s1 7) comp))
+           (s2 (m9-rng s1)) (v0 (fxmod (fxshr s2 7) comp))
+           (v (if (fx= v0 u) (fxmod (fx+ u 1) comp) v0))
+           (s3 (m9-rng s2)) (w (f64+ 1.0 (f64* 0.001 (f64 (fxmod (fxshr s3 11) 2001))))))
+      (fill-sparse-w40 (i32-vec-set us i u) (i32-vec-set vs i v) (f64-vec-set ws i w) comp m s3 (fx+ i 1)))))
+
+;; Builds a directed n-vertex unweighted cycle under the given max-cells limit.
+(def- dir-unw-cycle ((n i64) (mc i64)) -> g/AnalyticsGraph
+  (bind ((cu i32-vec) (cv i32-vec)) (fill-dir-cycle 0 n (i32-vec-make n 0) (i32-vec-make n 0))
+    (ok (g/graph-build n cu cv (f64-vec-make 0 0.0) nil (ok (g/graph-analytics-limits n n mc))))))
+
+;; Checks that every lane of a directed n-vertex cycle betweenness vector equals (n-1)*(n-2)/2.
+(def- cycle-bt-exact? ((bt f64-vec) (k i64) (n i64) (want f64)) -> bool
+  (or (fx>= k n) (and (f64= (f64-vec-ref bt k) want) (cycle-bt-exact? bt (fx+ k 1) n want))))
+
+;; Checks R4/R5 boundaries: weighted workspace dispatch cutoff, n=300 path oracle, sparse weighted 0-ULP coalescing,
+;; and unweighted 140-vertex cycle serial max-cells boundaries (non-blocked 841/842, blocked 982/1045/1046, DAG 1404/1467/1468).
+(def- check-m9-r4-boundaries ((lim g/GraphAnalyticsLimits)) -> bool
+  (let* ((e-ws "graph: shortest-path workspace exceeds allocation limits")
+         ;; GPT M1 exact repro: 2,000-vertex positive-weight directed cycle with workers=1 and max-cells=16064.
+         (lim2k (ok (g/graph-analytics-limits 2000 2000 16064)))
+         (gc2k (bind ((cu i32-vec) (cv i32-vec)) (fill-dir-cycle 0 2000 (i32-vec-make 2000 0) (i32-vec-make 2000 0))
+                 (ok (g/graph-build 2000 cu cv (f64-vec-make 2000 1.0) nil lim2k))))
+         ;; Workspace dispatch cutoff at n=140 (na=140, nch=64 -> shared wave cutoff na + n + nch + (9n + 69) = 1673,
+         ;; distinct from raw mode-4 serial allocation peak na + 2n + nch + 7n + 67 = 1601).
+         (gc140-lo (bind ((cu i32-vec) (cv i32-vec)) (fill-dir-cycle 0 140 (i32-vec-make 140 0) (i32-vec-make 140 0))
+                     (ok (g/graph-build 140 cu cv (f64-vec-make 140 1.0) nil (ok (g/graph-analytics-limits 140 140 1672))))))
+         (gc140-ok (bind ((cu i32-vec) (cv i32-vec)) (fill-dir-cycle 0 140 (i32-vec-make 140 0) (i32-vec-make 140 0))
+                     (ok (g/graph-build 140 cu cv (f64-vec-make 140 1.0) nil (ok (g/graph-analytics-limits 140 140 1673))))))
+         (b140 (ok (c/graph-betweenness gc140-ok t 1)))
+         ;; Opus L1 exact oracle: n=300 unit-weight directed path -> exact k*(299-k) in every lane at T1 and T16!
+         (gp300 (bind ((pu i32-vec) (pv i32-vec)) (fill-chain 0 299 (i32-vec-make 299 0) (i32-vec-make 299 0))
+                  (ok (g/graph-build 300 pu pv (f64-vec-make 299 1.0) nil lim))))
+         (bp1 (ok (c/graph-betweenness gp300 t 1)))
+         (bp16 (ok (c/graph-betweenness gp300 t 16)))
+         ;; R5 sparse weighted 0-ULP coalescing regressions: n=400 (40-vertex component, 160 undir edges, 360 isolated)
+         ;; and n=2000 (sources < 200, m=3000 directed weighted), asserting 0 differing f64->bits lanes across w=1,4,8,16.
+         (gsp400 (bind ((su i32-vec) (sv i32-vec) (sw f64-vec))
+                   (fill-sparse-w40 (i32-vec-make 160 0) (i32-vec-make 160 0) (f64-vec-make 160 0.0) 40 160 12345 0)
+                   (ok (g/graph-build 400 su sv sw t lim))))
+         (s400-1 (ok (c/graph-betweenness gsp400 t 1))) (s400-4 (ok (c/graph-betweenness gsp400 t 4)))
+         (s400-8 (ok (c/graph-betweenness gsp400 t 8))) (s400-16 (ok (c/graph-betweenness gsp400 t 16)))
+         (gsp2k (m9-er 2000 3000 nil t 12345 1800 lim))
+         (s2k-1 (ok (c/graph-betweenness gsp2k t 1))) (s2k-4 (ok (c/graph-betweenness gsp2k t 4)))
+         (s2k-16 (ok (c/graph-betweenness gsp2k t 16)))
+         ;; R5 unweighted 140-vertex directed cycle serial max-cells boundaries (na=140, nch=64, exact bt=9591.0):
+         ;; hard min-serial 5n+2+na=842 (841 Err / 842 Ok), standard blocked 6n+2+na+nch=1046 (982/1045 fallback Ok / 1046 Ok),
+         ;; recorded-DAG blocked 8n+4+m+na+nch=1468 (1404/1467 fallback Ok / 1468 Ok), plus T1==T4==T16 parity.
+         (u140-841 (dir-unw-cycle 140 841)) (u140-842 (dir-unw-cycle 140 842))
+         (u140-982 (dir-unw-cycle 140 982)) (u140-1045 (dir-unw-cycle 140 1045)) (u140-1046 (dir-unw-cycle 140 1046))
+         (u140-1404 (dir-unw-cycle 140 1404)) (u140-1467 (dir-unw-cycle 140 1467)) (u140-1468 (dir-unw-cycle 140 1468))
+         (u140-par (dir-unw-cycle 140 14000))
+         (ub842 (ok (c/graph-betweenness u140-842 nil 1)))
+         (ub982 (ok (c/graph-betweenness u140-982 nil 1))) (ub1045 (ok (c/graph-betweenness u140-1045 nil 1)))
+         (ub1046 (ok (c/graph-betweenness u140-1046 nil 1)))
+         (ub1404 (ok (c/graph-betweenness u140-1404 nil 1))) (ub1467 (ok (c/graph-betweenness u140-1467 nil 1)))
+         (ub1468 (ok (c/graph-betweenness u140-1468 nil 1)))
+         (ubp1 (ok (c/graph-betweenness u140-par nil 1))) (ubp4 (ok (c/graph-betweenness u140-par nil 4)))
+         (ubp16 (ok (c/graph-betweenness u140-par nil 16))))
+    (and (check (and (reject-msg (c/graph-betweenness gc2k t 1) e-ws)
+                     (reject-msg (c/graph-betweenness gc2k t 4) e-ws))
+           "2000-vertex directed weighted cycle max-cells=16064 rejects w=1 and w=4")
+         (check (and (reject-msg (c/graph-betweenness gc140-lo t 1) e-ws)
+                     (f64= (f64-vec-ref b140 0) 9591.0) (f64= (f64-vec-ref b140 70) 9591.0))
+           "140-vertex directed weighted cycle workspace dispatch cutoff (1672 Err / 1673 Ok)")
+         (check (and (path-bt-exact? bp1 0 300) (path-bt-exact? bp16 0 300) (eq-f64v-bits bp1 bp16 0))
+           "n=300 unit-weight directed path exact k*(n-1-k) oracle in every lane (T1 and T16)")
+         (check (and (eq-f64v-bits s400-1 s400-4 0) (eq-f64v-bits s400-1 s400-8 0) (eq-f64v-bits s400-1 s400-16 0))
+           "sparse weighted n=400 (40-vtx component, 360 isolated) 0-ULP T1==T4==T8==T16")
+         (check (and (eq-f64v-bits s2k-1 s2k-4 0) (eq-f64v-bits s2k-1 s2k-16 0))
+           "sparse weighted n=2000 (src<200, m=3000) 0-ULP T1==T4==T16")
+         (check (and (reject-msg (c/graph-betweenness u140-841 nil 1) e-ws)
+                     (cycle-bt-exact? ub842 0 140 9591.0)
+                     (cycle-bt-exact? ub982 0 140 9591.0) (cycle-bt-exact? ub1045 0 140 9591.0)
+                     (cycle-bt-exact? ub1046 0 140 9591.0)
+                     (cycle-bt-exact? ub1404 0 140 9591.0) (cycle-bt-exact? ub1467 0 140 9591.0)
+                     (cycle-bt-exact? ub1468 0 140 9591.0)
+                     (eq-f64v-bits ubp1 ubp4 0) (eq-f64v-bits ubp1 ubp16 0))
+           "140-vertex unweighted directed cycle max-cells boundaries (841 Err / 842,982,1045,1046,1404,1467,1468 Ok)"))))
+
+;; Multi-core bit-exact scaling regression suite across graph_comm, graph_cent, and graph_spectral.
+(def main-m9-par-scale () -> bool
+  (let ((lim (g/graph-default-limits)))
+    (and (check-m9-comm lim) (check-m9-cent lim) (check-m9-spec lim)
+         (check-m9-comm-thresh lim) (check-m9-cent-spec-thresh lim)
+         (check-m9-r3-boundaries lim) (check-m9-r4-boundaries lim))))
+
+;; Appends raw f64 lanes into digest buffer.
+(def- push-f64v ((a f64-vec) (i i64) (out !strbuf)) -> !strbuf
+  (if (fx>= i (len a)) out (push-f64v a (fx+ i 1) (strbuf-push-f64! out (f64-vec-ref a i)))))
+
+;; Appends raw i64 lanes into digest buffer.
+(def- push-i64v ((a i64-vec) (i i64) (out !strbuf)) -> !strbuf
+  (if (fx>= i (len a)) out (push-i64v a (fx+ i 1) (strbuf-push-i64! out (i64-vec-ref a i)))))
+
+;; Appends raw i32 lanes into digest buffer.
+(def- push-i32v ((a i32-vec) (i i64) (out !strbuf)) -> !strbuf
+  (if (fx>= i (len a)) out (push-i32v a (fx+ i 1) (strbuf-push-i64! out (i32-vec-ref a i)))))
+
+;; Encodes SHA-256 bytes into lowercase hex.
+(def- hex-sha ((d str) (i i64) (out !strbuf)) -> str
+  (if (fx>= i (len d)) (strbuf-to-str out)
+    (let ((c (byte d i)) (chars "0123456789abcdef"))
+      (hex-sha d (fx+ i 1) (strbuf-push-byte! (strbuf-push-byte! out (byte chars (fxshr c 4))) (byte chars (fxand c 15)))))))
+
+;; Computes pinned SHA-256 across all parallel graph kernels (exercised under ALIEN_POOL_MAX_WORKERS=1,4,8,16).
+(def check-par-digest () -> str
+  (let* ((lim (g/graph-default-limits))
+         (gsbm (m9-simple-sbm 4096 16 18 lim))
+         (gskew (m9-skewed 4096 64 lim))
+         (gtile (m9-er 10240 81920 nil nil 11 32 lim))
+         (gpull (m9-er 4096 73728 nil nil 22 16 lim))
+         (gw (m9-er 4096 73728 nil t 33 16 lim))
+         (gsp (m9-exp-sbm 2048 40000 77 lim))
+         (gbu (m9-er 256 1024 t nil 44 0 lim))
+         (gbd (m9-er 160 640 nil nil 55 0 lim))
+         (gbw (m9-er 64 256 t t 66 0 lim))
+         (p10 (m9-pref 10240 0 (f64-vec-make 10240 0.0)))
+         (lbs (m9-labels 4096 16 0 (i32-vec-make 4096 0)))
+         (t1 (ok (g/graph-triangles-par gsbm)))
+         (t2 (ok (g/graph-triangles-par gskew)))
+         (cl (ok (g/graph-clustering-par gsbm)))
+         (mq (ok (g/graph-modularity-par gsbm lbs)))
+         (pr1 (ok (c/graph-pagerank-par gtile 0.85 1e-10 500)))
+         (pr2 (ok (c/graph-pagerank-par gw 0.85 1e-10 500)))
+         (ppr (ok (c/graph-ppr-par gtile p10 0.85 1e-10 500)))
+         (h1 (ok (c/graph-hits-par gpull 1e-8 200)))
+         (h2 (ok (c/graph-hits-par gw 1e-8 200)))
+         (bu (ok (c/graph-betweenness gbu nil 16)))
+         (bd (ok (c/graph-betweenness gbd nil 16)))
+         (bw (ok (c/graph-betweenness gbw t 16)))
+         (cu (ok (c/graph-closeness gbu nil 16)))
+         (cw (ok (c/graph-closeness gbw t 16)))
+         (fd (ok (s/graph-fiedler-par gsp 1e-6 500)))
+         (sc (ok (s/graph-spectral-cluster-par gsp 2 1e-6 500 7)))
+         ((buf !strbuf) (strbuf-new 65536))
+         ((buf !strbuf) (push-i64v (g/triangles-per-vertex t1) 0 (strbuf-push-i64! buf (g/triangles-total t1))))
+         ((buf !strbuf) (push-i64v (g/triangles-per-vertex t2) 0 (strbuf-push-i64! buf (g/triangles-total t2))))
+         ((buf !strbuf) (push-f64v (g/clustering-local cl) 0 (strbuf-push-f64! buf (g/clustering-transitivity cl))))
+         ((buf !strbuf) (strbuf-push-f64! buf mq))
+         ((buf !strbuf) (push-f64v (c/ranking-scores pr1) 0 buf))
+         ((buf !strbuf) (push-f64v (c/ranking-scores pr2) 0 buf))
+         ((buf !strbuf) (push-f64v (c/ranking-scores ppr) 0 buf))
+         ((buf !strbuf) (push-f64v (c/hits-hubs h1) 0 (push-f64v (c/hits-authorities h1) 0 buf)))
+         ((buf !strbuf) (push-f64v (c/hits-hubs h2) 0 (push-f64v (c/hits-authorities h2) 0 buf)))
+         ((buf !strbuf) (push-f64v bu 0 (push-f64v bd 0 (push-f64v bw 0 buf))))
+         ((buf !strbuf) (push-f64v (c/closeness-classic cu) 0 (push-f64v (c/closeness-harmonic cu) 0 buf)))
+         ((buf !strbuf) (push-f64v (c/closeness-classic cw) 0 (push-f64v (c/closeness-harmonic cw) 0 buf)))
+         ((buf !strbuf) (push-f64v (s/fiedler-vector fd) 0 (strbuf-push-f64! buf (s/fiedler-value fd))))
+         ((buf !strbuf) (push-i32v (s/spectral-labels sc) 0 buf)))
+    (cat "GRAPH_PAR_DIGEST=" (hex-sha (crypto/sha256 (strbuf-to-str buf)) 0 (strbuf-new 64)))))
+
 ;; The package gate checks every review regression together.
 (def main () -> str
   (if (and (main-h1) (main-h2) (main-h3) (main-h4) (main-m1) (main-m2) (main-m3-large-louvain) (main-m4-brandes-budget)
            (main-m5-wasm-stack) (main-m6-forged-simple) (main-h5-forged-bal-borrow)
-           (main-m7-high-sigma-dag) (main-m8-vc-and-fastpaths))
+           (main-m7-high-sigma-dag) (main-m8-vc-and-fastpaths) (main-m9-par-scale))
     "GRAPH_REVIEW_OK"
     (error "graph review failed")))

@@ -1,9 +1,11 @@
 ;;; Stationary distributions, hub scores and exact all-source shortest-path centrality.
 (module query.graph_cent
   (import query.graph_comm :as g)
+  (import query.graph_cent_par :as cp)
   (import result :as r)
-  (export Ranking ranking-scores ranking-residual ranking-iterations graph-pagerank graph-ppr
-    Hits hits-hubs hits-authorities hits-residual hits-iterations graph-hits
+  (export Ranking ranking-scores ranking-residual ranking-iterations
+    graph-pagerank graph-pagerank-par graph-ppr graph-ppr-par
+    Hits hits-hubs hits-authorities hits-residual hits-iterations graph-hits graph-hits-par
     Closeness closeness-classic closeness-harmonic graph-closeness graph-betweenness)
 
   ;; Residual is the L1 distance to a fresh PageRank update.
@@ -81,7 +83,9 @@
   ;; Shared precomputed CSR state for zero-allocation bit-exact PageRank iterations.
   (struct RankCtx (off i32-vec) (adj i32-vec) (w f64-vec) (d f64-vec) (pref f64-vec)
     (dang i32-vec) (alpha f64) (inv-n f64) (tol f64) (steps i64) (uniform bool) (unit bool)
-    (deg8-lo i64) (deg8-hi i64) (deg8-delta i64))
+    (deg8-lo i64) (deg8-hi i64) (deg8-delta i64) (tedges i32-vec) (safe-d f64-vec)
+    (tile-off i32-vec) (tile-rgs (vec (pair i64 i64)))
+    (in-off i32-vec) (in-src i32-vec) (in-w f64-vec) (in-ranges (vec (pair i64 i64))))
 
   ;; Scatters a unit-weight row in a 5-arg proven-writable BCE-eligible loop.
   (def- rank-unit-row ((out !f64-vec) (x f64) (adj i32-vec) (p i64) (end i64)) -> !f64-vec
@@ -196,12 +200,238 @@
       (let* ((y (f64- (f64-vec-ref a (i32-vec-ref ids i)) err)) (next (f64+ sum y)))
         (dangling-b next (f64- (f64- next sum) y) ids a (fx+ i 1) m))))
 
-  ;; Evaluates one raw unnormalized step on a read-only candidate to certify convergence.
-  (def- rank-raw-verify ((ctx RankCtx) (a f64-vec) (n i64)) -> f64-vec
-    (rank-step-scatter ctx n a (f64-vec-make (len a) 0.0)))
+  ;; Builds safe positive divisor vector safe-d[u] = max(deg[u], 1) directly from CSR offsets for unit-weight tiled/pull PageRank.
+  (def- build-safe-d-off! ((out !f64-vec) (off &i32-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n) out
+      (let ((deg (fx- (i32-vec-ref off (fx+ i 1)) (i32-vec-ref off i))))
+        (build-safe-d-off! (f64-vec-set out i (if (fx> deg 0) (f64 deg) 1.0)) off (fx+ i 1) n))))
 
-  ;; Executes one full PageRank push step from borrowed cur into affine nxt (O(1) stack).
-  (def- rank-step-scatter ((ctx RankCtx) (n i64) (cur &f64-vec) (nxt !f64-vec)) -> !f64-vec
+  ;; Builds safe positive divisor vector safe-d[u] = (d[u] > 0 ? d[u] : 1.0) for weighted pull PageRank.
+  (def- build-safe-d-w! ((out !f64-vec) (d &f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n) out
+      (let ((du (f64-vec-ref d i)))
+        (build-safe-d-w! (f64-vec-set out i (if (f64< 0.0 du) du 1.0)) d (fx+ i 1) n))))
+
+  ;; Binary searches monotone i32 prefix array off[lo..hi] for first index with off[idx] >= target.
+  (def- bsearch-off ((off i32-vec) (lo i64) (hi i64) (target i64)) -> i64
+    (if (fx>= lo hi) lo
+      (let ((mid (fxshr (fx+ lo hi) 1)))
+        (if (fx< (i32-vec-ref off mid) target)
+          (bsearch-off off (fx+ mid 1) hi target)
+          (bsearch-off off lo mid target)))))
+
+  ;; Packs non-empty nnz-balanced CSR vertex strips into <= nb (lo . hi) pairs.
+  (def- nnz-ranges-loop ((off i32-vec) (n i64) (total i64) (nb i64) (k i64) (prev i64)
+                         (cnt i64) (out (!vec (pair i64 i64)))) -> (values (vec (pair i64 i64)) i64)
+    (cond
+      ((fx>= prev n) (values out cnt))
+      ((fx>= k nb) (values (put out cnt (cons prev n)) (fx+ cnt 1)))
+      (t (let* ((tgt (fx/ (fx* k total) nb))
+                (hi0 (bsearch-off off prev n tgt))
+                (hi (if (fx<= hi0 prev) (fx+ prev 1) hi0)))
+           (if (fx>= hi n)
+             (values (put out cnt (cons prev n)) (fx+ cnt 1))
+             (nnz-ranges-loop off n total nb (fx+ k 1) hi (fx+ cnt 1) (put out cnt (cons prev hi))))))))
+
+  ;; Copies the leading cnt range pairs into an exact-length vector for pmap-vec.
+  (def- trim-ranges ((src (vec (pair i64 i64))) (i i64) (cnt i64) (dst (!vec (pair i64 i64)))) -> (vec (pair i64 i64))
+    (if (fx>= i cnt) dst (trim-ranges src (fx+ i 1) cnt (put dst i (at src i)))))
+
+  ;; Partitions [0, n) into at most nb (<= 16) non-empty nnz-balanced vertex strips.
+  (def- make-nnz-ranges ((off i32-vec) (n i64) (nb i64)) -> (vec (pair i64 i64))
+    (let ((total (i32-vec-ref off n)))
+      (if (or (fx<= n 0) (fx<= nb 1) (fx<= total 0))
+        (vec-make 1 (cons 0 n))
+        (bind ((tmp (vec (pair i64 i64))) (cnt i64))
+          (nnz-ranges-loop off n total nb 1 0 0 (vec-make nb (cons 0 0)))
+          (if (fx= cnt nb) tmp (trim-ranges tmp 0 cnt (vec-make cnt (cons 0 0))))))))
+
+  ;; @opt-hot Counts incoming degrees into cnt[0..n) in one linear pass over adj[0..m).
+  (def- in-count-deg! ((cnt !i32-vec) (adj &i32-vec) (p i64) (m i64)) -> !i32-vec
+    (if (fx>= p m) cnt
+      (let ((v (i32-vec-ref adj p)))
+        (in-count-deg! (i32-vec-set cnt v (fx+ (i32-vec-ref cnt v) 1)) adj (fx+ p 1) m))))
+
+  ;; Converts in-degree counts into exclusive starts in both in-off[0..n] and cursor cur[0..n), then scatters edges.
+  (def- in-prefix-scatter! ((in-off !i32-vec) (cur !i32-vec) (off i32-vec) (adj i32-vec) (w f64-vec)
+                            (i i64) (n i64) (acc i64)) -> (values i32-vec i32-vec f64-vec)
+    (if (fx>= i n)
+      (let ((m (i32-vec-len adj)))
+        (if (fx= (len w) 0)
+          (values (i32-vec-set in-off n acc) (in-scatter-unit! (i32-vec-make m 0) cur off adj 0 n 0 0) (f64-vec-make 0 0.0))
+          (bind ((isrc i32-vec) (iw f64-vec))
+            (in-scatter-w! (i32-vec-make m 0) (f64-vec-make m 0.0) cur off adj w 0 n 0 0)
+            (values (i32-vec-set in-off n acc) isrc iw))))
+      (let ((c (i32-vec-ref in-off i)))
+        (in-prefix-scatter! (i32-vec-set in-off i acc) (i32-vec-set cur i acc) off adj w (fx+ i 1) n (fx+ acc c)))))
+
+  ;; Scatters unit-weight edges into incoming CSR in exact ascending (u, p) order (100% bit-exact pull order!).
+  (def- in-scatter-unit! ((in-src !i32-vec) (cur !i32-vec) (off &i32-vec) (adj &i32-vec)
+                          (u i64) (n i64) (p i64) (hi i64)) -> i32-vec
+    (cond
+      ((fx< p hi)
+       (let* ((v (i32-vec-ref adj p)) (pos (i32-vec-ref cur v)))
+         (in-scatter-unit! (i32-vec-set in-src pos (fx- u 1)) (i32-vec-set cur v (fx+ pos 1))
+           off adj u n (fx+ p 1) hi)))
+      ((fx>= u n) in-src)
+      (t (in-scatter-unit! in-src cur off adj (fx+ u 1) n hi (i32-vec-ref off (fx+ u 1))))))
+
+  ;; Scatters weighted edges into incoming CSR in exact ascending (u, p) order (100% bit-exact pull order!).
+  (def- in-scatter-w! ((in-src !i32-vec) (in-w !f64-vec) (cur !i32-vec) (off &i32-vec) (adj &i32-vec) (w &f64-vec)
+                       (u i64) (n i64) (p i64) (hi i64)) -> (values i32-vec f64-vec)
+    (cond
+      ((fx< p hi)
+       (let* ((v (i32-vec-ref adj p)) (pos (i32-vec-ref cur v)))
+         (in-scatter-w! (i32-vec-set in-src pos (fx- u 1)) (f64-vec-set in-w pos (f64-vec-ref w p))
+           (i32-vec-set cur v (fx+ pos 1)) off adj w u n (fx+ p 1) hi)))
+      ((fx>= u n) (values in-src in-w))
+      (t (in-scatter-w! in-src in-w cur off adj w (fx+ u 1) n hi (i32-vec-ref off (fx+ u 1))))))
+
+  ;; Builds transpose incoming CSR (in-off, in-src, in-w) preserving exact ascending (u, p) order per destination.
+  (def- build-in-csr ((off i32-vec) (adj i32-vec) (w f64-vec) (n i64)) -> (values i32-vec i32-vec f64-vec)
+    (let (((cnt !i32-vec) (in-count-deg! (i32-vec-make (fx+ n 1) 0) adj 0 (i32-vec-len adj))))
+      (in-prefix-scatter! cnt (i32-vec-make n 0) off adj w 0 n 0)))
+
+  ;; 5-param Loop-BCE unit-weight pull row over in-src[p..end) in exact ascending (u, p) order.
+  (def- pull-unit-row ((acc f64) (scl &f64-vec) (in-src &i32-vec) (p i64) (end i64)) -> f64
+    (if (fx>= p end) acc
+      (pull-unit-row (f64+ acc (f64-vec-ref scl (i32-vec-ref in-src p))) scl in-src (fx+ p 1) end)))
+
+  ;; 6-param Loop-BCE weighted pull row over in-src[p..end) and in-w[p..end) in exact ascending (u, p) order.
+  (def- pull-w-row ((acc f64) (scl &f64-vec) (in-src &i32-vec) (in-w &f64-vec) (p i64) (end i64)) -> f64
+    (if (fx>= p end) acc
+      (pull-w-row (f64+ acc (f64* (f64-vec-ref scl (i32-vec-ref in-src p)) (f64-vec-ref in-w p)))
+        scl in-src in-w (fx+ p 1) end)))
+
+  ;; @opt-hot Fused 2-FP + 7-GP zero-call pull SpMV strip over unweighted CSR rows [v0..v1) starting each row from init-acc.
+  (def- pull-unit-strip! ((out !f64-vec) (acc f64) (init-acc f64) (off &i32-vec) (adj &i32-vec) (src &f64-vec)
+                          (p i64) (end i64) (vv0 i64)) -> f64-vec
+    (if (fx< p end)
+      (pull-unit-strip! out (f64+ acc (f64-vec-ref src (i32-vec-ref adj p))) init-acc off adj src (fx+ p 1) end vv0)
+      (let* ((v0 (fxshr vv0 26)) (v (fxand vv0 67108863)) (idx (fx- v v0))
+             ((o1 !f64-vec) (f64-vec-set out idx acc))
+             (idx1 (fx+ idx 1)))
+        (if (fx>= idx1 (f64-vec-len o1)) o1
+          (let ((v1 (fx+ v 1)))
+            (pull-unit-strip! o1 init-acc init-acc off adj src end (i32-vec-ref off (fx+ v1 1)) (fx+ vv0 1)))))))
+
+  ;; @opt-hot Fused 2-FP + 8-GP zero-call pull SpMV strip over weighted CSR rows [v0..v1) starting each row from init-acc.
+  (def- pull-w-strip! ((out !f64-vec) (acc f64) (init-acc f64) (off &i32-vec) (adj &i32-vec) (w &f64-vec)
+                       (src &f64-vec) (p i64) (end i64) (vv0 i64)) -> f64-vec
+    (if (fx< p end)
+      (pull-w-strip! out (f64+ acc (f64* (f64-vec-ref src (i32-vec-ref adj p)) (f64-vec-ref w p)))
+        init-acc off adj w src (fx+ p 1) end vv0)
+      (let* ((v0 (fxshr vv0 26)) (v (fxand vv0 67108863)) (idx (fx- v v0))
+             ((o1 !f64-vec) (f64-vec-set out idx acc))
+             (idx1 (fx+ idx 1)))
+        (if (fx>= idx1 (f64-vec-len o1)) o1
+          (let ((v1 (fx+ v 1)))
+            (pull-w-strip! o1 init-acc init-acc off adj w src end (i32-vec-ref off (fx+ v1 1)) (fx+ vv0 1)))))))
+
+  ;; Evaluates non-uniform PPR destination strip [v, v1) by pulling incoming CSR rows into raw leaf out[0..v1-v0).
+  (def- ppr-pull-strip ((in-off i32-vec) (in-src i32-vec) (in-w f64-vec) (scl f64-vec) (pref f64-vec)
+                        (base f64) (unit bool) (v0 i64) (v i64) (v1 i64) (lo i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= v v1) out
+      (let* ((hi (i32-vec-ref in-off (fx+ v 1))) (init-v (f64* base (f64-vec-ref pref v)))
+             (y (cond ((fx= lo hi) init-v) (unit (pull-unit-row init-v scl in-src lo hi))
+                      (t (pull-w-row init-v scl in-src in-w lo hi)))))
+        (ppr-pull-strip in-off in-src in-w scl pref base unit v0 (fx+ v 1) v1 hi (f64-vec-set out (fx- v v0) y)))))
+
+  ;; Inline 1-edge local-tile scatter from packed i32 (u<<16)|v into L1d-resident strip out[v - v0] from >=65536-lane scale.
+  (defmacro tile-step-local (out scale edges p v0)
+    `(let* ((e# (i32-vec-ref ,edges ,p))
+            (v# (fx- (fxand e# 65535) ,v0))
+            (u# (fxand (fxshr e# 16) 65535)))
+       (f64-vec-set ,out v# (f64+ (f64-vec-ref ,out v#) (f64-vec-ref ,scale u#)))))
+
+  ;; 4x-unrolled 6-GP L1d-tiled strip push scatter over packed tedges[p..m4) into local strip out[0..v1-v0) (0-ULP bit-exact!).
+  (def- rank-tile-strip-4x! ((out !f64-vec) (scale &f64-vec) (edges &i32-vec) (p i64) (m4 i64) (v0 i64)) -> !f64-vec
+    (cond
+      ((fx>= p m4) out)
+      ((fx< (f64-vec-len scale) 65536) (error "graph_cent: tile scale buffer < 65536"))
+      (t (let* (((o1 !f64-vec) (tile-step-local out scale edges p v0))
+                ((o2 !f64-vec) (tile-step-local o1 scale edges (fx+ p 1) v0))
+                ((o3 !f64-vec) (tile-step-local o2 scale edges (fx+ p 2) v0)))
+           (rank-tile-strip-4x! (tile-step-local o3 scale edges (fx+ p 3) v0) scale edges (fx+ p 4) m4 v0)))))
+
+  ;; Scalar tail for local L1d-tiled strip push scatter over remaining 0..3 packed edges.
+  (def- rank-tile-strip-tail! ((out !f64-vec) (scale &f64-vec) (edges &i32-vec) (p i64) (e1 i64) (v0 i64)) -> f64-vec
+    (cond
+      ((fx>= p e1) out)
+      ((fx< (f64-vec-len scale) 65536) (error "graph_cent: tile scale buffer < 65536"))
+      (t (rank-tile-strip-tail! (tile-step-local out scale edges p v0) scale edges (fx+ p 1) e1 v0))))
+
+  ;; Initializes local tile-strip out[0..vlen) with base * pref[v0..v1) for PPR.
+  (def- scaled-offset ((out !f64-vec) (c f64) (pref &f64-vec) (v0 i64) (i i64) (vlen i64)) -> !f64-vec
+    (if (fx>= i vlen) out
+      (scaled-offset (f64-vec-set out i (f64* c (f64-vec-ref pref (fx+ v0 i)))) c pref v0 (fx+ i 1) vlen)))
+
+  ;; Builds exclusive tile offsets in both tile-off[0..nt] and scatter cursor cur[0..nt), then packs tedges.
+  (def- tile-prefix-pack! ((toff !i32-vec) (cur !i32-vec) (off &i32-vec) (adj &i32-vec)
+                           (i i64) (nt i64) (n i64) (acc i64)) -> (values i32-vec i32-vec)
+    (if (fx>= i nt)
+      (values (i32-vec-set toff nt acc) (tile-pack-edges! (i32-vec-make (i32-vec-len adj) 0) cur off adj 0 n 0 0))
+      (let ((c (i32-vec-ref toff i)))
+        (tile-prefix-pack! (i32-vec-set toff i acc) (i32-vec-set cur i acc) off adj (fx+ i 1) nt n (fx+ acc c)))))
+
+  ;; Builds contiguous L1d-tiled packed edge array tedges[0..m) AND tile boundaries tile-off[0..nt] once before PageRank.
+  (def- build-tile-edges-with-off ((off &i32-vec) (adj &i32-vec) (n i64)) -> (values i32-vec i32-vec)
+    (let* ((m (i32-vec-len adj))
+           (nt (fx+ (fxshr (fx- n 1) 11) 1))
+           ((cnt !i32-vec) (tile-count-edges! (i32-vec-make (fx+ nt 1) 0) adj 0 m)))
+      (tile-prefix-pack! cnt (i32-vec-make nt 0) off adj 0 nt n 0)))
+
+  ;; @opt-hot Copies f64-vec src[i..cnt) into dst[pos+i..pos+cnt) in a PWF loop.
+  (def- copy-f64-into! ((dst !f64-vec) (src &f64-vec) (pos i64) (i i64) (cnt i64)) -> !f64-vec
+    (if (fx>= i cnt) dst
+      (copy-f64-into! (f64-vec-set dst (fx+ pos i) (f64-vec-ref src i)) src pos (fx+ i 1) cnt)))
+
+  ;; Concatenates worker strip f64-vecs into reusable unique dst[0..n).
+  (def- concat-f64-strips! ((strips (vec f64-vec)) (k i64) (pos i64) (dst !f64-vec)) -> !f64-vec
+    (if (fx>= k (len strips)) dst
+      (let* ((s (at strips k)) (sl (f64-vec-len s)))
+        (concat-f64-strips! strips (fx+ k 1) (fx+ pos sl) (copy-f64-into! dst s pos 0 sl)))))
+
+  ;; Counts destination-tile edge populations (2048-vertex = 16 KiB L1d tiles, shift 11) in one linear pass.
+  (def- tile-count-edges! ((cnt !i32-vec) (adj &i32-vec) (p i64) (m i64)) -> !i32-vec
+    (if (fx>= p m) cnt
+      (let ((t0 (fxshr (i32-vec-ref adj p) 11)))
+        (tile-count-edges! (i32-vec-set cnt t0 (fx+ (i32-vec-ref cnt t0) 1)) adj (fx+ p 1) m))))
+
+  ;; Stably partitions CSR edges (u -> v) into contiguous 2048-vertex L1d tiles packed as i32 (u<<16)|v (0-ULP CSR order!).
+  (def- tile-pack-edges! ((tedges !i32-vec) (cur !i32-vec) (off &i32-vec) (adj &i32-vec)
+                          (u i64) (n i64) (p i64) (hi i64)) -> i32-vec
+    (cond
+      ((fx< p hi)
+       (let* ((v (i32-vec-ref adj p)) (t0 (fxshr v 11)) (pos (i32-vec-ref cur t0))
+              (raw (fxor (fxshl (fx- u 1) 16) v))
+              (pk (if (fx>= raw 2147483648) (fx- raw 4294967296) raw)))
+         (tile-pack-edges! (i32-vec-set tedges pos pk) (i32-vec-set cur t0 (fx+ pos 1))
+           off adj u n (fx+ p 1) hi)))
+      ((fx>= u n) tedges)
+      (t (tile-pack-edges! tedges cur off adj (fx+ u 1) n hi (i32-vec-ref off (fx+ u 1))))))
+
+  ;; 8-wide AVX-512 vmulpd + vdivpd precomputation of scale[u] = (alpha * cur[u]) / safe-d[u] (0-ULP bit-exact IEEE-754!).
+  (def- fill-scale-div! ((out !f64-vec) (cur &f64-vec) (sd &f64-vec) (alpha f64) (i i64) (n i64)) -> !f64-vec
+    (if (fx>= i n) out
+      (fill-scale-div! (f64-vec-set out i (f64/ (f64* alpha (f64-vec-ref cur i)) (f64-vec-ref sd i)))
+        cur sd alpha (fx+ i 1) n)))
+
+  ;; 8-wide AVX-512 vmulpd fast path for contiguous degree-8 vertex range [i..end): scale[u] = (alpha*0.125) * cur[u].
+  (def- fill-scale-mul! ((out !f64-vec) (cur &f64-vec) (s8 f64) (i i64) (end i64)) -> !f64-vec
+    (if (fx>= i end) out
+      (fill-scale-mul! (f64-vec-set out i (f64* s8 (f64-vec-ref cur i))) cur s8 (fx+ i 1) end)))
+
+  ;; Precomputes scale[0..n) = (alpha * cur[u]) / safe-d[u] (using 8-wide ZMM vmulpd on deg-8 runs, vdivpd elsewhere).
+  (def- rank-prep-scale! ((ctx RankCtx) (n i64) (cur &f64-vec) (scl !f64-vec)) -> !f64-vec
+    (let* ((alpha (rankctx-alpha ctx)) (sd (rankctx-safe-d ctx))
+           (dlo (rankctx-deg8-lo ctx)) (dhi (rankctx-deg8-hi ctx))
+           ((sc1 !f64-vec) (if (fx> dlo 0) (fill-scale-div! scl cur sd alpha 0 dlo) scl))
+           ((sc2 !f64-vec) (if (fx< dlo dhi) (fill-scale-mul! sc1 cur (f64* alpha 0.125) dlo dhi) sc1)))
+      (if (fx< dhi n) (fill-scale-div! sc2 cur sd alpha dhi n) sc2)))
+
+  ;; Zero-alloc sequential PageRank push step (0-BCE deg8/flat scatter, exact baseline T=1 speed).
+  (def- rank-step-scatter-seq ((ctx RankCtx) (n i64) (cur &f64-vec) (nxt !f64-vec)) -> !f64-vec
     (let* ((dang (rankctx-dang ctx))
            (dm (dangling-b 0.0 0.0 dang cur 0 (len dang)))
            (alpha (rankctx-alpha ctx))
@@ -221,6 +451,53 @@
           (if (fx< dhi n) (rank-unit-range o2 alpha off adj cur dhi n) o2))
         (rank-w-scatter seed 0.0 alpha (rankctx-off ctx) (rankctx-adj ctx)
           (rankctx-w ctx) (rankctx-d ctx) cur 0 n 0 0))))
+
+  ;; Executes one full PageRank step (parallel L1d-tiled push, parallel pull-CSR, or sequential tiled/deg8/weighted push).
+  ;; Executes one parallel PageRank step (parallel L1d-tiled push or parallel pull-CSR, delegating fallback to seq).
+  (def- rank-step-scatter-par ((ctx RankCtx) (n i64) (cur &f64-vec) (nxt !f64-vec) (scl f64-vec)) -> !f64-vec
+    (let* ((dang (rankctx-dang ctx))
+           (dm (dangling-b 0.0 0.0 dang cur 0 (len dang)))
+           (alpha (rankctx-alpha ctx))
+           (base (f64+ (f64- 1.0 alpha) (f64* alpha dm)))
+           (t-rgs (rankctx-tile-rgs ctx))
+           (in-rgs (rankctx-in-ranges ctx)))
+      (cond
+        ((fx> (len t-rgs) 0)
+         (let* ((tedges (rankctx-tedges ctx)) (toff (rankctx-tile-off ctx))
+                (uni (rankctx-uniform ctx)) (pref (rankctx-pref ctx))
+                (seed0 (f64* base (rankctx-inv-n ctx)))
+                (strips (pmap-vec
+                          (lambda ((rg (pair i64 i64))) -> f64-vec
+                            (let* ((t0 (car rg)) (t1 (cdr rg))
+                                   (v0 (fxshl t0 11)) (v1a (fxshl t1 11)) (v1 (if (fx< v1a n) v1a n))
+                                   (vlen (fx- v1 v0))
+                                   (e0 (i32-vec-ref toff t0)) (e1 (i32-vec-ref toff t1))
+                                   (e4 (fx+ e0 (fxand (fx- e1 e0) -4)))
+                                   ((o0 !f64-vec) (if uni (f64-vec-make vlen seed0)
+                                                    (scaled-offset (f64-vec-make vlen 0.0) base pref v0 0 vlen)))
+                                   ((o1 !f64-vec) (rank-tile-strip-4x! o0 scl tedges e0 e4 v0)))
+                              (rank-tile-strip-tail! o1 scl tedges e4 e1 v0)))
+                          t-rgs)))
+           (concat-f64-strips! strips 0 0 nxt)))
+        ((fx> (len in-rgs) 0)
+         (let* ((in-off (rankctx-in-off ctx)) (in-src (rankctx-in-src ctx)) (in-w (rankctx-in-w ctx))
+                (pref (rankctx-pref ctx)) (uni (rankctx-uniform ctx)) (unit (rankctx-unit ctx))
+                (seed0 (f64* base (rankctx-inv-n ctx)))
+                (strips (pmap-vec
+                          (lambda ((rg (pair i64 i64))) -> f64-vec
+                            (let* ((v0 (car rg)) (v1 (cdr rg)) (vlen (fx- v1 v0))
+                                   (lo (i32-vec-ref in-off v0)) (hi (i32-vec-ref in-off (fx+ v0 1)))
+                                   (vv0 (fxor (fxshl v0 26) v0)))
+                              (cond
+                                ((and uni unit)
+                                 (pull-unit-strip! (f64-vec-make vlen 0.0) seed0 seed0 in-off in-src scl lo hi vv0))
+                                (uni
+                                 (pull-w-strip! (f64-vec-make vlen 0.0) seed0 seed0 in-off in-src in-w scl lo hi vv0))
+                                (t (ppr-pull-strip in-off in-src in-w scl pref base unit v0 v0 v1 lo
+                                     (f64-vec-make vlen 0.0))))))
+                          in-rgs)))
+           (concat-f64-strips! strips 0 0 nxt)))
+        (t (rank-step-scatter-seq ctx n cur nxt)))))
 
   ;; 4-accumulator early-exit L1(cur, nxt) over [0..n4): since every |cur[i]-nxt[i]| >= 0, exits as soon as
   ;; partial sum exceeds thresh (1.01*tol), eliminating 99%+ of L1 memory sweeps on non-converged PageRank steps!
@@ -246,18 +523,15 @@
       (let ((a (f64-vec-ref cur i)) (b (f64-vec-ref nxt i)))
         (l1-tail cur nxt (fx+ i 1) n (f64+ d (f64- (if (f64> a b) a b) (if (f64< a b) a b)))))))
 
-  ;; Self-tail-recursive PageRank loop for n >= 64 using 0-BCE deg8/flat scatter + early-exit L1 + sticky periodic mass guard.
-  ;; Checks f64-vec-sum on iter 1, every 16th step, before convergence, and on every step once normalization is ever needed.
-  (def- rank-iter-fast ((n i64) (ctx RankCtx) (iter i64) (cur !f64-vec) (nxt !f64-vec) (every bool))
+  ;; Pure sequential PageRank loop for n >= 64 (zero pmap-vec reachability, 0-BCE deg8/flat scatter + sticky mass guard).
+  (def- rank-iter-fast-seq ((n i64) (ctx RankCtx) (iter i64) (cur !f64-vec) (nxt !f64-vec) (every bool))
     -> (r/Result Ranking str)
-    (let* (((o1 !f64-vec) (rank-step-scatter ctx n cur nxt))
+    (let* (((o1 !f64-vec) (rank-step-scatter-seq ctx n cur nxt))
            (chk-sum (or every (not (rankctx-unit ctx)) (fx= iter 1) (fx= (fxand iter 15) 0)))
            (tot (if chk-sum (f64-vec-sum o1) 1.0))
            (need-div (and chk-sum (f64< 0.0 tot) (or (f64< tot 0.9999999999999) (f64> tot 1.0000000000001))))
            ((o2 !f64-vec) (if need-div (divide o1 tot 0 n) o1))
-           (n4 (fxand n -4))
-           (tol (rankctx-tol ctx))
-           (thresh (f64* 1.01 tol))
+           (n4 (fxand n -4)) (tol (rankctx-tol ctx)) (thresh (f64* 1.01 tol))
            (diff0 (l1-4! cur o2 0 n4 thresh 0.0 0.0 0.0 0.0))
            (diff1 (if (f64> diff0 thresh) diff0 (l1-tail cur o2 n4 n diff0)))
            (steps (rankctx-steps ctx))
@@ -272,20 +546,56 @@
            (cond
              ((f64< d-exact tol)
               (let* ((a cur)
-                     (res (if ndc (l1 0.0 0.0 a (rank-raw-verify ctx a n) 0 n) d-exact))
+                     (res (if ndc (l1 0.0 0.0 a (rank-step-scatter-seq ctx n a (f64-vec-make (len a) 0.0)) 0 n) d-exact))
                      (msv (mass 0.0 0.0 a 0 n)))
                 (cond ((and (f64< res tol) (f64< 0.9999999999999 msv) (f64< msv 1.0000000000001))
                        (r/Ok (make-ranking (if (fx= (len a) n) a (trim-f64-vec a 0 n (f64-vec-make n 0.0))) res iter)))
                       ((fx= iter steps) (r/Err "graph: PageRank did not converge"))
-                      (t (rank-iter-fast n ctx (fx+ iter 1) o3 (f64-vec-make (len a) 0.0) evc)))))
+                      (t (rank-iter-fast-seq n ctx (fx+ iter 1) o3 (f64-vec-make (len a) 0.0) evc)))))
              ((fx= iter steps) (r/Err "graph: PageRank did not converge"))
-             (t (rank-iter-fast n ctx (fx+ iter 1) o3 cur evc)))))
+             (t (rank-iter-fast-seq n ctx (fx+ iter 1) o3 cur evc)))))
         ((fx= iter steps) (r/Err "graph: PageRank did not converge"))
-        (t (rank-iter-fast n ctx (fx+ iter 1) o2 cur ev)))))
+        (t (rank-iter-fast-seq n ctx (fx+ iter 1) o2 cur ev)))))
 
-  ;; Self-tail-recursive PageRank power iteration loop for small graphs (n < 64, exact Kahan per step).
+  ;; Parallel PageRank loop for n >= 64 using pmap-vec tiled push or incoming-CSR pull strips (sticky mass guard parity).
+  (def- rank-iter-fast-par ((n i64) (ctx RankCtx) (iter i64) (cur !f64-vec) (nxt !f64-vec) (every bool))
+    -> (r/Result Ranking str)
+    (let* ((sc-len (if (fx> (i32-vec-len (rankctx-tedges ctx)) 0) 65600 n))
+           (sc-ro (rank-prep-scale! ctx n cur (f64-vec-make sc-len 0.0)))
+           ((o1 !f64-vec) (rank-step-scatter-par ctx n cur nxt sc-ro))
+           (chk-sum (or every (not (rankctx-unit ctx)) (fx= iter 1) (fx= (fxand iter 15) 0)))
+           (tot (if chk-sum (f64-vec-sum o1) 1.0))
+           (need-div (and chk-sum (f64< 0.0 tot) (or (f64< tot 0.9999999999999) (f64> tot 1.0000000000001))))
+           ((o2 !f64-vec) (if need-div (divide o1 tot 0 n) o1))
+           (n4 (fxand n -4)) (tol (rankctx-tol ctx)) (thresh (f64* 1.01 tol))
+           (diff0 (l1-4! cur o2 0 n4 thresh 0.0 0.0 0.0 0.0))
+           (diff1 (if (f64> diff0 thresh) diff0 (l1-tail cur o2 n4 n diff0)))
+           (steps (rankctx-steps ctx))
+           (ev (or every need-div)))
+      (cond
+        ((f64< diff1 thresh)
+         (let* ((totc (if chk-sum tot (f64-vec-sum o2)))
+                (ndc (or need-div (and (f64< 0.0 totc) (or (f64< totc 0.9999999999999) (f64> totc 1.0000000000001)))))
+                ((o3 !f64-vec) (if (and (not need-div) ndc) (divide o2 totc 0 n) o2))
+                (d-exact (l1 0.0 0.0 cur o3 0 n))
+                (evc (or every ndc)))
+           (cond
+             ((f64< d-exact tol)
+              (let* ((a cur)
+                     (res (if ndc (l1 0.0 0.0 a (rank-step-scatter-par ctx n a (f64-vec-make (len a) 0.0) sc-ro) 0 n) d-exact))
+                     (msv (mass 0.0 0.0 a 0 n)))
+                (cond ((and (f64< res tol) (f64< 0.9999999999999 msv) (f64< msv 1.0000000000001))
+                       (r/Ok (make-ranking (if (fx= (len a) n) a (trim-f64-vec a 0 n (f64-vec-make n 0.0))) res iter)))
+                      ((fx= iter steps) (r/Err "graph: PageRank did not converge"))
+                      (t (rank-iter-fast-par n ctx (fx+ iter 1) o3 (f64-vec-make (len a) 0.0) evc)))))
+             ((fx= iter steps) (r/Err "graph: PageRank did not converge"))
+             (t (rank-iter-fast-par n ctx (fx+ iter 1) o3 cur evc)))))
+        ((fx= iter steps) (r/Err "graph: PageRank did not converge"))
+        (t (rank-iter-fast-par n ctx (fx+ iter 1) o2 cur ev)))))
+
+  ;; Self-tail-recursive sequential PageRank power iteration loop for small graphs (n < 64, exact Kahan per step).
   (def- rank-iter ((n i64) (ctx RankCtx) (iter i64) (cur !f64-vec) (nxt !f64-vec)) -> (r/Result Ranking str)
-    (let* (((o1 !f64-vec) (rank-step-scatter ctx n cur nxt))
+    (let* (((o1 !f64-vec) (rank-step-scatter-seq ctx n cur nxt))
            (tot (mass 0.0 0.0 o1 0 n))
            (need-div (and (not (f64= tot 1.0)) (f64< 0.0 tot)))
            ((o2 !f64-vec) (if need-div (divide o1 tot 0 n) o1))
@@ -294,8 +604,8 @@
            (steps (rankctx-steps ctx)))
       (cond
         ((f64< diff tol)
-         (let* ((a cur) (raw (rank-raw-verify ctx a n)) (res (l1 0.0 0.0 a raw 0 n))
-                (msv (mass 0.0 0.0 a 0 n)))
+         (let* ((a cur) (raw (rank-step-scatter-seq ctx n a (f64-vec-make (len a) 0.0)))
+                (res (l1 0.0 0.0 a raw 0 n)) (msv (mass 0.0 0.0 a 0 n)))
            (cond ((and (f64< res tol) (f64< 0.9999999999999 msv) (f64< msv 1.0000000000001))
                   (r/Ok (make-ranking a res iter)))
                  ((fx= iter steps) (r/Err "graph: PageRank did not converge"))
@@ -303,13 +613,17 @@
         ((fx= iter steps) (r/Err "graph: PageRank did not converge"))
         (t (rank-iter n ctx (fx+ iter 1) o2 cur)))))
 
-  ;; Personalized PageRank uses the normalized preference for teleportation and dangling mass.
+  ;; Personalized PageRank uses the normalized preference for teleportation and dangling mass (pure sequential).
   (def (graph-ppr a) ((raw a) (preferences f64-vec) (damping f64) (tol f64) (steps int)) -> (r/Result Ranking str)
-    (match (g/graph-validate raw) ((r/Err e) (r/Err e)) ((r/Ok g) (ppr-checked g preferences damping tol steps nil))))
+    (match (g/graph-validate raw) ((r/Err e) (r/Err e)) ((r/Ok g) (ppr-checked-seq g preferences damping tol steps nil))))
 
-  ;; Runs personalized or uniform PageRank after the common CSR checks.
-  (def- ppr-checked ((g g/AnalyticsGraph) (preferences f64-vec) (damping f64) (tol f64) (steps int) (uniform bool))
-    -> (r/Result Ranking str)
+  ;; Parallel pmap-vec Personalized PageRank (100% bit-exact f64->bits with graph-ppr across all worker counts).
+  (def (graph-ppr-par a) ((raw a) (preferences f64-vec) (damping f64) (tol f64) (steps int)) -> (r/Result Ranking str)
+    (match (g/graph-validate raw) ((r/Err e) (r/Err e)) ((r/Ok g) (ppr-checked-par g preferences damping tol steps nil))))
+
+  ;; Runs sequential personalized or uniform PageRank after common CSR checks (zero pool runtime linkage).
+  (def- ppr-checked-seq ((g g/AnalyticsGraph) (preferences f64-vec) (damping f64) (tol f64) (steps int)
+                         (uniform bool)) -> (r/Result Ranking str)
     (let* ((off (g/graph-offsets g)) (n (fx- (len off) 1)) (budget (iteration-budget tol steps)))
       (cond ((not (and (f64< 0.0 damping) (f64< damping 1.0) (fx> budget 0))) (r/Err "graph: invalid PageRank parameters"))
             ((and (not uniform) (not (fx= (len preferences) n))) (r/Err "graph: invalid preference length"))
@@ -317,37 +631,100 @@
             ((and (not uniform) (not (preference? preferences 0 n))) (r/Err "graph: invalid preference weight"))
             (t (let ((s (if uniform (f64 n) (mass 0.0 0.0 preferences 0 n))))
                  (if (f64< 0.0 s)
-                   (let* ((w (g/graph-weights g))
-                          (unit (fx= (len w) 0))
+                   (let* ((w (g/graph-weights g)) (unit (fx= (len w) 0))
                           (d (if unit (f64-vec-make 0 0.0) (g/graph-strengths g)))
                           (nd (count-dangling off d 0 n 0))
                           (dang (collect-dangling off d 0 n 0 (i32-vec-make nd 0)))
                           (inv-n (f64/ 1.0 (f64 n)))
                           (p (if uniform (f64-vec-make 0 0.0) (divide (scaled (f64-vec-make n 0.0) 1.0 preferences 0 n) s 0 n)))
-                          (adj (g/graph-neighbors g))
+                          (adj (g/graph-neighbors g)) (m (len adj))
                           (pad64 (and unit (fx>= n 10000) (fx<= n 65536)))
                           (vlen (if pad64 65600 n))
                           ((cur !f64-vec) (if uniform (fill-const (f64-vec-make vlen 0.0) inv-n 0 n)
                                             (scaled (f64-vec-make vlen 0.0) 1.0 p 0 n))))
                      (bind ((rlo i64) (rhi i64)) (if (and unit uniform (f64> damping 1e-100))
                                                    (longest-deg8-run off 0 n 0 0 0) (values 0 0))
-                       (let* ((use-d8 (fx>= (fx- rhi rlo) 8))
-                              (dlo (if use-d8 rlo 0)) (dhi (if use-d8 rhi 0))
+                       (let* ((use-d8 (fx>= (fx- rhi rlo) 8)) (dlo (if use-d8 rlo 0)) (dhi (if use-d8 rhi 0))
                               (ddelta (if use-d8 (fx- (i32-vec-ref off dlo) (fxshl dlo 3)) 0))
+                              (z32 (i32-vec-make 0 0)) (zf (f64-vec-make 0 0.0)) (zr (vec))
                               (ctx (make-rankctx off adj w d p dang damping inv-n tol budget uniform unit
-                                     dlo dhi ddelta)))
+                                     dlo dhi ddelta z32 zf z32 zr z32 z32 zf zr)))
                          (if (fx>= n 64)
-                           (rank-iter-fast n ctx 1 cur (f64-vec-make vlen 0.0) nil)
+                           (rank-iter-fast-seq n ctx 1 cur (f64-vec-make vlen 0.0) nil)
                            (rank-iter n ctx 1 cur (f64-vec-make n 0.0))))))
                    (r/Err "graph: preferences have zero mass")))))))
 
-  ;; Standard PageRank supplies uniform teleportation weights.
+  ;; Runs parallel personalized or uniform PageRank using L1d-tiled push or incoming-CSR pull pmap-vec strips.
+  (def- ppr-checked-par ((g g/AnalyticsGraph) (preferences f64-vec) (damping f64) (tol f64) (steps int)
+                         (uniform bool)) -> (r/Result Ranking str)
+    (let* ((off (g/graph-offsets g)) (n (fx- (len off) 1)) (budget (iteration-budget tol steps)))
+      (cond ((not (and (f64< 0.0 damping) (f64< damping 1.0) (fx> budget 0))) (r/Err "graph: invalid PageRank parameters"))
+            ((and (not uniform) (not (fx= (len preferences) n))) (r/Err "graph: invalid preference length"))
+            ((fx= n 0) (r/Ok (make-ranking (f64-vec-make 0 0.0) 0.0 0)))
+            ((and (not uniform) (not (preference? preferences 0 n))) (r/Err "graph: invalid preference weight"))
+            (t (let ((s (if uniform (f64 n) (mass 0.0 0.0 preferences 0 n))))
+                 (if (f64< 0.0 s)
+                   (let* ((w (g/graph-weights g)) (unit (fx= (len w) 0))
+                          (d (if unit (f64-vec-make 0 0.0) (g/graph-strengths g)))
+                          (nd (count-dangling off d 0 n 0))
+                          (dang (collect-dangling off d 0 n 0 (i32-vec-make nd 0)))
+                          (inv-n (f64/ 1.0 (f64 n)))
+                          (p (if uniform (f64-vec-make 0 0.0) (divide (scaled (f64-vec-make n 0.0) 1.0 preferences 0 n) s 0 n)))
+                          (adj (g/graph-neighbors g)) (m (len adj))
+                          (mc (g/graphanalyticslimits-max-cells (g/graph-limits g)))
+                          (pad64 (and unit (fx>= n 10000) (fx<= n 65536)))
+                          (pull-cells (fx+ (fx+ n 1) (if unit m (fxshl m 1)))))
+                     (bind ((rlo i64) (rhi i64)) (if (and unit uniform (f64> damping 1e-100))
+                                                   (longest-deg8-run off 0 n 0 0 0) (values 0 0))
+                       (let* ((use-d8 (fx>= (fx- rhi rlo) 8))
+                              (dlo (if use-d8 rlo 0)) (dhi (if use-d8 rhi 0))
+                              (ddelta (if use-d8 (fx- (i32-vec-ref off dlo) (fxshl dlo 3)) 0))
+                              (use-tile (and pad64 (fx>= m 32768) (fx< (fxshl (fx- dhi dlo) 3) n)))
+                              (use-pull (and (not use-tile) (fx>= m 65536) (fx>= n 2048) (<= pull-cells mc)))
+                              (vlen (if (and pad64 (not use-pull)) 65600 n))
+                              ((cur !f64-vec) (if uniform (fill-const (f64-vec-make vlen 0.0) inv-n 0 n)
+                                                (scaled (f64-vec-make vlen 0.0) 1.0 p 0 n)))
+                              (safe-d (cond
+                                        ((or use-tile (and use-pull unit)) (build-safe-d-off! (f64-vec-make n 1.0) off 0 n))
+                                        (use-pull (build-safe-d-w! (f64-vec-make n 1.0) d 0 n))
+                                        (t (f64-vec-make 0 0.0)))))
+                         (bind ((toff i32-vec) (tedges i32-vec))
+                           (if use-tile (build-tile-edges-with-off off adj n) (values (i32-vec-make 0 0) (i32-vec-make 0 0)))
+                           (bind ((in-off i32-vec) (in-src i32-vec) (in-w f64-vec))
+                             (if use-pull (build-in-csr off adj w n)
+                               (values (i32-vec-make 0 0) (i32-vec-make 0 0) (f64-vec-make 0 0.0)))
+                             (let* ((nb (if (fx>= m 524288) 16 8))
+                                    (nt (if use-tile (fx- (i32-vec-len toff) 1) 0))
+                                    (t-rgs0 (if (and use-tile (fx>= m 65536) (fx>= nt 8))
+                                              (make-nnz-ranges toff nt (if (fx< nb nt) nb nt)) (vec)))
+                                    (t-rgs (if (fx>= (len t-rgs0) 4) t-rgs0 (vec)))
+                                    (in-rgs (if use-pull (make-nnz-ranges in-off n nb) (vec)))
+                                    (ctx (make-rankctx off adj w d p dang damping inv-n tol budget uniform unit
+                                           dlo dhi ddelta tedges safe-d toff t-rgs in-off in-src in-w in-rgs)))
+                               (cond
+                                 ((or (fx> (len t-rgs) 0) (fx> (len in-rgs) 0))
+                                  (rank-iter-fast-par n ctx 1 cur (f64-vec-make vlen 0.0) nil))
+                                 ((fx>= n 64)
+                                  (rank-iter-fast-seq n ctx 1 cur (f64-vec-make vlen 0.0) nil))
+                                 (t (rank-iter n ctx 1 cur (f64-vec-make n 0.0))))))))))
+                   (r/Err "graph: preferences have zero mass")))))))
+
+  ;; Standard PageRank supplies uniform teleportation weights (pure sequential, zero pool linkage).
   (def (graph-pagerank a) ((raw a) (damping f64) (tol f64) (steps int)) -> (r/Result Ranking str)
     (match (g/graph-validate raw)
       ((r/Err e) (r/Err e))
       ((r/Ok g)
        (if (and (f64< 0.0 damping) (f64< damping 1.0) (fx> (iteration-budget tol steps) 0))
-         (ppr-checked g (f64-vec-make 0 0.0) damping tol steps t)
+         (ppr-checked-seq g (f64-vec-make 0 0.0) damping tol steps t)
+         (r/Err "graph: invalid PageRank parameters")))))
+
+  ;; Parallel pmap-vec PageRank (100% bit-exact f64->bits with graph-pagerank across all worker counts).
+  (def (graph-pagerank-par a) ((raw a) (damping f64) (tol f64) (steps int)) -> (r/Result Ranking str)
+    (match (g/graph-validate raw)
+      ((r/Err e) (r/Err e))
+      ((r/Ok g)
+       (if (and (f64< 0.0 damping) (f64< damping 1.0) (fx> (iteration-budget tol steps) 0))
+         (ppr-checked-par g (f64-vec-make 0 0.0) damping tol steps t)
          (r/Err "graph: invalid PageRank parameters")))))
 
   ;; Sums squares in the same order on all targets.
@@ -400,907 +777,112 @@
         ((fx= i steps) (r/Err "graph: HITS did not converge"))
         (t (hits-iterate off adj w next n tol (fx+ i 1) steps)))))
 
-  ;; Reports zeros for an empty operator and unit hub and authority scores otherwise.
+  ;; Reports zeros for an empty operator and unit hub and authority scores otherwise (pure sequential, zero pool linkage).
   (def (graph-hits a) ((raw a) (tol f64) (steps int)) -> (r/Result Hits str)
-    (match (g/graph-validate raw) ((r/Err e) (r/Err e)) ((r/Ok g) (hits-checked g tol steps))))
+    (match (g/graph-validate raw) ((r/Err e) (r/Err e)) ((r/Ok g) (hits-checked-seq g tol steps))))
 
-  ;; Runs HITS after CSR validation.
-  (def- hits-checked ((g g/AnalyticsGraph) (tol f64) (steps int)) -> (r/Result Hits str)
-    (let* ((n (fx- (len (g/graph-offsets g)) 1)) (budget (iteration-budget tol steps)))
+  ;; Pure sequential HITS entrypoint after CSR validation (zero transpose cost, zero pool linkage).
+  (def- hits-checked-seq ((g g/AnalyticsGraph) (tol f64) (steps int)) -> (r/Result Hits str)
+    (let* ((off (g/graph-offsets g)) (adj (g/graph-neighbors g)) (w (g/graph-weights g))
+           (n (fx- (len off) 1)) (m (len adj)) (budget (iteration-budget tol steps)))
       (cond ((fx= budget 0) (r/Err "graph: invalid HITS parameters"))
-            ((fx= (len (g/graph-neighbors g)) 0)
-             (let ((z (f64-vec-make n 0.0))) (r/Ok (make-hits z z 0.0 0))))
-            (t (hits-iterate (g/graph-offsets g) (g/graph-neighbors g) (g/graph-weights g)
-                 (f64-vec-make n (f64/ 1.0 (f64sqrt (f64 n)))) n tol 1 budget)))))
+            ((fx= m 0) (let ((z (f64-vec-make n 0.0))) (r/Ok (make-hits z z 0.0 0))))
+            (t (hits-iterate off adj w (f64-vec-make n (f64/ 1.0 (f64sqrt (f64 n)))) n tol 1 budget)))))
 
-  ;; Every in-range path is below this sentinel, even with the largest admitted weights.
-  (def- infinity () -> f64 1e200)
+  ;; Parallel pmap-vec HITS (100% bit-exact f64->bits with graph-hits; defers transpose past iter 1 and skips degenerate stars).
+  (def (graph-hits-par a) ((raw a) (tol f64) (steps int)) -> (r/Result Hits str)
+    (match (g/graph-validate raw) ((r/Err e) (r/Err e)) ((r/Ok g) (hits-checked-par g tol steps))))
 
-  ;; Distance, multiplicity and dependency occupy three packed planes in weighted scratch.
-  (struct Source (dep f64-vec) (classic f64) (harmonic f64))
+  ;; Finds maximum row degree in CSR offsets off[0..n] to reject degenerate outbound stars before parallelizing.
+  (def- max-csr-deg ((off &i32-vec) (u i64) (n i64) (lo i64) (md i64)) -> i64
+    (if (fx>= u n) md
+      (let* ((hi (i32-vec-ref off (fx+ u 1))) (d (fx- hi lo)))
+        (max-csr-deg off (fx+ u 1) n hi (if (fx> d md) d md)))))
 
-  ;; Initializes one source's distance plane; the other planes start at zero.
-  (def- init ((n i64) (u i64) (a !f64-vec)) -> !f64-vec
-    (if (fx>= u n) a (init n (fx+ u 1) (f64-vec-set a u (infinity)))))
+  ;; Finds maximum count in i32-vec cnt[0..n) to reject degenerate inbound stars before allocating transpose buffers.
+  (def- max-i32-val ((cnt &i32-vec) (u i64) (n i64) (md i64)) -> i64
+    (if (fx>= u n) md
+      (let ((d (i32-vec-ref cnt u))) (max-i32-val cnt (fx+ u 1) n (if (fx> d md) d md)))))
 
-  ;; Positive IEEE-754 keys order like unsigned integers. Split into fixnum words.
-  (def- key-high ((bits int)) -> i64
-    (let ((x (/ bits 1073741824))) (if (fixnump x) x 0)))
+  ;; Shared CSR and nnz-balanced strip state for bit-exact parallel pull-CSR HITS iterations.
+  (struct HitsCtx (off i32-vec) (adj i32-vec) (w f64-vec) (in-off i32-vec) (in-src i32-vec) (in-w f64-vec)
+    (out-rgs (vec (pair i64 i64))) (in-rgs (vec (pair i64 i64))) (unit bool))
 
-  ;; The low word and the high word both fit in a fixnum even for the largest keys.
-  (def- key-low ((bits int)) -> i64
-    (let ((x (mod bits 1073741824))) (if (fixnump x) x 0)))
+  ;; Evaluates one parallel pull-CSR HITS matvec (A^T h or A a) across nnz-balanced strips into a fresh n-lane vector.
+  (def- hits-par-matvec ((off i32-vec) (adj i32-vec) (w f64-vec) (rgs (vec (pair i64 i64)))
+                          (src f64-vec) (n i64) (unit bool)) -> !f64-vec
+    (let ((strips (pmap-vec
+                    (lambda ((rg (pair i64 i64))) -> f64-vec
+                      (let* ((v0 (car rg)) (v1 (cdr rg)) (vlen (fx- v1 v0))
+                             (lo (i32-vec-ref off v0)) (hi (i32-vec-ref off (fx+ v0 1)))
+                             (vv0 (fxor (fxshl v0 26) v0)))
+                        (if unit
+                          (pull-unit-strip! (f64-vec-make vlen 0.0) 0.0 0.0 off adj src lo hi vv0)
+                          (pull-w-strip! (f64-vec-make vlen 0.0) 0.0 0.0 off adj w src lo hi vv0))))
+                    rgs)))
+      (concat-f64-strips! strips 0 0 (f64-vec-make n 0.0))))
 
-  ;; Finds the number of significant bits in one nonnegative key word using native leading-zero count.
-  (def- width ((x i64) (n i64)) -> i64
-    (fx+ n (fx- 64 (i64-clz x))))
-
-  ;; Radix bucket is the highest bit where the key differs from the settled minimum.
-  (def- bucket ((key f64) (hi i64) (lo i64)) -> i64
-    (let* ((b (f64->bits key)) (diff (fxxor hi (key-high b))))
-      (if (fx= diff 0) (width (fxxor lo (key-low b)) 0) (width diff 30))))
-
-  ;; Inserts at the head of an intrusive doubly linked bucket in constant time.
-  (def- radix-add ((h !i32-vec) (n i64) (v i64) (b i64)) -> !i32-vec
-    (let* ((head (fx+ (fx* n 3) b)) (next (i32-vec-ref h head))
-           ((h !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set h head v) v next) (fx+ n v) -1) (fx+ (fx* n 2) v) b)))
-      (if (fx< next 0) h (i32-vec-set h (fx+ n next) v))))
-
-  ;; Unlinks an existing heap entry before decrease-key or extraction.
-  (def- radix-del ((h !i32-vec) (n i64) (v i64)) -> !i32-vec
-    (let* ((slot (fx+ (fx* n 2) v)) (b (i32-vec-ref h slot)))
-      (if (fx< b 0) h
-        (let* ((next (i32-vec-ref h v)) (prev (i32-vec-ref h (fx+ n v)))
-               (p (if (fx< prev 0) (fx+ (fx* n 3) b) prev))
-               ((h !i32-vec) (i32-vec-set (i32-vec-set h p next) slot -1)))
-          (if (fx< next 0) h (i32-vec-set h (fx+ n next) prev))))))
-
-  ;; Scans a bucket for its minimum distance key (read-only borrow, O(1) stack).
-  (def- radix-min-val ((best f64) (data &f64-vec) (h &i32-vec) (v i64)) -> f64
-    (if (fx< v 0) best
-      (let ((x (f64-vec-ref data v)))
-        (radix-min-val (if (f64< x best) x best) data h (i32-vec-ref h v)))))
-
-  ;; Moves every vertex in bucket b into a strictly lower bucket; a vertex moves at most 63 times.
-  (def- redistribute-bucket ((n i64) (b i64) (hi i64) (lo i64) (data &f64-vec) (h !i32-vec)) -> !i32-vec
-    (let ((v (i32-vec-ref h (fx+ (fx* n 3) b))))
-      (if (fx< v 0) h
-        (let ((next (bucket (f64-vec-ref data v) hi lo)))
-          (redistribute-bucket n b hi lo data (radix-add (radix-del h n v) n v next))))))
-
-  ;; Fused self-tail-recursive radix-heap Dijkstra loop (edge relaxation + bucket pop, O(1) stack on Wasm32).
-  (def- radix-pop ((du f64) (mult f64) (off i32-vec) (adj i32-vec) (w f64-vec) (s i64) (n i64) (counts bool)
-                   (u i64) (p i64) (end i64) (head i64) (b i64) (hi i64) (lo i64)
-                   (data !f64-vec) (order !i32-vec) (h !i32-vec)) -> (r/Result Source str)
-    (cond
-      ((fx< p end)
-       (let* ((v (i32-vec-ref adj p)) (dv (f64-vec-ref data v)) (nd (f64+ du (f64-vec-ref w p))) (next (fx+ p 1)))
-         (cond
-           ((fx= u v) (radix-pop du mult off adj w s n counts u next end head b hi lo data order h))
-           ((and (f64= nd du) (not (f64< dv nd))) (r/Err "graph: weighted path lost strict distance ordering"))
-           ((f64< nd dv)
-            (let (((data !f64-vec) (f64-vec-set (f64-vec-set data v nd) (fx+ n v) mult)))
-              (radix-pop du mult off adj w s n counts u next end head b hi lo data order
-                (radix-add (radix-del h n v) n v (bucket nd hi lo)))))
-           ((and counts (f64= nd dv))
-            (let ((m (f64+ mult (f64-vec-ref data (fx+ n v)))))
-              (if (f64< m 1e300)
-                (radix-pop du mult off adj w s n counts u next end head b hi lo (f64-vec-set data (fx+ n v) m) order h)
-                (r/Err "graph: shortest-path multiplicity exceeds numeric range"))))
-           (t (radix-pop du mult off adj w s n counts u next end head b hi lo data order h)))))
-      ((fx= b 64) (finish-weighted off adj w s n counts head data order))
-      (t (let ((nu (i32-vec-ref h (fx+ (fx* n 3) b))))
+  ;; Parallel bit-exact HITS loop using precomputed transpose CSR + early-exit l1-4! + exact Kahan residual verification.
+  (def- hits-iterate-par ((ctx HitsCtx) (h f64-vec) (n i64) (tol f64) (i i64) (steps i64)) -> (r/Result Hits str)
+    (let* ((unit-w (hitsctx-unit ctx))
+           ((raw-a !f64-vec) (hits-par-matvec (hitsctx-in-off ctx) (hitsctx-in-src ctx) (hitsctx-in-w ctx)
+                               (hitsctx-in-rgs ctx) h n unit-w))
+           (a (unit 0.0 0 n raw-a))
+           ((raw-h !f64-vec) (hits-par-matvec (hitsctx-off ctx) (hitsctx-adj ctx) (hitsctx-w ctx)
+                               (hitsctx-out-rgs ctx) a n unit-w))
+           (next (unit 0.0 0 n raw-h))
+           (n4 (fxand n -4)) (thresh (f64* 1.01 tol))
+           (d0 (l1-4! h next 0 n4 thresh 0.0 0.0 0.0 0.0))
+           (d1 (if (f64> d0 thresh) d0 (l1-tail h next n4 n d0))))
+      (cond
+        ((f64< d1 thresh)
+         (let ((diff (l1 0.0 0.0 h next 0 n)))
            (cond
-             ((fx< nu 0) (radix-pop 0.0 0.0 off adj w s n counts 0 0 0 head (fx+ b 1) hi lo data order h))
-             ((fx> b 0)
-              (let* ((best (radix-min-val (f64-vec-ref data nu) data h (i32-vec-ref h nu)))
-                     (bits (f64->bits best)) (nhi (key-high bits)) (nlo (key-low bits))
-                     ((h1 !i32-vec) (redistribute-bucket n b nhi nlo data h)))
-                (radix-pop 0.0 0.0 off adj w s n counts 0 0 0 head 0 nhi nlo data order h1)))
-             (t (radix-pop (f64-vec-ref data nu) (f64-vec-ref data (fx+ n nu))
-                  off adj w s n counts nu (i32-vec-ref off nu) (i32-vec-ref off (fx+ nu 1))
-                  (fx+ head 1) 0 hi lo data (i32-vec-set order head nu) (radix-del h n nu))))))))
-
-  ;; Accumulates weighted reverse dependencies for one vertex over borrowed data (O(1) stack).
-  (def- dep-w-row ((du f64) (su f64) (sum f64) (adj i32-vec) (w f64-vec) (n i64)
-                   (p i64) (end i64) (data &f64-vec)) -> f64
-    (if (fx>= p end) sum
-      (let* ((v (i32-vec-ref adj p)) (dv (f64-vec-ref data v)) (nd (f64+ du (f64-vec-ref w p)))
-             (x (if (and (f64< du dv) (f64= nd dv))
-                  (f64* (f64/ su (f64-vec-ref data (fx+ n v))) (f64+ 1.0 (f64-vec-ref data (fx+ (fx* n 2) v)))) 0.0)))
-        (dep-w-row du su (f64+ sum x) adj w n (fx+ p 1) end data))))
-
-  ;; Reverse Brandes sweep over weighted DAG edges using hoisted CSR vectors (self-tail-recursive).
-  (def- dep-w ((off i32-vec) (adj i32-vec) (w f64-vec) (s i64) (n i64) (order i32-vec) (i i64)
-               (data !f64-vec)) -> (r/Result Source str)
-    (if (fx< i 0) (r/Ok (make-source data 0.0 0.0))
-      (let ((u (i32-vec-ref order i)))
-        (if (fx= u s) (dep-w off adj w s n order (fx- i 1) data)
-          (let ((sum (dep-w-row (f64-vec-ref data u) (f64-vec-ref data (fx+ n u)) 0.0 adj w n
-                       (i32-vec-ref off u) (i32-vec-ref off (fx+ u 1)) data)))
-            (dep-w off adj w s n order (fx- i 1) (f64-vec-set data (fx+ (fx* n 2) u) sum)))))))
-
-  ;; Reduces reachable weighted distances, excluding the source at position 0.
-  (def- distances-w ((sum f64) (harm f64) (order i32-vec) (data f64-vec) (n i64) (i i64) (reach i64)) -> (r/Result Source str)
-    (if (fx<= i 0)
-      (r/Ok (make-source data (if (fx< reach 1) 0.0 (f64* (f64/ (f64 reach) sum) (f64/ (f64 reach) (f64 (fx- n 1))))) harm))
-      (let ((d (f64-vec-ref data (i32-vec-ref order i))))
-        (distances-w (f64+ sum d) (f64+ harm (f64/ 1.0 d)) order data n (fx- i 1) reach))))
-
-  ;; Dispatches weighted reverse dependency or outgoing distance reduction.
-  (def- finish-weighted ((off i32-vec) (adj i32-vec) (w f64-vec) (s i64) (n i64) (counts bool) (head i64)
-                         (data !f64-vec) (order i32-vec)) -> (r/Result Source str)
-    (if counts (dep-w off adj w s n order (fx- head 1) data)
-      (distances-w 0.0 0.0 order data n (fx- head 1) (fx- head 1))))
-
-  ;; Runs one independent weighted Dijkstra source.
-  (def- weighted-source ((off i32-vec) (adj i32-vec) (w f64-vec) (n i64) (s i64) (counts bool)) -> (r/Result Source str)
-    (if (fx= (i32-vec-ref off s) (i32-vec-ref off (fx+ s 1))) (r/Ok (make-source (f64-vec-make 0 0.0) 0.0 0.0))
-      (let* (((data !f64-vec) (init n 0 (f64-vec-make (fx* n 3) 0.0)))
-             ((data !f64-vec) (f64-vec-set (f64-vec-set data s 0.0) (fx+ n s) 1.0))
-             ((q !i32-vec) (i32-vec-make n 0)))
-        (radix-pop 0.0 0.0 off adj w s n counts 0 0 0 0 0 0 0 data q
-          (radix-add (i32-vec-make (fx+ (fx* n 3) 64) -1) n s 0)))))
-
-  ;; Packs outer-loop Brandes state to eliminate TLS parameter spills across BFS and backprop.
-  (struct BtState (off i32-vec) (adj i32-vec) (n i64) (stop i64) (stride i64))
-
-  ;; Finds the first non-isolated source in [s, stop), returning stop if none.
-  (def- next-noniso ((off i32-vec) (s i64) (stop i64)) -> i64
-    (if (or (fx>= s stop) (not (fx= (i32-vec-ref off s) (i32-vec-ref off (fx+ s 1))))) s
-      (next-noniso off (fx+ s 1) stop)))
-
-  ;; Exact multiplicity overflow check over all reached vertices io[k..end).
-  (def- bt-sig-ok? ((work &f64-vec) (io &i32-vec) (k i64) (tail i64)) -> bool
-    (or (fx>= k tail)
-        (and (f64< (f64-vec-ref work (i32-vec-ref io k)) 1e300)
-             (bt-sig-ok? work io (fx+ k 1) tail))))
-
-  ;; Marks last-layer leaf vertices queue[i..tail) with work[n+v] = 1.0/sig[v] (general recorded-DAG path, n > 64).
-  (def- set-bt-leaves ((work !f64-vec) (io &i32-vec) (i i64) (tail i64) (n i64)) -> !f64-vec
-    (if (fx>= i tail) work
-      (let* ((v (i32-vec-ref io i)) (c (f64/ 1.0 (f64-vec-ref work v))))
-        (set-bt-leaves (f64-vec-set work (fx+ n v) c) io (fx+ i 1) tail n))))
-
-  ;; Zeroes visited sigma entries work[0..n) for queue[i..tail) before the next source starts.
-  (def- reset-bt-sig ((work !f64-vec) (io &i32-vec) (i i64) (tail i64)) -> !f64-vec
-    (if (fx>= i tail) work (reset-bt-sig (f64-vec-set work (i32-vec-ref io i) 0.0) io (fx+ i 1) tail)))
-
-  ;; Division-free reverse Brandes sweep over recorded shortest-path DAG io[p..end) for general n > 64.
-  (def- dep-bt-dag-fast ((work !f64-vec) (sum f64) (io &i32-vec) (p i64) (end i64) (i i64) (n i64)) -> !f64-vec
-    (if (fx< p end)
-      (let ((cv (f64-vec-ref work (fx+ n (i32-vec-ref io p)))))
-        (dep-bt-dag-fast work (f64+ sum cv) io (fx+ p 1) end i n))
-      (let* ((u (i32-vec-ref io i)) (su (f64-vec-ref work u)) (dep (f64* su sum))
-             ((w1 !f64-vec) (f64-vec-set (f64-vec-set work (fx+ n u) (f64/ (f64+ 1.0 dep) su)) (fx+ (fxshl n 1) u) dep))
-             (i1 (fx- i 1)))
-        (if (fx<= i1 n) w1
-          (let ((di (fx+ (fx+ n 1) i1)))
-            (dep-bt-dag-fast w1 0.0 io (i32-vec-ref io di) (i32-vec-ref io (fx+ di 1)) i1 n))))))
-
-  ;; Accumulates one source's nonzero dependencies work[2n+u] into out[base+u] (general recorded-DAG path).
-  (def- bt-add-out ((out !f64-vec) (io &i32-vec) (work &f64-vec) (base i64) (i i64) (stop i64) (n i64)) -> !f64-vec
-    (if (fx>= i stop) out
-      (let* ((u (i32-vec-ref io i)) (d (f64-vec-ref work (fx+ (fxshl n 1) u))))
-        (if (f64= d 0.0)
-          (bt-add-out out io work base (fx+ i 1) stop n)
-          (let ((pos (fx+ base u)))
-            (bt-add-out (f64-vec-set out pos (f64+ (f64-vec-ref out pos) d)) io work base (fx+ i 1) stop n))))))
-
-  ;; General recorded-DAG Brandes BFS across sources [s, stop) for n > 1024 or dense graphs fitting max-cells.
-  (def- bfs-bt-dag ((su f64) (off i32-vec) (adj i32-vec) (p i64) (end i64) (nd i64)
-                    (ht i64) (dp i64) (st BtState) (io !i32-vec) (work !f64-vec) (out !f64-vec)) -> (r/Result f64-vec str)
-    (if (fx< p end)
-      (let* ((v (i32-vec-ref adj p)) (dv (i32-vec-ref io v)))
-        (if (fx< dv nd)
-          (bfs-bt-dag su off adj (fx+ p 1) end nd ht dp st io work out)
-          (let ((tail (fxand ht 67108863)) (is-new (if (fx> dv nd) 1 0))
-                (nv (f64+ su (f64-vec-ref work v))))
-            (bfs-bt-dag su off adj (fx+ p 1) end nd (fx+ ht is-new) (fx+ dp 1) st
-              (i32-vec-set (i32-vec-set (i32-vec-set io v nd) tail v) dp v)
-              (f64-vec-set work v nv) out))))
-      (let* ((n (btstate-n st)) (head (fxshr ht 26)) (tail (fxand ht 67108863))
-             ((io1 !i32-vec) (i32-vec-set io (fx+ (fx+ n 1) head) dp))
-             (done (or (fx>= head tail)
-                       (and (fx= tail (fxshl n 1))
-                            (fx= (i32-vec-ref io1 (i32-vec-ref io1 head))
-                                 (i32-vec-ref io1 (i32-vec-ref io1 (fx- tail 1))))))))
-        (cond
-          ((not done)
-           (let* ((u (i32-vec-ref io1 head)) (nsu (f64-vec-ref work u))
-                  (lo (i32-vec-ref off u)) (hi (i32-vec-ref off (fx+ u 1)))
-                  (nnd (fx+ (i32-vec-ref io1 u) 1)) (nht (fx+ ht 67108864)))
-             (bfs-bt-dag nsu off adj lo hi nnd nht dp st io1 work out)))
-          ((not (bt-sig-ok? work io1 n tail))
-           (r/Err "graph: shortest-path multiplicity exceeds numeric range"))
-          (t
-           (let* ((n3 (fx+ (fx* 3 n) 2)) (s (i32-vec-ref io1 n3))
-                  (base (i32-vec-ref io1 (fx+ n3 1))) (stop head) (i1 (fx- stop 1))
-                  ((w1 !f64-vec)
-                   (if (fx<= i1 n) work
-                     (let* (((w0 !f64-vec) (if (fx< stop tail) (set-bt-leaves work io1 stop tail n) work))
-                            (di (fx+ (fx+ n 1) i1)))
-                       (dep-bt-dag-fast w0 0.0 io1 (i32-vec-ref io1 di) (i32-vec-ref io1 (fx+ di 1)) i1 n))))
-                  ((o1 !f64-vec) (if (fx<= i1 n) out (bt-add-out out io1 w1 base (fx+ n 1) stop n)))
-                  ((w2 !f64-vec) (reset-bt-sig w1 io1 n tail))
-                  ((io2 !i32-vec) (reset-bt-io io1 n tail (fx+ n 1)))
-                  (s1 (next-noniso off (fx+ s 1) (btstate-stop st))))
-             (if (fx>= s1 (btstate-stop st))
-               (r/Ok o1)
-               (let* ((b1 (fx+ base (fx* (fx- s1 s) (btstate-stride st))))
-                      (n1 (fx+ n 1)) (doff0 (fx+ (fxshl n 1) 1)) (dbase (fx+ n3 2))
-                      ((io3 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set io2 s1 0) n s1) doff0 dbase) n3 s1) (fx+ n3 1) b1)))
-                 (bfs-bt-dag 1.0 off adj (i32-vec-ref off s1) (i32-vec-ref off (fx+ s1 1)) 1
-                   (fxor (fxshl n1 26) n1) dbase st io3 (f64-vec-set w2 s1 1.0) o1)))))))))
-
-  ;; Processes unweighted betweenness for sources [s, stop) using the general recorded-DAG fast path (n > 1024 or dense).
-  (def- bt-dag-gen-range ((st BtState) (adj i32-vec) (s i64) (base i64)
-                          (io !i32-vec) (work !f64-vec) (out !f64-vec)) -> (r/Result f64-vec str)
-    (let* ((off (btstate-off st)) (s0 (next-noniso off s (btstate-stop st))))
-      (if (fx>= s0 (btstate-stop st)) (r/Ok out)
-        (let* ((n (btstate-n st)) (b0 (fx+ base (fx* (fx- s0 s) (btstate-stride st))))
-               (n1 (fx+ n 1)) (doff0 (fx+ (fxshl n 1) 1)) (n3 (fx+ (fx* 3 n) 2)) (dbase (fx+ n3 2))
-               ((io1 !i32-vec) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set io s0 0) n s0) doff0 dbase) n3 s0) (fx+ n3 1) b0)))
-          (bfs-bt-dag 1.0 off adj (i32-vec-ref off s0) (i32-vec-ref off (fx+ s0 1)) 1
-            (fxor (fxshl n1 26) n1) dbase st io1 (f64-vec-set work s0 1.0) out)))))
-
-  ;; Serial canonical 64-source blocked runner for n > 128 (mode: 1=recorded-DAG, 0=tight-memory; bit-identical to 8c!).
-  (def- bt-dag-blocked-1c ((off i32-vec) (adj i32-vec) (n i64) (s i64) (mode i64) (io-sz i64) (wk-sz i64)
-                           (out !f64-vec)) -> (r/Result f64-vec str)
-    (if (fx>= s n) (r/Ok out)
-      (let* ((e0 (fx+ s 64)) (e (if (fx< e0 n) e0 n))
-             (st (make-btstate off adj n e 0))
-             ((io0 !i32-vec) (i32-vec-make io-sz (fx+ n 1)))
-             ((wk0 !f64-vec) (f64-vec-make wk-sz 0.0))
-             ((blk0 !f64-vec) (f64-vec-make n 0.0)))
-        (match (if (fx= mode 1) (bt-dag-gen-range st adj s 0 io0 wk0 blk0) (bt-unweighted-range st adj s 0 io0 wk0 blk0))
-          ((r/Err err) (r/Err err))
-          ((r/Ok blk) (bt-dag-blocked-1c off adj n e mode io-sz wk-sz (add-row blk 0 0 n out)))))))
-
-  ;; Accumulates one source's dependencies work[2u+1] into out[base+u] for the tight-memory/general path.
-  (def- bt-add-all-out ((out !f64-vec) (io &i32-vec) (work &f64-vec) (base i64) (i i64) (tail i64)) -> !f64-vec
-    (if (fx>= i tail) out
-      (let* ((u (i32-vec-ref io i)) (d (f64-vec-ref work (fx+ (fxshl u 1) 1))))
-        (if (f64= d 0.0)
-          (bt-add-all-out out io work base (fx+ i 1) tail)
-          (let ((pos (fx+ base u)))
-            (bt-add-all-out (f64-vec-set out pos (f64+ (f64-vec-ref out pos) d)) io work base (fx+ i 1) tail))))))
-
-  ;; Fused bit-exact reverse Brandes sweep returning updated work (self-tail-recursive, O(1) stack).
-  (def- dep-bt-all ((sum f64) (su f64) (off i32-vec) (adj i32-vec) (p i64) (end i64) (target i64) (n i64)
-                    (i i64) (io &i32-vec) (work !f64-vec)) -> !f64-vec
-    (if (fx< p end)
-      (let ((v (i32-vec-ref adj p)))
-        (if (fx= (i32-vec-ref io v) target)
-          (let* ((v2 (fxshl v 1))
-                 (term (f64* (f64/ su (f64-vec-ref work v2)) (f64+ 1.0 (f64-vec-ref work (fx+ v2 1))))))
-            (dep-bt-all (f64+ sum term) su off adj (fx+ p 1) end target n i io work))
-          (dep-bt-all sum su off adj (fx+ p 1) end target n i io work)))
-      (let* ((u (i32-vec-ref io i)) (u2 (fxshl u 1))
-             ((w1 !f64-vec) (f64-vec-set work (fx+ u2 1) sum))
-             (i1 (fx- i 1)))
-        (if (fx<= i1 n) w1
-          (let ((u2 (i32-vec-ref io i1)))
-            (dep-bt-all 0.0 (f64-vec-ref w1 (fxshl u2 1)) off adj (i32-vec-ref off u2) (i32-vec-ref off (fx+ u2 1))
-              (fx+ (i32-vec-ref io u2) 1) n i1 io w1))))))
-
-  ;; Fused unweighted Brandes BFS fallback across sources [s, stop) (strictly self-tail-recursive, O(1) stack).
-  (def- bfs-bt-all ((su f64) (off i32-vec) (adj i32-vec) (p i64) (end i64) (nd i64) (head i64) (tail i64)
-                    (st BtState) (s i64) (base i64) (io !i32-vec) (work !f64-vec) (out !f64-vec))
-    -> (r/Result f64-vec str)
-    (cond
-      ((fx< p end)
-       (let* ((v (i32-vec-ref adj p)) (dv (i32-vec-ref io v)))
-         (cond
-           ((fx< dv nd) (bfs-bt-all su off adj (fx+ p 1) end nd head tail st s base io work out))
-           ((fx= dv nd)
-            (let* ((v2 (fxshl v 1)) (m (f64+ su (f64-vec-ref work v2))))
-              (if (f64< m 1e300)
-                (bfs-bt-all su off adj (fx+ p 1) end nd head tail st s base io (f64-vec-set work v2 m) out)
-                (r/Err "graph: shortest-path multiplicity exceeds numeric range"))))
-           (t (let ((v2 (fxshl v 1)))
-                (bfs-bt-all su off adj (fx+ p 1) end nd head (fx+ tail 1) st s base
-                  (i32-vec-set (i32-vec-set io v nd) tail v)
-                  (f64-vec-set work v2 su) out))))))
-      ((fx< head tail)
-       (let ((u (i32-vec-ref io head)))
-         (bfs-bt-all (f64-vec-ref work (fxshl u 1)) off adj (i32-vec-ref off u) (i32-vec-ref off (fx+ u 1))
-           (fx+ (i32-vec-ref io u) 1) (fx+ head 1) tail st s base io work out)))
-      (t (let* ((n (btstate-n st)) (i1 (fx- tail 1))
-                ((w1 !f64-vec)
-                 (if (fx<= i1 n) work
-                   (let ((u0 (i32-vec-ref io i1)))
-                     (dep-bt-all 0.0 (f64-vec-ref work (fxshl u0 1)) off adj (i32-vec-ref off u0) (i32-vec-ref off (fx+ u0 1))
-                       (fx+ (i32-vec-ref io u0) 1) n i1 io work))))
-                ((o1 !f64-vec) (if (fx<= i1 n) out (bt-add-all-out out io w1 base (fx+ n 1) tail)))
-                ((io1 !i32-vec) (reset-bt-io io n tail (fx+ n 1)))
-                (s1 (next-noniso off (fx+ s 1) (btstate-stop st))))
-           (if (fx>= s1 (btstate-stop st))
-             (r/Ok o1)
-             (let ((b1 (fx+ base (fx* (fx- s1 s) (btstate-stride st)))))
-               (bfs-bt-all 1.0 off adj (i32-vec-ref off s1) (i32-vec-ref off (fx+ s1 1)) 1 (fx+ n 1) (fx+ n 1)
-                 st s1 b1 (i32-vec-set (i32-vec-set io1 s1 0) n s1) (f64-vec-set w1 (fxshl s1 1) 1.0) o1)))))))
-
-  ;; Resets visited dist entries in io back to unvis = n + 1 in a BCE-eligible loop.
-  (def- reset-bt-io ((io !i32-vec) (i i64) (tail i64) (unvis i64)) -> !i32-vec
-    (if (fx>= i tail) io (reset-bt-io (i32-vec-set io (i32-vec-ref io i) unvis) (fx+ i 1) tail unvis)))
-
-  ;; Processes unweighted betweenness for sources [s, stop) using the tight-memory fallback path.
-  (def- bt-unweighted-range ((st BtState) (adj i32-vec) (s i64) (base i64)
-                             (io !i32-vec) (work !f64-vec) (out !f64-vec)) -> (r/Result f64-vec str)
-    (let* ((off (btstate-off st)) (s0 (next-noniso off s (btstate-stop st))))
-      (if (fx>= s0 (btstate-stop st)) (r/Ok out)
-        (let ((n (btstate-n st)) (b0 (fx+ base (fx* (fx- s0 s) (btstate-stride st)))))
-          (bfs-bt-all 1.0 off adj (i32-vec-ref off s0) (i32-vec-ref off (fx+ s0 1)) 1 (fx+ n 1) (fx+ n 1)
-            st s0 b0 (i32-vec-set (i32-vec-set io s0 0) n s0) (f64-vec-set work (fxshl s0 1) 1.0) out)))))
-
-  ;; Reduces reachable integer distances for unweighted closeness over borrowed io (O(1) stack).
-  (def- cl-reduce-vals ((harm f64) (io &i32-vec) (n i64) (reach i64) (i i64) (dsum i64)) -> (values f64 f64)
-    (if (fx<= i n)
-      (values (if (fx< reach 1) 0.0 (f64* (f64/ (f64 reach) (f64 dsum)) (f64/ (f64 reach) (f64 (fx- n 1))))) harm)
-      (let* ((u (i32-vec-ref io i)) (d (i32-vec-ref io u)))
-        (cl-reduce-vals (f64+ harm (f64/ 1.0 (f64 d))) io n reach (fx- i 1) (fx+ dsum d)))))
-
-  ;; Fused unweighted BFS for closeness across sources [s, stop) (strictly self-tail-recursive, O(1) stack).
-  (def- bfs-cl-all ((off i32-vec) (adj i32-vec) (p i64) (end i64) (nd i64) (head i64) (tail i64)
-                    (st BtState) (s i64) (k i64) (io !i32-vec) (out !f64-vec)) -> f64-vec
-    (cond
-      ((fx< p end)
-       (let ((v (i32-vec-ref adj p)))
-         (if (fx< (i32-vec-ref io v) 0)
-           (bfs-cl-all off adj (fx+ p 1) end nd head (fx+ tail 1) st s k
-             (i32-vec-set (i32-vec-set io v nd) tail v) out)
-           (bfs-cl-all off adj (fx+ p 1) end nd head tail st s k io out))))
-      ((fx< head tail)
-       (let ((u (i32-vec-ref io head)))
-         (bfs-cl-all off adj (i32-vec-ref off u) (i32-vec-ref off (fx+ u 1))
-           (fx+ (i32-vec-ref io u) 1) (fx+ head 1) tail st s k io out)))
-      (t (let ((n (btstate-n st)))
-           (bind ((classic f64) (harm f64)) (cl-reduce-vals 0.0 io n (fx- tail (fx+ n 1)) (fx- tail 1) 0)
-             (let* (((o1 !f64-vec) (f64-vec-set (f64-vec-set out k classic) (fx+ k 1) harm))
-                    ((io1 !i32-vec) (reset-bt-io io n tail -1))
-                    (s1 (next-noniso off (fx+ s 1) (btstate-stop st))))
-               (if (fx>= s1 (btstate-stop st)) o1
-                 (bfs-cl-all off adj (i32-vec-ref off s1) (i32-vec-ref off (fx+ s1 1)) 1 (fx+ n 1) (fx+ n 1)
-                   st s1 (fx+ k (fxshl (fx- s1 s) 1)) (i32-vec-set (i32-vec-set io1 s1 0) n s1) o1))))))))
-
-  ;; Processes unweighted closeness for sources [s, stop) into a flat 2*(stop-s) output vector.
-  (def- cl-unweighted-range ((st BtState) (adj i32-vec) (s i64) (k i64) (io !i32-vec) (out !f64-vec)) -> f64-vec
-    (let* ((off (btstate-off st)) (s0 (next-noniso off s (btstate-stop st))))
-      (if (fx>= s0 (btstate-stop st)) out
-        (let ((n (btstate-n st)))
-          (bfs-cl-all off adj (i32-vec-ref off s0) (i32-vec-ref off (fx+ s0 1)) 1 (fx+ n 1) (fx+ n 1)
-            st s0 (fx+ k (fxshl (fx- s0 s) 1)) (i32-vec-set (i32-vec-set io s0 0) n s0) out)))))
-
-  ;; Adds one packed source dependency row into out[i..n) from rows[base+i..base+n).
-  (def- add-row ((rows &f64-vec) (base i64) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= i n) out
-      (add-row rows base (fx+ i 1) n (f64-vec-set out i (f64+ (f64-vec-ref out i) (f64-vec-ref rows (fx+ base i)))))))
-
-  ;; Folds all source rows returned by one worker chunk in strict increasing source order.
-  (def- fold-chunk ((rows f64-vec) (c i64) (cnt i64) (n i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= c cnt) out
-      (fold-chunk rows (fx+ c 1) cnt n (add-row rows (fx* c n) 0 n out))))
-
-  ;; Builds nonempty contiguous [start, stop) chunk bounds for one parallel pmap-vec wave.
-  (def- chunk-jobs ((s i64) (n i64) (chunk i64) (i i64) (k i64) (out (!vec (pair i64 i64)))) -> (vec (pair i64 i64))
-    (if (fx>= i k) out
-      (let* ((a0 (fx+ s (fx* i chunk))) (a (if (fx< a0 n) a0 n))
-             (b0 (fx+ a chunk)) (b (if (fx< b0 n) b0 n)))
-        (chunk-jobs s n chunk (fx+ i 1) k (put out i (cons a b))))))
-
-  ;; Finds the first error message in a wave of f64-vec results, or nil if every chunk succeeded.
-  (def- first-bt-err ((res (vec (r/Result f64-vec str))) (i i64)) -> (? str)
-    (if (fx>= i (len res)) nil
-      (match (at res i) ((r/Err e) e) ((r/Ok _) (first-bt-err res (fx+ i 1))))))
-
-  ;; Folds all Ok chunks of one parallel unweighted betweenness wave in strict increasing source/block order.
-  (def- fold-bt-wave ((jobs (vec (pair i64 i64))) (res (vec (r/Result f64-vec str))) (i i64) (n i64)
-                      (blk-mode bool) (out !f64-vec)) -> !f64-vec
-    (if (fx>= i (len res)) out
-      (match (at res i)
-        ((r/Err _) out)
-        ((r/Ok rows)
-         (let (((o1 !f64-vec) (if blk-mode (add-row rows 0 0 n out)
-                                (let* ((jb (at jobs i)) (cnt (fx- (cdr jb) (car jb))))
-                                  (fold-chunk rows 0 cnt n out)))))
-           (fold-bt-wave jobs res (fx+ i 1) n blk-mode o1))))))
-
-  ;; Schedules chunked parallel waves for unweighted betweenness (mode: 2=bp56-blocks, 1=recorded-DAG, 0=tight-memory; bit-exact 1c parity).
-  (def- bt-unweighted-par ((off i32-vec) (adj i32-vec) (n i64) (s i64) (lim i64) (workers i64) (chunk i64)
-                           (mode i64) (blk-mode bool) (out !f64-vec)) -> (r/Result f64-vec str)
-    (if (fx>= s lim) (r/Ok out)
-      (let* ((rem (fx- lim s)) (need (fx/ (fx+ rem (fx- chunk 1)) chunk))
-             (k (if (fx< workers need) workers need))
-             (js (chunk-jobs s lim chunk 0 k (vec-make k (cons 0 0))))
-             (io-sz (if (fx= mode 1) (fx+ (fx+ (fx* 3 n) 4) (len adj)) (fx+ (fx* 2 n) 2)))
-             (wk-sz (if (fx= mode 1) (fx* 3 n) (fxshl n 1)))
-             (res (pmap-vec
-                    (lambda ((jb (pair i64 i64))) -> (r/Result f64-vec str)
-                      (let* ((a (car jb)) (b (cdr jb))
-                             (osz (if blk-mode n (fx* (fx- b a) n)))
-                             ((o0 !f64-vec) (f64-vec-make osz 0.0)))
-                        (if (fx= mode 2)
-                          (bp-run-blocks! off adj n a b n 0
-                            (i64-vec-make (fx+ (fx* 35 n) 34) 0) (f64-vec-make (fx+ (fx+ (fx* 168 n) n) 1) 0.0) o0)
-                          (let* ((st (make-btstate off adj n b (if blk-mode 0 n)))
-                                 ((io0 !i32-vec) (i32-vec-make io-sz (fx+ n 1)))
-                                 ((wk0 !f64-vec) (f64-vec-make wk-sz 0.0)))
-                            (if (fx= mode 1)
-                              (bt-dag-gen-range st adj a 0 io0 wk0 o0)
-                              (bt-unweighted-range st adj a 0 io0 wk0 o0))))))
-                    js))
-             (err (first-bt-err res 0)))
-        (if (not (null err)) (r/Err err)
-          (bt-unweighted-par off adj n (cdr (at js (fx- k 1))) lim workers chunk mode blk-mode
-            (fold-bt-wave js res 0 n blk-mode out))))))
-
-  ;; Unpacks one worker's closeness pairs into the classic and harmonic planes of out.
-  (def- copy-cl-chunk ((src f64-vec) (s i64) (i i64) (cnt i64) (n i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= i cnt) out
-      (let ((k (fx* i 2)) (u (fx+ s i)))
-        (copy-cl-chunk src s (fx+ i 1) cnt n
-          (f64-vec-set (f64-vec-set out u (f64-vec-ref src k)) (fx+ n u) (f64-vec-ref src (fx+ k 1)))))))
-
-  ;; Joins all closeness worker slices into one packed output buffer.
-  (def- join-cl ((jobs (vec (pair i64 i64))) (res (vec f64-vec)) (i i64) (n i64) (out !f64-vec)) -> f64-vec
-    (if (fx>= i (len res)) out
-      (let* ((jb (at jobs i)) (a (car jb)) (cnt (fx- (cdr jb) a)))
-        (join-cl jobs res (fx+ i 1) n (copy-cl-chunk (at res i) a 0 cnt n out)))))
-
-  ;; Runs unweighted closeness in one single parallel wave across workers.
-  (def- cl-unweighted-par ((off i32-vec) (adj i32-vec) (n i64) (workers i64)) -> f64-vec
-    (let* ((k0 (if (fx< workers n) workers n))
-           (chunk (fx/ (fx+ n (fx- k0 1)) k0))
-           (k (fx/ (fx+ n (fx- chunk 1)) chunk))
-           (js (chunk-jobs 0 n chunk 0 k (vec-make k (cons 0 0))))
-           (res (pmap-vec
-                  (lambda ((jb (pair i64 i64))) -> f64-vec
-                    (let ((a (car jb)) (b (cdr jb)))
-                      (cl-unweighted-range (make-btstate off adj n b 0) adj a 0
-                        (i32-vec-make (fx* 2 n) -1) (f64-vec-make (fx* 2 (fx- b a)) 0.0))))
-                  js)))
-      (join-cl js res 0 n (f64-vec-make (fx* 2 n) 0.0))))
-
-  ;; Closeness emits one lane per source; betweenness folds the source's complete dependency row.
-  (def- fold-source ((v Source) (s i64) (n i64) (counts bool) (out !f64-vec)) -> !f64-vec
-    (if counts (let ((d (source-dep v))) (if (fx= (len d) 0) out (add-row d (fx* n 2) 0 n out)))
-      (f64-vec-set (f64-vec-set out s (source-classic v)) (fx+ n s) (source-harmonic v))))
-
-  ;; Constructs source IDs for a bounded weighted parallel tile in increasing source order.
-  (def- jobs ((a (!vec i64)) (i i64) (n i64) (start i64)) -> (vec i64)
-    (if (fx>= i n) a (jobs (put a i (fx+ start i)) (fx+ i 1) n start)))
-
-  ;; Finds the first error message in a weighted source batch, or nil if every source succeeded.
-  (def- first-w-err ((rows (vec (r/Result Source str))) (i i64)) -> (? str)
-    (if (fx>= i (len rows)) nil
-      (match (at rows i) ((r/Err e) e) ((r/Ok _) (first-w-err rows (fx+ i 1))))))
-
-  ;; Folds all Ok sources of one weighted parallel tile in strict source order.
-  (def- fold-w-wave ((rows (vec (r/Result Source str))) (s i64) (n i64) (counts bool) (i i64) (out !f64-vec)) -> !f64-vec
-    (if (fx>= i (len rows)) out
-      (match (at rows i)
-        ((r/Err _) out)
-        ((r/Ok row) (fold-w-wave rows (fx+ s 1) n counts (fx+ i 1) (fold-source row s n counts out))))))
-
-  ;; Runs weighted Dijkstra sources serially or in parallel worker batches (self-tail-recursive).
-  (def- sources-w ((off i32-vec) (adj i32-vec) (w f64-vec) (n i64) (s i64) (counts bool) (workers i64) (out !f64-vec))
-    -> (r/Result f64-vec str)
-    (cond ((fx>= s n) (r/Ok out))
-          ((fx= workers 1)
-           (match (weighted-source off adj w n s counts)
-             ((r/Err e) (r/Err e))
-             ((r/Ok v) (sources-w off adj w n (fx+ s 1) counts workers (fold-source v s n counts out)))))
-          (t (let* ((k (if (fx< workers (fx- n s)) workers (fx- n s)))
-                    (rows (pmap-vec (lambda ((i i64)) -> (r/Result Source str) (weighted-source off adj w n i counts))
-                            (jobs (vec-make k 0) 0 k s)))
-                    (err (first-w-err rows 0)))
-               (if (not (null err)) (r/Err err)
-                 (sources-w off adj w n (fx+ s k) counts workers (fold-w-wave rows s n counts 0 out)))))))
-
-  ;; Chooses the largest chunk size up to 128 that stays within the caller's max-cells budget.
-  (def- chunk-size ((n i64) (w i64) (per-source i64) (max-cells i64)) -> i64
-    (let* ((rem (fx- (fx/ max-cells w) per-source))
-           (cap (if (fx> n 0) (fx/ rem n) 1))
-           (c0
-             (cond
-               ((fx< cap 1) 1)
-               ((fx> cap 128) 128)
-               (t cap)))
-           (fair (fx/ (fx+ n (fx- w 1)) w)))
-      (if (fx< fair c0) (if (fx< fair 1) 1 fair) c0)))
-
-  ;; ---- 56-source SIMD Bit-Parallel Brandes (undirected unweighted, 64 < n <= 2048, bit-exact 1c == 8c) ----
-
-  ;; Zeroes i64-vec slice a[i..end) in place.
-  (def- bp-zero-i64! ((a !i64-vec) (i i64) (end i64)) -> !i64-vec
-    (if (fx>= i end) a (bp-zero-i64! (i64-vec-set a i 0) (fx+ i 1) end)))
-
-  ;; Initializes nursery 56-lane L1d row from 1 active neighbor row src[s0..s0+56) (eliminates fill-const + row read).
-  (def- bp-row-set1! ((row !f64-vec) (src &f64-vec) (s0 i64) (k i64)) -> !f64-vec
-    (if (fx>= k 56) row
-      (bp-row-set1! (f64-vec-set row k (f64-vec-ref src (fx+ s0 k))) src s0 (fx+ k 1))))
-
-  ;; Initializes nursery 56-lane L1d row from 2 active neighbor rows in strict left-to-right order (5 GP params, 1 AVX-512 pass vs 2).
-  (def- bp-row-set2! ((row !f64-vec) (src &f64-vec) (s0 i64) (s1 i64) (k i64)) -> !f64-vec
-    (if (fx>= k 56) row
-      (bp-row-set2! (f64-vec-set row k (f64+ (f64-vec-ref src (fx+ s0 k)) (f64-vec-ref src (fx+ s1 k))))
-        src s0 s1 (fx+ k 1))))
-
-  ;; Initializes nursery 56-lane L1d row from 3 active neighbor rows in strict left-to-right order (6 GP params, 0 spills).
-  (def- bp-row-set3! ((row !f64-vec) (src &f64-vec) (s0 i64) (s1 i64) (s2 i64) (k i64)) -> !f64-vec
-    (if (fx>= k 56) row
-      (bp-row-set3! (f64-vec-set row k
-                      (f64+ (f64+ (f64-vec-ref src (fx+ s0 k)) (f64-vec-ref src (fx+ s1 k)))
-                            (f64-vec-ref src (fx+ s2 k))))
-        src s0 s1 s2 (fx+ k 1))))
-
-  ;; Accumulates 1 active neighbor row src[s0..s0+56) into nursery 56-lane L1d row.
-  (def- bp-row-add1! ((row !f64-vec) (src &f64-vec) (s0 i64) (k i64)) -> !f64-vec
-    (if (fx>= k 56) row
-      (bp-row-add1! (f64-vec-set row k (f64+ (f64-vec-ref row k) (f64-vec-ref src (fx+ s0 k)))) src s0 (fx+ k 1))))
-
-  ;; Accumulates 2 active neighbor rows into nursery 56-lane L1d row in strict left-to-right order.
-  (def- bp-row-add2! ((row !f64-vec) (src &f64-vec) (s0 i64) (s1 i64) (k i64)) -> !f64-vec
-    (if (fx>= k 56) row
-      (bp-row-add2! (f64-vec-set row k
-                      (f64+ (f64+ (f64-vec-ref row k) (f64-vec-ref src (fx+ s0 k)))
-                            (f64-vec-ref src (fx+ s1 k))))
-        src s0 s1 (fx+ k 1))))
-
-  ;; Accumulates 3 active neighbor rows into nursery 56-lane L1d row in strict left-to-right order (6 GP params, 0 spills).
-  (def- bp-row-add3! ((row !f64-vec) (src &f64-vec) (s0 i64) (s1 i64) (s2 i64) (k i64)) -> !f64-vec
-    (if (fx>= k 56) row
-      (bp-row-add3! (f64-vec-set row k
-                      (f64+ (f64+ (f64+ (f64-vec-ref row k) (f64-vec-ref src (fx+ s0 k)))
-                                  (f64-vec-ref src (fx+ s1 k)))
-                            (f64-vec-ref src (fx+ s2 k))))
-        src s0 s1 s2 (fx+ k 1))))
-
-  ;; Batched 3-neighbor vectorized pull over adj[p..end) into nursery 56-lane L1d row (st = (inited<<2)|cnt; single-pass set2!).
-  (def- bp-pull-u! ((row !f64-vec) (buf &f64-vec) (bm &i64-vec) (adj &i32-vec)
-                    (p i64) (end i64) (fv i64) (lbase i64) (src0 i64)
-                    (st i64) (s0 i64) (s1 i64)) -> !f64-vec
-    (if (fx>= p end)
-      (cond
-        ((fx= st 0) (f64-vec-set row 56 0.0))
-        ((fx= st 1) (f64-vec-set (bp-row-set1! row buf s0 0) 56 1.0))
-        ((fx= st 2) (f64-vec-set (bp-row-set2! row buf s0 s1 0) 56 1.0))
-        ((fx= st 4) (f64-vec-set row 56 1.0))
-        ((fx= st 5) (f64-vec-set (bp-row-add1! row buf s0 0) 56 1.0))
-        (t          (f64-vec-set (bp-row-add2! row buf s0 s1 0) 56 1.0)))
-      (let* ((u (i32-vec-ref adj p))
-             (m (fxand fv (i64-vec-ref bm (fx+ lbase u)))))
-        (if (fx= m 0)
-          (bp-pull-u! row buf bm adj (fx+ p 1) end fv lbase src0 st s0 s1)
-          (let ((su (fx+ src0 (fx* u 56))) (cnt (fxand st 3)))
-            (cond
-              ((fx= cnt 0) (bp-pull-u! row buf bm adj (fx+ p 1) end fv lbase src0 (fx+ st 1) su s1))
-              ((fx= cnt 1) (bp-pull-u! row buf bm adj (fx+ p 1) end fv lbase src0 (fx+ st 1) s0 su))
-              ((fx< st 4)  (bp-pull-u! (bp-row-set3! row buf s0 s1 su 0)
-                             buf bm adj (fx+ p 1) end fv lbase src0 4 0 0))
-              (t           (bp-pull-u! (bp-row-add3! row buf s0 s1 su 0)
-                             buf bm adj (fx+ p 1) end fv lbase src0 4 0 0))))))))
-
-  ;; Bit-parallel BFS edge scatter ORing 56-source frontier mask fu into bm[n + adj[p]].
-  (def- bp-scatter-bm! ((bm !i64-vec) (adj &i32-vec) (p i64) (end i64) (fu i64) (n i64)) -> !i64-vec
-    (if (fx>= p end) bm
-      (let ((nv (fx+ n (i32-vec-ref adj p))))
-        (bp-scatter-bm! (i64-vec-set bm nv (fxor (i64-vec-ref bm nv) fu)) adj (fx+ p 1) end fu n))))
-
-  ;; Sweeps all active vertices in layer d during 56-source bit-parallel BFS.
-  (def- bp-level-edges! ((bm !i64-vec) (off &i32-vec) (adj &i32-vec) (u i64) (n i64) (cbase i64)) -> !i64-vec
-    (if (fx>= u n) bm
-      (let ((fu (i64-vec-ref bm (fx+ cbase u))))
-        (if (fx= fu 0)
-          (bp-level-edges! bm off adj (fx+ u 1) n cbase)
-          (bp-level-edges! (bp-scatter-bm! bm adj (i32-vec-ref off u) (i32-vec-ref off (fx+ u 1)) fu n)
-            off adj (fx+ u 1) n cbase)))))
-
-  ;; Advances visited masks, populates lay[d+1], clears nxt[0..n), and records active row count at bm[slot].
-  (def- bp-level-adv! ((bm !i64-vec) (v i64) (n i64) (nbase i64) (slot i64) (act i64)) -> !i64-vec
-    (if (fx>= v n)
-      (i64-vec-set bm slot act)
-      (let* ((nv (fx+ n v))
-             (raw (i64-vec-ref bm nv))
-             (vv (i64-vec-ref bm v))
-             (nw (fxand raw (fxxor vv -1))))
-        (bp-level-adv! (i64-vec-set (i64-vec-set (i64-vec-set bm v (fxor vv nw)) nv 0) (fx+ nbase v) nw)
-          (fx+ v 1) n nbase slot (if (fx= nw 0) act (fx+ act 1))))))
-
-  ;; Runs 56-source bit-parallel BFS for dmax in 0..maxd-1 (0..31 when maxd=32); writes layer active counts at bm[35n+d] and dmax at bm[len-1].
-  (def- bp-bfs-all! ((bm !i64-vec) (off &i32-vec) (adj &i32-vec) (n i64) (d i64) (maxd i64)) -> !i64-vec
-    (let* ((cbase (fx* (fx+ d 2) n))
-           (nbase (fx+ cbase n))
-           (slot (fx+ (fx* 35 n) (fx+ d 1)))
-           ((bm1 !i64-vec) (bp-level-edges! bm off adj 0 n cbase))
-           ((bm2 !i64-vec) (bp-level-adv! bm1 0 n nbase slot 0))
-           (act (i64-vec-ref bm2 slot)))
-      (cond
-        ((fx= act 0) (i64-vec-set bm2 (fx- (i64-vec-len bm2) 1) d))
-        ((fx>= (fx+ d 1) maxd) (i64-vec-set bm2 (fx- (i64-vec-len bm2) 1) -1))
-        (t (bp-bfs-all! bm2 off adj n (fx+ d 1) maxd)))))
-
-  ;; 4-bit unrolled sigma commit from row into dst and sigAll, setting overflow sentinel at buf[ovf-idx] if >= 1e300.
-  (def- bp-commit-row! ((buf !f64-vec) (row &f64-vec) (d1 i64) (d2 i64) (m i64) (ovf-idx i64)) -> !f64-vec
-    (if (fx= m 0) buf
-      (let* ((k0 (i64-ctz m)) (m1 (fxand m (fx- m 1))) (v0 (f64-vec-ref row k0)))
-        (if (fx= m1 0)
-          (let (((b1 !f64-vec) (if (f64< v0 1e300) buf (f64-vec-set buf ovf-idx -1.0))))
-            (f64-vec-set (f64-vec-set b1 (fx+ d1 k0) v0) (fx+ d2 k0) v0))
-          (let* ((k1 (i64-ctz m1)) (m2 (fxand m1 (fx- m1 1))) (v1 (f64-vec-ref row k1)))
-            (if (fx= m2 0)
-              (let* (((b1 !f64-vec) (if (and (f64< v0 1e300) (f64< v1 1e300)) buf (f64-vec-set buf ovf-idx -1.0)))
-                     ((b2 !f64-vec) (f64-vec-set (f64-vec-set b1 (fx+ d1 k0) v0) (fx+ d2 k0) v0)))
-                (f64-vec-set (f64-vec-set b2 (fx+ d1 k1) v1) (fx+ d2 k1) v1))
-              (let* ((k2 (i64-ctz m2)) (m3 (fxand m2 (fx- m2 1))) (v2 (f64-vec-ref row k2)))
-                (if (fx= m3 0)
-                  (let* (((b1 !f64-vec) (if (and (f64< v0 1e300) (f64< v1 1e300) (f64< v2 1e300)) buf (f64-vec-set buf ovf-idx -1.0)))
-                         ((b2 !f64-vec) (f64-vec-set (f64-vec-set b1 (fx+ d1 k0) v0) (fx+ d2 k0) v0))
-                         ((b3 !f64-vec) (f64-vec-set (f64-vec-set b2 (fx+ d1 k1) v1) (fx+ d2 k1) v1)))
-                    (f64-vec-set (f64-vec-set b3 (fx+ d1 k2) v2) (fx+ d2 k2) v2))
-                  (let* ((k3 (i64-ctz m3)) (v3 (f64-vec-ref row k3))
-                         ((b1 !f64-vec) (if (and (f64< v0 1e300) (f64< v1 1e300) (f64< v2 1e300) (f64< v3 1e300)) buf (f64-vec-set buf ovf-idx -1.0)))
-                         ((b2 !f64-vec) (f64-vec-set (f64-vec-set b1 (fx+ d1 k0) v0) (fx+ d2 k0) v0))
-                         ((b3 !f64-vec) (f64-vec-set (f64-vec-set b2 (fx+ d1 k1) v1) (fx+ d2 k1) v1))
-                         ((b4 !f64-vec) (f64-vec-set (f64-vec-set b3 (fx+ d1 k2) v2) (fx+ d2 k2) v2)))
-                    (bp-commit-row! (f64-vec-set (f64-vec-set b4 (fx+ d1 k3) v3) (fx+ d2 k3) v3)
-                      row d1 d2 (fxand m3 (fx- m3 1)) ovf-idx))))))))))
-
-  ;; Zeroes only the active 56-lane rows of buffer offset b0 that belong to layer lbase.
-  (def- bp-clear-lvl! ((buf !f64-vec) (bm &i64-vec) (u i64) (n i64) (lbase i64) (b0 i64)) -> !f64-vec
-    (cond
-      ((fx>= u n) buf)
-      ((fx= (i64-vec-ref bm (fx+ lbase u)) 0)
-       (bp-clear-lvl! buf bm (fx+ u 1) n lbase b0))
-      (t
-       (let ((s (fx+ b0 (fx* u 56))))
-         (bp-clear-lvl! (fill-const buf 0.0 s (fx+ s 56)) bm (fx+ u 1) n lbase b0)))))
-
-  ;; Leaf / zero-dependency reverse finalizer (4-bit unrolled concurrent 1.0 / su hiding 13-cycle vdivsd latency).
-  (def- bp-rev-leaf! ((buf !f64-vec) (cvb i64) (sigb i64) (m i64)) -> !f64-vec
-    (if (fx= m 0) buf
-      (let* ((k0 (i64-ctz m)) (m1 (fxand m (fx- m 1))) (q0 (f64/ 1.0 (f64-vec-ref buf (fx+ sigb k0)))))
-        (if (fx= m1 0) (f64-vec-set buf (fx+ cvb k0) q0)
-          (let* ((k1 (i64-ctz m1)) (m2 (fxand m1 (fx- m1 1))) (q1 (f64/ 1.0 (f64-vec-ref buf (fx+ sigb k1)))))
-            (if (fx= m2 0) (f64-vec-set (f64-vec-set buf (fx+ cvb k0) q0) (fx+ cvb k1) q1)
-              (let* ((k2 (i64-ctz m2)) (m3 (fxand m2 (fx- m2 1))) (q2 (f64/ 1.0 (f64-vec-ref buf (fx+ sigb k2)))))
-                (if (fx= m3 0)
-                  (f64-vec-set (f64-vec-set (f64-vec-set buf (fx+ cvb k0) q0) (fx+ cvb k1) q1) (fx+ cvb k2) q2)
-                  (let* ((k3 (i64-ctz m3)) (q3 (f64/ 1.0 (f64-vec-ref buf (fx+ sigb k3))))
-                         ((b1 !f64-vec) (f64-vec-set (f64-vec-set buf (fx+ cvb k0) q0) (fx+ cvb k1) q1)))
-                    (bp-rev-leaf! (f64-vec-set (f64-vec-set b1 (fx+ cvb k2) q2) (fx+ cvb k3) q3)
-                      cvb sigb (fxand m3 (fx- m3 1))))))))))))
-
-  ;; Finalizes vertex u's reverse Brandes dependencies for active bits m (4-bit unrolled concurrent vdivsd, exact k-order acc).
-  (def- bp-rev-fin! ((buf !f64-vec) (row &f64-vec) (cvb i64) (sigb i64) (out-u i64) (m i64) (acc f64)) -> !f64-vec
-    (if (fx= m 0) (f64-vec-set buf out-u (f64+ (f64-vec-ref buf out-u) acc))
-      (let* ((k0 (i64-ctz m)) (m1 (fxand m (fx- m 1)))
-             (su0 (f64-vec-ref buf (fx+ sigb k0))) (du0 (f64* su0 (f64-vec-ref row k0))) (q0 (f64/ (f64+ 1.0 du0) su0)))
-        (if (fx= m1 0)
-          (let (((b1 !f64-vec) (f64-vec-set buf (fx+ cvb k0) q0)))
-            (f64-vec-set b1 out-u (f64+ (f64-vec-ref b1 out-u) (f64+ acc du0))))
-          (let* ((k1 (i64-ctz m1)) (m2 (fxand m1 (fx- m1 1)))
-                 (su1 (f64-vec-ref buf (fx+ sigb k1))) (du1 (f64* su1 (f64-vec-ref row k1))) (q1 (f64/ (f64+ 1.0 du1) su1)))
-            (if (fx= m2 0)
-              (let (((b1 !f64-vec) (f64-vec-set (f64-vec-set buf (fx+ cvb k0) q0) (fx+ cvb k1) q1)))
-                (f64-vec-set b1 out-u (f64+ (f64-vec-ref b1 out-u) (f64+ (f64+ acc du0) du1))))
-              (let* ((k2 (i64-ctz m2)) (m3 (fxand m2 (fx- m2 1)))
-                     (su2 (f64-vec-ref buf (fx+ sigb k2))) (du2 (f64* su2 (f64-vec-ref row k2))) (q2 (f64/ (f64+ 1.0 du2) su2)))
-                (if (fx= m3 0)
-                  (let (((b1 !f64-vec) (f64-vec-set (f64-vec-set (f64-vec-set buf (fx+ cvb k0) q0) (fx+ cvb k1) q1) (fx+ cvb k2) q2)))
-                    (f64-vec-set b1 out-u (f64+ (f64-vec-ref b1 out-u) (f64+ (f64+ (f64+ acc du0) du1) du2))))
-                  (let* ((k3 (i64-ctz m3))
-                         (su3 (f64-vec-ref buf (fx+ sigb k3))) (du3 (f64* su3 (f64-vec-ref row k3))) (q3 (f64/ (f64+ 1.0 du3) su3))
-                         ((b1 !f64-vec) (f64-vec-set (f64-vec-set buf (fx+ cvb k0) q0) (fx+ cvb k1) q1)))
-                    (bp-rev-fin! (f64-vec-set (f64-vec-set b1 (fx+ cvb k2) q2) (fx+ cvb k3) q3)
-                      row cvb sigb out-u (fxand m3 (fx- m3 1))
-                      (f64+ (f64+ (f64+ (f64+ acc du0) du1) du2) du3)))))))))))
-
-  ;; 5-GP-param 0-TLS Loop-BCE leaf summing single active lane k across adj[p..end) (inactive buf lanes are +0.0).
-  (def- bp-pull-1 ((acc f64) (buf &f64-vec) (adj &i32-vec) (p i64) (end i64) (sk i64)) -> f64
-    (if (fx>= p end) acc
-      (bp-pull-1 (f64+ acc (f64-vec-ref buf (fx+ sk (fx* (i32-vec-ref adj p) 56)))) buf adj (fx+ p 1) end sk)))
-
-  ;; 6-GP-param 0-TLS 0-alloc Loop-BCE leaf summing 2 active lanes directly into row[k0], row[k0+d1] (skk=(k0<<24)|(d1<<18)|sk0).
-  (def- bp-pull-2! ((row !f64-vec) (a0 f64) (a1 f64) (buf &f64-vec) (adj &i32-vec)
-                    (p i64) (end i64) (skk i64)) -> !f64-vec
-    (let ((d1 (fxand (fxshr skk 18) 63)))
-      (if (fx>= p end)
-        (let ((k0 (fxshr skk 24)))
-          (f64-vec-set (f64-vec-set (f64-vec-set row k0 a0) (fx+ k0 d1) a1) 56 1.0))
-        (let ((base (fx+ (fxand skk 262143) (fx* (i32-vec-ref adj p) 56))))
-          (bp-pull-2! row (f64+ a0 (f64-vec-ref buf base)) (f64+ a1 (f64-vec-ref buf (fx+ base d1)))
-            buf adj (fx+ p 1) end skk)))))
-
-  ;; 6-GP-param 0-TLS 0-alloc Loop-BCE leaf summing 3..4 active lanes directly into row (skk=(k0<<36)|(d3<<30)|(d2<<24)|(d1<<18)|sk0).
-  (def- bp-pull-4! ((row !f64-vec) (a0 f64) (a1 f64) (a2 f64) (a3 f64) (buf &f64-vec) (adj &i32-vec)
-                    (p i64) (end i64) (skk i64)) -> !f64-vec
-    (let ((d1 (fxand (fxshr skk 18) 63)) (d2 (fxand (fxshr skk 24) 63)) (d3 (fxand (fxshr skk 30) 63)))
-      (if (fx>= p end)
-        (let ((k0 (fxshr skk 36)))
-          (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set row k0 a0) (fx+ k0 d1) a1) (fx+ k0 d2) a2)
-                         (fx+ k0 d3) a3) 56 1.0))
-        (let ((base (fx+ (fxand skk 262143) (fx* (i32-vec-ref adj p) 56))))
-          (bp-pull-4! row (f64+ a0 (f64-vec-ref buf base)) (f64+ a1 (f64-vec-ref buf (fx+ base d1)))
-            (f64+ a2 (f64-vec-ref buf (fx+ base d2))) (f64+ a3 (f64-vec-ref buf (fx+ base d3)))
-            buf adj (fx+ p 1) end skk)))))
-
-  ;; Fills 1..4 active lanes of mask m directly into row via 0-TLS 0-alloc Loop-BCE leaves bp-pull-1/2!/4! (sets row[56]=1.0).
-  (def- bp-pull-sparse4! ((row !f64-vec) (buf &f64-vec) (adj &i32-vec) (lo i64) (hi i64) (src0 i64) (m i64)) -> !f64-vec
-    (let* ((f1 (fxand m (fx- m 1))) (f2 (fxand f1 (fx- f1 1))))
-      (cond
-        ((fx= f1 0)
-         (let ((k0 (i64-ctz m)))
-           (f64-vec-set (f64-vec-set row k0 (bp-pull-1 0.0 buf adj lo hi (fx+ src0 k0))) 56 1.0)))
-        ((fx= f2 0)
-         (let* ((k0 (i64-ctz m)) (k1 (i64-ctz f1))
-                (skk (fxor (fxshl k0 24) (fxor (fxshl (fx- k1 k0) 18) (fx+ src0 k0)))))
-           (bp-pull-2! row 0.0 0.0 buf adj lo hi skk)))
-        (t
-         (let* ((f3 (fxand f2 (fx- f2 1)))
-                (k0 (i64-ctz m)) (k1 (i64-ctz f1)) (k2 (i64-ctz f2))
-                (k3 (if (fx= f3 0) k2 (i64-ctz f3)))
-                (skk (fxor (fxshl k0 36) (fxor (fxshl (fx- k3 k0) 30)
-                       (fxor (fxshl (fx- k2 k0) 24) (fxor (fxshl (fx- k1 k0) 18) (fx+ src0 k0)))))))
-           (bp-pull-4! row 0.0 0.0 0.0 0.0 buf adj lo hi skk))))))
-
-  ;; Unified level sweeper for forward sigma (fwd=t) and reverse backprop/leaf init (fwd=nil; pull-base < 0 skips pull).
-  ;; For sparse masks popcnt(fv) <= 8 (~53% of vertex-layers), fills active row[k] lanes via 0-alloc Loop-BCE bp-pull-1/2!/4!.
-  (def- bp-lvl! ((buf !f64-vec) (row !f64-vec) (bm &i64-vec) (off &i32-vec) (adj &i32-vec)
-                 (v i64) (n i64) (act-base i64) (pull-base i64) (src0 i64) (dst0 i64) (nb i64) (fwd bool)) -> !f64-vec
-    (if (fx>= v n) buf
-      (let ((fv (i64-vec-ref bm (fx+ act-base v))))
-        (if (fx= fv 0)
-          (bp-lvl! buf row bm off adj (fx+ v 1) n act-base pull-base src0 dst0 nb fwd)
-          (let ((vb (fx* v 56)) (sig0 (fxshl nb 1)))
-            (if (fx< pull-base 0)
-              (bp-lvl! (bp-rev-leaf! buf (fx+ dst0 vb) (fx+ sig0 vb) fv) row bm off adj
-                (fx+ v 1) n act-base pull-base src0 dst0 nb fwd)
-              (let* ((lo (i32-vec-ref off v)) (hi (i32-vec-ref off (fx+ v 1)))
-                     (pc (i64-popcnt fv))
-                     (out0 (fx+ sig0 nb))
-                     ((r1 !f64-vec)
-                      (cond
-                        ((fx<= pc 4) (bp-pull-sparse4! row buf adj lo hi src0 fv))
-                        ((fx<= pc 8)
-                         (let* ((f1 (fxand fv (fx- fv 1))) (f2 (fxand f1 (fx- f1 1)))
-                                (f3 (fxand f2 (fx- f2 1))) (f4 (fxand f3 (fx- f3 1)))
-                                (k0 (i64-ctz fv)) (k1 (i64-ctz f1)) (k2 (i64-ctz f2)) (k3 (i64-ctz f3))
-                                (skk (fxor (fxshl k0 36) (fxor (fxshl (fx- k3 k0) 30)
-                                       (fxor (fxshl (fx- k2 k0) 24) (fxor (fxshl (fx- k1 k0) 18) (fx+ src0 k0)))))))
-                           (bp-pull-sparse4! (bp-pull-4! row 0.0 0.0 0.0 0.0 buf adj lo hi skk)
-                             buf adj lo hi src0 f4)))
-                        (t (bp-pull-u! row buf bm adj lo hi fv pull-base src0 0 0 0))))
-                     (inited (f64> (f64-vec-ref r1 56) 0.5))
-                     ((r2 !f64-vec) (if (and fwd (not inited)) (fill-const r1 0.0 0 56) r1))
-                     ((b1 !f64-vec)
-                      (cond
-                        (fwd (bp-commit-row! buf r2 (fx+ dst0 vb) (fx+ sig0 vb) fv (fx+ out0 n)))
-                        ((not inited) (bp-rev-leaf! buf (fx+ dst0 vb) (fx+ sig0 vb) fv))
-                        (t (bp-rev-fin! buf r2 (fx+ dst0 vb) (fx+ sig0 vb) (fx+ out0 v) fv 0.0)))))
-                (bp-lvl! b1 r2 bm off adj (fx+ v 1) n act-base pull-base src0 dst0 nb fwd))))))))
-
-  ;; Clears transient layer ld buffer slice [src0..src0+nb): contiguous AVX-512 fill when dense (act >= n/4), else sparse bp-clear-lvl!.
-  (def- bp-clear-smart! ((buf !f64-vec) (bm &i64-vec) (n i64) (ld i64) (lbase i64) (src0 i64) (nb i64)) -> !f64-vec
-    (if (fx>= (fxshl (i64-vec-ref bm (fx+ (fx* 35 n) ld)) 2) n)
-      (fill-const buf 0.0 src0 (fx+ src0 nb))
-      (bp-clear-lvl! buf bm 0 n lbase src0)))
-
-  ;; Unified forward (fwd=t: d=0..dmax-1) and reverse (fwd=nil: d=dmax..1) level sweep with density-gated buffer clearing.
-  (def- bp-sweep-all! ((buf !f64-vec) (bm &i64-vec) (off &i32-vec) (adj &i32-vec)
-                       (n i64) (d i64) (dmax i64) (src0 i64) (dst0 i64) (nb i64) (fwd bool)) -> !f64-vec
-    (if (if fwd (fx>= d dmax) (fx<= d 0))
-      (let ((ld (if fwd dmax 1)))
-        (bp-clear-smart! buf bm n ld (fx* (fx+ ld 2) n) src0 nb))
-      (let* ((cbase (fx* (fx+ d 2) n))
-             (act-b (if fwd (fx+ cbase n) cbase))
-             (pull (cond (fwd cbase) ((fx= d dmax) -1) (t (fx+ cbase n))))
-             (pull-d (if fwd d (fx+ d 1)))
-             ((b1 !f64-vec) (bp-lvl! buf (f64-vec-make 57 0.0) bm off adj 0 n act-b pull src0 dst0 nb fwd))
-             ((b2 !f64-vec) (if (fx< pull 0) b1 (bp-clear-smart! b1 bm n pull-d pull src0 nb))))
-        (bp-sweep-all! b2 bm off adj n (if fwd (fx+ d 1) (fx- d 1)) dmax dst0 src0 nb fwd))))
-
-  ;; Seeds 56-source batch [s0..s0+cnt) into vis bm[0..n), lay[0] bm[2n..3n), and layer-0 active count bm[35n].
-  (def- bp-seed-bm! ((bm !i64-vec) (s0 i64) (k i64) (cnt i64) (n i64)) -> !i64-vec
-    (if (fx>= k cnt)
-      (i64-vec-set bm (fx* 35 n) cnt)
-      (let ((s (fx+ s0 k)) (bit (fxshl 1 k)))
-        (bp-seed-bm! (i64-vec-set (i64-vec-set bm s bit) (fx+ (fxshl n 1) s) bit) s0 (fx+ k 1) cnt n))))
-
-  ;; Seeds sigma = 1.0 for sources [s0..s0+cnt) into buf0 and sigAll.
-  (def- bp-seed-buf! ((buf !f64-vec) (s0 i64) (k i64) (cnt i64) (sig0 i64)) -> !f64-vec
-    (if (fx>= k cnt) buf
-      (let ((idx (fx+ (fx* (fx+ s0 k) 56) k)))
-        (bp-seed-buf! (f64-vec-set (f64-vec-set buf idx 1.0) (fx+ sig0 idx) 1.0) s0 (fx+ k 1) cnt sig0))))
-
-  ;; Runs canonical 56-source blocks [b..bend) into either cumulative out (stride=0) or per-block slice out (stride=n).
-  ;; Falls back seamlessly to exact bt-unweighted-range on any block whose eccentricity reaches 32.
-  (def- bp-run-blocks! ((off i32-vec) (adj i32-vec) (n i64) (b i64) (bend i64) (stride i64) (opos i64)
-                        (bm !i64-vec) (buf !f64-vec) (out !f64-vec)) -> (r/Result f64-vec str)
-    (if (fx>= b bend) (r/Ok out)
-      (let* ((s0 (fx* b 56)) (rem (fx- n s0)) (cnt (if (fx< rem 56) rem 56))
-             (nb (fx* n 56)) (sig0 (fxshl nb 1)) (out0 (fx+ sig0 nb)) (ovf-idx (fx+ out0 n))
-             ((bm0 !i64-vec) (bp-seed-bm! bm s0 0 cnt n))
-             ((bm1 !i64-vec) (bp-bfs-all! bm0 off adj n 0 32))
-             (dmax (i64-vec-ref bm1 (fx- (i64-vec-len bm1) 1))))
-        (if (fx< dmax 0)
-          (let* ((st (make-btstate off adj n (fx+ s0 cnt) 0))
-                 ((bm2 !i64-vec) (bp-zero-i64! bm1 0 (fx* 35 n))))
-            (match (bt-unweighted-range st adj s0 0 (i32-vec-make (fx+ (fx* 2 n) 2) (fx+ n 1))
-                     (f64-vec-make (fxshl n 1) 0.0) (f64-vec-make n 0.0))
-              ((r/Err e) (r/Err e))
-              ((r/Ok blk)
-               (let (((o1 !f64-vec) (add-row blk (fx- 0 opos) opos (fx+ opos n) out)))
-                 (bp-run-blocks! off adj n (fx+ b 1) bend stride (fx+ opos stride) bm2 buf o1)))))
-          (let* (((b0 !f64-vec) (bp-seed-buf! buf s0 0 cnt sig0))
-                 ((b1 !f64-vec) (bp-sweep-all! b0 bm1 off adj n 0 dmax 0 nb nb t)))
-            (if (f64< (f64-vec-ref b1 ovf-idx) 0.0)
-              (r/Err "graph: shortest-path multiplicity exceeds numeric range")
-              (let* (((b2 !f64-vec) (if (fx= dmax 0) b1 (bp-sweep-all! b1 bm1 off adj n dmax dmax nb 0 nb nil)))
-                     ((o1 !f64-vec) (add-row b2 (fx- out0 opos) opos (fx+ opos n) out))
-                     ((b3 !f64-vec) (fill-const b2 0.0 out0 ovf-idx))
-                     ((bm2 !i64-vec) (bp-zero-i64! (bp-zero-i64! bm1 0 n) (fxshl n 1) (fx* (fx+ dmax 3) n))))
-                (bp-run-blocks! off adj n (fx+ b 1) bend stride (fx+ opos stride) bm2 b3 o1))))))))
-
-  ;; Plans bounded source jobs only after accepting the graph's packed lanes.
-  (def- centrality-checked ((g g/AnalyticsGraph) (weighted bool) (workers int) (counts bool)) -> (r/Result f64-vec str)
-    (let* ((off (g/graph-offsets g)) (adj (g/graph-neighbors g)) (ws (g/graph-weights g))
-           (n (fx- (len off) 1)) (w (if (fixnump workers) workers 0))
-           (length (if counts n (fx* 2 n))) (with-weights (and weighted (fx> (len ws) 0)))
-           (per-source (if with-weights (fx+ (fx* 7 n) 64) (fx* 6 n)))
-           (max-cells (g/graphanalyticslimits-max-cells (g/graph-limits g)))
-           (undir (g/graph-undirected? g))
-           (nblk (fx/ (fx+ n 55) 56))
-           ;; Worker-count-independent bp56 gate (210n+64 includes 5n+2 high-diameter fallback cells): guarantees bit-exact 1c == Nc at every max-cells!
-           (bp-per (fx+ (fx* 210 n) 64))
-           (bp-ok (and counts (not with-weights) undir (fx> n 64) (fx<= n 2048) (<= (fx+ bp-per n) max-cells))))
-      (cond ((or (fx< w 1) (fx> w 64)) (r/Err "graph: invalid worker count"))
-            ((> (fx* per-source (if (fx< n w) n w)) max-cells)
-             (r/Err "graph: shortest-path workspace exceeds allocation limits"))
-            ((fx= 0 (len adj)) (r/Ok (f64-vec-make length 0.0)))
-            (with-weights (sources-w off adj ws n 0 counts w (f64-vec-make length 0.0)))
-            (bp-ok
-             (let* ((nbw (if (fx< w nblk) w nblk))
-                    (mc (if (fixnump max-cells) max-cells 0))
-                    (avail-bp (fx- mc (fx+ (fx* nblk n) n)))
-                    (max-bpw (if (fx> avail-bp 0) (fx/ avail-bp bp-per) 0))
-                    (eff-w (if (fx< nbw max-bpw) nbw max-bpw)))
-               (if (fx>= eff-w 2)
-                 (bt-unweighted-par off adj n 0 nblk eff-w (fx/ (fx+ nblk (fx- eff-w 1)) eff-w) 2 nil (f64-vec-make n 0.0))
-                 (bp-run-blocks! off adj n 0 nblk 0 0
-                   (i64-vec-make (fx+ (fx* 35 n) 34) 0)
-                   (f64-vec-make (fx+ (fx+ (fx* 168 n) n) 1) 0.0)
-                   (f64-vec-make n 0.0)))))
-            ((and counts (fx= w 1))
-             (let* ((blk-ok (and (fx> n 128) (<= (fx+ (fx* 6 n) 2) max-cells)))
-                    (dag-io (fx+ (fx+ (fx* 3 n) 4) (len adj)))
-                    (dag-ok (and (fx> n 64) (fx<= (fxshl n 1) 67108860)
-                                 (<= (fx+ (fx+ dag-io (fx* 3 n)) (if blk-ok (fxshl n 1) n)) max-cells)))
-                    (mode (if dag-ok 1 0))
-                    (io-sz (if dag-ok dag-io (fx+ (fx* 2 n) 2)))
-                    (wk-sz (if dag-ok (fx* 3 n) (fxshl n 1))))
+             ((f64< diff tol)
+              (let* (((raw !f64-vec) (hits-par-matvec (hitsctx-in-off ctx) (hitsctx-in-src ctx) (hitsctx-in-w ctx)
+                                       (hitsctx-in-rgs ctx) next n unit-w))
+                     (res (l1 0.0 0.0 a (unit 0.0 0 n raw) 0 n)))
+                (cond
+                  ((f64< res tol) (r/Ok (make-hits next a (if (f64< diff res) res diff) i)))
+                  ((fx= i steps) (r/Err "graph: HITS did not converge"))
+                  (t (hits-iterate-par ctx next n tol (fx+ i 1) steps)))))
+             ((fx= i steps) (r/Err "graph: HITS did not converge"))
+             (t (hits-iterate-par ctx next n tol (fx+ i 1) steps)))))
+        ((fx= i steps) (r/Err "graph: HITS did not converge"))
+        (t (hits-iterate-par ctx next n tol (fx+ i 1) steps)))))
+
+  ;; Runs parallel HITS: executes iter 1 sequentially (zero transpose cost on 1-iter regular graphs), then checks
+  ;; max-out-deg and max-in-deg <= m/4 before allocating transpose so degenerate inbound/outbound stars keep flat RSS.
+  (def- hits-checked-par ((g g/AnalyticsGraph) (tol f64) (steps int)) -> (r/Result Hits str)
+    (let* ((off (g/graph-offsets g)) (adj (g/graph-neighbors g)) (w (g/graph-weights g))
+           (n (fx- (len off) 1)) (m (len adj)) (budget (iteration-budget tol steps))
+           (unit-w (fx= (len w) 0)) (mc (g/graphanalyticslimits-max-cells (g/graph-limits g)))
+           (pull-cells (fx+ (fx+ n 1) (if unit-w m (fxshl m 1)))))
+      (cond ((fx= budget 0) (r/Err "graph: invalid HITS parameters"))
+            ((fx= m 0) (let ((z (f64-vec-make n 0.0))) (r/Ok (make-hits z z 0.0 0))))
+            ((not (and (fx>= m 65536) (fx>= n 2048) (<= pull-cells mc) (fx> budget 1)))
+             (hits-iterate off adj w (f64-vec-make n (f64/ 1.0 (f64sqrt (f64 n)))) n tol 1 budget))
+            (t
+             (let* ((h0 (f64-vec-make n (f64/ 1.0 (f64sqrt (f64 n)))))
+                    (a1 (unit 0.0 0 n (authority off adj w h0 0 n 0 unit-w (f64-vec-make n 0.0))))
+                    (h1 (unit 0.0 0 n (hubs off adj w a1 0 n 0 unit-w (f64-vec-make n 0.0))))
+                    (diff (l1 0.0 0.0 h0 h1 0 n))
+                    (done (if (f64< diff tol)
+                            (let ((res (l1 0.0 0.0 a1 (unit 0.0 0 n (authority off adj w h1 0 n 0 unit-w (f64-vec-make n 0.0))) 0 n)))
+                              (if (f64< res tol) (if (f64< diff res) res diff) -1.0))
+                            -1.0)))
                (cond
-                 (blk-ok (bt-dag-blocked-1c off adj n 0 mode io-sz wk-sz (f64-vec-make n 0.0)))
-                 (dag-ok (bt-dag-gen-range (make-btstate off adj n n 0) adj 0 0 (i32-vec-make dag-io (fx+ n 1)) (f64-vec-make (fx* 3 n) 0.0) (f64-vec-make n 0.0)))
-                 (t (bt-unweighted-range (make-btstate off adj n n 0) adj 0 0 (i32-vec-make (fx+ (fx* 2 n) 2) (fx+ n 1)) (f64-vec-make (fxshl n 1) 0.0) (f64-vec-make n 0.0))))))
-            (counts
-             (let* ((nw (if (fx< n w) n w))
-                    (dag-ps (fx+ (fx+ (fx* 6 n) 4) (len adj)))
-                    (dag-ok (and (fx> n 64) (fx<= (fxshl n 1) 67108860)
-                                 (<= (fx+ (fx* (fx+ dag-ps n) nw) n) max-cells)))
-                    (mode (if dag-ok 1 0))
-                    (blk-mode (and (fx> n 128) (<= (fx+ (fx* 6 n) 2) max-cells)))
-                    (ps (if dag-ok dag-ps per-source))
-                    (mc (if (fixnump max-cells) max-cells 0))
-                    (avail (if (fx> mode 0) (fx- mc n) mc))
-                    (chunk (if blk-mode 64 (chunk-size n (if (fx> mode 0) nw w) ps avail))))
-               (bt-unweighted-par off adj n 0 n w chunk mode blk-mode (f64-vec-make n 0.0))))
-            ((fx= w 1)
-             (let ((pairs (cl-unweighted-range (make-btstate off adj n n 0) adj 0 0
-                            (i32-vec-make (fx* 2 n) -1) (f64-vec-make (fx* 2 n) 0.0))))
-               (r/Ok (copy-cl-chunk pairs 0 0 n n (f64-vec-make (fx* 2 n) 0.0)))))
-            (t (r/Ok (cl-unweighted-par off adj n w))))))
+                 ((not (f64< done 0.0)) (r/Ok (make-hits h1 a1 done 1)))
+                 ((fx> (fxshl (max-csr-deg off 0 n 0 0) 2) m) (hits-iterate off adj w h1 n tol 2 budget))
+                 (t (let (((cnt !i32-vec) (in-count-deg! (i32-vec-make (fx+ n 1) 0) adj 0 m)))
+                      (if (fx> (fxshl (max-i32-val cnt 0 n 0) 2) m) (hits-iterate off adj w h1 n tol 2 budget)
+                        (bind ((in-off i32-vec) (in-src i32-vec) (in-w f64-vec))
+                          (in-prefix-scatter! cnt (i32-vec-make n 0) off adj w 0 n 0)
+                          (let* ((nb (if (fx>= m 524288) 16 8))
+                                 (out-rgs (make-nnz-ranges off n nb)) (in-rgs (make-nnz-ranges in-off n nb)))
+                            (if (and (fx>= (len out-rgs) 4) (fx>= (len in-rgs) 4))
+                              (hits-iterate-par (make-hitsctx off adj w in-off in-src in-w out-rgs in-rgs unit-w) h1 n tol 2 budget)
+                              (hits-iterate off adj w h1 n tol 2 budget)))))))))))))
 
   ;; Unnormalized Brandes centrality with undirected unordered pairs counted once.
   (def (graph-betweenness a) ((raw a) (weighted bool) (workers int)) -> (r/Result f64-vec str)
@@ -1308,7 +890,7 @@
 
   ;; Computes the result from a graph that passed CSR validation.
   (def- betweenness-checked ((g g/AnalyticsGraph) (weighted bool) (workers int)) -> (r/Result f64-vec str)
-    (match (centrality-checked g weighted workers t)
+    (match (cp/betweenness-run g weighted workers)
       ((r/Err e) (r/Err e))
       ((r/Ok a) (if (g/graph-undirected? g) (r/Ok (scaled (f64-vec-make (len a) 0.0) 0.5 a 0 (len a))) (r/Ok a)))))
 
@@ -1322,7 +904,7 @@
 
   ;; Computes the result from a graph that passed CSR validation.
   (def- closeness-checked ((g g/AnalyticsGraph) (weighted bool) (workers int)) -> (r/Result Closeness str)
-    (match (centrality-checked g weighted workers nil)
+    (match (cp/closeness-run g weighted workers)
       ((r/Err e) (r/Err e))
       ((r/Ok a) (let ((n (fxshr (len a) 1)))
                   (r/Ok (make-closeness (plane a 0 0 n (f64-vec-make n 0.0)) (plane a n 0 n (f64-vec-make n 0.0)))))))))
