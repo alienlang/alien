@@ -115,7 +115,7 @@
 
 ;; Suites that step 3 runs and the inventory requires. A newly added suite still runs without being listed here.
 (def- swept-suites () -> (list str)
-  (list "a64_simd_crypto_test.aln" "acr_quic_sansio_test.aln" "acr_tls_sansio_test.aln" "aes_gcm_any_iv_test.aln"
+  (list "a64_simd_crypto_test.aln" "acr_quic_sansio_test.aln" "acr_tls_sansio_test.aln" "aes_gcm_any_iv_test.aln" "constant_time/x509_p256_key_ct_test.aln"
         "cabi_zero_copy_test.aln" "chacha_otk_paths_test.aln" "crypto_safe_static_test.aln" "csprng_secret_test.aln"
         "hw_aead_v2_test.aln" "quic_1rtt_zc_test.aln" "secret_slot_mt_lib_test.aln" "secret_slot_residue_test.aln"
         "tls_sansio_openssl_test.aln" "wasm32_crypto_test.aln" "x509_crl_test.aln" "zc_runtime_test.aln" "constant_time/aes_ct_test.aln"
@@ -614,6 +614,8 @@
        (step g (cat f " (alien-run)") (list runner "--lib-dir" "lib" f) "SLHDSA_CT_TAINT_PASSED"))
       ((equal name "pqc/mldsa65_leaf_test.aln")
        (step g (cat f " (alien-run)") (list runner "--lib-dir" "lib" f) "PASS mldsa65_leaf_test"))
+      ((equal name "constant_time/x509_p256_key_ct_test.aln")
+       (step g (cat f " (alien-run)") (list runner "--lib-dir" "lib" f) "X509_P256_KEY_CT_PASSED"))
       ((equal name "x509_crl_test.aln")
        (step g (cat f " (alien-run)") (list runner "--lib-dir" "lib" f) "PASS x509_crl_test"))
       ((equal name "acr_tls_sansio_test.aln")

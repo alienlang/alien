@@ -966,6 +966,20 @@
             (t
              (r/Err "x509: standalone SEC1 ECPrivateKey missing prime256v1 parameters")))))))
 
+  ;; Append n zero bytes to sb.
+  (def- push-zeros ((sb !strbuf) (n i64)) -> !strbuf
+    (if (fx<= n 0) sb (push-zeros (strbuf-push-byte! sb 0) (fx- n 1))))
+
+  ;; Append s[i..end) to sb one byte at a time. A one-byte `sub` would look the byte up in a table.
+  (def- push-bytes ((sb !strbuf) (s str) (i i64) (end i64)) -> !strbuf
+    (if (fx>= i end) sb (push-bytes (strbuf-push-byte! sb (byte s i)) s (fx+ i 1) end)))
+
+  ;; The secret scalar octets s[vs..ve), at most 32 of them, padded on the left with zeros to 32 bytes. It only copies bytes,
+  ;; so its time depends on the public length and not on the value, unlike a conversion through a big integer.
+  ;; ct-check: 0s
+  (def- pad-scalar32 ((s str) (vs i64) (ve i64)) -> str
+    (strbuf-to-str (push-bytes (push-zeros (strbuf-new 32) (fx- 32 (fx- ve vs))) s vs ve)))
+
   ;; Parse an RFC 5915 SEC1 ECPrivateKey SEQUENCE for P-256 (returns PrivEcdsaP256).
   (def- parse-sec1-p256 ((der str) (curve-known bool)) -> (r/Result X509PrivateKey str)
     (match (read-exact-tlv der 0 (len der))
@@ -985,19 +999,16 @@
                   ((r/Ok ktlv)
                    (if (not (tlv-is? ktlv 0 nil 4))
                      (r/Err "x509: SEC1 privateKey must be OCTET STRING")
-                     (let* ((raw-k (sub der (tlv-val-start ktlv) (tlv-val-end ktlv)))
-                            (kl (len raw-k)))
+                     (let ((kl (fx- (tlv-val-end ktlv) (tlv-val-start ktlv))))
                        (if (or (fx= kl 0) (fx> kl 32))
                          (r/Err "x509: SEC1 P-256 private scalar length invalid")
-                         (match (xcrypto/uint->bytes-be (xcrypto/bytes->uint raw-k) 32)
-                           ((r/Err e) (r/Err e))
-                           ((r/Ok priv32)
-                            (match (xcrypto/p256-public-key priv32)
-                              ((r/Err e) (r/Err e))
-                              ((r/Ok pub)
-                               (match (check-sec1-tail der (tlv-next ktlv) end curve-known pub)
-                                 ((r/Err e) (r/Err e))
-                                 ((r/Ok _) (r/Ok (PrivEcdsaP256 priv32 pub)))))))))))))))))))))
+                         (let ((priv32 (pad-scalar32 der (tlv-val-start ktlv) (tlv-val-end ktlv))))
+                           (match (xcrypto/p256-public-key priv32)
+                             ((r/Err e) (r/Err e))
+                             ((r/Ok pub)
+                              (match (check-sec1-tail der (tlv-next ktlv) end curve-known pub)
+                                ((r/Err e) (r/Err e))
+                                ((r/Ok _) (r/Ok (PrivEcdsaP256 priv32 pub))))))))))))))))))))
 
   ;; Check n against small primes: 1 if equal to a small prime, 0 if divisible, -1 if coprime to all.
   (def- mr-small-prime-check ((n int) (ps (list i64))) -> i64
