@@ -184,8 +184,10 @@
 ;; Distribution entrypoints and metadata must remain text, regular files and panel-reviewed, even when exempt from the language freeze.
 (def- release-path-p ((p str)) -> bool
   (or (equal p "install.sh") (equal p "install.ps1") (s/starts-with p "packaging/")))
+;; Canonical template Git hooks under tools/repo-template/.githooks/ (text-only, symlink-free, panel-reviewed).
+(def- template-hook-p ((p str)) -> bool (or (equal p "tools/repo-template/.githooks/pre-commit") (equal p "tools/repo-template/.githooks/pre-push")))
 ;; True when path p is a tracked text source/doc/proof file that must never carry a binary diff (`-\t-`).
-(def- text-source-p ((p str)) -> bool (or (release-path-p p) (ends-with-any-p (ascii-lower p) (list ".aln" ".md" ".lean"))))
+(def- text-source-p ((p str)) -> bool (or (release-path-p p) (template-hook-p p) (ends-with-any-p (ascii-lower p) (list ".aln" ".md" ".lean"))))
 ;; True when lowercased path lo has a compiled/VM rival benchmark language extension (excludes .py/.sh/.cu/.cuh).
 (def- rival-compiled-lang-p ((lo str)) -> bool (ends-with-any-p lo (list ".c" ".h" ".hpp" ".cpp" ".cc" ".rs" ".go" ".js" ".mjs" ".cjs" ".ts"
           ".java" ".swift" ".kt" ".erl" ".lua" ".rb")))
@@ -207,7 +209,7 @@
   (let ((lo (ascii-lower p)))
     (or (bench-rival-baseline-p p lo)
         (s/starts-with p "docs/rendered/")
-        (s/starts-with p ".githooks/")
+        (s/starts-with p ".githooks/") (template-hook-p p)
         (equal-any-p p (list "tests/node_auth_check.sh" "tools/bootstrap/stage0_vm.c"
                              "tools/scripts/setup-deps.sh" "tools/scripts/git-merge-derived.sh"
                              "install.sh" "install.ps1" "packaging/npm/cli/bin/alien.js")))))
@@ -231,12 +233,12 @@
     ((s/starts-with p "bench/") "bench/") (t "other")))
 ;; True when path p requires full 3-Frontier-LLM designated-panel review: compiler, ext, Lean proofs, security/crypto/vault/access/sig/TPM/entropy/TLS/auth/session/OIDC/MW/keystore/ACR, gate/verifier/perf-guard/doc-hygiene scripts, hooks/CI, and Makefile.
 (def- three-llm-path-p ((p str)) -> bool (or (three-llm-at-p p) (three-llm-at-p (mp/flat-path p)))) ; a topic folder does not lift the rule
-(def- three-llm-at-p ((p str)) -> bool (let ((lo (ascii-lower p))) (or (release-path-p p) (starts-with-any-p p
+(def- three-llm-at-p ((p str)) -> bool (let ((lo (ascii-lower p))) (or (release-path-p p) (template-hook-p p) (starts-with-any-p p
           (list "src/" "ext/" "bench/verify/" "lib/crypto" "lib/acr_" "lib/acr/" "lib/db/acr_" "lib/db/vector_acr" "lib/db_mobile/seal_key" "lib/dw/aql_session"
                 "lib/mvc/auth_" "lib/mvc/privacy" "lib/mvc/session" "lib/mvc/test_acr" "lib/privacy/" "lib/audio_rt/cert"
                 "lib/browser/net_tab_access" "lib/browser/sec_" "lib/browser/verify_sec" "lib/browser/webauthn" "lib/browser/session"
                 "lib/web/" "lib/webauth" "lib/x509" "lib/security/" "lib/sandbox" "lib/tls" "lib/ssh"
-                ".githooks/" ".github/" "tools/ci/" "lib/perf_guard_" "lib/devtools/perf_guard_" "lib/devtools/mod_path" "lib/age" "lib/argon2" "lib/asn1" "lib/bech32" "lib/cose_" "lib/jwt_" "lib/noise" "lib/pem" "tools/scripts/perf_guard_" "tools/scripts/perf_guard/" "tools/scripts/pre_push/" "bench/perf_guard/devtools/perf_guard_" "tools/scripts/sync_doc_"))
+                ".githooks/" ".github/" "tools/ci/" "tools/repo-template/" "lib/perf_guard_" "lib/devtools/perf_guard_" "lib/devtools/mod_path" "lib/age" "lib/argon2" "lib/asn1" "lib/bech32" "lib/cose_" "lib/jwt_" "lib/noise" "lib/pem" "tools/scripts/perf_guard_" "tools/scripts/perf_guard/" "tools/scripts/pre_push/" "bench/perf_guard/devtools/perf_guard_" "tools/scripts/sync_doc_"))
         (and (or (s/starts-with lo "lib/os_") (s/starts-with lo "lib/os/"))
              (contains-any-p lo
                (list "_access" "/access" "_vault" "/vault" "_crypto" "/crypto" "_keystore" "/keystore" "_cert" "/cert"
@@ -535,7 +537,7 @@
 ;; Returns the per-file LOC cap for path p under active template layout ('flat/'nested/'none), or 0 if uncapped.
 (def- file-loc-cap ((p str) (layout sym)) -> i64 (cond
     ((equal p "packaging/npm/cli/bin/alien.js") 64)
-    ((or (equal p "install.sh") (equal p "install.ps1")) 200)
+    ((or (equal p "install.sh") (equal p "install.ps1") (template-hook-p p)) 200)
     ((or (not (s/ends-with p ".aln")) (generated-aln-p p layout)) 0)
     ((s/starts-with p "src/") 3000) ((s/starts-with p "tools/") 3000) ((s/starts-with p "lib/") 2000) (t 0)))
 ;; True when string s consists of >=1 ASCII digits.
@@ -887,7 +889,7 @@
             (mode-ok (and ok-hdr (regular-data-mode-p old-m new-m))) (is-bd (bench-data-doc-p p)) (p-code (or (code-path-p p) (and (not mode-ok) is-bd)))
             (sp3 (if ok-hdr (bytes-find-byte-in meta 15 ml 32) -1)) (sp4 (if (fx> sp3 15) (bytes-find-byte-in meta (fx+ sp3 1) ml 32) -1))
             (new-sha (if (and (fx> sp4 (fx+ sp3 1)) (not is-del)) (sub meta (fx+ sp3 1) sp4) ""))
-            (bp1 (if (or (and is-bd (equal new-m "100644")) (and (release-path-p p) (reg-mode-p new-m)))
+            (bp1 (if (or (and is-bd (equal new-m "100644")) (and (or (release-path-p p) (template-hook-p p)) (reg-mode-p new-m)))
                    (cons (cons p new-sha) bpairs) bpairs))
             (gls1 (if (equal new-m "160000") (cons p gls) gls))
             (syms1 (if (and (equal new-m "120000") (symlink-forbidden-p p)) (cons p syms) syms)))
@@ -945,7 +947,7 @@
            (is-reg (reg-mode-p mode))
            (need (and is-reg (has shas p)
                       (or (fx> (file-loc-cap p layout) 0) (and (s/ends-with p ".aln") (not (generated-aln-p p layout)))
-                          (bench-data-doc-p p) (release-path-p p) (equal p "README.md") (shebang-watch-path-p p) (tests-cabi-ext-p p)))))
+                          (bench-data-doc-p p) (release-path-p p) (template-hook-p p) (equal p "README.md") (shebang-watch-path-p p) (tests-cabi-ext-p p)))))
       (collect-needed-blob-pairs (cdr paths) modes shas layout (if need (cons (cons p (get shas p)) acc) acc)))))
 ;; Reads ALL needed blobs in ONE SHA-verified `git cat-file --batch` call (safe for ALL Git-valid filenames!).
 (def- read-git-blobs-batch ((pairs (list any))) -> any (!io !fs-ro !exec !try) (if (null pairs) (map)
@@ -1018,7 +1020,7 @@
                    (cons (cat "cannot read git blob " head-sha ":README.md for table check") e3)) e3))
            (dmsg (doc-root-violation-msg p))
            (e4b (if (fx> (len dmsg) 0) (cons dmsg e4) e4))
-           (e5 (if (and (or (bench-data-doc-p p) (release-path-p p)) has-m (not is-sym) (not is-gl)) (if (has blobs p) (if (not (valid-utf8-text-p (get blobs p)))
+           (e5 (if (and (or (bench-data-doc-p p) (release-path-p p) (template-hook-p p)) has-m (not is-sym) (not is-gl)) (if (has blobs p) (if (not (valid-utf8-text-p (get blobs p)))
                      (cons (cat "binary/non-UTF-8/control byte forbidden in distribution or benchmark text: " p) e4b) e4b)
                    (cons (cat "cannot read git blob " head-sha ":" p " for text/UTF-8 check") e4b)) e4b)))
       (check-blob-paths-loop head-sha (cdr paths) modes blobs layout e5))))
@@ -2508,7 +2510,7 @@
                       (frozen-convertible-non-aln-p "packaging/npm/cli/bin/Alien.js") (frozen-convertible-non-aln-p "packaging/npm/cli/postinstall.js")
                       (nas/frozen-vendor-build-path-p "packaging/npm/cli/node_modules/x/package.json") (nas/frozen-vendor-build-path-p "packaging/build/log")
                       (release-guarded-p "install.sh") (release-guarded-p "install.ps1") (release-guarded-p "packaging/npm/cli/bin/alien.js")
-                      (release-guarded-p "packaging/npm/cli/package.json") (release-guarded-p "packaging/test.aln")
+                      (release-guarded-p "packaging/npm/cli/package.json") (release-guarded-p "packaging/test.aln") (release-guarded-p "tools/repo-template/.githooks/pre-commit") (release-guarded-p "tools/repo-template/.githooks/pre-push") (not (shebang-watch-path-p "tools/repo-template/.githooks/pre-commit")) (shebang-watch-path-p "tools/repo-template/.githooks/other")
                       (not (frozen-convertible-non-aln-p "ext/touch/core.aln")) (not (frozen-convertible-non-aln-p "examples/app/style.css"))))
          (bkt-ok (and (equal (frozen-bucket "ext/touch/core/am.c") "ext/touch/") (equal (frozen-bucket "ext/touch_kit/web/ui.mjs") "ext/touch_kit/")
                       (equal (frozen-bucket "ext/audio_rt/native/a.c") "ext/audio_rt/") (equal (frozen-bucket "ext/game/web/g.mjs") "ext/game/")
