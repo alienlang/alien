@@ -6,6 +6,8 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Fixed three AArch64 codegen/debug correctness bugs: preserved `-g` vs stripped `_start` and `xa_init_program` short-prefix parity (including initializers straddling the 32 KiB cutoff, fixing `p3_dwarf_a64_macho_test` and `p4_dwarf_locals_inlined_test` parity failures), fixed IPRA `bl` callee-live killing `x12..x15` in `xa-be-a64-peep-gpr-dead-in-p` (eliminating live miscompiles verified across 15,000+ differential fuzz modules), and guarded TCE outlining against non-terminator fallthrough (`tests/multi_target/aarch64/a64_w2a_bugfix_test.aln`).
+
 - Accelerated `data.parquet/read-parallel` multi-core scaling on homogeneous required INT64/INT32 PLAIN/SNAPPY/LZ4_RAW
   workloads (interleaved x86-64 CPUs 64-79 vs `49f5515d0af`; warm `parquet_par_read` `2x16x16,384` Snappy INT64:
   T8 `-2.09%`, T16 `-7.22%`, default-16 `-2.75%` on 15x3 reps and T16 `-1.03%` / default-16 `-2.09%` on 15x5 reps;

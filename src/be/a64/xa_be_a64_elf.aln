@@ -2485,10 +2485,13 @@
          (lo (if use-d (nth 1 pre) 0))
          (n (if use-d (fx+ nspan 1) 0))
          (lay0 (xa-be-a64-fn-layout-loop-ext forms pos vbase nil (map) lo n (i64-vec-make n -1) gtbl sdefs fn-str-lbls fn-vaddr gtbl))
-         (end-pos0 (nth 0 lay0)))
+         (end-pos0 (nth 0 lay0))
+         (tag-p (and (fx= pos 0) (fx= widx 0) (or (has fn-str-lbls "_start") (has fn-str-lbls "xa_init_program")))))
     (if (< (- end-pos0 pos) 32768)
       (let ((enc (xa-be-a64-fn-encode-loop-ext forms pos vbase (nth 1 lay0) (nth 2 lay0) fn-str-lbls fn-vaddr gtbl acc rels widx)))
-        (list end-pos0 (nth 3 enc) (nth 0 enc) (nth 1 enc) (nth 2 enc) (nth 3 lay0)))
+        (if tag-p
+          (list end-pos0 (nth 3 enc) (nth 0 enc) (nth 1 enc) (nth 2 enc) (nth 3 lay0) forms)
+          (list end-pos0 (nth 3 enc) (nth 0 enc) (nth 1 enc) (nth 2 enc) (nth 3 lay0))))
       (let* ((pforms (xa-be-a64-fn-widen-ext-br forms fn-str-lbls nil))
              (lay (xa-be-a64-fn-layout-fixpoint pforms pos vbase gtbl sdefs))
              (end-pos (nth 0 lay))
@@ -2497,7 +2500,9 @@
              (sdefs1 (nth 3 lay))
              (wforms (nth 4 lay))
              (enc (xa-be-a64-fn-encode-loop wforms pos vbase ltbl gtbl1 acc rels widx)))
-        (list end-pos gtbl1 (nth 0 enc) (nth 1 enc) (nth 2 enc) sdefs1)))))
+        (if tag-p
+          (list end-pos gtbl1 (nth 0 enc) (nth 1 enc) (nth 2 enc) sdefs1 forms)
+          (list end-pos gtbl1 (nth 0 enc) (nth 1 enc) (nth 2 enc) sdefs1))))))
 
 ;; Pad a streaming code chunk to 32-byte alignment with NOPs and pack its words into an `i64-vec`.
 (def xa-be-a64-stream-finish-chunk (sst)
@@ -2509,8 +2514,9 @@
          (acc1 (xa-be-a64-push-nops-enc nw acc0))
          (pvec (i64-vec-from-list (reverse acc1)))
          (rels (reverse (nth 3 sst)))
-         (sdefs (reverse (nth 5 sst))))
-    (list cpos pvec rels sdefs)))
+         (sdefs (reverse (nth 5 sst)))
+         (t6 (cdr (cdr (cdr (cdr (cdr (cdr sst))))))))
+    (if (pairp t6) (list cpos pvec rels sdefs (car t6)) (list cpos pvec rels sdefs))))
 
 ;; Shift a chunk's relative string label offsets by its final virtual base address into `!map` `gtbl`.
 (def- xa-be-a64-shift-sdefs (sdefs cvbase (gtbl !map)) -> !map
@@ -2709,8 +2715,9 @@
 
 ;; `xa-be-a64-link-runtime-packed` returning the linker parts of `xa-be-a64-par-merge-packed-parts` (`-g` builds).
 (def xa-be-a64-link-runtime-parts (code-chunks rt-data user-data jit-note-p)
-  (let ((sp (xa-be-a64-link-split-data rt-data user-data)))
-    (xa-be-a64-par-merge-packed-parts code-chunks (nth 0 sp) 0 jit-note-p (nth 1 sp) (nth 2 sp))))
+  (let ((sp (xa-be-a64-link-split-data rt-data user-data))
+        (chunks1 (xa-be-a64-p3-dbg-shorten-chunks code-chunks rt-data user-data jit-note-p)))
+    (xa-be-a64-par-merge-packed-parts chunks1 (nth 0 sp) 0 jit-note-p (nth 1 sp) (nth 2 sp))))
 
 ;; Count `(list all-refs uncond-b-refs uncond-b-pos)` per label across an AArch64 IR list (including inline data refs).
 ;; Excludes `(b tgt)` inside short cold-call rejoin stubs `(lbl ...) (bl ...) [0..3 ops] (b tgt)` from `b-m` so cold

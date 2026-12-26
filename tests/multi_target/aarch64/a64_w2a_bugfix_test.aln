@@ -1,0 +1,393 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; Regression suite for AArch64 ELF debug-parity, IPRA register-preservation, and -Os TCE outlining:
+;;;   1. `-O2` stripped vs `-O2 -g` exact `.text` / `_start` byte-for-byte and VA parity under
+;;;      short PC-relative ELF encoding (including >32 KiB wide / <32 KiB short `xa_init_program`),
+;;;      while preserving `.symtab`, `.strtab`, and `.debug_frame`.
+;;;   2. 10..16 live values (`i64`, boxed `val`, mixed) across direct, recursive, runtime, cold,
+;;;      overflow, loop, and closure calls at `-O1`, `-O2`, `-Os`, and `GC64K` under `qemu-aarch64`
+;;;      vs x86-64, plus IPRA `call.rt` live `x9` and `x12` preservation across `(bl "lf")`.
+;;;   3. `-Os` tail-call epilogue outlining (`xa-be-a64-outline-tce-pair`) fallthrough guard:
+;;;      rejects empty bodies, non-terminator tails, conditional tails, and trailing labels while
+;;;      preserving valid `ret`, local `b`, `brk`, and unconditional entry-`x15`-def callees.
+
+(import str :as s)
+(import sh :as sh)
+(import mt_test_helpers :only (u16-le))
+
+;; Assert predicate `ok` with diagnostic `name`, printing PASS or raising on failure.
+(def- chk ((name str) (ok bool)) -> bool (!io !try)
+  (if ok
+    (progn (print (cat "  [PASS] " name)) t)
+    (error (cat "FAIL: " name))))
+
+;; True when missing optional host tools (such as `qemu-aarch64`) must fail closed.
+(def- no-skip-p () -> bool (!io !exec)
+  (let ((ns (sh/getenv "ALIEN_NO_SKIP"))
+        (st (sh/getenv "ALIEN_STRICT_TESTS"))
+        (ci (sh/getenv "CI")))
+    (or (not (null (member "--no-skip" (sys-argv))))
+        (and (stringp ns) (fx> (len ns) 0) (not (equal ns "0")))
+        (and (stringp st) (fx> (len st) 0) (not (equal st "0")))
+        (and (stringp ci) (fx> (len ci) 0) (not (equal ci "0"))))))
+
+;; Handle missing `qemu-aarch64`: fail closed under strict mode, else print `[SKIP]` and return 1.
+(def- skip-qemu ((check str)) -> i64 (!io !exec !try)
+  (if (no-skip-p)
+    (error (cat "FAIL: " check ": qemu-aarch64 not found (strict no-skip mode)"))
+    (progn (print (cat "  [SKIP] " check ": qemu-aarch64 not found")) 1)))
+
+;; Run subprocess `argv`, returning stdout on exit 0 or raising with full stderr/stdout.
+(def- run-ok ((argv (list str))) -> str (!io !exec !try)
+  (let* ((r (sh/exec-cmd argv ""))
+         (rc (at r 0)))
+    (if (fx= rc 0)
+      (at r 1)
+      (error (cat "cmd failed (" (str rc) "): " (string-join argv " ") "\n" (at r 1) "\n" (at r 2))))))
+
+;; Read little-endian unsigned 32-bit integer at byte offset `o` of binary string `b`.
+(def- u32-le ((b str) (o i64)) -> i64
+  (fxor (u16-le b o) (fxshl (u16-le b (fx+ o 2)) 16)))
+
+;; Read little-endian unsigned 64-bit integer at byte offset `o` of binary string `b`.
+(def- u64-le ((b str) (o i64)) -> i64
+  (fxor (u32-le b o) (fxshl (u32-le b (fx+ o 4)) 32)))
+
+;; Compare `n` bytes at `a[oa..)` and `b[ob..)` starting at index `i`.
+(def- bytes-eq-range ((a str) (oa i64) (b str) (ob i64) (n i64) (i i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((fx= (char-code-at a (fx+ oa i)) (char-code-at b (fx+ ob i)))
+     (bytes-eq-range a oa b ob n (fx+ i 1)))
+    (t nil)))
+
+;; Locate RX PT_LOAD `(list off va fsz)` covering `entry`, or `(list -1 0 0)`.
+(def- elf-find-rx ((b str) (phoff i64) (phent i64) (phnum i64) (entry i64) (i i64)) -> (list i64)
+  (if (fx>= i phnum)
+    (list -1 0 0)
+    (let* ((o (fx+ phoff (fx* i phent)))
+           (pt (u32-le b o))
+           (pf (u32-le b (fx+ o 4)))
+           (off (u64-le b (fx+ o 8)))
+           (va (u64-le b (fx+ o 16)))
+           (fsz (u64-le b (fx+ o 32))))
+      (if (and (fx= pt 1) (not (fx= (fxand pf 1) 0)) (fx>= entry va) (fx< entry (fx+ va fsz)))
+        (list off va fsz)
+        (elf-find-rx b phoff phent phnum entry (fx+ i 1))))))
+
+;; Check whether ELF64 binary `b` has a NUL-terminated section header name equal to `want`.
+(def- elf-sh-cstr-eq ((b str) (off i64) (want str) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    (fx= (char-code-at b (fx+ off i)) 0)
+    (and (fx= (char-code-at b (fx+ off i)) (char-code-at want i))
+         (elf-sh-cstr-eq b off want (fx+ i 1) n))))
+
+;; Scan ELF64 section headers returning `(list has-symtab has-strtab has-debug-frame)`.
+(def- elf-scan-shdrs ((b str) (shoff i64) (shent i64) (shnum i64) (str-off i64) (i i64)
+                      (h-sym bool) (h-str bool) (h-dbg bool)) -> (list bool)
+  (if (fx>= i shnum)
+    (list h-sym h-str h-dbg)
+    (let* ((o (fx+ shoff (fx* i shent)))
+           (nm (fx+ str-off (u32-le b o))))
+      (elf-scan-shdrs b shoff shent shnum str-off (fx+ i 1)
+        (or h-sym (elf-sh-cstr-eq b nm ".symtab" 0 7))
+        (or h-str (elf-sh-cstr-eq b nm ".strtab" 0 7))
+        (or h-dbg (elf-sh-cstr-eq b nm ".debug_frame" 0 12))))))
+
+;; Build fixture source covering 10..16 live values across direct, recursive, runtime, cold, overflow,
+;; loop, and closure calls plus repeated `-Os` tail-call epilogues.
+(def- live-values-fixture-src () -> str
+  (cat
+    "(def rec-id ((n i64) (x i64)) -> i64\n"
+    "  (if (fx<= n 0) x (rec-id (fx- n 1) (fx+ x 1))))\n"
+    "(def rec-mix ((n i64) (x i64) (y i64)) -> i64\n"
+    "  (if (fx<= n 0) (fx+ x y)\n"
+    "    (let* ((a (fx* x 3)) (b (fxxor y a)) (c (fx+ a b)) (d (fx- c x))\n"
+    "           (e (fx* d 5)) (f (fx+ e y)) (g (fxxor f c)) (h (fx+ g d))\n"
+    "           (k (fx* h 7)) (m (fx- k e)))\n"
+    "      (fx+ (rec-mix (fx- n 1) k m)\n"
+    "        (fx+ a (fx+ b (fx+ c (fx+ d (fx+ e (fx+ f (fx+ g h)))))))))))\n"
+    "(def rec-10 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64) (a7 i64) (a8 i64) (a9 i64)) -> i64\n"
+    "  (if (fx<= a0 0)\n"
+    "    (fx+ a1 (fx+ a2 (fx+ a3 (fx+ a4 (fx+ a5 (fx+ a6 (fx+ a7 (fx+ a8 a9))))))))\n"
+    "    (rec-10 (fx- a0 1) a2 a3 a4 a5 a6 a7 a8 a9 (fx+ a1 1))))\n"
+    "(def live10 ((arr i64-vec) (n i64)) -> i64\n"
+    "  (let* ((v0 (i64-vec-ref arr 0)) (v1 (i64-vec-ref arr 1)) (v2 (i64-vec-ref arr 2))\n"
+    "         (v3 (i64-vec-ref arr 3)) (v4 (i64-vec-ref arr 4)) (v5 (i64-vec-ref arr 5))\n"
+    "         (v6 (i64-vec-ref arr 6)) (v7 (i64-vec-ref arr 7)) (v8 (i64-vec-ref arr 8))\n"
+    "         (v9 (i64-vec-ref arr 9))\n"
+    "         (r1 (rec-id n v0)) (r2 (rec-mix n v1 v2)))\n"
+    "    (fx+ r1 (fx+ r2 (fx+ (fx* v0 2) (fx+ (fx* v1 3) (fx+ (fx* v2 5) (fx+ (fx* v3 7)\n"
+    "      (fx+ (fx* v4 11) (fx+ (fx* v5 13) (fx+ (fx* v6 17) (fx+ (fx* v7 19)\n"
+    "      (fx+ (fx* v8 23) (fx* v9 29))))))))))))))\n"
+    "(def live13-dir ((arr i64-vec) (n i64)) -> i64\n"
+    "  (let* ((v0 (i64-vec-ref arr 0)) (v1 (i64-vec-ref arr 1)) (v2 (i64-vec-ref arr 2))\n"
+    "         (v3 (i64-vec-ref arr 3)) (v4 (i64-vec-ref arr 4)) (v5 (i64-vec-ref arr 5))\n"
+    "         (v6 (i64-vec-ref arr 6)) (v7 (i64-vec-ref arr 7)) (v8 (i64-vec-ref arr 8))\n"
+    "         (v9 (i64-vec-ref arr 9)) (v10 (i64-vec-ref arr 10)) (v11 (i64-vec-ref arr 11))\n"
+    "         (v12 (i64-vec-ref arr 12))\n"
+    "         (r1 (rec-id n v0)) (r2 (rec-mix n v1 v2)) (r3 (rec-10 n v3 v4 v5 v6 v7 v8 v9 v10 v11)))\n"
+    "    (fx+ r1 (fx+ r2 (fx+ r3 (fx+ (fx* v0 2) (fx+ (fx* v1 3) (fx+ (fx* v2 5) (fx+ (fx* v3 7)\n"
+    "      (fx+ (fx* v4 11) (fx+ (fx* v5 13) (fx+ (fx* v6 17) (fx+ (fx* v7 19)\n"
+    "      (fx+ (fx* v8 23) (fx+ (fx* v9 29) (fx+ (fx* v10 31) (fx+ (fx* v11 37) (fx* v12 41))))))))))))))))))\n"
+    "(def live13-rt-cold (arr (iarr i64-vec) (flag i64))\n"
+    "  (let* ((v0 (vec-ref arr 0)) (v1 (i64-vec-ref iarr 1)) (v2 (vec-ref arr 2))\n"
+    "         (v3 (i64-vec-ref iarr 3)) (v4 (vec-ref arr 4)) (v5 (i64-vec-ref iarr 5))\n"
+    "         (v6 (vec-ref arr 6)) (v7 (i64-vec-ref iarr 7)) (v8 (vec-ref arr 8))\n"
+    "         (v9 (i64-vec-ref iarr 9)) (v10 (vec-ref arr 10)) (v11 (i64-vec-ref iarr 11))\n"
+    "         (v12 (vec-ref arr 12))\n"
+    "         (s (str (list v0 v1 flag)))\n"
+    "         (c (if (fx= flag 999) (cons v2 v4) (fx+ flag 3))))\n"
+    "    (+ (len s) (+ (if (pairp c) (+ (car c) (cdr c)) c)\n"
+    "      (+ v0 (+ v1 (+ v2 (+ v3 (+ v4 (+ v5 (+ v6 (+ v7 (+ v8 (+ v9 (+ v10 (+ v11 v12))))))))))))))))\n"
+    "(def make-live13-clo ((cap i64))\n"
+    "  (lambda (fn arr n)\n"
+    "    (let* ((v0 (i64-vec-ref arr 0)) (v1 (i64-vec-ref arr 1)) (v2 (i64-vec-ref arr 2))\n"
+    "           (v3 (i64-vec-ref arr 3)) (v4 (i64-vec-ref arr 4)) (v5 (i64-vec-ref arr 5))\n"
+    "           (v6 (i64-vec-ref arr 6)) (v7 (i64-vec-ref arr 7)) (v8 (i64-vec-ref arr 8))\n"
+    "           (v9 (i64-vec-ref arr 9)) (v10 (i64-vec-ref arr 10)) (v11 (i64-vec-ref arr 11))\n"
+    "           (v12 (i64-vec-ref arr 12))\n"
+    "           (r (fn n (fx+ v0 cap))))\n"
+    "      (fx+ cap (fx+ r (fx+ v0 (fx+ v1 (fx+ v2 (fx+ v3 (fx+ v4 (fx+ v5 (fx+ v6\n"
+    "        (fx+ v7 (fx+ v8 (fx+ v9 (fx+ v10 (fx+ v11 v12)))))))))))))))))\n"
+    "(def live16 ((arr i64-vec) (n i64)) -> i64\n"
+    "  (let* ((v0 (i64-vec-ref arr 0)) (v1 (i64-vec-ref arr 1)) (v2 (i64-vec-ref arr 2))\n"
+    "         (v3 (i64-vec-ref arr 3)) (v4 (i64-vec-ref arr 4)) (v5 (i64-vec-ref arr 5))\n"
+    "         (v6 (i64-vec-ref arr 6)) (v7 (i64-vec-ref arr 7)) (v8 (i64-vec-ref arr 8))\n"
+    "         (v9 (i64-vec-ref arr 9)) (v10 (i64-vec-ref arr 10)) (v11 (i64-vec-ref arr 11))\n"
+    "         (v12 (i64-vec-ref arr 12)) (v13 (i64-vec-ref arr 13)) (v14 (i64-vec-ref arr 14))\n"
+    "         (v15 (i64-vec-ref arr 15))\n"
+    "         (r (rec-mix n v0 v15)))\n"
+    "    (fx+ r (fx+ v0 (fx+ v1 (fx+ v2 (fx+ v3 (fx+ v4 (fx+ v5 (fx+ v6 (fx+ v7\n"
+    "      (fx+ v8 (fx+ v9 (fx+ v10 (fx+ v11 (fx+ v12 (fx+ v13 (fx+ v14 v15))))))))))))))))))\n"
+    "(def tce-leaf ((x i64) (y i64)) -> i64 (fx+ (fx* x 5) y))\n"
+    "(def tce-a ((n i64) (a i64) (b i64)) -> i64 (let ((r (rec-id n a))) (tce-leaf r b)))\n"
+    "(def tce-b ((n i64) (a i64) (b i64)) -> i64 (let ((r (rec-id n b))) (tce-leaf a r)))\n"
+    "(def tce-c ((n i64) (a i64) (b i64)) -> i64 (let ((r (rec-id n (fx+ a b)))) (tce-leaf r a)))\n"
+    "(def tce-d ((n i64) (a i64) (b i64)) -> i64 (let ((r (rec-id n (fx- b a)))) (tce-leaf b r)))\n"
+    "(def xa-cli-main () -> i64 (!io)\n"
+    "  (let* ((iarr (i64-vec-from-list '(101 103 107 109 113 127 131 137 139 149 151 157 163 167 173 179)))\n"
+    "         (varr (vec 101 103 107 109 113 127 131 137 139 149 151 157 163 167 173 179))\n"
+    "         (cl (make-live13-clo 77))\n"
+    "         (fn (lambda (a b) (rec-mix a b 5))))\n"
+    "    (print (list (live10 iarr 2) (live13-dir iarr 2)\n"
+    "                 (live13-rt-cold varr iarr 0) (live13-rt-cold varr iarr 999)\n"
+    "                 (cl fn iarr 2) (live16 iarr 2)\n"
+    "                 (tce-a 2 3 4) (tce-b 2 3 4) (tce-c 2 3 4) (tce-d 2 3 4))))\n"
+    "  0)\n"))
+
+;; Build list of `n` boxed `2^62 + i` literal strings starting at `i` for a >32 KiB wide / <32 KiB short initializer.
+(def- mk-biginit-vals ((i i64) (n i64) (acc (list str))) -> (list str)
+  (if (fx>= i n)
+    (reverse acc)
+    (mk-biginit-vals (fx+ i 1) n (cons (str (+ 4611686018427387904 i)) acc))))
+
+;; Verify stripped `-O2` vs `-O2 -g` byte-identical RX PT_LOAD and `_start` VA with DWARF/symtab intact.
+(def- check-dbg-short-parity ((alien str) (qemu any) (src str) (dir str) (tag str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((b-strip (cat dir "/" tag "_strip"))
+         (b-dbg (cat dir "/" tag "_dbg"))
+         (_ (run-ok (list alien "--target" "aarch64-linux" "-O2" "--lib-dir" "lib" "--file" src "--bin" b-strip)))
+         (_ (run-ok (list alien "--target" "aarch64-linux" "-O2" "-g" "--lib-dir" "lib" "--file" src "--bin" b-dbg)))
+         (bs (read-file b-strip))
+         (bg (read-file b-dbg))
+         (es (u64-le bs 24))
+         (eg (u64-le bg 24))
+         (rxs (elf-find-rx bs (u64-le bs 32) (u16-le bs 54) (u16-le bs 56) es 0))
+         (rxg (elf-find-rx bg (u64-le bg 32) (u16-le bg 54) (u16-le bg 56) eg 0))
+         (shoff (u64-le bg 40))
+         (shent (u16-le bg 58))
+         (shnum (u16-le bg 60))
+         (shstr (u16-le bg 62))
+         (str-off (u64-le bg (fx+ shoff (fx+ (fx* shstr shent) 24))))
+         (shs (elf-scan-shdrs bg shoff shent shnum str-off 0 nil nil nil)))
+    (chk (cat "AArch64 -O2 stripped vs -g (" tag "): identical _start entry VA and RX PT_LOAD FileSiz")
+      (and (fx= es eg) (fx>= (nth 0 rxs) 0) (fx= (nth 0 rxs) (nth 0 rxg))
+           (fx= (nth 1 rxs) (nth 1 rxg)) (fx= (nth 2 rxs) (nth 2 rxg))))
+    (chk (cat "AArch64 -O2 stripped vs -g (" tag "): byte-identical .text machine code from _start to end of RX")
+      (let* ((st-off (fx+ (nth 0 rxs) (fx- es (nth 1 rxs))))
+             (st-len (fx- (fx+ (nth 0 rxs) (nth 2 rxs)) st-off)))
+        (and (fx> st-len 1000) (bytes-eq-range bs st-off bg st-off st-len 0))))
+    (chk (cat "AArch64 -O2 -g (" tag ") retains .symtab, .strtab, and .debug_frame sections")
+      (and (nth 0 shs) (nth 1 shs) (nth 2 shs)))
+    (if (null qemu)
+      (skip-qemu (cat "stripped vs -g execution (" tag ")"))
+      (let* ((rs (sh/exec-cmd (list qemu b-strip) ""))
+             (rg (sh/exec-cmd (list qemu b-dbg) "")))
+        (chk (cat "AArch64 -O2 stripped and -g (" tag ") execute identically under qemu-aarch64")
+          (and (fx= (at rs 0) 0) (fx= (at rg 0) 0) (equal (s/trim (at rs 1)) (s/trim (at rg 1)))))
+        0))))
+
+;; Verify 10..16 live values across calls at -O1/-O2/-Os/GC64K plus 13-live IPRA call.rt x9 preservation.
+(def- check-live13-and-ipra ((alien str) (comp str) (qemu any) (src str) (dir str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((air-13
+           (cat "(air-module t (attrs privileged) "
+                "(func lf ((x i64)) -> (i64) (attrs (effects) noguard no-tc) "
+                "(block e ((x i64)) (= (a i64) (l.mul x (i 3))) (= (b i64) (l.add a (i 7))) (ret b))) "
+                "(func cl ((q i64) (n i64)) -> (i64) (attrs (effects read write alloc move hp trap div) noguard no-tc) "
+                "(block e ((q i64) (n i64)) (= (p ptr) (l.i64.to.ptr q)) "
+                "(= (v0 i64) (l.load (type i64) p (i 512))) (= (v1 i64) (l.load (type i64) p (i 520))) "
+                "(= (v2 i64) (l.load (type i64) p (i 528))) (= (v3 i64) (l.load (type i64) p (i 536))) "
+                "(= (v4 i64) (l.load (type i64) p (i 544))) (= (v5 i64) (l.load (type i64) p (i 552))) "
+                "(= (v6 i64) (l.load (type i64) p (i 560))) (= (v7 i64) (l.load (type i64) p (i 568))) "
+                "(= (v8 i64) (l.load (type i64) p (i 576))) (= (v9 i64) (l.load (type i64) p (i 584))) "
+                "(= (v10 i64) (l.load (type i64) p (i 592))) (= (v11 i64) (l.load (type i64) p (i 600))) "
+                "(= (v12 i64) (l.load (type i64) p (i 608))) "
+                "(= (m i64) (l.load (type i64) p (i 464))) (= (c b1) (l.ne m (i 0))) (br c aa bb)) "
+                "(block bb () (ret (i 0))) "
+                "(block aa () (= (mm i64) (l.load (type i64) p (i 448))) (l.store (type i64) p (i 0) mm) "
+                "(= (r i64) (call.rt (sym lf) n) (attr nogc t)) "
+                "(= (z i64) (l.add r m)) (= (a1 i64) (l.add z v0)) (= (a2 i64) (l.add a1 v1)) "
+                "(= (a3 i64) (l.add a2 v2)) (= (a4 i64) (l.add a3 v3)) (= (a5 i64) (l.add a4 v4)) "
+                "(= (a6 i64) (l.add a5 v5)) (= (a7 i64) (l.add a6 v6)) (= (a8 i64) (l.add a7 v7)) "
+                "(= (a9 i64) (l.add a8 v8)) (= (a10 i64) (l.add a9 v9)) (= (a11 i64) (l.add a10 v10)) "
+                "(= (a12 i64) (l.add a11 v11)) (= (a13 i64) (l.add a12 v12)) (ret a13))))"))
+         (ri (sh/exec-cmd (list comp "--call" "xa-be-a64-compile-air-str-mir" "--args" (cat "(\"" air-13 "\")")) ""))
+         (ir-out (at ri 1))
+         (x64-o2 (cat dir "/live_x64_o2"))
+         (a64-o1 (cat dir "/live_a64_o1"))
+         (a64-o2 (cat dir "/live_a64_o2"))
+         (a64-os (cat dir "/live_a64_os")))
+    (chk "13-live-value IPRA call.rt caller keeps x9 live across (bl \"lf\") without rcs x23->x9 clobber"
+      (and (fx= (at ri 0) 0)
+           (s/contains ir-out "(ldr-x 9 0 568)")
+           (s/contains ir-out "(ldr-x 23 0 448)")
+           (not (s/contains ir-out "(ldr-x 9 0 448)"))
+           (s/contains ir-out "(add-r 0 0 9)")))
+    (run-ok (list alien "--target" "x86_64-linux" "-O2" "--lib-dir" "lib" "--file" src "--bin" x64-o2))
+    (run-ok (list alien "--target" "aarch64-linux" "-O1" "--lib-dir" "lib" "--file" src "--bin" a64-o1))
+    (run-ok (list alien "--target" "aarch64-linux" "-O2" "--lib-dir" "lib" "--file" src "--bin" a64-o2))
+    (run-ok (list alien "--target" "aarch64-linux" "-Os" "--lib-dir" "lib" "--file" src "--bin" a64-os))
+    (if (null qemu)
+      (skip-qemu "10..16-live-value -O1/-O2/-Os/GC64K parity")
+      (let* ((rx (sh/exec-cmd (list x64-o2) ""))
+             (want (s/trim (at rx 1)))
+             (r1 (sh/exec-cmd (list qemu a64-o1) ""))
+             (r2 (sh/exec-cmd (list qemu a64-o2) ""))
+             (rs (sh/exec-cmd (list qemu a64-os) ""))
+             (rg (sh/exec-cmd (list qemu a64-o2 "--gc-size" "65536") "")))
+        (chk (cat "AArch64 -O1/-O2/-Os/GC64K 10..16-live-value + TCE parity vs x86-64 (" want ")")
+          (and (fx= (at rx 0) 0) (fx> (len want) 10)
+               (fx= (at r1 0) 0) (equal (s/trim (at r1 1)) want)
+               (fx= (at r2 0) 0) (equal (s/trim (at r2 1)) want)
+               (fx= (at rs 0) 0) (equal (s/trim (at rs 1)) want)
+               (fx= (at rg 0) 0) (equal (s/trim (at rg 1)) want)))
+        0))))
+
+;; Build 4 identical tail-call epilogue caller IRs targeting `tgt` for `xa-be-a64-outline-tce-pair` unit checks.
+(def- mk-tce-callers-str ((tgt str)) -> str
+  (let ((one (lambda ((nm str))
+               (cat "((lbl \"" nm "\") (ldur-x 19 29 -16) (mov-rr 31 29) (ldp-post 29 30 31 2) (b \"" tgt "\"))"))))
+    (cat (one "c1") " " (one "c2") " " (one "c3") " " (one "c4"))))
+
+;; Run `xa-be-a64-outline-tce-pair` on `(callee-ir . 4 callers)` and return true iff helpers were emitted.
+(def- tce-outlined-p ((comp str) (callee-ir str) (tgt str)) -> bool (!io !exec !try)
+  (let* ((arg (cat "((" callee-ir " " (mk-tce-callers-str tgt) ") nil () \"__tce_\")"))
+         (r (sh/exec-cmd (list comp "--call" "xa-be-a64-outline-tce-pair" "--args" arg) "")))
+    (if (not (fx= (at r 0) 0))
+      (error (cat "tce unit call failed: " (at r 2)))
+      (s/contains (at r 1) "__tce_0"))))
+
+;; Verify `-Os` tail-call epilogue outlining rejects all unsafe fallthrough callees fail-closed.
+(def- check-tce-fallthrough-guard ((comp str)) -> bool (!io !exec !try)
+  (let* ((empty-bad (not (tce-outlined-p comp "((lbl \"ft_empty\"))" "ft_empty")))
+         (nonterm-bad (not (tce-outlined-p comp "((lbl \"ft_nonterm\") (add-i 0 0 1))" "ft_nonterm")))
+         (cbr-bad (not (tce-outlined-p comp "((lbl \"ft_cbr\") (lbl 1) (cbz 0 1))" "ft_cbr")))
+         (trlbl-ret-bad (not (tce-outlined-p comp "((lbl \"ft_trlbl\") (cbz 0 9) (ret) (lbl 9))" "ft_trlbl")))
+         (trlbl-b-bad (not (tce-outlined-p comp "((lbl \"ft_trlbl_b\") (movz 0 1 0) (b 9) (lbl 9))" "ft_trlbl_b")))
+         (ret-ok (tce-outlined-p comp "((lbl \"ok_ret\") (movz 0 42 0) (ret))" "ok_ret"))
+         (loop-b-ok (tce-outlined-p comp "((lbl \"ok_b\") (lbl 1) (add-i 0 0 1) (b 1))" "ok_b"))
+         (brk-ok (tce-outlined-p comp "((lbl \"ok_brk\") (brk 0))" "ok_brk"))
+         (def15-ok (tce-outlined-p comp "((lbl \"ok_d15\") (movz 15 0 0) (add-i 0 0 1))" "ok_d15")))
+    (chk "TCE fallthrough guard rejects empty body, non-terminator tail, cond-branch tail, and trailing labels"
+      (and empty-bad nonterm-bad cbr-bad trlbl-ret-bad trlbl-b-bad))
+    (chk "TCE fallthrough guard accepts valid ret, local b, brk, and unconditional entry x15-def callees"
+      (and ret-ok loop-b-ok brk-ok def15-ok))))
+
+;; Build standalone AIR-L reproducer for `xa-be-a64-peep-gpr-dead-in-p` `bl`-kills-`x12..x15` preservation:
+;; `cl` keeps `v0..v10` in `x1..x11` and `v11 = q + 16` in `x12`, loads `[v11]`, calls IPRA leaf `(call.rt (sym lf))`,
+;; and returns `lf(10) + sum(100..110) + (q + 16) = q + 1208`.
+(def- ipra-x12-repro-air () -> str
+  (cat "(air-module a64_ipra_x12_bug (attrs privileged)\n"
+       "  (func lf ((x i64)) -> (i64) (attrs (effects) noguard no-tc)\n"
+       "    (block e ((x i64)) (= (a i64) (l.mul x (i 3))) (= (b i64) (l.add a (i 7))) (ret b)))\n"
+       "  (func cl ((q i64)) -> (i64) (attrs (effects read write alloc move hp trap div) noguard no-tc)\n"
+       "    (block e ((q i64)) (= (p ptr) (l.i64.to.ptr q))\n"
+       "      (= (v0 i64) (l.load (type i64) p (i 512))) (= (v1 i64) (l.load (type i64) p (i 520)))\n"
+       "      (= (v2 i64) (l.load (type i64) p (i 528))) (= (v3 i64) (l.load (type i64) p (i 536)))\n"
+       "      (= (v4 i64) (l.load (type i64) p (i 544))) (= (v5 i64) (l.load (type i64) p (i 552)))\n"
+       "      (= (v6 i64) (l.load (type i64) p (i 560))) (= (v7 i64) (l.load (type i64) p (i 568)))\n"
+       "      (= (v8 i64) (l.load (type i64) p (i 576))) (= (v9 i64) (l.load (type i64) p (i 584)))\n"
+       "      (= (v10 i64) (l.load (type i64) p (i 592)))\n"
+       "      (= (v11 i64) (l.add q (i 16))) (= (p11 ptr) (l.i64.to.ptr v11))\n"
+       "      (= (ld11 i64) (l.load (type i64) p11 (i 0)))\n"
+       "      (= (r i64) (call.rt (sym lf) ld11) (attr nogc t))\n"
+       "      (= (s0 i64) (l.add r v0)) (= (s1 i64) (l.add s0 v1)) (= (s2 i64) (l.add s1 v2))\n"
+       "      (= (s3 i64) (l.add s2 v3)) (= (s4 i64) (l.add s3 v4)) (= (s5 i64) (l.add s4 v5))\n"
+       "      (= (s6 i64) (l.add s5 v6)) (= (s7 i64) (l.add s6 v7)) (= (s8 i64) (l.add s7 v8))\n"
+       "      (= (s9 i64) (l.add s8 v9)) (= (s10 i64) (l.add s9 v10)) (= (s11 i64) (l.add s10 v11))\n"
+       "      (ret s11))))\n"))
+
+;; Verify IPRA `bl`-does-not-kill-`x12..x15` fix in `xa-be-a64-peep-gpr-dead-in-p` (IR and live qemu-aarch64 ELF).
+(def- check-ipra-x12-live ((comp str) (selftest str) (qemu any) (dir str)) -> i64 (!io !fs !exec !try)
+  (let* ((air (ipra-x12-repro-air))
+         (ri (sh/exec-cmd (list comp "--call" "xa-be-a64-compile-air-str-mir" "--args" (cat "(\"" air "\")")) ""))
+         (ir-out (at ri 1))
+         (raw-src
+           (cat air
+                "(label \"lf\")\n(b \"xfn_lf\")\n(label \"_start\")\n(sub-i 31 31 1024)\n(add-i 19 31 0)\n"
+                "(movz 1 10)\n(str-x 1 19 16)\n"
+                "(movz 1 100)\n(str-x 1 19 512)\n(movz 1 101)\n(str-x 1 19 520)\n"
+                "(movz 1 102)\n(str-x 1 19 528)\n(movz 1 103)\n(str-x 1 19 536)\n"
+                "(movz 1 104)\n(str-x 1 19 544)\n(movz 1 105)\n(str-x 1 19 552)\n"
+                "(movz 1 106)\n(str-x 1 19 560)\n(movz 1 107)\n(str-x 1 19 568)\n"
+                "(movz 1 108)\n(str-x 1 19 576)\n(movz 1 109)\n(str-x 1 19 584)\n"
+                "(movz 1 110)\n(str-x 1 19 592)\n"
+                "(add-i 0 19 0)\n(movz 12 57005)\n(bl \"xfn_cl\")\n"
+                "(add-i 20 19 1208)\n(cmp-r 0 20)\n(bcond \"eq\" \"ok\")\n"
+                "(movz 0 1)\n(b \"exit\")\n(label \"ok\")\n(movz 0 0)\n"
+                "(label \"exit\")\n(movz 8 93)\n(svc 0)\n"))
+         (aln (cat dir "/ipra_x12.aln"))
+         (elf (cat dir "/ipra_x12.a64")))
+    (chk "12-live IPRA call.rt caller retains (add-i 12 0 16) across (bl \"lf\") (xa-be-a64-peep-gpr-dead-in-p)"
+      (and (fx= (at ri 0) 0)
+           (s/contains ir-out "(add-i 12 0 16)")
+           (s/contains ir-out "(bl \"lf\")")
+           (s/contains ir-out "(add-r 0 0 12)")))
+    (write-file aln raw-src)
+    (run-ok (list selftest "--call" "xa-be-a64-emit-air-raw-elf" "--aln-file-arg" aln "--out-elf" elf))
+    (if (null qemu)
+      (skip-qemu "live IPRA x12 reproducer")
+      (let ((rq (sh/exec-cmd (list qemu elf) "")))
+        (chk "12-live IPRA call.rt ELF with poisoned x12=0xdead returns exact q+1208 under qemu-aarch64"
+          (fx= (at rq 0) 0))
+        0))))
+
+;; Entry point executing AArch64 debug-parity, IPRA preservation, and TCE fallthrough regression checks.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((env-b (sh/getenv "BUILD"))
+         (build (if (and (stringp env-b) (fx> (len env-b) 0)) env-b "build"))
+         (alien (cat (sh/abs-path build) "/alien"))
+         (comp (cat (sh/abs-path build) "/alien-compiler"))
+         (selftest (cat (sh/abs-path build) "/alien-compiler-selftest"))
+         (qemu (sh/find-qemu-aarch64)))
+    (print "=== AArch64 Debug-Parity, IPRA & TCE Regression Suite ===")
+    (let ((skips
+            (sh/with-temp-dir "a64-bugfix-regress"
+              (lambda ((dir str))
+                (let* ((src (cat dir "/live_fixture.aln"))
+                       (big-src (cat dir "/big_init_fixture.aln"))
+                       (big-code
+                         (cat "(def xa-cli-main () -> i64 (!io) (let ((v (vec "
+                              (string-join (mk-biginit-vals 0 1500 nil) " ")
+                              "))) (print (vec-ref v (len (cli-args))))) 0)\n")))
+                  (write-file src (live-values-fixture-src))
+                  (write-file big-src big-code)
+                  (let* ((s1 (check-dbg-short-parity alien qemu src dir "small"))
+                         (s2 (check-dbg-short-parity alien qemu big-src dir "big_init_36k"))
+                         (s3 (check-live13-and-ipra alien comp qemu src dir))
+                         (s4 (check-ipra-x12-live comp selftest qemu dir)))
+                    (check-tce-fallthrough-guard comp)
+                    (fx+ s1 (fx+ s2 (fx+ s3 s4)))))))))
+      (if (fx> skips 0)
+        (print (cat "=== a64_w2a_bugfix_test: PASSED-WITH-SKIPS (" (str skips) " skipped) ==="))
+        (print "=== a64_w2a_bugfix_test: ALL PASSED ==="))
+      0)))
