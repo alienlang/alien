@@ -99,7 +99,7 @@
 (def- xa-nte-names (st) (let ((ns (xa-sb-get-val " ?nt_names" st))) (if (pairp ns) ns nil)))
 
 ;; Adds the four helpers of newtype `n` to helper map `hm` as `name -> (kind n code raw)`.
-(def xa-nte-add-helpers (n st hm)
+(def- xa-nte-add-helpers (n st hm)
   (let* ((m (xa-sb-get-val (cat " ?ntmeta:" n) st))
          (rep (xa-nt-rep n st))
          (fld (nth 4 m))
@@ -1858,7 +1858,7 @@
       (let ((niv (xa-air-blk-insts (vec-ref blocks b))))
         (xa-air-bp-objlen-shl3-u blocks (fx+ b 1) nb niv 0 (vec-len niv) m0 m)))))
 ;; Extend object-length map `m0` with shifted `(l.shl len 3)` definitions across all blocks.
-(def xa-air-bp-objlen-shl3-blks ((blocks vec) (b i64) (nb i64) m0 m)
+(def- xa-air-bp-objlen-shl3-blks ((blocks vec) (b i64) (nb i64) m0 m)
   (xa-air-bp-objlen-shl3-u blocks b nb nil 0 0 m0 m))
 ;; Scan child block `iv[i..n)` for an `l.ult` check with base and lim available on entry to `b0` (O(1) Euler dominance).
 (def- xa-air-r3wg-child-iv ((iv vec) (i i64) (n i64) (b0 i64) dpos-m (tin i64-vec) (tout i64-vec) def-m len-m)
@@ -1910,7 +1910,7 @@
               (list (xa-air-opt-licm-sink-pfx (xa-air-blk-insts blk) 0 (vec-len (xa-air-blk-insts blk))) (nth 1 r)
                 (nth 2 r) (nth 3 r) t1 t2))))))))
 ;; True when both arms of a branch execute checks guarded by the same window bound.
-(def xa-air-r3wg-both-arms-p (blocks (t1 i64) (t2 i64) dch-m inst-tgts base lk def-m len-m)
+(def- xa-air-r3wg-both-arms-p (blocks (t1 i64) (t2 i64) dch-m inst-tgts base lk def-m len-m)
   (let ((d1 (xa-air-r3wg-dom-dfs blocks (list t1) dch-m inst-tgts (map) nil 0)))
     (and (not (null d1)) (fx>= (nth 0 (xa-air-r3wg-scan-dom blocks (nth 1 d1) base lk def-m len-m 0 0 0)) 1)
          (let ((d2 (xa-air-r3wg-dom-dfs blocks (list t2) dch-m inst-tgts (map) nil 0)))

@@ -643,7 +643,7 @@
                    (t (xa-be-leaf-mod-data-pack mod-data))))
          (idx (if (and idx0 md) (put idx0 'xa-leaf-mod-data md) idx0)))
     (xa-be-x64-emit-export-c-tramps-loop-opt2 exps lib-pfx td fn-lbl-map idx out-p nil align-p (map) nil)))
-(def xa-be-x64-emit-export-c-tramps-td-data-opt (exps lib-pfx td fn-lbl-map lib-p funcs irs mod-data align-p)
+(def- xa-be-x64-emit-export-c-tramps-td-data-opt (exps lib-pfx td fn-lbl-map lib-p funcs irs mod-data align-p)
   (car (xa-be-x64-emit-export-c-tramps-td-data-tags exps lib-pfx td fn-lbl-map lib-p funcs irs mod-data align-p)))
 (def- xa-be-x64-emit-export-c-tramps-td-data (exps lib-pfx td fn-lbl-map lib-p funcs irs mod-data)
   (xa-be-x64-emit-export-c-tramps-td-data-opt exps lib-pfx td fn-lbl-map lib-p funcs irs mod-data nil))
@@ -1120,7 +1120,7 @@
         (xa-be-x64-wide-unlowered-blks blocks 0 (vec-len blocks) valtbl vmap loc-map))))
 
 ;; Scan of xa-be-x64-wide-unlowered-p over blocks b..nb-1.
-(def xa-be-x64-wide-unlowered-blks (blocks (b i64) (nb i64) valtbl vmap loc-map)
+(def- xa-be-x64-wide-unlowered-blks (blocks (b i64) (nb i64) valtbl vmap loc-map)
   (cond
     ((fx>= b nb) nil)
     ((xa-be-x64-wide-unlowered-insts (xa-air-blk-insts (vec-ref blocks b)) 0 valtbl vmap loc-map) t)
@@ -1355,7 +1355,7 @@
           (xa-be-x64-tier2-max-insts insts (fx+ i 1) n tgt (if (fx> m acc) m acc)))))))
 
 ;; Maximum Tier-2 outgoing slot count across all blocks of `blks` from `b` to `nb`.
-(def xa-be-x64-tier2-max-blks (blks b nb tgt acc)
+(def- xa-be-x64-tier2-max-blks (blks b nb tgt acc)
   (if (fx>= b nb)
     acc
     (let* ((insts (xa-air-blk-insts (vec-ref blks b)))
@@ -2762,7 +2762,7 @@
   (xa-be-x64-pick-temp-loop '(15 14 0 1 2 3 4 5 6 7 8 9 10 11 12 13) avoid))
 
 ;; Bitmask of XMM/YMM/ZMM registers assigned to any vreg in frame xloc vector `xm`, or 65535 when `xm` is not a vector.
-(def xa-be-x64-sdot-used-xmms (xm (i i64) (n i64) (mask i64))
+(def- xa-be-x64-sdot-used-xmms (xm (i i64) (n i64) (mask i64))
   (cond ((not (vecp xm)) 65535)
         ((fx>= i n) mask)
         (t (let ((xl (vec-ref xm i)))

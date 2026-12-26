@@ -2266,7 +2266,7 @@
           (xa-fsc-cp-fwd-graph (cdr fns) fmap exp-m info-m f2 (cdr pj)))))))
 
 ;; True when `vm` contains at least one local variable or parameter (not just `"__ret"`).
-(def xa-fsc-cp-has-local-vm-p (vm)
+(def- xa-fsc-cp-has-local-vm-p (vm)
   (and (mapp vm) (fx> (map-len vm) (if (has vm "__ret") 1 0))))
 
 ;; True when any callee in `cm` has at least one unboxed variable or return in `um`.
@@ -2744,7 +2744,7 @@
         (t nil)))))
 
 ;; True when `jv` is `(l.sar wb (i 3))` or `(l.shr wb (i 3))` where `wb` is `(l.val.bits cdst)` in `dm` (post-`uiv2` fixnum join).
-(def xa-fsc-cp-unbox-of-p (jv cdst dm)
+(def- xa-fsc-cp-unbox-of-p (jv cdst dm)
   (if (not (and (stringp jv) (stringp cdst))) nil
     (let* ((ji (get dm jv))
            (wb (or (xa-fsc-bin-imm ji "l.sar" 3) (xa-fsc-bin-imm ji "l.shr" 3)))

@@ -73,7 +73,7 @@
 (def xa-air-r16il-mk-tasks (fns ptw-m cands acc)
   (if (null fns) (xa-air-list-to-vec (reverse acc)) (xa-air-r16il-mk-tasks (cdr fns) ptw-m cands (cons (list (car fns) ptw-m cands) acc))))
 ;; Inline single-caller leaf PWF helpers across `fns` using precomputed wrapper and exclusion maps (single implementation in `xa_opt_notes.aln`).
-(def xa-air-opt-r16-inl-leaf-pwf-fns-ex (fns ptw-m bad0)
+(def- xa-air-opt-r16-inl-leaf-pwf-fns-ex (fns ptw-m bad0)
   (xa-air-opt-r16-inl-leaf-pwf-fns-ex-on fns ptw-m bad0 nil nil))
 ;; R16 leaf-`__pwf` inliner (single implementation in `xa_opt_notes.aln`).
 (def xa-air-opt-r16-inl-leaf-pwf-fns (fns ptw-m) (xa-air-opt-r16-inl-leaf-pwf-fns-on fns ptw-m nil nil))

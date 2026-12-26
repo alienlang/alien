@@ -980,7 +980,7 @@
 
 ;; Emit startup initialization code materializing an arbitrary quoted datum (atoms, f64, vectors, maps, and lists) into rax.
 ;; An f64 is boxed directly from its exact IEEE-754 bits via `rt_f64_box` (avoids pulling the decimal parser/BigInt stack).
-(def xa-init-build-qval (qv ctx mod) (xa-init-build-qval-eval qv ctx mod nil))
+(def- xa-init-build-qval (qv ctx mod) (xa-init-build-qval-eval qv ctx mod nil))
 
 ;; Emit startup code populating every `xq_*` quoted-aggregate global slot in the module.
 (def xa-init-quotes-loop (quos ctx mod)

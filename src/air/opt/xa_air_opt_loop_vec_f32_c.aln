@@ -299,7 +299,7 @@
     (xa-lvf-par-gather-hleaves (cdr hfs) (cons (list nil (car hfs) t) tacc))))
 
 ;; Parallel HL pre-opt worker for one mutating leaf candidate `(cons fn dk)` ahead of `xa-air-ptw-mod-pass-safe`.
-(def xa-lvf-par-hl-one (task) (xa-air-opt-hl-one-core (car task) (cdr task) nil nil nil))
+(def- xa-lvf-par-hl-one (task) (xa-air-opt-hl-one-core (car task) (cdr task) nil nil nil))
 
 ;; Build `(cons fn dk)` tasks for mutating leaf functions `fs` prior to parallel HL pre-opt.
 (def- xa-lvf-par-mk-hl-tasks (fs dk acc)
@@ -381,7 +381,7 @@
 
 ;; Pre-collect cross-chunk `lv-avx2-sl`, looping `lv-avx2`, and `ptw-wrap` leaves for `>= 64`-fn `-O2` builds,
 ;; short-circuiting immediately when zero candidates pass screening and filtering to called leaves on whole-module inputs.
-(def xa-lvf-par-precollect (hfs ptw-lfs dk kd-ctx on-p ns-src (allow-ptw-p bool))
+(def- xa-lvf-par-precollect (hfs ptw-lfs dk kd-ctx on-p ns-src (allow-ptw-p bool))
   (let* ((ch0 (xa-lvf-par-screen-hleaves hfs nil))
          (pp (xa-lvf-par-part-ptw ptw-lfs nil nil nil))
          (pwraps (nth 0 pp)) (pc0 (nth 1 pp)) (cl0 (nth 2 pp)))
@@ -1523,7 +1523,7 @@
       (xa-air-r8fr-has-mask blks (fx+ b 1) nb bi m2))))
 
 ;; Fast O(nb) zero-alloc pre-check for `xa-air-opt-r8-fuse-range-fn` (2-block, sign-bit OR, and zext-bool forms).
-(def xa-air-r8fr-has-p-ex ((blks vec) (b i64) (nb i64) bi) -> bool
+(def- xa-air-r8fr-has-p-ex ((blks vec) (b i64) (nb i64) bi) -> bool
   (fx> (xa-air-r8fr-has-mask blks b nb bi 0) 0))
 
 ;; True when any param in `ps` is a tagged `(val ... (fix))` loop-header param eligible for `xa-air-opt-r3-ml-unbox-iv-fn`.

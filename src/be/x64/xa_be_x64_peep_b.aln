@@ -15,7 +15,7 @@
          (cons 0 min-c) ld-m)))
 ;; Scan `ir` for a read-only regular spill `[rbp+off]` (`off <= -56`, single unconditional entry-block store before any
 ;; branch/call/local-label, zero later stores, `>= 1` in-loop read when leaf `nc == 0` else `> max(1, nc)`, `<= 4` calls) when `%r10` is unused.
-(def xa-be-x64-rosp-scan (xs bk-m in-entry in-lp (nc i64) (st-m !map) (ld-m !map) (bad-m !map))
+(def- xa-be-x64-rosp-scan (xs bk-m in-entry in-lp (nc i64) (st-m !map) (ld-m !map) (bad-m !map))
   (if (null xs)
     (if (or (fx= (map-len ld-m) 0) (fx= (map-len st-m) 0))
       0
@@ -49,7 +49,7 @@
            (bk (nth 6 sc)) (off (if (fx= (map-len bk) 0) 0 (xa-be-x64-rosp-scan (cdr ir) bk t nil 0 (map) (map) (map)))))
       (if (fx= off 0) ir (xa-be-x64-rosp-rw ir off (nth 0 sc) no-mv-ret-p nil)))))
 ;; Entry wrapper for `xa-be-x64-pp-ro-spill-r10-cached` without precomputed scan metadata.
-(def xa-be-x64-pp-ro-spill-r10 (ir no-mv-ret-p) (xa-be-x64-pp-ro-spill-r10-cached ir no-mv-ret-p nil))
+(def- xa-be-x64-pp-ro-spill-r10 (ir no-mv-ret-p) (xa-be-x64-pp-ro-spill-r10-cached ir no-mv-ret-p nil))
 
 ;; `(11 d k)` / `(12 d k)` add-ri/sub-ri arm.
 (def xa-be-x64-peep-arm-11-12 (ins op r1 ref-m safe-slot-min has-jtbl-p copy-m and-m slot-m const-m last-flags back-m (edge-cm !map) acc)
@@ -174,7 +174,7 @@
         (else (xa-be-x64-ext-lbl-refs (cdr xs) m))))))
 
 ;; True when `xs` contains an indirect register jump (`op 60` `jmp-r`), so CFG/label passes fail closed.
-(def xa-be-x64-ext-has-indirect-p (xs)
+(def- xa-be-x64-ext-has-indirect-p (xs)
   (cond ((null xs) nil) ((fx= (car (car xs)) 60) t) (t (xa-be-x64-ext-has-indirect-p (cdr xs)))))
 
 ;; Convert unsigned 16-bit constant `k` (`0..65535`) to its sign-extended 64-bit value.

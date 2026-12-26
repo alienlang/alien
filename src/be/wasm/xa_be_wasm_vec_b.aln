@@ -1729,7 +1729,7 @@
         (cons (if cmp-p (xa-be-wasm-diet-guards-fn f dm dbg-p) f) acc)))))
 
 ;; Apply compact Wasm32 guard/alloc outlining, cold-trap dedup, jump-chain merging, and immediate non-rooting to `lmod`.
-(def xa-be-wasm-diet-guards-mod (lmod dm dbg-p) (xa-be-wasm-diet-guards-mod-o2 lmod dm dbg-p nil))
+(def- xa-be-wasm-diet-guards-mod (lmod dm dbg-p) (xa-be-wasm-diet-guards-mod-o2 lmod dm dbg-p nil))
 
 ;; Apply Wasm32 guard/alloc outlining (skipping hot `-O2` functions when `o2-p` is set), cold-trap dedup,
 ;; jump-chain merging, and immediate non-rooting to `lmod` using data map `dm` and debug flag `dbg-p`.
@@ -2759,7 +2759,7 @@
   (xa-be-wasm-ssync-owners-u xs slots (xa-air-rt-clone-umap m)))
 
 ;; Drop any variable `u` in `ks` whose shadow slot is overwritten by a different variable in `owners`.
-(def xa-be-wasm-ssync-kill-clob (ks s slots owners)
+(def- xa-be-wasm-ssync-kill-clob (ks s slots owners)
   (if (null ks)
     s
     (let* ((u (car ks)) (sl (get slots u)) (ow (if (null sl) nil (get owners sl))))

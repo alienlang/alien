@@ -229,7 +229,7 @@
 ;; Continuation dispatcher of `xa-gtyp-cont` once the sub-expression result has been charged to the work clock. A
 ;; kind-12 frame `(vec 12 type env hn)` takes a value that escapes into `any` (an `xa-try` thunk, the value a
 ;; `catch-return` or `return-val` hands over), checks it as an `any` argument of `hn` and continues with `type`.
-(def xa-gtyp-cont-at (val env kstk (state vec) dyn)
+(def- xa-gtyp-cont-at (val env kstk (state vec) dyn)
   (if (null kstk) (cons val dyn) (xa-gtyp-cont-at-fr val env (car kstk) (cdr kstk) state dyn)))
 
 ;; Typed-frame worker of `xa-gtyp-cont-at` dispatching on continuation vector frame `fr`.
@@ -1445,7 +1445,7 @@
 ;; Tests whether `stypes` holds no real type/generic/struct/data metadata, ignoring the soft `" ?has_ho"` /
 ;; `" ?has_ho_strong"` pre-scan flags and the `" ?rest_none"` marker `xa-rstl-lower-cmod` leaves on a module
 ;; without `&rest`.
-(def xa-typ-st-has-only-ho-p (st)
+(def- xa-typ-st-has-only-ho-p (st)
   (or (null st)
     (and (mapp st)
       (equal (map-len st)

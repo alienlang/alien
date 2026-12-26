@@ -2689,7 +2689,7 @@
                  (xa-air-opt-loop-vec-phase-c-on (nth 0 r) (nth 1 r) (if (nth 2 r) (fx+ cnt1 1) cnt1) (fx- left 1) nil on-p (nth 3 r))))))))))
 
 ;; Runs loop `f64` box unboxing + SIMD auto-vectorization with cached `fx` (wrapper over `xa-air-opt-loop-vec-phase-c-on`).
-(def xa-air-opt-loop-vec-phase-c (fn0 done0 (cnt i64) (left i64) cache) (xa-air-opt-loop-vec-phase-c-on fn0 done0 cnt left cache nil nil))
+(def- xa-air-opt-loop-vec-phase-c (fn0 done0 (cnt i64) (left i64) cache) (xa-air-opt-loop-vec-phase-c-on fn0 done0 cnt left cache nil nil))
 
 ;; Public 4-arg entry point for `xa-air-opt-loop-vec-phase-c`.
 (def xa-air-opt-loop-vec-phase (fn0 done0 (cnt i64) (left i64)) (xa-air-opt-loop-vec-phase-c fn0 done0 cnt left nil))

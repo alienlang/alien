@@ -34,7 +34,7 @@
 ;; Prepare a cmod for multi-target --out-obj compilation with mt-opts attached and export-c, callback, and
 ;; standalone C-main entry (`xa-cli-main`/`main` outside --lib) roots preserved; `&rest` calls are normalized before the
 ;; `-O2` arity precheck and the `apply` proper-list guard prelude is kept, exactly as in `xa-air-prep-cmod-head`.
-(def xa-air-prep-cmod-mt (forms caps-str shk o2 contracts tc-mode mt-opts) (!jit !try)
+(def- xa-air-prep-cmod-mt (forms caps-str shk o2 contracts tc-mode mt-opts) (!jit !try)
   (xa-air-prep-cmod-mt-stash forms caps-str shk o2 contracts tc-mode mt-opts nil))
 ;; `xa-air-prep-cmod-mt` with `allow-stash` admitting the host actor stash ops (`__xa_recv_stash_take` /
 ;; `__xa_recv_stash_put`) like `xa-compile-air-m4b-elf-eval`, for the trusted `tools/xa_eval_ext.aln` evaluator object.
@@ -279,7 +279,7 @@
 (def xa-obj-x64-compile-fns-td (funcs fn-lbl-map data-map cmod ra-tgt td acc)
   (xa-obj-x64-compile-fns-td-ir funcs fn-lbl-map data-map cmod ra-tgt td nil acc))
 ;; Compile x86-64 user functions with optional backend IR checks and `use-nhr` control.
-(def xa-obj-x64-compile-fns-td-ir-opts (funcs fn-lbl-map data-map cmod ra-tgt td check-p use-nhr acc)
+(def- xa-obj-x64-compile-fns-td-ir-opts (funcs fn-lbl-map data-map cmod ra-tgt td check-p use-nhr acc)
   (let* ((flm (xa-be-x64-fpx-label-map fn-lbl-map))
          (tfuncs (xa-air-ipa-svnm-tag-fns-x64 funcs flm))
          (qs-p (and (not (null td)) (xa-tgt-coff-p td) (not (xa-cmod-sandbox-p cmod)))))
@@ -1359,7 +1359,7 @@
             (xa-be-a64-collect-bclo-flbls (xa-air-rt-bclo-keys-for bclo-tbl otel-p) bclo-tbl (xa-rev-prepend (xa-air-rt-jit-syms) roots))))))
     roots))
 ;; Backwards-compatible non-OTel wrapper over `xa-obj-a64-jit-roots-otel` for callers emitting the non-OTel closure set.
-(def xa-obj-a64-jit-roots (uses-jit-p roots) (xa-obj-a64-jit-roots-otel uses-jit-p nil roots))
+(def- xa-obj-a64-jit-roots (uses-jit-p roots) (xa-obj-a64-jit-roots-otel uses-jit-p nil roots))
 ;; Add the labels of every IR list in `irs` to a membership map.
 (def- xa-obj-a64-irs-label-set (irs m)
   (if (null irs) m (xa-obj-a64-irs-label-set (cdr irs) (xa-obj-a64-label-set (car irs) m))))
@@ -1415,7 +1415,7 @@
         (xa-append-fast (xa-cmod-xcmquos cm) quos)
         (xa-append-fast (xa-cmod-xcmdata cm) data)))))
 ;; Lower and compile shaken AArch64 runtime `rforms` in fused parallel waves with optional `no-sb2-p` and `no-mv-p`.
-(def xa-obj-a64-compile-rt-rforms-opts (rforms tgt-desc sigs rt-lbl-map rt-dm cmod ra-tgt no-sb2-p no-mv-p)
+(def- xa-obj-a64-compile-rt-rforms-opts (rforms tgt-desc sigs rt-lbl-map rt-dm cmod ra-tgt no-sb2-p no-mv-p)
   (let ((n (xa-list-len rforms)))
     (if (and (fx>= n 48) (null (xa-cmod-sandbox-p cmod)))
       (let* ((nworkers (if (fx>= n 120) 8 4))
@@ -1612,7 +1612,7 @@
          (_aaud (xa-alienos-audit-all tgt-desc code-all def-m (cons entry-ir (cons tramp-ir rt-irs)) t)))
     (xa-tv-a64-wrap-ir (xa-tv-elf-lib-p check-p lib-p tgt-desc) "full" (list code-all data-all (cadr rt-split) gdefs (cddr rt-split) (xa-cmod-xcmdbg modf)) lmod1 fn-lbl-map top-fn (nth 1 epi-res) exps exp-tags)))))))
 ;; Assemble an AArch64 ObjBundle from lowered IR in its own frame so `code-all`/`data-all` die before serialization.
-(def xa-obj-a64-build-bundle (ir lib-p lib-pfx minos sdk exts tgt-desc)
+(def- xa-obj-a64-build-bundle (ir lib-p lib-pfx minos sdk exts tgt-desc)
   (let* ((ir-exts (if (fx> (xa-list-len ir) 6) (nth 6 ir) nil))
          (opts (list (cons 'lib-p lib-p)
                      (cons 'lib-pfx (if (stringp lib-pfx) lib-pfx ""))
@@ -1629,7 +1629,7 @@
          (_xchk (xa-obj-check-exts (xa-obj-b-exts bundle) allowed)))
     bundle))
 ;; Emit AArch64 relocatable ELF64 or Apple Mach-O .o bytes from prepared cmod, user lmod, and target options.
-(def xa-obj-finish-a64 (cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx minos sdk exps exts tgt-desc nursery-bytes check-p) (!io !fs !try)
+(def- xa-obj-finish-a64 (cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx minos sdk exps exts tgt-desc nursery-bytes check-p) (!io !fs !try)
   (let* ((on-p (and (mapp fn-lbl-map) (not (null (get fn-lbl-map '__on-p)))))
          (ir0 (xa-obj-a64-build-ir cmod0 lmod top-fn fn-lbl-map data-map lib-p lib-pfx minos exps exts tgt-desc nursery-bytes check-p))
          (fsc-nl (and (pairp ir0) (eq (car ir0) 'fsc-nolife))) (tv-a64 (and (pairp ir0) (eq (car ir0) 'tv-a64-obj)))

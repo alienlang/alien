@@ -531,7 +531,7 @@
 (def xa-air-r3-ptw-twins-map (fns)
   (xa-air-r3-ptw-twins-loop fns (xa-air-r3-ptw-wrap-map fns (map)) (map)))
 ;; Public R2/R3 post-splice function driver (relocated single core `xa-air-opt-r2-post-fn-on` lives in `src/comp/xa_opt_notes.aln`).
-(def xa-air-opt-r2-post-fn (fn)
+(def- xa-air-opt-r2-post-fn (fn)
   (xa-air-opt-r2-post-fn-on fn nil))
 ;; Private inner loop for `xa-air-r2-has-lh-p` (zero per-iteration `vec`/`i64`/`bool` guards).
 (def- xa-air-r2-has-lh-lp ((blks vec) (i i64) (n i64)) -> bool

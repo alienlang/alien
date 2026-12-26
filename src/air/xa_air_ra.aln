@@ -2871,7 +2871,7 @@
         (put fnp nm (if (fx> np1 np2) np1 np2)) (put fn-idx nm (cons ord fn)) (fx+ ord 1)))))
 
 ;; True when any element of list `xs` is present as a key in map `m`.
-(def xa-air-ipa-lr-any-in-p (xs m) -> bool
+(def- xa-air-ipa-lr-any-in-p (xs m) -> bool
   (cond ((null xs) nil) ((has m (car xs)) t) (t (xa-air-ipa-lr-any-in-p (cdr xs) m))))
 
 ;; Filter `fns` to functions that can affect initial Cousot narrowing (`br-by`, `rrng`, `prng-fns`, or calling `prng-fns`).

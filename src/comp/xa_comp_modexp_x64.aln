@@ -1144,7 +1144,7 @@
         (if (and (pairp r) (not (null (cdr r)))) (cons (cdr r) runs) runs)))))
 
 ;; Partition weighted `(w . (idx . fn))` items into `(small-pairs . heavy-witems)` around weight threshold `thr`.
-(def xa-air-m4b-split-lpost-witems (witems (thr i64) small heavy)
+(def- xa-air-m4b-split-lpost-witems (witems (thr i64) small heavy)
   (if (null witems)
     (cons (reverse small) (reverse heavy))
     (let ((w (car witems)))
@@ -1153,7 +1153,7 @@
         (xa-air-m4b-split-lpost-witems (cdr witems) thr small (cons w heavy))))))
 
 ;; Run `lpost` inline on ascending `(idx . fn)` pairs without `pmap-vec` packing, keeping only changed `(idx . nf)`.
-(def xa-air-m4b-lpost-inline (items ro-fns acc)
+(def- xa-air-m4b-lpost-inline (items ro-fns acc)
   (if (null items)
     (reverse acc)
     (let* ((it (car items)) (f0 (cdr it)) (nf (xa-air-m4b-opt-l-fn-post-ro-lp-on f0 ro-fns nil nil)))
@@ -1348,7 +1348,7 @@
 ;;; ============================================================================
 
 ;; True when same-length instruction vectors `oiv` and `niv` have pointer-identical `(dsts op facts)` at every slot.
-(def xa-air-opt-vt-ex-same-iv-p ((oiv vec) (niv vec) (i i64) (n i64)) -> bool
+(def- xa-air-opt-vt-ex-same-iv-p ((oiv vec) (niv vec) (i i64) (n i64)) -> bool
   (cond ((fx>= i n) t)
         ((let ((oi (vec-ref oiv i)) (ni (vec-ref niv i)))
            (or (eq oi ni)
@@ -1822,7 +1822,7 @@
 
 ;; Compile and append the compiler-host-only `rt_w1s_compile_run_p` onto x86-64 stream `(mf csst sdefs)` at base `vbase`
 ;; (`0` for relocatable parallel chunk streams, `4194304` for direct ELF streams).
-(def xa-comp-rt-host-crp-emit-x64 (mf csst sdefs (vbase i64))
+(def- xa-comp-rt-host-crp-emit-x64 (mf csst sdefs (vbase i64))
   (let* ((dm (xa-be-x64-build-rt-data-map
                (xa-append-fast (xa-comp-rt-host-crp-data)
                  '(("rt_d_w1s_fl_dd" "string" "--")

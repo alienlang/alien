@@ -1453,7 +1453,7 @@
 ;; `xclo_<name>`, but a dual-entry worker of an owner with function id `f` gets the lambda pair `xfn_lam_<f>` /
 ;; `xclo_lam_f<f>_<f>`, whose closure record (xa-air-emit-lam-clos-loop) gives backtraces and `-g` symbols the owner's
 ;; name wherever the chunks place it.
-(def xa-air-add-def-lbls-loop (defs sigs m)
+(def- xa-air-add-def-lbls-loop (defs sigs m)
   (cond
     ((null defs) m)
     ((xa-sb-has-p (nth 0 (car defs)) m) (xa-air-add-def-lbls-loop (cdr defs) sigs m))
@@ -1898,7 +1898,7 @@
     (if (equal (at r 0) 'ok) (at r 1) (xa-air-prep-cmod-canon-tail-exact mod1c mres0 o2))))
 
 ;; Frontend through the caps check and OTel stage (default `--no-otel`), returning `#(mod1c mres0)`.
-(def xa-air-prep-cmod-head (forms caps-str shk prof pure o2 contracts trace-fn no-std-hooks-p tc-mode pre-p allow-stash mt-opts) (!jit !try)
+(def- xa-air-prep-cmod-head (forms caps-str shk prof pure o2 contracts trace-fn no-std-hooks-p tc-mode pre-p allow-stash mt-opts) (!jit !try)
   (xa-air-prep-cmod-head-otel forms caps-str shk prof pure o2 contracts trace-fn no-std-hooks-p tc-mode pre-p allow-stash mt-opts nil))
 
 ;; Append packed code word `w` (byte count in bits 56..63, 0..7) to `sb`.
@@ -2172,10 +2172,10 @@
          (rpost (xa-air-ptw-post-fns-data-opts-ipa ptw-pre mod-data on-p no-l-inl-p no-ipa-p)))
     (xa-on-ret (xa-on-v rpost on-p) (xa-on-cat ev-ptw (xa-on-e rpost on-p)) on-p)))
 ;; Run fused AIR-H opt -> H-to-L -> AIR-L opt with optional opt-notes `on-p`.
-(def xa-air-opt-hl-fns-opts-on (fns0 data-kinds0 mod-data (min-n i64) (min-w i64) on-p)
+(def- xa-air-opt-hl-fns-opts-on (fns0 data-kinds0 mod-data (min-n i64) (min-w i64) on-p)
   (xa-air-opt-hl-fns-opts-on-sb-ipa fns0 data-kinds0 mod-data min-n min-w on-p nil nil nil 'auto))
 ;; Post-PTW module optimization driver with optional opt-notes `on-p` (wrapper over `xa-air-ptw-post-fns-data-opts-ipa`).
-(def xa-air-ptw-post-fns-data-on (fns mod-data on-p) (xa-air-ptw-post-fns-data-opts-ipa fns mod-data on-p nil nil))
+(def- xa-air-ptw-post-fns-data-on (fns mod-data on-p) (xa-air-ptw-post-fns-data-opts-ipa fns mod-data on-p nil nil))
 ;; Post-PTW module optimization driver (wrapper over `xa-air-ptw-post-fns-data-on`).
 (def xa-air-ptw-post-fns-data (fns mod-data) (xa-air-ptw-post-fns-data-on fns mod-data nil))
 ;; Record `#('O-from twin orig)` events for newly synthesized PTW worker twins in `post` absent from `pre`.
@@ -2194,7 +2194,7 @@
 ;; Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions with configurable LPT parallel thresholds.
 (def xa-air-opt-hl-fns-opts (fns0 data-kinds0 mod-data (min-n i64) (min-w i64)) (xa-air-opt-hl-fns-opts-on fns0 data-kinds0 mod-data min-n min-w nil))
 ;; Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions.
-(def xa-air-opt-hl-fns (fns0 data-kinds0 mod-data) (xa-air-opt-hl-fns-opts-on fns0 data-kinds0 mod-data 24 2000 nil))
+(def- xa-air-opt-hl-fns (fns0 data-kinds0 mod-data) (xa-air-opt-hl-fns-opts-on fns0 data-kinds0 mod-data 24 2000 nil))
 ;; Core implementation of `xa-air-opt-compile-hmod-cw-on-pgo` with `no-ipa-p` and explicit profile `o2-opt`.
 (def- xa-air-opt-compile-hmod-core (fast-p hmod no-inline-p cw-p on-p pgo no-ipa-p o2-opt)
   (cond
@@ -2218,20 +2218,20 @@
            (xa-on-cat (xa-on-e rh1 on-p) (xa-on-e rhl on-p)) on-p)))))
 ;; Single implementation of `xa-air-opt-compile-hmod-cw` with opt-notes (`on-p`), PGO (`pgo`), and profile `o2-opt`.
 (def xa-air-opt-compile-hmod-cw-on-pgo-prof (fast-p hmod no-inline-p cw-p on-p pgo o2-opt) (xa-air-opt-compile-hmod-core fast-p hmod no-inline-p cw-p on-p pgo nil o2-opt))
-(def xa-air-opt-compile-hmod-cw-on-pgo (fast-p hmod no-inline-p cw-p on-p pgo) (xa-air-opt-compile-hmod-core fast-p hmod no-inline-p cw-p on-p pgo nil 'auto))
+(def- xa-air-opt-compile-hmod-cw-on-pgo (fast-p hmod no-inline-p cw-p on-p pgo) (xa-air-opt-compile-hmod-core fast-p hmod no-inline-p cw-p on-p pgo nil 'auto))
 ;; Runtime JIT wrapper over `xa-air-opt-compile-hmod-core` skipping whole-module KD/len-range IPA fixpoints.
 (def xa-air-opt-compile-hmod-jit (hmod) (xa-air-opt-compile-hmod-core nil hmod nil nil nil nil t 'auto))
 
 ;; Run AIR-H optimization, H-to-L lowering, and AIR-L optimization with optional opt-notes (`on-p`).
-(def xa-air-opt-compile-hmod-cw-on (fast-p hmod no-inline-p cw-p on-p)
+(def- xa-air-opt-compile-hmod-cw-on (fast-p hmod no-inline-p cw-p on-p)
   (xa-air-opt-compile-hmod-cw-on-pgo fast-p hmod no-inline-p cw-p on-p nil))
 
 ;; Run AIR-H optimization, H-to-L lowering, and AIR-L optimization with explicit closed-world flag `cw-p` and PGO sidecar.
-(def xa-air-opt-compile-hmod-cw-pgo (fast-p hmod no-inline-p cw-p pgo)
+(def- xa-air-opt-compile-hmod-cw-pgo (fast-p hmod no-inline-p cw-p pgo)
   (xa-air-opt-compile-hmod-cw-on-pgo fast-p hmod no-inline-p cw-p nil pgo))
 
 ;; Run AIR-H optimization, H-to-L lowering, and AIR-L optimization with explicit closed-world flag `cw-p`.
-(def xa-air-opt-compile-hmod-cw (fast-p hmod no-inline-p cw-p)
+(def- xa-air-opt-compile-hmod-cw (fast-p hmod no-inline-p cw-p)
   (xa-air-opt-compile-hmod-cw-on-pgo fast-p hmod no-inline-p cw-p nil nil))
 
 ;; Run AIR-H optimization, H-to-L lowering, and AIR-L optimization (skipping opt passes when `fast-p` is set).

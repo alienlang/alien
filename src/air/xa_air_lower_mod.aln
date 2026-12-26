@@ -507,7 +507,7 @@
 
 ;; Convert one compiled-module (`cmod`) function record into an AIR-lowerable def record with struct/ADT
 ;; guards, tracing, and caps.
-(def xa-air-l-cmod-build-def (fname frec cmod ftypes fncaps tfn)
+(def- xa-air-l-cmod-build-def (fname frec cmod ftypes fncaps tfn)
   (cond
     ((equal fname "xa-std-lparen")
      (xa-air-ok (list "xa-std-lparen" nil 1 0 (list (xa-std-lparen)) nil nil nil nil nil)))
@@ -767,7 +767,7 @@
 
 ;; Closed-world kind of a structured guard descriptor (`struct`, `raw-*`, `adt`, `pvec`, `tup`, `tvec`, `opt`),
 ;; else `'none`.
-(def xa-air-l-cw-desc-kind (d)
+(def- xa-air-l-cw-desc-kind (d)
   (if (and (pairp d) (eq (car d) 'opt))
     (let ((ik (xa-air-l-cw-desc-kind-nonopt (xa-air-l-gk-opt-inner d))))
       (if (or (eq ik 'none) (equal ik "nil")) 'none (cons 'O ik)))
@@ -1437,7 +1437,7 @@
   (xa-air-l-cw-ev-form e (xa-air-l-cw-plen (cdr e) 0) env ks vs ctx))
 
 ;; xa-air-l-cw-ev-list for a form with argument count `argc` (-1 for an improper list).
-(def xa-air-l-cw-ev-form (e argc env ks vs ctx)
+(def- xa-air-l-cw-ev-form (e argc env ks vs ctx)
   (if (fx< argc 0)
     (xa-air-l-cw-run ks (cons 'none vs) ctx)
     (let ((hd (car e)) (args (cdr e)))
@@ -1884,7 +1884,7 @@
 
 ;; Candidates: non-entry `def-` functions (never hook names, never named by an explicit `(export ...)`, which makes
 ;; them resolvable by `--call`) with at least one scalar or struct parameter guard, mapped to their guard kind lists.
-(def xa-air-l-cw-cands (defs locals exports tfn acc)
+(def- xa-air-l-cw-cands (defs locals exports tfn acc)
   (if (null defs)
     acc
     (let* ((d (car defs))
@@ -2186,7 +2186,7 @@
 ;; values never travel in the GC-scanned TC extra-argument area (xmm0..xmm5 on Windows x64, xmm0..xmm7 on x86-64
 ;; SysV, d0..d7 on AArch64; wasm32 passes every parameter natively). GPR (`val`) positions past the register limit
 ;; still use that area, so the total parameter count is not limited.
-(def xa-air-l-rcc-fp-cap (cmod)
+(def- xa-air-l-rcc-fp-cap (cmod)
   (if (xa-tgt-win64-abi-p (xa-cmod-target-desc cmod)) 6 8))
 
 ;; Keeps the first `k` raw "f64" positions of a representation list and demotes the later ones to "val".
@@ -2678,7 +2678,7 @@
 ;; `(len-is K)` on one every call passes exactly `K` elements, and one `(len-class "cI")` per group of parameters
 ;; every call passes equally long values. The facts reach the entry parameters and their `body_0` copies, and every
 ;; self call (the back edge into either) is one of the calls the analysis checked, so they hold on every entry.
-(def xa-air-l-bce-apply (sd cmod)
+(def- xa-air-l-bce-apply (sd cmod)
   (let ((bt (if (xa-cmod-o2-p cmod) (xa-lintbl-bce (xa-cmod-lintbl cmod)) nil)))
     (if (null bt) sd (list (nth 0 sd) (xa-air-l-bce-defs (nth 1 sd) bt nil)))))
 

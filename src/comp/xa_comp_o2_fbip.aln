@@ -1719,7 +1719,7 @@
       (if hit t (xa-air-r1-pinned-uses-var-p v (fx+ i 1) n dn)))))
 
 ;; True when any leading pinned instruction in `v` references any variable in `dset` in operands, `imm-fact`s, or facts.
-(def xa-air-r1-pinned-uses-any-p ((v vec) (i i64) (n i64) dset)
+(def- xa-air-r1-pinned-uses-any-p ((v vec) (i i64) (n i64) dset)
   (if (or (fx>= i n) (not (xa-air-r1-pinned-inst-p (vec-ref v i))))
     nil
     (let* ((ins (vec-ref v i))
@@ -2258,7 +2258,7 @@
 
 ;; Check whether sorted `arms` (`len >= 3`) folds into a 1-branch 64-bit bitmask test:
 ;; returns `(list lo span mask scale tref need-tag)` or nil.
-(def xa-air-opt-l-af-bmask-info (arms dref scrut fdef vt)
+(def- xa-air-opt-l-af-bmask-info (arms dref scrut fdef vt)
   (if (or (fx< (xa-list-len arms) 3) (null arms))
     nil
     (let ((tref (cdr (car arms))))

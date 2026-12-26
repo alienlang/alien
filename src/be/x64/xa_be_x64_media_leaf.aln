@@ -2298,7 +2298,7 @@
 ;;; ----------------------------------------------------------------------------
 
 ;; Emit 512-bit EVEX reg-reg instruction (`62 P0 P1 P2 opc ModRM [imm]`; shift-imm uses `vvvv=dst, reg=ext, rm=src`).
-(def xa-r5x-evex (acc mm w pp vvvv opc reg rm imm)
+(def- xa-r5x-evex (acc mm w pp vvvv opc reg rm imm)
   (let* ((r-inv (if (= (fxand (fxshr reg 3) 1) 0) 128 0))
          (x-inv (if (= (fxand (fxshr rm 4) 1) 0) 64 0))
          (b-inv (if (= (fxand (fxshr rm 3) 1) 0) 32 0))
@@ -2311,7 +2311,7 @@
     (xa-r5x-raw acc (if (< imm 0) (list 98 p0 p1 p2 opc mrm) (list 98 p0 p1 p2 opc mrm imm)))))
 
 ;; Emit 512-bit EVEX memory instruction (`opc reg, [base + d8s*tuple]`; handles all 16 GPRs including rsp/rbp/r12/r13).
-(def xa-r5x-evex-m (acc mm w pp vvvv opc reg base d8s)
+(def- xa-r5x-evex-m (acc mm w pp vvvv opc reg base d8s)
   (if (or (< d8s -128) (> d8s 127))
     (error (cat "xa-r5x-evex-m: disp8 out of range: " (str d8s)))
     (let* ((r-inv (if (= (fxand (fxshr reg 3) 1) 0) 128 0))
@@ -2782,7 +2782,7 @@
       (xa-be-x64-pp-i32-inc-idx-lp i0 d (cdr xs) 6 nil lt-m ref-m has-ind no-mv-ret-p lv-ctx))))
 
 ;; True when `ir` is a SysV hosted function (`<= 3` FP params, `no-eh`, non-Win64 checked by caller) using only `xmm0..xmm2` (safe for AVX-512 `zmm3..zmm9`).
-(def xa-be-x64-f64init-ok-p (xs sg has-cvt)
+(def- xa-be-x64-f64init-ok-p (xs sg has-cvt)
   (if (null xs) (and sg has-cvt)
     (let* ((ins (car xs)) (op (car ins)))
       (cond
@@ -2804,7 +2804,7 @@
 ;; Split list `xs` at index `n` into `(cons taken-fwd tail)`.
 (def- xa-split-n (xs (n i64) acc) (if (or (fx<= n 0) (null xs)) (cons (reverse acc) xs) (xa-split-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
 ;; Match single-block `f64-vec` affine-IV init loop starting right after `(0 lbl)`; returns `(spec . (body . tail))` or nil.
-(def xa-be-x64-f64init-match (lbl xs)
+(def- xa-be-x64-f64init-match (lbl xs)
   (if (or (null xs) (not (fx= (car (car xs)) 1))) nil
     (let* ((d (nth 1 (car xs))) (r0 (nth 2 (car xs))) (t1 (cdr xs))
            (hs (and (pairp t1) (or (fx= (car (car t1)) 24) (fx= (car (car t1)) 23)) (fx= (nth 1 (car t1)) d)))

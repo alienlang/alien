@@ -1790,7 +1790,7 @@
     (if (null be-vecs) nil
       (let ((th (xa-air-r5d-wl-top h hps be-vecs body blocks bi def-m hp-m inv-ps idom nb preds-m)))
         (if (not (null th)) th (xa-air-r5d-wl-i hps 0 hps hnm be-vecs blocks def-m hp-m inv-ps h))))))
-(def xa-air-r5d-pack-backs (backs hnm (blocks vec) acc)
+(def- xa-air-r5d-pack-backs (backs hnm (blocks vec) acc)
   (if (null backs) (reverse acc)
     (let* ((pb (car backs)) (ea (xa-air-opt-loop-edge-args (vec-ref blocks pb) hnm)))
       (xa-air-r5d-pack-backs (cdr backs) hnm blocks (cons (cons pb (if (pairp ea) (xa-air-list-to-vec ea) nil)) acc)))))

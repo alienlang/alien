@@ -2283,7 +2283,7 @@
     (let* ((h (car hdrs)) (body (xa-air-cs-loop-bfs (get be-m h) h preds-m (put (map) h t))))
       (xa-air-cs-loop-depths (cdr hdrs) be-m preds-m (xa-air-cs-inc-depth (map-keys body) dm)))))
 ;; Computes the natural-loop block set of header `h` by reverse BFS from its back-edge sources.
-(def xa-air-cs-loop-bfs (wl (h i64) preds-m (seen !map)) -> !map
+(def- xa-air-cs-loop-bfs (wl (h i64) preds-m (seen !map)) -> !map
   (if (null wl) seen
     (let ((x (car wl)))
       (if (has seen x) (xa-air-cs-loop-bfs (cdr wl) h preds-m seen)

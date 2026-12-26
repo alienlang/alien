@@ -69,7 +69,7 @@
 ;; Construct a recovery/retirement event vector clearing any earlier fallback matching `key`.
 (def xa-on-ev-r (key) (vec 'R key))
 ;; Construct an inline provenance edge event vector `callee -> caller` reading `callee` from frozen snapshot `snap` (or `nil`).
-(def xa-on-ev-ifrom (callee caller snap) (vec 'I-from callee caller snap))
+(def- xa-on-ev-ifrom (callee caller snap) (vec 'I-from callee caller snap))
 ;; Construct a frozen-round epoch snapshot marker for inline round `tag`.
 (def xa-on-ev-snap (tag) (vec 'SNAP tag))
 ;; Construct a clone-use provenance edge event vector `caller -> clone`.
@@ -77,7 +77,7 @@
 ;; Construct a derived-incarnation event vector inheriting `owner`/`orig` AND body-copying `parent -> name`.
 (def xa-on-ev-ofrom (name parent) (vec 'O-from name parent))
 ;; Construct an affected-owner event vector for module-level `inline_size_guard_1pct`.
-(def xa-on-ev-a (code owner) (vec 'A code owner))
+(def- xa-on-ev-a (code owner) (vec 'A code owner))
 ;; Split a list of `(val . ev-rev)` pairs into `(vals-in-order . merged-ev-rev)`.
 (def xa-on-unzip-list (xs vals ev) (if (null xs) (cons (reverse vals) ev) (xa-on-unzip-list (cdr xs) (cons (car (car xs)) vals) (xa-on-cat ev (cdr (car xs))))))
 ;; Split loop header name `hn` into `(base-hdr . ver-kind)` separating `_lf<digits>` BCE fast clones from checked loops.
@@ -107,7 +107,7 @@
                (if (or (null nm) (not (or (equal og "u") (equal og "l")))) (error "opt-notes: invalid F origin row")
                  (xa-on-parse-orig-lines (cdr lines) f-acc (put n-map nm og) has-f t)))))) (t (error (cat "opt-notes: invalid origin line: " ln)))))))
 ;; Read and parse `--opt-notes-origins` file `path`, returning `('forms . list)`, `('names . map)`, or `nil`.
-(def xa-on-load-origins (path) (!fs-ro !try) (if (or (null path) (fx= (len path) 0)) nil
+(def- xa-on-load-origins (path) (!fs-ro !try) (if (or (null path) (fx= (len path) 0)) nil
     (let ((txt (read-file path))) (xa-on-parse-orig-lines (xa-on-split-loop txt 10 0 (len txt) 0 nil) nil (map) nil nil))))
 ;; Extract `(name . kind)` (`"fn"`/`"gen"`) from a `def`/`def-`/`defun`/`defun-local`/`defgeneric` header, or `nil`.
 (def- xa-on-def-head-info (f) (if (not (and (pairp f) (symbolp (car f)) (pairp (cdr f)))) nil (let ((hd (string-downcase (str (car f)))) (hdr (nth 1 f)))
@@ -149,7 +149,7 @@
                         ((and (fx>= k 0) (fx< k n)) (vec-ref orig-vec k)) (t (error "opt-notes: out-of-range macro origin ordinal")))))
          (xa-on-zip-ord-origs (cdr uforms) (cdr ords) orig-vec n (cons (list (car uforms) nil og) acc))))))
 ;; Collect pre-shake `S` records and exact `name -> orig` map from `forms`, expanded `uforms` (with optional exact `uords`), and `orig-info`.
-(def xa-on-collect-pre-shake (forms uforms uords orig-info) (let* ((wl0 (cond ((null orig-info) (xa-on-push-s-rev (reverse forms) nil "u" nil))
+(def- xa-on-collect-pre-shake (forms uforms uords orig-info) (let* ((wl0 (cond ((null orig-info) (xa-on-push-s-rev (reverse forms) nil "u" nil))
                     ((eq (car orig-info) 'names) (xa-on-push-s-rev (reverse forms) nil (cdr orig-info) nil)) (t (xa-on-zip-form-origs forms (cdr orig-info) nil))))
          (r0 (xa-on-scan-s-work wl0 nil (map) (map))) (own0 (nth 1 r0))
          (own1 (if (and (pairp orig-info) (eq (car orig-info) 'names)) (xa-on-merge-maps-ks (map-keys (cdr orig-info)) (cdr orig-info) own0) own0)))
@@ -402,7 +402,7 @@
                (hm (if (eq nfuns funcs) hmod (xa-air-mk-mod (xa-air-mod-name hmod) (xa-air-mod-data hmod) nfuns mattrs))))
           (xa-on-ret hm (xa-on-e rc on-p) on-p))))))
 ;; Module AIR-H inline core with explicit `allow-priv-p` control (`'auto` profile).
-(def xa-air-opt-h-inline-mod-opts-on (hmod allow-priv-p f64v-fl on-p)
+(def- xa-air-opt-h-inline-mod-opts-on (hmod allow-priv-p f64v-fl on-p)
   (xa-air-opt-h-inline-mod-opts-on-prof hmod allow-priv-p f64v-fl on-p 'auto))
 ;; Single implementation of `xa-air-opt-h-inline-mod` (relocated from `xa_air_opt_airh.aln`, honoring `keep-frames`, `-Os`, `--no-shake`, and `wasm-compact`).
 (def xa-air-opt-h-inline-mod-on (hmod on-p) (xa-air-opt-h-inline-mod-opts-on hmod t nil on-p))
@@ -651,7 +651,7 @@
                     (if changed (let ((vk (xa-on-loop-ver-key hn))) (cons (xa-on-ev-r (list 'lv fname (car vk) (cdr vk))) ev)) ev)) ev)))
       (xa-on-r16-recover-blks b0 b1 bi1 (fx+ b 1) nb fname ev1))))
 ;; Emit header-specific loop recovery events ONLY for headers whose blocks changed between `f0` and `f1`.
-(def xa-on-r16-recover-ev (f0 f1 ev) (if (eq f0 f1) ev (let ((b0 (xa-air-fn-blocks f0)) (b1 (xa-air-fn-blocks f1)))
+(def- xa-on-r16-recover-ev (f0 f1 ev) (if (eq f0 f1) ev (let ((b0 (xa-air-fn-blocks f0)) (b1 (xa-air-fn-blocks f1)))
       (xa-on-r16-recover-blks b0 b1 (xa-air-fn-blkidx f1) 0 (vec-len b0) (xa-air-fn-name f0) ev))))
 ;; Strip wide-arm-only SLP fallbacks (`wide_arm_guard_mismatch` / `wide_arm_build_failed`) when no narrower SIMD arm survived.
 (def xa-on-slp-drop-wide-ev (evs acc) (if (null evs) (reverse acc) (let* ((e (car evs)) (drop (and (vecp e) (eq (vec-ref e 0) 'N) (equal (vec-ref e 2) "loop_slp")
@@ -806,7 +806,7 @@
          (out (if (or (eq f2s fns) (eq cw-ctx 'subset)) f2s (xa-air-ptw-prune-dead-callees f2s mod-data cw-ctx))))
     (list out (nth 1 r2) gw4)))
 ;; Monotone-budgeted `xa-air-opt-r3-inl-pwf-fns` with optional `cw-ctx` (discards output `gw-m`).
-(def xa-air-opt-r3-inl-pwf-fns-cw-on (fns cw-ctx mod-data on-p)
+(def- xa-air-opt-r3-inl-pwf-fns-cw-on (fns cw-ctx mod-data on-p)
   (let ((r (xa-air-opt-r3-inl-pwf-fns-gw-on fns cw-ctx mod-data (map) on-p))) (xa-on-ret (nth 0 r) (nth 1 r) on-p)))
 ;; Single implementation of `xa-air-opt-r3-inl-pwf-fns` on a function subset (`cw-ctx = 'subset`, skips whole-module strip/prune).
 (def xa-air-opt-r3-inl-pwf-fns-on (fns on-p) (xa-air-opt-r3-inl-pwf-fns-cw-on fns 'subset nil on-p))

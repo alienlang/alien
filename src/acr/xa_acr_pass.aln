@@ -910,7 +910,7 @@
         (car mr) (cdr mr) ev1))))
 
 ;; Fused parallel front half for a parallel-size stage 1 with explicit AIR target attr `tattr`.
-(def xa-acr-fr-fast-tgt (cmod0 top-fn fn-lbl-map0 preempt-p jit-msg tattr)
+(def- xa-acr-fr-fast-tgt (cmod0 top-fn fn-lbl-map0 preempt-p jit-msg tattr)
   (let ((sr (xa-air-l-scan-cmod cmod0 top-fn nil)))
     (if (xa-air-err-p sr)
       (error (cdr sr))
@@ -957,7 +957,7 @@
   (xa-acr-fr-fast-tgt cmod0 top-fn fn-lbl-map0 preempt-p jit-msg "tgt-x64-sysv"))
 
 ;; Canonical front half from a prepared module with explicit AIR target attr `tattr`.
-(def xa-acr-fr-seq-tgt (cmod0 top-fn fn-lbl-map0 par-p preempt-p jit-msg tattr)
+(def- xa-acr-fr-seq-tgt (cmod0 top-fn fn-lbl-map0 par-p preempt-p jit-msg tattr)
   (let* ((res-pr
            (if par-p
              (let ((sr (xa-air-l-scan-cmod cmod0 top-fn nil)))
@@ -1028,15 +1028,15 @@
         (if (eq (at r 0) 'ok) (at r 1) (xa-acr-fr-seq-tgt cmod0 top-fn fn-lbl-map0 t preempt-p jit-msg tattr))))))
 
 ;; Backward-compatible x86-64 wrapper over `xa-acr-front-pgo-tgt-on`.
-(def xa-acr-front-pgo-on (forms o2-p preempt-p jit-msg on-p pgo) (!jit !io !try)
+(def- xa-acr-front-pgo-on (forms o2-p preempt-p jit-msg on-p pgo) (!jit !io !try)
   (xa-acr-front-pgo-tgt-on forms o2-p preempt-p jit-msg on-p pgo "tgt-x64-sysv"))
 
 ;; ACR front half with optional inline opt-notes (`on-p`).
-(def xa-acr-front-on (forms o2-p preempt-p jit-msg on-p) (!jit !io !try)
+(def- xa-acr-front-on (forms o2-p preempt-p jit-msg on-p) (!jit !io !try)
   (xa-acr-front-pgo-on forms o2-p preempt-p jit-msg on-p nil))
 
 ;; ACR front half with optional PGO sidecar (`pgo`) and opt-notes disabled.
-(def xa-acr-front-pgo (forms o2-p preempt-p jit-msg pgo) (!jit !io !try)
+(def- xa-acr-front-pgo (forms o2-p preempt-p jit-msg pgo) (!jit !io !try)
   (xa-acr-front-pgo-on forms o2-p preempt-p jit-msg nil pgo))
 
 ;; Stock ACR front half rejecting `--pgo-profile` and delegating to `xa-acr-front-pgo-on` with `pgo = nil`.

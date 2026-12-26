@@ -1584,7 +1584,7 @@
                (nr1 (if gc (put nres gk gn) nres)) (nr2 (if mc (put nr1 mk mn) nr1)) (nr3 (if lc (put nr2 lk ln) nr2)))
           (cons nr3 (or chg gc mc lc)))))))
 ;; Stamp `< 2^(M+3)` `(cons 'lm v)` onto `v` and its `vb-m` source in `ub-m`.
-(def xa-air-ipa-ub-put-lm (v (m i64) vb-m ub-m)
+(def- xa-air-ipa-ub-put-lm (v (m i64) vb-m ub-m)
   (let* ((old (get ub-m (cons 'lm v))) (nm (if (and (numberp old) (fx< old m)) old m))
          (u1 (put ub-m (cons 'lm v) nm)) (bv (get vb-m v)))
     (if (null bv) u1 (put u1 (cons 'lm bv) nm))))
@@ -1840,7 +1840,7 @@
       (if (and (fx>= mx 0) (fx<= mx 63) (has ge0 v))
         (let ((old (get u63 v))) (if (and (numberp old) (fx<= old mx)) u63 (put u63 v mx))) u63))))
 ;; Walk BMI2-cloned blocks propagating single-pred `u63` branch bounds into per-block `l.bzhi` fusion.
-(def xa-be-x64-bm2x-u63-edge-map ((blks vec) (b i64) (nb i64) u63-base ge0 cmps pc bi em)
+(def- xa-be-x64-bm2x-u63-edge-map ((blks vec) (b i64) (nb i64) u63-base ge0 cmps pc bi em)
   (if (fx>= b nb) em
     (let* ((blk (vec-ref blks b)) (u0 (let ((eu (get em b))) (if (null eu) u63-base eu)))
            (tm (xa-air-blk-term blk)) (top (if (null tm) "" (xa-air-opt-licm-opstr (xa-air-term-op tm))))

@@ -781,7 +781,7 @@
 ;; Strip the RA-emitted frame of a spilling clone body: `push rbp; mov rbp, rsp; [push imm;] [sub rsp, S]` at entry and
 ;; `mov rsp, rbp; pop rbp; ret` at every exit (the canonical leaf template replaces both). Returns `#(body h s)` with
 ;; the RA spill slots in `[-(h + s), -h)` (h = 8 with the header push), `#(xs 0 0)` for a frameless body, or 'fail.
-(def xa-be-x64-leaf-ra-unframe (xs)
+(def- xa-be-x64-leaf-ra-unframe (xs)
   (cond
     ((not (and (pairp xs) (equal (car xs) (list 18 5)))) (vec xs 0 0))
     ((not (and (pairp (cdr xs)) (equal (nth 1 xs) (list 1 5 4)))) 'fail)
@@ -971,7 +971,7 @@
 ;; vector, narrow, wide, pair, immediate, indexed, push, RMW, or any non-load access to `rbp`/`rsp`/`x29`/`x30`/`sp`)
 ;; or any unknown opcode / bad branch / fall-off, and requires `scratch` to actually be read before overwrite on at
 ;; least one path (blocking omitted/dead stores).
-(def xa-be-leaf-promo-walk (code wl isa scratch lbls bail seen any-read)
+(def- xa-be-leaf-promo-walk (code wl isa scratch lbls bail seen any-read)
   (if (null wl)
     any-read
     (let* ((i (car (car wl))) (live (cdr (car wl))) (rest (cdr wl))

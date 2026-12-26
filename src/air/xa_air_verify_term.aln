@@ -1711,7 +1711,7 @@
                     (let ((r (xa-air-r17ss-rw-blks blks 0 nb cand dt vt 0 nil nil)))
                       (if (not (cdr r)) fn (xa-air-opt-rebuild-fn fn (car r))))))))))))))
 ;; Single-pass hot-first leaf-loop site search: returns immediately on the first non-cold hit, else the first cold hit.
-(def xa-air-opt-ll-find-site-hf ((b i64) (nb i64) caller-nm caller-rets (ceff i64) (blocks vec) valtbl cands (budget i64) (max-nb i64) cold-hit relax-p)
+(def- xa-air-opt-ll-find-site-hf ((b i64) (nb i64) caller-nm caller-rets (ceff i64) (blocks vec) valtbl cands (budget i64) (max-nb i64) cold-hit relax-p)
   (if (fx>= b nb)
     cold-hit
     (let ((cold-p (xa-air-v-has-attr-p (xa-air-blk-attrs (vec-ref blocks b)) "cold")))

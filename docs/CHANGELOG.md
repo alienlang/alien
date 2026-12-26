@@ -6,6 +6,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Compiler helpers used by only one module are now private, which removes unused ones from the compiler binary.
 - **Faster TOML parsing:** the [TOML parser](../lib/document_mods/toml.aln) runs 1.3x faster on average across
   [14 document shapes](../bench/textfmt/toml_shapes.aln) and allocates 40% less. Nested inline
   tables gain 2.4x, runs of dotted keys 2.0x, services with sub-tables 1.4x and Cargo manifests 1.4x. Values, key order,

@@ -669,7 +669,7 @@
         (xa-air-r5-iv-has-lenload-p iv (fx+ i 1) n)))))
 
 ;; True when any block in `blks[b..nb)` contains an `(l.load (type i64) _ (i 3))` vector-length load.
-(def xa-air-r5-has-lenload-p ((blks vec) (b i64) (nb i64)) -> bool
+(def- xa-air-r5-has-lenload-p ((blks vec) (b i64) (nb i64)) -> bool
   (if (fx>= b nb) nil
     (let ((iv (xa-air-blk-insts (vec-ref blks b))))
       (if (xa-air-r5-iv-has-lenload-p iv 0 (vec-len iv)) t (xa-air-r5-has-lenload-p blks (fx+ b 1) nb)))))

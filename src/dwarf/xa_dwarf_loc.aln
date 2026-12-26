@@ -1877,7 +1877,7 @@
              (xa-ffi-sysv-cls-ps (cdr ps) gi fi (fx+ soff 8) (cons (list 'stk soff) acc))))))))
 
 ;; Classify SysV AMD64 C-struct export signature: returns `(cons ret-cls param-cls-list)`.
-(def xa-ffi-classify-sysv-cstruct (ps rty)
+(def- xa-ffi-classify-sysv-cstruct (ps rty)
   (let* ((rcls (cond
                  ((not (xa-ffi-c-struct-ty-p rty)) 'scalar)
                  ((fx> (nth 3 rty) 16) (list 'sret (nth 3 rty)))
@@ -2086,7 +2086,7 @@
 
 ;; Unbox an `f64` operand in `--freestanding` without any hosted fallback call (traps via `(trap type)` on non-f64).
 ;; Emits the cold trap block AFTER `xa-air-h2l-unbox-f64-chk` so entry block 0 stays first in `fblks`.
-(def xa-air-h2l-fs-unbox-f64 (x-op kf src st)
+(def- xa-air-h2l-fs-unbox-f64 (x-op kf src st)
   (if (or kf (not (null (xa-air-h2l-lookup-unboxed-f64 x-op st))))
     (xa-air-h2l-unbox-f64-chk x-op t nil src st)
     (let* ((brs (xa-air-h2l-fresh-blk st)) (sblk (car brs))
@@ -2133,7 +2133,7 @@
     (and p (xa-air-dual-str-mem-p (sub s (len p) (len s)) (list "8_t" "16_t" "32_t" "64_t")))))
 
 ;; Reject implementation-reserved names (leading `_`, `__` anywhere), header typedefs/macros, and standard macros.
-(def xa-ffi-c-header-reserved-p (s)
+(def- xa-ffi-c-header-reserved-p (s)
   (or (fx= (len s) 0)
       (fx= (at s 0) 95)
       (fx>= (string-find s "__" 0) 0)

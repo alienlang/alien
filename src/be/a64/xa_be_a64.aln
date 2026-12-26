@@ -1676,7 +1676,7 @@
              (xa-be-a64-obj-encode-code-loop (cdr forms) (fx+ pos 4) oenv
                (xa-be-a64-obj-push-u32 w bytes-acc) trels-acc ext-st))))))))
 ;; Encode relocatable .text forms into bytes, AArch64 relocations, and discovered external symbols (enforcing Apple zero-svc).
-(def xa-be-a64-obj-encode-code-gc (forms pos text-lbls data-lbls bss-lbls ext-set apple-p root-offs bytes-acc trels-acc exts-acc)
+(def- xa-be-a64-obj-encode-code-gc (forms pos text-lbls data-lbls bss-lbls ext-set apple-p root-offs bytes-acc trels-acc exts-acc)
   (xa-be-a64-obj-encode-code-loop forms pos (vec text-lbls data-lbls bss-lbls apple-p root-offs)
     bytes-acc trels-acc (vec ext-set exts-acc)))
 (def xa-be-a64-obj-encode-code (forms pos text-lbls data-lbls bss-lbls ext-set apple-p bytes-acc trels-acc exts-acc)

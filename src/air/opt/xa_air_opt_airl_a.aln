@@ -266,7 +266,7 @@
               (not (null (xa-air-opt-val-owned-facts bn blocks valtbl)))
               (xa-air-opt-licm-vec-len-args-p args valtbl)))))
 ;; Tests whether an i64 operand is provably signed 61-bit (parameter facts only when `blocks` is absent).
-(def xa-air-opt-l-op-fit61-p (opnd fit61-m valtbl)
+(def- xa-air-opt-l-op-fit61-p (opnd fit61-m valtbl)
   (xa-air-opt-l-op-fit61-blks-p opnd fit61-m valtbl nil))
 ;; Identifies instructions that may mutate heap memory or trigger GC/calls, invalidating intra-block f64 forwarding.
 (def xa-air-opt-l-sr-kills-mem-p (ins)
@@ -1528,7 +1528,7 @@
       (xa-air-u64r-kd-stamp-fix-ps (cdr ps) (cdr tup) stamp-rng (cons np acc) (or chg add-p)))))
 
 ;; Seed `ci64-m` in `xa-air-opt-l-sr` from singleton `(range k k)` facts on `"i64"` entry params (`O(|params|)`).
-(def xa-air-u64r-sr-seed-ci64 (ps ci)
+(def- xa-air-u64r-sr-seed-ci64 (ps ci)
   (if (null ps)
     ci
     (let* ((p (car ps)) (fs (xa-air-v-param-facts p))
@@ -1591,7 +1591,7 @@
         (cons (if (has pset j) (list (nth 0 p) "i64" nil) p) acc)))))
 
 ;; Scan instruction list `insts[i..n)` for any direct `call` to a callee in `rcc-m`.
-(def xa-air-u64r-has-call-is ((insts vec) (i i64) (n i64) rcc-m) -> bool
+(def- xa-air-u64r-has-call-is ((insts vec) (i i64) (n i64) rcc-m) -> bool
   (if (fx>= i n)
     nil
     (let* ((ins (vec-ref insts i))
@@ -2293,7 +2293,7 @@
              (if (null src) opnd (xa-air-bof-root-op src def-m subst vt ubm (fx- fuel 1)))))))))
 
 ;; True when `a0` and `a1` resolve to the same root; returns `on-fuel` when `xa-air-bof-root-op` exhausts fuel.
-(def xa-air-bof-same-root-p (a0 a1 def-m subst vt ubm (on-fuel bool)) -> bool
+(def- xa-air-bof-same-root-p (a0 a1 def-m subst vt ubm (on-fuel bool)) -> bool
   (cond
     ((equal a0 a1) t)
     ((and (eq (xa-air-v-op-tag a0) 'var) (eq (xa-air-v-op-tag a1) 'var))
@@ -2303,7 +2303,7 @@
     (t nil)))
 
 ;; Number of trailing zero bits of signed 64-bit word `w` (`0..64`; `64` for `0`).
-(def xa-air-opt-tz-u64 (w (k i64)) -> i64
+(def- xa-air-opt-tz-u64 (w (k i64)) -> i64
   (cond ((fx>= k 64) 64) ((= w 0) 64) ((= (mod w 2) 1) k) (t (xa-air-opt-tz-u64 (/ w 2) (fx+ k 1)))))
 
 ;; Lookup known trailing zero bit count `0..64` for `i64` operand `opnd` from `ubm` (`('tz . vn)`).
@@ -2353,17 +2353,17 @@
        (let ((s (xa-air-bof-same-src op as vt))) (if (and (not (null s)) (xa-air-v-type-is-p (xa-air-v-op-type s vt) "i64")) (xa-air-bof-op-tz s ubm) 0))))))
 
 ;; True iff signed 64-bit integer `c` fits in signed 32-bit x86-64 immediate range `[-2^31, 2^31 - 1]`.
-(def xa-air-bof-i32-fits-p (c) -> bool
+(def- xa-air-bof-i32-fits-p (c) -> bool
   (and (not (null c)) (>= c -2147483648) (<= c 2147483647)))
 
 ;; True iff operand `opnd` is an `'imm-i` whose signed 64-bit value is not divisible by 8.
-(def xa-air-bof-imm-n8-p (opnd) -> bool
+(def- xa-air-bof-imm-n8-p (opnd) -> bool
   (and (eq (xa-air-v-op-tag opnd) 'imm-i)
        (let ((c (xa-air-bof-s64 (xa-air-v-op-arg1 opnd))))
          (and (not (null c)) (not (= (mod c 8) 0))))))
 
 ;; True iff `i64` operand `opnd0` (resolved in `subst`) is a variable proven `'raw` in `ubm` and not edge-retagged (`'nraw`/`'kill-all`).
-(def xa-air-bof-var-raw-p (opnd0 ubm def-m subst vt) -> bool
+(def- xa-air-bof-var-raw-p (opnd0 ubm def-m subst vt) -> bool
   (if (has ubm 'kill-all) nil
     (let ((opnd (xa-air-bof-res-op opnd0 subst 8)))
       (and (eq (xa-air-v-op-tag opnd) 'var)
@@ -2531,7 +2531,7 @@
 
 ;; Invalidate `'raw` and record `'nraw` in `ubm` along `opnd`'s `subst`/`same-src`/`'jroot` chain
 ;; (`'kill-all` on fuel exhaustion or unrooted non-entry block param absent from `ent-ps`).
-(def xa-air-bof-kill-raw-ubm (opnd def-m subst vt ent-ps ubm (fuel i64))
+(def- xa-air-bof-kill-raw-ubm (opnd def-m subst vt ent-ps ubm (fuel i64))
   (if (fx<= fuel 0) (put ubm 'kill-all t)
     (let* ((u0 (if (eq (xa-air-v-op-tag opnd) 'var) (xa-air-bof-nraw-put ubm (xa-air-v-op-arg1 opnd)) ubm))
            (ro (xa-air-bof-res-op opnd subst 8)))

@@ -127,7 +127,7 @@
   (if (fx<= n 0) acc (xa-obj-elf-push-le (fxshr v 8) (fx- n 1) (cons (fxand v 255) acc))))
 
 ;; Emit little-endian unsigned 16/32/64-bit integer bytes onto reversed byte accumulator.
-(def xa-obj-elf-push-u16 (v acc) (xa-obj-elf-push-le v 2 acc))
+(def- xa-obj-elf-push-u16 (v acc) (xa-obj-elf-push-le v 2 acc))
 (def xa-obj-elf-push-u32 (v acc) (xa-obj-elf-push-le v 4 acc))
 (def- xa-obj-elf-push-u64 (v acc)
   (cond
@@ -2118,7 +2118,7 @@
          (t nil))))
 
 ;; True when `xs` reaches a `kind`-compatible flag consumer across <= `fuel` flag-preserving ops with RFLAGS dead after.
-(def xa-stream-cmpmi-consumer-k-p (xs kind fuel rk no-lf lbl-m)
+(def- xa-stream-cmpmi-consumer-k-p (xs kind fuel rk no-lf lbl-m)
   (if (null xs)
     nil
     (let* ((ins (car xs)) (op (car ins)))

@@ -2841,7 +2841,7 @@
 (def- xa-air-r8ml-p1-clean (ks m acc)
   (if (null ks) acc (let* ((k (car ks)) (v (get m k))) (xa-air-r8ml-p1-clean (cdr ks) m (if (fx>= v 0) (put acc k v) acc)))))
 ;; Build map `bid -> unique_pred_id` for blocks with `pc == 1` (nil if `pc != 1` or `bid == 0`).
-(def xa-air-r8ml-p1-map ((blks vec) (nb i64) bi)
+(def- xa-air-r8ml-p1-map ((blks vec) (nb i64) bi)
   (let ((p0 (xa-air-r8ml-p1-blks blks 0 nb bi (map)))) (xa-air-r8ml-p1-clean (map-keys p0) p0 (map))))
 ;; Precompute O(1) caller-purity tables `(list nvs ifv dbi pa-m)` ONCE per non-`c-ok` function before `al-fix`.
 (def xa-air-r8ml-pre-purity ((blks vec) (nb i64) bi)

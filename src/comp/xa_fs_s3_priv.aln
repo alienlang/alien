@@ -60,7 +60,7 @@
 (def- xa-fs-s3-ascii-eq-ci (a b) (and (stringp a) (fx= (len a) (len b)) (xa-fs-s3-ascii-eq-ci-loop a b 0 (len b))))
 
 ;; Returns `(enc15 access)` (`"ro"`, `"wo"`, or `"rw"`) for the 12 AArch64 EL1 sysregs, or nil.
-(def xa-fs-s3-a64-el1-sysreg-info (name)
+(def- xa-fs-s3-a64-el1-sysreg-info (name)
   (cond
     ((xa-fs-s3-ascii-eq-ci name "SCTLR_EL1") '(16512 "rw"))
     ((xa-fs-s3-ascii-eq-ci name "TCR_EL1")   '(16642 "rw"))
@@ -111,7 +111,7 @@
       (t nil))))
 
 ;; True when `enc` is one of the 21 baseline readable (`ro`/`rw`) AArch64 sysreg encodings.
-(def xa-fs-a64-sysreg-read-ok-p (enc)
+(def- xa-fs-a64-sysreg-read-ok-p (enc)
   (and (numberp enc)
        (case enc
          ((24322 24320 24345 24346 24344 16389 16432 22816 22817 16944 17984
@@ -119,7 +119,7 @@
          (else nil))))
 
 ;; True when `enc` is one of the 16 baseline writable (`wo`/`rw`) AArch64 sysreg encodings.
-(def xa-fs-a64-sysreg-write-ok-p (enc)
+(def- xa-fs-a64-sysreg-write-ok-p (enc)
   (and (numberp enc)
        (case enc
          ((24345 24346 24344 16944 17985 17987 18009 18013
@@ -132,7 +132,7 @@
        (case enc ((16512 16640 16641 16642 16896 16897 16904 17040 17152 17680 18052 24194) t) (else nil))))
 
 ;; True when `enc` is one of the 10 writable AArch64 EL1 sysregs (excludes RO `ESR_EL1`/`FAR_EL1`).
-(def xa-fs-s3-a64-el1-wr-enc-p (enc)
+(def- xa-fs-s3-a64-el1-wr-enc-p (enc)
   (and (numberp enc)
        (case enc ((16512 16640 16641 16642 16896 16897 16904 17680 18052 24194) t) (else nil))))
 
@@ -225,7 +225,7 @@
       (t (xa-air-rt-s-ptr arg env)))))
 
 ;; Expand a single-value privileged ISA or read-only hardware-ISR frame expression (`hw-isr-*`, `x64-rd*`, `isr-addr`).
-(def xa-fs-s3-expand-isa-expr (x env fs)
+(def- xa-fs-s3-expand-isa-expr (x env fs)
   (let* ((op (car x)) (n (xa-list-len x)))
     (cond
       ((and (eq op 'isr-addr) (fx= n 2))
@@ -341,7 +341,7 @@
                   pre-body)))))))))
 
 ;; Expand a void/noreturn privileged ISA or bounded hardware-ISR GPR setter statement into an Alien-S v2 form.
-(def xa-fs-s3-expand-isa-stmt (x env fs)
+(def- xa-fs-s3-expand-isa-stmt (x env fs)
   (let* ((op (car x)) (n (xa-list-len x)))
     (cond
       ((and (xa-air-rt-in-list-p op '(x64-sti x64-cli x64-clac x64-pause x64-swapgs a64-tlbi-vmalle1 a64-tlbi-vmalle1is a64-wfe)) (fx= n 1))
@@ -436,7 +436,7 @@
       (if (or (fx< c 32) (fx= c 127)) t (xa-fs-s3-ctrl-loop s (fx+ i 1) n)))))
 
 ;; Validate an `--embed-blob` symbol name against identifier syntax and reserved compiler prefixes.
-(def xa-fs-s3-check-blob-sym (sym)
+(def- xa-fs-s3-check-blob-sym (sym)
   (cond
     ((or (not (stringp sym)) (fx= (len sym) 0) (fx> (len sym) 64))
      (error (cat "freestanding: invalid --embed-blob symbol name: " (str sym))))
@@ -661,7 +661,7 @@
         (if (or (eq ak 'hw-isr) (eq ak 'hw-isr-err)) (put m (nth 0 lf) t) m)))))
 
 ;; Collect map `raw-name -> t` of all `(attrs fpu-state-transfer)` leaves.
-(def xa-fs-s3-fpu-xfer-set (leaves m)
+(def- xa-fs-s3-fpu-xfer-set (leaves m)
   (if (null leaves) m
     (let* ((lf (car leaves)) (ak (nth 4 lf)))
       (xa-fs-s3-fpu-xfer-set (cdr leaves) (if (eq ak 'fpu-xfer) (put m (nth 0 lf) t) m)))))
@@ -1057,7 +1057,7 @@
 ;; pairwise VA and PA non-overlap, entry inside `.text`, linear default `.rodata` PA `t-pa + (r-va - t-va)` (or
 ;; explicit `--rodata-phys-addr`). Per-site PC32/ADRP displacement bounds are verified directly during encoding.
 ;; Returns `(list text-va text-pa text-map ro-va ro-pa ro-map)`.
-(def xa-fs-s3-validate-elf-segs (base-opt phys-opt ro-opt ro-phys-opt code-len ro-len entry-off is-x64)
+(def- xa-fs-s3-validate-elf-segs (base-opt phys-opt ro-opt ro-phys-opt code-len ro-len entry-off is-x64)
   (let* ((_eok (if (and (>= entry-off 0) (< entry-off code-len)) t
                  (error "freestanding: --out-elf entry offset falls outside RX .text segment")))
          (ap (xa-fs-validate-elf-addrs base-opt phys-opt code-len is-x64))

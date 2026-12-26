@@ -1035,14 +1035,14 @@
        (xa-fs-audit-a64-mir (cdr irs) (cdr leaves) call-m ro-set allow-priv allow-fp hw ext-trap-p apple-p)))))
 
 ;; Mandatory strict positive final-MIR audit with Apple/Android `x18`, `.rodata` set, `(allow-crc32 . allow-syscall)` `hw`, and `smap-p`.
-(def xa-fs-audit-mir-ro-smap (irs leaves isa call-m ro-set allow-priv allow-fp hw ext-trap-p apple-p smap-p)
+(def- xa-fs-audit-mir-ro-smap (irs leaves isa call-m ro-set allow-priv allow-fp hw ext-trap-p apple-p smap-p)
   (if (equal isa "x86-64")
     (let* ((hw-set (xa-fs-s3-hw-isr-set leaves (map)))
            (_hc (xa-fs-s3-audit-hw-isr-closure irs leaves hw-set)))
       (xa-fs-audit-x64-mir irs leaves call-m ro-set hw-set allow-priv allow-fp hw ext-trap-p smap-p))
     (xa-fs-audit-a64-mir irs leaves call-m ro-set allow-priv allow-fp hw ext-trap-p apple-p)))
 
-(def xa-fs-audit-mir-ro (irs leaves isa call-m ro-set allow-priv allow-fp hw ext-trap-p apple-p)
+(def- xa-fs-audit-mir-ro (irs leaves isa call-m ro-set allow-priv allow-fp hw ext-trap-p apple-p)
   (xa-fs-audit-mir-ro-smap irs leaves isa call-m ro-set allow-priv allow-fp hw ext-trap-p apple-p nil))
 
 ;; Mandatory strict positive final-MIR audit with optional Apple/Android `x18` platform-register enforcement.

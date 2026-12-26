@@ -399,7 +399,7 @@
                 ((null cand-pgo) nil)
                 (t (xa-be-wasm-scfg-plan-pgo blks nb has-hnd nil))))))))))
 ;; Stock entry point delegating to `xa-be-wasm-scfg-plan-pgo` with `cand-pgo = nil`.
-(def xa-be-wasm-scfg-plan (blks nb has-hnd) (xa-be-wasm-scfg-plan-pgo blks nb has-hnd nil))
+(def- xa-be-wasm-scfg-plan (blks nb has-hnd) (xa-be-wasm-scfg-plan-pgo blks nb has-hnd nil))
 
 ;; Look up Wasm branch depth of `(cons kind target)` on label stack `lstack`, adding nesting offset `d`.
 (def xa-be-wasm-scfg-depth (kind target d lstack)
@@ -2054,7 +2054,7 @@
            (xa-be-wasm-qs-src-word (xa-obj-sym "xsym_" (car pr) (cdr pr)) 2 (put st 0 (cdr pr)))))))))
 
 ;; Append packed 6-byte little-endian `[car-w LE24][cdr-w LE24]` onto reversed chunk list `acc`.
-(def xa-be-wasm-qs-push-cell (car-w cdr-w acc)
+(def- xa-be-wasm-qs-push-cell (car-w cdr-w acc)
   (cons (bytes-byte (fxand (fxshr cdr-w 16) 255))
     (cons (bytes-byte (fxand (fxshr cdr-w 8) 255))
       (cons (bytes-u32 (fxor car-w (fxshl (fxand cdr-w 255) 24))) acc))))

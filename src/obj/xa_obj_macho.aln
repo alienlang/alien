@@ -41,7 +41,7 @@
 
 ;; Byte-packing & string-table helpers delegating to `xa_obj_elf.aln` twins.
 (def- xa-macho-join-done (done) (xa-obj-elf-join-done done))
-(def xa-macho-blist-str-loop (bs blk nblk done) (xa-obj-elf-blist-str-loop bs blk nblk done))
+(def- xa-macho-blist-str-loop (bs blk nblk done) (xa-obj-elf-blist-str-loop bs blk nblk done))
 (def- xa-macho-bytes-str (bs) (xa-obj-elf-payload-str bs))
 (def- xa-macho-zeros-str (n) (xa-obj-elf-zeros-str n))
 (def- xa-macho-u64-str (v) (xa-obj-elf-u64-str v))
@@ -239,7 +239,7 @@
         (t -1)))))
 
 ;; Decode a non-relocated AArch64 instruction at pos without allocating and record any cross-candidate merge span.
-(def xa-macho-scan-word-span ((w i64) (pos i64) (end i64) (cur-start i64) (cur-next i64) cands-vec pad-hit-m elf-p spans)
+(def- xa-macho-scan-word-span ((w i64) (pos i64) (end i64) (cur-start i64) (cur-next i64) cands-vec pad-hit-m elf-p spans)
   (let ((tgt (xa-macho-pcrel-tgt w pos)))
     (if (fx= tgt -1)
       spans
@@ -628,7 +628,7 @@
 ;; survived `xa-macho-analyze-text-core`) and `> 1` data root survives `xa-obj-gc-data-roots`, or nil.
 ;; Shared directly by `xa-obj-macho-emit` and `xa-macho-gc-data-root-vec` (manifest path) so the threshold and
 ;; analyzer invocation live in one place without running text analysis twice in `xa-obj-macho-emit`.
-(def xa-macho-gc-data-roots-of (need-b26 locals globals trelocs drelocs text-str data-sz ro-ok-p)
+(def- xa-macho-gc-data-roots-of (need-b26 locals globals trelocs drelocs text-str data-sz ro-ok-p)
   (if need-b26
     (let ((dv (car (xa-obj-gc-data-roots locals globals trelocs drelocs text-str data-sz ro-ok-p nil))))
       (if (fx> (i64-vec-len dv) 1) dv nil))
@@ -1483,7 +1483,7 @@
                       (bytes-u32 0))))
 
 ;; Encode x86-64 flattened stream emitting relocations for external traps (`x64-plt32`), external `call-leaf` (`x64-plt32`), and `.rodata` (`x64-pc32`).
-(def xa-fs-x64-enc-reloc-loop-ext (xs pos lbls ext-p trap-sym ro-off-m ext-set chunks-acc trels-acc r4-acc)
+(def- xa-fs-x64-enc-reloc-loop-ext (xs pos lbls ext-p trap-sym ro-off-m ext-set chunks-acc trels-acc r4-acc)
   (if (null xs)
     (list (xa-obj-chunks-str chunks-acc) (reverse trels-acc) (reverse r4-acc))
     (let* ((ins (car xs)) (op (car ins)) (r1 (cdr xs)))
@@ -1532,7 +1532,7 @@
              (xa-pass2-raw-loop (list ins) pos 0 lbls chunks-acc) trels-acc r4-acc)))))))
 
 ;; Encode AArch64 flattened stream emitting relocations for external traps (`CALL26`), external `call-leaf` (`CALL26`), and `.rodata` (`ADRP`+`ADD_LO12`).
-(def xa-fs-a64-enc-reloc-loop-ext (xs pos lbls ext-p trap-sym ro-off-m ext-set chunks-acc trels-acc r4-acc)
+(def- xa-fs-a64-enc-reloc-loop-ext (xs pos lbls ext-p trap-sym ro-off-m ext-set chunks-acc trels-acc r4-acc)
   (if (null xs)
     (list (xa-obj-chunks-str chunks-acc) (reverse trels-acc) (reverse r4-acc))
     (let* ((ins (car xs)) (op (car ins)))
@@ -2035,7 +2035,7 @@
 
 ;; Parse ACTUAL emitted Mach-O64 `.o` bytes and verify header, bounded load commands, alignment, LC_BUILD_VERSION,
 ;; `_` symbols, UND (including cross-module `extern-leaf`s), exact rodata contents/0-relocs, and bidirectional 1-to-1 relocs.
-(def xa-fs-verify-emitted-macho-obj-ext (obj-bytes code-bytes r4s has-oob trap-mode trap-sym leaf-align os minos-v sdk-v ro-spec ok-offs ext-set exts)
+(def- xa-fs-verify-emitted-macho-obj-ext (obj-bytes code-bytes r4s has-oob trap-mode trap-sym leaf-align os minos-v sdk-v ro-spec ok-offs ext-set exts)
   (let* ((_hdr (if (and (fx>= (len obj-bytes) 32)
                         (fx= (xa-macho-u32-at obj-bytes 0) 4277009103)
                         (fx= (xa-macho-u32-at obj-bytes 4) 16777228)
@@ -2273,7 +2273,7 @@
         (xa-obj-fs-edge-fix-targs (cdr targs) vt fset m)))))
 
 ;; Single O(V + E) prepass building `{blk-name -> t | 'bad}` over all incoming CFG edges in `blks[0..nb)`.
-(def xa-obj-fs-edge-fix-map (blks i nb vt fset m)
+(def- xa-obj-fs-edge-fix-map (blks i nb vt fset m)
   (if (fx>= i nb)
     m
     (let* ((tm (xa-air-blk-term (vec-ref blks i)))
@@ -2426,7 +2426,7 @@
 
 ;; Truncate an audited block's instructions immediately after its first `ret` or unconditional `jmp`/`b`
 ;; so zero dead trailing instructions after a terminator can ever enter `.text` unaudited.
-(def xa-obj-fs-trim-block (xs is-a64 acc)
+(def- xa-obj-fs-trim-block (xs is-a64 acc)
   (if (null xs)
     (reverse acc)
     (let* ((ins (car xs)) (op (if (pairp ins) (car ins) nil))
@@ -2544,7 +2544,7 @@
     (t 8)))
 
 ;; Format a numeric literal (`f64` or integer) into a decimal string for routine-v2 `(f ...)`.
-(def xa-air-rt-s-lit-fstr (v)
+(def- xa-air-rt-s-lit-fstr (v)
   (cond
     ((f64p v) (f64->str v))
     ((numberp v) (cat (str v) ".0"))

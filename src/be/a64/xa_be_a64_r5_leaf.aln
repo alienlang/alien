@@ -117,7 +117,7 @@
 
 ;; Horizontal 4:2:0/4:2:2 fancy chroma upsample from carried vertical sums (vc=vsum[0..7], vn=vsum[8..15]) -> 16 s16 pixels in v-lo/v-hi.
 ;; Only 11 ops: zero loads, zero umull, zero cross-lane mov.h[7]! Uses hoisted v25.8h=3, v27=-2040/-2041, v24=-1/+1.
-(def xa-r5a-fancy-horiz (vc vn v-lo v-hi acc)
+(def- xa-r5a-fancy-horiz (vc vn v-lo v-hi acc)
   (->> acc
     (xa-cl5 'v-ext 29 vc vn 2) (xa-cl5 'v-ext 30 vc vn 4)
     (xa-sba-s "v-mov 31 27;r3 1314952192 31 29 25")
@@ -151,7 +151,7 @@
 
 ;; Convert 8 pixels (vy/vu/vv in 8h) -> R/G/B u8 directly into v16/v17/v18 (lo8 if !is-hi, hi8 if is-hi) via sqdmulh.8h + sqshrun #6!
 ;; Bit-exact across all 256^3 (Y,U,V) triples. Hoisted 8h: v20=19077, v21=26149, v22=6419, v23=13320, v24=282, v25=-14234, v26=8708, v2=-17685.
-(def xa-r5a-vp8-yuv8-h8 (vy vu vv is-hi acc)
+(def- xa-r5a-vp8-yuv8-h8 (vy vu vv is-hi acc)
   (let ((qop (if is-hi 1862960128 789218304)))
     (->> acc
     (cons (xa-r4a-r2 1326928896 28 vy)) (cons (xa-r4a-r2 1326928896 29 vu)) (cons (xa-r4a-r2 1326928896 30 vv))
@@ -993,7 +993,7 @@
 ;; Safe gap-1 store pairing after `post-peep`: crosses pure non-mem ALU ops, same-frame-base (`x29`/`sp`) loads with
 ;; proven non-overlapping byte ranges, or (only when `priv-fp` proves non-escaping own frame) `[x29, safe-min..-8)` vs `b < 29`.
 ;; Enforces `xa-be-a64-p3-pair-st-ok-p` and strict `lo < -32` GC-header fence on `x29`.
-(def xa-be-a64-pp-gap1-safe-ex (xs safe-min x16-ab priv-fp)
+(def- xa-be-a64-pp-gap1-safe-ex (xs safe-min x16-ab priv-fp)
   (let* ((i0 (nth 0 xs)) (i1 (nth 1 xs)) (i2 (nth 2 xs)) (tail (cdr (cddr xs)))
          (m0 (xa-be-a64-peep-mem-info i0))
          (m2 (xa-be-a64-peep-mem-info i2))

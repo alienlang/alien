@@ -22,9 +22,9 @@
 (def xa-cli-xaoa-p () (!io !try) (let ((av (xa-cli-argv-after-dd))) (or (xa-cli-xaoa-flag-loop av "--xaoa") (xa-cli-xaoa-flag-loop av "--xao10"))))
 (def xa-cli-xaoa-jit-p () (!io !try) (xa-cli-xaoa-flag-loop (xa-cli-argv-after-dd) "--xaoa-jit"))
 (def xa-cli-xaoa-climain-p () (!io !try) (xa-cli-xaoa-flag-loop (xa-cli-argv-after-dd) "--xaoa-climain"))
-(def xa-cli-stdlib-unit-p () (!io !try) (xa-cli-xaoa-flag-loop (xa-cli-argv-after-dd) "--stdlib-unit"))
-(def xa-cli-xis-out () (!io !try) (xa-cli-eq-flag-loop (xa-cli-argv-after-dd) "--xis-out=" 10 nil))
-(def xa-cli-xis-in () (!io !try) (xa-cli-eq-flag-loop (xa-cli-argv-after-dd) "--xis-in=" 9 nil))
+(def- xa-cli-stdlib-unit-p () (!io !try) (xa-cli-xaoa-flag-loop (xa-cli-argv-after-dd) "--stdlib-unit"))
+(def- xa-cli-xis-out () (!io !try) (xa-cli-eq-flag-loop (xa-cli-argv-after-dd) "--xis-out=" 10 nil))
+(def- xa-cli-xis-in () (!io !try) (xa-cli-eq-flag-loop (xa-cli-argv-after-dd) "--xis-in=" 9 nil))
 (def xa-cli-xis-owner () (!io !try) (xa-cli-eq-flag-loop (xa-cli-argv-after-dd) "--xis-owner=" 12 nil))
 
 ;; Tail-recursive worker parsing decimal digits `s[i..n)` into `0..15`, short-circuiting on `> 15` to prevent overflow.
@@ -305,7 +305,7 @@
         nil))))
 
 ;; Fail-closed Wave-1 `.xis` eligibility predicate on a stripped AIR-H function `fn`.
-(def xa-xis-fn-eligible-p (fn)
+(def- xa-xis-fn-eligible-p (fn)
   (let* ((blocks (xa-air-fn-blocks fn)) (nb (vec-len blocks))
          (valtbl (xa-air-fn-valtbl fn)) (nrets (xa-list-len (xa-air-fn-rets fn)))
          (caps (xa-air-fn-caps fn)) (attrs (xa-air-fn-attrs fn)))
@@ -319,7 +319,7 @@
          (or (fx= nb 1) (xa-air-opt-h-inline-acyclic-p blocks (xa-air-fn-blkidx fn))))))
 
 ;; Deterministic 32-bit provider ABI tag binding `(arity, ret-count, strict-tc, o2, is-a64)`.
-(def xa-xis-abi-tag (arity nrets strict-tc o2 is-a64)
+(def- xa-xis-abi-tag (arity nrets strict-tc o2 is-a64)
   (fxor (fxand arity 65535)
     (fxor (fxshl (fxand nrets 255) 16)
       (fxor (if strict-tc 16777216 0) (fxor (if o2 33554432 0) (if is-a64 67108864 0))))))
@@ -421,7 +421,7 @@
     (t (error "xa-xis: missing ALNXIS1 header"))))
 
 ;; Load verified `ALNXIS1` side-table from `--xis-in=<path>` (always empty under `--no-typecheck`).
-(def xa-xis-load-side-table (xis-in-path no-tc) (!fs-ro !try)
+(def- xa-xis-load-side-table (xis-in-path no-tc) (!fs-ro !try)
   (if (or no-tc (null xis-in-path) (equal xis-in-path ""))
     (map)
     (let ((raw (read-file xis-in-path)))
@@ -583,7 +583,7 @@
         (if (fx> slen 0) (cons (list (nth 0 sp) off slen (nth 2 sp) (nth 3 sp)) acc) acc)))))
 
 ;; Build per-function span specs `(list sym ir-list align flags)` from compiled `(irs, fns)` lists.
-(def xa-xaoa-fn-specs-loop (irs fns fn-lbl-map pub-set base-fl stdlib-p is-a64 mod acc)
+(def- xa-xaoa-fn-specs-loop (irs fns fn-lbl-map pub-set base-fl stdlib-p is-a64 mod acc)
   (if (or (null irs) (null fns))
     (reverse acc)
     (let* ((ir0 (car irs)) (ir (if is-a64 ir0 (xa-peephole-for-mod ir0 mod)))
@@ -669,7 +669,7 @@
 
 ;; Codegen alignment of every data label: the strongest `align8/16/32/64` directive (x86 ops 50/51/191/267 or AArch64
 ;; `align8/16/16-pad/32`) since the previous data-emitting instruction; `cres` carries it as its 5th element.
-(def xa-xaoa-data-align-map (ir pa m)
+(def- xa-xaoa-data-align-map (ir pa m)
   (if (null ir) m
     (let* ((ins (car ir)) (op (if (pairp ins) (car ins) -1))
            (a (cond ((equal op 267) 64) ((or (equal op 191) (eq op 'align32)) 32)
@@ -695,7 +695,7 @@
 (def- xa-xaoa-wrap-cuts (cs acc) (if (null cs) acc (xa-xaoa-wrap-cuts (cdr cs) (cons (cons (car cs) t) acc))))
 
 ;; Build sorted contiguous `dspan` partition for one data section (`1=.cdata`, `2=.gdata`, `3=.mdata`).
-(def xa-xaoa-make-dspans (sec dlen defs amap)
+(def- xa-xaoa-make-dspans (sec dlen defs amap)
   (cond
     ((fx<= dlen 0) nil)
     ((or (fx= sec 2) (fx= sec 3)) (list (list sec 0 dlen 8 48)))
@@ -817,7 +817,7 @@
 (def- xa-xaoa-alias-in-p (k ps) (cond ((null ps) nil) ((equal (car (car ps)) k) t) (t (xa-xaoa-alias-in-p k (cdr ps)))))
 (def- xa-xaoa-rel-syms (rels acc)
   (if (null rels) acc (xa-xaoa-rel-syms (cdr rels) (if (stringp (nth 2 (car rels))) (cons (nth 2 (car rels)) acc) acc))))
-(def xa-xaoa-rt-facts (mod refs)
+(def- xa-xaoa-rt-facts (mod refs)
   (let ((dc (xa-air-rt-append-dc-alts (xa-air-rt-refs-use-par-p refs) mod refs nil t nil nil)))
     (fxor (if (xa-air-rt-hot-fmt-u64-p mod) 64 0)
       (fxor (if (xa-xaoa-alias-in-p "rt_w1n_s2n_dc" dc) 0 128)

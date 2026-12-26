@@ -2493,7 +2493,7 @@
                    admit cused cres t1 t2 t3))))))))))
 
 ;; Priority-ordered O(C) single-pass budgeted private candidate selector walking candidate order `ord` while scanning calls in `fns`.
-(def xa-air-priv-select-ord (fns ord pc (rt-est i64) (budget-pct i64) (t1max i64) (t23max i64) can-shk t23-leaf)
+(def- xa-air-priv-select-ord (fns ord pc (rt-est i64) (budget-pct i64) (t1max i64) (t23max i64) can-shk t23-leaf)
   (let* ((sc (xa-air-priv-scan-fns fns pc (map) (map) (map) (map) (map) (map)))
          (cof (nth 5 sc))
          (base (xa-air-m4b-fns-insts fns 0))
@@ -2842,7 +2842,7 @@
         (xa-air-opt-h-inline-has-fbip-insts-p insts (fx+ i 1) n pvec-only)))))
 
 ;; True when any block in `blocks[b..nb)` calls an `rt_fbip_*` runtime helper (or primitive-vector setter when `pvec-only`).
-(def xa-air-opt-h-inline-has-fbip-p ((blocks vec) (b i64) (nb i64) (pvec-only bool)) -> bool
+(def- xa-air-opt-h-inline-has-fbip-p ((blocks vec) (b i64) (nb i64) (pvec-only bool)) -> bool
   (if (fx>= b nb)
     nil
     (let ((insts (xa-air-blk-insts (vec-ref blocks b))))

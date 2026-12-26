@@ -270,7 +270,7 @@
   (xa-air-h2l-emit-fix-guard-attrs i-op fail-blk src nil nil st))
 
 ;; Continue in a fresh block after a successful runtime guard, or branch to the shared fallback.
-(def xa-air-h2l-guard (cmp args fail src st)
+(def- xa-air-h2l-guard (cmp args fail src st)
   (let* ((test (xa-air-h2l-emit-fresh "b1" cmp args st)) (next (xa-air-h2l-fresh-blk (cdr test))))
     (->> (cdr next)
       (xa-air-h2l-close-blk (xa-air-h2l-br-term (car test) (car next) nil fail nil src))

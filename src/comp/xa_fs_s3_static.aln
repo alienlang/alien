@@ -53,7 +53,7 @@
 (def xa-fs-s3-nofold-lbl-p (lbl) (and (stringp lbl) (xa-fs-s3-any-pfx-p lbl '("xsd_" "xbx_dr_fs_"))))
 
 ;; True when `s` starts with any compiler/runtime-reserved symbol namespace.
-(def xa-fs-s3-reserved-name-p (s)
+(def- xa-fs-s3-reserved-name-p (s)
   (xa-fs-s3-any-pfx-p s '("_" "rt_" "xa_" "xa-" "xbx_" "xba_" "xglb_" "xstr_" "xfn_" "xfn:" "xsd_" "xclo" "xjtbl_"
                           "xsym_" "xq_" "xpc_" "xbig_" "m4b_" "acr_" "alien_" ".")))
 

@@ -763,7 +763,7 @@
 ;; Consumer 4: Map PGO weight `w` (`nil` -> `1`, `> 0` -> `2`, `0` -> `0`) to provenance band.
 (def- xa-pgo-band-of (w) (cond ((null w) 1) ((fx> w 0) 2) (t 0)))
 ;; Resolve `(vec band score prov_tier)` (`prov_tier`: `2 = e`, `1 = syn`, `0 = bw`, neutral `(vec 1 0 0)`).
-(def xa-pgo-succ-pref (cand-pgo u v)
+(def- xa-pgo-succ-pref (cand-pgo u v)
   (let* ((eu (get (at cand-pgo 2) u)) (ev (if (null eu) nil (get eu v))) (su (get (at cand-pgo 3) u)) (sv (if (null su) nil (get su v))) (wb (xa-pgo-bw-get (at cand-pgo 0) v)))
     (cond ((not (null ev)) (vec (xa-pgo-band-of ev) ev 2)) ((not (null sv)) (vec (xa-pgo-band-of sv) sv 1)) ((and (fx>= wb 0) (fx>= (at cand-pgo 1) 4)) (vec (xa-pgo-band-of wb) wb 0)) (t (vec 1 0 0)))))
 ;; True iff `hot-ord` carries at least one distinguishing PGO hint (Section 5.3.C).
@@ -827,7 +827,7 @@
 ;; Extract `final-ord` from tagged `'pgo-lo` bundle or return stock `ord-in` unchanged.
 (def xa-pgo-x64-ord (ord-in) (if (and (pairp ord-in) (eq (car ord-in) 'pgo-lo)) (car (cdr ord-in)) ord-in))
 ;; Unpack pre-rotated `(final-ord . align-m)` from `'pgo-lo` or invoke stock `xa-air-opt-loop-layout`.
-(def xa-pgo-x64-layout (ord-in blks bmap) (if (and (pairp ord-in) (eq (car ord-in) 'pgo-lo)) (cdr ord-in) (xa-air-opt-loop-layout ord-in blks bmap nil nil)))
+(def- xa-pgo-x64-layout (ord-in blks bmap) (if (and (pairp ord-in) (eq (car ord-in) 'pgo-lo)) (cdr ord-in) (xa-air-opt-loop-layout ord-in blks bmap nil nil)))
 ;; Wasm32 user-only 3-tier shake classifier (`rt_` excluded; caller enforces user index range `[r0, r1)`).
 (def xa-pgo-wasm-fn-tier (pgo nm)
   (if (or (not (xa-pgo-replay-p pgo)) (xa-pgo-rt-fn-p nil nm)) 1 (let ((bk (or (get (at pgo 1) nm) -1))) (cond ((and (fx>= bk 0) (xa-pgo-hot-fn-p pgo bk)) 0) ((and (fx= bk 0) (xa-pgo-cold-fn-p pgo 0)) 2) (t 1)))))
@@ -2292,7 +2292,7 @@
       (xa-air-lvb-rw-sar-blks blks (cdr bids) cont sar-pre j-sr need-raw bm add-m bmap1))))
 
 ;; Build updated `disp` block + folded blocks map and rebuild `fn` (never mutating shared predicates; fail-closed via verifier).
-(def xa-air-lvb-apply (fn (disp i64) (cont i64) cdom-ls ok-vn dinfo ivs-m exist-ub fold-m need-ub need-raw ub-ord raw-ord bm add-m)
+(def- xa-air-lvb-apply (fn (disp i64) (cont i64) cdom-ls ok-vn dinfo ivs-m exist-ub fold-m need-ub need-raw ub-ord raw-ord bm add-m)
   (let* ((blks (xa-air-fn-blocks fn)) (nb (vec-len blks)) (dblk (vec-ref blks disp))
          (div (xa-air-blk-insts dblk)) (ndi (vec-len div)) (dtm (xa-air-blk-term dblk))
          (pfx (xa-air-opt-ll-pick-pfx 0 (xa-air-fn-blkidx fn) (xa-air-fn-valtbl fn)))
@@ -2622,7 +2622,7 @@
 ;; ---------------------------------------------------------------------------
 
 ;; Adds 1 at the start and -1 past the end of each range of `rs` to the difference vector `dv` (ends past it dropped).
-(def xa-air-ra-rp-diff-rs (rs (dv !i64-vec)) -> !i64-vec
+(def- xa-air-ra-rp-diff-rs (rs (dv !i64-vec)) -> !i64-vec
   (if (null rs)
     dv
     (let* ((lo (car (car rs)))
@@ -2634,7 +2634,7 @@
 ;; True when interval `iv` competes for the scratch and rawsave registers: referenced, not must-spill, not a pure copy
 ;; (it shares its class root's register, xa-air-ra-lx-copy-fits-p), and a raw integer or a `val` live across no call or
 ;; safepoint.
-(def xa-air-ra-rp-scratch-iv-p (iv)
+(def- xa-air-ra-rp-scratch-iv-p (iv)
   (and (fx>= (vec-ref iv 2) 0)
        (null (vec-ref iv 9))
        (null (xa-air-ra-iv-croot iv))

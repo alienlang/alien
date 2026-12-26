@@ -792,7 +792,7 @@
 (def xa-air-opt-rn-count (rn) (if (i64-vecp rn) (i64-vec-ref rn (fx- (i64-vec-len rn) 1)) (map-len rn)))
 
 ;; The block -> rank map of a rank table, for consumers outside this module (dominator construction).
-(def xa-air-opt-rn-map (rpo rn) (if (i64-vecp rn) (xa-air-opt-build-rpo-num rpo 0 (map)) rn))
+(def- xa-air-opt-rn-map (rpo rn) (if (i64-vecp rn) (xa-air-opt-build-rpo-num rpo 0 (map)) rn))
 
 ;; Successor list of block `s`: computed from the block when `succs` is nil, else read from the precomputed table (a
 ;; vector of successor lists indexed by block id, or a block -> successors map).
@@ -1372,7 +1372,7 @@
       (xa-air-opt-dp-join-refs-gps (cdr params) (fx+ j 1) gps pm2 am valtbl))))
 
 ;; Bind `ref:<param> -> root` and `pv:<param> -> t` in `pm` for `val` parameters of DAG join `blk`.
-(def xa-air-opt-dp-join-refs (params j ps tname blocks exit-m pm am valtbl)
+(def- xa-air-opt-dp-join-refs (params j ps tname blocks exit-m pm am valtbl)
   (let ((gps (if (null params) nil (xa-air-opt-dp-join-gather ps tname blocks exit-m nil))))
     (if (null gps) pm (xa-air-opt-dp-join-refs-gps params j gps pm am valtbl))))
 

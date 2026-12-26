@@ -1229,7 +1229,7 @@
       (xa-air-dsb-len-by-base (cdr ks) def-m len-m (if (or (null bv) (has acc bv)) acc (put acc bv (get len-m lv)))))))
 
 ;; Build map `val-var -> (list raw-i64-var ...)` from `l.val.bits` defs in `def-m`.
-(def xa-air-dsb-vbs-by-val (ks def-m acc)
+(def- xa-air-dsb-vbs-by-val (ks def-m acc)
   (if (null ks) acc
     (let* ((k (car ks)) (d (get def-m k))
            (vv (if (and (pairp d) (equal (car d) "l.val.bits") (fx= (xa-list-len (cdr d)) 1) (eq (xa-air-v-op-tag (nth 1 d)) 'var))

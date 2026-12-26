@@ -1033,14 +1033,14 @@
             (let ((w (xa-air-opt-loop-lin (car (xa-air-opt-loop-def-args i fx)) 'x lp iv fx am 0))) (if (null w) nil (list w 'x t))))
            (t (let ((w (xa-air-opt-loop-lin i 'x lp iv fx am 0))) (if (null w) nil (list w 'x nil))))))))))
 ;; Index spec `(l base sar)` for one IV `iv` (delegates to `xa-air-opt-loop-idx-one-am`).
-(def xa-air-opt-loop-idx-one (i lp iv fx) (xa-air-opt-loop-idx-one-am i lp iv fx nil))
+(def- xa-air-opt-loop-idx-one (i lp iv fx) (xa-air-opt-loop-idx-one-am i lp iv fx nil))
 ;; Index spec over primary IV `iv` and secondary IVs `sivs` using prebuilt `id-am`.
 (def xa-air-opt-loop-idx-am (i lp iv sivs fx id-am)
   (let* ((am (if (null id-am) (xa-air-opt-loop-identity-am lp fx) id-am))
          (r (xa-air-opt-loop-idx-one-am i lp iv fx am)))
     (if (not (null r)) r (xa-air-opt-loop-idx-siv-am i lp sivs fx am))))
 ;; Index spec over primary IV `iv`, falling back to precomputed secondary affine IVs `sivs`.
-(def xa-air-opt-loop-idx (i lp iv sivs fx) (xa-air-opt-loop-idx-am i lp iv sivs fx nil))
+(def- xa-air-opt-loop-idx (i lp iv sivs fx) (xa-air-opt-loop-idx-am i lp iv sivs fx nil))
 ;; Bounds check `(bid cname n-opnd spec)` of body block `b` using prebuilt header-param map `id-am`.
 (def- xa-air-opt-loop-check (b lp iv sivs fx id-am)
   (let* ((term (xa-air-blk-term (vec-ref (vec-ref fx 0) b)))
@@ -2485,7 +2485,7 @@
 ;; serve those loops better, rewrote nothing), strength-reduction and unrolling phases: returns (fn count). Phases share
 ;; one function context while none of them rewrites the function (xa-air-opt-loop-fcx-c).
 ;; Loop optimization phases with optional opt-notes (`on-p`): returns `(fn count ev)` when `on-p`, else `(fn count)`.
-(def xa-air-opt-loop-phases-on (fn on-p)
+(def- xa-air-opt-loop-phases-on (fn on-p)
   (let* ((sz-p (xa-air-opt-licm-tag-p (xa-air-fn-attrs fn) "opt-size")) (fx0 (xa-air-opt-loop-fcx fn)))
     (if sz-p
       (let ((ev-sz (if on-p (list (xa-on-ev-n (xa-air-fn-name fn) "loop_vec" "info" "opt_size_disabled" "entry" "" nil)) nil)))
@@ -2536,7 +2536,7 @@
         (if on-p (list (nth 0 p3) (nth 2 p3) evv) (list (nth 0 p3) (nth 2 p3)))))))
 
 ;; Loop optimization phases (wrapper over `xa-air-opt-loop-phases-on`).
-(def xa-air-opt-loop-phases (fn) (xa-air-opt-loop-phases-on fn nil))
+(def- xa-air-opt-loop-phases (fn) (xa-air-opt-loop-phases-on fn nil))
 
 ;; Public AIR-L loop pass with optional opt-notes (`on-p`).
 (def xa-air-opt-loop-fn-on (fn on-p)

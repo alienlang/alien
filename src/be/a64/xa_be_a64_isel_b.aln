@@ -703,7 +703,7 @@
   (xa-be-a64-emit-atomic-ord kind mty "sc" dsts args loc-map vmap fr data-map st))
 
 ;; Atomic ops (<64b or 64b via ARMv8.1-A LSE when active, else baseline ARMv8.0 LL/SC), honoring C11 memory order `ord`.
-(def xa-be-a64-emit-atomic-ord (kind mty ord dsts args loc-map vmap fr data-map st)
+(def- xa-be-a64-emit-atomic-ord (kind mty ord dsts args loc-map vmap fr data-map st)
   (cond
     ((and (or (equal kind "xbor") (equal kind "xband"))
           (not (or (equal mty "i32") (equal mty "i64"))))

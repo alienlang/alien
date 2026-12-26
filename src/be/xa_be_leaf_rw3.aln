@@ -2592,7 +2592,7 @@
       (xa-be-leaf-rw-dirty (xa-be-leaf-rw-log (xa-be-leaf-rw-del-def (xa-be-leaf-rw-subst r1 w (xa-air-vop x)) w 'R16) (list 'R16 w)))
       'fail)))
 ;; The structurally `Z` fix.word operand x that R16 substitutes for word w, else nil (delegated to `xa-be-leaf-rw-r16-x-ext`).
-(def xa-be-leaf-rw-r16-x (ref w) (xa-be-leaf-rw-r16-x-ext ref w))
+(def- xa-be-leaf-rw-r16-x (ref w) (xa-be-leaf-rw-r16-x-ext ref w))
 
 ;;; ============================================================================
 ;;; 6. R5a Fixed-Size Non-Escaping Stack-Scratch Promotion (<= 2048 B, compact loop init > 256 B)

@@ -1490,7 +1490,7 @@
         (if (and (fx>= ni 0) (or (null hot-p) (fx<= ni (if big-p (if one1 800 300) 140)))) (put acc nm (cons fn ni)) acc)))))
 
 ;; Two-round `__pwf` leaf inliner + post-inline unroller (single implementation in `xa_opt_notes.aln`).
-(def xa-air-opt-r3-inl-pwf-fns (fns) (xa-air-opt-r3-inl-pwf-fns-on fns nil))
+(def- xa-air-opt-r3-inl-pwf-fns (fns) (xa-air-opt-r3-inl-pwf-fns-on fns nil))
 
 (def xa-air-opt-ll-facts-cover-p (need have)
   (cond
@@ -2931,7 +2931,7 @@
             (c1 (cons (list (xa-air-mk-i2 (car f1) "b1" "l.ult" a0 bd)) (car f1))))
         (cons (list c1 c0) (cdr f1))))))
 ;; Enrich `ldom` across 2-pred non-handler joins in RPO (proves `len >= min(k1, k2)` across fast+neg-idx merges).
-(def xa-air-r5ss-ldom-max (ds (b i64) euler (best i64)) -> i64
+(def- xa-air-r5ss-ldom-max (ds (b i64) euler (best i64)) -> i64
   (if (null ds) best
     (let ((e (car ds)))
       (xa-air-r5ss-ldom-max (cdr ds) b euler

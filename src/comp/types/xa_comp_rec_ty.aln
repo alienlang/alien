@@ -444,7 +444,7 @@
          (cons (list (car (car as)) (if (and (nth 1 (car as)) (nth 1 (car bs))) t nil) (car jr)) acc))))))
 
 ;; Joins the common explicit keys of two records with an open side (keys on one side only drop into the open tail).
-(def xa-gtrec-join-common (as bs dyn strict-p acc)
+(def- xa-gtrec-join-common (as bs dyn strict-p acc)
   (cond
     ((or (null as) (null bs)) (cons (reverse acc) dyn))
     ((xa-rec-str-lt (car (car as)) (car (car bs))) (xa-gtrec-join-common (cdr as) bs dyn strict-p acc))

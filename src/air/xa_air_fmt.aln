@@ -2025,7 +2025,7 @@
                             (not (xa-air-r2u-facts-clean-p fn blocks defset))) nil
                       (xa-air-r2u-match-iv-bud fn blocks hbid pre-bid lbids lset0 defset max-t def-m vt nins bud))))))))))))
 ;; Attempt constant-trip R2 loop unrolling on header block `hbid` (unbudgeted wrapper).
-(def xa-air-r2u-try-header (fn (blocks vec) (hbid i64) preds-m idom inst-tgts def-m vt) (xa-air-r2u-try-header-bud fn blocks hbid preds-m idom inst-tgts def-m vt nil))
+(def- xa-air-r2u-try-header (fn (blocks vec) (hbid i64) preds-m idom inst-tgts def-m vt) (xa-air-r2u-try-header-bud fn blocks hbid preds-m idom inst-tgts def-m vt nil))
 
 (def- xa-air-r2u-lset-names (lbids blocks m)
   (if (null lbids) m

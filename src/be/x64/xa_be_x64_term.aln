@@ -496,7 +496,7 @@
                 (cons (list tlbl bref dst-lbl) tramps) air-fn ctx (cdr lp)))))))))
 
 ;; Emit contiguous 8-byte (or 4-byte `'u32` for static ELF) label entries in .data for a dense switch jump table.
-(def xa-be-x64-emit-jtbl-data-opts (cur lim kmap def-target u32-p cm)
+(def- xa-be-x64-emit-jtbl-data-opts (cur lim kmap def-target u32-p cm)
   (if (>= cur lim)
     cm
     (let* ((hit (get kmap cur)) (tgt (if (null hit) def-target hit)))

@@ -347,7 +347,7 @@
               (t (list (cat kname (cat " refined to non-pointer tag " (str tg))) tg 0 -8 nil)))))))))
 
 ;; Verifies constant byte offsets against known heap object kind bounds (min-off..max-off) and access width.
-(def xa-air-v-check-const-offset (opstr args valtbl blocks fn-name blk-name src errs)
+(def- xa-air-v-check-const-offset (opstr args valtbl blocks fn-name blk-name src errs)
   (if (null (xa-air-v-mem-op-p opstr))
     errs
     (let* ((mops (xa-air-v-mem-operands args))
@@ -2049,7 +2049,7 @@
          "|rt_otel_span_enter|rt_otel_span_commit|rt_otel_span_end|rt_otel_span_end_mv|rt_otel_ctx_enter|rt_otel_ctx_exit|rt_otel_ctx_exit_mv|rt_otel_sync_op_enter|rt_otel_sync_op_exit|rt_otel_sync_op_exit_mv|")))
 
 ;; True when runtime callee `cname` is one of the 3 OTel op-token-bound provider routines requiring a live top `SYNC_OP` slot.
-(def xa-air-v-otel-op-rt-p (cname)
+(def- xa-air-v-otel-op-rt-p (cname)
   (and (xa-air-v-rt-otel-pfx-p cname)
        (xa-air-v-tok-in-p cname "|rt_otel_ring_drain_op|rt_otel_ack_export_op|rt_otel_finish_shutdown_op|")))
 

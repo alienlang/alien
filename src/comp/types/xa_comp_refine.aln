@@ -2898,7 +2898,7 @@
                (put p4 (cat "ub8v:" d0) (cons (car ub8) (- (cdr ub8) (/ d 8)))) p4))))))))
 
 ;; Import `i64` `@ge0`, `lo50|`, `f57u|`, `ub|`, `ubt|`, and `ub3u|` entries for `vs` from `dsb` `sp` into `(ptr-m . srng)`.
-(def xa-air-r2rb-import-vs (vs sp vt ptr-m srng)
+(def- xa-air-r2rb-import-vs (vs sp vt ptr-m srng)
   (if (null vs) (cons ptr-m srng)
     (let* ((v (car vs)) (is64 (equal (str (xa-air-v-val-type v vt)) "i64")))
       (if (not is64)

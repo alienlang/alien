@@ -49,7 +49,7 @@
 ;; Flatten a list of Alien-S v2 form groups preserving declaration order.
 (def xa-acr-rt-concat (groups) (reverse (xa-air-rt-w2p-concat-rev groups nil)))
 ;; Prepend `n` zero `(quad-data 0)` items onto `acc` in tail-recursive order.
-(def xa-acr-emit-qzeros (n acc)
+(def- xa-acr-emit-qzeros (n acc)
   (if (fx<= n 0) acc (xa-acr-emit-qzeros (fx- n 1) (xa-asm acc (quad-data 0)))))
 ;; Emit compact static `.data` quad specs onto `acc` in reverse: `"lbl"` -> label + 1 zero quad,
 ;; `("lbl" . val)` -> label + 1 initialized quad, integer `n` -> `n` extra zero quads.

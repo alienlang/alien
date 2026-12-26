@@ -2726,7 +2726,7 @@
                        nil))))))))))))
 
 ;; Unbudgeted wrapper over `xa-air-r2u-match-iv-bud`.
-(def xa-air-r2u-match-iv (fn blocks (hbid i64) (pre-bid i64) lbids lset defset (max-t i64) def-m vt)
+(def- xa-air-r2u-match-iv (fn blocks (hbid i64) (pre-bid i64) lbids lset defset (max-t i64) def-m vt)
   (xa-air-r2u-match-iv-bud fn blocks hbid pre-bid lbids lset defset max-t def-m vt 0 nil))
 
 (def- xa-air-r2u-edge-for (eds (bid i64))

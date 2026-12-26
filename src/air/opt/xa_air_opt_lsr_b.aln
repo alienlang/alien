@@ -1197,7 +1197,7 @@
                   (if (or (null sm) (and (fx> (map-len sm) 0) (not (xa-air-r2u-facts-clean-p f1 blks2 sm)))) (list f1 pri2 def-m2)
                     (list (xa-air-opt-l-cfg-dce (xa-air-opt-rebuild-fn f1 (if (fx= (map-len sm) 0) (nth 0 r2) (xa-air-opt-apply-subst-blks (nth 0 r2) 0 nb2 sm nil)))) nil nil)))))))))))
 ;; Entry wrapper for R17-7 untagged select (`xa-air-opt-r17-untag-select-cx`) without shared context.
-(def xa-air-opt-r17-untag-select-fn (fn) (nth 0 (xa-air-opt-r17-untag-select-cx fn nil nil)))
+(def- xa-air-opt-r17-untag-select-fn (fn) (nth 0 (xa-air-opt-r17-untag-select-cx fn nil nil)))
 ;; R17-8: Disjoint-Store Reordering for Cross-Edge STLF (`xa-air-opt-r17-stlf-sink-fn`).
 (def- xa-air-r17ss-hdr-load ((iv vec) (i i64) (n i64))
   (if (fx>= i n) nil

@@ -133,11 +133,11 @@
       (list out (car pk) (cdr pk)))))
 
 ;; `xa-air-opt-r6-vec-len-opt-fn` returning `(list out pk-blks pk-insts)` (a no-op reports `fn`'s own size).
-(def xa-air-opt-r6-vec-len-opt-fn-pk (fn)
+(def- xa-air-opt-r6-vec-len-opt-fn-pk (fn)
   (let ((r (xa-air-opt-r6-vec-len-opt-fn-ex-tk fn (map) t))) (if (eq r fn) (xa-air-twin-pk-self fn) r)))
 
 ;; `xa-air-opt-r5-stride-bce-fn` returning `(list out pk-blks pk-insts)` (a no-op reports `fn`'s own size).
-(def xa-air-opt-r5-stride-bce-fn-pk (fn)
+(def- xa-air-opt-r5-stride-bce-fn-pk (fn)
   (let ((r (xa-air-opt-r5-stride-bce-fn-tk fn t))) (if (eq r fn) (xa-air-twin-pk-self fn) r)))
 
 ;; Count exact `h.const` argument materializations `xa-air-opt-ll-prep-args` will emit for `cargs` against `cparams`.
@@ -649,7 +649,7 @@
 
 ;; Join the m4b bucket-mapped unbudgeted R2-post results (`sub-out`, `sub-ev`) with ledger-aware runs of the budgeted
 ;; callers of split `sp` (parallel for `>= 8`); returns `(list fns ev gw-m)` with bucket events ahead of budgeted ones.
-(def xa-air-twin-r2p-join (fns0 sp sub-out sub-ev gw-m)
+(def- xa-air-twin-r2p-join (fns0 sp sub-out sub-ev gw-m)
   (let* ((tv (car sp))
          (bt (xa-air-list-to-vec (xa-air-twin-r2p-pick tv 0 (vec-len tv) t nil)))
          (nb (vec-len bt))
@@ -1993,7 +1993,7 @@
          (xa-air-u64p-scan-hdrs fn blocks (fx+ hbid 1) nb blkidx valtbl irefs has-back dkmap))))))
 
 ;; True when `vname` is defined by a canonical `u64` producer call in `blocks`.
-(def xa-word-u64-peel-prod-p (vname valtbl blocks)
+(def- xa-word-u64-peel-prod-p (vname valtbl blocks)
   (let ((ve (xa-air-v-val-entry vname valtbl)))
     (if (or (null ve) (not (numberp (nth 3 ve))) (not (numberp (nth 4 ve)))
             (fx< (nth 3 ve) 0) (fx< (nth 4 ve) 0))
@@ -2007,7 +2007,7 @@
                    (xa-str-in cn "rt_b_bytes_u64_at" "rt_b_u8_vec_u64_at" "rt_b_slice_u64_at" "rt_b_f64_to_bits"))))))))
 
 ;; Pick a collision-free clone suffix `_u<k>` disjoint from all names in `valtbl` and `blkidx`.
-(def xa-word-u64-peel-sfx (k valtbl blkidx)
+(def- xa-word-u64-peel-sfx (k valtbl blkidx)
   (let ((s (cat "_u" (number-to-string k))))
     (if (and (xa-word-u64-peel-sfx-free-p (map-keys valtbl) s)
              (xa-word-u64-peel-sfx-free-p (map-keys blkidx) s))
@@ -2024,11 +2024,11 @@
     (t (xa-word-u64-peel-sfx-free-p (cdr ks) s))))
 
 ;; Add renamed block parameters to `vmap`.
-(def xa-word-u64-peel-add-ps (ps sfx vmap)
+(def- xa-word-u64-peel-add-ps (ps sfx vmap)
   (if (null ps) vmap (xa-word-u64-peel-add-ps (cdr ps) sfx (xa-sb-put (nth 0 (car ps)) (cat (nth 0 (car ps)) sfx) vmap))))
 
 ;; Add renamed instruction destinations in `insts[i..n-1]` to `vmap`.
-(def xa-word-u64-peel-add-is (insts i n sfx vmap)
+(def- xa-word-u64-peel-add-is (insts i n sfx vmap)
   (if (fx>= i n)
     vmap
     (xa-word-u64-peel-add-is insts (fx+ i 1) n sfx
@@ -2065,7 +2065,7 @@
     (list 'blk-ref (if (null nt) tn nt) na)))
 
 ;; Rename operand list `ops` through `bmap` and `vmap` (`full-p` = clone; nil = redirect `e-name` only).
-(def xa-word-u64-peel-ops (ops bmap vmap e-name full-p acc)
+(def- xa-word-u64-peel-ops (ops bmap vmap e-name full-p acc)
   (if (null ops)
     (reverse acc)
     (let ((o (car ops)))
@@ -2082,7 +2082,7 @@
         (t (xa-word-u64-peel-ops (cdr ops) bmap vmap e-name full-p (cons o acc)))))))
 
 ;; Clone block parameter list `ps` through `vmap`.
-(def xa-word-u64-peel-ps (ps vmap acc)
+(def- xa-word-u64-peel-ps (ps vmap acc)
   (if (null ps)
     (reverse acc)
     (let* ((p (car ps)) (nv (xa-sb-get-val (nth 0 p) vmap)))
@@ -2090,7 +2090,7 @@
         (cons (list (if (null nv) (nth 0 p) nv) (nth 1 p) (xa-word-u64-peel-facts (nth 2 p) vmap nil)) acc)))))
 
 ;; Clone instruction vector `insts[i..n-1]` through `bmap` and `vmap`, returning an instruction list.
-(def xa-word-u64-peel-is (insts i n bmap vmap acc)
+(def- xa-word-u64-peel-is (insts i n bmap vmap acc)
   (if (fx>= i n)
     (reverse acc)
     (let* ((ins (vec-ref insts i))

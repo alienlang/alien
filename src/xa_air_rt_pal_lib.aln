@@ -661,7 +661,7 @@
 (def xa-air-rt-target-alienos-p (target) (not (null (xa-air-rt-in-list-p "alienos" (xa-air-rt-target-chain target)))))
 
 ;; Return the canonical 13-symbol AlienOS PAL import list (Section 2.3 v5.1).
-(def xa-air-rt-pal-alienos-import-names ()
+(def- xa-air-rt-pal-alienos-import-names ()
   '("alienos_pal_mmap" "alienos_pal_munmap" "alienos_pal_mprotect"
     "alienos_pal_clock_ns" "alienos_pal_realtime_ns"
     "alienos_pal_getrandom" "alienos_pal_write"

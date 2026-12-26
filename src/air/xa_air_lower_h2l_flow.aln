@@ -434,7 +434,7 @@
       (xa-air-h2l-fp-mark-edge-args (cdr args) (if (pairp qs) (cdr qs) nil) b subst def-blk conv
         (if keep must-box (xa-air-h2l-mark-vars-stk (list a) subst must-box))))))
 ;; Mark terminator operands as `must-box` (see `xa-air-h2l-fp-mark-edge-args` for edges into unboxed f64 params).
-(def xa-air-h2l-fp-mark-term (ops b subst def-blk conv bpm must-box)
+(def- xa-air-h2l-fp-mark-term (ops b subst def-blk conv bpm must-box)
   (if (null ops)
     must-box
     (let ((o (car ops)))
@@ -1016,12 +1016,12 @@
         (if (or (null bm) (fx= (map-len bm) 0)) mat (xa-sb-put (xa-air-blk-name blk) (map-keys bm) mat))
         (if (and ret1 (xa-sb-has-p rv cands)) (xa-sb-put (xa-air-blk-name blk) rv r1) r1) df-set))))
 ;; Add every candidate some exit block re-boxes to the set `acc` (those parameters carry a memo).
-(def xa-air-h2l-fp-mat-cands (ks mat acc)
+(def- xa-air-h2l-fp-mat-cands (ks mat acc)
   (if (null ks)
     acc
     (xa-air-h2l-fp-mat-cands (cdr ks) mat (xa-air-l-rcc-name-set (xa-sb-get-val (car ks) mat) acc))))
 ;; Candidates that are neither bad nor (transitively) passed to a dropped candidate parameter.
-(def xa-air-h2l-fp-keep (names bad deps acc)
+(def- xa-air-h2l-fp-keep (names bad deps acc)
   (if (null names)
     acc
     (xa-air-h2l-fp-keep (cdr names) bad deps
@@ -1038,11 +1038,11 @@
 (def- xa-air-h2l-fp-all-in-p (xs m)
   (cond ((null xs) t) ((xa-sb-has-p (car xs) m) (xa-air-h2l-fp-all-in-p (cdr xs) m)) (t nil)))
 ;; Iterate `xa-air-h2l-fp-prune` to its fixpoint (each pass removes at least one name, so it terminates).
-(def xa-air-h2l-fp-prune-fix (deps keep)
+(def- xa-air-h2l-fp-prune-fix (deps keep)
   (let ((r (xa-air-h2l-fp-prune (map-keys keep) deps keep nil)))
     (if (cdr r) (xa-air-h2l-fp-prune-fix deps (car r)) (car r))))
 ;; Selected parameters that need a memo: those returned by a `ret`, and (transitively) those passed to one that does.
-(def xa-air-h2l-fp-memo-fix (names deps keep memo)
+(def- xa-air-h2l-fp-memo-fix (names deps keep memo)
   (let ((r (xa-air-h2l-fp-memo-pass names deps keep memo nil)))
     (if (cdr r) (xa-air-h2l-fp-memo-fix names deps keep (car r)) (car r))))
 ;; One propagation pass of `xa-air-h2l-fp-memo-fix`; returns `(memo . changed)`.
@@ -1057,7 +1057,7 @@
 (def xa-air-h2l-fp-any-in-p (xs m)
   (cond ((null xs) nil) ((xa-sb-has-p (car xs) m) t) (t (xa-air-h2l-fp-any-in-p (cdr xs) m))))
 ;; Kept members of a candidate set.
-(def xa-air-h2l-fp-only-kept (names keep acc)
+(def- xa-air-h2l-fp-only-kept (names keep acc)
   (if (null names)
     acc
     (xa-air-h2l-fp-only-kept (cdr names) keep (if (xa-sb-has-p (car names) keep) (xa-sb-put (car names) t acc) acc))))

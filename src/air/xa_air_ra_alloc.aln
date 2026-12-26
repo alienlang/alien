@@ -445,7 +445,7 @@
 
 ;; Extends a clobber structure with the soft fixed-operand map built from the interval walk's soft uses `soft-l`
 ;; (element 3; unchanged when there is none).
-(def xa-air-ra-clob-map-with-soft (clob-map soft-l)
+(def- xa-air-ra-clob-map-with-soft (clob-map soft-l)
   (if (null soft-l)
     clob-map
     (vec (vec-ref clob-map 0) (vec-ref clob-map 1) (vec-ref clob-map 2) (xa-air-ra-soft-group soft-l (map)))))
@@ -604,7 +604,7 @@
     (t (xa-air-ra-lx-conflict (cdr occ) rs s first))))
 
 ;; Occupancy list without the entry `ent` (identity), reversed.
-(def xa-air-ra-occ-drop (occ ent acc)
+(def- xa-air-ra-occ-drop (occ ent acc)
   (cond
     ((null occ) acc)
     ((eq (car occ) ent) (xa-air-ra-occ-drop (cdr occ) ent acc))

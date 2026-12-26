@@ -2279,7 +2279,7 @@
 ;; Fail-closed: returns `t` unless either no unboxed-vector family exists in `allb` (`bits 4..64 == 0`), OR no
 ;; closure/indirect-call runtime is reachable (`not clo-p`) AND at least one explicit `(with-arena ...)` form is
 ;; visible whose transitive direct-call closure reaches zero unboxed-vector allocators.
-(def xa-air-rt-cmod-arena-slabs-p (cmod allb clo-p)
+(def- xa-air-rt-cmod-arena-slabs-p (cmod allb clo-p)
   (cond
     ((fx= (fxand allb 124) 0) nil)
     ((or clo-p (null cmod) (null (xa-cmod-xcmfuns cmod))) t)
@@ -2293,14 +2293,14 @@
 ;;; Wasm32 Backward Delta-Worklist Liveness & Forward Delta-Removal Ssync Helpers
 
 ;; Record predecessor `bi` into `!map` `preds` for every successor `s` in `succs`.
-(def xa-be-wasm-live-add-preds (succs bi (preds !map)) -> !map
+(def- xa-be-wasm-live-add-preds (succs bi (preds !map)) -> !map
   (if (null succs)
     preds
     (let ((s (car succs)))
       (xa-be-wasm-live-add-preds (cdr succs) bi (put preds s (cons bi (get preds s)))))))
 
 ;; Propagate newly-live keys `ks` into predecessor block's `cur` set (filtering `kill`), returning `nil` if unchanged else `(cons cur1 added)`.
-(def xa-be-wasm-live-prop-keys (ks kill cur added)
+(def- xa-be-wasm-live-prop-keys (ks kill cur added)
   (if (null ks)
     (if (null added) nil (cons cur added))
     (let ((k (car ks)))
@@ -2321,7 +2321,7 @@
         (xa-be-wasm-live-wl-p (cdr ps) ks (cons (cons p (cdr pr)) wl) infos preds (put li p (car pr)))))))
 
 ;; Backward delta-worklist liveness solver (`!map` `li`): each `(edge, live-var)` pair is tested at most once -> O(E * V_live).
-(def xa-be-wasm-live-wl (wl infos preds (li !map)) -> !map
+(def- xa-be-wasm-live-wl (wl infos preds (li !map)) -> !map
   (if (null wl)
     li
     (let* ((it (car wl)) (s (car it)) (ps (get preds s)))
@@ -2344,7 +2344,7 @@
       (xa-be-wasm-live-init infos livein (fx+ i 1) n preds1 li1 wl1))))
 
 ;; Intersect `cur-in` with `out` on Visit-1 arrival, returning `nil` when trivially unchanged else `(list new-in new-rem changed-p mops1)`.
-(def xa-be-wasm-ssync-meet-rem (cur-in out vis-v-p rem-v (mops i64))
+(def- xa-be-wasm-ssync-meet-rem (cur-in out vis-v-p rem-v (mops i64))
   (let ((n (map-len cur-in)))
     (cond
       ((or (eq cur-in out) (fx= n 0)) nil)
@@ -2363,7 +2363,7 @@
          (list (car res) (cdr res) (not (fx= (map-len (car res)) n)) (fx+ mops n)))))))
 
 ;; Remove delta names `orem` from `cur-in`, returning `(list new-in new-rem changed-p mops1)`.
-(def xa-be-wasm-ssync-del-rem (orem cur-in rem-v vis-v-p chg (mops i64))
+(def- xa-be-wasm-ssync-del-rem (orem cur-in rem-v vis-v-p chg (mops i64))
   (if (null orem)
     (list cur-in rem-v chg mops)
     (let ((k (car orem)) (m1 (fx+ mops 1)))
@@ -2372,7 +2372,7 @@
         (xa-be-wasm-ssync-del-rem (cdr orem) cur-in rem-v vis-v-p chg m1)))))
 
 ;; Apply incoming removal delta `rlist` to `cur-out` against `gen-u = f_u({})`, returning `(list new-out orem mops1)`.
-(def xa-be-wasm-ssync-apply-rem (rlist cur-out gen-u orem (mops i64))
+(def- xa-be-wasm-ssync-apply-rem (rlist cur-out gen-u orem (mops i64))
   (if (null rlist)
     (list cur-out orem mops)
     (let ((k (car rlist)) (m1 (fx+ mops 1)))
@@ -2431,7 +2431,7 @@
 ;; Forward delta-removal worklist solver for shadow-slot sync analysis: graph-propagation work is O((V + E) * S)
 ;; via linear `!map`s, separate from the at-most-twice-per-block O(I * S) instruction-transfer and recording passes.
 ;; Returns `(list outs ins visits eops mops)`.
-(def xa-be-wasm-ssync-wl (wlf wlb (in-wl !map) blks infos bparams across slots (outs !map) (ins !map) (rems !map) (gens !map) fn-cmp (visits i64) (eops i64) (mops i64))
+(def- xa-be-wasm-ssync-wl (wlf wlb (in-wl !map) blks infos bparams across slots (outs !map) (ins !map) (rems !map) (gens !map) fn-cmp (visits i64) (eops i64) (mops i64))
   (cond
     ((null wlf)
      (if (null wlb)
