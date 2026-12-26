@@ -110,7 +110,7 @@
 
 - **Zero heap allocation, zero locks, zero syscalls on the audio thread**: every kernel operates on a single caller-provided, 128-byte aligned, prefaulted slab (`slab_bytes`, `slab_align`). Verified under Linux `LD_PRELOAD` RT interposer ([`ext/audio_rt/linux/adsp_rt_interpose.c`](../ext/audio_rt/linux/adsp_rt_interpose.c)), Valgrind memcheck, trap-mode UBSan, ASan+UBSan, and TSan.
 - **Static bounds, alignment, recurrence guards, and work ceilings**: [`audio_rt.bounds`](../lib/audio_rt/bounds.aln), [`audio_rt.check`](../lib/audio_rt/check.aln), [`audio_rt.guards`](../lib/audio_rt/guards.aln), and [`audio_rt.work`](../lib/audio_rt/work.aln) prove every memory access in bounds, every cyclic float state guarded and denormal-flushed, and every callback strictly bounded by `W_max` IR ops.
-- **Lean 4 formal verification (`make verify-audio-rt`)**: 251 verified Lean 4 theorems (0 `sorry`, 0
+- **Lean 4 formal verification (`make verify-audio-rt`)**: 256 verified Lean 4 theorems (0 `sorry`, 0
   `sorryAx`). They are not all about code that ships: the per-kernel certificates cover six DSP kernels, and the others
   cover shared, reference and design models. They are in
   [`bench/verify/audio_rt/AdspCertificates.lean`](../bench/verify/audio_rt/AdspCertificates.lean) (151
@@ -128,7 +128,9 @@
   [`bench/verify/audio_rt/AdspPhase3.lean`](../bench/verify/audio_rt/AdspPhase3.lean) (31 frozen-contract
   Init-only proofs covering `int8` `KConst` packing/unpacking, RNNoise tensor and `eBands` bounds, Opus framing
   and range-coder rules, Win64 COFF prologue and auditor rules, plugin and worklet event rules, and synthesizer
-  bounds). The last three files are handwritten models that use no shipped code. The reference suites under
+  bounds). The last three files are handwritten models that use no shipped code.
+  [`NativePlanProofs.lean`](../bench/verify/audio_rt/NativePlanProofs.lean) is not: its 5 claims are proved over the
+  clock and drift functions that the Audio Unit and Android shims call. The reference suites under
   [`tests/audio_rt/`](../tests/audio_rt/) check the same ground on the shipped code.
 - **Decoded object auditors**: every emitted x86-64 ELF64, AArch64 ELF64/Mach-O, and `wasm32` binary is decoded and checked fail-closed against a closed opcode allowlist, ABI frame/register invariants (`MXCSR = 0x1F80` + `vzeroupper` + zero red-zone on x86-64; `x18` untouched + `x29` frame records intact on AArch64), and slab/relocation bounds before bytes are returned.
 
@@ -263,7 +265,7 @@ build/alien-run --lib-dir lib examples/audio_rt/emit_kernel.aln --kernel w6_comp
 # Pure dependency-light audio_rt suites (38 suites, --strict-types --caps none -O2)
 build/alien-run --lib-dir lib tests/run_pkg_test.aln audio_rt
 
-# Full audio_rt runner (70 suites: 38 pure and 32 effectful + 251-theorem Lean 4 gate; pass --fast to skip long parity runs)
+# Full audio_rt runner (70 suites: 38 pure and 32 effectful + 256-theorem Lean 4 gate; pass --fast to skip long parity runs)
 make test-audio-rt
 
 # Lean 4 certificate and helper proof gate only (fails closed without lean)

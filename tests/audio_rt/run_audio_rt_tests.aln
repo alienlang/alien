@@ -11,7 +11,8 @@
 ;;; --require-lean fails closed without it) `run_verify.aln --verify-acr-file` must accept a private snapshot of the
 ;;; compared bytes with every theorem audited, and reject an injected `sorry`, a dropped axiom report, and a broken
 ;;; proof (a Lean error, exit 1) for exactly those reasons. --lean-only also runs the source faults of
-;;; lib/audio_rt/voice_alloc.aln (bench/verify/audio_rt/test-voice-alloc-mutants.aln).
+;;; lib/audio_rt/voice_alloc.aln (bench/verify/audio_rt/test-voice-alloc-mutants.aln), and checks the proofs over the
+;;; native shims' clock and drift steps with their own faults (bench/verify/app_bind/check-native-plan-extraction.aln).
 
 (import cli :as cli)
 (import result :as res)
@@ -893,6 +894,19 @@
     (print (s/rstrip-nl (at r 1)))
     (if (fx= (at r 0) 0) t (gate-fail (cat "voice allocator mutants: exit " (str (at r 0)) "\n" (at r 2))))))
 
+;; Verify the proofs over the native shims' clock and drift steps, compare them with a fresh extraction, and run their source faults.
+(def- gate-native-plan ((root str) (lean-bin str)) -> bool (!io !exec !fs-ro)
+  (let* ((gate "bench/verify/app_bind/check-native-plan-extraction.aln")
+         (r0 (native-step root (list "build/alien-run" "--lib-dir" "lib" "bench/verify/run_verify.aln" "--verify-acr-file" "bench/verify/audio_rt/NativePlanProofs.lean")))
+         (libs (list "build/alien-run" "--lib-dir" "lib" "--lib-dir" "bench/verify" gate)))
+    (and r0 (native-step root (append libs (list "--check")))
+         (native-step root (append libs (list "--mutants" "--lean" lean-bin "--jobs" (sh/getenv-or "MUTANT_JOBS" "4")))))))
+;; Run one of its commands and print what it says.
+(def- native-step ((root str) (argv (list str))) -> bool (!io !exec !fs-ro)
+  (let ((r (sh/exec-in-dir root nil argv "")))
+    (print (s/rstrip-nl (at r 1)))
+    (if (fx= (at r 0) 0) t (gate-fail (cat "native plan proofs: exit " (str (at r 0)) "\n" (at r 2))))))
+
 ;; Run the Lean gate; returns 1 when the proofs ran, 0 when they were skipped, -1 on failure.
 (def- run-gate ((root str) (require-lean bool) (fast-only bool) (mutants bool)) -> i64 (!io !fs !fs-ro !exec !try)
   (let ((model (read-opt root (cert/cert-model-path)))
@@ -932,7 +946,7 @@
                  (gate-phase2-lean root lean-bin p2)
                  (gate-phase3-lean root lean-bin p3)
                  (gate-emit-lean root lean-bin model)
-                 (or (not mutants) (gate-helpers-mutants root lean-bin))) 1)
+                 (or (not mutants) (and (gate-helpers-mutants root lean-bin) (gate-native-plan root lean-bin)))) 1)
            (t -1)))))))
 
 ;; Run the manifest check, the suites (unless lean-only) and the Lean gate; returns the exit code.

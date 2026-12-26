@@ -4448,7 +4448,7 @@ VERIFY_DOMAIN_FILES := bench/verify/web/AlienWebSafety.lean bench/verify/web/Ali
 	bench/verify/db/AlienDbSafety.lean bench/verify/db/AlienDbExtractedProof.lean \
 	bench/verify/db_mobile/DbMobileExtractedProof.lean bench/verify/db_mobile/DbMobileProofs.lean bench/verify/media/MediaProofs.lean \
 	bench/verify/dw/DwOptProofs.lean bench/verify/playground/PlaygroundGuardProofs.lean \
-	bench/verify/playground/WhGuardBudgetProofs.lean \
+	bench/verify/playground/WhGuardBudgetProofs.lean bench/verify/audio_rt/NativePlanProofs.lean \
 	bench/verify/browser/verify_sec_theorems.lean lib/touch/verify_touch_theorems.lean \
 	bench/verify/touch/TouchExtractedProof.lean bench/verify/touch_kit/TouchKitExtractedProof.lean \
 	bench/verify/contracts/contracts_demo.lean

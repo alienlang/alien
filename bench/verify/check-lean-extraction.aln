@@ -625,7 +625,14 @@
       (list "bench/verify/playground/WhGuardBudgetProofs.lean")
       (append (bind-gate-paths) (list "examples/alienpic/playground/wh_guard.aln"))
       (list "bench/verify/playground/WhGuardBudgetProofs.lean")
-      "./bench/verify/app_bind/check-app-bind-extraction.aln --suite playground-guard --update")))
+      "./bench/verify/app_bind/check-app-bind-extraction.aln --suite playground-guard --update")
+    (script-entry "audio-native-plan" "bench/verify/app_bind/check-native-plan-extraction.aln" (list "--check")
+      (list "bench/verify/audio_rt/NativePlanProofs.lean")
+      (list "bench/verify/app_bind/bind_lint.aln" "bench/verify/app_bind/bind_gate.aln"
+            "ext/audio_rt/native/adsp_plugin_leaf_s.aln" "ext/audio_rt/native/adsp_shim_leaf_s.aln"
+            "ext/audio_rt/apple/adsp_auv3_render_c.c" "ext/audio_rt/android/adsp_aaudio_duplex.c")
+      (list "bench/verify/audio_rt/NativePlanProofs.lean")
+      "./bench/verify/app_bind/check-native-plan-extraction.aln --update")))
 
 ;; True when p is either the nested or flat AlienNet freestanding module path.
 (def- os-net-fs-dual-path-p ((p str)) -> bool

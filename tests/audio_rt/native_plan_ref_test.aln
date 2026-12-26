@@ -1,7 +1,7 @@
 ;;; tests/audio_rt/native_plan_ref_test.aln -- Builds the shims' Alien-S leaves for the host and runs native_plan_driver.aln on them
 ;;; Run with: build/alien --lib-dir lib --lib-dir tests/audio_rt --file tests/audio_rt/native_plan_ref_test.aln --run main -O2
-;;; Queue plans, capture drift and host clock steps are compared with whole-number references. Needs a host C compiler as linker and ar;
-;;; prints [SKIP] without them. Prints 0 on pass.
+;;; Queue plans, capture drift, host clock steps and channel copies are compared with whole-number references, and the queue once more in the
+;;; form that Windows builds take from the header. Needs a host C compiler and ar; prints [SKIP] without them. Prints 0 on pass.
 
 (import sh :as sh)
 (import str :as s)
@@ -11,18 +11,33 @@
   (let ((h (s/trim (at (sh/exec-cmd (list "uname" "-sm") "") 1))))
     (cond ((equal h "Linux x86_64") "x86-64-linux") ((equal h "Linux aarch64") "aarch64-linux") ((equal h "Darwin arm64") "aarch64-apple-darwin") (t ""))))
 ;; Runs a command, with its output on the error stream when it fails.
-(def- ok ((cmd (list str))) -> bool (!io !exec) (let ((r (sh/exec-cmd cmd ""))) (or (fx= (at r 0) 0) (progn (print-err (cat "[FAIL] native_plan_ref_test: " (at r 1) (at r 2))) nil))))
+(def- ok ((cmd (list str))) -> bool (!io !exec) (let ((r (sh/exec-cmd cmd ""))) (or (fx= (at r 0) 0) (progn (print-err (cat "[INVALID] native_plan_ref_test: does not build: " (at r 1) (at r 2))) nil))))
 (def- leaf ((root str) (dir str) (tgt str) (src str) (out str)) -> bool (!io !exec)
   (ok (list (sh/path-join root "build/alien") "--alien-s" "--hidden" "-O2" "--verify-ir" "--allow-fp-simd" "--target" tgt "--file" (sh/path-join root src) "--out-obj" (sh/path-join dir out))))
-(def- run-in ((root str) (tgt str) (dir str)) -> i64 (!io !exec)
-  (let ((bin (sh/path-join dir "plan")))
-    (if (and (leaf root dir tgt "lib/audio_rt/adsp_native_leaf_s.aln" "a.o") (leaf root dir tgt "ext/audio_rt/native/adsp_shim_leaf_s.aln" "b.o") (leaf root dir tgt "ext/audio_rt/native/adsp_plugin_leaf_s.aln" "c.o")
-             (ok (list "ar" "rcs" (sh/path-join dir "libleaves.a") (sh/path-join dir "a.o") (sh/path-join dir "b.o") (sh/path-join dir "c.o")))
-             (ok (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib") "-O2" "--strict-types" "--caps" "ffi,io" "--file" (sh/path-join root "tests/audio_rt/native_plan_driver.aln") "--link-exe" bin "--link-dir" dir "--link-lib" "leaves")))
-      (let ((r (sh/exec-cmd (list bin) ""))) (if (equal (s/trim (at r 1)) "0") 0 (progn (print-err (cat "[FAIL] native_plan_driver: group " (at r 1) (at r 2))) 1)))
-      1)))
+;; The queue functions that Windows builds take from the header, compiled for the host under the names of the leaves.
+(def- windows-queue () -> str
+  (cat "#define _WIN32 1\n#define adsp_s_fifo_init w32_fifo_init\n#define adsp_s_fifo_plan w32_fifo_plan\n#include \"adsp_native_leaf_s.h\"\n#undef adsp_s_fifo_init\n#undef adsp_s_fifo_plan\n"
+       "int64_t adsp_s_fifo_init(uint8_t *f, int64_t n, int64_t b, int64_t cap, int64_t ch) { return w32_fifo_init(f, n, b, cap, ch); }\n"
+       "int64_t adsp_s_fifo_plan(const uint8_t *f, int64_t n, int64_t w, int64_t r, int64_t p, int64_t *o) { return w32_fifo_plan(f, n, w, r, p, o); }\n"))
+;; Links the driver with the archive of the given objects and runs it. A failed group prints its number and exits with it. Anything else, such as
+;; a crash, says nothing about the shims and is reported as invalid.
+(def- run-on ((root str) (dir str) (name str) (objs (list str))) -> i64 (!io !exec)
+  (let ((bin (sh/path-join dir (cat "plan_" name))))
+    (if (and (ok (append (list "ar" "rcs" (sh/path-join dir (cat "lib" name ".a"))) (in-dir dir objs)))
+             (ok (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib") "-O2" "--strict-types" "--caps" "ffi,io" "--file" (sh/path-join root "tests/audio_rt/native_plan_driver.aln") "--link-exe" bin "--link-dir" dir "--link-lib" name)))
+      (let* ((r (sh/exec-cmd (list bin) "")) (rc (at r 0)) (said (equal (at r 1) (cat (str rc) "\n"))))
+        (cond ((and said (fx= rc 0)) 0)
+              ((and said (fx>= rc 1) (fx<= rc 4)) (progn (print-err (cat "[FAIL] native_plan_driver (" name "): group " (str rc) " disagrees")) 1))
+              (t (progn (print-err (cat "[INVALID] native_plan_driver (" name "): exit status " (str rc) ", output " (format-sexp (at r 1)) " " (at r 2))) 2))))
+      2)))
+(def- in-dir ((dir str) (names (list str))) -> (list str) (if (null names) nil (cons (sh/path-join dir (car names)) (in-dir dir (cdr names)))))
+(def- run-in ((root str) (tgt str) (dir str)) -> i64 (!io !fs !exec)
+  (if (and (leaf root dir tgt "lib/audio_rt/adsp_native_leaf_s.aln" "a.o") (leaf root dir tgt "ext/audio_rt/native/adsp_shim_leaf_s.aln" "b.o") (leaf root dir tgt "ext/audio_rt/native/adsp_plugin_leaf_s.aln" "c.o")
+           (progn (write-file (sh/path-join dir "w.c") (windows-queue)) (ok (list "cc" "-std=gnu11" "-O2" "-Wall" "-Werror" "-Wno-unused-function" "-I" (sh/path-join root "ext/audio_rt/native") "-c" (sh/path-join dir "w.c") "-o" (sh/path-join dir "w.o")))))
+    (let ((native (run-on root dir "leaves" (list "a.o" "b.o" "c.o")))) (if (fx= native 0) (run-on root dir "windows" (list "w.o" "b.o" "c.o")) native))
+    2))
 
-;; Entry point: 0 on pass.
+;; Entry point: 0 on pass, 1 when a group disagrees, 2 when there is no answer.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
   (let ((tgt (target)))
     (if (or (equal tgt "") (null (find-tool "cc")) (null (find-tool "ar"))) (progn (print "[SKIP] native_plan_ref_test: no host linker") 0)
