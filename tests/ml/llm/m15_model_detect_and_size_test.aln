@@ -1694,7 +1694,7 @@
                    (:fail "exceeds per-file ceiling"))
         (:root-bin (list (cons "ext/ml/sub/r50_emit.aln" "(import r50_h :as h)\n(def main () -> str (cat \".version 8.0\\n.target sm_80\\n.entry k() {}\" (h/big)))\n")
                          (cons "ext/ml/sub/r50_h.aln" (cat "(module r50_h (export big) (def big () -> str \"" (s/repeat "x" 1100000) "\"))\n")))
-                   (:fail "oversized .aln module")))
+                   (:fail "oversized .aln/.als module")))
       (check-probes d "size-lex-r50: Sol H3 emit -> lib/wrap -> local_helper reachability charges local helper"
         (:root-bin (list (cons "ext/ml/sub/r50_e3.aln" "(import r50_wrap :as w)\n(def main () -> str (cat \".version 8.0\\n.target sm_80\\n.entry k() {}\" (w/go)))\n")
                          (cons "lib/r50_wrap.aln" "(module r50_wrap (export go) (import r50_loc :as l) (def go () -> str (l/big)))\n")
@@ -1727,7 +1727,7 @@
       (check-probes d "size-lex-r51: Sol R50 H1 oversized >1 MiB import with no PTX seed fails closed"
         (:root-bin (list (cons "ext/ml/sub/r51_e1.aln" "(import r51_bh :as b)\n(def main () -> str (b/emit))\n")
                          (cons "ext/ml/sub/r51_bh.aln" (cat "(module r51_bh (export emit) (def emit () -> str (cat \".ver\" ; c\n \"sion 8.0\\n.tar\" ; c\n \"get sm_80\\n.en\" ; c\n \"try k() {}\" \"" (s/repeat "x" 1100000) "\")))\n")))
-                   (:fail "oversized .aln module")))
+                   (:fail "oversized .aln/.als module")))
       (check-probes d "size-lex-r51: Sol R50 H2 conditional number-only & mixed #line preserve prior __FILE__"
         ("sub/r51_lnum.c" (cat "#line 1 \".version 8.0\\n.target sm_80\\n.entry k() {}\\n\"\n#ifdef A\n#define N 10\n#else\n#define N 20\n#endif\n#line N\nconst char *p = __FILE__ \"" p132 "\";\n") f-ptx?)
         ("sub/r51_lmix.c" (cat "#line 1 \".version 8.0\\n.target sm_80\\n.entry k() {}\\n\"\n#ifdef A\n#define L 10 \"safe.c\"\n#else\n#define L 20\n#endif\n#line L\nconst char *p = __FILE__ \"" p132 "\";\n") f-ptx?))
