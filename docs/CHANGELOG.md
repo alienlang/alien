@@ -153,6 +153,12 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   reference embeddings. The gate is stricter: nonfinite embeddings, failed items, wrong embeddings in the three-slot
   test and references that don't have length 1 now fail it, and a bad BF16 reference can no longer lower the limit for
   BF16 embeddings below 0.99. Cosines use float64 instead of float32, which can matter very close to a limit.
+- The [AlienVLM Gate N parity comparator](ml-vlm.md#gate-n-numerical-parity-comparator-against-huggingface)
+  now runs in Alien, and `verify_parity.py` shrank from `198` to `131` lines as the PyTorch reference
+  worker. Alien generates the same RGB fixtures byte for byte, runs each step under a time limit, and
+  checks every threshold with compensated summation and a `1e-12` margin on each float limit, so it
+  can't pass an input NumPy rejects. Its GPU-free suite pins the boundary vectors and the worker faults.
+
 - AlienOS retired four assembly files. The embedded audit's result record is now Typed Alien-S static data
   (`examples/alien_os/embedded/freestanding/result.als`), checked by strict MIR and object verification on x86-64 and
   AArch64, and `.aln` emitters build the `boot_x64` user entry, fault probes and `boot_probe` entry. Program headers

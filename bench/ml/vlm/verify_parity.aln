@@ -1,0 +1,192 @@
+#!/usr/bin/env alien-run
+;;; bench/ml/vlm/verify_parity.aln -- Gate N parity comparator: AlienVLM against HuggingFace.
+;;; Alien writes the fixtures, runs the parity binary and the thin PyTorch worker, and checks
+;;; every threshold in verify_parity_core.aln. Steps run under GNU timeout with output in files,
+;;; stdout carries only the verdict, and the exit status decides.
+;;; Usage: build/alien-run --lib-dir lib --lib-dir bench/ml/vlm bench/ml/vlm/verify_parity.aln --help
+(import verify_parity_core :as core)
+(import run_a100_abba_core :as abba)
+(import result :as res)
+(import result_io :as rio)
+(import sh :as sh)
+
+(type StrList (list str))
+(type Files (map str str))
+
+;; Unwrap a core result at this one coarse boundary, turning its message into the run's failure.
+(def- (need a) ((r (res/Result a str))) -> a
+  (match r ((res/Ok v) v) ((res/Err e) (error e))))
+
+;; Write text exactly, failing on a stdout error this process can observe.
+(def- say ((text str)) -> bool (!io !try)
+  (if (or (equal text "")
+          (res/result-unwrap-or (rio/try-result (lambda () -> bool (write-stdout text))) nil))
+    t
+    (error "cannot write to standard output")))
+
+;; Resolve a program given as a path or a bare name, or fail before any step runs.
+(def- program ((option str) (name str)) -> str (!fs-ro !exec)
+  (let ((file
+          (cond
+            ((fx< (string-find name "/" 0) 0) (sh/which name))
+            ((and (sh/file-p name) (sh/exec-p name)) name)
+            (t nil))))
+    (if (null file) (error (cat option " is no executable file: " (abba/excerpt name))) file)))
+
+;; Delete the files a stage must write, failing if one survives, so nothing planted can stand in.
+(def- clear-outputs ((dir str) (names StrList)) -> bool !fs
+  (or (null names)
+      (let ((path (cat dir "/" (car names))))
+        (sys-unlink path)
+        (if (or (sh/exists-p path) (sh/symlink-p path))
+          (error (cat "cannot clear " (car names) " before its stage")))
+        (clear-outputs dir (cdr names)))))
+
+;; Start the Python worker, checked up front; env walks PATH in order for a bare name. The check has the time limit
+;; of a stage, and no pipe that a child of the interpreter could hold open.
+(def- py-argv ((p core/Plan)) -> StrList (!fs-ro !exec)
+  (let ((name (core/plan-py p)))
+    (if (fx< (string-find name "/" 0) 0)
+      (let ((r (sh/exec-timeout (core/plan-timeout-sec p) nil (list "/bin/sh" "-c" "exec \"$@\" >/dev/null 2>&1" "sh" "/usr/bin/env" "--" name "-c" "pass") "")))
+        (if (fx= (at r 0) 0)
+          (list "/usr/bin/env" "--" name (core/plan-script p))
+          (error (cat "--py-bin did not start: " (abba/excerpt name) " (status " (str (at r 0)) ")"))))
+      (list (program "--py-bin" name) (core/plan-script p)))))
+
+;; Read a file a step should have written, refusing a symlink as firmly as a missing file.
+(def- read-step-file ((dir str) (name str)) -> str (!fs-ro !try)
+  (let ((path (cat dir "/" name)))
+    (if (or (sh/symlink-p path) (not (sh/file-p path)))
+      (error (cat "[FAIL] Gate N: missing " name))
+      (match (rio/try-read-file path)
+        ((res/Ok s) s)
+        ((res/Err _e) (error (cat "[FAIL] Gate N: cannot read " name)))))))
+
+;; Write one fixture into the temporary directory.
+(def- write-fixture ((dir str) (name str) (data str)) -> bool !fs
+  (if (write-file (cat dir "/" name) data) t (error (cat "cannot write fixture " name))))
+
+;; Send one captured stream to stderr, prefixed, or do nothing when the worker said nothing.
+(def- diagnostics ((step str) (text str)) -> bool !io
+  (if (equal text "") t (progn (print-err (abba/trim (core/worker-output step text))) t)))
+
+;; Keep a stage's outputs in memory, each regular and a whole number of 32-bit values.
+(def- require-outputs ((dir str) (names StrList) (acc Files)) -> Files (!fs-ro !try)
+  (if (null names)
+    acc
+    (let ((bytes (read-step-file dir (car names))))
+      (if (fx< (core/elem-count bytes) 1)
+        (error (cat "[FAIL] Gate N: " (car names) " has an invalid 32-bit byte size")))
+      (require-outputs dir (cdr names) (put acc (car names) bytes)))))
+
+;; Bytes kept at a stage boundary.
+(def- kept ((files Files) (name str)) -> str
+  (map-get-or files name ""))
+
+;; An input still holds its written bytes; read-step-file refuses a symlink or FIFO first.
+(def- check-input ((dir str) (name str) (bytes str)) -> bool (!fs-ro !try)
+  (if (equal (read-step-file dir name) bytes) t (error (cat "[FAIL] Gate N: " name " changed during the run"))))
+
+;; Run one stage and keep its outputs. Files rather than pipes mean a descendant can't delay it.
+(def- run-step ((p core/Plan) (step str) (dir str) (outputs StrList) (argv StrList)) -> Files
+    (!io !fs !exec !try)
+  (clear-outputs dir outputs)
+  (let* ((out (cat dir "/" step ".out")) (err (cat dir "/" step ".err"))
+         (r (sh/exec-timeout (core/plan-timeout-sec p) nil
+              (append (list "/bin/sh" "-c" "o=$1; e=$2; shift 2; exec \"$@\" >\"$o\" 2>\"$e\"" "_" out err) argv)
+              ""))
+         (rc (at r 0)) (out-text (sh/read-file-or out "")) (err-text (sh/read-file-or err ""))
+         (why (abba/excerpt (if (equal (abba/trim err-text) "") out-text err-text))))
+    (cond
+      ((fx= rc 124) (error (cat "step " step " timed out after " (str (core/plan-timeout-sec p)) "s")))
+      ((not (fx= rc 0))
+       (error (cat "step " step " failed with status " (str rc) (if (equal why "") "" (cat ": " why)))))
+      (t (progn (diagnostics step out-text) (diagnostics step err-text) (require-outputs dir outputs (map)))))))
+
+;; Evaluate one SigLIP batch, print its line, then apply the threshold, as the Python did.
+(def- siglip-batch ((alien Files) (hf Files) (batch i64)) -> core/Tensor (!io !try)
+  (let* ((b (str batch))
+         (m (need (core/metrics (kept hf (cat "hf_siglip_b" b ".bin"))
+                                (kept alien (cat "alien_siglip_b" b ".bin"))
+                                (cat "SigLIP B=" b " count mismatch: ") " vs "))))
+    (say (core/siglip-line batch m))
+    (need (core/check-siglip batch m))
+    m))
+
+;; Judge every Qwen tensor and token stream from the bytes kept at each boundary.
+(def- qwen-eval ((alien Files) (hf Files)) -> core/Qwen (!io !try)
+  (let* ((r-lg (kept hf "hf_qwen448_logits.bin"))
+         (g-lg (kept alien "alien_qwen448_logits.bin"))
+         (q (core/make-qwen
+              (need (core/metrics (kept hf "hf_qwen448_vis.bin")
+                                  (kept alien "alien_qwen448_vis.bin") "448x448 vis size " " != "))
+              (need (core/metrics (kept hf "hf_qwen224x448_vis.bin")
+                                  (kept alien "alien_qwen224x448_vis.bin") "224x448 vis size " " != "))
+              (need (core/metrics r-lg g-lg "logits size " " != "))
+              (need (core/kl r-lg g-lg))
+              (need (core/token-metrics (kept hf "hf_qwen448_toks64.bin") (kept alien "alien_qwen448_toks64.bin")
+                                        (kept hf "hf_qwen448_tf_argmax.bin"))))))
+    (say (core/qwen-lines q))
+    (need (core/check-qwen q))
+    q))
+
+;; The whole comparison. Inputs are written once and checked once at the end (see docs/ml-vlm.md).
+(def- compare ((p core/Plan) (parity str) (hf StrList) (dir str)) -> bool (!io !fs !exec !try)
+  (let ((sig (core/gen-siglip-rgb-b16))
+        (q448 (core/gen-qwen-img448-rgb))
+        (q224 (core/gen-qwen-img224x448-rgb)))
+    (write-fixture dir "siglip_rgb_b16.bin" sig)
+    (let* ((alien (run-step p "siglip_alien" dir (list "alien_siglip_b1.bin" "alien_siglip_b16.bin")
+                            (list parity "siglip" (core/plan-siglip p) dir)))
+           (ref (run-step p "siglip_hf" dir (list "hf_siglip_b1.bin" "hf_siglip_b16.bin")
+                          (append hf (list "siglip" (core/plan-siglip p) dir)))))
+      (siglip-batch alien ref 1)
+      (siglip-batch alien ref 16))
+    (write-fixture dir "qwen_img448_rgb.bin" q448)
+    (write-fixture dir "qwen_img224x448_rgb.bin" q224)
+    (let* ((prep (run-step p "qwen_prep" dir (list "qwen_img448_ids.bin")
+                           (append hf (list "qwen-prep" (core/plan-qwen p) dir))))
+           (alien (run-step p "qwen_alien" dir
+                            (list "alien_qwen448_vis.bin" "alien_qwen224x448_vis.bin"
+                                  "alien_qwen448_logits.bin" "alien_qwen448_toks64.bin")
+                            (list parity "qwen" (core/plan-qwen p) dir)))
+           (gn (core/elem-count (kept alien "alien_qwen448_toks64.bin"))))
+      (if (or (fx< gn 1) (fx> gn 64))
+        (error (cat "[FAIL] Gate N: invalid got_toks shape (" (str (if (fx< gn 0) 0 gn)) ",)")))
+      (qwen-eval alien (run-step p "qwen_hf" dir
+                                 (list "hf_qwen448_vis.bin" "hf_qwen224x448_vis.bin"
+                                       "hf_qwen448_logits.bin" "hf_qwen448_toks64.bin"
+                                       "hf_qwen448_tf_argmax.bin")
+                                 (append hf (list "qwen-ref" (core/plan-qwen p) dir))))
+      (check-input dir "siglip_rgb_b16.bin" sig)
+      (check-input dir "qwen_img448_rgb.bin" q448)
+      (check-input dir "qwen_img224x448_rgb.bin" q224)
+      (check-input dir "qwen_img448_ids.bin" (kept prep "qwen_img448_ids.bin"))
+      (check-input dir "alien_qwen448_toks64.bin" (kept alien "alien_qwen448_toks64.bin")))))
+
+;; Check the programs up front, run in a temporary directory, then say PASS on stdout.
+(def- start ((p core/Plan)) -> i64 (!io !fs !exec !try)
+  (let ((parity (program "--parity-bin" (core/plan-parity p))) (hf (py-argv p)))
+    (if (not (sh/file-p (core/plan-script p)))
+      (error (cat "--hf-script is no readable file: " (abba/excerpt (core/plan-script p)))))
+    (sh/with-temp-dir "verify_parity"
+                      (lambda ((dir str)) -> bool (compare p parity hf dir)))
+    (say (core/pass-line))
+    0))
+
+;; Report one failure on stderr, keeping the original "[FAIL] Gate N:" wording unwrapped.
+(def- complain ((msg str) (status i64)) -> i64 !io
+  (let ((clean (abba/trim msg)))
+    (print-err (if (string-eq-at clean 0 "[FAIL] Gate N:") clean (cat "verify_parity.aln: " clean)))
+    status))
+
+;; Entry point: help, a bad command line, or the comparison with its failure caught once.
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (match (core/parse-args (cdr (sys-argv)))
+    ((core/Bad msg) (complain (cat msg "; see --help") 2))
+    ((core/Settings p) (reported (lambda () -> i64 (start p))))
+    ((core/Help) (reported (lambda () -> i64 (progn (say (core/help-text)) 0))))))
+
+;; Run work whose failure should read as one line on stderr, not a backtrace.
+(def- (reported !e) ((work (fn () i64 !e))) -> i64 (!io !try !e)
+  (match (rio/try-result work) ((res/Ok status) status) ((res/Err e) (complain e 1))))

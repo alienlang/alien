@@ -192,7 +192,8 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   ([`tests/ml/serve/bench_harness_test.aln`](../tests/ml/serve/bench_harness_test.aln)), the AlienEmbed
   deterministic corpus generator suite
   ([`tests/ml/embed/gen_corpora_test.aln`](../tests/ml/embed/gen_corpora_test.aln)), the
-  [AlienVLM and PyTorch ABBA runner suite](../tests/ml/vlm/run_a100_abba_test.aln), the Pillar 3
+  [AlienVLM and PyTorch ABBA runner suite](../tests/ml/vlm/run_a100_abba_test.aln), the
+  [AlienVLM Gate N numerical parity comparator suite](../tests/ml/vlm/verify_parity_test.aln), the Pillar 3
   long-prefix and multi-turn Radix KV benchmark suite
   ([`tests/ml/serve/bench_radix_multiturn_test.aln`](../tests/ml/serve/bench_radix_multiturn_test.aln)), the AlienServe-Scale
   TP=2 `ar_cutoff_bytes` calibration suite

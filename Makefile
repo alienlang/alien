@@ -1412,9 +1412,10 @@ test-ml-serve: build/alien build/alien-run build/alien-ir-verify $(ML_DLPACK_LIV
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir bench/ml/serve --lib-dir tests/ml/serve tests/ml/serve/bench_radix_multiturn_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); \
 	if [ -n "$(DARWIN_HOST)" ]; then \
-		echo "[SKIP] test-ml-serve: the ABBA benchmark runner of AlienVLM needs Linux"; \
+		echo "[SKIP] test-ml-serve: the ABBA benchmark runner and Gate N parity comparator of AlienVLM need Linux"; \
 	else \
 		PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir bench/ml/vlm --lib-dir tests/ml/vlm tests/ml/vlm/run_a100_abba_test.aln; \
+		PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir bench/ml/vlm --lib-dir tests/ml/vlm tests/ml/vlm/verify_parity_test.aln; \
 	fi
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir bench/ml/embed --lib-dir tests/ml/embed tests/ml/embed/bench_online_http_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); \
