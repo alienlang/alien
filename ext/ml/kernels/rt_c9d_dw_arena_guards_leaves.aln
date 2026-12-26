@@ -1,5 +1,5 @@
 ;;; ext/ml/kernels/rt_c9d_dw_arena_guards_leaves.aln -- Freestanding zero-UND Typed Alien-S C-ABI leaves for
-;;; ext/ml/dw_gpu/dw_arena_manifest.h (closed-form VRAM arena planner) and ext/ml/dw_gpu/dw_guards.h (admission guards).
+;;; ext/ml/dw_gpu/dw_guards.h (closed-form VRAM arena planner and admission guards).
 ;;;
 ;;; 8 hidden exports: c9d_validate_config, c9d_arena_plan, c9d_plan_equal, c9d_dense_hint, c9d_mask_valid_tail,
 ;;; c9d_sort_flags, c9d_scale_f32_ok, c9d_bf16_bits_ok. Every loop runs at most 25 times and no leaf allocates.

@@ -16,7 +16,7 @@ CFLAGS_C11 := -std=c11 -O2 -Wall -Wextra -Werror -pedantic -ffp-contract=off
 ALIEN_DEP := $(if $(findstring /,$(ALIEN)),$(ALIEN),$(or $(shell IFS=:; for d in $$PATH; do [ -z "$$d" ] && d=.; if [ -f "$$d/$(ALIEN)" ] && [ -x "$$d/$(ALIEN)" ]; then printf '%s' "$$d/$(ALIEN)"; break; fi; done),$(ALIEN)))
 ALIEN_RUN_DEP := $(if $(findstring /,$(ALIEN_RUN)),$(ALIEN_RUN),$(or $(shell IFS=:; for d in $$PATH; do [ -z "$$d" ] && d=.; if [ -f "$$d/$(ALIEN_RUN)" ] && [ -x "$$d/$(ALIEN_RUN)" ]; then printf '%s' "$$d/$(ALIEN_RUN)"; break; fi; done),$(ALIEN_RUN)))
 
-# Freestanding Typed Alien-S leaf object that every includer of dw_guards.h / dw_arena_manifest.h links.
+# Freestanding Typed Alien-S leaf object that every includer of dw_guards.h links.
 LEAF_SRC := ../kernels/rt_c9d_dw_arena_guards_leaves.aln
 LEAF_DEFS := -DALIEN_ML_HAVE_C9D_DW_ARENA_LEAVES
 LEAF_TARGET ?= $(if $(filter Darwin,$(shell uname -s)),aarch64-apple-darwin,$(if $(filter aarch64 arm64,$(shell uname -m)),aarch64-linux,x86-64-linux))
@@ -39,7 +39,7 @@ PTX_ALN := $(ALIEN_LIB_DIR)/ptx_dw_mods/dw_gpu_engine_ptx_core.aln \
            $(ALIEN_LIB_DIR)/ptx_dw_mods/dw_gpu_engine_ptx_graph.aln \
            $(ALIEN_LIB_DIR)/ptx_dw_mods/dw_gpu_engine_ptx_graph_b.aln \
            $(ALIEN_LIB_DIR)/ptx_dw_mods/dw_gpu_engine_ptx_all.aln
-HEADERS := alien_dw_gpu_cuda.h dw_abi_types.h dw_arena_manifest.h dw_guards.h
+HEADERS := alien_dw_gpu_cuda.h dw_abi_types.h dw_guards.h
 
 .PHONY: all line-gate c11-check host-test aln-test aln-ffi-check spill-gate lean-gate lib-cuda aln-ffi-build run-aln-ffi live-test gate-z sanitize clean
 
@@ -58,7 +58,7 @@ line-gate:
 	echo "[PASS] line-gate: 0 .cu/.cuh and all C/H files <= 350 lines"
 
 c11-check:
-	@printf '#include "dw_arena_manifest.h"\nint dw_c11_abi_ok(const DwConfig *c, DwArenaPlan *p){return dw_compute_plan_inline(c,p);}\n' | $(CC) $(CFLAGS_C11) $(LEAF_DEFS) -I. -fsyntax-only -x c -
+	@printf '#include "dw_guards.h"\nint dw_c11_abi_ok(const DwConfig *c, DwArenaPlan *p){return dw_compute_plan_inline(c,p);}\n' | $(CC) $(CFLAGS_C11) $(LEAF_DEFS) -I. -fsyntax-only -x c -
 	@echo "[PASS] c11-check: headers clean under -std=c11 -Wall -Wextra -Werror -pedantic"
 
 host-test:

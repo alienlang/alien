@@ -1,5 +1,5 @@
 ;;; dw_gpu_planner.aln -- Pure (--caps none) Closed-Form Static VRAM Arena Planner
-;;; Matches ext/ml/dw_gpu/dw_arena_manifest.h and bench/verify/dw_gpu/DwArenaProofs.lean byte-for-byte.
+;;; Matches ext/ml/dw_gpu/dw_guards.h and bench/verify/dw_gpu/DwArenaProofs.lean byte-for-byte.
 
 (module dw_gpu_planner
   (export align-up align-up-256 next-pow2 dtype-bytes

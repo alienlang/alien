@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/ml/ffi/cuda_leaves/dw_host_whitebox_test.aln -- Builds and runs dw_host_whitebox_cabi.aln against
-;;; ext/ml/dw_gpu/dw_arena_manifest.h and the leaf object of ext/ml/kernels/rt_c9d_dw_arena_guards_leaves.aln.
+;;; ext/ml/dw_gpu/dw_guards.h and the leaf object of ext/ml/kernels/rt_c9d_dw_arena_guards_leaves.aln.
 ;;;
 ;;;   dw_host_whitebox_test.aln LEAF_O         strict C11, ASan + UBSan and TSan builds with $CC (default cc) and $ALIEN
 ;;;   dw_host_whitebox_test.aln --harness DIR [TARGET]
@@ -18,7 +18,7 @@
 ;; C translation unit that hands the headers' static inline functions to the host program by index and holds main.
 (def- table-src () -> str
   (string-join
-    (list "#include \"dw_arena_manifest.h\"" "typedef void (*dw_fn)(void);"
+    (list "#include \"dw_guards.h\"" "typedef void (*dw_fn)(void);"
           "C9D_PIN(DW_ERR_POISONED == 10);" "C9D_PIN(DW_ERR_CUDA == 11);" "C9D_PIN(DW_TYPE_U32 == 2u);"
           "int dw_host_whitebox_main(void);" "dw_fn dw_test_fn(int i);" "dw_fn dw_test_fn(int i) {"
           "    static const dw_fn fns[] = {(dw_fn)dw_compute_plan_inline, (dw_fn)dw_arena_plan_equal_inline,"

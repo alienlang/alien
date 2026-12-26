@@ -1,6 +1,6 @@
 ;;; ext/ml/dw_gpu/dw_state.aln -- DwEngine layout, closed-form arena planner, guards, fences & launch helpers.
 ;;;
-;;; Byte-for-byte parity with ext/ml/dw_gpu/dw_arena_manifest.h & dw_guards.h.
+;;; Byte-for-byte parity with ext/ml/dw_gpu/dw_guards.h.
 ;;; Zero runtime heap allocations on all hot execution paths (Gate Z certified).
 
 (module dw_state

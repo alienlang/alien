@@ -1,7 +1,7 @@
 ;;; tests/ml/ffi/cuda_leaves/m18_c9d_dw_arena_guards_fs_test.aln -- Wave C9D: certifies the freestanding Typed Alien-S leaves behind
-;;; ext/ml/dw_gpu/dw_arena_manifest.h and ext/ml/dw_gpu/dw_guards.h (ext/ml/kernels/rt_c9d_dw_arena_guards_leaves.aln).
+;;; ext/ml/dw_gpu/dw_guards.h (ext/ml/kernels/rt_c9d_dw_arena_guards_leaves.aln).
 ;;;
-;;;   Gate 1: each header fails with its own #error without -DALIEN_ML_HAVE_C9D_DW_ARENA_LEAVES and compiles with it (C11, C++11).
+;;;   Gate 1: the header fails with its own #error without -DALIEN_ML_HAVE_C9D_DW_ARENA_LEAVES and compiles with it (C11, C++11).
 ;;;   Gate 2: 8 exact hidden exports, 0 undefined symbols. No ELF64 relocations; arm64 Mach-O64 permits only BRANCH26
 ;;;           relocations between defined symbols in the same __TEXT,__text section.
 ;;;   Gate 3: export auditors for linked ELF64 / Mach-O64 images with synthetic positive and negative controls, a live shared
@@ -102,7 +102,7 @@
 ;; Without the define only the header's own #error may fail the compile, and with it the header must be warning-free.
 (def- guard! ((cc str) (tmp str) (hdr str) (lang (list str))) -> bool (!fs !exec)
   (let* ((probe (sh/path-join tmp "guard.c"))
-         (call (if (equal hdr "dw_guards.h") "dw_validate_config(c)" "dw_compute_plan_inline(c, (DwArenaPlan *)0)"))
+         (call "dw_compute_plan_inline(c, (DwArenaPlan *)0) + dw_validate_config(c)")
          (_w (write-file probe (cat "#include \"" hdr "\"\nint c9d_guard_probe(const DwConfig *c) { return " call "; }\n")))
          (cmd (append (list cc) lang (list "-Wall" "-Wextra" "-Werror" "-pedantic" (inc) "-fsyntax-only" probe)))
          (bad (sh/exec-cmd cmd ""))
@@ -112,16 +112,14 @@
                (s/contains (at bad 2) (cat "#error \"" hdr " requires -DALIEN_ML_HAVE_C9D_DW_ARENA_LEAVES"))))
     (chk! (cat hdr ": positive control failed: " (at good 2)) (fx= (at good 0) 0))))
 
-;; Probes both headers as C11 and, when a C++ compiler exists, as C++11.
+;; Probes the header as C11 and, when a C++ compiler exists, as C++11.
 (def- guards! ((cc str) (tmp str)) -> bool (!io !fs !fs-ro !exec)
   (let ((cxx (or (sh/which "c++") (sh/which "g++") (sh/which "clang++"))) (c11 (list "-std=c11")) (c++11 (list "-x" "c++" "-std=c++11")))
-    (guard! cc tmp "dw_arena_manifest.h" c11)
     (guard! cc tmp "dw_guards.h" c11)
-    (print "[PASS] Gate 1: 2 independent #error omissions and 2 positive controls (C11)")
+    (print "[PASS] Gate 1: #error omission and positive control (C11)")
     (if cxx
-      (progn (guard! cxx tmp "dw_arena_manifest.h" c++11)
-             (guard! cxx tmp "dw_guards.h" c++11)
-             (print "[PASS] Gate 1: the same 4 probes as C++11"))
+      (progn (guard! cxx tmp "dw_guards.h" c++11)
+             (print "[PASS] Gate 1: the same probes as C++11"))
       (print "[SKIP] Gate 1: no C++ compiler for the C++11 probes"))
     t))
 
@@ -740,7 +738,7 @@
 ;; Links a real shared library whose one public function calls the planner leaf and returns its bytes.
 (def- link-probe! ((cc str) (tmp str) (leaf-o str) (name str)) -> str (!fs !fs-ro !exec)
   (let* ((src (sh/path-join tmp "probe.c")) (so (sh/path-join tmp name))
-         (_w (write-file src (cat "#include \"dw_arena_manifest.h\"\nint dw_plan_probe(const DwConfig *c, DwArenaPlan *p);\n"
+         (_w (write-file src (cat "#include \"dw_guards.h\"\nint dw_plan_probe(const DwConfig *c, DwArenaPlan *p);\n"
                                   "int dw_plan_probe(const DwConfig *c, DwArenaPlan *p) { return dw_compute_plan_inline(c, p); }\n")))
          (r (sh/exec-cmd (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fPIC" "-shared" (leaf-def) (inc) src leaf-o "-o" so) "")))
     (chk! (cat "shared probe link failed: " (at r 2)) (fx= (at r 0) 0))
@@ -765,7 +763,7 @@
   (string-join
     (list
       "#define _DEFAULT_SOURCE"
-      "#include \"dw_arena_manifest.h\""
+      "#include \"dw_guards.h\""
       "#include <math.h>"
       "#include <stdio.h>"
       "#include <stdlib.h>"
