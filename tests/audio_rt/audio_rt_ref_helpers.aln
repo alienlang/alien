@@ -6,7 +6,8 @@
   (import audio_rt.sched :as sc)
   (import audio_rt.check :as ck)
   (import audio_rt.bounds :as bn)
-  (export poke poke-ints lcg lcg-below lcg-unit noise-list f64v region start run-block out-chan near-abs memory-safe)
+  (export poke poke-ints lcg lcg-below lcg-unit noise-list f64v region start run-block out-chan near-abs memory-safe setp collect played
+    put-all gap at0)
 
   ;; Next state of a 31-bit linear congruential generator, a number below n from a state, and a number in [-1, 1).
   (def lcg ((s i64)) -> i64 (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
@@ -43,5 +44,25 @@
   (def out-chan ((o sc/SchedOut) (c i64)) -> f64-vec (f64v (nth c (sc/schedout-outs o))))
   ;; The compiler's own checks find every access of the program inside its region.
   (def memory-safe ((p sc/Program)) -> bool (and (null (ck/kernel-check-violations (sc/program-kernel p))) (null (bn/kernel-bounds-violations (sc/program-kernel p)))))
+  ;; Parameter id gets the value v, for each pair in ps.
+  (def setp ((p sc/Program) (st sc/SchedState) (ps (list (pair i64 f64)))) -> sc/SchedState (if (null ps) st (setp p (cdr (sc/sched-param-set p st (car (car ps)) (cdr (car ps)))) (cdr ps))))
+  ;; Numbers i..i+n-1 of x, and xs written into out from place i on.
+  (def- part ((x f64-vec) (i i64) (n i64)) -> (list f64) (if (fx= n 0) nil (cons (f64-vec-ref x i) (part x (fx+ i 1) (fx- n 1)))))
+  (def- parts ((xs (list f64-vec)) (i i64)) -> (list (list f64)) (if (null xs) nil (cons (part (car xs) i 128) (parts (cdr xs) i))))
+  (def put-all ((xs (list f64)) (i i64) (out !f64-vec)) -> !f64-vec (if (null xs) out (put-all (cdr xs) (fx+ i 1) (f64-vec-set out i (car xs)))))
+  ;; Every output channel of a block, one after the other, n blocks apart from block k on.
+  (def- put-outs ((os (list (list f64))) (at i64) (n i64) (out !f64-vec)) -> !f64-vec (if (null os) out (put-outs (cdr os) (fx+ at (fx* 128 n)) n (put-all (car os) at out))))
+  ;; Runs blocks k..n-1 of 128 frames of the inputs, after setting the parameters that f gives for each block, and collects the outputs channel
+  ;; after channel.
+  (def played ((p sc/Program) (st sc/SchedState) (f (fn (i64) (list (pair i64 f64)))) (xs (list f64-vec)) (k i64) (n i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= k n) out
+      (let ((o (run-block p (setp p st (funcall f k)) (parts xs (fx* 128 k)) 128))) (played p (sc/schedout-state o) f xs (fx+ k 1) n (put-outs (sc/schedout-outs o) (fx* 128 k) n out)))))
+  ;; The same without changing parameters.
+  (def collect ((p sc/Program) (st sc/SchedState) (xs (list f64-vec)) (k i64) (n i64) (out !f64-vec)) -> f64-vec (played p st (lambda ((k i64)) -> (list (pair i64 f64)) nil) xs k n out))
+  ;; Largest distance of two signals from frame i up.
+  (def gap ((x f64-vec) (y f64-vec) (i i64) (acc f64)) -> f64
+    (if (fx>= i (f64-vec-len x)) acc (let* ((d (f64- (f64-vec-ref x i) (f64-vec-ref y i))) (e (if (f64< d 0.0) (f64- 0.0 d) d))) (gap x y (fx+ i 1) (if (f64< e acc) acc e)))))
+  ;; x at i, or 0 before its start.
+  (def at0 ((x f64-vec) (i i64)) -> f64 (if (fx< i 0) 0.0 (f64-vec-ref x i)))
   ;; Distance below tol. False for a NaN.
   (def near-abs ((x f64) (y f64) (tol f64)) -> bool (let ((d (f64- x y))) (and (f64< d tol) (f64< (f64- 0.0 d) tol)))))

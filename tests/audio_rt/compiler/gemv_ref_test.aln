@@ -13,6 +13,7 @@
 (import audio_rt.layout :as lay)
 (import audio_rt.fft_common :as fc)
 (import audio_rt.x64_dec :as dec)
+(import audio_rt.x64_enc :as xe)
 (import audio_rt.x64_obj_coff_dec :as cd)
 (import audio_rt.emit_x64 :as ex64)
 (import audio_rt.a64_dec :as ad)
@@ -36,10 +37,13 @@
   (sc/program-build (ir/make-kernel nm 16 1 1 (list 48000) 8 (fx* 2 g) g t 134217728 rs (list (ir/make-step "n0" (ir/SKFrame) 1 1 body))) 0 nil nil bks nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil))
 (def- plain ((n i64)) -> sc/Program (one-step "gemv" 8 (list (region "w" (fx* 8 n) (ir/KState) "n0") (region "st" n (ir/KState) "n0")) nil (gemv-body n)))
 ;; The same with the matrix in a bank that fades over four frames.
-(def- fading ((n i64)) -> sc/Program
+(def- fading ((n i64)) -> sc/Program (banked n (gemv-body n)))
+;; Its bank without the loop: the code that copies and fades the sets, and an output that reads one coefficient.
+(def- idle ((n i64)) -> sc/Program (banked n (list (ir/SStore (ir/TF32) "st" (ir/IConst 0) (fc/safe-f (ir/XIn 0))) (ir/SOut 0 (ir/XLoad (ir/TF32) "w" (ir/IConst 1))))))
+(def- banked ((n i64) (body (list ir/Stmt))) -> sc/Program
   (let ((m (fx* 8 n)))
     (one-step "gemvxf" (fx+ m 1) (list (region "w" m (ir/KBank) "") (region "wt" m (ir/KBank) "") (region "wp" m (ir/KBank) "") (region "ws" m (ir/KStage) "") (region "st" n (ir/KState) "n0") (region "su" n (ir/KState) "n0"))
-      (list (sc/make-bankspec 0 "bk" "w" "wt" "wp" "ws" m m nil 10.0 0.001 nil (upto 0 m) (zeros m) (list "st" "su") 4 0)) (gemv-body n))))
+      (list (sc/make-bankspec 0 "bk" "w" "wt" "wp" "ws" m m nil 10.0 0.001 nil (upto 0 m) (zeros m) (list "st" "su") 4 0)) body)))
 (def- off-of ((p sc/Program) (rn str)) -> i64
   (if-some (q (lay/layout-find (sc/program-layout p) rn))
     (lay/placed-offset q)
@@ -66,7 +70,7 @@
 (def- counted ((all (list dec/DecInsn)) (is (list dec/DecInsn)) (n i64)) -> i64
   (if (or (null is) (null (cdr is)) (null (cdr (cdr is)))) -1
     (let ((a (car is)) (c (car (cdr is))) (j (car (cdr (cdr is)))))
-      (if (and (is-add a 7) (fx= (dec/decinsn-op c) (dec/OP-CMP)) (fx= (dec/decinsn-dst c) 7) (fx= (dec/decinsn-imm c) n) (fx= (dec/decinsn-op j) (dec/OP-JCC)) (fx< (dec/decinsn-target j) (dec/decinsn-off a)))
+      (if (and (is-add a 7) (fx= (dec/decinsn-op c) (dec/OP-CMP)) (fx= (dec/decinsn-dst c) 7) (fx= (dec/decinsn-imm c) n) (fx= (dec/decinsn-op j) (dec/OP-JCC)) (fx= (dec/decinsn-cc j) (xe/CC-L)) (fx< (dec/decinsn-target j) (dec/decinsn-off a)))
         (let ((s (dec/decinsn-imm a))) (if (and (fx= (fxmod n s) 0) (fx= (columns all (dec/decinsn-target j) (dec/decinsn-off a) 0) (fx- (fxshl 1 s) 1))) s 0))
         (counted all (cdr is) n)))))
 ;; Steps by n, two bits each.
@@ -77,9 +81,23 @@
 
 ;; ---- 2. Fading bank ----
 
-;; Pointers to the start of a region.
-(def- x64-to ((p sc/Program) (rn str)) -> i64 (let ((o (off-of p rn))) (how-many (code p) (lambda ((i dec/DecInsn)) -> bool (and (fx= (dec/decinsn-op i) (dec/OP-LEA)) (fx= (dec/decinsn-mem-base i) 3) (fx= (dec/decinsn-mem-disp i) o))) 0)))
-;; The same on A64, where an address over 4095 takes two additions.
+;; The sets that the loops over n columns read on x86-64, loop by loop: 1 the set in use, 2 the next one, 3 both, 0 none. A loop addresses its set
+;; from rbx, or from rcx, which the last lea before it points there.
+(def- set-at ((d i64) (w i64) (wt i64) (m i64)) -> i64 (cond ((and (fx>= d w) (fx< d (fx+ w m))) 1) ((and (fx>= d wt) (fx< d (fx+ wt m))) 2) (t 0)))
+(def- read-by ((is (list dec/DecInsn)) (lo i64) (hi i64) (rcx i64) (f (fn (i64) i64)) (acc i64)) -> i64
+  (if (or (null is) (fx>= (dec/decinsn-off (car is)) hi)) acc
+    (let* ((i (car is)) (b (dec/decinsn-mem-base i)) (d (dec/decinsn-mem-disp i)) (rcx1 (if (and (fx= (dec/decinsn-op i) (dec/OP-LEA)) (fx= (dec/decinsn-dst i) 1) (fx= b 3)) d rcx)))
+      (read-by (cdr is) lo hi rcx1 f
+        (if (and (fx>= (dec/decinsn-off i) lo) (dec/decinsn-has-mem i) (fx>= (dec/decinsn-width i) 16)) (fxor acc (funcall f (cond ((fx= b 3) d) ((fx= b 1) rcx) (t -1)))) acc)))))
+(def- loop-sets ((all (list dec/DecInsn)) (is (list dec/DecInsn)) (n i64) (f (fn (i64) i64))) -> (list i64)
+  (if (or (null is) (null (cdr is))) nil
+    (let ((c (car is)) (j (car (cdr is))))
+      (if (and (fx= (dec/decinsn-op c) (dec/OP-CMP)) (fx= (dec/decinsn-imm c) n) (fx= (dec/decinsn-op j) (dec/OP-JCC)) (fx= (dec/decinsn-cc j) (xe/CC-L)) (fx< (dec/decinsn-target j) (dec/decinsn-off c)))
+        (cons (read-by all (dec/decinsn-target j) (dec/decinsn-off c) -1 f 0) (loop-sets all (cdr is) n f))
+        (loop-sets all (cdr is) n f)))))
+(def- sets-of ((p sc/Program) (n i64)) -> (list i64)
+  (let ((is (code p)) (w (off-of p "w")) (wt (off-of p "wt"))) (loop-sets is is n (lambda ((d i64)) -> i64 (set-at d w wt (fx* 32 n))))))
+;; Pointers to the start of a region on A64, where an address over 4095 takes two additions.
 (def- added ((is (vec ad/A64Insn)) (i i64) (hi-r i64) (hi i64) (o i64) (n i64)) -> i64
   (if (fx>= i (len is)) n
     (match (at is i)
@@ -128,7 +146,8 @@
 
 ;; Entry point: 0 when every group passes.
 (def main () -> i64
-  (let ((p (fading 12)))
-    ;; Code that copies the sets addresses them too, so each count has more in it than the loop. The next set comes out ahead only when the
-    ;; second copy of the loop reads it.
-    (first-fail (list (t-columns) (and (fx= (x64-to (plain 12) "w") 1) (fx< (x64-to p "w") (x64-to p "wt")) (fx> (a64-to (plain 12) "w") 0) (fx< (a64-to p "w") (a64-to p "wt"))) (and (fx= (lanes 32) 4) (fx= (lanes 16) 0)) (in-registers (list 4 12 20))) 1)))
+  (let ((p (fading 12)) (q (idle 12)))
+    ;; On A64 the code that copies the sets addresses them too. The loop adds as many addresses of the set in use as it takes without a bank, and
+    ;; as many of the next set.
+    (first-fail (list (t-columns) (let ((arm (a64-to (plain 12) "w")))
+                        (and (equal (sets-of p 12) (list 1 2)) (fx> arm 0) (fx= (fx- (a64-to p "w") (a64-to q "w")) arm) (fx= (fx- (a64-to p "wt") (a64-to q "wt")) arm))) (and (fx= (lanes 32) 4) (fx= (lanes 16) 0)) (in-registers (list 4 12 20))) 1)))

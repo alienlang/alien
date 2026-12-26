@@ -1,7 +1,7 @@
 ;;; tests/audio_rt/event_mirror_ref_test.aln -- Event units and the copy between two queues of the audio worklet against plain list code
 ;;; Run with: build/alien --lib-dir lib --lib-dir tests/audio_rt --file tests/audio_rt/event_mirror_ref_test.aln --run main -O2
 ;;; Node runs the shipped ext/audio_rt/web modules on random event lists:
-;;; 1. classifyEventUnit on every stretch of a list: no unit reaches past the end of its stretch or over the group limit.
+;;; 1. classifyEventUnit on every stretch of a list, with times of both kinds: no unit reaches past the end of its stretch or over the group limit.
 ;;; 2. The copy of new events into the queue of the next program during a swap: every unit once and in order, nothing while the queue is too
 ;;;    full, bad records skipped one at a time, and a fresh start when the first queue has moved on by more than its size.
 ;;; Prints [SKIP] without node. Prints 0 on pass.
@@ -47,10 +47,15 @@
     "  for (let end = 0; end <= evs.length; end++) for (let pos = 0; pos <= evs.length; pos++) {\n"
     "    const want = unit(evs, pos, end, 4, 4), got = ring.classifyEventUnit(man, evs, pos, false, end);\n"
     "    need(got === want, `unit at ${pos} of ${end}: ${got}, not ${want}, in ${JSON.stringify(evs)}`);\n"
+    "    // The same list with times relative to a block, which stand in another field.\n"
+    "    const rel = evs.map((e) => ({ ...e, offset: e.when, when: below(9) })), alike = ring.classifyEventUnit(man, rel, pos, true, end);\n"
+    "    need(alike === want, `relative unit at ${pos} of ${end}: ${alike}, not ${want}, in ${JSON.stringify(rel)}`);\n"
     "    if (want > 0) sizes |= 1 << want;\n"
     "  }\n"
     "}\n"
     "need(sizes === 30, `unit sizes seen: ${sizes}`);\n"
+    "for (const [offset, want] of [[0, 1], [0x3fffffff, 1], [0x40000000, -1], [-1, -1], [1.5, -1], [undefined, -1]])\n"
+    "  need(ring.classifyEventUnit(man, [{ kind: 1, flags: 0, target: 0, when: 5, offset, group: 0, value: 1 }], 0, true) === want, `relative time ${offset}`);\n"
     "\n"
     "// 2. The copy from one queue into another. The copy is checked record by record against lists. Parameter 1 has no place in the second queue.\n"
     "class Base { constructor() { this.port = { onmessage: null, postMessage() {} }; } }\n"

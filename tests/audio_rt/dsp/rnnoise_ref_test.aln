@@ -1,7 +1,7 @@
 ;;; tests/audio_rt/dsp/rnnoise_ref_test.aln -- The shipped RNNoise tables, network and band gains against scalar f64 references
 ;;; Run with: build/alien --lib-dir lib --lib-dir tests/audio_rt --file tests/audio_rt/dsp/rnnoise_ref_test.aln --run main -O2 --caps none --strict-types
 ;;; The first block unpacks the weights and band tables into the state of the program. This suite reads them there:
-;;; 1. All 87,508 weights are the signed bytes of the packed words, over 256. Band number and slope of each bin follow from the 22 band edges.
+;;; 1. All 87,508 weights are the signed bytes of the packed words, over 256, and the packed words have a pinned checksum. Band number and slope of each bin follow from the 22 band edges.
 ;;; 2. The four layers of the network on the features of a voice in noise: plain matrix products over the 12 tensors, whose places come from
 ;;;    RNNOISE-TENSOR-SLICES. Speech probability and all 22 gains are compared, with the smoothing that depends on the frame before.
 ;;; 3. The gains interpolated over the bins, with nothing left from bin 400 up.
@@ -24,6 +24,9 @@
       (if (or (fx< x 0) (not (bytes-ok x w i 0))) -1 (weights-ok (cdr ws) w (fx+ i 4))))))
 (def- bytes-ok ((x i64) (w f64-vec) (i i64) (k i64)) -> bool
   (or (fx= k 4) (let ((b (fxmod x 256))) (and (f64= (f64-vec-ref w (fx+ i k)) (f64/ (f64 (if (fx>= b 128) (fx- b 256) b)) 256.0)) (bytes-ok (fx/ x 256) w i (fx+ k 1))))))
+;; FNV-1a over the packed words, which pins the weights themselves: the network below takes them from the program.
+(def- digest ((ws (list ev/Val)) (h i64)) -> i64
+  (if (null ws) h (digest (cdr ws) (fxand (fx* (fxxor h (match (car ws) ((ev/VI n) (if (fixnump n) (fxand n 4294967295) 0)) (_ 0))) 16777619) 4294967295))))
 ;; Band edges in bins of 50 Hz.
 (def- edges () -> (list i64) (list 0 4 8 12 16 20 24 28 32 40 48 56 64 80 96 112 136 160 192 240 312 400))
 ;; Bin k lies in band b, which starts at the first edge, by the given share of the band's width.
@@ -74,8 +77,9 @@
 ;; Gains with the floor of 0.6 times the ones before.
 (def- gains ((w f64-vec) (h f64-vec) (last f64-vec) (o i64) (out !f64-vec)) -> f64-vec
   (if (fx>= o 22) out (let ((g (gain w h o)) (f (f64* 0.6 (f64-vec-ref last o)))) (gains w h last (fx+ o 1) (f64-vec-set out o (if (f64> g f) g f))))))
-(def- close-all ((tr f64-vec) (i i64) (want f64-vec) (k i64) (tol f64)) -> bool
-  (or (fx>= k (f64-vec-len want)) (and (f64< (fabs (f64- (f64-vec-ref tr (fx+ i k)) (f64-vec-ref want k))) tol) (close-all tr i want (fx+ k 1) tol))))
+;; Gains of the trace against the wanted ones. Where the floor decides, only rounding is left, because last holds the shipped gains.
+(def- gains-ok ((tr f64-vec) (w f64-vec) (h f64-vec) (last f64-vec) (want f64-vec) (k i64)) -> bool
+  (or (fx>= k 22) (and (f64< (fabs (f64- (f64-vec-ref tr (fx+ 64 k)) (f64-vec-ref want k))) (if (f64> (f64* 0.6 (f64-vec-ref last k)) (f64+ (gain w h k) 0.002)) 0.0000002 0.002)) (gains-ok tr w h last want (fx+ k 1)))))
 (def- blank-mem () -> Mem (make-mem (f64-vec-make 24 0.0) (f64-vec-make 48 0.0) (f64-vec-make 96 0.0) (f64-vec-make 22 0.0)))
 ;; Checks one frame and returns the next state, or nil when a number is off.
 (def- frame ((w f64-vec) (tr f64-vec) (m Mem)) -> (? Mem)
@@ -85,7 +89,7 @@
          (hn (advance (make-gru 90 48 (place 6) (fx+ (place 6) 12960) (place 7)) w (join-into (list d hv x) 0 0 (f64-vec-make 90 0.0)) (mem-noise m)))
          (hd (advance (make-gru 114 96 (place 8) (fx+ (place 8) 32832) (place 9)) w (join-into (list hv hn x) 0 0 (f64-vec-make 114 0.0)) (mem-den m)))
          (g (gains w hd (mem-last m) 0 (f64-vec-make 22 0.0))))
-    (if (and (f64< (fabs (f64- (f64-vec-ref tr 86) vad)) 0.0006) (close-all tr 64 g 0 0.002)) (make-mem hv hn hd g) nil)))
+    (if (and (f64< (fabs (f64- (f64-vec-ref tr 86) vad)) 0.0006) (gains-ok tr w hd (mem-last m) g 0)) (make-mem hv hn hd (slice tr 64 22 0 (f64-vec-make 22 0.0))) nil)))
 
 ;; ---- 3. Bins ----
 
@@ -123,5 +127,5 @@
 (def main () -> i64
   (let ((st (warm (nrn/rnnoise-trace-program t))))
     (first-fail
-      (list (and (fx= (weights-ok (rnw/rnnoise-packed-weights-vals) (region st "rn_w") 0) 87508) (slices-ok (rnw/RNNOISE-TENSOR-SLICES) 0))
+      (list (and (fx= (weights-ok (rnw/rnnoise-packed-weights-vals) (region st "rn_w") 0) 87508) (slices-ok (rnw/RNNOISE-TENSOR-SLICES) 0) (fx= (digest (rnw/rnnoise-packed-weights-vals) 2166136261) 632639788))
             (bands-ok (edges) 0 0 (region st "rn_eb_b") (region st "rn_eb_w")) (t-run t 9) (t-run nil 4)) 1)))

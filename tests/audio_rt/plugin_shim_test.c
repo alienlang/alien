@@ -69,8 +69,8 @@ const struct adsp_kernel_vtable *ps_vt(int32_t k) {
   return (k >= 0 && k < 3) ? &vts[k] : NULL;
 }
 
-/* AUv3 static-inline lifecycle thunks over an Alien-allocated adapter bound to the W3 synth64 vtable. */
-int32_t ps_auv3_init(struct adsp_auv3_adapter *ad, const struct adsp_plugin_desc *d) { return adsp_auv3_adapter_init(ad, ps_vt(1), d, 500000000ull); }
+/* AUv3 static-inline lifecycle thunks over an Alien-allocated adapter on kernel vtable k. */
+int32_t ps_auv3_init(struct adsp_auv3_adapter *ad, const struct adsp_plugin_desc *d, int32_t k) { return adsp_auv3_adapter_init(ad, ps_vt(k), d, 500000000ull); }
 int32_t ps_auv3_alloc(struct adsp_auv3_adapter *ad, uint32_t sr, uint32_t hm) { return adsp_auv3_adapter_allocate(ad, sr, hm); }
 void ps_auv3_dealloc(struct adsp_auv3_adapter *ad) { adsp_auv3_adapter_deallocate(ad); }
 void ps_auv3_destroy(struct adsp_auv3_adapter *ad) { adsp_auv3_adapter_destroy(ad); }
