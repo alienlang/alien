@@ -1,0 +1,127 @@
+;;; bench/media/golden_build.aln -- Builds the golden generator: checks what golden_gen.aln assumes about C against the
+;;; pinned headers, then compiles it and links it with bench/media/c/golden_gen.c and the libraries the caller built.
+;;;
+;;; The check compiles the C boundary file with a static assertion for every offset, field type, size and constant in
+;;; golden_abi.aln, and with a prototype for every extern-c declaration the compiler really lowers. The declarations
+;;; come from --expand-macros, so one a top-level macro emits can't slip past the source scan. C rejects a second declaration
+;;; whose types are not exactly those of the first one, whatever a call could convert, so a declaration that drifts
+;;; from a header fails here rather than calling through the wrong types.
+
+(module golden_build
+  (import sh :as sh)
+  (import golden_abi :only (abi-facts))
+  (export build-golden-gen)
+
+  ;; One static assertion for every fact.
+  (def- assertions ((facts (list str))) -> str
+    (string-join (each-str (lambda ((f str)) -> str (cat "_Static_assert(" f ", \"" f "\");\n")) facts) ""))
+  ;; f applied to each string.
+  (def- each-str ((f (fn (str) str)) (xs (list str))) -> (list str)
+    (if (null xs) nil (cons (f (car xs)) (each-str f (cdr xs)))))
+
+  ;; The C type that the name of a c-ptr parameter stands for. An unknown name fails the build, which is what stops a
+  ;; new declaration from being checked against a guess.
+  (def- ptr-type ((name str)) -> str
+    (or (cdr (or (assoc name '(("block" . "void *") ("zbuf" . "const unsigned char *") ("st" . "z_stream *")
+                               ("webp-data" . "const uint8_t *") ("webp-block" . "void *") ("out-w" . "int *")
+                               ("out-h" . "int *") ("cfg" . "const WebPConfig *") ("cfg-mut" . "WebPConfig *")
+                               ("pic" . "WebPPicture *") ("rgba" . "const uint8_t *") ("wr" . "WebPMemoryWriter *")
+                               ("pal" . "const png_color *") ("pal-a" . "const png_byte *")
+                               ("key" . "const png_color_16 *") ("rows" . "unsigned char *")
+                               ("out-png" . "unsigned char **") ("out-pix" . "unsigned char **")
+                               ("png-data" . "const unsigned char *") ("vp8l-data" . "const unsigned char *")
+                               ("out-n" . "int64_t *") ("out-len" . "int64_t *") ("out-w64" . "int64_t *")
+                               ("out-h64" . "int64_t *") ("out-ch" . "int64_t *") ("out-depth" . "int64_t *")
+                               ("out-transforms" . "int64_t *") ("out-cache" . "int64_t *")
+                               ("out-maxlen" . "int64_t *") ("warning" . "char *")))
+                 '(nil . nil)))
+        (error (cat "golden_build: no C type for pointer parameter " name))))
+
+  ;; C spelling of type ty in a declaration of sym. zlib keeps uLong and uInt apart from uint64_t and uint32_t on some
+  ;; platforms, and the byte counts of malloc, realloc and WebPDecodeRGBA are size_t.
+  (def- c-type ((sym str) (name str) (ty any)) -> str
+    (cond
+      ((eq ty 'c-ptr) (ptr-type name))
+      ((eq ty 'c-str) "const char *")
+      ((eq ty 'void) "void")
+      ((eq ty 'i32) "int")
+      ((eq ty 'i64) "int64_t")
+      ((and (eq ty 'u64) (member sym (list "malloc" "realloc" "WebPDecodeRGBA"))) "size_t")
+      ((and (eq ty 'u64) (member sym (list "crc32" "adler32" "deflateBound"))) "uLong")
+      ((and (eq ty 'u32) (member sym (list "crc32" "adler32"))) "uInt")
+      ((eq ty 'u64) "uint64_t")
+      ((eq ty 'u32) "uint32_t")
+      (t (error (cat "golden_build: no C type for " (str ty))))))
+
+  ;; C type of what sym returns. A pointer result says what it points at, because void * would let a wrong one through
+  ;; wherever C converts it without complaint.
+  (def- return-type ((sym str) (ty any)) -> str
+    (cond
+      ((not (eq ty 'c-ptr)) (c-type sym "" ty))
+      ((member sym (list "zlibVersion" "media_png_version")) "const char *")
+      ((equal sym "WebPDecodeRGBA") "uint8_t *")
+      ((equal sym "media_webp_memory_write") "WebPWriterFunction")
+      (t "void *")))
+
+  ;; Parameter types of sym, separated by commas.
+  (def- param-types ((sym str) (ps (list any))) -> (list str)
+    (if (null ps) nil (cons (c-type sym (str (car (car ps))) (cadr (car ps))) (param-types sym (cdr ps)))))
+  ;; A parameter list as C text.
+  (def- param-text ((sym str) (ps (list any))) -> str
+    (if (null ps) "void" (string-join (param-types sym ps) ", ")))
+
+  ;; Declaration d, (extern-c name "sym" params -> ret), as a C prototype.
+  (def- prototype ((d any)) -> str
+    (let ((sym (nth 2 d)))
+      (cat (return-type sym (nth 5 d)) " " sym "(" (param-text sym (nth 3 d)) ");\n")))
+
+  ;; Prototypes for all C functions that the forms declare, inside a module or not.
+  (def- prototypes ((forms (list any)) (acc (list str))) -> (list str)
+    (cond
+      ((null forms) (reverse acc))
+      ((not (pairp (car forms))) (prototypes (cdr forms) acc))
+      ((eq (car (car forms)) 'module) (prototypes (append (cddr (car forms)) (cdr forms)) acc))
+      ((eq (car (car forms)) 'extern-c) (prototypes (cdr forms) (cons (prototype (car forms)) acc)))
+      (t (prototypes (cdr forms) acc))))
+
+  ;; The C text that checks the macro-expanded generator against the pinned headers and the boundary file it links.
+  (def- check-text ((src str)) -> str
+    (cat "#include \"golden_gen.c\"\n" (assertions (abi-facts))
+         (string-join (or (prototypes (parse-lisp src) nil) (error "golden_build: no C declarations to check")) "")))
+
+  ;; Include flags for the boundary file: the installed public headers and libwebp's private ones.
+  (def- includes ((deps str) (prefix str)) -> (list str)
+    (list "-Ibench/media/c" (cat "-I" (sh/path-join prefix "include")) (cat "-I" (sh/path-join deps "libwebp-1.6.0"))
+          (cat "-I" (sh/path-join deps "libwebp-1.6.0/src"))))
+
+  ;; Runs argv in root with the given standard input, aborting with the full output on failure.
+  (def- step ((root str) (argv (list str)) (stdin str)) -> str (!exec !try)
+    (let ((r (sh/exec-in-dir root nil argv stdin)))
+      (if (fx= (at r 0) 0)
+        (at r 1)
+        (error (cat "bench/media: command failed (rc=" (str (at r 0)) "): " (str argv) "\n" (at r 1) (at r 2))))))
+
+  ;; Runs a build after deleting its output, and requires the output afterwards, so a build that exits 0 without
+  ;; writing can never leave an earlier object or binary to be linked or run.
+  (def- build-into ((root str) (argv (list str)) (out str)) -> str (!fs !fs-ro !exec !try)
+    (sh/rm-rf out)
+    (if (sh/exists-p out)
+      (error (cat "bench/media: could not remove the earlier " out " before rebuilding it"))
+      (let ((r (step root argv "")))
+        (if (sh/file-p out)
+          r
+          (error (cat "bench/media: the build exited 0 without writing " out))))))
+
+  ;; Checks the generator against the headers, compiles it, and links it into out against libs, which are the static
+  ;; libraries and allocation hooks every encode-capable arm links.
+  (def build-golden-gen ((root str) (cc str) (alien str) (deps str) (prefix str) (libs (list str)) (out str)) -> str
+      (!fs !fs-ro !exec !try)
+    (step root (append (list cc "-std=c11" "-Wall" "-Wextra" "-Wno-unused-function" "-fsyntax-only")
+                       (append (includes deps prefix) (list "-x" "c" "-")))
+          (check-text (step root (list alien "--expand-macros" "--lib-dir" "lib" "--file" "bench/media/golden_gen.aln") "")))
+    (build-into root (list alien "--strict-types" "-O2" "--verify-ir" "--lib-dir" "lib" "--file"
+                           "bench/media/golden_gen.aln" "--out-obj" (cat out ".o"))
+                (cat out ".o"))
+    (build-into root (append (append (list cc "-O2" "-std=c11" "-Wall" "-Wextra") (includes deps prefix))
+                             (append (list "bench/media/c/golden_gen.c" (cat out ".o") "-o" out) libs))
+                out)))

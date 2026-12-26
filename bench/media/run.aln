@@ -4,6 +4,7 @@
 ;;; Pinned C sources are fetched once, SHA-256 verified, and built in <scratch>/deps (or ALIEN_MEDIA_DEPS_DIR).
 ;;; Timed runs require passing oracle evidence, plain + ASan/UBSan parity, and rotated rounds on a pinned CPU.
 
+(import golden_build :as gbuild)
 (import golden_set :as gs)
 (import sh :as sh)
 (import str :as s)
@@ -1658,10 +1659,7 @@
          (plain (build-arms t0 deps prefix bin (tools-cc t0) nil prebuilt-only))
          (san (build-arms t0 deps sprefix bin scc t prebuilt-only))
          (gg (sh/path-join bin "golden_gen"))
-         (_ (build-into root (append (list (tools-cc t0) "-O2" "-std=c11" "-Ibench/media/c" (cat "-I" (sh/path-join prefix "include"))
-                                     (cat "-I" (sh/path-join deps "libwebp-1.6.0")) (cat "-I" (sh/path-join deps "libwebp-1.6.0/src"))
-                                     "bench/media/c/golden_gen.c" "-o" gg)
-                               (c-libs prefix)) gg))
+         (_ (gbuild/build-golden-gen root (tools-cc t0) (tools-alien t0) deps prefix (c-libs prefix) gg))
          (_ (check-groups gg dir root))
          (fixtures (make-fixtures t0 scratch (arms-c plain) gg))
          (fx (sh/path-join scratch "fixtures"))
@@ -1952,10 +1950,7 @@
          (_ (sh/mkdir-p scratch)) (_ (sh/mkdir-p deps)) (_ (sh/mkdir-p out))
          (prefix (build-flavor t0 deps (tools-cc t0) "plain" nil))
          (gen (sh/path-join scratch "golden_gen")))
-    (build-into root (append (list (tools-cc t0) "-O2" "-std=c11" "-Ibench/media/c" (cat "-I" (sh/path-join prefix "include"))
-                             (cat "-I" (sh/path-join deps "libwebp-1.6.0")) (cat "-I" (sh/path-join deps "libwebp-1.6.0/src"))
-                             "bench/media/c/golden_gen.c" "-o" gen)
-                       (c-libs prefix)) gen)
+    (gbuild/build-golden-gen root (tools-cc t0) (tools-alien t0) deps prefix (c-libs prefix) gen)
     (print (cstep (list gen out)))
     0))
 
