@@ -6,25 +6,11 @@
 ;;; scalar/transposed fallbacks, RMSNorm, LayerNorm, Softmax, SiLU/SwiGLU/GELU/GELU-tanh, RoPE
 ;;; (NeoX + interleaved), and PagedAttention online-softmax + wide FP64 recovery.
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --verify-ir --visibility hidden).
+;; @fs-prelude: udiv
 
 ;; Core integer division, IEEE-754 order keys, f32<->f64/i64 conversions, and RNE f64 packer.
 (def xa-nn-fp-conv-src ()
   '(
-    ;; Exact unsigned 64-bit quotient a / b for b > 0 using clz-normalized shift-subtract.
-    (def- nn_udiv ((a i64) (b i64)) -> i64
-      (if (or (= b 0) (u< a b)) (return 0))
-      (if (= b 1) (return a))
-      (let* ((sh i64 (- (clz b) (clz a)))
-             (d i64 (shl b sh))
-             (bit i64 (shl 1 sh))
-             (rem i64 a)
-             (q i64 0))
-        (while (!= bit 0)
-          (if (u>= rem d) (progn (set! rem (- rem d)) (set! q (bit-or q bit))))
-          (set! d (shr d 1))
-          (set! bit (shr bit 1)))
-        (return q)))
-
     ;; Maps non-NaN f64 bits to signed order key (+0.0 and -0.0 both map to 0).
     (def- nn_f64_key ((x i64)) -> i64
       (let ((mag i64 (bit-and x 9223372036854775807)))
@@ -789,11 +775,11 @@
             (gsz i64 (load-i64 args 2))
             (ni i64 0))
         (if (<= n 0) (return 0))
-        (if (or (<= k 0) (<= gsz 0) (!= (bit-and gsz 1) 0) (!= (- k (* (call-leaf nn_udiv k gsz) gsz)) 0))
+        (if (or (<= k 0) (<= gsz 0) (!= (bit-and gsz 1) 0) (!= (- k (* (call-leaf ml_udiv64 k gsz) gsz)) 0))
           (progn
             (while (< ni n) (put-u32! out ni 0) (set! ni (+ ni 1)))
             (return 0)))
-        (let ((ng i64 (call-leaf nn_udiv k gsz)) (rw i64 (shr k 1)) (hg i64 (shr gsz 1)))
+        (let ((ng i64 (call-leaf ml_udiv64 k gsz)) (rw i64 (shr k 1)) (hg i64 (shr gsz 1)))
           (while (< ni n)
             (let ((wbase i64 (* ni rw)) (sbase i64 (* ni ng)) (acc i64 0) (g i64 0))
               (while (< g ng)
@@ -968,7 +954,7 @@
         (if (or (<= rows 0) (<= s_dim 0) (<= d_dim 1)) (return 0))
         (let ((half i64 (shr d_dim 1)) (r i64 0))
           (while (< r rows)
-            (let* ((q i64 (call-leaf nn_udiv r s_dim))
+            (let* ((q i64 (call-leaf ml_udiv64 r s_dim))
                    (sp i64 (- r (* q s_dim)))
                    (rb i64 (* r d_dim))
                    (cb i64 (* sp half))
@@ -1044,7 +1030,7 @@
         (if (<= klim 0) (return 1))
         (let ((m_u i64 4286578688) (m_k i64 -2139095040) (l_u i64 0) (pos i64 0))
           (while (< pos klim)
-            (let* ((bi i64 (call-leaf nn_udiv pos bsz))
+            (let* ((bi i64 (call-leaf ml_udiv64 pos bsz))
                    (slot i64 (- pos (* bi bsz)))
                    (phys i64 (sar (shl (load-u32 bt bi) 32) 32))
                    (off i64 (* (+ (* (+ (* phys n_kv) kv_h) bsz) slot) d_dim))
@@ -1104,7 +1090,7 @@
         (if (or (<= d_dim 0) (<= dc 0) (< d0 0) (> (+ d0 dc) d_dim)) (return 0))
         (while (< c dc) (put-u64! acc c 0) (set! c (+ c 1)))
         (while (< pos klim)
-          (let* ((bi i64 (call-leaf nn_udiv pos bsz))
+          (let* ((bi i64 (call-leaf ml_udiv64 pos bsz))
                  (slot i64 (- pos (* bi bsz)))
                  (phys i64 (sar (shl (load-u32 bt bi) 32) 32))
                  (kv_off i64 (* (+ (* (+ (* phys n_kv) kv_h) bsz) slot) d_dim))

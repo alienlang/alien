@@ -8,6 +8,7 @@
 ;;; redop/precision parsing, BF16 cast grid sizing, per-slot waited-stream tracking, and
 ;;; AllToAll / AllToAllv / AllReduce async validation + prefix-offset planning.
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --visibility hidden).
+;; @fs-prelude: nccl
 
 ;; Shared flat struct layouts (pinned with _Static_assert in ext/ml/rt_nccl_p2p.h).
 (def xa-p2p-layout-src ()
@@ -70,19 +71,6 @@
 ;; Scalar primitives shared by the synchronous and stream planners.
 (def xa-p2p-counts-src ()
   '(
-    ;; Maps RtDtype (0..9) to ncclDataType_t (1..9), or -1 if unsupported.
-    (def- p2p_dtype_to_nccl ((dt i64)) -> i64
-      (if (= dt 0) (return 7))
-      (if (= dt 1) (return 8))
-      (if (= dt 2) (return 2))
-      (if (= dt 3) (return 3))
-      (if (= dt 4) (return 4))
-      (if (= dt 5) (return 5))
-      (if (= dt 7) (return 6))
-      (if (= dt 8) (return 9))
-      (if (= dt 9) (return 1))
-      (return -1))
-
     ;; Strictly parses non-negative ALIEN_ML_NCCL_TIMEOUT_MS (returns dflt if empty/malformed/negative/overflow).
     ;; Preserves strtoll leading-whitespace and +/- (-0 -> 0) parity.
     (def p2p_as_parse_timeout_ms ((s (slice u8)) (dflt i64)) -> i64
@@ -152,12 +140,12 @@
         (let ((ns i64 7) (nr i64 7))
           (if (>= send_peer 0)
             (progn
-              (set! ns (call-leaf p2p_dtype_to_nccl (bit-and sdt_rdt 65535)))
+              (set! ns (call-leaf ml_dtype_to_nccl (bit-and sdt_rdt 65535)))
               (if (< ns 0) (return -2))))
           (if (>= recv_peer 0)
             (progn
               (if (< rnumel 0) (return -3))
-              (set! nr (call-leaf p2p_dtype_to_nccl (shr sdt_rdt 16)))
+              (set! nr (call-leaf ml_dtype_to_nccl (shr sdt_rdt 16)))
               (if (< nr 0) (return -3))))
           (return (bit-or ns (shl nr 16))))))))
 
@@ -179,7 +167,7 @@
         (if (or (< w 1) (> w 256) (< pr 0) (>= pr w) (< (len kv) (shl w 3)) (< (len plan_buf) 2080)) (return -1))
         (let ((mbase i64 32) (tbase i64 1056) (nm i64 0) (bad i64 -1) (i i64 0))
           (while (< i w)
-            (let ((c i64 (call-leaf w3_sext32 (load-u32 kv (shl i 3)))))
+            (let ((c i64 (call-leaf ml_sext32 (load-u32 kv (shl i 3)))))
               (if (< c -1) (set! bad i))
               (if (and (>= color 0) (= c color))
                 (progn
@@ -201,8 +189,8 @@
                     (while (and (< li mid) (< rj hi))
                       (let* ((pi i64 (load-u32 plan_buf (+ mbase (shl li 2))))
                              (pj i64 (load-u32 plan_buf (+ mbase (shl rj 2))))
-                             (ki i64 (call-leaf w3_sext32 (load-u32 kv (+ (shl pi 3) 4))))
-                             (kj i64 (call-leaf w3_sext32 (load-u32 kv (+ (shl pj 3) 4)))))
+                             (ki i64 (call-leaf ml_sext32 (load-u32 kv (+ (shl pi 3) 4))))
+                             (kj i64 (call-leaf ml_sext32 (load-u32 kv (+ (shl pj 3) 4)))))
                         (if (or (< ki kj) (and (= ki kj) (<= pi pj)))
                           (progn (put-u32! plan_buf (+ tbase (shl dk 2)) pi) (set! li (+ li 1)))
                           (progn (put-u32! plan_buf (+ tbase (shl dk 2)) pj) (set! rj (+ rj 1)))))
@@ -302,7 +290,7 @@
     ;; Scratch element count, local byte offset, chunk and full readback size. Reject signed or byte wrap.
     (def p2p_as_gather_geometry ((w i64) (r i64) (n i64) (dt i64) (out (slice u8 mut))) -> i64
       (if (or (< w 1) (> w 256) (< r 0) (>= r w) (< n 0) (< (len out) 32) (slice-null? out)) (return -1))
-      (let* ((es i64 (call-leaf w3_rt_dtype_size dt)) (total i64 (* n w)) (chunk i64 (* n es)))
+      (let* ((es i64 (call-leaf ml_rt_dtype_size dt)) (total i64 (* n w)) (chunk i64 (* n es)))
         (if (or (= es 0) (!= (umulh n w) 0) (< total 0) (!= (umulh total es) 0)) (return -1))
         (put-u64! out 0 total) (put-u64! out 8 (* r chunk))
         (put-u64! out 16 chunk) (put-u64! out 24 (* total es))
@@ -313,7 +301,7 @@
     (def p2p_as_shards ((counts (slice u8)) (w i64) (n i64) (dt i64) (reduce i64) (out (slice u8 mut))) -> i64
       (if (or (< w 1) (> w 256) (< n 0) (< (len out) (* w 24)) (slice-null? out)
               (and (= reduce 0) (or (< (len counts) (shl w 3)) (slice-null? counts)))) (return -1))
-      (let* ((es i64 (call-leaf w3_rt_dtype_size dt)) (q i64 (if (= reduce 0) 0 (udiv n w)))
+      (let* ((es i64 (call-leaf ml_rt_dtype_size dt)) (q i64 (if (= reduce 0) 0 (udiv n w)))
              (rem i64 (- n (* q w))) (carry i64 0) (used i64 0) (j i64 0) (rows i64 0))
         (if (or (= es 0) (!= (umulh n es) 0)) (return -1))
         (while (< j w)
@@ -398,7 +386,7 @@
           (let ((b i64 (* p 12)))
             (if (= (load-u32 topo_all b) 0) (set! at 0))
             (if (= (load-u32 topo_all (+ b 4)) 0) (set! an 0))
-            (let ((s i64 (call-leaf w3_sext32 (load-u32 topo_all (+ b 8)))))
+            (let ((s i64 (call-leaf ml_sext32 (load-u32 topo_all (+ b 8)))))
               (if (< s 2) (set! ap 0))
               (if (< s 1) (set! as 0))))
           (set! p (+ p 1)))
@@ -411,7 +399,7 @@
 
     ;; Returns 1 iff every record j in [0..W) at byte offset j*stride has u32 ok != 0 (overflow-safe bounds).
     (def p2p_as_ar_all_ok ((buf (slice u8)) (w i64) (stride i64)) -> i64
-      (if (or (< (len buf) 0) (< w 1) (< stride 4) (u> w (call-leaf w3_udiv64 (len buf) stride))) (return 0))
+      (if (or (< (len buf) 0) (< w 1) (< stride 4) (u> w (call-leaf ml_udiv64 (len buf) stride))) (return 0))
       (let ((p i64 0))
         (while (< p w)
           (if (= (load-u32 buf (* p stride)) 0) (return 0))
@@ -535,7 +523,7 @@
     ;; Build the W8D formatter arguments from the pinned group layout. C samples atomic watchdog words.
     (def p2p_as_info ((pg (slice u8)) (kind i64) (a i64) (b i64) (live i64) (out (slice u8 mut))) -> i64
       (if (or (< (len pg) 1600) (< (len out) 64) (slice-null? pg) (slice-null? out) (< kind 0) (> kind 3)) (return -1))
-      (let ((w i64 (call-leaf w3_sext32 (load-u32 pg 12))) (r i64 (call-leaf w3_sext32 (load-u32 pg 8)))
+      (let ((w i64 (call-leaf ml_sext32 (load-u32 pg 12))) (r i64 (call-leaf ml_sext32 (load-u32 pg 8)))
             (ready i64 (at pg 168)) (shm i64 (at pg 169)) (mb i64 (load-u64 pg 176)))
         (slice-memset! out 0 0 64)
         (if (= kind 0) (progn (put-u64! out 0 w) (put-u64! out 8 (at pg 2))))
@@ -637,8 +625,8 @@
               (ip i64 (field-get P2pSlot ptr slots 0))
               (isid i64 (field-get P2pSlot slot_id slots 0)))
           (if (= kind 1)
-            (let ((ndt i64 (call-leaf p2p_dtype_to_nccl idt))
-                  (es i64 (call-leaf w3_rt_dtype_size idt)))
+            (let ((ndt i64 (call-leaf ml_dtype_to_nccl idt))
+                  (es i64 (call-leaf ml_rt_dtype_size idt)))
               (if (!= icu stcu) (return -2))
               (if (< ndt 0) (return -3))
               (if (or (< inum 0) (<= w 0) (!= (umulh inum es) 0)) (return -4))
@@ -673,7 +661,7 @@
             (if (and (!= wbf 0) (!= idt 0) (!= idt 8)) (return -14))
             (if (= dc 0)
               (progn
-                (set! ndt (call-leaf p2p_dtype_to_nccl idt))
+                (set! ndt (call-leaf ml_dtype_to_nccl idt))
                 (if (< ndt 0) (return -3))))
             (if (= kind 2)
               (progn
@@ -742,7 +730,7 @@
                   (if (and (!= wbf 0) (!= idt 0) (!= idt 8)) (return -14))
                   (if (= dc 0)
                     (progn
-                      (set! ndt (call-leaf p2p_dtype_to_nccl idt))
+                      (set! ndt (call-leaf ml_dtype_to_nccl idt))
                       (if (< ndt 0) (return -3))))
                   (if (and (!= np2p 0) (> w 16)) (return -15))
                   (if (and (!= np2p 0) (= p2pok 0)) (return -16))
@@ -783,7 +771,7 @@
           (set! rc (call-leaf p2p_as_comm_plan ain slots out)))
         (if (< rc 0) (return rc))
         (let* ((cast i64 (field-get P2pCommOut do_cast out 0)) (n i64 (field-get P2pCommOut send_tot out 0))
-               (m i64 (field-get P2pCommOut recv_tot out 0)) (es i64 (call-leaf w3_rt_dtype_size (field-get P2pSlot dtype slots 0))))
+               (m i64 (field-get P2pCommOut recv_tot out 0)) (es i64 (call-leaf ml_rt_dtype_size (field-get P2pSlot dtype slots 0))))
           (if (or (< n 0) (< m 0) (= es 0) (!= (umulh n es) 0) (!= (umulh m es) 0)
                   (u> (* n es) (field-get P2pSlot nbytes slots 0)) (u> (* m es) (field-get P2pSlot nbytes slots 64)))
             (return -26))

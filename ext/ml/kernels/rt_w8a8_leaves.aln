@@ -5,6 +5,7 @@
 ;;; Compiled ahead of time to an ELF64 / Mach-O 64 object via ext/ml/kernels/build_fs_leaf_obj.aln
 ;;; with --target x86-64-none / aarch64-none --strict-unpriv --visibility hidden
 ;;; (zero undefined symbols, zero relocations, zero libc, zero dynamic allocation).
+;; @fs-prelude: dims mul
 
 ;; Returns the Typed Alien-S module forms for ext/ml/rt_cuda_w8a8.h.
 (def xa-w4b-w8a8-leaves-src ()
@@ -25,29 +26,6 @@
       (path u32) (fn_id u32) (gx u32) (gy u32)
       (bx u32) (aux0 u32) (aux1 u32) (pad0 u32)
       (ws_bytes u64) (sem_bytes u64) (mn u64) (pad1 u64))
-
-    ;; Total trap-free unsigned division for non-negative num and positive den.
-    (def- w4b_w8a8_udiv ((num i64) (den i64)) -> i64
-      (if (or (<= den 0) (< num 0)) (return 0))
-      (if (< num den) (return 0))
-      (let ((r i64 num) (q i64 0) (sh i64 (- (clz den) (clz num))))
-        (while (>= sh 0)
-          (let ((dv i64 (shl den sh)))
-            (if (>= r dv)
-              (let ()
-                (set! r (- r dv))
-                (set! q (bit-or q (shl 1 sh))))))
-          (set! sh (- sh 1)))
-        (return q)))
-
-    ;; Overflow-checked product a * b returning >= 0 (<= INT64_MAX) or -1 on overflow.
-    (def- w4b_w8a8_mul2 ((a i64) (b i64)) -> i64
-      (if (or (< a 0) (< b 0)) (return -1))
-      (if (or (= a 0) (= b 0)) (return 0))
-      (if (!= (umulh a b) 0) (return -1))
-      (let ((p i64 (* a b)))
-        (if (< p 0) (return -1))
-        (return p)))
 
     ;; Checks slot idx is present with dtype == dt, numel >= elems, and power-of-2 align.
     (def- w4b_w8a8_fits ((req (slice u8)) (idx i64) (dt i64) (elems i64) (align i64)) -> i64
@@ -92,7 +70,7 @@
              (sp i64 1))
         (if (and (< ctas_xy target) (and (>= num_k 4) (> ctas_xy 0)))
           (let ((half_k i64 (shr num_k 1)))
-            (set! sp (call-leaf w4b_w8a8_udiv (+ target (- ctas_xy 1)) ctas_xy))
+            (set! sp (call-leaf ml_dim_div (+ target (- ctas_xy 1)) ctas_xy))
             (if (> sp 8) (set! sp 8))
             (if (> sp half_k) (set! sp half_k))
             (if (< sp 1) (set! sp 1))))
@@ -100,7 +78,7 @@
 
     ;; Helper: fills cuBLASLt + dequant epilogue plan into out; returns 0 or -5 (overflow).
     (def- w4b_w8a8_fill_lt ((mn i64) (n i64) (out_f32 i64) (out (slice u8 mut))) -> i64
-      (let ((i32b i64 (call-leaf w4b_w8a8_mul2 mn 4)))
+      (let ((i32b i64 (call-leaf ml_mul mn 4)))
         (if (< i32b 0) (return -5))
         (let* ((work i64 (if (and (= out_f32 0) (= (bit-and n 3) 0)) (shr mn 2) mn))
                (gx i64 (shr (+ work 255) 8)))
@@ -126,9 +104,9 @@
              (out_f32 i64 (if (= (field-get W4bW8Slot dtype req (+ 64 (* 5 40))) 0) 1 0))
              (sp i64 sp_in) (ws_b i64 0) (sem_b i64 0))
         (if (> sp 1)
-          (let* ((sp_mn i64 (call-leaf w4b_w8a8_mul2 sp mn))
-                 (wb i64 (if (>= sp_mn 0) (call-leaf w4b_w8a8_mul2 sp_mn 4) -1))
-                 (sb i64 (call-leaf w4b_w8a8_mul2 ctas_xy 4)))
+          (let* ((sp_mn i64 (call-leaf ml_mul sp mn))
+                 (wb i64 (if (>= sp_mn 0) (call-leaf ml_mul sp_mn 4) -1))
+                 (sb i64 (call-leaf ml_mul ctas_xy 4)))
             (if (or (< wb 0) (or (< sb 0) (= has_ms 0)))
               (set! sp 1)
               (let () (set! ws_b wb) (set! sem_b sb)))))
@@ -153,7 +131,7 @@
             (field-put! W4bW8Plan ws_bytes out 0 (shl p0 2))
             (return 0)))
         (if (or (< p0 1) (or (< p1 1) (or (> p0 16777216) (> p1 16777216)))) (return -1))
-        (let ((prod i64 (call-leaf w4b_w8a8_mul2 p0 p1)))
+        (let ((prod i64 (call-leaf ml_mul p0 p1)))
           (if (< prod 0) (return -2))
           (if (= op 1)
             (let ((wdt i64 (field-get W4bW8Slot dtype req 64))
@@ -257,7 +235,7 @@
               (field-put! W4bW8Plan aux0 out 0 (if (and (!= hg 0) (= gdt 0)) 1 0))
               (return 0)))
           ;; op == 5 (SILU_MUL_QUANT_TOKEN) or op == 6 (QUANT_TOKEN)
-          (let ((in_need i64 (if (= op 5) (call-leaf w4b_w8a8_mul2 prod 2) prod))
+          (let ((in_need i64 (if (= op 5) (call-leaf ml_mul prod 2) prod))
                 (hi i64 (field-get W4bW8Slot present req 104)))
             (if (or (< in_need 0)
                     (or (= (call-leaf w4b_w8a8_fits req 0 8 in_need 16) 0)
@@ -289,9 +267,9 @@
                 (or (> m 16777216) (or (> n 16777216) (or (> k 16777216) (or (< mode 0) (> mode 2))))))))
           (return -1))
         (if (and (!= odt 8) (!= odt 0)) (return -2))
-        (let ((mk i64 (call-leaf w4b_w8a8_mul2 m k))
-              (nk i64 (call-leaf w4b_w8a8_mul2 n k))
-              (mn i64 (call-leaf w4b_w8a8_mul2 m n)))
+        (let ((mk i64 (call-leaf ml_mul m k))
+              (nk i64 (call-leaf ml_mul n k))
+              (mn i64 (call-leaf ml_mul m n)))
           (if (or (< mk 0) (or (< nk 0) (or (< mn 0)
                   (or (= (call-leaf w4b_w8a8_fits req 0 9 mk 16) 0)
                       (or (= (call-leaf w4b_w8a8_fits req 1 9 nk 16) 0)

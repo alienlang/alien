@@ -7,6 +7,7 @@
 ;;; group-router validation, and wide MoE / vocab-parallel embedding planners.
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --verify-ir
 ;;; --visibility hidden; pure integer, 0 UND, 0 relocs).
+;; @fs-prelude: udiv w4t eq24
 
 ;; Flat struct layouts pinned with _Static_assert in ext/ml/rt_cuda_kimi_fp8.h.
 (def xa-w10c-km-layout-src ()
@@ -39,17 +40,6 @@
 ;; Private string, math, slot-fit, overlap, and ASCII formatting helpers.
 (def xa-w10c-km-priv-src ()
   '(
-    ;; Matches ASCII slice s (len <= 24) against 3 little-endian u64 words.
-    (def- w10c_km_eq24 ((s (slice u8)) (n i64) (w0 i64) (w1 i64) (w2 i64)) -> i64
-      (if (!= (len s) n) (return 0))
-      (let ((i i64 0))
-        (while (< i n)
-          (let* ((w i64 (if (< i 8) w0 (if (< i 16) w1 w2)))
-                 (want i64 (bit-and (shr w (shl (bit-and i 7) 3)) 255)))
-            (if (!= (at s i) want) (return 0)))
-          (set! i (+ i 1)))
-        (return 1)))
-
     ;; Writes up to 24 literal ASCII bytes encoded in (w0, w1, w2) into out[off..off+n).
     (def- w10c_km_put24 ((out (slice u8 mut)) (off i64) (n i64) (w0 i64) (w1 i64) (w2 i64)) -> i64
       (let ((i i64 0))
@@ -60,24 +50,14 @@
           (set! i (+ i 1)))
         (return (+ off n))))
 
-    ;; Overflow-safe unsigned 64-bit integer division a / d (returns 0 if d == 0).
-    (def- w10c_km_udiv64 ((a i64) (d i64)) -> i64
-      (if (or (= d 0) (u< a d)) (return 0))
-      (let ((q i64 0) (r i64 a) (s i64 (- (clz d) (clz a))))
-        (while (>= s 0)
-          (let ((dv i64 (shl d s)))
-            (if (u>= r dv) (progn (set! r (- r dv)) (set! q (bit-or q (shl 1 s))))))
-          (set! s (- s 1)))
-        (return q)))
-
     ;; Formats non-negative decimal integer v (<= 10 digits) into out[off..); returns new offset.
     (def- w10c_km_put_dec ((out (slice u8 mut)) (off i64) (v i64)) -> i64
       (if (= v 0) (progn (put! out off 48) (return (+ off 1))))
       (let ((tmp i64 v) (nd i64 0))
-        (while (> tmp 0) (set! tmp (call-leaf w10c_km_udiv64 tmp 10)) (set! nd (+ nd 1)))
+        (while (> tmp 0) (set! tmp (call-leaf ml_udiv64 tmp 10)) (set! nd (+ nd 1)))
         (let ((pos i64 (+ off (- nd 1))) (cur i64 v))
           (while (> cur 0)
-            (let ((q i64 (call-leaf w10c_km_udiv64 cur 10)))
+            (let ((q i64 (call-leaf ml_udiv64 cur 10)))
               (put! out pos (+ 48 (- cur (* q 10))))
               (set! cur q) (set! pos (- pos 1))))
           (return (+ off nd)))))
@@ -94,10 +74,6 @@
         (let ((g i64 (shr n1 8)))
           (if (= g 0) (return 1))
           (return (if (u> g 65535) 65535 g)))))
-
-    ;; W4T packed u32 word count: ceil(n / 16) * 16 * (k / 8).
-    (def- w10c_km_w4t_words ((n i64) (k i64)) -> i64
-      (return (* (shl (shr (+ n 15) 4) 4) (shr k 3))))
 
     ;; True iff packed slot slots[idx] is present, CUDA-resident, non-null, matches dtype dt,
     ;; has numel >= need, nbytes >= numel * elem_size (no overflow or u64 address wrap), and 16-byte aligned dev_ptr.
@@ -154,32 +130,32 @@
     (def w10c_km_classify_verb ((verb (slice u8)) (ntoks i64) (out_nargs (slice u8 mut))) -> i64
       (if (or (slice-null? verb) (slice-null? out_nargs) (< (len out_nargs) 8)) (return -3))
       (let ((n i64 (len verb)) (vi i64 -1) (na i64 0))
-        (if (and (= n 12) (!= (call-leaf w10c_km_eq24 verb 12 4995143306889218379 1163018576 0) 0))
+        (if (and (= n 12) (!= (call-leaf ml_eq24 verb 12 4995143306889218379 1163018576 0) 0))
           (progn (set! vi 0) (set! na 0)))
         (if (and (< vi 0) (= n 14))
-          (if (!= (call-leaf w10c_km_eq24 verb 14 6079639939402650436 59585260052303 0) 0)
+          (if (!= (call-leaf ml_eq24 verb 14 6079639939402650436 59585260052303 0) 0)
             (progn (set! vi 1) (set! na 5))
-            (if (!= (call-leaf w10c_km_eq24 verb 14 4994295583424203083 57549866223455 0) 0)
+            (if (!= (call-leaf ml_eq24 verb 14 4994295583424203083 57549866223455 0) 0)
               (progn (set! vi 7) (set! na 10)))))
         (if (and (< vi 0) (= n 13))
-          (if (!= (call-leaf w10c_km_eq24 verb 13 6079639939402650436 361655394127 0) 0)
+          (if (!= (call-leaf ml_eq24 verb 13 6079639939402650436 361655394127 0) 0)
             (progn (set! vi 2) (set! na 6))
-            (if (!= (call-leaf w10c_km_eq24 verb 13 4777551055263975755 345046467653 0) 0)
+            (if (!= (call-leaf ml_eq24 verb 13 4777551055263975755 345046467653 0) 0)
               (progn (set! vi 10) (set! na 7)))))
         (if (and (< vi 0) (= n 16))
-          (if (!= (call-leaf w10c_km_eq24 verb 16 4706064107760863563 6291322307488472900 0) 0)
+          (if (!= (call-leaf ml_eq24 verb 16 4706064107760863563 6291322307488472900 0) 0)
             (progn (set! vi 3) (set! na 4))
-            (if (!= (call-leaf w10c_km_eq24 verb 16 6147222585589188939 6218702833312744788 0) 0)
+            (if (!= (call-leaf ml_eq24 verb 16 6147222585589188939 6218702833312744788 0) 0)
               (progn (set! vi 6) (set! na 6)))))
         (if (and (< vi 0) (= n 20))
-          (if (!= (call-leaf w10c_km_eq24 verb 20 4706064107760863563 5784415522691833668 878141240) 0)
+          (if (!= (call-leaf ml_eq24 verb 20 4706064107760863563 5784415522691833668 878141240) 0)
             (progn (set! vi 4) (set! na 12))
-            (if (!= (call-leaf w10c_km_eq24 verb 20 4994295583424203083 5645067813005842271 1128481119) 0)
+            (if (!= (call-leaf ml_eq24 verb 20 4994295583424203083 5645067813005842271 1128481119) 0)
               (progn (set! vi 9) (set! na 14)))))
-        (if (and (< vi 0) (= n 10) (!= (call-leaf w10c_km_eq24 verb 10 6147222585589188939 17748 0) 0))
+        (if (and (< vi 0) (= n 10) (!= (call-leaf ml_eq24 verb 10 6147222585589188939 17748 0) 0))
           (progn (set! vi 5) (set! na 11)))
         (if (and (< vi 0) (= n 24)
-                 (!= (call-leaf w10c_km_eq24 verb 24 4994295583424203083 4995689661456471903 6146368213884097887) 0))
+                 (!= (call-leaf ml_eq24 verb 24 4994295583424203083 4995689661456471903 6146368213884097887) 0))
           (progn (set! vi 8) (set! na 12)))
         (if (< vi 0)
           (if (and (>= n 5) (= (at verb 0) 75) (= (at verb 1) 73) (= (at verb 2) 77)
@@ -268,7 +244,7 @@
       (if (or (< nn 16) (> nn 16777216) (< kk 128) (> kk 1048576)
               (!= (bit-and nn 15) 0) (!= (bit-and kk 127) 0)) (return -1))
       (let* ((n i64 (* nn kk)) (bn i64 (call-leaf w10c_km_blk128 nn)) (bk i64 (call-leaf w10c_km_blk128 kk))
-             (nsc i64 (* bn bk)) (words i64 (call-leaf w10c_km_w4t_words nn kk)) (ng i64 (* nn (shr kk 7)))
+             (nsc i64 (* bn bk)) (words i64 (call-leaf ml_w4t_words nn kk)) (ng i64 (* nn (shr kk 7)))
              (w4b i64 (shr (+ ng 7) 3)))
         (if (or (!= (umulh nn kk) 0) (u>= n 4294967296) (!= (umulh bn bk) 0)
                 (= (call-leaf w10c_km_fits slots 0 9 n) 0) (= (call-leaf w10c_km_fits slots 1 0 nsc) 0)
@@ -335,8 +311,8 @@
                 (!= (bit-and ifull 127) 0) (!= (bit-and dd 127) 0)
                 (> (+ i0 ii) ifull) (> (+ e0 ee) 4096))
           (return -1))
-        (let* ((guw i64 (call-leaf w10c_km_w4t_words (shl ii 1) dd))
-               (dnw i64 (call-leaf w10c_km_w4t_words dd ii))
+        (let* ((guw i64 (call-leaf ml_w4t_words (shl ii 1) dd))
+               (dnw i64 (call-leaf ml_w4t_words dd ii))
                (gus i64 (* (shl ii 1) (shr dd 7))) (dns i64 (* dd (shr ii 7)))
                (raw i64 (* ii dd)) (mxw i64 (if (> guw dnw) guw dnw))
                (scb i64 (shl (* (+ (call-leaf w10c_km_blk128 dd) 1) (+ (call-leaf w10c_km_blk128 ii) 1)) 2)))
@@ -390,7 +366,7 @@
                 (< tkg 1) (> tkg 64) (< kk 1) (> kk 16) (< nm 0) (> nm 1)
                 (<= rscale_bits 0) (> rscale_bits 4696837146684686336))
           (return -1))
-        (let ((epg i64 (call-leaf w10c_km_udiv64 ee ng)))
+        (let ((epg i64 (call-leaf ml_udiv64 ee ng)))
           (if (or (!= (* epg ng) ee) (< epg 2) (> tkg ng) (> kk (* tkg epg))) (return -1)))
         (let ((te i64 (* tt ee)) (tk i64 (* tt kk)))
           (if (or (!= (umulh tt ee) 0) (!= (umulh tt kk) 0)
@@ -411,7 +387,7 @@
             (if (or (< tt 1) (> tt 65536) (< d1 8) (> d1 65536) (< d2 128) (> d2 65536)
                     (< ee 1) (> ee 512) (< kk 1) (> kk 16) (!= (bit-and d1 7) 0) (!= (bit-and d2 127) 0))
               (return -1))
-            (let* ((tot i64 (* tt kk)) (words i64 (* ee (call-leaf w10c_km_w4t_words (shl d1 1) d2)))
+            (let* ((tot i64 (* tt kk)) (words i64 (* ee (call-leaf ml_w4t_words (shl d1 1) d2)))
                    (sc i64 (* ee (* (shl d1 1) (shr d2 7))))
                    (has_o i64 (bit-and (shr (field-get W10cKmSlot meta slots 128) 9) 1))
                    (grp i64 (if (and (> tt 2) (!= has_o 0)) 1 0)))
@@ -439,7 +415,7 @@
         (if (or (< tt 1) (> tt 65535) (< d1 16) (> d1 65536) (< d2 128) (> d2 65536)
                 (< ee 1) (> ee 512) (< kk 1) (> kk 16) (!= (bit-and d1 15) 0) (!= (bit-and d2 127) 0))
           (return -1))
-        (let* ((tot i64 (* tt kk)) (words i64 (* ee (call-leaf w10c_km_w4t_words d1 d2)))
+        (let* ((tot i64 (* tt kk)) (words i64 (* ee (call-leaf ml_w4t_words d1 d2)))
                (sc i64 (* ee (* d1 (shr d2 7))))
                (has_o i64 (bit-and (shr (field-get W10cKmSlot meta slots 160) 9) 1))
                (has_dt i64 (bit-and (shr (field-get W10cKmSlot meta slots 224) 9) 1))
@@ -500,7 +476,7 @@
             (if (or (< tt 1) (> tt 65535) (< ii 8) (> ii 65536) (< dd 128) (> dd 16384)
                     (< ee 1) (> ee 512) (< kk 1) (> kk 16) (!= (bit-and ii 7) 0) (!= (bit-and dd 127) 0)
                     (> (* tt kk) 65535)) (return -1))
-            (let* ((tk i64 (* tt kk)) (words i64 (* ee (call-leaf w10c_km_w4t_words (shl ii 1) dd)))
+            (let* ((tk i64 (* tt kk)) (words i64 (* ee (call-leaf ml_w4t_words (shl ii 1) dd)))
                    (sc i64 (* ee (* (shl ii 1) (shr dd 7)))))
               (if (or (= (call-leaf w10c_km_fits slots 0 8 (* tt dd)) 0)
                       (= (call-leaf w10c_km_fits slots 1 3 words) 0)

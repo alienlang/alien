@@ -7,6 +7,7 @@
 ;;; GPTQ, SYMGPTQ, and TP-sliced AWQ loaders, overflow-safe strided shard row-offset checks, W4 GEMM
 ;;; pointer/grid planning, SYMGPTQ repack slice planning, and MoE expert offset planning.
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --visibility hidden).
+;; @fs-prelude: overlap
 
 ;; Shared flat C-ABI struct layouts (pinned with _Static_assert in ext/ml/rt_cuda_awq_gptq.h).
 (def xa-w8fc-layout-src ()
@@ -34,19 +35,12 @@
 ;; AWQ slot overlap/fit helpers and O(1) verb classifier.
 (def xa-w8fc-core-a-src ()
   '(
-    ;; Exact byte-range overlap check for [a0, a0+an) vs [b0, b0+bn).
-    (def- w8f_awq_ov ((a0 i64) (an i64) (b0 i64) (bn i64)) -> i64
-      (if (or (= an 0) (= bn 0)) (return 0))
-      (if (u<= a0 b0)
-        (return (if (u< (- b0 a0) an) 1 0))
-        (return (if (u< (- a0 b0) bn) 1 0))))
-
     ;; Returns 1 iff present W8fAwqSlot at off_a overlaps present slot at off_b.
     (def- w8f_awq_slot_ov ((slots (slice u8)) (oa i64) (ob i64)) -> i64
       (if (or (= (bit-and (shr (field-get W8fAwqSlot meta slots oa) 8) 1) 0)
               (= (bit-and (shr (field-get W8fAwqSlot meta slots ob) 8) 1) 0))
         (return 0))
-      (return (call-leaf w8f_awq_ov
+      (return (call-leaf ml_ranges_overlap
                 (field-get W8fAwqSlot ptr slots oa) (field-get W8fAwqSlot nbytes slots oa)
                 (field-get W8fAwqSlot ptr slots ob) (field-get W8fAwqSlot nbytes slots ob))))
 

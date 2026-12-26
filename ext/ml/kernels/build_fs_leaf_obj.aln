@@ -397,181 +397,9 @@
 ;; Shared Typed Alien-S @fs-helpers directive splicing
 ;; ---------------------------------------------------------------------------
 
-;; Returns the shared Typed Alien-S strict decimal u64 span parser template with __P__ prefix.
-(def- fs-helper-parse-u64-span () -> str
-  (string-join
-    (list
-      "    (def- __P__parse_u64_span ((s (slice u8)) (off i64) (n i64) (out (slice u8 mut))) -> i64"
-      "      (let ((slen i64 (len s)))"
-      "        (if (or (<= n 0) (< off 0) (< slen 0) (>= off slen) (> n (- slen off))"
-      "                (slice-null? s) (slice-null? out) (< (len out) 8))"
-      "          (return 0))"
-      "        (if (= n 1)"
-      "          (let ((d0 i64 (- (at s off) 48)))"
-      "            (if (u> d0 9) (return 0))"
-      "            (put-u64! out 0 d0)"
-      "            (return 1)))"
-      "        (let ((p i64 off) (end i64 (+ off n)) (v i64 0))"
-      "          (if (> end slen) (return 0))"
-      "          (if (<= n 19)"
-      "            (progn"
-      "              (let ((end4 i64 (- end 4)))"
-      "                (while (<= p end4)"
-      "                  (let ((d i64 (bit-xor (load-u32 s p) 808464432)))"
-      "                    (if (!= (bit-and (bit-or (+ d 101058054) d) 4042322160) 0)"
-      "                      (return 0))"
-      "                    (let* ((d1 i64 (bit-and (shr (* d 2561) 8) 16711935))"
-      "                           (cv i64 (bit-and (shr (* d1 6553601) 16) 65535)))"
-      "                      (set! v (+ (* v 10000) cv))))"
-      "                  (set! p (+ p 4))))"
-      "              (while (< p end)"
-      "                (let ((d i64 (- (at s p) 48)))"
-      "                  (if (u> d 9) (return 0))"
-      "                  (set! v (+ (* v 10) d)))"
-      "                (set! p (+ p 1))))"
-      "            (while (< p end)"
-      "              (let ((d i64 (- (at s p) 48)))"
-      "                (if (u> d 9) (return 0))"
-      "                (if (u>= v 1844674407370955161)"
-      "                  (if (or (u> v 1844674407370955161) (> d 5))"
-      "                    (return 0)))"
-      "                (set! v (+ (* v 10) d)))"
-      "              (set! p (+ p 1))))"
-      "          (put-u64! out 0 v)"
-      "          (return 1))))")
-    "\n"))
-
-;; Returns the shared Typed Alien-S decimal u64 formatter template with __P__ prefix.
-(def- fs-helper-fmt-u64-at () -> str
-  (string-join
-    (list
-      "    (def- __P__fmt_u64_at ((dst (slice u8 mut)) (start i64) (v i64)) -> i64"
-      "      (let ((dlen i64 (len dst)))"
-      "        (if (or (slice-null? dst) (< dlen 20) (u> start (- dlen 20)))"
-      "          (return 0))"
-      "        (if (u< v 10)"
-      "          (progn (put-u8! dst start (bit-and (+ 48 v) 255)) (return 1)))"
-      "        (if (u< v 100)"
-      "          (let* ((q i64 (shr (* v 205) 11))"
-      "                 (r i64 (- v (* q 10))))"
-      "            (put-u16! dst start (bit-and (bit-or (+ 48 q) (shl (+ 48 r) 8)) 65535))"
-      "            (return 2)))"
-      "        (let ((cur i64 v) (tail8 i64 0) (k8 i64 0) (mid4 i64 0) (has4 i64 0))"
-      "          (if (u>= cur 100000000)"
-      "            (let* ((q1 i64 (shr (umulh cur -6067343680855748867) 26))"
-      "                   (r1 i64 (- cur (* q1 100000000))))"
-      "              (set! tail8 r1)"
-      "              (set! k8 1)"
-      "              (set! cur q1)"
-      "              (if (u>= cur 100000000)"
-      "                (let* ((q2 i64 (shr (umulh cur -6067343680855748867) 26))"
-      "                       (r2 i64 (- cur (* q2 100000000))))"
-      "                  (set! tail8 (bit-or r2 (shl r1 32)))"
-      "                  (set! k8 2)"
-      "                  (set! cur q2)))))"
-      "          (if (u>= cur 10000)"
-      "            (let ((q3 i64 (shr (* cur 1759218605) 44)))"
-      "              (set! mid4 (- cur (* q3 10000)))"
-      "              (set! has4 1)"
-      "              (set! cur q3)))"
-      "          (let* ((h0 i64 (shr (* cur 5243) 19))"
-      "                 (p0 i64 (bit-or h0 (shl (- cur (* h0 100)) 16)))"
-      "                 (t0 i64 (bit-and (shr (* p0 205) 11) 983055))"
-      "                 (b4 i64 (bit-or t0 (shl (- p0 (* t0 10)) 8)))"
-      "                 (tz i64 (ctz b4))"
-      "                 (lead i64 (- 4 (shr tz 3)))"
-      "                 (w i64 (shr (bit-or b4 808464432) (bit-and tz -8))))"
-      "            (if (and (= has4 0) (= k8 0))"
-      "              (progn"
-      "                (if (= lead 4)"
-      "                  (progn (put-u32! dst start (bit-and w 4294967295)) (return 4)))"
-      "                (put-u16! dst start (bit-and w 65535))"
-      "                (put-u8! dst (+ start 2) (bit-and (shr w 16) 255))"
-      "                (return lead)))"
-      "            (put-u32! dst start (bit-and w 4294967295))"
-      "            (let ((p i64 (+ start lead)))"
-      "              (if (!= has4 0)"
-      "                (let* ((hc i64 (shr (* mid4 5243) 19))"
-      "                       (pc i64 (bit-or hc (shl (- mid4 (* hc 100)) 16)))"
-      "                       (tc i64 (bit-and (shr (* pc 205) 11) 983055))"
-      "                       (wc i64 (bit-or (bit-or tc (shl (- pc (* tc 10)) 8)) 808464432)))"
-      "                  (put-u32! dst p (bit-and wc 4294967295))"
-      "                  (set! p (+ p 4))))"
-      "              (while (> k8 0)"
-      "                (let* ((c8 i64 (bit-and tail8 4294967295))"
-      "                       (rh i64 (shr (* c8 1759218605) 44))"
-      "                       (rl i64 (- c8 (* rh 10000)))"
-      "                       (hh i64 (shr (* rh 5243) 19))"
-      "                       (lh i64 (shr (* rl 5243) 19))"
-      "                       (pk i64 (bit-or (bit-or hh (shl (- rh (* hh 100)) 16))"
-      "                                       (bit-or (shl lh 32) (shl (- rl (* lh 100)) 48))))"
-      "                       (ts i64 (bit-and (shr (* pk 205) 11) 4222189076152335))"
-      "                       (w8 i64 (bit-or (bit-or ts (shl (- pk (* ts 10)) 8)) 3472328296227680304)))"
-      "                  (put-u64! dst p w8)"
-      "                  (set! tail8 (shr tail8 32))"
-      "                  (set! p (+ p 8))"
-      "                  (set! k8 (- k8 1))))"
-      "              (return (- p start)))))))")
-    "\n"))
-
-;; Returns one shared Typed Alien-S helper definition templated with __P__ prefix, or raises if unknown.
+;; Exported half conversions need the calling module's ABI prefix. All private helpers live in the prelude.
 (def- fs-helper-template ((name str)) -> str
   (cond
-    ((equal name "udiv")
-     (string-join
-       (list
-         "    (def- __P__udiv ((num i64) (den i64)) -> i64"
-         "      (if (or (= den 0) (u< num den)) (return 0))"
-         "      (let ((q i64 0) (r i64 num) (sh i64 (- (clz den) (clz num))))"
-         "        (while (>= sh 0)"
-         "          (let ((dv i64 (shl den sh)))"
-         "            (if (u>= r dv)"
-         "              (let () (set! r (- r dv)) (set! q (bit-or q (shl 1 sh))))))"
-         "          (set! sh (- sh 1)))"
-         "        (return q)))")
-       "\n"))
-    ((equal name "urem")
-     (string-join
-       (list
-         "    (def- __P__urem ((num i64) (den i64)) -> i64"
-         "      (if (= den 0) (return 0))"
-         "      (let ((q i64 (call-leaf __P__udiv num den)))"
-         "        (return (- num (* q den)))))")
-       "\n"))
-    ((equal name "divides")
-     (string-join
-       (list
-         "    (def- __P__divides ((num i64) (den i64)) -> i64"
-         "      (if (= den 0) (return 0))"
-         "      (let ((q i64 (call-leaf __P__udiv num den)))"
-         "        (return (if (= (* q den) num) 1 0))))")
-       "\n"))
-    ((equal name "umul_le")
-     (string-join
-       (list
-         "    (def- __P__umul_le ((a i64) (b i64) (lim i64)) -> i64"
-         "      (if (!= (umulh a b) 0) (return 0))"
-         "      (return (if (u<= (* a b) lim) 1 0)))")
-       "\n"))
-    ((equal name "ovlp_rng")
-     (string-join
-       (list
-         "    (def- __P__ovlp_rng ((a0 i64) (alen i64) (b0 i64) (blen i64)) -> i64"
-         "      (if (or (= alen 0) (= blen 0)) (return 0))"
-         "      (if (u<= a0 b0)"
-         "        (return (if (u< (- b0 a0) alen) 1 0))"
-         "        (return (if (u< (- a0 b0) blen) 1 0))))")
-       "\n"))
-    ((equal name "mul2")
-     (string-join
-       (list
-         "    (def- __P__mul2 ((a i64) (b i64)) -> i64"
-         "      (if (or (< a 0) (< b 0)) (return -1))"
-         "      (if (!= (umulh a b) 0) (return -1))"
-         "      (let ((p i64 (* a b)))"
-         "        (if (< p 0) (return -1))"
-         "        (return p)))")
-       "\n"))
     ((equal name "f16_to_f32_bits")
      (string-join
        (list
@@ -626,8 +454,6 @@
          "                (if (or (> rem half) (and (= rem half) (!= (bit-and q 1) 0))) (set! q (+ q 1)))"
          "                (return (bit-or s16 q))))))))")
        "\n"))
-    ((equal name "parse_u64_span") (fs-helper-parse-u64-span))
-    ((equal name "fmt_u64_at") (fs-helper-fmt-u64-at))
     (t (error (cat "build_fs_leaf_obj: unknown @fs-helpers entry: " name)))))
 
 ;; Joins non-empty helper templates for names with prefix substitution.
@@ -822,11 +648,11 @@
     (cat (if (fx> (len bin-p) 0) (file-sha256 bin-p) "nobin") ":"
          (if (fx> (len src-p) 0) (file-sha256 src-p) "nosrc"))))
 
-;; Computes the cryptographic input key for a single leaf build (source, optional prelude, tools, target, format, visibility, ABI).
-(def- leaf-input-hash ((src str) (qdef str) (prelude str) (hidden bool) (allow-fp-simd bool) (meta-key str)) -> str (!fs-ro)
-  (let ((ph (if (fx> (len prelude) 0) (file-sha256 prelude) "")))
+;; Fingerprint the same source (including bundled siblings), prelude and ordered groups sent to the compiler.
+(def- leaf-input-hash ((source str) (qdef str) (pre-text str) (hidden bool) (allow-fp-simd bool) (meta-key str)) -> str
+  (let ((ph (s/bytes-to-hex (sha256 pre-text))))
     (s/bytes-to-hex (sha256 (cat meta-key "\n" (if hidden "h" "d") "\n" (if allow-fp-simd "fp-simd" "int")
-                                 "\n" qdef "\n" ph "\n" (file-sha256 src))))))
+                                 "\n" qdef "\n" ph "\n" (s/bytes-to-hex (sha256 source)))))))
 
 ;; Refuses symlink or directory target paths via sys-lstat.
 (def- refuse-bad-dst! ((path str) (label str)) -> i64 !fs-ro
@@ -1008,10 +834,10 @@
         (collect-xa-src-defs (cdr forms) acc)))))
 
 ;; Resolves --quoted-def: explicit comma-separated names, or auto-discovered `xa-*-src` defs from src.
-(def- resolve-quoted-def ((src str) (qdef str)) -> str (!fs-ro)
+(def- resolve-quoted-def ((src str) (source str) (qdef str)) -> str
   (if (and (fx> (len qdef) 0) (not (equal qdef "auto")))
     qdef
-    (let* ((forms (parse-lisp (read-file src)))
+    (let* ((forms (parse-lisp source))
            (defs (collect-xa-src-defs (if (pairp forms) forms nil) nil)))
       (if (null defs)
         (error (cat "build_fs_leaf_obj: auto-discovery found no (def xa-*-src ...) in " src))
@@ -1029,41 +855,66 @@
   (cat (w3a-part src "rt_safetensors_parse_leaves.aln") "\n" (w3a-part src "rt_safetensors_leaves.aln") "\n"
        (w3a-part src "rt_bulk_io_leaves.aln") "\n" (read-file src)))
 
+;; A bundle may request a group more than once; include only its first occurrence.
+(def- add-prelude-groups ((names (list str)) (seen (list str))) -> (list str)
+  (if (null names) seen
+    (add-prelude-groups (cdr names) (if (member (car names) seen) seen (cons (car names) seen)))))
+
+;; Import only requested quoted groups, in declaration order.
+(def- collect-prelude-groups ((lines (list str)) (seen (list str))) -> (list str)
+  (if (null lines) seen
+    (let ((tag ";; @fs-prelude:") (ln (car lines)))
+      (collect-prelude-groups (cdr lines)
+        (if (s/starts-with ln tag)
+          (add-prelude-groups (s/split-ws (sub ln (len tag) (len ln))) seen)
+          seen)))))
+
+;; Avoid splitting sources without imports. Explicit --prelude files can declare their own base groups.
+(def- prelude-groups ((text str) (seen (list str))) -> (list str)
+  (if (fx< (string-find text ";; @fs-prelude:" 0) 0) seen
+    (collect-prelude-groups (s/split-lines text) seen)))
+
 ;; Compiles, --strict-unpriv verifies, audits ELF64/Mach-O, and atomically publishes one leaf object + SHA-256 sidecar.
 ;; Reuses an existing regular out file ONLY when its sidecar cryptographically matches inputs, output bytes, and minos.
-(def- build-one-leaf! ((src str) (qdef-raw str) (out str) (prelude str) (stamp-key str)
+(def- build-one-leaf! ((repo str) (src str) (qdef-raw str) (out str) (prelude-opt str) (stamp-key str)
                        (alien str) (comp str) (verifier str) (tgt str)
                        (fmt str) (hidden bool) (allow-fp-simd bool) (plat-id i64) (minos-opt str) (minos-u32 i64)
                        (meta-key str) (no-cache bool) (opt str)) -> i64 (!fs !fs-ro !exec !try)
   (if (not (reg-stat-p (sys-lstat src)))
     (error (cat "build_fs_leaf_obj: missing or symlinked freestanding leaf source refused: " src)))
-  (if (and (fx> (len prelude) 0) (not (reg-stat-p (sys-lstat prelude))))
-    (error (cat "build_fs_leaf_obj: missing or symlinked leaf prelude: " prelude)))
   (let* ((bundle (equal qdef-raw "w3a"))
-         (joined (if bundle (w3a-source src) ""))
-         (qdef (if bundle (string-join (collect-xa-src-defs (parse-lisp joined) nil) ",") (resolve-quoted-def src qdef-raw)))
+         (src-data (if bundle (w3a-source src) (read-file src)))
+         (imports (prelude-groups src-data nil))
+         (explicit (fx> (len prelude-opt) 0))
+         (prelude (if (or explicit (null imports)) prelude-opt
+                    (sh/path-join repo "ext/ml/kernels/rt_w3_common_leaves.aln")))
+         (has-pre (fx> (len prelude) 0))
+         (_pre (if (and has-pre (not (reg-stat-p (sys-lstat prelude))))
+                 (error (cat "build_fs_leaf_obj: missing or symlinked leaf prelude: " prelude)) t))
+         (pre-text (if has-pre (read-file prelude) ""))
+         (groups (reverse (if explicit (prelude-groups pre-text imports) imports)))
+         (qdef (resolve-quoted-def src src-data (if bundle "auto" qdef-raw)))
+         (eff-qdef (cat (if explicit "xa-w3-common-src," "")
+                        (if (null groups) "" (cat "xa-ml-" (string-join groups "-src,xa-ml-") "-src,")) qdef))
          (sc-path (cat out ".sha256"))
          (_dc (progn (check-dest! out) (check-dest! sc-path)))
          (in-hash (if (fx> (len stamp-key) 0)
                     stamp-key
-                    (leaf-input-hash src qdef prelude hidden allow-fp-simd
-                      (if bundle (cat meta-key ":" (s/bytes-to-hex (sha256 joined))) meta-key))))
+                    (leaf-input-hash src-data eff-qdef pre-text hidden allow-fp-simd meta-key)))
          (sc-minos (if (fx> (len stamp-key) 0) "" minos-opt)))
     (if (and (not no-cache) (cache-hit-and-touch! out in-hash sc-minos allow-fp-simd))
       0
       (let* ((tok (s/bytes-to-hex (sys-random-bytes 8)))
-             (has-pre (fx> (len prelude) 0))
-             (src-data (if bundle joined (read-file src)))
-             (sp (splice-fs-helpers-lines (s/split-lines src-data) nil nil))
+             (sp (if (s/contains src-data ";; @fs-helpers:")
+                   (splice-fs-helpers-lines (s/split-lines src-data) nil nil) (cons nil src-data)))
              (need-tmp (or has-pre bundle (car sp)))
              (tmp-src (cat out ".tmp." tok ".src.aln"))
-             (eff-text (cat (if has-pre (cat (read-file prelude) "\n") "") (if (car sp) (cdr sp) src-data)))
+             (eff-text (if has-pre (cat pre-text "\n" (cdr sp)) (cdr sp)))
              (eff-src (if need-tmp
                         (if (write-file tmp-src eff-text)
                           tmp-src
                           (error (cat "build_fs_leaf_obj: write failed: " tmp-src)))
                         src))
-             (eff-qdef (if has-pre (cat "xa-w3-common-src," qdef) qdef))
              (tr (xa-try (lambda () -> i64
                            (compile-verify-publish! eff-src eff-qdef out sc-path in-hash sc-minos
                                                     alien comp verifier tgt fmt hidden allow-fp-simd
@@ -1286,7 +1137,7 @@
   (or (equal sel "w2") (equal sel "all") (equal sel "w2only") (equal sel "w2+w4")
       (equal sel "w9a") (equal sel "cpu-bf16") (equal sel "fs-leaves")))
 
-;; Returns Wave 9A (ext/ml/rt_cpu_bf16.h) freestanding Typed Alien-S leaf specs matching sel (zero prelude).
+;; Returns Wave 9A (ext/ml/rt_cpu_bf16.h) freestanding Typed Alien-S leaf specs matching sel.
 (def- w9a-leaf-specs ((sel str)) -> (list (list str))
   (if (w9a-selected-p sel)
     (list (list "ext/ml/kernels/rt_cpu_bf16_ffi_leaves.aln" "auto" "rt_cpu_bf16_ffi_leaves.o")
@@ -1791,7 +1642,7 @@
            (pre-rel (if (fx>= (length sp) 4) (nth 3 sp) ""))
            (pre (if (fx> (len pre-rel) 0) (sh/path-join repo pre-rel) ""))
            (sp-fp (or allow-fp-simd (and (fx>= (length sp) 5) (equal (nth 4 sp) "fp-simd")))))
-      (build-one-leaf! src (nth 1 sp) out pre "" alien comp verifier tgt fmt hidden sp-fp
+      (build-one-leaf! repo src (nth 1 sp) out pre "" alien comp verifier tgt fmt hidden sp-fp
                        plat-id minos-opt minos-u32 meta-key no-cache "-O2")
       (run-batch-loop (cdr rem) repo out-dir alien comp verifier tgt fmt hidden allow-fp-simd plat-id minos-opt minos-u32 meta-key no-cache (cons out acc)))))
 
@@ -1964,6 +1815,6 @@
         (refuse-symlink-kernel-tree! repo)
         (refuse-symlink-ancestors! src 256)
         (if (fx> (len prelude) 0) (refuse-symlink-ancestors! prelude 256) 0)
-        (build-one-leaf! src qdef out prelude stamp-key alien comp verifier tgt fmt hidden allow-fp-simd
+        (build-one-leaf! repo src qdef out prelude stamp-key alien comp verifier tgt fmt hidden allow-fp-simd
                          plat-id minos-opt minos-u32 (if size-opt (cat meta-key ":-Os") meta-key)
                          no-cache (if size-opt "-Os" "-O2"))))))

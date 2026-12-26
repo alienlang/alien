@@ -4,6 +4,7 @@
 ;;; Compiled ahead of time to an ELF64 / Mach-O 64 object via ext/ml/kernels/build_fs_leaf_obj.aln
 ;;; with --target x86-64-none / aarch64-none --strict-unpriv --visibility hidden
 ;;; (zero undefined symbols, zero relocations, zero libc, zero dynamic allocation).
+;; @fs-prelude: dims
 
 ;; Returns the Typed Alien-S module forms for ext/ml/rt_cuda_sampling.h.
 (def xa-w4b-sampling-leaves-src ()
@@ -36,20 +37,6 @@
     (struct-layout W4bSmpWsIo
       (nslots u32) (is_cap u32) (cur_stream u64) (need u64)
       (action u32) (slot_idx u32) (alloc_bytes u64) (clear_cap_mask u64))
-
-    ;; Total trap-free unsigned division for positive i64 num, den (returns 0 on invalid args).
-    (def- w4b_smp_udiv ((num i64) (den i64)) -> i64
-      (if (or (<= den 0) (< num 0)) (return 0))
-      (if (< num den) (return 0))
-      (let ((r i64 num) (q i64 0) (sh i64 (- (clz den) (clz num))))
-        (while (>= sh 0)
-          (let ((dv i64 (shl den sh)))
-            (if (>= r dv)
-              (let ()
-                (set! r (- r dv))
-                (set! q (bit-or q (shl 1 sh))))))
-          (set! sh (- sh 1)))
-        (return q)))
 
     ;; Overflow-checked graveyard capacity growth: returns 0 if already fits, -1 on overflow, else new cap.
     (def w4b_smp_grave_next_cap ((n_grave i64) (cap_grave i64) (extra i64)) -> i64
@@ -206,12 +193,12 @@
       (let* ((sh0 i64 (if (= kind 0) (if (>= b 16) 12 11) (if (>= b 16) 14 12)))
              (l0 i64 (shl 1 sh0))
              (maxl i64 (if (= kind 0) 8192 16384))
-             (cmax i64 (call-leaf w4b_smp_udiv 4096 k))
+             (cmax i64 (call-leaf ml_dim_div 4096 k))
              (c i64 (shr (+ v (- l0 1)) sh0)))
         (if (> c cmax) (set! c cmax))
         (if (< c 1) (set! c 1))
-        (let* ((l i64 (call-leaf w4b_smp_udiv (+ v (- c 1)) c))
-               (c2 i64 (call-leaf w4b_smp_udiv (+ v (- l 1)) l)))
+        (let* ((l i64 (call-leaf ml_dim_div (+ v (- c 1)) c))
+               (c2 i64 (call-leaf ml_dim_div (+ v (- l 1)) l)))
           (if (or (> l maxl) (or (> c2 65535) (and (= kind 1) (> (* c2 k) 4096))))
             (return -1))
           (return (bit-or (shl c2 32) l)))))
@@ -240,15 +227,15 @@
 
     ;; Fills top-p-only (C2, L2) shape and 256B-aligned workspace offsets into out; returns total dyn bytes.
     (def- w4b_smp_fill_tp_plan ((b i64) (v i64) (c i64) (out (slice u8 mut))) -> i64
-      (let* ((c2 i64 (call-leaf w4b_smp_udiv (+ 1023 b) b))
+      (let* ((c2 i64 (call-leaf ml_dim_div (+ 1023 b) b))
              (cmax i64 (shr (+ v 511) 9))
              (cmin i64 (shr (+ v 8191) 13)))
         (if (> c2 cmax) (set! c2 cmax))
         (if (> c2 256) (set! c2 256))
         (if (< c2 cmin) (set! c2 cmin))
         (if (< c2 1) (set! c2 1))
-        (let* ((l2 i64 (call-leaf w4b_smp_udiv (+ v (- c2 1)) c2))
-               (c2f i64 (call-leaf w4b_smp_udiv (+ v (- l2 1)) l2))
+        (let* ((l2 i64 (call-leaf ml_dim_div (+ v (- c2 1)) c2))
+               (c2f i64 (call-leaf ml_dim_div (+ v (- l2 1)) l2))
                (bc i64 (* b c))
                (bc2 i64 (* b c2f))
                (o0 i64 0)

@@ -6,6 +6,7 @@
 ;;;   - Shampoo tile sharding, block layout, pitch/grid, and cuBLASLt GEMM cache planner
 ;;;
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln --strict-unpriv --visibility hidden.
+;; @fs-prelude: dims
 
 ;; Shared C ABI struct layouts pinned by _Static_assert in ext/ml/rt_cuda_shampoo.h.
 (def xa-sh-layout-src ()
@@ -52,18 +53,6 @@
 ;; Bit-exact IEEE-754 F32/BF16/F16 codec and RNE hyperparameter validators.
 (def xa-sh-codec-src ()
   '(
-    ;; Total trap-free unsigned 64-bit division for positive den and non-negative num.
-    (def- w4a_sh_udiv ((num i64) (den i64)) -> i64
-      (if (or (<= den 0) (< num 0)) (return 0))
-      (if (< num den) (return 0))
-      (let ((r i64 num) (q i64 0) (sh i64 (- (clz den) (clz num))))
-        (while (>= sh 0)
-          (let ((dv i64 (shl den sh)))
-            (if (>= r dv)
-              (let () (set! r (- r dv)) (set! q (bit-or q (shl 1 sh))))))
-          (set! sh (- sh 1)))
-        (return q)))
-
     ;; Reads element i from buf (dtype: 0=F32, 1=BF16, 2=F16) and returns IEEE-754 binary32 bits.
     (def w4a_sh_read_f32_bits ((buf (slice u8)) (idx i64) (dtype i64)) -> i64
       (if (or (< (len buf) 0) (< idx 0)) (return 0))
@@ -299,11 +288,11 @@
                (pitch i64 (call-leaf w4a_sh_pitch (* md md)))
                ;; 6*sizeof(float) + 8*sizeof(double) = 24 + 64 = 88 bytes per pitch element.
                (scratch i64 (* pitch 88))
-               (br i64 (+ 1 (call-leaf w4a_sh_udiv (- rows 1) blk)))
-               (bc i64 (+ 1 (call-leaf w4a_sh_udiv (- cols 1) blk))))
+               (br i64 (+ 1 (call-leaf ml_dim_div (- rows 1) blk)))
+               (bc i64 (+ 1 (call-leaf ml_dim_div (- cols 1) blk))))
           (if (!= (umulh br bc) 0) (return -2))
           (let* ((tot i64 (* br bc))
-                 (cnt i64 (if (< rank tot) (+ 1 (call-leaf w4a_sh_udiv (- (- tot 1) rank) world)) 0)))
+                 (cnt i64 (if (< rank tot) (+ 1 (call-leaf ml_dim_div (- (- tot 1) rank) world)) 0)))
             ;; SIZE_MAX / sizeof(rt_shampoo_block=24) = 768614336404564650
             (if (u> cnt 768614336404564650) (return -2))
             (field-put! ShPlan block plan 0 blk)
@@ -327,10 +316,10 @@
         (if (= cnt 0) (let () (field-put! ShPlan state_bytes plan 0 0) (return 0)))
         (if (or (= rows 0) (or (= cols 0) (or (= blk 0) (or (> blk 1024)
               (or (= world 0) (or (>= rank world) (or (< cnt 0)
-              (or (< (len tiles) 0) (u> cnt (call-leaf w4a_sh_udiv (len tiles) 24))))))))))
+              (or (< (len tiles) 0) (u> cnt (call-leaf ml_dim_div (len tiles) 24))))))))))
           (return -2))
-        (let* ((br i64 (+ 1 (call-leaf w4a_sh_udiv (- rows 1) blk)))
-               (bc i64 (+ 1 (call-leaf w4a_sh_udiv (- cols 1) blk))))
+        (let* ((br i64 (+ 1 (call-leaf ml_dim_div (- rows 1) blk)))
+               (bc i64 (+ 1 (call-leaf ml_dim_div (- cols 1) blk))))
           (if (!= (umulh br bc) 0) (return -2))
           (let ((tot i64 (* br bc)) (bytes i64 0) (i i64 0))
             (while (< i cnt)
@@ -338,7 +327,7 @@
               (let* ((iw i64 (* i world))
                      (tile i64 (+ rank iw)))
                 (if (or (u< tile iw) (u>= tile tot)) (return -2))
-                (let* ((tr i64 (call-leaf w4a_sh_udiv tile bc))
+                (let* ((tr i64 (call-leaf ml_dim_div tile bc))
                        (tc i64 (- tile (* tr bc)))
                        (row i64 (* tr blk)) (col i64 (* tc blk))
                        (nr0 i64 (- rows row)) (nc0 i64 (- cols col))

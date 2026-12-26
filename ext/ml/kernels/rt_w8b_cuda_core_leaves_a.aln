@@ -5,6 +5,7 @@
 ;;;
 ;;; All struct sizes and field offsets are pinned by _Static_assert in ext/ml/rt_cuda_kernels.h.
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln --strict-unpriv --visibility hidden.
+;; @fs-prelude: udiv
 
 ;; Shared C ABI struct layouts pinned by _Static_assert in ext/ml/rt_cuda_kernels.h.
 (def xa-w8b-ck-layout-src ()
@@ -112,19 +113,7 @@
       (put! dst (+ off 4) 99) (put! dst (+ off 5) 45) (put! dst (+ off 6) 104) (put! dst (+ off 7) 119)
       (put! dst (+ off 8) 99) (put! dst (+ off 9) 97) (put! dst (+ off 10) 112) (put! dst (+ off 11) 115)
       (put! dst (+ off 12) 47)
-      (return (+ off 13)))
-
-    ;; Total trap-free unsigned 64-bit division (returns 0 if den == 0).
-    (def- w8b_ck_udiv64 ((num i64) (den i64)) -> i64
-      (if (= den 0) (return 0))
-      (if (u< num den) (return 0))
-      (let ((r i64 num) (q i64 0) (sh i64 (- (clz den) (clz num))))
-        (while (>= sh 0)
-          (let ((dv i64 (shl den sh)))
-            (if (u>= r dv)
-              (progn (set! r (- r dv)) (set! q (bit-or q (shl 1 sh))))))
-          (set! sh (- sh 1)))
-        (return q)))))
+      (return (+ off 13)))))
 
 ;; Cache directory path builder/validator and glibc/CPUID hwcaps classification.
 (def xa-w8b-ck-hwcaps-src ()
@@ -1282,9 +1271,9 @@
     ;; Trap-free 3D grid coordinate decoder: writes (bx_i, by_i, bz_i) as u32[3] into out_xyz (12 B).
     (def w8b_ck_grid3d_decode ((idx i64) (gx i64) (gxy i64) (out_xyz (slice u8 mut))) -> i64
       (if (or (< (len out_xyz) 12) (<= gx 0) (<= gxy 0) (< idx 0) (< gxy gx)) (return 0))
-      (let* ((bz_i i64 (call-leaf w8b_ck_udiv64 idx gxy))
+      (let* ((bz_i i64 (call-leaf ml_udiv64 idx gxy))
              (rem i64 (- idx (* bz_i gxy)))
-             (by_i i64 (call-leaf w8b_ck_udiv64 rem gx))
+             (by_i i64 (call-leaf ml_udiv64 rem gx))
              (bx_i i64 (- rem (* by_i gx))))
         (if (or (u> bx_i 4294967295) (u> by_i 4294967295) (u> bz_i 4294967295)) (return 0))
         (put-u32! out_xyz 0 (bit-and bx_i 4294967295))

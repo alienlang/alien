@@ -4,6 +4,7 @@
 ;;; scalar-int parsing & decimal formatting, bit-exact IEEE-754 FP16/BF16 conversions, IEEE 802.3 CRC-32,
 ;;; FIPS 180-4 SHA-256, embedding history tracking, cgroup/spin-pool math, and graph-use range checks.
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --verify-ir --visibility hidden).
+;; @fs-prelude: udiv mod digits format
 
 ;; Shared flat struct layouts (pinned with _Static_assert in ext/ml/rt_common.h).
 (def xa-cmn-layout-src ()
@@ -33,37 +34,6 @@
 ;; Dtype metadata/parsing, 60-bit handle arithmetic, and unsigned division helper.
 (def xa-cmn-core-src ()
   '(
-    ;; Total unsigned 64-bit integer division (returns 0 when b == 0).
-    (def- cmn_udiv64 ((a i64) (b i64)) -> i64
-      (if (or (= b 0) (u< a b)) (return 0))
-      (let* ((sh i64 (- (clz b) (clz a)))
-             (d i64 (shl b sh))
-             (q i64 0)
-             (rem i64 a)
-             (k i64 sh))
-        (while (>= k 0)
-          (set! q (shl q 1))
-          (if (u>= rem d)
-            (progn
-              (set! rem (- rem d))
-              (set! q (bit-or q 1))))
-          (set! d (shr d 1))
-          (set! k (- k 1)))
-        (return q)))
-
-    ;; Total unsigned 64-bit integer remainder (returns a when b == 0).
-    (def- cmn_urem64 ((a i64) (b i64)) -> i64
-      (if (or (= b 0) (u< a b)) (return a))
-      (let* ((sh i64 (- (clz b) (clz a)))
-             (d i64 (shl b sh))
-             (rem i64 a)
-             (k i64 sh))
-        (while (>= k 0)
-          (if (u>= rem d) (set! rem (- rem d)))
-          (set! d (shr d 1))
-          (set! k (- k 1)))
-        (return rem)))
-
     ;; Returns element byte size for RtDtype (0..9), or 0 for unknown codes.
     (def cmn_as_dtype_size ((dt i64)) -> i64
       (if (or (= dt 0) (= dt 2) (= dt 3)) (return 4))
@@ -140,13 +110,12 @@
 ;; Strict ASCII u64/i64/hex/scalar-int parsing and decimal u64 formatting.
 (def xa-cmn-parse-src ()
   '(
-    ;; @fs-helpers: cmn_ parse_u64_span fmt_u64_at
 
     ;; Parses strict unsigned decimal ASCII digits in s[start..len(s)); writes u64 to out[0..8), returns 1 ok / 0 fail.
     (def- cmn_parse_u64_from ((s (slice u8)) (start i64) (out (slice u8 mut))) -> i64
       (let ((n i64 (len s)))
         (if (or (< start 0) (>= start n)) (return 0))
-        (return (call-leaf cmn_parse_u64_span s start (- n start) out))))
+        (return (call-leaf ml_parse_u64_span s start (- n start) out))))
 
     ;; Parses strict unsigned 64-bit decimal integer (no sign, no whitespace); returns 1 ok / 0 fail.
     (def cmn_as_parse_u64 ((s (slice u8)) (out (slice u8 mut))) -> i64
@@ -190,7 +159,7 @@
 
     ;; Formats unsigned 64-bit integer v into dst[0..n) without NUL (requires len(dst) >= 20); returns n.
     (def cmn_as_fmt_u64 ((dst (slice u8 mut)) (v i64)) -> i64
-      (return (call-leaf cmn_fmt_u64_at dst 0 v)))
+      (return (call-leaf ml_fmt_u64_at dst 0 v)))
 
     ;; Parses integer/bool/u8 scalar tokens and fixed-width hex float bit tokens into out[0..8).
     ;; Returns: 1 = parsed into out[0..8), 0 = invalid, 2 = non-hex float token (caller uses strtof/strtod).
@@ -458,7 +427,7 @@
         (if (or (u< row w3) (!= (umulh h row) 0)) (return 0))
         (let ((raw i64 (* h row)))
           (if (u> raw 2147483632) (return 0))
-          (let* ((nblk i64 (call-leaf cmn_udiv64 (+ raw 65534) 65535))
+          (let* ((nblk i64 (call-leaf ml_udiv64 (+ raw 65534) 65535))
                  (zlen i64 (+ (+ raw (* nblk 5)) 6)))
             (if (or (u> zlen 2147483647) (u< zlen raw)) (return 0))
             (let ((tot i64 (+ zlen 57)))
@@ -481,7 +450,7 @@
              (tot i64 (call-leaf cmn_png_total_bytes w h)))
         (if (or (= tot 0) (< (len png) tot)) (return 0))
         (let* ((w3 i64 (* w 3)) (row i64 (+ w3 1)) (raw i64 (* h row))
-               (nblk i64 (call-leaf cmn_udiv64 (+ raw 65534) 65535))
+               (nblk i64 (call-leaf ml_udiv64 (+ raw 65534) 65535))
                (zlen i64 (+ (+ raw (* nblk 5)) 6)) (ign i64 0))
           (if (u< (len rgb) (* h w3)) (return 0))
           (put-u64! png 0 727905341920923785)
@@ -508,14 +477,14 @@
                     (set! s1 (+ s1 b)) (set! s2 (+ s2 s1)) (set! cnt (+ cnt 1))
                     (if (= cnt 5552)
                       (progn
-                        (set! s1 (call-leaf cmn_urem64 s1 65521))
-                        (set! s2 (call-leaf cmn_urem64 s2 65521))
+                        (set! s1 (call-leaf ml_rem_or_self s1 65521))
+                        (set! s2 (call-leaf ml_rem_or_self s2 65521))
                         (set! cnt 0))))
                   (set! i (+ i 1)) (set! done (+ done 1)))
                 (if (> cnt 0)
                   (progn
-                    (set! s1 (call-leaf cmn_urem64 s1 65521))
-                    (set! s2 (call-leaf cmn_urem64 s2 65521))))))
+                    (set! s1 (call-leaf ml_rem_or_self s1 65521))
+                    (set! s2 (call-leaf ml_rem_or_self s2 65521))))))
             (set! ign (call-leaf cmn_put_be32 png zp (bit-or (shl s2 16) s1)))
             (set! ign (call-leaf cmn_put_be32 png (+ 41 zlen)
                                  (call-leaf cmn_crc32_range_tab 0 png (bit-or (shl 37 32) (+ zlen 4)) cfg)))
@@ -738,7 +707,7 @@
     ;; Clamps thread count cur_n against cgroup quota/period (both > 0), minimum 1.
     (def cmn_as_cgroup_limit ((quota i64) (period i64) (cur_n i64)) -> i64
       (if (or (= quota 0) (= period 0)) (return cur_n))
-      (let ((cpus i64 (call-leaf cmn_udiv64 quota period)))
+      (let ((cpus i64 (call-leaf ml_udiv64 quota period)))
         (if (u< cpus cur_n)
           (return (if (!= cpus 0) cpus 1))
           (return cur_n))))
@@ -754,7 +723,7 @@
             (if (> m 10000) (set! m 10000))
             (set! iter_ns m)))
         (let* ((target_ns i64 (* su 1000))
-               (iters i64 (call-leaf cmn_udiv64 (+ target_ns (- iter_ns 1)) iter_ns)))
+               (iters i64 (call-leaf ml_udiv64 (+ target_ns (- iter_ns 1)) iter_ns)))
           (if (< iters 1) (set! iters 1))
           (if (> iters 2000000) (set! iters 2000000))
           (return iters))))

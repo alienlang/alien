@@ -5,6 +5,7 @@
 ;;; parsing, 64-bit payload checksums, delta checkpoint header init/validation/body verification,
 ;;; snapshot geometry, and verb classification into zero-GC, zero-UND freestanding Typed Alien-S.
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --verify-ir --visibility hidden).
+;; @fs-prelude: dtype finite64
 
 ;; Flat struct layouts pinned with _Static_assert in ext/ml/rt_cuda_elastic_tbe.h.
 (def xa-w7e-layout-src ()
@@ -73,15 +74,6 @@
       (if (u> x 0xFFFFFFFFFFFFFF00) (return -1))
       (return (bit-and (+ x 255) -256)))
 
-    ;; Returns dtype byte width for RtDtype enum (DT_F32=0..DT_U8=9), or 0 if invalid.
-    (def- etbe_dtype_sz ((dt i64)) -> i64
-      (cond
-        ((or (= dt 0) (= dt 2) (= dt 3)) (return 4))
-        ((or (= dt 1) (= dt 4) (= dt 5)) (return 8))
-        ((or (= dt 7) (= dt 8)) (return 2))
-        ((or (= dt 6) (= dt 9)) (return 1))
-        (else (return 0))))
-
     ;; Returns 1 iff unsigned a * b * c fits in 64 bits.
     (def- etbe_mul3_ok ((a i64) (b i64) (c i64)) -> i64
       (if (!= (umulh a b) 0) (return 0))
@@ -89,19 +81,15 @@
         (if (!= (umulh ab c) 0) (return 0))
         (return 1)))
 
-    ;; Returns 1 iff f64 bit pattern is finite.
-    (def- etbe_f64_finite ((bits i64)) -> i64
-      (return (if (= (bit-and (shr bits 52) 2047) 2047) 0 1)))
-
     ;; Returns 1 iff f64 bit pattern is finite and >= 0.0 (accepts -0.0).
     (def- etbe_f64_nonneg ((bits i64)) -> i64
-      (if (= (call-leaf etbe_f64_finite bits) 0) (return 0))
+      (if (= (call-leaf ml_finite_f64 bits) 0) (return 0))
       (if (or (>= bits 0) (= (bit-and bits 0x7FFFFFFFFFFFFFFF) 0)) (return 1))
       (return 0))
 
     ;; Returns 1 iff f64 bit pattern is finite and > 0.0.
     (def- etbe_f64_pos ((bits i64)) -> i64
-      (if (= (call-leaf etbe_f64_finite bits) 0) (return 0))
+      (if (= (call-leaf ml_finite_f64 bits) 0) (return 0))
       (return (if (> bits 0) 1 0)))
 
     ;; Returns log2 warp-group size for BF16 (D in {32,64,128,256}) or F32 (D in {16,32,64,128}), else -1.
@@ -346,7 +334,7 @@
           (return -1))
         (if (or (= (call-leaf etbe_f64_nonneg lr_b) 0)
                 (= (call-leaf etbe_f64_nonneg eps_b) 0)
-                (= (call-leaf etbe_f64_finite wd_b) 0))
+                (= (call-leaf ml_finite_f64 wd_b) 0))
           (return -2))
         (let* ((tw_f i64 (field-get EtbeSlotDesc flags slots 0))
                (tw_dt i64 (field-get EtbeSlotDesc dtype slots 0))
@@ -585,7 +573,7 @@
               (let* ((dt i64 (field-get EtbeMigIn dtype ops_in ioff))
                      (num i64 (field-get EtbeMigIn numel ops_in ioff))
                      (dp i64 (field-get EtbeMigIn dev_ptr ops_in ioff))
-                     (esz i64 (call-leaf etbe_dtype_sz dt))
+                     (esz i64 (call-leaf ml_rt_dtype_size dt))
                      (end i64 (+ eoff ecnt)))
                 ;; flags bit0=present, bit1=is_cuda, bit2=nccl_dt_ok
                 (if (or (!= (bit-and fl 7) 7) (= esz 0) (< num 0) (u< end eoff) (u> end num))
@@ -613,7 +601,7 @@
       (if (or (slice-null? out) (< (len out) (sizeof EtbeSnapGeom))) (return 0))
       (if (or (< max_dirty 0) (<= D 0) (> max_dirty 0x7FFFFFFF) (> D 0x7FFFFFFF)) (return 0))
       (let* ((max_pin i64 2147483648)
-             (esz i64 (call-leaf etbe_dtype_sz dt)))
+             (esz i64 (call-leaf ml_rt_dtype_size dt)))
         (if (or (= esz 0) (u> dense_total max_pin)) (return 0))
         (if (= (call-leaf etbe_mul3_ok max_dirty D esz) 0) (return 0))
         (let ((wb i64 (* (* max_dirty D) esz)))
@@ -801,7 +789,7 @@
              (n_dense i64 (field-get EtbeDeltaHdr n_dense hdr 0))
              (n_dirty i64 (field-get EtbeDeltaHdr n_dirty hdr 0))
              (dense_tot i64 (field-get EtbeDeltaHdr dense_total_bytes hdr 0))
-             (esz i64 (call-leaf etbe_dtype_sz want_dt)))
+             (esz i64 (call-leaf ml_rt_dtype_size want_dt)))
         (if (or (!= magic0 0x3130303044425445) (!= ver 1) (!= dt want_dt) (!= D want_D)
                 (= esz 0) (u> n_dense 128) (u> n_dirty 0x7FFFFFFF))
           (return 0))
@@ -829,7 +817,7 @@
              (n_dense i64 (field-get EtbeDeltaHdr n_dense hdr 0))
              (dense_tot i64 (field-get EtbeDeltaHdr dense_total_bytes hdr 0))
              (want_hash i64 (field-get EtbeDeltaHdr payload_hash hdr 0))
-             (esz i64 (call-leaf etbe_dtype_sz dt))
+             (esz i64 (call-leaf ml_rt_dtype_size dt))
              (blen i64 (len body)))
         (if (or (< blen 0) (and (> blen 0) (slice-null? body)) (= esz 0)
                 (<= D 0) (u> D 0x7FFFFFFF) (u> n_dirty 0x7FFFFFFF) (u> n_dense 128)
@@ -893,7 +881,7 @@
       (if (or (<= D 0) (> D 0x7FFFFFFF) (< tw_numel 0) (< acc_numel 0)
               (< n_dirty 0) (> n_dirty 0x7FFFFFFF) (< n_dense 0) (> n_dense 128))
         (return -1))
-      (let* ((esz i64 (call-leaf etbe_dtype_sz dt))
+      (let* ((esz i64 (call-leaf ml_rt_dtype_size dt))
              (lr0 i64 (udiv tw_numel D))
              (local_rows i64 (if (u< acc_numel lr0) acc_numel lr0))
              (e1 i64 (+ dst_base dst_cnt))

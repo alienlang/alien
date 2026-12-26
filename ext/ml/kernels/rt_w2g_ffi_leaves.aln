@@ -6,6 +6,7 @@
 ;;; lookup, Shampoo handle/create/step/AdamClippy/RowwiseAdagrad validation, WGMMA jagged-attn
 ;;; & grouped-GEMM descriptor/slot validation + range clamping, and SwishLN fwd/bwd validation.
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --visibility hidden).
+;; @fs-prelude: mod mul-ok index finite
 
 ;; Shared flat struct layouts (pinned with _Static_assert in rt_ffi_{shampoo,swish_ln,sm90a_wgmma}.h).
 (def xa-w2gf-layout-src ()
@@ -139,16 +140,11 @@
           (set! i (+ i 1)))
         (return 0)))
 
-    ;; Reads signed i32 at offs[idx * 4].
-    (def- w2gf_load_i32 ((offs (slice u8)) (idx i64)) -> i64
-      (let ((u i64 (load-u32 offs (shl idx 2))))
-        (return (if (>= u 2147483648) (- u 4294967296) u))))
-
     ;; Clamps cu_seqlens[idx..idx+1] into [0, total] with s <= e, writing (s, e) to out_se[0..16).
     (def w2gf_as_clamp_range ((offs (slice u8)) (idx i64) (total i64) (out_se (slice u8 mut))) -> i64
       (if (or (< idx 0) (< total 0) (< (len out_se) 16) (< (len offs) 8) (u> idx (- (shr (len offs) 2) 2))) (return -1))
-      (let ((rs i64 (call-leaf w2gf_load_i32 offs idx))
-            (re i64 (call-leaf w2gf_load_i32 offs (+ idx 1))))
+      (let ((rs i64 (call-leaf ml_i32_at offs idx))
+            (re i64 (call-leaf ml_i32_at offs (+ idx 1))))
         (if (< rs 0) (set! rs 0))
         (if (< re rs) (set! re rs))
         (if (> rs total) (set! rs total))
@@ -164,8 +160,8 @@
       (if (or (< (len offs) 4) (u> b_cnt (- (shr (len offs) 2) 1))) (return -1))
       (let ((mx i64 0) (b i64 0))
         (while (< b b_cnt)
-          (let ((rs i64 (call-leaf w2gf_load_i32 offs b))
-                (re i64 (call-leaf w2gf_load_i32 offs (+ b 1))))
+          (let ((rs i64 (call-leaf ml_i32_at offs b))
+                (re i64 (call-leaf ml_i32_at offs (+ b 1))))
             (if (< rs 0) (set! rs 0))
             (if (< re rs) (set! re rs))
             (if (> rs total) (set! rs total))
@@ -178,28 +174,6 @@
 ;; Shared arithmetic, backing validation, byte-range overlap, pairwise disjointness, and SID table lookup.
 (def xa-w2gf-common-src ()
   '(
-    ;; Unsigned 64-bit remainder a % d (d > 0) in O(log(a/d)) via clz-aligned binary division.
-    (def- w2gf_u64_rem ((a i64) (d i64)) -> i64
-      (if (or (= d 0) (u< a d)) (return a))
-      (if (= (bit-and d (- d 1)) 0) (return (bit-and a (- d 1))))
-      (let ((rem i64 a) (s i64 (- (clz d) (clz a))))
-        (while (>= s 0)
-          (let ((ds i64 (shl d s)))
-            (if (u>= rem ds) (set! rem (- rem ds))))
-          (set! s (- s 1)))
-        (return rem)))
-
-    ;; True (1) iff non-negative i64 product a * b fits in signed i64 (<= INT64_MAX).
-    (def- w2gf_i64_mul_ok ((a i64) (b i64)) -> i64
-      (if (or (< a 0) (< b 0)) (return 0))
-      (if (or (= a 0) (= b 0)) (return 1))
-      (if (!= (umulh a b) 0) (return 0))
-      (return (if (>= (* a b) 0) 1 0)))
-
-    ;; True (1) iff u32 f32 bits represent a finite float.
-    (def- w2gf_f32_finite ((u i64)) -> i64
-      (return (if (< (bit-and u 2147483647) 2139095040) 1 0)))
-
     ;; Validates one W2gFfiSlot backing (matching ffi_common_validate_backing).
     ;; Returns 0=ok, 1=malformed backing, 2=misaligned/null CUDA, 3=misaligned/null host.
     (def w2gf_as_validate_backing ((slot (slice u8))) -> i64
@@ -216,7 +190,7 @@
         (let ((exp_b i64 (* numel eb)))
           (if (or (!= nbytes exp_b) (and (= is_ext 0) (u> nbytes alloc))) (return 1)))
         (if (!= nbytes 0)
-          (let ((rem i64 (call-leaf w2gf_u64_rem addr eb)))
+          (let ((rem i64 (call-leaf ml_rem_or_self addr eb)))
             (if (or (= addr 0) (!= rem 0) (u> nbytes (- -1 addr)))
               (return (if (!= is_cu 0) 2 3)))))
         (return 0)))
@@ -310,7 +284,7 @@
     ;; Validates alien_ml_ffi_shampoo_step slots[2]={w, g}, rows*cols, non-alias, and graft <= 1.
     ;; Returns: 0=ok, 1=bad dtype, 2=bad shape, 3=alias, 4=bad graft.
     (def w2gf_as_shampoo_step_validate ((slots (slice u8)) (rows i64) (cols i64) (graft i64)) -> i64
-      (if (or (< (len slots) 96) (< rows 0) (< cols 0) (= (call-leaf w2gf_i64_mul_ok rows cols) 0)) (return 2))
+      (if (or (< (len slots) 96) (< rows 0) (< cols 0) (= (call-leaf ml_mul_ok rows cols) 0)) (return 2))
       (let* ((dw i64 (bit-and (field-get W2gFfiSlot meta slots 0) 255))
              (dg i64 (bit-and (field-get W2gFfiSlot meta slots 48) 255))
              (nw i64 (field-get W2gFfiSlot numel slots 0))
@@ -470,17 +444,17 @@
         (if (and (!= D 64) (!= D 128) (!= D 192) (!= D 256)) (return 2))
         (if (u> mode 3) (return 3))
         (if (or (< B 0) (< tq 0) (< tk 0) (< mq 0) (<= H 0) (<= Hkv 0)
-                (!= (call-leaf w2gf_u64_rem H Hkv) 0))
+                (!= (call-leaf ml_rem_or_self H Hkv) 0))
           (return 4))
-        (if (or (= (call-leaf w2gf_f32_finite es) 0) (= (call-leaf w2gf_f32_finite os) 0))
+        (if (or (= (call-leaf ml_finite_f32 es) 0) (= (call-leaf ml_finite_f32 os) 0))
           (return 5))
         (if (= B 9223372036854775807) (return 6))
-        (if (or (= (call-leaf w2gf_i64_mul_ok H D) 0) (= (call-leaf w2gf_i64_mul_ok Hkv D) 0))
+        (if (or (= (call-leaf ml_mul_ok H D) 0) (= (call-leaf ml_mul_ok Hkv D) 0))
           (return 6))
         (let ((hd i64 (* H D)) (hkvd i64 (* Hkv D)))
-          (if (or (= (call-leaf w2gf_i64_mul_ok tq hd) 0)
-                  (= (call-leaf w2gf_i64_mul_ok tk hkvd) 0)
-                  (= (call-leaf w2gf_i64_mul_ok tq H) 0))
+          (if (or (= (call-leaf ml_mul_ok tq hd) 0)
+                  (= (call-leaf ml_mul_ok tk hkvd) 0)
+                  (= (call-leaf ml_mul_ok tq H) 0))
             (return 6))
           (let ((non_empty i64 (if (and (> B 0) (> tq 0) (> mq 0)) 1 0)))
             (if (!= non_empty 0)
@@ -553,15 +527,15 @@
         (if (!= res 0) (return 1))
         (if (u> ep 3) (return 2))
         (if (or (< G 0) (< tM 0) (< K 0) (< N 0)) (return 3))
-        (if (or (= (call-leaf w2gf_f32_finite as) 0) (= (call-leaf w2gf_f32_finite ois) 0))
+        (if (or (= (call-leaf ml_finite_f32 as) 0) (= (call-leaf ml_finite_f32 ois) 0))
           (return 4))
         (if (or (= G 9223372036854775807)
-                (= (call-leaf w2gf_i64_mul_ok tM K) 0)
-                (= (call-leaf w2gf_i64_mul_ok G N) 0)
-                (= (call-leaf w2gf_i64_mul_ok tM N) 0))
+                (= (call-leaf ml_mul_ok tM K) 0)
+                (= (call-leaf ml_mul_ok G N) 0)
+                (= (call-leaf ml_mul_ok tM N) 0))
           (return 5))
         (let ((gn i64 (* G N)))
-          (if (= (call-leaf w2gf_i64_mul_ok gn K) 0) (return 5))
+          (if (= (call-leaf ml_mul_ok gn K) 0) (return 5))
           (field-put! W2gFfiOut v0 out 0 (* tM K))
           (field-put! W2gFfiOut v1 out 0 (* gn K))
           (field-put! W2gFfiOut v2 out 0 (+ G 1))
@@ -621,7 +595,7 @@
         (if (!= res 0) (return 1))
         (if (u> mode 3) (return 2))
         (if (or (< M 0) (< D 0)) (return 3))
-        (if (= (call-leaf w2gf_i64_mul_ok M D) 0) (return 4))
+        (if (= (call-leaf ml_mul_ok M D) 0) (return 4))
         (if (or (<= eps 0) (>= eps 2139095040)) (return 5))
         (if (and (>= fsc 2139095040) (!= fsc 2147483648)) (return 6))
         (field-put! W2gFfiOut v0 out 0 (* M D))
@@ -644,7 +618,7 @@
       (if (or (< (len slots) 528) (< (len desc) (sizeof W2gSwishFwdDesc)) (< (len out) (sizeof W2gFfiOut))) (return 20))
       (let* ((M i64 (field-get W2gSwishFwdDesc M desc 0))
              (D i64 (field-get W2gSwishFwdDesc D desc 0)))
-        (if (or (< M 0) (< D 0) (= (call-leaf w2gf_i64_mul_ok M D) 0)) (return 20))
+        (if (or (< M 0) (< D 0) (= (call-leaf ml_mul_ok M D) 0)) (return 20))
         (let* ((md i64 (* M D))
                (dx i64 (bit-and (field-get W2gFfiSlot meta slots 0) 255))
                (wb_f32 i64 0))
@@ -720,7 +694,7 @@
         (if (!= res 0) (return 1))
         (if (u> mode 3) (return 2))
         (if (or (< M 0) (< D 0)) (return 3))
-        (if (= (call-leaf w2gf_i64_mul_ok M D) 0) (return 4))
+        (if (= (call-leaf ml_mul_ok M D) 0) (return 4))
         (if (and (>= fsc 2139095040) (!= fsc 2147483648)) (return 5))
         ;; tiles is signed i32 in C; reject negative or > 65535.
         (if (u> tiles_u 65535) (return 6))
@@ -730,7 +704,7 @@
               (set! tiles 32)
               (let ((at i64 (shr (+ M 7) 3)))
                 (set! tiles (if (< at 1) 1 (if (> at 32) 32 at))))))
-          (if (= (call-leaf w2gf_i64_mul_ok tiles D) 0) (return 7))
+          (if (= (call-leaf ml_mul_ok tiles D) 0) (return 7))
           (field-put! W2gFfiOut v0 out 0 (* M D))
           (field-put! W2gFfiOut v1 out 0 tiles)
           (field-put! W2gFfiOut v2 out 0 (* tiles D))
@@ -745,7 +719,7 @@
       (let* ((M i64 (field-get W2gSwishBwdDesc M desc 0))
              (D i64 (field-get W2gSwishBwdDesc D desc 0))
              (part_elems i64 (field-get W2gFfiOut v2 out 0)))
-        (if (or (< M 0) (< D 0) (< part_elems 0) (= (call-leaf w2gf_i64_mul_ok M D) 0)) (return 20))
+        (if (or (< M 0) (< D 0) (< part_elems 0) (= (call-leaf ml_mul_ok M D) 0)) (return 20))
         (let* ((md i64 (* M D))
                (d0 i64 (bit-and (field-get W2gFfiSlot meta slots 0) 255))
                (d1 i64 (bit-and (field-get W2gFfiSlot meta slots 48) 255))

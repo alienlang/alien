@@ -155,7 +155,7 @@
       (chk! (cat "non-HIDDEN globals in " obj ": " (str (len (map-keys non-hid)))) (fx= (len (map-keys non-hid)) 0))
       (assert-exact-symset! (cat "ELF64 " obj) want hid))))
 
-;; Returns true if artifact bin is missing or older than any of the 6 Wave 9D source files.
+;; Returns true if artifact bin is missing or older than any Wave 9D source file.
 (def- artifact-stale-p ((bin str)) -> bool (!fs-ro)
   (let ((mt (path-mtime bin))
         (s1 (path-mtime "ext/ml/rt_dist_fast.h"))
@@ -163,9 +163,10 @@
         (s3 (path-mtime "ext/ml/rt_cuda_grammar.h"))
         (s4 (path-mtime "ext/ml/rt_cuda_llama3_pp.h"))
         (s5 (path-mtime "ext/ml/kernels/rt_dist_llm_leaves.aln"))
-        (s6 (path-mtime "ext/ml/kernels/build_fs_leaf_obj.aln")))
-    (or (fx<= mt 0) (fx<= s1 0) (fx<= s2 0) (fx<= s3 0) (fx<= s4 0) (fx<= s5 0) (fx<= s6 0)
-        (fx< mt s1) (fx< mt s2) (fx< mt s3) (fx< mt s4) (fx< mt s5) (fx< mt s6))))
+        (s6 (path-mtime "ext/ml/kernels/build_fs_leaf_obj.aln"))
+        (s7 (path-mtime "ext/ml/kernels/rt_w3_common_leaves.aln")))
+    (or (fx<= mt 0) (fx<= s1 0) (fx<= s2 0) (fx<= s3 0) (fx<= s4 0) (fx<= s5 0) (fx<= s6 0) (fx<= s7 0)
+        (fx< mt s1) (fx< mt s2) (fx< mt s3) (fx< mt s4) (fx< mt s5) (fx< mt s6) (fx< mt s7))))
 
 ;; Verifies built leaf .o object matches its sibling .o.sha256 sidecar on disk.
 (def- verify-leaf-sidecar! ((obj str)) -> bool (!fs-ro !exec)

@@ -156,14 +156,15 @@
       (chk! (cat "non-HIDDEN globals in " obj ": " (str (len (map-keys non-hid)))) (fx= (len (map-keys non-hid)) 0))
       (assert-exact-symset! (cat "ELF64 " obj) want hid))))
 
-;; Returns true if artifact bin is missing or older than any of the 3 Wave 9A source files.
+;; Returns true if artifact bin is missing or older than any Wave 9A source file.
 (def- artifact-stale-p ((bin str)) -> bool (!fs-ro)
   (let ((mt (path-mtime bin))
         (s1 (path-mtime "ext/ml/rt_cpu_bf16.h"))
         (s2 (path-mtime "ext/ml/kernels/rt_cpu_bf16_ffi_leaves.aln"))
-        (s3 (path-mtime "ext/ml/kernels/build_fs_leaf_obj.aln")))
-    (or (fx<= mt 0) (fx<= s1 0) (fx<= s2 0) (fx<= s3 0)
-        (fx< mt s1) (fx< mt s2) (fx< mt s3))))
+        (s3 (path-mtime "ext/ml/kernels/build_fs_leaf_obj.aln"))
+        (s4 (path-mtime "ext/ml/kernels/rt_w3_common_leaves.aln")))
+    (or (fx<= mt 0) (fx<= s1 0) (fx<= s2 0) (fx<= s3 0) (fx<= s4 0)
+        (fx< mt s1) (fx< mt s2) (fx< mt s3) (fx< mt s4))))
 
 ;; Verifies a built leaf .o object matches its sibling .o.sha256 sidecar on disk.
 (def- verify-leaf-sidecar! ((obj str)) -> bool (!fs-ro !exec)

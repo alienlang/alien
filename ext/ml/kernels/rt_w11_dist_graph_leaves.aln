@@ -8,36 +8,7 @@
 ;;; ext/ml/rt_dist_graph.h and ext/ml/rt_dist_oneshot.h (19 hidden w11_dg_* exports).
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--quoted-def auto --strict-unpriv
 ;;; --verify-ir --visibility hidden; strictly integer-only, zero UND, zero relocs).
-
-;; Shared little-endian slice helpers for flat C-ABI structs.
-(def xa-w11-dg-util-src ()
-  '(
-    ;; Loads little-endian u32 (zero-extended) from immutable slice b at offset off.
-    (def- dg_ld_u32 ((b (slice u8)) (off i64)) -> i64
-      (return (bit-or (at b off)
-                      (bit-or (shl (at b (+ off 1)) 8)
-                              (bit-or (shl (at b (+ off 2)) 16)
-                                      (shl (at b (+ off 3)) 24))))))
-
-    ;; Loads little-endian signed i32 (sign-extended) from immutable slice b at offset off.
-    (def- dg_ld_i32 ((b (slice u8)) (off i64)) -> i64
-      (return (sar (shl (call-leaf dg_ld_u32 b off) 32) 32)))
-
-    ;; Loads little-endian u64 from immutable slice b at offset off.
-    (def- dg_ld_u64 ((b (slice u8)) (off i64)) -> i64
-      (let ((v i64 0) (k i64 0))
-        (while (< k 8)
-          (set! v (bit-or v (shl (at b (+ off k)) (shl k 3))))
-          (set! k (+ k 1)))
-        (return v)))
-
-    ;; Stores little-endian u64 to mutable slice b at offset off.
-    (def- dg_st_u64 ((b (slice u8 mut)) (off i64) (v i64)) -> i64
-      (let ((k i64 0))
-        (while (< k 8)
-          (put-u8! b (+ off k) (bit-and (shr v (shl k 3)) 255))
-          (set! k (+ k 1)))
-        (return 0)))))
+;; @fs-prelude: bytes read64 read32
 
 ;; Distributed CUDA Graph state/verification/abort/wait/replay leaves for ext/ml/rt_dist_graph.h.
 (def xa-w11-dg-graph-src ()
@@ -47,9 +18,9 @@
     ;; bit2 = run_refused (pending_on && has). Offsets: pg@0 (i32), declared@16 (u8), n@20 (u32).
     (def w11_dg_graph_flags ((gid i64) (dg (slice u8)) (pending_on i64)) -> i64
       (if (or (< (len dg) 256) (<= gid 0) (>= gid 258)) (return 0))
-      (let* ((pg i64 (call-leaf dg_ld_i32 dg 0))
+      (let* ((pg i64 (call-leaf ml_ld_i32 dg 0))
              (decl i64 (at dg 16))
-             (n i64 (call-leaf dg_ld_u32 dg 20))
+             (n i64 (call-leaf ml_ld_u32 dg 20))
              (has i64 (if (and (>= pg 0) (> n 0)) 1 0))
              (nv i64 (if (and (>= pg 0) (or (> n 0) (!= decl 0))) 2 0))
              (ref i64 (if (and (!= pending_on 0) (!= has 0)) 4 0)))
@@ -60,7 +31,7 @@
     ;; Returns 0 (ok), -1 (pg out of [0,16)), -2 (destroyed/gen mismatch), -3 (aborted/no comm).
     (def w11_dg_group_check ((dg (slice u8)) (flags i64) (close_gen i64)) -> i64
       (if (< (len dg) 256) (return -1))
-      (let ((pg i64 (call-leaf dg_ld_i32 dg 0)) (gen i64 (call-leaf dg_ld_u64 dg 8)))
+      (let ((pg i64 (call-leaf ml_ld_i32 dg 0)) (gen i64 (call-leaf ml_ld_u64 dg 8)))
         (if (or (< pg 0) (>= pg 16)) (return -1))
         (if (or (= (bit-and flags 1) 0) (!= close_gen gen)) (return -2))
         (if (or (!= (bit-and flags 2) 0) (= (bit-and flags 4) 0)) (return -3))
@@ -70,22 +41,22 @@
     ;; Offsets: pg@0, gen@8, declared@16, n@20, try_pg@192, try_gen@200. Returns 1 if written, else 0.
     (def w11_dg_note_abort_pick ((gid i64) (dg (slice u8)) (out (slice u8 mut))) -> i64
       (if (or (< (len dg) 256) (< (len out) 16) (<= gid 0) (>= gid 258)) (return 0))
-      (let* ((pg i64 (call-leaf dg_ld_i32 dg 0))
-             (gen i64 (call-leaf dg_ld_u64 dg 8))
+      (let* ((pg i64 (call-leaf ml_ld_i32 dg 0))
+             (gen i64 (call-leaf ml_ld_u64 dg 8))
              (decl i64 (at dg 16))
-             (n i64 (call-leaf dg_ld_u32 dg 20))
+             (n i64 (call-leaf ml_ld_u32 dg 20))
              (known i64 (if (and (>= pg 0) (or (> n 0) (!= decl 0))) 1 0))
-             (pick_pg i64 (if (!= known 0) pg (call-leaf dg_ld_i32 dg 192)))
-             (pick_gen i64 (if (!= known 0) gen (call-leaf dg_ld_u64 dg 200))))
-        (call-leaf dg_st_u64 out 0 pick_pg)
-        (call-leaf dg_st_u64 out 8 pick_gen)
+             (pick_pg i64 (if (!= known 0) pg (call-leaf ml_ld_i32 dg 192)))
+             (pick_gen i64 (if (!= known 0) gen (call-leaf ml_ld_u64 dg 200))))
+        (call-leaf ml_st_u64 out 0 pick_pg)
+        (call-leaf ml_st_u64 out 8 pick_gen)
         (return 1)))
 
     ;; Computes rt_dg_os_mask: bitmask of groups in dg->used whose one-shot channel is live (chan_live_mask),
     ;; when gid in (0, 258) and (os_gcolls > 0 || dg->fin_barrier != 0). Offsets: used@56 (u32), fin_barrier@226 (u8).
     (def w11_dg_os_mask ((gid i64) (dg (slice u8)) (os_gcolls i64) (chan_live_mask i64)) -> i64
       (if (or (< (len dg) 256) (<= gid 0) (>= gid 258)) (return 0))
-      (let ((fb i64 (at dg 226)) (used i64 (call-leaf dg_ld_u32 dg 56)))
+      (let ((fb i64 (at dg 226)) (used i64 (call-leaf ml_ld_u32 dg 56)))
         (if (and (= os_gcolls 0) (= fb 0)) (return 0))
         (return (bit-and (bit-and used chan_live_mask) 65535))))
 
@@ -106,8 +77,8 @@
           (if (!= (bit-and coll_pg_byte 128) 0)
             (let ((pg i64 (bit-and coll_pg_byte 127)))
               (if (< pg 64) (set! nm (bit-or nm (shl 1 pg)))))))
-        (call-leaf dg_st_u64 out 0 ns)
-        (call-leaf dg_st_u64 out 8 nm)
+        (call-leaf ml_st_u64 out 0 ns)
+        (call-leaf ml_st_u64 out 8 nm)
         (return (+ cur 1))))
 
     ;; Computes chunk_end = min(it + (batch_os ? chunk_cap : 1), repeat) without signed overflow for rt_dist_graph_run.
@@ -141,9 +112,9 @@
         (while (< i 16)
           (if (!= (bit-and live_mask (shl 1 i)) 0)
             (let* ((off i64 (* i 496))
-                   (st i64 (call-leaf dg_ld_i32 chans off))
-                   (gn i64 (call-leaf dg_ld_u64 chans (+ off 8)))
-                   (cg i64 (call-leaf dg_ld_u64 close_gens (* i 8))))
+                   (st i64 (call-leaf ml_ld_i32 chans off))
+                   (gn i64 (call-leaf ml_ld_u64 chans (+ off 8)))
+                   (cg i64 (call-leaf ml_ld_u64 close_gens (* i 8))))
               (if (and (= st 1) (= gn cg)) (set! cnt (+ cnt 1)))))
           (set! i (+ i 1)))
         (return cnt)))
@@ -193,9 +164,9 @@
       (let ((lo i64 (if (= vid 1) 0 -1))
             (hi i64 (if (= vid 1) 32 (if (= vid 2) (+ limit_bytes 1) 9223372036854775807)))
             (vidx i64 (if (= vid 1) 3 4)))
-        (call-leaf dg_st_u64 out 0 lo)
-        (call-leaf dg_st_u64 out 8 hi)
-        (call-leaf dg_st_u64 out 16 vidx)
+        (call-leaf ml_st_u64 out 0 lo)
+        (call-leaf ml_st_u64 out 8 hi)
+        (call-leaf ml_st_u64 out 16 vidx)
         (return 1)))
 
     ;; Validates basic POSIX SHM name: starts with '/', non-empty after '/', no second '/'.

@@ -5,6 +5,7 @@
 ;;; packed-row dequantization, scalar panel dot product, and overflow-checked sizing/path/mmap/ID
 ;;; validation leaves. Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --verify-ir
 ;;; --visibility hidden).
+;; @fs-prelude: qdiv mul-ok
 
 ;; Shared flat struct layouts (pinned with _Static_assert in ext/ml/rt_qdecode.h).
 (def xa-qd-layout-src ()
@@ -36,22 +37,6 @@
 ;; Exact unsigned 64-bit integer division and IEEE-754 binary16/binary32 rounding & conversion helpers.
 (def xa-qd-fp-conv-src ()
   '(
-    ;; Exact unsigned 64-bit integer division floor(a / b) for b > 0 (returns 0 if b <= 0).
-    (def- qd_udiv ((a i64) (b i64)) -> i64
-      (if (or (<= b 0) (u< a b)) (return 0))
-      (let ((sh i64 (- (clz b) (clz a)))
-            (rem i64 a)
-            (q i64 0))
-        (while (>= sh 0)
-          (let ((d i64 (shl b sh)))
-            (set! q (shl q 1))
-            (if (u>= rem d)
-              (progn
-                (set! rem (- rem d))
-                (set! q (+ q 1)))))
-          (set! sh (- sh 1)))
-        (return q)))
-
     ;; Exact fp16 -> f32 IEEE-754 bit pattern (subnormals, infinities, NaN, signed zero).
     (def qd_as_f16_to_f32 ((h_in i64)) -> i64
       (let* ((h i64 (bit-and h_in 65535))
@@ -422,7 +407,7 @@
       (if (or (and (!= fmt 1) (!= fmt 2)) (< nb 0) (< (len x) 0) (< (len raw) 0)) (return 0))
       (let ((bs i64 (if (= fmt 1) 34 18))
             (b i64 0))
-        (if (or (> nb (shr (len x) 7)) (> nb (call-leaf qd_udiv (len raw) bs))) (return 0))
+        (if (or (> nb (shr (len x) 7)) (> nb (call-leaf ml_div_pos (len raw) bs))) (return 0))
         (while (< b nb)
           (if (= (call-leaf qd_quantize_one_ref x raw b fmt) 0)
             (return 0))
@@ -445,7 +430,7 @@
           (return 0))
         (if (> n 9223372036854775776) (return 0))
         (if (> heads 0)
-          (let ((hd i64 (call-leaf qd_udiv n heads)))
+          (let ((hd i64 (call-leaf ml_div_pos n heads)))
             (if (or (<= hd 0) (!= (* hd heads) n) (!= (bit-and hd 1) 0)) (return 0))))
         (let* ((bs i64 (if (= fmt 1) 34 18))
                (pb i64 (if (= fmt 1) 512 256))
@@ -467,7 +452,7 @@
     ;; Inverse of llama.cpp Q/K RoPE row permutation when heads > 0, else identity.
     (def- qd_src_row ((r i64) (hd i64) (half i64) (heads i64)) -> i64
       (if (<= heads 0) (return r))
-      (let* ((h i64 (call-leaf qd_udiv r hd))
+      (let* ((h i64 (call-leaf ml_div_pos r hd))
              (rem i64 (- r (* h hd)))
              (s i64 (if (>= rem half) 1 0))
              (i i64 (if (>= rem half) (- rem half) rem)))
@@ -503,7 +488,7 @@
              (xorm i64 (if (= fmt 1) 2155905152 0))
              (padv i64 (if (= fmt 1) 2155905152 2290649224))
              (groups i64 (if (= fmt 1) 8 4))
-             (hd i64 (if (> heads 0) (call-leaf qd_udiv n heads) 0))
+             (hd i64 (if (> heads 0) (call-leaf ml_div_pos n heads) 0))
              (p i64 p0))
         (while (< p p1)
           (let ((_r i64 (call-leaf qd_fill_panel_rows ctx p row_bytes hd))
@@ -542,7 +527,7 @@
              (p1 i64 (field-get QdPackCtx p1 ctx 0))
              (bs i64 (if (= fmt 1) 34 18))
              (row_bytes i64 (* nb bs))
-             (hd i64 (if (> heads 0) (call-leaf qd_udiv n heads) 0))
+             (hd i64 (if (> heads 0) (call-leaf ml_div_pos n heads) 0))
              (ok i64 1)
              (p i64 p0))
         (while (< p p1)
@@ -587,7 +572,7 @@
              (xorb i64 (if (= fmt 1) 128 0))
              (padb i64 (if (= fmt 1) 128 136))
              (groups i64 (if (= fmt 1) 8 4))
-             (hd i64 (if (> heads 0) (call-leaf qd_udiv n heads) 0))
+             (hd i64 (if (> heads 0) (call-leaf ml_div_pos n heads) 0))
              (ok i64 1)
              (p i64 p0))
         (while (< p p1)
@@ -677,18 +662,11 @@
       (let ((np i64 (+ (sar (- n 1) 4) 1)))
         (return (+ np (bit-and np 1)))))
 
-    ;; Returns 1 iff signed non-negative product a * b fits in signed i64 (<= INT64_MAX).
-    (def- qd_mul_ok ((a i64) (b i64)) -> i64
-      (if (or (< a 0) (< b 0)) (return 0))
-      (if (or (= a 0) (= b 0)) (return 1))
-      (if (!= (umulh a b) 0) (return 0))
-      (return (if (< (* a b) 0) 0 1)))
-
     ;; Validates heads for pack: heads >= 0, and if heads > 0 then n % heads == 0 and (n / heads) even.
     (def- qd_heads_ok ((n i64) (heads i64)) -> i64
       (if (< heads 0) (return 0))
       (if (= heads 0) (return 1))
-      (let ((hd i64 (call-leaf qd_udiv n heads)))
+      (let ((hd i64 (call-leaf ml_div_pos n heads)))
         (if (or (!= (* hd heads) n) (!= (bit-and hd 1) 0)) (return 0))
         (return 1)))
 
@@ -721,20 +699,20 @@
           (field-put! QdDimsPlan np pl 0 np)
           (if (= op_kind 4)
             (progn
-              (if (or (= (call-leaf qd_mul_ok n k) 0) (= (call-leaf qd_mul_ok n nb) 0))
+              (if (or (= (call-leaf ml_mul_ok n k) 0) (= (call-leaf ml_mul_ok n nb) 0))
                 (progn (field-put! QdDimsPlan err_code pl 0 3) (return 3)))
               (let ((nk i64 (* n k)) (nblk i64 (* n nb)))
-                (if (= (call-leaf qd_mul_ok nblk bs) 0)
+                (if (= (call-leaf ml_mul_ok nblk bs) 0)
                   (progn (field-put! QdDimsPlan err_code pl 0 3) (return 3)))
                 (field-put! QdDimsPlan raw_n pl 0 nk)
                 (field-put! QdDimsPlan out_n pl 0 (* nblk bs))
                 (field-put! QdDimsPlan nt pl 0 (if (>= nk 65536) (if (< n 16) n 16) 1))
                 (field-put! QdDimsPlan err_code pl 0 0)
                 (return 0))))
-          (if (= (call-leaf qd_mul_ok np nb) 0)
+          (if (= (call-leaf ml_mul_ok np nb) 0)
             (progn (field-put! QdDimsPlan err_code pl 0 3) (return 3)))
           (let ((nbp i64 (* np nb)))
-            (if (or (= (call-leaf qd_mul_ok nbp pb) 0) (= (call-leaf qd_mul_ok nbp 16) 0))
+            (if (or (= (call-leaf ml_mul_ok nbp pb) 0) (= (call-leaf ml_mul_ok nbp 16) 0))
               (progn (field-put! QdDimsPlan err_code pl 0 3) (return 3)))
             (let ((wn i64 (* nbp pb)) (sn i64 (* nbp 16)))
               (field-put! QdDimsPlan w_n pl 0 wn)
@@ -743,10 +721,10 @@
                 (progn (field-put! QdDimsPlan err_code pl 0 0) (return 0)))
               (if (or (= op_kind 2) (= op_kind 3))
                 (progn
-                  (if (= (call-leaf qd_mul_ok n nb) 0)
+                  (if (= (call-leaf ml_mul_ok n nb) 0)
                     (progn (field-put! QdDimsPlan err_code pl 0 3) (return 3)))
                   (let ((nnb i64 (* n nb)))
-                    (if (= (call-leaf qd_mul_ok nnb bs) 0)
+                    (if (= (call-leaf ml_mul_ok nnb bs) 0)
                       (progn (field-put! QdDimsPlan err_code pl 0 3) (return 3)))
                     (let ((rn i64 (* nnb bs)))
                       (if (and (= op_kind 3) (or (u> rn maxb) (u> wn maxb)))
@@ -756,13 +734,13 @@
                       (field-put! QdDimsPlan nt pl 0 (if (>= nbp 256) (if (< np 16) np 16) 1))
                       (field-put! QdDimsPlan err_code pl 0 0)
                       (return 0)))))
-              (if (or (= (call-leaf qd_mul_ok m k) 0) (= (call-leaf qd_mul_ok m n) 0) (= (call-leaf qd_mul_ok m nb) 0))
+              (if (or (= (call-leaf ml_mul_ok m k) 0) (= (call-leaf ml_mul_ok m n) 0) (= (call-leaf ml_mul_ok m nb) 0))
                 (progn (field-put! QdDimsPlan err_code pl 0 3) (return 3)))
               (let* ((mk i64 (* m k)) (mn i64 (* m n)) (mnb i64 (* m nb))
                      (pairs i64 (sar np 1))
                      (rtiles i64 (+ (sar (- m 1) 4) 1)))
                 (if (or (> mk 9223372036854775744) (> mnb 1152921504606846960)
-                        (= (call-leaf qd_mul_ok pairs rtiles) 0))
+                        (= (call-leaf ml_mul_ok pairs rtiles) 0))
                   (progn (field-put! QdDimsPlan err_code pl 0 3) (return 3)))
                 (let* ((qab i64 (bit-and (+ mk 63) -64))
                        (nbb i64 (bit-and (+ (shl mnb 2) 63) -64)))
@@ -772,7 +750,7 @@
                          (pool_nt i64 (if (> extra 1) extra 1))
                          (big_w i64 (if (or (>= mn 1048576) (!= (umulh mn k) 0) (u>= (* mn k) 1048576)) 1 0))
                          (nt i64 (if (= big_w 0) 1 (if (< units pool_nt) units pool_nt)))
-                         (ch i64 (call-leaf qd_udiv units (shl nt 2))))
+                         (ch i64 (call-leaf ml_div_pos units (shl nt 2))))
                     (if (< ch 1) (set! ch 1))
                     (field-put! QdDimsPlan raw_n pl 0 mk)
                     (field-put! QdDimsPlan out_n pl 0 mn)
@@ -808,7 +786,7 @@
              (pg i64 (field-get QdMmapPlan page_size pl 0)))
         (if (or (< off 0) (< nb 0) (< fsz 0) (<= pg 0) (u> off fsz) (u> nb (- fsz off)))
           (return 0))
-        (let* ((moff i64 (* (call-leaf qd_udiv off pg) pg))
+        (let* ((moff i64 (* (call-leaf ml_div_pos off pg) pg))
                (delta i64 (- off moff)))
           (field-put! QdMmapPlan map_off pl 0 moff)
           (field-put! QdMmapPlan delta pl 0 delta)

@@ -6,6 +6,7 @@
 ;;;   - Unified validator & launch-grid planner for all 14 MXFP4 verbs (w4a_mx_plan_op)
 ;;;
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln --strict-unpriv --visibility hidden.
+;; @fs-prelude: dtype dims divisible
 
 ;; Shared C ABI struct layouts pinned by _Static_assert in ext/ml/rt_cuda_mxfp4.h.
 (def xa-mx-layout-src ()
@@ -30,25 +31,6 @@
 ;; Core helpers: sm_arch parser, tile_m cache, udiv, dtype size, fits, overlap, IEEE-754 f64->f32 checks.
 (def xa-mx-core-src ()
   '(
-    ;; Total trap-free unsigned 64-bit division (returns 0 on den <= 0 or num < 0).
-    (def- w4a_mx_udiv ((num i64) (den i64)) -> i64
-      (if (or (<= den 0) (< num 0)) (return 0))
-      (if (< num den) (return 0))
-      (let ((r i64 num) (q i64 0) (sh i64 (- (clz den) (clz num))))
-        (while (>= sh 0)
-          (let ((dv i64 (shl den sh)))
-            (if (>= r dv)
-              (let () (set! r (- r dv)) (set! q (bit-or q (shl 1 sh))))))
-          (set! sh (- sh 1)))
-        (return q)))
-
-    ;; Returns 1 iff positive h is an exact multiple of positive d.
-    (def- w4a_mx_divides ((h i64) (d i64)) -> i64
-      (if (or (<= d 0) (< h 0)) (return 0))
-      (if (= h 0) (return 1))
-      (let ((q i64 (call-leaf w4a_mx_udiv h d)))
-        (return (if (= (* q d) h) 1 0))))
-
     ;; Returns 1 iff sm_arch matches "sm_<N>" with decimal integer N >= 80 (strict, no trailing junk).
     (def w4a_mx_sm_ge80 ((s (slice u8))) -> i64
       (let ((n i64 (len s)))
@@ -161,19 +143,11 @@
           (set! step (+ step 1)))
         (return 0)))
 
-    ;; Byte width of RtDtype (0=F32,1=F64,2=I32,3=U32,4=I64,5=U64,6=BOOL,7=F16,8=BF16,9=U8).
-    (def- w4a_mx_dtype_sz ((dt i64)) -> i64
-      (if (or (= dt 0) (or (= dt 2) (= dt 3))) (return 4))
-      (if (or (= dt 1) (or (= dt 4) (= dt 5))) (return 8))
-      (if (or (= dt 7) (= dt 8)) (return 2))
-      (if (or (= dt 6) (= dt 9)) (return 1))
-      (return 0))
-
     ;; Returns 1 iff slot[idx] is present, CUDA, has dtype dt, numel >= need, and dev_ptr % align == 0.
     ;; align must be a power of 2 in {1, 2, 4, 8, 16}.
     (def- w4a_mx_slot_fits ((slots (slice u8)) (idx i64) (dt i64) (need i64) (al i64)) -> i64
       (let ((slen i64 (len slots)))
-        (if (or (< slen 48) (or (< idx 0) (u>= idx (call-leaf w4a_mx_udiv slen 48)))) (return 0))
+        (if (or (< slen 48) (or (< idx 0) (u>= idx (call-leaf ml_dim_div slen 48)))) (return 0))
         (let* ((off i64 (* idx 48))
                (fl i64 (field-get MxSlot flags slots off)))
           (if (!= (bit-and fl 3) 3) (return 0))
@@ -188,7 +162,7 @@
     (def- w4a_mx_slot_overlap ((slots (slice u8)) (ia i64) (ib i64)) -> i64
       (let ((slen i64 (len slots)))
         (if (or (< slen 48) (or (< ia 0) (< ib 0))) (return 1))
-        (let ((ns i64 (call-leaf w4a_mx_udiv slen 48)))
+        (let ((ns i64 (call-leaf ml_dim_div slen 48)))
           (if (or (u>= ia ns) (u>= ib ns)) (return 1))
           (let ((oa i64 (* ia 48)) (ob i64 (* ib 48)))
             (if (or (= (bit-and (field-get MxSlot flags slots oa) 1) 0)
@@ -198,8 +172,8 @@
             (let ((na i64 (field-get MxSlot numel slots oa))
                   (nb i64 (field-get MxSlot numel slots ob)))
               (if (or (< na 0) (< nb 0)) (return 1))
-              (let ((esa i64 (call-leaf w4a_mx_dtype_sz (field-get MxSlot dtype slots oa)))
-                    (esb i64 (call-leaf w4a_mx_dtype_sz (field-get MxSlot dtype slots ob))))
+              (let ((esa i64 (call-leaf ml_rt_dtype_size (field-get MxSlot dtype slots oa)))
+                    (esb i64 (call-leaf ml_rt_dtype_size (field-get MxSlot dtype slots ob))))
                 (if (or (!= (umulh na esa) 0) (!= (umulh nb esb) 0)) (return 1))
             (let* ((nba i64 (field-get MxSlot nbytes slots oa))
                    (aba i64 (field-get MxSlot alloc_bytes slots oa))
@@ -330,8 +304,8 @@
                      (nc i64 (field-get MxSlot numel slots 48))
                      (ns i64 (field-get MxSlot numel slots 96)))
                 (if (or (< nc 0) (< ns 0)) (return (call-leaf w4a_mx_err out 10)))
-                (let* ((mpc i64 (call-leaf w4a_mx_udiv nc half))
-                       (mps i64 (call-leaf w4a_mx_udiv ns half))
+                (let* ((mpc i64 (call-leaf ml_dim_div nc half))
+                       (mps i64 (call-leaf ml_dim_div ns half))
                        (mp i64 (if (u< mpc mps) mpc mps)))
                   (if (or (= mp 0) (and (= has_pos 0) (u> (+ pos0 t_len) mp)))
                     (return (call-leaf w4a_mx_err out 10)))
@@ -368,8 +342,8 @@
              (Hq i64 (field-get MxReq p4 req 0)) (Hkv i64 (field-get MxReq p5 req 0))
              (D i64 (field-get MxReq p6 req 0)) (win i64 (field-get MxReq p7 req 0)))
         (if (or (< B 1) (or (< t_len 1) (or (< pos0 0) (or (< cap 1) (or (< Hq 1) (or (< Hkv 1)
-              (or (= (call-leaf w4a_mx_divides Hq Hkv) 0)
-                  (or (> (call-leaf w4a_mx_udiv Hq Hkv) 8)
+              (or (= (call-leaf ml_dim_divides Hq Hkv) 0)
+                  (or (> (call-leaf ml_dim_div Hq Hkv) 8)
                       (or (and (!= D 32) (and (!= D 64) (!= D 128)))
                           (or (< win 0) (and (> win 0) (> win cap))))))))))))
           (return (call-leaf w4a_mx_err out 13)))
@@ -410,8 +384,8 @@
              (D i64 (field-get MxReq p4 req 0)) (win i64 (field-get MxReq p5 req 0))
              (nsp i64 (field-get MxReq p6 req 0)))
         (if (or (< B 1) (or (> B 65535) (or (< cap 1) (or (< Hq 1) (or (< Hkv 1) (or (> Hkv 65535)
-              (or (= (call-leaf w4a_mx_divides Hq Hkv) 0)
-                  (or (> (call-leaf w4a_mx_udiv Hq Hkv) 8)
+              (or (= (call-leaf ml_dim_divides Hq Hkv) 0)
+                  (or (> (call-leaf ml_dim_div Hq Hkv) 8)
                       (or (and (!= D 32) (and (!= D 64) (!= D 128)))
                           (or (< win 0) (or (and (> win 0) (> win cap))
                               (or (< nsp 1) (> nsp 64)))))))))))))
@@ -501,7 +475,7 @@
     ;; Packs (fn_sel << 48) | (gy << 32) | (gx & 0xffffffff); bx is 128 when fn_sel==0 else 256.
     (def w4a_mx_moe_grid ((op i64) (mt i64) (E i64) (N i64) (K i64) (tm i64)) -> i64
       (if (or (<= tm 0) (or (<= mt 0) (> mt 65535))) (return -1))
-      (let* ((gy0 i64 (+ E (call-leaf w4a_mx_udiv mt tm)))
+      (let* ((gy0 i64 (+ E (call-leaf ml_dim_div mt tm)))
              (gy i64 (if (> gy0 mt) mt gy0)))
         (if (and (<= mt 8) (<= K 4096))
           (let ((gx i64 (if (= op 7) (shr (+ N 3) 2) (shr (+ N 7) 3))))
@@ -547,7 +521,7 @@
                       (if (!= (call-leaf w4a_mx_slot_overlap slots 10 i) 0)
                         (return (call-leaf w4a_mx_err out 29)))
                       (set! i (+ i 1))))
-                  (let ((xr i64 (call-leaf w4a_mx_udiv (field-get MxSlot numel slots 0) K)))
+                  (let ((xr i64 (call-leaf ml_dim_div (field-get MxSlot numel slots 0) K)))
                     (field-put! MxOut aux0 out 0 (if (u> xr 4294967295) 4294967295 xr))
                     (return (call-leaf w4a_mx_ok out (bit-or (shl 1 16) 1) 1 1))))))))
         ;; op == 8: MOE_DOWN

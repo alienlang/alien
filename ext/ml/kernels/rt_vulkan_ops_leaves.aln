@@ -13,7 +13,8 @@
 ;;;     (vkops_validate_xfer, vkops_pack_info, vkops_prepare_op, vkops_job_check)
 ;;;
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--quoted-def auto --visibility hidden
-;;; --strict-unpriv --verify-ir; standalone, zero prelude helpers).
+;;; --strict-unpriv --verify-ir; standalone, @fs-prelude groups only).
+;; @fs-prelude: dims divisible
 
 ;; Error formatting, embedding ID validation, and RtVulkanJob validation leaves.
 (def xa-vkops-core-src ()
@@ -391,17 +392,6 @@
         (if (> p 2147483647) (return -1))
         (return p)))
 
-    ;; Total trap-free check: returns 1 iff non-negative h is an exact multiple of positive d.
-    (def- vkops_divides_p ((h i64) (d i64)) -> i64
-      (if (or (<= d 0) (< h 0)) (return 0))
-      (let ((q i64 (udiv h d)))
-        (return (if (= (- h (* q d)) 0) 1 0))))
-
-    ;; Total trap-free unsigned division for non-negative num and positive den (returns 0 on invalid args).
-    (def- vkops_udiv ((num i64) (den i64)) -> i64
-      (if (or (<= den 0) (< num 0)) (return 0))
-      (return (udiv num den)))
-
     ;; Computes last accessed 3-D element index off + (n0-1)*s0 + (n1-1)*s1 + (n2-1), or -1 on overflow.
     (def- vkops_last3d ((n0 i64) (n1 i64) (n2 i64) (off i64) (s0 i64) (s1 i64)) -> i64
       (if (or (<= n0 0) (or (<= n1 0) (<= n2 0))) (return -1))
@@ -567,10 +557,10 @@
           (let ()
             (if (or (= h3 h0) (or (= h3 h1) (= h3 h2))) (return -2))
             (if (= p0 0) (return 1))
-            (if (or (= p2 0) (or (!= (bit-and p2 1) 0) (= (call-leaf vkops_divides_p p1 p2) 0))) (return -2))
+            (if (or (= p2 0) (or (!= (bit-and p2 1) 0) (= (call-leaf ml_dim_divides p1 p2) 0))) (return -2))
             (if (or (> p0 2147483647) (> p1 2147483647)) (return -7))
             (let ((wb i64 (call-leaf vkops_elems p0 (shr p1 1)))
-                  (ns i64 (call-leaf vkops_elems p0 (call-leaf vkops_udiv p1 p2))))
+                  (ns i64 (call-leaf vkops_elems p0 (call-leaf ml_dim_div p1 p2))))
               (if (or (< wb 0) (< ns 0)) (return -7))
               (if (or (= (call-leaf vkops_fits lb0 p1 4) 0)
                       (or (= (call-leaf vkops_fits lb1 wb 1) 0)
@@ -585,7 +575,7 @@
                 (cau i64 (load-u64 req 184)))
             (if (or (= h3 h0) (or (= h3 h1) (= h3 h2))) (return -2))
             (if (or (= p0 0) (or (= p1 0) (or (= p3 0) (= d 0)))) (return 1))
-            (if (or (= p2 0) (or (= (call-leaf vkops_divides_p p1 p2) 0) (> sk skc))) (return -2))
+            (if (or (= p2 0) (or (= (call-leaf ml_dim_divides p1 p2) 0) (> sk skc))) (return -2))
             (let ((bh i64 (call-leaf vkops_elems p0 p1))
                   (bkv i64 (call-leaf vkops_elems p0 p2)))
               (if (or (< bh 0) (< bkv 0)) (return -7))
@@ -600,7 +590,7 @@
                               (or (= (call-leaf vkops_fits lb1 kve 4) 0)
                                   (= (call-leaf vkops_fits lb2 kve 4) 0)))) (return -2))
                   (put-u32! out 0 rows) (put-u32! out 4 p1) (put-u32! out 8 p2)
-                  (put-u32! out 12 (call-leaf vkops_udiv p1 p2))
+                  (put-u32! out 12 (call-leaf ml_dim_div p1 p2))
                   (put-u32! out 16 p3) (put-u32! out 20 sk) (put-u32! out 24 skc)
                   (put-u32! out 28 d) (put-u32! out 32 scb) (put-u32! out 36 (if (!= cau 0) 1 0))
                   (put-u32! out 40 rows) (put-u32! out 44 1)
@@ -609,12 +599,12 @@
           (let ()
             (if (or (= h3 h0) (or (= h3 h1) (= h3 h2))) (return -2))
             (if (or (= p0 0) (= p1 0)) (return 1))
-            (if (or (= p3 0) (or (!= (bit-and p3 1) 0) (= (call-leaf vkops_divides_p p2 p3) 0))) (return -2))
+            (if (or (= p3 0) (or (!= (bit-and p3 1) 0) (= (call-leaf ml_dim_divides p2 p3) 0))) (return -2))
             (if (or (> p0 2147483647) (or (> p1 2147483647) (> p2 2147483647))) (return -7))
             (let ((mk i64 (call-leaf vkops_elems p0 p2))
                   (mn i64 (call-leaf vkops_elems p0 p1))
                   (wb i64 (call-leaf vkops_elems p1 (shr p2 1)))
-                  (ns i64 (call-leaf vkops_elems p1 (call-leaf vkops_udiv p2 p3))))
+                  (ns i64 (call-leaf vkops_elems p1 (call-leaf ml_dim_div p2 p3))))
               (if (or (< mk 0) (or (< mn 0) (or (< wb 0) (< ns 0)))) (return -7))
               (if (or (= (call-leaf vkops_fits lb0 mk 4) 0)
                       (or (= (call-leaf vkops_fits lb1 wb 1) 0)

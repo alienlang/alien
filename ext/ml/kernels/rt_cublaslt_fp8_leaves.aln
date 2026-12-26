@@ -5,6 +5,7 @@
 ;;; planning, 24-bit post-epilogue flag encoding, complete FP8 GEMM validation/aliasing/
 ;;; overflow/path/cache-key planning, and autotune policy/top-K/median-of-3/sort-4 helpers.
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --visibility hidden).
+;; @fs-prelude: mul
 
 ;; Shared flat struct layouts (pinned with _Static_assert in ext/ml/rt_cublaslt_fp8.h).
 (def xa-fp8-layout-src ()
@@ -338,13 +339,6 @@
       (field-put! Fp8PlanOut err_id out 0 id)
       (return (- 0 id)))
 
-    ;; Helper: signed non-negative multiplication with overflow -> -1.
-    (def- fp8_mul_i64 ((a i64) (b i64)) -> i64
-      (if (or (< a 0) (< b 0) (!= (umulh a b) 0)) (return -1))
-      (let ((p i64 (* a b)))
-        (if (< p 0) (return -1))
-        (return p)))
-
     ;; Helper: checks if non-zero ptr p equals any operand in req; flags: bit0=chk_d, bit1=chk_c, bit2=chk_rm.
     (def- fp8_aliases_any ((req (slice u8)) (p i64) (flags i64)) -> i64
       (if (= p 0) (return 0))
@@ -464,9 +458,9 @@
           (if (and (= sm 2) (or (= sca 0) (= scb 0))) (return (call-leaf fp8_fail out 13)))
           (if (!= (bit-and (bit-or sca (bit-or scb (bit-or scc (bit-or scd (bit-or amx rmx))))) 3) 0)
             (return (call-leaf fp8_fail out 14)))
-          (let ((mk i64 (call-leaf fp8_mul_i64 m k))
-                (nk i64 (call-leaf fp8_mul_i64 n k))
-                (mn i64 (call-leaf fp8_mul_i64 m n)))
+          (let ((mk i64 (call-leaf ml_mul m k))
+                (nk i64 (call-leaf ml_mul n k))
+                (mn i64 (call-leaf ml_mul m n)))
             (if (or (< mk 0) (< nk 0) (< mn 0)) (return (call-leaf fp8_fail out 15)))
             (field-put! Fp8PlanOut mk out 0 mk)
             (field-put! Fp8PlanOut nk out 0 nk)

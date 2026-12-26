@@ -6,6 +6,7 @@
 ;;; O(M) LSB radix sweep-line disjointness, table packing, SplitK, and Embed planners into freestanding
 ;;; zero-GC, zero-UND Typed Alien-S.
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --verify-ir --visibility hidden).
+;; @fs-prelude: finite64
 
 ;; Flat struct layouts pinned with _Static_assert in ext/ml/rt_cuda_optim.h.
 (def xa-w7o-layout-src ()
@@ -43,13 +44,9 @@
 ;; IEEE-754 bit validators, step decoder, kind helpers, and strict hex parsers.
 (def xa-w7o-core-src ()
   '(
-    ;; Returns 1 iff f64 bit pattern is finite.
-    (def- opt_f64_fin ((b i64)) -> i64
-      (return (if (= (bit-and (shr b 52) 2047) 2047) 0 1)))
-
     ;; Returns 1 iff f64 bit pattern is finite and >= 0.0 (accepts -0.0).
     (def- opt_f64_nonneg ((b i64)) -> i64
-      (if (= (call-leaf opt_f64_fin b) 0) (return 0))
+      (if (= (call-leaf ml_finite_f64 b) 0) (return 0))
       (return (if (or (>= b 0) (= (bit-and b 0x7FFFFFFFFFFFFFFF) 0)) 1 0)))
 
     ;; Returns 1 iff f64 bit pattern is in [0.0, 1.0) (accepts -0.0).
@@ -66,7 +63,7 @@
 
     ;; Returns 1 iff f64 bit pattern is finite and > 1.0.
     (def- opt_f64_gt1 ((b i64)) -> i64
-      (if (= (call-leaf opt_f64_fin b) 0) (return 0))
+      (if (= (call-leaf ml_finite_f64 b) 0) (return 0))
       (return (if (and (> b 0) (u> b 0x3FF0000000000000)) 1 0)))
 
     ;; Returns 1 iff f64 bit pattern is in (0.0, 1.0).
@@ -268,7 +265,7 @@
       (if (!= (bit-and flags -128) 0) (return -1))
       (if (or (= (call-leaf opt_f64_nonneg lr_b) 0)
               (= (call-leaf opt_f64_nonneg mom_b) 0)
-              (= (call-leaf opt_f64_fin damp_b) 0)
+              (= (call-leaf ml_finite_f64 damp_b) 0)
               (= (call-leaf opt_f64_nonneg wd_b) 0))
         (return -2))
       (if (!= (bit-and flags 4) 0)

@@ -7,6 +7,7 @@
 ;;; validation, RowGroup population, ColumnChunk + ColumnMetaData path/bounds validation, and
 ;;; PageHeader V1/V2/Dictionary/Index parsing.
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --visibility hidden --prelude rt_w3_common_leaves.aln).
+;; @fs-prelude: fnv
 
 ;; The C header pins shared metadata and page fields. Run cursors are private to the decoder.
 (def xa-pqw-layout-src ()
@@ -554,14 +555,6 @@
           (set! i (+ i 1)))
         (return 1)))
 
-    ;; Computes FNV-1a 64-bit hash over meta[off..off+n) for O(C) column-name deduplication.
-    (def- pqw_span_hash ((meta (slice u8)) (off i64) (n i64)) -> i64
-      (let ((h i64 -3750763034362895579) (i i64 0))
-        (while (< i n)
-          (set! h (* (bit-xor h (at meta (+ off i))) 1099511628211))
-          (set! i (+ i 1)))
-        (return h)))
-
     ;; O(C) checks all ncols column names in io[992..992+ncols*96) are valid & distinct via 128-slot HT in io[40..552).
     (def- pqw_names_unique ((meta (slice u8)) (io (slice u8 mut)) (ncols i64)) -> i64
       (let ((stride i64 (sizeof PqColDesc)) (cbase i64 992) (z i64 0))
@@ -574,7 +567,7 @@
                    (ioff i64 (field-get PqColDesc name_off io bi))
                    (ilen i64 (field-get PqColDesc name_len io bi)))
               (if (or (u>= ioff 4294967296) (u>= ilen 4294967296) (= (call-leaf pqw_name_ok meta ioff ilen) 0)) (return 0))
-              (let ((slot i64 (bit-and (call-leaf pqw_span_hash meta ioff ilen) 127))
+              (let ((slot i64 (bit-and (call-leaf ml_name_hash meta ioff ilen) 127))
                     (ap i64 (bit-or (shl ioff 32) ilen))
                     (pr i64 0))
                 (while (< pr 128)

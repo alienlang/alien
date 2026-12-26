@@ -12,6 +12,7 @@
 ;;;   - Plan and download slot batches, DLPack interval finalization and candidate filtering.
 ;;; Bulk RPC framing stays on libc memcpy/memchr in C (zero throughput regression); dtype sizes and
 ;;; env u64 parsing reuse rt_common_leaves.aln (cmn_as_dtype_size / cmn_as_parse_u64) via C callers.
+;; @fs-prelude: digits format
 
 ;; Shared flat C-ABI struct layouts (pinned with _Static_assert in ext/ml/alien_ml_rt_lib.c).
 (def xa-c7a-layout-src ()
@@ -80,7 +81,6 @@
 ;; Private shared helpers plus status-code and backend classifiers.
 (def xa-c7a-core-src ()
   '(
-    ;; @fs-helpers: c7a_ parse_u64_span fmt_u64_at
 
     ;; Returns 1 iff slice has negative length or non-empty NULL base pointer.
     (def- c7a_bad_sl ((s (slice u8))) -> i64
@@ -141,7 +141,7 @@
               (put-u8! dst start 45)
               (set! start (+ start 1))
               (set! cur (- 0 v))))
-          (let ((cnt i64 (call-leaf c7a_fmt_u64_at dst start cur)))
+          (let ((cnt i64 (call-leaf ml_fmt_u64_at dst start cur)))
             (if (<= cnt 0) (return -1))
             (return (+ start cnt))))))
 
@@ -195,7 +195,7 @@
               (while (and (< p n) (or (= (at line p) 32) (= (at line p) 9))) (set! p (+ p 1)))
               (if (or (< (- n p) 4) (!= (load-u32 line p) 1598900307) (= (call-leaf c7a_shm_verb_ok line p) 0))
                 (return 0))
-              (if (= (call-leaf c7a_parse_u64_span line t1_off t1_len out_req_id) 1)
+              (if (= (call-leaf ml_parse_u64_span line t1_off t1_len out_req_id) 1)
                 (return 1)
                 (return 2)))))))
 

@@ -4,6 +4,7 @@
 ;;; overflow-checked GEMM / BMM / BMM_EX / classic-GEMM shape/dtype/alias/stride/zero-bytes
 ;;; validation and dispatch planning.
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --visibility hidden).
+;; @fs-prelude: mul
 
 ;; Shared flat struct layouts (pinned with _Static_assert in ext/ml/rt_cublas.h).
 (def xa-cb-layout-src ()
@@ -35,14 +36,6 @@
 ;; Core helpers & public C-ABI leaves for ext/ml/rt_cublas.h.
 (def xa-cb-core-src ()
   '(
-    ;; Signed non-negative i64 multiplication overflow check (a >= 0, b >= 0); returns -1 on overflow.
-    (def- cb_mul_i64 ((a i64) (b i64)) -> i64
-      (if (or (< a 0) (< b 0)) (return -1))
-      (if (!= (umulh a b) 0) (return -1))
-      (let ((p i64 (* a b)))
-        (if (< p 0) (return -1))
-        (return p)))
-
     ;; Element byte width for GEMM/BMM dtypes (DT_F32=0->4, DT_F64=1->8, DT_F16=7->2, DT_BF16=8->2).
     (def- cb_dtype_bytes ((dt i64)) -> i64
       (if (= dt 0) (return 4))
@@ -136,9 +129,9 @@
               (k i64 (field-get CbArgs k args 0)))
           (if (or (< m 0) (< n 0) (< k 0) (> m 2147483647) (> n 2147483647) (> k 2147483647))
             (return (call-leaf cb_fail plan 4)))
-          (let ((mk i64 (call-leaf cb_mul_i64 m k))
-                (kn i64 (call-leaf cb_mul_i64 k n))
-                (mn i64 (call-leaf cb_mul_i64 m n)))
+          (let ((mk i64 (call-leaf ml_mul m k))
+                (kn i64 (call-leaf ml_mul k n))
+                (mn i64 (call-leaf ml_mul m n)))
             (if (or (< mk 0) (< kn 0) (< mn 0)
                     (< (field-get CbSlot numel slots 0) mk)
                     (< (field-get CbSlot numel slots 48) kn)
@@ -187,12 +180,12 @@
           (if (or (< batch 0) (< m 0) (< n 0) (< k 0)
                   (> batch 2147483647) (> m 2147483647) (> n 2147483647) (> k 2147483647))
             (return (call-leaf cb_fail plan 4)))
-          (let* ((mk i64 (call-leaf cb_mul_i64 m k))
-                 (bmk i64 (call-leaf cb_mul_i64 batch mk))
-                 (kn i64 (call-leaf cb_mul_i64 k n))
-                 (bkn i64 (call-leaf cb_mul_i64 batch kn))
-                 (mn i64 (call-leaf cb_mul_i64 m n))
-                 (bmn i64 (call-leaf cb_mul_i64 batch mn)))
+          (let* ((mk i64 (call-leaf ml_mul m k))
+                 (bmk i64 (call-leaf ml_mul batch mk))
+                 (kn i64 (call-leaf ml_mul k n))
+                 (bkn i64 (call-leaf ml_mul batch kn))
+                 (mn i64 (call-leaf ml_mul m n))
+                 (bmn i64 (call-leaf ml_mul batch mn)))
             (if (or (< bmk 0) (< bkn 0) (< bmn 0)
                     (< (field-get CbSlot numel slots 0) bmk)
                     (< (field-get CbSlot numel slots 48) bkn)
@@ -254,12 +247,12 @@
             (if (or (< batch 0) (< m 0) (< n 0) (< k 0)
                     (> batch 2147483647) (> m 2147483647) (> n 2147483647) (> k 2147483647))
               (return (call-leaf cb_fail plan 4)))
-            (let* ((mk i64 (call-leaf cb_mul_i64 m k))
-                   (bmk i64 (call-leaf cb_mul_i64 batch mk))
-                   (kn i64 (call-leaf cb_mul_i64 k n))
-                   (bkn i64 (call-leaf cb_mul_i64 batch kn))
-                   (mn i64 (call-leaf cb_mul_i64 m n))
-                   (bmn i64 (call-leaf cb_mul_i64 batch mn)))
+            (let* ((mk i64 (call-leaf ml_mul m k))
+                   (bmk i64 (call-leaf ml_mul batch mk))
+                   (kn i64 (call-leaf ml_mul k n))
+                   (bkn i64 (call-leaf ml_mul batch kn))
+                   (mn i64 (call-leaf ml_mul m n))
+                   (bmn i64 (call-leaf ml_mul batch mn)))
               (if (or (< bmk 0) (< bkn 0) (< bmn 0)
                       (< (field-get CbSlot numel slots 0) bmk)
                       (< (field-get CbSlot numel slots 48) bkn)

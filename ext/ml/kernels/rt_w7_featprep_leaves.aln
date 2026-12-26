@@ -7,6 +7,7 @@
 ;;; Hot per-element hash/offsets-scan/vocab-build/vocab-probe/slice-copy/dedup loops and hardware-FP
 ;;; DENSE_STATS/DENSE_TRANSFORM paths remain in native C11 inside ext/ml/rt_featprep_ops.h.
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --verify-ir --visibility hidden).
+;; @fs-prelude: wide
 
 ;; Pinned struct layouts (verified with _Static_assert in ext/ml/rt_featprep_ops.h):
 ;;   FpFastDiv  (24 B): +0 d(u64), +8 m(u64), +16 shift(u32), +20 pow2(u8)
@@ -45,18 +46,6 @@
           (set! q (+ q 1)))
         (return q)))
 
-    ;; Exact unsigned 128-by-64 division floor(((hi << 64) | lo) / d) given 0 <= hi < d.
-    (def- w7fp_udiv128_64 ((hi i64) (lo i64) (d i64)) -> i64
-      (let ((rem i64 hi) (q i64 0) (bit i64 63))
-        (while (>= bit 0)
-          (let* ((cy i64 (shr rem 63))
-                 (r2 i64 (bit-or (shl rem 1) (bit-and (shr lo bit) 1))))
-            (if (or (!= cy 0) (u>= r2 d))
-              (progn (set! rem (- r2 d)) (set! q (bit-or q (shl 1 bit))))
-              (set! rem r2)))
-          (set! bit (- bit 1)))
-        (return q)))
-
     ;; Initializes FpFastDiv (24 B) for divisor d in [0, INT64_MAX].
     (def w7fp_fastdiv_init ((d i64) (out_fd (slice u8 mut))) -> i64
       (if (or (slice-null? out_fd) (< (len out_fd) 24)) (return 0))
@@ -80,7 +69,7 @@
              (r i64 (urem n nt))
              (hi i64 (umulh r tid))
              (lo i64 (* r tid))
-             (extra i64 (if (= hi 0) (udiv lo nt) (call-leaf w7fp_udiv128_64 hi lo nt))))
+             (extra i64 (if (= hi 0) (udiv lo nt) (call-leaf ml_udiv128_64 hi lo nt))))
         (return (+ (* q tid) extra))))))
 
 ;; Part 2: Open-addressing vocab sizing and header/bounds validation.

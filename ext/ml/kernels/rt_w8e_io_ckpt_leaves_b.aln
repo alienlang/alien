@@ -7,6 +7,7 @@
 ;;; ring wait/routing/SHM-tail validation, reply/header formatting, and direct CUDA-Graph
 ;;; fused sync precondition/output-descriptor planning.
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --verify-ir --visibility hidden).
+;; @fs-prelude: fmt parse
 
 ;; Flat struct layouts and private integer/span/formatting helpers (def-).
 (def xa-w8eb-layout-src ()
@@ -34,29 +35,12 @@
       (host u64) (dev u64) (ev u64) (stream u64) (seq u64) (busy u8)
       (p0 u8) (p1 u8) (p2 u8) (p3 u8) (p4 u8) (p5 u8) (p6 u8))
 
-    ;; Parses strict unsigned decimal u64 from flat[off..off+slen) into out[oo..oo+8).
-    (def- w8eb_u64_at ((flat (slice u8)) (off i64) (slen i64) (out (slice u8 mut)) (oo i64)) -> i64
-      (let ((fn i64 (len flat)) (on i64 (len out)))
-        (if (or (< fn 0) (< off 0) (<= slen 0) (> slen fn) (> off (- fn slen))
-                (< oo 0) (< on 8) (> oo (- on 8)))
-          (return 0))
-        (let ((i i64 0) (v i64 0))
-          (while (< i slen)
-            (let ((d i64 (- (at flat (+ off i)) 48)))
-              (if (or (< d 0) (> d 9)) (return 0))
-              (if (or (u> v 1844674407370955161)
-                      (and (= v 1844674407370955161) (> d 5)))
-                (return 0))
-              (set! v (+ (* v 10) d)) (set! i (+ i 1))))
-          (put-u64! out oo v)
-          (return 1))))
-
     ;; Parses strict u64 at span idx into out[oo..oo+8).
     (def- w8eb_u64_sp ((flat (slice u8)) (spans (slice u8)) (idx i64) (out (slice u8 mut)) (oo i64)) -> i64
       (let ((sn i64 (len spans)))
         (if (or (< idx 0) (< sn 8) (> (shl idx 3) (- sn 8))) (return 0))
         (let ((so i64 (shl idx 3)))
-          (return (call-leaf w8eb_u64_at flat (field-get W8ebSpan off spans so)
+          (return (call-leaf ml_parse_u64 flat (field-get W8ebSpan off spans so)
                              (field-get W8ebSpan slen spans so) out oo)))))
 
     ;; Parses strict signed 32-bit int at span idx into out[oo..oo+8).
@@ -69,30 +53,12 @@
                (slen i64 (field-get W8ebSpan slen spans so)))
           (if (or (< fn 0) (< off 0) (<= slen 0) (> slen fn) (> off (- fn slen))) (return 0))
           (let* ((neg i64 (if (= (at flat off) 45) 1 0))
-                 (ok i64 (call-leaf w8eb_u64_at flat (+ off neg) (- slen neg) out oo)))
+                 (ok i64 (call-leaf ml_parse_u64 flat (+ off neg) (- slen neg) out oo)))
             (if (= ok 0) (return 0))
             (let ((u i64 (load-u64 out oo)))
               (if (u> u (+ 2147483647 neg)) (return 0))
               (put-u64! out oo (if (!= neg 0) (- 0 u) u))
               (return 1))))))
-
-    ;; Formats unsigned 64-bit integer v into dst[pos..lim); returns new pos or -1.
-    (def- w8eb_fmt_u64 ((dst (slice u8 mut)) (pos i64) (lim i64) (v i64)) -> i64
-      (if (or (< pos 0) (< lim pos) (> lim (len dst))) (return -1))
-      (if (= v 0)
-        (progn (if (>= pos lim) (return -1)) (put! dst pos 48) (return (+ pos 1))))
-      (let ((ds i64 pos) (cur i64 v))
-        (while (!= cur 0)
-          (if (>= pos lim) (return -1))
-          (let ((q i64 (shr (umulh cur -3689348814741910323) 3)))
-            (put! dst pos (+ 48 (- cur (* q 10))))
-            (set! pos (+ pos 1)) (set! cur q)))
-        (let ((l i64 ds) (r i64 (- pos 1)))
-          (while (< l r)
-            (let ((tmp i64 (at dst l)))
-              (put! dst l (at dst r)) (put! dst r tmp)
-              (set! l (+ l 1)) (set! r (- r 1)))))
-        (return pos)))
 
     ;; Resolves handle h in st_slots[32768] (224 B stride) and writes RtBulkSlotMeta at out[mo..mo+56).
     (def- w8eb_slot_meta ((st_slots (slice u8)) (slots_base i64) (h i64) (out (slice u8 mut)) (mo i64)) -> i64
@@ -145,7 +111,7 @@
             ;; "bulk-ulbuf-<uid>.bin\0"
             (put-u64! out 0 7092172351137936738)
             (put! out 8 117) (put! out 9 102) (put! out 10 45)
-            (let ((p i64 (call-leaf w8eb_fmt_u64 out 11 35 uid)))
+            (let ((p i64 (call-leaf ml_fmt_u64 out 11 35 uid)))
               (if (< p 0) (return -1))
               (put! out p 46) (put! out (+ p 1) 98) (put! out (+ p 2) 105)
               (put! out (+ p 3) 110) (put! out (+ p 4) 0)
@@ -203,10 +169,10 @@
                     (if (or (< off 0) (<= sl 0) (> sl (len flat)) (> off (- (len flat) sl))) (return -1))
                     (if (= (at flat off) 64)
                       (progn
-                        (if (= (call-leaf w8eb_u64_at flat (+ off 1) (- sl 1) io 48) 0) (return -1))
+                        (if (= (call-leaf ml_parse_u64 flat (+ off 1) (- sl 1) io 48) 0) (return -1))
                         (return (if (!= (load-u64 io 48) 0) 0 -1)))
                       (progn
-                        (if (= (call-leaf w8eb_u64_at flat off sl io 40) 0) (return -1))
+                        (if (= (call-leaf ml_parse_u64 flat off sl io 40) 0) (return -1))
                         (return (if (u<= (load-u64 io 40) sz) 0 -1)))))))
               (return 0))))
         (if (= kind 1)
@@ -490,23 +456,23 @@
         (if (= op 0)
           (progn
             (if (<= on 4) (return -1))
-            (let ((p i64 (call-leaf w8eb_fmt_u64 out 0 (- on 2) a0)))
+            (let ((p i64 (call-leaf ml_fmt_u64 out 0 (- on 2) a0)))
               (if (< p 0) (return -1))
               (put! out p 32)
-              (set! p (call-leaf w8eb_fmt_u64 out (+ p 1) (- on 1) a1))
+              (set! p (call-leaf ml_fmt_u64 out (+ p 1) (- on 1) a1))
               (if (< p 0) (return -1))
               (put! out p 0) (return p))))
         (if (= op 1)
           (progn
             (if (< on 28) (return -1))
             (put! out 0 79) (put! out 1 75) (put! out 2 32)
-            (let ((p i64 (call-leaf w8eb_fmt_u64 out 3 (- on 2) a0)))
+            (let ((p i64 (call-leaf ml_fmt_u64 out 3 (- on 2) a0)))
               (if (< p 0) (return -1))
               (put! out p 32) (put! out (+ p 1) 0) (return (+ p 1)))))
         (if (= op 2)
           (progn
             (if (< on 22) (return -1))
-            (let ((p i64 (call-leaf w8eb_fmt_u64 out 0 (- on 1) a0)))
+            (let ((p i64 (call-leaf ml_fmt_u64 out 0 (- on 1) a0)))
               (if (< p 0) (return -1))
               (put! out p 0) (return p))))
         (if (= op 3)

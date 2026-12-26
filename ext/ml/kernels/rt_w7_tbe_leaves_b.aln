@@ -4,6 +4,7 @@
 ;;; hyperparameter checks, slot overlap/alias detection, shape overflow), hash-table clear,
 ;;; O(T + E) descending 8-bit LSB radix table sort, and Path A/B/C parallel schedulers.
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --verify-ir --visibility hidden).
+;; @fs-prelude: mul
 
 ;; Shared flat struct layouts (pinned with _Static_assert in ext/ml/rt_tbe_ops.h).
 (def xa-w7tb-layout-src ()
@@ -28,14 +29,6 @@
 ;; Overflow helpers, IEEE-754 f64/f32 hyperparameter checks, and backward pre/post validation.
 (def xa-w7tb-valid-src ()
   '(
-    ;; Checked signed non-negative multiplication: returns a * b or -1 on negative/overflow.
-    (def- w7tb_mul_pos ((a i64) (b i64)) -> i64
-      (if (or (< a 0) (< b 0)) (return -1))
-      (if (!= (umulh a b) 0) (return -1))
-      (let ((p i64 (* a b)))
-        (if (< p 0) (return -1))
-        (return p)))
-
     ;; Computes smallest power-of-two hash capacity >= max(16, 2*cap) <= 2^30; returns -1 on overflow.
     (def- w7tb_ht_cap ((cap i64)) -> i64
       (if (< cap 0) (return -1))
@@ -131,13 +124,13 @@
              (dim i64 (field-get W7TbeBwdMeta dim meta 0))
              (trows i64 (field-get W7TbeBwdMeta total_rows meta 0))
              (annz i64 (field-get W7TbeBwdMeta active_nnz meta 0))
-             (w_need i64 (call-leaf w7tb_mul_pos trows dim))
-             (tb i64 (call-leaf w7tb_mul_pos nb ntbl))
-             (dout_need i64 (if (>= tb 0) (call-leaf w7tb_mul_pos tb dim) -1)))
+             (w_need i64 (call-leaf ml_mul trows dim))
+             (tb i64 (call-leaf ml_mul nb ntbl))
+             (dout_need i64 (if (>= tb 0) (call-leaf ml_mul tb dim) -1)))
         (if (or (< w_need 0) (< w_n w_need) (< acc_n trows)
                 (< tb 0) (< dout_need 0) (< dout_n dout_need))
           (return 6))
-        (let* ((we0 i64 (call-leaf w7tb_mul_pos annz dim))
+        (let* ((we0 i64 (call-leaf ml_mul annz dim))
                (we i64 (if (< we0 0) 9223372036854775807 we0))
                (psw_al i64 (if (and (!= (bit-and fl 512) 0) (!= (bit-and fl 1024) 0)
                                     (or (!= (call-leaf w7tb_spans_overlap spans 6 0) 0)
@@ -146,7 +139,7 @@
                              0))
                (cap_tot i64 (if (< annz trows) annz trows))
                (ht_c i64 (call-leaf w7tb_ht_cap cap_tot))
-               (ge i64 (call-leaf w7tb_mul_pos cap_tot dim)))
+               (ge i64 (call-leaf ml_mul cap_tot dim)))
           (if (< ge 0) (set! ht_c -1))
           (field-put! W7TbeBwdPostOut work_elems out 0 we)
           (field-put! W7TbeBwdPostOut psw_aliases_out out 0 psw_al)
@@ -253,7 +246,7 @@
     ;; O(1) fast path when nb == 0 (after bounds check); hoisted i64/i32 loop otherwise.
     (def w7_tbe_bwd_count_nonempty ((bo (slice u8)) (bo_i64 i64) (nb i64) (ntbl i64) (out (slice u8 mut))) -> i64
       (if (or (< nb 0) (< ntbl 0) (< (len bo) 0) (< (len out) 16) (slice-null? out)) (return -1))
-      (let* ((tb i64 (call-leaf w7tb_mul_pos ntbl nb))
+      (let* ((tb i64 (call-leaf ml_mul ntbl nb))
              (bo_sh i64 (if (!= bo_i64 0) 3 2)))
         (if (or (< tb 0) (= tb 9223372036854775807)
                 (and (> ntbl 0) (or (slice-null? bo) (> (+ tb 1) (shr (len bo) bo_sh)))))
@@ -303,7 +296,7 @@
               (< (len ro) 0) (< (len bo) 0) (< (len nnz_by_t) 0)
               (< (len cap_by_t) 0) (< (len order) 0))
         (return -1))
-      (let* ((tb i64 (call-leaf w7tb_mul_pos ntbl nb))
+      (let* ((tb i64 (call-leaf ml_mul ntbl nb))
              (ro_i64 i64 (bit-and dtype_flags 1))
              (bo_i64 i64 (bit-and (shr dtype_flags 1) 1))
              (ro_sh i64 (if (!= ro_i64 0) 3 2))
@@ -411,7 +404,7 @@
             (let* ((o i64 (shl r 3))
                    (mc i64 (load-u64 out_sched (+ 264 o)))
                    (ht i64 (call-leaf w7tb_ht_cap mc))
-                   (ge i64 (call-leaf w7tb_mul_pos mc dim)))
+                   (ge i64 (call-leaf ml_mul mc dim)))
               (if (or (< ht 0) (< ge 0)) (return 1))
               (put-u64! out_sched (+ 136 o) ht)
               (put-u64! out_sched (+ 392 o) ge))
@@ -422,13 +415,13 @@
     (def w7_tbe_bwd_plan_rows_pre ((total_rows i64) (max_nt i64) (out (slice u8 mut))) -> i64
       (if (or (< total_rows 2) (<= max_nt 1) (< (len out) 24) (slice-null? out)) (return -1))
       (let* ((nt i64 (if (< max_nt total_rows) max_nt total_rows))
-             (nt32 i64 (call-leaf w7tb_mul_pos nt 32))
+             (nt32 i64 (call-leaf ml_mul nt 32))
              (shift i64 (if (and (>= nt32 0) (>= total_rows nt32)) 4 0))
              (n_blks i64 (+ (shr (- total_rows 1) shift) 1))
              (q i64 (udiv n_blks nt))
              (rem i64 (- n_blks (* q nt)))
              (max_blks i64 (+ q (if (!= rem 0) 1 0)))
-             (scaled i64 (call-leaf w7tb_mul_pos max_blks (shl 1 shift)))
+             (scaled i64 (call-leaf ml_mul max_blks (shl 1 shift)))
              (max_owned i64 (if (and (>= scaled 0) (< scaled total_rows)) scaled total_rows)))
         (put-u64! out 0 nt)
         (put-u64! out 8 shift)
@@ -457,7 +450,7 @@
                   (put-u64! out_cap (shl r 3) 0)
                   (put-u64! out_ge (shl r 3) 0))
                 (let ((ht i64 (call-leaf w7tb_ht_cap cr))
-                      (ge i64 (call-leaf w7tb_mul_pos cr dim)))
+                      (ge i64 (call-leaf ml_mul cr dim)))
                   (if (or (< ht 0) (< ge 0)) (return 1))
                   (put-u64! out_ht (shl r 3) ht)
                   (put-u64! out_cap (shl r 3) cr)

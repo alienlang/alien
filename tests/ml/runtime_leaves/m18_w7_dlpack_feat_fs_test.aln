@@ -1234,19 +1234,20 @@
                         (if (and (not (s/starts-with x "-D")) (not (w7-dlpack-feat-obj-p x)))
                           (cons x acc) acc)))))
 
-;; Collects prebuilt non-W7-DLPack *_leaves.o paths under ext/ml/build when available.
+;; The portable HSTU tile object is a leaf too, despite its unsuffixed name.
 (def- collect-prebuilt-non-w7 ((names (list str)) (acc (list str))) -> (list str)
   (if (null names)
     (reverse acc)
     (let ((nm (car names)))
       (collect-prebuilt-non-w7 (cdr names)
-                               (if (and (s/contains nm "_leaves") (s/ends-with nm ".o")
+                               (if (and (or (s/contains nm "_leaves") (equal nm "rt_hstu_ops.o")) (s/ends-with nm ".o")
                                         (not (superseded-w3a? nm)) (not (w7-dlpack-feat-obj-p nm)))
                                  (cons (sh/path-join "ext/ml/build" nm) acc) acc)))))
 
 ;; Resolves non-W7-DLPack leaf objects for Gate 4: reuses ext/ml/build/*_leaves.o when built, else builds into tmp.
 (def- resolve-gate4-deps! ((tmp str)) -> (list str) (!fs !fs-ro !exec)
-  (if (and (sh/file-p "ext/ml/build/rt_st_bulkio_leaves.o")
+  (if (and (sh/file-p "ext/ml/build/rt_hstu_ops.o")
+           (sh/file-p "ext/ml/build/rt_st_bulkio_leaves.o")
            (sh/file-p "ext/ml/build/rt_dlpack_leaves.o")
            (sh/file-p "ext/ml/build/rt_dw_stream_leaves.o")
            (sh/file-p "ext/ml/build/rt_w4e_cuda_ops_leaves.o")

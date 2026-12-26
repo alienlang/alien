@@ -4,6 +4,7 @@
 ;;;
 ;;; Compiled ahead of time via ext/ml/kernels/build_fs_leaf_obj.aln --visibility hidden
 ;;; with --target x86-64-none / aarch64-none --strict-unpriv --verify-ir (0 UND, 0 relocs).
+;; @fs-prelude: udiv overlap
 
 ;; Returns the Typed Alien-S module forms for Wave 5A CUDA kernel & plan leaves.
 (def xa-w5a-cuda-plan-leaves-src ()
@@ -72,27 +73,6 @@
     ;; Internal pure-integer helpers (STB_LOCAL via def-)
     ;; -----------------------------------------------------------------------
 
-    ;; Unsigned 64-bit integer division (returns 0 on den == 0).
-    (def- w5a_cp_udiv ((num i64) (den i64)) -> i64
-      (if (= den 0) (return 0))
-      (if (u< num den) (return 0))
-      (let ((r i64 num) (q i64 0) (sh i64 (- (clz den) (clz num))))
-        (while (>= sh 0)
-          (let ((dv i64 (shl den sh)))
-            (if (u>= r dv)
-              (let ()
-                (set! r (- r dv))
-                (set! q (bit-or q (shl 1 sh))))))
-          (set! sh (- sh 1)))
-        (return q)))
-
-    ;; Wrap-proof unsigned byte-range overlap check for [a0, a0+an) vs [b0, b0+bn).
-    (def- w5a_cp_ranges_overlap ((a0 i64) (an i64) (b0 i64) (bn i64)) -> i64
-      (if (or (= an 0) (= bn 0)) (return 0))
-      (if (u<= a0 b0)
-        (return (if (u< (- b0 a0) an) 1 0))
-        (return (if (u< (- a0 b0) bn) 1 0))))
-
     ;; Returns 1 iff present slot ia overlaps present slot ib (O(1) wrap-proof bounds check).
     (def- w5a_cp_slots_overlap ((slots (slice u8)) (ia i64) (ib i64)) -> i64
       (let ((n i64 (len slots)))
@@ -104,7 +84,7 @@
             (if (or (<= (field-get W5aSlot present slots oa) 0)
                     (<= (field-get W5aSlot present slots ob) 0))
               (return 0))
-            (return (call-leaf w5a_cp_ranges_overlap
+            (return (call-leaf ml_ranges_overlap
                       (field-get W5aSlot ptr slots oa) (field-get W5aSlot nbytes slots oa)
                       (field-get W5aSlot ptr slots ob) (field-get W5aSlot nbytes slots ob)))))))
 
@@ -335,7 +315,7 @@
                     (or (< k_dim 1) (or (> k_dim 16) (or (< norm 0) (or (> norm 1)
                     (or (!= (shr rs 63) 0) (or (= rs 0) (u> rs 4696837146684686336))))))))))))))))
               (return -1))
-            (let ((gsize i64 (call-leaf w5a_cp_udiv e_dim ng)))
+            (let ((gsize i64 (call-leaf ml_udiv64 e_dim ng)))
               (if (or (!= (* gsize ng) e_dim) (or (< gsize 2) (> k_dim (* tg gsize)))) (return -1))
               (if (or (!= (umulh t_dim e_dim) 0) (!= (umulh t_dim k_dim) 0)) (return -2))
               (let ((te i64 (* t_dim e_dim)) (tk i64 (* t_dim k_dim)))

@@ -4,73 +4,14 @@
 ;;; Compiled ahead of time to an ELF64 / Mach-O 64 object via ext/ml/kernels/build_fs_leaf_obj.aln
 ;;; with --target x86-64-none / aarch64-none --visibility hidden --strict-unpriv --verify-ir
 ;;; (zero undefined symbols, zero relocations, zero libc calls, zero dynamic allocation).
+;; @fs-prelude: udiv urem mul3 w4t device-slot offset-slot planner slots
 
 ;; Returns the Typed Alien-S module forms for DeepSeek MLA and Serve-Ext host planners.
 (def xa-w4c-mla-serve-leaves-src ()
   '(
-    ;; Shared 32-byte device slot descriptor (pinned by _Static_assert in rt_cuda_deepseek_mla.h).
-    ;; flags: bit0=present, bit1=valid_cuda, bit2=same_as_slot0, bits8..15=elem_sz.
-    (struct-layout W4cSlot
-      (dev_ptr u64) (nbytes u64) (numel i64) (dtype u32) (flags u32))
-
-    ;; Serve-Ext 40-byte offset slot descriptor (pinned by _Static_assert in rt_cuda_serve_ext.h).
-    ;; flags: bit0=present, bit1=valid_cuda, bits8..15=elem_sz.
-    (struct-layout W4cSvSlot
-      (ptr u64) (base u64) (nbytes u64) (avail u64) (dtype u32) (flags u32))
-
-    ;; Generic 128-byte planner request (pinned by _Static_assert in C headers).
-    (struct-layout W4cReq
-      (op u64) (p0 i64) (p1 i64) (p2 i64) (p3 i64) (p4 i64) (p5 i64) (p6 i64)
-      (p7 i64) (p8 i64) (p9 i64) (p10 i64) (p11 i64) (p12 i64) (p13 i64) (p14 i64))
-
-    ;; Generic 96-byte planner output (pinned by _Static_assert in C headers).
-    (struct-layout W4cPlan
-      (gx u64) (gy u64) (gz u64) (bx u64) (by u64) (smem u64)
-      (fn u64) (flags u64) (v0 u64) (v1 u64) (v2 u64) (v3 u64))
-
     ;; -----------------------------------------------------------------------
     ;; Total trap-free integer & slot helpers
     ;; -----------------------------------------------------------------------
-
-    ;; Total unsigned 64-bit integer division (returns 0 if den == 0).
-    (def- w4c_ms_udiv ((num i64) (den i64)) -> i64
-      (if (= den 0) (return 0))
-      (if (u< num den) (return 0))
-      (let ((r i64 num) (q i64 0) (sh i64 (- (clz den) (clz num))))
-        (while (>= sh 0)
-          (let ((dv i64 (shl den sh)))
-            (if (u>= r dv)
-              (let ()
-                (set! r (- r dv))
-                (set! q (bit-or q (shl 1 sh))))))
-          (set! sh (- sh 1)))
-        (return q)))
-
-    ;; Total unsigned 64-bit remainder (returns 0 if den == 0).
-    (def- w4c_ms_urem ((num i64) (den i64)) -> i64
-      (if (= den 0) (return 0))
-      (if (u< num den) (return num))
-      (let ((r i64 num) (sh i64 (- (clz den) (clz num))))
-        (while (>= sh 0)
-          (let ((dv i64 (shl den sh)))
-            (if (u>= r dv) (set! r (- r dv))))
-          (set! sh (- sh 1)))
-        (return r)))
-
-    ;; Unsigned 3-way product a * b * c with overflow detection (returns -1 on overflow or > INT64_MAX).
-    (def- w4c_ms_mul3_pos ((a i64) (b i64) (c i64)) -> i64
-      (if (or (< a 0) (or (< b 0) (< c 0))) (return -1))
-      (if (!= (umulh a b) 0) (return -1))
-      (let ((ab i64 (* a b)))
-        (if (< ab 0) (return -1))
-        (if (!= (umulh ab c) 0) (return -1))
-        (let ((abc i64 (* ab c)))
-          (if (< abc 0) (return -1))
-          (return abc))))
-
-    ;; W4T packed u32 word count: ceil(n / 16) * 16 * (padded_k / 8).
-    (def- w4c_ms_w4t_words ((n i64) (k i64)) -> i64
-      (return (* (shl (shr (+ n 15) 4) 4) (shr k 3))))
 
     ;; Returns 1 iff W4cSlot idx is valid CUDA, matches dt, has numel >= need, and is 16-byte aligned.
     (def- w4c_ds_fits_slot ((slots (slice u8)) (idx i64) (dt i64) (need i64)) -> i64
@@ -83,28 +24,6 @@
           (if (or (!= (bit-and fl 3) 3) (or (!= sdt dt) (or (< nel 0) (or (< nel need) (!= (bit-and dp 15) 0)))))
             (return 0))
           (return 1))))
-
-    ;; Returns 1 iff W4cSlot idx is present (flags bit 0 set).
-    (def- w4c_ds_present ((slots (slice u8)) (idx i64)) -> i64
-      (if (or (< (len slots) 0) (or (< idx 0) (u>= idx (shr (len slots) 5)))) (return 0))
-      (return (bit-and (field-get W4cSlot flags slots (shl idx 5)) 1)))
-
-    ;; Returns 1 iff two present W4cSlot entries overlap in [dev_ptr, min(dev_ptr + nbytes, UINT64_MAX)).
-    (def- w4c_ds_overlap ((slots (slice u8)) (i i64) (j i64)) -> i64
-      (if (< (len slots) 0) (return 0))
-      (let ((ns i64 (shr (len slots) 5)))
-        (if (or (< i 0) (or (< j 0) (or (u>= i ns) (u>= j ns)))) (return 0))
-        (let ((oi i64 (shl i 5)) (oj i64 (shl j 5)))
-          (if (or (= (bit-and (field-get W4cSlot flags slots oi) 1) 0)
-                  (= (bit-and (field-get W4cSlot flags slots oj) 1) 0))
-            (return 0))
-          (let* ((a0 i64 (field-get W4cSlot dev_ptr slots oi))
-                 (a1r i64 (+ a0 (field-get W4cSlot nbytes slots oi)))
-                 (a1 i64 (if (u< a1r a0) -1 a1r))
-                 (b0 i64 (field-get W4cSlot dev_ptr slots oj))
-                 (b1r i64 (+ b0 (field-get W4cSlot nbytes slots oj)))
-                 (b1 i64 (if (u< b1r b0) -1 b1r)))
-            (return (if (and (u< a0 b1) (u< b0 a1)) 1 0))))))
 
     ;; -----------------------------------------------------------------------
     ;; DeepSeek MLA planners (rt_cuda_deepseek_mla.h)
@@ -136,11 +55,11 @@
           (if (or (< tc 1) (or (> tc 1048576) (or (< rq 16) (or (> rq 16384) (or (< pn 1) (> pn 4194304))))))
             (return -1))
           (if (< (len slots) 288) (return -1))
-          (let ((nrow i64 (call-leaf w4c_ms_mul3_pos tc (+ rq 576) 1))
-                (nqa i64 (call-leaf w4c_ms_mul3_pos tc rq 1))
+          (let ((nrow i64 (call-leaf ml_mul3 tc (+ rq 576) 1))
+                (nqa i64 (call-leaf ml_mul3 tc rq 1))
                 (cnel i64 (field-get W4cSlot numel slots 256)))
             (if (or (< nrow 0) (or (< nqa 0) (< cnel 0))) (return -2))
-            (let ((nslots i64 (call-leaf w4c_ms_udiv cnel 576)) (p32 i64 (* pn 32)))
+            (let ((nslots i64 (call-leaf ml_udiv64 cnel 576)) (p32 i64 (* pn 32)))
               (if (or (< nslots 1) (or (> nslots 2147483647)
                       (or (= (call-leaf w4c_ds_fits_slot slots 0 8 nrow) 0)
                       (or (= (call-leaf w4c_ds_fits_slot slots 1 8 rq) 0)
@@ -154,11 +73,11 @@
                 (return -2))
               (let ((i i64 0))
                 (while (< i 7)
-                  (if (or (!= (call-leaf w4c_ds_overlap slots 7 i) 0)
-                          (!= (call-leaf w4c_ds_overlap slots 8 i) 0))
+                  (if (or (!= (call-leaf ml_slot_overlap slots 7 i) 0)
+                          (!= (call-leaf ml_slot_overlap slots 8 i) 0))
                     (return -3))
                   (set! i (+ i 1))))
-              (if (!= (call-leaf w4c_ds_overlap slots 7 8) 0) (return -4))
+              (if (!= (call-leaf ml_slot_overlap slots 7 8) 0) (return -4))
               (field-put! W4cPlan gx out 0 tc)
               (field-put! W4cPlan v0 out 0 nslots)
               (return 0)))))
@@ -173,20 +92,20 @@
             (return -1))
           (if (< (len slots) 352) (return -1))
           (let ((sp i64 (if (> nsplit 1) 1 0)))
-            (if (and (!= sp 0) (or (= (call-leaf w4c_ds_present slots 8) 0)
-                                   (= (call-leaf w4c_ds_present slots 9) 0)))
+            (if (and (!= sp 0) (or (= (call-leaf ml_slot_present slots 8) 0)
+                                   (= (call-leaf ml_slot_present slots 9) 0)))
               (return -1))
-            (let ((nlat i64 (call-leaf w4c_ms_mul3_pos tc hc 512))
-                  (nq i64 (call-leaf w4c_ms_mul3_pos tc hc 192))
-                  (nbt i64 (call-leaf w4c_ms_mul3_pos nseq mbps 1))
-                  (npo i64 (call-leaf w4c_ms_mul3_pos (* tc nsplit) hc 512))
-                  (npm i64 (call-leaf w4c_ms_mul3_pos (* tc nsplit) hc 2))
-                  (cov i64 (call-leaf w4c_ms_mul3_pos chunk nsplit 1))
+            (let ((nlat i64 (call-leaf ml_mul3 tc hc 512))
+                  (nq i64 (call-leaf ml_mul3 tc hc 192))
+                  (nbt i64 (call-leaf ml_mul3 nseq mbps 1))
+                  (npo i64 (call-leaf ml_mul3 (* tc nsplit) hc 512))
+                  (npm i64 (call-leaf ml_mul3 (* tc nsplit) hc 2))
+                  (cov i64 (call-leaf ml_mul3 chunk nsplit 1))
                   (cnel i64 (field-get W4cSlot numel slots 128)))
               (if (or (< nlat 0) (or (< nq 0) (or (< nbt 0) (or (< npo 0) (or (< npm 0)
                       (or (< cov 0) (or (< cov (shl mbps 4)) (< cnel 0))))))))
                 (return -2))
-              (let ((nslots i64 (call-leaf w4c_ms_udiv cnel 576)) (p32 i64 (* pn 32)))
+              (let ((nslots i64 (call-leaf ml_udiv64 cnel 576)) (p32 i64 (* pn 32)))
                 (if (or (< nslots 1) (or (> nslots 2147483647)
                         (or (= (call-leaf w4c_ds_fits_slot slots 0 8 nlat) 0)
                         (or (= (call-leaf w4c_ds_fits_slot slots 1 8 nq) 0)
@@ -202,14 +121,14 @@
                   (return -3))
                 (let ((i i64 0))
                   (while (< i 8)
-                    (if (or (!= (call-leaf w4c_ds_overlap slots 10 i) 0)
-                            (and (!= sp 0) (or (!= (call-leaf w4c_ds_overlap slots 8 i) 0)
-                                               (!= (call-leaf w4c_ds_overlap slots 9 i) 0))))
+                    (if (or (!= (call-leaf ml_slot_overlap slots 10 i) 0)
+                            (and (!= sp 0) (or (!= (call-leaf ml_slot_overlap slots 8 i) 0)
+                                               (!= (call-leaf ml_slot_overlap slots 9 i) 0))))
                       (return -4))
                     (set! i (+ i 1))))
-                (if (and (!= sp 0) (or (!= (call-leaf w4c_ds_overlap slots 8 9) 0)
-                                       (or (!= (call-leaf w4c_ds_overlap slots 8 10) 0)
-                                           (!= (call-leaf w4c_ds_overlap slots 9 10) 0))))
+                (if (and (!= sp 0) (or (!= (call-leaf ml_slot_overlap slots 8 9) 0)
+                                       (or (!= (call-leaf ml_slot_overlap slots 8 10) 0)
+                                           (!= (call-leaf ml_slot_overlap slots 9 10) 0))))
                   (return -5))
                 (field-put! W4cPlan gx out 0 nsplit)
                 (field-put! W4cPlan gy out 0 tc)
@@ -229,19 +148,19 @@
           (if (or (< tc 1) (or (> tc 16777216) (or (< ec 2) (or (> ec 256) (or (< ng 1) (or (> ng 64)
                   (or (< tg 1) (or (> tg ng) (or (< kc 1) (or (> kc 16) (or (< nm 0) (> nm 1))))))))))))
             (return -1))
-          (if (!= (call-leaf w4c_ms_urem ec ng) 0) (return -1))
-          (let ((epg i64 (call-leaf w4c_ms_udiv ec ng)))
+          (if (!= (call-leaf ml_urem ec ng) 0) (return -1))
+          (let ((epg i64 (call-leaf ml_udiv64 ec ng)))
             (if (or (< epg 2) (> kc (* tg epg))) (return -1))
             (if (< (len slots) 128) (return -2))
             (if (or (= (call-leaf w4c_ds_fits_slot slots 0 0 (* tc ec)) 0)
                     (or (= (call-leaf w4c_ds_fits_slot slots 1 0 ec) 0)
                     (or (= (call-leaf w4c_ds_fits_slot slots 2 2 (* tc kc)) 0)
                     (or (= (call-leaf w4c_ds_fits_slot slots 3 0 (* tc kc)) 0)
-                    (or (!= (call-leaf w4c_ds_overlap slots 2 3) 0)
-                    (or (!= (call-leaf w4c_ds_overlap slots 2 0) 0)
-                    (or (!= (call-leaf w4c_ds_overlap slots 2 1) 0)
-                    (or (!= (call-leaf w4c_ds_overlap slots 3 0) 0)
-                        (!= (call-leaf w4c_ds_overlap slots 3 1) 0)))))))))
+                    (or (!= (call-leaf ml_slot_overlap slots 2 3) 0)
+                    (or (!= (call-leaf ml_slot_overlap slots 2 0) 0)
+                    (or (!= (call-leaf ml_slot_overlap slots 2 1) 0)
+                    (or (!= (call-leaf ml_slot_overlap slots 3 0) 0)
+                        (!= (call-leaf ml_slot_overlap slots 3 1) 0)))))))))
               (return -2))
             (field-put! W4cPlan gx out 0 tc)
             (return 0))))
@@ -254,7 +173,7 @@
           (if (or (< (len slots) 64)
                   (or (= (call-leaf w4c_ds_fits_slot slots 0 0 (* bc vl)) 0)
                   (or (= (call-leaf w4c_ds_fits_slot slots 1 0 (* (* bc wc) 2)) 0)
-                      (!= (call-leaf w4c_ds_overlap slots 0 1) 0))))
+                      (!= (call-leaf ml_slot_overlap slots 0 1) 0))))
             (return -2))
           (field-put! W4cPlan gx out 0 bc)
           (return 0)))
@@ -264,7 +183,7 @@
           (if (or (< (len slots) 64)
                   (or (= (call-leaf w4c_ds_fits_slot slots 0 0 (* (* bc wc) 2)) 0)
                   (or (= (call-leaf w4c_ds_fits_slot slots 1 2 bc) 0)
-                      (!= (call-leaf w4c_ds_overlap slots 0 1) 0))))
+                      (!= (call-leaf ml_slot_overlap slots 0 1) 0))))
             (return -2))
           (return 0)))
       (if (= op 6)
@@ -272,13 +191,13 @@
           (if (or (< nv 16) (or (> nv 1048576) (or (< kv 128) (or (> kv 1048576)
                   (or (!= (bit-and nv 15) 0) (!= (bit-and kv 127) 0))))))
             (return -1))
-          (let ((w i64 (call-leaf w4c_ms_w4t_words nv kv)) (nk i64 (* nv kv)))
+          (let ((w i64 (call-leaf ml_w4t_words nv kv)) (nk i64 (* nv kv)))
             (if (or (< (len slots) 96)
                     (or (= (call-leaf w4c_ds_fits_slot slots 0 3 w) 0)
                     (or (= (call-leaf w4c_ds_fits_slot slots 1 0 (* nv (shr kv 7))) 0)
                     (or (= (call-leaf w4c_ds_fits_slot slots 2 0 nk) 0)
-                    (or (!= (call-leaf w4c_ds_overlap slots 2 0) 0)
-                        (!= (call-leaf w4c_ds_overlap slots 2 1) 0))))))
+                    (or (!= (call-leaf ml_slot_overlap slots 2 0) 0)
+                        (!= (call-leaf ml_slot_overlap slots 2 1) 0))))))
               (return -2))
             (let ((blk i64 (shr (+ nk 255) 8)))
               (field-put! W4cPlan gx out 0 (if (< blk 65535) blk 65535))
@@ -295,8 +214,8 @@
             (return -1))
           (if (< (len slots) 160) (return -2))
           (let ((n i64 (* mv dv))
-                (p1 i64 (call-leaf w4c_ds_present slots 1))
-                (p3 i64 (call-leaf w4c_ds_present slots 3)))
+                (p1 i64 (call-leaf ml_slot_present slots 1))
+                (p3 i64 (call-leaf ml_slot_present slots 3)))
             (if (or (= (call-leaf w4c_ds_fits_slot slots 0 8 n) 0)
                     (or (and (!= p1 0) (= (call-leaf w4c_ds_fits_slot slots 1 8 n) 0))
                     (or (= (call-leaf w4c_ds_fits_slot slots 2 8 dv) 0)
@@ -305,9 +224,9 @@
               (return -2))
             (let ((same30 i64 (bit-and (field-get W4cSlot flags slots 96) 4)) (i i64 0))
               (while (< i 4)
-                (if (or (!= (call-leaf w4c_ds_overlap slots 4 i) 0)
-                        (or (and (!= p3 0) (and (!= i 0) (and (!= i 3) (!= (call-leaf w4c_ds_overlap slots 3 i) 0))))
-                            (and (!= p3 0) (and (= same30 0) (!= (call-leaf w4c_ds_overlap slots 3 0) 0)))))
+                (if (or (!= (call-leaf ml_slot_overlap slots 4 i) 0)
+                        (or (and (!= p3 0) (and (!= i 0) (and (!= i 3) (!= (call-leaf ml_slot_overlap slots 3 i) 0))))
+                            (and (!= p3 0) (and (= same30 0) (!= (call-leaf ml_slot_overlap slots 3 0) 0)))))
                   (return -3))
                 (set! i (+ i 1))))
             (field-put! W4cPlan gx out 0 mv)
@@ -321,7 +240,7 @@
                   (or (< ec 1) (or (> ec 256) (or (< kc 1) (or (> kc 16) (> (* tc kc) 65535)))))))))))))
             (return -1))
           (if (< (len slots) 160) (return -2))
-          (let ((words i64 (* ec (call-leaf w4c_ms_w4t_words (shl iv 1) dv)))
+          (let ((words i64 (* ec (call-leaf ml_w4t_words (shl iv 1) dv)))
                 (sc i64 (* (* ec (shl iv 1)) (shr dv 7)))
                 (tk i64 (* tc kc)))
             (if (or (= (call-leaf w4c_ds_fits_slot slots 0 8 (* tc dv)) 0)
@@ -332,7 +251,7 @@
               (return -2))
             (let ((i i64 0))
               (while (< i 4)
-                (if (!= (call-leaf w4c_ds_overlap slots 4 i) 0) (return -3))
+                (if (!= (call-leaf ml_slot_overlap slots 4 i) 0) (return -3))
                 (set! i (+ i 1))))
             (field-put! W4cPlan gx out 0 (shr iv 3))
             (field-put! W4cPlan gy out 0 tk)
@@ -348,16 +267,16 @@
                   (or (!= (bit-and ifv 127) 0) (or (!= (bit-and dv 127) 0) (> (+ i0 iv) ifv)))))))))))))))))))
             (return -1))
           (if (< (len slots) 128) (return -2))
-          (let ((guw i64 (call-leaf w4c_ms_w4t_words (shl iv 1) dv))
-                (dnw i64 (call-leaf w4c_ms_w4t_words dv iv))
+          (let ((guw i64 (call-leaf ml_w4t_words (shl iv 1) dv))
+                (dnw i64 (call-leaf ml_w4t_words dv iv))
                 (gus i64 (* (shl iv 1) (shr dv 7)))
                 (dns i64 (* dv (shr iv 7))))
             (if (or (= (call-leaf w4c_ds_fits_slot slots 0 3 (* ec guw)) 0)
                     (or (= (call-leaf w4c_ds_fits_slot slots 1 0 (* ec gus)) 0)
                     (or (= (call-leaf w4c_ds_fits_slot slots 2 3 (* ec dnw)) 0)
                     (or (= (call-leaf w4c_ds_fits_slot slots 3 0 (* ec dns)) 0)
-                    (or (!= (call-leaf w4c_ds_overlap slots 0 2) 0)
-                        (!= (call-leaf w4c_ds_overlap slots 1 3) 0))))))
+                    (or (!= (call-leaf ml_slot_overlap slots 0 2) 0)
+                        (!= (call-leaf ml_slot_overlap slots 1 3) 0))))))
               (return -2))
             (field-put! W4cPlan gx out 0 (shl (if (> guw dnw) guw dnw) 2))
             (field-put! W4cPlan gy out 0 (shl (if (> gus dns) gus dns) 2))
@@ -380,7 +299,7 @@
                    (span i64 (+ span0 cl)))
               (if (or (u< cl co) (or (u< span span0) (or (u> off ml) (u> span (- ml off)))))
                 (return -1))
-              (field-put! W4cPlan v0 out 0 (call-leaf w4c_ms_udiv ck ln))
+              (field-put! W4cPlan v0 out 0 (call-leaf ml_udiv64 ck ln))
               (return 0)))))
         (return -1)))
 
@@ -423,7 +342,7 @@
 
     ;; Validates W4cSvSlot idx: opt (0/1), dt (-1=any; 2/3 interchangeable), avail >= need.
     (def- w4c_sv_slot_ok ((slots (slice u8)) (idx i64) (opt i64) (dt i64) (need i64)) -> i64
-      (if (or (< (len slots) 0) (or (< idx 0) (or (< need 0) (u>= idx (call-leaf w4c_ms_udiv (len slots) 40))))) (return 0))
+      (if (or (< (len slots) 0) (or (< idx 0) (or (< need 0) (u>= idx (call-leaf ml_udiv64 (len slots) 40))))) (return 0))
       (let ((off i64 (* idx 40)))
         (let ((fl i64 (field-get W4cSvSlot flags slots off)))
           (if (= (bit-and fl 1) 0) (return (if (!= opt 0) 1 0)))
@@ -438,13 +357,13 @@
 
     ;; Returns 1 iff W4cSvSlot idx is present.
     (def- w4c_sv_present ((slots (slice u8)) (idx i64)) -> i64
-      (if (or (< (len slots) 0) (or (< idx 0) (u>= idx (call-leaf w4c_ms_udiv (len slots) 40)))) (return 0))
+      (if (or (< (len slots) 0) (or (< idx 0) (u>= idx (call-leaf ml_udiv64 (len slots) 40)))) (return 0))
       (return (bit-and (field-get W4cSvSlot flags slots (* idx 40)) 1)))
 
     ;; Returns 1 iff underlying slots of W4cSvSlot i and j overlap (UINT64_MAX-saturated ends).
     (def- w4c_sv_overlap ((slots (slice u8)) (i i64) (j i64)) -> i64
       (if (< (len slots) 0) (return 0))
-      (let ((ns i64 (call-leaf w4c_ms_udiv (len slots) 40)))
+      (let ((ns i64 (call-leaf ml_udiv64 (len slots) 40)))
         (if (or (< i 0) (or (< j 0) (or (u>= i ns) (u>= j ns)))) (return 0))
         (let ((oi i64 (* i 40)) (oj i64 (* j 40)))
           (if (or (= (bit-and (field-get W4cSvSlot flags slots oi) 1) 0)
@@ -509,7 +428,7 @@
             (if (and (or (= mode 1) (= mode 2)) (< rc nseg)) (return -7))
             (let ((bta i64 (field-get W4cSvSlot avail slots 400)))
               (if (and (!= host 0) (u< bta mbps)) (return -8))
-              (let ((btrows i64 (call-leaf w4c_ms_udiv bta mbps))
+              (let ((btrows i64 (call-leaf ml_udiv64 bta mbps))
                     (tpa i64 (field-get W4cSvSlot avail slots 520))
                     (sla i64 (field-get W4cSvSlot avail slots 560)))
                 (if (and (!= spec 0) (u< btrows nseg)) (return -9))
@@ -569,8 +488,8 @@
                 (if (!= hkc 0)
                   (let ((ka i64 (field-get W4cSvSlot avail slots 200))
                         (va i64 (field-get W4cSvSlot avail slots 240)))
-                    (if (or (!= ka va) (!= (call-leaf w4c_ms_urem ka blk) 0)) (return -4))
-                    (set! nblk (call-leaf w4c_ms_udiv ka blk))))
+                    (if (or (!= ka va) (!= (call-leaf ml_urem ka blk) 0)) (return -4))
+                    (set! nblk (call-leaf ml_udiv64 ka blk))))
                 (field-put! W4cPlan gx out 0 tc)
                 (field-put! W4cPlan gy out 0 (shr (+ (+ hq (shl hkv 1)) 7) 3))
                 (field-put! W4cPlan v0 out 0 nblk)
@@ -585,7 +504,7 @@
                   (or (and (!= dv 64) (!= dv 128)) (or (< cb 1) (or (> cb 4096)
                   (or (< nch 1) (or (> nch 65536) (or (< maxt 1) (> maxt 65536)))))))))))))))
             (return -1))
-          (if (or (!= (call-leaf w4c_ms_urem hq hkv) 0) (> (call-leaf w4c_ms_udiv hq hkv) 16)) (return -1))
+          (if (or (!= (call-leaf ml_urem hq hkv) 0) (> (call-leaf ml_udiv64 hq hkv) 16)) (return -1))
           (if (< (* nch cb) mbps) (return -2))
           (let ((cdt i64 (if (!= kvm 0) 9 8)) (blk i64 (* (shl hkv 4) dv))
                 (wsn i64 (* (* (* maxt hq) nch) (* 16 (+ dv 2))))
@@ -607,7 +526,7 @@
                   (ksa i64 (field-get W4cSvSlot avail slots 120)) (vsa i64 (field-get W4cSvSlot avail slots 160))
                   (qa i64 (field-get W4cSvSlot avail slots 0)) (oa i64 (field-get W4cSvSlot avail slots 400))
                   (tpa i64 (field-get W4cSvSlot avail slots 280)))
-              (if (or (!= ka va) (!= (call-leaf w4c_ms_urem ka blk) 0)) (return -4))
+              (if (or (!= ka va) (!= (call-leaf ml_urem ka blk) 0)) (return -4))
               (if (and (!= kvm 0)
                        (or (!= (umulh ksa dv) 0) (or (!= (umulh vsa dv) 0)
                            (or (!= (* ksa dv) ka) (!= (* vsa dv) va)))))
@@ -620,9 +539,9 @@
               (field-put! W4cPlan gx out 0 maxt)
               (field-put! W4cPlan gy out 0 hkv)
               (field-put! W4cPlan gz out 0 nch)
-              (field-put! W4cPlan bx out 0 (shl (call-leaf w4c_ms_udiv hq hkv) 5))
+              (field-put! W4cPlan bx out 0 (shl (call-leaf ml_udiv64 hq hkv) 5))
               (field-put! W4cPlan fn out 0 (+ (+ 3 (shl kvm 1)) (if (= dv 128) 1 0)))
-              (field-put! W4cPlan v0 out 0 (call-leaf w4c_ms_udiv ka blk))
+              (field-put! W4cPlan v0 out 0 (call-leaf ml_udiv64 ka blk))
               (return 0)))))
         (return -1)))
 
@@ -724,7 +643,7 @@
                     (or (= (call-leaf w4c_sv_slot_ok slots 5 sopt 0 wsn) 0)
                         (= (call-leaf w4c_sv_slot_ok slots 6 sopt 2 semn) 0))))))))
               (return -2))
-            (if (or (!= (field-get W4cSvSlot avail slots 40) (call-leaf w4c_ms_w4t_words nv kv))
+            (if (or (!= (field-get W4cSvSlot avail slots 40) (call-leaf ml_w4t_words nv kv))
                     (!= (field-get W4cSvSlot avail slots 80) (* nv (shr kv 7))))
               (return -3))
             (let ((odt i64 (field-get W4cSvSlot dtype slots 160))
@@ -830,9 +749,9 @@
             (return -1))
           (let* ((ns0 i64 (shr (+ kv 127) 7))
                  (ns1 i64 (if (< ns0 32) ns0 32))
-                 (kc0 i64 (call-leaf w4c_ms_udiv (+ kv (- ns1 1)) ns1))
+                 (kc0 i64 (call-leaf ml_udiv64 (+ kv (- ns1 1)) ns1))
                  (kcv i64 (shl (shr (+ kc0 31) 5) 5))
-                 (nsv i64 (call-leaf w4c_ms_udiv (+ kv (- kcv 1)) kcv))
+                 (nsv i64 (call-leaf ml_udiv64 (+ kv (- kcv 1)) kcv))
                  (ntv i64 (shr (+ nv 1023) 10))
                  (rsv i64 (* nseg rv))
                  (tn i64 (* tc nv)))
@@ -850,7 +769,7 @@
               (return -2))
             (let* ((rsk i64 (* rsv kv))
                    (apa i64 (field-get W4cSvSlot avail slots 40))
-                   (nsl i64 (call-leaf w4c_ms_udiv apa rsk))
+                   (nsl i64 (call-leaf ml_udiv64 apa rsk))
                    (bdt i64 (field-get W4cSvSlot dtype slots 80))
                    (cdt i64 (field-get W4cSvSlot dtype slots 360)))
               (if (or (= nsl 0) (or (> nsl 4096) (or (!= apa (* nsl rsk))

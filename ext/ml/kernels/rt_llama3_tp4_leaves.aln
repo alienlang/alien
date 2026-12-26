@@ -6,6 +6,7 @@
 ;;; & gemm_name formatter, FNV-1a signature/fingerprint hashing, nccl.conf line matching &
 ;;; strtoll/oneshot policy, and O(1) LLAMA3_* verb classification (l3tp_as_*).
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --visibility hidden).
+;; @fs-prelude: space
 
 ;; Shared flat struct layouts (pinned with _Static_assert in ext/ml/rt_cuda_llama3_tp4.h).
 (def xa-l3tp-layout-src ()
@@ -158,10 +159,10 @@
                 (< dim 1) (> dim 1048576) (< kv 1) (> kv 1024) (< ffn 1) (> ffn 4194304)
                 (< vocab 1) (> vocab 16777216) (< dh 1) (> dh 1024))
           (return 0))
-        (let* ((hq i64 (call-leaf w3_udiv64 dim world))
-               (kv_dim i64 (call-leaf w3_udiv64 (* kv dh) world))
-               (ff i64 (call-leaf w3_udiv64 ffn world))
-               (lv i64 (call-leaf w3_udiv64 vocab world))
+        (let* ((hq i64 (call-leaf ml_udiv64 dim world))
+               (kv_dim i64 (call-leaf ml_udiv64 (* kv dh) world))
+               (ff i64 (call-leaf ml_udiv64 ffn world))
+               (lv i64 (call-leaf ml_udiv64 vocab world))
                ;; RT_PA_BLOCK = 16.
                (blocks i64 (shr (+ cap 15) 4))
                (q_len i64 (* batch hq))
@@ -343,7 +344,7 @@
                  (words i64 (if (!= emb 0) (* n (shr pk 3)) (* npad (shr pk 3))))
                  (scales i64 (* n (shr pk 7)))
                  (dst_rb i64 (* pk es))
-                 (cr0 i64 (call-leaf w3_udiv64 raw_b dst_rb)))
+                 (cr0 i64 (call-leaf ml_udiv64 raw_b dst_rb)))
             (if (< cr0 1) (return -2))
             (let ((cr i64 (if (> cr0 n) n cr0))
                   (src_rb i64 (* exp_c es))
@@ -404,10 +405,6 @@
           (set! i (+ i 1)))
         (return 1)))
 
-    ;; Returns 1 iff ASCII byte c is whitespace (' ', '\t', '\n', '\v', '\f', '\r').
-    (def- l3tp_is_ws ((c i64)) -> i64
-      (return (if (or (= c 32) (and (>= c 9) (<= c 13))) 1 0)))
-
     ;; Matches one line from nccl.conf against key ("KEY=VALUE", ignoring '#' comments, stripping \r\n).
     ;; Writes NUL-terminated value into out_val and returns 1 on match, else 0.
     (def l3tp_as_conf_match_line ((line (slice u8)) (key (slice u8)) (out_val (slice u8 mut))) -> i64
@@ -434,7 +431,7 @@
     (def l3tp_as_strtoll_nz ((s (slice u8))) -> i64
       (let ((n i64 (len s)) (i i64 0))
         (if (<= n 0) (return 0))
-        (while (and (< i n) (!= (call-leaf l3tp_is_ws (at s i)) 0))
+        (while (and (< i n) (!= (call-leaf ml_ascii_space (at s i)) 0))
           (set! i (+ i 1)))
         (if (>= i n) (return 0))
         (let ((c0 i64 (at s i)))
@@ -463,7 +460,7 @@
       (let ((n i64 (len env_s)))
         (if (> n 0)
           (let ((i i64 0) (neg i64 0) (v i64 0) (nd i64 0) (bad i64 0))
-            (while (and (< i n) (!= (call-leaf l3tp_is_ws (at env_s i)) 0))
+            (while (and (< i n) (!= (call-leaf ml_ascii_space (at env_s i)) 0))
               (set! i (+ i 1)))
             (if (< i n)
               (let ((c0 i64 (at env_s i)))
@@ -568,7 +565,7 @@
         (while (< k 10) (put-u32! out_i32 (shl k 2) 0) (set! k (+ k 1))))
       (let ((n i64 (len s)) (pos i64 0) (idx i64 0))
         (while (and (< idx 10) (< pos n))
-          (while (and (< pos n) (!= (call-leaf l3tp_is_ws (at s pos)) 0))
+          (while (and (< pos n) (!= (call-leaf ml_ascii_space (at s pos)) 0))
             (set! pos (+ pos 1)))
           (let ((neg i64 0) (v i64 0) (nd i64 0))
             (if (< pos n)

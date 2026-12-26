@@ -77,7 +77,7 @@
                      (dlen i64 (load-u32 head (+ d 20)))
                      (hdl i64 (load-u64 head (+ d 24))))
                 (if (or (u> dt 9) (!= res 0)) (return -4))
-                (let* ((es i64 (call-leaf w3_rt_dtype_size dt))
+                (let* ((es i64 (call-leaf ml_rt_dtype_size dt))
                        (max_n i64 (shr 67108864 (ctz es))))
                   (if (u> num max_n) (return -5))
                   (let ((nb i64 (* num es)))
@@ -127,7 +127,7 @@
     ;; Returns total frame size (>= 8) or -1 bad count, -2 stale handle, -3 exceeds RT_BULK_CAP.
     (def bio_as_describe ((metas (slice u8)) (ents (slice u8 mut))) -> i64
       (if (or (< (len metas) 0) (< (len ents) 0)) (return -1))
-      (let ((cnt i64 (call-leaf w3_udiv64 (len metas) 56)))
+      (let ((cnt i64 (call-leaf ml_udiv64 (len metas) 56)))
         (if (or (= cnt 0) (> cnt 256) (< (len ents) (* cnt 56))) (return -1))
         (let ((end i64 (+ 8 (shl cnt 5))) (i i64 0))
           (while (< i cnt)
@@ -159,7 +159,7 @@
     ;; Writes LE MLB1 header, count descriptors, and zeroes only 0..7 byte alignment gaps in buf. Returns end or -1.
     (def bio_as_emit_metadata ((ents (slice u8)) (buf (slice u8 mut))) -> i64
       (if (or (< (len ents) 0) (< (len buf) 0)) (return -1))
-      (let* ((cnt i64 (call-leaf w3_udiv64 (len ents) 56))
+      (let* ((cnt i64 (call-leaf ml_udiv64 (len ents) 56))
              (end i64 (+ 8 (shl cnt 5)))
              (bcap i64 (len buf)))
         (if (or (= cnt 0) (> cnt 256) (< bcap end)) (return -1))
@@ -192,7 +192,7 @@
     ;; Returns 0 ok, -1 invalid.
     (def bio_as_decode_septets ((tok (slice u8)) (out (slice u8 mut)) (n i64)) -> i64
       (if (or (< n 0) (u> n 9223372036854775800) (< (len tok) 0) (< (len out) n)) (return -1))
-      (let ((groups i64 (call-leaf w3_udiv64 (+ n 6) 7)))
+      (let ((groups i64 (call-leaf ml_udiv64 (+ n 6) 7)))
         (if (or (u> groups 1152921504606846975) (!= (len tok) (shl groups 3))) (return -1))
         (let ((g i64 0))
           (while (< g groups)
@@ -218,7 +218,7 @@
     ;; Returns 1 iff every non-empty BioEntry in ents resides on the CUDA device with non-zero dev_ptr.
     (def bio_as_device_only ((ents (slice u8))) -> i64
       (if (< (len ents) 0) (return 0))
-      (let ((cnt i64 (call-leaf w3_udiv64 (len ents) 56)) (i i64 0))
+      (let ((cnt i64 (call-leaf ml_udiv64 (len ents) 56)) (i i64 0))
         (while (< i cnt)
           (let* ((eo i64 (* i 56))
                  (nb i64 (field-get BioEntry bytes ents eo)))
@@ -233,7 +233,7 @@
     ;; sz_pay = (total_size << 32) | payload. Returns (n_rows << 32) | table_off, or -1 on bad bounds.
     (def bio_as_build_scatter ((ents (slice u8)) (host (slice u8 mut)) (sz_pay i64)) -> i64
       (if (or (< (len ents) 0) (< (len host) 0)) (return -1))
-      (let* ((cnt i64 (call-leaf w3_udiv64 (len ents) 56))
+      (let* ((cnt i64 (call-leaf ml_udiv64 (len ents) 56))
              (total_size i64 (shr sz_pay 32))
              (payload i64 (bit-and sz_pay 4294967295))
              (hcap i64 (len host)))
@@ -279,7 +279,7 @@
     ;; Returns 1 iff batch fits within at most two 4 KiB kernel parameter blocks (mirrors rt_bulk_param_fits).
     (def bio_as_param_fits ((ents (slice u8))) -> i64
       (if (< (len ents) 0) (return 0))
-      (let ((cnt i64 (call-leaf w3_udiv64 (len ents) 56)) (rows i64 0) (bytes i64 0) (i i64 0))
+      (let ((cnt i64 (call-leaf ml_udiv64 (len ents) 56)) (rows i64 0) (bytes i64 0) (i i64 0))
         (while (< i cnt)
           (let ((nb i64 (field-get BioEntry bytes ents (* i 56))))
             (if (!= nb 0)
@@ -296,7 +296,7 @@
       (if (or (< (len ents) 0) (< (len src) 0) (< (len blk_cur) 4112)) (return -1))
       (let ((z i64 0))
         (while (< z 512) (put-u64! blk_cur (shl z 3) 0) (set! z (+ z 1))))
-      (let ((cnt i64 (call-leaf w3_udiv64 (len ents) 56))
+      (let ((cnt i64 (call-leaf ml_udiv64 (len ents) 56))
             (scap i64 (len src))
             (i i64 (load-u64 blk_cur 4096))
             (c i64 (load-u64 blk_cur 4104))
@@ -336,7 +336,7 @@
     ;; Returns n (0..256) or -1.
     (def bio_as_build_dma_lists ((ents (slice u8)) (out (slice u8 mut)) (buf_addr i64) (upload i64)) -> i64
       (if (or (< (len ents) 0) (< (len out) 6168)) (return -1))
-      (let ((cnt i64 (call-leaf w3_udiv64 (len ents) 56)) (n i64 0) (i i64 0))
+      (let ((cnt i64 (call-leaf ml_udiv64 (len ents) 56)) (n i64 0) (i i64 0))
         (if (> cnt 256) (return -1))
         (while (< i cnt)
           (let* ((eo i64 (* i 56))
@@ -359,7 +359,7 @@
     ;; Writes count@6144, need_comp_wait@6152, need_d2h_wait@6160. Returns n or -1.
     (def bio_as_plan_h2d_overlap ((ents (slice u8)) (cfg (slice u8)) (out (slice u8 mut))) -> i64
       (if (or (< (len ents) 0) (< (len cfg) 4128) (< (len out) 6168)) (return -1))
-      (let* ((cnt i64 (call-leaf w3_udiv64 (len ents) 56))
+      (let* ((cnt i64 (call-leaf ml_udiv64 (len ents) 56))
              (buf_addr i64 (load-u64 cfg 0))
              (any_ep i64 (load-u64 cfg 8))
              (done_ep i64 (load-u64 cfg 16))
@@ -419,7 +419,7 @@
     (def bio_as_plan_stage_slices ((ents (slice u8)) (slices (slice u8 mut)) (done i64) (upto i64)) -> i64
       (if (or (< (len ents) 0) (< (len slices) 0)) (return -1))
       (if (u<= upto done) (return 0))
-      (let ((cnt i64 (call-leaf w3_udiv64 (len ents) 56))
+      (let ((cnt i64 (call-leaf ml_udiv64 (len ents) 56))
             (scap i64 (shr (len slices) 5))
             (ns i64 0) (i i64 0))
         (while (< i cnt)
@@ -472,7 +472,7 @@
     ;; Scans 32 BioUlBufDesc entries skipping skip_idx; returns (pinned_count << 8) | victim_idx (255 if none).
     (def bio_as_ulbuf_victim ((descs (slice u8)) (skip_idx i64)) -> i64
       (if (< (len descs) 0) (return 255))
-      (let ((n i64 (call-leaf w3_udiv64 (len descs) 24)) (pn i64 0) (vic i64 255) (vtick i64 0) (i i64 0))
+      (let ((n i64 (call-leaf ml_udiv64 (len descs) 24)) (pn i64 0) (vic i64 255) (vtick i64 0) (i i64 0))
         (while (< i n)
           (if (!= i skip_idx)
             (let* ((o i64 (* i 24))
@@ -493,7 +493,7 @@
     (def- bio_u64_digits ((v i64)) -> i64
       (if (= v 0) (return 1))
       (let ((d i64 0) (x i64 v))
-        (while (!= x 0) (set! x (call-leaf w3_udiv64 x 10)) (set! d (+ d 1)))
+        (while (!= x 0) (set! x (call-leaf ml_udiv64 x 10)) (set! d (+ d 1)))
         (return d)))
 
     ;; Writes unsigned 64-bit decimal v into out[pos..); returns new pos.
@@ -501,7 +501,7 @@
       (if (= v 0) (progn (put! out pos 48) (return (+ pos 1))))
       (let* ((d i64 (call-leaf bio_u64_digits v)) (x i64 v) (k i64 (- d 1)))
         (while (>= k 0)
-          (let* ((q i64 (call-leaf w3_udiv64 x 10)) (r i64 (- x (* q 10))))
+          (let* ((q i64 (call-leaf ml_udiv64 x 10)) (r i64 (- x (* q 10))))
             (put! out (+ pos k) (+ 48 r))
             (set! x q)
             (set! k (- k 1))))
@@ -527,7 +527,7 @@
     ;; Formats handle list reply into out: mode=0 -> "OK <req_id> h1..hn\n", mode=1 -> "OK h1..hn\n". Returns len or -1.
     (def bio_as_fmt_handles_reply ((ents (slice u8)) (out (slice u8 mut)) (req_id i64) (mode i64)) -> i64
       (if (or (< (len ents) 0) (< (len out) 32)) (return -1))
-      (let ((cnt i64 (call-leaf w3_udiv64 (len ents) 56)) (cap i64 (len out)) (p i64 0))
+      (let ((cnt i64 (call-leaf ml_udiv64 (len ents) 56)) (cap i64 (len out)) (p i64 0))
         (put-u16! out 0 19279)
         (set! p 2)
         (if (= mode 0)
@@ -549,7 +549,7 @@
     ;; Formats UL_RUN_DL reply "<fsize> <stamp> <count> h1..hn" (NUL-terminated) into out. Returns len or -1.
     (def bio_as_fmt_fused_reply ((ents (slice u8)) (out (slice u8 mut)) (fsize i64) (stamp i64)) -> i64
       (if (or (< (len ents) 0) (< (len out) 64)) (return -1))
-      (let ((cnt i64 (call-leaf w3_udiv64 (len ents) 56)) (cap i64 (len out)))
+      (let ((cnt i64 (call-leaf ml_udiv64 (len ents) 56)) (cap i64 (len out)))
         (let ((p i64 (call-leaf bio_put_u64_dec out 0 fsize)))
           (put! out p 32)
           (set! p (call-leaf bio_put_u64_dec out (+ p 1) stamp))
@@ -588,7 +588,7 @@
     ;; failing closed (1 = conflict) on invalid negative lengths, pn > 256, or undersized scratch (< 2048 B).
     (def bio_as_check_pipe_conflict ((ents (slice u8)) (pipe_hs (slice u8)) (scr (slice u8 mut))) -> i64
       (if (or (< (len ents) 0) (< (len pipe_hs) 0) (< (len scr) 2048)) (return 1))
-      (let ((cnt i64 (call-leaf w3_udiv64 (len ents) 56))
+      (let ((cnt i64 (call-leaf ml_udiv64 (len ents) 56))
             (pn i64 (shr (len pipe_hs) 3)))
         (if (> pn 256) (return 1))
         (if (or (= cnt 0) (= pn 0)) (return 0))

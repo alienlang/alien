@@ -517,7 +517,7 @@
               (progn
                 (if (< op_id 0) (return -5))
                 (if (or (<= w 0) (< in_n 0)) (return -6))
-                (let ((q i64 (call-leaf w3_udiv64 in_n w)))
+                (let ((q i64 (call-leaf ml_udiv64 in_n w)))
                   (if (or (!= (* q w) in_n) (!= out_n q)) (return -6))
                   (set! cnt out_n)
                   (if (= op_id 0) (set! p2p 0))
@@ -531,7 +531,7 @@
               (progn
                 (if (= (field-get StmSlot dev_ptr slots 0) (field-get StmSlot dev_ptr slots 48)) (return -7))
                 (if (or (<= w 0) (< in_n 0) (!= in_n out_n)) (return -6))
-                (let ((q i64 (call-leaf w3_udiv64 in_n w)))
+                (let ((q i64 (call-leaf ml_udiv64 in_n w)))
                   (if (!= (* q w) in_n) (return -6))
                   (set! cnt q))))
             (if (or (< kind 1) (> kind 5)) (return -6))
@@ -716,7 +716,7 @@
     ;; Returns 0 ok, or negative err_code (-1 stale, -2 non-CUDA, -3 src/dst mismatch, -4 dtype mix, -5 dup out, -6 overflow).
     (def stm_as_plan_bucket_ar ((pairs (slice u8)) (scratch (slice u8 mut)) (plan (slice u8 mut))) -> i64
       (if (or (< (len pairs) 0) (< (len scratch) 6144) (< (len plan) (sizeof StmBucketPlan))) (return -1))
-      (let ((n i64 (call-leaf w3_udiv64 (len pairs) 96)))
+      (let ((n i64 (call-leaf ml_udiv64 (len pairs) 96)))
         (if (or (< n 1) (> n 512)) (return -1))
         (let ((i i64 0) (m i64 0) (dt_set i64 0) (bdt i64 0)
               (tot_n i64 0) (tot_b i64 0) (all_ip i64 1) (amask i64 0))
@@ -815,7 +815,7 @@
       (if (or (< (len pairs) 0) (< (len scratch) 10240) (< (len plan) (sizeof StmBucketPlan))) (return -1))
       (let* ((kind i64 (field-get StmBucketPlan bucket_dt plan 0))
              (w i64 (field-get StmBucketPlan total_numel plan 0))
-             (n i64 (call-leaf w3_udiv64 (len pairs) 96)))
+             (n i64 (call-leaf ml_udiv64 (len pairs) 96)))
         (if (or (< n 1) (> n 512) (<= w 0) (and (!= kind 2) (!= kind 3))) (return -3))
         (let ((i i64 0) (m i64 0))
           (while (< i n)
@@ -842,7 +842,7 @@
                     (progn
                       (if (< ni 0)
                         (progn (field-put! StmBucketPlan err_code plan 0 -3) (field-put! StmBucketPlan err_idx plan 0 i) (return -3)))
-                      (let ((q i64 (call-leaf w3_udiv64 ni w)))
+                      (let ((q i64 (call-leaf ml_udiv64 ni w)))
                         (if (or (!= (* q w) ni) (!= no q))
                           (progn (field-put! StmBucketPlan err_code plan 0 -3) (field-put! StmBucketPlan err_idx plan 0 i) (return -3)))
                         (set! cnt no))))

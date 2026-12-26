@@ -900,7 +900,8 @@
                         (objs (list o1 o2 o3))
                         (src-mt (max-mtime (list "ext/ml/kernels/rt_c8b_conv1d_leaves.aln"
                                                  "ext/ml/kernels/rt_c8b_tts_leaves.aln"
-                                                 "ext/ml/kernels/rt_c8b_audio_omni_leaves.aln") 0)))
+                                                 "ext/ml/kernels/rt_c8b_audio_omni_leaves.aln"
+                                                 "ext/ml/kernels/rt_w3_common_leaves.aln") 0)))
                    (print "[OK] Gate 1: All 3 C8B modules (27 exports) verified across x86-64 ELF64, AArch64 ELF64, AArch64 Mach-O64")
                    (run-synth-binary-auditor-controls!)
                    (audit-fresh-shlib-probe! cc tmp objs)

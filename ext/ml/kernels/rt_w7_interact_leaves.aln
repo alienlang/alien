@@ -5,18 +5,10 @@
 ;;; remain in native C11 inside ext/ml/rt_interact_ops.h to preserve hardware FP throughput,
 ;;; caller rounding/FTZ/DAZ/NaN-payload semantics, and trap-safe paths.
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --verify-ir --visibility hidden).
+;; @fs-prelude: mul
 
 (def xa-w7in-plan-src ()
   '(
-    ;; Checked signed-positive i64 multiplication: returns -1 on overflow or negative operands.
-    (def- w7in_mul_pos ((a i64) (b i64)) -> i64
-      (if (or (< a 0) (< b 0)) (return -1))
-      (if (or (= a 0) (= b 0)) (return 0))
-      (if (!= (umulh a b) 0) (return -1))
-      (let ((p i64 (* a b)))
-        (if (< p 0) (return -1))
-        (return p)))
-
     ;; Computes overflow-safe dims for INTERACT_DOT_FWD (is_bwd=0) or BWD (is_bwd=1).
     ;; Writes [P, out_dim, dense_n, sparse_n, fwd_n, packed_n] (48 B) into out_dims; returns 1 ok / 0 overflow.
     (def w7in_compute_dims ((nb i64) (nt_f i64) (nd i64) (is_bwd i64) (out_dims (slice u8 mut))) -> i64
@@ -25,14 +17,14 @@
       (let* ((nm i64 (+ nt_f 1))
              (ha i64 (if (!= (bit-and nt_f 1) 0) nt_f (shr nt_f 1)))
              (hb i64 (if (!= (bit-and nt_f 1) 0) (shr nm 1) nm))
-             (np i64 (call-leaf w7in_mul_pos ha hb)))
+             (np i64 (call-leaf ml_mul ha hb)))
         (if (< np 0) (return 0))
         (if (> nd (- 9223372036854775807 np)) (return 0))
         (let* ((od i64 (+ nd np))
-               (dn i64 (call-leaf w7in_mul_pos nb nd))
-               (bt i64 (call-leaf w7in_mul_pos nb nt_f))
-               (sn i64 (if (< bt 0) -1 (call-leaf w7in_mul_pos bt nd)))
-               (fn i64 (call-leaf w7in_mul_pos nb od)))
+               (dn i64 (call-leaf ml_mul nb nd))
+               (bt i64 (call-leaf ml_mul nb nt_f))
+               (sn i64 (if (< bt 0) -1 (call-leaf ml_mul bt nd)))
+               (fn i64 (call-leaf ml_mul nb od)))
           (if (or (< dn 0) (< sn 0) (< fn 0)) (return 0))
           (let ((pn i64 0))
             (if (!= is_bwd 0)
@@ -51,8 +43,8 @@
     ;; Returns 1 for small work, 0 if large work needs rt_pool_init first (pool_nt <= 0), else clamped nt.
     (def w7in_choose_threads ((nb i64) (out_dim i64) (nd i64) (pool_nt i64) (max_nt i64)) -> i64
       (if (or (< nb 4) (< out_dim 0) (< nd 0)) (return 1))
-      (let* ((w0 i64 (call-leaf w7in_mul_pos nb out_dim))
-             (w1 i64 (if (< w0 0) -1 (if (> nd 0) (call-leaf w7in_mul_pos w0 nd) w0)))
+      (let* ((w0 i64 (call-leaf ml_mul nb out_dim))
+             (w1 i64 (if (< w0 0) -1 (if (> nd 0) (call-leaf ml_mul w0 nd) w0)))
              (large i64 (if (u>= w1 8192) 1 0)))
         (if (= large 0) (return 1))
         (if (<= pool_nt 0) (return 0))
@@ -67,7 +59,7 @@
     (def w7in_batch_range ((nb i64) (tid i64) (nt i64) (out_range (slice u8 mut))) -> i64
       (if (or (<= nb 0) (< tid 0) (<= nt 0) (slice-null? out_range) (< (len out_range) 16)) (return 0))
       (let* ((chunk i64 (+ (udiv (- nb 1) nt) 1))
-             (bs i64 (call-leaf w7in_mul_pos tid chunk)))
+             (bs i64 (call-leaf ml_mul tid chunk)))
         (if (or (< bs 0) (>= bs nb))
           (progn (put-u64! out_range 0 nb) (put-u64! out_range 8 nb) (return 0)))
         (let ((be i64 (if (> chunk (- nb bs)) nb (+ bs chunk))))

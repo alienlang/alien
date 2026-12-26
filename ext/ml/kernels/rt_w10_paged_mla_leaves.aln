@@ -5,7 +5,8 @@
 ;;; compressed-tensors/MoE slice planning, tensor-name formatting, and verb classification out of
 ;;; ext/ml/rt_cuda_paged_attn.h and ext/ml/rt_cuda_deepseek_mla.h (17 hidden w10_pm_* exports).
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--quoted-def auto --strict-unpriv
-;;; --verify-ir --visibility hidden; standalone, zero prelude helpers).
+;;; --verify-ir --visibility hidden; standalone, @fs-prelude groups only).
+;; @fs-prelude: dec32
 
 ;; Shared flat C-ABI struct layouts (pinned with _Static_assert in rt_cuda_paged_attn.h and rt_cuda_deepseek_mla.h).
 (def xa-w10-pm-layout-src ()
@@ -81,37 +82,6 @@
       (return (+ (shl (+ (if (!= bf16 0) 2 0) (if (= d 128) 1 0)) 2)
                  (call-leaf w10_pm_pa_log2i gc))))
 
-    ;; Appends signed 32-bit decimal integer v at out[pos..cap), returning new pos or -1 on overflow.
-    (def- w10_pm_put_dec32 ((out (slice u8 mut)) (pos i64) (cap i64) (v i64)) -> i64
-      (let ((x i64 (sar (shl v 32) 32)) (p i64 pos))
-        (if (< x 0)
-          (progn
-            (if (>= p cap) (return -1))
-            (put-u8! out p 45)
-            (set! p (+ p 1))
-            (set! x (- 0 x))))
-        (if (= x 0)
-          (progn
-            (if (>= p cap) (return -1))
-            (put-u8! out p 48)
-            (return (+ p 1))))
-        (let ((start i64 p) (tmp i64 x))
-          (while (> tmp 0)
-            (if (>= p cap) (return -1))
-            (let* ((q i64 (udiv tmp 10))
-                   (rem i64 (- tmp (* q 10))))
-              (put-u8! out p (+ 48 rem))
-              (set! p (+ p 1))
-              (set! tmp q)))
-          (let ((lo i64 start) (hi i64 (- p 1)))
-            (while (< lo hi)
-              (let ((a i64 (at out lo)) (b i64 (at out hi)))
-                (put-u8! out lo b)
-                (put-u8! out hi a)
-                (set! lo (+ lo 1))
-                (set! hi (- hi 1)))))
-          (return p))))
-
     ;; Formats NUL-terminated PagedAttention decode kernel name into out; returns length or -1 on short/null buffer.
     (def w10_pm_pa_kernel_name ((bf16 i64) (d i64) (gc i64) (out (slice u8 mut))) -> i64
       (if (slice-null? out) (return -1))
@@ -127,7 +97,7 @@
               (if (> (+ p 10) lim) (progn (put-u8! out 0 0) (return -1)))
               (put-u64! out p 7020387649838999138)
               (put-u16! out (+ p 8) 25695)
-              (set! p (call-leaf w10_pm_put_dec32 out (+ p 10) lim d))
+              (set! p (call-leaf ml_put_dec32 out (+ p 10) lim d))
               (if (< p 0) (progn (put-u8! out 0 0) (return -1))))
             (progn
               (if (!= bf16 0)
@@ -141,10 +111,10 @@
                   (put-u32! out p 1597125478)
                   (put-u8! out (+ p 4) 100)
                   (set! p (+ p 5))))
-              (set! p (call-leaf w10_pm_put_dec32 out p lim d))
+              (set! p (call-leaf ml_put_dec32 out p lim d))
               (if (or (< p 0) (> (+ p 2) lim)) (progn (put-u8! out 0 0) (return -1)))
               (put-u16! out p 26463)
-              (set! p (call-leaf w10_pm_put_dec32 out (+ p 2) lim gc))
+              (set! p (call-leaf ml_put_dec32 out (+ p 2) lim gc))
               (if (< p 0) (progn (put-u8! out 0 0) (return -1)))))
           (put-u8! out p 0)
           (return p))))
@@ -683,12 +653,12 @@
           (put-u64! out 0 7020036962256187245)
           (put-u32! out 8 1936876921)
           (put-u8! out 12 46)
-          (let ((p i64 (call-leaf w10_pm_put_dec32 out 13 lim layer)))
+          (let ((p i64 (call-leaf ml_put_dec32 out 13 lim layer)))
             (if (or (< p 0) (> (+ p 13) lim)) (progn (put-u8! out 0 0) (return -1)))
             (put-u64! out p 8104338779582262574)
             (put-u32! out (+ p 8) 1937011301)
             (put-u8! out (+ p 12) 46)
-            (set! p (call-leaf w10_pm_put_dec32 out (+ p 13) lim expert))
+            (set! p (call-leaf ml_put_dec32 out (+ p 13) lim expert))
             (if (< p 0) (progn (put-u8! out 0 0) (return -1)))
             (let ((slen i64 (if (= proj 1) 8 10)))
               (if (> (+ p slen) lim) (progn (put-u8! out 0 0) (return -1)))

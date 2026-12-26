@@ -8,6 +8,7 @@
 ;;; and CRC/CUDA error mapping.
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--prelude rt_w3_common_leaves.aln
 ;;; --strict-unpriv --verify-ir --visibility hidden).
+;; @fs-prelude: eq24
 
 ;; Shared flat struct layouts (pinned with _Static_assert in rt_path_guard.h & rt_ptx_codec.h).
 (def xa-w10b-a-layout-src ()
@@ -22,24 +23,13 @@
     ;; Validates LZMA-Alone properties byte d in [0, 224] with lc+lp <= 4, pb <= 4; returns scratch bytes or -1.
     (def- w10b_lz_scratch_core ((d i64) (src_len i64)) -> i64
       (if (or (< src_len 18) (< d 0) (>= d 225)) (return -1))
-      (let* ((pb i64 (call-leaf w3_udiv64 d 45))
+      (let* ((pb i64 (call-leaf ml_udiv64 d 45))
              (rem i64 (- d (* pb 45)))
-             (lp i64 (call-leaf w3_udiv64 rem 9))
+             (lp i64 (call-leaf ml_udiv64 rem 9))
              (lc i64 (- rem (* lp 9)))
              (lclp i64 (+ lc lp)))
         (if (or (> lclp 4) (> pb 4)) (return -1))
-        (return (+ 24 (shl (+ 1847 (shl 768 lclp)) 1)))))
-
-    ;; Matches ASCII slice s of exact length n <= 24 against three LE u64 words.
-    (def- w10b_a_eq_str24 ((s (slice u8)) (n i64) (w0 i64) (w1 i64) (w2 i64)) -> i64
-      (if (!= (len s) n) (return 0))
-      (let ((i i64 0))
-        (while (< i n)
-          (let* ((w i64 (if (< i 8) w0 (if (< i 16) w1 w2)))
-                 (want i64 (bit-and (shr w (shl (bit-and i 7) 3)) 255)))
-            (if (!= (at s i) want) (return 0)))
-          (set! i (+ i 1)))
-        (return 1)))))
+        (return (+ 24 (shl (+ 1847 (shl 768 lclp)) 1)))))))
 
 ;; Path-guard session slab policy, committed-leaf walker, unsafe-dir, walk flags & commit policy.
 (def xa-w10b-a-pg-src ()
@@ -254,7 +244,7 @@
                             (cap i64) (key i64) (val i64) (add i64)) -> i64
       (if (or (< (len name) 0) (< (len vals) 0)) (return -1))
       (if (> (len name) 0)
-        (if (= (call-leaf w10b_a_eq_str24 name 18 7308345369539999075 7022344665347223372 30789) 0)
+        (if (= (call-leaf ml_eq24 name 18 7308345369539999075 7022344665347223372 30789) 0)
           (return -1)))
       (if (or (<= cap 0) (> cap 4096) (= key 0) (< (len keys) (shl cap 3)))
         (return -1))

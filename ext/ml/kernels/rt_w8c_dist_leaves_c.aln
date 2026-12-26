@@ -5,6 +5,7 @@
 ;;; Strictly complements existing Wave 2H/3C os_as_*, dg_as_*, and hr_as_* leaves (zero
 ;;; duplicate exports). Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--prelude
 ;;; rt_w3_common_leaves.aln --strict-unpriv --verify-ir --visibility hidden).
+;; @fs-prelude: span
 
 ;; Shared flat struct layouts (pinned with _Static_assert in the 3 headers).
 (def xa-w8c-c-layout-src ()
@@ -46,18 +47,10 @@
 ;; Private span, signed-decimal, and byte-matching helpers.
 (def xa-w8c-c-priv-src ()
   '(
-    ;; Validates token span idx in spans against buf; returns 1 ok / 0 OOB.
-    (def- w8c_c_span_ok ((buf (slice u8)) (spans (slice u8)) (idx i64)) -> i64
-      (if (or (< idx 0) (> idx 1048576) (< (len buf) 0) (< (len spans) (shl (+ idx 1) 3))) (return 0))
-      (let ((off i64 (load-u32 spans (shl idx 3)))
-            (slen i64 (load-u32 spans (+ (shl idx 3) 4))))
-        (if (or (< off 0) (< slen 0) (> off (len buf)) (> slen (- (len buf) off))) (return 0))
-        (return 1)))
-
     ;; Strictly parses signed decimal token at spans[idx] in [lo, hi] (matches rt_parse_i64: no '+').
     (def- w8c_c_parse_i64_tok ((buf (slice u8)) (spans (slice u8)) (idx i64)
                                (lo i64) (hi i64) (out (slice u8 mut)) (dst_off i64)) -> i64
-      (if (or (= (call-leaf w8c_c_span_ok buf spans idx) 0) (< dst_off 0) (< (len out) (+ dst_off 8))) (return 0))
+      (if (or (= (call-leaf ml_span_ok buf spans idx) 0) (< dst_off 0) (< (len out) (+ dst_off 8))) (return 0))
       (let ((off i64 (load-u32 spans (shl idx 3)))
             (slen i64 (load-u32 spans (+ (shl idx 3) 4)))
             (i i64 0) (neg i64 0))
@@ -190,7 +183,7 @@
     (def w8c_os_pg_info_pack ((c (slice u8)) (close_gen i64) (fx_os_bytes i64)
                               (out (slice u8 mut))) -> i64
       (if (or (< (len c) 496) (< (len out) (sizeof W8cOsPgInfo))) (return -1))
-      (let* ((st i64 (call-leaf w3_sext32 (load-u32 c 0)))
+      (let* ((st i64 (call-leaf ml_sext32 (load-u32 c 0)))
              (gen i64 (load-u64 c 8))
              (tr i64 (load-u32 c 16))
              (cb i64 (load-u32 c 20))
@@ -270,7 +263,7 @@
         (put-u32! rec 36 (bit-and mn 4294967295))
         (put-u64! rec 40 aux)
         (if (or (= op 2) (= op 3) (= op 4)) (put! dg 225 1))
-        (if (< (call-leaf w3_sext32 (load-u32 dg 0)) 0)
+        (if (< (call-leaf ml_sext32 (load-u32 dg 0)) 0)
           (progn (put-u32! dg 0 pg_id) (put-u64! dg 8 cgen)))
         (let ((used i64 (load-u32 dg 56)) (bit i64 (shl 1 pg_id)) (cur_n i64 (load-u32 dg 20)))
           (if (u>= cur_n 2147483647) (return -1))
@@ -292,7 +285,7 @@
     ;; Checks all groups g != dg->pg in dg->used against close_gens[16] & masks (active | (aborted<<16) | (comm<<32)).
     (def w8c_dg_check_used_live ((dg (slice u8)) (close_gens (slice u8)) (masks i64)) -> i64
       (if (or (< (len dg) 256) (< (len close_gens) 128)) (return 0))
-      (let* ((dg_pg i64 (call-leaf w3_sext32 (load-u32 dg 0)))
+      (let* ((dg_pg i64 (call-leaf ml_sext32 (load-u32 dg 0)))
              (used i64 (load-u32 dg 56))
              (act_m i64 (bit-and masks 65535))
              (ab_m i64 (bit-and (shr masks 16) 65535))
@@ -320,7 +313,7 @@
             (put-u64! os_prog (+ po 8) 0)
             (put-u64! os_prog (+ po 16) 0))
           (if (and (!= nowatch 0) (!= (bit-and osm (shl 1 g)) 0))
-            (let ((tv i64 (+ (call-leaf w3_udiv64 (load-u64 os_tmos (shl g 3)) 1000000) 5000)))
+            (let ((tv i64 (+ (call-leaf ml_udiv64 (load-u64 os_tmos (shl g 3)) 1000000) 5000)))
               (if (> tv nw_ms) (set! nw_ms tv))))
           (set! g (+ g 1)))
         (return nw_ms)))
@@ -378,12 +371,12 @@
     (def w8c_dg_abort_stuck_collect ((dg (slice u8 mut)) (out (slice u8 mut))) -> i64
       (if (or (< (len dg) 256) (< (len out) 288)) (return 0))
       (let ((cnt i64 0)
-            (pg i64 (call-leaf w3_sext32 (load-u32 dg 0)))
+            (pg i64 (call-leaf ml_sext32 (load-u32 dg 0)))
             (gen i64 (load-u64 dg 8))
             (decl i64 (at dg 16))
             (n i64 (load-u32 dg 20))
             (used i64 (load-u32 dg 56))
-            (tpg i64 (call-leaf w3_sext32 (load-u32 dg 192)))
+            (tpg i64 (call-leaf ml_sext32 (load-u32 dg 192)))
             (tgen i64 (load-u64 dg 200)))
         (if (and (>= pg 0) (or (> n 0) (!= decl 0)))
           (progn (put-u64! out 0 pg) (put-u64! out 8 gen) (set! cnt 1)))
@@ -459,7 +452,7 @@
                (tmo_ns i64 (* tmo 1000000)))
           (if (or (< now 0) (> now (- 9223372036854775807 tmo_ns))) (return -1))
           (let* ((dl i64 (+ now tmo_ns))
-                 (nch i64 (if (or (<= nb 0) (<= ch 0) (u> nb (- -1 ch))) 0 (call-leaf w3_udiv64 (+ nb (- ch 1)) ch)))
+                 (nch i64 (if (or (<= nb 0) (<= ch 0) (u> nb (- -1 ch))) 0 (call-leaf ml_udiv64 (+ nb (- ch 1)) ch)))
                  (init_n i64 (if (< nch 16) nch 16))
                  (act i64 (if (= rdy 0) 1 (if (!= elig 0) 2 3)))
                  (op i64 (if (!= elig 0) 81 1)))

@@ -4,25 +4,11 @@
 ;;; Compiled ahead of time to an ELF64 / Mach-O 64 object via ext/ml/kernels/build_fs_leaf_obj.aln
 ;;; with --target x86-64-none / aarch64-none --visibility hidden --strict-unpriv --verify-ir
 ;;; (zero undefined symbols, zero relocations, zero libc calls, zero dynamic allocation).
+;; @fs-prelude: udiv urem mul3 device-slot planner
 
 ;; Returns the Typed Alien-S module forms for Cluster Migrate and RecSys v2 host planners.
 (def xa-w4c-mig-recsysv2-leaves-src ()
   '(
-    ;; Shared 32-byte device slot descriptor (pinned by _Static_assert in C headers).
-    ;; flags: bit0=present, bit1=valid_cuda, bit2=same_as_alias_target.
-    (struct-layout W4cSlot
-      (dev_ptr u64) (nbytes u64) (numel i64) (dtype u32) (flags u32))
-
-    ;; Generic 128-byte planner request (pinned by _Static_assert in C headers).
-    (struct-layout W4cReq
-      (op u64) (p0 i64) (p1 i64) (p2 i64) (p3 i64) (p4 i64) (p5 i64) (p6 i64)
-      (p7 i64) (p8 i64) (p9 i64) (p10 i64) (p11 i64) (p12 i64) (p13 i64) (p14 i64))
-
-    ;; Generic 96-byte planner output (pinned by _Static_assert in C headers).
-    (struct-layout W4cPlan
-      (gx u64) (gy u64) (gz u64) (bx u64) (by u64) (smem u64)
-      (fn u64) (flags u64) (v0 u64) (v1 u64) (v2 u64) (v3 u64))
-
     ;; 128-byte Cluster Migrate KV geometry request (pinned by _Static_assert in rt_cuda_cluster_migrate.h).
     (struct-layout W4cMigGeomReq
       (seq i64) (max_seqs i64) (n_blocks i64) (model_blocks i64)
@@ -39,42 +25,6 @@
     ;; -----------------------------------------------------------------------
     ;; Total trap-free math & slot helpers
     ;; -----------------------------------------------------------------------
-
-    ;; Total unsigned 64-bit division (returns 0 if den == 0).
-    (def- w4c_mr_udiv ((num i64) (den i64)) -> i64
-      (if (= den 0) (return 0))
-      (if (u< num den) (return 0))
-      (let ((r i64 num) (q i64 0) (sh i64 (- (clz den) (clz num))))
-        (while (>= sh 0)
-          (let ((dv i64 (shl den sh)))
-            (if (u>= r dv)
-              (let ()
-                (set! r (- r dv))
-                (set! q (bit-or q (shl 1 sh))))))
-          (set! sh (- sh 1)))
-        (return q)))
-
-    ;; Total unsigned 64-bit remainder (returns 0 if den == 0).
-    (def- w4c_mr_urem ((num i64) (den i64)) -> i64
-      (if (= den 0) (return 0))
-      (if (u< num den) (return num))
-      (let ((r i64 num) (sh i64 (- (clz den) (clz num))))
-        (while (>= sh 0)
-          (let ((dv i64 (shl den sh)))
-            (if (u>= r dv) (set! r (- r dv))))
-          (set! sh (- sh 1)))
-        (return r)))
-
-    ;; Signed non-negative 3-way product a * b * c <= INT64_MAX, or -1 on negative/overflow.
-    (def- w4c_mr_mul3 ((a i64) (b i64) (c i64)) -> i64
-      (if (or (< a 0) (or (< b 0) (< c 0))) (return -1))
-      (if (!= (umulh a b) 0) (return -1))
-      (let ((ab i64 (* a b)))
-        (if (< ab 0) (return -1))
-        (if (!= (umulh ab c) 0) (return -1))
-        (let ((abc i64 (* ab c)))
-          (if (< abc 0) (return -1))
-          (return abc))))
 
     ;; Checks W4cSlot idx is valid CUDA, matches dt (-1=any), and has numel >= need (need >= 0).
     (def- w4c_rv2_fits ((slots (slice u8)) (idx i64) (dt i64) (need i64)) -> i64
@@ -132,12 +82,12 @@
             (sly i64 (field-get W4cMigGeomReq shape_layers req 0)))
         (if (or (< seq 0) (or (>= seq mseq) (or (< nblk 1) (> nblk mblk)))) (return -1))
         (if (and (!= wkv 0) (and (!= wkv 1) (!= wkv 2))) (return -2))
-        (if (or (< wld 1) (or (<= skv 0) (or (!= (call-leaf w4c_mr_urem skv wld) 0)
-                (or (<= shd 0) (or (!= (call-leaf w4c_mr_urem shd wld) 0)
-                (or (<= sdim 0) (or (!= (call-leaf w4c_mr_urem sdim wld) 0)
+        (if (or (< wld 1) (or (<= skv 0) (or (!= (call-leaf ml_urem skv wld) 0)
+                (or (<= shd 0) (or (!= (call-leaf ml_urem shd wld) 0)
+                (or (<= sdim 0) (or (!= (call-leaf ml_urem sdim wld) 0)
                 (or (<= sdh 0) (or (<= sly 0) (> sly 80))))))))))
           (return -3))
-        (let* ((hkv i64 (call-leaf w4c_mr_udiv skv wld))
+        (let* ((hkv i64 (call-leaf ml_udiv64 skv wld))
                (lelem i64 (if (= lkv 0) 2 1))
                (welem i64 (if (= wkv 0) 2 1)))
           (if (or (!= (umulh hkv 16) 0) (!= (umulh (* hkv 16) 2) 0)) (return -4))
@@ -306,8 +256,8 @@
             (if (or (!= spec 0) (or (!= mode 2) (!= apend 0))) (return -1))
             (if (or (< nb 1) (> nb maxb)) (return -2))
             (if (< wld 1) (return -3))
-            (field-put! W4cPlan v0 out 0 (* nb (call-leaf w4c_mr_udiv sdim wld)))
-            (field-put! W4cPlan v1 out 0 (* nb (call-leaf w4c_mr_udiv (* skv sdh) wld)))
+            (field-put! W4cPlan v0 out 0 (* nb (call-leaf ml_udiv64 sdim wld)))
+            (field-put! W4cPlan v1 out 0 (* nb (call-leaf ml_udiv64 (* skv sdh) wld)))
             (return 0)))
         (if (= op 3)
           (let ((ntok i64 (field-get W4cReq p0 req 0)))
@@ -334,7 +284,7 @@
           (return -1))
         (let ((iro i64 (if (!= is_bwd 0) 2 1)) (ii i64 (if (!= is_bwd 0) 3 2))
               (io i64 (if (!= is_bwd 0) 4 3)) (iou i64 (if (!= is_bwd 0) 5 4))
-              (nout i64 (call-leaf w4c_mr_mul3 bc of dv)))
+              (nout i64 (call-leaf ml_mul3 bc of dv)))
           (if (or (= (call-leaf w4c_rv2_fits slots 0 dt dv) 0)
                   (or (= (call-leaf w4c_rv2_fits slots iro 4 tc) 0)
                   (or (= (call-leaf w4c_rv2_fits slots ii 2 0) 0)
@@ -343,9 +293,9 @@
             (return -2))
           (let ((tnel i64 (field-get W4cSlot numel slots 0))
                 (inel i64 (field-get W4cSlot numel slots (shl ii 5))))
-            (if (!= (call-leaf w4c_mr_urem tnel dv) 0) (return -3))
+            (if (!= (call-leaf ml_urem tnel dv) 0) (return -3))
             (if (> inel 2147483647) (return -4))
-            (field-put! W4cPlan v0 out 0 (call-leaf w4c_mr_udiv tnel dv))
+            (field-put! W4cPlan v0 out 0 (call-leaf ml_udiv64 tnel dv))
             (field-put! W4cPlan v1 out 0 inel)
             (return 0)))))
 
@@ -367,10 +317,10 @@
                 (field-put! W4cPlan gy out 0 tc)
                 (if (!= uvec 0)
                   (let* ((dvecs i64 (shr dv 3))
-                         (bpb0 i64 (if (< dvecs 128) (call-leaf w4c_mr_udiv 128 dvecs) 1))
+                         (bpb0 i64 (if (< dvecs 128) (call-leaf ml_udiv64 128 dvecs) 1))
                          (bpb1 i64 (if (> bpb0 32) 32 bpb0))
                          (bpb i64 (if (> bpb1 bc) bc bpb1)))
-                    (field-put! W4cPlan gx out 0 (call-leaf w4c_mr_udiv (+ bc (- bpb 1)) bpb))
+                    (field-put! W4cPlan gx out 0 (call-leaf ml_udiv64 (+ bc (- bpb 1)) bpb))
                     (field-put! W4cPlan bx out 0 dvecs)
                     (field-put! W4cPlan by out 0 bpb))
                   (let ()
@@ -392,7 +342,7 @@
                         (or (= (call-leaf w4c_rv2_fits slots 8 2 maxa) 0)
                         (or (= (call-leaf w4c_rv2_fits slots 9 2 1) 0)
                         (or (= (call-leaf w4c_rv2_fits slots 10 2 nnz) 0)
-                            (= (call-leaf w4c_rv2_fits slots 11 0 (call-leaf w4c_mr_mul3 maxa dv 1)) 0)))))))
+                            (= (call-leaf w4c_rv2_fits slots 11 0 (call-leaf ml_mul3 maxa dv 1)) 0)))))))
                   (return -7))
                 (if (= (call-leaf w4c_rv2_distinct slots 12) 0) (return -8))
                 (let* ((pt i64 (field-get W4cSlot dev_ptr slots 0))
@@ -409,8 +359,8 @@
                   (field-put! W4cPlan flags out 0 (bit-or zv4 (shl avec 1)))
                   (if (!= avec 0)
                     (let* ((dvecs i64 (shr dv 3))
-                           (rpb i64 (call-leaf w4c_mr_udiv 128 dvecs)))
-                      (field-put! W4cPlan by out 0 (call-leaf w4c_mr_udiv (+ maxa (- rpb 1)) rpb))
+                           (rpb i64 (call-leaf ml_udiv64 128 dvecs)))
+                      (field-put! W4cPlan by out 0 (call-leaf ml_udiv64 (+ maxa (- rpb 1)) rpb))
                       (field-put! W4cPlan smem out 0 dvecs)
                       (field-put! W4cPlan fn out 0 rpb))
                     (let ((bx6 i64 32) (dcap i64 (if (< dv 256) dv 256)))
@@ -428,15 +378,15 @@
         (if (= op 2)
           (let ((bc i64 (field-get W4cReq p0 req 0)) (fv i64 (field-get W4cReq p1 req 0))
                 (dv i64 (field-get W4cReq p2 req 0)) (pv i64 (field-get W4cReq p3 req 0)))
-            (let ((fd i64 (call-leaf w4c_mr_mul3 fv dv 1)))
+            (let ((fd i64 (call-leaf ml_mul3 fv dv 1)))
               (if (or (<= bc 0) (or (> bc 2147483647) (or (<= fv 0) (or (> fv 2147483647)
                       (or (<= dv 0) (or (> dv 2147483647) (or (< pv 0) (or (> pv 2147483647)
                       (or (< fd 1) (or (> fd 2147483647) (or (> (+ dv pv) 2147483391) (< (len slots) 128))))))))))))
                 (return -1)))
-            (if (or (= (call-leaf w4c_rv2_fits slots 0 8 (call-leaf w4c_mr_mul3 bc fv dv)) 0)
+            (if (or (= (call-leaf w4c_rv2_fits slots 0 8 (call-leaf ml_mul3 bc fv dv)) 0)
                     (or (= (call-leaf w4c_rv2_fits slots 1 2 pv) 0)
                     (or (= (call-leaf w4c_rv2_fits slots 2 2 pv) 0)
-                        (= (call-leaf w4c_rv2_fits slots 3 8 (call-leaf w4c_mr_mul3 bc (+ dv pv) 1)) 0))))
+                        (= (call-leaf w4c_rv2_fits slots 3 8 (call-leaf ml_mul3 bc (+ dv pv) 1)) 0))))
               (return -2))
             (if (!= (bit-and (field-get W4cSlot flags slots 96) 4) 0) (return -3))
             (return 0)))
@@ -447,8 +397,8 @@
                     (or (< pv 0) (or (> pv 2147483647) (or (< pv (shr (* fv (- fv 1)) 1))
                     (or (> (* fv dv) 2147483647) (or (> (+ dv pv) 2147483647) (< (len slots) 96))))))))))))
               (return -1))
-            (let ((bfd i64 (call-leaf w4c_mr_mul3 bc fv dv))
-                  (bdp i64 (call-leaf w4c_mr_mul3 bc (+ dv pv) 1)))
+            (let ((bfd i64 (call-leaf ml_mul3 bc fv dv))
+                  (bdp i64 (call-leaf ml_mul3 bc (+ dv pv) 1)))
               (if (or (= (call-leaf w4c_rv2_fits slots 0 8 bfd) 0)
                       (or (= (call-leaf w4c_rv2_fits slots 2 8 bfd) 0)
                           (= (call-leaf w4c_rv2_fits slots 1 8 bdp) 0)))
@@ -458,7 +408,7 @@
               (return 0))))
         (if (= op 4)
           (let ((bc i64 (field-get W4cReq p0 req 0)) (cc i64 (field-get W4cReq p1 req 0)))
-            (let ((tot i64 (call-leaf w4c_mr_mul3 bc cc 1)))
+            (let ((tot i64 (call-leaf ml_mul3 bc cc 1)))
               (if (or (<= bc 0) (or (> bc 2147483647) (or (<= cc 0) (or (> cc 2147483647)
                       (or (< tot 1) (or (> tot 2147483392) (< (len slots) 96)))))))
                 (return -1))
@@ -474,7 +424,7 @@
                 (return 0)))))
         (if (= op 5)
           (let ((bc i64 (field-get W4cReq p0 req 0)) (cc i64 (field-get W4cReq p1 req 0)))
-            (let ((tot i64 (call-leaf w4c_mr_mul3 bc cc 1)))
+            (let ((tot i64 (call-leaf ml_mul3 bc cc 1)))
               (if (or (<= bc 0) (or (<= cc 0) (or (> cc 2147483647) (or (> bc 2147483519)
                       (or (< tot 1) (or (> tot 2147483647) (< (len slots) 128)))))))
                 (return -1))
@@ -507,9 +457,9 @@
               (if (or (< mv 0) (or (< nv 0) (or (< kv 0)
                       (or (> mv 2147483647) (or (> nv 2147483647) (> kv 2147483647))))))
                 (return -3))
-              (let ((mk i64 (call-leaf w4c_mr_mul3 mv kv 1))
-                    (kn i64 (call-leaf w4c_mr_mul3 kv nv 1))
-                    (mn i64 (call-leaf w4c_mr_mul3 mv nv 1)))
+              (let ((mk i64 (call-leaf ml_mul3 mv kv 1))
+                    (kn i64 (call-leaf ml_mul3 kv nv 1))
+                    (mn i64 (call-leaf ml_mul3 mv nv 1)))
                 (if (or (< mk 0) (or (< kn 0) (or (< mn 0)
                         (or (< (field-get W4cSlot numel slots 0) mk)
                         (or (< (field-get W4cSlot numel slots 32) kn)
@@ -573,8 +523,8 @@
                 (fv i64 (field-get W4cReq p2 req 0)) (dv i64 (field-get W4cReq p3 req 0))
                 (fi i64 (field-get W4cReq p4 req 0)))
             (if (< (len slots) 64) (return -1))
-            (let ((n2 i64 (call-leaf w4c_mr_mul3 bc dv 1))
-                  (n3 i64 (call-leaf w4c_mr_mul3 bc fv dv)))
+            (let ((n2 i64 (call-leaf ml_mul3 bc dv 1))
+                  (n3 i64 (call-leaf ml_mul3 bc fv dv)))
               (if (or (<= bc 0) (or (<= fv 0) (or (<= dv 0) (or (< fi 0) (or (>= fi fv)
                       (or (< n3 0) (or (> n3 2147483392)
                       (or (= (call-leaf w4c_rv2_fits slots 0 8 (if (!= to3 0) n2 n3)) 0)
@@ -591,8 +541,8 @@
                     (or (< ss 0) (or (< ds 0) (or (< so 0) (or (< doff 0) (or (and (> bc 1) (< ds wv))
                     (!= (bit-and (field-get W4cSlot flags slots 32) 4) 0)))))))))))
               (return -1))
-            (let* ((st1 i64 (call-leaf w4c_mr_mul3 (- bc 1) ss 1))
-                   (dt1 i64 (call-leaf w4c_mr_mul3 (- bc 1) ds 1)))
+            (let* ((st1 i64 (call-leaf ml_mul3 (- bc 1) ss 1))
+                   (dt1 i64 (call-leaf ml_mul3 (- bc 1) ds 1)))
               (if (or (< st1 0) (< dt1 0)) (return -1))
               (let* ((st2 i64 (+ st1 so)) (sn i64 (+ st2 wv))
                      (dt2 i64 (+ dt1 doff)) (dn i64 (+ dt2 wv)))
@@ -608,10 +558,10 @@
                 (tl i64 (field-get W4cReq p2 req 0)) (dv i64 (field-get W4cReq p3 req 0))
                 (ft i64 (field-get W4cReq p4 req 0)) (fo i64 (field-get W4cReq p5 req 0)))
             (if (< (len slots) 64) (return -1))
-            (let* ((wbt i64 (call-leaf w4c_mr_mul3 wc bc tl))
-                   (nsrc i64 (call-leaf w4c_mr_mul3 wbt dv 1))
-                   (ndst i64 (call-leaf w4c_mr_mul3 bc ft dv))
-                   (wt i64 (call-leaf w4c_mr_mul3 wc tl 1)))
+            (let* ((wbt i64 (call-leaf ml_mul3 wc bc tl))
+                   (nsrc i64 (call-leaf ml_mul3 wbt dv 1))
+                   (ndst i64 (call-leaf ml_mul3 bc ft dv))
+                   (wt i64 (call-leaf ml_mul3 wc tl 1)))
               (if (or (<= wc 0) (or (<= bc 0) (or (<= tl 0) (or (<= dv 0) (or (<= ft 0) (or (< fo 0)
                       (or (< wt 0) (or (> fo ft) (or (> wt (- ft fo)) (or (< nsrc 0) (or (> nsrc 2147483392)
                       (or (< ndst 0) (or (> ndst 2147483647)

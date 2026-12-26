@@ -87,9 +87,10 @@
         (s2 (path-mtime "ext/ml/rt_parquet_ops.h"))
         (s3 (path-mtime "ext/ml/kernels/rt_dyn_emb_leaves.aln"))
         (s4 (path-mtime "ext/ml/kernels/rt_parquet_wire_leaves.aln"))
-        (s5 (path-mtime "ext/ml/kernels/rt_parquet_arrow_leaves.aln")))
-    (or (fx<= mt 0) (fx<= s1 0) (fx<= s2 0) (fx<= s3 0) (fx<= s4 0) (fx<= s5 0)
-        (fx< mt s1) (fx< mt s2) (fx< mt s3) (fx< mt s4) (fx< mt s5))))
+        (s5 (path-mtime "ext/ml/kernels/rt_parquet_arrow_leaves.aln"))
+        (s6 (path-mtime "ext/ml/kernels/rt_w3_common_leaves.aln")))
+    (or (fx<= mt 0) (fx<= s1 0) (fx<= s2 0) (fx<= s3 0) (fx<= s4 0) (fx<= s5 0) (fx<= s6 0)
+        (fx< mt s1) (fx< mt s2) (fx< mt s3) (fx< mt s4) (fx< mt s5) (fx< mt s6))))
 
 ;; Verifies libalien_ml_rt.{so,dylib} is fresh, contains all 3 W7A leaf groups locally, and leaks ZERO W7A dynsyms.
 ;; Reports explicit [SKIP] when no shared library has been built; fails closed on staleness, missing leaves, or leaks.

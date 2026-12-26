@@ -8,17 +8,11 @@
 ;;; ext/ml/rt_cuda_optim.h and ext/ml/rt_cuda_elastic_tbe.h (20 hidden w11_oe_* exports).
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--quoted-def auto --strict-unpriv
 ;;; --verify-ir --visibility hidden; strictly integer-only, zero UND, zero relocs).
+;; @fs-prelude: bytes write32
 
 ;; Shared little-endian slice helpers & strict unsigned/hex token parsers.
 (def xa-w11-oe-util-src ()
   '(
-    ;; Loads little-endian u32 (zero-extended) from immutable slice b at offset off.
-    (def- oe_ld_u32 ((b (slice u8)) (off i64)) -> i64
-      (return (bit-or (at b off)
-                      (bit-or (shl (at b (+ off 1)) 8)
-                              (bit-or (shl (at b (+ off 2)) 16)
-                                      (shl (at b (+ off 3)) 24))))))
-
     ;; Loads little-endian u32 (zero-extended) from mutable slice b at offset off.
     (def- oe_mld_u32 ((b (slice u8 mut)) (off i64)) -> i64
       (return (bit-or (at b off)
@@ -33,22 +27,6 @@
           (set! v (bit-or v (shl (at b (+ off k)) (shl k 3))))
           (set! k (+ k 1)))
         (return v)))
-
-    ;; Stores little-endian u32 to mutable slice b at offset off.
-    (def- oe_st_u32 ((b (slice u8 mut)) (off i64) (v i64)) -> i64
-      (put-u8! b off (bit-and v 255))
-      (put-u8! b (+ off 1) (bit-and (shr v 8) 255))
-      (put-u8! b (+ off 2) (bit-and (shr v 16) 255))
-      (put-u8! b (+ off 3) (bit-and (shr v 24) 255))
-      (return 0))
-
-    ;; Stores little-endian u64 to mutable slice b at offset off.
-    (def- oe_st_u64 ((b (slice u8 mut)) (off i64) (v i64)) -> i64
-      (let ((k i64 0))
-        (while (< k 8)
-          (put-u8! b (+ off k) (bit-and (shr v (shl k 3)) 255))
-          (set! k (+ k 1)))
-        (return 0)))
 
     ;; Validates one unsigned decimal u64 in tbuf[off..off+n) (arbitrary leading zeros allowed). Returns 1 if valid, 0 otherwise.
     (def- oe_scan_u64 ((b (slice u8)) (off i64) (n i64)) -> i64
@@ -114,7 +92,7 @@
     (def- oe_tok_ok ((tbuf (slice u8)) (spans (slice u8)) (idx i64) (mode i64)) -> i64
       (let ((soff i64 (* idx 8)))
         (if (or (< idx 0) (< (len spans) (+ soff 8))) (return 0))
-        (let ((off i64 (call-leaf oe_ld_u32 spans soff)) (n i64 (call-leaf oe_ld_u32 spans (+ soff 4))))
+        (let ((off i64 (call-leaf ml_ld_u32 spans soff)) (n i64 (call-leaf ml_ld_u32 spans (+ soff 4))))
           (if (= mode 0)
             (return (call-leaf oe_scan_u64 tbuf off n))
             (return (call-leaf oe_scan_hex tbuf off n (if (= mode 1) 1 0)))))))
@@ -122,8 +100,8 @@
     ;; Parses validated token k from packed tbuf/spans: mode 0=u64, 1/2=hex.
     (def- oe_tok_val ((tbuf (slice u8)) (spans (slice u8)) (idx i64) (mode i64)) -> i64
       (let* ((soff i64 (* idx 8))
-             (off i64 (call-leaf oe_ld_u32 spans soff))
-             (n i64 (call-leaf oe_ld_u32 spans (+ soff 4))))
+             (off i64 (call-leaf ml_ld_u32 spans soff))
+             (n i64 (call-leaf ml_ld_u32 spans (+ soff 4))))
         (if (= mode 0)
           (return (call-leaf oe_val_u64 tbuf off n))
           (return (call-leaf oe_val_hex tbuf off n)))))))
@@ -165,14 +143,14 @@
                 (let ((dev i64 (call-leaf oe_mld_u64 zombies zoff))
                       (alc i64 (call-leaf oe_mld_u64 zombies (+ zoff 8)))
                       (last i64 (- n 1)))
-                  (call-leaf oe_st_u64 out_ptrs (* nf 16) dev)
-                  (call-leaf oe_st_u64 out_ptrs (+ (* nf 16) 8) alc)
+                  (call-leaf ml_st_u64 out_ptrs (* nf 16) dev)
+                  (call-leaf ml_st_u64 out_ptrs (+ (* nf 16) 8) alc)
                   (set! nf (+ nf 1))
                   (if (< i last)
                     (let ((loff i64 (* last 24)))
-                      (call-leaf oe_st_u64 zombies zoff (call-leaf oe_mld_u64 zombies loff))
-                      (call-leaf oe_st_u64 zombies (+ zoff 8) (call-leaf oe_mld_u64 zombies (+ loff 8)))
-                      (call-leaf oe_st_u64 zombies (+ zoff 16) (call-leaf oe_mld_u64 zombies (+ loff 16)))))
+                      (call-leaf ml_st_u64 zombies zoff (call-leaf oe_mld_u64 zombies loff))
+                      (call-leaf ml_st_u64 zombies (+ zoff 8) (call-leaf oe_mld_u64 zombies (+ loff 8)))
+                      (call-leaf ml_st_u64 zombies (+ zoff 16) (call-leaf oe_mld_u64 zombies (+ loff 16)))))
                   (set! n last))
                 (set! i (+ i 1)))))
           (return (bit-or nf (shl i 32))))))
@@ -288,25 +266,25 @@
           (while (< z 256)
             (put-u8! out_img z 0)
             (set! z (+ z 1))))
-        (call-leaf oe_st_u64 out_img 0 as_b)
-        (call-leaf oe_st_u32 out_img 8 ai)
-        (call-leaf oe_st_u32 out_img 16 tn_b)
-        (call-leaf oe_st_u32 out_img 20 (if (!= fi 0) 1065353216 0))
-        (call-leaf oe_st_u32 out_img 24 cc_b)
-        (call-leaf oe_st_u64 out_img 32 b1_b)
-        (call-leaf oe_st_u64 out_img 40 b2_b)
-        (call-leaf oe_st_u32 out_img 48 st_b)
-        (call-leaf oe_st_u32 out_img 52 sc_b)
-        (call-leaf oe_st_u32 out_img 56 gt)
-        (call-leaf oe_st_u32 out_img 60 gi)
-        (call-leaf oe_st_u64 out_img 64 gf_b)
-        (call-leaf oe_st_u32 out_img 72 ns_b)
-        (call-leaf oe_st_u32 out_img 76 sk)
-        (call-leaf oe_st_u64 out_img 80 bf_b)
-        (call-leaf oe_st_u64 out_img 88 lr_b)
-        (call-leaf oe_st_u64 out_tail 0 fi)
-        (call-leaf oe_st_u64 out_tail 8 ai)
-        (call-leaf oe_st_u64 out_tail 16 nf)
+        (call-leaf ml_st_u64 out_img 0 as_b)
+        (call-leaf ml_st_u32 out_img 8 ai)
+        (call-leaf ml_st_u32 out_img 16 tn_b)
+        (call-leaf ml_st_u32 out_img 20 (if (!= fi 0) 1065353216 0))
+        (call-leaf ml_st_u32 out_img 24 cc_b)
+        (call-leaf ml_st_u64 out_img 32 b1_b)
+        (call-leaf ml_st_u64 out_img 40 b2_b)
+        (call-leaf ml_st_u32 out_img 48 st_b)
+        (call-leaf ml_st_u32 out_img 52 sc_b)
+        (call-leaf ml_st_u32 out_img 56 gt)
+        (call-leaf ml_st_u32 out_img 60 gi)
+        (call-leaf ml_st_u64 out_img 64 gf_b)
+        (call-leaf ml_st_u32 out_img 72 ns_b)
+        (call-leaf ml_st_u32 out_img 76 sk)
+        (call-leaf ml_st_u64 out_img 80 bf_b)
+        (call-leaf ml_st_u64 out_img 88 lr_b)
+        (call-leaf ml_st_u64 out_tail 0 fi)
+        (call-leaf ml_st_u64 out_tail 8 ai)
+        (call-leaf ml_st_u64 out_tail 16 nf)
         (return 1)))
 
     ;; Validates a CPU optimizer state slot (flags: bit0=present, bit1=is_cuda, bit2=has_host_ptr,
@@ -330,13 +308,13 @@
       (if (< (len out) 32) (return 0))
       (if (= present 0)
         (progn
-          (call-leaf oe_st_u64 out 0 0) (call-leaf oe_st_u64 out 8 0)
-          (call-leaf oe_st_u64 out 16 0) (call-leaf oe_st_u64 out 24 0)
+          (call-leaf ml_st_u64 out 0 0) (call-leaf ml_st_u64 out 8 0)
+          (call-leaf ml_st_u64 out 16 0) (call-leaf ml_st_u64 out 24 0)
           (return 1)))
-      (call-leaf oe_st_u64 out 0 (if (!= is_cuda 0) 3 1))
-      (call-leaf oe_st_u64 out 8 dtype)
-      (call-leaf oe_st_u64 out 16 numel)
-      (call-leaf oe_st_u64 out 24 dev_ptr)
+      (call-leaf ml_st_u64 out 0 (if (!= is_cuda 0) 3 1))
+      (call-leaf ml_st_u64 out 8 dtype)
+      (call-leaf ml_st_u64 out 16 numel)
+      (call-leaf ml_st_u64 out 24 dev_ptr)
       (return 1))
 
     ;; Validates ETBE NCCL P2P preconditions.
@@ -360,14 +338,14 @@
         (progn
           (if (<= q_count 0) (return -1))
           (let ((sidx i64 (call-leaf oe_mld_u32 q_slots (* q_head 4))))
-            (call-leaf oe_st_u64 out 0 (bit-and (+ q_head 1) 1))
-            (call-leaf oe_st_u64 out 8 (- q_count 1))
+            (call-leaf ml_st_u64 out 0 (bit-and (+ q_head 1) 1))
+            (call-leaf ml_st_u64 out 8 (- q_count 1))
             (return sidx))))
       (if (or (!= mode 1) (>= q_count 2) (< slot_val 0) (> slot_val 1)) (return -1))
       (let ((pos i64 (bit-and (+ q_head q_count) 1)))
-        (call-leaf oe_st_u32 q_slots (* pos 4) slot_val)
-        (call-leaf oe_st_u64 out 0 q_head)
-        (call-leaf oe_st_u64 out 8 (+ q_count 1))
+        (call-leaf ml_st_u32 q_slots (* pos 4) slot_val)
+        (call-leaf ml_st_u64 out 0 q_head)
+        (call-leaf ml_st_u64 out 8 (+ q_count 1))
         (return 1)))
 
     ;; Computes minimum pinned capacity across the 2 delta snapshot slots (0 if either buffer is absent).

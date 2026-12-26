@@ -4,6 +4,7 @@
 ;;; CTA sizing heuristics, NUMA fallocate & AVX-512 worker slice partitioning, collective setup record &
 ;;; Phase-1 physical topology/UUID/PCI-BDF uniqueness verification, and collective eligibility routing.
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --verify-ir --visibility hidden).
+;; @fs-prelude: udiv
 
 ;; Shared flat struct layouts (pinned with _Static_assert in ext/ml/rt_dist_shm_dma.h).
 (def xa-dma-layout-src ()
@@ -68,7 +69,7 @@
           (if (u>= rank w) (return 0))
           (if (or (= route 3) (= route 4)) (set! b (load-u64 req 48)))
           (if (> route 6)
-            (progn (set! b (call-leaf dma_udiv64 b w)) (set! mid (* b rank))))
+            (progn (set! b (call-leaf ml_udiv64 b w)) (set! mid (* b rank))))
           (put-u64! out 0 (bit-and route 1)) (put-u64! out 8 mode)
           (put-u64! out 16 b) (put-u64! out 24 mid) (put-u64! out 32 rs)
           (return (if (> route 6) 2 1)))))
@@ -115,25 +116,6 @@
 ;; SHM offset geometry, CP sizing planner, and unsigned division helper.
 (def xa-dma-geom-src ()
   '(
-    ;; Total unsigned 64-bit integer division (returns 0 when b == 0).
-    (def- dma_udiv64 ((a i64) (b i64)) -> i64
-      (if (or (= b 0) (u< a b)) (return 0))
-      (if (>= a 0) (return (/ a b)))
-      (let* ((sh i64 (- (clz b) (clz a)))
-             (d i64 (shl b sh))
-             (q i64 0)
-             (rem i64 a)
-             (k i64 sh))
-        (while (>= k 0)
-          (set! q (shl q 1))
-          (if (u>= rem d)
-            (progn
-              (set! rem (- rem d))
-              (set! q (bit-or q 1))))
-          (set! d (shr d 1))
-          (set! k (- k 1)))
-        (return q)))
-
     ;; Unified SHM byte-offset & total-size dispatcher (kinds 0..12 covering AG, RS, AR, CP, and DMA-cap layouts).
     (def dma_as_offset ((kind i64) (a i64) (b i64) (c i64) (d i64)) -> i64
       (if (= kind 0) (return (+ 8192 (shl (+ (shl a 2) b) 22))))
@@ -162,7 +144,7 @@
           (let ((exp i64 (* in_n w)))
             (if (or (< exp 0) (!= out_n exp)) (return -1))
             (return 0))))
-      (let* ((q i64 (call-leaf dma_udiv64 in_n w))
+      (let* ((q i64 (call-leaf ml_udiv64 in_n w))
              (rem i64 (- in_n (* q w))))
         (if (or (!= rem 0) (!= out_n q)) (return -1))
         (if (!= alias 0) (return -2))
@@ -180,10 +162,10 @@
     ;; Plan the subslot and chunk count once before the graph forks. Avoid ceil-add overflow.
     (def dma_as_pass_chunks ((mode i64) (w i64) (cfg i64) (bytes i64) (out (slice u8 mut))) -> i64
       (if (or (slice-null? out) (u> mode 2) (< w 2) (> w 8) (< bytes 0) (u> cfg 2097152) (< (len out) 16)) (return -1))
-      (let* ((sub i64 (if (= mode 1) (bit-and (call-leaf dma_udiv64 2097152 (- w 1)) -4096) 2097152))
+      (let* ((sub i64 (if (= mode 1) (bit-and (call-leaf ml_udiv64 2097152 (- w 1)) -4096) 2097152))
              (ch i64 (call-leaf dma_as_cap_chunk_bytes cfg bytes sub)))
         (put-u64! out 0 ch) (put-u64! out 8 sub)
-        (return (if (= bytes 0) 0 (+ 1 (call-leaf dma_udiv64 (- bytes 1) ch))))))
+        (return (if (= bytes 0) 0 (+ 1 (call-leaf ml_udiv64 (- bytes 1) ch))))))
 
     ;; Compute the worker's local result and all W sources together after W8C validates the chunk.
     ;; AR reads diagonal uploads, RS reads the owner's row. Return the number of elements to reduce.
@@ -352,8 +334,8 @@
     ;; Computes 64-element-aligned worker partition [lo, hi) into out[0..16).
     (def dma_as_pool_part_range ((tot i64) (part i64) (parts i64) (out (slice u8 mut))) -> i64
       (if (or (< (len out) 16) (<= parts 0)) (return -1))
-      (let* ((lo0 i64 (if (= part 0) 0 (bit-and (+ (call-leaf dma_udiv64 (* tot part) parts) 63) (bit-not 63))))
-             (hi0 i64 (if (= (+ part 1) parts) tot (bit-and (+ (call-leaf dma_udiv64 (* tot (+ part 1)) parts) 63) (bit-not 63))))
+      (let* ((lo0 i64 (if (= part 0) 0 (bit-and (+ (call-leaf ml_udiv64 (* tot part) parts) 63) (bit-not 63))))
+             (hi0 i64 (if (= (+ part 1) parts) tot (bit-and (+ (call-leaf ml_udiv64 (* tot (+ part 1)) parts) 63) (bit-not 63))))
              (lo i64 (if (u> lo0 tot) tot lo0))
              (hi i64 (if (u> hi0 tot) tot hi0)))
         (put-u64! out 0 lo)
@@ -366,11 +348,11 @@
       (let ((b0 i64 0) (b1 i64 0))
         (if (u>= length (shl w 6))
           (let ((u64s i64 (shr length 6)))
-            (set! b0 (shl (call-leaf dma_udiv64 (* u64s rank) w) 6))
-            (set! b1 (if (= (+ rank 1) w) length (shl (call-leaf dma_udiv64 (* u64s (+ rank 1)) w) 6))))
+            (set! b0 (shl (call-leaf ml_udiv64 (* u64s rank) w) 6))
+            (set! b1 (if (= (+ rank 1) w) length (shl (call-leaf ml_udiv64 (* u64s (+ rank 1)) w) 6))))
           (let ((u16s i64 (shr length 4)))
-            (set! b0 (shl (call-leaf dma_udiv64 (* u16s rank) w) 4))
-            (set! b1 (if (= (+ rank 1) w) length (shl (call-leaf dma_udiv64 (* u16s (+ rank 1)) w) 4)))))
+            (set! b0 (shl (call-leaf ml_udiv64 (* u16s rank) w) 4))
+            (set! b1 (if (= (+ rank 1) w) length (shl (call-leaf ml_udiv64 (* u16s (+ rank 1)) w) 4)))))
         (put-u64! out 0 b0)
         (put-u64! out 8 b1)
         (return (if (u> b1 b0) 1 0))))
@@ -378,7 +360,7 @@
     ;; NUMA first-touch ranges: [11 offsets, 11 lengths]. The last rank takes the page remainder.
     (def dma_as_setup_ranges ((w i64) (r i64) (out (slice u8 mut))) -> i64
       (if (or (slice-null? out) (< (len out) 176) (< w 2) (> w 8) (u>= r w)) (return -1))
-      (let* ((share i64 (bit-and (call-leaf dma_udiv64 1048576 w) -4096))
+      (let* ((share i64 (bit-and (call-leaf ml_udiv64 1048576 w) -4096))
              (lo i64 (* r share)) (size i64 (if (= (+ r 1) w) (- 1048576 lo) share)) (i i64 0))
         (put-u64! out 0 (call-leaf dma_as_offset 0 r 0 0 0))
         (put-u64! out 88 16777216)
@@ -498,12 +480,12 @@
               (if (u<= in_b 524288)
                 (progn
                   (if (>= w 3)
-                    (let* ((sh i64 (call-leaf dma_udiv64 in_b w))
+                    (let* ((sh i64 (call-leaf ml_udiv64 in_b w))
                            (rem i64 (- in_b (* sh w))))
                       (if (or (!= rem 0) (!= (bit-and sh 15) 0)) (return 0))))
                   (return 5)))
               (if (= w 2) (return 6))
-              (let* ((sh i64 (call-leaf dma_udiv64 in_b w))
+              (let* ((sh i64 (call-leaf ml_udiv64 in_b w))
                      (rem i64 (- in_b (* sh w))))
                 (if (or (!= rem 0) (!= (bit-and sh 15) 0)) (return 0))
                 (return (if (and (u<= sh 786432) (u<= (* (- w 1) sh) 786432)) 7 8)))))
