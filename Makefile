@@ -1402,6 +1402,7 @@ test-ml-serve: build/alien build/alien-run build/alien-ir-verify $(ML_DLPACK_LIV
 	@set -eu; bdir=$$(mktemp -d build/.ml-serve-test.XXXXXX); \
 	trap 'rm -rf -- "$$bdir"' EXIT; \
 	$(MAKE) -C ext/ml/serve BUILD_DIR="$$PWD/$$bdir" test-host
+	@set -eu; if [ -n "$(DARWIN_HOST)" ]; then echo "[SKIP] test-ml-serve: the embedding tokenizer test needs Linux"; else bdir=$$(mktemp -d build/.embed-tok-test.XXXXXX); trap 'rm -rf -- "$$bdir"' EXIT; $(MAKE) -C ext/ml/embed HOST_BUILD="../../../$$bdir" test-tok; fi
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/ml/core/m15_wave3_fs_leaves_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir bench/ml/serve --lib-dir tests/ml/serve tests/ml/serve/verify_invariants_test.aln
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib --lib-dir bench/ml/serve_scale --lib-dir tests/ml/serve_scale tests/ml/serve_scale/calibrate_ar_cutoff_test.aln

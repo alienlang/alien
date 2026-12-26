@@ -1,6 +1,6 @@
 ;;; Regex-free, lossless byte spans for the GPT-2, cl100k and o200k split patterns.
 (module bpe_pretok
-  (export Pattern Gpt2 Cl100k O200k Raw next-piece cl100k-next cl100k-letters pretokenize bytes-to-gpt2-unicode gpt2-unicode-to-bytes)
+  (export Pattern Gpt2 Cl100k O200k Raw next-piece hf-next-piece cl100k-next cl100k-letters pretokenize bytes-to-gpt2-unicode gpt2-unicode-to-bytes)
   (import result :as res)
   (import unicode_utf8 :as u)
   (import unicode_data_prop :as prop)
@@ -94,6 +94,8 @@
           (punct-tail s n (fx+ i 1) o) i))))
 
   ;; Whitespace backtracking is bounded: retain the last scalar and the last newline during the scan.
+  ;; Mode 1 is tiktoken cl100k, whose \s++$ branch comes first and keeps trailing whitespace in
+  ;; one piece. Mode 2 ends \s*[\r\n]+ at the last newline, as o200k and Hugging Face require.
   (def- spaces ((s str) (n i64) (i i64) (start i64) (last i64) (nl i64) (mode i64)) -> i64
     (cond
       ((and (fx<= 4 (fx- n i)) (fx= (bytes-u32-at s i) 538976288))
@@ -178,7 +180,9 @@
 
   ;; cl100k's ASCII-heavy path: decide the current class before considering an optional prefix.
   ;; Returns i unchanged if the half-open range fails 0 <= i < n <= (len s) (wrap-free, bounds-safe).
-  (def- cl-next ((s str) (n i64) (i i64)) -> i64
+  ;; Each profile gets its own copy with a literal mode, so cl100k pays nothing for the others.
+  (defmacro def-cl-next (name mode left)
+    `(def- ,name ((s str) (n i64) (i i64)) -> i64
     (if (or (fx< i 0) (fx>= i n) (fx> n (len s))) i
       (let* ((b (byte s i))
              (j0 (if (and (fx= b 32) (fx< 1 (fx- n i))) (fx+ i 1) i)))
@@ -189,13 +193,16 @@
               (let* ((d (if (fx< b 128) (fx- (byte (ascii-classes) b) 65) (classify s i n)))
                      (k (fxshr d 3)) (j (fx+ i (fxand d 7))))
                 (cond ((and (fx>= k 3) (fx<= k 5)) (letters s n j))
-                      ((fx= k 2) (run-num s n j 2))
-                      ((fx= k 7) (spaces s n j i i j 1))
+                      ((fx= k 2) (run-num s n j ,left))
+                      ((fx= k 7) (spaces s n j i i j ,mode))
                       (t (let* ((nd (classify s j n)) (sk (fxshr nd 3)))
                            (cond ((and (fx>= sk 3) (fx<= sk 5)) (letters s n (fx+ j (fxand nd 7))))
                                  ((and (fx= k 1) (not (and (fx= b 32) (fx< j n) (or (fx= sk 0) (fx= sk 6)))))
-                                  (spaces s n j i i i 1))
-                                 (t (punct-tail s n (run-other s n j) nil)))))))))))))
+                                  (spaces s n j i i i ,mode))
+                                 (t (punct-tail s n (run-other s n j) nil))))))))))))))
+  (def-cl-next cl-next 1 2)
+  (def-cl-next hf3-next 2 2)
+  (def-cl-next hf1-next 2 0)
 
   ;; Direct cl100k letter-run continuation for callers that already scanned a prefix of ASCII letters.
   ;; Returns i unchanged if the half-open range fails 0 <= i < n <= (len s) (wrap-free, bounds-safe).
@@ -235,6 +242,16 @@
           ((fx= i n) n)
           (t (match p ((Gpt2) (gpt-next s n i)) ((Cl100k) (cl-next s n i))
                       ((O200k) (o-next s n i)) ((Raw) n)))))
+
+  ;; Finds the next piece of the Hugging Face cl100k-like regex used by Qwen3 and Llama 3.
+  ;; That regex has no \s++$ branch, so its newline branch ends at the last newline even when
+  ;; spaces run to the end, unlike published tiktoken cl100k_base above. The digit limit covers
+  ;; all of \p{N}, not only ASCII: 1 for Qwen, 3 for Llama 3, and anything else returns -1.
+  ;; Bounds match next-piece.
+  (def hf-next-piece ((s str) (i i64) (n i64) (digits i64)) -> i64
+    (cond ((or (fx< i 0) (fx> i n) (fx> n (len s)) (not (or (fx= digits 1) (fx= digits 3)))) -1)
+          ((fx= i n) n)
+          (t (if (fx= digits 1) (hf1-next s n i) (hf3-next s n i)))))
 
   ;; Collects the original byte spans without slicing or transforming their contents.
   (def- spans ((p Pattern) (s str) (i i64) (n i64) (acc (list (pair i64 i64)))) -> (list (pair i64 i64))
