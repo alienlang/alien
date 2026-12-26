@@ -1,0 +1,351 @@
+;;; tests/touch/test_touch_dev_push_web.aln -- AMDV v2 end to end for the web dev client.
+;;; Built with --acr and run by tests/touch/test_touch_cli.aln: DRIVER TIMEOUT TOOL NODE DIR.
+;;; TOOL is the touch_dev_posix reference peer. This driver owns every socket: it relays one AMDV frame per
+;;; WebSocket message between TOOL's real push hub and am_web_dev_client.mjs, and plays the rogue listeners that
+;;; hold no key. The browser side (test_touch_dev_push_web.mjs) only logs what the client does, and each step
+;;; compares that log exactly, within 3 seconds, so a missing, extra or reordered host call fails where it happens.
+
+(import acr_net :as net)
+(import crypto :as c)
+(import result :as res)
+
+;; The browser process, the hub process, the hub port and the shared push key.
+(struct Rig (js i64) (hub i64) (port i64) (key str))
+
+;; One relayed hub connection: WebSocket index, TCP handle, the hub session id its HELLO announced and the
+;; client nonce that answered it.
+(struct Link (sock i64) (fd i64) (sid str) (nonce str))
+
+;; True iff s begins with p.
+(def- starts-with? ((s str) (p str)) -> bool
+  (and (>= (len s) (len p)) (string-eq-at s 0 p)))
+
+;; Stop at the first difference: every later step depends on this one.
+(def- expect ((what str) (got (list str)) (want (list str))) -> i64
+  (if (equal got want) 0 (error (cat what ": got " (str got) ", want " (str want)))))
+
+;; One stdout line of the browser or the hub, or nil once it closes its pipe.
+(data ChildLine (JsLine (l (? str))) (HubLine (l (? str))))
+
+;; Forward every line of one child, then its end, so that the driver can bound each wait.
+(def- reader ((p i64) (hub bool) (to (pid ChildLine))) -> i64 (!exec !actors)
+  (let ((l (proc-read-line p)))
+    (send to (if hub (HubLine l) (JsLine l)))
+    (if (null l) 0 (reader p hub to))))
+
+;; Start a child under its own time limit, and its reader. Both children exit when their input closes; one that
+;; is stuck is killed at the limit even if this driver is gone, so it cannot hold the suite's stderr open.
+(def- child ((timeout str) (argv (list str)) (hub bool)) -> i64 (!exec !actors)
+  (let ((p (proc-spawn (append (list timeout "-k" "2" "30") argv))))
+    (spawn reader (list p hub (self)))
+    p))
+
+;; Next line within ms milliseconds, or nil at the end.
+(def- next-raw ((hub bool) (what str) (ms i64)) -> (? str) !actors
+  (if hub
+    (recv-match ((HubLine l) l) ((:after ms) (error (cat what ": no hub output in " (str ms) " ms"))))
+    (recv-match ((JsLine l) l) ((:after ms) (error (cat what ": no browser output in " (str ms) " ms"))))))
+
+;; Next line from a child that must still be running.
+(def- line-within ((hub bool) (what str) (ms i64)) -> str !actors
+  (let ((l (next-raw hub what ms)))
+    (if (null l) (error (cat what ": child exited")) l)))
+
+;; Every step has 3 seconds, which bounds the client's reconnect and retry timers. Only process start gets more.
+(def- next-line ((hub bool) (what str)) -> str !actors
+  (line-within hub what 3000))
+
+;; A child must print exactly last, close its pipe and exit 0.
+(def- finish ((p i64) (hub bool) (what str) (last (list str))) -> i64 (!exec !actors)
+  (let ((l (next-raw hub what 10000)))
+    (cond ((null l) (expect what (cons (str (proc-wait p)) last) (list "0")))
+          ((null last) (error (cat what ": extra output: " l)))
+          (t (expect what (list l) last) (finish p hub what nil)))))
+
+;; True iff s[i..] is a non-empty run of decimal digits.
+(def- digits? ((s str) (i i64)) -> bool
+  (and (< i (len s)) (>= (byte s i) 48) (<= (byte s i) 57)
+       (or (= (+ i 1) (len s)) (digits? s (+ i 1)))))
+
+;; True iff l is exactly lead followed by a decimal number.
+(def- numbered? ((l str) (lead str)) -> bool
+  (and (starts-with? l lead) (digits? l (len lead))))
+
+;; Collect the browser log up to the "." that ends a command.
+(def- log-lines ((what str) (acc (list str))) -> (list str) !actors
+  (let ((l (next-line nil what)))
+    (if (equal l ".") (reverse acc) (log-lines what (cons l acc)))))
+
+;; Run one browser command and return its log.
+(def- ask ((r Rig) (cmd str)) -> (list str) (!exec !actors)
+  (proc-write (Rig-js r) (cat cmd "\n"))
+  (log-lines cmd nil))
+
+;; Run one browser command and compare its log.
+(def- step ((r Rig) (cmd str) (want (list str))) -> i64 (!exec !actors)
+  (expect cmd (ask r cmd) want))
+
+;; Compare lines a browser timer logs with no command outstanding.
+(def- timer-step ((what str) (want (list str))) -> i64 !actors
+  (if (null want) 0
+    (progn (expect what (list (next-line nil what)) (list (car want)))
+           (timer-step what (cdr want)))))
+
+;; Publish one frame, with the image it leads to, and require the hub to count exactly n receivers. Only the
+;; time field varies.
+(def- publish ((r Rig) (kind i64) (seq i64) (body str) (img str) (n i64)) -> i64 (!exec !actors)
+  (let ((cmd (cat "P " (str kind) " " (str seq) " " (str (len body)) (if (equal img "") "" (cat " " (str (len img)))))))
+    (proc-write (Rig-hub r) (cat cmd "\n" body img))
+    (let ((l (next-line t cmd)))
+      (if (numbered? l (cat "OK " (str n) " ")) 0 (error (cat "hub " cmd ": got " l ", want " (str n) " receivers"))))))
+
+;; 17-byte AMDV header; every sequence number here fits in 56 bits.
+(def- header ((kind i64) (seq i64) (n i64)) -> str
+  (cat (bytes-u32 1447316801) (bytes-byte kind) (bytes-u64 seq) (bytes-u32 n)))
+
+;; Read exactly n bytes from the hub, or fail.
+(def- read-exact ((fd i64) (n i64) (acc str)) -> str !io
+  (if (fx= (len acc) n) acc
+    (let ((got (net/acr-tcp-read-opt fd (fx- n (len acc)) 3000)))
+      (if (or (null got) (equal got "")) (error "hub closed or stalled mid-frame")
+        (read-exact fd n (cat acc got))))))
+
+;; Read one hub frame. HELLO is untagged; every later frame carries a 32-byte tag.
+(def- read-frame ((fd i64)) -> str !io
+  (let ((h (read-exact fd 17 "")))
+    (cat h (read-exact fd (fx+ (bytes-u32-at h 13) (if (fx= (byte h 4) 6) 0 32)) ""))))
+
+;; Hand one frame to a browser socket as a single binary message.
+(def- message ((sock i64) (frame str)) -> str
+  (cat "message " (str sock) " " (c/hex-encode frame)))
+
+;; Give the client a HELLO and require exactly one correct AUTH: its resume point, the previous hub session id
+;; and a MAC over a client nonce, recomputed here.
+(def- hello-auth ((r Rig) (sock i64) (hello str) (prev str) (resume i64)) -> str (!exec !actors)
+  (let* ((lines (ask r (message sock hello)))
+         (lead (cat "send " (str sock) " "))
+         (l (if (null lines) "" (car lines)))
+         (auth (if (starts-with? l lead) (res/result-unwrap-or (c/hex-decode (sub l (len lead) (len l))) "") ""))
+         (nc (if (fx= (len auth) 89) (sub auth 17 49) (error (cat "AUTH: got " (str lines)))))
+         (mac (hmac-sha256 (Rig-key r) (cat "AMDV2 auth" (sub hello 29 61) nc prev (bytes-u64 resume)))))
+    (expect "AUTH" lines (list (cat lead (c/hex-encode (cat (header 7 resume 72) nc prev mac)))))
+    auth))
+
+;; Connect browser socket sock to the hub and answer its HELLO, resuming from prev and resume.
+(def- link ((r Rig) (sock i64) (prev str) (resume i64)) -> Link (!io !exec !actors)
+  (let* ((c (net/acr-tcp-connect-opt "127.0.0.1" (Rig-port r) 3000))
+         (fd (if (null c) (error "hub refused the relay") c))
+         (hello (read-frame fd))
+         (auth (hello-auth r sock hello prev resume)))
+    (if (equal (net/acr-tcp-write-opt fd auth 3000) 89) nil (error "AUTH not sent"))
+    (make-Link sock fd (sub hello 21 29) (sub auth 17 49))))
+
+;; Relay frames until one of the given kind and sequence number, and return everything the client logged.
+(def- relay-until ((r Rig) (l Link) (kind i64) (seq i64) (acc (list str))) -> (list str) (!io !exec !actors)
+  (let* ((f (read-frame (Link-fd l)))
+         (out (append acc (ask r (message (Link-sock l) f)))))
+    (if (and (fx= (byte f 4) kind) (= (bytes-u64-at f 5) seq)) out
+      (relay-until r l kind seq out))))
+
+;; Finish a catch-up, which the hub ends with a PING at its newest sequence number.
+(def- catch-up ((r Rig) (l Link) (seq i64) (want (list str))) -> i64 (!io !exec !actors)
+  (expect (cat "catch-up to " (str seq)) (relay-until r l 5 seq nil) want))
+
+;; The hub counts a client only once its catch-up settles: ping until it reaches all n.
+(def- settle ((r Rig) (n i64) (tries i64)) -> i64 (!exec !actors)
+  (proc-write (Rig-hub r) "P 5 0 0 0\n")
+  (let ((l (next-line t "ping")))
+    (cond ((numbered? l (cat "OK " (str n) " ")) 0)
+          ((or (fx= tries 0) (not (numbered? l (cat "OK " (str (fx- n 1)) " "))))
+           (error (cat "hub never reached " (str n) " clients: " l)))
+          (t (recv-match ((:after 5) (settle r n (fx- tries 1))))))))
+
+;; Drop the network under one connection.
+(def- cut ((r Rig) (l Link)) -> i64 (!io !exec !actors)
+  (net/acr-tcp-close (Link-fd l))
+  (step r (cat "drop " (str (Link-sock l))) nil))
+
+;; The client opens exactly the configured URL and subprotocol.
+(def- opened ((sock i64)) -> str
+  (cat "open " (str sock) " ws://127.0.0.1:8080/__alien_dev/ws alien-dev-v1"))
+
+;; Attach one more client under the shared key; " errors" gives its host an error callback.
+(def- connect ((r Rig) (sock i64) (extra str)) -> i64 (!exec !actors)
+  (step r (cat "connect " (c/hex-encode (Rig-key r)) extra) (list (opened sock))))
+
+;; A full image reaches the host through the cold reload entry point only.
+(def- full ((c i64) (image str)) -> (list str)
+  (list (cat "write " (str c) " 0 " (c/hex-encode image))
+        (cat "call " (str c) " am_wasm_hot_reload " (str (len image)) " 0")))
+
+;; A delta is applied to the base image, then reloaded live with the DIFF and AUTO_MIGRATE flags.
+(def- delta ((c i64) (base str) (d str)) -> (list str)
+  (let ((image (cat base d)) (id (str c)))
+    (list (cat "write " id " 1 " (c/hex-encode image))
+          (cat "call " id " am_wasm_apply_delta " (str (len base)) " " (str (len d)))
+          (cat "write " id " 0 " (c/hex-encode image))
+          (cat "call " id " am_wasm_hot_reload_live " (str (len image)) " 0 3"))))
+
+;; Compare image, seen and applied sequence numbers, queue length, hub session, verified flag, turn count
+;; and the error on display.
+(def- state ((r Rig) (c i64) (image str) (seen i64) (applied i64) (queued i64) (sid str) (verified bool) (turns i64)
+              (diag str)) -> i64 (!exec !actors)
+  (let ((id (c/hex-encode sid)))
+    (step r (cat "state " (str c))
+      (list (cat (c/hex-encode image) " " (str seen) "n " (str applied) "n " (str queued) " " id " amdv2:" id
+                 (if verified " true " " false ") (str turns) " " diag)))))
+
+;; Bytes from their values: control, NUL and high bytes must all survive the trip.
+(def- bytes-of ((xs (list i64)) (acc str)) -> str
+  (if (null xs) acc (bytes-of (cdr xs) (cat acc (bytes-byte (car xs))))))
+
+;; The seed image and the three deltas appended to it.
+(def- piece ((n i64)) -> str
+  (bytes-of (cond ((fx= n 0) (list 1 2 3 0 255)) ((fx= n 1) (list 9 9 0 128)) ((fx= n 2) (list 8)) (t (list 7))) ""))
+
+;; The image after delta n.
+(def- image ((n i64)) -> str
+  (if (fx= n 0) (piece 0) (cat (image (fx- n 1)) (piece n))))
+
+;; No earlier hub session.
+(def- no-sid () -> str (bytes-u64 0))
+
+;; Epoch-0 image, a tagged delta, then a delta published while the client is away and replayed on reconnect.
+(def- replay-session ((r Rig)) -> Link (!io !exec !actors)
+  (proc-write (Rig-hub r) (cat "S 0 " (str (len (image 0))) "\n" (image 0)))
+  (expect "seed image" (list (next-line t "seed image")) (list "OK 0 0"))
+  (connect r 0 "")
+  (let ((a (link r 0 (no-sid) 0)))
+    (catch-up r a 0 (full 0 (image 0)))
+    (state r 0 (image 0) 0 0 0 (Link-sid a) t 1 "null")
+    (settle r 1 400)
+    (publish r 2 1 (piece 1) (image 1) 1)
+    (expect "tagged delta 1" (relay-until r a 2 1 nil) (delta 0 (image 0) (piece 1)))
+    (state r 0 (image 1) 1 1 0 (Link-sid a) t 2 "null")
+    (cut r a)
+    (publish r 2 2 (piece 2) (image 2) 0)
+    (timer-step "reconnect" (list (opened 1)))
+    (let ((b (link r 1 (Link-sid a) 1)))
+      (if (equal (Link-nonce a) (Link-nonce b)) (error "client nonce reused on reconnect") nil)
+      (catch-up r b 2 (delta 0 (image 1) (piece 2)))
+      (state r 0 (image 2) 2 2 0 (Link-sid a) t 3 "null")
+      b)))
+
+;; HELLO of a hub session that is not the real one: protocol version, then its session id and nonce.
+(def- rogue-hello ((version i64) (ids str)) -> str
+  (cat (header 6 0 44) (bytes-u32 version) ids))
+
+;; A client that joins now starts from the post-delta image the daemon attached, once it has refused a version 1
+;; HELLO and a real hub frame whose last tag byte is wrong.
+(def- fresh-client ((r Rig)) -> i64 (!io !fs-ro !exec !actors)
+  (connect r 2 "")
+  (step r (message 2 (rogue-hello 1 (sys-random-bytes 40))) (list "close 2"))
+  (timer-step "retry after a version 1 HELLO" (list (opened 3)))
+  (let* ((bad (link r 3 (no-sid) 0)) (f (read-frame (Link-fd bad))) (n (fx- (len f) 1)))
+    (step r (message 3 (cat (sub f 0 n) (bytes-byte (fxxor (byte f n) 1)))) (list "close 3"))
+    (net/acr-tcp-close (Link-fd bad)))
+  (timer-step "retry after a wrong tag byte" (list (opened 4)))
+  (let ((l (link r 4 (no-sid) 0)))
+    (catch-up r l 2 (full 1 (image 2)))
+    (step r "close 1" (list "close 4"))
+    (net/acr-tcp-close (Link-fd l))
+    0))
+
+;; A listener without the key gets nothing past the client: an unauthenticated v1 image in place of HELLO, then
+;; two frames tagged under another key, the second after the close. Each costs it the socket, and no host call is
+;; logged.
+(def- rogue-frames ((r Rig)) -> i64 (!exec !actors)
+  (let* ((v1 (cat (header 1 0 2) (bytes-of (list 6 6) "")))
+         (forged (cat v1 "ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ")))
+    (connect r 5 "")
+    (step r (message 5 v1) (list "close 5"))
+    (timer-step "retry after a v1 frame" (list (opened 6)))
+    (hello-auth r 6 (rogue-hello 2 (cat (no-sid) (no-sid) (no-sid) (no-sid) (no-sid))) (no-sid) 0)
+    (step r (cat (message 6 forged) " " (c/hex-encode forged)) (list "close 6"))
+    (timer-step "retry after a forged tag" (list (opened 7)))
+    (step r "close 2" (list "close 7"))))
+
+;; A keyless listener takes the port while a delta waits behind a busy host. Its HELLO is answered but changes
+;; nothing: the delta still applies and the client resumes where it left off.
+(def- busy-takeover ((r Rig) (c0 Link)) -> Link (!io !fs-ro !exec !actors)
+  (connect r 8 " errors")
+  (let* ((a (link r 8 (no-sid) 0)) (sid (Link-sid a)))
+    (catch-up r a 2 (full 3 (image 2)))
+    (settle r 2 400)
+    (step r "busy 3 1" nil)
+    (publish r 2 3 (piece 3) (image 3) 2)
+    (expect "delta 3 waits" (relay-until r a 2 3 nil) nil)
+    (expect "delta 3 on the first client" (relay-until r c0 2 3 nil) (delta 0 (image 2) (piece 3)))
+    (state r 3 (image 2) 3 2 1 sid t 1 "null")
+    (cut r a)
+    (timer-step "takeover" (list (opened 9)))
+    (hello-auth r 9 (rogue-hello 2 (sys-random-bytes 40)) sid 3)
+    (state r 3 (image 2) 3 2 1 sid nil 1 "null")
+    (step r "busy 3 0" nil)
+    (timer-step "queued delta" (delta 3 (image 2) (piece 3)))
+    (state r 3 (image 3) 3 3 0 sid nil 2 "null")
+    (step r "drop 9" nil)
+    (timer-step "back to the hub" (list (opened 10)))
+    (let ((b (link r 10 sid 3)))
+      (catch-up r b 3 nil)
+      (state r 3 (image 3) 3 3 0 sid t 2 "null")
+      b)))
+
+;; A DIAG_ERR is a resume point too: no reconnect replays it, and nothing else is applied again. The first
+;; client's host has no error callback, which the client must tolerate.
+(def- diag-resume ((r Rig) (c0 Link) (l Link)) -> i64 (!io !exec !actors)
+  (settle r 2 400)
+  (publish r 3 4 "boom" "" 2)
+  (expect "DIAG_ERR 4" (relay-until r l 3 4 nil) (list "error 3 4 boom"))
+  (expect "DIAG_ERR 4 on the first client" (relay-until r c0 3 4 nil) nil)
+  (state r 0 (image 3) 4 3 0 (Link-sid c0) t 4 "boom")
+  (cut r l)
+  (timer-step "reconnect after the diagnostic" (list (opened 11)))
+  (let ((b (link r 11 (Link-sid l) 4)))
+    (catch-up r b 4 nil)
+    (if (null (net/acr-tcp-read-opt (Link-fd b) 1 50)) nil (error "frame after the final PING"))
+    (state r 3 (image 3) 4 3 0 (Link-sid l) t 2 "boom")
+    (step r "close 3" (list "close 11"))
+    (step r "close 0" (list "close 1"))))
+
+;; Regression: NaN and infinity clamping, scroll inversion, and VarList reducers fail closed.
+(def- pure-cases () -> (list (pair str str))
+  (list (cons "codec cl NaN 16 4096" "16") (cons "codec cl Infinity 16 4096" "4096")
+        (cons "codec cl -Infinity 16 4096" "16") (cons "codec nf NaN" "0") (cons "codec nf Infinity" "0")
+        (cons "codec nf -Infinity" "0") (cons "codec nf undefined" "0") (cons "codec nf 12.5" "12.5")
+        (cons "reconciler invScroll NaN 1000 100 1" "0") (cons "reconciler fwdScroll NaN 1000 100" "0")
+        (cons "varlist pullStep 5n 1 NaN" "5n") (cons "varlist pullStep 5n 1 2" "9n")
+        (cons "varlist sheetStep 5n 1 NaN 0 100 0 50 10" "5n") (cons "varlist swipeStep 5n 1 Infinity 100 50" "5n")
+        (cons "varlist stickyHeader [null] 0" "{ ok: false, status: -1, pinned: false }")))
+
+;; Compare every pure helper case.
+(def- pure-check ((r Rig) (cases (list (pair str str)))) -> i64 (!exec !actors)
+  (if (null cases) 0
+    (progn (step r (cat "pure " (car (car cases))) (list (cdr (car cases)))) (pure-check r (cdr cases)))))
+
+;; Run every scenario against one hub, then require both children to end with no extra output.
+(def- run ((timeout str) (tool str) (node str) (dir str)) -> i64 (!io !fs-ro !exec !actors)
+  (let* ((key-path (cat dir "/web.key"))
+         (hub (child timeout (list tool "push-hub" "0" "--key-out" key-path) t))
+         (ready (line-within t "hub start" 10000))
+         (port (if (numbered? ready "LISTEN ") (int (sub ready 7 (len ready))) (error (cat "hub: " ready))))
+         (js (child timeout (list node "tests/touch/test_touch_dev_push_web.mjs") nil))
+         (_r (expect "browser start" (list (line-within nil "browser start" 10000)) (list "ready")))
+         (r (make-Rig js hub port (read-file key-path)))
+         (c0 (replay-session r)))
+    (fresh-client r)
+    (rogue-frames r)
+    (diag-resume r c0 (busy-takeover r c0))
+    (pure-check r (pure-cases))
+    (proc-write hub "Q\n")
+    (finish hub t "hub exit" nil)
+    (proc-write js nil)
+    (finish js nil "browser exit" (list "closed"))
+    (print "PASS_WEB_AMDV2")
+    0))
+
+;; Entry point: DRIVER TIMEOUT TOOL NODE DIR, from the checkout root.
+(def xa-cli-main () -> i64 (!io !fs-ro !exec !actors)
+  (let ((args (cdr (sys-argv))))
+    (if (= (len args) 4) (run (at args 0) (at args 1) (at args 2) (at args 3))
+      (progn (print-err "usage: test_touch_dev_push_web TIMEOUT TOOL NODE DIR") 2))))
