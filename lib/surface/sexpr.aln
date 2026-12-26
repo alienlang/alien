@@ -437,24 +437,6 @@
           (values line (fx+ col (fx- end i)))
           (advance-pos s (fx+ nl 1) end (fx+ line 1) 1)))))
 
-  ;; Scans a bare atom (4B SWAR fast-skip over lowercase `[97..127]` runs) tracking A-Z: returns `end | (has-up ? (1<<40) : 0)`.
-  (def- scan-atom-pk ((s str) (idx i64) (n i64) (up i64)) -> i64
-    (cond
-      ((fx>= idx n) (fxor idx up))
-      ((and (fx<= (fx+ idx 4) n)
-            (let* ((w (bytes-u32-at s idx)) (lo (fx- (fxor w 2155905152) 1633771873)))
-              (fx= (fxand (fxor w (fx- 2155905152 (fxand lo 2155905152))) 2155905152) 0)))
-       (scan-atom-pk s (fx+ idx 4) n up))
-      (t
-       (let ((cc (byte s idx)))
-         (cond
-           ((fx> cc 96) (scan-atom-pk s (fx+ idx 1) n up))
-           ((fx>= cc 60)
-            (if (fx= cc 96) (fxor idx up)
-              (scan-atom-pk s (fx+ idx 1) n (if (and (fx>= cc 65) (fx<= cc 90)) 1099511627776 up))))
-           ((fx= (fxand (fxshr 576482214255011328 cc) 1) 0) (scan-atom-pk s (fx+ idx 1) n up))
-           (t (fxor idx up)))))))
-
   ;; Scans a string or |symbol| body up to its closing delimiter or backslash (SIMD `bytes-find-json-special` for `"`).
   (def- scan-delim-run ((s str) (idx i64) (n i64) (term i64)) -> i64
     (cond
@@ -585,7 +567,7 @@
           ((and (fx= cc 44) (fx< next n) (fx= (byte s next) 64))
            (suffix-lex-check s (fx+ next 1) n msg))
           ((is-delim cc) (suffix-lex-check s next n msg))
-          (t (suffix-lex-check s (fxand (scan-atom-pk s next n 0) 1099511627775) n msg))))))
+          (t (suffix-lex-check s (bytes-scan-atom s next) n msg))))))
 
   ;; Tests whether an item in a parser frame is the unquoted bare '.' dotted-pair marker.
   (def- dot-marker-p ((item any)) -> bool
@@ -652,25 +634,23 @@
              (wrapped (make-snode qtag node "" qstart end qline qcol qlead nil)))
         (wrap-prefixes wrapped (cdr pfx)))))
 
-  ;; Classifies a bare atom slice into 'nil, 'int, 'f64, or ASCII-folded 'sym (zero find-upper when has-up is nil).
-  (def- make-atom-node ((s str) (idx i64) (end i64) (cc i64) (has-up bool) (line i64) (col i64) (lead list)) -> any
-    (let* ((raw (sub s idx end))
-           (n (fx- end idx)))
+  ;; Classifies a bare atom slice into 'nil, 'int, 'f64, or ASCII-folded 'sym SNodeRec (6 GPRs: zero TLS spills).
+  (def- make-atom-node ((s str) (idx i64) (end i64) (cc i64) (lc i64) (lead list)) -> SNodeRec
+    (let* ((raw (sub s idx end)) (n (fx- end idx))
+           (line (fxand lc 268435455)) (col (fxshr lc 28)))
       (cond
         ((fx> cc 57)
          (if (and (fx= n 3)
                   (or (fx= cc 110) (fx= cc 78))
-                  (let ((c1 (byte s (fx+ idx 1)))
-                        (c2 (byte s (fx+ idx 2))))
-                    (and (or (fx= c1 105) (fx= c1 73))
-                         (or (fx= c2 108) (fx= c2 76)))))
+                  (let ((c1 (byte s (fx+ idx 1))) (c2 (byte s (fx+ idx 2))))
+                    (and (or (fx= c1 105) (fx= c1 73)) (or (fx= c2 108) (fx= c2 76)))))
            (make-snode 'nil nil raw idx end line col lead nil)
-           (make-snode 'sym (if has-up (sym-ascii-fold raw) raw) raw idx end line col lead nil)))
+           (make-snode 'sym (sym-ascii-fold raw) raw idx end line col lead nil)))
         ((and (or (fx= cc 45) (fx>= cc 48)) (is-int-str raw))
          (make-snode 'int raw raw idx end line col lead nil))
         ((and (or (fx= cc 45) (fx= cc 43) (fx>= cc 48)) (is-fl-lit raw))
          (make-snode 'f64 raw raw idx end line col lead nil))
-        (t (make-snode 'sym (if has-up (sym-ascii-fold raw) raw) raw idx end line col lead nil)))))
+        (t (make-snode 'sym (sym-ascii-fold raw) raw idx end line col lead nil)))))
 
   ;; Inline 1..4 element list reversal before falling back to reverse (cuts rt_b_reverse on S-expr forms).
   (def- rev-snode-list ((xs list)) -> list
@@ -799,24 +779,20 @@
                    (node (if (null pfx) atom (wrap-prefixes atom pfx))))
               (attach-and-continue s (fxor nidx (fxand ikfp 4397778075648)) (fxor eline (fxshl ecol 28)) node items parents)))))))
 
-  ;; Handles bare atoms and bare '.' dotted-pair markers inside parse-tok (6 GPRs: zero TLS spills).
+  ;; Cold bare-atom handler for leading comments/prefixes and bare '.' dotted-pair markers (6 GPRs: zero TLS spills).
   (def- handle-atom ((s str) (ikfp i64) (lc i64) (lp any) (items list) (parents list)) -> (tuple sym any)
     (let* ((idx (fxand ikfp 268435455)) (next (fx+ idx 1)) (n (len s)) (cc (byte s idx))
-           (line (fxand lc 268435455)) (col (fxshr lc 28))
            (lead (if (null lp) nil (car lp))) (pfx (if (null lp) nil (cdr lp)))
-           (up0 (if (and (fx>= cc 65) (fx<= cc 90)) 1099511627776 0))
-           (pk (scan-atom-pk s next n up0))
-           (end (fxand pk 1099511627775))
-           (has-up (not (fx= (fxshr pk 40) 0)))
-           (ecol (fx+ col (fx- end idx))))
+           (end (bytes-scan-atom s next)) (elc (fx+ lc (fxshl (fx- end idx) 28))))
       (if (and (fx= end next) (fx= cc 46) (null pfx))
-        (bind ((idx2 i64) (line2 i64) (col2 i64) (trail list)) (read-trail-comment s end n line ecol)
-          (let ((dm (vec 'dot-marker "." idx end line col lead trail)))
+        (bind ((idx2 i64) (line2 i64) (col2 i64) (trail list))
+              (read-trail-comment s end n (fxand lc 268435455) (fxshr elc 28))
+          (let ((dm (vec 'dot-marker "." idx end (fxand lc 268435455) (fxshr lc 28) lead trail)))
             (parse-loop s (fxor idx2 (fxor (fxand ikfp 4397778075648) 1073741824))
                         (fxor line2 (fxshl col2 28)) (cons dm items) nil parents)))
-        (let* ((atom (make-atom-node s idx end cc has-up line col lead))
+        (let* ((atom (make-atom-node s idx end cc lc lead))
                (node (if (null pfx) atom (wrap-prefixes atom pfx))))
-          (attach-and-continue s (fxor end (fxand ikfp 4397778075648)) (fxor line (fxshl ecol 28)) node items parents)))))
+          (attach-and-continue s (fxor end (fxand ikfp 4397778075648)) elc node items parents)))))
 
   ;; Pushes a reader quote prefix onto pfx after enforcing the 512 nesting-depth cap.
   (def- push-prefix ((s str) (ikfp i64) (lc i64) (qtag sym) (step i64) (lp any) (items list) (parents list)) -> (tuple sym any)
@@ -828,7 +804,7 @@
                     (fx+ lc (fxshl step 28)) items
                     (cons (vec qtag idx (fxand lc 268435455) (fxshr lc 28) lead) pfx) parents))))
 
-  ;; Dispatches one non-trivia S-expression token at `idx = ikfp & 268435455` (6 GPRs: zero TLS spills).
+  ;; Self-tail-recursive 6-GPR S-expression token dispatcher (zero TLS spills; inlines bare atoms, `(` and `)` fast paths).
   (def- parse-tok ((s str) (ikfp i64) (lc i64) (lp any) (items list) (parents list)) -> (tuple sym any)
     (let* ((idx (fxand ikfp 268435455)) (next (fx+ idx 1)) (n (len s)) (cc (byte s idx)))
       (cond
@@ -842,7 +818,25 @@
                (if (and (fx< next n) (let ((c1 (byte s next))) (and (fx> c1 32) (not (fx= c1 59)))))
                  (parse-tok s nik nlc nil nil (cons fr parents))
                  (parse-loop s nik nlc nil nil (cons fr parents)))))))
-        ((fx= cc 41) (handle-rparen s ikfp lc lp items parents))
+        ((fx= cc 41)
+         (if (and (null lp) (pairp parents) (not (fx= (fxand (fxshr ikfp 28) 7) 6)))
+           (let* ((fr (car parents)) (fkd (parseframe-fkd fr)) (ppfx (parseframe-ppfx fr))
+                  (raw-node (close-frame-node (fxand (fxshr ikfp 28) 15) items (fxand fkd 268435455) next
+                                              (parseframe-flc fr) (parseframe-flead fr) nil))
+                  (node (if (null ppfx) raw-node (wrap-prefixes raw-node ppfx)))
+                  (base (fxor (fxand fkd 4397778075648) (if (fx= (snode-child-cmt-bit node) 0) 0 2147483648)))
+                  (pitems (parseframe-pitems fr)) (nlc (fx+ lc 268435456)) (par2 (cdr parents)))
+             (if (fx< next n)
+               (let ((c0 (byte s next)))
+                 (cond
+                   ((and (fx> c0 32) (not (fx= c0 59)))
+                    (parse-tok s (fxor next base) nlc nil (cons node pitems) par2))
+                   ((and (fx= c0 32) (fx< (fx+ next 1) n)
+                         (let ((c1 (byte s (fx+ next 1)))) (and (fx> c1 32) (not (fx= c1 59)))))
+                    (parse-tok s (fxor (fx+ next 1) base) (fx+ nlc 268435456) nil (cons node pitems) par2))
+                   (t (attach-and-continue s (fxor next base) nlc node pitems par2))))
+               (parse-loop s (fxor next base) nlc (cons node pitems) nil par2)))
+           (handle-rparen s ikfp lc lp items parents)))
         ((and (fx= cc 35) (fx< next n) (fx= (byte s next) 40))
          (let ((nd (fx+ (fx+ (fxand (fxshr ikfp 32) 1023) (fxand (fxshr ikfp 42) 1023)) 1)))
            (if (fx> nd 512)
@@ -857,6 +851,23 @@
            (push-prefix s ikfp lc 'unquote-splicing 2 lp items parents)
            (push-prefix s ikfp lc 'unquote 1 lp items parents)))
         ((or (fx= cc 34) (fx= cc 124)) (handle-delimited s ikfp lc lp items parents))
+        ((null lp)
+         (let ((end (bytes-scan-atom s next)))
+           (if (and (fx= end next) (fx= cc 46))
+             (handle-atom s ikfp lc nil items parents)
+             (let* ((atom (make-atom-node s idx end cc lc nil))
+                    (base (fxand ikfp 4397778075648))
+                    (elc (fx+ lc (fxshl (fx- end idx) 28))))
+               (if (fx< end n)
+                 (let ((c0 (byte s end)))
+                   (cond
+                     ((and (fx> c0 32) (not (fx= c0 59)))
+                      (parse-tok s (fxor end base) elc nil (cons atom items) parents))
+                     ((and (fx= c0 32) (fx< (fx+ end 1) n)
+                           (let ((c1 (byte s (fx+ end 1)))) (and (fx> c1 32) (not (fx= c1 59)))))
+                      (parse-tok s (fxor (fx+ end 1) base) (fx+ elc 268435456) nil (cons atom items) parents))
+                     (t (attach-and-continue s (fxor end base) elc atom items parents))))
+                 (parse-loop s (fxor end base) elc (cons atom items) nil parents))))))
         (t (handle-atom s ikfp lc lp items parents)))))
 
   ;; Main iterative tail-recursive 6-GPR S-expression parser (zero TLS spills; `ikfp` bit 52 = `saw-nl`, bits 0..27 = `idx`).
@@ -903,63 +914,56 @@
            (nprev (fxor dot-bit (fxand (fxshl (fxand fst 2) 1) 4))))
       (fxor (fxand fst -31) (fxor nprev (fxshl ncnt 3)))))
 
-  ;; Cold stack growth from 64 to 516 i32 slots when S-expression nesting exceeds 63 levels.
-  (def- valid-st-grow ((src i32-vec) (dst !i32-vec) (i i64) (n i64)) -> !i32-vec
-    (if (fx>= i n) dst (valid-st-grow src (i32-vec-set dst i (i32-vec-ref src i)) (fx+ i 1) n)))
-
-  ;; Zero-alloc 6-GPR One-Reader syntax validator matching parse-file (`st` arg 0, `fp = (fdepth << 10) | pdepth`,
-  ;; single-space stays inline 0-call while 2+ spaces / post-LF indentation use SWAR `scan-horiz-ws`).
-  (def- valid-sexpr-loop ((st !i32-vec) (s str) (idx i64) (n i64) (top i64) (fp i64)) -> bool
-    (if (fx>= idx n)
-      (and (fx= top 0) (fx= (fxand fp 1023) 0))
-      (let ((cc (byte s idx)) (next (fx+ idx 1)))
-        (cond
-          ((fx= cc 32)
-           (valid-sexpr-loop st s (if (and (fx< next n) (fx= (byte s next) 32)) (scan-horiz-ws s (fx+ next 1) n) next) n top fp))
-          ((fx= cc 10)
-           (valid-sexpr-loop st s (if (and (fx< next n) (fx= (byte s next) 32)) (scan-horiz-ws s (fx+ next 1) n) next) n top fp))
-          ((or (fx= cc 9) (fx= cc 13))
-           (valid-sexpr-loop st s next n top fp))
-          ((fx= cc 59)
-           (let ((nl (bytes-find-byte s next 10)))
-             (valid-sexpr-loop st s (if (fx< nl 0) n (scan-horiz-ws s (fx+ nl 1) n)) n top fp)))
-          ((fx= cc 40)
-           (let* ((fdepth (fxshr fp 10)) (nd (fx+ (fx+ fdepth (fxand fp 1023)) 1)))
-             (if (fx> nd 512) nil
-               (let* ((ntop (fx+ top 1))
-                      ((st1 !i32-vec) (if (fx< ntop (i32-vec-len st)) st (valid-st-grow st (i32-vec-make 516 0) 0 ntop))))
-                 (valid-sexpr-loop (i32-vec-set st1 ntop (fxshl fdepth 5)) s next n ntop (fxshl nd 10))))))
-          ((fx= cc 41)
-           (if (or (fx= top 0) (not (fx= (fxand fp 1023) 0))) nil
-             (let ((fst (i32-vec-ref st top)))
-               (if (fx= (fxand fst 29) 29) nil
-                 (let ((ptop (fx- top 1)))
-                   (valid-sexpr-loop (i32-vec-set st ptop (valid-frame-bump (i32-vec-ref st ptop) 0))
-                                     s next n ptop (fxshl (fxshr fst 5) 10)))))))
-          ((and (fx= cc 35) (fx< next n) (fx= (byte s next) 40))
-           (let* ((fdepth (fxshr fp 10)) (nd (fx+ (fx+ fdepth (fxand fp 1023)) 1)))
-             (if (fx> nd 512) nil
-               (let* ((ntop (fx+ top 1))
-                      ((st1 !i32-vec) (if (fx< ntop (i32-vec-len st)) st (valid-st-grow st (i32-vec-make 516 0) 0 ntop))))
-                 (valid-sexpr-loop (i32-vec-set st1 ntop (fxor 1 (fxshl fdepth 5))) s (fx+ next 1) n ntop (fxshl nd 10))))))
-          ((or (fx= cc 39) (fx= cc 96))
-           (let* ((fdepth (fxshr fp 10)) (np (fx+ (fxand fp 1023) 1)))
-             (if (fx> (fx+ fdepth np) 512) nil (valid-sexpr-loop st s next n top (fxor (fxshl fdepth 10) np)))))
-          ((fx= cc 44)
-           (let* ((fdepth (fxshr fp 10)) (np (fx+ (fxand fp 1023) 1)))
-             (if (fx> (fx+ fdepth np) 512) nil
-               (valid-sexpr-loop st s (if (and (fx< next n) (fx= (byte s next) 64)) (fx+ next 1) next)
-                                 n top (fxor (fxshl fdepth 10) np)))))
-          ((or (fx= cc 34) (fx= cc 124))
-           (let ((end (scan-delim-end s next n cc)))
-             (if (fx< end 0) nil
-               (valid-sexpr-loop (i32-vec-set st top (valid-frame-bump (i32-vec-ref st top) 0))
-                                 s end n top (fxand fp -1024)))))
-          (t
-           (let* ((end (fxand (scan-atom-pk s next n 0) 1099511627775))
-                  (db (if (and (fx= end next) (fx= cc 46) (fx= (fxand fp 1023) 0)) 2 0)))
-             (valid-sexpr-loop (i32-vec-set st top (valid-frame-bump (i32-vec-ref st top) db))
-                               s end n top (fxand fp -1024))))))))
+  ;; Zero-alloc 6-GPR `__pwf` One-Reader syntax validator matching parse-file (`st` arg 0, pre-sized 514-slot stack;
+  ;; uses inline SIMD `bytes-skip-ws` + `bytes-scan-atom` with zero heap allocation inside the loop).
+  (def- valid-sexpr-loop ((st !i32-vec) (s str) (idx0 i64) (n i64) (top i64) (fp i64)) -> bool
+    (let ((idx (bytes-skip-ws s idx0)))
+      (if (fx>= idx n)
+        (and (fx= top 0) (fx= (fxand fp 1023) 0))
+        (let ((cc (byte s idx)) (next (fx+ idx 1)))
+          (case cc
+            ((40)
+             (let* ((fdepth (fxshr fp 10)) (nd (fx+ (fx+ fdepth (fxand fp 1023)) 1)))
+               (if (fx> nd 512) nil
+                 (let ((ntop (fx+ top 1)))
+                   (valid-sexpr-loop (i32-vec-set st ntop (fxshl fdepth 5)) s next n ntop (fxshl nd 10))))))
+            ((41)
+             (if (or (fx= top 0) (not (fx= (fxand fp 1023) 0))) nil
+               (let ((fst (i32-vec-ref st top)))
+                 (if (fx= (fxand fst 29) 29) nil
+                   (let ((ptop (fx- top 1)))
+                     (valid-sexpr-loop (i32-vec-set st ptop (valid-frame-bump (i32-vec-ref st ptop) 0))
+                                       s next n ptop (fxshl (fxshr fst 5) 10)))))))
+            ((59)
+             (let ((nl (bytes-find-byte s next 10)))
+               (valid-sexpr-loop st s (if (fx< nl 0) n (fx+ nl 1)) n top fp)))
+            ((35)
+             (if (and (fx< next n) (fx= (byte s next) 40))
+               (let* ((fdepth (fxshr fp 10)) (nd (fx+ (fx+ fdepth (fxand fp 1023)) 1)))
+                 (if (fx> nd 512) nil
+                   (let ((ntop (fx+ top 1)))
+                     (valid-sexpr-loop (i32-vec-set st ntop (fxor 1 (fxshl fdepth 5))) s (fx+ next 1) n ntop (fxshl nd 10)))))
+               (let ((end (bytes-scan-atom s next)))
+                 (valid-sexpr-loop (i32-vec-set st top (valid-frame-bump (i32-vec-ref st top) 0))
+                                   s end n top (fxand fp -1024)))))
+            ((39 96)
+             (let* ((fdepth (fxshr fp 10)) (np (fx+ (fxand fp 1023) 1)))
+               (if (fx> (fx+ fdepth np) 512) nil (valid-sexpr-loop st s next n top (fxor (fxshl fdepth 10) np)))))
+            ((44)
+             (let* ((fdepth (fxshr fp 10)) (np (fx+ (fxand fp 1023) 1)))
+               (if (fx> (fx+ fdepth np) 512) nil
+                 (valid-sexpr-loop st s (if (and (fx< next n) (fx= (byte s next) 64)) (fx+ next 1) next)
+                                   n top (fxor (fxshl fdepth 10) np)))))
+            ((34 124)
+             (let ((end (scan-delim-end s next n cc)))
+               (if (fx< end 0) nil
+                 (valid-sexpr-loop (i32-vec-set st top (valid-frame-bump (i32-vec-ref st top) 0))
+                                   s end n top (fxand fp -1024)))))
+            (else
+             (let* ((end (bytes-scan-atom s next))
+                    (db (if (and (fx= end next) (fx= cc 46) (fx= (fxand fp 1023) 0)) 2 0)))
+               (valid-sexpr-loop (i32-vec-set st top (valid-frame-bump (i32-vec-ref st top) db))
+                                 s end n top (fxand fp -1024)))))))))
 
   ;; Returns t iff src passes parse-file syntax checks (zero SNode/comment/slice allocations, O(1) stack).
   (def valid-sexpr-p ((src str)) -> bool
@@ -967,7 +971,7 @@
            (start (if (and (fx>= n 2) (string-eq-at src 0 "#!"))
                     (let ((nl (bytes-find-byte src 2 10))) (if (fx< nl 0) n (fx+ nl 1)))
                     0)))
-      (valid-sexpr-loop (i32-vec-make 64 0) src start n 0 0)))
+      (valid-sexpr-loop (i32-vec-make 514 0) src start n 0 0)))
 
   ;; Parses a single S-expression datum in fragment mode (byte-0 #! is NOT a shebang; requires exactly 1 datum).
   (def parse-fragment ((src str)) -> (tuple sym any)

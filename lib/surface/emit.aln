@@ -441,20 +441,13 @@
                 (and (fx> (len s) 1) (fx= (byte s 0) 33)))))
         (t nil))))
 
-  ;; Emits a proven flat comment-free EmitNode directly into affine !strbuf (`sb` first, typed `node`, inline 0..1B fast path).
+  ;; Emits a proven flat comment-free EmitNode directly into affine !strbuf (`sb` first, typed `node`, inline 0..4B fast path).
   (def- emit-flat-node-sb ((sb !strbuf) (node (vec any))) -> !strbuf
     (let ((k (vec-ref node 0)))
       (cond
         ((eq k 'atom)
-         (let ((p (vec-ref node 1)))
-           (if (stringp p)
-             (let ((pn (string-length p)))
-               (cond ((fx= pn 1) (strbuf-push-byte! sb (byte p 0)))
-                     ((fx= pn 2) (strbuf-push-u16! sb (bytes-u16-at p 0)))
-                     ((fx= pn 4) (strbuf-push-u32! sb (bytes-u32-at p 0)))
-                     ((fx= pn 0) sb)
-                     (t (strbuf-push-str! sb p))))
-             (push-atom-sb! sb p (len p) nil))))
+         (let (((p str) (vec-ref node 1)))
+           (push-atom-inline! sb p (string-length p) nil)))
         ((eq k 'list) (strbuf-push-byte! (emit-flat-list-sb (strbuf-push-byte! sb 40) (vec-ref node 1) t) 41))
         ((eq k 'quote) (emit-flat-node-sb (strbuf-push-byte! sb 39) (vec-ref node 1)))
         ((eq k 'vec) (strbuf-push-byte! (emit-flat-list-sb (strbuf-push-u16! sb 10275) (vec-ref node 1) t) 41))
@@ -470,15 +463,13 @@
            (strbuf-push-str! sb safe-str)))
         (t sb))))
 
-  ;; Emits a proven flat comment-free list of EmitNodes directly into !strbuf (`sb` first -> `__pwf`; `stringp` unlocks inline u16/u32 loads).
+  ;; Emits a proven flat comment-free list of EmitNodes directly into !strbuf (`sb` first -> `__pwf`, typed `p str`).
   (def- emit-flat-list-sb ((sb !strbuf) (items (list any)) (first bool)) -> !strbuf
     (if (null items) sb
       (let (((nd (vec any)) (car items)))
         (if (eq (vec-ref nd 0) 'atom)
-          (let ((p (vec-ref nd 1)))
-            (if (stringp p)
-              (emit-flat-list-sb (push-atom-inline! sb p (string-length p) (not first)) (cdr items) nil)
-              (emit-flat-list-sb (push-atom-sb! sb p (len p) (not first)) (cdr items) nil)))
+          (let (((p str) (vec-ref nd 1)))
+            (emit-flat-list-sb (push-atom-inline! sb p (string-length p) (not first)) (cdr items) nil))
           (emit-flat-list-sb (emit-flat-node-sb (if first sb (strbuf-push-byte! sb 32)) nd) (cdr items) nil)))))
 
   ;; Appends one ALMAP1 MapRow for `nd` on single line `(sl, sc..ec)` into `(ip, rows)` in 6 GPRs (inline 11-slot vec, 0 TLS spills).

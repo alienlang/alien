@@ -573,28 +573,42 @@
   (def- dec-lt ((d i64) (n i64)) -> i64
     (if (fx> d n) (fx- d n) 0))
 
-  ;; Inner worker skipping until top-level ';' (lt-depth == 0) or '}', tracking angle brackets in type position.
+  ;; Zero-alloc 6-GPR token-vector scanner skipping until top-level ';' (lt-depth == 0) or '}', tracking type angle brackets.
+  (def- skip-to-semi-vec ((toks (vec lx/Tok)) (i i64) (n i64) (in-type bool) (lt-depth i64) (clear-on-eq bool)) -> i64
+    (if (fx>= i n) (if (fx> n 0) (fx- n 1) 0)
+      (let ((k (lx/tok-kind (vec-ref toks i))))
+        (cond
+          ((or (eq k 'eof) (eq k 'rbrace)) i)
+          ((and (eq k 'semi) (fx= lt-depth 0)) (if (fx< (fx+ i 1) n) (fx+ i 1) i))
+          ((and clear-on-eq (eq k 'eq)) (skip-to-semi-vec toks (fx+ i 1) n nil 0 clear-on-eq))
+          ((and in-type (eq k 'lt)) (skip-to-semi-vec toks (fx+ i 1) n in-type (fx+ lt-depth 1) clear-on-eq))
+          ((and in-type (eq k 'gt)) (skip-to-semi-vec toks (fx+ i 1) n in-type (dec-lt lt-depth 1) clear-on-eq))
+          ((and in-type (eq k 'ge))
+           (let ((nd (dec-lt lt-depth 1))) (skip-to-semi-vec toks (fx+ i 1) n (if (and clear-on-eq (fx= nd 0)) nil in-type) nd clear-on-eq)))
+          ((and in-type (eq k 'shr)) (skip-to-semi-vec toks (fx+ i 1) n in-type (dec-lt lt-depth 2) clear-on-eq))
+          ((or (eq k 'lbrace) (eq k 'hash-lbrace)) (skip-to-semi-vec toks (skip-braces-vec toks i n 0) n in-type lt-depth clear-on-eq))
+          ((eq k 'lparen) (skip-to-semi-vec toks (skip-balanced-vec toks i n 'lparen 'lparen 'rparen 0) n in-type lt-depth clear-on-eq))
+          ((or (eq k 'lbrack) (eq k 'hash-lbrack)) (skip-to-semi-vec toks (skip-balanced-vec toks i n 'lbrack 'hash-lbrack 'rbrack 0) n in-type lt-depth clear-on-eq))
+          (t (skip-to-semi-vec toks (fx+ i 1) n in-type lt-depth clear-on-eq))))))
+
+  ;; Inner worker skipping until top-level ';' (lt-depth == 0) or '}', using zero-alloc index scan when pend is empty.
   (def- skip-to-semi-loop ((ps any) (in-type bool) (lt-depth i64) (clear-on-eq bool)) -> any
-    (let ((k (pt/ps-kind ps)))
-      (cond
-        ((or (eq k 'eof) (eq k 'rbrace)) ps)
-        ((and (eq k 'semi) (fx= lt-depth 0)) (pt/ps-next ps))
-        ((and clear-on-eq (eq k 'eq)) (skip-to-semi-loop (pt/ps-next ps) nil 0 clear-on-eq))
-        ((and in-type (eq k 'lt)) (skip-to-semi-loop (pt/ps-next ps) in-type (fx+ lt-depth 1) clear-on-eq))
-        ((and in-type (eq k 'gt))
-         (skip-to-semi-loop (pt/ps-next ps) in-type (dec-lt lt-depth 1) clear-on-eq))
-        ((and in-type (eq k 'ge))
-         (let ((nd (dec-lt lt-depth 1)))
-           (skip-to-semi-loop (pt/ps-next ps) (if (and clear-on-eq (fx= nd 0)) nil in-type) nd clear-on-eq)))
-        ((and in-type (eq k 'shr))
-         (skip-to-semi-loop (pt/ps-next ps) in-type (dec-lt lt-depth 2) clear-on-eq))
-        ((or (eq k 'lbrace) (eq k 'hash-lbrace))
-         (skip-to-semi-loop (skip-balanced ps 'lbrace 'rbrace 0) in-type lt-depth clear-on-eq))
-        ((eq k 'lparen)
-         (skip-to-semi-loop (skip-balanced ps 'lparen 'rparen 0) in-type lt-depth clear-on-eq))
-        ((or (eq k 'lbrack) (eq k 'hash-lbrack))
-         (skip-to-semi-loop (skip-balanced ps 'lbrack 'rbrack 0) in-type lt-depth clear-on-eq))
-        (t (skip-to-semi-loop (pt/ps-next ps) in-type lt-depth clear-on-eq)))))
+    (if (not (pt/ps-has-pend ps))
+      (pt/ps-seek ps (skip-to-semi-vec (pt/ps-toks ps) (pt/ps-idx ps) (pt/ps-len ps) in-type lt-depth clear-on-eq))
+      (let ((k (pt/ps-kind ps)))
+        (cond
+          ((or (eq k 'eof) (eq k 'rbrace)) ps)
+          ((and (eq k 'semi) (fx= lt-depth 0)) (pt/ps-next ps))
+          ((and clear-on-eq (eq k 'eq)) (skip-to-semi-loop (pt/ps-next ps) nil 0 clear-on-eq))
+          ((and in-type (eq k 'lt)) (skip-to-semi-loop (pt/ps-next ps) in-type (fx+ lt-depth 1) clear-on-eq))
+          ((and in-type (eq k 'gt)) (skip-to-semi-loop (pt/ps-next ps) in-type (dec-lt lt-depth 1) clear-on-eq))
+          ((and in-type (eq k 'ge))
+           (let ((nd (dec-lt lt-depth 1))) (skip-to-semi-loop (pt/ps-next ps) (if (and clear-on-eq (fx= nd 0)) nil in-type) nd clear-on-eq)))
+          ((and in-type (eq k 'shr)) (skip-to-semi-loop (pt/ps-next ps) in-type (dec-lt lt-depth 2) clear-on-eq))
+          ((or (eq k 'lbrace) (eq k 'hash-lbrace)) (skip-to-semi-loop (skip-balanced ps 'lbrace 'rbrace 0) in-type lt-depth clear-on-eq))
+          ((eq k 'lparen) (skip-to-semi-loop (skip-balanced ps 'lparen 'rparen 0) in-type lt-depth clear-on-eq))
+          ((or (eq k 'lbrack) (eq k 'hash-lbrack)) (skip-to-semi-loop (skip-balanced ps 'lbrack 'rbrack 0) in-type lt-depth clear-on-eq))
+          (t (skip-to-semi-loop (pt/ps-next ps) in-type lt-depth clear-on-eq))))))
 
   ;; Skips tokens until ';' (at lt-depth 0) or top-level '}', resetting type angle tracking on '='.
   (def- skip-to-semi ((ps any)) -> any
