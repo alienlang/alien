@@ -89,7 +89,7 @@ This guide covers the complete syntax, type system, uniqueness and arena model, 
     - [Zero-Copy Borrowed `pmap`](#zero-copy-borrowed-pmap)
     - [`catch-return` Barrier in Concurrent Tasks](#catch-return-barrier-in-concurrent-tasks)
     - [Actor Message-Passing Primitives (`!actors`)](#actor-message-passing-primitives-actors)
-    - [Fault Tolerance & Supervision (`lib/acr_supervisor.aln`)](#fault-tolerance--supervision-libacr_supervisoraln)
+    - [Fault Tolerance & Supervision (`lib/acr_mods/acr_supervisor.aln`)](#fault-tolerance--supervision-libacr_modsacr_supervisoraln)
     - [Non-Blocking Socket & File I/O under ACR](#non-blocking-socket--file-io-under-acr)
     - [Futures & Closures in Actor Messages](#futures--closures-in-actor-messages)
     - [Opt-In M:N Green Actors (ACR: `--acr`)](#opt-in-mn-green-actors-acr---acr)
@@ -2909,7 +2909,7 @@ Every function without capability tags is **pure**. Functions performing side ef
   - **Covers:** Subprocess execution (`sys-exec`, `proc-spawn`, `proc-write`, `proc-read-line`, `proc-wait`)
 - **`!actors`:**
   - **`--caps` Token:** `actors`
-  - **Covers:** OS-thread or ACR (`--acr`) green actors & mailboxes (`spawn`, `pmap`, `self`, `send`, `recv`, `recv-timeout`, `recv-match`, `monitor`, plus `lib/acr_supervisor.aln`)
+  - **Covers:** OS-thread or ACR (`--acr`) green actors & mailboxes (`spawn`, `pmap`, `self`, `send`, `recv`, `recv-timeout`, `recv-match`, `monitor`, plus `lib/acr_mods/acr_supervisor.aln`)
 - **`!jit`:**
   - **`--caps` Token:** `jit`
   - **Covers:** Live W^X JIT and sandboxes (`xa-jit-call`, `xa-jit-sandbox`, `xa-jit-sandbox-stats`, `xa-jit-sandbox-isolated`)
@@ -3295,7 +3295,7 @@ Functions tagged `!actors` spawn and communicate with isolated, share-nothing ac
   - On stock Alien (default), each actor runs on its own Linux `clone` OS thread with a private `2 MiB` nursery (zero global STW GC pauses) and a `2 MiB` stack guarded by a `PROT_NONE` red-zone page (`gs:[504]`, raising `LispError: Stack overflow` rather than `SIGSEGV`; the main thread limit comes from `RLIMIT_STACK`, capped at `1 GiB`).
   - Stock builds also support distributed [`node-listen`](api-reference.md#os-thread-actors--distributed-tcp-nodes) / [`node-connect`](api-reference.md#os-thread-actors--distributed-tcp-nodes) routing to remote PIDs (`make-pid`) over loopback-by-default (`127.0.0.1`) TCP with mandatory `ALIEN_NODE_COOKIE` mutual HMAC-SHA256 authentication and bounded back-pressure (see [Verification & Security](verification-and-security.md#7-authenticated-loopback-tcp-actor-transport-node-listen--node-connect)).
 
-### Fault Tolerance & Supervision ([`lib/acr_supervisor.aln`](../lib/acr_supervisor.aln))
+### Fault Tolerance & Supervision ([`lib/acr_mods/acr_supervisor.aln`](../lib/acr_mods/acr_supervisor.aln))
 
 When compiling with `--acr --lib-dir lib`, import `(import acr_supervisor)` (or `(import acr_supervisor :as sup)`) for Erlang/OTP-style bidirectional links, exit trapping, explicit exit signals, and restart supervisors:
 
@@ -3314,7 +3314,7 @@ When compiling with `--acr --lib-dir lib`, import `(import acr_supervisor)` (or 
 
 Under `--acr`, blocking sockets and filesystem builtins never stall scheduler worker threads:
 
-- **IPv4/IPv6 TCP & UDP ([`lib/acr_net.aln`](../lib/acr_net.aln))**: `(import acr_net)` exposes `acr-tcp-*`, `acr-udp-*`, DNS, and zero-copy `sendfile`/`splice` transfers, backed by an owned 4,096-slot handle table, `MSG_NOSIGNAL`, and per-worker Linux `epoll` shards (with dedicated fallback reactors, opt-in `io_uring` via `ALIEN_ACR_IO_URING=1`, and `kqueue` on Apple targets; dual-arch x86-64 and AArch64).
+- **IPv4/IPv6 TCP & UDP ([`lib/acr_mods/acr_net.aln`](../lib/acr_mods/acr_net.aln))**: `(import acr_net)` exposes `acr-tcp-*`, `acr-udp-*`, DNS, and zero-copy `sendfile`/`splice` transfers, backed by an owned 4,096-slot handle table, `MSG_NOSIGNAL`, and per-worker Linux `epoll` shards (with dedicated fallback reactors, opt-in `io_uring` via `ALIEN_ACR_IO_URING=1`, and `kqueue` on Apple targets; dual-arch x86-64 and AArch64).
 - **Unix domain sockets (`unix-*`)**: All 8 `AF_UNIX` builtins (`unix-listen`, `unix-connect`, `unix-accept`, `unix-read-line`, `unix-read-line-bounded`, `unix-write`, `unix-write-bounded`, `unix-close`) are multiplexed non-blockingly through the same reactor.
 - **Dirty I/O file operations**: `read-file`, `write-file`, `append-file`, `bytes-write-file`, `sys-stat`, `sys-mkdir`, `sys-rename`, and `sys-unlink` park the calling green actor in `ST_WAITING_IO` (state 5) and offload syscalls to a bounded dirty I/O OS thread pool (`ALIEN_ACR_DIRTY_WORKERS`, default 2, range 1..16).
 

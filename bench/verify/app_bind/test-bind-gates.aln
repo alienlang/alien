@@ -43,7 +43,7 @@
 ;; Edit that puts a row in front of the H3 suite.
 (def- h3-row ((row str)) -> (vec str) (vec (acr-list) (h3-head) (cat (h3-head) "  " row "\n")))
 ;; File, anchor and replacement of an edit of H3 that keeps its behavior.
-(def- h3-same () -> str "\"lib/acr_h3.aln\" \"(fx<= ft 9)) (fx= ft 13)\" \"(fx<= ft 9)) (fx= (fx+ ft 0) 13)\"")
+(def- h3-same () -> str "\"lib/acr_mods/acr_h3.aln\" \"(fx<= ft 9)) (fx= ft 13)\" \"(fx<= ft 9)) (fx= (fx+ ft 0) 13)\"")
 ;; Lean text that gives the name in every H3 claim another meaning.
 (def- h3-shadow () -> str "local notation \\\"frameError\\\" => (fun (_ : Int64) (_ _ : Bool) => (0 : Int64))\\n")
 ;; Anchor and replacement of the real fault h3-01.
@@ -74,7 +74,7 @@
     (make-Probe "acr-empty-refutation" (acr "AcrH3FrameExtracted") (list (h3-row (cat "(\"h3-80-same\" " (h3-same) ")"))) (list "h3-80-same: no refutation"))
     (make-Probe "acr-empty-refutation-supervisor" (acr "AcrSupervisorExtracted")
       (list (vec (acr-list) "  (\"sup-02-give-up-early\""
-                 "  (\"sup-80-same\" \"lib/acr_supervisor.aln\" \"(fx> recent-count max-restarts)\" \"(fx<= (fx+ max-restarts 1) recent-count)\")\n  (\"sup-02-give-up-early\""))
+                 "  (\"sup-80-same\" \"lib/acr_mods/acr_supervisor.aln\" \"(fx> recent-count max-restarts)\" \"(fx<= (fx+ max-restarts 1) recent-count)\")\n  (\"sup-02-give-up-early\""))
       (list "sup-80-same: no refutation"))
     (make-Probe "acr-repeated-id" (acr "AcrH3FrameExtracted")
       (list (h3-row (cat "(\"h3-02-accept-truncated\" " (h3-same) " (\"frame_accepted_iff\" \"h 0 false true\"))"))) (list "case ids used twice: h3-02-accept-truncated"))
@@ -113,7 +113,7 @@
       (list "h3-90-tests-reordered: a control needs a proof that it keeps the behavior"))
     (make-Probe "through-circle" (acr "AcrSupervisorExtracted")
       (list (vec (callers) "(root \"sup-prune-ts\"\n    (call \"lib/acr_supervisor.aln\" sup-loop (cons _ (sup-prune-ts restart-ts now window-ns nil))))" "(through \"sup-prune-ts\" \"sup-prune-ts\")"))
-      (list "roots that no pinned caller reaches: sup-prune-ts" "sup-prune-ts is also used in lib/acr_supervisor.aln sup-loop, which no row lists"))
+      (list "roots that no pinned caller reaches: sup-prune-ts" "sup-prune-ts is also used in lib/acr_mods/acr_supervisor.aln sup-loop, which no row lists"))
     (make-Probe "open-parameters" (acr "AcrH2FlowExtracted") (list (vec (callers) "(def _ ((ob H2OutBuf) (cap i64) (rem i64)) -> _" "(def _ _ -> _"))
       (list "outbuf-data-limit: the pattern leaves the order of the parameters open"))
     (make-Probe "bare-pattern" (acr "AcrSupervisorExtracted")
@@ -126,9 +126,9 @@
 (def- source-probes () -> (list Probe)
   (list
     (make-Probe "crdt-merge-inline" (acr-check)
-      (list (vec "lib/acr_crdt.aln" "(let* ((dv (get-or dst k 0)) (mv (fx-max sv dv))) (if (fx= mv dv) dst (put dst k mv)))"
+      (list (vec "lib/acr_mods/acr_crdt.aln" "(let* ((dv (get-or dst k 0)) (mv (fx-max sv dv))) (if (fx= mv dv) dst (put dst k mv)))"
                  "(if (fx< sv (get-or dst k 0)) (put dst k sv) dst)"))
-      (list "[FAIL] AcrCrdtExtracted: acr_crdt/fx-max in lib/acr_crdt.aln merge-i64-step: expected 1 use(s)"))
+      (list "[FAIL] AcrCrdtExtracted: acr_crdt/fx-max in lib/acr_mods/acr_crdt.aln merge-i64-step: expected 1 use(s)"))
     (make-Probe "quic-amplify-inline" (acr-check)
       (list (vec "lib/acr_quic.aln" "(amp-ok-p (qconn-rx-bytes c) (qconn-tx-bytes c) n)"
                  "(and (fx>= n 0) (fx<= (fx-sat-add (imax 0 (qconn-tx-bytes c)) n) (fx-sat-mul-pos 30 (imax 0 (qconn-rx-bytes c)))))"))
@@ -146,10 +146,10 @@
       (list (vec "lib/web/types.aln" "  ;; Verify every byte of a header value" "  (def- header-val-byte-ok-p ((b i64)) -> bool (fx>= b 9))\n\n  ;; Verify every byte of a header value"))
       (list "defined twice: "))
     (make-Probe "acr-second-definition" (acr-check)
-      (list (vec "lib/acr_crdt.aln" "  ;; Largest non-negative 61-bit fixnum" "  (def- fx-max ((a i64) (b i64)) -> i64 a)\n\n  ;; Largest non-negative 61-bit fixnum"))
+      (list (vec "lib/acr_mods/acr_crdt.aln" "  ;; Largest non-negative 61-bit fixnum" "  (def- fx-max ((a i64) (b i64)) -> i64 a)\n\n  ;; Largest non-negative 61-bit fixnum"))
       (list "AcrCrdtExtracted.lean differs from a fresh extraction (rerun with --update) defined twice: fx-max"))
     (make-Probe "acr-second-definition-sliced" (acr-check)
-      (list (vec "lib/acr_h3.aln" "  ;; Test hook: the H3 connection error" "  (def- req-forbidden ((ft i64)) -> bool (fx= ft 13))\n\n  ;; Test hook: the H3 connection error"))
+      (list (vec "lib/acr_mods/acr_h3.aln" "  ;; Test hook: the H3 connection error" "  (def- req-forbidden ((ft i64)) -> bool (fx= ft 13))\n\n  ;; Test hook: the H3 connection error"))
       (list "AcrH3FrameExtracted.lean differs from a fresh extraction (rerun with --update) defined twice: "))
     (make-Probe "caller-not-listed" (acr-check)
       (list (vec (callers) "    (call \"lib/acr_quic_wire.aln\" deadline-after\n      (def _ ((now i64) (tmo i64)) -> _ (fx-sat-add now (fx-sat-mul-pos (imax 0 tmo) 1000000))))\n" ""))
@@ -161,14 +161,14 @@
       (list (vec "examples/alienpic/extra.aln" "" "(import acr_crdt :only (lww-merge LWWRegister) :as c)\n\n(def later ((a c/LWWRegister) (b c/LWWRegister)) -> c/LWWRegister (c/lww-merge b a))\n"))
       (list "acr_crdt/lww-merge is also used in examples/alienpic/extra.aln later, which no row lists"))
     (make-Probe "caller-parameters-swapped" (acr-check)
-      (list (vec "lib/acr_h2_conn.aln" "(def outbuf-data-limit ((ob H2OutBuf) (cap i64) (rem i64)) -> i64" "(def outbuf-data-limit ((ob H2OutBuf) (rem i64) (cap i64)) -> i64"))
-      (list "acr_h2_hpack/batch-room in lib/acr_h2_conn.aln outbuf-data-limit: expected 1 use(s)"))
+      (list (vec "lib/acr_mods/acr_h2_conn.aln" "(def outbuf-data-limit ((ob H2OutBuf) (cap i64) (rem i64)) -> i64" "(def outbuf-data-limit ((ob H2OutBuf) (rem i64) (cap i64)) -> i64"))
+      (list "acr_h2_hpack/batch-room in lib/acr_mods/acr_h2_conn.aln outbuf-data-limit: expected 1 use(s)"))
     (make-Probe "module-macro-changes-slice" (acr-check)
-      (list (vec "lib/acr_h3.aln" "  ;; Frame types never allowed on a request stream"
+      (list (vec "lib/acr_mods/acr_h3.aln" "  ;; Frame types never allowed on a request stream"
                  "  ;; Shadow.\n  (defmacro fx<= (a b) (if (and (eq a 'ft) (equal b 9)) `(not (fx> ,a 8)) `(not (fx> ,a ,b))))\n  ;; Frame types never allowed on a request stream"))
       (list "AcrH3FrameExtracted.lean differs from a fresh extraction (rerun with --update)"))
     (make-Probe "slice-uses-the-module" (acr-check)
-      (list (vec "lib/acr_h3.aln" "(and (fx>= ft 2) (fx<= ft 9)) (fx= ft 13)))" "(and (fx>= ft 2) (fx<= ft 9)) (push-id-p ft)))\n  (def- push-id-p ((ft i64)) -> bool (fx= ft 13))"))
+      (list (vec "lib/acr_mods/acr_h3.aln" "(and (fx>= ft 2) (fx<= ft 9)) (fx= ft 13)))" "(and (fx>= ft 2) (fx<= ft 9)) (push-id-p ft)))\n  (def- push-id-p ((ft i64)) -> bool (fx= ft 13))"))
       (list "the declarations taken from acr_h3.aln also use acr_h3/push-id-p"))
     (make-Probe "copy-not-disclosed" (acr-check) (list (vec "bench/verify/acr/AcrSupervisorProof.lean" "`dsup-prune-ts` and" "its pruning loop and"))
       (list "the proof file does not disclose the copy in dsup-prune-ts"))))
@@ -190,7 +190,7 @@
                       "  simp only [AcrH3FrameExtracted.AlienNative.message_frame_error, GateEdited.AlienNative.message_frame_error, e]\"))")))
       (list "[FAIL] h3-90-tests-reordered INVALID audit" "no proof that the edit keeps AcrH3FrameExtracted.AlienNative.req_forbidden"))
     (make-Probe "edit-lost-in-expansion" (acr "AcrH3FrameExtracted")
-      (list (h3-row "(\"h3-80-comment\" \"lib/acr_h3.aln\" \"PUSH_PROMISE, GOAWAY and MAX_PUSH_ID.\" \"and others.\" (\"frame_accepted_iff\" \"h 13 true true\"))"))
+      (list (h3-row "(\"h3-80-comment\" \"lib/acr_mods/acr_h3.aln\" \"PUSH_PROMISE, GOAWAY and MAX_PUSH_ID.\" \"and others.\" (\"frame_accepted_iff\" \"h 13 true true\"))"))
       (list "[FAIL] h3-80-comment INVALID the edit does not change the extraction" "faults killed 4/5"))
     (make-Probe "bridge-missing" (acr "AcrH3FrameExtracted") (list (vec (h3-proof) (h3-bridge) (cat "/-\n" (h3-bridge)) ) (vec (h3-proof) "\nend AcrH3FrameProof" "-/\n\nend AcrH3FrameProof"))
       (list "clean control" "no compiled representation bridge for message_frame_error"))
@@ -349,7 +349,7 @@
 ;; (_ FILE FUNCTION PATTERN).
 (def- probe-call ((pd Pinned) (idx lc/Index) (root str) (row any) (how i64) (missed i64)) -> i64 (!io !fs !try)
   (if (fx>= how 3) missed
-    (let* ((file (str (nth 1 row))) (fn (str (nth 2 row))) (old (read-file file)) (names (name-forms (sub root (fx+ (s/last-index-of root "/") 1) (len root))))
+    (let* ((file (lc/resolve-path (str (nth 1 row)))) (fn (str (nth 2 row))) (old (read-file file)) (names (name-forms (sub root (fx+ (s/last-index-of root "/") 1) (len root))))
            (_w (write-file file (print-forms (break-def (parse-lisp old) fn names (if (calls-p (nth 3 row) names) how 3)) nil)))
            (seen (pairp (lc/caller-errors (lc/reindex idx file) (Pinned-rows pd) (Pinned-suite pd) (Pinned-source pd) (Pinned-roots pd) (Pinned-proof pd))))
            (_r (write-file file old)))

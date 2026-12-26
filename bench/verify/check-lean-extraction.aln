@@ -590,12 +590,12 @@
             "bench/verify/acr/AcrSupervisorExtracted.lean" "bench/verify/acr/AcrSessionExtracted.lean"
             "bench/verify/acr/AcrHttpLineExtracted.lean" "bench/verify/acr/AcrH3FrameExtracted.lean")
       (append (bind-gate-paths)
-        (list "lib/acr_crdt.aln" "lib/acr_grpc.aln" "lib/acr_grpc_stream.aln" "lib/acr_h2.aln" "lib/acr_h2_conn.aln"
-              "lib/acr_h2_hpack.aln" "lib/acr_h3.aln" "lib/acr_http.aln" "lib/acr_http_client.aln"
-              "lib/acr_http_parse.aln" "lib/acr_http_pool.aln" "lib/acr_otp.aln" "lib/acr_quic.aln"
+        (list "lib/acr_mods/acr_crdt.aln" "lib/acr_mods/acr_grpc.aln" "lib/acr_mods/acr_grpc_stream.aln" "lib/acr_mods/acr_h2.aln" "lib/acr_mods/acr_h2_conn.aln"
+              "lib/acr_mods/acr_h2_hpack.aln" "lib/acr_mods/acr_h3.aln" "lib/acr_mods/acr_http.aln" "lib/acr_mods/acr_http_client.aln"
+              "lib/acr_mods/acr_http_parse.aln" "lib/acr_mods/acr_http_pool.aln" "lib/acr_mods/acr_otp.aln" "lib/acr_quic.aln"
               "lib/acr_quic_cc.aln" "lib/acr_quic_crypto.aln" "lib/acr_quic_tx.aln" "lib/acr_quic_wire.aln"
-              "lib/acr_raft.aln" "lib/acr_raft_store.aln" "lib/acr_raft_wire.aln" "lib/acr_session.aln"
-              "lib/acr_supervisor.aln" "lib/acr_swim.aln" "lib/acr_tls_msg.aln" "lib/acr_ws_wire.aln"
+              "lib/acr_mods/acr_raft.aln" "lib/acr_mods/acr_raft_store.aln" "lib/acr_mods/acr_raft_wire.aln" "lib/acr_mods/acr_session.aln"
+              "lib/acr_mods/acr_supervisor.aln" "lib/acr_mods/acr_swim.aln" "lib/acr_tls_msg.aln" "lib/acr_mods/acr_ws_wire.aln"
               "lib/web/proto.aln" "bench/verify/acr/acr_roots.txt"))
       (list "bench/verify/acr/AcrRaftProof.lean" "bench/verify/acr/AcrH2FlowProof.lean"
             "bench/verify/acr/AcrQuicRulesProof.lean" "bench/verify/acr/AcrCrdtProof.lean"
@@ -609,7 +609,7 @@
                                       "lib/web/client_core.aln" "lib/web/h1.aln" "lib/web/h3_server.aln"
                                       "lib/web/mw.aln" "lib/web/otel.aln" "lib/web/proxy.aln"
                                       "lib/web/static_bundle.aln" "lib/web/upload.aln" "lib/web/webhook.aln"
-                                      "lib/web/ws.aln" "lib/acr_h2_conn.aln" "lib/acr_h3.aln"
+                                      "lib/web/ws.aln" "lib/acr_mods/acr_h2_conn.aln" "lib/acr_mods/acr_h3.aln"
                                       "lib/dw/server_wire.aln"))
       (list "bench/verify/web/WebHeaderGuardProofs.lean")
       "./bench/verify/app_bind/check-app-bind-extraction.aln --suite web-header --update")

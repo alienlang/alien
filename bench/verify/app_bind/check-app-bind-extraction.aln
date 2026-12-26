@@ -128,20 +128,23 @@
                      ((equal text "") (cons nil "alien-lean wrote nothing"))
                      (t (cons t text))))))))))
 
+;; Physical path of a suite's production source, resolved across topic folders under lib/.
+(def- source-path ((su Suite)) -> str !fs-ro (lc/resolve-path (Suite-source su)))
+
 ;; Extract the shipped source and require the checked-in block. Writes it as a module of its own. Returns "" or an error.
 (def- extract-clean ((su Suite) (proof str) (dir str)) -> str (!fs !exec !try)
-  (let ((r (extract su (Suite-source su) "lib" dir)))
+  (let* ((sp (source-path su)) (r (extract su sp "lib" dir)))
     (cond ((not (car r)) (cdr r))
-          ((not (equal (cdr r) (between proof (begin-mark) (end-mark)))) (cat (Suite-proof su) " is stale against " (Suite-source su) " (rerun with --update)"))
+          ((not (equal (cdr r) (between proof (begin-mark) (end-mark)))) (cat (Suite-proof su) " is stale against " sp " (rerun with --update)"))
           ((sh/write-atomic (sh/path-join dir (cat (ext-module) ".lean")) (cdr r) 420) "")
           (t "cannot write the extraction"))))
 
 ;; Copy the library with one edit into a case directory and extract it. Returns "" or an error.
 (def- extract-edited ((su Suite) (c bl/Case) (dir str)) -> str (!fs !exec !try)
-  (let* ((src-dir (sh/dirname (Suite-source su))) (_m (sh/mkdir-p (sh/path-join dir src-dir))) (source (sh/path-join dir (Suite-source su)))
+  (let* ((sp (source-path su)) (src-dir (sh/dirname sp)) (_m (sh/mkdir-p (sh/path-join dir src-dir))) (source (sh/path-join dir sp))
          (cp (sh/exec-cmd (list "/bin/sh" "-c" "cp -R --reflink=auto lib \"$1/\" && cp -R --reflink=auto \"$2/.\" \"$1/$2/\"" "cp" dir src-dir) "")))
     (if (not (fx= (at cp 0) 0)) (cat "copy: " (brief cp))
-      (bind ((ok bool) (text str)) (vm/replace-unique (read-file (Suite-source su)) (bl/Case-needle c) (bl/Case-repl c))
+      (bind ((ok bool) (text str)) (vm/replace-unique (read-file sp) (bl/Case-needle c) (bl/Case-repl c))
         (if (not (and ok (sh/write-atomic source text 420))) "the edit does not match the shipped source exactly once"
           (let ((r (extract su source (sh/path-join dir "lib") dir)))
             (cond ((not (car r)) (cdr r))
@@ -151,19 +154,19 @@
 ;; Complaints about the pinned callers of a suite.
 (def- caller-errors ((su Suite) (proof str)) -> (list str) (!fs-ro !exec !try)
   (let ((rows (parse-lisp (sh/read-file-or "bench/verify/app_bind/live_callers.sexp" ""))))
-    (lc/caller-errors (lc/index-production (list (Suite-module su)) rows) rows (Suite-name su) (Suite-source su) (Suite-roots su) proof)))
+    (lc/caller-errors (lc/index-production (list (Suite-module su)) rows) rows (Suite-name su) (source-path su) (Suite-roots su) proof)))
 
 ;; Compare the checked-in block with a fresh extraction, or rewrite it, and check the live callers.
 (def- check-fresh ((su Suite) (update bool) (dir str)) -> i64 (!io !fs !exec !try)
-  (let* ((r (extract su (Suite-source su) "lib" dir)) (old (sh/read-file-or (Suite-proof su) "")) (new (if (car r) (splice old (cdr r)) ""))
+  (let* ((sp (source-path su)) (r (extract su sp "lib" dir)) (old (sh/read-file-or (Suite-proof su) "")) (new (if (car r) (splice old (cdr r)) ""))
          (bad (bg/print-errors (cat "app-bind " (Suite-name su)) (caller-errors su old) 0)))
     (cond
       ((not (car r)) (fail (cat (Suite-name su) ": " (cdr r))))
       ((equal new "") (fail (cat (Suite-proof su) ": extraction markers are missing or repeated")))
-      ((and (not update) (not (equal new old))) (fail (cat (Suite-proof su) " is stale against " (Suite-source su) " (rerun with --update)")))
+      ((and (not update) (not (equal new old))) (fail (cat (Suite-proof su) " is stale against " sp " (rerun with --update)")))
       ((and update (not (equal new old)) (not (sh/write-atomic (Suite-proof su) new 420))) (fail (cat "cannot write " (Suite-proof su))))
       ((fx> bad 0) 1)
-      (t (print (cat (if (equal new old) "[PASS] " "Updated ") (Suite-proof su) " matches a fresh extraction of " (Suite-source su)
+      (t (print (cat (if (equal new old) "[PASS] " "Updated ") (Suite-proof su) " matches a fresh extraction of " sp
                      " and its pinned callers use the roots"))
          0))))
 
@@ -194,7 +197,7 @@
     (bg/make-Bound (cat "app-bind " (Suite-name su)) (proof-ns su) (ext-module) (proof-ns su) body
       (cat "import AlienPrelude\nimport AlienTypedPrelude\nimport " (ext-module) "\n" (between proof (end-mark) (support-mark)))
       (between proof (support-mark) (claims-mark)) "" "claim" (bl/public-theorems body)
-      (read-cases (parse-lisp (sh/read-file-or (Suite-mutants su) "")) (Suite-source su) nil) (bl/open-bridges ext) (bl/open-loops ext))))
+      (read-cases (parse-lisp (sh/read-file-or (Suite-mutants su) "")) (source-path su) nil) (bl/open-bridges ext) (bl/open-loops ext))))
 
 ;; ---- Native tests ----
 

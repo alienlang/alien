@@ -51,8 +51,8 @@
   (let ((r (sh/exec-timeout 300 nil argv "")))
     (if (fx= (at r 0) 0) "" (cat "rc=" (str (at r 0)) ": " (s/trunc (s/trim (cat (at r 1) (at r 2))) 600 "...")))))
 
-;; Path of a source field.
-(def- source-path ((su Suite)) -> str (nth 0 (s/split-str (Suite-source su) "#")))
+;; Path of a source field, resolved across topic folders under lib/.
+(def- source-path ((su Suite)) -> str !fs-ro (lc/resolve-path (nth 0 (s/split-str (Suite-source su) "#"))))
 ;; Declaration names of a source field, or nil for a whole module.
 (def- source-decls ((su Suite)) -> (list str)
   (let ((f (s/split-str (Suite-source su) "#"))) (if (null (cdr f)) nil (s/split-ws (nth 1 f)))))
@@ -140,18 +140,18 @@
 ;; Put the shipped source and the edited file into the case directory, where module lookup finds them before lib/, and
 ;; extract them. Returns "" or an error.
 (def- extract-edited ((su Suite) (c bl/Case) (dir str)) -> str (!fs !exec !try)
-  (let* ((src (sh/read-file-or (bl/Case-file c) "")) (parts (s/split-str src (bl/Case-needle c)))
+  (let* ((cf (lc/resolve-path (bl/Case-file c))) (src (sh/read-file-or cf "")) (parts (s/split-str src (bl/Case-needle c)))
          (main (sh/path-join dir (sh/basename (source-path su)))))
-    (if (not (fx= (len parts) 2)) (cat "the anchor occurs " (str (fx- (len parts) 1)) " times in " (bl/Case-file c))
+    (if (not (fx= (len parts) 2)) (cat "the anchor occurs " (str (fx- (len parts) 1)) " times in " cf)
       (progn
         (write-file main (read-file (source-path su)))
-        (write-file (sh/path-join dir (sh/basename (bl/Case-file c))) (string-join parts (bl/Case-repl c)))
+        (write-file (sh/path-join dir (sh/basename cf)) (string-join parts (bl/Case-repl c)))
         (extract su main (sh/path-join dir (cat (Suite-module su) ".lean")))))))
 
 ;; ---- Freshness and callers ----
 
 ;; Modules of the roots of all suites.
-(def- all-modules ((sus (list Suite)) (acc (list str))) -> (list str)
+(def- all-modules ((sus (list Suite)) (acc (list str))) -> (list str) !fs-ro
   (if (null sus) acc (all-modules (cdr sus) (lc/root-modules (s/split-str (Suite-roots (car sus)) ",") (source-path (car sus)) acc))))
 ;; Production files that may use a root of any suite.
 (def- index-all ((sus (list Suite)) (callers any)) -> lc/Index (!fs-ro !exec !try) (lc/index-production (all-modules sus nil) callers))

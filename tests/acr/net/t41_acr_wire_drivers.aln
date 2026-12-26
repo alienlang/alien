@@ -1,6 +1,6 @@
 ;;; tests/acr/net/t41_acr_wire_drivers.aln -- End-to-end wire-level tests for
-;;; lib/acr_redis.aln (RESP3 + pooled TCP client), lib/acr_pg.aln (Postgres v3.0 + MD5 + TCP client),
-;;; and lib/acr_proto.aln (Protobuf v3 + gRPC 5-byte framing), including in-process ACR TCP mock servers
+;;; lib/acr_mods/acr_redis.aln (RESP3 + pooled TCP client), lib/acr_mods/acr_pg.aln (Postgres v3.0 + MD5 + TCP client),
+;;; and lib/acr_mods/acr_proto.aln (Protobuf v3 + gRPC 5-byte framing), including in-process ACR TCP mock servers
 ;;; and malformed-input security fuzzing under --strict-types.
 
 (import acr_net :as net)

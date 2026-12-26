@@ -1,6 +1,6 @@
 ;;; tests/acr/net/http/t_w12b_http_varied_rss.aln
 ;;; Wave 12B regressions (run under --acr at -O1 and -O2, W=1 and W=4, and under qemu-aarch64):
-;;;   1. Keep-alive heads that change one field value of the previous head (lib/acr_http_parse.aln
+;;;   1. Keep-alive heads that change one field value of the previous head (lib/acr_mods/acr_http_parse.aln
 ;;;      repeat-http-request): varied request IDs of varying length, outer OWS, obs-text, memo switches between
 ;;;      fields, duplicate fields, name case changes, framing fields (Host, Connection), pipelining, heads above
 ;;;      the reuse limit, and strict rejection of control bytes, all with no byte of one request leaking into the

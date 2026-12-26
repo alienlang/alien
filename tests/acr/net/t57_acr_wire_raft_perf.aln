@@ -1,5 +1,5 @@
 ;;; tests/acr/net/t57_acr_wire_raft_perf.aln -- Correctness & throughput benchmark for
-;;; lib/acr_proto.aln, lib/acr_redis.aln, lib/acr_pg.aln, and lib/acr_raft.aln.
+;;; lib/acr_mods/acr_proto.aln, lib/acr_mods/acr_redis.aln, lib/acr_mods/acr_pg.aln, and lib/acr_mods/acr_raft.aln.
 ;;; Exercises:
 ;;;   1. 50,000 Protobuf v3 message encode+decode cycles (varint, sint64, fixed32/64, string, nested, packed repeated)
 ;;;   2. 20,000 RESP3 command + aggregate encode+decode and pipelined batch cycles

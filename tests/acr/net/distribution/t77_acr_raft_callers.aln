@@ -1,5 +1,5 @@
 ;;; tests/acr/net/distribution/t77_acr_raft_callers.aln -- Raft commit, quorum and lease decisions seen through the public API
-;;; The decision rules of lib/acr_raft_wire.aln are proved, but a caller can still pass them the wrong value or drop
+;;; The decision rules of lib/acr_mods/acr_raft_wire.aln are proved, but a caller can still pass them the wrong value or drop
 ;;; their answer. Each check fails when one such caller is broken. Expected values come from the Raft paper and thesis:
 ;;;   1. A leader commits the largest N that a majority of voters hold and whose entry is from the current term, also
 ;;;      when the reply that completes the majority names a higher index (Figure 2, Section 5.4.2). Checked against a

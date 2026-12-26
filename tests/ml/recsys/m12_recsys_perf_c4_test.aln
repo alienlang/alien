@@ -1,7 +1,7 @@
 ;;; tests/ml/recsys/m12_recsys_perf_c4_test.aln -- RecSys Perf Cycle 4 (BP-Perf4) regression & interleaved benchmark
 ;;;
 ;;; Verifies:
-;;;   Gate 1: lib/acr_http.aln amortized pool sweep with exact idle expiry on checkout, stats,
+;;;   Gate 1: lib/acr_mods/acr_http.aln amortized pool sweep with exact idle expiry on checkout, stats,
 ;;;           full-origin checkin reclaim, and high-concurrency (> 200 msg) reuse under --strict-types.
 ;;;   Gate 2: QGEMM q8_vnni bit-exact parity (scalar 1T == AVX-512 1T == AVX-512 4T) across DLRM shapes,
 ;;;           K-blocked (> 512) shapes, odd tails, mixed zero rows with negative scales (+0.0f bit check),
@@ -117,7 +117,7 @@
     "cpu"))
 
 ;; ---------------------------------------------------------------------------
-;; Gate 1: lib/acr_http.aln Amortized Pool Sweep & Exact Expiry Semantics
+;; Gate 1: lib/acr_mods/acr_http.aln Amortized Pool Sweep & Exact Expiry Semantics
 ;; ---------------------------------------------------------------------------
 
 ;; Returns source of the ACR HTTP pool expiry, checkin-reclaim & concurrency probe (--strict-types).
@@ -284,7 +284,7 @@
   (let* ((ldir (sh/path-join tmpdir "pool_lib"))
          (_mk (sh/exec-cmd (list "mkdir" "-p" ldir) ""))
          (_cp (sh/exec-cmd (list "sh" "-c" "cp -R lib/. \"\$1\"" "--" ldir) ""))
-         (src (read-file "lib/acr_http.aln"))
+         (src (read-file "lib/acr_mods/acr_http.aln"))
          (needle "          HttpPoolCmd\n")
          (repl (cat "          HttpPoolCmd\n"
                     "          HttpPoolCheckout\n"
@@ -293,8 +293,8 @@
                     "          HttpPoolReply\n"
                     "          HttpPoolSocket\n"))
          (pos (string-find src needle 0)))
-    (assert-true "found HttpPoolCmd export in lib/acr_http.aln" (fx>= pos 0))
-    (write-file (sh/path-join ldir "acr_http.aln")
+    (assert-true "found HttpPoolCmd export in lib/acr_mods/acr_http.aln" (fx>= pos 0))
+    (write-file (sh/path-join ldir "acr_mods/acr_http.aln")
                 (cat (sub src 0 pos) repl (sub src (fx+ pos (len needle)) (len src))))
     ldir))
 

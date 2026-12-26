@@ -103,7 +103,7 @@ Mutable object graphs make live code replacement tricky because closures, hidden
   migrates live values structurally by field name without resetting mounted views. Any verification error
   leaves the previous valid code and state untouched and surfaces a non-destructive dev HUD overlay.
 - **Honest trade-off:** That determinism comes directly from a restricted programming model. Because `State` cannot hold closures, reference-counted service handles, or arbitrary mutable singletons, developers must model stateful resources explicitly as data IDs and side-effect commands rather than capturing objects directly in view closures.
-- **Same model on the server:** Alien applies the same explicit-state hot-reload discipline to tail-recursive server actors in [`lib/acr_reload.aln`](../lib/acr_reload.aln) (see the [ACR Concurrency Guide](acr.md)).
+- **Same model on the server:** Alien applies the same explicit-state hot-reload discipline to tail-recursive server actors in [`lib/acr_mods/acr_reload.aln`](../lib/acr_mods/acr_reload.aln) (see the [ACR Concurrency Guide](acr.md)).
 
 ---
 

@@ -9,7 +9,7 @@
 # AlienWeb: Pure-Alien Web, Live Views & Typed RPC Server for ACR and AlienDB (`web`)
 
 - **Status**: Draft v2.4 (unanimously approved).
-- **Scope**: opt-in extension (`lib/web/`, `lib/acr_huff.aln`, `tests/web/`, `bench/web/`, `bench/verify/web/`, `docs/designs/web/alien-web-design.md`) plus isolated Phase 0 prerequisites (`lib/acr_h3.aln` QPACK Huffman, `--acr` `--caps` / `--check-contracts`).
+- **Scope**: opt-in extension (`lib/web/`, `lib/acr_mods/acr_huff.aln`, `tests/web/`, `bench/web/`, `bench/verify/web/`, `docs/designs/web/alien-web-design.md`) plus isolated Phase 0 prerequisites (`lib/acr_mods/acr_h3.aln` QPACK Huffman, `--acr` `--caps` / `--check-contracts`).
 - **Core Alien Impact**: zero bytes added to default non-ACR builds unless imported.
 
 ## 1. Motivation, Goals & Non-Goals
@@ -26,11 +26,11 @@ AlienWeb (`web`) is a 100% pure `.aln` web, XSS-safe HTML, live-view, and typed 
 ## 2. System Architecture
 
 - **2.1 Pure Core vs. Impure ACR Shell & Entropy/Time Injection:** parsing, routing, middleware, HTML, live-view reducers, `ALNR` v1 / `ABV1` codecs, and OpenAPI live in `--caps none --strict-types` modules; the `--acr` shell injects `ReqEnv` (`now-unix`, `now-ms`, `csprng-nonce-32` from `getrandom`/`/dev/urandom`).
-- **2.2 Modular Ownership & Repo Coordination:** `lib/acr_http.aln` is untouched; the H1/H2/TLS-split frontend lives in `lib/web/`; RFC 7541 Appendix B Huffman lives in `lib/acr_huff.aln` so `acr_h2`/`acr_h3` never depend on `lib/web/`.
+- **2.2 Modular Ownership & Repo Coordination:** `lib/acr_mods/acr_http.aln` is untouched; the H1/H2/TLS-split frontend lives in `lib/web/`; RFC 7541 Appendix B Huffman lives in `lib/acr_mods/acr_huff.aln` so `acr_h2`/`acr_h3` never depend on `lib/web/`.
 
 ## 3. ACR Protocol Architecture
 
-- **3.1 Session-Typed Protocols (`lib/acr_session.aln`):** 6 verified `acr_session/Protocol` automata (`proto-rpc-unary`, `proto-rpc-server-stream`, `proto-rpc-client-stream`, `proto-rpc-bidi`, `proto-live-session`, `proto-data-txn` / `proto-data-stream`) modeled in `bench/verify/web/AlienWebSafety.lean`.
+- **3.1 Session-Typed Protocols (`lib/acr_mods/acr_session.aln`):** 6 verified `acr_session/Protocol` automata (`proto-rpc-unary`, `proto-rpc-server-stream`, `proto-rpc-client-stream`, `proto-rpc-bidi`, `proto-live-session`, `proto-data-txn` / `proto-data-stream`) modeled in `bench/verify/web/AlienWebSafety.lean`.
   - Buffered H1.1 runs inline (0 extra actors, 0 `BoundedChan`); H2 / `ALNR` v1 streams use connection-owned `StreamQueue` credit queues (default window `8` items when `<= 16`, up to `64` with explicit bounds).
 - **3.2 Supervision, Admission Control, Hot Reload & Admin Control Plane:**
   - `:isolated t` and streaming/live handlers run in monitored child actors (`rt_acr_actor_catch`); inline H1.1 uses `xa-try`. Pre-commit crashes return `500`/`INTERNAL`; post-commit crashes hard-close TCP (never a forged chunked EOF), send H2 `RST_STREAM`, or `ALNR` `RESP_ERR(FIN)`.
@@ -43,7 +43,7 @@ AlienWeb (`web`) is a 100% pure `.aln` web, XSS-safe HTML, live-view, and typed 
   - Early return: H1.1 keeps alive only if the framed body drained cleanly, else `Connection: close`; H2 `RST_STREAM(NO_ERROR)`; H3 `STOP_SENDING(H3_NO_ERROR)`; `ALNR` v1 `DRAINING_EARLY` (zero credits, `GOAWAY` on excess). `WebReq` uses slice-backed `HeaderView` (no per-header HAMT allocs).
 - **4.2 Single-Owner TLS 1.3 Split, Socket Lifetime & ALPN Dispatch (`tls_split.aln`, `h2_srv.aln`):** `tls-split-consume` splits a `TLSConnection` into `TlsReadHalf` (read keys/seq only; cannot emit records or reuse write nonces) and `TlsWriteHalf` (sole serializer of `AppData`, `KeyUpdate`, alerts, `close_notify`); neither closes `fd`; `ConnSupervisor` calls `net/acr-tcp-close(fd)` and releases `budget_token` exactly once after both halves exit (`DOWN`).
   - ALPN `"h2"` -> `h2_srv.aln` (gRPC, HTTP-encapsulated `ALNR` v1, router); `"http/1.1"` -> keep-alive H1.1, RFC 6455 WS upgrade (strict `Origin` allowlist, drains decrypted `TlsReadHalf` bytes), WHATWG-sanitized SSE.
-- **4.3 Phase 0 Prerequisites (Concrete & Honest):** (1) shared RFC 7541 Appendix B Huffman in `lib/acr_huff.aln` + `lib/acr_h3.aln` QPACK strict padding and `max_field_section_size` budget; (2) `--acr` support for `--caps` (`io,net,actors,fs-ro,fs,try` profiles forbidding `exec`/`jit`/`ffi`) and `--check-contracts` in `src/acr/xa_acr_pass.aln` (x64 & AArch64); (3) `SO_REUSEPORT` multi-acceptor TLS 1.3 + 1-RTT stateless AEAD session tickets (M1).
+- **4.3 Phase 0 Prerequisites (Concrete & Honest):** (1) shared RFC 7541 Appendix B Huffman in `lib/acr_mods/acr_huff.aln` + `lib/acr_mods/acr_h3.aln` QPACK strict padding and `max_field_section_size` budget; (2) `--acr` support for `--caps` (`io,net,actors,fs-ro,fs,try` profiles forbidding `exec`/`jit`/`ffi`) and `--check-contracts` in `src/acr/xa_acr_pass.aln` (x64 & AArch64); (3) `SO_REUSEPORT` multi-acceptor TLS 1.3 + 1-RTT stateless AEAD session tickets (M1).
 - **4.4 Coordinated Admission Budgets, Deadlines & Normative Framing Rules:**
   - 4,096-slot socket budget: `web_max_fds (2048) + reserved_db_cluster_dns_fds (1024) <= 3840` (`>= 256` headroom); inflight `256 MiB` global, `4 MiB` per conn; `max_streams_per_conn = 64` (`128` max); `512 KiB` stream window.
   - Absolute deadlines: header `5 s`, idle `30 s`, buffered body `30 s`, unary `15 s`, streaming `:max-stream-ms 300 s`, `:idle-timeout-ms 30 s`; token bucket on H2/ALNR `RST_STREAM`/`CANCEL`/`PING` (Rapid Reset); `CONTINUATION` and header-block caps.
@@ -76,7 +76,7 @@ AlienWeb (`web`) is a 100% pure `.aln` web, XSS-safe HTML, live-view, and typed 
 
 - **7.1 Service Declaration Macro (`lib/web/rpc_dsl.aln`):** `(defservice ...)` + `(defmsg ...)` generate hygienic typed codecs and projections; `:authority :read | :write` supplies minted `DbReadCap` / `DbWriteCap` after `AuthzCheck`.
 - **7.2 Transport-by-Streaming-Kind Support Matrix:** in-process and raw multiplexed `ALNR` v1 (M1): unary, server, client, bidi streams; HTTP-encapsulated `ALNR` v1 and JSON-over-HTTP + OpenAPI 3.1 (M1): unary, server-stream; gRPC (Protobuf v3): unary and server-stream M1, client/bidi M2 (`h2_srv.aln`); JSON-RPC 2.0 and GraphQL (M1): unary / query+mutation (subscriptions M2); `wasm32-web` (M2): unary (`fetch`) and server/client/bidi (WS).
-- **7.3 Canonical Status Codes (Exact gRPC 0..16 Parity!):** 1:1 with `lib/acr_grpc.aln`: `0 OK (200)`, `1 CANCELLED (408)`, `2 UNKNOWN (500)`, `3 INVALID_ARGUMENT (400)`, `4 DEADLINE_EXCEEDED (504)`, `5 NOT_FOUND (404)`, `6 ALREADY_EXISTS (409)`, `7 PERMISSION_DENIED (403)`, `8 RESOURCE_EXHAUSTED (429/503)`.
+- **7.3 Canonical Status Codes (Exact gRPC 0..16 Parity!):** 1:1 with `lib/acr_mods/acr_grpc.aln`: `0 OK (200)`, `1 CANCELLED (408)`, `2 UNKNOWN (500)`, `3 INVALID_ARGUMENT (400)`, `4 DEADLINE_EXCEEDED (504)`, `5 NOT_FOUND (404)`, `6 ALREADY_EXISTS (409)`, `7 PERMISSION_DENIED (403)`, `8 RESOURCE_EXHAUSTED (429/503)`.
   - `9 FAILED_PRECONDITION (412)`, `10 ABORTED (409)`, `11 OUT_OF_RANGE (400)`, `12 UNIMPLEMENTED (501)`, `13 INTERNAL (500)`, `14 UNAVAILABLE (503)`, `15 DATA_LOSS (500)`, `16 UNAUTHENTICATED (401)`, plus `ALNR` `17 SCHEMA_MISMATCH (412, projects to gRPC 9)`.
 
 ### 7.4 Complete `ALNR` v1 Interoperable Wire Spec & Bounded `ABV1` Codec (`aln_rpc.aln`)
@@ -143,7 +143,7 @@ AlienWeb (`web`) is a 100% pure `.aln` web, XSS-safe HTML, live-view, and typed 
 ## 11. Modular File Layout (Wave R0 Compliant), OSS Hygiene & Phased Delivery
 
 - **Caps:** every `lib/**/*.aln <= 2,000` LOC (target `300-850`), functions `<= 150` LOC, zero new `size_ratchet.sexp` waivers, zero em dashes/tables, `STRICT_IP_HITS = 0`.
-- **27 `lib/web/*.aln` modules + `lib/acr_huff.aln`:** pure (`--caps none`) `acr_huff`, `web/{types,proto,router,mw,auth,oidc,html,sse,ws,upload,static_bundle,otel,openapi,aln_rpc,rpc_dsl,live}`; `--acr` `web/{tls_split,server,h3_server,unified,proxy,rpc_net,live_acr,dev_host,dev_reload,data}`; `wasm32-web` `web/wasm_rpc.aln` + `wasm_bridge.mjs`.
+- **27 `lib/web/*.aln` modules + `lib/acr_mods/acr_huff.aln`:** pure (`--caps none`) `acr_huff`, `web/{types,proto,router,mw,auth,oidc,html,sse,ws,upload,static_bundle,otel,openapi,aln_rpc,rpc_dsl,live}`; `--acr` `web/{tls_split,server,h3_server,unified,proxy,rpc_net,live_acr,dev_host,dev_reload,data}`; `wasm32-web` `web/wasm_rpc.aln` + `wasm_bridge.mjs`.
 - **Milestones:** **M0** Phase 0 prereqs (`acr_huff`, `--acr --caps/--check-contracts`, pure core, `HtmlEscapeSafety`); **M1** unified H1/H2/TLS/WS/SSE/ALNR/gRPC server (`AlpnTlsSafety`, `AlnrStreamSafety`, `WebSessionProto`, W1-W3/W6-W7); **M2** SSR, live views, gRPC client/bidi, `wasm32-web` (`LiveCdcFreshness`, W4-W5); **M3** `LeaseAuthority`, DST, `ReaderFenceLease`, W8.
 
 ## Higher-Level Application Layer: AlienMVC (`mvc`)

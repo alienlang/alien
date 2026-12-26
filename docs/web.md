@@ -370,9 +370,9 @@ To exercise the policies in isolation, run the [pure web suite](../tests/web/pur
 
 ## Native TLS 1.3 and HTTP/2
 
-[`web.tls_split`](../lib/web/tls_split.aln) advertises `h2` and `http/1.1` via ALPN and routes both to the same `WebReq` and `WebResp` handler. HTTP/2 uses the [ACR HPACK implementation](../lib/acr_h2_hpack.aln) with RFC 7541 Huffman coding.
+[`web.tls_split`](../lib/web/tls_split.aln) advertises `h2` and `http/1.1` via ALPN and routes both to the same `WebReq` and `WebResp` handler. HTTP/2 uses the [ACR HPACK implementation](../lib/acr_mods/acr_h2_hpack.aln) with RFC 7541 Huffman coding.
 
-The standalone [`acr_huff`](../lib/acr_huff.aln) codec implements the same Huffman codebook and is independently exercised by the web tests.
+The standalone [`acr_huff`](../lib/acr_mods/acr_huff.aln) codec implements the same Huffman codebook and is independently exercised by the web tests.
 
 The TLS entry point here is for buffered requests and responses, not a promise of every streaming mode in the design. Use `Content-Length` for HTTPS HTTP/1.1 uploads; chunked uploads are not implemented on that frontend.
 
@@ -414,7 +414,7 @@ Both should return `Hello over TLS`; check that the second status line says `HTT
 
 ## HTTP/3 over QUIC
 
-[`web.h3_server`](../lib/web/h3_server.aln) serves the same `WebHandler` over RFC 9114 HTTP/3 (ALPN `h3`) on the pure-Alien [`acr_quic`](../lib/acr_quic.aln) and [`acr_h3`](../lib/acr_h3.aln) transports.
+[`web.h3_server`](../lib/web/h3_server.aln) serves the same `WebHandler` over RFC 9114 HTTP/3 (ALPN `h3`) on the pure-Alien [`acr_quic`](../lib/acr_quic.aln) and [`acr_h3`](../lib/acr_mods/acr_h3.aln) transports.
 
 Start from `h3-default-cfg` (loopback host, ephemeral port, fresh Ed25519 identity, 64 connections x 100 streams, 30 s idle timeout, the default body limit, `Alt-Svc` `ma=86400`, security headers with the default CSP) and adjust it with the `h3servercfg-with-*` setters; `h3-validate-cfg` checks every bound. Save as `h3-demo.aln`:
 
@@ -538,7 +538,7 @@ Limits today and test coverage:
 - **0-RTT, connection cap & oversized bodies:** `acr_quic` does not implement 0-RTT, so every request arrives as 1-RTT data and the replay gate applies to forwarded `Early-Data` fields.
   - `max-conns` bounds in-flight handler calls rather than QUIC connections, and bodies far above the limit are reset with `H3_EXCESSIVE_LOAD` instead of answered with `413`.
 - **Test client & suite:** the client helpers (`h3-client-connect` with a raw Ed25519 key pin, `h3-client-req`, `h3-client-get`, `h3-client-close`) are for tests and benchmarks. The [HTTP/3 suite](../tests/web/server/h3_server_test.aln) covers small-frame streaming and live loopback requests, including 24 multiplexed streams with a crashing sibling.
-- **Frame budget:** only empty DATA and ignored extension frames count toward the 8,192-frame limit; nonempty DATA remains subject to byte caps. [`acr-h3-request-cap-result`](../lib/acr_h3.aln) reports `Err 'frame-budget` separately and cancels only the affected stream (the optional-response client API returns `nil` on failure).
+- **Frame budget:** only empty DATA and ignored extension frames count toward the 8,192-frame limit; nonempty DATA remains subject to byte caps. [`acr-h3-request-cap-result`](../lib/acr_mods/acr_h3.aln) reports `Err 'frame-budget` separately and cancels only the affected stream (the optional-response client API returns `nil` on failure).
   - With dynamic QPACK, interim response, final response, and trailer field sections decode under the request deadline; a parse cut short reports `Err 'timeout'`.
 
 ## Production Batteries: Auth, Uploads and Observability
@@ -753,7 +753,7 @@ The third call is denied because the bucket of capacity 2 is empty at the same t
 
 ## Resilient Outbound HTTP/1.1+TLS Client
 
-[`web.client_core`](../lib/web/client_core.aln) (pure, `--caps none --strict-types` and `wasm32`) and [`web.client`](../lib/web/client.aln) (`--acr --strict-types`, over [`acr_http_pool`](../lib/acr_http_pool.aln) `http-pool-request-pinned-ex`) provide a bounded, SSRF-hardened outbound HTTP/1.1 and HTTPS client with zero `monitor` registrations:
+[`web.client_core`](../lib/web/client_core.aln) (pure, `--caps none --strict-types` and `wasm32`) and [`web.client`](../lib/web/client.aln) (`--acr --strict-types`, over [`acr_http_pool`](../lib/acr_mods/acr_http_pool.aln) `http-pool-request-pinned-ex`) provide a bounded, SSRF-hardened outbound HTTP/1.1 and HTTPS client with zero `monitor` registrations:
 
 - **Defaults (`client-cfg-default`, `client-cfg-validate`):**
   - **Transport & timeouts:** HTTPS port 443 only, up to 5 redirects, 2 retries (200 ms to 10 s capped jitter), and a 30 s absolute request deadline.

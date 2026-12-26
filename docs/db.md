@@ -481,7 +481,7 @@ Additional opt-in layers add distributed AQL and joins (`acr_dist_aql_{alnr,push
 
 ### Real Multi-Process TCP Raft (`db.acr_raft_tcp`)
 
-[`acr_raft_tcp.aln`](../lib/db/acr_raft_tcp.aln) runs each Raft replica in an independent OS process over loopback `127.0.0.1` TCP sockets ([`lib/acr_net.aln`](../lib/acr_net.aln)) with:
+[`acr_raft_tcp.aln`](../lib/db/acr_raft_tcp.aln) runs each Raft replica in an independent OS process over loopback `127.0.0.1` TCP sockets ([`lib/acr_mods/acr_net.aln`](../lib/acr_mods/acr_net.aln)) with:
 - Length-prefixed CRC32C-framed RPCs (`<= 4 MiB`), monotonic deadlines, and fail-closed `fdatasync` persistence of `raft_meta.bin` (`term`, `voted_for`, `applied_idx`) and `raft_log.bin` before granting votes or acknowledging `AppendEntries`.
 - Content-CRC32C-verified `SnapReq` snapshot installation and Raft Section 6.4 ReadIndex linearizable reads.
 - Tested end-to-end in [`tests/db/distributed/raft_tcp_test.aln`](../tests/db/distributed/raft_tcp_test.aln) with real `SIGKILL` (`kill -9`) leader termination (**~327 ms** failover election, **~78 ms** restarted-leader catch-up to byte-identical CRC32C state).

@@ -386,7 +386,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   uses a clean-room checked-codec methodology inspired by [anthropics/rattle](https://github.com/anthropics/rattle).
 
 - **API change:** `ets-size`, `ets-expire-now`, `ets-i64-size` and `ets-i64-expire-now` in
-  [`acr_ets`](../lib/acr_ets.aln) now return `(? i64)`: `nil` when a shard is unavailable, never a
+  [`acr_ets`](../lib/acr_mods/acr_ets.aln) now return `(? i64)`: `nil` when a shard is unavailable, never a
   partial count. Compare results with `equal`, not `fx=`. ETS tables also survive overloaded clients,
   and killing an actor blocked in `force` or on a socket now ends it promptly.
 

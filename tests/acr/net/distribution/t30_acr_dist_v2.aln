@@ -8,7 +8,7 @@
 ;;;   e) Watcher exit cleans up remote watch (4200 short-lived watchers > 4096 per-peer quota!)
 ;;;   f) Cross-peer & wrong-pid forged MON_DOWN + inbound MON_DOWN + cross-conn forged DEMON_REQ
 ;;;      all rejected without removing real monitors; reconnect-after-disconnect preserves fresh monitor
-;;;   g) lib/acr_cluster.aln (--strict-types clean) named registry across 2 nodes + TLS 1.3 pinned RPC
+;;;   g) lib/acr_mods/acr_cluster.aln (--strict-types clean) named registry across 2 nodes + TLS 1.3 pinned RPC
 ;;;      (including handler exception, reply timeout, and >4 MiB frame socket-cleanup verification)
 ;;;   h) W=1 fairness ticker running concurrently throughout
 

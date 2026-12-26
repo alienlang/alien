@@ -150,7 +150,7 @@
   ;; 3. Canonical RPC Status Codes (Exact gRPC 0..16 Parity + 17 SCHEMA_MISMATCH)
   ;; ---------------------------------------------------------------------------
 
-  ;; Canonical status codes aligned 1:1 with lib/acr_grpc.aln (0..16) plus ALNR extension 17.
+  ;; Canonical status codes aligned 1:1 with lib/acr_mods/acr_grpc.aln (0..16) plus ALNR extension 17.
   (def RPC-OK () -> i64 0)
   (def RPC-CANCELLED () -> i64 1)
   (def RPC-UNKNOWN () -> i64 2)

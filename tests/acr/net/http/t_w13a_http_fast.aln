@@ -1,6 +1,6 @@
 ;;; tests/acr/net/http/t_w13a_http_fast.aln
 ;;; Wave 13A regressions (run under --acr --strict-types at -O1 and -O2, W=1 and W=4, and under qemu-aarch64):
-;;;   1. Keep-alive response reuse by object identity (lib/acr_http.aln serve-keep-alive): a handler returning the
+;;;   1. Keep-alive response reuse by object identity (lib/acr_mods/acr_http.aln serve-keep-alive): a handler returning the
 ;;;      same response object, alternating objects, HEAD and GET on one connection, 404s and a closing request.
 ;;;   2. Legacy (untyped) routes through the allocation-free adapter: a constant normalized response, a map with
 ;;;      an extra key and a map without headers, so normalization still runs whenever the shape differs.

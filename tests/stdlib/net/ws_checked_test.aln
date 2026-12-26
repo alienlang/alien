@@ -1,6 +1,6 @@
 ;;; tests/stdlib/net/ws_checked_test.aln -- Pure conformance, hostile-wire rejection, Wasm32 stack safety,
 ;;; and 3-way differential parity suite for lib/ws_checked.aln against lib/websocket.aln and
-;;; lib/acr_ws_wire.aln (`--caps none --strict-types`).
+;;; lib/acr_mods/acr_ws_wire.aln (`--caps none --strict-types`).
 ;;; Clean-room checked-wire pattern inspired by anthropics/rattle
 ;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
 

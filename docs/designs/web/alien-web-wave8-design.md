@@ -46,7 +46,7 @@ Pure cores compile under `--caps none --strict-types` and `--target wasm32 --out
   5. `lib/mvc/schema.aln`: `<n>-changeset-update-only`, `<n>-pk-auto-p`.
   6. `lib/deflate.aln`: `deflate-compress-chunk` (`DeflateChunk`, 0..7 carried bits).
   7. `lib/web/compress_req.aln`, `lib/web/compress_static.aln`, `lib/web/static_bundle.aln`: opt-in `br` decoding, verified `br` variants, manifest gzip sidecar variants.
-  8. `lib/acr_http_{pool,client,parse}.aln`: `http-pool-request-pinned-ex` (absolute deadline, cumulative wire head cap, raw header list, typed `HttpPoolErr`).
+  8. `lib/acr_mods/acr_http_{pool,client,parse}.aln`: `http-pool-request-pinned-ex` (absolute deadline, cumulative wire head cap, raw header list, typed `HttpPoolErr`).
   9. `lib/mvc/prod.aln`: `mvc-serve-prod-wrapped` for unified-host Track D/admin apps.
   10. `bench/verify/{rv_pins,run_verify}.aln`, `Makefile`, `tests/{web,mvc}/run_*`, docs.
 
@@ -187,7 +187,7 @@ Verifies wasm32 builds of all 13 pure modules, the acyclic DAG, `web.compress` e
 - **9.1 File Map and Budgets:** every new/modified `lib/**/*.aln` file stays `<= 2,000` LOC (0 ratchet entries).
   - Track C: `lib/mvc/{live_core,live_diff,stream_live,live_registry,live}.aln`, `lib/mvc/stream.aln` (`<= 1,200`), `lib/mvc/types.aln`, `lib/mvc/router.aln`, `lib/web/alien_live.js` (`<= 4,096` B).
   - Track D: `lib/mvc/{auth_cbor,auth_core,auth_mfa_core,auth_oidc,auth_flows,admin_core,admin}.aln`, `lib/mvc/{model,repo_fast,schema,prod}.aln`, `lib/db/{store,btree}.aln`, `lib/web/alien_passkey.js` (`<= 2,048` B).
-  - Track E: `lib/web/{client_core,client,compress_stream,compress_stream_io}.aln`, `lib/{brotli,brotli_huff,brotli_dict,brotli_xform,inflate_stream}.aln`, `lib/deflate.aln`, `lib/web/{compress_req,compress_static,static_bundle}.aln`, `lib/acr_http_{pool,client,parse}.aln`, `tools/scripts/gen-brotli-dict.aln`.
+  - Track E: `lib/web/{client_core,client,compress_stream,compress_stream_io}.aln`, `lib/{brotli,brotli_huff,brotli_dict,brotli_xform,inflate_stream}.aln`, `lib/deflate.aln`, `lib/web/{compress_req,compress_static,static_bundle}.aln`, `lib/acr_mods/acr_http_{pool,client,parse}.aln`, `tools/scripts/gen-brotli-dict.aln`.
   - Verification: `bench/verify/web/AlienWebWave8Safety.{lean,pins}`, `tests/web/w8_vectors.sexp`, `tools/scripts/gen-w8-vectors.aln`, `bench/verify/{rv_pins,run_verify}.aln`.
 - **9.2 Phases:** W8.0 static gates, `BootCell` / live-ns spike (`S-8`), `http-pool-request-pinned-ex` spike (`S-5`), `verify-wave8` harness; W8.1 (Track C) AlienLive + `W8-M1`; W8.2 (Track E) `web.client`, Brotli, streaming + `W8-M4`/`W8-M5`; W8.3 (Track D part 1) passkeys, TOTP/recovery, OIDC, rotation + `W8-M2`; W8.4 (Track D part 2) `defadmin`, `SubIndexRangeAfter` + `W8-M3`; W8.5 `make verify-wave8`, `make test-web`, `make test-mvc`, hostile fuzzing, doc sync.
 

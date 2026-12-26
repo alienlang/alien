@@ -1,8 +1,8 @@
 ;;; tests/acr/net/http/t_bug_m4_acr_concurrency.aln -- Permanent regressions for 4 ACR concurrency/protocol bugs:
-;;; 1. lib/acr_http.aln sanitize-hdr-str swapped bytes-find-byte args (CRLF injection / response splitting).
-;;; 2. lib/acr_http.aln read-chunked-loop fixnum wraparound bypassing max-body check.
+;;; 1. lib/acr_mods/acr_http.aln sanitize-hdr-str swapped bytes-find-byte args (CRLF injection / response splitting).
+;;; 2. lib/acr_mods/acr_http.aln read-chunked-loop fixnum wraparound bypassing max-body check.
 ;;; 3. src/acr/xa_acr_reactor.aln close-vs-wait permanent deadlock & stale-handle ABA reuse on TCP/UDP sockets.
-;;; 4. lib/acr_net.aln acr-dns-query-server dropping valid responses from non-canonical IPv6 server literals.
+;;; 4. lib/acr_mods/acr_net.aln acr-dns-query-server dropping valid responses from non-canonical IPv6 server literals.
 
 (import acr_http :as http)
 (import acr_net :as net)

@@ -614,7 +614,7 @@ build/alien --acr --file actors.aln --run main
 
 For massive concurrency (hundreds to 100k+ live actors), pass `--acr` (zero overhead on default stock builds):
 
-- **Supervision & networking**: supervision trees ([`lib/acr_supervisor.aln`](../lib/acr_supervisor.aln)) and non-blocking TCP/UDP/Unix/DNS networking ([`lib/acr_net.aln`](../lib/acr_net.aln)).
+- **Supervision & networking**: supervision trees ([`lib/acr_mods/acr_supervisor.aln`](../lib/acr_mods/acr_supervisor.aln)) and non-blocking TCP/UDP/Unix/DNS networking ([`lib/acr_mods/acr_net.aln`](../lib/acr_mods/acr_net.aln)).
   - Pure-Alien protocol & distributed libraries: HTTP/1.1/2/3, TLS 1.3, QUIC, WebSocket, gRPC, Raft, CRDTs, SWIM, OTP/ETS (see [ACR Reference](acr.md)).
 - **Guides & benchmarks**: see the **[Concurrency Guide](concurrency-guide.md)** for guidance on picking pure fork-join, stock OS threads, or ACR, and the [6-language concurrency benchmarks](benchmarks.md#4-concurrency-comparison---acr-6-languages).
 

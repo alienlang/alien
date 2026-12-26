@@ -4,12 +4,12 @@
 ;;;   ring [N] [M]            N green actors in a ring, M revolutions (default 1000 100)
 ;;;   fanout [N]              N simultaneously live actors held at barrier, sum 1..N (default 50000)
 ;;;   churn [N] [batch]       N batched spawn + reply + monitor-exit cycles (default 10000 64)
-;;;   http_server [port]      HTTP/1.1 keep-alive server via lib/acr_http.aln (default 0)
+;;;   http_server [port]      HTTP/1.1 keep-alive server via lib/acr_mods/acr_http.aln (default 0)
 
 (import acr_http :as http)
 
 ;; Only the entry point is public, so the tree shaker drops every library export this program never reaches (the
-;; HTTPS, TLS, client and pool code of lib/acr_http.aln), as the C and Rust servers link only what they call.
+;; HTTPS, TLS, client and pool code of lib/acr_mods/acr_http.aln), as the C and Rust servers link only what they call.
 (export xa-cli-main)
 
 ;; Abort with a clear diagnostic when cond-ok is false.

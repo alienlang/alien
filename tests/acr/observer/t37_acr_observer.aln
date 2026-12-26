@@ -1,4 +1,4 @@
-;;; tests/acr/observer/t37_acr_observer.aln -- Comprehensive test suite for lib/acr_observer.aln
+;;; tests/acr/observer/t37_acr_observer.aln -- Comprehensive test suite for lib/acr_mods/acr_observer.aln
 ;;; Verifies pure-Alien actor registry, automatic :DOWN crash/exit detection, supervisor topology,
 ;;; bounded ring-buffer cap, JSON & HTML XSS escaping, live HTTP dashboard & JSON APIs,
 ;;; live WebSocket push stream, fail-closed :allow-kill default, opt-in :allow-kill, and clean stop.

@@ -1,11 +1,11 @@
 ;;; tests/acr/lifecycle/t_hunt_acr_w3.aln -- Wave-4 adversarial bug hunt and stress suite for the Wave 3 ACR modules.
 ;;; Regressions for the bugs this hunt found:
-;;;   1. lib/acr_reload.aln did not compose: any program that also held an escaping effectful closure
-;;;      (lib/acr_grpc.aln does, as does a plain `(fn ... !io)` callback table) failed to compile with
+;;;   1. lib/acr_mods/acr_reload.aln did not compose: any program that also held an escaping effectful closure
+;;;      (lib/acr_mods/acr_grpc.aln does, as does a plain `(fn ... !io)` callback table) failed to compile with
 ;;;      "Capability error in acr_reload/run-work: dynamic closure call requires !dyn". This file imports
 ;;;      acr_reload together with acr_grpc and keeps such a closure, so it only builds with the fix, and it
 ;;;      serves gRPC calls from a hot-upgraded reload server while the upgrade is in flight.
-;;;   2. lib/acr_grpc.aln grpc-format-timeout wrapped to a negative "...S" value near the fixnum limit and
+;;;   2. lib/acr_mods/acr_grpc.aln grpc-format-timeout wrapped to a negative "...S" value near the fixnum limit and
 ;;;      emitted "-5m" for negative input; both are malformed grpc-timeout headers.
 ;;; Stress and edge coverage: deterministic fuzzing of XAO7/XAO1 validation, percent/Base64 codecs and the
 ;;; cpulist parser; reload lease expiry and concurrent calls across a swap; QoS burst=1 and cap boundaries,

@@ -18,10 +18,16 @@
 ;;; another deliberate rewrite can pass. Those are the business of the native tests of the callers.
 
 (module live_callers
+  (import devtools.mod_path :as mp)
   (import str :as s)
   (import sh :as sh)
   (import bind_lint :as bl)
-  (export Index root-modules index-production reindex caller-errors duplicate-defs)
+  (export Index resolve-path root-modules index-production reindex caller-errors duplicate-defs)
+
+  ;; Resolve a repository path across topic folders: a lib/ Alien source is located under lib/ by the shared
+  ;; library rules, returning its flat path when absent so callers fail closed, and raising on refusal/ambiguity.
+  (def resolve-path ((p str)) -> str !fs-ro
+    (if (and (s/starts-with p "lib/") (mp/alien-source-p p)) (mp/locate "." (mp/flat-path p)) p))
 
   ;; Name that a definition form introduces, or "".
   (def- def-name ((f any)) -> str
@@ -132,16 +138,17 @@
     (if (null paths) acc
       (let ((txt (sh/read-file-or (car paths) "")))
         (index-files (cdr paths) mods named (if (or (has named (car paths)) (holds-any-p txt mods)) (put acc (car paths) (scopes-of (parse-lisp txt) nil nil)) acc)))))
-  ;; Strings of a form, added to a set.
-  (def- strings ((x any) (acc (map str bool))) -> (map str bool)
-    (cond ((pairp x) (strings (cdr x) (strings (car x) acc))) ((stringp x) (put acc x t)) (t acc)))
+  ;; Strings of a form, added to a set (resolving lib/ sources across topic folders).
+  (def- strings ((x any) (acc (map str bool))) -> (map str bool) !fs-ro
+    (cond ((pairp x) (strings (cdr x) (strings (car x) acc))) ((stringp x) (put acc (resolve-path x) t)) (t acc)))
   ;; Every production file that may use a proved function or that a row names, read once per run. mods lists the modules of
   ;; the roots, and forms are the rows.
   (def index-production ((mods (list str)) (forms any)) -> Index (!fs-ro !exec !try)
     (let ((r (sh/exec-cmd (list "/bin/sh" "-c" "find lib examples -name '*.aln' -type f | sort") "")))
       (if (fx= (at r 0) 0) (index-files (s/split-ws (at r 1)) mods (strings forms (map)) (map)) (map))))
   ;; Read one file again.
-  (def reindex ((idx Index) (path str)) -> Index (!fs-ro !try) (put idx path (scopes-of (parse-lisp (sh/read-file-or path "")) nil nil)))
+  (def reindex ((idx Index) (path str)) -> Index (!fs-ro !try)
+    (let ((p (resolve-path path))) (put idx p (scopes-of (parse-lisp (sh/read-file-or p "")) nil nil))))
 
   ;; ---- Names ----
 
@@ -180,15 +187,17 @@
   ;; What the rows of a suite pin, indexed once: how often each (subject FILE FUNCTION PATTERN) occurs, and the patterns by
   ;; subject, file and function.
   (struct Pins (rows (map str i64)) (sites (map str (list any))))
+  ;; Normalize a (FILE FUNCTION PATTERN) row by resolving its library path to the current on-disk layout.
+  (def- norm-row ((row any)) -> any !fs-ro (cons (resolve-path (str (nth 0 row))) (cdr row)))
   ;; Add one row (FILE FUNCTION PATTERN) of a subject.
-  (def- pin ((ps Pins) (what str) (row any)) -> Pins
-    (let ((k (cat what " " (format-sexp row))) (u (use-key what row)))
-      (make-Pins (put (Pins-rows ps) k (fx+ (get-or (Pins-rows ps) k 0) 1)) (put (Pins-sites ps) u (cons (nth 2 row) (get-or (Pins-sites ps) u nil))))))
+  (def- pin ((ps Pins) (what str) (row any)) -> Pins !fs-ro
+    (let* ((r (norm-row row)) (k (cat what " " (format-sexp r))) (u (use-key what r)))
+      (make-Pins (put (Pins-rows ps) k (fx+ (get-or (Pins-rows ps) k 0) 1)) (put (Pins-sites ps) u (cons (nth 2 r) (get-or (Pins-sites ps) u nil))))))
   ;; Add the calls of a root. Malformed rows are reported later.
-  (def- pin-calls ((ps Pins) (root str) (calls any)) -> Pins
+  (def- pin-calls ((ps Pins) (root str) (calls any)) -> Pins !fs-ro
     (if (not (pairp calls)) ps (pin-calls (if (and (pairp (car calls)) (fx= (len (car calls)) 4)) (pin ps root (cdr (car calls))) ps) root (cdr calls))))
   ;; Pins of all rows of a suite.
-  (def- pins-of ((rows any) (ps Pins)) -> Pins
+  (def- pins-of ((rows any) (ps Pins)) -> Pins !fs-ro
     (if (not (pairp rows)) ps
       (let* ((r (car rows)) (k (str (car r))))
         (pins-of (cdr rows)
@@ -206,8 +215,8 @@
 
   ;; Complaint about one (FILE FUNCTION PATTERN) row of a subject, or "". names are the ways to refer to the function that the
   ;; pattern has to use. nil means that the row is a copy, which uses none.
-  (def- site-error ((idx Index) (ps Pins) (what str) (row any) (names (fn (Scope) (list str)))) -> str
-    (let* ((file (str (nth 0 row))) (fn (str (nth 1 row))) (pat (nth 2 row)) (ds (defs-in (get-or idx file nil) fn nil))
+  (def- site-error ((idx Index) (ps Pins) (what str) (row0 any) (names (fn (Scope) (list str)))) -> str !fs-ro
+    (let* ((row (norm-row row0)) (file (str (nth 0 row))) (fn (str (nth 1 row))) (pat (nth 2 row)) (ds (defs-in (get-or idx file nil) fn nil))
            (where (cat what " in " file " " fn ": ")) (want (get-or (Pins-rows ps) (cat what " " (format-sexp row)) 0)))
       (cond
         ((null (get-or idx file nil)) (cat where "the file does not exist"))
@@ -230,7 +239,7 @@
     (if (null pats) n (pinned-mentions (cdr pats) names (mentions (car pats) names n))))
 
   ;; Complaints about the calls of one root.
-  (def- call-errors ((idx Index) (ps Pins) (root str) (home str) (rows any) (acc (list str))) -> (list str)
+  (def- call-errors ((idx Index) (ps Pins) (root str) (home str) (rows any) (acc (list str))) -> (list str) !fs-ro
     (if (not (pairp rows)) acc
       (let ((r (car rows)))
         (call-errors idx ps root home (cdr rows)
@@ -316,7 +325,7 @@
   (def- lean-name ((root str)) -> str (s/replace-all (s/replace-all (s/replace-all root "/" "_") "-" "_") "." "_"))
 
   ;; Complaints about the rows of a suite. claims is the text of its statements.
-  (def- row-errors ((idx Index) (ps Pins) (rows any) (source str) (home str) (roots (map str bool)) (proof str) (claims str) (acc (list str))) -> (list str)
+  (def- row-errors ((idx Index) (ps Pins) (rows any) (source str) (home str) (roots (map str bool)) (proof str) (claims str) (acc (list str))) -> (list str) !fs-ro
     (if (not (pairp rows)) acc
       (let* ((r (car rows)) (k (str (car r))) (nm (str (cadr r))))
         (row-errors idx ps (cdr rows) source home roots proof claims
@@ -353,11 +362,11 @@
   ;; Complaints about the pinned callers of a suite. idx comes from index-production, roots lists every extracted root as the
   ;; extraction names it, source is the module that defines the unqualified ones, and proof is the text that has to disclose
   ;; the copies.
-  (def caller-errors ((idx Index) (forms any) (suite str) (source str) (roots (list str)) (proof str)) -> (list str)
+  (def caller-errors ((idx Index) (forms any) (suite str) (source0 str) (roots (list str)) (proof str)) -> (list str) !fs-ro
     (cond
       ((not (pairp forms)) (list (cat suite ": no pinned callers")))
-      ((not (equal (str (car (car forms))) suite)) (caller-errors idx (cdr forms) suite source roots proof))
-      (t (let* ((rows (cdr (car forms))) (ps (pins-of rows (make-Pins (map) (map)))) (scs (get-or idx source nil)) (home (if (null scs) "" (Scope-name (car scs))))
+      ((not (equal (str (car (car forms))) suite)) (caller-errors idx (cdr forms) suite source0 roots proof))
+      (t (let* ((source (resolve-path source0)) (rows (cdr (car forms))) (ps (pins-of rows (make-Pins (map) (map)))) (scs (get-or idx source nil)) (home (if (null scs) "" (Scope-name (car scs))))
                 (set (plain-set roots (map))) (kinds (list "root" "through" "helper")) (named (row-names rows kinds nil)) (helpers (plain-set (row-names rows (list "helper") nil) (map)))
                 (files (cons "" (map-keys idx))))
            (append (reverse (row-errors idx ps rows source home set proof (statements proof (bl/public-theorems proof) "") nil))

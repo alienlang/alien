@@ -1,7 +1,7 @@
 ;;; lib/web/h3_server.aln -- AlienWeb HTTP/3 (RFC 9114) server over pure-Alien QUIC (ALPN "h3")
 ;;; Compile with: build/alien --acr --strict-types --lib-dir lib ...
 ;;; Wires the AlienWeb stack (web.types WebReq/WebResp, web.router, web.mw security headers,
-;;; web.html SafeHtml) onto lib/acr_h3.aln + lib/acr_quic.aln (Ed25519 raw-key TLS 1.3 style handshake).
+;;; web.html SafeHtml) onto lib/acr_mods/acr_h3.aln + lib/acr_quic.aln (Ed25519 raw-key TLS 1.3 style handshake).
 ;;; Guarantees (all fail closed):
 ;;;   - RFC 9114 request fields: lowercase token names, no connection-specific fields, TE only "trailers",
 ;;;     no CR/LF/NUL/CTL in values, pseudo-headers unique, known and first (400 on violation).

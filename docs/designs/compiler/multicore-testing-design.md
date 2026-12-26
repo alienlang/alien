@@ -151,10 +151,10 @@ Target modules: [`src/acr/xa_acr_runtime_sched.aln`](../../../src/acr/xa_acr_run
 [`src/acr/xa_acr_dirty_io_pool.aln`](../../../src/acr/xa_acr_dirty_io_pool.aln),
 [`src/acr/xa_acr_reactor_core.aln`](../../../src/acr/xa_acr_reactor_core.aln),
 [`src/acr/xa_acr_reactor_uring.aln`](../../../src/acr/xa_acr_reactor_uring.aln),
-[`lib/acr_ets.aln`](../../../lib/acr_ets.aln),
-[`lib/acr_supervisor.aln`](../../../lib/acr_supervisor.aln),
-[`lib/acr_reload.aln`](../../../lib/acr_reload.aln),
-[`lib/acr_cluster.aln`](../../../lib/acr_cluster.aln).
+[`lib/acr_mods/acr_ets.aln`](../../../lib/acr_mods/acr_ets.aln),
+[`lib/acr_mods/acr_supervisor.aln`](../../../lib/acr_mods/acr_supervisor.aln),
+[`lib/acr_mods/acr_reload.aln`](../../../lib/acr_mods/acr_reload.aln),
+[`lib/acr_mods/acr_cluster.aln`](../../../lib/acr_mods/acr_cluster.aln).
 
 - **Split Chase-Lev Deque and Remote Inbox Stealing (`[existing]` `t09`, `t72`; `[extend]` W1/W3):**
   - Real structures: fixed 256-slot Split Chase-Lev deque (`CL_TOP` +127936, `CL_SPLIT` +128000,
@@ -208,19 +208,19 @@ Target modules: [`src/acr/xa_acr_runtime_sched.aln`](../../../src/acr/xa_acr_run
     - Local monitors (`xa_acr_links.aln`): simultaneous bidirectional `link`/`unlink` + crash
       (AB-BA lock-order check), `monitor` vs exit race (`DOWN` or `noproc`), `ALIEN_ACR_TEST_HOOKS=1`
       (`test_mon_fail`, `lid_seed` ID wraparound).
-    - Remote monitors (`lib/acr_cluster.aln`, `t30_acr_dist_v2.aln`): reference-bearing monitors;
+    - Remote monitors (`lib/acr_mods/acr_cluster.aln`, `t30_acr_dist_v2.aln`): reference-bearing monitors;
       successful `demonitor` MUST suppress subsequent notification, while an exit winning the
       race delivers at most ONE notification; connection loss delivers `:noconnection` (verifying
       exact ref, PID, connection generation, and reconnect/stale-notice suppression).
-  - Supervision (`lib/acr_supervisor.aln`): `one-for-one`, `one-for-all`, and `rest-for-one`
+  - Supervision (`lib/acr_mods/acr_supervisor.aln`): `one-for-one`, `one-for-all`, and `rest-for-one`
     crash storms hitting max-restart intensity under active multi-worker traffic.
   - Invariant: zero deadlocks, zero double-DOWN deliveries, zero leaked monitor nodes, and clean
     supervisor shutdown on intensity trips without orphaned actors.
 - **ETS Shards, Timers, and Versioned Behavior Reload (`[existing]` `t33`, `t45`; `[extend]`
   W1/W2):**
   - Real structures: `EtsTable` (string keys) and `EtsI64Table` (packed `i64` keys) implemented
-    as actor-owned sharded open-addressed hash tables (`lib/acr_ets.aln`), paired with an affine
-    single-owner 5-level TTL wheel (`lib/acr_ets_wheel.aln`); `lib/acr_reload.aln` provides
+    as actor-owned sharded open-addressed hash tables (`lib/acr_mods/acr_ets.aln`), paired with an affine
+    single-owner 5-level TTL wheel (`lib/acr_mods/acr_ets_wheel.aln`); `lib/acr_mods/acr_reload.aln` provides
     actor-level GenServer versioned behavior migration with XAO1/XAO7 validation, FIFO call
     queuing, and rollback (building on `t33_acr_otp_ets_wss.aln` and `t45_acr_hot_reload.aln`).
   - Edge cases: concurrent multi-client rehash, tombstone churn, TTL expiry racing with
@@ -343,8 +343,8 @@ Target modules: [`src/air/rt/xa_air_rt_w2_par_pool.aln`](../../../src/air/rt/xa_
 ### 3.4 AlienWeb and AlienOS (`uk_web`, HTTP/1.1, HTTP/2, QUIC, VirtIO-Net, SPSC)
 
 Target modules: [`lib/web/h1.aln`](../../../lib/web/h1.aln),
-[`lib/acr_http.aln`](../../../lib/acr_http.aln),
-[`lib/acr_h2.aln`](../../../lib/acr_h2.aln),
+[`lib/acr_mods/acr_http.aln`](../../../lib/acr_mods/acr_http.aln),
+[`lib/acr_mods/acr_h2.aln`](../../../lib/acr_mods/acr_h2.aln),
 [`lib/acr_quic.aln`](../../../lib/acr_quic.aln),
 [`bench/alien_os/uk_web/uk_wire_probe.aln`](../../../bench/alien_os/uk_web/uk_wire_probe.aln),
 [`tests/os/run_os_uk_web_test.aln`](../../../tests/os/run_os_uk_web_test.aln),
@@ -373,7 +373,7 @@ Target modules: [`lib/web/h1.aln`](../../../lib/web/h1.aln),
     (`lib/web/h1.aln:702,847,1096-1099,1164-1182,1676,1814-1826`). Illegal outcomes: truncated
     committed body followed by clean FIN, unexplained drop of an admitted request, pipeline
     reordering, or leaked slot/FD.
-  - **HTTP/2 (`lib/acr_h2.aln:1656-1678`):** stream-local `RST_STREAM` terminates only the
+  - **HTTP/2 (`lib/acr_mods/acr_h2.aln:1656-1678`):** stream-local `RST_STREAM` terminates only the
     target stream; `GOAWAY(last-sid)` fails streams `> last-sid` and queued requests and forbids
     new streams while preserving completion eligibility for active streams `<= last-sid`, with
     exact per-request terminal delivery, connection-level (`sid == 0`) vs stream-level
