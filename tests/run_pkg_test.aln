@@ -3948,6 +3948,19 @@
       (ra run-modes "webauth_jwks --strict-types --caps none" "tests/crypto/webauth_jwks_test.aln" strict "WEBAUTH_JWKS_ALL_PASSED" all)
       (rat run-crypto-suite-a64 "webauth_jwks" "tests/crypto/webauth_jwks_test.aln" "WEBAUTH_JWKS_ALL_PASSED")))))
 
+;; Section http1: zero-caps compile check of http1, pure RFC 9110/9112 + Wave-8C suites, heap bounds, and http1_checked.
+(def- http1-section-row () (!io !fs !exec !dyn)
+  (sec "http1" '((rat run-pdf-compiles ("http.http1"))
+    (ra run-modes "http1 --strict-types --caps none" "tests/stdlib/net/http1_test.aln" strict "ALL_TESTS_PASSED" all)
+    (rat run-pure-a64 "http1" "tests/stdlib/net/http1_test.aln")
+    (ra run-modes "http1_w8c --strict-types --caps none" "tests/stdlib/net/http1/http1_w8c_test.aln" strict "ALL_TESTS_PASSED" all)
+    (rat run-pure-a64 "http1_w8c" "tests/stdlib/net/http1/http1_w8c_test.aln")
+    (rat run-pure-wasm32-compact "http1_w8c" "tests/stdlib/net/http1/http1_w8c_test.aln")
+    (rat run-peak-live-cases "http1_mem" "tests/stdlib/net/http1_mem_test.aln" ("--strict-types" "--caps" "fs-ro")
+      ("h1-chunk-1" "h1-chunk-16-trailers" (pair "h1-fmt-trailers" (mem 16777216 402653184 163840))) "H1_MEM_OK" (mem 100663296 402653184 163840)
+      (o1 o2))
+    (rat run-checked-codec "http1_checked" "tests/stdlib/net/http1_checked_test.aln" "HTTP1_CHECKED_OK ALL_TESTS_PASSED"))))
+
 ;; Section rows, part 3 of 12, in `all` execution order (see section-table).
 (def- section-rows-3 () (!io !fs !exec !dyn)
   (list
@@ -4037,16 +4050,7 @@
         "(import devtools.semver :as sv)\n(def bad ((v sv/SemVer)) -> sv/SemVer (put v 1 -1))\n(def main () -> i64 0)\n"
         "put cannot mutate or forge struct/ADT value of type devtools.semver/semver")
       (rat run-pure-a64 "semver" "tests/stdlib/text/semver_test.aln")))
-    ;; Section http1: zero-caps compile check of http1, its pure RFC 9110/9112 suite in every mode and on AArch64,
-    ;; the 8 MB tiny-chunk encoder heap bound (each tests/stdlib/net/http1_mem_test.aln case in its own process), and http1_checked
-    ;; conformance across -O1/-O2/GC64K, -O2 --fail-on-opt-fallback, AArch64, and Wasm32 compact.
-    (sec "http1" '((rat run-pdf-compiles ("http.http1"))
-      (ra run-modes "http1 --strict-types --caps none" "tests/stdlib/net/http1_test.aln" strict "ALL_TESTS_PASSED" all)
-      (rat run-pure-a64 "http1" "tests/stdlib/net/http1_test.aln")
-      (rat run-peak-live-cases "http1_mem" "tests/stdlib/net/http1_mem_test.aln" ("--strict-types" "--caps" "fs-ro")
-        ("h1-chunk-1" "h1-chunk-16-trailers" (pair "h1-fmt-trailers" (mem 16777216 402653184 163840))) "H1_MEM_OK" (mem 100663296 402653184 163840)
-        (o1 o2))
-      (rat run-checked-codec "http1_checked" "tests/stdlib/net/http1_checked_test.aln" "HTTP1_CHECKED_OK ALL_TESTS_PASSED")))
+    (http1-section-row)
     ;; Section base64: standalone RFC 4648 Base64/Base64url codec across all optimization and GC modes.
     (sec "base64" '((rat run-pdf-compiles ("base64"))
       (ra run-modes "base64 --strict-types --caps none" "tests/stdlib/codec/base64_test.aln" strict "ALL_TESTS_PASSED" all)

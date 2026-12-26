@@ -1,0 +1,455 @@
+;;; tests/stdlib/net/http1/http1_w8c_test.aln -- Wave-8C soundness, SWAR carry, bounds, parity, and O(1) stack suite for http.http1 / http.http1_lex
+;;; Compile with: ./build/alien --lib-dir lib --caps none --strict-types -O2 --file tests/stdlib/net/http1/http1_w8c_test.aln
+
+(import http.http1 :as http)
+(import http.http1_lex :as h1x)
+(import result :as res)
+
+;; Appends a failure label if ok is nil; returns updated (pass-count . failures).
+(def- ck ((label str) (ok bool) (tl (pair i64 (list str)))) -> (pair i64 (list str))
+  (cons (fx+ (car tl) 1) (if ok (cdr tl) (cons label (cdr tl)))))
+
+;; Repeats byte b n times into a fresh string.
+(def- rep-b ((b i64) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-b b (fx- n 1) (strbuf-push-byte! sb b))))
+
+;; Repeats string s n times into a fresh string.
+(def- rep-s ((s str) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0) (strbuf-to-str sb) (rep-s s (fx- n 1) (strbuf-push-str! sb s))))
+
+;; Oracle for RFC 9110 tchar byte classification.
+(def- oracle-tchar? ((b i64)) -> bool
+  (or (and (fx>= b 48) (fx<= b 57))
+      (and (fx>= b 65) (fx<= b 90))
+      (and (fx>= b 97) (fx<= b 122))
+      (fx= b 33) (fx= b 35) (fx= b 36) (fx= b 37) (fx= b 38) (fx= b 39) (fx= b 42)
+      (fx= b 43) (fx= b 45) (fx= b 46) (fx= b 94) (fx= b 95) (fx= b 96) (fx= b 124) (fx= b 126)))
+
+;; Oracle for RFC 9112 request-target byte (VCHAR except '#').
+(def- oracle-vchar? ((b i64)) -> bool
+  (and (fx>= b 33) (fx<= b 126) (not (fx= b 35))))
+
+;; Oracle for RFC 9110 field-byte (HTAB, printable ASCII, obs-text).
+(def- oracle-field? ((b i64)) -> bool
+  (or (fx= b 9) (and (fx>= b 32) (fx<= b 126)) (fx>= b 128)))
+
+;; Oracle for RFC 6265 cookie-octet.
+(def- oracle-cookie? ((b i64)) -> bool
+  (and (fx>= b 33) (fx<= b 126)
+       (not (fx= b 34)) (not (fx= b 44)) (not (fx= b 59)) (not (fx= b 92))))
+
+;; Exhaustive 256-byte SWAR check across 1B, 4..7B, 8..16B, and 17..24B spans.
+(def- swar-256-ok? ((b i64)) -> bool
+  (if (fx>= b 256)
+    t
+    (let* ((sb (bytes-byte b))
+           (s4 (cat "ab" sb "cd"))
+           (s8 (cat "abc" sb "defg"))
+           (s17 (cat "abcdefgh" sb "ijklmnop"))
+           (ot (oracle-tchar? b))
+           (ov (oracle-vchar? b))
+           (of (oracle-field? b))
+           (oc (oracle-cookie? b))
+           (oasc (and (fx>= b 32) (fx<= b 126)))
+           (oqd (and oasc (not (fx= b 34)) (not (fx= b 92)))))
+      (if (and (eq (h1x/all-tchar-loop sb 0 1) ot)
+               (eq (h1x/all-tchar-loop s4 0 5) ot)
+               (eq (h1x/all-tchar-loop s8 0 8) ot)
+               (eq (h1x/all-tchar-loop s17 0 17) ot)
+               (eq (h1x/all-vchar-loop sb 0 1) ov)
+               (eq (h1x/all-vchar-loop s4 0 5) ov)
+               (eq (h1x/all-vchar-loop s8 0 8) ov)
+               (eq (h1x/all-vchar-loop s17 0 17) ov)
+               (eq (h1x/all-field-bytes-loop sb 0 1) of)
+               (eq (h1x/all-field-bytes-loop s4 0 5) of)
+               (eq (h1x/all-field-bytes-loop s8 0 8) of)
+               (eq (h1x/all-field-bytes-loop s17 0 17) of)
+               (eq (h1x/all-cookie-octets-loop sb 0 1) oc)
+               (eq (h1x/all-cookie-octets-loop s4 0 5) oc)
+               (eq (h1x/all-cookie-octets-loop s8 0 8) oc)
+               (eq (h1x/all-cookie-octets-loop s17 0 17) oc)
+               (fx= (h1x/scan-ascii-field s17 0 17) (if oasc 17 8))
+               (fx= (h1x/scan-vchars s17 0 17) (if ov 17 8))
+               (fx= (h1x/scan-tchars s17 0 17) (if ot 17 8))
+               (fx= (h1x/scan-qdtext-ascii s17 0 17) (if oqd 17 8)))
+        (swar-256-ok? (fx+ b 1))
+        nil))))
+
+;; Tests carry-inducing adjacent byte pairs (b0, b1) inside an 8B SWAR lane boundary.
+(def- swar-carry-inner? ((b0 i64) (j i64) (cs (vec i64)) (nc i64)) -> bool
+  (if (fx>= j nc)
+    t
+    (let* ((b1 (vec-ref cs j))
+           (s (cat "AAAA" (bytes-byte b0) (bytes-byte b1) "BBBBCCCC"))
+           (exp-t (and (oracle-tchar? b0) (oracle-tchar? b1)))
+           (exp-v (and (oracle-vchar? b0) (oracle-vchar? b1)))
+           (exp-f (and (oracle-field? b0) (oracle-field? b1)))
+           (exp-c (and (oracle-cookie? b0) (oracle-cookie? b1))))
+      (if (and (eq (h1x/all-tchar-loop s 0 14) exp-t)
+               (eq (h1x/all-vchar-loop s 0 14) exp-v)
+               (eq (h1x/all-field-bytes-loop s 0 14) exp-f)
+               (eq (h1x/all-cookie-octets-loop s 0 14) exp-c))
+        (swar-carry-inner? b0 (fx+ j 1) cs nc)
+        nil))))
+
+;; Outer loop across carry-critical bytes for all SWAR classifiers.
+(def- swar-carry-ok? ((i i64) (cs (vec i64)) (nc i64)) -> bool
+  (cond
+    ((fx>= i nc) t)
+    ((swar-carry-inner? (vec-ref cs i) 0 cs nc)
+     (swar-carry-ok? (fx+ i 1) cs nc))
+    (t nil)))
+
+;; Verifies SWAR case-insensitive comparison does not confuse non-letter bit-5 pairs (e.g. '@' vs '`', '[' vs '{').
+(def- ieq-exact-ok? ((b i64)) -> bool
+  (if (fx>= b 256)
+    t
+    (let* ((b2 (fxxor b 32))
+           (a (cat "header-" (bytes-byte b) "-tail0123"))
+           (c (cat "HEADER-" (bytes-byte b2) "-TAIL0123"))
+           (is-letter (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122)))))
+      (if (eq (h1x/ascii-ieq? a c) is-letter)
+        (ieq-exact-ok? (fx+ b 1))
+        nil))))
+
+;; Tests direct-export negative, reversed, and oversized caller bounds on http.http1_lex helpers.
+(def- t-lex-bounds ((tl (pair i64 (list str)))) -> (pair i64 (list str))
+  (let* ((s "Host: example.com\r\n")
+         (sb0 (h1x/write-chunks "abcd" -10 999 -3 (strbuf-new 32)))
+         (wstr (strbuf-to-str sb0)))
+    (->> tl
+      (ck "bounds: all-tchar negative/reversed/oversized"
+        (and (h1x/all-tchar-loop "abc" -5 -1)
+             (h1x/all-tchar-loop "abc" 5 2)
+             (h1x/all-tchar-loop "abc" -2 999)))
+      (ck "bounds: all-vchar negative/reversed/oversized"
+        (and (h1x/all-vchar-loop "/path" -5 -1)
+             (h1x/all-vchar-loop "/path" 9 2)
+             (h1x/all-vchar-loop "/path" -1 999)))
+      (ck "bounds: all-field-bytes negative/reversed/oversized"
+        (and (h1x/all-field-bytes-loop "ok" -9 -1)
+             (h1x/all-field-bytes-loop "ok" 8 1)
+             (h1x/all-field-bytes-loop "ok" -3 999)))
+      (ck "bounds: all-cookie-octets negative/reversed/oversized"
+        (and (h1x/all-cookie-octets-loop "val123" -4 -1)
+             (h1x/all-cookie-octets-loop "val123" 9 2)
+             (h1x/all-cookie-octets-loop "val123" -2 999)))
+      (ck "bounds: scanners negative/reversed/oversized"
+        (and (fx= (h1x/scan-ascii-field "hello" -5 999) 5)
+             (fx= (h1x/skip-printable-ascii "hello" 9 2) 5)
+             (fx= (h1x/scan-vchars "/abc" -3 999) 4)
+             (fx= (h1x/scan-tchars "Host" -3 999) 4)
+             (fx= (h1x/scan-qdtext-ascii "quoted" -3 999) 6)
+             (fx= (h1x/skip-ows "  a" -3 999) 2)
+             (fx= (h1x/rskip-ows "a  " -3 999) 1)
+             (equal (h1x/sub-ascii-lower "AbC" -5 999) "abc")
+             (fx= (h1x/find-byte-in "abc" 10 2 97) -1)
+             (fx= (h1x/find-byte-in "abc" -5 999 99) 2)))
+      (ck "bounds: span-ieq-lower / special-hdr / intern / host / status / version"
+        (and (not (h1x/span-ieq-lower? "host" -1 4 "host"))
+             (not (h1x/span-ieq-lower? "host" 0 99 "host"))
+             (fx= (h1x/special-hdr-kind-span "Host" -1 4) 0)
+             (fx= (h1x/special-hdr-kind-span "Host" 2 99) 0)
+             (equal (h1x/intern-hdr-name "Host" -2 99) "Host")
+             (h1x/valid-host-span? "Example.COM" -3 999)
+             (h1x/valid-host-span? "Example.COM" 9 2)
+             (res/err-p (h1x/parse-status-code "200" -1))
+             (res/err-p (h1x/parse-status-code "200" 1))
+             (equal (h1x/match-http-version "HTTP/1.1" -1 8) "")
+             (equal (h1x/match-http-version "HTTP/1.1" 0 99) "")
+             (equal (h1x/intern-method "GET" 99) "GET")
+             (equal (h1x/intern-method "GET" -5) "")))
+      (ck "bounds: cl / te / conn / line / hdr / write-chunks"
+        (and (res/err-p (h1x/parse-cl-item "123" 5 2))
+             (res/ok-p (h1x/parse-cl-item "123" -5 999))
+             (res/ok-p (h1x/parse-cl-field-loop "12" -5 999 nil 0))
+             (res/ok-p (h1x/parse-te-field-loop "chunked" -2 999 0 nil))
+             (res/ok-p (h1x/scan-connection-loop "close" -2 999 nil nil))
+             (res/ok-p (h1x/check-hdr-line-prefix s -5 999))
+             (bind ((t0 i64) (_l i64) (_nx i64) (_m str)) (h1x/scan-line s -5 999 1024 4096) (fx= t0 0))
+             (bind ((t1 i64) (nm str) (_v str) (_k i64) (_nx i64)) (h1x/parse-one-hdr-fast s -5 999 1024 4096)
+               (and (fx= t1 0) (equal nm "Host")))
+             (bind ((nm str) (_v str) (_k i64) (e (? str))) (h1x/parse-header-line-fast "Host: a" -5 999)
+               (and (null e) (equal nm "Host")))
+             (bind ((nx i64) (_m str) (_t str) (_v str)) (h1x/parse-req-start-fast "GET / HTTP/1.1\r\n" 999 1024 4096)
+               (fx= nx 16))
+             (bind ((nx i64) (_v str) (st i64) (_r str)) (h1x/parse-status-start-fast "HTTP/1.1 200 OK\r\n" 999 1024 4096)
+               (and (fx= nx 17) (fx= st 200)))
+             (equal wstr "1\r\na\r\n1\r\nb\r\n1\r\nc\r\n1\r\nd\r\n0\r\n")))
+      (ck "bounds: wrap-free negative and MAX_FIXNUM caps on exported line helpers"
+        (let* ((maxfx 1152921504606846975)
+               (minfx (fx- -1152921504606846975 1))
+               (req-get "GET /ok HTTP/1.1\r\n")
+               (req-post "POST /ok HTTP/1.1\r\n")
+               (st-ok "HTTP/1.1 200 OK\r\n")
+               (st-cr "HTTP/1.1 201 Created\r\n")
+               (hdr-off "XXXXHost: example.com\r\n"))
+          (and
+            ;; scan-line: negative caps never wrap; MAX_FIXNUM caps succeed at i=0 and i>0.
+            (bind ((t0 i64) (_l i64) (_nx i64) (m0 str)) (h1x/scan-line s 0 (len s) -1 4096)
+              (and (fx= t0 2) (equal m0 "http1: line exceeds max-line-bytes")))
+            (bind ((t0 i64) (_l i64) (_nx i64) (m0 str)) (h1x/scan-line s 0 (len s) minfx 4096)
+              (and (fx= t0 2) (equal m0 "http1: line exceeds max-line-bytes")))
+            (bind ((t0 i64) (_l i64) (_nx i64) (m0 str)) (h1x/scan-line s 0 (len s) 1024 -1)
+              (and (fx= t0 2) (equal m0 "http1: headers exceed max-header-bytes")))
+            (bind ((t0 i64) (_l i64) (_nx i64) (m0 str)) (h1x/scan-line s 0 (len s) 1024 minfx)
+              (and (fx= t0 2) (equal m0 "http1: headers exceed max-header-bytes")))
+            (bind ((t0 i64) (le i64) (nx i64) (_m str)) (h1x/scan-line hdr-off 4 (len hdr-off) maxfx maxfx)
+              (and (fx= t0 0) (fx= le 21) (fx= nx 23)))
+            ;; parse-one-hdr-fast: negative caps fall back cleanly; MAX_FIXNUM caps succeed at i>0.
+            (bind ((t1 i64) (_nm str) (_v str) (_k i64) (_nx i64)) (h1x/parse-one-hdr-fast s 0 (len s) -1 4096)
+              (fx= t1 2))
+            (bind ((t1 i64) (_nm str) (_v str) (_k i64) (_nx i64)) (h1x/parse-one-hdr-fast s 0 (len s) minfx minfx)
+              (fx= t1 2))
+            (bind ((t1 i64) (_nm str) (_v str) (_k i64) (_nx i64)) (h1x/parse-one-hdr-fast s 0 (len s) 1024 minfx)
+              (fx= t1 2))
+            (bind ((t1 i64) (nm str) (v str) (_k i64) (nx i64))
+                  (h1x/parse-one-hdr-fast hdr-off 4 (len hdr-off) maxfx maxfx)
+              (and (fx= t1 0) (equal nm "Host") (equal v "example.com") (fx= nx 23)))
+            ;; parse-req-start-fast: negative caps return -1; MAX_FIXNUM caps succeed for GET and non-GET.
+            (bind ((nx i64) (_m str) (_t str) (_v str)) (h1x/parse-req-start-fast req-get (len req-get) -1 4096)
+              (fx= nx -1))
+            (bind ((nx i64) (_m str) (_t str) (_v str)) (h1x/parse-req-start-fast req-get (len req-get) 1024 minfx)
+              (fx= nx -1))
+            (bind ((nx i64) (m str) (tg str) (v str)) (h1x/parse-req-start-fast req-get (len req-get) maxfx maxfx)
+              (and (fx= nx 18) (equal m "GET") (equal tg "/ok") (equal v "HTTP/1.1")))
+            (bind ((nx i64) (m str) (tg str) (v str)) (h1x/parse-req-start-fast req-post (len req-post) maxfx maxfx)
+              (and (fx= nx 19) (equal m "POST") (equal tg "/ok") (equal v "HTTP/1.1")))
+            ;; parse-status-start-fast: negative caps return -1; MAX_FIXNUM caps succeed on both OK and reason scan.
+            (bind ((nx i64) (_v str) (_st i64) (_r str)) (h1x/parse-status-start-fast st-ok (len st-ok) -1 4096)
+              (fx= nx -1))
+            (bind ((nx i64) (_v str) (_st i64) (_r str)) (h1x/parse-status-start-fast st-ok (len st-ok) 1024 minfx)
+              (fx= nx -1))
+            (bind ((nx i64) (_v str) (st i64) (rs str)) (h1x/parse-status-start-fast st-ok (len st-ok) maxfx maxfx)
+              (and (fx= nx 17) (fx= st 200) (equal rs "OK")))
+            (bind ((nx i64) (_v str) (st i64) (rs str)) (h1x/parse-status-start-fast st-cr (len st-cr) maxfx maxfx)
+              (and (fx= nx 22) (fx= st 201) (equal rs "Created"))))))
+      (ck "bounds: parse-hdrs-bounded hdr-limit cap and parse-hdrs-from-bounded truncated n on fast+fallback"
+        (let* ((lim1 (fxor 8192 (fxshl 16777216 27)))
+               (fast-hdrs "Host: example.com\r\nX-One: 1\r\n\r\n")
+               (fb-hdrs (cat "Host: example.com\r\nX-Tab: a\tb" (bytes-byte 128) "\r\nX-Two: 2\r\n\r\n"))
+               (st-tight (h1x/pack-hdr-st t nil nil t 100 20))
+               (st-wide (h1x/pack-hdr-st t nil nil t 100 4096)))
+          (and
+            ;; parse-hdrs-bounded must honor packed hdr-limit=20 even when n=(len fast-hdrs)=31.
+            (bind ((bt i64) (_acc (list (pair str str))) (_bi i64) (_bst i64) (_bcl i64) (_be (? str)))
+                  (h1x/parse-hdrs-bounded fast-hdrs 0 (len fast-hdrs) lim1 st-tight nil)
+              (fx= bt 4))
+            ;; parse-hdrs-bounded with hdr-limit < start must also return fallback (tag 4), never success.
+            (bind ((bt i64) (_acc (list (pair str str))) (_bi i64) (_bst i64) (_bcl i64) (_be (? str)))
+                  (h1x/parse-hdrs-bounded fast-hdrs 19 (len fast-hdrs) lim1 (h1x/pack-hdr-st t nil nil t 100 10) nil)
+              (fx= bt 4))
+            ;; parse-hdrs-from-bounded with truncated n < (len raw) on fast headers returns Incomplete (tag 1).
+            (bind ((bt i64) (_acc (list (pair str str))) (_bi i64) (_bst i64) (_bcl i64) (_be (? str)))
+                  (h1x/parse-hdrs-from-bounded fast-hdrs 0 29 lim1 st-wide)
+              (fx= bt 1))
+            ;; parse-hdrs-from-bounded with truncated n < (len raw) on fallback (HTAB+obs-text) returns Incomplete (tag 1),
+            ;; proving fallback does NOT restore (string-length raw) and read the trailing "\r\n".
+            (bind ((bt i64) (_acc (list (pair str str))) (_bi i64) (_bst i64) (_bcl i64) (_be (? str)))
+                  (h1x/parse-hdrs-from-bounded fb-hdrs 0 (fx- (len fb-hdrs) 2) lim1 st-wide)
+              (fx= bt 1))
+            ;; Same fallback buffer with full n succeeds (tag 0) with all 3 headers intact.
+            (bind ((bt i64) (hds (list (pair str str))) (nx i64) (_bst i64) (_bcl i64) (_be (? str)))
+                  (h1x/parse-hdrs-from-bounded fb-hdrs 0 (len fb-hdrs) lim1 st-wide)
+              (and (fx= bt 0) (fx= (length hds) 3) (fx= nx (len fb-hdrs))))))))))
+
+;; Verifies O(1) hex-len and dec-len across boundary powers and negative values.
+(def- t-num-len ((tl (pair i64 (list str)))) -> (pair i64 (list str))
+  (->> tl
+    (ck "hex-len boundaries"
+      (and (fx= (h1x/hex-len -1) 1) (fx= (h1x/hex-len 0) 1) (fx= (h1x/hex-len 15) 1)
+           (fx= (h1x/hex-len 16) 2) (fx= (h1x/hex-len 255) 2) (fx= (h1x/hex-len 256) 3)
+           (fx= (h1x/hex-len 4095) 3) (fx= (h1x/hex-len 4096) 4) (fx= (h1x/hex-len 65535) 4)
+           (fx= (h1x/hex-len 65536) 5) (fx= (h1x/hex-len 67108864) 7)
+           (fx= (h1x/hex-len 1152921504606846975) 15)))
+    (ck "dec-len boundaries"
+      (and (fx= (h1x/dec-len 0) 1) (fx= (h1x/dec-len 9) 1) (fx= (h1x/dec-len 10) 2)
+           (fx= (h1x/dec-len 99) 2) (fx= (h1x/dec-len 100) 3) (fx= (h1x/dec-len 9999) 4)
+           (fx= (h1x/dec-len 10000) 5) (fx= (h1x/dec-len 99999999) 8)
+           (fx= (h1x/dec-len 100000000) 9) (fx= (h1x/dec-len 1000000000) 10)
+           (fx= (h1x/dec-len 1152921504606846975) 19)))))
+
+;; Tests unified bounded header parser with large bodies, mid-block HTAB/obs-text fallback, max-line cap, and exact Err strings.
+(def- t-hdr-and-framing ((tl (pair i64 (list str)))) -> (pair i64 (list str))
+  (let* ((big-body (rep-b 120 12000 (strbuf-new 12000)))
+         (big-req (cat "POST /big HTTP/1.1\r\nHost: API.Example.COM\r\nAuthorization: Bearer tok\r\n"
+                       "Accept-Encoding: gzip\r\nX-Forwarded-For: 1.2.3.4\r\nContent-Type: application/json\r\n"
+                       "Content-Length: 12000\r\nConnection: keep-alive\r\n\r\n" big-body))
+         (xtab-val (cat "a\tb" (bytes-byte 128) (bytes-byte 255)))
+         (mid-fallback (cat "POST /mix HTTP/1.1\r\nHost: example.com\r\nContent-Length: 4\r\n"
+                            "X-Tab: " xtab-val "\r\nX-After: ok\r\nConnection: close\r\n\r\ndata"))
+         (xobs-val (cat "obs-" (bytes-byte 128) (bytes-byte 194) (bytes-byte 255) "-end"))
+         (mid-obs-only (cat "POST /obs HTTP/1.1\r\nHost: example.com\r\nContent-Length: 4\r\n"
+                            "X-Obs: " xobs-val "\r\nX-After: ok\r\nConnection: close\r\n\r\ndata"))
+         (long-name-req (cat "GET / HTTP/1.1\r\nHost: a.com\r\n" (rep-b 97 2048 (strbuf-new 2048)) ": v\r\n\r\n"))
+         (long-val-req (cat "GET / HTTP/1.1\r\nHost: a.com\r\nX-V: " (rep-b 98 2048 (strbuf-new 2048)) "\r\n\r\n"))
+         (tiny-line-opts (http/http-opts-with-max-line-bytes (http/default-http-opts) 32))
+         (dup-host "GET / HTTP/1.1\r\nHost: a.com\r\nHost: b.com\r\n\r\n")
+         (bad-cl "POST / HTTP/1.1\r\nHost: a.com\r\nContent-Length: 4\r\nContent-Length: 5\r\n\r\ndata")
+         (cl-te "POST / HTTP/1.1\r\nHost: a.com\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n"))
+    (->> tl
+      (ck "large-body request parses cleanly through unified SWAR header loop"
+        (match (http/http-parse-request big-req)
+          ((res/Ok out)
+           (match out
+             ((http/Complete r)
+              (and (equal (http/httprequest-method r) "POST")
+                   (fx= (len (http/httprequest-body r)) 12000)
+                   (fx= (length (http/httprequest-headers r)) 7)
+                   (http/httprequest-keep-alive? r)))
+             ((http/Incomplete _) nil)))
+          ((res/Err _) nil)))
+      (ck "mid-block HTAB+obs-text fallback preserves prior headers, Host, CL state, and exact obs-text bytes"
+        (match (http/http-parse-request mid-fallback)
+          ((res/Ok out)
+           (match out
+             ((http/Complete r)
+              (and (equal (http/httprequest-body r) "data")
+                   (fx= (length (http/httprequest-headers r)) 5)
+                   (not (http/httprequest-keep-alive? r))
+                   (match (http/http-header-get (http/httprequest-headers r) "X-Tab")
+                     ((res/Some v) (and (fx= (len v) 5) (equal v xtab-val)))
+                     ((res/None) nil))
+                   (match (http/http-header-get (http/httprequest-headers r) "X-After")
+                     ((res/Some v) (equal v "ok"))
+                     ((res/None) nil))))
+             ((http/Incomplete _) nil)))
+          ((res/Err _) nil)))
+      (ck "mid-block obs-text-only header (no HTAB) triggers fallback and preserves exact bytes"
+        (match (http/http-parse-request mid-obs-only)
+          ((res/Ok out)
+           (match out
+             ((http/Complete r)
+              (and (equal (http/httprequest-body r) "data")
+                   (fx= (length (http/httprequest-headers r)) 5)
+                   (not (http/httprequest-keep-alive? r))
+                   (match (http/http-header-get (http/httprequest-headers r) "X-Obs")
+                     ((res/Some v) (and (fx= (len v) 11) (equal v xobs-val)))
+                     ((res/None) nil))
+                   (match (http/http-header-get (http/httprequest-headers r) "X-After")
+                     ((res/Some v) (equal v "ok"))
+                     ((res/None) nil))))
+             ((http/Incomplete _) nil)))
+          ((res/Err _) nil)))
+      (ck "tiny max-line-bytes bounds both header-name and header-value scans with exact Err"
+        (and (match (http/http-parse-request-opts long-name-req tiny-line-opts)
+               ((res/Err e) (equal e "http1: line exceeds max-line-bytes"))
+               ((res/Ok _) nil))
+             (match (http/http-parse-request-opts long-val-req tiny-line-opts)
+               ((res/Err e) (equal e "http1: line exceeds max-line-bytes"))
+               ((res/Ok _) nil))))
+      (ck "exact Err strings preserved on duplicate Host, conflicting CL, and CL+TE"
+        (and (match (http/http-parse-request dup-host)
+               ((res/Err e) (equal e "http1: duplicate Host header"))
+               ((res/Ok _) nil))
+             (match (http/http-parse-request bad-cl)
+               ((res/Err e) (equal e "http1: conflicting duplicate Content-Length values"))
+               ((res/Ok _) nil))
+             (match (http/http-parse-request cl-te)
+               ((res/Err e) (equal e "http1: conflicting Transfer-Encoding and Content-Length headers"))
+               ((res/Ok _) nil)))))))
+
+;; Builds a media-type string with k distinct parameters p0=0; p1=1; ...; p(k-1)=(k-1).
+(def- build-mt-params ((i i64) (k i64) (sb !strbuf)) -> str
+  (if (fx>= i k)
+    (strbuf-to-str sb)
+    (build-mt-params (fx+ i 1) k
+                     (strbuf-push-str! (strbuf-push-i64! (strbuf-push-str! sb "; p") i) (cat "=" (str i))))))
+
+;; Tests structured headers including 15/16/17/20-param HAMT promotion boundary and Cache-Control bitmask/vec path.
+(def- t-structured-w8c ((tl (pair i64 (list str)))) -> (pair i64 (list str))
+  (let* ((mt14 (build-mt-params 0 14 (strbuf-push-str! (strbuf-new 256) "text/plain")))
+         (mt15 (build-mt-params 0 15 (strbuf-push-str! (strbuf-new 256) "text/plain")))
+         (mt16 (build-mt-params 0 16 (strbuf-push-str! (strbuf-new 256) "text/plain")))
+         (mt17 (build-mt-params 0 17 (strbuf-push-str! (strbuf-new 256) "text/plain")))
+         (mt20 (build-mt-params 0 20 (strbuf-push-str! (strbuf-new 256) "text/plain")))
+         (mt15-dup (cat mt14 "; P0=dup"))
+         (mt16-dup (cat mt15 "; P14=dup"))
+         (mt17-dup (cat mt16 "; P15=dup"))
+         (mt18-dup (cat mt17 "; P16=dup"))
+         (mt20-dup (cat mt20 "; P3=dup"))
+         (cc-all "no-cache, no-store, no-transform, only-if-cached, public, private, must-revalidate, proxy-revalidate, immutable, max-age=10, s-maxage=20, max-stale=30, min-fresh=40, stale-while-revalidate=50, stale-if-error=60, MAX-AGE=999"))
+    (->> tl
+      (ck "media-type 15/16/17/20 params accepted across 17th-param HAMT promotion boundary"
+        (and (match (http/http-parse-media-type mt15) ((res/Ok m) (fx= (length (http/httpmediatype-params m)) 15)) ((res/Err _) nil))
+             (match (http/http-parse-media-type mt16) ((res/Ok m) (fx= (length (http/httpmediatype-params m)) 16)) ((res/Err _) nil))
+             (match (http/http-parse-media-type mt17) ((res/Ok m) (fx= (length (http/httpmediatype-params m)) 17)) ((res/Err _) nil))
+             (match (http/http-parse-media-type mt20) ((res/Ok m) (fx= (length (http/httpmediatype-params m)) 20)) ((res/Err _) nil))))
+      (ck "media-type duplicate param rejected at 15th, 16th, 17th, 18th, and 21st params with exact Err"
+        (and (match (http/http-parse-media-type mt15-dup) ((res/Err e) (equal e "http1: duplicate media-type parameter name")) ((res/Ok _) nil))
+             (match (http/http-parse-media-type mt16-dup) ((res/Err e) (equal e "http1: duplicate media-type parameter name")) ((res/Ok _) nil))
+             (match (http/http-parse-media-type mt17-dup) ((res/Err e) (equal e "http1: duplicate media-type parameter name")) ((res/Ok _) nil))
+             (match (http/http-parse-media-type mt18-dup) ((res/Err e) (equal e "http1: duplicate media-type parameter name")) ((res/Ok _) nil))
+             (match (http/http-parse-media-type mt20-dup) ((res/Err e) (equal e "http1: duplicate media-type parameter name")) ((res/Ok _) nil))))
+      (ck "cache-control sets all 9 flags + 6 deltas with first-wins precedence"
+        (match (http/http-parse-cache-control cc-all)
+          ((res/Ok c)
+           (and (http/httpcachecontrol-no-cache? c) (http/httpcachecontrol-no-store? c)
+                (http/httpcachecontrol-no-transform? c) (http/httpcachecontrol-only-if-cached? c)
+                (http/httpcachecontrol-public? c) (http/httpcachecontrol-private? c)
+                (http/httpcachecontrol-must-revalidate? c) (http/httpcachecontrol-proxy-revalidate? c)
+                (http/httpcachecontrol-immutable? c)
+                (match (http/httpcachecontrol-max-age c) ((res/Some v) (fx= v 10)) ((res/None) nil))
+                (match (http/httpcachecontrol-s-maxage c) ((res/Some v) (fx= v 20)) ((res/None) nil))
+                (match (http/httpcachecontrol-max-stale c) ((res/Some v) (fx= v 30)) ((res/None) nil))
+                (match (http/httpcachecontrol-min-fresh c) ((res/Some v) (fx= v 40)) ((res/None) nil))
+                (match (http/httpcachecontrol-stale-while-revalidate c) ((res/Some v) (fx= v 50)) ((res/None) nil))
+                (match (http/httpcachecontrol-stale-if-error c) ((res/Some v) (fx= v 60)) ((res/None) nil))
+                (fx= (length (http/httpcachecontrol-directives c)) 16)))
+          ((res/Err _) nil)))
+      (ck "cache-control flag-with-value exact Err string"
+        (match (http/http-parse-cache-control "immutable=1")
+          ((res/Err e) (equal e "http1: Cache-Control directive 'immutable' does not take a value"))
+          ((res/Ok _) nil))))))
+
+;; Tests O(1) Wasm32 --wasm-no-tail-call stack safety on deep HTAB runs, 500 chunks, 200 cookies, and 200 CC dirs.
+(def- t-wasm-stack-safety ((tl (pair i64 (list str)))) -> (pair i64 (list str))
+  (let* ((tabs5k (rep-b 9 5000 (strbuf-new 5000)))
+         (req-tabs (cat "GET / HTTP/1.1\r\nHost: a.com\r\nX-Tabs: a" tabs5k "b\r\n\r\n"))
+         (chunks500 (cat (rep-s "4\r\nabcd\r\n" 500 (strbuf-new 5000)) "0\r\n\r\n"))
+         (cookies200 (cat "k0=v0" (rep-s "; k1=v1" 199 (strbuf-new 2000))))
+         (cc200 (cat "public" (rep-s ", ext=1" 199 (strbuf-new 2000)))))
+    (->> tl
+      (ck "O(1) stack: 5,000-HTAB header value parses cleanly"
+        (match (http/http-parse-request req-tabs)
+          ((res/Ok out) (match out ((http/Complete r) (fx= (length (http/httprequest-headers r)) 2)) ((http/Incomplete _) nil)))
+          ((res/Err _) nil)))
+      (ck "O(1) stack: 500-chunk whole-buffer + streaming decode parity"
+        (and (match (http/http-decode-chunked chunks500)
+               ((res/Ok out)
+                (match out
+                  ((http/Complete c) (and (fx= (len (http/httpchunked-body c)) 2000) (fx= (http/httpchunked-chunk-count c) 500)))
+                  ((http/Incomplete _) nil)))
+               ((res/Err _) nil))
+             (match (http/http-chunk-decoder-feed (http/http-chunk-decoder-new) chunks500)
+               ((res/Ok st)
+                (match st
+                  ((http/ChunkDone d _ _ tot ch) (and (fx= (len d) 2000) (fx= tot 2000) (fx= ch 500)))
+                  ((http/ChunkMore _ _ _) nil)))
+               ((res/Err _) nil))))
+      (ck "O(1) stack: 200 cookies and 200 Cache-Control directives parse cleanly"
+        (and (match (http/http-parse-cookies cookies200) ((res/Ok xs) (fx= (length xs) 200)) ((res/Err _) nil))
+             (match (http/http-parse-cache-control cc200)
+               ((res/Ok c) (fx= (length (http/httpcachecontrol-directives c)) 200))
+               ((res/Err _) nil)))))))
+
+;; Joins failure labels into a readable diagnostic string.
+(def- join-errs ((xs (list str)) (sb !strbuf)) -> str
+  (if (null xs) (strbuf-to-str sb)
+    (join-errs (cdr xs) (strbuf-push-str! (strbuf-push-str! sb "\n  - ") (car xs)))))
+
+;; Runs the Wave-8C HTTP/1.1 soundness, SWAR, bounds, and O(1) stack suite.
+(def main () -> str
+  (let* ((cs (vec 0 1 9 10 13 31 32 33 34 35 44 45 46 47 48 57 58 59 64 65 90 91 92 95 96 97 122 126 127 128 194 255))
+         (tl (->> (cons 0 nil)
+               (ck "SWAR exhaustive 256-byte check (1B, 5B, 8B, 17B)" (swar-256-ok? 0))
+               (ck "SWAR 1024 carry-pair cross-lane check" (swar-carry-ok? 0 cs (len cs)))
+               (ck "SWAR ascii-ieq? exact bit-5 letter discrimination" (ieq-exact-ok? 0))
+               (t-lex-bounds)
+               (t-num-len)
+               (t-hdr-and-framing)
+               (t-structured-w8c)
+               (t-wasm-stack-safety))))
+    (if (null (cdr tl))
+      (cat "ALL_TESTS_PASSED (" (str (car tl)) " checks)")
+      (error (cat "http1_w8c_test failed:" (join-errs (reverse (cdr tl)) (strbuf-new 256)))))))
