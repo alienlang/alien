@@ -231,7 +231,6 @@ extern int64_t fp8_as_median3_u32(int64_t, int64_t, int64_t), fp8_as_sort4_u32(F
 #undef F8_W
 
 static inline bool rt_fp8_epi_has_bias(RtFp8Epilogue ep) { return ((fp8_as_epi_info((int64_t)ep) >> 16) & 1) != 0; }
-static inline uint32_t rt_fp8_to_lt_epilogue(RtFp8Epilogue ep) { return (uint32_t)(fp8_as_epi_info((int64_t)ep) & 65535); }
 
 static inline int8_t rt_fp8_fast_accum_default(void) {
     const char *env = getenv("ALIEN_ML_FP8_FAST_ACCUM");
@@ -847,7 +846,7 @@ static inline int rt_fp8_final(const RtFp8Trial *t, RtFp8TopK *top, int n, int f
     uint32_t meds[4] = {0};
     for (int k = 0; k < n; ++k) {
         int i = top->idx[k];
-        float ms[3];
+        float ms[3] = {0};
         if (i < 0 || !rt_fp8_sample(t, i, 0, NULL)) continue;
         int r = 0;
         while (r < 3 && rt_fp8_sample(t, i, reps, &ms[r])) ++r;
