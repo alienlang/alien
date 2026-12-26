@@ -382,9 +382,10 @@
   ;; Return default WebSocket options (4 MiB max frame/message, 30s read, 15s write, 200ms accept poll).
   (def acr-ws-default-opts () -> WsOpts (make-wsopts 4194304 30000 15000 200))
 
-  ;; Send an HTTP error response on a failed WebSocket Upgrade handshake.
-  (def- send-upgrade-reject ((fd i64) (status-line str) (body str) (tmo i64)) -> bool !io
-    (tcp-write-all fd (cat status-line "Content-Type: text/plain\r\nContent-Length: " (str (len body)) "\r\nConnection: close\r\n\r\n" body) tmo))
+  ;; Send an HTTP error response on a failed WebSocket Upgrade handshake, without its body when head is set.
+  (def- send-upgrade-reject ((fd i64) (status-line str) (body str) (head bool) (tmo i64)) -> bool !io
+    (tcp-write-all fd (cat status-line "Content-Type: text/plain\r\nContent-Length: " (str (len body)) "\r\nConnection: close\r\n\r\n"
+                          (if head "" body)) tmo))
 
   ;; Validate an HTTP/1.1 Upgrade request line "GET <path> HTTP/1.1", returning (? path).
   (def- parse-ws-req-line ((line str)) -> (? str)
@@ -462,9 +463,10 @@
         ((WsHdrOk block rest)
          (ws-with-req-head block path hdrs
            (ws-upgrade-dispatch path hdrs
-             (send-upgrade-reject fd "HTTP/1.1 400 Bad Request\r\n" "Bad WebSocket Upgrade Request" wr-tmo)
-             (send-upgrade-reject fd "HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: 13\r\n" "Unsupported WebSocket Version" wr-tmo)
-             (send-upgrade-reject fd "HTTP/1.1 400 Bad Request\r\n" "Missing or Invalid WebSocket Headers" wr-tmo)
+             (send-upgrade-reject fd "HTTP/1.1 400 Bad Request\r\n" "Bad WebSocket Upgrade Request"
+               (string-eq-at block 0 "HEAD ") wr-tmo)
+             (send-upgrade-reject fd "HTTP/1.1 426 Upgrade Required\r\nSec-WebSocket-Version: 13\r\n" "Unsupported WebSocket Version" nil wr-tmo)
+             (send-upgrade-reject fd "HTTP/1.1 400 Bad Request\r\n" "Missing or Invalid WebSocket Headers" nil wr-tmo)
              (if (tcp-write-all fd (ws-101-wire (acr-ws-accept-key (get hdrs "sec-websocket-key"))) wr-tmo)
                (ws-make-conn fd nil opts rest path hdrs owner) nil)))))))
 

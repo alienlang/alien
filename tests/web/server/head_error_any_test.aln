@@ -1,0 +1,21 @@
+;;; tests/web/server/head_error_any_test.aln -- HEAD for a handler of acr_https that gives something that is no answer
+;;; Only a handler declared as any can do that, which --strict-types forbids, so this runs without it. Over TLS the server
+;;; answers 500 on its own; over TCP such a handler ends its connection without an answer.
+;;; Run with (-O1 and -O2):
+;;;   build/alien --acr -O2 --lib-dir lib --file tests/web/server/head_error_any_test.aln --run main
+
+(import acr_tls :as tls)
+(import acr_http :as http)
+(import head_error_helpers :only (make-peer need ask each-refused))
+
+;; No answer at all.
+(def- no-answer ((_q http/HttpReq)) -> any "text")
+
+;; Entry point.
+(def main () -> i64 (!io !fs-ro !actors !dyn)
+  (let* ((ck (tls/acr-tls-self-signed-cert)) (s (need "acr_https" (http/acr-https-serve-opts 0 no-answer (car ck) (cdr ck) (map)))))
+    (each-refused "acr_https without an answer"
+      (make-peer (http/acr-http-port s) nil (need "pin" (tls/acr-tls-cert-pubkey (car ck)))) (list (cons 500 (ask "/" ""))))
+    (http/acr-http-stop s)
+    (print "PASS head_error_any_test")
+    0))

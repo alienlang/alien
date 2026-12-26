@@ -96,6 +96,9 @@ Or run individual suites from the repository root. Pure suites build under `--ca
 - **[`head_error_test`](../../tests/web/server/head_error_test.aln)**
   - **Covers:** Errors that a server gives on its own, asked for with `GET` and `HEAD` over H1, H2, H3 and the development servers: `HEAD` gets the status and fields of `GET` without a body, and the connection stays in step
   - **Command:** `./build/alien --acr --strict-types -O2 --lib-dir lib --file tests/web/server/head_error_test.aln --run main`
+- **[`head_error_acr_test`](../../tests/web/server/head_error_acr_test.aln)**
+  - **Covers:** The same for `acr_http` over TCP and TLS and for refused `acr_ws` upgrades. `head_error_any_test.aln` beside it has a handler that gives no answer
+  - **Command:** `./build/alien --acr --strict-types -O2 --lib-dir lib --file tests/web/server/head_error_acr_test.aln --run main`
 - **[`static_bundle_range_test`](../../tests/web/pure/static_bundle_range_test.aln)**
   - **Covers:** `206`/`416` ranges, empty-asset suffix ranges, `If-Range`, br/gzip negotiation, per-encoding ETags
   - **Command:** `./build/alien --strict-types --caps none --lib-dir lib --file tests/web/pure/static_bundle_range_test.aln --run main`

@@ -1,0 +1,111 @@
+;;; tests/web/server/head_error_acr_test.aln -- An answer to HEAD has no body: the servers of lib without web.server
+;;; acr_http over TCP and TLS and the upgrades of acr_ws refuse requests on their own, like the servers of
+;;; head_error_test.aln, which cannot share a program with acr_http.
+;;; Run with (-O1 and -O2):
+;;;   build/alien --acr --strict-types -O2 --lib-dir lib --file tests/web/server/head_error_acr_test.aln --run main
+
+(import acr_net :as net)
+(import acr_tls :as tls)
+(import acr_http :as http)
+(import acr_ws :as aws)
+(import head_error_helpers :only (Peer make-peer peer-port peer-pin chk need rep ask h1 ask-peer tls-half
+  fields-len full same-fields each-refused in-step no-body endless))
+
+;; What acr_http refuses: fields, lengths, bodies and heads.
+(def- acr-refused ((p Peer)) -> bool (!io !fs-ro !actors)
+  (each-refused "acr_http" p
+    (list (cons 400 (ask "/plain" "Host: b\r\n")) (cons 400 " /plain HTTP/1.1\r\n\r\n") (cons 400 (ask "/plain" "x a: b\r\n"))
+          (cons 400 (ask "/plain" "Transfer-Encoding: chunked\r\nContent-Length: 5\r\n"))
+          (cons 400 (ask "/plain" "Transfer-Encoding: gzip\r\n")) (cons 400 (ask "/plain" "Transfer-Encoding: chunked\r\n\r\nzz"))
+          (cons 400 (ask "/plain" "Content-Length: x\r\n")) (cons 413 (ask "/plain" "Content-Length: 2000\r\n"))
+          (cons 413 (ask "/plain" "Transfer-Encoding: chunked\r\n\r\n7d0"))
+          (cons 431 (ask "/plain" (rep "x-a: b\r\n" 200))))))
+
+;; Fields beyond the limit that the server holds already, as they came with the end of the chunked body in front of them.
+(def- behind-chunks ((port i64) (end str)) -> bool (!io !actors)
+  (let* ((two (lambda ((m str)) -> (list str)
+                (list (cat "GET" (ask "/plain" "Transfer-Encoding: chunked\r\n") "5\r\nhello\r\n0")
+                      (cat "\r\n\r\n" (endless m 1005) end))))
+         (g (h1 port (two "GET"))) (h (h1 port (two "HEAD"))) (n (fx+ (fields-len g) 5)))
+    (chk (cat "acr_http behind a chunked body" end " GET:" g " HEAD:" h)
+      (and (string-eq-at g (fx- n 5) "hello") (equal (sub g 0 n) (sub h 0 n))
+           (same-fields (sub g n (len g)) (sub h n (len h)) 431)))))
+
+;; The same with a good request between the body and the fields that are too long, in the same write and by the other
+;; method. The limit is 500 bytes here: only a small one lets the server hold all of it at once, so that the refused
+;; request does not begin where its buffer does.
+(def- behind-another ((port i64) (end str)) -> bool (!io !actors)
+  (let* ((two (lambda ((first str) (m str)) -> (list str)
+                (list (cat "GET" (ask "/plain" "Transfer-Encoding: chunked\r\n") "5\r\nhello\r\n0")
+                      (cat "\r\n\r\n" first (ask "/plain" "") (endless m 505) end))))
+         (g (h1 port (two "HEAD" "GET"))) (h (h1 port (two "GET" "HEAD"))) (n (fx+ (fields-len g) 5)) (m (fx- n 5)))
+    ;; Both start with the answer to the chunked request, n bytes; the fields of the next answer have m bytes.
+    (chk (cat "acr_http behind another request" end " GET:" g " HEAD:" h)
+      (and (string-eq-at g m "hello") (equal (sub g 0 n) (sub h 0 n)) (equal (sub g n (fx+ n m)) (sub h n (fx+ n m)))
+           (string-eq-at h (fx+ n m) "hello")
+           (same-fields (sub g (fx+ n m) (len g)) (sub h (fx+ n n) (len h)) 431)))))
+
+;; Refused requests behind good ones on one connection: a bad line, a missing host, a bad field, fields beyond the limit of 1,000 bytes with and
+;; without an end, and a body beyond the limit.
+(def- acr-in-step ((name str) (p Peer)) -> bool (!io !fs-ro !actors)
+  (in-step name p " /plain HTTP/9.9\r\nHost: localhost\r\n\r\n")
+  (in-step name p " /plain HTTP/1.1\r\n\r\n")
+  (in-step name p (ask "/plain" "x a: b\r\n"))
+  (in-step name p (ask "/plain" (rep "x-a: b\r\n" 200)))
+  (in-step name p (sub (endless "GET" 1100) 3 1100))
+  (in-step name p (ask "/plain" "Content-Length: 2000\r\n")))
+
+;; The answer to a good request.
+(def- hello ((_q http/HttpReq)) -> http/HttpResp (http/acr-http-text 200 "hello"))
+
+;; acr_http over TCP, also in pieces, and over TLS.
+(def- test-acr-http () -> bool (!io !fs-ro !actors)
+  (let* ((opts (map ':read-timeout-ms 2000 ':max-header-bytes 1000 ':max-body-bytes 1000)) (ck (tls/acr-tls-self-signed-cert))
+         (s (need "acr_http" (http/acr-http-start 0 (lambda ((q http/HttpReq)) -> http/HttpResp (hello q)) opts)))
+         (x (need "acr_https" (http/acr-https-serve-opts 0 (lambda ((q http/HttpReq)) -> http/HttpResp (hello q))
+                              (car ck) (cdr ck) opts)))
+         (small (need "acr_http" (http/acr-http-start 0 (lambda ((q http/HttpReq)) -> http/HttpResp (hello q))
+                                   (map ':read-timeout-ms 2000 ':max-header-bytes 500 ':max-body-bytes 1000))))
+         (one (make-peer (http/acr-http-port s) nil ""))
+         (safe (make-peer (http/acr-http-port x) nil (need "pin" (tls/acr-tls-cert-pubkey (car ck))))))
+    (acr-refused one)
+    (acr-in-step "acr_http" one)
+    (behind-chunks (http/acr-http-port s) "")
+    (behind-chunks (http/acr-http-port s) "\r\n\r\n")
+    (behind-another (http/acr-http-port small) "")
+    (behind-another (http/acr-http-port small) "\r\n\r\n")
+    (acr-in-step "acr_https" safe)
+    (chk "acr_https without all of the body"
+      (let ((w (list (ask "/plain" "Content-Length: 5\r\n") "ab")))
+        (same-fields (tls-half safe (cons "GET" w)) (tls-half safe (cons "HEAD" w)) 400)))
+    (acr-refused (make-peer (http/acr-http-port s) t ""))
+    (acr-refused safe)
+    (acr-refused (make-peer (peer-port safe) t (peer-pin safe)))
+    (chk "acr_http without a method" (and (full (ask-peer one "HEAD\t/plain HTTP/1.1\r\n\r\n") 400)
+                                          (full (ask-peer safe "HEAD\t/plain HTTP/1.1\r\n\r\n") 400)))
+    (http/acr-http-stop s)
+    (http/acr-http-stop small)
+    (http/acr-http-stop x)
+    t))
+
+;; One upgrade that acr_ws refuses.
+(def- refused-ws ((method str)) -> str (!io !fs-ro !actors)
+  (let* ((lp (need "listen" (net/acr-tcp-listen-opt 0))) (lfd (car lp)))
+    (spawn (lambda ()
+             (let ((fd (net/acr-tcp-accept-opt lfd 5000)))
+               (if (null fd) nil (progn (aws/acr-ws-upgrade fd (aws/acr-ws-default-opts)) (net/acr-tcp-close fd)))))
+      nil)
+    (let ((w (h1 (cdr lp) (list (cat method (ask "/" "Upgrade: websocket\r\nConnection: Upgrade\r\n"))))))
+      (net/acr-tcp-close lfd)
+      w)))
+
+;; A WebSocket is opened with GET only. tests/dw/run_dw_tests.aln has the HTTP part of the warehouse.
+(def- test-others () -> bool (!io !fs-ro !actors)
+  (and (no-body "acr_ws" (refused-ws "HEAD") 400) (chk "acr_ws refuses POST" (full (refused-ws "POST") 400))))
+
+;; Entry point.
+(def main () -> i64 (!io !fs-ro !actors)
+  (test-acr-http)
+  (test-others)
+  (print "PASS head_error_acr_test")
+  0)

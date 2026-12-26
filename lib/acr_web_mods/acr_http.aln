@@ -800,7 +800,7 @@
   (def- (serve-response v) ((fd i64) (resp (map sym v)) (ka bool) (head-p bool) (wr-tmo i64)) -> bool !io
     (cond
       ((not (mapp resp))
-       (write-http-response fd (acr-http-text 500 "Invalid Handler Response") nil wr-tmo nil)
+       (write-http-response fd (acr-http-text 500 "Invalid Handler Response") nil wr-tmo head-p)
        nil)
       ((not (null (get resp ':streamed)))
        (and ka (not (null (get resp ':keep-alive)))))
@@ -1022,14 +1022,14 @@
          (let* ((rr (read-http-request-from fd buf start rd-tmo max-hdr max-body wr-tmo prev))
                 (req0 (at rr 2)))
            (if (or (not (eq (at rr 0) 'ok)) (null req0))
-             (let ((tag (at rr 0)))
+             (let ((tag (at rr 0)) (head (equal (at rr 3) "HEAD")))
                (cond
                  ((eq tag 'too-large)
-                  (write-http-response fd (acr-http-text 431 "Request Header Fields Too Large") nil wr-tmo nil))
+                  (write-http-response fd (acr-http-text 431 "Request Header Fields Too Large") nil wr-tmo head))
                  ((eq tag 'body-too-large)
-                  (write-http-response fd (acr-http-text 413 "Content Too Large") nil wr-tmo nil))
+                  (write-http-response fd (acr-http-text 413 "Content Too Large") nil wr-tmo head))
                  ((eq tag 'bad-request)
-                  (write-http-response fd (acr-http-text 400 "Bad Request") nil wr-tmo nil))
+                  (write-http-response fd (acr-http-text 400 "Bad Request") nil wr-tmo head))
                  (t nil))
                tag)
              (match req0
@@ -1432,14 +1432,14 @@
              (req0 (at rr 2))
              (c1 (at rr 4)))
         (if (or (not (eq (at rr 0) 'ok)) (null req0))
-          (let ((tag (at rr 0)))
+          (let ((tag (at rr 0)) (head (equal (at rr 3) "HEAD")))
             (cond
               ((eq tag 'too-large)
-               (tls-write-http-response c1 (acr-http-text 431 "Request Header Fields Too Large") nil nil))
+               (tls-write-http-response c1 (acr-http-text 431 "Request Header Fields Too Large") nil head))
               ((eq tag 'body-too-large)
-               (tls-write-http-response c1 (acr-http-text 413 "Content Too Large") nil nil))
+               (tls-write-http-response c1 (acr-http-text 413 "Content Too Large") nil head))
               ((eq tag 'bad-request)
-               (tls-write-http-response c1 (acr-http-text 400 "Bad Request") nil nil))
+               (tls-write-http-response c1 (acr-http-text 400 "Bad Request") nil head))
               (t c1)))
           (match req0
             ((record (:keep-alive req-ka) (:method method) &open)
@@ -1485,12 +1485,12 @@
                          (ka2 (and valid ka (not (status-interim-p status)) (not (hdrs-closes-conn-p hdrs)))))
                     (cond
                       (ka2
-                       (let ((c2 (tls-write-http-response-parts c1 status hdrs body t (and valid head-p))))
+                       (let ((c2 (tls-write-http-response-parts c1 status hdrs body t head-p)))
                          (if-some (cf c2)
                            (https-conn-serve-loop cfd cf next-buf handler cfg (fx- rem-reqs 1) gate epoch)
                            (let ((closed (https-close-gate me gate epoch cfg c1)))
                              (if (eq (at closed 0) 'done) (at closed 1) nil)))))
-                      ((tls-write-http-response-parts-close c1 status hdrs body (and valid head-p))
+                      ((tls-write-http-response-parts-close c1 status hdrs body head-p)
                        (progn (linger-drain cfd 20) nil))
                       (t
                        (let ((closed (https-close-gate me gate epoch cfg c1)))

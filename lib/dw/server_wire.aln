@@ -392,8 +392,14 @@
                                                                 (httpparsedhdrs-clen st) (httpparsedhdrs-has-clen st))))
                     (t (parse-http-hdrs-loop hdrs next-p end max-b (fx+ cnt 1) st))))))))))))
 
-  ;; Handle one complete HTTP/1.1 request string against catalog, returning `(pair new-catalog http-response-bytes)`.
+  ;; Handle one complete HTTP/1.1 request string against catalog, returning `(pair new-catalog http-response-bytes)`. The
+  ;; answer to HEAD ends behind its fields (RFC 9110 9.3.2).
   (def dw-http-handle-request ((wcat DwWireCatalog) (req str)) -> (pair DwWireCatalog str)
+    (let* ((r (handle-request wcat req)) (w (cdr r)))
+      (if (string-eq-at req 0 "HEAD ") (cons (car r) (sub w 0 (fx+ (string-find w "\r\n\r\n" 0) 4))) r)))
+
+  ;; dw-http-handle-request with a body for every method.
+  (def- handle-request ((wcat DwWireCatalog) (req str)) -> (pair DwWireCatalog str)
     (let ((hend (string-find req "\r\n\r\n" 0))
           (mfb (dwservercfg-max-frame-bytes (dwwirecatalog-cfg wcat))))
       (if (fx< hend 0)

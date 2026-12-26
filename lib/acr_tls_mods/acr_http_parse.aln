@@ -106,7 +106,7 @@
   ;; Result of reading an HTTP header block over TLS 1.3 (threading latest TLSConnection).
   (data TlsHdrRes
     (TlsHdrOk (conn tls/TLSConnection) (block str) (rest str))
-    (TlsHdrErr (conn tls/TLSConnection) (tag sym) (detail str)))
+    (TlsHdrErr (conn tls/TLSConnection) (tag sym) (detail str) (head bool)))
 
   ;; Result of reading a body/chunked body/line over TLS 1.3 (threading latest TLSConnection).
   (data TlsBufRes
@@ -793,11 +793,12 @@
   ;; probes only (tail + chunk) for delim, never reading past max-bytes plus the delimiter itself.
   ;; Returns #(tag joined idx total), where tag is 'ok, 'too-large, 'timeout or 'eof and total is
   ;; the bytes held when the read ended, so each reader keeps its own error tags and messages.
+  ;; joined is what was read for 'ok, its first 8 bytes for 'too-large, where a refusal depends on the method, else "".
   (def- gather-delim ((fd i64) (parts (list str)) (total i64) (tail str) (delim str) (max-bytes i64)
                       (timeout-ms i64) (want-cap i64)) -> (tuple sym str i64 i64) !io
     (let ((cap (fx+ max-bytes (len delim))))
       (if (fx>= total cap)
-        (vec 'too-large "" 0 total)
+        (vec 'too-large (first-bytes parts 8) 0 total)
         (let* ((rem (fx- cap total))
                (chunk (net/acr-tcp-read-opt fd (if (fx< rem want-cap) rem want-cap) timeout-ms)))
           (cond
@@ -811,7 +812,7 @@
                (if (fx>= k 0)
                  (let ((idx (fx+ (fx- total (len tail)) k)))
                    (if (fx> idx max-bytes)
-                     (vec 'too-large "" 0 next-total)
+                     (vec 'too-large (first-bytes next-parts 8) 0 next-total)
                      (vec 'ok (dl-join next-parts) idx next-total)))
                  (gather-delim fd next-parts next-total (tls-tail probe (fx- (len delim) 1))
                    delim max-bytes timeout-ms want-cap)))))))))
@@ -826,7 +827,14 @@
         ((eq (at g 0) 'eof)
          (if (fx= (at g 3) 0) (vec 'eof "clean eof" 0 0)
            (vec 'eof-partial "unexpected eof in headers" 0 0)))
-        (t (vec 'too-large "header too large" 0 0)))))
+        (t (too-large-range (at g 1) 0)))))
+
+  ;; True when the request at s[off..) is a HEAD, whatever is wrong with the rest: the answer to it has no body.
+  (def- head-line-p ((s str) (off i64)) -> bool (string-eq-at s off "HEAD "))
+
+  ;; Header reader result for a head beyond the limit that starts at s[off]; its third part is 1 for a HEAD, else 0.
+  (def- too-large-range ((s str) (off i64)) -> (tuple sym str i64 i64)
+    (vec 'too-large "header too large" (if (head-line-p s off) 1 0) 0))
 
   ;; Finds the delimiter from a pipeline cursor without copying the head. Multi-chunk reads accumulate
   ;; linearly via chunk lists and join once when "\r\n\r\n" arrives.
@@ -838,7 +846,7 @@
       (cond
         ((fx>= idx 0)
          (if (fx> (fx- idx start) max-bytes)
-           (vec 'too-large "header too large" 0 0)
+           (too-large-range buf start)
            (vec 'ok buf idx start)))
         (t
          (let ((head (if (fx= start 0) buf (sub buf start blen))))
@@ -1005,7 +1013,7 @@
   ;; Splits buf at the header delimiter offset idx, refusing a header block longer than max-bytes.
   (def- tls-header-split ((conn tls/TLSConnection) (buf str) (idx i64) (max-bytes i64)) -> TlsHdrRes
     (if (fx> idx max-bytes)
-      (TlsHdrErr conn 'too-large "header too large")
+      (TlsHdrErr conn 'too-large "header too large" (head-line-p buf 0))
       (let ((after (fx+ idx 4)) (blen (len buf)))
         (TlsHdrOk conn (sub buf 0 idx) (if (fx= after blen) "" (sub buf after blen))))))
 
@@ -1016,7 +1024,7 @@
            (idx (if (fx= blen 0) -1 (string-find buf "\r\n\r\n" scan-from))))
       (cond
         ((fx>= idx 0) (tls-header-split conn buf idx max-bytes))
-        ((fx>= blen (fx+ max-bytes 4)) (TlsHdrErr conn 'too-large "header too large"))
+        ((fx>= blen (fx+ max-bytes 4)) (TlsHdrErr conn 'too-large "header too large" (head-line-p buf 0)))
         (t
          (let* ((g (tls-gather-delim conn (if (fx= blen 0) nil (list buf)) blen (tls-tail buf 3) "\r\n\r\n"
                      (fx+ max-bytes 4) timeout-ms))
@@ -1024,10 +1032,10 @@
                 (c1 (at g 1)))
            (cond
              ((eq tag 'ok) (tls-header-split c1 (at g 2) (at g 3) max-bytes))
-             ((eq tag 'cap) (TlsHdrErr c1 'too-large "header too large"))
-             ((eq tag 'timeout) (TlsHdrErr c1 'timeout "header read timeout"))
-             ((fx= (at g 3) 0) (TlsHdrErr c1 'eof "clean eof"))
-             (t (TlsHdrErr c1 'eof-partial "unexpected eof in headers"))))))))
+             ((eq tag 'cap) (TlsHdrErr c1 'too-large "header too large" (head-line-p (at g 2) 0)))
+             ((eq tag 'timeout) (TlsHdrErr c1 'timeout "header read timeout" nil))
+             ((fx= (at g 3) 0) (TlsHdrErr c1 'eof "clean eof" nil))
+             (t (TlsHdrErr c1 'eof-partial "unexpected eof in headers" nil))))))))
 
   ;; Reads remaining TLS bytes into reversed chunk list until at least want bytes are collected.
   (def- tls-read-exact-loop ((conn tls/TLSConnection) (want i64) (got i64)
@@ -1440,12 +1448,20 @@
   ;; Request result #(tag detail req buf cursor reusable memo): a cursor into the unread buffer and whether the
   ;; complete head can be reused. A head delta result (delta-tcp-request) names in detail the field it changed and
   ;; keeps in memo the bytes of buf around that field's value: everything through its colon, and everything from the
-  ;; CR ending its line (nil otherwise).
+  ;; CR ending its line (nil otherwise). An error has "HEAD" for buf when it refuses a HEAD.
   (type TcpReq (tuple sym str (? HttpParseReq) str i64 bool (? (pair str str))))
 
   ;; Reports a framing failure without retaining the rejected input.
-  (def- tcp-req-error ((tag sym) (detail str)) -> TcpReq
-    (vec tag detail nil "" 0 nil nil))
+  (def- tcp-req-error ((tag sym) (detail str) (head bool)) -> TcpReq
+    (vec tag detail nil (head-word head) 0 nil nil))
+
+  ;; The same over TLS for a request whose head is block.
+  (def- tls-req-error ((conn tls/TLSConnection) (tag sym) (detail str) (block str))
+      -> (tuple sym str (? HttpParseReq) str tls/TLSConnection)
+    (vec tag detail nil (head-word (head-line-p block 0)) conn))
+
+  ;; What an error result says about the method.
+  (def- head-word ((head bool)) -> str (if head "HEAD" ""))
 
   ;; Resolves framing before reading a request body. An empty field still counts as present.
   (def- read-tcp-request-body ((fd i64) (rest str) (te (? str)) (cl (? str))
@@ -1496,10 +1512,10 @@
                       (parse-headers-loop raw (fx+ rline-end 2) end (map) nil t)
                       nil)))
       (cond
-        ((not (eq (at rl 0) 'ok)) (tcp-req-error 'bad-request (at rl 1)))
-        ((null headers) (tcp-req-error 'bad-request "invalid header field"))
+        ((not (eq (at rl 0) 'ok)) (tcp-req-error 'bad-request (at rl 1) (head-line-p raw base)))
+        ((null headers) (tcp-req-error 'bad-request "invalid header field" (head-line-p raw base)))
         ((not (or (host-repeats-p pr headers) (request-host-ok-p (at rl 4) (at rl 1) (at rl 2) headers)))
-         (tcp-req-error 'bad-request "missing or invalid Host"))
+         (tcp-req-error 'bad-request "missing or invalid Host" (head-line-p raw base)))
         (t
          (let* ((method (at rl 1))
                 (version (at rl 4))
@@ -1518,7 +1534,8 @@
                       (read-tcp-request-body fd (after-header raw end) te cl max-body rd-tmo)
                       nil)))
            (if (and (not (null br)) (not (eq (at br 0) 'ok)))
-             (tcp-req-error (if (eq (at br 0) 'body-too-large) 'body-too-large 'bad-request) (at br 1))
+             (tcp-req-error (if (eq (at br 0) 'body-too-large) 'body-too-large 'bad-request) (at br 1)
+               (head-line-p raw base))
              (vec 'ok ""
                   (build-tcp-req prev method (at rl 2) (at rl 3) version headers (if (null br) "" (at br 1))
                     fd ka wr-tmo)
@@ -1644,7 +1661,7 @@
     (let ((hr (read-header-range fd buf start max-hdr rd-tmo start)))
       (if (eq (at hr 0) 'ok)
         (parse-tcp-request fd (at hr 1) (at hr 3) (at hr 2) rd-tmo max-body wr-tmo prev)
-        (tcp-req-error (at hr 0) (at hr 1)))))
+        (tcp-req-error (at hr 0) (at hr 1) (fx= (at hr 2) 1)))))
 
   ;; Delimits the current request and dispatches it to the strict parser without copying the head.
   (def read-http-request ((fd i64) (buf str) (start i64) (cfg HttpCfg)) -> TcpReq !io
@@ -1652,7 +1669,8 @@
       (get cfg ':max-body-bytes) (get cfg ':write-timeout-ms) (no-prev-req)))
 
   ;; Parses one complete HTTP/1.1 request over TLS 1.3, returning #('ok "" req next-buf conn1)
-  ;; or #(err-tag detail nil "" conn1). Enforces identical strict RFC 9112 validation as plain HTTP.
+  ;; or #(err-tag detail nil "" conn1), with "HEAD" for "" when a HEAD is refused. Enforces identical strict RFC 9112
+  ;; validation as plain HTTP.
   (def tls-read-http-request ((conn tls/TLSConnection) (buf str) (cfg HttpCfg))
                              -> (tuple sym str (? HttpParseReq) str tls/TLSConnection) !io
     (let ((max-hdr (get cfg ':max-header-bytes))
@@ -1660,7 +1678,7 @@
           (rd-tmo (get cfg ':read-timeout-ms))
           (wr-tmo (get cfg ':write-timeout-ms)))
       (match (tls-read-header-block conn buf max-hdr rd-tmo 0)
-        ((TlsHdrErr c1 tag detail) (vec tag detail nil "" c1))
+        ((TlsHdrErr c1 tag detail head) (vec tag detail nil (head-word head) c1))
         ((TlsHdrOk c1 hdr-block rest0)
          (let* ((hblen (len hdr-block))
                 (first-crlf (string-find hdr-block "\r\n" 0))
@@ -1674,11 +1692,11 @@
                            nil)))
            (cond
              ((not (eq (at rl 0) 'ok))
-              (vec 'bad-request (at rl 1) nil "" c1))
+              (tls-req-error c1 'bad-request (at rl 1) hdr-block))
              ((null headers)
-              (vec 'bad-request "invalid header field" nil "" c1))
+              (tls-req-error c1 'bad-request "invalid header field" hdr-block))
              ((not (request-host-ok-p (at rl 4) (at rl 1) (at rl 2) headers))
-              (vec 'bad-request "missing or invalid Host" nil "" c1))
+              (tls-req-error c1 'bad-request "missing or invalid Host" hdr-block))
              (t
               (let* ((method (at rl 1))
                      (path (at rl 2))
@@ -1694,13 +1712,13 @@
                      (has-cl (has headers "content-length")))
                 (cond
                   ((and has-te has-cl)
-                   (vec 'bad-request "conflicting transfer-encoding and content-length" nil "" c1))
+                   (tls-req-error c1 'bad-request "conflicting transfer-encoding and content-length" hdr-block))
                   (has-te
                    (if (not (eq-ci-slice-p te 0 (len te) "chunked"))
-                     (vec 'bad-request "unsupported transfer-encoding" nil "" c1)
+                     (tls-req-error c1 'bad-request "unsupported transfer-encoding" hdr-block)
                      (match (tls-read-chunked-loop c1 rest0 max-body rd-tmo 0 nil)
-                       ((TlsBufTooLarge c2 msg) (vec 'body-too-large msg nil "" c2))
-                       ((TlsBufErr c2 msg) (vec 'bad-request msg nil "" c2))
+                       ((TlsBufTooLarge c2 msg) (tls-req-error c2 'body-too-large msg hdr-block))
+                       ((TlsBufErr c2 msg) (tls-req-error c2 'bad-request msg hdr-block))
                        ((TlsBufOk c2 body rest1)
                         (vec 'ok ""
                              (map ':method method ':path path ':query query ':version version
@@ -1711,12 +1729,12 @@
                    (let* ((cl0 (get headers "content-length"))
                           (cl (if (stringp cl0) (parse-nonneg-int cl0) -1)))
                      (cond
-                       ((fx< cl 0) (vec 'bad-request "invalid content-length" nil "" c1))
-                       ((fx> cl max-body) (vec 'body-too-large "body too large" nil "" c1))
+                       ((fx< cl 0) (tls-req-error c1 'bad-request "invalid content-length" hdr-block))
+                       ((fx> cl max-body) (tls-req-error c1 'body-too-large "body too large" hdr-block))
                        (t
                         (match (tls-read-exact-body c1 rest0 cl rd-tmo)
-                          ((TlsBufTooLarge c2 msg) (vec 'body-too-large msg nil "" c2))
-                          ((TlsBufErr c2 msg) (vec 'bad-request msg nil "" c2))
+                          ((TlsBufTooLarge c2 msg) (tls-req-error c2 'body-too-large msg hdr-block))
+                          ((TlsBufErr c2 msg) (tls-req-error c2 'bad-request msg hdr-block))
                           ((TlsBufOk c2 body rest1)
                            (vec 'ok ""
                                 (map ':method method ':path path ':query query ':version version
