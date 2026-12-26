@@ -1323,6 +1323,23 @@
     ((or (null rs) (null (cdr rs))) n)
     (t (w4-wpath-scratch (cdr rs) (if (equal (nth 1 (nth 1 rs)) "rt_win_wpath") nil (w4-wpath-bufs (list (nth 1 rs)) nil)) n))))
 
+;; Stock Win64 has no thread start, so the pool keeps zero workers and callers run every branch. Values, errors
+;; and early returns must equal those of the same program on multicore Linux. exe is the emulated Win32 host.
+(def w4-test-win64-par ((st (list i64)) (dir str) (exe str)) -> (list i64) (!io !fs !exec)
+  (let* ((src "tests/multi_target/fixtures/leaf_cabi/pc_win64_par.aln") (elf (cat dir "/par_linux"))
+         (objs (list (cat dir "/par1.obj") (cat dir "/par2.obj")))
+         (built (and (w4-pal-build src objs (list "-O1" "-O2"))
+                     (fx= 0 (nth 0 (exec-argv (list "./build/alien" "--lib-dir" "lib" "-O2" "--file" src "--out-elf" elf))))))
+         (want (if built (exec-argv (list elf "--call" "main")) (list 1 "" "")))
+         (r1 (exec-argv (list exe (nth 0 objs) "p" "C")))
+         (r2 (exec-argv (list exe (nth 1 objs) "p" "C")))
+         ;; The Linux host also prints the value of main.
+         (same (lambda (r) (and (fx= (nth 0 r) 0) (equal (cat (nth 1 r) "0\n") (nth 1 want)))))
+         (ok (and built (fx= (nth 0 want) 0) (has-substr-p (nth 1 want) "\nchurn=") (same r1) (same r2)))
+         (_ (if ok nil (print (cat "    Linux: " (nth 1 want) (nth 2 want) "    -O1: " (nth 1 r1) (nth 2 r1)
+                                   "    -O2: " (nth 1 r2) (nth 2 r2))))))
+    (tally3-check st "win64 live: pmap, pmap-vec, pfold, par-let and future run in the caller with Linux results" ok)))
+
 ;; Execute Win64 programs against the emulated UTF-16 Win32 API of host_win64_pal.aln: the UCRT
 ;; argv rules, UTF-8 file names through every path builtin, and the PAL stat, path, and cwd
 ;; routines called directly.
@@ -1404,8 +1421,10 @@
                         (and (w4-pal-exits exe objs cases cases t)
                              (w4-kept-p (cat d "/a" (w4-hex-text "efbfbd" 0 "")))
                              (w4-kept-p (cat d "/a" (w4-hex-text "f09f9880" 0 "")))))))
-            (tally3-check st7 "win64 PAL live: stat structs, FILETIMEs, long paths, leaks"
-              (w4-pal-direct exe d (append objs (append objs objs)) cwds t))))))))
+            (w4-test-win64-par
+              (tally3-check st7 "win64 PAL live: stat structs, FILETIMEs, long paths, leaks"
+                (w4-pal-direct exe d (append objs (append objs objs)) cwds t))
+              dir exe)))))))
 
 ;; Deterministic LCG step for signature generation.
 (def w4-lcg ((x i64)) -> i64

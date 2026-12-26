@@ -1,0 +1,97 @@
+;;; tests/multi_target/fixtures/leaf_cabi/pc_win64_par.aln
+;;; Parallel builtins on stock Win64, which has no worker threads: win64_coff_test.aln runs this program
+;;; through host_win64_pal.aln and requires the output of the same program on multicore Linux.
+
+;; Print one `label=value` line.
+(def- show ((label str) (v any)) -> i64 !io
+  (progn (print (cat label "=" (format-sexp v))) 0))
+
+;; Work for one branch.
+(def- fib ((n i64)) -> i64
+  (if (fx< n 2) n (fx+ (fib (fx- n 1)) (fib (fx- n 2)))))
+
+;; List of 0..i in front of acc.
+(def- iota ((i i64) (acc (list i64))) -> (list i64)
+  (if (fx< i 0) acc (iota (fx- i 1) (cons i acc))))
+
+;; Fresh strings, so that branch results live on the heap.
+(def- strs ((n i64) (acc (list str))) -> (list str)
+  (if (fx= n 0) acc (strs (fx- n 1) (cons (cat "s" (str n)) acc))))
+
+;; Total length of xs.
+(def- total ((xs (list str)) (n i64)) -> i64
+  (if (null xs) n (total (cdr xs) (fx+ n (len (car xs))))))
+
+;; Nested par-let, 2^d leaves.
+(def- tree ((d i64)) -> i64 !actors
+  (if (fx= d 0) 1 (par-let ((a (tree (fx- d 1))) (b (tree (fx- d 1)))) (fx+ a b))))
+
+;; Each future forces another one.
+(def- chain ((d i64)) -> i64 !actors
+  (if (fx= d 0) 1 (let ((f (future (chain (fx- d 1))))) (fx+ 1 (force f)))))
+
+;; Raise for x equal to k.
+(def- bad-at ((k i64) (x i64)) -> i64
+  (if (fx= x k) (error (cat "bad " (str x))) (fx* x 10)))
+
+;; Return early after a parallel call: the branches must leave this catch frame alone.
+(def- return-after ((x i64)) -> i64 !actors
+  (catch-return
+    (progn (pmap fib (list 7 8 9))
+      (if (fx> x 3) (return-val (fx* 100 x)) 0))))
+
+;; Return early inside one branch.
+(def- return-in ((x i64)) -> i64
+  (catch-return (fx+ 1 (if (fx> x 2) (return-val (fx* x 7)) x))))
+
+;; Allocate through futures and pmap until the collector runs many times.
+(def- churn ((i i64) (acc i64)) -> i64 !actors
+  (if (fx= i 0) acc
+    (let* ((f (future (strs (fx+ 50 (fxand i 31)) nil)))
+           (r (pmap (lambda (n) (strs n nil)) (list 200 300 400))))
+      (churn (fx- i 1) (fx+ acc (fx+ (total (force f) 0) (total (car r) 0)))))))
+
+;; Error text of a failing future.
+(def- failure ((f (future i64))) -> any (!try !actors)
+  (at (xa-try (lambda () (force f))) 1))
+
+;; Whether a failed future keeps its error: running the body again would build a new string each time. This needs no
+;; clock, because the emulated Win32 host only advances its own in Sleep.
+(def- error-cached () -> bool (!try !actors)
+  (let* ((f (future (error (cat "slow boom " (str (fib 12)))))) (a (failure f)) (b (failure f)) (c (failure f)))
+    (and (equal a "slow boom 144") (equal a b) (eq b c))))
+
+;; An error in a branch reaches the caller, and the first failing branch wins.
+(def- errors () -> i64 (!io !try !actors)
+  (progn
+    (show "err-pmap" (xa-try (lambda () (pmap (lambda (x) (bad-at (fxor x 1) (fxor x 1))) (list 5 6 7)))))
+    (show "err-vec" (xa-try (lambda () (pmap-vec (lambda (x) (bad-at 4 x)) (vec 1 2 3 4 5)))))
+    (show "trap" (xa-try (lambda () (pmap-vec (lambda (x) (/ 10 (fx- x 3))) (vec 1 2 3 4 5 6)))))
+    (show "err-fold" (xa-try (lambda () (pfold (lambda (x) (bad-at 70 x)) (lambda (a b) (fx+ a b)) 0 (iota 99 nil)))))
+    (show "err-par" (xa-try (lambda () (par-let ((a (bad-at 1 2)) (b (bad-at 2 2)) (c (bad-at 9 9))) (list a b c)))))
+    (show "err-nested" (xa-try (lambda () (par-let ((a (force (future (bad-at 1 1)))) (b 2)) (fx+ a b)))))
+    (let ((f (future (bad-at 1 1))))
+      (show "err-force" (list (futurep f) (xa-try (lambda () (force f))) (xa-try (lambda () (force f))))))
+    (show "error-cached" (error-cached))
+    ;; Nested parallel calls must not use up the catch records that xa-try needs.
+    (show "chain-in-try" (xa-try (lambda () (chain 1900))))
+    (show "after-errors" (pmap (lambda (x) (bad-at 0 x)) (list 1 2)))))
+
+(def main () -> i64 (!io !try !actors)
+  (progn
+    (show "pmap" (pmap fib (iota 15 nil)))
+    (show "pmap-empty" (pmap fib nil))
+    (show "pmap-vec" (pmap-vec (lambda (x) (cat "v" (str x))) (vec 1 2 3 4 5 6 7 8 9)))
+    (show "pfold" (pfold (lambda (x) (fx* x x)) (lambda (a b) (fx+ a b)) 0 (iota 999 nil)))
+    (show "par-let" (par-let ((a (fib 10)) (b "two") (c (list 3.5 'sym))) (list a b c)))
+    (show "tree" (tree 9))
+    (show "chain" (chain 200))
+    (let ((f (future (fib 12))))
+      (show "shared" (par-let ((a (force f)) (b (fx+ 1 (force f)))) (list a b (force f)))))
+    (show "nested" (pmap (lambda (n) (pfold (lambda (x) x) (lambda (a b) (fx+ a b)) 0 (iota n nil))) (list 3 40 50)))
+    (show "return-after" (list (return-after 5) (return-after 1)))
+    (show "return-in" (par-let ((a (return-in 9)) (b (return-in 1))) (list a b (pmap return-in (list 1 2 3 4)))))
+    (show "arena" (with-arena (total (car (pmap (lambda (n) (strs n nil)) (list 30 40))) 0)))
+    (errors)
+    (show "churn" (churn 400 0))
+    0))
