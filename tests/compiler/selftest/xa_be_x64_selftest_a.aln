@@ -1183,8 +1183,8 @@
   (let* ((r1 (xa-air-parse-str (xa-be-x64-w4pa-h2-src "q")))
          (r0 (xa-air-parse-str (xa-be-x64-w4pa-h2-src "a"))))
     (if (or (xa-air-err-p r1) (xa-air-err-p r0)) nil
-      (let* ((pf1 (car (xa-air-mod-funcs (cdr r1)))) (fd1 (xa-air-opt-o2-guard-fold-fn (nth 1 (xa-air-mod-funcs (cdr r1)))))
-             (pf0 (car (xa-air-mod-funcs (cdr r0)))) (fd0 (xa-air-opt-o2-guard-fold-fn (nth 1 (xa-air-mod-funcs (cdr r0)))))
+      (let* ((pf1 (car (xa-air-mod-funcs (cdr r1)))) (fd1 (nth 1 (xa-air-mod-funcs (cdr r1))))
+             (pf0 (car (xa-air-mod-funcs (cdr r0)))) (fd0 (nth 1 (xa-air-mod-funcs (cdr r0))))
              (t1 (xa-air-print-fn fd1)) (t0 (xa-air-print-fn fd0))
              (m1 (xa-air-mk-mod "h2d1" nil (list pf1 fd1) nil))
              (m0 (xa-air-mk-mod "h2d0" nil (list pf0 fd0) nil))
@@ -1196,41 +1196,6 @@
              (not (xa-air-err-p c1)) (not (xa-air-err-p c0))
              (car (xa-be-x64-check-ir ir1 nil 0)) (car (xa-be-x64-check-ir ir0 nil 0))
              (xa-be-x64-ir-has-and8-p ir1) (not (xa-be-x64-ir-has-and8-p ir0)))))))
-
-;; Verify Wave-4P-A x64 MIR `shl`/`shlx` + `and` peephole with legal imm32 masks, 59/60/63 helpers, and H2 lowering.
-(def- xa-be-x64-w4pa-selftest ()
-  (if (and (xa-be-x64-sta-all (k m ok) (eq (xa-be-x64-pp-shl-mask-noop-p k m) ok)
-             '((59 -576460752303423488 t) (59 -576460752303423489 nil)
-               (60 -1152921504606846976 t) (60 -1152921504606846977 nil)
-               (63 -9223372036854775808 t) (62 -9223372036854775808 nil)))
-           (xa-be-x64-sta-all (in out) (equal (xa-be-x64-pp-shl-and-rw in) out)
-             '((((34 0 3) (31 0 -8) (21)) ((34 0 3) (21)))
-               (((4 1 3) (384 0 0 1) (31 0 -8) (21)) ((4 1 3) (34 0 3) (21)))
-               (((34 0 31) (31 0 -2147483648) (21)) ((34 0 31) (21)))
-               (((34 0 32) (31 0 -2147483648) (21)) ((34 0 32) (21)))))
-           ;; Negative controls: insufficient shift/mask, live flags, R6 (`shl 1|2` keeps `and -2|-4`),
-           ;; R7/R8 (`shr-ri` anywhere in fn keeps every `and`, masks keeping tag bits `-1`/`-2`/`-4`, pop clobber).
-           (xa-be-x64-sta-all (ir) (eq (xa-be-x64-pp-shl-and-rw ir) ir)
-             '((((34 0 30) (31 0 -2147483648) (21)))
-               (((4 1 2) (384 0 0 1) (31 0 -8) (21)))
-               (((34 0 3) (31 0 -16) (21)))
-               (((34 0 3) (31 0 -8) (5 "e" ".L1") (21)))
-               (((4 1 3) (384 0 2 1) (31 0 -8) (21)))
-               (((34 0 1) (31 0 -2) (21)))
-               (((4 1 2) (384 0 0 1) (31 0 -4) (21)))
-               (((34 0 3) (31 0 -8) (35 0 3) (21)))
-               (((34 0 3) (31 0 -8) (31 0 -1) (35 0 3) (21)))
-               (((4 1 3) (384 0 0 1) (31 0 -8) (1 2 0) (0 7) (35 2 3) (21)))
-               (((34 0 3) (31 0 -8) (145 32 2 2) (35 0 3) (21)))
-               (((35 2 1) (34 0 3) (31 0 -8) (21)))
-               (((34 0 3) (31 0 -2) (21)))
-               (((34 0 3) (31 0 -4) (21)))
-               (((4 1 3) (384 0 0 1) (31 0 -2) (21)))
-               (((34 0 3) (31 0 -1) (21)))
-               (((4 4 3) (19 2) (384 0 0 4) (31 0 -8) (21)))))
-           (xa-be-x64-w4pa-h2-selftest))
-    t
-    (error "x64 selftest: w4pa shl-and peephole / h2 failed")))
 
 ;; Build the function label map used by `xa-be-x64-selftest`.
 (def- xa-be-x64-st-fn-lbl-map ()
@@ -1623,7 +1588,8 @@
 
 ;; Main x86-64 backend selftest suite: runs pre-checks, compiles the full AIR-L module, and combines all sub-suites.
 (def xa-be-x64-selftest () (!try)
-  (let* ((_ (xa-be-x64-w4pa-selftest)) (_ (xa-be-x64-jtbl-mask-selftest)) (_ (xa-be-x64-lsr-sw2-selftest))
+  (let* ((_ (if (xa-be-x64-w4pa-h2-selftest) t (error "x64 selftest: dst-1 owned fix fact failed")))
+         (_ (xa-be-x64-jtbl-mask-selftest)) (_ (xa-be-x64-lsr-sw2-selftest))
          (_ (xa-be-x64-sw-live-selftest)) (_ (xa-be-x64-backedge-scrub-selftest))
          (_ (xa-be-x64-stream-fusions-selftest)) (_ (xa-be-x64-stream-fusions-edge-selftest))
          (_ (xa-be-x64-stream-obj-neg-selftest))
@@ -1854,24 +1820,10 @@
       (list (xa-cat3 "(" (xa-be-x64-mir-dump-root) " \"air\"\nnil\n") sl "\n" smir ")\n"))
     0))
 
-;; Map Wave-4P-A `-O2` passes across function list `fs` in `xa-air-opt-o2-final-polish-fn` order: `r2-urange-fold`,
-;; `o2-guard-fold`, then `bitop-fold`.
+;; Map the `-O2` polish passes that rewrite masks across function list `fs` in production order: `r2-urange-fold`, then `bitop-fold`.
 (def- xa-be-x64-w4pa-opt-fns (fs acc)
   (if (null fs) (reverse acc)
-    (let* ((f1 (xa-air-opt-o2-guard-fold-fn (xa-air-opt-r2-urange-fold-fn (car fs))))
-           (f2 (xa-air-opt-bitop-fold-fn f1)))
-      (xa-be-x64-w4pa-opt-fns (cdr fs) (cons f2 acc)))))
-
-;; Mark every function of `fs` named `rmv_*` `raw-mv`, an internal attribute that the AIR-L parser rejects.
-(def- xa-be-x64-w4pa-mark-rmv (fs acc)
-  (if (null fs) (reverse acc)
-    (let ((f (car fs)))
-      (xa-be-x64-w4pa-mark-rmv (cdr fs)
-        (cons (if (fx= (string-find (str (xa-air-fn-name f)) "rmv_" 0) 0)
-                (xa-air-mk-fn (xa-air-fn-name f) (xa-air-fn-params f) (xa-air-fn-rets f) (xa-air-fn-effects f) (xa-air-fn-caps f) (xa-air-fn-blocks f)
-                  (xa-air-fn-valtbl f) (xa-air-fn-valord f) (xa-air-fn-blkidx f) (cons "raw-mv" (xa-air-fn-attrs f)))
-                f)
-          acc)))))
+    (xa-be-x64-w4pa-opt-fns (cdr fs) (cons (xa-air-opt-bitop-fold-fn (xa-air-opt-r2-urange-fold-fn (car fs))) acc))))
 
 ;; Optimize an AIR-L module with Wave-4P-A passes, verify AIR-L, and dump strict `-O2` MIR for `alien-ir-verify --air-file`.
 (def xa-be-x64-w4pa-opt-mir-dump-cli () (!io !fs-rw)
@@ -1881,7 +1833,7 @@
          (pr (xa-air-parse-str (read-file in-path)))
          (m0 (if (car pr) (cdr pr) (error (cat "x64 AIR-L parse failed: " (str (cdr pr))))))
          (m (xa-air-mk-mod (xa-air-mod-name m0) (xa-air-mod-data m0)
-              (xa-be-x64-w4pa-opt-fns (xa-be-x64-w4pa-mark-rmv (xa-air-mod-funcs m0) nil) nil) (xa-air-mod-attrs m0)))
+              (xa-be-x64-w4pa-opt-fns (xa-air-mod-funcs m0) nil) (xa-air-mod-attrs m0)))
          (vr (xa-air-verify-mod-opts m t))
          (_ (if (car vr) t (error (xa-air-drv-join-errs (nth 1 vr) ""))))
          (funcs (xa-air-mod-funcs m))

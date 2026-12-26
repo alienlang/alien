@@ -1959,8 +1959,7 @@
 ;; Precondition: caller already verified `(not (xa-be-x64-lv-has-lcall-p ir nil nil))` (no local-label `op 9` calls).
 (def xa-be-x64-pp-hoist-bt-mask-cached (ir no-mv-ret-p rl-tok sc0 bk0)
   (let* ((fl0 (if (null sc0) -1 (nth 4 sc0))) (reloc-ok-p (if (eq rl-tok 'o2-strict) 'o2 rl-tok))
-         (ir0a (if (and (not (null sc0)) (fx= (fxand fl0 8) 0)) ir (xa-be-x64-pp-inv-br-rw ir (eq rl-tok 'o2-strict))))
-         (ir0 (if (eq rl-tok 'o2-strict) (xa-be-x64-pp-shl-and-rw ir0a) ir0a))
+         (ir0 (if (and (not (null sc0)) (fx= (fxand fl0 8) 0)) ir (xa-be-x64-pp-inv-br-rw ir (eq rl-tok 'o2-strict))))
          (sc1 (if (eq ir0 ir) sc0 nil))
          (fl1 (if (null sc1) -1 (nth 4 sc1)))
          (hbm (if (if (not (null sc1)) (fx= (fxand fl1 4) 0) (not (xa-be-x64-pp-hbm-has-bt-p ir0))) (cons ir0 nil)
