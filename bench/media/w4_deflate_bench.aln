@@ -524,6 +524,7 @@
 (def- run-check-prod ((tmp str) (alien str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((dsrc (read-file "lib/compressors_mods/deflate.aln"))
          (extracted (cat (extract-def-form dsrc "imin") "\n"
+                         (extract-def-form dsrc "rev8-lut") "\n"
                          (extract-def-form dsrc "rev15") "\n"
                          (extract-def-form dsrc "stream-init-hint-range") "\n"
                          (extract-def-form dsrc "gz-bgzf?") "\n"
