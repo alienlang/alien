@@ -3,7 +3,7 @@
 ;;; Ports pure-integer geometry, variant indexing, kernel-name formatting, launch planning,
 ;;; aliasing/shape/bounds validation, header/footer wire validation & encoding, segment table
 ;;; layout, timeout parsing, preflight fingerprinting, and verb classification out of
-;;; ext/ml/rt_cuda_kv_quant.h and ext/ml/rt_cuda_kv_xfer.h (21 hidden kv_as_* exports).
+;;; ext/ml/rt_cuda_kv_quant.h and ext/ml/rt_cuda_kv_xfer.h (25 hidden kv_as_* exports).
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--quoted-def auto --strict-unpriv
 ;;; --verify-ir --visibility hidden; standalone, @fs-prelude groups only).
 ;; @fs-prelude: dec32
@@ -846,4 +846,77 @@
         (if (and (= n 22) (>= argc 6) (= (load-u64 v 10) 6866947409428435536) (= (load-u32 v 18) 1162889552))
           (return 8))
         (if (and (= n 19) (= argc 4) (= (load-u64 v 10) 5785243566733477202) (= (at v 18) 69)) (return 9))
+        (return -1)))
+
+    ;; Evaluates group work query for rt_kvx_group_work: 0=none/unowned, 1=unfenced kv_stream, 2=fenced by tail[pg_id].
+    (def kv_as_kvx_group_work_state ((has_stream i64) (owns_sess i64) (pg_id i64) (pg_own_ok i64)
+                                     (pending_mask i64) (async_pending i64) (async_pg i64) (has_tail i64)) -> i64
+      (if (or (= has_stream 0) (= owns_sess 0) (< pg_id 0) (>= pg_id 16) (= pg_own_ok 0)) (return 0))
+      (let ((bit i64 (shl 1 pg_id)))
+        (if (or (!= (bit-and pending_mask bit) 0) (and (!= async_pending 0) (= async_pg pg_id)))
+          (return 1))
+        (if (= has_tail 0) (return 0))
+        (return 2)))
+
+    ;; Evaluates cross-group handoff on kv_stream: -1=no-op (same or none), else prev group index in [0..15].
+    (def kv_as_kvx_handoff_slot ((prev_mask i64) (bit i64)) -> i64
+      (let ((pm i64 (bit-and prev_mask 65535)) (b i64 (bit-and bit 65535)))
+        (if (or (= pm 0) (= pm b)) (return -1))
+        (return (ctz pm))))
+
+    ;; Validates RPC async-pending/shape invariants and writes [lo, hi] int bounds pairs into out_bd (>= 80B).
+    ;; Returns number of int args to parse (2..5), or -1 async_pending conflict, -2 bad prefill shape/argc, -3 invalid.
+    (def kv_as_kvx_rpc_prep ((vid i64) (async_pending i64) (spec i64) (batch i64)
+                             (cap i64) (vocab i64) (argc i64) (out_bd (slice u8 mut))) -> i64
+      (if (or (slice-null? out_bd) (< (len out_bd) 80)) (return -3))
+      (if (= vid 7)
+        (progn
+          (if (= async_pending 0) (return -1))
+          (put-u64! out_bd 0 0) (put-u64! out_bd 8 63)
+          (put-u64! out_bd 16 0) (put-u64! out_bd 24 1)
+          (return 2)))
+      (if (or (< vid 4) (> vid 9)) (return -3))
+      (if (!= async_pending 0) (return -1))
+      (put-u64! out_bd 0 0) (put-u64! out_bd 8 15)
+      (put-u64! out_bd 16 0) (put-u64! out_bd 24 255)
+      (if (= vid 4)
+        (progn
+          (put-u64! out_bd 32 0) (put-u64! out_bd 40 63)
+          (put-u64! out_bd 48 1) (put-u64! out_bd 56 cap)
+          (put-u64! out_bd 64 0) (put-u64! out_bd 72 (- vocab 1))
+          (return 5)))
+      (if (or (= vid 5) (= vid 9))
+        (progn
+          (put-u64! out_bd 32 0) (put-u64! out_bd 40 63)
+          (put-u64! out_bd 48 0) (put-u64! out_bd 56 1)
+          (return 4)))
+      (if (= vid 6)
+        (progn
+          (put-u64! out_bd 32 1) (put-u64! out_bd 40 cap)
+          (put-u64! out_bd 48 0) (put-u64! out_bd 56 2)
+          (return 4)))
+      ;; vid == 8 (PREFILL_PIPE)
+      (let ((b i64 (if (!= spec 0) spec batch)))
+        (if (or (and (= spec 0) (!= batch 1)) (<= b 0) (> b 64) (!= argc (+ 5 b))) (return -2))
+        (put-u64! out_bd 32 0) (put-u64! out_bd 40 0)
+        (put-u64! out_bd 48 0) (put-u64! out_bd 56 (- cap b))
+        (put-u64! out_bd 64 1) (put-u64! out_bd 72 b)
+        (return 5)))
+
+    ;; Unified KV transfer verb dispatch policy:
+    ;; 0=non-match, 1=CLOSE(no drain), 100..115=CLOSE(drain pg id-100), 2..9=RPC vid,
+    ;; -1=invalid verb/argc, -2=capture forbidden, -3=no active model, -4=busy(foreign owner).
+    (def kv_as_kvx_dispatch_plan ((v (slice u8)) (argc i64) (is_cap i64) (has_model i64)
+                                  (owns_sess i64) (pending_mask i64)) -> i64
+      (let ((vid i64 (call-leaf kv_as_kvx_classify_verb v argc)))
+        (if (= vid 0) (return 0))
+        (if (= vid 1)
+          (let ((pm i64 (bit-and pending_mask 65535)))
+            (if (!= pm 0) (return (+ 100 (ctz pm))))
+            (return 1)))
+        (if (!= is_cap 0) (return -2))
+        (if (= vid 2) (return (if (= owns_sess 0) -4 2)))
+        (if (= vid 3) (return 3))
+        (if (= has_model 0) (return -3))
+        (if (and (>= vid 4) (<= vid 9)) (return vid))
         (return -1)))))

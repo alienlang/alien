@@ -4,14 +4,15 @@
 ;;; rt_parquet_wire_leaves.aln, rt_parquet_arrow_leaves.aln) covering ext/ml/rt_dyn_emb.h and
 ;;; ext/ml/rt_parquet_ops.h:
 ;;;   1. Cross-arch build + alien-ir-verify --strict-unpriv on host ELF64 + AArch64 ELF64 + AArch64 Mach-O64.
-;;;   2. Strict symbol hygiene (46 GLOBAL HIDDEN exports = 16 de_as_ + 11 pq_as_ + 3 pqw_ + 16 pqa_,
+;;;   2. Strict symbol hygiene (56 GLOBAL HIDDEN exports = 16 de_as_ + 15 pq_as_ + 3 pqw_ + 22 pqa_,
 ;;;      0 UND, 0 leaked dynsyms in libalien_ml_rt.so/.dylib, ELF & Darwin Mach-O aware).
 ;;;   3. Fail-closed #ifndef ALIEN_ML_HAVE_W7A_LEAVES #error guards on both C headers.
 ;;;   4. C11 differential & adversarial oracle (GCC -fstack-protector-all, Clang trapping-UBSan, Valgrind
-;;;      Memcheck 0 errors/0 leaks) exercising all 46 leaves including checked-in Parquet V1/V2/Dict/Snappy/
-;;;      CRC32/List fixtures, checked-in Arrow File/Stream fixtures, PT_MAP bit-63 varint rejection, Arrow
-;;;      OPEN vs READ_BATCH parse-timing parity, LFU sift-up & sift-down + per_row=36 parity, BWD error
-;;;      precedence + 12B/bucket dedup, and direct C-ABI out-of-range fail-closed checks (zero SIGILL).
+;;;      Memcheck 0 errors/0 leaks) exercising all 56 leaves + live rt_parquet_ops.h (pq_emit_dense n==0 NULL,
+;;;      i32/i64/f32/f64/FLT_MAX/PP_PREP, pq_dispatch row>rows & list final offset) including checked-in Parquet
+;;;      V1/V2/Dict/Snappy/CRC32/List fixtures, checked-in Arrow File/Stream fixtures, PT_MAP bit-63 varint
+;;;      rejection, Arrow OPEN vs READ_BATCH parse-timing parity, LFU sift-up & sift-down + per_row=36 parity,
+;;;      BWD error precedence + 12B/bucket dedup, and direct C-ABI out-of-range fail-closed checks (zero SIGILL).
 ;;;   5. Live daemon E2E over Pure-Alien Parquet V1 Snappy+CRC32 fixture (verifying raw, mod, Murmur32,
 ;;;      and CSR offset bytes), checked-in Parquet V1/V2/Dict/List/CRC32 & Arrow File/Stream fixtures,
 ;;;      and DYN_EMB_CREATE/LOOKUP/BWD_ADAGRAD(incl. error precedence)/STATS/FREE.
@@ -125,21 +126,21 @@
            (progn (print (cat "[PASS] Shared-library leak audit: fresh, W7A present, 0 leaked dynsyms in " so)) t)
            nil))))))
 
-;; Verifies strict symbol hygiene across host AND AArch64 ELF64 objects (16+14+16 = 46 HIDDEN, 0 UND) + .so leak check.
+;; Verifies strict symbol hygiene across host AND AArch64 ELF64 objects (16+18+22 = 56 HIDDEN, 0 UND) + .so leak check.
 (def- verify-symbol-hygiene! ((odir str) (od-a64 str)) -> bool (!io !fs-ro !exec)
   (let ((darwin (darwin-p)))
     (if (and (verify-one-obj-hygiene! (sh/path-join odir "rt_dyn_emb_leaves.o") "de_as_" 16 darwin)
-             (verify-one-obj-hygiene! (sh/path-join odir "rt_parquet_wire_leaves.o") "pq_as_" 11 darwin)
+             (verify-one-obj-hygiene! (sh/path-join odir "rt_parquet_wire_leaves.o") "pq_as_" 15 darwin)
              (verify-one-obj-hygiene! (sh/path-join odir "rt_parquet_wire_leaves.o") "pqw_" 3 darwin)
-             (verify-one-obj-hygiene! (sh/path-join odir "rt_parquet_arrow_leaves.o") "pqa_" 16 darwin)
+             (verify-one-obj-hygiene! (sh/path-join odir "rt_parquet_arrow_leaves.o") "pqa_" 22 darwin)
              (if darwin
                t
                (and (verify-one-obj-hygiene! (sh/path-join od-a64 "rt_dyn_emb_leaves.o") "de_as_" 16 nil)
-                    (verify-one-obj-hygiene! (sh/path-join od-a64 "rt_parquet_wire_leaves.o") "pq_as_" 11 nil)
+                    (verify-one-obj-hygiene! (sh/path-join od-a64 "rt_parquet_wire_leaves.o") "pq_as_" 15 nil)
                     (verify-one-obj-hygiene! (sh/path-join od-a64 "rt_parquet_wire_leaves.o") "pqw_" 3 nil)
-                    (verify-one-obj-hygiene! (sh/path-join od-a64 "rt_parquet_arrow_leaves.o") "pqa_" 16 nil)))
+                    (verify-one-obj-hygiene! (sh/path-join od-a64 "rt_parquet_arrow_leaves.o") "pqa_" 22 nil)))
              (verify-so-zero-leaks! darwin))
-      (progn (print "[PASS] Symbol hygiene: 0 UND, 46 GLOBAL HIDDEN exports (16+14+16) across host & AArch64 ELF64") t)
+      (progn (print "[PASS] Symbol hygiene: 0 UND, 56 GLOBAL HIDDEN exports (16+18+22) across host & AArch64 ELF64") t)
       nil)))
 
 ;; Verifies both rt_dyn_emb.h and rt_parquet_ops.h fail closed with #error without -DALIEN_ML_HAVE_W7A_LEAVES.
@@ -229,6 +230,10 @@
       "extern int64_t pq_as_index_group_chunks(const uint8_t *, int64_t, uint8_t *, int64_t, uint8_t *, int64_t, int64_t);"
       "extern int64_t pq_as_parse_chunk(const uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t);"
       "extern int64_t pq_as_parse_page_hdr(const uint8_t *, int64_t, uint8_t *, int64_t);"
+      "extern int64_t pq_as_grow_cap(int64_t, int64_t, int64_t, int64_t, int64_t);"
+      "extern int64_t pq_as_page_buf_plan(int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
+      "extern int64_t pq_as_plain_plan(const uint8_t *, int64_t, uint8_t *, int64_t);"
+      "extern int64_t pq_as_window_finish(const uint8_t *, int64_t);"
       "#define RO const void *, int64_t"
       "#define RW void *, int64_t"
       "extern int64_t pqw_page_extent(RO, int64_t, RW);"
@@ -250,6 +255,12 @@
       "extern int64_t pqa_as_parse_hex_path(const uint8_t *, int64_t, uint8_t *, int64_t);"
       "extern int64_t pqa_as_find_group(const uint8_t *, int64_t, int64_t, int64_t);"
       "extern int64_t pqa_as_match_verb(const uint8_t *, int64_t);"
+      "extern int64_t pqa_as_open_probe(int64_t, int64_t, const uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t);"
+      "extern int64_t pqa_as_arrow_msg_hdr(const uint8_t *, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
+      "extern int64_t pqa_as_arrow_block_check(const uint8_t *, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
+      "extern int64_t pqa_as_format_schema(int64_t, const uint8_t *, int64_t, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t);"
+      "extern int64_t pqa_as_err_code(int64_t, int64_t, int64_t);"
+      "extern int64_t pqa_as_parse_cmd(int64_t, const uint8_t *, int64_t, uint8_t *, int64_t, uint8_t *, int64_t);"
       "static uint32_t ref_mur32(const uint8_t *p, size_t n, uint32_t seed) {"
       "  uint32_t h = seed; size_t nb = n / 4;"
       "  for (size_t i = 0; i < nb; ++i) { uint32_t k; memcpy(&k, p + i * 4, 4); k *= 0xcc9e2d51u; k = (k << 15) | (k >> 17); k *= 0x1b873593u; h ^= k; h = (h << 13) | (h >> 19); h = h * 5u + 0xe6546b64u; }"
@@ -613,8 +624,227 @@
       "  assert(pqa_as_find_group((const uint8_t *)grps, sizeof(grps), 3, 0) == 0 && pqa_as_find_group((const uint8_t *)grps, sizeof(grps), 3, 25) == 1 && pqa_as_find_group((const uint8_t *)grps, sizeof(grps), 3, 34) == 2);"
       "  assert(pqa_as_match_verb((const uint8_t *)\"PARQUET_READ_BATCH\", 18) == 4);"
       "  assert(pqa_as_match_verb((const uint8_t *)\"ARROW_OPEN\", 10) == 5);"
+      "  /* 4. BD8 new pq_as_* & pqa_as_* leaves: grow_cap (incl. exact-cap u<= boundary), page_buf_plan, plain_plan, window_finish, open_probe, msg_hdr, block_check, format_schema, err_code, parse_cmd + hostile totality */"
+      "  assert(pq_as_grow_cap(10, 64, 64, 20, 1024) == 0 && pq_as_grow_cap(32, 64, 64, 32, 1024) == 0 && pq_as_grow_cap(32, 64, 64, 33, 1024) == 128);"
+      "  assert(pq_as_grow_cap(0, 0, 0, 10, 1024) == 64);"
+      "  assert(pq_as_grow_cap(64, 64, 64, 10, 80) == 80 && pq_as_grow_cap(0, 0, 268435456, 1, 268435456) == -1);"
+      "  int64_t bp[4]; assert(pq_as_page_buf_plan(110, 10, 100, 30, (uint8_t *)bp, 32) == 1 && bp[0] == 10);"
+      "  assert(pq_as_page_buf_plan(120, 40, 100, 30, (uint8_t *)bp, 32) == 0 && bp[0] == 20 && bp[1] == 10 && bp[2] == 130 && bp[3] == 30);"
+      "  uint64_t ppage[12] = {0}; ppage[3] = 4; int64_t pio[8] = {1, 0, 16, 2, 10, 3, 6, 0};"
+      "  assert(pq_as_plain_plan((const uint8_t *)ppage, 96, (uint8_t *)pio, 64) == 0 && pio[0] == 4 && pio[1] == 12 && pio[2] == 3 && pio[3] == 6);"
+      "  pio[0] = 1; pio[2] = 12; assert(pq_as_plain_plan((const uint8_t *)ppage, 96, (uint8_t *)pio, 64) == 1);"
+      "  ppage[3] = (UINT64_C(1) << 62); pio[0] = 1; pio[1] = 1; pio[2] = 0; assert(pq_as_plain_plan((const uint8_t *)ppage, 96, (uint8_t *)pio, 64) == 1);"
+      "  int64_t wf[13] = {100, 100, 10, 10, 10, 10, -1, 0, 0, 0, 2, 7, 5};"
+      "  assert(pq_as_window_finish((const uint8_t *)wf, sizeof(wf)) == 0);"
+      "  wf[12] = 4; assert(pq_as_window_finish((const uint8_t *)wf, sizeof(wf)) == 1);"
+      "  uint8_t par_h[4] = {'P','A','R','1'}, par_t[8] = {16,0,0,0,'P','A','R','1'}; int64_t opo[2];"
+      "  assert(pqa_as_open_probe(0, 100, par_h, 4, NULL, 0, (uint8_t *)opo, 16) == 1 && opo[0] == 92 && opo[1] == 8);"
+      "  assert(pqa_as_open_probe(0, 100, par_h, 4, par_t, 8, (uint8_t *)opo, 16) == 0 && opo[0] == 76 && opo[1] == 16);"
+      "  uint8_t strm_h[6] = {0xff,0xff,0xff,0xff,16,0};"
+      "  assert(pqa_as_open_probe(1, 100, strm_h, 6, NULL, 0, (uint8_t *)opo, 16) == 2);"
+      "  uint8_t mpfx[8] = {0xff,0xff,0xff,0xff,32,0,0,0}; int64_t mho[3];"
+      "  assert(pqa_as_arrow_msg_hdr(mpfx, 8, 16, 128, (uint8_t *)mho, 24) == 1 && mho[0] == 24 && mho[1] == 32 && mho[2] == 56);"
+      "  uint8_t eos4[4] = {0,0,0,0}; assert(pqa_as_arrow_msg_hdr(eos4, 4, 100, 104, (uint8_t *)mho, 24) == 0);"
+      "  uint8_t blk[24] = {0}; uint64_t b_off = 32, b_bsz = 64; uint32_t b_msz = 16;"
+      "  memcpy(blk, &b_off, 8); memcpy(blk + 8, &b_msz, 4); memcpy(blk + 16, &b_bsz, 8); int64_t bat = 0;"
+      "  assert(pqa_as_arrow_block_check(blk, 24, 0, 0, 8, 256, 0, 0, (uint8_t *)&bat, 8) == 0 && bat == 32);"
+      "  assert(pqa_as_arrow_block_check(blk, 24, 0, 1, 0, 0, 16, 64, NULL, 0) == 0);"
+      "  assert(pqa_as_arrow_block_check(blk, 24, 0, 1, 0, 0, 17, 64, NULL, 0) == -1);"
+      "  /* M2-P1: Arrow block body_size mismatch MUST reject! */"
+      "  assert(pqa_as_arrow_block_check(blk, 24, 0, 1, 0, 0, 16, 65, NULL, 0) == -1);"
+      "  /* M2-P3: plain_plan window end strictly clipped (rows=2, n=4 -> rn=6 > end=5)! */"
+      "  { uint64_t cp[12] = {0}; cp[3] = 4; int64_t cio[8] = {1, 0, 16, 2, 10, 3, 5, 0};"
+      "    assert(pq_as_plain_plan((const uint8_t *)cp, 96, (uint8_t *)cio, 64) == 0);"
+      "    assert(cio[0] == 4 && cio[1] == 8 && cio[2] == 2 && cio[3] == 6); }"
+      "  /* M2-P5: metadata-limit exact -12 (PQ_META_LIMIT) vs 64 MiB exact ok! */"
+      "  { uint8_t pt64[8] = {0,0,0,4,'P','A','R','1'}, pt65[8] = {1,0,0,4,'P','A','R','1'};"
+      "    uint8_t ah[6] = {'A','R','R','O','W','1'};"
+      "    uint8_t at65[10] = {1,0,0,4,'A','R','R','O','W','1'};"
+      "    uint8_t mh64[4] = {0,0,0,4}, mh65[4] = {1,0,0,4};"
+      "    assert(pqa_as_open_probe(0, 70000000, par_h, 4, pt64, 8, (uint8_t *)opo, 16) == 0);"
+      "    assert(pqa_as_open_probe(0, 70000000, par_h, 4, pt65, 8, (uint8_t *)opo, 16) == -12);"
+      "    assert(pqa_as_open_probe(1, 70000000, ah, 6, at65, 10, (uint8_t *)opo, 16) == -12);"
+      "    assert(pqa_as_arrow_msg_hdr(mh64, 4, 0, 70000000, (uint8_t *)mho, 24) == 1);"
+      "    assert(pqa_as_arrow_msg_hdr(mh65, 4, 0, 70000000, (uint8_t *)mho, 24) == -12);"
+      "    assert(pqa_as_err_code(12, 0, 1) == ((3 << 8) | 12));"
+      "    assert(pqa_as_err_code(12, 1, 1) == ((3 << 8) | 12)); }"
+      "  /* Hostile totality regressions (Neon H2 + Opus M1): boff=INT64_MAX, neg meta/out lens, huge nl! */"
+      "  assert(pqa_as_arrow_block_check(blk, 24, INT64_MAX, 0, 0, 256, 0, 0, (uint8_t *)&bat, 8) == -1);"
+      "  assert(pqa_as_arrow_block_check(blk, -4, 0, 0, 0, 256, 0, 0, (uint8_t *)&bat, 8) == -1);"
+      "  assert(pqa_as_arrow_block_check(NULL, 24, 0, 0, 0, 256, 0, 0, (uint8_t *)&bat, 8) == -1);"
+      "  /* format_schema, err_code, parse_cmd */"
+      "  { const uint8_t smeta[] = \"ab\"; PqColDesc scols[2] = {{0, 1, 0,0,0,0,0,0, 1, 0, 0,0,0,0, 0}, {1, 1, 0,0,0,0,0,0, 5, 4, 0,0,0,0, 0}};"
+      "    char sout[128] = {0};"
+      "    assert(pqa_as_format_schema(42, (const uint8_t *)scols, sizeof(scols), 2, smeta, 2, (uint8_t *)sout, sizeof(sout)) > 0);"
+      "    assert(strcmp(sout, \"42 2 61 i32 0 62 bytes 1\") == 0);"
+      "    assert(pqa_as_format_schema(42, (const uint8_t *)scols, sizeof(scols), 2, smeta, 2, (uint8_t *)sout, 8) == -1);"
+      "    assert(pqa_as_format_schema(42, (const uint8_t *)scols, sizeof(scols), 2, smeta, -4, (uint8_t *)sout, sizeof(sout)) == -1);"
+      "    assert(pqa_as_format_schema(42, (const uint8_t *)scols, sizeof(scols), 2, smeta, 2, (uint8_t *)sout, -4) == -1);"
+      "    PqColDesc hcol = {0, (UINT64_C(1) << 62), 0,0,0,0,0,0, 1, 0, 0,0,0,0, 0};"
+      "    assert(pqa_as_format_schema(42, (const uint8_t *)&hcol, sizeof(hcol), 1, smeta, 2, (uint8_t *)sout, sizeof(sout)) == -1);"
+      "    PqColDesc ncol = {0, UINT64_MAX, 0,0,0,0,0,0, 1, 0, 0,0,0,0, 0};"
+      "    assert(pqa_as_format_schema(42, (const uint8_t *)&ncol, sizeof(ncol), 1, smeta, 2, (uint8_t *)sout, sizeof(sout)) == -1);"
+      "    assert(pqa_as_err_code(7, 1, 0) == ((3 << 8) | 17) && pqa_as_err_code(7, 0, 0) == ((3 << 8) | 7));"
+      "    assert(pqa_as_err_code(1, 0, 1) == 0 && pqa_as_err_code(1, 0, 0) == 1 && pqa_as_err_code(2, 0, 0) == ((1 << 8) | 2));"
+      "    uint64_t chdr[4] = {0}; char cpath[32] = {0};"
+      "    assert(pqa_as_parse_cmd(1, (const uint8_t *)\"  2f746d70  \", 12, (uint8_t *)chdr, 32, (uint8_t *)cpath, 32) == 0 && strcmp(cpath, \"/tmp\") == 0);"
+      "    assert(pqa_as_parse_cmd(4, (const uint8_t *)\"7 10 64 0,raw 1,dense\", 21, (uint8_t *)chdr, 32, NULL, 0) == 0 && chdr[0] == 7 && chdr[1] == 10 && chdr[2] == 64 && chdr[3] == 8);"
+      "    assert(pqa_as_parse_cmd(4, (const uint8_t *)\"7 10 0 0,raw\", 12, (uint8_t *)chdr, 32, NULL, 0) == 1 && chdr[0] == 7);"
+      "    /* M2-P4: exact want == 1048576 accepted, 1048577 rejected! */"
+      "    assert(pqa_as_parse_cmd(4, (const uint8_t *)\"7 10 1048576 0,raw\", 18,"
+      "           (uint8_t *)chdr, 32, NULL, 0) == 0 && chdr[2] == 1048576);"
+      "    assert(pqa_as_parse_cmd(4, (const uint8_t *)\"7 10 1048577 0,raw\", 18,"
+      "           (uint8_t *)chdr, 32, NULL, 0) == 1 && chdr[0] == 7);"
+      "    { uint64_t bgrp[4] = {0, 2000000, 0, 0}, bpl[5] = {0};"
+      "      PqaProjOut bpj = {0}; bpj.col = 0; bpj.mode = 0;"
+      "      assert(pqa_batch_plan((const uint8_t *)bgrp, 32, (const uint8_t *)scols, sizeof(scols),"
+      "             (const uint8_t *)&bpj, sizeof(bpj), 0, 1048576, 1, (uint8_t *)bpl, 40) == 0);"
+      "      assert(pqa_batch_plan((const uint8_t *)bgrp, 32, (const uint8_t *)scols, sizeof(scols),"
+      "             (const uint8_t *)&bpj, sizeof(bpj), 0, 1048577, 1, (uint8_t *)bpl, 40) == -1); }"
+      "    assert(pqa_as_parse_cmd(4, (const uint8_t *)\"0 10 64 0,raw\", 13, (uint8_t *)chdr, 32, NULL, 0) == -1);"
+      "  }"
       "}"
       "int main(void) { test_dyn_emb(); test_parquet_wire(); test_arrow_and_proj(); test_window(); printf(\"W7A_ORACLE_OK\\n\"); return 0; }")
+    "\n"))
+
+;; Real-header C11 UBSan + Valgrind probe for ext/ml/rt_parquet_ops.h (pq_emit_dense n==0 NULL, dense casts, PP_PREP, pq_dispatch row>rows).
+(def- w7a-hdr-probe-src () -> str
+  (string-join
+    (list
+      "#define _GNU_SOURCE"
+      "#include <assert.h>"
+      "#include <errno.h>"
+      "#include <fcntl.h>"
+      "#include <float.h>"
+      "#include <inttypes.h>"
+      "#include <limits.h>"
+      "#include <math.h>"
+      "#include <stdbool.h>"
+      "#include <stddef.h>"
+      "#include <stdint.h>"
+      "#include <stdio.h>"
+      "#include <stdlib.h>"
+      "#include <string.h>"
+      "#include <sys/stat.h>"
+      "#include <unistd.h>"
+      "#define RT_NOINLINE __attribute__((noinline))"
+      "#define ALIEN_ML_HAVE_W7A_LEAVES 1"
+      "typedef enum { DT_F32 = 0, DT_F64 = 1, DT_I32 = 2, DT_I64 = 4 } RtDtype;"
+      "typedef enum { FP_MUR32 = 0, FP_MUR128 = 1, FP_XXH64 = 2 } FpHash;"
+      "typedef struct { double fill, lo, hi, center, denom; bool log, norm; } FpDenseCol;"
+      "typedef struct { void *host_ptr; } RtSlot;"
+      "typedef struct { bool is_cuda; RtSlot slots[64]; int next_slot; } RtState;"
+      "typedef struct { char path[4096]; } RtPathRef;"
+      "static const void *g_rt_reg_owner = NULL;"
+      "static char g_last_code[64], g_last_msg[256], g_last_ok[512];"
+      "static uint32_t fp_le32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }"
+      "static uint64_t fp_le64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }"
+      "static float rt_f32_from_bits(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }"
+      "static double rt_f64_from_bits(uint64_t u) { double d; memcpy(&d, &u, 8); return d; }"
+      "static int rt_alloc_slot_ex(RtState *st, RtDtype dt, int64_t n, bool cu, uint64_t *h, char *eb, size_t es) {"
+      "  (void)cu; (void)eb; (void)es;"
+      "  if (st->next_slot >= 64) return -1;"
+      "  size_t w = (dt == DT_F32 || dt == DT_I32) ? 4 : 8;"
+      "  void *p = calloc((size_t)(n ? n : 1), w); if (!p) return -1;"
+      "  int s = st->next_slot++; st->slots[s].host_ptr = p; *h = (uint64_t)(s + 1); return s;"
+      "}"
+      "static void rt_free_slot_idx(RtState *st, int s) { free(st->slots[s].host_ptr); st->slots[s].host_ptr = NULL; }"
+      "static bool rt_pg_resolve(RtState *st, const char *p, bool wr, RtPathRef *ref, const char **c, const char **m) {"
+      "  (void)st; (void)wr; (void)c; (void)m; snprintf(ref->path, sizeof(ref->path), \"%s\", p); return true;"
+      "}"
+      "static int rt_pg_open_read(const RtPathRef *ref) { return open(ref->path, O_RDONLY); }"
+      "static void rt_pg_release(RtPathRef *ref) { (void)ref; }"
+      "static void send_err(int fd, uint64_t r, int fl, const char *c, const char *m) { (void)fd; (void)r; (void)fl; snprintf(g_last_code, sizeof(g_last_code), \"%s\", c); snprintf(g_last_msg, sizeof(g_last_msg), \"%s\", m); }"
+      "static void send_ok(int fd, uint64_t r, const char *p) { (void)fd; (void)r; snprintf(g_last_ok, sizeof(g_last_ok), \"%s\", p ? p : \"\"); }"
+      "static void send_ok_u64(int fd, uint64_t r, uint64_t v) { (void)fd; (void)r; snprintf(g_last_ok, sizeof(g_last_ok), \"%\" PRIu64, v); }"
+      "#include \"ext/ml/rt_parquet_ops.h\""
+      "int main(void) {"
+      "  /* 1. Opus L1: n==0 with NULL data pointer must return true with ZERO NULL+0 UBSan! */"
+      "  PqView nv = {{NULL, 0}, {NULL, 0}, {NULL, 0}, 8, 0, 0, false};"
+      "  PqProject dp = {.mode = PP_DENSE};"
+      "  volatile size_t zn = 0, zs = 0;"
+      "  assert(pq_emit_dense(PQ_I32, nv, &dp, zs, zn, NULL, 1));"
+      "  assert(pq_emit_dense(PQ_I64, nv, &dp, zs, zn, NULL, 1));"
+      "  assert(pq_emit_dense(PQ_F64, nv, &dp, zs, zn, NULL, 1));"
+      "  /* 2. Hardware C cast bit-exact checks for i32, i64, f32, f64 (+ FLT_MAX reject, NaN/Inf, PP_PREP). */"
+      "  int32_t i32v[4] = {INT32_MIN, -17, 0, INT32_MAX}; float fo[12] = {0};"
+      "  PqView vi32 = {{(const uint8_t *)i32v, sizeof(i32v)}, {NULL, 0}, {NULL, 0}, 8, 0, 4, false};"
+      "  assert(pq_emit_dense(PQ_I32, vi32, &dp, 0, 4, fo, 3));"
+      "  for (int i = 0; i < 4; ++i) { float ref = (float)i32v[i]; assert(memcmp(&fo[i * 3], &ref, 4) == 0); }"
+      "  int64_t i64v[4] = {INT64_MIN, -1, (1LL << 24) + 1, INT64_MAX};"
+      "  PqView vi64 = {{(const uint8_t *)i64v, sizeof(i64v)}, {NULL, 0}, {NULL, 0}, 8, 0, 4, false};"
+      "  assert(pq_emit_dense(PQ_I64, vi64, &dp, 0, 4, fo, 2));"
+      "  for (int i = 0; i < 4; ++i) { float ref = (float)i64v[i]; assert(memcmp(&fo[i * 2], &ref, 4) == 0); }"
+      "  double f64v[5] = {0.0, -0.0, (double)FLT_MAX, INFINITY, NAN};"
+      "  PqView vf64 = {{(const uint8_t *)f64v, sizeof(f64v)}, {NULL, 0}, {NULL, 0}, 8, 0, 5, false};"
+      "  assert(pq_emit_dense(PQ_F64, vf64, &dp, 0, 5, fo, 1));"
+      "  assert(fo[2] == FLT_MAX && isinf(fo[3]) && isnan(fo[4]));"
+      "  double ovf = (double)FLT_MAX * 2.0;"
+      "  PqView vovf = {{(const uint8_t *)&ovf, 8}, {NULL, 0}, {NULL, 0}, 8, 0, 1, false};"
+      "  assert(!pq_emit_dense(PQ_F64, vovf, &dp, 0, 1, fo, 1));"
+      "  PqProject pp = {.mode = PP_PREP, .cfg = {0.0, -10.0, 10.0, 1.0, 2.0, false, true}};"
+      "  assert(pq_emit_dense(PQ_I32, vi32, &pp, 1, 2, fo, 1) && fabsf(fo[0] - (-5.5f)) < 1e-6f && fabsf(fo[1] - (-0.5f)) < 1e-6f);"
+      "  /* 3. Live pq_dispatch + pq_cleanup_owner under Clang trapping UBSan + Valgrind. */"
+      "  RtState st = {0}; char c1[32] = \"999\";"
+      "  assert(!pq_dispatch(&st, 0, 1, \"NOT_A_PQ_VERB\", c1));"
+      "  st.is_cuda = true; assert(pq_dispatch(&st, 0, 2, \"PARQUET_CLOSE\", c1) && strcmp(g_last_code, \"ERR_UNSUPPORTED\") == 0);"
+      "  st.is_cuda = false; assert(pq_dispatch(&st, 0, 3, \"PARQUET_CLOSE\", c1) && strcmp(g_last_code, \"ERR_STALE_HANDLE\") == 0);"
+      "  /* 4. M2-P1/P2/P3/P5 live rt_parquet_ops.h checks under UBSan + Valgrind! */"
+      "  /* M2-P5: live pq_error on PQ_META_LIMIT (12) -> ERR_UNSUPPORTED + 64 MiB. */"
+      "  pq_error(0, 9, PQ_META_LIMIT, false, true);"
+      "  assert(strcmp(g_last_code, \"ERR_UNSUPPORTED\") == 0 && strstr(g_last_msg, \"64 MiB\") != NULL);"
+      "  /* M2-P2: pq_page_bytes overlapping memmove shift (skip=1000, keep=3096). */"
+      "  { char tpath[128]; snprintf(tpath, sizeof(tpath), \"/tmp/w7a_pb_%ld.bin\", (long)getpid());"
+      "    uint8_t *ref = (uint8_t *)malloc(16384); assert(ref);"
+      "    for (size_t i = 0; i < 16384; ++i) ref[i] = (uint8_t)((i * 37u + 13u) & 255u);"
+      "    int fd = open(tpath, O_CREAT | O_TRUNC | O_RDWR, 0600); assert(fd >= 0);"
+      "    assert(write(fd, ref, 16384) == 16384);"
+      "    PqReader pr = {.fd = fd, .file_size = 16384, .cached = SIZE_MAX};"
+      "    PqSpan sp = {0};"
+      "    assert(pq_page_bytes(&pr, 0, 4096, &sp) == PQ_OK && memcmp(sp.p, ref, 4096) == 0);"
+      "    assert(pq_page_bytes(&pr, 1000, 4096, &sp) == PQ_OK && sp.n == 4096);"
+      "    assert(memcmp(sp.p, ref + 1000, 4096) == 0);"
+      "    assert(pq_page_bytes(&pr, 2000, 512, &sp) == PQ_OK && memcmp(sp.p, ref + 2000, 512) == 0);"
+      "    assert(pq_page_bytes(&pr, 9000, 2048, &sp) == PQ_OK && memcmp(sp.p, ref + 9000, 2048) == 0);"
+      "    pq_destroy(&pr); unlink(tpath); free(ref); }"
+      "  /* M2-P3: pq_decode_page window end clipping (numeric & prefetch bytes). */"
+      "  { PqReader pr = {.fd = -1, .cached = SIZE_MAX};"
+      "    PqColDesc c_i = {.type_id = PQ_I32}; PqPageWork pw = {.n = 10};"
+      "    int32_t vs[10]; for (int i = 0; i < 10; ++i) vs[i] = 100 + i;"
+      "    PqDecode dec = {0}; PqPosition pos = {0}; uint64_t end = 7, cnt = 0;"
+      "    PqSpan lv = {NULL, 0}, vl = {(const uint8_t *)vs, sizeof(vs)};"
+      "    assert(pq_decode_page(&pr, &c_i, &pw, lv, vl, &dec, &pos, 20, 2, 5, &end, &cnt) == PQ_OK);"
+      "    assert(cnt == 5 && dec.window.data.n == 20 && pos.rows == 10);"
+      "    pq_cache_free(&pr, &dec.window);"
+      "    PqColDesc c_b = {.type_id = PQ_BYTES}; PqPageWork pwb = {.n = 4};"
+      "    uint8_t bs[4 * 12]; for (int i = 0; i < 4; ++i) {"
+      "      uint32_t sl = 8; memcpy(bs + i * 12, &sl, 4); memset(bs + i * 12 + 4, 'a' + i, 8); }"
+      "    PqDecode db = {0}; db.window.prefetch = 8; PqPosition pb = {0};"
+      "    uint64_t bend = 4, bcnt = 0; assert(pq_offset(&pr, &db.window, &db.window.str, 0));"
+      "    assert(pq_decode_page(&pr, &c_b, &pwb, lv, (PqSpan){bs, sizeof(bs)}, &db, &pb,"
+      "                          10, 0, 1, &bend, &bcnt) == PQ_OK);"
+      "    assert(bend == 1 && bcnt == 1); pq_cache_free(&pr, &db.window); }"
+      "  /* M2-P1 (C header): corrupt Arrow block bodyLength -> pq_open_ref returns PQ_INVALID! */"
+      "  { RtPathRef ok_ref; snprintf(ok_ref.path, sizeof(ok_ref.path), \"tests/data/arrow/ints.arrow\");"
+      "    PqReader ar = {.fd = -1, .cached = SIZE_MAX};"
+      "    assert(pq_open_ref(&ar, true, &ok_ref) == PQ_OK);"
+      "    PqaSchemaWork sw = {0};"
+      "    assert(pqa_as_arrow_parse_footer(ar.meta.p, (int64_t)ar.meta.n,"
+      "           (uint8_t *)&sw, (int64_t)sizeof(sw)) == 0 && sw.blocks_len >= 24);"
+      "    size_t fsz = ar.file_size, bl_off = ar.data_end + (size_t)sw.blocks_off + 16u;"
+      "    uint8_t *cp = (uint8_t *)malloc(fsz); assert(cp);"
+      "    assert(pread(ar.fd, cp, fsz, 0) == (ssize_t)fsz);"
+      "    pq_destroy(&ar);"
+      "    uint64_t bad_bl = fp_le64(cp + bl_off) + 8u; memcpy(cp + bl_off, &bad_bl, 8);"
+      "    RtPathRef bad_ref; snprintf(bad_ref.path, sizeof(bad_ref.path),"
+      "                                \"/tmp/w7a_bad_arw_%ld.arrow\", (long)getpid());"
+      "    int fd = open(bad_ref.path, O_CREAT | O_TRUNC | O_WRONLY, 0600); assert(fd >= 0);"
+      "    assert(write(fd, cp, fsz) == (ssize_t)fsz); close(fd);"
+      "    PqReader ar2 = {.fd = -1, .cached = SIZE_MAX};"
+      "    assert(pq_open_ref(&ar2, true, &bad_ref) == PQ_INVALID);"
+      "    unlink(bad_ref.path); free(cp); }"
+      "  pq_cleanup_owner(NULL); pq_cleanup(); puts(\"W7A_HDR_PROBE_OK\"); return 0;"
+      "}")
     "\n"))
 
 ;; Compiles and executes the C11 differential oracle with GCC, Clang trapping-UBSan, and Valgrind Memcheck.
@@ -634,8 +864,11 @@
                         (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W7A_ORACLE_OK")))))
       nil
       (progn
-        (print "[PASS] Wave 7A C differential oracle (all 46 leaves, Parquet/Arrow corpora, H2/M2/L1/fail-closed)")
-        (let* ((clang (sh/which "clang"))
+        (print "[PASS] Wave 7A C differential oracle (all 56 leaves, Parquet/Arrow corpora, H2/M2/L1/fail-closed)")
+        (let* ((hsrc (sh/path-join tmp "w7a_hdr_probe.c"))
+               (hexe (sh/path-join tmp "w7a_hdr_probe"))
+               (_hw (write-file hsrc (w7a-hdr-probe-src)))
+               (clang (sh/which "clang"))
                (uexe (sh/path-join tmp "w7a_oracle_ubsan"))
                (uok (if (not (stringp clang))
                       (progn (print "[SKIP] Clang trapping-UBSan: clang not found") t)
@@ -643,19 +876,30 @@
                                                              "-fsanitize=undefined" "-fsanitize-trap=undefined"
                                                              "-Wall" "-Wextra" "-Werror" csrc)
                                                        objs (list "-o" uexe "-lm")) ""))
-                             (urr (if (fx= (at urc 0) 0) (sh/exec-cmd (list uexe) "") urc)))
+                             (urr (if (fx= (at urc 0) 0) (sh/exec-cmd (list uexe) "") urc))
+                             (hrc (sh/exec-cmd (append (list (str clang) "-std=c11" "-O0" "-g" "-fstack-protector-all"
+                                                             "-fsanitize=undefined" "-fsanitize-trap=undefined"
+                                                             "-Wall" "-Wextra" "-Werror" "-I." "-Iext/ml" hsrc)
+                                                       objs (list "-o" hexe "-lm")) ""))
+                             (hrr (if (fx= (at hrc 0) 0) (sh/exec-cmd (list hexe) "") hrc)))
                         (if (and (chk! (cat "Clang UBSan build failed: " (at urc 2)) (fx= (at urc 0) 0))
                                  (chk! (cat "Clang UBSan run failed: " (at urr 1) (at urr 2))
-                                       (and (fx= (at urr 0) 0) (s/contains (at urr 1) "W7A_ORACLE_OK"))))
-                          (progn (print "[PASS] Clang trapping-UBSan + -fstack-protector-all Wave 7A oracle") t)
+                                       (and (fx= (at urr 0) 0) (s/contains (at urr 1) "W7A_ORACLE_OK")))
+                                 (chk! (cat "Clang UBSan rt_parquet_ops.h probe build failed: " (at hrc 2)) (fx= (at hrc 0) 0))
+                                 (chk! (cat "Clang UBSan rt_parquet_ops.h probe run failed: " (at hrr 1) (at hrr 2))
+                                       (and (fx= (at hrr 0) 0) (s/contains (at hrr 1) "W7A_HDR_PROBE_OK"))))
+                          (progn (print "[PASS] Clang trapping-UBSan + -fstack-protector-all Wave 7A oracle & rt_parquet_ops.h probe") t)
                           nil))))
                (vg (sh/which "valgrind"))
                (vok (if (or (not uok) (not (stringp vg)))
                       (if uok (progn (print "[SKIP] Valgrind Memcheck: valgrind not found") t) nil)
-                      (let ((vr (sh/exec-cmd (list (str vg) "--error-exitcode=99" "--leak-check=full" "--quiet" exe) "")))
-                        (if (chk! (cat "Valgrind Memcheck failed: " (at vr 2))
-                                  (and (fx= (at vr 0) 0) (s/contains (at vr 1) "W7A_ORACLE_OK")))
-                          (progn (print "[PASS] Valgrind Memcheck (0 errors, 0 leaks) Wave 7A oracle") t)
+                      (let ((vr (sh/exec-cmd (list (str vg) "--error-exitcode=99" "--leak-check=full" "--quiet" exe) ""))
+                            (vhr (sh/exec-cmd (list (str vg) "--error-exitcode=99" "--leak-check=full" "--quiet" hexe) "")))
+                        (if (and (chk! (cat "Valgrind Memcheck failed: " (at vr 2))
+                                       (and (fx= (at vr 0) 0) (s/contains (at vr 1) "W7A_ORACLE_OK")))
+                                 (chk! (cat "Valgrind Memcheck rt_parquet_ops.h probe failed: " (at vhr 2))
+                                       (and (fx= (at vhr 0) 0) (s/contains (at vhr 1) "W7A_HDR_PROBE_OK"))))
+                          (progn (print "[PASS] Valgrind Memcheck (0 errors, 0 leaks) Wave 7A oracle & rt_parquet_ops.h probe") t)
                           nil)))))
           (and uok vok))))))
 
@@ -732,6 +976,35 @@
                1 5) 1) 1 6) 3) 2 6) c0-sz) 2 6) 4))))
          ;; RowGroup num_rows=3(fid=3,t=6), stop RowGroup, stop FileMetaData
          (meta (reverse (cons 0 (cons 0 (push-zig (push-tf m7 2 6) 3)))))
+         (par1 (list 80 65 82 49))
+         (mlen (reverse (push-u32-le nil (length meta)))))
+    (bytes-to-str (append par1 (append page (append meta (append mlen par1)))))))
+
+;; Builds a self-contained Parquet V1 UNCOMPRESSED file with 1 list<i32> column "l" = [[10, 20], [30]] (2 rows, 3 items).
+(def- build-pure-aln-parquet-list-v1 () -> str
+  (let* (;; Data page V1: rep levels [0, 1, 0] (max_rep=1, bit-width 1 -> bitpack 1 group of 8: header=3, byte=0x02, len=2)
+         ;; + 3 plain i32 values [10, 20, 30] (no def levels since repeated element is required, max_def=1 -> wait: list has max_def=1!
+         ;; All 3 items present => def levels [1, 1, 1]: RLE run count=3 (header=6), byte=1, len=2!)
+         ;; V1 page body: [u32 rep_len=2, 3, 2] + [u32 def_len=2, 6, 1] + [10, 20, 30] = 24 bytes!
+         (vals (reverse (push-u32-le (push-u32-le (push-u32-le nil 10) 20) 30)))
+         (body (append (list 2 0 0 0 3 2 2 0 0 0 6 1) vals))
+         ;; PageHeader: kind=0, raw=24, comp=24, DataPageHeader(n=3, enc=0, def=3, rep=3)
+         (ph-r (cons 0 (cons 0 (push-zig (push-tf (push-zig (push-tf (push-zig (push-tf
+                 (push-zig (push-tf (push-tf (push-zig (push-tf (push-zig (push-tf
+                   (push-zig (push-tf nil 1 5) 0) 1 5) 24) 1 5) 24) 2 12) 1 5) 3) 1 5) 0) 1 5) 3) 1 5) 3))))
+         (page (append (reverse ph-r) body))
+         (c0-sz (length page))
+         ;; FileMetaData: version=1, schema=[root("r",1), col("l",I32,REP=2 REPEATED)], num_rows=2, row_groups=[1]
+         (m1 (push-zig (push-tf nil 1 5) 1))
+         (m2 (cons (fxor (fxshl 2 4) 12) (push-tf m1 1 9)))
+         (m3 (cons 0 (push-zig (push-tf (cons 114 (cons 1 (push-tf m2 4 8))) 1 5) 1)))
+         (m4 (cons 0 (cons 108 (cons 1 (push-tf (push-zig (push-tf (push-zig (push-tf m3 1 5) 1) 2 5) 2) 1 8)))))
+         (m5 (cons (fxor (fxshl 1 4) 12) (push-tf (push-zig (push-tf m4 1 6) 2) 1 9)))
+         (m6 (push-tf (cons (fxor (fxshl 1 4) 12) (push-tf m5 1 9)) 3 12))
+         (m7 (cons 0 (cons 0 (push-zig (push-tf (push-zig (push-tf (push-zig (push-tf (push-zig (push-tf
+               (cons 108 (cons 1 (cons (fxor (fxshl 1 4) 8) (push-tf (push-zig (push-tf m6 1 5) 1) 2 9))))
+               1 5) 0) 1 6) 3) 2 6) c0-sz) 2 6) 4))))
+         (meta (reverse (cons 0 (cons 0 (push-zig (push-tf m7 2 6) 2)))))
          (par1 (list 80 65 82 49))
          (mlen (reverse (push-u32-le nil (length meta)))))
     (bytes-to-str (append par1 (append page (append meta (append mlen par1)))))))
@@ -853,17 +1126,31 @@
                  (pid (reply-tok r1 2))
                  (r2 (if (fx> pid 0) (rt/rt-raw-rpc s (cat "V1 2 PARQUET_SCHEMA " (str pid))) (cons 'err "open")))
                  (r3 (if (fx> pid 0)
-                       (rt/rt-raw-rpc s (cat "V1 3 PARQUET_READ_BATCH " (str pid) " 0 3 0,raw 0,mod,7 0,murmur32,7,1000"))
+                       (rt/rt-raw-rpc s (cat "V1 3 PARQUET_READ_BATCH " (str pid) " 0 3 0,dense 0,raw 0,mod,7 0,murmur32,7,1000"))
                        (cons 'err "open")))
                  ;; OK 3 <rows> <dense_h> <dense_cols> <raw_h> <raw_n> <raw_off> <mod_h> <mod_n> <mod_off_h> <mur_h> <mur_n> <mur_off_h>
-                 (hd (reply-tok r3 5)) (hm (reply-tok r3 8)) (hmo (reply-tok r3 10))
+                 (hden (reply-tok r3 3)) (hd (reply-tok r3 5)) (hm (reply-tok r3 8)) (hmo (reply-tok r3 10))
                  (hh (reply-tok r3 11)) (hho (reply-tok r3 13))
+                 (d-den (if (fx> hden 0) (rt/rt-download-bytes s hden) (cons 'err "den")))
                  (d-raw (if (fx> hd 0) (rt/rt-download-bytes s hd) (cons 'err "raw")))
                  (d-mod (if (fx> hm 0) (rt/rt-download-bytes s hm) (cons 'err "mod")))
                  (d-mo (if (fx> hmo 0) (rt/rt-download-bytes s hmo) (cons 'err "mo")))
                  (d-hsh (if (fx> hh 0) (rt/rt-download-bytes s hh) (cons 'err "hsh")))
                  (d-ho (if (fx> hho 0) (rt/rt-download-bytes s hho) (cons 'err "ho")))
+                 (reof (if (fx> pid 0) (rt/rt-raw-rpc s (cat "V1 27 PARQUET_READ_BATCH " (str pid) " 3 3 0,raw")) (cons 'err "eof")))
+                 (roob (if (fx> pid 0) (rt/rt-raw-rpc s (cat "V1 28 PARQUET_READ_BATCH " (str pid) " 4 3 0,raw")) (cons 'err "oob")))
+                 (rstale (rt/rt-raw-rpc s "V1 26 PARQUET_READ_BATCH 999999 0 0 0,raw"))
                  (_cl1 (if (fx> pid 0) (rt/rt-raw-rpc s (cat "V1 4 PARQUET_CLOSE " (str pid))) (cons 'err "skip")))
+                 ;; 1b. Pure-Alien Parquet V1 list<i32> [[10,20],[30]]: verifies final list offset [0,2,3] & values [10,20,30]!
+                 (lp-path (sh/path-join tmp "w7a_list.parquet"))
+                 (_wlp (write-file lp-path (build-pure-aln-parquet-list-v1)))
+                 (rlp0 (rt/rt-raw-rpc s (cat "V1 29 PARQUET_OPEN " (str-to-hex lp-path))))
+                 (lpid (reply-tok rlp0 2))
+                 (rlp1 (if (fx> lpid 0) (rt/rt-raw-rpc s (cat "V1 30 PARQUET_READ_BATCH " (str lpid) " 0 2 0,ids")) (cons 'err "lp")))
+                 (hlv (reply-tok rlp1 5)) (hlo (reply-tok rlp1 7))
+                 (d-lv (if (fx> hlv 0) (rt/rt-download-bytes s hlv) (cons 'err "lv")))
+                 (d-lo (if (fx> hlo 0) (rt/rt-download-bytes s hlo) (cons 'err "lo")))
+                 (_cllp (if (fx> lpid 0) (rt/rt-raw-rpc s (cat "V1 31 PARQUET_CLOSE " (str lpid))) (cons 'err "lpc")))
                  ;; 2. Checked-in Parquet V2+Dict+Snappy (PQ_NULL), V2+CRC32+Groups (exact OK), and Arrow File + Stream!
                  (fp2 (sh/path-join tmp "flat_dict_snappy_v2.parquet"))
                  (fp3 (sh/path-join tmp "groups_crc_v2.parquet"))
@@ -892,6 +1179,20 @@
                  ;; 3. Live DynEmb E2E: CREATE (LFU max=2) + LOOKUP + eviction + BWD ok + STATS + pre-bag ERR_INVALID_ARG + FREE
                  (de-ok (verify-live-dynemb-e2e! s))
                  (_st (rt/rt-stop s))
+                 (exp-den (bytes-to-str (reverse (push-u32-le (push-u32-le (push-u32-le nil 1092616192) 1101004800) 1106247680))))
+                 (den-ok (and (eq (car d-den) 'ok) (equal (str (cdr d-den)) exp-den)))
+                 (eof-ok (and (eq (car reof) 'ok) (equal (s/trim (str (cdr reof))) "OK 27 0 0 0")))
+                 (oob-ok (and (eq (car roob) 'ok) (s/contains (str (cdr roob)) "ERR_INVALID_ARG")
+                              (s/contains (str (cdr roob)) "invalid columnar command or projection")))
+                 (list-ok (and (eq (car d-lv) 'ok) (eq (car d-lo) 'ok)
+                               (fx= (len (str (cdr d-lv))) 24) (fx= (len (str (cdr d-lo))) 24)
+                               (fx= (i64-le-at (str (cdr d-lv)) 0) 10)
+                               (fx= (i64-le-at (str (cdr d-lv)) 8) 20)
+                               (fx= (i64-le-at (str (cdr d-lv)) 16) 30)
+                               (fx= (i64-le-at (str (cdr d-lo)) 0) 0)
+                               (fx= (i64-le-at (str (cdr d-lo)) 8) 2)
+                               (fx= (i64-le-at (str (cdr d-lo)) 16) 3)))
+                 (stale-ok (and (eq (car rstale) 'ok) (s/contains (str (cdr rstale)) "ERR_STALE_HANDLE")))
                  (exp-raw (bytes-to-str (reverse (push-u32-le (push-u32-le (push-u32-le nil 10) 20) 30))))
                  (raw-ok (and (eq (car d-raw) 'ok) (equal (str (cdr d-raw)) exp-raw)))
                  (mod-ok (and (eq (car d-mod) 'ok) (fx= (len (str (cdr d-mod))) 24)
@@ -909,7 +1210,10 @@
                                 (and (fx>= h0 0) (fx< h0 1000) (fx>= h1 0) (fx< h1 1000)
                                      (fx>= h2 0) (fx< h2 1000) (not (fx= h0 h1)))))))
             (if (and (chk! (cat "Parquet open/schema: r1=" (str r1) " r2=" (str r2)) (equal (s/trim (str (cdr r2))) "OK 2 3 1 78 i32 0"))
-                     (chk! (cat "Parquet raw/mod/CSR/murmur32 mismatch: r3=" (str r3)) (and raw-ok mod-ok csr-ok hsh-ok))
+                     (chk! (cat "Parquet dense/raw/mod/CSR/murmur32 mismatch: r3=" (str r3)) (and den-ok raw-ok mod-ok csr-ok hsh-ok))
+                     (chk! (cat "Parquet row==rows EOF ok / row>rows ERR_INVALID_ARG: reof=" (str reof) " roob=" (str roob)) (and eof-ok oob-ok))
+                     (chk! (cat "Parquet list<i32> final CSR offset [0,2,3] & values [10,20,30]: rlp1=" (str rlp1)) list-ok)
+                     (chk! (cat "Parquet stale-handle precedence over want=0: " (str rstale)) stale-ok)
                      (chk! (cat "Checked-in Parquet V2 Dict Snappy PQ_NULL E2E: " (str rp2r)) (and (eq (car rp2r) 'ok) (s/contains (str (cdr rp2r)) "null value")))
                      (chk! (cat "Checked-in Parquet V2 CRC32 Multi-Group E2E: " (str rp3r)) (and (eq (car rp3r) 'ok) (s/starts-with (s/trim (str (cdr rp3r))) "OK ")))
                      (chk! (cat "Checked-in Arrow File E2E: " (str ra1r)) (and (eq (car ra1r) 'ok) (s/starts-with (s/trim (str (cdr ra1r))) "OK ")))
