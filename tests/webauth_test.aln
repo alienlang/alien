@@ -80,10 +80,19 @@
 (def- t-numeric-hosts () -> bool
   (and (accept-uris (list "http://1e1/" "http://0x7g/" "http://cafe/" "http://deadbeef.c0ffee/" "http://example.com./"
                           "http://a1.b2/" "http://exa%C3%A9mple.com/" "http://%31%32%37.0.0.1/" "http://xn--p1ai/"
-                          "http://na%C3%AFve/" "http://1.2.3.4x/" "http://a..1x/"))
+                          "http://na%C3%AFve/" "http://1.2.3.4x/" "http://a..1x/" "http://foo-123.example.com/"
+                          "http://a-1/"))
+       (accept-uris (list "http://-cafe/"))
        (reject-uris
          (list "http://2130706433/" "http://0x7f000001/" "http://0x7f.0.0.1/" "http://0X7F.1/" "http://017700000001/"
                "http://0/" "http://0x/" "http://4294967295/" "http://example.123/" "http://a.0x10./" "http://+127.0.0.1/"
+               "http://+2130706433/" "http://-2130706433/" "http://+0x7f000001/" "http://-0x7f000001/"
+               "http://1.2.3.-1/" "http://a.+123/" "http://a.-0x1/"
+               "http://127.0.0.-%C2%B9/" "http://127.0.0.+%C2%B9/" "http://+%EF%BC%91/" "http://-%EF%BC%91/"
+               "http://+%EF%BC%90%EF%BD%98%EF%BC%97%EF%BD%86/"
+               "http://./" "http://../"
+               "http://0x7f.0.0.1../" "http://0x7f000001../" "http://example.123../" "http://a.0x10../"
+               "http://127.0.0.%C2%B9../"
                "http://u@2130706433:80/" "http://%32130706433/" "http://%30x7f.1/" "http://%EF%BC%91%EF%BC%92%EF%BC%97.0.0.1/"
                "http://127%E3%80%820%E3%80%820%E3%80%821/" "http://127.0.0.%C2%B9/" "http://1.1.1.0%EF%BD%98%EF%BC%91/"
                "http://%FF/" "http://a%C0%AEb.com/" "http://a%ED%A0%80b.com/"))
@@ -358,6 +367,22 @@
                  "{\"alg\":\"HS256\",\"cty\":\"application/jwt\"}"
                  "{\"alg\":\"HS256\",\"cty\":\"application/JWT\"}"
                  "{\"alg\":\"HS256\",\"cty\":\"Application/Jwt; charset=utf-8\"}"
+                 "{\"alg\":\"HS256\",\"cty\":\"JWE\"}"
+                 "{\"alg\":\"HS256\",\"cty\":\"jwe\"}"
+                 "{\"alg\":\"HS256\",\"cty\":\"application/jwe\"}"
+                 "{\"alg\":\"HS256\",\"cty\":\"Application/JWE; charset=utf-8\"}"
+                 "{\"alg\":\"HS256\",\"enc\":\"A256GCM\"}"
+                 "{\"alg\":\"HS256\",\"enc\":null}"
+                 "{\"alg\":\"HS256\",\"\\u0065nc\":\"A256GCM\"}"
+                 "{\"alg\":\"HS256\",\"zip\":\"DEF\"}"
+                 "{\"alg\":\"HS256\",\"zip\":false}"
+                 "{\"alg\":\"HS256\",\"epk\":{\"kty\":\"OKP\"}}"
+                 "{\"alg\":\"HS256\",\"p2s\":\"AA\"}"
+                 "{\"alg\":\"HS256\",\"p2c\":1000}"
+                 "{\"alg\":\"HS256\",\"iv\":\"AA\"}"
+                 "{\"alg\":\"HS256\",\"tag\":\"AA\"}"
+                 "{\"alg\":\"HS256\",\"apu\":\"AA\"}"
+                 "{\"alg\":\"HS256\",\"apv\":\"AA\"}"
                  "{\"alg\":\"HS256\",\"cty\":\" application/json\"}"
                  "{\"alg\":\"HS256\",\"cty\":\"application/json \"}"
                  "{\"alg\":\"HS256\",\"cty\":\"a\\u0000b\"}"))
@@ -372,7 +397,19 @@
          (check (equal (ok-str (w/jwt-verify-hs256 key
                                  (fixture key "{\"alg\":\"HS256\",\"kid\":\"k-1.v2\",\"typ\":\"application/jwt; charset=utf-8\",\"cty\":\"application/json\"}" "{}") 0))
                        "{}")
-                "application/jwt typ with parameter accepted"))))
+                "application/jwt typ with parameter accepted")
+         (check (equal (ok-str (w/jwt-verify-hs256 key
+                                 (fixture key "{\"alg\":\"HS256\",\"cty\":\"jweb\"}" "{}") 0))
+                       "{}")
+                "non-JWE cty prefix jweb accepted")
+         (check (equal (ok-str (w/jwt-verify-hs256 key
+                                 (fixture key "{\"alg\":\"HS256\",\"cty\":\"application/jwe-foo\"}" "{}") 0))
+                       "{}")
+                "non-JWE cty prefix application/jwe-foo accepted")
+         (check (equal (ok-str (w/jwt-verify-hs256 key
+                                 (fixture key "{\"alg\":\"HS256\",\"cty\":\"application/jwe+json\"}" "{}") 0))
+                       "{}")
+                "non-JWE cty prefix application/jwe+json accepted"))))
 
 ;; The same pure suite is runnable in every compilation/GC mode and architecture.
 (def main () -> str
