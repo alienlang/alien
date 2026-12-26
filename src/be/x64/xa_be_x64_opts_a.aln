@@ -1437,13 +1437,15 @@
 (def xa-be-x64-liveness-opt-r3 (ir-list ref-m cold-first call-arity-m safe-slot-min mv-ret-p)
   (if (null ir-list)
     ir-list
-    (let* ((dcl (xa-be-x64-lv-dup-cold-load ir-list ref-m cold-first))
+    (let* ((fast-p (eq cold-first 'fast))
+           (cf (if fast-p nil cold-first))
+           (dcl (if fast-p (cons ir-list ref-m) (xa-be-x64-lv-dup-cold-load ir-list ref-m cf)))
            (ir0 (car dcl))
            (ref0 (cdr dcl))
-           (lslots (xa-be-x64-lv-local-slots ir0 safe-slot-min))
-           (nhr-d (xa-be-x64-p3-nhr-dead-mask ir0))
+           (lslots (if fast-p nil (xa-be-x64-lv-local-slots ir0 safe-slot-min)))
+           (nhr-d (if fast-p 0 (xa-be-x64-p3-nhr-dead-mask ir0)))
            (cam (if (fx= nhr-d 0) call-arity-m (cons nhr-d call-arity-m)))
-           (sp (xa-be-x64-lv-split ir0 ref0 cold-first 0 nil nil nil mv-ret-p nil (map)))
+           (sp (xa-be-x64-lv-split ir0 ref0 cf 0 nil nil nil mv-ret-p nil (map)))
            (blks-raw (nth 0 sp))
            (lbl-to-bid (nth 1 sp))
            (ret-mask (cond ((nth 3 sp) 131071) ((nth 2 sp) 61759) (t 61497))))
@@ -1467,10 +1469,13 @@
                 (live-in-m (xa-be-x64-lv-solve blks nb)))
            (if (null live-in-m)
              ir0
-             (let* ((nz-m (if (and (fx> nb 1) (nth 5 sp)) (xa-be-x64-lv-nz-lbls blks 0 nb (map)) nil))
-                    (out-ir (xa-be-x64-lv-emit-blks blks (fx- nb 1) nb lbl-to-bid live-in-m cam ret-mask safe-slot-min nz-m lslots nil))
-                    (s1 (if (nth 4 sp) (xa-be-x64-lv-sink-setcc-cold out-ir cold-first lbl-to-bid live-in-m) out-ir)))
-               (xa-be-x64-lv-sink-rot-loops s1 cold-first safe-slot-min lbl-to-bid live-in-m cam ret-mask)))))))))
+             (let ((out-ir (xa-be-x64-lv-emit-blks blks (fx- nb 1) nb lbl-to-bid live-in-m cam ret-mask safe-slot-min
+                             (if (and (not fast-p) (fx> nb 1) (nth 5 sp)) (xa-be-x64-lv-nz-lbls blks 0 nb (map)) nil)
+                             lslots nil)))
+               (if fast-p
+                 out-ir
+                 (let ((s1 (if (nth 4 sp) (xa-be-x64-lv-sink-setcc-cold out-ir cf lbl-to-bid live-in-m) out-ir)))
+                   (xa-be-x64-lv-sink-rot-loops s1 cf safe-slot-min lbl-to-bid live-in-m cam ret-mask)))))))))))
 
 ;; Copy the unchanged run up to `stop` onto the reversed edited prefix, only when an edit needs it.
 (def- xa-be-x64-br-flush (xs stop acc) (if (eq xs stop) acc (xa-be-x64-br-flush (cdr xs) stop (cons (car xs) acc))))

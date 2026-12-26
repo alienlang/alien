@@ -1880,7 +1880,7 @@
            (cfg-m (if has-jtbl-p nil (vec (nth 2 li) (nth 3 li) ref0 nil nil 0)))
            (smin (cond (has-fp-get-p 0) ((fx< (xa-be-x64-fr-alloca-base fr) 0) (xa-be-x64-fr-tmp3 fr)) (t -1000000000)))
            (p1 (xa-be-x64-peep-run-ex-u ir-list ref-m smin has-jtbl-p nil nil nil nil nil cfg-m (map) nil))
-           (p2 (if has-jtbl-p p1 (xa-be-x64-liveness-opt-r3 p1 (nth 0 li) nil nil (if has-fp-get-p nil smin) mv-ret-p))))
+           (p2 (if has-jtbl-p p1 (xa-be-x64-liveness-opt-r3 p1 (nth 0 li) 'fast nil (if has-fp-get-p nil smin) mv-ret-p))))
       (xa-be-x64-dedup-lea-r11 p2))))
 
 ;; Re-run the post-emission check on a checked function's peepholed IR, the instructions the assembler encodes, with

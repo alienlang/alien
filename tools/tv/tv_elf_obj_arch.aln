@@ -181,7 +181,7 @@
     (cond
       ((equal nm "core") "825bc3abd07567245a919e94af2546a381731099eb9d260e0c3f80313f64afec")
       ((equal nm "num")  "4e62fed0ca65271f41611a4bb423bb3f5bd4c08fed99b057e93a09fab49589d3")
-      ((equal nm "data") "499bf5b8165f8989bcd5136ace69f5dc90dd7f45d7518ddce960fa488a8925f3")
+      ((equal nm "data") "e38b7622664d79771dd25b7368ab9ba7516c69ae79baaac2c452b54a5682258a")
       ((equal nm "sys")  "45972af10b0fd8d985c17aee090106cb6d98ca49710782e2e08e0e0482282b3e")
       ((equal nm "sb")   "5237ed4237c321e986ab4feef8ec606689b960cb2a75f6dac8178c7d47349de4")
       ((equal nm "par")  "92afcd42d970e8cc13bb27b5910ca7df06607bb3cd0790a4cf69596f57bfc015")

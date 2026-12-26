@@ -1414,8 +1414,9 @@
          ;; ISR leaves skip all post-emit peepholes; `-O0` AOT and user `xa-jit-sandbox` (`fast-peep-p`) use single-pass
          ;; `peephole-fast` + `strip-sv-nomv` + `dedup-trap-stubs`, while macro-expansion scratch JIT skips peepholes.
          (isr-attr-p (xa-air-v-has-attr-p fattrs "isr"))
-         (fast-peep-p (and (not isr-attr-p) fast-p (mapp fn-lbl-map) (not (null (get fn-lbl-map 'xa-fast-peep-p)))))
+         (fast-peep-p (and (not isr-attr-p) (mapp fn-lbl-map) (not (null (get fn-lbl-map 'xa-fast-peep-p)))))
          (isr-p (or fast-p isr-attr-p))
+         (skip-o1-p (or isr-p fast-peep-p))
          (leaf-cabi-p (not (null (xa-be-leaf-ctx-of data-map))))
          (mv-ret-p (fx>= (xa-be-x64-ret-gpr-count (xa-air-fn-rets air-l-fn) 0) 2))
          (fp-ret-n (let ((rs (xa-air-fn-rets air-l-fn))) (if (null rs) 8 (xa-be-x64-ret-fp-count rs 0))))
@@ -1430,29 +1431,29 @@
                     (fast-peep-p (xa-be-x64-peephole-fast ir-vzu fr has-sw has-fp-get cmod1 (nth 2 st3) mv-ret-p))
                     (isr-p ir-vzu)
                     (t (xa-be-x64-peephole-sv-ex2 ir-vzu fr has-sw has-fp-get cmod1 (nth 2 st3) cold-first call-ar-m sv-m mv-ret-p fsl-opt))))
-         (ir-rcs (if (or isr-p leaf-cabi-p) ir-peep (xa-be-x64-remap-callee-saved-ex ir-peep fr clo-self-vids has-fp-get call-ar-m mv-ret-p)))
+         (ir-rcs (if (or skip-o1-p leaf-cabi-p) ir-peep (xa-be-x64-remap-callee-saved-ex ir-peep fr clo-self-vids has-fp-get call-ar-m mv-ret-p)))
          (dt-unsafe (if (null fscan-fl) (xa-air-dt-unsafe-p blks 0 nb) (not (fx= (fxand fscan-fl 128) 0))))
          (has-eh (if (null fscan-fl) (xa-air-ra-blocks-have-handler-p blks 0 nb) (not (fx= (fxand fscan-fl 256) 0))))
          (rt-p (and (stringp fn-lbl) (fx>= (len fn-lbl) 3) (string-eq-at fn-lbl 0 "rt_")))
          (ir-dts (if (or (and isr-p (not fast-peep-p)) leaf-cabi-p dt-unsafe)
                    (xa-be-x64-trim-frame ir-rcs fr)
                    (xa-be-x64-dedup-trap-stubs (xa-be-x64-trim-frame ir-rcs fr))))
-         (ir-gcd (if isr-p ir-dts (xa-be-x64-gcd-opts ir-dts fr cmod1 (nth 2 st3) gcd-cold-m sz-p)))
-         (ccw-res (if (or isr-p leaf-cabi-p) (cons ir-gcd (nth 2 st3))
+         (ir-gcd (if skip-o1-p ir-dts (xa-be-x64-gcd-opts ir-dts fr cmod1 (nth 2 st3) gcd-cold-m sz-p)))
+         (ccw-res (if (or skip-o1-p leaf-cabi-p) (cons ir-gcd (nth 2 st3))
                     (xa-be-x64-cold-call-wrap ir-gcd air-l-fn fr gcd-cold-m clo-self-vids has-sw has-fp-get call-ar-m (nth 2 st3))))
-         (ir-zcw (if (or isr-p leaf-cabi-p rt-p (not (xa-cmod-o2-p cmod1))) (car ccw-res)
+         (ir-zcw (if (or skip-o1-p leaf-cabi-p rt-p (not (xa-cmod-o2-p cmod1))) (car ccw-res)
                    (xa-be-x64-zero-cs-call-wrap (car ccw-res) air-l-fn fr clo-self-vids has-sw has-fp-get has-eh mv-ret-p (cdr ccw-res))))
          (zcw-ok (not (eq ir-zcw (car ccw-res))))
-         (sw-res (if (or isr-p leaf-cabi-p zcw-ok) (cons ir-zcw (cdr ccw-res))
+         (sw-res (if (or skip-o1-p leaf-cabi-p zcw-ok) (cons ir-zcw (cdr ccw-res))
                    (xa-be-x64-shrink-wrap-ex ir-zcw air-l-fn fr fn-lbl noguard-p sv-m use-cnt-m (cdr ccw-res))))
          (fx-res (xa-be-x64-fix-ext-jcc (car sw-res) fr (cdr sw-res) (or zcw-ok (not (eq ir-rcs ir-peep)))))
          (ir-dead0 (xa-be-x64-drop-dead-blks (car fx-res) nil))
-         (ir-dead (if (or isr-p leaf-cabi-p) ir-dead0 (xa-be-x64-guard-sink ir-dead0 (cdr fx-res))))
-         (ir-clean0 (if (or isr-p leaf-cabi-p) ir-dead
+         (ir-dead (if (or skip-o1-p leaf-cabi-p) ir-dead0 (xa-be-x64-guard-sink ir-dead0 (cdr fx-res))))
+         (ir-clean0 (if (or skip-o1-p leaf-cabi-p) ir-dead
                       (xa-be-x64-compact-raw-frame-ex ir-dead air-l-fn fr noguard-p has-fp-get
                         (and (not (xa-tgt-win64-abi-p target)) (not (xa-cmod-sandbox-p (cdr fx-res)))))))
          (ir-clean
-           (if (or isr-p (xa-cmod-sandbox-p (cdr fx-res)) (xa-air-v-has-attr-p fattrs "ffi-export") rt-p)
+           (if (or skip-o1-p (xa-cmod-sandbox-p (cdr fx-res)) (xa-air-v-has-attr-p fattrs "ffi-export") rt-p)
              ir-clean0
              (let* ((no-eh (not has-eh))
                     (o2-reloc (xa-be-x64-o2-reloc-tok cmod1 no-eh sz-p leaf-cabi-p))
