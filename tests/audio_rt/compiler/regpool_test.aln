@@ -1,0 +1,166 @@
+;;; tests/audio_rt/compiler/regpool_test.aln -- Register and spill-slot pools of the AArch64 and x86-64 kernel compilers
+;;; Run with: build/alien --lib-dir lib --lib-dir tests/audio_rt --file tests/audio_rt/compiler/regpool_test.aln --run main -O2 --caps none --strict-types
+;;; 1. first-free-bit and count-free-bits on every mask of every pool size up to 25 bits, with zeros and with ones above the pool.
+;;; 2. Random histories of allocations, releases, resets and limit changes on both pools against a list of the registers in use. The register
+;;;    tables here are written out from the calling conventions, not computed.
+;;; main returns 0 when every group passes, else the 1-based index of the first failing group.
+
+(import audio_rt.ir :as ir)
+(import audio_rt.regalloc_common :as rc)
+(import audio_rt.a64_regalloc :as arm)
+(import audio_rt.x64_regalloc :as x64)
+(import audio_rt_ref_helpers :only (lcg lcg-below))
+(import audio_rt_test_helpers :only (first-fail))
+
+;; ---- 1. Bit scans ----
+
+;; Index of the lowest zero bit of m below k, or -1. ctz of m+1 gives it without a scan.
+(def- lowest-zero ((m i64) (k i64)) -> i64 (let ((z (i64-ctz (fx+ m 1)))) (if (fx< z k) z -1)))
+;; Checks masks m..2^k-1 of a k-bit pool and returns the number checked, or -1 at the first wrong answer.
+(def- masks ((k i64) (m i64) (end i64) (high i64) (n i64)) -> i64
+  (if (fx>= m end) n
+    (let ((want (lowest-zero m k)))
+      (if (and (fx= (rc/first-free-bit m 0 k) want) (fx= (rc/first-free-bit (fxor m high) 0 k) want))
+        (masks k (fx+ m 1) end high (fx+ n 1)) -1))))
+;; Every pool size k..25. The count is 2^26 - 1 when all are right.
+(def- pools ((k i64) (n i64)) -> i64
+  (if (fx> k 25) n
+    (let ((r (masks k 0 (fxshl 1 k) (fxshl (fx- (fxshl 1 (fx- 40 k)) 1) k) 0))) (if (fx< r 0) -1 (pools (fx+ k 1) (fx+ n r))))))
+;; Ones of m, one for each time its lowest one is cleared, and zeros among its low k bits.
+(def- ones ((m i64) (n i64)) -> i64 (if (fx= m 0) n (ones (fxand m (fx- m 1)) (fx+ n 1))))
+(def- zeros ((m i64) (k i64)) -> i64 (fx- k (ones (fxand m (fx- (fxshl 1 k) 1)) 0)))
+;; count-free-bits on m..end-1 for every pool size up to 12, with ones above the pool in odd masks.
+(def- counts-ok ((m i64) (end i64) (k i64)) -> bool
+  (cond ((fx>= m end) t) ((fx> k 12) (counts-ok (fx+ m 1) end 0))
+        (t (and (fx= (rc/count-free-bits m 0 k 0) (zeros m k)) (counts-ok m end (fx+ k 1))))))
+;; Group 1.
+(def- t-bits () -> bool (and (fx= (pools 0 0) 67108863) (counts-ok 0 16384 0)))
+
+;; ---- 2. Histories ----
+
+;; Reference pool: registers in use and spill slots in use, then the largest spill count, vector register count and pool limits.
+(struct Ref (v (list i64)) (g (list i64)) (s (list i64)) (max-s i64) (max-v i64) (vlim i64) (glim i64))
+;; Vector and general registers in the order in which a pool hands them out. v0..v2, v28..v31, x0..x3, x8, x15..x18 and x19 up are never
+;; locals; xmm0..xmm3 are scratch and xmm14, xmm15 hold constants unless the caller raises the cap.
+(def- a64-v () -> (list i64) (list 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 7 6 5 4 3))
+(def- a64-g () -> (list i64) (list 9 10 11 12 13 14 7 6 5 4))
+(def- x64-v () -> (list i64) (list 4 5 6 7 8 9 10 11 12 13 14 15))
+(def- x64-g () -> (list i64) (list 8 9 10 11 15))
+
+;; First of the first n registers that is not in use, with its position, or (-1 . -1).
+(def- pick ((regs (list i64)) (used (list i64)) (n i64) (i i64)) -> (pair i64 i64)
+  (cond ((or (null regs) (fx>= i n)) (cons -1 -1)) ((null (member (car regs) used)) (cons (car regs) i)) (t (pick (cdr regs) used n (fx+ i 1)))))
+;; Smallest slot number that is not in use.
+(def- slot ((used (list i64)) (i i64)) -> i64 (if (null (member i used)) i (slot used (fx+ i 1))))
+;; xs without r.
+(def- without ((xs (list i64)) (r i64) (acc (list i64))) -> (list i64)
+  (cond ((null xs) acc) ((fx= (car xs) r) (without (cdr xs) r acc)) (t (without (cdr xs) r (cons (car xs) acc)))))
+(def- hi ((p i64) (q i64)) -> i64 (if (fx> p q) p q))
+(def- lo ((p i64) (q i64)) -> i64 (if (fx< p q) p q))
+;; How many of the first n registers are free.
+(def- free-of ((regs (list i64)) (used (list i64)) (n i64) (acc i64)) -> i64
+  (if (or (null regs) (fx<= n 0)) acc (free-of (cdr regs) used (fx- n 1) (if (null (member (car regs) used)) (fx+ acc 1) acc))))
+
+;; Reference allocation with vcap and gcap registers on offer: (in-register . index) and the new pool.
+(def- ref-alloc ((vs (list i64)) (gs (list i64)) (r Ref) (fp bool) (vcap i64) (gcap i64)) -> (pair (pair bool i64) Ref)
+  (let* ((p (if fp (pick vs (ref-v r) vcap 0) (pick gs (ref-g r) gcap 0))) (reg (car p)))
+    (if (fx>= reg 0)
+      (cons (cons t reg)
+        (if fp (make-ref (cons reg (ref-v r)) (ref-g r) (ref-s r) (ref-max-s r) (hi (ref-max-v r) (fx+ (cdr p) 1)) (ref-vlim r) (ref-glim r))
+          (make-ref (ref-v r) (cons reg (ref-g r)) (ref-s r) (ref-max-s r) (ref-max-v r) (ref-vlim r) (ref-glim r))))
+      (let ((s (slot (ref-s r) 0)))
+        (cons (cons nil s) (make-ref (ref-v r) (ref-g r) (cons s (ref-s r)) (hi (ref-max-s r) (fx+ s 1)) (ref-max-v r) (ref-vlim r) (ref-glim r)))))))
+;; Reference release.
+(def- ref-free ((r Ref) (fp bool) (reg bool) (i i64)) -> Ref
+  (cond ((not reg) (make-ref (ref-v r) (ref-g r) (without (ref-s r) i nil) (ref-max-s r) (ref-max-v r) (ref-vlim r) (ref-glim r)))
+        (fp (make-ref (without (ref-v r) i nil) (ref-g r) (ref-s r) (ref-max-s r) (ref-max-v r) (ref-vlim r) (ref-glim r)))
+        (t (make-ref (ref-v r) (without (ref-g r) i nil) (ref-s r) (ref-max-s r) (ref-max-v r) (ref-vlim r) (ref-glim r)))))
+;; Reference reset to an earlier pool. The two maxima never go down.
+(def- ref-reset ((b Ref) (c Ref)) -> Ref
+  (make-ref (ref-v b) (ref-g b) (ref-s b) (hi (ref-max-s b) (ref-max-s c)) (hi (ref-max-v b) (ref-max-v c)) (ref-vlim b) (ref-glim b)))
+
+;; A caller's cap for a pool of n registers. Every third one is above n, so that full pools meet it too.
+(def- cap-of ((s i64) (n i64)) -> i64 (if (fx= (lcg-below s 3) 0) (fx+ n (fxshr s 26)) (fx- (lcg-below (lcg s) (fx+ n 4)) 2)))
+;; A local type: two scalar and two vector float types, then integers and a mask. Integer vectors live in vector registers too.
+(def- ty-of ((i i64)) -> ir/Ty
+  (case i (0 (ir/TF32)) (1 (ir/TF64)) (2 (ir/TF32x4)) (3 (ir/TI32x4)) (4 (ir/TI32)) (5 (ir/TI64)) (else (ir/TMask))))
+;; One live slot, by position, and the others in their order.
+(def- take-a64 ((xs (list arm/LocSlot)) (i i64) (acc (list arm/LocSlot))) -> (pair arm/LocSlot (list arm/LocSlot))
+  (if (fx= i 0) (cons (car xs) (append (reverse acc) (cdr xs))) (take-a64 (cdr xs) (fx- i 1) (cons (car xs) acc))))
+(def- take-x64 ((xs (list x64/LocSlot)) (i i64) (acc (list x64/LocSlot))) -> (pair x64/LocSlot (list x64/LocSlot))
+  (if (fx= i 0) (cons (car xs) (append (reverse acc) (cdr xs))) (take-x64 (cdr xs) (fx- i 1) (cons (car xs) acc))))
+
+;; The AArch64 pool agrees with the reference in everything a caller can ask.
+(def- a64-same ((lp arm/LocPool) (r Ref)) -> bool
+  (and (fx= (arm/lp-free-vregs lp) (free-of (a64-v) (ref-v r) (ref-vlim r) 0)) (fx= (arm/lp-free-gregs lp) (free-of (a64-g) (ref-g r) (ref-glim r) 0))
+       (fx= (arm/lp-max-spills lp) (ref-max-s r)) (fx= (arm/lp-used-vregs lp) (ref-max-v r)) (fx= (arm/lp-vlim lp) (ref-vlim r)) (fx= (arm/lp-glim lp) (ref-glim r))
+       (eq (arm/lp-v3-free-p lp) (null (member 3 (ref-v r))))
+       (eq (arm/lp-x456-free-p lp) (and (null (member 4 (ref-g r))) (null (member 5 (ref-g r))) (null (member 6 (ref-g r)))))))
+;; n random steps on the AArch64 pool, only allocations while more than 160 are left. base is a saved pool that a reset returns to, with the slots that were live then.
+(def- a64-run ((n i64) (s0 i64) (lp arm/LocPool) (r Ref) (live (list arm/LocSlot)) (base (tuple arm/LocPool Ref (list arm/LocSlot)))) -> bool
+  (if (fx<= n 0) t
+    (let* ((s (lcg s0)) (op (lcg-below s (if (fx> n 160) 10 16))) (s2 (lcg s)))
+      (and (a64-same lp r)
+        (cond
+          ((fx< op 10)
+           (let* ((ty (ty-of (lcg-below s2 7))) (cap (cap-of (lcg s2) 25)) (plain (fx< op 5))
+                  (p (if plain (arm/lp-alloc lp ty) (arm/lp-alloc-cap lp ty cap))) (sl (car p))
+                  (fp (or (ir/ty-float-p ty) (ir/ty-vector-p ty)))
+                  (q (ref-alloc (a64-v) (a64-g) r fp (if plain (ref-vlim r) (lo cap (ref-vlim r))) (ref-glim r))))
+             (and (eq (arm/locslot-is-reg sl) (car (car q))) (fx= (arm/locslot-idx sl) (cdr (car q))) (equal (arm/locslot-ty sl) ty)
+                  (a64-run (fx- n 1) s2 (cdr p) (cdr q) (cons sl live) base))))
+          ((and (fx< op 13) (pairp live))
+           (let* ((pr (take-a64 live (lcg-below s2 (len live)) nil)) (sl (car pr)) (ty (arm/locslot-ty sl)))
+             (a64-run (fx- n 1) s2 (if (fx= op 10) (arm/lp-free-list lp (list sl)) (arm/lp-free lp sl))
+                      (ref-free r (or (ir/ty-float-p ty) (ir/ty-vector-p ty)) (arm/locslot-is-reg sl) (arm/locslot-idx sl)) (cdr pr) base)))
+          ((fx= op 13) (a64-run (fx- n 1) s2 lp r live (vec lp r live)))
+          ((fx= op 14) (a64-run (fx- n 1) s2 (arm/lp-reset-to (at base 0) lp) (ref-reset (at base 1) r) (at base 2) base))
+          (t (let* ((v (fx+ 17 (lcg-below s2 12))) (g (fx+ 4 (lcg-below (lcg s2) 10))) (v1 (lo 25 (hi 20 v))) (g1 (lo 10 (hi 6 g))) (k (lcg-below (lcg (lcg s2)) 3)))
+               (a64-run (fx- n 1) s2 (case k (0 (arm/lp-with-vlim lp v)) (1 (arm/lp-with-glim lp g)) (else (arm/lp-with-lims lp v g)))
+                        (make-ref (ref-v r) (ref-g r) (ref-s r) (ref-max-s r) (ref-max-v r) (if (fx= k 1) (ref-vlim r) v1) (if (fx= k 0) (ref-glim r) g1)) live base))))))))
+
+;; Bit mask of the xmm registers in use, bit 0 for xmm4.
+(def- xmm-mask ((v (list i64)) (acc i64)) -> i64 (if (null v) acc (xmm-mask (cdr v) (fxor acc (fxshl 1 (fx- (car v) 4))))))
+;; The x86-64 pool agrees with the reference. The caps are arguments there, not part of the pool.
+(def- x64-same ((lp x64/LocPool) (r Ref) (c i64)) -> bool
+  (and (fx= (x64/lp-free-vregs lp) (free-of (x64-v) (ref-v r) 10 0)) (fx= (x64/lp-free-gregs lp) (free-of (x64-g) (ref-g r) 4 0))
+       (fx= (x64/lp-free-vregs-cap lp c) (free-of (x64-v) (ref-v r) c 0)) (fx= (x64/lp-free-gregs-cap lp c) (free-of (x64-g) (ref-g r) c 0))
+       (fx= (x64/lp-max-spills lp) (ref-max-s r)) (fx= (x64/lp-used-vregs lp) (ref-max-v r)) (fx= (x64/lp-used-v-mask lp) (xmm-mask (ref-v r) 0))))
+;; n random steps on the x86-64 pool, only allocations while more than 160 are left.
+(def- x64-run ((n i64) (s0 i64) (lp x64/LocPool) (r Ref) (live (list x64/LocSlot)) (base (tuple x64/LocPool Ref (list x64/LocSlot)))) -> bool
+  (if (fx<= n 0) t
+    (let* ((s (lcg s0)) (op (lcg-below s (if (fx> n 160) 9 18))) (s2 (lcg s)) (vcap (cap-of (lcg s2) 12)) (gcap (cap-of (lcg (lcg s2)) 5)))
+      (and (x64-same lp r vcap)
+        (cond
+          ((fx< op 9)
+           (let* ((ty (ty-of (lcg-below s2 7))) (fp (or (ir/ty-float-p ty) (ir/ty-vector-p ty))) (how (fxmod op 3))
+                  (p (case how (0 (x64/lp-alloc lp ty)) (1 (x64/lp-alloc-cap lp ty vcap)) (else (x64/lp-alloc-caps lp ty vcap gcap)))) (sl (car p))
+                  (q (ref-alloc (x64-v) (x64-g) r fp (if (fx= how 0) 10 vcap) (if (fx= how 2) gcap 4))))
+             (and (eq (x64/locslot-is-reg sl) (car (car q))) (fx= (x64/locslot-idx sl) (cdr (car q))) (equal (x64/locslot-ty sl) ty)
+                  (x64-run (fx- n 1) s2 (cdr p) (cdr q) (cons sl live) base))))
+          ((and (fx< op 12) (pairp live))
+           (let* ((pr (take-x64 live (lcg-below s2 (len live)) nil)) (sl (car pr)) (ty (x64/locslot-ty sl)))
+             (x64-run (fx- n 1) s2 (if (fx= op 9) (x64/lp-free-list lp (list sl)) (x64/lp-free lp sl))
+                      (ref-free r (or (ir/ty-float-p ty) (ir/ty-vector-p ty)) (x64/locslot-is-reg sl) (x64/locslot-idx sl)) (cdr pr) base)))
+          ((fx= op 12) (x64-run (fx- n 1) s2 lp r live (vec lp r live)))
+          ((fx= op 13) (x64-run (fx- n 1) s2 (x64/lp-reset-to (at base 0) lp) (ref-reset (at base 1) r) (at base 2) base))
+          ((fx= op 14)
+           (let* ((p (x64/lp-alloc-spill lp (ir/TI32))) (q (ref-alloc nil nil r nil 0 0)))
+             (and (not (x64/locslot-is-reg (car p))) (fx= (x64/locslot-idx (car p)) (cdr (car q))) (x64-run (fx- n 1) s2 (cdr p) (cdr q) (cons (car p) live) base))))
+          (t ;; Borrow a scratch register and give it back.
+           (let* ((p (x64/lp-alloc-tmp-vreg lp vcap)) (q (pick (x64-v) (ref-v r) vcap 0)) (r1 (if (fx< (car q) 0) r (cdr (ref-alloc (x64-v) (x64-g) r t vcap 0)))))
+             (and (fx= (car p) (car q)) (x64-same (cdr p) r1 vcap)
+                  (let ((lp2 (x64/lp-free-vreg (cdr p) (car p))) (r2 (if (fx< (car q) 0) r (ref-free r1 t t (car q)))))
+                    (and (x64-same (x64/lp-free-vreg (x64/lp-free-vreg lp2 3) 16) r2 vcap) (x64-run (fx- n 1) s2 lp2 r2 live base)))))))))))
+
+;; Histories k.. of 160 mixed steps, each from an empty pool that takes 0, 15, 30 or 45 allocations first.
+(def- a64-histories ((k i64)) -> bool
+  (or (fx>= k 1500) (let ((r (make-ref nil nil nil 0 0 20 6))) (and (a64-run (fx+ 160 (fx* 15 (fxmod k 4))) (fx+ 7 (fx* k 7919)) (arm/lp-new) r nil (vec (arm/lp-new) r nil)) (a64-histories (fx+ k 1))))))
+(def- x64-histories ((k i64)) -> bool
+  (or (fx>= k 1500) (let ((r (make-ref nil nil nil 0 0 10 4))) (and (x64-run (fx+ 160 (fx* 15 (fxmod k 4))) (fx+ 3 (fx* k 7919)) (x64/lp-new) r nil (vec (x64/lp-new) r nil)) (x64-histories (fx+ k 1))))))
+;; A new pool with an explicit limit.
+(def- t-new () -> bool
+  (and (fx= (arm/lp-free-vregs (arm/lp-new-vlim 3)) 20) (fx= (arm/lp-free-vregs (arm/lp-new-vlim 23)) 23) (fx= (arm/lp-free-vregs (arm/lp-new-vlim 99)) 25) (fx= (arm/lp-free-gregs (arm/lp-new-vlim 99)) 6)))
+
+;; Entry point: 0 when every group passes.
+(def main () -> i64 (first-fail (list (t-bits) (t-new) (a64-histories 0) (x64-histories 0)) 1))

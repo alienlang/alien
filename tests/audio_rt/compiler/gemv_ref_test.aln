@@ -1,0 +1,134 @@
+;;; tests/audio_rt/compiler/gemv_ref_test.aln -- Matrix-times-vector loops in emitted native code, read back from the instructions
+;;; Run with: build/alien --lib-dir lib --lib-dir tests/audio_rt --file tests/audio_rt/compiler/gemv_ref_test.aln --run main -O2 --caps none --strict-types
+;;; 1. A loop of n columns, n from 9 to 17, on x86-64 (shorter ones are written out): the counter reaches n exactly, and a turn reads as many columns as the counter moves.
+;;; 2. A coefficient bank that fades from one set to the next runs its filter twice, once per set. The set in use is addressed by one copy
+;;;    of the loop and not by both, on x86-64 and on A64.
+;;; 3. A dot product that was widened to eight lanes stays at eight lanes.
+;;; 4. On A64, values handed from one step to the next take only registers that no loop needs.
+;;; main returns 0 when every group passes, else the 1-based index of the first failing group.
+
+(import result :as res)
+(import audio_rt.ir :as ir)
+(import audio_rt.sched :as sc)
+(import audio_rt.layout :as lay)
+(import audio_rt.fft_common :as fc)
+(import audio_rt.x64_dec :as dec)
+(import audio_rt.x64_obj_coff_dec :as cd)
+(import audio_rt.emit_x64 :as ex64)
+(import audio_rt.a64_dec :as ad)
+(import audio_rt.a64_enc :as ae)
+(import audio_rt.a64_obj_dec :as ao)
+(import audio_rt.emit_a64 :as ea)
+(import audio_rt_test_helpers :only (first-fail))
+
+(def- v4 () -> ir/Ty (ir/TF32x4))
+(def- region ((nm str) (n i64) (k ir/RKind) (own str)) -> ir/Region (ir/make-region nm (ir/EF32) n 16 k own))
+(def- zeros ((n i64)) -> (list f64) (if (fx= n 0) nil (cons 0.0 (zeros (fx- n 1)))))
+(def- upto ((i i64) (n i64)) -> (list i64) (if (fx= i n) nil (cons i (upto (fx+ i 1) n))))
+;; a = a + x w at an offset into column k.
+(def- mac ((a str) (off i64)) -> ir/Stmt (ir/SSet a (ir/XFma (v4) (ir/XVar "x") (ir/XLoad (v4) "w" (ir/IAdd (ir/IMulc 8 (ir/IVar "k")) (ir/IConst off))) (ir/XVar a))))
+;; Eight rows times n columns, summed to one output. The vector is the state region st; the input goes to its first place.
+(def- gemv-body ((n i64)) -> (list ir/Stmt)
+  (list (ir/SStore (ir/TF32) "st" (ir/IConst 0) (fc/safe-f (ir/XIn 0))) (ir/SLet "a" (v4) (fc/kf32x4 0.0)) (ir/SLet "b" (v4) (fc/kf32x4 0.0))
+        (ir/SFor "k" n (list (ir/SLet "x" (v4) (ir/XSplat (v4) (ir/XLoad (ir/TF32) "st" (ir/IVar "k")))) (mac "a" 0) (mac "b" 4)))
+        (ir/SOut 0 (ir/XHAdd (v4) (ir/XFBin (ir/FAdd) (v4) (ir/XVar "a") (ir/XVar "b"))))))
+(def- one-step ((nm str) (g i64) (rs (list ir/Region)) (bks (list sc/BankSpec)) (body (list ir/Stmt))) -> sc/Program
+  (sc/program-build (ir/make-kernel nm 16 1 1 (list 48000) 8 (fx* 2 g) g t 134217728 rs (list (ir/make-step "n0" (ir/SKFrame) 1 1 body))) 0 nil nil bks nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0)) nil nil nil))
+(def- plain ((n i64)) -> sc/Program (one-step "gemv" 8 (list (region "w" (fx* 8 n) (ir/KState) "n0") (region "st" n (ir/KState) "n0")) nil (gemv-body n)))
+;; The same with the matrix in a bank that fades over four frames.
+(def- fading ((n i64)) -> sc/Program
+  (let ((m (fx* 8 n)))
+    (one-step "gemvxf" (fx+ m 1) (list (region "w" m (ir/KBank) "") (region "wt" m (ir/KBank) "") (region "wp" m (ir/KBank) "") (region "ws" m (ir/KStage) "") (region "st" n (ir/KState) "n0") (region "su" n (ir/KState) "n0"))
+      (list (sc/make-bankspec 0 "bk" "w" "wt" "wp" "ws" m m nil 10.0 0.001 nil (upto 0 m) (zeros m) (list "st" "su") 4 0)) (gemv-body n))))
+(def- off-of ((p sc/Program) (rn str)) -> i64
+  (if-some (q (lay/layout-find (sc/program-layout p) rn))
+    (lay/placed-offset q)
+    (error rn)))
+
+;; Instructions of the block function.
+(def- sym-at ((ss (list cd/CoffDecSym)) (nm str)) -> i64 (cond ((null ss) (error nm)) ((equal (cd/coffdecsym-name (car ss)) nm) (cd/coffdecsym-val (car ss))) (t (sym-at (cdr ss) nm))))
+(def- end-of ((rs (list cd/CoffPdataRec)) (lo i64)) -> i64 (cond ((null rs) (error "no record")) ((fx= (cd/coffpdatarec-begin (car rs)) lo) (cd/coffpdatarec-end (car rs))) (t (end-of (cdr rs) lo))))
+(def- code ((p sc/Program)) -> (list dec/DecInsn)
+  (match (ex64/emit-x64-coff p) ((res/Err m) (error m))
+    ((res/Ok bs) (match (cd/decode-x64-coff bs) ((res/Err m) (error m))
+      ((res/Ok o) (let ((lo (sym-at (cd/coffdecobj-syms o) (cat (ir/kernel-name (sc/program-kernel p)) "_process")))) (match (dec/decode-span (cd/coffdecobj-text o) lo (end-of (cd/coffdecobj-pdata-recs o) lo) (dec/MODE-DIRECT)) ((res/Err m) (error m)) ((res/Ok i) i))))))))
+(def- how-many ((is (list dec/DecInsn)) (p (fn (dec/DecInsn) bool)) (n i64)) -> i64 (if (null is) n (how-many (cdr is) p (if (funcall p (car is)) (fx+ n 1) n))))
+
+;; ---- 1. Columns ----
+
+;; A register step: add r,imm.
+(def- is-add ((i dec/DecInsn) (r i64)) -> bool (and (fx= (dec/decinsn-op i) (dec/OP-ALU)) (fx= (dec/decinsn-subop i) 0) (not (dec/decinsn-has-mem i)) (fx= (dec/decinsn-dst i) r) (fx< (dec/decinsn-src1 i) 0)))
+;; Reads of the vector through rax: bit c for column c of a turn.
+(def- columns ((is (list dec/DecInsn)) (lo i64) (hi i64) (acc i64)) -> i64
+  (if (or (null is) (fx>= (dec/decinsn-off (car is)) hi)) acc
+    (columns (cdr is) lo hi (let ((i (car is))) (if (and (fx>= (dec/decinsn-off i) lo) (dec/decinsn-has-mem i) (fx= (dec/decinsn-mem-base i) 0) (fx= (dec/decinsn-width i) 4)) (fxor acc (fxshl 1 (fx/ (dec/decinsn-mem-disp i) 4))) acc)))))
+;; Finds add rdi,s; cmp rdi,n; jl top and checks that turn. -1 when there is none.
+(def- counted ((all (list dec/DecInsn)) (is (list dec/DecInsn)) (n i64)) -> i64
+  (if (or (null is) (null (cdr is)) (null (cdr (cdr is)))) -1
+    (let ((a (car is)) (c (car (cdr is))) (j (car (cdr (cdr is)))))
+      (if (and (is-add a 7) (fx= (dec/decinsn-op c) (dec/OP-CMP)) (fx= (dec/decinsn-dst c) 7) (fx= (dec/decinsn-imm c) n) (fx= (dec/decinsn-op j) (dec/OP-JCC)) (fx< (dec/decinsn-target j) (dec/decinsn-off a)))
+        (let ((s (dec/decinsn-imm a))) (if (and (fx= (fxmod n s) 0) (fx= (columns all (dec/decinsn-target j) (dec/decinsn-off a) 0) (fx- (fxshl 1 s) 1))) s 0))
+        (counted all (cdr is) n)))))
+;; Steps by n, two bits each.
+(def- steps ((n i64) (acc i64)) -> i64 (if (fx= n 18) acc (let ((c (code (plain n)))) (steps (fx+ n 1) (fx+ (fx* acc 4) (counted c c n))))))
+(def- t-columns () -> bool (fx= (steps 9 0) (want 9 0)))
+;; Pairs of columns for even counts.
+(def- want ((n i64) (acc i64)) -> i64 (if (fx= n 18) acc (want (fx+ n 1) (fx+ (fx* acc 4) (if (fx= (fxmod n 2) 0) 2 1)))))
+
+;; ---- 2. Fading bank ----
+
+;; Pointers to the start of a region.
+(def- x64-to ((p sc/Program) (rn str)) -> i64 (let ((o (off-of p rn))) (how-many (code p) (lambda ((i dec/DecInsn)) -> bool (and (fx= (dec/decinsn-op i) (dec/OP-LEA)) (fx= (dec/decinsn-mem-base i) 3) (fx= (dec/decinsn-mem-disp i) o))) 0)))
+;; The same on A64, where an address over 4095 takes two additions.
+(def- added ((is (vec ad/A64Insn)) (i i64) (hi-r i64) (hi i64) (o i64) (n i64)) -> i64
+  (if (fx>= i (len is)) n
+    (match (at is i)
+      ((ad/AIAddSubImm _ 0 _ rd rn k sh) (if (fx> sh 0) (added is (fx+ i 1) rd (fxshl k 12) o n) (added is (fx+ i 1) -1 0 o (if (fx= o (fx+ k (if (fx= rn hi-r) hi 0))) (fx+ n 1) n))))
+      (_ (added is (fx+ i 1) -1 0 o n)))))
+(def- a64-code ((p sc/Program)) -> (vec ad/A64Insn)
+  (match (ea/emit-a64-elf p) ((res/Err m) (error m)) ((res/Ok bs) (match (ao/decode-elf64-reloc bs) ((res/Err m) (error m)) ((res/Ok o) (ad/decode-a64-text (ao/decobj-text o)))))))
+(def- a64-to ((p sc/Program) (rn str)) -> i64
+  (added (a64-code p) 0 -1 0 (off-of p rn) 0))
+
+;; ---- 3. Four dot products ----
+
+;; One signal against two others, at the same place and four samples on, summed to four outputs. All four sums are eight lanes wide.
+(def- dots () -> sc/Program
+  (let* ((ix (lambda ((c i64)) -> ir/IExpr (ir/IAdd (ir/IMulc 4 (ir/IVar "k")) (ir/IConst c))))
+         (acc (lambda ((a str) (x str) (w str) (c i64)) -> ir/Stmt (ir/SSet a (ir/XFBin (ir/FAdd) (v4) (ir/XVar a) (ir/XFBin (ir/FMul) (v4) (ir/XVar x) (ir/XLoad (v4) w (funcall ix c)))))))
+         (sig (lambda ((nm str)) -> ir/Region (region nm 260 (ir/KState) "n0"))) (zero (lambda ((nm str)) -> ir/Stmt (ir/SLet nm (v4) (fc/kf32x4 0.0)))) (out (lambda ((i i64) (nm str)) -> ir/Stmt (ir/SOut i (ir/XHAdd (v4) (ir/XVar nm))))))
+    (sc/program-build (ir/make-kernel "dots" 16 1 4 (list 48000) 4 8 4 t 134217728 (list (funcall sig "w") (funcall sig "u") (funcall sig "st"))
+        (list (ir/make-step "n0" (ir/SKFrame) 1 4
+          (list (funcall zero "a") (funcall zero "b") (funcall zero "c") (funcall zero "d")
+                (ir/SFor "k" 64 (list (ir/SLet "x" (v4) (ir/XLoad (v4) "st" (funcall ix 0))) (ir/SLet "y" (v4) (ir/XLoad (v4) "st" (funcall ix 4))) (funcall acc "a" "x" "w" 0) (funcall acc "b" "x" "u" 0) (funcall acc "c" "y" "w" 4) (funcall acc "d" "y" "u" 4)))
+                (funcall out 0 "a") (funcall out 1 "b") (funcall out 2 "c") (funcall out 3 "d")))))
+      0 nil nil nil nil (list (list (sc/WireIn 0))) (list (sc/WireOut 0 0) (sc/WireOut 0 1) (sc/WireOut 0 2) (sc/WireOut 0 3)) nil nil nil)))
+;; Sums and products of w bytes that read memory.
+(def- lanes ((w i64)) -> i64 (how-many (code (dots)) (lambda ((i dec/DecInsn)) -> bool (and (or (fx= (dec/decinsn-op i) (dec/OP-VFMA)) (fx= (dec/decinsn-op i) (dec/OP-VFP))) (dec/decinsn-has-mem i) (fx= (dec/decinsn-width i) w))) 0))
+;; ---- 4. Values between steps ----
+
+;; The first step hands 24 numbers to the second, whose loop multiplies n vectors, one started from each of the first n numbers.
+(def- nm ((i i64)) -> str (cat "v" (str i)))
+(def- hand ((i i64)) -> (list ir/Stmt) (if (fx= i 24) nil (cons (ir/SOut i (ir/XFBin (ir/FMul) (ir/TF32) (ir/XIn 0) (fc/kf32 (f64+ 1.5 (f64 i))))) (hand (fx+ i 1)))))
+(def- from-first ((i i64)) -> (list sc/Wire) (if (fx= i 24) nil (cons (sc/WireOut 0 i) (from-first (fx+ i 1)))))
+(def- take-up ((i i64) (n i64)) -> (list ir/Stmt) (if (fx= i n) nil (cons (ir/SLet (nm i) (v4) (ir/XSplat (v4) (ir/XIn i))) (take-up (fx+ i 1) n))))
+(def- turns ((i i64) (n i64)) -> (list ir/Stmt)
+  (if (fx= i n) nil (cons (ir/SSet (nm i) (ir/XFBin (ir/FMul) (v4) (ir/XVar (nm i)) (ir/XLoad (v4) "w" (ir/IAdd (ir/IMulc 4 (ir/IVar "j")) (ir/IConst (fx* 4 (fxmod i 8))))))) (turns (fx+ i 1) n))))
+(def- all-lanes ((i i64) (n i64) (e ir/Expr)) -> ir/Expr (if (fx= i n) e (all-lanes (fx+ i 1) n (ir/XFBin (ir/FAdd) (ir/TF32) e (ir/XHAdd (v4) (ir/XVar (nm i)))))))
+(def- two-steps ((n i64)) -> sc/Program
+  (sc/program-build (ir/make-kernel "pins" 16 1 1 (list 48000) 8 8 8 t 134217728 (list (region "w" 128 (ir/KState) "n1"))
+      (list (ir/make-step "n0" (ir/SKFrame) 1 24 (hand 0))
+            (ir/make-step "n1" (ir/SKFrame) 24 1 (append (take-up 0 n) (list (ir/SFor "j" 16 (turns 0 n)) (ir/SOut 0 (all-lanes 1 n (ir/XHAdd (v4) (ir/XVar (nm 0))))))))))
+    0 nil nil nil nil (list (list (sc/WireIn 0)) (from-first 0)) (list (sc/WireOut 1 0)) nil nil nil))
+;; Loads and stores of w bytes on the stack. The numbers go there, the vectors never do.
+(def- on-stack ((is (vec ad/A64Insn)) (i i64) (w i64) (n i64)) -> i64
+  (if (fx>= i (len is)) n (on-stack is (fx+ i 1) w (match (at is i) ((ad/AILdrStrImm _ t b _ r _) (if (and (fx= b w) (fx= r (ae/REG-SP))) (fx+ n 1) n)) (_ n)))))
+(def- in-registers ((ns (list i64))) -> bool
+  (or (null ns) (let ((is (a64-code (two-steps (car ns))))) (and (fx= (on-stack is 0 16 0) 0) (fx> (on-stack is 0 4 0) 0) (in-registers (cdr ns))))))
+
+;; Entry point: 0 when every group passes.
+(def main () -> i64
+  (let ((p (fading 12)))
+    ;; Code that copies the sets addresses them too, so each count has more in it than the loop. The next set comes out ahead only when the
+    ;; second copy of the loop reads it.
+    (first-fail (list (t-columns) (and (fx= (x64-to (plain 12) "w") 1) (fx< (x64-to p "w") (x64-to p "wt")) (fx> (a64-to (plain 12) "w") 0) (fx< (a64-to p "w") (a64-to p "wt"))) (and (fx= (lanes 32) 4) (fx= (lanes 16) 0)) (in-registers (list 4 12 20))) 1)))

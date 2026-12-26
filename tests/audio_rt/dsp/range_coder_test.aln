@@ -1,0 +1,142 @@
+;;; tests/audio_rt/dsp/range_coder_test.aln -- The Opus range coder against exact interval arithmetic
+;;; Run with: build/alien --lib-dir lib --lib-dir tests/audio_rt --file tests/audio_rt/dsp/range_coder_test.aln --run main -O2 --caps none --strict-types
+;;; A range coder narrows an interval, and its bytes name a number inside the last one. The reference keeps low and width of that interval as
+;;; unbounded integers and scales both by 256 while the width is at most 2^23. After every symbol both encoders and both decoders must have
+;;; the reference width, which stays above 2^23 and at most 2^31. At the end the bytes, read as one number, must lie in the interval, the raw
+;;; bits must stand at the end of the buffer, and the decoder must return every symbol. Buffers are sized to the last bit, so that the raw
+;;; bits share a byte with the range coder, and below that size a lost bit has to raise the error flag.
+;;; main returns 0 when every group passes, else the 1-based index of the first failing group.
+
+(import audio_rt.opus_rc :as rc)
+(import audio_rt_ref_helpers :only (lcg lcg-below))
+(import audio_rt_test_helpers :only (first-fail))
+
+
+;; A coded item: kind, then its numbers. 0: part [a, b) of c. 1: part [a, b) of 2^c. 2: bit a that is 1 with chance 2^-c. 3: symbol a of the
+;; table. 4: raw bits a, c of them. 5: number a below c.
+(type Item (tuple i64 i64 i64 i64))
+;; Inverse distribution of six symbols out of 256.
+(def- table () -> i64-vec (i64-vec-from-list (list 250 180 179 60 1 0)))
+(def- above-of ((s i64) (icdf i64-vec)) -> i64 (if (fx= s 0) 256 (i64-vec-ref icdf (fx- s 1))))
+
+;; Interval low and width as exact numbers, times scaled by 256, and the raw bits with their count.
+(struct Ref (low int) (width int) (steps i64) (raw int) (nraw i64))
+(def- scale ((lo int) (w int) (k i64) (raw int) (n i64)) -> Ref (if (> w 8388608) (make-ref lo w k raw n) (scale (* lo 256) (* w 256) (fx+ k 1) raw n)))
+(def- pow2 ((n i64)) -> int (if (fx= n 0) 1 (* 2 (pow2 (fx- n 1)))))
+;; Part [fl, fh) of ft. The first part also gets the remainder of the division.
+(def- part ((r Ref) (fl i64) (fh i64) (ft i64)) -> Ref
+  (let* ((w (ref-width r)) (q (/ (- w (mod w ft)) ft)))
+    (if (fx= fl 0) (scale (ref-low r) (- w (* q (- ft fh))) (ref-steps r) (ref-raw r) (ref-nraw r))
+      (scale (+ (ref-low r) (- w (* q (- ft fl)))) (* q (- fh fl)) (ref-steps r) (ref-raw r) (ref-nraw r)))))
+;; Raw bits go above the ones that are there.
+(def- raws ((r Ref) (v i64) (n i64)) -> Ref (make-ref (ref-low r) (ref-width r) (ref-steps r) (+ (ref-raw r) (* v (pow2 (ref-nraw r)))) (fx+ (ref-nraw r) n)))
+;; Bits of a number.
+(def- bits-of ((n i64)) -> i64 (if (fx= n 0) 0 (fx+ 1 (bits-of (fxshr n 1)))))
+(def- ref-step ((r Ref) (it Item) (icdf i64-vec)) -> Ref
+  (let ((a (at it 1)) (b (at it 2)) (c (at it 3)))
+    (case (at it 0)
+      (0 (part r a b c))
+      (1 (part r a b (fxshl 1 c)))
+      (2 (let ((s (/ (- (ref-width r) (mod (ref-width r) (pow2 c))) (pow2 c))))
+           (if (fx= a 0) (scale (ref-low r) (- (ref-width r) s) (ref-steps r) (ref-raw r) (ref-nraw r)) (scale (+ (ref-low r) (- (ref-width r) s)) s (ref-steps r) (ref-raw r) (ref-nraw r)))))
+      (3 (part r (fx- 256 (above-of a icdf)) (fx- 256 (i64-vec-ref icdf a)) 256))
+      (4 (raws r a c))
+      ;; The top eight bits are coded, the rest are raw.
+      (else (let ((x (fx- (bits-of (fx- c 1)) 8)))
+              (if (fx<= x 0) (part r a (fx+ a 1) c) (raws (part r (fxshr a x) (fx+ 1 (fxshr a x)) (fx+ 1 (fxshr (fx- c 1) x))) (fxmod a (fxshl 1 x)) x)))))))
+
+;; The same item through the two shipped encoders and the shipped decoders.
+(def- enc-step ((e rc/EcEnc) (it Item) (icdf i64-vec)) -> rc/EcEnc
+  (let ((a (at it 1)) (b (at it 2)) (c (at it 3)))
+    (case (at it 0) (0 (rc/ec-encode e a b c)) (1 (rc/ec-encode-bin e a b c)) (2 (rc/ec-enc-bit-logp e a c)) (3 (rc/ec-enc-icdf e a icdf 0 8)) (4 (rc/ec-enc-bits e a c)) (else (rc/ec-enc-uint e a c)))))
+(def- fast-step ((e !i64-vec) (it Item) (icdf i64-vec)) -> !i64-vec
+  (let ((a (at it 1)) (b (at it 2)) (c (at it 3)))
+    (case (at it 0) (0 (rc/ec-encf-encode e a b c)) (1 (rc/ec-encf-encode-bin e a b c)) (2 (rc/ec-encf-bit-logp e a c)) (3 (rc/ec-encf-icdf e a icdf 0 8)) (4 (rc/ec-encf-bits e a c)) (else (rc/ec-encf-uint e a c)))))
+;; The decoder and whether it returned the item.
+(def- dec-step ((d rc/EcDec) (it Item) (icdf i64-vec) (buf str)) -> (pair bool rc/EcDec)
+  (let ((a (at it 1)) (b (at it 2)) (c (at it 3)))
+    (case (at it 0)
+      (0 (bind ((f i64) (d1 rc/EcDec)) (rc/ec-decode d c) (cons (and (fx>= f a) (fx< f b)) (rc/ec-dec-update d1 a b c))))
+      (1 (bind ((f i64) (d1 rc/EcDec)) (rc/ec-decode-bin d c) (cons (and (fx>= f a) (fx< f b)) (rc/ec-dec-update d1 a b (fxshl 1 c)))))
+      (2 (bind ((f i64) (d1 rc/EcDec)) (rc/ec-dec-bit-logp d c) (cons (fx= f a) d1)))
+      (3 (let* ((st (rc/ec-decf-icdf buf (rc/ec-decf-from-dec d 0) icdf 0 8)) (d2 (rc/ec-decf-to-dec buf st)))
+           (bind ((f i64) (d1 rc/EcDec)) (rc/ec-dec-icdf d icdf 0 8)
+             (cons (and (fx= f a) (fx= (i64-vec-ref st 11) a) (fx= (rc/ecdec-rng d1) (rc/ecdec-rng d2)) (fx= (rc/ecdec-val d1) (rc/ecdec-val d2)) (fx= (rc/ecdec-offs d1) (rc/ecdec-offs d2))) d1))))
+      (4 (bind ((f i64) (d1 rc/EcDec)) (rc/ec-dec-bits d c) (cons (fx= f a) d1)))
+      (else (bind ((f i64) (d1 rc/EcDec)) (rc/ec-dec-uint d c) (cons (fx= f a) d1))))))
+
+;; Encodes all items. ok says that both widths and the bit count matched the reference after each one.
+(def- encode ((its (list Item)) (icdf i64-vec) (r Ref) (e rc/EcEnc) (f !i64-vec) (ok bool)) -> (pair bool (pair Ref (pair rc/EcEnc rc/EcEnc)))
+  (if (null its) (cons ok (cons r (cons e (rc/ec-encf-to-enc f))))
+    (let* ((r1 (ref-step r (car its) icdf)) (e1 (enc-step e (car its) icdf)) ((f1 !i64-vec) (fast-step f (car its) icdf)) (w (fixnum (ref-width r1)))
+           (count (fx+ 33 (fx+ (fx* 8 (ref-steps r1)) (ref-nraw r1)))) (fw (i64-vec-ref f1 6)) (fcount (i64-vec-ref f1 4))
+           (same (and (fx= (rc/ecenc-rng e1) w) (fx= fw w) (fx= fcount count) (fx= (rc/ec-enc-tell e1) (fx- count (bits-of w))))))
+      (encode (cdr its) icdf r1 e1 f1 (and ok same)))))
+(def- fixnum ((x int)) -> i64 (if (fixnump x) x (error "range_coder_test: width out of range")))
+;; Decodes all items, with the width of the reference after each one.
+(def- decode ((its (list Item)) (icdf i64-vec) (r Ref) (d rc/EcDec) (buf str)) -> bool
+  (or (null its)
+    (let* ((r1 (ref-step r (car its) icdf)) (p (dec-step d (car its) icdf buf)))
+      (and (car p) (= (rc/ecdec-rng (cdr p)) (ref-width r1)) (not (rc/ecdec-error (cdr p))) (decode (cdr its) icdf r1 (cdr p) buf)))))
+
+;; Bytes as a number, first byte highest.
+(def- number ((b str) (i i64) (acc int)) -> int (if (fx>= i (len b)) acc (number b (fx+ i 1) (+ (* acc 256) (byte b i)))))
+;; low / (2^31 * 256^steps) <= bytes / 256^n < (low + width) / (2^31 * 256^steps), and the raw bits stand at the end, lowest
+;; in the last byte.
+(def- in-interval ((b str) (r Ref)) -> bool
+  (let ((v (* (number b 0 0) (* 2147483648 (pow2 (fx* 8 (ref-steps r)))))) (one (pow2 (fx* 8 (len b)))))
+    (and (<= (* (ref-low r) one) v) (< v (* (+ (ref-low r) (ref-width r)) one)))))
+(def- names-interval ((b str) (r Ref)) -> bool
+  (and (in-interval b r) (= (mod (number b 0 0) (pow2 (ref-nraw r))) (ref-raw r))))
+(def- start () -> Ref (make-ref 0 2147483648 0 0 0))
+
+;; Codes the items into a buffer of n bytes. Returns 0 for a failure, 1 when the error flag is up, 2 for a good buffer.
+(def- run ((its (list Item)) (icdf i64-vec) (n i64)) -> i64
+  (let* ((p (encode its icdf (start) (rc/ec-enc-init n) (rc/ec-encf-from-enc (rc/ec-enc-init n)) t)) (r (car (cdr p))))
+    (bind ((b str) (e rc/EcEnc)) (rc/ec-enc-done (car (cdr (cdr p))))
+      (bind ((b2 str) (e2 rc/EcEnc)) (rc/ec-enc-done (cdr (cdr (cdr p))))
+        (cond ((not (and (car p) (eq (rc/ecenc-error (car (cdr (cdr p)))) (rc/ecenc-error (cdr (cdr (cdr p))))) (eq (rc/ecenc-error e) (rc/ecenc-error e2)))) 0) ((rc/ecenc-error e) 1)
+              ((and (fx= (len b) n) (equal b b2) (names-interval b r) (decode its icdf (start) (rc/ec-dec-init b) b)) 2) (t 0))))))
+;; Bytes for the bits that the reference counts.
+(def- room ((its (list Item)) (icdf i64-vec) (r Ref)) -> i64
+  (if (null its) (fx/ (fx+ 7 (fx- (fx+ 33 (fx+ (fx* 8 (ref-steps r)) (ref-nraw r))) (bits-of (fixnum (ref-width r))))) 8) (room (cdr its) icdf (ref-step r (car its) icdf))))
+;; Good in the smallest buffer and in larger ones. Two bytes less must raise the flag or still hold everything, and four less must raise it.
+(def- fits ((its (list Item)) (icdf i64-vec)) -> bool
+  (let ((n (room its icdf (start))))
+    (and (fx= (run its icdf n) 2) (fx= (run its icdf (fx+ n 1)) 2) (fx= (run its icdf (fx+ n 9)) 2) (or (fx< n 1) (fx> (run its icdf (fx- n 1)) 0)) (or (fx< n 4) (fx= (run its icdf (fx- n 4)) 1)))))
+
+;; k raw one bits, up to 7, after items that fill n bytes with range-coded data alone. They fit, or the flag goes up and the bytes still
+;; name the interval of the other items.
+(def- spares ((its (list Item)) (icdf i64-vec) (n i64) (k i64)) -> bool
+  (or (fx> k 7)
+    (let* ((all (append its (list (vec 4 (fx- (fxshl 1 k) 1) 0 k)))) (p (encode all icdf (start) (rc/ec-enc-init n) (rc/ec-encf-from-enc (rc/ec-enc-init n)) t)))
+      (bind ((b str) (e rc/EcEnc)) (rc/ec-enc-done (car (cdr (cdr p))))
+        (and (or (fx= (run all icdf n) 2) (and (rc/ecenc-error e) (in-interval b (car (cdr p))))) (spares its icdf n (fx+ k 1)))))))
+(def- not-raw ((its (list Item)) (acc (list Item))) -> (list Item)
+  (cond ((null its) (reverse acc)) ((fx>= (at (car its) 0) 4) (not-raw (cdr its) acc)) (t (not-raw (cdr its) (cons (car its) acc)))))
+
+;; A random item. Narrow parts and long odds are frequent, so that one symbol takes several scalings.
+(def- item ((s i64)) -> Item
+  (let ((x (lcg-below (lcg s) 1048576)) (y (lcg-below (lcg (lcg s)) 1048576)))
+    (case (lcg-below s 7)
+      (0 (let* ((ft (fx+ 2 (fxmod x 32767))) (fl (fxmod y ft))) (vec 0 fl (if (fx= (fxmod x 3) 0) ft (fx+ fl 1)) ft)))
+      (1 (let* ((b (fx+ 1 (fxmod x 15))) (fl (fxmod y (fxshl 1 b)))) (vec 1 fl (fx+ fl 1) b)))
+      (2 (vec 2 (fxmod x 2) 0 (fx+ 1 (fxmod y 15))))
+      (3 (vec 3 (fxmod x 6) 0 0))
+      (4 (let ((b (fx+ 1 (fxmod x 16)))) (vec 4 (fxmod y (fxshl 1 b)) 0 b)))
+      (5 (let ((ft (fx+ 2 (fxmod x 300)))) (vec 5 (fxmod y ft) 0 ft)))
+      (else (let ((ft (fx+ 2 x))) (vec 5 (fxmod y ft) 0 ft))))))
+(def- items ((n i64) (s i64) (acc (list Item))) -> (list Item) (if (fx= n 0) acc (items (fx- n 1) (lcg (lcg (lcg s))) (cons (item s) acc))))
+(def- random ((k i64) (s i64) (icdf i64-vec)) -> bool
+  (or (fx= k 0) (let* ((its (items (fxmod k 40) s nil)) (rest (not-raw its nil))) (and (fits its icdf) (spares rest icdf (room rest icdf (start)) 1) (random (fx- k 1) (lcg (lcg s)) icdf)))))
+;; A width of exactly 2^23 must be scaled: a bit with odds of 2^-8 from the start, first in line and behind a symbol that keeps 2^31.
+(def- edges ((icdf i64-vec)) -> bool
+  (and (fits (list (vec 2 1 0 8)) icdf) (fits (list (vec 1 17 18 8) (vec 1 0 1 8) (vec 2 1 0 8) (vec 0 3 4 256) (vec 4 5 0 3)) icdf)
+       (fits (list (vec 3 4 0 0) (vec 3 5 0 0) (vec 3 2 0 0)) icdf) (fits (list (vec 4 1 0 1)) icdf) (fits nil icdf)))
+;; A run of 0xff bytes before a carry, and the same run without one.
+(def- ones ((n i64) (acc (list Item))) -> (list Item) (if (fx= n 0) acc (ones (fx- n 1) (cons (vec 1 255 256 8) acc))))
+(def- carries ((icdf i64-vec)) -> bool
+  (and (fits (ones 9 nil) icdf) (fits (ones 9 (list (vec 0 6 7 7) (vec 0 6 7 7) (vec 4 127 0 7))) icdf) (fits (cons (vec 0 2 3 3) (ones 6 (list (vec 0 2 3 3) (vec 0 2 3 3)))) icdf)))
+
+;; Entry point: 0 when every group passes.
+(def main () -> i64 (let ((icdf (table))) (first-fail (list (edges icdf) (carries icdf) (random 4000 1 icdf)) 1)))

@@ -418,6 +418,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   framed second message.
 - The AlienPic playground query guard now holds aggregates to the 24-column output cap that it already applied to scans,
   projections, joins and windows. A grouped query with 10 group columns and 16 aggregates used to pass with 26 columns.
+- Twelve new audio suites compare the shipped audio runtime with references written from the published equations and
+  formats: RNNoise, RNN-VAD, reverb, filter bank, echo canceller, binaural and pitch nodes, synthesizer nodes, Opus
+  framing and range coding, register pools, emitted loops, the Windows object auditor, the native shims' queue, drift and
+  clock steps, and the worklet's event copy. The older suites missed many planted faults in this code. The new ones catch
+  them, and they found no bug in the shipped runtime.
 - Optimized AArch64 `-O2` bump allocation, cold-call shrink-wrapping, and `i32-vec` bounds-check codegen: enabled
   inline small-vector allocation (`vec-make-fast`) for spilled destinations with strictly ascending zero-overlap 16B
   `stp` fills (avoiding backward overlapping store-buffer stalls on Neoverse-V2), added post-pair straight-line

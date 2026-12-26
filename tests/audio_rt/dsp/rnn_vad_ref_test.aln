@@ -1,0 +1,126 @@
+;;; tests/audio_rt/dsp/rnn_vad_ref_test.aln -- The shipped RNN-VAD network and cepstral history against scalar f64 references
+;;; Run with: build/alien --lib-dir lib --lib-dir tests/audio_rt --file tests/audio_rt/dsp/rnn_vad_ref_test.aln --run main -O2 --caps none --strict-types
+;;; rnn_vad_test.aln checks the FFT, the activation and the edge cases of the whole detector. This suite checks what lies between:
+;;; 1. The 42-24-24-1 network on random features, with every weight read in the older tile order, against plain matrix products and tanh.
+;;;    Feature 41, every gate and every row matter to the result. A silent block has to clear the recurrent state.
+;;; 2. The 8-frame cepstral ring. The first six cepstra are recovered from their average and derivatives, so the delays of one and two
+;;;    frames and the variability over all eight frames are compared with a history that the test keeps itself.
+;;; main returns 0 when every group passes, else the 1-based index of the first failing group.
+
+(import ml.math_pure :as mp)
+(import audio_rt.eval :as ev)
+(import audio_rt.sched :as sc)
+(import audio_rt.nodes_rnn_vad :as nrv)
+(import audio_rt.nodes_rnn_vad_weights :as rvw)
+(import audio_rt_ref_helpers :only (lcg lcg-unit noise-list f64v start))
+(import audio_rt_test_helpers :only (first-fail fabs))
+
+;; ---- Numbers ----
+
+;; A list of constants as a vector.
+(def- vals-loop ((xs (list ev/Val)) (v !f64-vec) (i i64)) -> f64-vec
+  (if (null xs) v (vals-loop (cdr xs) (f64-vec-set v i (match (car xs) ((ev/VF x) x) (_ (error "not a float constant")))) (fx+ i 1))))
+(def- vals ((xs (list ev/Val))) -> f64-vec (vals-loop xs (f64-vec-make (len xs) 0.0) 0))
+
+;; ---- 1. Network ----
+
+;; tanh, and the logistic function in the form 1/2 + tanh(x/2)/2 that the network uses.
+(def- tanh ((x f64)) -> f64 (cond ((f64> x 18.0) 1.0) ((f64< x -18.0) -1.0) (t (let ((e (mp/exp (f64* 2.0 x)))) (f64/ (f64- e 1.0) (f64+ e 1.0))))))
+(def- logistic ((x f64)) -> f64 (f64+ 0.5 (f64* 0.5 (tanh (f64* 0.5 x)))))
+
+;; Weights: input layer, its bias, gate inputs, gate states, gate bias and output layer.
+(struct Net (wi f64-vec) (bi f64-vec) (wg f64-vec) (ug f64-vec) (bg f64-vec) (wo f64-vec))
+(def- net () -> Net (make-net (vals (rvw/w-in-pack-vals)) (vals (rvw/b-in-pack-vals)) (vals (rvw/w-gru-pack-vals)) (vals (rvw/u-gru-pack-vals)) (vals (rvw/b-gru-pack-vals)) (vals (rvw/w-out-pack-vals))))
+
+;; Sum over i < n of x[i] * w[tile o/4 from off, column i, lane o mod 4].
+(def- column ((w f64-vec) (off i64) (n i64) (o i64) (x f64-vec) (i i64) (acc f64)) -> f64
+  (if (fx>= i n) acc
+    (column w off n o x (fx+ i 1) (f64+ acc (f64* (f64-vec-ref x i) (f64-vec-ref w (fx+ (fxshl (fx+ off (fx+ (fx* (fxshr o 2) n) i)) 2) (fxand o 3))))))))
+;; First layer.
+(def- dense ((p Net) (x f64-vec) (o i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= o 24) out (dense p x (fx+ o 1) (f64-vec-set out o (tanh (column (net-wi p) 0 42 o x 0 (f64-vec-ref (net-bi p) o)))))))
+;; Gate q (0 update, 1 reset, 2 candidate) of the recurrent layer for input u and state h, before its activation.
+(def- gate ((p Net) (q i64) (u f64-vec) (h f64-vec) (o i64)) -> f64
+  (column (net-ug p) (fx* q 144) 24 o h 0 (column (net-wg p) (fx* q 144) 24 o u 0 (f64-vec-ref (net-bg p) (fx+ (fx* q 24) o)))))
+;; State scaled by the reset gate.
+(def- scaled ((p Net) (u f64-vec) (h f64-vec) (o i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= o 24) out (scaled p u h (fx+ o 1) (f64-vec-set out o (f64* (f64-vec-ref h o) (logistic (gate p 1 u h o)))))))
+;; Next state.
+(def- advance ((p Net) (u f64-vec) (h f64-vec) (hr f64-vec) (o i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= o 24) out
+    (let* ((z (logistic (gate p 0 u h o))) (c0 (gate p 2 u hr o)) (c (if (f64> c0 0.0) c0 0.0)))
+      (advance p u h hr (fx+ o 1) (f64-vec-set out o (f64+ (f64* z (f64-vec-ref h o)) (f64* (f64- 1.0 z) c)))))))
+;; Probability from the state.
+(def- speech ((p Net) (h f64-vec) (o i64) (acc f64)) -> f64 (if (fx>= o 24) (logistic acc) (speech p h (fx+ o 1) (f64+ acc (f64* (f64-vec-ref h o) (f64-vec-ref (net-wo p) o))))))
+(def- zeros24 () -> f64-vec (f64-vec-make 24 0.0))
+
+;; Runs the block program on random blocks. A block's result appears during the next one. Every seventh block is flagged as silent. want is
+;; the result that the previous block should have, and wide counts results away from 0 and 1, where errors would hide.
+(def- net-run ((prog sc/Program) (p Net) (st sc/SchedState) (k i64) (s i64) (h f64-vec) (want f64) (wide i64)) -> bool
+  (if (fx>= k 90) (fx>= wide 30)
+    (let* ((silent (fx= (fxmod k 7) 6)) (pr (noise-list 42 (if (fx= (fxmod k 3) 0) 3.0 1.0) s nil))
+           (o (sc/sched-process prog (cdr (sc/sched-param-set prog st 0 (if silent 1.0 0.0))) (list (car pr)) 42)) (got (car (car (sc/schedout-outs o)))))
+      (and (f64< (fabs (f64- got want)) 0.0006)
+        (if silent (net-run prog p (sc/schedout-state o) (fx+ k 1) (cdr pr) (zeros24) 0.0 wide)
+          (let* ((x (f64v (car pr))) (u (dense p x 0 (f64-vec-make 24 0.0))) (h1 (advance p u h (scaled p u h 0 (f64-vec-make 24 0.0)) 0 (f64-vec-make 24 0.0))) (v (speech p h1 0 (rvw/output-dense-bias-f64))))
+            (net-run prog p (sc/schedout-state o) (fx+ k 1) (cdr pr) h1 v (if (and (f64> v 0.02) (f64< v 0.98)) (fx+ wide 1) wide))))))))
+;; Group 1, with and without fused multiply-add.
+(def- t-net ((fused bool)) -> bool
+  (let ((prog (nrv/rnn-net-only-program fused))) (net-run prog (net) (start prog 24000) 0 11 (zeros24) 0.0 0)))
+
+;; ---- 2. Cepstral history ----
+
+;; Element i of the trace that the diagnostic program writes: 20 band energies, 42 features, the silence flag, the probability.
+(def- feat ((tr f64-vec) (i i64)) -> f64 (f64-vec-ref tr (fx+ 20 i)))
+;; Low cepstrum i of this frame and of the two before it, from their sum, c0 - c2 and c0 - 2 c1 + c2.
+(def- low1 ((tr f64-vec) (i i64)) -> f64 (f64/ (f64- (feat tr i) (feat tr (fx+ 28 i))) 3.0))
+(def- low0 ((tr f64-vec) (i i64)) -> f64 (f64* 0.5 (f64+ (f64- (feat tr i) (low1 tr i)) (feat tr (fx+ 22 i)))))
+(def- low2 ((tr f64-vec) (i i64)) -> f64 (f64- (low0 tr i) (feat tr (fx+ 22 i))))
+;; All 22 cepstra of this frame. The others are features themselves.
+(def- cepstrum ((tr f64-vec) (i i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= i 22) out (cepstrum tr (fx+ i 1) (f64-vec-set out i (if (fx< i 6) (low0 tr i) (feat tr i))))))
+(def- near ((x f64) (y f64)) -> bool (f64< (fabs (f64- x y)) (f64* 0.0003 (f64+ 1.0 (f64+ (fabs x) (fabs y))))))
+;; The two older low cepstra are the ones that frames one and two back had.
+(def- delays-ok ((tr f64-vec) (h1 f64-vec) (h2 f64-vec) (i i64)) -> bool
+  (or (fx>= i 6) (and (near (low1 tr i) (f64-vec-ref h1 i)) (near (low2 tr i) (f64-vec-ref h2 i)) (delays-ok tr h1 h2 (fx+ i 1)))))
+;; Squared distance, and the smallest one from frame i to any other frame.
+(def- dist ((x f64-vec) (y f64-vec) (i i64) (acc f64)) -> f64
+  (if (fx>= i 22) acc (let ((d (f64- (f64-vec-ref x i) (f64-vec-ref y i)))) (dist x y (fx+ i 1) (f64+ acc (f64* d d))))))
+(def- closest ((x f64-vec) (i i64) (hist (list f64-vec)) (j i64) (best f64)) -> f64
+  (if (null hist) best
+    (let ((d (if (fx= i j) best (dist x (car hist) 0 0.0)))) (closest x i (cdr hist) (fx+ j 1) (if (f64< d best) d best)))))
+(def- spread ((xs (list f64-vec)) (i i64) (hist (list f64-vec)) (acc f64)) -> f64
+  (if (null xs) (f64- (f64* 0.125 acc) 2.1) (spread (cdr xs) (fx+ i 1) hist (f64+ acc (closest (car xs) i hist 0 1.0e30)))))
+(def- first8 ((xs (list f64-vec)) (n i64)) -> (list f64-vec) (if (or (fx= n 0) (null xs)) nil (cons (car xs) (first8 (cdr xs) (fx- n 1)))))
+(def- blank ((n i64) (acc (list f64-vec))) -> (list f64-vec) (if (fx= n 0) acc (blank (fx- n 1) (cons (f64-vec-make 22 0.0) acc))))
+;; The features as the network reads them.
+(def- features ((tr f64-vec) (i i64) (out !f64-vec)) -> f64-vec (if (fx>= i 42) out (features tr (fx+ i 1) (f64-vec-set out i (feat tr i)))))
+
+;; Block k of the input: a gliding harmonic tone with noise. Blocks 13 to 17 and every eleventh one are silent.
+(def- quiet ((k i64)) -> bool (or (and (fx>= k 13) (fx<= k 17)) (fx= (fxmod k 11) 9)))
+(def- tone ((k i64) (i i64) (s i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i 240) (reverse acc)
+    (let* ((s1 (lcg s)) (at (f64/ (f64 (fx+ (fx* k 240) i)) 24000.0)) (w (f64* 6.283185307179586 (f64* (f64+ 120.0 (f64* 9.0 (f64 (fxmod (fx* k 7) 23)))) at))))
+      (tone k (fx+ i 1) s1
+        (cons (if (quiet k) 0.0
+                (f64+ (f64* 900.0 (lcg-unit s1)) (f64* (f64+ 1500.0 (f64* 1200.0 (f64 (fxmod (fx* k 5) 4)))) (f64+ (mp/sin w) (f64* 0.6 (mp/sin (f64* 3.0 w))))))) acc)))))
+;; Runs the detector. hist holds the last eight cepstra, newest first, h the reference state of the network. n counts frames with speech.
+(def- trace-run ((prog sc/Program) (p Net) (st sc/SchedState) (k i64) (hist (list f64-vec)) (h f64-vec) (n i64)) -> bool
+  (if (fx>= k 42) (fx>= n 26)
+    (let* ((o (sc/sched-process prog st (list (tone k 0 (fx+ 5 (fx* k 977)) nil)) 240)) (tr (f64v (car (sc/schedout-outs o)))))
+      (cond
+        ((fx= k 0) (trace-run prog p (sc/schedout-state o) 1 hist h n))
+        ((f64= (f64-vec-ref tr 62) 1.0)
+         (and (f64= (f64-vec-ref tr 63) 0.0) (trace-run prog p (sc/schedout-state o) (fx+ k 1) hist (zeros24) n)))
+        (t
+         (let* ((all (cons (cepstrum tr 0 (f64-vec-make 22 0.0)) (first8 hist 7))) (x (features tr 0 (f64-vec-make 42 0.0)))
+                (u (dense p x 0 (f64-vec-make 24 0.0))) (h1 (advance p u h (scaled p u h 0 (f64-vec-make 24 0.0)) 0 (f64-vec-make 24 0.0))))
+           (and (delays-ok tr (car hist) (car (cdr hist)) 0) (near (feat tr 41) (spread all 0 all 0.0))
+                (f64< (fabs (f64- (f64-vec-ref tr 63) (speech p h1 0 (rvw/output-dense-bias-f64)))) 0.0006)
+                (trace-run prog p (sc/schedout-state o) (fx+ k 1) all h1 (fx+ n 1)))))))))
+;; Group 2.
+(def- t-trace ((fused bool)) -> bool
+  (let ((prog (nrv/features-trace-program fused))) (trace-run prog (net) (start prog 24000) 0 (blank 8 nil) (zeros24) 0)))
+
+;; Entry point: 0 when every group passes.
+(def main () -> i64 (first-fail (list (t-net t) (t-net nil) (t-trace t) (t-trace nil)) 1))

@@ -1,0 +1,187 @@
+;;; tests/audio_rt/dsp/opus_frame_test.aln -- Opus packet framing and Ogg pages against readers written from RFC 6716 section 3 and RFC 7845
+;;; Run with: build/alien --lib-dir lib --lib-dir tests/audio_rt --file tests/audio_rt/dsp/opus_frame_test.aln --run main -O2 --caps none --strict-types
+;;; 1. All 256 table-of-contents bytes against the table in RFC 6716.
+;;; 2. Packet parsing: every offset, length, padding and sample count, or a refusal, on boundary sizes of all four framings and on 40,000
+;;;    random packets with short lengths.
+;;; 3. Ogg pages: random packet lists cut into pages at random segments, with checksums from a bitwise CRC, and both sides of the packet,
+;;;    segment and granule limits.
+;;; main returns 0 when every group passes, else the 1-based index of the first failing group.
+
+(import result :as res)
+(import audio_rt.opus_toc :as toc)
+(import audio_rt.opus_ogg :as ogg)
+(import audio_rt_ref_helpers :only (lcg lcg-below))
+(import audio_rt_test_helpers :only (first-fail))
+
+;; Appends n copies of byte b.
+(def- fill ((sb !strbuf) (n i64) (b i64)) -> !strbuf (if (fx<= n 0) sb (fill (strbuf-push-byte! sb b) (fx- n 1) b)))
+(def- bytes-of ((n i64) (b i64)) -> str (strbuf-to-str (fill (strbuf-new 16) n b)))
+
+;; ---- 1. Table of contents ----
+
+;; Frame durations in units of 0.5 ms for the 32 configurations.
+(def- durations () -> i64-vec
+  (i64-vec-from-list (list 20 40 80 120 20 40 80 120 20 40 80 120 20 40 20 40 5 10 20 40 5 10 20 40 5 10 20 40 5 10 20 40)))
+;; Mode and bandwidth of a configuration, as in RFC 6716 table 2.
+(def- label ((cfg i64)) -> str
+  (nth (fx/ cfg 2) (list "silk nb" "silk nb" "silk mb" "silk mb" "silk wb" "silk wb" "hybrid swb" "hybrid fb" "celt nb" "celt nb" "celt wb" "celt wb" "celt swb" "celt swb" "celt fb" "celt fb")))
+(def- toc-ok ((b i64) (ds i64-vec)) -> bool
+  (or (fx>= b 256)
+    (let* ((x (toc/opus-toc-parse b)) (cfg (fx/ b 8)) (d (i64-vec-ref ds cfg)))
+      (and (fx= (toc/opustoc-config x) cfg) (fx= (toc/opustoc-dur-half-ms x) d) (fx= (toc/opustoc-frame-samples-48k x) (fx* 24 d))
+           (equal (cat (toc/mode-name (toc/opustoc-mode x)) " " (toc/bw-name (toc/opustoc-bw x))) (label cfg)) (fx= (toc/opustoc-code x) (fxmod b 4))
+           (eq (toc/opustoc-stereo x) (fx= (fxmod (fx/ b 4) 2) 1)) (fx= (toc/opus-toc-byte cfg (toc/opustoc-stereo x) (toc/opustoc-code x)) b) (toc-ok (fx+ b 1) ds)))))
+
+;; ---- 2. Packets ----
+
+;; What a reader finds: frame sizes in order, offset of the first frame, and bytes of padding. Frames follow each other.
+(struct Found (sizes (list i64)) (start i64) (pad i64))
+;; One coded length at i, limited by end: (size . next index), or (-1 . 0).
+(def- coded ((p str) (i i64) (end i64)) -> (pair i64 i64)
+  (cond ((fx>= i end) (cons -1 0)) ((fx< (byte p i) 252) (cons (byte p i) (fx+ i 1))) ((fx>= (fx+ i 1) end) (cons -1 0)) (t (cons (fx+ (byte p i) (fx* 4 (byte p (fx+ i 1)))) (fx+ i 2)))))
+;; n coded lengths: (sizes . next index), or (nil . -1).
+(def- lengths ((p str) (i i64) (end i64) (n i64) (acc (list i64))) -> (pair (list i64) i64)
+  (if (fx= n 0) (cons (reverse acc) i) (let ((c (coded p i end))) (if (fx< (car c) 0) (cons nil -1) (lengths p (cdr c) end (fx- n 1) (cons (car c) acc))))))
+;; Padding count at i: (bytes at the end . next index), or (-1 . 0). A count of 255 means 254 bytes and one more count.
+(def- padding ((p str) (i i64) (acc i64)) -> (pair i64 i64)
+  (cond ((fx>= i (len p)) (cons -1 0)) ((fx= (byte p i) 255) (padding p (fx+ i 1) (fx+ acc 254))) (t (cons (fx+ acc (byte p i)) (fx+ i 1)))))
+(def- total ((xs (list i64)) (acc i64)) -> i64 (if (null xs) acc (total (cdr xs) (fx+ acc (car xs)))))
+(def- largest ((xs (list i64)) (acc i64)) -> i64 (if (null xs) acc (largest (cdr xs) (if (fx> (car xs) acc) (car xs) acc))))
+(def- copies ((n i64) (x i64) (acc (list i64))) -> (list i64) (if (fx<= n 0) acc (copies (fx- n 1) x (cons x acc))))
+;; Reads the framing alone.
+(def- framing ((p str)) -> (? Found)
+  (let ((n (len p)))
+    (case (fxmod (byte p 0) 4)
+      (0 (make-found (list (fx- n 1)) 1 0))
+      (1 (if (fx= (fxmod n 2) 1) (make-found (copies 2 (fx/ (fx- n 1) 2) nil) 1 0) nil))
+      (2 (let ((c (coded p 1 n))) (if (or (fx< (car c) 0) (fx> (fx+ (cdr c) (car c)) n)) nil (make-found (list (car c) (fx- (fx- n (cdr c)) (car c))) (cdr c) 0))))
+      (else
+       (if (fx< n 2) nil
+         (let* ((fc (byte p 1)) (m (fxmod fc 64)) (pd (if (fx= (fxmod (fx/ fc 64) 2) 1) (padding p 2 0) (cons 0 2))) (i (cdr pd)) (end (fx- n (car pd))))
+           (cond ((or (fx= m 0) (fx< (car pd) 0) (fx> i end)) nil)
+                 ((fx< fc 128) (if (fx= (fxmod (fx- end i) m) 0) (make-found (copies m (fx/ (fx- end i) m) nil) i (car pd)) nil))
+                 (t (let* ((ls (lengths p i end (fx- m 1) nil)) (last (fx- (fx- end (cdr ls)) (total (car ls) 0))))
+                      (if (or (fx< (cdr ls) 0) (fx< last 0)) nil (make-found (append (car ls) (list last)) (cdr ls) (car pd))))))))))))
+;; Framing with the limits of the RFC and of this decoder: 48 frames, 120 ms, 1275 bytes per frame, 61440 bytes in all.
+(def- read-packet ((p str) (ds i64-vec)) -> (? Found)
+  (if (or (fx= (len p) 0) (fx> (len p) 61440)) nil
+    (let ((f (framing p)))
+      (if (or (null f) (fx> (len (found-sizes f)) 48) (fx> (fx* (len (found-sizes f)) (i64-vec-ref ds (fx/ (byte p 0) 8))) 240) (fx> (largest (found-sizes f) 0) 1275)) nil f))))
+;; The slices are the sizes laid out from i on.
+(def- slices-ok ((fs (list toc/OpusFrameSlice)) (sizes (list i64)) (i i64)) -> bool
+  (if (or (null fs) (null sizes)) (and (null fs) (null sizes))
+    (and (fx= (toc/opusframeslice-offset (car fs)) i) (fx= (toc/opusframeslice-length (car fs)) (car sizes)) (slices-ok (cdr fs) (cdr sizes) (fx+ i (car sizes))))))
+;; The shipped parser agrees with the reader: 2 for a packet that both accept, 1 for one that both refuse, 0 for a disagreement.
+(def- agree ((p str) (ds i64-vec)) -> i64
+  (let ((f (read-packet p ds)))
+    (match (toc/opus-packet-parse p)
+      ((res/Err _) (if (null f) 1 0))
+      ((res/Ok x)
+       (if (and (not (null f)) (slices-ok (toc/opuspacket-frames x) (found-sizes f) (found-start f)) (fx= (toc/opuspacket-padding x) (found-pad f))
+                (fx= (toc/opuspacket-total-payload x) (total (found-sizes f) 0))
+                (fx= (toc/opuspacket-total-samples-48k x) (fx* (len (found-sizes f)) (fx* 24 (i64-vec-ref ds (fx/ (byte p 0) 8))))) (fx<= (toc/opuspacket-total-samples-48k x) 5760)) 2 0)))))
+
+;; A packet with the bytes hdr, then n bytes 7.
+(def- packet ((hdr (list i64)) (n i64)) -> str (strbuf-to-str (fill (push-all (strbuf-new 64) hdr) n 7)))
+(def- push-all ((sb !strbuf) (xs (list i64))) -> !strbuf (if (null xs) sb (push-all (strbuf-push-byte! sb (car xs)) (cdr xs))))
+;; Verdict of one framing at three sizes around a limit: accepted, accepted, refused.
+(def- limit ((below-it str) (at-it str) (above str) (ds i64-vec)) -> bool (and (fx= (agree below-it ds) 2) (fx= (agree at-it ds) 2) (fx= (agree above ds) 1)))
+;; Largest frame in each position of each framing, largest packet, and lengths of one and two bytes.
+(def- limits ((ds i64-vec)) -> bool
+  (and (limit (packet (list 248) 1274) (packet (list 248) 1275) (packet (list 248) 1276) ds)
+       (limit (packet (list 249) 2548) (packet (list 249) 2550) (packet (list 249) 2552) ds)
+       (limit (packet (list 250 251) (fx+ 251 1274)) (packet (list 250 255 255) (fx+ 1275 1275)) (packet (list 250 255 255) (fx+ 1275 1276)) ds)
+       (limit (packet (list 251 5) 6370) (packet (list 251 5) 6375) (packet (list 251 5) 6380) ds)
+       (limit (packet (list 251 131 1 2) (fx+ 3 1274)) (packet (list 251 131 1 2) (fx+ 3 1275)) (packet (list 251 131 1 2) (fx+ 3 1276)) ds)
+       ;; 48 full frames of 2.5 ms and as much padding as fits.
+       (limit (packet (list 227 112 236) 61436) (packet (list 227 112 237) 61437) (packet (list 227 112 238) 61438) ds)
+       ;; Padding counts that run over two and three bytes, with one frame and with two of 7 and 23 bytes.
+       (limit (packet (list 251 65 255 10) 264) (packet (list 251 65 255 255 0) 1783) (packet (list 251 65 255 255 0) 507) ds)
+       (limit (packet (list 251 194 255 9 7) 293) (packet (list 251 194 255 255 255 1 7) 793) (packet (list 251 194 255 9 7) 269) ds)
+       (limit (packet (list 227 47) 47) (packet (list 227 48) 48) (packet (list 227 49) 49) ds)))
+;; Every frame count with every configuration, constant and variable size, with and without padding. n counts accepted packets.
+(def- counts ((fc i64) (cfg i64) (ds i64-vec) (n i64)) -> i64
+  (cond ((fx>= fc 256) n) ((fx>= cfg 32) (counts (fx+ fc 1) 0 ds n))
+        (t (let* ((m (fxmod fc 64)) (hd (list (fx+ (fx* cfg 8) 3) fc)) (a (agree (packet hd (fx* 14 m)) ds)) (b (agree (packet hd (fx+ 8 (fx* 9 m))) ds)))
+             (if (or (fx= a 0) (fx= b 0)) -1 (counts fc (fx+ cfg 1) ds (fx+ n (fx+ (if (fx= a 2) 1 0) (if (fx= b 2) 1 0)))))))))
+;; Random packets of up to 90 bytes, most of them small, so that lengths add up now and then. Returns the number accepted.
+(def- small ((sb !strbuf) (n i64) (s i64)) -> (pair str i64)
+  (if (fx<= n 0) (cons (strbuf-to-str sb) s) (let ((s1 (lcg s))) (small (strbuf-push-byte! sb (let ((x (lcg-below s1 40))) (cond ((fx= x 39) 255) ((fx= x 38) (fx+ 250 (lcg-below (lcg s1) 5))) (t (fx/ x 4))))) (fx- n 1) (lcg s1)))))
+(def- random-packets ((k i64) (s i64) (ds i64-vec) (n i64)) -> i64
+  (if (fx= k 0) n
+    (let* ((s1 (lcg s)) (s2 (lcg s1)) (code (if (fx= (lcg-below s2 4) 0) (lcg-below (lcg s2) 4) 3)) (m (fx+ 1 (lcg-below (lcg (lcg s2)) 9)))
+           (p (small (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 96) (fx+ (fx* (lcg-below s1 64) 4) code)) (fx+ m (fx* 64 (lcg-below (lcg (lcg (lcg s2))) 4)))) (lcg-below s2 88) s2)) (r (agree (car p) ds)))
+      (if (fx= r 0) -1 (random-packets (fx- k 1) (cdr p) ds (if (fx= r 2) (fx+ n 1) n))))))
+;; Group 2.
+(def- t-packets () -> bool
+  (let ((ds (durations))) (and (limits ds) (fx= (agree "" ds) 1) (fx> (counts 0 0 ds 0) 1500) (fx> (random-packets 40000 77 ds 0) 4000))))
+
+;; ---- 3. Ogg pages ----
+
+;; CRC of RFC 3533 bit by bit: polynomial 0x04c11db7, high bit first, over a page whose checksum field is zero.
+(def- crc ((p str) (i i64) (c i64) (k i64)) -> i64
+  (cond ((fx>= i (len p)) c) ((fx= k 8) (crc p (fx+ i 1) c 0))
+        (t (let ((c1 (if (fx= k 0) (fxxor c (fxshl (byte p i) 24)) c))) (crc p i (fxand (if (fx>= c1 2147483648) (fxxor (fxshl c1 1) 79764919) (fxshl c1 1)) 4294967295) (fx+ k 1))))))
+(def- le ((sb !strbuf) (x i64) (n i64)) -> !strbuf (if (fx= n 0) sb (le (strbuf-push-byte! sb (fxand x 255)) (fxshr x 8) (fx- n 1))))
+;; A page from its flags, granule, sequence number, lacing values and body.
+(def- page ((flags i64) (gran i64) (seq i64) (laces (list i64)) (body str)) -> str
+  (let* ((sum (lambda ((c i64)) -> str
+                (strbuf-to-str (strbuf-push-str! (push-all (strbuf-push-byte! (le (le (le (le (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-str! (strbuf-new 64) "OggS") 0) flags) gran 8) 99 4) seq 4) c 4) (len laces)) laces) body))))
+         (blank (funcall sum 0))) (funcall sum (crc blank 0 0 0))))
+;; Lacing values of a packet of n bytes.
+(def- laces-of ((n i64)) -> (list i64) (append (copies (fx/ n 255) 255 nil) (list (fxmod n 255))))
+(def- laces-all ((ns (list i64)) (acc (list i64))) -> (list i64) (if (null ns) acc (laces-all (cdr ns) (append acc (laces-of (car ns))))))
+;; First n elements, and the rest.
+(def- head-n ((xs (list i64)) (n i64) (acc (list i64))) -> (pair (list i64) (list i64)) (if (or (fx= n 0) (null xs)) (cons (reverse acc) xs) (head-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
+(def- ends ((laces (list i64)) (acc i64)) -> i64 (if (null laces) acc (ends (cdr laces) (if (fx< (car laces) 255) (fx+ acc 1) acc))))
+;; Audio pages for the lacing values, cut at random places after 1 to most segments. A page that completes no packet has granule -1. open
+;; says that a packet runs over from the page before. Returns the pages and pushes (packets completed . granule) for each on acc.
+(def- cut ((laces (list i64)) (body str) (pos i64) (seq i64) (gran i64) (open bool) (most i64) (s i64) (sb !strbuf) (acc (list (pair i64 i64)))) -> (pair str (list (pair i64 i64)))
+  (if (null laces) (cons (strbuf-to-str sb) (reverse acc))
+    (let* ((h (head-n laces (fx+ 1 (lcg-below s most)) nil)) (n (total (car h) 0)) (k (ends (car h) 0)) (g (fx+ gran (fx* 960 k))) (last (null (cdr h))) (gr (if (fx= k 0) -1 g)))
+      (cut (cdr h) body (fx+ pos n) (fx+ seq 1) g (fx= (nth (fx- (len (car h)) 1) (car h)) 255) most (lcg s)
+           (strbuf-push-str! sb (page (fx+ (if open 1 0) (if last 4 0)) gr seq (car h) (sub body pos (fx+ pos n)))) (if (or (fx> k 0) last) (cons (cons k gr) acc) acc)))))
+;; The two header pages.
+(def- headers () -> str
+  (let ((hd (match (ogg/ogg-build-opus-head 2 312 48000 0) ((res/Ok x) x) ((res/Err e) (error e)))) (tg (ogg/ogg-build-opus-tags "v" nil)))
+    (cat (page 2 0 0 (laces-of (len hd)) hd) (page 0 0 1 (laces-of (len tg)) tg))))
+;; Packet k is filled with byte k mod 251.
+(def- bodies ((ns (list i64)) (k i64) (sb !strbuf)) -> str (if (null ns) (strbuf-to-str sb) (bodies (cdr ns) (fx+ k 1) (fill sb (car ns) (fxmod k 251)))))
+;; The packets of one page have the wanted sizes and fill bytes. Returns the sizes left, or (-1).
+(def- packets-ok ((ps (list str)) (ns (list i64)) (k i64)) -> (list i64)
+  (cond ((null ps) ns) ((or (null ns) (not (equal (car ps) (bytes-of (car ns) (fxmod k 251))))) (list -1)) (t (packets-ok (cdr ps) (cdr ns) (fx+ k 1)))))
+(def- pages-ok ((ps (list ogg/OggAudioPage)) (want (list (pair i64 i64))) (ns (list i64)) (k i64)) -> bool
+  (if (or (null ps) (null want)) (and (null ps) (null want) (null ns))
+    (let ((p (car ps)))
+      (and (fx= (len (ogg/oggaudiopage-packets p)) (car (car want))) (fx= (ogg/oggaudiopage-granule p) (cdr (car want))) (eq (ogg/oggaudiopage-eos p) (null (cdr ps)))
+           (pages-ok (cdr ps) (cdr want) (packets-ok (ogg/oggaudiopage-packets p) ns k) (fx+ k (car (car want))))))))
+;; A stream of packets of the given sizes, cut into pages of 1 to most segments, comes back whole.
+(def- stream-ok ((ns (list i64)) (most i64) (s i64)) -> bool
+  (let ((c (cut (laces-all ns nil) (bodies ns 0 (strbuf-new 64)) 0 2 0 nil most s (strbuf-new 64) nil)))
+    (match (ogg/ogg-demux-opus (cat (headers) (car c)))
+      ((res/Err _) nil) ((res/Ok x) (and (pages-ok (ogg/oggopusstream-pages x) (cdr c) ns 0) (fx= (ogg/oggopusstream-total-packets x) (len ns)))))))
+;; Random sizes, with multiples of 255 and empty packets among them.
+(def- sizes ((n i64) (s i64) (acc (list i64))) -> (list i64)
+  (if (fx= n 0) acc (sizes (fx- n 1) (lcg (lcg s)) (cons (case (lcg-below s 5) (0 (fx* 255 (lcg-below (lcg s) 4))) (1 (lcg-below (lcg s) 3)) (else (lcg-below (lcg s) 900))) acc))))
+(def- streams ((k i64) (s i64)) -> bool (or (fx= k 0) (and (stream-ok (sizes (fx+ 1 (lcg-below s 14)) (lcg s) nil) (if (fx= (fxmod k 3) 0) 255 (fx+ 1 (lcg-below (lcg s) 9))) s) (streams (fx- k 1) (lcg (lcg (lcg s)))))))
+;; The refusal of a stream after the headers, or "".
+(def- refusal ((audio str)) -> str (match (ogg/ogg-demux-opus (cat (headers) audio)) ((res/Ok _) "") ((res/Err e) e)))
+(def- says ((e str) (words str)) -> bool (fx>= (string-find e words 0) 0))
+;; A page of the shipped writer equals the reference page.
+(def- written ((ns (list i64)) (ps (list str)) (gran i64)) -> bool
+  (match (ogg/ogg-build-page (ogg/ogg-crc32-table) 4 gran 99 7 ps) ((res/Err _) nil) ((res/Ok p) (equal p (page 4 gran 7 (laces-all ns nil) (bodies ns 0 (strbuf-new 64)))))))
+(def- too-many ((ps (list str))) -> bool (match (ogg/ogg-build-page (ogg/ogg-crc32-table) 0 0 1 0 ps) ((res/Ok _) nil) ((res/Err e) (says e "255 segments"))))
+(def- empties ((n i64) (acc (list str))) -> (list str) (if (fx= n 0) acc (empties (fx- n 1) (cons "" acc))))
+;; Limits. A packet of 61440 bytes runs over two pages here, and one more byte is refused before it is stored.
+(def- t-ogg () -> bool
+  (let ((long (copies 200 255 nil)))
+    (and (streams 160 5) (stream-ok (list 61440 3) 255 9) (stream-ok (list 61440) 100 4)
+         (says (refusal (cat (page 0 -1 2 long (bytes-of 51000 0)) (page 5 960 3 (append (copies 40 255 nil) (list 241)) (bytes-of 10441 0)))) "stage byte ceiling")
+         (says (refusal (cat (page 0 -1 2 long (bytes-of 51000 0)) (page 1 -1 3 (copies 41 255 nil) (bytes-of 10455 0)))) "stage byte ceiling")
+         (says (refusal (page 0 0 2 long (bytes-of 51000 0))) "granule must be -1") (says (refusal (page 4 -1 2 (list 5) (bytes-of 5 0))) "granule -1 forbidden")
+         (says (refusal (page 4 -1 2 (list 5 6) (bytes-of 11 0))) "granule -1 forbidden")
+         (written (list 0) (list "") 0) (written (list 65024) (list (bytes-of 65024 0)) 5) (written (copies 255 0 nil) (empties 255 nil) -1) (written (list 255 1 510) (list (bytes-of 255 0) (bytes-of 1 1) (bytes-of 510 2)) 281474976710656)
+         (too-many (empties 256 nil)) (too-many (list (bytes-of 65025 0))))))
+
+;; Entry point: 0 when every group passes.
+(def main () -> i64 (first-fail (list (toc-ok 0 (durations)) (t-packets) (t-ogg)) 1))

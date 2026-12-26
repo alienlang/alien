@@ -1,0 +1,47 @@
+;;; tests/audio_rt/audio_rt_ref_helpers.aln -- Random numbers and state access for the audio suites with scalar references (not a suite itself)
+;;; Pure, so that it compiles under --caps none --strict-types.
+
+(module audio_rt_ref_helpers
+  (import audio_rt.eval :as ev)
+  (import audio_rt.sched :as sc)
+  (import audio_rt.check :as ck)
+  (import audio_rt.bounds :as bn)
+  (export poke poke-ints lcg lcg-below lcg-unit noise-list f64v region start run-block out-chan near-abs memory-safe)
+
+  ;; Next state of a 31-bit linear congruential generator, a number below n from a state, and a number in [-1, 1).
+  (def lcg ((s i64)) -> i64 (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+  (def lcg-below ((s i64) (n i64)) -> i64 (fxmod (fxshr s 8) n))
+  (def lcg-unit ((s i64)) -> f64 (f64- (f64/ (f64 (fxshr s 8)) 4194304.0) 1.0))
+  ;; n random numbers of the given size in front of acc, and the generator state after them.
+  (def noise-list ((n i64) (amp f64) (s i64) (acc (list f64))) -> (pair (list f64) i64)
+    (if (fx<= n 0) (cons acc s) (let ((s1 (lcg s))) (noise-list (fx- n 1) amp s1 (cons (f64* amp (lcg-unit s1)) acc)))))
+
+  ;; A list of numbers as a vector.
+  (def- fill-nums ((xs (list f64)) (i i64) (out !f64-vec)) -> f64-vec (if (null xs) out (fill-nums (cdr xs) (fx+ i 1) (f64-vec-set out i (car xs)))))
+  (def f64v ((xs (list f64))) -> f64-vec (fill-nums xs 0 (f64-vec-make (len xs) 0.0)))
+  (def- num ((v ev/Val)) -> f64 (match v ((ev/VF x) x) ((ev/VI n) (f64 n)) (_ (error "audio_rt_ref_helpers: not a number"))))
+  (def- fill-vals ((v (vec ev/Val)) (i i64) (out !f64-vec)) -> f64-vec (if (fx>= i (len v)) out (fill-vals v (fx+ i 1) (f64-vec-set out i (num (at v i))))))
+  ;; Contents of a memory region of the program, as the last block left them.
+  (def region ((st sc/SchedState) (name str)) -> f64-vec
+    (let ((v (ev/slab-get (sc/schedstate-slab st) name))) (if (null v) (error (cat "audio_rt_ref_helpers: no region " name)) (fill-vals v 0 (f64-vec-make (len v) 0.0)))))
+
+  ;; The same state with other contents in a region, from place i on: numbers, or integers for a region of integers.
+  (def- put-vals ((v (vec ev/Val)) (i i64) (xs (list ev/Val))) -> (vec ev/Val) (if (null xs) v (put-vals (vec-set v i (car xs)) (fx+ i 1) (cdr xs))))
+  (def- poke-vals ((st sc/SchedState) (name str) (i i64) (xs (list ev/Val))) -> sc/SchedState
+    (let ((v (ev/slab-get (sc/schedstate-slab st) name)))
+      (if (null v) (error (cat "audio_rt_ref_helpers: no region " name)) (sc/schedstate-with-slab st (ev/slab-put (sc/schedstate-slab st) name (put-vals v i xs))))))
+  (def- vfs ((xs (list f64))) -> (list ev/Val) (if (null xs) nil (cons (ev/VF (car xs)) (vfs (cdr xs)))))
+  (def- vis ((xs (list i64))) -> (list ev/Val) (if (null xs) nil (cons (ev/VI (car xs)) (vis (cdr xs)))))
+  (def poke ((st sc/SchedState) (name str) (i i64) (xs (list f64))) -> sc/SchedState (poke-vals st name i (vfs xs)))
+  (def poke-ints ((st sc/SchedState) (name str) (i i64) (xs (list i64))) -> sc/SchedState (poke-vals st name i (vis xs)))
+  ;; Fresh state at a sample rate.
+  (def start ((p sc/Program) (rate i64)) -> sc/SchedState (cdr (sc/sched-init p (sc/sched-empty p) rate)))
+  ;; Runs one block of n frames, or stops the suite when the program refuses it.
+  (def run-block ((p sc/Program) (st sc/SchedState) (ins (list (list f64))) (n i64)) -> sc/SchedOut
+    (let ((o (sc/sched-process p st ins n))) (if (fx= (sc/schedout-status o) 0) o (error (cat "audio_rt_ref_helpers: process returned " (str (sc/schedout-status o)))))))
+  ;; Output channel c.
+  (def out-chan ((o sc/SchedOut) (c i64)) -> f64-vec (f64v (nth c (sc/schedout-outs o))))
+  ;; The compiler's own checks find every access of the program inside its region.
+  (def memory-safe ((p sc/Program)) -> bool (and (null (ck/kernel-check-violations (sc/program-kernel p))) (null (bn/kernel-bounds-violations (sc/program-kernel p)))))
+  ;; Distance below tol. False for a NaN.
+  (def near-abs ((x f64) (y f64) (tol f64)) -> bool (let ((d (f64- x y))) (and (f64< d tol) (f64< (f64- 0.0 d) tol)))))

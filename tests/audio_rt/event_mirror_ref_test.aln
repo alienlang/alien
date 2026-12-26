@@ -1,0 +1,105 @@
+;;; tests/audio_rt/event_mirror_ref_test.aln -- Event units and the copy between two queues of the audio worklet against plain list code
+;;; Run with: build/alien --lib-dir lib --lib-dir tests/audio_rt --file tests/audio_rt/event_mirror_ref_test.aln --run main -O2
+;;; Node runs the shipped ext/audio_rt/web modules on random event lists:
+;;; 1. classifyEventUnit on every stretch of a list: no unit reaches past the end of its stretch or over the group limit.
+;;; 2. The copy of new events into the queue of the next program during a swap: every unit once and in order, nothing while the queue is too
+;;;    full, bad records skipped one at a time, and a fresh start when the first queue has moved on by more than its size.
+;;; Prints [SKIP] without node. Prints 0 on pass.
+
+(import sh :as sh)
+(import str :as s)
+(import audio_rt_host_helpers :only (find-tool repo-root))
+
+;; The program for node. Its argument is the directory of the modules.
+(def- program () -> str
+  (cat
+    "import { pathToFileURL } from 'node:url';\n"
+    "const web = process.argv[2], ring = await import(pathToFileURL(web + '/adsp_ring.mjs').href), proc = await import(pathToFileURL(web + '/adsp_processor.mjs').href);\n"
+    "const need = (ok, what) => { if (!ok) { console.log('FAIL ' + what); process.exit(1); } };\n"
+    "let seed = 7;\n"
+    "const below = (n) => { seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff; return (seed >>> 8) % n; };\n"
+    "// A record is { kind, flags, target, when, group, value }. Kinds: 1 parameter, 2 group. Flags: 0 alone, 1 head, 2 member.\n"
+    "const unit = (evs, pos, end, params, cap) => {\n"
+    "  if (pos >= end) return -1;\n"
+    "  const h = evs[pos];\n"
+    "  if (h.flags === 0) return h.kind === 1 && h.group === 0 && h.target < params ? 1 : -1;\n"
+    "  if (h.flags !== 1 || h.kind !== 2 || h.group < 1 || h.group > cap || pos + h.group > end) return -1;\n"
+    "  for (const m of evs.slice(pos + 1, pos + h.group))\n"
+    "    if (m.flags !== 2 || m.kind !== 1 || m.group !== 0 || m.target >= params || m.when !== h.when) return -1;\n"
+    "  return h.group;\n"
+    "};\n"
+    "let serial = 0;\n"
+    "// Mostly well-formed units of up to `most` records, with single faults and stray records among them.\n"
+    "const some = (most, when) => {\n"
+    "  const n = 1 + below(most), out = [];\n"
+    "  if (n === 1) out.push({ kind: 1, flags: 0, target: below(5), when, group: 0, value: ++serial });\n"
+    "  else { out.push({ kind: 2, flags: 1, target: below(9), when, group: n, value: ++serial });\n"
+    "         for (let j = 1; j < n; j++) out.push({ kind: 1, flags: 2, target: below(40) ? below(4) : 4, when, group: 0, value: ++serial }); }\n"
+    "  if (below(6) === 0) { const e = out[below(n)], f = below(4); if (f === 0) e.flags = below(3); else if (f === 1) e.group = below(6); else if (f === 2) e.kind = 1 + below(2); else e.when++; }\n"
+    "  return out;\n"
+    "};\n"
+    "\n"
+    "// 1. Units on every stretch of random lists.\n"
+    "const man = { param_count: 4, group_cap: 4, banks: [] };\n"
+    "let sizes = 0;\n"
+    "for (let k = 0; k < 4000; k++) {\n"
+    "  const evs = [...some(6, 5), ...some(6, 5)];\n"
+    "  for (let end = 0; end <= evs.length; end++) for (let pos = 0; pos <= evs.length; pos++) {\n"
+    "    const want = unit(evs, pos, end, 4, 4), got = ring.classifyEventUnit(man, evs, pos, false, end);\n"
+    "    need(got === want, `unit at ${pos} of ${end}: ${got}, not ${want}, in ${JSON.stringify(evs)}`);\n"
+    "    if (want > 0) sizes |= 1 << want;\n"
+    "  }\n"
+    "}\n"
+    "need(sizes === 30, `unit sizes seen: ${sizes}`);\n"
+    "\n"
+    "// 2. The copy from one queue into another. The copy is checked record by record against lists. Parameter 1 has no place in the second queue.\n"
+    "class Base { constructor() { this.port = { onmessage: null, postMessage() {} }; } }\n"
+    "const map = [2, -1, 0, 1], posA = 1000, posB = 70, cap = 16, capB = 8;\n"
+    "const queue = (n, start) => { const buf = new SharedArrayBuffer(4096), hdr = new Int32Array(buf); hdr[32] = start; hdr[64] = start;\n"
+    "  return { variant: 'shared', hdrI32: hdr, mbDv: new DataView(buf), cursors: null, prodIdx: 32, consIdx: 64, ringBase: 512, ringCap: n, ringMask: n - 1 }; };\n"
+    "const put = (q, evs) => { for (const e of evs) { ring.writeEventRecord(q.mbDv, q.ringBase + (q.hdrI32[32] & q.ringMask) * 24, e.kind, e.flags, e.target, e.when, e.group, e.value); q.hdrI32[32]++; } };\n"
+    "const take = (q) => { const o = q.ringBase + (q.hdrI32[64]++ & q.ringMask) * 24, d = q.mbDv;\n"
+    "  return [d.getUint16(o, true), d.getUint16(o + 2, true), d.getInt32(o + 4, true), d.getInt32(o + 8, true), d.getInt32(o + 12, true), d.getFloat64(o + 16, true)].join(); };\n"
+    "const run = (gbB, start) => {\n"
+    "  const A = queue(cap, start), B = Object.assign(queue(capB, 0x7ffffffa), { manifest: { param_count: 4, group_cap: gbB, banks: [] }, ex: { position: () => posB }, paramVals: new Float64Array(4), paramHas: new Uint8Array(4) });\n"
+    "  const p = new (proc.createAdspProcessorClass(Base, () => 48000, () => 0))({}), pool = () => Array.from({ length: cap }, () => ({ kind: 0, flags: 0, target: 0, when: 0, stamp: 0, tag: 0, group: 0, value: 0 }));\n"
+    "  Object.assign(p, { _variant: 'shared', _manifest: man, _cursors: null, _hdrI32: A.hdrI32, _mbDv: A.mbDv, _prodIdx: 32, _consIdx: 64, _ringBase: 512, _ringCap: cap, _ringMask: cap - 1, _ex: { position: () => posA },\n"
+    "    _slotB: B, _paramMapAtoB: Int32Array.from(map), _bankMapAtoB: new Int32Array(0), _mirrorPoolA: pool(), _mirrorPoolB: pool(), _mirrorMem: new Int32Array(cap) });\n"
+    "  p._rtI32[1] = start;\n"
+    "  let wait = [], due = [], seen = [0, 0, 0, 0]; // wait: written to A and not copied. due: copied and not yet taken from B. seen: copied, held back, skipped, overtaken.\n"
+    "  for (let k = 0; k < 6000; k++) {\n"
+    "    if (below(150) === 0) { A.hdrI32[64] = A.hdrI32[32] = A.hdrI32[32] + cap + 1 + below(40); wait = []; seen[3]++; } // The copy fell more than a queue behind.\n"
+    "    while (below(3)) { const u = some(6, posA - 3 + below(20)); if (wait.length + u.length > cap) break; put(A, u); wait.push(...u); }\n"
+    "    A.hdrI32[64] = A.hdrI32[32] - wait.length; // The first queue keeps what has not been copied.\n"
+    "    const out = [];\n"
+    "    for (let i = 0; i < wait.length;) {\n"
+    "      const n = unit(wait, i, wait.length, 4, 4), h = wait[i], when = posB + Math.max(0, h.when - posA);\n"
+    "      if (n < 0) { i++; seen[2]++; continue; }\n"
+    "      const ms = (n === 1 && h.kind === 1 ? [h] : wait.slice(i + 1, i + n)).filter((m) => map[m.target] >= 0), whole = ms.length > 1 && ms.length + 1 <= gbB;\n"
+    "      if (whole) out.push([2, 1, h.target, when, ms.length + 1, h.value].join());\n"
+    "      for (const m of ms) out.push([1, whole ? 2 : 0, map[m.target], when, 0, m.value].join());\n"
+    "      i += n;\n"
+    "    }\n"
+    "    p._mirrorSharedEventsToSlotB();\n"
+    "    if (due.length + out.length <= capB) { due.push(...out); wait = []; seen[0]++; } else seen[1]++;\n"
+    "    need((B.hdrI32[32] - B.hdrI32[64] | 0) === due.length, `round ${k}: ${B.hdrI32[32] - B.hdrI32[64] | 0} records in the second queue, not ${due.length}`);\n"
+    "    // A batch that can never fit is given up by both sides.\n"
+    "    if (out.length > capB) { A.hdrI32[64] = A.hdrI32[32] = A.hdrI32[32] + cap + 1; wait = []; }\n"
+    "    for (let n = below(6); n > 0 && due.length > 0; n--) { const got = take(B), want = due.shift(); need(got === want, `round ${k}: record ${got}, not ${want}`); }\n"
+    "  }\n"
+    "  need(p.kernelErrors === 0 && seen.every((n) => n > 20), `events seen: ${seen}`);\n"
+    "};\n"
+    "run(4, 0); run(3, 0x7ffffff0);\n"
+    "console.log('OK');\n"))
+
+;; Entry point: 0 on pass.
+(def main () -> i64 (!io !fs !fs-ro !exec !try)
+  (if-some (node (find-tool "node"))
+    (sh/with-temp-dir "adsp-mirror"
+      (lambda ((dir str)) -> i64
+        (let ((js (sh/path-join dir "check.mjs")))
+          (write-file js (program))
+          (let ((r (sh/exec-cmd (list node js (sh/path-join (repo-root) "ext/audio_rt/web")) "")))
+            (if (and (fx= (at r 0) 0) (equal (s/trim (at r 1)) "OK")) 0
+              (progn (print-err (cat "[FAIL] event_mirror_ref_test: " (at r 1) (at r 2))) 1))))))
+    (progn (print "[SKIP] event_mirror_ref_test: node not found") 0)))
