@@ -744,46 +744,32 @@
   ;; True iff every row in stripe st is guaranteed by zone maps to satisfy single check (col, op, v1, v2).
   (def- zone-all-match-check ((sc s/DwSchema) (zms (pvec c/DwZoneMap))
                               (col i64) (op c/DwZoneOp) (v1 s/DwVal) (v2 s/DwVal)) -> bool
-    (if (or (fx< col 0) (fx>= col (pvec-len zms)) (fx>= col (s/dw-schema-col-count sc)))
-      nil
+    (if (or (fx< col 0) (fx>= col (pvec-len zms)) (fx>= col (s/dw-schema-col-count sc))) nil
       (let* ((ty (s/dwcoldef-type (pvec-ref (s/dwschema-cols sc) col)))
-             (zm (pvec-ref zms col))
-             (m1 (zone-literal ty v1))
-             (m2 (zone-literal ty v2)))
-        (if (or (null m1) (null m2))
-          nil
+             (zm (pvec-ref zms col)) (m1 (zone-literal ty v1)) (m2 (zone-literal ty v2)))
+        (if (or (null m1) (null m2)) nil
           (match zm
             ((c/IntZone mn mx nn nl _)
-             (if (or (fx= nn 0) (fx> nl 0))
-               nil
+             (if (or (fx= nn 0) (fx> nl 0)) nil
                (match m1
                  ((s/DwValI64 k1)
                   (match op
-                    (c/ZmEq (and (= mn k1) (= mx k1)))
-                    (c/ZmNe (or (< mx k1) (> mn k1)))
-                    (c/ZmLt (< mx k1))
-                    (c/ZmLe (<= mx k1))
-                    (c/ZmGt (> mn k1))
-                    (c/ZmGe (>= mn k1))
+                    (c/ZmEq (and (= mn k1) (= mx k1))) (c/ZmNe (or (< mx k1) (> mn k1)))
+                    (c/ZmLt (< mx k1)) (c/ZmLe (<= mx k1)) (c/ZmGt (> mn k1)) (c/ZmGe (>= mn k1))
                     (c/ZmBetween (match m2 ((s/DwValI64 k2) (and (>= mn k1) (<= mx k2))) (_ nil)))
-                    (c/ZmIsNotNull t)
-                    (_ nil)))
+                    (c/ZmIsNotNull t) (_ nil)))
                  (_ (match op (c/ZmIsNotNull t) (_ nil))))))
             ((c/FltZone mn mx nn nl nanc flags)
-             (if (or (fx= nn 0) (fx> nl 0) (fx> nanc 0))
-               nil
+             (if (or (fx= nn 0) (fx> nl 0) (fx> nanc 0)) nil
                (let ((has-pinf (not (fx= (fxand flags (c/ZM-FLAG-HAS-POS-INF)) 0)))
                      (has-ninf (not (fx= (fxand flags (c/ZM-FLAG-HAS-NEG-INF)) 0))))
                  (match m1
                    ((s/DwValF64 k1)
-                    (if (not (f64= k1 k1))
-                      nil
+                    (if (not (f64= k1 k1)) nil
                       (match op
                         (c/ZmEq (and (not has-pinf) (not has-ninf) (f64= mn k1) (f64= mx k1)))
-                        (c/ZmNe (cond
-                                  ((f64= k1 (s/dw-f64-inf)) (not has-pinf))
-                                  ((f64= k1 (s/dw-f64-ninf)) (not has-ninf))
-                                  (t (or (f64< mx k1) (f64> mn k1)))))
+                        (c/ZmNe (cond ((f64= k1 (s/dw-f64-inf)) (not has-pinf))
+                                      ((f64= k1 (s/dw-f64-ninf)) (not has-ninf)) (t (or (f64< mx k1) (f64> mn k1)))))
                         (c/ZmLt (and (not has-pinf) (f64< mx k1)))
                         (c/ZmLe (and (or (not has-pinf) (f64= k1 (s/dw-f64-inf))) (or (f64< mx k1) (f64= mx k1))))
                         (c/ZmGt (and (not has-ninf) (f64> mn k1)))
@@ -791,14 +777,11 @@
                         (c/ZmBetween
                          (match m2
                            ((s/DwValF64 k2)
-                            (and (f64= k2 k2)
-                                 (or (not has-ninf) (f64= k1 (s/dw-f64-ninf)))
+                            (and (f64= k2 k2) (or (not has-ninf) (f64= k1 (s/dw-f64-ninf)))
                                  (or (not has-pinf) (f64= k2 (s/dw-f64-inf)))
-                                 (or (f64> mn k1) (f64= mn k1))
-                                 (or (f64< mx k2) (f64= mx k2))))
+                                 (or (f64> mn k1) (f64= mn k1)) (or (f64< mx k2) (f64= mx k2))))
                            (_ nil)))
-                        (c/ZmIsNotNull t)
-                        (_ nil))))
+                        (c/ZmIsNotNull t) (_ nil))))
                    (_ (match op (c/ZmIsNotNull t) (_ nil)))))))
             (_ nil))))))
 
@@ -1026,48 +1009,20 @@
                                    (c/dwselvec-idx sel) n 0 (i32-vec-make n 0) 0)))
       (_ sel)))
 
-  ;; Specialized non-null hoisted-op i64 comparison loops (0 per-row match/bitmap overhead).
-  (def- filter-i64-eq-nn ((d i64-vec) (k i64) (in-idx i32-vec) (in-len i64) (i i64) (out !i32-vec) (o i64)) -> c/DwSelVec
-    (if (fx>= i in-len) (c/make-dwselvec out o)
-      (let ((r (i32-vec-ref in-idx i)))
-        (if (fx= (i64-vec-ref d r) k)
-          (filter-i64-eq-nn d k in-idx in-len (fx+ i 1) (i32-vec-set out o r) (fx+ o 1))
-          (filter-i64-eq-nn d k in-idx in-len (fx+ i 1) out o)))))
+  ;; Macro generating specialized non-null hoisted-op comparison loops over active SelVec (0 per-row match/bitmap overhead).
+  (defmacro def-filter-nn (nm dty kty ref-op pred)
+    `(def- ,nm ((d ,dty) (k ,kty) (in-idx i32-vec) (in-len i64) (i i64) (out !i32-vec) (o i64)) -> c/DwSelVec
+       (if (fx>= i in-len) (c/make-dwselvec out o)
+         (let* ((r (i32-vec-ref in-idx i)) (x (,ref-op d r)))
+           (if ,pred (,nm d k in-idx in-len (fx+ i 1) (i32-vec-set out o r) (fx+ o 1))
+             (,nm d k in-idx in-len (fx+ i 1) out o))))))
 
-  (def- filter-i64-ne-nn ((d i64-vec) (k i64) (in-idx i32-vec) (in-len i64) (i i64) (out !i32-vec) (o i64)) -> c/DwSelVec
-    (if (fx>= i in-len) (c/make-dwselvec out o)
-      (let ((r (i32-vec-ref in-idx i)))
-        (if (not (fx= (i64-vec-ref d r) k))
-          (filter-i64-ne-nn d k in-idx in-len (fx+ i 1) (i32-vec-set out o r) (fx+ o 1))
-          (filter-i64-ne-nn d k in-idx in-len (fx+ i 1) out o)))))
-
-  (def- filter-i64-lt-nn ((d i64-vec) (k i64) (in-idx i32-vec) (in-len i64) (i i64) (out !i32-vec) (o i64)) -> c/DwSelVec
-    (if (fx>= i in-len) (c/make-dwselvec out o)
-      (let ((r (i32-vec-ref in-idx i)))
-        (if (fx< (i64-vec-ref d r) k)
-          (filter-i64-lt-nn d k in-idx in-len (fx+ i 1) (i32-vec-set out o r) (fx+ o 1))
-          (filter-i64-lt-nn d k in-idx in-len (fx+ i 1) out o)))))
-
-  (def- filter-i64-le-nn ((d i64-vec) (k i64) (in-idx i32-vec) (in-len i64) (i i64) (out !i32-vec) (o i64)) -> c/DwSelVec
-    (if (fx>= i in-len) (c/make-dwselvec out o)
-      (let ((r (i32-vec-ref in-idx i)))
-        (if (fx<= (i64-vec-ref d r) k)
-          (filter-i64-le-nn d k in-idx in-len (fx+ i 1) (i32-vec-set out o r) (fx+ o 1))
-          (filter-i64-le-nn d k in-idx in-len (fx+ i 1) out o)))))
-
-  (def- filter-i64-gt-nn ((d i64-vec) (k i64) (in-idx i32-vec) (in-len i64) (i i64) (out !i32-vec) (o i64)) -> c/DwSelVec
-    (if (fx>= i in-len) (c/make-dwselvec out o)
-      (let ((r (i32-vec-ref in-idx i)))
-        (if (fx> (i64-vec-ref d r) k)
-          (filter-i64-gt-nn d k in-idx in-len (fx+ i 1) (i32-vec-set out o r) (fx+ o 1))
-          (filter-i64-gt-nn d k in-idx in-len (fx+ i 1) out o)))))
-
-  (def- filter-i64-ge-nn ((d i64-vec) (k i64) (in-idx i32-vec) (in-len i64) (i i64) (out !i32-vec) (o i64)) -> c/DwSelVec
-    (if (fx>= i in-len) (c/make-dwselvec out o)
-      (let ((r (i32-vec-ref in-idx i)))
-        (if (fx>= (i64-vec-ref d r) k)
-          (filter-i64-ge-nn d k in-idx in-len (fx+ i 1) (i32-vec-set out o r) (fx+ o 1))
-          (filter-i64-ge-nn d k in-idx in-len (fx+ i 1) out o)))))
+  (def-filter-nn filter-i64-eq-nn i64-vec i64 i64-vec-ref (fx= x k))
+  (def-filter-nn filter-i64-ne-nn i64-vec i64 i64-vec-ref (not (fx= x k)))
+  (def-filter-nn filter-i64-lt-nn i64-vec i64 i64-vec-ref (fx< x k))
+  (def-filter-nn filter-i64-le-nn i64-vec i64 i64-vec-ref (fx<= x k))
+  (def-filter-nn filter-i64-gt-nn i64-vec i64 i64-vec-ref (fx> x k))
+  (def-filter-nn filter-i64-ge-nn i64-vec i64 i64-vec-ref (fx>= x k))
 
   ;; Fast vectorized i64 comparison loop over active SelVec (non-null hoisted fast path!).
   (def- filter-i64-cmp-loop ((d i64-vec) (val (? i64-vec)) (op p/DwCmpOp) (k i64)
@@ -1075,70 +1030,26 @@
     (cond
       ((null val)
        (match op
-         (p/CmpEq (filter-i64-eq-nn d k in-idx in-len i out o))
-         (p/CmpNe (filter-i64-ne-nn d k in-idx in-len i out o))
-         (p/CmpLt (filter-i64-lt-nn d k in-idx in-len i out o))
-         (p/CmpLe (filter-i64-le-nn d k in-idx in-len i out o))
-         (p/CmpGt (filter-i64-gt-nn d k in-idx in-len i out o))
-         (p/CmpGe (filter-i64-ge-nn d k in-idx in-len i out o))))
+         (p/CmpEq (filter-i64-eq-nn d k in-idx in-len i out o)) (p/CmpNe (filter-i64-ne-nn d k in-idx in-len i out o))
+         (p/CmpLt (filter-i64-lt-nn d k in-idx in-len i out o)) (p/CmpLe (filter-i64-le-nn d k in-idx in-len i out o))
+         (p/CmpGt (filter-i64-gt-nn d k in-idx in-len i out o)) (p/CmpGe (filter-i64-ge-nn d k in-idx in-len i out o))))
       ((fx>= i in-len) (c/make-dwselvec out o))
       (t
        (let* ((r (i32-vec-ref in-idx i))
               (ok (and (c/dw-valid-get val r)
                        (let ((x (i64-vec-ref d r)))
                          (match op
-                           (p/CmpEq (= x k))
-                           (p/CmpNe (not (= x k)))
-                           (p/CmpLt (< x k))
-                           (p/CmpLe (<= x k))
-                           (p/CmpGt (> x k))
-                           (p/CmpGe (>= x k)))))))
-         (if ok
-           (filter-i64-cmp-loop d val op k in-idx in-len (fx+ i 1) (i32-vec-set out o r) (fx+ o 1))
+                           (p/CmpEq (= x k)) (p/CmpNe (not (= x k))) (p/CmpLt (< x k))
+                           (p/CmpLe (<= x k)) (p/CmpGt (> x k)) (p/CmpGe (>= x k)))))))
+         (if ok (filter-i64-cmp-loop d val op k in-idx in-len (fx+ i 1) (i32-vec-set out o r) (fx+ o 1))
            (filter-i64-cmp-loop d val op k in-idx in-len (fx+ i 1) out o))))))
 
-  ;; Specialized non-null hoisted-op i32 comparison loops (0 per-row match/bitmap overhead).
-  (def- filter-i32-eq-nn ((d i32-vec) (k i64) (in-idx i32-vec) (in-len i64) (i i64) (out !i32-vec) (o i64)) -> c/DwSelVec
-    (if (fx>= i in-len) (c/make-dwselvec out o)
-      (let ((r (i32-vec-ref in-idx i)))
-        (if (fx= (i32-vec-ref d r) k)
-          (filter-i32-eq-nn d k in-idx in-len (fx+ i 1) (i32-vec-set out o r) (fx+ o 1))
-          (filter-i32-eq-nn d k in-idx in-len (fx+ i 1) out o)))))
-
-  (def- filter-i32-ne-nn ((d i32-vec) (k i64) (in-idx i32-vec) (in-len i64) (i i64) (out !i32-vec) (o i64)) -> c/DwSelVec
-    (if (fx>= i in-len) (c/make-dwselvec out o)
-      (let ((r (i32-vec-ref in-idx i)))
-        (if (not (fx= (i32-vec-ref d r) k))
-          (filter-i32-ne-nn d k in-idx in-len (fx+ i 1) (i32-vec-set out o r) (fx+ o 1))
-          (filter-i32-ne-nn d k in-idx in-len (fx+ i 1) out o)))))
-
-  (def- filter-i32-lt-nn ((d i32-vec) (k i64) (in-idx i32-vec) (in-len i64) (i i64) (out !i32-vec) (o i64)) -> c/DwSelVec
-    (if (fx>= i in-len) (c/make-dwselvec out o)
-      (let ((r (i32-vec-ref in-idx i)))
-        (if (fx< (i32-vec-ref d r) k)
-          (filter-i32-lt-nn d k in-idx in-len (fx+ i 1) (i32-vec-set out o r) (fx+ o 1))
-          (filter-i32-lt-nn d k in-idx in-len (fx+ i 1) out o)))))
-
-  (def- filter-i32-le-nn ((d i32-vec) (k i64) (in-idx i32-vec) (in-len i64) (i i64) (out !i32-vec) (o i64)) -> c/DwSelVec
-    (if (fx>= i in-len) (c/make-dwselvec out o)
-      (let ((r (i32-vec-ref in-idx i)))
-        (if (fx<= (i32-vec-ref d r) k)
-          (filter-i32-le-nn d k in-idx in-len (fx+ i 1) (i32-vec-set out o r) (fx+ o 1))
-          (filter-i32-le-nn d k in-idx in-len (fx+ i 1) out o)))))
-
-  (def- filter-i32-gt-nn ((d i32-vec) (k i64) (in-idx i32-vec) (in-len i64) (i i64) (out !i32-vec) (o i64)) -> c/DwSelVec
-    (if (fx>= i in-len) (c/make-dwselvec out o)
-      (let ((r (i32-vec-ref in-idx i)))
-        (if (fx> (i32-vec-ref d r) k)
-          (filter-i32-gt-nn d k in-idx in-len (fx+ i 1) (i32-vec-set out o r) (fx+ o 1))
-          (filter-i32-gt-nn d k in-idx in-len (fx+ i 1) out o)))))
-
-  (def- filter-i32-ge-nn ((d i32-vec) (k i64) (in-idx i32-vec) (in-len i64) (i i64) (out !i32-vec) (o i64)) -> c/DwSelVec
-    (if (fx>= i in-len) (c/make-dwselvec out o)
-      (let ((r (i32-vec-ref in-idx i)))
-        (if (fx>= (i32-vec-ref d r) k)
-          (filter-i32-ge-nn d k in-idx in-len (fx+ i 1) (i32-vec-set out o r) (fx+ o 1))
-          (filter-i32-ge-nn d k in-idx in-len (fx+ i 1) out o)))))
+  (def-filter-nn filter-i32-eq-nn i32-vec i64 i32-vec-ref (fx= x k))
+  (def-filter-nn filter-i32-ne-nn i32-vec i64 i32-vec-ref (not (fx= x k)))
+  (def-filter-nn filter-i32-lt-nn i32-vec i64 i32-vec-ref (fx< x k))
+  (def-filter-nn filter-i32-le-nn i32-vec i64 i32-vec-ref (fx<= x k))
+  (def-filter-nn filter-i32-gt-nn i32-vec i64 i32-vec-ref (fx> x k))
+  (def-filter-nn filter-i32-ge-nn i32-vec i64 i32-vec-ref (fx>= x k))
 
   ;; Fast vectorized i32 comparison loop over active SelVec (non-null hoisted fast path!).
   (def- filter-i32-cmp-loop ((d i32-vec) (val (? i64-vec)) (op p/DwCmpOp) (k i64)
@@ -1146,70 +1057,26 @@
     (cond
       ((null val)
        (match op
-         (p/CmpEq (filter-i32-eq-nn d k in-idx in-len i out o))
-         (p/CmpNe (filter-i32-ne-nn d k in-idx in-len i out o))
-         (p/CmpLt (filter-i32-lt-nn d k in-idx in-len i out o))
-         (p/CmpLe (filter-i32-le-nn d k in-idx in-len i out o))
-         (p/CmpGt (filter-i32-gt-nn d k in-idx in-len i out o))
-         (p/CmpGe (filter-i32-ge-nn d k in-idx in-len i out o))))
+         (p/CmpEq (filter-i32-eq-nn d k in-idx in-len i out o)) (p/CmpNe (filter-i32-ne-nn d k in-idx in-len i out o))
+         (p/CmpLt (filter-i32-lt-nn d k in-idx in-len i out o)) (p/CmpLe (filter-i32-le-nn d k in-idx in-len i out o))
+         (p/CmpGt (filter-i32-gt-nn d k in-idx in-len i out o)) (p/CmpGe (filter-i32-ge-nn d k in-idx in-len i out o))))
       ((fx>= i in-len) (c/make-dwselvec out o))
       (t
        (let* ((r (i32-vec-ref in-idx i))
               (ok (and (c/dw-valid-get val r)
                        (let ((x (i32-vec-ref d r)))
                          (match op
-                           (p/CmpEq (fx= x k))
-                           (p/CmpNe (not (fx= x k)))
-                           (p/CmpLt (fx< x k))
-                           (p/CmpLe (fx<= x k))
-                           (p/CmpGt (fx> x k))
-                           (p/CmpGe (fx>= x k)))))))
-         (if ok
-           (filter-i32-cmp-loop d val op k in-idx in-len (fx+ i 1) (i32-vec-set out o r) (fx+ o 1))
+                           (p/CmpEq (fx= x k)) (p/CmpNe (not (fx= x k))) (p/CmpLt (fx< x k))
+                           (p/CmpLe (fx<= x k)) (p/CmpGt (fx> x k)) (p/CmpGe (fx>= x k)))))))
+         (if ok (filter-i32-cmp-loop d val op k in-idx in-len (fx+ i 1) (i32-vec-set out o r) (fx+ o 1))
            (filter-i32-cmp-loop d val op k in-idx in-len (fx+ i 1) out o))))))
 
-  ;; Specialized non-null f64 comparison loops preserving exact total-order NaN semantics (NaN > all finite!).
-  (def- filter-f64-lt-nn ((d f64-vec) (k f64) (in-idx i32-vec) (in-len i64) (i i64) (out !i32-vec) (o i64)) -> c/DwSelVec
-    (if (fx>= i in-len) (c/make-dwselvec out o)
-      (let ((r (i32-vec-ref in-idx i)))
-        (if (f64< (f64-vec-ref d r) k)
-          (filter-f64-lt-nn d k in-idx in-len (fx+ i 1) (i32-vec-set out o r) (fx+ o 1))
-          (filter-f64-lt-nn d k in-idx in-len (fx+ i 1) out o)))))
-
-  (def- filter-f64-le-nn ((d f64-vec) (k f64) (in-idx i32-vec) (in-len i64) (i i64) (out !i32-vec) (o i64)) -> c/DwSelVec
-    (if (fx>= i in-len) (c/make-dwselvec out o)
-      (let* ((r (i32-vec-ref in-idx i)) (x (f64-vec-ref d r)))
-        (if (or (f64< x k) (f64= x k))
-          (filter-f64-le-nn d k in-idx in-len (fx+ i 1) (i32-vec-set out o r) (fx+ o 1))
-          (filter-f64-le-nn d k in-idx in-len (fx+ i 1) out o)))))
-
-  (def- filter-f64-gt-nn ((d f64-vec) (k f64) (in-idx i32-vec) (in-len i64) (i i64) (out !i32-vec) (o i64)) -> c/DwSelVec
-    (if (fx>= i in-len) (c/make-dwselvec out o)
-      (let* ((r (i32-vec-ref in-idx i)) (x (f64-vec-ref d r)))
-        (if (or (f64> x k) (not (f64= x x)))
-          (filter-f64-gt-nn d k in-idx in-len (fx+ i 1) (i32-vec-set out o r) (fx+ o 1))
-          (filter-f64-gt-nn d k in-idx in-len (fx+ i 1) out o)))))
-
-  (def- filter-f64-ge-nn ((d f64-vec) (k f64) (in-idx i32-vec) (in-len i64) (i i64) (out !i32-vec) (o i64)) -> c/DwSelVec
-    (if (fx>= i in-len) (c/make-dwselvec out o)
-      (let* ((r (i32-vec-ref in-idx i)) (x (f64-vec-ref d r)))
-        (if (or (f64> x k) (f64= x k) (not (f64= x x)))
-          (filter-f64-ge-nn d k in-idx in-len (fx+ i 1) (i32-vec-set out o r) (fx+ o 1))
-          (filter-f64-ge-nn d k in-idx in-len (fx+ i 1) out o)))))
-
-  (def- filter-f64-eq-nn ((d f64-vec) (k f64) (in-idx i32-vec) (in-len i64) (i i64) (out !i32-vec) (o i64)) -> c/DwSelVec
-    (if (fx>= i in-len) (c/make-dwselvec out o)
-      (let ((r (i32-vec-ref in-idx i)))
-        (if (f64= (f64-vec-ref d r) k)
-          (filter-f64-eq-nn d k in-idx in-len (fx+ i 1) (i32-vec-set out o r) (fx+ o 1))
-          (filter-f64-eq-nn d k in-idx in-len (fx+ i 1) out o)))))
-
-  (def- filter-f64-ne-nn ((d f64-vec) (k f64) (in-idx i32-vec) (in-len i64) (i i64) (out !i32-vec) (o i64)) -> c/DwSelVec
-    (if (fx>= i in-len) (c/make-dwselvec out o)
-      (let ((r (i32-vec-ref in-idx i)))
-        (if (not (f64= (f64-vec-ref d r) k))
-          (filter-f64-ne-nn d k in-idx in-len (fx+ i 1) (i32-vec-set out o r) (fx+ o 1))
-          (filter-f64-ne-nn d k in-idx in-len (fx+ i 1) out o)))))
+  (def-filter-nn filter-f64-lt-nn f64-vec f64 f64-vec-ref (f64< x k))
+  (def-filter-nn filter-f64-le-nn f64-vec f64 f64-vec-ref (or (f64< x k) (f64= x k)))
+  (def-filter-nn filter-f64-gt-nn f64-vec f64 f64-vec-ref (or (f64> x k) (not (f64= x x))))
+  (def-filter-nn filter-f64-ge-nn f64-vec f64 f64-vec-ref (or (f64> x k) (f64= x k) (not (f64= x x))))
+  (def-filter-nn filter-f64-eq-nn f64-vec f64 f64-vec-ref (f64= x k))
+  (def-filter-nn filter-f64-ne-nn f64-vec f64 f64-vec-ref (not (f64= x k)))
 
   ;; Fast vectorized f64 comparison loop (total-order canonical) over active SelVec.
   (def- filter-f64-cmp-loop ((d f64-vec) (val (? i64-vec)) (op p/DwCmpOp) (k f64)
@@ -1217,26 +1084,18 @@
     (cond
       ((and (null val) (f64= k k))
        (match op
-         (p/CmpEq (filter-f64-eq-nn d k in-idx in-len i out o))
-         (p/CmpNe (filter-f64-ne-nn d k in-idx in-len i out o))
-         (p/CmpLt (filter-f64-lt-nn d k in-idx in-len i out o))
-         (p/CmpLe (filter-f64-le-nn d k in-idx in-len i out o))
-         (p/CmpGt (filter-f64-gt-nn d k in-idx in-len i out o))
-         (p/CmpGe (filter-f64-ge-nn d k in-idx in-len i out o))))
+         (p/CmpEq (filter-f64-eq-nn d k in-idx in-len i out o)) (p/CmpNe (filter-f64-ne-nn d k in-idx in-len i out o))
+         (p/CmpLt (filter-f64-lt-nn d k in-idx in-len i out o)) (p/CmpLe (filter-f64-le-nn d k in-idx in-len i out o))
+         (p/CmpGt (filter-f64-gt-nn d k in-idx in-len i out o)) (p/CmpGe (filter-f64-ge-nn d k in-idx in-len i out o))))
       ((fx>= i in-len) (c/make-dwselvec out o))
       (t
        (let* ((r (i32-vec-ref in-idx i))
               (ok (and (c/dw-valid-get val r)
                        (let ((cm (s/dw-f64-cmp-total (f64-vec-ref d r) k)))
                          (match op
-                           (p/CmpEq (fx= cm 0))
-                           (p/CmpNe (not (fx= cm 0)))
-                           (p/CmpLt (fx< cm 0))
-                           (p/CmpLe (fx<= cm 0))
-                           (p/CmpGt (fx> cm 0))
-                           (p/CmpGe (fx>= cm 0)))))))
-         (if ok
-           (filter-f64-cmp-loop d val op k in-idx in-len (fx+ i 1) (i32-vec-set out o r) (fx+ o 1))
+                           (p/CmpEq (fx= cm 0)) (p/CmpNe (not (fx= cm 0))) (p/CmpLt (fx< cm 0))
+                           (p/CmpLe (fx<= cm 0)) (p/CmpGt (fx> cm 0)) (p/CmpGe (fx>= cm 0)))))))
+         (if ok (filter-f64-cmp-loop d val op k in-idx in-len (fx+ i 1) (i32-vec-set out o r) (fx+ o 1))
            (filter-f64-cmp-loop d val op k in-idx in-len (fx+ i 1) out o))))))
 
   ;; Fast non-null i64 BETWEEN loop over active SelVec.
@@ -1570,48 +1429,20 @@
   (def dw-filter-chunk-sel ((sc s/DwSchema) (ch c/DwChunk) (pred p/DwPred) (sel c/DwSelVec)) -> (res/Result c/DwSelVec s/DwErr)
     (filter-sel-run sc ch pred nil sel nil))
 
-  ;; Direct 0..nr first-pass non-null filters (avoids allocating dw-sel-all(2048) on the leading predicate!).
-  (def- filter-all-i32-eq-nn ((d i32-vec) (k i64) (i i64) (n i64) (out !i32-vec) (o i64)) -> c/DwSelVec
-    (cond
-      ((fx>= i n) (c/make-dwselvec out o))
-      ((fx= (i32-vec-ref d i) k)
-       (filter-all-i32-eq-nn d k (fx+ i 1) n (i32-vec-set out o i) (fx+ o 1)))
-      (t (filter-all-i32-eq-nn d k (fx+ i 1) n out o))))
+  ;; Macro generating direct 0..nr first-pass non-null filters (avoids allocating dw-sel-all(2048)!).
+  (defmacro def-filter-all-nn (nm dty kty ref-op pred)
+    `(def- ,nm ((d ,dty) (k ,kty) (i i64) (n i64) (out !i32-vec) (o i64)) -> c/DwSelVec
+       (if (fx>= i n) (c/make-dwselvec out o)
+         (let ((x (,ref-op d i)))
+           (if ,pred (,nm d k (fx+ i 1) n (i32-vec-set out o i) (fx+ o 1))
+             (,nm d k (fx+ i 1) n out o))))))
 
-  (def- filter-all-i32-ne-nn ((d i32-vec) (k i64) (i i64) (n i64) (out !i32-vec) (o i64)) -> c/DwSelVec
-    (cond
-      ((fx>= i n) (c/make-dwselvec out o))
-      ((not (fx= (i32-vec-ref d i) k))
-       (filter-all-i32-ne-nn d k (fx+ i 1) n (i32-vec-set out o i) (fx+ o 1)))
-      (t (filter-all-i32-ne-nn d k (fx+ i 1) n out o))))
-
-  (def- filter-all-i32-lt-nn ((d i32-vec) (k i64) (i i64) (n i64) (out !i32-vec) (o i64)) -> c/DwSelVec
-    (cond
-      ((fx>= i n) (c/make-dwselvec out o))
-      ((fx< (i32-vec-ref d i) k)
-       (filter-all-i32-lt-nn d k (fx+ i 1) n (i32-vec-set out o i) (fx+ o 1)))
-      (t (filter-all-i32-lt-nn d k (fx+ i 1) n out o))))
-
-  (def- filter-all-i32-le-nn ((d i32-vec) (k i64) (i i64) (n i64) (out !i32-vec) (o i64)) -> c/DwSelVec
-    (cond
-      ((fx>= i n) (c/make-dwselvec out o))
-      ((fx<= (i32-vec-ref d i) k)
-       (filter-all-i32-le-nn d k (fx+ i 1) n (i32-vec-set out o i) (fx+ o 1)))
-      (t (filter-all-i32-le-nn d k (fx+ i 1) n out o))))
-
-  (def- filter-all-i32-gt-nn ((d i32-vec) (k i64) (i i64) (n i64) (out !i32-vec) (o i64)) -> c/DwSelVec
-    (cond
-      ((fx>= i n) (c/make-dwselvec out o))
-      ((fx> (i32-vec-ref d i) k)
-       (filter-all-i32-gt-nn d k (fx+ i 1) n (i32-vec-set out o i) (fx+ o 1)))
-      (t (filter-all-i32-gt-nn d k (fx+ i 1) n out o))))
-
-  (def- filter-all-i32-ge-nn ((d i32-vec) (k i64) (i i64) (n i64) (out !i32-vec) (o i64)) -> c/DwSelVec
-    (cond
-      ((fx>= i n) (c/make-dwselvec out o))
-      ((fx>= (i32-vec-ref d i) k)
-       (filter-all-i32-ge-nn d k (fx+ i 1) n (i32-vec-set out o i) (fx+ o 1)))
-      (t (filter-all-i32-ge-nn d k (fx+ i 1) n out o))))
+  (def-filter-all-nn filter-all-i32-eq-nn i32-vec i64 i32-vec-ref (fx= x k))
+  (def-filter-all-nn filter-all-i32-ne-nn i32-vec i64 i32-vec-ref (not (fx= x k)))
+  (def-filter-all-nn filter-all-i32-lt-nn i32-vec i64 i32-vec-ref (fx< x k))
+  (def-filter-all-nn filter-all-i32-le-nn i32-vec i64 i32-vec-ref (fx<= x k))
+  (def-filter-all-nn filter-all-i32-gt-nn i32-vec i64 i32-vec-ref (fx> x k))
+  (def-filter-all-nn filter-all-i32-ge-nn i32-vec i64 i32-vec-ref (fx>= x k))
 
   (def- filter-all-i32-or2eq-nn ((d i32-vec) (k1 i64) (k2 i64) (i i64) (n i64) (out !i32-vec) (o i64)) -> c/DwSelVec
     (if (fx>= i n) (c/make-dwselvec out o)
@@ -1630,40 +1461,11 @@
   (def- simple-col-lit-pred-p ((pr p/DwPred)) -> bool
     (match pr ((p/PredCmp _ (p/ExprCol _) (p/ExprLit _)) t) (_ nil)))
 
-  (def- filter-all-i64-ge-nn ((d i64-vec) (k i64) (i i64) (n i64) (out !i32-vec) (o i64)) -> c/DwSelVec
-    (cond
-      ((fx>= i n) (c/make-dwselvec out o))
-      ((fx>= (i64-vec-ref d i) k)
-       (filter-all-i64-ge-nn d k (fx+ i 1) n (i32-vec-set out o i) (fx+ o 1)))
-      (t (filter-all-i64-ge-nn d k (fx+ i 1) n out o))))
-
-  (def- filter-all-i64-le-nn ((d i64-vec) (k i64) (i i64) (n i64) (out !i32-vec) (o i64)) -> c/DwSelVec
-    (cond
-      ((fx>= i n) (c/make-dwselvec out o))
-      ((fx<= (i64-vec-ref d i) k)
-       (filter-all-i64-le-nn d k (fx+ i 1) n (i32-vec-set out o i) (fx+ o 1)))
-      (t (filter-all-i64-le-nn d k (fx+ i 1) n out o))))
-
-  (def- filter-all-i64-eq-nn ((d i64-vec) (k i64) (i i64) (n i64) (out !i32-vec) (o i64)) -> c/DwSelVec
-    (cond
-      ((fx>= i n) (c/make-dwselvec out o))
-      ((fx= (i64-vec-ref d i) k)
-       (filter-all-i64-eq-nn d k (fx+ i 1) n (i32-vec-set out o i) (fx+ o 1)))
-      (t (filter-all-i64-eq-nn d k (fx+ i 1) n out o))))
-
-  (def- filter-all-f64-ge-nn ((d f64-vec) (k f64) (i i64) (n i64) (out !i32-vec) (o i64)) -> c/DwSelVec
-    (if (fx>= i n) (c/make-dwselvec out o)
-      (let ((x (f64-vec-ref d i)))
-        (if (or (f64> x k) (f64= x k) (not (f64= x x)))
-          (filter-all-f64-ge-nn d k (fx+ i 1) n (i32-vec-set out o i) (fx+ o 1))
-          (filter-all-f64-ge-nn d k (fx+ i 1) n out o)))))
-
-  (def- filter-all-f64-gt-nn ((d f64-vec) (k f64) (i i64) (n i64) (out !i32-vec) (o i64)) -> c/DwSelVec
-    (if (fx>= i n) (c/make-dwselvec out o)
-      (let ((x (f64-vec-ref d i)))
-        (if (or (f64> x k) (not (f64= x x)))
-          (filter-all-f64-gt-nn d k (fx+ i 1) n (i32-vec-set out o i) (fx+ o 1))
-          (filter-all-f64-gt-nn d k (fx+ i 1) n out o)))))
+  (def-filter-all-nn filter-all-i64-ge-nn i64-vec i64 i64-vec-ref (fx>= x k))
+  (def-filter-all-nn filter-all-i64-le-nn i64-vec i64 i64-vec-ref (fx<= x k))
+  (def-filter-all-nn filter-all-i64-eq-nn i64-vec i64 i64-vec-ref (fx= x k))
+  (def-filter-all-nn filter-all-f64-ge-nn f64-vec f64 f64-vec-ref (or (f64> x k) (f64= x k) (not (f64= x x))))
+  (def-filter-all-nn filter-all-f64-gt-nn f64-vec f64 f64-vec-ref (or (f64> x k) (not (f64= x x))))
 
   ;; Fused 1-pass non-null f64 range loop (lo <= x <= hi) for paired disc >= lo AND disc <= hi!
   (def- filter-all-f64-range-nn ((d f64-vec) (lo f64) (hi f64) (i i64) (n i64) (out !i32-vec) (o i64)) -> c/DwSelVec
@@ -1809,25 +1611,16 @@
       out
       (gather-valid-loop bm idx (fx+ i 1) n (c/dw-valid-set out i (c/dw-valid-get bm (i32-vec-ref idx i))))))
 
-  ;; Gather i64-vec lanes indexed by SelVec.
-  (def- gather-i64-loop ((d i64-vec) (idx i32-vec) (i i64) (n i64) (out !i64-vec)) -> i64-vec
-    (if (fx>= i n) out (gather-i64-loop d idx (fx+ i 1) n (i64-vec-set out i (i64-vec-ref d (i32-vec-ref idx i))))))
+  ;; Macro generating typed packed-vector SelVec gather loops.
+  (defmacro def-gather-vec (nm ty mty ref-op set-op)
+    `(def- ,nm ((d ,ty) (idx i32-vec) (i i64) (n i64) (out ,mty)) -> ,ty
+       (if (fx>= i n) out (,nm d idx (fx+ i 1) n (,set-op out i (,ref-op d (i32-vec-ref idx i)))))))
 
-  ;; Gather i32-vec lanes indexed by SelVec.
-  (def- gather-i32-loop ((d i32-vec) (idx i32-vec) (i i64) (n i64) (out !i32-vec)) -> i32-vec
-    (if (fx>= i n) out (gather-i32-loop d idx (fx+ i 1) n (i32-vec-set out i (i32-vec-ref d (i32-vec-ref idx i))))))
-
-  ;; Gather f64-vec lanes indexed by SelVec directly into a fresh packed f64-vec.
-  (def- gather-f64-loop ((d f64-vec) (idx i32-vec) (i i64) (n i64) (out !f64-vec)) -> f64-vec
-    (if (fx>= i n) out (gather-f64-loop d idx (fx+ i 1) n (f64-vec-set out i (f64-vec-ref d (i32-vec-ref idx i))))))
-
-  ;; Gather f32-vec lanes indexed by SelVec.
-  (def- gather-f32-loop ((d f32-vec) (idx i32-vec) (i i64) (n i64) (out !f32-vec)) -> f32-vec
-    (if (fx>= i n) out (gather-f32-loop d idx (fx+ i 1) n (f32-vec-set out i (f32-vec-ref d (i32-vec-ref idx i))))))
-
-  ;; Gather u8-vec lanes indexed by SelVec.
-  (def- gather-u8-loop ((d u8-vec) (idx i32-vec) (i i64) (n i64) (out !u8-vec)) -> u8-vec
-    (if (fx>= i n) out (gather-u8-loop d idx (fx+ i 1) n (u8-vec-set out i (u8-vec-ref d (i32-vec-ref idx i))))))
+  (def-gather-vec gather-i64-loop i64-vec !i64-vec i64-vec-ref i64-vec-set)
+  (def-gather-vec gather-i32-loop i32-vec !i32-vec i32-vec-ref i32-vec-set)
+  (def-gather-vec gather-f64-loop f64-vec !f64-vec f64-vec-ref f64-vec-set)
+  (def-gather-vec gather-f32-loop f32-vec !f32-vec f32-vec-ref f32-vec-set)
+  (def-gather-vec gather-u8-loop u8-vec !u8-vec u8-vec-ref u8-vec-set)
 
   ;; Gather strings from ChunkStrView/ChunkBytes indexed by SelVec.
   (def- gather-strs-loop ((col c/DwColChunk) (idx i32-vec) (i i64) (n i64) (acc (pvec str))) -> (pvec str)
