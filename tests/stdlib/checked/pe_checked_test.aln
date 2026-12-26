@@ -7,7 +7,7 @@
 ;;;   - Overlapping virtual & raw sections (-10)
 ;;;   - W^X (-8), NX+ASLR (-9), Overlay (-11)
 ;;;   - 0xAA-filled non-zero-wp encoder canaries (AMD64 + ARM64, untouched dst on -1/-12)
-;;;   - Bidirectional lib/pe.aln interop (min64 -> lib/pe AND multi-section lib/pe -> pe_checked)
+;;;   - Bidirectional lib/binary_mods/pe.aln interop (min64 -> lib/pe AND multi-section lib/pe -> pe_checked)
 ;;;   - Zero-alloc steady-state spin probe (GC64K safe)
 (import pe_checked :as pc)
 (import pe :as pe)
@@ -453,7 +453,7 @@
          ((small1 !u8-vec) (pc/pe-encode-min64-into 34404 code 0 4 small0 17))
          ((badm0 !u8-vec) (u8-vec-make 1040 170))
          ((badm1 !u8-vec) (pc/pe-encode-min64-into 999 code 0 4 badm0 0))
-         ;; Bidirectional Interop A: pe-encode-min64-into -> lib/pe.aln pe-parse
+         ;; Bidirectional Interop A: pe-encode-min64-into -> lib/binary_mods/pe.aln pe-parse
          (amd64-str (u8-vec-to-str dst1 17 1041))
          (arm64-str (u8-vec-to-str arm1 8 1032))
          (interop-a
@@ -479,7 +479,7 @@
                 (match (pe/pe-parse arm64-str)
                   ((r/Err _) nil)
                   ((r/Ok pf) (= (pe/pecoffheader-machine (pe/pefile-coff pf)) 43620)))))
-         ;; Bidirectional Interop B: 2-section PE32+ parsed by lib/pe.aln -> validated by pe_checked
+         ;; Bidirectional Interop B: 2-section PE32+ parsed by lib/binary_mods/pe.aln -> validated by pe_checked
          (two-sec (make-two-sec-pe64))
          (two-str (u8-vec-to-str two-sec 0 1536))
          (two-rt (str-to-u8-vec two-str))

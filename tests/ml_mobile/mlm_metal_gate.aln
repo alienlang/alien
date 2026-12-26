@@ -348,7 +348,7 @@
     (let* ((base (cat dir "/" name))
            (gate (leaf (sources-gate srcs) "xa-mlm-metal-meta-src" arch fmt (cat base ".gate.o")))
            (ledger (leaf (sources-ledger srcs) "xa-mlm-open-fits-src" arch fmt (cat base ".ledger.o")))
-           (e3 (leaf "lib/ml_mobile_metal_native.aln" "xa-mlm-metal-e3-meta-src" arch fmt (cat base ".e3.o"))))
+           (e3 (leaf "lib/ml_mobile_mods/ml_mobile_metal_native.aln" "xa-mlm-metal-e3-meta-src" arch fmt (cat base ".e3.o"))))
       (and (equal (s/trim (checked (list nm "-u" gate))) "") (equal (s/trim (checked (list nm "-u" ledger))) "")
            (equal (s/trim (checked (list nm "-u" e3))) "")
            (s/contains (checked (list nm gate)) "ampk_mtl_plan_gate")

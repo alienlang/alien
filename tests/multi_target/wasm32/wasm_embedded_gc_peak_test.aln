@@ -851,13 +851,13 @@
       (progn (print "PASS: wave10_patch_nat_fail_closed") 0)
       1)))
 
-;; Pure-Alien bounded unsigned LEB128 u32 reader over `lib/binfmt_wire.aln`.
+;; Pure-Alien bounded unsigned LEB128 u32 reader over `lib/binary_mods/binfmt_wire.aln`.
 (def- w10-u32 ((b str) (p i64) (end i64)) -> (pair i64 i64) (!try)
   (match (bf/read-uleb128-u32 b p end)
     ((r/Ok pr) pr)
     ((r/Err e) (error (cat "w10-wasm u32: " e)))))
 
-;; Pure-Alien bounded signed LEB128 i64 reader over `lib/binfmt_wire.aln`.
+;; Pure-Alien bounded signed LEB128 i64 reader over `lib/binary_mods/binfmt_wire.aln`.
 (def- w10-s64 ((b str) (p i64) (end i64)) -> (pair int i64) (!try)
   (match (bf/read-sleb128 b p end)
     ((r/Ok pr) pr)

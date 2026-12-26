@@ -277,8 +277,8 @@
 
   ;; Recompute the source closure in a fixed order with unambiguous fixed-width digest boundaries.
   (def run ((pin str) (host (pair str str)) (self bool)) -> (pair bool str) (!io !fs !fs-ro !exec !try)
-    (let* ((w (source "lib/ml_mobile_whisper_native.aln")) (b (source "lib/ml_mobile_tok_native.aln"))
-           (samp (source "lib/ml_mobile_sample_native.aln")) (pure (source "bench/verify/ml_mobile/verify_control.aln"))
+    (let* ((w (source "lib/ml_mobile_mods/ml_mobile_whisper_native.aln")) (b (source "lib/ml_mobile_mods/ml_mobile_tok_native.aln"))
+           (samp (source "lib/ml_mobile_mods/ml_mobile_sample_native.aln")) (pure (source "bench/verify/ml_mobile/verify_control.aln"))
            (digest (crypto/sha256-hex (cat (crypto/sha256-hex w) (crypto/sha256-hex b)
                                            (crypto/sha256-hex samp) (crypto/sha256-hex pure))))
            (table (transitions 153 nil)) (lean (sh/find-lean)))
