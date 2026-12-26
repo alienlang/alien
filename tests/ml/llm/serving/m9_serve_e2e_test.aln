@@ -1326,6 +1326,45 @@
   (list "{" "}" "<eos>" "\"" "a" ":" "," "1" "b" "c" "d" "e" "f" "g" "h" "i"
         "j" "k" "l" "m" "n" "o" "p" "q" "r" "s" "t" "u" "v" "w" "x" "y"))
 
+;; Compares KV-only prefill with a normal prefill at the exact context limit, across two chunks.
+(def- test-prefill-only! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
+  (let* ((cfg (make-noeos-llama-cfg))
+         (params (make-parity-llama-params 77))
+         (prompt (list 1 5 10 3 4 6 7 8))
+         (sc (greedy-cfg))
+         (p0 (assert-ok "prefill-only engine" (eng/infer-engine-init-live! sess cfg params 'none 2 4 t)))
+         (r0 (assert-ok "reference engine" (eng/infer-engine-init-live! sess cfg params 'none 2 4 t)))
+         (ps (assert-ok "submit prefill-only" (eng/infer-submit-prefill! p0 prompt sc)))
+         (rs (assert-ok "submit reference" (eng/infer-submit-request! r0 prompt "" sc nil 2)))
+         (p1 (step-n (car ps) 1))
+         (p2 (step-n p1 2))
+         (r2 (step-n (car rs) 2))
+         (pid (cdr ps))
+         (pr (get (eng/inferengine-requests p2) pid)))
+    (assert-err "prefill-only empty prompt" (eng/infer-submit-prefill! p0 nil sc))
+    (assert-err "prefill-only invalid token" (eng/infer-submit-prefill! p0 (list 32) sc))
+    (assert-err "prefill-only beyond context" (eng/infer-submit-prefill! p0 (cons 1 prompt) sc))
+    (assert-eq "state after first prefill chunk" 'prefill
+      (eng/inferrequest-state (get (eng/inferengine-requests p1) pid)))
+    (assert-eq "prefill-only parks at context limit" 'parked (eng/inferrequest-state pr))
+    (assert-eq "prefill-only never emitted" nil (eng/inferrequest-gen-ids pr))
+    (assert-eq "prefill-only never sampled" 0 (eng/inferrequest-philox-step pr))
+    (assert-eq "prefill-only pins live weights" (list (list 1 1 nil)) (weight-snaps p2))
+    (let ((pk (car (eng/inferengine-k-pools p2))) (pv (car (eng/inferengine-v-pools p2)))
+          (rk (car (eng/inferengine-k-pools r2))) (rv (car (eng/inferengine-v-pools r2))))
+      (assert-eq "KV-only keys match reference bits" (assert-ok "reference K" (rt/rt-download-bytes sess rk))
+        (assert-ok "prefill-only K" (rt/rt-download-bytes sess pk)))
+      (assert-eq "KV-only values match reference bits" (assert-ok "reference V" (rt/rt-download-bytes sess rv))
+        (assert-ok "prefill-only V" (rt/rt-download-bytes sess pv))))
+    (let* ((p3 (assert-ok "cancel parked prefill" (eng/infer-cancel-request! p2 pid)))
+           (p4 (assert-ok "forget cancelled prefill" (eng/infer-forget-request p3 pid))))
+      (assert-eq "cancel parked prefill unpins weights" (list (list 1 0 nil)) (weight-snaps p4))
+      (assert-ok "prefill-only teardown" (eng/infer-engine-teardown! p4)))
+    (assert-ok "reference teardown" (eng/infer-engine-teardown! r2))
+    (assert-handles! "prefill-only teardown" sess "0")
+    (print "  [OK] Gate 5d: KV-only prefill parks at context limit and matches full-prefill KV bits")
+    t))
+
 ;; Submit validation plus per-request failure isolation: a JSON-grammar request whose budget cannot
 ;; close finishes 'error alone while its batch neighbor completes exactly (it used to wedge every step).
 (def- test-submit-validation! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
@@ -1479,6 +1518,7 @@
                               (test-preemption-recompute! sess)
                               (test-forward-error-handles! sess)
                               (test-submit-validation! sess)
+                              (test-prefill-only! sess)
                               ;; Every engine above was torn down: zero handles may remain.
                               (assert-handles! "main session after all live gates" sess "0")
                               ;; Gate 7: active_handles == 0 on a fresh session
