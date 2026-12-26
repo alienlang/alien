@@ -3571,7 +3571,7 @@
     (3 (section-rows-3))
     (4 (section-rows-4))
     (5 (section-rows-5))
-    (6 (section-rows-6))
+    (6 (append (section-rows-6) (section-rows-6b)))
     (7 (section-rows-7))
     (8 (section-rows-8))
     (9 (section-rows-8b))
@@ -4514,11 +4514,20 @@
       (ra run-modes "image --strict-types --caps none" "tests/stdlib/media/image_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "image" "tests/stdlib/media/image_test.aln")
       (ra run-modes "image_scale resize, normalize, and PNM scale gate" "tests/stdlib/media/image_scale_test.aln"
-        ("--strict-types" "--caps" "io,fs" "--args" "(\"image\")") "IMAGE_SCALE_OK" (o2))))
-    ;; SQLite: strict compile, B-tree hot loops, fixtures, C oracle, fuzz, bomb and scale gates, and sqlite_checked.
+        ("--strict-types" "--caps" "io,fs" "--args" "(\"image\")") "IMAGE_SCALE_OK" (o2))))))
+
+;; Section rows, part 6b, in `all` execution order (see section-table).
+(def- section-rows-6b () (!io !fs !exec !dyn)
+  (list
+    ;; SQLite: strict compile, B-tree/DDL hot loops, fixtures, Wave-8N SWAR parity, C oracle, fuzz/scale gates, and sqlite_checked.
     (sec "sqlite" '((rat run-pdf-compiles ("store.sqlite"))
       (ra run-opt-fallback-dual "store.sqlite_btree (11 @opt-hot)" "lib/store/sqlite_btree.aln")
+      (ra run-opt-fallback-dual "store.sqlite_ddl" "lib/store/sqlite_ddl.aln")
       (rat run-sqlite-modes "sqlite --strict-types --caps none" "tests/stdlib/data/sqlite_test.aln" ("--caps" "none") "main" "ALL_TESTS_PASSED" all)
+      (ra run-modes "sqlite_ddl_w8n Wave-8N SWAR/SIMD/LUT/O(1)-stack parity --strict-types --caps none"
+        "tests/stdlib/data/sqlite_ddl_w8n_test.aln" strict "ALL_TESTS_PASSED" all)
+      (rat run-pure-a64 "sqlite_ddl_w8n" "tests/stdlib/data/sqlite_ddl_w8n_test.aln")
+      (rat run-pure-wasm32-compact "sqlite_ddl_w8n" "tests/stdlib/data/sqlite_ddl_w8n_test.aln")
       (rat run-sqlite-a64) (rat run-sqlite-oracle)
       (rat run-sqlite-modes "sqlite fuzz, bomb and C SQLite head-to-head gates" "tests/stdlib/data/sqlite_scale_test.aln" nil "main" "SQLITE_SCALE_OK"
         (o1 o2))

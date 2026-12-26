@@ -268,7 +268,7 @@
       "tests/stdlib/formats/parquet/parquet_oracle_test.aln" "tests/stdlib/formats/parquet/parquet_hostile_test.aln"
       "tests/stdlib/media/image_test.aln" "tests/stdlib/media/png_test.aln" "tests/stdlib/media/jpeg_test.aln"
       "tests/stdlib/media/image_scale_test.aln"
-      "tests/stdlib/data/sqlite_test.aln" "tests/stdlib/data/sqlite_scale_test.aln" "tests/stdlib/data/sqlite_oracle_test.aln"
+      "tests/stdlib/data/sqlite_test.aln" "tests/stdlib/data/sqlite_ddl_w8n_test.aln" "tests/stdlib/data/sqlite_scale_test.aln" "tests/stdlib/data/sqlite_oracle_test.aln"
       "tests/stdlib/net/git_test.aln" "tests/stdlib/net/git_scale_test.aln" "tests/stdlib/net/git_oracle_test.aln"
       "tests/stdlib/stats/stats_test.aln" "tests/stdlib/stats/stats_numeric_review_test.aln" "tests/core/t22_lib_porting_test.aln"
        "tests/stdlib/data/trees_test.aln"
