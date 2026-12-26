@@ -671,6 +671,22 @@
       (chk (wave7-err-eq? (funcall with-serial "efa1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3") bad)
         "aki-serial: negative 20-octet serial rejected"))))
 
+;; Interop: an AuthorityKeyIdentifier naming an issuer without a serial is accepted, and its other fields are still enforced.
+(def- test-aki-issuer-only ((fails (list str))) -> (list str)
+  (let ((iss (tlv1 161 (tlv1 130 "ca.aki.example")))
+        (ser (tlv1 130 (bytes-byte 7))))
+    (->> fails
+      (chk (r/ok-p (verify-with-aki iss)) "aki-pair: issuer without serial accepted")
+      (chk (r/ok-p (verify-with-aki (cat iss ser))) "aki-pair: issuer with serial accepted")
+      (chk (wave7-err-eq? (verify-with-aki (cat (tlv1 128 "wrong key id") iss)) "x509: certificate signed by unknown authority")
+        "aki-pair: issuer without serial does not relax the keyIdentifier match")
+      (chk (match (verify-with-aki (cat (tlv1 128 "wrong key id") ser))
+             ((r/Err e) (has-sub? e "must both be present or both absent")) ((r/Ok _) nil))
+        "aki-pair: serial without issuer rejected")
+      (chk (match (verify-with-aki (tlv1 161 (tlv1 162 "ca.aki.example")))
+             ((r/Err e) (has-sub? e "AKI GeneralName must be primitive")) ((r/Ok _) nil))
+        "aki-pair: malformed issuer without serial rejected"))))
+
 ;; Parse an Ed25519 PKCS#8 v1 key carrying attrs as its [0] attribute content, returning "ok" only when the seed round-trips.
 (def- pkcs8-attrs-verdict ((attrs str)) -> str
   (let ((seed "c1c2c3c4c5c6c7c8c9cacbcccdcecfd0"))
@@ -714,7 +730,8 @@
                  (test-wave7-verify-hardening)
                  (test-ku-untrimmed-issuer)
                  (test-aki-serial-width)
-                 (test-pkcs8-attr-order))))
+                 (test-pkcs8-attr-order)
+                 (test-aki-issuer-only))))
     (if (null fails)
       (progn (print "X509_REGRESS_OK") 0)
       (progn (print (cat "X509_REGRESS_FAIL " (str (reverse fails)))) 1))))

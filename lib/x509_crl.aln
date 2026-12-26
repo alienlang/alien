@@ -639,7 +639,7 @@
   (def- parse-aki-loop ((val str) (p i64) (end i64) (prev i64) (kid (? str))
                         (has-iss bool) (has-ser bool)) -> (r/Result (? str) str)
     (if (fx= p end)
-      (if (not (eq has-iss has-ser))
+      (if (and has-ser (not has-iss))
         (r/Err "x509_crl: AKI authorityCertIssuer and authorityCertSerialNumber must both be present or both absent")
         (r/Ok kid))
       (match (read-tlv val p end)

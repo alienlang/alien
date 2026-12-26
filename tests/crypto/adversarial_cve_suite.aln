@@ -1704,7 +1704,7 @@
          (ku-ok-9b (funcall wrap-ext "551d0f" (w3-der 3 (hx "070080"))))
          (n (chk n "w3-aki-ordered-ok" (not (is-err (xext/parse-extensions-der aki-ok 0 (len aki-ok) lim t)))))
          (n (chk n "w3-aki-unpaired-02-rejected" (is-err-has (xext/parse-extensions-der aki-unpaired-02 0 (len aki-unpaired-02) lim t) "must both be present")))
-         (n (chk n "w3-aki-unpaired-01-rejected" (is-err-has (xext/parse-extensions-der aki-unpaired-01 0 (len aki-unpaired-01) lim t) "must both be present")))
+         (n (chk n "w3-aki-unpaired-01-accepted" (not (is-err (xext/parse-extensions-der aki-unpaired-01 0 (len aki-unpaired-01) lim t)))))
          (n (chk n "w3-aki-malformed-a1-ff-rejected" (is-err (xext/parse-extensions-der aki-bad-a1-ff 0 (len aki-bad-a1-ff) lim t))))
          (n (chk n "w3-aki-malformed-a1-int-rejected" (is-err-has (xext/parse-extensions-der aki-bad-a1-int 0 (len aki-bad-a1-int) lim t) "GeneralName")))
          (n (chk n "w3-aki-prim-dir-rejected" (is-err-has (xext/parse-extensions-der aki-prim-dir 0 (len aki-prim-dir) lim t) "must be constructed")))
