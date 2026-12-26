@@ -1,0 +1,380 @@
+;;; tests/ml/gpu/ml_gpu_ptx_exec.aln -- Runs one emitted CUDA kernel on the CPU, with bounds-checked memory.
+;;;
+;;; For kernels that ml.ptx_interp cannot run: ldmatrix, 16-byte cp.async, bf16x2 arithmetic, m16n8k16 mma, split-K
+;;; atomics. An unknown instruction is an error, never a skip. Limits: threads run one after the other up to the next
+;;; barrier, blocks run whole, forwards or backwards, and copies finish at once, so races and missing waits go unseen.
+;;;
+;;; All state is one i64 vector of raw values: the registers of every thread, the shared memory of the block, the
+;;; global memory as 32-bit words, and one flag per global word that is 1 inside a buffer.
+
+(module ml_gpu_ptx_exec
+  (import str :as s)
+  (export Mach mach-starts make-machine make-state poke peek run-grid fault-of f32-of bits-of bf16-round)
+
+  ;; Program words per instruction: opcode, guard (0, reg + 1 or -(reg + 1)), then up to 14 operands.
+  (def- stride () -> i64 16)
+  ;; Slots before the registers of a thread: tid, ctaid.x, ctaid.y, saved pc, status.
+  (def- n-fixed () -> i64 5)
+  ;; Global byte address of memory word 0: above 4 GiB, so that null pointers and pointers cut to 32 bits lie outside.
+  (def- mem-base () -> i64 1099511627776)
+  ;; Fixed state words: fault (0 or 1 + pc), its address, its thread, spare, then room for one 16x16 and one 16x8 matrix.
+  (def- work () -> i64 8)
+  ;; First register slot of thread 0.
+  (def- head () -> i64 520)
+
+  ;; Value of binary32 bits, and the bits of a value rounded to binary32.
+  (def f32-of ((b i64)) -> f64 (f32-bits->f64 b))
+  (def bits-of ((x f64)) -> i64 (f64->f32-bits x))
+  ;; Rounds binary32 bits to the 16 bits of a bf16, ties to even.
+  (def bf16-round ((b i64)) -> i64
+    (let* ((h (fxshr b 16)) (low (fxand b 65535)))
+      (if (or (fx> low 32768) (and (fx= low 32768) (fx= (fxand h 1) 1))) (fx+ h 1) h)))
+  ;; Value of the low 16 bits as bf16.
+  (def- bf-f64 ((h i64)) -> f64 (f32-of (fxshl (fxand h 65535) 16)))
+  ;; Low 32 bits.
+  (def- m32 ((x i64)) -> i64 (fxand x 4294967295))
+
+  ;; Parses an integer or fails.
+  (def- int-of ((t str)) -> i64 (let ((n (s/parse-int-strict t))) (if (null n) (error (cat "ptx-exec: not a number: " t)) n)))
+
+  ;; --- Assembler: PTX text to program words ---
+
+  (struct Asm (regs any) (nregs i64) (names any) (consts (list i64)) (nconst i64) (shared i64))
+
+  ;; Opcode of each instruction; the modifiers that change nothing here (.nc) are listed too.
+  (def- opcodes () -> any
+    (let ((ops '((1 "mov.u32" "mov.b32" "mov.f32" "mov.u64" "mov.b16" "ld.param.u64" "ld.param.u32") (2 "and.b32" "and.b64" "and.pred")
+                 (3 "or.b32" "or.b64" "or.pred") (4 "xor.b32") (5 "add.u32") (6 "add.u64") (7 "sub.u32") (8 "mul.lo.u32") (9 "mul.lo.u64")
+                 (10 "mad.lo.u32") (11 "div.u32" "div.u64") (12 "shl.b32") (13 "shl.b64") (14 "shr.b32") (15 "cvt.u64.u32" "cvt.u32.u64")
+                 (16 "setp.lt.u32") (17 "setp.ne.u32" "setp.ne.u64") (18 "setp.eq.u32") (19 "setp.ge.u32") (20 "selp.u32") (21 "min.u32") (22 "max.u32")
+                 (23 "add.rn.f32") (24 "fma.rn.f32") (25 "cvt.rn.bf16x2.f32") (26 "fma.rn.bf16x2") (27 "cvt.rn.bf16.f32") (28 "cvt.u32.u16")
+                 (30 "ld.global.u32" "ld.global.nc.u32" "ld.global.nc.f32") (31 "ld.global.v2.u32") (32 "ld.global.v4.u32" "ld.global.v4.f32")
+                 (33 "st.global.u32" "st.global.f32") (34 "st.global.v2.u32") (35 "st.global.v4.f32") (36 "ld.global.nc.u16") (37 "st.global.u16")
+                 (38 "ld.shared.u32" "ld.shared.f32") (39 "st.shared.u32" "st.shared.f32") (40 "st.shared.v4.u32") (41 "atom.global.add.u32")
+                 (42 "cp.async.ca.shared.global") (43 "bra") (44 "ret") (45 "fence.acq_rel.gpu" "cp.async.commit_group" "cp.async.wait_group") (46 "bar.sync")
+                 (47 "ldmatrix.sync.aligned.m8n8.x4.shared.b16") (48 "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32"))))
+      (add-ops ops (make-map))))
+  ;; Fills the opcode map from lists of (number name ...).
+  (def- add-ops ((ops any) (m any)) -> any
+    (if (null ops) m (add-ops (cdr ops) (add-names (cdr (car ops)) (car (car ops)) m))))
+  ;; Maps each name to opcode k.
+  (def- add-names ((ns (list str)) (k i64) (m any)) -> any (if (null ns) m (add-names (cdr ns) k (put m (car ns) k))))
+
+  ;; Index of the first digit of the number that ends name.
+  (def- digits-at ((name str) (i i64)) -> i64
+    (if (and (fx> i 0) (fx>= (byte name (fx- i 1)) 48) (fx<= (byte name (fx- i 1)) 57)) (digits-at name (fx- i 1)) i))
+  ;; Value of the hex digits of t from i on.
+  (def- hex-val ((t str) (i i64) (acc i64)) -> i64
+    (if (fx= i (len t)) acc
+      (let ((c (byte t i))) (hex-val t (fx+ i 1) (fx+ (fx* acc 16) (cond ((fx<= c 57) (fx- c 48)) ((fx<= c 70) (fx- c 55)) (t (fx- c 87))))))))
+
+  ;; A constant operand -(k + 1) and the state with that constant added.
+  (def- const ((a Asm) (v i64)) -> (pair i64 Asm)
+    (cons (fx- -1 (asm-nconst a))
+          (make-asm (asm-regs a) (asm-nregs a) (asm-names a) (cons v (asm-consts a)) (fx+ (asm-nconst a) 1) (asm-shared a))))
+
+  ;; Encodes one operand: a register slot, or a constant.
+  (def- operand ((a Asm) (x str)) -> (pair i64 Asm)
+    (cond
+      ((equal x "%tid.x") (cons 0 a)) ((equal x "%ctaid.x") (cons 1 a)) ((equal x "%ctaid.y") (cons 2 a))
+      ((fx= (byte x 0) 37)
+       (let* ((d (digits-at x (len x))) (base (get (asm-regs a) (sub x 1 d))))
+         (if (or (null base) (fx= d (len x))) (error (cat "ptx-exec: unknown register " x)) (cons (fx+ base (int-of (sub x d (len x)))) a))))
+      ((has (asm-names a) x) (const a (get (asm-names a) x)))
+      ((s/starts-with x "0f") (const a (hex-val x 2 0)))
+      ((not (null (s/parse-int-strict x))) (const a (int-of x)))
+      (t (error (cat "ptx-exec: unknown operand " x)))))
+
+  ;; Adds a .reg or .shared declaration.
+  (def- declare ((a Asm) (l str)) -> Asm
+    (let* ((w (s/split-ws l)) (x (nth (fx- (length w) 1) w)))
+      (cond
+        ((equal (car w) ".reg")
+         (let* ((i (s/index-of x "<")) (n (int-of (sub x (fx+ i 1) (s/index-of x ">")))))
+           (make-asm (put (asm-regs a) (sub x 1 i) (asm-nregs a)) (fx+ (asm-nregs a) n) (asm-names a) (asm-consts a) (asm-nconst a) (asm-shared a))))
+        ((equal (car w) ".shared")
+         (let* ((i (s/index-of x "[")) (n (int-of (sub x (fx+ i 1) (s/index-of x "]")))) (at (fxand (fx+ (asm-shared a) 15) -16)))
+           (make-asm (asm-regs a) (asm-nregs a) (put (asm-names a) (sub x 0 i) at) (asm-consts a) (asm-nconst a) (fx+ at n))))
+        (t (error (cat "ptx-exec: unknown declaration " l))))))
+
+  ;; Operands of one line as words, without brackets, braces and commas.
+  (def- words ((l str)) -> (list str)
+    (s/split-ws (fold-chars l (list "," "{" "}" "[" "]" ";"))))
+  ;; Replaces each of the given characters by a blank.
+  (def- fold-chars ((l str) (cs (list str))) -> str (if (null cs) l (fold-chars (s/replace-all l (car cs) " ") (cdr cs))))
+
+  ;; Encodes operands xs into program words from i on.
+  (def- put-operands ((a Asm) (xs (list str)) (p i64-vec) (i i64)) -> (pair i64-vec Asm)
+    (if (null xs) (cons p a)
+      (let ((o (operand a (car xs)))) (put-operands (cdr o) (cdr xs) (i64-vec-set p i (car o)) (fx+ i 1)))))
+
+  ;; Encodes one instruction at index pc.
+  (def- encode ((a Asm) (ops any) (labels any) (l str) (p i64-vec) (pc i64)) -> (pair i64-vec Asm)
+    (let* ((w0 (words l)) (guarded (fx= (byte (car w0) 0) 64)) (w (if guarded (cdr w0) w0)) (op (get ops (car w))) (at (fx* pc (stride)))
+           (neg (and guarded (fx= (byte (car w0) 1) 33)))
+           (g (cond ((not guarded) 0) (neg (fx- -1 (car (operand a (sub (car w0) 2 (len (car w0))))))) (t (fx+ 1 (car (operand a (sub (car w0) 1 (len (car w0))))))))))
+      (cond
+        ((null op) (error (cat "ptx-exec: unsupported instruction " l)))
+        ((fx> (length w) 15) (error (cat "ptx-exec: too many operands " l)))
+        (t (let* ((p1 (i64-vec-set (i64-vec-set p at op) (fx+ at 1) g)))
+             (cond ((fx= op 43) (cons (i64-vec-set p1 (fx+ at 2) (let ((x (get labels (nth 1 w)))) (if (null x) (error (cat "ptx-exec: no label " l)) x))) a))
+                   ((or (fx= op 45) (fx= op 46)) (cons p1 a))
+                   (t (put-operands a (cdr w) p1 (fx+ at 2)))))))))
+
+  ;; Body lines without blanks, and the instruction index of every label.
+  (def- find-labels ((ls (list str)) (pc i64) (m any) (out (list str))) -> (pair any (list str))
+    (cond
+      ((null ls) (cons m (reverse out)))
+      ((s/ends-with (car ls) ":") (find-labels (cdr ls) pc (put m (sub (car ls) 0 (fx- (len (car ls)) 1)) pc) out))
+      (t (find-labels (cdr ls) (fx+ pc 1) m (cons (car ls) out)))))
+  ;; Applies the declarations of a kernel body. Returns the state and the other lines.
+  (def- split-body ((ls (list str)) (a Asm) (out (list str))) -> (pair Asm (list str))
+    (cond
+      ((null ls) (cons a (reverse out)))
+      ((equal (s/trim (car ls)) "") (split-body (cdr ls) a out))
+      ((fx= (byte (s/trim (car ls)) 0) 46) (split-body (cdr ls) (declare a (s/trim (fold-chars (car ls) (list ";")))) out))
+      (t (split-body (cdr ls) a (cons (s/trim (car ls)) out)))))
+  ;; Encodes all instructions.
+  (def- encode-all ((a Asm) (ops any) (labels any) (ls (list str)) (p i64-vec) (pc i64)) -> (pair i64-vec Asm)
+    (if (null ls) (cons p a) (let ((r (encode a ops labels (car ls) p pc))) (encode-all (cdr r) ops labels (cdr ls) (car r) (fx+ pc 1)))))
+
+  ;; Parameter names in order, from the text between the parentheses.
+  (def- param-names ((w (list str))) -> (list str)
+    (cond ((null w) nil) ((s/starts-with (car w) "p_") (cons (car w) (param-names (cdr w)))) (t (param-names (cdr w)))))
+  ;; Maps parameter names to argument values.
+  (def- bind-names ((ns (list str)) (vs (list i64)) (m any)) -> any
+    (cond ((and (null ns) (null vs)) m) ((or (null ns) (null vs)) (error "ptx-exec: wrong number of arguments"))
+          (t (bind-names (cdr ns) (cdr vs) (put m (car ns) (car vs))))))
+
+  ;; --- Machine ---
+
+  ;; A kernel with its arguments bound: program, instructions, slots per thread, constants, shared bytes and memory layout.
+  (struct Mach (prog i64-vec) (npc i64) (per i64) (consts i64) (shm i64) (shbytes i64) (mem i64) (nmem i64) (ok i64) (total i64) (cvals (list i64)) (starts (list i64)) (sizes (list i64)))
+
+  ;; Places buffers of the given word counts with unmapped space around each one. Returns their start words.
+  (def- place ((ns (list i64)) (at i64)) -> (list i64) (if (null ns) (list at) (cons at (place (cdr ns) (fx+ at (fx+ (car ns) 1024))))))
+  ;; Argument values: buffer addresses, null or integers.
+  (def- pick-args ((spec (list any)) (starts (list i64))) -> (list i64)
+    (cond ((null spec) nil)
+          ((eq (car (car spec)) 'val) (cons (cdr (car spec)) (pick-args (cdr spec) starts)))
+          ((fx= (cdr (car spec)) 0) (cons 0 (pick-args (cdr spec) starts)))
+          (t (cons (fx+ (mem-base) (fx* 4 (car starts))) (pick-args (cdr spec) (cdr starts))))))
+  ;; Word counts of the buffers that are not null.
+  (def- buf-sizes ((spec (list any))) -> (list i64)
+    (cond ((null spec) nil) ((and (eq (car (car spec)) 'buf) (fx> (cdr (car spec)) 0)) (cons (cdr (car spec)) (buf-sizes (cdr spec)))) (t (buf-sizes (cdr spec)))))
+
+  ;; Builds the machine. Each argument is (buf . words) or (val . integer); (buf . 0) is a null pointer. mach-starts are
+  ;; the first words of the buffers, for poke and peek.
+  (def make-machine ((ptx str) (name str) (nthreads i64) (args (list any))) -> Mach
+    (let* ((i (s/index-of ptx (cat ".entry " name "("))) (_i (if (fx< i 0) (error (cat "ptx-exec: no kernel " name)) nil)) (rest (sub ptx i (len ptx)))
+           (o (s/index-of rest "(")) (c (s/index-of rest ")")) (b0 (s/index-of rest "\n{")) (b1 (s/index-of rest "\n}"))
+           (sizes (buf-sizes args)) (starts (place sizes 1024)) (nmem (nth (length sizes) starts))
+           (names (bind-names (param-names (s/split-ws (fold-chars (sub rest o c) (list "," "(")))) (pick-args args starts) (make-map)))
+           (a0 (make-asm (make-map) (n-fixed) names nil 0 0)) (sb (split-body (s/split-lines (sub rest (fx+ b0 2) b1)) a0 nil)) (lb (find-labels (cdr sb) 0 (make-map) nil))
+           (npc (length (cdr lb))) (r (encode-all (car sb) (opcodes) (car lb) (cdr lb) (i64-vec-make (fx* (fx+ npc 1) (stride)) 0) 0))
+           (a (cdr r)) (per (asm-nregs a)) (consts (fx+ (head) (fx* per nthreads))) (shm (fx+ consts (asm-nconst a))) (mem (fx+ shm (fx+ 4 (fxshr (asm-shared a) 2))))
+           (ok (fx+ mem nmem)) (total (fx+ ok nmem)))
+      (make-mach (car r) npc per consts shm (asm-shared a) mem nmem ok total (reverse (asm-consts a)) starts sizes)))
+  ;; The cleared state of a machine, with its constants and buffers set up.
+  (def make-state ((m Mach)) -> !i64-vec
+    (flag-bufs m (mach-starts m) (mach-sizes m) (put-list (i64-vec-make (mach-total m) 0) (mach-cvals m) (mach-consts m))))
+  ;; Writes list xs from slot i on.
+  (def- put-list ((v !i64-vec) (xs (list i64)) (i i64)) -> !i64-vec (if (null xs) v (put-list (i64-vec-set v i (car xs)) (cdr xs) (fx+ i 1))))
+  ;; Writes x to slots i to end - 1.
+  (def- fill ((v !i64-vec) (i i64) (end i64) (x i64)) -> !i64-vec (if (fx>= i end) v (fill (i64-vec-set v i x) (fx+ i 1) end x)))
+  ;; Marks the words of every buffer as mapped.
+  (def- flag-bufs ((m Mach) (starts (list i64)) (sizes (list i64)) (v !i64-vec)) -> !i64-vec
+    (if (null sizes) v
+      (let ((at (fx+ (mach-ok m) (car starts)))) (flag-bufs m (cdr starts) (cdr sizes) (fill v at (fx+ at (car sizes)) 1)))))
+
+  ;; Writes and reads memory word w.
+  (def poke ((m Mach) (v !i64-vec) (w i64) (x i64)) -> !i64-vec (i64-vec-set v (fx+ (mach-mem m) w) x))
+  (def peek ((m Mach) (v &i64-vec) (w i64)) -> i64 (i64-vec-ref v (fx+ (mach-mem m) w)))
+  ;; Describes the first fault, or nil.
+  (def fault-of ((m Mach) (v &i64-vec)) -> (? str)
+    (if (fx= (i64-vec-ref v 0) 0) nil
+      (cat "bad access at instruction " (str (fx- (i64-vec-ref v 0) 1)) ", thread " (str (i64-vec-ref v 2)) ", address " (str (i64-vec-ref v 1)))))
+
+  ;; --- Execution ---
+
+  ;; Slot of operand o of thread base t: a register, or a constant.
+  (def- slot ((th i64) (k i64) (o i64)) -> i64 (if (fx< o 0) (fx- (fx- k 1) o) (fx+ th o)))
+  ;; Operand j of the instruction at word a of program p, and its value in thread th.
+  (def- rarg ((p i64-vec) (a i64) (j i64)) -> i64 (i64-vec-ref p (fx+ a (fx+ 2 j))))
+  (def- rval ((v &i64-vec) (p i64-vec) (th i64) (k i64) (a i64) (j i64)) -> i64 (i64-vec-ref v (slot th k (rarg p a j))))
+  ;; State index of the n words at global address a, or -1 when any part lies outside every buffer.
+  (def- global-at ((m Mach) (v &i64-vec) (a i64) (n i64) (align i64)) -> i64
+    (let* ((w (fxshr (fx- a (mem-base)) 2)) (last (fx+ w (fx- n 1))))
+      (if (and (fx>= a (mem-base)) (fx= (fxand a (fx- align 1)) 0) (fx< last (mach-nmem m))
+               (fx= (i64-vec-ref v (fx+ (mach-ok m) w)) 1) (fx= (i64-vec-ref v (fx+ (mach-ok m) last)) 1))
+        (fx+ (mach-mem m) w) -1)))
+  ;; State index of an aligned access to shared memory, or -1.
+  (def- shared-at ((m Mach) (a i64) (bytes i64)) -> i64
+    (if (and (fx>= a 0) (fx= (fxand a (fx- bytes 1)) 0) (fx<= (fx+ a bytes) (mach-shbytes m))) (fx+ (mach-shm m) (fxshr a 2)) -1))
+  ;; Records the first fault: its address, -1 for a thread that does not end, or -2 for an operand this machine lacks.
+  ;; The thread stops there.
+  (def- fault ((v !i64-vec) (th i64) (pc i64) (a i64)) -> !i64-vec
+    (let (((v1 !i64-vec) (stop v th pc 3)))
+      (if (fx= (i64-vec-ref v1 0) 0) (let ((tid (i64-vec-ref v1 th))) (i64-vec-set (i64-vec-set (i64-vec-set v1 0 (fx+ pc 1)) 1 a) 2 tid)) v1)))
+  ;; Suspends a thread at pc: 1 at a barrier, 2 at a warp-wide instruction, 3 for good.
+  (def- stop ((v !i64-vec) (th i64) (pc i64) (why i64)) -> !i64-vec (i64-vec-set (i64-vec-set v (fx+ th 3) pc) (fx+ th 4) why))
+  ;; Copies n words between memory and the registers named by consecutive operands from word o on.
+  (def- load-regs ((v !i64-vec) (p i64-vec) (th i64) (o i64) (at i64) (n i64)) -> !i64-vec
+    (if (fx= n 0) v (let ((x (i64-vec-ref v at))) (load-regs (i64-vec-set v (fx+ th (i64-vec-ref p o)) x) p th (fx+ o 1) (fx+ at 1) (fx- n 1)))))
+  ;; The reverse of load-regs; an operand may be a constant.
+  (def- store-regs ((v !i64-vec) (p i64-vec) (th i64) (k i64) (o i64) (at i64) (n i64)) -> !i64-vec
+    (if (fx= n 0) v (let ((x (i64-vec-ref v (slot th k (i64-vec-ref p o))))) (store-regs (i64-vec-set v at x) p th k (fx+ o 1) (fx+ at 1) (fx- n 1)))))
+  ;; Copies n words inside the state.
+  (def- copy4 ((v !i64-vec) (to i64) (from i64) (n i64)) -> !i64-vec
+    (if (fx= n 0) v (let ((x (i64-vec-ref v from))) (copy4 (i64-vec-set v to x) (fx+ to 1) (fx+ from 1) (fx- n 1)))))
+  ;; a * b + c of two bf16 bit patterns and c, rounded to bf16.
+  (def- fma-bf ((a i64) (b i64) (c i64)) -> i64 (bf16-round (bits-of (f64+ (f64* (bf-f64 a) (bf-f64 b)) (bf-f64 c)))))
+
+  ;; Result of the arithmetic instruction at program word a. A division by zero raises.
+  (def- alu ((v &i64-vec) (p i64-vec) (th i64) (k i64) (a i64)) -> i64
+    (case (i64-vec-ref p a)
+      (1 (rval v p th k a 1)) (2 (fxand (rval v p th k a 1) (rval v p th k a 2))) (3 (fxor (rval v p th k a 1) (rval v p th k a 2))) (4 (fxxor (rval v p th k a 1) (rval v p th k a 2)))
+      (5 (m32 (fx+ (rval v p th k a 1) (rval v p th k a 2)))) (6 (fx+ (rval v p th k a 1) (rval v p th k a 2))) (7 (m32 (fx- (rval v p th k a 1) (rval v p th k a 2))))
+      (8 (m32 (fx* (rval v p th k a 1) (rval v p th k a 2)))) (9 (fx* (rval v p th k a 1) (rval v p th k a 2))) (10 (m32 (fx+ (fx* (rval v p th k a 1) (rval v p th k a 2)) (rval v p th k a 3))))
+      (11 (fx/ (rval v p th k a 1) (rval v p th k a 2)))
+      (12 (if (fx> (rval v p th k a 2) 31) 0 (m32 (fxshl (rval v p th k a 1) (rval v p th k a 2))))) (13 (fxshl (rval v p th k a 1) (rval v p th k a 2))) (14 (if (fx> (rval v p th k a 2) 31) 0 (fxshr (rval v p th k a 1) (rval v p th k a 2))))
+      (15 (m32 (rval v p th k a 1))) (16 (if (fx< (rval v p th k a 1) (rval v p th k a 2)) 1 0)) (17 (if (not (fx= (rval v p th k a 1) (rval v p th k a 2))) 1 0)) (18 (if (fx= (rval v p th k a 1) (rval v p th k a 2)) 1 0)) (19 (if (fx>= (rval v p th k a 1) (rval v p th k a 2)) 1 0))
+      (20 (if (fx= (rval v p th k a 3) 1) (rval v p th k a 1) (rval v p th k a 2))) (21 (if (fx< (rval v p th k a 1) (rval v p th k a 2)) (rval v p th k a 1) (rval v p th k a 2))) (22 (if (fx> (rval v p th k a 1) (rval v p th k a 2)) (rval v p th k a 1) (rval v p th k a 2)))
+      (23 (bits-of (f64+ (f32-of (rval v p th k a 1)) (f32-of (rval v p th k a 2))))) (24 (bits-of (f64+ (f64* (f32-of (rval v p th k a 1)) (f32-of (rval v p th k a 2))) (f32-of (rval v p th k a 3)))))
+      (25 (fxor (fxshl (bf16-round (rval v p th k a 1)) 16) (bf16-round (rval v p th k a 2))))
+      (26 (fxor (fxshl (fma-bf (fxshr (rval v p th k a 1) 16) (fxshr (rval v p th k a 2) 16) (fxshr (rval v p th k a 3) 16)) 16) (fma-bf (rval v p th k a 1) (rval v p th k a 2) (rval v p th k a 3))))
+      (27 (bf16-round (rval v p th k a 1))) (28 (fxand (rval v p th k a 1) 65535))
+      (else (error "ptx-exec: bad opcode"))))
+
+  ;; Runs one thread from pc to its next stop. a is its program word, th the slot of its first register, k that of the constants.
+  (def- run ((v !i64-vec) (m Mach) (p i64-vec) (th i64) (k i64) (pc i64) (fuel i64)) -> !i64-vec
+    (let* ((a (fx* pc (stride))) (g (i64-vec-ref p (fx+ a 1))))
+      (cond
+        ((fx= fuel 0) (fault v th pc -1))
+        ((and (fx> g 0) (fx= (i64-vec-ref v (fx+ th (fx- g 1))) 0)) (run v m p th k (fx+ pc 1) (fx- fuel 1)))
+        ((and (fx< g 0) (fx= (i64-vec-ref v (fx+ th (fx- -1 g))) 1)) (run v m p th k (fx+ pc 1) (fx- fuel 1)))
+        ((fx>= (i64-vec-ref p a) 30) (run-mem v m p th k pc a fuel))
+        (t
+         (run (let ((x (alu v p th k a))) (i64-vec-set v (fx+ th (rarg p a 0)) x)) m p th k (fx+ pc 1) (fx- fuel 1))))))
+
+  ;; Loads or stores n words at global address x through the operands from word o on.
+  (def- global-op ((x i64) (v !i64-vec) (m Mach) (p i64-vec) (th i64) (k i64) (pc i64) (fuel i64) (o i64) (n i64) (load bool)) -> !i64-vec
+    (let ((w (global-at m v x n (fx* 4 n))))
+      (cond ((fx< w 0) (fault v th pc x))
+            (load (run (load-regs v p th o w n) m p th k (fx+ pc 1) (fx- fuel 1)))
+            (t (run (store-regs v p th k o w n) m p th k (fx+ pc 1) (fx- fuel 1))))))
+  ;; The same for shared memory.
+  (def- shared-op ((x i64) (v !i64-vec) (m Mach) (p i64-vec) (th i64) (k i64) (pc i64) (fuel i64) (o i64) (n i64) (load bool)) -> !i64-vec
+    (let ((w (shared-at m x (fx* 4 n))))
+      (cond ((fx< w 0) (fault v th pc x))
+            (load (run (load-regs v p th o w n) m p th k (fx+ pc 1) (fx- fuel 1)))
+            (t (run (store-regs v p th k o w n) m p th k (fx+ pc 1) (fx- fuel 1))))))
+
+  ;; Memory, control and warp-wide instructions of run.
+  (def- run-mem ((v !i64-vec) (m Mach) (p i64-vec) (th i64) (k i64) (pc i64) (a i64) (fuel i64)) -> !i64-vec
+    (let ((o (fx+ a 2)))
+      (case (i64-vec-ref p a)
+        (30 (global-op (rval v p th k a 1) v m p th k pc fuel o 1 t)) (31 (global-op (rval v p th k a 2) v m p th k pc fuel o 2 t)) (32 (global-op (rval v p th k a 4) v m p th k pc fuel o 4 t))
+        ((33 34 35) (let ((n (fxshl 1 (fx- (i64-vec-ref p a) 33)))) (global-op (rval v p th k a 0) v m p th k pc fuel (fx+ o 1) n nil)))
+        (36 (let* ((x (rval v p th k a 1)) (w (global-at m v x 1 2)))
+              (if (fx< w 0) (fault v th pc x)
+                (let ((h (fxand (fxshr (i64-vec-ref v w) (fx* 8 (fxand x 2))) 65535))) (run (i64-vec-set v (fx+ th (rarg p a 0)) h) m p th k (fx+ pc 1) (fx- fuel 1))))))
+        (37 (let* ((x (rval v p th k a 0)) (w (global-at m v x 1 2)) (h (fxand (rval v p th k a 1) 65535)))
+              (if (fx< w 0) (fault v th pc x)
+                (let ((old (i64-vec-ref v w)))
+                  (run (i64-vec-set v w (if (fx= (fxand x 2) 0) (fxor (fxand old 4294901760) h) (fxor (fxand old 65535) (fxshl h 16)))) m p th k (fx+ pc 1) (fx- fuel 1))))))
+        (38 (shared-op (rval v p th k a 1) v m p th k pc fuel o 1 t)) (39 (shared-op (rval v p th k a 0) v m p th k pc fuel (fx+ o 1) 1 nil)) (40 (shared-op (rval v p th k a 0) v m p th k pc fuel (fx+ o 1) 4 nil))
+        (41 (let* ((x (rval v p th k a 1)) (w (global-at m v x 1 4)) (y (rval v p th k a 2)))
+              (if (fx< w 0) (fault v th pc x)
+                (let ((old (i64-vec-ref v w))) (run (i64-vec-set (i64-vec-set v (fx+ th (rarg p a 0)) old) w (m32 (fx+ old y))) m p th k (fx+ pc 1) (fx- fuel 1))))))
+        (42 (let* ((x (rval v p th k a 0)) (y (rval v p th k a 1)) (z (rval v p th k a 2)) (d (shared-at m x 16)) (w (global-at m v y 4 16)))
+              (cond ((not (fx= z 16)) (fault v th pc -2))
+                    ((fx< d 0) (fault v th pc x)) ((fx< w 0) (fault v th pc y))
+                    (t (run (copy4 v d w 4) m p th k (fx+ pc 1) (fx- fuel 1))))))
+        (43 (let ((to (rarg p a 0))) (run v m p th k to (fx- fuel 1)))) (44 (stop v th pc 3)) (45 (run v m p th k (fx+ pc 1) (fx- fuel 1))) (46 (stop v th (fx+ pc 1) 1)) ((47 48) (stop v th pc 2))
+        (else (fault v th pc -2)))))
+
+  ;; --- Warp-wide instructions. Lane l of a warp has row group l / 4 and column pair l % 4. ---
+
+  ;; ldmatrix x4: lane 8 q + r names the address of row r of matrix q; every lane gets two bf16 of each matrix.
+  (def- ldmatrix ((v !i64-vec) (m Mach) (p i64-vec) (t0 i64) (per i64) (k i64) (pc i64) (l i64) (q i64)) -> !i64-vec
+    (cond
+      ((fx= l 32) v) ((fx= q 4) (ldmatrix v m p t0 per k pc (fx+ l 1) 0))
+      (t (let* ((a (fx* pc (stride))) (th (fx+ t0 (fx* per l))) (from (fx+ t0 (fx* per (fx+ (fx* 8 q) (fxshr l 2))))) (x (i64-vec-ref v (slot from k (rarg p a 4)))) (w (shared-at m x 16)))
+           (if (fx< w 0) (fault v from pc x)
+             (let ((y (i64-vec-ref v (fx+ w (fxand l 3))))) (ldmatrix (i64-vec-set v (fx+ th (rarg p a q)) y) m p t0 per k pc l (fx+ q 1))))))))
+
+  ;; Unpacks a word into two cells of the work area, dy apart.
+  (def- unpack ((v !i64-vec) (i i64) (dy i64) (x i64)) -> !i64-vec
+    (i64-vec-set (i64-vec-set v i (fxshl (fxand x 65535) 16)) (fx+ i dy) (fxshl (fxshr x 16) 16)))
+  ;; Gathers matrix A (16 x 16, by rows) and B (16 x 8, by rows) of an mma from the registers of the warp.
+  (def- gather ((v !i64-vec) (p i64-vec) (t0 i64) (per i64) (k i64) (a i64) (l i64)) -> !i64-vec
+    (if (fx= l 32) v
+      (let* ((th (fx+ t0 (fx* per l))) (r (fx* 16 (fxshr l 2))) (c (fx* 2 (fxand l 3))) (b (fx+ (work) (fx+ 256 (fxshr l 2))))
+             (a0 (rval v p th k a 4)) (a1 (rval v p th k a 5)) (a2 (rval v p th k a 6)) (a3 (rval v p th k a 7)) (b0 (rval v p th k a 8)) (b1 (rval v p th k a 9)) (at (fx+ (work) (fx+ r c)))
+             ((v1 !i64-vec) (unpack (unpack v at 1 a0) (fx+ at 128) 1 a1)) ((v2 !i64-vec) (unpack (unpack v1 (fx+ at 8) 1 a2) (fx+ at 136) 1 a3)))
+        (gather (unpack (unpack v2 (fx+ b (fx* 8 c)) 8 b0) (fx+ b (fx* 8 (fx+ 8 c))) 8 b1) p t0 per k a (fx+ l 1)))))
+  ;; Row of A times column of B, added to acc in binary32 steps.
+  (def- dot ((v &i64-vec) (row i64) (col i64) (i i64) (acc f64)) -> f64
+    (if (fx= i 16) acc
+      (dot v row col (fx+ i 1)
+        (f32-of (bits-of (f64+ acc (f64* (f32-of (i64-vec-ref v (fx+ (work) (fx+ (fx* 16 row) i)))) (f32-of (i64-vec-ref v (fx+ (work) (fx+ 256 (fx+ (fx* 8 i) col))))))))))))
+  ;; mma m16n8k16: adds A * B to the 16 x 8 matrix that the lanes hold in four registers each.
+  (def- mma ((v !i64-vec) (p i64-vec) (t0 i64) (per i64) (k i64) (a i64) (l i64) (j i64)) -> !i64-vec
+    (cond
+      ((fx= l 32) v) ((fx= j 4) (mma v p t0 per k a (fx+ l 1) 0))
+      (t (let* ((th (fx+ t0 (fx* per l))) (row (fx+ (fxshr l 2) (fx* 8 (fxshr j 1)))) (col (fx+ (fx* 2 (fxand l 3)) (fxand j 1)))
+                (x (bits-of (dot v row col 0 (f32-of (rval v p th k a (fx+ 10 j)))))))
+           (mma (i64-vec-set v (fx+ th (rarg p a j)) x) p t0 per k a l (fx+ j 1))))))
+
+  ;; Runs the warp-wide instruction at which all 32 lanes from slot t0 on wait.
+  (def- warp-op ((v !i64-vec) (m Mach) (p i64-vec) (t0 i64)) -> !i64-vec
+    (let* ((per (mach-per m)) (k (mach-consts m)) (pc (i64-vec-ref v (fx+ t0 3))) (a (fx* pc (stride)))
+           ((v1 !i64-vec) (if (fx= (i64-vec-ref p a) 47) (ldmatrix v m p t0 per k pc 0 0) (mma (gather v p t0 per k a 0) p t0 per k a 0 0))))
+      (resume v1 per t0 32 (fx+ pc 1))))
+  ;; Lets n threads from slot th on go on at pc.
+  (def- resume ((v !i64-vec) (per i64) (th i64) (n i64) (pc i64)) -> !i64-vec
+    (if (fx= n 0) v (resume (stop v th pc 0) per (fx+ th per) (fx- n 1) pc)))
+
+  ;; Threads among n from slot t on that have status why, and, when same is not -1, also wait at instruction same.
+  (def- count-in ((v &i64-vec) (per i64) (th i64) (n i64) (why i64) (same i64) (acc i64)) -> i64
+    (if (fx= n 0) acc
+      (count-in v per (fx+ th per) (fx- n 1) why same
+                (if (and (fx= (i64-vec-ref v (fx+ th 4)) why) (or (fx= same -1) (fx= (i64-vec-ref v (fx+ th 3)) same))) (fx+ acc 1) acc))))
+  ;; Runs every thread that is not stopped.
+  (def- run-all ((v !i64-vec) (m Mach) (th i64) (n i64)) -> !i64-vec
+    (cond ((fx= n 0) v)
+          ((fx= (i64-vec-ref v (fx+ th 4)) 0) (let ((pc (i64-vec-ref v (fx+ th 3)))) (run-all (run v m (mach-prog m) th (mach-consts m) pc 5000000) m (fx+ th (mach-per m)) (fx- n 1))))
+          (t (run-all v m (fx+ th (mach-per m)) (fx- n 1)))))
+  ;; Runs the warp-wide instruction of every warp whose lanes all wait at it.
+  (def- run-warps ((v !i64-vec) (m Mach) (th i64) (n i64)) -> !i64-vec
+    (cond ((fx= n 0) v)
+          ((fx= (count-in v (mach-per m) th 32 2 (i64-vec-ref v (fx+ th 3)) 0) 32) (run-warps (warp-op v m (mach-prog m) th) m (fx+ th (fx* 32 (mach-per m))) (fx- n 1)))
+          (t (run-warps v m (fx+ th (fx* 32 (mach-per m))) (fx- n 1)))))
+  ;; Lets the threads at a barrier go on.
+  (def- release ((v !i64-vec) (per i64) (th i64) (n i64)) -> !i64-vec
+    (if (fx= n 0) v (release (if (fx= (i64-vec-ref v (fx+ th 4)) 1) (i64-vec-set v (fx+ th 4) 0) v) per (fx+ th per) (fx- n 1))))
+
+  ;; Runs the block until every thread has ended or one has failed.
+  (def- run-block ((v !i64-vec) (m Mach) (n i64)) -> !i64-vec
+    (let* (((v1 !i64-vec) (run-warps (run-all v m (head) n) m (head) (fxshr n 5))) (per (mach-per m))
+           (ready (count-in v1 per (head) n 0 -1 0)) (at-bar (count-in v1 per (head) n 1 -1 0)) (ended (count-in v1 per (head) n 3 -1 0)))
+      (cond ((or (fx= ended n) (not (fx= (i64-vec-ref v1 0) 0))) v1)
+            ((fx> ready 0) (run-block v1 m n))
+            ((fx= (fx+ at-bar ended) n) (run-block (release v1 per (head) n) m n))
+            (t (error "ptx-exec: the lanes of a warp reached different warp-wide instructions")))))
+
+  ;; Clears the registers of a block and sets its thread and block numbers.
+  (def- start-threads ((v !i64-vec) (m Mach) (i i64) (n i64) (x i64) (y i64)) -> !i64-vec
+    (if (fx= i n) v
+      (let* ((th (fx+ (head) (fx* i (mach-per m)))) ((v1 !i64-vec) (fill v th (fx+ th (mach-per m)) 0)))
+        (start-threads (i64-vec-set (i64-vec-set (i64-vec-set v1 th i) (fx+ th 1) x) (fx+ th 2) y) m (fx+ i 1) n x y))))
+  ;; Runs blocks (0..nx, 0..ny) one after the other, from the last to the first with rev. Shared memory starts as NaN, so
+  ;; that a value nobody wrote shows up.
+  (def run-grid ((m Mach) (v !i64-vec) (nthreads i64) (nx i64) (ny i64) (rev bool)) -> !i64-vec
+    (grid-loop m v nthreads nx ny rev 0))
+  ;; Loop of run-grid over the block numbers from b on.
+  (def- grid-loop ((m Mach) (v !i64-vec) (n i64) (nx i64) (ny i64) (rev bool) (b i64)) -> !i64-vec
+    (if (or (fx= b (fx* nx ny)) (not (fx= (i64-vec-ref v 0) 0))) v
+      (let* ((k (if rev (fx- (fx- (fx* nx ny) 1) b) b)) (x (fxmod k nx)) (y (fx/ k nx)))
+        (grid-loop m (run-block (fill (start-threads v m 0 n x y) (mach-shm m) (mach-mem m) 2143322048) m n) n nx ny rev (fx+ b 1))))))

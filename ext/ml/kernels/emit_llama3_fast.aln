@@ -12,17 +12,17 @@
 
   ;; Computes W4T packed global byte address for tile-e, group g-e, and lane = tid & 31.
   (def- fast-wp-addr ((tile-e any) (g-e any)) -> any
-    (let ((G-e (u/u32-shr (u/v-u32 "K") (u/u32-lit 7)))
+    (let ((groups-e (u/u32-shr (u/v-u32 "K") (u/u32-lit 7)))
           (lane-e (u/u32-and (u/v-u32 "tid") (u/u32-lit 31))))
       (u/ptr-off (u/v-u64 "packed")
-                 (u/u64-add (u/u64-shl (u/u64-add (u/u64-mul (u/u32->u64 tile-e) (u/u32->u64 G-e)) (u/u32->u64 g-e)) (u/u32-lit 5))
+                 (u/u64-add (u/u64-shl (u/u64-add (u/u64-mul (u/u32->u64 tile-e) (u/u32->u64 groups-e)) (u/u32->u64 g-e)) (u/u32-lit 5))
                             (u/u32->u64 lane-e)) 16)))
 
   ;; Computes per-group scale global byte address for row-e and group g-e.
   (def- fast-sp-addr ((row-e any) (g-e any)) -> any
-    (let ((G-e (u/u32-shr (u/v-u32 "K") (u/u32-lit 7))))
+    (let ((groups-e (u/u32-shr (u/v-u32 "K") (u/u32-lit 7))))
       (u/ptr-off (u/v-u64 "scales")
-                 (u/u64-add (u/u64-mul (u/u32->u64 row-e) (u/u32->u64 G-e)) (u/u32->u64 g-e)) 4)))
+                 (u/u64-add (u/u64-mul (u/u32->u64 row-e) (u/u32->u64 groups-e)) (u/u32->u64 g-e)) 4)))
 
   ;; Stages one 64x128 bf16 activation group g-e into 16KB XOR-swizzled SMEM stage at sbase-e.
   (def- fast-stage-x ((sbase-e any) (g-e any) (c-var str)) -> (list any)
