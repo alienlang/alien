@@ -2,7 +2,19 @@
 ;;; Compiled via `build/alien --alien-s --hidden --caps none --verify-ir --out-obj` (-O2 or -Os) for x86-64/AArch64 Linux,
 ;;; Android, and Apple Mach-O64 (iOS, iOS Simulator, macOS) with zero GC, zero libc, and 0 UND.
 ;;; Retires freestanding overlap, limits/wire packing, span/encode/NV21 validation, struct init,
-;;; and output-contract/unpacking logic formerly in `ext/media_mobile/core/amm_core.c`.
+;;; output-contract/unpacking logic and the worker lifecycle formerly in `ext/media_mobile/core/amm_core.c`.
+
+;; Public C records of amm_core.h. The generated header carries their sizes and offsets, and amm_core.c pins both to the v1 numbers.
+(struct-layout AmmLimits (struct_size u32) (max_width u32) (max_height u32) (max_pixels u64) (max_bytes u64)
+  (max_frames u32) (max_input_bytes u32) (max_output_bytes u32) (auto_orient u8))
+(struct-layout AmmImage (struct_size u32) (data u64) (len u64) (width u32) (height u32) (channels u8)
+  (pixel_format u32) (orientation u8) (orientation_applied u8))
+(struct-layout AmmProbe (struct_size u32) (format u32) (width u32) (height u32) (channels u8) (bit_depth u8)
+  (interlaced u8) (progressive u8) (orientation u8))
+(struct-layout AmmMeta (struct_size u32) (icc_data u64) (icc_len u64) (exif_data u64) (exif_len u64) (xmp_data u64) (xmp_len u64))
+;; Contexts of amm_host_alloc and amm_host_alloc_meta. They own the output buffers until publication: one for pixels, or ICC, EXIF and XMP.
+(struct-layout AmmAllocCtx (buf u64) (len u64))
+(struct-layout AmmMetaAllocCtx (buf0 u64) (buf1 u64) (buf2 u64) (len0 u64) (len1 u64) (len2 u64))
 
 ;; Return 1 iff unsigned byte spans [a0..a0+alen) and [b0..b0+blen) overlap; 0 on NULL or zero len.
 (def amm_s_spans_overlap ((a0 i64) (alen i64) (b0 i64) (blen i64)) -> i64
@@ -35,25 +47,24 @@
       (put! dst i 0)
       (return i))))
 
-;; Return readable byte span of caller AmmLimits pointer (0 if NULL, 48 if struct_size==48, else 4).
-(def amm_s_lim_span ((lim (ptr u32))) -> i64
-  (if (ptr-null? lim) (return 0))
-  (if (= (ptr-load-u32 lim 0) 48) (return 48))
-  (return 4))
+;; Return readable byte span of caller AmmLimits record (0 if NULL, 48 if struct_size==48, else 4). Reads only the size word.
+(def amm_s_lim_span ((lim (slice u8))) -> i64
+  (if (slice-null? lim) (return 0))
+  (return (if (= (field-get AmmLimits struct_size lim 0) (sizeof AmmLimits)) (sizeof AmmLimits) 4)))
 
 ;; Populate default AmmLimits into out[0..48); returns 1 on success, 0 if out is too small.
 (def amm_s_limits_default ((out (slice u8 mut))) -> i64
-  (if (< (len out) 48) (return 0))
+  (if (< (len out) (sizeof AmmLimits)) (return 0))
   (let ((i i64 0)) (while (< i 48) (put-u64! out i 0) (set! i (+ i 8))))
-  (put-u32! out 0 48)
-  (put-u32! out 4 16384)
-  (put-u32! out 8 16384)
-  (put-u64! out 16 16777216)
-  (put-u64! out 24 67108864)
-  (put-u32! out 32 64)
-  (put-u32! out 36 67108864)
-  (put-u32! out 40 67108864)
-  (put! out 44 1)
+  (field-put! AmmLimits struct_size out 0 (sizeof AmmLimits))
+  (field-put! AmmLimits max_width out 0 16384)
+  (field-put! AmmLimits max_height out 0 16384)
+  (field-put! AmmLimits max_pixels out 0 16777216)
+  (field-put! AmmLimits max_bytes out 0 67108864)
+  (field-put! AmmLimits max_frames out 0 64)
+  (field-put! AmmLimits max_input_bytes out 0 67108864)
+  (field-put! AmmLimits max_output_bytes out 0 67108864)
+  (field-put! AmmLimits auto_orient out 0 1)
   (return 1))
 
 ;; Validate AmmLimits (or apply defaults when len(lim)==0) and pack 56-byte LE wire buffer. Returns effective input cap min(max_input_bytes, 64 MiB) (>= 1) on success, or 0 on invalid limits.
@@ -71,15 +82,15 @@
         (put-u32! wire 48 1)
         (put-u32! wire 52 67108864)
         (return 67108864)))
-    (if (or (!= llen 48) (!= (load-u32 lim 0) 48)) (return 0))
-    (let* ((mw i64 (load-u32 lim 4))
-           (mh i64 (load-u32 lim 8))
-           (mp i64 (load-u64 lim 16))
-           (mb i64 (load-u64 lim 24))
-           (mf i64 (load-u32 lim 32))
-           (mi i64 (load-u32 lim 36))
-           (mo i64 (load-u32 lim 40))
-           (ao i64 (at lim 44)))
+    (if (or (!= llen (sizeof AmmLimits)) (!= (field-get AmmLimits struct_size lim 0) (sizeof AmmLimits))) (return 0))
+    (let* ((mw i64 (field-get AmmLimits max_width lim 0))
+           (mh i64 (field-get AmmLimits max_height lim 0))
+           (mp i64 (field-get AmmLimits max_pixels lim 0))
+           (mb i64 (field-get AmmLimits max_bytes lim 0))
+           (mf i64 (field-get AmmLimits max_frames lim 0))
+           (mi i64 (field-get AmmLimits max_input_bytes lim 0))
+           (mo i64 (field-get AmmLimits max_output_bytes lim 0))
+           (ao i64 (field-get AmmLimits auto_orient lim 0)))
       (if (or (= mw 0) (= mh 0) (= mp 0) (u> mp 1152921504606846975)) (return 0))
       (if (or (= mb 0) (u> mb 1152921504606846975) (= mf 0) (= mi 0) (= mo 0) (> ao 1)) (return 0))
       (put-u64! wire 0 mw)
@@ -100,21 +111,21 @@
 
 ;; Return 1 iff AmmImage output struct is valid (struct_size==48 and data==NULL).
 (def amm_s_image_out_valid ((out (slice u8))) -> i64
-  (if (< (len out) 48) (return 0))
-  (if (or (!= (load-u32 out 0) 48) (!= (load-u64 out 8) 0)) (return 0))
+  (if (< (len out) (sizeof AmmImage)) (return 0))
+  (if (or (!= (field-get AmmImage struct_size out 0) (sizeof AmmImage)) (!= (field-get AmmImage data out 0) 0)) (return 0))
   (return 1))
 
 ;; Return 1 iff AmmProbe output struct is valid (struct_size==24).
 (def amm_s_probe_out_valid ((out (slice u8))) -> i64
-  (if (< (len out) 24) (return 0))
-  (if (!= (load-u32 out 0) 24) (return 0))
+  (if (< (len out) (sizeof AmmProbe)) (return 0))
+  (if (!= (field-get AmmProbe struct_size out 0) (sizeof AmmProbe)) (return 0))
   (return 1))
 
 ;; Return 1 iff AmmMeta output struct is valid (struct_size==56 and all 3 owned pointers NULL).
 (def amm_s_meta_out_valid ((out (slice u8))) -> i64
-  (if (< (len out) 56) (return 0))
-  (if (or (!= (load-u32 out 0) 56) (!= (load-u64 out 8) 0)
-          (!= (load-u64 out 24) 0) (!= (load-u64 out 40) 0))
+  (if (< (len out) (sizeof AmmMeta)) (return 0))
+  (if (or (!= (field-get AmmMeta struct_size out 0) (sizeof AmmMeta)) (!= (field-get AmmMeta icc_data out 0) 0)
+          (!= (field-get AmmMeta exif_data out 0) 0) (!= (field-get AmmMeta xmp_data out 0) 0))
     (return 0))
   (return 1))
 
@@ -123,32 +134,27 @@
   (if (or (= max_w 0) (= max_h 0) (u> max_w 65535) (u> max_h 65535)) (return 0))
   (return 1))
 
-;; Return 1 iff single-pass AmmAllocCtx can accept a host allocation of nbytes (0..256 MiB, buf==NULL).
-(def amm_s_host_alloc_ok ((ctx (slice u8)) (nbytes i64)) -> i64
-  (if (or (< (len ctx) 16) (< nbytes 0) (u> nbytes 268435456)) (return 0))
-  (if (!= (load-u64 ctx 0) 0) (return 0))
-  (return 1))
+;; Return 1 iff slot of an allocator context is empty and can take nbytes, at most 256 MiB. AmmAllocCtx has slot 0 and may be empty. AmmMetaAllocCtx has slots 0..2, which are never empty.
+(def amm_s_host_alloc_ok ((own (slice u8)) (slot i64) (nbytes i64)) -> i64
+  (let ((meta i64 (if (= (len own) (sizeof AmmMetaAllocCtx)) 1 0)))
+    (if (or (slice-null? own) (and (= meta 0) (!= (len own) (sizeof AmmAllocCtx)))) (return 0))
+    (if (or (< slot 0) (> slot (shl meta 1)) (< nbytes meta) (u> nbytes 268435456)) (return 0))
+    (return (if (= (load-u64 own (shl slot 3)) 0) 1 0))))
 
-;; Return 1 iff 3-slot AmmMetaAllocCtx can accept slot (0..2) allocation of nbytes (1..256 MiB, slot empty).
-(def amm_s_host_alloc_meta_ok ((ctx (slice u8)) (slot i64) (nbytes i64)) -> i64
-  (if (or (< (len ctx) 48) (< slot 0) (>= slot 3) (<= nbytes 0) (u> nbytes 268435456)) (return 0))
-  (if (!= (load-u64 ctx (shl slot 3)) 0) (return 0))
-  (return 1))
-
-;; Return 1 iff AmmAllocCtx matches meta_wire[20..24) output byte length and has non-NULL buf.
-(def amm_s_out_contract_ok ((ctx (slice u8)) (meta_wire (slice u8))) -> i64
-  (if (or (< (len ctx) 16) (< (len meta_wire) 24)) (return 0))
-  (if (or (= (load-u64 ctx 0) 0) (!= (load-u32 meta_wire 20) (load-u64 ctx 8))) (return 0))
+;; Return 1 iff the AmmAllocCtx buffer is non-NULL and matches the meta_wire[20..24) output byte length.
+(def amm_s_out_contract_ok ((own (slice u8)) (meta_wire (slice u8))) -> i64
+  (if (or (< (len own) (sizeof AmmAllocCtx)) (< (len meta_wire) 24)) (return 0))
+  (if (or (= (field-get AmmAllocCtx buf own 0) 0) (!= (load-u32 meta_wire 20) (field-get AmmAllocCtx len own 0))) (return 0))
   (return 1))
 
 ;; Return 1 iff all 3 slots of AmmMetaAllocCtx match meta_lens_wire[0..12) expected lengths.
 (def amm_s_check_meta_contract ((mctx (slice u8)) (lens_wire (slice u8))) -> i64
-  (if (or (< (len mctx) 48) (< (len lens_wire) 16)) (return 0))
+  (if (or (< (len mctx) (sizeof AmmMetaAllocCtx)) (< (len lens_wire) 16)) (return 0))
   (let ((i i64 0))
     (while (< i 3)
       (let ((exp i64 (load-u32 lens_wire (shl i 2)))
             (bp i64 (load-u64 mctx (shl i 3)))
-            (bl i64 (load-u64 mctx (+ 24 (shl i 3)))))
+            (bl i64 (load-u64 mctx (+ (offsetof AmmMetaAllocCtx len0) (shl i 3)))))
         (if (> exp 0)
           (if (or (= bp 0) (!= bl exp)) (return 0))
           (if (!= bp 0) (return 0))))
@@ -157,36 +163,36 @@
 
 ;; Unpack meta_wire[24] into AmmImage fields (width..orientation_applied); preserves struct_size/data/len.
 (def amm_s_unpack_image_meta ((meta_wire (slice u8)) (out (slice u8 mut)) (has_orient i64)) -> i64
-  (if (or (< (len meta_wire) 24) (< (len out) 48)) (return 0))
+  (if (or (< (len meta_wire) 24) (< (len out) (sizeof AmmImage))) (return 0))
   (let ((ori_word i64 (load-u32 meta_wire 16)))
-    (put-u32! out 24 (load-u32 meta_wire 0))
-    (put-u32! out 28 (load-u32 meta_wire 4))
-    (put! out 32 (bit-and (load-u32 meta_wire 8) 255))
-    (put-u32! out 36 (load-u32 meta_wire 12))
-    (put! out 40 (if (!= has_orient 0) (bit-and ori_word 255) 1))
-    (put! out 41 (if (!= has_orient 0) (bit-and (shr ori_word 8) 255) 0))
+    (field-put! AmmImage width out 0 (load-u32 meta_wire 0))
+    (field-put! AmmImage height out 0 (load-u32 meta_wire 4))
+    (field-put! AmmImage channels out 0 (bit-and (load-u32 meta_wire 8) 255))
+    (field-put! AmmImage pixel_format out 0 (load-u32 meta_wire 12))
+    (field-put! AmmImage orientation out 0 (if (!= has_orient 0) (bit-and ori_word 255) 1))
+    (field-put! AmmImage orientation_applied out 0 (if (!= has_orient 0) (bit-and (shr ori_word 8) 255) 0))
     (return 1)))
 
 ;; Unpack probe_wire[32] into AmmProbe fields (format..orientation); preserves struct_size.
 (def amm_s_unpack_probe ((probe_wire (slice u8)) (out (slice u8 mut))) -> i64
-  (if (or (< (len probe_wire) 32) (< (len out) 24)) (return 0))
-  (put-u32! out 4 (load-u32 probe_wire 0))
-  (put-u32! out 8 (load-u32 probe_wire 4))
-  (put-u32! out 12 (load-u32 probe_wire 8))
-  (put! out 16 (bit-and (load-u32 probe_wire 12) 255))
-  (put! out 17 (bit-and (load-u32 probe_wire 16) 255))
-  (put! out 18 (bit-and (load-u32 probe_wire 20) 255))
-  (put! out 19 (bit-and (load-u32 probe_wire 24) 255))
-  (put! out 20 (bit-and (load-u32 probe_wire 28) 255))
+  (if (or (< (len probe_wire) 32) (< (len out) (sizeof AmmProbe))) (return 0))
+  (field-put! AmmProbe format out 0 (load-u32 probe_wire 0))
+  (field-put! AmmProbe width out 0 (load-u32 probe_wire 4))
+  (field-put! AmmProbe height out 0 (load-u32 probe_wire 8))
+  (field-put! AmmProbe channels out 0 (bit-and (load-u32 probe_wire 12) 255))
+  (field-put! AmmProbe bit_depth out 0 (bit-and (load-u32 probe_wire 16) 255))
+  (field-put! AmmProbe interlaced out 0 (bit-and (load-u32 probe_wire 20) 255))
+  (field-put! AmmProbe progressive out 0 (bit-and (load-u32 probe_wire 24) 255))
+  (field-put! AmmProbe orientation out 0 (bit-and (load-u32 probe_wire 28) 255))
   (return 1))
 
 ;; Verify 3-slot meta contract and unpack AmmMetaAllocCtx + meta_lens_wire[16] into AmmMeta.
 (def amm_s_unpack_meta ((mctx (slice u8)) (lens_wire (slice u8)) (out (slice u8 mut))) -> i64
-  (if (or (< (len out) 56) (= (call-leaf amm_s_check_meta_contract mctx lens_wire) 0)) (return 0))
+  (if (or (< (len out) (sizeof AmmMeta)) (= (call-leaf amm_s_check_meta_contract mctx lens_wire) 0)) (return 0))
   (let ((i i64 0))
     (while (< i 3)
-      (put-u64! out (+ 8 (shl i 4)) (load-u64 mctx (shl i 3)))
-      (put-u64! out (+ 16 (shl i 4)) (load-u32 lens_wire (shl i 2)))
+      (put-u64! out (+ (offsetof AmmMeta icc_data) (shl i 4)) (load-u64 mctx (shl i 3)))
+      (put-u64! out (+ (offsetof AmmMeta icc_len) (shl i 4)) (load-u32 lens_wire (shl i 2)))
       (set! i (+ i 1)))
     (return 1)))
 
@@ -292,21 +298,67 @@
   (if (and (< raw_rc 0) (>= raw_rc -9)) (return (- 0 raw_rc)))
   (return -1))
 
-;; Decide worker submit state-machine step: 0=dispatch, 1=wait, 2=spawn, -8=trapped, -9=shutdown.
-(def amm_s_submit_action ((lc i64) (trapped i64) (slot_busy i64)) -> i64
-  (if (!= trapped 0) (return -8))
-  (if (>= lc 3) (return -9))
-  (if (= lc 0) (return 2))
-  (if (or (= lc 1) (!= slot_busy 0)) (return 1))
-  (return 0))
+;; Pure worker lifecycle. amm_core.c calls amm_s_step with its mutex held, stores the new state, performs the named effects and feeds back the next event.
+;; State bits: 0-2 phase (0 new, 1 starting, 2 running, 3 draining, 4 stopped), 8 trapped, 16 startup finished, 32 startup succeeded, 64 slot taken, 128 command or stop signal pending, 256 command done.
+;; Effect bits: 16-19 wake the condition variables idle, stopped, command and done; 20-23 operation (0 return, 1-4 wait on that variable, 5 spawn, 6 join); 24-27 the event that continues after it; 32 up the result code, which amm_s_outcome describes.
+;; Caller events: 1 submit, 2 await the command, 3 shut down, 10 spawn failed, 11 spawned, 12 drain, 13 worker joined, 14 failed worker joined. Worker events: 4 take a command, 5 done, 6 trapped, 7 startup failed, 8 started, 9 latch a trap.
 
-;; Decide worker shutdown state-machine step: 0=init->shutdown, 1=wait starting, 2=wait draining, 3=finish, 4=drain+stop.
-(def amm_s_shutdown_action ((lc i64)) -> i64
-  (if (= lc 1) (return 1))
-  (if (= lc 0) (return 0))
-  (if (= lc 3) (return 2))
-  (if (= lc 4) (return 3))
-  (return 4))
+;; Stop for good and wake every waiter with a result: 0 clean, 1 trapped, 3 and 4 failed startups.
+(def- amm_s_stopped ((state i64) (code i64)) -> i64
+  (return (bit-or (bit-or (bit-and state 504) (+ 4 (shl 3 16))) (shl code 32))))
+
+;; Take the free slot for the calling submitter and wake the worker.
+(def- amm_s_dispatch ((state i64)) -> i64
+  (return (bit-or state (+ 192 (shl 4 16)))))
+
+;; Once draining, wait for the running command, then signal the worker to stop and join it.
+(def- amm_s_drain ((state i64)) -> i64
+  (if (!= (bit-and state 64) 0) (return (bit-or state (+ (shl 1 20) (shl 12 24)))))
+  (return (bit-or state (+ (+ 128 (shl 4 16)) (+ (shl 6 20) (shl 13 24))))))
+
+;; Take result 1 stops the worker: only a drained shutdown signals without a taken slot.
+(def- amm_s_worker_step ((state i64) (event i64)) -> i64
+  (if (= event 4)
+    (progn
+      (if (= (bit-and state 128) 0) (return (bit-or state (+ (shl 3 20) (shl 4 24)))))
+      (return (bit-or (bit-and state 383) (if (= (bit-and state 64) 0) (shl 1 32) 0)))))
+  (if (= event 5) (return (bit-or state (+ 256 (shl 8 16)))))
+  (if (= event 6) (return (bit-or state (+ 264 (shl 8 16)))))
+  (if (= event 7) (return (bit-or state (+ 16 (shl 1 16)))))
+  (if (= event 8) (return (bit-or state (+ 48 (shl 1 16)))))
+  (return (bit-or state (+ 8 (shl 1 16)))))
+
+;; Decide one lifecycle event. Every branch either finishes the event or names the one operation it blocks on.
+(def amm_s_step ((state i64) (event i64)) -> i64
+  (let ((phase i64 (bit-and state 7)) (trapped i64 (bit-and (shr state 3) 1)))
+    (if (= event 1)
+      (progn
+        (if (!= trapped 0) (return (bit-or state (shl 1 32))))
+        (if (>= phase 3) (return (bit-or state (shl 2 32))))
+        (if (= phase 0) (return (+ 1 (+ (shl 5 20) (shl 11 24)))))
+        (if (or (= phase 1) (!= (bit-and state 64) 0)) (return (bit-or state (+ (shl 1 20) (shl 1 24)))))
+        (return (call-leaf amm_s_dispatch state))))
+    (if (= event 2)
+      (progn
+        (if (= (bit-and state 256) 0) (return (bit-or state (+ (shl 4 20) (shl 2 24)))))
+        (return (bit-or (bit-and state 191) (shl 1 16)))))
+    (if (and (>= event 4) (<= event 9)) (return (call-leaf amm_s_worker_step state event)))
+    (if (= event 3)
+      (progn
+        (if (= phase 0) (return (call-leaf amm_s_stopped state trapped)))
+        (if (= phase 1) (return (bit-or state (+ (shl 1 20) (shl 3 24)))))
+        (if (= phase 2) (return (call-leaf amm_s_drain (bit-or state (+ 1 (shl 1 16))))))
+        (if (= phase 3) (return (bit-or state (+ (shl 2 20) (shl 3 24)))))
+        (return (bit-or state (shl trapped 32)))))
+    (if (= event 11)
+      (progn
+        (if (= (bit-and state 16) 0) (return (bit-or state (+ (shl 1 20) (shl 11 24)))))
+        (if (= (bit-and state 32) 0) (return (bit-or state (+ (shl 6 20) (shl 14 24)))))
+        (return (call-leaf amm_s_dispatch (+ state (+ 1 (shl 1 16)))))))
+    (if (= event 10) (return (call-leaf amm_s_stopped (bit-or state 8) 3)))
+    (if (= event 14) (return (call-leaf amm_s_stopped (bit-or state 8) 4)))
+    (if (= event 12) (return (call-leaf amm_s_drain state)))
+    (return (call-leaf amm_s_stopped state trapped))))
 
 ;; Validate simple 1-input/1-output op (exif/probe/extract_meta): 0=OK, 1=overlap, 2=invalid span, 3=exceeds cap.
 (def amm_s_validate_simple_op ((in_addr i64) (in_len i64) (out_addr i64) (out_sz i64) (eff_cap i64)) -> i64
@@ -359,6 +411,12 @@
 1amm: overlapping exif arguments
 1amm: invalid input span
 3amm: input exceeds 64 MiB exif_orientation limit")
+(const-bytes AMM_RUNTIME_ERRORS
+  "8amm: runtime is trapped
+9amm: runtime is shut down
+8amm: worker spawn failed
+8amm: alien_lib_init failed
+8amm: runtime trap")
 (const-bytes AMM_OUTPUT_ERRORS
   "8amm: internal image output length mismatch
 8amm: internal encode output length mismatch
@@ -382,47 +440,31 @@
           (put! err n 0)))
       (return code))))
 
-;; Isolate the preflight table from calls that inspect caller-provided records.
-(def- amm_s_gate_error ((err (slice u8 mut)) (index i64)) -> i64
-  (return (call-leaf amm_s_reject err AMM_GATE_ERRORS index)))
-
 ;; Only decode, region and thumbnail share the AmmImage output contract.
 (def- amm_s_is_image ((kind i64)) -> i64
   (return (if (or (= kind 2) (= kind 7) (= kind 9)) 1 0)))
 
-;; Check output ownership and disabled profiles before reading even the limits size word. In particular, an overlapping image must reject without touching inaccessible limits.
-(def amm_s_gate ((kind i64) (profile i64) (args (ptr i64)) (out (slice u8)) (lim (ptr u32)) (err (slice u8 mut))) -> i64
-  (if (ptr-null? args) (return -1))
+;; Check output ownership and disabled profiles before reading even the limits size word. In particular, an overlapping image must reject without touching inaccessible limits. Return 0 or an AMM_GATE_ERRORS row.
+(def- amm_s_gate ((kind i64) (profile i64) (args (ptr i64)) (out (slice u8))) -> i64
   (if (!= (call-leaf amm_s_is_image kind) 0)
     (progn
-      (if (or (slice-null? out) (= (call-leaf amm_s_image_out_valid out) 0))
-        (return (call-leaf amm_s_gate_error err 1)))
-      (if (and (= kind 7) (< profile 1))
-        (return (call-leaf amm_s_gate_error err 2)))
+      (if (or (slice-null? out) (= (call-leaf amm_s_image_out_valid out) 0)) (return 1))
+      (if (and (= kind 7) (< profile 1)) (return 2))
       (if (= kind 9)
         (progn
-          (if (< profile 1)
-            (return (call-leaf amm_s_gate_error err 3)))
-          (if (= (call-leaf amm_s_check_thumb_dims (ptr-load-i64 args 4) (ptr-load-i64 args 5)) 0)
-            (return (call-leaf amm_s_gate_error err 4)))))
-      (if (!= (call-leaf amm_s_spans_overlap (ptr-load-i64 args 0) (ptr-load-i64 args 1) (ptr-load-i64 args 3) 48) 0)
-        (return (call-leaf amm_s_gate_error err 5)))
-      (return (call-leaf amm_s_lim_span lim))))
-  (if (= kind 3) (return (call-leaf amm_s_lim_span lim)))
-  (if (and (= kind 1) (slice-null? out))
-    (return (call-leaf amm_s_gate_error err 6)))
-  (if (and (= kind 4) (< profile 1))
-    (return (call-leaf amm_s_gate_error err 7)))
+          (if (< profile 1) (return 3))
+          (if (= (call-leaf amm_s_check_thumb_dims (ptr-load-i64 args 4) (ptr-load-i64 args 5)) 0) (return 4))))
+      (return (if (!= (call-leaf amm_s_spans_overlap (ptr-load-i64 args 0) (ptr-load-i64 args 1) (ptr-load-i64 args 3) 48) 0) 5 0))))
+  (if (and (= kind 1) (slice-null? out)) (return 6))
+  (if (and (= kind 4) (< profile 1)) (return 7))
   (if (= kind 6)
     (progn
-      (if (or (slice-null? out) (= (call-leaf amm_s_probe_out_valid out) 0))
-        (return (call-leaf amm_s_gate_error err 8)))
-      (if (< profile 1) (return (call-leaf amm_s_gate_error err 9)))))
+      (if (or (slice-null? out) (= (call-leaf amm_s_probe_out_valid out) 0)) (return 8))
+      (if (< profile 1) (return 9))))
   (if (= kind 8)
     (progn
-      (if (or (slice-null? out) (= (call-leaf amm_s_meta_out_valid out) 0))
-        (return (call-leaf amm_s_gate_error err 10)))
-      (if (< profile 1) (return (call-leaf amm_s_gate_error err 11)))))
+      (if (or (slice-null? out) (= (call-leaf amm_s_meta_out_valid out) 0)) (return 10))
+      (if (< profile 1) (return 11))))
   (return 0))
 
 ;; Map encode validation indices to the frozen public codes, clearing only disjoint output slots.
@@ -449,14 +491,9 @@
 (def- amm_s_simple_error ((err (slice u8 mut)) (kind i64) (v i64)) -> i64
   (return (call-leaf amm_s_reject err AMM_SIMPLE_ERRORS (if (= kind 1) (+ 3 v) v))))
 
-;; Keep the address of the output diagnostics local to the cold path, never live across a call.
-(def- amm_s_output_error ((err (slice u8 mut)) (v i64)) -> i64
-  (return (call-leaf amm_s_reject err AMM_OUTPUT_ERRORS v)))
-
 ;; After gate succeeds, validate the command-specific argument vector and prepare disjoint outputs. Return negative AmmError or the required camera extent (zero for other commands).
-(def amm_s_admit ((kind i64) (args (ptr i64)) (lim (slice u8)) (wire (slice u8 mut))
-                  (out (slice u8 mut)) (olen (slice u8 mut)) (err (slice u8 mut))) -> i64
-  (if (ptr-null? args) (return -1))
+(def- amm_s_admit ((kind i64) (args (ptr i64)) (lim (slice u8)) (wire (slice u8 mut))
+                   (out (slice u8 mut)) (olen (slice u8 mut)) (err (slice u8 mut))) -> i64
   (if (!= (call-leaf amm_s_is_image kind) 0)
     (return (call-leaf amm_s_image_status kind (call-leaf amm_s_validate_image_op args lim wire) out err)))
   (if (= kind 3)
@@ -468,35 +505,55 @@
     (if (= v 0) (return 0))
     (return (call-leaf amm_s_simple_error err kind v))))
 
-;; Validate native results on the worker before waking callers. Only -1 latches a trap, not native -8.
-(def amm_s_result ((kind i64) (raw i64) (ctx (slice u8)) (wire (slice u8))) -> i64
+;; Check one public call and pack its limits before it can reach the worker. Return the camera output extent (zero for other commands) or a negative AmmError with its text in err.
+(def amm_s_prepare ((kind i64) (profile i64) (args (ptr i64)) (lim (slice u8)) (wire (slice u8 mut))
+                    (out (slice u8 mut)) (olen (slice u8 mut)) (err (slice u8 mut))) -> i64
+  (let ((row i64 (call-leaf amm_s_gate kind profile args out)))
+    (if (!= row 0) (return (call-leaf amm_s_reject err AMM_GATE_ERRORS row)))
+    (slice-sub readable lim 0 (call-leaf amm_s_lim_span lim))
+    (return (call-leaf amm_s_admit kind args readable wire out olen err))))
+
+;; Validate a native result on the worker before waking its caller. Return an AmmError, or -1 for a trap whose text amm_s_trap_text supplies. A native -8 is not a trap.
+(def amm_s_result ((kind i64) (raw i64) (own (slice u8)) (wire (slice u8))) -> i64
   (if (= kind 1) (return (call-leaf amm_s_classify_raw_rc raw (if (and (>= raw 1) (<= raw 8)) 1 0))))
   (if (!= raw 1) (return (call-leaf amm_s_classify_raw_rc raw 0)))
   (if (or (= kind 4) (= kind 6)) (return 0))
-  (if (= kind 8) (return (call-leaf amm_s_classify_raw_rc raw (call-leaf amm_s_check_meta_contract ctx wire))))
-  (return (call-leaf amm_s_classify_raw_rc raw (call-leaf amm_s_out_contract_ok ctx wire))))
+  (if (= kind 8) (return (call-leaf amm_s_classify_raw_rc raw (call-leaf amm_s_check_meta_contract own wire))))
+  (return (call-leaf amm_s_classify_raw_rc raw (call-leaf amm_s_out_contract_ok own wire))))
+
+;; Turn an amm_s_step result code into an AmmError with its text in err.
+(def amm_s_outcome ((code i64) (err (slice u8 mut))) -> i64
+  (if (= code 0) (progn (put! err 0 0) (return 0)))
+  (return (- 0 (call-leaf amm_s_reject err AMM_RUNTIME_ERRORS code))))
+
+;; Describe a runtime trap with the runtime's own message, or a fixed one when it has none. Return AMM_ERR_TRAPPED.
+(def amm_s_trap_text ((err (slice u8 mut)) (msg (ptr u8))) -> i64
+  (if (= (call-leaf amm_s_copy_cstr err msg) 0) (call-leaf amm_s_outcome 5 err))
+  (return 8))
 
 ;; Publish ownership on the submitting thread, rechecking lengths before transferring any pointers. Failed submissions reset image, probe and metadata records; negative status requires host cleanup.
-(def amm_s_publish ((kind i64) (rc i64) (raw i64) (ctx (slice u8)) (wire (slice u8))
+(def amm_s_publish ((kind i64) (rc i64) (raw i64) (own (slice u8)) (wire (slice u8))
                     (out (slice u8 mut)) (olen (slice u8 mut)) (err (slice u8 mut))) -> i64
   (if (= kind 4) (return rc))
   (if (= kind 1) (progn (if (= rc 0) (put! out 0 raw)) (return rc)))
   (if (!= rc 0) (progn (if (!= kind 3) (call-leaf amm_s_zero_struct out)) (return rc)))
   (if (= kind 6) (progn (call-leaf amm_s_unpack_probe wire out) (return 0)))
-  (if (= kind 8)
+  (if (= (if (= kind 8) (call-leaf amm_s_unpack_meta own wire out) (call-leaf amm_s_out_contract_ok own wire)) 0)
     (progn
-      (if (!= (call-leaf amm_s_unpack_meta ctx wire out) 0) (return 0))
-      (call-leaf amm_s_zero_struct out)
-      (return (call-leaf amm_s_output_error err 3))))
-  (if (= (call-leaf amm_s_out_contract_ok ctx wire) 0)
-    (progn
-      (if (= kind 3) (return (call-leaf amm_s_output_error err 2)))
-      (call-leaf amm_s_zero_struct out)
-      (return (call-leaf amm_s_output_error err 1))))
+      (if (!= kind 3) (call-leaf amm_s_zero_struct out))
+      (return
+        (call-leaf amm_s_reject
+          err
+          AMM_OUTPUT_ERRORS
+          (cond
+            ((= kind 8) 3)
+            ((= kind 3) 2)
+            (t 1))))))
+  (if (= kind 8) (return 0))
   (if (= kind 3)
-    (progn (put-u64! out 0 (load-u64 ctx 0)) (put-u64! olen 0 (load-u64 ctx 8)) (return 0)))
-  (put-u64! out 8 (load-u64 ctx 0))
-  (put-u64! out 16 (load-u64 ctx 8))
+    (progn (put-u64! out 0 (field-get AmmAllocCtx buf own 0)) (put-u64! olen 0 (field-get AmmAllocCtx len own 0)) (return 0)))
+  (field-put! AmmImage data out 0 (field-get AmmAllocCtx buf own 0))
+  (field-put! AmmImage len out 0 (field-get AmmAllocCtx len own 0))
   (call-leaf amm_s_unpack_image_meta wire out (if (= kind 7) 0 1))
   (return 0))
 
@@ -657,35 +714,35 @@
 
 ;; Pack 6 LE i32 values into out_meta[24]; returns 0 when an AmmImage field does not fit a jint.
 (def- amm_s_jni_pack_image ((img (slice u8)) (out_meta (slice u8 mut))) -> i64
-  (let ((w i64 (load-u32 img 24)) (h i64 (load-u32 img 28)) (pf i64 (load-u32 img 36)))
+  (let ((w i64 (field-get AmmImage width img 0)) (h i64 (field-get AmmImage height img 0)) (pf i64 (field-get AmmImage pixel_format img 0)))
     (if (or (u> w 2147483647) (u> h 2147483647) (u> pf 2147483647)) (return 0))
     (put-u32! out_meta 0 w)
     (put-u32! out_meta 4 h)
-    (put-u32! out_meta 8 (at img 32))
+    (put-u32! out_meta 8 (field-get AmmImage channels img 0))
     (put-u32! out_meta 12 pf)
-    (put-u32! out_meta 16 (at img 40))
-    (put-u32! out_meta 20 (at img 41))
+    (put-u32! out_meta 16 (field-get AmmImage orientation img 0))
+    (put-u32! out_meta 20 (field-get AmmImage orientation_applied img 0))
     (return 1)))
 
 ;; Pack 8 LE i32 values into out_probe[32]; returns 0 when an AmmProbe field does not fit a jint.
 (def- amm_s_jni_pack_probe ((pr (slice u8)) (out_probe (slice u8 mut))) -> i64
-  (let ((fmt i64 (load-u32 pr 4)) (w i64 (load-u32 pr 8)) (h i64 (load-u32 pr 12)))
+  (let ((fmt i64 (field-get AmmProbe format pr 0)) (w i64 (field-get AmmProbe width pr 0)) (h i64 (field-get AmmProbe height pr 0)))
     (if (or (u> fmt 2147483647) (u> w 2147483647) (u> h 2147483647)) (return 0))
     (put-u32! out_probe 0 fmt)
     (put-u32! out_probe 4 w)
     (put-u32! out_probe 8 h)
-    (put-u32! out_probe 12 (at pr 16))
-    (put-u32! out_probe 16 (at pr 17))
-    (put-u32! out_probe 20 (at pr 18))
-    (put-u32! out_probe 24 (at pr 19))
-    (put-u32! out_probe 28 (at pr 20))
+    (put-u32! out_probe 12 (field-get AmmProbe channels pr 0))
+    (put-u32! out_probe 16 (field-get AmmProbe bit_depth pr 0))
+    (put-u32! out_probe 20 (field-get AmmProbe interlaced pr 0))
+    (put-u32! out_probe 24 (field-get AmmProbe progressive pr 0))
+    (put-u32! out_probe 28 (field-get AmmProbe orientation pr 0))
     (return 1)))
 
 ;; Convert an AmmProbe (kind 6) or AmmImage record to the jint fields Java reads. The record must have exactly its ABI size. Returns 0 or a negative AmmError with its text in err.
 (def amm_s_jni_pack ((kind i64) (rec (slice u8)) (fields (slice u8 mut)) (err (slice u8 mut))) -> i64
   (if (= kind 6)
     (progn
-      (if (or (!= (len rec) 24) (< (len fields) 32)) (return -1))
+      (if (or (!= (len rec) (sizeof AmmProbe)) (< (len fields) 32)) (return -1))
       (return (if (!= (call-leaf amm_s_jni_pack_probe rec fields) 0) 0 (call-leaf amm_s_jni_error err 10)))))
-  (if (or (!= (len rec) 48) (< (len fields) 24)) (return -1))
+  (if (or (!= (len rec) (sizeof AmmImage)) (< (len fields) 24)) (return -1))
   (return (if (!= (call-leaf amm_s_jni_pack_image rec fields) 0) 0 (call-leaf amm_s_jni_error err 9))))
