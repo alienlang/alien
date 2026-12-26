@@ -957,7 +957,7 @@ AlienTouch is organized into four contract-first layers verified end-to-end by `
   - On iOS, ProMotion `CADisplayLink` calls the host through a weak
     [`AMUIKitCallbackProxy`](../ext/touch/ios/AMUIKitHost.m) to avoid retain cycles. It stops when physics settles.
   - Android uses JNI (`AlienTouchHost.tickPhysics`).
-  - Wasm32 uses `AlienWebPhysics` (exact `12,704 B` stack witness, live on `/playground/`).
+  - Wasm32 uses `AlienWebPhysics` (worst-case stack audited at build time against a `196,608 B` limit, live on `/playground/`).
 - **Layout Engine v2 & 5-Backend Parity (`ext/touch/core/am_layout_v2.{h,c}`, `lib/touch/layout_v2.aln`, `lib/touch/fe.aln`, `lib/touch/fe_emit.aln`)**:
   - Freestanding 0-malloc 0-libc `O(log N)` Fenwick variable-height `LazyList` (`AmVarList`: `am_varlist_set_height_anchored`, `am_varlist_window_checked`) with scroll-anchor stability.
     The C file checks handles and ranges. The tree, window and scroll kernels are Typed Alien-S in

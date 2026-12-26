@@ -135,6 +135,8 @@
           (b/s-call "_i1" (list "ex" "am_wasm_init") (list (b/r "prof") 4294967295 (b/r "tier")))
           (b/s-call "_i2" (list "ex" "am_wasm_register_aot") nil)
           (b/s-if (b/jor (list (b/jne (b/r "_i1") 0) (b/jne (b/r "_i2") 0))) (list (b/s-throw "aot init" "")))
+          (b/s-call "_i3" (list "ex" "am_wasm_register_aot") nil)
+          (b/s-if (b/jne (b/r "_i3") -21) (list (b/s-throw "second register_aot must be busy" "")))
           (b/s-call "_ev1" "vpEv" (list (b/r "ex"))) (b/s-call "p1" "stepRaw" (list (b/r "ex") (b/r "mem") (b/r "_ev1")))
           (b/s-if (b/jand (list (b/rp (list "p1" "patch")) (b/r "hookMode"))) (list (b/s-mut "armed" (b/jt))))
           (b/s-let "p2" (b/jn))
@@ -154,6 +156,68 @@
         (b/jmap (list (cons "valid" (b/r "valid")) (cons "uninitRc" (b/r "uninitRc")) (cons "first" (b/r "first"))
                       (cons "second" (b/r "second")) (cons "fired" (b/r "fired")) (cons "constCalls" (b/r "constCalls"))))))))
 
+  ;; Register a stub app once per (vec off len cap render-row) meta reply; `regs` collects each status with the
+  ;; bytecode buffer's address and capacity, which an AOT core does not have.
+  (def- registration-steps () -> (list any)
+    (let ((zero (b/jfn nil nil 0)))
+      (list
+        (b/s-let "regs" (b/jvec)) (b/s-let "metaRow" (b/jn))
+        (b/s-wasm-inst "_ri" (b/r "coreBytes") (b/jmap (list (cons "app" (b/jmap (list
+          (cons "init" zero) (cons "update" zero) (cons "view" zero) (cons "render_row" zero)
+          (cons "meta" (b/jfn (list "w") nil (b/bi (b/rp (list "metaRow" (b/r "w"))))))))))))
+        (b/s-let "rx" (b/rp (list "_ri" "exports")))
+        (b/s-each "_row" (b/jraw (vec (vec 0 0 0 0 0) (vec 65537 0 0 0 0) (vec 65536 1 0 0 0) (vec 0 65537 0 0 0)
+                                      (vec 0 0 0 4294967296 0) (vec 0 0 0 0 2))) (list
+          (b/s-mut "metaRow" (b/r "_row"))
+          (b/s-call0 (list "rx" "am_wasm_init") (list 2 63 0))
+          (b/s-call "_rc" (list "rx" "am_wasm_register_aot") nil)
+          (b/s-call "_p" (list "rx" "am_wasm_buf_ptr") (list 0)) (b/s-call "_c" (list "rx" "am_wasm_buf_cap") (list 0))
+          (b/s-push "regs" (b/jcat (list (b/r "_rc") "," (b/r "_p") "," (b/r "_c"))))
+          (b/s-call0 (list "rx" "am_wasm_destroy") nil))))))
+
+  ;; Call commit and abort from inside the imports of a real app whose rows are also rendered during a measure round.
+  ;; `cbs` collects each distinct `import/turn-state call status record`, where the record is `kept` or its 32 bytes.
+  (def- callback-steps ((app-path str)) -> (list any)
+    (let ((call (lambda ((op str) (args (list any))) -> (list any)
+                  (list (b/s-call "_b" "cbRec" nil) (b/s-call "_rc" (list "cbx" (cat "am_wasm_" op)) args)
+                        (b/s-call "_a" "cbRec" nil)
+                        (b/s-set "cbs" (b/jcat (list (b/r "nm") "/" (b/r "_st") " " op " " (b/r "_rc") " "
+                                                     (b/jcond (b/jeq (b/r "_a") (b/r "_b")) "kept" (b/r "_a")))) 1))))
+          (hook (lambda ((nm str) (ps (list str))) -> any
+                  (cons nm (b/jfn ps (list (b/s-call0 "cbProbe" (list nm))
+                                           (b/s-call "_r" (list "cba" nm) (map-refs ps nil))) (b/r "_r"))))))
+      (list
+        (b/s-read "cbApp" app-path "bin") (b/s-let "cbx" (b/jn)) (b/s-let "cba" (b/jn)) (b/s-let "cbs" (b/jmap nil))
+        (b/s-let "cbTok" (b/bi 1))
+        (b/s-let "cbRec" (b/jfn nil (list (b/s-call "_p" (list "cbx" "am_wasm_out_ptr") nil)
+          (b/s-new "_u" "Uint8Array" (list (b/rp (list "cbx" "memory" "buffer")) (b/r "_p") 32))) (b/hexof (b/r "_u"))))
+        (b/s-let "cbProbe" (b/jfn (list "nm") (append (list (b/s-call "_st" (list "cbx" "am_wasm_turn_state") nil))
+          (append (funcall call "commit" (list (b/bi 0))) (append (funcall call "abort" (list (b/bi 0) 1))
+            (append (funcall call "commit" (list (b/r "cbTok"))) (funcall call "abort" (list (b/r "cbTok") 1)))))) (b/jundef)))
+        (b/s-wasm-inst "_cc" (b/r "coreBytes") (b/jmap (list (cons "app" (b/jmap (list
+          (funcall hook "init" (list "c" "o")) (funcall hook "update" (list "c" "s" "e" "o")) (funcall hook "view" (list "c" "s" "o"))
+          (funcall hook "render_row" (list "c" "s" "l" "i" "o"))
+          (cons "meta" (b/jfn (list "w") (list (b/s-call "_r" (list "cba" "meta") (list (b/r "w")))) (b/r "_r")))))))))
+        (b/s-mut "cbx" (b/rp (list "_cc" "exports")))
+        (b/s-call "_rb" (list "cbx" "am_wasm_rodata_base") nil) (b/s-call "_ab" (list "cbx" "am_wasm_argstack_base") nil)
+        (b/s-new "_rg" (list "WebAssembly" "Global") (list (b/jmap (list (cons "value" "i32") (cons "mutable" (b/jf)))) (b/r "_rb")))
+        (b/s-new "_sg" (list "WebAssembly" "Global") (list (b/jmap (list (cons "value" "i32") (cons "mutable" (b/jt)))) (b/r "_ab")))
+        (b/s-wasm-inst "_ca" (b/r "cbApp") (b/jmap (list (cons "env" (b/jspread (list (b/r "cbx")
+          (b/jmap (list (cons "rodata_base" (b/r "_rg")) (cons "aot_sp" (b/r "_sg"))))))))))
+        (b/s-mut "cba" (b/rp (list "_ca" "exports")))
+        ;; The token of a measure round reaches the callbacks through the reply that resumes it.
+        (b/s-let "cbHost" (b/jspread (list (b/r "cbx") (b/jmap (list (cons "am_wasm_provide_measures"
+          (b/jfn (list "t" "n") (list (b/s-mut "cbTok" (b/r "t"))
+            (b/s-call "_r" (list "cbx" "am_wasm_provide_measures") (list (b/r "t") (b/r "n")))) (b/r "_r"))))))))
+        (b/s-call0 (list "cbx" "am_wasm_init") (list 2 63 2)) (b/s-call "cbReg" (list "cbx" "am_wasm_register_aot") nil)
+        (b/s-call "_ev" "vpEv" (list (b/r "cbHost")))
+        (b/s-call "cbStep" "stepRaw" (list (b/r "cbHost") (b/rp (list "cbx" "memory")) (b/r "_ev")))
+        (b/s-let "cbLog" (b/jmap-arr (b/jentries (b/r "cbs")) "e" (b/rp (list "e" 0)))) (b/s-call0 (list "cbLog" "sort") nil))))
+
+  ;; References to a list of bound names.
+  (def- map-refs ((names (list str)) (acc (list any))) -> (list any)
+    (if (null names) (reverse acc) (map-refs (cdr names) (cons (b/r (car names)) acc))))
+
   ;; Build complete node_bridge steps for touch_wasm32_aot_test.aln.
   (def build-aot-steps ((art-dir str) (cmds-vec (vec any))) -> (list any) !fs-ro
     (let ((pic-path (sh/path-join art-dir "alienpic.aot.wasm")))
@@ -167,7 +231,7 @@
           (b/s-wasm-mod "_cm" (b/r "coreBytes"))
           (b/s-call "_ce" (list "WebAssembly" "Module" "exports") (list (b/r "_cm")))
           (b/s-let "coreExports" (b/jmap-arr (b/r "_ce") "e" (b/rp (list "e" "name")))))
-        (append (step-helpers)
+        (append (append (step-helpers) (append (registration-steps) (callback-steps (sh/path-join art-dir "pulse_feed.aot.wasm"))))
           (append (runner-helpers)
             (list
               (b/s-let "out" (b/jvec))
@@ -191,7 +255,8 @@
               (b/s-if (b/r "_pb") (list (b/s-mut "picGz9" (b/gz9-of (b/r "_pb")))))
               (b/s-outs (list
                 (cons "runtime" (b/jcat (list "Node " (b/r "NODE_VERSION"))))
-                (cons "coreValid" (b/r "coreValid")) (cons "coreExports" (b/r "coreExports"))
+                (cons "coreValid" (b/r "coreValid")) (cons "coreExports" (b/r "coreExports")) (cons "regs" (b/r "regs"))
+                (cons "cbReg" (b/r "cbReg")) (cons "cbStatus" (b/rp (list "cbStep" "status"))) (cons "cbLog" (b/r "cbLog"))
                 (cons "coreGz9" (b/gz9-of (b/r "coreBytes"))) (cons "picGz9" (b/r "picGz9"))
                 (cons "proto" (b/jmap (list
                   (cons "profLegacy" (b/rp (list "pr" "AM_PROFILE_LEGACY_V1"))) (cons "profUi" (b/rp (list "pr" "AM_PROFILE_UI_V1")))

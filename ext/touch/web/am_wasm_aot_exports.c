@@ -40,41 +40,19 @@ AM_WASM_EXPORT(am_wasm_rodata_cap) uint32_t am_wasm_rodata_cap(void) { return AM
 AM_WASM_EXPORT(am_wasm_argstack_base) uint32_t am_wasm_argstack_base(void) { return offset(g_aot_argstack); }
 
 AM_WASM_EXPORT(am_wasm_register_aot) int32_t am_wasm_register_aot(void) {
-    uint32_t st = am_wasm_turn_state();
-    if (st == AM_WASM_STATE_UNINIT) return AM_ERR_INVALID;
-    if (st != AM_WASM_STATE_IDLE_NO_CODE) return AM_ERR_BUSY;
-    out = (AmWasmOut){0};
+    int32_t rc = admit(AM_WASM_IN_LOAD, AM_ERR_BUSY, false);
+    if (rc != AM_OK) return rc;
     uint64_t off = am_aot_app_meta(0U), len = am_aot_app_meta(1U), cap = am_aot_app_meta(3U), rrow = am_aot_app_meta(4U);
-    if (off > AM_AOT_RODATA_BYTES || len > AM_AOT_RODATA_BYTES - off || cap > UINT32_MAX || rrow > 1U)
+    if (rrow > 1U || cap > UINT32_MAX || off > AM_AOT_RODATA_BYTES || len > AM_AOT_RODATA_BYTES - off)
         return finish(AM_ERR_INVALID);
-    am_memset(&g_aot_vt, 0, sizeof(g_aot_vt));
-    g_aot_vt.abi_version = 1U; g_aot_vt.cap_mask = (uint32_t)cap;
-    g_aot_vt.schema_desc = g_aot_rodata + (uint32_t)off; g_aot_vt.schema_desc_len = (uint32_t)len;
-    g_aot_vt.fn_render_row = rrow ? (int (*)(AmExecCtx *, AmVal, int64_t, int64_t, AmVal *))(uintptr_t)1U : NULL;
+    /* Every other field stays zero from start-up. */
+    g_aot_vt.cap_mask = (uint32_t)cap;
+    g_aot_vt.abi_version = 1U;
+    g_aot_vt.schema_desc = g_aot_rodata + (uint32_t)off;
+    g_aot_vt.schema_desc_len = (uint32_t)len;
+    g_aot_vt.fn_render_row = (int (*)(AmExecCtx *, AmVal, int64_t, int64_t, AmVal *))(uintptr_t)rrow; /* 0 or 1: a presence flag */
     return finish(am_app_register_aot(app, &g_aot_vt));
 }
 
-#define W_RT(ret, nm, sig, args) AM_WASM_EXPORT(am_rt_##nm) ret w_##nm sig { return am_rt_##nm args; }
-W_RT(int32_t, const_str_reserve, (AmExecCtx *c, uint32_t n, uint64_t b), (c, n, b))
-W_RT(AmVal, const_str, (AmExecCtx *c, uint32_t i, const uint8_t *p, uint32_t n, int *e), (c, i, p, n, e))
-W_RT(AmVal, str_cat, (AmExecCtx *c, AmVal a, AmVal b, int *e), (c, a, b, e))
-AM_WASM_EXPORT(am_rt_str_eq) int32_t w_str_eq(AmExecCtx *c, AmVal a, AmVal b, int *e) { return am_rt_str_eq(c, a, b, e) ? 1 : 0; }
-W_RT(AmVal, str_from_int, (AmExecCtx *c, int64_t v, int *e), (c, v, e))
-W_RT(int64_t, str_byte_len, (AmExecCtx *c, AmVal s, int *e), (c, s, e))
-W_RT(int64_t, str_codepoints, (AmExecCtx *c, AmVal s, int *e), (c, s, e))
-W_RT(AmVal, str_slice, (AmExecCtx *c, AmVal s, int64_t a, int64_t b, int *e), (c, s, a, b, e))
-W_RT(AmVal, mk_pair, (AmExecCtx *c, AmVal a, AmVal b, int *e), (c, a, b, e))
-W_RT(AmVal, car, (AmExecCtx *c, AmVal p, int *e), (c, p, e))
-W_RT(AmVal, cdr, (AmExecCtx *c, AmVal p, int *e), (c, p, e))
-W_RT(AmVal, mk_vec, (AmExecCtx *c, const AmVal *el, uint32_t n, int *e), (c, el, n, e))
-W_RT(AmVal, vec_get, (AmExecCtx *c, AmVal v, int64_t i, int *e), (c, v, i, e))
-W_RT(int64_t, vec_len, (AmExecCtx *c, AmVal v, int *e), (c, v, e))
-W_RT(AmVal, vec_set, (AmExecCtx *c, AmVal v, int64_t i, AmVal x, int *e), (c, v, i, x, e))
-W_RT(AmVal, vec_push, (AmExecCtx *c, AmVal v, AmVal x, int *e), (c, v, x, e))
-W_RT(AmVal, vec_slice, (AmExecCtx *c, AmVal v, int64_t a, int64_t b, int *e), (c, v, a, b, e))
-W_RT(AmVal, mk_struct, (AmExecCtx *c, uint32_t t, const AmVal *f, uint32_t n, int *e), (c, t, f, n, e))
-W_RT(AmVal, struct_get, (AmExecCtx *c, AmVal s, uint32_t i, int *e), (c, s, i, e))
-W_RT(uint32_t, struct_tag_of, (AmExecCtx *c, AmVal s, int *e), (c, s, e))
-W_RT(AmVal, mk_vnode, (AmExecCtx *c, const AmVal *a, uint32_t n, int *e), (c, a, n, e))
-W_RT(AmVal, mk_effect, (AmExecCtx *c, uint32_t k, AmVal p, int *e), (c, k, p, e))
-W_RT(AmVal, freeze, (AmExecCtx *c, AmVal v, int *e), (c, v, e))
+/* App modules pass the effect kind as i32; the core takes i64. */
+AM_WASM_EXPORT(am_rt_mk_effect) AmVal w_mk_effect(AmExecCtx *c, uint32_t k, AmVal p, int *e) { return am_rt_mk_effect(c, k, p, e); }
