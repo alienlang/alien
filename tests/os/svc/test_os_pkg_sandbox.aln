@@ -1,0 +1,279 @@
+;;; tests/os/svc/test_os_pkg_sandbox.aln -- Comprehensive headless test suite for
+;;; lib/os/svc_mods/pkg_sandbox.aln (os.pkg_sandbox).
+;;; Exercises manifest encode/parse/validate, Ed25519 signed install/upgrade/anti-rollback,
+;;; write-once StoreTrustPolicy, hybrid PQ pub-set digest & rotation codec, decoupled
+;;; PkgAuthPolicy capability grants/handles/revocation, quota leases, and AM-PKG-REG-V5 hashing.
+
+(import result :as res)
+(import crypto :as c)
+(import crypto_mldsa :as md)
+(import os.boot_codec :as bc)
+(import os.pkg_install :as opkg)
+(import os.pkg_sandbox :as pkg)
+
+;; Abort test suite immediately on assertion failure.
+(def- need ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "test_os_pkg_sandbox FAIL: " msg))))
+
+;; Build a real Ed25519 + ML-DSA-65 TrustKey from a 32-byte deterministic seed and role bit.
+(def- mk-hybrid-key ((seed str) (role i64)) -> bc/TrustKey
+  (let* ((ed-pk (res/ok-val (c/ed25519-public-key seed)))
+         (ml-pk (md/keypair-pk (res/ok-val (md/mldsa-keygen 65 seed)))))
+    (bc/make-trustkey (bc/bpk-key-id ed-pk ml-pk) role ed-pk ml-pk)))
+
+;; Build one real Ed25519 + ML-DSA-65 SigEntry over AOSTS1 statement stmt.
+(def- sign-entry ((seed str) (tk bc/TrustKey) (stmt str)) -> bc/SigEntry
+  (let ((ed-sig (res/ok-val (c/ed25519-sign seed stmt)))
+        (ml-sig (res/ok-val (md/mldsa-sign-deterministic 65 seed stmt "AOSTS1"))))
+    (bc/make-sigentry (bc/trustkey-key-id tk) ed-sig ml-sig)))
+
+;; Build a canonical 1-signer hybrid SigBlock over AOSTS1 statement stmt.
+(def- sign-block-1 ((seed str) (tk bc/TrustKey) (stmt str)) -> str
+  (bc/bpk-sigblock-encode (list (sign-entry seed tk stmt))))
+
+;; Build a canonical 2-signer hybrid SigBlock over AOSTS1 statement stmt.
+(def- sign-block-2 ((s1 str) (tk1 bc/TrustKey) (s2 str) (tk2 bc/TrustKey) (stmt str)) -> str
+  (bc/bpk-sigblock-encode (list (sign-entry s1 tk1 stmt) (sign-entry s2 tk2 stmt))))
+
+;; Test manifest validation, encode/parse round-trip, and reserved app-id blocking.
+(def- test-manifest-and-validation () -> i64
+  (let* ((payload "pure-alien-app-v1-bytes")
+         (dig (pkg/pkg-payload-sha256-hex payload))
+         (m (pkg/make-pkgmanifest "com.example.notes" 1 (pkg/PKG-ABI-REV)
+                                  (fxor (pkg/PKG-CAP-STORAGE) (pkg/PKG-CAP-NETWORK))
+                                  1048576 dig "pub-key-1"))
+         (_ (need (= (pkg/pkg-manifest-validate m) (pkg/PKG-OK)) "valid manifest passes"))
+         (enc (pkg/pkg-manifest-encode m))
+         (pr (pkg/pkg-manifest-parse enc))
+         (_ (need (res/ok-p pr) "manifest parse round-trip ok"))
+         (m2 (res/ok-val pr))
+         (_ (need (and (equal (pkg/pkgmanifest-app-id m2) "com.example.notes")
+                       (= (pkg/pkgmanifest-version-code m2) 1)
+                       (= (pkg/pkgmanifest-requested-caps m2)
+                          (fxor (pkg/PKG-CAP-STORAGE) (pkg/PKG-CAP-NETWORK)))
+                       (equal (pkg/pkgmanifest-payload-sha256 m2) dig))
+                  "parsed manifest fields match"))
+         ;; Reserved built-in app.* IDs rejected at install time
+         (_ (need (pkg/pkg-reserved-app-id? "app.shell") "app.* reserved"))
+         (m-res (pkg/make-pkgmanifest "app.shell" 1 1 0 1024 dig "pub-key-1"))
+         (_ (need (= (pkg/pkgopresult-code
+                       (pkg/pkg-install (pkg/pkg-registry-init) (pkg/pkg-manifest-encode m-res) payload ""))
+                     (pkg/PKG-ERR-RESERVED-ID))
+                  "reserved app-id blocked by pkg-install"))
+         ;; Capability bit <-> auth kind bijection
+         (_ (need (and (= (pkg/pkg-cap-bit->auth-kind (pkg/PKG-CAP-NETWORK))
+                          (pkg/PKG-AUTH-CAP-NETWORK))
+                       (= (pkg/pkg-auth-kind->cap-bit (pkg/PKG-AUTH-CAP-STORAGE))
+                          (pkg/PKG-CAP-STORAGE)))
+                  "cap bit <-> auth kind mapping consistent")))
+    7))
+
+;; Test Ed25519 signed install, upgrade, anti-rollback, PkgAuthPolicy grants/handles, quota, and trust policy.
+(def- test-install-grants-handles-and-policy () -> i64
+  (let* ((seed1 "0123456789abcdef0123456789abcdef")
+         (pub1 (res/ok-val (c/ed25519-public-key seed1)))
+         (seed2 "fedcba9876543210fedcba9876543210")
+         (pub2 (res/ok-val (c/ed25519-public-key seed2)))
+         (ml-kp (res/ok-val (md/mldsa-keygen 65 seed2)))
+         (ml-pk (md/keypair-pk ml-kp))
+         (r0 (pkg/pkg-registry-init))
+         ;; Write-once StoreTrustPolicy (real Ed25519 + ML-DSA-65): first set succeeds, second set rejected
+         (tk-store (bc/make-trustkey (bc/bpk-key-id pub2 ml-pk) (pkg/PKG-ROLE-STORE) pub2 ml-pk))
+         (lin32 "0123456789abcdef0123456789abcdef")
+         (tp1 (pkg/pkg-registry-set-trust-policy r0 (list tk-store) 1 1 lin32))
+         (_ (need (= (pkg/pkgopresult-code tp1) (pkg/PKG-OK)) "first set-trust-policy ok"))
+         (r-tp (pkg/pkgopresult-registry tp1))
+         (tp2 (pkg/pkg-registry-set-trust-policy r-tp (list tk-store) 1 1 lin32))
+         (_ (need (not (= (pkg/pkgopresult-code tp2) (pkg/PKG-OK)))
+                  "second set-trust-policy refused (write-once)"))
+         ;; Add publisher Ed25519 key to keyring
+         (kr1 (pkg/pkg-keyring-add r-tp "pub-1" pub1 "Publisher One"))
+         (_ (need (= (pkg/pkgopresult-code kr1) (pkg/PKG-OK)) "keyring add pub-1 ok"))
+         (r1 (pkg/pkgopresult-registry kr1))
+         ;; Install v1 signed with pub-1
+         (pay1 "app-payload-v1")
+         (m1 (pkg/make-pkgmanifest "com.example.notes" 1 1
+                                   (fxor (pkg/PKG-CAP-STORAGE) (pkg/PKG-CAP-NETWORK))
+                                   4096 (pkg/pkg-payload-sha256-hex pay1) "pub-1"))
+         (m1-txt (pkg/pkg-manifest-encode m1))
+         (sig1 (res/ok-val (pkg/pkg-sign-manifest-ed25519 seed1 m1)))
+         (ins1 (pkg/pkg-install r1 m1-txt pay1 sig1))
+         (_ (need (and (= (pkg/pkgopresult-code ins1) (pkg/PKG-OK))
+                       (= (pkg/pkg-app-reg-state (pkg/pkgopresult-registry ins1) "com.example.notes")
+                          (pkg/PKG-REG-INSTALLED)))
+                  "signed v1 install ok"))
+         (r2 (pkg/pkgopresult-registry ins1))
+         (app1-opt (pkg/pkg-lookup-installed r2 "com.example.notes"))
+         (gen1 (if (null app1-opt) 0 (pkg/installedapp-install-gen app1-opt)))
+         ;; Grant PKG-CAP-NETWORK via decoupled PkgAuthPolicy holding exact grant-id 10
+         (g10 (pkg/make-pkgauthgrant 10 "com.example.notes" (pkg/PKG-AUTH-CAP-NETWORK) 2 3 t))
+         (pol-ok (pkg/make-pkgauthpolicy nil nil 2 3 (list g10)))
+         (gr1 (pkg/pkg-grant-cap r2 pol-ok "com.example.notes" (pkg/PKG-CAP-NETWORK) 10 1))
+         (_ (need (= (pkg/pkgopresult-code gr1) (pkg/PKG-OK)) "pkg-grant-cap ok"))
+         (r3 (pkg/pkgopresult-registry gr1))
+         (hdl-opt (pkg/pkgopresult-handle gr1)))
+    (if (null hdl-opt)
+      (progn (need nil "cap handle must not be nil") 0)
+      (let* ((hdl hdl-opt)
+             (_ (need (and (pkg/pkg-has-cap? r3 "com.example.notes" (pkg/PKG-CAP-NETWORK))
+                           (pkg/pkg-has-authorized-cap? r3 pol-ok "com.example.notes" (pkg/PKG-CAP-NETWORK))
+                           (pkg/pkg-handle-valid? r3 pol-ok "com.example.notes" gen1 hdl))
+                      "cap handle valid under live PkgAuthPolicy"))
+             ;; Locked policy, epoch mismatch, and wrong caller all fail closed
+             (pol-lck (pkg/make-pkgauthpolicy t nil 2 3 (list g10)))
+             (_ (need (= (pkg/pkg-check-cap-handle r3 pol-lck "com.example.notes" gen1 hdl)
+                         (pkg/PKG-ERR-AUTHORITY-DENIED))
+                      "locked policy denies handle"))
+             (_ (need (= (pkg/pkg-check-cap-handle r3 pol-ok "com.example.other" gen1 hdl)
+                         (pkg/PKG-ERR-STALE-HANDLE))
+                      "wrong caller denied"))
+             ;; Undeclared capability (CAMERA) cannot be granted
+             (g11 (pkg/make-pkgauthgrant 11 "com.example.notes" (pkg/PKG-AUTH-CAP-CAMERA) 2 3 t))
+             (pol-cam (pkg/make-pkgauthpolicy nil nil 2 3 (list g10 g11)))
+             (_ (need (= (pkg/pkgopresult-code
+                           (pkg/pkg-grant-cap r3 pol-cam "com.example.notes" (pkg/PKG-CAP-CAMERA) 11 2))
+                         (pkg/PKG-ERR-CAP-NOT-DECLARED))
+                      "undeclared cap refused"))
+             ;; Revoke cap invalidates existing handle and blocks replay of grant-id 10
+             (rv1 (pkg/pkg-revoke-cap r3 "com.example.notes" (pkg/PKG-CAP-NETWORK)))
+             (r4 (pkg/pkgopresult-registry rv1))
+             (_ (need (not (pkg/pkg-handle-valid? r4 pol-ok "com.example.notes" gen1 hdl))
+                      "revoked handle immediately invalid"))
+             (_ (need (= (pkg/pkgopresult-code
+                           (pkg/pkg-grant-cap r4 pol-ok "com.example.notes" (pkg/PKG-CAP-NETWORK) 10 5))
+                         (pkg/PKG-ERR-AUTHORITY-DENIED))
+                      "replayed grant-id 10 blocked by max-used-grant-id"))
+             ;; Quota charge and release bound to install-gen
+             (q1 (pkg/pkg-charge-quota r4 "com.example.notes" gen1 1000))
+             (_ (need (= (pkg/pkgopresult-code q1) (pkg/PKG-OK)) "charge 1000B ok"))
+             (q-ov (pkg/pkg-charge-quota (pkg/pkgopresult-registry q1) "com.example.notes" gen1 4000))
+             (_ (need (= (pkg/pkgopresult-code q-ov) (pkg/PKG-ERR-QUOTA-EXCEEDED))
+                      "over-quota charge blocked"))
+             (q-rel (pkg/pkg-release-quota (pkg/pkgopresult-registry q1) "com.example.notes" gen1 500))
+             (_ (need (= (pkg/pkgopresult-code q-rel) (pkg/PKG-OK)) "release 500B ok"))
+             ;; Upgrade to v2, then uninstall, then verify v1 rollback blocked across uninstall
+             (pay2 "app-payload-v2")
+             (m2 (pkg/make-pkgmanifest "com.example.notes" 2 1 (pkg/PKG-CAP-STORAGE)
+                                       4096 (pkg/pkg-payload-sha256-hex pay2) "pub-1"))
+             (r5 (pkg/pkgopresult-registry
+                   (pkg/pkg-install (pkg/pkgopresult-registry q-rel) (pkg/pkg-manifest-encode m2) pay2
+                                    (res/ok-val (pkg/pkg-sign-manifest-ed25519 seed1 m2)))))
+             (r6 (pkg/pkgopresult-registry (pkg/pkg-uninstall r5 "com.example.notes")))
+             (_ (need (= (pkg/pkg-app-reg-state r6 "com.example.notes") (pkg/PKG-REG-RETIRED))
+                      "uninstalled app enters PKG-REG-RETIRED"))
+             (rb-try (pkg/pkg-install r6 m1-txt pay1 sig1))
+             (_ (need (= (pkg/pkgopresult-code rb-try) (pkg/PKG-ERR-ROLLBACK))
+                      "cross-uninstall rollback to v1 blocked"))
+             ;; Deterministic AM-PKG-REG-V5 SHA-256 and 56-bit hash
+             (rh (pkg/pkg-registry-hash r6))
+             (rh56 (pkg/pkg-registry-hash-56 r6))
+             (_ (need (and (= (len rh) 64) (> rh56 0)
+                           (equal rh (pkg/pkg-registry-hash r6))
+                           (= rh56 (pkg/pkg-registry-hash-56 r6)))
+                      "registry hash & 56-bit hash deterministic")))
+        18))))
+
+;; Test end-to-end hybrid named-signer enforcement, tri-signed AOSPR1 rotation, and co-signer revocation.
+(def- test-hybrid-install-rotation-and-cosigner-revocation () -> i64
+  (let* ((sd-st "11111111111111111111111111111111")
+         (sd-a  "22222222222222222222222222222222")
+         (sd-b  "33333333333333333333333333333333")
+         (sd-c  "44444444444444444444444444444444")
+         (tk-st (mk-hybrid-key sd-st (pkg/PKG-ROLE-STORE)))
+         (tk-a  (mk-hybrid-key sd-a (pkg/PKG-ROLE-PUBLISHER)))
+         (tk-b  (mk-hybrid-key sd-b (pkg/PKG-ROLE-PUBLISHER)))
+         (tk-c  (mk-hybrid-key sd-c (pkg/PKG-ROLE-PUBLISHER)))
+         (lin32 "abcdef0123456789abcdef0123456789")
+         (r0 (pkg/pkgopresult-registry
+               (pkg/pkg-registry-set-trust-policy (pkg/pkg-registry-init) (list tk-st) 1 1 lin32)))
+         (r1 (pkg/pkgopresult-registry (pkg/pkg-keyring-add r0 "pub-a" (bc/trustkey-ed-pk tk-a) "Pub A")))
+         (r2 (pkg/pkgopresult-registry (pkg/pkg-keyring-add r1 "pub-b" (bc/trustkey-ed-pk tk-b) "Pub B")))
+         (r3 (pkg/pkgopresult-registry (pkg/pkg-keyring-add r2 "pub-c" (bc/trustkey-ed-pk tk-c) "Pub C")))
+         (old-ks (list tk-a tk-b))
+         (new-ks (list tk-c))
+         (old-pin (res/ok-val (pkg/pkg-pub-set-digest 1 old-ks)))
+         (new-pin (res/ok-val (pkg/pkg-pub-set-digest 1 new-ks)))
+         ;; Manifest names signer-key-id = "pub-a" under 1-of-2 publisher set [tk-a, tk-b]
+         (pay1 "hybrid-app-payload-v1")
+         (m1 (pkg/make-pkgmanifest "com.example.hybrid" 1 1 (pkg/PKG-CAP-NETWORK)
+                                   4096 (pkg/pkg-payload-sha256-hex pay1) "pub-a"))
+         (m1-txt (pkg/pkg-manifest-encode m1))
+         (stmt-s1 (pkg/pkg-manifest-stmt-hybrid (pkg/PKG-KIND-APP-STORE) m1 old-pin 1 1 lin32))
+         (stmt-p1 (pkg/pkg-manifest-stmt-hybrid (pkg/PKG-KIND-APP-PUB) m1 old-pin 1 1 lin32))
+         (sig-s1 (sign-block-1 sd-st tk-st stmt-s1))
+         ;; [GPT M1] Signed ONLY by pub-b while manifest names pub-a -> BOTH verifier & installer reject!
+         (sig-p1-wrong (sign-block-1 sd-b tk-b stmt-p1))
+         (_ (need (= (pkg/pkg-verify-manifest-hybrid r3 old-ks 1 m1 sig-s1 sig-p1-wrong)
+                     (pkg/PKG-ERR-BAD-SIGNATURE))
+                  "pkg-verify-manifest-hybrid rejects pub-sigblock missing named signer-key-id"))
+         (_ (need (= (pkg/pkgopresult-code
+                       (pkg/pkg-install-hybrid r3 old-ks 1 m1-txt pay1 sig-s1 sig-p1-wrong))
+                     (pkg/PKG-ERR-BAD-SIGNATURE))
+                  "pkg-install-hybrid rejects pub-sigblock missing named signer-key-id"))
+         ;; Co-signed by pub-a + pub-b -> BOTH verifier & installer accept!
+         (sig-p1-co (sign-block-2 sd-a tk-a sd-b tk-b stmt-p1))
+         (_ (need (= (pkg/pkg-verify-manifest-hybrid r3 old-ks 1 m1 sig-s1 sig-p1-co) (pkg/PKG-OK))
+                  "pkg-verify-manifest-hybrid accepts co-signed named signer"))
+         (ins1 (pkg/pkg-install-hybrid r3 old-ks 1 m1-txt pay1 sig-s1 sig-p1-co))
+         (_ (need (= (pkg/pkgopresult-code ins1) (pkg/PKG-OK)) "hybrid v1 co-signed install ok"))
+         (r4 (pkg/pkgopresult-registry ins1))
+         (app1 (pkg/pkg-lookup-installed r4 "com.example.hybrid"))
+         (gen1 (if (null app1) 0 (pkg/installedapp-install-gen app1)))
+         ;; Grant PKG-CAP-NETWORK and capture live handle
+         (g20 (pkg/make-pkgauthgrant 20 "com.example.hybrid" (pkg/PKG-AUTH-CAP-NETWORK) 1 1 t))
+         (pol (pkg/make-pkgauthpolicy nil nil 1 1 (list g20)))
+         (gr1 (pkg/pkg-grant-cap r4 pol "com.example.hybrid" (pkg/PKG-CAP-NETWORK) 20 1))
+         (_ (need (= (pkg/pkgopresult-code gr1) (pkg/PKG-OK)) "hybrid v1 grant-cap ok"))
+         (r5 (pkg/pkgopresult-registry gr1))
+         (hdl1 (pkg/pkgopresult-handle gr1))
+         ;; Tri-signed AOSPR1 rotation: [tk-a, tk-b] (thr 1) -> [tk-c] (thr 1), rot-seq 0 -> 1
+         (cert (opkg/make-pubrotationcert "com.example.hybrid" 1 1 lin32 old-pin new-pin))
+         (rot-wire (res/ok-val (pkg/pkg-rotation-cert-encode cert)))
+         (rot-stmt (bc/bpk-stmt (pkg/PKG-KIND-PUB-ROT) (c/sha256 rot-wire)))
+         (rot-old-sig (sign-block-1 sd-a tk-a rot-stmt))
+         (rot-new-sig (sign-block-1 sd-c tk-c rot-stmt))
+         (rot-st-sig  (sign-block-1 sd-st tk-st rot-stmt))
+         (rot-res (pkg/pkg-rotate-publisher-key r5 "com.example.hybrid" old-ks 1 new-ks 1
+                                                rot-wire rot-old-sig rot-new-sig rot-st-sig))
+         (_ (need (= (pkg/pkgopresult-code rot-res) (pkg/PKG-OK))
+                  "tri-signed AOSPR1 publisher rotation ok"))
+         (r6 (pkg/pkgopresult-registry rot-res))
+         ;; After rotation, revoking pre-v2 co-signer "pub-b" MUST invalidate v1's active handle!
+         (rev-b (pkg/pkg-keyring-revoke r6 "pub-b"))
+         (_ (need (= (pkg/pkgopresult-code rev-b) (pkg/PKG-OK)) "revoke co-signer pub-b ok"))
+         (r7 (pkg/pkgopresult-registry rev-b))
+         (_ (need (and (not (pkg/pkg-has-authorized-cap? r7 pol "com.example.hybrid" (pkg/PKG-CAP-NETWORK)))
+                       (not (null hdl1))
+                       (= (pkg/pkg-check-cap-handle r7 pol "com.example.hybrid" gen1 hdl1)
+                          (pkg/PKG-ERR-REVOKED-SIGNER)))
+                  "revoking pre-v2 co-signer pub-b invalidates rotated v1 payload caps & handle"))
+         ;; Upgrade to v2 signed by rotated key "pub-c" succeeds and restores clean active signer!
+         (pay2 "hybrid-app-payload-v2")
+         (m2 (pkg/make-pkgmanifest "com.example.hybrid" 2 1 (pkg/PKG-CAP-NETWORK)
+                                   4096 (pkg/pkg-payload-sha256-hex pay2) "pub-c"))
+         (stmt-s2 (pkg/pkg-manifest-stmt-hybrid (pkg/PKG-KIND-APP-STORE) m2 new-pin 1 1 lin32))
+         (stmt-p2 (pkg/pkg-manifest-stmt-hybrid (pkg/PKG-KIND-APP-PUB) m2 new-pin 1 1 lin32))
+         (ins2 (pkg/pkg-install-hybrid r7 new-ks 1 (pkg/pkg-manifest-encode m2) pay2
+                                       (sign-block-1 sd-st tk-st stmt-s2)
+                                       (sign-block-1 sd-c tk-c stmt-p2)))
+         (_ (need (= (pkg/pkgopresult-code ins2) (pkg/PKG-OK))
+                  "post-rotation v2 hybrid upgrade signed by pub-c ok"))
+         (r8 (pkg/pkgopresult-registry ins2))
+         (g21 (pkg/make-pkgauthgrant 21 "com.example.hybrid" (pkg/PKG-AUTH-CAP-NETWORK) 1 1 t))
+         (pol2 (pkg/make-pkgauthpolicy nil nil 1 1 (list g21)))
+         (gr2 (pkg/pkg-grant-cap r8 pol2 "com.example.hybrid" (pkg/PKG-CAP-NETWORK) 21 3))
+         (_ (need (and (= (pkg/pkgopresult-code gr2) (pkg/PKG-OK))
+                       (pkg/pkg-has-authorized-cap? (pkg/pkgopresult-registry gr2) pol2
+                                                    "com.example.hybrid" (pkg/PKG-CAP-NETWORK)))
+                  "v2 payload signed by active pub-c authorizes capabilities cleanly")))
+    10))
+
+;; Execute all os.pkg_sandbox headless test suites and print ALL_TESTS_PASSED.
+(def main () -> i64 !io
+  (let* ((a (test-manifest-and-validation))
+         (b (test-install-grants-handles-and-policy))
+         (c (test-hybrid-install-rotation-and-cosigner-revocation)))
+    (progn
+      (print (cat "test_os_pkg_sandbox: " (str (+ a (+ b c))) " checks passed"))
+      (print "ALL_TESTS_PASSED")
+      0)))
