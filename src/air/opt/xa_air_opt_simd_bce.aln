@@ -1910,6 +1910,20 @@
     nil
     (list (if (eq (car i1) 'ldr-rq) 'ldur-q 'stur-q) (nth 1 i1) (nth 2 i1) (nth 2 i0) (nth 3 i0) (nth 1 i0))))
 
+;; Rewrite a lone `(add-i rd idx d); (ldr-rq|str-rq vt bg rd 0)` with `rd` dead in `lm1` to `(add-i 16 bg d); (op vt 16 idx 0)`
+;; so `bg + d` CSEs and hoists. Skips `d == 16`, whose `rd = idx + 16` form pairs with an adjacent offset-0 access.
+(def- xa-air-sbce-a64-rq-single (i0 i1 (lm1 i64))
+  (if (not (and (eq (car i0) 'add-i) (or (eq (car i1) 'ldr-rq) (eq (car i1) 'str-rq)) (equal (nth 4 i1) 0)))
+    nil
+    (let ((rd (nth 1 i0)) (idx (nth 2 i0)) (d (nth 3 i0)) (bg (nth 2 i1)))
+      (if (and (numberp rd) (fx>= rd 0) (fx< rd 29) (not (fx= rd 16))
+               (numberp idx) (fx>= idx 0) (fx< idx 29) (not (fx= idx 16))
+               (numberp bg) (fx>= bg 0) (fx< bg 29) (not (fx= bg 16)) (not (fx= bg rd))
+               (numberp d) (fx>= d 1) (fx<= d 4095) (not (fx= d 16))
+               (equal (nth 3 i1) rd) (fx= (fxand lm1 (xa-be-a64-peep-gbit rd)) 0))
+        (list (list 'add-i 16 bg d) (list (car i1) (nth 1 i1) 16 idx 0))
+        nil))))
+
 ;; Single O(B) backward pass over reversed AArch64 block `rev-blk`, returning `(fwd . lms)` with exact 29-bit live-after GPR masks.
 (def- xa-air-sbce-a64-blk-live (rev-blk (live i64) tc-m fwd lms)
   (if (null rev-blk) (cons fwd lms)
@@ -1974,7 +1988,8 @@
              best
              (xa-air-sbce-a64-rq-run rest rlms bg xsc dcnt (fx- gap 1) (fx- steps 1) (cons i0 rev-out) best))))))))
 
-;; Strictly O(B) basic-block pass clustering AArch64 MIR indexed/NEON accesses onto dead `x16`, only rewriting when >= 2 `add-i` delete in-place.
+;; Strictly O(B) basic-block pass clustering AArch64 MIR indexed/NEON accesses onto dead `x16` when >= 2 `add-i` delete in-place,
+;; else moving a lone NEON displacement onto its base (`xa-air-sbce-a64-rq-single`).
 (def- xa-air-sbce-a64-bp-blk (xs lms acc chg)
   (if (null xs) (cons chg (reverse acc))
     (let* ((i0 (car xs)) (rest (cdr xs)) (rlms (cdr lms))
@@ -1991,15 +2006,16 @@
              (let ((bp (if (fx= sh 0) (list 'add-r 16 bg ig) (list 'add-r-lsl 16 bg ig sh))))
                (xa-air-sbce-a64-bp-blk (nth 2 run) (nth 3 run) (xa-append-fast (nth 1 run) (cons bp acc)) t))
              (xa-air-sbce-a64-bp-blk rest rlms (cons i0 acc) chg))))
-        ((not (null rqp))
-         (let* ((bg (nth 2 rqp)) (xsc (nth 3 rqp))
-                (run (xa-air-sbce-a64-rq-run xs lms bg xsc 0 24 64 nil nil)))
-           (if (and (not (null run)) (fx>= (nth 0 run) 2))
-             (xa-air-sbce-a64-bp-blk (nth 2 run) (nth 3 run)
-               (xa-append-fast (nth 1 run) (cons (list 'add-r 16 bg xsc) acc)) t)
-             (xa-air-sbce-a64-bp-blk rest rlms (cons i0 acc) chg))))
         (t
-         (xa-air-sbce-a64-bp-blk rest rlms (cons i0 acc) chg))))))
+         (let* ((run (if (null rqp) nil (xa-air-sbce-a64-rq-run xs lms (nth 2 rqp) (nth 3 rqp) 0 24 64 nil nil)))
+                (run-ok (and (not (null run)) (fx>= (nth 0 run) 2)))
+                (sg (if (and x16d (not run-ok)) (xa-air-sbce-a64-rq-single i0 (car rest) (car rlms)) nil)))
+           (cond
+             (run-ok
+              (xa-air-sbce-a64-bp-blk (nth 2 run) (nth 3 run)
+                (xa-append-fast (nth 1 run) (cons (list 'add-r 16 (nth 2 rqp) (nth 3 rqp)) acc)) t))
+             ((not (null sg)) (xa-air-sbce-a64-bp-blk (cdr rest) (cdr rlms) (cons (cadr sg) (cons (car sg) acc)) t))
+             (t (xa-air-sbce-a64-bp-blk rest rlms (cons i0 acc) chg)))))))))
 
 ;; Walk AArch64 MIR basic blocks `bvec[i..n)` with O(B) precomputed 29-bit live-after masks from exact backward `lout`.
 (def- xa-air-sbce-a64-bp-walk ((bvec vec) (i i64) (n i64) lbl-m lin tc-m acc chg)

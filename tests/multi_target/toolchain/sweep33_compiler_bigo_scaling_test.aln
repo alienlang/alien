@@ -8,6 +8,8 @@
 ;;;      `xa-air-opt-r17-ret-param-fns` per-source cached fact-set / non-unique indexing
 ;;;      (`xa-air-r17rp-v-cover`), verified via positive/negative correctness checks and equal-rep
 ;;;      in-process min-per-rep 4x linear scaling pins (< 11x) across all regimes proving O(N).
+;;;   3. `src/be/a64/xa_be_a64_media_leaf.aln`: `xa-be-a64-pp-hoist-seg-base` O(N) segment run collection when hundreds
+;;;      of distinct base displacements repeat in one block.
 ;;; Usage: [COMPILER=...] [SELFTEST=...] ./tests/multi_target/toolchain/sweep33_compiler_bigo_scaling_test.aln [work-dir]
 
 (import str :as s)
@@ -407,6 +409,20 @@
            "ns, ratio=" (str (fx/ (fx* ns2 10) d1)) "/10 < 11.0x)")
       (cat "r1=" (cdr r1) " r2=" (cdr r2)))))
 
+;; Verify O(N) scaling of AArch64 segment base hoisting over two sweeps of 256 and 1024 distinct displacements (< 11x).
+(def- check-a64-seg-scaling ((st str) (kind str) (st-p str)) -> i64 (!io !exec)
+  (let* ((r1 (min-sample (list st "--call" "xa-be-a64-seg-scale-bench" "--args" (cat "(" st-p " 256 20)")) 7 (cons nil "")))
+         (r2 (min-sample (list st "--call" "xa-be-a64-seg-scale-bench" "--args" (cat "(" st-p " 1024 20)")) 7 (cons nil "")))
+         (ns1 (if (car r1) (parse-first-i64 (cdr r1)) -1))
+         (ns2 (if (car r2) (parse-first-i64 (cdr r2)) -1))
+         (d1 (if (fx> ns1 0) ns1 1))
+         (ok (and (car r1) (car r2) (equal (parse-second-tok (cdr r1)) "256") (equal (parse-second-tok (cdr r2)) "1024")
+                  (fx> ns1 0) (fx> ns2 0) (fx< ns2 (fx* d1 11)))))
+    (ck ok
+      (cat "Big-O pin: a64-hoist-seg-base " kind " 4x scaling (N=256:" (str ns1) "ns, N=1024:" (str ns2)
+           "ns, ratio=" (str (fx/ (fx* ns2 10) d1)) "/10 < 11.0x)")
+      (cat "r1=" (cdr r1) " r2=" (cdr r2)))))
+
 ;; Run full Sweep 33 Big-O scaling and bit-exactness suite.
 (def- run-suite ((comp str) (st str) (work str)) -> i64 (!io !fs-ro !fs !exec)
   (let* ((f0 (check-split-lines-exact comp))
@@ -423,10 +439,12 @@
          (f11 (fx+ f10 (check-r17rp-correctness st work)))
          (f12 (fx+ f11 (check-r17rp-family st work "single-src-2facts" "t" 80 320 20)))
          (f13 (fx+ f12 (check-r17rp-family st work "large-query" "t" 80 320 20)))
-         (f14 (fx+ f13 (check-r17rp-family st work "unique-src" "nil" 80 320 20))))
-    (if (fx= f14 0)
+         (f14 (fx+ f13 (check-r17rp-family st work "unique-src" "nil" 80 320 20)))
+         (f15 (fx+ f14 (check-a64-seg-scaling st "vector-store" "t")))
+         (f16 (fx+ f15 (check-a64-seg-scaling st "gpr-load" "nil"))))
+    (if (fx= f16 0)
       (progn (print "[PASS] sweep33_compiler_bigo_scaling_test: ALL checks passed") 0)
-      (progn (print (cat "[FAIL] sweep33_compiler_bigo_scaling_test: " (str f14) " check(s) failed")) 1))))
+      (progn (print (cat "[FAIL] sweep33_compiler_bigo_scaling_test: " (str f16) " check(s) failed")) 1))))
 
 ;; Main test entrypoint: uses explicit CLI work-dir when given, else isolated `sh/with-temp-dir`.
 (def xa-cli-main () -> i64 (!io !fs-ro !fs !exec !try)

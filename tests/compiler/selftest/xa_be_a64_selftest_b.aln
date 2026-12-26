@@ -1723,7 +1723,11 @@
                   (xa-be-a64-selftest-storex-scratch-ok)
                   (xa-be-a64-selftest-a64-peep-range-ok)
                   (xa-be-a64-selftest-w2-review-ok)
-                  (xa-be-a64-selftest-w4p3-f32-splat-ok))))
+                  (xa-be-a64-selftest-w4p3-f32-splat-ok)
+                  (xa-be-a64-rq-single-selftest)
+                  (xa-be-a64-seg-x17-selftest)
+                  (xa-be-a64-seg-cse-selftest)
+                  (xa-be-a64-seg-window-selftest))))
     (if ok t (error (cat "a64 opt-codegen selftest failed: " (format-sexp (list 'ven ven-ok 'rot rot-ir)))))))
 
 ;; Pin Wave 2 adversarial review counterexamples: odd-qword `simd` `last-c` reset in extra call args,
@@ -2743,3 +2747,131 @@
   (if (and (xa-be-a64-w4sd-pos-selftest) (xa-be-a64-w4sd-neg-selftest) (xa-be-a64-w4sd-neg-r2-selftest))
     t
     (error "a64 Wave-4S-D peephole selftest failed")))
+
+;; Lone NEON displacement moves onto its base; live temps, `+16` pair halves, base clobbers and clusters keep their form.
+(def- xa-be-a64-rq-single-selftest () -> bool
+  (let* ((ld (xa-air-sbce-a64-base-ptr-ir '((lbl "f") (add-i 9 2 11) (ldr-rq 5 1 9 0) (movz 9 0 0) (movz 0 7 0) (ret))))
+         (st (xa-air-sbce-a64-base-ptr-ir '((lbl "f") (add-i 9 2 300) (str-rq 5 1 9 0) (movz 9 0 0) (movz 0 7 0) (ret))))
+         (same (xa-air-sbce-a64-base-ptr-ir '((lbl "f") (add-i 9 9 27) (ldr-rq 5 1 9 0) (movz 9 0 0) (movz 0 7 0) (ret))))
+         (live (xa-air-sbce-a64-base-ptr-ir '((lbl "f") (add-i 9 2 11) (ldr-rq 5 1 9 0) (mov-rr 0 9) (ret))))
+         (d16 (xa-air-sbce-a64-base-ptr-ir '((lbl "f") (ldr-rq 4 1 2 0) (add-i 9 2 16) (ldr-rq 5 1 9 0) (movz 9 0 0) (movz 0 7 0) (ret))))
+         (base (xa-air-sbce-a64-base-ptr-ir '((lbl "f") (add-i 1 2 11) (ldr-rq 5 1 1 0) (movz 1 0 0) (movz 0 7 0) (ret))))
+         (x16 (xa-air-sbce-a64-base-ptr-ir '((lbl "f") (movz 16 3 0) (add-i 9 2 11) (ldr-rq 5 1 9 0) (movz 9 0 0) (mov-rr 0 16) (ret))))
+         (cl (xa-air-sbce-a64-base-ptr-ir '((lbl "f") (add-i 9 2 11) (ldr-rq 5 1 9 0) (add-i 9 2 27) (ldr-rq 6 1 9 0) (movz 9 0 0) (movz 0 7 0) (ret)))))
+    (and (xa-be-a64-ir-has-exact-op-p ld '(add-i 16 1 11)) (xa-be-a64-ir-has-exact-op-p ld '(ldr-rq 5 16 2 0))
+         (xa-be-a64-ir-has-exact-op-p st '(add-i 16 1 300)) (xa-be-a64-ir-has-exact-op-p st '(str-rq 5 16 2 0))
+         (xa-be-a64-ir-has-exact-op-p same '(add-i 16 1 27)) (xa-be-a64-ir-has-exact-op-p same '(ldr-rq 5 16 9 0))
+         (xa-be-a64-ir-has-exact-op-p live '(ldr-rq 5 1 9 0))
+         (xa-be-a64-ir-has-exact-op-p d16 '(ldr-rq 5 1 9 0))
+         (xa-be-a64-ir-has-exact-op-p base '(ldr-rq 5 1 1 0))
+         (xa-be-a64-ir-has-exact-op-p x16 '(ldr-rq 5 1 9 0))
+         (xa-be-a64-ir-has-exact-op-p cl '(add-r 16 1 2)) (xa-be-a64-ir-has-exact-op-p cl '(ldur-q 6 16 27)))))
+
+;; Count instructions in `ir` matching `(add-i rd _ imm)`.
+(def- xa-be-a64-st-count-addi (ir (rd i64) (imm i64) (acc i64)) -> i64
+  (if (null ir)
+    acc
+    (let ((ins (car ir)))
+      (xa-be-a64-st-count-addi (cdr ir) rd imm
+        (if (and (eq (car ins) 'add-i) (equal (nth 1 ins) rd) (equal (nth 3 ins) imm)) (fx+ acc 1) acc)))))
+
+;; Reads `x0..x15` after a segment run so that only `x17` can be free, followed by `end`.
+(def- xa-be-a64-st-busy-tail (end)
+  (append '((add-r 0 0 1) (add-r 0 0 2) (add-r 0 0 3) (add-r 0 0 4) (add-r 0 0 5) (add-r 0 0 6) (add-r 0 0 7)
+            (add-r 0 0 8) (add-r 0 0 9) (add-r 0 0 10) (add-r 0 0 11) (add-r 0 0 12) (add-r 0 0 13) (add-r 0 0 14)
+            (add-r 0 0 15))
+          end))
+
+;; Post-peephole `ir` with a single return and no call-use map.
+(def- xa-be-a64-st-pp (ir) (xa-be-a64-post-peep-ex ir nil t nil 0 nil))
+
+;; A repeated `base + d` shares `x17` only in one straight-line block, never across a label or `cbz`, into an unmapped
+;; `bl` (directly or through a branch target), or while `x17` is live. The interleaved `x20` base keeps
+;; `xa-be-a64-pp-val-cse` from merging the runs first.
+(def- xa-be-a64-seg-x17-selftest () -> bool
+  (let* ((run (list '(add-i 16 19 11) '(ldrsw-rx 2 16 2 1) '(add-i 16 20 11) '(str-rh 2 16 3 0) '(add-i 16 19 11)
+                    '(ldrsw-rx 4 16 4 1)))
+         (ok (xa-be-a64-st-pp (cons '(lbl "ok") (append run (xa-be-a64-st-busy-tail '((ret)))))))
+         (lb (xa-be-a64-st-pp (append '((lbl "lb") (add-i 16 19 11) (ldrsw-rx 2 16 2 1) (lbl ".Lmid") (add-i 16 19 11)
+                                        (ldrsw-rx 4 16 4 1))
+                                (xa-be-a64-st-busy-tail '((ret))))))
+         (bz (xa-be-a64-st-pp (append '((lbl "bz") (add-i 16 19 11) (ldrsw-rx 2 16 2 1) (cbz 2 ".Lout") (add-i 16 19 11)
+                                        (ldrsw-rx 4 16 4 1))
+                                (xa-be-a64-st-busy-tail '((ret) (lbl ".Lout") (movz 0 7 0) (ret))))))
+         (br (lambda (nm)
+               (xa-be-a64-st-pp (cons '(lbl "br")
+                                  (append run (xa-be-a64-st-busy-tail
+                                                (list '(cbz 0 ".Lcall") '(ret) '(lbl ".Lcall") (list 'bl nm) '(ret))))))))
+         (bl (xa-be-a64-st-pp (cons '(lbl "bl") (append run (xa-be-a64-st-busy-tail '((bl "local_helper") (ret)))))))
+         (rd (xa-be-a64-st-pp (cons '(lbl "rd") (append run (xa-be-a64-st-busy-tail '((add-r 0 0 17) (ret))))))))
+    (and (fx= (xa-be-a64-st-count-addi ok 17 11 0) 1) (fx= (xa-be-a64-st-count-addi ok 16 11 0) 1)
+         (fx= (xa-be-a64-st-count-addi lb 17 11 0) 0) (fx= (xa-be-a64-st-count-addi bl 17 11 0) 0)
+         (fx= (xa-be-a64-st-count-addi bz 17 11 0) 0)
+         (fx= (xa-be-a64-st-count-addi (br "rt_equal") 17 11 0) 1)
+         (fx= (xa-be-a64-st-count-addi (br "local_helper") 17 11 0) 0)
+         (fx= (xa-be-a64-st-count-addi rd 17 11 0) 0))))
+
+;; Hoisting two segments split by the `adr-ldr-x` barrier materializes the same `(add-i 9 19 11)` twice. Only the value
+;; CSE rerun after the hoist can drop the second one, since both were `x16` temporaries before it.
+(def- xa-be-a64-seg-cse-selftest () -> bool
+  (let ((out (xa-be-a64-st-pp
+               '((lbl "cs") (add-i 16 19 11) (ldrsw-rx 2 16 2 1) (add-i 16 20 11) (str-rh 2 16 3 0) (add-i 16 19 11)
+                 (ldrsw-rx 4 16 4 1) (adr-ldr-x 2 "rt_nil") (add-i 16 20 12) (str-rh 5 16 3 0) (add-i 16 19 11)
+                 (ldrsw-rx 6 16 6 1) (add-i 16 20 13) (str-rh 4 16 3 0) (add-i 16 19 11) (ldrsw-rx 7 16 7 1)
+                 (add-r 0 0 1) (add-r 0 0 2) (add-r 0 0 3) (add-r 0 0 4) (add-r 0 0 5) (add-r 0 0 6) (add-r 0 0 7)
+                 (add-r 0 0 8) (ret)))))
+    (fx= (xa-be-a64-st-count-addi out 9 11 0) 1)))
+
+;; Prepend `n` `(add-i 16 19 k); (op 0 16 2 _)` pairs with distinct displacements `k = 1..n` to `acc`.
+(def- xa-be-a64-st-sweep (op (n i64) acc)
+  (if (fx<= n 0)
+    acc
+    (xa-be-a64-st-sweep op (fx- n 1) (cons (list 'add-i 16 19 n) (cons (list op 0 16 2 0) acc)))))
+
+;; Function body with two sweeps over the same `n` distinct displacements, so each displacement repeats `2 * n` later.
+(def- xa-be-a64-st-sweep2 (op (n i64))
+  (cons '(lbl "sw") (xa-be-a64-st-sweep op n (xa-be-a64-st-sweep op n '((ret))))))
+
+;; Two repeats of one displacement, a write to the base, then two more repeats.
+(def- xa-be-a64-st-sweep2-wr (op)
+  (let ((two (lambda (tl) (xa-be-a64-st-sweep op 1 (xa-be-a64-st-sweep op 1 tl)))))
+    (cons '(lbl "wr") (two (cons '(add-i 19 19 8) (two '((ret))))))))
+
+;; Sum of the instruction spans of segment runs `(base . asc-pos-list)`.
+(def- xa-be-a64-st-run-span (runs (acc i64)) -> i64
+  (if (null runs)
+    acc
+    (let ((ps (cdr (car runs))))
+      (xa-be-a64-st-run-span (cdr runs) (fx+ acc (fx- (xa-word-ziv-last ps) (car ps)))))))
+
+;; Segment runs collected from the body of `ir`, which starts with `lbl` and ends with `ret`.
+(def- xa-be-a64-st-runs (ir)
+  (let ((v (xa-air-list-to-vec ir)))
+    (xa-be-a64-sb-collect v 1 (fx- (vec-len v) 2) (vec-len v) (map) (map) nil t nil (map) 0 nil)))
+
+;; Segment runs of a `xa-be-a64-st-sweep2` function.
+(def- xa-be-a64-st-sweep-runs (op (n i64)) (xa-be-a64-st-runs (xa-be-a64-st-sweep2 op n)))
+
+;; Segment run collection keeps every run of a 16-displacement window and splits runs where the base is written, but
+;; bounds the summed spans that assignment rescans to `33 * N` instructions when 512 or 1024 displacements repeat.
+(def- xa-be-a64-seg-window-selftest () -> bool
+  (let ((ok-p (lambda (op (n i64)) (fx<= (xa-be-a64-st-run-span (xa-be-a64-st-sweep-runs op n) 0) (fx* 33 (fx* 4 n)))))
+        (split (xa-be-a64-st-runs (xa-be-a64-st-sweep2-wr 'str-rq))))
+    (and (equal split '((19 6 8) (19 1 3)))
+         (null (xa-be-a64-st-runs '((lbl "ow") (add-i 16 19 1) (ldr-rx 19 16 2 0) (add-i 16 19 1) (ldr-rx 0 16 2 0) (ret))))
+         (fx= (length (xa-be-a64-st-sweep-runs 'str-rq 16)) 16) (fx= (length (xa-be-a64-st-sweep-runs 'ldr-rx 16)) 16)
+         (ok-p 'str-rq 512) (ok-p 'str-rq 1024) (ok-p 'ldr-rx 512) (ok-p 'ldr-rx 1024))))
+
+;; Minimum time in ns of `reps` runs of `xa-be-a64-pp-hoist-seg-base` on `ir`.
+(def- xa-be-a64-seg-scale-rep (ir (reps i64) (best i64)) -> i64 !io
+  (if (fx<= reps 0)
+    best
+    (let* ((t0 (sys-time-ns))
+           (_ (xa-be-a64-pp-hoist-seg-base ir (map) (map) nil t nil))
+           (dt (fx- (sys-time-ns) t0)))
+      (xa-be-a64-seg-scale-rep ir (fx- reps 1) (if (and (fx> dt 0) (or (fx<= best 0) (fx< dt best))) dt best)))))
+
+;; Scaling probe for `sweep33_compiler_bigo_scaling_test`: `(list min-ns n)` for two sweeps of `n` displacements,
+;; using vector stores (no GPR write) when `st-p`, else loads that write `x0`.
+(def xa-be-a64-seg-scale-bench (st-p (n i64) (reps i64)) !io
+  (list (xa-be-a64-seg-scale-rep (xa-be-a64-st-sweep2 (if st-p 'str-rq 'ldr-rx) n) reps 0) n))

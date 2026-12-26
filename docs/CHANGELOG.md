@@ -6,6 +6,12 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- **AArch64 NEON base-displacement sharing:** At `-O2`, a lone 16-byte vector access now adds its displacement to the
+  buffer base instead of the index, so copy loops compute `base + offset` once. Repeated bases may also use `x17` within
+  one straight-line block. Zstandard decompression executes 2.0% fewer instructions on a text frame and 2.6% fewer on
+  a structured-record frame (long-repeat data is unchanged), with 480 to 544 bytes less code. Measured `-Os` and
+  `traits_demo` sizes and x86-64 output are unchanged. The pass stays linear on blocks with thousands of distinct
+  displacements.
 - Added an opt-in Zstandard Huffman literals encoder (`compress.zstd_huff_enc`) with reusable
   buffers and no warm per-block allocation. It emits RAW, RLE, and single- or four-stream
   compressed sections with direct or FSE-compressed weights, and it reuses a tree treelessly

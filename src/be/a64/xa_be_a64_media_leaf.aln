@@ -1118,7 +1118,9 @@
           (xa-be-a64-sb-flush (cdr ks) def-m (del active k) done1))))))
 
 ;; Scan segment `v[i..end]` collecting candidate `(op base disp)` runs `(base . asc-pos-list)`, breaking on base writes.
-(def- xa-be-a64-sb-collect (v i end n lbl-m lin-m call-use-m single-ret-p raw-mv-p active done)
+;; `bm` is the exact base mask of `active`, so only a write to an active base rescans it. Flushing past 32 active keys
+;; (at most 17 registers exist per segment) bounds the summed run spans, and so this pass, to O(N).
+(def- xa-be-a64-sb-collect (v i end n lbl-m lin-m call-use-m single-ret-p raw-mv-p active (bm i64) done)
   (if (fx> i end)
     (cdr (xa-be-a64-sb-flush (map-keys active) -1 active done))
     (let* ((ins (vec-ref v i)) (op (car ins))
@@ -1147,10 +1149,19 @@
                (nx-ud (xa-be-a64-peep-live-ud nx 0 0 nil))
                (nx-d (if (fx= nx-ud 536870911) 536870911 (fxshr nx-ud 29)))
                (a1 (put active k (cons base ps1)))
-               (fl (xa-be-a64-sb-flush (map-keys a1) nx-d a1 done)))
-          (xa-be-a64-sb-collect v (fx+ i 2) end n lbl-m lin-m call-use-m single-ret-p raw-mv-p (car fl) (cdr fl)))
-        (let ((fl (if (fx= d 0) (cons active done) (xa-be-a64-sb-flush (map-keys active) d active done))))
-          (xa-be-a64-sb-collect v (fx+ i 1) end n lbl-m lin-m call-use-m single-ret-p raw-mv-p (car fl) (cdr fl)))))))
+               (bm1 (fxor bm (fxshl 1 base)))
+               (kill (if (fx> (map-len a1) 32) -1 (fxand nx-d bm1))))
+          (if (fx= kill 0)
+            (xa-be-a64-sb-collect v (fx+ i 2) end n lbl-m lin-m call-use-m single-ret-p raw-mv-p a1 bm1 done)
+            (let ((fl (xa-be-a64-sb-flush (map-keys a1) kill a1 done)))
+              (xa-be-a64-sb-collect v (fx+ i 2) end n lbl-m lin-m call-use-m single-ret-p raw-mv-p
+                (car fl) (fxand bm1 (fx- -1 kill)) (cdr fl)))))
+        (let ((kill (fxand d bm)))
+          (if (fx= kill 0)
+            (xa-be-a64-sb-collect v (fx+ i 1) end n lbl-m lin-m call-use-m single-ret-p raw-mv-p active bm done)
+            (let ((fl (xa-be-a64-sb-flush (map-keys active) kill active done)))
+              (xa-be-a64-sb-collect v (fx+ i 1) end n lbl-m lin-m call-use-m single-ret-p raw-mv-p
+                (car fl) (fxand bm (fx- -1 kill)) (cdr fl)))))))))
 
 ;; Find first caller-saved GPR `r in [0..15]` not in `busy-m` and proven dead after non-empty `tail`.
 (def- xa-be-a64-sb-find-free (r busy-m tail lbl-m lin-m call-use-m single-ret-p raw-mv-p)
@@ -1161,29 +1172,76 @@
      r)
     (t (xa-be-a64-sb-find-free (fx+ r 1) busy-m tail lbl-m lin-m call-use-m single-ret-p raw-mv-p))))
 
-;; Assign free caller-saved GPRs `x0..x15` to collected segment runs, returning `(list first-m drop-m seg-used)`.
-(def- xa-be-a64-sb-assign (runs v n seg-s jcnt jsrc lbl-m lin-m call-use-m single-ret-p raw-mv-p seg-used first-m drop-m)
-  (if (null runs)
+;; True when `v[i..end]` is pure straight-line basic-block code (zero non-`xdbg_*` labels, branches, calls, traps, or `adr-*` ops).
+(def- xa-be-a64-sb-pure-bb-p ((v vec) (i i64) (end i64))
+  (cond
+    ((fx> i end) t)
+    ((xa-be-a64-xdbg-lbl-p (vec-ref v i)) (xa-be-a64-sb-pure-bb-p v (fx+ i 1) end))
+    ((case (car (vec-ref v i))
+       ((lbl b b-far bcond bcond-far cbz cbz-far cbnz cbnz-far tbz tbz-far tbnz tbnz-far
+         bl blr br ret brk svc hvc smc adr-lbl adr-lbl-add adr-ldr-x adr-str-x) t)
+       (else nil))
+     nil)
+    (t (xa-be-a64-sb-pure-bb-p v (fx+ i 1) end))))
+
+;; True when `ins` is a direct `bl` to an unmapped non-`rt_*` / non-`xfn_*` helper, whose `x17` use liveness does not model.
+(def- xa-be-a64-sb-unmapped-bl-p (ins call-use-m)
+  (and (eq (car ins) 'bl)
+       (let ((nm (cadr ins)))
+         (not (and (stringp nm)
+                   (or (and (mapp call-use-m) (has call-use-m nm))
+                       (xa-be-a64-str-pfx-p nm "rt_")
+                       (xa-be-a64-str-pfx-p nm "xfn_")))))))
+
+;; True when any instruction of `xs` is an unmapped `bl` (`xa-be-a64-sb-unmapped-bl-p`).
+(def- xa-be-a64-sb-has-unmapped-bl-p (xs call-use-m)
+  (cond
+    ((null xs) nil)
+    ((xa-be-a64-sb-unmapped-bl-p (car xs) call-use-m) t)
+    (t (xa-be-a64-sb-has-unmapped-bl-p (cdr xs) call-use-m))))
+
+;; True when `xs` reaches an explicit kill of `x17` or `ret`/`brk` before any unmapped `bl`. When the function has one
+;; anywhere (`ubl-p`), a branch first also fails: its target may reach that call.
+(def- xa-be-a64-sb-x17-nobl-ok-p (xs call-use-m ubl-p)
+  (cond
+    ((null xs) t)
+    ((xa-be-a64-peep-kills-gpr-p (car xs) 17) t)
+    ((or (eq (car (car xs)) 'ret) (eq (car (car xs)) 'brk)) t)
+    ((and ubl-p (not (null (xa-be-a64-lh-jmp-tgt (car xs))))) nil)
+    ((xa-be-a64-sb-unmapped-bl-p (car xs) call-use-m) nil)
+    (t (xa-be-a64-sb-x17-nobl-ok-p (cdr xs) call-use-m ubl-p))))
+
+;; Assign free caller-saved GPRs `x0..x15` (or `x17` inside a pure straight-line basic block) to collected segment runs,
+;; stopping once all 17 (mask 196607) are taken.
+(def- xa-be-a64-sb-assign (runs v n seg-s jcnt jsrc lbl-m lin-m call-use-m ubl-p single-ret-p raw-mv-p seg-used first-m drop-m)
+  (if (or (null runs) (fx= seg-used 196607))
     (list first-m drop-m seg-used)
     (let* ((run (car runs)) (base (car run)) (ps (cdr run))
            (p0 (car ps)) (pL (xa-word-ziv-last ps)))
       (if (not (xa-be-a64-sb-base-inv-p v p0 pL n p0 jcnt jsrc lbl-m lin-m base))
-        (xa-be-a64-sb-assign (cdr runs) v n seg-s jcnt jsrc lbl-m lin-m call-use-m single-ret-p raw-mv-p seg-used first-m drop-m)
+        (xa-be-a64-sb-assign (cdr runs) v n seg-s jcnt jsrc lbl-m lin-m call-use-m ubl-p single-ret-p raw-mv-p seg-used first-m drop-m)
         (let* ((busy (fxor seg-used (xa-be-a64-sb-busy v p0 (fx+ pL 1) n p0 jcnt jsrc lbl-m lin-m 0)))
                (p2 (fx+ pL 2))
                (e2 (if (fx< (fx+ p2 36) n) (fx+ p2 36) n))
                (tail (if (fx< p2 n) (xa-air-opt-lv-vec-to-list v p2 e2 nil) nil))
-               (xt (xa-be-a64-sb-find-free 0 busy tail lbl-m lin-m call-use-m single-ret-p raw-mv-p)))
+               (xt0 (xa-be-a64-sb-find-free 0 busy tail lbl-m lin-m call-use-m single-ret-p raw-mv-p))
+               (xt (if (and (fx< xt0 0) (pairp tail) (fx= (fxand busy (fxshl 1 17)) 0)
+                            (xa-be-a64-sb-pure-bb-p v p0 (fx+ pL 1))
+                            (xa-be-a64-sb-x17-nobl-ok-p tail call-use-m ubl-p)
+                            (xa-be-a64-pp-dead-after-p 17 tail lbl-m lin-m call-use-m single-ret-p single-ret-p raw-mv-p 32))
+                     17
+                     xt0)))
           (if (fx< xt 0)
-            (xa-be-a64-sb-assign (cdr runs) v n seg-s jcnt jsrc lbl-m lin-m call-use-m single-ret-p raw-mv-p seg-used first-m drop-m)
-            (xa-be-a64-sb-assign (cdr runs) v n seg-s jcnt jsrc lbl-m lin-m call-use-m single-ret-p raw-mv-p
+            (xa-be-a64-sb-assign (cdr runs) v n seg-s jcnt jsrc lbl-m lin-m call-use-m ubl-p single-ret-p raw-mv-p seg-used first-m drop-m)
+            (xa-be-a64-sb-assign (cdr runs) v n seg-s jcnt jsrc lbl-m lin-m call-use-m ubl-p single-ret-p raw-mv-p
               (fxor seg-used (fxshl 1 xt)) (put first-m p0 xt)
               (xa-air-sroa-clo-alias-ps (cdr ps) xt drop-m))))))))
 
-;; Find end index of the maximal barrier-free segment starting at `seg-s`, crossing only unreferenced or cold-diamond labels.
+;; Find end index of the maximal barrier-free segment (at most 2048 instructions) starting at `seg-s`, crossing only
+;; unreferenced or cold-diamond labels.
 (def- xa-be-a64-sb-seg-end ((v vec) i seg-s n jcnt jsrc lbl-m lin-m)
   (cond
-    ((fx>= i n) (fx- i 1))
+    ((or (fx>= i n) (fx>= (fx- i seg-s) 2048)) (fx- i 1))
     ((xa-be-a64-sb-barrier-p (vec-ref v i)) (fx- i 1))
     ((and (fx> i seg-s) (eq (car (vec-ref v i)) 'lbl))
      (let* ((l (cadr (vec-ref v i)))
@@ -1195,19 +1253,19 @@
     (t (xa-be-a64-sb-seg-end v (fx+ i 1) seg-s n jcnt jsrc lbl-m lin-m))))
 
 ;; Walk all call-free segments of `v[0..n)` (crossing verified cold negative-index diamonds) collecting `(first-m . drop-m)`.
-(def- xa-be-a64-sb-walk (v i n jcnt jsrc lbl-m lin-m call-use-m single-ret-p raw-mv-p first-m drop-m)
+(def- xa-be-a64-sb-walk (v i n jcnt jsrc lbl-m lin-m call-use-m ubl-p single-ret-p raw-mv-p first-m drop-m)
   (cond
     ((fx>= i n) (cons first-m drop-m))
     ((xa-be-a64-sb-barrier-p (vec-ref v i))
-     (xa-be-a64-sb-walk v (fx+ i 1) n jcnt jsrc lbl-m lin-m call-use-m single-ret-p raw-mv-p first-m drop-m))
+     (xa-be-a64-sb-walk v (fx+ i 1) n jcnt jsrc lbl-m lin-m call-use-m ubl-p single-ret-p raw-mv-p first-m drop-m))
     (t (let ((e (xa-be-a64-sb-seg-end v i i n jcnt jsrc lbl-m lin-m)))
          (if (fx< (fx- e i) 3)
-           (xa-be-a64-sb-walk v (fx+ e 1) n jcnt jsrc lbl-m lin-m call-use-m single-ret-p raw-mv-p first-m drop-m)
-           (let ((runs (xa-be-a64-sb-collect v i e n lbl-m lin-m call-use-m single-ret-p raw-mv-p (map) nil)))
+           (xa-be-a64-sb-walk v (fx+ e 1) n jcnt jsrc lbl-m lin-m call-use-m ubl-p single-ret-p raw-mv-p first-m drop-m)
+           (let ((runs (xa-be-a64-sb-collect v i e n lbl-m lin-m call-use-m single-ret-p raw-mv-p (map) 0 nil)))
              (if (null runs)
-               (xa-be-a64-sb-walk v (fx+ e 1) n jcnt jsrc lbl-m lin-m call-use-m single-ret-p raw-mv-p first-m drop-m)
-               (let ((as (xa-be-a64-sb-assign runs v n i jcnt jsrc lbl-m lin-m call-use-m single-ret-p raw-mv-p 0 first-m drop-m)))
-                 (xa-be-a64-sb-walk v (fx+ e 1) n jcnt jsrc lbl-m lin-m call-use-m single-ret-p raw-mv-p (nth 0 as) (nth 1 as))))))))))
+               (xa-be-a64-sb-walk v (fx+ e 1) n jcnt jsrc lbl-m lin-m call-use-m ubl-p single-ret-p raw-mv-p first-m drop-m)
+               (let ((as (xa-be-a64-sb-assign runs v n i jcnt jsrc lbl-m lin-m call-use-m ubl-p single-ret-p raw-mv-p 0 first-m drop-m)))
+                 (xa-be-a64-sb-walk v (fx+ e 1) n jcnt jsrc lbl-m lin-m call-use-m ubl-p single-ret-p raw-mv-p (nth 0 as) (nth 1 as))))))))))
 
 ;; Emit rewritten IR from `v[0..n)` using `(first-m, drop-m)`.
 (def- xa-be-a64-sb-emit (v i n first-m drop-m acc)
@@ -1233,7 +1291,8 @@
       ir
       (let* ((ix (xa-be-a64-lh-index-pub v 0 n (map) (map)))
              (jsrc (xa-be-a64-cd-jsrc v 0 n (map)))
-             (rw (xa-be-a64-sb-walk v 0 n (cdr ix) jsrc lbl-m lin-m call-use-m single-ret-p raw-mv-p (map) (map))))
+             (ubl-p (xa-be-a64-sb-has-unmapped-bl-p ir call-use-m))
+             (rw (xa-be-a64-sb-walk v 0 n (cdr ix) jsrc lbl-m lin-m call-use-m ubl-p single-ret-p raw-mv-p (map) (map))))
         (if (fx= (map-len (car rw)) 0) ir (xa-be-a64-sb-emit v 0 n (car rw) (cdr rw) nil))))))
 
 ;;; ============================================================================
