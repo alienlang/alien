@@ -462,7 +462,8 @@
 ;; Compile jobs of one tier: the Stage-0 VM executable, the ml_mobile FP-environment test and each Touch core object.
 (def- compile-specs ((wd str) (t0 Tier)) -> (list any) (!io !exec)
   (core-obj-specs wd t0 (touch-core)
-    (list (vec (cat (tier-name t0) " stage0_vm build")
+    (list (touch-abi-spec t0)
+          (vec (cat (tier-name t0) " stage0_vm build")
                (append (tier-base t0) (list "-o" (art wd t0 "stage0_vm") "tools/bootstrap/stage0_vm.c" "-lm"))
                nil nil 300)
           (vec (cat (tier-name t0) " ml_mobile ampk_fenv.o")
@@ -514,6 +515,12 @@
     tail
     (cons (touch-aln-spec wd (car (car hs))) (touch-aln-specs wd (cdr hs) tail))))
 
+;; Check the ABI table that the Touch harnesses use with the compiler of tier t0 during the compile phase.
+(def- touch-abi-spec ((t0 Tier)) -> any
+  (vec (cat (tier-name t0) " touch ABI table check")
+       (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/c11/touch_abi_check.aln" (tier-cc t0))
+       nil nil 300))
+
 ;; Emit R79 literal-pool AMBC/AOT fixtures into wd/touch-str-pool during the compile phase.
 (def- touch-str-pool-emit-spec ((wd str)) -> any !exec
   (vec "touch R79 str-pool fixtures emit"
@@ -534,7 +541,7 @@
   (let ((sdir (cat wd "/touch-str-pool")))
     (vec (cat (tier-name t0) " touch test_r79_aot_str_pool_c build")
          (append (tier-base t0)
-                 (append (list "-Iext/touch/core" "-DAM_TEST_VTABLES_R79_POOL"
+                 (append (list "-Iext/touch/core" "-DAM_TEST_VTABLES=V(pool601) V(bytes10) V(big10)"
                                (sh/path-join wd "touch_test_r79_aot_str_pool_c.o")
                                "tests/touch/touch_test_abi.c"
                                (cat sdir "/pool601.c") (cat sdir "/bytes10.c") (cat sdir "/big10.c"))

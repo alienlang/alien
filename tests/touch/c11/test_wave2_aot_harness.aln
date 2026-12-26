@@ -1,23 +1,31 @@
 ;;; tests/touch/c11/test_wave2_aot_harness.aln -- Pure-Alien Wave 2 3-way AMBP parity,
 ;;; randomized VM==AOT fuzz, metered release-AOT trap, and mutual-HMAC hot-reload harness.
 ;;; Compiled via build/alien --obj and linked with generated app_*.c + touch_test_abi.c
-;;; (-DAM_TEST_VTABLES_WAVE2) + ext/touch/core/am_*.c.
+;;; (-DAM_TEST_VTABLES=...) + ext/touch/core/am_*.c.
 
 (import touch_ffi_core :as fc)
+(import touch_abi :only (abi-size abi-set call-built))
 (import touch_vnode_helper :as vh)
 
 (extern-c c-vtable "am_t_vtable" ((idx i32)) -> c-ptr)
 (extern-c c-val-get-i64 "am_t_val_get_i64" ((v u64) (out c-ptr)) -> i32)
-(extern-c c-rel-auth-sz "am_t_reload_auth_sizeof" () -> u64)
-(extern-c c-rel-auth-init "am_t_reload_auth_init" ((a c-ptr) (k c-ptr)) -> void)
-(extern-c c-rel-challenge "am_t_reload_challenge" ((a c-ptr) (nh c-ptr)) -> void)
-(extern-c c-rel-set-seq "am_t_reload_auth_set_seq" ((a c-ptr) (seq u64)) -> void)
-(extern-c c-rel-verify "am_t_reload_verify_req" ((a c-ptr) (req c-ptr) (n u64)) -> i32)
-(extern-c c-rel-prebody "am_t_reload_check_prebody" ((hdr c-ptr) (n u64) (out-len c-ptr)) -> i32)
-(extern-c c-rel-host-mac "am_t_reload_host_mac"
-  ((key c-ptr) (nh c-ptr) (nc c-ptr) (seq u64) (st i32) (out c-ptr)) -> void)
-(extern-c c-hot-reload-auth "am_t_app_hot_reload_auth"
-  ((app c-ptr) (auth c-ptr) (req c-ptr) (n u64) (pe c-ptr) (me c-ptr) (mac c-ptr)) -> i32)
+
+;; The reload handshake of am_reload.c. Release builds leave it out and do not run its checks, so there each call gives -1.
+(def- c-rel-auth-init ((a int) (k int)) -> i64 !ffi (call-built fc/c-build-fn "am_reload_auth_init" -1 a k))
+(def- c-rel-challenge ((a int) (nh int)) -> i64 !ffi (call-built fc/c-build-fn "am_reload_challenge" -1 a nh))
+(def- c-rel-set-seq ((a int) (seq int)) -> i64 !ffi (progn (abi-set "AmReloadAuth" "last_reload_seq" a seq) 0))
+(def- c-rel-verify ((a int) (req int) (n i64)) -> i64 (!io !ffi)
+  (let* ((outs (fc/xalloc 40))
+         (rc (call-built fc/c-build-fn "am_reload_verify_request" -1 a req n
+               outs (fc/ptr-add outs 8) (fc/ptr-add outs 16) (fc/ptr-add outs 24))))
+    (fc/xfree outs)
+    rc))
+(def- c-rel-prebody ((hdr int) (n i64) (out-len int)) -> i64 !ffi
+  (call-built fc/c-build-fn "am_reload_check_prebody" -1 hdr n out-len))
+(def- c-rel-host-mac ((key int) (nh int) (nc int) (seq int) (st i64) (out int)) -> i64 !ffi
+  (call-built fc/c-build-fn "am_reload_host_mac" -1 key nh nc seq st out))
+(def- c-hot-reload-auth ((app int) (auth int) (req int) (n i64) (pe int) (me int) (mac int)) -> i64 !ffi
+  (call-built fc/c-build-fn "am_app_hot_reload_authenticated" -1 app auth req n 0 0 pe me mac))
 
 ;; Record a failure message to stderr and increment global fail slot 10.
 (def- fail-msg ((label str) (msg str)) -> i64 (!io !ffi)
@@ -353,7 +361,7 @@
 
 ;; Negative hot-reload auth, prebody boundary, and AmReloadAuth re-init checks (dev builds only).
 (def- check-hot-reload-neg ((app int) (key int) (nh int) (req int) (rlen i64) (rseq int)) -> i64 (!io !ffi)
-  (let* ((asz (c-rel-auth-sz))
+  (let* ((asz (abi-size "AmReloadAuth"))
          (auth (fc/xalloc asz))
          (pe (fc/xalloc 72))
          (me (fc/xalloc 32))
@@ -405,7 +413,7 @@
             (fc/xfree blen) (fc/xfree bp) (fc/xfree ev)
             (if (not (fx= brc 0))
               (fail-msg "hot_reload_boot" (cat "boot rc=" (str brc)))
-              (let* ((auth (fc/xalloc (c-rel-auth-sz)))
+              (let* ((auth (fc/xalloc (abi-size "AmReloadAuth")))
                      (pe (fc/xalloc 72))
                      (me (fc/xalloc 32))
                      (hmac (fc/xalloc 32))

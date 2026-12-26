@@ -271,7 +271,9 @@
          (leaf-os (if release (list core-o aot-o lay-o rec-o codec-o vm-o)
                     (list core-o aot-o rl-o lay-o rec-o delta-o codec-o vm-o)))
          (argv (append (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
-                             "-DAM_TEST_VTABLES_WAVE2" "-Iext/touch/core"
+                             (cat "-DAM_TEST_VTABLES=V(counter) V(pulse) V(spacer) V(edge) V(inftail) V(fib) V(stack) V(trap_abs) "
+                                  "V(trap_clamp) V(shadow) V(r15scope)")
+                             "-Iext/touch/core"
                              obj "tests/touch/touch_test_abi.c")
                        (append aot-cs-full
                                (append rel-flag

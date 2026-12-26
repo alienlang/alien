@@ -321,9 +321,15 @@
   ;; R15 M-5 gate: gcc AND clang build every mobile C11 unit warning-free
   ;; (-std=c11 -Wall -Wextra -Werror -O2) in dev and release modes; a missing
   ;; compiler is reported as [SKIP], never as PASS.
+  ;; The Touch ABI table is compared here with the assertions of touch_test_abi.c, which both compilers build in every mode.
   (def c11-warning-gate ((dir str)) -> i64 (!io !exec !fs-ro)
-    (let ((obj (cat dir "/warn.o")))
-      (+ (if (null (sh/sys-which "gcc"))
+    (let ((obj (cat dir "/warn.o"))
+          (ccs (append (if (null (sh/sys-which "gcc")) nil (list "gcc")) (if (null (find-clang)) nil (list "clang")))))
+      (+ (if (null ccs)
+           0
+           (run "Touch ABI table and assertions, with negative controls"
+             (append (list "build/alien-run" "--lib-dir" "lib" "tests/touch/c11/touch_abi_check.aln") ccs)))
+         (if (null (sh/sys-which "gcc"))
            (progn (print "[SKIP] C11 -Werror gcc: gcc not found") 0)
            (+ (warning-loop "gcc" nil (warning-units) obj 0)
               (warning-loop "gcc" (list "-DALIEN_TOUCH_RELEASE") (warning-units) obj 0)))

@@ -291,7 +291,8 @@
     (print "[PASS] R16: a parent emptied by a committed patch can be refilled")
     0))
 
-;; Re-entrant measure_text callback testing BUSY refusal and deferred destroy.
+;; Re-entrant measure_text callback testing BUSY refusal and deferred destroy. C passes the font id and weight, the line limit
+;; and the length as uint16_t, so only their low 16 bits are defined.
 (def- reentrant-mt ((ctx int) (fid i64) (fw i64) (fs i64) (mw i64) (ml i64)
                     (s int) (sl i64) (ow int) (oh int)) -> i64 (!io !ffi)
   (let ((host (fc/c-slot-get-u64 8)))
@@ -308,7 +309,8 @@
         (if (not (fx= (fc/c-slot-get 9) 0)) (ios/c-ios-destroy host) 0)
         (fc/xfree ev) (fc/xfree junk) (fc/xfree pw) (fc/xfree inner))
       0)
-    (ios/c-call-measure-text (fc/c-slot-get-u64 14) ctx fid fw fs mw ml s sl ow oh)))
+    (ios/c-call-measure-text (fc/c-slot-get-u64 14) ctx (fxand fid 65535) (fxand fw 65535) fs mw (fxand ml 65535) s
+      (fxand sl 65535) ow oh)))
 
 ;; Test HIGH-2: measure_text re-entry refusal and deferred destroy.
 (def- test-h2-measure-reentry ((m int) (fixture str)) -> i64 (!io !fs-ro !ffi)

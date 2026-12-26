@@ -1,6 +1,6 @@
 ;;; tests/touch/c11/test_r79_aot_branch_work_c.aln -- Pure-Alien Round 79 VM == AOT branch metering parity probe.
 ;;; Compiled via build/alien --obj and linked with generated r79_*.c AOT modules + touch_test_abi.c
-;;; (-DAM_TEST_VTABLES_R79_BRANCH) + ext/touch/core/am_*.c.
+;;; (-DAM_TEST_VTABLES=...) + ext/touch/core/am_*.c.
 
 (import touch_ffi_core :as fc)
 

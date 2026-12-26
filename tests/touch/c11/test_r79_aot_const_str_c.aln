@@ -1,12 +1,11 @@
 ;;; tests/touch/c11/test_r79_aot_const_str_c.aln -- Pure-Alien BugSwarm R79 AOT string-literal interning parity probe.
 ;;; Compiled via build/alien --obj and linked with generated r79_str_loop.c + touch_test_abi.c
-;;; (-DAM_TEST_VTABLES_R79_CONST) + ext/touch/core/am_*.c.
+;;; (-DAM_TEST_VTABLES=...) + ext/touch/core/am_*.c.
 
 (import touch_ffi_core :as fc)
 (import touch_vnode_helper :as vh)
 
 (extern-c c-vtable "am_t_vtable" ((idx i32)) -> c-ptr)
-(extern-c c-rt-const-str "am_t_rt_const_str" ((app c-ptr) (slot u32) (s c-ptr) (n u32) (oerr c-ptr)) -> u64)
 
 ;; Fill an AmEvRec (64 B) for AM_EV_VIEWPORT (390x844, scale 32, insets 44/34).
 (def- fill-vp-rec ((rec int)) -> i64 !ffi
@@ -91,7 +90,7 @@
                         (_3 (fc/c-am-get-stats aot st))
                         (peak (fc/rd-u32 st 8))
                         (_4 (fc/c-app-set aot 7 0))
-                        (_5 (c-rt-const-str aot (fc/c-app-get aot 6) ok-s 2 oerr))
+                        (_5 (fc/c-rt-const-str (fc/c-app-ptr aot 3) (fc/c-app-get aot 6) ok-s 2 oerr))
                         (oob (fc/rd-i32 oerr 0))
                         (trap (fc/c-app-get aot 45))
                         (used (fc/c-app-get aot 69))

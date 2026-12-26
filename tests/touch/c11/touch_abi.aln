@@ -1,0 +1,329 @@
+;;; tests/touch/c11/touch_abi.aln -- The C ABI facts that the Alien Touch tests rely on, as one table.
+;;;
+;;; The tests read and write AmApp, AmExecCtx, AmMockUIKit and other engine structs directly, and call C functions through
+;;; their real signatures. The offsets, sizes, constants and signatures that they need for this come from this table, through
+;;; the macros below. ../touch_test_abi.c, which every test program links, asserts the same rows against the headers with the
+;;; compiler and flags that build it. touch_abi_check.aln compares the two texts and builds the assertions in every mode.
+;;;
+;;; Types: u8 u16 i16 u32 i32 u64 i64 size f64 bool void, "Name" for a C type of that name, (enum "Name"), (* T),
+;;; (*c T) for a pointer to const T, and (fn ret arg ...) for a function pointer.
+;;; A condition says which builds have the thing: nil (all), dev (not release), vm (not AOT-only) or both (dev and vm). A row
+;;; for the Phase 0 build, which has only the inline helpers and frozen constants, says phase0, or all if others have it too.
+
+(module touch_abi
+  (export abi-table abi-off abi-size abi-const abi-field abi-set abi-get abi-word abi-put call-abi call-member extern-abi
+    call-built built-fn arg-u32 arg-i32 no-member prune-unused)
+
+  ;; Rows (struct condition size (member offset type) ...).
+  (def- struct-rows () -> (list any)
+    '(("AmArena" all 32
+       ("base" 0 (* u8)) ("cap" 8 size) ("used" 16 size) ("arena_id" 24 u8))
+      ("AmApp" nil 197936
+       ("magic" 0 u32) ("host_policy_mask" 4 u32) ("busy" 16 u32) ("owns_slab" 20 bool) ("gc_runs" 40 u32)
+       ("gc_compactions" 44 u32) ("cfg.tree_snapshot_bytes" 72 u32) ("cfg.patch_buf_bytes" 64 u32)
+       ("cfg.mcache_max_entries" 84 u32) ("cfg.bc_max_strs" 104 u32) ("cfg.code_str_arena_bytes" 108 u32)
+       ("slab_bytes" 120 size) ("frame" 128 "AmArena") ("frame.cap" 136 size) ("frame.used" 144 size)
+       ("nursery[0]" 160 "AmArena") ("nursery[0].base" 160 (* u8)) ("nursery[0].used" 176 size) ("nursery[1]" 192 "AmArena")
+       ("nursery[1].base" 192 (* u8)) ("nursery[1].used" 208 size) ("old_gen[0]" 224 "AmArena")
+       ("old_gen[0].base" 224 (* u8)) ("old_gen[0].used" 240 size) ("old_gen[1]" 256 "AmArena")
+       ("old_gen[1].base" 256 (* u8)) ("old_gen[1].used" 272 size) ("patch_buf" 320 (* u8)) ("tree_buf[0]" 336 (* u8))
+       ("tree_buf[1]" 344 (* u8)) ("mcache_count" 436 u32) ("mcache_env_gen" 440 u32)
+       ("staged_scroll[0].list_id" 119264 u32) ("staged_scroll[0].scroll_y" 119272 i64)
+       ("staged_scroll[0].velocity" 119280 i32) ("staged_scroll[0].sample_seq" 119284 u32)
+       ("staged_scroll[0].origin_gen" 119288 u32) ("code[0]" 192992 "AmCodeSlot") ("code[0].loaded" 192992 bool)
+       ("code[0].is_aot" 192993 bool) ("code[0].schema_hash" 193016 u64) ("code[0].strs" 193128 (* u64))
+       ("code[0].str_arena" 193136 "AmArena") ("code[0].str_arena.used" 193152 size) ("code[1]" 193168 "AmCodeSlot")
+       ("code[1].loaded" 193168 bool) ("code[1].is_aot" 193169 bool) ("code[1].schema_hash" 193192 u64)
+       ("code[1].strs" 193304 (* u64)) ("code[1].str_arena" 193312 "AmArena") ("code[1].str_arena.used" 193328 size)
+       ("code_active" 193344 u32) ("state_active" 193348 u32) ("old_active" 193352 u32) ("tree_active" 193356 u32)
+       ("has_tree" 193360 bool) ("force_full_reset" 193361 bool) ("unacked_effects" 193362 bool)
+       ("committed_view_epoch" 193364 u32) ("next_view_epoch" 193368 u32) ("committed_code_epoch" 193372 u32)
+       ("committed_frame_seq" 193376 u32) ("committed_measure_env_gen" 193380 u32) ("committed_vp.w" 193384 i32)
+       ("committed_vp.h" 193388 i32) ("committed_vp.safe_top" 193392 i32) ("committed_vp.safe_bot" 193396 i32)
+       ("committed_vp.scale" 193400 i32) ("committed_vp.safe_left" 193404 i32) ("committed_vp.safe_right" 193408 i32)
+       ("committed_vp.keyboard_bot" 193412 i32) ("committed_state" 193416 u64) ("next_effect_id" 193424 u32)
+       ("pending_async_count" 193428 u32) ("pending_async[0].kind" 193432 u8) ("pending_async[0].id" 193436 u32)
+       ("turn_state" 195512 (enum "AmTurnState")) ("turn.token" 195528 u64) ("turn.is_full_reset" 195536 bool)
+       ("turn.state_changed" 195538 bool) ("turn.compacted" 195539 bool) ("turn.tree_changed" 195540 bool)
+       ("turn.measure_env_gen" 195560 u32) ("turn.vp.w" 195564 i32) ("turn.vp.h" 195568 i32) ("turn.vp.scale" 195580 i32)
+       ("turn.view_root" 195608 u64) ("turn.frame_mark" 195616 size) ("turn.fuel_mark" 195624 i64)
+       ("turn.work_mark" 195632 i64) ("turn.staged_scroll_count" 197716 u32) ("turn.staged_edit_count" 197724 u32)
+       ("turn.effect_count" 197728 u32) ("turn.fast_scroll_state" 197755 u8) ("ctx" 197784 "AmExecCtx")
+       ("ctx.arena" 197792 (* "AmArena")) ("ctx.fuel" 197872 i64) ("ctx.work" 197880 i64) ("ctx.trap" 197892 i32)
+       ("stats.last_patch_ops" 197920 u32))
+      ("AmExecCtx" nil 120
+       ("app" 0 (* "AmApp")) ("arena" 8 (* "AmArena")) ("spaces[0]" 16 (*c "AmArena")) ("nspaces" 80 u32) ("depth" 84 u32)
+       ("fuel" 88 i64) ("work" 96 i64) ("trap" 108 i32) ("code_slot" 112 (* void)))
+      ("AmSlabConfig" nil 68
+       ("code_str_arena_bytes" 60 u32))
+      ("AmVNodeObj" nil 152
+       ("lazy_max_overscan" 42 u16) ("scroll_target_y_q4" 48 i64) ("style" 64 "AmLayoutStyle")
+       ("props" 128 (* "AmPropEntry")))
+      ("AmLayoutStyle" nil 60)
+      ("AmBindEntry" nil 8)
+      ("AmReloadAuth" dev 64
+       ("last_reload_seq" 48 u64))
+      ("AmMockUIKit" nil 1911104
+       ("views[0]" 0 "AmMockView") ("next_slot" 1902596 u32) ("live_count" 1902600 u32) ("root_id" 1902604 u32)
+       ("mutation_calls" 1902608 u32) ("reset_calls" 1902612 u32) ("measure_calls" 1902616 u32)
+       ("presentation[0].screen_id" 1902632 u32) ("presentation[0].root_node_id" 1902636 u32)
+       ("presentation[0].pres_kind" 1902640 u8) ("presentation[0].title_len" 1902656 u16) ("presentation_depth" 1911080 u8)
+       ("fail_on_mutation_n" 1911084 u32) ("destroy_host_on_next_set_frame" 1911088 bool)
+       ("host_for_reentrant_destroy" 1911096 (* "AmIosHost")))
+      ("AmMockView" nil 3696
+       ("alive" 0 bool) ("node_id" 4 u32) ("kind" 8 (enum "AmViewKind")) ("parent_id" 12 u32) ("children[0]" 16 u32)
+       ("child_count" 1040 u32) ("x_q4" 1044 i32) ("y_q4" 1048 i32) ("w_q4" 1052 i32) ("h_q4" 1056 i32)
+       ("props[0]" 1060 i32) ("enabled" 1204 i32) ("text[0]" 1208 u8) ("placeholder[0]" 2232 u8) ("text_len" 3256 u16)
+       ("placeholder_len" 3258 u16) ("native_kind[0]" 3260 u8) ("native_kind_len" 3326 u16) ("native_config[0]" 3328 u8)
+       ("native_config_len" 3456 u16) ("handlers[0]" 3460 u32) ("handler_epoch[0]" 3536 u32) ("tap_handler_id" 3612 u32)
+       ("tap_view_epoch" 3616 u32) ("list_id" 3620 u32) ("total" 3624 u32) ("first" 3628 u32) ("end" 3632 u32)
+       ("scroll_gen" 3636 u32) ("jump_seq" 3640 u32) ("bind_incarnation" 3648 u64) ("logical_base_y_q4" 3672 i64)
+       ("scroll_y_q4" 3688 i64))
+      ("AmIosPresentation" nil 32)
+      ("AmNativeServiceArgs" nil 10016
+       ("has_title" 0 bool) ("has_text" 1 bool) ("has_url" 2 bool) ("text[0]" 136 u8) ("text_len" 7944 size))
+      ("AMUIKitOps" nil 136
+       ("reset_all" 0 (fn i32 (* void))) ("create_view" 8 (fn i32 (* void) u32 (enum "AmViewKind")))
+       ("set_frame" 56 (fn i32 (* void) u32 i32 i32 i32 i32)) ("set_prop_str" 72 (fn i32 (* void) u32 u16 (*c u8) u16))
+       ("unset_prop" 80 (fn i32 (* void) u32 u16))
+       ("measure_text" 96 (fn i32 (* void) u16 u16 i32 i32 u16 (*c u8) u16 (* i32) (* i32))))
+      ("AmAnimEngine" nil 7192)
+      ("AmAnimHandle" nil 4
+       ("slot" 0 u16) ("generation" 2 u16))))
+
+  ;; Rows (C-expression condition value).
+  (def- const-rows () -> (list any)
+    '(("AM_ERR_INVALID" nil -1) ("AM_ERR_BUSY" nil -21) ("AM_IOS_MAX_PRESENT_DEPTH" nil 8) ("AM_MOCK_MAX_VIEWS" nil 512)
+      ("AM_MOCK_MAX_CHILDREN" nil 256) ("AM_EV_KIND_MAX_UI" nil 18) ("AM_PROP_FOCUSED" all 32) ("sizeof(void *)" nil 8)
+      ("AM_OK" phase0 0) ("AM_ERR_RELOAD_SEQ" phase0 -29) ("AM_I_MOB_MIN" phase0 -288230376151711744)
+      ("AM_I_MOB_MAX" phase0 288230376151711743) ("AM_MAGIC_AMBP" phase0 1346522433) ("AM_MAGIC_AMEV" phase0 1447382337)
+      ("AM_MAGIC_AMEF" phase0 1178946881) ("AM_MAGIC_AMMQ" phase0 1364020545) ("AM_MAGIC_AMMR" phase0 1380797761)
+      ("AM_MAGIC_AMST" phase0 1414745409) ("AM_MAGIC_AMBC" phase0 1128418625) ("AM_AMBP_HDR_SIZE" phase0 20)
+      ("AM_AMEV_REC_HDR_SIZE" phase0 44) ("AM_AMMQ_HDR_SIZE" phase0 24) ("AM_AMBC_HDR_SIZE" phase0 48)
+      ("AM_BP_SCROLL_RESTORE" phase0 15) ("AM_PROP_SCROLL_CONTENT_H" phase0 17) ("AM_PROP_TEST_ID" phase0 105)
+      ("AM_OP_COUNT" phase0 36) ("AM_MAX_PRESENT_DEPTH" phase0 8) ("AM_PROP_SCALE_Q8" phase0 23)
+      ("AM_PROP_INPUT_TYPE" phase0 30) ("AM_PROP_RETURN_KEY" phase0 31)))
+
+  ;; Rows (function condition ret arg ...).
+  (def- fn-rows () -> (list any)
+    '(("am_amev_write_header" nil i32 (* u8) size u16 u32 u32 u32)
+      ("am_amef_add" nil i32 (* "AmEfWriter") u32 u8 (*c u8) u32)
+      ("am_ammq_write_header" nil i32 (* u8) u16 u64 u32 u32)
+      ("am_ammr_write_header" nil i32 (* u8) size u16 u64 u32 u32)
+      ("am_pw_finish" nil void (* "AmPw") u16 u32 u32)
+      ("am_pw_create" nil void (* "AmPw") u32 u8)
+      ("am_pw_present_begin" nil void (* "AmPw") u8 u32)
+      ("am_pw_present_entry" nil void (* "AmPw") u32 u32 u8 (*c u8) u16)
+      ("am_pw_set_i32" nil void (* "AmPw") u32 u16 i32)
+      ("am_pw_set_str" nil void (* "AmPw") u32 u16 (*c u8) u16)
+      ("am_pw_unset" nil void (* "AmPw") u32 u16)
+      ("am_pw_bind" nil void (* "AmPw") u32 u8 u32)
+      ("am_app_create_with_config" nil (* "AmApp") u32 (*c "AmSlabConfig"))
+      ("am_rt_const_str" nil u64 (* "AmExecCtx") u32 (*c u8) u32 (* i32))
+      ("am_bc_apply_delta" dev i32 (*c u8) size (*c u8) size (* u8) size (* size))
+      ("am_reload_auth_init" dev void (* "AmReloadAuth") (*c u8))
+      ("am_reload_challenge" dev void (* "AmReloadAuth") (*c u8))
+      ("am_reload_verify_request" dev i32 (* "AmReloadAuth") (*c u8) size (* (*c u8)) (* u32) (* u64) (* u8))
+      ("am_reload_check_prebody" dev i32 (*c u8) size (* u32))
+      ("am_reload_host_mac" dev void (*c u8) (*c u8) (*c u8) u64 i32 (* u8))
+      ("am_app_hot_reload_authenticated" dev i32 (* "AmApp") (* "AmReloadAuth") (*c u8) size (*c u8) size
+       (* "AmPatchEnvelope") (* "AmMeasureEnvelope") (* u8))
+      ("am_ios_host_create" nil (* "AmIosHost") u32 (*c "AMUIKitOps") (* void))
+      ("am_ios_host_create_with_config_profile" nil (* "AmIosHost") u32 u32 (*c "AMUIKitOps") (* void) (*c "AmSlabConfig"))
+      ("am_ios_host_send_text_change" nil i32 (* "AmIosHost") u32 u32 u32 u32 (*c u8) u16 u32)
+      ("am_ios_host_send_text_submit" nil i32 (* "AmIosHost") u32 u32 u32 u32 (*c u8) u16 u32)
+      ("am_ios_host_send_pan" nil i32 (* "AmIosHost") u32 u32 u32 i32 i32 i16 i16 u32 u32)
+      ("am_ios_host_send_native_event" nil i32 (* "AmIosHost") u32 u32 u32 i32 u32 i32 (*c u8) u16 u32)
+      ("am_ios_host_send_effect_result" nil i32 (* "AmIosHost") u32 i32 u32 (*c u8) u16 u32)
+      ("am_ios_host_send_deep_link" nil i32 (* "AmIosHost") (*c u8) u16 u32)
+      ("am_ios_host_enqueue_deep_link" nil i32 (* "AmIosHost") (*c u8) u16)
+      ("am_ios_host_load_bytecode" vm i32 (* "AmIosHost") (*c u8) size)
+      ("am_ios_host_hot_reload" both i32 (* "AmIosHost") (*c u8) size (*c u8) size)
+      ("am_ios_host_hot_reload_diff" both i32 (* "AmIosHost") (*c u8) size (*c u8) size)
+      ("am_ios_host_hot_reload_authenticated" both i32 (* "AmIosHost") (* "AmReloadAuth") (*c u8) size (*c u8) size (* u8))
+      ("am_ios_host_tape_start" both i32 (* "AmIosHost"))
+      ("am_ios_host_tape_stop" both i32 (* "AmIosHost"))
+      ("am_ios_host_tape_count" both u32 (*c "AmIosHost"))
+      ("am_ios_host_tape_recording" both bool (*c "AmIosHost"))
+      ("am_ios_host_tape_replay_reload" both i32 (* "AmIosHost") (*c u8) size u32 (* "AmTapeReplayReport"))
+      ("am_anim_is_active" nil bool (*c "AmAnimEngine") "AmAnimHandle")
+      ("am_anim_cancel" nil bool (* "AmAnimEngine") "AmAnimHandle")
+      ("am_anim_spring_retarget" nil bool (* "AmAnimEngine") "AmAnimHandle" f64)
+      ("am_anim_get_state" nil bool (*c "AmAnimEngine") "AmAnimHandle" (* f64) (* f64))
+      ("am_anim_hero_get_rect" nil bool (*c "AmAnimEngine") "AmAnimHandle" (* "AmHeroRect"))
+      ("am_i_mob_in_range" phase0 bool i64)
+      ("am_mob_add" phase0 bool i64 i64 (* i64))
+      ("am_mob_sub" phase0 bool i64 i64 (* i64))
+      ("am_mob_mul" phase0 bool i64 i64 (* i64))
+      ("am_mob_div_trunc" phase0 i32 i64 i64 (* i64))
+      ("am_mob_mod_trunc" phase0 i32 i64 i64 (* i64))
+      ("am_mob_shl" phase0 i32 i64 i64 (* i64))
+      ("am_mob_shr_arith" phase0 i32 i64 i64 (* i64))
+      ("am_mob_shr_log" phase0 i32 i64 i64 (* i64))
+      ("am_muldiv_floor_u64" phase0 u64 u64 u64 u64)
+      ("am_val_from_i59" phase0 u64 i64)
+      ("am_val_to_i59" phase0 i64 u64)
+      ("am_val_is_fixnum" phase0 bool u64)
+      ("am_val_is_nil" phase0 bool u64)
+      ("am_val_is_bool" phase0 bool u64)
+      ("am_val_truthy" phase0 bool u64)
+      ("am_utf8_truncate_len" phase0 size (*c u8) size size)
+      ("am_lazy_worst_vis_rows" phase0 u32 u32 i32 i32)
+      ("am_wr_u32" phase0 void (* u8) u32)
+      ("am_rd_u32" phase0 u32 (*c u8))
+      ("am_wr_i64" phase0 void (* u8) i64)
+      ("am_rd_i64" phase0 i64 (*c u8))
+      ("am_bc_enc_call" phase0 u32 u8 u8 u8 u16)
+      ("am_bc_op" phase0 u8 u32)
+      ("am_bc_call_dst" phase0 u8 u32)
+      ("am_bc_call_base" phase0 u8 u32)
+      ("am_bc_call_fn" phase0 u16 u32)
+      ("am_arena_alloc_raw" phase0 (* void) (* "AmArena") size)
+      ("am_arena_alloc_obj" phase0 (* "AmObjHdr") (* "AmArena") u8 u32)
+      ("am_arena_alloc_obj_uninit" phase0 (* "AmObjHdr") (* "AmArena") u8 u32)
+      ("am_profile_valid" phase0 bool u32)
+      ("am_profile_view_count" phase0 u32 u32)
+      ("am_profile_view_admitted" phase0 bool u32 u32)
+      ("am_profile_prop_i32_admitted" phase0 bool u32 u16)
+      ("am_profile_prop_str_admitted" phase0 bool u32 u16)
+      ("am_profile_event_admitted" phase0 bool u32 u32)
+      ("am_profile_event_bindable" phase0 bool u32 u32 u32)
+      ("am_profile_effect_admitted" phase0 bool u32 u32)
+      ("am_profile_cap_mask" phase0 u32 u32)
+      ("am_prop_i32_default" phase0 i32 u16)
+      ("am_prop_i32_valid" phase0 bool u16 i32)))
+
+  ;; The row of xs named n.
+  (def- row ((n any) (xs (list any))) -> any
+    (cond ((null xs) (error (cat "touch_abi: no row " (str n)))) ((equal (car (car xs)) n) (car xs)) (t (row n (cdr xs)))))
+
+  ;; The row (member offset type) of struct s.
+  (def- member-row ((s any) (m any)) -> any (row m (cddr (cdr (row s (struct-rows))))))
+
+  ;; FFI type of a table type for call-c-fn, which takes narrow integers. An AmAnimHandle is 4 bytes passed as an integer.
+  (def- ffi-type ((x any)) -> any
+    (cond ((stringp x) (if (equal x "AmAnimHandle") 'u32 (error (cat "touch_abi: by-value " x))))
+          ((not (pairp x)) (if (eq x 'size) 'u64 x))
+          ((eq (car x) 'enum) 'u32)
+          (t 'c-ptr)))
+
+  ;; The same for extern-c, which has no narrow integers: callers pass a value that is already in the narrow range.
+  (def- wide-type ((x any)) -> any
+    (let ((y (ffi-type x))) (cond ((member y '(u8 u16)) 'u32) ((eq y 'i16) 'i32) (t y))))
+
+  ;; FFI types of a list of table types, and the same as a named parameter list p<i> ...
+  (def- ffi-types ((xs (list any))) -> (list any) (if (null xs) nil (cons (ffi-type (car xs)) (ffi-types (cdr xs)))))
+  (def- ffi-params ((xs (list any)) (i i64)) -> (list any)
+    (if (null xs) nil (cons (list (string-to-symbol (cat "p" (str i))) (wide-type (car xs))) (ffi-params (cdr xs) (fx+ i 1)))))
+
+  ;; Form that reads the member of row r in the struct at p with the width of its type. The ffi calls below are built with list,
+  ;; since the compiler rejects them in the template of a module's macro.
+  (def- read-form ((r any) (p any)) -> any
+    (let ((ty (nth 2 r)))
+      (list (cond ((member ty '(u8 bool)) 'ffi-read-u8) ((eq ty 'u16) 'ffi-read-u16) ((eq ty 'u32) 'ffi-read-u32)
+                  ((eq ty 'i32) 'ffi-read-i32) ((member ty '(i64 size)) 'ffi-read-i64-fx) ((eq ty 'u64) 'ffi-read-u64)
+                  ((stringp ty) 'ffi-ptr-add) ((eq (car ty) 'enum) 'ffi-read-u32) (t 'ffi-read-ptr))
+            p (nth 1 r))))
+
+  ;; v if it fits a 32-bit C argument of that sign, else an error, as extern-c raises.
+  (def arg-u32 ((v i64)) -> i64 (if (and (fx>= v 0) (fx<= v 4294967295)) v (error "FFI: integer out of range")))
+  (def arg-i32 ((v i64)) -> i64 (if (and (fx>= v -2147483648) (fx<= v 2147483647)) v (error "FFI: integer out of range")))
+
+  ;; 0, for a 32-bit number that names no member.
+  (def no-member ((id i64)) -> i64 (fx* (arg-i32 id) 0))
+
+  ;; Form that gives the low 32 bits of form v as a signed number.
+  (def- low-32 ((v any)) -> any (list 'fx- (list 'fxand (list 'fx+ (list 'fxand v 4294967295) 2147483648) 4294967295) 2147483648))
+
+  ;; Form that stores v there. A v that does not fit the member's type is an error.
+  (def- write-form ((r any) (p any) (v any)) -> any
+    (let ((ty (nth 2 r)) (o (nth 1 r)))
+      (cond ((eq ty 'bool) (list 'ffi-write-u8 p o (list 'if (list 'fx= `(arg-i32 ,v) 0) 0 1)))
+            ((or (eq ty 'u32) (and (pairp ty) (eq (car ty) 'enum))) (list 'ffi-write-i32 p o (low-32 `(arg-u32 ,v))))
+            ((eq ty 'i32) (list 'ffi-write-i32 p o `(arg-i32 ,v)))
+            ((eq ty 'i64) (list 'ffi-write-i64 p o v))
+            ((member ty '(u64 size)) (list 'ffi-write-u64 p o v))
+            ((and (pairp ty) (member (car ty) '(* *c))) (list 'ffi-write-ptr p o v))
+            (t (error (cat "touch_abi: no writer for " (str r)))))))
+
+  ;; The same for an i64 v that is converted as a C cast would: cut to the member's width, and any nonzero value is true.
+  (def- cast-form ((r any) (p any) (v any)) -> any
+    (let ((ty (nth 2 r)) (o (nth 1 r)))
+      (cond ((eq ty 'bool) (list 'ffi-write-u8 p o (list 'if (list 'fx= v 0) 0 1)))
+            ((or (member ty '(u32 i32)) (and (pairp ty) (eq (car ty) 'enum))) (list 'ffi-write-i32 p o (low-32 v)))
+            ((member ty '(i64 u64 size)) (list 'ffi-write-i64 p o v))
+            (t (error (cat "touch_abi: no cast for " (str r)))))))
+
+  ;; Forms that read the members ms of struct s at p, and that store v there as a cast. With small, a u64 is read as an i64, which traps on
+  ;; a value that does not fit one.
+  (def- reads ((s any) (ms (list any)) (p any) (small bool)) -> (list any)
+    (if (null ms)
+      nil
+      (let ((r (member-row s (car ms))))
+        (cons (if (and small (eq (nth 2 r) 'u64)) (list 'ffi-read-i64-fx p (nth 1 r)) (read-form r p)) (reads s (cdr ms) p small)))))
+  (def- writes ((s any) (ms (list any)) (p any) (v any)) -> (list any)
+    (if (null ms) nil (cons (cast-form (member-row s (car ms)) p v) (writes s (cdr ms) p v))))
+
+  ;; Binary choice by id among the n forms of fs from number lo on, and the same with no-member for an id that has no form.
+  (def- choose ((id any) (lo i64) (n i64) (fs (list any))) -> any
+    (if (fx= n 1)
+      (nth lo fs)
+      (let ((h (fx/ n 2))) (list 'if (list 'fx< id (fx+ lo h)) (choose id lo h fs) (choose id (fx+ lo h) (fx- n h) fs)))))
+  (def- in-range ((id any) (fs (list any))) -> any
+    (list 'if (list 'or (list 'fx< id 0) (list 'fx>= id (len fs))) `(no-member ,id) (choose id 0 (len fs) fs)))
+
+  ;; (abi-table): the three row lists as quoted data.
+  (defmacro abi-table () `'(,(struct-rows) ,(const-rows) ,(fn-rows)))
+
+  ;; (prune-unused): emits (export main). The compiler drops the unused functions of an imported module, unless the module calls
+  ;; imported macros, as the FFI modules do with these: then every function stays, and AOT-only programs would need the VM's
+  ;; symbols. Naming the entry point of the test programs brings the pruning back.
+  (defmacro prune-unused () (list 'export (string-to-symbol "main")))
+
+  ;; (abi-off "Struct" "member"): its offset. (abi-size "Struct"): its size. (abi-const "C expression"): its value.
+  (defmacro abi-off (s m) (nth 1 (member-row s m)))
+  (defmacro abi-size (s) (nth 2 (row s (struct-rows))))
+  (defmacro abi-const (c) (nth 2 (row c (const-rows))))
+
+  ;; (abi-field "Struct" "member" p): its value in the struct at p, or the address of a member that is itself a struct.
+  ;; (abi-set "Struct" "member" p v): stores v there.
+  (defmacro abi-field (s m p) (read-form (member-row s m) p))
+  (defmacro abi-set (s m p v) (write-form (member-row s m) p v))
+
+  ;; (abi-get "Struct" p id "member" ...): member number id of the struct at p as an i64, 0 if there is none. p and id are
+  ;; variables. (abi-word ...) is the same for full 64-bit words, pointers and addresses. (abi-put "Struct" p id v "member" ...)
+  ;; stores the i64 v there as a C cast would.
+  (defmacro abi-get (s p id &rest ms) (in-range id (reads s ms p t)))
+  (defmacro abi-word (s p id &rest ms) (in-range id (reads s ms p nil)))
+  (defmacro abi-put (s p id v &rest ms) (in-range id (writes s ms p v)))
+
+  ;; (call-abi "function" address arg ...): calls the C function at address with the signature of that row.
+  (defmacro call-abi (name address &rest args)
+    (let ((r (cddr (row name (fn-rows)))))
+      `(call-c-fn (c-fn ,(ffi-types (cdr r)) -> ,(ffi-type (car r))) ,address ,@args)))
+
+  ;; Build parts that a row's condition needs, as am_t_build names them: 1 for dev, 2 for the VM.
+  (def- needs ((c any)) -> i64
+    (cond ((or (null c) (eq c 'phase0)) 0) ((eq c 'dev) 1) ((eq c 'vm) 2) ((eq c 'both) 3)
+          (t (error (cat "touch_abi: unknown condition " (str c))))))
+
+  ;; f, the address that am_t_fn found for name. 0 is an error unless the build leaves out a part that the function needs.
+  (def built-fn ((name str) (f int) (needed i64) (left-out i64)) -> int
+    (if (and (= f 0) (fx= (fxand needed left-out) 0)) (error (cat "touch_test_abi.c: am_t_fn has no " name)) f))
+
+  ;; (call-built finder "function" absent arg ...): calls that function through the address that (finder "function" needed)
+  ;; gives, or evaluates absent in a build that leaves it out. A void call gives 0.
+  (defmacro call-built (finder name absent &rest args)
+    (let* ((r (cdr (row name (fn-rows)))) (needed (needs (car r))) (call `(call-abi ,name f# ,@args))
+           (value (if (eq (nth 1 r) 'void) `(progn ,call 0) call)))
+      `(let ((f# (,finder ,name ,needed))) ,(if (fx= needed 0) value `(if (= f# 0) ,absent ,value)))))
+
+  ;; (call-member "Struct" "member" address arg ...): the same with the signature of a member that is a function pointer.
+  (defmacro call-member (s m address &rest args)
+    (let ((ty (cdr (nth 2 (member-row s m)))))
+      `(call-c-fn (c-fn ,(ffi-types (cdr ty)) -> ,(ffi-type (car ty))) ,address ,@args)))
+
+  ;; (extern-abi alias "function"): binds that C function as alias.
+  (defmacro extern-abi (alias name)
+    (let ((r (cddr (row name (fn-rows)))))
+      `(extern-c ,alias ,name ,(ffi-params (cdr r) 0) -> ,(wide-type (car r))))))

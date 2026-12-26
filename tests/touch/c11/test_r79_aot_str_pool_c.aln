@@ -1,12 +1,21 @@
 ;;; tests/touch/c11/test_r79_aot_str_pool_c.aln -- Pure-Alien BugSwarm R79 VM == AOT string-literal pool admission probe.
 ;;; Compiled via build/alien --obj and linked with generated pool601.c, bytes10.c, big10.c + touch_test_abi.c
-;;; (-DAM_TEST_VTABLES_R79_POOL) + ext/touch/core/am_*.c.
+;;; (-DAM_TEST_VTABLES=...) + ext/touch/core/am_*.c.
 
 (import touch_ffi_core :as fc)
+(import touch_abi :only (abi-size abi-set))
 (import touch_vnode_helper :as vh)
 
 (extern-c c-vtable "am_t_vtable" ((idx i32)) -> c-ptr)
-(extern-c c-create-slab-arena "am_t_app_create_slab_arena" ((preset i32) (arena u32)) -> c-ptr)
+
+;; Create an app on a preset slab, with its literal arena resized to arena bytes unless that is 0.
+(def- c-create-slab-arena ((preset i64) (arena i64)) -> int !ffi
+  (let* ((cfg (fc/c-calloc 1 (abi-size "AmSlabConfig")))
+         (_ (ffi-memcpy cfg (fc/c-slab-preset preset) (abi-size "AmSlabConfig")))
+         (_ (if (fx= arena 0) 0 (progn (abi-set "AmSlabConfig" "code_str_arena_bytes" cfg arena) 0)))
+         (app (fc/c-am-create-cfg 0 cfg)))
+    (fc/c-free cfg)
+    app))
 
 ;; Step one AM_EV_VIEWPORT (390x844, scale 32) on app using fixed measure metrics.
 (def- step-vp ((app int) (p int)) -> i64 (!io !ffi)

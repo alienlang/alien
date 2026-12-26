@@ -149,14 +149,14 @@
          (f1 (if (= (+ f0 fd fc) 0)
                (run "R79 AOT literal pool UBSan-trap compile"
                  (append (list clang "-std=c11" "-Wall" "-Wextra" "-Werror" "-O1" "-g" "-fsanitize=undefined"
-                               "-fsanitize-trap=undefined" "-DAM_TEST_VTABLES_R79_POOL" "-Iext/touch/core")
+                               "-fsanitize-trap=undefined" "-DAM_TEST_VTABLES=V(pool601) V(bytes10) V(big10)" "-Iext/touch/core")
                          (append srcs (list delta-o "-o" ubsan))))
                1))
          (f2 (if (= f1 0) (run "R79 AOT literal pool UBSan-trap run" (list ubsan dir)) 1))
          (f3 (if (= (+ f0 fc) 0)
                (run "R79 AOT literal pool release compile"
                  (append (list clang "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-DALIEN_TOUCH_RELEASE"
-                               "-DAM_TEST_VTABLES_R79_POOL" "-Iext/touch/core")
+                               "-DAM_TEST_VTABLES=V(pool601) V(bytes10) V(big10)" "-Iext/touch/core")
                          (append srcs (list "-o" rel))))
                1))
          (f4 (if (= f3 0) (run "R79 AOT literal pool release run" (list rel dir)) 1)))
