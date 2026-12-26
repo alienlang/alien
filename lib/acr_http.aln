@@ -223,11 +223,11 @@
 
   ;; Builds a JSON HTTP response with Content-Type: application/json; charset=utf-8.
   (def acr-http-json ((status i64) (body str)) -> HttpResp
-    (acr-http-response status (map "content-type" "application/json; charset=utf-8") body))
+    (map ':status status ':headers (map "content-type" "application/json; charset=utf-8") ':body (if (stringp body) body "")))
 
   ;; Builds a plain-text HTTP response with Content-Type: text/plain; charset=utf-8.
   (def acr-http-text ((status i64) (body str)) -> HttpResp
-    (acr-http-response status (map "content-type" "text/plain; charset=utf-8") body))
+    (map ':status status ':headers (map "content-type" "text/plain; charset=utf-8") ':body (if (stringp body) body "")))
 
   ;; Non-inlinable hook stub rewritten by src/acr/xa_acr_pass.aln to (call.rt (sym rt_acr_tcp_read) fd max-bytes timeout-ms).
   (def- __acr_rt_tcp_read ((fd i64) (max-bytes i64) (timeout-ms i64)) -> (? str) !io
@@ -242,7 +242,7 @@
   ;; Writes an already framed response, checking that no partial write is reported as success.
   (def- write-http-wire ((fd i64) (wire str) (timeout-ms i64)) -> bool !io
     (if-some (nw (__acr_rt_tcp_write fd wire timeout-ms))
-      (fx= nw (len wire))
+      (fx= nw (string-length wire))
       nil))
 
   ;; Serializes and writes a complete non-chunked HTTP/1.1 response from pre-extracted fields.
@@ -816,7 +816,7 @@
               (body (if (stringp b0) b0 "")))
          (if (and (not (null type-line)) (not (null line)))
            (let* ((conn (if ka "connection: keep-alive\r\n\r\n" "connection: close\r\n\r\n"))
-                  (wire (format-simple-response line type-line conn (if head-p "" body) (len body) nil)))
+                  (wire (format-simple-response line type-line conn (if head-p "" body) (string-length body) nil)))
              (and (write-http-wire fd wire wr-tmo) ka))
            (let ((keep (and ka (not (status-interim-p status)) (not (hdrs-closes-conn-p hdrs)))))
              (and (write-http-response-parts fd status hdrs body keep wr-tmo head-p) keep)))))))
@@ -894,22 +894,25 @@
       (and (fx= (fxand (fxor w (fx+ w 282578800148737)) high) 0)
            (fx= (fxand (fx- (fxor w high) 9323996581470240) high) high))))
 
-  ;; Serve the first single-header-delta request after try-delta-step succeeds, then enter the unpacked memo loop.
-  ;; Pre-deleting key from hdrs avoids redundant key-byte comparison on every subsequent (map-put hdrs key val).
+  ;; Connection-invariant state for the 6-reg exact and delta-memo keep-alive loops (0 stack-arg spills, 0 rebuilds on miss):
+  ;; ExactSpec: #(cfg wire wlen req hdrs head-p want rd-tmo wr-tmo);
+  ;; MemoSpec:  #(cfg wire wtail7 req req-base hdrs-base pre suf vlo0 suflen key head-p want rd-tmo wr-tmo).
+  (type (ExactSpec u) (tuple HttpCfg str i64 (map sym u) HttpHeaders bool i64 i64 i64))
+  (type (MemoSpec u) (tuple HttpCfg str i64 (map sym u) (map sym u) HttpHeaders str str i64 i64 str bool i64 i64 i64))
+
+  ;; Serve the first single-header-delta request after try-delta-step succeeds, then enter the 6-reg memo loop.
+  ;; Pre-deleting key from nhdrs and ':headers from nreq avoids key-byte/HAMT-update work on every subsequent request.
   (def- (conn-serve-delta-enter v !e u) ((fd i64) (handler (fn (HttpReq) (map sym v) !e)) (cfg HttpCfg)
                                          (rem-reqs i64) (nwire str) (nreq (map sym u)) (nhdrs HttpHeaders)
                                          (memo DeltaMemo) (head-p bool) (want i64) (rd-tmo i64) (wr-tmo i64)
                                          (cache WireCache))
                                         -> sym (!io !actors !e)
     (if-some (nc (serve-keep-alive fd handler (if (fx= 0 1) 'req nreq) head-p wr-tmo cache))
-      (let* ((suflen (at memo 3))
-             (wel (fx- (string-length nwire) suflen))
-             (key (at memo 4))
-             (av (get nhdrs key))
-             (hdrs-base (if (and (stringp av) (fx> (string-length av) 1)) (del nhdrs key) nhdrs)))
-        (conn-serve-memo fd handler cfg (fx- rem-reqs 1) nwire (bytes-u56-at nwire (fx- wel 7)) nreq hdrs-base
-          (at memo 0) (at memo 1) (at memo 2) suflen key head-p want rd-tmo wr-tmo
-          nc (at nc 3) (at nc 4) (if (eq head-p (at nc 5)) (at nc 7) nil)))
+      (let* ((suflen (at memo 3)) (wel (fx- (string-length nwire) suflen)) (key (at memo 4)) (av (get nhdrs key))
+             (hdrs-base (if (and (stringp av) (fx> (string-length av) 1)) (del nhdrs key) nhdrs))
+             (spec (vec cfg nwire (bytes-u56-at nwire (fx- wel 7)) nreq (del nreq ':headers) hdrs-base
+                     (at memo 0) (at memo 1) (at memo 2) suflen key head-p want rd-tmo wr-tmo)))
+        (conn-serve-memo fd handler (fx- rem-reqs 1) spec nc (if (eq head-p (at nc 5)) (at nc 7) nil)))
       'done))
 
   ;; Cold fallback for conn-serve-memo when the inline SWAR fast path sees OWS, obs-text, long values or CTLs.
@@ -925,95 +928,83 @@
                     (http-trim-right chunk vlo nel) nel)))
         (if (fx< vlo vhi) (sub chunk vlo vhi) ""))))
 
-  ;; L1i-compact direct keep-alive loop for single-header-delta GET/HEAD requests (tail7 repeat check, 1..14B SWAR).
-  (def- (conn-serve-memo v !e u r) ((fd i64) (handler (fn (HttpReq) (map sym v) !e)) (cfg HttpCfg)
-                                    (rem-reqs i64) (wire str) (wtail7 i64) (req (map sym u)) (hdrs-base HttpHeaders)
-                                    (pre str) (suf str) (vlo0 i64) (suflen i64) (key str)
-                                    (head-p bool) (want i64) (rd-tmo i64) (wr-tmo i64)
-                                    (cache WireCache) (cwire str) (cwlen i64) (cresp r))
+  ;; 6-register-arg direct keep-alive loop for single-header-delta GET/HEAD requests (0 stack-arg spills, immutable spec).
+  (def- (conn-serve-memo v !e u r) ((fd i64) (handler (fn (HttpReq) (map sym v) !e))
+                                    (rem-reqs i64) (spec (MemoSpec u)) (cache WireCache) (cresp r))
                                    -> sym (!io !actors !e)
-    (let ((chunk (__acr_rt_tcp_read fd want rd-tmo)))
-      (if (not (stringp chunk))
-        'timeout
-        (let* ((cn (string-length chunk))
-               (nel (fx- cn suflen)))
+    (let ((chunk (__acr_rt_tcp_read fd (at spec 12) (at spec 13))))
+      (if (not (stringp chunk)) 'timeout
+        (let* ((cn (string-length chunk)) (nel (fx- cn (at spec 9))))
           (cond
             ((fx= cn 0) 'eof)
             ((fx<= rem-reqs 1)
-             (conn-serve-loop fd chunk 0 handler cfg rem-reqs cache (make-prev-req (if (fx= 0 1) 'req req) wire)))
+             (conn-serve-loop fd chunk 0 handler (at spec 0) rem-reqs cache (make-prev-req (if (fx= 0 1) 'req (at spec 3)) (at spec 1))))
             (t
-             (let ((req-out
-                     (if (or (fx> cn 256) (fx< nel vlo0)
-                             (not (string-eq-at chunk nel suf)) (not (string-eq-at chunk 0 pre)))
-                       nil
-                       (let ((tail7 (bytes-u56-at chunk (fx- nel 7))))
-                         (if (and (fx= tail7 wtail7) (fx= cn (string-length wire))
-                                  (or (fx= vlo0 nel) (fx= (http-common-prefix-len chunk wire vlo0 nel) nel)))
-                           req
-                           (let* ((vl (fx- nel vlo0))
-                                  (val (if (and (fx> vl 0) (fx<= vl 14) (vis-word7-p tail7)
-                                                (or (fx<= vl 8) (vis-word7-p (bytes-u56-at chunk vlo0)))
-                                                (let ((b0 (byte chunk vlo0))) (and (fx> b0 32) (fx<= b0 126))))
-                                         (sub chunk vlo0 nel)
-                                         (memo-extract-slow chunk vlo0 nel))))
-                             (if (null val) nil
-                               (map-put req ':headers (if (fx= 0 1) (get req ':headers) (map-put hdrs-base key val))))))))))
+             (let* ((vlo0 (at spec 8))
+                    (req-out
+                      (if (or (fx> cn 256) (fx< nel vlo0)
+                              (not (string-eq-at chunk nel (at spec 7))) (not (string-eq-at chunk 0 (at spec 6))))
+                        nil
+                        (let ((tail7 (bytes-u56-at chunk (fx- nel 7))))
+                          (if (and (fx= tail7 (at spec 2)) (fx= cn (string-length (at spec 1)))
+                                   (or (fx= vlo0 nel) (fx= (http-common-prefix-len chunk (at spec 1) vlo0 nel) nel)))
+                            (at spec 3)
+                            (let* ((vl (fx- nel vlo0))
+                                   (val (if (and (fx> vl 0) (fx<= vl 14) (vis-word7-p tail7)
+                                                 (or (fx<= vl 8) (vis-word7-p (bytes-u56-at chunk vlo0)))
+                                                 (let ((b0 (byte chunk vlo0))) (and (fx> b0 32) (fx<= b0 126))))
+                                          (sub chunk vlo0 nel)
+                                          (memo-extract-slow chunk vlo0 nel))))
+                              (if (null val) nil
+                                (map-put (at spec 4) ':headers
+                                  (if (fx= 0 1) (get (at spec 3) ':headers) (map-put (at spec 5) (at spec 10) val))))))))))
                (if (null req-out)
-                 (bind ((st i64) (nreq (map sym u)) (nhdrs HttpHeaders) (nmemo (? DeltaMemo)))
-                       (try-delta-step chunk wire req (if (fx= 0 1) hdrs-base (get req ':headers)) key)
-                   (if (and (fx= st 2) (not (null nmemo)))
-                     (conn-serve-delta-enter fd handler cfg rem-reqs chunk nreq nhdrs nmemo head-p want rd-tmo wr-tmo
-                       cache)
-                     (conn-serve-loop fd chunk 0 handler cfg rem-reqs cache (make-prev-req (if (fx= 0 1) 'req req) wire))))
+                 (let ((req (at spec 3)) (wire (at spec 1)))
+                   (bind ((st i64) (nreq (map sym u)) (nhdrs HttpHeaders) (nmemo (? DeltaMemo)))
+                         (try-delta-step chunk wire req (if (fx= 0 1) (at spec 5) (get req ':headers)) (at spec 10))
+                     (if (and (fx= st 2) (not (null nmemo)))
+                       (conn-serve-delta-enter fd handler (at spec 0) rem-reqs chunk nreq nhdrs nmemo
+                         (at spec 11) (at spec 12) (at spec 13) (at spec 14) cache)
+                       (conn-serve-loop fd chunk 0 handler (at spec 0) rem-reqs cache (make-prev-req (if (fx= 0 1) 'req req) wire)))))
                  (let ((resp (handler (if (fx= 0 1) 'req req-out))))
                    (if (and (eq resp cresp) (not (null cresp)))
-                     (if-some (nw (__acr_rt_tcp_write fd cwire wr-tmo))
-                       (if (fx= nw cwlen)
-                         (conn-serve-memo fd handler cfg (fx- rem-reqs 1) wire wtail7 req hdrs-base
-                           pre suf vlo0 suflen key head-p want rd-tmo wr-tmo cache cwire cwlen cresp)
-                         'done)
+                     (if-some (nw (__acr_rt_tcp_write fd (at cache 3) (at spec 14)))
+                       (if (fx= nw (at cache 4)) (conn-serve-memo fd handler (fx- rem-reqs 1) spec cache cresp) 'done)
                        'done)
-                     (if-some (nc (serve-keep-alive-miss fd resp head-p wr-tmo cache))
-                       (conn-serve-memo fd handler cfg (fx- rem-reqs 1) wire wtail7 req hdrs-base
-                         pre suf vlo0 suflen key head-p want rd-tmo wr-tmo
-                         nc (at nc 3) (at nc 4) (if (eq head-p (at nc 5)) (at nc 7) nil))
-                       'done)))))))))))
+                     (let ((head-p (at spec 11)))
+                       (if-some (nc (serve-keep-alive-miss fd resp head-p (at spec 14) cache))
+                         (conn-serve-memo fd handler (fx- rem-reqs 1) spec nc (if (eq head-p (at nc 5)) (at nc 7) nil))
+                         'done))))))))))))
 
-  ;; Direct keep-alive loop for byte-identical GET/HEAD requests; promotes to conn-serve-memo on a single non-framing
-  ;; header delta, or falls back to conn-serve-loop on any other frame without opening an arena around user handlers.
-  (def- (conn-serve-exact v !e u r) ((fd i64) (handler (fn (HttpReq) (map sym v) !e)) (cfg HttpCfg)
-                                     (rem-reqs i64) (wire str) (wlen i64) (req (map sym u)) (hdrs HttpHeaders)
-                                     (head-p bool) (want i64) (rd-tmo i64) (wr-tmo i64)
-                                     (cache WireCache) (cwire str) (cwlen i64) (cresp r))
+  ;; 6-reg direct keep-alive loop for byte-identical GET/HEAD requests (0 stack args, 0 rebuilds on miss).
+  (def- (conn-serve-exact v !e u r) ((fd i64) (handler (fn (HttpReq) (map sym v) !e))
+                                     (rem-reqs i64) (spec (ExactSpec u)) (cache WireCache) (cresp r))
                                     -> sym (!io !actors !e)
-    (let ((chunk (__acr_rt_tcp_read fd want rd-tmo)))
-      (if (not (stringp chunk))
-        'timeout
+    (let ((chunk (__acr_rt_tcp_read fd (at spec 6) (at spec 7))))
+      (if (not (stringp chunk)) 'timeout
         (let ((cn (string-length chunk)))
           (cond
             ((fx= cn 0) 'eof)
             ((fx<= rem-reqs 1)
-             (conn-serve-loop fd chunk 0 handler cfg rem-reqs cache (make-prev-req (if (fx= 0 1) 'req req) wire)))
-            ((or (not (fx= cn wlen)) (not (string-eq-at chunk 0 wire)))
-             (bind ((st i64) (nreq (map sym u)) (nhdrs HttpHeaders) (nmemo (? DeltaMemo)))
-                   (try-delta-step chunk wire req hdrs "")
-               (if (and (fx= st 2) (not (null nmemo)))
-                 (conn-serve-delta-enter fd handler cfg rem-reqs chunk nreq nhdrs nmemo head-p want rd-tmo wr-tmo
-                   cache)
-                 (conn-serve-loop fd chunk 0 handler cfg rem-reqs cache (make-prev-req (if (fx= 0 1) 'req req) wire)))))
+             (conn-serve-loop fd chunk 0 handler (at spec 0) rem-reqs cache (make-prev-req (if (fx= 0 1) 'req (at spec 3)) (at spec 1))))
+            ((or (not (fx= cn (at spec 2))) (not (string-eq-at chunk 0 (at spec 1))))
+             (let ((req (at spec 3)) (wire (at spec 1)))
+               (bind ((st i64) (nreq (map sym u)) (nhdrs HttpHeaders) (nmemo (? DeltaMemo)))
+                     (try-delta-step chunk wire req (at spec 4) "")
+                 (if (and (fx= st 2) (not (null nmemo)))
+                   (conn-serve-delta-enter fd handler (at spec 0) rem-reqs chunk nreq nhdrs nmemo
+                     (at spec 5) (at spec 6) (at spec 7) (at spec 8) cache)
+                   (conn-serve-loop fd chunk 0 handler (at spec 0) rem-reqs cache (make-prev-req (if (fx= 0 1) 'req req) wire))))))
             (t
-             (let ((resp (handler (if (fx= 0 1) 'req req))))
+             (let ((resp (handler (if (fx= 0 1) 'req (at spec 3)))))
                (if (and (eq resp cresp) (not (null cresp)))
-                 (if-some (nw (__acr_rt_tcp_write fd cwire wr-tmo))
-                   (if (fx= nw cwlen)
-                     (conn-serve-exact fd handler cfg (fx- rem-reqs 1) wire wlen req hdrs head-p want rd-tmo wr-tmo
-                       cache cwire cwlen cresp)
-                     'done)
+                 (if-some (nw (__acr_rt_tcp_write fd (at cache 3) (at spec 8)))
+                   (if (fx= nw (at cache 4)) (conn-serve-exact fd handler (fx- rem-reqs 1) spec cache cresp) 'done)
                    'done)
-                 (if-some (nc (serve-keep-alive-miss fd resp head-p wr-tmo cache))
-                   (conn-serve-exact fd handler cfg (fx- rem-reqs 1) wire wlen req hdrs head-p want rd-tmo wr-tmo
-                     nc (at nc 3) (at nc 4) (if (eq head-p (at nc 5)) (at nc 7) nil))
-                   'done)))))))))
+                 (let ((head-p (at spec 5)))
+                   (if-some (nc (serve-keep-alive-miss fd resp head-p (at spec 8) cache))
+                     (conn-serve-exact fd handler (fx- rem-reqs 1) spec nc (if (eq head-p (at nc 5)) (at nc 7) nil))
+                     'done))))))))))
 
   ;; Serves sequential requests, retaining an unread pipeline suffix via its cursor. prev is the previous parse
   ;; on the connection, the template of the next request record (no-prev-req before the first).
@@ -1049,9 +1040,9 @@
                     (if-some (next (serve-keep-alive fd handler req head-p wr-tmo cache))
                       (if (at rr 5)
                         (let ((lim (fx+ max-hdr 4)))
-                          (conn-serve-exact fd handler cfg (fx- rem-reqs 1) next-buf (string-length next-buf)
-                            req hdrs head-p (if (fx< lim 4096) lim 4096) rd-tmo wr-tmo
-                            next (at next 3) (at next 4) (if (eq head-p (at next 5)) (at next 7) nil)))
+                          (conn-serve-exact fd handler (fx- rem-reqs 1)
+                            (vec cfg next-buf (string-length next-buf) req hdrs head-p (if (fx< lim 4096) lim 4096) rd-tmo wr-tmo)
+                            next (if (eq head-p (at next 5)) (at next 7) nil)))
                         (conn-serve-loop fd next-buf next-start handler cfg (fx- rem-reqs 1) next rr))
                       'done)))))))))))
 

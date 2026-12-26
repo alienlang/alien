@@ -1311,29 +1311,29 @@
                (if (null m) (res/Err err) (res/Ok m))))))
   ;; Static root DnsName typed helper (singleton pointer-eq across decodes, zero heap allocation).
   (def- dns-root-dn () -> DnsName (cast (dns-root-obj)))
-  ;; Out-of-line uncompressed RDATA DnsName decoder (keeps 3x u64= bounds-hoist off the hot 0xC00C path in dec-name-wire).
-  (def- dec-name-uncomp ((wire str) (rstart i64) (p1 i64) (rend i64) (q0-w str)) -> DnsName
+  ;; Out-of-line uncompressed RDATA DnsName decoder returning (? DnsName) (nil on error, zero empty-DnsName alloc/unwrap).
+  (def- dec-name-uncomp ((wire str) (rstart i64) (p1 i64) (rend i64) (q0-w str)) -> (? DnsName)
     (let ((ql (string-length q0-w)))
-      (make-dnsname
-        (if (or (and (fx= (fx- rend p1) ql) (fx<= (fx- rend rstart) 255) (fx>= ql 16) (fx<= ql 24)
-                     (u64= (bytes-u64-at wire (fx- rend 8)) (bytes-u64-at q0-w (fx- ql 8)))
-                     (u64= (bytes-u64-at wire (fx- rend 16)) (bytes-u64-at q0-w (fx- ql 16)))
-                     (u64= (bytes-u64-at wire p1) (bytes-u64-at q0-w 0)))
-                (fx= (scan-uncomp-loop wire p1 (if (fx< rend (fx+ rstart 255)) rend (fx+ rstart 255))) rend))
-          (sub wire rstart rend) ""))))
-  ;; @opt-hot Compact exact-span RDATA DnsName decoder returning non-nullable DnsName (0xC00C fast path with zero u64 hoist).
-  (def- dec-name-wire ((wire str) (rstart i64) (rend i64) (q0 DnsName) (q0-w str)) -> DnsName
+      (if (or (and (fx= (fx- rend p1) ql) (fx<= (fx- rend rstart) 255) (fx>= ql 16) (fx<= ql 24)
+                   (u64= (bytes-u64-at wire (fx- rend 8)) (bytes-u64-at q0-w (fx- ql 8)))
+                   (u64= (bytes-u64-at wire (fx- rend 16)) (bytes-u64-at q0-w (fx- ql 16)))
+                   (u64= (bytes-u64-at wire p1) (bytes-u64-at q0-w 0)))
+              (fx= (scan-uncomp-loop wire p1 (if (fx< rend (fx+ rstart 255)) rend (fx+ rstart 255))) rend))
+        (make-dnsname (sub wire rstart rend))
+        nil)))
+  ;; @opt-hot Compact exact-span RDATA DnsName decoder returning (? DnsName) (nil on error, 0xC00C fast path, zero unwrap).
+  (def- dec-name-wire ((wire str) (rstart i64) (rend i64) (q0 DnsName) (q0-w str)) -> (? DnsName)
     (let ((b0 (if (fx< rstart rend) (byte wire rstart) 255)))
       (cond
         ((and (fx> b0 0) (fx<= b0 63))
          (let ((p1 (fx+ (fx+ rstart 1) b0)))
            (if (and (fx= (fx+ p1 2) rend) (fx= (bytes-u16-at wire p1) 3264))
-             (make-dnsname (if (fx> (fx+ (fx+ b0 1) (string-length q0-w)) 255) "" (cat (sub wire rstart p1) q0-w)))
+             (if (fx> (fx+ (fx+ b0 1) (string-length q0-w)) 255) nil (make-dnsname (cat (sub wire rstart p1) q0-w)))
              (dec-name-uncomp wire rstart p1 rend q0-w))))
         ((and (fx= (fx+ rstart 2) rend) (fx= (bytes-u16-at wire rstart) 3264)) q0)
         ((and (fx= b0 0) (fx= (fx+ rstart 1) rend)) (dns-root-dn))
-        (t (make-dnsname "")))))
-  ;; @opt-hot L1i-compact SOA RDATA decoder with O(1) intra-message 1-label+q0 DnsName reuse (non-nullable c0/mn/rn).
+        (t nil))))
+  ;; @opt-hot L1i-compact SOA RDATA decoder with O(1) intra-message 1-label+q0 DnsName reuse (non-nullable c0/mn).
   (def- dec-soa-rdata ((wire str) (rstart i64) (rend i64) (q0 DnsName) (q0-w str) (c0 DnsName)) -> (? DnsRData)
     (let ((lim (fx- rend 20)))
       (if (fx>= rstart lim) nil
@@ -1360,11 +1360,11 @@
                   (t (values q0 -1)))
             (if (or (fx< p1 0) (fx>= p1 lim)) nil
               (let ((rn (dec-name-wire wire p1 lim q0 q0-w)))
-                (if (fx= (string-length (dnsname-wire rn)) 0) nil
+                (if (null rn) nil
                   (DnsSOA mn rn (bytes-u32be-at wire lim) (bytes-u32be-at wire (fx+ lim 4))
                           (bytes-u32be-at wire (fx+ lim 8)) (bytes-u32be-at wire (fx+ lim 12))
                           (bytes-u32be-at wire (fx+ lim 16)))))))))))
-  ;; @opt-hot Tail-recursive 6-reg RR decoder for short sections (left <= 8; direct SRV uncomp, non-nullable q0/c0).
+  ;; @opt-hot Tail-recursive 6-reg RR decoder for short sections (left <= 8; direct SRV uncomp, zero dnsname-wire unwraps).
   (def- dec-rrs-fwd ((wire str) (pos i64) (left i64) (q0 DnsName) (c0 DnsName) (acc (list DnsRR))) -> (values (list DnsRR) i64 DnsName)
     (if (fx= left 0) (values (reverse acc) pos c0)
       (let ((pkt-len (string-length wire)))
@@ -1389,12 +1389,12 @@
                            (let ((q0-w (dnsname-wire q0)))
                              (case rtype
                                ((2 5 12) (let ((dn (dec-name-wire wire rstart rend q0 q0-w)))
-                                           (if (fx= (string-length (dnsname-wire dn)) 0) (values nil c0)
+                                           (if (null dn) (values nil c0)
                                              (values (case rtype (5 (DnsCNAME dn)) (2 (DnsNS dn)) (else (DnsPTR dn)))
                                                      (if (and (fx> rdlen 2) (fx= (bytes-u16-at wire (fx- rend 2)) 3264)) dn c0)))))
                                ((15) (if (fx<= rdlen 2) (values nil c0)
                                        (let ((dn (dec-name-wire wire (fx+ rstart 2) rend q0 q0-w)))
-                                         (if (fx= (string-length (dnsname-wire dn)) 0) (values nil c0)
+                                         (if (null dn) (values nil c0)
                                            (values (DnsMX (bytes-u16be-at wire rstart) dn)
                                                    (if (and (eq c0 q0) (fx> rdlen 4) (fx= (bytes-u16-at wire (fx- rend 2)) 3264)) dn c0))))))
                                ((33) (if (fx<= rdlen 6) (values nil c0)
@@ -1402,7 +1402,7 @@
                                               (dn (if (and (fx> b0 0) (fx<= b0 63) (fx< (fx+ p1 2) rend))
                                                     (dec-name-uncomp wire rs6 p1 rend q0-w)
                                                     (dec-name-wire wire rs6 rend q0 q0-w))))
-                                         (if (fx= (string-length (dnsname-wire dn)) 0) (values nil c0)
+                                         (if (null dn) (values nil c0)
                                            (let ((w0 (bytes-u32be-at wire rstart)))
                                              (values (DnsSRV (fxshr w0 16) (fxand w0 65535) (bytes-u16be-at wire (fx+ rstart 4)) dn) c0))))))
                                ((6) (values (dec-soa-rdata wire rstart rend q0 q0-w c0) c0))
@@ -1453,7 +1453,7 @@
                        (bind ((auths (list DnsRR)) (p3 i64))
                              (cond
                                ((fx= ns 0) (values nil p2))
-                               ((and (fx= ns 1) (fx<= (fx+ p2 12) n) (fx= (bytes-u32be-at wire p2) 3222011910))
+                               ((and (fx= ns 1) (fx<= (fx+ p2 12) n) (fx= (bytes-u32-at wire p2) 100666560))
                                 (let* ((rtrc (fxor 393216 (bytes-u16be-at wire (fx+ p2 4)))) (ttl (bytes-u32be-at wire (fx+ p2 6)))
                                        (rdlen (bytes-u16be-at wire (fx+ p2 10))) (rstart (fx+ p2 12)) (rend (fx+ rstart rdlen)))
                                   (if (fx> rend n) (values nil -1)
@@ -1468,7 +1468,7 @@
                            ((fx= ar 0)
                             (if (fx= p3 n) (values (make-dnsmessage (make-dnsheader (bytes-u32be-at wire 0) w1 w2) qs ans auths nil) "")
                               (dec-default-slow wire n)))
-                           ((and (fx<= (fx+ p3 11) n) (fx= (fxshr (bytes-u32be-at wire p3) 8) 41))
+                           ((and (fx<= (fx+ p3 11) n) (fx= (fxand (bytes-u32-at wire p3) 16777215) 2686976))
                             (let* ((rdlen (bytes-u16be-at wire (fx+ p3 9))) (rstart (fx+ p3 11))
                                    (ow (if (and (fx= (fx+ rstart rdlen) n) (fx>= rdlen 4)) (bytes-u32be-at wire rstart) -1)))
                               (if (and (fx= (fx+ rstart rdlen) n)
