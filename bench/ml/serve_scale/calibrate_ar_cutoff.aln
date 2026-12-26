@@ -1,0 +1,893 @@
+#!/usr/bin/env alien-run
+;;; bench/ml/serve_scale/calibrate_ar_cutoff.aln -- Pure-Alien empirical AUTO `ar_cutoff_bytes`
+;;; calibration runner for AlienServe-Scale TP=2 (design v6 Section 4.2).
+;;;
+;;; Replaces bench/ml/serve_scale/calibrate_ar_cutoff.py with 100% Pure Alien:
+;;;   - Zero embedded Python, zero `pgrep`/`pkill`/`killall`.
+;;;   - Pure CLI, linear-time selection, exact binary64 rounding, JSON codecs, and limit guards in
+;;;     bench/ml/serve_scale/calibrate_ar_cutoff_core.aln (--strict-types --caps none).
+;;;   - C-ABI dlopen/dlsym/call-c-fn probe and pipe-backed bounded child capture (non-blocking
+;;;     pipe()+poll(), 16 MiB cap, PR_SET_PDEATHSIG(SIGKILL), RLIMIT_FSIZE-immune) in
+;;;     bench/ml/serve_scale/calibrate_ar_cutoff_ffi.aln (--strict-types --caps ffi,io).
+;;;   - Safe under unsearchable cwd parents (000/600/444): zero sh/cwd calls; on-demand FFI build
+;;;     runs under a dash-safe POSIX `/bin/sh` supervisor with trapped TERM/INT/HUP/EXIT cleanup,
+;;;     setsid compile isolation, and a stdin-EOF parent-death watchdog so zero compile children or
+;;;     mode-0700 `alien_calib_*` dirs leak even on mid-compile SIGTERM/SIGINT/SIGKILL/timeout.
+;;;   - Checked stdout/stderr writes with regular-file RLIMIT_FSIZE / SIGXFSZ guard via fd-fstat,
+;;;     /proc/self/limits (strict column-0 LF-terminated parser, > INT64_MAX fail-closed), and
+;;;     /proc/self/fdinfo/<fd> (strict LF-terminated pos:\t + octal O_APPEND 02000).
+;;;   - Atomic 0644 (420) output publication for --out under a single-writer trusted output
+;;;     directory contract: pre-walk path validation, linear fd-openat(576), RLIMIT_FSIZE
+;;;     preflight, open-fd (dev, ino) identity check across fd-renameat2, and commit-point semantics.
+;;;
+;;; Environment:
+;;;   ALIEN_CALIBRATE_TIMEOUT_MS     Per-probe timeout in ms (default: 600000 = 10 min).
+;;;   ALIEN_CALIBRATE_HELPER_BIN     Optional prebuilt calibrate_ar_cutoff_ffi binary (effective X_OK).
+;;;   ALIEN_CALIBRATE_PROBE_BIN      Optional probe binary override (effective X_OK).
+;;;
+;;; Usage:
+;;;   build/alien-run --lib-dir lib --lib-dir bench/ml/serve_scale \
+;;;     bench/ml/serve_scale/calibrate_ar_cutoff.aln --out report.json [options...]
+;;;
+;;; Exit status: 0 success, 1 runtime/calibration/I/O error, 2 malformed command line.
+
+(import calibrate_ar_cutoff_core :as core)
+(import crypto :as crypto)
+(import crypto_stream :as cs)
+(import result :as res)
+(import result_io :as rio)
+(import sh :as sh)
+
+;; ---- Low-level Constants & Helpers ----
+
+;; Read flags for strict no-follow regular files (NOFOLLOW | NONBLOCK | REGONLY = 64 | 128 | 256 = 448).
+(def- read-reg-nofollow-flags () -> i64 448)
+
+;; Maximum config/probe JSON or stdout/stderr capture size (16 MiB).
+(def- max-capture-bytes () -> i64 16777216)
+
+(def- regular-p ((mode i64)) -> bool
+  (fx= (fxand mode 61440) 32768))
+
+(def- dir-p ((mode i64)) -> bool
+  (fx= (fxand mode 61440) 16384))
+
+(def- errno-str ((r i64)) -> str
+  (cat "errno " (str (fx- 0 r))))
+
+;; True when host is positively identified as macOS (which has no /proc).
+(def- macos-p () -> bool !fs-ro
+  (let ((st (fd-fstatat -100 "/System/Library/CoreServices/SystemVersion.plist" 1)))
+    (and (equal (fd-fstatat -100 "/proc/self" 1) -2) (vecp st) (regular-p (at st 3)))))
+
+;; Read soft RLIMIT_FSIZE from /proc/self/limits. Returns Ok(nil) for unlimited, Ok(bytes), or Err (fail-closed).
+(def- query-fsize-limit () -> (res/Result (? int) str) (!fs-ro !try)
+  (match (rio/try-result (lambda () -> str (read-file "/proc/self/limits")))
+    ((res/Ok txt) (core/parse-limits-fsize txt))
+    ((res/Err _e)
+     (if (macos-p)
+       (res/Ok nil)
+       (res/Err "cannot read /proc/self/limits")))))
+
+;; Check whether writing nbytes to open fd (1=stdout or 2=stderr) is admitted under RLIMIT_FSIZE.
+;; Fail-closed on bad fd, unreadable /proc/self/limits, or unreadable /proc/self/fdinfo/<fd>.
+(def- fd-write-admitted-p ((fd i64) (nbytes i64)) -> bool (!fs-ro !try)
+  (let ((st (fd-fstat fd)))
+    (cond
+      ((not (vecp st)) nil)
+      ((not (regular-p (at st 3))) t)
+      (t
+       (match (query-fsize-limit)
+         ((res/Err _e) nil)
+         ((res/Ok soft-lim)
+          (if (null soft-lim)
+            t
+            (match (rio/try-result (lambda () -> str (read-file (cat "/proc/self/fdinfo/" (str fd)))))
+              ((res/Err _e) nil)
+              ((res/Ok fdinfo-txt)
+               (match (core/parse-fdinfo-pos-append fdinfo-txt)
+                 ((res/Err _e) nil)
+                 ((res/Ok pa)
+                  (core/fd-write-fits-limit-p t (at st 4) (car pa) (cdr pa) soft-lim nbytes))))))))))))
+
+;; Checked raw write to fd (1 or 2) with regular-file RLIMIT_FSIZE / SIGXFSZ guard.
+(def- write-fd-checked ((fd i64) (text str)) -> bool (!fs !fs-ro !try)
+  (let ((n (len text)))
+    (cond
+      ((fx= n 0) t)
+      ((not (fd-write-admitted-p fd n)) nil)
+      (t
+       (match (rio/try-result (lambda () -> i64 (fd-write-append fd text)))
+         ((res/Ok wrote) (fx= wrote n))
+         ((res/Err _e) nil))))))
+
+;; Checked stderr error line: never triggers SIGXFSZ even when stderr is redirected under tight RLIMIT_FSIZE.
+(def- emit-err ((msg str)) -> bool (!fs !fs-ro !try)
+  (write-fd-checked 2 (cat msg "\n")))
+
+;; Checked stdout line: returns t on complete write, nil on failure (and reports to stderr if stderr admits it).
+(def- emit-out ((text str)) -> bool (!fs !fs-ro !try)
+  (if (write-fd-checked 1 text)
+    t
+    (progn
+      (emit-err "ERROR: cannot write to standard output")
+      nil)))
+
+;; ---- Effective X_OK & Binary Resolution (Zero sh/cwd Calls) ----
+
+;; True iff path resolves to a regular executable file under current effective credentials (faccessat2 AT_EACCESS).
+(def- effective-exec-p ((path str)) -> bool (!fs-ro !try)
+  (if (or (equal path "") (core/has-nul-p path))
+    nil
+    (let ((st (fd-fstatat -100 path 0)))
+      (and (vecp st)
+           (regular-p (at st 3))
+           (match (rio/try-result (lambda () -> bool (sys-eaccess-x path)))
+             ((res/Ok ok) ok)
+             ((res/Err _e) nil))))))
+
+;; Split PATH by ':' and search absolute directories for an effective-X_OK regular file.
+(def- split-colon-go ((s str) (i i64) (n i64) (acc (list str))) -> (list str)
+  (let ((pos (bytes-find-byte s i 58)))
+    (if (fx< pos 0)
+      (reverse (cons (sub s i n) acc))
+      (split-colon-go s (fx+ pos 1) n (cons (sub s i pos) acc)))))
+
+(def- find-in-path-dirs ((name str) (dirs (list str))) -> (? str) (!fs-ro !try)
+  (if (null dirs)
+    nil
+    (let ((d (car dirs)))
+      (if (and (fx> (len d) 0) (fx= (byte d 0) 47))
+        (let ((cand (core/join-path-clean d name)))
+          (if (effective-exec-p cand) cand (find-in-path-dirs name (cdr dirs))))
+        (find-in-path-dirs name (cdr dirs))))))
+
+(def- find-on-path ((name str)) -> (? str) (!fs-ro !exec !try)
+  (let ((p (sh/getenv "PATH")))
+    (if (or (null p) (equal p ""))
+      nil
+      (find-in-path-dirs name (split-colon-go p 0 (len p) nil)))))
+
+;; Resolve explicit override env var (fail-closed if set to non-executable), else default candidates, else PATH.
+(def- resolve-tool-candidates ((cands (list str))) -> (? str) (!fs-ro !try)
+  (cond
+    ((null cands) nil)
+    ((effective-exec-p (car cands)) (car cands))
+    (t (resolve-tool-candidates (cdr cands)))))
+
+(def- resolve-tool ((env-key str) (cands (list str)) (path-names (list str))) -> (res/Result str str) (!fs-ro !exec !try)
+  (let ((ev (sh/getenv env-key)))
+    (if (and (stringp ev) (fx> (len ev) 0))
+      (let ((resolved (if (fx>= (bytes-find-byte ev 0 47) 0) ev (find-on-path ev))))
+        (if (and (stringp resolved) (effective-exec-p resolved))
+          (res/Ok resolved)
+          (res/Err (cat env-key " is not an executable regular file: " ev))))
+      (let ((hit (resolve-tool-candidates cands)))
+        (if (not (null hit))
+          (res/Ok hit)
+          (resolve-tool-path-list env-key path-names))))))
+
+(def- resolve-tool-path-list ((env-key str) (names (list str))) -> (res/Result str str) (!fs-ro !exec !try)
+  (if (null names)
+    (res/Err (cat "could not find executable tool for " env-key))
+    (let ((hit (find-on-path (car names))))
+      (if (not (null hit))
+        (res/Ok hit)
+        (resolve-tool-path-list env-key (cdr names))))))
+
+;; Resolve repo root without calling sh/cwd / sys-getcwd.
+(def- strip-suffix-if ((s str) (suf str)) -> (? str)
+  (let ((ns (len s)) (nf (len suf)))
+    (if (and (fx>= ns nf) (string-eq-at s (fx- ns nf) suf))
+      (sub s 0 (fx- ns nf))
+      nil)))
+
+(def- resolve-repo-root () -> str (!io !fs-ro !exec !try)
+  (let ((er (sh/getenv "ALIEN_ROOT")))
+    (if (and (stringp er) (fx> (len er) 0))
+      er
+      (let* ((sp (sh/getenv "ALIEN_SCRIPT_PATH"))
+             (from-sp (if (and (stringp sp) (fx> (len sp) 0))
+                        (strip-suffix-if sp "/bench/ml/serve_scale/calibrate_ar_cutoff.aln")
+                        nil)))
+        (if (and (stringp from-sp) (fx> (len from-sp) 0))
+          from-sp
+          (let* ((a0 (car (sys-argv)))
+                 (from-a0 (strip-suffix-if a0 "/bench/ml/serve_scale/calibrate_ar_cutoff.aln")))
+            (if (and (stringp from-a0) (fx> (len from-a0) 0))
+              from-a0
+              ".")))))))
+
+;; Choose absolute base directory for on-demand private build directories.
+(def- choose-tmp-base () -> str !exec
+  (let ((td (sh/getenv "TMPDIR")))
+    (if (and (stringp td) (fx> (len td) 0) (fx= (byte td 0) 47))
+      td
+      "/tmp")))
+
+;; Read a bounded regular file relative to open fd (max 16 MiB), checking size stability.
+(def- read-fd-bounded ((fd i64) (limit i64)) -> (res/Result str str) (!fs-ro !try)
+  (let ((sz (fd-size fd)))
+    (cond
+      ((or (not (fixnump sz)) (fx< sz 0)) (res/Err "cannot read file size"))
+      ((fx> sz limit) (res/Err (cat "file exceeds " (str limit) " byte limit")))
+      ((fx= sz 0) (res/Ok ""))
+      (t
+       (match (rio/try-result (lambda () -> str (fd-pread fd (fx+ sz 1) 0)))
+         ((res/Err e) (res/Err e))
+         ((res/Ok txt)
+          (if (fx= (len txt) sz) (res/Ok txt) (res/Err "file changed while reading"))))))))
+
+;; ---- Streaming SHA-256 & Bounded Config Read (Strict O_NOFOLLOW | O_NONBLOCK | REGONLY) ----
+
+(def- hash-blocks ((fd i64) (size i64) (sha cs/Sha256Stream)) -> str !fs-ro
+  (let ((off (cs/sha256stream-total-bytes sha)))
+    (if (fx>= off size)
+      (crypto/hex-encode (cs/sha256-stream-final sha))
+      (let* ((rem (fx- size off))
+             (want (if (fx< rem 1048576) rem 1048576))
+             (next (with-arena
+                     (match (cs/sha256-stream-update sha (fd-pread fd want off))
+                       ((res/Ok st) st)
+                       ((res/Err e) (error e))))))
+        (if (fx= (cs/sha256stream-total-bytes next) off)
+          (error "unexpected end of file while hashing shared library")
+          (hash-blocks fd size next))))))
+
+(def- sha256-regular-file ((path str)) -> (res/Result str str) (!fs !fs-ro !try)
+  (let ((fd (fd-open path (read-reg-nofollow-flags) 0)))
+    (if (fx< fd 0)
+      (res/Err (cat "cannot open regular non-symlink shared library " path " (" (errno-str fd) ")"))
+      (unwind-protect
+        (rio/try-result
+          (lambda () -> str
+            (let ((st (fd-fstat fd)))
+              (if (not (vecp st)) (error "cannot stat shared library"))
+              (let ((digest (hash-blocks fd (at st 4) (cs/sha256-stream-init))))
+                (if (equal (fd-fstat fd) st) digest (error "shared library changed while hashing"))))))
+        (fd-close fd)))))
+
+(def- read-config-hidden-size ((mdir str)) -> (res/Result i64 str) (!fs !fs-ro !try)
+  (let* ((cpath (core/join-path-clean mdir "config.json"))
+         (fd (fd-open cpath (read-reg-nofollow-flags) 0)))
+    (if (fx< fd 0)
+      (res/Err (cat "cannot open regular non-symlink model config " cpath " (" (errno-str fd) ")"))
+      (match (unwind-protect (read-fd-bounded fd (max-capture-bytes)) (fd-close fd))
+        ((res/Err e) (res/Err (cat cpath ": " e)))
+        ((res/Ok txt) (core/parse-config-hidden-size txt))))))
+
+;; ---- Atomic 0644 (420) Output Publication (Single-Writer Trusted Output Directory) ----
+;;
+;; Trust boundary: POSIX renameat2(dir, tmp, dir, leaf, 0) operates on directory-relative names
+;; rather than open file descriptors. Keeping fd open across fd-renameat2, re-verifying (dev, ino)
+;; on tmp and regular-or-absent status on leaf immediately before rename, and checking RLIMIT_FSIZE
+;; before creating tmp defend against misconfiguration, partial writes, symlink targets, and
+;; accidental temp substitution under a single-writer trusted output directory contract. Hostile
+;; concurrent local writers holding write permission to the output directory are outside scope.
+;; Commit-point semantics: once fd-renameat2 returns 0, publication has succeeded cleanly.
+
+;; Walk each directory component linearly with O_DIRECTORY|O_NOFOLLOW (576), consuming dir.
+(def- walk-dirs ((dir i64) (path str) (i i64)) -> i64 !fs
+  (let ((slash (string-find path "/" i)))
+    (cond
+      ((or (fx< dir 0) (fx< slash 0)) dir)
+      ((fx= slash i) (walk-dirs dir path (fx+ i 1)))
+      (t
+       (let ((next (fd-openat dir (sub path i slash) 576 0)))
+         (fd-close dir)
+         (walk-dirs next path (fx+ slash 1)))))))
+
+;; True when name in dir is absent (ENOENT) or an existing regular non-symlink file.
+(def- regular-or-absent-p ((dir i64) (name str)) -> (res/Result bool str) !fs-ro
+  (let ((st (fd-fstatat dir name 1)))
+    (cond
+      ((equal st -2) (res/Ok t))
+      ((vecp st) (if (regular-p (at st 3)) (res/Ok t) (res/Err "target is not a regular file")))
+      (t (res/Err (errno-str st))))))
+
+;; True iff open fd and (dir, name) refer to the exact same regular file (same dev and ino).
+(def- same-file-p ((fd i64) (dir i64) (name str)) -> bool !fs-ro
+  (let ((a (fd-fstat fd))
+        (b (fd-fstatat dir name 1)))
+    (and (vecp a) (vecp b) (regular-p (at b 3))
+         (equal (at a 0) (at b 0))
+         (equal (at a 1) (at b 1)))))
+
+;; Positional write-all loop; fails immediately on -errno or 0-byte progress (e.g. pwrite64:retval=0).
+(def- pwrite-all ((fd i64) (text str) (off i64) (n i64)) -> (? str) !fs
+  (if (fx>= off n)
+    nil
+    (let* ((chunk (if (fx= off 0) text (sub text off n)))
+           (w (fd-pwrite fd chunk off)))
+      (cond
+        ((fx< w 0) (errno-str w))
+        ((fx= w 0) "incomplete write")
+        (t (pwrite-all fd text (fx+ off w) n))))))
+
+;; Fill exclusive sibling tmp, fsync, re-verify target and (dev, ino) identity, then fd-renameat2.
+;; Commit-point semantics: once fd-renameat2 returns 0, publication has succeeded cleanly.
+(def- fill-and-rename ((fd i64) (dir i64) (tmp str) (leaf str) (text str)) -> (? str) (!fs !fs-ro)
+  (let ((werr (pwrite-all fd text 0 (len text))))
+    (if (not (null werr))
+      (progn (if (same-file-p fd dir tmp) (fd-unlinkat dir tmp 0)) werr)
+      (let ((sirc (fd-fsync fd)))
+        (if (fx< sirc 0)
+          (progn (if (same-file-p fd dir tmp) (fd-unlinkat dir tmp 0)) (errno-str sirc))
+          (match (regular-or-absent-p dir leaf)
+            ((res/Err te)
+             (if (same-file-p fd dir tmp) (fd-unlinkat dir tmp 0))
+             te)
+            ((res/Ok _ok)
+             (if (not (same-file-p fd dir tmp))
+               "temporary file was replaced"
+               (let ((rrc (fd-renameat2 dir tmp dir leaf 0)))
+                 (if (fx= rrc 0)
+                   nil
+                   (progn
+                     (if (same-file-p fd dir tmp) (fd-unlinkat dir tmp 0))
+                     (errno-str rrc))))))))))))
+
+(def- publish-in-dir ((dir i64) (leaf str) (text str)) -> (? str) (!fs !fs-ro)
+  (match (regular-or-absent-p dir leaf)
+    ((res/Err e) e)
+    ((res/Ok _ok)
+     (let* ((tmp (cat ".calibrate_ar_cutoff." (sh/rand-hex 12)))
+            (fd (fd-openat dir tmp 77 420)))
+       (if (fx< fd 0)
+         (errno-str fd)
+         (unwind-protect (fill-and-rename fd dir tmp leaf text) (fd-close fd)))))))
+
+;; Atomically publish text to path (mode 0644 less umask).
+;; Validates path (trailing slash / '.' / '..') BEFORE walking parents, and checks RLIMIT_FSIZE BEFORE creating tmp.
+(def- publish-atomic ((path str) (text str)) -> (res/Result bool str) (!fs !fs-ro !try)
+  (match (core/validate-out-path path)
+    ((res/Err e) (res/Err (cat "ERROR: invalid --out path: " e)))
+    ((res/Ok dl)
+     (let ((leaf (cdr dl)))
+       (match (query-fsize-limit)
+         ((res/Err e) (res/Err (cat "ERROR: file size limit is unknown for " path " (" e ")")))
+         ((res/Ok soft-lim)
+          (if (not (core/fd-write-fits-limit-p t 0 0 nil soft-lim (len text)))
+            (res/Err (cat "ERROR: output exceeds RLIMIT_FSIZE for " path))
+            (let* ((root (if (fx= (byte path 0) 47) "/" "."))
+                   (rfd (fd-open root 576 0))
+                   (dir (walk-dirs rfd path 0)))
+              (if (fx< dir 0)
+                (res/Err (cat "ERROR: cannot open parent directory for " path " (" (errno-str dir) ")"))
+                (let ((cause (unwind-protect (publish-in-dir dir leaf text) (fd-close dir))))
+                  (if (null cause)
+                    (res/Ok t)
+                    (res/Err (cat "ERROR: cannot publish " path " (" cause ")")))))))))))))
+
+;; ---- Bounded Child Execution & FFI Helper Build ----
+
+;; Parse timeout override ALIEN_CALIBRATE_TIMEOUT_MS (positive integer ms, default 600000).
+(def- resolve-timeout-ms () -> (res/Result i64 str) !exec
+  (let ((ev (sh/getenv "ALIEN_CALIBRATE_TIMEOUT_MS")))
+    (if (or (null ev) (equal ev ""))
+      (res/Ok 600000)
+      (let ((v (core/parse-i32-strict ev)))
+        (if (and (not (null v)) (fx> v 0))
+          (res/Ok v)
+          (res/Err (cat "invalid ALIEN_CALIBRATE_TIMEOUT_MS: " ev)))))))
+
+;; Dash-safe POSIX /bin/sh cleanup watcher owned directly by the runner (parent of both watcher
+;; and supervisor). Arms `trap '' TERM INT HUP PIPE` and creates the private mode-0700 build dir
+;; BEFORE printing "W\n" (eliminating the pre-mkdir early-death window). On clean shutdown (READY
+;; or non-READY failure), the runner sends "DONE\n" and synchronously reaps this watcher via
+;; proc-wait: if the dir is already absent it takes the fast exit, and if it still exists (e.g.
+;; compiler/linker sidecar files caused rmdir ENOTEMPTY or supervisor spawn failed) the watcher
+;; removes it recursively before exiting (0 leaks, 0 adopted children on all ordinary return
+;; paths). On abrupt runner death (SIGTERM/SIGINT/SIGKILL/SIGHUP), stdin hits EOF without "DONE"
+;; and this watcher removes alien_calib_* even across strace syscall delays.
+(def- ondemand-watcher-script () -> str
+  (cat
+    "dir=$1\n"
+    "trap '' TERM INT HUP PIPE\n"
+    "umask 077\n"
+    "if mkdir -m 0700 -- \"$dir\" 2>/dev/null; then\n"
+    "  printf 'W\\n' 2>/dev/null || true\n"
+    "else\n"
+    "  printf 'ERR cannot create private temp directory\\n' 2>/dev/null || true\n"
+    "  exit 1\n"
+    "fi\n"
+    "exec >/dev/null 2>&1\n"
+    "if IFS= read -r _cmd && [ \"$_cmd\" = \"DONE\" ] && [ ! -e \"$dir\" ]; then\n"
+    "  exit 0\n"
+    "fi\n"
+    "for _i in 1 2 3 4 5 6 7 8 9 10; do\n"
+    "  if [ -e \"$dir\" ]; then rm -rf -- \"$dir\" 2>/dev/null || true; fi\n"
+    "  [ ! -e \"$dir\" ] && break\n"
+    "  sleep 0.05 2>/dev/null || true\n"
+    "done\n"
+    "exit 0\n"))
+
+;; Stop runner-owned cleanup watcher cleanly with "DONE\n" and synchronous wait4 reaping.
+(def- stop-ondemand-watcher! ((wh i64)) -> i64 (!exec !try)
+  (xa-try (lambda () -> i64 (progn (proc-write wh "DONE\n") 0)))
+  (xa-try (lambda () -> i64 (progn (proc-write wh nil) 0)))
+  (xa-try (lambda () -> i64 (proc-wait wh)))
+  0)
+
+;; Spawn runner-owned cleanup watcher and wait for its "W" readiness line (traps armed & dir created).
+(def- start-ondemand-watcher ((dir str)) -> (res/Result i64 str) (!exec !try)
+  (match (rio/try-result
+           (lambda () -> i64
+             (proc-spawn (list "/usr/bin/env" "-u" "SHELLOPTS" "-u" "BASHOPTS"
+                               "/bin/sh" "-c" (ondemand-watcher-script) "_" dir))))
+    ((res/Err e) (res/Err (cat "ERROR: failed to spawn on-demand cleanup watcher: " e)))
+    ((res/Ok wh)
+     (match (rio/try-result (lambda () -> (? str) (proc-read-line wh)))
+       ((res/Err e)
+        (stop-ondemand-watcher! wh)
+        (res/Err (cat "ERROR: failed reading cleanup watcher handshake: " e)))
+       ((res/Ok raw)
+        (if (and (stringp raw) (equal (chomp-lf raw) "W"))
+          (res/Ok wh)
+          (let ((line (if (stringp raw) (chomp-lf raw) "EOF")))
+            (stop-ondemand-watcher! wh)
+            (if (and (fx>= (len line) 4) (string-eq-at line 0 "ERR "))
+              (res/Err (cat "ERROR: " (sub line 4 (len line))))
+              (res/Err "ERROR: unexpected cleanup watcher handshake")))))))))
+
+;; Dash-safe POSIX /bin/sh supervisor for on-demand FFI compilation & --exec-server launch.
+;; Verifies the private build dir created by the watcher (`[ -d "$dir" ]`), monitors runner death
+;; via stdin-EOF watchdog (exec 3<&0), isolates alien/cc under setsid so TERM/INT/HUP/parent-death
+;; kills the full compile pgrp and deletes alien_calib_* with zero leaks, reaps its watchdog
+;; synchronously, then execs `probe --exec-server --cleanup-self[-nohup]` with zero child processes
+;; so no exec failure or ENOEXEC shell fallback can ever orphan a child.
+(def- ondemand-supervisor-script () -> str
+  (cat
+    "dir=$1; alien_bin=$2; cc_bin=$3; lib_dir=$4; ss_dir=$5; ffi_src=$6; setsid_bin=$7\n"
+    "case \"$alien_bin\" in /*) ;; *) pw=$(pwd 2>/dev/null || true); [ -n \"$pw\" ] && alien_bin=\"$pw/$alien_bin\" ;; esac\n"
+    "case \"$cc_bin\" in /*) ;; *) pw=$(pwd 2>/dev/null || true); [ -n \"$pw\" ] && cc_bin=\"$pw/$cc_bin\" ;; esac\n"
+    "case \"$lib_dir\" in /*) ;; *) pw=$(pwd 2>/dev/null || true); [ -n \"$pw\" ] && lib_dir=\"$pw/$lib_dir\" ;; esac\n"
+    "case \"$ss_dir\" in /*) ;; *) pw=$(pwd 2>/dev/null || true); [ -n \"$pw\" ] && ss_dir=\"$pw/$ss_dir\" ;; esac\n"
+    "case \"$ffi_src\" in /*) ;; *) pw=$(pwd 2>/dev/null || true); [ -n \"$pw\" ] && ffi_src=\"$pw/$ffi_src\" ;; esac\n"
+    "spid=$$; cpid=\"\"; wpid=\"\"; created=0; sig=0; keep=\"\"\n"
+    "{ while read -r k v; do case \"$k$v\" in SigIgn:*[13579bdf]) keep=\"-nohup\" ;; esac; done < /proc/self/status; } 2>/dev/null || true\n"
+    "trap 'sig=143' TERM; trap 'sig=130' INT; trap 'sig=129' HUP\n"
+    "umask 077\n"
+    "if [ -d \"$dir\" ]; then\n"
+    "  created=1\n"
+    "else\n"
+    "  trap '' PIPE\n"
+    "  printf 'ERR missing private temp directory\\n' 2>/dev/null || true\n"
+    "  exit 1\n"
+    "fi\n"
+    "if [ \"$sig\" -ne 0 ]; then\n"
+    "  trap '' TERM INT HUP\n"
+    "  rm -rf -- \"$dir\" 2>/dev/null || true\n"
+    "  exit \"$sig\"\n"
+    "fi\n"
+    "cleanup() {\n"
+    "  rc_c=$1\n"
+    "  trap '' PIPE TERM INT HUP\n"
+    "  trap - EXIT\n"
+    "  if [ -n \"$cpid\" ]; then\n"
+    "    kill -s KILL -- \"-$cpid\" \"$cpid\" 2>/dev/null || true\n"
+    "    wait \"$cpid\" 2>/dev/null || true\n"
+    "    kill -s KILL -- \"-$cpid\" 2>/dev/null || true\n"
+    "  fi\n"
+    "  if [ -n \"$wpid\" ]; then\n"
+    "    kill -s KILL -- \"$wpid\" 2>/dev/null || true\n"
+    "    wait \"$wpid\" 2>/dev/null || true\n"
+    "  fi\n"
+    "  if [ \"$created\" -eq 1 ]; then\n"
+    "    rm -rf -- \"$dir\" 2>/dev/null || true\n"
+    "    if [ -e \"$dir\" ]; then\n"
+    "      sleep 0.05 2>/dev/null || true\n"
+    "      rm -rf -- \"$dir\" 2>/dev/null || true\n"
+    "    fi\n"
+    "  fi\n"
+    "  exit \"$rc_c\"\n"
+    "}\n"
+    "fail_err() {\n"
+    "  trap '' PIPE TERM INT HUP\n"
+    "  rm -rf -- \"$dir\" 2>/dev/null || true\n"
+    "  printf 'ERR %s\\n' \"$1\" 2>/dev/null || true\n"
+    "  cleanup 1\n"
+    "}\n"
+    "defer() { trap 'sig=143' TERM; trap 'sig=130' INT; trap 'sig=129' HUP; }\n"
+    "arm() { trap 'cleanup 143' TERM; trap 'cleanup 130' INT; trap 'cleanup 129' HUP; if [ \"$sig\" -ne 0 ]; then cleanup \"$sig\"; fi; }\n"
+    "trap 'cleanup 1' EXIT\n"
+    "arm\n"
+    "exec 3<&0\n"
+    "defer\n"
+    "( while IFS= read -r _l <&3; do :; done; kill -s TERM \"$spid\" 2>/dev/null ) >/dev/null 2>/dev/null &\n"
+    "wpid=$!\n"
+    "arm\n"
+    "exec 3<&-\n"
+    "mkdir -- \"$dir/t\" 2>/dev/null || fail_err 'cannot create compile scratch dir'\n"
+    "obj=\"$dir/probe.o\"; bin=\"$dir/probe\"; errf=\"$dir/build.err\"\n"
+    "defer\n"
+    "( CDPATH= cd -- \"$dir/t\" 2>/dev/null && TMPDIR=\"$dir/t\" exec \"$setsid_bin\" \"$alien_bin\" --strict-types --caps ffi,io -O2 --verify-ir --lib-dir \"$lib_dir\" --lib-dir \"$ss_dir\" --file \"$ffi_src\" --out-obj \"$obj\" ) </dev/null >\"$errf\" 2>&1 &\n"
+    "cpid=$!; arm; rc=0; wait \"$cpid\" || rc=$?; cpid=\"\"\n"
+    "if [ \"$rc\" -ne 0 ]; then\n"
+    "  emsg=$(tr '\\r\\n' '  ' < \"$errf\" 2>/dev/null | dd bs=512 count=1 2>/dev/null || true)\n"
+    "  fail_err \"failed to compile calibrate_ar_cutoff_ffi.aln (rc=$rc): $emsg\"\n"
+    "fi\n"
+    "defer\n"
+    "( CDPATH= cd -- \"$dir/t\" 2>/dev/null && TMPDIR=\"$dir/t\" exec \"$setsid_bin\" \"$cc_bin\" -O2 \"$obj\" -ldl -lpthread -lm -o \"$bin\" ) </dev/null >\"$errf\" 2>&1 &\n"
+    "cpid=$!; arm; rc=0; wait \"$cpid\" || rc=$?; cpid=\"\"\n"
+    "if [ \"$rc\" -ne 0 ]; then\n"
+    "  emsg=$(tr '\\r\\n' '  ' < \"$errf\" 2>/dev/null | dd bs=512 count=1 2>/dev/null || true)\n"
+    "  fail_err \"failed to link calibrate_ar_cutoff_ffi probe (rc=$rc): $emsg\"\n"
+    "fi\n"
+    "if [ ! -f \"$bin\" ] || [ ! -x \"$bin\" ]; then\n"
+    "  fail_err 'compiled probe binary failed effective X_OK check'\n"
+    "fi\n"
+    "rm -rf -- \"$dir/t\" \"$obj\" \"$errf\" 2>/dev/null || true\n"
+    "trap '' TERM INT HUP\n"
+    "kill -s KILL -- \"$wpid\" 2>/dev/null || true\n"
+    "wait \"$wpid\" 2>/dev/null || true\n"
+    "wpid=\"\"\n"
+    "shopt -s execfail 2>/dev/null || true\n"
+    "exec \"$bin\" --exec-server \"--cleanup-self$keep\"\n"
+    "trap '' PIPE\n"
+    "fail_err 'failed to exec compiled probe binary'\n"))
+
+;; Fallback cleanup for an on-demand alien_calib_* dir on any pre-READY failure (including ENOEXEC
+;; shell fallback or a malformed helper emitting ERR before READY).
+(def- cleanup-exec-fail-dir! ((dir str)) -> i64 !fs
+  (let ((dfd (fd-open dir 576 0)))
+    (if (fx>= dfd 0)
+      (progn
+        (fd-unlinkat dfd "probe" 0)
+        (fd-close dfd)
+        (fd-unlinkat -100 dir 512))
+      0)))
+
+;; Wait for persistent --exec-server READY handshake; on READY reap the runner-owned cleanup
+;; watcher synchronously (which also removes any remaining private build dir if linker sidecars
+;; left rmdir ENOTEMPTY), and on any non-READY failure stop supervisor, attempt runner-side dir
+;; cleanup, synchronously reap the watcher (removing any remaining sidecar dir), and return Err.
+(def- wait-helper-ready ((ph i64) (cleanup-dir (? str)) (wh (? i64))) -> (res/Result i64 str) (!fs !exec !try)
+  (match (rio/try-result (lambda () -> (? str) (proc-read-line ph)))
+    ((res/Err e)
+     (stop-helper-server ph)
+     (if (stringp cleanup-dir) (cleanup-exec-fail-dir! cleanup-dir))
+     (if (not (null wh)) (stop-ondemand-watcher! wh))
+     (res/Err (cat "ERROR: failed reading exec-server handshake: " e)))
+    ((res/Ok raw)
+     (if (and (stringp raw) (equal (chomp-lf raw) "READY"))
+       (progn
+         (if (not (null wh)) (stop-ondemand-watcher! wh))
+         (res/Ok ph))
+       (let ((line (if (stringp raw) (chomp-lf raw) "EOF")))
+         (stop-helper-server ph)
+         (if (stringp cleanup-dir) (cleanup-exec-fail-dir! cleanup-dir))
+         (if (not (null wh)) (stop-ondemand-watcher! wh))
+         (if (and (fx>= (len line) 4) (string-eq-at line 0 "ERR "))
+           (res/Err (cat "ERROR: " (sub line 4 (len line))))
+           (res/Err (cat "ERROR: unexpected exec-server handshake: " line))))))))
+
+;; Spawn supervised on-demand compile + --exec-server launch: zero leaked alien_calib_* dirs
+;; across READY, exec failure, and signal/kill cancellation; watcher is synchronously reaped
+;; (zero adopted children) on all ordinary READY and non-READY return paths, and exits promptly
+;; after cleaning up on abrupt runner death.
+(def- start-ondemand-helper-server ((repo-root str)) -> (res/Result i64 str) (!fs !fs-ro !exec !try)
+  (let* ((ffi-src (core/join-path-clean repo-root "bench/ml/serve_scale/calibrate_ar_cutoff_ffi.aln"))
+         (lib-dir (core/join-path-clean repo-root "lib"))
+         (ss-dir (core/join-path-clean repo-root "bench/ml/serve_scale"))
+         (base (choose-tmp-base))
+         (bst (fd-fstatat -100 base 0))
+         (fst (fd-fstatat -100 ffi-src 0)))
+    (cond
+      ((not (and (vecp bst) (dir-p (at bst 3))))
+       (res/Err (cat "ERROR: cannot open temp base directory " base)))
+      ((not (and (vecp fst) (regular-p (at fst 3))))
+       (res/Err (cat "ERROR: cannot find FFI probe source: " ffi-src)))
+      (t
+       (match (resolve-tool "ALIEN" (list (core/join-path-clean repo-root "build/alien")) (list "alien"))
+         ((res/Err e) (res/Err (cat "ERROR: " e)))
+         ((res/Ok alien-bin)
+          (match (resolve-tool "CC" (list "/usr/bin/cc") (list "cc" "gcc" "clang"))
+            ((res/Err e) (res/Err (cat "ERROR: " e)))
+            ((res/Ok cc-bin)
+             (let ((setsid-bin (or (resolve-tool-candidates (list "/usr/bin/setsid" "/bin/setsid"))
+                                   (find-on-path "setsid"))))
+               (if (null setsid-bin)
+                 (res/Err "ERROR: could not find executable setsid binary")
+                 (let ((dir (core/join-path-clean base (cat "alien_calib_" (sh/rand-hex 12)))))
+                   (match (start-ondemand-watcher dir)
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok wh)
+                      (match (rio/try-result
+                               (lambda () -> i64
+                                 (proc-spawn (list "/usr/bin/env" "-u" "SHELLOPTS" "-u" "BASHOPTS"
+                                                   "/bin/sh" "-c" (ondemand-supervisor-script) "_"
+                                                   dir alien-bin cc-bin lib-dir ss-dir ffi-src setsid-bin))))
+                        ((res/Err e)
+                         (stop-ondemand-watcher! wh)
+                         (res/Err (cat "ERROR: failed to spawn on-demand build supervisor: " e)))
+                        ((res/Ok ph) (wait-helper-ready ph dir wh))))))))))))))))
+
+;; Resolve probe mode: (nil . path) when ALIEN_CALIBRATE_PROBE_BIN is set (strict X_OK),
+;; else (t . "calibrate_ar_cutoff_ffi") instructing --exec-server to fexecve its own open executable fd.
+(def- resolve-probe-spec () -> (res/Result (pair bool str) str) (!fs-ro !exec !try)
+  (let ((ev (sh/getenv "ALIEN_CALIBRATE_PROBE_BIN")))
+    (if (and (stringp ev) (fx> (len ev) 0))
+      (if (effective-exec-p ev)
+        (res/Ok (cons nil ev))
+        (res/Err (cat "ALIEN_CALIBRATE_PROBE_BIN is not an executable regular file: " ev)))
+      (res/Ok (cons t "calibrate_ar_cutoff_ffi")))))
+
+;; Strip a single trailing LF if present.
+(def- chomp-lf ((s str)) -> str
+  (let ((n (len s)))
+    (if (and (fx> n 0) (fx= (byte s (fx- n 1)) 10)) (sub s 0 (fx- n 1)) s)))
+
+;; Stop persistent --exec-server worker cleanly by closing stdin and reaping.
+(def- stop-helper-server ((ph i64)) -> i64 (!exec !try)
+  (xa-try (lambda () -> i64 (progn (proc-write ph nil) 0)))
+  (xa-try (lambda () -> i64 (proc-wait ph)))
+  0)
+
+;; Spawn persistent --exec-server worker and wait for its "READY" handshake.
+(def- start-helper-server ((helper-bin str)) -> (res/Result i64 str) (!fs !exec !try)
+  (match (rio/try-result (lambda () -> i64 (proc-spawn (list helper-bin "--exec-server"))))
+    ((res/Err e) (res/Err (cat "ERROR: failed to spawn exec-server helper: " e)))
+    ((res/Ok ph) (wait-helper-ready ph nil nil))))
+
+;; Hex-encode argv list in O(N) into (argc . space-separated-hex).
+(def- encode-argv-hex ((xs (list str)) (cnt i64) (acc (list str))) -> (pair i64 str)
+  (if (null xs)
+    (cons cnt (string-join (reverse acc) " "))
+    (encode-argv-hex (cdr xs) (fx+ cnt 1) (cons (crypto/hex-encode (car xs)) acc))))
+
+;; Parse "DONE <rc> <olen> <elen>" line and verify assembled stdout/stderr lengths.
+(def- parse-done-line ((line str) (out-s str) (err-s str)) -> (res/Result (tuple i64 str str) str)
+  (let* ((n (len line))
+         (sp1 (bytes-find-byte line 5 32))
+         (sp2 (if (and (fx> sp1 5) (fx< sp1 n)) (bytes-find-byte line (fx+ sp1 1) 32) -1)))
+    (if (or (fx<= sp1 5) (fx>= sp1 n) (fx<= sp2 (fx+ sp1 1)) (fx>= sp2 n))
+      (res/Err (cat "malformed exec-server DONE header: " line))
+      (let ((rc (core/parse-i32-strict (sub line 5 sp1)))
+            (olen (core/parse-i32-strict (sub line (fx+ sp1 1) sp2)))
+            (elen (core/parse-i32-strict (sub line (fx+ sp2 1) n))))
+        (cond
+          ((or (null rc) (null olen) (null elen))
+           (res/Err (cat "malformed exec-server DONE counts: " line)))
+          ((or (not (fx= (len out-s) olen)) (not (fx= (len err-s) elen)))
+           (res/Err "truncated exec-server reply payload"))
+          (t (res/Ok (vec rc out-s err-s))))))))
+
+;; Read chunked reply lines ("O <hex>", "E <hex>", "DONE <rc> <olen> <elen>", "TIMEOUT", "OVERFLOW ...", "ERR ...").
+(def- read-server-reply ((ph i64) (timeout-ms i64)
+                         (out-acc (list str)) (out-len i64)
+                         (err-acc (list str)) (err-len i64)) -> (res/Result (tuple i64 str str) str) (!exec !try)
+  (match (rio/try-result (lambda () -> (? str) (proc-read-line ph)))
+    ((res/Err e) (res/Err (cat "exec-server read failed: " e)))
+    ((res/Ok raw)
+     (if (null raw)
+       (res/Err "exec-server exited unexpectedly before completing child capture")
+       (let ((line (chomp-lf raw)))
+         (cond
+           ((equal line "TIMEOUT")
+            (res/Err (cat "child timed out after " (str timeout-ms)
+                          " ms (default 600000 ms; override via ALIEN_CALIBRATE_TIMEOUT_MS)")))
+           ((and (fx>= (len line) 8) (string-eq-at line 0 "OVERFLOW"))
+            (res/Err (cat "child output exceeded " (str (max-capture-bytes)) " byte limit")))
+           ((and (fx>= (len line) 4) (string-eq-at line 0 "ERR "))
+            (res/Err (cat "exec-server error: " (sub line 4 (len line)))))
+           ((and (fx>= (len line) 2) (string-eq-at line 0 "O "))
+            (match (crypto/hex-decode (sub line 2 (len line)))
+              ((res/Err e) (res/Err (cat "corrupt exec-server stdout hex: " e)))
+              ((res/Ok chunk)
+               (let ((nlen (fx+ out-len (len chunk))))
+                 (if (fx> nlen (max-capture-bytes))
+                   (res/Err (cat "child output exceeded " (str (max-capture-bytes)) " byte limit"))
+                   (read-server-reply ph timeout-ms (cons chunk out-acc) nlen err-acc err-len))))))
+           ((and (fx>= (len line) 2) (string-eq-at line 0 "E "))
+            (match (crypto/hex-decode (sub line 2 (len line)))
+              ((res/Err e) (res/Err (cat "corrupt exec-server stderr hex: " e)))
+              ((res/Ok chunk)
+               (let ((nlen (fx+ err-len (len chunk))))
+                 (if (fx> nlen (max-capture-bytes))
+                   (res/Err (cat "child output exceeded " (str (max-capture-bytes)) " byte limit"))
+                   (read-server-reply ph timeout-ms out-acc out-len (cons chunk err-acc) nlen))))))
+           ((and (fx>= (len line) 5) (string-eq-at line 0 "DONE "))
+            (parse-done-line line
+                             (string-join (reverse out-acc) "")
+                             (string-join (reverse err-acc) "")))
+           (t (res/Err (cat "unexpected exec-server reply: " line)))))))))
+
+;; Execute argv via persistent --exec-server using non-blocking pipe()+poll() capture (RLIMIT_FSIZE-immune).
+;; Returns Ok(#(child-rc stdout-text stderr-text)) or Err(msg).
+(def- run-child-bounded ((ph i64) (timeout-ms i64) (use-self bool) (cmd-argv (list str)))
+    -> (res/Result (tuple i64 str str) str) (!exec !try)
+  (let* ((enc (encode-argv-hex cmd-argv 0 nil))
+         (req (cat "RUN " (str timeout-ms) " " (if use-self "1" "0") " "
+                   (str (car enc)) " " (cdr enc) "\n")))
+    (match (rio/try-result (lambda () -> bool (proc-write ph req)))
+      ((res/Err e) (res/Err (cat "exec-server write failed: " e)))
+      ((res/Ok ok)
+       (if (not ok)
+         (res/Err "exec-server write failed (broken pipe)")
+         (read-server-reply ph timeout-ms nil 0 nil 0))))))
+
+;; ---- Calibration Orchestration ----
+
+(def- join-i64-csv ((xs (list i64)) (acc (list str))) -> str
+  (if (null xs)
+    (string-join (reverse acc) ",")
+    (join-i64-csv (cdr xs) (cons (str (car xs)) acc))))
+
+;; Emit per-bucket stdout progress lines matching calibrate_ar_cutoff.py exactly.
+(def- print-mode-cells ((mode str) (buckets (list i64)) (cells (map i64 core/CellStats))) -> (res/Result bool str) (!fs !fs-ro !try)
+  (if (null buckets)
+    (res/Ok t)
+    (let ((b (car buckets)))
+      (if (not (has cells b))
+        (print-mode-cells mode (cdr buckets) cells)
+        (let* ((cs (get cells b))
+               (line (cat (core/format-cell-line mode b (core/cellstats-sched cs) (core/cellstats-med-raw cs)) "\n")))
+          (if (write-fd-checked 1 line)
+            (print-mode-cells mode (cdr buckets) cells)
+            (res/Err "ERROR: cannot write to standard output")))))))
+
+;; Run one mode pass via pipe-backed bounded probe execution.
+(def- run-one-mode ((ph i64) (use-self bool) (probe-bin str) (timeout-ms i64)
+                    (cfg core/Config) (so-dl str) (mname str) (mdir str) (h i64) (rep i64) (mode str))
+    -> (res/Result core/ModeRun str) (!fs !fs-ro !exec !try)
+  (let ((hdr (cat "[" mname "] repeat=" (str rep) " mode=" mode "\n")))
+    (if (not (write-fd-checked 1 hdr))
+      (res/Err "ERROR: cannot write to standard output")
+      (let ((cmd (list probe-bin "--calibrate" so-dl mdir (str h) mode
+                       (join-i64-csv (core/config-buckets cfg) nil)
+                       (str (core/config-prompt-len cfg))
+                       (str (core/config-warmup cfg))
+                       (str (core/config-steps cfg))
+                       (str (core/config-max-kv-blocks cfg))
+                       (join-i64-csv (core/config-tp-devices cfg) nil))))
+        (match (run-child-bounded ph timeout-ms use-self cmd)
+          ((res/Err e) (res/Err (cat "ERROR: probe execution failed for " mname " " mode ": " e)))
+          ((res/Ok cr)
+           (if (not (fx= (at cr 0) 0))
+             (res/Err (cat "ERROR: probe failed for " mname " " mode " (rc=" (str (at cr 0)) "): " (at cr 2)))
+             (match (core/parse-probe-run-json (at cr 1) mode (core/config-buckets cfg))
+               ((res/Err e) (res/Err (cat "ERROR: invalid probe output for " mname " " mode ": " e)))
+               ((res/Ok mrun)
+                (match (print-mode-cells mode (core/config-buckets cfg) (core/moderun-cells mrun))
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok _ok) (res/Ok mrun))))))))))))
+
+;; Run all modes in order for one repeat, accumulating runs-by-mode in O(1) via cons (reversed once per mode).
+(def- run-repeat-modes ((ph i64) (use-self bool) (probe-bin str) (timeout-ms i64)
+                        (cfg core/Config) (so-dl str) (mname str) (mdir str) (h i64) (rep i64)
+                        (order (list str)) (runs-map (map str (list core/ModeRun))) (last-meta (? core/ModelMeta)))
+    -> (res/Result (pair (map str (list core/ModeRun)) (? core/ModelMeta)) str) (!fs !fs-ro !exec !try)
+  (if (null order)
+    (res/Ok (cons runs-map last-meta))
+    (let ((mode (car order)))
+      (match (run-one-mode ph use-self probe-bin timeout-ms cfg so-dl mname mdir h rep mode)
+        ((res/Err e) (res/Err e))
+        ((res/Ok mrun)
+         (let* ((prev (map-get-or runs-map mode nil))
+                (next-map (put runs-map mode (cons mrun prev))))
+           (run-repeat-modes ph use-self probe-bin timeout-ms cfg so-dl mname mdir h rep
+                             (cdr order) next-map (core/moderun-meta mrun))))))))
+
+;; Reverse each mode's cons-accumulated repeat list once in O(N) total time to preserve chronological order.
+(def- reverse-runs-map ((modes (list str)) (runs-map (map str (list core/ModeRun)))
+                        (acc (map str (list core/ModeRun)))) -> (map str (list core/ModeRun))
+  (if (null modes)
+    acc
+    (let ((m (car modes)))
+      (reverse-runs-map (cdr modes) runs-map
+        (if (has runs-map m) (put acc m (reverse (get runs-map m))) acc)))))
+
+;; Run all repeats 0..repeats-1 for one model.
+(def- run-model-repeats ((ph i64) (use-self bool) (probe-bin str) (timeout-ms i64)
+                         (cfg core/Config) (so-dl str) (mname str) (mdir str) (h i64)
+                         (rep i64) (nreps i64) (runs-map (map str (list core/ModeRun))) (last-meta (? core/ModelMeta)))
+    -> (res/Result (pair (map str (list core/ModeRun)) (? core/ModelMeta)) str) (!fs !fs-ro !exec !try)
+  (if (fx>= rep nreps)
+    (res/Ok (cons (reverse-runs-map (core/config-modes cfg) runs-map (map)) last-meta))
+    (let ((order (core/repeat-mode-order (core/config-modes cfg) rep)))
+      (match (run-repeat-modes ph use-self probe-bin timeout-ms cfg so-dl mname mdir h rep order runs-map last-meta)
+        ((res/Err e) (res/Err e))
+        ((res/Ok pair)
+         (run-model-repeats ph use-self probe-bin timeout-ms cfg so-dl mname mdir h
+                            (fx+ rep 1) nreps (car pair) (cdr pair)))))))
+
+;; Run calibration across all models, publishing --out atomically after each model just like calibrate_ar_cutoff.py.
+(def- run-all-models ((ph i64) (use-self bool) (probe-bin str) (timeout-ms i64)
+                      (ts-utc str) (so-sha str) (so-dl str) (cfg core/Config)
+                      (remaining (list str)) (models-map (map str core/ModelReport)))
+    -> (res/Result (map str core/ModelReport) str) (!fs !fs-ro !exec !try)
+  (if (null remaining)
+    (res/Ok models-map)
+    (let* ((mname (car remaining))
+           (mdir (core/join-path-clean (core/config-models-dir cfg) mname)))
+      (match (read-config-hidden-size mdir)
+        ((res/Err e) (res/Err (cat "ERROR: " e)))
+        ((res/Ok h)
+         (match (run-model-repeats ph use-self probe-bin timeout-ms cfg so-dl mname mdir h
+                                   0 (core/config-repeats cfg) (map) nil)
+           ((res/Err e) (res/Err e))
+           ((res/Ok pair)
+            (let ((meta (cdr pair)))
+              (if (null meta)
+                (res/Err (cat "ERROR: no calibration runs completed for " mname))
+                (match (core/merge-model-runs (core/config-modes cfg) (core/config-buckets cfg) meta (car pair))
+                  ((res/Err e) (res/Err (cat "ERROR: " e)))
+                  ((res/Ok mrep)
+                   (let* ((next-map (put models-map mname mrep))
+                          (report-json (core/render-report-json ts-utc so-sha cfg (core/config-models cfg) next-map)))
+                     (match (publish-atomic (core/config-out cfg) report-json)
+                       ((res/Err e) (res/Err e))
+                       ((res/Ok _ok)
+                        (run-all-models ph use-self probe-bin timeout-ms ts-utc so-sha so-dl cfg
+                                        (cdr remaining) next-map)))))))))))))))
+
+;; Run calibration workflow once persistent --exec-server worker is live (zero alien_calib_* dir exists on disk).
+(def- run-with-server ((ph i64) (timeout-ms i64) (so-sha str) (cfg core/Config))
+    -> (res/Result str str) (!io !fs !fs-ro !exec !try)
+  (match (resolve-probe-spec)
+    ((res/Err e) (res/Err (cat "ERROR: " e)))
+    ((res/Ok spec)
+     (let* ((use-self (car spec))
+            (probe-bin (cdr spec))
+            (so-raw (core/config-so cfg))
+            (so-dl (if (fx< (bytes-find-byte so-raw 0 47) 0) (cat "./" so-raw) so-raw))
+            (ts-utc (core/format-utc-iso (sys-wall-seconds))))
+       (match (run-all-models ph use-self probe-bin timeout-ms ts-utc so-sha so-dl cfg
+                              (core/config-models cfg) (map))
+         ((res/Err e) (res/Err e))
+         ((res/Ok final-map)
+          (res/Ok (cat (core/render-summary-table-json (core/config-models cfg) final-map) "\n"))))))))
+
+;; Run full calibration workflow given validated Config.
+;; Avoids creating any private temp directory when ALIEN_CALIBRATE_HELPER_BIN is already provided;
+;; for on-demand FFI compilation, spawns --exec-server (which pins its own open executable fd) and
+;; IMMEDIATELY deletes the private alien_calib_* directory BEFORE running any calibration probe so
+;; SIGTERM / SIGINT / timeout during calibration can never leak a temp dir or orphan a descendant.
+(def- execute-config ((cfg core/Config) (repo-root str)) -> (res/Result str str) (!io !fs !fs-ro !exec !try)
+  ;; Pre-validate --out path BEFORE doing expensive calibration or touching directories.
+  (match (core/validate-out-path (core/config-out cfg))
+    ((res/Err e) (res/Err (cat "ERROR: invalid --out path: " e)))
+    ((res/Ok _dl)
+     (match (resolve-timeout-ms)
+       ((res/Err e) (res/Err (cat "ERROR: " e)))
+       ((res/Ok timeout-ms)
+        (match (sha256-regular-file (core/config-so cfg))
+          ((res/Err e) (res/Err (cat "ERROR: " e)))
+          ((res/Ok so-sha)
+           (let* ((ev (sh/getenv "ALIEN_CALIBRATE_HELPER_BIN"))
+                  (srv-r (if (and (stringp ev) (fx> (len ev) 0))
+                           (if (effective-exec-p ev)
+                             (start-helper-server ev)
+                             (res/Err (cat "ERROR: ALIEN_CALIBRATE_HELPER_BIN is not an executable regular file: " ev)))
+                           (start-ondemand-helper-server repo-root))))
+             (match srv-r
+               ((res/Err e) (res/Err e))
+               ((res/Ok ph)
+                (unwind-protect
+                  (run-with-server ph timeout-ms so-sha cfg)
+                  (stop-helper-server ph))))))))))))
+
+;; ---- Main Entrypoint ----
+
+(def- default-env-or ((key str) (dflt str)) -> str !exec
+  (let ((v (sh/getenv key)))
+    (if (and (stringp v) (fx> (len v) 0)) v dflt)))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((repo-root (resolve-repo-root))
+         (dflt-models (default-env-or "ALIEN_SERVE_MODELS" (core/join-path-clean repo-root "models")))
+         (dflt-so (default-env-or "ALIEN_SERVE_SO" (core/join-path-clean repo-root "ext/ml/serve/build/libalien_serve_cuda.so"))))
+    (match (core/parse-args (cdr (sys-argv)) dflt-models dflt-so)
+      ((core/CliHelp)
+       (if (emit-out (cat (core/help-text) "\n")) 0 1))
+      ((core/CliBad msg)
+       (emit-err (cat (core/usage-text) "\ncalibrate_ar_cutoff.aln: error: " msg))
+       2)
+      ((core/CliRun cfg)
+       (match (execute-config cfg repo-root)
+         ((res/Ok summary-out)
+          (if (emit-out summary-out) 0 1))
+         ((res/Err e)
+          (emit-err e)
+          1))))))

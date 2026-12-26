@@ -31,6 +31,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   AIR before tree shaking, checks slab release operands and old-space mapping, and tests rejection of missing rewrite
   anchors and unauthorized entries into escape consumers. New COFF controls cover unwind code offsets, the 255-byte
   prologue cap, REL32 trailing counts, relocation targets, duplicate labels, and mutated unwind and relocation records.
+- The [AlienServe-Scale](designs/ml/alien-serve-scale-design.md) TP=2 `ar_cutoff_bytes` calibration runner is now pure
+  Alien (`calibrate_ar_cutoff{,_core,_ffi}.aln`) and replaces `bench/ml/serve_scale/calibrate_ar_cutoff.py`. It runs
+  linear-time selection, exact binary64 rounding, pipe-backed bounded child execution with `PR_SET_PDEATHSIG`,
+  regular-file `RLIMIT_FSIZE` guards, and atomic `0644` JSON publication, verified under `make test-ml-serve`.
 - The [AlienServe Pillar 3 Radix KV benchmark](ml-serve.md) for long-prefix (2K/4K/8K) and 4-turn multi-turn
   conversations is now pure Alien (`bench/ml/serve/bench_radix_multiturn.aln`) with a capability-free core,
   linear-time introselect percentiles, atomic mode-0644 report publication, and RLIMIT_FSIZE-guarded stdio.

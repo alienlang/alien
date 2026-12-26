@@ -214,6 +214,15 @@ verify rows, and confirms every single divergence on the 3 diverging cases (`cod
     distributions, 50,000 Monte Carlo draws, and extreme cases such as `p_d = 1 - 1e-6`.
   - Run it with `build/alien-run --lib-dir lib --lib-dir bench/ml/serve bench/ml/serve/verify_invariants.aln`. `--help`
     lists the options for sizes and seed. `make test-ml-serve` also checks that it finds planted defects.
+- **AlienServe-Scale TP=2 Calibration ([`bench/ml/serve_scale/calibrate_ar_cutoff.aln`](../bench/ml/serve_scale/calibrate_ar_cutoff.aln)):**
+  Empirical AUTO `ar_cutoff_bytes` calibration runner (pure core `--caps none`, C-ABI FFI probe `--caps ffi,io`,
+  and effectful CLI driver) measuring `FUSED`, `MB2`, and `SINGLE` decode latency across buckets and publishing
+  JSON reports atomically (`0644`) under a single-writer trusted output directory contract. Child stdout/stderr
+  capture uses non-blocking `pipe()` + `poll()` (16 MiB cap per stream, immune to `RLIMIT_FSIZE`), ties helper
+  and probe lifetimes to the parent with `PR_SET_PDEATHSIG(SIGKILL)`, and enforces a default 10-minute
+  (`600000` ms) per-probe timeout configurable via `ALIEN_CALIBRATE_TIMEOUT_MS`. Verified by
+  [`tests/ml/serve_scale/calibrate_ar_cutoff_test.aln`](../tests/ml/serve_scale/calibrate_ar_cutoff_test.aln)
+  under `make test-ml-serve`.
 - **Concurrent Benchmark Harness Suite ([`tests/ml/serve/bench_harness_test.aln`](../tests/ml/serve/bench_harness_test.aln)):**
   Compiles the pure core (`--caps none --strict-types -O2 --verify-ir`) and ACR runner, drives a pure-Alien mock
   OpenAI HTTP/SSE server across `W1..W4`, and checks strict SSE framing, `/proc` RSS sampling, inherited-pipe

@@ -1,0 +1,2848 @@
+#!/usr/bin/env alien-run
+;;; tests/ml/serve_scale/calibrate_ar_cutoff_test.aln -- Comprehensive hermetic verification suite for
+;;; bench/ml/serve_scale/calibrate_ar_cutoff{,_core,_ffi}.aln.
+;;;
+;;; Verifies (with 0 skips under both normal execution and `unshare -r`, via both `build/alien-run` and compiled ELF):
+;;;   0. Strict compilation (--strict-types -O2 --verify-ir; --caps none on core & pure checks; --caps ffi,io on FFI worker),
+;;;      pure core unit/adversarial checks, and timed 40,000-element ascending/descending BFPRT selection (< 3000 ms)
+;;;   1. De-flaked live C-ABI calibration against a 100% Pure-Alien recording & fault-injectable mock libalien_serve_cuda.so
+;;;      (verifying every descriptor field, offset, stride, KV length, token chaining, wait slot, device count/IDs,
+;;;      slot-clear, destroy, exact SHA-256, and zero temp dir leaks), PLUS deterministic fixed-times_ns crossover==16
+;;;      and exact stdout/JSON report parity checks (0% timing flake!)
+;;;   2. CLI errors (exit 2) & --help (exit 0, documenting ALIEN_CALIBRATE_TIMEOUT_MS) for both compiled ELF and alien-run
+;;;   3. Effective X_OK checks (mode 600 denied unconditionally even under unshare -r)
+;;;   4. Unsearchable cwd parent safety (000 / 600 / 444 with setpriv cap drop)
+;;;   5. Pipe-backed bounded child execution, process-group teardown (leader exits on SIGTERM while stubborn descendant
+;;;      ignores SIGTERM under BOTH unlimited and finite RLIMIT_FSIZE=4096), PR_SET_PDEATHSIG orphan prevention under
+;;;      direct runner SIGTERM and `timeout 1`, inherited-pipe descendants, timeout bound, and non-zero probe exit code
+;;;   6. Atomic 0644 output publication & fault probes (umask 0, trailing slash/./.., symlinks, chmod 555 + setpriv,
+;;;      strace pwrite64:retval=0, renameat2:EACCES, fsync:EIO, hard-link/rename temp-file substitution)
+;;;   7. Checked stdout/stderr writes & regular-file RLIMIT_FSIZE / SIGXFSZ guards (/dev/full, broken pipe, closed fd,
+;;;      >, >>, 1<> overwrite at pos 0, 2>, and --out under ulimit -f 0 and finite RLIMIT_FSIZE between capture & report size)
+;;;   8. Symlink & FIFO input refusals on BOTH config.json and --so (O_NOFOLLOW | O_NONBLOCK | REGONLY = 448), malformed
+;;;      config.json, direct `--calibrate` invalid-bounds tests, and ALL FFI safety checks (parity mismatch, non-finite
+;;;      output, parity rc, first/steady schedule mismatch, ar_cutoff_bytes mismatch, create NULL, clear_seq_slot fail)
+;;;
+;;; Usage from repo root:
+;;;   build/alien-run --lib-dir lib --lib-dir bench/ml/serve_scale --lib-dir tests/ml/serve_scale \
+;;;     tests/ml/serve_scale/calibrate_ar_cutoff_test.aln
+
+(import calibrate_ar_cutoff_core :as core)
+(import calibrate_ar_cutoff_core_checks :as checks)
+(import crypto :as crypto)
+(import result :as res)
+(import result_io :as rio)
+(import sh :as sh)
+(import sjson :as j)
+
+(type StrList (list str))
+(type ExecRes (tuple i64 str str))
+
+(struct Ctx
+  (repo str)
+  (tmp str)
+  (models-dir str)
+  (so-path str)
+  (so-sha str)
+  (helper-bin str)
+  (elf-bin str)
+  (subreaper-bin str)
+  (runner-cmd StrList))
+
+;; ---- Core Test Helpers ----
+
+(def- chk ((ok bool) (label str)) -> bool
+  (if ok t (error (cat "calibrate_ar_cutoff_test FAIL: " label))))
+
+(def- tool! ((argv StrList)) -> str !exec
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0)
+      (at r 1)
+      (error (cat "tool failed: " (string-join argv " ") " (rc=" (str (at r 0)) ")\nstdout: " (at r 1) "\nstderr: " (at r 2))))))
+
+(type EnvList (list (pair str (? str))))
+
+(def- env-set ((k str) (v (? str)) (e EnvList)) -> EnvList
+  (cons (cons k v) e))
+
+(def- run-cmd ((cwd str) (env EnvList) (argv StrList)) -> ExecRes !exec
+  (sh/exec-in-dir cwd env (append (list "timeout" "-k" "2" "60") argv) ""))
+
+(def- env-with-helper ((c Ctx)) -> EnvList
+  (env-set "ALIEN_ROOT" (ctx-repo c)
+    (env-set "ALIEN_CALIBRATE_HELPER_BIN" (ctx-helper-bin c)
+      (env-set "TMPDIR" (ctx-tmp c) nil))))
+
+(def- base-args ((c Ctx) (out str)) -> StrList
+  (list "--models-dir" (ctx-models-dir c)
+        "--so" (ctx-so-path c)
+        "--models" "MockA"
+        "--modes" "FUSED,MB2,SINGLE"
+        "--buckets" "1,12,16,32,96"
+        "--prompt-len" "16"
+        "--warmup" "1"
+        "--steps" "3"
+        "--repeats" "2"
+        "--tp-devices" "0,1"
+        "--max-kv-blocks" "2048"
+        "--out" out))
+
+;; Setpriv prefix dropping CAP_DAC_OVERRIDE and CAP_DAC_READ_SEARCH so chmod 000/600/444/555 is enforced under uid 0
+;; (including unshare -r). Other users lack both capabilities, and util-linux 2.40 rejects their bounding-set change.
+(def- drop-dac-prefix () -> StrList !exec
+  (let ((r (sh/exec-cmd (list "id" "-u") "")))
+    (chk (fx= (at r 0) 0) "id -u")
+    (if (equal (at r 1) "0\n")
+      (list "setpriv"
+            "--bounding-set" "-dac_override,-dac_read_search"
+            "--inh-caps" "-dac_override,-dac_read_search"
+            "--ambient-caps" "-dac_override,-dac_read_search"
+            "--")
+      nil)))
+
+;; Resolve repo root (supports both compiled ELF and alien-run).
+(def- find-repo () -> str (!fs-ro !exec)
+  (let ((ev (sh/getenv "ALIEN_ROOT")))
+    (if (and (stringp ev) (fx> (len ev) 0)) ev (or (sh/cwd) "."))))
+
+;; Create private temp dir under TMPDIR (or /tmp if unset) without calling sh/with-temp-dir.
+(def- make-test-tmp () -> str (!fs !fs-ro !exec)
+  (let* ((td (sh/getenv "TMPDIR"))
+         (base (if (and (stringp td) (fx> (len td) 0) (fx= (byte td 0) 47)) td "/tmp"))
+         (bfd (fd-open base 512 0))
+         (leaf (cat "calib_ar_test_" (sh/rand-hex 10))))
+    (chk (fx>= bfd 0) (cat "open temp base " base))
+    (let ((rc (fd-mkdirat bfd leaf 448)))
+      (fd-close bfd)
+      (chk (fx= rc 0) "mkdirat test temp dir")
+      (core/join-path-clean base leaf))))
+
+;; Count any leaked `alien_calib_*` private temp directories inside dir.
+(def- count-prefix ((names StrList) (pfx str) (acc i64)) -> i64
+  (if (null names)
+    acc
+    (let ((n (car names)))
+      (count-prefix (cdr names) pfx
+        (if (and (fx>= (len n) (len pfx)) (string-eq-at n 0 pfx)) (fx+ acc 1) acc)))))
+
+(def- no-leaked-privdirs-p ((dir str)) -> bool !fs-ro
+  (fx= (count-prefix (sys-readdir dir) "alien_calib_" 0) 0))
+
+;; ---- 100% Pure-Alien Recording & Fault-Injectable Mock libalien_serve_cuda.so (Zero C, Zero Sleeps!) ----
+
+(def- mock-so-aln-src () -> str
+  (cat
+    ";; Hermetic 100% Pure-Alien recording & fault-injectable mock libalien_serve_cuda.so\n"
+    ";; (exact frozen alien_serve_cuda.h C-ABI; 0x5A struct poisoning; optional ALIEN_MOCK_STEP_NS sleep).\n"
+    "(extern-c c-calloc \"calloc\" ((n u64) (sz u64)) -> c-ptr)\n"
+    "(extern-c c-memset \"memset\" ((p c-ptr) (c i32) (n u64)) -> c-ptr)\n"
+    "(extern-c c-free \"free\" ((p c-ptr)) -> void)\n"
+    "(extern-c c-getenv \"getenv\" ((k c-str)) -> c-ptr)\n"
+    "(extern-c c-getpid \"getpid\" () -> i32)\n"
+    "(extern-c c-nanosleep \"nanosleep\" ((req c-ptr) (rem c-ptr)) -> i32)\n"
+    "(extern-c c-open \"open\" ((path c-str) (flags i32) (mode u32)) -> i32)\n"
+    "(extern-c c-write \"write\" ((fd i32) (buf c-ptr) (n u64)) -> i64)\n"
+    "(extern-c c-close \"close\" ((fd i32)) -> i32)\n"
+    "\n"
+    ";; Engine state layout (calloc'd 400000 B):\n"
+    ";;   +0      : AsStepDesc[0] (179312 B)\n"
+    ";;   +179312 : AsStepDesc[1] (179312 B)\n"
+    ";;   +358624 : AsStepResult[0] (1068 B)\n"
+    ";;   +359696 : AsStepResult[1] (1068 B)\n"
+    ";;   +360800 : AsTpInfo (56 B)\n"
+    ";;   +360864 : transport_mode (i32)\n"
+    ";;   +360868 : enable_mb_overlap (i32)\n"
+    ";;   +360872 : max_fused_rows (i32)\n"
+    ";;   +360876 : fault_code (i32)\n"
+    ";;   +360880 : prefills (i32)\n"
+    ";;   +360884 : decodes (i32)\n"
+    ";;   +360888 : waits (i32)\n"
+    ";;   +360892 : parities (i32)\n"
+    ";;   +360896 : clears (i32)\n"
+    ";;   +360900 : errors (i32)\n"
+    ";;   +360904 : in_flight_slot0 (i32)\n"
+    ";;   +360908 : in_flight_slot1 (i32)\n"
+    ";;   +360912 : cell_b (i32)\n"
+    ";;   +360916 : cell_plen (i32)\n"
+    ";;   +360920 : cell_dec_step (i32)\n"
+    ";;   +360924 : cell_prefill_seen (i32)\n"
+    ";;   +360928 : cell_next_pb (i32)\n"
+    ";;   +360932 : cell_cleared_cnt (i32)\n"
+    ";;   +360936 : last_launched_slot (i32)\n"
+    ";;   +360940 : steady_k0_waited (i32)\n"
+    ";;   +360944 : step_ns (i64)\n"
+    ";;   +360960 : timespec req (16 B)\n"
+    ";;   +360976 : timespec rem (16 B)\n"
+    ";;   +361000 : cleared_bitmap[256] (256 B)\n"
+    "\n"
+    "(def- env-str ((k str)) -> str !ffi\n"
+    "  (let ((p (c-getenv k)))\n"
+    "    (if (= p 0) \"\" (or (ffi-read-cstr p 256) \"\"))))\n"
+    "\n"
+    "(def- parse-dec-go ((s str) (i i64) (n i64) (acc i64)) -> i64\n"
+    "  (if (fx>= i n) acc\n"
+    "    (let ((b (byte s i)))\n"
+    "      (if (and (fx>= b 48) (fx<= b 57) (fx<= acc 500000000))\n"
+    "        (parse-dec-go s (fx+ i 1) n (fx+ (fx* acc 10) (fx- b 48)))\n"
+    "        0))))\n"
+    "\n"
+    "(def- parse-step-ns () -> i64 !ffi\n"
+    "  (let ((s (env-str \"ALIEN_MOCK_STEP_NS\")))\n"
+    "    (if (fx= (len s) 0) 0 (parse-dec-go s 0 (len s) 0))))\n"
+    "\n"
+    "(def- sleep-ns-loop! ((req int) (rem int) (ns i64)) -> i64 !ffi\n"
+    "  (ffi-write-i64 req 0 (fx/ ns 1000000000))\n"
+    "  (ffi-write-i64 req 8 (mod ns 1000000000))\n"
+    "  (if (fx= (c-nanosleep req rem) 0) 0\n"
+    "    (let ((left (fx+ (fx* (ffi-read-i64-fx rem 0) 1000000000) (ffi-read-i64-fx rem 8))))\n"
+    "      (if (fx> left 0) (sleep-ns-loop! req rem left) 0))))\n"
+    "\n"
+    "(def- parse-fault-code () -> i64 !ffi\n"
+    "  (let ((f (env-str \"ALIEN_MOCK_FAULT\")))\n"
+    "    (cond\n"
+    "      ((equal f \"parity_mm\") 1)\n"
+    "      ((equal f \"parity_nf\") 2)\n"
+    "      ((equal f \"parity_rc\") 3)\n"
+    "      ((equal f \"bad_sched_first\") 4)\n"
+    "      ((equal f \"bad_sched_steady\") 5)\n"
+    "      ((equal f \"bad_cutoff\") 6)\n"
+    "      ((equal f \"clear_fail\") 7)\n"
+    "      ((equal f \"create_null\") 8)\n"
+    "      ((equal f \"selftest_fail\") 9)\n"
+    "      ((equal f \"selftest_bad_mfr\") 10)\n"
+    "      ((equal f \"prefill_launch_fail\") 11)\n"
+    "      ((equal f \"prefill_wait_fail\") 12)\n"
+    "      ((equal f \"prefill_nout_bad\") 13)\n"
+    "      ((equal f \"first_launch_fail\") 14)\n"
+    "      ((equal f \"first_wait_fail\") 15)\n"
+    "      ((equal f \"decode_launch_fail\") 16)\n"
+    "      ((equal f \"decode_wait_fail\") 17)\n"
+    "      ((equal f \"final_wait_fail\") 18)\n"
+    "      ((equal f \"tpinfo_fail\") 19)\n"
+    "      (t 0))))\n"
+    "\n"
+    "(def- inc-i32! ((eng int) (off i64)) -> i64 !ffi\n"
+    "  (let ((v (fx+ (ffi-read-i32 eng off) 1)))\n"
+    "    (ffi-write-i32 eng off v) v))\n"
+    "\n"
+    "(def- rec-err! ((eng int)) -> i64 !ffi\n"
+    "  (inc-i32! eng 360900) -99)\n"
+    "\n"
+    "(def- zero-bitmap! ((eng int) (i i64)) -> i64 !ffi\n"
+    "  (if (fx>= i 256) 0 (progn (ffi-write-u8 eng (fx+ 361000 i) 0) (zero-bitmap! eng (fx+ i 1)))))\n"
+    "\n"
+    "(def- append-file-line! ((env-key str) (line str)) -> i64 !ffi\n"
+    "  (let ((path (env-str env-key)))\n"
+    "    (if (equal path \"\")\n"
+    "      0\n"
+    "      ;; O_WRONLY | O_CREAT | O_APPEND = 1 | 64 | 1024 = 1089\n"
+    "      (let ((fd (c-open path 1089 384)))\n"
+    "        (if (fx< fd 0)\n"
+    "          0\n"
+    "          (let* ((n (len line)) (buf (c-calloc n 1)))\n"
+    "            (if (not (= buf 0))\n"
+    "              (progn (ffi-write-bytes buf n line) (c-write fd buf n) (c-free buf)))\n"
+    "            (c-close fd) 0))))))\n"
+    "\n"
+    "(def- append-audit! ((line str)) -> i64 !ffi\n"
+    "  (append-file-line! \"ALIEN_MOCK_AUDIT_PATH\" line))\n"
+    "\n"
+    "(def create-ex ((mdir int) (util f64) (mkb i64) (eg i64) (cfg int) (minfo int) (tpinfo int)) -> int !ffi\n"
+    "  (append-file-line! \"ALIEN_MOCK_CREATE_LOG\" \"create\\n\")\n"
+    "  (append-file-line! \"ALIEN_MOCK_PID_PATH\" (cat (str (c-getpid)) \"\\n\"))\n"
+    "  (let ((fc (parse-fault-code))\n"
+    "        (sns (parse-step-ns)))\n"
+    "    (if (or (fx= fc 8) (= mdir 0) (= cfg 0) (= minfo 0) (= tpinfo 0))\n"
+    "      0\n"
+    "      (let ((csz (ffi-read-i32 cfg 0))\n"
+    "            (cver (ffi-read-i32 cfg 4))\n"
+    "            (tp (ffi-read-i32 cfg 8))\n"
+    "            (tr (ffi-read-i32 cfg 12))\n"
+    "            (mb (ffi-read-i32 cfg 16))\n"
+    "            (ndev (ffi-read-i32 cfg 20))\n"
+    "            (d0 (ffi-read-i32 cfg 24))\n"
+    "            (d1 (ffi-read-i32 cfg 28))\n"
+    "            (cut (ffi-read-i32 cfg 56))\n"
+    "            (tmo (ffi-read-i32 cfg 60))\n"
+    "            (tpsz (ffi-read-i32 tpinfo 0))\n"
+    "            (exp-devs (env-str \"ALIEN_MOCK_EXPECT_DEVS\")))\n"
+    "        (if (or (not (fx= csz 64)) (not (fx= cver 1)) (not (fx= tp 2)) (not (fx= eg 1))\n"
+    "                (not (fx= tmo 0)) (not (fx= tpsz 56))\n"
+    "                (f64< util 0.89) (f64> util 0.91)\n"
+    "                (and (not (fx= tr 0)) (not (fx= tr 3)))\n"
+    "                (and (fx= tr 0) (not (fx= cut 655360)))\n"
+    "                (and (fx= tr 3) (not (fx= cut 0)))\n"
+    "                (and (equal exp-devs \"0,1\") (or (not (fx= ndev 2)) (not (fx= d0 0)) (not (fx= d1 1)))))\n"
+    "          0\n"
+    "          (let ((eng (c-calloc 1 400000)))\n"
+    "            (if (= eng 0)\n"
+    "              0\n"
+    "              (let ((kvb (if (fx> mkb 0) mkb 4096))\n"
+    "                    (eff-cut (if (fx= fc 6) 1234 (if (fx> cut 0) cut 102400))))\n"
+    "                (c-memset minfo 90 120)\n"
+    "                (c-memset tpinfo 90 56)\n"
+    "                (ffi-write-i32 minfo 8 5120)\n"
+    "                (ffi-write-i32 minfo 40 kvb)\n"
+    "                (ffi-write-i32 eng 360800 56)\n"
+    "                (ffi-write-i32 eng 360804 1)\n"
+    "                (ffi-write-i32 eng 360808 2)\n"
+    "                (ffi-write-i32 eng 360812 tr)\n"
+    "                (ffi-write-i32 eng 360824 (if (fx> mb 0) 1 0))\n"
+    "                (ffi-write-i32 eng 360828 eff-cut)\n"
+    "                (ffi-write-i32 eng 360832 1)\n"
+    "                (ffi-write-i32 eng 360864 tr)\n"
+    "                (ffi-write-i32 eng 360868 mb)\n"
+    "                (ffi-write-i32 eng 360872 64)\n"
+    "                (ffi-write-i32 eng 360876 fc)\n"
+    "                (ffi-write-i64 eng 360944 sns)\n"
+    "                (ffi-write-i32 tpinfo 0 56)\n"
+    "                (ffi-write-i32 tpinfo 4 1)\n"
+    "                (ffi-write-i32 tpinfo 8 2)\n"
+    "                (ffi-write-i32 tpinfo 12 tr)\n"
+    "                (ffi-write-i32 tpinfo 24 (if (fx> mb 0) 1 0))\n"
+    "                (ffi-write-i32 tpinfo 28 eff-cut)\n"
+    "                (ffi-write-i32 tpinfo 32 1)\n"
+    "                eng))))))))\n"
+    "\n"
+    "(def destroy-eng ((eng int)) -> i64 !ffi\n"
+    "  (if (not (= eng 0))\n"
+    "    (let* ((if0 (ffi-read-i32 eng 360904))\n"
+    "           (if1 (ffi-read-i32 eng 360908))\n"
+    "           (ps (ffi-read-i32 eng 360924))\n"
+    "           (errs (fx+ (ffi-read-i32 eng 360900) (if (and (fx= if0 0) (fx= if1 0) (fx= ps 0)) 0 1)))\n"
+    "           (line (cat \"destroy errors=\" (str errs)\n"
+    "                      \" prefills=\" (str (ffi-read-i32 eng 360880))\n"
+    "                      \" decodes=\" (str (ffi-read-i32 eng 360884))\n"
+    "                      \" waits=\" (str (ffi-read-i32 eng 360888))\n"
+    "                      \" parities=\" (str (ffi-read-i32 eng 360892))\n"
+    "                      \" clears=\" (str (ffi-read-i32 eng 360896)) \"\\n\")))\n"
+    "      (append-audit! line)\n"
+    "      (c-free eng)))\n"
+    "  0)\n"
+    "\n"
+    "(def- desc-ptr ((eng int) (slot i64)) -> int !ffi\n"
+    "  (cond ((= eng 0) 0)\n"
+    "        ((fx= slot 0) eng)\n"
+    "        ((fx= slot 1) (ffi-ptr-add eng 179312))\n"
+    "        (t 0)))\n"
+    "\n"
+    ";; Poison entire 179312 B AsStepDesc with 0x5A before handing it to C-ABI caller so any shifted or\n"
+    ";; omitted zero field (sample_temp=0.0, sample_top_k=0, num_*, slot, is_pure_decode) fails immediately!\n"
+    "(def get-desc ((eng int) (slot i64)) -> int !ffi\n"
+    "  (let ((p (desc-ptr eng slot)))\n"
+    "    (if (not (= p 0)) (c-memset p 90 179312))\n"
+    "    p))\n"
+    "\n"
+    "(def get-res ((eng int) (slot i64)) -> int !ffi\n"
+    "  (cond ((= eng 0) 0)\n"
+    "        ((fx= slot 0) (ffi-ptr-add eng 358624))\n"
+    "        ((fx= slot 1) (ffi-ptr-add eng 359696))\n"
+    "        (t 0)))\n"
+    "\n"
+    "(def- fill-sampled ((res int) (base-ss i64) (i i64) (n i64)) -> i64 !ffi\n"
+    "  (if (fx>= i n) 0\n"
+    "    (progn (ffi-write-i32 res (fx+ 4 (fx* i 4)) (fx+ 10000 (fx+ base-ss i))) (fill-sampled res base-ss (fx+ i 1) n))))\n"
+    "\n"
+    ";; Verify prefill tokens match deterministic prompt_ids, positions, seq_slots, and prev_out=-1.\n"
+    "(def- chk-prefill-toks ((d int) (base-ss i64) (plen i64) (i i64) (nt i64)) -> bool !ffi\n"
+    "  (if (fx>= i nt) t\n"
+    "    (let* ((c (fx/ i plen))\n"
+    "           (p (mod i plen))\n"
+    "           (exp-tid (fx+ (mod (fx+ 1000 (fx* 37 p)) 30000) 100))\n"
+    "           (tid (ffi-read-i32 d (fx+ 108 (fx* i 4))))\n"
+    "           (pos (ffi-read-i32 d (fx+ 16492 (fx* i 4))))\n"
+    "           (ss (ffi-read-i32 d (fx+ 32876 (fx* i 4))))\n"
+    "           (po (ffi-read-i32 d (fx+ 49260 (fx* i 4)))))\n"
+    "      (if (and (fx= tid exp-tid) (fx= pos p) (fx= ss (fx+ base-ss c)) (fx= po -1))\n"
+    "        (chk-prefill-toks d base-ss plen (fx+ i 1) nt)\n"
+    "        nil))))\n"
+    "\n"
+    ";; Verify prefill sequence & logits descriptors (all offsets & strides).\n"
+    "(def- chk-prefill-seqs ((d int) (base-ss i64) (plen i64) (c i64) (n i64)) -> bool !ffi\n"
+    "  (if (fx>= c n) t\n"
+    "    (let ((ss (ffi-read-i32 d (fx+ 67692 (fx* c 4))))\n"
+    "          (off (ffi-read-i32 d (fx+ 68716 (fx* c 4))))\n"
+    "          (tl (ffi-read-i32 d (fx+ 69740 (fx* c 4))))\n"
+    "          (kl (ffi-read-i32 d (fx+ 70764 (fx* c 4))))\n"
+    "          (li (ffi-read-i32 d (fx+ 71788 (fx* c 4))))\n"
+    "          (tp (ffi-read-f32 d (fx+ 72812 (fx* c 4))))\n"
+    "          (topp (ffi-read-f32 d (fx+ 73836 (fx* c 4))))\n"
+    "          (topk (ffi-read-i32 d (fx+ 74860 (fx* c 4))))\n"
+    "          (sd (ffi-read-u64 d (fx+ 75888 (fx* c 8))))\n"
+    "          (ap (ffi-read-i32 d (fx+ 77936 (fx* c 4)))))\n"
+    "      (if (and (fx= ss (fx+ base-ss c)) (fx= off (fx* c plen)) (fx= tl plen) (fx= kl plen)\n"
+    "               (fx= li (fx- (fx+ (fx* c plen) plen) 1))\n"
+    "               (f64= tp 0.0) (f64= topp 1.0) (fx= topk 0) (= sd 42) (fx= ap (fx- plen 1)))\n"
+    "        (chk-prefill-seqs d base-ss plen (fx+ c 1) n)\n"
+    "        nil))))\n"
+    "\n"
+    ";; Verify block_deltas (stride 12 B) for prefill chunk.\n"
+    "(def- chk-prefill-deltas ((d int) (base-ss i64) (nblks i64) (pb0 i64) (i i64) (tot i64)) -> bool !ffi\n"
+    "  (if (fx>= i tot) t\n"
+    "    (let* ((c (fx/ i nblks))\n"
+    "           (lb (mod i nblks))\n"
+    "           (o (fx+ 78960 (fx* i 12)))\n"
+    "           (ss (ffi-read-i32 d o))\n"
+    "           (glb (ffi-read-i32 d (fx+ o 4)))\n"
+    "           (gpb (ffi-read-i32 d (fx+ o 8))))\n"
+    "      (if (and (fx= ss (fx+ base-ss c)) (fx= glb lb) (fx= gpb (fx+ pb0 i)))\n"
+    "        (chk-prefill-deltas d base-ss nblks pb0 (fx+ i 1) tot)\n"
+    "        nil))))\n"
+    "\n"
+    ";; Verify decode rows, token chaining, KV lengths, and logits descriptors.\n"
+    "(def- chk-decode-rows ((d int) (nd i64) (pos i64) (kvlen i64) (chained bool) (r i64)) -> bool !ffi\n"
+    "  (if (fx>= r nd) t\n"
+    "    (let ((tid (ffi-read-i32 d (fx+ 108 (fx* r 4))))\n"
+    "          (tp (ffi-read-i32 d (fx+ 16492 (fx* r 4))))\n"
+    "          (tss (ffi-read-i32 d (fx+ 32876 (fx* r 4))))\n"
+    "          (po (ffi-read-i32 d (fx+ 49260 (fx* r 4))))\n"
+    "          (dss (ffi-read-i32 d (fx+ 65644 (fx* r 4))))\n"
+    "          (dkv (ffi-read-i32 d (fx+ 66668 (fx* r 4))))\n"
+    "          (li (ffi-read-i32 d (fx+ 71788 (fx* r 4))))\n"
+    "          (temp (ffi-read-f32 d (fx+ 72812 (fx* r 4))))\n"
+    "          (topp (ffi-read-f32 d (fx+ 73836 (fx* r 4))))\n"
+    "          (topk (ffi-read-i32 d (fx+ 74860 (fx* r 4))))\n"
+    "          (sd (ffi-read-u64 d (fx+ 75888 (fx* r 8))))\n"
+    "          (ap (ffi-read-i32 d (fx+ 77936 (fx* r 4)))))\n"
+    "      (if (and (or chained (fx= tid (fx+ 10000 r)))\n"
+    "               (fx= tp pos) (fx= tss r) (fx= po (if chained r -1))\n"
+    "               (fx= dss r) (fx= dkv kvlen)\n"
+    "               (fx= li r) (f64= temp 0.0) (f64= topp 1.0) (fx= topk 0) (= sd 1) (fx= ap pos))\n"
+    "        (chk-decode-rows d nd pos kvlen chained (fx+ r 1))\n"
+    "        nil))))\n"
+    "\n"
+    ";; Verify dynamic KV block deltas emitted on decode when pos % 16 == 0.\n"
+    "(def- chk-decode-deltas ((d int) (nd i64) (exp-lb i64) (pb0 i64) (r i64)) -> bool !ffi\n"
+    "  (if (fx>= r nd) t\n"
+    "    (let* ((o (fx+ 78960 (fx* r 12)))\n"
+    "           (ss (ffi-read-i32 d o))\n"
+    "           (lb (ffi-read-i32 d (fx+ o 4)))\n"
+    "           (pb (ffi-read-i32 d (fx+ o 8))))\n"
+    "      (if (and (fx= ss r) (fx= lb exp-lb) (fx= pb (fx+ pb0 r)))\n"
+    "        (chk-decode-deltas d nd exp-lb pb0 (fx+ r 1))\n"
+    "        nil))))\n"
+    "\n"
+    "(def launch-step ((eng int) (slot i64)) -> i64 !ffi\n"
+    "  (if (or (= eng 0) (and (not (fx= slot 0)) (not (fx= slot 1))))\n"
+    "    -1\n"
+    "    (let* ((if-off (if (fx= slot 0) 360904 360908))\n"
+    "           (was-if (ffi-read-i32 eng if-off))\n"
+    "           (fc (ffi-read-i32 eng 360876)))\n"
+    "      (if (not (fx= was-if 0))\n"
+    "        (rec-err! eng)\n"
+    "        (let* ((d (desc-ptr eng slot))\n"
+    "               (r (get-res eng slot))\n"
+    "               (dslot (ffi-read-i32 d 0))\n"
+    "               (pd (ffi-read-i32 d 4))\n"
+    "               (nt (ffi-read-i32 d 8))\n"
+    "               (nd (ffi-read-i32 d 12))\n"
+    "               (np (ffi-read-i32 d 16))\n"
+    "               (nl (ffi-read-i32 d 20))\n"
+    "               (nbd (ffi-read-i32 d 24))\n"
+    "               (mkv (ffi-read-i32 d 28)))\n"
+    "          (if (not (fx= dslot slot))\n"
+    "            (rec-err! eng)\n"
+    "            (if (fx= pd 0)\n"
+    "              ;; Prefill chunk verification\n"
+    "              (if (fx= fc 11)\n"
+    "                -11\n"
+    "                (let* ((base-ss (ffi-read-i32 eng 360924))\n"
+    "                       (plen (if (fx> np 0) (ffi-read-i32 d 69740) 0))\n"
+    "                       (nblks (fx/ (fx+ plen 15) 16))\n"
+    "                       (pb0 (ffi-read-i32 eng 360928))\n"
+    "                       (exp-bd (fx* np nblks)))\n"
+    "                  (if (or (not (fx= slot 0)) (not (fx= nd 0)) (fx<= np 0) (not (fx= nl np))\n"
+    "                          (fx<= plen 0) (not (fx= nt (fx* np plen))) (not (fx= mkv plen))\n"
+    "                          (not (fx= nbd exp-bd))\n"
+    "                          (not (chk-prefill-toks d base-ss plen 0 nt))\n"
+    "                          (not (chk-prefill-seqs d base-ss plen 0 np))\n"
+    "                          (not (chk-prefill-deltas d base-ss nblks pb0 0 exp-bd)))\n"
+    "                    (rec-err! eng)\n"
+    "                    (progn\n"
+    "                      (ffi-write-i32 eng if-off 1)\n"
+    "                      (ffi-write-i32 eng 360936 slot)\n"
+    "                      (ffi-write-i32 eng 360916 plen)\n"
+    "                      (ffi-write-i32 eng 360924 (fx+ base-ss np))\n"
+    "                      (ffi-write-i32 eng 360928 (fx+ pb0 exp-bd))\n"
+    "                      (inc-i32! eng 360880)\n"
+    "                      (c-memset r 90 1068)\n"
+    "                      (ffi-write-i32 r 0 (if (fx= fc 13) 0 nl))\n"
+    "                      (fill-sampled r base-ss 0 nl)\n"
+    "                      0))))\n"
+    "              ;; Pure decode verification\n"
+    "              (let* ((b (ffi-read-i32 eng 360924))\n"
+    "                     (plen (ffi-read-i32 eng 360916))\n"
+    "                     (dstep (ffi-read-i32 eng 360920))\n"
+    "                     (pos (fx+ plen dstep))\n"
+    "                     (kvlen (fx+ pos 1))\n"
+    "                     (chained (fx> dstep 0))\n"
+    "                     (exp-slot (if (fx= dstep 0) 1 (fxand (fx- dstep 1) 1)))\n"
+    "                     (need-delta (fx= (mod pos 16) 0))\n"
+    "                     (pb0 (ffi-read-i32 eng 360928)))\n"
+    "                (cond\n"
+    "                  ((and (fx= fc 14) (fx= dstep 0)) -14)\n"
+    "                  ((and (fx= fc 16) (fx>= dstep 1)) -16)\n"
+    "                  ((or (not (fx= pd 1)) (not (fx= slot exp-slot)) (not (fx= nd b))\n"
+    "                       (not (fx= nt nd)) (not (fx= np 0)) (not (fx= nl nd))\n"
+    "                       (not (fx= mkv kvlen))\n"
+    "                       (not (fx= nbd (if need-delta nd 0)))\n"
+    "                       (not (chk-decode-rows d nd pos kvlen chained 0))\n"
+    "                       (and need-delta (not (chk-decode-deltas d nd (fx/ pos 16) pb0 0))))\n"
+    "                   (rec-err! eng))\n"
+    "                  (t\n"
+    "                   (let ((tr (ffi-read-i32 eng 360864))\n"
+    "                         (mb (ffi-read-i32 eng 360868))\n"
+    "                         (mfr (ffi-read-i32 eng 360872)))\n"
+    "                     (ffi-write-i32 eng if-off 1)\n"
+    "                     (ffi-write-i32 eng 360936 slot)\n"
+    "                     (ffi-write-i32 eng 360912 nd)\n"
+    "                     (if need-delta (ffi-write-i32 eng 360928 (fx+ pb0 nd)))\n"
+    "                     (ffi-write-i32 eng 360920 (fx+ dstep 1))\n"
+    "                     (inc-i32! eng 360884)\n"
+    "                     (c-memset r 90 1068)\n"
+    "                     (ffi-write-i32 r 0 nl)\n"
+    "                     (fill-sampled r 0 0 nl)\n"
+    "                     (let ((sc (cond\n"
+    "                                 ((and (fx= fc 4) (fx= dstep 0)) 4)\n"
+    "                                 ((and (fx= fc 5) (fx> dstep 0)) 4)\n"
+    "                                 ((and (fx= tr 0) (fx<= nd mfr)) 1)\n"
+    "                                 ((and (fx= mb 1) (fx>= nd 32) (fx= (fxand nd 1) 0)) 3)\n"
+    "                                 (t 2))))\n"
+    "                       (ffi-write-i32 eng 360844 sc)\n"
+    "                       0))))))))))))\n"
+    "\n"
+    "(def wait-step ((eng int) (slot i64)) -> i64 !ffi\n"
+    "  (if (or (= eng 0) (and (not (fx= slot 0)) (not (fx= slot 1))))\n"
+    "    -1\n"
+    "    (let* ((if-off (if (fx= slot 0) 360904 360908))\n"
+    "           (is-if (ffi-read-i32 eng if-off))\n"
+    "           (dstep (ffi-read-i32 eng 360920))\n"
+    "           (last-s (ffi-read-i32 eng 360936))\n"
+    "           (k0-done (ffi-read-i32 eng 360940))\n"
+    "           (fc (ffi-read-i32 eng 360876))\n"
+    "           (sns (ffi-read-i64-fx eng 360944)))\n"
+    "      (if (and (fx> sns 0) (fx>= dstep 2))\n"
+    "        (sleep-ns-loop! (ffi-ptr-add eng 360960) (ffi-ptr-add eng 360976) sns))\n"
+    "      (cond\n"
+    "        ((and (fx= fc 12) (fx= dstep 0)) -12)\n"
+    "        ((and (fx= fc 15) (fx= dstep 1)) -15)\n"
+    "        ((and (fx= fc 17) (fx= dstep 2)) -17)\n"
+    "        ;; Steady k=0 (dstep==2): slot 0 just launched, wait_step(eng, 1) drains already-completed slot 1.\n"
+    "        ((and (fx= dstep 2) (fx= slot 1) (fx= last-s 0) (fx= k0-done 0) (fx= is-if 0) (fx= (ffi-read-i32 eng 360904) 1))\n"
+    "         (ffi-write-i32 eng 360940 1)\n"
+    "         (inc-i32! eng 360888)\n"
+    "         0)\n"
+    "        ;; Steady k>=1 (dstep>=3) while both slots are in flight: MUST wait on (last_launched ^ 1), NEVER last_launched!\n"
+    "        ((and (fx>= dstep 3) (fx= (ffi-read-i32 eng 360904) 1) (fx= (ffi-read-i32 eng 360908) 1))\n"
+    "         (if (fx= slot last-s)\n"
+    "           (rec-err! eng)\n"
+    "           (progn (ffi-write-i32 eng if-off 0) (inc-i32! eng 360888) 0)))\n"
+    "        ;; Prefill, first sync decode, or final drain: exactly one slot is in flight and MUST match slot.\n"
+    "        ((fx= is-if 1)\n"
+    "         (if (and (fx= fc 18) (fx>= dstep 3))\n"
+    "           -18\n"
+    "           (progn (ffi-write-i32 eng if-off 0) (inc-i32! eng 360888) 0)))\n"
+    "        (t (rec-err! eng))))))\n"
+    "\n"
+    "(def verify-parity ((eng int) (nh i64) (nl i64) (mm int) (nf int)) -> i64 !ffi\n"
+    "  (if (or (= eng 0) (= mm 0) (= nf 0) (fx<= nh 0) (fx<= nl 0))\n"
+    "    -1\n"
+    "    (let ((fc (ffi-read-i32 eng 360876))\n"
+    "          (b (ffi-read-i32 eng 360912))\n"
+    "          (if0 (ffi-read-i32 eng 360904))\n"
+    "          (if1 (ffi-read-i32 eng 360908)))\n"
+    "      (if (or (not (fx= nh b)) (not (fx= nl b)) (not (fx= if0 0)) (not (fx= if1 0)))\n"
+    "        (rec-err! eng)\n"
+    "        (progn\n"
+    "          (inc-i32! eng 360892)\n"
+    "          (cond\n"
+    "            ((fx= fc 3) -12)\n"
+    "            ((fx= fc 1) (ffi-write-i32 mm 0 1) (ffi-write-i32 nf 0 0) 0)\n"
+    "            ((fx= fc 2) (ffi-write-i32 mm 0 0) (ffi-write-i32 nf 0 3) 0)\n"
+    "            (t (ffi-write-i32 mm 0 0) (ffi-write-i32 nf 0 0) 0)))))))\n"
+    "\n"
+    "(def get-selftest ((eng int) (u64p int) (dmaqp int) (mfrp int)) -> i64 !ffi\n"
+    "  (if (or (= eng 0) (= u64p 0) (= dmaqp 0) (= mfrp 0))\n"
+    "    -1\n"
+    "    (let ((fc (ffi-read-i32 eng 360876)))\n"
+    "      (if (fx= fc 9)\n"
+    "        -5\n"
+    "        (progn\n"
+    "          (ffi-write-i32 u64p 0 1)\n"
+    "          (ffi-write-i32 dmaqp 0 1)\n"
+    "          (ffi-write-i32 mfrp 0 (if (fx= fc 10) 0 (ffi-read-i32 eng 360872)))\n"
+    "          0)))))\n"
+    "\n"
+    "(def get-tp-info ((eng int) (out int)) -> i64 !ffi\n"
+    "  (if (or (= eng 0) (= out 0) (not (fx= (ffi-read-i32 out 0) 56)))\n"
+    "    -1\n"
+    "    (let ((fc (ffi-read-i32 eng 360876)))\n"
+    "      (if (fx= fc 19)\n"
+    "        -19\n"
+    "        (progn\n"
+    "          (c-memset out 90 56)\n"
+    "          (ffi-write-i32 out 0 56)\n"
+    "          (ffi-write-i32 out 4 (ffi-read-i32 eng 360804))\n"
+    "          (ffi-write-i32 out 8 (ffi-read-i32 eng 360808))\n"
+    "          (ffi-write-i32 out 12 (ffi-read-i32 eng 360812))\n"
+    "          (ffi-write-i32 out 24 (ffi-read-i32 eng 360824))\n"
+    "          (ffi-write-i32 out 28 (ffi-read-i32 eng 360828))\n"
+    "          (ffi-write-i32 out 32 (ffi-read-i32 eng 360832))\n"
+    "          (ffi-write-i32 out 44 (ffi-read-i32 eng 360844))\n"
+    "          0)))))\n"
+    "\n"
+    "(def clear-slot ((eng int) (ss i64)) -> i64 !ffi\n"
+    "  (if (or (= eng 0) (fx< ss 0) (fx>= ss 256))\n"
+    "    -1\n"
+    "    (let ((fc (ffi-read-i32 eng 360876))\n"
+    "          (b (ffi-read-i32 eng 360912)))\n"
+    "      (cond\n"
+    "        ((fx= fc 7) -1)\n"
+    "        ((or (fx>= ss b) (not (fx= (ffi-read-u8 eng (fx+ 361000 ss)) 0))) (rec-err! eng))\n"
+    "        (t\n"
+    "         (ffi-write-u8 eng (fx+ 361000 ss) 1)\n"
+    "         (inc-i32! eng 360896)\n"
+    "         (let ((cc (inc-i32! eng 360932)))\n"
+    "           (if (fx= cc b)\n"
+    "             (progn\n"
+    "               (zero-bitmap! eng 0)\n"
+    "               (ffi-write-i32 eng 360912 0)\n"
+    "               (ffi-write-i32 eng 360920 0)\n"
+    "               (ffi-write-i32 eng 360924 0)\n"
+    "               (ffi-write-i32 eng 360928 0)\n"
+    "               (ffi-write-i32 eng 360932 0)\n"
+    "               (ffi-write-i32 eng 360940 0)))\n"
+    "           0))))))\n"
+    "\n"
+    "(export-c \"as_engine_create_ex\" create-ex ((m c-ptr) (u f32) (k i32) (g i32) (c c-ptr) (i c-ptr) (t c-ptr)) -> c-ptr)\n"
+    "(export-c \"as_engine_destroy\" destroy-eng ((e c-ptr)) -> void)\n"
+    "(export-c \"as_engine_get_desc_buf\" get-desc ((e c-ptr) (s i32)) -> c-ptr)\n"
+    "(export-c \"as_engine_get_result_buf\" get-res ((e c-ptr) (s i32)) -> c-ptr)\n"
+    "(export-c \"as_engine_launch_step\" launch-step ((e c-ptr) (s i32)) -> i32)\n"
+    "(export-c \"as_engine_wait_step\" wait-step ((e c-ptr) (s i32)) -> i32)\n"
+    "(export-c \"as_engine_verify_tp_parity\" verify-parity ((e c-ptr) (nh i32) (nl i32) (mm c-ptr) (nf c-ptr)) -> i32)\n"
+    "(export-c \"as_engine_get_tp_selftest_info\" get-selftest ((e c-ptr) (u c-ptr) (d c-ptr) (m c-ptr)) -> i32)\n"
+    "(export-c \"as_engine_get_tp_info\" get-tp-info ((e c-ptr) (o c-ptr)) -> i32)\n"
+    "(export-c \"as_engine_clear_seq_slot\" clear-slot ((e c-ptr) (s i32)) -> i32)\n"))
+
+;; ---- 100% Pure-Alien PR_SET_CHILD_SUBREAPER Harness (Zero Python, Zero C!) ----
+
+(def- subreaper-run-aln-src () -> str
+  (cat
+    ";; Hermetic Pure-Alien PR_SET_CHILD_SUBREAPER (prctl 36) orphan/adoption detector.\n"
+    "(extern-c c-calloc \"calloc\" ((n u64) (sz u64)) -> c-ptr)\n"
+    "(extern-c c-free \"free\" ((p c-ptr)) -> void)\n"
+    "(extern-c c-prctl \"prctl\" ((op i32) (a u64) (b u64) (c u64) (d u64)) -> i32)\n"
+    "(extern-c c-fork \"fork\" () -> i32)\n"
+    "(extern-c c-execvp \"execvp\" ((file c-ptr) (argv c-ptr)) -> i32)\n"
+    "(extern-c c-waitpid \"waitpid\" ((pid i32) (st c-ptr) (opts i32)) -> i32)\n"
+    "(extern-c c-exit \"_exit\" ((code i32)) -> void)\n"
+    "(extern-c c-errno-loc \"__errno_location\" () -> c-ptr)\n"
+    "\n"
+    "(def- str-to-cstr! ((s str)) -> int !ffi\n"
+    "  (let* ((n (len s)) (p (c-calloc (fx+ n 1) 1)))\n"
+    "    (if (= p 0) (error \"calloc failed\"))\n"
+    "    (if (fx> n 0) (ffi-write-bytes p n s))\n"
+    "    (ffi-write-u8 p n 0)\n"
+    "    p))\n"
+    "\n"
+    "(def- fill-argv! ((xs (list str)) (arr int) (i i64)) -> i64 !ffi\n"
+    "  (if (null xs)\n"
+    "    (progn (ffi-write-ptr arr (fx* i 8) 0) i)\n"
+    "    (progn\n"
+    "      (ffi-write-ptr arr (fx* i 8) (str-to-cstr! (car xs)))\n"
+    "      (fill-argv! (cdr xs) arr (fx+ i 1)))))\n"
+    "\n"
+    "(def- free-argv! ((arr int) (i i64) (n i64)) -> i64 !ffi\n"
+    "  (if (fx>= i n)\n"
+    "    (progn (c-free arr) 0)\n"
+    "    (progn (c-free (ffi-read-ptr arr (fx* i 8))) (free-argv! arr (fx+ i 1) n))))\n"
+    "\n"
+    "(def- wait-one ((pid i64) (st int)) -> i64 !ffi\n"
+    "  (let ((w (c-waitpid pid st 0)))\n"
+    "    (if (fx< w 0)\n"
+    "      (if (fx= (ffi-read-i32 (c-errno-loc) 0) 4) (wait-one pid st) w)\n"
+    "      w)))\n"
+    "\n"
+    "(def- drain-adopted ((st int) (cnt i64)) -> i64 !ffi\n"
+    "  (let ((w (c-waitpid -1 st 0)))\n"
+    "    (cond\n"
+    "      ((fx> w 0) (drain-adopted st (fx+ cnt 1)))\n"
+    "      ((fx= (ffi-read-i32 (c-errno-loc) 0) 4) (drain-adopted st cnt))\n"
+    "      (t cnt))))\n"
+    "\n"
+    "(def- decode-status ((raw i64)) -> i64\n"
+    "  (let ((sig (fxand raw 127)))\n"
+    "    (if (fx= sig 0) (fxand (fxshr raw 8) 255) (fx+ 128 sig))))\n"
+    "\n"
+    "(def xa-cli-main () -> i64 (!io !ffi)\n"
+    "  (let ((args (cdr (sys-argv))))\n"
+    "    (if (null args)\n"
+    "      (progn (print-err \"usage: subreaper_run <cmd> [args...]\") 2)\n"
+    "      (if (not (fx= (c-prctl 36 1 0 0 0) 0))\n"
+    "        (progn (print-err \"prctl(PR_SET_CHILD_SUBREAPER) failed\") 2)\n"
+    "        (let* ((n (len args))\n"
+    "               (arr (c-calloc (fx+ n 1) 8))\n"
+    "               (st (c-calloc 1 8)))\n"
+    "          (fill-argv! args arr 0)\n"
+    "          (let ((pid (c-fork)))\n"
+    "            (cond\n"
+    "              ((fx< pid 0) (free-argv! arr 0 n) (c-free st) (print-err \"fork failed\") 2)\n"
+    "              ((fx= pid 0)\n"
+    "               (c-execvp (ffi-read-ptr arr 0) arr)\n"
+    "               (c-exit 127)\n"
+    "               127)\n"
+    "              (t\n"
+    "               (let* ((w (wait-one pid st))\n"
+    "                      (crc (if (fx= w pid) (decode-status (ffi-read-i32 st 0)) 126))\n"
+    "                      (adopted (drain-adopted st 0)))\n"
+    "                 (print (cat \"SUBREAPER_RC=\" (str crc) \" ADOPTED=\" (str adopted)))\n"
+    "                 (free-argv! arr 0 n)\n"
+    "                 (c-free st)\n"
+    "                 (if (fx= adopted 0) 0 99))))))))))\n"))
+
+;; ---- Timed 40,000-Element BFPRT Selection Guard (Kills Quadratic Pivot Mutant) ----
+
+(def- make-asc-f64 ((i i64) (acc (list f64))) -> (list f64)
+  (if (fx<= i 0) acc (make-asc-f64 (fx- i 1) (cons (f64 i) acc))))
+
+(def- make-desc-f64 ((i i64) (n i64) (acc (list f64))) -> (list f64)
+  (if (fx> i n) acc (make-desc-f64 (fx+ i 1) n (cons (f64 i) acc))))
+
+(def- test-timed-bfprt-40k () -> bool !io
+  (let* ((n 40000)
+         (asc (make-asc-f64 n nil))
+         (desc (make-desc-f64 1 n nil))
+         (t0 (sys-time-ns))
+         (m1 (core/median-f64 asc))
+         (m2 (core/median-f64 desc))
+         (dt-ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+    (chk (f64= m1 20000.5) "40k asc BFPRT median == 20000.5")
+    (chk (f64= m2 20000.5) "40k desc BFPRT median == 20000.5")
+    (chk (fx< dt-ms 3000) (cat "40k asc+desc BFPRT completed in < 3000 ms (got " (str dt-ms) " ms)"))
+    (print (cat "[PASS] Group 0c: timed 40,000-element asc+desc BFPRT selection (" (str dt-ms) " ms < 3000 ms)"))
+    t))
+
+;; ---- Report Structural & Deterministic Parity Verifiers ----
+
+(def- (check-table-winners v) ((rows (vec v)) (i i64) (n i64)) -> bool
+  (if (fx>= i n)
+    t
+    (let ((row (at rows i)))
+      (chk (and (mapp row) (stringp (get row "winner")) (fx> (len (j/jget-str row "winner" "")) 0))
+           (cat "table row " (str i) " has non-null winner"))
+      (check-table-winners rows (fx+ i 1) n))))
+
+(def- (check-merged-runs v) ((mm (map str v)) (b-keys StrList) (expect-len i64)) -> bool
+  (if (null b-keys)
+    t
+    (let* ((bk (car b-keys))
+           (cell (j/jget-map mm bk (map))))
+      (chk (and (has cell "us_med") (has cell "runs") (has cell "sched"))
+           (cat "merged bucket " bk " has us_med/runs/sched"))
+      (let ((runs (get cell "runs")))
+        (chk (and (vecp runs) (fx= (len runs) expect-len))
+             (cat "merged bucket " bk " runs has exact len " (str expect-len))))
+      (check-merged-runs mm (cdr b-keys) expect-len))))
+
+;; Verify report schema, exact SHA-256, non-null winners, non-empty runs, and no "-0.0" (no wall-clock crossover assumption!).
+(def- check-report-schema ((path str) (expect-sha str) (expect-models StrList) (expect-reps i64)) -> bool (!fs-ro !try)
+  (let* ((raw (read-file path))
+         (dec (j/decode raw)))
+    (chk (eq (car dec) 'ok) (cat "valid report JSON at " path))
+    (chk (fx< (string-find raw "-0.0" 0) 0) "no -0.0 in report JSON")
+    (let ((root (cdr dec)))
+      (chk (and (mapp root) (has root "timestamp_utc") (has root "so_sha256")
+                (has root "prompt_len") (has root "warmup") (has root "steps") (has root "models"))
+           "report has all required top-level keys")
+      (chk (equal (j/jget-str root "so_sha256" "") expect-sha) "report so_sha256 matches exact SHA-256 of --so")
+      (check-report-models-schema (j/jget-map root "models" (map)) expect-models expect-reps))))
+
+(def- (check-report-models-schema v) ((models (map str v)) (names StrList) (expect-reps i64)) -> bool
+  (if (null names)
+    t
+    (let ((m (car names)))
+      (chk (has models m) (cat "report contains model " m))
+      (let* ((mo (j/jget-map models m (map)))
+             (meta (j/jget-map mo "meta" (map)))
+             (merged (j/jget-map mo "merged" (map)))
+             (tbl (get mo "table")))
+        (chk (and (has mo "meta") (has mo "merged") (has mo "table") (has mo "first_B_dma_beats_fused"))
+             (cat "model " m " has meta/merged/table/first_B_dma_beats_fused"))
+        (chk (and (fx= (j/jget-int meta "max_fused_rows" -1) 64)
+                  (fx= (j/jget-int meta "H" -1) 5120)
+                  (fx= (j/jget-int meta "kv_blocks" -1) 2048))
+             (cat "model " m " exact meta"))
+        (chk (and (vecp tbl) (fx= (len tbl) 5)) (cat "model " m " table has 5 rows"))
+        (check-table-winners tbl 0 (len tbl))
+        (check-merged-runs (j/jget-map merged "FUSED" (map)) (list "1" "12" "16" "32") expect-reps)
+        (check-merged-runs (j/jget-map merged "MB2" (map)) (list "1" "12" "16" "32" "96") expect-reps)
+        (check-merged-runs (j/jget-map merged "SINGLE" (map)) (list "1" "12" "16" "32" "96") expect-reps)
+        (check-report-models-schema models (cdr names) expect-reps)))))
+
+;; Build a deterministic fixed-times_ns probe script (zero wall-clock jitter -> 0% flake crossover==16!).
+(def- write-det-probe! ((c Ctx)) -> str (!fs !exec)
+  (let ((p (cat (ctx-tmp c) "/det_probe.sh")))
+    (write-file p
+      (cat "#!/bin/sh\n"
+           "set -eu\n"
+           "mode=\"$5\"\n"
+           "case \"$mode\" in\n"
+           "  FUSED)\n"
+           "    printf '{\"meta\":{\"max_fused_rows\":64,\"H\":5120,\"kv_blocks\":2048},\"cells\":['\n"
+           "    printf '{\"B\":1,\"sched\":1,\"times_ns\":[100000,100000,100000]},'\n"
+           "    printf '{\"B\":12,\"sched\":1,\"times_ns\":[200000,200000,200000]},'\n"
+           "    printf '{\"B\":16,\"sched\":1,\"times_ns\":[500000,500000,500000]},'\n"
+           "    printf '{\"B\":32,\"sched\":1,\"times_ns\":[800000,800000,800000]}]}\\n'\n"
+           "    ;;\n"
+           "  MB2)\n"
+           "    printf '{\"meta\":{\"max_fused_rows\":64,\"H\":5120,\"kv_blocks\":2048},\"cells\":['\n"
+           "    printf '{\"B\":1,\"sched\":2,\"times_ns\":[300000,300000,300000]},'\n"
+           "    printf '{\"B\":12,\"sched\":2,\"times_ns\":[250000,250000,250000]},'\n"
+           "    printf '{\"B\":16,\"sched\":2,\"times_ns\":[400000,400000,400000]},'\n"
+           "    printf '{\"B\":32,\"sched\":3,\"times_ns\":[300000,300000,300000]},'\n"
+           "    printf '{\"B\":96,\"sched\":3,\"times_ns\":[400000,400000,400000]}]}\\n'\n"
+           "    ;;\n"
+           "  SINGLE)\n"
+           "    printf '{\"meta\":{\"max_fused_rows\":64,\"H\":5120,\"kv_blocks\":2048},\"cells\":['\n"
+           "    printf '{\"B\":1,\"sched\":2,\"times_ns\":[350000,350000,350000]},'\n"
+           "    printf '{\"B\":12,\"sched\":2,\"times_ns\":[260000,260000,260000]},'\n"
+           "    printf '{\"B\":16,\"sched\":2,\"times_ns\":[450000,450000,450000]},'\n"
+           "    printf '{\"B\":32,\"sched\":2,\"times_ns\":[250000,250000,250000]},'\n"
+           "    printf '{\"B\":96,\"sched\":2,\"times_ns\":[600000,600000,600000]}]}\\n'\n"
+           "    ;;\n"
+           "  *) echo \"bad mode $mode\" >&2; exit 1 ;;\n"
+           "esac\n"))
+    (tool! (list "chmod" "700" p))
+    p))
+
+;; Group 1: De-flaked live C-ABI recording verification + deterministic crossover==16 & exact report parity.
+(def- test-e2e-calibration ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((out-ondemand (cat (ctx-tmp c) "/out_ondemand.json"))
+        (audit-log (cat (ctx-tmp c) "/abi_audit.log"))
+        (out-elf (cat (ctx-tmp c) "/out_elf.json"))
+        (out-run (cat (ctx-tmp c) "/out_run.json"))
+        (out-det (cat (ctx-tmp c) "/out_det.json"))
+        (det-probe (write-det-probe! c))
+        (multi-args (list "--models-dir" (ctx-models-dir c)
+                          "--so" (ctx-so-path c)
+                          "--models" "MockA,MockB"
+                          "--modes" "FUSED,MB2,SINGLE"
+                          "--buckets" "1,12,16,32,96"
+                          "--prompt-len" "16" "--warmup" "1" "--steps" "3" "--repeats" "2"
+                          "--tp-devices" "0,1" "--max-kv-blocks" "2048"
+                          "--out" (cat (ctx-tmp c) "/out_elf.json"))))
+    ;; 1a. Full on-demand compile+link+calibrate ELF against recording mock .so (verifies EVERY ABI field!)
+    ;; For MockA with buckets 1,12,16,32,96, repeats=2, warmup=1, steps=3:
+    ;;   FUSED runs B={1,12,16,32} (4 cells, sum(B)=61): prefills=4, decodes=4*(1+1+3)=20, waits=4*(1+1+4+1)=28, parities=4, clears=61
+    ;;   MB2/SINGLE each run B={1,12,16,32,96} (5 cells, sum(B)=157): prefills=5, decodes=25, waits=35, parities=5, clears=157
+    ;;   Total 6 destroy lines (2 repeats x 3 modes, ABC..CBA order), ALL with errors=0!
+    (let ((r0 (run-cmd (ctx-repo c)
+                       (env-set "ALIEN_ROOT" (ctx-repo c)
+                         (env-set "ALIEN_CALIBRATE_HELPER_BIN" nil
+                           (env-set "ALIEN_CALIBRATE_PROBE_BIN" nil
+                             (env-set "ALIEN_MOCK_AUDIT_PATH" audit-log
+                               (env-set "ALIEN_MOCK_EXPECT_DEVS" "0,1"
+                                 (env-set "TMPDIR" (ctx-tmp c) nil))))))
+                       (cons (ctx-elf-bin c) (base-args c out-ondemand)))))
+      (chk (fx= (at r0 0) 0) (cat "on-demand compile+link+calibrate ELF rc=0, err=" (at r0 2)))
+      (chk (equal (at r0 2) "") "on-demand stderr empty")
+      (chk (fx>= (string-find (at r0 1) "[MockA] repeat=0 mode=FUSED\n" 0) 0) "stdout has repeat=0 FUSED")
+      (chk (fx>= (string-find (at r0 1) "[MockA] repeat=1 mode=SINGLE\n" 0) 0) "stdout has reversed repeat=1 SINGLE")
+      (chk (no-leaked-privdirs-p (ctx-tmp c)) "0 leaked alien_calib_* privdirs after on-demand build")
+      (check-report-schema out-ondemand (ctx-so-sha c) (list "MockA") 2)
+      ;; Verify full mock C-ABI audit log: exact 6 destroys in ABC..CBA order, 0 ABI errors, exact counts!
+      (let* ((alog (read-file audit-log))
+             (f-line "destroy errors=0 prefills=4 decodes=20 waits=28 parities=4 clears=61\n")
+             (d-line "destroy errors=0 prefills=5 decodes=25 waits=35 parities=5 clears=157\n")
+             (exp-log (cat f-line d-line d-line d-line d-line f-line)))
+        (chk (equal alog exp-log)
+             (cat "6/6 mock destroys matched exact ABC..CBA ABI audit log, got len=" (str (len alog)) " exp=" (str (len exp-log)) ":\n" alog))))
+    ;; 1b. Multi-model compiled ELF + alien-run invocation (prebuilt helper -> zero privdirs created!)
+    (let ((r1 (run-cmd (ctx-repo c) (env-with-helper c) (cons (ctx-elf-bin c) multi-args))))
+      (chk (fx= (at r1 0) 0) (cat "multi-model ELF rc=0, err=" (at r1 2)))
+      (chk (no-leaked-privdirs-p (ctx-tmp c)) "0 privdirs after prebuilt-helper ELF run")
+      (check-report-schema out-elf (ctx-so-sha c) (list "MockA" "MockB") 2))
+    (let ((r2 (run-cmd (ctx-repo c) (env-with-helper c) (append (ctx-runner-cmd c) (base-args c out-run)))))
+      (chk (fx= (at r2 0) 0) (cat "alien-run e2e rc=0, err=" (at r2 2)))
+      (check-report-schema out-run (ctx-so-sha c) (list "MockA") 2))
+    ;; 1c. Deterministic fixed-times_ns crossover==16 & exact stdout/JSON parity (0% wall-clock flake!)
+    (let ((rd (run-cmd (ctx-repo c)
+                       (env-set "ALIEN_CALIBRATE_PROBE_BIN" det-probe (env-with-helper c))
+                       (cons (ctx-elf-bin c) (base-args c out-det)))))
+      (chk (fx= (at rd 0) 0) (cat "deterministic crossover probe rc=0, err=" (at rd 2)))
+      (chk (fx>= (string-find (at rd 1) "  FUSED  B=  1 sched=1 median=   100.0 us/step\n" 0) 0) "exact FUSED print label")
+      (chk (fx>= (string-find (at rd 1) "  MB2    B= 32 sched=3 median=   300.0 us/step\n" 0) 0) "exact MB2 print label")
+      (chk (fx>= (string-find (at rd 1) "  SINGLE B= 32 sched=2 median=   250.0 us/step\n" 0) 0) "exact SINGLE print label")
+      (check-report-schema out-det (ctx-so-sha c) (list "MockA") 2)
+      (let* ((dec (j/decode (read-file out-det)))
+             (root (cdr dec))
+             (mo (j/jget-map (j/jget-map root "models" (map)) "MockA" (map)))
+             (tbl (get mo "table")))
+        (chk (fx= (j/jget-int mo "first_B_dma_beats_fused" -1) 16) "deterministic crossover == 16")
+        (chk (equal (j/jget-str (at tbl 0) "winner" "") "FUSED") "det B=1 winner FUSED")
+        (chk (equal (j/jget-str (at tbl 1) "winner" "") "FUSED") "det B=12 winner FUSED")
+        (chk (equal (j/jget-str (at tbl 2) "winner" "") "MB2") "det B=16 winner MB2")
+        (chk (equal (j/jget-str (at tbl 3) "winner" "") "SINGLE") "det B=32 winner SINGLE")
+        (chk (equal (j/jget-str (at tbl 4) "winner" "") "MB2") "det B=96 winner MB2")))
+    ;; 1d. Sol M4: O(N) cons+reverse repeat ordering regression (3 repeats with distinct per-repeat timings [100.0, 200.0, 300.0])
+    (let ((ord-probe (cat (ctx-tmp c) "/ord_probe.sh"))
+          (ord-cnt (cat (ctx-tmp c) "/ord_cnt"))
+          (out-ord (cat (ctx-tmp c) "/out_ord.json")))
+      (write-file ord-cnt "0")
+      (write-file ord-probe
+        (cat "#!/bin/sh\n"
+             "set -eu\n"
+             "n=$(cat \"" ord-cnt "\"); n=$((n + 1)); printf '%s' \"$n\" > \"" ord-cnt "\"\n"
+             "tns=$((n * 100000))\n"
+             "printf '{\"meta\":{\"max_fused_rows\":64,\"H\":5120,\"kv_blocks\":2048},\"cells\":[{\"B\":1,\"sched\":1,\"times_ns\":[%s,%s,%s]}]}\\n' \"$tns\" \"$tns\" \"$tns\"\n"))
+      (tool! (list "chmod" "700" ord-probe))
+      (let ((ro (run-cmd (ctx-repo c)
+                         (env-set "ALIEN_CALIBRATE_PROBE_BIN" ord-probe (env-with-helper c))
+                         (list (ctx-elf-bin c)
+                               "--models-dir" (ctx-models-dir c) "--so" (ctx-so-path c)
+                               "--models" "MockA" "--modes" "FUSED" "--buckets" "1"
+                               "--prompt-len" "16" "--warmup" "1" "--steps" "3" "--repeats" "3"
+                               "--out" out-ord))))
+        (chk (fx= (at ro 0) 0) (cat "3-repeat order probe rc=0, err=" (at ro 2)))
+        (let* ((dec (j/decode (read-file out-ord)))
+               (root (cdr dec))
+               (mo (j/jget-map (j/jget-map root "models" (map)) "MockA" (map)))
+               (mc (j/jget-map (j/jget-map (j/jget-map mo "merged" (map)) "FUSED" (map)) "1" (map)))
+               (runs (get mc "runs")))
+          (chk (and (vecp runs) (fx= (len runs) 3)
+                    (f64= (f64 (str (at runs 0))) 100.0)
+                    (f64= (f64 (str (at runs 1))) 200.0)
+                    (f64= (f64 (str (at runs 2))) 300.0))
+               (cat "3-repeat runs preserved in exact chronological order [100.0, 200.0, 300.0], got " (str runs))))))
+    ;; 1e. Opus M3 + Opus L3: Measured latency lower AND upper bounds with mock 15 ms step sleep
+    ;;     (kills dt=0, dropped tv_nsec, doubled dt at :988, AND un-updated t-prev at :991!)
+    (test-latency-bounds c)
+    ;; 1f. Neon M1: Closed stdin/stderr (2>&-, 0<&-, 0<&- 2>&-) on BOTH prebuilt & on-demand --exec-server (fexecve!)
+    (test-closed-fds c)
+    (print "[PASS] Group 1: 0x5A C-ABI recording, crossover==16, 3-repeat order, latency lower+upper bounds, & closed-fd (2>&-/0<&-) fexecve")
+    t))
+
+;; Sum non-negative integer times_ns entries from decoded probe JSON cell array.
+(def- (sum-times-ns-vec v) ((arr (vec v)) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((val (core/parse-i32-strict (str (at arr i)))))
+      (if (null val)
+        (error "times_ns entry is not a valid integer")
+        (progn
+          (chk (fx>= val 0) "times_ns entry is non-negative")
+          (sum-times-ns-vec arr (fx+ i 1) n (fx+ acc val)))))))
+
+;; Verify 15 ms mock step sleep obeys both lower bound (>= 10 ms) and physical upper bounds
+;; (us_med < 25 ms AND telescoping sum(times_ns) <= wall_time_ns across 6 measured steps).
+(def- test-latency-bounds ((c Ctx)) -> bool (!io !fs-ro !exec !try)
+  (let* ((out-lat (cat (ctx-tmp c) "/out_lat.json"))
+         (rl (run-cmd (ctx-repo c)
+                      (env-set "ALIEN_MOCK_STEP_NS" "15000000" (env-with-helper c))
+                      (list (ctx-elf-bin c)
+                            "--models-dir" (ctx-models-dir c) "--so" (ctx-so-path c)
+                            "--models" "MockA" "--modes" "FUSED" "--buckets" "1"
+                            "--prompt-len" "16" "--warmup" "1" "--steps" "6" "--repeats" "1"
+                            "--out" out-lat))))
+    (chk (fx= (at rl 0) 0) (cat "15ms mock sleep calibration rc=0, err=" (at rl 2)))
+    (let* ((dec (j/decode (read-file out-lat)))
+           (root (cdr dec))
+           (mo (j/jget-map (j/jget-map root "models" (map)) "MockA" (map)))
+           (mc (j/jget-map (j/jget-map (j/jget-map mo "merged" (map)) "FUSED" (map)) "1" (map)))
+           (med (f64 (str (get mc "us_med")))))
+      (chk (or (f64> med 10000.0) (f64= med 10000.0))
+           (cat "15ms mock sleep measured median >= 10000.0 us, got " (str med) " us"))
+      (chk (f64< med 25000.0)
+           (cat "15ms mock sleep measured median < 25000.0 us (kills doubled dt / stale t-prev), got " (str med) " us"))))
+  (let* ((t0 (sys-time-ns))
+         (rc (run-cmd (ctx-repo c)
+                      (env-set "ALIEN_MOCK_STEP_NS" "15000000" (env-with-helper c))
+                      (list (ctx-helper-bin c) "--calibrate" (ctx-so-path c) (cat (ctx-models-dir c) "/MockA")
+                            "5120" "FUSED" "1" "16" "1" "6" "1024" "")))
+         (wall-ns (fx- (sys-time-ns) t0)))
+    (chk (fx= (at rc 0) 0) (cat "direct --calibrate 15ms sleep rc=0, err=" (at rc 2)))
+    (let* ((dec (j/decode (at rc 1)))
+           (root (cdr dec))
+           (cells (get root "cells"))
+           (cell0 (at cells 0))
+           (tns (get cell0 "times_ns"))
+           (sum-ns (sum-times-ns-vec tns 0 (len tns) 0)))
+      (chk (fx= (len tns) 6) "direct --calibrate recorded 6 step intervals")
+      (chk (fx>= sum-ns 60000000) (cat "sum(times_ns) >= 60 ms, got " (str sum-ns) " ns"))
+      (chk (fx<= sum-ns wall-ns)
+           (cat "telescoping sum(times_ns) <= wall_time_ns (" (str sum-ns) " <= " (str wall-ns) ")"))))
+  t)
+
+;; Verify closed stdin/stderr (2>&-, 0<&-, 0<&- 2>&-) do not clobber self-fd during fexecve in --exec-server.
+(def- test-closed-fds ((c Ctx)) -> bool (!fs !fs-ro !exec !try)
+  (let ((fd-tmp (cat (ctx-tmp c) "/closed_fd_tmp")))
+    (tool! (list "mkdir" "-p" fd-tmp))
+    (check-closed-fd-case c "prebuilt 2>&-" "exec 2>&-" t fd-tmp)
+    (check-closed-fd-case c "prebuilt 0<&-" "exec 0<&-" t fd-tmp)
+    (check-closed-fd-case c "prebuilt 0<&- 2>&-" "exec 0<&- 2>&-" t fd-tmp)
+    (check-closed-fd-case c "on-demand 2>&-" "exec 2>&-" nil fd-tmp)
+    (check-closed-fd-case c "on-demand 0<&- 2>&-" "exec 0<&- 2>&-" nil fd-tmp)
+    (chk (no-leaked-privdirs-p fd-tmp) "0 leaked alien_calib_* dirs after closed-fd on-demand runs")
+    t))
+
+(def- check-closed-fd-case ((c Ctx) (label str) (redir str) (use-prebuilt bool) (fd-tmp str)) -> bool (!fs-ro !exec !try)
+  (let* ((out-p (cat fd-tmp "/out_" (sh/rand-hex 4) ".json"))
+         (env (if use-prebuilt
+                (env-set "ALIEN_CALIBRATE_PROBE_BIN" nil (env-with-helper c))
+                (env-set "ALIEN_ROOT" (ctx-repo c)
+                  (env-set "ALIEN_CALIBRATE_HELPER_BIN" nil
+                    (env-set "ALIEN_CALIBRATE_PROBE_BIN" nil
+                      (env-set "TMPDIR" fd-tmp nil))))))
+         (r (run-cmd (ctx-repo c) env
+                     (append (list "bash" "-c" (cat "set -eu; " redir "; exec \"$@\"") "bash" (ctx-elf-bin c))
+                             (fast-args c out-p)))))
+    (chk (fx= (at r 0) 0) (cat "closed-fd (" label ") rc=0, got " (str (at r 0)) " err=" (at r 2)))
+    (chk (eq (car (j/decode (read-file out-p))) 'ok) (cat "closed-fd (" label ") published valid JSON"))
+    t))
+
+;; Group 2: CLI exit 2 and --help exit 0 (ELF + alien-run).
+(def- check-cli-cmd ((c Ctx) (cmd StrList) (label str)) -> bool !exec
+  (let ((rh (run-cmd (ctx-repo c) (env-with-helper c) (append cmd (list "--help")))))
+    (chk (and (fx= (at rh 0) 0)
+              (equal (at rh 2) "")
+              (fx>= (string-find (at rh 1) "usage: calibrate_ar_cutoff.aln" 0) 0)
+              (fx>= (string-find (at rh 1) "ALIEN_CALIBRATE_TIMEOUT_MS" 0) 0)
+              (fx>= (string-find (at rh 1) "600000" 0) 0))
+         (cat label " --help exit 0 with ALIEN_CALIBRATE_TIMEOUT_MS docs")))
+  (check-bad-cli-cases c cmd label
+    (list nil
+          (list "--out" "a.json" "--bogus" "1")
+          (list "--out" "a.json" "--out" "b.json")
+          (list "--out" "-dash")
+          (list "--out" "a.json" "--steps" "2147483648")
+          (list "--out" "a.json" "--steps" "0")
+          (list "--out" "a.json" "--warmup=-1")
+          (list "--out" "a.json" "--modes" "BOGUS")
+          (list "--out" "a.json" "--buckets" "0"))))
+
+(def- check-bad-cli-cases ((c Ctx) (cmd StrList) (label str) (cases (list StrList))) -> bool !exec
+  (if (null cases)
+    t
+    (let ((r (run-cmd (ctx-repo c) (env-with-helper c) (append cmd (car cases)))))
+      (chk (and (fx= (at r 0) 2) (equal (at r 1) "") (fx>= (string-find (at r 2) "error:" 0) 0))
+           (cat label " bad CLI exit 2: " (string-join (car cases) " ")))
+      (check-bad-cli-cases c cmd label (cdr cases)))))
+
+(def- test-cli ((c Ctx)) -> bool (!io !exec)
+  (check-cli-cmd c (list (ctx-elf-bin c)) "ELF")
+  (check-cli-cmd c (ctx-runner-cmd c) "alien-run")
+  (print "[PASS] Group 2: CLI --help exit 0 (with timeout docs) and strict exit 2 (ELF + alien-run)")
+  t)
+
+;; Group 3: Effective X_OK check (mode 600 regular file denied even under unshare -r).
+(def- test-effective-xok ((c Ctx)) -> bool (!io !fs !exec)
+  (let ((nonexec (cat (ctx-tmp c) "/nonexec_probe"))
+        (out-p (cat (ctx-tmp c) "/xok_out.json")))
+    (write-file nonexec "#!/bin/sh\nexit 0\n")
+    (tool! (list "chmod" "600" nonexec))
+    (let ((r1 (run-cmd (ctx-repo c)
+                       (env-set "ALIEN_CALIBRATE_PROBE_BIN" nonexec (env-with-helper c))
+                       (cons (ctx-elf-bin c) (base-args c out-p)))))
+      (chk (and (fx= (at r1 0) 1) (fx>= (string-find (at r1 2) "not an executable regular file" 0) 0))
+           "mode-600 ALIEN_CALIBRATE_PROBE_BIN rejected"))
+    (let ((r2 (run-cmd (ctx-repo c)
+                       (env-set "ALIEN_ROOT" (ctx-repo c)
+                         (env-set "ALIEN_CALIBRATE_HELPER_BIN" nonexec
+                           (env-set "TMPDIR" (ctx-tmp c) nil)))
+                       (cons (ctx-elf-bin c) (base-args c out-p)))))
+      (chk (and (fx= (at r2 0) 1) (fx>= (string-find (at r2 2) "not an executable regular file" 0) 0))
+           "mode-600 ALIEN_CALIBRATE_HELPER_BIN rejected"))
+    (print "[PASS] Group 3: effective X_OK check rejects mode-600 binaries (unconditional even under unshare -r)")
+    t))
+
+;; Group 4: Unsearchable cwd parent (000 / 600 / 444) with setpriv cap drop.
+(def- test-unsearchable-cwd-mode ((c Ctx) (mode str)) -> bool (!fs !fs-ro !exec !try)
+  (let* ((parent (cat (ctx-tmp c) "/ucwd_p_" mode))
+         (child (cat parent "/child"))
+         (out-p (cat (ctx-tmp c) "/ucwd_out_" mode ".json"))
+         (script (cat "set -eu; cd \"$1\"; chmod \"$2\" ..; shift 2; exec \"$@\"")))
+    (tool! (list "mkdir" "-p" child))
+    (unwind-protect
+      (let ((r (run-cmd (ctx-repo c) (env-with-helper c)
+                        (append (list "bash" "-c" script "bash" child mode)
+                                (append (drop-dac-prefix) (cons (ctx-elf-bin c) (base-args c out-p)))))))
+        (chk (fx= (at r 0) 0) (cat "unsearchable cwd parent mode " mode " failed: " (at r 2)))
+        (check-report-schema out-p (ctx-so-sha c) (list "MockA") 2))
+      (tool! (list "chmod" "700" parent)))
+    t))
+
+(def- test-unsearchable-cwd ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try)
+  (test-unsearchable-cwd-mode c "000")
+  (test-unsearchable-cwd-mode c "600")
+  (test-unsearchable-cwd-mode c "444")
+  (print "[PASS] Group 4: unsearchable cwd parent (000/600/444) with setpriv cap drop")
+  t)
+
+;; Verify leader-exits-on-SIGTERM + stubborn SIGTERM-ignoring descendant leaves ZERO survivors (under unlimited or finite RLIMIT_FSIZE).
+(def- test-stubborn-descendant-once ((c Ctx) (tag str) (ulim-cmd str)) -> bool (!fs !fs-ro !exec !try)
+  (let ((probe (cat (ctx-tmp c) "/stubborn_" tag ".sh"))
+        (dpid-f (cat (ctx-tmp c) "/desc_pid_" tag))
+        (out-p (cat (ctx-tmp c) "/stubborn_out_" tag ".json")))
+    ;; Leader spawns descendant that ignores SIGTERM and records its PID; leader exits 0 IMMEDIATELY on SIGTERM!
+    (write-file probe
+      (cat "#!/bin/sh\n"
+           "set -eu\n"
+           "bash -c 'trap \"\" TERM; echo $$ > \"$1\"; sleep 30' _ \"" dpid-f "\" &\n"
+           "i=0; while [ ! -s \"" dpid-f "\" ] && [ \"$i\" -lt 100 ]; do sleep 0.01; i=$((i+1)); done\n"
+           "trap 'exit 0' TERM\n"
+           "while :; do sleep 0.05; done\n"))
+    (tool! (list "chmod" "700" probe))
+    (let* ((env (env-set "ALIEN_CALIBRATE_PROBE_BIN" probe
+                  (env-set "ALIEN_CALIBRATE_TIMEOUT_MS" "250" (env-with-helper c))))
+           (args (list (ctx-elf-bin c)
+                       "--models-dir" (ctx-models-dir c)
+                       "--so" (ctx-so-path c)
+                       "--models" "MockA" "--modes" "FUSED" "--buckets" "1"
+                       "--prompt-len" "16" "--warmup" "1" "--steps" "3" "--repeats" "1"
+                       "--out" out-p))
+           (r (run-cmd (ctx-repo c) env
+                       (append (list "bash" "-c" (cat "set -eu; " ulim-cmd "; exec \"$@\"") "bash") args))))
+      (chk (and (fx= (at r 0) 1) (fx>= (string-find (at r 2) "timed out" 0) 0))
+           (cat "stubborn descendant (" tag ") timed out exit 1, err=" (at r 2)))
+      ;; Wait briefly for kernel exit cleanup and assert descendant PID is DEAD!
+      (let ((rchk (run-cmd (ctx-repo c) nil
+                           (list "bash" "-c"
+                                 (cat "set -eu; test -s \"$1\"; dpid=$(cat \"$1\"); "
+                                      "i=0; while kill -0 \"$dpid\" 2>/dev/null && [ \"$i\" -lt 50 ]; do sleep 0.02; i=$((i+1)); done; "
+                                      "if kill -0 \"$dpid\" 2>/dev/null; then kill -9 \"$dpid\" 2>/dev/null || true; echo ALIVE; exit 1; fi")
+                                 "bash" dpid-f))))
+        (chk (fx= (at rchk 0) 0) (cat "stubborn SIGTERM-ignoring descendant (" tag ") was killed (0 survivors)"))))
+    t))
+
+;; Group 5: Pipe-backed bounded child execution, process-group teardown, subreaper-safe PDEATHSIG + POLLERR,
+;;          zero cancellation orphans & zero leaked alien_calib_* dirs, timeout validation, and 16 MiB cap.
+(def- test-bounded-child ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((pipe-probe (cat (ctx-tmp c) "/pipe_probe.sh"))
+        (linger-pid-f (cat (ctx-tmp c) "/linger_pid"))
+        (hang-probe (cat (ctx-tmp c) "/hang_probe.sh"))
+        (fail-probe (cat (ctx-tmp c) "/fail_probe.sh"))
+        (slow-gc-probe (cat (ctx-tmp c) "/slow_gc_probe.sh"))
+        (pid-term (cat (ctx-tmp c) "/slow_pid_term"))
+        (pid-tmo (cat (ctx-tmp c) "/slow_pid_tmo"))
+        (pid-int (cat (ctx-tmp c) "/slow_pid_int"))
+        (pid-od-term (cat (ctx-tmp c) "/slow_pid_od_term"))
+        (pid-od-tmo (cat (ctx-tmp c) "/slow_pid_od_tmo"))
+        (pid-od-int (cat (ctx-tmp c) "/slow_pid_od_int"))
+        (od-tmp-term (cat (ctx-tmp c) "/od_tmp_term"))
+        (od-tmp-tmo (cat (ctx-tmp c) "/od_tmp_tmo"))
+        (od-tmp-int (cat (ctx-tmp c) "/od_tmp_int"))
+        (out-pipe (cat (ctx-tmp c) "/pipe_out.json"))
+        (out-hang (cat (ctx-tmp c) "/hang_out.json"))
+        (out-fail (cat (ctx-tmp c) "/fail_out.json"))
+        (out-pdeath (cat (ctx-tmp c) "/pdeath_out.json")))
+    ;; 5a. Inherited-pipe descendant keeping stdout/stderr open must NOT hang AND must be KILLED after normal exit (Opus L3)!
+    (write-file pipe-probe
+      (cat "#!/bin/sh\n"
+           "set -eu\n"
+           "bash -c 'trap \"\" TERM; echo $$ > \"$1\"; sleep 30' _ \"" linger-pid-f "\" &\n"
+           "i=0; while [ ! -s \"" linger-pid-f "\" ] && [ \"$i\" -lt 100 ]; do sleep 0.01; i=$((i+1)); done\n"
+           "printf '{\"meta\":{\"max_fused_rows\":64,\"H\":5120,\"kv_blocks\":2048},\"cells\":[{\"B\":1,\"sched\":1,\"times_ns\":[100000,110000,105000]}]}\\n'\n"
+           "exit 0\n"))
+    (tool! (list "chmod" "700" pipe-probe))
+    (let* ((t0 (sys-time-ns))
+           (r (run-cmd (ctx-repo c)
+                       (env-set "ALIEN_CALIBRATE_PROBE_BIN" pipe-probe (env-with-helper c))
+                       (list (ctx-elf-bin c)
+                             "--models-dir" (ctx-models-dir c)
+                             "--so" (ctx-so-path c)
+                             "--models" "MockA" "--modes" "FUSED" "--buckets" "1"
+                             "--prompt-len" "16" "--warmup" "1" "--steps" "3" "--repeats" "1"
+                             "--out" out-pipe)))
+           (dt-ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+      (chk (fx= (at r 0) 0) (cat "inherited-pipe probe succeeded, err=" (at r 2)))
+      (chk (fx< dt-ms 8000) (cat "inherited-pipe probe did NOT hang (dt_ms=" (str dt-ms) ")"))
+      (let ((rlchk (run-cmd (ctx-repo c) nil
+                            (list "bash" "-c"
+                                  (cat "set -eu; test -s \"$1\"; lpid=$(cat \"$1\"); "
+                                       "i=0; while kill -0 \"$lpid\" 2>/dev/null && [ \"$i\" -lt 50 ]; do sleep 0.02; i=$((i+1)); done; "
+                                       "if kill -0 \"$lpid\" 2>/dev/null; then kill -9 \"$lpid\" 2>/dev/null || true; exit 1; fi")
+                                  "bash" linger-pid-f))))
+        (chk (fx= (at rlchk 0) 0) "lingering SIGTERM-ignoring descendant killed after normal probe exit (0 survivors)")))
+    ;; 5b. Hung probe timeout bound & error message documents ALIEN_CALIBRATE_TIMEOUT_MS
+    (write-file hang-probe "#!/bin/sh\nexec sleep 30\n")
+    (tool! (list "chmod" "700" hang-probe))
+    (let* ((t0 (sys-time-ns))
+           (r (run-cmd (ctx-repo c)
+                       (env-set "ALIEN_CALIBRATE_PROBE_BIN" hang-probe
+                         (env-set "ALIEN_CALIBRATE_TIMEOUT_MS" "250" (env-with-helper c)))
+                       (list (ctx-elf-bin c)
+                             "--models-dir" (ctx-models-dir c)
+                             "--so" (ctx-so-path c)
+                             "--models" "MockA" "--modes" "FUSED" "--buckets" "1"
+                             "--prompt-len" "16" "--warmup" "1" "--steps" "3" "--repeats" "1"
+                             "--out" out-hang)))
+           (dt-ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+      (chk (and (fx= (at r 0) 1)
+                (fx>= (string-find (at r 2) "timed out" 0) 0)
+                (fx>= (string-find (at r 2) "ALIEN_CALIBRATE_TIMEOUT_MS" 0) 0))
+           (cat "hung probe timed out with override hint, err=" (at r 2)))
+      (chk (fx< dt-ms 8000) (cat "timeout completed promptly (dt_ms=" (str dt-ms) ")")))
+    ;; 5c. Leader exits on SIGTERM while stubborn descendant ignores SIGTERM (BOTH unlimited & finite RLIMIT_FSIZE=4096!)
+    (test-stubborn-descendant-once c "unlimited" "true")
+    (test-stubborn-descendant-once c "fsize4096" "ulimit -f 4")
+    ;; 5d. Cancellation matrix (SIGTERM, SIGINT, timeout) in BOTH compiled-helper AND on-demand-compile modes,
+    ;;     with grandchild processes -> 0 live probes, 0 live grandchildren, 0 leaked alien_calib_* dirs!
+    (write-file slow-gc-probe
+      (cat "#!/bin/sh\n"
+           "set -eu\n"
+           "bash -c 'trap \"\" TERM INT; sleep 30' &\n"
+           "gcpid=$!\n"
+           "printf '%s %s\\n' \"$$\" \"$gcpid\" > \"$SLOW_PID_FILE\"\n"
+           "wait\n"))
+    (tool! (list "chmod" "700" slow-gc-probe))
+    (tool! (list "mkdir" "-p" od-tmp-term od-tmp-tmo od-tmp-int))
+    (let ((wait-kill-pair
+            (cat "set -eu; sig=\"$1\"; pf=\"$2\"; shift 2; "
+                 "set -m; \"$@\" >/dev/null 2>&1 & rpid=$!; set +m; "
+                 "i=0; while [ ! -s \"$pf\" ] && [ \"$i\" -lt 1500 ]; do sleep 0.02; i=$((i+1)); done; "
+                 "test -s \"$pf\"; read -r p1 p2 < \"$pf\"; "
+                 "kill -\"$sig\" \"$rpid\"; wait \"$rpid\" 2>/dev/null || true; "
+                 "for p in $p1 $p2; do "
+                 "  i=0; while kill -0 \"$p\" 2>/dev/null && [ \"$i\" -lt 100 ]; do sleep 0.02; i=$((i+1)); done; "
+                 "  if kill -0 \"$p\" 2>/dev/null; then kill -9 \"$p\" 2>/dev/null || true; exit 1; fi; "
+                 "done"))
+          ;; Opus L2: wait until probe PID file is written BEFORE signaling timeout (0% flake on slow CPUs!).
+          (wait-timeout-pair
+            (cat "set -eu; pf=\"$1\"; shift; "
+                 "timeout 30 \"$@\" >/dev/null 2>&1 & tpid=$!; "
+                 "i=0; while [ ! -s \"$pf\" ] && [ \"$i\" -lt 1500 ]; do sleep 0.02; i=$((i+1)); done; "
+                 "test -s \"$pf\"; read -r p1 p2 < \"$pf\"; "
+                 "kill -TERM \"$tpid\" 2>/dev/null || true; wait \"$tpid\" 2>/dev/null || true; "
+                 "for p in $p1 $p2; do "
+                 "  i=0; while kill -0 \"$p\" 2>/dev/null && [ \"$i\" -lt 100 ]; do sleep 0.02; i=$((i+1)); done; "
+                 "  if kill -0 \"$p\" 2>/dev/null; then kill -9 \"$p\" 2>/dev/null || true; exit 1; fi; "
+                 "done"))
+          (common-args (list (ctx-elf-bin c)
+                             "--models-dir" (ctx-models-dir c) "--so" (ctx-so-path c)
+                             "--models" "MockA" "--modes" "FUSED" "--buckets" "1"
+                             "--prompt-len" "16" "--warmup" "1" "--steps" "3" "--repeats" "1"
+                             "--out" out-pdeath)))
+      ;; 5d-i/ii/iii: Compiled-helper mode (SIGTERM, synchronized timeout, SIGINT)
+      (let ((rt1 (run-cmd (ctx-repo c)
+                          (env-set "ALIEN_CALIBRATE_PROBE_BIN" slow-gc-probe
+                            (env-set "SLOW_PID_FILE" pid-term (env-with-helper c)))
+                          (append (list "bash" "-c" wait-kill-pair "bash" "TERM" pid-term) common-args)))
+            (rt2 (run-cmd (ctx-repo c)
+                          (env-set "ALIEN_CALIBRATE_PROBE_BIN" slow-gc-probe
+                            (env-set "SLOW_PID_FILE" pid-tmo (env-with-helper c)))
+                          (append (list "bash" "-c" wait-timeout-pair "bash" pid-tmo) common-args)))
+            (rt3 (run-cmd (ctx-repo c)
+                          (env-set "ALIEN_CALIBRATE_PROBE_BIN" slow-gc-probe
+                            (env-set "SLOW_PID_FILE" pid-int (env-with-helper c)))
+                          (append (list "bash" "-c" wait-kill-pair "bash" "INT" pid-int) common-args))))
+        (chk (fx= (at rt1 0) 0) "compiled-helper direct SIGTERM -> 0 probe & 0 grandchild orphans")
+        (chk (fx= (at rt2 0) 0) "compiled-helper synced timeout -> 0 probe & 0 grandchild orphans")
+        (chk (fx= (at rt3 0) 0) "compiled-helper direct SIGINT -> 0 probe & 0 grandchild orphans"))
+      ;; 5d-iv: On-demand compile + real --calibrate via fexecve (slow mock .so 1.5s/step) + direct SIGTERM -> 0 orphans & 0 alien_calib_*!
+      (let ((rod-term
+              (run-cmd (ctx-repo c)
+                       (env-set "ALIEN_ROOT" (ctx-repo c)
+                         (env-set "ALIEN_CALIBRATE_HELPER_BIN" nil
+                           (env-set "ALIEN_CALIBRATE_PROBE_BIN" nil
+                             (env-set "ALIEN_MOCK_STEP_NS" "1500000000"
+                               (env-set "ALIEN_MOCK_PID_PATH" pid-od-term
+                                 (env-set "TMPDIR" od-tmp-term nil))))))
+                       (append (list "bash" "-c"
+                                     (cat "set -eu; pf=\"$1\"; shift; \"$@\" >/dev/null 2>&1 & rpid=$!; "
+                                          "i=0; while [ ! -s \"$pf\" ] && [ \"$i\" -lt 1500 ]; do sleep 0.02; i=$((i+1)); done; "
+                                          "test -s \"$pf\"; cpid=$(head -n1 \"$pf\"); "
+                                          "kill -TERM \"$rpid\"; wait \"$rpid\" 2>/dev/null || true; "
+                                          "i=0; while kill -0 \"$cpid\" 2>/dev/null && [ \"$i\" -lt 100 ]; do sleep 0.02; i=$((i+1)); done; "
+                                          "if kill -0 \"$cpid\" 2>/dev/null; then kill -9 \"$cpid\" 2>/dev/null || true; exit 1; fi")
+                                     "bash" pid-od-term)
+                               common-args))))
+        (chk (fx= (at rod-term 0) 0) "on-demand compile real --calibrate SIGTERM -> 0 live --calibrate descendants")
+        (chk (no-leaked-privdirs-p od-tmp-term) "on-demand compile real --calibrate SIGTERM -> 0 alien_calib_* dirs"))
+      ;; 5d-v/vi: On-demand compile + synced timeout AND direct SIGINT (with grandchild!) -> 0 descendants & 0 alien_calib_*!
+      (let ((rod-tmo (run-cmd (ctx-repo c)
+                              (env-set "ALIEN_ROOT" (ctx-repo c)
+                                (env-set "ALIEN_CALIBRATE_HELPER_BIN" nil
+                                  (env-set "ALIEN_CALIBRATE_PROBE_BIN" slow-gc-probe
+                                    (env-set "SLOW_PID_FILE" pid-od-tmo
+                                      (env-set "TMPDIR" od-tmp-tmo nil)))))
+                              (append (list "bash" "-c" wait-timeout-pair "bash" pid-od-tmo) common-args)))
+            (rod-int (run-cmd (ctx-repo c)
+                              (env-set "ALIEN_ROOT" (ctx-repo c)
+                                (env-set "ALIEN_CALIBRATE_HELPER_BIN" nil
+                                  (env-set "ALIEN_CALIBRATE_PROBE_BIN" slow-gc-probe
+                                    (env-set "SLOW_PID_FILE" pid-od-int
+                                      (env-set "TMPDIR" od-tmp-int nil)))))
+                              (append (list "bash" "-c" wait-kill-pair "bash" "INT" pid-od-int) common-args))))
+        (chk (fx= (at rod-tmo 0) 0) "on-demand compile synced timeout -> 0 probe & 0 grandchild orphans")
+        (chk (no-leaked-privdirs-p od-tmp-tmo) "on-demand compile synced timeout -> 0 alien_calib_* dirs")
+        (chk (fx= (at rod-int 0) 0) "on-demand compile direct SIGINT -> 0 probe & 0 grandchild orphans")
+        (chk (no-leaked-privdirs-p od-tmp-int) "on-demand compile direct SIGINT -> 0 alien_calib_* dirs"))
+      ;; 5d-vii: Sol M1 + Opus L1: Mid-compile cancellation BEFORE READY (TERM/INT/KILL/timeout/INT-pgrp + real build/alien)!
+      (test-mid-compile-cancel c slow-gc-probe common-args)
+      ;; 5d-vii: Direct subreaper-race dead-stdout-pipe exit 126 check (POLLNVAL & POLLERR) on helper --exec-capture & --calibrate!
+      (let ((dead-fifo (cat (ctx-tmp c) "/dead_pdeath.fifo"))
+            (dead-clog (cat (ctx-tmp c) "/dead_create.log")))
+        (tool! (list "mkfifo" dead-fifo))
+        (let ((rnval (run-cmd (ctx-repo c) nil
+                              (list "bash" "-c" "set -eu; exec >&-; exec \"$@\"" "bash"
+                                    (ctx-helper-bin c) "--exec-capture" "1000" "--" "/bin/true")))
+              (rperr (run-cmd (ctx-repo c)
+                              (env-set "ALIEN_MOCK_CREATE_LOG" dead-clog nil)
+                              (list "bash" "-c"
+                                    "set -eu; f=\"$1\"; shift; ( exec 3<\"$f\"; exec 3<&- ) & rp=$!; exec 1>\"$f\"; wait \"$rp\"; exec \"$@\""
+                                    "bash" dead-fifo
+                                    (ctx-helper-bin c) "--calibrate" (ctx-so-path c) (cat (ctx-models-dir c) "/MockA")
+                                    "5120" "FUSED" "1" "16" "1" "1" "1024" ""))))
+          (chk (fx= (at rnval 0) 126) (cat "helper closed stdout (POLLNVAL) exits 126, got " (str (at rnval 0))))
+          (chk (fx= (at rperr 0) 126) (cat "helper broken stdout pipe (POLLERR) exits 126, got " (str (at rperr 0))))
+          (chk (equal (fd-fstatat -100 dead-clog 1) -2) "dead-pipe --calibrate exited 126 BEFORE calling .so create"))))
+    ;; 5e. Non-zero probe exit code propagates rc and stderr cleanly
+    (write-file fail-probe "#!/bin/sh\necho 'probe exploded' >&2\nexit 42\n")
+    (tool! (list "chmod" "700" fail-probe))
+    (let ((rf (run-cmd (ctx-repo c)
+                       (env-set "ALIEN_CALIBRATE_PROBE_BIN" fail-probe (env-with-helper c))
+                       (list (ctx-elf-bin c)
+                             "--models-dir" (ctx-models-dir c) "--so" (ctx-so-path c)
+                             "--models" "MockA" "--modes" "FUSED" "--buckets" "1"
+                             "--prompt-len" "16" "--warmup" "1" "--steps" "3" "--repeats" "1"
+                             "--out" out-fail))))
+      (chk (and (fx= (at rf 0) 1)
+                (fx>= (string-find (at rf 2) "rc=42" 0) 0)
+                (fx>= (string-find (at rf 2) "probe exploded" 0) 0))
+           (cat "non-zero probe exit code propagated, err=" (at rf 2))))
+    ;; 5f. Bounded 16 MiB pipe capture overflow cleanly aborts child and reports byte limit
+    (let ((ovf-probe (cat (ctx-tmp c) "/ovf_probe.sh")))
+      (write-file ovf-probe "#!/bin/sh\nexec dd if=/dev/zero bs=1048576 count=17 2>/dev/null\n")
+      (tool! (list "chmod" "700" ovf-probe))
+      (let ((rov (run-cmd (ctx-repo c)
+                          (env-set "ALIEN_CALIBRATE_PROBE_BIN" ovf-probe (env-with-helper c))
+                          (list (ctx-elf-bin c)
+                                "--models-dir" (ctx-models-dir c) "--so" (ctx-so-path c)
+                                "--models" "MockA" "--modes" "FUSED" "--buckets" "1"
+                                "--prompt-len" "16" "--warmup" "1" "--steps" "3" "--repeats" "1"
+                                "--out" out-fail))))
+        (chk (and (fx= (at rov 0) 1)
+                  (fx>= (string-find (at rov 2) "exceeded 16777216 byte limit" 0) 0))
+             (cat "16 MiB pipe overflow rejected cleanly, err=" (at rov 2)))))
+    ;; 5g. Opus L3: Default (600000 ms for unset and "") & invalid ALIEN_CALIBRATE_TIMEOUT_MS checks
+    (let ((spy-helper (cat (ctx-tmp c) "/spy_helper.sh"))
+          (spy-log (cat (ctx-tmp c) "/spy_timeout.log"))
+          (out-tmo-def (cat (ctx-tmp c) "/out_tmo_def.json"))
+          (fprobe (write-fast-probe! c)))
+      (write-file spy-helper
+        (cat "#!/bin/sh\n"
+             "set -eu\n"
+             "tee -a \"$SPY_TMO_LOG\" | exec \"" (ctx-helper-bin c) "\" \"$@\"\n"))
+      (tool! (list "chmod" "700" spy-helper))
+      ;; Verify invalid ALIEN_CALIBRATE_TIMEOUT_MS values rejected with exact error
+      (let ((bad-vals (list "0" "-5" "abc" "2147483648")))
+        (check-bad-timeout-env c bad-vals out-fail))
+      ;; Verify unset and "" both dispatch exact default 600000 ms to --exec-server
+      (let ((r-unset (run-cmd (ctx-repo c)
+                              (env-set "ALIEN_ROOT" (ctx-repo c)
+                                (env-set "ALIEN_CALIBRATE_HELPER_BIN" spy-helper
+                                  (env-set "ALIEN_CALIBRATE_PROBE_BIN" fprobe
+                                    (env-set "ALIEN_CALIBRATE_TIMEOUT_MS" nil
+                                      (env-set "SPY_TMO_LOG" spy-log
+                                        (env-set "TMPDIR" (ctx-tmp c) nil))))))
+                              (fast-args-with-elf c out-tmo-def)))
+            (r-empty (run-cmd (ctx-repo c)
+                              (env-set "ALIEN_ROOT" (ctx-repo c)
+                                (env-set "ALIEN_CALIBRATE_HELPER_BIN" spy-helper
+                                  (env-set "ALIEN_CALIBRATE_PROBE_BIN" fprobe
+                                    (env-set "ALIEN_CALIBRATE_TIMEOUT_MS" ""
+                                      (env-set "SPY_TMO_LOG" spy-log
+                                        (env-set "TMPDIR" (ctx-tmp c) nil))))))
+                              (fast-args-with-elf c out-tmo-def))))
+        (chk (fx= (at r-unset 0) 0) (cat "unset ALIEN_CALIBRATE_TIMEOUT_MS ok, err=" (at r-unset 2)))
+        (chk (fx= (at r-empty 0) 0) (cat "empty ALIEN_CALIBRATE_TIMEOUT_MS ok, err=" (at r-empty 2)))
+        (let* ((log-txt (read-file spy-log))
+               (p1 (string-find log-txt "RUN 600000 " 0))
+               (p2 (if (fx>= p1 0) (string-find log-txt "RUN 600000 " (fx+ p1 1)) -1)))
+          (chk (and (fx>= p1 0) (fx>= p2 0))
+               (cat "both unset and empty ALIEN_CALIBRATE_TIMEOUT_MS dispatched exact default 600000 ms, log=" log-txt)))))
+    (print "[PASS] Group 5: bounded child, lingering cleanup, cancellation matrix (0 orphans/0 privdirs), POLLERR 126, timeout checks, 16MiB cap")
+    t))
+
+(def- fast-args-with-elf ((c Ctx) (out str)) -> StrList
+  (cons (ctx-elf-bin c) (fast-args c out)))
+
+;; Sol M1 + Opus L1 + Opus L2: Verify mid-compile cancellation BEFORE READY (including fork-gap, exec-gap,
+;; failed compile, and failed link) leaves 0 live compiler/grandchild/probe descendants and 0 leaked alien_calib_* dirs.
+(def- test-mid-compile-cancel ((c Ctx) (slow-gc-probe str) (common-args StrList)) -> bool (!fs !fs-ro !exec !try)
+  (let* ((mc-dir (cat (ctx-tmp c) "/mid_compile"))
+         (fake-alien (cat mc-dir "/slow_alien.sh"))
+         (fork-alien (cat mc-dir "/fork_gap_alien.sh"))
+         (fail-alien (cat mc-dir "/fail_alien.sh"))
+         (sleep-alien (cat mc-dir "/sleep_alien.sh"))
+         (stub-alien (cat mc-dir "/stub_alien.sh"))
+         (fail-cc (cat mc-dir "/fail_cc.sh"))
+         (noexec-cc (cat mc-dir "/noexec_cc.sh"))
+         (bad-elf-cc (cat mc-dir "/bad_elf_cc.sh"))
+         (txt-exit42-cc (cat mc-dir "/txt_exit42_cc.sh"))
+         (elf-no-nul-cc (cat mc-dir "/elf_no_nul_cc.sh"))
+         (err-helper-cc (cat mc-dir "/err_helper_cc.sh"))
+         (shebang-err-cc (cat mc-dir "/shebang_err_cc.sh"))
+         (map-cc (cat mc-dir "/map_cc.sh"))
+         (txt-exit42-sidecar-cc (cat mc-dir "/txt_exit42_sidecar_cc.sh"))
+         (err-sidecar-cc (cat mc-dir "/err_sidecar_cc.sh"))
+         (copy-cc (cat mc-dir "/copy_helper_cc.sh"))
+         (sigdfl-probe (cat mc-dir "/sigdfl_probe.sh"))
+         (solo-child-probe (cat mc-dir "/solo_child_probe.sh"))
+         (nohup-probe (cat mc-dir "/nohup_probe.sh")))
+    (tool! (list "mkdir" "-p" mc-dir))
+    (write-file fake-alien
+      (cat "#!/bin/sh\n"
+           "set -eu\n"
+           "pdir=$(dirname \"$TMPDIR\")\n"
+           "printf 'PARTIAL_OBJ' > \"$pdir/probe.o\"\n"
+           "bash -c 'trap \"\" TERM INT; sleep 30' &\n"
+           "gcpid=$!\n"
+           "printf '%s %s %s\\n' \"$$\" \"$gcpid\" \"$pdir\" > \"$MID_MARKER\"\n"
+           "while :; do sleep 0.05; done\n"))
+    ;; Zero-fork marker script so marker lands well inside strace's 400ms clone delay_exit window!
+    (write-file fork-alien
+      (cat "#!/bin/sh\n"
+           "set -eu\n"
+           "pdir=${TMPDIR%/*}\n"
+           "printf '%s %s %s\\n' \"$$\" \"$PPID\" \"$pdir\" > \"$MID_MARKER\"\n"
+           "exec sleep 20\n"))
+    (write-file fail-alien "#!/bin/sh\necho 'simulated compile failure' >&2\nexit 17\n")
+    (write-file sleep-alien "#!/bin/sh\nexec sleep 20\n")
+    (write-file stub-alien
+      (cat "#!/bin/sh\n"
+           "set -eu\n"
+           "while [ \"$#\" -gt 0 ]; do\n"
+           "  if [ \"$1\" = \"--out-obj\" ]; then shift; printf 'OBJ' > \"$1\"; break; fi\n"
+           "  shift\n"
+           "done\n"
+           "exit 0\n"))
+    (write-file fail-cc "#!/bin/sh\necho 'simulated link failure' >&2\nexit 19\n")
+    (write-file noexec-cc
+      (cat "#!/bin/sh\n"
+           "set -eu\n"
+           "out=\"\"\n"
+           "while [ \"$#\" -gt 0 ]; do\n"
+           "  if [ \"$1\" = \"-o\" ]; then shift; out=\"$1\"; break; fi\n"
+           "  shift\n"
+           "done\n"
+           "printf 'NOEXEC' > \"$out\"\n"
+           "chmod 600 \"$out\"\n"))
+    (write-file bad-elf-cc
+      (cat "#!/bin/sh\n"
+           "set -eu\n"
+           "out=\"\"\n"
+           "while [ \"$#\" -gt 0 ]; do\n"
+           "  if [ \"$1\" = \"-o\" ]; then shift; out=\"$1\"; break; fi\n"
+           "  shift\n"
+           "done\n"
+           "printf '\\177ELF\\000\\000BADGARBAGE' > \"$out\"\n"
+           "chmod 700 \"$out\"\n"
+           "if [ -n \"${EXEC_MARKER:-}\" ]; then\n"
+           "  printf '%s %s %s\\n' \"$$\" \"$PPID\" \"${out%/*}\" > \"${EXEC_MARKER}.tmp\"\n"
+           "  mv -f \"${EXEC_MARKER}.tmp\" \"$EXEC_MARKER\"\n"
+           "fi\n"
+           "if [ -n \"${EXEC_RELEASE:-}\" ]; then IFS= read -r _go < \"$EXEC_RELEASE\" || true; fi\n"))
+    (write-file txt-exit42-cc
+      (cat "#!/bin/sh\n"
+           "set -eu\n"
+           "out=\"\"\n"
+           "while [ \"$#\" -gt 0 ]; do\n"
+           "  if [ \"$1\" = \"-o\" ]; then shift; out=\"$1\"; break; fi\n"
+           "  shift\n"
+           "done\n"
+           "printf 'exit 42\\n' > \"$out\"\n"
+           "chmod 700 \"$out\"\n"
+           "if [ -n \"${EXEC_MARKER:-}\" ]; then\n"
+           "  printf '%s %s %s\\n' \"$$\" \"$PPID\" \"${out%/*}\" > \"${EXEC_MARKER}.tmp\"\n"
+           "  mv -f \"${EXEC_MARKER}.tmp\" \"$EXEC_MARKER\"\n"
+           "fi\n"
+           "if [ -n \"${EXEC_RELEASE:-}\" ]; then IFS= read -r _go < \"$EXEC_RELEASE\" || true; fi\n"))
+    (write-file elf-no-nul-cc
+      (cat "#!/bin/sh\n"
+           "set -eu\n"
+           "out=\"\"\n"
+           "while [ \"$#\" -gt 0 ]; do\n"
+           "  if [ \"$1\" = \"-o\" ]; then shift; out=\"$1\"; break; fi\n"
+           "  shift\n"
+           "done\n"
+           "printf '\\177ELF\\nexit 42\\n' > \"$out\"\n"
+           "chmod 700 \"$out\"\n"))
+    (write-file err-helper-cc
+      (cat "#!/bin/sh\n"
+           "set -eu\n"
+           "out=\"\"\n"
+           "while [ \"$#\" -gt 0 ]; do\n"
+           "  if [ \"$1\" = \"-o\" ]; then shift; out=\"$1\"; break; fi\n"
+           "  shift\n"
+           "done\n"
+           "printf \"printf 'ERR fixture exited before READY\\\\n'\\nexit 1\\n\" > \"$out\"\n"
+           "chmod 700 \"$out\"\n"))
+    (write-file shebang-err-cc
+      (cat "#!/bin/sh\n"
+           "set -eu\n"
+           "out=\"\"\n"
+           "while [ \"$#\" -gt 0 ]; do\n"
+           "  if [ \"$1\" = \"-o\" ]; then shift; out=\"$1\"; break; fi\n"
+           "  shift\n"
+           "done\n"
+           "printf \"#!/bin/sh\\nprintf 'ERR shebang exited before READY\\\\n'\\nexit 1\\n\" > \"$out\"\n"
+           "chmod 700 \"$out\"\n"))
+    (write-file map-cc
+      (cat "#!/bin/sh\n"
+           "set -eu\n"
+           "out=\"\"\n"
+           "prev=\"\"\n"
+           "for a in \"$@\"; do\n"
+           "  if [ \"$prev\" = \"-o\" ]; then out=\"$a\"; prev=\"\"; continue; fi\n"
+           "  prev=\"$a\"\n"
+           "done\n"
+           "test -n \"$out\"\n"
+           "cc \"$@\" \"-Wl,-Map=${out}.map\"\n"
+           "test -s \"${out}.map\"\n"))
+    (write-file txt-exit42-sidecar-cc
+      (cat "#!/bin/sh\n"
+           "set -eu\n"
+           "out=\"\"\n"
+           "while [ \"$#\" -gt 0 ]; do\n"
+           "  if [ \"$1\" = \"-o\" ]; then shift; out=\"$1\"; break; fi\n"
+           "  shift\n"
+           "done\n"
+           "printf 'exit 42\\n' > \"$out\"\n"
+           "printf 'SIDECAR_MAP\\n' > \"${out}.map\"\n"
+           "chmod 700 \"$out\"\n"))
+    (write-file err-sidecar-cc
+      (cat "#!/bin/sh\n"
+           "set -eu\n"
+           "out=\"\"\n"
+           "while [ \"$#\" -gt 0 ]; do\n"
+           "  if [ \"$1\" = \"-o\" ]; then shift; out=\"$1\"; break; fi\n"
+           "  shift\n"
+           "done\n"
+           "printf \"#!/bin/sh\\nprintf 'ERR sidecar exited before READY\\\\n'\\nexit 1\\n\" > \"$out\"\n"
+           "printf 'SIDECAR_MAP\\n' > \"${out}.map\"\n"
+           "chmod 700 \"$out\"\n"))
+    (write-file copy-cc
+      (cat "#!/bin/sh\n"
+           "set -eu\n"
+           "out=\"\"\n"
+           "while [ \"$#\" -gt 0 ]; do\n"
+           "  if [ \"$1\" = \"-o\" ]; then shift; out=\"$1\"; break; fi\n"
+           "  shift\n"
+           "done\n"
+           "cp -- \"$HELPER_SRC\" \"$out\"\n"
+           "chmod 700 \"$out\"\n"
+           "if [ -n \"${EXEC_MARKER:-}\" ]; then\n"
+           "  printf '%s %s %s\\n' \"$$\" \"$PPID\" \"${out%/*}\" > \"${EXEC_MARKER}.tmp\"\n"
+           "  mv -f \"${EXEC_MARKER}.tmp\" \"$EXEC_MARKER\"\n"
+           "fi\n"
+           "if [ -n \"${EXEC_RELEASE:-}\" ]; then IFS= read -r _go < \"$EXEC_RELEASE\" || true; fi\n"))
+    (write-file sigdfl-probe
+      (cat "#!/usr/bin/env bash\n"
+           "set -eu\n"
+           "ign=$(awk '/^SigIgn:/{print $2}' /proc/self/status)\n"
+           "test $(( 0x$ign & 0x4003 )) -eq 0\n"
+           "printf '{\"meta\":{\"max_fused_rows\":64,\"H\":5120,\"kv_blocks\":2048},\"cells\":[{\"B\":1,\"sched\":1,\"times_ns\":[100000,110000,105000]}]}\\n'\n"))
+    (write-file solo-child-probe
+      (cat "#!/usr/bin/env bash\n"
+           "set -eu\n"
+           "get_ppid() {\n"
+           "  local line rest\n"
+           "  IFS= read -r line < \"$1\" 2>/dev/null || return 1\n"
+           "  rest=${line##*') '}\n"
+           "  rest=${rest#* }\n"
+           "  printf '%s\\n' \"${rest%% *}\"\n"
+           "}\n"
+           "hp=\"$PPID\"\n"
+           "rp=$(get_ppid \"/proc/$hp/stat\")\n"
+           "test -n \"$rp\"\n"
+           "for p in /proc/[0-9]*; do\n"
+           "  pid=${p#/proc/}\n"
+           "  IFS= read -r line < \"$p/stat\" 2>/dev/null || continue\n"
+           "  rest=${line##*') '}\n"
+           "  rest=${rest#* }\n"
+           "  pp=${rest%% *}\n"
+           "  if [ \"$pp\" = \"$hp\" ] && [ \"$pid\" != \"$$\" ]; then\n"
+           "    echo \"extra helper child: pid=$pid ppid=$hp\" >&2\n"
+           "    exit 1\n"
+           "  fi\n"
+           "  if [ \"$pp\" = \"$rp\" ] && [ \"$pid\" != \"$hp\" ]; then\n"
+           "    echo \"extra runner child: pid=$pid ppid=$rp\" >&2\n"
+           "    exit 1\n"
+           "  fi\n"
+           "done\n"
+           "printf '{\"meta\":{\"max_fused_rows\":64,\"H\":5120,\"kv_blocks\":2048},\"cells\":[{\"B\":1,\"sched\":1,\"times_ns\":[100000,110000,105000]}]}\\n'\n"))
+    (write-file nohup-probe
+      (cat "#!/usr/bin/env bash\n"
+           "set -eu\n"
+           "ign=$(awk '/^SigIgn:/{print $2}' /proc/self/status)\n"
+           "test $(( 0x$ign & 0x0001 )) -ne 0\n"
+           "test $(( 0x$ign & 0x4002 )) -eq 0\n"
+           "printf '%s\\n' \"$$\" > \"$NOHUP_READY\"\n"
+           "i=0\n"
+           "while [ ! -s \"$NOHUP_SENT\" ] && [ \"$i\" -lt 400 ]; do sleep 0.01; i=$((i+1)); done\n"
+           "test -s \"$NOHUP_SENT\"\n"
+           "printf '{\"meta\":{\"max_fused_rows\":64,\"H\":5120,\"kv_blocks\":2048},\"cells\":[{\"B\":1,\"sched\":1,\"times_ns\":[100000,110000,105000]}]}\\n'\n"))
+    (tool! (list "chmod" "700" fake-alien fork-alien fail-alien sleep-alien stub-alien fail-cc noexec-cc bad-elf-cc txt-exit42-cc elf-no-nul-cc err-helper-cc shebang-err-cc map-cc txt-exit42-sidecar-cc err-sidecar-cc copy-cc sigdfl-probe solo-child-probe nohup-probe))
+    ;; Sol R7 M1 positive control: verify subreaper_run catches an adopted background child!
+    (let ((rspos (run-cmd (ctx-repo c) nil
+                          (list (ctx-subreaper-bin c) "/bin/sh" "-c" "( sleep 0.05 ) & exit 7"))))
+      (chk (and (fx= (at rspos 0) 99) (fx>= (string-find (at rspos 1) "SUBREAPER_RC=7 ADOPTED=1" 0) 0))
+           (cat "subreaper positive control must detect ADOPTED=1, got rc=" (str (at rspos 0)) " out=" (at rspos 1))))
+    ;; Opus L2 + R6 + R7 + R8: Failed compile, failed link, non-executable output, garbage-ELF,
+    ;; no-shebang text, ELF-magic-no-NUL, and malformed ERR-before-READY helpers must all leave
+    ;; 0 leaked alien_calib_* dirs AND 0 adopted/orphaned children in caller's subreaper!
+    (check-failed-build-cleanup c mc-dir fail-alien nil "compile" "failed to compile calibrate_ar_cutoff_ffi.aln" "simulated compile failure" common-args)
+    (check-failed-build-cleanup c mc-dir stub-alien fail-cc "link" "failed to link calibrate_ar_cutoff_ffi probe" "simulated link failure" common-args)
+    (check-failed-build-cleanup c mc-dir stub-alien noexec-cc "noexec" "failed effective X_OK check" "failed effective X_OK check" common-args)
+    (check-exec-fail-fixture-cleanup c mc-dir stub-alien bad-elf-cc "bad_elf" "ERROR:" common-args)
+    (check-exec-fail-fixture-cleanup c mc-dir stub-alien txt-exit42-cc "txt_exit42" "ERROR:" common-args)
+    (check-exec-fail-fixture-cleanup c mc-dir stub-alien elf-no-nul-cc "elf_no_nul" "ERROR:" common-args)
+    (check-exec-fail-fixture-cleanup c mc-dir stub-alien err-helper-cc "err_before_ready" "ERROR: fixture exited before READY" common-args)
+    (check-exec-fail-fixture-cleanup c mc-dir stub-alien shebang-err-cc "shebang_err" "ERROR: shebang exited before READY" common-args)
+    ;; Sol R8 M1: Linker sidecar files (probe.map) on BOTH failed calibrations (non-READY) AND
+    ;; real GCC -Wl,-Map successful calibration (READY) must leave 0 leaked alien_calib_* dirs & 0 adopted children!
+    (check-exec-fail-fixture-cleanup c mc-dir stub-alien txt-exit42-sidecar-cc "txt_exit42_sidecar" "ERROR:" common-args)
+    (check-exec-fail-fixture-cleanup c mc-dir stub-alien err-sidecar-cc "err_sidecar" "ERROR: sidecar exited before READY" common-args)
+    (let ((td-map (cat mc-dir "/td_linker_map"))
+          (out-map (cat mc-dir "/out_linker_map.json")))
+      (tool! (list "mkdir" "-p" td-map))
+      (let ((rmap (run-cmd (ctx-repo c)
+                           (env-set "ALIEN_ROOT" (ctx-repo c)
+                             (env-set "CC" map-cc
+                               (env-set "ALIEN_CALIBRATE_HELPER_BIN" nil
+                                 (env-set "ALIEN_CALIBRATE_PROBE_BIN" nil
+                                   (env-set "TMPDIR" td-map nil)))))
+                           (fast-args-with-elf c out-map))))
+        (chk (fx= (at rmap 0) 0)
+             (cat "real GCC -Wl,-Map sidecar on-demand calibration exited 0, rc=" (str (at rmap 0)) " err=" (at rmap 2)))
+        (chk (eq (car (j/decode (read-file out-map))) 'ok) "real GCC -Wl,-Map sidecar run published valid JSON")
+        (chk (no-leaked-privdirs-p td-map) "real GCC -Wl,-Map sidecar run left 0 leaked alien_calib_* dirs")))
+    (let ((td-sc-ok (cat mc-dir "/td_sidecar_ok"))
+          (out-sc-ok (cat mc-dir "/out_sidecar_ok.json"))
+          (copy-sidecar-cc (cat mc-dir "/copy_sidecar_cc.sh")))
+      (tool! (list "mkdir" "-p" td-sc-ok))
+      (write-file copy-sidecar-cc
+        (cat "#!/bin/sh\n"
+             "set -eu\n"
+             "out=\"\"\n"
+             "while [ \"$#\" -gt 0 ]; do\n"
+             "  if [ \"$1\" = \"-o\" ]; then shift; out=\"$1\"; break; fi\n"
+             "  shift\n"
+             "done\n"
+             "cp -- \"$HELPER_SRC\" \"$out\"\n"
+             "printf 'SIDECAR_MAP\\n' > \"${out}.map\"\n"
+             "chmod 700 \"$out\"\n"))
+      (tool! (list "chmod" "700" copy-sidecar-cc))
+      (let ((rscok (run-cmd (ctx-repo c)
+                            (env-set "ALIEN_ROOT" (ctx-repo c)
+                              (env-set "ALIEN" stub-alien
+                                (env-set "CC" copy-sidecar-cc
+                                  (env-set "HELPER_SRC" (ctx-helper-bin c)
+                                    (env-set "ALIEN_CALIBRATE_HELPER_BIN" nil
+                                      (env-set "ALIEN_CALIBRATE_PROBE_BIN" solo-child-probe
+                                        (env-set "TMPDIR" td-sc-ok nil)))))))
+                            (cons (ctx-subreaper-bin c) (fast-args-with-elf c out-sc-ok)))))
+        (chk (and (fx= (at rscok 0) 0) (fx>= (string-find (at rscok 1) "SUBREAPER_RC=0 ADOPTED=0" 0) 0))
+             (cat "sidecar READY calibration exited 0 with 0 adopted & 0 extra children, rc=" (str (at rscok 0))
+                  " out=" (at rscok 1) " err=" (at rscok 2)))
+        (chk (eq (car (j/decode (read-file out-sc-ok))) 'ok) "sidecar READY run published valid JSON")
+        (chk (no-leaked-privdirs-p td-sc-ok) "sidecar READY run left 0 leaked alien_calib_* dirs")))
+    (check-exec-fail-cancel-case c mc-dir stub-alien bad-elf-cc "bad_elf" "TERM" common-args)
+    (check-exec-fail-cancel-case c mc-dir stub-alien bad-elf-cc "bad_elf" "KILL" common-args)
+    (check-exec-fail-cancel-case c mc-dir stub-alien txt-exit42-cc "txt_exit42" "TERM" common-args)
+    (check-exec-fail-cancel-case c mc-dir stub-alien txt-exit42-cc "txt_exit42" "KILL" common-args)
+    (check-exec-fail-cancel-case c mc-dir stub-alien txt-exit42-cc "txt_exit42" "PGRP_TERM" common-args)
+    (check-exec-fail-cancel-case c mc-dir stub-alien txt-exit42-cc "txt_exit42" "PGRP_INT" common-args)
+    (check-exec-fail-cancel-case c mc-dir stub-alien txt-exit42-cc "txt_exit42" "PGRP_HUP" common-args)
+    ;; Deterministic mid-compile matrix: direct TERM, direct INT, direct KILL, timeout TERM, pgrp INT
+    (check-mid-compile-case c mc-dir fake-alien "direct-TERM" "direct" "TERM" common-args)
+    (check-mid-compile-case c mc-dir fake-alien "direct-INT" "direct" "INT" common-args)
+    (check-mid-compile-case c mc-dir fake-alien "direct-KILL" "direct" "KILL" common-args)
+    (check-mid-compile-case c mc-dir fake-alien "timeout-TERM" "timeout" "TERM" common-args)
+    (check-mid-compile-case c mc-dir fake-alien "pgrp-INT" "pgrp" "INT" common-args)
+    ;; Sol M1 + Opus L1 + R6: Compile/link fork-gap, mkdir guard, and exec-gap (TERM/INT/HUP) signal cleanup!
+    (check-fork-gap-case c mc-dir fork-alien nil "compile" "TERM" common-args)
+    (check-fork-gap-case c mc-dir fork-alien nil "compile" "INT" common-args)
+    (check-fork-gap-case c mc-dir stub-alien fork-alien "link" "TERM" common-args)
+    (check-mkdir-guard-case c mc-dir sleep-alien "TERM" common-args)
+    (check-exec-gap-case c mc-dir stub-alien copy-cc "TERM" common-args)
+    (check-exec-gap-case c mc-dir stub-alien copy-cc "INT" common-args)
+    (check-exec-gap-case c mc-dir stub-alien copy-cc "HUP" common-args)
+    ;; Verify normal on-demand --exec-server --cleanup-self restores SIG_DFL for TERM/INT/HUP (0x4003) on child probes!
+    (let ((td-sd (cat mc-dir "/td_sigdfl"))
+          (out-sd (cat mc-dir "/out_sigdfl.json")))
+      (tool! (list "mkdir" "-p" td-sd))
+      (let ((rsd (run-cmd (ctx-repo c)
+                          (env-set "ALIEN_ROOT" (ctx-repo c)
+                            (env-set "ALIEN" stub-alien
+                              (env-set "CC" copy-cc
+                                (env-set "HELPER_SRC" (ctx-helper-bin c)
+                                  (env-set "ALIEN_CALIBRATE_HELPER_BIN" nil
+                                    (env-set "ALIEN_CALIBRATE_PROBE_BIN" sigdfl-probe
+                                      (env-set "TMPDIR" td-sd nil)))))))
+                          (cons (ctx-subreaper-bin c) (fast-args-with-elf c out-sd)))))
+        (chk (and (fx= (at rsd 0) 0) (fx>= (string-find (at rsd 1) "SUBREAPER_RC=0 ADOPTED=0" 0) 0))
+             (cat "on-demand SIG_DFL + subreaper 0 adopted, rc=" (str (at rsd 0)) " out=" (at rsd 1) " err=" (at rsd 2)))
+        (chk (no-leaked-privdirs-p td-sd) "on-demand SIG_DFL check left 0 alien_calib_* dirs")))
+    ;; Opus R7 L1 (a): Run good on-demand helper under strace kill:delay_enter=250000 requiring exit 0 & 0 leaks.
+    (let ((td-kd (cat mc-dir "/td_kill_delay"))
+          (out-kd (cat mc-dir "/out_kill_delay.json")))
+      (tool! (list "mkdir" "-p" td-kd))
+      (let ((rkd (run-cmd (ctx-repo c)
+                          (env-set "ALIEN_ROOT" (ctx-repo c)
+                            (env-set "ALIEN" stub-alien
+                              (env-set "CC" copy-cc
+                                (env-set "HELPER_SRC" (ctx-helper-bin c)
+                                  (env-set "ALIEN_CALIBRATE_HELPER_BIN" nil
+                                    (env-set "ALIEN_CALIBRATE_PROBE_BIN" solo-child-probe
+                                      (env-set "TMPDIR" td-kd nil)))))))
+                          (append (list "strace" "--quiet=all" "-f" "-I4" "-o" "/dev/null"
+                                        "-e" "inject=kill:delay_enter=250000")
+                                  (fast-args-with-elf c out-kd)))))
+        (chk (fx= (at rkd 0) 0)
+             (cat "good on-demand helper under strace kill:delay_enter=250000 exited 0, rc=" (str (at rkd 0)) " err=" (at rkd 2)))
+        (chk (eq (car (j/decode (read-file out-kd))) 'ok) "kill-delay on-demand run published valid JSON")
+        (chk (no-leaked-privdirs-p td-kd) "kill-delay on-demand run left 0 alien_calib_* dirs")))
+    ;; Opus R7 L1 (b): Probe verifies $PPID (helper) AND PPID($PPID) (runner) have NO other child (live or zombie).
+    (let ((td-sc (cat mc-dir "/td_solo_child"))
+          (out-sc (cat mc-dir "/out_solo_child.json")))
+      (tool! (list "mkdir" "-p" td-sc))
+      (let ((rsc (run-cmd (ctx-repo c)
+                          (env-set "ALIEN_ROOT" (ctx-repo c)
+                            (env-set "ALIEN" stub-alien
+                              (env-set "CC" copy-cc
+                                (env-set "HELPER_SRC" (ctx-helper-bin c)
+                                  (env-set "ALIEN_CALIBRATE_HELPER_BIN" nil
+                                    (env-set "ALIEN_CALIBRATE_PROBE_BIN" solo-child-probe
+                                      (env-set "TMPDIR" td-sc nil)))))))
+                          (cons (ctx-subreaper-bin c) (fast-args-with-elf c out-sc)))))
+        (chk (and (fx= (at rsc 0) 0) (fx>= (string-find (at rsc 1) "SUBREAPER_RC=0 ADOPTED=0" 0) 0))
+             (cat "solo-child probe verified no extra helper/runner child & 0 adopted, rc=" (str (at rsc 0))
+                  " out=" (at rsc 1) " err=" (at rsc 2)))
+        (chk (eq (car (j/decode (read-file out-sc))) 'ok) "solo-child on-demand run published valid JSON")
+        (chk (no-leaked-privdirs-p td-sc) "solo-child on-demand run left 0 alien_calib_* dirs")))
+    ;; Opus R5 M1: Verify nohup / inherited SIGHUP=SIG_IGN preserves SIGHUP ignore across on-demand exec-server!
+    (check-nohup-ondemand-case c mc-dir stub-alien copy-cc nohup-probe)
+    ;; Opus R8 L3: Verify caller ignoring SIGCHLD (`trap '' CHLD`) succeeds with rc=0, 0 leaks, and 0 adopted
+    ;; children on BOTH prebuilt and on-demand helpers!
+    (check-ign-chld-case c mc-dir stub-alien copy-cc)
+    ;; Real build/alien mid-compile SIGTERM and SIGINT: wait for alien_calib_* to appear, then signal!
+    (check-real-mid-compile-case c mc-dir slow-gc-probe "TERM" common-args)
+    (check-real-mid-compile-case c mc-dir slow-gc-probe "INT" common-args)
+    t))
+
+;; R6 + R7 + R8: Verify malformed helper exec failures (garbage ELF, no-shebang text exit 42,
+;; ELF-magic-no-NUL, ERR-before-READY, and shebang ERR) all exit 1 with diagnostic, leave 0 leaked
+;; alien_calib_* dirs, AND adopt 0 orphaned children in caller's PR_SET_CHILD_SUBREAPER (bash & dash).
+(def- check-exec-fail-fixture-cleanup ((c Ctx) (mc-dir str) (stub-alien str) (cc-fixture str)
+                                       (tag str) (expect-err str) (common-args StrList)) -> bool (!fs !fs-ro !exec !try)
+  (let ((td (cat mc-dir "/td_" tag)))
+    (tool! (list "mkdir" "-p" td))
+    (let ((r (run-cmd (ctx-repo c)
+                      (env-set "ALIEN_ROOT" (ctx-repo c)
+                        (env-set "ALIEN" stub-alien
+                          (env-set "CC" cc-fixture
+                            (env-set "ALIEN_CALIBRATE_HELPER_BIN" nil
+                              (env-set "TMPDIR" td nil)))))
+                      (cons (ctx-subreaper-bin c) common-args))))
+      (chk (and (fx= (at r 0) 0)
+                (fx>= (string-find (at r 1) "SUBREAPER_RC=1 ADOPTED=0" 0) 0)
+                (fx>= (string-find (at r 2) expect-err 0) 0))
+           (cat "exec-fail (" tag ") exited 1 with 0 adopted children and expected diagnostic, subreaper_rc="
+                (str (at r 0)) " out=" (at r 1) " err=" (at r 2)))
+      (chk (no-leaked-privdirs-p td) (cat "exec-fail (" tag ") left 0 leaked alien_calib_* dirs"))
+      t)))
+
+;; Shared pure-bash /proc inspection & diagnostic helpers for deterministic cancellation observers.
+(def- handoff-bash-helpers () -> str
+  (cat
+    "read_stat_pgrp() {\n"
+    "  local line rest\n"
+    "  IFS= read -r line < \"/proc/$1/stat\" 2>/dev/null || return 1\n"
+    "  rest=${line##*') '}\n"
+    "  _st=${rest%% *}; rest=${rest#* }\n"
+    "  _ppid=${rest%% *}; rest=${rest#* }\n"
+    "  _pgrp=${rest%% *}\n"
+    "  test -n \"$_ppid\" && test -n \"$_pgrp\"\n"
+    "}\n"
+    "read_status_fields() {\n"
+    "  local k v\n"
+    "  _state=\"\"; _tracer=\"\"; _ign=\"\"\n"
+    "  while IFS=: read -r k v; do\n"
+    "    case \"$k\" in\n"
+    "      State) _state=${v//[[:space:]]/} ;;\n"
+    "      TracerPid) _tracer=${v//[[:space:]]/} ;;\n"
+    "      SigIgn) _ign=${v//[[:space:]]/} ;;\n"
+    "    esac\n"
+    "  done < \"/proc/$1/status\" 2>/dev/null || return 1\n"
+    "  test -n \"$_state\" && test -n \"$_tracer\"\n"
+    "}\n"
+    "fail_diag() {\n"
+    "  printf '%s\\n' \"$1\" >&2\n"
+    "  exit 1\n"
+    "}\n"))
+
+;; Prefix sibling `strace -p` observers with `unshare -r` when Yama ptrace_scope restricts non-descendant attach.
+(def- ptrace-attach-prefix () -> StrList !exec
+  (let* ((r (sh/exec-cmd (list "cat" "/proc/sys/kernel/yama/ptrace_scope") ""))
+         (s (if (fx= (at r 0) 0) (at r 1) "")))
+    (if (and (or (equal s "1\n") (equal s "1") (equal s "2\n") (equal s "2"))
+             (fx= (at (sh/exec-cmd (list "unshare" "-r" "true") "") 0) 0))
+      (list "unshare" "-r")
+      nil)))
+
+;; Deterministic failed-exec + runner/pgrp cancellation at handoff (closed-pipe SIGPIPE during ENOEXEC
+;; and shell-text ENOEXEC fallback under both bash and dash): holds stub CC on a FIFO barrier while
+;; verifying live supervisor/runner hierarchy and attaching strace to pause execve("$cdir/probe"),
+;; asserts signal delivery to live target/pgrp, and separates handoff errors from cleanup leaks.
+(def- check-exec-fail-cancel-case ((c Ctx) (mc-dir str) (stub-alien str) (cc-fixture str)
+                                   (tag str) (sig str) (common-args StrList)) -> bool (!fs !fs-ro !exec !try)
+  (let* ((td (cat mc-dir "/td_efcancel_" tag "_" sig))
+         (mk (cat mc-dir "/mk_efcancel_" tag "_" sig))
+         (rel (cat mc-dir "/rel_efcancel_" tag "_" sig ".fifo"))
+         (slog (cat mc-dir "/slog_efcancel_" tag "_" sig))
+         (script
+           (cat "set -eu\n"
+                "sig=\"$1\"; mk=\"$2\"; rel=\"$3\"; slog=\"$4\"; shift 4\n"
+                "rpid=\"\"; spid=\"\"; sup=\"\"; ccpid=\"\"; cdir=\"\"; fd4=0; ok=0\n"
+                "cleanup_obs() {\n"
+                "  if [ \"$fd4\" -eq 1 ]; then exec 4>&-; fd4=0; fi\n"
+                "  if [ -n \"$spid\" ]; then\n"
+                "    kill -TERM \"$spid\" 2>/dev/null || true\n"
+                "    wait \"$spid\" 2>/dev/null || true\n"
+                "    spid=\"\"\n"
+                "  fi\n"
+                "  if [ \"$ok\" -eq 0 ]; then\n"
+                "    if [ -n \"$ccpid\" ]; then kill -KILL \"$ccpid\" 2>/dev/null || true; fi\n"
+                "    if [ -n \"$sup\" ]; then kill -KILL \"$sup\" 2>/dev/null || true; fi\n"
+                "    if [ -n \"$rpid\" ]; then\n"
+                "      kill -KILL -- \"-$rpid\" \"$rpid\" 2>/dev/null || true\n"
+                "      wait \"$rpid\" 2>/dev/null || true\n"
+                "    fi\n"
+                "  fi\n"
+                "}\n"
+                "trap cleanup_obs EXIT\n"
+                (handoff-bash-helpers)
+                "set -m; \"$@\" >/dev/null 2>&1 & rpid=$!; set +m\n"
+                "exec 4<>\"$rel\"; fd4=1\n"
+                "i=0\n"
+                "while [ ! -s \"$mk\" ] && [ \"$i\" -lt 2000 ]; do\n"
+                "  if ! kill -0 \"$rpid\" 2>/dev/null; then fail_diag 'handoff not observed: runner exited before CC marker'; fi\n"
+                "  sleep 0.01; i=$((i+1))\n"
+                "done\n"
+                "if [ ! -s \"$mk\" ]; then fail_diag 'handoff not observed: timed out waiting for CC marker'; fi\n"
+                "IFS=' ' read -r ccpid sup cdir < \"$mk\"\n"
+                "if [ -z \"$ccpid\" ] || [ -z \"$sup\" ] || [ -z \"$cdir\" ] || [ ! -d \"$cdir\" ] || [ ! -d \"$cdir/t\" ]; then\n"
+                "  fail_diag \"handoff not observed: invalid CC marker or missing build dir (cc=$ccpid sup=$sup dir=$cdir)\"\n"
+                "fi\n"
+                "if ! read_stat_pgrp \"$sup\"; then fail_diag \"handoff not observed: supervisor pid=$sup missing in /proc\"; fi\n"
+                "sup_ppid=$_ppid; sup_pgrp=$_pgrp\n"
+                "if ! read_stat_pgrp \"$rpid\"; then fail_diag \"handoff not observed: runner pid=$rpid missing in /proc\"; fi\n"
+                "rpid_pgrp=$_pgrp\n"
+                "if [ \"$sup_ppid\" != \"$rpid\" ] || [ \"$sup_pgrp\" != \"$rpid\" ] || [ \"$rpid_pgrp\" != \"$rpid\" ]; then\n"
+                "  fail_diag \"handoff not observed: unexpected pgrp/parent (rpid=$rpid rpid_pgrp=$rpid_pgrp sup=$sup sup_ppid=$sup_ppid sup_pgrp=$sup_pgrp)\"\n"
+                "fi\n"
+                "if ! kill -0 \"$sup\" 2>/dev/null || ! kill -0 \"$rpid\" 2>/dev/null; then\n"
+                "  fail_diag 'handoff not observed: supervisor or runner not live at CC barrier'\n"
+                "fi\n"
+                "strace --quiet=all -s 4096 -p \"$sup\" -e signal=none -e trace=execve -e inject=execve:delay_enter=10000000 -o \"$slog\" 2>/dev/null &\n"
+                "spid=$!\n"
+                "i=0; attached=0\n"
+                "while [ \"$i\" -lt 1000 ]; do\n"
+                "  if ! kill -0 \"$sup\" 2>/dev/null || ! kill -0 \"$spid\" 2>/dev/null; then\n"
+                "    fail_diag 'handoff not observed: supervisor or strace exited during attach'\n"
+                "  fi\n"
+                "  if read_status_fields \"$sup\" && [ \"$_tracer\" = \"$spid\" ]; then attached=1; break; fi\n"
+                "  sleep 0.005; i=$((i+1))\n"
+                "done\n"
+                "if [ \"$attached\" -ne 1 ]; then fail_diag \"handoff not observed: timed out waiting for strace attach (sup=$sup)\"; fi\n"
+                "printf 'GO\\n' >&4\n"
+                "want=\"execve(\\\"$cdir/probe\\\"\"\n"
+                "i=0; hit=0\n"
+                "while [ \"$i\" -lt 2000 ]; do\n"
+                "  if ! kill -0 \"$sup\" 2>/dev/null; then fail_diag 'handoff not observed: supervisor exited before execve handoff'; fi\n"
+                "  if ! kill -0 \"$rpid\" 2>/dev/null; then fail_diag 'handoff not observed: runner exited before execve handoff'; fi\n"
+                "  if [ -s \"$slog\" ] && read_status_fields \"$sup\"; then\n"
+                "    case \"$_state\" in\n"
+                "      t*)\n"
+                "        slog_txt=$(<\"$slog\")\n"
+                "        case \"$slog_txt\" in\n"
+                "          *\"$want\"*)\n"
+                "            if [ -e \"$cdir/t\" ]; then fail_diag 'handoff not observed: compile scratch dir still present at execve'; fi\n"
+                "            if [ -z \"$_ign\" ] || [ $(( 0x$_ign & 0x4003 )) -ne $(( 0x4003 )) ]; then\n"
+                "              fail_diag \"handoff not observed: supervisor missing TERM/INT/HUP ignore at execve (ign=${_ign:-unset})\"\n"
+                "            fi\n"
+                "            hit=1; break\n"
+                "            ;;\n"
+                "        esac\n"
+                "        ;;\n"
+                "    esac\n"
+                "  fi\n"
+                "  sleep 0.005; i=$((i+1))\n"
+                "done\n"
+                "if [ \"$hit\" -ne 1 ]; then\n"
+                "  fail_diag \"handoff not observed: timed out waiting for execve stop (state=${_state:-unset} ign=${_ign:-unset})\"\n"
+                "fi\n"
+                "if [ ! -d \"$cdir\" ]; then fail_diag \"handoff not observed: build dir disappeared before signal ($cdir)\"; fi\n"
+                "case \"$sig\" in\n"
+                "  PGRP_*)\n"
+                "    real_sig=${sig#PGRP_}\n"
+                "    if ! kill -\"$real_sig\" -- \"-$rpid\" 2>/dev/null; then\n"
+                "      fail_diag \"handoff not observed: pgrp signal -$real_sig to -$rpid failed\"\n"
+                "    fi\n"
+                "    ;;\n"
+                "  *)\n"
+                "    if ! kill -\"$sig\" \"$rpid\" 2>/dev/null; then\n"
+                "      fail_diag \"handoff not observed: signal -$sig to rpid=$rpid failed\"\n"
+                "    fi\n"
+                "    ;;\n"
+                "esac\n"
+                "wait \"$rpid\" 2>/dev/null || true\n"
+                "kill -TERM \"$spid\" 2>/dev/null || true\n"
+                "wait \"$spid\" 2>/dev/null || true\n"
+                "spid=\"\"\n"
+                "if [ \"$fd4\" -eq 1 ]; then exec 4>&-; fd4=0; fi\n"
+                "i=0; while kill -0 \"$sup\" 2>/dev/null && [ \"$i\" -lt 200 ]; do sleep 0.02; i=$((i+1)); done\n"
+                "if kill -0 \"$sup\" 2>/dev/null; then fail_diag \"orphan leaked: supervisor pid=$sup still alive after $sig\"; fi\n"
+                "i=0; while [ -e \"$cdir\" ] && [ \"$i\" -lt 150 ]; do sleep 0.02; i=$((i+1)); done\n"
+                "if [ -e \"$cdir\" ]; then fail_diag \"cleanup leaked: $cdir still exists after $sig\"; fi\n"
+                "ok=1\n")))
+    (tool! (list "mkdir" "-p" td))
+    (tool! (list "mkfifo" rel))
+    (let ((r (run-cmd (ctx-repo c)
+                      (env-set "ALIEN_ROOT" (ctx-repo c)
+                        (env-set "ALIEN" stub-alien
+                          (env-set "CC" cc-fixture
+                            (env-set "ALIEN_CALIBRATE_HELPER_BIN" nil
+                              (env-set "EXEC_MARKER" mk
+                                (env-set "EXEC_RELEASE" rel
+                                  (env-set "TMPDIR" td nil)))))))
+                      (append (ptrace-attach-prefix)
+                              (append (list "bash" "-c" script "bash" sig mk rel slog) common-args)))))
+      (chk (fx= (at r 0) 0)
+           (cat "exec-fail cancel (" tag " " sig ") failed (rc=" (str (at r 0)) "): " (at r 2)))
+      (chk (no-leaked-privdirs-p td)
+           (cat "exec-fail cancel (" tag " " sig ") cleanup leaked alien_calib_* dir in " td))
+      t)))
+
+;; Opus R5 M1: Verify nohup (inherited SIGHUP=SIG_IGN) survives pgrp+probe SIGHUP during on-demand calibration,
+;; exits 0, writes valid report JSON, and leaves 0 leaked alien_calib_* dirs.
+(def- check-nohup-ondemand-case ((c Ctx) (mc-dir str) (stub-alien str) (copy-cc str)
+                                 (nohup-probe str)) -> bool (!fs !fs-ro !exec !try)
+  (let* ((td (cat mc-dir "/td_nohup"))
+         (out-nh (cat mc-dir "/out_nohup.json"))
+         (rdy (cat mc-dir "/nohup_ready"))
+         (snt (cat mc-dir "/nohup_sent"))
+         (script
+           (cat "set -eu; rdy=\"$1\"; snt=\"$2\"; shift 2; "
+                "set -m; nohup \"$@\" </dev/null >/dev/null 2>&1 & rpid=$!; set +m; "
+                "i=0; while [ ! -s \"$rdy\" ] && [ \"$i\" -lt 1000 ]; do sleep 0.01; i=$((i+1)); done; "
+                "if [ ! -s \"$rdy\" ]; then wait \"$rpid\" 2>/dev/null || true; exit 1; fi; "
+                "read -r ppid < \"$rdy\"; "
+                "kill -HUP -- \"-$rpid\" 2>/dev/null || true; "
+                "kill -HUP \"$ppid\" 2>/dev/null || true; "
+                "sleep 0.05; "
+                "printf '1\\n' > \"$snt\"; "
+                "wait \"$rpid\"")))
+    (tool! (list "mkdir" "-p" td))
+    (let ((r (run-cmd (ctx-repo c)
+                      (env-set "ALIEN_ROOT" (ctx-repo c)
+                        (env-set "ALIEN" stub-alien
+                          (env-set "CC" copy-cc
+                            (env-set "HELPER_SRC" (ctx-helper-bin c)
+                              (env-set "ALIEN_CALIBRATE_HELPER_BIN" nil
+                                (env-set "ALIEN_CALIBRATE_PROBE_BIN" nohup-probe
+                                  (env-set "NOHUP_READY" rdy
+                                    (env-set "NOHUP_SENT" snt
+                                      (env-set "TMPDIR" td nil)))))))))
+                      (append (list "bash" "-c" script "bash" rdy snt) (fast-args-with-elf c out-nh)))))
+      (chk (fx= (at r 0) 0) (cat "nohup on-demand run survived pgrp+probe SIGHUP with exit 0, err=" (at r 2)))
+      (chk (eq (car (j/decode (read-file out-nh))) 'ok) "nohup on-demand run wrote valid report JSON")
+      (chk (no-leaked-privdirs-p td) "nohup on-demand run left 0 leaked alien_calib_* dirs")
+      t)))
+
+;; Opus R8 L3: Verify caller with ignored SIGCHLD (`trap '' CHLD`) succeeds with rc=0, valid JSON,
+;; 0 adopted children, and 0 leaked alien_calib_* dirs on BOTH prebuilt and on-demand helpers.
+(def- check-ign-chld-case ((c Ctx) (mc-dir str) (stub-alien str) (copy-cc str)) -> bool (!fs !fs-ro !exec !try)
+  (let ((td-pre (cat mc-dir "/td_ign_chld_pre"))
+        (td-od (cat mc-dir "/td_ign_chld_od"))
+        (out-pre (cat mc-dir "/out_ign_chld_pre.json"))
+        (out-od (cat mc-dir "/out_ign_chld_od.json")))
+    (tool! (list "mkdir" "-p" td-pre td-od))
+    (let ((rpre (run-cmd (ctx-repo c)
+                         (env-set "ALIEN_CALIBRATE_PROBE_BIN" nil (env-with-helper c))
+                         (append (list (ctx-subreaper-bin c) "bash" "-c" "set -eu; trap '' CHLD; exec \"$@\"" "bash")
+                                 (fast-args-with-elf c out-pre))))
+          (rod (run-cmd (ctx-repo c)
+                        (env-set "ALIEN_ROOT" (ctx-repo c)
+                          (env-set "ALIEN" stub-alien
+                            (env-set "CC" copy-cc
+                              (env-set "HELPER_SRC" (ctx-helper-bin c)
+                                (env-set "ALIEN_CALIBRATE_HELPER_BIN" nil
+                                  (env-set "ALIEN_CALIBRATE_PROBE_BIN" nil
+                                    (env-set "TMPDIR" td-od nil)))))))
+                        (append (list (ctx-subreaper-bin c) "bash" "-c" "set -eu; trap '' CHLD; exec \"$@\"" "bash")
+                                (fast-args-with-elf c out-od)))))
+      (chk (and (fx= (at rpre 0) 0) (fx>= (string-find (at rpre 1) "SUBREAPER_RC=0 ADOPTED=0" 0) 0))
+           (cat "trap '' CHLD prebuilt helper rc=0 & 0 adopted, rc=" (str (at rpre 0)) " out=" (at rpre 1) " err=" (at rpre 2)))
+      (chk (eq (car (j/decode (read-file out-pre))) 'ok) "trap '' CHLD prebuilt helper published valid JSON")
+      (chk (and (fx= (at rod 0) 0) (fx>= (string-find (at rod 1) "SUBREAPER_RC=0 ADOPTED=0" 0) 0))
+           (cat "trap '' CHLD on-demand helper rc=0 & 0 adopted, rc=" (str (at rod 0)) " out=" (at rod 1) " err=" (at rod 2)))
+      (chk (eq (car (j/decode (read-file out-od))) 'ok) "trap '' CHLD on-demand helper published valid JSON")
+      (chk (no-leaked-privdirs-p td-od) "trap '' CHLD on-demand helper left 0 leaked alien_calib_* dirs")
+      t)))
+
+;; Deterministic mkdir-guard signal test (kills missing trap '' guard around watcher mkdir).
+(def- check-mkdir-guard-case ((c Ctx) (mc-dir str) (sleep-alien str) (sig str)
+                              (common-args StrList)) -> bool (!fs !fs-ro !exec !try)
+  (let* ((td (cat mc-dir "/td_mkdir_" sig))
+         (script
+           (cat "set -eu\n"
+                "sig=\"$1\"; td=\"$2\"; shift 2\n"
+                "sp=\"\"; ok=0\n"
+                "cleanup_obs() {\n"
+                "  if [ \"$ok\" -eq 0 ] && [ -n \"$sp\" ]; then\n"
+                "    kill -KILL -- \"-$sp\" \"$sp\" 2>/dev/null || true\n"
+                "    wait \"$sp\" 2>/dev/null || true\n"
+                "  fi\n"
+                "}\n"
+                "trap cleanup_obs EXIT\n"
+                "fail_diag() { printf '%s\\n' \"$1\" >&2; exit 1; }\n"
+                "set -m; strace --quiet=all -f -I4 -o /dev/null -e inject=mkdir,mkdirat:delay_exit=1500000 \"$@\" >/dev/null 2>&1 & sp=$!; set +m\n"
+                "i=0; found=\"\"\n"
+                "while [ -z \"$found\" ] && [ \"$i\" -lt 2000 ]; do\n"
+                "  for d in \"$td\"/alien_calib_*; do if [ -d \"$d\" ]; then found=\"$d\"; break; fi; done\n"
+                "  if [ -z \"$found\" ]; then\n"
+                "    if ! kill -0 \"$sp\" 2>/dev/null; then fail_diag 'handoff not observed: runner exited before alien_calib_* mkdir'; fi\n"
+                "    sleep 0.005\n"
+                "  fi\n"
+                "  i=$((i+1))\n"
+                "done\n"
+                "if [ -z \"$found\" ]; then fail_diag 'handoff not observed: timed out waiting for alien_calib_* mkdir'; fi\n"
+                "if ! kill -\"$sig\" -- \"-$sp\" 2>/dev/null; then\n"
+                "  fail_diag \"handoff not observed: pgrp signal -$sig to -$sp failed\"\n"
+                "fi\n"
+                "wait \"$sp\" 2>/dev/null || true\n"
+                "i=0; while [ -e \"$found\" ] && [ \"$i\" -lt 150 ]; do sleep 0.02; i=$((i+1)); done\n"
+                "if [ -e \"$found\" ]; then fail_diag \"cleanup leaked: $found still exists after mkdir-guard $sig\"; fi\n"
+                "ok=1\n")))
+    (tool! (list "mkdir" "-p" td))
+    (let ((r (run-cmd (ctx-repo c)
+                      (env-set "ALIEN_ROOT" (ctx-repo c)
+                        (env-set "ALIEN" sleep-alien
+                          (env-set "ALIEN_CALIBRATE_HELPER_BIN" nil
+                            (env-set "TMPDIR" td nil))))
+                      (append (list "bash" "-c" script "bash" sig td) common-args))))
+      (chk (fx= (at r 0) 0) (cat "mkdir-guard " sig " failed (rc=" (str (at r 0)) "): " (at r 2)))
+      (chk (no-leaked-privdirs-p td) (cat "mkdir-guard " sig " cleanup leaked alien_calib_* dir in " td))
+      t)))
+
+;; Opus L2: Verify failed compile / failed link exits 1 with diagnostic AND deletes alien_calib_* (kills missing EXIT trap).
+(def- check-failed-build-cleanup ((c Ctx) (mc-dir str) (alien-bin str) (cc-bin (? str))
+                                  (tag str) (expect-hdr str) (expect-msg str)
+                                  (common-args StrList)) -> bool (!fs !fs-ro !exec !try)
+  (let* ((td (cat mc-dir "/td_fail_" tag))
+         (env0 (env-set "ALIEN_ROOT" (ctx-repo c)
+                 (env-set "ALIEN" alien-bin
+                   (env-set "ALIEN_CALIBRATE_HELPER_BIN" nil
+                     (env-set "TMPDIR" td nil)))))
+         (env (if (null cc-bin) env0 (env-set "CC" cc-bin env0))))
+    (tool! (list "mkdir" "-p" td))
+    (let ((r (run-cmd (ctx-repo c) env common-args)))
+      (chk (and (fx= (at r 0) 1)
+                (fx>= (string-find (at r 2) expect-hdr 0) 0)
+                (fx>= (string-find (at r 2) expect-msg 0) 0))
+           (cat "failed " tag " exited 1 with expected diagnostic, rc=" (str (at r 0)) " err=" (at r 2)))
+      (chk (no-leaked-privdirs-p td) (cat "failed " tag " left 0 leaked alien_calib_* dirs"))
+      t)))
+
+;; Deterministic fork-gap signal test (kills missing defer/arm around compile & link launches).
+(def- check-fork-gap-case ((c Ctx) (mc-dir str) (alien-bin str) (cc-bin (? str)) (stage str) (sig str)
+                           (common-args StrList)) -> bool (!fs !fs-ro !exec !try)
+  (let* ((td (cat mc-dir "/td_fork_" stage "_" sig))
+         (mk (cat mc-dir "/mk_fork_" stage "_" sig))
+         (env0 (env-set "ALIEN_ROOT" (ctx-repo c)
+                 (env-set "ALIEN" alien-bin
+                   (env-set "ALIEN_CALIBRATE_HELPER_BIN" nil
+                     (env-set "MID_MARKER" mk
+                       (env-set "TMPDIR" td nil))))))
+         (env (if (null cc-bin) env0 (env-set "CC" cc-bin env0)))
+         (script
+           (cat "set -eu\n"
+                "sig=\"$1\"; mk=\"$2\"; shift 2\n"
+                "sp=\"\"; p1=\"\"; ok=0\n"
+                "cleanup_obs() {\n"
+                "  if [ \"$ok\" -eq 0 ]; then\n"
+                "    if [ -n \"$p1\" ]; then kill -KILL \"$p1\" 2>/dev/null || true; fi\n"
+                "    if [ -n \"$sp\" ]; then\n"
+                "      kill -KILL -- \"-$sp\" \"$sp\" 2>/dev/null || true\n"
+                "      wait \"$sp\" 2>/dev/null || true\n"
+                "    fi\n"
+                "  fi\n"
+                "}\n"
+                "trap cleanup_obs EXIT\n"
+                (handoff-bash-helpers)
+                "set -m; strace --quiet=all -f -I4 -o /dev/null -e inject=clone,clone3,fork,vfork:delay_exit=400000 \"$@\" >/dev/null 2>&1 & sp=$!; set +m\n"
+                "i=0\n"
+                "while [ ! -s \"$mk\" ] && [ \"$i\" -lt 2000 ]; do\n"
+                "  if ! kill -0 \"$sp\" 2>/dev/null; then fail_diag 'handoff not observed: runner exited before fork-gap marker'; fi\n"
+                "  sleep 0.005; i=$((i+1))\n"
+                "done\n"
+                "if [ ! -s \"$mk\" ]; then fail_diag 'handoff not observed: timed out waiting for fork-gap marker'; fi\n"
+                "IFS=' ' read -r p1 sup cdir < \"$mk\"\n"
+                "if [ -z \"$p1\" ] || [ -z \"$sup\" ] || [ -z \"$cdir\" ] || [ ! -d \"$cdir\" ]; then\n"
+                "  fail_diag \"handoff not observed: malformed fork-gap marker (p1=$p1 sup=$sup dir=$cdir)\"\n"
+                "fi\n"
+                "if ! read_stat_pgrp \"$sup\"; then fail_diag \"handoff not observed: supervisor pid=$sup missing in /proc\"; fi\n"
+                "rpid=$_ppid\n"
+                "if ! kill -\"$sig\" \"$sup\" 2>/dev/null; then fail_diag \"handoff not observed: signal -$sig to sup=$sup failed\"; fi\n"
+                "if ! kill -\"$sig\" \"$rpid\" 2>/dev/null; then fail_diag \"handoff not observed: signal -$sig to rpid=$rpid failed\"; fi\n"
+                "i=0; while kill -0 \"$sup\" 2>/dev/null && [ \"$i\" -lt 200 ]; do sleep 0.02; i=$((i+1)); done\n"
+                "i=0; while kill -0 \"$p1\" 2>/dev/null && [ \"$i\" -lt 50 ]; do sleep 0.02; i=$((i+1)); done\n"
+                "if kill -0 \"$p1\" 2>/dev/null; then\n"
+                "  kill -KILL \"$p1\" 2>/dev/null || true\n"
+                "  wait \"$sp\" 2>/dev/null || true\n"
+                "  fail_diag \"orphan leaked: child pid=$p1 still alive after fork-gap $sig\"\n"
+                "fi\n"
+                "wait \"$sp\" 2>/dev/null || true\n"
+                "i=0; while [ -e \"$cdir\" ] && [ \"$i\" -lt 150 ]; do sleep 0.02; i=$((i+1)); done\n"
+                "if [ -e \"$cdir\" ]; then fail_diag \"cleanup leaked: $cdir still exists after fork-gap $sig\"; fi\n"
+                "ok=1\n")))
+    (tool! (list "mkdir" "-p" td))
+    (let ((r (run-cmd (ctx-repo c) env (append (list "bash" "-c" script "bash" sig mk) common-args))))
+      (chk (fx= (at r 0) 0) (cat "fork-gap (" stage ") " sig " failed (rc=" (str (at r 0)) "): " (at r 2)))
+      (chk (no-leaked-privdirs-p td) (cat "fork-gap (" stage ") " sig " cleanup leaked alien_calib_* dir in " td))
+      t)))
+
+;; Deterministic exec-gap signal test (kills missing trap '' before exec --cleanup-self):
+;; holds copy-cc on a FIFO barrier, attaches strace to pause probe right on c-unlink("$cdir/probe"),
+;; verifies live /proc/$sup/exe == */alien_calib_*/probe and SigIgn & 0x4003 == 0x4003, asserts
+;; signal delivery to live probe and runner, and separates handoff errors from cleanup leaks.
+(def- check-exec-gap-case ((c Ctx) (mc-dir str) (stub-alien str) (copy-cc str) (sig str)
+                           (common-args StrList)) -> bool (!fs !fs-ro !exec !try)
+  (let* ((td (cat mc-dir "/td_exec_" sig))
+         (mk (cat mc-dir "/mk_exec_" sig))
+         (rel (cat mc-dir "/rel_exec_" sig ".fifo"))
+         (slog (cat mc-dir "/slog_exec_" sig))
+         (script
+           (cat "set -eu\n"
+                "sig=\"$1\"; mk=\"$2\"; rel=\"$3\"; slog=\"$4\"; shift 4\n"
+                "rpid=\"\"; spid=\"\"; sup=\"\"; ccpid=\"\"; cdir=\"\"; fd4=0; ok=0\n"
+                "cleanup_obs() {\n"
+                "  if [ \"$fd4\" -eq 1 ]; then exec 4>&-; fd4=0; fi\n"
+                "  if [ -n \"$spid\" ]; then\n"
+                "    kill -TERM \"$spid\" 2>/dev/null || true\n"
+                "    wait \"$spid\" 2>/dev/null || true\n"
+                "    spid=\"\"\n"
+                "  fi\n"
+                "  if [ \"$ok\" -eq 0 ]; then\n"
+                "    if [ -n \"$ccpid\" ]; then kill -KILL \"$ccpid\" 2>/dev/null || true; fi\n"
+                "    if [ -n \"$sup\" ]; then kill -KILL \"$sup\" 2>/dev/null || true; fi\n"
+                "    if [ -n \"$rpid\" ]; then\n"
+                "      kill -KILL -- \"-$rpid\" \"$rpid\" 2>/dev/null || true\n"
+                "      wait \"$rpid\" 2>/dev/null || true\n"
+                "    fi\n"
+                "  fi\n"
+                "}\n"
+                "trap cleanup_obs EXIT\n"
+                (handoff-bash-helpers)
+                "set -m; \"$@\" >/dev/null 2>&1 & rpid=$!; set +m\n"
+                "exec 4<>\"$rel\"; fd4=1\n"
+                "i=0\n"
+                "while [ ! -s \"$mk\" ] && [ \"$i\" -lt 2000 ]; do\n"
+                "  if ! kill -0 \"$rpid\" 2>/dev/null; then fail_diag 'handoff not observed: runner exited before copy-cc marker'; fi\n"
+                "  sleep 0.01; i=$((i+1))\n"
+                "done\n"
+                "if [ ! -s \"$mk\" ]; then fail_diag 'handoff not observed: timed out waiting for copy-cc marker'; fi\n"
+                "IFS=' ' read -r ccpid sup cdir < \"$mk\"\n"
+                "if [ -z \"$ccpid\" ] || [ -z \"$sup\" ] || [ -z \"$cdir\" ] || [ ! -d \"$cdir\" ] || [ ! -f \"$cdir/probe\" ]; then\n"
+                "  fail_diag \"handoff not observed: invalid copy-cc marker or missing probe (cc=$ccpid sup=$sup dir=$cdir)\"\n"
+                "fi\n"
+                "if ! read_stat_pgrp \"$sup\"; then fail_diag \"handoff not observed: supervisor pid=$sup missing in /proc\"; fi\n"
+                "sup_ppid=$_ppid; sup_pgrp=$_pgrp\n"
+                "if ! read_stat_pgrp \"$rpid\"; then fail_diag \"handoff not observed: runner pid=$rpid missing in /proc\"; fi\n"
+                "rpid_pgrp=$_pgrp\n"
+                "if [ \"$sup_ppid\" != \"$rpid\" ] || [ \"$sup_pgrp\" != \"$rpid\" ] || [ \"$rpid_pgrp\" != \"$rpid\" ]; then\n"
+                "  fail_diag \"handoff not observed: unexpected pgrp/parent (rpid=$rpid rpid_pgrp=$rpid_pgrp sup=$sup sup_ppid=$sup_ppid sup_pgrp=$sup_pgrp)\"\n"
+                "fi\n"
+                "strace --quiet=all -s 4096 -p \"$sup\" -e signal=none -e trace=unlink,unlinkat -e inject=unlink,unlinkat:delay_enter=10000000 -o \"$slog\" 2>/dev/null &\n"
+                "spid=$!\n"
+                "i=0; attached=0\n"
+                "while [ \"$i\" -lt 1000 ]; do\n"
+                "  if ! kill -0 \"$sup\" 2>/dev/null || ! kill -0 \"$spid\" 2>/dev/null; then\n"
+                "    fail_diag 'handoff not observed: supervisor or strace exited during attach'\n"
+                "  fi\n"
+                "  if read_status_fields \"$sup\" && [ \"$_tracer\" = \"$spid\" ]; then attached=1; break; fi\n"
+                "  sleep 0.005; i=$((i+1))\n"
+                "done\n"
+                "if [ \"$attached\" -ne 1 ]; then fail_diag \"handoff not observed: timed out waiting for strace attach (sup=$sup)\"; fi\n"
+                "printf 'GO\\n' >&4\n"
+                "want=\"\\\"$cdir/probe\\\"\"\n"
+                "i=0; hit=0; exe=\"\"\n"
+                "while [ \"$i\" -lt 2000 ]; do\n"
+                "  if ! kill -0 \"$sup\" 2>/dev/null; then fail_diag 'handoff not observed: probe exited before self-unlink handoff'; fi\n"
+                "  if ! kill -0 \"$rpid\" 2>/dev/null; then fail_diag 'handoff not observed: runner exited before self-unlink handoff'; fi\n"
+                "  if [ -s \"$slog\" ] && read_status_fields \"$sup\"; then\n"
+                "    case \"$_state\" in\n"
+                "      t*)\n"
+                "        slog_txt=$(<\"$slog\")\n"
+                "        case \"$slog_txt\" in\n"
+                "          *\"$want\"*)\n"
+                "            exe=$(readlink \"/proc/$sup/exe\" 2>/dev/null || true)\n"
+                "            case \"$exe\" in\n"
+                "              */alien_calib_*/probe) ;;\n"
+                "              *) fail_diag \"handoff not observed: unexpected probe exe at self-unlink (exe=$exe)\" ;;\n"
+                "            esac\n"
+                "            if [ -z \"$_ign\" ] || [ $(( 0x$_ign & 0x4003 )) -ne $(( 0x4003 )) ]; then\n"
+                "              fail_diag \"handoff not observed: probe missing TERM/INT/HUP ignore at self-unlink (ign=${_ign:-unset})\"\n"
+                "            fi\n"
+                "            hit=1; break\n"
+                "            ;;\n"
+                "        esac\n"
+                "        ;;\n"
+                "    esac\n"
+                "  fi\n"
+                "  sleep 0.005; i=$((i+1))\n"
+                "done\n"
+                "if [ \"$hit\" -ne 1 ]; then\n"
+                "  fail_diag \"handoff not observed: timed out waiting for probe self-unlink stop (state=${_state:-unset} ign=${_ign:-unset} exe=$exe)\"\n"
+                "fi\n"
+                "if [ ! -f \"$cdir/probe\" ]; then fail_diag \"handoff not observed: $cdir/probe unlinked before signal\"; fi\n"
+                "if ! kill -\"$sig\" \"$sup\" 2>/dev/null; then fail_diag \"handoff not observed: signal -$sig to probe=$sup failed\"; fi\n"
+                "if ! kill -\"$sig\" \"$rpid\" 2>/dev/null; then fail_diag \"handoff not observed: signal -$sig to rpid=$rpid failed\"; fi\n"
+                "wait \"$rpid\" 2>/dev/null || true\n"
+                "kill -TERM \"$spid\" 2>/dev/null || true\n"
+                "wait \"$spid\" 2>/dev/null || true\n"
+                "spid=\"\"\n"
+                "if [ \"$fd4\" -eq 1 ]; then exec 4>&-; fd4=0; fi\n"
+                "i=0; while kill -0 \"$sup\" 2>/dev/null && [ \"$i\" -lt 150 ]; do sleep 0.02; i=$((i+1)); done\n"
+                "if kill -0 \"$sup\" 2>/dev/null; then fail_diag \"orphan leaked: probe pid=$sup still alive after exec-gap $sig\"; fi\n"
+                "i=0; while [ -e \"$cdir\" ] && [ \"$i\" -lt 150 ]; do sleep 0.02; i=$((i+1)); done\n"
+                "if [ -e \"$cdir\" ]; then fail_diag \"cleanup leaked: $cdir still exists after exec-gap $sig\"; fi\n"
+                "ok=1\n")))
+    (tool! (list "mkdir" "-p" td))
+    (tool! (list "mkfifo" rel))
+    (let ((r (run-cmd (ctx-repo c)
+                      (env-set "ALIEN_ROOT" (ctx-repo c)
+                        (env-set "ALIEN" stub-alien
+                          (env-set "CC" copy-cc
+                            (env-set "HELPER_SRC" (ctx-helper-bin c)
+                              (env-set "ALIEN_CALIBRATE_HELPER_BIN" nil
+                                (env-set "EXEC_MARKER" mk
+                                  (env-set "EXEC_RELEASE" rel
+                                    (env-set "TMPDIR" td nil))))))))
+                      (append (ptrace-attach-prefix)
+                              (append (list "bash" "-c" script "bash" sig mk rel slog) common-args)))))
+      (chk (fx= (at r 0) 0) (cat "exec-gap " sig " failed (rc=" (str (at r 0)) "): " (at r 2)))
+      (chk (no-leaked-privdirs-p td) (cat "exec-gap " sig " cleanup leaked alien_calib_* dir in " td))
+      t)))
+
+(def- check-mid-compile-case ((c Ctx) (mc-dir str) (fake-alien str) (tag str) (kind str) (sig str)
+                              (common-args StrList)) -> bool (!fs !fs-ro !exec !try)
+  (let* ((td (cat mc-dir "/td_" tag))
+         (mk (cat mc-dir "/mk_" tag))
+         (script
+           (cat "set -eu; kind=\"$1\"; sig=\"$2\"; mk=\"$3\"; shift 3; "
+                "if [ \"$kind\" = timeout ]; then timeout 30 \"$@\" >/dev/null 2>&1 & rpid=$!; "
+                "else set -m; \"$@\" >/dev/null 2>&1 & rpid=$!; set +m; fi; "
+                "i=0; while [ ! -s \"$mk\" ] && [ \"$i\" -lt 1000 ]; do sleep 0.01; i=$((i+1)); done; "
+                "test -s \"$mk\"; read -r p1 p2 cdir < \"$mk\"; test -d \"$cdir\"; "
+                "if [ \"$kind\" = pgrp ]; then kill -\"$sig\" -- \"-$rpid\" 2>/dev/null || true; "
+                "else kill -\"$sig\" \"$rpid\" 2>/dev/null || true; fi; "
+                "wait \"$rpid\" 2>/dev/null || true; "
+                "for p in $p1 $p2; do "
+                "  i=0; while kill -0 \"$p\" 2>/dev/null && [ \"$i\" -lt 100 ]; do sleep 0.02; i=$((i+1)); done; "
+                "  if kill -0 \"$p\" 2>/dev/null; then kill -9 \"$p\" 2>/dev/null || true; exit 1; fi; "
+                "done; "
+                "i=0; while [ -e \"$cdir\" ] && [ \"$i\" -lt 100 ]; do sleep 0.02; i=$((i+1)); done; "
+                "test ! -e \"$cdir\"")))
+    (tool! (list "mkdir" "-p" td))
+    (let ((r (run-cmd (ctx-repo c)
+                      (env-set "ALIEN_ROOT" (ctx-repo c)
+                        (env-set "ALIEN" fake-alien
+                          (env-set "ALIEN_CALIBRATE_HELPER_BIN" nil
+                            (env-set "MID_MARKER" mk
+                              (env-set "TMPDIR" td nil)))))
+                      (append (list "bash" "-c" script "bash" kind sig mk) common-args))))
+      (chk (fx= (at r 0) 0) (cat "mid-compile (" tag ") killed compiler+grandchild & removed alien_calib_*, err=" (at r 2)))
+      (chk (no-leaked-privdirs-p td) (cat "mid-compile (" tag ") left 0 alien_calib_* dirs"))
+      t)))
+
+(def- check-real-mid-compile-case ((c Ctx) (mc-dir str) (slow-gc-probe str) (sig str)
+                                   (common-args StrList)) -> bool (!fs !fs-ro !exec !try)
+  (let* ((td (cat mc-dir "/real_" sig))
+         (pf (cat mc-dir "/real_pf_" sig))
+         (script
+           (cat "set -eu; sig=\"$1\"; td=\"$2\"; pf=\"$3\"; shift 3; "
+                "set -m; \"$@\" >/dev/null 2>&1 & rpid=$!; set +m; "
+                "i=0; found=\"\"; "
+                "while [ -z \"$found\" ] && [ ! -s \"$pf\" ] && [ \"$i\" -lt 2000 ]; do "
+                "  for d in \"$td\"/alien_calib_*; do if [ -d \"$d\" ]; then found=\"$d\"; break; fi; done; "
+                "  if [ -z \"$found\" ]; then sleep 0.005; fi; "
+                "  i=$((i+1)); "
+                "done; "
+                "kill -\"$sig\" \"$rpid\" 2>/dev/null || true; wait \"$rpid\" 2>/dev/null || true; "
+                "if [ -s \"$pf\" ]; then "
+                "  read -r p1 p2 < \"$pf\"; "
+                "  for p in $p1 $p2; do "
+                "    i=0; while kill -0 \"$p\" 2>/dev/null && [ \"$i\" -lt 100 ]; do sleep 0.02; i=$((i+1)); done; "
+                "    if kill -0 \"$p\" 2>/dev/null; then kill -9 \"$p\" 2>/dev/null || true; exit 1; fi; "
+                "  done; "
+                "fi; "
+                "i=0; while [ \"$i\" -lt 150 ]; do "
+                "  rem=0; for d in \"$td\"/alien_calib_*; do if [ -e \"$d\" ]; then rem=1; break; fi; done; "
+                "  if [ \"$rem\" -eq 0 ]; then break; fi; sleep 0.02; i=$((i+1)); "
+                "done; "
+                "for d in \"$td\"/alien_calib_*; do if [ -e \"$d\" ]; then exit 1; fi; done")))
+    (tool! (list "mkdir" "-p" td))
+    (let ((r (run-cmd (ctx-repo c)
+                      (env-set "ALIEN_ROOT" (ctx-repo c)
+                        (env-set "ALIEN_CALIBRATE_HELPER_BIN" nil
+                          (env-set "ALIEN_CALIBRATE_PROBE_BIN" slow-gc-probe
+                            (env-set "SLOW_PID_FILE" pf
+                              (env-set "TMPDIR" td nil)))))
+                      (append (list "bash" "-c" script "bash" sig td pf) common-args))))
+      (chk (fx= (at r 0) 0) (cat "real build/alien mid-compile " sig " left 0 descendants & 0 alien_calib_* dirs, err=" (at r 2)))
+      (chk (no-leaked-privdirs-p td) (cat "real build/alien mid-compile " sig " verified 0 alien_calib_* dirs"))
+      t)))
+
+(def- check-bad-timeout-env ((c Ctx) (vals StrList) (out-p str)) -> bool !exec
+  (if (null vals)
+    t
+    (let* ((v (car vals))
+           (r (run-cmd (ctx-repo c)
+                       (env-set "ALIEN_CALIBRATE_TIMEOUT_MS" v (env-with-helper c))
+                       (fast-args-with-elf c out-p))))
+      (chk (and (fx= (at r 0) 1) (fx>= (string-find (at r 2) "invalid ALIEN_CALIBRATE_TIMEOUT_MS" 0) 0))
+           (cat "invalid ALIEN_CALIBRATE_TIMEOUT_MS='" v "' rejected, got rc=" (str (at r 0)) " err=" (at r 2)))
+      (check-bad-timeout-env c (cdr vals) out-p))))
+
+;; Count any leaked `.calibrate_ar_cutoff.*` temp files in dir.
+(def- no-leaked-tmps-p ((dir str)) -> bool !fs-ro
+  (fx= (count-prefix (sys-readdir dir) ".calibrate_ar_cutoff." 0) 0))
+
+;; Fast single-cell mock probe for atomic-output & fault-injection tests.
+(def- write-fast-probe! ((c Ctx)) -> str (!fs !exec)
+  (let ((p (cat (ctx-tmp c) "/fast_probe.sh")))
+    (write-file p
+      (cat "#!/bin/sh\n"
+           "printf '{\"meta\":{\"max_fused_rows\":64,\"H\":5120,\"kv_blocks\":2048},\"cells\":[{\"B\":1,\"sched\":1,\"times_ns\":[100000,110000,105000]}]}\\n'\n"))
+    (tool! (list "chmod" "700" p))
+    p))
+
+(def- fast-args ((c Ctx) (out str)) -> StrList
+  (list "--models-dir" (ctx-models-dir c)
+        "--so" (ctx-so-path c)
+        "--models" "MockA" "--modes" "FUSED" "--buckets" "1"
+        "--prompt-len" "16" "--warmup" "1" "--steps" "3" "--repeats" "1"
+        "--out" out))
+
+;; Group 6: Atomic 0644 output publication & fault probes (umask 0, trailing slash/./.., symlinks, chmod 555, strace faults).
+(def- test-atomic-output ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((fprobe (write-fast-probe! c))
+         (fenv (env-set "ALIEN_CALIBRATE_PROBE_BIN" fprobe (env-with-helper c)))
+         (odir (cat (ctx-tmp c) "/atomic_dir"))
+         (um-out (cat odir "/umask0.json"))
+         (old-out (cat odir "/old.json"))
+         (sym-out (cat odir "/sym.json"))
+         (sym-dir (cat (ctx-tmp c) "/sym_atomic_dir"))
+         (ro-dir (cat (ctx-tmp c) "/ro_dir")))
+    (tool! (list "mkdir" "-p" odir ro-dir))
+    ;; 6a. umask 0 -> output mode must be 0644 (420), NOT 0666!
+    (let ((ru (run-cmd (ctx-repo c) fenv
+                       (append (list "bash" "-c" "set -eu; umask 0; exec \"$@\"" "bash" (ctx-elf-bin c))
+                               (fast-args c um-out)))))
+      (chk (fx= (at ru 0) 0) (cat "umask 0 publish ok, err=" (at ru 2)))
+      (let ((st (fd-fstatat -100 um-out 1)))
+        (chk (and (vecp st) (fx= (fxand (at st 3) 511) 420)) "umask 0 published mode is exact 0644 (420)")))
+    ;; 6b. Trailing slash, '.', '..' rejected BEFORE walking/creating parents
+    (let ((np-slash (cat (ctx-tmp c) "/never_created_parent/out/"))
+          (np-dot (cat (ctx-tmp c) "/never_created_parent/."))
+          (np-dotdot (cat (ctx-tmp c) "/never_created_parent/..")))
+      (let ((r1 (run-cmd (ctx-repo c) fenv (cons (ctx-elf-bin c) (fast-args c np-slash))))
+            (r2 (run-cmd (ctx-repo c) fenv (cons (ctx-elf-bin c) (fast-args c np-dot))))
+            (r3 (run-cmd (ctx-repo c) fenv (cons (ctx-elf-bin c) (fast-args c np-dotdot)))))
+        (chk (and (fx= (at r1 0) 1) (fx= (at r2 0) 1) (fx= (at r3 0) 1)) "trailing slash / '.' / '..' rejected exit 1")
+        (chk (equal (fd-fstatat -100 (cat (ctx-tmp c) "/never_created_parent") 1) -2) "parent dir never created")))
+    ;; 6c. Symlink target, symlink ancestor directory, and directory target rejected fail-closed
+    (write-file old-out "KEEP_OLD")
+    (tool! (list "ln" "-s" old-out sym-out))
+    (tool! (list "ln" "-s" odir sym-dir))
+    (let ((rs1 (run-cmd (ctx-repo c) fenv (cons (ctx-elf-bin c) (fast-args c sym-out))))
+          (rs2 (run-cmd (ctx-repo c) fenv (cons (ctx-elf-bin c) (fast-args c (cat sym-dir "/new.json")))))
+          (rs3 (run-cmd (ctx-repo c) fenv (cons (ctx-elf-bin c) (fast-args c odir)))))
+      (chk (and (fx= (at rs1 0) 1) (fx= (at rs2 0) 1) (fx= (at rs3 0) 1)) "symlink leaf / symlink ancestor / dir rejected")
+      (chk (equal (read-file old-out) "KEEP_OLD") "old file untouched through symlink refusal")
+      (chk (no-leaked-tmps-p odir) "0 leaked temp files after symlink refusals"))
+    ;; 6d. Read-only output dir (chmod 555 + setpriv cap drop)
+    (unwind-protect
+      (progn
+        (tool! (list "chmod" "555" ro-dir))
+        (let ((rro (run-cmd (ctx-repo c) fenv
+                            (append (drop-dac-prefix) (cons (ctx-elf-bin c) (fast-args c (cat ro-dir "/x.json")))))))
+          (chk (fx= (at rro 0) 1) "read-only dir rejected under setpriv cap drop")))
+      (tool! (list "chmod" "700" ro-dir)))
+    ;; 6e. strace fault probes: pwrite64:retval=0, renameat2:error=EACCES, fsync:error=EIO
+    (let ((rpw (run-cmd (ctx-repo c) fenv
+                        (append (list "strace" "--quiet=all" "-o" "/dev/null" "-e" "inject=pwrite64:retval=0" (ctx-elf-bin c))
+                                (fast-args c old-out))))
+          (rrn (run-cmd (ctx-repo c) fenv
+                        (append (list "strace" "--quiet=all" "-o" "/dev/null" "-e" "inject=renameat2:error=EACCES" (ctx-elf-bin c))
+                                (fast-args c old-out))))
+          (rfs (run-cmd (ctx-repo c) fenv
+                        (append (list "strace" "--quiet=all" "-o" "/dev/null" "-e" "inject=fsync:error=EIO" (ctx-elf-bin c))
+                                (fast-args c old-out)))))
+      (chk (fx= (at rpw 0) 1) "pwrite64:retval=0 rejected")
+      (chk (fx= (at rrn 0) 1) "renameat2:EACCES rejected")
+      (chk (fx= (at rfs 0) 1) "fsync:EIO rejected")
+      (chk (equal (read-file old-out) "KEEP_OLD") "old file preserved across all strace faults")
+      (chk (no-leaked-tmps-p odir) "0 leaked temp files across all strace faults"))
+    ;; 6f. Hard-link / rename temp-file substitution during fsync:delay_exit=400000 -> (dev, ino) mismatch caught!
+    (let* ((sub-script (cat "set -eu; d=$1; shift; printf 'SUB_FILE' > \"$d/../sub_other\"; "
+                            "while :; do for f in \"$d\"/.calibrate_ar_cutoff.*; do "
+                            "if test -f \"$f\"; then mv -T \"$d/../sub_other\" \"$f\"; exit 0; fi; done; done & "
+                            "p=$!; rc=0; \"$@\" || rc=$?; kill \"$p\" 2>/dev/null || true; wait \"$p\" 2>/dev/null || true; exit \"$rc\""))
+           (rsub (run-cmd (ctx-repo c) fenv
+                          (append (list "bash" "-c" sub-script "bash" odir
+                                        "strace" "--quiet=all" "-o" "/dev/null" "-e" "inject=fsync:delay_exit=400000"
+                                        (ctx-elf-bin c))
+                                  (fast-args c old-out)))))
+      (chk (and (fx= (at rsub 0) 1) (fx>= (string-find (at rsub 2) "temporary file was replaced" 0) 0))
+           (cat "temp-file substitution caught, err=" (at rsub 2)))
+      (chk (equal (read-file old-out) "KEEP_OLD") "old file NOT overwritten by substituted file")
+      (let ((rchk (run-cmd (ctx-repo c) nil
+                           (list "bash" "-c"
+                                 "set -eu; cd \"$1\"; set -- .calibrate_ar_cutoff.*; test \"$#\" = 1; test \"$(cat \"$1\")\" = SUB_FILE; rm \"$1\""
+                                 "bash" odir))))
+        (chk (fx= (at rchk 0) 0) "substituted file left untouched (not unlinked)")))
+    (print "[PASS] Group 6: atomic 0644 publish & fault probes (umask 0, path guards, symlinks, 555, strace pwrite/rename/fsync/sub)")
+    t))
+
+;; Helper for Group 7 bash redirection / ulimit tests.
+(def- run-bash-fsize ((c Ctx) (fenv EnvList) (script str) (args StrList)) -> ExecRes !exec
+  (run-cmd (ctx-repo c) fenv
+           (append (list "bash" "-c" (cat "set -eu; " script "; exec \"$@\"") "bash" (ctx-elf-bin c)) args)))
+
+;; Group 7: Checked stdout/stderr & RLIMIT_FSIZE / SIGXFSZ guards (>, >>, 1<>, 2>, /dev/full, pipe, >&-, --out finite & 0).
+(def- test-stdout-and-fsize ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((fprobe (write-fast-probe! c))
+         (fenv (env-set "ALIEN_CALIBRATE_PROBE_BIN" fprobe (env-with-helper c)))
+         (bigcap-probe (cat (ctx-tmp c) "/bigcap_probe.sh"))
+         (multib-probe (cat (ctx-tmp c) "/multib_probe.sh"))
+         (fdir (cat (ctx-tmp c) "/fsize_dir"))
+         (f2k (cat fdir "/f2048.txt"))
+         (f0 (cat fdir "/f0.txt"))
+         (fe0 (cat fdir "/fe0.txt"))
+         (fout (cat fdir "/fout.json"))
+         (fout-fit (cat fdir "/fout_fit.json"))
+         (fout-over (cat fdir "/fout_over.json"))
+         (fout-ok (cat fdir "/fout_ok.json")))
+    (tool! (list "mkdir" "-p" fdir))
+    ;; 7a. /dev/full, deterministic FIFO broken pipe (Sol M3), closed stdout
+    (let ((bp-fifo (cat fdir "/broken_pipe.fifo")))
+      (tool! (list "mkfifo" bp-fifo))
+      (chk (fx= (at (run-bash-fsize c fenv "exec > /dev/full" (list "--help")) 0) 1) "/dev/full --help exit 1")
+      (chk (fx= (at (run-bash-fsize c fenv "exec > /dev/full" (fast-args c (cat fdir "/full.json"))) 0) 1) "/dev/full run exit 1")
+      (chk (fx= (at (run-bash-fsize c fenv
+                      (cat "( exec 3<\"" bp-fifo "\"; exec 3<&- ) & rpid=$!; exec 1>\"" bp-fifo "\"; wait \"$rpid\"")
+                      (list "--help")) 0) 1)
+           "deterministic FIFO broken pipe --help exit 1")
+      (chk (fx= (at (run-bash-fsize c fenv "exec >&-" (list "--help")) 0) 1) "closed stdout --help exit 1"))
+    ;; 7b. `>` under ulimit -f 0 -> exit 1 (NEVER 153 SIGXFSZ!), 0 bytes written
+    (let ((r1 (run-bash-fsize c fenv (cat "ulimit -f 0; exec > \"" f0 "\"") (list "--help"))))
+      (chk (fx= (at r1 0) 1) (cat "`>` under ulimit -f 0 exit 1 (got " (str (at r1 0)) ")"))
+      (chk (equal (read-file f0) "") "`>` under ulimit -f 0 wrote 0 bytes"))
+    ;; 7c. `>>` vs `1<>` on existing 2048-byte file under bash `ulimit -f 2` (2048 B limit)
+    (tool! (list "bash" "-c" "set -eu; dd if=/dev/zero of=\"$1\" bs=2048 count=1 2>/dev/null" "bash" f2k))
+    (let ((rapp (run-bash-fsize c fenv (cat "ulimit -f 2; exec >> \"" f2k "\"") (list "--help"))))
+      (chk (fx= (at rapp 0) 1) (cat "`>>` on 2048B file under ulimit -f 2 exit 1 (got " (str (at rapp 0)) ")"))
+      (let ((st (fd-fstatat -100 f2k 1)))
+        (chk (and (vecp st) (equal (at st 4) 2048)) "`>>` rejected before write; file stays 2048B")))
+    (let ((rrw (run-bash-fsize c fenv (cat "ulimit -f 2; exec 1<> \"" f2k "\"") (list "--help"))))
+      (chk (fx= (at rrw 0) 0) (cat "`1<>` overwrite at pos=0 under ulimit -f 2 exit 0 (got " (str (at rrw 0)) ")"))
+      (let ((txt (read-file f2k)))
+        (chk (fx>= (string-find txt "usage: calibrate_ar_cutoff.aln" 0) 0) "`1<>` wrote --help at offset 0")))
+    ;; 7d. `2>` under ulimit -f 0 on CLI error -> exit 2 (NEVER 153!)
+    (let ((r2e (run-bash-fsize c fenv (cat "ulimit -f 0; exec 2> \"" fe0 "\"") nil)))
+      (chk (fx= (at r2e 0) 2) (cat "`2>` under ulimit -f 0 CLI error exit 2 (got " (str (at r2e 0)) ")"))
+      (chk (equal (read-file fe0) "") "`2>` under ulimit -f 0 wrote 0 bytes"))
+    ;; 7e. BOTH `>` and `2>` under ulimit -f 0 -> exit 1 (NEVER 153!)
+    (let ((rboth (run-bash-fsize c fenv (cat "ulimit -f 0; exec > \"" f0 "\" 2> \"" fe0 "\"") (list "--help"))))
+      (chk (fx= (at rboth 0) 1) (cat "`>` + `2>` under ulimit -f 0 exit 1 (got " (str (at rboth 0)) ")")))
+    ;; 7f-i. `--out` under ulimit -f 0 -> exit 1 with RLIMIT_FSIZE in stderr (NEVER 153!), old file untouched, 0 temp files!
+    (write-file fout "KEEP_FSIZE")
+    (let ((rout (run-bash-fsize c fenv "ulimit -f 0" (fast-args c fout))))
+      (chk (and (fx= (at rout 0) 1) (fx>= (string-find (at rout 2) "RLIMIT_FSIZE" 0) 0))
+           (cat "--out under ulimit -f 0 exit 1 with RLIMIT_FSIZE in stderr, got rc=" (str (at rout 0)) " err=" (at rout 2)))
+      (chk (equal (read-file fout) "KEEP_FSIZE") "--out untouched under ulimit -f 0")
+      (chk (no-leaked-tmps-p fdir) "0 leaked temp files under ulimit -f 0"))
+    ;; 7f-ii. Pipe capture immunity (Neon H3): probe emits ~2500 B (> 1024 B limit) while --out report is ~700 B (< 1024 B limit)!
+    ;; Under ulimit -f 1 (1024 B), pipe-backed capture MUST NOT SIGXFSZ the child, and --out MUST succeed exit 0!
+    (write-file bigcap-probe
+      (cat "#!/bin/sh\n"
+           "set -eu\n"
+           "printf '{\"meta\":{\"max_fused_rows\":64,\"H\":5120,\"kv_blocks\":2048},\"cells\":[{\"B\":1,\"sched\":1,\"times_ns\":[100000'\n"
+           "i=0; while [ \"$i\" -lt 300 ]; do printf ',100000'; i=$((i+1)); done\n"
+           "printf ']}]}\\n'\n"))
+    (tool! (list "chmod" "700" bigcap-probe))
+    (let ((rfit (run-bash-fsize c
+                  (env-set "ALIEN_CALIBRATE_PROBE_BIN" bigcap-probe (env-with-helper c))
+                  "ulimit -f 1" (fast-args c fout-fit))))
+      (chk (fx= (at rfit 0) 0)
+           (cat "probe >1024B stdout over pipe with <1024B --out succeeds under ulimit -f 1, got rc=" (str (at rfit 0)) " err=" (at rfit 2)))
+      (chk (eq (car (j/decode (read-file fout-fit))) 'ok) "published report under ulimit -f 1 is valid JSON"))
+    ;; 7f-iii. Finite RLIMIT_FSIZE=1024 right between capture (~350 B) and report (~1600 B):
+    ;;   - Under ulimit -f 1 (1024 B < ~1600 B report): MUST fail exit 1 with RLIMIT_FSIZE (NEVER 153!), killing any mutant removing --out size guard!
+    ;;   - Under ulimit -f 4 (4096 B > ~1600 B report): MUST succeed exit 0!
+    (write-file multib-probe
+      (cat "#!/bin/sh\n"
+           "printf '{\"meta\":{\"max_fused_rows\":64,\"H\":5120,\"kv_blocks\":2048},\"cells\":['\n"
+           "printf '{\"B\":1,\"sched\":1,\"times_ns\":[100000]},{\"B\":2,\"sched\":1,\"times_ns\":[100000]},'\n"
+           "printf '{\"B\":4,\"sched\":1,\"times_ns\":[100000]},{\"B\":8,\"sched\":1,\"times_ns\":[100000]},'\n"
+           "printf '{\"B\":12,\"sched\":1,\"times_ns\":[100000]},{\"B\":16,\"sched\":1,\"times_ns\":[100000]}]}\\n'\n"))
+    (tool! (list "chmod" "700" multib-probe))
+    (write-file fout-over "KEEP_FINITE")
+    (let* ((mb-env (env-set "ALIEN_CALIBRATE_PROBE_BIN" multib-probe (env-with-helper c)))
+           (mb-args-over (list "--models-dir" (ctx-models-dir c) "--so" (ctx-so-path c)
+                               "--models" "MockA" "--modes" "FUSED" "--buckets" "1,2,4,8,12,16"
+                               "--prompt-len" "16" "--warmup" "1" "--steps" "1" "--repeats" "1"
+                               "--out" fout-over))
+           (mb-args-ok (list "--models-dir" (ctx-models-dir c) "--so" (ctx-so-path c)
+                             "--models" "MockA" "--modes" "FUSED" "--buckets" "1,2,4,8,12,16"
+                             "--prompt-len" "16" "--warmup" "1" "--steps" "1" "--repeats" "1"
+                             "--out" fout-ok))
+           (rover (run-bash-fsize c mb-env "ulimit -f 1" mb-args-over))
+           (rok (run-bash-fsize c mb-env "ulimit -f 4" mb-args-ok)))
+      (chk (and (fx= (at rover 0) 1) (fx>= (string-find (at rover 2) "RLIMIT_FSIZE" 0) 0))
+           (cat "finite RLIMIT_FSIZE=1024 rejects ~1600B --out with RLIMIT_FSIZE, got rc=" (str (at rover 0)) " err=" (at rover 2)))
+      (chk (equal (read-file fout-over) "KEEP_FINITE") "finite RLIMIT_FSIZE rejection preserved old --out")
+      (chk (no-leaked-tmps-p fdir) "0 leaked temp files after finite RLIMIT_FSIZE rejection")
+      (chk (fx= (at rok 0) 0) (cat "finite RLIMIT_FSIZE=4096 admits ~1600B --out, err=" (at rok 2)))
+      (chk (eq (car (j/decode (read-file fout-ok))) 'ok) "finite RLIMIT_FSIZE=4096 published valid JSON"))
+    ;; 7f-iv. Linux unsigned 64-bit rlim_t hard limit > INT64_MAX (`prlimit --fsize=4096:9223372036854775808`):
+    ;;        MUST be accepted (hard <= UINT64_MAX-1) and publish valid JSON with exit 0!
+    (let* ((fout-u64 (cat fdir "/fout_u64hard.json"))
+           (ru64 (run-cmd (ctx-repo c) fenv
+                          (append (list "prlimit" "--fsize=4096:9223372036854775808" (ctx-elf-bin c))
+                                  (fast-args c fout-u64)))))
+      (chk (fx= (at ru64 0) 0)
+           (cat "prlimit --fsize=4096:9223372036854775808 accepted, got rc=" (str (at ru64 0)) " err=" (at ru64 2)))
+      (chk (eq (car (j/decode (read-file fout-u64))) 'ok) "prlimit u64 hard limit published valid JSON"))
+    ;; 7g. Neon M1 + Sol M2 + Opus M2 + Opus L3 + Opus L4 + Sol L1: Compiled-ELF unshare -rm fake-/proc regressions
+    ;;     (kills all calibrate_ar_cutoff.aln /proc/self/limits, /proc/self/fdinfo/1, AND publish-atomic mutants!)
+    (let ((ran-fp (test-fake-proc-runner c fdir fprobe)))
+      (if ran-fp
+        (print "[PASS] Group 7: checked stdout/stderr, FIFO broken-pipe, RLIMIT_FSIZE/u64-hard guards, & compiled-ELF fake-/proc regressions")
+        (print "[PASS] Group 7 (partial; Group 7g fake-/proc skipped): checked stdout/stderr, FIFO broken-pipe, & RLIMIT_FSIZE/u64-hard guards"))
+      ran-fp)))
+
+;; Run compiled ELF `--help` with stdout redirected to a regular file under a bind-mounted fake /proc.
+(def- run-fake-proc-case ((c Ctx) (fp-root str) (out-f str) (expect-rc i64) (label str)) -> bool (!fs !fs-ro !exec !try)
+  (write-file out-f "")
+  (let ((r (run-cmd (ctx-repo c) (env-with-helper c)
+                    (list "unshare" "-rm" "bash" "-c"
+                          "set -eu; mount --bind \"$1\" /proc; exec > \"$2\"; exec \"$3\" --help"
+                          "bash" fp-root out-f (ctx-elf-bin c)))))
+    (chk (fx= (at r 0) expect-rc)
+         (cat "fake-/proc " label ": expected rc=" (str expect-rc) ", got " (str (at r 0)) " err=" (at r 2)))
+    (if (fx= expect-rc 1)
+      (chk (equal (read-file out-f) "") (cat "fake-/proc " label ": 0 stdout bytes written"))
+      (chk (fx>= (string-find (read-file out-f) "usage: calibrate_ar_cutoff.aln" 0) 0)
+           (cat "fake-/proc " label ": wrote --help output")))
+    t))
+
+;; Opus L3: Run compiled ELF `--out <file>` (stdout is a pipe, NOT a regular file) under bind-mounted fake /proc
+;; so ONLY publish-atomic reads /proc/self/limits (kills publish-atomic fail-open mutant at line 421!).
+(def- run-fake-proc-out-case ((c Ctx) (fp-root str) (fprobe str) (out-dir str) (out-f str)
+                              (expect-rc i64) (label str)) -> bool (!fs !fs-ro !exec !try)
+  (let ((r (run-cmd (ctx-repo c)
+                    (env-set "ALIEN_CALIBRATE_PROBE_BIN" fprobe (env-with-helper c))
+                    (append (list "unshare" "-rm" "bash" "-c"
+                                  "set -eu; mount --bind \"$1\" /proc; shift; exec \"$@\""
+                                  "bash" fp-root (ctx-elf-bin c))
+                            (fast-args c out-f)))))
+    (chk (fx= (at r 0) expect-rc)
+         (cat "fake-/proc --out " label ": expected rc=" (str expect-rc) ", got " (str (at r 0)) " err=" (at r 2)))
+    (if (fx= expect-rc 1)
+      (progn
+        (chk (fx>= (string-find (at r 2) "file size limit is unknown" 0) 0)
+             (cat "fake-/proc --out " label ": stderr reports unknown limit, got " (at r 2)))
+        (chk (equal (fd-fstatat -100 out-f 1) -2) (cat "fake-/proc --out " label ": output file NOT created"))
+        (chk (no-leaked-tmps-p out-dir) (cat "fake-/proc --out " label ": 0 leaked temp files")))
+      (chk (eq (car (j/decode (read-file out-f))) 'ok) (cat "fake-/proc --out " label ": published valid JSON")))
+    t))
+
+(def- test-fake-proc-runner ((c Ctx) (fdir str) (fprobe str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((pref-dir (cat fdir "/fp_preflight"))
+         (pref-out (cat fdir "/fp_out.txt")))
+    (tool! (list "mkdir" "-p" pref-dir))
+    (write-file (cat pref-dir "/sentinel") "ok\n")
+    (let ((rp (run-cmd (ctx-repo c) nil
+                       (list "unshare" "-rm" "bash" "-c"
+                             "set -eu; mount --bind \"$1\" /proc; test -f /proc/sentinel"
+                             "bash" pref-dir))))
+      (if (not (fx= (at rp 0) 0))
+        (progn
+          (print "[SKIP] Group 7g: fake-/proc compiled-ELF runner checks (unshare -rm mount denied)")
+          nil)
+        (let ((d-miss-lim (cat fdir "/fp_miss_lim"))
+              (d-garb-lim (cat fdir "/fp_garb_lim"))
+              (d-unlim-fin (cat fdir "/fp_unlim_fin"))
+              (d-sgt-h (cat fdir "/fp_sgt_h"))
+              (d-miss-fd1 (cat fdir "/fp_miss_fd1"))
+              (d-bad-fd1 (cat fdir "/fp_bad_fd1"))
+              (d-ok (cat fdir "/fp_ok"))
+              (fp-out-dir (cat fdir "/fp_pub_out")))
+          (tool! (list "mkdir" "-p"
+                       (cat d-miss-lim "/self/fdinfo")
+                       (cat d-garb-lim "/self/fdinfo")
+                       (cat d-unlim-fin "/self/fdinfo")
+                       (cat d-sgt-h "/self/fdinfo")
+                       (cat d-miss-fd1 "/self/fdinfo")
+                       (cat d-bad-fd1 "/self/fdinfo")
+                       (cat d-ok "/self/fdinfo")
+                       fp-out-dir))
+          (write-file (cat d-garb-lim "/self/limits") "Max file size 4096 garbage\n")
+          (write-file (cat d-unlim-fin "/self/limits") "Max file size unlimited 10 bytes\n")
+          (write-file (cat d-sgt-h "/self/limits") "Max file size 4096 10 bytes\n")
+          (write-file (cat d-miss-fd1 "/self/limits") "Max file size 4096 4096 bytes\n")
+          (write-file (cat d-bad-fd1 "/self/limits") "Max file size 4096 4096 bytes\n")
+          (write-file (cat d-bad-fd1 "/self/fdinfo/1") "pos:\t0\nflags:\t0108001\n")
+          (write-file (cat d-ok "/self/limits") "Max file size 4096 4096 bytes\n")
+          (write-file (cat d-ok "/self/fdinfo/1") "pos:\t0\nflags:\t0100001\n")
+          (run-fake-proc-case c d-miss-lim pref-out 1 "missing /proc/self/limits")
+          (run-fake-proc-case c d-garb-lim pref-out 1 "malformed limits (4096 garbage)")
+          (run-fake-proc-case c d-unlim-fin pref-out 1 "malformed limits (unlimited 10 bytes)")
+          (run-fake-proc-case c d-sgt-h pref-out 1 "malformed limits (4096 10 bytes)")
+          (run-fake-proc-case c d-miss-fd1 pref-out 1 "missing /proc/self/fdinfo/1")
+          (run-fake-proc-case c d-bad-fd1 pref-out 1 "malformed /proc/self/fdinfo/1")
+          (run-fake-proc-case c d-ok pref-out 0 "valid finite limits + fdinfo positive control")
+          (run-fake-proc-out-case c d-garb-lim fprobe fp-out-dir (cat fp-out-dir "/garb.json") 1 "malformed limits (4096 garbage)")
+          (run-fake-proc-out-case c d-miss-lim fprobe fp-out-dir (cat fp-out-dir "/miss.json") 1 "missing /proc/self/limits")
+          (run-fake-proc-out-case c d-ok fprobe fp-out-dir (cat fp-out-dir "/ok.json") 0 "valid finite limits positive control")
+          t)))))
+
+;; Helper to check one direct `--calibrate` invalid-bounds invocation exits 1 with exact guard text
+;; AND verifies the mock `.so`'s `as_engine_create_ex` was NEVER called (0 create calls!).
+(def- check-bad-calib-bounds ((c Ctx) (clog str) (cases (list (tuple str str StrList)))) -> bool (!fs-ro !exec)
+  (if (null cases)
+    t
+    (let* ((item (car cases))
+           (label (at item 0))
+           (expect-err (at item 1))
+           (args (at item 2))
+           (r (run-cmd (ctx-repo c)
+                       (env-set "ALIEN_MOCK_CREATE_LOG" clog (env-with-helper c))
+                       (cons (ctx-helper-bin c) args))))
+      (chk (and (fx= (at r 0) 1)
+                (equal (at r 1) "")
+                (fx>= (string-find (at r 2) expect-err 0) 0))
+           (cat "direct --calibrate invalid-bounds (" label ") expected '" expect-err
+                "', got rc=" (str (at r 0)) " err=" (at r 2)))
+      (chk (equal (fd-fstatat -100 clog 1) -2)
+           (cat "direct --calibrate invalid-bounds (" label ") guarded BEFORE calling .so create (0 calls)"))
+      (check-bad-calib-bounds c clog (cdr cases)))))
+
+;; Helper to check one FFI safety fault via ALIEN_MOCK_FAULT on the real mock .so.
+(def- check-ffi-fault ((c Ctx) (fault str) (expect-substr str)) -> bool !exec
+  (let* ((out-p (cat (ctx-tmp c) "/fault_" fault ".json"))
+         (r (run-cmd (ctx-repo c)
+                     (env-set "ALIEN_MOCK_FAULT" fault (env-with-helper c))
+                     (list (ctx-elf-bin c)
+                           "--models-dir" (ctx-models-dir c) "--so" (ctx-so-path c)
+                           "--models" "MockA" "--modes" "FUSED" "--buckets" "1"
+                           "--prompt-len" "16" "--warmup" "1" "--steps" "2" "--repeats" "1"
+                           "--out" out-p))))
+    (chk (and (fx= (at r 0) 1) (fx>= (string-find (at r 2) expect-substr 0) 0))
+         (cat "FFI fault " fault " caught with '" expect-substr "', got rc=" (str (at r 0)) " err=" (at r 2)))
+    t))
+
+;; Group 8: Symlink/FIFO input refusals (Neon H1), malformed config.json, direct --calibrate invalid-bounds (Neon M1),
+;;          and ALL FFI safety checks (Opus M4).
+(def- test-security-bounds-and-ffi-faults ((c Ctx)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((fprobe (write-fast-probe! c))
+         (fenv (env-set "ALIEN_CALIBRATE_PROBE_BIN" fprobe (env-with-helper c)))
+         (bad-mdir (cat (ctx-tmp c) "/bad_models"))
+         (sym-so (cat (ctx-tmp c) "/sym_lib.so"))
+         (fifo-so (cat (ctx-tmp c) "/fifo_lib.so"))
+         (out-p (cat (ctx-tmp c) "/bad_out.json")))
+    (tool! (list "mkdir" "-p"
+                 (cat bad-mdir "/DupKey") (cat bad-mdir "/Overflow")
+                 (cat bad-mdir "/SymCfg") (cat bad-mdir "/FifoCfg")))
+    (write-file (cat bad-mdir "/DupKey/config.json") "{\"hidden_size\":4096,\"hidden_size\":5120}")
+    (write-file (cat bad-mdir "/Overflow/config.json") "{\"hidden_size\":9999999999999999999999999}")
+    (tool! (list "ln" "-s" (cat (ctx-models-dir c) "/MockA/config.json") (cat bad-mdir "/SymCfg/config.json")))
+    (tool! (list "mkfifo" (cat bad-mdir "/FifoCfg/config.json")))
+    (tool! (list "ln" "-s" (ctx-so-path c) sym-so))
+    (tool! (list "mkfifo" fifo-so))
+    ;; 8a. Neon H1: Symlink AND FIFO input refusals for BOTH config.json and --so (promptly without blocking!)
+    (let ((r-sym-cfg (run-cmd (ctx-repo c) fenv
+                              (list (ctx-elf-bin c) "--models-dir" bad-mdir "--so" (ctx-so-path c)
+                                    "--models" "SymCfg" "--modes" "FUSED" "--buckets" "1" "--steps" "1" "--repeats" "1" "--out" out-p)))
+          (r-fifo-cfg (run-cmd (ctx-repo c) fenv
+                               (list (ctx-elf-bin c) "--models-dir" bad-mdir "--so" (ctx-so-path c)
+                                     "--models" "FifoCfg" "--modes" "FUSED" "--buckets" "1" "--steps" "1" "--repeats" "1" "--out" out-p)))
+          (r-sym-so (run-cmd (ctx-repo c) fenv
+                             (list (ctx-elf-bin c) "--models-dir" (ctx-models-dir c) "--so" sym-so
+                                   "--models" "MockA" "--modes" "FUSED" "--buckets" "1" "--steps" "1" "--repeats" "1" "--out" out-p)))
+          (r-fifo-so (run-cmd (ctx-repo c) fenv
+                              (list (ctx-elf-bin c) "--models-dir" (ctx-models-dir c) "--so" fifo-so
+                                    "--models" "MockA" "--modes" "FUSED" "--buckets" "1" "--steps" "1" "--repeats" "1" "--out" out-p))))
+      (chk (fx= (at r-sym-cfg 0) 1) (cat "symlink config.json rejected, err=" (at r-sym-cfg 2)))
+      (chk (fx= (at r-fifo-cfg 0) 1) (cat "FIFO config.json rejected without hanging, err=" (at r-fifo-cfg 2)))
+      (chk (fx= (at r-sym-so 0) 1) (cat "symlink --so rejected, err=" (at r-sym-so 2)))
+      (chk (fx= (at r-fifo-so 0) 1) (cat "FIFO --so rejected without hanging, err=" (at r-fifo-so 2))))
+    ;; 8b. Malformed config.json (duplicate key & overflowing int)
+    (let ((r1 (run-cmd (ctx-repo c) fenv
+                       (list (ctx-elf-bin c) "--models-dir" bad-mdir "--so" (ctx-so-path c)
+                             "--models" "DupKey" "--modes" "FUSED" "--buckets" "1" "--steps" "1" "--repeats" "1" "--out" out-p)))
+          (r2 (run-cmd (ctx-repo c) fenv
+                       (list (ctx-elf-bin c) "--models-dir" bad-mdir "--so" (ctx-so-path c)
+                             "--models" "Overflow" "--modes" "FUSED" "--buckets" "1" "--steps" "1" "--repeats" "1" "--out" out-p))))
+      (chk (fx= (at r1 0) 1) "duplicate key config.json rejected")
+      (chk (fx= (at r2 0) 1) "overflowing int config.json rejected"))
+    ;; 8c. Neon M1 + Opus M4: Direct `--calibrate` native buffer bounds re-validation with exact guard text & 0 .so create calls
+    (let ((so (ctx-so-path c))
+          (md (cat (ctx-models-dir c) "/MockA"))
+          (clog (cat (ctx-tmp c) "/bounds_create_zero.log")))
+      (check-bad-calib-bounds c clog
+        (list (vec "9 device IDs" "invalid tp_devices (expected <= 8 unique non-negative integers)"
+                   (list "--calibrate" so md "5120" "FUSED" "1" "16" "1" "1" "1024" "0,1,2,3,4,5,6,7,8"))
+              (vec "negative dev ID" "invalid tp_devices"
+                   (list "--calibrate" so md "5120" "FUSED" "1" "16" "1" "1" "1024" "-1"))
+              (vec "dup dev ID" "invalid tp_devices"
+                   (list "--calibrate" so md "5120" "FUSED" "1" "16" "1" "1" "1024" "0,0"))
+              (vec "bucket 0" "invalid or out-of-range buckets"
+                   (list "--calibrate" so md "5120" "FUSED" "0" "16" "1" "1" "1024" ""))
+              (vec "bucket 257" "invalid or out-of-range buckets"
+                   (list "--calibrate" so md "5120" "FUSED" "257" "16" "1" "1" "1024" ""))
+              (vec "empty buckets" "buckets must not be empty"
+                   (list "--calibrate" so md "5120" "FUSED" "" "16" "1" "1" "1024" ""))
+              (vec "dup bucket" "invalid or out-of-range buckets"
+                   (list "--calibrate" so md "5120" "FUSED" "1,1" "16" "1" "1" "1024" ""))
+              (vec "plen 0" "prompt_len out of range [1, 4096]"
+                   (list "--calibrate" so md "5120" "FUSED" "1" "0" "1" "1" "1024" ""))
+              (vec "plen 4097" "prompt_len out of range [1, 4096]"
+                   (list "--calibrate" so md "5120" "FUSED" "1" "4097" "1" "1" "1024" ""))
+              (vec "warmup -1" "warmup must be >= 0"
+                   (list "--calibrate" so md "5120" "FUSED" "1" "16" "-1" "1" "1024" ""))
+              (vec "steps 0" "steps must be >= 1"
+                   (list "--calibrate" so md "5120" "FUSED" "1" "16" "1" "0" "1024" ""))
+              (vec "H 0" "H out of range [1, 65536]"
+                   (list "--calibrate" so md "0" "FUSED" "1" "16" "1" "1" "1024" ""))
+              (vec "H 65537" "H out of range [1, 65536]"
+                   (list "--calibrate" so md "65537" "FUSED" "1" "16" "1" "1" "1024" ""))
+              (vec "max-kv -1" "max_kv_blocks must be >= 0"
+                   (list "--calibrate" so md "5120" "FUSED" "1" "16" "1" "1" "-1" ""))
+              (vec "unknown mode" "invalid mode: BOGUS"
+                   (list "--calibrate" so md "5120" "BOGUS" "1" "16" "1" "1" "1024" ""))
+              (vec "extra arg" "invalid --calibrate argument count"
+                   (list "--calibrate" so md "5120" "FUSED" "1" "16" "1" "1" "1024" "" "extra")))))
+    ;; 8d. Opus M4: ALL 19 FFI safety & return-code checks via live mock .so fault injection
+    (check-ffi-fault c "parity_mm" "mismatch_bits")
+    (check-ffi-fault c "parity_nf" "nonfinite_count")
+    (check-ffi-fault c "parity_rc" "as_engine_verify_tp_parity rc=-12")
+    (check-ffi-fault c "bad_sched_first" "first sched")
+    (check-ffi-fault c "bad_sched_steady" "steady sched")
+    (check-ffi-fault c "bad_cutoff" "ar_cutoff_bytes mismatch")
+    (check-ffi-fault c "create_null" "as_engine_create_ex failed")
+    (check-ffi-fault c "clear_fail" "as_engine_clear_seq_slot failed")
+    (check-ffi-fault c "selftest_fail" "as_engine_get_tp_selftest_info failed rc=-5")
+    (check-ffi-fault c "selftest_bad_mfr" "invalid max_fused_rows from engine")
+    (check-ffi-fault c "prefill_launch_fail" "prefill launch rc=-11")
+    (check-ffi-fault c "prefill_wait_fail" "prefill wait rc=-12")
+    (check-ffi-fault c "prefill_nout_bad" "prefill num_outputs mismatch")
+    (check-ffi-fault c "first_launch_fail" "first decode launch rc=-14")
+    (check-ffi-fault c "first_wait_fail" "first decode wait rc=-15")
+    (check-ffi-fault c "decode_launch_fail" "decode launch rc=-16")
+    (check-ffi-fault c "decode_wait_fail" "decode wait rc=-17")
+    (check-ffi-fault c "final_wait_fail" "final drain wait rc=-18")
+    (check-ffi-fault c "tpinfo_fail" "as_engine_get_tp_info failed rc=-19")
+    (print "[PASS] Group 8: symlink/FIFO refusals, malformed JSON, 16 exact --calibrate guards (0 .so calls), & 19/19 FFI safety checks")
+    t))
+
+;; ---- Build Artifacts & Run Full Suite ----
+
+(def- build-and-run ((repo str) (tmp str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((alien (core/join-path-clean repo "build/alien"))
+         (alien-run (core/join-path-clean repo "build/alien-run"))
+         (lib-d (core/join-path-clean repo "lib"))
+         (ss-d (core/join-path-clean repo "bench/ml/serve_scale"))
+         (t-d (core/join-path-clean repo "tests/ml/serve_scale"))
+         (core-o (cat tmp "/core_caps_none.o"))
+         (chk-o (cat tmp "/checks_caps_none.o"))
+         (ffi-o (cat tmp "/ffi.o"))
+         (helper-bin (cat tmp "/calib_ffi_helper"))
+         (elf-bin (cat tmp "/calibrate_ar_cutoff"))
+         (mock-aln (cat tmp "/mock_serve_so.aln"))
+         (mock-o (cat tmp "/mock_serve_so.o"))
+         (mock-so (cat tmp "/libmock_serve.so"))
+         (sub-aln (cat tmp "/subreaper_run.aln"))
+         (sub-o (cat tmp "/subreaper_run.o"))
+         (sub-bin (cat tmp "/subreaper_run"))
+         (models-dir (cat tmp "/models")))
+    ;; 0a. Pure capability-free core checks in-process + strict --caps none builds
+    (checks/run-all-checks)
+    (print "[PASS] Group 0a: pure core checks (20k BFPRT, -0.0, rounding, rounded-zero crossover, min-vs-max, strict limits/fdinfo)")
+    (tool! (list alien "--strict-types" "--caps" "none" "-O2" "--verify-ir" "--lib"
+                 "--lib-dir" lib-d "--lib-dir" ss-d
+                 "--file" (core/join-path-clean ss-d "calibrate_ar_cutoff_core.aln")
+                 "--out-obj" core-o))
+    (tool! (list alien "--strict-types" "--caps" "none" "-O2" "--verify-ir" "--lib"
+                 "--lib-dir" lib-d "--lib-dir" ss-d "--lib-dir" t-d
+                 "--file" (core/join-path-clean t-d "calibrate_ar_cutoff_core_checks.aln")
+                 "--out-obj" chk-o))
+    ;; Build FFI helper (--strict-types --caps ffi,io -O2 --verify-ir --out-obj + cc)
+    (tool! (list alien "--strict-types" "--caps" "ffi,io" "-O2" "--verify-ir"
+                 "--lib-dir" lib-d "--lib-dir" ss-d
+                 "--file" (core/join-path-clean ss-d "calibrate_ar_cutoff_ffi.aln")
+                 "--out-obj" ffi-o))
+    (tool! (list "cc" "-O2" ffi-o "-ldl" "-lpthread" "-lm" "-o" helper-bin))
+    ;; Build standalone runner ELF (--strict-types -O2 --verify-ir --out-elf)
+    (tool! (list alien "--strict-types" "-O2" "--verify-ir"
+                 "--lib-dir" lib-d "--lib-dir" ss-d
+                 "--file" (core/join-path-clean ss-d "calibrate_ar_cutoff.aln")
+                 "--out-elf" elf-bin))
+    ;; Build 100% Pure-Alien recording & fault-injectable mock libalien_serve_cuda.so
+    (write-file mock-aln (mock-so-aln-src))
+    (tool! (list alien "--lib" "-O2" "--strict-c-abi" "--lib-prefix" "mock_as_"
+                 "--lib-dir" lib-d "--file" mock-aln "--out-obj" mock-o))
+    (tool! (list "cc" "-shared" "-O2" mock-o "-lpthread" "-ldl" "-lm" "-o" mock-so))
+    ;; Build 100% Pure-Alien PR_SET_CHILD_SUBREAPER harness (0 adopted children regression)
+    (write-file sub-aln (subreaper-run-aln-src))
+    (tool! (list alien "--strict-types" "--caps" "ffi,io" "-O2" "--verify-ir"
+                 "--lib-dir" lib-d "--file" sub-aln "--out-obj" sub-o))
+    (tool! (list "cc" "-O2" sub-o "-lpthread" "-ldl" "-lm" "-o" sub-bin))
+    (print "[PASS] Group 0b: strict builds (--caps none core/checks, --caps ffi,io helper, --out-elf runner, recording mock .so, subreaper)")
+    ;; 0c. Timed 40,000-element ascending/descending BFPRT selection check (< 3000 ms)
+    (test-timed-bfprt-40k)
+    ;; Create mock models & compute exact expected SHA-256 of mock .so
+    (tool! (list "mkdir" "-p" (cat models-dir "/MockA") (cat models-dir "/MockB")))
+    (write-file (cat models-dir "/MockA/config.json") "{\"hidden_size\": 5120, \"model_type\": \"qwen3\"}")
+    (write-file (cat models-dir "/MockB/config.json") "{\"hidden_size\": 5120, \"model_type\": \"qwen3_awq\"}")
+    (let* ((so-sha (crypto/hex-encode (crypto/sha256 (read-file mock-so))))
+           (ctx (make-ctx repo tmp models-dir mock-so so-sha helper-bin elf-bin sub-bin
+                          (list alien-run "--lib-dir" lib-d "--lib-dir" ss-d
+                                (core/join-path-clean ss-d "calibrate_ar_cutoff.aln")))))
+      (test-e2e-calibration ctx)
+      (test-cli ctx)
+      (test-effective-xok ctx)
+      (test-unsearchable-cwd ctx)
+      (test-bounded-child ctx)
+      (test-atomic-output ctx)
+      (let ((g7-full (test-stdout-and-fsize ctx)))
+        (test-security-bounds-and-ffi-faults ctx)
+        g7-full))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((repo (find-repo))
+        (tmp (make-test-tmp)))
+    (unwind-protect
+      (progn
+        (if (build-and-run repo tmp)
+          (print "ML_SERVE_SCALE_CALIBRATE_AR_CUTOFF_ALL_PASSED")
+          (print "ML_SERVE_SCALE_CALIBRATE_AR_CUTOFF_PASSED_WITH_SKIPS"))
+        0)
+      (sh/rm-rf tmp))))
