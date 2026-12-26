@@ -184,6 +184,7 @@ extern int64_t w8e_xf_composite_subplans(int64_t kind, const uint8_t *pl, int64_
 extern int64_t xf_as_ptx_perm_unavail(int64_t r);
 extern int64_t xf_as_dtmask(int64_t dt);
 extern int64_t xf_as_parse_arg_tok(const uint8_t *tok, int64_t tlen, uint8_t *out, int64_t olen);
+extern int64_t xf_as_decode_refs(const uint8_t *, int64_t, const uint8_t *, int64_t, uint8_t *, int64_t);
 extern int64_t xf_as_parse_int(const uint8_t *tok, int64_t tlen, int64_t lo, int64_t hi, uint8_t *out, int64_t olen);
 extern int64_t xf_as_overlaps(const uint8_t *a, int64_t alen, int64_t na, const uint8_t *b, int64_t blen, int64_t nb);
 extern int64_t xf_as_strided_overlap(const uint8_t *a, int64_t alen, const uint8_t *b, int64_t blen, const uint8_t *p, int64_t plen);
@@ -740,18 +741,10 @@ static bool rt_xf_dispatch_vid(RtState *st, int64_t vid, const char *verb, char 
     for (int i = 0; i < ntoks; ++i) if (spans[2 * i + 1]) memcpy(flat + spans[2 * i], toks[i], spans[2 * i + 1]);
     W8eXfIo io; io.vid = vid; io.ntoks = ntoks;
     int64_t prc = w8e_xf_parse_verb(flat, total, (const uint8_t *)spans, ntoks * 8, (uint8_t *)&io, sizeof(io));
+    int64_t bad = prc == -1 ? -2 : xf_as_decode_refs(flat, total, (const uint8_t *)spans, ntoks * 8,
+                                                       (uint8_t *)&io, sizeof(io));
     if (flat != fbuf) free(flat);
-    if (prc == -1) return XF_ERR("ERR_PARSE", "%s: bad arguments", verb);
-    int64_t keep_n = 0;
-    const char *bad_tok = NULL;
-    for (int64_t i = 0; i < io.n_args; ++i) {
-        const char *t = toks[io.refs[i].handle];
-        uint64_t ho[2] = {0, 0};
-        int64_t arc = xf_as_parse_arg_tok((const uint8_t *)t, (int64_t)strlen(t), (uint8_t *)ho, 16);
-        if (arc < 0) { bad_tok = t; break; }
-        if (arc > 0) io.refs[keep_n++] = (W8eXfArgRef){ho[0], (int64_t)ho[1], io.refs[i].slot};
-    }
-    io.n_args = keep_n;
+    if (bad < -1 || bad >= ntoks) return XF_ERR("ERR_PARSE", "%s: bad arguments", verb);
     if (vid == 32) {
         if (st->cu.is_capturing) {
             rt_cgraph_mark_failed(st);
@@ -762,7 +755,7 @@ static bool rt_xf_dispatch_vid(RtState *st, int64_t vid, const char *verb, char 
     int64_t brc = w8e_xf_bind_slots((uint8_t *)st->slots, (int64_t)sizeof(st->slots),
                                     (uint8_t *)&io, (int64_t)sizeof(io), (int64_t)st->comp_epoch);
     if (brc != 0) return XF_ERR("ERR_INVALID_ARG", "%s: invalid CUDA slot or offset (rc=%lld)", verb, (long long)brc);
-    if (bad_tok) return XF_ERR("ERR_PARSE", "bad tensor token '%s'", bad_tok);
+    if (bad >= 0) return XF_ERR("ERR_PARSE", "bad tensor token '%s'", toks[bad] ? toks[bad] : "");
     if (prc != 0) return XF_ERR("ERR_PARSE", "%s: bad arguments", verb);
     double fvals[6] = {0};
     uint64_t fb[8] = {0};

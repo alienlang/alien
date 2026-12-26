@@ -110,6 +110,34 @@
                   (if (or (< ov 0) (and (!= oneg 0) (!= ov 0))) (return -1)))))
             (return 1)))))
 
+    ;; Compacts the parsed W8eXfIo refs in place, replacing token indices with handles and offsets.
+    ;; Returns -1 on success, -2 for an invalid wire buffer, or the first malformed tensor's token
+    ;; index. A malformed token still leaves the preceding refs available for slot binding.
+    (def xf_as_decode_refs ((flat (slice u8)) (spans (slice u8)) (io (slice u8 mut))) -> i64
+      (if (or (slice-null? flat) (slice-null? spans) (slice-null? io) (!= (len io) 1096)) (return -2))
+      (let ((nt i64 (load-u64 io 8)) (n i64 (load-u64 io 16)) (i i64 0) (keep i64 0))
+        (if (or (< nt 4) (> nt 24) (< (len spans) (* nt 8)) (< n 0) (> n 10)) (return -2))
+        (local-buf pair 16)
+        (while (< i n)
+          (let ((src i64 (+ 128 (* i 24))))
+            (let ((idx i64 (load-u64 io src)) (role i64 (load-u64 io (+ src 16))))
+              (if (or (< idx 0) (>= idx nt) (< role 0) (>= role 10)) (return -2))
+              (let ((off i64 (load-u32 spans (* idx 8))) (size i64 (load-u32 spans (+ (* idx 8) 4))))
+                (if (or (> off (len flat)) (> size (- (len flat) off))) (return -2))
+                (slice-sub tok flat off size)
+                (let ((rc i64 (call-leaf xf_as_parse_arg_tok tok pair)))
+                  (if (< rc 0)
+                    (progn (put-u64! io 16 keep) (return idx)))
+                  (if (> rc 0)
+                    (let ((dst i64 (+ 128 (* keep 24))))
+                      (put-u64! io dst (load-u64 pair 0))
+                      (put-u64! io (+ dst 8) (load-u64 pair 8))
+                      (put-u64! io (+ dst 16) role)
+                      (set! keep (+ keep 1))))))))
+          (set! i (+ i 1)))
+        (put-u64! io 16 keep)
+        (return -1)))
+
     ;; Parses signed decimal integer in [lo, hi] (and [INT32_MIN, INT32_MAX]) matching rt_xf_int.
     (def xf_as_parse_int ((tok (slice u8)) (lo i64) (hi i64) (out (slice u8 mut))) -> i64
       (let ((n i64 (len tok)))

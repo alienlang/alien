@@ -110,8 +110,8 @@
          (nm (sh/which "nm"))
          (_nm (check! (not (null nm)) "nm tool required for shared-library symbol leak audit"))
          (leaf-syms (collect-leaf-globals (str nm) darwin objs nil))
-         (_nchk (check! (fx= (length leaf-syms) 81)
-                        (cat "expected 81 defined W3B leaf globals, got " (str (length leaf-syms)))))
+         (_nchk (check! (fx= (length leaf-syms) 82)
+                        (cat "expected 82 defined W3B leaf globals, got " (str (length leaf-syms)))))
          (ar (find-tool "alien-run"))
          (adir (sh/path-join tmp "so_audit"))
          (_md (sh/mkdir-p adir))
@@ -205,7 +205,8 @@
       (ext-c "fp8-f64" "fp8_as_find_u64" (list "ptr" "i64" "i64" "i64" "i64"))
       (ext-c "fp8-cache" "fp8_as_cache_lookup" (list "ptr" "i64" "ptr" "i64" "ptr" "i64"))
       (ext-c "fp8-aux" "fp8_as_aux_grid" (list "ptr" "i64" "ptr" "i64"))
-      (ext-c "fp8-pepi" "fp8_as_post_epi_flags" (list "ptr" "i64"))
+      (ext-c "fp8-pdesc" "fp8_as_post_desc_flags" (list "ptr" "i64" "i64" "i64" "i64"))
+      (ext-c "fp8-pargs" "fp8_as_post_args" (list "ptr" "i64" "i64" "i64" "ptr" "i64"))
       (ext-c "fp8-plan" "fp8_as_plan_gemm" (list "ptr" "i64" "ptr" "i64"))
       (ext-c "fp8-tplan" "fp8_as_tune_plan" (list "i64" "i64" "i64" "i64" "ptr" "i64"))
       (ext-c "fp8-tki" "fp8_as_topk_insert" (list "ptr" "i64" "i64" "i64" "i64"))
@@ -305,13 +306,13 @@
       "    (print \"[OK] Direct C-ABI FP4 leaves (9 fp4_as_* functions)\") t))")
     "\n"))
 
-;; Direct C-ABI driver part 3: tests for fp8_as_* (14).
+;; Direct C-ABI driver part 3: tests for fp8_as_* (15).
 (def- driver-fp8-src () -> str
   (string-join
     (list
       "(def test-fp8! () -> bool (!io !ffi)"
-      "  (let ((arr (ffi-alloc 64)) (ca (ffi-alloc 512)) (ht (ffi-alloc 256)) (mt (ffi-alloc 104)) (ax (ffi-alloc 64)) (ao (ffi-alloc 24)) (pr (ffi-alloc 112)) (rq (ffi-alloc 208)) (po (ffi-alloc 368)) (tp (ffi-alloc 64)) (tk (ffi-alloc 32)) (s4 (ffi-alloc 16)))"
-      "    (zero-buf! arr 0 64) (zero-buf! ca 0 512) (zero-buf! ht 0 256) (zero-buf! mt 0 104) (zero-buf! ax 0 64) (zero-buf! ao 0 24) (zero-buf! pr 0 112) (zero-buf! rq 0 208) (zero-buf! po 0 368) (zero-buf! tp 0 64) (zero-buf! tk 0 32) (zero-buf! s4 0 16)"
+      "  (let ((arr (ffi-alloc 64)) (ca (ffi-alloc 512)) (ht (ffi-alloc 256)) (mt (ffi-alloc 104)) (ax (ffi-alloc 64)) (ao (ffi-alloc 24)) (pd (ffi-alloc 160)) (pa (ffi-alloc 120)) (rq (ffi-alloc 208)) (po (ffi-alloc 368)) (tp (ffi-alloc 64)) (tk (ffi-alloc 32)) (s4 (ffi-alloc 16)))"
+      "    (zero-buf! arr 0 64) (zero-buf! ca 0 512) (zero-buf! ht 0 256) (zero-buf! mt 0 104) (zero-buf! ax 0 64) (zero-buf! ao 0 24) (zero-buf! pd 0 160) (zero-buf! pa 0 120) (zero-buf! rq 0 208) (zero-buf! po 0 368) (zero-buf! tp 0 64) (zero-buf! tk 0 32) (zero-buf! s4 0 16)"
       "    (chk! \"fp8 dt/ep/qv/sc\" (and (fx= (fp8-dt 0) 65820) (fx= (fp8-ep 7) 196612) (fx= (fp8-qv 64 128 256) 1) (fx= (fp8-sc 70000) 131072)))"
       "    (ffi-write-i64 arr 0 11) (ffi-write-i64 arr 16 22)"
       "    (chk! \"fp8 find_u64\" (and (fx= (fp8-f64 arr 64 16 4 22) 1) (fx= (fp8-f64 arr 4 16 4 22) -1)))"
@@ -323,16 +324,16 @@
       "    (chk! \"fp8 aux vec\" (and (fx= (fp8-aux ax 64 ao 24) 0) (fx= (ffi-read-i64-fx ao 16) 1) (fx= (ffi-read-i64-fx ao 0) 2)))"
       "    (ffi-write-i64 ax 0 2) (ffi-write-i64 ax 8 1152921504606846975)"
       "    (chk! \"fp8 aux huge clamp\" (and (fx= (fp8-aux ax 64 ao 24) 0) (fx= (ffi-read-i64-fx ao 0) 65535)))"
-      "    (ffi-write-i64 pr 0 4) (ffi-write-i64 pr 8 2) (ffi-write-i64 pr 56 1)"
-      "    (chk! \"fp8 post epi\" (fx= (fp8-pepi pr 112) 8388628))"
+      "    (ffi-write-i64 pd 0 17) (ffi-write-i64 pd 8 29) (ffi-write-u32 pd 40 2) (ffi-write-i64 pd 88 81)"
+      "    (chk! \"fp8 post desc/args\" (and (fx= (fp8-pdesc pd 160 4 0 4) 8388628) (fx= (fp8-pargs pd 160 71 8388628 pa 120) 1) (fx= (ffi-read-i64-fx pa 0) 71) (fx= (ffi-read-i64-fx pa 8) 81) (fx= (ffi-read-i64-fx pa 80) 17) (fx= (ffi-read-i64-fx pa 88) 29) (fx= (ffi-read-i64-fx pa 96) 8388628)))"
       "    (ffi-write-i64 rq 0 64) (ffi-write-i64 rq 8 128) (ffi-write-i64 rq 16 256) (ffi-write-i64 rq 32 1) (ffi-write-i64 rq 56 2) (ffi-write-i64 rq 96 1065353216) (ffi-write-i64 rq 112 4096) (ffi-write-i64 rq 120 8192) (ffi-write-i64 rq 136 16384) (ffi-write-i64 rq 200 1)"
       "    (chk! \"fp8 plan ok\" (and (fx= (fp8-plan rq 208 po 368) 0) (fx= (fxand (ffi-read-i64-fx po 120) 1) 1)))"
       "    (chk! \"fp8 tune plan\" (and (fx= (fp8-tplan 1024 1024 1024 14 tp 64) 1) (fx= (ffi-read-i64-fx tp 24) 64)))"
       "    (chk! \"fp8 topk/ens/med3\" (and (fx= (fp8-tki tk 32 1024 7 50) 1) (fx= (fp8-t4e tk 32 1 0) 2) (fx= (fp8-med3 9 3 6) 6)))"
       "    (ffi-write-u32 s4 0 40) (ffi-write-u32 s4 4 10) (ffi-write-u32 s4 8 30) (ffi-write-u32 s4 12 20)"
       "    (chk! \"fp8 sort4\" (and (fx= (fp8-s4 s4 16) 0) (fx= (ffi-read-u32 s4 0) 10) (fx= (ffi-read-u32 s4 12) 40)))"
-      "    (ffi-free arr) (ffi-free ca) (ffi-free ht) (ffi-free mt) (ffi-free ax) (ffi-free ao) (ffi-free pr) (ffi-free rq) (ffi-free po) (ffi-free tp) (ffi-free tk) (ffi-free s4)"
-      "    (print \"[OK] Direct C-ABI FP8 leaves (14 fp8_as_* functions)\") t))")
+      "    (ffi-free arr) (ffi-free ca) (ffi-free ht) (ffi-free mt) (ffi-free ax) (ffi-free ao) (ffi-free pd) (ffi-free pa) (ffi-free rq) (ffi-free po) (ffi-free tp) (ffi-free tk) (ffi-free s4)"
+      "    (print \"[OK] Direct C-ABI FP8 leaves (15 fp8_as_* functions)\") t))")
     "\n"))
 
 ;; Direct C-ABI driver part 4: tests for the original 33 lt_as_* leaves (including overflow/bounds guards).
@@ -668,7 +669,8 @@
       "    (void)lt_as_trial_plan(b,l1,a,o,l2,o,l2,w,l3); (void)lt_as_trial_step(w,l3,c);"
       "    (void)fp8_as_dtype_info(a); (void)fp8_as_epi_info(a); (void)fp8_as_qgemm_valid(a, c, d); (void)fp8_as_scratch_cap(a);"
       "    (void)fp8_as_find_u64(b, l1, a, c, d); (void)fp8_as_cache_lookup(b, l1, o, l2, w, l3); (void)fp8_as_aux_grid(b, l1, o, l2);"
-      "    (void)fp8_as_post_epi_flags(b, l1); (void)fp8_as_plan_gemm(b, l1, o, l2); (void)fp8_as_tune_plan(a, c, d, w3b_pick(&seed), o, l2);"
+      "    (void)fp8_as_post_desc_flags(b, l1, a, c, d); (void)fp8_as_post_args(b, l1, a, c, o, l2);"
+      "    (void)fp8_as_plan_gemm(b, l1, o, l2); (void)fp8_as_tune_plan(a, c, d, w3b_pick(&seed), o, l2);"
       "    (void)fp8_as_topk_insert(b, l1, a, c, d); (void)fp8_as_top4_ensure(b, l1, a, c); (void)fp8_as_median3_u32(a, c, d); (void)fp8_as_sort4_u32(b, l1);"
       "    (void)fp4_as_verb_id(b, l1, a); (void)fp4_as_parse_mode(b, l1); (void)fp4_as_slot_overlap(b, l1, o, l2);"
       "    (void)fp4_as_cache_lookup(b, l1, o, l2, w, l3); (void)fp4_as_tune_cfg(a, c, d, w3b_pick(&seed), o, l2);"

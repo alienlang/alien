@@ -1897,6 +1897,7 @@
         ("W2C PathGuard + FP8 + AsyncCkpt + RecSys E2E freestanding leaves (nm -u, .so, UBSan)" "ffi/host_leaves" "m18_w2c_ckpt_wire_fs_test" ok)
         ("W1C rt_ops planning/validation leaf (nm -u, hidden x86/AArch64/Mach-O, UBSan C-ABI differentials, live daemon pins)" "ffi/host_leaves" "m18_w1c_rt_ops_fs_test" passed)
         ("W2D CUDA kernels + XFORM freestanding Typed Alien-S leaves (nm -u, .so, UBSan)" "ffi/host_leaves" "m18_w2d_kernels_xform_fs_test" ok)
+        ("CUDA launch C ABI (FlashAttention, XFORM, FP8)" "ffi/cuda_leaves" "m18_cuda_launch_abi_test" ok)
         ("W2G FFI/MoE/Pretrain/AWQ freestanding Typed Alien-S leaves (nm -u, .so, UBSan)" "ffi/host_leaves" "m18_w2g_ffi_moe_awq_fs_test" ok)
         ("W7 DLPack/FeatPrep/Interact freestanding Typed Alien-S leaves (Gates 1-4, Valgrind, UBSan)" "runtime_leaves" "m18_w7_dlpack_feat_fs_test" ok)
         ("W10 Hopper/Flash/MLA freestanding Typed Alien-S leaves (Gates 1-4, Valgrind, UBSan)" "ffi/cuda_leaves" "m18_w10_hopper_flash_fs_test" "PASS: M18_W10_HOPPER_FLASH_FS_OK")

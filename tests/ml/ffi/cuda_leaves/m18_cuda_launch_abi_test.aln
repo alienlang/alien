@@ -1,0 +1,450 @@
+#!/usr/bin/env alien-run
+;;; Production C11 caller for the CUDA launch leaves. No CUDA installation is required.
+;;; Set ALIEN_ML_CUDA_LAUNCH_MUTANTS=1 to run the full 19-mutant GCC SSP + Valgrind + Clang UBSan gate.
+
+(import sh :as sh)
+(import str :as s)
+(import ml.runtime_build :as rb)
+
+;; A checked subprocess preserves diagnostics and treats setup failures as failures, never as mutant kills.
+(def- checked ((argv (list str))) -> str (!exec)
+  (let ((r (sh/exec-cmd argv "")))
+    (if (fx= (at r 0) 0) (at r 1)
+      (error (cat (string-join argv " ") "\n" (at r 1) (at r 2))))))
+
+;; Mock FA4 hook installed between rt_cuda_flash_fa4_sm100.h and alien_ml_rt.c so production headers stay untouched.
+(def- fa4-mock-c () -> (list str)
+  (list
+    "#include \"rt_common.h\""
+    "#include \"rt_cublas.h\""
+    "#include \"rt_cuda_sm90a_wgmma.h\""
+    "#include \"rt_cuda_flash_b128.h\""
+    "static int fa4_rc; static unsigned fa4_calls, fa4_wrong;"
+    "static uint64_t fa4_ptrs[9]; static int fa4_sh[8]; static uint32_t fa4_sb;"
+    "static int mock_fa4_bwd(RtState *s, CUdeviceptr q, CUdeviceptr k, CUdeviceptr v, CUdeviceptr dout,"
+    "                        CUdeviceptr norm, CUdeviceptr delta, CUdeviceptr dq, CUdeviceptr dk, CUdeviceptr dv,"
+    "                        int b, int hq, int hkv, int sq, int sk, int d, float scale, int causal, int bshd,"
+    "                        char *ec, char *eb, size_t ez) {"
+    "    uint64_t gp[9] = {q, k, v, dout, norm, delta, dq, dk, dv};"
+    "    int gs[8] = {b, hq, hkv, sq, sk, d, causal, bshd};"
+    "    uint32_t sb = 0; memcpy(&sb, &scale, 4);"
+    "    if (!s || sb != fa4_sb) fa4_wrong++;"
+    "    for (unsigned i = 0; i < 9; ++i) if (gp[i] != fa4_ptrs[i]) fa4_wrong++;"
+    "    for (unsigned i = 0; i < 8; ++i) if (gs[i] != fa4_sh[i]) fa4_wrong++;"
+    "    ++fa4_calls;"
+    "    if (fa4_rc < 0) { strcpy(ec, \"ERR_CUDA\"); snprintf(eb, ez, \"mock fa4 error\"); }"
+    "    return fa4_rc;"
+    "}"
+    "#define rt_fa4_sm100_try_bf16_bwd mock_fa4_bwd"
+    "#define main cuda_launch_daemon_main"
+    "#include \"alien_ml_rt.c\""
+    "#undef main"
+    "#undef rt_fa4_sm100_try_bf16_bwd"))
+
+;; Shared recording mocks for cuLaunchKernel, cuMemsetD32Async, and cuModuleGetFunction.
+(def- mock-harness-c () -> (list str)
+  (list
+    "#define R(x) (const uint8_t *)&(x), (int64_t)sizeof(x)"
+    "#define W(x) (uint8_t *)&(x), (int64_t)sizeof(x)"
+    "#define CHECK(c) do { if (!(c)) { fprintf(stderr, \"FAIL: %s\\n\", #c); return 1; } } while (0)"
+    "typedef struct { CUfunction fn; unsigned gx, gy, bx, smem, argc; uint32_t m8; uint64_t a[15]; } ExpLaunch;"
+    "typedef struct { CUdeviceptr p; unsigned v; size_t n; CUstream s; } MemRec;"
+    "static RtState st; static unsigned call, wrong, fail_at, exp_n, mem_n;"
+    "static const ExpLaunch *exp_seq; static CUstream exp_stream; static MemRec mem_rec[8];"
+    "static uint64_t arg(void **p, unsigned i, size_t bytes) { uint64_t v = 0; memcpy(&v, p[i], bytes); return v; }"
+    "static CUresult mock_launch(CUfunction fn, unsigned x, unsigned y, unsigned z, unsigned bx, unsigned by, unsigned bz,"
+    "                            unsigned sm, CUstream stream, void **p, void **extra) {"
+    "    unsigned i = call++;"
+    "    if (i >= exp_n) { wrong++; return 1; }"
+    "    const ExpLaunch *e = &exp_seq[i];"
+    "    if (fn != e->fn || x != e->gx || y != e->gy || z != 1 || bx != e->bx || by != 1 || bz != 1 ||"
+    "        sm != e->smem || stream != exp_stream || extra) wrong++;"
+    "    for (unsigned j = 0; j < e->argc; ++j)"
+    "        if (arg(p, j, ((e->m8 >> j) & 1u) ? 8 : 4) != e->a[j]) wrong++;"
+    "    return i == fail_at ? 1 : CUDA_SUCCESS;"
+    "}"
+    "static CUresult mock_memset(CUdeviceptr p, unsigned v, size_t n, CUstream s) {"
+    "    if (mem_n < 8) mem_rec[mem_n] = (MemRec){p, v, n, s};"
+    "    ++mem_n; return CUDA_SUCCESS;"
+    "}"
+    "static CUresult mock_get_fn(CUfunction *out, CUmodule mod, const char *name) {"
+    "    if (mod != st.cu.flash.mod) return 1;"
+    "    for (unsigned i = 0; i < RT_FLASH_TRAIN_NFN; ++i)"
+    "        if (!strcmp(name, RT_FLASH_TRAIN_FN[i])) { *out = (CUfunction)(uintptr_t)(0x100u + i); return CUDA_SUCCESS; }"
+    "    return 1;"
+    "}"
+    "static int chk_args(const uint64_t *got, const uint64_t *want, unsigned n) {"
+    "    for (unsigned i = 0; i < n; ++i) if (got[i] != want[i]) return 0;"
+    "    return 1;"
+    "}"))
+
+;; Exercises S3, deterministic, V2, GQA accum, IEEE, and FA4 FlashAttention backward paths through leaf and C.
+(def- flash-c () -> (list str)
+  (list
+    "static int test_flash(void) {"
+    "    unsetenv(\"ALIEN_ML_FLASH_BWD_V2\");"
+    "    RtSlot slots[RT_FLASH_NSLOTS] = {0}, *p[RT_FLASH_NSLOTS];"
+    "    static const unsigned order[] = {RT_FLASH_Q, RT_FLASH_K, RT_FLASH_V, RT_FLASH_DO, RT_FLASH_NORM,"
+    "        RT_FLASH_DELTA, RT_FLASH_DQ, RT_FLASH_DK, RT_FLASH_DV, RT_FLASH_O};"
+    "    uint64_t ptrs[10]; RtFaBwdSchedule plan;"
+    "    for (unsigned i = 0; i < RT_FLASH_NSLOTS; ++i) p[i] = &slots[i];"
+    "    for (unsigned i = 0; i < 10; ++i) p[order[i]]->dev_ptr = ptrs[i] = 0x1100u + i * 0x100u;"
+    "    p[RT_FLASH_Q]->dtype = DT_BF16; p[RT_FLASH_DQ]->numel = 4000;"
+    "    p[RT_FLASH_DK]->numel = 4100; p[RT_FLASH_DV]->numel = 4200;"
+    "    RtFlashShape sh = {.b=2, .hq=4, .hkv=2, .sq=129, .sk=256, .d=128, .scale=0.125f};"
+    "    const uint64_t f1_exp[15] = {0x1100, 0x1200, 0x1300, 0x1400, 0x1500, 0x1600, 0x1700, 0x1800, 0x1900,"
+    "        129, 256, 4, 2, UINT32_C(0x3e000000), 0};"
+    "    CHECK(w4a_fa_bwd_schedule(R(sh), 11, R(ptrs), W(plan)) == 4);"
+    "    CHECK(plan.step[0].kind == FA_BWD_DELTA && plan.step[1].kind == FA_BWD_ZERO_DQ);"
+    "    CHECK(plan.step[2].kind == FA_BWD_FUSED && plan.step[2].gx == 4 && plan.step[2].smem == 61312 && chk_args(plan.step[2].args, f1_exp, 15));"
+    "    CHECK(plan.step[3].kind == FA_BWD_DET_DQ && plan.step[3].gx == 3 && plan.step[3].gy == 8);"
+    "    CHECK(w4a_fa_bwd_schedule(R(sh), 12, R(ptrs), W(plan)) == 2);"
+    "    CHECK(plan.step[0].kind == FA_BWD_PREP && plan.step[0].args[8] == 131072);"
+    "    CHECK(plan.use_v2 && plan.step[1].smem == 150016 && plan.step[1].bx == 256 && chk_args(plan.step[1].args, f1_exp, 15));"
+    "    sh.accum = 1;"
+    "    CHECK(w4a_fa_bwd_schedule(R(sh), 8, R(ptrs), W(plan)) == 2 && plan.step[0].kind == FA_BWD_ZERO_KV);"
+    "    CHECK(w4a_fa_bwd_schedule(R(sh), 10, R(ptrs), W(plan)) == 2 && plan.step[0].kind == FA_BWD_DET_KV);"
+    "    static const int64_t bad_fl[] = {1, 7, 14, 16, -1};"
+    "    for (unsigned i = 0; i < 5; ++i) {"
+    "        memset(&plan, 0x5a, sizeof(plan));"
+    "        CHECK(w4a_fa_bwd_schedule(R(sh), bad_fl[i], R(ptrs), W(plan)) == -1 && plan.step[0].kind == UINT64_C(0x5a5a5a5a5a5a5a5a));"
+    "    }"
+    "    memset(&plan, 0x5a, sizeof(plan));"
+    "    CHECK(w4a_fa_bwd_schedule(R(sh), 8, R(ptrs), (uint8_t *)&plan, sizeof(plan)-1) == -1 && plan.step[0].kind == UINT64_C(0x5a5a5a5a5a5a5a5a));"
+    "    sh.accum = 0; st.cu.stream = (CUstream)(uintptr_t)0x33; exp_stream = st.cu.stream;"
+    "    st.cu.cuLaunchKernel = mock_launch; st.cu.cuMemsetD32Async = mock_memset; st.cu.cuModuleGetFunction = mock_get_fn;"
+    "    st.cu.flash.delta[0] = (CUfunction)(uintptr_t)0x10; st.cu.flash.delta[1] = (CUfunction)(uintptr_t)1;"
+    "    st.cu.flash.dq[1][2] = (CUfunction)(uintptr_t)2; st.cu.flash.dkv[1][2] = (CUfunction)(uintptr_t)3;"
+    "    st.cu.flash.mod = (CUmodule)(uintptr_t)0xbeef; st.cu.flash.det_mod = (CUmodule)(uintptr_t)0xdead;"
+    "    st.cu.flash.det_fn[RT_FLASH_DET_DQ128] = (CUfunction)(uintptr_t)0x302;"
+    "    st.cu.flash.det_fn[RT_FLASH_DET_KV128] = (CUfunction)(uintptr_t)0x306;"
+    "    st.cu.flash.bwd_v2_fn[0] = (CUfunction)(uintptr_t)0x200; st.cu.flash.bwd_v2_fn[1] = (CUfunction)(uintptr_t)0x201;"
+    "    const ExpLaunch s3_exp[3] = {"
+    "        {(CUfunction)(uintptr_t)1, 258, 1, 128, 0, 5, 0x7u, {0x1a00, 0x1400, 0x1600, 1032, 128}},"
+    "        {(CUfunction)(uintptr_t)2, 24, 1, 128, 0, 13, 0x7fu, {0x1100, 0x1200, 0x1300, 0x1400, 0x1500, 0x1600, 0x1700, 129, 256, 4, 2, UINT32_C(0x3e000000), 0}},"
+    "        {(CUfunction)(uintptr_t)3, 16, 1, 128, 0, 14, 0xffu, {0x1100, 0x1200, 0x1300, 0x1400, 0x1500, 0x1600, 0x1800, 0x1900, 129, 256, 4, 2, UINT32_C(0x3e000000), 0}}};"
+    "    char ec[64], eb[256]; exp_seq = s3_exp; exp_n = 3; call = wrong = 0; fail_at = 99;"
+    "    CHECK(rt_cuda_flash_bwd(&st, p, sh, false, false, ec, eb, sizeof(eb)));"
+    "    CHECK(call == 3 && !wrong && st.cuda_launches == 3 && p[RT_FLASH_DELTA]->flash_delta_ready == 1);"
+    "    fail_at = 1; call = 0;"
+    "    CHECK(!rt_cuda_flash_bwd(&st, p, sh, false, false, ec, eb, sizeof(eb)));"
+    "    CHECK(call == 2 && !wrong && st.poisoned && p[RT_FLASH_DELTA]->flash_delta_ready == 0);"
+    "    st.poisoned = false; st.cu.is_capturing = true; st.cu.capturing_gid = 1; st.cgraphs[1].in_use = true; st.cgraphs[1].failed_capture = false; call = 0;"
+    "    CHECK(!rt_cuda_flash_bwd(&st, p, sh, false, false, ec, eb, sizeof(eb)) && !st.poisoned && st.cgraphs[1].failed_capture);"
+    "    st.cu.is_capturing = false; st.cgraphs[1].in_use = false; st.cgraphs[1].failed_capture = false;"
+    "    RtFlashShape sh2 = {.b=2, .hq=4, .hkv=2, .sq=300, .sk=300, .d=128, .scale=0.125f, .causal=1};"
+    "    const uint64_t prep_det[9] = {0x1a00, 0x1400, 0x1600, 0x1700, 0x1800, 0x1900, 2400, 128, 0};"
+    "    const uint64_t prep_v2[9]  = {0x1a00, 0x1400, 0x1600, 0x1700, 0x1800, 0x1900, 2400, 128, 153600};"
+    "    const uint64_t kv_det[14]  = {0x1100, 0x1200, 0x1300, 0x1400, 0x1500, 0x1600, 0x1800, 0x1900, 300, 300, 4, 2, UINT32_C(0x3e000000), 1};"
+    "    const uint64_t dq_det[13]  = {0x1100, 0x1200, 0x1300, 0x1400, 0x1500, 0x1600, 0x1700, 300, 300, 4, 2, UINT32_C(0x3e000000), 1};"
+    "    const uint64_t f2_exp[15]  = {0x1100, 0x1200, 0x1300, 0x1400, 0x1500, 0x1600, 0x1700, 0x1800, 0x1900, 300, 300, 4, 2, UINT32_C(0x3e000000), 1};"
+    "    unsigned sm_kv = (unsigned)w4a_fa_det_smem(RT_FLASH_DET_KV128), sm_dq = (unsigned)w4a_fa_det_smem(RT_FLASH_DET_DQ128);"
+    "    CHECK(w4a_fa_bwd_schedule(R(sh2), 10, R(ptrs), W(plan)) == 3 && plan.kvi == RT_FLASH_DET_KV128 && plan.dqi == RT_FLASH_DET_DQ128);"
+    "    CHECK(plan.step[0].kind == FA_BWD_PREP && plan.step[0].gx == 151 && plan.step[0].bx == 256 && chk_args(plan.step[0].args, prep_det, 9));"
+    "    CHECK(plan.step[1].kind == FA_BWD_DET_KV && plan.step[1].gx == 4 && plan.step[1].gy == 5 && plan.step[1].bx == 128 && plan.step[1].smem == sm_kv && chk_args(plan.step[1].args, kv_det, 14));"
+    "    CHECK(plan.step[2].kind == FA_BWD_DET_DQ && plan.step[2].gx == 5 && plan.step[2].gy == 8 && plan.step[2].bx == 128 && plan.step[2].smem == sm_dq && chk_args(plan.step[2].args, dq_det, 13));"
+    "    CHECK(w4a_fa_bwd_schedule(R(sh2), 12, R(ptrs), W(plan)) == 2 && plan.use_v2);"
+    "    CHECK(plan.step[0].kind == FA_BWD_PREP && plan.step[0].gx == 151 && plan.step[0].bx == 256 && chk_args(plan.step[0].args, prep_v2, 9));"
+    "    CHECK(plan.step[1].kind == FA_BWD_FUSED && plan.step[1].gx == 8 && plan.step[1].gy == 3 && plan.step[1].bx == 256 && plan.step[1].smem == 150016 && chk_args(plan.step[1].args, f2_exp, 15));"
+    "    ExpLaunch det_exp[3] = {"
+    "        {(CUfunction)(uintptr_t)(0x100u + RT_FLASH_TRAIN_PREP), 151, 1, 256, 0, 9, 0x13fu, {0}},"
+    "        {(CUfunction)(uintptr_t)0x306, 4, 5, 128, sm_kv, 14, 0xffu, {0}},"
+    "        {(CUfunction)(uintptr_t)0x302, 5, 8, 128, sm_dq, 13, 0x7fu, {0}}};"
+    "    memcpy(det_exp[0].a, prep_det, sizeof(prep_det)); memcpy(det_exp[1].a, kv_det, sizeof(kv_det)); memcpy(det_exp[2].a, dq_det, sizeof(dq_det));"
+    "    st.deterministic = true; exp_seq = det_exp; exp_n = 3; call = wrong = 0; fail_at = 99;"
+    "    CHECK(rt_cuda_flash_bwd(&st, p, sh2, true, false, ec, eb, sizeof(eb)));"
+    "    CHECK(call == 3 && !wrong && st.cu.flash.det_launches == 1 && st.cu.flash.bwd_v2_launches == 0 && p[RT_FLASH_DELTA]->flash_delta_ready == 1);"
+    "    fail_at = 0; call = 0; st.poisoned = false;"
+    "    CHECK(!rt_cuda_flash_bwd(&st, p, sh2, true, false, ec, eb, sizeof(eb)) && call == 1 && !st.poisoned);"
+    "    st.deterministic = false; memcpy(fa4_ptrs, ptrs, sizeof(fa4_ptrs)); fa4_sb = UINT32_C(0x3e000000);"
+    "    int s2_arr[8] = {2, 4, 2, 300, 300, 128, 1, 0}; memcpy(fa4_sh, s2_arr, sizeof(fa4_sh));"
+    "    ExpLaunch v2_exp[2] = {"
+    "        {(CUfunction)(uintptr_t)(0x100u + RT_FLASH_TRAIN_PREP), 151, 1, 256, 0, 9, 0x13fu, {0}},"
+    "        {(CUfunction)(uintptr_t)0x200, 8, 3, 256, 150016, 15, 0x1ffu, {0}}};"
+    "    memcpy(v2_exp[0].a, prep_v2, sizeof(prep_v2)); memcpy(v2_exp[1].a, f2_exp, sizeof(f2_exp));"
+    "    fa4_rc = 0; fa4_calls = fa4_wrong = call = wrong = 0; fail_at = 99; exp_seq = v2_exp; exp_n = 2;"
+    "    CHECK(rt_cuda_flash_bwd(&st, p, sh2, true, false, ec, eb, sizeof(eb)));"
+    "    CHECK(call == 2 && !wrong && fa4_calls == 1 && !fa4_wrong && st.cu.flash.bwd_v2_launches == 1 && p[RT_FLASH_DELTA]->flash_delta_ready == 1);"
+    "    sh2.bshd = 1; fa4_sh[7] = 1; v2_exp[1].fn = (CUfunction)(uintptr_t)0x201; fa4_calls = fa4_wrong = call = wrong = 0;"
+    "    CHECK(rt_cuda_flash_bwd(&st, p, sh2, true, false, ec, eb, sizeof(eb)));"
+    "    CHECK(call == 2 && !wrong && fa4_calls == 1 && !fa4_wrong && st.cu.flash.bwd_v2_launches == 2 && p[RT_FLASH_DELTA]->flash_delta_ready == 2);"
+    "    sh2.bshd = 0; fa4_sh[7] = 0; v2_exp[1].fn = (CUfunction)(uintptr_t)0x200; fail_at = 0; st.poisoned = false; fa4_calls = call = wrong = 0;"
+    "    CHECK(!rt_cuda_flash_bwd(&st, p, sh2, true, false, ec, eb, sizeof(eb)));"
+    "    CHECK(call == 1 && !wrong && fa4_calls == 0 && st.poisoned && p[RT_FLASH_DELTA]->flash_delta_ready == 0);"
+    "    st.poisoned = false; st.cu.flash.bwd_v2_launches = 0; fail_at = 99; exp_seq = v2_exp; exp_n = 1;"
+    "    fa4_rc = -1; fa4_calls = fa4_wrong = call = wrong = 0;"
+    "    CHECK(!rt_cuda_flash_bwd(&st, p, sh2, true, false, ec, eb, sizeof(eb)));"
+    "    CHECK(call == 1 && !wrong && fa4_calls == 1 && !fa4_wrong && st.poisoned && !st.cu.flash.bwd_v2_launches && !p[RT_FLASH_DELTA]->flash_delta_ready);"
+    "    st.poisoned = false; sh2.accum = 1; call = mem_n = 0;"
+    "    CHECK(!rt_cuda_flash_bwd(&st, p, sh2, true, false, ec, eb, sizeof(eb)) && !strcmp(ec, \"ERR_INVALID_ARG\") && !call && !mem_n);"
+    "    sh2.accum = 0; fa4_rc = 1; fa4_calls = fa4_wrong = call = wrong = 0;"
+    "    CHECK(rt_cuda_flash_bwd(&st, p, sh2, true, false, ec, eb, sizeof(eb)));"
+    "    CHECK(call == 1 && !wrong && fa4_calls == 1 && !fa4_wrong && !st.poisoned && !st.cu.flash.bwd_v2_launches && p[RT_FLASH_DELTA]->flash_delta_ready == 1);"
+    "    RtFlashShape sh_gqa = sh2; sh_gqa.hkv = 1; sh_gqa.accum = 1; fa4_sh[2] = 1; fa4_rc = 0;"
+    "    st.cu.flash.bwd_v2_fn[0] = NULL; unsigned sm_t128 = (unsigned)w4a_fa_train_smem(RT_FLASH_TRAIN_BWD128);"
+    "    ExpLaunch gqa_exp[1] = {{(CUfunction)(uintptr_t)(0x100u + RT_FLASH_TRAIN_BWD128), 8, 5, 128, sm_t128, 15, 0x1ffu, {0}}};"
+    "    memcpy(gqa_exp[0].a, f2_exp, sizeof(f2_exp)); gqa_exp[0].a[12] = 4;"
+    "    exp_seq = gqa_exp; exp_n = 1; fa4_calls = fa4_wrong = call = wrong = mem_n = 0;"
+    "    CHECK(rt_cuda_flash_bwd(&st, p, sh_gqa, true, false, ec, eb, sizeof(eb)));"
+    "    CHECK(call == 1 && !wrong && fa4_calls == 1 && !fa4_wrong && !st.cu.flash.bwd_v2_launches && mem_n == 2);"
+    "    CHECK(mem_rec[0].p == 0x1800 && mem_rec[0].v == 0 && mem_rec[0].n == 4100 && mem_rec[0].s == st.cu.stream);"
+    "    CHECK(mem_rec[1].p == 0x1900 && mem_rec[1].v == 0 && mem_rec[1].n == 4200 && mem_rec[1].s == st.cu.stream);"
+    "    RtFlashShape sh_ie = {.b=2, .hq=4, .hkv=2, .sq=129, .sk=256, .d=64, .scale=0.125f};"
+    "    ExpLaunch ie_exp[2] = {"
+    "        {(CUfunction)(uintptr_t)0x10, 258, 1, 128, 0, 5, 0x7u, {0x1a00, 0x1400, 0x1600, 1032, 64}},"
+    "        {(CUfunction)(uintptr_t)(0x100u + RT_FLASH_IEEE_BWD), 4, 4, 128, 61312, 15, 0x1ffu, {0}}};"
+    "    memcpy(ie_exp[1].a, f1_exp, sizeof(f1_exp));"
+    "    exp_seq = ie_exp; exp_n = 2; call = wrong = mem_n = fa4_calls = 0;"
+    "    CHECK(rt_cuda_flash_bwd(&st, p, sh_ie, true, true, ec, eb, sizeof(eb)));"
+    "    CHECK(call == 2 && !wrong && !fa4_calls && mem_n == 1 && mem_rec[0].p == 0x1700 && mem_rec[0].n == 4000);"
+    "    return 0;"
+    "}"))
+
+;; Exercises scale-presence bits, amax_d zeroing, negative zero, m=70000 grid, and error reporting through C callers.
+(def- fp8-c () -> (list str)
+  (list
+    "static int test_fp8(void) {"
+    "    static RtFp8LtEngine eng; eng.fn_post_epilogue = (CUfunction)(uintptr_t)4; eng.fn_memset_d32_async = mock_memset;"
+    "    RtFp8GemmDesc d = {.m=17, .n=29, .d_dtype=RT_FP8_DT_E4M3, .bias_dtype=RT_FP8_DT_BF16, .scale_mode=RT_FP8_SCALE_ROWWISE,"
+    "        .c_ptr=81, .d_ptr=82, .bias_ptr=83, .scale_a_ptr=84, .scale_b_ptr=85, .scale_c_ptr=86, .scale_d_ptr=87,"
+    "        .amax_d_ptr=88, .row_amax_d_ptr=89, .alpha=0.5f, .beta=-0.0f};"
+    "    uint64_t out[15]; memset(out, 0x5a, sizeof(out));"
+    "    CHECK(!fp8_as_post_args(R(d), 71, 0, (uint8_t *)out, sizeof(out)-1) && out[0] == UINT64_C(0x5a5a5a5a5a5a5a5a));"
+    "    CHECK(fp8_as_post_desc_flags(NULL, 160, 4, 0, 0) == -1 && fp8_as_post_desc_flags((const uint8_t *)&d, 159, 4, 0, 0) == -1);"
+    "    int64_t base = fp8_as_post_desc_flags(R(d), RT_FP8_DT_F32, RT_FP8_EPI_NONE, 23);"
+    "    CHECK(base == 11526276 && !(base & 1048576));"
+    "    CHECK(fp8_as_post_desc_flags(R(d), RT_FP8_DT_F32, RT_FP8_EPI_NONE, 31) == (base | 1048576));"
+    "    d.amax_d_ptr = 0; CHECK(fp8_as_post_desc_flags(R(d), RT_FP8_DT_F32, RT_FP8_EPI_NONE, 31) == base); d.amax_d_ptr = 88;"
+    "    d.beta = 1.0f; CHECK(fp8_as_post_desc_flags(R(d), RT_FP8_DT_F32, RT_FP8_EPI_NONE, 23) == (base | 4194304));"
+    "    d.c_ptr = 0; CHECK(fp8_as_post_desc_flags(R(d), RT_FP8_DT_F32, RT_FP8_EPI_NONE, 23) == base); d.c_ptr = 81; d.beta = -0.0f;"
+    "    d.scale_c_ptr = 0; CHECK(fp8_as_post_desc_flags(R(d), RT_FP8_DT_F32, RT_FP8_EPI_NONE, 23) == (base & ~262144LL)); d.scale_c_ptr = 86;"
+    "    d.scale_d_ptr = 0; CHECK(fp8_as_post_desc_flags(R(d), RT_FP8_DT_F32, RT_FP8_EPI_NONE, 23) == (base & ~524288LL)); d.scale_d_ptr = 87;"
+    "    d.scale_a_ptr = 0; CHECK(fp8_as_post_desc_flags(R(d), RT_FP8_DT_F32, RT_FP8_EPI_NONE, 23) == (base & ~65536LL)); d.scale_a_ptr = 84;"
+    "    d.scale_b_ptr = 0; CHECK(fp8_as_post_desc_flags(R(d), RT_FP8_DT_F32, RT_FP8_EPI_NONE, 23) == (base & ~131072LL)); d.scale_b_ptr = 85;"
+    "    d.row_amax_d_ptr = 0; CHECK(fp8_as_post_desc_flags(R(d), RT_FP8_DT_F32, RT_FP8_EPI_NONE, 23) == (base & ~2097152LL)); d.row_amax_d_ptr = 89;"
+    "    const ExpLaunch p1[1] = {{(CUfunction)(uintptr_t)4, 17, 1, 256, 0, 15, 0xfffu,"
+    "        {71, 81, 82, 83, 84, 85, 86, 87, 88, 89, 17, 29, 11526788, 0x3f000000, 0x80000000}}};"
+    "    char ec[64], eb[256]; st.cu.cuLaunchKernel = mock_launch; exp_seq = p1; exp_n = 1; exp_stream = NULL;"
+    "    call = wrong = mem_n = 0; fail_at = 99;"
+    "    CHECK(rt_fp8_launch_post_epilogue(&st, &eng, NULL, 71, RT_FP8_DT_F32, &d, true, true, true, RT_FP8_EPI_BIAS, false, true, ec, eb, sizeof(eb)));"
+    "    CHECK(call == 1 && !wrong && !mem_n);"
+    "    d.m = 70000; CUstream s55 = (CUstream)(uintptr_t)0x55;"
+    "    const ExpLaunch p2[1] = {{(CUfunction)(uintptr_t)4, 70000, 1, 256, 0, 15, 0xfffu,"
+    "        {71, 81, 82, 83, 84, 85, 86, 87, 88, 89, 70000, 29, 10478212, 0x3f000000, 0x80000000}}};"
+    "    exp_seq = p2; exp_n = 1; exp_stream = s55; call = wrong = mem_n = 0;"
+    "    CHECK(rt_fp8_launch_post_epilogue(&st, &eng, s55, 71, RT_FP8_DT_F32, &d, true, true, true, RT_FP8_EPI_BIAS, true, false, ec, eb, sizeof(eb)));"
+    "    CHECK(call == 1 && !wrong && mem_n == 1 && mem_rec[0].p == 88 && mem_rec[0].v == 0 && mem_rec[0].n == 1 && mem_rec[0].s == s55);"
+    "    ec[0] = eb[0] = 0;"
+    "    CHECK(!rt_fp8_launch_post_epilogue(&st, &eng, NULL, 71, RT_FP8_DT_F32, NULL, true, true, true, RT_FP8_EPI_BIAS, false, false, ec, eb, sizeof(eb)));"
+    "    CHECK(!strcmp(ec, \"BAD_ARGS\") && strstr(eb, \"invalid FP8 post epilogue descriptor\"));"
+    "    eng.fn_memset_d32_async = NULL; ec[0] = eb[0] = 0;"
+    "    CHECK(!rt_fp8_launch_post_epilogue(&st, &eng, s55, 71, RT_FP8_DT_F32, &d, true, true, true, RT_FP8_EPI_BIAS, true, false, ec, eb, sizeof(eb)));"
+    "    CHECK(!strcmp(ec, \"ERR_CUDA\") && strstr(eb, \"cuMemsetD32Async\"));"
+    "    return 0;"
+    "}"))
+
+;; Verifies reference compaction in isolation, then XFORM_ZERO dispatch and every error-precedence path.
+(def- xform-c () -> (list str)
+  (list
+    "static int test_xform(void) {"
+    "    uint32_t spans[7][2] = {{0,0},{0,0},{0,0},{0,1},{1,5},{6,2},{8,1}};"
+    "    const uint8_t flat[] = \"0123+4no7\"; W8eXfIo io = {.ntoks=7, .n_args=4, .refs={{3,0,0},{4,0,5},{5,0,2},{6,0,3}}};"
+    "    CHECK(xf_as_decode_refs(flat, 9, R(spans), W(io)) == 5);"
+    "    CHECK(io.n_args == 1 && io.refs[0].handle == 123 && io.refs[0].eoff == 4 && io.refs[0].slot == 5);"
+    "    io.n_args = 1; io.refs[0].handle = 4; spans[4][0] = UINT32_MAX;"
+    "    CHECK(xf_as_decode_refs(flat, 9, R(spans), W(io)) == -2);"
+    "    CHECK(xf_as_decode_refs(flat, 9, R(spans), (uint8_t *)&io, sizeof(io)-1) == -2);"
+    "    st.slots[1] = (RtSlot){.in_use=1, .gen=1, .dtype=DT_F32, .numel=8, .is_cuda=true, .dev_ptr=0x1000};"
+    "    st.cu.cuMemsetD32Async = mock_memset; st.poisoned = false; mem_n = 0;"
+    "    char ec[64], eb[256]; char *t[] = {\"REQ\", \"1\", \"XFORM_ZERO\", \"32769+2\", \"3\"};"
+    "    CHECK(rt_xf_dispatch_vid(&st, 28, t[2], t, 5, ec, eb, sizeof(eb)));"
+    "    CHECK(mem_n == 1 && mem_rec[0].p == 0x1008 && mem_rec[0].v == 0 && mem_rec[0].n == 3 && mem_rec[0].s == st.cu.stream && st.slots[1].last_use_epoch == 1);"
+    "    t[3] = \"32769+no\";"
+    "    CHECK(!rt_xf_dispatch_vid(&st, 28, t[2], t, 5, ec, eb, sizeof(eb)) && !strcmp(ec, \"ERR_PARSE\") && strstr(eb, \"bad tensor token '32769+no'\") && mem_n == 1);"
+    "    t[3] = \"32770+2\"; t[4] = \"no\";"
+    "    CHECK(!rt_xf_dispatch_vid(&st, 28, t[2], t, 5, ec, eb, sizeof(eb)) && !strcmp(ec, \"ERR_INVALID_ARG\") && mem_n == 1);"
+    "    t[3] = \"32769+2\"; t[4] = \"no\";"
+    "    CHECK(!rt_xf_dispatch_vid(&st, 28, t[2], t, 5, ec, eb, sizeof(eb)) && !strcmp(ec, \"ERR_PARSE\") && strstr(eb, \"XFORM_ZERO: bad arguments\"));"
+    "    t[3] = \"32770+2\";"
+    "    CHECK(!rt_xf_dispatch_vid(&st, 28, t[2], t, 4, ec, eb, sizeof(eb)) && !strcmp(ec, \"ERR_PARSE\") && strstr(eb, \"XFORM_ZERO: bad arguments\"));"
+    "    char *m[] = {\"REQ\", \"1\", \"XFORM_GEMM_SWIGLU\", \"32769+0\", \"bogus_tok\", \"32769+0\", \"32769+0\", \"4\", \"4\", \"4\"};"
+    "    CHECK(!rt_xf_dispatch_vid(&st, 30, m[2], m, 10, ec, eb, sizeof(eb)) && !strcmp(ec, \"ERR_PARSE\") && strstr(eb, \"bad tensor token 'bogus_tok'\"));"
+    "    m[3] = \"32770+0\";"
+    "    CHECK(!rt_xf_dispatch_vid(&st, 30, m[2], m, 10, ec, eb, sizeof(eb)) && !strcmp(ec, \"ERR_INVALID_ARG\") && !strstr(eb, \"bad tensor token\"));"
+    "    char *sw[] = {\"REQ\", \"1\", \"XFORM_STATIC_WEIGHTS\", \"2\"}; st.cu.is_capturing = true;"
+    "    CHECK(!rt_xf_dispatch_vid(&st, 32, sw[2], sw, 4, ec, eb, sizeof(eb)) && !strcmp(ec, \"ERR_PARSE\"));"
+    "    st.cu.is_capturing = false;"
+    "    return 0;"
+    "}"))
+
+;; Writes one C translation unit using the real runtime inclusion order and real leaf objects.
+(def- caller-src () -> str
+  (string-join
+    (append (fa4-mock-c) (mock-harness-c) (flash-c) (fp8-c) (xform-c)
+            (list "int main(void) { return test_flash() || test_fp8() || test_xform(); }" ""))
+    "\n"))
+
+;; One-fault variants cover leaf semantics, launch-arg routing, FA4 dispatch, FP8 flags/grid, and XFORM error order.
+(def- mutants () -> (list (list str))
+  (list
+    (list "s3-query-grid" "kernels/rt_cuda_flash_attn_leaves.aln" "5 (* qh qt) 1 128 0" "5 (* kh qt) 1 128 0")
+    (list "flash-prep-nkv" "kernels/rt_cuda_flash_attn_leaves.aln" "(field-get FaBwdOut nkv bo 0) 0))" "(field-get FaBwdOut rows bo 0) 0))")
+    (list "flash-dq-misroute" "kernels/rt_cuda_flash_attn_leaves.aln" "(put-u64! out p (load-u64 ptrs 48))" "(put-u64! out p (load-u64 ptrs 56))")
+    (list "flash-det-prep-nkv" "kernels/rt_cuda_flash_attn_leaves.aln" "(if (= det 0) (field-get FaBwdOut nkv bo 0) 0)" "(field-get FaBwdOut nkv bo 0)")
+    (list "flash-dv-zero-drop" "rt_cuda_flash_attn.h"
+          "ok = rt_flash_zero(st, s[RT_FLASH_DK], errcode, errbuf, errsz) && rt_flash_zero(st, s[RT_FLASH_DV], errcode, errbuf, errsz);"
+          "ok = rt_flash_zero(st, s[RT_FLASH_DK], errcode, errbuf, errsz);")
+    (list "flash-fa4-disabled" "rt_cuda_flash_attn.h" "fa4 = (gate & 16) != 0;" "fa4 = false;")
+    (list "flash-fa4-err-ok" "rt_cuda_flash_attn.h"
+          "if (rc != 0) { ok = rc > 0; used_fa4 = true; break; }"
+          "if (rc != 0) { ok = true; used_fa4 = true; break; }")
+    (list "flash-fa4-v2-count" "rt_cuda_flash_attn.h"
+          "if (plan.use_v2 && !used_fa4) st->cu.flash.bwd_v2_launches++;"
+          "{ (void)used_fa4; if (plan.use_v2) st->cu.flash.bwd_v2_launches++; }")
+    (list "flash-wrong-function" "rt_cuda_flash_attn.h" "rt_cuda_flash_launch(st, fn[kind], names[kind]" "rt_cuda_flash_launch(st, fn[FA_BWD_DELTA], names[kind]")
+    (list "fp8-beta-argument" "kernels/rt_cublaslt_fp8_leaves.aln" "out 112 (load-u32 desc 64)" "out 112 (load-u32 desc 60)")
+    (list "fp8-negative-zero" "kernels/rt_cublaslt_fp8_leaves.aln" "(bit-and (load-u32 desc 64) 2147483647)" "(load-u32 desc 64)")
+    (list "fp8-do-amax-drop" "kernels/rt_cublaslt_fp8_leaves.aln" "(if (and (!= (bit-and control 8) 0) (!= (load-u64 desc 144) 0)) 1 0)" "0")
+    (list "fp8-scale-c-alias" "kernels/rt_cublaslt_fp8_leaves.aln"
+          "(field-put! Fp8PostReq has_scc req 0 (load-u64 desc 128))"
+          "(field-put! Fp8PostReq has_scc req 0 (load-u64 desc 136))")
+    (list "fp8-c-ptr-drop" "kernels/rt_cublaslt_fp8_leaves.aln"
+          "(and (!= (load-u64 desc 88) 0) (!= (bit-and (load-u32 desc 64) 2147483647) 0))"
+          "(!= (bit-and (load-u32 desc 64) 2147483647) 0)")
+    (list "fp8-m-clamp" "kernels/rt_cublaslt_fp8_leaves.aln"
+          "(if (or (< d0 1) (> d0 2147483647)) (return -1))\n            (set! gx d0)))"
+          "(if (or (< d0 1) (> d0 2147483647)) (return -1))\n            (set! gx (call-leaf fp8_clamp_grid d0 1))))")
+    (list "fp8-wrong-input" "rt_cublaslt_fp8.h" "fp8_as_post_args(F8_IN(*desc), (int64_t)in_p, flags" "fp8_as_post_args(F8_IN(*desc), (int64_t)(in_p + 1), flags")
+    (list "xform-dropped-offset" "kernels/rt_cuda_xform_leaves.aln" "io (+ dst 8) (load-u64 pair 8)" "io (+ dst 8) 0")
+    (list "xform-lost-diagnostic" "rt_cuda_xform_ops.h" "if (bad >= 0) return XF_ERR" "if (bad > 3) return XF_ERR")
+    (list "xform-err-order" "rt_cuda_xform_ops.h"
+          "    if (brc != 0) return XF_ERR(\"ERR_INVALID_ARG\", \"%s: invalid CUDA slot or offset (rc=%lld)\", verb, (long long)brc);\n    if (bad >= 0) return XF_ERR(\"ERR_PARSE\", \"bad tensor token '%s'\", toks[bad] ? toks[bad] : \"\");"
+          "    if (bad >= 0) return XF_ERR(\"ERR_PARSE\", \"bad tensor token '%s'\", toks[bad] ? toks[bad] : \"\");\n    if (brc != 0) return XF_ERR(\"ERR_INVALID_ARG\", \"%s: invalid CUDA slot or offset (rc=%lld)\", verb, (long long)brc);")))
+
+;; A mutation may only substitute exactly one occurrence of its pinned source anchor.
+(def- plant ((variant (list str)) (out str)) -> i64 (!fs !fs-ro)
+  (let* ((text (read-file (cat "ext/ml/" (at variant 1))))
+         (old (at variant 2))
+         (anchor (string-find text old 0)))
+    (if (or (fx< anchor 0) (fx>= (string-find text old (fx+ anchor (len old))) 0))
+      (error (cat "missing or ambiguous mutant anchor: " (car variant))))
+    (write-file out (s/replace-all text old (at variant 3)))
+    0))
+
+;; Memcheck treats all leak kinds as errors, including reachable allocations.
+(def- memcheck-argv ((bin str)) -> (list str)
+  (list "valgrind" "--error-exitcode=99" "--leak-check=full" "--errors-for-leak-kinds=all" bin))
+
+;; A kill is the caller's explicit failed check, not a compile error, trap, or sanitizer failure.
+(def- run-verdict ((argv (list str)) (mutant str)) -> i64 (!exec)
+  (if (equal mutant "")
+    (progn (checked argv) 0)
+    (let ((r (sh/exec-cmd (append (list "unshare" "--user" "--map-current-user" "--pid" "--fork" "--mount-proc" "--kill-child" "--") argv) "")))
+      (if (and (fx= (at r 0) 1) (fx>= (string-find (at r 2) "FAIL: " 0) 0)) 0
+        (error (cat mutant ": expected explicit assertion failure in " (car argv) "\n" (at r 1) (at r 2)))))))
+
+;; Splits compiler/preprocessor flags from linked .o paths, preserving order.
+(def- split-obj-flags ((flags (list str)) (cf (list str)) (of (list str))) -> (pair (list str) (list str))
+  (cond
+    ((null flags) (cons (reverse cf) (reverse of)))
+    ((s/ends-with (car flags) ".o")
+     (split-obj-flags (cdr flags) cf (cons (car flags) of)))
+    (t (split-obj-flags (cdr flags) (cons (car flags) cf) of))))
+
+;; A clean run and every optional mutation all use the same GCC SSP, Memcheck and UBSan matrix.
+;; When gobj/cobj are non-empty, links those precompiled caller objects instead of reparsing the 58 MB PTX TU.
+(def- run-matrix ((cflags (list str)) (objs (list str)) (libs (list str)) (src str) (bin str)
+                  (gobj str) (cobj str) (mutant str)) -> i64 (!io !fs-ro !exec)
+  (let* ((clean (equal mutant "")) (gcc (sh/which "gcc")) (clang (sh/which "clang"))
+         (vg (sh/which "valgrind")) (cc (or gcc (sh/which "cc") clang)))
+    (if (and (not clean) (or (null gcc) (null clang) (null vg)))
+      (error "the mutation gate requires GCC, Clang and Valgrind"))
+    (if (null cc) (error "no host C11 compiler for CUDA launch ABI checks"))
+    (if (equal gobj "")
+      (checked (append (list (str cc) "-fstack-protector-strong") cflags (list src "-o" bin) objs libs))
+      (checked (append (list (str cc) "-fstack-protector-strong" gobj "-o" bin) objs libs)))
+    (run-verdict (list bin) mutant)
+    (if clean (print (cat "[OK] stack-protected C11 caller (" (str cc) ")")))
+    (if (null vg) (print "[SKIP] Valgrind not installed")
+      (progn (run-verdict (memcheck-argv bin) mutant)
+             (if clean (print "[OK] Valgrind: 0 errors, 0 leaks"))))
+    (if (null clang) (print "[SKIP] Clang not installed")
+      (progn
+        (if (equal cobj "")
+          (checked (append (list (str clang) "-fsanitize=undefined" "-fsanitize-trap=undefined")
+                           cflags (list src "-o" bin) objs libs))
+          (checked (append (list (str clang) "-fsanitize=undefined" "-fsanitize-trap=undefined" cobj "-o" bin)
+                           objs libs)))
+        (run-verdict (list bin) mutant)
+        (if clean (print "[OK] Clang trapping UBSan"))))
+    (if (not clean) (print (cat "[KILLED] " mutant " (GCC SSP, Valgrind, Clang trapping UBSan)")))
+    0))
+
+;; Finds all object flag paths matching a single leaf object basename.
+(def- linked-objects ((flags (list str)) (suffix str) (acc (list str))) -> (list str)
+  (if (null flags) acc
+    (linked-objects (cdr flags) suffix (if (s/ends-with (car flags) suffix) (cons (car flags) acc) acc))))
+
+;; Replaces the already validated linked object path while preserving linker argument order.
+(def- replace-object ((flags (list str)) (old str) (new str)) -> (list str)
+  (if (null flags) nil
+    (cons (if (equal (car flags) old) new (car flags)) (replace-object (cdr flags) old new))))
+
+;; Installs each fault in private scratch; build and link against all other original production inputs.
+(def- run-mutants ((xs (list (list str))) (dir str) (cflags (list str)) (objs (list str)) (libs (list str))
+                   (src str) (bin str) (gobj str) (cobj str)) -> i64 (!io !fs !fs-ro !exec)
+  (if (null xs) 0
+    (let* ((v (car xs))
+           (subdir (sh/path-join dir (car v)))
+           (_mk (if (sh/mkdir-p subdir) t (error "cannot make private mutation directory")))
+           (name (sh/basename (at v 1)))
+           (msrc (sh/path-join subdir name))
+           (_plant (plant v msrc)))
+      (if (s/ends-with name ".aln")
+        (let* ((oname (cat (sub name 0 (fx- (len name) 4)) ".o"))
+               (o (sh/path-join subdir oname))
+               (matches (linked-objects objs (cat "/" oname) nil)))
+          (if (not (fx= (len matches) 1)) (error (cat "expected one linked object for " name)))
+          (checked (list "build/alien-run" "--lib-dir" "lib" "ext/ml/kernels/build_fs_leaf_obj.aln"
+                         "--src" msrc "--quoted-def" "auto" "--visibility" "hidden" "--out" o))
+          (run-matrix cflags (replace-object objs (car matches) o) libs src bin gobj cobj (car v)))
+        (progn
+          (if (and (equal name "rt_cublaslt_fp8.h")
+                  (not (sh/cp-file "ext/ml/rt_qgemm_fp8.h" (sh/path-join subdir "rt_qgemm_fp8.h"))))
+            (error "cannot install the FP8 mutation's parent header"))
+          (run-matrix (cons (cat "-I" subdir) cflags) objs libs src bin "" "" (car v))))
+      (run-mutants (cdr xs) dir cflags objs libs src bin gobj cobj))))
+
+;; Copies only the runtime TU so mutant headers take precedence over the read-only production include directory.
+(def- run-caller ((dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((overlay (rb/emit-ptx-overlays-into "." dir "ptx"))
+         (src (sh/path-join dir "caller.c"))
+         (bin (sh/path-join dir "caller"))
+         (gobj (sh/path-join dir "caller_gcc.o"))
+         (cobj (sh/path-join dir "caller_clang.o"))
+         (libs (list "-ldl" "-lm" "-pthread")))
+    (if (not (eq (car overlay) 'ok)) (error (str (cdr overlay))))
+    (if (not (sh/cp-file "ext/ml/alien_ml_rt.c" (sh/path-join dir "alien_ml_rt.c"))) (error "runtime caller setup failed"))
+    (write-file src (caller-src))
+    (let* ((parts (split-obj-flags (cdr overlay) nil nil))
+           (cflags (append (list "-std=c11" "-O0" "-Wall" "-Wextra" "-Werror" "-Iext/ml") (car parts)))
+           (objs (cdr parts))
+           (gcc (sh/which "gcc")) (clang (sh/which "clang")) (cc (or gcc (sh/which "cc") clang)))
+      (if (null cc) (error "no host C11 compiler for CUDA launch ABI checks"))
+      (checked (append (list (str cc) "-fstack-protector-strong" "-c") cflags (list src "-o" gobj)))
+      (if (not (null clang))
+        (checked (append (list (str clang) "-fsanitize=undefined" "-fsanitize-trap=undefined" "-c")
+                         cflags (list src "-o" cobj))))
+      (run-matrix cflags objs libs src bin gobj (if (null clang) "" cobj) "")
+      (if (equal (sh/getenv-or "ALIEN_ML_CUDA_LAUNCH_MUTANTS" "") "1")
+        (run-mutants (mutants) dir cflags objs libs src bin gobj cobj) 0))))
+
+;; Runs all caller checks and removes generated files even after a failed assertion or build.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((dir (sh/mktemp-dir "m18-cuda-launch-abi")))
+    (if (null dir) (error "cannot create CUDA launch ABI scratch directory")
+      (let ((r (xa-try (lambda () (run-caller dir)))))
+        (sh/rm-rf dir)
+        (if (eq (at r 0) 'ok)
+          (progn (print "M18_CUDA_LAUNCH_ABI_OK") 0)
+          (error (format-sexp r)))))))
