@@ -2912,9 +2912,13 @@ Standard typed error-handling modules imported with `--lib-dir lib`. Effectful w
 <summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
-import result; // pure: Option, None, Some, Result, Ok, Err, combinators, *-get-opt, from-try, parse-lisp-result
+// Pure: Option, None, Some, Result, Ok, Err, combinators, *-get-opt,
+// from-try, parse-lisp-result.
+import result;
 
-import result_io; // effectful: try-result, try-read-file, try-mmap-file, try-write-file, try-sys-exec
+// Effectful: try-result, try-read-file, try-mmap-file, try-write-file,
+// try-sys-exec.
+import result_io;
 ```
 
 </details>

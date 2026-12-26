@@ -8,7 +8,7 @@ This technical appendix holds the complete 64-module inventory, formal Lean 4 & 
 
 ## 2. Module Map
 
-All AlienDB library code lives under `lib/db/` as **64 modules** (`41,736 LOC`; the largest files are `acr_dist_alnr_node.aln` at `1,982 LOC` and `pager.aln` at `1,981 LOC`, both within the `2,000 LOC` cap), split cleanly between a pure `--caps none --strict-types` core and thin host/ACR shells.
+All AlienDB library code lives under `lib/db/` as **64 modules** (`41,747 LOC`; the largest files are `acr_dist_alnr_node.aln` at `1,982 LOC` and `pager.aln` at `1,878 LOC`, both within the `2,000 LOC` cap), split cleanly between a pure `--caps none --strict-types` core and thin host/ACR shells.
 
 - **Strict build & format gate (`64/64 PASS`):** every module builds under `--strict-types -O2` and passes `alien-fmt --check`:
   - ACR modules build with `--acr` (with `acr_dist_alnr`, `acr_dist_aql_alnr`, `acr_dist_aql_join`, and `acr_dist_stream` built as `--acr` ELFs for `!exec`).
@@ -19,7 +19,7 @@ All AlienDB library code lives under `lib/db/` as **64 modules** (`41,736 LOC`; 
 
 AlienDB splits its 64 modules into two strict profiles so nothing outside the core is linked unless your program imports it:
 
-- **Core / lite** (27 modules, 17,814 LOC)
+- **Core / lite** (27 modules, 17,825 LOC)
   - **Engine & AQL:** `types`, `btree`, `cidx`, `store`, `dense`, `dsl`, `ssi`, `aql`, `aql_opt`
   - **Storage & pager:** `wal`, `wal_fast`, `storage`, `pager`, `pager_wb`, `pager_gap`, `pager_inline`, `pager_mmap`, `pager_schema`, `pitr`
   - **Embedding & network:** `embed_c`, `embed_reactive`, `embed_reactive_core`, `embed_wasm_accounts`, `embed_lite_core`, `embed_lite_wasm`, `embed_lite_c`, `acr_alnr_srv`
@@ -234,7 +234,7 @@ AlienDB splits its 64 modules into two strict profiles so nothing outside the co
   - **Artifacts**: `tests/db/fuzz_db_test.aln`, `tests/db/storage/fuzz_storage_wire_test.aln`
   - **Scope & Guarantee**: **3,150+ seeded fuzz cases** testing packed B+Tree bulk delete/reinsert, 500 corrupt mutations + every-offset truncation across Manifest/Ckpt/WAL codecs (`xa-try` 0 traps), multi-table SI schedules, and SQL rendering quoting.
   - Also verifies AQL SIMD/index/scalar aggregate parity, 256-slot `fd-mmap-*` ABA exhaustion, and 1..128-entry `io_uring` batch boundaries under `--gc-size 65536`.
-- **Durability & Security Hardening Invariants (verified across `63/63` CI suites):**
+- **Durability & Security Hardening Invariants (covered by the `65` suites of `make test-db`):**
   - **Pager & `pager_schema`:** `sync=0` WAL `fdatasync` barrier before checkpoint publication, single-`pwrite` WAL block writes, per-file vacuum generation word to fence stale readers across online compaction, and `O_CREAT|O_EXCL|O_NOFOLLOW` temp staging for `schema.aps.tmp`.
   - **WAL & `wal_fast`:** 32 KiB batched checkpoint writes in `wal_fast`, streaming chunked WAL replay to bound recovery memory, and sticky `last-ckpt-err` latching so failed checkpoints never silently advance.
   - **Distributed 2PC & Raft:** 2PC payload digest verification and durable primary epoch fencing across `acr_dist_alnr*`, plus Raft torn-tail atomic truncation and corrupt-metadata fail-closed startup in `acr_raft_tcp`.
@@ -276,7 +276,7 @@ All comparisons use identical datasets, schemas, and strictly asserted bit-exact
 **`PROOFS & RELIABILITY`**
 
 - **Machine-checked proofs:** `434` public proofs (`356` model + `68` extracted-code across `11` modules + `10` `--verify`, `0 sorry`)
-- **Strict build gate:** `64/64` `lib/db` modules passing `--strict-types -O2` and `63/63` CI suites
+- **Strict build gate:** `64/64` `lib/db` modules passing `--strict-types -O2` and `65` suites in `make test-db`
 - **Chaos testing:** `12,100` chaos-swarm trials (`0` lingering processes)
 
 </blockquote>

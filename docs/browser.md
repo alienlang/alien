@@ -41,17 +41,18 @@ The [Linux results](../bench/browser/results.json) separate the 12-round five-en
 
 The runner checks that both paths produce identical drawing commands and `1280x720` RGBA pixels. The timed HTML adapter restores the five-column grid. HTML starts with a static click count; AML evaluates a binding.
 
-- **First visible frame:** Binary AML takes **156 us** vs `181 us` for HTML (**1.16x faster**) across 60 paired runs.
+- **First visible frame:** Binary AML takes **139 us** vs `155 us` for HTML (**1.12x faster**). It won 59 of 60 paired runs.
   - Each load starts with a fresh document in memory and a warm process. It draws only the viewport, not a full `BrowserSession` load.
   - The runner times the frame directly, not by adding the stage medians.
 - **Separate stages (binary AML vs HTML):**
-  - Decode or parse and audit: `22 us` vs `48 us`.
-  - Grid layout: `23 us` for both.
-  - Reused-buffer paint: `91 us` vs `92 us` (parity).
-  - Text AML parse and audit (unpaired): `76 us` vs `48 us` for HTML (**Active WIP (optimization in progress)**).
+  - Decode or parse and audit: `20 us` vs `34 us`.
+  - Grid layout: `17 us` vs `16 us` in the same layout engine.
+  - Reused-buffer paint: `87 us` vs `90 us` (parity).
+  - Text AML parse and audit: `75 us` vs `34 us` for HTML (slower in all 60 pairs) (**Active WIP (optimization in progress)**).
 - **Wire size:**
-  - Raw `.amlb` v2: **5,748 B** vs `20,097 B` for HTML and CSS (**3.50x smaller**).
-  - Gzipped `.amlb` v2: `1,246 B` vs `929 B` for HTML and CSS (**Active WIP (optimization in progress)**).
+  - Raw `.amlb` v3: **5,472 B** vs `20,097 B` for HTML and CSS (**3.67x smaller**).
+  - Gzipped `.amlb` v3: `796 B` vs `929 B` for HTML and CSS (**14.3% smaller** on this repeated-card page).
+  - The v3 decoder verifies unique strings. On this page the first frame took `139 us` with v3 vs `137 us` with v2, in exchange for smaller wire size. [Mixed-page results](../bench/browser/README.md) are separate.
   - Text `.aml`: `18,478 B` raw, `910 B` gzipped.
 - **Live updates:** The **7 us** estimate combines separate operations, not a timed end-to-end update.
   - Applying a `30 B` `AMLP1` heading patch and updating layout takes `1 us`.
@@ -69,9 +70,9 @@ The runner checks that both paths produce identical drawing commands and `1280x7
   - **Pure Modules (`--caps none --strict-types`):** `verify_sec.aln`, [`sec_url.aln`](../lib/browser/sec_url.aln), [`sec_validate.aln`](../lib/browser/sec_validate.aln), [`cors.aln`](../lib/browser/cors.aln), [`csp.aln`](../lib/browser/csp.aln), [`limits.aln`](../lib/browser/limits.aln)
   - **Parsing & Network Defenses:** Fail-closed URL/origin parser with IPv4/IPv6 SSRF protection and DNS-rebind IP pinning.
   - **Web Security Policies:** Fetch CORS/preflight + CORP + W3C SRI `sha256`, monotonic CSP Level 3 + `nosniff` + downgrade-safe `Referrer-Policy`, one-shot `CAP_DOWNLOAD` quarantine, and zero ambient authority (`(caps none)` grants zero network, cookies, or storage).
-- **AML (`.amlb` v2 / `AMLP1`) & Legacy:**
+- **AML (`.amlb` / `AMLP1`) & Legacy:**
   - **Pure Modules (`--caps none --strict-types`):** [`aml_ast.aln`](../lib/browser/aml_ast.aln), [`aml_sexp.aln`](../lib/browser/aml_sexp.aln), [`aml_parse.aln`](../lib/browser/aml_parse.aln), [`aml_bin_enc.aln`](../lib/browser/aml_bin_enc.aln), [`aml_bin.aln`](../lib/browser/aml_bin.aln), [`aml_patch.aln`](../lib/browser/aml_patch.aln), [`aml_style.aln`](../lib/browser/aml_style.aln), [`css_parse.aln`](../lib/browser/css_parse.aln), [`legacy_html.aln`](../lib/browser/legacy_html.aln)
-  - **Binary Format & Streaming:** Canonical `.amlb` v1/v2 binary slab (`22 us` for v2 decode followed by the full security audit) and `30 B` `AMLP1` live-patch streaming with strict capability non-escalation.
+  - **Binary Format & Streaming:** Canonical `.amlb` v3 binary format (the decoder also reads v1 and v2) and `30 B` `AMLP1` live-patch streaming with strict capability non-escalation.
   - **Legacy Sanitization:** XSS-sanitized HTML5 and CSS4 (`flex-wrap`, `sticky`/`fixed`, `@media`, GET/POST forms).
 - **Sandboxed Execution:**
   - **Pure Modules (`--caps none --strict-types`):** [`aml_vm.aln`](../lib/browser/aml_vm.aln), `js_vm.aln`, `js_compile.aln`, [`wasm_plugin.aln`](../lib/browser/wasm_plugin.aln)

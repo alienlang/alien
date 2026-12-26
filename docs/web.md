@@ -201,7 +201,8 @@ Save as `builder.aln`:
 ```rust
 import web.html as html;
 
-/// Stream an escaped list straight into a sealed SafeHtml without building an HtmlNode tree.
+/// Stream an escaped list straight into a sealed SafeHtml without building an
+/// HtmlNode tree.
 pub fn main() -> str {
   let b0 =
     html::html_sb_end_open(
@@ -452,12 +453,15 @@ import web.types as web;
 
 import web.h3_server as h3s;
 
-/// Serve one AlienWeb handler over HTTP/3, then fetch it with the pinned in-process client.
+/// Serve one AlienWeb handler over HTTP/3, then fetch it with the pinned
+/// in-process client.
 pub fn xa_cli_main() -> i64 (!io !fs-ro !actors !try) {
   match
     h3s::h3_server_start(
       h3s::h3_default_cfg(),
-      |req: web::webreq, env: web::reqenv| -> web::webresp { web::resp_json(200, "{\"proto\":\"h3\"}") }
+      |req: web::webreq, env: web::reqenv| -> web::webresp {
+        web::resp_json(200, "{\"proto\":\"h3\"}")
+      }
     )
   {
     res::err(e) => {
@@ -621,7 +625,8 @@ import web.static_bundle as sb;
 
 import web.otel as otel;
 
-/// Exercise PKCE, rate limiting, a split multipart upload, byte ranges and Prometheus output in pure code.
+/// Exercise PKCE, rate limiting, a split multipart upload, byte ranges and
+/// Prometheus output in pure code.
 pub fn main() -> list<str> {
   let rl =
     match auth::rate_limiter_new(auth::make_ratelimitcfg(2, 1, 1024)) {
@@ -644,7 +649,13 @@ pub fn main() -> list<str> {
       1
     );
   let body =
-    "--XB\r\nContent-Disposition: form-data; name=\"f\"; filename=\"../../etc/passwd\"\r\nContent-Type: text/plain\r\n\r\nhello\r\n--XB--\r\n";
+    "--XB\r
+Content-Disposition: form-data; name=\"f\"; filename=\"../../etc/passwd\"\r
+Content-Type: text/plain\r
+\r
+hello\r
+--XB--\r
+";
   let st0 =
     match up::multipart_stream_new(up::multipart_default_cfg(), "XB") {
       res::ok(s) => s,
@@ -863,7 +874,8 @@ import result as res;
 
 import web.sse as sse;
 
-/// Frame one multi-line SSE event and show that a CR/LF in the event name is refused.
+/// Frame one multi-line SSE event and show that a CR/LF in the event name is
+/// refused.
 pub fn main() -> list<str> {
   list(
     match sse::sse_event_bytes("tick", "line 1\nline 2", "7") {

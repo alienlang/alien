@@ -66,15 +66,18 @@ build/alien --strict-types --file examples/tutorial/01_hello_ledger.aln --run xa
 ```
 
 <details>
-<summary>Writeable Alien-H (<code>.alh</code>) view (verified via <code>build/alien-surface from-aln --verify</code>)</summary>
+<summary>Writeable Alien-H (<code>.alh</code>) view (rewrapped; verified via <code>build/alien-surface from-aln --verify</code>)</summary>
 
 ```rust
-//! examples/tutorial/01_hello_ledger.aln -- Lesson 1: First program, pure functions & --render
+//! examples/tutorial/01_hello_ledger.aln -- Lesson 1: First program, pure
+//! functions & --render
 //! Script: build/alien-run examples/tutorial/01_hello_ledger.aln
-//! Native: build/alien --strict-types --file examples/tutorial/01_hello_ledger.aln --run xa-cli-main
+//! Native: build/alien --strict-types \
+//!         --file examples/tutorial/01_hello_ledger.aln --run xa-cli-main
 //! Render: build/alien-render --lang py examples/tutorial/01_hello_ledger.aln
 
-/// Formats an integer amount in cents as a readable dollar string (e.g. 1250 -> "$12.50").
+/// Formats an integer amount in cents as a readable dollar string (e.g. 1250
+/// -> "$12.50").
 pub fn format_cents(cents: i64) -> str {
   let dollars = cents / 100;
   let rem = cents % 100;
@@ -85,7 +88,8 @@ pub fn format_cents(cents: i64) -> str {
 /// Pure helper computing the total of three expense amounts in cents.
 pub fn total_three(a: i64, b: i64, c: i64) -> i64 { a + (b + c) }
 
-/// Script and native CLI entry point printing our first formatted ledger total.
+/// Script and native CLI entry point printing our first formatted ledger
+/// total.
 pub fn xa_cli_main() -> i64 !io {
   let_par { total = total_three(1250, 480, 2305) } {
     print(cat("Ledger total: ", format_cents(total)));
@@ -233,19 +237,24 @@ build/alien --strict-types --file examples/tutorial/02_data_and_match.aln --run 
 ```
 
 <details>
-<summary>Writeable Alien-H (<code>.alh</code>) view (verified via <code>build/alien-surface from-aln --verify</code>)</summary>
+<summary>Writeable Alien-H (<code>.alh</code>) view (rewrapped; verified via <code>build/alien-surface from-aln --verify</code>)</summary>
 
 ```rust
-//! examples/tutorial/02_data_and_match.aln -- Lesson 2: Structs, ADTs & exhaustive match
-//! Run: build/alien --strict-types --file examples/tutorial/02_data_and_match.aln --run main
+//! examples/tutorial/02_data_and_match.aln -- Lesson 2: Structs, ADTs &
+//! exhaustive match
+//! Run: build/alien --strict-types \
+//!      --file examples/tutorial/02_data_and_match.aln --run main
 
-/// Closed algebraic data type for expense categories (omitting a variant in match fails to compile).
+/// Closed algebraic data type for expense categories (omitting a variant in
+/// match fails to compile).
 enum category { food(), travel(), tools(), other(label: str) }
 
-/// Immutable expense record carrying a category, amount in cents, and short note.
+/// Immutable expense record carrying a category, amount in cents, and short
+/// note.
 struct expense { cat: category, cents: i64, note: str }
 
-/// Maps a Category variant to a display label via exhaustive pattern matching.
+/// Maps a Category variant to a display label via exhaustive pattern
+/// matching.
 pub fn category_name(c: category) -> str {
   match c {
     food() => "food",
@@ -255,7 +264,8 @@ pub fn category_name(c: category) -> str {
   }
 }
 
-/// Computes reimbursable cents: Travel and Tools at 100%, Food capped at $25, Other at 0.
+/// Computes reimbursable cents: Travel and Tools at 100%, Food capped at $25,
+/// Other at 0.
 pub fn reimbursable_cents(e: expense) -> i64 {
   let_par { amt = expense_cents(e) } {
     match expense_cat(e) {
@@ -277,7 +287,8 @@ pub fn sum_reimbursable(items: list<expense>, acc: i64) -> i64 {
   }
 }
 
-/// Builds a sample expense list and prints each category and total reimbursable cents.
+/// Builds a sample expense list and prints each category and total
+/// reimbursable cents.
 pub fn main() -> i64 !io {
   let e1 = make_expense(food(), 3200, "team lunch");
   let e2 = make_expense(travel(), 14500, "train ticket");
@@ -470,18 +481,21 @@ build/alien --strict-types --lib-dir lib --file examples/tutorial/03_types_and_r
 ```
 
 <details>
-<summary>Writeable Alien-H (<code>.alh</code>) view (verified via <code>build/alien-surface from-aln --verify</code>)</summary>
+<summary>Writeable Alien-H (<code>.alh</code>) view (rewrapped; verified via <code>build/alien-surface from-aln --verify</code>)</summary>
 
 ```rust
-//! examples/tutorial/03_types_and_result.aln -- Lesson 3: --strict-types & pure Result error handling
-//! Run: build/alien --strict-types --lib-dir lib --file examples/tutorial/03_types_and_result.aln --run main
+//! examples/tutorial/03_types_and_result.aln -- Lesson 3: --strict-types &
+//! pure Result error handling
+//! Run: build/alien --strict-types --lib-dir lib \
+//!      --file examples/tutorial/03_types_and_result.aln --run main
 
 import result as res;
 
 /// Parsed expense entry validated from raw input fields.
 struct entry { tag: str, cents: i64 }
 
-/// Validates a non-empty tag, returning Ok or a descriptive Err without throwing exceptions.
+/// Validates a non-empty tag, returning Ok or a descriptive Err without
+/// throwing exceptions.
 pub fn validate_tag(tag: str) -> res::result<str, str> {
   if len(tag) === 0 {
     res::err("empty category tag")
@@ -490,7 +504,8 @@ pub fn validate_tag(tag: str) -> res::result<str, str> {
   }
 }
 
-/// Validates that an expense amount is strictly positive and within the $10,000 single-item cap.
+/// Validates that an expense amount is strictly positive and within the
+/// $10,000 single-item cap.
 pub fn validate_cents(cents: i64) -> res::result<i64, str> {
   cond {
     cents <= 0 => res::err("amount must be positive"),
@@ -499,7 +514,8 @@ pub fn validate_cents(cents: i64) -> res::result<i64, str> {
   }
 }
 
-/// Chains both pure checks via result-and-then, short-circuiting on the first Err.
+/// Chains both pure checks via result-and-then, short-circuiting on the first
+/// Err.
 pub fn build_entry(tag: str, cents: i64) -> res::result<entry, str> {
   res::result_and_then(
     validate_tag(tag),
@@ -512,7 +528,8 @@ pub fn build_entry(tag: str, cents: i64) -> res::result<entry, str> {
   )
 }
 
-/// Formats a Result into a human-readable status line using explicit Ok/Err accessors.
+/// Formats a Result into a human-readable status line using explicit Ok/Err
+/// accessors.
 pub fn describe_outcome(r: res::result<entry, str>) -> str {
   if res::ok_p(r) {
     let_par { e = res::ok_val(r) } {
@@ -523,7 +540,8 @@ pub fn describe_outcome(r: res::result<entry, str>) -> str {
   }
 }
 
-/// Exercises valid and invalid inputs under --strict-types with zero exceptions.
+/// Exercises valid and invalid inputs under --strict-types with zero
+/// exceptions.
 pub fn main() -> i64 !io {
   print(describe_outcome(build_entry("travel", 8900)));
   print(describe_outcome(build_entry("", 500)));
@@ -643,20 +661,27 @@ build/alien --strict-types --caps none --file examples/tutorial/01_hello_ledger.
 ```
 
 <details>
-<summary>Writeable Alien-H (<code>.alh</code>) view (verified via <code>build/alien-surface from-aln --verify</code>)</summary>
+<summary>Writeable Alien-H (<code>.alh</code>) view (rewrapped; verified via <code>build/alien-surface from-aln --verify</code>)</summary>
 
 ```rust
-//! examples/tutorial/04_effects_and_caps.aln -- Lesson 4: Explicit effects & zero ambient authority
-//! Pure run:    build/alien --strict-types --caps none --file examples/tutorial/04_effects_and_caps.aln --run main
-//! Contrast:    build/alien --strict-types --caps none --file examples/tutorial/01_hello_ledger.aln --run xa-cli-main
-//!              (rejected at compile time because Lesson 1's xa-cli-main declares !io)
+//! examples/tutorial/04_effects_and_caps.aln -- Lesson 4: Explicit effects &
+//! zero ambient authority
+//! Pure run:    build/alien --strict-types --caps none \
+//!              --file examples/tutorial/04_effects_and_caps.aln --run main
+//! Contrast:    build/alien --strict-types --caps none \
+//!              --file examples/tutorial/01_hello_ledger.aln \
+//!              --run xa-cli-main
+//!              (rejected at compile time because Lesson 1's xa-cli-main
+//!              declares !io)
 
-/// Pure core module: declares zero effects, so the whole file compiles under --caps none.
+/// Pure core module: declares zero effects, so the whole file compiles under
+/// --caps none.
 module ledger.core {
   export { apply_tax, net_budget };
 
 
-  /// Applies an integer percentage tax rate (e.g. 8 for 8%) purely without any I/O.
+  /// Applies an integer percentage tax rate (e.g. 8 for 8%) purely without
+  /// any I/O.
   pub fn apply_tax(cents: i64, rate_pct: i64) -> i64 {
     cents + cents * rate_pct / 100
   }
@@ -674,7 +699,8 @@ module ledger.core {
 
 import ledger.core as core;
 
-/// Pure entry point: compiles and runs under --caps none (zero filesystem, network, or stdout authority).
+/// Pure entry point: compiles and runs under --caps none (zero filesystem,
+/// network, or stdout authority).
 pub fn main() -> i64 { core::net_budget(50000, 12000, 8) }
 ```
 
@@ -780,11 +806,13 @@ build/alien --strict-types --file examples/tutorial/05_parallel_and_unique.aln -
 ```
 
 <details>
-<summary>Writeable Alien-H (<code>.alh</code>) view (verified via <code>build/alien-surface from-aln --verify</code>)</summary>
+<summary>Writeable Alien-H (<code>.alh</code>) view (rewrapped; verified via <code>build/alien-surface from-aln --verify</code>)</summary>
 
 ```rust
-//! examples/tutorial/05_parallel_and_unique.aln -- Lesson 5: Pure parallelism (par-let) & affine !T
-//! Run: build/alien --strict-types --file examples/tutorial/05_parallel_and_unique.aln --run main
+//! examples/tutorial/05_parallel_and_unique.aln -- Lesson 5: Pure parallelism
+//! (par-let) & affine !T
+//! Run: build/alien --strict-types \
+//!      --file examples/tutorial/05_parallel_and_unique.aln --run main
 
 /// Sums elements in [i, n) of a borrowed &i64-vec without copying.
 fn sum_range(v: &i64_vec, i: i64, n: i64, acc: i64) -> i64 {
@@ -795,7 +823,8 @@ fn sum_range(v: &i64_vec, i: i64, n: i64, acc: i64) -> i64 {
   }
 }
 
-/// Pure helper summing a borrowed batch of expense amounts via pure par-let (scheduled across available cores when beneficial).
+/// Pure helper summing a borrowed batch of expense amounts via pure par-let
+/// (scheduled across available cores when beneficial).
 pub fn par_sum_batch(v: &i64_vec) -> i64 {
   let n = i64_vec_len(v);
   let mid = n / 2;
@@ -807,7 +836,8 @@ pub fn par_sum_batch(v: &i64_vec) -> i64 {
   }
 }
 
-/// Fills a uniquely owned !i64-vec in place (zero extra copies; each i64-vec-set returns the unique handle).
+/// Fills a uniquely owned !i64-vec in place (zero extra copies; each
+/// i64-vec-set returns the unique handle).
 pub fn fill_buckets(buf: !i64_vec, i: i64, n: i64) -> !i64_vec {
   if i >= n {
     buf
@@ -816,8 +846,9 @@ pub fn fill_buckets(buf: !i64_vec, i: i64, n: i64) -> !i64_vec {
   }
 }
 
-/// Builds two unique !i64-vec buffers in place, sums both concurrently with pure par-let,
-/// then updates slot 0 of buffer a in place (FBIP) and re-sums with zero copies.
+/// Builds two unique !i64-vec buffers in place, sums both concurrently with
+/// pure par-let, then updates slot 0 of buffer a in place (FBIP) and re-sums
+/// with zero copies.
 pub fn analyze_parallel() -> (i64, i64, i64) {
   let a: !i64_vec = fill_buckets(i64_vec_make(4, 0), 0, 4);
   let b: !i64_vec = fill_buckets(i64_vec_make(6, 0), 0, 6);
@@ -979,14 +1010,18 @@ build/alien --verify-native --caps none --file examples/tutorial/06_prove_it.aln
 ```
 
 <details>
-<summary>Writeable Alien-H (<code>.alh</code>) view (verified via <code>build/alien-surface from-aln --verify</code>)</summary>
+<summary>Writeable Alien-H (<code>.alh</code>) view (rewrapped; verified via <code>build/alien-surface from-aln --verify</code>)</summary>
 
 ```rust
-//! examples/tutorial/06_prove_it.aln -- Lesson 6: Zero-install formal verification (--verify-native)
-//! Run:    build/alien --strict-types --caps none --file examples/tutorial/06_prove_it.aln --run demo
-//! Verify: build/alien --verify-native --caps none --file examples/tutorial/06_prove_it.aln
+//! examples/tutorial/06_prove_it.aln -- Lesson 6: Zero-install formal
+//! verification (--verify-native)
+//! Run:    build/alien --strict-types --caps none \
+//!         --file examples/tutorial/06_prove_it.aln --run demo
+//! Verify: build/alien --verify-native --caps none \
+//!         --file examples/tutorial/06_prove_it.aln
 
-/// Clamps an expense spend into [0, cap] with a machine-checked postcondition.
+/// Clamps an expense spend into [0, cap] with a machine-checked
+/// postcondition.
 pub fn clamp_spend(spend: i64, cap: i64) -> i64 {
   requires(cap >= 0);
   ensures(result >= 0 && result <= cap);
@@ -997,14 +1032,16 @@ pub fn clamp_spend(spend: i64, cap: i64) -> i64 {
   }
 }
 
-/// Computes remaining non-negative budget after a clamped spend (proven never to underflow below 0).
+/// Computes remaining non-negative budget after a clamped spend (proven never
+/// to underflow below 0).
 pub fn safe_remaining(budget: i64, spend: i64) -> i64 {
   requires(budget >= 0);
   ensures(result >= 0 && result <= budget);
   budget - clamp_spend(spend, budget)
 }
 
-/// Verified terminating recursive sum of 1..n (proven non-negative and overflow-free in 61-bit i64).
+/// Verified terminating recursive sum of 1..n (proven non-negative and
+/// overflow-free in 61-bit i64).
 pub fn sum_tiers(n: i64) -> i64 {
   requires(n >= 0 && n <= 1000);
   ensures(result >= 0 && result <= n * 1000);
@@ -1151,14 +1188,17 @@ build/alien --acr --strict-types --file examples/tutorial/07_actors.aln --run ma
 ```
 
 <details>
-<summary>Writeable Alien-H (<code>.alh</code>) view (verified via <code>build/alien-surface from-aln --verify</code>)</summary>
+<summary>Writeable Alien-H (<code>.alh</code>) view (rewrapped; verified via <code>build/alien-surface from-aln --verify</code>)</summary>
 
 Note: `recv-match` has no dedicated v1 `.alh` sugar yet, so Alien-H preserves it verbatim via `sexp("...")` to guarantee a bit-exact `.aln <-> .alh` round-trip.
 
 ```rust
-//! examples/tutorial/07_actors.aln -- Lesson 7: Stateful concurrency with typed actors & selective receive
-//! Stock actors: build/alien --strict-types --file examples/tutorial/07_actors.aln --run main
-//! Green actors: build/alien --acr --strict-types --file examples/tutorial/07_actors.aln --run main
+//! examples/tutorial/07_actors.aln -- Lesson 7: Stateful concurrency with
+//! typed actors & selective receive
+//! Stock actors: build/alien --strict-types \
+//!               --file examples/tutorial/07_actors.aln --run main
+//! Green actors: build/alien --acr --strict-types \
+//!               --file examples/tutorial/07_actors.aln --run main
 
 /// Reply messages sent back from the ledger actor to a caller.
 enum replymsg { totalreply(cents: i64), stopped() }
@@ -1176,16 +1216,33 @@ enum ledgermsg {
 /// Typed actor handle that only accepts LedgerMsg commands.
 type ledgerpid = pid<ledgermsg>;
 
-/// Stateful actor loop holding the running total purely as a tail-recursive argument (zero locks).
-sexp("(def- ledger-loop ((total i64)) -> i64 !actors\n  (recv-match\n    ((AddExpense cents) (ledger-loop (+ total cents)))\n    ((GetTotal caller)\n     (progn\n       (send caller (TotalReply total))\n       (ledger-loop total)))\n    ((Stop caller)\n     (progn\n       (send caller (Stopped))\n       total))))")
+/// Stateful actor loop holding the running total purely as a tail-recursive
+/// argument (zero locks).
+sexp("(def- ledger-loop ((total i64)) -> i64 !actors
+  (recv-match
+    ((AddExpense cents) (ledger-loop (+ total cents)))
+    ((GetTotal caller)
+     (progn
+       (send caller (TotalReply total))
+       (ledger-loop total)))
+    ((Stop caller)
+     (progn
+       (send caller (Stopped))
+       total))))")
 
 /// Selectively receives a TotalReply from the ledger actor.
-sexp("(def- await-total () -> i64 !actors\n  (recv-match\n    ((TotalReply cents) cents)))")
+sexp("(def- await-total () -> i64 !actors
+  (recv-match
+    ((TotalReply cents) cents)))")
 
-/// Selectively receives the synchronous Stopped confirmation before main exits.
-sexp("(def- await-stop () -> sym !actors\n  (recv-match\n    ((Stopped) 'stopped)))")
+/// Selectively receives the synchronous Stopped confirmation before main
+/// exits.
+sexp("(def- await-stop () -> sym !actors
+  (recv-match
+    ((Stopped) 'stopped)))")
 
-/// Spawns a stateful ledger actor, sends three expenses, queries the running total, and confirms shutdown.
+/// Spawns a stateful ledger actor, sends three expenses, queries the running
+/// total, and confirms shutdown.
 pub fn main() -> i64 (!io !actors) {
   let ledger: ledgerpid = spawn(ledger_loop, list(0));
   let _1 = send(ledger, addexpense(1250));

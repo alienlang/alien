@@ -11,12 +11,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   calibrated AArch64 ACR spin thresholds (`rt_acr_pool_lock`, `xa-acr-links-worker-spin`), improving `bench_mc_acr`
   T4 p95 by 2.97x and T8 by 1.22x on Apple M4 Pro (Virtual) and T4 by 1.20x and T8 by 1.22x on Grace Neoverse-V2.
 
-- Added AArch64 NEON indexed FP multiply fusion (`v-fmul-d2e`/`s4e`/`s2e`, zero FMA, bit-exact NaN parity),
-  expanded 128-bit `ldr-rq`/`str-rq` -> `ldp q`/`stp q` pairing with live `x16` base reuse, `v-movi0`/`v-dup-elt`/`v-mov`
-  peepholes, harmonized auxiliary AArch64 FP/NEON opcode tables, and `fcmp #0.0` (`fcmp-d0`/`s0`) encoder/peephole
-  support, cutting Grace Neoverse-V2 instructions by 6.17% on `awfy_bounce` (1.03x wall), 5.93% on `gemm_256_1c`,
-  5.60% on `awfy_nbody` (1.044x wall on Apple M4 Pro), 4.57% on `qr_256`, and 4.21% on `fft_64k` with zero guarded
-  binary size growth and byte-identical x86-64/Wasm32 output.
+- [AArch64 FP and NEON](https://github.com/alienlang/alien/commit/0484baf0cc94ac1fe6c680f14f92702f4b799d19): added indexed floating-point multiply, compare against zero, and paired vector loads and stores. The multiply preserves NaN payload priority without using FMA.
+  - On bare-metal Grace Neoverse-V2, the landing reports `1.03x` faster Bounce by wall time.
+  - On a virtualized Apple M4 Pro, it reports `1.044x` faster NBody by wall time.
+  - Guarded AArch64 binaries did not grow. The checked x86-64 and Wasm32 outputs are byte-identical.
 
 - The [AlienOS Capstone](../examples/alien_os/unified_x64/README.md#kernel-test-scripts) in-kernel tests are now
   declarative scripts in ordinary Alien, compiled into one step table and run by a single small Alien-S leaf. This

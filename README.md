@@ -204,7 +204,7 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 10-syntax ren
     - **5.1x** fewer handwritten Lean 4 proof lines than C11
     - **53x** fewer manual hypotheses than C11
   - **271-module** compiler (**251** core + **20** ACR) targeting **[12 platforms](docs/multi-target.md#1-supported-targets--default-static-invariant)** at a [Stage-2 == Stage-3 fixed point](docs/language-intro.md#quickstart) (compiles itself twice into byte-identical binaries).
-- **Fast, Zero-Dependency Standard Library ([`lib/`](lib/README.md), 2,056 core modules across 38 core benchmark suites; 112 specialized scientific/engineering suites in [`alienlang/alien-sci`](https://github.com/alienlang/alien-sci)):**
+- **Fast, Zero-Dependency Standard Library ([`lib/`](lib/README.md), 2,059 library modules across 38 core benchmark suites; 112 specialized scientific/engineering suites in [`alienlang/alien-sci`](https://github.com/alienlang/alien-sci)):**
   - **Overall core stdlib ([`stdlib_summary.json`](bench/stdlib_summary.json), `34/34` native suites `#1`):**
     - **2.144x** geometric mean speedup over the fastest eligible native rival per workload (`min(C, Rust, Go)`)
     - **2.196x** vs C and native command-line tools
@@ -215,7 +215,7 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 10-syntax ren
   - **Cryptography ([Guide](docs/cryptography.md) | [Benchmarks](bench/crypto/README.md)):** Constant-time PQC, ECC, AEAD, hashing, RSA/ModExp, and TLS 1.3/QUIC with `SecretSlot` slabs (*not externally audited or FIPS 140-3 validated*, [Audit Scope](docs/designs/crypto/crypto-audit-scope.md)):
     - **1.56x** geomean faster than OpenSSL `3.5.9`
     - **2.00x** geomean faster than Go `1.27`
-    - **1,434** public Lean theorems in the [cryptography and TLS inventory](docs/verification-and-security.md#complete-lean-4-verification-inventory)
+    - **1,402** public Lean theorems in the [cryptography and TLS inventory](docs/verification-and-security.md#complete-lean-4-verification-inventory)
   - **Media & Image Codecs ([Guide](docs/media.md) | [Live Studio](https://alienlang.github.io/alien/media/)):** Pure PNG, WebP, 48 MP JPEG, GIF, BMP, EXIF, and 1080p camera stages:
     - **`28/28 #1`** in the [exploratory run](bench/media/results.json) at **1.23x-1.88x** faster than `libjpeg-turbo`, `libwebp`, `Wuffs`, `libpng`, and `libyuv`
     - **192.8 KiB** gz Wasm32 footprint
@@ -407,7 +407,7 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 10-syntax ren
 enum option<a> { none(), some(val: a) }
 
 /// Extracts a positive payload, falling back to a non-negative default.
-pub fn `unwrap-positive`(
+pub fn unwrap_positive(
   opt: option<i64>,
   fallback: i64 where fallback >= 0
 ) -> (i64 where result >= 0) {
@@ -420,15 +420,11 @@ pub fn `unwrap-positive`(
 
 /// Debits an account without ever going negative or exceeding the starting
 /// balance.
-pub fn `debit-safe`(
+pub fn debit_safe(
   balance: i64 where balance >= 0,
   spend: i64 where spend >= 0
 ) -> (i64 where result >= 0 && result <= balance) {
-  if spend > balance {
-    0
-  } else {
-    balance - spend
-  }
+  if spend > balance { 0 } else { balance - spend }
 }
 ```
 
@@ -619,28 +615,26 @@ import ml.autograd as ag;
 
 /// Pure forward pass: RMSNorm -> SwiGLU -> residual -> MSE loss
 /// (immutable PyTrees).
-pub fn `block-loss`(params, x, target) {
+pub fn block_loss(params, x, target) {
   let mlp = get(params, "mlp");
-  let h = `nn/rmsnorm-fwd`(get(params, "norm"), 1e-5, x);
-  let out = `f/t-add`(
-    x,
-    `nn/swiglu-fwd`(
-      get(mlp, "w_gate"),
-      get(mlp, "w_up"),
-      get(mlp, "w_down"),
-      h
-    )
-  );
-  let diff = `f/t-sub`(out, target);
-  `f/t-mean`(`f/t-mul`(diff, diff), nil, nil)
+  let h = nn::rmsnorm_fwd(get(params, "norm"), 1e-5, x);
+  let out =
+    f::t_add(
+      x,
+      nn::swiglu_fwd(
+        get(mlp, "w_gate"),
+        get(mlp, "w_up"),
+        get(mlp, "w_down"),
+        h
+      )
+    );
+  let diff = f::t_sub(out, target);
+  f::t_mean(f::t_mul(diff, diff), nil, nil)
 }
 
 /// Pure reverse-mode autodiff over nested PyTrees (zero .grad mutation).
-pub fn `loss-and-grads`(params, x, target) {
-  `ag/value-and-grad`(
-    |p| `block-loss`(p, x, target),
-    params
-  )
+pub fn loss_and_grads(params, x, target) {
+  ag::value_and_grad(|p| block_loss(p, x, target), params)
 }
 ```
 
@@ -795,13 +789,13 @@ def loss_and_grads(params, x, target):
 struct state { count: i64 }
 
 /// Start the counter at zero on a fresh app instance.
-pub fn init() -> state { `make-state`(0) }
+pub fn init() -> state { make_state(0) }
 
 /// Increment only on the counter button's committed tap binding.
 pub fn update(s: state, ev: event) {
   cons(
-    if `=`(`ev-handler-id`(ev), 1) {
-      `make-state`(`state-count`(s) + 1)
+    if ev_handler_id(ev) === 1 {
+      make_state(state_count(s) + 1)
     } else {
       s
     },
@@ -813,25 +807,25 @@ pub fn update(s: state, ev: event) {
 /// remounting.
 pub fn view(s: state) {
   let_par {
-    st = `make-style`(
+    st = make_style(
       -1, -1, 0, 536870911, 0, 536870911, 16, 16, 16, 16, 16, 0, 1,
       -1, 3, 0, 255
     ),
-    `button-style` = `make-style`(
+    button_style = make_style(
       1536, 704, 0, 536870911, 0, 536870911, 0, 0, 0, 0, 0, 0, 0,
       -1, 0, 0, 255
     )
   } {
-    `v-vstack`(
+    v_vstack(
       1,
       st,
       [
-        `v-text`(
+        v_text(
           2,
-          `default-style`(),
-          `str-cat`("Count: ", `int->str`(`state-count`(s)))
+          default_style(),
+          str_cat("Count: ", `int->str`(state_count(s)))
         ),
-        `v-button`(3, `button-style`, "Increment", 1)
+        v_button(3, button_style, "Increment", 1)
       ]
     )
   }
@@ -999,54 +993,44 @@ It ships with zero external toolchains, off-thread `AudioWorklet` synthesis, zer
 <summary>View in Alien-H (<code>.alh</code>)</summary>
 
 ```rust
-pub fn `ag-step-count`(
+pub fn ag_step_count(
   accum: i64,
-  `dt-us`: i64,
-  `fixed-dt`: i64,
-  `max-sub`: i64
+  dt_us: i64,
+  fixed_dt: i64,
+  max_sub: i64
 ) -> i64 {
   if or(
     `fx<`(accum, 0),
-    `fx<`(`dt-us`, 0),
-    `fx<=`(`fixed-dt`, 0),
-    `fx<=`(`max-sub`, 0)
+    `fx<`(dt_us, 0),
+    `fx<=`(fixed_dt, 0),
+    `fx<=`(max_sub, 0)
   ) {
     0
   } else {
-    let_par {
-      raw = `fx/`(`fx+`(accum, `dt-us`), `fixed-dt`)
-    } {
-      if `fx>`(raw, `max-sub`) {
-        `max-sub`
-      } else {
-        raw
-      }
+    let_par { raw = `fx/`(`fx+`(accum, dt_us), fixed_dt) } {
+      if `fx>`(raw, max_sub) { max_sub } else { raw }
     }
   }
 }
 
-pub fn `ag-next-accum`(
+pub fn ag_next_accum(
   accum: i64,
-  `dt-us`: i64,
-  `fixed-dt`: i64,
-  `max-sub`: i64
+  dt_us: i64,
+  fixed_dt: i64,
+  max_sub: i64
 ) -> i64 {
   if or(
     `fx<`(accum, 0),
-    `fx<`(`dt-us`, 0),
-    `fx<=`(`fixed-dt`, 0),
-    `fx<=`(`max-sub`, 0)
+    `fx<`(dt_us, 0),
+    `fx<=`(fixed_dt, 0),
+    `fx<=`(max_sub, 0)
   ) {
     0
   } else {
-    let total = `fx+`(accum, `dt-us`);
-    let steps = `ag-step-count`(accum, `dt-us`, `fixed-dt`, `max-sub`);
-    let rem = `fx-`(total, `fx*`(steps, `fixed-dt`));
-    if `fx>=`(rem, `fixed-dt`) {
-      `fx-`(`fixed-dt`, 1)
-    } else {
-      rem
-    }
+    let total = `fx+`(accum, dt_us);
+    let steps = ag_step_count(accum, dt_us, fixed_dt, max_sub);
+    let rem = `fx-`(total, `fx*`(steps, fixed_dt));
+    if `fx>=`(rem, fixed_dt) { `fx-`(fixed_dt, 1) } else { rem }
   }
 }
 ```
@@ -1212,38 +1196,34 @@ import web.html as html;
 
 /// Renders an XSS-safe HTML greeting (all dynamic text is escaped by
 /// construction).
-pub fn `greet-page`(name: str) -> web::webresp {
-  `web/resp-html-safe`(
+pub fn greet_page(name: str) -> web::webresp {
+  web::resp_html_safe(
     200,
     nil,
-    `html/html-render-safe`(
-      `html/h-el`('h1, nil, list(`html/h-text`(cat("Hello, ", name))))
+    html::html_render_safe(
+      html::h_el('h1, nil, list(html::h_text(cat("Hello, ", name))))
     )
   )
 }
 
 /// Dispatches matched routes to escaped HTML or a digit-checked JSON API.
-pub fn `handle-hit`(m: route::routematch) -> web::webresp {
-  if `fx=`(`route/routematch-id`(m), 1) {
-    `greet-page`("<AlienWeb>")
+pub fn handle_hit(m: route::routematch) -> web::webresp {
+  if `fx=`(route::routematch_id(m), 1) {
+    greet_page("<AlienWeb>")
   } else {
-    `web/resp-json`(
+    web::resp_json(
       200,
-      cat(
-        "{\"id\":\"",
-        cdr(`route/routematch-params`(m)[0]),
-        "\"}"
-      )
+      cat("{\"id\":\"", cdr(route::routematch_params(m)[0]), "\"}")
     )
   }
 }
 
 /// Compiles static and typed-parameter routes once at startup.
-pub fn `app-routes`() -> res::result<route::router, web::weberr> {
-  `route/router-build`(
+pub fn app_routes() -> res::result<route::router, web::weberr> {
+  route::router_build(
     list(
-      `route/make-routespec`("GET", "/", 1),
-      `route/make-routespec`("GET", "/api/items/:id<i64>", 2)
+      route::make_routespec("GET", "/", 1),
+      route::make_routespec("GET", "/api/items/:id<i64>", 2)
     )
   )
 }
@@ -1349,7 +1329,7 @@ It executes **AlienQL (AQL)** natively over B+Tree, 4 KiB pager, columnar, HNSW,
   - Covers MVCC/SI, WAL, 2PC, Cahill SSI, PITR, shard splits, group commit, quorum, optimizer, branch merges, Wasm WAL, live HTAP deltas, online vacuum, distributed joins, change streams, and encrypted backups.
   - **12,100** chaos-swarm trials (zero lingering processes, real `strace` `EIO`/`ENOSPC`/`kill` faults, plus live `kill -9` Raft/2PC/Jepsen runs)
   - **4,000+** fuzz seeds
-  - **63** passing CI test suites (`make test-db`)
+  - **65** database test suites (`make test-db`)
 - **Engine capabilities:**
   - Cost-based `aql_opt` query optimizer, copy-on-write `branch` forks with time travel, and online vacuum (**78.7%** smaller after 80% deletes)
   - Live Zero-ETL HTAP into AlienDW (**1.46 ms** E2E for 100 mutations, **202.8x** faster than full stock rebuild / **85.5x** faster than dict rebuild)
@@ -1367,7 +1347,7 @@ It executes **AlienQL (AQL)** natively over B+Tree, 4 KiB pager, columnar, HNSW,
         - 1,000-row batch: **1.618 ms** (`1.15x`).
       - [ADMS v2 with 100k rows](bench/db_mobile/results_r2_mmap.json): **0.597 ms** warm open. Warm first queries and evicted open still trail SQLite3 (Active WIP).
       - [ADMH v1](bench/db_mobile/results_r2_vector.json) certified SIMD approximate search: **0.097 ms** p50 at `99.2%` Recall@10. See [exact vs approximate results](docs/db-mobile.md).
-  - **Opt-in extensions:** **36** modular extensions (Wasm WAL, online vacuum, HTAP deltas, encrypted backups, distributed joins, change streams, and AI memory)
+  - **Opt-in extensions:** **37** modular extensions (Wasm WAL, online vacuum, HTAP deltas, encrypted backups, distributed joins, change streams, and AI memory)
   - **Web-scale clusters:** Sharded `ALNR` TCP/mTLS with 2PC, Raft, rolling membership, online split/merge, and distributed AQL (**2.8k-3.4k q/s** on 8 shards; **52.5k TPS** keep-alive mTLS async pool)
   - **Dogfooded apps:** [`examples/db/`](examples/db/README.md) ships an AlienWeb notes service and an offline-first Wasm ledger for Node and Bun, both run in CI.
 
@@ -1755,29 +1735,30 @@ import os as os;
 
 /// Pure capability-injected AlienOS app
 /// (--caps none, zero ambient authority).
-pub fn `read-motd`(ctx: os::appctx) -> os::osprog {
+pub fn read_motd(ctx: os::appctx) -> os::osprog {
   let_par {
-    root = `os/os-bag-dir`(ctx, "root"),
-    con = `os/os-bag-console`(ctx, "console")
+    root = os::os_bag_dir(ctx, "root"),
+    con = os::os_bag_console(ctx, "console")
   } {
     cond {
-      null(root) => `os/os-exit`(1, "missing root DirCap"),
-      null(con) => `os/os-exit`(1, "missing ConsoleCap"),
-      t => `os/os-let`(
-        ro(`os/os-attenuate-ro`(root))(
-          f(`os/os-open-at`(ro, "etc/motd", 1)),
-          txt(`os/os-read`(f)),
-          _p(`os/os-println`(con, txt))
+      null(root) => os::os_exit(1, "missing root DirCap"),
+      null(con) => os::os_exit(1, "missing ConsoleCap"),
+      t =>
+        os::os_let(
+          ro(os::os_attenuate_ro(root))(
+            f(os::os_open_at(ro, "etc/motd", 1)),
+            txt(os::os_read(f)),
+            _p(os::os_println(con, txt))
+          ),
+          os::os_try(
+            w(os::os_write(f, "tamper")),
+            if os::osres_ok(w) {
+              os::os_exit(2, "unexpected write on RO handle")
+            } else {
+              os::os_exit(0, cat("RO write denied: ", os::osres_err(w)))
+            }
+          )
         ),
-        `os/os-try`(
-          w(`os/os-write`(f, "tamper")),
-          if `os/osres-ok`(w) {
-            `os/os-exit`(2, "unexpected write on RO handle")
-          } else {
-            `os/os-exit`(0, cat("RO write denied: ", `os/osres-err`(w)))
-          }
-        )
-      ),
     }
   }
 }
@@ -1844,8 +1825,8 @@ It runs across **AlienOS**, native CLI/desktop hosts, **AlienTouch** shared UI, 
   - The reference kernel recycles idle tab slots in **9 us** and loaded slots in **15 us**. This is not process teardown.
   - Sandboxed reactive update: **54 ns** for `AMLV1` and **86 ns** for `JBC`.
 - **[Binary AML vs HTML](docs/browser.md#benchmarks-aml-vs-legacy--5-engine-scorecard) (60 paired runs, identical pixels):**
-  - First visible frame: **156 us** vs `181 us` (**1.16x faster**) for a fresh document in memory in a warm process, not a full browser session load.
-  - Decode and security audit: **22 us** vs `48 us` for HTML parsing, CSS processing and audit.
+  - First visible frame: **139 us** vs `155 us` (**1.12x faster**) for a fresh document in memory in a warm process, not a full browser session load.
+  - Decode and security audit: **20 us** vs `34 us` for HTML parsing, CSS processing and audit.
 - **Earlier device and transport measurements:**
   - vs Apple `WKWebView` across all 6 test pages on a virtual Apple M4 Pro host:
     - **21.1x-23.2x** faster cold TTFR
