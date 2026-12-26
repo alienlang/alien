@@ -1,10 +1,11 @@
 ;;; ext/ml/kernels/rt_qdecode_loop_leaves.aln -- Freestanding Typed Alien-S leaves for ext/ml/rt_qdecode_loop.h.
 ;;;
-;;; Exports 16 GLOBAL HIDDEN C-ABI leaves (0 UND, 0 relocs across x86-64/aarch64 ELF64 + Mach-O 64):
+;;; Exports 21 GLOBAL HIDDEN C-ABI leaves (0 UND, 0 relocs across x86-64/aarch64 ELF64 + Mach-O 64):
 ;;;   plan matchers : qdl_as_match_plan_hdr, qdl_as_check_kv_unique, qdl_as_match_layer, qdl_as_match_tail,
-;;;                   qdl_as_check_neg_table, qdl_as_neg_cache_op
-;;;   workspace/step: qdl_as_plan_workspace, qdl_as_bind_ws, qdl_as_validate_step_meta,
-;;;                   qdl_as_build_stop_set, qdl_as_advance_step_meta
+;;;                   qdl_as_check_neg_table, qdl_as_neg_cache_op, qdl_as_layer_proj_table
+;;;   workspace/step: qdl_as_plan_workspace, qdl_as_bind_ws, qdl_as_init_fast_dims,
+;;;                   qdl_as_validate_step_meta, qdl_as_build_stop_set, qdl_as_advance_step_meta,
+;;;                   qdl_as_merge_lm_probes, qdl_as_layer_sched, qdl_as_qkv_subranges
 ;;;   RPC/KV undo   : qdl_as_validate_greedy_args, qdl_as_decode_probe_f32, qdl_as_parse_plan_resp,
 ;;;                   qdl_as_format_greedy_reply, qdl_as_kv_plane_copy
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--strict-unpriv --verify-ir --visibility hidden).
@@ -953,7 +954,122 @@
               (put-u32! meta 4 (bit-and npos 4294967295))
               (put-u32! meta 8 next_pg)
               (put-u32! meta 12 (bit-and poff 4294967295))
-              (return -1))))))))
+              (return -1))))))
+
+    ;; Merges nt 64-byte thread-local LM probes (best_bits:u32, max_abs_bits:u32, bi:i64, nonfin:i64); bi < 0 = idle.
+    ;; Returns certified argmax token >= 0 when all logits are finite and v*max_abs < 0.5*FLT_MAX, else -1.
+    ;; nt is bounded by (len probes) / 64, never scaled by 64, so a huge nt cannot wrap past the check.
+    (def qdl_as_merge_lm_probes ((probes (slice u8)) (nt i64) (v i64)) -> i64
+      (if (or (< nt 1) (< v 1) (> nt (sar (len probes) 6))) (return -1))
+      (let ((k i64 0) (vm i64 (- v 1)))
+        (while (> vm 0) (set! k (+ k 1)) (set! vm (shr vm 1)))
+        (let ((bi i64 -1) (bkey i64 0) (max_abs i64 0) (ti i64 0))
+          (while (< ti nt)
+            (let* ((off i64 (shl ti 6))
+                   (nf i64 (load-u64 probes (+ off 16))))
+              (if (!= nf 0) (return -1))
+              (let* ((ma i64 (bit-and (load-u32 probes (+ off 4)) 2147483647))
+                     (tbi i64 (load-u64 probes (+ off 8))))
+                (if (u> ma max_abs) (set! max_abs ma))
+                (if (>= tbi 0)
+                  (let* ((u i64 (load-u32 probes off))
+                         (ax i64 (bit-and u 2147483647)))
+                    (if (u>= ax 2139095040) (return -1))
+                    (let ((key i64 (if (!= (bit-and u 2147483648) 0) (- 0 ax) ax)))
+                      (if (or (< bi 0) (> key bkey) (and (= key bkey) (< tbi bi)))
+                        (progn (set! bkey key) (set! bi tbi))))))))
+            (set! ti (+ ti 1)))
+          (let ((mexp i64 (bit-and (shr max_abs 23) 255)))
+            (if (or (< bi 0) (>= mexp 255) (> (+ mexp k) 252)) (return -1))
+            (return bi)))))
+
+    ;; Computes adaptive chunking schedule (ch, ch_dn, tail_q, mlp_ch, mlp_tail, lm_big, lm_tail) -> out[0..56).
+    ;; ch_dn is always 1: one down_proj pair already streams 32 * ff bf16 (512 KiB at ff = 8192), so larger claims
+    ;; only delay the barrier. The slot stays in the layout to keep the down phase independent of ch.
+    (def qdl_as_layer_sched ((mode i64) (pq i64) (ff_pairs i64) (lm_pairs i64) (nt i64) (out (slice u8 mut))) -> i64
+      (if (< (len out) 56) (return 0))
+      (let* ((ch i64 (if (and (= mode 2) (>= pq (* nt 4))) 2 1))
+             (tail_q i64 (if (= mode 2) (* nt 2) 0))
+             (mlp_ch i64 (if (and (= mode 2) (>= ff_pairs (* nt 16))) 4
+                           (if (>= ff_pairs (* nt 8)) 2 1)))
+             (mlp_tail i64 (if (= mode 2) (* nt 3) 0))
+             (lm_big i64 (if (= mode 3)
+                           (if (>= lm_pairs (* nt 64)) 16 (if (>= lm_pairs (* nt 16)) 4 2))
+                           (if (>= lm_pairs (* nt 32)) 4 1)))
+             (lm_tail i64 (if (= mode 3) (* nt 16) 0)))
+        (put-u64! out 0 ch)
+        (put-u64! out 8 1)
+        (put-u64! out 16 tail_q)
+        (put-u64! out 24 mlp_ch)
+        (put-u64! out 32 mlp_tail)
+        (put-u64! out 40 lm_big)
+        (put-u64! out 48 lm_tail)
+        (return 1)))
+
+    ;; Splits a QKV claim [u0, u1) into Q/K/V subranges (q0, q1, k0, k1, v0, v1) -> out[0..48); empty ones are (0, 0).
+    ;; Requires 0 <= u0 <= u1 <= pq + 2 * pk with pq, pk in [0, 2^31); any other claim returns 0 and leaves out alone.
+    (def qdl_as_qkv_subranges ((pq i64) (pk i64) (u0 i64) (u1 i64) (out (slice u8 mut))) -> i64
+      (if (or (< (len out) 48) (u>= pq 2147483648) (u>= pk 2147483648)
+              (< u0 0) (> u0 u1) (> u1 (+ pq (shl pk 1))))
+        (return 0))
+      (let* ((pk2 i64 (+ pq pk))
+             (q0 i64 (if (< u0 pq) u0 pq))
+             (q1 i64 (if (< u1 pq) u1 pq))
+             (k0 i64 (if (> u0 pq) (- u0 pq) 0))
+             (k1 i64 (if (< u1 pk2) (- u1 pq) pk))
+             (v0 i64 (if (> u0 pk2) (- u0 pk2) 0))
+             (v1 i64 (- u1 pk2)))
+        (put-u64! out 0 (if (< q0 q1) q0 0))
+        (put-u64! out 8 (if (< q0 q1) q1 0))
+        (put-u64! out 16 (if (and (> u1 pq) (< u0 pk2) (< k0 k1)) k0 0))
+        (put-u64! out 24 (if (and (> u1 pq) (< u0 pk2) (< k0 k1)) k1 0))
+        (put-u64! out 32 (if (and (> u1 pk2) (< v0 v1)) v0 0))
+        (put-u64! out 40 (if (and (> u1 pk2) (< v0 v1)) v1 0))
+        (return 1)))
+
+    ;; Emits 7 layer projection descriptors (hw, hs, wn, sn, n, k) x 7 = 42 i64s (336 B) from hdr + lo.
+    (def qdl_as_layer_proj_table ((hdr (slice u8)) (lo (slice u8)) (out (slice u8 mut))) -> i64
+      (if (or (< (len hdr) (sizeof QdlPlanHdr)) (< (len lo) (sizeof QdlLayerOut)) (< (len out) 336)) (return 0))
+      (let ((d i64 (field-get QdlPlanHdr d hdr 0))
+            (ff i64 (field-get QdlPlanHdr ff hdr 0))
+            (kw i64 (field-get QdlPlanHdr kw hdr 0)))
+        (put-u64! out 0 (field-get QdlLayerOut q_w_h lo 0)) (put-u64! out 8 (field-get QdlLayerOut q_s_h lo 0))
+        (put-u64! out 16 (field-get QdlLayerOut q_wn lo 0)) (put-u64! out 24 (field-get QdlLayerOut q_sn lo 0))
+        (put-u64! out 32 d) (put-u64! out 40 d)
+        (put-u64! out 48 (field-get QdlLayerOut k_w_h lo 0)) (put-u64! out 56 (field-get QdlLayerOut k_s_h lo 0))
+        (put-u64! out 64 (field-get QdlLayerOut kv_wn lo 0)) (put-u64! out 72 (field-get QdlLayerOut kv_sn lo 0))
+        (put-u64! out 80 kw) (put-u64! out 88 d)
+        (put-u64! out 96 (field-get QdlLayerOut v_w_h lo 0)) (put-u64! out 104 (field-get QdlLayerOut v_s_h lo 0))
+        (put-u64! out 112 (field-get QdlLayerOut kv_wn lo 0)) (put-u64! out 120 (field-get QdlLayerOut kv_sn lo 0))
+        (put-u64! out 128 kw) (put-u64! out 136 d)
+        (put-u64! out 144 (field-get QdlLayerOut o_w_h lo 0)) (put-u64! out 152 (field-get QdlLayerOut o_s_h lo 0))
+        (put-u64! out 160 (field-get QdlLayerOut o_wn lo 0)) (put-u64! out 168 (field-get QdlLayerOut o_sn lo 0))
+        (put-u64! out 176 d) (put-u64! out 184 d)
+        (put-u64! out 192 (field-get QdlLayerOut g_w_h lo 0)) (put-u64! out 200 (field-get QdlLayerOut g_s_h lo 0))
+        (put-u64! out 208 (field-get QdlLayerOut gu_wn lo 0)) (put-u64! out 216 (field-get QdlLayerOut gu_sn lo 0))
+        (put-u64! out 224 ff) (put-u64! out 232 d)
+        (put-u64! out 240 (field-get QdlLayerOut u_w_h lo 0)) (put-u64! out 248 (field-get QdlLayerOut u_s_h lo 0))
+        (put-u64! out 256 (field-get QdlLayerOut gu_wn lo 0)) (put-u64! out 264 (field-get QdlLayerOut gu_sn lo 0))
+        (put-u64! out 272 ff) (put-u64! out 280 d)
+        (put-u64! out 288 (field-get QdlLayerOut d_w_h lo 0)) (put-u64! out 296 (field-get QdlLayerOut d_s_h lo 0))
+        (put-u64! out 304 (field-get QdlLayerOut dn_wn lo 0)) (put-u64! out 312 (field-get QdlLayerOut dn_sn lo 0))
+        (put-u64! out 320 d) (put-u64! out 328 ff)
+        (return 1)))
+
+    ;; Computes fast-worker panel/block dimensions (nb_d, nb_ff, pq, pk, qkv_tot, ff_pairs, kv_stride) -> out[0..56).
+    (def qdl_as_init_fast_dims ((d i64) (ff i64) (kw i64) (hd i64) (bs i64) (out (slice u8 mut))) -> i64
+      (if (< (len out) 56) (return 0))
+      (let* ((pq i64 (shr (+ d 31) 5))
+             (pk i64 (shr (+ kw 31) 5))
+             (fp i64 (shr (+ ff 31) 5)))
+        (put-u64! out 0 (sar d 5))
+        (put-u64! out 8 (sar ff 5))
+        (put-u64! out 16 pq)
+        (put-u64! out 24 pk)
+        (put-u64! out 32 (+ pq (shl pk 1)))
+        (put-u64! out 40 fp)
+        (put-u64! out 48 (* bs hd))
+        (return 1)))))
 
 ;; Greedy RPC argument validation, probe decoding, and response parsing leaves.
 (def xa-qdl-rpc-parse-src ()

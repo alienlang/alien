@@ -8,12 +8,17 @@
 ;;;      exact 32-bit IEEE-754 KV-pool & logit bits, non-multiple-of-32 vocab (v=37), and non-16-aligned
 ;;;      gqa_ratio*hd (nh=4, nk=4, hd=8, v=13) fallback conversion path.
 ;;;   3. Multi-thread 4T & 8T odd-panel chunked parity (d=1056 [33 odd panels], ff=2048, v=4100 exercising
-;;;      ch=2, ch_dn=2, mlp_ch=2, lm_chunk=4, odd Q/K boundary straddling, and masked tails) plus 8T GQA hd=64.
+;;;      ch=2, ch_dn=1, mlp_ch=4 at 4T / 2 at 8T, lm_ch=4, odd Q/K boundary straddling, and masked tails) plus
+;;;      8T GQA hd=64. v=4100 stays below the 64*nt pairs that select lm_ch=16 (pinned by m18_w2b_qdecode_fs_test).
 ;;;   4. Mixed LM head (BF16 layers + unpacked FP32 lm_head), stop-token (status=1, hits+=1), and
 ;;;      context-full (status=3, hits+=1) matching PLAN_RUN including post-call metadata.
 ;;;   5. Fail-closed invariants: unpacked FP32 layers (hits=0), partial/invalidated layer BF16 pack (hits=0),
 ;;;      cross-layer mismatched KV block_count (BAD_SHAPE + PRE-call KV untouched for BF16 & Q8_0),
 ;;;      OOB metadata error + PRE-call KV untouched, non-finite probe (status=2, hits+=1) + exact KV bits, 0 leaks.
+;;;   6. Fused LM probe with controlled logits (v % 32 = 23 masked tail, 1T & 8T): all-negative rows with ties,
+;;;      NaN / +Inf / -Inf rows (status=2), and finite logits whose sum overflows just past the certified guard.
+;;;   7. Fused worker logits themselves, captured per step from the fast path's freed workspace by a poisoning
+;;;      allocator shim (LD_PRELOAD): exact PLAN_RUN bits, and no byte written past column v.
 ;;;
 ;;; Run from repo root:
 ;;;   build/alien -O2 --lib-dir lib --lib-dir tests/ml --file tests/ml/cpu/m18_qdecode_bf16_fast_test.aln --run main
@@ -77,14 +82,76 @@
                    (sh/path-join tmpdir "alien-ml-rt"))))
         (assert-ok "build-daemon" (rt/rt-build-daemon out nil))))))
 
-;; Writes a wrapper launching rt-bin with given thread count and optional ALIEN_ML_QD_DISABLE_FAST=1.
-(def- make-wrap! ((dir str) (name str) (rt-bin str) (threads i64) (disable-fast bool)) -> str (!fs !fs-ro !exec)
+;; Writes a wrapper launching rt-bin with given thread count and extra NAME=value assignments (each value quoted).
+(def- make-wrap! ((dir str) (name str) (rt-bin str) (threads i64) (envs (list str))) -> str (!fs !fs-ro !exec)
   (let* ((p (sh/path-join dir name))
-         (dis (if disable-fast "export ALIEN_ML_QD_DISABLE_FAST=1\n" ""))
-         (body (cat "#!/bin/sh\nexport ALIEN_ML_THREADS=" (str threads) "\n" dis "exec '" rt-bin "' \"$@\"\n"))
+         (body (cat "#!/bin/sh\nexec env ALIEN_ML_THREADS=" (str threads) " " (string-join envs " ")
+                    " '" rt-bin "' \"$@\"\n"))
          (_w (write-file p body))
          (_c (sh/exec-cmd (list "/bin/chmod" "+x" p) "")))
     p))
+
+;; C allocator shim: fills every 64-byte-aligned block with 'Z' and writes it to $M18_TRACE when it is freed. The BF16
+;; fast path frees exactly one such block per call, its workspace, so the file then holds the worker's own logits.
+(def- trace-shim-src () -> str
+  (string-join
+    (list
+      "#define _GNU_SOURCE"
+      "#include <dlfcn.h>"
+      "#include <fcntl.h>"
+      "#include <pthread.h>"
+      "#include <stdlib.h>"
+      "#include <string.h>"
+      "#include <unistd.h>"
+      "static struct { void *p; size_t n; } blk[4096];"
+      "static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;"
+      "/* Moves the entry for pointer from to (to, n), returning its previous size (0 when absent). */"
+      "static size_t swap_blk(void *from, void *to, size_t n) {"
+      "    size_t old = 0;"
+      "    pthread_mutex_lock(&mu);"
+      "    for (int i = 0; i < 4096; ++i) {"
+      "        if (blk[i].p != from) continue;"
+      "        old = blk[i].n; blk[i].p = to; blk[i].n = n;"
+      "        break;"
+      "    }"
+      "    pthread_mutex_unlock(&mu);"
+      "    return old;"
+      "}"
+      "int posix_memalign(void **out, size_t al, size_t n) {"
+      "    static int (*real)(void **, size_t, size_t);"
+      "    if (!real) real = (int (*)(void **, size_t, size_t))dlsym(RTLD_NEXT, \"posix_memalign\");"
+      "    int rc = real(out, al, n);"
+      "    if (rc == 0 && al == 64) { memset(*out, 'Z', n); (void)swap_blk(NULL, *out, n); }"
+      "    return rc;"
+      "}"
+      "void free(void *p) {"
+      "    static void (*real)(void *);"
+      "    if (!real) real = (void (*)(void *))dlsym(RTLD_NEXT, \"free\");"
+      "    size_t n = p ? swap_blk(p, NULL, 0) : 0;"
+      "    const char *path = n ? getenv(\"M18_TRACE\") : NULL;"
+      "    int fd = path ? open(path, O_CREAT | O_TRUNC | O_WRONLY, 0600) : -1;"
+      "    for (size_t o = 0; fd >= 0 && o < n;) {"
+      "        ssize_t w = write(fd, (const char *)p + o, n - o);"
+      "        if (w <= 0) break;"
+      "        o += (size_t)w;"
+      "    }"
+      "    if (fd >= 0) close(fd);"
+      "    real(p);"
+      "}")
+    "\n"))
+
+;; Compiles the allocator shim into dir, returning its path, or nil when no C compiler is on PATH.
+(def- build-trace-shim! ((dir str)) -> (? str) (!fs !fs-ro !exec)
+  (let ((cc (or (sh/which "gcc") (sh/which "cc") (sh/which "clang"))))
+    (if (not (stringp cc))
+      nil
+      (let* ((src (sh/path-join dir "trace_shim.c"))
+             (so (sh/path-join dir "trace_shim.so"))
+             (_w (write-file src (cat (trace-shim-src) "\n")))
+             (r (sh/exec-cmd (list (str cc) "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-fno-builtin" "-shared"
+                                   "-fPIC" src "-o" so "-ldl" "-pthread") "")))
+        (assert-true (cat "trace shim build: " (at r 2)) (fx= (at r 0) 0))
+        so))))
 
 ;; Returns (n k) for a 2D Llama projection in fp-handles, optionally including tied/untied lm_head.
 (def- pack-shape ((cfg mdl/InferModelConfig) (key str) (pack-lm bool)) -> (? (list i64))
@@ -194,14 +261,34 @@
          (hs (assert-ok "det-tensor" (rt/rt-batch-run sess nil (list 9) ops))))
     (car hs)))
 
-;; Builds a large-dim 1-layer Llama ModelWeights directly on sess (fast O(1) RPC setup for d=1056, v=4100).
-(def- make-large-mw! ((sess rt/RtSession) (nl i64) (nh i64) (nk i64) (d i64) (ff i64) (v i64) (ctx i64))
-  -> mdl/ModelWeights (!io !fs !net !try)
-  (let* ((hd (fx/ d nh))
+;; Uploads an [n, d] matrix whose row r is constant and equal to coefs[r] (NaN and Inf rows included).
+(def- make-row-matrix! ((sess rt/RtSession) (coefs f32-vec) (d i64)) -> i64 (!io !fs !net !try)
+  (let* ((n (f32-vec-len coefs))
+         (ch (assert-ok "row coefs" (rt/rt-upload-f32 sess coefs)))
+         (hs (assert-ok "row matrix"
+               (rt/rt-batch-run sess nil (list 1)
+                 (list (cat "FILL f32 " (str d) " 1.0")
+                       (cat "GEMM h:" (str ch) " r:0 " (str n) " " (str d) " 1 0 0")))))
+         (_f (assert-ok "free row coefs" (rt/rt-free sess ch))))
+    (car hs)))
+
+;; Builds a 1-layer Llama ModelWeights of dims (nh nk d ff v ctx) directly on sess with O(1) RPC setup. A nil coefs ties
+;; the LM head; otherwise lm_head row r is the constant coefs[r] and the embedding is biased to 1.0, so every
+;; logit is coefs[r] * sum(h) for one positive sum(h).
+(def- make-det-mw! ((sess rt/RtSession) (dims (list i64)) (coefs (? f32-vec))) -> mdl/ModelWeights (!io !fs !net !try)
+  (let* ((nh (nth 0 dims))
+         (nk (nth 1 dims))
+         (d (nth 2 dims))
+         (ff (nth 3 dims))
+         (v (nth 4 dims))
+         (tie (null coefs))
+         (hd (fx/ d nh))
          (kw (fx* nk hd))
-         (cfg (mdl/make-infermodelconfig 'llama nl nh nk d hd ff v ctx 1.0e-5 10000.0 1 (list 2) t))
-         (fp0 (put (put (map) "model.embed_tokens.weight" (make-det-tensor! sess (fx* v d) 0.013 0.1 0.04 0.0))
+         (cfg (mdl/make-infermodelconfig 'llama 1 nh nk d hd ff v (nth 5 dims) 1.0e-5 10000.0 1 (list 2) tie))
+         (embed (make-det-tensor! sess (fx* v d) 0.013 0.1 0.04 (if tie 0.0 1.0)))
+         (fpe (put (put (map) "model.embed_tokens.weight" embed)
                    "model.norm.weight" (make-det-tensor! sess d 0.07 0.2 0.05 1.0)))
+         (fp0 (if (null coefs) fpe (put fpe "lm_head.weight" (make-row-matrix! sess coefs d))))
          (p "model.layers.0.")
          (fp1 (put (put (put (put fp0 (cat p "input_layernorm.weight") (make-det-tensor! sess d 0.05 0.3 0.05 1.0))
                              (cat p "post_attention_layernorm.weight") (make-det-tensor! sess d 0.06 0.4 0.05 1.0))
@@ -265,14 +352,173 @@
          (_f2 (assert-ok "fm s" (mdl/infer-free-weights! sess-s mw-s))))
     ids))
 
-;; Verifies odd-panel multi-chunk MT parity (d=1056 [33 panels], ff=2048, v=4100) exercising ch=2, ch_dn=2, mlp_ch=2, lm_chunk=4.
+;; Verifies odd-panel multi-chunk MT parity (d=1056 [33 panels], ff=2048, v=4100): ch=2, ch_dn=1, lm_ch=4, and
+;; mlp_ch=4 at 4T or 2 at 8T.
 (def- check-large-odd-mt! ((label str) (sess-f rt/RtSession) (sess-s rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
-  (let* ((mw-f (make-large-mw! sess-f 1 33 11 1056 2048 4100 32))
-         (mw-s (make-large-mw! sess-s 1 33 11 1056 2048 4100 32))
+  (let* ((mw-f (make-det-mw! sess-f '(33 11 1056 2048 4100 32) nil))
+         (mw-s (make-det-mw! sess-s '(33 11 1056 2048 4100 32) nil))
          (_r (check-paired-mw! label sess-f sess-s mw-f mw-s t "" t '(1 9 42) 6 4 32))
          (_f1 (assert-ok "fm lf" (mdl/infer-free-weights! sess-f mw-f)))
          (_f2 (assert-ok "fm ls" (mdl/infer-free-weights! sess-s mw-s))))
     t))
+
+;; LM row coefficients for v tokens: distinct values -(1 + 1/64) .. -(1 + 101/64), except -1.0 at every token in ties.
+(def- negative-coefs ((v i64) (ties (list i64)) (r i64) (acc !f32-vec)) -> f32-vec
+  (cond
+    ((fx< r v)
+     (negative-coefs v ties (fx+ r 1)
+       (f32-vec-set acc r (f64- -1.0 (f64/ (f64 (fx+ 1 (fxmod (fx* r 37) 101))) 64.0)))))
+    ((null ties) acc)
+    (t (negative-coefs v (cdr ties) r (f32-vec-set acc (car ties) -1.0)))))
+
+;; Raises unless every element of row lies in [lo, hi).
+(def- assert-row-in ((label str) (row f32-vec) (lo f64) (hi f64) (i i64)) -> bool
+  (if (fx>= i (f32-vec-len row))
+    t
+    (let ((x (f32-vec-ref row i)))
+      (if (and (not (f64< x lo)) (f64< x hi))
+        (assert-row-in label row lo hi (fx+ i 1))
+        (error (cat "ASSERTION FAILED: " label " logit " (str i) " = " (str x) " outside the fixture range"))))))
+
+;; Uploads step metadata [token, pos, page, offset, identity block table] for generator g and returns its handle.
+(def- upload-step-meta! ((g sg/StaticGen) (tok i64) (pos i64)) -> i64 (!io !fs !net !try)
+  (let ((bs (sg/staticgen-block-size g)))
+    (assert-ok "step meta"
+      (rt/rt-upload-i32 (sg/staticgen-sess g)
+        (i32-vec-from-list
+          (append (list tok pos (fx/ pos bs) (fxmod pos bs)) (iota-list 0 (sg/staticgen-width g) nil)))))))
+
+;; Greedily decodes n tokens on g from tok at pos and returns ((status . tokens) post-call-metadata fast-hits-delta).
+(def- greedy-from! ((g sg/StaticGen) (tok i64) (pos i64) (n i64)) -> (list any) (!io !fs !fs-ro !net !try)
+  (let* ((sess (sg/staticgen-sess g))
+         (m (upload-step-meta! g tok pos))
+         (h0 (info-int! sess "qd_fast_hits"))
+         (r (assert-ok "greedy" (sp/run-decode-greedy! (sg/staticgen-dplan g) m (sg/staticgen-k-pools g)
+                                  (sg/staticgen-v-pools g) n (sg/staticgen-block-size g) nil)))
+         (h1 (info-int! sess "qd_fast_hits"))
+         (meta (assert-ok "post meta" (rt/rt-download-i32 sess m)))
+         (_f (assert-ok "free meta" (rt/rt-free sess m))))
+    (list r meta (fx- h1 h0))))
+
+;; Runs body on BF16-packed generators for the same make-det-mw! model on both sessions, then frees everything.
+(def- with-det-gens! ((sess-f rt/RtSession) (sess-s rt/RtSession) (dims (list i64)) (coefs (? f32-vec))
+                      (body (fn (sg/StaticGen sg/StaticGen) bool (!io !fs !fs-ro !net !try))))
+  -> bool (!io !fs !fs-ro !net !try)
+  (let* ((mw-f (make-det-mw! sess-f dims coefs))
+         (mw-s (make-det-mw! sess-s dims coefs))
+         (pk-f (car (wpack-bf16-map! sess-f mw-f t "")))
+         (pk-s (car (wpack-bf16-map! sess-s mw-s t "")))
+         (sg-f (assert-ok "det sg f" (sg/static-gen-init! sess-f mw-f (nth 5 dims) 4)))
+         (sg-s (assert-ok "det sg s" (sg/static-gen-init! sess-s mw-s (nth 5 dims) 4)))
+         (ok (body sg-f sg-s))
+         (_f1 (assert-ok "fg f" (sg/static-gen-free! sg-f)))
+         (_f2 (assert-ok "fg s" (sg/static-gen-free! sg-s)))
+         (_f3 (free-hs! sess-f pk-f))
+         (_f4 (free-hs! sess-s pk-s))
+         (_f5 (assert-ok "fm f" (mdl/infer-free-weights! sess-f mw-f)))
+         (_f6 (assert-ok "fm s" (mdl/infer-free-weights! sess-s mw-s))))
+    ok))
+
+;; Decodes 5 tokens over an lm_head with rows coefs and checks the fast path's status, tokens, metadata and hit count
+;; against PLAN_RUN and the expected (status . tokens). When hi > lo, the reference logits must lie in [lo, hi).
+(def- check-lm-probe! ((label str) (sess-f rt/RtSession) (sess-s rt/RtSession) (dims (list i64)) (coefs f32-vec)
+                       (lo f64) (hi f64) (want any)) -> bool (!io !fs !fs-ro !net !try)
+  (with-det-gens! sess-f sess-s dims coefs
+    (lambda ((sg-f sg/StaticGen) (sg-s sg/StaticGen)) -> bool
+      (let* ((_r (if (f64< lo hi) (assert-row-in label (assert-ok label (sg/static-gen-logits! sg-s 1 0)) lo hi 0) t))
+             (rf (greedy-from! sg-f 1 0 5))
+             (rs (greedy-from! sg-s 1 0 5)))
+        (assert-eq (cat label " expected (status . tokens)") want (nth 0 rf))
+        (assert-eq (cat label " fast == PLAN_RUN") (nth 0 rs) (nth 0 rf))
+        (assert-eq (cat label " metadata") (nth 1 rs) (nth 1 rf))
+        (assert-eq (cat label " fast_hits += 1") 1 (nth 2 rf))
+        (assert-eq (cat label " disabled hits == 0") 0 (nth 2 rs))
+        (print (cat "  [OK] " label))
+        t))))
+
+;; Checks a NaN, a +Inf and a -Inf LM row at token r: every other logit is finite, so only the non-finite flag can stop
+;; the fast path from returning a token.
+(def- check-nonfinite-rows! ((label str) (sess-f rt/RtSession) (sess-s rt/RtSession) (dims (list i64)) (r i64)
+                             (xs (list (pair str f64)))) -> bool (!io !fs !fs-ro !net !try)
+  (if (null xs)
+    t
+    (let ((v (nth 4 dims)))
+      (check-lm-probe! (cat label " " (car (car xs)) " logit at token " (str r) " -> status=2") sess-f sess-s dims
+        (f32-vec-set (negative-coefs v nil 0 (f32-vec-make v 0.0)) r (cdr (car xs))) 0.0 0.0 (cons 2 nil))
+      (check-nonfinite-rows! label sess-f sess-s dims r (cdr xs)))))
+
+;; Fused LM probe gates on 1T (d*ff < 524288) and 8T shapes, both with v % 32 = 23. The zero-padded column after the
+;; masked tail would beat every negative logit, so an over-wide tail mask also changes the token. Ties sit both inside
+;; one 16-lane vector and across claims.
+(def- check-lm-probe-cases! ((sess-f rt/RtSession) (sess-s rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((d1 '(4 2 64 128 55 16))
+         (d8 '(8 2 512 1024 1047 16))
+         (inf (f64/ 1.0 0.0))
+         (bad (list (cons "NaN" (f64- inf inf)) (cons "+Inf" inf) (cons "-Inf" (f64- 0.0 inf)))))
+    (check-lm-probe! "1T all-negative logits v=55, tie {19,21,44,50} -> 19" sess-f sess-s d1
+      (negative-coefs 55 '(44 21 19 50) 0 (f32-vec-make 55 0.0)) -1.0e30 0.0 '(0 19 19 19 19 19))
+    (check-lm-probe! "8T all-negative logits v=1047, tie {77,78,411,900} -> 77" sess-f sess-s d8
+      (negative-coefs 1047 '(900 411 78 77) 0 (f32-vec-make 1047 0.0)) -1.0e30 0.0 '(0 77 77 77 77 77))
+    (check-lm-probe! "8T all-negative logits v=1047, best in masked tail -> 1046" sess-f sess-s d8
+      (negative-coefs 1047 '(1046) 0 (f32-vec-make 1047 0.0)) -1.0e30 0.0 '(0 1046 1046 1046 1046 1046))
+    (check-nonfinite-rows! "1T v=55" sess-f sess-s d1 53 bad)
+    (check-nonfinite-rows! "8T v=1047" sess-f sess-s d8 700 bad)
+    ;; 32 logits in [2^123, 2^124) have exponent + 5 = 255: each is finite but the f32 sum overflows, so a guard
+    ;; relaxed from 252 to 255 would certify a token here.
+    (check-lm-probe! "1T finite logits, overflowing sum (exponent + log2 v = 255) -> status=2" sess-f sess-s
+      '(4 2 64 128 32 16) (f32-vec-make 32 2.5e35) 1.0633823966279327e37 2.1267647932558654e37 (cons 2 nil))))
+
+;; For n steps from tok at pos: decodes one token on the traced fast session, reads the workspace it freed, and requires
+;; it to hold exactly the PLAN_RUN logits followed by untouched poison up to the next 64-byte boundary.
+(def- fused-logit-steps! ((label str) (sg-f sg/StaticGen) (sg-s sg/StaticGen) (trace str) (tok i64) (pos i64) (n i64))
+  -> bool (!io !fs !fs-ro !net !try)
+  (if (fx= n 0)
+    t
+    (let* ((_u (sys-unlink trace))
+           (m (upload-step-meta! sg-f tok pos))
+           (rf (assert-ok label (sp/run-decode-greedy! (sg/staticgen-dplan sg-f) m (sg/staticgen-k-pools sg-f)
+                                  (sg/staticgen-v-pools sg-f) 1 4 nil)))
+           ;; The reply precedes the workspace free; the next RPC on the session cannot start before it.
+           (hits (info-int! (sg/staticgen-sess sg-f) "qd_fast_hits"))
+           (ws (read-file trace))
+           (_f (assert-ok "free meta" (rt/rt-free (sg/staticgen-sess sg-f) m)))
+           (rs (nth 0 (greedy-from! sg-s tok pos 1)))
+           (row (bc/u8-vec-to-bytes (bc/pack-f32-vec-le (assert-ok label (sg/static-gen-logits! sg-s tok pos)))))
+           (pad (fxmod (fx- 64 (fxmod (len row) 64)) 64)))
+      (assert-true (cat label " fast hits > 0") (fx> hits 0))
+      (assert-eq (cat label " step token") rs rf)
+      (assert-true (cat label " fused worker logits == PLAN_RUN bits at pos " (str pos)) (strx/contains ws row))
+      (assert-true (cat label " nothing written past column v at pos " (str pos))
+        (strx/contains ws (cat row (sub (strx/repeat "Z" 64) 0 pad))))
+      (fused-logit-steps! label sg-f sg-s trace (nth 1 rs) (fx+ pos 1) (fx- n 1)))))
+
+;; Compares the fused worker's own logits with PLAN_RUN on a traced 8-thread session, over single-worker and
+;; multi-worker shapes with masked vocab tails and both tied and untied heads. An ASan daemon brings its own allocator,
+;; which the shim cannot interpose, so only that build skips the capture.
+(def- check-fused-logits! ((scr str) (rt-bin str) (sess-s rt/RtSession)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let ((shim (build-trace-shim! scr))
+        (asan (fx= (at (sh/exec-cmd (list "grep" "-q" "-a" "__asan_init" rt-bin) "") 0) 0)))
+    (cond
+      ((null shim) (print "[SKIP] m18_qdecode_bf16_fast_test fused logit capture: C compiler not found"))
+      (asan (print "[SKIP] m18_qdecode_bf16_fast_test fused logit capture: ASan daemon allocator"))
+      (t (let* ((trace (sh/path-join scr "ws.bin"))
+                (w (make-wrap! scr "rt_trace8.sh" rt-bin 8
+                     (list (cat "LD_PRELOAD='" (str shim) "'") (cat "M18_TRACE='" trace "'"))))
+                (sess-t (assert-ok "start traced fast 8t" (rt/rt-start w "cpu")))
+                (run (lambda ((label str) (dims (list i64)) (coefs (? f32-vec))) -> bool
+                       (with-det-gens! sess-t sess-s dims coefs
+                         (lambda ((sg-f sg/StaticGen) (sg-s sg/StaticGen)) -> bool
+                           (fused-logit-steps! label sg-f sg-s trace 1 0 4)))
+                       (print (cat "  [OK] " label " fused worker logits == PLAN_RUN (4 steps, 0-ULP, tail untouched)"))
+                       t)))
+           (run "1T tied v=37" '(4 2 64 128 37 16) nil)
+           (run "8T tied v=1047" '(8 2 512 1024 1047 16) nil)
+           (run "8T tied d=1056 v=4100" '(33 11 1056 2048 4100 16) nil)
+           (run "8T untied all-negative v=1047" '(8 2 512 1024 1047 16)
+             (negative-coefs 1047 '(900 411 78 77) 0 (f32-vec-make 1047 0.0)))
+           (assert-eq "traced 8t active_handles == 0" 0 (info-int! sess-t "active_handles"))
+           (rt/rt-stop sess-t)
+           t)))))
 
 ;; Verifies stop-token (status=1) and context-full (status=3) hit the fast path and match PLAN_RUN metadata & KV bits.
 (def- check-stop-and-ctx! ((sess-f rt/RtSession) (sess-s rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
@@ -517,9 +763,9 @@
 ;; Runs all 1T, 4T, 8T BF16 qdecode parity, edge-dim, and fail-closed gates on live daemon sessions.
 (def- run-all-gates! ((rt-bin str) (scr str) (host-bf16 bool)) -> i64 (!io !fs !fs-ro !net !exec !try)
   (let* ((wf8 (make-wrap! scr "rt_fast8.sh" rt-bin 8 nil))
-         (ws8 (make-wrap! scr "rt_step8.sh" rt-bin 8 t))
+         (ws8 (make-wrap! scr "rt_step8.sh" rt-bin 8 (list "ALIEN_ML_QD_DISABLE_FAST=1")))
          (wf4 (make-wrap! scr "rt_fast4.sh" rt-bin 4 nil))
-         (ws4 (make-wrap! scr "rt_step4.sh" rt-bin 4 t))
+         (ws4 (make-wrap! scr "rt_step4.sh" rt-bin 4 (list "ALIEN_ML_QD_DISABLE_FAST=1")))
          (sess-f (assert-ok "start fast 8t" (rt/rt-start wf8 "cpu")))
          (sess-s (assert-ok "start step 8t" (rt/rt-start ws8 "cpu")))
          (has-bf16 (fx= (info-int! sess-f "cpu_avx512_bf16") 1)))
@@ -542,7 +788,8 @@
              (_t2 (check-paired-decode! "1T BF16 non-16-aligned gqa*hd=8 v=13" sess-f sess-s (car fx2) (cdr fx2) t "" t '(1 2) 6 4 16))
              (fx3 (make-llama-fixture 2 8 2 512 1024 131 32 31 t))
              (_t3 (check-paired-decode! "8T BF16 MT GQA hd=64 v=131" sess-f sess-s (car fx3) (cdr fx3) t "" t '(1 7 19 42) 10 4 32))
-             (_t3b (check-large-odd-mt! "4T BF16 odd-33-panel ch=2/ch_dn=2/mlp_ch=2/lm_chunk=4 d=1056 v=4100" sess-f4 sess-s4))
+             (_t3b (check-large-odd-mt! "4T BF16 odd-33-panel ch=2/ch_dn=1/mlp_ch=4/lm_ch=4 d=1056 v=4100"
+                                        sess-f4 sess-s4))
              (_t3c (check-large-odd-mt! "8T BF16 odd-33-panel Q/K-straddle d=1056 v=4100" sess-f sess-s))
              (fx4 (make-llama-fixture 2 4 2 64 128 41 24 41 nil))
              (_t4 (check-paired-decode! "1T BF16 layers + unpacked FP32 lm_head" sess-f sess-s (car fx4) (cdr fx4) nil "" t '(1 3) 6 4 24))
@@ -553,6 +800,8 @@
              (_t9 (check-mismatched-kv-one! "BF16" sess-f sess-s 'none))
              (_t10 (check-mismatched-kv-one! "Q8_0" sess-f sess-s 'ggml_q8_0))
              (_t11 (check-pack-invalidation! sess-f sess-s))
+             (_t12 (check-lm-probe-cases! sess-f sess-s))
+             (_t13 (check-fused-logits! scr rt-bin sess-s))
              (ah-f (info-int! sess-f "active_handles"))
              (ah-s (info-int! sess-s "active_handles"))
              (ah-f4 (info-int! sess-f4 "active_handles"))
