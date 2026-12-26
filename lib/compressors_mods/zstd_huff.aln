@@ -4,7 +4,7 @@
           literals literals-budget literals-u8-budget
           parse-literals-hdr decode-literals-into decode-literals-into-at
           parse-literals-hdr-wksp build-huff-tab-wksp build-huff-tab2-wksp seed-huff-wksp
-          decode-literals-into-wksp decode-literals-into-at-wksp quad4-x1-nb
+          decode-literals-into-wksp decode-literals-into-at-wksp decode-literals-pair-d9 quad4-x1-nb
           wksp-err-code wksp-kind wksp-fmt wksp-dstart wksp-dr wksp-lit-len wksp-hstate raw-to-u8)
   (import compress_bytes :as b)
   (import zstd_fse :as f)
@@ -1013,4 +1013,264 @@
   ;; Preserve the legacy error position; only budget-aware callers use the limit sentinel.
   (def literals ((s str) (p i64) (end i64) (prev Huff) (max i64) (msg str)) -> (values str i64 Huff str i64 i64)
     (bind ((err str) (q i64) (tree Huff) (bytes str) (start i64) (n i64)) (literals-budget s p end prev max msg)
-      (values err (if (fx< q 0) p q) tree bytes start n))))
+      (values err (if (fx< q 0) p q) tree bytes start n)))
+
+  ;; Stamps eight pair cursors and the first output position into the trailer.
+  (def- quad8-exit ((out !u8-vec) (ap i64) (cp i64) (dp i64) (ep i64)
+                    (xp i64) (yp i64) (zp i64) (wp i64) (oa i64)) -> !u8-vec
+    (let* ((u (u8-vec-len out))
+           ((o1 !u8-vec) (u8-vec-set-u32 out (fx- u 36) ap))
+           ((o2 !u8-vec) (u8-vec-set-u32 o1 (fx- u 32) cp))
+           ((o3 !u8-vec) (u8-vec-set-u32 o2 (fx- u 28) dp))
+           ((o4 !u8-vec) (u8-vec-set-u32 o3 (fx- u 24) ep))
+           ((o5 !u8-vec) (u8-vec-set-u32 o4 (fx- u 20) xp))
+           ((o6 !u8-vec) (u8-vec-set-u32 o5 (fx- u 16) yp))
+           ((o7 !u8-vec) (u8-vec-set-u32 o6 (fx- u 12) zp))
+           ((o8 !u8-vec) (u8-vec-set-u32 o7 (fx- u 8) wp)))
+      (u8-vec-set-u32 o8 (fx- u 4) oa)))
+
+  ;; Two forward symbols across two streams.
+  (defmacro decode-dual-x1-2 (table out bA bC oa oc off bA2 bC2 nout body)
+    `(let* ((eA0# (i32-vec-ref ,table (u64-to-fx (u64-shr ,bA 55)))) (bA1# (u64-shl ,bA (u64-or eA0# 0)))
+            (eC0# (i32-vec-ref ,table (u64-to-fx (u64-shr ,bC 55)))) (bC1# (u64-shl ,bC (u64-or eC0# 0)))
+            (eA1# (i32-vec-ref ,table (u64-to-fx (u64-shr bA1# 55)))) (,bA2 (u64-shl bA1# (u64-or eA1# 0)))
+            ((o1# !u8-vec) (u8-vec-set-u16 ,out ,(if (= off 0) oa `(fx+ ,oa ,off)) (fxor (fxshr eA0# 8) (fxand eA1# 65280))))
+            (eC1# (i32-vec-ref ,table (u64-to-fx (u64-shr bC1# 55)))) (,bC2 (u64-shl bC1# (u64-or eC1# 0)))
+            ((,nout !u8-vec) (u8-vec-set-u16 o1# ,(if (= off 0) oc `(fx+ ,oc ,off)) (fxor (fxshr eC0# 8) (fxand eC1# 65280)))))
+       ,body))
+
+  ;; Six-chain depth-9 loop over two literal sections, six symbols per stream per iteration.
+  (def- quad8-d9 ((s str) (tab (&i32-vec 2048)) (rtab (&i32-vec 2048)) (n i64)
+                  (ap i64) (cp i64) (dp i64) (ep i64) (xp i64) (yp i64)
+                  (oa i64) (oc i64) (od i64) (oe i64) (ra i64) (rc i64)
+                  (out !u8-vec)) -> !u8-vec
+    (let* ((bA0 (u64-shl (u64-or (bytes-u64-at s (fxshr ap 3)) 1) (u64-and (u64-xor (u64-or ap 0) 7) 7)))
+           (bC0 (u64-shl (u64-or (bytes-u64-at s (fxshr cp 3)) 1) (u64-and (u64-xor (u64-or cp 0) 7) 7)))
+           (bD0 (u64-shl (u64-or (bytes-u64-at s (fxshr dp 3)) 1) (u64-and (u64-xor (u64-or dp 0) 7) 7)))
+           (bE0 (u64-shl (u64-or (bytes-u64-at s (fxshr ep 3)) 1) (u64-and (u64-xor (u64-or ep 0) 7) 7)))
+           (xA0 (u64-shl (u64-or (bytes-u64-at s (fxshr xp 3)) 1) (u64-and (u64-xor (u64-or xp 0) 7) 7)))
+           (xC0 (u64-shl (u64-or (bytes-u64-at s (fxshr yp 3)) 1) (u64-and (u64-xor (u64-or yp 0) 7) 7))))
+      (decode-quad-x1-2 tab 55 out bA0 bC0 bD0 bE0 oa oc od oe 0 bA2 bC2 bD2 bE2 o2
+        (decode-dual-x1-2 rtab o2 xA0 xC0 ra rc 0 xA2 xC2 p2
+          (decode-quad-x1-2 tab 55 p2 bA2 bC2 bD2 bE2 oa oc od oe 2 bA4 bC4 bD4 bE4 o4
+            (decode-dual-x1-2 rtab o4 xA2 xC2 ra rc 2 xA4 xC4 p4
+              (decode-quad-x1-2 tab 55 p4 bA4 bC4 bD4 bE4 oa oc od oe 4 bA6 bC6 bD6 bE6 o6
+                (decode-dual-x1-2 rtab o6 xA4 xC4 ra rc 4 xA6 xC6 p6
+                  (let ((ap1 (fx- (fxor ap 7) (i64-ctz bA6))) (cp1 (fx- (fxor cp 7) (i64-ctz bC6)))
+                        (dp1 (fx- (fxor dp 7) (i64-ctz bD6))) (ep1 (fx- (fxor ep 7) (i64-ctz bE6)))
+                        (xp1 (fx- (fxor xp 7) (i64-ctz xA6))) (yp1 (fx- (fxor yp 7) (i64-ctz xC6)))
+                        (n1 (fx- n 1)))
+                    (if (fx> n1 0)
+                      (quad8-d9 s tab rtab n1 ap1 cp1 dp1 ep1 xp1 yp1
+                                (fx+ oa 6) (fx+ oc 6) (fx+ od 6) (fx+ oe 6)
+                                (fx+ ra 6) (fx+ rc 6) p6)
+                      (quad8-exit p6 ap1 cp1 dp1 ep1 xp1 yp1 0 0 (fx+ oa 6))))))))))))
+
+  ;; Bounds-checked six-chain batch entry mirroring the forward depth-9 range proofs.
+  (def- quad8-batch ((s str) (tab (&i32-vec 2048)) (rtab (&i32-vec 2048)) (n0 i64)
+                     (ap0 i64) (cp0 i64) (dp0 i64) (ep0 i64) (xp0 i64) (yp0 i64)
+                     (oa0 i64) (oc0 i64) (od0 i64) (oe0 i64) (ra0 i64) (rc0 i64)
+                     (out !u8-vec)) -> !u8-vec
+    (if (or (not (fx= (fxshr (fxor ap0 (fxor cp0 (fxor dp0 ep0))) 30) 0))
+            (not (fx= (fxshr (fxor xp0 yp0) 30) 0))
+            (fx< n0 1) (fx> n0 1048575))
+      (quad8-exit out ap0 cp0 dp0 ep0 xp0 yp0 0 0 (fxand oa0 134217727))
+      (let* ((n (fxand n0 1048575))
+             (ap (fxand ap0 1073741823))
+             (cp (fxand cp0 1073741823))
+             (dp (fxand dp0 1073741823))
+             (ep (fxand ep0 1073741823))
+             (xp (fxand xp0 1073741823))
+             (yp (fxand yp0 1073741823))
+             (oa (fxand oa0 134217727))
+             (oc (fxand oc0 134217727))
+             (od (fxand od0 134217727))
+             (oe (fxand oe0 134217727))
+             (ra (fxand ra0 134217727))
+             (rc (fxand rc0 134217727))
+             (lim (fx- (u8-vec-len out) 16))
+             (slim (fx- (len s) 8))
+             (slim64 (fxshl slim 3))
+             (n16 (fxshl n 4))
+             (n64 (fxshl n 6))
+             (olim (fx- lim n16)))
+        (if (or (fx< n 1) (fx> n 1048575) (fx< lim 0) (fx< slim 0)
+                (fx> oa olim) (fx> oc olim) (fx> od olim) (fx> oe olim)
+                (fx> ra olim) (fx> rc olim)
+                (fx< ap n64) (fx< cp n64) (fx< dp n64) (fx< ep n64)
+                (fx< xp n64) (fx< yp n64)
+                (fx> ap slim64) (fx> cp slim64) (fx> dp slim64) (fx> ep slim64)
+                (fx> xp slim64) (fx> yp slim64))
+          (quad8-exit out ap cp dp ep xp yp 0 0 oa)
+          (quad8-d9 s tab rtab n ap cp dp ep xp yp oa oc od oe ra rc out)))))
+
+  ;; Outer pair driver rotating the omitted pair through four 6-chain phases per cycle.
+  (def- quad8-driver ((s str) (tab (&i32-vec 2048)) (rtab (&i32-vec 2048))
+                      (l1 i64) (l2 i64) (lb1 i64) (lb2 i64) (f1 i64) (f2 i64) (f3 i64) (f4 i64)
+                      (ap i64) (cp i64) (dp i64) (ep i64) (xp i64) (yp i64) (zp i64) (wp i64)
+                      (oa i64) (out !u8-vec)) -> !u8-vec
+    (let* ((left1 (fxand l1 33554431)) (last1 (fxshr l1 25))
+           (left2 (fxand l2 33554431)) (last2 (fxshr l2 25))
+           (dec (fx- oa lb1))
+           (mo (b/min-size (b/min-size left1 last1) (b/min-size left2 last2)))
+           (mb (b/min-size (b/min-size (fx- ap (fxand f1 1073741823)) (fx- cp (fxshr f1 30)))
+                           (b/min-size (fx- dp (fxand f2 1073741823)) (fx- ep (fxshr f2 30)))))
+           (mb2 (b/min-size (b/min-size (fx- xp (fxand f3 1073741823)) (fx- yp (fxshr f3 30)))
+                            (b/min-size (fx- zp (fxand f4 1073741823)) (fx- wp (fxshr f4 30)))))
+           (md (b/min-size mb mb2))
+           (ma (b/min-size (b/min-size (b/min-size ap cp) (b/min-size dp ep))
+                           (b/min-size (b/min-size xp yp) (b/min-size zp wp))))
+           (oe (fx+ oa (fx* left1 3))) (re (fx+ lb2 (fx+ dec (fx* left2 3))))
+           (lim (fx- (u8-vec-len out) 16))
+           (ns (fxshr (fx- mo dec) 5))
+           (nb (if (fx< md 0) 0 (fxshr (fx+ 1 (fxshr (fx* md 1213) 16)) 2)))
+           (n (b/min-size (b/min-size ns nb)
+                          (b/min-size (fxshr ma 8)
+                                      (b/min-size (fxshr (fx- lim oe) 5) (fxshr (fx- lim re) 5))))))
+      (if (fx>= n 1)
+        (let* ((h (fx* n 6)) (u (u8-vec-len out))
+               ((p1 !u8-vec) (quad8-batch s tab rtab n ap cp dp ep xp yp
+                                          oa (fx+ oa left1) (fx+ oa (fxshl left1 1)) oe
+                                          (fx+ lb2 dec) (fx+ lb2 (fx+ dec left2)) out)))
+          ;; A bounds-checked batch that bails out stamps its input `oa`; success advances by exactly `h`.
+          ;; Requiring that exact advance after every phase keeps stale cursors out of later phases.
+          (if (not (fx= (u8-vec-u32-at p1 (fx- u 4)) (fx+ oa h)))
+            (quad8-status p1 0)
+            (let* ((a1 (u8-vec-u32-at p1 (fx- u 36))) (b1 (u8-vec-u32-at p1 (fx- u 32)))
+                   (c1 (u8-vec-u32-at p1 (fx- u 28))) (d1 (u8-vec-u32-at p1 (fx- u 24)))
+                   (x1 (u8-vec-u32-at p1 (fx- u 20))) (y1 (u8-vec-u32-at p1 (fx- u 16)))
+                   ((p2 !u8-vec) (quad8-batch s tab rtab n a1 b1 c1 d1 zp wp
+                                              (fx+ oa h) (fx+ oa (fx+ h left1)) (fx+ oa (fx+ h (fxshl left1 1))) (fx+ oe h)
+                                              (fx+ lb2 (fx+ dec (fxshl left2 1))) re p1)))
+              (if (not (fx= (u8-vec-u32-at p2 (fx- u 4)) (fx+ oa (fxshl h 1))))
+                (quad8-status p2 0)
+                (let* ((a2 (u8-vec-u32-at p2 (fx- u 36))) (b2 (u8-vec-u32-at p2 (fx- u 32)))
+                       (c2 (u8-vec-u32-at p2 (fx- u 28))) (d2 (u8-vec-u32-at p2 (fx- u 24)))
+                       (z1 (u8-vec-u32-at p2 (fx- u 20))) (w1 (u8-vec-u32-at p2 (fx- u 16)))
+                       ((p3 !u8-vec) (quad8-batch s rtab tab n x1 y1 z1 w1 a2 b2
+                                                  (fx+ lb2 (fx+ dec h)) (fx+ lb2 (fx+ dec (fx+ h left2)))
+                                                  (fx+ lb2 (fx+ dec (fx+ h (fxshl left2 1)))) (fx+ re h)
+                                                  (fx+ oa (fxshl h 1)) (fx+ oa (fx+ (fxshl h 1) left1)) p2)))
+                  (if (not (fx= (u8-vec-u32-at p3 (fx- u 4)) (fx+ lb2 (fx+ dec (fxshl h 1)))))
+                    (quad8-status p3 0)
+                    (let* ((x2 (u8-vec-u32-at p3 (fx- u 36))) (y2 (u8-vec-u32-at p3 (fx- u 32)))
+                           (z2 (u8-vec-u32-at p3 (fx- u 28))) (w2 (u8-vec-u32-at p3 (fx- u 24)))
+                           (a3 (u8-vec-u32-at p3 (fx- u 20))) (b3 (u8-vec-u32-at p3 (fx- u 16)))
+                           ((p4 !u8-vec) (quad8-batch s rtab tab n x2 y2 z2 w2 c2 d2
+                                                      (fx+ lb2 (fx+ dec (fxshl h 1))) (fx+ lb2 (fx+ dec (fx+ (fxshl h 1) left2)))
+                                                      (fx+ lb2 (fx+ dec (fx+ (fxshl h 1) (fxshl left2 1)))) (fx+ re (fxshl h 1))
+                                                      (fx+ oa (fx+ (fxshl h 1) (fxshl left1 1))) (fx+ oe (fxshl h 1)) p3)))
+                      (if (not (fx= (u8-vec-u32-at p4 (fx- u 4)) (fx+ lb2 (fx+ dec (fx* h 3)))))
+                        (quad8-status p4 0)
+                        (quad8-driver s tab rtab l1 l2 lb1 lb2 f1 f2 f3 f4 a3 b3
+                                      (u8-vec-u32-at p4 (fx- u 20)) (u8-vec-u32-at p4 (fx- u 16))
+                                      (u8-vec-u32-at p4 (fx- u 36)) (u8-vec-u32-at p4 (fx- u 32))
+                                      (u8-vec-u32-at p4 (fx- u 28)) (u8-vec-u32-at p4 (fx- u 24))
+                                      (fx+ oa (fx* h 3)) p4)))))))))
+        (quad8-exit out ap cp dp ep xp yp zp wp oa))))
+
+  ;; Stamps pair success in trailer slack so a failed lookahead can fall back to the ordinary current block.
+  (def- quad8-status ((out !u8-vec) (ok i64)) -> !u8-vec
+    (let ((u (u8-vec-len out))) (if (fx>= u 256) (u8-vec-set-u32 out (fx- u 176) ok) out)))
+
+  ;; Finishes one short depth-9 tail while preserving the buffer and clearing pair status on malformed input.
+  (def- quad8-tail ((s str) (end i64) (floor i64) (cur i64) (tab (&i32-vec 2048))
+                    (left i64) (pos i64) (out !u8-vec)) -> !u8-vec
+    (cond ((fx< left 0) (quad8-status out 0))
+          ((fx= left 0) (if (fx= cur floor) out (quad8-status out 0)))
+          ((fx<= cur floor) (quad8-status out 0))
+          (t (let* ((n (b/min-size 9 (fx- cur floor)))
+                    (key (fxand (fxshl (f/bits-at s end (fx- cur n) n) (fx- 9 n)) 511))
+                    (entry (i32-vec-ref tab key)) (width (fxand entry 15)))
+               (if (or (fx= width 0) (fx> width n)) (quad8-status out 0)
+                 (quad8-tail s end floor (fx- cur width) tab (fx- left 1) (fx+ pos 1)
+                             (u8-vec-set out pos (fxand (fxshr entry 8) 255))))))))
+
+  ;; Finishes one section after pair bulk through the ordinary four-stream driver and tails.
+  (def- quad8-finish ((s str) (tab (&i32-vec 2048)) (a i64) (c i64) (d i64) (e i64) (end i64)
+                      (ap i64) (cp i64) (dp i64) (ep i64) (left i64) (last i64) (lbase i64)
+                      (oa i64) (buf !u8-vec)) -> !u8-vec
+    (let* ((total (fx+ (fx* left 3) last))
+           (fl-off (if (fx< a 15) 7 -3))
+           (ac64 (fxor (fx+ (fxshl a 3) fl-off) (fxshl (fx+ (fxshl c 3) fl-off) 30)))
+           (de64 (fxor (fx+ (fxshl d 3) fl-off) (fxshl (fx+ (fxshl e 3) fl-off) 30)))
+           ((o0 !u8-vec) (quad4-driver s nil tab 55 left total lbase ac64 de64 ap cp dp ep
+                                       oa (fx+ oa left) (fx+ oa (fxshl left 1)) (fx+ oa (fx* left 3)) buf))
+           (u (u8-vec-len o0))
+           (oa1 (u8-vec-u32-at o0 (fx- u 16))) (oc1 (u8-vec-u32-at o0 (fx- u 12)))
+           (od1 (u8-vec-u32-at o0 (fx- u 8))) (oe1 (u8-vec-u32-at o0 (fx- u 4)))
+           ((o1 !u8-vec) (quad8-tail s c (fxshl a 3) (u8-vec-u32-at o0 (fx- u 32)) tab
+                                     (fx- (fx+ lbase left) oa1) oa1 o0))
+           ((o2 !u8-vec) (quad8-tail s d (fxshl c 3) (u8-vec-u32-at o1 (fx- u 28)) tab
+                                     (fx- (fx+ lbase (fxshl left 1)) oc1) oc1 o1))
+           ((o3 !u8-vec) (quad8-tail s e (fxshl d 3) (u8-vec-u32-at o2 (fx- u 24)) tab
+                                     (fx- (fx+ lbase (fx* left 3)) od1) od1 o2)))
+      (quad8-tail s end (fxshl e 3) (u8-vec-u32-at o3 (fx- u 20)) tab
+                  (fx- (fx+ lbase total) oe1) oe1 o3)))
+
+  ;; Validates four-stream boundaries for one pair section, packing cursor pairs or returning -1.
+  ;; The cursor checks mirror `quad8-batch` itself -- every pre-biased cursor must sit at or below
+  ;; `slim64 = (len(s) - 8) * 8`, so a section ending exactly at `len(s)` with a high sentinel bit
+  ;; falls back here instead of bailing out of a batch that the driver already counted on.
+  (def- quad8-streams ((s str) (p i64) (end i64) (n i64)) -> (values i64 i64 i64 i64 i64 i64)
+    (if (or (fx< (len s) 8) (fx< p 0) (fx> end (len s)) (fx> p end)
+            (fx< n 6) (fx> n 67108864) (fx> (fx+ p 6) end)) (values -1 0 0 0 0 0)
+      (let* ((a (fx+ p 6)) (c (fx+ a (bytes-u16-at s p))) (d (fx+ c (bytes-u16-at s (fx+ p 2))))
+             (e (fx+ d (bytes-u16-at s (fx+ p 4)))) (k (fxshr (fx+ n 3) 2)) (last (fx- n (fx* k 3))))
+        (if (or (fx< last 0) (fx>= e end) (fx< k 5) (fx< last 5) (fx> last k) (fx> k 16777216)
+                (fx< a 15) (fx>= e 134217720) (fx>= end 134217720))
+          (values -1 0 0 0 0 0)
+          (let ((ap (f/reverse-end s a c)) (cp (f/reverse-end s c d))
+                (dp (f/reverse-end s d e)) (ep (f/reverse-end s e end))
+                (slim64 (fxshl (fx- (len s) 8) 3)))
+            ;; Each stream gets its own comparison; no sign-bit trick decides for all four at once.
+            (if (or (fx< (fx- (fx- ap (fxshl a 3)) k) 0) (fx< (fx- (fx- cp (fxshl c 3)) k) 0)
+                    (fx< (fx- (fx- dp (fxshl d 3)) k) 0) (fx< (fx- (fx- ep (fxshl e 3)) last) 0)
+                    (fx> (fx- ap 57) slim64) (fx> (fx- cp 57) slim64)
+                    (fx> (fx- dp 57) slim64) (fx> (fx- ep 57) slim64))
+              (values -1 0 0 0 0 0)
+              (values (fxor a (fxshl c 28)) (fxor d (fxshl e 28))
+                      (fxor (fx- ap 57) (fxshl (fx- cp 57) 30)) (fxor (fx- dp 57) (fxshl (fx- ep 57) 30))
+                      k last)))))))
+
+  ;; Decodes two large depth-9 four-stream sections in rotating 6-chain phases into disjoint output
+  ;; ranges; trailer status is 0 on any error, and it is written only when `(len buf) >= 256`, because
+  ;; a shorter buffer has no trailer to stamp and comes back exactly as it arrived.
+  (def decode-literals-pair-d9 ((s str) (p1 i64) (r1 i64) (k1 i64) (tab1 (&i32-vec 2048)) (lb1 i64)
+                                (p2 i64) (r2 i64) (k2 i64) (tab2 (&i32-vec 2048)) (lb2 i64)
+                                (buf !u8-vec)) -> !u8-vec
+    (bind ((ac1 i64) (de1 i64) (c1 i64) (c2 i64) (left1 i64) (last1 i64)) (quad8-streams s p1 r1 k1)
+      (bind ((ac2 i64) (de2 i64) (c3 i64) (c4 i64) (left2 i64) (last2 i64)) (quad8-streams s p2 r2 k2)
+        ;; Both sections must end at or below `u - 256`, so the status word at `u - 176`, the workspace
+        ;; cache stamp at `u - 192` and every exit cursor sit wholly outside decoded literals. Their
+        ;; ranges mustn't meet either, since the phases interleave writes to both and no order could
+        ;; make overlapping output mean anything.
+        (if (or (fx< ac1 0) (fx< ac2 0) (fx< lb1 0) (fx< lb2 0)
+                (fx> lb1 134217727) (fx> lb2 134217727) (fx< (u8-vec-len buf) 256)
+                (fx> k1 67108864) (fx> k2 67108864)
+                (fx> (fx+ lb1 k1) (fx- (u8-vec-len buf) 256)) (fx> (fx+ lb2 k2) (fx- (u8-vec-len buf) 256))
+                (fx> (fx+ lb1 k1) 134217727) (fx> (fx+ lb2 k2) 134217727)
+                (and (fx> k1 0) (fx> k2 0) (fx< lb1 (fx+ lb2 k2)) (fx< lb2 (fx+ lb1 k1))))
+          (quad8-status buf 0)
+          (let* ((a1 (fxand ac1 268435455)) (b1 (fxshr ac1 28)) (d1 (fxand de1 268435455)) (e1 (fxshr de1 28))
+                 (a2 (fxand ac2 268435455)) (b2 (fxshr ac2 28)) (d2 (fxand de2 268435455)) (e2 (fxshr de2 28))
+                 (u0 (u8-vec-len buf))
+                 ((o0 !u8-vec)
+                  (quad8-driver s tab1 tab2 (fxor left1 (fxshl last1 25)) (fxor left2 (fxshl last2 25)) lb1 lb2
+                                (fxor (fx- (fxshl a1 3) 3) (fxshl (fx- (fxshl b1 3) 3) 30))
+                                (fxor (fx- (fxshl d1 3) 3) (fxshl (fx- (fxshl e1 3) 3) 30))
+                                (fxor (fx- (fxshl a2 3) 3) (fxshl (fx- (fxshl b2 3) 3) 30))
+                                (fxor (fx- (fxshl d2 3) 3) (fxshl (fx- (fxshl e2 3) 3) 30))
+                                (fxand c1 1073741823) (fxshr c1 30) (fxand c2 1073741823) (fxshr c2 30)
+                                (fxand c3 1073741823) (fxshr c3 30) (fxand c4 1073741823) (fxshr c4 30) lb1 (quad8-status buf 1)))
+                 (oa (u8-vec-u32-at o0 (fx- u0 4))) (dec (fx- oa lb1))
+                 (x1 (u8-vec-u32-at o0 (fx- u0 36))) (x2 (u8-vec-u32-at o0 (fx- u0 32)))
+                 (x3 (u8-vec-u32-at o0 (fx- u0 28))) (x4 (u8-vec-u32-at o0 (fx- u0 24)))
+                 (y1 (u8-vec-u32-at o0 (fx- u0 20))) (y2 (u8-vec-u32-at o0 (fx- u0 16)))
+                 (y3 (u8-vec-u32-at o0 (fx- u0 12))) (y4 (u8-vec-u32-at o0 (fx- u0 8))))
+            ;; A driver abort already cleared the status; its cursors describe no consistent position,
+            ;; so the finishes must not run at all.
+            (if (not (fx= (u8-vec-u32-at o0 (fx- u0 176)) 1)) o0
+              (let (((o1 !u8-vec) (quad8-finish s tab1 a1 b1 d1 e1 r1 x1 x2 x3 x4 left1 last1 lb1 oa o0)))
+                (quad8-finish s tab2 a2 b2 d2 e2 r2 y1 y2 y3 y4 left2 last2 lb2 (fx+ lb2 dec) o1))))))))
+)

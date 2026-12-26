@@ -2164,9 +2164,286 @@
          (reject "zstd R3 64MiB err par T4" (z/zstd-decompress-par bomb65m 4) want-64m-err)
          (reject "zstd R3 64MiB err par T16" (z/zstd-decompress-par bomb65m 16) want-64m-err))))
 
+;; Paired depth-9 builders. Tree 0 puts symbols 3..65 at six bits behind one each of seven, eight and
+;; nine; tree 1 shifts its alphabet and spends its long codes differently, so the tables share nothing.
+;; Six bits is the shortest code either tree has, which keeps both clear of the fused-table gate.
+(def- p9-sym ((tree i64) (seed i64) (i i64)) -> i64
+  (cond
+    ((fx= (fxmod i 4093) 0)
+     (let ((n (fxmod (fx+ (fx/ i 4093) seed) 4)))
+       (cond
+         ((fx= tree 0)
+          (cond ((fx= n 0) 0) ((fx= n 1) 66) ((fx= n 2) 1) (t 2)))
+         ((fx= n 0) 20)
+         ((fx= n 1) 88)
+         ((fx= n 2) 23)
+         (t 25))))
+    ((fx= tree 0) (fx+ 3 (fxmod (fx+ (fx* i 37) (fx* seed 13)) 63)))
+    (t (fx+ 26 (fxmod (fx+ (fx* i 41) (fx* seed 17)) 62)))))
+
+;; Canonical code for one symbol, packed as `code | width << 10`.
+(def- p9-code ((tree i64) (sym i64)) -> i64
+  (cond
+    ((fx= tree 0)
+     (cond ((fx= sym 0) (fxshl 9 10)) ((fx= sym 66) (fxor 1 (fxshl 9 10)))
+           ((fx= sym 1) (fxor 1 (fxshl 8 10))) ((fx= sym 2) (fxor 1 (fxshl 7 10)))
+           (t (fxor (fx- sym 2) (fxshl 6 10)))))
+    ((fx= sym 88) (fxor 3 (fxshl 9 10)))
+    ((fx<= sym 22) (fxor (fx- sym 20) (fxshl 9 10)))
+    ((fx<= sym 25) (fxor (fx- sym 22) (fxshl 7 10)))
+    (t (fxor (fx- sym 24) (fxshl 6 10)))))
+
+;; Direct four-bit Huffman weights for either tree, with the last symbol left implicit.
+(def- p9-weights ((tree i64)) -> str
+  (if (fx= tree 0)
+    (cat (bytes-byte 193) (hex "1234") (b/repeat-byte 68 31))
+    (cat (bytes-byte 215) (b/repeat-byte 0 10) (hex "111333") (b/repeat-byte 68 31))))
+
+;; Reverse bitstream writer for symbols `[lo..i]`, walking downward and ending on the sentinel bit.
+(def- p9-enc-lp ((tree i64) (seed i64) (lo i64) (i i64) (c i64) (nb i64) (sb !strbuf)) -> str
+  (if (fx< i lo)
+    (let* ((v (fxor c (fxshl 1 nb))) (n1 (fx+ nb 1)))
+      (strbuf-to-str (if (fx> n1 8)
+                       (strbuf-push-byte! (strbuf-push-byte! sb (fxand v 255)) (fxand (fxshr v 8) 255))
+                       (strbuf-push-byte! sb (fxand v 255)))))
+    (let* ((e (p9-code tree (p9-sym tree seed i)))
+           (v (fxor c (fxshl (fxand e 1023) nb))) (n1 (fx+ nb (fxshr e 10))))
+      (cond ((fx< n1 8) (p9-enc-lp tree seed lo (fx- i 1) v n1 sb))
+            ((fx< n1 16) (p9-enc-lp tree seed lo (fx- i 1) (fxshr v 8) (fx- n1 8)
+                                    (strbuf-push-byte! sb (fxand v 255))))
+            (t (p9-enc-lp tree seed lo (fx- i 1) (fxshr v 16) (fx- n1 16)
+                          (strbuf-push-byte! (strbuf-push-byte! sb (fxand v 255))
+                                             (fxand (fxshr v 8) 255))))))))
+
+;; Expected literals for one section, straight from the same symbol rule the encoder used.
+(def- p9-lits-lp ((tree i64) (seed i64) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (p9-lits-lp tree seed (fx+ i 1) n (strbuf-push-byte! sb (p9-sym tree seed i)))))
+(def- p9-lits ((tree i64) (seed i64) (n i64)) -> str (p9-lits-lp tree seed 0 n (strbuf-new n)))
+
+;; One four-stream depth-9 literal section, carrying the tree wire the caller chose.
+(def- p9-section-w ((tree i64) (seed i64) (n i64) (weights str) (treeless bool)) -> str
+  (let* ((k (fxshr (fx+ n 3) 2))
+         (e0 (p9-enc-lp tree seed 0 (fx- k 1) 0 0 (strbuf-new 8192)))
+         (e1 (p9-enc-lp tree seed k (fx- (fxshl k 1) 1) 0 0 (strbuf-new 8192)))
+         (e2 (p9-enc-lp tree seed (fxshl k 1) (fx- (fx* k 3) 1) 0 0 (strbuf-new 8192)))
+         (e3 (p9-enc-lp tree seed (fx* k 3) (fx- n 1) 0 0 (strbuf-new 8192)))
+         (body (cat weights
+                    (w15-le-u16 (len e0)) (w15-le-u16 (len e1)) (w15-le-u16 (len e2)) e0 e1 e2 e3))
+         (hdr (fxor (if treeless 15 14) (fxor (fxshl n 4) (fxshl (len body) 22)))))
+    (cat (w15-le-u32 hdr) (bytes-byte (fxand (fxshr hdr 32) 255)) body)))
+(def- p9-section ((tree i64) (seed i64) (n i64) (treeless bool)) -> str
+  (p9-section-w tree seed n (if treeless "" (p9-weights tree)) treeless))
+
+;; Wraps a literal section and a sequence section in one compressed block.
+(def- p9-block-of ((sec str) (seqs str) (last bool)) -> str
+  (let ((pay (cat sec seqs))) (cat (le24 (fxor (fxshl (len pay) 3) (if last 5 4))) pay)))
+(def- p9-block ((tree i64) (seed i64) (n i64) (treeless bool) (last bool)) -> str
+  (p9-block-of (p9-section tree seed n treeless) (bytes-byte 0) last))
+(def- p9-frame ((blocks str)) -> str (cat (hex "28b52ffd0040") blocks))
+(def- p9-set-byte ((s str) (i i64) (v i64)) -> str
+  (cat (sub s 0 i) (bytes-byte v) (sub s (fx+ i 1) (len s))))
+
+;; Opens a frame on a fresh workspace, steps exactly one block, and reports the pair-pending flag.
+;; That flag is what separates a pair that truly ran from a fallback that decoded the same bytes.
+(def- p9-first-flag? ((fr str) (want i64)) -> bool
+  (let* ((dc (z/empty-dictionary))
+         ((dst !u8-vec) (u8-vec-make 262144 0)) ((ftab (!i64-vec 1280)) (zw/make-zctx-ftab))
+         ((fs0 (!i32-vec 320)) (zw/wksp-open-dict-range! (zw/make-zctx-fscr) fr 0 (len fr) dc 67108864 8388608))
+         ((htab (!i32-vec 2048)) (zw/make-zctx-htab)) ((htab2 (!i32-vec 2048)) (zw/make-zctx-htab)))
+    (zw/zctx-wksp-step! (fr dc dst ftab fs0 htab htab2) (d1 ft1 fs1 ht1 ht21)
+      (and (fx= (i32-vec-ref fs1 287) want) (fx= (i32-vec-ref fs1 270) 0)))))
+
+;; Valid and malformed paired frames, run back to back on one workspace and against stateless decode.
+(def- p9-frames-ok? () -> bool
+  (let* ((ed (z/empty-dictionary))
+         ;; Odd counts on both sides, distinct trees, and the size ratios on and past the limit.
+         (odd (p9-frame (cat (p9-block 0 1 32769 nil nil) (p9-block 1 2 40001 nil t))))
+         (odd-exp (cat (p9-lits 0 1 32769) (p9-lits 1 2 40001)))
+         (exact (p9-frame (cat (p9-block 0 3 32768 nil nil) (p9-block 1 4 49152 nil t))))
+         (exact-exp (cat (p9-lits 0 3 32768) (p9-lits 1 4 49152)))
+         (past (p9-frame (cat (p9-block 0 3 32768 nil nil) (p9-block 1 4 49153 nil t))))
+         (past-exp (cat (p9-lits 0 3 32768) (p9-lits 1 4 49153)))
+         (down (p9-frame (cat (p9-block 1 5 49152 nil nil) (p9-block 0 6 32768 nil t))))
+         (down-exp (cat (p9-lits 1 5 49152) (p9-lits 0 6 32768)))
+         ;; A small opener, then a treeless first half, a distinct second half, and a block that
+         ;; reuses the second tree -- the cache must not leave the wrong table standing.
+         (tl (p9-frame (cat (p9-block 0 7 4096 nil nil) (p9-block 0 8 36000 t nil)
+                            (p9-block 1 9 36000 nil nil) (p9-block 1 10 20000 t t))))
+         (tl-exp (cat (p9-lits 0 7 4096) (p9-lits 0 8 36000) (p9-lits 1 9 36000) (p9-lits 1 10 20000)))
+         ;; Sequences in the cached block: 512 runs of 64 literals and a three-byte match at eight.
+         (sq-sec (w15-pack-seqs (reverse (w15-rep 512 '(0 6 0 0 3 3))) 0 0 nil))
+         (sq (p9-frame (cat (p9-block 0 11 32768 nil nil)
+                            (p9-block-of (p9-section 1 12 32768 nil)
+                                         (cat (w15-bytes '(130 0 84 25 3 0)) sq-sec) t))))
+         (sq-exp (cat (p9-lits 0 11 32768) (w15-oracle-seq (p9-lits 1 12 32768) (w15-rep 512 '(64 3 8)))))
+         ;; Declared size and checksum over a pair.
+         (chk-exp (cat (p9-lits 0 13 34000) (p9-lits 1 14 35000)))
+         (chk (cat (hex "28b52ffd8440") (w15-le-u32 (len chk-exp))
+                   (p9-block 0 13 34000 nil nil) (p9-block 1 14 35000 nil t)
+                   (w15-le-u32 (xx/xxh64-low chk-exp))))
+         ;; The second tree with six-bit FSE weights, whose table occupies every scratch slot through
+         ;; 319. Restoring only the first parked slots would leave frame state holding transitions.
+         (lg6 (p9-frame (cat (p9-block 0 17 36000 nil nil)
+                             (p9-block-of (p9-section-w 1 18 36000
+                                                        (hex "14f19000f9010c0cc3309cb91b61bdaaaaaaaa2004") nil)
+                                          (bytes-byte 0) t))))
+         (lg6-exp (cat (p9-lits 0 17 36000) (p9-lits 1 18 36000)))
+         ;; A zero sentinel in either half. The pair must refuse and the ordinary path must report
+         ;; the block that is actually broken, in the words stateless decode uses.
+         (sec1 (p9-section 0 15 36000 nil)) (sec2 (p9-section 1 16 36000 nil))
+         (good (p9-frame (cat (p9-block-of sec1 (bytes-byte 0) nil) (p9-block-of sec2 (bytes-byte 0) t))))
+         (bad1 (p9-set-byte good (fx+ 8 (len sec1)) 0))
+         (bad2 (p9-set-byte good (fx- (len good) 2) 0))
+         ;; No sequence byte at all, so the second section ends at the last byte of the input and its
+         ;; final cursor sits past the batch bound. It has to fall back, not claim a phase it skipped.
+         (noe (p9-frame (cat (p9-block-of sec1 (bytes-byte 0) nil) (p9-block-of sec2 "" t))))
+         (cases (list (vec odd 0 (len odd) ed 67108864 8388608 t odd-exp)
+                      (vec exact 0 (len exact) ed 67108864 8388608 t exact-exp)
+                      (vec past 0 (len past) ed 67108864 8388608 t past-exp)
+                      (vec down 0 (len down) ed 67108864 8388608 t down-exp)
+                      (vec tl 0 (len tl) ed 67108864 8388608 t tl-exp)
+                      (vec sq 0 (len sq) ed 67108864 8388608 t sq-exp)
+                      (vec chk 0 (len chk) ed 67108864 8388608 t chk-exp)
+                      (vec bad1 0 (len bad1) ed 67108864 8388608 nil "zstd: invalid Huffman literals")
+                      (vec bad2 0 (len bad2) ed 67108864 8388608 nil "zstd: invalid Huffman literals")
+                      (vec noe 0 (len noe) ed 67108864 8388608 nil "zstd: truncated sequence count")
+                      (vec lg6 0 (len lg6) ed 67108864 8388608 t lg6-exp)
+                      (vec odd 0 (len odd) ed 67108864 8388608 t odd-exp))))
+    (and (expect "paired odd" (z/decompress odd) odd-exp)
+         (expect "paired exact ratio" (z/decompress exact) exact-exp)
+         (expect "past the ratio" (z/decompress past) past-exp)
+         (expect "paired downward ratio" (z/decompress down) down-exp)
+         (expect "treeless around a pair" (z/decompress tl) tl-exp)
+         (expect "sequences in a cached block" (z/decompress sq) sq-exp)
+         (expect "checksum and declared size" (z/decompress chk) chk-exp)
+         (reject "malformed first half" (z/decompress bad1) "zstd: invalid Huffman literals")
+         (reject "malformed second half" (z/decompress bad2) "zstd: invalid Huffman literals")
+         (reject "section ending at the input" (z/decompress noe) "zstd: truncated sequence count")
+         (fx> (byte noe (fx- (len noe) 1)) 3)
+         (p9-first-flag? odd 1) (p9-first-flag? exact 1) (p9-first-flag? past 0)
+         (expect "six-bit weights in the second half" (z/decompress lg6) lg6-exp)
+         (p9-first-flag? down 1) (p9-first-flag? sq 1) (p9-first-flag? lg6 1) (p9-first-flag? bad1 0)
+         (p9-first-flag? bad2 0) (p9-first-flag? noe 0)
+         (w20-wksp-check cases))))
+
+;; True while `buf[lo..hi)` still holds the sentinel byte everywhere.
+(def- p9-sentinel? ((buf &u8-vec) (i i64) (hi i64)) -> bool
+  (or (fx>= i hi) (and (fx= (u8-vec-ref buf i) 238) (p9-sentinel? buf (fx+ i 1) hi))))
+
+;; Fills a table with one impossible entry, so a batch that trusts it runs its cursors off the rails.
+(def- p9-fill-tab ((tab (!i32-vec 2048)) (i i64)) -> (!i32-vec 2048)
+  (if (fx>= i 2048) tab (p9-fill-tab (i32-vec-set tab i (fxor 15 (fxshl 65 8))) (fx+ i 1))))
+
+;; Direct pair entry: exact trailer slack, refused bounds, and malformation that writes nothing.
+(def- p9-direct-ok? () -> bool
+  (let* ((sec1 (p9-section 0 21 20000 nil)) (sec2 (p9-section 1 22 21000 nil))
+         (s (cat sec1 sec2 "PADPADPADPAD"))
+         ((fs1 (!i32-vec 320)) (zh/parse-literals-hdr-wksp s 0 (len sec1) 0 131072 (zw/make-zctx-fscr)))
+         ((tab1 (!i32-vec 2048)) (zh/build-huff-tab-wksp fs1 (zw/make-zctx-htab)))
+         (p1 (zh/wksp-dstart fs1)) (r1 (zh/wksp-dr fs1))
+         ((fs2 (!i32-vec 320)) (zh/parse-literals-hdr-wksp s (len sec1) (fx+ (len sec1) (len sec2)) 9 131072 (zw/make-zctx-fscr)))
+         ((tab2 (!i32-vec 2048)) (zh/build-huff-tab-wksp fs2 (zw/make-zctx-htab)))
+         (p2 (fx+ (len sec1) (zh/wksp-dstart fs2))) (r2 (fx+ (len sec1) (zh/wksp-dr fs2)))
+         (exp (cat (p9-lits 0 21 20000) (p9-lits 1 22 21000)))
+         ;; Exactly 256 bytes of slack is the boundary: the trailer starts where the literals stop.
+         ((ok !u8-vec) (zh/decode-literals-pair-d9 s p1 r1 20000 tab1 0 p2 r2 21000 tab2 20000
+                                                   (u8-vec-make (fx+ 41000 256) 238)))
+         ((tight !u8-vec) (zh/decode-literals-pair-d9 s p1 r1 20000 tab1 0 p2 r2 21000 tab2 20000
+                                                      (u8-vec-make (fx+ 41000 80) 238)))
+         ((over !u8-vec) (zh/decode-literals-pair-d9 s p1 r1 20000 tab1 0 p2 r2 21000 tab2 0
+                                                     (u8-vec-make 42256 238)))
+         ((tiny !u8-vec) (zh/decode-literals-pair-d9 s p1 r1 20000 tab1 0 p2 r2 21000 tab2 20000
+                                                     (u8-vec-make 255 238)))
+         ((negp !u8-vec) (zh/decode-literals-pair-d9 s -3 r1 20000 tab1 0 p2 r2 21000 tab2 20000
+                                                     (u8-vec-make 42256 238)))
+         ((past !u8-vec) (zh/decode-literals-pair-d9 s p1 r1 20000 tab1 0 p2 (fx+ (len s) 1) 21000 tab2 20000
+                                                     (u8-vec-make 42256 238)))
+         ((short !u8-vec) (zh/decode-literals-pair-d9 "abc" 0 3 20000 tab1 0 0 3 21000 tab2 20000
+                                                      (u8-vec-make 42256 238)))
+         ;; The second section ending on the final input byte, with a high sentinel.
+         (s-end (cat sec1 sec2))
+         ((atend !u8-vec) (zh/decode-literals-pair-d9 s-end p1 r1 20000 tab1 0 p2 (len s-end) 21000 tab2 20000
+                                                      (u8-vec-make 42256 238)))
+         ;; Two streams far too short for their counts must refuse before decoding, leaving
+         ;; every literal byte alone.
+         (jump (cat (w15-le-u16 1) (w15-le-u16 1) (w15-le-u16 (len sec1))))
+         (s-short (cat (b/repeat-byte 90 20) jump (bytes-byte 255) (bytes-byte 255) sec1 sec2 sec2 "PADPADPADPAD"))
+         (short-base (fx+ 28 (fx+ (len sec1) (len sec2))))
+         ((two !u8-vec) (zh/decode-literals-pair-d9 s-short 20 short-base 20000 tab1 0
+                                                    (fx+ short-base (zh/wksp-dstart fs2))
+                                                    (fx+ short-base (zh/wksp-dr fs2)) 21000 tab2 20000 (u8-vec-make 42256 238)))
+         ((wild (!i32-vec 2048)) (p9-fill-tab (zw/make-zctx-htab) 0))
+         ((badtab !u8-vec) (zh/decode-literals-pair-d9 s p1 r1 20000 wild 0 p2 r2 21000 tab2 20000
+                                                       (u8-vec-make 42256 238))))
+    (and (fx= (u8-vec-u32-at ok (fx- (u8-vec-len ok) 176)) 1)
+         (equal (w15-vec-to-str 0 41000 ok (strbuf-new 41000)) exp)
+         (fx= (u8-vec-u32-at tight (fx- (u8-vec-len tight) 176)) 0)
+         (p9-sentinel? tight 0 (fx- (u8-vec-len tight) 176))
+         (fx= (u8-vec-u32-at over (fx- 42256 176)) 0) (p9-sentinel? over 0 41000)
+         (p9-sentinel? tiny 0 255)
+         (fx= (u8-vec-u32-at negp (fx- 42256 176)) 0) (p9-sentinel? negp 0 41000)
+         (fx= (u8-vec-u32-at past (fx- 42256 176)) 0) (p9-sentinel? past 0 41000)
+         (fx= (u8-vec-u32-at short (fx- 42256 176)) 0) (p9-sentinel? short 0 41000)
+         (fx> (byte s-end (fx- (len s-end) 1)) 3)
+         (fx= (u8-vec-u32-at atend (fx- 42256 176)) 0) (p9-sentinel? atend 0 41000)
+         (fx= (u8-vec-u32-at two (fx- 42256 176)) 0) (p9-sentinel? two 0 41000)
+         (fx= (u8-vec-u32-at badtab (fx- 42256 176)) 0))))
+
+;; A caller that steps blocks itself, abandons a frame mid-pair, and opens another without finalizing.
+;; The second frame opens with a compressed block of raw literals and no sequences, which isn't paired
+;; itself, and that block lands the target at exactly the position and count the abandoned trailer names.
+;; Its decode has to clear the stale stamp, because its commit would otherwise find a matching trailer
+;; and set the pending flag for somebody else's literals.
+(def- p9-cross-frame-ok? () -> bool
+  (let* ((dc (z/empty-dictionary))
+         (sec1 (p9-section 0 31 36000 nil)) (sec2 (p9-section 1 32 36000 nil))
+         (fr-a (p9-frame (cat (p9-block-of sec1 (bytes-byte 0) nil) (p9-block-of sec2 (bytes-byte 0) t))))
+         (fill (fx- (len sec1) 3))
+         (fr-b (p9-frame (cat (p9-block-of (cat (le24 (fxor 12 (fxshl fill 4))) (b/repeat-byte 90 fill))
+                                           (bytes-byte 0) nil)
+                              (p9-block 1 33 36000 nil t))))
+         (exp-b (cat (b/repeat-byte 90 fill) (p9-lits 1 33 36000)))
+         ((dst !u8-vec) (u8-vec-make 262144 0)) ((ftab (!i64-vec 1280)) (zw/make-zctx-ftab))
+         ((fs0 (!i32-vec 320)) (zw/wksp-open-dict-range! (zw/make-zctx-fscr) fr-a 0 (len fr-a) dc 67108864 8388608))
+         ((htab (!i32-vec 2048)) (zw/make-zctx-htab)) ((htab2 (!i32-vec 2048)) (zw/make-zctx-htab)))
+    (zw/zctx-wksp-step! (fr-a dc dst ftab fs0 htab htab2) (d1 ft1 fs1 ht1 ht21)
+      (let* ((pending (i32-vec-ref fs1 287))
+             ((fsb (!i32-vec 320)) (zw/wksp-open-dict-range! fs1 fr-b 0 (len fr-b) dc 67108864 8388608))
+             (cleared (i32-vec-ref fsb 287)))
+        (zw/zctx-wksp-step! (fr-b dc d1 ft1 fsb ht1 ht21) (d2 ft2 fs2 ht2 ht22)
+          (zw/zctx-wksp-step! (fr-b dc d2 ft2 fs2 ht2 ht22) (d3 ft3 fs3 ht3 ht23)
+            (and (fx= pending 1) (fx= cleared 0)
+                 (fx= (i32-vec-ref fs3 288) -1) (fx= (i32-vec-ref fs3 315) 0)
+                 (fx= (i32-vec-ref fs3 291) (len exp-b))
+                 (equal (w15-vec-to-str 0 (len exp-b) d3 (strbuf-new (len exp-b))) exp-b)
+                 (expect "cross-frame stateless" (z/decompress fr-b) exp-b))))))))
+
+;; A reusable buffer that already holds both blocks and the trailer must come back the same size.
+;; The lookahead used to ask for speculative padding on top of its real need, and the room check
+;; answered by doubling a buffer that needed no growth at all.
+(def- p9-tight-buffer-ok? () -> bool
+  (let* ((dc (z/empty-dictionary))
+         (fr (p9-frame (cat (p9-block 0 1 36000 nil nil) (p9-block 1 2 36000 nil t))))
+         (exp (cat (p9-lits 0 1 36000) (p9-lits 1 2 36000)))
+         ((dst !u8-vec) (u8-vec-make 72512 0)) ((ftab (!i64-vec 1280)) (zw/make-zctx-ftab))
+         ((fs0 (!i32-vec 320)) (zw/wksp-open-dict-range! (zw/make-zctx-fscr) fr 0 (len fr) dc 67108864 8388608))
+         ((htab (!i32-vec 2048)) (zw/make-zctx-htab)) ((htab2 (!i32-vec 2048)) (zw/make-zctx-htab)))
+    (zw/zctx-wksp-step! (fr dc dst ftab fs0 htab htab2) (d1 ft1 fs1 ht1 ht21)
+      (let ((pending (i32-vec-ref fs1 287)) (n1 (u8-vec-len d1)))
+        (zw/zctx-wksp-step! (fr dc d1 ft1 fs1 ht1 ht21) (d2 ft2 fs2 ht2 ht22)
+          (and (fx= pending 1) (fx= n1 72512) (fx= (u8-vec-len d2) 72512)
+               (fx= (i32-vec-ref fs2 288) -1) (fx= (i32-vec-ref fs2 315) 0)
+               (fx= (i32-vec-ref fs2 291) 72000)
+               (equal (w15-vec-to-str 0 72000 d2 (strbuf-new 72000)) exp)))))))
+
+;; Paired depth-9 literal decoding: frames, the direct entry, and workspace reuse across frames.
+(def- p9-pair-regressions () -> bool
+  (and (p9-frames-ok?) (p9-direct-ok?) (p9-cross-frame-ok?) (p9-tight-buffer-ok?)))
+
 ;; Tests unsigned XXH64 values as well as parsing and history semantics.
 (def main () -> str
-  (if (and (frames) (entropy) (limits) (sequence-budget) (stream-budget) (paired-literals) (grouped-literals) (empty-fourth-stream) (hostile-offsets-and-d11-streams) (o1-stack-regressions) (seq-hint-bounds) (fse-huff-direct-guards) (single-seg-and-singleton-fse) (decompress-range-bounds) (prepared-dictionary-api) (fse-bits-at-bounds) (wave13-regressions) (dctx-and-fse1280-regressions) (wave3-huff-fse-dctx-regressions) (wave15-regressions) (wave16-regressions) (wave20-regressions) (wksp-fast1-lg6-reuse-ok?) (wave2-hot-loop-regressions) (w3f4-zstd-par-regressions) (w3f4-zstd-r3-mutants)
+  (if (and (frames) (entropy) (limits) (sequence-budget) (stream-budget) (paired-literals) (grouped-literals) (empty-fourth-stream) (hostile-offsets-and-d11-streams) (o1-stack-regressions) (seq-hint-bounds) (fse-huff-direct-guards) (single-seg-and-singleton-fse) (decompress-range-bounds) (prepared-dictionary-api) (fse-bits-at-bounds) (wave13-regressions) (dctx-and-fse1280-regressions) (wave3-huff-fse-dctx-regressions) (wave15-regressions) (wave16-regressions) (wave20-regressions) (wksp-fast1-lg6-reuse-ok?) (wave2-hot-loop-regressions) (w3f4-zstd-par-regressions) (w3f4-zstd-r3-mutants) (p9-pair-regressions)
            (= (z/xxh64 "") 17241709254077376921) (= (z/xxh64 "hello") 2794345569481354659)
            (= (z/xxh64 "123456789") 10139926970967174787)
            (= (z/xxh64 "0123456789abcdef0123456789abcdef:xxxxx") 12564517234210189167)
