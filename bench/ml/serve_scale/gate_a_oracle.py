@@ -3,8 +3,11 @@
 Gate A Certification Suite for AlienServe-Scale (v6 Section 8.1).
 
 Python is restricted strictly to the external PyTorch / transformers / safetensors
-oracle boundary, C-ABI ctypes binding checks, and HTTP/SSE fault-injection and soak
-verification against the compiled Pure-Alien server binary.
+oracle boundary and the C-ABI ctypes binding checks. The HTTP/SSE soak and
+fault-injection suites, the compute-sanitizer orchestration, the server lifecycle and
+the isolated-subtest launches are pure Alien in gate_a_http_process.aln, which this file
+compiles once per run (or takes from $ALIEN_GATE_A_HTTP_BIN). The command line, the
+suites, the report and the exit codes are unchanged.
 
 Suites (--suite, comma-separated or repeated):
   smoke            Frozen legacy ABI + TP=2 Qwen3-8B quick parity + /health & /metrics
@@ -49,26 +52,21 @@ Suites (--suite, comma-separated or repeated):
   all              Run every suite above in sequence
 """
 import argparse
-import asyncio
+import atexit
 import ctypes
 import hashlib
 import json
 import math
 import os
 import random
-import re
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
-import threading
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 
-import aiohttp
 import numpy as np
 import torch
 from safetensors import safe_open
@@ -635,123 +633,147 @@ def decode_batch(lib, eng, tok_ids, positions, seq_slots, blk_map, next_pb, slot
     return out, next_pb
 
 
-def http_req(port, path, payload=None, method="POST", timeout=60):
-    url = f"http://127.0.0.1:{port}{path}"
-    data = json.dumps(payload).encode("utf-8") if payload is not None else None
-    headers = {"Content-Type": "application/json"} if data is not None else {}
-    req = urllib.request.Request(url, data=data, method=method, headers=headers)
+# The HTTP/SSE and process suites live in gate_a_http_process.aln. This file keeps the
+# C-ABI ctypes suites and the PyTorch reference, and it calls that program once per
+# operation with one JSON object on standard input. A failed check comes back as an
+# AssertionError with the program's message, so --keep-going records it like any other.
+_GATE_ALIEN_BIN = None
+_GATE_ALIEN_TMP = None
+
+
+def _gate_alien_bin():
+    """Compile gate_a_http_process.aln once per run, or use $ALIEN_GATE_A_HTTP_BIN."""
+    global _GATE_ALIEN_BIN, _GATE_ALIEN_TMP
+    if _GATE_ALIEN_BIN:
+        return _GATE_ALIEN_BIN
+    named = os.environ.get("ALIEN_GATE_A_HTTP_BIN")
+    if named:
+        _GATE_ALIEN_BIN = named
+        return named
+    here = Path(__file__).resolve()
+    repo = here.parents[3]
+    compiler = repo / "build" / "alien"
+    if not compiler.is_file():
+        compiler = Path(DEFAULT_ROOT) / "build" / "alien"
+    if not compiler.is_file():
+        raise RuntimeError(f"build/alien not found (looked in {repo} and {DEFAULT_ROOT}); "
+                           "run make compiler, or set ALIEN_GATE_A_HTTP_BIN")
+    tmp = tempfile.mkdtemp(prefix="as_gate_aln_")
+    _GATE_ALIEN_TMP = tmp
+    atexit.register(shutil.rmtree, tmp, True)
+    out = os.path.join(tmp, "gate_a_http_process")
+    cmd = [str(compiler), "--acr", "-O2", "--lib-dir", str(repo / "lib"),
+           "--lib-dir", str(repo / "bench" / "ml" / "serve"),
+           "--file", str(here.with_name("gate_a_http_process.aln")), "--bin", out]
+    p = subprocess.run(cmd, capture_output=True, text=True)
+    if p.returncode != 0:
+        raise RuntimeError(f"cannot compile gate_a_http_process.aln (rc={p.returncode}):\n{p.stdout}{p.stderr}")
+    _GATE_ALIEN_BIN = out
+    return out
+
+
+def _detect_gpu_cc(dev_id=0):
+    """Returns (major, minor) compute capability of GPU dev_id via libcuda or nvidia-smi."""
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
-            try:
-                return resp.status, json.loads(raw)
-            except Exception:
-                return resp.status, raw
-    except urllib.error.HTTPError as e:
-        raw = e.read().decode("utf-8", errors="replace")
-        try:
-            return e.code, json.loads(raw)
-        except Exception:
-            return e.code, raw
-
-
-def start_server(bin_path, model_dir, port, tp=2, extra_args=None, env_extra=None, timeout_s=180):
-    cmd = [
-        bin_path,
-        "--model", model_dir,
-        "--tp", str(tp),
-        "--port", str(port),
-        "--gpu-mem-util-milli", "880",
-        "--max-num-seqs", "256",
-        "--max-num-batched-tokens", "4096",
-        "--max-model-len", "8192",
-    ]
-    if extra_args:
-        cmd.extend(extra_args)
-    env = os.environ.copy()
-    if env_extra:
-        env.update(env_extra)
-    t0 = time.perf_counter()
-    proc = subprocess.Popen(
-        cmd,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        env=env,
-        preexec_fn=os.setsid,
-    )
-    deadline = time.perf_counter() + timeout_s
-    while time.perf_counter() < deadline:
-        if proc.poll() is not None:
-            out = proc.stdout.read() if proc.stdout else ""
-            raise RuntimeError(f"Server exited early rc={proc.returncode}:\n{out}")
-        try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/health", timeout=1.0) as r:
-                if r.status == 200:
-                    return proc, (time.perf_counter() - t0) * 1000.0
-        except Exception:
-            pass
-        time.sleep(0.1)
-    stop_server(proc)
-    raise RuntimeError(f"Server failed to become healthy on port {port} within {timeout_s}s")
-
-
-def stop_server(proc):
-    if proc is None:
-        return ""
-    out = ""
-    try:
-        if proc.poll() is None:
-            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-            try:
-                proc.wait(timeout=8)
-            except subprocess.TimeoutExpired:
-                os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-                proc.wait(timeout=5)
-    except Exception:
-        try:
-            proc.kill()
-        except Exception:
-            pass
-    try:
-        if proc.stdout:
-            out = proc.stdout.read()
+        cu = ctypes.CDLL("libcuda.so.1")
+        if cu.cuInit(0) == 0:
+            dev = ctypes.c_int(0)
+            maj = ctypes.c_int(0)
+            mnr = ctypes.c_int(0)
+            if (
+                cu.cuDeviceGet(ctypes.byref(dev), int(dev_id)) == 0
+                and cu.cuDeviceGetAttribute(ctypes.byref(maj), 75, dev) == 0
+                and cu.cuDeviceGetAttribute(ctypes.byref(mnr), 76, dev) == 0
+            ):
+                return (int(maj.value), int(mnr.value))
     except Exception:
         pass
-    time.sleep(0.5)
-    return out
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader", "-i", str(int(dev_id))],
+            text=True,
+            timeout=5,
+        ).strip().splitlines()[0].strip()
+        parts = out.split(".")
+        return (int(parts[0]), int(parts[1]))
+    except Exception:
+        return (8, 0)
+
+
+def _gate_alien(op, args, **extra):
+    """Run one operation of gate_a_http_process.aln and return the result it reports."""
+    cfg = {
+        "op": op,
+        "python": sys.executable,
+        "oracle": os.path.abspath(__file__),
+        "models_dir": args.models_dir,
+        "bin": args.bin,
+        "so": args.so,
+        "port": args.port,
+        "tp_devices": args.tp_devices,
+        "skip_sanitizer": args.skip_sanitizer,
+        "sanitizer_log_dir": args.sanitizer_log_dir,
+        "sanitizer_max_rss_gib": args.sanitizer_max_rss_gib,
+        "sanitizer_tools": args.sanitizer_tools,
+        "compute_sanitizer": shutil.which("compute-sanitizer") or os.path.join(DEFAULT_CUDA_HOME, "bin", "compute-sanitizer"),
+        "page_size": os.sysconf("SC_PAGE_SIZE"),
+        "gpu_ccs": {},
+    }
+    if op == "sanitizer" and not args.skip_sanitizer and "racecheck" in args.sanitizer_tools.split(","):
+        devs = parse_device_ids(args.tp_devices) if args.tp_devices else [0, 1]
+        cfg["gpu_ccs"] = {str(d): list(_detect_gpu_cc(d)) for d in devs}
+    cfg.update(extra)
+    # The Alien program owns the server, so cancellation has to reach it first.
+    # Forward TERM and INT, wait for its cleanup, then die by the same signal
+    # rather than letting --keep-going record a cancelled suite and carry on.
+    child = []
+    received = []
+
+    def forward(signum, _frame):
+        received.append(signum)
+        if child and child[0].poll() is None:
+            child[0].send_signal(signum)
+
+    previous = {}
+    try:
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            previous[sig] = signal.signal(sig, forward)
+    except ValueError:  # not the main thread; the caller keeps its own handlers
+        previous = {}
+    try:
+        p = subprocess.Popen([_gate_alien_bin()], stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
+        child.append(p)
+        if received and p.poll() is None:
+            p.send_signal(received[0])
+        p.stdout, p.stderr = p.communicate(json.dumps(cfg) + "\n")
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+    if received:
+        if _GATE_ALIEN_TMP:
+            shutil.rmtree(_GATE_ALIEN_TMP, True)  # dying by signal skips atexit
+        signal.signal(received[0], signal.SIG_DFL)
+        os.kill(os.getpid(), received[0])
+    result = None
+    for line in p.stdout.removesuffix("\n").split("\n") if p.stdout else []:
+        if line.startswith("GATE_JSON:"):
+            result = json.loads(line[len("GATE_JSON:"):])
+        else:
+            print(line)
+    if p.returncode != 0:
+        raise AssertionError(p.stderr.strip() or f"gate_a_http_process {op} exited {p.returncode}")
+    if result is None:
+        raise RuntimeError(f"gate_a_http_process {op} reported no result:\n{p.stdout}{p.stderr}")
+    return result
 
 
 def run_isolated_subtest(subtest_name, args, env_extra=None, expect_rc=0, timeout_s=300):
     """Run a targeted subtest in a clean child Python process with exact env vars."""
-    cmd = [
-        sys.executable,
-        os.path.abspath(__file__),
-        "--subtest", subtest_name,
-        "--models-dir", args.models_dir,
-        "--bin", args.bin,
-        "--so", args.so,
-        "--port", str(args.port),
-    ]
-    if args.tp_devices:
-        cmd.extend(["--tp-devices", args.tp_devices])
-    env = os.environ.copy()
-    if env_extra:
-        env.update(env_extra)
-    t0 = time.perf_counter()
-    p = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=timeout_s)
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
-    if expect_rc is not None and p.returncode != expect_rc:
-        raise AssertionError(
-            f"Subtest {subtest_name} failed: expected rc={expect_rc}, got rc={p.returncode}\n"
-            f"STDOUT:\n{p.stdout}\nSTDERR:\n{p.stderr}"
-        )
-    result = None
-    for line in reversed(p.stdout.splitlines()):
-        if line.startswith("SUBTEST_JSON:"):
-            result = json.loads(line[len("SUBTEST_JSON:"):])
-            break
-    return p.returncode, elapsed_ms, result, p.stdout, p.stderr
+    r = _gate_alien("subtest", args, subtest={
+        "name": subtest_name, "env": env_extra or {},
+        "expect_rc": -1 if expect_rc is None else expect_rc, "timeout_s": timeout_s})
+    return r["rc"], r["elapsed_ms"], r["result"], r["stdout"], r["stderr"]
 
 
 def parse_device_ids(csv_str):
@@ -797,26 +819,7 @@ def suite_smoke(args):
     finally:
         lib.as_engine_destroy(eng)
 
-    proc, ready_ms = start_server(args.bin, mdir, args.port, tp=2)
-    try:
-        st, hdata = http_req(args.port, "/health", method="GET")
-        assert st == 200 and hdata.get("tp_size") == 2 and hdata.get("poisoned") is False, f"Bad /health: {st} {hdata}"
-        assert "tp_transport" in hdata and "tp_graph_mode" in hdata and "mb_overlap" in hdata
-        st_m, mtxt = http_req(args.port, "/metrics", method="GET")
-        assert st_m == 200
-        for metric_name in ("alienserve_tp_size", "alienserve_gpu_mem_bytes_total", "alienserve_tp_poisoned"):
-            assert metric_name in mtxt, f"Missing metric {metric_name}"
-        st_c, cres = http_req(args.port, "/v1/completions", {
-            "prompt": "The capital of France is Paris, and the capital of Japan is",
-            "max_tokens": 8,
-            "temperature": 0.0,
-        })
-        assert st_c == 200 and "Tokyo" in cres["choices"][0]["text"], f"Bad completion: {st_c} {cres}"
-    finally:
-        stop_server(proc)
-
-    print(f"[PASS] Gate A smoke: Qwen3-8B TP=2 parity=0 bits, server ready={ready_ms:.0f}ms, /health & /metrics OK")
-    return {"ready_ms": round(ready_ms, 1), "sample_text": tok.decode(gen)}
+    return _gate_alien("smoke_http", args, sample_text=tok.decode(gen))
 
 
 # ============================================================================
@@ -2033,69 +2036,9 @@ def subtest_logits_gen_boundary(args):
 
 
 def suite_routing_perturb(args):
-    # 1. Full routing matrix under 500 us random GPU spin jitter across all transports
-    _, _, r_jitter, _, _ = run_isolated_subtest(
-        "routing_matrix",
-        args,
-        env_extra={"ALIEN_SERVE_TEST_JITTER_US": "500"},
-        expect_rc=0,
-    )
-    assert r_jitter and r_jitter.get("ok"), f"routing_matrix jitter failed: {r_jitter}"
-
-    # 2. Forced no-P2P simulation
-    _, _, r_nop2p, _, _ = run_isolated_subtest(
-        "no_p2p",
-        args,
-        env_extra={"ALIEN_SERVE_TEST_FORCE_NO_P2P": "1", "ALIEN_SERVE_TEST_JITTER_US": "250"},
-        expect_rc=0,
-    )
-    assert r_nop2p and r_nop2p.get("ok"), f"no_p2p subtest failed: {r_nop2p}"
-
-    # 3. Forced !peer_dma_qualified simulation
-    _, _, r_nodmaq, _, _ = run_isolated_subtest(
-        "no_dma_qual",
-        args,
-        env_extra={"ALIEN_SERVE_TEST_FORCE_NO_DMA_QUAL": "1"},
-        expect_rc=0,
-    )
-    assert r_nodmaq and r_nodmaq.get("ok"), f"no_dma_qual subtest failed: {r_nodmaq}"
-
-    # 4. B=24 forced into bucket 48 on Qwen3-8B under jitter
-    _, _, r_b24, _, _ = run_isolated_subtest(
-        "b24_min_bucket48_8b",
-        args,
-        env_extra={"ALIEN_SERVE_TEST_MIN_BUCKET": "48", "ALIEN_SERVE_TEST_JITTER_US": "500"},
-        expect_rc=0,
-    )
-    assert r_b24 and r_b24.get("ok"), f"b24_min_bucket48_8b failed: {r_b24}"
-
-    # 5. Seeded next_logits_gen crossing 2^31 and 2^32 boundaries
-    _, _, r_g31, _, _ = run_isolated_subtest(
-        "logits_gen_boundary",
-        args,
-        env_extra={"ALIEN_SERVE_TEST_SEED_LOGITS_GEN": str((1 << 31) - 3)},
-        expect_rc=0,
-    )
-    _, _, r_g32, _, _ = run_isolated_subtest(
-        "logits_gen_boundary",
-        args,
-        env_extra={"ALIEN_SERVE_TEST_SEED_LOGITS_GEN": str((1 << 32) - 3)},
-        expect_rc=0,
-    )
-    assert r_g31 and r_g31.get("ok") and r_g32 and r_g32.get("ok")
-
-    print(
-        f"[PASS] Gate A routing_perturb: {len(r_jitter['cells'])} transport/schedule cells bit-exact under 500us jitter, "
-        f"no-P2P & no-DMA-qual fail-closed, B=24->48, M=33 dirty-pad, dup 1->2 logits, 2^31 & 2^32 gen crossings OK"
-    )
-    return {
-        "jitter_matrix": r_jitter,
-        "no_p2p": r_nop2p,
-        "no_dma_qual": r_nodmaq,
-        "b24_bucket48_8b": r_b24,
-        "gen_2p31": r_g31,
-        "gen_2p32": r_g32,
-    }
+    # Every cell runs in its own child with a forced transport. The children are the
+    # subtests above; gate_a_http_process.aln launches them and checks what they report.
+    return _gate_alien("routing_perturb", args)
 
 
 # ============================================================================
@@ -2110,16 +2053,7 @@ def suite_sampler_abi(args):
     dev_csv = args.tp_devices.encode() if args.tp_devices else b""
 
     # 1. CLI fail-closed checks: --tp 4, --port abc, --max-batch xyz MUST exit with code 2; --selftest-broker exits 0
-    p_tp4 = subprocess.run([args.bin, "--model", mdir, "--tp", "4"], capture_output=True, text=True, timeout=15)
-    assert p_tp4.returncode == 2, f"Expected CLI --tp 4 exit code 2, got {p_tp4.returncode} ({p_tp4.stdout} {p_tp4.stderr})"
-    p_bad_port = subprocess.run([args.bin, "--model", mdir, "--port", "abc"], capture_output=True, text=True, timeout=15)
-    assert p_bad_port.returncode == 2, f"Expected CLI --port abc exit code 2, got {p_bad_port.returncode}"
-    p_bad_flag = subprocess.run([args.bin, "--model", mdir, "--max-batch", "xyz"], capture_output=True, text=True, timeout=15)
-    assert p_bad_flag.returncode == 2, f"Expected CLI --max-batch xyz exit code 2, got {p_bad_flag.returncode}"
-    p_broker = subprocess.run([args.bin, "--selftest-broker"], capture_output=True, text=True, timeout=15)
-    assert p_broker.returncode == 0 and "[selftest-broker PASS]" in p_broker.stdout, (
-        f"Expected --selftest-broker PASS, got rc={p_broker.returncode} out={p_broker.stdout!r}"
-    )
+    cli = _gate_alien("sampler_cli", args)
 
     # 1b. Adversarial k_sample_rows certification via as_engine_test_sample_rows
     def f32_to_bf16_u16(val):
@@ -2427,577 +2361,22 @@ def suite_sampler_abi(args):
         f"adversarial k_sample_rows (NaN/Inf/all-NaN/u=0/+-2e38/equal-maxima top_p=0.49/top_p=0.99995/top_k=1,256,512/tie-break), "
         f"2D stochastic vocab gather & Philox determinism OK"
     )
-    return {"checked_tp_sizes": checked_tps, "cli_tp4_rc": p_tp4.returncode, "adversarial_sampler_ok": True}
+    return {"checked_tp_sizes": checked_tps, "cli_tp4_rc": cli["cli_tp4_rc"], "adversarial_sampler_ok": True}
 
 
 # ============================================================================
 # Suite 7: Live HTTP/SSE Server Soak (+ Optional compute-sanitizer)
 # ============================================================================
-async def run_soak_async(port):
-    shared_prefix = (
-        "Distributed tensor-parallel LLM serving with zero-NCCL collectives and paged KV caching. " * 60
-    ).strip()
-    prompts = [
-        f"[soak-{i}] " + (shared_prefix if i % 3 == 0 else ("Unique context " * ((i % 7) + 1) * 12)) + f" Question {i}: what is {i} + 1?"
-        for i in range(64)
-    ]
-
-    conn = aiohttp.TCPConnector(limit=64)
-    ok_count = 0
-    abort_count = 0
-    async with aiohttp.ClientSession(connector=conn) as sess:
-        # 1. Mixed concurrency c=1..32 with deliberate mid-stream client aborts
-        sem = asyncio.Semaphore(32)
-
-        async def do_req(idx, p, abort_early=False):
-            nonlocal ok_count, abort_count
-            async with sem:
-                payload = {
-                    "prompt": p,
-                    "max_tokens": 32 if not abort_early else 128,
-                    "temperature": 0.0 if idx % 2 == 0 else 0.7,
-                    "top_p": 0.9,
-                    "top_k": 40,
-                    "seed": 1000 + idx,
-                    "stream": True,
-                }
-                if abort_early:
-                    try:
-                        async with sess.post(f"http://127.0.0.1:{port}/v1/completions", json=payload) as resp:
-                            assert resp.status == 200
-                            chunks_seen = 0
-                            async for _ in resp.content.iter_any():
-                                chunks_seen += 1
-                                if chunks_seen >= 2:
-                                    break  # Deliberate client abort mid-stream!
-                        abort_count += 1
-                    except Exception:
-                        abort_count += 1
-                    return
-                async with sess.post(f"http://127.0.0.1:{port}/v1/completions", json=payload) as resp:
-                    assert resp.status == 200, f"Soak req {idx} HTTP {resp.status}"
-                    body = (await resp.read()).decode("utf-8", errors="replace")
-                    assert "data: [DONE]" in body, f"Soak req {idx} missing [DONE]"
-                    ok_count += 1
-
-        tasks = []
-        for idx, p in enumerate(prompts):
-            tasks.append(do_req(idx, p, abort_early=(idx % 8 == 7)))
-        await asyncio.gather(*tasks)
-
-    return ok_count, abort_count
-
-
 def suite_soak(args):
-    mdir = os.path.join(args.models_dir, "Qwen3-8B")
-    # Tight KV pool (--max-kv-blocks 256) forces Radix eviction + dedup retirement under concurrent aborts!
-    proc, ready_ms = start_server(
-        args.bin,
-        mdir,
-        args.port,
-        tp=2,
-        extra_args=["--max-kv-blocks", "256"],
-    )
-    server_log = ""
-    try:
-        ok_count, abort_count = asyncio.run(run_soak_async(args.port))
-        # Give retired-slot / retired-unpin sweeps a brief beat to settle
-        time.sleep(0.5)
-        st_h, hdata = http_req(args.port, "/health", method="GET")
-        assert st_h == 200 and hdata.get("poisoned") is False, f"Soak /health failed: {st_h} {hdata}"
-        st_m, mtxt = http_req(args.port, "/metrics", method="GET")
-        assert st_m == 200
-        m = {}
-        for line in mtxt.splitlines():
-            if line.startswith("alienserve_"):
-                k, v = line.split()[:2]
-                m[k] = int(v)
-        cons = (
-            m["alienserve_kv_blocks_free"]
-            + m["alienserve_kv_blocks_radix"]
-            + m["alienserve_kv_blocks_active_priv"]
-            + m["alienserve_kv_blocks_retired"]
-        )
-        assert cons == m["alienserve_kv_blocks_total"] == 256, f"KV conservation violation: {m}"
-        assert m["alienserve_kv_blocks_active_priv"] == 0, f"Leaked active_priv blocks: {m}"
-        assert m["alienserve_kv_blocks_retired"] == 0, f"Leaked retired blocks: {m}"
-        assert m.get("alienserve_tp_poisoned", 0) == 0, f"Unexpected poison during soak: {m}"
-    finally:
-        server_log = stop_server(proc)
-
-    assert "rc=-15" not in server_log and " -15" not in server_log, (
-        f"False -15 shared-prefix write error detected in server log!\n{server_log[-2000:]}"
-    )
-
-    # compute-sanitizer memcheck/racecheck runs as its own suite ("sanitizer"), covering every TP path
-    san_res = {"see_suite": "sanitizer"}
-
-    print(
-        f"[PASS] Gate A soak: ok={ok_count}/56 (100% HTTP 200), aborts={abort_count}, "
-        f"evictions={m.get('alienserve_prefix_cache_evictions_total', 0)}, 256/256 KV conserved, 0 false -15, sanitizer={san_res}"
-    )
-    return {
-        "ready_ms": round(ready_ms, 1),
-        "ok_reqs": ok_count,
-        "aborted_reqs": abort_count,
-        "evictions": m.get("alienserve_prefix_cache_evictions_total", 0),
-        "kv_total": m["alienserve_kv_blocks_total"],
-        "sanitizer": san_res,
-    }
-
-
-def _tree_rss_gib(pid):
-    """Sum of RSS (GiB) of pid and all its descendants (Linux /proc)."""
-    total = 0
-    try:
-        kids = {}
-        for d in os.listdir("/proc"):
-            if not d.isdigit():
-                continue
-            try:
-                with open(f"/proc/{d}/stat") as f:
-                    ppid = int(f.read().rsplit(")", 1)[1].split()[1])
-                kids.setdefault(ppid, []).append(int(d))
-            except Exception:
-                pass
-        stack = [pid]
-        while stack:
-            p = stack.pop()
-            try:
-                with open(f"/proc/{p}/statm") as f:
-                    total += int(f.read().split()[1]) * os.sysconf("SC_PAGE_SIZE")
-            except Exception:
-                pass
-            stack.extend(kids.get(p, []))
-    except Exception:
-        pass
-    return total / (1 << 30)
-
-
-# Every live kernel that declares shared memory (ptxas `smem` > 0) plus the shared-reduction kernels.
-# Note: dead unlaunched `k_gather_final_rmsnorm` is omitted (only `k_gather_final_rmsnorm_ro` is called);
-# `k_paged_flash_prefill_gqa8` runs on GQA-8 `Qwen3-32B-AWQ` while `k_paged_flash_prefill_gqa4` runs on GQA-4 `Qwen3-8B`.
-RACECHECK_TP1_KERNELS = {
-    "k_sample_rows",
-    "k_embed_tokens",
-    "k_add_rmsnorm",
-    "k_detect_shared_prefix",
-    "k_gqa_flash_decode_cascade",
-}
-RACECHECK_KERNELS_BF16 = [
-    "k_paged_flash_prefill_gqa4",
-    "k_gqa_flash_decode_splitk", "k_gqa_flash_decode_cascade", "k_gqa_flash_decode_reduce",
-    "k_tp_ar_add_rmsnorm", "k_add_multi_rmsnorm", "k_add_multi_only", "k_add_rmsnorm", "k_rmsnorm",
-    "k_gather_final_rmsnorm_ro", "k_local_argmax_row", "k_reduce_global_argmax",
-    "k_sample_rows", "k_qknorm_rope_kv_scatter", "k_tp_embed_tokens", "k_embed_tokens",
-    "k_apply_block_deltas", "k_detect_shared_prefix",
-    "k_bf16_gemv_tc_1_4", "k_bf16_gemv_tc_1_2", "k_bf16_gemv_tc_2_2", "k_bf16_gemv_tc_64x64",
-]
-RACECHECK_KERNELS_AWQ_SM80 = [
-    "k_paged_flash_prefill_gqa8",
-    "k_awq_marlin_outer128_bn64_1", "k_awq_marlin_outer128_2",
-    "k_awq_marlin_outer128_bn64_3", "k_awq_marlin_v7_bn64_4",
-    "k_awq_marlin_v4_4blk", "k_awq_gemv_m1_hfma2_indep_4", "k_marlin_splitk_reduce",
-    "k_awq_dequant_to_bf16",
-]
-RACECHECK_KERNELS_AWQ_SM90 = [
-    "k_paged_flash_prefill_gqa8",
-    "k_awq_gemv_m1_hfma2_sm90a_2", "k_awq_gemv_m1_hfma2_indep_2",
-    "k_awq_hopper_wgmma_bn64_16", "k_awq_hopper_wgmma_bn64_32",
-    "k_awq_hopper_wgmma_bn64_64", "k_awq_hopper_wgmma_bn128_128",
-    "k_awq_hopper_wgmma_bn128_128_sk",
-    "k_marlin_splitk_reduce",
-]
-RACECHECK_KERNELS_AWQ = RACECHECK_KERNELS_AWQ_SM80
-
-
-def _detect_gpu_cc(dev_id=0):
-    """Returns (major, minor) compute capability of GPU dev_id via libcuda or nvidia-smi."""
-    try:
-        cu = ctypes.CDLL("libcuda.so.1")
-        if cu.cuInit(0) == 0:
-            dev = ctypes.c_int(0)
-            maj = ctypes.c_int(0)
-            mnr = ctypes.c_int(0)
-            if (
-                cu.cuDeviceGet(ctypes.byref(dev), int(dev_id)) == 0
-                and cu.cuDeviceGetAttribute(ctypes.byref(maj), 75, dev) == 0
-                and cu.cuDeviceGetAttribute(ctypes.byref(mnr), 76, dev) == 0
-            ):
-                return (int(maj.value), int(mnr.value))
-    except Exception:
-        pass
-    try:
-        out = subprocess.check_output(
-            ["nvidia-smi", "--query-gpu=compute_cap", "--format=csv,noheader", "-i", str(int(dev_id))],
-            text=True,
-            timeout=5,
-        ).strip().splitlines()[0].strip()
-        parts = out.split(".")
-        return (int(parts[0]), int(parts[1]))
-    except Exception:
-        return (8, 0)
-
-
-def _racecheck_kernels_awq(dev_ids=None, hopper_enabled=None, observed_syms=None):
-    """Selects exact AWQ racecheck kernel manifest matching production dispatch across ALL ranks.
-    Requires non-empty gpu_ids where EVERY rank has strict Hopper cc == (9, 0) (matching is-sm90a? and
-    non-short-circuit per-rank agreement in as_host_engine.aln), hopper_enabled not False, and (when live
-    audit symbols are provided) observed Hopper kernel launches confirming no SM80 feature-probe fallback."""
-    gpu_ids = [0] if dev_ids is None else list(dev_ids)
-    if len(gpu_ids) == 0 or not all(_detect_gpu_cc(d) == (9, 0) for d in gpu_ids):
-        return RACECHECK_KERNELS_AWQ_SM80
-    if hopper_enabled is False:
-        return RACECHECK_KERNELS_AWQ_SM80
-    if observed_syms is not None:
-        if hasattr(observed_syms, "items"):
-            active_syms = [sym for sym, cnt in observed_syms.items() if cnt > 0]
-        else:
-            active_syms = list(observed_syms)
-        has_hopper = any(
-            sym.startswith("k_awq_hopper_wgmma_")
-            or sym.startswith("k_awq_gemv_m1_hfma2_sm90a_")
-            for sym in active_syms
-        )
-        if not has_hopper:
-            return RACECHECK_KERNELS_AWQ_SM80
-    return RACECHECK_KERNELS_AWQ_SM90
-RACECHECK_LAUNCHES = 6
-
-_LAUNCH_AUDIT_SPY_C = r"""
-#define _GNU_SOURCE
-#include <dlfcn.h>
-#include <pthread.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <unistd.h>
-
-typedef struct { char name[256]; unsigned long count; } Entry;
-static Entry g_entries[512];
-static int g_n = 0;
-static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
-
-static void record_sym_name(const char* sname) {
-    if (!sname) return;
-    pthread_mutex_lock(&g_mu);
-    for (int i = 0; i < g_n; ++i) {
-        if (strcmp(g_entries[i].name, sname) == 0) {
-            g_entries[i].count++;
-            pthread_mutex_unlock(&g_mu);
-            return;
-        }
-    }
-    if (g_n < 512) {
-        strncpy(g_entries[g_n].name, sname, sizeof(g_entries[g_n].name) - 1);
-        g_entries[g_n].name[sizeof(g_entries[g_n].name) - 1] = '\0';
-        g_entries[g_n].count = 1;
-        g_n++;
-    }
-    pthread_mutex_unlock(&g_mu);
-}
-
-typedef int (*launch_fn_t)(const void*, unsigned long long, unsigned int, unsigned long long, unsigned int, void**, size_t, void*);
-int cudaLaunchKernel(const void* func, unsigned long long g_xy, unsigned int g_z,
-                     unsigned long long b_xy, unsigned int b_z, void** args, size_t smem, void* stream) {
-    static void* real_next = NULL;
-    static void* real_cu12 = NULL;
-
-    Dl_info info;
-    int has_info = (dladdr(func, &info) != 0);
-    int is_alien = (has_info && info.dli_fname != NULL &&
-                    strstr(info.dli_fname, "libalien_serve_cuda") != NULL);
-
-    launch_fn_t fn = NULL;
-    if (is_alien) {
-        fn = (launch_fn_t)__atomic_load_n(&real_cu12, __ATOMIC_ACQUIRE);
-        if (!fn) {
-            void* h12 = dlopen("libcudart.so.12", RTLD_LAZY | RTLD_NOLOAD);
-            void* sym = h12 ? dlsym(h12, "cudaLaunchKernel") : NULL;
-            if (!h12 || !sym) {
-                fprintf(stderr, "[launch_spy] FAIL-CLOSED: failed to resolve cudaLaunchKernel from libcudart.so.12 for libalien_serve_cuda launch\n");
-                fflush(stderr);
-                _exit(98);
-            }
-            __atomic_store_n(&real_cu12, sym, __ATOMIC_RELEASE);
-            fn = (launch_fn_t)sym;
-        }
-    } else {
-        fn = (launch_fn_t)__atomic_load_n(&real_next, __ATOMIC_ACQUIRE);
-        if (!fn) {
-            void* sym = dlsym(RTLD_NEXT, "cudaLaunchKernel");
-            if (!sym) {
-                fprintf(stderr, "[launch_spy] FAIL-CLOSED: failed to resolve cudaLaunchKernel via RTLD_NEXT\n");
-                fflush(stderr);
-                _exit(98);
-            }
-            __atomic_store_n(&real_next, sym, __ATOMIC_RELEASE);
-            fn = (launch_fn_t)sym;
-        }
-    }
-
-    int rc = fn(func, g_xy, g_z, b_xy, b_z, args, smem, stream);
-    if (rc == 0 && has_info && info.dli_sname != NULL) {
-        record_sym_name(info.dli_sname);
-    }
-    return rc;
-}
-
-typedef struct { void* fn; char name[128]; } CuFnMap;
-static CuFnMap g_cufns[512];
-static int g_ncufns = 0;
-
-static void record_cufn(void* fn, const char* name) {
-    if (!fn || !name) return;
-    pthread_mutex_lock(&g_mu);
-    for (int i = 0; i < g_ncufns; ++i) {
-        if (g_cufns[i].fn == fn) { pthread_mutex_unlock(&g_mu); return; }
-    }
-    if (g_ncufns < 512) {
-        g_cufns[g_ncufns].fn = fn;
-        strncpy(g_cufns[g_ncufns].name, name, sizeof(g_cufns[g_ncufns].name) - 1);
-        g_cufns[g_ncufns].name[sizeof(g_cufns[g_ncufns].name) - 1] = '\0';
-        g_ncufns++;
-    }
-    pthread_mutex_unlock(&g_mu);
-}
-
-static void record_cufn_launch(void* fn) {
-    if (!fn) return;
-    pthread_mutex_lock(&g_mu);
-    const char* hit = NULL;
-    for (int i = 0; i < g_ncufns; ++i) {
-        if (g_cufns[i].fn == fn) { hit = g_cufns[i].name; break; }
-    }
-    pthread_mutex_unlock(&g_mu);
-    if (hit) record_sym_name(hit);
-}
-
-typedef int (*cu_lib_get_kern_t)(void**, void*, const char*);
-typedef int (*cu_launch_t)(void*, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, unsigned, void*, void**, void**);
-static cu_lib_get_kern_t g_real_lib_get_kern = NULL;
-static cu_launch_t g_real_cu_launch = NULL;
-
-static int spy_cuLibraryGetKernel(void** out, void* lib, const char* name) {
-    cu_lib_get_kern_t fn = __atomic_load_n(&g_real_lib_get_kern, __ATOMIC_ACQUIRE);
-    if (!fn) return 1;
-    int rc = fn(out, lib, name);
-    if (rc == 0 && out && *out && name) record_cufn(*out, name);
-    return rc;
-}
-
-static int spy_cuLaunchKernel(void* f, unsigned gx, unsigned gy, unsigned gz,
-                              unsigned bx, unsigned by, unsigned bz, unsigned sm,
-                              void* st, void** kp, void** ex) {
-    cu_launch_t fn = __atomic_load_n(&g_real_cu_launch, __ATOMIC_ACQUIRE);
-    if (!fn) return 1;
-    int rc = fn(f, gx, gy, gz, bx, by, bz, sm, st, kp, ex);
-    if (rc == 0) record_cufn_launch(f);
-    return rc;
-}
-
-typedef void* (*dlsym_fn_t)(void*, const char*);
-void* dlsym(void* handle, const char* symbol) {
-    static dlsym_fn_t real_dlsym = NULL;
-    dlsym_fn_t fn = __atomic_load_n(&real_dlsym, __ATOMIC_ACQUIRE);
-    if (!fn) {
-        fn = (dlsym_fn_t)dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.2.5");
-        if (!fn) fn = (dlsym_fn_t)dlvsym(RTLD_NEXT, "dlsym", "GLIBC_2.34");
-        __atomic_store_n(&real_dlsym, fn, __ATOMIC_RELEASE);
-    }
-    void* p = fn ? fn(handle, symbol) : NULL;
-    if (p && symbol) {
-        if (strcmp(symbol, "cuLibraryGetKernel") == 0) {
-            __atomic_store_n(&g_real_lib_get_kern, (cu_lib_get_kern_t)p, __ATOMIC_RELEASE);
-            return (void*)spy_cuLibraryGetKernel;
-        }
-        if (strcmp(symbol, "cuLaunchKernel") == 0) {
-            __atomic_store_n(&g_real_cu_launch, (cu_launch_t)p, __ATOMIC_RELEASE);
-            return (void*)spy_cuLaunchKernel;
-        }
-    }
-    return p;
-}
-
-__attribute__((destructor)) static void dump_launches(void) {
-    const char* out_path = getenv("AS_LAUNCH_AUDIT_OUT");
-    if (!out_path || !out_path[0]) return;
-    FILE* fp = fopen(out_path, "w");
-    if (!fp) return;
-    fprintf(fp, "{");
-    for (int i = 0; i < g_n; ++i) {
-        fprintf(fp, "%s\"%s\":%lu", (i > 0) ? "," : "", g_entries[i].name, g_entries[i].count);
-    }
-    fprintf(fp, "}\n");
-    fclose(fp);
-}
-"""
-
-
-def _audit_racecheck_launches(args, log_dir, model_engine_pairs):
-    """Run one fast non-sanitized launch-count spy per unique (model, engine) pair so every
-    racecheck kernel regex is proven to match >= 1 genuine CUDA kernel launch (fails closed on 0)."""
-    spy_c = os.path.join(log_dir, "_launch_spy.c")
-    spy_so = os.path.join(log_dir, "_launch_spy.so")
-    with open(spy_c, "w") as f:
-        f.write(_LAUNCH_AUDIT_SPY_C)
-    subprocess.run(["cc", "-shared", "-fPIC", "-O2", spy_c, "-ldl", "-lpthread", "-o", spy_so], check=True)
-    counts = {}
-    for model, engine in sorted(model_engine_pairs):
-        out_json = os.path.join(log_dir, f"launch_audit_{model}_{engine}.json")
-        if os.path.exists(out_json):
-            os.remove(out_json)
-        env = os.environ.copy()
-        env["AS_RACECHECK_MODEL"] = model
-        env["AS_RACECHECK_ENGINES"] = engine
-        env["AS_LAUNCH_AUDIT_OUT"] = out_json
-        env["LD_PRELOAD"] = (spy_so + ":" + env.get("LD_PRELOAD", "")).rstrip(":")
-        cmd = [
-            sys.executable, os.path.abspath(__file__),
-            "--subtest", "racecheck_step",
-            "--models-dir", args.models_dir,
-            "--bin", args.bin,
-            "--so", args.so,
-        ]
-        if args.tp_devices:
-            cmd += ["--tp-devices", args.tp_devices]
-        sp = subprocess.run(cmd, env=env, capture_output=True, text=True)
-        combined = (sp.stdout or "") + "\n" + (sp.stderr or "")
-        if sp.returncode != 0 or "[launch_spy] FAIL-CLOSED" in combined:
-            raise AssertionError(
-                f"launch_audit({model}, {engine}) FAIL-CLOSED rc={sp.returncode}\n"
-                f"STDOUT:\n{(sp.stdout or '')[-2000:]}\nSTDERR:\n{(sp.stderr or '')[-2000:]}"
-            )
-        if not os.path.isfile(out_json):
-            raise AssertionError(
-                f"launch_audit({model}, {engine}) FAIL-CLOSED: missing audit output {out_json}"
-            )
-        with open(out_json, "r") as jf:
-            counts[(model, engine)] = json.load(jf)
-    return counts
-
-
-def run_compute_sanitizer(args, cs_bin, tools=("memcheck", "racecheck")):
-    """Runs the sanitizer_step subtest under compute-sanitizer; logs saved to --sanitizer-log-dir."""
-    log_dir = args.sanitizer_log_dir or tempfile.mkdtemp(prefix="as_sanitizer_")
-    os.makedirs(log_dir, exist_ok=True)
-    env = os.environ.copy()
-    # Instrumented kernels run 10-100x slower: lift collective/host deadlines so slow-but-correct
-    # execution is never misreported as a collective timeout.
-    env["ALIEN_SERVE_TP_TIMEOUT_MS"] = "120000"
-    env["ALIEN_SERVE_TP_HOST_DEADLINE_MS"] = "600000"
-    # The sanitizer expands each cudaGraphLaunch into individually tracked launches with host
-    # backpressure: launch each rank's decode graph from its own host thread (device work identical).
-    env["ALIEN_SERVE_TEST_THREADED_GRAPH_LAUNCH"] = "1"
-    out = {}
-    runs = []
-    racecheck_pairs = set()
-    for tool in tools:
-        if tool == "racecheck":
-            # racecheck keeps per-access shared-memory state in HOST RAM: an unbounded run grew past 280 GiB
-            # (and a graphs-off whole-model run past 64 GiB in 5 min). Shared-memory hazards are per-CTA and
-            # transport-independent, so every shared-memory kernel is checked in its own invocation on its
-            # first RACECHECK_LAUNCHES launches (all other kernels run uninstrumented).
-            for kname in RACECHECK_KERNELS_BF16:
-                eng_mode = "tp1" if kname in RACECHECK_TP1_KERNELS else "auto"
-                runs.append((tool, ("Qwen3-8B", kname, eng_mode)))
-                racecheck_pairs.add(("Qwen3-8B", eng_mode))
-            racecheck_pairs.add(("Qwen3-32B-AWQ", "auto"))
-        else:
-            runs.append((tool, None))
-    launch_counts = _audit_racecheck_launches(args, log_dir, racecheck_pairs) if racecheck_pairs else {}
-    if "racecheck" in tools:
-        awq_devs = parse_device_ids(args.tp_devices) if args.tp_devices else [0, 1]
-        awq_syms = launch_counts.get(("Qwen3-32B-AWQ", "auto"))
-        for kname in _racecheck_kernels_awq(awq_devs, observed_syms=awq_syms):
-            runs.append(("racecheck", ("Qwen3-32B-AWQ", kname, "auto")))
-    for tool, rmodel in runs:
-        tag = tool if rmodel is None else f"{tool}_{rmodel[0]}_{rmodel[1]}"
-        log_path = os.path.join(log_dir, f"sanitizer_{tag}.log")
-        cmd = [
-            cs_bin, "--tool", tool, "--error-exitcode", "99", "--log-file", log_path,
-            "--print-limit", "1000",
-        ]
-        matched_launches = None
-        if tool == "racecheck":
-            model_name, kname, eng_mode = rmodel
-            sym_map = launch_counts.get((model_name, eng_mode), {})
-            exact_pat = f"^{re.escape(kname)}$"
-            matched_launches = sum(cnt for sym, cnt in sym_map.items() if re.search(exact_pat, sym))
-            assert matched_launches > 0, (
-                f"{tag}: FAIL-CLOSED 0 matching CUDA kernel launches for regex={exact_pat} "
-                f"under model={model_name} engine={eng_mode}! Observed symbols: {sorted(sym_map.keys())}"
-            )
-            cmd += ["--racecheck-report", "all", "--kernel-name", f"regex={exact_pat}",
-                    "--launch-count", str(RACECHECK_LAUNCHES)]
-            env["AS_RACECHECK_MODEL"] = model_name
-            env["AS_RACECHECK_ENGINES"] = eng_mode
-        cmd += [
-            sys.executable, os.path.abspath(__file__),
-            "--subtest", "sanitizer_step" if tool != "racecheck" else "racecheck_step",
-            "--models-dir", args.models_dir,
-            "--bin", args.bin,
-            "--so", args.so,
-        ]
-        if args.tp_devices:
-            cmd += ["--tp-devices", args.tp_devices]
-        t0 = time.perf_counter()
-        peak_rss_gib = [0.0]
-        with tempfile.TemporaryFile("w+") as fo:
-            proc = subprocess.Popen(cmd, stdout=fo, stderr=subprocess.STDOUT, text=True, env=env, preexec_fn=os.setsid)
-            killed = None
-            while proc.poll() is None:
-                time.sleep(2.0)
-                rss = _tree_rss_gib(proc.pid)
-                peak_rss_gib[0] = max(peak_rss_gib[0], rss)
-                if rss > args.sanitizer_max_rss_gib:
-                    killed = f"host RSS {rss:.1f} GiB > {args.sanitizer_max_rss_gib} GiB"
-                elif time.perf_counter() - t0 > 7200:
-                    killed = "timeout 7200 s"
-                if killed:
-                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-                    proc.wait()
-                    break
-            fo.seek(0)
-            sp_out = fo.read()
-        dt = time.perf_counter() - t0
-        sp = subprocess.CompletedProcess(cmd, proc.returncode, sp_out, "")
-        assert killed is None, f"compute-sanitizer {tag} aborted by watchdog: {killed}"
-        with open(log_path + ".stdout", "w") as f:
-            f.write(sp.stdout)
-            f.write(sp.stderr)
-        log_txt = open(log_path).read() if os.path.isfile(log_path) else ""
-        if tool == "racecheck":
-            low_log = log_txt.lower()
-            assert "no kernels were" not in low_log and "0 kernels" not in low_log, (
-                f"{tag}: compute-sanitizer reported 0 matching kernels:\n{log_txt[-2000:]}"
-            )
-        summary = [ln for ln in log_txt.splitlines() if "ERROR SUMMARY" in ln or "RACECHECK SUMMARY" in ln]
-        sub = None
-        for line in reversed(sp.stdout.splitlines()):
-            if line.startswith("SUBTEST_JSON:"):
-                sub = json.loads(line[len("SUBTEST_JSON:"):])
-                break
-        assert sp.returncode == 0 and sub and sub.get("ok"), (
-            f"compute-sanitizer --tool {tool} failed rc={sp.returncode}: {summary}\n{log_txt[-4000:]}\n{sp.stdout[-2000:]}\n{sp.stderr[-2000:]}"
-        )
-        counts = [int(x) for ln in summary for x in re.findall(r"(\d+) (?:errors?|hazards?|warnings?)", ln)]
-        assert summary and counts and all(c == 0 for c in counts), f"{tag}: non-zero sanitizer findings {summary}"
-        out[tag] = {"summary": summary, "covered": sub["covered"], "elapsed_s": round(dt, 1),
-                    "peak_host_rss_gib": round(peak_rss_gib[0], 1), "log": log_path,
-                    "matched_launches": matched_launches}
-    return out
+    return _gate_alien("soak", args)
 
 
 def suite_sanitizer(args):
+    # Handle the skip here, before anything compiles: a skipped suite needs no toolchain.
     if args.skip_sanitizer:
         print("[SKIP] Gate A sanitizer (--skip-sanitizer)")
         return {"skipped": True}
-    cs_bin = shutil.which("compute-sanitizer") or os.path.join(DEFAULT_CUDA_HOME, "bin", "compute-sanitizer")
-    assert os.path.isfile(cs_bin), f"compute-sanitizer not found at {cs_bin}"
-    res = run_compute_sanitizer(args, cs_bin, tools=tuple(t for t in args.sanitizer_tools.split(",") if t))
-    print(f"[PASS] Gate A sanitizer: " + ", ".join(f"{t}: {r['summary']}" for t, r in res.items()))
-    return res
+    return _gate_alien("sanitizer", args)
 
 
 def subtest_racecheck_step(args):
@@ -3206,174 +2585,8 @@ def subtest_cabi_collective_timeout(args):
         lib.as_engine_destroy(eng)
 
 
-async def run_fault_collective_timeout_http(port):
-    """Sends active SSE stream into collective-timeout-armed server and verifies error frame without [DONE] + 503s."""
-    t0 = time.perf_counter()
-    sse_body = ""
-    sse_status = 0
-    async with aiohttp.ClientSession() as sess:
-        async with sess.post(
-            f"http://127.0.0.1:{port}/v1/completions",
-            json={"prompt": "Write a long essay about physics:", "max_tokens": 64, "temperature": 0.0, "stream": True},
-            timeout=aiohttp.ClientTimeout(total=15),
-        ) as resp:
-            sse_status = resp.status
-            sse_body = (await resp.read()).decode("utf-8", errors="replace")
-    drain_ms = (time.perf_counter() - t0) * 1000.0
-    return sse_status, sse_body, drain_ms
-
-
 def suite_fault_injection(args):
-    mdir = os.path.join(args.models_dir, "Qwen3-8B")
-
-    # Part 1A: Direct C-ABI collective timeout
-    _, _, cabi_res, _, _ = run_isolated_subtest(
-        "cabi_collective_timeout",
-        args,
-        env_extra={
-            "ALIEN_SERVE_TP_TIMEOUT_MS": "200",
-            "ALIEN_SERVE_TP_HOST_DEADLINE_MS": "1000",
-            "ALIEN_SERVE_TEST_STALL_RANK1_MS": "400",
-        },
-        expect_rc=0,
-    )
-    assert cabi_res and cabi_res.get("ok"), f"C-ABI collective timeout failed: {cabi_res}"
-
-    # Part 1B: Live server collective timeout
-    # ALIEN_SERVE_TP_TIMEOUT_MS=200, ALIEN_SERVE_TP_HOST_DEADLINE_MS=1000, ALIEN_SERVE_TEST_STALL_RANK1_MS=400
-    proc1, _ = start_server(
-        args.bin,
-        mdir,
-        args.port,
-        tp=2,
-        env_extra={
-            "ALIEN_SERVE_TP_TIMEOUT_MS": "200",
-            "ALIEN_SERVE_TP_HOST_DEADLINE_MS": "1000",
-            "ALIEN_SERVE_TEST_STALL_RANK1_MS": "400",
-        },
-    )
-    try:
-        sse_status, sse_body, drain_ms = asyncio.run(run_fault_collective_timeout_http(args.port))
-        # Drain after 200ms timeout must be strictly < 500ms (total < 900ms including startup jitter)
-        assert drain_ms < 900.0, f"Collective timeout drain too slow: {drain_ms:.1f}ms"
-        # Server MUST stay alive after collective timeout poison
-        assert proc1.poll() is None, f"Server died instead of staying poisoned alive (rc={proc1.returncode})"
-
-        # Active SSE stream: either pre-header HTTP 503 OR HTTP 200 SSE with terminal error frame WITHOUT [DONE]
-        if sse_status == 200:
-            assert "error" in sse_body.lower(), f"Active SSE missing terminal error frame: {sse_body!r}"
-            assert "data: [DONE]" not in sse_body, f"Poisoned SSE must NOT send [DONE]: {sse_body!r}"
-        else:
-            assert sse_status == 503, f"Expected HTTP 200 (mid-stream error) or 503, got {sse_status}: {sse_body!r}"
-
-        # Lock-free /health MUST immediately return HTTP 503 with poisoned=true
-        st_h, hdata = http_req(args.port, "/health", method="GET", timeout=5)
-        assert st_h == 503 and isinstance(hdata, dict) and hdata.get("poisoned") is True, (
-            f"Expected /health HTTP 503 poisoned=true, got {st_h} {hdata}"
-        )
-
-        # Pre-header POST /v1/completions MUST immediately return HTTP 503
-        st_pre, pre_body = http_req(
-            args.port,
-            "/v1/completions",
-            {"prompt": "Hello", "max_tokens": 8, "temperature": 0.0, "stream": False},
-            timeout=5,
-        )
-        assert st_pre == 503, f"Expected pre-header HTTP 503 when poisoned, got {st_pre} {pre_body}"
-    finally:
-        stop_server(proc1)
-
-    # Part 2: Non-collective GPU stall
-    # ALIEN_SERVE_TP_TIMEOUT_MS=200, ALIEN_SERVE_TP_HOST_DEADLINE_MS=600, ALIEN_SERVE_TEST_HANG_MS=3000
-    # Child server MUST terminate non-zero (_exit(1)) within < 1,500 ms!
-    proc2, _ = start_server(
-        args.bin,
-        mdir,
-        args.port + 1,
-        tp=2,
-        env_extra={
-            "ALIEN_SERVE_TP_TIMEOUT_MS": "200",
-            "ALIEN_SERVE_TP_HOST_DEADLINE_MS": "600",
-            "ALIEN_SERVE_TEST_HANG_MS": "3000",
-        },
-    )
-    # The `_exit(1)` instant is observed directly: the engine prints the FATAL escalation line and
-    # flushes stderr immediately before calling _exit(1). Process reaping (proc.poll()) additionally
-    # includes the NVIDIA driver's post-exit context/UVM teardown, which is outside the process and
-    # costs ~270-300 ms even for an empty 2-GPU CUDA program on this host (~430 ms for a loaded
-    # TP=2 engine), so it is reported separately and bounded by its own check.
-    fatal_marker = "[AlienServe FATAL] GPU drain exceeded 500 ms"
-    line_log = []
-    t_fatal = [None]
-    t_hang0 = None
-
-    def _reader():
-        for line in proc2.stdout:
-            now = time.perf_counter()
-            line_log.append(line)
-            if fatal_marker in line and t_fatal[0] is None:
-                t_fatal[0] = now
-
-    reader_t = threading.Thread(target=_reader, daemon=True)
-    reader_t.start()
-    t_hang0 = time.perf_counter()
-    try:
-        try:
-            http_req(
-                args.port + 1,
-                "/v1/completions",
-                {"prompt": "Trigger hang", "max_tokens": 4, "temperature": 0.0},
-                timeout=3,
-            )
-        except Exception:
-            pass
-        exit_rc = None
-        reap_deadline = t_hang0 + 5.0
-        while time.perf_counter() < reap_deadline:
-            exit_rc = proc2.poll()
-            if exit_rc is not None:
-                break
-            time.sleep(0.005)
-        t_reap = time.perf_counter()
-        reader_t.join(timeout=2.0)
-        reap_ms = (t_reap - t_hang0) * 1000.0
-        assert exit_rc is not None and exit_rc != 0, (
-            f"Non-collective GPU stall child did not exit non-zero (rc={exit_rc}, elapsed={reap_ms:.1f}ms)\n"
-            + "".join(line_log[-20:])
-        )
-        assert t_fatal[0] is not None, (
-            "Non-collective GPU stall: child exited WITHOUT the host-deadline + bounded-drain _exit(1) escalation\n"
-            + "".join(line_log[-20:])
-        )
-        hang_exit_ms = (t_fatal[0] - t_hang0) * 1000.0
-        teardown_ms = (t_reap - t_fatal[0]) * 1000.0
-        # Escalation must come from host deadline (600 ms) + bounded drain (500 ms), never earlier
-        assert hang_exit_ms >= 600.0 + 500.0 - 20.0, f"_exit(1) fired before host deadline + drain: {hang_exit_ms:.1f}ms"
-        assert hang_exit_ms < 1500.0, f"_exit(1) exceeded 1,500 ms bound: {hang_exit_ms:.1f}ms"
-        assert teardown_ms < 1000.0, f"Post-_exit(1) driver teardown/reap took {teardown_ms:.1f}ms"
-    finally:
-        stop_server(proc2)
-
-    print(
-        f"[PASS] Gate A fault_injection: "
-        f"(1) collective timeout drain={drain_ms:.0f}ms, /health=503 poisoned=true, pre-header=503, SSE err w/o [DONE]; "
-        f"(2) non-collective stall _exit({exit_rc}) in {hang_exit_ms:.0f}ms (<1500ms), reaped at {reap_ms:.0f}ms"
-    )
-    return {
-        "collective_timeout": {
-            "cabi": cabi_res,
-            "http_drain_ms": round(drain_ms, 1),
-            "sse_status": sse_status,
-            "health_status": st_h,
-            "pre_header_status": st_pre,
-        },
-        "non_collective_stall": {
-            "exit_code": exit_rc,
-            "exit_ms": round(hang_exit_ms, 1),
-            "reap_ms": round(reap_ms, 1),
-            "driver_teardown_ms": round(teardown_ms, 1),
-        },
-    }
+    return _gate_alien("fault_injection", args)
 
 
 # ============================================================================
@@ -3488,10 +2701,20 @@ def main():
             os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
             write_compact_json(args.out, report, default=str)
 
+    alien_suites = {"smoke", "parity_32b", "routing_perturb", "sampler_abi", "soak",
+                    "fault_injection"} | (set() if args.skip_sanitizer else {"sanitizer"})
+    setup_error = None
+    if set(suites) & alien_suites:
+        try:
+            _gate_alien_bin()  # before timing, but a failure belongs to the affected suites
+        except Exception as e:  # noqa: BLE001
+            setup_error = e
     failed = []
     for name in suites:
         t0 = time.perf_counter()
         try:
+            if setup_error is not None and name in alien_suites:
+                raise setup_error
             res = SUITE_REGISTRY[name](args)
             status = "PASS"
         except Exception as e:  # noqa: BLE001

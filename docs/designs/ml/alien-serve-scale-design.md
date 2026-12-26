@@ -111,10 +111,13 @@ Both files under `bench/verify/serve_scale/` compile cleanly under `lean -Dwarni
 
 ## 8. Verification Gates and Benchmark Methodology
 
-### 8.1 Gate A: Numerical, Protocol, Perturbation, Fault-Injection & Sanitizer Certification (`bench/ml/serve_scale/gate_a_oracle.py`)
+### 8.1 Gate A: Numerical, Protocol, Perturbation, Fault-Injection & Sanitizer Certification (`bench/ml/serve_scale/gate_a_oracle.py` and `gate_a_http_process.aln`)
 
 Certifies: `mismatch_bits == 0 && nonfinite_count == 0` across `Qwen3-8B` /`Qwen3-32B` BF16 and `Qwen3-32B-AWQ` under all transports and `0..500 us` delays; tolerance parity vs PyTorch FP32/BF16 & `TP=1` (Wave 2A certified `gate_a_summary.json`, plus per-GEMM Marlin V4 parity `as_engine_verify_awq_gemm` vs FP64-accumulated FP32); unified finite sampler (NaN/`+Inf`/zero-mass/`R5-S04` edge cases), duplicate `logits_tok_idx`, radix
 eviction under `free-cnt == 0`, negative ABI/descriptor codes (`-7..-15`), split collective-timeout (`< 500 ms` drain -> `503` ) vs non-collective stall (`_exit(1)` bound), zero-spill `ptxas`, and `compute-sanitizer` `memcheck` (`0` errors) + scoped `racecheck`.
+The Python file holds the PyTorch reference and the `ctypes` engine suites. Server lifecycle, soak,
+fault injection, sanitizer orchestration and isolated-subtest launches run in `gate_a_http_process.aln`,
+which `tests/ml/serve_scale/gate_a_http_process_test.aln` exercises against mocks with planted defects.
 
 ### 8.2 Gate B: Pure-Alien Interleaved ABBA Benchmark Suite (`bench/ml/serve_scale/bench_scale.aln`)
 
