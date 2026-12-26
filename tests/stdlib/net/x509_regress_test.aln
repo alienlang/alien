@@ -638,6 +638,39 @@
       (chk (wave7-err-eq? (funcall verify-under "0303070000") "x509_ext: KeyUsage BIT STRING must assert at least one bit")
         "ku-untrimmed: all-zero KeyUsage rejected"))))
 
+;; Verify a leaf under a pinned Ed25519 root after swapping its AuthorityKeyIdentifier body (at most 127 bytes) for aki-body.
+(def- verify-with-aki ((aki-body str)) -> (r/Result xverify/VerifyResult str)
+  (let* ((seed "b1b2b3b4b5b6b7b8b9babbbcbdbebfc0")
+         (rk (mk-ed-key seed))
+         (dn-r (list (cons "CN" "AKI Serial Root")))
+         (root (parse-list (build-der (ca-spec 811 dn-r dn-r nil nil) (ed-pub rk) rk)))
+         (kid (rep-byte 90 (fx- (len aki-body) 2)))
+         (leaf-der (build-der (x509/make-certbuildspec 812 (list (cons "CN" "leaf.aki.example")) dn-r 1700000000 1850000000
+                                nil nil 0 (xext/ku-digital-signature) nil (list "leaf.aki.example") nil nil nil nil kid nil nil)
+                     (ed-pub rk) rk)))
+    (match (x509/x509-parse-der (resign-with leaf-der (tlv1 128 kid) aki-body seed))
+      ((r/Err e) (r/Err e))
+      ((r/Ok leaf) (xverify/x509-verify-chain leaf nil root (xverify/x509-verify-opts 1750000000))))))
+
+;; Interop: an authorityCertSerialNumber of 00 plus 20 octets is a 20-octet positive serial, as CAs with high-bit serials emit.
+(def- test-aki-serial-width ((fails (list str))) -> (list str)
+  (let* ((with-serial (lambda ((ser-hex str)) -> (r/Result xverify/VerifyResult str)
+                        (verify-with-aki (cat (tlv1 161 (tlv1 130 "ca.aki.example")) (tlv1 130 (h2b ser-hex))))))
+         (bad "x509_ext: AKI authorityCertSerialNumber invalid"))
+    (->> fails
+      (chk (r/ok-p (funcall with-serial "7fa1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3"))
+        "aki-serial: 20 octets without sign pad accepted")
+      (chk (r/ok-p (funcall with-serial "00efa1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3"))
+        "aki-serial: 00 plus 20 high-bit octets accepted")
+      (chk (wave7-err-eq? (funcall with-serial "01efa1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3") bad)
+        "aki-serial: 21 octets without leading 00 rejected")
+      (chk (wave7-err-eq? (funcall with-serial "007fa1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3") bad)
+        "aki-serial: 21 octets with needless leading 00 rejected")
+      (chk (wave7-err-eq? (funcall with-serial "00efa1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3b4") bad)
+        "aki-serial: 22 octets with leading 00 rejected")
+      (chk (wave7-err-eq? (funcall with-serial "efa1a2a3a4a5a6a7a8a9aaabacadaeafb0b1b2b3") bad)
+        "aki-serial: negative 20-octet serial rejected"))))
+
 ;; Run every regression check and print a structured verdict.
 (def- run-regress ((slack f64) (check-timing bool)) -> i64 (!io !try)
   (let ((fails (->> nil
@@ -655,7 +688,8 @@
                  (test-wave5-dn-email-nc)
                  (test-wave5-san-gn-encoding)
                  (test-wave7-verify-hardening)
-                 (test-ku-untrimmed-issuer))))
+                 (test-ku-untrimmed-issuer)
+                 (test-aki-serial-width))))
     (if (null fails)
       (progn (print "X509_REGRESS_OK") 0)
       (progn (print (cat "X509_REGRESS_FAIL " (str (reverse fails)))) 1))))

@@ -57,7 +57,7 @@
           oid-eku-email-protection oid-eku-time-stamping oid-eku-ocsp-signing oid-eku-any
           oid-ext-basic-constraints oid-ext-key-usage oid-ext-eku oid-ext-san
           oid-ext-ski oid-ext-aki oid-ext-name-constraints
-          parse-extensions-der check-aki-issuer-gns
+          parse-extensions-der check-aki-issuer-gns aki-serial-width-ok?
           x509-parse-ip-bytes x509-format-ip-bytes
           x509-match-hostname x509-match-ip x509-verify-host
           x509-check-name-constraints)
@@ -729,6 +729,12 @@
                      ((r/Ok _) (check-aki-issuer-gns raw nxt end (fx- left 1))))))
                 (else (r/Err "x509_ext: invalid GeneralName in AKI authorityCertIssuer"))))))))))
 
+  ;; True when the authorityCertSerialNumber content s[vs..ve) holds at most 20 value octets, not counting one leading 00
+  ;; sign octet: RFC 5280 limits the serial's value, and a high-bit 20-octet serial takes 21 DER octets.
+  (def aki-serial-width-ok? ((s str) (vs i64) (ve i64)) -> bool
+    (let ((n (fx- ve vs)))
+      (or (fx<= n 20) (and (fx= n 21) (fx= (byte s vs) 0)))))
+
   ;; Parse AuthorityKeyIdentifier (OID 2.5.29.35) SEQUENCE fields [0], [1], [2] in strictly ascending tag order.
   (def- parse-aki-loop ((raw str) (p i64) (end i64) (prev-tag i64) (kid (? str)) (has-iss bool)
                         (ser (? int))) -> (r/Result AuthorityKeyId str)
@@ -752,7 +758,7 @@
                       ((r/Err e) (r/Err e))
                       ((r/Ok _) (parse-aki-loop raw nxt end tag kid t ser)))))
                (2 (let ((slen (fx- ve vs)))
-                    (if (or (tlv-constructed item) (not (null ser)) (fx<= slen 0) (fx> slen 20)
+                    (if (or (tlv-constructed item) (not (null ser)) (fx<= slen 0) (not (aki-serial-width-ok? raw vs ve))
                             (fx>= (byte raw vs) 128)
                             (and (fx> slen 1) (fx= (byte raw vs) 0) (fx< (byte raw (fx+ vs 1)) 128)))
                       (r/Err "x509_ext: AKI authorityCertSerialNumber invalid")
