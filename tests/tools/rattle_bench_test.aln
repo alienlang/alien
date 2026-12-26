@@ -101,6 +101,65 @@
          (best (j/jget-str row "rattle_best_arm" "")))
     (with-storage moved (put (put row "alien" 1.0) best 2.0))))
 
+;; The 14 canonical AWFY rows, in the order the generator charts them.
+(def- awfy-names () -> (list str)
+  (list "Storage" "Mandelbrot" "Permute" "NBody" "Towers" "Sieve" "Richards"
+        "Queens" "DeltaBlue" "List" "Bounce" "CD" "Havlak" "Json"))
+
+;; Return tally map m with its four counts replaced, keeping anything else it carries.
+(def- counts ((m (map str any)) (total i64) (win i64) (tie i64) (wip i64)) -> (map str any)
+  (put (put (put (put m "total" total) "win" win) "tie" tie) "wip" wip))
+
+;; Return doc with its overall tally replaced.
+(def- with-overall ((doc (map str any)) (total i64) (win i64) (tie i64) (wip i64)) -> (map str any)
+  (let ((summary (obj doc "summary")))
+    (put doc "summary" (put summary "overall_canonical"
+                         (counts (obj summary "overall_canonical") total win tie wip)))))
+
+;; Give the overall tally room for any 19 charted rows, since a status can hold
+;; at most all of them. A fixture then tests the card it's about rather than
+;; today's live tally.
+(def- roomy-overall ((doc (map str any))) -> (map str any)
+  (with-overall doc 60 20 20 20))
+
+;; Set one AWFY row to st with plain Alien and Rattle-best medians, so its status
+;; is honest whatever the live row currently says.
+(def- row-set ((doc (map str any)) (name str) (st str) (al f64) (rt f64)) -> (map str any)
+  (let* ((row (obj (obj doc "awfy") name))
+         (best (j/jget-str row "rattle_best_arm" "")))
+    (put doc "awfy" (put (obj doc "awfy") name (put (put (put row "status" st) "alien" al) best rt)))))
+
+;; Make every named AWFY row an honest Alien win.
+(def- all-win ((doc (map str any)) (names (list str))) -> (map str any)
+  (if (null names) doc (all-win (row-set doc (car names) "win" 1.0 2.0) (cdr names))))
+
+;; Return doc with only its AWFY tally counts replaced.
+(def- with-awfy-counts ((doc (map str any)) (win i64) (tie i64) (wip i64)) -> (map str any)
+  (with-awfy-tally doc (counts (awfy-tally doc) 14 win tie wip)))
+
+;; A synthetic 14/14 sweep over the live document's shape. The legend cases work
+;; from this, because the live rows won't always be a sweep themselves.
+(def- awfy-sweep ((doc (map str any))) -> (map str any)
+  (roomy-overall (with-awfy-counts (all-win doc (awfy-names)) 14 0 0)))
+
+;; Point Storage's rattle_best_arm at Alien on a WIP row, which used to publish
+;; as a clean 1.00x WIP because both sides read the same arm.
+(def- best-arm-alien ((doc (map str any))) -> (map str any)
+  (let ((wip (row-set (awfy-sweep doc) "Storage" "wip" 1.0 2.0)))
+    (with-awfy-counts (with-storage wip (put (storage wip) "rattle_best_arm" "alien")) 13 0 1)))
+
+;; Make the SHA-256 panel an honest win, so the charted wins are known exactly.
+(def- sha-win ((doc (map str any))) -> (map str any)
+  (let* ((micros (obj doc "micros"))
+         (sha (obj micros "sha256_2m")))
+    (put doc "micros" (put micros "sha256_2m" (put (put (put sha "status" "win") "alien" 1.0) "rattle" 2.0)))))
+
+;; A 14-win AWFY sweep plus at least one winning panel, under an overall tally
+;; that only allows 14 wins in total. The panels alone fit inside 14 easily, so
+;; only the bound over all 19 disjoint charted rows can reject this.
+(def- tally-too-small ((doc (map str any))) -> (map str any)
+  (with-overall (sha-win (awfy-sweep doc)) 54 14 20 20))
+
 ;; Copy the checked-in cards into a fixture root, because --check there should mean
 ;; what it means here: these results against these cards.
 (def- copy-cards ((root str) (dir str) (names (list str))) -> i64 !exec
@@ -131,7 +190,7 @@
 ;; and the title has to count wins rather than charted rows. Moving Storage to a tie
 ;; guarantees wins stay below the total, so a total/total title would show up here.
 (def- chart-tie ((runner str) (root str) (work str) (doc (map str any))) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((moved (storage-status doc "tie"))
+  (let* ((moved (roomy-overall (storage-status doc "tie")))
          (tally (awfy-tally moved))
          (wins (j/jget-int tally "win" 0))
          (tot (j/jget-int tally "total" 0))
@@ -147,6 +206,100 @@
            (s/contains dark "fill=\"#94a3b8\">Tie</text>")
            (s/contains light (cat "AWFY " (str wins) "/" (str tot) "</text>"))
            (not (s/contains light (cat "AWFY " (str tot) "/" (str tot)))))
+      r)))
+
+;; True when s contains every fragment in frags.
+(def- contains-all ((s str) (frags (list str))) -> bool
+  (if (null frags) t (and (s/contains s (car frags)) (contains-all s (cdr frags)))))
+
+;; True when s contains none of the fragments in frags.
+(def- contains-none ((s str) (frags (list str))) -> bool
+  (if (null frags) t (and (not (s/contains s (car frags))) (contains-none s (cdr frags)))))
+
+;; One legend case: render doc for real, then require the light and dark
+;; fragments for that theme and forbid the absent ones in both.
+(def- chart-legend ((runner str) (root str) (work str) (name str) (doc (map str any)) (label str)
+                    (light-want (list str)) (dark-want (list str)) (absent (list str))) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((dir (make-root root work name doc))
+         (r (run-aln runner root "bench/rattle/gen_charts.aln" (list "--root" dir)))
+         (cards (sh/path-join dir "docs/assets/bench/lang"))
+         (light (if (fx= (at r 0) 0) (read-file (sh/path-join cards "rattle-awfy-light.svg")) ""))
+         (dark (if (fx= (at r 0) 0) (read-file (sh/path-join cards "rattle-awfy-dark.svg")) "")))
+    (report label
+      (and (fx= (at r 0) 0)
+           (contains-all light light-want) (contains-all dark dark-want)
+           (contains-none light absent) (contains-none dark absent))
+      r)))
+
+;; The legend lists only the statuses the rows have. A sweep carries no amber WIP
+;; swatch, a tied row gets its slate swatch in both themes, and the full
+;; three-status legend drops the value header it would otherwise run into.
+(def- chart-legends ((runner str) (root str) (work str) (doc (map str any))) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((sweep (awfy-sweep doc))
+         (sweep-want (list "AWFY 14/14" "Alien (#1)</text>" "Rattle best</text>" ">Alien / Rattle</text>"))
+         (tied (with-awfy-counts (row-set sweep "Storage" "tie" 1.0 2.0) 13 1 0))
+         (mixed (with-awfy-counts (row-set (row-set sweep "Storage" "tie" 1.0 2.0)
+                                           "Mandelbrot" "wip" 3.0 2.0) 12 1 1))
+         (mixed-want (list "Alien (#1)</text>" "Alien (Tie)</text>" "Alien (WIP)</text>" "Rattle best</text>")))
+    (+ (chart-legend runner root work "legend-sweep" sweep
+         "gen_charts omits the WIP and Tie swatches from a 14/14 legend"
+         sweep-want sweep-want (list "Alien (WIP)" "Alien (Tie)"))
+       (chart-legend runner root work "legend-tie" tied
+         "gen_charts gives a tied row its slate legend swatch and no WIP swatch"
+         (list "fill=\"#475569\"/><text x=\"96\" y=\"53\" class=\"n\" fill=\"#57606a\">Alien (Tie)</text>"
+               ">Alien / Rattle</text>")
+         (list "fill=\"#94a3b8\"/><text x=\"96\" y=\"53\" class=\"n\" fill=\"#94a3b8\">Alien (Tie)</text>"
+               ">Alien / Rattle</text>")
+         (list "Alien (WIP)"))
+       (chart-legend runner root work "legend-mixed" mixed
+         "gen_charts drops the value header when all three statuses are charted"
+         mixed-want mixed-want (list ">Alien / Rattle</text>")))))
+
+;; Raw results.json that isn't a usable document has to fail with the parse
+;; problem named. The error tag is truthy, so a regression here shows up as a
+;; bare Runtime type error from deep inside a card builder.
+(def- chart-raw-fail ((runner str) (root str) (work str) (name str) (doc (map str any))
+                      (raw str) (label str) (fragment str)) -> i64 (!io !fs !exec)
+  (let* ((dir (make-root root work name doc))
+         (_w (write-file (sh/path-join dir "bench/rattle/results.json") raw))
+         (r (run-aln runner root "bench/rattle/gen_charts.aln" (list "--root" dir)))
+         (both (cat (at r 1) "\n" (at r 2))))
+    (report label
+      (and (not (fx= (at r 0) 0))
+           (s/contains both fragment)
+           (not (s/contains both "Runtime type error"))
+           (not (s/contains (at r 1) "[OK]")))
+      r)))
+
+;; Overwrite each named card in cards with sentinel content.
+(def- write-sentinels ((cards str) (names (list str))) -> i64 !fs
+  (if (null names)
+    0
+    (progn (write-file (sh/path-join cards (car names)) "SENTINEL\n")
+           (write-sentinels cards (cdr names)))))
+
+;; True when every named card in cards still holds its sentinel content.
+(def- sentinels-intact ((cards str) (names (list str))) -> bool !fs-ro
+  (if (null names)
+    t
+    (and (equal (read-file (sh/path-join cards (car names))) "SENTINEL\n")
+         (sentinels-intact cards (cdr names)))))
+
+;; All four cards build before any of them is written. This fixture's AWFY cards
+;; are perfectly valid and only the toolchain tally check rejects it, so a
+;; generator that wrote as it went would leave fresh AWFY cards behind.
+(def- chart-atomic ((runner str) (root str) (work str) (doc (map str any))) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((names (list "rattle-awfy-light.svg" "rattle-awfy-dark.svg"
+                      "rattle-toolchain-light.svg" "rattle-toolchain-dark.svg"))
+         (dir (make-root root work "atomic" (tally-too-small doc)))
+         (cards (sh/path-join dir "docs/assets/bench/lang"))
+         (_s (write-sentinels cards names))
+         (r (run-aln runner root "bench/rattle/gen_charts.aln" (list "--root" dir))))
+    (report "gen_charts writes no card when a toolchain check fails"
+      (and (not (fx= (at r 0) 0))
+           (s/contains (cat (at r 1) "\n" (at r 2))
+                       "the 19 charted rows do not fit inside the overall_canonical tally")
+           (sentinels-intact cards names))
       r)))
 
 ;; The live charts pass, and every dishonest or incomplete variant of the results stops the generator.
@@ -182,6 +335,27 @@
        (chart-fail runner root work "missing-arm"
          (with-storage doc (del (storage doc) "alien"))
          "gen_charts rejects a row with a missing arm" "missing or non-positive alien median")
+       (chart-fail runner root work "missing-summary"
+         (del doc "summary")
+         "gen_charts names a missing summary" "missing or not a JSON object: summary")
+       (chart-fail runner root work "missing-awfy-rows"
+         (del doc "awfy")
+         "gen_charts names missing AWFY rows" "missing or not a JSON object: awfy rows")
+       (chart-fail runner root work "best-arm-alien"
+         (best-arm-alien doc)
+         "gen_charts rejects alien as a rattle_best_arm" "rattle_best_arm for Storage is not a Rattle arm: alien")
+       (chart-fail runner root work "tally-too-small"
+         (tally-too-small doc)
+         "gen_charts bounds the overall tally by all 19 charted rows"
+         "the 19 charted rows do not fit inside the overall_canonical tally")
+       (chart-raw-fail runner root work "malformed" doc "{bad"
+         "gen_charts reports malformed JSON as a parse error"
+         "failed to parse bench/rattle/results.json: sjson:")
+       (chart-raw-fail runner root work "non-object" doc "[]"
+         "gen_charts rejects results that aren't a JSON object"
+         "failed to parse bench/rattle/results.json: the top level is not a JSON object")
+       (chart-legends runner root work doc)
+       (chart-atomic runner root work doc)
        (chart-tie runner root work doc))))
 
 ;; Run measure.aln over one /bin/sh child, pinned to no CPU and given no warmups.
