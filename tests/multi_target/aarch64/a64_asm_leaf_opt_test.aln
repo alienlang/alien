@@ -1,0 +1,311 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir tests/multi_target
+;;; tests/multi_target/aarch64/a64_asm_leaf_opt_test.aln -- Regression suite for AArch64 assembler/immediate-encoding
+;;; and R5/leaf post-RA peephole optimizations:
+;;;   1) Targeted positive & negative MIR pins:
+;;;      - Multi-insn 64-bit constant reuse, delta movk, cross-reg mov-rr, and +-4095 add-i/sub-i derivation
+;;;      - cset + eor #1 condition inversion folding (with live-dest and al-cc negatives)
+;;;      - Known-constant cmp-i + cset/csel folding (with live-NZCV negative)
+;;;      - add-i12/sub-i12 CSE over add-i/sub-i consumers
+;;;      - Post-sp-rel [sp, #off] store->load & reload elimination + same-temp x16/x17 frame load pairing
+;;;        (pure-ALU gap and disjoint same-base frame-store gap), 4-insn TC->frame copy pairing,
+;;;        and >=4 consecutive [x28, #>=512] extra-arg store pairing (with live-x17, overlap & GC-fence negatives)
+;;;      - Multi-store movz 0 -> xzr folding (stp-off + stur-x) with exact CFG liveness
+;;;      - Exact-CFG orr-bm/orr-bm0 + bitop -> *-bm and (add-i|sub-i) + mem offset folding (with negatives)
+;;;   2) End-to-end pinned parity across x86-64 -O2 == AArch64 -O1 == AArch64 -O2 --verify-ir == AArch64 -Os
+;;;      == AArch64 GC64K under qemu-aarch64 (QEMU_AARCH64 / PATH discovery, fail-closed under ALIEN_NO_SKIP=1/CI=1/--no-skip,
+;;;      PASSED-WITH-SKIPS exit 0 in non-strict mode when optional QEMU/objdump is absent).
+;;;   3) Pinned AArch64 disassembly proof (GNU objdump decimal and llvm-objdump hex) + negative control.
+;;; Usage: [ALIEN=...] [COMPILER=...] [QEMU_AARCH64=...] ./tests/multi_target/aarch64/a64_asm_leaf_opt_test.aln [--no-skip]
+
+(import str :as s)
+(import sh :as sh)
+(import mt_test_helpers :only (disasm-fn-slice env-or find-a64-objdump find-qemu join-path no-skip-strict-mode-p))
+
+;; Fail immediately with diagnostic message when `ok` is false.
+(def- must ((ok bool) (msg str)) -> nil !try
+  (if ok nil (error (cat "FAIL: " msg))))
+
+;; True when `hay` contains `needle` (case-insensitive via lowercase normalization).
+(def- ci-has-p ((hay str) (needle str)) -> bool
+  (s/contains (string-downcase hay) (string-downcase needle)))
+
+;; Count non-overlapping occurrences of `needle` inside `hay` starting at `pos`.
+(def- ci-count-loop ((hay str) (needle str) (pos i64) (acc i64)) -> i64
+  (let ((i (string-find hay needle pos)))
+    (if (fx< i 0) acc (ci-count-loop hay needle (fx+ i (len needle)) (fx+ acc 1)))))
+
+;; Case-insensitive substring occurrence count (normalizes both GNU objdump and llvm-objdump output).
+(def- ci-count ((hay str) (needle str)) -> i64
+  (ci-count-loop (string-downcase hay) (string-downcase needle) 0 0))
+
+;; True when `--no-skip` was passed on the command line or `ALIEN_NO_SKIP`/`CI` strict mode is active.
+(def- strict-no-skip-p () -> bool (!io !fs-ro !exec)
+  (or (no-skip-strict-mode-p) (not (null (member "--no-skip" (cdr (sys-argv)))))))
+
+;; Run one compiler MIR helper `--call <fn> --args <sexp>` and return trimmed stdout.
+(def- comp-call ((comp str) (fn-name str) (args-sexp str)) -> str (!exec !try)
+  (let ((r (sh/exec-cmd (list comp "--call" fn-name "--args" args-sexp) "")))
+    (must (fx= (at r 0) 0) (cat "compiler --call " fn-name " failed: " (at r 2)))
+    (s/trim (at r 1))))
+
+;; Part 1A: Positive and negative MIR pins for 64-bit constant reuse, cset+eor, const cmp-i, and add-i12 CSE.
+(def- check-mir-pins-a ((comp str)) -> nil (!io !exec !try)
+  (let* (;; Multi-insn exact same-reg dedup & single-halfword delta movk
+         (k1 (comp-call comp "xa-be-a64-reuse-imm16"
+               "(((lbl \"f\") (movz 16 16707 0) (movk 16 16980 1) (cmp-r 5 16) (bcond \"eq\" \".L1\") (movz 16 16707 0) (movk 16 16980 1) (movz 16 16708 0) (movk 16 16980 1) (lbl \".L1\") (ret)))"))
+         ;; Cross-register exact copy -> mov-rr, and +-4095 delta -> add-i / sub-i
+         (k2 (comp-call comp "xa-be-a64-reuse-imm16"
+               "(((lbl \"f\") (movz 2 57664 0) (movk 2 507 1) (movz 3 57664 0) (movk 3 507 1) (movz 4 57672 0) (movk 4 507 1) (movz 5 57656 0) (movk 5 507 1) (ret)))"))
+         ;; Negatives: upper-32 mismatch blocks add-i/sub-i, clobbered reg blocks reuse, label resets state,
+         ;; movz 0 before rt_alloc and movz 1/2 near rt_alloc_clo (with earlier matching constants outside scan window) preserved
+         (k3 (comp-call comp "xa-be-a64-reuse-imm16"
+               "(((lbl \"f\") (movz 2 100 0) (movk 2 1 2) (movz 3 108 0) (movk 3 2 2) (add-i 2 2 1) (movz 2 100 0) (movk 2 1 2) (lbl \".L1\") (movz 2 100 0) (movk 2 1 2) (movz 0 16 0) (bl \"rt_alloc\") (movz 0 16 0) (bl \"rt_alloc\") (ret)))"))
+         (k4 (comp-call comp "xa-be-a64-reuse-imm16"
+               "(((lbl \"f\") (movz 1 3 0) (movz 2 2 0) (movz 3 100 0) (movk 3 1 1) (add-i 4 4 1) (add-i 4 4 1) (add-i 4 4 1) (add-i 4 4 1) (add-i 4 4 1) (movz 1 3 0) (movz 2 2 0) (adr-lbl 0 \".Lf\") (bl \"rt_alloc_clo\") (ret)))"))
+         ;; Exact +-4095 delta accepted, exact +-4096 delta rejected, low-32b halfword carry accepted, 32-to-33b wraparound rejected
+         (k5 (comp-call comp "xa-be-a64-reuse-imm16"
+               "(((lbl \"f\") (movz 2 4096 0) (movk 2 1 1) (movz 3 8191 0) (movk 3 1 1) (movz 4 1 0) (movk 4 1 1) (lbl \".L4096\") (movz 2 4096 0) (movk 2 1 1) (movz 5 8192 0) (movk 5 1 1) (movz 6 0 0) (movk 6 1 1) (movz 7 65535 0) (movk 7 1 1) (movz 8 7 0) (movk 8 2 1) (movz 9 65535 0) (movk 9 65535 1) (movz 10 0 0) (movk 10 1 2) (ret)))"))
+         ;; cset + eor #1 inversion positive & live-dest / non-1-mask negatives
+         (e1 (comp-call comp "xa-be-a64-peep-fold-cset-bitop"
+               "((cset 0 \"lt\") (eor-bm 0 0 0 0) ((cbz 0 \".L1\") (ret)) ())"))
+         (e2 (comp-call comp "xa-be-a64-peep-fold-cset-bitop"
+               "((cset 1 \"eq\") (eor-bm 2 1 0 0) ((mov-rr 0 1) (ret)) ())"))
+         (e3 (comp-call comp "xa-be-a64-peep-fold-cset-bitop"
+               "((cset 0 \"lt\") (eor-bm 0 0 0 1) ((ret)) ())"))
+         ;; Known-constant cmp-i + cset/csel folding positive & live-NZCV negative via peephole-core
+         (m1 (comp-call comp "xa-be-a64-peephole-core-sv-bp"
+               "(((lbl \"f\") (movz 16 0 0) (cmp-i 16 1) (cset 0 \"eq\") (movz 17 5 0) (cmp-i 17 5) (csel 1 2 3 \"eq\") (ret)) 0 () () () t ())"))
+         (m2 (comp-call comp "xa-be-a64-peephole-core-sv-bp"
+               "(((lbl \"f\") (movz 16 0 0) (cmp-i 16 1) (cset 0 \"eq\") (cset 1 \"ne\") (ret)) 0 () () () t ())"))
+         ;; add-i12 CSE over add-i consumer positive
+         (a1 (comp-call comp "xa-be-a64-peephole-core-sv-bp"
+               "(((lbl \"f\") (add-i12 0 23 17) (add-i 0 0 112) (add-i12 1 23 17) (add-i 1 1 168) (ret)) 0 () () () t ())")))
+    (must (and (fx= (ci-count k1 "(movz 16 16707 0)") 1)
+               (fx= (ci-count k1 "(movk 16 16980 1)") 1)
+               (or (s/contains k1 "(movk 16 16708 0)") (s/contains k1 "(add-i 16 16 1)")))
+      (cat "reuse-imm16 exact + delta-movk failed: " k1))
+    (must (and (s/contains k2 "(mov-rr 3 2)")
+               (or (s/contains k2 "(add-i 4 2 8)") (s/contains k2 "(add-i 4 3 8)"))
+               (or (s/contains k2 "(sub-i 5 2 8)") (s/contains k2 "(sub-i 5 3 8)") (s/contains k2 "(sub-i 5 4 16)")))
+      (cat "reuse-imm16 cross-reg mov-rr + add-i/sub-i failed: " k2))
+    (must (and (not (s/contains k3 "(add-i 3 2"))
+               (fx= (ci-count k3 "(movz 2 100 0)") 3)
+               (fx= (ci-count k3 "(movz 0 16 0)") 2))
+      (cat "reuse-imm16 negatives failed: " k3))
+    (must (and (fx= (ci-count k4 "(movz 1 3 0)") 2) (fx= (ci-count k4 "(movz 2 2 0)") 2))
+      (cat "reuse-imm16 rt_alloc_clo x1/x2 fence failed: " k4))
+    (must (and (s/contains k5 "(add-i 3 2 4095)") (s/contains k5 "(sub-i 4 2 4095)")
+               (not (s/contains k5 "(add-i 5 2")) (s/contains k5 "(movz 5 8192 0)") (s/contains k5 "(movk 5 1 1)")
+               (not (s/contains k5 "(sub-i 6 2")) (s/contains k5 "(movz 6 0 0)") (s/contains k5 "(movk 6 1 1)")
+               (s/contains k5 "(add-i 8 7 8)")
+               (not (s/contains k5 "(add-i 10 9")) (s/contains k5 "(movz 10 0 0)"))
+      (cat "reuse-imm16 +-4095/4096 and carry/wraparound boundaries failed: " k5))
+    (must (equal e1 "(cset 0 \"ge\")") (cat "cset + eor #1 positive failed: " e1))
+    (must (equal e2 "nil") (cat "cset + eor #1 live-dest negative failed: " e2))
+    (must (equal e3 "nil") (cat "cset + eor #3 non-1-mask negative failed: " e3))
+    (must (and (s/contains m1 "(movz 0 0 0)") (s/contains m1 "(mov-rr 1 2)") (not (s/contains m1 "(cset")) (not (s/contains m1 "(csel")))
+      (cat "const cmp-i + cset/csel positive failed: " m1))
+    (must (s/contains m2 "(cmp-i 16 1)") (cat "const cmp-i live-NZCV negative failed: " m2))
+    (must (and (fx= (ci-count a1 "(add-i12 ") 1) (s/contains a1 "(add-i 0 1 112)") (s/contains a1 "(add-i 1 1 168)"))
+      (cat "add-i12 CSE over add-i failed: " a1))
+    (print "[PASS] Part 1A: MIR pins (64b const reuse/delta, cset+eor, const cmp-i, add-i12 CSE)")))
+
+;; Part 1B: Positive and negative MIR pins for sp-rel fwd, x16/x17 pairing, TC512 stp, multi-store mov0, orr-bm, add-mem.
+(def- check-mir-pins-b ((comp str)) -> nil (!io !exec !try)
+  (let* (;; Post-sp-rel [sp, #off] store->load & reload elim (frame-only = t) + aliasing negative
+         (sp1 (comp-call comp "xa-be-a64-peep-opt-pair-ir"
+                "(((lbl \"f\") (str-x 16 31 16) (ldr-x 16 31 16) (cmp-r 0 16) (ret)) t)"))
+         (sp2 (comp-call comp "xa-be-a64-peep-opt-pair-ir"
+                "(((lbl \"f\") (str-x 16 31 16) (str-x 1 2 0) (ldr-x 16 31 16) (ret)) t)"))
+         (sp3 (comp-call comp "xa-be-a64-peep-opt-pair-ir"
+                "(((lbl \"f\") (str-x 16 31 16) (stur-x 1 29 -48) (ldr-x 16 31 16) (ret)) t)"))
+         ;; Same-temp x16 pure-ALU gap load pair + live-x17 negative + pair-offset endpoints (-512/-504 ok, -520/-512 rejected)
+         (xl1 (comp-call comp "xa-be-a64-peep-opt-pair-ir"
+                "(((lbl \"f\") (ldur-x 16 29 -96) (sub-r 0 0 16) (ldur-x 16 29 -104) (cmp-r 0 16) (ret)) nil)"))
+         (xl2 (comp-call comp "xa-be-a64-peep-opt-pair-ir"
+                "(((lbl \"f\") (ldur-x 16 29 -96) (sub-r 0 0 16) (ldur-x 16 29 -104) (add-r 0 0 17) (ret)) nil)"))
+         (xl3 (comp-call comp "xa-be-a64-peep-opt-pair-ir"
+                "(((lbl \"f\") (ldur-x 16 29 -504) (sub-r 0 0 16) (ldur-x 16 29 -512) (cmp-r 0 16) (ret)) nil)"))
+         (xl4 (comp-call comp "xa-be-a64-peep-opt-pair-ir"
+                "(((lbl \"f\") (ldur-x 16 29 -512) (sub-r 0 0 16) (ldur-x 16 29 -520) (cmp-r 0 16) (ret)) nil)"))
+         ;; Same-base disjoint frame-store gap x17 load pair + overlapping-slot negative
+         (xs1 (comp-call comp "xa-be-a64-peep-opt-pair-ir"
+                "(((lbl \"f\") (ldur-x 17 29 -104) (stp-off 17 2 29 -19) (ldur-x 17 29 -112) (add-r 0 0 17) (ret)) nil)"))
+         (xs2 (comp-call comp "xa-be-a64-peep-opt-pair-ir"
+                "(((lbl \"f\") (ldur-x 17 29 -104) (stp-off 17 2 29 -14) (ldur-x 17 29 -112) (add-r 0 0 17) (ret)) nil)"))
+         ;; 4-insn TC->frame copy pair + GC-header negative
+         (cp1 (comp-call comp "xa-be-a64-peep-opt-pair-ir"
+                "(((lbl \"f\") (ldur-x 16 28 56) (stur-x 16 29 -96) (ldur-x 16 28 64) (stur-x 16 29 -104) (ret)) nil)"))
+         (cp2 (comp-call comp "xa-be-a64-peep-opt-pair-ir"
+                "(((lbl \"f\") (ldur-x 16 28 56) (stur-x 16 29 -16) (ldur-x 16 28 64) (stur-x 16 29 -24) (ret)) nil)"))
+         ;; >=4 consecutive [x28, #512+8*k] extra-arg stores + <4 / x17-stored negatives
+         (tc1 (comp-call comp "xa-be-a64-peep-opt-pair-ir"
+                "(((lbl \"f\") (str-x 0 28 512) (str-x 1 28 520) (str-x 2 28 528) (str-x 3 28 536) (bl \"xfn_1\") (ret)) nil)"))
+         (tc4 (comp-call comp "xa-be-a64-peep-opt-pair-ir"
+                "(((lbl \"f\") (str-x 0 28 1024) (str-x 1 28 1032) (str-x 2 28 1040) (str-x 3 28 1048) (bl \"xfn_1\") (ret)) nil)"))
+         (tc2 (comp-call comp "xa-be-a64-peep-opt-pair-ir"
+                "(((lbl \"f\") (str-x 0 28 512) (str-x 1 28 520) (str-x 2 28 528) (bl \"xfn_1\") (ret)) nil)"))
+         (tc3 (comp-call comp "xa-be-a64-peep-opt-pair-ir"
+                "(((lbl \"f\") (str-x 0 28 512) (str-x 17 28 520) (str-x 2 28 528) (str-x 3 28 536) (bl \"xfn_1\") (ret)) nil)"))
+         ;; Multi-store movz 0 -> xzr + exact-CFG orr-bm + (add-i|sub-i)+mem positives, negatives, and taken-successor liveness
+         (po1 (comp-call comp "xa-be-a64-peep-post"
+                "(((lbl \"f\") (movz 16 0 0) (stp-off 16 16 29 -16) (stur-x 16 29 -136) (orr-bm 9 31 0 51) (and-r 0 0 9) (sub-i 10 1 6) (ldur-x 2 10 16) (add-i 11 3 18) (stur-w 2 11 0) (ret)))"))
+         (po2 (comp-call comp "xa-be-a64-peep-post"
+                "(((lbl \"f\") (movz 1 0 0) (stp-off 1 1 29 -16) (orr-bm0 9 31 0 0) (eor-r 2 0 9) (sub-i 10 3 6) (stur-x 10 10 0) (add-i 0 1 2) (ret)))"))
+         (po3 (comp-call comp "xa-be-a64-peep-post"
+                "(((lbl \"f\") (movz 16 0 0) (stp-off 16 16 29 -16) (bcond \"eq\" \".Lt\") (ret) (lbl \".Lt\") (add-r 0 0 16) (ret)))")))
+    (must (not (s/contains sp1 "(ldr-x 16 31 16)")) (cat "post-sp-rel redundant ldr elim failed: " sp1))
+    (must (s/contains sp2 "(ldr-x 16 31 16)") (cat "post-sp-rel aliasing store negative failed: " sp2))
+    (must (s/contains sp3 "(ldr-x 16 31 16)") (cat "post-sp-rel sp/x29 cross-base negative failed: " sp3))
+    (must (and (s/contains xl1 "(ldp-off 16 17 29 -13)") (s/contains xl1 "(sub-r 0 0 17)"))
+      (cat "same-temp x16 pure-ALU load pair failed: " xl1))
+    (must (not (s/contains xl2 "(ldp-off")) (cat "same-temp x16 live-x17 negative failed: " xl2))
+    (must (s/contains xl3 "(ldp-off 16 17 29 -64)") (cat "same-temp x16 -512 endpoint failed: " xl3))
+    (must (not (s/contains xl4 "(ldp-off")) (cat "same-temp x16 -520 out-of-range negative failed: " xl4))
+    (must (and (s/contains xs1 "(ldp-off 17 16 29 -14)") (s/contains xs1 "(stp-off 16 2 29 -19)"))
+      (cat "same-temp x17 disjoint frame-store pair failed: " xs1))
+    (must (not (s/contains xs2 "(ldp-off")) (cat "same-temp x17 overlapping store negative failed: " xs2))
+    (must (and (s/contains cp1 "(ldp-off 17 16 28 7)") (s/contains cp1 "(stp-off 16 17 29 -13)"))
+      (cat "4-insn TC->frame copy pair failed: " cp1))
+    (must (not (s/contains cp2 "(stp-off")) (cat "4-insn TC->frame GC-header negative failed: " cp2))
+    (must (and (s/contains tc1 "(add-i 17 28 512)") (s/contains tc1 "(stp-off 0 1 17 0)") (s/contains tc1 "(stp-off 2 3 17 2)"))
+      (cat "TC512 >=4 extra-arg store pair failed: " tc1))
+    (must (and (s/contains tc4 "(add-i 17 28 1024)") (s/contains tc4 "(stp-off 0 1 17 0)") (s/contains tc4 "(stp-off 2 3 17 2)"))
+      (cat "TC512 base=1024 extra-arg store pair failed: " tc4))
+    (must (not (s/contains tc2 "(stp-off")) (cat "TC512 <4 stores negative failed: " tc2))
+    (must (not (s/contains tc3 "(stp-off")) (cat "TC512 x17-stored negative failed: " tc3))
+    (must (and (not (s/contains po1 "(movz 16 0 0)")) (s/contains po1 "(stp-off 31 31 29 -16)")
+               (s/contains po1 "(stur-x 31 29 -136)") (s/contains po1 "(and-bm 0 0 0 51)")
+               (s/contains po1 "(ldur-x 2 1 10)") (s/contains po1 "(stur-w 2 3 18)"))
+      (cat "peep-post mov0/orr-bm/add-mem positives failed: " po1))
+    (must (and (s/contains po2 "(movz 1 0 0)") (not (s/contains po2 "(eor-bm0")) (s/contains po2 "(stur-x 10 10 0)"))
+      (cat "peep-post mov0/orr-bm0/add-mem negatives failed: " po2))
+    (must (s/contains po3 "(movz 16 0 0)") (cat "peep-post taken-successor live-x16 negative failed: " po3))
+    (print "[PASS] Part 1B: MIR pins (sp-rel fwd, x16/x17 pair, TC->frame copy, TC512 stp, mov0/orr-bm/add-mem)")))
+
+;; End-to-end Alien test corpus exercising all assembler & R5/leaf optimizations with pinned parity.
+(def- e2e-fixture-src () -> str
+  (cat ";; 13-arg function forcing >=5 TC extra-arg [x28, #512+8*k] stores and deep frame spill slots.\n"
+       "(def wide13 ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64) (a6 i64)\n"
+       "             (a7 i64) (a8 i64) (a9 i64) (a10 i64) (a11 i64) (a12 i64)) -> i64\n"
+       "  (if (fx<= a0 0)\n"
+       "    (fx+ (fx* a1 5) (fx+ (fx* a2 7) (fx+ (fx* a3 11) (fx+ (fx* a4 13)\n"
+       "      (fx+ (fx* a5 17) (fx+ (fx* a6 19) (fx+ (fx* a7 23) (fx+ (fx* a8 29)\n"
+       "        (fx+ (fx* a9 31) (fx+ (fx* a10 37) (fx+ (fx* a11 41) (fx* a12 43))))))))))))\n"
+       "    (fx+ a0 (wide13 (fx- a0 1) a2 a3 a4 a5 a6 a7 a8 a9 a10 a11 a12 a1))))\n\n"
+       ";; Exercise close 64-bit constants (delta movk / +-4095 add-i/sub-i), 52-bit bitmask, and inverted cset.\n"
+       "(def const-mask-loop ((n i64) (i i64) (acc i64)) -> i64\n"
+       "  (if (fx>= i n)\n"
+       "    acc\n"
+       "    (let* ((k0 (if (fx= (fxand i 3) 0) 33284416 (if (fx= (fxand i 3) 1) 33284424 (if (fx= (fxand i 3) 2) 33284432 33284416))))\n"
+       "           (k1 (if (not (fx< (fxand i 7) 4)) 1112817987 1112817988))\n"
+       "           (v (fxand (fx+ (fx* acc 33) (fxxor k0 k1)) 4503599627370495))\n"
+       "           (b (if (not (fx< v 1000000)) 19 37)))\n"
+       "      (const-mask-loop n (fx+ i 1) (fxand (fx+ v b) 1073741823)))))\n\n"
+       ";; Exercise wide13 call sites, vector offset loads/stores, and deep frame spill pressure.\n"
+       "(def wide-spill-loop ((iv i64-vec) (i i64) (n i64) (acc i64)) -> i64\n"
+       "  (if (fx>= i n)\n"
+       "    acc\n"
+       "    (let* ((v0 (i64-vec-ref iv 0))\n"
+       "           (v1 (i64-vec-ref iv 1))\n"
+       "           (v2 (i64-vec-ref iv 2))\n"
+       "           (v3 (i64-vec-ref iv 3))\n"
+       "           (s (wide13 v0 v1 v2 v3 (fx+ i 1) (fx+ i 2) (fx+ i 3) (fx+ i 4) (fx+ i 5) (fx+ i 6) (fx+ i 7) (fx+ i 8) (fx+ i 9))))\n"
+       "      (wide-spill-loop iv (fx+ i 1) n (fxand (fx+ (fx* acc 17) s) 536870911)))))\n\n"
+       "(def main () -> list\n"
+       "  (let* ((iv (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-set (i64-vec-make 4 0) 0 11) 1 23) 2 37) 3 53))\n"
+       "         (r1 (const-mask-loop 64 0 17))\n"
+       "         (r2 (wide-spill-loop iv 0 24 5)))\n"
+       "    (list r1 r2)))\n"))
+
+;; Negative control fixture: triggers an out-of-bounds vector access trap.
+(def- neg-trap-src () -> str
+  (cat "(def main () -> i64 (i64-vec-ref (i64-vec-make 2 9) 5))\n"))
+
+;; Compile `argv` and fail with stderr detail on non-zero exit.
+(def- must-build ((label str) (argv (list str))) -> nil (!exec !try)
+  (let ((r (sh/exec-cmd argv "")))
+    (must (fx= (at r 0) 0) (cat label " failed (" (str (at r 0)) "): " (at r 1) " " (at r 2)))))
+
+;; Run compiled binary (optionally under `qemu`) and verify exit code 0 + exact stdout match.
+(def- run-parity ((label str) (cmd (list str)) (want str)) -> nil (!io !exec !try)
+  (let ((r (sh/exec-cmd cmd "")))
+    (must (fx= (at r 0) 0) (cat label " exited non-zero (" (str (at r 0)) "): " (at r 2)))
+    (let ((got (s/trim (at r 1))))
+      (must (equal got want) (cat label " mismatch: got=" got " want=" want))
+      (print (cat "[PASS] " label ": " got)))))
+
+;; Return disassembly slice for unboxed worker `<name.lambda0>` when present, else `<name>`.
+(def- disasm-fn-or-worker ((dtxt str) (name str)) -> str
+  (let ((w (disasm-fn-slice dtxt (cat name ".lambda0"))))
+    (if (fx> (len w) 0) w (disasm-fn-slice dtxt name))))
+
+;; Entry point running MIR pins, 5-mode E2E parity, GNU/LLVM disasm pins, and negative trap control.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((alien (env-or "ALIEN" "build/alien"))
+         (comp (env-or "COMPILER" "build/alien-compiler"))
+         (qemu (find-qemu))
+         (objd (find-a64-objdump))
+         (strict (strict-no-skip-p)))
+    (check-mir-pins-a comp)
+    (check-mir-pins-b comp)
+    (if (null qemu)
+      (if strict
+        (error "FAIL: qemu-aarch64 not found (set QEMU_AARCH64 or PATH; strict mode forbids skipping)")
+        (progn
+          (print "[SKIP] a64_asm_leaf_opt_test E2E QEMU checks: qemu-aarch64 not found")
+          (print "PASSED-WITH-SKIPS: a64_asm_leaf_opt_test")
+          0))
+      (sh/with-temp-dir "a64-asm-leaf-opt"
+        (lambda (dir)
+          (let* ((src (join-path dir "asm_leaf_opt_e2e.aln"))
+                 (nsrc (join-path dir "asm_leaf_opt_neg.aln"))
+                 (bx64 (join-path dir "e2e_x64_o2"))
+                 (ba1 (join-path dir "e2e_a64_o1"))
+                 (ba2 (join-path dir "e2e_a64_o2"))
+                 (bas (join-path dir "e2e_a64_os"))
+                 (bneg (join-path dir "neg_a64_o2")))
+            (write-file src (e2e-fixture-src))
+            (write-file nsrc (neg-trap-src))
+            (must-build "build x86-64 -O2" (list alien "-O2" "--file" src "--bin" bx64))
+            (must-build "build aarch64 -O1" (list alien "--target" "aarch64-linux" "-O1" "--file" src "--bin" ba1))
+            (must-build "build aarch64 -O2 --verify-ir" (list alien "--target" "aarch64-linux" "-O2" "-g" "--verify-ir" "--file" src "--bin" ba2))
+            (must-build "build aarch64 -Os" (list alien "--target" "aarch64-linux" "-Os" "--file" src "--bin" bas))
+            (must-build "build negative trap aarch64 -O2" (list alien "--target" "aarch64-linux" "-O2" "--file" nsrc "--bin" bneg))
+            (let* ((pinned "(176594225 267184489)"))
+              (run-parity "x86-64 -O2 pinned checksum" (list bx64 "--call" "main") pinned)
+              (run-parity "AArch64 -O1 == x86-64 -O2" (list qemu ba1 "--call" "main") pinned)
+              (run-parity "AArch64 -O2 --verify-ir == x86-64 -O2" (list qemu ba2 "--call" "main") pinned)
+              (run-parity "AArch64 -Os == x86-64 -O2" (list qemu bas "--call" "main") pinned)
+              (run-parity "AArch64 GC64K == x86-64 -O2" (list qemu ba2 "--gc-size" "65536" "--call" "main") pinned))
+            ;; Part 3: Pinned AArch64 disassembly proof (supports both GNU objdump decimal and llvm-objdump hex)
+            (let ((skipped-disasm
+                    (if (equal objd "")
+                      (if strict
+                        (error "FAIL: AArch64 objdump/llvm-objdump not found (strict mode)")
+                        (progn (print "[SKIP] AArch64 disassembly checks: objdump/llvm-objdump not found") t))
+                      (let* ((dr (sh/exec-cmd (list objd "-d" ba2) ""))
+                             (dtxt (at dr 1))
+                             (d-wide (disasm-fn-or-worker dtxt "wide-spill-loop"))
+                             (d-cm (disasm-fn-or-worker dtxt "const-mask-loop")))
+                        (must (fx= (at dr 0) 0) (cat "objdump -d failed: " (at dr 2)))
+                        (must (and (fx> (len d-wide) 0)
+                                   (or (ci-has-p d-wide "#0x200") (ci-has-p d-wide "#512"))
+                                   (ci-has-p d-wide "stp") (ci-has-p d-wide "[x17"))
+                          (cat "wide-spill-loop missing TC512 add+stp [x17]:\n" d-wide))
+                        (must (and (fx> (len d-cm) 0)
+                                   (or (ci-has-p d-cm "sub\tx17, x16, #0x10") (ci-has-p d-cm "sub x17, x16, #16") (ci-has-p d-cm "sub\tx17, x16, #16"))
+                                   (or (ci-has-p d-cm "sub\tx17, x16, #0x8") (ci-has-p d-cm "sub x17, x16, #8") (ci-has-p d-cm "sub\tx17, x16, #8"))
+                                   (or (ci-has-p d-cm "movk\tx16, #0xe148") (ci-has-p d-cm "movk x16, #57672") (ci-has-p d-cm "movk\tx16, #57672")))
+                          (cat "const-mask-loop missing delta sub/movk:\n" d-cm))
+                        (print "[PASS] Part 3: Pinned AArch64 disasm (TC512 add+stp [x17], delta sub x17/movk x16)")
+                        nil))))
+              ;; Part 4: Negative control exiting non-zero cleanly under qemu-aarch64
+              (let ((nr (sh/exec-cmd (list qemu bneg "--call" "main") "")))
+                (must (and (not (fx= (at nr 0) 0)) (fx< (at nr 0) 128))
+                  (cat "negative OOB trap expected non-zero non-signal exit, got rc=" (str (at nr 0))))
+                (print (cat "[PASS] Part 4: Negative control OOB trap exited cleanly non-zero (rc=" (str (at nr 0)) ")")))
+              (if skipped-disasm
+                (print "PASSED-WITH-SKIPS: a64_asm_leaf_opt_test")
+                (print "PASS: a64_asm_leaf_opt_test"))
+              0)))))))
