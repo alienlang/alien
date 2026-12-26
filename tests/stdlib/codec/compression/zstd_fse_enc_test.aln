@@ -1,0 +1,1074 @@
+;;; Comprehensive RFC 8878 test suite for lib/compress/zstd_fse_enc.aln (runs with --caps none).
+;;; Verifies 110+ Zstd frames covering all 64 mode combinations, multi-block Repeat chains,
+;;; fse-enc-reset! on raw/RLE fallback, -1 low-probability counts in all 3 streams, 0..43,690 sequences,
+;;; offsets up to 2^31 - 1, 88-bit wide-spill sequences, bit-exact packed/unpacked/lim parity,
+;;; table-state regressions for overflow, failed prepares, stray writes and finishes that never
+;;; wrote a block, single-evaluation emit macros, count and value domains,
+;;; a zero-allocation probe, and oracle frames for live libzstd (zstd -dc) verification.
+(import compress.zstd_fse_enc :as fe)
+(import zstd :as z)
+(import zstd_fse :as zf)
+(import result :as res)
+(import crypto :as cr)
+
+;; Fails immediately with diagnostic message when cond is false.
+(def- check ((ok bool) (msg str)) -> bool
+  (if ok t (error (cat "zstd_fse_enc_test FAIL: " msg))))
+
+;; Builds a deterministic literal byte string of length n using byte pattern (seed + i * 17) & 127.
+(def- make-lits-loop ((i i64) (n i64) (seed i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (make-lits-loop (fx+ i 1) n seed (strbuf-push-byte! sb (fx+ 33 (fxand (fx+ seed (fx* i 17)) 93))))))
+
+;; Allocates a deterministic printable literal buffer of length n.
+(def- make-lits ((n i64) (seed i64)) -> str (make-lits-loop 0 n seed (strbuf-new (if (fx> n 0) n 1))))
+
+;; Simulates one RFC 8878 match copy of length ml at distance dist onto dst[o..).
+(def- sim-copy! ((dst !u8-vec) (o i64) (dist i64) (ml i64)) -> !u8-vec
+  (if (fx<= ml 0) dst
+    (sim-copy! (u8-vec-set dst o (u8-vec-ref dst (fx- o dist))) (fx+ o 1) dist (fx- ml 1))))
+
+;; Copies n literal bytes from lits[lp..) into dst[o..).
+(def- sim-lits! ((dst !u8-vec) (o i64) (lits str) (lp i64) (n i64)) -> !u8-vec
+  (if (fx<= n 0) dst
+    (sim-lits! (u8-vec-set dst o (byte lits lp)) (fx+ o 1) lits (fx+ lp 1) (fx- n 1))))
+
+;; Simulates RFC 8878 sequence execution for (lls, ofs, mls) + lits starting at dst[o..), updating reps.
+(def- sim-seqs-loop! ((lits str) (lp i64) (lls &i32-vec) (ofs &i32-vec) (mls &i32-vec)
+                      (i i64) (nseq i64) (r1 i64) (r2 i64) (r3 i64)
+                      (dst !u8-vec) (o i64)) -> (values u8-vec i64 i64 i64 i64)
+  (if (fx>= i nseq)
+    (let* ((rem (fx- (len lits) lp))
+           ((d1 !u8-vec) (sim-lits! dst o lits lp rem)))
+      (values d1 (fx+ o rem) r1 r2 r3))
+    (let* ((ll (i32-vec-ref lls i)) (ov (i32-vec-ref ofs i)) (ml (i32-vec-ref mls i))
+           ((d1 !u8-vec) (sim-lits! dst o lits lp ll))
+           (o1 (fx+ o ll))
+           (dist (cond
+                   ((fx> ov 3) (fx- ov 3))
+                   ((fx> ll 0) (cond ((fx= ov 1) r1) ((fx= ov 2) r2) (t r3)))
+                   ((fx= ov 1) r2)
+                   ((fx= ov 2) r3)
+                   (t (fx- r1 1))))
+           (nr1 dist)
+           (nr2 (if (and (fx> ll 0) (fx= ov 1)) r2 r1))
+           (nr3 (if (or (and (fx> ll 0) (fx<= ov 2)) (and (fx= ll 0) (fx= ov 1))) r3 r2))
+           ((d2 !u8-vec) (sim-copy! d1 o1 dist ml)))
+      (sim-seqs-loop! lits (fx+ lp ll) lls ofs mls (fx+ i 1) nseq nr1 nr2 nr3 d2 (fx+ o1 ml)))))
+
+;; Pushes a 3-byte RFC 8878 block header (last | kind<<1 | size<<3) into sb.
+(def- push-blk-hdr! ((sb !strbuf) (last i64) (kind i64) (sz i64)) -> !strbuf
+  (let ((w (fxor last (fxor (fxshl kind 1) (fxshl sz 3)))))
+    (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb (fxand w 255)) (fxand (fxshr w 8) 255)) (fxshr w 16))))
+
+;; Pushes a raw literals section header + bytes into sb.
+(def- push-raw-lits! ((sb !strbuf) (lits str)) -> !strbuf
+  (let* ((k (len lits))
+         ((s1 !strbuf)
+          (cond
+            ((fx< k 32) (strbuf-push-byte! sb (fxshl k 3)))
+            ((fx< k 4096)
+             (let ((h (fxor 4 (fxshl k 4)))) (strbuf-push-byte! (strbuf-push-byte! sb (fxand h 255)) (fxshr h 8))))
+            (t (let ((h (fxor 12 (fxshl k 4))))
+                 (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb (fxand h 255)) (fxand (fxshr h 8) 255)) (fxshr h 16)))))))
+    (strbuf-push-str! s1 lits)))
+
+;; Copies v[0..n) into a fresh string without consuming borrowed v.
+(def- copy-u8-str ((v &u8-vec) (n i64)) -> str
+  (if (fx<= n 0) "" (bytes-from-tvec (u8-vec-copy (u8-vec-make n 0) 0 v 0 n) 0 n)))
+
+;; Wraps raw literals + encoded sequence section slice into one RFC 8878 compressed block string.
+(def- make-comp-block ((lits str) (seq-buf &u8-vec) (seq-len i64) (last i64)) -> str
+  (let* ((k (len lits))
+         (lhs (cond ((fx< k 32) 1) ((fx< k 4096) 2) (t 3)))
+         (bsz (fx+ (fx+ lhs k) seq-len))
+         ((sb0 !strbuf) (push-blk-hdr! (strbuf-new (fx+ bsz 4)) last 2 bsz))
+         ((sb1 !strbuf) (push-raw-lits! sb0 lits)))
+    (strbuf-to-str (strbuf-push-str! sb1 (copy-u8-str seq-buf seq-len)))))
+
+;; Wraps one or more block strings into a valid RFC 8878 frame with window descriptor wd and XXH64 checksum.
+(def- wrap-frame ((blocks str) (plain str) (wd i64)) -> str
+  (let* ((chk (bytes-xxh64-low plain 0 (len plain) 0))
+         ((sb0 !strbuf) (strbuf-push-u32! (strbuf-new (fx+ (len blocks) 16)) 4247762216))
+         ((sb1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! sb0 4) wd))
+         ((sb2 !strbuf) (strbuf-push-str! sb1 blocks)))
+    (strbuf-to-str (strbuf-push-u32! sb2 chk))))
+
+;; Verifies a Zstd frame decodes bit-exact to plain via lib/zstd.aln (with configurable window cap).
+(def- verify-frame ((label str) (frame str) (plain str) (wcap i64)) -> bool
+  (match (z/decompress-limits frame 67108864 wcap)
+    ((res/Ok got)
+     (if (equal got plain) t
+       (error (cat label ": decoded mismatch (got len=" (str (len got)) " want len=" (str (len plain)) ")"))))
+    ((res/Err e) (error (cat label ": z/decompress failed: " e)))))
+
+;; Populates (lls, ofs, mls) for one mode-combination block where each lane is either constant (rle?) or varied.
+(def- fill-combo-seqs! ((lls !i32-vec) (ofs !i32-vec) (mls !i32-vec) (i i64) (n i64)
+                        (ll-rle? bool) (of-rle? bool) (ml-rle? bool) (seed i64)) -> (values i32-vec i32-vec i32-vec i64)
+  (if (fx>= i n)
+    (values lls ofs mls 0)
+    (let* ((ll (if ll-rle? 4 (vec-ref #(2 3 4 5 16 17 24 0) (fxand (fx+ i seed) 7))))
+           (ov (if of-rle? (fx+ 4 (fxand i 1))
+                 (vec-ref #(4 5 6 7 8 12 16 20) (fxand (fx+ (fx* i 3) seed) 7))))
+           (ml (if ml-rle? (fx+ 35 (fxand i 1))
+                 (vec-ref #(3 4 5 6 8 12 35 40) (fxand (fx+ (fx* i 5) seed) 7)))))
+      (fill-combo-seqs! (i32-vec-set lls i ll) (i32-vec-set ofs i ov) (i32-vec-set mls i ml)
+                        (fx+ i 1) n ll-rle? of-rle? ml-rle? seed))))
+
+;; Builds one verified frame for a specific (ll-m, of-m, ml-m) combination in 0..3 (with priming block if any mode=3).
+(def- build-one-combo ((ll-m i64) (of-m i64) (ml-m i64)) -> (pair str str)
+  (let* ((need-prime? (or (fx= ll-m 3) (fx= of-m 3) (fx= ml-m 3)))
+         (n 48)
+         (ll-rle? (fx= ll-m 1)) (of-rle? (fx= of-m 1)) (ml-rle? (fx= ml-m 1))
+         (prime-ll-m (cond ((fx= ll-m 3) (if (fx= (fxand (fx+ of-m ml-m) 1) 0) 2 0)) (t 0)))
+         (prime-of-m (cond ((fx= of-m 3) (if (fx= (fxand (fx+ ll-m ml-m) 1) 0) 2 0)) (t 0)))
+         (prime-ml-m (cond ((fx= ml-m 3) (if (fx= (fxand (fx+ ll-m of-m) 1) 0) 2 0)) (t 0)))
+         (lits0 (make-lits 1024 (fx+ 11 (fx+ ll-m (fx* of-m 4)))))
+         (lits1 (make-lits 1024 (fx+ 73 (fx+ ml-m (fx* ll-m 4))))))
+    (bind ((lls0 i32-vec) (ofs0 i32-vec) (mls0 i32-vec) (_0 i64))
+          (fill-combo-seqs! (i32-vec-make n 0) (i32-vec-make n 0) (i32-vec-make n 0) 0 n nil nil nil 0)
+      (bind ((lls1 i32-vec) (ofs1 i32-vec) (mls1 i32-vec) (_1 i64))
+            (fill-combo-seqs! (i32-vec-make n 0) (i32-vec-make n 0) (i32-vec-make n 0) 0 n ll-rle? of-rle? ml-rle? 2)
+        ;; Ensure first sequence of Block 0 has ll >= 24 so all offsets up to 20 are in-bounds!
+        (let* ((lls0a (i32-vec-set (u8-to-i32-copy lls0) 0 24))
+               (lls1a (if ll-rle? lls1 (i32-vec-set (u8-to-i32-copy lls1) 0 24)))
+               (ofs1a (if (and (not need-prime?) ll-rle?) (i32-vec-set (u8-to-i32-copy ofs1) 0 4) ofs1))
+               (want-mb (fxor (fxshl ll-m 6) (fxor (fxshl of-m 4) (fxshl ml-m 2))))
+               ((ws0 (!i32-vec 4096)) (fe/make-fse-enc-ws))
+               ((out0 !u8-vec) (u8-vec-make 16384 0)))
+          (if need-prime?
+            (fe/fse-enc-emit-modes! (ws0 lls0a ofs0 mls0 n prime-ll-m prime-of-m prime-ml-m 0 0 0 out0 0 16000)
+                                    (ws1 out1 pos1)
+              (let ((blk1 (make-comp-block lits0 out1 pos1 0)))
+                (check (fx> pos1 0) "combo prime emit")
+                (fe/fse-enc-emit-modes! (ws1 lls1a ofs1a mls1 n ll-m of-m ml-m 0 0 0 out1 0 16000)
+                                        (ws2 out2 pos2)
+                  (check (and (fx> pos2 0) (fx= (fe/fse-enc-last-mode-byte ws2) want-mb))
+                         (cat "combo mode byte " (str ll-m) "/" (str of-m) "/" (str ml-m)))
+                  (let ((blk2 (make-comp-block lits1 out2 pos2 1)))
+                    (bind ((d1 u8-vec) (o1 i64) (r1 i64) (r2 i64) (r3 i64))
+                          (sim-seqs-loop! lits0 0 lls0a ofs0 mls0 0 n 1 4 8 (u8-vec-make 65536 0) 0)
+                      (bind ((d2 u8-vec) (o2 i64) (_a i64) (_b i64) (_c i64))
+                            (sim-seqs-loop! lits1 0 lls1a ofs1a mls1 0 n r1 r2 r3 (u8-vec-copy (u8-vec-make 65536 0) 0 d1 0 o1) o1)
+                        (let* ((plain (bytes-from-tvec d2 0 o2))
+                               (fr (wrap-frame (cat blk1 blk2) plain 80)))
+                          (verify-frame (cat "combo-" (str ll-m) "-" (str of-m) "-" (str ml-m)) fr plain 8388608)
+                          (cons fr plain))))))))
+            (fe/fse-enc-emit-modes! (ws0 lls1a ofs1a mls1 n ll-m of-m ml-m 0 0 0 out0 0 16000)
+                                    (ws1 out1 pos1)
+              (check (and (fx> pos1 0) (fx= (fe/fse-enc-last-mode-byte ws1) want-mb))
+                     (cat "combo single mode byte " (str ll-m) "/" (str of-m) "/" (str ml-m)))
+              (let ((blk (make-comp-block lits1 out1 pos1 1)))
+                (bind ((d1 u8-vec) (o1 i64) (_a i64) (_b i64) (_c i64))
+                      (sim-seqs-loop! lits1 0 lls1a ofs1a mls1 0 n 1 4 8 (u8-vec-make 65536 0) 0)
+                  (let* ((plain (bytes-from-tvec d1 0 o1))
+                         (fr (wrap-frame blk plain 80)))
+                    (verify-frame (cat "combo-" (str ll-m) "-" (str of-m) "-" (str ml-m)) fr plain 8388608)
+                    (cons fr plain)))))))))))
+
+;; Clones an i32-vec into a fresh unique !i32-vec for safe test mutation.
+(def- u8-to-i32-copy-loop ((src &i32-vec) (dst !i32-vec) (i i64) (n i64)) -> !i32-vec
+  (if (fx>= i n) dst (u8-to-i32-copy-loop src (i32-vec-set dst i (i32-vec-ref src i)) (fx+ i 1) n)))
+
+;; Clones an i32-vec into a fresh !i32-vec.
+(def- u8-to-i32-copy ((src &i32-vec)) -> !i32-vec
+  (let ((n (i32-vec-len src))) (u8-to-i32-copy-loop src (i32-vec-make n 0) 0 n)))
+
+;; Generates and verifies all 64 (ll-m, of-m, ml-m) mode combinations, prepending (frame . plain) pairs to acc.
+(def- test-all-64-combos ((idx i64) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (fx>= idx 64) acc
+    (let* ((ll-m (fxshr idx 4)) (of-m (fxand (fxshr idx 2) 3)) (ml-m (fxand idx 3))
+           (pr (build-one-combo ll-m of-m ml-m)))
+      (test-all-64-combos (fx+ idx 1) (cons pr acc)))))
+
+;; Builds Frame A: 5-block Custom -> Repeat -> Repeat -> Repeat -> Repeat chain.
+(def- build-repeat-chain-5 ((llsa &i32-vec) (ofs &i32-vec) (mls &i32-vec) (n i64) (lits str)) -> (pair str str)
+  (let (((ws (!i32-vec 4096)) (fe/make-fse-enc-ws)) ((out !u8-vec) (u8-vec-make 16384 0)))
+    (fe/fse-enc-emit-modes! (ws llsa ofs mls n 2 2 2 6 6 6 out 0 16000) (w1 o1 p1)
+      (let ((b1 (make-comp-block lits o1 p1 0)))
+        (fe/fse-enc-emit-modes! (w1 llsa ofs mls n 3 3 3 0 0 0 o1 0 16000) (w2 o2 p2)
+          (check (fx= (fe/fse-enc-last-mode-byte w2) 252) "chain b2 repeat")
+          (let ((b2 (make-comp-block lits o2 p2 0)))
+            (fe/fse-enc-emit-modes! (w2 llsa ofs mls n 3 3 3 0 0 0 o2 0 16000) (w3 o3 p3)
+              (let ((b3 (make-comp-block lits o3 p3 0)))
+                (fe/fse-enc-emit-modes! (w3 llsa ofs mls n 3 3 3 0 0 0 o3 0 16000) (w4 o4 p4)
+                  (let ((b4 (make-comp-block lits o4 p4 0)))
+                    (fe/fse-enc-emit-modes! (w4 llsa ofs mls n 3 3 3 0 0 0 o4 0 16000) (w5 o5 p5)
+                      (let ((b5 (make-comp-block lits o5 p5 1)))
+                        (bind ((d1 u8-vec) (c1 i64) (r1 i64) (r2 i64) (r3 i64))
+                              (sim-seqs-loop! lits 0 llsa ofs mls 0 n 1 4 8 (u8-vec-make 65536 0) 0)
+                          (bind ((d2 u8-vec) (c2 i64) (r1b i64) (r2b i64) (r3b i64))
+                                (sim-seqs-loop! lits 0 llsa ofs mls 0 n r1 r2 r3 (u8-vec-copy (u8-vec-make 65536 0) 0 d1 0 c1) c1)
+                            (bind ((d3 u8-vec) (c3 i64) (r1c i64) (r2c i64) (r3c i64))
+                                  (sim-seqs-loop! lits 0 llsa ofs mls 0 n r1b r2b r3b (u8-vec-copy (u8-vec-make 65536 0) 0 d2 0 c2) c2)
+                              (bind ((d4 u8-vec) (c4 i64) (r1d i64) (r2d i64) (r3d i64))
+                                    (sim-seqs-loop! lits 0 llsa ofs mls 0 n r1c r2c r3c (u8-vec-copy (u8-vec-make 65536 0) 0 d3 0 c3) c3)
+                                (bind ((d5 u8-vec) (c5 i64) (_x i64) (_y i64) (_z i64))
+                                      (sim-seqs-loop! lits 0 llsa ofs mls 0 n r1d r2d r3d (u8-vec-copy (u8-vec-make 65536 0) 0 d4 0 c4) c4)
+                                  (let* ((pl (bytes-from-tvec d5 0 c5))
+                                         (fr (wrap-frame (cat b1 (cat b2 (cat b3 (cat b4 b5)))) pl 80)))
+                                    (verify-frame "repeat-chain-5" fr pl 8388608)
+                                    (cons fr pl)))))))))))))))))))
+
+;; Builds Frame B: Compressed -> Raw fallback + fse-enc-reset! -> Reject Repeat -> Fast Predef -> Fast Repeat.
+(def- build-reset-raw-fallback ((llsa &i32-vec) (ofs &i32-vec) (mls &i32-vec) (n i64) (lits str)) -> (pair str str)
+  (let (((ws (!i32-vec 4096)) (fe/make-fse-enc-ws)) ((out !u8-vec) (u8-vec-make 16384 0)))
+    (fe/fse-enc-emit! (ws llsa ofs mls n 3 out 0 16000) (w1 o1 p1)
+      (let* ((b1 (make-comp-block lits o1 p1 0))
+             (raw-pay "RAW_FALLBACK_BLOCK_PAYLOAD_12345")
+             (b2 (strbuf-to-str (strbuf-push-str! (push-blk-hdr! (strbuf-new 64) 0 0 (len raw-pay)) raw-pay)))
+             ((w-rst (!i32-vec 4096)) (fe/fse-enc-reset! w1))
+             ((w-bad (!i32-vec 4096)) (fe/fse-enc-prepare-modes! w-rst llsa ofs mls n 3 3 3 0 0 0)))
+        (check (fx< (fe/fse-enc-status w-bad) 0) "repeat must fail after fse-enc-reset!")
+        (fe/fse-enc-emit-fast! (w-bad llsa ofs mls n 1024 o1 0 16000) (w3 o3 p3)
+          (check (fx= (fe/fse-enc-last-mode-byte w3) 0) "fast after reset must emit Predefined 0x00")
+          (let ((b3 (make-comp-block lits o3 p3 0)))
+            (fe/fse-enc-emit-fast! (w3 llsa ofs mls n 1024 o3 0 16000) (w4 o4 p4)
+              (check (fx= (fe/fse-enc-last-mode-byte w4) 252) "fast block 2 must emit Repeat 0xFC")
+              (let ((b4 (make-comp-block lits o4 p4 1)))
+                (bind ((d1 u8-vec) (c1 i64) (r1 i64) (r2 i64) (r3 i64))
+                      (sim-seqs-loop! lits 0 llsa ofs mls 0 n 1 4 8 (u8-vec-make 65536 0) 0)
+                  (let* (((d1b !u8-vec) (u8-vec-copy-str (u8-vec-copy (u8-vec-make 65536 0) 0 d1 0 c1) c1 raw-pay))
+                         (c2 (fx+ c1 (len raw-pay))))
+                    (bind ((d3 u8-vec) (c3 i64) (r1b i64) (r2b i64) (r3b i64))
+                          (sim-seqs-loop! lits 0 llsa ofs mls 0 n r1 r2 r3 d1b c2)
+                      (bind ((d4 u8-vec) (c4 i64) (_x i64) (_y i64) (_z i64))
+                            (sim-seqs-loop! lits 0 llsa ofs mls 0 n r1b r2b r3b (u8-vec-copy (u8-vec-make 65536 0) 0 d3 0 c3) c3)
+                        (let* ((pl (bytes-from-tvec d4 0 c4))
+                               (fr (wrap-frame (cat b1 (cat b2 (cat b3 b4))) pl 80)))
+                          (verify-frame "reset-raw-fallback" fr pl 8388608)
+                          (cons fr pl))))))))))))))
+
+;; Builds Frame C: Compressed -> RLE block + fse-enc-reset! -> Auto emit -> 0-seq block -> Repeat!
+(def- build-reset-rle-0seq ((llsa &i32-vec) (ofs &i32-vec) (mls &i32-vec) (n i64) (lits str)) -> (pair str str)
+  (let (((ws (!i32-vec 4096)) (fe/make-fse-enc-ws)) ((out !u8-vec) (u8-vec-make 16384 0)))
+    (fe/fse-enc-emit-modes! (ws llsa ofs mls n 2 2 2 5 5 5 out 0 16000) (w1 o1 p1)
+      (let* ((b1 (make-comp-block lits o1 p1 0))
+             (b2 (strbuf-to-str (strbuf-push-byte! (push-blk-hdr! (strbuf-new 8) 0 1 64) 90)))
+             (rle-pay (make-rle-str 64 90))
+             ((w-rst (!i32-vec 4096)) (fe/fse-enc-reset! w1)))
+        (fe/fse-enc-emit! (w-rst llsa ofs mls n 3 o1 0 16000) (w3 o3 p3)
+          (let ((b3 (make-comp-block lits o3 p3 0)))
+            (fe/fse-enc-emit! (w3 llsa ofs mls 0 3 o3 0 16000) (w4 o4 p4)
+              (check (fx= p4 1) "0-seq block emits 1 byte")
+              (let ((b4 (make-comp-block "ZERO_SEQ_LITS" o4 p4 0)))
+                (fe/fse-enc-emit-modes! (w4 llsa ofs mls n 3 3 3 0 0 0 o4 0 16000) (w5 o5 p5)
+                  (let ((b5 (make-comp-block lits o5 p5 1)))
+                    (bind ((d1 u8-vec) (c1 i64) (r1 i64) (r2 i64) (r3 i64))
+                          (sim-seqs-loop! lits 0 llsa ofs mls 0 n 1 4 8 (u8-vec-make 65536 0) 0)
+                      (let* (((d2 !u8-vec) (u8-vec-copy-str (u8-vec-copy (u8-vec-make 65536 0) 0 d1 0 c1) c1 rle-pay))
+                             (c2 (fx+ c1 64)))
+                        (bind ((d3 u8-vec) (c3 i64) (r1b i64) (r2b i64) (r3b i64))
+                              (sim-seqs-loop! lits 0 llsa ofs mls 0 n r1 r2 r3 d2 c2)
+                          (let* (((d4 !u8-vec) (u8-vec-copy-str (u8-vec-copy (u8-vec-make 65536 0) 0 d3 0 c3) c3 "ZERO_SEQ_LITS"))
+                                 (c4 (fx+ c3 13)))
+                            (bind ((d5 u8-vec) (c5 i64) (_x i64) (_y i64) (_z i64))
+                                  (sim-seqs-loop! lits 0 llsa ofs mls 0 n r1b r2b r3b d4 c4)
+                              (let* ((pl (bytes-from-tvec d5 0 c5))
+                                     (fr (wrap-frame (cat b1 (cat b2 (cat b3 (cat b4 b5)))) pl 80)))
+                                (verify-frame "reset-rle-and-0seq" fr pl 8388608)
+                                (cons fr pl)))))))))))))))))
+
+;; Tests multi-block Repeat chains, 0-seq table preservation, and fse-enc-reset! on raw/RLE fallback (10 frames).
+(def- test-repeat-and-reset ((acc (list (pair str str)))) -> (list (pair str str))
+  (let ((n 64) (lits (make-lits 1024 41)))
+    (bind ((lls i32-vec) (ofs i32-vec) (mls i32-vec) (_ i64))
+          (fill-combo-seqs! (i32-vec-make n 0) (i32-vec-make n 0) (i32-vec-make n 0) 0 n nil nil nil 1)
+      (let* ((llsa (i32-vec-set (u8-to-i32-copy lls) 0 24))
+             (pr-a (build-repeat-chain-5 llsa ofs mls n lits))
+             (pr-b (build-reset-raw-fallback llsa ofs mls n lits))
+             (pr-c (build-reset-rle-0seq llsa ofs mls n lits))
+             (acc1 (cons pr-c (cons pr-b (cons pr-a acc)))))
+        (test-auto-levels llsa ofs mls n lits (list 1 2 3 4 5 7 9) acc1)))))
+
+;; Builds an n-byte string filled with byte b.
+(def- make-rle-str ((n i64) (b i64)) -> str (bytes-from-tvec (u8-vec-make n b) 0 n))
+
+;; Runs auto-mode multi-block frames across a list of compression levels (checking Repeat + packed parity).
+(def- test-auto-levels ((lls &i32-vec) (ofs &i32-vec) (mls &i32-vec) (n i64) (lits str)
+                        (levels (list i64)) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (null levels) acc
+    (let* ((lv (car levels))
+           ((ws (!i32-vec 4096)) (fe/make-fse-enc-ws)) ((out !u8-vec) (u8-vec-make 16384 0)))
+      (fe/fse-enc-emit! (ws lls ofs mls n lv out 0 16000) (w1 o1 p1)
+        (let ((b1 (make-comp-block lits o1 p1 0)))
+          (fe/fse-enc-emit! (w1 lls ofs mls n lv o1 0 16000) (w2 o2 p2)
+            (let ((b2 (make-comp-block lits o2 p2 1)))
+              (bind ((d1 u8-vec) (c1 i64) (r1 i64) (r2 i64) (r3 i64))
+                    (sim-seqs-loop! lits 0 lls ofs mls 0 n 1 4 8 (u8-vec-make 65536 0) 0)
+                (bind ((d2 u8-vec) (c2 i64) (_x i64) (_y i64) (_z i64))
+                      (sim-seqs-loop! lits 0 lls ofs mls 0 n r1 r2 r3 (u8-vec-copy (u8-vec-make 65536 0) 0 d1 0 c1) c1)
+                  (let* ((pl (bytes-from-tvec d2 0 c2)) (fr (wrap-frame (cat b1 b2) pl 80)))
+                    (verify-frame (cat "auto-lv-" (str lv)) fr pl 8388608)
+                    (test-auto-levels lls ofs mls n lits (cdr levels) (cons (cons fr pl) acc))))))))))))
+
+;; Fills skewed sequences where 1..3 rare symbols appear once out of n=300 so they MUST normalize to -1!
+(def- fill-rare-seqs! ((lls !i32-vec) (ofs !i32-vec) (mls !i32-vec) (i i64) (n i64) (variant i64)) -> (values i32-vec i32-vec i32-vec)
+  (if (fx>= i n) (values lls ofs mls)
+    (let* ((ll (cond ((fx= i 0) 20)
+                     ((fx= i 1) (fx+ 10 (fxand variant 3)))
+                     ((fx= i 2) (if (fx> variant 2) 32 0))
+                     (t (fxand i 1))))
+           (ov (cond ((fx= i 1) 17)
+                     ((fx= i 2) (if (fx> variant 1) 35 4))
+                     (t (fx+ 4 (fxand i 1)))))
+           (ml (cond ((fx= i 1) 40)
+                     ((fx= i 2) (if (fx> variant 3) 96 3))
+                     (t (fx+ 3 (fxand i 1))))))
+      (fill-rare-seqs! (i32-vec-set lls i ll) (i32-vec-set ofs i ov) (i32-vec-set mls i ml) (fx+ i 1) n variant))))
+
+;; Tests -1 low-probability counts in LL, OF, and ML across logs 5..9 and zero-runs (12 frames).
+(def- test-minus-one-probs ((v i64) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (fx>= v 12) acc
+    (let* ((n 300)
+           (ll-lg (fx+ 5 (fxand v 3)))
+           (of-lg (fx+ 5 (fxand (fx+ v 1) 3)))
+           (ml-lg (if (fx= v 11) 9 (fx+ 5 (fxand (fx+ v 2) 3))))
+           (lits (make-lits 4096 (fx+ 99 v))))
+      (bind ((lls i32-vec) (ofs i32-vec) (mls i32-vec))
+            (fill-rare-seqs! (i32-vec-make n 0) (i32-vec-make n 0) (i32-vec-make n 0) 0 n v)
+        (let (((ws (!i32-vec 4096)) (fe/make-fse-enc-ws)) ((out !u8-vec) (u8-vec-make 16384 0)))
+          (fe/fse-enc-emit-modes! (ws lls ofs mls n 2 2 2 ll-lg of-lg ml-lg out 0 16000) (w1 o1 p1)
+            (check (fx> p1 0) (cat "minus1 emit v=" (str v)))
+            ;; Verify -1 actually occurred in all 3 streams when lg=5 (size=32, 2*1*32=64 < 300)!
+            (if (fx= ll-lg 5) (check (fx= (i32-vec-ref w1 (fx+ 384 (fx+ 10 (fxand v 3)))) -1) "LL -1 count missing") t)
+            (if (fx= of-lg 5) (check (fx= (i32-vec-ref w1 (fx+ 420 4)) -1) "OF -1 count missing") t)
+            (if (fx= ml-lg 5) (check (fx= (i32-vec-ref w1 (fx+ 452 (fxand (fe/ml-to-code 40) 63))) -1) "ML -1 count missing") t)
+            ;; Verify FSE header round-trips cleanly through zstd_fse/read-fse-counts!
+            (let* ((ho (fe/fse-write-header! w1 384 36 ll-lg (u8-vec-make 256 0) 0 240))
+                   (hlen (fe/fse-enc-out-pos ho))
+                   (hstr (bytes-from-tvec ho 0 hlen)))
+              (bind ((rlg i64) (rnext i64) (rcnt i32-vec)) (zf/read-fse-counts hstr 0 hlen 36 9 0)
+                (check (and (fx= rlg ll-lg) (fx= rnext hlen)) (cat "read-fse-counts hdr roundtrip v=" (str v)))))
+            (let ((blk (make-comp-block lits o1 p1 1)))
+              (bind ((d1 u8-vec) (c1 i64) (_a i64) (_b i64) (_c i64))
+                    (sim-seqs-loop! lits 0 lls ofs mls 0 n 1 4 8 (u8-vec-make 65536 0) 0)
+                (let* ((pl (bytes-from-tvec d1 0 c1)) (fr (wrap-frame blk pl 80)))
+                  (verify-frame (cat "minus1-v" (str v)) fr pl 8388608)
+                  (test-minus-one-probs (fx+ v 1) (cons (cons fr pl) acc)))))))))))
+
+;; Fills n sequences fitting inside one 128 KiB block (for n up to 43,690: ll=0 after seq 0, ml=3, ov=4).
+(def- fill-count-seqs! ((lls !i32-vec) (ofs !i32-vec) (mls !i32-vec) (i i64) (n i64)) -> (values i32-vec i32-vec i32-vec)
+  (if (fx>= i n) (values lls ofs mls)
+    (let ((ll (if (fx= i 0) 2 0))
+          (ov (if (fx= i 0) 4 (fx+ 4 (fxand i 1))))
+          (ml 3))
+      (fill-count-seqs! (i32-vec-set lls i ll) (i32-vec-set ofs i ov) (i32-vec-set mls i ml) (fx+ i 1) n))))
+
+;; Tests sequence counts across 0, 1, 2, 15, 16, 127, 128, 255, 256, 32511, 32512, and 43690 (14 frames).
+(def- test-seq-counts-loop ((counts (list i64)) (custom? bool) (acc (list (pair str str)))) -> (list (pair str str))
+  (if (null counts) acc
+    (let* ((n (car counts))
+           (lits (if (fx= n 0) "EMPTY_SEQ_BLOCK" "AB"))
+           (out-cap (fx+ (fx* n 12) 512)))
+      (bind ((lls i32-vec) (ofs i32-vec) (mls i32-vec))
+            (fill-count-seqs! (i32-vec-make (if (fx> n 0) n 1) 0)
+                              (i32-vec-make (if (fx> n 0) n 1) 0)
+                              (i32-vec-make (if (fx> n 0) n 1) 0) 0 n)
+        (let (((ws (!i32-vec 4096)) (fe/make-fse-enc-ws)) ((out !u8-vec) (u8-vec-make out-cap 0)))
+          (if custom?
+            (fe/fse-enc-emit! (ws lls ofs mls n 3 out 0 (fx- out-cap 32)) (w1 o1 p1)
+              (check (fx> p1 0) (cat "count custom n=" (str n)))
+              (let ((blk (make-comp-block lits o1 p1 1)))
+                (bind ((d1 u8-vec) (c1 i64) (_a i64) (_b i64) (_c i64))
+                      (sim-seqs-loop! lits 0 lls ofs mls 0 n 1 4 8 (u8-vec-make 131200 0) 0)
+                  (let* ((pl (bytes-from-tvec d1 0 c1)) (fr (wrap-frame blk pl 80)))
+                    (verify-frame (cat "count-custom-" (str n)) fr pl 8388608)
+                    (test-seq-counts-loop (cdr counts) custom? (cons (cons fr pl) acc))))))
+            (fe/fse-enc-emit-fast! (ws lls ofs mls n 1024 out 0 (fx- out-cap 32)) (w1 o1 p1)
+              (check (fx> p1 0) (cat "count fast n=" (str n)))
+              (let ((blk (make-comp-block lits o1 p1 1)))
+                (bind ((d1 u8-vec) (c1 i64) (_a i64) (_b i64) (_c i64))
+                      (sim-seqs-loop! lits 0 lls ofs mls 0 n 1 4 8 (u8-vec-make 131200 0) 0)
+                  (let* ((pl (bytes-from-tvec d1 0 c1)) (fr (wrap-frame blk pl 80)))
+                    (verify-frame (cat "count-fast-" (str n)) fr pl 8388608)
+                    (test-seq-counts-loop (cdr counts) custom? (cons (cons fr pl) acc))))))))))))
+
+;; Appends m 128-KiB RLE filler blocks into sb to build multi-MiB history for large-offset frames.
+(def- push-rle-fillers! ((sb !strbuf) (m i64) (b i64)) -> !strbuf
+  (if (fx<= m 0) sb
+    (push-rle-fillers! (strbuf-push-byte! (push-blk-hdr! sb 0 1 131072) b) (fx- m 1) b)))
+
+;; Builds wide-LL, wide-ML, and multi-MiB large-offset frames (10 frames) + direct 2^31-1 offset verification.
+(def- test-wide-and-large-offsets ((acc (list (pair str str)))) -> (list (pair str str))
+  (let* (;; 1) Huge LL = 65536 (code 35, 16 extra bits!) & LL = 130000
+         (pr-ll
+          (let* ((lits (make-lits 130010 5))
+                 (lls (i32-vec-set (i32-vec-make 2 0) 0 130000))
+                 (ofs (i32-vec-set (i32-vec-set (i32-vec-make 2 0) 0 1000) 1 50000))
+                 (mls (i32-vec-set (i32-vec-set (i32-vec-make 2 0) 0 10) 1 20))
+                 ((ws (!i32-vec 4096)) (fe/make-fse-enc-ws)) ((out !u8-vec) (u8-vec-make 4096 0)))
+            (fe/fse-enc-emit-fast! (ws lls ofs mls 2 65536 out 0 4000) (w1 o1 p1)
+              (let ((blk (make-comp-block lits o1 p1 1)))
+                (bind ((d1 u8-vec) (c1 i64) (_a i64) (_b i64) (_c i64))
+                      (sim-seqs-loop! lits 0 lls ofs mls 0 2 1 4 8 (u8-vec-make 131200 0) 0)
+                  (let* ((pl (bytes-from-tvec d1 0 c1)) (fr (wrap-frame blk pl 80)))
+                    (verify-frame "wide-ll-130000" fr pl 8388608)
+                    (cons fr pl)))))))
+         ;; 2) Huge ML = 130000 (code 52, 16 extra bits!)
+         (pr-ml
+          (let* ((lits "ABCDEFGH")
+                 (lls (i32-vec-set (i32-vec-make 2 0) 0 8))
+                 (ofs (i32-vec-set (i32-vec-set (i32-vec-make 2 0) 0 11) 1 4))
+                 (mls (i32-vec-set (i32-vec-set (i32-vec-make 2 0) 0 130000) 1 500))
+                 ((ws (!i32-vec 4096)) (fe/make-fse-enc-ws)) ((out !u8-vec) (u8-vec-make 4096 0)))
+            (fe/fse-enc-emit-fast! (ws lls ofs mls 2 64 out 0 4000) (w1 o1 p1)
+              (let ((blk (make-comp-block lits o1 p1 1)))
+                (bind ((d1 u8-vec) (c1 i64) (_a i64) (_b i64) (_c i64))
+                      (sim-seqs-loop! lits 0 lls ofs mls 0 2 1 4 8 (u8-vec-make 131200 0) 0)
+                  (let* ((pl (bytes-from-tvec d1 0 c1)) (fr (wrap-frame blk pl 80)))
+                    (verify-frame "wide-ml-130000" fr pl 8388608)
+                    (cons fr pl)))))))
+         ;; 3) Simultaneous wide LL + ML + large 2 MiB offset (16 RLE blocks + compressed block, wd=96 = 4 MiB window)
+         (pr-2m
+          (let* ((fill-blks (strbuf-to-str (push-rle-fillers! (strbuf-new 128) 16 88)))
+                 (fill-pl (make-rle-str 2097152 88))
+                 (lits (make-lits 65460 13))
+                 (lls (i32-vec-set (i32-vec-set (i32-vec-make 2 0) 0 65400) 1 10))
+                 (ofs (i32-vec-set (i32-vec-set (i32-vec-make 2 0) 0 2097155) 1 1048579))
+                 (mls (i32-vec-set (i32-vec-set (i32-vec-make 2 0) 0 65540) 1 10))
+                 ((ws (!i32-vec 4096)) (fe/make-fse-enc-ws)) ((out !u8-vec) (u8-vec-make 4096 0)))
+            (fe/fse-enc-emit-modes! (ws lls ofs mls 2 2 2 2 6 6 6 out 0 4000) (w1 o1 p1)
+              (let* ((blk (make-comp-block lits o1 p1 1))
+                     (tail-pl (cat (sub lits 0 65400) (make-rle-str 65540 88) (sub lits 65400 65410) (make-rle-str 10 88) (sub lits 65410 65460)))
+                     (pl (cat fill-pl tail-pl))
+                     (fr (wrap-frame (cat fill-blks blk) pl 96)))
+                (verify-frame "wide-2mib-offset" fr pl 8388608)
+                (cons fr pl)))))
+         ;; 4) 8 MiB offset (64 RLE blocks + compressed block, wd=112 = 16 MiB window)
+         (pr-8m
+          (let* ((fill-blks (strbuf-to-str (push-rle-fillers! (strbuf-new 512) 64 77)))
+                 (fill-pl (make-rle-str 8388608 77))
+                 (lits "HELLO_8M")
+                 (lls (i32-vec-set (i32-vec-set (i32-vec-make 2 0) 0 4) 1 4))
+                 (ofs (i32-vec-set (i32-vec-set (i32-vec-make 2 0) 0 8388611) 1 4194307))
+                 (mls (i32-vec-set (i32-vec-set (i32-vec-make 2 0) 0 32) 1 16))
+                 ((ws (!i32-vec 4096)) (fe/make-fse-enc-ws)) ((out !u8-vec) (u8-vec-make 4096 0)))
+            (fe/fse-enc-emit-modes! (ws lls ofs mls 2 0 2 0 0 6 0 out 0 4000) (w1 o1 p1)
+              (let* ((blk (make-comp-block lits o1 p1 1))
+                     (pl (cat fill-pl "HELL" (make-rle-str 32 77) "O_8M" (make-rle-str 16 77)))
+                     (fr (wrap-frame (cat fill-blks blk) pl 112)))
+                (verify-frame "wide-8mib-offset" fr pl 16777216)
+                (cons fr pl))))))
+    ;; 5) Direct bit-exact FSE bitstream verification for offsets up to 2^31 - 1 (2147483647, code 30) + 88-bit wide spill!
+    (verify-max-2g-offset-bitstream)
+    ;; 6) Bit-exact parity across predef-packed, predef-arrays, general-arrays, lim-arrays, lim-packed, and overflow guard!
+    (verify-parity-and-bounds)
+    (cons pr-8m (cons pr-2m (cons pr-ml (cons pr-ll acc))))))
+
+;; Decodes one sequence bitstream directly via zstd_fse (independent verifier for offsets up to 2^31 - 1!).
+(def- verify-bitstream-seqs ((s str) (pos i64) (end i64) (nseq i64)
+                             (lls &i32-vec) (ofs &i32-vec) (mls &i32-vec)) -> bool
+  (let* ((mb (byte s pos))
+         (m0 (fxshr mb 6)) (m1 (fxand (fxshr mb 4) 3)) (m2 (fxand (fxshr mb 2) 3)))
+    (bind ((f-ll zf/Fse) (p1 i64)) (decode-test-table s (fx+ pos 1) end m0 0)
+      (bind ((f-of zf/Fse) (p2 i64)) (decode-test-table s p1 end m1 1)
+        (bind ((f-ml zf/Fse) (p3 i64)) (decode-test-table s p2 end m2 2)
+          (let* ((floor (fxshl p3 3)) (cur (zf/reverse-end s p3 end))
+                 (ll-lg (zf/fse-log f-ll)) (of-lg (zf/fse-log f-of)) (ml-lg (zf/fse-log f-ml))
+                 (a (fx- cur ll-lg)) (b (fx- a of-lg)) (c (fx- b ml-lg))
+                 (sl (zf/bits-at s end a ll-lg)) (so (zf/bits-at s end b of-lg)) (sm (zf/bits-at s end c ml-lg)))
+            (check (fx>= c floor) "2^31-1 bitstream initial state floor")
+            (verify-bitstream-loop s end floor c 0 nseq (zf/fse-tab f-ll) (zf/fse-tab f-of) (zf/fse-tab f-ml)
+                                   sl so sm lls ofs mls)))))))
+
+;; Parses one FSE table (mode 0/1/2) via zstd_fse for independent bitstream verification.
+(def- decode-test-table ((s str) (p i64) (end i64) (m i64) (kind i64)) -> (values zf/Fse i64)
+  (cond
+    ((fx= m 0) (values (zf/default-coded-fse kind) p))
+    ((fx= m 1) (values (zf/make-fse 0 (i64-vec-make 1 (zf/decorate-entry (byte s p) (byte s p) kind))) (fx+ p 1)))
+    (t (zf/read-coded-fse s p end (cond ((fx= kind 0) 36) ((fx= kind 1) 32) (t 53)) (if (fx= kind 1) 8 9) kind))))
+
+;; Steps through decoded FSE sequence bitstream verifying every (ll, ov, ml) matches (lls, ofs, mls) bit-exact!
+(def- verify-bitstream-loop ((s str) (end i64) (floor i64) (bit i64) (i i64) (nseq i64)
+                             (tl i64-vec) (to i64-vec) (tm i64-vec)
+                             (sl i64) (so i64) (sm i64)
+                             (lls &i32-vec) (ofs &i32-vec) (mls &i32-vec)) -> bool
+  (let* ((el (i64-vec-ref tl sl)) (eo (i64-vec-ref to so)) (em (i64-vec-ref tm sm))
+         (ow (fxand eo 31)) (onw (fxand (fxshr eo 5) 15)) (ob (fxand (fxshr eo 9) 511))
+         (obas (fxand (fxshr eo 18) 4294967295))
+         (mnw (fxand em 15)) (mb (fxand (fxshr em 4) 511)) (mew (fxand (fxshr em 13) 31)) (mbl (fxand (fxshr em 18) 131071))
+         (lnw (fxand el 15)) (lb (fxand (fxshr el 4) 511)) (lew (fxand (fxshr el 13) 31)) (lbl (fxand (fxshr el 18) 131071))
+         (b1 (fx- bit ow)) (ov (fx+ obas (zf/bits-at s end b1 ow)))
+         (b2 (fx- b1 mew)) (ml (fx+ mbl (zf/bits-at s end b2 mew)))
+         (b3 (fx- b2 lew)) (ll (fx+ lbl (zf/bits-at s end b3 lew))))
+    (check (and (fx= ll (i32-vec-ref lls i)) (fx= ov (i32-vec-ref ofs i)) (fx= ml (i32-vec-ref mls i)))
+           (cat "2^31-1 seq mismatch at i=" (str i) " got=(" (str ll) "," (str ov) "," (str ml) ")"))
+    (if (fx= (fx+ i 1) nseq)
+      (check (fx= b3 floor) "2^31-1 bitstream did not terminate exactly on floor")
+      (let* ((b4 (fx- b3 lnw)) (sl1 (fx+ lb (zf/bits-at s end b4 lnw)))
+             (b5 (fx- b4 mnw)) (sm1 (fx+ mb (zf/bits-at s end b5 mnw)))
+             (b6 (fx- b5 onw)) (so1 (fx+ ob (zf/bits-at s end b6 onw))))
+        (verify-bitstream-loop s end floor b6 (fx+ i 1) nseq tl to tm sl1 so1 sm1 lls ofs mls)))))
+
+;; Verifies offsets up to 2^31 - 1 (2147483647, code 30) + simultaneous max LL/ML (88+ bits/seq) + Predefined OF rejection.
+(def- verify-max-2g-offset-bitstream () -> bool
+  (let* ((n 8)
+         (lls (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make n 131071) 1 0) 2 65536) 3 131071) 7 131071))
+         (ofs (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make n 2147483647) 1 536870912) 2 1073741824) 3 2147483647) 7 2147483647))
+         (mls (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make n 131072) 1 3) 2 65539) 3 131072) 7 131072))
+         ((ws0 (!i32-vec 4096)) (fe/make-fse-enc-ws))
+         ;; Predefined OF MUST fail when of_code >= 29 (ov >= 2^29)!
+         ((ws-rej (!i32-vec 4096)) (fe/fse-enc-prepare-modes! ws0 lls ofs mls n 0 0 0 0 0 0))
+         ((out !u8-vec) (u8-vec-make 4096 0)))
+    (check (fx< (fe/fse-enc-status ws-rej) 0) "Predefined OF must reject ov >= 2^29")
+    ;; Custom FSE with max logs (9, 8, 9) -> up to 7 + 9 + 8 + 9 + 16 + 16 + 30 = 95 bits in one sequence!
+    (fe/fse-enc-emit-modes! (ws-rej lls ofs mls n 2 2 2 9 8 9 out 0 4000) (ws1 o1 p1)
+      (check (fx> p1 0) "2^31-1 max-log custom emit")
+      (let ((s1 (copy-u8-str o1 p1)))
+        (check (fx= (byte s1 0) n) "2^31-1 seq count byte")
+        (verify-bitstream-seqs s1 1 p1 n lls ofs mls)
+        ;; Also verify fse-enc-emit-fast! with max-off = 2^31 - 1 auto-switches OF to Custom FSE!
+        (fe/fse-enc-emit-fast! ((fe/fse-enc-reset! ws1) lls ofs mls n 2147483647 o1 0 4000) (ws2 o2 p2)
+          (check (fx> p2 0) "2^31-1 fast fallback emit")
+          (let ((s2 (copy-u8-str o2 p2)))
+            (verify-bitstream-seqs s2 1 p2 n lls ofs mls)))))))
+
+;; Populates 80 sequences with 40 distinct ML symbols (0..39) to test live > 32 normalization & lg >= 6.
+(def- fill-dense-ml! ((lls !i32-vec) (ofs !i32-vec) (mls !i32-vec) (i i64) (n i64)) -> (values i32-vec i32-vec i32-vec)
+  (if (fx>= i n) (values lls ofs mls)
+    (let* ((ll (if (fx= i 0) 16 (fxand i 3)))
+           (ov (fx+ 4 (fxand i 7)))
+           (k (fxmod i 40))
+           (ml (if (fx< k 32) (fx+ 3 k) (fx+ 35 (fxshl (fx- k 32) 3)))))
+      (fill-dense-ml! (i32-vec-set lls i ll) (i32-vec-set ofs i ov) (i32-vec-set mls i ml) (fx+ i 1) n))))
+
+;; Builds 6 extra edge-case frames: single-sym Custom FSE, 1-seq wide Custom/Predef, repeat-offset codes (1,2,3 + ll=0),
+;; dense >32-symbol ML alphabet (forcing lg>=6), and multi-block packed emit!
+(def- test-extra-edge-frames ((acc (list (pair str str)))) -> (list (pair str str))
+  (let* ((pr-105
+          (let* ((n 16) (lits (make-lits 128 7))
+                 (lls (i32-vec-make n 4)) (ofs (i32-vec-make n 4)) (mls (i32-vec-make n 5))
+                 ((ws (!i32-vec 4096)) (fe/make-fse-enc-ws)) ((out !u8-vec) (u8-vec-make 4096 0)))
+            (fe/fse-enc-emit-modes! (ws lls ofs mls n 2 2 2 5 5 5 out 0 4000) (w1 o1 p1)
+              (let ((blk (make-comp-block lits o1 p1 1)))
+                (bind ((d1 u8-vec) (c1 i64) (_a i64) (_b i64) (_c i64))
+                      (sim-seqs-loop! lits 0 lls ofs mls 0 n 1 4 8 (u8-vec-make 16384 0) 0)
+                  (let* ((pl (bytes-from-tvec d1 0 c1)) (fr (wrap-frame blk pl 80)))
+                    (verify-frame "single-sym-custom-fse" fr pl 8388608)
+                    (cons fr pl)))))))
+         (pr-106
+          (let* ((lits (make-lits 65010 19))
+                 (lls (i32-vec-make 1 65000)) (ofs (i32-vec-make 1 50000)) (mls (i32-vec-make 1 65000))
+                 ((ws (!i32-vec 4096)) (fe/make-fse-enc-ws)) ((out !u8-vec) (u8-vec-make 4096 0)))
+            (fe/fse-enc-emit-modes! (ws lls ofs mls 1 2 2 2 5 5 5 out 0 4000) (w1 o1 p1)
+              (let ((blk (make-comp-block lits o1 p1 1)))
+                (bind ((d1 u8-vec) (c1 i64) (_a i64) (_b i64) (_c i64))
+                      (sim-seqs-loop! lits 0 lls ofs mls 0 1 1 4 8 (u8-vec-make 131200 0) 0)
+                  (let* ((pl (bytes-from-tvec d1 0 c1)) (fr (wrap-frame blk pl 80)))
+                    (verify-frame "1seq-wide-custom" fr pl 8388608)
+                    (cons fr pl)))))))
+         (pr-107
+          (let* ((lits "PREDEF_ONE_SEQ_TEST")
+                 (lls (i32-vec-make 1 12)) (ofs (i32-vec-make 1 9)) (mls (i32-vec-make 1 18))
+                 ((ws (!i32-vec 4096)) (fe/make-fse-enc-ws)) ((out !u8-vec) (u8-vec-make 4096 0)))
+            (fe/fse-enc-emit-modes! (ws lls ofs mls 1 0 0 0 0 0 0 out 0 4000) (w1 o1 p1)
+              (let ((blk (make-comp-block lits o1 p1 1)))
+                (bind ((d1 u8-vec) (c1 i64) (_a i64) (_b i64) (_c i64))
+                      (sim-seqs-loop! lits 0 lls ofs mls 0 1 1 4 8 (u8-vec-make 4096 0) 0)
+                  (let* ((pl (bytes-from-tvec d1 0 c1)) (fr (wrap-frame blk pl 80)))
+                    (verify-frame "1seq-predef" fr pl 8388608)
+                    (cons fr pl)))))))
+         (pr-108
+          (let* ((n 12) (lits (make-lits 128 31))
+                 (lls (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make n 3) 0 16) 2 0) 5 0) 8 0))
+                 (ofs (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-make n 1) 0 11) 1 3) 2 3) 3 2) 4 1))
+                 (mls (i32-vec-make n 6))
+                 ((ws (!i32-vec 4096)) (fe/make-fse-enc-ws)) ((out !u8-vec) (u8-vec-make 4096 0)))
+            (fe/fse-enc-emit-modes! (ws lls ofs mls n 2 2 1 5 5 0 out 0 4000) (w1 o1 p1)
+              (let ((blk (make-comp-block lits o1 p1 1)))
+                (bind ((d1 u8-vec) (c1 i64) (_a i64) (_b i64) (_c i64))
+                      (sim-seqs-loop! lits 0 lls ofs mls 0 n 1 4 8 (u8-vec-make 8192 0) 0)
+                  (let* ((pl (bytes-from-tvec d1 0 c1)) (fr (wrap-frame blk pl 80)))
+                    (verify-frame "repeat-offset-codes" fr pl 8388608)
+                    (cons fr pl)))))))
+         (pr-109
+          (let* ((n 80) (lits (make-lits 512 53)))
+            (bind ((lls i32-vec) (ofs i32-vec) (mls i32-vec))
+                  (fill-dense-ml! (i32-vec-make n 0) (i32-vec-make n 0) (i32-vec-make n 0) 0 n)
+              (let (((ws (!i32-vec 4096)) (fe/make-fse-enc-ws)) ((out !u8-vec) (u8-vec-make 8192 0)))
+                (fe/fse-enc-emit-modes! (ws lls ofs mls n 2 2 2 6 6 6 out 0 8000) (w1 o1 p1)
+                  (let ((blk (make-comp-block lits o1 p1 1)))
+                    (bind ((d1 u8-vec) (c1 i64) (_a i64) (_b i64) (_c i64))
+                          (sim-seqs-loop! lits 0 lls ofs mls 0 n 1 4 8 (u8-vec-make 65536 0) 0)
+                      (let* ((pl (bytes-from-tvec d1 0 c1)) (fr (wrap-frame blk pl 80)))
+                        (verify-frame "dense-40sym-ml" fr pl 8388608)
+                        (cons fr pl)))))))))
+         (pr-110
+          (let ((n 64) (lits (make-lits 1024 67)))
+            (bind ((lls i32-vec) (ofs i32-vec) (mls i32-vec) (_ i64))
+                  (fill-combo-seqs! (i32-vec-make n 0) (i32-vec-make n 0) (i32-vec-make n 0) 0 n nil nil nil 5)
+              (let* ((llsa (i32-vec-set (u8-to-i32-copy lls) 0 24))
+                     (pks (pack-arrays llsa ofs mls 0 n (i64-vec-make n 0)))
+                     ((ws (!i32-vec 4096)) (fe/make-fse-enc-ws)) ((out !u8-vec) (u8-vec-make 16384 0)))
+                (fe/fse-enc-emit-packed! (ws pks n 3 out 0 16000) (w1 o1 p1)
+                  (let ((b1 (make-comp-block lits o1 p1 0)))
+                    (fe/fse-enc-emit-fast-packed! (w1 pks n o1 0 16000) (w2 o2 p2)
+                      (let ((b2 (make-comp-block lits o2 p2 0)))
+                        (fe/fse-enc-emit-fast-packed! (w2 pks n o2 0 16000) (w3 o3 p3)
+                          (check (fx= (fe/fse-enc-last-mode-byte w3) 252) "packed fast b3 repeat")
+                          (let ((b3 (make-comp-block lits o3 p3 1)))
+                            (bind ((d1 u8-vec) (c1 i64) (r1 i64) (r2 i64) (r3 i64))
+                                  (sim-seqs-loop! lits 0 llsa ofs mls 0 n 1 4 8 (u8-vec-make 65536 0) 0)
+                              (bind ((d2 u8-vec) (c2 i64) (r1b i64) (r2b i64) (r3b i64))
+                                    (sim-seqs-loop! lits 0 llsa ofs mls 0 n r1 r2 r3 (u8-vec-copy (u8-vec-make 65536 0) 0 d1 0 c1) c1)
+                                (bind ((d3 u8-vec) (c3 i64) (_x i64) (_y i64) (_z i64))
+                                      (sim-seqs-loop! lits 0 llsa ofs mls 0 n r1b r2b r3b (u8-vec-copy (u8-vec-make 65536 0) 0 d2 0 c2) c2)
+                                  (let* ((pl (bytes-from-tvec d3 0 c3)) (fr (wrap-frame (cat b1 (cat b2 b3)) pl 80)))
+                                    (verify-frame "packed-3blk-chain" fr pl 8388608)
+                                    (cons fr pl))))))))))))))))
+    (cons pr-110 (cons pr-109 (cons pr-108 (cons pr-107 (cons pr-106 (cons pr-105 acc))))))))
+
+;; Packs (lls, ofs, mls) into an i64-vec for packed/unpacked parity tests.
+(def- pack-arrays ((lls &i32-vec) (ofs &i32-vec) (mls &i32-vec) (i i64) (n i64) (dst !i64-vec)) -> i64-vec
+  (if (fx>= i n) dst
+    (pack-arrays lls ofs mls (fx+ i 1) n
+                 (i64-vec-set dst i (fe/fse-enc-pack-seq (i32-vec-ref lls i) (i32-vec-ref ofs i) (i32-vec-ref mls i))))))
+
+;; Verifies 100% byte-for-byte parity across predef-flat, general, packed, tight-lim, and overflow guards.
+(def- verify-parity-and-bounds () -> bool
+  (let ((n 64))
+    (bind ((lls i32-vec) (ofs i32-vec) (mls i32-vec) (_ i64))
+          (fill-combo-seqs! (i32-vec-make n 0) (i32-vec-make n 0) (i32-vec-make n 0) 0 n nil nil nil 3)
+      ;; Inject wide LL (>=64), wide ML (>=131), and wide OF (>=2^24) into seqs to exercise cold handoff too!
+      (let* ((llsa (i32-vec-set (i32-vec-set (u8-to-i32-copy lls) 0 24) 17 200))
+             (ofsa (i32-vec-set (u8-to-i32-copy ofs) 29 20000000))
+             (mlsa (i32-vec-set (u8-to-i32-copy mls) 41 300))
+             (pks (pack-arrays llsa ofsa mlsa 0 n (i64-vec-make n 0))))
+        (fe/fse-enc-emit-fast! ((fe/make-fse-enc-ws) llsa ofsa mlsa n 30000000 (u8-vec-make 8192 0) 0 8000) (w1 o1 p1)
+          (let ((b-arr-fast (bytes-from-tvec o1 0 p1)))
+            (fe/fse-enc-emit-fast-packed! ((fe/make-fse-enc-ws) pks n (u8-vec-make 8192 0) 0 8000) (w2 o2 p2)
+              (let ((b-pk-fast (bytes-from-tvec o2 0 p2)))
+                (check (equal b-arr-fast b-pk-fast) "fast arrays == fast packed byte-exact")
+                ;; Force tight lim = p1 (strictly < n*12 + 12) so rev-arrays-lim! and rev-packed-lim! run!
+                (fe/fse-enc-emit-fast! ((fe/make-fse-enc-ws) llsa ofsa mlsa n 30000000 (u8-vec-make (fx+ p1 32) 0) 0 p1) (w3 o3 p3)
+                  (check (and (fx= p3 p1) (equal (bytes-from-tvec o3 0 p3) b-arr-fast)) "rev-arrays-lim! == fast")
+                  (fe/fse-enc-emit-fast-packed! ((fe/make-fse-enc-ws) pks n (u8-vec-make (fx+ p1 32) 0) 0 p1) (w4 o4 p4)
+                    (check (and (fx= p4 p1) (equal (bytes-from-tvec o4 0 p4) b-arr-fast)) "rev-packed-lim! == fast")
+                    ;; Overflow guard: lim = p1 - 1 MUST fail cleanly with out-pos == -1!
+                    (fe/fse-enc-emit-fast! ((fe/make-fse-enc-ws) llsa ofsa mlsa n 30000000 (u8-vec-make (fx+ p1 32) 0) 0 (fx- p1 1)) (w5 o5 p5)
+                      (check (fx= p5 -1) "overflow lim = p1 - 1 must return -1")
+                      ;; Full auto packed == auto arrays byte-exact!
+                      (fe/fse-enc-emit! ((fe/make-fse-enc-ws) llsa ofsa mlsa n 3 (u8-vec-make 8192 0) 0 8000) (w6 o6 p6)
+                        (fe/fse-enc-emit-packed! ((fe/make-fse-enc-ws) pks n 3 (u8-vec-make 8192 0) 0 8000) (w7 o7 p7)
+                          (check (equal (bytes-from-tvec o6 0 p6) (bytes-from-tvec o7 0 p7)) "auto arrays == auto packed"))))))))))))))
+
+;; Plaintext of one combo-style block on its own. Its first 24 literals cover every offset, so the
+;; same block decodes to these bytes wherever a frame places it.
+(def- plain-of-block ((lits str) (lls &i32-vec) (ofs &i32-vec) (mls &i32-vec) (n i64)) -> str
+  (bind ((d1 u8-vec) (o1 i64) (_a i64) (_b i64) (_c i64))
+        (sim-seqs-loop! lits 0 lls ofs mls 0 n 1 4 8 (u8-vec-make 65536 0) 0)
+    (bytes-from-tvec d1 0 o1)))
+
+;; An overflowing fast block commits nothing. A 0-sequence block does not resurrect its tables either,
+;; so the retry must send Predefined again before Repeat becomes legal.
+(def- build-fast-overflow-retry ((lls &i32-vec) (ofs &i32-vec) (mls &i32-vec) (n i64) (lits str)) -> (pair str str)
+  (let* ((zero "ZERO_SEQ_AFTER_OVERFLOW")
+         (plain (plain-of-block lits lls ofs mls n))
+         (full (fe/fse-enc-emit-fast! ((fe/make-fse-enc-ws) lls ofs mls n 1024 (u8-vec-make 16384 0) 0 16000)
+                                      (_w _o p) p))
+         ((ws (!i32-vec 4096)) (fe/make-fse-enc-ws)) ((out !u8-vec) (u8-vec-make 16384 0)))
+    (check (fx> full 8) "fast overflow reference size")
+    (fe/fse-enc-emit-fast! (ws lls ofs mls n 1024 out 0 (fx- full 1)) (w1 o1 p1)
+      (check (and (fx= p1 -1) (fx< (fe/fse-enc-status w1) 0)) "fast overflow by one byte")
+      (let (((w-bad (!i32-vec 4096)) (fe/fse-enc-prepare-modes! w1 lls ofs mls n 3 3 3 0 0 0)))
+        (check (fx< (fe/fse-enc-status w-bad) 0) "overflowed fast tables must not repeat")
+        (fe/fse-enc-emit! (w-bad lls ofs mls 0 3 o1 0 16000) (w2 o2 p2)
+          (check (fx= p2 1) "0-seq block after overflow")
+          (let* ((b0 (make-comp-block zero o2 p2 0))
+                 ((w-bad2 (!i32-vec 4096)) (fe/fse-enc-prepare-modes! w2 lls ofs mls n 3 3 3 0 0 0)))
+            (check (fx< (fe/fse-enc-status w-bad2) 0) "0-seq block must not resurrect overflowed tables")
+            (fe/fse-enc-emit-fast! (w-bad2 lls ofs mls n 1024 o2 0 16000) (w3 o3 p3)
+              (check (and (fx= p3 full) (fx= (fe/fse-enc-last-mode-byte w3) 0)) "retry sends Predefined, not Repeat")
+              (let ((b1 (make-comp-block lits o3 p3 0)))
+                (fe/fse-enc-emit-fast! (w3 lls ofs mls n 1024 o3 0 16000) (w4 o4 p4)
+                  (check (fx= (fe/fse-enc-last-mode-byte w4) 252) "sealed retry may now repeat")
+                  (let* ((b2 (make-comp-block lits o4 p4 1))
+                         (pl (cat zero plain plain)) (fr (wrap-frame (cat b0 b1 b2) pl 80)))
+                    (verify-frame "fast-overflow-retry" fr pl 8388608)
+                    (cons fr pl)))))))))))
+
+;; Mixed lanes stay precise under failure. Replacing LL in a block that overflows, then in a forced
+;; prepare whose OF lane is illegal, costs LL alone; the committed OF and ML tables keep repeating.
+(def- build-mixed-failure ((lls &i32-vec) (ofs &i32-vec) (mls &i32-vec) (n i64) (lits str)) -> (pair str str)
+  (let* ((zero "ZERO_SEQ_BETWEEN_FAILURES")
+         (plain (plain-of-block lits lls ofs mls n))
+         ((ws (!i32-vec 4096)) (fe/make-fse-enc-ws)) ((out !u8-vec) (u8-vec-make 16384 0)))
+    (fe/fse-enc-emit-modes! (ws lls ofs mls n 2 2 2 0 0 0 out 0 16000) (w1 o1 p1)
+      (check (fx> p1 0) "mixed failure prime")
+      (let ((b1 (make-comp-block lits o1 p1 0)))
+        (fe/fse-enc-emit-modes! (w1 lls ofs mls n 2 3 3 0 0 0 o1 0 3) (w2 o2 p2)
+          (check (fx= p2 -1) "mixed custom/repeat overflow")
+          (let (((w3 (!i32-vec 4096)) (fe/fse-enc-prepare-modes! w2 lls ofs mls n 3 3 3 0 0 0)))
+            (check (fx< (fe/fse-enc-status w3) 0) "overflowed LL table must not repeat")
+            (let (((w4 (!i32-vec 4096)) (fe/fse-enc-prepare-modes! w3 lls ofs mls n 2 1 3 0 0 0)))
+              (check (fx< (fe/fse-enc-status w4) 0) "forced RLE on varied offsets must fail")
+              (let (((w5 (!i32-vec 4096)) (fe/fse-enc-prepare-modes! w4 lls ofs mls n 3 3 3 0 0 0)))
+                (check (fx< (fe/fse-enc-status w5) 0) "failed forced prepare must not commit its LL table")
+                (fe/fse-enc-emit! (w5 lls ofs mls 0 3 o2 0 16000) (w6 o6 p6)
+                  (let* ((b0 (make-comp-block zero o6 p6 0))
+                         ((w7 (!i32-vec 4096)) (fe/fse-enc-prepare-modes! w6 lls ofs mls n 3 3 3 0 0 0)))
+                    (check (fx< (fe/fse-enc-status w7) 0) "0-seq block must not resurrect a failed prepare")
+                    (fe/fse-enc-emit-modes! (w7 lls ofs mls n 0 3 3 0 0 0 o6 0 16000) (w8 o8 p8)
+                      (check (fx> p8 0) "committed OF and ML lanes survive both failures")
+                      (let ((b2 (make-comp-block lits o8 p8 0)))
+                        (fe/fse-enc-write! (w8 lls ofs mls n o8 0 16000) (w9 o9 p9)
+                          (check (fx= p9 -1) "a sealed block cannot be written twice")
+                          (fe/fse-enc-emit-modes! (w9 lls ofs mls n 3 3 3 0 0 0 o9 0 16000) (w10 o10 p10)
+                            (check (fx= (fe/fse-enc-last-mode-byte w10) 252) "stray write keeps committed tables")
+                            (let* ((b3 (make-comp-block lits o10 p10 1))
+                                   (pl (cat plain zero plain plain))
+                                   (fr (wrap-frame (cat b1 b0 b2 b3) pl 80)))
+                              (verify-frame "mixed-overflow-forced-failure" fr pl 8388608)
+                              (cons fr pl))))))))))))))))
+
+;; Writes need their own prepare. A fresh workspace refuses both counts, a mismatched count drops the
+;; pending custom tables, and only the retry that seals earns Repeat.
+(def- build-stray-writes ((lls &i32-vec) (ofs &i32-vec) (mls &i32-vec) (n i64) (lits str)) -> (pair str str)
+  (let* ((plain (plain-of-block lits lls ofs mls n))
+         ((ws (!i32-vec 4096)) (fe/make-fse-enc-ws)) ((out !u8-vec) (u8-vec-make 16384 0)))
+    (fe/fse-enc-write! (ws lls ofs mls n out 0 16000) (w1 o1 p1)
+      (check (and (fx= p1 -1) (fx< (fe/fse-enc-status w1) 0)) "write before prepare")
+      (fe/fse-enc-write! (w1 lls ofs mls 0 o1 0 16000) (w2 o2 p2)
+        (check (fx= p2 -1) "0-seq write before prepare")
+        (let (((w3 (!i32-vec 4096)) (fe/fse-enc-prepare-modes! w2 lls ofs mls n 2 2 2 0 0 0)))
+          (check (fx= (fe/fse-enc-status w3) 0) "prepare after stray writes")
+          (fe/fse-enc-write! (w3 lls ofs mls (fx- n 1) o2 0 16000) (w4 o4 p4)
+            (check (fx= p4 -1) "write count must match its prepare")
+            (let (((w5 (!i32-vec 4096)) (fe/fse-enc-prepare-modes! w4 lls ofs mls n 3 3 3 0 0 0)))
+              (check (fx< (fe/fse-enc-status w5) 0) "mismatched write drops pending tables")
+              (fe/fse-enc-emit-modes! (w5 lls ofs mls n 2 2 2 0 0 0 o4 0 16000) (w6 o6 p6)
+                (let ((b1 (make-comp-block lits o6 p6 0)))
+                  (fe/fse-enc-emit-modes! (w6 lls ofs mls n 3 3 3 0 0 0 o6 0 16000) (w7 o7 p7)
+                    (check (fx= (fe/fse-enc-last-mode-byte w7) 252) "sealed retry earns Repeat")
+                    (let* ((b2 (make-comp-block lits o7 p7 1))
+                           (pl (cat plain plain)) (fr (wrap-frame (cat b1 b2) pl 80)))
+                      (verify-frame "stray-writes" fr pl 8388608)
+                      (cons fr pl))))))))))))
+
+;; The three table-state regression frames, each also bound for the live zstd -dc oracle.
+(def- test-table-state ((acc (list (pair str str)))) -> (list (pair str str))
+  (let ((n 64) (lits (make-lits 1024 29)))
+    (bind ((lls i32-vec) (ofs i32-vec) (mls i32-vec) (_ i64))
+          (fill-combo-seqs! (i32-vec-make n 0) (i32-vec-make n 0) (i32-vec-make n 0) 0 n nil nil nil 1)
+      (let ((llsa (i32-vec-set (u8-to-i32-copy lls) 0 24)))
+        (cons (build-stray-writes llsa ofs mls n lits)
+              (cons (build-mixed-failure llsa ofs mls n lits)
+                    (cons (build-fast-overflow-retry llsa ofs mls n lits) acc)))))))
+
+;; Every prepare and write entry point enforces the RFC 8878 count domain. Both neighbours of the
+;; domain fail on arrays long enough to hold them, while 98047 itself prepares and seals.
+(def- test-count-domain () -> bool
+  (let* ((lls (i32-vec-make 98048 4)) (ofs (i32-vec-make 98048 4)) (mls (i32-vec-make 98048 5))
+         (pks (i64-vec-make 98048 (fe/fse-enc-pack-seq 4 4 5))))
+    (check (fx< (fe/fse-enc-status (fe/fse-enc-prepare! (fe/make-fse-enc-ws) lls ofs mls -1 3)) 0) "prepare -1")
+    (check (fx< (fe/fse-enc-status (fe/fse-enc-prepare-modes! (fe/make-fse-enc-ws) lls ofs mls -1 0 0 0 0 0 0)) 0) "modes -1")
+    (check (fx< (fe/fse-enc-status (fe/fse-enc-prepare-fast! (fe/make-fse-enc-ws) lls ofs mls -1 64)) 0) "fast -1")
+    (check (fx< (fe/fse-enc-status (fe/fse-enc-prepare-packed! (fe/make-fse-enc-ws) pks -1 3)) 0) "packed -1")
+    (check (fx< (fe/fse-enc-status (fe/fse-enc-prepare-fast-packed! (fe/make-fse-enc-ws) pks -1)) 0) "fast packed -1")
+    (check (fx< (fe/fse-enc-status (fe/fse-enc-prepare! (fe/make-fse-enc-ws) lls ofs mls 98048 3)) 0) "prepare 98048")
+    (check (fx< (fe/fse-enc-status (fe/fse-enc-prepare-modes! (fe/make-fse-enc-ws) lls ofs mls 98048 0 0 0 0 0 0)) 0) "modes 98048")
+    (check (fx< (fe/fse-enc-status (fe/fse-enc-prepare-fast! (fe/make-fse-enc-ws) lls ofs mls 98048 64)) 0) "fast 98048")
+    (check (fx< (fe/fse-enc-status (fe/fse-enc-prepare-packed! (fe/make-fse-enc-ws) pks 98048 3)) 0) "packed 98048")
+    (check (fx< (fe/fse-enc-status (fe/fse-enc-prepare-fast-packed! (fe/make-fse-enc-ws) pks 98048)) 0) "fast packed 98048")
+    (check (fx= (fe/fse-enc-emit! ((fe/make-fse-enc-ws) lls ofs mls 98048 3 (u8-vec-make 4096 0) 0 4000) (_w _o p) p) -1)
+           "emit 98048")
+    (check (fx= (fe/fse-enc-write! ((fe/fse-enc-prepare-fast! (fe/make-fse-enc-ws) lls ofs mls 8 64)
+                                    lls ofs mls -1 (u8-vec-make 4096 0) 0 4000) (_w _o p) p) -1) "write -1")
+    (check (fx= (fe/fse-enc-write! ((fe/fse-enc-prepare-fast! (fe/make-fse-enc-ws) lls ofs mls 8 64)
+                                    lls ofs mls 98048 (u8-vec-make 4096 0) 0 4000) (_w _o p) p) -1) "write 98048")
+    (check (fx= (fe/fse-enc-write-packed! ((fe/make-fse-enc-ws) pks 8 (u8-vec-make 4096 0) 0 4000) (_w _o p) p) -1)
+           "packed write before prepare")
+    (check (fx= (fe/fse-enc-write-packed! ((fe/fse-enc-prepare-fast-packed! (fe/make-fse-enc-ws) pks 8)
+                                           pks -1 (u8-vec-make 4096 0) 0 4000) (_w _o p) p) -1) "packed write -1")
+    (check (fx= (fe/fse-enc-write-packed! ((fe/fse-enc-prepare-fast-packed! (fe/make-fse-enc-ws) pks 8)
+                                           pks 98048 (u8-vec-make 4096 0) 0 4000) (_w _o p) p) -1) "packed write 98048")
+    (check (fx= (fe/fse-enc-status (fe/fse-enc-prepare-modes! (fe/make-fse-enc-ws) lls ofs mls 98047 0 0 0 0 0 0)) 0) "modes 98047")
+    (check (fx= (fe/fse-enc-status (fe/fse-enc-prepare-fast! (fe/make-fse-enc-ws) lls ofs mls 98047 64)) 0) "fast 98047")
+    (check (fx= (fe/fse-enc-status (fe/fse-enc-prepare-packed! (fe/make-fse-enc-ws) pks 98047 3)) 0) "packed 98047")
+    (fe/fse-enc-emit! ((fe/make-fse-enc-ws) lls ofs mls 98047 3 (u8-vec-make 1181000 0) 0 1180000) (_w o1 p1)
+      (check (and (fx> p1 0) (fx= (u8-vec-ref o1 0) 255) (fx= (u8-vec-ref o1 1) 255) (fx= (u8-vec-ref o1 2) 255))
+             "98047 sequences seal behind the largest count field")
+      (fe/fse-enc-emit-fast-packed! ((fe/make-fse-enc-ws) pks 98047 (u8-vec-make 1181000 0) 0 1180000) (_w2 o2 p2)
+        (check (and (fx> p2 0) (fx= (u8-vec-ref o2 0) 255) (fx= (u8-vec-ref o2 1) 255) (fx= (u8-vec-ref o2 2) 255))
+               "98047 packed sequences seal too")
+        t))))
+
+;; Histogram-based preparation rejects every value outside the RFC 8878 tables, in both layouts.
+;; Since the histogram runs before activation, a rejection leaves committed tables ready to repeat.
+(def- test-value-domain () -> bool
+  (let* ((lls (i32-vec-make 8 4)) (ofs (i32-vec-make 8 4)) (mls (i32-vec-make 8 5))
+         (bad-ll-lo (i32-vec-set (u8-to-i32-copy lls) 3 -1))
+         (bad-ll-hi (i32-vec-set (u8-to-i32-copy lls) 3 131072))
+         (bad-ov (i32-vec-set (u8-to-i32-copy ofs) 3 0))
+         (bad-ov-neg (i32-vec-set (u8-to-i32-copy ofs) 3 -4))
+         (bad-ml-lo (i32-vec-set (u8-to-i32-copy mls) 3 2))
+         (bad-ml-hi (i32-vec-set (u8-to-i32-copy mls) 3 131073)))
+    (check (fx< (fe/fse-enc-status (fe/fse-enc-prepare! (fe/make-fse-enc-ws) bad-ll-lo ofs mls 8 3)) 0) "ll -1")
+    (check (fx< (fe/fse-enc-status (fe/fse-enc-prepare! (fe/make-fse-enc-ws) bad-ll-hi ofs mls 8 3)) 0) "ll 131072")
+    (check (fx< (fe/fse-enc-status (fe/fse-enc-prepare! (fe/make-fse-enc-ws) lls bad-ov mls 8 3)) 0) "ov 0")
+    (check (fx< (fe/fse-enc-status (fe/fse-enc-prepare! (fe/make-fse-enc-ws) lls bad-ov-neg mls 8 3)) 0) "ov negative")
+    (check (fx< (fe/fse-enc-status (fe/fse-enc-prepare! (fe/make-fse-enc-ws) lls ofs bad-ml-lo 8 3)) 0) "ml 2")
+    (check (fx< (fe/fse-enc-status (fe/fse-enc-prepare! (fe/make-fse-enc-ws) lls ofs bad-ml-hi 8 3)) 0) "ml 131073")
+    (check (fx< (fe/fse-enc-status (fe/fse-enc-prepare-modes! (fe/make-fse-enc-ws) lls bad-ov mls 8 0 0 0 0 0 0)) 0)
+           "forced modes validate too")
+    (check (fx< (fe/fse-enc-status
+                  (fe/fse-enc-prepare-packed! (fe/make-fse-enc-ws)
+                                              (i64-vec-set (i64-vec-make 8 (fe/fse-enc-pack-seq 4 4 5)) 3 (fe/fse-enc-pack-seq 4 0 5))
+                                              8 3)) 0)
+           "packed ov 0")
+    (check (fx< (fe/fse-enc-status
+                  (fe/fse-enc-prepare-packed! (fe/make-fse-enc-ws)
+                                              (i64-vec-set (i64-vec-make 8 (fe/fse-enc-pack-seq 4 4 5)) 3
+                                                           (fxor 4 (fxor (fxshl 131070 17) (fxshl 4 34))))
+                                              8 3)) 0)
+           "packed ml 131073")
+    (check (fx= (fe/fse-enc-status (fe/fse-enc-prepare! (fe/make-fse-enc-ws) (i32-vec-make 1 131071)
+                                                        (i32-vec-make 1 1) (i32-vec-make 1 131072) 1 3)) 0)
+           "largest ll and ml with the smallest offset")
+    (check (fx= (fe/fse-enc-status (fe/fse-enc-prepare! (fe/make-fse-enc-ws) (i32-vec-make 1 0)
+                                                        (i32-vec-make 1 4) (i32-vec-make 1 3) 1 3)) 0)
+           "smallest ll and ml")
+    (fe/fse-enc-emit-modes! ((fe/make-fse-enc-ws) lls ofs mls 8 2 2 2 0 0 0 (u8-vec-make 4096 0) 0 4000) (w1 _o p1)
+      (check (fx> p1 0) "value-domain prime")
+      (let (((w2 (!i32-vec 4096)) (fe/fse-enc-prepare! w1 bad-ll-hi ofs mls 8 3)))
+        (check (fx< (fe/fse-enc-status w2) 0) "bad value after a committed block")
+        (check (fx= (fe/fse-enc-status (fe/fse-enc-prepare-modes! w2 lls ofs mls 8 3 3 3 0 0 0)) 0)
+               "rejected values never reach activation, so Repeat survives")))))
+
+;; The finisher commits only an actual write. A fresh zero-filled buffer has a nonnegative cursor,
+;; a buffer with a plausible cursor looks sealed at a glance, a lone table header has real bytes in
+;; it, and the previous block sealed for real. None of them carries this prepare's write token,
+;; though, so none of them may earn Repeat for the pending tables.
+(def- test-finish-needs-write () -> bool
+  (let* ((lls (i32-vec-make 8 4)) (ofs (i32-vec-make 8 4)) (mls (i32-vec-make 8 5))
+         ((a1 (!i32-vec 4096)) (fe/fse-enc-prepare-modes! (fe/make-fse-enc-ws) lls ofs mls 8 2 2 2 0 0 0))
+         ((a2 (!i32-vec 4096)) (fe/fse-enc-finish-write! a1 (u8-vec-make 4096 0))) (sa (fe/fse-enc-status a2))
+         ((a3 (!i32-vec 4096)) (fe/fse-enc-prepare-modes! a2 lls ofs mls 8 3 3 3 0 0 0))
+         ((b1 (!i32-vec 4096)) (fe/fse-enc-prepare-modes! (fe/make-fse-enc-ws) lls ofs mls 8 2 2 2 0 0 0))
+         ((b2 (!i32-vec 4096))
+          (fe/fse-enc-finish-write! b1 (u8-vec-set-u32 (u8-vec-make 4096 0) 4092 100)))
+         (sb (fe/fse-enc-status b2))
+         ((b3 (!i32-vec 4096)) (fe/fse-enc-prepare-modes! b2 lls ofs mls 8 3 3 3 0 0 0))
+         ((c1 (!i32-vec 4096)) (fe/fse-enc-prepare-modes! (fe/make-fse-enc-ws) lls ofs mls 8 2 2 2 0 0 0))
+         ((oh !u8-vec) (fe/fse-write-header! c1 384 36 (i32-vec-ref c1 4033) (u8-vec-make 4096 0) 0 4000))
+         (ph (fe/fse-enc-out-pos oh))
+         ((c2 (!i32-vec 4096)) (fe/fse-enc-finish-write! c1 oh)) (sc (fe/fse-enc-status c2))
+         ((c3 (!i32-vec 4096)) (fe/fse-enc-prepare-modes! c2 lls ofs mls 8 3 3 3 0 0 0)))
+    (check (and (fx< sa 0) (fx< (fe/fse-enc-status a3) 0)) "finish without a write must not commit Repeat")
+    (check (and (fx< sb 0) (fx< (fe/fse-enc-status b3) 0)) "a nonnegative cursor alone must not commit Repeat")
+    (check (and (fx> ph 0) (fx< sc 0) (fx< (fe/fse-enc-status c3) 0)) "a table header alone must not commit Repeat")
+    (check (fx= (fe/fse-enc-out-pos
+                  (fe/fse-write-header! (fe/make-fse-enc-ws) 384 36 6 (u8-vec-make 4096 0) -1 4000)) -1)
+           "fse-write-header! rejects a negative output position")
+    ;; An earlier sealed block is stale once a new prepare replaces the tables, even though the
+    ;; buffer itself still holds a perfectly good block. Only writing the retry earns Repeat.
+    (fe/fse-enc-emit-modes! ((fe/make-fse-enc-ws) lls ofs mls 8 2 2 2 0 0 0 (u8-vec-make 4096 0) 0 4000)
+                            (w1 o1 p1)
+      (check (fx> p1 0) "stale-token prime block")
+      (let* (((w2 (!i32-vec 4096)) (fe/fse-enc-prepare-modes! w1 lls ofs mls 8 2 2 2 0 0 0))
+             ((w3 (!i32-vec 4096)) (fe/fse-enc-finish-write! w2 o1)) (s3 (fe/fse-enc-status w3))
+             ((w4 (!i32-vec 4096)) (fe/fse-enc-prepare-modes! w3 lls ofs mls 8 3 3 3 0 0 0)))
+        (check (and (fx< s3 0) (fx< (fe/fse-enc-status w4) 0))
+               "an earlier sealed block must not commit a later prepare")
+        (fe/fse-enc-emit-modes! (w4 lls ofs mls 8 2 2 2 0 0 0 o1 0 4000) (w5 _o5 p5)
+          (check (fx> p5 0) "stale-token retry seals")
+          (check (fx= (fe/fse-enc-status (fe/fse-enc-prepare-modes! w5 lls ofs mls 8 3 3 3 0 0 0)) 0)
+                 "writing the retry earns Repeat"))))))
+
+;; Two fresh workspaces issue the same first prepare counter, so the counter alone can't tell their
+;; blocks apart. Sealing an RLE block in A and finishing B with it must therefore fail on the section
+;; itself, because B prepared different RLE symbols, and B earns Repeat only by writing its own block.
+(def- test-cross-workspace-rle () -> bool
+  (let* ((lls-a (i32-vec-make 8 4)) (ofs-a (i32-vec-make 8 4)) (mls-a (i32-vec-make 8 5))
+         (lls-b (i32-vec-make 8 9)) (ofs-b (i32-vec-make 8 8)) (mls-b (i32-vec-make 8 10)))
+    (fe/fse-enc-emit-modes! ((fe/make-fse-enc-ws) lls-a ofs-a mls-a 8 1 1 1 0 0 0 (u8-vec-make 4096 0) 0 4000)
+                            (_wa oa pa)
+      (check (fx> pa 0) "cross-workspace RLE block seals in A")
+      (let* (((b1 (!i32-vec 4096)) (fe/fse-enc-prepare-modes! (fe/make-fse-enc-ws) lls-b ofs-b mls-b 8 1 1 1 0 0 0))
+             ((b2 (!i32-vec 4096)) (fe/fse-enc-finish-write! b1 oa)) (sb (fe/fse-enc-status b2))
+             ((b3 (!i32-vec 4096)) (fe/fse-enc-prepare-modes! b2 lls-b ofs-b mls-b 8 3 3 3 0 0 0)))
+        (check (and (fx< sb 0) (fx< (fe/fse-enc-status b3) 0))
+               "A's RLE block must not commit Repeat on B")
+        (fe/fse-enc-emit-modes! (b3 lls-b ofs-b mls-b 8 1 1 1 0 0 0 oa 0 4000) (b4 _ob pb)
+          (check (fx> pb 0) "cross-workspace RLE retry seals in B")
+          (check (fx= (fe/fse-enc-status (fe/fse-enc-prepare-modes! b4 lls-b ofs-b mls-b 8 3 3 3 0 0 0)) 0)
+                 "writing B's own RLE block earns Repeat"))))))
+
+;; The same collision with Custom FSE tables. The counts, modes and counters all match here as well,
+;; so only the normalized counts inside the headers separate A's block from the tables B prepared.
+(def- test-cross-workspace-custom () -> bool
+  (let* ((lls-b (i32-vec-make 48 9)) (ofs-b (i32-vec-make 48 8)) (mls-b (i32-vec-make 48 10)))
+    (bind ((lls-a i32-vec) (ofs-a i32-vec) (mls-a i32-vec) (_a i64))
+          (fill-combo-seqs! (i32-vec-make 48 0) (i32-vec-make 48 0) (i32-vec-make 48 0) 0 48 nil nil nil 0)
+      (fe/fse-enc-emit-modes! ((fe/make-fse-enc-ws) lls-a ofs-a mls-a 48 2 2 2 0 0 0 (u8-vec-make 4096 0) 0 4000)
+                              (_wa oa pa)
+        (check (fx> pa 0) "cross-workspace Custom block seals in A")
+        (let* (((b1 (!i32-vec 4096)) (fe/fse-enc-prepare-modes! (fe/make-fse-enc-ws) lls-b ofs-b mls-b 48 2 2 2 0 0 0))
+               ((b2 (!i32-vec 4096)) (fe/fse-enc-finish-write! b1 oa)) (sb (fe/fse-enc-status b2)))
+          (check (and (fx< sb 0)
+                      (fx< (fe/fse-enc-status (fe/fse-enc-prepare-modes! b2 lls-b ofs-b mls-b 48 3 3 3 0 0 0)) 0))
+                 "A's Custom tables must not commit Repeat on B"))))))
+
+;; A section needn't start at byte zero, because a frame writer puts headers before it. The trailer
+;; records where the write stage actually put the section, and the finisher checks the bytes there.
+(def- test-finish-at-offset () -> bool
+  (let* ((lls (i32-vec-make 8 4)) (ofs (i32-vec-make 8 4)) (mls (i32-vec-make 8 5)))
+    (fe/fse-enc-emit-modes! ((fe/make-fse-enc-ws) lls ofs mls 8 2 2 2 0 0 0 (u8-vec-make 4096 0) 37 4000)
+                            (w1 _o1 p1)
+      (check (fx> p1 37) "Custom block seals at a nonzero offset")
+      (check (fx= (fe/fse-enc-status (fe/fse-enc-prepare-modes! w1 lls ofs mls 8 3 3 3 0 0 0)) 0)
+             "a section at a nonzero offset still earns Repeat"))))
+
+;; The prepare counter carries from its low half into its high half, and it fails closed at the top
+;; of its 60 bits rather than wrapping. Wrapping would reissue an old counter, which is exactly how
+;; a token from long ago could come back to life, so the last usable counter works and the next fails.
+(def- test-counter-carry-and-limit () -> bool
+  (let* ((lls (i32-vec-make 8 4)) (ofs (i32-vec-make 8 4)) (mls (i32-vec-make 8 5))
+         ((wc (!i32-vec 4096)) (i32-vec-set (fe/make-fse-enc-ws) 4042 1073741823)))
+    (fe/fse-enc-emit-modes! (wc lls ofs mls 8 1 1 1 0 0 0 (u8-vec-make 4096 0) 0 4000) (w1 _o1 p1)
+      (check (and (fx> p1 0) (fx= (i32-vec-ref w1 4042) 0) (fx= (i32-vec-ref w1 4043) 1))
+             "the prepare counter carries into its high half")
+      (check (fx= (fe/fse-enc-status (fe/fse-enc-prepare-modes! w1 lls ofs mls 8 3 3 3 0 0 0)) 0)
+             "a carried counter still commits normally")
+      (let (((wx (!i32-vec 4096))
+             (i32-vec-set (i32-vec-set (fe/make-fse-enc-ws) 4042 1073741822) 4043 1073741823)))
+        (fe/fse-enc-emit-modes! (wx lls ofs mls 8 1 1 1 0 0 0 (u8-vec-make 4096 0) 0 4000) (w2 o2 p2)
+          (check (fx> p2 0) "the last 60-bit counter still seals a block")
+          (let* (((w3 (!i32-vec 4096)) (fe/fse-enc-prepare-modes! w2 lls ofs mls 8 3 3 3 0 0 0))
+                 (s3 (fe/fse-enc-status w3))
+                 ((w4 (!i32-vec 4096)) (fe/fse-enc-finish-write! w3 o2)))
+            (check (and (fx< s3 0) (fx< (fe/fse-enc-status w4) 0)
+                        (fx= (i32-vec-ref w4 4042) 1073741823) (fx= (i32-vec-ref w4 4043) 1073741823))
+                   "an exhausted counter fails closed instead of wrapping")))))))
+
+;; Counting sequence argument: it bumps the first literal length in place and consumes the unique
+;; vector, so a macro that spliced the expression in twice could not even pass uniqueness checking.
+(def- counted-lls! ((v !i32-vec)) -> !i32-vec (i32-vec-set v 0 (fx+ (i32-vec-ref v 0) 1)))
+
+;; Counting packed argument, where the same bump lands in the first word's literal-length field.
+(def- counted-pks! ((v !i64-vec)) -> !i64-vec (i64-vec-set v 0 (fx+ (i64-vec-ref v 0) 1)))
+
+;; Counting sequence count: the stored 7 becomes 8, and consuming the counter keeps a second
+;; evaluation from quietly turning the count into 9.
+(def- counted-nseq! ((v !i32-vec)) -> i64
+  (let (((v1 !i32-vec) (i32-vec-set v 0 (fx+ (i32-vec-ref v 0) 1)))) (i32-vec-ref v1 0)))
+
+;; Every emit macro binds its arguments once before prepare and write. The auto case also compares
+;; bytes with a hand-built reference, which shows at run time that the counter moved exactly once.
+(def- test-emit-args-once () -> bool
+  (let* ((ofs (i32-vec-make 8 4)) (mls (i32-vec-make 8 5))
+         (lls5 (i32-vec-set (u8-to-i32-copy (i32-vec-make 8 4)) 0 5))
+         (want (fe/fse-enc-emit! ((fe/make-fse-enc-ws) lls5 ofs mls 8 3 (u8-vec-make 4096 0) 0 4000)
+                                 (_w o p) (bytes-from-tvec o 0 p)))
+         ((a1 !i32-vec) (i32-vec-make 8 4)) ((a2 !i32-vec) (i32-vec-make 8 4))
+         ((a3 !i32-vec) (i32-vec-make 8 4))
+         ((q1 !i64-vec) (i64-vec-make 8 (fe/fse-enc-pack-seq 4 4 5)))
+         ((q2 !i64-vec) (i64-vec-make 8 (fe/fse-enc-pack-seq 4 4 5)))
+         ((c1 !i32-vec) (i32-vec-make 1 7)) ((c2 !i32-vec) (i32-vec-make 1 7))
+         ((c3 !i32-vec) (i32-vec-make 1 7)) ((c4 !i32-vec) (i32-vec-make 1 7))
+         ((c5 !i32-vec) (i32-vec-make 1 7)))
+    (fe/fse-enc-emit! ((fe/make-fse-enc-ws) (counted-lls! a1) ofs mls (counted-nseq! c1) 3
+                       (u8-vec-make 4096 0) 0 4000) (_w1 o1 p1)
+      (check (equal (bytes-from-tvec o1 0 p1) want) "emit! evaluates its counting arguments once")
+      (fe/fse-enc-emit-modes! ((fe/make-fse-enc-ws) (counted-lls! a2) ofs mls (counted-nseq! c2)
+                               2 2 2 0 0 0 (u8-vec-make 4096 0) 0 4000) (_w2 _o2 p2)
+        (check (fx> p2 0) "emit-modes! evaluates its counting arguments once")
+        (fe/fse-enc-emit-fast! ((fe/make-fse-enc-ws) (counted-lls! a3) ofs mls (counted-nseq! c3) 64
+                                (u8-vec-make 4096 0) 0 4000) (_w3 _o3 p3)
+          (check (fx> p3 0) "emit-fast! evaluates its counting arguments once")
+          (fe/fse-enc-emit-packed! ((fe/make-fse-enc-ws) (counted-pks! q1) (counted-nseq! c4) 3
+                                    (u8-vec-make 4096 0) 0 4000) (_w4 _o4 p4)
+            (check (fx> p4 0) "emit-packed! evaluates its counting arguments once")
+            (fe/fse-enc-emit-fast-packed! ((fe/make-fse-enc-ws) (counted-pks! q2) (counted-nseq! c5)
+                                           (u8-vec-make 4096 0) 0 4000) (_w5 _o5 p5)
+              (check (fx> p5 0) "emit-fast-packed! evaluates its counting arguments once")
+              t)))))))
+
+;; A limit far below the sealed size overflows partway through the bit-writing loop, rather than
+;; at the final seal. The output is exactly lim + 16 bytes here, so the guarded loop has only the
+;; documented padding to spill into, and neither layout may commit the tables it failed to send.
+(def- test-mid-loop-overflow () -> bool
+  (let* ((n 256) (lls (i32-vec-make n 4)) (ofs (i32-vec-make n 4)) (mls (i32-vec-make n 5))
+         (pks (i64-vec-make n (fe/fse-enc-pack-seq 4 4 5)))
+         (full (fe/fse-enc-emit-fast! ((fe/make-fse-enc-ws) lls ofs mls n 64 (u8-vec-make 8192 0) 0 8000)
+                                      (_w _o p) p)))
+    (check (fx> full 64) "mid-loop overflow reference is well past the tight limit")
+    (fe/fse-enc-emit-fast! ((fe/make-fse-enc-ws) lls ofs mls n 64 (u8-vec-make 32 0) 0 16) (w1 _o1 p1)
+      (check (and (fx= p1 -1) (fx< (fe/fse-enc-status w1) 0)) "arrays overflow partway through the loop")
+      (check (fx< (fe/fse-enc-status (fe/fse-enc-prepare-modes! w1 lls ofs mls n 3 3 3 0 0 0)) 0)
+             "a mid-loop arrays overflow commits nothing")
+      (fe/fse-enc-emit-fast-packed! ((fe/make-fse-enc-ws) pks n (u8-vec-make 32 0) 0 16) (w2 _o2 p2)
+        (check (and (fx= p2 -1) (fx< (fe/fse-enc-status w2) 0)) "packed overflow partway through the loop")
+        (check (fx< (fe/fse-enc-status (fe/fse-enc-prepare-modes! w2 lls ofs mls n 3 3 3 0 0 0)) 0)
+               "a mid-loop packed overflow commits nothing")))))
+
+;; Fills the allocation probe's packed sequences with small, varied values that take the flat fast loop.
+(def- fill-probe-seqs! ((dst !i64-vec) (i i64) (n i64)) -> i64-vec
+  (if (fx>= i n) dst
+    (fill-probe-seqs! (i64-vec-set dst i (fe/fse-enc-pack-seq (fxand i 15) (fx+ 4 (fxand (fx* i 7) 63))
+                                                              (fx+ 3 (fxand (fx* i 5) 31))))
+                      (fx+ i 1) n)))
+
+;; Emits blocks more fast packed blocks on the warm workspace, requiring the same sealed size each time.
+(def- spin-fse-blocks ((i i64) (blocks i64) (seqs &i64-vec) (ws (!i32-vec 4096)) (out !u8-vec) (want i64)) -> bool
+  (if (fx>= i blocks) t
+    (fe/fse-enc-emit-fast-packed! (ws seqs 512 out 0 8000) (w1 o1 p1)
+      (and (fx= p1 want) (spin-fse-blocks (fx+ i 1) blocks seqs w1 o1 want)))))
+
+;; Warms one block, then emits blocks more. The runner compares ALLOC_BYTES for 0 and 2000 blocks.
+(def- run-gc-probe ((blocks i64)) -> str
+  (let* ((seqs (fill-probe-seqs! (i64-vec-make 512 0) 0 512))
+         ((ws (!i32-vec 4096)) (fe/make-fse-enc-ws)) ((out !u8-vec) (u8-vec-make 8192 0)))
+    (fe/fse-enc-emit-fast-packed! (ws seqs 512 out 0 8000) (w1 o1 p1)
+      (if (and (fx> p1 0) (spin-fse-blocks 0 blocks seqs w1 o1 p1))
+        "ZSTD_FSE_ENC_ALLOC_OK"
+        (error "zstd_fse_enc_test FAIL: allocation probe block size changed")))))
+
+;; Baseline for the allocation probe: identical setup and warm block, with no further blocks.
+(def gc-probe-0 () -> str (run-gc-probe 0))
+
+;; Warm half of the probe. Its ALLOC_BYTES must match gc-probe-0 exactly, for 0 B per block.
+(def gc-probe-2000 () -> str (run-gc-probe 2000))
+
+;; Builds and self-verifies all 110+ Zstd test frames (returning list of (frame . plain) pairs for live zstd -dc oracle).
+(def build-oracle-frames () -> (list (pair str str))
+  (->> nil
+    (test-all-64-combos 0)
+    test-repeat-and-reset
+    (test-minus-one-probs 0)
+    (test-seq-counts-loop
+      (list 0 1 2 15 16 127 128 255 256 32511 32512 43690)
+      nil)
+    (test-seq-counts-loop (list 32512 43690) t)
+    test-wide-and-large-offsets
+    test-extra-edge-frames
+    test-table-state))
+
+;; Frames and plaintext digests as one hex batch: [u32 frame length][32-byte SHA-256][frame] per frame.
+;; The package runner decodes every frame with zstd -dc and compares digests, so the pure test needs no files.
+(def- oracle-batch ((frames (list (pair str str))) (sb !strbuf)) -> str
+  (if (null frames) (strbuf-to-str sb)
+    (let* ((fr (car (car frames))) (pl (cdr (car frames)))
+           ((s1 !strbuf) (strbuf-push-u32! sb (len fr)))
+           ((s2 !strbuf) (strbuf-push-str! s1 (sha256 pl))))
+      (oracle-batch (cdr frames) (strbuf-push-str! s2 fr)))))
+
+;; Exports all oracle frames for the live zstd -dc check in tests/run_pkg_test.aln.
+(def oracle-frames-hex () -> str (cr/hex-encode (oracle-batch (build-oracle-frames) (strbuf-new 1048576))))
+
+;; Entry point: all 113 frames through lib/zstd.aln, wide bitstreams, parity, domains and the alloc probe.
+(def main () -> str
+  (let ((frames (build-oracle-frames)))
+    (check (fx= (length frames) 113) (cat "expected 113 frames, got " (str (length frames))))
+    (test-count-domain)
+    (test-value-domain)
+    (test-finish-needs-write)
+    (test-cross-workspace-rle)
+    (test-cross-workspace-custom)
+    (test-finish-at-offset)
+    (test-counter-carry-and-limit)
+    (test-emit-args-once)
+    (test-mid-loop-overflow)
+    (check (equal (gc-probe-2000) "ZSTD_FSE_ENC_ALLOC_OK") "allocation probe")
+    "ZSTD_FSE_ENC_OK ALL_TESTS_PASSED"))

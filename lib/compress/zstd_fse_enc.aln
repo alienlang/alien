@@ -1,0 +1,1178 @@
+;;; Pure-Alien zero-allocation RFC 8878 Zstandard FSE sequence encoder (all 4 modes, 64 combinations,
+;;; O(1) L1 fast mode, register-resident branchless reverse writer, zero structs / +0 B decompress -Os).
+;;; Workspace (!i32-vec 4096, 16 KiB): active sym_tt(0), init(192), prev_norm(384), state_table(512..1791),
+;;; scratch hist(1792)/norm(1920)/sub_pos(1984)/spread(2048), predef cache(2560..2955),
+;;; predef flat LUTs ml(3072)/ll(3584)/of(3840), predef norm(3904..4031), meta+masks(4032..4095).
+;;; Repeat validity is a two-phase state machine. The committed mask (4032) names exactly the lanes whose
+;;; active table the decoder already holds, while the pending mask (4036) names lanes a prepare replaced
+;;; but no block has carried yet; the prepared sequence count (4037, -1 for none) binds one write to that
+;;; prepare. Activation clears its committed lane because it overwrites the only copy of that table, and
+;;; a write commits pending lanes only after the section seals inside its limit. Every prepare or write
+;;; error drops pending and prepared state, so a failed table can never come back as Repeat, and a
+;;; 0-sequence block leaves the committed lanes untouched. Each prepare also advances a 60-bit counter
+;;; in ws[4042..4043] that fails closed instead of wrapping, and only a write stage that seals may stamp
+;;; that counter and the section start into its output trailer. The finisher then checks the section
+;;; itself, comparing its count, modes and every table header exactly against ws. Alien has no mutable
+;;; globals, so a pure workspace cannot carry a process-unique identity under --caps none; it doesn't need
+;;; one here, because Repeat is safe exactly when the sealed section carries the pending tables, and a
+;;; fresh, stale, header-only or other-workspace buffer with different tables commits nothing.
+;;; Writing therefore consumes !ws: Alien cannot
+;;; return two unique values from one function, so fse-enc-write! and fse-enc-write-packed! are hygienic
+;;; macros over exported stages, following the decompression workspace in zstd_wksp.
+(module compress.zstd_fse_enc
+  (export mode-predefined mode-rle mode-fse mode-repeat make-fse-enc-ws fse-enc-reset! fse-enc-status
+          fse-enc-out-pos fse-enc-last-mode-byte fse-enc-last-logs ll-to-code ml-to-code of-to-code
+          fse-enc-pack-seq fse-normalize-counts! fse-write-header! fse-build-ctable! fse-enc-prepare!
+          fse-enc-prepare-modes! fse-enc-prepare-fast! fse-enc-prepare-packed! fse-enc-prepare-fast-packed!
+          fse-enc-write-stage! fse-enc-write-packed-stage! fse-enc-finish-write!
+          fse-enc-write! fse-enc-write-packed! fse-enc-emit! fse-enc-emit-modes! fse-enc-emit-fast!
+          fse-enc-emit-packed! fse-enc-emit-fast-packed!)
+
+  ;; RFC 8878 Section 3.1.1.3.2 Predefined symbol compression mode constant.
+  (def mode-predefined () -> i64 0)
+
+  ;; RFC 8878 RLE symbol compression mode constant.
+  (def mode-rle () -> i64 1)
+
+  ;; RFC 8878 Custom FSE symbol compression mode constant.
+  (def mode-fse () -> i64 2)
+
+  ;; RFC 8878 Repeat symbol compression mode constant.
+  (def mode-repeat () -> i64 3)
+
+  ;; Packs one (ll, off-val, ml) sequence into a 60-bit fixnum. The caller must keep ll < 2^17
+  ;; (0 <= ll <= 131071), ml <= 2^17 (3 <= ml <= 131072) and ov < 2^26, since wider values
+  ;; would alias neighbouring fields. Callers with ov >= 2^26 should use the array API instead.
+  (def fse-enc-pack-seq ((ll i64) (ov i64) (ml i64)) -> i64
+    (fxor (fxand ll 131071) (fxor (fxshl (fxand (fx- ml 3) 131071) 17) (fxshl ov 34))))
+
+  ;; Returns the last prepare status stored in ws (0 = ok, negative = error).
+  (def fse-enc-status ((ws (&i32-vec 4096))) -> i64 (i32-vec-ref ws 4039))
+
+  ;; Returns the last emitted Symbol_Compression_Modes byte stored in ws.
+  (def fse-enc-last-mode-byte ((ws (&i32-vec 4096))) -> i64 (i32-vec-ref ws 4040))
+
+  ;; Returns packed active table logs: ll_log | (of_log << 8) | (ml_log << 16).
+  (def fse-enc-last-logs ((ws (&i32-vec 4096))) -> i64
+    (fxor (fxand (i32-vec-ref ws 4033) 255)
+          (fxor (fxshl (fxand (i32-vec-ref ws 4034) 255) 8)
+                (fxshl (fxand (i32-vec-ref ws 4035) 255) 16))))
+
+  ;; Reads the output byte cursor stamped at out[len(out)-4..), returning -1 on overflow/error.
+  (def fse-enc-out-pos ((out &u8-vec)) -> i64
+    (let ((u (u8-vec-len out)))
+      (if (fx< u 4) -1
+        (let ((v (u8-vec-u32-at out (fx- u 4)))) (if (fx= v 4294967295) -1 v)))))
+
+  ;; Stamps the final output cursor (or sentinel 0xFFFFFFFF on error) into out[len(out)-4..).
+  (def- stamp-out-pos! ((out !u8-vec) (pos i64)) -> !u8-vec
+    (let ((u (u8-vec-len out)))
+      (if (fx< u 4) out (u8-vec-set-u32 out (fx- u 4) (if (fx< pos 0) 4294967295 pos)))))
+
+  ;; Clears the write token in out[len(out)-16..len(out)-4), where zero means no block sealed in out.
+  ;; The full 16-byte trailer is that token plus the cursor, so it stays inside the documented padding.
+  (def- clear-write-token! ((out !u8-vec)) -> !u8-vec
+    (let ((u (u8-vec-len out)))
+      (if (fx< u 16) out
+        (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 out (fx- u 16) 0) (fx- u 12) 0) (fx- u 8) 0))))
+
+  ;; Seals one write-stage result on success, and clears the token on any error. The token holds the
+  ;; 60-bit prepare counter as two 30-bit halves and then the section start, and this is the sole place
+  ;; a nonzero token is stamped, which ties the finisher to an actual write at a known offset.
+  (def- seal-write-stage! ((ws (&i32-vec 4096)) (out !u8-vec) (op i64)) -> !u8-vec
+    (let ((u (u8-vec-len out)))
+      (if (or (fx< u 16) (fx< (fse-enc-out-pos out) 0)) (clear-write-token! out)
+        (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 out (fx- u 16) (i32-vec-ref ws 4042))
+                                        (fx- u 12) (i32-vec-ref ws 4043))
+                        (fx- u 8) op))))
+
+  ;; Reads a 60-bit symbol coverage bitmask split across two 30-bit i32 slots ws[slot..slot+1].
+  (def- ws-get-mask ((ws (&i32-vec 4096)) (slot i64)) -> i64
+    (fxor (i32-vec-ref ws (fxand slot 4095)) (fxshl (i32-vec-ref ws (fxand (fx+ slot 1) 4095)) 30)))
+
+  ;; Writes a 60-bit symbol coverage bitmask split across two 30-bit i32 slots ws[slot..slot+1].
+  (def- ws-set-mask! ((ws (!i32-vec 4096)) (slot i64) (m i64)) -> (!i32-vec 4096)
+    (i32-vec-set (i32-vec-set ws (fxand slot 4095) (fxand m 1073741823))
+                 (fxand (fx+ slot 1) 4095) (fxshr m 30)))
+
+  ;; True when nseq lies outside the RFC 8878 Section 3.1.1.3.2 wire domain 0..98047 (= 32512 + 65535).
+  (def- nseq-out-of-domain? ((nseq i64)) -> bool (or (fx< nseq 0) (fx> nseq 98047)))
+
+  ;; Drops pending lanes and the prepared count with status st, keeping committed lanes and the mode byte.
+  (def- drop-prepared! ((ws (!i32-vec 4096)) (st i64)) -> (!i32-vec 4096)
+    (i32-vec-set (i32-vec-set (i32-vec-set ws 4036 0) 4037 -1) 4039 st))
+
+  ;; True when a counter half lies in its 30-bit range, which is what keeps the pair inside 60 bits.
+  (def- counter-half? ((n i64)) -> bool (and (fx>= n 0) (fx<= n 1073741823)))
+
+  ;; True when ws holds a live prepare counter: both halves in range and the pair itself nonzero.
+  (def- prepare-counter-live? ((ws (&i32-vec 4096))) -> bool
+    (let ((lo (i32-vec-ref ws 4042)) (hi (i32-vec-ref ws 4043)))
+      (and (counter-half? lo) (counter-half? hi) (or (fx> lo 0) (fx> hi 0)))))
+
+  ;; Opens or fails one prepare: pending, prepared count and mode byte clear, and the 60-bit counter in
+  ;; ws[4042..4043] advances, so a token left by an earlier block goes stale. It never wraps, though.
+  ;; An exhausted or out-of-range counter fails the prepare outright, since reissuing an old counter
+  ;; would revive an old token, and no real workspace prepares 2^60 blocks.
+  (def- start-prepare! ((ws (!i32-vec 4096)) (st i64)) -> (!i32-vec 4096)
+    (let ((lo (i32-vec-ref ws 4042)) (hi (i32-vec-ref ws 4043)))
+      (if (or (not (counter-half? lo)) (not (counter-half? hi))
+              (and (fx= lo 1073741823) (fx= hi 1073741823)))
+        (i32-vec-set (drop-prepared! ws -1) 4040 -1)
+        (let (((w1 (!i32-vec 4096)) (i32-vec-set (drop-prepared! ws st) 4040 -1)))
+          (if (fx< lo 1073741823) (i32-vec-set w1 4042 (fx+ lo 1))
+            (i32-vec-set (i32-vec-set w1 4042 0) 4043 (fx+ hi 1)))))))
+
+  ;; Records a 0-sequence prepare, which carries no tables and therefore retains every committed lane.
+  ;; An exhausted counter has already failed the prepare, so no count gets recorded in that case.
+  (def- prepare-zero! ((ws (!i32-vec 4096))) -> (!i32-vec 4096)
+    (let (((w1 (!i32-vec 4096)) (start-prepare! ws 0)))
+      (if (fx< (i32-vec-ref w1 4039) 0) w1 (i32-vec-set w1 4037 0))))
+
+  ;; Encodes wide power-of-two lengths or offsets as symbol | (eb << 8) | (ev << 16).
+  (defmacro wide-code (n bias)
+    `(let* ((v# ,n) (w# (fxxor (i64-clz v#) 63)))
+       (fxor (fx+ w# ,bias) (fxor (fxshl w# 8) (fxshl (fxxor v# (fxshl 1 w#)) 16)))))
+
+  ;; Maps literal length ll (0..131071) to packed (code | (eb << 8) | (ev << 16)) per RFC 8878 Table 6.
+  (def ll-to-code ((ll i64)) -> i64
+    (if (fx< ll 64)
+      (vec-ref #(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 272 65808 273 65809 274 65810 275 65811
+                 532 66068 131604 197140 533 66069 131605 197141 790 66326 131862 197398 262934 328470 394006 459542
+                 791 66327 131863 197399 262935 328471 394007 459543 1048 66584 132120 197656 263192 328728 394264 459800
+                 525336 590872 656408 721944 787480 853016 918552 984088)
+               (fxand ll 63))
+      (wide-code ll 19)))
+
+  ;; Maps match length ml (3..131072) to packed (code | (eb << 8) | (ev << 16)) per RFC 8878 Table 7.
+  (def ml-to-code ((ml i64)) -> i64
+    (let ((n (fx- ml 3)))
+      (if (fx< n 128)
+        (vec-ref #(0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31
+                   288 65824 289 65825 290 65826 291 65827 548 66084 131620 197156 549 66085 131621 197157
+                   806 66342 131878 197414 262950 328486 394022 459558 807 66343 131879 197415 262951 328487 394023 459559
+                   1064 66600 132136 197672 263208 328744 394280 459816 525352 590888 656424 721960 787496 853032 918568 984104
+                   1065 66601 132137 197673 263209 328745 394281 459817 525353 590889 656425 721961 787497 853033 918569 984105
+                   1322 66858 132394 197930 263466 329002 394538 460074 525610 591146 656682 722218 787754 853290 918826 984362
+                   1049898 1115434 1180970 1246506 1312042 1377578 1443114 1508650 1574186 1639722 1705258
+                   1770794 1836330 1901866 1967402 2032938)
+                 (fxand n 127))
+        (wide-code n 36))))
+
+  ;; Maps positive offset value ov (1..2^31-1) to packed (code | (code << 8) | (ev << 16)) per RFC 8878 Table 8.
+  (def of-to-code ((ov i64)) -> i64
+    (let ((code (fxxor (i64-clz ov) 63)))
+      (fxor code (fxor (fxshl code 8) (fxshl (fxxor ov (fxshl 1 code)) 16)))))
+
+  ;; Returns RFC 8878 Appendix A predefined normalized counts for lane kind (0=LL, 1=OF, 2=ML).
+  (def- predef-norm-vec ((kind i64)) -> (vec i64)
+    (cond
+      ((fx= kind 0) #(4 3 2 2 2 2 2 2 2 2 2 2 2 1 1 1 2 2 2 2 2 2 2 2 2 3 2 1 1 1 1 1 -1 -1 -1 -1))
+      ((fx= kind 1) #(1 1 1 1 1 1 2 2 2 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 -1 -1 -1 -1 -1))
+      (t #(1 4 3 2 2 2 2 2 2 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 1 -1 -1 -1 -1 -1 -1 -1))))
+
+  ;; Workspace offsets of prev_norm (384/420/452), hist (1792/1828/1860), and predef_norm (3904/3940/3969) for kind.
+  (def- lane-off ((kind i64) (a i64) (b i64) (c i64)) -> i64 (cond ((fx= kind 0) a) ((fx= kind 1) b) (t c)))
+
+  ;; Zeroes n consecutive slots starting at off in ws.
+  (def- ws-zero! ((ws (!i32-vec 4096)) (off i64) (i i64) (n i64)) -> (!i32-vec 4096)
+    (if (fx>= i n) ws (ws-zero! (i32-vec-set ws (fxand (fx+ off i) 4095) 0) off (fx+ i 1) n)))
+
+  ;; Copies n consecutive slots from ws[src..src+n) to ws[dst..dst+n).
+  (def- ws-copy! ((ws (!i32-vec 4096)) (dst i64) (src i64) (i i64) (n i64)) -> (!i32-vec 4096)
+    (if (fx>= i n) ws
+      (ws-copy! (i32-vec-set ws (fxand (fx+ dst i) 4095) (i32-vec-ref ws (fxand (fx+ src i) 4095)))
+                dst src (fx+ i 1) n)))
+
+  ;; Copies a static .rodata vector into ws[dst..dst+n).
+  (def- ws-copy-ro! ((ws (!i32-vec 4096)) (dst i64) (src (vec i64)) (i i64) (n i64)) -> (!i32-vec 4096)
+    (if (fx>= i n) ws
+      (ws-copy-ro! (i32-vec-set ws (fxand (fx+ dst i) 4095) (vec-ref src i)) dst src (fx+ i 1) n)))
+
+  ;; Places low-probability (-1) symbols at the top of spread_tmp[2048..2048+size) in ascending symbol order.
+  (def- build-place-rare! ((ws (!i32-vec 4096)) (noff i64) (s i64) (nsyms i64) (hi i64)) -> (!i32-vec 4096)
+    (cond
+      ((fx>= s nsyms) (i32-vec-set ws 4052 hi))
+      ((fx= (i32-vec-ref ws (fxand (fx+ noff s) 4095)) -1)
+       (build-place-rare! (i32-vec-set ws (fxand (fx+ 2048 hi) 4095) s) noff (fx+ s 1) nsyms (fx- hi 1)))
+      (t (build-place-rare! ws noff (fx+ s 1) nsyms hi))))
+
+  ;; Advances the RFC 8878 spread cursor past any reserved high slots (> hi).
+  (def- spread-next-pos ((pos i64) (step i64) (mask i64) (hi i64)) -> i64
+    (let ((p (fxand (fx+ pos step) mask)))
+      (if (fx> p hi) (spread-next-pos p step mask hi) p)))
+
+  ;; Spreads positive normalized counts from ws[noff..noff+nsyms) into spread_tmp[2048..2048+size).
+  (def- build-spread! ((ws (!i32-vec 4096)) (noff i64) (s i64) (rem i64) (nsyms i64)
+                       (pos i64) (step i64) (mask i64) (hi i64)) -> (!i32-vec 4096)
+    (if (fx> rem 0)
+      (build-spread! (i32-vec-set ws (fxand (fx+ 2048 pos) 4095) s)
+                     noff s (fx- rem 1) nsyms (spread-next-pos pos step mask hi) step mask hi)
+      (let ((j (fx+ s 1)))
+        (if (fx>= j nsyms) ws
+          (let ((c (i32-vec-ref ws (fxand (fx+ noff j) 4095))))
+            (build-spread! ws noff j (if (fx> c 0) c 0) nsyms pos step mask hi))))))
+
+  ;; Computes per-symbol cumulative starts (sub_pos[1984..]) and packs sym_tt[sym] = dfs_abs | (dnb_biased << 16).
+  (def- build-sym-tt! ((ws (!i32-vec 4096)) (noff i64) (s i64) (nsyms i64) (lg i64) (size i64)
+                       (tt-dst i64) (st-base i64) (cum i64)) -> (!i32-vec 4096)
+    (if (fx>= s nsyms) ws
+      (let ((raw (i32-vec-ref ws (fxand (fx+ noff s) 4095))))
+        (if (fx= raw 0)
+          (build-sym-tt! (i32-vec-set ws (fxand (fx+ tt-dst s) 4095) 0)
+                         noff (fx+ s 1) nsyms lg size tt-dst st-base cum)
+          (let* ((c (if (fx< raw 0) 1 raw))
+                 (mbo (fx- lg (fxxor (i64-clz c) 63)))
+                 (dnb (fx- (fxshl mbo 10) (fxshl c mbo)))
+                 (dfs (fx- (fx+ st-base cum) c))
+                 ((w1 (!i32-vec 4096)) (i32-vec-set ws (fxand (fx+ tt-dst s) 4095) (fxor (fxand dfs 65535) (fxshl dnb 16))))
+                 ((w2 (!i32-vec 4096)) (i32-vec-set w1 (fxand (fx+ 1984 s) 4095) cum)))
+            (build-sym-tt! w2 noff (fx+ s 1) nsyms lg size tt-dst st-base (fx+ cum c)))))))
+
+  ;; Fills state_table[st-dst..st-dst+size) with biased states (state + size) in symbol-grouped order.
+  (def- build-state-table! ((ws (!i32-vec 4096)) (st-dst i64) (state i64) (size i64)) -> (!i32-vec 4096)
+    (if (fx>= state size) ws
+      (let* ((s (i32-vec-ref ws (fxand (fx+ 2048 state) 4095)))
+             (p (i32-vec-ref ws (fxand (fx+ 1984 s) 4095)))
+             ((w1 (!i32-vec 4096)) (i32-vec-set ws (fxand (fx+ st-dst p) 4095) (fx+ state size))))
+        (build-state-table! (i32-vec-set w1 (fxand (fx+ 1984 s) 4095) (fx+ p 1)) st-dst (fx+ state 1) size))))
+
+  ;; Populates init_state[init-dst + s] with the first biased state for each live symbol s.
+  (def- build-init-states! ((ws (!i32-vec 4096)) (noff i64) (s i64) (nsyms i64)
+                            (init-dst i64) (st-dst i64) (cum i64)) -> (!i32-vec 4096)
+    (if (fx>= s nsyms) ws
+      (let ((raw (i32-vec-ref ws (fxand (fx+ noff s) 4095))))
+        (if (fx= raw 0)
+          (build-init-states! (i32-vec-set ws (fxand (fx+ init-dst s) 4095) 0)
+                              noff (fx+ s 1) nsyms init-dst st-dst cum)
+          (let ((c (if (fx< raw 0) 1 raw)))
+            (build-init-states! (i32-vec-set ws (fxand (fx+ init-dst s) 4095) (i32-vec-ref ws (fxand (fx+ st-dst cum) 4095)))
+                                noff (fx+ s 1) nsyms init-dst st-dst (fx+ cum c)))))))
+
+  ;; Builds a complete FSE encode table (sym_tt, init_state, state_table) from normalized counts at ws[noff..noff+nsyms).
+  (def fse-build-ctable! ((ws (!i32-vec 4096)) (noff i64) (nsyms i64) (lg i64)
+                          (tt-dst i64) (init-dst i64) (st-dst i64) (st-base i64)) -> (!i32-vec 4096)
+    (let* ((size (fxshl 1 lg)) (mask (fx- size 1))
+           (step (fx+ (fx+ (fxshr size 1) (fxshr size 3)) 3))
+           ((w1 (!i32-vec 4096)) (build-place-rare! ws noff 0 nsyms mask))
+           (hi (i32-vec-ref w1 4052))
+           ((w2 (!i32-vec 4096)) (build-spread! w1 noff -1 0 nsyms 0 step mask hi))
+           ((w3 (!i32-vec 4096)) (build-sym-tt! w2 noff 0 nsyms lg size tt-dst st-base 0))
+           ((w4 (!i32-vec 4096)) (build-state-table! w3 st-dst 0 size)))
+      (build-init-states! w4 noff 0 nsyms init-dst st-dst 0)))
+
+  ;; Packs one flat predefined entry: mask:6 | ps:6<<6 | w:3<<12 | eb:4<<15 | ev:5<<19 (ML/OF) or
+  ;; for LL (fused-ll?=t): mask:6 | ps:6<<6 | (w+eb):4<<12 | (ev<<w):10<<16 (fuses LL FSE + LL extra bits!).
+  (def- predef-flat-entry ((ws (&i32-vec 4096)) (tt-off i64) (st-off i64) (st-base i64) (sz i64)
+                           (sym i64) (grp i64) (eb i64) (ev i64) (fused-ll? bool)) -> i64
+    (let* ((st (fx+ (fxshl grp 4) sz))
+           (tt (i32-vec-ref ws (fxand (fx+ tt-off sym) 4095)))
+           (w (fxshr (fx+ st (fxshr tt 16)) 10))
+           (idx (fx+ st-off (fx- (fx+ (fxand tt 65535) (fxshr st w)) st-base)))
+           (ps (fx- (i32-vec-ref ws (fxand idx 4095)) sz))
+           (msk (fx- (fxshl 1 w) 1)))
+      (if fused-ll?
+        (fxor msk (fxor (fxshl ps 6) (fxor (fxshl (fx+ w eb) 12) (fxshl (fxshl ev w) 16))))
+        (fxor msk (fxor (fxshl ps 6) (fxor (fxshl w 12) (fxor (fxshl eb 15) (fxshl ev 19))))))))
+
+  ;; Populates precomputed flat predefined OF (3840..3903), LL (3584..3839), and ML (3072..3583) tables inside ws.
+  (def- populate-flat-of! ((ws (!i32-vec 4096)) (s i64)) -> (!i32-vec 4096)
+    (if (fx>= s 29) ws
+      (let* ((e0 (predef-flat-entry ws 2596 2860 1024 32 s 0 0 0 nil))
+             (e1 (predef-flat-entry ws 2596 2860 1024 32 s 1 0 0 nil))
+             (b (fx+ 3840 (fxshl s 1))))
+        (populate-flat-of! (i32-vec-set (i32-vec-set ws b e0) (fx+ b 1) e1) (fx+ s 1)))))
+
+  ;; Populates 4-group flat predefined LL (is-ll?=t, dst=3584, n=64) or ML (is-ll?=nil, dst=3072, n=128) LUT in ws.
+  (def- populate-flat-len! ((ws (!i32-vec 4096)) (is-ll? bool) (v i64) (n i64)) -> (!i32-vec 4096)
+    (if (fx>= v n) ws
+      (let* ((p (if is-ll? (ll-to-code v) (ml-to-code (fx+ v 3))))
+             (sym (fxand p 63)) (eb (fxand (fxshr p 8) 31)) (ev (fxshr p 16))
+             (tt-o (if is-ll? 2560 2625)) (st-o (if is-ll? 2796 2892)) (st-b (if is-ll? 512 1280))
+             (dst (fx+ (if is-ll? 3584 3072) (fxshl v 2)))
+             (e0 (predef-flat-entry ws tt-o st-o st-b 64 sym 0 eb ev is-ll?))
+             (e1 (predef-flat-entry ws tt-o st-o st-b 64 sym 1 eb ev is-ll?))
+             (e2 (predef-flat-entry ws tt-o st-o st-b 64 sym 2 eb ev is-ll?))
+             (e3 (predef-flat-entry ws tt-o st-o st-b 64 sym 3 eb ev is-ll?)))
+        (populate-flat-len! (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set ws dst e0) (fx+ dst 1) e1)
+                                                      (fx+ dst 2) e2) (fx+ dst 3) e3)
+                            is-ll? (fx+ v 1) n))))
+
+  ;; Resets repeat-table state in ws, committed and pending alike; call at frame start or on raw/RLE fallback.
+  ;; The counter in ws[4042..4043] deliberately survives, so a reset can never revive an old token.
+  (def fse-enc-reset! ((ws (!i32-vec 4096))) -> (!i32-vec 4096)
+    (let* (((w1 (!i32-vec 4096)) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set ws 4032 0) 4033 -1) 4034 -1) 4035 -1))
+           ((w2 (!i32-vec 4096)) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set w1 4036 0) 4037 -1) 4039 0) 4040 -1)))
+      (ws-zero! (i32-vec-set w2 4041 0) 4064 0 12)))
+
+  ;; Allocates and initializes one reusable 16 KiB (!i32-vec 4096) FSE encoder workspace with cached Appendix A tables.
+  (def make-fse-enc-ws () -> (!i32-vec 4096)
+    (let* (((w0 (!i32-vec 4096)) (i32-vec-make 4096 0))
+           ((w1 (!i32-vec 4096)) (ws-copy-ro! w0 3904 (predef-norm-vec 0) 0 36))
+           ((w2 (!i32-vec 4096)) (ws-copy-ro! w1 3940 (predef-norm-vec 1) 0 29))
+           ((w3 (!i32-vec 4096)) (ws-copy-ro! w2 3969 (predef-norm-vec 2) 0 53))
+           ((w4 (!i32-vec 4096)) (fse-build-ctable! w3 3904 36 6 2560 2678 2796 512))
+           ((w5 (!i32-vec 4096)) (fse-build-ctable! w4 3940 29 5 2596 2714 2860 1024))
+           ((w6 (!i32-vec 4096)) (fse-build-ctable! w5 3969 53 6 2625 2743 2892 1280))
+           ((w7 (!i32-vec 4096)) (populate-flat-of! w6 0))
+           ((w8 (!i32-vec 4096)) (populate-flat-len! w7 t 0 64))
+           ((w9 (!i32-vec 4096)) (populate-flat-len! w8 nil 0 128)))
+      (fse-enc-reset! w9)))
+
+  ;; Initial normalization pass: assigns -1 to low-prob symbols (2*freq*size < total) and rounded slots to others.
+  (def- norm-pass1! ((ws (!i32-vec 4096)) (hoff i64) (noff i64) (s i64) (nsyms i64)
+                      (total i64) (size i64) (still i64) (best-s i64) (best-f i64)) -> (!i32-vec 4096)
+    (if (fx>= s nsyms)
+      (i32-vec-set (i32-vec-set ws 4053 still) 4054 best-s)
+      (let ((f (i32-vec-ref ws (fxand (fx+ hoff s) 4095))))
+        (if (fx<= f 0)
+          (norm-pass1! (i32-vec-set ws (fxand (fx+ noff s) 4095) 0)
+                       hoff noff (fx+ s 1) nsyms total size still best-s best-f)
+          (let* ((nb-s (if (fx> f best-f) s best-s)) (nb-f (if (fx> f best-f) f best-f))
+                 (scaled (fx* f size)))
+            (if (fx< (fxshl scaled 1) total)
+              (norm-pass1! (i32-vec-set ws (fxand (fx+ noff s) 4095) -1)
+                           hoff noff (fx+ s 1) nsyms total size (fx- still 1) nb-s nb-f)
+              (let* ((q (fx/ scaled total))
+                     (p0 (if (fx>= (fxshl (fx- scaled (fx* q total)) 1) total) (fx+ q 1) q))
+                     (p (if (fx<= p0 0) 1 p0)))
+                (norm-pass1! (i32-vec-set ws (fxand (fx+ noff s) 4095) p)
+                             hoff noff (fx+ s 1) nsyms total size (fx- still p) nb-s nb-f))))))))
+
+  ;; Finds the symbol with norm[s] > 1 minimizing (freq[s] * 1024 / (norm[s] - 1)) to trim excess slots cleanly.
+  (def- norm-find-trim ((ws (&i32-vec 4096)) (hoff i64) (noff i64) (s i64) (nsyms i64)
+                        (best-s i64) (best-c i64)) -> i64
+    (if (fx>= s nsyms) best-s
+      (let ((c (i32-vec-ref ws (fxand (fx+ noff s) 4095))))
+        (if (fx<= c 1)
+          (norm-find-trim ws hoff noff (fx+ s 1) nsyms best-s best-c)
+          (let ((score (fx/ (fxshl (i32-vec-ref ws (fxand (fx+ hoff s) 4095)) 10) (fx- c 1))))
+            (if (or (fx< best-s 0) (fx< score best-c))
+              (norm-find-trim ws hoff noff (fx+ s 1) nsyms s score)
+              (norm-find-trim ws hoff noff (fx+ s 1) nsyms best-s best-c)))))))
+
+  ;; Trims excess (> 0) allocated slots one by one from symbols with norm[s] > 1 until sum(|norm|) == size.
+  (def- norm-trim! ((ws (!i32-vec 4096)) (hoff i64) (noff i64) (nsyms i64) (excess i64)) -> (!i32-vec 4096)
+    (if (fx<= excess 0) ws
+      (let ((idx (fxand (fx+ noff (norm-find-trim ws hoff noff 0 nsyms -1 0)) 4095)))
+        (norm-trim! (i32-vec-set ws idx (fx- (i32-vec-ref ws idx) 1)) hoff noff nsyms (fx- excess 1)))))
+
+  ;; Normalizes raw frequencies ws[hoff..hoff+nsyms) (sum = total) into ws[noff..noff+nsyms) summing to 2^lg.
+  (def fse-normalize-counts! ((ws (!i32-vec 4096)) (hoff i64) (noff i64) (nsyms i64)
+                              (total i64) (lg i64)) -> (!i32-vec 4096)
+    (let* ((size (fxshl 1 lg))
+           ((w1 (!i32-vec 4096)) (norm-pass1! ws hoff noff 0 nsyms total size size -1 -1))
+           (still (i32-vec-ref w1 4053)) (idx (fxand (fx+ noff (i32-vec-ref w1 4054)) 4095))
+           (cur (i32-vec-ref w1 idx)))
+      (cond
+        ((fx= still 0) w1)
+        ((fx> still 0) (i32-vec-set w1 idx (if (fx< cur 0) (fx+ 1 still) (fx+ cur still))))
+        (t (let ((excess (fx- 0 still)))
+             (if (and (fx> cur excess) (fx>= cur (fxshl excess 1)))
+               (i32-vec-set w1 idx (fx- cur excess))
+               (norm-trim! w1 hoff noff nsyms excess)))))))
+
+  ;; Counts consecutive zero entries in ws[noff + s .. noff + nsyms) starting at s.
+  (def- count-zero-run ((ws (&i32-vec 4096)) (noff i64) (s i64) (nsyms i64) (acc i64)) -> i64
+    (if (or (fx>= s nsyms) (not (fx= (i32-vec-ref ws (fxand (fx+ noff s) 4095)) 0))) acc
+      (count-zero-run ws noff (fx+ s 1) nsyms (fx+ acc 1))))
+
+  ;; Computes exact RFC 8878 FSE table header size in bits (for auto mode cost comparison, zero writes).
+  (def- hdr-bits-loop ((ws (&i32-vec 4096)) (noff i64) (s i64) (nsyms i64) (left i64) (bits i64)) -> i64
+    (if (or (fx<= left 0) (fx>= s nsyms)) bits
+      (let* ((c (i32-vec-ref ws (fxand (fx+ noff s) 4095))) (val (fx+ c 1))
+             (k (fxxor (i64-clz (fx+ left 1)) 63)) (half (fxshl 1 k))
+             (short (fx- (fx- (fxshl half 1) 2) left))
+             (b1 (fx+ bits (if (fx< val short) k (fx+ k 1)))))
+        (if (fx= c 0)
+          (let ((zr (count-zero-run ws noff (fx+ s 1) nsyms 0)))
+            (hdr-bits-loop ws noff (fx+ (fx+ s 1) zr) nsyms left (fx+ b1 (fxshl (fx+ (fx/ zr 3) 1) 1))))
+          (hdr-bits-loop ws noff (fx+ s 1) nsyms (fx- left (if (fx< c 0) 1 c)) b1)))))
+
+  ;; Returns exact byte length of the RFC 8878 FSE header for ws[noff..noff+nsyms) at accuracy log lg.
+  (def- fse-header-bytes ((ws (&i32-vec 4096)) (noff i64) (nsyms i64) (lg i64)) -> i64
+    (fxshr (fx+ (hdr-bits-loop ws noff 0 nsyms (fxshl 1 lg) 4) 7) 3))
+
+  ;; Flushes complete bytes from (bb, bc) into out[op..lim), storing updated (op, bb, bc) in out[u-12..u).
+  (def- hdr-flush-bytes! ((out !u8-vec) (op i64) (lim i64) (bb i64) (bc i64)) -> !u8-vec
+    (cond
+      ((fx< bc 8)
+       (let ((u (u8-vec-len out)))
+         (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 out (fx- u 12) op) (fx- u 8) bb) (fx- u 4) bc)))
+      ((fx>= op lim) (u8-vec-set-u32 out (fx- (u8-vec-len out) 12) 4294967295))
+      (t (hdr-flush-bytes! (u8-vec-set out op (fxand bb 255)) (fx+ op 1) lim (fxshr bb 8) (fx- bc 8)))))
+
+  ;; Emits 2-bit repeat chunks for a zero-probability run of length zr into out via hdr-flush-bytes!.
+  (def- hdr-emit-zrun! ((out !u8-vec) (op i64) (lim i64) (bb i64) (bc i64) (zr i64)) -> !u8-vec
+    (let* ((chunk (if (fx>= zr 3) 3 zr))
+           ((o1 !u8-vec) (hdr-flush-bytes! out op lim (fxor bb (fxshl chunk bc)) (fx+ bc 2)))
+           (u (u8-vec-len o1)) (op1 (u8-vec-u32-at o1 (fx- u 12))))
+      (if (or (fx= op1 4294967295) (fx< zr 3)) o1
+        (let ((nb (u8-vec-u32-at o1 (fx- u 8))) (nc (u8-vec-u32-at o1 (fx- u 4))))
+          (hdr-emit-zrun! o1 op1 lim nb nc (fx- zr 3))))))
+
+  ;; Writes RFC 8878 Section 4.1.1 truncated-binary normalized counts from ws[noff..noff+nsyms) into out.
+  (def- hdr-write-loop! ((ws (&i32-vec 4096)) (noff i64) (s i64) (nsyms i64) (left i64)
+                         (out !u8-vec) (op i64) (lim i64) (bb i64) (bc i64)) -> !u8-vec
+    (cond
+      ((fx= op 4294967295) (stamp-out-pos! out -1))
+      ((or (fx<= left 0) (fx>= s nsyms))
+       (if (fx> bc 0)
+         (if (fx>= op lim) (stamp-out-pos! out -1)
+           (stamp-out-pos! (u8-vec-set out op (fxand bb 255)) (fx+ op 1)))
+         (stamp-out-pos! out op)))
+      (t
+       (let* ((c (i32-vec-ref ws (fxand (fx+ noff s) 4095))) (val (fx+ c 1))
+              (k (fxxor (i64-clz (fx+ left 1)) 63)) (half (fxshl 1 k))
+              (short (fx- (fx- (fxshl half 1) 2) left))
+              (nb (if (fx< val short) k (fx+ k 1)))
+              (code (if (fx>= val half) (fx+ val short) val))
+              ((o1 !u8-vec) (hdr-flush-bytes! out op lim (fxor bb (fxshl code bc)) (fx+ bc nb)))
+              (u (u8-vec-len o1)) (op1 (u8-vec-u32-at o1 (fx- u 12))))
+         (if (fx= op1 4294967295) (stamp-out-pos! o1 -1)
+           (let ((bb1 (u8-vec-u32-at o1 (fx- u 8))) (bc1 (u8-vec-u32-at o1 (fx- u 4))))
+             (if (fx= c 0)
+               (let* ((zr (count-zero-run ws noff (fx+ s 1) nsyms 0))
+                      ((o2 !u8-vec) (hdr-emit-zrun! o1 op1 lim bb1 bc1 zr))
+                      (op2 (u8-vec-u32-at o2 (fx- u 12))))
+                 (if (fx= op2 4294967295) (stamp-out-pos! o2 -1)
+                   (let ((bb2 (u8-vec-u32-at o2 (fx- u 8))) (bc2 (u8-vec-u32-at o2 (fx- u 4))))
+                     (hdr-write-loop! ws noff (fx+ (fx+ s 1) zr) nsyms left o2 op2 lim bb2 bc2))))
+               (hdr-write-loop! ws noff (fx+ s 1) nsyms (fx- left (if (fx< c 0) 1 c))
+                                o1 op1 lim bb1 bc1))))))))
+
+  ;; Writes an RFC 8878 Section 4.1.1 FSE table header for ws[noff..noff+nsyms) at log lg into out[op..lim).
+  ;; A header on its own is not a sealed block, so it clears the write token in the output trailer.
+  (def fse-write-header! ((ws (&i32-vec 4096)) (noff i64) (nsyms i64) (lg i64)
+                          (out !u8-vec) (op i64) (lim i64)) -> !u8-vec
+    (clear-write-token!
+      (if (or (fx< op 0) (fx< lg 5) (fx> lg 15) (fx> lim (fx- (u8-vec-len out) 16)) (fx>= op lim))
+        (stamp-out-pos! out -1)
+        (hdr-write-loop! ws noff 0 nsyms (fxshl 1 lg) out op lim (fx- lg 5) 4))))
+
+  ;; Computes 1/8-bit precision FSE cost for raw histogram ws[hoff..) under normalized counts ws[noff..) at log lg.
+  (def- table-bitcost-x8 ((ws (&i32-vec 4096)) (hoff i64) (noff i64) (s i64) (nsyms i64)
+                          (lg i64) (acc i64)) -> i64
+    (if (fx>= s nsyms) acc
+      (let ((f (i32-vec-ref ws (fxand (fx+ hoff s) 4095))))
+        (if (fx<= f 0) (table-bitcost-x8 ws hoff noff (fx+ s 1) nsyms lg acc)
+          (let* ((raw (i32-vec-ref ws (fxand (fx+ noff s) 4095)))
+                 (ac (if (fx< raw 0) 1 raw)) (k (fxxor (i64-clz ac) 63))
+                 (cost (fx- (fxshl (fx- lg k) 3) (fxshr (fxshl (fx- ac (fxshl 1 k)) 3) k))))
+            (table-bitcost-x8 ws hoff noff (fx+ s 1) nsyms lg (fx+ acc (fx* f cost))))))))
+
+  ;; Scans histogram ws[hoff..hoff+nsyms), stamping (live | single<<8) at meta-slot and 60-bit mask at mask-slot.
+  (def- analyze-hist! ((ws (!i32-vec 4096)) (hoff i64) (s i64) (nsyms i64)
+                       (live i64) (single i64) (mask i64) (meta-slot i64) (mask-slot i64)) -> (!i32-vec 4096)
+    (cond
+      ((fx>= s nsyms)
+       (ws-set-mask! (i32-vec-set ws meta-slot (fxor live (fxshl single 8))) mask-slot mask))
+      ((fx> (i32-vec-ref ws (fxand (fx+ hoff s) 4095)) 0)
+       (analyze-hist! ws hoff (fx+ s 1) nsyms (fx+ live 1) s (fxor mask (fxshl 1 s)) meta-slot mask-slot))
+      (t
+       (analyze-hist! ws hoff (fx+ s 1) nsyms live single mask meta-slot mask-slot))))
+
+  ;; True when one sequence fits the RFC 8878 tables: 0 <= ll <= 131071, a positive offset value, 3 <= ml <= 131072.
+  (def- seq-valid? ((ll i64) (ov i64) (ml i64)) -> bool
+    (and (fx>= ll 0) (fx<= ll 131071) (fx> ov 0) (fx>= ml 3) (fx<= ml 131072)))
+
+  ;; Histograms LL, OF, ML codes for separate (lls, ofs, mls) arrays into ws[1792..1913), failing on a bad value.
+  ;; Validation rides this pass because it already reads every sequence, and it runs before any activation.
+  (def- hist-arrays! ((ws (!i32-vec 4096)) (lls &i32-vec) (ofs &i32-vec) (mls &i32-vec)
+                      (i i64) (nseq i64)) -> (!i32-vec 4096)
+    (if (fx>= i nseq) ws
+      (let ((ll (i32-vec-ref lls i)) (ov (i32-vec-ref ofs i)) (ml (i32-vec-ref mls i)))
+        (if (not (seq-valid? ll ov ml)) (i32-vec-set ws 4039 -1)
+          (let* ((li (fx+ 1792 (fxand (ll-to-code ll) 63)))
+                 (oi (fx+ 1828 (fxand (fxxor (i64-clz ov) 63) 31)))
+                 (mi (fx+ 1860 (fxand (ml-to-code ml) 63)))
+                 ((w1 (!i32-vec 4096)) (i32-vec-set ws li (fx+ (i32-vec-ref ws li) 1)))
+                 ((w2 (!i32-vec 4096)) (i32-vec-set w1 oi (fx+ (i32-vec-ref w1 oi) 1)))
+                 ((w3 (!i32-vec 4096)) (i32-vec-set w2 mi (fx+ (i32-vec-ref w2 mi) 1))))
+            (hist-arrays! w3 lls ofs mls (fx+ i 1) nseq))))))
+
+  ;; Histograms LL, OF, ML codes for packed sequences into ws[1792..1913), failing on a bad value in the same pass.
+  (def- hist-packed! ((ws (!i32-vec 4096)) (seqs &i64-vec) (i i64) (nseq i64)) -> (!i32-vec 4096)
+    (if (fx>= i nseq) ws
+      (let* ((p (i64-vec-ref seqs i))
+             (ll (fxand p 131071)) (ml (fx+ (fxand (fxshr p 17) 131071) 3)) (ov (fxshr p 34)))
+        (if (not (seq-valid? ll ov ml)) (i32-vec-set ws 4039 -1)
+          (let* ((li (fx+ 1792 (fxand (ll-to-code ll) 63)))
+                 (mi (fx+ 1860 (fxand (ml-to-code ml) 63)))
+                 (oi (fx+ 1828 (fxand (fxxor (i64-clz ov) 63) 31)))
+                 ((w1 (!i32-vec 4096)) (i32-vec-set ws li (fx+ (i32-vec-ref ws li) 1)))
+                 ((w2 (!i32-vec 4096)) (i32-vec-set w1 oi (fx+ (i32-vec-ref w1 oi) 1)))
+                 ((w3 (!i32-vec 4096)) (i32-vec-set w2 mi (fx+ (i32-vec-ref w2 mi) 1))))
+            (hist-packed! w3 seqs (fx+ i 1) nseq))))))
+
+  ;; Selects optimal accuracy log in [min-log..max-log] for nseq sequences and num-live symbols.
+  (def- optimal-log ((nseq i64) (live i64) (max-log i64)) -> i64
+    (let* ((min-lg (if (fx<= live 32) 5 6))
+           (n-lg (if (fx<= nseq 1) 5 (fx- (fxxor (i64-clz nseq) 63) 2)))
+           (c1 (if (fx> n-lg max-log) max-log n-lg)))
+      (if (fx< c1 min-lg) min-lg c1)))
+
+  ;; Marks one replaced lane pending at log lg, clearing its committed bit because the old table is gone.
+  ;; Only a sealed write may set that bit again, so Repeat can never name a table the decoder lacks.
+  (def- mark-pending! ((ws (!i32-vec 4096)) (bit i64) (kind i64) (lg i64)) -> (!i32-vec 4096)
+    (let ((cv (fxand (i32-vec-ref ws 4032) (fxxor 7 bit))) (pv (fxor (i32-vec-ref ws 4036) bit)))
+      (i32-vec-set (i32-vec-set (i32-vec-set ws 4032 cv) 4036 pv) (fx+ 4033 kind) lg)))
+
+  ;; Activates Predefined (mode 0) for one lane (kind 0=LL, 1=OF, 2=ML) from cached Appendix A tables.
+  (def- activate-predef! ((ws (!i32-vec 4096)) (kind i64)) -> (!i32-vec 4096)
+    (let* ((bit (fxshl 1 kind)) (nsyms (cond ((fx= kind 0) 36) ((fx= kind 1) 29) (t 53)))
+           (lg (if (fx= kind 1) 5 6)) (sz (fxshl 1 lg))
+           (tt-dst (fxshl kind 6)) (in-dst (fx+ 192 tt-dst))
+           (st-dst (cond ((fx= kind 0) 512) ((fx= kind 1) 1024) (t 1280)))
+           (pn-dst (lane-off kind 384 420 452))
+           (tt-src (lane-off kind 2560 2596 2625))
+           (in-src (lane-off kind 2678 2714 2743))
+           (st-src (lane-off kind 2796 2860 2892))
+           (already? (not (fx= (fxand (i32-vec-ref ws 4041) bit) 0)))
+           ((w1 (!i32-vec 4096))
+            (if already? ws
+              (let* (((a1 (!i32-vec 4096)) (ws-copy! ws tt-dst tt-src 0 nsyms))
+                     ((a2 (!i32-vec 4096)) (ws-copy! a1 in-dst in-src 0 nsyms))
+                     ((a3 (!i32-vec 4096)) (ws-copy! a2 st-dst st-src 0 sz)))
+                (ws-copy! a3 pn-dst (lane-off kind 3904 3940 3969) 0 nsyms))))
+           ((w2 (!i32-vec 4096)) (mark-pending! w1 bit kind lg))
+           ((w3 (!i32-vec 4096)) (ws-set-mask! w2 (fx+ 4064 (fxshl kind 1)) (fx- (fxshl 1 nsyms) 1)))
+           (cp (fxor (i32-vec-ref w3 4041) bit))
+           ((w4 (!i32-vec 4096)) (i32-vec-set w3 4041 cp)))
+      w4))
+
+  ;; Activates RLE (mode 1) for one lane (kind 0=LL, 1=OF, 2=ML) with single symbol sym.
+  (def- activate-rle! ((ws (!i32-vec 4096)) (kind i64) (sym i64)) -> (!i32-vec 4096)
+    (let* ((bit (fxshl 1 kind)) (tt-dst (fxshl kind 6)) (in-dst (fx+ 192 tt-dst))
+           (st-dst (lane-off kind 512 1024 1280))
+           (pn-dst (lane-off kind 384 420 452)) (nsyms (lane-off kind 36 32 53))
+           (packed (fxor (fxand (fx- st-dst 1) 65535) (fxshl -1 16)))
+           ((w0 (!i32-vec 4096)) (ws-zero! ws pn-dst 0 nsyms))
+           ((w1 (!i32-vec 4096)) (i32-vec-set (i32-vec-set (i32-vec-set (i32-vec-set w0 (fx+ pn-dst sym) 1)
+                                                                        (fx+ tt-dst sym) packed) (fx+ in-dst sym) 1) st-dst 1))
+           ((w2 (!i32-vec 4096)) (mark-pending! w1 bit kind 0))
+           ((w3 (!i32-vec 4096)) (ws-set-mask! w2 (fx+ 4064 (fxshl kind 1)) (fxshl 1 sym)))
+           (cp (fxand (i32-vec-ref w3 4041) (fxxor 7 bit)))
+           ((w4 (!i32-vec 4096)) (i32-vec-set w3 4041 cp)))
+      (i32-vec-set w4 (fx+ 4045 kind) sym)))
+
+  ;; Activates Custom FSE (mode 2) for one lane from already normalized counts at ws[1920..1920+nsyms).
+  (def- activate-custom! ((ws (!i32-vec 4096)) (kind i64) (lg i64) (mask i64)) -> (!i32-vec 4096)
+    (let* ((bit (fxshl 1 kind)) (nsyms (lane-off kind 36 32 53))
+           (tt-dst (fxshl kind 6)) (in-dst (fx+ 192 tt-dst))
+           (st-dst (lane-off kind 512 1024 1280))
+           (pn-dst (lane-off kind 384 420 452))
+           ((w1 (!i32-vec 4096)) (ws-copy! ws pn-dst 1920 0 nsyms))
+           ((w2 (!i32-vec 4096)) (fse-build-ctable! w1 pn-dst nsyms lg tt-dst in-dst st-dst st-dst))
+           ((w3 (!i32-vec 4096)) (mark-pending! w2 bit kind lg))
+           ((w4 (!i32-vec 4096)) (ws-set-mask! w3 (fx+ 4064 (fxshl kind 1)) mask))
+           (cp (fxand (i32-vec-ref w4 4041) (fxxor 7 bit)))
+           ((w5 (!i32-vec 4096)) (i32-vec-set w4 4041 cp)))
+      w5))
+
+  ;; Chooses and activates the lowest-cost RFC 8878 mode for one lane (kind 0=LL, 1=OF, 2=ML).
+  (def- choose-lane-auto! ((ws (!i32-vec 4096)) (kind i64) (nseq i64) (level i64)) -> (!i32-vec 4096)
+    (let* ((nsyms (lane-off kind 36 32 53))
+           (max-lg (if (fx= kind 1) 8 9)) (hoff (lane-off kind 1792 1828 1860))
+           (meta (i32-vec-ref ws (fx+ 4048 kind))) (live (fxand meta 255)) (single (fxshr meta 8))
+           (cmask (ws-get-mask ws (fx+ 4070 (fxshl kind 1))))
+           (pmask (ws-get-mask ws (fx+ 4064 (fxshl kind 1))))
+           (bit (fxshl 1 kind))
+           (prev-ok? (and (not (fx= (fxand (i32-vec-ref ws 4032) bit) 0)) (fx= (fxand cmask pmask) cmask)))
+           (predef-ok? (or (not (fx= kind 1)) (fx= (fxand cmask 536870911) cmask))))
+      (if (fx= live 1)
+        (if (and prev-ok? (fx= (i32-vec-ref ws (fx+ 4033 kind)) 0))
+          (i32-vec-set ws (fx+ 4055 kind) 3)
+          (i32-vec-set (activate-rle! ws kind single) (fx+ 4055 kind) 1))
+        (let* ((p-lg (if (fx= kind 1) 5 6))
+               (c-pre (if predef-ok?
+                        (fx+ (fxshl p-lg 3) (table-bitcost-x8 ws hoff (lane-off kind 3904 3940 3969) 0 (if (fx= kind 1) 29 nsyms) p-lg 0))
+                        1152921504606846975))
+               (r-lg (i32-vec-ref ws (fx+ 4033 kind)))
+               (c-rep (if prev-ok?
+                        (fx+ (fxshl r-lg 3) (table-bitcost-x8 ws hoff (lane-off kind 384 420 452) 0 nsyms r-lg 0))
+                        1152921504606846975))
+               (try-custom? (or (not predef-ok?) (and (fx>= level 2) (fx>= nseq 16))))
+               (clg (optimal-log nseq live max-lg))
+               ((w1 (!i32-vec 4096)) (if try-custom? (fse-normalize-counts! ws hoff 1920 nsyms nseq clg) ws))
+               (c-fse (if try-custom?
+                        (fx+ (fxshl (fse-header-bytes w1 1920 nsyms clg) 6)
+                             (fx+ (fxshl clg 3) (table-bitcost-x8 w1 hoff 1920 0 nsyms clg 0)))
+                        1152921504606846975)))
+          (cond
+            ((and (fx<= c-rep c-pre) (fx<= c-rep c-fse) prev-ok?) (i32-vec-set w1 (fx+ 4055 kind) 3))
+            ((and (fx<= c-pre c-fse) predef-ok?) (i32-vec-set (activate-predef! w1 kind) (fx+ 4055 kind) 0))
+            (t (i32-vec-set (activate-custom! w1 kind clg cmask) (fx+ 4055 kind) 2)))))))
+
+  ;; Activates one forced RFC 8878 mode (0..3) and optional accuracy log (0=auto) for lane kind; sets status=-1 if illegal.
+  (def- choose-lane-forced! ((ws (!i32-vec 4096)) (kind i64) (mode i64) (req-lg i64) (nseq i64)) -> (!i32-vec 4096)
+    (let* ((nsyms (lane-off kind 36 32 53))
+           (max-lg (if (fx= kind 1) 8 9)) (hoff (lane-off kind 1792 1828 1860))
+           (meta (i32-vec-ref ws (fx+ 4048 kind))) (live (fxand meta 255)) (single (fxshr meta 8))
+           (cmask (ws-get-mask ws (fx+ 4070 (fxshl kind 1))))
+           (pmask (ws-get-mask ws (fx+ 4064 (fxshl kind 1))))
+           (bit (fxshl 1 kind)))
+      (cond
+        ((fx= mode 0)
+         (if (and (fx= kind 1) (not (fx= (fxand cmask 536870911) cmask)))
+           (i32-vec-set ws 4039 -1)
+           (i32-vec-set (activate-predef! ws kind) (fx+ 4055 kind) 0)))
+        ((fx= mode 1)
+         (if (not (fx= live 1)) (i32-vec-set ws 4039 -1)
+           (i32-vec-set (activate-rle! ws kind single) (fx+ 4055 kind) 1)))
+        ((fx= mode 2)
+         (let* ((min-lg (if (fx<= live 32) 5 6))
+                (lg (if (fx<= req-lg 0) (optimal-log nseq live max-lg) req-lg)))
+           (if (or (fx< lg min-lg) (fx> lg max-lg)) (i32-vec-set ws 4039 -1)
+             (let (((w1 (!i32-vec 4096)) (fse-normalize-counts! ws hoff 1920 nsyms nseq lg)))
+               (i32-vec-set (activate-custom! w1 kind lg cmask) (fx+ 4055 kind) 2)))))
+        ((fx= mode 3)
+         (if (and (not (fx= (fxand (i32-vec-ref ws 4032) bit) 0)) (fx= (fxand cmask pmask) cmask))
+           (i32-vec-set ws (fx+ 4055 kind) 3)
+           (i32-vec-set ws 4039 -1)))
+        (t (i32-vec-set ws 4039 -1)))))
+
+  ;; Runs histogram analysis on ws[1792..1913) for all three lanes and stamps meta/mask slots.
+  (def- analyze-all-hists! ((ws (!i32-vec 4096))) -> (!i32-vec 4096)
+    (let* (((w1 (!i32-vec 4096)) (analyze-hist! ws 1792 0 36 0 0 0 4048 4070))
+           ((w2 (!i32-vec 4096)) (analyze-hist! w1 1828 0 32 0 0 0 4049 4072)))
+      (analyze-hist! w2 1860 0 53 0 0 0 4050 4074)))
+
+  ;; Seals one successful prepare: mode byte from ws[4055..4057] plus the count its one write must match.
+  ;; A failed lane choice instead drops pending and prepared state, however many lanes it already replaced.
+  (def- finish-prepare! ((ws (!i32-vec 4096)) (nseq i64)) -> (!i32-vec 4096)
+    (if (fx< (i32-vec-ref ws 4039) 0) (start-prepare! ws -1)
+      (i32-vec-set (i32-vec-set ws 4040
+                                (fxor (fxshl (i32-vec-ref ws 4055) 6)
+                                      (fxor (fxshl (i32-vec-ref ws 4056) 4) (fxshl (i32-vec-ref ws 4057) 2))))
+                   4037 nseq)))
+
+  ;; Shared O(1) tail for fast preparers: RLE for one sequence, Repeat (0xFC) once predefined tables are
+  ;; committed, and Predefined (0x00) otherwise. Repeat needs the committed mask, never the pending one,
+  ;; and a prepare the counter already failed activates nothing at all.
+  (def- prepare-fast-core! ((ws (!i32-vec 4096)) (nseq i64) (ll0 i64) (of0 i64) (ml0 i64)) -> (!i32-vec 4096)
+    (if (fx< (i32-vec-ref ws 4039) 0) ws
+      (i32-vec-set
+        (cond
+          ((fx= nseq 1)
+           (let* ((llc (fxand (ll-to-code ll0) 63)) (ofc (fxand (fxxor (i64-clz of0) 63) 31)) (mlc (fxand (ml-to-code ml0) 63))
+                  ((w1 (!i32-vec 4096)) (activate-rle! (activate-rle! (activate-rle! ws 0 llc) 1 ofc) 2 mlc)))
+             (i32-vec-set w1 4040 84)))
+          ((and (fx= (i32-vec-ref ws 4032) 7) (fx= (i32-vec-ref ws 4041) 7)) (i32-vec-set ws 4040 252))
+          (t (i32-vec-set (activate-predef! (activate-predef! (activate-predef! ws 0) 1) 2) 4040 0)))
+        4037 nseq)))
+
+  ;; Shared auto-select tail after the histogram pass, which may already have rejected a sequence value.
+  (def- prepare-auto-tail! ((ws (!i32-vec 4096)) (nseq i64) (level i64)) -> (!i32-vec 4096)
+    (if (fx< (i32-vec-ref ws 4039) 0) (start-prepare! ws -1)
+      (let* (((w1 (!i32-vec 4096)) (analyze-all-hists! ws))
+             ((w2 (!i32-vec 4096)) (choose-lane-auto! w1 0 nseq level))
+             ((w3 (!i32-vec 4096)) (choose-lane-auto! w2 1 nseq level))
+             ((w4 (!i32-vec 4096)) (choose-lane-auto! w3 2 nseq level)))
+        (finish-prepare! w4 nseq))))
+
+  ;; Prepares tables with full RFC 8878 auto mode selection, validating nseq and every sequence value first.
+  ;; A rejected call leaves committed lanes as it found them, because the histogram runs before activation.
+  (def fse-enc-prepare! ((ws (!i32-vec 4096)) (lls &i32-vec) (ofs &i32-vec) (mls &i32-vec)
+                         (nseq i64) (level i64)) -> (!i32-vec 4096)
+    (cond
+      ((nseq-out-of-domain? nseq) (start-prepare! ws -1))
+      ((fx= nseq 0) (prepare-zero! ws))
+      ((or (fx> nseq (i32-vec-len lls)) (fx> nseq (i32-vec-len ofs)) (fx> nseq (i32-vec-len mls)))
+       (start-prepare! ws -1))
+      (t (prepare-auto-tail! (hist-arrays! (ws-zero! (start-prepare! ws 0) 1792 0 128) lls ofs mls 0 nseq)
+                             nseq level))))
+
+  ;; Prepares tables forcing exact (ll-m, of-m, ml-m) modes in 0..3 and optional logs (0 = auto).
+  ;; Repeat is legal only for a committed lane, and one illegal lane fails the whole prepare.
+  (def fse-enc-prepare-modes! ((ws (!i32-vec 4096)) (lls &i32-vec) (ofs &i32-vec) (mls &i32-vec) (nseq i64)
+                               (ll-m i64) (of-m i64) (ml-m i64)
+                               (ll-lg i64) (of-lg i64) (ml-lg i64)) -> (!i32-vec 4096)
+    (cond
+      ((nseq-out-of-domain? nseq) (start-prepare! ws -1))
+      ((fx= nseq 0) (prepare-zero! ws))
+      ((or (fx> nseq (i32-vec-len lls)) (fx> nseq (i32-vec-len ofs)) (fx> nseq (i32-vec-len mls)))
+       (start-prepare! ws -1))
+      (t
+       (let (((w0 (!i32-vec 4096)) (hist-arrays! (ws-zero! (start-prepare! ws 0) 1792 0 128) lls ofs mls 0 nseq)))
+         (if (fx< (i32-vec-ref w0 4039) 0) (start-prepare! w0 -1)
+           (let* (((w1 (!i32-vec 4096)) (analyze-all-hists! w0))
+                  ((w2 (!i32-vec 4096)) (choose-lane-forced! w1 0 ll-m ll-lg nseq))
+                  ((w3 (!i32-vec 4096)) (if (fx< (i32-vec-ref w2 4039) 0) w2 (choose-lane-forced! w2 1 of-m of-lg nseq)))
+                  ((w4 (!i32-vec 4096)) (if (fx< (i32-vec-ref w3 4039) 0) w3 (choose-lane-forced! w3 2 ml-m ml-lg nseq))))
+             (finish-prepare! w4 nseq)))))))
+
+  ;; O(1) fast preparer that skips the histogram below 2^29, which is exactly what keeps it O(1).
+  ;; The caller therefore guarantees 0 <= ll <= 131071, 0 < ov <= max-off and 3 <= ml <= 131072 for every
+  ;; sequence, plus a truthful max-off; nseq and the array lengths are still checked here.
+  (def fse-enc-prepare-fast! ((ws (!i32-vec 4096)) (lls &i32-vec) (ofs &i32-vec) (mls &i32-vec)
+                              (nseq i64) (max-off i64)) -> (!i32-vec 4096)
+    (cond
+      ((nseq-out-of-domain? nseq) (start-prepare! ws -1))
+      ((fx= nseq 0) (prepare-zero! ws))
+      ((or (fx> nseq (i32-vec-len lls)) (fx> nseq (i32-vec-len ofs)) (fx> nseq (i32-vec-len mls)))
+       (start-prepare! ws -1))
+      ((fx>= max-off 536870912) (fse-enc-prepare! ws lls ofs mls nseq 2))
+      (t (prepare-fast-core! (start-prepare! ws 0) nseq
+                             (i32-vec-ref lls 0) (i32-vec-ref ofs 0) (i32-vec-ref mls 0)))))
+
+  ;; Prepares tables with full RFC 8878 auto mode selection for packed sequences, values validated first.
+  (def fse-enc-prepare-packed! ((ws (!i32-vec 4096)) (seqs &i64-vec) (nseq i64) (level i64)) -> (!i32-vec 4096)
+    (cond
+      ((nseq-out-of-domain? nseq) (start-prepare! ws -1))
+      ((fx= nseq 0) (prepare-zero! ws))
+      ((fx> nseq (i64-vec-len seqs)) (start-prepare! ws -1))
+      (t (prepare-auto-tail! (hist-packed! (ws-zero! (start-prepare! ws 0) 1792 0 128) seqs 0 nseq)
+                             nseq level))))
+
+  ;; O(1) fast preparer for packed sequences, whose offset field keeps the predefined offset table legal.
+  ;; The caller guarantees each word came from fse-enc-pack-seq with 0 <= ll <= 131071, 0 < ov < 2^26 and
+  ;; 3 <= ml <= 131072; nseq and the array length are still checked here.
+  (def fse-enc-prepare-fast-packed! ((ws (!i32-vec 4096)) (seqs &i64-vec) (nseq i64)) -> (!i32-vec 4096)
+    (cond
+      ((nseq-out-of-domain? nseq) (start-prepare! ws -1))
+      ((fx= nseq 0) (prepare-zero! ws))
+      ((fx> nseq (i64-vec-len seqs)) (start-prepare! ws -1))
+      (t (let ((p (i64-vec-ref seqs 0)))
+           (prepare-fast-core! (start-prepare! ws 0) nseq
+                               (fxand p 131071) (fxshr p 34) (fx+ (fxand (fxshr p 17) 131071) 3))))))
+
+  ;; Byte length of the RFC 8878 sequence count (1-3 bytes) plus the mode byte, for nseq > 0.
+  (def- count-and-mode-size ((nseq i64)) -> i64 (cond ((fx< nseq 128) 2) ((fx< nseq 32512) 3) (t 4)))
+
+  ;; Packs the sequence count and mode byte little-endian; the writer and the finisher share this one
+  ;; definition, so the bytes the finisher expects can never drift from the bytes the writer emits.
+  (def- count-and-mode-word ((nseq i64) (mb i64)) -> i64
+    (cond
+      ((fx< nseq 128) (fxor nseq (fxshl mb 8)))
+      ((fx< nseq 32512) (fxor (fx+ 128 (fxshr nseq 8)) (fxor (fxshl (fxand nseq 255) 8) (fxshl mb 16))))
+      (t (fxor 255 (fxor (fxshl (fx- nseq 32512) 8) (fxshl mb 24))))))
+
+  ;; Writes the RFC 8878 sequence count (1-3 bytes) and mode byte into out[op..lim).
+  (def- write-count-and-mode! ((out !u8-vec) (op i64) (lim i64) (nseq i64) (mb i64)) -> !u8-vec
+    (let ((hs (count-and-mode-size nseq)))
+      (if (fx> (fx+ op hs) lim) (stamp-out-pos! out -1)
+        (stamp-out-pos! (u8-vec-set-u32 out op (count-and-mode-word nseq mb)) (fx+ op hs)))))
+
+  ;; Writes one lane's table header (0 B for Predefined/Repeat, 1 B for RLE, FSE header for Custom).
+  (def- write-lane-hdr! ((ws (&i32-vec 4096)) (kind i64) (mode i64)
+                         (out !u8-vec) (op i64) (lim i64)) -> !u8-vec
+    (cond
+      ((fx< op 0) (stamp-out-pos! out -1))
+      ((or (fx= mode 0) (fx= mode 3)) (stamp-out-pos! out op))
+      ((fx= mode 1)
+       (if (fx>= op lim) (stamp-out-pos! out -1)
+         (stamp-out-pos! (u8-vec-set out op (i32-vec-ref ws (fx+ 4045 kind))) (fx+ op 1))))
+      (t
+       (fse-write-header! ws (lane-off kind 384 420 452)
+                          (lane-off kind 36 32 53)
+                          (i32-vec-ref ws (fx+ 4033 kind)) out op lim))))
+
+  ;; Seals final (sm, so, sl) states and RFC 8878 reverse sentinel bit into out[op..lim) (lim < 0 uses len(out)-16).
+  (def- seal-rev! ((ws (&i32-vec 4096)) (out !u8-vec) (op i64) (lim i64)
+                   (bb i64) (bc i64) (sl i64) (so i64) (sm i64)) -> !u8-vec
+    (let* ((cap (if (fx< lim 0) (fx- (u8-vec-len out) 16) lim))
+           (ll-lg (i32-vec-ref ws 4033)) (of-lg (i32-vec-ref ws 4034)) (ml-lg (i32-vec-ref ws 4035))
+           (b1 (fxor bb (fxshl (fx- sm (fxshl 1 ml-lg)) bc))) (c1 (fx+ bc ml-lg))
+           (b2 (fxor b1 (fxshl (fx- so (fxshl 1 of-lg)) c1))) (c2 (fx+ c1 of-lg))
+           (b3 (fxor b2 (fxshl (fx- sl (fxshl 1 ll-lg)) c2))) (c3 (fx+ c2 ll-lg))
+           (b4 (fxor b3 (fxshl 1 c3))) (fop (fx+ op (fxshr (fx+ c3 8) 3))))
+      (if (fx> fop cap) (stamp-out-pos! out -1)
+        (stamp-out-pos! (u8-vec-set-u64 out op b4) fop))))
+
+  ;; Seals final predefined states (sl in 0..63, so in 0..31, sm in 0..63) + sentinel 1 into out[op..).
+  (def- seal-predef! ((out !u8-vec) (op i64) (bb i64) (bc i64) (sl i64) (so i64) (sm i64)) -> !u8-vec
+    (let* ((tail (fxor sm (fxor (fxshl so 6) (fxor (fxshl sl 11) 131072))))
+           (fop (fx+ op (fxshr (fx+ bc 25) 3))))
+      (stamp-out-pos! (u8-vec-set-u64 out op (fxor bb (fxshl tail bc))) fop)))
+
+  ;; Register-lean sequential-folding branchless FSE step (works for ALL 64 combinations of all 4 RFC 8878 modes)
+  ;; with unboxed u64 bit reservoir and guarded 2-store flush for wide (> 56-bit) sequences.
+  (defmacro rev-seq-step (loop-head ws out op bb bc sl so sm ov-expr ml-expr ll-expr)
+    `(let* ((ov# ,ov-expr) (ofc# (fxand (fxxor (i64-clz ov#) 63) 31)) (ofcu# (u64-or ofc# 0))
+            (ofev# (u64-xor (u64-or ov# 0) (u64-shl 1 ofcu#))) (bcu# (u64-or ,bc 0))
+            (to# (i32-vec-ref ,ws (fx+ 64 ofc#))) (wo# (fxshr (fx+ ,so (fxshr to# 16)) 10))
+            (b1# (u64-or (u64-or ,bb 0) (u64-shl (u64-or (fxand ,so (fx- (fxshl 1 wo#) 1)) 0) bcu#)))
+            (n1# (u64+ bcu# (u64-or wo# 0))) (so1# (i32-vec-ref ,ws (fxand (fx+ to# (fxshr ,so wo#)) 4095)))
+            (mlp# (ml-to-code ,ml-expr)) (tm# (i32-vec-ref ,ws (fx+ 128 (fxand mlp# 63))))
+            (wm# (fxshr (fx+ ,sm (fxshr tm# 16)) 10))
+            (b2# (u64-or b1# (u64-shl (u64-or (fxand ,sm (fx- (fxshl 1 wm#) 1)) 0) n1#)))
+            (n2# (u64+ n1# (u64-or wm# 0))) (sm1# (i32-vec-ref ,ws (fxand (fx+ tm# (fxshr ,sm wm#)) 4095)))
+            (llp# (ll-to-code ,ll-expr)) (tl# (i32-vec-ref ,ws (fxand llp# 63)))
+            (wl# (fxshr (fx+ ,sl (fxshr tl# 16)) 10))
+            (b3# (u64-or b2# (u64-shl (u64-or (fxand ,sl (fx- (fxshl 1 wl#) 1)) 0) n2#)))
+            (n3# (u64+ n2# (u64-or wl# 0))) (sl1# (i32-vec-ref ,ws (fxand (fx+ tl# (fxshr ,sl wl#)) 4095)))
+            (b4# (u64-or b3# (u64-shl (u64-or (fxshr llp# 16) 0) n3#)))
+            (n4# (u64+ n3# (u64-or (fxand (fxshr llp# 8) 31) 0)))
+            (mleb# (u64-or (fxand (fxshr mlp# 8) 31) 0)) (mlev# (u64-or (fxshr mlp# 16) 0))
+            (n5# (u64+ n4# mleb#)) (n6# (u64+ n5# ofcu#)))
+       (if (u64<= n6# 56)
+         (let* ((word# (u64-or b4# (u64-or (u64-shl mlev# n4#) (u64-shl ofev# n5#))))
+                ((o1# !u8-vec) (u8-vec-set-u64 ,out ,op word#)))
+           (,@loop-head o1# (fx+ ,op (u64-fx (u64-shr n6# 3) 7))
+                        (u64-fx (u64-shr word# (u64-and n6# 56)) 127) (u64-fx n6# 7) sl1# so1# sm1#))
+         (let* (((o1# !u8-vec) (u8-vec-set-u64 ,out ,op b4#))
+                (op1# (fx+ ,op (u64-fx (u64-shr n4# 3) 7)))
+                (bb1# (u64-shr b4# (u64-and n4# 56))) (bc1# (u64-and n4# 7))
+                (b6# (u64-or bb1# (u64-or (u64-shl mlev# bc1#) (u64-shl ofev# (u64+ bc1# mleb#)))))
+                (n6b# (u64+ bc1# (u64+ mleb# ofcu#)))
+                ((o2# !u8-vec) (u8-vec-set-u64 o1# op1# b6#)))
+           (,@loop-head o2# (fx+ op1# (u64-fx (u64-shr n6b# 3) 7))
+                        (u64-fx (u64-shr b6# (u64-and n6b# 56)) 127) (u64-fx n6b# 7) sl1# so1# sm1#)))))
+
+  ;; Extracts a small masked u64 into a fixnum without boxing (mask must fit positive i64 range).
+  (defmacro u64-fx (w m) `(let ((x# (u64-and ,w ,m))) (if (fixnump x#) x# 0)))
+
+  ;; Ultra-fast flat-LUT Predefined reverse step: 1 i32 load/lane, fused LL(FSE+extra), unboxed u64 reservoir, 1 u64 flush!
+  (defmacro rev-predef-flat-body (loop-head ws out op bb bc sl so sm llv mn ov)
+    `(let* ((ofc# (fxand (fxxor (i64-clz ,ov) 63) 31)) (ofcu# (u64-or ofc# 0))
+            (ofev# (u64-xor (u64-or ,ov 0) (u64-shl 1 ofcu#))) (bcu# (u64-or ,bc 0))
+            (eo# (i32-vec-ref ,ws (fxand (fx+ 3840 (fxor (fxshl ofc# 1) (fxshr ,so 4))) 4095)))
+            (b1# (u64-or (u64-or ,bb 0) (u64-shl (u64-or (fxand ,so eo#) 0) bcu#)))
+            (n1# (u64+ bcu# (u64-or (fxshr eo# 12) 0))) (so1# (fxand (fxshr eo# 6) 31))
+            (em# (i32-vec-ref ,ws (fxand (fx+ 3072 (fxor (fxshl (fxand ,mn 127) 2) (fxshr ,sm 4))) 4095)))
+            (b2# (u64-or b1# (u64-shl (u64-or (fxand ,sm em#) 0) n1#)))
+            (n2# (u64+ n1# (u64-or (fxand (fxshr em# 12) 7) 0))) (sm1# (fxand (fxshr em# 6) 63))
+            (el# (i32-vec-ref ,ws (fxand (fx+ 3584 (fxor (fxshl ,llv 2) (fxshr ,sl 4))) 4095)))
+            (b4# (u64-or b2# (u64-shl (u64-or (fxor (fxand ,sl el#) (fxshr el# 16)) 0) n2#)))
+            (n4# (u64+ n2# (u64-or (fxand (fxshr el# 12) 15) 0))) (sl1# (fxand (fxshr el# 6) 63))
+            (b5# (u64-or b4# (u64-shl (u64-or (fxshr em# 19) 0) n4#)))
+            (n5# (u64+ n4# (u64-or (fxand (fxshr em# 15) 15) 0)))
+            (word# (u64-or b5# (u64-shl ofev# n5#))) (n6# (u64+ n5# ofcu#))
+            ((o1# !u8-vec) (u8-vec-set-u64 ,out ,op word#)))
+       (,@loop-head o1# (fx+ ,op (u64-fx (u64-shr n6# 3) 7))
+                    (u64-fx (u64-shr word# (u64-and n6# 56)) 127) (u64-fx n6# 7) sl1# so1# sm1#)))
+
+  ;; Predefined flat-LUT reverse loop for packed i64-vec sequences (single-mask guard; cold handoff to general loop).
+  (def- rev-predef-packed! ((ws (&i32-vec 4096)) (seqs &i64-vec) (i i64) (out !u8-vec) (op i64)
+                            (bb i64) (bc i64) (sl i64) (so i64) (sm i64)) -> !u8-vec
+    (if (fx< i 0) (seal-predef! out op bb bc sl so sm)
+      (let ((p (i64-vec-ref seqs i)))
+        (if (fx= (fxand p 864691145618358208) 0)
+          (rev-predef-flat-body (rev-predef-packed! ws seqs (fx- i 1))
+                                ws out op bb bc sl so sm (u64-fx (u64-or p 0) 63) (fxand (fxshr p 17) 127) (fxshr p 34))
+          (rev-packed-fast! ws seqs i out op bb bc (fx+ sl 64) (fx+ so 32) (fx+ sm 64))))))
+
+  ;; Predefined flat-LUT reverse loop for separate (lls, ofs, mls) i32-vec arrays (cold handoff on wide seqs).
+  (def- rev-predef-arrays! ((ws (&i32-vec 4096)) (lls &i32-vec) (ofs &i32-vec) (mls &i32-vec)
+                            (i i64) (out !u8-vec) (op i64)
+                            (bb i64) (bc i64) (sl i64) (so i64) (sm i64)) -> !u8-vec
+    (if (fx< i 0) (seal-predef! out op bb bc sl so sm)
+      (let ((llv (i32-vec-ref lls i)) (mn (fx- (i32-vec-ref mls i) 3)) (ov (i32-vec-ref ofs i)))
+        (if (fx= (fxor (fxshr llv 6) (fxor (fxshr mn 7) (fxshr ov 24))) 0)
+          (rev-predef-flat-body (rev-predef-arrays! ws lls ofs mls (fx- i 1))
+                                ws out op bb bc sl so sm llv mn ov)
+          (rev-arrays-fast! ws lls ofs mls i out op bb bc (fx+ sl 64) (fx+ so 32) (fx+ sm 64))))))
+
+  ;; Hot reverse bit-writing loop for separate (lls, ofs, mls) i32-vec arrays when output slack is proven.
+  (def- rev-arrays-fast! ((ws (&i32-vec 4096)) (lls &i32-vec) (ofs &i32-vec) (mls &i32-vec)
+                         (i i64) (out !u8-vec) (op i64)
+                         (bb i64) (bc i64) (sl i64) (so i64) (sm i64)) -> !u8-vec
+    (if (fx< i 0) (seal-rev! ws out op -1 bb bc sl so sm)
+      (rev-seq-step (rev-arrays-fast! ws lls ofs mls (fx- i 1))
+                    ws out op bb bc sl so sm (i32-vec-ref ofs i) (i32-vec-ref mls i) (i32-vec-ref lls i))))
+
+  ;; Guarded reverse bit-writing loop for separate (lls, ofs, mls) arrays when output approaches lim.
+  (def- rev-arrays-lim! ((ws (&i32-vec 4096)) (lls &i32-vec) (ofs &i32-vec) (mls &i32-vec)
+                        (i i64) (lim i64) (out !u8-vec) (op i64)
+                        (bb i64) (bc i64) (sl i64) (so i64) (sm i64)) -> !u8-vec
+    (cond
+      ((fx> op lim) (stamp-out-pos! out -1))
+      ((fx< i 0) (seal-rev! ws out op lim bb bc sl so sm))
+      (t (rev-seq-step (rev-arrays-lim! ws lls ofs mls (fx- i 1) lim)
+                       ws out op bb bc sl so sm (i32-vec-ref ofs i) (i32-vec-ref mls i) (i32-vec-ref lls i)))))
+
+  ;; Hot reverse bit-writing loop for a packed i64-vec sequence array (1 load/seq, 10 live scalars).
+  (def- rev-packed-fast! ((ws (&i32-vec 4096)) (seqs &i64-vec)
+                          (i i64) (out !u8-vec) (op i64)
+                          (bb i64) (bc i64) (sl i64) (so i64) (sm i64)) -> !u8-vec
+    (if (fx< i 0) (seal-rev! ws out op -1 bb bc sl so sm)
+      (let ((p (i64-vec-ref seqs i)))
+        (rev-seq-step (rev-packed-fast! ws seqs (fx- i 1))
+                      ws out op bb bc sl so sm (fxshr p 34) (fx+ (fxand (fxshr p 17) 131071) 3) (fxand p 131071)))))
+
+  ;; Guarded reverse bit-writing loop for a packed i64-vec sequence array when output approaches lim.
+  (def- rev-packed-lim! ((ws (&i32-vec 4096)) (seqs &i64-vec)
+                         (i i64) (lim i64) (out !u8-vec) (op i64)
+                         (bb i64) (bc i64) (sl i64) (so i64) (sm i64)) -> !u8-vec
+    (cond
+      ((fx> op lim) (stamp-out-pos! out -1))
+      ((fx< i 0) (seal-rev! ws out op lim bb bc sl so sm))
+      (t (let ((p (i64-vec-ref seqs i)))
+           (rev-seq-step (rev-packed-lim! ws seqs (fx- i 1) lim)
+                         ws out op bb bc sl so sm (fxshr p 34) (fx+ (fxand (fxshr p 17) 131071) 3) (fxand p 131071))))))
+
+  ;; Writes the complete RFC 8878 sequences section headers (count + mode + LL/OF/ML headers) into out[op..lim).
+  (def- write-all-headers! ((ws (&i32-vec 4096)) (nseq i64) (out !u8-vec) (op i64) (lim i64)) -> !u8-vec
+    (let* ((mb (i32-vec-ref ws 4040))
+           ((o1 !u8-vec) (write-count-and-mode! out op lim nseq mb)) (p1 (fse-enc-out-pos o1))
+           ((o2 !u8-vec) (write-lane-hdr! ws 0 (fxshr mb 6) o1 p1 lim)) (p2 (fse-enc-out-pos o2))
+           ((o3 !u8-vec) (write-lane-hdr! ws 1 (fxand (fxshr mb 4) 3) o2 p2 lim)) (p3 (fse-enc-out-pos o3)))
+      (write-lane-hdr! ws 2 (fxand (fxshr mb 2) 3) o3 p3 lim)))
+
+  ;; Emits initial (last-sequence) extra bits safely (even when ll_eb + ml_eb + of_eb > 56) and invokes predef/fast/lim loop.
+  (defmacro init-last-seq (ws out op llp mlp ov fast? predef? predef-head fast-head lim-head)
+    `(let* ((llc# (fxand ,llp 63)) (lleb# (fxand (fxshr ,llp 8) 31)) (llev# (fxshr ,llp 16))
+            (mlc# (fxand ,mlp 63)) (mleb# (fxand (fxshr ,mlp 8) 31)) (mlev# (fxshr ,mlp 16))
+            (ofc# (fxand (fxxor (i64-clz ,ov) 63) 31)) (ofev# (fxxor ,ov (fxshl 1 ofc#)))
+            (sl# (i32-vec-ref ,ws (fx+ 192 llc#))) (so# (i32-vec-ref ,ws (fx+ 256 ofc#)))
+            (sm# (i32-vec-ref ,ws (fx+ 320 mlc#))) (n1# (fx+ lleb# mleb#)) (n2# (fx+ n1# ofc#))
+            (wide# (fx> n2# 56))
+            (w1# (if wide# (fxor llev# (fxshl mlev# lleb#)) (fxor llev# (fxor (fxshl mlev# lleb#) (fxshl ofev# n1#)))))
+            ((o1# !u8-vec) (u8-vec-set-u64 ,out ,op w1#))
+            (nb1# (if wide# n1# n2#))
+            (op1# (fx+ ,op (fxshr nb1# 3))) (bb1# (fxshr w1# (fxand nb1# -8))) (bc1# (fxand nb1# 7))
+            (w2# (if wide# (fxor bb1# (fxshl ofev# bc1#)) 0)) (n2b# (fx+ bc1# ofc#))
+            ((o2# !u8-vec) (if wide# (u8-vec-set-u64 o1# op1# w2#) o1#))
+            (op2# (if wide# (fx+ op1# (fxshr n2b# 3)) op1#))
+            (bb2# (if wide# (fxshr w2# (fxand n2b# -8)) bb1#))
+            (bc2# (if wide# (fxand n2b# 7) bc1#)))
+       (cond
+         ((and ,fast? ,predef?) (,@predef-head o2# op2# bb2# bc2# (fx- sl# 64) (fx- so# 32) (fx- sm# 64)))
+         (,fast? (,@fast-head o2# op2# bb2# bc2# sl# so# sm#))
+         (t (,@lim-head o2# op2# bb2# bc2# sl# so# sm#)))))
+
+  ;; True when a write may not proceed: bad count, no matching prepare, a failed prepare, or a bad range,
+  ;; where the trailer's 32-bit start and cursor (with its all-ones error value) bound that range.
+  ;; Matching the prepared count is what rejects a write before any prepare and a second write of one block.
+  (def- write-rejected? ((ws (&i32-vec 4096)) (nseq i64) (out &u8-vec) (op i64) (lim i64)) -> bool
+    (or (nseq-out-of-domain? nseq) (not (fx= (i32-vec-ref ws 4037) nseq)) (fx< (i32-vec-ref ws 4039) 0)
+        (not (prepare-counter-live? ws))
+        (fx< op 0) (fx>= lim 4294967295) (fx> lim (fx- (u8-vec-len out) 16)) (fx> op lim)))
+
+  ;; Stage of fse-enc-write!: seals the section for (lls, ofs, mls) into out[op..lim), committing nothing.
+  ;; It requires len(out) >= lim + 16, and its wide stores may overwrite the writable padding bytes in
+  ;; out[lim..lim+16); the last 16 bytes of out hold header scratch and then the write token plus
+  ;; the cursor. Only a section that seals gets that token, while every error clears it.
+  (def fse-enc-write-stage! ((ws (&i32-vec 4096)) (lls &i32-vec) (ofs &i32-vec) (mls &i32-vec)
+                             (nseq i64) (out !u8-vec) (op i64) (lim i64)) -> !u8-vec
+    (seal-write-stage! ws
+      (cond
+      ((write-rejected? ws nseq out op lim) (stamp-out-pos! out -1))
+      ((fx= nseq 0)
+       (if (fx>= op lim) (stamp-out-pos! out -1) (stamp-out-pos! (u8-vec-set out op 0) (fx+ op 1))))
+      ((or (fx> nseq (i32-vec-len lls)) (fx> nseq (i32-vec-len ofs)) (fx> nseq (i32-vec-len mls)))
+       (stamp-out-pos! out -1))
+      (t
+       (let* (((o0 !u8-vec) (write-all-headers! ws nseq out op lim)) (p0 (fse-enc-out-pos o0)))
+         (if (or (fx< p0 0) (fx> p0 lim)) (stamp-out-pos! o0 -1)
+           (let* ((last (fx- nseq 1)) (llp (ll-to-code (i32-vec-ref lls last)))
+                  (ov (i32-vec-ref ofs last)) (mlp (ml-to-code (i32-vec-ref mls last)))
+                  (fast? (fx<= (fx+ p0 (fx+ (fx* nseq 12) 12)) lim))
+                  (predef? (fx= (i32-vec-ref ws 4041) 7)))
+             (init-last-seq ws o0 p0 llp mlp ov fast? predef?
+                            (rev-predef-arrays! ws lls ofs mls (fx- last 1))
+                            (rev-arrays-fast! ws lls ofs mls (fx- last 1))
+                            (rev-arrays-lim! ws lls ofs mls (fx- last 1) lim)))))))
+      op))
+
+  ;; Stage of fse-enc-write-packed!: seals the section for packed sequences, again committing nothing.
+  ;; It requires len(out) >= lim + 16, and its wide stores may overwrite the writable padding bytes in
+  ;; out[lim..lim+16); the last 16 bytes of out hold header scratch and then the write token plus
+  ;; the cursor. Only a section that seals gets that token, while every error clears it.
+  (def fse-enc-write-packed-stage! ((ws (&i32-vec 4096)) (seqs &i64-vec)
+                                    (nseq i64) (out !u8-vec) (op i64) (lim i64)) -> !u8-vec
+    (seal-write-stage! ws
+      (cond
+      ((write-rejected? ws nseq out op lim) (stamp-out-pos! out -1))
+      ((fx= nseq 0)
+       (if (fx>= op lim) (stamp-out-pos! out -1) (stamp-out-pos! (u8-vec-set out op 0) (fx+ op 1))))
+      ((fx> nseq (i64-vec-len seqs)) (stamp-out-pos! out -1))
+      (t
+       (let* (((o0 !u8-vec) (write-all-headers! ws nseq out op lim)) (p0 (fse-enc-out-pos o0)))
+         (if (or (fx< p0 0) (fx> p0 lim)) (stamp-out-pos! o0 -1)
+           (let* ((last (fx- nseq 1)) (p (i64-vec-ref seqs last))
+                  (llp (ll-to-code (fxand p 131071))) (mlp (ml-to-code (fx+ (fxand (fxshr p 17) 131071) 3)))
+                  (ov (fxshr p 34)) (fast? (fx<= (fx+ p0 (fx+ (fx* nseq 12) 12)) lim))
+                  (predef? (fx= (i32-vec-ref ws 4041) 7)))
+             (init-last-seq ws o0 p0 llp mlp ov fast? predef?
+                            (rev-predef-packed! ws seqs (fx- last 1))
+                            (rev-packed-fast! ws seqs (fx- last 1))
+                            (rev-packed-lim! ws seqs (fx- last 1) lim)))))))
+      op))
+
+  ;; True when every normalized count in ws[noff+i..noff+end) is zero, as a header's omitted tail implies.
+  (def- norms-zero? ((ws (&i32-vec 4096)) (noff i64) (i i64) (end i64)) -> bool
+    (cond
+      ((fx>= i end) t)
+      ((fx= (i32-vec-ref ws (fxand (fx+ noff i) 4095)) 0) (norms-zero? ws noff (fx+ i 1) end))
+      (t nil)))
+
+  ;; Reads the header bits starting at an absolute bit offset, LSB first, into the low word bits.
+  ;; Callers keep the offset inside the section, which ends at or before len(out)-16, so the load is safe.
+  (def- hdr-verify-bits ((out &u8-vec) (bit i64)) -> i64
+    (fxshr (u8-vec-u32-at out (fxshr bit 3)) (fxand bit 7)))
+
+  ;; Checks a header's 2-bit zero-run chunks from symbol s, requiring each skipped count in ws to be zero.
+  (def- verify-hdr-zeros ((ws (&i32-vec 4096)) (out &u8-vec) (pos i64) (noff i64) (nsyms i64)
+                          (bit i64) (left i64) (s i64)) -> i64
+    (if (fx> (fx+ bit 2) (fxshl pos 3)) -1
+      (let* ((r (fxand (hdr-verify-bits out bit) 3)) (next (fx+ s r)))
+        (cond
+          ((or (fx>= next nsyms) (not (norms-zero? ws noff s next))) -1)
+          ((fx= r 3) (verify-hdr-zeros ws out pos noff nsyms (fx+ bit 2) left next))
+          (t (verify-hdr-norms ws out pos noff nsyms (fx+ bit 2) left next))))))
+
+  ;; Decodes truncated-binary counts from the section and compares each one exactly with ws.
+  ;; Returns the header's end byte, or -1 when the header runs past the section or names another table.
+  (def- verify-hdr-norms ((ws (&i32-vec 4096)) (out &u8-vec) (pos i64) (noff i64) (nsyms i64)
+                          (bit i64) (left i64) (s i64)) -> i64
+    (cond
+      ((fx= left 0) (if (norms-zero? ws noff s nsyms) (fxshr (fx+ bit 7) 3) -1))
+      ((or (fx< left 0) (fx>= s nsyms) (fx>= bit (fxshl pos 3))) -1)
+      (t
+       (let* ((k (fxxor (i64-clz (fx+ left 1)) 63)) (half (fxshl 1 k))
+              (short (fx- (fx- (fxshl half 1) 2) left)) (w (hdr-verify-bits out bit))
+              (low (fxand w (fx- half 1))) (short? (fx< low short))
+              (c (if short? (fx- low 1)
+                   (let ((word (fxand w (fx- (fxshl half 1) 1))))
+                     (fx- (if (fx>= word half) (fx- word short) word) 1))))
+              (p (fx+ bit (if short? k (fx+ k 1)))))
+         (cond
+           ((or (fx> p (fxshl pos 3)) (fx> c left)
+                (not (fx= c (i32-vec-ref ws (fxand (fx+ noff s) 4095))))) -1)
+           ((fx= c 0) (verify-hdr-zeros ws out pos noff nsyms p left (fx+ s 1)))
+           (t (verify-hdr-norms ws out pos noff nsyms p (fx- left (if (fx< c 0) 1 c)) (fx+ s 1))))))))
+
+  ;; Checks one Custom FSE header at op against the lane's log and normalized counts in ws.
+  (def- verify-fse-header ((ws (&i32-vec 4096)) (out &u8-vec) (pos i64) (kind i64) (op i64)) -> i64
+    (let ((lg (i32-vec-ref ws (fx+ 4033 kind))))
+      (if (or (fx>= op pos) (fx< lg 5) (fx> lg 15)
+              (not (fx= (fxand (u8-vec-ref out op) 15) (fx- lg 5))))
+        -1
+        (verify-hdr-norms ws out pos (lane-off kind 384 420 452) (lane-off kind 36 32 53)
+                          (fx+ (fxshl op 3) 4) (fxshl 1 lg) 0))))
+
+  ;; Checks LL, OF and ML table headers in wire order, returning the bitstream start or -1.
+  ;; Predefined and Repeat carry no header at all, so the fast paths stay O(1) here; RLE costs one byte
+  ;; per lane, and only a Custom lane re-reads its counts, which its own prepare already paid to build.
+  (def- verify-lane-hdrs ((ws (&i32-vec 4096)) (out &u8-vec) (pos i64)
+                          (mb i64) (kind i64) (op i64)) -> i64
+    (if (fx>= kind 3) op
+      (let ((mode (fxand (fxshr mb (fx- 6 (fxshl kind 1))) 3)))
+        (cond
+          ((or (fx= mode 0) (fx= mode 3)) (verify-lane-hdrs ws out pos mb (fx+ kind 1) op))
+          ((fx= mode 1)
+           (if (and (fx< op pos) (fx= (u8-vec-ref out op) (i32-vec-ref ws (fx+ 4045 kind))))
+             (verify-lane-hdrs ws out pos mb (fx+ kind 1) (fx+ op 1))
+             -1))
+          (t (let ((e (verify-fse-header ws out pos kind op)))
+               (if (fx< e 0) -1 (verify-lane-hdrs ws out pos mb (fx+ kind 1) e))))))))
+
+  ;; True when out[op..pos) is a section for this prepare: count, modes and table headers all match.
+  ;; A pending lane is always Predefined, RLE or Custom, and the section names all three in full, while
+  ;; a repeated lane was already committed. Matching the section exactly is therefore the whole Repeat
+  ;; condition, with no hash to collide and no workspace identity that a pure module couldn't mint anyway.
+  (def- sealed-section-ok? ((ws (&i32-vec 4096)) (out &u8-vec) (op i64) (pos i64) (nseq i64)) -> bool
+    (if (fx= nseq 0)
+      (and (fx= pos (fx+ op 1)) (fx= (u8-vec-ref out op) 0))
+      (let* ((mb (i32-vec-ref ws 4040)) (hs (count-and-mode-size nseq)))
+        (cond
+          ((or (fx< mb 0) (fx> mb 252) (not (fx= (fxand mb 3) 0)) (fx> (fx+ op hs) pos)) nil)
+          ((not (fx= (fxand (u8-vec-u32-at out op) (fx- (fxshl 1 (fxshl hs 3)) 1))
+                     (count-and-mode-word nseq mb))) nil)
+          (t (let ((e (verify-lane-hdrs ws out pos mb 0 (fx+ op hs))))
+               (and (fx>= e 0) (fx< e pos))))))))
+
+  ;; Final stage of both writes: a sealed section commits its pending lanes, and anything else drops them.
+  ;; out must carry this prepare's counter and section start in its trailer, which only a write stage
+  ;; stamps once the section seals, and the section itself must carry exactly the pending tables. A fresh
+  ;; buffer, an earlier block, a header alone or another workspace's block with different tables therefore
+  ;; commits nothing, even when two fresh workspaces issue the same first counter. Committed lanes the
+  ;; block merely repeated stay committed either way, since the decoder still holds them.
+  (def fse-enc-finish-write! ((ws (!i32-vec 4096)) (out &u8-vec)) -> (!i32-vec 4096)
+    (let ((u (u8-vec-len out)) (nseq (i32-vec-ref ws 4037)))
+      (if (or (fx< nseq 0) (fx< (i32-vec-ref ws 4039) 0) (fx< u 16) (not (prepare-counter-live? ws)))
+        (drop-prepared! ws -1)
+        (let ((pos (fse-enc-out-pos out)) (op (u8-vec-u32-at out (fx- u 8))))
+          (cond
+            ((or (not (fx= (u8-vec-u32-at out (fx- u 16)) (i32-vec-ref ws 4042)))
+                 (not (fx= (u8-vec-u32-at out (fx- u 12)) (i32-vec-ref ws 4043)))
+                 (fx> pos (fx- u 16)) (fx>= op pos)) (drop-prepared! ws -1))
+            ((not (sealed-section-ok? ws out op pos nseq)) (drop-prepared! ws -1))
+            (t (let ((cv (fxor (i32-vec-ref ws 4032) (i32-vec-ref ws 4036))))
+                 (drop-prepared! (i32-vec-set ws 4032 cv) 0))))))))
+
+  ;; Writes one prepared block of (lls, ofs, mls), consuming !ws and binding (ws out pos) for the body.
+  ;; The caller must pass the sequences it prepared; a fast prepare also keeps its value precondition here.
+  ;; len(out) must be at least lim + 16, because wide stores may overwrite the writable padding bytes in
+  ;; out[lim..lim+16), while the last 16 bytes hold scratch, the write token and the cursor.
+  (defmacro fse-enc-write! (args outputs &rest body)
+    `(let* (((ws# (!i32-vec 4096)) ,(nth 0 args))
+            ((o# !u8-vec) (,(sym "compress.zstd_fse_enc/fse-enc-write-stage!") ws# ,(nth 1 args) ,(nth 2 args) ,(nth 3 args) ,(nth 4 args) ,(nth 5 args) ,(nth 6 args) ,(nth 7 args)))
+            ((,(nth 0 outputs) (!i32-vec 4096)) (,(sym "compress.zstd_fse_enc/fse-enc-finish-write!") ws# o#))
+            ((,(nth 1 outputs) !u8-vec) o#)
+            (,(nth 2 outputs) (,(sym "compress.zstd_fse_enc/fse-enc-out-pos") ,(nth 1 outputs)))) ,@body))
+
+  ;; Writes one prepared block of packed sequences, consuming !ws and binding (ws out pos) for the body.
+  ;; The caller must pass the sequences it prepared; a fast prepare also keeps its value precondition here.
+  ;; len(out) must be at least lim + 16, because wide stores may overwrite the writable padding bytes in
+  ;; out[lim..lim+16), while the last 16 bytes hold scratch, the write token and the cursor.
+  (defmacro fse-enc-write-packed! (args outputs &rest body)
+    `(let* (((ws# (!i32-vec 4096)) ,(nth 0 args))
+            ((o# !u8-vec) (,(sym "compress.zstd_fse_enc/fse-enc-write-packed-stage!") ws# ,(nth 1 args) ,(nth 2 args) ,(nth 3 args) ,(nth 4 args) ,(nth 5 args)))
+            ((,(nth 0 outputs) (!i32-vec 4096)) (,(sym "compress.zstd_fse_enc/fse-enc-finish-write!") ws# o#))
+            ((,(nth 1 outputs) !u8-vec) o#)
+            (,(nth 2 outputs) (,(sym "compress.zstd_fse_enc/fse-enc-out-pos") ,(nth 1 outputs)))) ,@body))
+
+  ;; Single-call prepare and write with zero allocations. The macro binds every argument once, in order,
+  ;; before either stage runs, so a counting or unique-consuming argument can never be evaluated twice.
+  ;; len(out) must be at least lim + 16; the writable padding in out[lim..lim+16) may be overwritten.
+  (defmacro fse-enc-emit! (args outputs &rest body)
+    `(let* (((ws# (!i32-vec 4096)) ,(nth 0 args)) (lls# ,(nth 1 args))
+            (ofs# ,(nth 2 args)) (mls# ,(nth 3 args))
+            ((nseq# i64) ,(nth 4 args)) ((level# i64) ,(nth 5 args))
+            ((out# !u8-vec) ,(nth 6 args)) ((op# i64) ,(nth 7 args)) ((lim# i64) ,(nth 8 args))
+            ((wp# (!i32-vec 4096)) (,(sym "compress.zstd_fse_enc/fse-enc-prepare!") ws# lls# ofs# mls# nseq# level#)))
+       (,(sym "compress.zstd_fse_enc/fse-enc-write!") (wp# lls# ofs# mls# nseq# out# op# lim#)
+         (,(nth 0 outputs) ,(nth 1 outputs) ,(nth 2 outputs)) ,@body)))
+
+  ;; Single-call forced-mode prepare and write, binding every argument once, in order, before either
+  ;; stage runs. len(out) must be at least lim + 16; the writable padding in out[lim..lim+16) may be
+  ;; overwritten by wide stores, and the last 16 bytes hold scratch, the write token and the cursor.
+  (defmacro fse-enc-emit-modes! (args outputs &rest body)
+    `(let* (((ws# (!i32-vec 4096)) ,(nth 0 args)) (lls# ,(nth 1 args))
+            (ofs# ,(nth 2 args)) (mls# ,(nth 3 args))
+            ((nseq# i64) ,(nth 4 args)) ((ll-m# i64) ,(nth 5 args)) ((of-m# i64) ,(nth 6 args))
+            ((ml-m# i64) ,(nth 7 args)) ((ll-lg# i64) ,(nth 8 args)) ((of-lg# i64) ,(nth 9 args))
+            ((ml-lg# i64) ,(nth 10 args)) ((out# !u8-vec) ,(nth 11 args))
+            ((op# i64) ,(nth 12 args)) ((lim# i64) ,(nth 13 args))
+            ((wp# (!i32-vec 4096)) (,(sym "compress.zstd_fse_enc/fse-enc-prepare-modes!")
+                                     ws# lls# ofs# mls# nseq# ll-m# of-m# ml-m# ll-lg# of-lg# ml-lg#)))
+       (,(sym "compress.zstd_fse_enc/fse-enc-write!") (wp# lls# ofs# mls# nseq# out# op# lim#)
+         (,(nth 0 outputs) ,(nth 1 outputs) ,(nth 2 outputs)) ,@body)))
+
+  ;; Fast emit over fse-enc-prepare-fast!, binding every argument once, in order, before either stage.
+  ;; Its precondition applies: 0 <= ll <= 131071, 0 < ov <= max-off and 3 <= ml <= 131072 for every
+  ;; sequence, with a truthful max-off. len(out) must be at least lim + 16, and the writable padding
+  ;; in out[lim..lim+16) may be overwritten; the block still commits on seal only.
+  (defmacro fse-enc-emit-fast! (args outputs &rest body)
+    `(let* (((ws# (!i32-vec 4096)) ,(nth 0 args)) (lls# ,(nth 1 args))
+            (ofs# ,(nth 2 args)) (mls# ,(nth 3 args))
+            ((nseq# i64) ,(nth 4 args)) ((max-off# i64) ,(nth 5 args))
+            ((out# !u8-vec) ,(nth 6 args)) ((op# i64) ,(nth 7 args)) ((lim# i64) ,(nth 8 args))
+            ((wp# (!i32-vec 4096)) (,(sym "compress.zstd_fse_enc/fse-enc-prepare-fast!") ws# lls# ofs# mls# nseq# max-off#)))
+       (,(sym "compress.zstd_fse_enc/fse-enc-write!") (wp# lls# ofs# mls# nseq# out# op# lim#)
+         (,(nth 0 outputs) ,(nth 1 outputs) ,(nth 2 outputs)) ,@body)))
+
+  ;; Single-call packed prepare and write, binding every argument once, in order, before either stage
+  ;; runs. len(out) must be at least lim + 16; the writable padding in out[lim..lim+16) may be
+  ;; overwritten by wide stores, and the last 16 bytes hold scratch, the write token and the cursor.
+  (defmacro fse-enc-emit-packed! (args outputs &rest body)
+    `(let* (((ws# (!i32-vec 4096)) ,(nth 0 args)) (seqs# ,(nth 1 args))
+            ((nseq# i64) ,(nth 2 args)) ((level# i64) ,(nth 3 args))
+            ((out# !u8-vec) ,(nth 4 args)) ((op# i64) ,(nth 5 args)) ((lim# i64) ,(nth 6 args))
+            ((wp# (!i32-vec 4096)) (,(sym "compress.zstd_fse_enc/fse-enc-prepare-packed!") ws# seqs# nseq# level#)))
+       (,(sym "compress.zstd_fse_enc/fse-enc-write-packed!") (wp# seqs# nseq# out# op# lim#)
+         (,(nth 0 outputs) ,(nth 1 outputs) ,(nth 2 outputs)) ,@body)))
+
+  ;; Fast packed emit over fse-enc-prepare-fast-packed!, binding every argument once before either stage.
+  ;; Its precondition applies: each word came from fse-enc-pack-seq with 0 <= ll <= 131071, 0 < ov < 2^26
+  ;; and 3 <= ml <= 131072. len(out) must be at least lim + 16, and out[lim..lim+16) may be overwritten.
+  (defmacro fse-enc-emit-fast-packed! (args outputs &rest body)
+    `(let* (((ws# (!i32-vec 4096)) ,(nth 0 args)) (seqs# ,(nth 1 args))
+            ((nseq# i64) ,(nth 2 args)) ((out# !u8-vec) ,(nth 3 args))
+            ((op# i64) ,(nth 4 args)) ((lim# i64) ,(nth 5 args))
+            ((wp# (!i32-vec 4096)) (,(sym "compress.zstd_fse_enc/fse-enc-prepare-fast-packed!") ws# seqs# nseq#)))
+       (,(sym "compress.zstd_fse_enc/fse-enc-write-packed!") (wp# seqs# nseq# out# op# lim#)
+         (,(nth 0 outputs) ,(nth 1 outputs) ,(nth 2 outputs)) ,@body))))
