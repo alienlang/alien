@@ -2,7 +2,7 @@
 ;;; Used internally by lib/deflate_enc.aln. 100% pure (--caps none --strict-types), O(1) Wasm32 stack.
 
 (module deflate_enc_ext
-  (export repeat-hits enc-multi-run enc-multi-run-u8! enc-multi-run-str
+  (export repeat-hits repeat-stat enc-multi-run enc-multi-run-u8! enc-multi-run-str
           enc-dense-l6-run enc-dense-l6-str
           enc-2way-run enc-2way-run-u8! enc-2way-run-str enc-filt-run
           h5-ins-ok? h5-ins-rle1-probe!)
@@ -40,27 +40,40 @@
     `(let ((__h (u64-shr (u64* (u64-and ,w64 (u64 16777215)) (u64 11400714782827872256)) 51)))
        (fx+ ,base (if (fixnump __h) __h 0))))
 
-  ;; Samples one 512-byte window for 5-byte repeat hits using epoch-tagged direct-mapped seen[0..2047].
-  (def- repeat-sample-ep ((s str) (i i64) (end i64) (seen !i64-vec) (ep i64) (hits i64)) -> !i64-vec
-    (if (fx>= i end) (i64-vec-set seen 2048 hits)
-      (let* ((word (bytes-u32-at s i))
-             (k41 (fx+ 1 (fxor word (fxshl (byte s (fx+ i 4)) 32))))
-             (key (fxor ep k41))
-             (h (fxand (fxshr (fx* (fxxor word (fxshr k41 26)) 2654435761) 16) 2047))
-             (hit (fx= (i64-vec-ref seen h) key)))
-        (repeat-sample-ep s (fx+ i 1) end (i64-vec-set seen h key) ep (if hit (fx+ hits 1) hits)))))
+  ;; Samples one 512-byte window with 0-BCE epoch-tagged !i32-vec seen[0..4095], packing 5-byte hits in bits 0..9
+  ;; and hits in the window's last 256 bytes in bits 10+ (tail saturation: long exact repeats cover almost all of it).
+  (def- repeat-sample-ep ((s str) (i i64) (end i64) (seen !i32-vec) (ep i64) (hits i64)) -> !i32-vec
+    (if (or (fx< (i32-vec-len seen) 4097) (fx< i 0) (fx>= i end) (fx> i (fx- (len s) 8)))
+      (i32-vec-set seen 4096 hits)
+      (let* ((m0 (u64* (bytes-u64-at s i) (u64 14923729446438436864)))
+             (h0 (u64-fx (u64-shr m0 52) 4095))
+             (k0 (fxor ep (u64-fx (u64-shr m0 26) 134217727)))
+             (ht (if (fx= (i32-vec-ref seen h0) k0) (fx+ hits (if (fx>= (fx+ i 256) end) 1025 1)) hits)))
+        (repeat-sample-ep s (fx+ i 1) end (i32-vec-set seen h0 k0) ep ht))))
 
-  ;; Accumulates 5-byte repeat hit counts across 8 evenly spaced 512-byte windows in s[0..n).
-  (def- repeat-hits-8-go ((s str) (n i64) (k i64) (step i64) (seen !i64-vec) (acc i64)) -> i64
-    (if (fx>= k 8) acc
-      (let* ((st (if (fx= k 0) (fxshr (fx- n 512) 3) step)) (pos (fx* k st))
-             ((s1 !i64-vec) (repeat-sample-ep s pos (fx+ pos 512) seen (fxshl (fx+ k 1) 41) 0))
-             (h0 (i64-vec-ref s1 2048)))
-        (repeat-hits-8-go s n (fx+ k 1) st s1 (fx+ acc h0)))))
+  ;; Accumulates 5-byte repeat hits (bits 0..12) and a window score (8192 per point) across 8 512B windows, setting
+  ;; bit 13 (8192) when dense: total hits >= 2560, or hits >= 1536 with score >= 12 where a window with >= 336 hits
+  ;; scores 3 and a tail-saturated window scores 2 (>= 220 of its last 256 positions hit, i.e. packed window
+  ;; >= 220*1024 since hits <= 511). The 1536 floor keeps sparse streams with a few saturated windows off dense.
+  ;; Saturation catches long-period exact repeats whose per-window total stays low only because the first period is
+  ;; all novel, while structured text keeps introducing new fields so its tail never gets this far.
+  (def- repeat-hits-8-go ((s str) (step i64) (k i64) (seen !i32-vec) (acc i64)) -> i64
+    (if (fx>= k 8)
+      (let ((h (fxand acc 8191)))
+        (if (and (fx>= h 1536) (or (fx>= h 2560) (fx>= acc 98304))) (fxor h 8192) h))
+      (let* ((pos (fx* k step))
+             ((s1 !i32-vec) (repeat-sample-ep s pos (fx+ pos 512) seen (fxshl (fx+ k 1) 27) 0))
+             (p0 (i32-vec-ref s1 4096))
+             (h0 (fxand p0 1023)))
+        (repeat-hits-8-go s step (fx+ k 1) s1
+                          (fx+ acc (fx+ h0 (cond ((fx>= h0 336) 24576) ((fx>= p0 225280) 16384) (t 0))))))))
 
-  ;; Estimates 5-byte repeat density across s[0..n) to select dense, multi-head, or sparse-2way encoding.
-  (def repeat-hits ((s str) (n i64)) -> i64
-    (if (fx< n 32768) 1536 (repeat-hits-8-go s n 0 0 (i64-vec-make 2049 0) 0)))
+  ;; Returns packed repeat stats across s[0..n): total 5-byte hits in bits 0..12 and dense-L6 flag in bit 13 (8192).
+  (def repeat-stat ((s str) (n i64)) -> i64
+    (if (fx< n 32768) 1536 (repeat-hits-8-go s (fxshr (fx- n 512) 3) 0 (i32-vec-make 4097 0) 0)))
+
+  ;; Estimates 5-byte repeat density across s[0..n) to select dense, DP, multi-head, or sparse-2way encoding.
+  (defmacro repeat-hits (s n) `(fxand (repeat-stat ,s ,n) 8191))
 
   ;; Routes framing suffix append to shared deflate_huff helper.
   (defmacro append-suffix-u8! (out suffix) `(h/append-suffix-u8! ,out ,suffix))
@@ -581,16 +594,16 @@
   ;; NOGC 2-way sparse matcher emitting unified 32-bit tokens (calls emit-m11-tally! leaf helper at -Os)
   ;; ---------------------------------------------------------------------------
 
-  ;; Emits a short match (3 <= ln <= 11) into w[4608+ns] and tallies its length and distance frequencies (inlined at -O2, leaf at -Os).
+  ;; Emits a short match (3 <= ln <= 11) into w[4608+ns] and tallies its length and distance frequencies (branchless, 0-BCE).
   (def- emit-m11-tally! ((w !i32-vec) (ns i64) (ln i64) (dist i64)) -> !i32-vec
-    (let* ((v (fx- dist 1)) (small (fx< v 4))
-           (e (if small 0 (fx- 62 (i64-clz v))))
-           (di (fxand (if small v (fx+ (fx+ (fxshl e 1) 2) (fxand (fxshr v e) 1))) 31))
-           (extra (if small 0 (fxand v (fx- (fxshl 1 e) 1))))
-           (li (if (fx= ln 11) 8 (fx- ln 3)))
-           (tok (fx+ (fxshl (fx- li 255) 23) (fxor (fxshl di 13) extra)))
+    (let* ((v (fx- dist 1))
+           (e (fx- 62 (i64-clz (fxor v 3))))
+           (q (fxshr v e))
+           (di (fxand (fx+ (fxshl e 1) q) 31))
+           (li (fxand (fx- ln 3) 15))
+           (tok (fx+ (fxshl (fx- li 255) 23) (fxor (fxshl di 13) (fx- v (fxshl q e)))))
            (lp (fx+ 273 li)) (dp (fx+ 302 di))
-           ((w1 !i32-vec) (i32-vec-set w (fx+ 4608 ns) tok))
+           ((w1 !i32-vec) (i32-vec-set w (fx+ 4608 (fxand ns 65535)) tok))
            ((w2 !i32-vec) (i32-vec-set w1 lp (fxand (fx+ (i32-vec-ref w1 lp) 1) 2147483647))))
       (i32-vec-set w2 dp (fxand (fx+ (i32-vec-ref w2 dp) 1) 2147483647))))
 

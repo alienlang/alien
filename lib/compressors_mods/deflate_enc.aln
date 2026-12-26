@@ -546,28 +546,37 @@
                  (enc-blocks-str s w2 i1 0 nxt-st be (u8-vec-make 262144 0) 0 (cons (h/tvec->str o1 op1) chunks) nb nc bcfg suffix)
                  (enc-blocks-str s w2 i1 0 nxt-st be o1 op1 chunks nb nc bcfg suffix)))))))))
 
-  ;; True when the generic lazy chain encoder should handle level lv: greedy levels, and high-repeat or small inputs that
-  ;; the multi-head encoder's tail-anchored search (levels 7..9, n >= 64 KiB) does not cover.
-  (def- generic-chain? ((lv i64) (n i64) (hits i64)) -> bool
-    (or (fx< lv 4) (and (fx>= hits 1536) (or (fx< lv 7) (fx< n 65536)))))
-
   ;; Returns t when level lv and input length n qualify for the 29-bit-indexed L6 DP encoder (32 KiB <= n < 512 MiB).
   (defmacro dp-l6-eligible? (lv n)
     `(and (fx= ,lv 6) (fx>= ,n 32768) (fx< ,n 536870912)))
+
+  ;; The one encoder dispatch shared by framed, -into!, and batch, so their routes cannot drift apart: 0 fast L1,
+  ;; 1 dense high-repeat L6 (n >= 64 KiB and repeat-stat's dense bit 13 set), 2 generic lazy chain (greedy levels,
+  ;; plus high-repeat or small inputs the other encoders do not cover), 3 sparse 2-way, 4 L6 DP, 5 multi-head.
+  (def- enc-route ((lv i64) (n i64) (stats i64)) -> i64
+    (cond
+      ((and (fx= lv 1) (fx>= n 65536) (fx< n 134217728)) 0)
+      ((and (fx= lv 6) (fx>= n 65536) (fx>= stats 8192)) 1)
+      ((or (fx< lv 4) (and (fx>= (fxand stats 8191) 1536) (or (fx< lv 6) (fx< n 65536)))) 2)
+      ((and (fx< stats 96) (fx<= lv 6)) 3)
+      ((dp-l6-eligible? lv n) 4)
+      (t 5)))
 
   ;; Dispatches level 0..9 encoding with framing prefix/suffix and pending bits directly into caller-owned dst !u8-vec.
   (def- encode-raw-into! ((data str) (lv i64) (bb i64) (bc i64) (fin bool) (prefix str) (suffix str) (dst !u8-vec)) -> !u8-vec
     (let* ((n (len data)) (pl (len prefix)) (sl (len suffix))
            (greedy (fx< lv 4))
            (fast-l1 (and (fx= lv 1) (fx>= n 65536) (fx< n 134217728)))
-           (need-hits (and (fx> lv 0) (not fast-l1) (or (and (not greedy) (fx>= n 32768)) (fx>= n 65536))))
-           (hits (if need-hits (ext/repeat-hits data n) 1536))
-           (est (if (and (fx> lv 0) (fx>= n 65536))
-                  (h/imax 65536 (h/imin 262144 (fx+ (fxshr (fx* n (h/imax 0 (fx- 4056 hits))) 12) 4096)))
-                  (h/imax 256 (h/imin (fx+ n 128) 65536))))
+           (need-hits (and (fx> lv 0) (not fast-l1)
+                           (or (and (not greedy) (fx>= n 32768))
+                               (and (fx>= n 65536) (fx< (u8-vec-len dst) (fx+ pl 80))))))
+           (stats (if need-hits (ext/repeat-stat data n) 1536))
            (init-cap (if (fx= lv 0)
                        (h/imax 40 (fx+ pl (fx+ (h/stored-cap n) (fx+ sl (if (fx>= bc 6) 17 16)))))
-                       (fx+ est (fx+ pl (fx+ sl 80)))))
+                       (fx+ (if (fx>= n 65536)
+                              (h/imax 65536 (h/imin 262144 (fx+ (fxshr (fx* n (h/imax 0 (fx- 4056 (fxand stats 8191)))) 12) 4096)))
+                              (h/imax 256 (h/imin (fx+ n 128) 65536)))
+                            (fx+ pl (fx+ sl 80)))))
            (min-reuse (if (fx= lv 0) init-cap (fx+ pl 80)))
            ((o0 !u8-vec) (if (fx>= (u8-vec-len dst) min-reuse) dst (u8-vec-make init-cap 0)))
            ((o1 !u8-vec) (if (fx= pl 0) o0 (u8-vec-copy-str o0 0 prefix))))
@@ -578,22 +587,20 @@
                 ((o2 !u8-vec) (h/ensure-u8! o1 pl (fx+ nb sl)))
                 ((o3 !u8-vec) (u8-vec-set-u32 o2 pl b1)))
            (append-suffix-u8! (h/u8-put-hdr! o3 (fx+ pl nb) 0 0) suffix)))
-        (fast-l1 (l1/enc-l1-run-u8! data o1 pl bb bc fin suffix))
         (t
-         (let ((cfg (h/level-cfg lv)))
+         (let ((route (enc-route lv n stats)))
            (cond
-             ((and (fx= lv 6) (fx>= n 65536) (fx>= hits 1536))
-              (ext/enc-dense-l6-run data o1 pl bb bc fin suffix))
-             ((generic-chain? lv n hits)
-              (let* ((sym-cap (h/imin n 16384)) (prev-cap (h/imin n 32768)) (mask (head-mask n))
+             ((fx= route 0) (l1/enc-l1-run-u8! data o1 pl bb bc fin suffix))
+             ((fx= route 1) (ext/enc-dense-l6-run data o1 pl bb bc fin suffix))
+             ((fx= route 2)
+              (let* ((cfg (h/level-cfg lv))
+                     (sym-cap (h/imin n 16384)) (prev-cap (h/imin n 32768)) (mask (head-mask n))
                      (prev-off (fx+ 4608 sym-cap)) (head-off (fx+ prev-off prev-cap))
                      ((w !i32-vec) (i32-vec-make (fx+ head-off (fx+ mask 1)) 0))
                      (bcfg (make-blkcfg n 0 cfg prev-off head-off mask greedy (and (fx<= lv 6) (fx>= n 8192)) fin)))
                 (enc-blocks-u8 data w 0 0 0 0 o1 pl bb bc bcfg suffix)))
-             ((and (fx< hits 96) (fx<= lv 6))
-              (ext/enc-2way-run-u8! data lv o1 pl bb bc fin suffix))
-             ((dp-l6-eligible? lv n)
-              (dp/enc-dp-l6-u8! data o1 pl bb bc fin suffix))
+             ((fx= route 3) (ext/enc-2way-run-u8! data lv o1 pl bb bc fin suffix))
+             ((fx= route 4) (dp/enc-dp-l6-u8! data o1 pl bb bc fin suffix))
              (t (ext/enc-multi-run-u8! data lv o1 pl bb bc fin suffix))))))))
 
   ;; Strictly self-tail-recursive batch compressor reusing one epoch-indexed !i32-vec workspace (O(1) stack).
@@ -618,23 +625,22 @@
                 (batch-go rest lv (fx- rem 2) w (cons (cat (bytes-byte 3) (bytes-byte 0)) acc) 0 "" i 0 0 0 out 0 0 0 bcfg)))
              (t
               (let* ((greedy (fx< lv 4))
-                     (hits (if (or greedy (fx< n 32768)) 1536 (ext/repeat-hits s n)))
-                     (cfg (h/level-cfg lv))
+                     (stats (if (or greedy (fx< n 32768)) 1536 (ext/repeat-stat s n)))
+                     (route (enc-route lv n stats))
                      (cap (h/imax 256 (h/imin (fx+ n 128) 65536))))
-                (if (and (generic-chain? lv n hits)
-                         (not (and (fx= lv 1) (fx>= n 65536) (fx< n 134217728)))
-                         (not (and (fx= lv 6) (fx>= n 65536) (fx>= hits 1536))))
-                  (let* ((wrap (fx> (fx+ i (fx+ n 1)) 134217727))
+                (if (fx= route 2)
+                  (let* ((cfg (h/level-cfg lv))
+                         (wrap (fx> (fx+ i (fx+ n 1)) 134217727))
                          ((w0 !i32-vec) (if wrap (i32-vec-make 119296 0) w))
                          (ep (if wrap 0 i))
                          (bc1 (make-blkcfg n ep cfg 20992 53760 (head-mask n) greedy (and (fx<= lv 6) (fx>= n 8192)) t)))
                     (batch-go rest lv rem w0 acc 1 s 0 0 0 0 (u8-vec-make cap 0) 0 0 0 bc1))
                   (let* (((o1 !u8-vec)
                           (cond
-                            ((and (fx= lv 1) (fx>= n 65536) (fx< n 134217728)) (l1/enc-l1-run-u8! s (u8-vec-make cap 0) 0 0 0 t ""))
-                            ((and (fx= lv 6) (fx>= n 65536) (fx>= hits 1536)) (ext/enc-dense-l6-run s (u8-vec-make cap 0) 0 0 0 t ""))
-                            ((and (fx< hits 96) (fx<= lv 6)) (ext/enc-2way-run-u8! s lv (u8-vec-make cap 0) 0 0 0 t ""))
-                            ((dp-l6-eligible? lv n) (dp/enc-dp-l6-u8! s (u8-vec-make cap 0) 0 0 0 t ""))
+                            ((fx= route 0) (l1/enc-l1-run-u8! s (u8-vec-make cap 0) 0 0 0 t ""))
+                            ((fx= route 1) (ext/enc-dense-l6-run s (u8-vec-make cap 0) 0 0 0 t ""))
+                            ((fx= route 3) (ext/enc-2way-run-u8! s lv (u8-vec-make cap 0) 0 0 0 t ""))
+                            ((fx= route 4) (dp/enc-dp-l6-u8! s (u8-vec-make cap 0) 0 0 0 t ""))
                             (t (ext/enc-multi-run-u8! s lv (u8-vec-make cap 0) 0 0 0 t ""))))
                          (clen (h/u8-written o1)))
                     (if (fx> clen rem) (res/Err "deflate: output exceeds limit")
@@ -722,15 +728,16 @@
       (cond
         ((fx= lv 0) (emit-stored-framed data prefix suffix))
         ((fx= n 0) (cat prefix (cat (bytes-byte 3) (cat (bytes-byte 0) suffix))))
-        ((and (fx= lv 1) (fx>= n 65536) (fx< n 134217728)) (l1/enc-l1-run-str data prefix suffix))
         (t
          (let* ((greedy (fx< lv 4))
-                (hits (if (or greedy (fx< n 32768)) 1536 (ext/repeat-hits data n)))
-                (cfg (h/level-cfg lv)))
+                (stats (if (or greedy (fx< n 32768)) 1536 (ext/repeat-stat data n)))
+                (route (enc-route lv n stats)))
            (cond
-             ((and (fx= lv 6) (fx>= n 65536) (fx>= hits 1536)) (ext/enc-dense-l6-str data prefix suffix))
-             ((generic-chain? lv n hits)
-              (let* ((cap (h/imax 256 (h/imin (fx+ n 128) 262144)))
+             ((fx= route 0) (l1/enc-l1-run-str data prefix suffix))
+             ((fx= route 1) (ext/enc-dense-l6-str data prefix suffix))
+             ((fx= route 2)
+              (let* ((cfg (h/level-cfg lv))
+                     (cap (h/imax 256 (h/imin (fx+ n 128) 262144)))
                      ((o0 !u8-vec) (u8-vec-make (fx+ cap (fx+ pl (fx+ sl 80))) 0))
                      ((o1 !u8-vec) (if (fx= pl 0) o0 (u8-vec-copy-str o0 0 prefix)))
                      (sym-cap (h/imin n 16384)) (prev-cap (h/imin n 32768)) (mask (head-mask n))
@@ -738,8 +745,8 @@
                      ((w !i32-vec) (i32-vec-make (fx+ head-off (fx+ mask 1)) 0))
                      (bcfg (make-blkcfg n 0 cfg prev-off head-off mask greedy (and (fx<= lv 6) (fx>= n 8192)) t)))
                 (enc-blocks-str data w 0 0 0 0 o1 pl nil 0 0 bcfg suffix)))
-             ((and (fx< hits 96) (fx<= lv 6)) (ext/enc-2way-run-str data lv prefix suffix))
-             ((dp-l6-eligible? lv n) (dp/enc-dp-l6-str data prefix suffix))
+             ((fx= route 3) (ext/enc-2way-run-str data lv prefix suffix))
+             ((fx= route 4) (dp/enc-dp-l6-str data prefix suffix))
              (t (ext/enc-multi-run-str data lv prefix suffix))))))))
 
   ;; Compresses data to a raw DEFLATE stream (RFC 1951) at compression level 0..9.
