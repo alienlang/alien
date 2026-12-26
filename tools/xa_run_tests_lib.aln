@@ -271,7 +271,7 @@
       "tests/stdlib/codec/flatbuffers_test.aln" "tests/stdlib/codec/flatbuffers_w8a_test.aln" "tests/stdlib/formats/arrow_ipc_test.aln" "tests/stdlib/formats/arrow_ipc_hostile_test.aln"
       "tests/stdlib/formats/arrow_ipc_oracle_test.aln" "tests/stdlib/formats/arrow_ipc_scale_test.aln"
       "tests/stdlib/formats/arrow_ipc_regress_test.aln"
-      "tests/stdlib/formats/pdf_test.aln" "tests/stdlib/formats/pdf_hostile_test.aln" "tests/stdlib/formats/pdf_oracle_test.aln"
+      "tests/stdlib/formats/pdf_test.aln" "tests/stdlib/formats/pdf_filter_w8j_test.aln" "tests/stdlib/formats/pdf_hostile_test.aln" "tests/stdlib/formats/pdf_oracle_test.aln"
       "tests/stdlib/formats/pdf_scale_test.aln"
       "tests/stdlib/math/fft_test.aln" "tests/stdlib/math/linalg_test.aln" "tests/stdlib/math/linalg_fft_oracle_test.aln"
       "tests/stdlib/math/autodiff_test.aln" "tests/stdlib/math/autodiff_edge_test.aln" "tests/stdlib/math/autodiff_review_test.aln"
