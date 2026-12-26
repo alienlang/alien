@@ -206,7 +206,7 @@
   ;; returning (Ok sb) or (Err ...) without mutating sb if off is negative or buf has fewer than 8 octets from off.
   (def h2-encode-ping-span-into ((sb !strbuf) (buf str) (off i64) (ack bool)) -> (res/Result strbuf str)
     (if (and (fx>= off 0) (fx<= off (fx- (len buf) 8)))
-      (res/Ok (strbuf-push-slice! (h2-push-header-into sb 8 6 (if ack 1 0) 0) buf off (fx+ off 8)))
+      (res/Ok (strbuf-push-u64! (h2-push-header-into sb 8 6 (if ack 1 0) 0) (bytes-u64-at buf off)))
       (res/Err "http2: PING payload span out of range")))
 
   ;; Appends a HEADERS frame directly into sb (dep >= 0 includes PRIORITY fields; zero intermediate strings).
@@ -869,23 +869,21 @@
   ;; tag >= 0 means Got frame (ty = tag & 255, fl = tag >> 8); tag == -1 NeedMore (aux = needed);
   ;; tag == -2 StreamErr (aux = code, sid, next); tag == -3 ConnErr (aux = code).
   (def h2-frame-parse-span ((buf str) (off i64) (max-frame-size i64)) -> (values i64 i64 i64 i64 i64 i64)
-    (let* ((al (len buf))
-           (al9 (fx- al 9))
-           (rem (fx- al9 off)))
+    (let* ((al (len buf)) (al9 (fx- al 9)) (rem (fx- al9 off)))
       (if (fx< (fxor (fxor off al9) rem) 0)
         (if (or (fx< off 0) (fx> off al)) (values -3 0 0 0 2 0) (values -1 0 0 0 9 0))
         (let* ((h0 (bytes-u32be-at buf off))
+               (h1 (u64-bswap (bytes-u64-at buf (fx+ off 1))))
                (n (fxshr h0 8)))
           (cond
             ((fx> n max-frame-size) (values -3 0 0 0 6 0))
             ((fx> n rem) (values -1 0 0 0 (fx+ 9 n) 0))
             (t (let* ((ty (fxand h0 255))
-                      (fl (byte buf (fx+ off 4)))
-                      (sid (fxand (bytes-u32be-at buf (fx+ off 5)) 2147483647))
-                      (p (fx+ off 9))
-                      (next (fx+ p n)))
-                 (cond
-                   ((fx= ty 0)
+                      (fl0 (u64->i64 (u64-and (u64-shr h1 32) 255))) (fl (if (fixnump fl0) fl0 0))
+                      (s0 (u64->i64 (u64-and h1 2147483647))) (sid (if (fixnump s0) s0 0))
+                      (p (fx+ off 9)) (next (fx+ p n)))
+                 (case ty
+                   ((0)
                     (cond
                       ((fx= sid 0) (values -3 0 0 0 1 0))
                       ((fx= (fxand fl 8) 0) (values (fxshl fl 8) sid p n n next))
@@ -893,32 +891,30 @@
                       (t (let ((pad (byte buf p)))
                            (if (fx>= pad n) (values -3 0 0 0 1 0)
                              (values (fxshl fl 8) sid (fx+ p 1) (fx- (fx- n 1) pad) n next))))))
-                   ((fx= ty 1)
+                   ((1)
                     (cond
                       ((fx= sid 0) (values -3 0 0 0 1 0))
                       ((fx= (fxand fl 40) 0) (values (fxor 1 (fxshl fl 8)) sid p n -1 next))
-                      (t (let* ((padded (fx= (fxand fl 8) 8))
-                                (prio (fx= (fxand fl 32) 32))
+                      (t (let* ((padded (fx= (fxand fl 8) 8)) (prio (fx= (fxand fl 32) 32))
                                 (hdr (fx+ (if padded 1 0) (if prio 5 0))))
                            (if (fx< n hdr) (values -3 0 0 0 6 0)
-                             (let ((pad (if padded (byte buf p) 0))
-                                   (q (if padded (fx+ p 1) p)))
+                             (let ((pad (if padded (byte buf p) 0)) (q (if padded (fx+ p 1) p)))
                                (if (fx> (fx+ hdr pad) n) (values -3 0 0 0 1 0)
                                  (values (fxor 1 (fxshl fl 8)) sid (fx+ p hdr) (fx- (fx- n hdr) pad)
                                          (if prio (fxand (bytes-u32be-at buf q) 2147483647) -1) next))))))))
-                   ((fx= ty 8)
-                    (if (not (fx= n 4)) (values -3 0 0 0 6 0)
-                      (let ((inc (fxand (bytes-u32be-at buf p) 2147483647)))
-                        (cond
-                          ((not (fx= inc 0)) (values (fxor 8 (fxshl fl 8)) sid p 4 inc next))
-                          ((fx= sid 0) (values -3 0 0 0 1 0))
-                          (t (values -2 sid 0 0 1 next))))))
-                   ((fx= ty 6)
+                   ((6)
                     (cond
                       ((not (fx= sid 0)) (values -3 0 0 0 1 0))
                       ((not (fx= n 8)) (values -3 0 0 0 6 0))
-                      (t (values (fxor 6 (fxshl fl 8)) 0 p 8 0 next))))
-                   (t (h2-parse-span-other buf p n ty fl sid next))))))))))
+                      (t (values (fxor 6 (fxshl fl 8)) 0 p 8 0 (fx+ p 8)))))
+                   ((8)
+                    (if (not (fx= n 4)) (values -3 0 0 0 6 0)
+                      (let ((inc (fxand (bytes-u32be-at buf p) 2147483647)))
+                        (cond
+                          ((not (fx= inc 0)) (values (fxor 8 (fxshl fl 8)) sid p 4 inc (fx+ p 4)))
+                          ((fx= sid 0) (values -3 0 0 0 1 0))
+                          (t (values -2 sid 0 0 1 (fx+ p 4)))))))
+                   (else (h2-parse-span-other buf p n ty fl sid next))))))))))
 
   ;; Cold error builder for h2-frame-parse (keeps error string construction out of the hot frame-header fast path).
   (def- h2-parse-err ((kind i64) (arg i64) (next i64)) -> H2Parse
@@ -932,47 +928,45 @@
       ((7) (cerr 1 "PING frame on a non-zero stream"))
       (else (cerr 6 "PING frame length is not 8"))))
 
-  ;; Parses the frame starting at off of buf. Reads the 9-octet header with two u32be loads and one byte load,
-  ;; handling hot frame types (DATA, HEADERS, WINDOW_UPDATE, PING) inline without a secondary dispatch call.
+  ;; Parses the frame starting at off of buf. Reads the 9-octet header with two fused loads (u32be + bswap u64)
+  ;; and dispatches hot frame types (DATA, HEADERS, PING, WINDOW_UPDATE) via a compact jump table.
   (def h2-frame-parse ((buf str) (off i64) (max-frame-size i64)) -> H2Parse
-    (let ((avail (fx- (len buf) off)))
-      (cond
-        ((or (fx< off 0) (fx< avail 0)) (h2-parse-err 1 0 0))
-        ((fx< avail 9) (H2NeedMore 9))
-        (t (let* ((w0 (bytes-u32be-at buf off))
-                  (n (fxshr w0 8)))
-             (cond
-               ((fx> n max-frame-size) (h2-parse-err 2 n 0))
-               ((fx< avail (fx+ 9 n)) (H2NeedMore (fx+ 9 n)))
-               (t (let* ((ty (fxand w0 255))
-                         (fl (byte buf (fx+ off 4)))
-                         (sid (fxand (bytes-u32be-at buf (fx+ off 5)) 2147483647))
-                         (p (fx+ off 9))
-                         (next (fx+ p n)))
+    (let* ((al (len buf)) (al9 (fx- al 9)) (rem (fx- al9 off)))
+      (if (fx< (fxor (fxor off al9) rem) 0)
+        (if (or (fx< off 0) (fx> off al)) (h2-parse-err 1 0 0) (H2NeedMore 9))
+        (let* ((h0 (bytes-u32be-at buf off))
+               (h1 (u64-bswap (bytes-u64-at buf (fx+ off 1))))
+               (n (fxshr h0 8)))
+          (cond
+            ((fx> n max-frame-size) (h2-parse-err 2 n 0))
+            ((fx> n rem) (H2NeedMore (fx+ 9 n)))
+            (t (let* ((ty (fxand h0 255))
+                      (fl0 (u64->i64 (u64-and (u64-shr h1 32) 255))) (fl (if (fixnump fl0) fl0 0))
+                      (s0 (u64->i64 (u64-and h1 2147483647))) (sid (if (fixnump s0) s0 0))
+                      (p (fx+ off 9)) (next (fx+ p n)))
+                 (case ty
+                   ((0)
                     (cond
-                      ((fx= ty 0)
-                       (cond
-                         ((fx= sid 0) (h2-parse-err 3 0 0))
-                         ((fx= (fxand fl 8) 0) (H2Got (FData sid (fx= (fxand fl 1) 1) (if (fx= n 0) "" (sub buf p next)) n) next))
-                         (t (p-data buf p n fl sid next))))
-                      ((fx= ty 1)
-                       (if (and (not (fx= sid 0)) (fx= (fxand fl 40) 0))
-                         (H2Got (FHeaders sid (fx= (fxand fl 1) 1) (fx= (fxand fl 4) 4) (if (fx= n 0) "" (sub buf p next)) -1 16 nil) next)
-                         (p-headers buf p n fl sid next)))
-                      ((fx= ty 8)
-                       (if (not (fx= n 4))
-                         (h2-parse-err 4 0 0)
-                         (let ((inc (fxand (bytes-u32be-at buf p) 2147483647)))
-                           (cond
-                             ((not (fx= inc 0)) (H2Got (FWindowUpdate sid inc) next))
-                             ((fx= sid 0) (h2-parse-err 5 0 0))
-                             (t (h2-parse-err 6 sid next))))))
-                      ((fx= ty 6)
-                       (cond
-                         ((not (fx= sid 0)) (h2-parse-err 7 0 0))
-                         ((not (fx= n 8)) (h2-parse-err 8 0 0))
-                         (t (H2Got (FPing (fx= (fxand fl 1) 1) (sub buf p next)) next))))
-                      (t (parse-payload-other buf p n ty fl sid)))))))))))
+                      ((fx= sid 0) (h2-parse-err 3 0 0))
+                      ((fx= (fxand fl 8) 0) (H2Got (FData sid (fx= (fxand fl 1) 1) (if (fx= n 0) "" (sub buf p next)) n) next))
+                      (t (p-data buf p n fl sid next))))
+                   ((1)
+                    (if (and (not (fx= sid 0)) (fx= (fxand fl 40) 0))
+                      (H2Got (FHeaders sid (fx= (fxand fl 1) 1) (fx= (fxand fl 4) 4) (if (fx= n 0) "" (sub buf p next)) -1 16 nil) next)
+                      (p-headers buf p n fl sid next)))
+                   ((6)
+                    (cond
+                      ((not (fx= sid 0)) (h2-parse-err 7 0 0))
+                      ((not (fx= n 8)) (h2-parse-err 8 0 0))
+                      (t (H2Got (FPing (fx= (fxand fl 1) 1) (sub buf p (fx+ p 8))) (fx+ p 8)))))
+                   ((8)
+                    (if (not (fx= n 4)) (h2-parse-err 4 0 0)
+                      (let ((inc (fxand (bytes-u32be-at buf p) 2147483647)))
+                        (cond
+                          ((not (fx= inc 0)) (H2Got (FWindowUpdate sid inc) (fx+ p 4)))
+                          ((fx= sid 0) (h2-parse-err 5 0 0))
+                          (t (h2-parse-err 6 sid (fx+ p 4)))))))
+                   (else (parse-payload-other buf p n ty fl sid))))))))))
 
   ;; Frames payload as one message with the given compressed flag (the payload must already be compressed).
   (def- grpc-be32-push ((sb !strbuf) (v i64)) -> !strbuf
