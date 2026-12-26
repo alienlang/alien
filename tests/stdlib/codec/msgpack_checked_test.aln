@@ -1,6 +1,7 @@
 ;;; tests/stdlib/codec/msgpack_checked_test.aln -- Conformance, RFC 3629 UTF-8, canonical minimal-encoding,
-;;; adversarial bomb/depth/budget, differential (vs lib/data/msgpack.aln), and 11-encoder roundtrip
-;;; suite for lib/msgpack_checked.aln (`--caps none --strict-types --fail-on-opt-fallback`).
+;;; adversarial bomb/depth/budget, differential (vs lib/data/msgpack.aln), exact error-string coverage,
+;;; and 11-encoder exact-byte + roundtrip suite for lib/msgpack_checked.aln
+;;; (`--caps none --strict-types --fail-on-opt-fallback`).
 ;;; Clean-room checked-wire pattern inspired by anthropics/rattle
 ;;; (https://github.com/anthropics/rattle, Anthropic PBC, Apache-2.0).
 
@@ -25,6 +26,14 @@
 (def- fill-rep ((out !u8-vec) (i i64) (n i64) (b i64)) -> !u8-vec
   (if (fx>= i n) out (fill-rep (u8-vec-set out i b) (fx+ i 1) n b)))
 
+(def- fill-ascii-seq ((out !u8-vec) (i i64) (n i64) (seed i64)) -> !u8-vec
+  (if (fx>= i n) out
+    (fill-ascii-seq (u8-vec-set out i (fx+ 33 (fxmod (fx+ seed (fx* i 13)) 93))) (fx+ i 1) n seed)))
+
+(def- fill-bin-seq ((out !u8-vec) (i i64) (n i64) (seed i64)) -> !u8-vec
+  (if (fx>= i n) out
+    (fill-bin-seq (u8-vec-set out i (fxmod (fx+ seed (fx* i 37)) 256)) (fx+ i 1) n seed)))
+
 (def- str-fill ((s str) (out !u8-vec) (i i64) (n i64)) -> !u8-vec
   (if (fx>= i n) out (str-fill s (u8-vec-set out i (byte s i)) (fx+ i 1) n)))
 
@@ -37,13 +46,58 @@
     ((fx= (i64-vec-ref stk i) 0) (stk-clean? stk (fx+ i 1) n))
     (t nil)))
 
+(def- u8-span-filled? ((buf &u8-vec) (i i64) (end i64) (val i64)) -> bool
+  (cond
+    ((fx>= i end) t)
+    ((fx= (u8-vec-ref buf i) val) (u8-span-filled? buf (fx+ i 1) end val))
+    (t nil)))
+
+(def- u8-span-eq? ((a &u8-vec) (ao i64) (b &u8-vec) (bo i64) (i i64) (n i64)) -> bool
+  (cond
+    ((fx>= i n) t)
+    ((fx= (u8-vec-ref a (fx+ ao i)) (u8-vec-ref b (fx+ bo i))) (u8-span-eq? a ao b bo (fx+ i 1) n))
+    (t nil)))
+
+(def- u8-eq-hex? ((buf &u8-vec) (off i64) (hex str)) -> bool
+  (let* ((want (u8-hex hex)) (n (u8-vec-len want)))
+    (and (fx>= off 0) (fx<= (fx+ off n) (u8-vec-len buf)) (u8-span-eq? buf off want 0 0 n))))
+
+(def- want-err-msg ((code i64)) -> str
+  (case code
+    (-1 "msgpack_checked: invalid bounds, limits, flags, or stack size")
+    (-2 "msgpack_checked: unexpected EOF or truncated item")
+    (-3 "msgpack_checked: forbidden unused format byte 0xc1")
+    (-4 "msgpack_checked: max nesting depth exceeded")
+    (-5 "msgpack_checked: max item budget exceeded")
+    (-6 "msgpack_checked: non-canonical overlong encoding")
+    (-7 "msgpack_checked: invalid RFC 3629 UTF-8 in string")
+    (-8 "msgpack_checked: forbidden IEEE-754 NaN float")
+    (-9 "msgpack_checked: trailing bytes after root item")
+    (else "")))
+
+(def- check-checked-err ((v &u8-vec) (pos i64) (end i64) (md i64) (mi i64) (flags i64) (want i64)) -> bool
+  (let ((wmsg (want-err-msg want)))
+    (and (fx< want 0)
+         (fx> (len wmsg) 0)
+         (fx= (mc/msgpack-validate-exact v pos end md mi flags) want)
+         (not (mc/msgpack-valid? v pos end md mi flags))
+         (match (mc/msgpack-validate-checked v pos end md mi flags)
+           ((res/Err msg) (equal msg wmsg))
+           (_ nil)))))
+
+(def- check-checked-ok ((v &u8-vec) (pos i64) (end i64) (md i64) (mi i64) (flags i64)) -> bool
+  (and (fx= (mc/msgpack-validate-exact v pos end md mi flags) end)
+       (mc/msgpack-valid? v pos end md mi flags)
+       (match (mc/msgpack-validate-checked v pos end md mi flags)
+         ((res/Ok got) (fx= got end))
+         (_ nil))))
+
 (def- check-strict-ok ((xs (list str))) -> bool
   (if (null xs) t
     (let* ((v (u8-hex (car xs))) (n (u8-vec-len v)) (s (bytes-from-tvec v 0 n))
            (opts (mp/mpopts-with-canonical? (mp/mp-default-opts) t)))
       (if (and (fx= (mc/msgpack-validate-strict v 0 n 64 1000) n)
-               (mc/msgpack-valid? v 0 n 64 1000 7)
-               (res/ok-p (mc/msgpack-validate-checked v 0 n 64 1000 7))
+               (check-checked-ok v 0 n 64 1000 7)
                (res/ok-p (mp/mp-decode-opts s opts)))
         (check-strict-ok (cdr xs))
         nil))))
@@ -51,7 +105,7 @@
 (def- check-err-list ((flags i64) (xs (list (pair str i64)))) -> bool
   (if (null xs) t
     (let* ((v (u8-hex (car (car xs)))) (want (cdr (car xs))) (n (u8-vec-len v)))
-      (if (fx= (mc/msgpack-validate-exact v 0 n 64 1000 flags) want)
+      (if (check-checked-err v 0 n 64 1000 flags want)
         (check-err-list flags (cdr xs))
         nil))))
 
@@ -59,8 +113,8 @@
   (if (null xs) t
     (let* ((v (u8-hex (car xs))) (n (u8-vec-len v)) (s (bytes-from-tvec v 0 n))
            (opts (mp/mpopts-with-canonical? (mp/mp-default-opts) t)))
-      (if (and (fx= (mc/msgpack-validate-exact v 0 n 64 1000 7) -6)
-               (fx= (mc/msgpack-validate-exact v 0 n 64 1000 6) n)
+      (if (and (check-checked-err v 0 n 64 1000 7 -6)
+               (check-checked-ok v 0 n 64 1000 6)
                (match (mp/mp-decode-opts s opts)
                  ((res/Ok mv)
                   (match (mp/mp-encode-opts mv opts)
@@ -72,6 +126,217 @@
                  (_ nil)))
         (check-noncanon-list (cdr xs))
         nil))))
+
+;; Verify exact encoded bytes, untouched sentinel prefix/suffix, strict validation, and decode+re-encode roundtrip.
+(def- check-uint-case ((hi i64) (lo i64) (want-sz i64) (want-hex str)) -> bool
+  (let* ((wp 3)
+         (cap (fx+ want-sz 6))
+         (sz (mc/msgpack-uint-size hi lo))
+         (buf (mc/msgpack-encode-uint-into (u8-vec-make cap 165) wp hi lo))
+         (raw (bytes-from-tvec buf wp want-sz))
+         (opts (mp/mpopts-with-canonical? (mp/mp-default-opts) t))
+         (fits-fx (and (fx>= hi 0) (fx<= hi 268435455)))
+         (want-fx (if fits-fx (fx+ (fx* hi 4294967296) lo) 0)))
+    (and (fx= sz want-sz)
+         (u8-span-filled? buf 0 wp 165)
+         (u8-eq-hex? buf wp want-hex)
+         (u8-span-filled? buf (fx+ wp want-sz) cap 165)
+         (check-checked-ok buf wp (fx+ wp want-sz) 16 16 7)
+         (match (mp/mp-decode-opts raw opts)
+           ((res/Ok mv)
+            (and (eq (mp/mp-kind mv) 'int)
+                 (if fits-fx
+                   (match (mp/mp-int-value mv) ((res/Some got) (equal got want-fx)) (_ nil))
+                   (match (mp/mp-int-value mv) ((res/Some got) (equal got (+ (* hi 4294967296) lo))) (_ nil)))
+                 (match (mp/mp-encode-opts mv opts)
+                   ((res/Ok reenc) (equal reenc raw))
+                   (_ nil))))
+           (_ nil)))))
+
+;; Verify exact encoded bytes, sentinel frame preservation, strict validation, and decoded value for signed ints.
+(def- check-sint-case ((v i64) (want-sz i64) (want-hex str)) -> bool
+  (let* ((wp 3)
+         (cap (fx+ want-sz 6))
+         (sz (mc/msgpack-sint-size v))
+         (buf (mc/msgpack-encode-sint-into (u8-vec-make cap 165) wp v))
+         (raw (bytes-from-tvec buf wp want-sz))
+         (opts (mp/mpopts-with-canonical? (mp/mp-default-opts) t)))
+    (and (fx= sz want-sz)
+         (u8-span-filled? buf 0 wp 165)
+         (u8-eq-hex? buf wp want-hex)
+         (u8-span-filled? buf (fx+ wp want-sz) cap 165)
+         (check-checked-ok buf wp (fx+ wp want-sz) 16 16 7)
+         (match (mp/mp-decode-opts raw opts)
+           ((res/Ok mv)
+            (and (eq (mp/mp-kind mv) 'int)
+                 (match (mp/mp-int-value mv) ((res/Some got) (equal got v)) (_ nil))
+                 (match (mp/mp-encode-opts mv opts)
+                   ((res/Ok reenc) (equal reenc raw))
+                   (_ nil))))
+           (_ nil)))))
+
+;; Verify exact encoded bytes, sentinel frame preservation, strict validation, and decoded float32 bits.
+(def- check-f32-case ((bits i64) (reject-nan bool) (flags i64) (want-hex str)) -> bool
+  (let* ((wp 2)
+         (cap 11)
+         (buf (mc/msgpack-encode-f32-bits-into (u8-vec-make cap 165) wp bits reject-nan))
+         (raw (bytes-from-tvec buf wp 5))
+         (opts (mp/mpopts-with-canonical? (mp/mp-default-opts) t)))
+    (and (u8-span-filled? buf 0 wp 165)
+         (u8-eq-hex? buf wp want-hex)
+         (u8-span-filled? buf (fx+ wp 5) cap 165)
+         (check-checked-ok buf wp (fx+ wp 5) 16 16 flags)
+         (match (mp/mp-decode-opts raw opts)
+           ((res/Ok mv)
+            (and (eq (mp/mp-kind mv) 'float)
+                 (match (mp/mp-float-bits mv)
+                   ((res/Some bs) (equal bs (list 4 0 bits)))
+                   (_ nil))
+                 (match (mp/mp-encode-opts mv opts)
+                   ((res/Ok reenc) (equal reenc raw))
+                   (_ nil))))
+           (_ nil)))))
+
+;; Verify exact encoded bytes, sentinel frame preservation, strict validation, and decoded float64 bits.
+(def- check-f64-case ((hi i64) (lo i64) (reject-nan bool) (flags i64) (want-hex str)) -> bool
+  (let* ((wp 2)
+         (cap 15)
+         (buf (mc/msgpack-encode-f64-bits-into (u8-vec-make cap 165) wp hi lo reject-nan))
+         (raw (bytes-from-tvec buf wp 9))
+         (opts (mp/mpopts-with-canonical? (mp/mp-default-opts) t)))
+    (and (u8-span-filled? buf 0 wp 165)
+         (u8-eq-hex? buf wp want-hex)
+         (u8-span-filled? buf (fx+ wp 9) cap 165)
+         (check-checked-ok buf wp (fx+ wp 9) 16 16 flags)
+         (match (mp/mp-decode-opts raw opts)
+           ((res/Ok mv)
+            (and (eq (mp/mp-kind mv) 'float)
+                 (match (mp/mp-float-bits mv)
+                   ((res/Some bs) (equal bs (list 8 hi lo)))
+                   (_ nil))
+                 (match (mp/mp-encode-opts mv opts)
+                   ((res/Ok reenc) (equal reenc raw))
+                   (_ nil))))
+           (_ nil)))))
+
+;; Verify exact str header bytes, copied payload bytes from non-zero sp, sentinel frame, and decode roundtrip.
+(def- check-str-case ((src u8-vec) (sp i64) (slen i64) (want-hsz i64) (want-hdr-hex str)) -> bool
+  (let* ((wp 2)
+         (tot (fx+ want-hsz slen))
+         (cap (fx+ tot 4))
+         (hsz (mc/msgpack-str-hdr-size slen))
+         (buf (mc/msgpack-encode-str-into (u8-vec-make cap 165) wp src sp slen))
+         (raw (bytes-from-tvec buf wp tot))
+         (want-body (bytes-from-tvec src sp slen))
+         (opts (mp/mpopts-with-canonical? (mp/mp-default-opts) t)))
+    (and (fx= hsz want-hsz)
+         (u8-span-filled? buf 0 wp 165)
+         (u8-eq-hex? buf wp want-hdr-hex)
+         (u8-span-eq? buf (fx+ wp want-hsz) src sp 0 slen)
+         (u8-span-filled? buf (fx+ wp tot) cap 165)
+         (check-checked-ok buf wp (fx+ wp tot) 16 16 7)
+         (match (mp/mp-decode-opts raw opts)
+           ((res/Ok mv)
+            (and (eq (mp/mp-kind mv) 'str)
+                 (match (mp/mp-body mv) ((res/Some s) (equal s want-body)) (_ nil))))
+           (_ nil)))))
+
+;; Verify exact bin header bytes, copied payload bytes from non-zero sp, sentinel frame, and decode roundtrip.
+(def- check-bin-case ((src u8-vec) (sp i64) (blen i64) (want-hsz i64) (want-hdr-hex str)) -> bool
+  (let* ((wp 2)
+         (tot (fx+ want-hsz blen))
+         (cap (fx+ tot 4))
+         (hsz (mc/msgpack-bin-hdr-size blen))
+         (buf (mc/msgpack-encode-bin-into (u8-vec-make cap 165) wp src sp blen))
+         (raw (bytes-from-tvec buf wp tot))
+         (want-body (bytes-from-tvec src sp blen))
+         (opts (mp/mpopts-with-canonical? (mp/mp-default-opts) t)))
+    (and (fx= hsz want-hsz)
+         (u8-span-filled? buf 0 wp 165)
+         (u8-eq-hex? buf wp want-hdr-hex)
+         (u8-span-eq? buf (fx+ wp want-hsz) src sp 0 blen)
+         (u8-span-filled? buf (fx+ wp tot) cap 165)
+         (check-checked-ok buf wp (fx+ wp tot) 16 16 7)
+         (match (mp/mp-decode-opts raw opts)
+           ((res/Ok mv)
+            (and (eq (mp/mp-kind mv) 'bin)
+                 (match (mp/mp-body mv) ((res/Some s) (equal s want-body)) (_ nil))))
+           (_ nil)))))
+
+;; Verify exact array header bytes and untouched sentinel frame.
+(def- check-array-hdr-case ((cnt i64) (want-hsz i64) (want-hex str)) -> bool
+  (let* ((wp 2)
+         (cap (fx+ want-hsz 4))
+         (buf (mc/msgpack-encode-array-hdr-into (u8-vec-make cap 165) wp cnt)))
+    (and (fx= (mc/msgpack-array-hdr-size cnt) want-hsz)
+         (u8-span-filled? buf 0 wp 165)
+         (u8-eq-hex? buf wp want-hex)
+         (u8-span-filled? buf (fx+ wp want-hsz) cap 165))))
+
+;; Verify exact map header bytes and untouched sentinel frame.
+(def- check-map-hdr-case ((cnt i64) (want-hsz i64) (want-hex str)) -> bool
+  (let* ((wp 2)
+         (cap (fx+ want-hsz 4))
+         (buf (mc/msgpack-encode-map-hdr-into (u8-vec-make cap 165) wp cnt)))
+    (and (fx= (mc/msgpack-map-hdr-size cnt) want-hsz)
+         (u8-span-filled? buf 0 wp 165)
+         (u8-eq-hex? buf wp want-hex)
+         (u8-span-filled? buf (fx+ wp want-hsz) cap 165))))
+
+;; Verify exact ext header bytes and untouched sentinel frame.
+(def- check-ext-hdr-case ((ext-type i64) (elen i64) (want-hsz i64) (want-hex str)) -> bool
+  (let* ((wp 2)
+         (cap (fx+ want-hsz 4))
+         (buf (mc/msgpack-encode-ext-hdr-into (u8-vec-make cap 165) wp ext-type elen)))
+    (and (fx= (mc/msgpack-ext-hdr-size elen) want-hsz)
+         (u8-span-filled? buf 0 wp 165)
+         (u8-eq-hex? buf wp want-hex)
+         (u8-span-filled? buf (fx+ wp want-hsz) cap 165))))
+
+;; Verify full ext wire item (header + payload) strict validation and mp-decode-opts roundtrip (non-timestamp).
+(def- check-ext-full-case ((ext-type i64) (elen i64) (want-hsz i64) (want-hdr-hex str)) -> bool
+  (let* ((wp 2)
+         (tot (fx+ want-hsz elen))
+         (cap (fx+ tot 4))
+         ((o0 !u8-vec) (mc/msgpack-encode-ext-hdr-into (u8-vec-make cap 165) wp ext-type elen))
+         (buf (fill-bin-seq o0 (fx+ wp want-hsz) (fx+ wp tot) 19))
+         (raw (bytes-from-tvec buf wp tot))
+         (want-body (bytes-from-tvec buf (fx+ wp want-hsz) elen))
+         (opts (mp/mpopts-with-canonical? (mp/mp-default-opts) t)))
+    (and (u8-span-filled? buf 0 wp 165)
+         (u8-eq-hex? buf wp want-hdr-hex)
+         (u8-span-filled? buf (fx+ wp tot) cap 165)
+         (check-checked-ok buf wp (fx+ wp tot) 16 16 7)
+         (match (mp/mp-decode-opts raw opts)
+           ((res/Ok mv)
+            (and (eq (mp/mp-kind mv) 'ext)
+                 (match (mp/mp-ext-type mv) ((res/Some c) (fx= c ext-type)) (_ nil))
+                 (match (mp/mp-body mv) ((res/Some s) (equal s want-body)) (_ nil))))
+           (_ nil)))))
+
+;; Encode a 16-element array of distinct unsigned ints using encode-array-hdr-into + encode-uint-into.
+(def- fill-arr16-elems ((out !u8-vec) (wp i64) (i i64)) -> !u8-vec
+  (if (fx>= i 16) out
+    (fill-arr16-elems (mc/msgpack-encode-uint-into out (fx+ wp i) 0 (fx+ i 10)) wp (fx+ i 1))))
+
+;; Encode a 16-entry map of distinct fixint key -> uint8 value pairs using encode-map-hdr-into + encode-uint-into.
+(def- fill-map16-entries ((out !u8-vec) (wp i64) (i i64)) -> !u8-vec
+  (if (fx>= i 16) out
+    (let* ((p (fx+ wp (fx* i 3)))
+           ((o1 !u8-vec) (mc/msgpack-encode-uint-into out p 0 i))
+           ((o2 !u8-vec) (mc/msgpack-encode-uint-into o1 (fx+ p 1) 0 (fx+ 128 i))))
+      (fill-map16-entries o2 wp (fx+ i 1)))))
+
+(def- check-arr16-decoded ((xs (list mp/MpVal)) (i i64)) -> bool
+  (if (null xs) (fx= i 16)
+    (and (match (mp/mp-int-value (car xs)) ((res/Some v) (equal v (fx+ i 10))) (_ nil))
+         (check-arr16-decoded (cdr xs) (fx+ i 1)))))
+
+(def- check-map16-decoded ((es (list (pair mp/MpVal mp/MpVal))) (i i64)) -> bool
+  (if (null es) (fx= i 16)
+    (and (match (mp/mp-int-value (car (car es))) ((res/Some k) (equal k i)) (_ nil))
+         (match (mp/mp-int-value (cdr (car es))) ((res/Some v) (equal v (fx+ 128 i))) (_ nil))
+         (check-map16-decoded (cdr es) (fx+ i 1)))))
 
 (def- test-all-format-families () -> bool
   (and
@@ -102,11 +367,28 @@
            (fx= (mc/msgpack-validate-strict s256 0 259 16 100) 259)
            (fx= (mc/msgpack-validate-strict e256 0 260 16 100) 260)
            (fx= (mc/msgpack-validate-strict a16 0 19 16 100) 19)
-           (fx= (mc/msgpack-validate-strict m16 0 35 16 100) 35)))))
+           (fx= (mc/msgpack-validate-strict m16 0 35 16 100) 35)))
+    ;; Public flag constants & helper predicate exactness.
+    (fx= (mc/msgpack-flag-canonical) 1)
+    (fx= (mc/msgpack-flag-no-nan) 2)
+    (fx= (mc/msgpack-flag-utf8-strict) 4)
+    (fx= (mc/msgpack-flag-strict) 7)
+    (mc/msgpack-f32-nan? 2143289344)
+    (not (mc/msgpack-f32-nan? 2139095040))
+    (not (mc/msgpack-f32-nan? -1))
+    (mc/msgpack-f64-nan? 2146435072 1)
+    (not (mc/msgpack-f64-nan? 2146435072 0))
+    (mc/msgpack-ext8-len-canon? 0)
+    (mc/msgpack-ext8-len-canon? 3)
+    (not (mc/msgpack-ext8-len-canon? 16))
+    (fx= (mc/msgpack-stack-len 0) 1)
+    (fx= (mc/msgpack-stack-len 1024) 1025)
+    (fx= (mc/msgpack-stack-len -1) -1)
+    (fx= (mc/msgpack-stack-len 1025) -1)))
 
 (def- test-canonical-utf8-nan-errors () -> bool
   (and
-    ;; Non-canonical encodings across every family (-6 under FLAG-CANONICAL, valid without).
+    ;; Non-canonical encodings across every family (-6 under FLAG-CANONICAL with exact error string, valid without).
     (check-noncanon-list
       (list "cc00" "cc7f" "cd00ff" "ce0000ffff" "cf00000000ffffffff"
             "d000" "d07f" "d0e0" "d0ff" "d10000" "d1ff80" "d200000000" "d2ffff8000"
@@ -118,7 +400,7 @@
             "c70101aa" "c70201aabb" "c70401aabbccdd"
             "c708010001020304050607" "c71001000102030405060708090a0b0c0d0e0f"
             "c8000001" "c90000000001"))
-    ;; Hard-reject 0xc1 (-3), UTF-8 errors (-7), NaN (-8), EOF (-2), trailing (-9).
+    ;; Hard-reject 0xc1 (-3), UTF-8 errors (-7), NaN (-8), EOF (-2), trailing (-9), all with exact error strings.
     (check-err-list 7
       (list (cons "c1" -3) (cons "91c1" -3) (cons "81a161c1" -3)
             (cons "a180" -7) (cons "a1bf" -7) (cons "a1ff" -7)
@@ -132,11 +414,11 @@
             (cons "d0" -2) (cons "d180" -2) (cons "d28000" -2) (cons "d380000000" -2)
             (cons "ca3f80" -2) (cons "cb3ff00000" -2) (cons "c402aa" -2) (cons "c701" -2)
             (cons "d401" -2) (cons "d801000102" -2) (cons "a36162" -2) (cons "9201" -2) (cons "81a161" -2)
-            (cons "0001" -9) (cons "c0c0" -9)))
+            (cons "0001" -9) (cons "c0c0" -9) (cons "910001" -9)))
     ;; NaN accepted when FLAG-NO-NAN=0, bad UTF-8 accepted when FLAG-UTF8-STRICT=0.
-    (fx= (mc/msgpack-validate-exact (u8-hex "ca7fc00000") 0 5 16 100 5) 5)
-    (fx= (mc/msgpack-validate-exact (u8-hex "cb7ff8000000000000") 0 9 16 100 5) 9)
-    (fx= (mc/msgpack-validate-exact (u8-hex "a3eda080") 0 4 16 100 3) 4)))
+    (check-checked-ok (u8-hex "ca7fc00000") 0 5 16 100 5)
+    (check-checked-ok (u8-hex "cb7ff8000000000000") 0 9 16 100 5)
+    (check-checked-ok (u8-hex "a3eda080") 0 4 16 100 3)))
 
 (def- test-adversarial-depth-budget-stream () -> bool
   (let* ((deep65 (u8-vec-set (fill-rep (u8-vec-make 66 0) 0 65 145) 65 0))
@@ -145,30 +427,35 @@
          (seq3 (u8-hex "01a161920203"))
          (arr2 (u8-hex "920102")))
     (and
-      ;; Depth limits (-4) including max-depth=0 scalar vs empty container.
-      (fx= (mc/msgpack-validate-strict (u8-hex "07") 0 1 0 1) 1)
-      (fx= (mc/msgpack-validate-strict (u8-hex "90") 0 1 0 1) -4)
-      (fx= (mc/msgpack-validate-strict deep65 0 66 64 1000) -4)
-      (fx= (mc/msgpack-validate-strict deep65 0 66 65 1000) 66)
-      ;; Item budget (-5), nested running budgets, child-count framing, & O(1) bomb rejection.
-      (fx= (mc/msgpack-validate-strict bomb-map 0 5 32 100000) -5)
-      (fx= (mc/msgpack-validate-strict bomb-arr 0 5 32 100000) -5)
-      (fx= (mc/msgpack-validate-strict arr2 0 3 16 2) -5)
-      (fx= (mc/msgpack-validate-strict arr2 0 3 16 3) 3)
-      (fx= (mc/msgpack-validate-strict (u8-hex "91919190") 0 4 16 2) -5)
-      (fx= (mc/msgpack-validate-strict (u8-hex "91919190") 0 4 16 3) -5)
-      (fx= (mc/msgpack-validate-strict (u8-hex "91919190") 0 4 16 4) 4)
-      (fx= (mc/msgpack-validate-strict (u8-hex "92910191c0") 0 5 16 4) -5)
-      (fx= (mc/msgpack-validate-strict (u8-hex "92910191c0") 0 5 16 5) 5)
-      (fx= (mc/msgpack-validate-strict (u8-hex "9200") 0 2 16 100) -2)
-      (fx= (mc/msgpack-validate-strict (u8-hex "820000") 0 3 16 100) -2)
-      (fx= (mc/msgpack-validate-strict (u8-hex "91920001") 0 4 16 100) 4)
-      ;; Bounds / limits / flags (-1).
-      (fx= (mc/msgpack-validate-exact arr2 -1 3 16 100 7) -1) (fx= (mc/msgpack-validate-exact arr2 2 1 16 100 7) -1)
-      (fx= (mc/msgpack-validate-exact arr2 0 4 16 100 7) -1) (fx= (mc/msgpack-validate-exact arr2 0 3 -1 100 7) -1)
-      (fx= (mc/msgpack-validate-exact arr2 0 3 1025 100 7) -1) (fx= (mc/msgpack-validate-exact arr2 0 3 16 0 7) -1)
-      (fx= (mc/msgpack-validate-exact arr2 0 3 16 100 8) -1)
+      ;; Depth limits (-4) with exact error strings, including max-depth=0 scalar vs empty container.
+      (check-checked-ok (u8-hex "07") 0 1 0 1 7)
+      (check-checked-err (u8-hex "90") 0 1 0 1 7 -4)
+      (check-checked-err deep65 0 66 64 1000 7 -4)
+      (check-checked-ok deep65 0 66 65 1000 7)
+      ;; Item budget (-5) with exact error strings, nested running budgets, child-count framing, & O(1) bombs.
+      (check-checked-err bomb-map 0 5 32 100000 7 -5)
+      (check-checked-err bomb-arr 0 5 32 100000 7 -5)
+      (check-checked-err arr2 0 3 16 2 7 -5)
+      (check-checked-ok arr2 0 3 16 3 7)
+      (check-checked-err (u8-hex "91919190") 0 4 16 2 7 -5)
+      (check-checked-err (u8-hex "91919190") 0 4 16 3 7 -5)
+      (check-checked-ok (u8-hex "91919190") 0 4 16 4 7)
+      (check-checked-err (u8-hex "92910191c0") 0 5 16 4 7 -5)
+      (check-checked-ok (u8-hex "92910191c0") 0 5 16 5 7)
+      (check-checked-err (u8-hex "9200") 0 2 16 100 7 -2)
+      (check-checked-err (u8-hex "820000") 0 3 16 100 7 -2)
+      (check-checked-ok (u8-hex "91920001") 0 4 16 100 7)
+      ;; Bounds / limits / flags (-1) all checked with exact error strings.
+      (check-checked-err arr2 -1 3 16 100 7 -1)
+      (check-checked-err arr2 2 1 16 100 7 -1)
+      (check-checked-err arr2 0 4 16 100 7 -1)
+      (check-checked-err arr2 0 3 -1 100 7 -1)
+      (check-checked-err arr2 0 3 1025 100 7 -1)
+      (check-checked-err arr2 0 3 16 0 7 -1)
+      (check-checked-err arr2 0 3 16 100 -1 -1)
+      (check-checked-err arr2 0 3 16 100 8 -1)
       (fx= (mc/msgpack-validate-with-stack arr2 0 3 16 100 7 (i64-vec-make 4 0)) -1)
+      (fx= (mc/msgpack-validate-with-stack arr2 0 3 16 100 7 (i64-vec-make 0 0)) -1)
       ;; Prefix value vs stream (1+ items, exact total item budget, error propagation).
       (fx= (mc/msgpack-validate-value seq3 0 6 16 100 7) 1)
       (fx= (mc/msgpack-validate-value seq3 1 6 16 100 7) 3)
@@ -177,13 +464,236 @@
       (fx= (mc/msgpack-validate-stream seq3 0 6 16 4 7) -5)
       (fx= (mc/msgpack-validate-stream seq3 0 0 16 10 7) -2)
       (fx= (mc/msgpack-validate-stream (u8-hex "01c1") 0 2 16 10 7) -3)
-      (match (mc/msgpack-validate-checked (u8-hex "c1") 0 1 16 10 7) ((res/Err _) t) (_ nil)))))
+      (fx= (mc/msgpack-validate-stream seq3 -1 6 16 10 7) -1))))
+
+;; Exhaustive exact-byte + round-trip assertions across every uint and sint width + fail-closed guards.
+(def- test-int-encoders-exact () -> bool
+  (and
+    ;; Unsigned integers: pos fixint, uint8, uint16, uint32, uint64 (up to u64 max).
+    (check-uint-case 0 0 1 "00")
+    (check-uint-case 0 1 1 "01")
+    (check-uint-case 0 42 1 "2a")
+    (check-uint-case 0 127 1 "7f")
+    (check-uint-case 0 128 2 "cc80")
+    (check-uint-case 0 200 2 "ccc8")
+    (check-uint-case 0 255 2 "ccff")
+    (check-uint-case 0 256 3 "cd0100")
+    (check-uint-case 0 4660 3 "cd1234")
+    (check-uint-case 0 65535 3 "cdffff")
+    (check-uint-case 0 65536 5 "ce00010000")
+    (check-uint-case 0 305419896 5 "ce12345678")
+    (check-uint-case 0 4294967295 5 "ceffffffff")
+    (check-uint-case 1 0 9 "cf0000000100000000")
+    (check-uint-case 1 42 9 "cf000000010000002a")
+    (check-uint-case 16909060 84281096 9 "cf0102030405060708")
+    (check-uint-case 268435455 4294967295 9 "cf0fffffffffffffff")
+    (check-uint-case 2147483647 4294967295 9 "cf7fffffffffffffff")
+    (check-uint-case 4294967295 4294967295 9 "cfffffffffffffffff")
+    ;; Fail-closed uint bounds / undersized buffer guards leave sentinel buffer untouched.
+    (fx= (mc/msgpack-uint-size -1 0) 0)
+    (fx= (mc/msgpack-uint-size 4294967296 0) 0)
+    (fx= (mc/msgpack-uint-size 0 -1) 0)
+    (fx= (mc/msgpack-uint-size 0 4294967296) 0)
+    (u8-span-filled? (mc/msgpack-encode-uint-into (u8-vec-make 10 165) 0 -1 5) 0 10 165)
+    (u8-span-filled? (mc/msgpack-encode-uint-into (u8-vec-make 4 165) 0 0 65536) 0 4 165)
+    (u8-span-filled? (mc/msgpack-encode-uint-into (u8-vec-make 8 165) 0 1 42) 0 8 165)
+    (u8-span-filled? (mc/msgpack-encode-uint-into (u8-vec-make 10 165) -1 0 42) 0 10 165)
+    ;; Signed integers: non-negative delegation across all 5 uint widths.
+    (check-sint-case 0 1 "00")
+    (check-sint-case 42 1 "2a")
+    (check-sint-case 127 1 "7f")
+    (check-sint-case 128 2 "cc80")
+    (check-sint-case 200 2 "ccc8")
+    (check-sint-case 255 2 "ccff")
+    (check-sint-case 256 3 "cd0100")
+    (check-sint-case 4660 3 "cd1234")
+    (check-sint-case 65535 3 "cdffff")
+    (check-sint-case 65536 5 "ce00010000")
+    (check-sint-case 305419896 5 "ce12345678")
+    (check-sint-case 4294967295 5 "ceffffffff")
+    (check-sint-case 4294967296 9 "cf0000000100000000")
+    (check-sint-case 72623859790382856 9 "cf0102030405060708")
+    (check-sint-case 1152921504606846975 9 "cf0fffffffffffffff")
+    ;; Signed negative integers: neg fixint, int8, int16, int32, int64 (down to -2^60).
+    (check-sint-case -1 1 "ff")
+    (check-sint-case -17 1 "ef")
+    (check-sint-case -32 1 "e0")
+    (check-sint-case -33 2 "d0df")
+    (check-sint-case -100 2 "d09c")
+    (check-sint-case -128 2 "d080")
+    (check-sint-case -129 3 "d1ff7f")
+    (check-sint-case -4660 3 "d1edcc")
+    (check-sint-case -32768 3 "d18000")
+    (check-sint-case -32769 5 "d2ffff7fff")
+    (check-sint-case -305419896 5 "d2edcba988")
+    (check-sint-case -2147483648 5 "d280000000")
+    (check-sint-case -2147483649 9 "d3ffffffff7fffffff")
+    (check-sint-case -72623859790382856 9 "d3fefdfcfbfaf9f8f8")
+    (check-sint-case -1152921504606846976 9 "d3f000000000000000")
+    ;; Fail-closed sint undersized / negative-wp guards.
+    (u8-span-filled? (mc/msgpack-encode-sint-into (u8-vec-make 1 165) 0 -33) 0 1 165)
+    (u8-span-filled? (mc/msgpack-encode-sint-into (u8-vec-make 4 165) 0 -32769) 0 4 165)
+    (u8-span-filled? (mc/msgpack-encode-sint-into (u8-vec-make 8 165) 0 -2147483649) 0 8 165)
+    (u8-span-filled? (mc/msgpack-encode-sint-into (u8-vec-make 10 165) -1 -17) 0 10 165)))
+
+;; Exhaustive exact-byte + round-trip assertions for nil, bool, float32/64, str, bin, array/map/ext encoders.
+(def- test-scalar-payload-container-encoders-exact () -> bool
+  (let* ((opts (mp/mpopts-with-canonical? (mp/mp-default-opts) t))
+         (nil-buf (mc/msgpack-encode-nil-into (u8-vec-make 5 165) 2))
+         (bt-buf (mc/msgpack-encode-bool-into (u8-vec-make 5 165) 2 t))
+         (bf-buf (mc/msgpack-encode-bool-into (u8-vec-make 5 165) 2 nil))
+         (s-short (fill-ascii-seq (u8-vec-make 40 0) 0 40 7))
+         (s-utf8 (u8-hex "00f0908080e0a080ff"))
+         (s-260 (fill-ascii-seq (u8-vec-make 264 0) 0 264 11))
+         (s-64k (fill-ascii-seq (u8-vec-make 65540 0) 0 65540 23))
+         (b-260 (fill-bin-seq (u8-vec-make 264 0) 0 264 5))
+         (b-64k (fill-bin-seq (u8-vec-make 65540 0) 0 65540 13))
+         ((a16-0 !u8-vec) (mc/msgpack-encode-array-hdr-into (u8-vec-make 23 165) 2 16))
+         (a16-buf (fill-arr16-elems a16-0 5 0))
+         ((m16-0 !u8-vec) (mc/msgpack-encode-map-hdr-into (u8-vec-make 55 165) 2 16))
+         (m16-buf (fill-map16-entries m16-0 5 0)))
+    (and
+      ;; Nil & bool exact bytes + sentinel frame + decode roundtrip + fail-closed guards.
+      (u8-span-filled? nil-buf 0 2 165)
+      (u8-eq-hex? nil-buf 2 "c0")
+      (u8-span-filled? nil-buf 3 5 165)
+      (match (mp/mp-decode-opts (bytes-from-tvec nil-buf 2 1) opts)
+        ((res/Ok mv) (eq (mp/mp-kind mv) 'null))
+        (_ nil))
+      (u8-span-filled? bt-buf 0 2 165)
+      (u8-eq-hex? bt-buf 2 "c3")
+      (u8-span-filled? bt-buf 3 5 165)
+      (match (mp/mp-decode-opts (bytes-from-tvec bt-buf 2 1) opts)
+        ((res/Ok mv)
+         (and (eq (mp/mp-kind mv) 'true)
+              (match (mp/mp-encode-opts mv opts) ((res/Ok e) (equal e (bytes-from-tvec bt-buf 2 1))) (_ nil))))
+        (_ nil))
+      (u8-span-filled? bf-buf 0 2 165)
+      (u8-eq-hex? bf-buf 2 "c2")
+      (u8-span-filled? bf-buf 3 5 165)
+      (match (mp/mp-decode-opts (bytes-from-tvec bf-buf 2 1) opts)
+        ((res/Ok mv)
+         (and (eq (mp/mp-kind mv) 'false)
+              (match (mp/mp-encode-opts mv opts) ((res/Ok e) (equal e (bytes-from-tvec bf-buf 2 1))) (_ nil))))
+        (_ nil))
+      (u8-span-filled? (mc/msgpack-encode-nil-into (u8-vec-make 2 165) 2) 0 2 165)
+      (u8-span-filled? (mc/msgpack-encode-bool-into (u8-vec-make 2 165) -1 t) 0 2 165)
+      ;; Float32 & Float64 exact bytes + roundtrip + NaN accept/reject policy.
+      (check-f32-case 0 t 7 "ca00000000")
+      (check-f32-case 2147483648 t 7 "ca80000000")
+      (check-f32-case 1065353216 t 7 "ca3f800000")
+      (check-f32-case 1078530011 t 7 "ca40490fdb")
+      (check-f32-case 2139095040 t 7 "ca7f800000")
+      (check-f32-case 4286578688 t 7 "caff800000")
+      (check-f32-case 2143289344 nil 5 "ca7fc00000")
+      (u8-span-filled? (mc/msgpack-encode-f32-bits-into (u8-vec-make 8 165) 0 2143289344 t) 0 8 165)
+      (u8-span-filled? (mc/msgpack-encode-f32-bits-into (u8-vec-make 8 165) 0 2139095041 t) 0 8 165)
+      (u8-span-filled? (mc/msgpack-encode-f32-bits-into (u8-vec-make 8 165) 0 -1 nil) 0 8 165)
+      (u8-span-filled? (mc/msgpack-encode-f32-bits-into (u8-vec-make 4 165) 0 1065353216 t) 0 4 165)
+      (check-f64-case 0 0 t 7 "cb0000000000000000")
+      (check-f64-case 2147483648 0 t 7 "cb8000000000000000")
+      (check-f64-case 1072693248 0 t 7 "cb3ff0000000000000")
+      (check-f64-case 1074340347 1413754136 t 7 "cb400921fb54442d18")
+      (check-f64-case 2146435072 0 t 7 "cb7ff0000000000000")
+      (check-f64-case 4293918720 0 t 7 "cbfff0000000000000")
+      (check-f64-case 2146435072 1 nil 5 "cb7ff0000000000001")
+      (u8-span-filled? (mc/msgpack-encode-f64-bits-into (u8-vec-make 12 165) 0 2146959360 0 t) 0 12 165)
+      (u8-span-filled? (mc/msgpack-encode-f64-bits-into (u8-vec-make 12 165) 0 2146435072 1 t) 0 12 165)
+      (u8-span-filled? (mc/msgpack-encode-f64-bits-into (u8-vec-make 12 165) 0 -1 0 nil) 0 12 165)
+      (u8-span-filled? (mc/msgpack-encode-f64-bits-into (u8-vec-make 8 165) 0 1072693248 0 t) 0 8 165)
+      ;; String encoders: fixstr (0, 5, 7 UTF-8, 31), str8 (32, 255), str16 (256), str32 (65536).
+      (check-str-case s-short 3 0 1 "a0")
+      (check-str-case (u8-hex "0068656c6c6f00") 1 5 1 "a5")
+      (check-str-case s-utf8 1 7 1 "a7")
+      (check-str-case s-short 4 31 1 "bf")
+      (check-str-case s-short 5 32 2 "d920")
+      (check-str-case s-260 3 255 2 "d9ff")
+      (check-str-case s-260 4 256 3 "da0100")
+      (check-str-case s-64k 2 65536 5 "db00010000")
+      (fx= (mc/msgpack-str-hdr-size -1) 0)
+      (fx= (mc/msgpack-str-hdr-size 4294967296) 0)
+      ;; Binary encoders: bin8 (0, 4, 255), bin16 (256), bin32 (65536).
+      (check-bin-case b-260 2 0 2 "c400")
+      (check-bin-case (u8-hex "aadeadbeefbb") 1 4 2 "c404")
+      (check-bin-case b-260 3 255 2 "c4ff")
+      (check-bin-case b-260 4 256 3 "c50100")
+      (check-bin-case b-64k 2 65536 5 "c600010000")
+      (fx= (mc/msgpack-bin-hdr-size -1) 0)
+      (fx= (mc/msgpack-bin-hdr-size 4294967296) 0)
+      (u8-span-filled? (mc/msgpack-encode-bin-into (u8-vec-make 5 165) 0 b-260 0 4) 0 5 165)
+      ;; Array & Map headers across fix, 16-bit, and 32-bit widths + full array16 / map16 roundtrip.
+      (check-array-hdr-case 0 1 "90")
+      (check-array-hdr-case 1 1 "91")
+      (check-array-hdr-case 15 1 "9f")
+      (check-array-hdr-case 16 3 "dc0010")
+      (check-array-hdr-case 4660 3 "dc1234")
+      (check-array-hdr-case 65535 3 "dcffff")
+      (check-array-hdr-case 65536 5 "dd00010000")
+      (check-array-hdr-case 305419896 5 "dd12345678")
+      (check-array-hdr-case 4294967295 5 "ddffffffff")
+      (fx= (mc/msgpack-array-hdr-size -1) 0)
+      (fx= (mc/msgpack-array-hdr-size 4294967296) 0)
+      (check-map-hdr-case 0 1 "80")
+      (check-map-hdr-case 1 1 "81")
+      (check-map-hdr-case 15 1 "8f")
+      (check-map-hdr-case 16 3 "de0010")
+      (check-map-hdr-case 4660 3 "de1234")
+      (check-map-hdr-case 65535 3 "deffff")
+      (check-map-hdr-case 65536 5 "df00010000")
+      (check-map-hdr-case 305419896 5 "df12345678")
+      (check-map-hdr-case 4294967295 5 "dfffffffff")
+      (fx= (mc/msgpack-map-hdr-size -1) 0)
+      (u8-span-filled? a16-buf 0 2 165)
+      (u8-eq-hex? a16-buf 2 "dc00100a0b0c0d0e0f10111213141516171819")
+      (u8-span-filled? a16-buf 21 23 165)
+      (check-checked-ok a16-buf 2 21 16 100 7)
+      (match (mp/mp-decode-opts (bytes-from-tvec a16-buf 2 19) opts)
+        ((res/Ok mv) (match (mp/mp-items mv) ((res/Some xs) (check-arr16-decoded xs 0)) (_ nil)))
+        (_ nil))
+      (u8-span-filled? m16-buf 0 2 165)
+      (u8-eq-hex? m16-buf 2 "de0010")
+      (u8-span-filled? m16-buf 53 55 165)
+      (check-checked-ok m16-buf 2 53 16 100 7)
+      (match (mp/mp-decode-opts (bytes-from-tvec m16-buf 2 51) opts)
+        ((res/Ok mv) (match (mp/mp-entries mv) ((res/Some es) (check-map16-decoded es 0)) (_ nil)))
+        (_ nil))
+      ;; Ext headers across fixext1/2/4/8/16, ext8, ext16, ext32 + full roundtrip items.
+      (check-ext-hdr-case 66 1 2 "d442")
+      (check-ext-hdr-case -128 1 2 "d480")
+      (check-ext-hdr-case -1 2 2 "d5ff")
+      (check-ext-hdr-case 18 2 2 "d512")
+      (check-ext-hdr-case -1 4 2 "d6ff")
+      (check-ext-hdr-case 127 4 2 "d67f")
+      (check-ext-hdr-case -42 8 2 "d7d6")
+      (check-ext-hdr-case 127 16 2 "d87f")
+      (check-ext-hdr-case 5 0 3 "c70005")
+      (check-ext-hdr-case -5 3 3 "c703fb")
+      (check-ext-hdr-case 12 255 3 "c7ff0c")
+      (check-ext-hdr-case 7 256 4 "c8010007")
+      (check-ext-hdr-case -2 4660 4 "c81234fe")
+      (check-ext-hdr-case 0 65535 4 "c8ffff00")
+      (check-ext-hdr-case 9 65536 6 "c90001000009")
+      (check-ext-hdr-case -128 305419896 6 "c91234567880")
+      (check-ext-hdr-case 127 4294967295 6 "c9ffffffff7f")
+      (check-ext-full-case 66 1 2 "d442")
+      (check-ext-full-case 18 2 2 "d512")
+      (check-ext-full-case 127 4 2 "d67f")
+      (check-ext-full-case -42 8 2 "d7d6")
+      (check-ext-full-case 33 16 2 "d821")
+      (check-ext-full-case 5 0 3 "c70005")
+      (check-ext-full-case -5 3 3 "c703fb")
+      (check-ext-full-case 7 256 4 "c8010007")
+      (fx= (mc/msgpack-ext-hdr-size -1) 0)
+      (fx= (mc/msgpack-ext-hdr-size 4294967296) 0)
+      (u8-span-filled? (mc/msgpack-encode-ext-hdr-into (u8-vec-make 8 165) 0 -129 4) 0 8 165)
+      (u8-span-filled? (mc/msgpack-encode-ext-hdr-into (u8-vec-make 8 165) 0 128 4) 0 8 165)
+      (u8-span-filled? (mc/msgpack-encode-ext-hdr-into (u8-vec-make 5 165) 0 9 65536) 0 5 165))))
 
 (def- test-encoders-and-into-clean () -> bool
   (let* ((s-ok (u8-hex "68656c6c6f"))
          (s-bad (u8-hex "eda080"))
          (b-dat (u8-hex "deadbeef"))
-         ((o0 !u8-vec) (u8-vec-make 64 0))
+         ((o0 !u8-vec) (u8-vec-make 64 165))
          ((o1 !u8-vec) (mc/msgpack-encode-array-hdr-into o0 0 11))
          ((o2 !u8-vec) (mc/msgpack-encode-nil-into o1 1))
          ((o3 !u8-vec) (mc/msgpack-encode-bool-into o2 2 t))
@@ -195,11 +705,11 @@
          ((o9 !u8-vec) (mc/msgpack-encode-str-into o8 25 s-ok 0 5))
          ((o10 !u8-vec) (mc/msgpack-encode-bin-into o9 31 b-dat 0 4))
          ((o11 !u8-vec) (mc/msgpack-encode-f32-bits-into o10 37 1065353216 t))
-         ((o12 !u8-vec) (mc/msgpack-encode-f64-bits-into o11 42 1072693248 0 t))
-         ((m0 !u8-vec) (mc/msgpack-encode-map-hdr-into (u8-vec-make 16 0) 0 1))
+         (o12 (mc/msgpack-encode-f64-bits-into o11 42 1072693248 0 t))
+         ((m0 !u8-vec) (mc/msgpack-encode-map-hdr-into (u8-vec-make 16 165) 0 1))
          ((m1 !u8-vec) (mc/msgpack-encode-sint-into m0 1 -1))
          ((m2 !u8-vec) (mc/msgpack-encode-ext-hdr-into m1 2 -1 4))
-         ((m3 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set m2 4 1) 5 2) 6 3) 7 4))
+         (m3 (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set m2 4 1) 5 2) 6 3) 7 4))
          ;; Fail-closed invalid UTF-8 / NaN / bad ext-type leave buffer untouched (sentinel 204).
          (bad-s (mc/msgpack-encode-str-into (u8-vec-make 8 204) 0 s-bad 0 3))
          (bad-f32 (mc/msgpack-encode-f32-bits-into (u8-vec-make 8 204) 0 2143289344 t))
@@ -215,20 +725,39 @@
          (c2 (stk-clean? stk2 1 33))
          ((stk3 !i64-vec) (mc/msgpack-validate-into m3 0 8 32 100 7 stk2))
          (r3 (mc/msgpack-stack-rc stk3))
-         (c3 (stk-clean? stk3 1 33)))
+         (c3 (stk-clean? stk3 1 33))
+         (want-o12 (cat "9bc0c3c27fcf000000010000002ad0dfd3ffffffff7fffffff"
+                        "a568656c6c6fc404deadbeefca3f800000cb3ff0000000000000"))
+         (want-m3 "81ffd6ff01020304")
+         (o12-raw (bytes-from-tvec o12 0 51))
+         (m3-raw (bytes-from-tvec m3 0 8))
+         (opts (mp/mpopts-with-canonical? (mp/mp-default-opts) t)))
     (and (fx= r1 51) c1 (fx= r2 -3) c2 (fx= r3 8) c3
-         (fx= (u8-vec-ref bad-s 0) 204) (fx= (u8-vec-ref bad-f32 0) 204)
-         (fx= (u8-vec-ref bad-f64 0) 204) (fx= (u8-vec-ref bad-ext 0) 204)
+         (u8-eq-hex? o12 0 want-o12)
+         (u8-span-filled? o12 51 64 165)
+         (u8-eq-hex? m3 0 want-m3)
+         (u8-span-filled? m3 8 16 165)
+         (u8-span-filled? bad-s 0 8 204) (u8-span-filled? bad-f32 0 8 204)
+         (u8-span-filled? bad-f64 0 12 204) (u8-span-filled? bad-ext 0 8 204)
          (fx= (mc/msgpack-uint-size 0 128) 2) (fx= (mc/msgpack-sint-size -32) 1)
          (fx= (mc/msgpack-sint-size -129) 3) (fx= (mc/msgpack-sint-size -32769) 5)
          (fx= (mc/msgpack-ext-hdr-size 16) 2) (fx= (mc/msgpack-ext-hdr-size 3) 3)
-         (res/ok-p (mp/mp-decode-opts (bytes-from-tvec o12 0 51)
-                                      (mp/mpopts-with-canonical? (mp/mp-default-opts) t)))
-         (res/ok-p (mp/mp-decode-opts (bytes-from-tvec m3 0 8)
-                                      (mp/mpopts-with-canonical? (mp/mp-default-opts) t))))))
+         (match (mp/mp-decode-opts o12-raw opts)
+           ((res/Ok mv)
+            (match (mp/mp-encode-opts mv opts)
+              ((res/Ok reenc) (equal reenc o12-raw))
+              (_ nil)))
+           (_ nil))
+         (match (mp/mp-decode-opts m3-raw opts)
+           ((res/Ok mv)
+            (match (mp/mp-encode-opts mv opts)
+              ((res/Ok reenc) (equal reenc m3-raw))
+              (_ nil)))
+           (_ nil)))))
 
 (def main () -> str
   (if (and (test-all-format-families) (test-canonical-utf8-nan-errors)
-           (test-adversarial-depth-budget-stream) (test-encoders-and-into-clean))
+           (test-adversarial-depth-budget-stream) (test-int-encoders-exact)
+           (test-scalar-payload-container-encoders-exact) (test-encoders-and-into-clean))
     "MSGPACK_CHECKED_OK all256+utf8+canon+nan+diff+enc ALL_TESTS_PASSED"
     "MSGPACK_CHECKED_FAIL"))

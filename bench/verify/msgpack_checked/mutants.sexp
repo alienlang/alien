@@ -165,4 +165,56 @@
       "(put-i64 stk 0 -1))" "(put-i64 stk 0 -9))")
     ("M77_val_step_sp_skips_one" "msgpack_val_step_stk_pushes_exact_children"
       "((> c 0) (put-i64 (put-i64 stk (+ sp 1) c) 0 (+ sp 1)))"
-      "((> c 0) (put-i64 (put-i64 stk (+ sp 1) c) 0 (+ sp 2)))"))))
+      "((> c 0) (put-i64 (put-i64 stk (+ sp 1) c) 0 (+ sp 2)))")
+    ("M78_encode_uint_fixint_zero" "msgpack_encode_uint_exact_bytes"
+      "((= sz 1) (put-u8 out wp lo))" "((= sz 1) (put-u8 out wp 0))")
+    ("M79_encode_uint8_zero" "msgpack_encode_uint_exact_bytes"
+      "((= sz 2) (put-u8 (put-u8 out wp 204) (+ wp 1) lo))"
+      "((= sz 2) (put-u8 (put-u8 out wp 204) (+ wp 1) 0))")
+    ("M80_encode_uint16_zero" "msgpack_encode_uint_exact_bytes"
+      "((= sz 3) (write-be16 (put-u8 out wp 205) (+ wp 1) lo))"
+      "((= sz 3) (write-be16 (put-u8 out wp 205) (+ wp 1) 0))")
+    ("M81_encode_uint32_zero" "msgpack_encode_uint_exact_bytes"
+      "((= sz 5) (write-be32 (put-u8 out wp 206) (+ wp 1) lo))"
+      "((= sz 5) (write-be32 (put-u8 out wp 206) (+ wp 1) 0))")
+    ("M82_encode_uint64_hi_zero" "msgpack_encode_uint_exact_bytes"
+      "(t (write-be32 (write-be32 (put-u8 out wp 207) (+ wp 1) hi) (+ wp 5) lo))"
+      "(t (write-be32 (write-be32 (put-u8 out wp 207) (+ wp 1) 0) (+ wp 5) lo))")
+    ("M83_encode_uint64_lo_zero" "msgpack_encode_uint_exact_bytes"
+      "(t (write-be32 (write-be32 (put-u8 out wp 207) (+ wp 1) hi) (+ wp 5) lo))"
+      "(t (write-be32 (write-be32 (put-u8 out wp 207) (+ wp 1) hi) (+ wp 5) 0))")
+    ("M84_encode_sint_negfixint_const" "msgpack_encode_sint_exact_bytes"
+      "((= sz 1) (put-u8 out wp (+ 256 v)))" "((= sz 1) (put-u8 out wp 255))")
+    ("M85_encode_sint_int64_lo_zero" "msgpack_encode_sint_exact_bytes"
+      "(write-be32 (write-be32 (put-u8 out wp 211) (+ wp 1) hi) (+ wp 5) lo)"
+      "(write-be32 (write-be32 (put-u8 out wp 211) (+ wp 1) hi) (+ wp 5) 0)")
+    ("M86_encode_f32_bits_zero" "msgpack_encode_payloads_and_headers_exact_bytes"
+      "(write-be32 (put-u8 out wp 202) (+ wp 1) bits)"
+      "(write-be32 (put-u8 out wp 202) (+ wp 1) 0)")
+    ("M87_encode_f64_lo_zero" "msgpack_encode_payloads_and_headers_exact_bytes"
+      "(write-be32 (write-be32 (put-u8 out wp 203) (+ wp 1) hi) (+ wp 5) lo)"
+      "(write-be32 (write-be32 (put-u8 out wp 203) (+ wp 1) hi) (+ wp 5) 0)")
+    ("M88_encode_bin_drops_payload_copy" "msgpack_encode_payloads_and_headers_exact_bytes"
+      "(copy-u8-span o1 (+ wp hsz) src sp blen)" "o1")
+    ("M89_encode_ext_type_zero" "msgpack_encode_payloads_and_headers_exact_bytes"
+      "(let ((tb (if (< ext-type 0) (+ ext-type 256) ext-type)))" "(let ((tb 0))")
+    ("M90_checked_err_m1_wrong_str" "msgpack_validate_checked_err_strings_exact"
+      "\"msgpack_checked: invalid bounds, limits, flags, or stack size\"" "\"wrong error\"")
+    ("M91_checked_err_m2_wrong_str" "msgpack_validate_checked_err_strings_exact"
+      "\"msgpack_checked: unexpected EOF or truncated item\"" "\"wrong error\"")
+    ("M92_checked_err_m3_wrong_str" "msgpack_validate_checked_err_strings_exact"
+      "\"msgpack_checked: forbidden unused format byte 0xc1\"" "\"wrong error\"")
+    ("M93_checked_err_m4_wrong_str" "msgpack_validate_checked_err_strings_exact"
+      "\"msgpack_checked: max nesting depth exceeded\"" "\"wrong error\"")
+    ("M94_checked_err_m5_wrong_str" "msgpack_validate_checked_err_strings_exact"
+      "\"msgpack_checked: max item budget exceeded\"" "\"wrong error\"")
+    ("M95_checked_err_m6_wrong_str" "msgpack_validate_checked_err_strings_exact"
+      "\"msgpack_checked: non-canonical overlong encoding\"" "\"wrong error\"")
+    ("M96_checked_err_m7_wrong_str" "msgpack_validate_checked_err_strings_exact"
+      "\"msgpack_checked: invalid RFC 3629 UTF-8 in string\"" "\"wrong error\"")
+    ("M97_checked_err_m8_wrong_str" "msgpack_validate_checked_err_strings_exact"
+      "\"msgpack_checked: forbidden IEEE-754 NaN float\"" "\"wrong error\"")
+    ("M98_checked_err_m9_wrong_str" "msgpack_validate_checked_err_strings_exact"
+      "\"msgpack_checked: trailing bytes after root item\"" "\"wrong error\"")
+    ("M99_checked_err_else_wrong_str" "msgpack_validate_checked_err_strings_exact"
+      "\"msgpack_checked: malformed MessagePack wire input\"" "\"wrong error\""))))

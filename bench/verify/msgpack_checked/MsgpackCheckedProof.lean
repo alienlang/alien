@@ -1569,6 +1569,270 @@ theorem msgpack_nested_budget_end_to_end :
     msgpack_checked_msgpack_utf8_valid_span_p_typed, eval_utf8_loop_eq, eval_fail_clean_eq,
     msgpack_checked_val_step_stk_typed, eval_unwind_stack_eq]; decide
 
+/-- Exact tag and big-endian payload value bytes across all 5 canonical unsigned integer widths
+    (pos fixint, `uint8`, `uint16`, `uint32`, `uint64`) in `msgpack-encode-uint-into`,
+    rejecting zeroing or corruption of any encoded value byte. -/
+theorem msgpack_encode_uint_exact_bytes (out : List Int) (wp hi lo : Int)
+    (hsz : msgpack_checked_msgpack_uint_size_typed hi lo > 0)
+    (hwp : 0 <= wp) (hfit : wp + msgpack_checked_msgpack_uint_size_typed hi lo <= aU8VecLenTyped out) :
+    let sz := msgpack_checked_msgpack_uint_size_typed hi lo
+    let w := msgpack_checked_msgpack_encode_uint_into_typed out wp hi lo
+    aU8VecLenTyped w = aU8VecLenTyped out /\
+    (sz = 1 -> aU8VecRefTyped w wp = lo) /\
+    (sz = 2 -> aU8VecRefTyped w wp = 204 /\ aU8VecRefTyped w (wp + 1) = lo) /\
+    (sz = 3 -> aU8VecRefTyped w wp = 205 /\ be16 w (wp + 1) = lo) /\
+    (sz = 5 -> aU8VecRefTyped w wp = 206 /\ be32 w (wp + 1) = lo) /\
+    (sz = 9 -> aU8VecRefTyped w wp = 207 /\ be32 w (wp + 1) = hi /\ be32 w (wp + 5) = lo) := by
+  have hlen := alien_u8Len_nonneg out; have hs := msgpack_encoder_sizes_exact.1 hi lo
+  dsimp only; unfold msgpack_checked_msgpack_encode_uint_into_typed; dsimp only
+  rw [dite_f (by simp only [dor, Bool.not_eq_true', Bool.eq_false_iff, ne_eq, check_span_iff]; omega)]
+  generalize msgpack_checked_msgpack_uint_size_typed hi lo = sz at hs hsz hfit |-
+  have hr : Not (hi < 0 \/ hi > 4294967295 \/ lo < 0 \/ lo > 4294967295) := fun h => by rw [ite_t h] at hs; omega
+  rw [ite_f hr] at hs; by_cases h : hi > 0
+  . rw [ite_t h] at hs; subst hs; simp only [Int.reduceEq, reduceDIte]
+    have e := enc_64 out wp 207 hi lo hwp hfit (by omega) (by omega) (by omega)
+    rw [e.1, e.2.1, e.2.2.1, e.2.2.2]
+    exact .intro rfl (.intro False.elim (.intro False.elim (.intro False.elim
+      (.intro False.elim (fun _ => .intro rfl (.intro rfl rfl))))))
+  rw [ite_f h] at hs; by_cases h : lo < 128
+  . rw [ite_t h] at hs; subst hs; simp only [Int.reduceEq, reduceDIte]
+    exact .intro (put_len ..) (.intro (fun _ => ref_put_eq _ _ _ hwp (by omega) (by omega) (by omega))
+      (.intro False.elim (.intro False.elim (.intro False.elim False.elim))))
+  rw [ite_f h] at hs; by_cases h : lo < 256
+  . rw [ite_t h] at hs; subst hs; simp only [Int.reduceEq, reduceDIte]
+    have e := enc_u8 out wp 204 lo hwp hfit (by omega) (by omega)
+    exact .intro e.1 (.intro False.elim (.intro (fun _ => .intro e.2.1 e.2.2)
+      (.intro False.elim (.intro False.elim False.elim))))
+  rw [ite_f h] at hs; by_cases h : lo < 65536 <;> simp only [h, reduceIte] at hs <;> subst hs <;>
+    simp only [Int.reduceEq, reduceDIte]
+  . have e := enc_16 out wp 205 lo hwp hfit (by omega) (by omega)
+    exact .intro e.1 (.intro False.elim (.intro False.elim
+      (.intro (fun _ => .intro e.2.1 e.2.2) (.intro False.elim False.elim))))
+  . have e := enc_32 out wp 206 lo hwp hfit (by omega) (by omega)
+    exact .intro e.1 (.intro False.elim (.intro False.elim
+      (.intro False.elim (.intro (fun _ => .intro e.2.1 e.2.2) False.elim))))
+
+/-- Exact tag and two's-complement big-endian payload value bytes across all canonical signed integer
+    widths (non-negative delegation, neg fixint, `int8`, `int16`, `int32`, `int64`) in
+    `msgpack-encode-sint-into`. -/
+theorem msgpack_encode_sint_exact_bytes (out : List Int) (wp v : Int)
+    (hsz : msgpack_checked_msgpack_sint_size_typed v > 0)
+    (hwp : 0 <= wp) (hfit : wp + msgpack_checked_msgpack_sint_size_typed v <= aU8VecLenTyped out) :
+    let sz := msgpack_checked_msgpack_sint_size_typed v
+    let w := msgpack_checked_msgpack_encode_sint_into_typed out wp v
+    aU8VecLenTyped w = aU8VecLenTyped out /\
+    (v >= 0 -> w = msgpack_checked_msgpack_encode_uint_into_typed out wp (v / 4294967296) (v % 4294967296)) /\
+    (v < 0 -> sz = 1 -> aU8VecRefTyped w wp = 256 + v) /\
+    (v < 0 -> sz = 2 -> aU8VecRefTyped w wp = 208 /\ aU8VecRefTyped w (wp + 1) = 256 + v) /\
+    (v < 0 -> sz = 3 -> aU8VecRefTyped w wp = 209 /\ be16 w (wp + 1) = 65536 + v) /\
+    (v < 0 -> sz = 5 -> aU8VecRefTyped w wp = 210 /\ be32 w (wp + 1) = 4294967296 + v) /\
+    (v < 0 -> sz = 9 -> aU8VecRefTyped w wp = 211 /\
+      be32 w (wp + 1) = 4294967295 - (-1 - v) / 4294967296 /\
+      be32 w (wp + 5) = 4294967295 - (-1 - v) % 4294967296) := by
+  have hlen := alien_u8Len_nonneg out; have hs := msgpack_encoder_sizes_exact.2.1 v
+  have hr : -1152921504606846976 <= v /\ v <= 1152921504606846975 := by rw [hs] at hsz; split at hsz <;> omega
+  dsimp only; unfold msgpack_checked_msgpack_encode_sint_into_typed; dsimp only
+  rw [dite_f (by simp only [dor, Bool.not_eq_true', Bool.eq_false_iff, ne_eq, check_span_iff]; omega)]
+  by_cases hv : v >= 0
+  . rw [dite_t hv, alien_fdiv_pos_eq v 4294967296 (by omega), alien_fmod_pos_eq v 4294967296 (by omega)]
+    have hsu : msgpack_checked_msgpack_sint_size_typed v =
+        msgpack_checked_msgpack_uint_size_typed (v / 4294967296) (v % 4294967296) := by
+      simp only [msgpack_checked_msgpack_sint_size_typed, Bool.or_eq_true, decide_eq_true_eq]
+      rw [dite_f (by omega), dite_t hv, alien_fdiv_pos_eq v 4294967296 (by omega),
+        alien_fmod_pos_eq v 4294967296 (by omega)]
+    rw [hsu] at hsz hfit
+    exact .intro (msgpack_encode_uint_exact_bytes out wp (v / 4294967296) (v % 4294967296) hsz hwp hfit).1
+      (.intro (fun _ => rfl) (.intro (fun h => by omega) (.intro (fun h => by omega)
+        (.intro (fun h => by omega) (.intro (fun h => by omega) (fun h => by omega))))))
+  rw [dite_f hv]; generalize msgpack_checked_msgpack_sint_size_typed v = sz at hs hsz hfit |-
+  rw [ite_f (by omega), ite_f hv] at hs; by_cases h : v >= -32
+  . rw [ite_t h] at hs; subst hs; simp only [Int.reduceEq, reduceDIte]
+    exact .intro (put_len ..) (.intro (fun h => by omega)
+      (.intro (fun _ _ => ref_put_eq _ _ _ hwp (by omega) (by omega) (by omega))
+        (.intro (fun _ => False.elim) (.intro (fun _ => False.elim)
+          (.intro (fun _ => False.elim) (fun _ => False.elim))))))
+  rw [ite_f h] at hs; by_cases h : v >= -128
+  . rw [ite_t h] at hs; subst hs; simp only [Int.reduceEq, reduceDIte]
+    have e := enc_u8 out wp 208 (256 + v) hwp hfit (by omega) (by omega)
+    exact .intro e.1 (.intro (fun h => by omega) (.intro (fun _ => False.elim)
+      (.intro (fun _ _ => .intro e.2.1 e.2.2) (.intro (fun _ => False.elim)
+        (.intro (fun _ => False.elim) (fun _ => False.elim))))))
+  rw [ite_f h] at hs; by_cases h : v >= -32768
+  . rw [ite_t h] at hs; subst hs; simp only [Int.reduceEq, reduceDIte]
+    have e := enc_16 out wp 209 (65536 + v) hwp hfit (by omega) (by omega)
+    exact .intro e.1 (.intro (fun h => by omega) (.intro (fun _ => False.elim)
+      (.intro (fun _ => False.elim) (.intro (fun _ _ => .intro e.2.1 e.2.2)
+        (.intro (fun _ => False.elim) (fun _ => False.elim))))))
+  rw [ite_f h] at hs; by_cases h : v >= -2147483648 <;> simp only [h, reduceIte] at hs <;> subst hs <;>
+    simp only [Int.reduceEq, reduceDIte]
+  . have e := enc_32 out wp 210 (4294967296 + v) hwp hfit (by omega) (by omega)
+    exact .intro e.1 (.intro (fun h => by omega) (.intro (fun _ => False.elim)
+      (.intro (fun _ => False.elim) (.intro (fun _ => False.elim)
+        (.intro (fun _ _ => .intro e.2.1 e.2.2) (fun _ => False.elim))))))
+  . simp only [alien_fdiv_pos_eq _ 4294967296 (by omega), alien_fmod_pos_eq _ 4294967296 (by omega)]
+    have e := enc_64 out wp 211 (4294967295 - (-1 - v) / 4294967296) (4294967295 - (-1 - v) % 4294967296)
+      hwp hfit (by omega) (.intro (by omega) (by omega)) (.intro (by omega) (by omega))
+    exact .intro e.1 (.intro (fun h => by omega) (.intro (fun _ => False.elim)
+      (.intro (fun _ => False.elim) (.intro (fun _ => False.elim)
+        (.intro (fun _ => False.elim) (fun _ _ => .intro e.2.1 (.intro e.2.2.1 e.2.2.2)))))))
+
+/-- Exact tag, payload, and header bytes for float32/float64, str/bin payload copies, array/map headers,
+    and ext headers (including the `ext_type` byte) across all remaining checked encoders. -/
+theorem msgpack_encode_payloads_and_headers_exact_bytes (out src : List Int)
+    (wp sp n bits hi lo cnt ext_type elen : Int) (reject_nan : Bool) :
+    (0 <= bits -> bits <= 4294967295 -> (reject_nan = false \/ Not (Ieee754F32NaN bits)) ->
+      0 <= wp -> wp + 5 <= aU8VecLenTyped out ->
+      let w := msgpack_checked_msgpack_encode_f32_bits_into_typed out wp bits reject_nan;
+      aU8VecRefTyped w wp = 202 /\ be32 w (wp + 1) = bits) /\
+    (0 <= hi -> hi <= 4294967295 -> 0 <= lo -> lo <= 4294967295 ->
+      (reject_nan = false \/ Not (Ieee754F64NaN hi lo)) -> 0 <= wp -> wp + 9 <= aU8VecLenTyped out ->
+      let w := msgpack_checked_msgpack_encode_f64_bits_into_typed out wp hi lo reject_nan;
+      aU8VecRefTyped w wp = 203 /\ be32 w (wp + 1) = hi /\ be32 w (wp + 5) = lo) /\
+    (let sh := msgpack_checked_msgpack_str_hdr_size_typed n;
+      sh > 0 -> 0 <= sp -> sp + n <= aU8VecLenTyped src -> 0 <= wp -> wp + sh + n <= aU8VecLenTyped out ->
+      Rfc3629Valid src sp (sp + n) ->
+      let w := msgpack_checked_msgpack_encode_str_into_typed out wp src sp n;
+      forall k, 0 <= k -> k < n -> aU8VecRefTyped w (wp + sh + k) = aU8VecRefTyped src (sp + k)) /\
+    (let bh := msgpack_checked_msgpack_bin_hdr_size_typed n;
+      bh > 0 -> 0 <= sp -> sp + n <= aU8VecLenTyped src -> 0 <= wp -> wp + bh + n <= aU8VecLenTyped out ->
+      let w := msgpack_checked_msgpack_encode_bin_into_typed out wp src sp n;
+      forall k, 0 <= k -> k < n -> aU8VecRefTyped w (wp + bh + k) = aU8VecRefTyped src (sp + k)) /\
+    (let ah := msgpack_checked_msgpack_array_hdr_size_typed cnt;
+      ah > 0 -> 0 <= wp -> wp + ah <= aU8VecLenTyped out ->
+      let wa := msgpack_checked_msgpack_encode_array_hdr_into_typed out wp cnt;
+      let wm := msgpack_checked_msgpack_encode_map_hdr_into_typed out wp cnt;
+      (ah = 1 -> aU8VecRefTyped wa wp = 144 + cnt /\ aU8VecRefTyped wm wp = 128 + cnt) /\
+      (ah = 3 -> aU8VecRefTyped wa wp = 220 /\ be16 wa (wp + 1) = cnt /\
+                 aU8VecRefTyped wm wp = 222 /\ be16 wm (wp + 1) = cnt) /\
+      (ah = 5 -> aU8VecRefTyped wa wp = 221 /\ be32 wa (wp + 1) = cnt /\
+                 aU8VecRefTyped wm wp = 223 /\ be32 wm (wp + 1) = cnt)) /\
+    (let eh := msgpack_checked_msgpack_ext_hdr_size_typed elen;
+      eh > 0 -> -128 <= ext_type -> ext_type <= 127 -> 0 <= wp -> wp + eh <= aU8VecLenTyped out ->
+      let we := msgpack_checked_msgpack_encode_ext_hdr_into_typed out wp ext_type elen;
+      aU8VecRefTyped we (wp + eh - 1) = (if ext_type < 0 then ext_type + 256 else ext_type)) := by
+  have hlo := alien_u8Len_nonneg out; have hls := alien_u8Len_nonneg src
+  refine .intro (fun hb0 hb1 hnn hwp hfit => ?_) (.intro (fun hh0 hh1 hl0 hl1 hnn hwp hfit => ?_)
+    (.intro (fun hpos hsp0 hsp1 hwp hfit hv => ?_) (.intro (fun hpos hsp0 hsp1 hwp hfit => ?_)
+      (.intro (fun hpos hwp hfit => ?_) (fun hpos het0 het1 hwp hfit => ?_)))))
+  . dsimp only; unfold msgpack_checked_msgpack_encode_f32_bits_into_typed
+    rw [dite_f (by simp only [dor, Bool.not_eq_true', Bool.eq_false_iff, ne_eq, check_span_iff, f32_nan_decide]
+                   rcases hnn with rfl | hna
+                   . simp only [Bool.false_eq_true, reduceDIte, false_or]; omega
+                   . simp only [hna, decide_false, Bool.false_eq_true, dite_eq_ite, ite_self, false_or]; omega)]
+    have e := enc_32 out wp 202 bits hwp hfit (by omega) (by omega); exact .intro e.2.1 e.2.2
+  . dsimp only; unfold msgpack_checked_msgpack_encode_f64_bits_into_typed
+    rw [dite_f (by simp only [dor, Bool.not_eq_true', Bool.eq_false_iff, ne_eq, check_span_iff, f64_nan_decide]
+                   rcases hnn with rfl | hna
+                   . simp only [Bool.false_eq_true, reduceDIte, false_or]; omega
+                   . simp only [hna, decide_false, Bool.false_eq_true, dite_eq_ite, ite_self, false_or]; omega)]
+    have e := enc_64 out wp 203 hi lo hwp hfit (by omega) (by omega) (by omega)
+    exact .intro e.2.1 (.intro e.2.2.1 e.2.2.2)
+  . dsimp only; unfold msgpack_checked_msgpack_encode_str_into_typed; dsimp only
+    have hsh := msgpack_encoder_sizes_exact.2.2.1 n
+    have hr : 0 <= n /\ n <= 4294967295 := by rw [hsh] at hpos; split at hpos <;> omega
+    have hu := (msgpack_utf8_valid_span_iff src sp (sp + n)).2 (.intro hsp0 (.intro (by omega) (.intro hsp1 hv)))
+    rw [dite_f (by simp only [dor, Bool.not_eq_true', Bool.eq_false_iff, ne_eq, check_span_iff, hu,
+      Bool.true_eq_false, not_true_eq_false, or_false]; omega)]
+    have hl1 : aU8VecLenTyped (if _h : msgpack_checked_msgpack_str_hdr_size_typed n = 1 then
+        msgpack_checked_put_u8_typed out wp (160 + n) else if _h : msgpack_checked_msgpack_str_hdr_size_typed n = 2
+        then msgpack_checked_put_u8_typed (msgpack_checked_put_u8_typed out wp 217) (wp + 1) n
+        else if _h : msgpack_checked_msgpack_str_hdr_size_typed n = 3 then
+          msgpack_checked_write_be16_typed (msgpack_checked_put_u8_typed out wp 218) (wp + 1) n
+        else msgpack_checked_write_be32_typed (msgpack_checked_put_u8_typed out wp 219) (wp + 1) n) =
+        aU8VecLenTyped out := by repeat (first | split | simp only [put_len, w16_len, w32_len])
+    generalize hm0 : n.toNat = m; have hm : n = (m : Int) := by omega
+    intro k hk0 hk1; subst hm
+    rw [(copy_u8_span_props m _ (wp + msgpack_checked_msgpack_str_hdr_size_typed (m : Int)) src sp
+      (by omega) (by rw [hl1]; omega) hsp0 hsp1).2.2 k hk0 hk1]
+  . dsimp only; unfold msgpack_checked_msgpack_encode_bin_into_typed; dsimp only
+    have hbh := msgpack_encoder_sizes_exact.2.2.2.1 n
+    have hr : 0 <= n /\ n <= 4294967295 := by rw [hbh] at hpos; split at hpos <;> omega
+    rw [dite_f (by simp only [dor, Bool.not_eq_true', Bool.eq_false_iff, ne_eq, check_span_iff]; omega)]
+    have hl1 : aU8VecLenTyped (if _h : msgpack_checked_msgpack_bin_hdr_size_typed n = 2 then
+        msgpack_checked_put_u8_typed (msgpack_checked_put_u8_typed out wp 196) (wp + 1) n
+        else if _h : msgpack_checked_msgpack_bin_hdr_size_typed n = 3 then
+          msgpack_checked_write_be16_typed (msgpack_checked_put_u8_typed out wp 197) (wp + 1) n
+        else msgpack_checked_write_be32_typed (msgpack_checked_put_u8_typed out wp 198) (wp + 1) n) =
+        aU8VecLenTyped out := by repeat (first | split | simp only [put_len, w16_len, w32_len])
+    generalize hm0 : n.toNat = m; have hm : n = (m : Int) := by omega
+    intro k hk0 hk1; subst hm
+    rw [(copy_u8_span_props m _ (wp + msgpack_checked_msgpack_bin_hdr_size_typed (m : Int)) src sp
+      (by omega) (by rw [hl1]; omega) hsp0 hsp1).2.2 k hk0 hk1]
+  . dsimp only; unfold msgpack_checked_msgpack_encode_array_hdr_into_typed
+      msgpack_checked_msgpack_encode_map_hdr_into_typed
+    dsimp only [msgpack_checked_msgpack_map_hdr_size_typed]
+    have hah := msgpack_encoder_sizes_exact.2.2.2.2.1 cnt
+    have hr : Not (cnt < 0 \/ cnt > 4294967295) := fun h => by rw [hah, ite_t h] at hpos; omega
+    have hg : Not ((if _h : msgpack_checked_msgpack_array_hdr_size_typed cnt = 0 then true else
+        (!msgpack_checked_check_span_typed (aU8VecLenTyped out) wp
+          (msgpack_checked_msgpack_array_hdr_size_typed cnt))) = true) := by
+      simp only [dor, Bool.not_eq_true', Bool.eq_false_iff, ne_eq, check_span_iff]; omega
+    simp only [dite_f hg]
+    generalize msgpack_checked_msgpack_array_hdr_size_typed cnt = sz at hah hpos hfit |-
+    rw [ite_f hr] at hah; by_cases h : cnt < 16
+    . rw [ite_t h] at hah; subst hah; simp only [Int.reduceEq, reduceDIte]
+      exact .intro (fun _ => .intro (ref_put_eq _ _ _ hwp (by omega) (by omega) (by omega))
+        (ref_put_eq _ _ _ hwp (by omega) (by omega) (by omega)))
+        (.intro False.elim False.elim)
+    rw [ite_f h] at hah; by_cases h2 : cnt < 65536 <;> simp only [h2, reduceIte] at hah <;> subst hah <;>
+      simp only [Int.reduceEq, reduceDIte]
+    . have ea := enc_16 out wp 220 cnt hwp hfit (by omega) (by omega)
+      have em := enc_16 out wp 222 cnt hwp hfit (by omega) (by omega)
+      exact .intro False.elim (.intro (fun _ => .intro ea.2.1 (.intro ea.2.2 (.intro em.2.1 em.2.2)))
+        False.elim)
+    . have ea := enc_32 out wp 221 cnt hwp hfit (by omega) (by omega)
+      have em := enc_32 out wp 223 cnt hwp hfit (by omega) (by omega)
+      exact .intro False.elim (.intro False.elim
+        (fun _ => .intro ea.2.1 (.intro ea.2.2 (.intro em.2.1 em.2.2))))
+  . dsimp only; unfold msgpack_checked_msgpack_encode_ext_hdr_into_typed; dsimp only
+    have heh := msgpack_encoder_sizes_exact.2.2.2.2.2.2 elen
+    have hr : Not (elen < 0 \/ elen > 4294967295) := fun h => by rw [heh, ite_t h] at hpos; omega
+    rw [dite_f (by simp only [dor, Bool.not_eq_true', Bool.eq_false_iff, ne_eq, check_span_iff]; omega)]
+    have htb : 0 <= (if ext_type < 0 then ext_type + 256 else ext_type) /\
+      (if ext_type < 0 then ext_type + 256 else ext_type) <= 255 := by split <;> omega
+    simp only [dite_eq_ite]
+    generalize (if ext_type < 0 then ext_type + 256 else ext_type) = tb at htb |-
+    generalize msgpack_checked_msgpack_ext_hdr_size_typed elen = sz at heh hpos hfit |-
+    rw [ite_f hr] at heh; by_cases hf : elen = 1 \/ elen = 2 \/ elen = 4 \/ elen = 8 \/ elen = 16
+    . rw [ite_t hf] at heh; subst heh
+      rcases hf with h | h | h | h | h <;> subst h <;> simp only [Int.reduceEq, reduceIte] <;>
+        rw [show wp + 2 - 1 = wp + 1 by omega] <;>
+        rw [(enc_u8 out wp _ tb hwp hfit (by omega) htb).2.2]
+    rw [ite_f hf] at heh; rw [ite_f (by omega), ite_f (by omega), ite_f (by omega), ite_f (by omega),
+      ite_f (by omega)]; by_cases h : elen < 256
+    . rw [ite_t h] at heh; subst heh; rw [ite_t h, show wp + 3 - 1 = wp + 2 by omega]
+      rw [ref_put_eq _ _ _ (by omega) (by simp only [put_len]; omega) htb.1 htb.2]
+    rw [ite_f h] at heh; by_cases h2 : elen < 65536 <;> simp only [h2, reduceIte] at heh <;> subst heh <;>
+      rw [ite_f h] <;> simp only [h2, reduceIte]
+    . rw [show wp + 4 - 1 = wp + 3 by omega]
+      rw [ref_put_eq _ _ _ (by omega) (by simp only [w16_len, put_len]; omega) htb.1 htb.2]
+    . rw [show wp + 6 - 1 = wp + 5 by omega]
+      rw [ref_put_eq _ _ _ (by omega) (by simp only [w32_len, put_len]; omega) htb.1 htb.2]
+
+/-- Exact diagnostic error message strings returned by `msgpack-validate-checked` for every error code
+    `-1..-9` (and the defensive fallback), pinning every error text byte-for-byte. -/
+theorem msgpack_validate_checked_err_strings_exact (buf : List Int) (pos end_ max_depth max_items flags : Int) :
+    let r := msgpack_checked_msgpack_validate_exact_typed buf pos end_ max_depth max_items flags
+    let c := msgpack_checked_msgpack_validate_checked_typed buf pos end_ max_depth max_items flags
+    (r = -1 -> c = ResultResult.result_err ([109, 115, 103, 112, 97, 99, 107, 95, 99, 104, 101, 99, 107, 101, 100, 58, 32, 105, 110, 118, 97, 108, 105, 100, 32, 98, 111, 117, 110, 100, 115, 44, 32, 108, 105, 109, 105, 116, 115, 44, 32, 102, 108, 97, 103, 115, 44, 32, 111, 114, 32, 115, 116, 97, 99, 107, 32, 115, 105, 122, 101] : List UInt8)) /\
+    (r = -2 -> c = ResultResult.result_err ([109, 115, 103, 112, 97, 99, 107, 95, 99, 104, 101, 99, 107, 101, 100, 58, 32, 117, 110, 101, 120, 112, 101, 99, 116, 101, 100, 32, 69, 79, 70, 32, 111, 114, 32, 116, 114, 117, 110, 99, 97, 116, 101, 100, 32, 105, 116, 101, 109] : List UInt8)) /\
+    (r = -3 -> c = ResultResult.result_err ([109, 115, 103, 112, 97, 99, 107, 95, 99, 104, 101, 99, 107, 101, 100, 58, 32, 102, 111, 114, 98, 105, 100, 100, 101, 110, 32, 117, 110, 117, 115, 101, 100, 32, 102, 111, 114, 109, 97, 116, 32, 98, 121, 116, 101, 32, 48, 120, 99, 49] : List UInt8)) /\
+    (r = -4 -> c = ResultResult.result_err ([109, 115, 103, 112, 97, 99, 107, 95, 99, 104, 101, 99, 107, 101, 100, 58, 32, 109, 97, 120, 32, 110, 101, 115, 116, 105, 110, 103, 32, 100, 101, 112, 116, 104, 32, 101, 120, 99, 101, 101, 100, 101, 100] : List UInt8)) /\
+    (r = -5 -> c = ResultResult.result_err ([109, 115, 103, 112, 97, 99, 107, 95, 99, 104, 101, 99, 107, 101, 100, 58, 32, 109, 97, 120, 32, 105, 116, 101, 109, 32, 98, 117, 100, 103, 101, 116, 32, 101, 120, 99, 101, 101, 100, 101, 100] : List UInt8)) /\
+    (r = -6 -> c = ResultResult.result_err ([109, 115, 103, 112, 97, 99, 107, 95, 99, 104, 101, 99, 107, 101, 100, 58, 32, 110, 111, 110, 45, 99, 97, 110, 111, 110, 105, 99, 97, 108, 32, 111, 118, 101, 114, 108, 111, 110, 103, 32, 101, 110, 99, 111, 100, 105, 110, 103] : List UInt8)) /\
+    (r = -7 -> c = ResultResult.result_err ([109, 115, 103, 112, 97, 99, 107, 95, 99, 104, 101, 99, 107, 101, 100, 58, 32, 105, 110, 118, 97, 108, 105, 100, 32, 82, 70, 67, 32, 51, 54, 50, 57, 32, 85, 84, 70, 45, 56, 32, 105, 110, 32, 115, 116, 114, 105, 110, 103] : List UInt8)) /\
+    (r = -8 -> c = ResultResult.result_err ([109, 115, 103, 112, 97, 99, 107, 95, 99, 104, 101, 99, 107, 101, 100, 58, 32, 102, 111, 114, 98, 105, 100, 100, 101, 110, 32, 73, 69, 69, 69, 45, 55, 53, 52, 32, 78, 97, 78, 32, 102, 108, 111, 97, 116] : List UInt8)) /\
+    (r = -9 -> c = ResultResult.result_err ([109, 115, 103, 112, 97, 99, 107, 95, 99, 104, 101, 99, 107, 101, 100, 58, 32, 116, 114, 97, 105, 108, 105, 110, 103, 32, 98, 121, 116, 101, 115, 32, 97, 102, 116, 101, 114, 32, 114, 111, 111, 116, 32, 105, 116, 101, 109] : List UInt8)) /\
+    (r < -9 -> c = ResultResult.result_err ([109, 115, 103, 112, 97, 99, 107, 95, 99, 104, 101, 99, 107, 101, 100, 58, 32, 109, 97, 108, 102, 111, 114, 109, 101, 100, 32, 77, 101, 115, 115, 97, 103, 101, 80, 97, 99, 107, 32, 119, 105, 114, 101, 32, 105, 110, 112, 117, 116] : List UInt8)) := by
+  dsimp only; unfold msgpack_checked_msgpack_validate_checked_typed; dsimp only
+  generalize msgpack_checked_msgpack_validate_exact_typed buf pos end_ max_depth max_items flags = r
+  refine .intro (fun h => ?_) (.intro (fun h => ?_) (.intro (fun h => ?_) (.intro (fun h => ?_)
+    (.intro (fun h => ?_) (.intro (fun h => ?_) (.intro (fun h => ?_) (.intro (fun h => ?_)
+      (.intro (fun h => ?_) (fun h => ?_)))))))))
+  all_goals try (subst h; simp only [Int.reduceNeg, Int.reduceGE, Int.reduceEq, reduceDIte])
+  rw [dite_f (by omega), dite_f (by omega), dite_f (by omega), dite_f (by omega), dite_f (by omega),
+    dite_f (by omega), dite_f (by omega), dite_f (by omega), dite_f (by omega), dite_f (by omega)]
+
 #print axioms msgpack_flags_exact
 #print axioms msgpack_f32_nan_exact
 #print axioms msgpack_f64_nan_exact
@@ -1604,5 +1868,9 @@ theorem msgpack_nested_budget_end_to_end :
 #print axioms msgpack_val_step_stk_pushes_exact_children
 #print axioms msgpack_container_child_count_end_to_end
 #print axioms msgpack_nested_budget_end_to_end
+#print axioms msgpack_encode_uint_exact_bytes
+#print axioms msgpack_encode_sint_exact_bytes
+#print axioms msgpack_encode_payloads_and_headers_exact_bytes
+#print axioms msgpack_validate_checked_err_strings_exact
 
 end MsgpackCheckedProof

@@ -807,7 +807,7 @@ a pin. Other changes to the layout of a Lean model may.
 ### Complete Lean 4 Verification Inventory
 
 Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`),
-**456** Lean 4 proof files prove **17,392 public / 24,764 total deduplicated theorems** with
+**456** Lean 4 proof files prove **17,396 public / 24,768 total deduplicated theorems** with
 **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in
 [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private
 helpers).
@@ -2091,13 +2091,13 @@ the approved recovery process.
 - **Checked MessagePack Wire Validator & Canonical Encoder (`bench/verify/msgpack_checked/`):**
   - **Directory / Files:** [`bench/verify/msgpack_checked/`](../bench/verify/msgpack_checked/) (`MsgpackCheckedExtracted`, `MsgpackCheckedProof`)
   - **Files:** 2
-  - **Public Theorems:** 48
-  - **Total Theorems:** 116
+  - **Public Theorems:** 52
+  - **Total Theorems:** 120
   - **Make Target / Notes:** `make verify-msgpack-checked` (also run by `make verify` and `make check`;
     pins Lean 4.36.0 and checks byte-identical `alien-lean` extraction of all 68 production roots from
     [`lib/msgpack_checked.aln`](../lib/msgpack_checked.aln) via
     [`check-lean-extraction.aln --suite msgpack-checked`](../bench/verify/check-lean-extraction.aln),
-    Init-only Lean 4.36.0 proofs (35 public / 103 total in `MsgpackCheckedProof.lean` plus 5 extracted
+    Init-only Lean 4.36.0 proofs (39 public / 107 total in `MsgpackCheckedProof.lean` plus 5 extracted
     `*_spec` and 8 `*_aval_bridge` theorems in `MsgpackCheckedExtracted.lean`) covering complete 256-byte format partition
     (`msgpack_format_byte_partition`), hard rejection of unused `0xc1` (`msgpack_err_0xc1_hard_reject`),
     canonical minimal-width enforcement across uint/sint/str/bin/array/map/ext
@@ -2111,18 +2111,18 @@ the approved recovery process.
     `-into`/`-with-stack`), exact container child-count stack push and end-to-end truncated/nested array/map
     and running nested item-budget `-5` enforcement (`msgpack_val_step_stk_pushes_exact_children`,
     `msgpack_container_child_count_end_to_end`, `msgpack_nested_budget_end_to_end`),
-    max-depth/max-items/trailing-byte exact error codes and stream propagation
+    max-depth/max-items/trailing-byte exact error codes, stream propagation, and exact diagnostic strings
     (`msgpack_val_loop_sound_and_clean`, `msgpack_validate_into_sound_and_clean`,
     `msgpack_err_into_bounds_and_eof`, `msgpack_err_depth_and_budget_exact`,
-    `msgpack_err_exact_trailing_and_propagation`, `msgpack_valid_iff_and_neg_bounds`,
-    `msgpack_validate_stream_sound_and_err_propagation`), and 11 canonical checked encoders with exact
-    decode round-trips (`msgpack_encoder_sizes_exact`, `msgpack_encode_nil_bool_roundtrip`,
-    `msgpack_encode_uint_roundtrip`, `msgpack_encode_sint_roundtrip`,
-    `msgpack_encode_str_bin_guarded_roundtrip`, `msgpack_encode_container_ext_hdr_roundtrip`,
-    `msgpack_encode_float_bits_nan_guarded_roundtrip`), 100% `#print axioms`-audited, plus 77/77
-    target-pinned real-production source mutant kills via
-    [`msgpack mutants`](../bench/verify/msgpack_checked/mutants.sexp); clean-room
-    checked-wire pattern inspired by `anthropics/rattle`)
+    `msgpack_err_exact_trailing_and_propagation`, `msgpack_validate_checked_err_strings_exact`,
+    `msgpack_valid_iff_and_neg_bounds`, `msgpack_validate_stream_sound_and_err_propagation`), and 11 canonical
+    checked encoders with exact decode round-trips and exact payload bytes (`msgpack_encoder_sizes_exact`,
+    `msgpack_encode_nil_bool_roundtrip`, `msgpack_encode_uint_roundtrip`, `msgpack_encode_uint_exact_bytes`,
+    `msgpack_encode_sint_roundtrip`, `msgpack_encode_sint_exact_bytes`, `msgpack_encode_str_bin_guarded_roundtrip`,
+    `msgpack_encode_container_ext_hdr_roundtrip`, `msgpack_encode_float_bits_nan_guarded_roundtrip`,
+    `msgpack_encode_payloads_and_headers_exact_bytes`), 100% `#print axioms`-audited, plus 99/99 target-pinned
+    real-production source mutant kills via [`msgpack mutants`](../bench/verify/msgpack_checked/mutants.sexp);
+    clean-room checked-wire pattern inspired by `anthropics/rattle`)
 - **Checked RFC 7515/7519 JWS/JWT & Base64URL Auth Codec (`bench/verify/jwt_checked/`):**
   - **Directory / Files:** [`bench/verify/jwt_checked/`](../bench/verify/jwt_checked/) (`JwtCheckedExtracted`, `JwtCheckedProof`)
   - **Files:** 2
@@ -4425,8 +4425,8 @@ the approved recovery process.
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
   - **Files:** **456**
-  - **Public Theorems:** **17,392**
-  - **Total Theorems:** **24,764**
+  - **Public Theorems:** **17,396**
+  - **Total Theorems:** **24,768**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**
