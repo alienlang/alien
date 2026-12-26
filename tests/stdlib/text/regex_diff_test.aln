@@ -1,4 +1,4 @@
-;;; tests/stdlib/text/regex_diff_test.aln -- Differential regression suite for lib/regex.aln (run with --strict-types --caps none)
+;;; tests/stdlib/text/regex_diff_test.aln -- Differential regression suite for lib/regex_mods/regex.aln (run with --strict-types --caps none)
 ;;;
 ;;; Generates a deterministic random corpus of patterns (literals, escapes, classes, dot, anchors, word boundaries,
 ;;; alternation, capturing, non-capturing and flag groups, greedy and lazy *, +, ?, {m}, {m,}, {m,n} and {,n}) and

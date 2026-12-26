@@ -1144,7 +1144,7 @@
 ;; Tail-recursively prepend elements of `xs` onto `ys` in reverse order.
 (def html5-rev-prepend (xs ys)
   (if (null xs) ys (html5-rev-prepend (cdr xs) (cons (car xs) ys))))
-;; Collect top-level HTML `<table>` outer-HTML strings from a `lib/html5` DOM in O(n).
+;; Collect top-level HTML `<table>` outer-HTML strings from a `lib/document_mods/html5` DOM in O(n).
 (def html5-doc-collect-tables (doc todo max-out acc)
   (if (null todo)
     (list t (reverse acc))
@@ -1160,7 +1160,7 @@
             (html5-doc-collect-tables doc rest max-out (cons (res/ok-val sr) acc))))
         (let ((kids (h5/html-element-children doc nd)))
           (html5-doc-collect-tables doc (html5-rev-prepend (reverse kids) rest) max-out acc))))))
-;; Parse standalone HTML document `s` via `lib/html5`, returning `(list t tables)` fail-closed.
+;; Parse standalone HTML document `s` via `lib/document_mods/html5`, returning `(list t tables)` fail-closed.
 (def extract-raw-html-tables-doc-res (s)
   (let* ((n (len s))
          (lgt (find-last-gt s (- n 1))))

@@ -147,7 +147,7 @@
 ;;;         qemu-aarch64, the native scale and bomb gates, the randomized mutation harness (no mutant may raise,
 ;;;         2 s per-input bound) and the pyarrow differential oracle ([SKIP] without python3 + pyarrow; Python from
 ;;;         ALIEN_PYTHON_BIN or PATH).
-;;;   pdf      pdf PDF 1.7 reader, text extractor and writer: zero-caps strict compile checks of every lib/pdf*.aln
+;;;   pdf      pdf PDF 1.7 reader, text extractor and writer: zero-caps strict compile checks of every lib/document_mods/pdf*.aln
 ;;;            module, the unit suite (--strict-types --caps none) and the crafted hostile-input suite (no raise, < 5 ms per
 ;;;            case) in every mode and AArch64 -O2 under qemu-aarch64, the native scale gates (200-page report, 2,000 pages,
 ;;;            200k objects, 120k operators, 16 MiB inflate), the reader and writer fuzzers at -O2 and -O2 GC64K, and the
@@ -3764,14 +3764,14 @@
         (alien "-O1" "--lib-dir" "lib" "--file" "tests/tooling/prop_cli_test.aln" "--run" "main") nil "PROP_CLI_TESTS_PASSED ")))
     ;; Section regex: the regex suite and the differential corpus suite in every mode and on AArch64, the ReDoS and
     ;; throughput timing guards in every mode, and the replacement and escaping heap bounds.
-    (sec "regex" '((ra run-opt-fallback-dual "regex" "lib/regex.aln")
-      (ra run-opt-fallback-dual "regex_dfa" "lib/regex_dfa.aln")
+    (sec "regex" '((ra run-opt-fallback-dual "regex" "lib/regex_mods/regex.aln")
+      (ra run-opt-fallback-dual "regex_dfa" "lib/regex_mods/regex_dfa.aln")
       (r run-marker-check "regex_dfa/op-add-leaf x86-64 -O2 --opt-notes-pass pwf --fail-on-opt-fallback"
         (alien "--strict-types" "--caps" "none" "--target" "x86-64-linux" "-O2" "--check-only" "--opt-notes" "--opt-notes-pass" "pwf" "--opt-notes-fn"
-          "regex_dfa/op-add-leaf" "--fail-on-opt-fallback" "--lib-dir" "lib" "--file" "lib/regex_dfa.aln") nil nil)
+          "regex_dfa/op-add-leaf" "--fail-on-opt-fallback" "--lib-dir" "lib" "--file" "lib/regex_mods/regex_dfa.aln") nil nil)
       (r run-marker-check "regex_dfa/op-add-leaf aarch64 -O2 --opt-notes-pass pwf --fail-on-opt-fallback"
         (alien "--strict-types" "--caps" "none" "--target" "aarch64-linux" "-O2" "--check-only" "--opt-notes" "--opt-notes-pass" "pwf"
-          "--opt-notes-fn" "regex_dfa/op-add-leaf" "--fail-on-opt-fallback" "--lib-dir" "lib" "--file" "lib/regex_dfa.aln") nil nil)
+          "--opt-notes-fn" "regex_dfa/op-add-leaf" "--fail-on-opt-fallback" "--lib-dir" "lib" "--file" "lib/regex_mods/regex_dfa.aln") nil nil)
       (ra run-modes "regex --strict-types --caps none" "tests/stdlib/text/regex_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-regex-a64 "regex" "tests/stdlib/text/regex_test.aln" "ALL_TESTS_PASSED")
       (ra run-modes "regex_diff --strict-types --caps none" "tests/stdlib/text/regex_diff_test.aln" strict "REGEX_DIFF_OK" all)
@@ -4634,8 +4634,8 @@
   (list
     ;; Runs the pure tokenizer suite, no-capability compile checks, and optional live reference.
     (sec "bpe" '((rat run-pdf-compiles ("bpe"))
-      (ra run-opt-fallback-dual "bpe_merge (12 @opt-hot)" "lib/bpe_merge.aln")
-      (ra run-opt-fallback-dual "bpe (9 @opt-hot)" "lib/bpe.aln")
+      (ra run-opt-fallback-dual "bpe_merge (12 @opt-hot)" "lib/bpe_mods/bpe_merge.aln")
+      (ra run-opt-fallback-dual "bpe (9 @opt-hot)" "lib/bpe_mods/bpe.aln")
       (ra run-modes "bpe --strict-types --caps none" "tests/stdlib/text/bpe_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "bpe" "tests/stdlib/text/bpe_test.aln")
       (ra run-modes "bpe shared-prefix and WordPiece scale" "tests/stdlib/text/bpe_scale_test.aln" ("--strict-types" "--caps" "io") "BPE_SCALE_OK" (o2))
@@ -5020,13 +5020,13 @@
       (rat run-a64-cases "html5" "tests/stdlib/formats/markup/html5_test.aln" ("main")
         "ALL_TESTS_PASSED 646 checks DIGEST=bc8f08958f7f40e527ac83b13bbf11cad634d3b5a9b894496ce77db49a1af721")
       (rat run-pure-wasm32-compact "html5" "tests/stdlib/formats/markup/html5_test.aln") (rat run-html5-u64-wasm32)
-      (ra run-opt-fallback-dual-fn "html5_ent u64 entity decoder hot kernels" "lib/html5_ent.aln"
+      (ra run-opt-fallback-dual-fn "html5_ent u64 entity decoder hot kernels" "lib/document_mods/html5_ent.aln"
         "html5_ent/html-decode-until-lt-fast,html5_ent/fast-ent-w7-u8,html5_ent/u8-copy-raw")
-      (ra run-opt-fallback-dual-fn "html5 fast-path PTW hot kernels" "lib/html5.aln"
+      (ra run-opt-fallback-dual-fn "html5 fast-path PTW hot kernels" "lib/document_mods/html5.aln"
         "html5/fp-loop,html5/fp-attrs-clean,html5/fp-bang")
-      (ra run-opt-fallback-dual-fn "html5_dom tag-index builder hot kernels" "lib/html5_dom.aln"
+      (ra run-opt-fallback-dual-fn "html5_dom tag-index builder hot kernels" "lib/document_mods/html5_dom.aln"
         "html5_dom/build-tidx-tail,html5_dom/fp-build-tidx")
-      (ra run-opt-fallback-dual-fn "html5_tok UTF-8 validator hot kernel" "lib/html5_tok.aln"
+      (ra run-opt-fallback-dual-fn "html5_tok UTF-8 validator hot kernel" "lib/document_mods/html5_tok.aln"
         "html5_tok/utf8-valid-at")
       (ra run-modes "html5_hostile crafted bombs + 6,000 mutants --strict-types --caps io,fs-ro,try" "tests/stdlib/formats/markup/html5_hostile_test.aln"
         ("--strict-types" "--caps" "io,fs-ro,try") "ALL_TESTS_PASSED" all)
@@ -5046,7 +5046,7 @@
     ;; plus its quick AArch64 form.
     (sec "jsonschema" '((rat run-pdf-compiles
                           ("jtools.jsonpatch" "jsonschema_format" "jsonschema_dfa" "jsonschema_compile" "jsonschema_fast" "jsonschema" "query.jmespath_parse" "query.jmespath"))
-      (ra run-opt-fallback-dual "jsonschema_fast (13 @opt-hot)" "lib/jsonschema_fast.aln")
+      (ra run-opt-fallback-dual "jsonschema_fast (13 @opt-hot)" "lib/document_mods/jsonschema_fast.aln")
       (r run-marker-check "jsonschema/jsonpatch/jmespath hot kernels x86-64 -O2 --opt-notes --fail-on-opt-fallback"
         (alien "-O2" "--target" "x86-64-linux" "--check-only" "--strict-types" "--caps" "none" "--opt-notes" "--fail-on-opt-fallback"
           "--opt-notes-fn" "jsonschema/fd-obj-loop" "--opt-notes-fn" "jsonschema/fd-plan-obj" "--opt-notes-fn" "jsonschema/fd-plan-obj-found"

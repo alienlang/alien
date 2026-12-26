@@ -572,7 +572,7 @@
     "    0))\n"
     "(main)\n"))
 
-;; Minimal caller of `lib/regex` (`regex-compile` + `regex-find`) exercising N3 AArch64 jump-table join (`regex/bt-step`).
+;; Minimal caller of `lib/regex_mods/regex` (`regex-compile` + `regex-find`) exercising N3 AArch64 jump-table join (`regex/bt-step`).
 (def- n3-regex-program () -> str
   (cat
     "(import regex :as re)\n"

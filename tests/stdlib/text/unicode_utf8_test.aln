@@ -1,5 +1,5 @@
 ;;; Pure zero-capability UTF-8 strict-slice, SWAR boundary, and Wasm32 --wasm-no-tail-call / --wasm-embedded
-;;; stack-safety regression suite for lib/unicode_utf8.aln (no !fs-ro required).
+;;; stack-safety regression suite for lib/unicode_mods/unicode_utf8.aln (no !fs-ro required).
 
 (import unicode_utf8 :as u8)
 (import result :as res)

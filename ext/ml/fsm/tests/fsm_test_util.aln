@@ -181,7 +181,7 @@
   (def tokenize-greedy ((tmap (map str i64)) (raw str)) -> (list i64) !io
     (greedy-loop tmap raw 0 (len raw) nil))
 
-  ;; Compiles a Draft 2020-12 JSON Schema oracle via lib/jsonschema.aln, aborting on schema error.
+  ;; Compiles a Draft 2020-12 JSON Schema oracle via lib/document_mods/jsonschema.aln, aborting on schema error.
   (def compile-schema-oracle ((schema-str str) (label str)) -> js/JsSchema !io
     (match (js/js-compile-text schema-str)
       ((res/Ok s) s)
