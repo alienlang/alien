@@ -12,8 +12,8 @@
 (module regex_dfa
   (import regex_syntax :as sx)
   (import common_util :as _cu)
-  (export Dfa dfa-of dfa-empty dfa-words dfa-setup dfa-find dfa-match-start dfa-yes-no dfa-last dfa-stop dfa-base
-          dfa-find-kind3 OnePass onepass-compile onepass-run)
+  (export Dfa dfa-of dfa-empty dfa-words dfa-setup dfa-find dfa-match-start dfa-yes-no dfa-yes-no-from dfa-last
+            dfa-stop dfa-base dfa-find-kind3 dfa-find-byte-pair OnePass onepass-compile onepass-run)
 
   ;; DFA context of one pattern: forward and reversed programs (instructions, class tables), the class of each byte,
   ;; the symbol count (byte classes, final newline, edge), each symbol's representative byte and context class, the
@@ -766,15 +766,58 @@
   ;; Forward search
   ;; ---------------------------------------------------------------------------
 
-  ;; @opt-hot Finds first occurrence of byte b1 at or after from where s[j + d2] == b2 (for exact-delta partner checks).
-  (def- find-b1-b2 ((s str) (from i64) (n i64) (b1 i64) (b2 i64) (d2 i64)) -> i64
-    (if (fx>= from n) -1
-      (let ((j (bytes-find-byte s from b1)))
-        (if (fx< j 0) -1
-          (let ((p2 (fx+ j d2)))
-            (if (and (fx>= p2 0) (fx< p2 n) (fx= (byte s p2) b2))
-              j
-              (find-b1-b2 s (fx+ j 1) n b1 b2 d2)))))))
+  ;; High bits mark exactly the zero bytes of a word, without carry or borrow between lanes.
+  (defmacro zero-lanes8 (x)
+    `(let ((zl# ,x))
+       (u64-not (u64-or zl# (u64+ (u64-and zl# 9187201950435737471) 9187201950435737471)))))
+
+  ;; Checks 16 positions at a time from p for both bytes while each block still holds a b1 candidate, without the
+  ;; native scanner. Returns the hit, or -2 - q when the search must continue at q.
+  (def- byte-pair-dense ((s str) (p i64) (lim i64) (b1 i64) (b2 i64) (delta i64)) -> i64
+    (if (fx> (fx+ p 16) lim) (fx- -2 p)
+      (let* ((w1 (u64* b1 72340172838076673)) (w2 (u64* b2 72340172838076673)) (highs 9259542123273814144)
+             (c1 (u64-and (zero-lanes8 (u64-xor (bytes-u64-at s p) w1)) highs))
+             (h1 (u64-and c1 (zero-lanes8 (u64-xor (bytes-u64-at s (fx+ p delta)) w2)))))
+        (if (not (u64= h1 0)) (fx+ p (fxshr (i64-ctz h1) 3))
+          (let* ((q (fx+ p 8))
+                 (c2 (u64-and (zero-lanes8 (u64-xor (bytes-u64-at s q) w1)) highs))
+                 (h2 (u64-and c2 (zero-lanes8 (u64-xor (bytes-u64-at s (fx+ q delta)) w2)))))
+            (cond
+              ((not (u64= h2 0)) (fx+ q (fxshr (i64-ctz h2) 3)))
+              ((u64= (u64-or c1 c2) 0) (fx- -18 p))
+              (t (byte-pair-dense s (fx+ p 16) lim b1 b2 delta))))))))
+
+  ;; First b1 in [pos, lim), or -1, scanned in windows of at most 4096 bytes. The sandbox charges a native scan for its
+  ;; whole range up front, so a full-suffix scan after every decoy would use quadratic fuel.
+  (def- find-byte-windowed ((s str) (pos i64) (lim i64) (b1 i64)) -> i64
+    (if (fx>= pos lim) -1
+      (let* ((end (if (fx< (fx- lim pos) 4096) lim (fx+ pos 4096))) (j (bytes-find-byte-in s pos end b1)))
+        (if (fx>= j 0) j (find-byte-windowed s end lim b1)))))
+
+  ;; Tests candidates one native scan at a time. Returns the hit, -1 at the end, or -2 - q when a decoy lay within 16
+  ;; bytes of its scan start and the block loop should take over at q.
+  (def- byte-pair-sparse ((s str) (pos i64) (lim i64) (b1 i64) (b2 i64) (delta i64)) -> i64
+    (let ((j (find-byte-windowed s pos lim b1)))
+      (cond
+        ((fx< j 0) -1)
+        ((fx= (byte s (fx+ j delta)) b2) j)
+        ((and (fx< (fx- j pos) 16) (fx<= (fx+ j 17) lim)) (fx- -3 j))
+        (t (byte-pair-sparse s (fx+ j 1) lim b1 b2 delta)))))
+
+  ;; Alternates the sparse and block loops until a hit or the end; every block call advances at least 16 bytes.
+  (def- byte-pair-loop ((s str) (pos i64) (lim i64) (b1 i64) (b2 i64) (delta i64)) -> i64
+    (let ((j (byte-pair-sparse s pos lim b1 b2 delta)))
+      (if (fx>= j -1) j
+        (let ((r (byte-pair-dense s (fx- -2 j) lim b1 b2 delta)))
+          (if (fx>= r 0) r (byte-pair-loop s (fx- -2 r) lim b1 b2 delta))))))
+
+  ;; First j >= from with s[j] == b1 and s[j+delta] == b2, both within s[0..n), or -1.
+  (def dfa-find-byte-pair ((s str) (from i64) (n i64) (b1 i64) (b2 i64) (delta i64)) -> i64
+    (if (or (fx< from 0) (fx>= from n) (fx> n (len s)) (fx<= delta (fx- 0 n)) (fx>= delta n)
+            (fx< b1 0) (fx> b1 255) (fx< b2 0) (fx> b2 255)) -1
+      (let ((lo (if (fx< (fx+ from delta) 0) (fx- 0 delta) from))
+            (hi (if (fx> delta 0) (fx- n delta) n)))
+        (byte-pair-loop s lo hi b1 b2 delta))))
 
   ;; Finds sub-lit at or after from verified against full-lit at j-mn and optional follow-byte range [alo..ahi]; falls
   ;; back to direct full-lit search after 8 misses when sub-lit has false positives (and no follow-byte filter).
@@ -865,7 +908,8 @@
               (f-acc-scan s cls mem (fx+ pos 1) n1 rc)
               pos))))))
 
-  ;; @opt-hot 6-param 4x-unrolled forward leaf loop (pn = (n1<<28)|pos; ZERO LICM fallback, single range check per 4B).
+  ;; @opt-hot Walks four cached plain transitions per iteration (pn = (n1<<28)|pos).
+  ;; last = -2 requests a stop at the first acceptance, without testing the mode on plain transitions.
   (def- f-fast-plain ((s str) (cls str) (mem !i32-vec) (pn i64) (row i64) (last i64)) -> !i32-vec
     (let ((pos (fxand pn 268435455)) (n1 (fxshr pn 28)))
       (cond
@@ -887,6 +931,7 @@
              (t
               (let* ((v (fx- -2 e0)) (fl (fxand v 7)))
                 (cond
+                  ((and (fx= last -2) (fx= (fxand fl 1) 1)) (f-exit mem pos row pos -7))
                   ((fx= fl 1)
                    (let ((nr (fxshr v 3)))
                      (if (fx= nr row)
@@ -906,6 +951,7 @@
              ((fx= e0 -1) (f-exit mem pos row last -1))
              (t (let* ((v (fx- -2 e0)) (fl (fxand v 7)))
                   (cond
+                    ((and (fx= last -2) (fx= (fxand fl 1) 1)) (f-exit mem pos row pos -7))
                     ((fx= fl 1) (f-fast-plain s cls mem (fx+ pn 1) (fxshr v 3) pos))
                     ((and (fx= fl 4) (fx<= (fx+ pos 1) (at mem 86)))
                      (f-fast-plain s cls mem (fx+ pn 1) (fxshr v 3) last))
@@ -1011,7 +1057,7 @@
                         (j (cond ((and (fx>= (len lit) 2) (fx= mn mx) (fx>= (len full) 2))
                                   (find-lit-full s lit full need n mn b2 (dfa-pf-d2 d) 0))
                                  ((fx>= (len lit) 2) (string-find s lit need))
-                                 ((fx>= b2 0) (find-b1-b2 s need n (dfa-pf-b1 d) b2 (dfa-pf-d2 d)))
+                                 ((fx>= b2 0) (dfa-find-byte-pair s need n (dfa-pf-b1 d) b2 (dfa-pf-d2 d)))
                                  ((fx<= b2 -2)
                                   (let ((d2 (dfa-pf-d2 d)))
                                     (find-b1-win s need n (dfa-pf-b1 d) (fx- -2 b2) (fxshr d2 8) (fxand d2 255))))
@@ -1098,27 +1144,47 @@
              (let ((p2 (at m3 37)) (r2 (at m3 38)) (c2 (at m3 87)))
                (f-run-find d s cls m3 p2 n1 r2 c2))))))))
 
-  ;; Self-tail-recursive forward loop for early == 1 or n1 >= 2^28 unpacked path (dispatches early == 0 && n1 < 2^28 to f-run-find).
+  ;; Runs a yes/no search on packed offsets, leaving cache misses, prefilter jumps and EOF to the cold path.
+  (def- f-run-early ((d Dfa) (s str) (cls str) (mem !i32-vec) (pos i64) (n1 i64) (row i64)) -> !i32-vec
+    (let* (((m1 !i32-vec) (f-fast-plain s cls mem (fxor (fxshl n1 28) pos) row -2))
+           (e (at m1 30)))
+      (if (fx= e -7) m1
+        (let ((p (at m1 37)) (rw (at m1 38)))
+          (if (fx= e -6) (f-tail d s cls (put m1 87 -1) p n1 rw)
+            (let (((m2 !i32-vec)
+                   (if (fx= e -1)
+                     (let* (((m3 !i32-vec) (step d m1 rw (byte cls (byte s p)))) (e1 (at m3 30)))
+                       (f-entry-step d s m3 p e1 -2))
+                     (f-entry-step d s m1 p e -2))))
+              (if (fx= (at m2 30) -7) m2
+                (let ((p2 (at m2 37)) (r2 (at m2 38)))
+                  (f-run-early d s cls m2 p2 n1 r2)))))))))
+
+  ;; Unpacked forward loop for offsets that do not fit the cached leaf's pair of 28-bit fields.
+  (def- f-run-wide ((d Dfa) (s str) (cls str) (mem !i32-vec) (pos i64) (n1 i64) (row i64)) -> !i32-vec
+    (if (fx>= pos n1) (f-tail d s cls (put mem 87 -1) pos n1 row)
+      (let* ((sym (byte cls (byte s pos))) (e (at mem (fx+ row sym))))
+        (if (fx>= e 0) (f-run-wide d s cls mem (fx+ pos 1) n1 e)
+          (let (((m2 !i32-vec)
+                 (if (fx= e -1)
+                   (let* (((m1 !i32-vec) (step d mem row sym)) (e1 (at m1 30)))
+                     (f-entry-step d s m1 pos e1 -2))
+                   (f-entry-step d s mem pos e -2))))
+            (if (fx= (at m2 30) -7) m2
+              (let ((p2 (at m2 37)) (r2 (at m2 38)))
+                (f-run-wide d s cls m2 p2 n1 r2))))))))
+
+  ;; True when both nonnegative offsets are below 2^28 and so fit the packed loops. A search that starts after a final
+  ;; newline has pos = n1 + 1, so checking n1 alone would let pos = 2^28 wrap to 0.
+  (defmacro packed-offsets? (pos n1)
+    `(fx< (fxor ,pos ,n1) 268435456))
+
+  ;; Dispatches once at the start; no mode or packed-width checks inside cached transition loops.
   (def- f-run ((d Dfa) (s str) (cls str) (mem !i32-vec) (pos i64) (n1 i64) (row i64)) -> !i32-vec
     (cond
-      ((and (fx= (at mem 36) 0) (fx< n1 268435456))
-       (let ((c0 (at mem 87))) (f-run-find d s cls mem pos n1 row c0)))
-      ((fx< pos n1)
-       (let ((e (at mem (fx+ row (byte cls (byte s pos))))))
-         (cond
-           ((fx>= e 0) (f-run d s cls mem (fx+ pos 1) n1 e))
-           (t
-            (let* (((m2 !i32-vec)
-                    (if (fx= e -1)
-                      (let* (((m1 !i32-vec) (step d mem row (byte cls (byte s pos))))
-                             (e1 (at m1 30)))
-                        (f-entry-step d s m1 pos e1 -2))
-                      (f-entry-step d s mem pos e -2))))
-              (if (fx= (at m2 30) -7)
-                m2
-                (let ((p2 (at m2 37)) (r2 (at m2 38)))
-                  (f-run d s cls m2 p2 n1 r2))))))))
-      (t (f-tail d s cls (put mem 87 -1) pos n1 row))))
+      ((not (packed-offsets? pos n1)) (f-run-wide d s cls mem pos n1 row))
+      ((fx= (at mem 36) 1) (f-run-early d s cls mem pos n1 row))
+      (t (let ((cand (at mem 87))) (f-run-find d s cls mem pos n1 row cand)))))
 
   ;; The last steps of a forward search at pos >= n1: the final newline (when the text ends with one), then the edge
   ;; of the text, whose accepting entry means a match ends at the end.
@@ -1149,10 +1215,10 @@
                 (st (at m1 30)) (p2 (at m1 37)) (r2 (at m1 38)) (c2 (at m1 87)))
            (cond
              ((fx= st -7) m1)
-             ((and (fx= (at m1 36) 0) (fx< n1 268435456)) (f-run-find d s (dfa-bcls d) m1 p2 n1 r2 c2))
+             ((and (fx= (at m1 36) 0) (packed-offsets? p2 n1)) (f-run-find d s (dfa-bcls d) m1 p2 n1 r2 c2))
              (t (f-run d s (dfa-bcls d) m1 p2 n1 r2)))))
         (t (let (((m0 !i32-vec) (put mem 88 -1)))
-             (if (and (fx= (at m0 36) 0) (fx< n1 268435456))
+             (if (and (fx= (at m0 36) 0) (packed-offsets? pos n1))
                (f-run-find d s (dfa-bcls d) m0 pos n1 (row-of e) -2)
                (f-run d s (dfa-bcls d) m0 pos n1 (row-of e))))))))
 
@@ -1175,16 +1241,22 @@
                   (e (at m1 30)))
              (f-start d s m1 pos e)))))))
 
-  ;; True when DFA d matches somewhere in s (or all of s when full), stopping at the first accepting offset.
+  ;; Stops at the first acceptance. For an unanchored search, pos is the already-prefiltered lower bound.
+  ;; An empty DFA matches nothing, as in dfa-find.
+  (def dfa-yes-no-from ((d Dfa) (s str) (pos i64) (full bool)) -> bool
+    (let ((restart (and (not full) (not (dfa-anch d)))))
+      (if (or (fx<= (dfa-mm d) 0) (fx< pos 0) (fx> pos (len s)) (and (not restart) (fx> pos 0))) nil
+        (let* ((base (dfa-base))
+               (pf (and restart (fx> (dfa-pf-kind d) 0)))
+               ((m0 !i32-vec) (dfa-setup d (i32-vec-make (fx+ base (dfa-words d)) 0) base pf))
+               ((m1 !i32-vec) (start-state d s (put (put m0 33 -1) 36 1) 0 pos nil full restart))
+               (e (at m1 30))
+               ((m2 !i32-vec) (f-start d s m1 pos e)))
+          (fx>= (at m2 33) 0)))))
+
+  ;; Tests for a match beginning at or after the start of the subject.
   (def dfa-yes-no ((d Dfa) (s str) (full bool)) -> bool
-    (let* ((base (dfa-base))
-           (restart (and (not full) (not (dfa-anch d))))
-           (pf (and restart (fx> (dfa-pf-kind d) 0)))
-           ((m0 !i32-vec) (dfa-setup d (i32-vec-make (fx+ base (dfa-words d)) 0) base pf))
-           ((m1 !i32-vec) (start-state d s (put (put m0 33 -1) 36 1) 0 0 nil full restart))
-           (e (at m1 30))
-           ((m2 !i32-vec) (f-start d s m1 0 e)))
-      (fx>= (at m2 33) 0)))
+    (dfa-yes-no-from d s 0 full))
 
   ;; ---------------------------------------------------------------------------
   ;; Reverse search
