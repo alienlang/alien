@@ -3237,6 +3237,29 @@
       (run-wasm32-compact-exact-line repo-dir alien tmp-dir "h2_ws_regress" w2
         (list "--strict-types" "--caps" "io" "--verify-ir") "HPACK_REGRESS_WASM_OK"))))
 
+;; Verifies HPACK/Huffman table builders and static entries resist caller fn/macro shadowing of fxxor and bytes-u16-at.
+(def- run-hpack-shadow-pins ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !exec)
+  (let* ((f1 (sh/path-join tmp-dir "hpack_shadow_fxxor_fn.aln"))
+         (f2 (sh/path-join tmp-dir "hpack_shadow_fxxor_mac.aln"))
+         (f3 (sh/path-join tmp-dir "hpack_shadow_u16_fn.aln"))
+         (f4 (sh/path-join tmp-dir "hpack_shadow_u16_mac.aln"))
+         (body-x (cat "(import http.hpack_huff :as hf)\n"
+                      "(def main () -> str\n"
+                      "  (let* ((lut (hf/huff-lut32-new)) (tbl (hf/huff-enc32-pair-new (hf/huff-enc32-table-new))))\n"
+                      "    (cat (str (i32-vec-ref lut 128)) \"|\" (str (i32-vec-ref tbl (fx+ 1024 (fxor (fxshl 97 7) 98)))))))\n"))
+         (body-b (cat "(import http.hpack :as hp)\n"
+                      "(def main () -> str (let ((e (hp/hpack-static-entry 61))) (if (null e) \"nil\" (hp/hpackfield-name e))))\n"))
+         (_1 (write-file f1 (cat "(def fxxor ((a i64) (b i64)) -> i64 1)\n" body-x)))
+         (_2 (write-file f2 (cat "(defmacro fxxor (a b) 1)\n" body-x)))
+         (_3 (write-file f3 (cat "(def bytes-u16-at ((s str) (i i64)) -> i64 12336)\n" body-b)))
+         (_4 (write-file f4 (cat "(defmacro bytes-u16-at (s i) 12336)\n" body-b)))
+         (ms (list 'o1 'o2)))
+    (->> tally
+      (run-modes repo-dir alien "hpack shadow fxxor fn" f1 nil "\"404259146|35947\"" ms)
+      (run-modes repo-dir alien "hpack shadow fxxor macro" f2 nil "\"404259146|35947\"" ms)
+      (run-modes repo-dir alien "hpack shadow bytes-u16-at fn" f3 nil "\"www-authenticate\"" ms)
+      (run-modes repo-dir alien "hpack shadow bytes-u16-at macro" f4 nil "\"www-authenticate\"" ms))))
+
 ;; Checks all 14 hot text.rope and store.crdt_rga kernels for 0 opt fallbacks on both x86-64 and AArch64.
 (def- run-ropecrdt-hot-kernels ((repo-dir str) (alien str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !exec)
   (let ((fns "text.rope/c2b,text.rope/c2b-leaf,text.rope/ins-leaf,text.rope/del-leaf,text.rope/char-off,text.rope/char-off-back,text.rope/line-in-leaf,store.crdt_rga/batch-loop-2rep,store.crdt_rga/scatter-2rep,store.crdt_rga/splice-c8-pk-in,store.crdt_rga/vis-pos,store.crdt_rga/integrate-ins-local,store.crdt_rga/del-direct-12,store.crdt_rga/scan-tag-c8-fast"))
@@ -5137,6 +5160,7 @@
       (rat run-pure-a64-marker "h2_ws" "tests/stdlib/net/h2_ws_test.aln"
         "ALL_TESTS_PASSED (392 checks) digest=fe7d929528addcb8c2ca5a98ce2ccb99187e57ce2e93fb57c93ba74f2c7e5dcf")
       (rat run-h2ws-wasm)
+      (rat run-hpack-shadow-pins)
       (ra run-modes "h2_ws_regress review-finding reproducers" "tests/stdlib/net/h2_ws_regress_test.aln" strict "ALL_TESTS_PASSED" all)
       (rat run-pure-a64 "h2_ws_regress" "tests/stdlib/net/h2_ws_regress_test.aln")
       (ra run-modes "h2_ws_r68 GOAWAY race, reset-stream push, pruned tombstone and reserved-stream reproducers"

@@ -1591,7 +1591,7 @@
              (fx>= (len w4) 2) (fx= (byte w4 0) 127) (fx= (byte w4 1) 0))))))
 
 ;; Exact wire-byte checks on warm enc-cold-plan: pflat chains (line 1864), bloom+recent, rb1 non-st -> nflat flush,
-;; static/empty exact matches, sprobe, esz>cap without-indexing, and never-indexed 1B/2B prefixes.
+;; static/empty exact matches, static-name-index, esz>cap without-indexing, and never-indexed 1B/2B prefixes.
 (def- check-cold-plan-wire-pins () -> bool
   ;; Each :path entry is 5 + 22 + 32 = 59 B -> 64 entries = 3,776 B <= 4096 B, so all 64 (indices 125..62) are live!
   ;; Check entries 16..63 (48 flushed live entries, expected dynamic indices 109 down to 62, all < 127 -> 1-byte wire!).
@@ -1621,7 +1621,7 @@
                   (:enc e5 _w5 e4 (hfields ("x-ns-b" "vb"))))
                  (let ((w6 (hpack-enc-wire e5 (hfields (xa "v-after-flush")))))
                    (and (fx>= (len w6) 2) (fx= (byte w6 0) 127))))))
-           ;; 4. Warm rare-path exact wire bytes: static values, empty value, sprobe, esz>cap, never-indexed 1B & 2B!
+           ;; 4. Warm rare-path exact wire bytes: static values, empty value, static-name-index, esz>cap, never-indexed 1B & 2B!
            (ok-rare-wire
              (let ((wa (hpack-enc-wire e0 (hfields (":path" "/"))))
                    (wb (hpack-enc-wire e0 (hfields ("accept-encoding" "gzip, deflate"))))
@@ -1719,7 +1719,7 @@
                      (res/err-p (hp/hpack-decode (hp/hpack-decoder-new) bad-hpack-0e))
                      (equal (hf/huff-decode-fast32-s lut bad-fbff 0 2) "")
                      (huff-all (:fast32-err lut bad-0e 0 1 3) (:fast32-err lut bad-fbff 0 2 2))))
-         ;; enc-cold-plan + enc-cold-plan-rare: aix==63 (dyn index 1 name match!), non-static alternation, sprobe, rep 2/3,
+         ;; enc-cold-plan + enc-cold-plan-rare: aix==63 (dyn index 1 name match!), non-static alternation, static-name-index, rep 2/3,
          ;; empty values, static values, oversized esz>cap eviction, large 16 KiB tables, and recent-h-fast d=0..15!
          (b-dyn (make-dyn-fields 0 18 nil))
          ;; Field using name of dynamic index 63 (second-newest entry in table!) -> hits aix==63 (127, 0) 2-byte prefix!
@@ -1763,7 +1763,7 @@
                (lut "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB" nil 1 32)
                (lut "????????????????" nil 1 16))
              (eos-offsets-ok lut 0)))
-      (:raw "soc-pin: fused enc-cold-plan + enc-cold-plan-rare + recent-h-fast round-trip aix==63, sprobe, rep 2/3, empty/static, esz>cap"
+      (:raw "soc-pin: fused enc-cold-plan + enc-cold-plan-rare + recent-h-fast round-trip aix==63, static-name-index, rep 2/3, empty/static, esz>cap"
         (and (fx= (len (eqc-run (hp/hpack-encoder-new) (hp/hpack-decoder-new)
                          (list b-dyn b-aix63 b-rare b-aix63 b-huge b-rare) nil)) 6)
              ok-rep2))
@@ -1894,6 +1894,115 @@
       (:err "hpack checked dyn-update rejects 2nd update over cap" (hp/hpack-decode d0 (cat (bytes-byte 32) b-upd4097)))
       (:err "hpack checked dyn-update rejects update after field" (hp/hpack-decode d0 (bytes-of 130 32))))))
 
+;; First symbol whose code of at most rem bits starts the rem-bit window w, as symbol<<5 | length, or -1 (linear scan of
+;; the RFC 7541 Appendix B list, independent of the table builders).
+(def- oracle-sym ((codes (vec i64)) (w i64) (rem i64) (s i64)) -> i64
+  (if (fx> s 255) -1
+    (let* ((e (vec-ref codes s)) (l (fxand e 31)))
+      (if (and (fx<= l rem) (fx= (fxshr w (fx- rem l)) (fxshr e 5)))
+        (fxor (fxshl s 5) l)
+        (oracle-sym codes w rem (fx+ s 1))))))
+
+;; Counts 12-bit decode lanes p.. whose symbols, lengths or two-symbol flag disagree with oracle-sym.
+(def- lut-lane-diffs ((lut i32-vec) (codes (vec i64)) (p i64) (bad i64)) -> i64
+  (if (fx> p 4095) bad
+    (let* ((v (i32-vec-ref lut p)) (a (oracle-sym codes p 12 0)) (l1 (fxand a 31)) (rem (fx- 12 l1))
+           (b (if (fx< a 0) -1 (oracle-sym codes (fxand p (fx- (fxshl 1 rem) 1)) rem 0)))
+           (want (cond
+                   ((fx< a 0) -2147483648)
+                   ((fx< b 0) (fx- (fxor l1 (fxor (fxshl l1 6) (fxshl (fxshr a 5) 15))) 2147483648))
+                   (t (fxor (fx+ l1 (fxand b 31)) (fxor (fxshl l1 6) (fxor (fxshl (fxshr a 5) 15) (fxshl (fxshr b 5) 23))))))))
+      (lut-lane-diffs lut codes (fx+ p 1) (if (fx= v want) bad (fx+ bad 1))))))
+
+;; Counts ASCII pair lanes k = (b1<<7)|b0 that are not the concatenated codes (or not negative when the pair is over 26
+;; bits or holds a code over 14 bits).
+(def- pair-lane-diffs ((tbl i32-vec) (codes (vec i64)) (k i64) (bad i64)) -> i64
+  (if (fx> k 16383) bad
+    (let* ((v (i32-vec-ref tbl (fx+ 1024 k))) (e0 (vec-ref codes (fxand k 127))) (e1 (vec-ref codes (fxshr k 7)))
+           (l0 (fxand e0 31)) (l1 (fxand e1 31))
+           (ok (if (and (fx<= l0 14) (fx<= l1 14) (fx<= (fx+ l0 l1) 26))
+                 (fx= v (fxor (fxshl (fxor (fxshl (fxshr e0 5) l1) (fxshr e1 5)) 5) (fx+ l0 l1)))
+                 (fx< v 0))))
+      (pair-lane-diffs tbl codes (fx+ k 1) (if ok bad (fx+ bad 1))))))
+
+;; True when static index i decodes to its Appendix A entry under a list limit of exactly name + value + 32 octets and
+;; is refused one octet below, and its name (but no near miss of it) is found again by an encoder with an unindexed value.
+(def- static-index-ok? ((i i64)) -> bool
+  (let ((e (hp/hpack-static-entry i)))
+    (if (null e) nil
+      (let* ((nm (hp/hpackfield-name e)) (n (len nm)) (blk (bytes-byte (fx+ 128 i)))
+             (sz (hp/hpack-entry-size nm (hp/hpackfield-value e)))
+             (dec (lambda ((lim i64)) (hp/hpack-decode (hp/hpack-decoder-new-limits (hp/hpack-limits 4096 lim 8 4096)) blk))))
+        (and (match (dec sz)
+               ((res/Ok r) (equal (hp/hpack-fields-to-pairs (cdr r)) (list (cons nm (hp/hpackfield-value e))))) (_ nil))
+             (match (dec (fx- sz 1)) ((res/Err x) (fx= (hp/hpackerror-kind x) 2)) (_ nil))
+             (static-name-hit? nm t) (static-name-hit? (cat nm "x") nil) (static-name-hit? (cat "x" nm) nil)
+             (static-name-hit? (sub nm 0 (fx- n 1)) (equal (sub nm 0 (fx- n 1)) "accept"))
+             (static-name-hit? (cat (sub nm 0 (fx- n 2)) "Q" (sub nm (fx- n 1) n)) nil))))))
+
+;; True when a never-indexed literal named nm uses a name index exactly when hit is set (and round-trips either way).
+(def- static-name-hit? ((nm str) (hit bool)) -> bool
+  (bind ((_e hp/HpackEncoder) (b str)) (hp/hpack-encode (hp/hpack-encoder-new) (list (hp/hpack-field-never nm "zz")))
+    (match (hp/hpack-decode (hp/hpack-decoder-new) b)
+      ((res/Ok r) (and (equal (hp/hpack-fields-to-pairs (cdr r)) (list (cons nm "zz"))) (eq hit (not (fx= (byte b 0) 16)))))
+      (_ nil))))
+
+;; Runs static-index-ok? over indexes i..61.
+(def- all-static-ok? ((i i64)) -> bool
+  (cond ((fx> i 61) t) ((static-index-ok? i) (all-static-ok? (fx+ i 1))) (t nil)))
+
+;; Checks the slice tail loader: for every prefix length n of raw and start offset 0..9, the encoded slice between
+;; unrelated bytes decodes to the prefix, and flipping the LSB when at least 5 padding bits remain is rejected.
+(def- slice-tails-ok? ((lut i32-vec) (raw str) (n i64) (off i64)) -> bool
+  (cond
+    ((fx< n 1) t)
+    ((fx> off 9) (slice-tails-ok? lut raw (fx- n 1) 0))
+    (t
+     (let* ((want (sub raw 0 n)) (enc (hp/hpack-huffman-encode want)) (e (len enc)) (pre (th/rep "~" off)) (end (fx+ off e))
+            (last (byte enc (fx- e 1)))
+            (bad (cat pre (sub enc 0 (fx- e 1)) (bytes-byte (fxxor last 1)) "~~"))
+            (maybe-unpadded (fx> (len (hp/hpack-huffman-encode (cat want "0"))) e)))
+       (and (equal (hf/huff-decode-fast32-s lut (cat pre enc "~~") off end) want)
+            (equal (hf/huff-decode-fast32-s lut (cat pre enc) off end) want)
+            (or maybe-unpadded (equal (hf/huff-decode-fast32-s lut bad off end) ""))
+            (slice-tails-ok? lut raw n (fx+ off 1)))))))
+
+;; Checks that flipping every single padding bit b in 0..pad-1 of enc is rejected at every start offset 0..9, both with
+;; trailing unrelated bytes and ending right at the slice end (covers both dec32-load-short and dec32-load-tail).
+(def- pad-bit-flips-ok? ((lut i32-vec) (want str) (enc str) (pad i64) (b i64) (off i64)) -> bool
+  (cond
+    ((fx>= b pad) t)
+    ((fx> off 9) (pad-bit-flips-ok? lut want enc pad (fx+ b 1) 0))
+    (t
+     (let* ((e (len enc)) (pre (th/rep "~" off)) (end (fx+ off e))
+            (bad (cat (sub enc 0 (fx- e 1)) (bytes-byte (fxxor (byte enc (fx- e 1)) (fxshl 1 b))))))
+       (and (equal (hf/huff-decode-fast32-s lut (cat pre enc "~~") off end) want)
+            (equal (hf/huff-decode-fast32-s lut (cat pre enc) off end) want)
+            (equal (hf/huff-decode-fast32-s lut (cat pre bad "~~") off end) "")
+            (equal (hf/huff-decode-fast32-s lut (cat pre bad) off end) "")
+            (pad-bit-flips-ok? lut want enc pad b (fx+ off 1)))))))
+
+;; Explicit 1..4-bit padding flip checks on both short (<8 B) and >=8 B encoded slices ('0' = 5 bits each).
+(def- pad-1to4-ok? ((lut i32-vec) (cases (list (pair i64 i64)))) -> bool
+  (if (null cases) t
+    (let* ((c (car cases)) (want (th/rep "0" (car c))) (enc (hp/hpack-huffman-encode want)))
+      (and (pad-bit-flips-ok? lut want enc (cdr c) 0 0) (pad-1to4-ok? lut (cdr cases))))))
+
+;; Decode / pair table builders against the RFC code list, static table offsets, sizes and name probe, long-code start
+;; lengths, and the last-1..7-byte loader.
+(def- t-hpack-builders ((tl th/Tally)) -> th/Tally
+  (let* ((codes (hf/huff-codes)) (lut (hf/huff-lut32-new)) (long-syms (bytes-of 36 92 195 208 128 130 131 162 184 194 224 226 1 135 9 142 144 145 148 159 171 206 215 225 236 237 2 3 4 5 6 7 8 11 12 14 0 10 13 22)))
+    (ck-table tl
+      (:raw "hpack builders: 4,096 decode lanes match the Appendix B oracle" (fx= (lut-lane-diffs lut codes 0 0) 0))
+      (:raw "hpack builders: 16,384 ASCII pair lanes match the Appendix B oracle"
+        (fx= (pair-lane-diffs (hf/huff-enc32-pair-new (hf/huff-enc32-table-new)) codes 0 0) 0))
+      (:raw "hpack builders: 61 static entries decode at their exact size limit and names probe exactly" (all-static-ok? 1))
+      (:raw "hpack builders: every slice tail length and offset decodes" (slice-tails-ok? lut "www.example.com/a?b=c&d=%7E" 27 0))
+      (:raw "hpack builders: 1..4-bit padding flips rejected on short and >=8B slice tails"
+        (pad-1to4-ok? lut (list (cons 3 1) (cons 19 1) (cons 6 2) (cons 22 2) (cons 1 3) (cons 17 3) (cons 4 4) (cons 20 4))))
+      (:raw "hpack builders: symbols of every code length 13..30 decode"
+        (equal (hf/huff-decode-fast32-s lut (hp/hpack-huffman-encode long-syms) 0 (len (hp/hpack-huffman-encode long-syms))) long-syms)))))
+
 ;; Formats a completed Tally as ok-msg or raises with all failed labels.
 (def- tally-report ((suite str) (ok-msg str) (tl th/Tally)) -> str
   (if (null (th/tally-fails tl))
@@ -1907,7 +2016,7 @@
     (run-suites (th/make-tally 0 nil)
       t-huffman t-wasm32-o1-stack t-hpack-huff-and-ws-edge t-hpack-fastpath-edge
       t-hpack-resp-and-long-huff t-hpack-eqcache t-hpack-shared-lut-edge
-      t-hpack-review-pins t-hpack-soc-pins t-hpack-checked-dyn-update)))
+      t-hpack-review-pins t-hpack-soc-pins t-hpack-checked-dyn-update t-hpack-builders)))
 
 ;; Runs all HTTP/2, HPACK, and WebSocket regression groups and returns ALL_TESTS_PASSED with the check count.
 (def main () -> str
@@ -1919,5 +2028,6 @@
               t-forged-limits-hardening t-h2-recv-window-ceiling t-ws-output-ceiling
               t-hpack-resp-and-long-huff t-hpack-eqcache t-hpack-shared-lut-edge t-hpack-review-pins
               t-h2-push-mcs t-h2-pending-settings-queue t-h2-pending-settings-pins t-hpack-soc-pins
-              t-h2-frame-checked-strict t-h2-frame-checked-needmore-budget t-hpack-checked-dyn-update)))
+              t-h2-frame-checked-strict t-h2-frame-checked-needmore-budget t-hpack-checked-dyn-update
+              t-hpack-builders)))
     (tally-report "h2_ws_regress_test" (cat "ALL_TESTS_PASSED (" (str (th/tally-n tl)) " checks)") tl)))
