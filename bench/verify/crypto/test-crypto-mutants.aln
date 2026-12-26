@@ -331,10 +331,18 @@
            "2 ^ 156 * sn_r2_typed.v3 + 2 ^ 208 * sn_r2_typed.v4 = "
            "(((2 ^ 130) ^ 2) ^ 2) % "
            "115792089210356248762697446949407573529996955224135760342422259061068512044369")
-      "exact scalar_montgomery_r2")))
+      "exact scalar_montgomery_r2")
+    (make-Probe "fe-one" "P256Extracted" "crypto_p256"
+      "(values 16 4222124650659840 4503599627370495 4502500115742719 1048575)"
+      "(values 15 4222124650659840 4503599627370495 4502500115742719 1048575)"
+      "montgomery_one" ""
+      (cat "fe_one_typed.v0 + 2 ^ 52 * fe_one_typed.v1 + 2 ^ 104 * fe_one_typed.v2 + "
+           "2 ^ 156 * fe_one_typed.v3 + 2 ^ 208 * fe_one_typed.v4 = "
+           "((2 ^ 130) ^ 2) % (2 ^ 256 - 2 ^ 224 + 2 ^ 192 + 2 ^ 96 - 1)")
+      "exact montgomery_one")))
 
-;; FIPS 204 ML-DSA live semantic probes.
-(def- probes-mldsa () -> (list Probe)
+;; FIPS 204 ML-DSA canonical hint decoding and rejection live semantic probes.
+(def- probes-mldsa-hints () -> (list Probe)
   (list
     (make-Probe "reject-combine" "MlDsaNttExtracted" "crypto_mldsa_ntt" "(fx- omega w)" "(fx- omega (fx+ w 1))"
       "reject_combine_typed_accept_iff" "reject_combine_typed_spec" "reject_combine_typed 0 0 0 80 80 = 0"
@@ -380,7 +388,11 @@
       "hint_scan_code_endpoint_reject_codes" ""
       "hint_scan_code 6 (AVal.str [1, 2]) (.int 0) (.int 1) (.int 1) (.int 0) aTrue = AVal.int 1"
       (cat "exact (hint_scan_code_endpoint_reject_codes 6 [1, 2] 0 1 1 0 aTrue "
-           "(by decide) (by decide) (by decide) (by decide) (by decide)).1 (by decide)"))
+           "(by decide) (by decide) (by decide) (by decide) (by decide)).1 (by decide)"))))
+
+;; FIPS 204 ML-DSA modular reduction, rounding, decomposition, and CT mask live semantic probes.
+(def- probes-mldsa-arith () -> (list Probe)
+  (list
     (make-Probe "reduce32" "MlDsaNttExtracted" "crypto_mldsa_ntt"
       "(fx- a (fx* (fxshr (fx+ a 4194304) 23) 8380417))"
       "(fx- a (fx* (fxshr (fx+ a 4194304) 23) 8380416))"
@@ -428,7 +440,25 @@
       "(fxxor 0 (sign-mask (fxor x (fx- 0 x))))"
       "eq_mask_typed_spec" ""
       "eq_mask_typed 0 0 = -1"
-      "exact (eq_mask_typed_spec 0 0 (by decide) (by decide)).trans (by decide)")))
+      "exact (eq_mask_typed_spec 0 0 (by decide) (by decide)).trans (by decide)")
+    (make-Probe "sign-mask" "MlDsaNttExtracted" "crypto_mldsa_ntt"
+      "(def sign-mask ((x i64)) -> i64 (fxshr x 60))"
+      "(def sign-mask ((x i64)) -> i64 (fxshr x 59))"
+      "sign_mask_typed_spec" ""
+      "sign_mask_typed 576460752303423488 = 0"
+      "exact (sign_mask_typed_spec 576460752303423488 (by decide)).trans (by decide)")
+    (make-Probe "select-mask" "MlDsaNttExtracted" "crypto_mldsa_ntt"
+      "(fxxor b (fxand m (fxxor a b)))"
+      "(fxxor a (fxand m (fxxor a b)))"
+      "select_mask_typed_zero" ""
+      "select_mask_typed 0 1 2 = 2"
+      "exact select_mask_typed_zero 1 2 (by decide)")
+    (make-Probe "make-hint" "MlDsaNttExtracted" "crypto_mldsa_ntt"
+      "(fxand 1 (fxxor -1 (eq-mask (high-bits r gamma2) (high-bits (freeze (fx+ r z)) gamma2))))"
+      "(fxand 1 (fxxor 0 (eq-mask (high-bits r gamma2) (high-bits (freeze (fx+ r z)) gamma2))))"
+      "make_hint_typed_spec" ""
+      "make_hint_typed 0 0 95232 = if high_bits_typed 0 95232 = high_bits_typed (freeze_typed (aFxAddInt 0 0)) 95232 then 0 else 1"
+      "exact make_hint_typed_spec 0 0 95232")))
 
 ;; FIPS 203 ML-KEM (6/6 roots) live semantic probes.
 (def- probes-mlkem () -> (list Probe)
@@ -510,9 +540,45 @@
       "(if (eq alg 'aesgcm) 3 3)"
       "slot_aead_alg_exact" ""
       "slot_aead_alg_typed (AVal.sym \"aesgcm\") = 2"
-      "exact slot_aead_alg_exact.1")))
+      "exact slot_aead_alg_exact.1")
+    (make-Probe "noise-max-message-len" "NoiseExtracted" "noise"
+      "(def noise-max-message-len () -> i64 65535)"
+      "(def noise-max-message-len () -> i64 65536)"
+      "noise_constants_rfc_exact" ""
+      "noise_max_message_len_typed = 65535"
+      "exact noise_constants_rfc_exact.1")
+    (make-Probe "noise-max-transport-plaintext" "NoiseExtracted" "noise"
+      "(def noise-max-transport-plaintext () -> i64 65519)"
+      "(def noise-max-transport-plaintext () -> i64 65520)"
+      "noise_constants_rfc_exact" ""
+      "noise_max_transport_plaintext_typed = 65519"
+      "exact noise_constants_rfc_exact.2.1")
+    (make-Probe "noise-max-prologue-len" "NoiseExtracted" "noise"
+      "(def noise-max-prologue-len () -> i64 65536)"
+      "(def noise-max-prologue-len () -> i64 65535)"
+      "noise_constants_rfc_exact" ""
+      "noise_max_prologue_len_typed = 65536"
+      "exact noise_constants_rfc_exact.2.2.2.1")
+    (make-Probe "u32-max" "NoiseExtracted" "noise"
+      "(def- u32-max () -> i64 4294967295)"
+      "(def- u32-max () -> i64 4294967294)"
+      "noise_constants_rfc_exact" ""
+      "u32_max_typed = 2 ^ 32 - 1"
+      "exact noise_constants_rfc_exact.2.2.2.2")
+    (make-Probe "hash-len" "NoiseExtracted" "noise"
+      "(if (eq alg 'blake2b) 64 32)"
+      "(if (eq alg 'blake2b) 32 32)"
+      "hash_len_exact" ""
+      "hash_len_typed (AVal.sym \"blake2b\") = 64"
+      "exact hash_len_exact.2")
+    (make-Probe "pattern-msg-count" "NoiseExtracted" "noise"
+      "(if (eq pat 'xx) 3 2)"
+      "(if (eq pat 'xx) 2 2)"
+      "pattern_msg_count_exact" ""
+      "pattern_msg_count_typed (AVal.sym \"xx\") = 3"
+      "exact pattern_msg_count_exact.1")))
 
-;; TLS 1.3 and QUIC protocol live semantic probes.
+;; TLS 1.3 and QUIC key-schedule and key-update live semantic probes.
 (def- probes-tls-quic () -> (list Probe)
   (list
     (make-Probe "tls-record-limit" "TlsQuicKeyScheduleExtracted" "acr_tls_msg" "8388608 68719476736" "68719476736 8388608"
@@ -549,6 +615,18 @@
       "quic_aead_limits_spec" ""
       "quic_aead_conf_limit_typed 4865 = 8388608"
       "exact (quic_aead_limits_spec 4865 (And.intro (by decide) (by decide))).1.trans (by decide)")
+    (make-Probe "quic-aead-integ-limit" "TlsQuicKeyScheduleExtracted" "acr_quic_crypto"
+      "(if (fx= cipher (cipher-chacha20-poly1305)) 68719476736 4503599627370496)"
+      "(if (fx= cipher (cipher-chacha20-poly1305)) 4503599627370496 68719476736)"
+      "quic_aead_limits_spec" ""
+      "quic_aead_integ_limit_typed 4867 = 68719476736"
+      "exact (quic_aead_limits_spec 4867 (And.intro (by decide) (by decide))).2.1.trans (by decide)")
+    (make-Probe "tls-key-cipher" "TlsQuicKeyScheduleExtracted" "acr_tls_crypto"
+      "(cond ((fx= (len key) 16) 4865) ((fx= (len key) 33) 4866) (t 4867))"
+      "(cond ((fx= (len key) 16) 4865) ((fx= (len key) 33) 4867) (t 4867))"
+      "tls_key_cipher_classification" ""
+      "tls_key_cipher (AVal.str (List.replicate 33 0)) = AVal.int 4866"
+      "exact (tls_key_cipher_classification (List.replicate 33 0) (by decide)).trans (by decide)")
     (make-Probe "pn-window-dup" "TlsQuicKeyScheduleExtracted" "acr_quic_wire" "(fx< pn floor)" "(fx<= pn floor)"
       "quic_replay_window_iff" "" "Not (pn_window_dup 1 .nil (.int 7) (.int 7) = aTrue)"
       (cat "have h := (quic_replay_window_iff [] 7 7 1 (by decide) (by decide) (by decide) (by simp)).mp; "
@@ -577,7 +655,11 @@
       (cat "intro h; have hiff := (quic_sku_can_initiate_aval_iff 0 0 (-1) (-1) "
            "(And.intro (by decide) (by decide)) (And.intro (by decide) (by decide)) "
            "(And.intro (by decide) (by decide)) (And.intro (by decide) (by decide))).mp h; "
-           "exact (by decide : Not (0 <= (-1 : Int))) hiff.2.1"))
+           "exact (by decide : Not (0 <= (-1 : Int))) hiff.2.1"))))
+
+;; TLS 1.3 and QUIC sans-I/O live semantic probes.
+(def- probes-tls-sansio () -> (list Probe)
+  (list
     (make-Probe "sansio-record-len-ok-p" "TlsSansIoExtracted" "acr_tls_sansio_core"
       "(fx<= rlen 16645) (fx= (fx+ 5 wlen) rlen) (fx<= wlen (MAX-CIPHERTEXT))"
       "(fx<= rlen 16646) (fx= (fx+ 5 wlen) rlen) (fx<= wlen (fx+ 1 (MAX-CIPHERTEXT)))"
@@ -601,16 +683,56 @@
       "(fxshl (fxand x 255) 24)" "(fxshl (fxand x 255) 16)"
       "quic_bswap32_involutive" "qso_bswap32_formula"
       "bswap32_typed (bswap32_typed 1) = 1"
-      "exact quic_bswap32_involutive 1 (And.intro (by decide) (by decide))")))
+      "exact quic_bswap32_involutive 1 (And.intro (by decide) (by decide))")
+    (make-Probe "ctag->cipher" "TlsSansIoExtracted" "acr_tls_sansio_core"
+      "((fx= ctag 3) (SANSIO-CS-CHACHA20))\n      (t 0))"
+      "((fx= ctag 3) (SANSIO-CS-CHACHA20))\n      (t 4865))"
+      "unknown_ctag_fails_closed" ""
+      "ctag__gtcipher_typed 0 = 0"
+      "exact unknown_ctag_fails_closed 0 (by decide) (by unfold isValidCtag; decide)")))
 
-;; FIPS 205 SLH-DSA live semantic probes.
-(def- probes-slhdsa () -> (list Probe)
+;; FIPS 205 SLH-DSA Section 4.2 ADRS domain tag live semantic probes (7/7 tags).
+(def- probes-slhdsa-adrs () -> (list Probe)
   (list
     (make-Probe "adrs-wots-hash" "SlhDsaExtracted" "crypto_slhdsa_hash"
       "(def ADRS-WOTS-HASH () -> i64 0)" "(def ADRS-WOTS-HASH () -> i64 1)"
       "adrs_tags_exact_and_distinct" ""
       "adrs_wots_hash = AVal.int 0"
       "exact adrs_tags_exact_and_distinct.1")
+    (make-Probe "adrs-wots-pk" "SlhDsaExtracted" "crypto_slhdsa_hash"
+      "(def ADRS-WOTS-PK () -> i64 1)" "(def ADRS-WOTS-PK () -> i64 2)"
+      "adrs_tags_exact_and_distinct" ""
+      "adrs_wots_pk = AVal.int 1"
+      "exact adrs_tags_exact_and_distinct.2.2.2.1")
+    (make-Probe "adrs-tree" "SlhDsaExtracted" "crypto_slhdsa_hash"
+      "(def ADRS-TREE () -> i64 2)" "(def ADRS-TREE () -> i64 3)"
+      "adrs_tags_exact_and_distinct" ""
+      "adrs_tree = AVal.int 2"
+      "exact adrs_tags_exact_and_distinct.2.2.2.2.2.2.1")
+    (make-Probe "adrs-fors-tree" "SlhDsaExtracted" "crypto_slhdsa_hash"
+      "(def ADRS-FORS-TREE () -> i64 3)" "(def ADRS-FORS-TREE () -> i64 4)"
+      "adrs_tags_exact_and_distinct" ""
+      "adrs_fors_tree = AVal.int 3"
+      "exact adrs_tags_exact_and_distinct.2.2.2.2.2.2.2.2.2.1")
+    (make-Probe "adrs-fors-roots" "SlhDsaExtracted" "crypto_slhdsa_hash"
+      "(def ADRS-FORS-ROOTS () -> i64 4)" "(def ADRS-FORS-ROOTS () -> i64 5)"
+      "adrs_tags_exact_and_distinct" ""
+      "adrs_fors_roots = AVal.int 4"
+      "exact adrs_tags_exact_and_distinct.2.2.2.2.2.2.2.2.2.2.2.2.1")
+    (make-Probe "adrs-wots-prf" "SlhDsaExtracted" "crypto_slhdsa_hash"
+      "(def ADRS-WOTS-PRF () -> i64 5)" "(def ADRS-WOTS-PRF () -> i64 6)"
+      "adrs_tags_exact_and_distinct" ""
+      "adrs_wots_prf = AVal.int 5"
+      "exact adrs_tags_exact_and_distinct.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1")
+    (make-Probe "adrs-fors-prf" "SlhDsaExtracted" "crypto_slhdsa_hash"
+      "(def ADRS-FORS-PRF () -> i64 6)" "(def ADRS-FORS-PRF () -> i64 7)"
+      "adrs_tags_exact_and_distinct" ""
+      "adrs_fors_prf = AVal.int 6"
+      "exact adrs_tags_exact_and_distinct.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1")))
+
+;; FIPS 205 SLH-DSA parameters, prehash, hypertree index, message caps, and bit-packer probes.
+(def- probes-slhdsa () -> (list Probe)
+  (list
     (make-Probe "slh-params" "SlhDsaExtracted" "crypto_slhdsa_hash"
       "((SlhSha2_128s)  (make-slhparams 16 63  7 9 12 14 32 3 35 30 21 7 2 32  64  7856 nil t   \"SLH-DSA-SHA2-128s\"  \"2.16.840.1.101.3.4.3.20\"))"
       "((SlhSha2_128s)  (make-slhparams 16 63  7 9 12  1 32 3 35 11  2 7 2 32  64  5152 nil t   \"SLH-DSA-SHA2-128s\"  \"2.16.840.1.101.3.4.3.20\"))"
@@ -658,6 +780,11 @@
       "slhdsa_msg_caps_exact" ""
       "slhdsa_max_msg_bytes = AVal.int 67100000"
       "exact slhdsa_msg_caps_exact.1")
+    (make-Probe "slhdsa-max-hash-msg-bytes" "SlhDsaExtracted" "crypto_slhdsa"
+      "(def SLHDSA-MAX-HASH-MSG-BYTES () -> i64 67108000)" "(def SLHDSA-MAX-HASH-MSG-BYTES () -> i64 67108864)"
+      "slhdsa_msg_caps_exact" ""
+      "slhdsa_max_hash_msg_bytes_typed + 332 < 67108864"
+      "exact slhdsa_msg_caps_exact.2.2.2.2.2.2.2.2")
     (make-Probe "pack4" "SlhDsaExtracted" "crypto_slhdsa_internal"
       "(fxor a (fxor (fxshl b 8) (fxor (fxshl c 16) (fxshl d 24))))"
       "(fxor a (fxor (fxshl b 8) (fxor (fxshl c 16) (fxshl d 16))))"
@@ -750,11 +877,14 @@
     (append (probes-chacha-ghash)
       (append (probes-field25519)
         (append (probes-ecc)
-          (append (probes-mldsa)
-            (append (probes-mlkem)
-              (append (probes-noise)
-                (append (probes-tls-quic)
-                  (append (probes-slhdsa) (probes-asn1)))))))))))
+          (append (probes-mldsa-hints)
+            (append (probes-mldsa-arith)
+              (append (probes-mlkem)
+                (append (probes-noise)
+                  (append (probes-tls-quic)
+                    (append (probes-tls-sansio)
+                      (append (probes-slhdsa-adrs)
+                        (append (probes-slhdsa) (probes-asn1))))))))))))))
 
 ;; A redundant addition changes the reduction steps of the proof, but is an identity on fixnums.
 (def- control () -> Probe
@@ -1189,9 +1319,9 @@
 ;; missing ref file).
 (def- manifest-negative-controls ((repo str) (dir str) (ps (list Probe))) -> bool (!fs !exec !try)
   (and
-    (manifest-neg-case repo dir ps "swap-eq-mask-sign-mask"
-      "root-group|MlDsaNttExtracted|probed|eq-mask|wave-e-live-semantic-mutant|eq-mask\nroot-group|MlDsaNttExtracted|extracted-root-pending|tests/crypto/openssl_diff/diff_mldsa_openssl.aln|wave-a-root-pending-follow-on-mutant|mldsa-q,sign-mask,select-mask"
-      "root-group|MlDsaNttExtracted|probed|eq-mask|wave-e-live-semantic-mutant|sign-mask\nroot-group|MlDsaNttExtracted|extracted-root-pending|tests/crypto/openssl_diff/diff_mldsa_openssl.aln|wave-a-root-pending-follow-on-mutant|mldsa-q,eq-mask,select-mask"
+    (manifest-neg-case repo dir ps "swap-make-hint-mldsa-q"
+      "root-group|MlDsaNttExtracted|probed|make-hint|wave-f-live-semantic-mutant|make-hint\nroot-group|MlDsaNttExtracted|extracted-root-pending|tests/crypto/openssl_diff/diff_mldsa_openssl.aln|wave-a-root-pending-follow-on-mutant|mldsa-q,use-hint"
+      "root-group|MlDsaNttExtracted|probed|make-hint|wave-f-live-semantic-mutant|mldsa-q\nroot-group|MlDsaNttExtracted|extracted-root-pending|tests/crypto/openssl_diff/diff_mldsa_openssl.aln|wave-a-root-pending-follow-on-mutant|make-hint,use-hint"
       "probed symbol mismatch")
     (manifest-neg-case repo dir ps "root-as-out-of-scope"
       "export-group|lib/crypto_p256.aln|extracted-root-pending|P256Extracted:tests/run_pkg_test.aln:crypto|wave-a-exported-root-pending-follow-on-mutant|p256-fe-add,p256-fe-sub,"
@@ -1206,8 +1336,8 @@
       "export-group|lib/acr_quic_wire.aln|out-of-scope-non-extracted|tests/run_pkg_test.aln:crypto|pending|ranges-has"
       "exported probed helper not marked probed: lib/acr_quic_wire.aln|ranges-has")
     (manifest-neg-case repo dir ps "missing-ref-file"
-      "tests/crypto/openssl_diff/diff_mldsa_openssl.aln|wave-a-root-pending-follow-on-mutant|make-hint"
-      "tests/crypto/does_not_exist_r3.aln|wave-a-root-pending-follow-on-mutant|make-hint"
+      "tests/crypto/openssl_diff/diff_mldsa_openssl.aln|wave-a-root-pending-follow-on-mutant|mldsa-q,use-hint"
+      "tests/crypto/does_not_exist_r3.aln|wave-a-root-pending-follow-on-mutant|mldsa-q,use-hint"
       "missing manifest reference file")))
 
 ;; Import only regular Lean sources (plus reviewed coverage manifest), not stale build products.
@@ -1485,9 +1615,9 @@
 (def- valid-lean-stem? ((s str)) -> bool
   (and (fx> (len s) 0) (valid-lean-stem-loop? s 0)))
 
-;; Map an Alien probe ID (`-` and `?` allowed) to a raw Lean filename stem.
+;; Map an Alien probe ID (`-`, `?`, and `>` allowed) to a raw Lean filename stem.
 (def- raw-lean-id ((id str)) -> str
-  (s/replace-all (s/replace-all id "-" "_") "?" "_p"))
+  (s/replace-all (s/replace-all (s/replace-all id "-" "_") "?" "_p") ">" "_gt"))
 
 ;; Map an Alien probe ID to a validated ASCII [A-Za-z0-9_]+ Lean filename stem, failing closed on bad characters.
 (def- safe-lean-id ((id str)) -> str !try
@@ -1528,7 +1658,7 @@
 ;; A fresh snapshot must include exactly the reviewed set of output modules.
 (def- prepare ((dir str) (lean LeanRun) (base str) (mods (list str)) (probe-count i64)) -> bool (!io !fs !exec !actors !try)
   (let* ((deps (list "ChaChaGhashAesProofs" "Field25519Proofs" "MlKemProofs" "Poly1305Proofs" "Ed25519Proofs"))
-         (_ (require-ok (and (fx= (len mods) 14) (fx= probe-count 100)) "incomplete probe inventory"))
+         (_ (require-ok (and (fx= (len mods) 14) (fx= probe-count 120)) "incomplete probe inventory"))
          (_ (mapcar (lambda ((m str)) (clean dir m)) mods))
          (_ (check-jobs lean (list (job lean base base "AlienPrelude" "AlienPrelude" t)) nil))
          (_ (check-jobs lean (list (job lean base base "AlienTypedPrelude" "AlienTypedPrelude" t)) nil)))
