@@ -896,13 +896,14 @@
     (w4-copy-loop-fn "w4-copy-nogc" nil)
     (w4-copy-loop-fn "w4-ora-nogc" t)
     "(def- w4-xxh-loop ((b u8-vec) (i i64) (ok i64) (sacc (list str))) -> (pair i64 str)"
-    "  (if (fx>= i 16) (cons ok (string-join (reverse sacc) \":\"))"
-    "    (let* ((ln (vec-ref (vec 0 1 7 15 31 32 33 63 64 65 127 128 129 255 513 2053) i))"
-    "           (st (fxand i 7)) (en (fx+ st ln)) (sd (fx* i 97))"
-    "           (hlo (bytes-xxh64-low b st en sd))"
-    "           (h64 (bytes-xxh64 b st en sd))"
-    "           (lok (if (equal hlo (mod h64 4294967296)) ok 0)))"
-    "      (w4-xxh-loop b (fx+ i 1) lok (cons (cat (str h64) \"/\" (str hlo)) sacc)))))"
+    "  (let ((lens #(0 1 7 15 31 32 33 63 64 65 127 128 129 255 256 257 287 288 319 320 351 352 383 384 447 448 511 512 513 577 641 705 2053 2245)))"
+    "    (if (fx>= i (len lens)) (cons ok (string-join (reverse sacc) \":\"))"
+    "      (let* ((ln (vec-ref lens i))"
+    "             (st (fxand i 7)) (en (fx+ st ln)) (sd (fx* i 97))"
+    "             (hlo (bytes-xxh64-low b st en sd))"
+    "             (h64 (bytes-xxh64 b st en sd))"
+    "             (lok (if (equal hlo (mod h64 4294967296)) ok 0)))"
+    "        (w4-xxh-loop b (fx+ i 1) lok (cons (cat (str h64) \"/\" (str hlo)) sacc))))))"
     "(def main () -> i64 !io"
     "  (let* ((src (w4-init (u8-vec-make 2300 0) 0 2300))"
     "         ((dst !u8-vec) (w4-init (u8-vec-make 2300 0) 0 2300))"
@@ -1600,10 +1601,11 @@
                              (h2s (objd-fn (out-of dh2) "rt_w1x_xxh64_avx")) (hss (objd-fn (out-of dhs) "rt_w1x_xxh64_avx")))
                         (sum! (report (and (all-ok! dx2 dxs dh2 dhs) (fx> (len fx2) 0) (fx> (len fxs) 0)
                                            (fx> (cnt fx2 "movdqu") 0) (fx= (cnt fxs "movdqu") 0)
-                                           (fx>= (cnt h2s "vpmullq") 2) (fx>= (cnt h2s "vzeroupper") 1)
+                                           (fx>= (cnt h2s "vpmullq") 8) (fx>= (cnt h2s "vpmuludq") 2)
+                                           (fx>= (cnt h2s "vzeroupper") 2)
                                            (fx> (len hss) 0) (fx= (cnt hss "vpmullq") 0)
                                            (fx= (cnt hss "%zmm") 0) (fx= (cnt hss "%ymm") 0))
-                                      "W4 x86-64 native isel: w4_cp_worker emits vmovdqu + rt_w1x_xxh64_avx vpmullq/vzeroupper; -Os=0"
+                                      "W4 x86-64 native isel: vmovdqu + unrolled AVX-512 vpmullq and AVX2 vpmuludq; -Os=0"
                                       (cat "fx2=" (str (len fx2)) " h2=" (str (len h2s))))
                               (if (not has-a64)
                                 (progn (print "[SKIP] W4 AArch64 objdump check: objdump -i lacks aarch64 BFD") 0)
@@ -1671,7 +1673,7 @@
              (and (fx>= m64 0) (fx>= ulo 0) (fx= m64 ulo)))
            (w4-valid-xxh-pairs-p (cdr ps))))))
 
-;; Parse `W4=<cp_hash>,<cp_ok>,<cw_hash>,<cw_ok>,<xxh_ok>,<16x h64/hlo>` and require exact-copy, COW, low-hash, and 16 numeric pairs.
+;; Check the copy and COW markers plus all 34 full/low XXH64 pairs, spanning all remainder groups before and after a refill.
 (def- w4-valid-record-p ((raw str)) -> bool
   (let ((fs (s/split-str (first-line raw) ",")))
     (and (fx= (len fs) 6)
@@ -1682,7 +1684,7 @@
          (equal (nth 3 fs) "1")
          (equal (nth 4 fs) "1")
          (let ((ps (s/split-str (nth 5 fs) ":")))
-           (and (fx= (len ps) 16) (w4-valid-xxh-pairs-p ps))))))
+           (and (fx= (len ps) 34) (w4-valid-xxh-pairs-p ps))))))
 
 ;; Run Wave-4 x86-64 CPU-tier (`AVX-512 == AVX2 == scalar`), `-Os` AVX-shaking, PWF zero-call, and `alien-ir-verify` gates.
 (def- run-w4-gates ((work str) (alien str) (irv str)) -> i64 (!io !fs !fs-ro !exec)
@@ -1699,17 +1701,18 @@
            (r2s (run-main c2 we2 (list "env" "ALIEN_NO_AVX2=1" "ALIEN_NO_AVX512=1") nil))
            (rs (run-main cs wes nil nil))
            (rgc (run-main c2 we2 nil (list "--gc-size" "65536")))
-           (ok16 "1/1:2/2:3/3:4/4:5/5:6/6:7/7:8/8:9/9:10/10:11/11:12/12:13/13:14/14:15/15:4294967297/1\n")
+           (ok34 (cat "1/1:2/2:3/3:4/4:5/5:6/6:7/7:8/8:9/9:10/10:11/11:12/12:13/13:14/14:15/15:16/16:17/17:"
+                      "18/18:19/19:20/20:21/21:22/22:23/23:24/24:25/25:26/26:27/27:28/28:29/29:30/30:31/31:32/32:33/33:4294967297/1\n"))
            (f-par (report (and (all-ok! c1 c2 cs r1 r2 r2a r2s rs rgc)
                                (eq-all! (out-of r2) (out-of r1) (out-of r2a) (out-of r2s) (out-of rs) (out-of rgc))
                                (w4-valid-record-p (out-of r2))
-                               (w4-valid-record-p (cat "W4=123,1,456,1,1," ok16))
-                               (not (w4-valid-record-p (cat "W4=123,0,456,1,1," ok16)))
-                               (not (w4-valid-record-p (cat "W4=123,1,456,0,1," ok16)))
-                               (not (w4-valid-record-p (cat "W4=123,1,456,1,0," ok16)))
-                               (not (w4-valid-record-p "W4=123,1,456,1,1,:::::::::::::::\n"))
-                               (not (w4-valid-record-p "W4=123,1,456,1,1,10/9:2/2:3/3:4/4:5/5:6/6:7/7:8/8:9/9:10/10:11/11:12/12:13/13:14/14:15/15:16/16\n")))
-                          "W4: byte-exact oracle u8-vec-copy (gaps 0..300) & 16x 64b/low xxh64 (-O1==-O2[AVX512/AVX2/scalar]==-Os==GC64K)"
+                               (w4-valid-record-p (cat "W4=123,1,456,1,1," ok34))
+                               (not (w4-valid-record-p (cat "W4=123,0,456,1,1," ok34)))
+                               (not (w4-valid-record-p (cat "W4=123,1,456,0,1," ok34)))
+                               (not (w4-valid-record-p (cat "W4=123,1,456,1,0," ok34)))
+                               (not (w4-valid-record-p (cat "W4=123,1,456,1,1,10/9" (substring ok34 3 (len ok34)))))
+                               (not (w4-valid-record-p "W4=123,1,456,1,1,1/1:2/2\n")))
+                          "W4: byte-exact oracle u8-vec-copy (gaps 0..300) & 34x 64b/low xxh64 (-O1==-O2[AVX512/AVX2/scalar]==-Os==GC64K)"
                           (out-of r2)))
            (s-ng (if (ok? ca) (func-text (read-file wairl) "w4-copy-nogc__pwf") ""))
            (f-eff (report (and (fx> (len s-ng) 0) (fx= (cnt s-ng "rt_fbip_u8_vec_copy") 0)
