@@ -115,7 +115,7 @@ generated examples under `docs/rendered/` preserve source filenames). Historical
 - **[Design Archive Index (`docs/designs/`)](designs/README.md)**: Complete catalog of all point-in-time design specifications, versioned (`v2`/`v3`/`v4`) amendments, wave/phase plans, addenda, and audit snapshots organized by domain:
   - [`designs/os/`](designs/README.md#alienos-networking-storage-vault--wireless-docsdesignsos-30-docs),
     [`designs/ml/`](designs/README.md#alien-ml--gpu-docsdesignsml-23-docs),
-    [`designs/compiler/`](designs/README.md#compiler-backends-verification--tooling-docsdesignscompiler-33-docs),
+    [`designs/compiler/`](designs/README.md#compiler-backends-verification--tooling-docsdesignscompiler-34-docs),
     [`designs/media/`](designs/README.md#mobile-media--codecs-docsdesignsmedia-12-docs),
     [`designs/web/`](designs/README.md#alienweb-alienmvc-browser--opentelemetry-docsdesignsweb-8-docs),
     [`designs/touch/`](designs/README.md#alientouch--ui-docsdesignstouch-9-docs),
@@ -126,6 +126,9 @@ generated examples under `docs/rendered/` preserve source filenames). Historical
     [`designs/games/`](designs/README.md#aliengames-docsdesignsgames-1-docs)
 - **[Lean Proof Coupling (draft)](designs/compiler/lean-coupling-remediation-design.md)**:
   File decisions, production mutation gates, replacement tests and reporting rules.
+- **[Freestanding Windows x64 Typed Alien-S to COFF (draft)](designs/compiler/alien-s-windows-coff.md)**:
+  Win64 MS-ABI freestanding `.als` compilation to PE/COFF `.obj`, `.pdata`/`.xdata` SEH unwind, `.rdata` pointer tables,
+  MSVC/`clang-cl` headers, independent COFF verifier, and native `windows-latest` `link.exe` + `lld-link` CI gates.
 - **[Large Cold `-O2` & Self-Compile Speed, Phase 2 (approved)](designs/compiler/alien-large-compile-speed-p2-design.md)**:
   Six-lane design (leaf-pass gates and batched window-guard hoists, revision-tagged function contexts and
   fixnum dom-prop keys, an `-O1` x86-64 backend tier, flat AIR records and interned opcodes, IPA traversal
