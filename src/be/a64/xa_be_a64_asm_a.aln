@@ -743,7 +743,7 @@
       ((ldp-off ldp-post) (not (fx= (nth 3 ins) d)))
       (else (xa-be-a64-peep-not-reads-gpr-cold-p ins op d)))))
 
-;; Prove GPR `d` is dead before being read within `fuel` steps (overwritten, or caller-saved temp x12..x17 reaching bl/ret/tail-b).
+;; Prove GPR `d` is dead before being read within `fuel` steps (overwritten, x16/x17 reaching bl, or x12..x17 reaching ret/tail-b).
 (def xa-be-a64-peep-gpr-dead-in-p (xs d fuel)
   (let ((tmp-p (and (fx>= d 12) (fx<= d 17))))
     (cond
@@ -753,7 +753,8 @@
        (let* ((ins (car xs)) (op (car ins)))
          (cond
            ((xa-be-a64-peep-kills-gpr-p ins d) t)
-           ((and tmp-p (or (eq op 'bl) (eq op 'ret) (and (eq op 'b) (not (xa-be-x64-peep-local-lbl-p (nth 1 ins))))))
+           ((or (and (eq op 'bl) (or (fx= d 16) (fx= d 17)))
+                (and tmp-p (or (eq op 'ret) (and (eq op 'b) (not (xa-be-x64-peep-local-lbl-p (nth 1 ins)))))))
             t)
            ((xa-be-a64-peep-not-reads-gpr-p ins d) (xa-be-a64-peep-gpr-dead-in-p (cdr xs) d (fx- fuel 1)))
            (t nil)))))))

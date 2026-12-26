@@ -239,10 +239,11 @@
       (xa-be-a64-tce-fn-lbls (cdr xs)
         (if (and (eq (car ins) 'lbl) (stringp (cadr ins))) (put m (cadr ins) t) m)))))
 
-;; Conservatively verify that entry suffix `xs` cannot read incoming `x15` (bit 15 = 32768) or reach any non-local branch/call/syscall before defining `x15`.
-(def- xa-be-a64-tce-callee-x15-dead-loop (xs fn-lbls in-entry def15) -> bool
+;; Conservatively verify that entry suffix `xs` cannot read incoming `x15` (bit 15 = 32768), reach any non-local
+;; branch/call/syscall before defining `x15`, or fall through past a trailing label/non-terminator at end of IR.
+(def- xa-be-a64-tce-callee-x15-dead-loop (xs fn-lbls in-entry def15 prev-term) -> bool
   (if (null xs)
-    t
+    prev-term
     (let* ((ins (car xs))
            (op (car ins))
            (ud (xa-be-a64-peep-live-ud ins 255 0 nil))
@@ -258,14 +259,16 @@
            (u15 (or (not (fx= (fxand ud 32768) 0)) ext-cf-p))
            (d15 (and (not (eq op 'bl)) (not (eq op 'blr))
                      (not (fx= (fxand ud 17592186044416) 0))))
-           (cf-p (case op
-                   ((lbl b b-far bcond bcond-far cbz cbz-far cbnz cbnz-far tbz tbz-far tbnz tbnz-far bl blr br ret svc) t)
-                   (else nil))))
+           (term-p (case op ((b b-far br ret brk) t) (else nil)))
+           (cf-p (or term-p
+                     (case op
+                       ((lbl bcond bcond-far cbz cbz-far cbnz cbnz-far tbz tbz-far tbnz tbnz-far bl blr svc) t)
+                       (else nil)))))
       (cond
         ((and u15 (not def15)) nil)
         ((and in-entry d15 (not cf-p)) t)
-        (cf-p (xa-be-a64-tce-callee-x15-dead-loop (cdr xs) fn-lbls nil nil))
-        (t (xa-be-a64-tce-callee-x15-dead-loop (cdr xs) fn-lbls in-entry (or def15 d15)))))))
+        (cf-p (xa-be-a64-tce-callee-x15-dead-loop (cdr xs) fn-lbls nil nil term-p))
+        (t (xa-be-a64-tce-callee-x15-dead-loop (cdr xs) fn-lbls in-entry (or def15 d15) nil))))))
 
 ;; Split leading contiguous `(lbl ...)` prefix from the remaining instruction body in one linear pass.
 (def- xa-be-a64-tce-split-hdr (xs hdr-rev)
@@ -304,7 +307,7 @@
   (let* ((sp (xa-be-a64-tce-split-hdr ir nil))
          (hdr (car sp))
          (body (cdr sp))
-         (body-ok (and (pairp hdr) (xa-be-a64-tce-callee-x15-dead-loop body fn-lbls t nil))))
+         (body-ok (and (pairp hdr) (xa-be-a64-tce-callee-x15-dead-loop body fn-lbls t nil nil))))
     (xa-be-a64-tce-mark-body-bad body (xa-be-a64-tce-mark-hdr hdr body-ok skip-m m))))
 
 ;; Collect all non-local entry labels across `irs` into `!map` `m` (`'ok` iff verified `x15`-dead from entry and non-skipped, else `'bad`).
@@ -1240,6 +1243,53 @@
          (top-chunks (xa-be-a64-p3-asm-irs-chunks top-irs1 1 short-p))
          (code-chunks (cons pfx-chunk (xa-append-fast rt-chunks (xa-append-fast u-chunks (cons init-chunk top-chunks))))))
     (xa-dwarf-a64-link modf code-chunks rt-data udata nil)))
+
+;; True when AArch64 data form list `xs` defines string label `(lbl name)`.
+(def- xa-be-a64-p3-data-has-lbl-p (xs (name str)) -> bool
+  (cond
+    ((null xs) nil)
+    ((and (pairp (car xs)) (eq (car (car xs)) 'lbl) (equal (nth 1 (car xs)) name)) t)
+    (t (xa-be-a64-p3-data-has-lbl-p (cdr xs) name))))
+
+;; Scan `chunks` for raw-IR-tagged `-g` prefix/init chunks, returning `(list tag-cnt other-bytes ir-upper)`.
+(def- xa-be-a64-p3-dbg-scan-chunks (chunks (cnt i64) (ob i64) (up i64))
+  (if (null chunks)
+    (list cnt ob up)
+    (let* ((ch (car chunks))
+           (t4 (cdr (cdr (cdr (cdr ch))))))
+      (if (pairp t4)
+        (xa-be-a64-p3-dbg-scan-chunks (cdr chunks) (fx+ cnt 1) ob (xa-be-a64-p3-ir-code-upper (car t4) up))
+        (xa-be-a64-p3-dbg-scan-chunks (cdr chunks) cnt (fx+ ob (nth 0 ch)) up)))))
+
+;; Re-assemble raw-IR-tagged `-g` prefix/init chunks with short PC-relative encoding (`xa-be-a64-p3-stream-add-fn-ir-short`).
+(def- xa-be-a64-p3-dbg-rw-chunks (chunks acc)
+  (if (null chunks)
+    (reverse acc)
+    (let* ((ch (car chunks))
+           (t4 (cdr (cdr (cdr (cdr ch))))))
+      (xa-be-a64-p3-dbg-rw-chunks (cdr chunks)
+        (cons (if (pairp t4)
+                (xa-be-a64-stream-finish-chunk
+                  (xa-be-a64-p3-stream-add-fn-ir-short (car t4) 0 (xa-be-a64-stream-new 0 nil)))
+                ch)
+              acc)))))
+
+;; Align `-g` static ELF64 `.text` (`_start` / `xa_init_program`) with stripped `short-pfx-p` encoding under the exact
+;; `< 920000` non-JIT non-ACR preflight so `-g` emits byte-identical machine code and `_start` VA while keeping DWARF/symtab.
+(def xa-be-a64-p3-dbg-shorten-chunks (code-chunks rt-data user-data jit-note-p)
+  (if (or jit-note-p
+          (xa-be-a64-p3-data-has-lbl-p rt-data ".La_jsym_arch")
+          (xa-be-a64-p3-data-has-lbl-p user-data "acr_max_frame"))
+    code-chunks
+    (let ((sc (xa-be-a64-p3-dbg-scan-chunks code-chunks 0 0 2048)))
+      (if (and (fx> (nth 0 sc) 0)
+               (fx< (fx+ (nth 1 sc)
+                      (fx+ (nth 2 sc)
+                        (fx+ (xa-be-a64-p3-data-upper rt-data 0)
+                          (fx+ (xa-be-a64-p3-data-upper user-data 0) 131072))))
+                 920000))
+        (xa-be-a64-p3-dbg-rw-chunks code-chunks nil)
+        code-chunks))))
 ;; Collect negative 8-byte-aligned `[x29, #off]` offsets (`off <= -16`) written before any read in Case-B `pre`.
 ;; Bails conservatively (returns empty map) on any unaligned or `> -16` negative `x29` access or non-`ldur-x`/`ldp-off` `x29` load.
 (def- xa-be-a64-p3-ccsw-wr-offs (xs rd wr)
