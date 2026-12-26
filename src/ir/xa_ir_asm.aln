@@ -710,14 +710,17 @@
                  (t (xa-o2-build-fwd-loop (cdr xs) tbl cnt)))))))
         ((numberp op) (xa-o2-build-fwd-loop (cdr xs) tbl cnt)) (t 'xa-need-norm)))))
 ;; Chase up to hops entries in the O2 jump-threading table, collapsing jump chains and jmp-to-ret.
+;; Conditional jumps (`isjmp = nil`) never step from a local label to a non-local/external symbol.
 (def- xa-o2-resolve-lbl (lbl ftbl hops isjmp)
   (if (fx<= hops 0) (cons 1 lbl)
     (let ((ent (xa-lbl-get-val lbl ftbl)))
       (cond
         ((null ent) (cons 1 lbl)) ((fx= (car ent) 2) (if isjmp (cons 2 t) (cons 1 lbl)))
         (t
-         (let ((dst (cdr ent))) (if (equal dst lbl) (cons 1 lbl) (xa-o2-resolve-lbl dst ftbl (fx- hops 1) isjmp))))))))
-;; Rewrite jmp/jcc targets through the O2 jump-threading table (converting jmp-to-ret into ret).
+         (let ((dst (cdr ent)))
+           (if (or (equal dst lbl) (and (not isjmp) (xa-stream-local-lbl-p lbl) (not (xa-stream-local-lbl-p dst))))
+             (cons 1 lbl) (xa-o2-resolve-lbl dst ftbl (fx- hops 1) isjmp))))))))
+;; Rewrite jmp/jcc targets via the O2 jump-threading table (jmp-to-ret -> ret, never local jcc -> external).
 (def- xa-o2-thread-inst (ins ftbl)
   (if (null ftbl) ins
     (let ((op (car ins)))
@@ -726,8 +729,9 @@
          (let* ((lbl (nth 1 ins)) (res (xa-o2-resolve-lbl lbl ftbl 4 t)))
            (cond ((fx= (car res) 2) (list 21)) ((not (equal (cdr res) lbl)) (list 7 (cdr res))) (t ins))))
         ((or (fx= op 5) (fx= op 6))
-         (let* ((lbl (nth 2 ins)) (res (xa-o2-resolve-lbl lbl ftbl 4 nil)))
-           (if (not (equal (cdr res) lbl)) (list 5 (nth 1 ins) (cdr res)) ins)))
+         (let* ((lbl (nth 2 ins)) (fin (cdr (xa-o2-resolve-lbl lbl ftbl 4 nil))))
+           (if (and (not (equal fin lbl)) (or (xa-stream-local-lbl-p fin) (not (xa-stream-local-lbl-p lbl))))
+             (list 5 (nth 1 ins) fin) ins)))
         (t ins)))))
 ;; Register-only instruction (no store, call, branch, label or implicit register) that a stack-slot reload may be
 ;; forwarded across: returns its destination register, -1 if it writes only flags, or nil if it is not such an op.

@@ -913,17 +913,6 @@
       (let ((res (xa-be-x64-p3-imm-gs-scan r imm out out-lives 2 nil lbl-to-bid live-in-m call-arity-m ret-mask)))
         (if (null res) nil (list rem (nth 0 res) (nth 1 res) (nth 2 res)))))))
 
-;; Fold `(35|36 r k)` (`shr`/`sar`) + `(34 r k)` (`shl`) for `1 <= k <= 31` into `(31 r -(1<<k))` when RFLAGS is dead.
-(def xa-be-x64-p3-fold-shift-mask (ins rem o0 (l0 i64) out out-lives lbl-to-bid live-in-m call-arity-m (ret-mask i64))
-  (let ((r (nth 1 ins)) (k (nth 2 ins)))
-    (if (and (fx= (car o0) 34) (fx= (nth 1 o0) r) (not (fx= r 4)) (not (fx= r 5))
-             (numberp k) (not (f64p k)) (fx>= k 1) (fx<= k 31)
-             (equal (nth 2 o0) k) (fx= (fxand l0 65536) 0))
-      (let* ((nm (list 31 r (fx- 0 (fxshl 1 k))))
-             (nl (xa-be-x64-lv-step nm l0 lbl-to-bid live-in-m call-arity-m ret-mask)))
-        (list rem nl (cons nm (cdr out)) (cons l0 (cdr out-lives))))
-      nil)))
-
 ;; True when straight-line gap op `x` writes neither `s` nor `rbp` (5) and cannot alias `[rbp+off .. rbp+off+7]`.
 (def- xa-be-x64-p3-stk-gap-ok-p (x (off i64) (s i64)) -> bool
   (let ((op (car x)))
@@ -959,14 +948,90 @@
            lbl-to-bid live-in-m call-arity-m ret-mask))
         (t nil)))))
 
-;; Forward intra-block `[rbp+off]` (`off < 0`) store-to-load & dup-load reloads inside `liveness-opt-r3` (-O1 & -O2).
-(def xa-be-x64-p3-fold-stk-fwd (ins rem o0 (l0 i64) out out-lives safe-slot-min lbl-to-bid live-in-m call-arity-m (ret-mask i64))
+;; Raise `smin` above `tmp-hi` (`max(smin, tmp-hi + 1)`) so `-O2` `fwd-slot-loads` never caches scratch slots `<= tmp-hi`.
+(def xa-be-x64-p3-fsl-min ((smin i64) tmp-hi) -> i64
+  (if (and (not (null tmp-hi)) (fx> (fx+ tmp-hi 1) smin)) (fx+ tmp-hi 1) smin))
+
+;; True when `[rbp+off]` (`off < 0`, 8B-aligned, `>= safe-slot-min`, `> tmp-hi`) is eligible for
+;; intra-block stack forwarding or spill-cache retargeting (`is-st` enforces `stk11`/`'nostk` on `s == 11`).
+(def xa-be-x64-p3-stk-slot-ok-p (off (s i64) is-st pfx safe-slot-min stk-cfg) -> bool
+  (let ((tmp-hi (if (pairp stk-cfg) (car stk-cfg) nil))
+        (stk-allow (if (pairp stk-cfg) (cdr stk-cfg) 0)))
+    (and (numberp off) (not (f64p off)) (fx< off 0) (fx= (fxand off 7) 0)
+         (not (fx= s 4)) (not (fx= s 5))
+         (or (null safe-slot-min) (fx>= off safe-slot-min))
+         (or (null tmp-hi) (fx> off tmp-hi))
+         (not (and is-st (fx= s 11)
+                   (or (eq stk-allow 'nostk)
+                       (and (xa-be-x64-peep-stk-r11-p pfx 5)
+                            (not (and (numberp stk-allow) (fx= off stk-allow))))))))))
+
+;; Bind every local label in `run` to `tgt` in map `m` (skipping self-loops `L == tgt`).
+(def- xa-be-x64-p3-bind-lbls (run tgt m)
+  (if (null run) m
+    (let ((l (car run)))
+      (xa-be-x64-p3-bind-lbls (cdr run) tgt (if (equal l tgt) m (put m l tgt))))))
+
+;; Bind every local label in `run` to `tgt` in `loc-m` and prepend new keys to `loc-ks` (skipping self-loops).
+(def- xa-be-x64-p3-bind-loc (run tgt loc-m loc-ks)
+  (if (null run) (cons loc-m loc-ks)
+    (let ((l (car run)))
+      (if (equal l tgt)
+        (xa-be-x64-p3-bind-loc (cdr run) tgt loc-m loc-ks)
+        (xa-be-x64-p3-bind-loc (cdr run) tgt (put loc-m l tgt) (if (has loc-m l) loc-ks (cons l loc-ks)))))))
+
+;; Chase local trampoline `cur` up to `hops` steps through `loc-m` to find an external tail target in `ext-m`.
+(def- xa-be-x64-p3-ext-tail-chase (cur ext-m loc-m (hops i64))
+  (cond
+    ((has ext-m cur) (get ext-m cur))
+    ((and (fx> hops 0) (has loc-m cur))
+     (let ((nxt (get loc-m cur)))
+       (if (equal nxt cur) nil (xa-be-x64-p3-ext-tail-chase nxt ext-m loc-m (fx- hops 1)))))
+    (t nil)))
+
+;; Resolve all local-trampoline labels in `keys` (<= 4 hops against unmodified `ext-m`) into `out-m`.
+(def- xa-be-x64-p3-ext-tail-tramp (keys ext-m loc-m out-m)
+  (if (null keys) out-m
+    (let* ((l (car keys))
+           (ext (if (has ext-m l) nil (xa-be-x64-p3-ext-tail-chase l ext-m loc-m 4))))
+      (xa-be-x64-p3-ext-tail-tramp (cdr keys) ext-m loc-m (if (null ext) out-m (put out-m l ext))))))
+
+;; Single linear O(N) scan collecting stacked `(0 L1) (0 L2) ...` runs landing on bare `(7|8 ext)` or local `(7|8 loc)`.
+(def- xa-be-x64-p3-ext-tail-scan (xs run ext-m loc-m loc-ks)
+  (if (null xs)
+    (if (or (null loc-ks) (fx= (map-len ext-m) 0))
+      ext-m
+      (xa-be-x64-p3-ext-tail-tramp loc-ks ext-m loc-m ext-m))
+    (let* ((ins (car xs)) (op (car ins)))
+      (cond
+        ((fx= op 0)
+         (let ((l (nth 1 ins)))
+           (xa-be-x64-p3-ext-tail-scan (cdr xs) (if (xa-be-x64-peep-local-lbl-p l) (cons l run) run) ext-m loc-m loc-ks)))
+        ((null run) (xa-be-x64-p3-ext-tail-scan (cdr xs) nil ext-m loc-m loc-ks))
+        ((or (fx= op 7) (fx= op 8))
+         (let ((tgt (nth 1 ins)))
+           (cond
+             ((xa-be-x64-peep-local-lbl-p tgt)
+              (let ((loc2 (xa-be-x64-p3-bind-loc run tgt loc-m loc-ks)))
+                (xa-be-x64-p3-ext-tail-scan (cdr xs) nil ext-m (car loc2) (cdr loc2))))
+             ((and (not (equal tgt "rt_tail_guard")) (not (equal tgt "rt_tail_guard_chk")))
+              (xa-be-x64-p3-ext-tail-scan (cdr xs) nil (xa-be-x64-p3-bind-lbls run tgt ext-m) loc-m loc-ks))
+             (t (xa-be-x64-p3-ext-tail-scan (cdr xs) nil ext-m loc-m loc-ks)))))
+        (t (xa-be-x64-p3-ext-tail-scan (cdr xs) nil ext-m loc-m loc-ks))))))
+
+;; Collect local labels (including stacked aliases and <=4-hop local trampolines) landing on bare `(7|8 ext)`.
+(def xa-be-x64-p3-ext-tail-lbls (xs m)
+  (xa-be-x64-p3-ext-tail-scan xs nil m (map) nil))
+
+;; Forward intra-block `[rbp+off]` (`off < 0`, 8B-aligned, `> tmp-hi`, respecting `safe-slot-min` and `stk11`)
+;; store-to-load & dup-load reloads inside `liveness-opt-r3-ex` (-O1 & -O2).
+(def xa-be-x64-p3-fold-stk-fwd (ins rem o0 (l0 i64) out out-lives safe-slot-min stk-cfg lbl-to-bid live-in-m call-arity-m (ret-mask i64))
   (let* ((op (car ins))
          (is-st (fx= op 3))
          (base (if is-st (nth 1 ins) (nth 2 ins)))
          (off (if is-st (nth 2 ins) (nth 3 ins)))
          (s (if is-st (nth 3 ins) (nth 1 ins))))
-    (if (or (not (fx= base 5)) (not (numberp off)) (f64p off) (fx>= off 0) (fx= s 4) (fx= s 5))
+    (if (or (not (fx= base 5)) (not (xa-be-x64-p3-stk-slot-ok-p off s is-st rem safe-slot-min stk-cfg)))
       nil
       (let ((o0-op (car o0)))
         (cond
@@ -979,7 +1044,7 @@
            (let* ((nc (list 22 (nth 1 o0) s))
                   (lc (xa-be-x64-lv-step nc l0 lbl-to-bid live-in-m call-arity-m ret-mask)))
              (list (cons ins rem) lc (cons nc (cdr out)) (cons l0 (cdr out-lives)))))
-          ((and is-st (not (null safe-slot-min)) (fx>= off safe-slot-min) (fx= (fxand off 7) 0))
+          ((and is-st (not (null safe-slot-min)))
            (let ((res (xa-be-x64-p3-stk-gap-scan off s out out-lives 3 nil
                         lbl-to-bid live-in-m call-arity-m ret-mask)))
              (if (null res) nil (list (cons ins rem) (nth 0 res) (nth 1 res) (nth 2 res)))))
@@ -1226,12 +1291,12 @@
           (if (car r3) (cdr r3) ir1))))))
 
 ;; Re-run exact-liveness folds once after `fwd-slot-loads` only when at least one reload was forwarded.
-(def xa-be-x64-p3-post-fsl (ir-before ir-after ref0 cold-first call-arity-m safe-slot-min mv-ret-p counted-p)
+(def xa-be-x64-p3-post-fsl (ir-before ir-after ref0 cold-first call-arity-m safe-slot-min mv-ret-p counted-p tmp-hi stk-allow)
   (if (or (xa-be-x64-p3-ir-same-p ir-before ir-after) (xa-be-x64-p3-has-wide-p ir-after))
     ir-after
     (let* ((ref (xa-be-x64-collect-ref-lbls ir-after
                   (if (fx= (map-len ref0) 0) (map) (xa-air-copy-to-umap (map-keys ref0) ref0 (map)))))
-           (p2 (xa-be-x64-liveness-opt-r3 ir-after ref cold-first call-arity-m safe-slot-min mv-ret-p)))
+           (p2 (xa-be-x64-liveness-opt-r3-ex ir-after ref cold-first call-arity-m safe-slot-min mv-ret-p tmp-hi stk-allow)))
       (xa-be-x64-post-lv-br-clean p2 ref0 cold-first counted-p))))
 
 ;;; ============================================================================
