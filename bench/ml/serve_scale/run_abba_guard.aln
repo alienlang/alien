@@ -1,0 +1,529 @@
+;;; bench/ml/serve_scale/run_abba_guard.aln -- Filesystem preflight, plain atomic
+;;; publication, and process groups for bench/ml/serve_scale/run_abba.aln.
+;;;
+;;; The benchmark needs very little here. An engine runs in its own session and stops
+;;; with TERM and then KILL, which is what the Python runner did, and a report is written
+;;; to a temporary beside its destination before a rename puts it in place.
+
+(module run_abba_guard
+  (import run_abba_core :as core)
+  (import acr_net :as net)
+  (import result :as res)
+  (import result_io :as rio)
+  (import sh :as sh)
+  (import fs_safe :as fss)
+  (export StrList
+          reg-mode? dir-mode? errno-str clean-err now-ns sleep-ms
+          read-or-empty write-all-fd pread-checked
+          SysTools make-systools systools-env-bin systools-setsid-bin systools-kill-bin systools-sh-bin
+          exe-file? resolve-sys-tools resolve-prog canonicalize-abs-path scratch-base
+          resolved-output preflight-output preflight-model-dir
+          ensure-dir-fd ensure-parent-fd make-run-dir publish-atomic-0644 publish-pair-0644
+          proc-get proc-alive? arm-signals! check-signal!
+          EngineProc engineproc-proc
+          run-command truncate-log! spawn-engine! stop-engine!)
+
+  (type StrList (list str))
+
+  ;; ---- Mode, Errno, Clock & Basic Helpers ----
+
+  ;; True for S_IFREG in st_mode.
+  (def reg-mode? ((m i64)) -> bool (fx= (fxand m 61440) 32768))
+
+  ;; True for S_IFDIR in st_mode.
+  (def dir-mode? ((m i64)) -> bool (fx= (fxand m 61440) 16384))
+
+  ;; Format negative syscall return as "errno N".
+  (def errno-str ((r i64)) -> str (cat "errno " (str (fx- 0 r))))
+
+  ;; Trim trailing '\n' bytes from error text.
+  (def- trim-nl-end ((s str) (n i64)) -> i64
+    (if (and (fx> n 0) (fx= (byte s (fx- n 1)) 10)) (trim-nl-end s (fx- n 1)) n))
+
+  ;; Strip trailing '\n' bytes from error string.
+  (def clean-err ((s str)) -> str (sub s 0 (trim-nl-end s (len s))))
+
+  ;; Monotonic clock in nanoseconds.
+  (def now-ns () -> i64 !io (sys-time-ns))
+
+  ;; Monotonic sleep for ms milliseconds without spawning subprocesses.
+  (def sleep-ms ((ms i64)) -> bool (!io !actors)
+    (if (fx<= ms 0) t (progn (recv-timeout ms) t)))
+
+  ;; Write all bytes of text to fd looping on short writes; returns t iff every byte was written.
+  (def write-all-fd ((fd i64) (text str) (off i64)) -> bool (!io !fs)
+    (if (fx>= off (len text))
+      t
+      (let ((w (sys-fd-write-bytes fd text off (fx- (len text) off))))
+        (and (fx> w 0) (write-all-fd fd text (fx+ off w))))))
+
+  ;; Read file content or "" (processes can exit while scanning /proc).
+  (def read-or-empty ((path str)) -> str (!fs-ro !try)
+    (match (rio/try-result (lambda () -> str (read-file path)))
+      ((res/Ok s) s)
+      ((res/Err _e) "")))
+
+  ;; Checked fd-pread returning Result str str (catches both negative -errno returns and runtime exceptions).
+  (def pread-checked ((fd i64) (cnt i64) (off i64)) -> (res/Result str str) (!fs-ro !try)
+    (match (rio/try-result
+             (lambda () -> (res/Result str str)
+               (let ((got (fd-pread fd cnt off)))
+                 (cond
+                   ((stringp got) (res/Ok got))
+                   ((fixnump got) (res/Err (errno-str got)))
+                   (t (res/Err "non-string pread"))))))
+      ((res/Err e) (res/Err e))
+      ((res/Ok inner) inner)))
+
+  ;; ---- Absolute /usr/bin:/bin System Tool Resolution ----
+
+  ;; Resolved absolute system tools (never taken from untrusted caller PATH).
+  (struct SysTools
+    (env-bin str)
+    (setsid-bin str)
+    (kill-bin (? str))
+    (sh-bin str)
+    (tmpdir str))
+
+  ;; True when path is an executable file reachable without following invalid targets.
+  (def exe-file? ((path str)) -> bool (!fs-ro !try)
+    (match (rio/try-result (lambda () -> bool (and (sh/file-p path) (sys-eaccess-x path))))
+      ((res/Ok ok) ok)
+      ((res/Err _e) nil)))
+
+  ;; Resolve name strictly in /usr/bin then /bin.
+  (def- find-sys-bin ((name str)) -> (? str) (!fs-ro !try)
+    (let ((u (cat "/usr/bin/" name)))
+      (if (exe-file? u)
+        u
+        (let ((b (cat "/bin/" name)))
+          (if (exe-file? b) b nil)))))
+
+  ;; Resolve absolute system supervision tools from /usr/bin:/bin.
+  (def resolve-sys-tools ((tmpdir str)) -> SysTools (!fs-ro !try)
+    (let ((eb (find-sys-bin "env"))
+          (sb (find-sys-bin "setsid"))
+          (kb (find-sys-bin "kill")))
+      (cond
+        ((null eb) (error "ERROR: required /usr/bin/env not found"))
+        ((null sb) (error "ERROR: required setsid not found in /usr/bin or /bin"))
+        ((not (exe-file? "/bin/sh")) (error "ERROR: required /bin/sh not found"))
+        (t (make-systools eb sb kb "/bin/sh" tmpdir)))))
+
+  ;; Find executable name on caller PATH (skipping empty entries; explicit paths verified directly).
+  (def- on-path-loop ((name str) (path str) (i i64)) -> (? str) (!fs-ro !try)
+    (if (fx>= i (len path))
+      nil
+      (let* ((col (bytes-find-byte path i 58))
+             (end (if (fx< col 0) (len path) col))
+             (dir (sub path i end))
+             (cand
+               (cond
+                 ((equal dir "") "")
+                 ((equal dir "/") (cat "/" name))
+                 (t (cat dir "/" name)))))
+        (if (and (not (equal cand "")) (exe-file? cand))
+          cand
+          (on-path-loop name path (fx+ end 1))))))
+
+  ;; Resolve an executable spec (explicit path or name on caller PATH).
+  (def resolve-prog ((spec str) (path str)) -> (? str) (!fs-ro !try)
+    (cond
+      ((equal spec "") nil)
+      ((fx>= (bytes-find-byte spec 0 47) 0) (if (exe-file? spec) spec nil))
+      (t (on-path-loop spec path 0))))
+
+  ;; Resolve symlinks to an absolute path through lib/fs_safe, keeping the
+  ;; original spelling when it can't verify a component.
+  (def canonicalize-abs-path ((path str)) -> str (!fs-ro !try)
+    (let ((r (fss/realpath-m path)))
+      (if (car r) (cdr r) path)))
+
+  ;; Choose scratch parent from TMPDIR (fallback /tmp) without touching cwd.
+  (def scratch-base ((tmpdir str)) -> str
+    (let ((t1 (core/trim-ascii tmpdir)))
+      (if (or (equal t1 "") (not (null (core/validate-path t1)))) "/tmp" t1)))
+
+  ;; ---- Path Preflight ----
+
+  ;; True when leaf in dir is absent or an existing regular non-symlink file.
+  (def- check-dest-leaf ((dir i64) (leaf str)) -> (? str) !fs-ro
+    (let ((st (fd-fstatat dir leaf 1)))
+      (cond
+        ((and (vecp st) (reg-mode? (at st 3))) nil)
+        ((vecp st) "not a regular file")
+        ((equal st -2) nil)
+        (t (errno-str st)))))
+
+  ;; Resolve an output path without creating anything, since a colliding log
+  ;; directory shouldn't exist just because it was checked. Relative and symlinked
+  ;; spellings of one file compare equal this way.
+  (def resolved-output ((path str) (is-file? bool)) -> str (!fs-ro !try)
+    (let ((err (core/validate-path path)))
+      (if (not (null err)) (error (cat "ERROR: invalid path " path ": " err)))
+      (let* ((dir (if is-file? (core/path-dirname path) path))
+             (real (canonicalize-abs-path dir)))
+        (if is-file?
+          (cat (if (equal real "/") "" real) "/" (core/path-basename path))
+          real))))
+
+  ;; Create an output's directory and confirm it accepts a new file, with a file
+  ;; destination that's new or regular. An unwritable directory fails here rather
+  ;; than after a finished run.
+  (def preflight-output ((path str) (is-file? bool)) -> bool (!fs !fs-ro !try)
+    (let ((err (core/validate-path path)))
+      (if (not (null err)) (error (cat "ERROR: invalid path " path ": " err)))
+      (let ((dir (if is-file? (core/path-dirname path) path)))
+        (if (not (sh/mkdir-p dir))
+          (error (cat "ERROR: cannot create output directory " dir)))
+        (let ((fd (fd-open dir 512 0)))
+          (if (fx< fd 0)
+            (error (cat "ERROR: cannot open directory for " path " (" (errno-str fd) ")")))
+          (unwind-protect
+            (progn
+              (let* ((probe (cat ".run_abba_preflight." (sh/rand-hex 12)))
+                     (pfd (fd-openat fd probe 78 384)))
+                (if (fx< pfd 0)
+                  (error (cat "ERROR: output directory for " path
+                              " is not writable (" (errno-str pfd) ")")))
+                (fd-close pfd)
+                (fd-unlinkat fd probe 0))
+              (if is-file?
+                (let ((derr (check-dest-leaf fd (core/path-basename path))))
+                  (if (not (null derr))
+                    (error (cat "ERROR: cannot write " path " (" derr
+                                "): target must be a new or regular file")))))
+              t)
+            (fd-close fd))))))
+
+  ;; Check the model directory and its tokenizer, allowing symlinks and trailing slashes.
+  (def preflight-model-dir ((model-dir str)) -> bool (!fs !fs-ro)
+    (match (core/validate-model-path model-dir)
+      ((res/Err e) (error (cat "ERROR: invalid --model path " model-dir ": " e)))
+      ((res/Ok norm)
+       (let ((mfd (fd-open norm 512 0)))
+         (if (fx< mfd 0)
+           (error (cat "ERROR: cannot open model directory " norm " (" (errno-str mfd) ")"))
+           (unwind-protect
+             (let ((tfd (fd-openat mfd "tokenizer.json" 0 0)))
+               (if (fx< tfd 0)
+                 (error (cat "ERROR: cannot open tokenizer.json in " norm " (" (errno-str tfd) ")"))
+                 (unwind-protect
+                   (let ((st (fd-fstat tfd)))
+                     (if (and (vecp st) (reg-mode? (at st 3)))
+                       t
+                       (error (cat "ERROR: tokenizer.json in " norm " is not a regular file"))))
+                   (fd-close tfd))))
+             (fd-close mfd)))))))
+
+  ;; Create a directory chain and open it.
+  (def ensure-dir-fd ((dir-path str)) -> i64 !fs
+    (if (sh/mkdir-p dir-path) (fd-open dir-path 512 0) -13))
+
+  ;; Create a file's parent chain and open the parent.
+  (def ensure-parent-fd ((file-path str)) -> i64 !fs
+    (ensure-dir-fd (core/path-dirname file-path)))
+
+  ;; Create this run's own driver-output directory. mkdir only succeeds for a name
+  ;; nobody has used, so no file inside can come from another run.
+  (def make-run-dir ((log-dir str)) -> str !fs
+    (let* ((leaf (cat "run-" (sh/rand-hex 12)))
+           (path (cat log-dir "/" leaf))
+           (fd (fd-open log-dir 512 0)))
+      (if (fx< fd 0)
+        (error (cat "ERROR: cannot open log directory " log-dir " (" (errno-str fd) ")")))
+      (unwind-protect
+        (let ((rc (fd-mkdirat fd leaf 493)))
+          (if (fx= rc 0)
+            path
+            (error (cat "ERROR: cannot create run directory " path " (" (errno-str rc) ")"))))
+        (fd-close fd))))
+
+  ;; Write data to open fd at offset off in bounded <= 65536 B chunks. Returns error string or nil.
+  (def- pwrite-chunks ((fd i64) (data str) (off i64) (n i64)) -> (? str) !fs
+    (if (fx>= off n)
+      nil
+      (let* ((rem (fx- n off))
+             (take (if (fx> rem 65536) 65536 rem))
+             (slice (if (and (fx= off 0) (fx= take n)) data (sub data off (fx+ off take))))
+             (w (fd-pwrite fd slice off)))
+        (cond
+          ((fx< w 0) (errno-str w))
+          ((fx= w 0) "incomplete write (0 bytes)")
+          (t (pwrite-chunks fd data (fx+ off w) n))))))
+
+  ;; Enforce exact mode want-mode on open regular descriptor fd via kernel fchmod on /proc/self/fd/<fd>
+  ;; (zero path lookup, zero symlink TOCTOU, immune to umask 077). Returns error string or nil.
+  (def ensure-fd-mode ((fd i64) (want-mode i64)) -> (? str) (!fs !fs-ro !try)
+    (let ((st0 (fd-fstat fd)))
+      (cond
+        ((not (vecp st0)) "cannot stat staged file")
+        ((fx= (fxand (at st0 3) 4095) want-mode) nil)
+        (t
+         (rio/try-result (lambda () -> bool (bytes-write-file "" (cat "/proc/self/fd/" (str fd)) want-mode)))
+         (let ((st1 (fd-fstat fd)))
+           (if (and (vecp st1) (fx= (fxand (at st1 3) 4095) want-mode))
+             nil
+             (cat "failed to enforce exact mode on staged file")))))))
+
+  ;; ---- Atomic Publication ----
+
+  ;; One staged temporary beside its destination. The directory fd stays open until
+  ;; the caller commits or removes it.
+  (struct Staged
+    (dir i64)
+    (tmp str)
+    (leaf str)
+    (path str))
+
+  ;; Write and fsync a temporary in the destination directory.
+  (def- stage-file ((path str) (data str)) -> Staged (!fs !fs-ro !try)
+    (let ((perr (core/validate-path path)))
+      (if (not (null perr)) (error (cat "ERROR: invalid path " path ": " perr)))
+      (let ((dir (ensure-parent-fd path))
+            (leaf (core/path-basename path))
+            (tmp (cat ".run_abba_tmp." (sh/rand-hex 12))))
+        (if (fx< dir 0)
+          (error (cat "ERROR: cannot open/create directory for " path " (" (errno-str dir) ")")))
+        (let ((derr (check-dest-leaf dir leaf)))
+          (if (not (null derr))
+            (progn
+              (fd-close dir)
+              (error (cat "ERROR: cannot write " path " (" derr "): target must be a new or regular file")))))
+        (let ((fd (fd-openat dir tmp 78 420)))
+          (if (fx< fd 0)
+            (progn
+              (fd-close dir)
+              (error (cat "ERROR: cannot create temporary for " path " (" (errno-str fd) ")"))))
+          (let ((cause (unwind-protect
+                         (or (ensure-fd-mode fd 420)
+                             (pwrite-chunks fd data 0 (len data))
+                             (let ((rc (fd-fsync fd)))
+                               (if (fx< rc 0) (cat "fsync failed (" (errno-str rc) ")") nil)))
+                         (fd-close fd))))
+            (if (not (null cause))
+              (progn
+                (fd-unlinkat dir tmp 0)
+                (fd-close dir)
+                (error (cat "ERROR: cannot publish " path " (" cause ")"))))
+            (make-staged dir tmp leaf path))))))
+
+  ;; Rename a staged file into place. The caller owns the directory fd.
+  (def- commit-staged! ((st Staged)) -> bool !fs
+    (let ((rc (fd-renameat2 (staged-dir st) (staged-tmp st) (staged-dir st) (staged-leaf st) 0)))
+      (if (fx< rc 0)
+        (error (cat "ERROR: cannot publish " (staged-path st) " (" (errno-str rc) ")")))
+      (fd-fsync (staged-dir st))
+      t))
+
+  ;; Publish one file through a temporary, an fsync, and a plain rename.
+  (def publish-atomic-0644 ((path str) (data str)) -> bool (!io !fs !fs-ro !try)
+    (let ((st (stage-file path data)))
+      (unwind-protect
+        (progn (check-signal!) (commit-staged! st))
+        (progn (fd-unlinkat (staged-dir st) (staged-tmp st) 0) (fd-close (staged-dir st))))))
+
+  ;; Stage both report files, then check for a signal before the first rename. After
+  ;; that commit point the pair isn't atomic, and a signal won't undo the JSON.
+  (def publish-pair-0644 ((p1 str) (d1 str) (p2 str) (d2 str)) -> bool (!io !fs !fs-ro !try)
+    (let ((a (stage-file p1 d1)))
+      (unwind-protect
+        (let ((b (stage-file p2 d2)))
+          (unwind-protect
+            (progn (check-signal!) (commit-staged! a) (commit-staged! b))
+            (progn (fd-unlinkat (staged-dir b) (staged-tmp b) 0) (fd-close (staged-dir b)))))
+        (progn (fd-unlinkat (staged-dir a) (staged-tmp a) 0) (fd-close (staged-dir a))))))
+
+  ;; ---- Processes ----
+
+  ;; One child in its own session, so its pid is also its process group id.
+  (struct Child
+    (handle i64)
+    (proc core/ProcStat))
+
+  ;; Current ProcStat of pid from /proc/<pid>/stat, or nil if it exited.
+  (def proc-get ((pid i64)) -> (? core/ProcStat) (!fs-ro !try)
+    (core/parse-proc-stat (read-or-empty (cat "/proc/" (str pid) "/stat"))))
+
+  ;; True while the same process instance is alive, which excludes zombies and pid reuse.
+  (def proc-alive? ((p core/ProcStat)) -> bool (!fs-ro !try)
+    (let ((now (proc-get (core/procstat-pid p))))
+      (and (not (null now))
+           (= (core/procstat-start now) (core/procstat-start p))
+           (not (core/proc-dead? now)))))
+
+  ;; Collect SIGINT and SIGTERM so cleanup can run before the runner exits.
+  (def arm-signals! () -> bool !io (net/acr-signal-arm))
+
+  ;; Raise a marked error when a signal is pending. Callers check this in their wait
+  ;; loops, while teardown itself runs to completion.
+  (def check-signal! () -> bool !io
+    (let ((sig (net/acr-signal-wait 0)))
+      (if (null sig) t (error (cat "__ABBA_SIGNAL__" (str sig))))))
+
+  ;; Signal a whole process group, ignoring groups that have already gone.
+  (def- signal-group! ((tools SysTools) (sig str) (pid i64)) -> bool !exec
+    (let ((kb (systools-kill-bin tools)))
+      (fx= (car (sys-exec (if (null kb)
+                            (list (systools-sh-bin tools) "-c" "kill -s \"$1\" -- \"-$2\" 2>/dev/null" "_" sig (str pid))
+                            (list kb "-s" sig "--" (cat "-" (str pid))))
+                          ""))
+           0)))
+
+  ;; Stop anything a leader left in its group. The leader is already reaped, so a group
+  ;; that still answers signal 0 has real members in it.
+  (def- drain-group! ((tools SysTools) (pid i64) (rem-ms i64)) -> bool (!io !exec !actors)
+    (cond
+      ((not (signal-group! tools "0" pid)) t)
+      ((fx<= rem-ms 0) (signal-group! tools "KILL" pid))
+      (t (sleep-ms 20) (drain-group! tools pid (fx- rem-ms 20)))))
+
+  ;; Wait up to rem-ms for a process to stop being alive.
+  (def- wait-proc-gone ((p core/ProcStat) (rem-ms i64)) -> bool (!io !fs-ro !try !actors)
+    (cond
+      ((not (proc-alive? p)) t)
+      ((fx<= rem-ms 0) nil)
+      (t (sleep-ms 20) (wait-proc-gone p (fx- rem-ms 20)))))
+
+  ;; Flatten environment overrides into KEY=VALUE arguments for env.
+  (def- env-kv-args ((env core/EnvList) (acc StrList)) -> StrList
+    (if (null env)
+      (reverse acc)
+      (env-kv-args (cdr env) (cons (cat (car (car env)) "=" (cdr (car env))) acc))))
+
+  ;; Start argv in its own session with stdout and stderr redirected to files. setsid
+  ;; runs first, so the pid the shell prints is already the group leader.
+  ;; An empty err-path sends both streams to out-path, as the Python engine log did.
+  (def- spawn-group ((tools SysTools) (env core/EnvList) (argv StrList) (out-path str) (err-path str))
+    -> Child (!fs-ro !exec !try)
+    (let* ((script (if (equal err-path "")
+                     "out=$1; shift; echo $$; exec \"$@\" </dev/null >>\"$out\" 2>&1"
+                     "out=$1; err=$2; shift 2; echo $$; exec \"$@\" </dev/null >\"$out\" 2>\"$err\""))
+           (paths (if (equal err-path "") (list out-path) (list out-path err-path)))
+           ;; GNU env treats a command path with "=" as an assignment, and -- doesn't help
+           ;; after assignments, so that rare path goes through one more exec.
+           (cmd (if (fx>= (bytes-find-byte (car argv) 0 61) 0)
+                  (append (list (systools-sh-bin tools) "-c" "exec \"$0\" \"$@\"") argv)
+                  argv))
+           (full (append (list (systools-setsid-bin tools) (systools-sh-bin tools) "-c" script "_")
+                         (append paths
+                                 (cons (systools-env-bin tools)
+                                       (append (env-kv-args env nil) cmd)))))
+           (h (proc-spawn full))
+           (line (proc-read-line h))
+           (pid (match (core/parse-u64-bounded (core/trim-ascii (or line "")) 2 4194304)
+                  ((res/Ok v) v)
+                  ((res/Err _e) -1)))
+           (p (if (fx> pid 0) (proc-get pid) nil)))
+      (if (null p)
+        (progn
+          (rio/try-result (lambda () -> i64 (proc-wait h)))
+          (error (cat "ERROR: failed to start " (string-join argv " "))))
+        (make-child h p))))
+
+  ;; Stop a group's leader with TERM and then KILL, and reap it. A lingering member gets
+  ;; the KILL too, even when the leader died on its own.
+  (def- stop-child! ((tools SysTools) (ch Child) (grace-ms i64)) -> i64
+    (!io !fs-ro !exec !try !actors)
+    (let ((pid (core/procstat-pid (child-proc ch))))
+      (signal-group! tools "TERM" pid)
+      (wait-proc-gone (child-proc ch) grace-ms)
+      (signal-group! tools "KILL" pid)
+      (match (rio/try-result (lambda () -> i64 (proc-wait (child-handle ch))))
+        ((res/Ok rc) rc)
+        ((res/Err _e) 1))))
+
+  ;; Copy chunks from an open output file until it runs dry.
+  (def- emit-new-fd ((in i64) (fd i64) (off i64)) -> i64 (!io !fs !fs-ro !try)
+    (match (pread-checked in 65536 off)
+      ((res/Err _e) off)
+      ((res/Ok got)
+       (if (fx= (len got) 0)
+         off
+         (progn
+           (rio/try-result (lambda () -> bool (write-all-fd fd got 0)))
+           (emit-new-fd in fd (fx+ off (len got))))))))
+
+  ;; Copy output written to path since off onto fd, returning the new offset.
+  (def- emit-new ((path str) (fd i64) (off i64)) -> i64 (!io !fs !fs-ro !try)
+    (let ((in (fd-open path 0 0)))
+      (if (fx< in 0)
+        off
+        (unwind-protect (emit-new-fd in fd off) (fd-close in)))))
+
+  ;; Poll a command until it exits, times out, or the runner gets a signal. Streamed
+  ;; output is copied as it arrives, which keeps driver progress visible.
+  (def- wait-command ((tools SysTools) (ch Child) (watch (? core/ProcStat)) (deadline i64) (stream bool)
+                      (out-path str) (err-path str) (out-off i64) (err-off i64))
+    -> (pair i64 bool) (!io !fs !fs-ro !exec !try !actors)
+    (let* ((sig (net/acr-signal-wait 0))
+           ;; A pending signal stops the group before anything more is written,
+           ;; since a full stdout pipe could hold that write for a long time.
+           (o1 (if (and stream (null sig)) (emit-new out-path 1 out-off) out-off))
+           (e1 (if (and stream (null sig)) (emit-new err-path 2 err-off) err-off)))
+      (cond
+        ((not (null sig))
+         (stop-child! tools ch 2000)
+         (error (cat "__ABBA_SIGNAL__" (str sig))))
+        ((and (not (null watch)) (not (proc-alive? watch)) (proc-alive? (child-proc ch)))
+         (stop-child! tools ch 500)
+         (cons -1 t))
+        ((not (proc-alive? (child-proc ch)))
+         (let* ((rc (match (rio/try-result (lambda () -> i64 (proc-wait (child-handle ch))))
+                      ((res/Ok v) v)
+                      ((res/Err _e) 1)))
+                (pid (core/procstat-pid (child-proc ch))))
+           (if (signal-group! tools "0" pid)
+             (progn (signal-group! tools "TERM" pid) (drain-group! tools pid 500)))
+           (let ((sig2 (net/acr-signal-wait 0)))
+             (if (not (null sig2)) (error (cat "__ABBA_SIGNAL__" (str sig2)))))
+           (if stream (progn (emit-new out-path 1 o1) (emit-new err-path 2 e1)))
+           (cons rc t)))
+        ((and (fx> deadline 0) (fx>= (now-ns) deadline))
+         (stop-child! tools ch 0)
+         (cons 124 nil))
+        (t
+         (sleep-ms 50)
+         (wait-command tools ch watch deadline stream out-path err-path o1 e1)))))
+
+  ;; Run one command in its own process group and return its exit code and output.
+  (def run-command ((tools SysTools) (env core/EnvList) (argv StrList) (timeout-ms i64) (stream bool)
+                    (watch (? core/ProcStat)))
+    -> (tuple i64 str str) (!io !fs !fs-ro !exec !try !actors)
+    (let* ((base (scratch-base (systools-tmpdir tools)))
+           (tag (sh/rand-hex 12))
+           (out-path (cat base "/.run_abba_cmd." tag ".out"))
+           (err-path (cat base "/.run_abba_cmd." tag ".err")))
+      (unwind-protect
+        (let* ((ch (spawn-group tools env argv out-path err-path))
+               (dl (if (fx> timeout-ms 0) (fx+ (now-ns) (fx* timeout-ms 1000000)) 0))
+               (done (wait-command tools ch watch dl stream out-path err-path 0 0)))
+          (vec (car done)
+               (read-or-empty out-path)
+               (if (cdr done) (read-or-empty err-path) "timed out")))
+        (progn (sys-unlink out-path) (sys-unlink err-path)))))
+
+  ;; A live engine is just its process group.
+  (type EngineProc Child)
+
+  ;; The engine process itself, whose pid the driver also gets.
+  (def engineproc-proc ((ep EngineProc)) -> core/ProcStat (child-proc ep))
+
+  ;; Create or truncate an engine log before the startup clock starts, as the Python did.
+  (def truncate-log! ((log-path str)) -> bool !fs
+    (let ((fd (fd-open log-path 21 420)))
+      (if (fx< fd 0)
+        (error (cat "ERROR: cannot create engine log " log-path " (" (errno-str fd) ")"))
+        (progn (fd-close fd) t))))
+
+  ;; Start an engine in its own session, with its output appended to the log.
+  (def spawn-engine! ((tools SysTools) (log-path str) (launch core/EngineLaunch))
+    -> EngineProc (!fs-ro !exec !try)
+    (spawn-group tools (core/enginelaunch-env launch) (core/enginelaunch-argv launch) log-path ""))
+
+  ;; Stop an engine's process group with TERM, wait out the grace period, then KILL.
+  (def stop-engine! ((tools SysTools) (ep EngineProc) (grace-ms i64) (settle-ms i64))
+    -> bool (!io !fs-ro !exec !try !actors)
+    (stop-child! tools ep grace-ms)
+    (if (fx> settle-ms 0) (sleep-ms settle-ms))
+    t))

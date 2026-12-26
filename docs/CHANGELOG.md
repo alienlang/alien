@@ -195,6 +195,18 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   The benchmarks now refuse runs with missing samples, wrong answers or a stopped clock. On a deterministic running clock,
   reports and output are byte-identical to the replaced programs on Node and Bun. CI runs the real comparison against a
   pinned `sql.js`.
+- The AlienServe-Scale Gate B paired ABBA benchmark orchestrator is now pure Alien
+  ([`bench/ml/serve_scale/run_abba.aln`](../bench/ml/serve_scale/run_abba.aln) plus
+  `run_abba_guard.aln` and the `--caps none` modules `run_abba_core.aln`, `run_abba_proto.aln`, and
+  `run_abba_stats.aln`, removing the 1,874-line Python `run_abba.py`). It reads Qwen3 and Llama-3
+  HuggingFace `tokenizer.json` files directly, probes engines over ACR TCP, and keeps the Python's
+  schedule, equal-work gates, and paired 95% Student-t intervals. Engines run in their own process
+  group, and the startup clock starts at launch. The model-readiness retry sleep is 2 ms for the first
+  second and 50 ms after that, where the Python always used 50 ms, so startup rows aren't comparable with older
+  reports. Each run writes driver output into a directory it created exclusively, and checks are
+  stricter than the Python: a short request count, the wrong workload, a tokenizer added token that
+  occurs in the corpus, an engine that dies mid-workload, and a port another server already holds all fail instead of scoring. Build it
+  with `--acr` as the file header shows.
 
 - In the [AlienDW](dw-internals.md) open-format interop test, Python now only calls PyArrow, DuckDB and
   ClickHouse (`bench/dw/test_w7d_open_interop.py`, 60 -> 23 LOC). Alien checks every row it reads, every column
