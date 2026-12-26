@@ -205,6 +205,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   integration, locked cwd ancestors, `0555` preflight, atomic `0644` publication, closed stdio, and
   `RLIMIT_FSIZE` / `/proc` guards.
 - **`make test-ml-train`:** Runs the GPU-free AlienTrain-GPU and pinned async DMA host verification suites ([`ext/ml/Makefile`](../ext/ml/Makefile) `test-pinned-async-lt`, [`ext/ml/train/Makefile`](../ext/ml/train/Makefile) `c11-check` and `host-whitebox`, and [`ext/ml/train/test_pure_aln.aln`](../ext/ml/train/test_pure_aln.aln)).
+- **`make test-ml-diffusion-synth`:** Runs the GPU-free Pure-Alien synthetic H100/A100 diffusion A-B-B-A benchmark suite ([`tests/ml/diffusion/bench_h100_synthetic_test.aln`](../tests/ml/diffusion/bench_h100_synthetic_test.aln) and `--caps none` [`bench_h100_synthetic_core_checks.aln`](../tests/ml/diffusion/bench_h100_synthetic_core_checks.aln)), verifying exact BF16/F32/I32 safetensors headers, linear-time introselect/BFPRT median, exact MT19937 bootstrap intervals, strict `/proc/self/{limits,fdinfo}` and `RLIMIT_FSIZE` guards, closed-stdio handling, signal teardown, and atomic `0644` JSON publication.
 - **`make test-ml-dw-gpu`:** Runs the GPU-free AlienDW-GPU Pure-Alien PTX 7.8/8.5 and C-ABI v1 verification suite ([`ext/ml/dw_gpu/Makefile`](../ext/ml/dw_gpu/Makefile) `line-gate`, `c11-check`, `host-test`, `aln-test`, `aln-ffi-check`, and [`tests/ml/llm/m38_dw_gpu_cuda_pure_aln_test.aln`](../tests/ml/llm/m38_dw_gpu_cuda_pure_aln_test.aln)).
 - **`make ptx-check`:** Runs the optional CUDA PTX reproducibility and SASS register-spill audit (`verify-ptx-repro.aln` and `audit-all-ptx-sass.aln --fail-on-spill`).
 - **`make test-ml-vulkan`:** Runs the Alien-ML Vulkan compute and runtime tests (`m13_vulkan_ml_test.aln`, `p8_vulkan_rt_test.aln`).
@@ -746,8 +747,9 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
     suites, printing `[SKIP]` when `nvcc` is absent), `verify-diffusion`
     ([`bench/verify/diffusion/DiffusionProofs.lean`](../bench/verify/diffusion/DiffusionProofs.lean) + host
     C-ABI and Pure-Alien diffusion CPU tests; `make check-diffusion` also runs the pure-Alien checkpoint
-    manifest suite [`tests/ml/diffusion/verify_manifest_test.aln`](../tests/ml/diffusion/verify_manifest_test.aln)
-    and the Gate B A-B-B-A harness suite
+    manifest suite [`tests/ml/diffusion/verify_manifest_test.aln`](../tests/ml/diffusion/verify_manifest_test.aln),
+    the [checkpoint converter](../tests/ml/diffusion/convert_dit_safetensors_test.aln) and
+    [synthetic benchmark](../tests/ml/diffusion/bench_h100_synthetic_test.aln) suites, and the Gate B A-B-B-A harness suite
     [`tests/ml/diffusion/bench_abba_test.aln`](../tests/ml/diffusion/bench_abba_test.aln)), and `verify-mvc`
     (`bench/verify/mvc/*.lean` + `bench/verify/privacy/*.lean`, with the extraction check and production fault gate
     [`check-bound-extraction.aln`](../bench/verify/bound/check-bound-extraction.aln), which `verify-dw` also runs).

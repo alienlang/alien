@@ -1,0 +1,1946 @@
+#!/usr/bin/env alien-run
+;;; bench/ml/diffusion/bench_h100_synthetic.aln -- Pure-Alien reproducible synthetic matched-topology A-B-B-A
+;;; benchmark driver for AlienDiffusion vs PyTorch (H100 / A100).
+;;;
+;;; Generates exact-topology synthetic BF16 safetensors checkpoints (DiT-XL/2-256 and FLUX.1-lite-8B) and F32/I32
+;;; conditioning tensors (byte-for-byte SHA-256 identical to NumPy PCG64 + Ziggurat standard_normal) inside a private
+;;; mode-0700 FD-relative scratch directory guarded by a fail-closed watchdog (zero sh/cwd, zero sh/with-temp-dir).
+;;; Probes torch.compile (reduce-overhead vs max-autotune) with per-workload TORCHINDUCTOR_CACHE_DIR, TRITON_CACHE_DIR,
+;;; and TORCHINDUCTOR_FX_GRAPH_CACHE=1, executes true isolated-subprocess A-B-B-A sequences (A1 -> B1 -> B2 -> A2)
+;;; against both PyTorch eager and the faster compiled mode, and publishes shallow-compact results JSON atomically at
+;;; exact mode 0644 (regardless of umask, holding fd open across fd-renameat2, calling fd-fsync on file, immediate
+;;; directory, and every newly created ancestor directory, verifying bounded-chunk readback, and guarding temp unlinks
+;;; by commit point and (dev, ino)).
+;;;
+;;; Intentional CLI hardening differences vs the retired standalone Python script:
+;;;   - All flags (including --out-json and --workloads) are validated strictly BEFORE honoring --help (exit 2).
+;;;   - --out-json requires a new or existing regular non-symlink file (rejects symlinks, directories, FIFOs, devices).
+;;;   - Direct compiled ELF and warm-cached alien-run enforce closed-stdio and RLIMIT_FSIZE guards; alien-run --no-cache
+;;;     compiles a fresh binary under the caller's RLIMIT_FSIZE before driver startup.
+;;;
+;;; Usage:
+;;;   build/alien-run --lib-dir lib --lib-dir bench/ml/diffusion bench/ml/diffusion/bench_h100_synthetic.aln [OPTIONS]
+;;;
+;;; Exit status: 0 success, 1 benchmark or I/O failure, 2 invalid command line.
+
+(import bench_h100_synthetic_core :as core)
+(import result :as res)
+(import result_io :as rio)
+(import sh :as sh)
+
+(type StrList (list str))
+(type EnvPairs (list (pair str str)))
+(type ExecRes (tuple i64 str str))
+
+;; ---- Low-Level Mode Helpers, Bounded /proc Reader, Launcher Detection & Stdio Guard ----
+
+;; Authenticated alien-run parent launcher identity (nil when run as a direct compiled ELF).
+(struct Launcher (pid i64) (starttime int))
+
+;; Initial stdio openness plus cumulative alien-run stdout/stderr byte accounting.
+(struct Io
+  (out-open? bool)
+  (err-open? bool)
+  (launcher (? Launcher))
+  (shared? bool)
+  (out-q i64)
+  (err-q i64))
+
+;; True for S_IFREG in st_mode.
+(def- regular-p ((mode i64)) -> bool
+  (fx= (fxand mode 61440) 32768))
+
+;; True for S_IFDIR in st_mode.
+(def- dir-mode-p ((mode i64)) -> bool
+  (fx= (fxand mode 61440) 16384))
+
+;; True for a private mode-0600 FIFO.
+(def- fifo-mode-p ((mode i64)) -> bool
+  (and (fx= (fxand mode 61440) 4096) (fx= (fxand mode 511) 384)))
+
+;; Format negative syscall return -N as "errno N".
+(def- errno-str ((rc i64)) -> str
+  (cat "errno " (str (fx- 0 rc))))
+
+;; Strip Linux's " (deleted)" suffix from /proc/<pid>/exe readlink output.
+(def- strip-deleted ((path str)) -> str
+  (let ((n (len path)))
+    (if (and (fx>= n 10) (string-eq-at path (fx- n 10) " (deleted)"))
+      (sub path 0 (fx- n 10))
+      path)))
+
+;; Pin a closed standard descriptor (0, 1, or 2) to /dev/null so later fd-open/fd-openat calls never reuse it.
+(def- pin-devnull! ((target-fd i64) (flags i64)) -> bool !fs
+  (let ((fd (fd-open "/dev/null" flags 0)))
+    (cond
+      ((fx= fd target-fd) t)
+      ((fx>= fd 0) (fd-close fd) nil)
+      (t nil))))
+
+;; Read sequential chunks from open /proc fd through EOF with a strict defensive cap (256 KiB).
+;; Returns nil if reading fails or if the file exceeds max-bytes without reaching EOF (never parses a truncated prefix).
+(def- read-proc-loop ((fd i64) (tot i64) (max-bytes i64) (acc StrList)) -> (? str) (!io !fs-ro !try)
+  (match (rio/try-result (lambda () -> u8-vec (sys-fd-read-bytes fd 65536)))
+    ((res/Err _e) nil)
+    ((res/Ok bv)
+     (let ((n (u8-vec-len bv)))
+       (cond
+         ((fx= n 0) (string-join (reverse acc) ""))
+         ((fx> (fx+ tot n) max-bytes) nil)
+         (t (read-proc-loop fd (fx+ tot n) max-bytes (cons (bytes-from-tvec bv 0 n) acc))))))))
+
+;; Read a complete non-symlink regular /proc file through EOF (cap 256 KiB), or nil on error/oversize.
+(def- read-proc-bounded ((path str)) -> (? str) (!io !fs !fs-ro !try)
+  (let ((fd (fd-open path 448 0)))
+    (if (fx< fd 0)
+      nil
+      (unwind-protect
+        (read-proc-loop fd 0 262144 nil)
+        (fd-close fd)))))
+
+;; True when /proc/self/exe basename is alien-run's compiled script ("script" or "script-*").
+(def- alien-run-script-exe? ((exe-base str)) -> bool
+  (or (equal exe-base "script")
+      (and (fx>= (len exe-base) 7) (string-eq-at exe-base 0 "script-"))))
+
+;; Detect enclosing alien-run launcher (requires /proc/self/exe script/script-* AND parent exe/comm alien-run).
+(def- detect-launcher () -> (? Launcher) (!io !fs !fs-ro !try)
+  (let* ((se-raw (res/result-unwrap-or
+                   (rio/try-result (lambda () -> str (or (sys-readlink "/proc/self/exe") ""))) ""))
+         (se-base (core/path-basename (strip-deleted se-raw))))
+    (if (not (alien-run-script-exe? se-base))
+      nil
+      (let ((me-txt (read-proc-bounded "/proc/self/stat")))
+        (if (null me-txt)
+          nil
+          (let ((me (core/parse-proc-stat me-txt)))
+            (if (or (null me) (fx<= (core/procstat-ppid me) 1))
+              nil
+              (let* ((ppid (core/procstat-ppid me))
+                     (pdir (cat "/proc/" (str ppid)))
+                     (pexe-raw (res/result-unwrap-or
+                                 (rio/try-result (lambda () -> str (or (sys-readlink (cat pdir "/exe")) ""))) ""))
+                     (pexe-base (core/path-basename (strip-deleted pexe-raw)))
+                     (pcomm (core/trim (or (read-proc-bounded (cat pdir "/comm")) ""))))
+                (if (or (equal pexe-base "alien-run") (equal pcomm "alien-run"))
+                  (let ((ptxt (read-proc-bounded (cat pdir "/stat"))))
+                    (if (null ptxt)
+                      nil
+                      (let ((pst (core/parse-proc-stat ptxt)))
+                        (if (null pst) nil (make-launcher ppid (core/procstat-starttime pst))))))
+                  nil)))))))))
+
+;; True while launcher is absent (direct ELF) or still alive with matching (pid, starttime) and non-Z/X state.
+(def- launcher-alive? ((l (? Launcher))) -> bool (!io !fs !fs-ro !try)
+  (if (null l)
+    t
+    (let ((txt (read-proc-bounded (cat "/proc/" (str (launcher-pid l)) "/stat"))))
+      (if (null txt)
+        nil
+        (let ((ps (core/parse-proc-stat txt)))
+          (and (not (null ps))
+               (= (core/procstat-starttime ps) (launcher-starttime l))
+               (not (equal (core/procstat-state ps) "Z"))
+               (not (equal (core/procstat-state ps) "X"))))))))
+
+;; True when launcher has fd 1 and fd 2 redirected to the same regular file inode.
+(def- launcher-shared-out-err? ((l (? Launcher))) -> bool !fs-ro
+  (if (null l)
+    nil
+    (let* ((pdir (cat "/proc/" (str (launcher-pid l))))
+           (s1 (fd-fstatat -100 (cat pdir "/fd/1") 0))
+           (s2 (fd-fstatat -100 (cat pdir "/fd/2") 0)))
+      (and (vecp s1) (vecp s2) (regular-p (at s1 3)) (regular-p (at s2 3))
+           (equal (at s1 0) (at s2 0)) (equal (at s1 1) (at s2 1))))))
+
+;; Probe fd 0/1/2 BEFORE opening any descriptor, pin closed fds to /dev/null, and check alien-run's fd 1/2 too.
+(def- init-io! () -> Io (!io !fs !fs-ro !try)
+  (let ((f0 (vecp (fd-fstat 0)))
+        (f1 (vecp (fd-fstat 1)))
+        (f2 (vecp (fd-fstat 2))))
+    (if (not f0) (pin-devnull! 0 0))
+    (if (not f1) (pin-devnull! 1 1))
+    (if (not f2) (pin-devnull! 2 1))
+    (let* ((l (detect-launcher))
+           (l-f1 (if (null l) t (vecp (fd-fstatat -100 (cat "/proc/" (str (launcher-pid l)) "/fd/1") 0))))
+           (l-f2 (if (null l) t (vecp (fd-fstatat -100 (cat "/proc/" (str (launcher-pid l)) "/fd/2") 0)))))
+      (make-io (and f1 l-f1) (and f2 l-f2) l (launcher-shared-out-err? l) 0 0))))
+
+;; True when creating/writing a fresh file of size bytes fits within RLIMIT_FSIZE (always fails closed without /proc).
+(def- file-size-admitted? ((size int)) -> bool (!io !fs !fs-ro !try)
+  (let ((limits (read-proc-bounded "/proc/self/limits")))
+    (and (not (null limits)) (core/limit-admits? limits size))))
+
+;; True when RLIMIT_FSIZE is literally unlimited (safe for file-backed child stdio capture).
+(def- unlimited-fsize? () -> bool (!io !fs !fs-ro !try)
+  (let ((limits (read-proc-bounded "/proc/self/limits")))
+    (and (not (null limits)) (core/limit-unlimited? limits))))
+
+;; True when writing byte-len bytes to open fd 1 or fd 2 of this process fits within RLIMIT_FSIZE.
+(def- self-stdio-admits? ((fd i64) (byte-len i64)) -> bool (!io !fs !fs-ro !try)
+  (if (fx<= byte-len 0)
+    t
+    (let ((st (fd-fstat fd)))
+      (cond
+        ((not (vecp st)) nil)
+        ((not (regular-p (at st 3))) t)
+        (t (let ((limits (read-proc-bounded "/proc/self/limits"))
+                 (info (read-proc-bounded (cat "/proc/self/fdinfo/" (str fd)))))
+             (and (not (null limits)) (not (null info))
+                  (core/fd-limit-admits? limits info (at st 4) byte-len))))))))
+
+;; True when cumulative total-bytes fit into fd 1 or fd 2 of enclosing alien-run launcher (or always for direct ELF).
+(def- launcher-stdio-admits? ((l (? Launcher)) (fd i64) (total-bytes i64)) -> bool (!io !fs !fs-ro !try)
+  (if (or (null l) (fx<= total-bytes 0))
+    t
+    (let* ((pdir (cat "/proc/" (str (launcher-pid l))))
+           (st (fd-fstatat -100 (cat pdir "/fd/" (str fd)) 0)))
+      (cond
+        ((not (vecp st)) nil)
+        ((not (regular-p (at st 3))) t)
+        (t (let ((limits (read-proc-bounded (cat pdir "/limits")))
+                 (info (read-proc-bounded (cat pdir "/fdinfo/" (str fd)))))
+             (and (not (null limits)) (not (null info))
+                  (core/fd-limit-admits? limits info (at st 4) total-bytes))))))))
+
+;; Write all bytes of text[off..) to fd 1 or fd 2, looping on short writes.
+(def- write-all-fd ((fd i64) (text str) (off i64)) -> bool (!io !fs)
+  (if (fx>= off (len text))
+    t
+    (let ((n (sys-fd-write-bytes fd text off (fx- (len text) off))))
+      (and (fx> n 0) (write-all-fd fd text (fx+ off n))))))
+
+;; Guarded write to stdout (fd 1) tracking cumulative alien-run queued bytes; returns (cons ok updated-io).
+(def- try-write-stdout ((io Io) (text str)) -> (pair bool Io) (!io !fs !fs-ro !try)
+  (let ((n (len text)))
+    (if (fx= n 0)
+      (cons t io)
+      (let* ((out-next (fx+ (io-out-q io) n))
+             (l-need (fx+ out-next (if (io-shared? io) (io-err-q io) 0))))
+        (if (or (not (io-out-open? io))
+                (not (self-stdio-admits? 1 n))
+                (not (launcher-stdio-admits? (io-launcher io) 1 l-need)))
+          (cons nil io)
+          (match (rio/try-result (lambda () -> bool (write-all-fd 1 text 0)))
+            ((res/Ok ok)
+             (if ok
+               (cons t (make-io (io-out-open? io) (io-err-open? io) (io-launcher io)
+                                (io-shared? io) out-next (io-err-q io)))
+               (cons nil io)))
+            ((res/Err _e) (cons nil io))))))))
+
+;; Best-effort guarded error message on stderr (fd 2); never triggers SIGXFSZ and always returns status.
+(def- complain ((io Io) (msg str) (status i64)) -> i64 (!io !fs !fs-ro !try)
+  (if (io-err-open? io)
+    (let* ((line (cat "bench_h100_synthetic.aln: " (core/trim msg) "\n"))
+           (n (len line))
+           (err-next (fx+ (io-err-q io) n))
+           (l-need (fx+ err-next (if (io-shared? io) (io-out-q io) 0))))
+      (if (and (self-stdio-admits? 2 n) (launcher-stdio-admits? (io-launcher io) 2 l-need))
+        (rio/try-result (lambda () -> bool (write-all-fd 2 line 0))))))
+  status)
+
+;; ---- Trusted System Tool Resolution (/usr/bin and /bin ONLY) ----
+
+;; Trusted absolute host tool paths resolved strictly from /usr/bin or /bin (never from untrusted PATH).
+(struct SysTools
+  (sh str)
+  (env str)
+  (env-defsig? bool)
+  (setsid str)
+  (kill str)
+  (chmod str)
+  (rm str)
+  (stat (? str))
+  (mkfifo (? str))
+  (grep (? str)))
+
+;; True when path is an existing regular file (or symlink to regular file) executable by the effective user.
+(def- runnable-file? ((path str)) -> bool (!fs-ro)
+  (and (sh/file-p path) (sys-eaccess-x path)))
+
+;; Resolve tool strictly from /usr/bin or /bin, returning absolute path or nil.
+(def- find-sys-tool ((name str)) -> (? str) (!fs-ro)
+  (let ((p1 (cat "/usr/bin/" name))
+        (p2 (cat "/bin/" name)))
+    (cond
+      ((runnable-file? p1) p1)
+      ((runnable-file? p2) p2)
+      (t nil))))
+
+;; Require a mandatory system tool in /usr/bin or /bin, failing closed if absent.
+(def- require-sys-tool ((name str)) -> str (!fs-ro)
+  (let ((p (find-sys-tool name)))
+    (if (null p) (error (cat "required system tool not found in /usr/bin or /bin: " name)) p)))
+
+;; Resolve all trusted system tools (sh strictly /bin/sh; env, setsid, kill, chmod, rm required in /usr/bin or /bin).
+;; Probes once whether env supports --default-signal so child shells always start with clean signal dispositions.
+(def- resolve-sys-tools () -> SysTools (!fs-ro !exec)
+  (let ((sh-p "/bin/sh"))
+    (if (not (runnable-file? sh-p))
+      (error "required system shell not executable: /bin/sh"))
+    (let* ((env-p (require-sys-tool "env"))
+           (setsid-p (require-sys-tool "setsid"))
+           (kill-p (require-sys-tool "kill"))
+           (chmod-p (require-sys-tool "chmod"))
+           (rm-p (require-sys-tool "rm"))
+           (defsig? (fx= (at (sh/exec-cmd (list env-p "--default-signal=INT" "--default-signal=TERM"
+                                                "--default-signal=HUP" "--default-signal=QUIT"
+                                                "--default-signal=USR1" sh-p "-c" ":") "") 0) 0)))
+      (make-systools
+        sh-p
+        env-p
+        defsig?
+        setsid-p
+        kill-p
+        chmod-p
+        rm-p
+        (find-sys-tool "stat")
+        (find-sys-tool "mkfifo")
+        (find-sys-tool "grep")))))
+
+;; Find first executable file named name in absolute PATH directories starting at index i.
+(def- search-path ((name str) (path-val str) (i i64)) -> (? str) (!fs-ro)
+  (if (fx>= i (len path-val))
+    nil
+    (let* ((colon (string-find path-val ":" i))
+           (end (if (fx< colon 0) (len path-val) colon))
+           (dir (sub path-val i end))
+           (cand (if (equal dir "/") (cat "/" name) (cat dir "/" name))))
+      (if (and (fx> (len dir) 0) (fx= (byte dir 0) 47) (runnable-file? cand))
+        cand
+        (search-path name path-val (fx+ end 1))))))
+
+;; Resolve user-supplied executable (--alien-bin or --python-bin), searching PATH when no '/' is present.
+(def- resolve-user-bin ((flag str) (spec str) (path-val str)) -> str (!fs-ro)
+  (if (fx< (string-find spec "/" 0) 0)
+    (let ((found (search-path spec path-val 0)))
+      (if (null found) (error (cat flag " is not an executable on PATH: " spec)) found))
+    (let ((p (if (fx= (byte spec 0) 45) (cat "./" spec) spec)))
+      (if (runnable-file? p) p (error (cat flag " is not an executable file: " spec))))))
+
+;; Join base directory path and child leaf name.
+(def- join-path ((base str) (name str)) -> str
+  (if (equal base "/") (cat "/" name) (cat base "/" name)))
+
+;; Resolve default --worker-py relative to ALIEN_SCRIPT_PATH, /proc/self/exe, or argv[0] (zero sh/cwd).
+(def- resolve-worker-py ((cfg core/Config) (script-path str)) -> str (!io !fs-ro !try)
+  (if (core/config-worker-py-explicit? cfg)
+    (let ((raw (core/config-worker-py cfg)))
+      (if (and (fx> (len raw) 0) (fx= (byte raw 0) 45)) (cat "./" raw) raw))
+    (let* ((sp-dir (if (fx> (len script-path) 0) (core/path-dirname script-path) ""))
+           (sp-cand (if (fx> (len sp-dir) 0) (join-path sp-dir "bench_h100_synthetic.py") ""))
+           (exe-raw (res/result-unwrap-or
+                      (rio/try-result (lambda () -> str (or (sys-readlink "/proc/self/exe") ""))) ""))
+           (exe-dir (core/path-dirname (strip-deleted exe-raw)))
+           (exe-cand (if (fx> (len exe-dir) 0) (join-path exe-dir "bench_h100_synthetic.py") ""))
+           (a0 (let ((av (sys-argv))) (if (pairp av) (car av) "")))
+           (a0-dir (core/path-dirname a0))
+           (a0-cand (if (fx> (len a0-dir) 0) (join-path a0-dir "bench_h100_synthetic.py") "")))
+      (cond
+        ((and (fx> (len sp-cand) 0) (sh/file-p sp-cand)) sp-cand)
+        ((and (fx> (len exe-cand) 0) (sh/file-p exe-cand)) exe-cand)
+        ((and (fx> (len a0-cand) 0) (sh/file-p a0-cand)) a0-cand)
+        (t (core/config-worker-py cfg))))))
+
+;; ---- FD-Relative Path Preflight & Atomic Exact-0644 --out-json Publication ----
+
+;; Strip trailing slashes while preserving "/" as "/".
+(def- trim-slashes ((p str)) -> str
+  (let ((n (len p)))
+    (if (and (fx> n 1) (fx= (byte p (fx- n 1)) 47)) (trim-slashes (sub p 0 (fx- n 1))) p)))
+
+;; Drop final segment from a non-empty list of segments in O(N).
+(def- drop-last-seg ((xs StrList) (acc StrList)) -> StrList
+  (if (or (null xs) (null (cdr xs)))
+    (reverse acc)
+    (drop-last-seg (cdr xs) (cons (car xs) acc))))
+
+;; True when leaf in open dir refers to the exact regular file open on fd (same dev, ino, S_IFREG).
+(def- same-file? ((fd i64) (dir i64) (name str)) -> bool !fs-ro
+  (let ((a (fd-fstat fd)) (b (fd-fstatat dir name 1)))
+    (and (vecp a) (vecp b) (regular-p (at b 3))
+         (equal (at a 0) (at b 0)) (equal (at a 1) (at b 1)))))
+
+;; True when name in parent still refers to the exact open directory fd (same dev, ino, S_IFDIR).
+(def- same-dir? ((parent i64) (name str) (fd i64)) -> bool !fs-ro
+  (let ((own (fd-fstat fd)) (st (fd-fstatat parent name 1)))
+    (and (vecp own) (vecp st) (dir-mode-p (at own 3)) (dir-mode-p (at st 3))
+         (equal (at st 0) (at own 0)) (equal (at st 1) (at own 1)))))
+
+;; Check destination leaf in already-open dir: absent (-ENOENT) or regular non-symlink file. Returns cause or nil.
+(def- check-dest-leaf ((dir i64) (leaf str)) -> (? str) !fs-ro
+  (let ((st (fd-fstatat dir leaf 1)))
+    (cond
+      ((and (vecp st) (regular-p (at st 3))) nil)
+      ((vecp st) "not a regular file")
+      ((equal st -2) nil)
+      (t (errno-str st)))))
+
+;; Verify writability of open directory dir-fd by creating and immediately unlinking an exclusive 0-byte probe file.
+(def- probe-dir-writable! ((dir-fd i64) (label str)) -> bool (!fs !fs-ro)
+  (let* ((probe (cat ".bench_h100_probe." (sh/rand-hex 12)))
+         (pfd (fd-openat dir-fd probe 77 384)))
+    (if (fx< pfd 0)
+      (error (cat "output directory is not writable for " label " (" (errno-str pfd) ")"))
+      (progn
+        (unwind-protect
+          (if (same-file? pfd dir-fd probe) (fd-unlinkat dir-fd probe 0))
+          (fd-close pfd))
+        t))))
+
+;; Read-only preflight walk of --out-json segments: checks non-symlink readable ancestors, rejects '..' after missing
+;; dir, validates target leaf if parent exists, and probes deepest existing ancestor dir for writability.
+(def- preflight-walk! ((cur i64) (segs StrList) (label str)) -> bool (!fs !fs-ro)
+  (cond
+    ((null segs)
+     (unwind-protect (probe-dir-writable! cur label) (fd-close cur)))
+    ((null (cdr segs))
+     (unwind-protect
+       (let ((derr (check-dest-leaf cur (car segs))))
+         (if (not (null derr))
+           (error (cat "cannot write " label " (" derr "): target must be a new or regular file")))
+         (probe-dir-writable! cur label))
+       (fd-close cur)))
+    (t
+     (let* ((seg (car segs))
+            (rest (cdr segs))
+            (next (fd-openat cur seg 576 0)))
+       (cond
+         ((fx>= next 0)
+          (fd-close cur)
+          (preflight-walk! next rest label))
+         ((and (fx= next -2) (not (equal seg "..")))
+          (unwind-protect
+            (if (core/segs-has-dotdot? rest)
+              (error (cat "invalid --out-json " label ": cannot traverse '..' after non-existent directory '" seg "'"))
+              (probe-dir-writable! cur label))
+            (fd-close cur)))
+         (t
+          (fd-close cur)
+          (error (cat "cannot open directory for " label " (" (errno-str next) ")"))))))))
+
+;; Preflight --out-json and RLIMIT_FSIZE BEFORE building any checkpoints or launching any worker.
+(def- preflight-out-json! ((out-path str)) -> bool (!io !fs !fs-ro !try)
+  (if (not (file-size-admitted? 1))
+    (error (cat "file size limit is unknown or too small for " out-path)))
+  (let* ((is-abs (and (fx> (len out-path) 0) (fx= (byte out-path 0) 47)))
+         (start (fd-open (if is-abs "/" ".") 576 0)))
+    (if (fx< start 0)
+      (error (cat "cannot open root directory for " out-path " (" (errno-str start) ")"))
+      (preflight-walk! start (core/split-clean-segs out-path) out-path))))
+
+;; Resolve numeric /proc/self PID string, or nil if unavailable.
+(def- self-pid-str () -> (? str) (!fs-ro !try)
+  (let ((s (res/result-unwrap-or
+             (rio/try-result (lambda () -> str (or (sys-readlink "/proc/self") ""))) "")))
+    (if (null (core/parse-pos-i64 s)) nil s)))
+
+;; Enforce mode on open descriptor fd directly via /proc/<self>/fd/<fd> (zero-fork fast path when already matching).
+(def- ensure-fd-mode! ((tools SysTools) (fd i64) (want-mode i64) (oct-str str) (label str))
+  -> (? str) (!fs-ro !exec !try)
+  (let ((st (fd-fstat fd)))
+    (cond
+      ((not (vecp st)) (cat "cannot stat " label))
+      ((fx= (fxand (at st 3) 511) want-mode) nil)
+      (t
+       (let ((sp (self-pid-str)))
+         (if (null sp)
+           (cat "cannot resolve /proc/self for mode " oct-str " on " label)
+           (let* ((fd-path (cat "/proc/" sp "/fd/" (str fd)))
+                  (r (sh/exec-cmd (list (systools-chmod tools) oct-str "--" fd-path) ""))
+                  (st2 (fd-fstat fd)))
+             (if (and (fx= (at r 0) 0) (vecp st2) (fx= (fxand (at st2 3) 511) want-mode))
+               nil
+               (cat "cannot enforce mode " oct-str " on " label)))))))))
+
+;; Ensure a verified non-symlink child directory under open parent-fd has required mode bits (fixes restrictive umasks
+;; like 0200/0777 via /proc/<self>/fd/<parent-fd>/<name> without relying on cwd). Zero-fork fast path when satisfied.
+(def- ensure-child-dir-mode! ((tools SysTools) (parent-fd i64) (name str) (want-mode i64)
+                              (oct-str str) (exact? bool)) -> bool (!fs-ro !exec !try)
+  (let ((st (fd-fstatat parent-fd name 1)))
+    (cond
+      ((or (not (vecp st)) (not (dir-mode-p (at st 3)))) nil)
+      ((if exact?
+         (fx= (fxand (at st 3) 511) want-mode)
+         (fx= (fxand (at st 3) 448) 448))
+       t)
+      (t
+       (let ((sp (self-pid-str)))
+         (if (null sp)
+           nil
+           (let* ((p (cat "/proc/" sp "/fd/" (str parent-fd) "/" name))
+                  (r (sh/exec-cmd (list (systools-chmod tools) oct-str "--" p) ""))
+                  (st2 (fd-fstatat parent-fd name 1)))
+             (and (fx= (at r 0) 0) (vecp st2) (dir-mode-p (at st2 3))
+                  (if exact?
+                    (fx= (fxand (at st2 3) 511) want-mode)
+                    (fx= (fxand (at st2 3) 448) 448))))))))))
+
+;; Linearly walk/create parent directory segments via fd-openat (O_DIRECTORY|O_NOFOLLOW = 576) and fd-mkdirat (0755),
+;; restoring 0755 on newly created dirs masked by restrictive umasks (e.g. 0200/0777) and calling fd-fsync on every
+;; ancestor directory that receives a newly created subdirectory entry.
+(def- walk-create-dirs ((tools SysTools) (cur i64) (segs StrList) (created? bool))
+  -> i64 (!fs !fs-ro !exec !try)
+  (cond
+    ((fx< cur 0) cur)
+    ((null segs) cur)
+    (t
+     (let ((seg (car segs)) (rest (cdr segs)))
+       (if (and created? (equal seg ".."))
+         (progn (fd-close cur) -2)
+         (let ((next (fd-openat cur seg 576 0)))
+           (cond
+             ((fx>= next 0)
+              (fd-close cur)
+              (walk-create-dirs tools next rest created?))
+             ((and (fx= next -2) (not (equal seg "..")))
+              (let ((mk (fd-mkdirat cur seg 493)))
+                (cond
+                  ((not (or (fx= mk 0) (fx= mk -17)))
+                   (fd-close cur)
+                   mk)
+                  (t
+                   (if (and (fx= mk 0) (not (ensure-child-dir-mode! tools cur seg 493 "0755" nil)))
+                     (progn (fd-close cur) -13)
+                     (let ((sync-rc (if (fx= mk 0) (fd-fsync cur) 0)))
+                       (if (fx< sync-rc 0)
+                         (progn (fd-close cur) sync-rc)
+                         (let ((opened (fd-openat cur seg 576 0)))
+                           (fd-close cur)
+                           (walk-create-dirs tools opened rest t)))))))))
+             (t
+              (fd-close cur)
+              next))))))))
+
+;; Write all bytes of data to open fd starting at file offset base-off, looping on short writes. Returns cause or nil.
+(def- pwrite-all-loop ((fd i64) (data str) (done i64) (n i64) (base-off int)) -> (? str) !fs
+  (if (fx>= done n)
+    nil
+    (let* ((slice (if (fx= done 0) data (sub data done n)))
+           (wr (fd-pwrite fd slice (+ base-off done))))
+      (cond
+        ((fx< wr 0) (errno-str wr))
+        ((fx= wr 0) "short zero-byte write")
+        (t (pwrite-all-loop fd data (fx+ done wr) n base-off))))))
+
+;; Write full string data to fd at file offset base-off.
+(def- pwrite-all ((fd i64) (data str) (base-off int)) -> (? str) !fs
+  (pwrite-all-loop fd data 0 (len data) base-off))
+
+;; Verify open fd[off..n) byte-for-byte against text[off..n) in bounded 65536-byte chunks with +1 EOF probe.
+(def- verify-readback-loop ((fd i64) (text str) (off i64) (n i64)) -> (? str) (!fs-ro !try)
+  (let* ((rem (fx- n off))
+         (last? (fx<= rem 65536))
+         (want (if last? rem 65536))
+         (req (if last? (fx+ rem 1) want)))
+    (match (rio/try-result (lambda () -> (? str) (let ((c (fd-pread fd req off))) (if (stringp c) c nil))))
+      ((res/Err e) (cat "readback error: " e))
+      ((res/Ok chunk)
+       (if (and (not (null chunk)) (fx= (len chunk) want) (string-eq-at text off chunk))
+         (if last? nil (verify-readback-loop fd text (fx+ off want) n))
+         "readback content mismatch")))))
+
+;; Read back open fd from offset 0 in bounded 64 KiB chunks and verify exact byte equality with text.
+(def- verify-readback ((fd i64) (text str)) -> (? str) (!fs-ro !try)
+  (let ((n (len text)))
+    (if (fx= n 0)
+      (match (rio/try-result (lambda () -> (? str) (let ((c (fd-pread fd 1 0))) (if (stringp c) c nil))))
+        ((res/Err e) (cat "readback error: " e))
+        ((res/Ok chunk) (if (and (not (null chunk)) (fx= (len chunk) 0)) nil "readback content mismatch")))
+      (verify-readback-loop fd text 0 n))))
+
+;; Send one synchronous command line to the scratch watchdog and require exact "ACK".
+(def- dog-cmd! ((dog i64) (line str)) -> bool (!io !exec !try)
+  (and (fx>= dog 0)
+       (res/result-unwrap-or
+         (rio/try-result
+           (lambda () -> bool
+             (progn
+               (proc-write dog (cat line "\n"))
+               (equal (proc-read-line dog) "ACK"))))
+         nil)))
+
+;; Compute sibling path for staged temp file tmp beside out-path (preserving relative or absolute directory prefix).
+(def- staged-tmp-path ((out-path str) (tmp str)) -> str
+  (let ((d (core/path-dirname out-path)))
+    (if (equal d "") tmp (join-path d tmp))))
+
+;; Fill open exclusive temp sibling fd, enforce exact mode 0644 on the held fd, fsync file, verify bounded-chunk
+;; readback, re-check leaf, (dev, ino), and launcher liveness BEFORE fd-renameat2, rename atomically while holding fd
+;; open, disarm watchdog stage ownership at commit point, and fsync parent dir.
+(def- commit-temp-file ((tools SysTools) (l (? Launcher)) (dog i64) (fd i64) (dir i64)
+                        (tmp str) (leaf str) (text str))
+  -> (? str) (!io !fs !fs-ro !exec !try)
+  (let* ((werr (pwrite-all fd text 0))
+         (merr (if (null werr) (ensure-fd-mode! tools fd 420 "0644" "temporary output file") werr))
+         (serr (if (null merr) (let ((rc (fd-fsync fd))) (if (fx< rc 0) (errno-str rc) nil)) merr))
+         (rerr (if (null serr) (verify-readback fd text) serr))
+         (derr (if (null rerr) (check-dest-leaf dir leaf) rerr))
+         (iderr (if (null derr) (if (same-file? fd dir tmp) nil "temporary file was replaced") derr))
+         (lerr (if (null iderr) (if (launcher-alive? l) nil "alien-run launcher exited") iderr)))
+    (if (not (null lerr))
+      (progn
+        (if (same-file? fd dir tmp) (fd-unlinkat dir tmp 0))
+        (dog-cmd! dog "STAGE_COMMIT")
+        lerr)
+      (let ((rrc (fd-renameat2 dir tmp dir leaf 0)))
+        (if (not (fx= rrc 0))
+          (progn
+            (if (same-file? fd dir tmp) (fd-unlinkat dir tmp 0))
+            (dog-cmd! dog "STAGE_COMMIT")
+            (errno-str rrc))
+          ;; Commit point reached: tmp is renamed to leaf, disarm watchdog staging and NEVER unlink tmp.
+          (progn
+            (dog-cmd! dog "STAGE_COMMIT")
+            (let ((drc (fd-fsync dir)))
+              (if (fx< drc 0) (cat "directory fsync failed after commit: " (errno-str drc)) nil))))))))
+
+;; Atomically publish text to out-path at exact mode 0644 (420) holding fd open across fd-renameat2, syncing dirs,
+;; and pre-registering the staged sibling with the live watchdog (with synchronous ACK and (dev, ino) binding) BEFORE
+;; fd-openat creates it so any fatal signal before commit leaves 0 stray .bench_h100_synth.* siblings.
+(def- publish-out-json! ((tools SysTools) (l (? Launcher)) (dog i64) (out-path str) (text str))
+  -> bool (!io !fs !fs-ro !exec !try)
+  (if (not (file-size-admitted? (len text)))
+    (error (cat "file size limit is unknown or too small for " out-path)))
+  (let* ((is-abs (and (fx> (len out-path) 0) (fx= (byte out-path 0) 47)))
+         (segs (core/split-clean-segs out-path))
+         (parent-segs (drop-last-seg segs nil))
+         (leaf (core/path-basename out-path))
+         (dir (walk-create-dirs tools (fd-open (if is-abs "/" ".") 576 0) parent-segs nil)))
+    (if (fx< dir 0)
+      (error (cat "cannot open output directory for " out-path " (" (errno-str dir) ")")))
+    (unwind-protect
+      (let ((derr (check-dest-leaf dir leaf)))
+        (if (not (null derr))
+          (error (cat "cannot write " out-path " (" derr "): target must be a new or regular file")))
+        (let* ((tmp (cat ".bench_h100_synth." (sh/rand-hex 12)))
+               (tmp-path (staged-tmp-path out-path tmp)))
+          (if (not (dog-cmd! dog (cat "STAGE_PRE " tmp-path)))
+            (error (cat "cannot register staged output file with watchdog for " out-path)))
+          (let ((fd (fd-openat dir tmp 78 420)))
+            (if (fx< fd 0)
+              (progn
+                (dog-cmd! dog "STAGE_COMMIT")
+                (error (cat "cannot create temp file for " out-path " (" (errno-str fd) ")")))
+              (let ((cause
+                      (unwind-protect
+                        (let ((st (fd-fstat fd)))
+                          (if (or (not (vecp st))
+                                  (not (dog-cmd! dog (cat "STAGE_INO " (str (at st 0)) " " (str (at st 1))))))
+                            (progn
+                              (if (same-file? fd dir tmp) (fd-unlinkat dir tmp 0))
+                              (dog-cmd! dog "STAGE_COMMIT")
+                              "cannot bind staged output inode with watchdog")
+                            (commit-temp-file tools l dog fd dir tmp leaf text)))
+                        (fd-close fd))))
+                (if (null cause) t (error (cat "cannot write " out-path " (" cause ")"))))))))
+      (fd-close dir))))
+
+;; ---- Private Mode-0700 FD-Relative Scratch Directory & Fail-Closed Watchdog (Zero cwd) ----
+
+;; Restore owner rwx on a verified non-symlink subdirectory inside our private scratch dir if a child locked it.
+(def- ensure-dir-rwx ((tools SysTools) (parent i64) (name str) (path str)) -> bool (!fs-ro !exec)
+  (let ((st (fd-fstatat parent name 1)))
+    (if (and (vecp st) (dir-mode-p (at st 3)) (not (fx= (fxand (at st 3) 448) 448)))
+      (fx= (at (sh/exec-cmd (list (systools-chmod tools) "700" "--" path) "") 0) 0)
+      t)))
+
+;; Recursively remove a verified non-symlink subdirectory under parent via FD-relative traversal.
+(def- remove-subdir ((tools SysTools) (parent i64) (parent-path str) (name str)) -> bool (!fs !fs-ro !exec)
+  (let ((sub-path (join-path parent-path name)))
+    (ensure-dir-rwx tools parent name sub-path)
+    (let ((subfd (fd-openat parent name 576 0)))
+      (if (fx< subfd 0)
+        nil
+        (progn
+          (unwind-protect (if (same-dir? parent name subfd) (clear-dir-fd tools subfd sub-path)) (fd-close subfd))
+          (let ((st (fd-fstatat parent name 1)))
+            (if (and (vecp st) (dir-mode-p (at st 3))) (fx= (fd-unlinkat parent name 512) 0) nil)))))))
+
+;; Unlink all entries in open directory fd without following symlinks.
+(def- unlink-tree-entries ((tools SysTools) (dirfd i64) (dir-path str) (entries StrList)) -> bool (!fs !fs-ro !exec)
+  (if (null entries)
+    t
+    (let* ((entry (car entries)) (st (fd-fstatat dirfd entry 1)))
+      (if (and (vecp st) (dir-mode-p (at st 3)))
+        (remove-subdir tools dirfd dir-path entry)
+        (fd-unlinkat dirfd entry 0))
+      (unlink-tree-entries tools dirfd dir-path (cdr entries)))))
+
+;; Read and remove every entry inside open directory fd.
+(def- clear-dir-fd ((tools SysTools) (dirfd i64) (dir-path str)) -> bool (!fs !fs-ro !exec)
+  (let ((entries (fd-readdir dirfd)))
+    (if (or (null entries) (pairp entries)) (unlink-tree-entries tools dirfd dir-path entries) nil)))
+
+;; Base temporary directory from TMPDIR (default /tmp); never calls cwd.
+(def- temp-root () -> str !exec
+  (let* ((env (sh/getenv-many (list "TMPDIR")))
+         (val (map-get-or env "TMPDIR" "")))
+    (if (equal val "") "/tmp" (trim-slashes val))))
+
+;; Dash-safe POSIX fail-closed watchdog script:
+;; - Verifies $rmbin and $killbin are executable, traps HUP/INT/TERM/QUIT/USR1, monitors enclosing alien-run
+;;   launcher (when lpid != 0), prints READY on stdout, and handles synchronous JOB / JOB_CLEAR / STAGE_PRE /
+;;   STAGE_INO / STAGE_COMMIT / DONE commands (replying ACK on stdout).
+;; - If driver dies by ANY signal (including SIGKILL) without sending DONE:
+;;   1) Runs full /proc ppid + pgid + sid + RUNMARK + JOBMARK fixpoint closure BEFORE signaling any leader,
+;;      re-verifying (pid, starttime) immediately before both STOP and KILL (zero recycled-PID risk, catches
+;;      same-session and descendant env -i processes).
+;;   2) Unlinks any pre-registered staged --out-json sibling after verifying non-symlink regular file + (dev, ino).
+;;   3) Removes the private mode-0700 scratch directory.
+(def- scratch-watchdog-sh () -> str
+  (cat "trap '' HUP INT TERM QUIT USR1\n"
+       "sdir=$1; rmbin=$2; chbin=$3; killbin=$4; statbin=$5; runmark=$6; grepbin=$7; lpid=$8; lstart=$9; shift 9\n"
+       "dpid=$1; dstart=$2\n"
+       "[ -x \"$rmbin\" ] || exit 1\n"
+       "[ -x \"$killbin\" ] || exit 1\n"
+       "read_stat() {\n"
+       "  _p=$1; _st_state=''; _st_ppid=''; _st_pgrp=''; _st_sid=''; _st_start=''\n"
+       "  { IFS= read -r _l < \"/proc/$_p/stat\"; } 2>/dev/null || return 1\n"
+       "  _r=${_l##*') '}\n"
+       "  _oifs=$IFS; set -f; IFS=' '; set -- $_r; set +f; IFS=$_oifs\n"
+       "  [ \"$#\" -ge 20 ] || return 1\n"
+       "  _st_state=$1; _st_ppid=$2; _st_pgrp=$3; _st_sid=$4; _st_start=${20}\n"
+       "  return 0\n"
+       "}\n"
+       "alive_match() {\n"
+       "  read_stat \"$1\" && [ \"$_st_start\" = \"$2\" ] && [ \"$_st_state\" != 'Z' ] && [ \"$_st_state\" != 'X' ]\n"
+       "}\n"
+       "fam_start() {\n"
+       "  case \"$_fam\" in\n"
+       "    *\" $1:\"*) _fs=${_fam#*\" $1:\"}; _fs=${_fs%% *}; return 0 ;;\n"
+       "  esac\n"
+       "  return 1\n"
+       "}\n"
+       "signal_fam() {\n"
+       "  _sig=$1; _list=$2\n"
+       "  set -f\n"
+       "  for _pair in $_list; do\n"
+       "    _sp=${_pair%%:*}; _ss=${_pair#*:}\n"
+       "    if alive_match \"$_sp\" \"$_ss\"; then\n"
+       "      \"$killbin\" -s \"$_sig\" -- \"$_sp\" 2>/dev/null || :\n"
+       "    fi\n"
+       "  done\n"
+       "  set +f\n"
+       "}\n"
+       "wt0=0\n"
+       "if read_stat \"$$\"; then wt0=$_st_start; fi\n"
+       "dlwpid=''; dlw_st=0\n"
+       "if [ \"$lpid\" != '0' ] && [ -n \"$lstart\" ] && [ \"$lstart\" != '0' ] && [ \"$dpid\" != '0' ] && [ \"$dstart\" != '0' ]; then\n"
+       "  ( while alive_match \"$lpid\" \"$lstart\" && alive_match \"$dpid\" \"$dstart\"; do sleep 0.05 2>/dev/null || sleep 1; done;\n"
+       "    if ! alive_match \"$lpid\" \"$lstart\" && alive_match \"$dpid\" \"$dstart\"; then\n"
+       "      sleep 0.25 2>/dev/null || :\n"
+       "      if alive_match \"$dpid\" \"$dstart\"; then\n"
+       "        \"$killbin\" -s HUP -- \"$dpid\" 2>/dev/null || :\n"
+       "        sleep 0.15 2>/dev/null || :\n"
+       "        if alive_match \"$dpid\" \"$dstart\"; then \"$killbin\" -s KILL -- \"$dpid\" 2>/dev/null || :; fi\n"
+       "      fi\n"
+       "    fi ) </dev/null >/dev/null 2>&1 &\n"
+       "  dlwpid=$!\n"
+       "  if read_stat \"$dlwpid\"; then dlw_st=$_st_start; fi\n"
+       "fi\n"
+       "kill_dlw() {\n"
+       "  [ -n \"$dlwpid\" ] || return 0\n"
+       "  if [ \"$dlw_st\" = '0' ] || alive_match \"$dlwpid\" \"$dlw_st\"; then\n"
+       "    \"$killbin\" -s KILL -- \"$dlwpid\" 2>/dev/null || :\n"
+       "  fi\n"
+       "  wait \"$dlwpid\" 2>/dev/null || :\n"
+       "}\n"
+       "printf 'READY\\n'\n"
+       "exec 2>/dev/null\n"
+       "job_pid=''; job_start=0; job_mark=''\n"
+       "stage_path=''; stage_dev=''; stage_ino=''; stage_armed=0\n"
+       "clean=0\n"
+       "while IFS= read -r line; do\n"
+       "  case \"$line\" in\n"
+       "    DONE) clean=1; break ;;\n"
+       "    'JOB '*)\n"
+       "      _oifs=$IFS; set -f; IFS=' '; set -- ${line#JOB }; set +f; IFS=$_oifs\n"
+       "      job_pid=${1:-}; job_start=${2:-0}; job_mark=${3:-}\n"
+       "      printf 'ACK\\n' ;;\n"
+       "    JOB_CLEAR)\n"
+       "      job_pid=''; job_start=0; job_mark=''\n"
+       "      printf 'ACK\\n' ;;\n"
+       "    'STAGE_PRE '*)\n"
+       "      stage_path=${line#STAGE_PRE }\n"
+       "      stage_dev=''; stage_ino=''; stage_armed=1\n"
+       "      printf 'ACK\\n' ;;\n"
+       "    'STAGE_INO '*)\n"
+       "      _oifs=$IFS; set -f; IFS=' '; set -- ${line#STAGE_INO }; set +f; IFS=$_oifs\n"
+       "      stage_dev=${1:-}; stage_ino=${2:-}\n"
+       "      printf 'ACK\\n' ;;\n"
+       "    STAGE_COMMIT)\n"
+       "      stage_armed=0; stage_path=''; stage_dev=''; stage_ino=''\n"
+       "      printf 'ACK\\n' ;;\n"
+       "  esac\n"
+       "done\n"
+       "if [ \"$clean\" = '1' ]; then\n"
+       "  kill_dlw\n"
+       "  exit 0\n"
+       "fi\n"
+       "exec >/dev/null 2>&1\n"
+       "kill_dlw\n"
+       "collect_fam() {\n"
+       "  _fam=' '; _nodes=''; _efiles=''\n"
+       "  _root_alive=0; _root_recycled=0\n"
+       "  if [ -n \"$job_pid\" ] && [ \"$job_pid\" != '0' ] && [ -n \"$job_start\" ] && [ \"$job_start\" != '0' ]; then\n"
+       "    if read_stat \"$job_pid\"; then\n"
+       "      if [ \"$_st_start\" = \"$job_start\" ]; then _root_alive=1; else _root_recycled=1; fi\n"
+       "    fi\n"
+       "  fi\n"
+       "  for _pd in /proc/[0-9]*; do\n"
+       "    _dp=${_pd#/proc/}\n"
+       "    [ \"$_dp\" = \"$$\" ] && continue\n"
+       "    [ -n \"$dlwpid\" ] && [ \"$_dp\" = \"$dlwpid\" ] && continue\n"
+       "    [ -r \"/proc/$_dp/environ\" ] || continue\n"
+       "    if read_stat \"$_dp\" && [ \"$_st_state\" != 'Z' ] && [ \"$_st_state\" != 'X' ]; then\n"
+       "      if [ \"$wt0\" = '0' ] || [ \"$_st_start\" -ge \"$wt0\" ] 2>/dev/null; then\n"
+       "        _nodes=\"$_nodes $_dp:$_st_ppid:$_st_pgrp:$_st_sid:$_st_start\"\n"
+       "        _efiles=\"$_efiles /proc/$_dp/environ\"\n"
+       "      fi\n"
+       "    fi\n"
+       "  done\n"
+       "  _marked=' '\n"
+       "  if [ -n \"$_efiles\" ] && [ -n \"$grepbin\" ]; then\n"
+       "    if [ -n \"$runmark\" ]; then\n"
+       "      set -f; _mh=$(\"$grepbin\" -a -F -l -- \"$runmark\" $_efiles 2>/dev/null || :); set +f\n"
+       "      for _hf in $_mh; do _hp=${_hf#/proc/}; _hp=${_hp%/environ}; _marked=\"$_marked$_hp \"; done\n"
+       "    fi\n"
+       "    if [ -n \"$job_mark\" ]; then\n"
+       "      set -f; _mh=$(\"$grepbin\" -a -F -l -- \"$job_mark\" $_efiles 2>/dev/null || :); set +f\n"
+       "      for _hf in $_mh; do _hp=${_hf#/proc/}; _hp=${_hp%/environ}; _marked=\"$_marked$_hp \"; done\n"
+       "    fi\n"
+       "  fi\n"
+       "  _root_active=0\n"
+       "  if [ \"$_root_alive\" = '1' ]; then\n"
+       "    _root_active=1\n"
+       "  elif [ \"$_root_recycled\" = '0' ] && [ -n \"$job_pid\" ] && [ \"$job_pid\" != '0' ] && [ \"$job_start\" != '0' ]; then\n"
+       "    set -f\n"
+       "    for _nd in $_nodes; do\n"
+       "      _oifs=$IFS; IFS=':'; set -- $_nd; IFS=$_oifs\n"
+       "      case \"$_marked\" in\n"
+       "        *\" $1 \"*) if [ \"$3\" = \"$job_pid\" ] || [ \"$4\" = \"$job_pid\" ]; then _root_active=1; break; fi ;;\n"
+       "      esac\n"
+       "    done\n"
+       "    set +f\n"
+       "  fi\n"
+       "  set -f\n"
+       "  for _nd in $_nodes; do\n"
+       "    _oifs=$IFS; IFS=':'; set -- $_nd; IFS=$_oifs\n"
+       "    _p=$1; _pg=$3; _sd=$4; _st=$5; _hit=0\n"
+       "    case \"$_marked\" in *\" $_p \"*) _hit=1 ;; esac\n"
+       "    if [ \"$_hit\" = '0' ] && [ \"$_root_active\" = '1' ]; then\n"
+       "      if [ \"$_p\" = \"$job_pid\" ] || [ \"$_pg\" = \"$job_pid\" ] || [ \"$_sd\" = \"$job_pid\" ]; then\n"
+       "        if [ \"$_st\" -ge \"$job_start\" ] 2>/dev/null; then _hit=1; fi\n"
+       "      fi\n"
+       "    fi\n"
+       "    if [ \"$_hit\" = '1' ]; then _fam=\"$_fam$_p:$_st \"; fi\n"
+       "  done\n"
+       "  if [ \"$_fam\" != ' ' ]; then\n"
+       "    _added=1\n"
+       "    while [ \"$_added\" = '1' ]; do\n"
+       "      _added=0\n"
+       "      for _nd in $_nodes; do\n"
+       "        _oifs=$IFS; IFS=':'; set -- $_nd; IFS=$_oifs\n"
+       "        _p=$1; _pp=$2; _pg=$3; _sd=$4; _st=$5\n"
+       "        case \"$_fam\" in *\" $_p:\"*) continue ;; esac\n"
+       "        if { fam_start \"$_pp\" && [ \"$_st\" -ge \"$_fs\" ] 2>/dev/null; } || \\\n"
+       "           { fam_start \"$_pg\" && [ \"$_st\" -ge \"$_fs\" ] 2>/dev/null; } || \\\n"
+       "           { fam_start \"$_sd\" && [ \"$_st\" -ge \"$_fs\" ] 2>/dev/null; }; then\n"
+       "          _fam=\"$_fam$_p:$_st \"; _added=1\n"
+       "        fi\n"
+       "      done\n"
+       "    done\n"
+       "  fi\n"
+       "  set +f\n"
+       "}\n"
+       "if [ \"$stage_armed\" = '1' ] && [ -n \"$stage_path\" ] && [ -f \"$stage_path\" ] && [ ! -L \"$stage_path\" ]; then\n"
+       "  _do_rm=0\n"
+       "  if [ -n \"$stage_dev\" ] && [ -n \"$stage_ino\" ]; then\n"
+       "    if [ -n \"$statbin\" ] && [ -x \"$statbin\" ]; then\n"
+       "      _got=$(\"$statbin\" -c '%d %i' -- \"$stage_path\" 2>/dev/null || :)\n"
+       "      if [ \"$_got\" = \"$stage_dev $stage_ino\" ]; then _do_rm=1; fi\n"
+       "    else\n"
+       "      _do_rm=1\n"
+       "    fi\n"
+       "  else\n"
+       "    _do_rm=1\n"
+       "  fi\n"
+       "  if [ \"$_do_rm\" = '1' ]; then \"$rmbin\" -f -- \"$stage_path\" 2>/dev/null || :; fi\n"
+       "fi\n"
+       "sleep 0.04 2>/dev/null || :\n"
+       "_quiet=0; _round=0; _had_hit=0\n"
+       "while [ \"$_round\" -lt 10 ]; do\n"
+       "  _round=$((_round + 1))\n"
+       "  collect_fam\n"
+       "  if [ \"$_fam\" = ' ' ]; then\n"
+       "    _quiet=$((_quiet + 1))\n"
+       "    if [ \"$_had_hit\" = '0' ] || [ \"$_quiet\" -ge 2 ]; then break; fi\n"
+       "    sleep 0.03 2>/dev/null || :\n"
+       "    continue\n"
+       "  fi\n"
+       "  _had_hit=1; _quiet=0\n"
+       "  _f1=$_fam\n"
+       "  signal_fam STOP \"$_f1\"\n"
+       "  collect_fam\n"
+       "  _f2=$_fam\n"
+       "  signal_fam STOP \"$_f2\"\n"
+       "  signal_fam KILL \"$_f1 $_f2\"\n"
+       "  sleep 0.02 2>/dev/null || :\n"
+       "done\n"
+       "if [ -d \"$sdir\" ] && [ ! -L \"$sdir\" ]; then\n"
+       "  if [ -n \"$chbin\" ]; then \"$chbin\" -R u+rwx -- \"$sdir\" 2>/dev/null || :; fi\n"
+       "  \"$rmbin\" -rf -- \"$sdir\" 2>/dev/null || :\n"
+       "fi\n"
+       "exit 0\n"))
+
+;; Remove private scratch dir inside parent-fd via FD-relative cleanup and close dir-fd.
+(def- cleanup-private-dir! ((tools SysTools) (parent-fd i64) (name str) (dir-fd i64) (dir-path str)) -> bool (!fs !fs-ro !exec)
+  (unwind-protect
+    (if (same-dir? parent-fd name dir-fd)
+      (progn
+        (ensure-dir-rwx tools parent-fd name dir-path)
+        (clear-dir-fd tools dir-fd dir-path)
+        (if (same-dir? parent-fd name dir-fd) (fd-unlinkat parent-fd name 512))))
+    (fd-close dir-fd))
+  t)
+
+;; Run thunk with a private mode-0700 FD-relative scratch directory (path, dir-fd, run-mark, dog-handle) and a required
+;; READY-acknowledged watchdog spawned BEFORE fd-mkdirat (zero SIGKILL leak window across scratch + publication).
+(def- (with-private-scratch-try a !e) ((tools SysTools) (l (? Launcher)) (base str) (parent-fd i64) (tries i64)
+                                       (thunk (fn (str i64 str i64) a !e))) -> a (!io !fs !fs-ro !exec !try !e)
+  (if (fx<= tries 0)
+    (error (cat "cannot create private 0700 scratch directory in " base))
+    (let* ((name (cat "ad_synth_bench." (sh/rand-hex 12)))
+           (dir-path (join-path base name))
+           (run-mark (cat "ALIEN_DIFF_SYNTH_RUN=" (sh/rand-hex 12)))
+           (sid (self-id))
+           (lpid (if (null l) "0" (str (launcher-pid l))))
+           (lstart (if (null l) "0" (str (launcher-starttime l))))
+           (dog-r (rio/try-result
+                    (lambda () -> i64
+                      (proc-spawn (list (systools-setsid tools) (systools-sh tools) "-c"
+                                        (scratch-watchdog-sh) "_" dir-path (systools-rm tools)
+                                        (systools-chmod tools) (systools-kill tools)
+                                        (or (systools-stat tools) "") run-mark (or (systools-grep tools) "")
+                                        lpid lstart (str (car sid)) (str (cdr sid)))))))
+           (dog (match dog-r ((res/Ok h) h) ((res/Err _e) -1)))
+           (ready-ok (and (fx>= dog 0)
+                          (equal (res/result-unwrap-or
+                                   (rio/try-result (lambda () -> (? str) (proc-read-line dog))) nil)
+                                 "READY"))))
+      (if (not ready-ok)
+        (progn
+          (if (fx>= dog 0)
+            (progn
+              (rio/try-result (lambda () -> bool (progn (proc-write dog "DONE\n") (proc-write dog nil) t)))
+              (rio/try-result (lambda () -> i64 (proc-wait dog)))))
+          (error "failed to start ready scratch watchdog"))
+        (let ((rc (fd-mkdirat parent-fd name 448)))
+          (cond
+            ((fx= rc -17)
+             (rio/try-result (lambda () -> bool (progn (proc-write dog "DONE\n") (proc-write dog nil) t)))
+             (rio/try-result (lambda () -> i64 (proc-wait dog)))
+             (with-private-scratch-try tools l base parent-fd (fx- tries 1) thunk))
+            ((not (fx= rc 0))
+             (rio/try-result (lambda () -> bool (progn (proc-write dog "DONE\n") (proc-write dog nil) t)))
+             (rio/try-result (lambda () -> i64 (proc-wait dog)))
+             (error (cat "cannot create private 0700 scratch directory in " base " (" (errno-str rc) ")")))
+            (t
+             (ensure-child-dir-mode! tools parent-fd name 448 "0700" t)
+             (let* ((dir-fd (fd-openat parent-fd name 576 0))
+                    (tr (unwind-protect
+                          (if (or (fx< dir-fd 0) (not (same-dir? parent-fd name dir-fd)))
+                            (res/Err (cat "cannot open private 0700 scratch directory " dir-path))
+                            (rio/try-result (lambda () -> a (funcall thunk dir-path dir-fd run-mark dog))))
+                          (progn
+                            (rio/try-result
+                              (lambda () -> bool
+                                (if (fx>= dir-fd 0)
+                                  (cleanup-private-dir! tools parent-fd name dir-fd dir-path)
+                                  (progn (fd-unlinkat parent-fd name 512) t))))
+                            (rio/try-result (lambda () -> bool (progn (proc-write dog "DONE\n") (proc-write dog nil) t)))
+                            (rio/try-result (lambda () -> i64 (proc-wait dog))))))
+                    (left (vecp (fd-fstatat parent-fd name 1))))
+               (match tr
+                 ((res/Err e) (error (if left (cat e " (and failed to remove " dir-path ")") e)))
+                 ((res/Ok v) (if left (error (cat "cannot remove scratch directory " dir-path)) v)))))))))))
+
+;; Open TMPDIR parent fd and execute thunk inside a private mode-0700 watchdog-guarded scratch directory.
+(def- (with-private-scratch a !e) ((tools SysTools) (l (? Launcher)) (thunk (fn (str i64 str i64) a !e)))
+  -> a (!io !fs !fs-ro !exec !try !e)
+  (let* ((base (temp-root))
+         (parent-fd (fd-open base 512 0)))
+    (if (fx< parent-fd 0)
+      (error (cat "cannot open temporary directory root " base " (" (errno-str parent-fd) ")")))
+    (unwind-protect
+      (with-private-scratch-try tools l base parent-fd 16 thunk)
+      (fd-close parent-fd))))
+
+;; ---- Streaming Exact-Parity Safetensors & Synthetic Checkpoint Builders ----
+
+;; Open or create a single child subdirectory name inside open dir-fd at exact mode 0700.
+(def- mkdir-open-child ((tools SysTools) (parent-fd i64) (name str)) -> i64 (!fs !fs-ro !exec !try)
+  (let ((rc (fd-mkdirat parent-fd name 448)))
+    (if (not (or (fx= rc 0) (fx= rc -17)))
+      (error (cat "cannot create scratch subdir " name " (" (errno-str rc) ")")))
+    (ensure-child-dir-mode! tools parent-fd name 448 "0700" t)
+    (let ((fd (fd-openat parent-fd name 576 0)))
+      (if (or (fx< fd 0) (not (same-dir? parent-fd name fd)))
+        (progn (if (fx>= fd 0) (fd-close fd)) (error (cat "cannot open scratch subdir " name)))
+        fd))))
+
+;; Write a small private text file (such as config.json) inside open dir-fd at exact mode 0600.
+(def- write-scratch-file! ((tools SysTools) (dir-fd i64) (leaf str) (data str)) -> bool (!io !fs !fs-ro !exec !try)
+  (if (not (file-size-admitted? (len data)))
+    (error (cat "file size limit refuses scratch file " leaf)))
+  (let ((fd (fd-openat dir-fd leaf 77 384)))
+    (if (fx< fd 0)
+      (error (cat "cannot create scratch file " leaf " (" (errno-str fd) ")")))
+    (let ((err (unwind-protect
+                 (or (pwrite-all fd data 0)
+                     (ensure-fd-mode! tools fd 384 "0600" leaf))
+                 (fd-close fd))))
+      (if (null err) t (error (cat "cannot write scratch file " leaf " (" err ")"))))))
+
+;; Stream tile repeatedly to open fd from file offset off until rem bytes are written (checking launcher liveness).
+(def- stream-tile-loop ((l (? Launcher)) (fd i64) (tile str) (tile-len i64) (off int) (rem int) (step i64))
+  -> (? str) (!io !fs !fs-ro !try)
+  (cond
+    ((<= rem 0) nil)
+    ((and (fx= (fxand step 15) 0) (not (launcher-alive? l))) "alien-run launcher exited")
+    (t
+     (let* ((chunk-len (if (< rem tile-len) (if (fixnump rem) rem tile-len) tile-len))
+            (buf (if (fx= chunk-len tile-len) tile (sub tile 0 chunk-len)))
+            (err (pwrite-all fd buf off)))
+       (if (not (null err))
+         err
+         (stream-tile-loop l fd tile tile-len (+ off chunk-len) (- rem chunk-len) (fx+ step 1)))))))
+
+;; Stream a BF16 safetensors file inside open dir-fd using a precomputed 1 MiB exact NumPy PCG64+Ziggurat BF16 tile.
+(def- write-bf16-safetensors-at! ((tools SysTools) (l (? Launcher)) (dir-fd i64) (leaf str)
+                                  (specs (list core/Bf16Spec)) (tile str))
+  -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((hp (core/bf16-safetensors-header specs))
+         (hb (car hp))
+         (data-bytes (cdr hp))
+         (hdr-len (len hb))
+         (total-bytes (+ (+ 8 hdr-len) data-bytes)))
+    (if (not (file-size-admitted? total-bytes))
+      (error (cat "file size limit refuses safetensors file " leaf " (" (str total-bytes) " bytes)")))
+    (let ((fd (fd-openat dir-fd leaf 77 384)))
+      (if (fx< fd 0)
+        (error (cat "cannot create safetensors file " leaf " (" (errno-str fd) ")")))
+      (let ((err (unwind-protect
+                   (or (pwrite-all fd (core/u64-le-bytes hdr-len) 0)
+                       (pwrite-all fd hb 8)
+                       (stream-tile-loop l fd tile (len tile) (+ 8 hdr-len) data-bytes 0)
+                       (ensure-fd-mode! tools fd 384 "0600" leaf))
+                   (fd-close fd))))
+        (if (null err) t (error (cat "cannot write safetensors file " leaf " (" err ")")))))))
+
+;; Stream exact NumPy PCG64+Ziggurat F32 tensor elements in 1 MiB (262,144 F32) chunks threading PCG64 state.
+(def- stream-f32-chunks ((l (? Launcher)) (fd i64) (zig core/ZigTable) (state i64-vec)
+                         (elem-rem i64) (scale f64) (file-off int)) -> (? str) (!io !fs !fs-ro !try)
+  (cond
+    ((fx<= elem-rem 0) nil)
+    ((not (launcher-alive? l)) "alien-run launcher exited")
+    (t
+     (let* ((cnt (if (fx< elem-rem 262144) elem-rem 262144))
+            (cr (core/gen-f32-chunk-state zig state cnt scale))
+            (chunk (car cr))
+            (err (pwrite-all fd chunk file-off)))
+       (if (not (null err))
+         err
+         (stream-f32-chunks l fd zig (cdr cr) (fx- elem-rem cnt) scale (+ file-off (len chunk))))))))
+
+;; Write DiT conditioning safetensors file (z0 F32 + class_ids I32) inside scratch-fd (exact HEAD^ SHA-256 parity).
+(def- write-cond-dit-at! ((tools SysTools) (l (? Launcher)) (zig core/ZigTable) (scratch-fd i64)
+                          (leaf str) (batch i64))
+  -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((hp (core/cond-dit-header batch))
+         (hb (car hp))
+         (data-bytes (cdr hp))
+         (hdr-len (len hb))
+         (total-bytes (+ (+ 8 hdr-len) data-bytes))
+         (z0-elems (fx* (fx* batch 4) 1024))
+         (z0-bytes (fxshl z0-elems 2)))
+    (if (not (file-size-admitted? total-bytes))
+      (error (cat "file size limit refuses conditioning file " leaf)))
+    (let ((fd (fd-openat scratch-fd leaf 77 384)))
+      (if (fx< fd 0)
+        (error (cat "cannot create conditioning file " leaf " (" (errno-str fd) ")")))
+      (let ((err (unwind-protect
+                   (or (pwrite-all fd (core/u64-le-bytes hdr-len) 0)
+                       (pwrite-all fd hb 8)
+                       (stream-f32-chunks l fd zig (core/pcg-init-state 7) z0-elems 0.5 (+ 8 hdr-len))
+                       (pwrite-all fd (core/gen-i32-repeat batch 207) (+ (+ 8 hdr-len) z0-bytes))
+                       (ensure-fd-mode! tools fd 384 "0600" leaf))
+                   (fd-close fd))))
+        (if (null err) t (error (cat "cannot write conditioning file " leaf " (" err ")")))))))
+
+;; Write FLUX conditioning safetensors file (z0, prompt_embeds, pooled_prompt_embeds F32) inside scratch-fd (exact HEAD^ SHA-256 parity).
+(def- write-cond-flux-at! ((tools SysTools) (l (? Launcher)) (zig core/ZigTable) (scratch-fd i64)
+                           (leaf str) (h i64) (w i64))
+  -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((hp (core/cond-flux-header h w))
+         (hb (car hp))
+         (data-bytes (cdr hp))
+         (hdr-len (len hb))
+         (total-bytes (+ (+ 8 hdr-len) data-bytes))
+         (z0-elems (fx* (fx* 16 (fx/ h 8)) (fx/ w 8)))
+         (pe-elems (fx* 512 4096))
+         (po-elems 768)
+         (off0 (+ 8 hdr-len))
+         (off1 (+ off0 (fxshl z0-elems 2)))
+         (off2 (+ off1 (fxshl pe-elems 2))))
+    (if (not (file-size-admitted? total-bytes))
+      (error (cat "file size limit refuses conditioning file " leaf)))
+    (let ((fd (fd-openat scratch-fd leaf 77 384)))
+      (if (fx< fd 0)
+        (error (cat "cannot create conditioning file " leaf " (" (errno-str fd) ")")))
+      (let ((err (unwind-protect
+                   (or (pwrite-all fd (core/u64-le-bytes hdr-len) 0)
+                       (pwrite-all fd hb 8)
+                       (stream-f32-chunks l fd zig (core/pcg-init-state 7) z0-elems 0.1 off0)
+                       (stream-f32-chunks l fd zig (core/pcg-init-state 8) pe-elems 0.05 off1)
+                       (stream-f32-chunks l fd zig (core/pcg-init-state 9) po-elems 0.05 off2)
+                       (ensure-fd-mode! tools fd 384 "0600" leaf))
+                   (fd-close fd))))
+        (if (null err) t (error (cat "cannot write conditioning file " leaf " (" err ")")))))))
+
+;; Build synthetic DiT checkpoint tree under scratch-fd/dit.
+(def- build-synthetic-dit! ((tools SysTools) (l (? Launcher)) (scratch-fd i64) (tiny? bool) (tile str))
+  -> bool (!io !fs !fs-ro !exec !try)
+  (let ((root (mkdir-open-child tools scratch-fd "dit")))
+    (unwind-protect
+      (progn
+        (let ((xf (mkdir-open-child tools root "transformer")))
+          (unwind-protect
+            (progn
+              (write-scratch-file! tools xf "config.json" (core/dit-transformer-config-json))
+              (write-bf16-safetensors-at! tools l xf "diffusion_pytorch_model.safetensors" (core/model-xf-specs "dit" tiny?) tile))
+            (fd-close xf)))
+        (let ((vd (mkdir-open-child tools root "vae")))
+          (unwind-protect
+            (progn
+              (write-scratch-file! tools vd "config.json" (core/dit-vae-config-json))
+              (write-bf16-safetensors-at! tools l vd "diffusion_pytorch_model.safetensors" (core/model-vae-specs "dit" tiny?) tile))
+            (fd-close vd)))
+        (let ((sd (mkdir-open-child tools root "scheduler")))
+          (unwind-protect
+            (write-scratch-file! tools sd "scheduler_config.json" (core/dit-scheduler-config-json))
+            (fd-close sd)))
+        t)
+      (fd-close root))))
+
+;; Build synthetic FLUX checkpoint tree under scratch-fd/flux.
+(def- build-synthetic-flux! ((tools SysTools) (l (? Launcher)) (scratch-fd i64) (tiny? bool) (tile str))
+  -> bool (!io !fs !fs-ro !exec !try)
+  (let ((root (mkdir-open-child tools scratch-fd "flux")))
+    (unwind-protect
+      (progn
+        (let ((xf (mkdir-open-child tools root "transformer")))
+          (unwind-protect
+            (progn
+              (write-scratch-file! tools xf "config.json" (core/flux-transformer-config-json))
+              (write-bf16-safetensors-at! tools l xf "diffusion_pytorch_model.safetensors" (core/model-xf-specs "flux" tiny?) tile))
+            (fd-close xf)))
+        (let ((vd (mkdir-open-child tools root "vae")))
+          (unwind-protect
+            (progn
+              (write-scratch-file! tools vd "config.json" (core/flux-vae-config-json))
+              (write-bf16-safetensors-at! tools l vd "diffusion_pytorch_model.safetensors" (core/model-vae-specs "flux" tiny?) tile))
+            (fd-close vd)))
+        (let ((sd (mkdir-open-child tools root "scheduler")))
+          (unwind-protect
+            (write-scratch-file! tools sd "scheduler_config.json" (core/flux-scheduler-config-json))
+            (fd-close sd)))
+        t)
+      (fd-close root))))
+
+;; True when any workload in ws matches arch ("dit" or "flux").
+(def- any-arch? ((ws (list core/Workload)) (arch str)) -> bool
+  (cond
+    ((null ws) nil)
+    ((equal (core/workload-arch (car ws)) arch) t)
+    (t (any-arch? (cdr ws) arch))))
+
+;; ---- Dash-Safe Isolated Subprocess Runner & PID-Reuse-Safe (mark + pid/starttime) Teardown ----
+
+;; Identity (pid, starttime) of this process from /proc/self/stat.
+(def- self-id () -> (pair i64 int) (!io !fs !fs-ro !try)
+  (let* ((pid-s (res/result-unwrap-or
+                  (rio/try-result (lambda () -> str (or (sys-readlink "/proc/self") ""))) ""))
+         (pid (or (core/parse-pos-i64 pid-s) 0))
+         (txt (read-proc-bounded "/proc/self/stat"))
+         (st (if (null txt) nil (core/parse-proc-stat txt))))
+    (cons pid (if (null st) 0 (core/procstat-starttime st)))))
+
+;; True while pid is alive (non-Z, non-X) with exact expected starttime.
+(def- proc-alive-match? ((pid i64) (want-start int)) -> bool (!io !fs !fs-ro !try)
+  (if (or (fx<= pid 1) (<= want-start 0))
+    nil
+    (let ((txt (read-proc-bounded (cat "/proc/" (str pid) "/stat"))))
+      (if (null txt)
+        nil
+        (let ((ps (core/parse-proc-stat txt)))
+          (and (not (null ps))
+               (= (core/procstat-starttime ps) want-start)
+               (not (equal (core/procstat-state ps) "Z"))
+               (not (equal (core/procstat-state ps) "X"))))))))
+
+;; Read all bytes from open fd starting at off.
+(def- read-all-fd ((fd i64) (off i64) (acc StrList)) -> str (!fs-ro !try)
+  (match (rio/try-result (lambda () -> (? str) (let ((c (fd-pread fd 65536 off))) (if (stringp c) c nil))))
+    ((res/Ok chunk)
+     (if (or (null chunk) (fx= (len chunk) 0))
+       (string-join (reverse acc) "")
+       (read-all-fd fd (fx+ off (len chunk)) (cons chunk acc))))
+    ((res/Err _e) (string-join (reverse acc) ""))))
+
+;; Read private regular file leaf inside open dir-fd without following symlinks.
+(def- read-private-file ((dir-fd i64) (name str)) -> str (!fs !fs-ro !try)
+  (let ((fd (fd-openat dir-fd name 448 0)))
+    (if (fx< fd 0) "" (unwind-protect (read-all-fd fd 0 nil) (fd-close fd)))))
+
+;; True when /proc/<pid>/environ contains exact NUL-delimited entry needle ("\0KEY=VAL\0").
+(def- proc-has-env-mark? ((proc-fd i64) (pid-str str) (needle str)) -> bool (!io !fs !fs-ro !try)
+  (let ((efd (fd-openat proc-fd (cat pid-str "/environ") 64 0)))
+    (if (fx< efd 0)
+      nil
+      (let ((raw (unwind-protect (read-proc-loop efd 0 262144 nil) (fd-close efd))))
+        (and (not (null raw)) (fx>= (string-find (cat (bytes-byte 0) raw (bytes-byte 0)) needle 0) 0))))))
+
+;; Snapshot live (non-Z, non-X) processes owned by my-uid with starttime >= min-t, plus marked pid->starttime map.
+(def- snapshot-proc-loop ((proc-fd i64) (entries StrList) (my-uid i64) (self-pid i64) (min-t int)
+                          (needle str) (nodes (list core/ProcNode)) (marked (map i64 int)))
+  -> (pair (list core/ProcNode) (map i64 int)) (!io !fs !fs-ro !try)
+  (if (null entries)
+    (cons nodes marked)
+    (let* ((e (car entries))
+           (pid (core/parse-pos-i64 e)))
+      (if (or (null pid) (fx= pid self-pid))
+        (snapshot-proc-loop proc-fd (cdr entries) my-uid self-pid min-t needle nodes marked)
+        (let ((skip-uid (and (fx>= my-uid 0)
+                             (let ((st (fd-fstatat proc-fd e 1)))
+                               (or (not (vecp st)) (not (fx= (at st 2) my-uid)))))))
+          (if skip-uid
+            (snapshot-proc-loop proc-fd (cdr entries) my-uid self-pid min-t needle nodes marked)
+            (let ((sfd (fd-openat proc-fd (cat e "/stat") 64 0)))
+              (if (fx< sfd 0)
+                (snapshot-proc-loop proc-fd (cdr entries) my-uid self-pid min-t needle nodes marked)
+                (let* ((text (unwind-protect (read-proc-loop sfd 0 8192 nil) (fd-close sfd)))
+                       (ps (if (null text) nil (core/parse-proc-stat text))))
+                  (if (or (null ps)
+                          (equal (core/procstat-state ps) "Z")
+                          (equal (core/procstat-state ps) "X")
+                          (and (> min-t 0) (< (core/procstat-starttime ps) min-t)))
+                    (snapshot-proc-loop proc-fd (cdr entries) my-uid self-pid min-t needle nodes marked)
+                    (let* ((st (core/procstat-starttime ps))
+                           (nd (core/make-procnode pid (core/procstat-ppid ps) (core/procstat-pgrp ps)
+                                                   (core/procstat-sid ps) st))
+                           (hit (and (fx> (len needle) 2) (proc-has-env-mark? proc-fd e needle))))
+                      (snapshot-proc-loop proc-fd (cdr entries) my-uid self-pid min-t needle
+                                          (cons nd nodes) (if hit (put marked pid st) marked)))))))))))))
+
+;; Filter family to members not yet STOPped (keyed by pid -> starttime).
+(def- fresh-unstopped ((fam (list core/ProcNode)) (stopped (map i64 int)) (acc (list core/ProcNode))) -> (list core/ProcNode)
+  (if (null fam)
+    acc
+    (let ((p (car fam)))
+      (if (= (get-or stopped (core/procnode-pid p) -1) (core/procnode-starttime p))
+        (fresh-unstopped (cdr fam) stopped acc)
+        (fresh-unstopped (cdr fam) stopped (cons p acc))))))
+
+;; Record newly stopped processes in stopped map.
+(def- add-stopped ((fam (list core/ProcNode)) (stopped (map i64 int))) -> (map i64 int)
+  (if (null fam)
+    stopped
+    (let ((p (car fam)))
+      (add-stopped (cdr fam) (put stopped (core/procnode-pid p) (core/procnode-starttime p))))))
+
+;; Re-verify (pid, starttime) immediately before signaling so recycled PIDs are never signaled.
+(def- verified-live-pids ((fam (list core/ProcNode)) (acc StrList)) -> StrList (!io !fs !fs-ro !try)
+  (if (null fam)
+    acc
+    (let ((p (car fam)))
+      (verified-live-pids (cdr fam)
+        (if (proc-alive-match? (core/procnode-pid p) (core/procnode-starttime p))
+          (cons (str (core/procnode-pid p)) acc)
+          acc)))))
+
+;; Send canonical POSIX "$kill_bin -s <sig> -- <pids...>" to verified live members only.
+(def- signal-verified! ((tools SysTools) (sig str) (fam (list core/ProcNode))) -> bool (!io !fs !fs-ro !exec !try)
+  (let ((ids (verified-live-pids fam nil)))
+    (if (null ids)
+      t
+      (progn (sh/exec-cmd (append (list (systools-kill tools) "-s" sig "--") ids) "") t))))
+
+;; PID-reuse-safe job sweep: snapshots /proc, retires recycled/gone roots via core/retire-gone-roots & core/proc-family,
+;; STOPs fresh members before KILLing, and loops until two consecutive quiet scans find 0 survivors.
+(def- sweep-job-loop ((tools SysTools) (job-mark str) (pgid i64) (rstart int) (min-t int)
+                      (self-pid i64) (stopped (map i64 int)) (quiet bool) (tries i64))
+  -> bool (!io !fs !fs-ro !exec !try !actors)
+  (if (fx<= tries 0)
+    t
+    (let ((pfd (fd-open "/proc" 576 0)))
+      (if (fx< pfd 0)
+        t
+        (let* ((st (fd-fstatat pfd "self" 0))
+               (my-uid (if (vecp st) (at st 2) -1))
+               (needle (cat (bytes-byte 0) job-mark (bytes-byte 0)))
+               (ltxt (if (fx> pgid 1) (read-proc-bounded (cat "/proc/" (str pgid) "/stat")) nil))
+               (lstat (if (null ltxt) nil (core/parse-proc-stat ltxt)))
+               (snap (unwind-protect
+                       (let ((es (fd-readdir pfd)))
+                         (if (pairp es)
+                           (snapshot-proc-loop pfd es my-uid self-pid min-t needle nil (map))
+                           (cons nil (map))))
+                       (fd-close pfd)))
+               (fam (core/proc-family (car snap) (cdr snap) lstat pgid rstart)))
+          (cond
+            ((and quiet (null fam)) t)
+            ((null fam)
+             (recv-timeout 5)
+             (sweep-job-loop tools job-mark pgid rstart min-t self-pid stopped t (fx- tries 1)))
+            (t
+             (let ((fresh (fresh-unstopped fam stopped nil)))
+               (if (not (null fresh))
+                 (progn
+                   (signal-verified! tools "STOP" fresh)
+                   (sweep-job-loop tools job-mark pgid rstart min-t self-pid (add-stopped fresh stopped) nil (fx- tries 1)))
+                 (progn
+                   (signal-verified! tools "KILL" fam)
+                   (recv-timeout 10)
+                   (sweep-job-loop tools job-mark pgid rstart min-t self-pid stopped nil (fx- tries 1))))))))))))
+
+;; Split space-separated tokens from metadata string "M REC_PID REC_START T0 SH_PID SH_START".
+(def- split-meta-words ((s str) (i i64) (acc StrList)) -> StrList
+  (cond
+    ((fx>= i (len s)) (reverse acc))
+    ((fx= (byte s i) 32) (split-meta-words s (fx+ i 1) acc))
+    (t (let* ((sp (string-find s " " i))
+              (end (if (fx< sp 0) (len s) sp)))
+         (split-meta-words s end (cons (sub s i end) acc))))))
+
+;; Parse "M REC_PID REC_START T0 SH_PID SH_START" into (vec pgid rstart min-t sh-pid sh-start).
+(def- parse-meta-line ((meta str) (fallback-t0 int)) -> (tuple i64 int int i64 int)
+  (let ((ws (split-meta-words (core/trim meta) 0 nil)))
+    (if (or (fx< (length ws) 4) (not (equal (nth 0 ws) "M")))
+      (vec 0 0 fallback-t0 0 0)
+      (let* ((pgid (or (core/parse-pos-i64 (nth 1 ws)) 0))
+             (rstart (or (core/parse-nonneg-int (nth 2 ws)) 0))
+             (wt0 (or (core/parse-nonneg-int (nth 3 ws)) 0))
+             (sh-pid (if (fx>= (length ws) 5) (or (core/parse-pos-i64 (nth 4 ws)) 0) 0))
+             (sh-start (if (fx>= (length ws) 6) (or (core/parse-nonneg-int (nth 5 ws)) 0) 0))
+             (min-t (cond ((> rstart 0) rstart) ((> wt0 0) wt0) (t fallback-t0))))
+        (vec pgid rstart min-t sh-pid sh-start)))))
+
+;; Run verified PID-reuse-safe job sweep for a completed or aborted child invocation.
+(def- sweep-from-meta ((tools SysTools) (job-mark str) (meta-vec (tuple i64 int int i64 int)) (self-pid i64))
+  -> bool (!io !fs !fs-ro !exec !try !actors)
+  (sweep-job-loop tools job-mark (at meta-vec 0) (at meta-vec 1) (at meta-vec 2) self-pid (map) nil 30))
+
+;; Dash-safe POSIX /bin/sh child wrapper:
+;; - Traps INT (130), TERM (143), HUP (129), QUIT (131), AND USR1 (143) so cancellation works even if the
+;;   caller inherited SIG_IGN for INT/TERM (e.g. non-interactive background job or unshare -f).
+;; - Never uses a $CTL FIFO (eliminating wait_for_partner deadlocks under finite RLIMIT_FSIZE):
+;;   emits "M <rec_pid> <rec_start> <t0> <$$> <t0>\n" on fd 1 pipe immediately after cpid=$!, then "D <rc>\n" after wait.
+;; - Starts parent-EOF watcher (and alien-run launcher watcher when LPID != 0) BEFORE launching child, both with
+;;   ">/dev/null 2>&1" so SIGKILL of the wrapper NEVER hangs the driver waiting on fd 1 EOF; both send USR1 + TERM.
+;; - Performs full /proc ppid + pgid + sid + JOBMARK fixpoint closure BEFORE signaling the leader, re-verifying
+;;   (pid, starttime) immediately before both STOP and KILL (zero recycled-PID risk, catches env -i descendants).
+(def- child-runner-sh () -> str
+  (cat "KILLBIN=$1; OUT=$2; ERR=$3; LPID=$4; LSTART=$5; PPID_EXP=$6; PSTART_EXP=$7; GREPBIN=$8; JOBMARK=$9; shift 9\n"
+       "exec 4<&0 </dev/null\n"
+       "read_stat() {\n"
+       "  _p=$1; _st_state=''; _st_ppid=''; _st_pgrp=''; _st_sid=''; _st_start=''\n"
+       "  { IFS= read -r _l < \"/proc/$_p/stat\"; } 2>/dev/null || return 1\n"
+       "  _r=${_l##*') '}\n"
+       "  _oifs=$IFS; set -f; IFS=' '; set -- $_r; set +f; IFS=$_oifs\n"
+       "  [ \"$#\" -ge 20 ] || return 1\n"
+       "  _st_state=$1; _st_ppid=$2; _st_pgrp=$3; _st_sid=$4; _st_start=${20}\n"
+       "  return 0\n"
+       "}\n"
+       "alive_match() {\n"
+       "  read_stat \"$1\" && [ \"$_st_start\" = \"$2\" ] && [ \"$_st_state\" != 'Z' ] && [ \"$_st_state\" != 'X' ]\n"
+       "}\n"
+       "fam_start() {\n"
+       "  case \"$_fam\" in\n"
+       "    *\" $1:\"*) _fs=${_fam#*\" $1:\"}; _fs=${_fs%% *}; return 0 ;;\n"
+       "  esac\n"
+       "  return 1\n"
+       "}\n"
+       "signal_fam() {\n"
+       "  _sig=$1; _list=$2\n"
+       "  set -f\n"
+       "  for _pair in $_list; do\n"
+       "    _sp=${_pair%%:*}; _ss=${_pair#*:}\n"
+       "    if alive_match \"$_sp\" \"$_ss\"; then\n"
+       "      \"$KILLBIN\" -s \"$_sig\" -- \"$_sp\" 2>/dev/null || :\n"
+       "    fi\n"
+       "  done\n"
+       "  set +f\n"
+       "}\n"
+       "rec_pid=''; rec_start=''; t0=0; got_sig=0; torn=0; cpid=''; wpid=''; w_st=0; lwpid=''; lw_st=0\n"
+       "if read_stat \"$$\"; then t0=$_st_start; fi\n"
+       "collect_fam() {\n"
+       "  _fam=' '; _nodes=''; _efiles=''\n"
+       "  _root_alive=0; _root_recycled=0\n"
+       "  if [ -n \"$rec_pid\" ] && [ \"$rec_pid\" != '0' ] && [ -n \"$rec_start\" ] && [ \"$rec_start\" != '0' ]; then\n"
+       "    if read_stat \"$rec_pid\"; then\n"
+       "      if [ \"$_st_start\" = \"$rec_start\" ]; then _root_alive=1; else _root_recycled=1; fi\n"
+       "    fi\n"
+       "  fi\n"
+       "  _min=$t0\n"
+       "  if [ -n \"$rec_start\" ] && [ \"$rec_start\" != '0' ]; then _min=$rec_start; fi\n"
+       "  for _pd in /proc/[0-9]*; do\n"
+       "    _dp=${_pd#/proc/}\n"
+       "    [ \"$_dp\" = \"$$\" ] && continue\n"
+       "    [ -n \"$wpid\" ] && [ \"$_dp\" = \"$wpid\" ] && continue\n"
+       "    [ -n \"$lwpid\" ] && [ \"$_dp\" = \"$lwpid\" ] && continue\n"
+       "    [ -r \"/proc/$_dp/environ\" ] || continue\n"
+       "    if read_stat \"$_dp\" && [ \"$_st_state\" != 'Z' ] && [ \"$_st_state\" != 'X' ]; then\n"
+       "      if [ \"$_min\" = '0' ] || [ \"$_st_start\" -ge \"$_min\" ] 2>/dev/null; then\n"
+       "        _nodes=\"$_nodes $_dp:$_st_ppid:$_st_pgrp:$_st_sid:$_st_start\"\n"
+       "        _efiles=\"$_efiles /proc/$_dp/environ\"\n"
+       "      fi\n"
+       "    fi\n"
+       "  done\n"
+       "  _marked=' '\n"
+       "  if [ -n \"$_efiles\" ] && [ -n \"$GREPBIN\" ] && [ -n \"$JOBMARK\" ]; then\n"
+       "    set -f; _mh=$(\"$GREPBIN\" -a -F -l -- \"$JOBMARK\" $_efiles 2>/dev/null || :); set +f\n"
+       "    for _hf in $_mh; do _hp=${_hf#/proc/}; _hp=${_hp%/environ}; _marked=\"$_marked$_hp \"; done\n"
+       "  fi\n"
+       "  _root_active=0\n"
+       "  if [ \"$_root_alive\" = '1' ]; then\n"
+       "    _root_active=1\n"
+       "  elif [ \"$_root_recycled\" = '0' ] && [ -n \"$rec_pid\" ] && [ \"$rec_pid\" != '0' ] && [ \"$rec_start\" != '0' ]; then\n"
+       "    set -f\n"
+       "    for _nd in $_nodes; do\n"
+       "      _oifs=$IFS; IFS=':'; set -- $_nd; IFS=$_oifs\n"
+       "      case \"$_marked\" in\n"
+       "        *\" $1 \"*) if [ \"$3\" = \"$rec_pid\" ] || [ \"$4\" = \"$rec_pid\" ]; then _root_active=1; break; fi ;;\n"
+       "      esac\n"
+       "    done\n"
+       "    set +f\n"
+       "  fi\n"
+       "  set -f\n"
+       "  for _nd in $_nodes; do\n"
+       "    _oifs=$IFS; IFS=':'; set -- $_nd; IFS=$_oifs\n"
+       "    _p=$1; _pg=$3; _sd=$4; _st=$5; _hit=0\n"
+       "    case \"$_marked\" in *\" $_p \"*) _hit=1 ;; esac\n"
+       "    if [ \"$_hit\" = '0' ] && [ \"$_root_active\" = '1' ]; then\n"
+       "      if [ \"$_p\" = \"$rec_pid\" ] || [ \"$_pg\" = \"$rec_pid\" ] || [ \"$_sd\" = \"$rec_pid\" ]; then\n"
+       "        if [ \"$_st\" -ge \"$rec_start\" ] 2>/dev/null; then _hit=1; fi\n"
+       "      fi\n"
+       "    fi\n"
+       "    if [ \"$_hit\" = '1' ]; then _fam=\"$_fam$_p:$_st \"; fi\n"
+       "  done\n"
+       "  if [ \"$_fam\" != ' ' ]; then\n"
+       "    _added=1\n"
+       "    while [ \"$_added\" = '1' ]; do\n"
+       "      _added=0\n"
+       "      for _nd in $_nodes; do\n"
+       "        _oifs=$IFS; IFS=':'; set -- $_nd; IFS=$_oifs\n"
+       "        _p=$1; _pp=$2; _pg=$3; _sd=$4; _st=$5\n"
+       "        case \"$_fam\" in *\" $_p:\"*) continue ;; esac\n"
+       "        if { fam_start \"$_pp\" && [ \"$_st\" -ge \"$_fs\" ] 2>/dev/null; } || \\\n"
+       "           { fam_start \"$_pg\" && [ \"$_st\" -ge \"$_fs\" ] 2>/dev/null; } || \\\n"
+       "           { fam_start \"$_sd\" && [ \"$_st\" -ge \"$_fs\" ] 2>/dev/null; }; then\n"
+       "          _fam=\"$_fam$_p:$_st \"; _added=1\n"
+       "        fi\n"
+       "      done\n"
+       "    done\n"
+       "  fi\n"
+       "  set +f\n"
+       "}\n"
+       "teardown_child() {\n"
+       "  _full=$1\n"
+       "  [ -n \"$rec_pid\" ] || return 0\n"
+       "  if [ \"$_full\" != '1' ]; then\n"
+       "    if [ -n \"$rec_start\" ] && [ \"$rec_start\" != '0' ] && alive_match \"$rec_pid\" \"$rec_start\"; then\n"
+       "      \"$KILLBIN\" -s STOP -- \"-$rec_pid\" 2>/dev/null || :\n"
+       "      \"$KILLBIN\" -s STOP -- \"$rec_pid\" 2>/dev/null || :\n"
+       "      if alive_match \"$rec_pid\" \"$rec_start\"; then\n"
+       "        \"$KILLBIN\" -s KILL -- \"-$rec_pid\" 2>/dev/null || :\n"
+       "        \"$KILLBIN\" -s KILL -- \"$rec_pid\" 2>/dev/null || :\n"
+       "      fi\n"
+       "    fi\n"
+       "    return 0\n"
+       "  fi\n"
+       "  torn=1\n"
+       "  collect_fam\n"
+       "  _f1=$_fam\n"
+       "  signal_fam STOP \"$_f1\"\n"
+       "  collect_fam\n"
+       "  _f2=$_fam\n"
+       "  signal_fam STOP \"$_f2\"\n"
+       "  signal_fam KILL \"$_f1 $_f2\"\n"
+       "  if [ -n \"$rec_start\" ] && [ \"$rec_start\" != '0' ] && alive_match \"$rec_pid\" \"$rec_start\"; then\n"
+       "    \"$KILLBIN\" -s KILL -- \"-$rec_pid\" 2>/dev/null || :\n"
+       "    \"$KILLBIN\" -s KILL -- \"$rec_pid\" 2>/dev/null || :\n"
+       "  fi\n"
+       "}\n"
+       "kill_watcher() {\n"
+       "  _kp=$1; _ks=$2\n"
+       "  [ -n \"$_kp\" ] || return 0\n"
+       "  if [ \"$_ks\" = '0' ] || alive_match \"$_kp\" \"$_ks\"; then\n"
+       "    \"$KILLBIN\" -s KILL -- \"$_kp\" 2>/dev/null || :\n"
+       "  fi\n"
+       "  wait \"$_kp\" 2>/dev/null || :\n"
+       "}\n"
+       "on_sig() {\n"
+       "  if [ \"$got_sig\" = '0' ]; then got_sig=$1; fi\n"
+       "  if [ -n \"$rec_pid\" ] && [ \"$torn\" = '0' ]; then teardown_child 1; fi\n"
+       "}\n"
+       "trap 'on_sig 130' INT\n"
+       "trap 'on_sig 143' TERM\n"
+       "trap 'on_sig 129' HUP\n"
+       "trap 'on_sig 131' QUIT\n"
+       "trap 'on_sig 143' USR1\n"
+       "if [ \"$PPID_EXP\" != '0' ] && ! alive_match \"$PPID_EXP\" \"$PSTART_EXP\"; then exit 143; fi\n"
+       "if [ \"$LPID\" != '0' ] && ! alive_match \"$LPID\" \"$LSTART\"; then exit 143; fi\n"
+       "shpid=$$\n"
+       "( IFS= read -r _ <&4 2>/dev/null || :; \"$KILLBIN\" -s USR1 -- \"$shpid\" 2>/dev/null || :; \"$KILLBIN\" -s TERM -- \"$shpid\" 2>/dev/null || : ) >/dev/null 2>&1 &\n"
+       "wpid=$!\n"
+       "if read_stat \"$wpid\"; then w_st=$_st_start; fi\n"
+       "if [ \"$LPID\" != '0' ]; then\n"
+       "  ( while alive_match \"$LPID\" \"$LSTART\" && alive_match \"$shpid\" \"$t0\"; do sleep 0.05 2>/dev/null || sleep 1; done; if alive_match \"$shpid\" \"$t0\"; then \"$KILLBIN\" -s USR1 -- \"$shpid\" 2>/dev/null || :; \"$KILLBIN\" -s TERM -- \"$shpid\" 2>/dev/null || :; fi ) </dev/null >/dev/null 2>&1 &\n"
+       "  lwpid=$!\n"
+       "  if read_stat \"$lwpid\"; then lw_st=$_st_start; fi\n"
+       "fi\n"
+       "exec 4<&-\n"
+       "if [ \"$got_sig\" -ne 0 ]; then\n"
+       "  kill_watcher \"$wpid\" \"$w_st\"; kill_watcher \"$lwpid\" \"$lw_st\"; exit \"$got_sig\"\n"
+       "fi\n"
+       "\"$@\" </dev/null >\"$OUT\" 2>\"$ERR\" &\n"
+       "cpid=$!\n"
+       "c_st=0\n"
+       "if read_stat \"$cpid\"; then c_st=$_st_start; fi\n"
+       "rec_pid=$cpid\n"
+       "rec_start=$c_st\n"
+       "printf 'M %s %s %s %s %s\\n' \"$rec_pid\" \"$rec_start\" \"$t0\" \"$$\" \"$t0\"\n"
+       "if [ \"$got_sig\" -ne 0 ]; then\n"
+       "  if [ \"$torn\" = '0' ]; then teardown_child 1; fi\n"
+       "  wait \"$cpid\" 2>/dev/null || :\n"
+       "  kill_watcher \"$wpid\" \"$w_st\"; kill_watcher \"$lwpid\" \"$lw_st\"\n"
+       "  printf 'D %s\\n' \"$got_sig\"\n"
+       "  exit \"$got_sig\"\n"
+       "fi\n"
+       "rc=0\n"
+       "wait \"$cpid\" || rc=$?\n"
+       "if [ \"$got_sig\" -ne 0 ]; then\n"
+       "  if [ \"$torn\" = '0' ]; then teardown_child 1; fi\n"
+       "  wait \"$cpid\" 2>/dev/null || :\n"
+       "  rc=$got_sig\n"
+       "else\n"
+       "  teardown_child 0\n"
+       "fi\n"
+       "kill_watcher \"$wpid\" \"$w_st\"\n"
+       "kill_watcher \"$lwpid\" \"$lw_st\"\n"
+       "printf 'D %s\\n' \"$rc\"\n"
+       "exit \"$rc\"\n"))
+
+;; Convert EnvPairs into ("K1=V1" "K2=V2" ...) for /usr/bin/env.
+(def- env-kv-list ((env EnvPairs) (acc StrList)) -> StrList
+  (if (null env)
+    (reverse acc)
+    (let ((p (car env)))
+      (env-kv-list (cdr env) (cons (cat (car p) "=" (cdr p)) acc)))))
+
+;; Build "$ENVBIN JOB_MARK K1=V1 ... $SETSID <argv...>" so paths with '=' never confuse env and child leads a fresh session.
+(def- wrap-setsid-env ((tools SysTools) (job-mark str) (env EnvPairs) (argv StrList)) -> StrList
+  (append (list (systools-env tools) job-mark)
+          (append (env-kv-list env nil) (cons (systools-setsid tools) argv))))
+
+;; Build full wrapper command prefixed by "$ENVBIN [--default-signal=...] RUN_MARK $SH -c ..." so child shells start
+;; with clean default signal dispositions and the watchdog sweeps even a pre-exec wrapper.
+(def- build-wrapper-cmd ((tools SysTools) (launcher (? Launcher)) (sid (pair i64 int))
+                         (run-mark str) (job-mark str) (out-path str) (err-path str)
+                         (env EnvPairs) (argv StrList)) -> StrList
+  (let* ((lpid (if (null launcher) "0" (str (launcher-pid launcher))))
+         (lstart (if (null launcher) "0" (str (launcher-starttime launcher))))
+         (env-pfx (if (systools-env-defsig? tools)
+                    (list (systools-env tools)
+                          "--default-signal=INT" "--default-signal=TERM"
+                          "--default-signal=HUP" "--default-signal=QUIT"
+                          "--default-signal=USR1" run-mark)
+                    (list (systools-env tools) run-mark))))
+    (append (append env-pfx
+                    (list (systools-sh tools) "-c" (child-runner-sh) "_"
+                          (systools-kill tools) out-path err-path lpid lstart
+                          (str (car sid)) (str (cdr sid)) (or (systools-grep tools) "") job-mark))
+            (wrap-setsid-env tools job-mark env argv))))
+
+;; Non-blocking read of up to 4096 bytes from an O_NONBLOCK FIFO fd.
+(def- try-read-nb ((fd i64)) -> (tuple i64 str) (!io !fs-ro !try)
+  (match (rio/try-result (lambda () -> u8-vec (sys-fd-read-bytes fd 4096)))
+    ((res/Err _e) (vec -1 ""))
+    ((res/Ok bv)
+     (let ((n (u8-vec-len bv)))
+       (if (fx= n 0) (vec 0 "") (vec 1 (bytes-from-tvec bv 0 n)))))))
+
+;; Drain up to budget chunks from non-blocking FIFO fd.
+(def- drain-nb ((fd i64) (acc StrList) (budget i64) (got bool)) -> (pair bool StrList) (!io !fs-ro !try)
+  (if (fx<= budget 0)
+    (cons got acc)
+    (let ((r (try-read-nb fd)))
+      (if (fx= (at r 0) 1)
+        (drain-nb fd (cons (at r 1) acc) (fx- budget 1) t)
+        (cons got acc)))))
+
+;; Final non-blocking drain after child exit.
+(def- drain-final ((fd i64) (acc StrList) (budget i64)) -> StrList (!io !fs-ro !try)
+  (if (fx<= budget 0)
+    acc
+    (let ((r (try-read-nb fd)))
+      (if (fx= (at r 0) 1) (drain-final fd (cons (at r 1) acc) (fx- budget 1)) acc))))
+
+;; Concurrently drain child stdout/stderr FIFOs until wrapper (sh-pid, sh-start) exits or alien-run dies.
+(def- poll-fifos ((l (? Launcher)) (out-fd i64) (err-fd i64) (sh-pid i64) (sh-start int)
+                  (out-acc StrList) (err-acc StrList)) -> (pair StrList StrList) (!io !fs !fs-ro !try !actors)
+  (let* ((od (drain-nb out-fd out-acc 64 nil))
+         (ed (drain-nb err-fd err-acc 64 nil)))
+    (if (or (not (launcher-alive? l)) (not (proc-alive-match? sh-pid sh-start)))
+      (cons (cdr od) (cdr ed))
+      (progn
+        (if (not (or (car od) (car ed))) (recv-timeout 2))
+        (poll-fifos l out-fd err-fd sh-pid sh-start (cdr od) (cdr ed))))))
+
+;; Open verified mode-0600 FIFO inside dir-fd with O_RDONLY | O_NOFOLLOW | O_NONBLOCK (192), or -1.
+(def- open-fifo-ro ((dir-fd i64) (name str)) -> i64 !fs
+  (let ((fd (fd-openat dir-fd name 192 0)))
+    (if (fx< fd 0)
+      -1
+      (let ((st (fd-fstat fd)))
+        (if (and (vecp st) (fifo-mode-p (at st 3))) fd (progn (fd-close fd) -1))))))
+
+;; Run child under finite RLIMIT_FSIZE using private mode-0600 out/err FIFOs (exempt from RLIMIT_FSIZE)
+;; and sh's fd 1 pipe for metadata (zero $CTL FIFO -> zero wait_for_partner deadlocks).
+(def- run-child-fifos ((tools SysTools) (l (? Launcher)) (dog i64) (run-mark str) (dir-path str) (dir-fd i64)
+                       (env EnvPairs) (argv StrList)) -> ExecRes (!io !fs !fs-ro !exec !try !actors)
+  (let ((mkf (systools-mkfifo tools)))
+    (if (null mkf)
+      (error "required system tool not found in /usr/bin or /bin: mkfifo")
+      (let* ((tok (sh/rand-hex 8))
+             (out-name (cat ".out." tok)) (err-name (cat ".err." tok))
+             (out-path (join-path dir-path out-name))
+             (err-path (join-path dir-path err-name)))
+        (if (not (fx= (at (sh/exec-cmd (list mkf "-m" "600" "--" out-path err-path) "") 0) 0))
+          (progn
+            (fd-unlinkat dir-fd out-name 0) (fd-unlinkat dir-fd err-name 0)
+            (error "cannot create private child FIFOs")))
+        (let ((out-fd (open-fifo-ro dir-fd out-name))
+              (err-fd (open-fifo-ro dir-fd err-name)))
+          (unwind-protect
+            (if (or (fx< out-fd 0) (fx< err-fd 0))
+              (error "cannot open private child FIFOs")
+              (let* ((sid (self-id))
+                     (job-mark (cat "ALIEN_DIFF_SYNTH_JOB=" (sh/rand-hex 12)))
+                     (cmd (build-wrapper-cmd tools l sid run-mark job-mark out-path err-path env argv))
+                     (h (proc-spawn cmd))
+                     (meta-ln (match (rio/try-result (lambda () -> (? str) (proc-read-line h)))
+                                ((res/Ok ln) (if (stringp ln) ln ""))
+                                ((res/Err _e) "")))
+                     (mv (parse-meta-line meta-ln (cdr sid)))
+                     (sh-pid (at mv 3))
+                     (sh-start (at mv 4))
+                     (_reg (if (fx> (at mv 0) 1)
+                             (dog-cmd! dog (cat "JOB " (str (at mv 0)) " " (str (at mv 1)) " " job-mark))
+                             t))
+                     (pr (if (fx> sh-pid 1)
+                           (rio/try-result (lambda () -> (pair StrList StrList)
+                                             (poll-fifos l out-fd err-fd sh-pid sh-start nil nil)))
+                           (res/Ok (cons nil nil))))
+                     (_cl (rio/try-result (lambda () -> bool (proc-write h nil))))
+                     (_sig-sh (if (and (not (launcher-alive? l)) (proc-alive-match? sh-pid sh-start))
+                                (sh/exec-cmd (list (systools-kill tools) "-s" "USR1" "--" (str sh-pid)) "")
+                                (vec 0 "" "")))
+                     (rc (proc-wait h)))
+                (sweep-from-meta tools job-mark mv (car sid))
+                (dog-cmd! dog "JOB_CLEAR")
+                (if (not (launcher-alive? l))
+                  (error "alien-run launcher exited"))
+                (match pr
+                  ((res/Err e) (error e))
+                  ((res/Ok pair-oe)
+                   (let ((outs (drain-final out-fd (car pair-oe) 16384))
+                         (errs (drain-final err-fd (cdr pair-oe) 16384)))
+                     (vec rc (string-join (reverse outs) "") (string-join (reverse errs) "")))))))
+            (progn
+              (if (fx>= out-fd 0) (fd-close out-fd))
+              (if (fx>= err-fd 0) (fd-close err-fd))
+              (fd-unlinkat dir-fd out-name 0)
+              (fd-unlinkat dir-fd err-name 0))))))))
+
+;; Run child inside private 0700 scratch dir with isolated session, PID-reuse-safe (mark + pid/starttime) teardown,
+;; instant SIGKILL-wrapper resilience, and alien-run launcher-death cancellation.
+(def- run-child-in ((tools SysTools) (l (? Launcher)) (dog i64) (run-mark str) (dir-path str) (dir-fd i64)
+                    (env EnvPairs) (argv StrList)) -> ExecRes (!io !fs !fs-ro !exec !try !actors)
+  (if (not (launcher-alive? l))
+    (error "alien-run launcher exited"))
+  (if (not (unlimited-fsize?))
+    (run-child-fifos tools l dog run-mark dir-path dir-fd env argv)
+    (let* ((tok (sh/rand-hex 8))
+           (out-name (cat ".out." tok))
+           (err-name (cat ".err." tok))
+           (out-fd (fd-openat dir-fd out-name 78 384))
+           (err-fd (fd-openat dir-fd err-name 78 384)))
+      (if (or (fx< out-fd 0) (fx< err-fd 0))
+        (progn
+          (if (fx>= out-fd 0) (progn (fd-close out-fd) (fd-unlinkat dir-fd out-name 0)))
+          (if (fx>= err-fd 0) (progn (fd-close err-fd) (fd-unlinkat dir-fd err-name 0)))
+          (error "cannot create private child capture files")))
+      (let ((om (ensure-fd-mode! tools out-fd 384 "0600" out-name))
+            (em (ensure-fd-mode! tools err-fd 384 "0600" err-name)))
+        (fd-close out-fd)
+        (fd-close err-fd)
+        (if (or (not (null om)) (not (null em)))
+          (progn
+            (fd-unlinkat dir-fd out-name 0)
+            (fd-unlinkat dir-fd err-name 0)
+            (error (or om em "cannot set mode on child capture files")))))
+      (unwind-protect
+        (let* ((sid (self-id))
+               (job-mark (cat "ALIEN_DIFF_SYNTH_JOB=" (sh/rand-hex 12)))
+               (out-path (join-path dir-path out-name))
+               (err-path (join-path dir-path err-name))
+               (cmd (build-wrapper-cmd tools l sid run-mark job-mark out-path err-path env argv))
+               (h (proc-spawn cmd))
+               ;; First line arrives immediately after cpid=$!; second line (or EOF on wrapper SIGKILL) arrives on exit.
+               (meta-ln (match (rio/try-result (lambda () -> (? str) (proc-read-line h)))
+                          ((res/Ok ln) (if (stringp ln) ln ""))
+                          ((res/Err _e) "")))
+               (mv (parse-meta-line meta-ln (cdr sid)))
+               (_reg (if (fx> (at mv 0) 1)
+                       (dog-cmd! dog (cat "JOB " (str (at mv 0)) " " (str (at mv 1)) " " job-mark))
+                       t))
+               (_done (if (not (equal meta-ln ""))
+                        (rio/try-result (lambda () -> (? str) (proc-read-line h)))
+                        (res/Ok nil)))
+               (_cl (rio/try-result (lambda () -> bool (proc-write h nil))))
+               (rc (proc-wait h)))
+          (sweep-from-meta tools job-mark mv (car sid))
+          (dog-cmd! dog "JOB_CLEAR")
+          (if (not (launcher-alive? l))
+            (error "alien-run launcher exited"))
+          (vec rc (read-private-file dir-fd out-name) (read-private-file dir-fd err-name)))
+        (progn
+          (fd-unlinkat dir-fd out-name 0)
+          (fd-unlinkat dir-fd err-name 0))))))
+
+;; ---- ABBA Orchestration ----
+
+;; Resolved execution context for a benchmark run.
+(struct RunnerCtx
+  (tools SysTools)
+  (launcher (? Launcher))
+  (cfg core/Config)
+  (zig core/ZigTable)
+  (alien-bin str)
+  (python-bin str)
+  (worker-py str)
+  (scratch-path str)
+  (scratch-fd i64)
+  (run-mark str)
+  (dog i64))
+
+;; Query device_arch, cuda, and torch metadata via isolated --device-info subprocess.
+(def- query-device-info! ((ctx RunnerCtx)) -> core/DeviceInfo (!io !fs !fs-ro !exec !try !actors)
+  (let* ((argv (core/device-info-argv (runnerctx-python-bin ctx) (runnerctx-worker-py ctx)))
+         (r (run-child-in (runnerctx-tools ctx) (runnerctx-launcher ctx) (runnerctx-dog ctx) (runnerctx-run-mark ctx)
+                          (runnerctx-scratch-path ctx) (runnerctx-scratch-fd ctx) nil argv)))
+    (if (not (fx= (at r 0) 0))
+      (error (cat "PyTorch --device-info failed (rc=" (str (at r 0)) "): " (core/excerpt (cat (at r 1) "\n" (at r 2))))))
+    (match (core/parse-device-info (at r 1))
+      ((res/Ok info) info)
+      ((res/Err e) (error e)))))
+
+;; Execute one isolated alien-diffusion A-block subprocess and parse iters_ms, graph_nodes, peak_gib.
+(def- run-alien-block! ((ctx RunnerCtx) (model-dir str) (cond-path str) (w core/Workload))
+  -> core/AlienBlock (!io !fs !fs-ro !exec !try !actors)
+  (let* ((argv (core/alien-block-argv (runnerctx-alien-bin ctx) model-dir cond-path w))
+         (r (run-child-in (runnerctx-tools ctx) (runnerctx-launcher ctx) (runnerctx-dog ctx) (runnerctx-run-mark ctx)
+                          (runnerctx-scratch-path ctx) (runnerctx-scratch-fd ctx) nil argv)))
+    (if (not (fx= (at r 0) 0))
+      (error (cat "alien-diffusion failed (rc=" (str (at r 0)) "): " (core/excerpt (cat (at r 1) "\n" (at r 2))))))
+    (match (core/parse-alien-output (cat (at r 1) "\n" (at r 2)) (core/workload-iters w))
+      ((res/Ok blk) blk)
+      ((res/Err e) (error e)))))
+
+;; Execute one isolated PyTorch worker B-block subprocess (setting Inductor/Triton cache env when cache-dir non-empty).
+(def- run-pytorch-block! ((ctx RunnerCtx) (cond-path str) (w core/Workload) (mode str) (iters i64) (cache-dir str))
+  -> core/F64List (!io !fs !fs-ro !exec !try !actors)
+  (let* ((env (if (equal cache-dir "")
+                nil
+                (list (cons "TORCHINDUCTOR_CACHE_DIR" (join-path cache-dir "inductor"))
+                      (cons "TRITON_CACHE_DIR" (join-path cache-dir "triton"))
+                      (cons "TORCHINDUCTOR_FX_GRAPH_CACHE" "1"))))
+         (argv (core/pytorch-worker-argv (runnerctx-python-bin ctx) (runnerctx-worker-py ctx) cond-path w mode iters))
+         (r (run-child-in (runnerctx-tools ctx) (runnerctx-launcher ctx) (runnerctx-dog ctx) (runnerctx-run-mark ctx)
+                          (runnerctx-scratch-path ctx) (runnerctx-scratch-fd ctx) env argv)))
+    (if (not (fx= (at r 0) 0))
+      (error (cat "PyTorch worker failed (rc=" (str (at r 0)) "): " (core/excerpt (cat (at r 1) "\n" (at r 2))))))
+    (match (core/parse-pytorch-samples (at r 1) iters (cat "pytorch-" mode))
+      ((res/Ok xs) xs)
+      ((res/Err e) (error e)))))
+
+;; Create per-workload private 0700 Inductor/Triton cache subdirs inside scratch-fd.
+(def- ensure-inductor-cache! ((tools SysTools) (scratch-fd i64) (name str)) -> bool (!fs !fs-ro !exec !try)
+  (let ((cdir (mkdir-open-child tools scratch-fd name)))
+    (unwind-protect
+      (progn
+        (let ((id (mkdir-open-child tools cdir "inductor"))) (fd-close id))
+        (let ((td (mkdir-open-child tools cdir "triton"))) (fd-close td))
+        t)
+      (fd-close cdir))))
+
+;; Run compile probe + Eager A-B-B-A + Compile A-B-B-A for one workload, print [RESULT], and return (cons res-row io).
+(def- run-one-workload! ((io Io) (ctx RunnerCtx) (w core/Workload))
+  -> (pair (res/Result core/WorkloadRow str) Io) (!io !fs !fs-ro !exec !try !actors)
+  (let ((work (rio/try-result
+                (lambda () -> core/WorkloadRow
+                  (let* ((wid (core/workload-id w))
+                         (arch (core/workload-arch w))
+                         (tools (runnerctx-tools ctx))
+                         (sdir (runnerctx-scratch-path ctx))
+                         (sfd (runnerctx-scratch-fd ctx))
+                         (mdir (join-path sdir (if (equal arch "dit") "dit" "flux")))
+                         (cond-leaf (cat "cond_" wid ".safetensors"))
+                         (cond-path (join-path sdir cond-leaf))
+                         (cache-name (cat "inductor_" wid))
+                         (cache-dir (join-path sdir cache-name)))
+                    (if (equal arch "dit")
+                      (write-cond-dit-at! tools (runnerctx-launcher ctx) (runnerctx-zig ctx) sfd cond-leaf (core/workload-batch w))
+                      (write-cond-flux-at! tools (runnerctx-launcher ctx) (runnerctx-zig ctx) sfd cond-leaf (core/workload-height w) (core/workload-width w)))
+                    (ensure-inductor-cache! tools sfd cache-name)
+                    ;; Probe both torch.compile modes (5 iterations) and select faster compiled baseline
+                    (let* ((ro-probe (run-pytorch-block! ctx cond-path w "reduce-overhead" 5 cache-dir))
+                           (ma-probe (run-pytorch-block! ctx cond-path w "max-autotune" 5 cache-dir))
+                           (ro-med (core/median-f64-list ro-probe))
+                           (ma-med (core/median-f64-list ma-probe))
+                           (best-mode (if (f64< ma-med ro-med) "max-autotune" "reduce-overhead"))
+                           (iters (core/workload-iters w))
+                           ;; True A-B-B-A vs Eager
+                           (ea-a1 (run-alien-block! ctx mdir cond-path w))
+                           (ea-b1 (run-pytorch-block! ctx cond-path w "eager" iters ""))
+                           (ea-b2 (run-pytorch-block! ctx cond-path w "eager" iters ""))
+                           (ea-a2 (run-alien-block! ctx mdir cond-path w))
+                           ;; True A-B-B-A vs faster torch.compile mode
+                           (c-a1 (run-alien-block! ctx mdir cond-path w))
+                           (c-b1 (run-pytorch-block! ctx cond-path w best-mode iters cache-dir))
+                           (c-b2 (run-pytorch-block! ctx cond-path w best-mode iters cache-dir))
+                           (c-a2 (run-alien-block! ctx mdir cond-path w)))
+                      (core/build-workload-row w ro-probe ma-probe
+                                               (core/alienblock-samples ea-a1) ea-b1 ea-b2 (core/alienblock-samples ea-a2)
+                                               (core/alienblock-samples c-a1) c-b1 c-b2 (core/alienblock-samples c-a2)
+                                               (core/alienblock-nodes c-a1) (core/alienblock-peak-gib c-a1))))))))
+    (match work
+      ((res/Err e) (cons (res/Err e) io))
+      ((res/Ok row)
+       (let ((said (try-write-stdout io (core/format-result-line row))))
+         (if (car said)
+           (cons (res/Ok row) (cdr said))
+           (cons (res/Err "cannot write to standard output") (cdr said))))))))
+
+;; Execute all selected workloads in order and return (cons res-rows updated-io) preserving exact cumulative Io on error.
+(def- run-workloads-loop! ((io Io) (ctx RunnerCtx) (ws (list core/Workload)) (acc (list core/WorkloadRow)))
+  -> (pair (res/Result (list core/WorkloadRow) str) Io) (!io !fs !fs-ro !exec !try !actors)
+  (if (null ws)
+    (cons (res/Ok (reverse acc)) io)
+    (let ((step (run-one-workload! io ctx (car ws))))
+      (match (car step)
+        ((res/Err e) (cons (res/Err e) (cdr step)))
+        ((res/Ok row) (run-workloads-loop! (cdr step) ctx (cdr ws) (cons row acc)))))))
+
+;; Preflight everything, build exact-parity synthetic checkpoints, execute all ABBA sequences, and atomically publish
+;; --out-json while keeping the watchdog alive through publication so any interrupted staging leaves 0 stray files.
+;; Returns (cons updated-io (Result rc err)) so complain always uses true cumulative alien-run byte counts.
+(def- run-benchmark! ((io0 Io) (cfg core/Config)) -> (pair Io (res/Result i64 str)) (!io !fs !fs-ro !exec !try !actors)
+  (if (or (not (io-out-open? io0)) (not (launcher-stdio-admits? (io-launcher io0) 1 1)))
+    (cons io0 (res/Err "cannot write to standard output"))
+    (let ((pre (rio/try-result
+                 (lambda () -> (tuple SysTools str str str)
+                   (let* ((tools (resolve-sys-tools))
+                          (out-path (core/config-out-json cfg))
+                          (_pf (preflight-out-json! out-path))
+                          (env (sh/getenv-many (list "PATH" "ALIEN_SCRIPT_PATH")))
+                          (path-val (map-get-or env "PATH" ""))
+                          (script-path (map-get-or env "ALIEN_SCRIPT_PATH" ""))
+                          (alien-bin (resolve-user-bin "--alien-bin" (core/config-alien-bin cfg) path-val))
+                          (python-bin (resolve-user-bin "--python-bin" (core/config-python-bin cfg) path-val))
+                          (worker-py (resolve-worker-py cfg script-path)))
+                     (if (not (sh/file-p worker-py))
+                       (error (cat "--worker-py is not a regular file: " worker-py)))
+                     (vec tools alien-bin python-bin worker-py))))))
+      (match pre
+        ((res/Err e) (cons io0 (res/Err e)))
+        ((res/Ok p)
+         (let* ((tools (at p 0))
+                (alien-bin (at p 1))
+                (python-bin (at p 2))
+                (worker-py (at p 3))
+                (out-path (core/config-out-json cfg))
+                (ws (core/config-workloads cfg))
+                (tiny? (equal (core/config-checkpoint-mode cfg) "tiny"))
+                (l (io-launcher io0))
+                (scr-r (rio/try-result
+                         (lambda () -> (pair (res/Result str str) Io)
+                           (with-private-scratch tools l
+                             (lambda ((sdir str) (sfd i64) (run-mark str) (dog i64))
+                               -> (pair (res/Result str str) Io)
+                               (let* ((zig (core/make-zig-table))
+                                      (ctx (make-runnerctx tools l cfg zig alien-bin python-bin worker-py sdir sfd run-mark dog))
+                                      (dev (query-device-info! ctx))
+                                      (tile (core/gen-bf16-tile-zig zig 42 524288 0.015)))
+                                 (if (any-arch? ws "dit") (build-synthetic-dit! tools l sfd tiny? tile))
+                                 (if (any-arch? ws "flux") (build-synthetic-flux! tools l sfd tiny? tile))
+                                 (let ((ri (run-workloads-loop! io0 ctx ws nil)))
+                                   (match (car ri)
+                                     ((res/Err e) (cons (res/Err e) (cdr ri)))
+                                     ((res/Ok rows)
+                                      (let* ((io1 (cdr ri))
+                                             (json-text (core/render-results-json dev rows))
+                                             (ok-line (core/format-ok-line out-path rows)))
+                                        ;; Under alien-run, verify cumulative stdout+stderr budget for [OK] BEFORE committing --out-json.
+                                        (cond
+                                          ((and (not (null l))
+                                                (not (launcher-stdio-admits? l 1 (fx+ (fx+ (io-out-q io1) (len ok-line))
+                                                                                      (if (io-shared? io1) (io-err-q io1) 0)))))
+                                           (cons (res/Err "cannot write to standard output") io1))
+                                          ((not (launcher-alive? l))
+                                           (cons (res/Err "alien-run launcher exited") io1))
+                                          (t
+                                           (match (rio/try-result (lambda () -> bool (publish-out-json! tools l dog out-path json-text)))
+                                             ((res/Err e) (cons (res/Err e) io1))
+                                             ((res/Ok _t) (cons (res/Ok ok-line) io1))))))))))))))))
+           (match scr-r
+             ((res/Err e) (cons io0 (res/Err e)))
+             ((res/Ok pair-r)
+              (let ((io1 (cdr pair-r)))
+                (match (car pair-r)
+                  ((res/Err e) (cons io1 (res/Err e)))
+                  ((res/Ok ok-line)
+                   (let ((ok-r (try-write-stdout io1 ok-line)))
+                     (if (not (car ok-r))
+                       (cons (cdr ok-r)
+                             (res/Ok (complain (cdr ok-r)
+                                               "warning: results committed, but cannot write [OK] confirmation to standard output" 0)))
+                       (cons (cdr ok-r) (res/Ok 0)))))))))))))))
+
+;; CLI entry point: guards closed stdio first (including alien-run parent fd 1), validates all CLI args before --help, exits 0/1/2 cleanly.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try !actors)
+  (let ((io (init-io!)))
+    (match (core/parse-args (cdr (sys-argv)))
+      ((core/Bad msg) (complain io (cat msg "; see --help") 2))
+      ((core/Help)
+       (let ((r (try-write-stdout io (core/help-text))))
+         (if (car r) 0 (complain (cdr r) "cannot write to standard output" 1))))
+      ((core/Run cfg)
+       (let ((step (run-benchmark! io cfg)))
+         (match (cdr step)
+           ((res/Ok rc) rc)
+           ((res/Err e) (complain (car step) e 1))))))))

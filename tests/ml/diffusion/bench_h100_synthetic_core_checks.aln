@@ -1,0 +1,546 @@
+;;; tests/ml/diffusion/bench_h100_synthetic_core_checks.aln -- Capability-free pure checks for
+;;; bench/ml/diffusion/bench_h100_synthetic_core.aln.
+;;;
+;;; Verifies:
+;;;   - Exact BF16 safetensors header SHA-256 digests, tensor counts, data byte totals, and model spec
+;;;     selectors for DiT-XL/2-256 (538 tensors), FLUX.1-lite-8B (808 tensors), and both VAEs (140 / 138).
+;;;   - Exact byte-for-byte SHA-256 parity of all 6 checkpoint config JSONs, NumPy PCG64+Ziggurat 1 MiB
+;;;     BF16 tile, and cond_dit / cond_flux F32/I32 conditioning safetensors files against HEAD^.
+;;;   - Exact 6-workload catalog fields, Alien/PyTorch/device-info argv builders, and strict CLI parsing
+;;;     validating --out-json and all args BEFORE honoring --help.
+;;;   - Cumulative-work-bounded linear-time introselect/BFPRT median (including reverse organ-pipe killer
+;;;     n=20,000), exact CPython MT19937 bootstrap_ci95_ratio (including mixed singleton strata), verdict
+;;;     logic ("unresolved" & "observed_faster_both_blocks"), validate_samples, Alien & PyTorch parsers.
+;;;   - Exact IEEE-754 binary64 ties-to-even rounding with dynamic BigInt pow10 and shallow-compact JSON.
+;;;   - Strict full-row /proc/self/limits, single-pass /proc/self/fdinfo/<fd>, /proc/<pid>/stat, and
+;;;     PID-reuse-safe retire-gone-roots / proc-family closure.
+;;;
+;;; Compiles cleanly with:
+;;;   build/alien --lib-dir lib --lib-dir bench/ml/diffusion --lib-dir tests/ml/diffusion \
+;;;     --caps none --strict-types -O2 --verify-ir --lib \
+;;;     --file tests/ml/diffusion/bench_h100_synthetic_core_checks.aln --out-obj <out.o>
+
+(module bench_h100_synthetic_core_checks
+  (export core-checks)
+  (import bench_h100_synthetic_core :as core)
+  (import crypto :as crypto)
+  (import result :as res)
+
+  (type StrList (list str))
+  (type F64List (list f64))
+
+  ;; Raise with descriptive label on failed assertion.
+  (def- require ((ok bool) (label str)) -> bool
+    (if ok t (error (cat "bench_h100_synthetic_core: " label))))
+
+  ;; ---- Safetensors Headers, Config JSONs, Specs & Exact NumPy PCG64+Ziggurat Generators ----
+
+  ;; Verify exact tensor count, header length, data byte total, and SHA-256 digest of a BF16 spec list.
+  (def- check-bf16-spec ((label str) (specs (list core/Bf16Spec)) (want-n i64)
+                         (want-hlen i64) (want-bytes int) (want-sha str)) -> bool
+    (let* ((hp (core/bf16-safetensors-header specs))
+           (hb (car hp))
+           (db (cdr hp))
+           (sha (crypto/sha256-hex hb)))
+      (require (and (fx= (length specs) want-n)
+                    (fx= (len hb) want-hlen)
+                    (= db want-bytes)
+                    (equal sha want-sha))
+               (cat label " mismatch: n=" (str (length specs)) " hlen=" (str (len hb))
+                    " bytes=" (str db) " sha=" sha))))
+
+  ;; Verify every BF16 u16 word in bytes[0..n) is finite (exponent bits [14:7] != 0xFF) and both signs appear.
+  (def- scan-bf16-finite ((s str) (i i64) (n i64) (saw-pos bool) (saw-neg bool)) -> bool
+    (if (fx>= i n)
+      (and saw-pos saw-neg)
+      (let* ((lo (byte s i))
+             (hi (byte s (fx+ i 1)))
+             (exp-bits (fxand (fxshl (fxand hi 127) 1) 254))
+             (exp-lsb (fxshr lo 7))
+             (exp (fxor exp-bits exp-lsb))
+             (neg (fx>= hi 128))
+             (nz (or (not (fx= (fxand hi 127) 0)) (not (fx= lo 0)))))
+        (if (fx= exp 255)
+          nil
+          (scan-bf16-finite s (fx+ i 2) n (or saw-pos (and nz (not neg))) (or saw-neg (and nz neg)))))))
+
+  ;; Verify every F32 word in bytes[0..n) is finite (exponent bits != 0xFF) and non-trivial.
+  (def- scan-f32-finite ((s str) (i i64) (n i64) (saw-pos bool) (saw-neg bool)) -> bool
+    (if (fx>= i n)
+      (and saw-pos saw-neg)
+      (let* ((b2 (byte s (fx+ i 2)))
+             (b3 (byte s (fx+ i 3)))
+             (exp (fxor (fxshl (fxand b3 127) 1) (fxshr b2 7)))
+             (neg (fx>= b3 128))
+             (nz (or (not (fx= (fxand b3 127) 0)) (not (fx= b2 0))
+                     (not (fx= (byte s (fx+ i 1)) 0)) (not (fx= (byte s i) 0)))))
+        (if (fx= exp 255)
+          nil
+          (scan-f32-finite s (fx+ i 4) n (or saw-pos (and nz (not neg))) (or saw-neg (and nz neg)))))))
+
+  ;; Verify exact byte-for-byte equality of all 6 synthetic checkpoint config JSON payloads.
+  (def- check-checkpoint-configs () -> bool
+    (progn
+      (require (equal (core/dit-transformer-config-json)
+                      "{\"in_channels\": 4, \"out_channels\": 8, \"patch_size\": 2, \"sample_size\": 32, \"num_attention_heads\": 16, \"attention_head_dim\": 72, \"num_layers\": 28, \"num_embeds_ada_norm\": 1000, \"norm_eps\": 1e-05}")
+               "dit transformer config exact")
+      (require (equal (core/dit-vae-config-json)
+                      "{\"in_channels\": 3, \"out_channels\": 3, \"latent_channels\": 4, \"block_out_channels\": [128, 256, 512, 512], \"layers_per_block\": 2, \"norm_num_groups\": 32, \"use_post_quant_conv\": true, \"scaling_factor\": 0.18215, \"shift_factor\": 0.0}")
+               "dit vae config exact")
+      (require (equal (core/dit-scheduler-config-json)
+                      "{\"num_train_timesteps\": 1000}")
+               "dit scheduler config exact")
+      (require (equal (core/flux-transformer-config-json)
+                      "{\"num_layers\": 8, \"num_single_layers\": 38, \"num_attention_heads\": 24, \"attention_head_dim\": 128, \"in_channels\": 64, \"joint_attention_dim\": 4096, \"pooled_projection_dim\": 768, \"patch_size\": 1, \"guidance_embeds\": true, \"axes_dims_rope\": [16, 56, 56]}")
+               "flux transformer config exact")
+      (require (equal (core/flux-vae-config-json)
+                      "{\"latent_channels\": 16, \"layers_per_block\": 2, \"norm_num_groups\": 32, \"block_out_channels\": [128, 256, 512, 512], \"use_post_quant_conv\": false, \"scaling_factor\": 0.3611, \"shift_factor\": 0.1159}")
+               "flux vae config exact")
+      (require (equal (core/flux-scheduler-config-json)
+                      "{\"use_dynamic_shifting\": true, \"base_image_seq_len\": 256, \"max_image_seq_len\": 4096, \"num_train_timesteps\": 1000, \"base_shift\": 0.5, \"max_shift\": 1.15, \"shift\": 1.0}")
+               "flux scheduler config exact")))
+
+  ;; Check exact DiT, FLUX, VAE, and conditioning safetensors headers plus exact HEAD^ SHA-256 payload parity.
+  (def- check-safetensors () -> bool
+    (progn
+      (check-checkpoint-configs)
+      (check-bf16-spec "vae_dit" (core/model-vae-specs "dit" nil) 140 15508 98980398
+        "09ffe020005fe195a0acdafbe2aa2f32f76d3d0e5059c199aad21c265ceee7b5")
+      (check-bf16-spec "vae_flux" (core/model-vae-specs "flux" nil) 138 15359 99090950
+        "c6a3d03ab14bec8a1aa728f55e6b971e9f262ad91d3e3a7194ebf2fc476ff055")
+      (check-bf16-spec "dit_xf" (core/model-xf-specs "dit" nil) 538 64670 1499652928
+        "413a16a752b9aa72cce3ea9238aa64d54d0196f2c939f0904621a073761347e4")
+      (check-bf16-spec "flux_xf" (core/model-xf-specs "flux" nil) 808 96732 16326528128
+        "95f3c6378328ab1bef00f072cb27aaa0807a4c9120163aa2a072f71c11acac4a")
+      (require (and (fx= (length (core/model-xf-specs "dit" t)) 2)
+                    (fx= (length (core/model-vae-specs "dit" t)) 2)
+                    (fx= (length (core/model-xf-specs "flux" t)) 2)
+                    (fx= (length (core/model-vae-specs "flux" t)) 2))
+               "tiny checkpoint spec selectors")
+      (let ((cd1 (core/cond-dit-header 1))
+            (cd4 (core/cond-dit-header 4))
+            (cf5 (core/cond-flux-header 512 512))
+            (cf10 (core/cond-flux-header 1024 1024)))
+        (require (and (equal (car cd1)
+                             "{\"z0\":{\"dtype\":\"F32\",\"shape\":[1,4,32,32],\"data_offsets\":[0,16384]},\"class_ids\":{\"dtype\":\"I32\",\"shape\":[1],\"data_offsets\":[16384,16388]}}")
+                      (= (cdr cd1) 16388))
+                 "cond_dit b1 header")
+        (require (and (equal (car cd4)
+                             "{\"z0\":{\"dtype\":\"F32\",\"shape\":[4,4,32,32],\"data_offsets\":[0,65536]},\"class_ids\":{\"dtype\":\"I32\",\"shape\":[4],\"data_offsets\":[65536,65552]}}")
+                      (= (cdr cd4) 65552))
+                 "cond_dit b4 header")
+        (require (and (equal (car cf5)
+                             "{\"z0\":{\"dtype\":\"F32\",\"shape\":[1,16,64,64],\"data_offsets\":[0,262144]},\"prompt_embeds\":{\"dtype\":\"F32\",\"shape\":[1,512,4096],\"data_offsets\":[262144,8650752]},\"pooled_prompt_embeds\":{\"dtype\":\"F32\",\"shape\":[1,768],\"data_offsets\":[8650752,8653824]}}")
+                      (= (cdr cf5) 8653824))
+                 "cond_flux 512 header")
+        (require (and (equal (car cf10)
+                             "{\"z0\":{\"dtype\":\"F32\",\"shape\":[1,16,128,128],\"data_offsets\":[0,1048576]},\"prompt_embeds\":{\"dtype\":\"F32\",\"shape\":[1,512,4096],\"data_offsets\":[1048576,9437184]},\"pooled_prompt_embeds\":{\"dtype\":\"F32\",\"shape\":[1,768],\"data_offsets\":[9437184,9440256]}}")
+                      (= (cdr cf10) 9440256))
+                 "cond_flux 1024 header"))
+      ;; Little-endian u64 header length prefix check (64670 = 0xFC9E -> 0x9E, 0xFC, 0, ...)
+      (let ((le (core/u64-le-bytes 64670)))
+        (require (and (fx= (len le) 8) (fx= (byte le 0) 158) (fx= (byte le 1) 252) (fx= (byte le 2) 0)) "u64-le-bytes"))
+      ;; IEEE-754 F32 -> BF16 round-to-nearest-even ties (even stays, odd rounds up, >half rounds up)
+      (require (and (fx= (core/f32-bits->bf16-u16 1065385984) 16256)
+                    (fx= (core/f32-bits->bf16-u16 1065451520) 16258)
+                    (fx= (core/f32-bits->bf16-u16 1065385985) 16257))
+               "BF16 round-to-nearest-even ties")
+      ;; Exact NumPy PCG64 + Ziggurat 1 MiB BF16 tile + cond_dit b1/b4 full-file SHA-256 parity against HEAD^
+      (let* ((zig (core/make-zig-table))
+             (t1 (core/gen-bf16-tile-zig zig 42 524288 0.015))
+             (t1-sha (crypto/sha256-hex t1))
+             (f1 (core/gen-f32-stream zig 7 4096 0.5))
+             (c1a (core/gen-f32-chunk-state zig (core/pcg-init-state 7) 1000 0.5))
+             (c1b (core/gen-f32-chunk-state zig (cdr c1a) 3096 0.5))
+             (f8 (core/gen-f32-stream zig 8 64 0.05))
+             (f9 (core/gen-f32-stream zig 9 64 0.05))
+             (cd1 (core/cond-dit-header 1))
+             (cd4 (core/cond-dit-header 4))
+             (b1-full (cat (core/u64-le-bytes (len (car cd1))) (car cd1) f1 (core/gen-i32-repeat 1 207)))
+             (b4-full (cat (core/u64-le-bytes (len (car cd4))) (car cd4)
+                           (core/gen-f32-stream zig 7 16384 0.5) (core/gen-i32-repeat 4 207)))
+             (c4 (core/gen-i32-repeat 4 207)))
+        (require (and (fx= (len t1) 1048576)
+                      (fx= (byte t1 0) 150) (fx= (byte t1 1) 59) (fx= (byte t1 2) 128) (fx= (byte t1 3) 188)
+                      (equal t1-sha "3ae286b28635a58ec6f1ff49442c00fc3762766b7589018d9be5452795bb040f")
+                      (scan-bf16-finite t1 0 1048576 nil nil))
+                 (cat "1 MiB BF16 tile exact NumPy SHA-256 mismatch: " t1-sha))
+        (require (and (fx= (len f1) 16384) (equal (cat (car c1a) (car c1b)) f1)
+                      (scan-f32-finite f1 0 16384 nil nil)
+                      (not (equal f8 f9)))
+                 "F32 stateful chunk continuity & seed sensitivity")
+        (require (equal (crypto/sha256-hex b1-full)
+                        "62508d4a9decd5cfa2c2530cec80d3219accb362829071aff0ecbfd1281d265f")
+                 "cond_dit b1 exact HEAD^ SHA-256")
+        (require (equal (crypto/sha256-hex b4-full)
+                        "4abd0257babf72e07d0b3a4a3f9ce54fdc318c0d160df212e33614417f7a685f")
+                 "cond_dit b4 exact HEAD^ SHA-256")
+        (require (and (fx= (len c4) 16) (fx= (byte c4 0) 207) (fx= (byte c4 1) 0) (fx= (byte c4 12) 207))
+                 "I32 class_ids 207"))))
+
+  ;; ---- Workload Catalog, Argv Builders & Strict CLI Parsing ----
+
+  ;; Require parse-args rejects args with Bad containing substr.
+  (def- require-bad-cli ((args StrList) (substr str) (label str)) -> bool
+    (match (core/parse-args args)
+      ((core/Bad msg) (require (fx>= (string-find msg substr 0) 0) (cat label ": got '" msg "' expected '" substr "'")))
+      ((core/Help) (require nil (cat label ": unexpectedly returned Help")))
+      ((core/Run _c) (require nil (cat label ": unexpectedly returned Run")))))
+
+  ;; Extract workload id list from Config.
+  (def- wl-ids ((ws (list core/Workload)) (acc StrList)) -> StrList
+    (if (null ws) (reverse acc) (wl-ids (cdr ws) (cons (core/workload-id (car ws)) acc))))
+
+  ;; Assert every single field of a Workload entry matches expected values.
+  (def- check-wl-fields ((w core/Workload) (id str) (arch str) (h i64) (wi i64) (b i64)
+                         (st i64) (sc str) (it i64) (wa i64)) -> bool
+    (require (and (equal (core/workload-id w) id) (equal (core/workload-arch w) arch)
+                  (fx= (core/workload-height w) h) (fx= (core/workload-width w) wi)
+                  (fx= (core/workload-batch w) b) (fx= (core/workload-steps w) st)
+                  (equal (core/workload-scheduler w) sc) (fx= (core/workload-iters w) it)
+                  (fx= (core/workload-warmup w) wa))
+             (cat "workload fields mismatch for " id)))
+
+  ;; Check workload catalog, exact argv builders, CLI defaults, help text, and strict pre-help validation.
+  (def- check-cli () -> bool
+    (let ((ws (core/all-workloads)))
+      (require (fx= (length ws) 6) "6 workloads")
+      (check-wl-fields (nth 0 ws) "dit_256_b1_dpm25"  "dit"  256  256 1 25 "dpm2m" 10 3)
+      (check-wl-fields (nth 1 ws) "dit_256_b4_dpm25"  "dit"  256  256 4 25 "dpm2m" 10 3)
+      (check-wl-fields (nth 2 ws) "dit_256_b1_ddim50" "dit"  256  256 1 50 "ddim"  10 3)
+      (check-wl-fields (nth 3 ws) "flux_512_b1_8"     "flux" 512  512 1  8 "euler" 10 2)
+      (check-wl-fields (nth 4 ws) "flux_1024_b1_8"    "flux" 1024 1024 1 8 "euler" 10 2)
+      (check-wl-fields (nth 5 ws) "flux_1024_b1_28"   "flux" 1024 1024 1 28 "euler" 10 2)
+      ;; Exact Alien, PyTorch, and device-info argv builders for DiT (B=4, DDIM) and FLUX (1024, 28 steps)
+      (require (equal (core/alien-block-argv "/bin/ad" "/m/dit" "/c/d.st" (nth 1 ws))
+                      (list "/bin/ad" "--model" "/m/dit" "--arch" "dit" "--height" "256" "--width" "256"
+                            "--batch" "4" "--steps" "25" "--scheduler" "dpm2m" "--cond" "/c/d.st"
+                            "--autotune" "--bench" "--bench-include-rgb8" "--warmup" "3" "--iters" "10"
+                            "--class-id" "207" "--cfg" "4.0"))
+               "alien-block-argv DiT B=4 exact")
+      (require (equal (core/alien-block-argv "/bin/ad" "/m/dit" "/c/d.st" (nth 2 ws))
+                      (list "/bin/ad" "--model" "/m/dit" "--arch" "dit" "--height" "256" "--width" "256"
+                            "--batch" "1" "--steps" "50" "--scheduler" "ddim" "--cond" "/c/d.st"
+                            "--autotune" "--bench" "--bench-include-rgb8" "--warmup" "3" "--iters" "10"
+                            "--class-id" "207" "--cfg" "4.0"))
+               "alien-block-argv DiT DDIM50 exact")
+      (require (equal (core/alien-block-argv "/bin/ad" "/m/flux" "/c/f.st" (nth 5 ws))
+                      (list "/bin/ad" "--model" "/m/flux" "--arch" "flux" "--height" "1024" "--width" "1024"
+                            "--batch" "1" "--steps" "28" "--scheduler" "euler" "--cond" "/c/f.st"
+                            "--autotune" "--bench" "--bench-include-rgb8" "--warmup" "2" "--iters" "10"
+                            "--no-text-encoders" "--txt-len" "512"))
+               "alien-block-argv FLUX 1024x28 exact")
+      (require (equal (core/pytorch-worker-argv "/usr/bin/python3" "/w.py" "/c/d.st" (nth 1 ws) "max-autotune" 5)
+                      (list "/usr/bin/python3" "/w.py" "--pytorch-worker" "--arch" "dit" "--height" "256"
+                            "--width" "256" "--batch" "4" "--steps" "25" "--scheduler" "dpm2m"
+                            "--cond" "/c/d.st" "--mode" "max-autotune" "--iters" "5" "--warmup" "3"))
+               "pytorch-worker-argv DiT B=4 exact")
+      (require (equal (core/pytorch-worker-argv "/usr/bin/python3" "/w.py" "/c/f.st" (nth 5 ws) "eager" 10)
+                      (list "/usr/bin/python3" "/w.py" "--pytorch-worker" "--arch" "flux" "--height" "1024"
+                            "--width" "1024" "--batch" "1" "--steps" "28" "--scheduler" "euler"
+                            "--cond" "/c/f.st" "--mode" "eager" "--iters" "10" "--warmup" "2"))
+               "pytorch-worker-argv FLUX 1024x28 exact")
+      (require (equal (core/device-info-argv "/usr/bin/python3" "/w.py")
+                      (list "/usr/bin/python3" "/w.py" "--device-info"))
+               "device-info-argv exact")
+      ;; Help text includes all canonical CLI option lines
+      (let ((ht (core/help-text)))
+        (require (and (fx>= (string-find ht "  --alien-bin BIN  " 0) 0)
+                      (fx>= (string-find ht "  --out-json FILE  " 0) 0)
+                      (fx>= (string-find ht "  --workloads LIST  " 0) 0)
+                      (fx>= (string-find ht "  --worker-py FILE  " 0) 0)
+                      (fx>= (string-find ht "  --python-bin BIN  " 0) 0)
+                      (fx>= (string-find ht "  --checkpoint-mode MODE  " 0) 0))
+                 "help-text options complete"))
+      (require (and (equal (core/path-dirname "/a/b/c.py") "/a/b")
+                    (equal (core/path-dirname "/c.py") "/")
+                    (equal (core/path-dirname "c.py") ""))
+               "path-dirname")
+      (require (match (core/parse-args nil)
+                 ((core/Run cfg)
+                  (and (equal (core/config-alien-bin cfg) "ext/ml/diffusion/build/alien-diffusion")
+                       (equal (core/config-out-json cfg) "bench/ml/diffusion/results_h100.json")
+                       (equal (core/config-worker-py cfg) "bench/ml/diffusion/bench_h100_synthetic.py")
+                       (not (core/config-worker-py-explicit? cfg))
+                       (equal (core/config-python-bin cfg) "python3")
+                       (equal (core/config-checkpoint-mode cfg) "full")
+                       (fx= (length (core/config-workloads cfg)) 6)))
+                 (_ nil))
+               "CLI defaults")
+      (require (match (core/parse-args (list "--workloads" "flux_512_b1_8,dit_256_b1_dpm25" "--checkpoint-mode=tiny"
+                                             "--out-json=-out.json" "--alien-bin=/bin/a" "--worker-py=/w.py" "--python-bin=/p"))
+                 ((core/Run cfg)
+                  (and (equal (wl-ids (core/config-workloads cfg) nil) (list "dit_256_b1_dpm25" "flux_512_b1_8"))
+                       (equal (core/config-checkpoint-mode cfg) "tiny")
+                       (core/config-worker-py-explicit? cfg)
+                       (equal (core/config-out-json cfg) "-out.json")))
+                 (_ nil))
+               "CLI subset and flags")
+      (require (match (core/parse-args (list "--help")) ((core/Help) t) (_ nil)) "plain --help")
+      (require (match (core/parse-args (list "-h")) ((core/Help) t) (_ nil)) "plain -h")
+      (require (match (core/parse-args (list "--out-json" "valid.json" "--help")) ((core/Help) t) (_ nil)) "valid args + --help")
+      ;; Invalid --out-json and args MUST fail BEFORE honoring --help!
+      (require-bad-cli (list "--out-json" "bad\nfile.json" "--help") "control" "LF before --help")
+      (require-bad-cli (list "--help" "--out-json" "bad\rfile.json") "control" "CR after --help")
+      (require-bad-cli (list "--out-json" (cat "a" (bytes-from-tvec (u8-vec-make 1 1) 0 1) "b") "--help") "control" "0x01 before --help")
+      (require-bad-cli (list "--out-json" (cat "a" (bytes-from-tvec (u8-vec-make 1 127) 0 1) "b") "--help") "control" "0x7f before --help")
+      (require-bad-cli (list "--out-json" (bytes-from-tvec (u8-vec-make 1 255) 0 1) "--help") "UTF-8" "0xFF UTF-8 before --help")
+      (let* (((v !u8-vec) (u8-vec-make 3 0))
+             ((v1 !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set v 0 237) 1 160) 2 128))
+             (sur (bytes-from-tvec v1 0 3)))
+        (require-bad-cli (list "--out-json" sur "--help") "UTF-8" "UTF-16 surrogate before --help"))
+      (require-bad-cli (list "--out-json" "dir/" "--help") "end with '/'" "trailing slash before --help")
+      (require-bad-cli (list "--out-json" "." "--help") "end with '.'" "dot before --help")
+      (require-bad-cli (list "--out-json" ".." "--help") "end with '.'" "dotdot before --help")
+      (require-bad-cli (list "--out-json" "file/.." "--help") "end with '.'" "file/.. before --help")
+      (require-bad-cli (list "--out-json" "missing/." "--help") "end with '.'" "missing/. before --help")
+      (require-bad-cli (list "--out-json=" "--help") "empty" "empty out-json before --help")
+      (require-bad-cli (list "--workloads" "bogus_wl" "--help") "unknown workload" "unknown workload before --help")
+      (require-bad-cli (list "--workloads" "dit_256_b1_dpm25,dit_256_b1_dpm25") "repeated workload" "duplicate workload")
+      (require-bad-cli (list "--workloads" "dit_256_b1_dpm25,") "empty workload" "trailing comma workload")
+      (require-bad-cli (list "--checkpoint-mode" "huge" "--help") "invalid --checkpoint-mode" "bad ckpt mode before --help")
+      (require-bad-cli (list "--bogus" "--help") "unknown argument" "unknown flag before --help")
+      (require-bad-cli (list "--help=1") "does not take a value" "--help=1")
+      (require-bad-cli (list "--out-json" "a.json" "--out-json" "b.json") "repeated option" "duplicate --out-json")
+      (require-bad-cli (list "--out-json" "-x") "missing value" "dash value without =")))
+
+  ;; ---- Introselect/BFPRT, MT19937 Bootstrap CI95, Verdict Logic, Parsers, Rounding & JSON ----
+
+  ;; Deterministic sequence of length n mod span.
+  (def- seq-f64 ((n i64) (span i64) (acc F64List)) -> F64List
+    (if (fx= n 0) acc (seq-f64 (fx- n 1) span (cons (f64 (fxmod (fx* n 7919) span)) acc))))
+
+  ;; Count elements < x and == x in list xs.
+  (def- rank-bounds ((xs F64List) (x f64) (lt i64) (eqc i64)) -> (pair i64 i64)
+    (cond
+      ((null xs) (cons lt eqc))
+      ((f64< (car xs) x) (rank-bounds (cdr xs) x (fx+ lt 1) eqc))
+      ((f64= (car xs) x) (rank-bounds (cdr xs) x lt (fx+ eqc 1)))
+      (t (rank-bounds (cdr xs) x lt eqc))))
+
+  ;; Check every rank 0..n-1 of f64-vec v matches exact order statistics.
+  (def- check-all-ranks ((xs F64List) (v f64-vec) (k i64) (n i64)) -> bool
+    (if (fx>= k n)
+      t
+      (let* ((val (core/introselect-vec v k))
+             (rb (rank-bounds xs val 0 0)))
+        (and (require (and (fx<= (car rb) k) (fx< k (fx+ (car rb) (cdr rb)))) (cat "introselect rank " (str k)))
+             (check-all-ranks xs v (fx+ k 1) n)))))
+
+  ;; Check all ranks for lengths 1..max-n on both distinct and duplicate-heavy arrays.
+  (def- check-select-lengths ((n i64)) -> bool
+    (if (fx<= n 0)
+      t
+      (let* ((s1 (seq-f64 n 101 nil))
+             (s2 (seq-f64 n 3 nil)))
+        (and (check-all-ranks s1 (f64-vec-from-list s1) 0 n)
+             (check-all-ranks s2 (f64-vec-from-list s2) 0 n)
+             (check-select-lengths (fx- n 1))))))
+
+  ;; Verify verdict edge cases: unresolved when CI crosses 1.0, unresolved when block 2 fails, eager false, probe tie.
+  (def- check-verdicts () -> bool
+    (let* ((w (nth 0 (core/all-workloads)))
+           (p-tie (list 70.0 70.0 70.0 70.0 70.0))
+           ;; Case A: both block medians faster (a < b), BUT CI crosses 1.0 (lo <= 1.0, hi > 1.0) -> unresolved!
+           (a-wide (list 80.0 85.0 90.0 95.0 100.0 100.0 110.0 115.0 120.0 125.0))
+           (b-wide (list 82.0 87.0 92.0 97.0 101.0 101.0 112.0 117.0 122.0 127.0))
+           (row-ci (core/build-workload-row w p-tie p-tie
+                                            b-wide a-wide a-wide b-wide
+                                            a-wide b-wide b-wide a-wide 100 1.5))
+           ;; Case B: block 1 faster & CI > 1.0, BUT block 2 slower (a-m2 >= b-m2) -> unresolved!
+           (c-a1 (list 10.0 10.0 10.0 10.0 10.0 10.0 10.0 10.0 10.0 10.0))
+           (c-b1 (list 50.0 50.0 50.0 50.0 50.0 50.0 50.0 50.0 50.0 50.0))
+           (c-a2 (list 55.0 55.0 55.0 55.0 55.0 55.0 55.0 55.0 55.0 55.0))
+           (c-b2 (list 50.0 50.0 50.0 50.0 50.0 50.0 50.0 50.0 50.0 50.0))
+           (row-b2 (core/build-workload-row w p-tie p-tie
+                                            c-a2 c-b1 c-b2 c-a2
+                                            c-a1 c-b1 c-b2 c-a2 100 1.5)))
+      (require (and (not (core/workloadrow-observed-compile row-ci))
+                    (fx>= (string-find (core/workloadrow-json row-ci) "\"verdict_compile\":\"unresolved\"" 0) 0)
+                    (fx>= (string-find (core/workloadrow-json row-ci) "\"observed_faster_compile_both_blocks\":false" 0) 0)
+                    (fx>= (string-find (core/workloadrow-json row-ci) "\"compile_mode_selected\":\"reduce-overhead\"" 0) 0))
+               "verdict unresolved when CI crosses 1.0 + tie selects reduce-overhead")
+      (require (and (not (core/workloadrow-observed-compile row-b2))
+                    (not (core/workloadrow-observed-eager row-b2))
+                    (fx>= (string-find (core/workloadrow-json row-b2) "\"observed_faster_eager\":false" 0) 0)
+                    (fx>= (string-find (core/workloadrow-json row-b2) "\"verdict_compile\":\"unresolved\"" 0) 0))
+               "verdict unresolved when block 2 fails and observed_faster_eager false")))
+
+  ;; Verify introselect/BFPRT, exact CPython MT19937 bootstrap_ci95_ratio (incl. singleton strata), rounding, parsers.
+  (def- check-stats-and-json () -> bool
+    (progn
+      (check-select-lengths 32)
+      ;; Reverse organ-pipe anti-median-of-3 killer n=20,000 (permutation of 1..20000 -> exact median 10000.5)
+      (let ((mk (core/musser-killer-vec 20000)))
+        (require (and (fx= (f64-vec-len mk) 20000)
+                      (f64= (core/median-f64-vec mk) 10000.5)
+                      (f64= (core/introselect-vec mk 0) 1.0)
+                      (f64= (core/introselect-vec mk 19999) 20000.0))
+                 "anti-median-of-3 killer n=20000 exactness"))
+      ;; Exact CPython random.Random(42) MT19937 word sequence & bootstrap_ci95_ratio parity (including singleton strata!)
+      (require (equal (core/mt19937-first-n 42 5)
+                      (list 2746317213 478163327 107420369 3184935163 1181241943))
+               "MT19937 seed=42 exact CPython words")
+      (let* ((a1 (list 55.1 55.3 55.4 55.41 55.42 55.5 55.6 55.2 55.35 55.45))
+             (a2 (list 55.2 55.3 55.41 55.41 55.5 55.6 55.1 55.4 55.42 55.48))
+             (b1 (list 66.1 66.3 66.4 66.41 66.42 66.5 66.6 66.2 66.35 66.45))
+             (b2 (list 66.0 66.2 66.3 66.3 66.4 66.5 66.1 66.35 66.25 66.45))
+             (ci1 (core/bootstrap-ci95-ratio a1 a2 b1 b2 4000 42))
+             (ci2 (core/bootstrap-ci95-ratio (list 10.0 11.0 12.0) (list 10.5 11.5 12.5)
+                                             (list 20.0 21.0 22.0) (list 19.5 20.5 21.5) 4000 42))
+             (ci3 (core/bootstrap-ci95-ratio (list 55.0) (list 55.0) (list 66.0) (list 66.0) 100 42))
+             (ci-mix (core/bootstrap-ci95-ratio (list 5.0) (list 2.0 6.0 7.0 14.0)
+                                                (list 6.0 13.0 9.0) (list 9.0 13.0 1.0 11.0) 100 42)))
+        (require (and (f64= (car ci1) 1.196) (f64= (cdr ci1) 1.1997)) "ci95 vec1 exact Python parity")
+        (require (and (f64= (car ci2) 1.6875) (f64= (cdr ci2) 2.0238)) "ci95 vec2 exact Python parity")
+        (require (and (f64= (car ci3) 1.2) (f64= (cdr ci3) 1.2)) "ci95 vec3 exact Python parity")
+        (require (and (f64= (car ci-mix) 0.6429) (f64= (cdr ci-mix) 4.5)) "ci95 mixed singleton exact CPython parity"))
+      (check-verdicts)
+      ;; Exact IEEE-754 binary64 ties-to-even rounding with dynamic BigInt pow10
+      (require (= (core/pow10-big 25) 10000000000000000000000000) "dynamic BigInt pow10(25)")
+      (require (equal (core/format-rounded-f64 2.675 2) "2.67") "binary64 2.675 -> 2.67")
+      (require (equal (core/format-rounded-f64 0.125 2) "0.12") "ties-to-even 0.125 -> 0.12")
+      (require (equal (core/format-rounded-f64 0.375 2) "0.38") "ties-to-even 0.375 -> 0.38")
+      (require (equal (core/format-rounded-f64 333.0 2) "333.0") "Python float 333.0")
+      (require (equal (core/format-rounded-f64 66.30 2) "66.3") "Python float 66.3")
+      (require (equal (core/format-rounded-f64 1.1990 4) "1.199") "Python float 1.199")
+      (require (equal (core/format-rounded-f64 -10.50 2) "-10.5") "negative rounded float")
+      (require (equal (core/format-rounded-f64 5.0e-324 4) "0.0") "subnormal rounds to 0.0")
+      (require (equal (core/format-rounded-f64 (f64- 0.0 0.0) 2) "0.0") "zero rounds to 0.0")
+      (require (equal (core/format-rounded-f64 0.0001 4) "0.0001") "1e-4 stays fixed decimal")
+      (require (equal (core/format-rounded-f64 0.00005724 8) "5.724e-05") "sub-1e-4 uses scientific notation")
+      (require (equal (core/format-rounded-f64 -0.00005724 8) "-5.724e-05") "negative sub-1e-4 scientific notation")
+      (require (equal (core/format-rounded-f64 0.00001 8) "1e-05") "single-digit scientific mantissa")
+      (require (equal (core/format-rounded-f64 1.0e16 2) "1e+16") "1e16 uses scientific notation")
+      ;; Subprocess parsers (Alien CLI, PYTORCH_SAMPLES, --device-info, +Inf/NaN rejection)
+      (require (match (core/validate-samples (list (f64/ 1.0 0.0)) 1 "inf") ((res/Err _) t) (_ nil)) "validate-samples rejects +Inf")
+      (require (match (core/validate-samples (list (f64/ 0.0 0.0)) 1 "nan") ((res/Err _) t) (_ nil)) "validate-samples rejects NaN")
+      (require (match (core/parse-alien-output "ok\niters_ms=55.1,55.2,55.3 graph_nodes=7479 peak_gib=1.65\n" 3)
+                 ((res/Ok blk) (and (fx= (length (core/alienblock-samples blk)) 3)
+                                    (fx= (core/alienblock-nodes blk) 7479)
+                                    (f64= (core/alienblock-peak-gib blk) 1.65)))
+                 (_ nil))
+               "parse-alien-output valid")
+      (require (match (core/parse-alien-output "iters_ms=55.1,55.2 graph_nodes=7479 peak_gib=1.65" 3)
+                 ((res/Err _) t) (_ nil)) "parse-alien-output wrong count")
+      (require (match (core/parse-alien-output "iters_ms=55.1,0.0 graph_nodes=7479 peak_gib=1.65" 2)
+                 ((res/Err _) t) (_ nil)) "parse-alien-output non-positive sample")
+      (require (match (core/parse-alien-output "iters_ms=55.1 peak_gib=1.65" 1)
+                 ((res/Err _) t) (_ nil)) "parse-alien-output missing nodes")
+      (require (match (core/parse-alien-output "iters_ms=55.1 graph_nodes=10 peak_gib=0.0" 1)
+                 ((res/Err _) t) (_ nil)) "parse-alien-output zero peak_gib")
+      (require (match (core/parse-pytorch-samples "noise\nPYTORCH_SAMPLES=[66.1, 66.2]\n" 2 "pytorch-eager")
+                 ((res/Ok xs) (and (fx= (length xs) 2) (f64= (car xs) 66.1)))
+                 (_ nil))
+               "parse-pytorch-samples valid")
+      (require (match (core/parse-pytorch-samples "PYTORCH_SAMPLES=[66.1, -1.0]\n" 2 "pytorch-eager")
+                 ((res/Err _) t) (_ nil)) "parse-pytorch-samples negative")
+      (require (match (core/parse-pytorch-samples "PYTORCH_SAMPLES=[1e309, 1.0]\n" 2 "pytorch-eager")
+                 ((res/Err _) t) (_ nil)) "parse-pytorch-samples +Inf overflow")
+      (require (match (core/parse-pytorch-samples "no samples here\n" 2 "pytorch-eager")
+                 ((res/Err _) t) (_ nil)) "parse-pytorch-samples missing")
+      (require (match (core/parse-device-info "log\n{\"device_arch\":\"NVIDIA H100 (sm_90, 132 SMs)\",\"cuda\":\"13.3.0\",\"torch\":\"2.17.0a0\"}\n")
+                 ((res/Ok d) (and (equal (core/deviceinfo-device-arch d) "NVIDIA H100 (sm_90, 132 SMs)")
+                                  (equal (core/deviceinfo-cuda d) "13.3.0")
+                                  (equal (core/deviceinfo-torch d) "2.17.0a0")))
+                 (_ nil))
+               "parse-device-info valid")
+      (require (match (core/parse-device-info "{\"device_arch\":\"\",\"cuda\":\"13.3\",\"torch\":\"2.17\"}\n") ((res/Err _) t) (_ nil))
+               "parse-device-info rejects empty device_arch")
+      (require (match (core/parse-device-info "{\"device_arch\":\"H100\",\"cuda\":\"\",\"torch\":\"2.17\"}\n") ((res/Err _) t) (_ nil))
+               "parse-device-info rejects empty cuda")
+      (require (match (core/parse-device-info "{\"device_arch\":\"H100\",\"cuda\":\"13.3\",\"torch\":\"\"}\n") ((res/Err _) t) (_ nil))
+               "parse-device-info rejects empty torch")))
+
+  ;; ---- Strict /proc/self/limits, /proc/self/fdinfo/<fd>, /proc/<pid>/stat & PID-Reuse Family ----
+
+  ;; Exhaustive boundary and adversarial checks for /proc parsers and retire-gone-roots / proc-family.
+  (def- check-proc-parsers () -> bool
+    (let* ((mk-lim (lambda ((soft str) (hard str)) -> str
+                     (cat "Max cpu time  unlimited  unlimited  seconds\nMax file size             "
+                          soft "                 " hard "                 bytes     \n")))
+           (admits (lambda ((doc str) (sz int) (want bool) (lbl str)) -> bool
+                     (require (eq (core/limit-admits? doc sz) want) lbl)))
+           (fd-chk (lambda ((doc str) (info str) (fsz int) (n i64) (want bool) (lbl str)) -> bool
+                     (require (eq (core/fd-limit-admits? doc info fsz n) want) lbl))))
+      ;; Valid limits including unsigned 64-bit rlim_t hard <= 2^64-2 and finite soft > INT64_MAX -> effective limit 0
+      (admits (funcall mk-lim "unlimited" "unlimited") 10000000 t "unlimited admits")
+      (require (core/limit-unlimited? (funcall mk-lim "unlimited" "unlimited")) "limit-unlimited? true")
+      (admits (funcall mk-lim "4096" "9223372036854775808") 4096 t "hard == 2^63 admits soft")
+      (admits (funcall mk-lim "4096" "9223372036854775808") 4097 nil "hard == 2^63 rejects > soft")
+      (admits (funcall mk-lim "4096" "18446744073709551614") 4096 t "hard == 2^64-2 admits soft")
+      (admits (funcall mk-lim "9223372036854775807" "18446744073709551614") 9223372036854775807 t "soft == INT64_MAX exact")
+      (admits (funcall mk-lim "9223372036854775808" "unlimited") 1 nil "soft > INT64_MAX refuses >= 1")
+      (admits (funcall mk-lim "9223372036854775808" "unlimited") 0 t "soft > INT64_MAX effective limit 0")
+      (require (match (core/parse-fsize-limit (funcall mk-lim "9223372036854775808" "unlimited"))
+                 ((core/FsizeFinite lim) (= lim 0)) (_ nil))
+               "soft > INT64_MAX yields FsizeFinite 0")
+      (require (match (core/parse-fsize-limit (funcall mk-lim "18446744073709551614" "18446744073709551614"))
+                 ((core/FsizeFinite lim) (= lim 0)) (_ nil))
+               "soft == 2^64-2 yields FsizeFinite 0")
+      ;; Rejected limits rows
+      (admits (funcall mk-lim "unlimited" "10") 0 nil "reject unlimited <finite>")
+      (admits (funcall mk-lim "unlimited" "9223372036854775808") 0 nil "reject unlimited u64")
+      (admits (funcall mk-lim "4096" "10") 0 nil "reject soft > hard")
+      (admits (funcall mk-lim "4096" "18446744073709551615") 0 nil "reject hard == 2^64-1")
+      (admits (funcall mk-lim "18446744073709551615" "unlimited") 0 nil "reject soft == 2^64-1")
+      (admits "Max file size unlimited unlimited bytes\r\n" 0 nil "reject CRLF")
+      (admits "Max cpu time 1 2 seconds\r\nMax file size unlimited unlimited bytes\n" 0 nil "reject CRLF on other row")
+      (admits "Max file size unlimited unlimited bytes" 0 nil "reject unterminated row")
+      (admits "Max file size unlimited unlimited bytes\nMax open files 1024" 0 nil "reject unterminated tail")
+      (admits "Max file size unlimited unlimited bytes\nMax file size 100 unlimited bytes\n" 0 nil "reject duplicate")
+      (admits "Max file size unlimited unlimited bytes\n  Max file size 100 unlimited bytes\n" 0 nil "reject indented dup after")
+      (admits "  Max file size 100 unlimited bytes\nMax file size unlimited unlimited bytes\n" 0 nil "reject indented dup before")
+      (admits "Max file size 4096 8192 seconds\n" 0 nil "reject wrong units")
+      (admits "Max file size 4096 8192 bytes extra\n" 0 nil "reject trailing token")
+      ;; Single-pass /proc/self/fdinfo/<fd> parser
+      (let ((fi (core/parse-fdinfo "pos:\t0\nflags:\t037777777777\n")))
+        (require (and (not (null fi)) (= (core/fdinfo-pos fi) 0)
+                      (fx= (core/fdinfo-flags fi) 4294967295) (core/fdinfo-append? fi))
+                 "fdinfo max 32-bit octal 037777777777"))
+      (require (null (core/parse-fdinfo "pos:\t0\nflags:\t040000000000\n")) "fdinfo rejects > 32-bit octal")
+      (require (null (core/parse-fdinfo "pos: 0\npos:\t0\nflags:\t0100001\n")) "fdinfo rejects malformed-before-canonical pos space")
+      (require (null (core/parse-fdinfo " pos:\t0\npos:\t0\nflags:\t0100001\n")) "fdinfo rejects indented-before-canonical pos")
+      (require (null (core/parse-fdinfo "flags:\t0108001\nflags:\t0100001\npos:\t0\n")) "fdinfo rejects malformed-before-canonical flags")
+      (require (null (core/parse-fdinfo "pos:\t0\nflags:\t0100001\npos:\t10\n")) "fdinfo rejects duplicate pos")
+      (require (null (core/parse-fdinfo "pos:\t0\nflags:\t0100001\nflags:\t0102001\n")) "fdinfo rejects duplicate flags")
+      (require (null (core/parse-fdinfo "pos:\t0\nflags:\t0100001")) "fdinfo rejects unterminated line")
+      (require (null (core/parse-fdinfo "pos:\t0\r\nflags:\t0100001\n")) "fdinfo rejects CRLF")
+      (require (null (core/parse-fdinfo "ino:\t1\r\npos:\t0\nflags:\t0100001\n")) "fdinfo rejects CRLF on other row")
+      (fd-chk (funcall mk-lim "15" "unlimited") "pos:\t0\nflags:\t0102001\n" 5 10 t "fd append uses st_size exact fit")
+      (fd-chk (funcall mk-lim "14" "unlimited") "pos:\t0\nflags:\t0102001\n" 5 10 nil "fd append uses st_size exceeds")
+      (fd-chk (funcall mk-lim "15" "unlimited") "pos:\t5\nflags:\t0100002\n" 500 10 t "fd non-append uses pos exact fit")
+      (fd-chk (funcall mk-lim "9223372036854775807" "unlimited") "pos:\t9223372036854775807\nflags:\t0100001\n" 0 1 nil "fd INT64_MAX+1 overflow")
+      (fd-chk (funcall mk-lim "9223372036854775808" "unlimited") "pos:\t0\nflags:\t0100001\n" 0 1 nil "fd soft > INT64_MAX refuses")
+      ;; /proc/<pid>/stat parser + PID-reuse-safe retire-gone-roots & proc-family
+      (let ((ps (core/parse-proc-stat "999 (a ) b) S 10 20 30 0 -1 0 0 0 0 0 0 0 0 0 20 0 1 0 123456 0 0\n")))
+        (require (and (not (null ps)) (equal (core/procstat-state ps) "S")
+                      (fx= (core/procstat-ppid ps) 10)
+                      (fx= (core/procstat-pgrp ps) 20) (fx= (core/procstat-sid ps) 30)
+                      (= (core/procstat-starttime ps) 123456))
+                 "parse-proc-stat valid with ppid"))
+      (let* ((stranger (core/make-procnode 500 1 500 500 2000))
+             (stranger-kid (core/make-procnode 501 500 500 500 2005))
+             (l-recycled (core/make-procstat "S" 1 500 500 2000))
+             (l-alive (core/make-procstat "S" 10 500 500 1000))
+             (orig-leader (core/make-procnode 500 10 500 500 1000))
+             (orig-gc (core/make-procnode 502 1 502 500 1010))
+             (orig-esc (core/make-procnode 503 502 503 503 1020)))
+        ;; Recycled leader PID 500 (starttime 2000 != 1000) -> 0 strangers included!
+        (require (null (core/proc-family (list stranger stranger-kid) (map) l-recycled 500 1000))
+                 "proc-family spares recycled PID stranger and its child")
+        ;; Gone leader + 0 marked members -> retired, 0 strangers included!
+        (require (null (core/proc-family (list stranger-kid) (map) nil 500 1000))
+                 "proc-family retires gone root with no marked members")
+        ;; Live original leader -> includes leader + separate-pgrp session grandchild + ppid descendant!
+        (require (fx= (length (core/proc-family (list orig-leader orig-gc orig-esc) (map) l-alive 500 1000)) 3)
+                 "proc-family captures live leader + session gc + descendant")
+        ;; Gone leader + marked grandchild holding sid=500 -> captures marked gc + unmarked session sibling + descendant!
+        (let ((unmarked-sib (core/make-procnode 504 1 500 500 1015)))
+          (require (fx= (length (core/proc-family (list orig-gc orig-esc unmarked-sib) (put (map) 502 1010) nil 500 1000)) 3)
+                   "proc-family captures marked member + unmarked session sibling + descendant")))))
+
+  ;; Run all capability-free unit checks.
+  (def core-checks () -> bool
+    (and (check-safetensors) (check-cli) (check-stats-and-json) (check-proc-parsers)))
+)

@@ -31,6 +31,16 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   AIR before tree shaking, checks slab release operands and old-space mapping, and tests rejection of missing rewrite
   anchors and unauthorized entries into escape consumers. New COFF controls cover unwind code offsets, the 255-byte
   prologue cap, REL32 trailing counts, relocation targets, duplicate labels, and mutated unwind and relocation records.
+- The synthetic H100/A100 [AlienDiffusion A-B-B-A benchmark](ml-diffusion.md) now runs in pure Alien
+  (`bench/ml/diffusion/bench_h100_synthetic_core.aln` with `--caps none` and
+  `bench/ml/diffusion/bench_h100_synthetic.aln`), shrinking `bench/ml/diffusion/bench_h100_synthetic.py`
+  to the minimal PyTorch worker (`795 -> 301` LOC, preserving exact module call count and RNG order). It
+  streams byte-for-byte SHA-256 identical NumPy PCG64+Ziggurat BF16 checkpoints and F32/I32 conditioning
+  tensors inside a private `0700` FD-relative scratch directory guarded by a fail-closed watchdog, computes
+  linear-time introselect/BFPRT medians and exact MT19937 bootstrap intervals with BigInt IEEE-754
+  ties-to-even rounding, enforces closed-stdio, `RLIMIT_FSIZE`, `alien-run` launcher cancellation, and
+  PID-reuse-safe signal teardown, publishes exact `0644` JSON atomically with ancestor `fsync`, and wires
+  `make test-ml-diffusion-synth` into CI.
 - Ported the Wave 6 vision benchmark case generator and answer checker (`bench/ml/w6/w6_vl_cases.py`, 165 -> 0 LOC) to
   pure Alien (`w6_vl_cases.aln`, `w6_vl_cases_core.aln`, `w6_vl_cases_images.aln`, `w6_vl_cases_model.aln`). The Linux
   CLI preserves byte-exact PNG, RGB, Qwen2-VL/Qwen2.5-VL/Qwen3-VL prompt and `tokenizer_config.json` semantics, checks
