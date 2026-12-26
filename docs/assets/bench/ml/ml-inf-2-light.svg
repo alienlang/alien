@@ -23,7 +23,7 @@
   <rect x="16.0" y="210.0" width="354.0" height="11.0" rx="4" fill="#eaeef2"/>
   <rect x="16.0" y="210.0" width="55.3" height="11.0" rx="4" fill="#14b8a6"/>
   <line x1="16.0" y1="231.0" x2="370.0" y2="231.0" stroke="#d0d7de" stroke-width="1" stroke-dasharray="3,2"/>
-  <text x="16.0" y="247.0" font-size="13.0" font-style="italic" fill="#6e7781">Latency (% of uncached / independent)</text>
+  <text x="16.0" y="247.0" font-size="13.0" font-style="italic" fill="#656d76">Latency (% of uncached / independent)</text>
   <text x="16.0" y="269.0" font-size="14.0" font-weight="700" fill="#1f2328">Radix Cache TTFT</text>
   <text x="370.0" y="269.0" text-anchor="end" font-size="13.5" font-weight="700" fill="#0f766e">0.565 -&gt; 0.075 ms (7.56x)</text>
   <rect x="16.0" y="275.5" width="354.0" height="7.5" rx="3" fill="#eaeef2"/>

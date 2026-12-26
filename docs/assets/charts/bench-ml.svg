@@ -4,7 +4,7 @@
   <style>
     text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; }
   </style>
-  <rect x="0.5" y="0.5" width="385" height="455" rx="10" fill="#ffffff" stroke="#d0d7de" stroke-width="1"/>
+  <rect x="0.5" y="0.5" width="385" height="455" rx="10" fill="#f6f8fa" stroke="#d0d7de" stroke-width="1"/>
   <text x="16.0" y="29.0" font-size="16.5" font-weight="700" fill="#1f2328">Alien-ML vs. PyTorch (CPU)</text>
   <text x="16.0" y="48.0" font-size="13.5" fill="#57606a">Teal: Alien-ML</text>
   <text x="16.0" y="65.0" font-size="13.5" fill="#57606a">Amber: PyTorch · Lower is better</text>
@@ -39,7 +39,7 @@
   <rect x="16.0" y="269.5" width="71.2" height="7.5" rx="3" fill="#0f766e"/>
   <rect x="16.0" y="279.0" width="167.3" height="7.5" rx="3" fill="#b45309"/>
   <line x1="16.0" y1="296.5" x2="370.0" y2="296.5" stroke="#d0d7de" stroke-width="1" stroke-dasharray="3,2"/>
-  <text x="16.0" y="312.5" font-size="13.0" font-style="italic" fill="#6e7781">Own scale (training step)</text>
+  <text x="16.0" y="312.5" font-size="13.0" font-style="italic" fill="#656d76">Own scale (training step)</text>
   <text x="16.0" y="332.5" font-size="14.0" font-weight="700" fill="#1f2328">MiniGPT train (ms/step)</text>
   <text x="370.0" y="332.5" text-anchor="end" font-size="13.5" font-weight="500" fill="#57606a"><tspan font-weight="700" fill="#0f766e">1.40</tspan> vs <tspan font-weight="600" fill="#b45309">3.84 ms</tspan></text>
   <rect x="16.0" y="339.0" width="354.0" height="7.5" rx="3" fill="#eaeef2"/>
@@ -49,5 +49,5 @@
   <rect x="16.0" y="370.0" width="354.0" height="48.0" rx="6" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.9"/>
   <text x="193.0" y="389.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">Alien-ML 1.86x-2.73x faster (core ops)</text>
   <text x="193.0" y="407.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">1,715x-23,612x faster graph compile</text>
-  <text x="16.0" y="440.0" font-size="13.0" fill="#6e7781">bench/ml/results.json · 8T · med/20 · 0 leaks</text>
+  <text x="16.0" y="440.0" font-size="13.0" fill="#656d76">bench/ml/results.json · 8T · med/20 · 0 leaks</text>
 </svg>

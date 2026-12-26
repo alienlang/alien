@@ -32,8 +32,8 @@
   <rect x="16.0" y="286.0" width="200.0" height="11.0" rx="4" fill="#be185d"/>
   <text x="16.0" y="317.0" font-size="14.5" font-weight="600" fill="#57606a">DuckDB (:mem)</text>
   <text x="370.0" y="317.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">65,937.55 ms</text>
-  <text x="16.0" y="335.0" font-size="13.0" font-style="italic" fill="#6e7781">1,199x slower than AlienDB</text>
-  <text x="16.0" y="351.5" font-size="13.0" font-style="italic" fill="#6e7781">gap too large for a linear chart</text>
+  <text x="16.0" y="335.0" font-size="13.0" font-style="italic" fill="#656d76">1,199x slower than AlienDB</text>
+  <text x="16.0" y="351.5" font-size="13.0" font-style="italic" fill="#656d76">gap too large for a linear chart</text>
   <rect x="16.0" y="368.5" width="354.0" height="48.0" rx="6" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.9"/>
   <text x="193.0" y="388.0" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">2.94x faster vs LMDB</text>
   <text x="193.0" y="406.0" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">4.50x vs SQLite3 · 1,199x vs DuckDB</text>

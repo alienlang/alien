@@ -16,8 +16,8 @@
 
   ;; Color palette for Light (`dark-p = nil`) or Dark (`dark-p = t`) SVG cards.
   (struct Theme
-    (bg str) (card str) (border str) (fg str) (muted str)
-    (bar-a str) (bar-c str) (track str) (badge-bg str) (badge-fg str))
+    (card str) (border str) (fg str) (muted str)
+    (bar-a str) (bar-c str) (track str) (badge-bg str) (badge-stroke str) (badge-fg str))
 
   ;; One metric comparison row rendered inside a 386-wide SVG card (honest Option values for insufficient rows).
   (struct SvgRow
@@ -32,13 +32,13 @@
     (band-hi (res/Option f64))
     (verdict str))
 
-  ;; Build Light or Dark GitHub-harmonized color palette.
+  ;; Build the canonical benchmark card palette for this theme.
   (def- mk-theme ((dark-p bool)) -> Theme
     (if dark-p
-      (make-theme "#0d1117" "#161b22" "#30363d" "#f0f6fc" "#8b949e"
-                  "#3fb950" "#58a6ff" "#21262d" "#1f3d2b" "#56d364")
-      (make-theme "#ffffff" "#f6f8fa" "#d0d7de" "#1f2328" "#59636e"
-                  "#1a7f37" "#0969da" "#eaeef2" "#dafbe1" "#116329")))
+      (make-theme "#161b22" "#30363d" "#e6edf3" "#8b949e"
+                  "#2dd4bf" "#38bdf8" "#21262d" "#0f3d3b" "#14b8a6" "#2dd4bf")
+      (make-theme "#f6f8fa" "#d0d7de" "#1f2328" "#57606a"
+                  "#0f766e" "#0284c7" "#eaeef2" "#ccfbf1" "#5eead4" "#0f766e")))
 
   ;; XML-escape `<`, `>`, `&`, `"`, `'` across s[i..n).
   (def- xml-esc-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
@@ -102,7 +102,8 @@
       (cat
         "  <text x=\"14\" y=\"" (str (fx+ y 16)) "\" data-role=\"heading\" font-size=\"16.5\" font-weight=\"700\" fill=\"" (theme-fg th) "\">"
         (xml-esc (svgrow-title row)) "</text>\n"
-        "  <rect x=\"14\" y=\"" (str y-bdg) "\" width=\"196\" height=\"22\" rx=\"11\" data-role=\"badge\" fill=\"" (theme-badge-bg th) "\"/>\n"
+        "  <rect x=\"14\" y=\"" (str y-bdg) "\" width=\"196\" height=\"22\" rx=\"11\" data-role=\"badge\" fill=\""
+        (theme-badge-bg th) "\" stroke=\"" (theme-badge-stroke th) "\" stroke-width=\"0.9\"/>\n"
         "  <text x=\"112\" y=\"" (str (fx+ y-bdg 16)) "\" text-anchor=\"middle\" data-role=\"badge\" font-size=\"13.5\" font-weight=\"700\" fill=\""
         (theme-badge-fg th) "\">" (xml-esc badge) "</text>\n"
         "  <rect x=\"14\" y=\"" (str y1) "\" width=\"168\" height=\"18\" rx=\"4\" fill=\"" (theme-track th) "\"/>\n"
@@ -135,8 +136,8 @@
       (cat
         "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 386 " (str h)
         "\" width=\"390\" height=\"" (str h) "\" role=\"img\" aria-label=\"" (xml-esc title) "\">\n"
-        "  <rect x=\"0\" y=\"0\" width=\"386\" height=\"" (str h) "\" rx=\"12\" fill=\""
-        (theme-bg th) "\" stroke=\"" (theme-border th) "\"/>\n"
+        "  <rect x=\"2.0\" y=\"2.0\" width=\"382.0\" height=\"" (str (fx- h 4)) ".0\" rx=\"10\" fill=\""
+        (theme-card th) "\" stroke=\"" (theme-border th) "\" stroke-width=\"1\"/>\n"
         "  <text x=\"14\" y=\"28\" data-role=\"heading\" font-size=\"16.5\" font-weight=\"700\" fill=\"" (theme-fg th) "\">"
         (xml-esc title) "</text>\n"
         "  <text x=\"14\" y=\"48\" data-role=\"note\" font-size=\"13.5\" fill=\"" (theme-muted th) "\">"

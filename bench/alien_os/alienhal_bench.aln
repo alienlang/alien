@@ -1471,7 +1471,7 @@
        "}\n"))
 
 ;; Render one bar pair row inside the 386px viewBox SVG card.
-(def- svg-bar ((fg str) (al str) (mut str) (trk str) (ot str)
+(def- svg-bar ((fg str) (al str) (trk str) (ot str)
                (lbl str) (a-val f64) (o-val f64) (o-name str) (unit str) (y i64)) -> str
   (let* ((mx (if (f64> a-val o-val) a-val o-val))
          (den (if (f64> mx 0.0) mx 1.0))
@@ -1481,7 +1481,7 @@
          (ow (if (fx< ow0 6) 6 ow0)))
     (cat "  <text x=\"20\" y=\"" (str y) "\" fill=\"" fg "\" font-size=\"14.5\" font-weight=\"600\">" lbl "</text>\n"
          "  <text x=\"20\" y=\"" (str (fx+ y 20)) "\" fill=\"" al "\" font-size=\"14.5\" font-weight=\"600\">Alien: " (stats/fmt2 a-val) " " unit "</text>\n"
-         "  <text x=\"366\" y=\"" (str (fx+ y 20)) "\" text-anchor=\"end\" fill=\"" mut "\" font-size=\"14.5\">" o-name ": " (stats/fmt2 o-val) " " unit "</text>\n"
+         "  <text x=\"366\" y=\"" (str (fx+ y 20)) "\" text-anchor=\"end\" fill=\"" ot "\" font-size=\"14.5\">" o-name ": " (stats/fmt2 o-val) " " unit "</text>\n"
          "  <rect x=\"20\" y=\"" (str (fx+ y 26)) "\" width=\"346\" height=\"9\" rx=\"4\" fill=\"" trk "\"/>\n"
          "  <rect x=\"20\" y=\"" (str (fx+ y 26)) "\" width=\"" (str aw) "\" height=\"9\" rx=\"4\" fill=\"" al "\"/>\n"
          "  <rect x=\"20\" y=\"" (str (fx+ y 39)) "\" width=\"346\" height=\"9\" rx=\"4\" fill=\"" trk "\"/>\n"
@@ -1499,26 +1499,24 @@
                   (s2-tp f64) (c-tp f64) (nv f64) (c-nv f64)
                   (fdt-us f64) (c-fdt f64) (acpi-lbl str) (acpi-us f64) (c-acpi f64)
                   (t0-txt i64) (t0-stk i64) (t3-gz i64)) -> str
-  (let* ((bg (if dark "#0d1117" "#ffffff"))
-         (card (if dark "#161b22" "#f6f8fa"))
+  (let* ((card (if dark "#161b22" "#f6f8fa"))
          (bdr (if dark "#30363d" "#d0d7de"))
          (fg (if dark "#f0f6fc" "#1f2328"))
-         (mut (if dark "#8b949e" "#57606a"))
-         (al (if dark "#58a6ff" "#0969da"))
-         (ot (if dark "#6e7681" "#8c959f"))
+         (mut (if dark "#94a3b8" "#57606a"))
+         (al (if dark "#2dd4bf" "#0f766e"))
+         (ot (if dark "#94a3b8" "#475569"))
          (trk (if dark "#21262d" "#eaeef2")))
-    (cat "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 386 512\" width=\"390\" font-family=\"ui-sans-serif,system-ui,-apple-system,sans-serif\">\n"
-         "  <rect width=\"386\" height=\"512\" rx=\"12\" fill=\"" bg "\" stroke=\"" bdr "\"/>\n"
-         "  <rect x=\"10\" y=\"10\" width=\"366\" height=\"492\" rx=\"8\" fill=\"" card "\"/>\n"
+    (cat "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 386 512\" width=\"390\" font-family=\"system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif\">\n"
+         "  <rect x=\"2\" y=\"2\" width=\"382\" height=\"508\" rx=\"10\" fill=\"" card "\" stroke=\"" bdr "\" stroke-width=\"1\"/>\n"
          "  <text x=\"20\" y=\"36\" fill=\"" fg "\" font-size=\"16.5\" font-weight=\"700\">AlienOS HW-HAL (x86-64 p50)</text>\n"
          "  <text x=\"20\" y=\"56\" fill=\"" mut "\" font-size=\"13\">4/4 #1 S2 leaves vs C11 -O3 | T3-Wasm: " (str (fx/ t3-gz 1024)) " KiB gz</text>\n"
          "  <text x=\"20\" y=\"73\" fill=\"" mut "\" font-size=\"13\">T0 bare-metal: " (fmt1-kib t0-txt) " KiB .text, " (str t0-stk) " B stack</text>\n"
-         (svg-bar fg al mut trk ot "Root 5: DMA Map Policy Check" r5 c-r5 "C11 -O3" "ns" 102)
-         (svg-bar fg al mut trk ot "Root 14: Time Cert Policy Check" r14 c-r14 "C11 -O3" "ns" 168)
-         (svg-bar fg al mut trk ot "TimePage seqlock (S2)" s2-tp c-tp "C11 -O3" "ns" 234)
-         (svg-bar fg al mut trk ot "NVMe 4K QD1 (S2)" nv c-nv "C11 -O3" "ns" 300)
-         (svg-bar fg al mut trk ot "FDT 64 KiB (S2)" fdt-us c-fdt "C11 -O3" "us" 366)
-         (svg-bar fg al mut trk ot acpi-lbl acpi-us c-acpi "C11 -O3" "us" 432)
+         (svg-bar fg al trk ot "Root 5: DMA Map Policy Check" r5 c-r5 "C11 -O3" "ns" 102)
+         (svg-bar fg al trk ot "Root 14: Time Cert Policy Check" r14 c-r14 "C11 -O3" "ns" 168)
+         (svg-bar fg al trk ot "TimePage seqlock (S2)" s2-tp c-tp "C11 -O3" "ns" 234)
+         (svg-bar fg al trk ot "NVMe 4K QD1 (S2)" nv c-nv "C11 -O3" "ns" 300)
+         (svg-bar fg al trk ot "FDT 64 KiB (S2)" fdt-us c-fdt "C11 -O3" "us" 366)
+         (svg-bar fg al trk ot acpi-lbl acpi-us c-acpi "C11 -O3" "us" 432)
          "</svg>\n")))
 
 ;; ---------------------------------------------------------------------------
@@ -1701,7 +1699,7 @@
 
 ;; Dynamically tamper the first Alien bar width attribute in s to a different valid integer width.
 (def- svg-mutate-first-alien-bar ((s str)) -> str
-  (let ((p-end (string-find s "\" height=\"9\" rx=\"4\" fill=\"#0969da\"" 0)))
+  (let ((p-end (string-find s "\" height=\"9\" rx=\"4\" fill=\"#0f766e\"" 0)))
     (if (fx< p-end 0) s
       (let* ((p-start (svg-scan-digits-back s p-end))
              (old-w (sub s p-start p-end))

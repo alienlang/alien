@@ -3,13 +3,13 @@
   <desc id="desc">Mobile-friendly 5-endpoint TechEmpower-style HTTP/1.1 and embedded database benchmark comparing AlienWeb + AlienDB, Go, Bun, Node.js, and Python across /json, /db, /queries, /fortunes, and /updates.</desc>
   <style>
     text { font-family: system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif; fill: #1f2328; }
-    .frame { fill: #fff; stroke: #d0d7de; }
+    .frame { fill: #f6f8fa; stroke: #d0d7de; }
     .card { fill: #f6f8fa; stroke: #d0d7de; }
     .track { fill: #eaeef2; }
     .rule { stroke: #d0d7de; }
     .pill-bg { fill: #edf2f7; stroke: #cbd5e1; }
     .pill { font-size: 11px; font-weight: 700; fill: #334155; }
-    .win-bg { fill: #e6f4f1; stroke: #99d6cc; }
+    .win-bg { fill: #ccfbf1; stroke: #5eead4; }
     .win { font-size: 11px; font-weight: 700; fill: #0f766e; }
     .whisker { stroke: #1f2328; stroke-width: 1.5; opacity: 0.78; }
     .title { font-size: 21px; font-weight: 700; }
@@ -27,21 +27,21 @@
     .python { fill: #b45309; }
     @media (prefers-color-scheme: dark) {
       text { fill: #e6edf3; }
-      .frame { fill: #0d1117; stroke: #30363d; }
+      .frame { fill: #161b22; stroke: #30363d; }
       .card { fill: #161b22; stroke: #30363d; }
       .track { fill: #21262d; }
       .rule { stroke: #30363d; }
       .pill-bg { fill: #21262d; stroke: #3b434b; }
       .pill { fill: #c9d1d9; }
-      .win-bg { fill: #122b29; stroke: #1f5c55; }
-      .win { fill: #5eead4; }
+      .win-bg { fill: #0f3d3b; stroke: #14b8a6; }
+      .win { fill: #2dd4bf; }
       .whisker { stroke: #e6edf3; opacity: 0.85; }
       .sub, .foot { fill: #a1abb6; }
-      .alien { fill: #5eead4; }
+      .alien { fill: #2dd4bf; }
       .go { fill: #38bdf8; }
-      .bun { fill: #a5b4fc; }
+      .bun { fill: #818cf8; }
       .node { fill: #4ade80; }
-      .python { fill: #fbbf24; }
+      .python { fill: #f59e0b; }
     }
   </style>
   <rect x="0.5" y="0.5" width="639" height="1567" rx="10" class="frame"/>

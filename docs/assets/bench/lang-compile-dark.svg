@@ -21,11 +21,11 @@
   <text x="16.0" y="203.0" font-size="14.5" font-weight="600" fill="#94a3b8">C -O0</text>
   <text x="370.0" y="203.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">209.0 ms</text>
   <rect x="16.0" y="210.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
-  <rect x="16.0" y="210.0" width="28.2" height="11.0" rx="4" fill="#64748b"/>
+  <rect x="16.0" y="210.0" width="28.2" height="11.0" rx="4" fill="#a78bfa"/>
   <text x="16.0" y="241.0" font-size="14.5" font-weight="600" fill="#94a3b8">Rust -O0</text>
   <text x="370.0" y="241.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">586.9 ms</text>
   <rect x="16.0" y="248.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>
-  <rect x="16.0" y="248.0" width="79.1" height="11.0" rx="4" fill="#fbbf24"/>
+  <rect x="16.0" y="248.0" width="79.1" height="11.0" rx="4" fill="#818cf8"/>
   <text x="16.0" y="279.0" font-size="14.5" font-weight="600" fill="#94a3b8">C -O2</text>
   <text x="370.0" y="279.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#f0f6fc">1,080.2 ms</text>
   <rect x="16.0" y="286.0" width="354.0" height="11.0" rx="4" fill="#21262d"/>

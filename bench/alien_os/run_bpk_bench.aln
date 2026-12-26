@@ -568,13 +568,13 @@
 
 ;; Render one two-bar metric block (Measured vs Target) meeting mobile typography floors (14.5 / 14.2 px).
 (def- svg-row ((y i64) (title str) (meas-lbl str) (tgt-lbl str) (mv f64) (tv f64)
-               (fg str) (sub-fg str) (accent str) (bar-bg str) (tgt-bar str)) -> str
+               (fg str) (accent str) (bar-bg str) (tgt-bar str)) -> str
   (let* ((mx (if (f64> mv tv) mv tv))
          (wm (bar-w-str mv mx))
          (wt (bar-w-str tv mx)))
     (cat "  <text x=\"20\" y=\"" (str y) "\" fill=\"" fg "\" font-size=\"14.5\" font-weight=\"600\">" (xml-esc title) "</text>\n"
          "  <text x=\"20\" y=\"" (str (fx+ y 20)) "\" fill=\"" accent "\" font-size=\"14.2\" font-weight=\"600\">" (xml-esc meas-lbl) "</text>\n"
-         "  <text x=\"366\" y=\"" (str (fx+ y 20)) "\" text-anchor=\"end\" fill=\"" sub-fg "\" font-size=\"14.2\">" (xml-esc tgt-lbl) "</text>\n"
+         "  <text x=\"366\" y=\"" (str (fx+ y 20)) "\" text-anchor=\"end\" fill=\"" tgt-bar "\" font-size=\"14.2\">" (xml-esc tgt-lbl) "</text>\n"
          "  <rect x=\"20\" y=\"" (str (fx+ y 26)) "\" width=\"346\" height=\"9\" rx=\"4\" fill=\"" bar-bg "\"/>\n"
          "  <rect x=\"20\" y=\"" (str (fx+ y 26)) "\" width=\"" wm "\" height=\"9\" rx=\"4\" fill=\"" accent "\"/>\n"
          "  <rect x=\"20\" y=\"" (str (fx+ y 39)) "\" width=\"346\" height=\"9\" rx=\"4\" fill=\"" bar-bg "\"/>\n"
@@ -589,36 +589,34 @@
 ;; Render complete SVG benchmark summary card (title 16.5, subtitle 13, rows 14.5/14.2 -> all above mobile px floors).
 (def- render-svg ((dark bool) (sig-us f64) (blob-ms f64) (s1-ms f64) (kdf-us f64) (init-us f64)
                   (w-ok bool) (w-sig-ms f64) (w-rt str) (w-gz-kib i64)) -> str
-  (let* ((bg (if dark "#0d1117" "#ffffff"))
-         (stroke (if dark "#30363d" "#d0d7de"))
+  (let* ((stroke (if dark "#30363d" "#d0d7de"))
          (card (if dark "#161b22" "#f6f8fa"))
          (fg (if dark "#f0f6fc" "#1f2328"))
-         (sub-fg (if dark "#8b949e" "#57606a"))
-         (accent (if dark "#58a6ff" "#0969da"))
+         (sub-fg (if dark "#94a3b8" "#57606a"))
+         (accent (if dark "#2dd4bf" "#0f766e"))
          (bar-bg (if dark "#21262d" "#eaeef2"))
-         (tgt-bar (if dark "#6e7681" "#8c959f"))
+         (tgt-bar (if dark "#94a3b8" "#475569"))
          (sub-txt (if w-ok (cat "x86-64 -O2 & Wasm32 (" w-rt ", " (str w-gz-kib) " KiB gz)")
                     "x86-64 -O2 (Wasm32 leg skipped: node absent)"))
          (row6 (if w-ok
                    (svg-row 416 (cat "Wasm32: SIG-HYBRID-1 (" w-rt ")")
                             (cat "Measured: " (fmt-f2 w-sig-ms) " ms") "Target: <= 4.00 ms"
-                            w-sig-ms 4.0 fg sub-fg accent bar-bg tgt-bar)
+                            w-sig-ms 4.0 fg accent bar-bg tgt-bar)
                  (svg-skip-row 416 "Wasm32: SIG-HYBRID-1" "Skipped: node not found" fg sub-fg bar-bg))))
-    (cat "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 386 496\" width=\"390\" font-family=\"ui-sans-serif,system-ui,-apple-system,sans-serif\">\n"
-         "  <rect width=\"386\" height=\"496\" rx=\"12\" fill=\"" bg "\" stroke=\"" stroke "\"/>\n"
-         "  <rect x=\"10\" y=\"10\" width=\"366\" height=\"476\" rx=\"8\" fill=\"" card "\"/>\n"
+    (cat "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 386 496\" width=\"390\" font-family=\"system-ui,-apple-system,'Segoe UI',Helvetica,Arial,sans-serif\">\n"
+         "  <rect x=\"2\" y=\"2\" width=\"382\" height=\"492\" rx=\"10\" fill=\"" card "\" stroke=\"" stroke "\" stroke-width=\"1\"/>\n"
          "  <text x=\"20\" y=\"36\" fill=\"" fg "\" font-size=\"16.5\" font-weight=\"700\">AlienOS Boot, Pkg &amp; Keystore (p50)</text>\n"
          "  <text x=\"20\" y=\"56\" fill=\"" sub-fg "\" font-size=\"13\">" (xml-esc sub-txt) "</text>\n"
          (svg-row 86 "Native: SIG-HYBRID-1 Verify" (cat "Measured: " (fmt-f2 sig-us) " us") "Target: <= 300 us"
-                  sig-us 300.0 fg sub-fg accent bar-bg tgt-bar)
+                  sig-us 300.0 fg accent bar-bg tgt-bar)
          (svg-row 152 "Native: BlobRef 1 MiB Verify" (cat "Measured: " (fmt-f2 blob-ms) " ms/MiB") "Target: <= 1.50 ms"
-                  blob-ms 1.5 fg sub-fg accent bar-bg tgt-bar)
+                  blob-ms 1.5 fg accent bar-bg tgt-bar)
          (svg-row 218 "Native: Stage 1 (4 env + 2 MiB)" (cat "Measured: " (fmt-f2 s1-ms) " ms") "Target: <= 8.00 ms"
-                  s1-ms 8.0 fg sub-fg accent bar-bg tgt-bar)
+                  s1-ms 8.0 fg accent bar-bg tgt-bar)
          (svg-row 284 "Native: Keystore HKDF Subkey" (cat "Measured: " (fmt-f2 kdf-us) " us") "Target: <= 20 us"
-                  kdf-us 20.0 fg sub-fg accent bar-bg tgt-bar)
+                  kdf-us 20.0 fg accent bar-bg tgt-bar)
          (svg-row 350 "Native: os_init RAM Launch" (cat "Measured: " (fmt-f2 init-us) " us") "Target: <= 2000 us"
-                  init-us 2000.0 fg sub-fg accent bar-bg tgt-bar)
+                  init-us 2000.0 fg accent bar-bg tgt-bar)
          row6
          "</svg>\n")))
 

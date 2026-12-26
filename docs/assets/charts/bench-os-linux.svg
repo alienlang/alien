@@ -2,8 +2,8 @@
   <title id="title">AlienOS multi-domain KVM microkernel vs bare-metal C and Linux</title>
   <desc id="desc">Median latency per iteration, log scale, lower is better, for eight hardware-isolated workloads.</desc>
   <style>
-    svg{--bg:#fff;--line:#d0d7de;--ink:#1f2328;--muted:#57606a;--aos:#0f766e;--c:#64748b;--fl:#cbd5e1;--lx:#c2410c}
-    @media(prefers-color-scheme:dark){svg{--bg:#0d1117;--line:#30363d;--ink:#e6edf3;--muted:#aab4be;--aos:#2dd4bf;--c:#94a3b8;--fl:#475569;--lx:#fb923c}}
+    svg{--bg:#f6f8fa;--line:#d0d7de;--ink:#1f2328;--muted:#57606a;--aos:#0f766e;--c:#475569;--fl:#4f46e5;--lx:#b45309}
+    @media(prefers-color-scheme:dark){svg{--bg:#161b22;--line:#30363d;--ink:#e6edf3;--muted:#aab4be;--aos:#2dd4bf;--c:#94a3b8;--fl:#818cf8;--lx:#f59e0b}}
     text{font-family:system-ui,-apple-system,Segoe UI,sans-serif;fill:var(--ink)}
     .bg{fill:var(--bg);stroke:var(--line)}.aos{fill:var(--aos)}.c{fill:var(--c)}.fl{fill:var(--fl)}.lx{fill:var(--lx)}
     .title{font-size:16px;font-weight:700}.heading{font-size:12px;font-weight:700}

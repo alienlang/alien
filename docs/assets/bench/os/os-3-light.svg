@@ -16,7 +16,7 @@
   <rect x="16.0" y="134.0" width="354.0" height="11.0" rx="4" fill="#b45309"/>
   <text x="16.0" y="165.0" font-size="14.5" font-weight="600" fill="#57606a">Node Worker</text>
   <text x="370.0" y="165.0" text-anchor="end" font-size="14.5" font-weight="700" fill="#1f2328">29.79 ms</text>
-  <text x="16.0" y="183.0" font-size="13.0" font-style="italic" fill="#6e7781">317.7x the Linux fork time</text>
+  <text x="16.0" y="183.0" font-size="13.0" font-style="italic" fill="#656d76">317.7x the Linux fork time</text>
   <line x1="16" x2="370" y1="206.0" y2="206.0" stroke="#d0d7de"/>
   <text x="16" y="231.0" font-size="16.5" font-weight="700" fill="#1f2328">SDK simulator (us/cycle)</text>
   <text x="16" y="253.0" font-size="14.5" fill="#1f2328">Alien SDK native (sim)</text>
