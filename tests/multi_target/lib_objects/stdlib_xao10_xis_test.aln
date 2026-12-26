@@ -888,11 +888,13 @@
          (rx (dc-build-run alien tmp store qemu src "x86_64-linux" "d1x" "lib" nil))
          (f1 (chk-full-detail (and (dc-same-p rx) (string-eq-at (at (at rx 3) 1) 0 "err|u8-vec"))
                "D1a: xa-try catches u8-vec-ref type error identically under --stdlib-cache (x86-64)"
-               (cat "d=" (s/trim (at (at rx 2) 1)) " c=" (s/trim (at (at rx 3) 1)) " err=" (at (at rx 1) 2)) fail))
-         (ra (dc-build-run alien tmp store qemu src "aarch64-linux" "d1a" "lib" nil)))
-    (chk-full-detail (and (dc-same-p ra) (string-eq-at (at (at ra 3) 1) 0 "err|u8-vec"))
-      "D1b: xa-try catches u8-vec-ref type error identically under --stdlib-cache (AArch64, qemu)"
-      (cat "d=" (s/trim (at (at ra 2) 1)) " c=" (s/trim (at (at ra 3) 1)) " err=" (at (at ra 1) 2)) f1)))
+               (cat "d=" (s/trim (at (at rx 2) 1)) " c=" (s/trim (at (at rx 3) 1)) " err=" (at (at rx 1) 2)) fail)))
+    (if (null qemu)
+      (progn (print "[SKIP] D1b-qemu-aarch64: qemu-aarch64 not found") f1)
+      (let ((ra (dc-build-run alien tmp store qemu src "aarch64-linux" "d1a" "lib" nil)))
+        (chk-full-detail (and (dc-same-p ra) (string-eq-at (at (at ra 3) 1) 0 "err|u8-vec"))
+          "D1b: xa-try catches u8-vec-ref type error identically under --stdlib-cache (AArch64, qemu)"
+          (cat "d=" (s/trim (at (at ra 2) 1)) " c=" (s/trim (at (at ra 3) 1)) " err=" (at (at ra 1) 2)) f1)))))
 
 ;; D2 (LC-N-3): generic `equal`/`get`/`map-keys`/`format-sexp`/`at` over vecs, maps, raw structs & slices (no dead-dispatch alias).
 (def- test-d2-generic ((alien str) (tmp str) (store str) (fail i64)) -> i64 (!io !fs !exec)
@@ -2040,18 +2042,19 @@
 ;; (a) quoted public helper `| fixture-helper|` called by a sibling module macro -> prints 42 == direct;
 ;; (b) `(def len (x) 1000)` shadowed under a private macro `(sym (cat "le" "n"))` -> prints 1005 == direct;
 ;; (c) `--stdlib-cache-verify-ir` against an empty cold store (with established key) succeeds and writes ZERO files;
-;; (d) `TMPDIR` naming the store itself, or a symlink to it, still keeps the linker's scratch out of the store;
-;; (e) a `noexec` `TMPDIR` (`/dev/shm` where the host mounts it that way) falls back to an executable scratch dir.
+;; (d) `TMPDIR` naming the store itself, or a symlink to it, still keeps every CLI and linker file out of the store;
+;; (e) a `noexec` `TMPDIR` (`/dev/shm` where the host mounts it that way) falls back to an executable scratch dir;
+;; (f) a `chmod 0500` read-only store with `TMPDIR=<store>` still stages the CLI manifest elsewhere, so the linker's
+;; own strict mode-0700 store verdict surfaces instead of a CLI temporary-directory failure.
 
 ;; One cold `--stdlib-cache-verify-ir` command line for user file `u` against store `st`.
 (def- h12e-verify-cmd ((alien str) (u str) (st str) (elf str)) -> (list str)
   (list alien "--lib-dir" "lib" "--file" u "-O2" "--stdlib-cache" st "--stdlib-cache-strict" "--stdlib-cache-verify-ir" "--json" "--bin" elf))
 
 ;; Run `cmd` while a watcher polls store `st` and any directory inside it every 50 ms into `log`. A listing taken only
-;; afterwards can't prove where scratch lived, because the build removes its scratch directory either way; the snapshot
-;; lives for the whole cold compile, so the watcher reliably sees it when scratch lands in the store. The check looks
-;; for the linker's `xa_sc_build` / `_pinsnap` names rather than an empty log, because the CLI's own `.alien-build.*`
-;; manifest staging also follows `TMPDIR` and lives in `tools/alien_cli/`, outside the linker.
+;; afterwards can't prove where staging lived, because the build removes its staging either way; the CLI manifest and
+;; the compiler snapshot each live for the whole cold compile, so the watcher reliably sees either one when it lands in
+;; the store. The log must therefore stay completely empty: zero files of any name, `.alien-build.*` included.
 (def- h12e-run-watched ((st str) (log str) (cmd (list str))) -> vec !exec
   (sh/exec-cmd (append (list "/bin/sh" "-c"
                              "st=$1; log=$2; shift 2; : > \"$log\"; ( while :; do ls -A \"$st\" >>\"$log\" 2>/dev/null; ls -A \"$st\"/*/ >>\"$log\" 2>/dev/null; sleep 0.05 2>/dev/null || sleep 1; done ) & wp=$!; \"$@\"; rc=$?; kill $wp 2>/dev/null; wait $wp 2>/dev/null; exit $rc"
@@ -2063,40 +2066,57 @@
                               "d=$(mktemp -d -- /dev/shm/xa_h12e_shm.XXXXXX 2>/dev/null) || exit 2; { echo '#!/bin/sh'; echo 'exit 0'; } > \"$d/p\"; chmod 700 \"$d/p\"; \"$d/p\" 2>/dev/null; rc=$?; rm -rf -- \"$d\"; test $rc -ne 0"
                               "_") "") 0) 0))
 
-;; H12e (d) and (e): the scratch directory holding the executable compiler snapshot (`_pinsnap_ro_*`) must sit outside
-;; the store and on a mount that executes, whatever `TMPDIR` says. Each case gets its own empty cold store, and the key
-;; file in `env` is already established before any of them runs.
+;; H12e (d), (e) and (f): the CLI manifest (`.alien-build.*`) and the scratch directory holding the executable compiler
+;; snapshot (`_pinsnap_ro_*`) must sit outside the store, and the snapshot must sit on a mount that executes, whatever
+;; `TMPDIR` says. Each case gets its own empty cold store, and the key in `env` is established before any of them runs.
 (def- test-h12e-ro-scratch ((alien str) (tmp str) (u str) (env (list str)) (fail i64)) -> i64 (!io !fs !exec)
   (let* ((st1 (cat tmp "/h12e_tmpdir_store")) (st2 (cat tmp "/h12e_tmpdir_link_store")) (st3 (cat tmp "/h12e_tmpdir_shm_store"))
+         (st4 (cat tmp "/h12e_tmpdir_ro_store")) (log4 (cat tmp "/h12e_watch4.log"))
          (lnk (cat tmp "/h12e_store_link")) (log1 (cat tmp "/h12e_watch1.log")) (log2 (cat tmp "/h12e_watch2.log"))
-         (_m (and (mkdir700 st1) (mkdir700 st2) (mkdir700 st3)))
+         (_m (and (mkdir700 st1) (mkdir700 st2) (mkdir700 st3) (mkdir700 st4)))
          (_l (sh/exec-cmd (list "/bin/ln" "-s" st2 lnk) ""))
-         (e1 (cat tmp "/h12e_ts.elf")) (e2 (cat tmp "/h12e_tl.elf")) (e3 (cat tmp "/h12e_shm.elf"))
+         (e1 (cat tmp "/h12e_ts.elf")) (e2 (cat tmp "/h12e_tl.elf")) (e3 (cat tmp "/h12e_shm.elf")) (e4 (cat tmp "/h12e_ro0500.elf"))
          (r1 (h12e-run-watched st1 log1 (cons "/usr/bin/env" (append (cons (cat "TMPDIR=" st1) env) (h12e-verify-cmd alien u st1 e1)))))
          (r2 (h12e-run-watched st2 log2 (cons "/usr/bin/env" (append (cons (cat "TMPDIR=" lnk) env) (h12e-verify-cmd alien u st2 e2)))))
+         ;; (f) A read-only store is outside the linker's mode-0700/2700 store contract, so strict mode still rejects it.
+         ;; What's pinned here is where the CLI stages its manifest: the old route tried to stage inside the 0500 store and
+         ;; died with a temporary-directory failure before the linker ever ran, masking that verdict entirely.
+         (chro (sh/exec-cmd (list "/bin/sh" "-c" "chmod 0500 -- \"$1\"" "_" st4) ""))
+         (r4 (h12e-run-watched st4 log4 (cons "/usr/bin/env" (append (cons (cat "TMPDIR=" st4) env) (h12e-verify-cmd alien u st4 e4)))))
+         (_chb (sh/exec-cmd (list "/bin/sh" "-c" "chmod 0700 -- \"$1\"" "_" st4) ""))
          (shm-p (h12e-shm-noexec-p))
          (r3 (if shm-p (run-env (cons "TMPDIR=/dev/shm" env) (h12e-verify-cmd alien u st3 e3)) (vec 0 "" "")))
          (o1 (if (fx= (at r1 0) 0) (sh/exec-cmd (list e1) "") (vec 1 "" "")))
          (o2 (if (fx= (at r2 0) 0) (sh/exec-cmd (list e2) "") (vec 1 "" "")))
          (o3 (if (and shm-p (fx= (at r3 0) 0)) (sh/exec-cmd (list e3) "") (vec 1 "" "")))
+         (ls1 (sh/exec-cmd (list "/bin/sh" "-c" "ls -A \"$1\"" "_" st1) ""))
+         (ls2 (sh/exec-cmd (list "/bin/sh" "-c" "ls -A \"$1\"" "_" st2) ""))
          (ls3 (sh/exec-cmd (list "/bin/sh" "-c" "ls -A \"$1\"" "_" st3) ""))
-         (w1 (read-file log1)) (w2 (read-file log2))
+         (ls4 (sh/exec-cmd (list "/bin/sh" "-c" "ls -A \"$1\"" "_" st4) ""))
+         (w1 (read-file log1)) (w2 (read-file log2)) (w4 (read-file log4))
          (f1 (chk-full-detail
                (and (fx= (at r1 0) 0) (fx= (at r2 0) 0)
                     (jbool (parse-json-obj (at r1 1)) "stdlib_cache_active") (jbool (parse-json-obj (at r2 1)) "stdlib_cache_active")
                     (equal (s/trim (at o1 1)) "42") (equal (s/trim (at o2 1)) "42")
-                    (fx< (string-find w1 "xa_sc_build" 0) 0) (fx< (string-find w1 "_pinsnap" 0) 0)
-                    (fx< (string-find w2 "xa_sc_build" 0) 0) (fx< (string-find w2 "_pinsnap" 0) 0))
-               "H12e: TMPDIR=<store> and TMPDIR=<symlink to store> cold --stdlib-cache-verify-ir never create xa_sc_build/_pinsnap_ro in store"
+                    (fx= (len w1) 0) (fx= (len w2) 0)
+                    (fx= (len (s/trim (at ls1 1))) 0) (fx= (len (s/trim (at ls2 1))) 0))
+               "H12e: TMPDIR=<store> and TMPDIR=<symlink to store> cold --stdlib-cache-verify-ir create ZERO files in store (empty watcher log, .alien-build.* included)"
                (cat "r1=" (str (at r1 0)) " " (at r1 2) " r2=" (str (at r2 0)) " " (at r2 2)
-                    " watch1=[" w1 "] watch2=[" w2 "]") fail)))
+                    " watch1=[" w1 "] watch2=[" w2 "] ls1=[" (at ls1 1) "] ls2=[" (at ls2 1) "]") fail))
+         (f2 (chk-full-detail
+               (and (fx= (at chro 0) 0) (not (fx= (at r4 0) 0))
+                    (fx>= (string-find (cat (at r4 1) (at r4 2)) "mode-0700" 0) 0)
+                    (fx< (string-find (cat (at r4 1) (at r4 2)) "failed to create private temporary directory" 0) 0)
+                    (fx= (len w4) 0) (fx= (len (s/trim (at ls4 1))) 0) (not (sh/file-p e4)))
+               "H12e: chmod 0500 read-only store with TMPDIR=<store> stages the manifest outside it (linker's mode-0700 verdict, 0 store writes)"
+               (cat "r4=" (str (at r4 0)) " " (at r4 1) (at r4 2) " watch4=[" w4 "] ls4=[" (at ls4 1) "]") f1)))
     (if (not shm-p)
-      (progn (print "[SKIP] H12e-noexec-tmpdir: /dev/shm is absent or not mounted noexec on this host") f1)
+      (progn (print "[SKIP] H12e-noexec-tmpdir: /dev/shm is absent or not mounted noexec on this host") f2)
       (chk-full-detail
         (and (fx= (at r3 0) 0) (jbool (parse-json-obj (at r3 1)) "stdlib_cache_active")
              (equal (s/trim (at o3 1)) "42") (fx= (len (s/trim (at ls3 1))) 0))
         "H12e: TMPDIR=/dev/shm (noexec) cold --stdlib-cache-verify-ir falls back to executable scratch (42, 0 store writes)"
-        (cat "r3=" (str (at r3 0)) " " (at r3 1) (at r3 2) " o3=" (at o3 1) " ls3=[" (at ls3 1) "]") f1))))
+        (cat "r3=" (str (at r3 0)) " " (at r3 1) (at r3 2) " o3=" (at o3 1) " ls3=[" (at ls3 1) "]") f2))))
 (def- test-h12-prelude-cache-adv ((alien str) (tmp str) (fail i64)) -> i64 (!io !fs !exec)
   (let* ((ad (cat tmp "/h12e_app"))
          (st (cat tmp "/h12e_store"))

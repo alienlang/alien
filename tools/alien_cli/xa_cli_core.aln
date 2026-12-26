@@ -882,9 +882,10 @@
   (let ((td (xac-getenv "TMPDIR")))
     (if (and (stringp td) (fx> (len td) 0)) td "/tmp")))
 
-;; Create a mode-0700 directory under $TMPDIR or /tmp. The random suffix has no spaces, so only mktemp's newline is dropped.
-(def xac-mktemp-dir ((pfx str)) -> (xac-Result str) (!fs-ro !exec !try)
-  (let* ((template (xac-path-join (xac-tmp-base) (cat pfx ".XXXXXX")))
+;; Create a mode-0700 directory under caller-vetted `base`, so a vetted base cannot be redirected by $TMPDIR.
+;; The random suffix has no spaces, so only mktemp's newline is dropped.
+(def xac-mktemp-dir-in ((base str) (pfx str)) -> (xac-Result str) (!fs-ro !exec !try)
+  (let* ((template (xac-path-join base (cat pfx ".XXXXXX")))
          (ex (sys-exec (list "mktemp" "-d" "--" template) ""))
          (rc (nth 0 ex))
          (raw (nth 1 ex))
@@ -901,6 +902,10 @@
                 (xac-rm-temp-dir out)
                 (cons nil "failed to create private temporary directory"))))))
       (cons nil "failed to create private temporary directory"))))
+
+;; Create a mode-0700 directory under $TMPDIR or /tmp.
+(def xac-mktemp-dir ((pfx str)) -> (xac-Result str) (!fs-ro !exec !try)
+  (xac-mktemp-dir-in (xac-tmp-base) pfx))
 
 ;; Recursively delete a temporary directory created by the CLI.
 (def xac-rm-temp-dir ((dir any)) !exec
