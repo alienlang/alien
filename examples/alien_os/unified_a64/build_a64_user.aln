@@ -196,7 +196,7 @@
   (let ((idx (string-find hay needle pos)))
     (if (fx< idx 0) acc (count-substr hay needle (fx+ idx (len needle)) (fx+ acc 1)))))
 
-;; Always freshly compiles a64_os_user_leaves.aln for aarch64-none + x86-64-none into a temp object,
+;; Always freshly compiles a64_os_user_leaves.als for aarch64-none + x86-64-none into a temp object,
 ;; verifies --strict-unpriv MIR on both + 0 FP/SIMD, and atomically publishes obj only on full PASS.
 (def- ensure-user-leaves-obj ((out-dir str)) -> str (!fs-ro !fs !io !exec)
   (let* ((obj (cat out-dir "/a64_os_user_leaves.o"))
@@ -204,7 +204,7 @@
          (x64-o (cat out-dir "/x64_os_user_leaves.o"))
          (a-mir (cat out-dir "/a64_os_user_leaves.a64.mir"))
          (x-mir (cat out-dir "/a64_os_user_leaves.x64.mir"))
-         (src "examples/alien_os/unified_a64/a64_os_user_leaves.aln")
+         (src "examples/alien_os/unified_a64/a64_os_user_leaves.als")
          (_rm (sh/exec-timeout 15 nil (list "rm" "-f" obj obj-tmp x64-o a-mir x-mir) ""))
          (ra (sh/exec-timeout 120 nil
                (list "./build/alien" "--target" "aarch64-none" "--file" src
@@ -228,7 +228,7 @@
       (let ((mv (sh/exec-timeout 15 nil (list "mv" "-f" obj-tmp obj) "")))
         (if (fx= (at mv 0) 0)
           (progn
-            (print (cat "PASS EL0-AUX-GATE a64_os_user_leaves.aln: "
+            (print (cat "PASS EL0-AUX-GATE a64_os_user_leaves.als: "
                         (str n-leaves) "/" (str n-leaves)
                         " leaves --strict-unpriv (AArch64+x86-64), 0 FP/SIMD"))
             obj)
@@ -435,13 +435,13 @@
                                 (cons "-DA64_USER_UNIT_TEST" extra))))
       (if (not (fx= rc 0)) rc (compile-unit-objs clang u-dir (cdr srcs) extra)))))
 
-;; Compiles and verifies a64_mock_leaves.aln (unit-test-only mock hook, --strict-unpriv A64+x64, 0 FP/SIMD).
+;; Compiles and verifies a64_mock_leaves.als (unit-test-only mock hook, --strict-unpriv A64+x64, 0 FP/SIMD).
 (def- ensure-mock-leaves-obj ((u-dir str)) -> str (!fs-ro !fs !io !exec)
   (let* ((obj (cat u-dir "/a64_mock_leaves.o"))
          (x64-o (cat u-dir "/x64_mock_leaves.o"))
          (a-mir (cat u-dir "/a64_mock_leaves.a64.mir"))
          (x-mir (cat u-dir "/a64_mock_leaves.x64.mir"))
-         (src "examples/alien_os/unified_a64/a64_mock_leaves.aln")
+         (src "examples/alien_os/unified_a64/a64_mock_leaves.als")
          (ra (sh/exec-timeout 60 nil
                (list "./build/alien" "--target" "aarch64-none" "--file" src
                      "--out-obj" obj "--emit-mir" a-mir) ""))
@@ -566,7 +566,7 @@
               (exit-o (cat out-dir "/user_a64_exit.o"))
               (r (sh/exec-timeout 60 nil
                    (list "./build/alien" "--target" "aarch64-none" "-Os" "--allow-syscall" "--verify-ir"
-                         "--file" "examples/alien_os/unified_a64/user_a64_exit.aln" "--out-obj" exit-o) ""))
+                         "--file" "examples/alien_os/unified_a64/user_a64_exit.als" "--out-obj" exit-o) ""))
               (rc-s (if (fx= (at r 0) 0)
                       (compile-a64-obj clang "examples/alien_os/unified_a64/user_a64_start.S"
                                        (cat out-dir "/user_a64_start.S.o") nil)

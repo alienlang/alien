@@ -1,4 +1,4 @@
-;;; Append to boot_a64.aln for qemu-aarch64 only. Build with the boot flags plus
+;;; Append to boot_a64.als for qemu-aarch64 only. Build with the boot flags plus
 ;;; --allow-syscall, link with ld.lld -static -e boot_test, expect exit status 0.
 
 (static-buf g_test_uart 4096 :align 8)

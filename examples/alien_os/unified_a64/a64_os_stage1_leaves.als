@@ -1,4 +1,4 @@
-;;; examples/alien_os/unified_a64/a64_os_stage1_leaves.aln -- Freestanding MIR-verified Typed Alien-S
+;;; examples/alien_os/unified_a64/a64_os_stage1_leaves.als -- Freestanding MIR-verified Typed Alien-S
 ;;; leaves for CAPSTONE-A64-V1 Stage-1 boot verification, AOSFLR1 dual-mirror floor, AOSC selection,
 ;;; AOSU1 manifest + 6 arch-pinned policy digests, AOSA1 parsing, and ELF64 PT_LOAD mapping.
 ;;; Compiles cleanly on both AArch64 and x86-64 under --strict-unpriv with zero FP/SIMD instructions.

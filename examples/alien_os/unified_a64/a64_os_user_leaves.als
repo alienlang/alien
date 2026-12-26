@@ -1,4 +1,4 @@
-;;; examples/alien_os/unified_a64/a64_os_user_leaves.aln -- Freestanding MIR-verified Typed Alien-S
+;;; examples/alien_os/unified_a64/a64_os_user_leaves.als -- Freestanding MIR-verified Typed Alien-S
 ;;; leaves for CAPSTONE-A64-V1 SIG-HYBRID-1 SigBlock framing and EL0 services (files/nic/blk/init).
 ;;; Compiles cleanly on both AArch64 and x86-64 under --strict-unpriv with zero FP/SIMD instructions.
 

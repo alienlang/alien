@@ -239,7 +239,7 @@
 ;; Emit the 64 production leaves and two dispatchers, strict MIR and byte-for-byte provenance.
 (def xa-a64-emit-tier2 (work) (!fs-rw !io !try)
   (let* ((t2-src (append (xa-a64-tier2-leaves-src)
-                         (parse-lisp (read-file "examples/alien_os/unified_a64/a64_cap_dispatch.aln"))))
+                         (parse-lisp (read-file "examples/alien_os/unified_a64/a64_cap_dispatch.als"))))
          (t2-rt (xa-air-rt-s-expand-mod t2-src))
          (t2-names (xa-capstone-names t2-rt nil))
          (t2-lm (xa-os-s-lower-and-verify t2-rt "aarch64"))
@@ -290,7 +290,7 @@
          (ref-elf (xa-a64-emit-2seg-elf (xa-append-fast ref-stub (xa-append-fast oob-nfs cat-lirs))))
          ;; The host kernel links the real dispatch; the Tier-1 runner ABI and vectors stay unchanged.
          (host-rt (xa-air-rt-s-expand-mod
-                    (append leaf-src (parse-lisp (read-file "examples/alien_os/unified_a64/a64_cap_dispatch.aln")))))
+                    (append leaf-src (parse-lisp (read-file "examples/alien_os/unified_a64/a64_cap_dispatch.als")))))
          (x64-lm (xa-os-kvm-check (xa-os-kvm-opt (xa-os-il-mod (xa-os-s-lower-and-verify host-rt "x86-64") 64))))
          (x64-lbls (xa-os-s-build-labels host-rt (map)))
          (x64-lres (xa-be-x64-compile-mod-opts x64-lm x64-lbls (xa-cmod-new) nil t))

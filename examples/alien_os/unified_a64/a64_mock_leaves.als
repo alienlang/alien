@@ -1,4 +1,4 @@
-;;; examples/alien_os/unified_a64/a64_mock_leaves.aln -- Freestanding MIR-verified Typed Alien-S
+;;; examples/alien_os/unified_a64/a64_mock_leaves.als -- Freestanding MIR-verified Typed Alien-S
 ;;; mock transport leaves for unit and host tests ONLY (user_a64_unit_test.elf and host_test_a64_kernel).
 ;;; Never linked into production unified_a64_full.elf or bare-metal cap_{init,blk,files,nic}_a64.elf.
 ;;; Compiles cleanly on both AArch64 and x86-64 under --strict-unpriv with zero FP/SIMD instructions.
