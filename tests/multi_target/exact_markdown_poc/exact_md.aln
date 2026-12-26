@@ -3,6 +3,320 @@
 ;;; Produces byte-identical canonical JSON: {"p":[...],"s":[...],"h":[...],"r":[...]}.
 
 ;; ---------------------------------------------------------------------------
+;; 0. Hygienic Fail-Closed Macros (Zero Runtime Overhead)
+;; ---------------------------------------------------------------------------
+
+;; Verify xs is a nil-terminated proper list so macro validators reject dotted lists.
+(def- md-proper-list-p (xs)
+  (cond
+    ((null xs) t)
+    ((pairp xs) (md-proper-list-p (cdr xs)))
+    (t nil)))
+
+;; Verify s is an ordinary non-keyword, non-boolean symbol suitable as a binder or head.
+(def- md-sym-p (s)
+  (and (symbolp s) (not (null s)) (not (eq s t))
+       (let ((st (str s))) (and (> (len st) 0) (not (= (at st 0) 58))))))
+
+;; Return a fresh indexed symbol derived from a defmacro-created gensym prefix.
+(def- md-gs (prefix idx)
+  (sym (cat (str prefix) "_" (str idx))))
+
+;; Recursively thread sequential affine !i64-vec or !u8-vec set calls starting at base-sym.
+(def- md-vec-set-chain (setter vtype vec-expr base-sym vals gs idx)
+  (let* ((off (if (= idx 0) base-sym (list 'fx+ base-sym idx)))
+         (step (list setter vec-expr off (car vals))))
+    (if (null (cdr vals))
+      step
+      (let ((vs (md-gs gs idx)))
+        (list 'let (list (list (list vs vtype) step))
+          (md-vec-set-chain setter vtype vs base-sym (cdr vals) gs (+ idx 1)))))))
+
+;; Thread sequential writes into an affine !u8-vec or !i64-vec starting at base without double evaluation.
+(defmacro vec-set-seq! (kind vec base &rest vals)
+  (cond
+    ((or (null vals) (not (md-proper-list-p vals)))
+     (error "vec-set-seq!: requires a non-empty proper list of values"))
+    ((and (not (eq kind 'u8-vec)) (not (eq kind 'i64-vec)))
+     (error (cat "vec-set-seq!: unknown vector kind " (format-sexp kind))))
+    (t
+     (let ((setter (if (eq kind 'u8-vec) 'u8-vec-set 'i64-vec-set))
+           (vtype (if (eq kind 'u8-vec) '!u8-vec '!i64-vec)))
+       (if (symbolp base)
+         (md-vec-set-chain setter vtype vec base vals `v# 0)
+         `(let ((b# ,base)) ,(md-vec-set-chain setter vtype vec `b# vals `v# 0)))))))
+
+;; Split prefix arguments into (let-bindings . safe-args) so non-symbol expressions evaluate once.
+(def- md-bind-once-args (args gs idx bnds safe)
+  (if (null args)
+    (cons (reverse bnds) (reverse safe))
+    (let ((a (car args)))
+      (if (symbolp a)
+        (md-bind-once-args (cdr args) gs idx bnds (cons a safe))
+        (let ((s (md-gs gs idx)))
+          (md-bind-once-args (cdr args) gs (+ idx 1) (cons (list s a) bnds) (cons s safe)))))))
+
+;; Map vals into ((head safe-args... v) ...) call forms for or-call.
+(def- md-or-call-arms (head safe-args vals acc)
+  (if (null vals)
+    (reverse acc)
+    (md-or-call-arms head safe-args (cdr vals)
+      (cons (cons head (append safe-args (list (car vals)))) acc))))
+
+;; Expand (or-call (fn a1 ...) v1 v2 ...) to an or-chain evaluating prefix arguments at most once.
+(defmacro or-call (prefix &rest vals)
+  (cond
+    ((or (not (pairp prefix)) (not (md-proper-list-p prefix)) (not (md-sym-p (car prefix))))
+     (error "or-call: prefix must be a proper call list starting with a valid function symbol"))
+    ((or (null vals) (not (md-proper-list-p vals)))
+     (error "or-call: requires at least one candidate value"))
+    (t
+     (let* ((res (md-bind-once-args (cdr prefix) `a# 0 nil nil))
+            (bnds (car res))
+            (arms (md-or-call-arms (car prefix) (cdr res) vals nil))
+            (disj (if (null (cdr arms)) (car arms) (cons 'or arms))))
+       (if (null bnds) disj (list 'let* bnds disj))))))
+
+;; Expand guard-let* clauses recursively into nested let and if-guard forms.
+(def- md-expand-guard-let (fail-val clauses body)
+  (if (null clauses)
+    body
+    (let ((cl (car clauses))
+          (rest (md-expand-guard-let fail-val (cdr clauses) body)))
+      (cond
+        ((or (not (pairp cl)) (not (md-proper-list-p cl)) (not (= (len cl) 2)))
+         (error (cat "guard-let*: clause must be (var expr) or (:when pred), got " (format-sexp cl))))
+        ((eq (car cl) ':when)
+         (list 'if (nth 1 cl) rest fail-val))
+        ((md-sym-p (car cl))
+         (list 'let (list cl) rest))
+        (t (error (cat "guard-let*: invalid clause tag or binder " (format-sexp (car cl)))))))))
+
+;; Sequentially bind variables and test (:when pred) guards, returning fail-val on the first failed guard.
+(defmacro guard-let* (fail-val clauses body)
+  (if (or (null clauses) (not (md-proper-list-p clauses)))
+    (error "guard-let*: requires a non-empty proper clause list")
+    `(let ((fv# ,fail-val))
+       ,(md-expand-guard-let `fv# clauses body))))
+
+;; Expand md-cond-let clauses into sequential non-shadowing checks, requiring (:else ...) to be last.
+(def- md-expand-cond-let (clauses gs idx)
+  (if (null clauses)
+    nil
+    (let ((cl (car clauses))
+          (rem (cdr clauses)))
+      (cond
+        ((or (not (pairp cl)) (not (md-proper-list-p cl)))
+         (error (cat "md-cond-let: invalid clause " (format-sexp cl))))
+        ((eq (car cl) ':else)
+         (cond
+           ((not (= (len cl) 2)) (error "md-cond-let: (:else body) takes exactly 1 body form"))
+           ((not (null rem)) (error "md-cond-let: :else clause must be last"))
+           (t (nth 1 cl))))
+        ((and (eq (car cl) ':when) (= (len cl) 3))
+         `(if ,(nth 1 cl) ,(nth 2 cl) ,(md-expand-cond-let rem gs (+ idx 1))))
+        ((and (= (len cl) 3) (md-sym-p (car cl)))
+         (let ((ts (md-gs gs idx)))
+           `(let ((,ts ,(nth 1 cl)))
+              (if ,ts (let ((,(car cl) ,ts)) ,(nth 2 cl)) ,(md-expand-cond-let rem gs (+ idx 1))))))
+        (t (error (cat "md-cond-let: invalid clause " (format-sexp cl))))))))
+
+;; Dispatch sequentially over (var expr body), (:when pred body), and final (:else body) clauses.
+(defmacro md-cond-let (&rest clauses)
+  (if (or (null clauses) (not (md-proper-list-p clauses)))
+    (error "md-cond-let: requires a non-empty proper clause list")
+    (md-expand-cond-let clauses `t# 0)))
+
+;; Decode one UTF-8 scalar at s[i..hi) without allocating a cons pair, binding cp and bl in body.
+(defmacro with-utf8-char (spec body)
+  (if (or (not (pairp spec)) (not (md-proper-list-p spec)) (not (= (len spec) 5))
+          (not (md-sym-p (nth 3 spec))) (not (md-sym-p (nth 4 spec)))
+          (eq (nth 3 spec) (nth 4 spec)))
+    (error "with-utf8-char: spec must be (s i hi cp-sym bl-sym) with distinct binder symbols")
+    (let ((cp (nth 3 spec))
+          (bl (nth 4 spec)))
+      `(let* ((s# ,(nth 0 spec))
+              (i# ,(nth 1 spec))
+              (hi# ,(nth 2 spec))
+              (b0# (at s# i#)))
+         (cond
+           ((fx< b0# 128)
+            (let ((,cp b0#)
+                  (,bl 1))
+              ,body))
+           ((and (fx= (fxand b0# 224) 192) (fx< (fx+ i# 1) hi#))
+            (let ((,cp (fxor (fxshl (fxand b0# 31) 6) (fxand (at s# (fx+ i# 1)) 63)))
+                  (,bl 2))
+              ,body))
+           ((and (fx= (fxand b0# 240) 224) (fx< (fx+ i# 2) hi#))
+            (let ((,cp (fxor (fxshl (fxand b0# 15) 12)
+                             (fxor (fxshl (fxand (at s# (fx+ i# 1)) 63) 6) (fxand (at s# (fx+ i# 2)) 63))))
+                  (,bl 3))
+              ,body))
+           ((and (fx= (fxand b0# 248) 240) (fx< (fx+ i# 3) hi#))
+            (let ((,cp (fxor (fxshl (fxand b0# 7) 18)
+                             (fxor (fxshl (fxand (at s# (fx+ i# 1)) 63) 12)
+                                   (fxor (fxshl (fxand (at s# (fx+ i# 2)) 63) 6) (fxand (at s# (fx+ i# 3)) 63)))))
+                  (,bl 4))
+              ,body))
+           (t
+            (let ((,cp b0#)
+                  (,bl 1))
+              ,body)))))))
+
+;; Validate one JSON tuple field descriptor (tag accessor) and return (val-expr . len-expr).
+(def- md-json-field-val-len (f item off is-ascii vsym)
+  (cond
+    ((or (not (pairp f)) (not (md-proper-list-p f)) (not (= (len f) 2)) (not (md-sym-p (nth 1 f))))
+     (error (cat "def-json-tuple-codecs: field must be (tag accessor), got " (format-sexp f))))
+    ((not (or (eq (car f) 'u16) (eq (car f) 'u8-2) (eq (car f) 'u8) (eq (car f) 'digit) (eq (car f) 'jstr)))
+     (error (cat "def-json-tuple-codecs: unknown field tag " (format-sexp (car f)))))
+    (t
+     (let ((tag (car f))
+           (acc (nth 1 f)))
+       (cons (if (eq tag 'u16) `(if ,is-ascii (,acc ,item) (offsets-to16 ,off (,acc ,item))) `(,acc ,item))
+             (cond
+               ((eq tag 'u16) `(u64-dec-len ,vsym))
+               ((eq tag 'u8-2) `(if (fx< ,vsym 10) 1 2))
+               ((eq tag 'u8) `(if (fx< ,vsym 10) 1 (u64-dec-len ,vsym)))
+               ((eq tag 'digit) 1)
+               (t `(if (fx= (len ,vsym) 0) 2 (json-str-len ,vsym)))))))))
+
+;; Emit (let* bindings . add-expr) for len-<name> over all tuple fields.
+(def- md-json-len-steps (fields item off is-ascii vgs idx bnds acc-expr)
+  (if (null fields)
+    (cons (reverse bnds) acc-expr)
+    (let* ((vs (md-gs vgs idx))
+           (vl (md-json-field-val-len (car fields) item off is-ascii vs)))
+      (md-json-len-steps (cdr fields) item off is-ascii vgs (+ idx 1)
+        (cons (list vs (car vl)) bnds)
+        `(fx+ ,acc-expr ,(cdr vl))))))
+
+;; Emit linear !u8-vec write steps for buf-write-<name> over all tuple fields.
+(def- md-json-write-steps (fields item off is-ascii tbl vgs dgs bgs pgs idx prev-b prev-p bnds)
+  (if (null fields)
+    (list (reverse bnds) prev-b prev-p)
+    (let* ((tag (car (car fields)))
+           (vs (md-gs vgs idx))
+           (ds (md-gs dgs idx))
+           (vl (md-json-field-val-len (car fields) item off is-ascii vs))
+           (bc (md-gs bgs (* idx 2)))
+           (pc (md-gs pgs (* idx 2)))
+           (bw (md-gs bgs (+ (* idx 2) 1)))
+           (pw (md-gs pgs (+ (* idx 2) 1)))
+           (w-expr (cond
+                     ((eq tag 'u16) `(buf-write-uint ,bc ,pc ,vs ,ds ,tbl))
+                     ((or (eq tag 'u8-2) (eq tag 'u8))
+                      `(if (fx= ,ds 1) (u8-vec-set ,bc ,pc (fx+ 48 ,vs)) (buf-write-uint ,bc ,pc ,vs ,ds ,tbl)))
+                     ((eq tag 'digit) `(u8-vec-set ,bc ,pc (fx+ 48 ,vs)))
+                     (t `(if (fx= (len ,vs) 0) (vec-set-seq! u8-vec ,bc ,pc 34 34) (buf-write-jstr ,bc ,pc ,vs ,ds)))))
+           (step `((,pw (fx+ ,pc ,ds))
+                   ((,bw !u8-vec) ,w-expr)
+                   (,pc (fx+ ,prev-p 1))
+                   ((,bc !u8-vec) (u8-vec-set ,prev-b ,prev-p ,(if (= idx 0) 91 44)))
+                   (,ds ,(cdr vl))
+                   (,vs ,(car vl)))))
+      (md-json-write-steps (cdr fields) item off is-ascii tbl vgs dgs bgs pgs (+ idx 1) bw pw (append step bnds)))))
+
+;; Check whether list xs contains an element equal to x (compile-time validator helper).
+(def- md-list-has-p (xs x)
+  (cond
+    ((null xs) nil)
+    ((equal (car xs) x) t)
+    (t (md-list-has-p (cdr xs) x))))
+
+;; Verify JSON section key s[i..n) contains only safe printable ASCII without quotes or backslashes.
+(def- md-valid-json-key-p (s i n)
+  (if (>= i n)
+    t
+    (let ((b (at s i)))
+      (and (>= b 32) (< b 127) (not (= b 34)) (not (= b 92)) (md-valid-json-key-p s (+ i 1) n)))))
+
+;; Generate both len-<name> and buf-write-<name> definitions for one wire JSON section spec.
+(def- md-emit-json-section (spec vgs dgs bgs pgs)
+  (let* ((name (nth 1 spec))
+         (fields (cdr (cdr spec)))
+         (nf (len fields))
+         (len-fn (sym (cat "len-" (str name))))
+         (wr-fn (sym (cat "buf-write-" (str name))))
+         (ls (md-json-len-steps fields 'item 'off 'is-ascii vgs 0 '((item (car xs))) `(if first ,(+ nf 1) ,(+ nf 2))))
+         (ws (md-json-write-steps fields 'item 'off 'is-ascii 'tbl vgs dgs bgs pgs 0 'b0 'p0
+               '((p0 (if first pos (fx+ pos 1))) ((b0 !u8-vec) (if first buf (u8-vec-set buf pos 44))) (item (car xs)))))
+         (bend (md-gs bgs 99)))
+    (list
+      `(def- ,len-fn ((xs any) (off Off) (is-ascii bool) (first bool) (acc i64)) -> i64
+         (if (null xs) acc
+           (let* ,(car ls) (,len-fn (cdr xs) off is-ascii nil (fx+ acc ,(cdr ls))))))
+      `(def- ,wr-fn ((xs any) (off Off) (is-ascii bool) (first bool) (pos i64) (buf !u8-vec) (tbl str)) -> !u8-vec
+         (if (null xs) buf
+           (let* (,@(nth 0 ws) ((,bend !u8-vec) (u8-vec-set ,(nth 1 ws) ,(nth 2 ws) 93)))
+             (,wr-fn (cdr xs) off is-ascii nil (fx+ ,(nth 2 ws) 1) ,bend tbl)))))))
+
+;; Build length and write bindings for the wire JSON envelope function across all sections.
+(def- md-json-env-steps (specs idx lgs bgs prev-l prev-b len-bnds wr-bnds)
+  (if (null specs)
+    (cons (reverse (cons `(exact-len (fx+ ,prev-l 2)) len-bnds))
+          (reverse (cons `(bf (buf-write-lit-loop ,prev-b ,prev-l "]}" 0 2)) wr-bnds)))
+    (let* ((spec (car specs))
+           (name (nth 1 spec))
+           (hdr (if (= idx 0) (cat "{\"" (nth 0 spec) "\":[") (cat "],\"" (nth 0 spec) "\":[")))
+           (hlen (len hdr))
+           (lh (md-gs lgs (* idx 2)))
+           (ls (md-gs lgs (+ (* idx 2) 1)))
+           (bh (md-gs bgs (* idx 2)))
+           (bs (md-gs bgs (+ (* idx 2) 1)))
+           (len-fn (sym (cat "len-" (str name))))
+           (wr-fn (sym (cat "buf-write-" (str name)))))
+      (md-json-env-steps (cdr specs) (+ idx 1) lgs bgs ls bs
+        (append `((,ls (,len-fn ,name off is-ascii t ,lh)) (,lh ,(if (= idx 0) hlen `(fx+ ,prev-l ,hlen)))) len-bnds)
+        (append `(((,bs !u8-vec) (,wr-fn ,name off is-ascii t ,lh ,bh tbl))
+                  ((,bh !u8-vec) (buf-write-lit-loop ,prev-b ,(if (= idx 0) 0 prev-l) ,hdr 0 ,hlen)))
+                wr-bnds)))))
+
+;; Validate all section specs (unique safe keys, unique non-reserved names) and collect generated defs/params.
+(def- md-collect-json-sections (specs vgs dgs bgs pgs seen-keys seen-names defs params)
+  (if (null specs)
+    (cons (reverse defs) (reverse params))
+    (let ((sp (car specs)))
+      (cond
+        ((or (not (pairp sp)) (not (md-proper-list-p sp)) (< (len sp) 3)
+             (not (stringp (nth 0 sp))) (= (len (nth 0 sp)) 0)
+             (not (md-valid-json-key-p (nth 0 sp) 0 (len (nth 0 sp))))
+             (not (md-sym-p (nth 1 sp))))
+         (error (cat "def-json-tuple-codecs: invalid section spec " (format-sexp sp))))
+        ((md-list-has-p seen-keys (nth 0 sp))
+         (error (cat "def-json-tuple-codecs: duplicate JSON key " (format-sexp (nth 0 sp)))))
+        ((or (md-list-has-p seen-names (nth 1 sp))
+             (md-list-has-p '(tbl off is-ascii max-cap exact-len b0 bf) (nth 1 sp)))
+         (error (cat "def-json-tuple-codecs: duplicate or reserved section name " (format-sexp (nth 1 sp)))))
+        (t
+         (let ((pd (md-emit-json-section sp vgs dgs bgs pgs)))
+           (md-collect-json-sections (cdr specs) vgs dgs bgs pgs
+             (cons (nth 0 sp) seen-keys)
+             (cons (nth 1 sp) seen-names)
+             (cons (nth 1 pd) (cons (nth 0 pd) defs))
+             (cons (list (nth 1 sp) 'any) params))))))))
+
+;; Generate canonical JSON tuple length/write codecs and top-level envelope encoder from a schema table.
+(defmacro def-json-tuple-codecs (env-fn &rest specs)
+  (cond
+    ((not (md-sym-p env-fn))
+     (error "def-json-tuple-codecs: envelope function name must be a valid symbol"))
+    ((or (null specs) (not (md-proper-list-p specs)))
+     (error "def-json-tuple-codecs: requires a non-empty list of section specs"))
+    (t
+     (let* ((coll (md-collect-json-sections specs `v# `d# `b# `p# nil nil nil nil))
+            (env (md-json-env-steps specs 0 `l# `w# 0 'b0 nil
+                   '(((b0 !u8-vec) (u8-vec-make exact-len 0)) (tbl (dec-pair-tbl))))))
+       `(progn
+          ,@(car coll)
+          (def- ,env-fn (,@(cdr coll) (off Off) (is-ascii bool) (max-cap i64)) -> (pair i64 any)
+            (let* ,(car env)
+              (if (and (fx>= max-cap 0) (fx< max-cap exact-len))
+                (cons exact-len nil)
+                (let* ,(cdr env) (cons exact-len bf))))))))))
+
+;; ---------------------------------------------------------------------------
 ;; 1. Constants, Structs, and Character Classification
 ;; ---------------------------------------------------------------------------
 
@@ -115,52 +429,37 @@
 (def- unicode-nonascii-alnum-p ((c i64)) -> bool
   (alnum-bsearch (alnum-range-tbl) c 0 (alnum-range-count)))
 
-;; Classify Markdown emphasis punctuation matching inline::punctuation.
-(def- md-punct-p ((c i64)) -> bool
-  (if (fx< c 128)
-    (ascii-punct-p c)
-    (and (not (unicode-ws-p c))
-         (not (unicode-nonascii-alnum-p c)))))
+;; Check if an ASCII byte is Rust ASCII whitespace (SP, HT, LF, VT, FF, CR).
+(def- ascii-ws-p ((c i64)) -> bool
+  (or-call (fx= c) 32 9 10 13 11 12))
+
+;; Check if a Unicode codepoint is whitespace (fast ASCII path plus unicode-ws-p).
+(def- ws-cp-p ((c i64)) -> bool
+  (or (ascii-ws-p c) (and (fx>= c 128) (unicode-ws-p c))))
 
 ;; Decode one UTF-8 character at byte index i, returning (codepoint . byte-len).
 (def- utf8-decode-at ((s str) (i i64) (n i64)) -> (pair i64 i64)
-  (let ((b0 (at s i)))
-    (cond
-      ((fx< b0 128) (cons b0 1))
-      ((and (fx= (fxand b0 224) 192) (fx< (fx+ i 1) n))
-       (let ((b1 (at s (fx+ i 1))))
-         (cons (fxor (fxshl (fxand b0 31) 6) (fxand b1 63)) 2)))
-      ((and (fx= (fxand b0 240) 224) (fx< (fx+ i 2) n))
-       (let ((b1 (at s (fx+ i 1)))
-             (b2 (at s (fx+ i 2))))
-         (cons (fxor (fxshl (fxand b0 15) 12)
-                     (fxor (fxshl (fxand b1 63) 6) (fxand b2 63)))
-               3)))
-      ((and (fx= (fxand b0 248) 240) (fx< (fx+ i 3) n))
-       (let ((b1 (at s (fx+ i 1)))
-             (b2 (at s (fx+ i 2)))
-             (b3 (at s (fx+ i 3))))
-         (cons (fxor (fxshl (fxand b0 7) 18)
-                     (fxor (fxshl (fxand b1 63) 12)
-                           (fxor (fxshl (fxand b2 63) 6) (fxand b3 63))))
-               4)))
-      (t (cons b0 1)))))
+  (with-utf8-char (s i n cp bl) (cons cp bl)))
 
-;; Skip leading Unicode whitespace in s[lo..hi), returning new byte offset.
+;; Skip leading Unicode whitespace in s[lo..hi), returning new byte offset (direct-branch hot loop).
 (def- trim-start-idx ((s str) (lo i64) (hi i64)) -> i64
   (if (fx>= lo hi)
     hi
     (let ((b0 (at s lo)))
       (if (fx< b0 128)
-        (if (or (fx= b0 32) (fx= b0 9) (fx= b0 10) (fx= b0 13) (fx= b0 11) (fx= b0 12))
-          (trim-start-idx s (fx+ lo 1) hi)
-          lo)
-        (let* ((d (utf8-decode-at s lo hi))
-               (cp (car d))
-               (bl (cdr d)))
-          (if (unicode-ws-p cp)
-            (trim-start-idx s (fx+ lo bl) hi)
-            lo))))))
+        (if (or-call (fx= b0) 32 9 10 13 11 12) (trim-start-idx s (fx+ lo 1) hi) lo)
+        (with-utf8-char (s lo hi cp bl)
+          (if (unicode-ws-p cp) (trim-start-idx s (fx+ lo bl) hi) lo))))))
+
+;; Find first Unicode whitespace byte offset in s[i..hi), or hi (direct-branch zero-alloc hot loop).
+(def- find-first-ws ((s str) (i i64) (hi i64)) -> i64
+  (if (fx>= i hi)
+    hi
+    (let ((b0 (at s i)))
+      (if (fx< b0 128)
+        (if (or-call (fx= b0) 32 9 10 13 11 12) i (find-first-ws s (fx+ i 1) hi))
+        (with-utf8-char (s i hi cp bl)
+          (if (unicode-ws-p cp) i (find-first-ws s (fx+ i bl) hi)))))))
 
 ;; Find byte index of the previous UTF-8 character start before hi.
 (def- utf8-prev-start ((s str) (lo i64) (hi i64)) -> i64
@@ -176,7 +475,7 @@
     lo
     (let ((b (at s (fx- hi 1))))
       (if (fx< b 128)
-        (if (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13) (fx= b 11) (fx= b 12))
+        (if (ascii-ws-p b)
           (trim-end-idx s lo (fx- hi 1))
           hi)
         (let* ((p (utf8-prev-start s lo hi))
@@ -196,17 +495,7 @@
 
 ;; Check if s[lo..hi) contains any Unicode whitespace.
 (def- range-has-ws-p ((s str) (lo i64) (hi i64)) -> bool
-  (if (fx>= lo hi)
-    nil
-    (let ((b0 (at s lo)))
-      (if (fx< b0 128)
-        (if (or (fx= b0 32) (fx= b0 9) (fx= b0 10) (fx= b0 13) (fx= b0 11) (fx= b0 12))
-          t
-          (range-has-ws-p s (fx+ lo 1) hi))
-        (let ((d (utf8-decode-at s lo hi)))
-          (if (unicode-ws-p (car d))
-            t
-            (range-has-ws-p s (fx+ lo (cdr d)) hi)))))))
+  (fx< (find-first-ws s lo hi) hi))
 
 ;; Bounded scan for byte b in s[i..hi), returning byte index or -1.
 (def- find-byte-in-loop ((s str) (i i64) (hi i64) (b i64)) -> i64
@@ -412,24 +701,14 @@
     ((fx> (at v j) piv)
      (i64v-qsort-loop v stk sp 1 lo hi dlim piv i (fx- j 1)))
     ((fx>= i j)
-     (let* ((l-sz (fx- (fx+ j 1) lo))
-            (r-sz (fx- hi j))
-            (nd (fx- dlim 1)))
-       (if (fx> l-sz r-sz)
-         (let* (((s1 !i64-vec) (i64-vec-set stk sp lo))
-                ((s2 !i64-vec) (i64-vec-set s1 (fx+ sp 1) j))
-                ((s3 !i64-vec) (i64-vec-set s2 (fx+ sp 2) nd))
-                ((s4 !i64-vec) (i64-vec-set s3 (fx+ sp 3) (fx+ j 1)))
-                ((s5 !i64-vec) (i64-vec-set s4 (fx+ sp 4) hi))
-                ((s6 !i64-vec) (i64-vec-set s5 (fx+ sp 5) nd)))
-           (i64v-qsort-loop v s6 (fx+ sp 6) 0 0 0 0 0 0 0))
-         (let* (((s1 !i64-vec) (i64-vec-set stk sp (fx+ j 1)))
-                ((s2 !i64-vec) (i64-vec-set s1 (fx+ sp 1) hi))
-                ((s3 !i64-vec) (i64-vec-set s2 (fx+ sp 2) nd))
-                ((s4 !i64-vec) (i64-vec-set s3 (fx+ sp 3) lo))
-                ((s5 !i64-vec) (i64-vec-set s4 (fx+ sp 4) j))
-                ((s6 !i64-vec) (i64-vec-set s5 (fx+ sp 5) nd)))
-           (i64v-qsort-loop v s6 (fx+ sp 6) 0 0 0 0 0 0 0)))))
+     (let* ((l-big (fx> (fx- (fx+ j 1) lo) (fx- hi j)))
+            (nd (fx- dlim 1))
+            (a0 (if l-big lo (fx+ j 1)))
+            (a1 (if l-big j hi))
+            (b0 (if l-big (fx+ j 1) lo))
+            (b1 (if l-big hi j))
+            ((s6 !i64-vec) (vec-set-seq! i64-vec stk sp a0 a1 nd b0 b1 nd)))
+       (i64v-qsort-loop v s6 (fx+ sp 6) 0 0 0 0 0 0 0)))
     (t
      (let* ((vi (at v i))
             (vj (at v j))
@@ -443,11 +722,8 @@
     ((fx<= n 1) v)
     ((fx<= n 24) (i64v-ins-sort v 1 0 n))
     (t
-     (let* (((stk0 !i64-vec) (i64-vec-make 192 0))
-            ((stk1 !i64-vec) (i64-vec-set stk0 0 0))
-            ((stk2 !i64-vec) (i64-vec-set stk1 1 (fx- n 1)))
-            ((stk3 !i64-vec) (i64-vec-set stk2 2 48)))
-       (i64v-qsort-loop v stk3 3 0 0 0 0 0 0 0)))))
+     (let (((stk !i64-vec) (vec-set-seq! i64-vec (i64-vec-make 192 0) 0 0 (fx- n 1) 48)))
+       (i64v-qsort-loop v stk 3 0 0 0 0 0 0 0)))))
 
 ;; ---------------------------------------------------------------------------
 ;; 3. Offsets: UTF-8 Byte Offsets <-> UTF-16 Code Units (Sparse 64B Checkpoints)
@@ -515,17 +791,15 @@
 
 ;; Convert byte offset to UTF-16 code unit offset.
 (def- offsets-to16 ((off Off) (b i64)) -> i64
-  (let ((tbl (off-tbl off)))
+  (let* ((n (off-n off))
+         (cb (cond ((fx> b n) n) ((fx< b 0) 0) (t b)))
+         (tbl (off-tbl off)))
     (if (null tbl)
-      (let ((n (off-n off)))
-        (cond ((fx> b n) n) ((fx< b 0) 0) (t b)))
+      cb
       (let* ((s (off-src off))
-             (n (off-n off))
-             (cb (cond ((fx> b n) n) ((fx< b 0) 0) (t b)))
              (ab (if (fx< cb n) (utf8-align-start s cb) n))
-             (k (fxshr ab 6))
-             (base (fxshl k 6)))
-        (count-u16-range s base ab (at tbl k))))))
+             (k (fxshr ab 6)))
+        (count-u16-range s (fxshl k 6) ab (at tbl k))))))
 
 ;; Binary search partition_point(|v| v < unit) on checkpoint tbl[lo..hi).
 (def- offsets-bsearch ((tbl i64-vec) (unit i64) (lo i64) (hi i64)) -> i64
@@ -572,46 +846,33 @@
 ;; 4. Inline Destination Helpers (shared by inline.rs and segment.rs)
 ;; ---------------------------------------------------------------------------
 
-;; Build parallel cs arrays (cs-pos . cs-ch) for a single string slice s[lo..hi).
-(def- count-chars-range ((s str) (i i64) (hi i64) (acc i64)) -> i64
+;; Count UTF-8 scalars in s[i..hi) without allocating cons pairs.
+(def- count-cs-range ((s str) (i i64) (hi i64) (acc i64)) -> i64
   (if (fx>= i hi)
     acc
-    (let ((d (utf8-decode-at s i hi)))
-      (count-chars-range s (fx+ i (cdr d)) hi (fx+ acc 1)))))
+    (with-utf8-char (s i hi _cp bl)
+      (count-cs-range s (fx+ i bl) hi (fx+ acc 1)))))
 
-;; Populate cs-pos from s[i..hi) starting at idx using in-place !i64-vec FBIP.
-(def- fill-cs-pos-range ((s str) (i i64) (hi i64) (idx i64) (pos !i64-vec)) -> !i64-vec
+;; Populate exact-sized pos and ch !i64-vecs from s[i..hi) in one zero-alloc UTF-8 pass.
+(def- fill-cs-both-range ((s str) (i i64) (hi i64) (idx i64) (pos !i64-vec) (ch !i64-vec)) -> (pair i64-vec i64-vec)
   (if (fx>= i hi)
-    pos
-    (let* ((d (utf8-decode-at s i hi))
-           ((p1 !i64-vec) (i64-vec-set pos idx i)))
-      (fill-cs-pos-range s (fx+ i (cdr d)) hi (fx+ idx 1) p1))))
+    (cons pos ch)
+    (with-utf8-char (s i hi cp bl)
+      (fill-cs-both-range s (fx+ i bl) hi (fx+ idx 1) (i64-vec-set pos idx i) (i64-vec-set ch idx cp)))))
 
-;; Populate cs-ch from s[i..hi) starting at idx using in-place !i64-vec FBIP.
-(def- fill-cs-ch-range ((s str) (i i64) (hi i64) (idx i64) (ch !i64-vec)) -> !i64-vec
-  (if (fx>= i hi)
-    ch
-    (let* ((d (utf8-decode-at s i hi))
-           ((c1 !i64-vec) (i64-vec-set ch idx (car d))))
-      (fill-cs-ch-range s (fx+ i (cdr d)) hi (fx+ idx 1) c1))))
-
-;; Build (len pos-vec ch-vec) for s[lo..hi).
+;; Build (len pos-vec ch-vec) for s[lo..hi) using exact-sized vectors in two zero-alloc UTF-8 passes.
 (def- build-cs-slice ((s str) (lo i64) (hi i64)) -> any
-  (let* ((cnt (count-chars-range s lo hi 0))
+  (let* ((cnt (count-cs-range s lo hi 0))
          ((p0 !i64-vec) (i64-vec-make cnt 0))
-         (pos (fill-cs-pos-range s lo hi 0 p0))
          ((c0 !i64-vec) (i64-vec-make cnt 0))
-         (ch (fill-cs-ch-range s lo hi 0 c0)))
-    (list cnt pos ch)))
+         (pc (fill-cs-both-range s lo hi 0 p0 c0)))
+    (list cnt (car pc) (cdr pc))))
 
 ;; Skip ASCII space/tab/CR/LF in cs-ch[i..hi).
 (def- skip-ascii-ws-cs ((ch i64-vec) (i i64) (hi i64)) -> i64
-  (if (fx>= i hi)
-    hi
-    (let ((c (at ch i)))
-      (if (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13))
-        (skip-ascii-ws-cs ch (fx+ i 1) hi)
-        i))))
+  (if (and (fx< i hi) (or-call (fx= (at ch i)) 32 9 10 13))
+    (skip-ascii-ws-cs ch (fx+ i 1) hi)
+    i))
 
 ;; Scan inside a delimited link title until closing delimiter or failure.
 (def- title-scan-body ((ch i64-vec) (i i64) (hi i64) (delim i64)) -> i64
@@ -630,25 +891,31 @@
   (let ((close (skip-ascii-ws-cs ch end-i hi)))
     (cond
       ((and (fx< close hi) (fx> close end-i) (not (fx= (at ch close) 41)))
-       (let* ((oc (at ch close))
-              (delim (cond ((fx= oc 39) 39) ((fx= oc 34) 34) ((fx= oc 40) 41) (t -1))))
-         (if (fx< delim 0)
-           -1
-           (let ((t-end (title-scan-body ch (fx+ close 1) hi delim)))
-             (if (fx< t-end 0)
-               -1
-               (let ((c2 (skip-ascii-ws-cs ch (fx+ t-end 1) hi)))
-                 (if (and (fx< c2 hi) (fx= (at ch c2) 41)) c2 -1)))))))
+       (guard-let* -1
+         ((oc (at ch close))
+          (delim (cond ((fx= oc 39) 39) ((fx= oc 34) 34) ((fx= oc 40) 41) (t -1)))
+          (:when (fx>= delim 0))
+          (t-end (title-scan-body ch (fx+ close 1) hi delim))
+          (:when (fx>= t-end 0))
+          (c2 (skip-ascii-ws-cs ch (fx+ t-end 1) hi))
+          (:when (and (fx< c2 hi) (fx= (at ch c2) 41))))
+         c2))
       ((and (fx< close hi) (fx= (at ch close) 41)) close)
       (t -1))))
 
-;; Scan angle-bracket destination <...> starting at start, returning (close-idx b-start b-end) or nil.
+;; Build (close b-start b-end) result for a parsed destination (pos-base >= 0 avoids pos lookup).
+(def- dest-result ((pos i64-vec) (pos-base i64) (close i64) (i0 i64) (i1 i64)) -> any
+  (list close
+        (if (fx>= pos-base 0) (fx+ pos-base i0) (at pos i0))
+        (if (fx>= pos-base 0) (fx+ pos-base i1) (at pos i1))))
+
+;; Scan angle-bracket destination <...> starting at start, returning close index or -1.
 (def- angle-dest-loop ((ch i64-vec) (i i64) (hi i64)) -> i64
   (if (fx>= i hi)
     -1
     (let ((c (at ch i)))
       (cond
-        ((or (fx= c 60) (fx= c 10) (fx= c 13)) -1)
+        ((or-call (fx= c) 60 10 13) -1)
         ((fx= c 62) i)
         ((and (fx= c 92) (fx< (fx+ i 1) hi) (ascii-punct-p (at ch (fx+ i 1))))
          (angle-dest-loop ch (fx+ i 2) hi))
@@ -656,15 +923,12 @@
 
 ;; Parse angle-bracket link destination + optional title (pos-base >= 0 avoids pos lookup).
 (def- angle-destination ((pos i64-vec) (pos-base i64) (ch i64-vec) (start i64) (hi i64)) -> any
-  (let ((end-i (angle-dest-loop ch (fx+ start 1) hi)))
-    (if (fx< end-i 0)
-      nil
-      (let ((close (title-end ch (fx+ end-i 1) hi)))
-        (if (fx< close 0)
-          nil
-          (list close
-                (if (fx>= pos-base 0) (fx+ pos-base (fx+ start 1)) (at pos (fx+ start 1)))
-                (if (fx>= pos-base 0) (fx+ pos-base end-i) (at pos end-i))))))))
+  (guard-let* nil
+    ((end-i (angle-dest-loop ch (fx+ start 1) hi))
+     (:when (fx>= end-i 0))
+     (close (title-end ch (fx+ end-i 1) hi))
+     (:when (fx>= close 0)))
+    (dest-result pos pos-base close (fx+ start 1) end-i)))
 
 ;; Scan titled destination outside <...> until whitespace.
 (def- titled-dest-loop ((ch i64-vec) (i i64) (hi i64) (depth i64)) -> i64
@@ -679,21 +943,17 @@
            ((and (fx= c 92) (fx< (fx+ i 1) hi) (ascii-punct-p (at ch (fx+ i 1))))
             (titled-dest-loop ch (fx+ i 2) hi depth))
            (t (titled-dest-loop ch (fx+ i 1) hi depth))))
-        ((or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13) (fx= c 11) (fx= c 12) (and (fx>= c 128) (unicode-ws-p c)))
-         (if (fx= depth 0) i -1))
+        ((ws-cp-p c) (if (fx= depth 0) i -1))
         (t (titled-dest-loop ch (fx+ i 1) hi depth))))))
 
 ;; Parse destination followed by whitespace + optional title + ')' (pos-base >= 0 avoids pos lookup).
 (def- titled-destination ((pos i64-vec) (pos-base i64) (ch i64-vec) (start i64) (hi i64)) -> any
-  (let ((end-i (titled-dest-loop ch start hi 0)))
-    (if (or (fx<= end-i start) (fx>= end-i hi))
-      nil
-      (let ((close (title-end ch end-i hi)))
-        (if (fx< close 0)
-          nil
-          (list close
-                (if (fx>= pos-base 0) (fx+ pos-base start) (at pos start))
-                (if (fx>= pos-base 0) (fx+ pos-base end-i) (at pos end-i))))))))
+  (guard-let* nil
+    ((end-i (titled-dest-loop ch start hi 0))
+     (:when (and (fx> end-i start) (fx< end-i hi)))
+     (close (title-end ch end-i hi))
+     (:when (fx>= close 0)))
+    (dest-result pos pos-base close start end-i)))
 
 ;; Decode backslash-escaped ASCII punctuation in a link destination.
 (def- decode-dest-loop ((s str) (i i64) (n i64) (seg-start i64) (acc any)) -> any
@@ -726,26 +986,21 @@
   (let ((a (trim-start-idx s lo hi)))
     (if (fx>= a hi)
       ""
-      (let ((b (find-first-ws s a hi)))
-        (sub s a b)))))
-
-;; Find first Unicode whitespace byte offset in s[i..hi), or hi (zero-alloc ASCII fast path).
-(def- find-first-ws ((s str) (i i64) (hi i64)) -> i64
-  (if (fx>= i hi)
-    hi
-    (let ((b0 (at s i)))
-      (if (fx< b0 128)
-        (if (or (fx= b0 32) (fx= b0 9) (fx= b0 10) (fx= b0 13) (fx= b0 11) (fx= b0 12))
-          i
-          (find-first-ws s (fx+ i 1) hi))
-        (let ((d (utf8-decode-at s i hi)))
-          (if (unicode-ws-p (car d))
-            i
-            (find-first-ws s (fx+ i (cdr d)) hi)))))))
+      (sub s a (find-first-ws s a hi)))))
 
 ;; Check if string s contains byte b.
 (def- str-has-byte-p ((s str) (b i64)) -> bool
   (fx>= (bytes-find-byte s 0 b) 0))
+
+;; Check if s[lo..hi) contains byte b.
+(def- range-has-byte-p ((s str) (lo i64) (hi i64) (b i64)) -> bool
+  (fx>= (find-byte-in s lo hi b) 0))
+
+;; Extract plain (non-angle) figure target token from s[raw-lo..raw-hi), rejecting parentheses.
+(def- figure-plain-target ((s str) (raw-lo i64) (raw-hi i64)) -> any
+  (if (or-call (range-has-byte-p s raw-lo raw-hi) 40 41)
+    nil
+    (first-ws-token s raw-lo raw-hi)))
 
 ;; Parse a lone figure paragraph matching segment::figure, returning (caption target image-p) or nil.
 (def- segment-figure ((s str) (lo i64) (hi i64)) -> any
@@ -758,72 +1013,47 @@
        (if (bare-http-url-p s (fx+ a 1) (fx- b 1))
          (list "" (sub s (fx+ a 1) (fx- b 1)) nil)
          nil))
-      ((bare-http-url-p s a b)
-       (list "" (sub s a b) nil))
+      ((bare-http-url-p s a b) (list "" (sub s a b) nil))
       (t
-       (let* ((image-p (fx= (at s a) 33))
-              (p0 (if image-p (fx+ a 1) a)))
-         (if (or (fx>= p0 b) (not (fx= (at s p0) 91)))
-           nil
-           (let ((at-idx (find-str-in s (fx+ p0 1) b "](")))
-             (if (fx< at-idx 0)
-               nil
-               (let ((cap-lo (fx+ p0 1))
-                     (cap-hi at-idx))
-                 (if (or (fx>= (find-byte-in s cap-lo cap-hi 91) 0)
-                         (fx>= (find-byte-in s cap-lo cap-hi 93) 0)
-                         (fx>= (find-byte-in s cap-lo cap-hi 10) 0))
-                   nil
-                   (let* ((t-lo0 (fx+ at-idx 2))
-                          (t-lo (skip-ascii-ws-bytes s t-lo0 b)))
-                     (if (or (fx>= t-lo b) (not (fx= (at s (fx- b 1)) 41)))
-                       nil
-                       (let* ((cs-info (build-cs-slice s t-lo b))
-                              (cs-len (nth 0 cs-info))
-                              (cs-pos (nth 1 cs-info))
-                              (cs-ch (nth 2 cs-info))
-                              (target
-                                (if (fx= (at s t-lo) 60)
-                                  (let ((ad (angle-destination cs-pos -1 cs-ch 0 cs-len)))
-                                    (if (and (not (null ad)) (fx= (fx+ (nth 0 ad) 1) cs-len))
-                                      (decode-destination (sub s (nth 1 ad) (nth 2 ad)))
-                                      nil))
-                                  (let ((td (titled-destination cs-pos -1 cs-ch 0 cs-len)))
-                                    (if (not (null td))
-                                      (if (not (fx= (fx+ (nth 0 td) 1) cs-len))
-                                        nil
-                                        (let ((raw-lo (nth 1 td))
-                                              (raw-hi (nth 2 td)))
-                                          (if (or (fx>= (find-byte-in s raw-lo raw-hi 40) 0)
-                                                  (fx>= (find-byte-in s raw-lo raw-hi 41) 0))
-                                            nil
-                                            (first-ws-token s raw-lo raw-hi))))
-                                      (let ((raw-lo t-lo)
-                                            (raw-hi (fx- b 1)))
-                                        (if (or (fx>= (find-byte-in s raw-lo raw-hi 40) 0)
-                                                (fx>= (find-byte-in s raw-lo raw-hi 41) 0))
-                                          nil
-                                          (first-ws-token s raw-lo raw-hi))))))))
-                         (cond
-                           ((null target) nil)
-                           ((and (not image-p)
-                                 (or (fx= (len target) 0)
-                                     (range-has-ws-p target 0 (len target))
-                                     (str-has-byte-p target 40)
-                                     (str-has-byte-p target 41)))
-                            nil)
-                           (t
-                            (let ((ctr (trim-range s cap-lo cap-hi)))
-                              (list (sub s (car ctr) (cdr ctr)) target image-p)))))))))))))))))
+       (guard-let* nil
+         ((image-p (fx= (at s a) 33))
+          (p0 (if image-p (fx+ a 1) a))
+          (:when (and (fx< p0 b) (fx= (at s p0) 91)))
+          (at-idx (find-str-in s (fx+ p0 1) b "]("))
+          (:when (fx>= at-idx 0))
+          (cap-lo (fx+ p0 1))
+          (:when (not (or-call (range-has-byte-p s cap-lo at-idx) 91 93 10)))
+          (t-lo (skip-ascii-ws-bytes s (fx+ at-idx 2) b))
+          (:when (and (fx< t-lo b) (fx= (at s (fx- b 1)) 41)))
+          (cs-info (build-cs-slice s t-lo b))
+          (cs-len (nth 0 cs-info))
+          (cs-pos (nth 1 cs-info))
+          (cs-ch (nth 2 cs-info))
+          (target
+            (if (fx= (at s t-lo) 60)
+              (guard-let* nil
+                ((ad (angle-destination cs-pos -1 cs-ch 0 cs-len))
+                 (:when (and (not (null ad)) (fx= (fx+ (nth 0 ad) 1) cs-len))))
+                (decode-destination (sub s (nth 1 ad) (nth 2 ad))))
+              (let ((td (titled-destination cs-pos -1 cs-ch 0 cs-len)))
+                (if (null td)
+                  (figure-plain-target s t-lo (fx- b 1))
+                  (if (fx= (fx+ (nth 0 td) 1) cs-len)
+                    (figure-plain-target s (nth 1 td) (nth 2 td))
+                    nil)))))
+          (:when (not (null target)))
+          (:when (or image-p
+                     (and (fx> (len target) 0)
+                          (not (range-has-ws-p target 0 (len target)))
+                          (not (or-call (str-has-byte-p target) 40 41)))))
+          (ctr (trim-range s cap-lo at-idx)))
+         (list (sub s (car ctr) (cdr ctr)) target image-p))))))
 
 ;; Skip ASCII space, tab, LF, CR bytes in s[i..hi).
 (def- skip-ascii-ws-bytes ((s str) (i i64) (hi i64)) -> i64
-  (if (fx>= i hi)
-    hi
-    (let ((c (at s i)))
-      (if (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13))
-        (skip-ascii-ws-bytes s (fx+ i 1) hi)
-        i))))
+  (if (and (fx< i hi) (or-call (fx= (at s i)) 32 9 10 13))
+    (skip-ascii-ws-bytes s (fx+ i 1) hi)
+    i))
 
 ;; Find last index of byte b in s[lo..hi), or -1.
 (def- rfind-byte-in ((s str) (lo i64) (hi i64) (b i64)) -> i64
@@ -834,19 +1064,15 @@
 
 ;; Check whether figure target is a video file (.mp4, .mov, .m4v, .webm).
 (def- segment-video-p ((target str)) -> bool
-  (let* ((n (len target))
-         (q (bytes-find-byte target 0 63))
-         (h (bytes-find-byte target 0 35))
-         (p1 (if (fx>= q 0) q n))
-         (p-end (if (and (fx>= h 0) (fx< h p1)) h p1))
-         (dot (rfind-byte-in target 0 p-end 46)))
-    (if (fx< dot 0)
-      nil
-      (let ((e-lo (fx+ dot 1)))
-        (or (ascii-ieq-range-p target e-lo p-end "mp4")
-            (ascii-ieq-range-p target e-lo p-end "mov")
-            (ascii-ieq-range-p target e-lo p-end "m4v")
-            (ascii-ieq-range-p target e-lo p-end "webm"))))))
+  (guard-let* nil
+    ((n (len target))
+     (q (bytes-find-byte target 0 63))
+     (h (bytes-find-byte target 0 35))
+     (p1 (if (fx>= q 0) q n))
+     (p-end (if (and (fx>= h 0) (fx< h p1)) h p1))
+     (dot (rfind-byte-in target 0 p-end 46))
+     (:when (fx>= dot 0)))
+    (or-call (ascii-ieq-range-p target (fx+ dot 1) p-end) "mp4" "mov" "m4v" "webm")))
 
 ;; Check if s[lo..hi) starts with a non-empty identifier [A-Za-z0-9_-]+.
 (def- segment-ident-p ((s str) (lo i64) (hi i64)) -> bool
@@ -854,6 +1080,18 @@
     nil
     (let ((c (at s lo)))
       (or (ascii-alnum-p c) (fx= c 95) (fx= c 45)))))
+
+;; Zero-alloc exact match of pair range (lo . hi) in s against literal lit.
+(def- pair-eq-p ((s str) (p any) (lit str)) -> bool
+  (and (fx= (fx- (cdr p) (car p)) (len lit)) (string-eq-at s (car p) lit)))
+
+;; Check if pair range (lo . hi) in s is a non-empty all-ASCII-digits string.
+(def- pair-digits-p ((s str) (p any)) -> bool
+  (and (fx> (cdr p) (car p)) (all-digits-range-p s (car p) (cdr p))))
+
+;; Check if pair range (lo . hi) in s satisfies segment-ident-p.
+(def- pair-ident-p ((s str) (p any)) -> bool
+  (segment-ident-p s (car p) (cdr p)))
 
 ;; Split s[lo..hi) by byte sep, omitting empty parts, returning list of (start . end) pairs.
 (def- split-nonempty-ranges ((s str) (lo i64) (hi i64) (sep i64) (acc any)) -> any
@@ -890,70 +1128,48 @@
 
 ;; Check if URL is recognized by segment::embed (YouTube, X, Instagram, TikTok).
 (def- segment-embed-p ((url str)) -> bool
-  (let* ((n (len url))
-         (r-lo (cond
-                 ((and (fx>= n 8) (string-eq-at url 0 "https://")) 8)
-                 ((and (fx>= n 7) (string-eq-at url 0 "http://")) 7)
-                 (t -1))))
-    (if (fx< r-lo 0)
-      nil
-      (let* ((slash (find-byte-in url r-lo n 47))
-             (h-hi (if (fx< slash 0) n slash))
-             (h-lo (strip-host-prefix url r-lo h-hi))
-             (p-lo (if (fx< slash 0) n (fx+ slash 1)))
-             (qmark (find-byte-in url p-lo n 63))
-             (path-hi (if (fx< qmark 0) n qmark))
-             (q-lo (if (fx< qmark 0) n (fx+ qmark 1)))
-             (hash (find-byte-in url q-lo n 35))
-             (q-hi (if (fx< hash 0) n hash))
-             (parts (split-nonempty-ranges url p-lo path-hi 47 nil)))
-        (cond
-          ((or (ascii-ieq-range-p url h-lo h-hi "youtube.com")
-               (ascii-ieq-range-p url h-lo h-hi "youtube-nocookie.com")
-               (ascii-ieq-range-p url h-lo h-hi "youtu.be"))
-           (cond
-             ((ascii-ieq-range-p url h-lo h-hi "youtu.be")
-              (and (pairp parts) (segment-ident-p url (car (car parts)) (cdr (car parts)))))
-             ((and (pairp parts) (null (cdr parts))
-                   (equal (sub url (car (car parts)) (cdr (car parts))) "watch"))
-              (query-has-v-ident-p url q-lo q-hi))
-             ((and (pairp parts) (pairp (cdr parts))
-                   (let ((p0 (sub url (car (car parts)) (cdr (car parts)))))
-                     (or (equal p0 "shorts") (equal p0 "embed") (equal p0 "live"))))
-              (let ((p1 (car (cdr parts))))
-                (segment-ident-p url (car p1) (cdr p1))))
-             (t nil)))
-          ((or (ascii-ieq-range-p url h-lo h-hi "twitter.com")
-               (ascii-ieq-range-p url h-lo h-hi "x.com"))
-           (if (and (pairp parts) (pairp (cdr parts)) (pairp (cdr (cdr parts))))
-             (let ((p1 (car (cdr parts)))
-                   (p2 (car (cdr (cdr parts)))))
-               (and (equal (sub url (car p1) (cdr p1)) "status")
-                    (fx> (cdr p2) (car p2))
-                    (all-digits-range-p url (car p2) (cdr p2))))
-             nil))
-          ((ascii-ieq-range-p url h-lo h-hi "instagram.com")
-           (if (and (pairp parts) (pairp (cdr parts)))
-             (let ((p0 (sub url (car (car parts)) (cdr (car parts))))
-                   (p1 (car (cdr parts))))
-               (and (or (equal p0 "p") (equal p0 "reel") (equal p0 "tv"))
-                    (segment-ident-p url (car p1) (cdr p1))))
-             nil))
-          ((ascii-ieq-range-p url h-lo h-hi "tiktok.com")
-           (if (and (pairp parts) (pairp (cdr parts)) (pairp (cdr (cdr parts))))
-             (let ((p0 (car parts))
-                   (p1 (car (cdr parts)))
-                   (p2 (car (cdr (cdr parts)))))
-               (and (fx> (cdr p0) (car p0))
-                    (fx= (at url (car p0)) 64)
-                    (equal (sub url (car p1) (cdr p1)) "video")
-                    (fx> (cdr p2) (car p2))
-                    (all-digits-range-p url (car p2) (cdr p2))))
-             nil))
-          ((or (ascii-ieq-range-p url h-lo h-hi "vm.tiktok.com")
-               (ascii-ieq-range-p url h-lo h-hi "vt.tiktok.com"))
-           (and (pairp parts) (segment-ident-p url (car (car parts)) (cdr (car parts)))))
-          (t nil))))))
+  (guard-let* nil
+    ((n (len url))
+     (r-lo (cond
+             ((and (fx>= n 8) (string-eq-at url 0 "https://")) 8)
+             ((and (fx>= n 7) (string-eq-at url 0 "http://")) 7)
+             (t -1)))
+     (:when (fx>= r-lo 0))
+     (slash (find-byte-in url r-lo n 47))
+     (h-hi (if (fx< slash 0) n slash))
+     (h-lo (strip-host-prefix url r-lo h-hi))
+     (p-lo (if (fx< slash 0) n (fx+ slash 1)))
+     (qmark (find-byte-in url p-lo n 63))
+     (path-hi (if (fx< qmark 0) n qmark))
+     (q-lo (if (fx< qmark 0) n (fx+ qmark 1)))
+     (hash (find-byte-in url q-lo n 35))
+     (q-hi (if (fx< hash 0) n hash))
+     (parts (split-nonempty-ranges url p-lo path-hi 47 nil)))
+    (cond
+      ((or-call (ascii-ieq-range-p url h-lo h-hi) "youtu.be" "vm.tiktok.com" "vt.tiktok.com")
+       (and (pairp parts) (pair-ident-p url (car parts))))
+      ((or-call (ascii-ieq-range-p url h-lo h-hi) "youtube.com" "youtube-nocookie.com")
+       (cond
+         ((and (pairp parts) (null (cdr parts)) (pair-eq-p url (car parts) "watch"))
+          (query-has-v-ident-p url q-lo q-hi))
+         ((and (pairp parts) (pairp (cdr parts))
+               (or-call (pair-eq-p url (car parts)) "shorts" "embed" "live"))
+          (pair-ident-p url (car (cdr parts))))
+         (t nil)))
+      ((or-call (ascii-ieq-range-p url h-lo h-hi) "twitter.com" "x.com")
+       (and (pairp parts) (pairp (cdr parts)) (pairp (cdr (cdr parts)))
+            (pair-eq-p url (car (cdr parts)) "status")
+            (pair-digits-p url (car (cdr (cdr parts))))))
+      ((ascii-ieq-range-p url h-lo h-hi "instagram.com")
+       (and (pairp parts) (pairp (cdr parts))
+            (or-call (pair-eq-p url (car parts)) "p" "reel" "tv")
+            (pair-ident-p url (car (cdr parts)))))
+      ((ascii-ieq-range-p url h-lo h-hi "tiktok.com")
+       (and (pairp parts) (pairp (cdr parts)) (pairp (cdr (cdr parts)))
+            (let ((p0 (car parts))) (and (fx> (cdr p0) (car p0)) (fx= (at url (car p0)) 64)))
+            (pair-eq-p url (car (cdr parts)) "video")
+            (pair-digits-p url (car (cdr (cdr parts))))))
+      (t nil))))
 
 ;; Classify a lone Body paragraph as Embed (10), Image (11), Video (12), or -1.
 (def- segment-kind ((s str) (lo i64) (hi i64)) -> i64
@@ -1036,21 +1252,18 @@
 
 ;; Match ATX heading in s[lo..hi), returning (level . marker-len) or nil.
 (def- match-heading ((s str) (lo i64) (hi i64)) -> any
-  (let* ((lim (let ((m (fx+ lo 4))) (if (fx< m hi) m hi)))
-         (p (skip-spaces-to s lo lim))
-         (indent (fx- p lo)))
-    (if (fx> indent 3)
-      nil
-      (let ((level (count-byte-run s p hi 35)))
-        (if (or (fx< level 1) (fx> level 6))
-          nil
-          (let ((rest-lo (fx+ p level)))
-            (if (fx>= rest-lo hi)
-              (cons level (fx+ indent level))
-              (let ((sp (count-space-tab-run s rest-lo hi 0)))
-                (if (fx> sp 0)
-                  (cons level (fx+ (fx+ indent level) sp))
-                  nil)))))))))
+  (guard-let* nil
+    ((lim (let ((m (fx+ lo 4))) (if (fx< m hi) m hi)))
+     (p (skip-spaces-to s lo lim))
+     (indent (fx- p lo))
+     (:when (fx<= indent 3))
+     (level (count-byte-run s p hi 35))
+     (:when (and (fx>= level 1) (fx<= level 6)))
+     (rest-lo (fx+ p level)))
+    (if (fx>= rest-lo hi)
+      (cons level (fx+ indent level))
+      (let ((sp (count-space-tab-run s rest-lo hi 0)))
+        (if (fx> sp 0) (cons level (fx+ (fx+ indent level) sp)) nil)))))
 
 ;; Check if s[lo..hi) is a thematic break (---, ***, ___).
 (def- rule-scan-loop ((s str) (i i64) (hi i64) (first i64) (cnt i64)) -> bool
@@ -1059,55 +1272,46 @@
     (let ((c (at s i)))
       (cond
         ((fx= c first) (rule-scan-loop s (fx+ i 1) hi first (fx+ cnt 1)))
-        ((or (fx= c 32) (fx= c 9)) (rule-scan-loop s (fx+ i 1) hi first cnt))
+        ((or-call (fx= c) 32 9) (rule-scan-loop s (fx+ i 1) hi first cnt))
         (t nil)))))
 
 ;; Match thematic break rule in s[lo..hi).
 (def- match-rule-p ((s str) (lo i64) (hi i64)) -> bool
-  (let* ((tr (trim-range s lo hi))
-         (a (car tr))
-         (b (cdr tr)))
-    (if (fx>= a b)
-      nil
-      (let ((first (at s a)))
-        (if (or (fx= first 45) (fx= first 42) (fx= first 95))
-          (rule-scan-loop s a b first 0)
-          nil)))))
+  (guard-let* nil
+    ((tr (trim-range s lo hi))
+     (a (car tr))
+     (b (cdr tr))
+     (:when (fx< a b))
+     (first (at s a))
+     (:when (or-call (fx= first) 45 42 95)))
+    (rule-scan-loop s a b first 0)))
 
 ;; Match opening/closing code fence in s[lo..hi), returning (ch len info-empty-p) or nil.
 (def- match-fence ((s str) (lo i64) (hi i64)) -> any
-  (let* ((p (skip-spaces-to s lo hi))
-         (indent (fx- p lo)))
-    (if (or (fx> indent 3) (fx>= p hi))
-      nil
-      (let ((ch (at s p)))
-        (if (and (not (fx= ch 96)) (not (fx= ch 126)))
-          nil
-          (let ((flen (count-byte-run s p hi ch)))
-            (if (fx< flen 3)
-              nil
-              (let* ((info-tr (trim-range s (fx+ p flen) hi))
-                     (ia (car info-tr))
-                     (ib (cdr info-tr)))
-                (if (and (fx= ch 96) (fx>= (find-byte-in s ia ib 96) 0))
-                  nil
-                  (list ch flen (fx>= ia ib)))))))))))
+  (guard-let* nil
+    ((p (skip-spaces-to s lo hi))
+     (:when (and (fx<= (fx- p lo) 3) (fx< p hi)))
+     (ch (at s p))
+     (:when (or-call (fx= ch) 96 126))
+     (flen (count-byte-run s p hi ch))
+     (:when (fx>= flen 3))
+     (info-tr (trim-range s (fx+ p flen) hi))
+     (ia (car info-tr))
+     (ib (cdr info-tr))
+     (:when (not (and (fx= ch 96) (range-has-byte-p s ia ib 96)))))
+    (list ch flen (fx>= ia ib))))
 
 ;; Match footnote definition [^label]: in s[lo..hi), returning (label . marker-len) or nil.
 (def- match-footnote-def ((s str) (lo i64) (hi i64)) -> any
-  (if (or (fx< (fx- hi lo) 5) (not (string-eq-at s lo "[^")))
-    nil
-    (let ((close (find-byte-in s (fx+ lo 2) hi 93)))
-      (cond
-        ((or (fx< close 0) (fx= close (fx+ lo 2)) (fx>= (fx+ close 1) hi))
-         nil)
-        ((or (range-has-ws-p s (fx+ lo 2) close)
-             (not (fx= (at s (fx+ close 1)) 58)))
-         nil)
-        (t
-         (->> (count-byte-run s (fx+ close 2) hi 32)
-           (fx+ (fx- (fx+ close 2) lo))
-           (cons (sub s (fx+ lo 2) close))))))))
+  (guard-let* nil
+    ((:when (and (fx>= (fx- hi lo) 5) (string-eq-at s lo "[^")))
+     (close (find-byte-in s (fx+ lo 2) hi 93))
+     (:when (and (fx> close (fx+ lo 2)) (fx< (fx+ close 1) hi)))
+     (:when (and (not (range-has-ws-p s (fx+ lo 2) close))
+                 (fx= (at s (fx+ close 1)) 58))))
+    (->> (count-byte-run s (fx+ close 2) hi 32)
+      (fx+ (fx- (fx+ close 2) lo))
+      (cons (sub s (fx+ lo 2) close)))))
 
 ;; Advance column by one byte with 4-space tab stops.
 (def- advance-col ((col i64) (c i64)) -> i64
@@ -1148,44 +1352,34 @@
 
 ;; Match list marker in s[lo..hi), returning (cols sym-lo sym-hi ordered-p task-lo task-hi checked-p content-lo) or nil.
 (def- match-list-marker ((s str) (lo i64) (hi i64)) -> any
-  (let* ((lw (list-lead-ws s lo hi 0))
-         (start (car lw))
-         (cols (cdr lw)))
-    (if (fx>= start hi)
-      nil
-      (let* ((c0 (at s start))
-             (is-bul (or (fx= c0 45) (fx= c0 42) (fx= c0 43)))
-             (sym-end (if is-bul
-                        (fx+ start 1)
-                        (let ((d-end (list-digits s start hi start)))
-                          (if (and (fx> d-end start) (fx< d-end hi)
-                                   (or (fx= (at s d-end) 46) (fx= (at s d-end) 41)))
-                            (fx+ d-end 1)
-                            -1)))))
-        (cond
-          ((fx< sym-end 0) nil)
-          ((and (fx< sym-end hi)
-                (not (fx= (at s sym-end) 32))
-                (not (fx= (at s sym-end) 9)))
-           nil)
-          (t
-           (let* ((after (fold-col s lo sym-end 0))
-                  (aw (list-after-ws s sym-end hi after))
-                  (end-ws (car aw))
-                  (col-ws (cdr aw))
-                  (content (if (fx> (fx- col-ws after) 4) (fx+ sym-end 1) end-ws)))
-             (if (and is-bul
-                      (fx>= (fx- hi content) 3)
-                      (fx= (at s content) 91)
-                      (fx= (at s (fx+ content 2)) 93))
-               (let ((mark (at s (fx+ content 1)))
-                     (after-ch (if (fx< (fx+ content 3) hi) (at s (fx+ content 3)) -1)))
-                 (if (and (or (fx= mark 32) (fx= mark 120) (fx= mark 88))
-                          (or (fx< after-ch 0) (fx= after-ch 32) (fx= after-ch 9)))
-                   (let ((c2 (if (fx< (fx+ content 4) hi) (fx+ content 4) hi)))
-                     (list cols start sym-end nil content (fx+ content 3) (not (fx= mark 32)) c2))
-                   (list cols start sym-end nil -1 -1 nil content)))
-               (list cols start sym-end (not is-bul) -1 -1 nil content)))))))))
+  (guard-let* nil
+    ((lw (list-lead-ws s lo hi 0))
+     (start (car lw))
+     (cols (cdr lw))
+     (:when (fx< start hi))
+     (c0 (at s start))
+     (is-bul (or-call (fx= c0) 45 42 43))
+     (sym-end (if is-bul
+                (fx+ start 1)
+                (let ((d-end (list-digits s start hi start)))
+                  (if (and (fx> d-end start) (fx< d-end hi) (or-call (fx= (at s d-end)) 46 41))
+                    (fx+ d-end 1)
+                    -1))))
+     (:when (fx>= sym-end 0))
+     (:when (or (fx>= sym-end hi) (or-call (fx= (at s sym-end)) 32 9)))
+     (after (fold-col s lo sym-end 0))
+     (aw (list-after-ws s sym-end hi after))
+     (content (if (fx> (fx- (cdr aw) after) 4) (fx+ sym-end 1) (car aw))))
+    (if (and is-bul (fx>= (fx- hi content) 3)
+             (fx= (at s content) 91) (fx= (at s (fx+ content 2)) 93))
+      (let ((mark (at s (fx+ content 1)))
+            (after-ch (if (fx< (fx+ content 3) hi) (at s (fx+ content 3)) -1)))
+        (if (and (or-call (fx= mark) 32 120 88)
+                 (or (fx< after-ch 0) (or-call (fx= after-ch) 32 9)))
+          (let ((c2 (if (fx< (fx+ content 4) hi) (fx+ content 4) hi)))
+            (list cols start sym-end nil content (fx+ content 3) (not (fx= mark 32)) c2))
+          (list cols start sym-end nil -1 -1 nil content)))
+      (list cols start sym-end (not is-bul) -1 -1 nil content))))
 
 ;; Check if s[lo..hi) is a GFM table separator line (contains '-' and '|', only |-:' ').
 (def- table-rule-loop ((s str) (i i64) (hi i64) (has-dash bool) (has-pipe bool)) -> bool
@@ -1230,25 +1424,15 @@
           (find-table-last s lstarts lends n-lines nxt np1)
           last)))))
 
-;; Collect (start . end) content ranges for lines[a..=b] in reverse order.
-(def- collect-line-ranges-rev ((lstarts i64-vec) (lends i64-vec) (a i64) (b i64) (acc any)) -> any
-  (if (fx> a b)
-    acc
-    (collect-line-ranges-rev lstarts lends (fx+ a 1) b (cons (cons (at lstarts a) (at lends a)) acc))))
-
 ;; Return true if block kind accepts plain continuation lines.
 (def- block-continues-p ((kind i64)) -> bool
-  (or (fx= kind 0) (fx= kind 2) (fx= kind 3) (fx= kind 4) (fx= kind 8)))
+  (or-call (fx= kind) 0 2 3 4 8))
 
 ;; Block tuple layout (10 elements):
 ;; (kind level r-start r-end g-start g-end depth quote markers content)
 ;; markers: list of (m-start m-end mk-kind label) (accumulated in reverse during block-scan-loop, so a lazy
 ;; continuation line prepends its quote markers in O(depth) instead of copying the whole list)
 ;; content: list of (c-start . c-end) (accumulated in reverse during block-scan-loop)
-
-;; Create a new Blk struct record.
-(def- mk-block ((kind i64) (level i64) (rs i64) (re i64) (gs i64) (ge i64) (depth i64) (qdepth i64) (markers any) (content any)) -> Blk
-  (make-blk kind level rs re gs ge depth qdepth markers content))
 
 ;; Advance monotonic pipe cursor to >= pos using SIMD bytes-find-byte.
 (def- advance-pipe-cursor ((s str) (np i64) (pos i64)) -> i64
@@ -1262,120 +1446,88 @@
     (cons (reverse acc) has-fn)
     (let* ((start (at lstarts i))
            (end (at lends i))
-           (has-q (and (fx< start end) (let ((c0 (at s start))) (or (fx= c0 62) (fx= c0 32)))))
+           (has-q (and (fx< start end) (or-call (fx= (at s start)) 62 32)))
            (qp (if has-q (quote-prefix-loop s start end 0 0 nil) nil))
            (qdepth (if has-q (nth 0 qp) 0))
            (q-rev (if has-q (nth 1 qp) nil))
-           (offset (if has-q (nth 2 qp) 0))
-           (base (fx+ start offset)))
+           (base (fx+ start (if has-q (nth 2 qp) 0))))
       (if (blank-range-p s base end)
         (block-scan-loop s lstarts lends n-lines (fx+ i 1) nil np has-fn acc)
-        (let* ((b0 (at s base))
-               (f (if (and (fx= qdepth 0) (or (fx= b0 96) (fx= b0 126) (fx= b0 32)))
-                    (match-fence s base end)
-                    nil)))
-          (if (not (null f))
-            (let* ((ch (nth 0 f))
-                   (flen (nth 1 f))
-                   (close-idx (find-closing-fence s lstarts lends n-lines (fx+ i 1) ch flen))
-                   (last-idx (if (fx>= close-idx 0) close-idx (fx- n-lines 1)))
-                   (g-start start)
-                   (g-end (at lends last-idx))
-                   (body-end (if (fx>= close-idx 0) close-idx n-lines))
-                   (b-open (mk-block 6 0 start end g-start g-end 0 0 (list (list start end 0 "")) nil))
-                   (acc1 (cons b-open acc))
-                   (acc2 (if (fx> body-end (fx+ i 1))
-                           (let ((b-code (mk-block 7 0 (at lstarts (fx+ i 1)) (at lends (fx- body-end 1)) g-start g-end 0 0 nil nil)))
-                             (cons b-code acc1))
-                           acc1))
-                   (acc3 (if (fx>= close-idx 0)
-                           (let* ((cs (at lstarts close-idx))
-                                  (ce (at lends close-idx))
-                                  (b-close (mk-block 6 0 cs ce g-start g-end 0 0
-                                                     (list (list cs ce 0 "")) nil)))
-                             (cons b-close acc2))
-                           acc2)))
-              (block-scan-loop s lstarts lends n-lines (fx+ last-idx 1) nil np has-fn acc3))
-            (let ((hd (if (or (fx= b0 35) (fx= b0 32)) (match-heading s base end) nil)))
-              (cond
-                ((not (null hd))
-                 (let* ((lvl (car hd))
-                        (mlen (cdr hd))
-                        (ms (cons (list base (fx+ base mlen) 0 "") q-rev))
-                        (blk (mk-block 1 lvl start end start end 0 qdepth ms (list (cons (fx+ base mlen) end)))))
-                   (block-scan-loop s lstarts lends n-lines (fx+ i 1) nil np has-fn (cons blk acc))))
-                ((and (or (fx= b0 45) (fx= b0 42) (fx= b0 95) (fx= b0 32) (fx= b0 9) (fx= b0 11) (fx= b0 12) (fx= b0 13) (fx>= b0 128))
-                      (match-rule-p s base end))
-                 (let* ((ms (cons (list base end 5 "") q-rev))
-                        (blk (mk-block 5 0 start end start end 0 qdepth ms nil)))
-                   (block-scan-loop s lstarts lends n-lines (fx+ i 1) nil np has-fn (cons blk acc))))
-                (t
-                 (let ((fn-def (if (fx= b0 91) (match-footnote-def s base end) nil)))
-                   (if (not (null fn-def))
-                     (let* ((lbl (car fn-def))
-                            (mlen (cdr fn-def))
-                            (ms (cons (list base (fx+ base mlen) 6 lbl) q-rev))
-                            (blk (mk-block 8 0 start end start end 0 qdepth ms (list (cons (fx+ base mlen) end)))))
-                       (block-scan-loop s lstarts lends n-lines (fx+ i 1) t np t (cons blk acc)))
-                     (let ((lm (if (or (fx= b0 45) (fx= b0 42) (fx= b0 43) (fx= b0 32) (fx= b0 9) (ascii-digit-p b0))
-                                 (match-list-marker s base end)
-                                 nil)))
-                       (cond
-                         ((not (null lm))
-                          (let* ((cols (nth 0 lm))
-                                 (sym-lo (nth 1 lm))
-                                 (sym-hi (nth 2 lm))
-                                 (ord-p (nth 3 lm))
-                                 (t-lo (nth 4 lm))
-                                 (t-hi (nth 5 lm))
-                                 (chk-p (nth 6 lm))
-                                 (c-lo (nth 7 lm))
-                                 (d0 (fx/ cols 2))
-                                 (depth (if (fx> d0 255) 255 d0))
-                                 (kind (cond ((fx>= t-lo 0) 4) (ord-p 3) (t 2)))
-                                 (lvl (if (and (fx>= t-lo 0) chk-p) 1 0))
-                                 (ms (cond
-                                       ((fx>= t-lo 0)
-                                        (cons (list t-lo t-hi (if chk-p 3 2) "")
-                                              (cons (list sym-lo t-lo 0 "") q-rev)))
-                                       (ord-p (cons (list sym-lo sym-hi 4 "") q-rev))
-                                       (t (cons (list sym-lo sym-hi 1 "") q-rev))))
-                                 (blk (mk-block kind lvl start end start end depth qdepth ms (list (cons c-lo end)))))
-                            (block-scan-loop s lstarts lends n-lines (fx+ i 1) t np has-fn (cons blk acc))))
-                         ((and (fx= qdepth 0)
-                               (let ((np1 (advance-pipe-cursor s np base)))
-                                 (and (fx>= np1 base) (fx< np1 end)))
-                               (fx< (fx+ i 1) n-lines)
-                               (table-rule-p s (at lstarts (fx+ i 1)) (at lends (fx+ i 1))))
-                          (let* ((last-idx (find-table-last s lstarts lends n-lines (fx+ i 1) np))
-                                 (t-end (at lends last-idx))
-                                 (blk (mk-block 9 0 start t-end start t-end 0 0 q-rev nil)))
-                            (block-scan-loop s lstarts lends n-lines (fx+ last-idx 1) nil (advance-pipe-cursor s np t-end) has-fn (cons blk acc))))
-                         ;; Plain line: continue previous block if eligible.
-                         ((and open (pairp acc)
-                               (block-continues-p (blk-kind (car acc)))
-                               (or (fx= qdepth 0) (fx= qdepth (blk-qdepth (car acc)))))
-                          (let* ((prev (car acc))
-                                 (ind-lo (trim-start-idx s base end))
-                                 (ms1 (if (null q-rev) (blk-markers prev) (append q-rev (blk-markers prev))))
-                                 (updated (mk-block
-                                            (blk-kind prev) (blk-level prev)
-                                            (blk-rs prev) end
-                                            (blk-gs prev) end
-                                            (blk-depth prev) (blk-qdepth prev)
-                                            ms1
-                                            (cons (cons ind-lo end) (blk-content prev)))))
-                            (block-scan-loop s lstarts lends n-lines (fx+ i 1) t (advance-pipe-cursor s np base) has-fn (cons updated (cdr acc)))))
-                         (t
-                          (let ((blk (mk-block 0 0 start end start end 0 qdepth q-rev (list (cons base end)))))
-                            (block-scan-loop s lstarts lends n-lines (fx+ i 1) t (advance-pipe-cursor s np base) has-fn (cons blk acc)))))))))))))))))
+        (let ((b0 (at s base)))
+          (md-cond-let
+            (f (if (and (fx= qdepth 0) (or-call (fx= b0) 96 126 32)) (match-fence s base end) nil)
+              (let* ((close-idx (find-closing-fence s lstarts lends n-lines (fx+ i 1) (nth 0 f) (nth 1 f)))
+                     (last-idx (if (fx>= close-idx 0) close-idx (fx- n-lines 1)))
+                     (g-end (at lends last-idx))
+                     (body-end (if (fx>= close-idx 0) close-idx n-lines))
+                     (acc1 (cons (make-blk 6 0 start end start g-end 0 0 (list (list start end 0 "")) nil) acc))
+                     (acc2 (if (fx> body-end (fx+ i 1))
+                             (cons (make-blk 7 0 (at lstarts (fx+ i 1)) (at lends (fx- body-end 1)) start g-end 0 0 nil nil) acc1)
+                             acc1))
+                     (acc3 (if (fx>= close-idx 0)
+                             (let ((cs (at lstarts close-idx))
+                                   (ce (at lends close-idx)))
+                               (cons (make-blk 6 0 cs ce start g-end 0 0 (list (list cs ce 0 "")) nil) acc2))
+                             acc2)))
+                (block-scan-loop s lstarts lends n-lines (fx+ last-idx 1) nil np has-fn acc3)))
+            (hd (if (or-call (fx= b0) 35 32) (match-heading s base end) nil)
+              (let* ((ms (cons (list base (fx+ base (cdr hd)) 0 "") q-rev))
+                     (blk (make-blk 1 (car hd) start end start end 0 qdepth ms (list (cons (fx+ base (cdr hd)) end)))))
+                (block-scan-loop s lstarts lends n-lines (fx+ i 1) nil np has-fn (cons blk acc))))
+            (:when (and (or (or-call (fx= b0) 45 42 95 32 9 11 12 13) (fx>= b0 128))
+                        (match-rule-p s base end))
+              (let ((blk (make-blk 5 0 start end start end 0 qdepth (cons (list base end 5 "") q-rev) nil)))
+                (block-scan-loop s lstarts lends n-lines (fx+ i 1) nil np has-fn (cons blk acc))))
+            (fn-def (if (fx= b0 91) (match-footnote-def s base end) nil)
+              (let* ((ms (cons (list base (fx+ base (cdr fn-def)) 6 (car fn-def)) q-rev))
+                     (blk (make-blk 8 0 start end start end 0 qdepth ms (list (cons (fx+ base (cdr fn-def)) end)))))
+                (block-scan-loop s lstarts lends n-lines (fx+ i 1) t np t (cons blk acc))))
+            (lm (if (or (or-call (fx= b0) 45 42 43 32 9) (ascii-digit-p b0)) (match-list-marker s base end) nil)
+              (let* ((sym-lo (nth 1 lm))
+                     (sym-hi (nth 2 lm))
+                     (ord-p (nth 3 lm))
+                     (t-lo (nth 4 lm))
+                     (t-hi (nth 5 lm))
+                     (chk-p (nth 6 lm))
+                     (d0 (fx/ (nth 0 lm) 2))
+                     (depth (if (fx> d0 255) 255 d0))
+                     (kind (cond ((fx>= t-lo 0) 4) (ord-p 3) (t 2)))
+                     (lvl (if (and (fx>= t-lo 0) chk-p) 1 0))
+                     (ms (cond
+                           ((fx>= t-lo 0)
+                            (cons (list t-lo t-hi (if chk-p 3 2) "") (cons (list sym-lo t-lo 0 "") q-rev)))
+                           (ord-p (cons (list sym-lo sym-hi 4 "") q-rev))
+                           (t (cons (list sym-lo sym-hi 1 "") q-rev))))
+                     (blk (make-blk kind lvl start end start end depth qdepth ms (list (cons (nth 7 lm) end)))))
+                (block-scan-loop s lstarts lends n-lines (fx+ i 1) t np has-fn (cons blk acc))))
+            (:when (and (fx= qdepth 0)
+                        (let ((np1 (advance-pipe-cursor s np base)))
+                          (and (fx>= np1 base) (fx< np1 end)))
+                        (fx< (fx+ i 1) n-lines)
+                        (table-rule-p s (at lstarts (fx+ i 1)) (at lends (fx+ i 1))))
+              (let* ((last-idx (find-table-last s lstarts lends n-lines (fx+ i 1) np))
+                     (t-end (at lends last-idx))
+                     (blk (make-blk 9 0 start t-end start t-end 0 0 q-rev nil)))
+                (block-scan-loop s lstarts lends n-lines (fx+ last-idx 1) nil (advance-pipe-cursor s np t-end) has-fn (cons blk acc))))
+            ;; Plain line: continue previous block if eligible.
+            (:when (and open (pairp acc)
+                        (block-continues-p (blk-kind (car acc)))
+                        (or (fx= qdepth 0) (fx= qdepth (blk-qdepth (car acc)))))
+              (let* ((prev (car acc))
+                     (ind-lo (trim-start-idx s base end))
+                     (ms1 (if (null q-rev) (blk-markers prev) (append q-rev (blk-markers prev))))
+                     (updated (make-blk (blk-kind prev) (blk-level prev) (blk-rs prev) end (blk-gs prev) end
+                                        (blk-depth prev) (blk-qdepth prev) ms1 (cons (cons ind-lo end) (blk-content prev)))))
+                (block-scan-loop s lstarts lends n-lines (fx+ i 1) t (advance-pipe-cursor s np base) has-fn (cons updated (cdr acc)))))
+            (:else
+              (let ((blk (make-blk 0 0 start end start end 0 qdepth q-rev (list (cons base end)))))
+                (block-scan-loop s lstarts lends n-lines (fx+ i 1) t (advance-pipe-cursor s np base) has-fn (cons blk acc))))))))))
 
 ;; Check if first byte of range s[lo..hi) could possibly start a lone figure (<, h, !, [, any char::is_whitespace byte, non-ASCII).
 (def- may-be-figure-p ((s str) (lo i64) (hi i64)) -> bool
-  (if (fx>= lo hi)
-    nil
-    (let ((c (at s lo)))
-      (or (fx= c 60) (fx= c 104) (fx= c 33) (fx= c 91) (fx= c 32) (fx= c 9) (fx= c 11) (fx= c 12) (fx= c 13) (fx>= c 128)))))
+  (and (fx< lo hi)
+       (let ((c (at s lo)))
+         (or (or-call (fx= c) 60 104 33 91 32 9 11 12 13) (fx>= c 128)))))
 
 ;; Post-pass reversing accumulated content and marker lists and upgrading lone Body paragraphs to Embed/Image/Video.
 (def- block-upgrade-figures ((s str) (blocks any) (acc any)) -> any
@@ -1386,29 +1538,20 @@
            (qdepth (blk-qdepth b))
            (c-rev (blk-content b))
            (m-rev (blk-markers b))
-           (c-flip (not (or (null c-rev) (null (cdr c-rev)))))
-           (m-flip (not (or (null m-rev) (null (cdr m-rev)))))
+           (c-flip (and (pairp c-rev) (pairp (cdr c-rev))))
+           (m-flip (and (pairp m-rev) (pairp (cdr m-rev))))
            (content (if c-flip (reverse c-rev) c-rev))
-           (markers (if m-flip (reverse m-rev) m-rev)))
-      (if (and (fx= kind 0) (fx= qdepth 0) (pairp content) (null (cdr content)))
-        (let* ((cr (car content))
-               (sk (if (may-be-figure-p s (car cr) (cdr cr)) (segment-kind s (car cr) (cdr cr)) -1)))
-          (if (fx>= sk 0)
-            (block-upgrade-figures s (cdr blocks)
-                                   (cons (mk-block sk 0 (blk-rs b) (blk-re b) (blk-gs b) (blk-ge b)
-                                                   (blk-depth b) (blk-qdepth b) markers content)
-                                         acc))
-            (block-upgrade-figures s (cdr blocks)
-                                   (cons (if m-flip
-                                           (mk-block kind (blk-level b) (blk-rs b) (blk-re b) (blk-gs b) (blk-ge b)
-                                                     (blk-depth b) qdepth markers content)
-                                           b)
-                                         acc))))
-        (let ((b2 (if (or c-flip m-flip)
-                    (mk-block kind (blk-level b) (blk-rs b) (blk-re b) (blk-gs b) (blk-ge b)
-                              (blk-depth b) qdepth markers content)
-                    b)))
-          (block-upgrade-figures s (cdr blocks) (cons b2 acc)))))))
+           (markers (if m-flip (reverse m-rev) m-rev))
+           (sk (if (and (fx= kind 0) (fx= qdepth 0) (pairp content) (null (cdr content))
+                        (may-be-figure-p s (car (car content)) (cdr (car content))))
+                 (segment-kind s (car (car content)) (cdr (car content)))
+                 -1))
+           (b2 (if (or (fx>= sk 0) c-flip m-flip)
+                 (make-blk (if (fx>= sk 0) sk kind) (if (fx>= sk 0) 0 (blk-level b))
+                           (blk-rs b) (blk-re b) (blk-gs b) (blk-ge b)
+                           (blk-depth b) qdepth markers content)
+                 b)))
+      (block-upgrade-figures s (cdr blocks) (cons b2 acc)))))
 
 ;; Scan source into (blocks . has-fn-def).
 (def- block-scan ((s str)) -> (pair any bool)
@@ -1435,25 +1578,21 @@
 
 ;; Scan s[i..hi) for inline trigger bytes: bit0=*_~\<:, bit1=[`.
 (def- range-inline-triggers ((s str) (i i64) (hi i64) (mask i64)) -> i64
-  (cond
-    ((or (fx>= i hi) (fx= mask 3)) mask)
-    (t
-     (let ((c (at s i)))
-       (cond
-         ((or (fx= c 91) (fx= c 96))
-          (range-inline-triggers s (fx+ i 1) hi 3))
-         ((or (fx= c 42) (fx= c 95) (fx= c 126) (fx= c 92) (fx= c 60) (fx= c 58))
-          (range-inline-triggers s (fx+ i 1) hi (fxor mask 1)))
-         (t (range-inline-triggers s (fx+ i 1) hi mask)))))))
+  (if (or (fx>= i hi) (fx= mask 3))
+    mask
+    (let ((c (at s i)))
+      (cond
+        ((or-call (fx= c) 91 96) (range-inline-triggers s (fx+ i 1) hi 3))
+        ((or-call (fx= c) 42 95 126 92 60 58) (range-inline-triggers s (fx+ i 1) hi (fxor mask 1)))
+        (t (range-inline-triggers s (fx+ i 1) hi mask))))))
 
 ;; Scan all content ranges for inline trigger bytes; 0 means no inline syntax possible.
 (def- content-inline-triggers ((s str) (content any) (mask i64)) -> i64
-  (cond
-    ((or (null content) (fx= mask 3)) mask)
-    (t
-     (let* ((r (car content))
-            (m1 (range-inline-triggers s (car r) (cdr r) mask)))
-       (content-inline-triggers s (cdr content) m1)))))
+  (if (or (null content) (fx= mask 3))
+    mask
+    (let* ((r (car content))
+           (m1 (range-inline-triggers s (car r) (cdr r) mask)))
+      (content-inline-triggers s (cdr content) m1))))
 
 ;; Upper bound on char count across content ranges plus joining newlines (O(num-ranges)).
 (def- content-max-bytes ((content any) (first bool) (acc i64)) -> i64
@@ -1463,111 +1602,50 @@
            (nl-add (if first 0 1)))
       (content-max-bytes (cdr content) nil (fx+ (fx+ acc nl-add) (fx- (cdr r) (car r)))))))
 
-;; Single-pass ASCII fill of pos (at 0..cap) and ch (at cap..2*cap) into one !i64-vec; stores final idx at slot 2*cap.
-(def- fill-both-ascii ((s str) (i i64) (hi i64) (idx i64) (cap i64) (pc !i64-vec)) -> !i64-vec
-  (if (fx>= i hi)
-    (i64-vec-set pc (fxshl cap 1) idx)
-    (let* (((v1 !i64-vec) (i64-vec-set pc idx i))
-           ((v2 !i64-vec) (i64-vec-set v1 (fx+ cap idx) (at s i))))
-      (fill-both-ascii s (fx+ i 1) hi (fx+ idx 1) cap v2))))
-
 ;; Single-pass UTF-8 fill of pos (at 0..cap) and ch (at cap..2*cap) into one !i64-vec; stores final idx at slot 2*cap.
 (def- fill-both-utf8 ((s str) (i i64) (hi i64) (idx i64) (cap i64) (pc !i64-vec)) -> !i64-vec
   (if (fx>= i hi)
     (i64-vec-set pc (fxshl cap 1) idx)
-    (let ((b0 (at s i)))
-      (cond
-        ((fx< b0 128)
-         (let* (((v1 !i64-vec) (i64-vec-set pc idx i))
-                ((v2 !i64-vec) (i64-vec-set v1 (fx+ cap idx) b0)))
-           (fill-both-utf8 s (fx+ i 1) hi (fx+ idx 1) cap v2)))
-        ((and (fx= (fxand b0 224) 192) (fx< (fx+ i 1) hi))
-         (let* ((cp (fxor (fxshl (fxand b0 31) 6) (fxand (at s (fx+ i 1)) 63)))
-                ((v1 !i64-vec) (i64-vec-set pc idx i))
-                ((v2 !i64-vec) (i64-vec-set v1 (fx+ cap idx) cp)))
-           (fill-both-utf8 s (fx+ i 2) hi (fx+ idx 1) cap v2)))
-        ((and (fx= (fxand b0 240) 224) (fx< (fx+ i 2) hi))
-         (let* ((cp (fxor (fxshl (fxand b0 15) 12)
-                          (fxor (fxshl (fxand (at s (fx+ i 1)) 63) 6)
-                                (fxand (at s (fx+ i 2)) 63))))
-                ((v1 !i64-vec) (i64-vec-set pc idx i))
-                ((v2 !i64-vec) (i64-vec-set v1 (fx+ cap idx) cp)))
-           (fill-both-utf8 s (fx+ i 3) hi (fx+ idx 1) cap v2)))
-        ((and (fx= (fxand b0 248) 240) (fx< (fx+ i 3) hi))
-         (let* ((cp (fxor (fxshl (fxand b0 7) 18)
-                          (fxor (fxshl (fxand (at s (fx+ i 1)) 63) 12)
-                                (fxor (fxshl (fxand (at s (fx+ i 2)) 63) 6)
-                                      (fxand (at s (fx+ i 3)) 63)))))
-                ((v1 !i64-vec) (i64-vec-set pc idx i))
-                ((v2 !i64-vec) (i64-vec-set v1 (fx+ cap idx) cp)))
-           (fill-both-utf8 s (fx+ i 4) hi (fx+ idx 1) cap v2)))
-        (t
-         (let* (((v1 !i64-vec) (i64-vec-set pc idx i))
-                ((v2 !i64-vec) (i64-vec-set v1 (fx+ cap idx) b0)))
-           (fill-both-utf8 s (fx+ i 1) hi (fx+ idx 1) cap v2)))))))
+    (with-utf8-char (s i hi cp bl)
+      (let* (((v1 !i64-vec) (i64-vec-set pc idx i))
+             ((v2 !i64-vec) (i64-vec-set v1 (fx+ cap idx) cp)))
+        (fill-both-utf8 s (fx+ i bl) hi (fx+ idx 1) cap v2)))))
 
-;; Fill pos and ch in a single pass across content ranges joined by '\n' into !i64-vec pc.
-(def- fill-content-both ((s str) (content any) (is-ascii bool) (prev-end i64) (idx i64) (cap i64) (pc !i64-vec)) -> !i64-vec
+;; Fill pos and ch in a single pass across UTF-8 content ranges joined by '\n' into !i64-vec pc.
+(def- fill-content-both ((s str) (content any) (prev-end i64) (idx i64) (cap i64) (pc !i64-vec)) -> !i64-vec
   (if (null content)
     (i64-vec-set pc (fxshl cap 1) idx)
     (let* ((r (car content))
            (lo (car r))
-           (hi (cdr r)))
-      (if (fx>= prev-end 0)
-        (let* (((v0 !i64-vec) (i64-vec-set pc idx prev-end))
-               ((v1 !i64-vec) (i64-vec-set v0 (fx+ cap idx) 10))
-               ((v2 !i64-vec) (if is-ascii
-                                (fill-both-ascii s lo hi (fx+ idx 1) cap v1)
-                                (fill-both-utf8 s lo hi (fx+ idx 1) cap v1)))
-               (next-idx (at v2 (fxshl cap 1))))
-          (fill-content-both s (cdr content) is-ascii hi next-idx cap v2))
-        (let* (((v2 !i64-vec) (if is-ascii
-                                (fill-both-ascii s lo hi idx cap pc)
-                                (fill-both-utf8 s lo hi idx cap pc)))
-               (next-idx (at v2 (fxshl cap 1))))
-          (fill-content-both s (cdr content) is-ascii hi next-idx cap v2))))))
+           (hi (cdr r))
+           (has-prev (fx>= prev-end 0))
+           ((v1 !i64-vec) (if has-prev
+                            (let (((v0 !i64-vec) (i64-vec-set pc idx prev-end)))
+                              (i64-vec-set v0 (fx+ cap idx) 10))
+                            pc))
+           ((v2 !i64-vec) (fill-both-utf8 s lo hi (if has-prev (fx+ idx 1) idx) cap v1)))
+      (fill-content-both s (cdr content) hi (at v2 (fxshl cap 1)) cap v2))))
 
-;; Fill pos for ASCII content ranges joined by '\n' into !i64-vec.
-(def- fill-ascii-pos-range ((i i64) (hi i64) (idx i64) (pos !i64-vec)) -> !i64-vec
-  (if (fx>= i hi)
-    pos
-    (fill-ascii-pos-range (fx+ i 1) hi (fx+ idx 1) (i64-vec-set pos idx i))))
-
-;; Fill ch for ASCII content ranges joined by '\n' into !i64-vec.
+;; Fill ch for a single ASCII content range s[i..hi) into !i64-vec.
 (def- fill-ascii-ch-range ((s str) (i i64) (hi i64) (idx i64) (ch !i64-vec)) -> !i64-vec
   (if (fx>= i hi)
     ch
     (fill-ascii-ch-range s (fx+ i 1) hi (fx+ idx 1) (i64-vec-set ch idx (at s i)))))
 
-;; Fill pos across ASCII content ranges joined by '\n' into !i64-vec (no copy).
-(def- fill-content-pos-ascii ((content any) (prev-end i64) (idx i64) (pos !i64-vec)) -> !i64-vec
-  (if (null content)
-    pos
-    (let* ((r (car content))
-           (lo (car r))
-           (hi (cdr r))
-           (rlen (fx- hi lo)))
-      (if (fx>= prev-end 0)
-        (let* (((p0 !i64-vec) (i64-vec-set pos idx prev-end))
-               ((p1 !i64-vec) (fill-ascii-pos-range lo hi (fx+ idx 1) p0)))
-          (fill-content-pos-ascii (cdr content) hi (fx+ (fx+ idx 1) rlen) p1))
-        (let (((p1 !i64-vec) (fill-ascii-pos-range lo hi idx pos)))
-          (fill-content-pos-ascii (cdr content) hi (fx+ idx rlen) p1))))))
-
-;; Fill ch across ASCII content ranges joined by '\n' into !i64-vec (no copy).
-(def- fill-content-ch-ascii ((s str) (content any) (prev-end i64) (idx i64) (ch !i64-vec)) -> !i64-vec
-  (if (null content)
-    ch
-    (let* ((r (car content))
-           (lo (car r))
-           (hi (cdr r))
-           (rlen (fx- hi lo)))
-      (if (fx>= prev-end 0)
-        (let* (((c0 !i64-vec) (i64-vec-set ch idx 10))
-               ((c1 !i64-vec) (fill-ascii-ch-range s lo hi (fx+ idx 1) c0)))
-          (fill-content-ch-ascii s (cdr content) hi (fx+ (fx+ idx 1) rlen) c1))
-        (let (((c1 !i64-vec) (fill-ascii-ch-range s lo hi idx ch)))
-          (fill-content-ch-ascii s (cdr content) hi (fx+ idx rlen) c1))))))
+;; Fill both pos and ch across ASCII content ranges joined by '\n' in a single zero-copy FBIP pass.
+(def- fill-content-both-ascii ((s str) (content any) (i i64) (hi i64) (has-prev bool) (idx i64)
+                               (pos !i64-vec) (ch !i64-vec)) -> (pair i64-vec i64-vec)
+  (cond
+    ((fx< i hi)
+     (fill-content-both-ascii s content (fx+ i 1) hi t (fx+ idx 1)
+       (i64-vec-set pos idx i) (i64-vec-set ch idx (at s i))))
+    ((null content) (cons pos ch))
+    (t
+     (let ((r (car content)))
+       (if has-prev
+         (fill-content-both-ascii s (cdr content) (car r) (cdr r) t (fx+ idx 1)
+           (i64-vec-set pos idx hi) (i64-vec-set ch idx 10))
+         (fill-content-both-ascii s (cdr content) (car r) (cdr r) t idx pos ch))))))
 
 ;; Copy slice pc[src-off..src-off+cnt) into !i64-vec dst[0..cnt).
 (def- copy-i64v-slice ((src i64-vec) (src-off i64) (i i64) (cnt i64) (dst !i64-vec)) -> !i64-vec
@@ -1691,15 +1769,18 @@
 ;; hidden: list of (start . end)
 ;; footnotes: list of (start end label)
 
-;; Record a matched inline construct into state.
-(def- inline-record-construct ((s str) (st InSt) (kind i64) (os i64) (oe i64) (is i64) (ie i64) (href any)) -> InSt
-  (let* ((marks (inst-marks st))
+;; Record a matched inline construct (by cs indices) into state.
+(def- inline-record-construct ((s str) (pos i64-vec) (pos-base i64) (cs-n i64) (end-pos i64)
+                               (st InSt) (kind i64) (oi0 i64) (oi1 i64) (ii0 i64) (ii1 i64) (href any)) -> InSt
+  (let* ((os (cs-pos-at pos pos-base cs-n end-pos oi0))
+         (oe (cs-pos-at pos pos-base cs-n end-pos oi1))
+         (is (cs-pos-at pos pos-base cs-n end-pos ii0))
+         (ie (cs-pos-at pos pos-base cs-n end-pos ii1))
          (hidden (inst-hidden st))
          (h2 (if (range-has-eol-p s ie oe)
                hidden
-               (cons (cons ie oe) (cons (cons os is) hidden))))
-         (m2 (cons (make-mrk is ie kind href) marks)))
-    (make-inst m2 h2 (inst-fns st) (inst-closes st) (inst-dests st))))
+               (cons (cons ie oe) (cons (cons os is) hidden)))))
+    (make-inst (cons (make-mrk is ie kind href) (inst-marks st)) h2 (inst-fns st) (inst-closes st) (inst-dests st))))
 
 ;; Check if cs-ch[from..to) contains any non-space character.
 (def- cs-any-nonspace-p ((ch i64-vec) (i i64) (to i64)) -> bool
@@ -1718,8 +1799,7 @@
          (if (fx= c 62)
            (cons i last-at)
            (autolink-scan-end ch (fx+ i 1) hi (if (fx= c 64) i last-at))))
-        ((or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13) (fx= c 11) (fx= c 12) (and (fx>= c 128) (unicode-ws-p c)))
-         (cons i last-at))
+        ((ws-cp-p c) (cons i last-at))
         (t (autolink-scan-end ch (fx+ i 1) hi last-at))))))
 
 ;; Check if s[lo..hi) starts with a valid autolink URI scheme (<scheme>:<nonempty>).
@@ -1727,15 +1807,9 @@
   (if (fx>= i hi)
     nil
     (let ((c (at s i)))
-      (if (or (ascii-alnum-p c) (fx= c 43) (fx= c 46) (fx= c 45))
+      (if (or (ascii-alnum-p c) (or-call (fx= c) 43 46 45))
         (autolink-scheme-loop s (fx+ i 1) lo hi)
         (and (fx= c 58) (fx>= (fx- i lo) 2) (fx< (fx+ i 1) hi))))))
-
-;; Count occurrences of byte target in cs-ch[i..hi).
-(def- cs-count-char ((ch i64-vec) (i i64) (hi i64) (target i64) (acc i64)) -> i64
-  (if (fx>= i hi)
-    acc
-    (cs-count-char ch (fx+ i 1) hi target (if (fx= (at ch i) target) (fx+ acc 1) acc))))
 
 ;; Trim trailing punctuation / unmatched ')' from bare URL end index j.
 (def- bare-url-trim ((ch i64-vec) (j i64) (min-j i64) (open-p i64) (shut-p i64)) -> i64
@@ -1743,9 +1817,7 @@
     j
     (let ((last (at ch (fx- j 1))))
       (cond
-        ((or (fx= last 46) (fx= last 44) (fx= last 59) (fx= last 58)
-             (fx= last 33) (fx= last 63) (fx= last 39) (fx= last 34)
-             (fx= last 42) (fx= last 95) (fx= last 126))
+        ((or-call (fx= last) 46 44 59 58 33 63 39 34 42 95 126)
          (bare-url-trim ch (fx- j 1) min-j open-p shut-p))
         ((and (fx= last 41) (fx> shut-p open-p))
          (bare-url-trim ch (fx- j 1) min-j open-p (fx- shut-p 1)))
@@ -1760,12 +1832,11 @@
       (cond
         ((and (fx> c 32) (fx< c 128))
          (cond
-           ((or (fx= c 60) (fx= c 62)) (list j open-p shut-p))
+           ((or-call (fx= c) 60 62) (list j open-p shut-p))
            ((fx= c 40) (bare-url-scan ch (fx+ j 1) hi (fx+ open-p 1) shut-p))
            ((fx= c 41) (bare-url-scan ch (fx+ j 1) hi open-p (fx+ shut-p 1)))
            (t (bare-url-scan ch (fx+ j 1) hi open-p shut-p))))
-        ((or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13) (fx= c 11) (fx= c 12) (and (fx>= c 128) (unicode-ws-p c)))
-         (list j open-p shut-p))
+        ((ws-cp-p c) (list j open-p shut-p))
         (t (bare-url-scan ch (fx+ j 1) hi open-p shut-p))))))
 
 ;; Classify a codepoint into 0=other, 1=whitespace, 2=punctuation with ASCII fast path.
@@ -1773,10 +1844,8 @@
   (cond
     ((fx< c 128)
      (cond
-       ((and (fx>= c 97) (fx<= c 122)) 0)
-       ((and (fx>= c 65) (fx<= c 90)) 0)
-       ((and (fx>= c 48) (fx<= c 57)) 0)
-       ((or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 13) (fx= c 11) (fx= c 12)) 1)
+       ((ascii-alnum-p c) 0)
+       ((ascii-ws-p c) 1)
        ((ascii-punct-p c) 2)
        (t 0)))
     ((unicode-ws-p c) 1)
@@ -1812,13 +1881,8 @@
   (if (null xs)
     dv
     (let* ((d (car xs))
-           (b (fx* i 5))
            (ln (dlm-ln d))
-           ((v0 !i64-vec) (i64-vec-set dv b (dlm-ch d)))
-           ((v1 !i64-vec) (i64-vec-set v0 (fx+ b 1) (dlm-st d)))
-           ((v2 !i64-vec) (i64-vec-set v1 (fx+ b 2) ln))
-           ((v3 !i64-vec) (i64-vec-set v2 (fx+ b 3) ln))
-           ((v4 !i64-vec) (i64-vec-set v3 (fx+ b 4) (dlm-fl d))))
+           ((v4 !i64-vec) (vec-set-seq! i64-vec dv (fx* i 5) (dlm-ch d) (dlm-st d) ln ln (dlm-fl d))))
       (pack-delims-rev-loop (cdr xs) (fx- i 1) v4))))
 
 ;; Compute openers_bottom shape bucket (0..17) from delimiter fields.
@@ -1839,18 +1903,13 @@
 (def- copy-packed-delim ((dv !i64-vec) (dst i64) (src i64)) -> !i64-vec
   (if (fx= dst src)
     dv
-    (let* ((db (fx* dst 5))
-           (sb (fx* src 5))
+    (let* ((sb (fx* src 5))
            (x0 (at dv sb))
            (x1 (at dv (fx+ sb 1)))
            (x2 (at dv (fx+ sb 2)))
            (x3 (at dv (fx+ sb 3)))
-           (x4 (at dv (fx+ sb 4)))
-           ((v0 !i64-vec) (i64-vec-set dv db x0))
-           ((v1 !i64-vec) (i64-vec-set v0 (fx+ db 1) x1))
-           ((v2 !i64-vec) (i64-vec-set v1 (fx+ db 2) x2))
-           ((v3 !i64-vec) (i64-vec-set v2 (fx+ db 3) x3)))
-      (i64-vec-set v3 (fx+ db 4) x4))))
+           (x4 (at dv (fx+ sb 4))))
+      (vec-set-seq! i64-vec dv (fx* dst 5) x0 x1 x2 x3 x4))))
 
 ;; Linear CommonMark emphasis loop (mode 0=outer, 1=inner, 2=find-opener) over unique !i64-vec dv and btms.
 (def- emphasis-loop ((s str) (pos i64-vec) (pos-base i64) (cs-n i64) (end-pos i64)
@@ -1907,20 +1966,12 @@
                               ((fx= take 2) (md-bold))
                               (t (md-italic))))
                   (open-end (fx+ o-start o-len))
-                  (os (cs-pos-at pos pos-base cs-n end-pos (fx- open-end take)))
-                  (oe (cs-pos-at pos pos-base cs-n end-pos (fx+ c-start take)))
-                  (is (cs-pos-at pos pos-base cs-n end-pos open-end))
-                  (ie (cs-pos-at pos pos-base cs-n end-pos c-start))
-                  (st1 (inline-record-construct s st kind os oe is ie nil))
+                  (st1 (inline-record-construct s pos pos-base cs-n end-pos st kind
+                                                (fx- open-end take) (fx+ c-start take) open-end c-start nil))
                   (new-o-len (fx- o-len take))
                   (new-active (fx+ oi (if (fx> new-o-len 0) 1 0)))
-                  (nb (fx* new-active 5))
                   ((v0 !i64-vec) (i64-vec-set dv (fx+ ob 2) new-o-len))
-                  ((v1 !i64-vec) (i64-vec-set v0 nb c-ch))
-                  ((v2 !i64-vec) (i64-vec-set v1 (fx+ nb 1) (fx+ c-start take)))
-                  ((v3 !i64-vec) (i64-vec-set v2 (fx+ nb 2) (fx- c-len take)))
-                  ((v4 !i64-vec) (i64-vec-set v3 (fx+ nb 3) c-tot))
-                  ((v5 !i64-vec) (i64-vec-set v4 (fx+ nb 4) c-fl))
+                  ((v5 !i64-vec) (vec-set-seq! i64-vec v0 (fx* new-active 5) c-ch (fx+ c-start take) (fx- c-len take) c-tot c-fl))
                   ((btms1 !i64-vec) (clamp-bottoms btms 0 new-active)))
              (emphasis-loop s pos pos-base cs-n end-pos v5 dlen read new-active 1 0 0 0 btms1 st1))))))))
 
@@ -1976,15 +2027,9 @@
                                   (fx= (at ch from0) 32)
                                   (fx= (at ch (fx- to0 1)) 32)
                                   (cs-any-nonspace-p ch from0 to0)))
-                    (from (if strip-p (fx+ from0 1) from0))
-                    (to (if strip-p (fx- to0 1) to0))
                     (st1 (inline-record-construct
-                           s st0 (md-code)
-                           (cs-pos-at pos pos-base cs-n end-pos i)
-                           (cs-pos-at pos pos-base cs-n end-pos (fx+ j rlen))
-                           (cs-pos-at pos pos-base cs-n end-pos from)
-                           (cs-pos-at pos pos-base cs-n end-pos to)
-                           nil)))
+                           s pos pos-base cs-n end-pos st0 (md-code)
+                           i (fx+ j rlen) (if strip-p (fx+ from0 1) from0) (if strip-p (fx- to0 1) to0) nil)))
                (inline-scan-loop s pos pos-base ch cs-n end-pos lo hi (fx+ j rlen) depth delims ae-close ae-at st1))
              (inline-scan-loop s pos pos-base ch cs-n end-pos lo hi (fx+ i rlen) depth delims ae-close ae-at st0))))
 
@@ -2001,18 +2046,13 @@
                     (t-hi (cs-pos-at pos pos-base cs-n end-pos cl))
                     (href (cond
                             ((autolink-scheme-loop s t-lo t-lo t-hi) (sub s t-lo t-hi))
-                            ((and (fx> lat i)
-                                  (not (fx= (at s t-lo) 64))
-                                  (not (fx= (at s (fx- t-hi 1)) 64)))
+                            ((and (fx> lat i) (not (fx= (at s t-lo) 64)) (not (fx= (at s (fx- t-hi 1)) 64)))
                              (cat "mailto:" (sub s t-lo t-hi)))
                             (t nil))))
                (if (null href)
                  (inline-scan-loop s pos pos-base ch cs-n end-pos lo hi (fx+ i 1) depth delims cl lat st)
-                 (let ((st1 (inline-record-construct
-                              s st (md-link)
-                              (cs-pos-at pos pos-base cs-n end-pos i)
-                              (cs-pos-at pos pos-base cs-n end-pos (fx+ cl 1))
-                              t-lo t-hi href)))
+                 (let ((st1 (inline-record-construct s pos pos-base cs-n end-pos st (md-link)
+                                                     i (fx+ cl 1) (fx+ i 1) cl href)))
                    (inline-scan-loop s pos pos-base ch cs-n end-pos lo hi (fx+ cl 1) depth delims cl lat st1)))))))
 
         ;; Image ![alt](src) or Link [label](target) or Footnote [^label].
@@ -2028,8 +2068,7 @@
         ((and (fx= c 104) (fx= depth 0)
               (or (fx= i lo)
                   (let ((prev (at ch (fx- i 1))))
-                    (or (fx= prev 32) (fx= prev 40) (fx= prev 9) (fx= prev 10) (fx= prev 13) (fx= prev 11) (fx= prev 12)
-                        (and (fx>= prev 128) (unicode-ws-p prev))))))
+                    (or (fx= prev 40) (ws-cp-p prev)))))
          (let* ((p0 (cs-pos-at pos pos-base cs-n end-pos i))
                 (scheme (cond
                           ((string-eq-at s p0 "https://") 8)
@@ -2038,20 +2077,16 @@
            (if (fx= scheme 0)
              (inline-scan-loop s pos pos-base ch cs-n end-pos lo hi (fx+ i 1) depth delims ae-close ae-at st)
              (let* ((bs (bare-url-scan ch i hi 0 0))
-                    (j0 (nth 0 bs))
-                    (open-p (nth 1 bs))
-                    (shut-p (nth 2 bs))
-                    (j (bare-url-trim ch j0 (fx+ i scheme) open-p shut-p)))
+                    (j (bare-url-trim ch (nth 0 bs) (fx+ i scheme) (nth 1 bs) (nth 2 bs))))
                (if (fx<= j (fx+ i scheme))
                  (inline-scan-loop s pos pos-base ch cs-n end-pos lo hi (fx+ i 1) depth delims ae-close ae-at st)
                  (let* ((p1 (cs-pos-at pos pos-base cs-n end-pos j))
-                        (href (sub s p0 p1))
-                        (st1 (make-inst (cons (make-mrk p0 p1 (md-link) href) (inst-marks st))
+                        (st1 (make-inst (cons (make-mrk p0 p1 (md-link) (sub s p0 p1)) (inst-marks st))
                                         (inst-hidden st) (inst-fns st) (inst-closes st) (inst-dests st))))
                    (inline-scan-loop s pos pos-base ch cs-n end-pos lo hi j depth delims ae-close ae-at st1)))))))
 
         ;; Emphasis / strikethrough delimiters (*, _, ~).
-        ((or (fx= c 42) (fx= c 95) (fx= c 126))
+        ((or-call (fx= c) 42 95 126)
          (let* ((rlen (cs-run ch i hi))
                 (delims1 (if (or (not (fx= c 126)) (fx= rlen 2))
                            (cons (make-delim ch i rlen lo hi) delims)
@@ -2063,75 +2098,66 @@
 ;; Parse [label](target), ![alt](src), or [^label]; returns (next-i . new-st) or nil.
 (def- inline-bracket ((s str) (pos i64-vec) (pos-base i64) (ch i64-vec) (cs-n i64) (end-pos i64)
                       (i i64) (hi i64) (image-p bool) (depth i64) (st InSt)) -> any
-  (let ((j (at (inst-closes st) i)))
-    (if (or (fx< j 0) (fx>= j hi))
-      nil
-      (let ((linked (and (fx< (fx+ j 1) hi) (fx= (at ch (fx+ j 1)) 40))))
-        (cond
-          ((and (not image-p) (not linked) (fx> j (fx+ i 2)) (fx= (at ch (fx+ i 1)) 94))
-           (let* ((l-lo (cs-pos-at pos pos-base cs-n end-pos (fx+ i 2)))
-                  (l-hi (cs-pos-at pos pos-base cs-n end-pos j)))
-             (if (range-has-ws-p s l-lo l-hi)
-               nil
-               (let ((st1 (make-inst (inst-marks st) (inst-hidden st)
-                                     (cons (list (cs-pos-at pos pos-base cs-n end-pos i)
-                                                 (cs-pos-at pos pos-base cs-n end-pos (fx+ j 1))
-                                                 (sub s l-lo l-hi))
-                                           (inst-fns st))
-                                     (inst-closes st) (inst-dests st))))
-                 (cons (fx+ j 1) st1)))))
-          ((not linked) nil)
-          (t
-           (let* ((d-start (skip-ascii-ws-cs ch (fx+ j 2) hi))
-                  (dest-res
-                    (if (and (fx< d-start hi) (fx= (at ch d-start) 60))
-                      (let ((ad (angle-destination pos pos-base ch d-start hi)))
-                        (if (null ad) nil (list (nth 0 ad) (sub s (nth 1 ad) (nth 2 ad)) st)))
-                      (let ((td (titled-destination pos pos-base ch d-start hi)))
-                        (if (not (null td))
-                          (list (nth 0 td) (sub s (nth 1 td) (nth 2 td)) st)
-                          (let* ((dests0 (inst-dests st))
-                                 (dests1 (if (null dests0)
-                                           (let (((e0 !i64-vec) (i64-vec-make cs-n -1)))
-                                             (build-dest-ends-loop ch 0 cs-n e0 nil))
-                                           dests0))
-                                 (st-d (if (null dests0)
-                                         (make-inst (inst-marks st) (inst-hidden st) (inst-fns st) (inst-closes st) dests1)
-                                         st))
-                                 (k (at dests1 (fx+ j 1))))
-                            (if (or (fx< k 0) (fx>= k hi))
-                              nil
-                              (let* ((tr (trim-range s (cs-pos-at pos pos-base cs-n end-pos (fx+ j 2))
-                                                     (cs-pos-at pos pos-base cs-n end-pos k)))
-                                     (ta (car tr))
-                                     (tb (cdr tr))
-                                     (ws-p (find-first-ws s ta tb))
-                                     (href-raw (sub s ta ws-p))
-                                     (rest-lo (trim-start-idx s ws-p tb))
-                                     (bad-eol (and (range-has-eol-p s ta tb)
-                                                   (fx< rest-lo tb)
-                                                   (let ((rc (at s rest-lo)))
-                                                     (and (not (fx= rc 34))
-                                                          (not (fx= rc 39))
-                                                          (not (fx= rc 40)))))))
-                                (if bad-eol nil (list k href-raw st-d))))))))))
-             (if (null dest-res)
-               nil
-               (let* ((k (nth 0 dest-res))
-                      (href (decode-destination (nth 1 dest-res)))
-                      (st0 (nth 2 dest-res))
-                      (st1 (if (or image-p (fx>= (fx+ depth 1) 32))
-                             st0
-                             (inline-scan-loop s pos pos-base ch cs-n end-pos (fx+ i 1) j (fx+ i 1) (fx+ depth 1) nil 0 -1 st0)))
-                      (o-start (if image-p (fx- i 1) i))
-                      (st2 (inline-record-construct
-                             s st1 (if image-p (md-image) (md-link))
-                             (cs-pos-at pos pos-base cs-n end-pos o-start)
-                             (cs-pos-at pos pos-base cs-n end-pos (fx+ k 1))
-                             (cs-pos-at pos pos-base cs-n end-pos (fx+ i 1))
-                             (cs-pos-at pos pos-base cs-n end-pos j)
-                             href)))
-                 (cons (fx+ k 1) st2))))))))))
+  (guard-let* nil
+    ((j (at (inst-closes st) i))
+     (:when (and (fx>= j 0) (fx< j hi)))
+     (linked (and (fx< (fx+ j 1) hi) (fx= (at ch (fx+ j 1)) 40))))
+    (cond
+      ((and (not image-p) (not linked) (fx> j (fx+ i 2)) (fx= (at ch (fx+ i 1)) 94))
+       (let* ((l-lo (cs-pos-at pos pos-base cs-n end-pos (fx+ i 2)))
+              (l-hi (cs-pos-at pos pos-base cs-n end-pos j)))
+         (if (range-has-ws-p s l-lo l-hi)
+           nil
+           (let ((st1 (make-inst (inst-marks st) (inst-hidden st)
+                                 (cons (list (cs-pos-at pos pos-base cs-n end-pos i)
+                                             (cs-pos-at pos pos-base cs-n end-pos (fx+ j 1))
+                                             (sub s l-lo l-hi))
+                                       (inst-fns st))
+                                 (inst-closes st) (inst-dests st))))
+             (cons (fx+ j 1) st1)))))
+      ((not linked) nil)
+      (t
+       (guard-let* nil
+         ((d-start (skip-ascii-ws-cs ch (fx+ j 2) hi))
+          (dest-res
+            (md-cond-let
+              (:when (and (fx< d-start hi) (fx= (at ch d-start) 60))
+                (let ((ad (angle-destination pos pos-base ch d-start hi)))
+                  (if (null ad) nil (list (nth 0 ad) (sub s (nth 1 ad) (nth 2 ad)) st))))
+              (td (titled-destination pos pos-base ch d-start hi)
+                (list (nth 0 td) (sub s (nth 1 td) (nth 2 td)) st))
+              (:else
+                (guard-let* nil
+                  ((dests0 (inst-dests st))
+                   (dests1 (if (null dests0)
+                             (build-dest-ends-loop ch 0 cs-n (i64-vec-make cs-n -1) nil)
+                             dests0))
+                   (st-d (if (null dests0)
+                           (make-inst (inst-marks st) (inst-hidden st) (inst-fns st) (inst-closes st) dests1)
+                           st))
+                   (k (at dests1 (fx+ j 1)))
+                   (:when (and (fx>= k 0) (fx< k hi)))
+                   (tr (trim-range s (cs-pos-at pos pos-base cs-n end-pos (fx+ j 2))
+                                   (cs-pos-at pos pos-base cs-n end-pos k)))
+                   (ta (car tr))
+                   (tb (cdr tr))
+                   (ws-p (find-first-ws s ta tb))
+                   (rest-lo (trim-start-idx s ws-p tb))
+                   (:when (not (and (range-has-eol-p s ta tb)
+                                    (fx< rest-lo tb)
+                                    (not (or-call (fx= (at s rest-lo)) 34 39 40))))))
+                  (list k (sub s ta ws-p) st-d)))))
+          (:when (not (null dest-res)))
+          (k (nth 0 dest-res))
+          (href (decode-destination (nth 1 dest-res)))
+          (st0 (nth 2 dest-res))
+          (st1 (if (or image-p (fx>= (fx+ depth 1) 32))
+                 st0
+                 (inline-scan-loop s pos pos-base ch cs-n end-pos (fx+ i 1) j (fx+ i 1) (fx+ depth 1) nil 0 -1 st0)))
+          (st2 (inline-record-construct
+                 s pos pos-base cs-n end-pos st1 (if image-p (md-image) (md-link))
+                 (if image-p (fx- i 1) i) (fx+ k 1) (fx+ i 1) j href)))
+         (cons (fx+ k 1) st2))))))
 
 ;; Return last element of a non-empty list.
 (def- list-last ((xs any)) -> any
@@ -2151,18 +2177,14 @@
                (cnt-pos-ch
                  (cond
                    (single-ascii
-                    (let* (((c0 !i64-vec) (i64-vec-make max-cnt 0))
-                           (ch (fill-ascii-ch-range s pos-base end-pos 0 c0)))
+                    (let ((ch (fill-ascii-ch-range s pos-base end-pos 0 (i64-vec-make max-cnt 0))))
                       (list max-cnt (i64-vec-make 0 0) ch)))
                    (is-ascii
-                    (let* (((p0 !i64-vec) (i64-vec-make max-cnt 0))
-                           ((c0 !i64-vec) (i64-vec-make max-cnt 0))
-                           (pos (fill-content-pos-ascii content -1 0 p0))
-                           (ch (fill-content-ch-ascii s content -1 0 c0)))
-                      (list max-cnt pos ch)))
+                    (let ((pc (fill-content-both-ascii s content 0 0 nil 0
+                                (i64-vec-make max-cnt 0) (i64-vec-make max-cnt 0))))
+                      (list max-cnt (car pc) (cdr pc))))
                    (t
-                    (let* (((pc0 !i64-vec) (i64-vec-make (fx+ (fxshl max-cnt 1) 1) 0))
-                           (pc (fill-content-both s content nil -1 0 max-cnt pc0))
+                    (let* ((pc (fill-content-both s content -1 0 max-cnt (i64-vec-make (fx+ (fxshl max-cnt 1) 1) 0)))
                            (cnt (at pc (fxshl max-cnt 1)))
                            (ch (copy-i64v-slice pc max-cnt 0 cnt (i64-vec-make cnt 0))))
                       (list cnt pc ch)))))
@@ -2170,11 +2192,9 @@
                (pos (nth 1 cnt-pos-ch))
                (ch (nth 2 cnt-pos-ch))
                (closes (if (not (fx= (fxand trig 2) 0))
-                         (let (((cl0 !i64-vec) (i64-vec-make cnt (md-unvisited))))
-                           (match-brackets-loop ch 0 cnt cl0 nil))
+                         (match-brackets-loop ch 0 cnt (i64-vec-make cnt (md-unvisited)) nil)
                          (i64-vec-make 0 0)))
-               (st0 (make-inst nil nil nil closes nil))
-               (st1 (inline-scan-loop s pos pos-base ch cnt end-pos 0 cnt 0 0 nil 0 -1 st0)))
+               (st1 (inline-scan-loop s pos pos-base ch cnt end-pos 0 cnt 0 0 nil 0 -1 (make-inst nil nil nil closes nil))))
           (list (reverse (inst-marks st1)) (reverse (inst-hidden st1)) (reverse (inst-fns st1))))))))
 
 ;; ---------------------------------------------------------------------------
@@ -2204,10 +2224,9 @@
            (ms (mrk-s m))
            (me (mrk-e m)))
       (if (fx< ms me)
-        (let* ((e-open (fxor (fxshl ms 30) (fxor 536870912 i)))
-               (e-close (fxor (fxshl me 30) i))
-               ((v1 !i64-vec) (i64-vec-set evs k e-open))
-               ((v2 !i64-vec) (i64-vec-set v1 (fx+ k 1) e-close)))
+        (let (((v2 !i64-vec) (vec-set-seq! i64-vec evs k
+                               (fxor (fxshl ms 30) (fxor 536870912 i))
+                               (fxor (fxshl me 30) i))))
           (flatten-fill-mark-evs marks (fx+ i 1) n (fx+ k 2) v2))
         (flatten-fill-mark-evs marks (fx+ i 1) n k evs)))))
 
@@ -2216,10 +2235,9 @@
   (if (null hidden)
     evs
     (let* ((h (car hidden))
-           (e-open (fxor (fxshl (car h) 30) 1073741823))
-           (e-close (fxor (fxshl (cdr h) 30) 536870911))
-           ((v1 !i64-vec) (i64-vec-set evs k e-open))
-           ((v2 !i64-vec) (i64-vec-set v1 (fx+ k 1) e-close)))
+           ((v2 !i64-vec) (vec-set-seq! i64-vec evs k
+                            (fxor (fxshl (car h) 30) 1073741823)
+                            (fxor (fxshl (cdr h) 30) 536870911))))
       (flatten-fill-hidden-evs (cdr hidden) (fx+ k 2) v2))))
 
 ;; Remove first occurrence of val from list xs.
@@ -2316,7 +2334,7 @@
     (cons ord-map next-ord)
     (let* ((b (car blocks))
            (k (blk-kind b)))
-      (if (or (fx= k 6) (fx= k 7) (fx= k 5) (fx= k 9) (not (content-has-fn-p s (blk-content b))))
+      (if (or (or-call (fx= k) 6 7 5 9) (not (content-has-fn-p s (blk-content b))))
         (collect-fn-ref-ordinals-loop s (cdr blocks) is-ascii ord-map next-ord)
         (let* ((in-res (inline-scan s (blk-content b) is-ascii))
                (r (register-fn-refs (nth 2 in-res) ord-map next-ord)))
@@ -2359,35 +2377,16 @@
     (let* ((m (car markers))
            (ms (nth 0 m))
            (me (nth 1 m))
-           (mk (nth 2 m))
-           (lbl (nth 3 m)))
+           (mk (nth 2 m)))
       (cond
-        ((fx= mk 0)
-         (if revealed
-           (apply-block-markers (cdr markers) revealed ord-map (cons (make-mrk ms me (md-marker) nil) marks) hidden repl)
-           (apply-block-markers (cdr markers) revealed ord-map marks (cons (cons ms me) hidden) repl)))
-        ((fx= mk 1)
-         (if revealed
-           (apply-block-markers (cdr markers) revealed ord-map (cons (make-mrk ms me (md-marker) nil) marks) hidden repl)
-           (apply-block-markers (cdr markers) revealed ord-map marks hidden (cons (make-rpl ms me 0 "") repl))))
-        ((fx= mk 2)
-         (if revealed
-           (apply-block-markers (cdr markers) revealed ord-map (cons (make-mrk ms me (md-marker) nil) marks) hidden repl)
-           (apply-block-markers (cdr markers) revealed ord-map marks hidden (cons (make-rpl ms me 1 "") repl))))
-        ((fx= mk 3)
-         (if revealed
-           (apply-block-markers (cdr markers) revealed ord-map (cons (make-mrk ms me (md-marker) nil) marks) hidden repl)
-           (apply-block-markers (cdr markers) revealed ord-map marks hidden (cons (make-rpl ms me 2 "") repl))))
-        ((fx= mk 4)
+        ((or revealed (fx= mk 4))
          (apply-block-markers (cdr markers) revealed ord-map (cons (make-mrk ms me (md-marker) nil) marks) hidden repl))
-        ((fx= mk 5)
-         (if revealed
-           (apply-block-markers (cdr markers) revealed ord-map (cons (make-mrk ms me (md-marker) nil) marks) hidden repl)
-           (apply-block-markers (cdr markers) revealed ord-map marks hidden (cons (make-rpl ms me 3 "") repl))))
+        ((fx= mk 0)
+         (apply-block-markers (cdr markers) revealed ord-map marks (cons (cons ms me) hidden) repl))
         (t
-         (if revealed
-           (apply-block-markers (cdr markers) revealed ord-map (cons (make-mrk ms me (md-marker) nil) marks) hidden repl)
-           (apply-block-markers (cdr markers) revealed ord-map marks hidden (cons (make-rpl ms me 4 (fn-ordinal-str ord-map lbl)) repl))))))))
+         (let* ((rk (cond ((fx<= mk 3) (fx- mk 1)) ((fx= mk 5) 3) (t 4)))
+                (txt (if (fx= rk 4) (fn-ordinal-str ord-map (nth 3 m)) "")))
+           (apply-block-markers (cdr markers) revealed ord-map marks hidden (cons (make-rpl ms me rk txt) repl))))))))
 
 ;; Drain inline hidden markers into either MARKER marks (if revealed) or hidden list.
 (def- drain-inline-hidden ((ih any) (revealed bool) (marks any) (hidden any)) -> (pair any any)
@@ -2467,9 +2466,8 @@
            (bh0 (nth 1 bm))
            (repl1 (nth 2 bm))
            (in-res (cond
-                     ((or (fx= kind 6) (fx= kind 7) (fx= kind 5) (fx= kind 9))
-                      (list nil nil nil))
-                     ((or (fx= kind 10) (fx= kind 11) (fx= kind 12))
+                     ((or-call (fx= kind) 6 7 5 9) (list nil nil nil))
+                     ((or-call (fx= kind) 10 11 12)
                       (let* ((cr (car (blk-content b)))
                              (fig (segment-figure s (car cr) (cdr cr))))
                         (if (and (not (null fig)) (equal (nth 0 fig) "") (not (nth 2 fig)))
@@ -2536,68 +2534,6 @@
   (let ((n (len s)))
     (if (fx= n 0) 2 (json-str-len-loop s 0 n 2))))
 
-;; Exact byte length of paragraphs JSON array contents.
-(def- len-paragraphs ((blocks any) (off Off) (is-ascii bool) (first bool) (acc i64)) -> i64
-  (if (null blocks)
-    acc
-    (let* ((b (car blocks))
-           (s16 (if is-ascii (blk-rs b) (offsets-to16 off (blk-rs b))))
-           (e16 (if is-ascii (blk-re b) (offsets-to16 off (blk-re b))))
-           (k (blk-kind b))
-           (lv (blk-level b))
-           (dp (blk-depth b))
-           (qd (blk-qdepth b))
-           (add (fx+ (if first 7 8)
-                     (fx+ (u64-dec-len s16)
-                          (fx+ (u64-dec-len e16)
-                               (fx+ (if (fx< k 10) 1 2)
-                                    (fx+ (if (fx< lv 10) 1 (u64-dec-len lv))
-                                         (fx+ (if (fx< dp 10) 1 (u64-dec-len dp))
-                                              (if (fx< qd 10) 1 (u64-dec-len qd))))))))))
-      (len-paragraphs (cdr blocks) off is-ascii nil (fx+ acc add)))))
-
-;; Exact byte length of spans JSON array contents.
-(def- len-spans ((spans any) (off Off) (is-ascii bool) (first bool) (acc i64)) -> i64
-  (if (null spans)
-    acc
-    (let* ((sp (car spans))
-           (s16 (if is-ascii (spn-s sp) (offsets-to16 off (spn-s sp))))
-           (e16 (if is-ascii (spn-e sp) (offsets-to16 off (spn-e sp))))
-           (fl (spn-fl sp))
-           (hr (spn-hr sp))
-           (add (fx+ (if first 5 6)
-                     (fx+ (u64-dec-len s16)
-                          (fx+ (u64-dec-len e16)
-                               (fx+ (if (fx< fl 10) 1 (u64-dec-len fl))
-                                    (if (fx= (len hr) 0) 2 (json-str-len hr))))))))
-      (len-spans (cdr spans) off is-ascii nil (fx+ acc add)))))
-
-;; Exact byte length of merged hidden ranges JSON array contents.
-(def- len-hidden ((hidden any) (off Off) (is-ascii bool) (first bool) (acc i64)) -> i64
-  (if (null hidden)
-    acc
-    (let* ((h (car hidden))
-           (s16 (if is-ascii (car h) (offsets-to16 off (car h))))
-           (e16 (if is-ascii (cdr h) (offsets-to16 off (cdr h))))
-           (add (fx+ (if first 3 4)
-                     (fx+ (u64-dec-len s16) (u64-dec-len e16)))))
-      (len-hidden (cdr hidden) off is-ascii nil (fx+ acc add)))))
-
-;; Exact byte length of replacements JSON array contents.
-(def- len-replaced ((repl any) (off Off) (is-ascii bool) (first bool) (acc i64)) -> i64
-  (if (null repl)
-    acc
-    (let* ((r (car repl))
-           (s16 (if is-ascii (rpl-s r) (offsets-to16 off (rpl-s r))))
-           (e16 (if is-ascii (rpl-e r) (offsets-to16 off (rpl-e r))))
-           (rt (rpl-txt r))
-           (add (fx+ (if first 5 6)
-                     (fx+ (u64-dec-len s16)
-                          (fx+ (u64-dec-len e16)
-                               (fx+ 1
-                                    (if (fx= (len rt) 0) 2 (json-str-len rt))))))))
-      (len-replaced (cdr repl) off is-ascii nil (fx+ acc add)))))
-
 ;; Write raw ASCII string literal lit into !u8-vec buf at pos, returning !u8-vec.
 (def- buf-write-lit-loop ((buf !u8-vec) (pos i64) (lit str) (i i64) (n i64)) -> !u8-vec
   (if (fx>= i n)
@@ -2609,15 +2545,12 @@
   (cond
     ((fx< n 10) (u8-vec-set buf idx (fx+ 48 n)))
     ((fx< n 100)
-     (let* ((o (fxshl n 1))
-            ((b1 !u8-vec) (u8-vec-set buf idx (at tbl (fx+ o 1)))))
-       (u8-vec-set b1 (fx- idx 1) (at tbl o))))
+     (let ((o (fxshl n 1)))
+       (vec-set-seq! u8-vec buf (fx- idx 1) (at tbl o) (at tbl (fx+ o 1)))))
     (t
      (let* ((q (fx/ n 100))
-            (r (fx- n (fx* q 100)))
-            (o (fxshl r 1))
-            ((b1 !u8-vec) (u8-vec-set buf idx (at tbl (fx+ o 1))))
-            ((b2 !u8-vec) (u8-vec-set b1 (fx- idx 1) (at tbl o))))
+            (o (fxshl (fx- n (fx* q 100)) 1))
+            ((b2 !u8-vec) (vec-set-seq! u8-vec buf (fx- idx 1) (at tbl o) (at tbl (fx+ o 1)))))
        (buf-write-uint-back b2 (fx- idx 2) q tbl)))))
 
 ;; Write non-negative integer n of known decimal length dlen into !u8-vec buf at pos.
@@ -2638,25 +2571,12 @@
       (cond
         ((and (fx>= b 35) (not (fx= b 92)))
          (buf-write-jstr-loop (u8-vec-set buf pos b) (fx+ pos 1) s (fx+ i 1) n))
-        ((fx= b 34)
-         (let* (((b1 !u8-vec) (u8-vec-set buf pos 92))
-                ((b2 !u8-vec) (u8-vec-set b1 (fx+ pos 1) 34)))
-           (buf-write-jstr-loop b2 (fx+ pos 2) s (fx+ i 1) n)))
-        ((fx= b 92)
-         (let* (((b1 !u8-vec) (u8-vec-set buf pos 92))
-                ((b2 !u8-vec) (u8-vec-set b1 (fx+ pos 1) 92)))
-           (buf-write-jstr-loop b2 (fx+ pos 2) s (fx+ i 1) n)))
-        ((fx= b 10)
-         (let* (((b1 !u8-vec) (u8-vec-set buf pos 92))
-                ((b2 !u8-vec) (u8-vec-set b1 (fx+ pos 1) 110)))
+        ((or-call (fx= b) 34 92 10)
+         (let (((b2 !u8-vec) (vec-set-seq! u8-vec buf pos 92 (if (fx= b 10) 110 b))))
            (buf-write-jstr-loop b2 (fx+ pos 2) s (fx+ i 1) n)))
         ((fx< b 32)
-         (let* (((b1 !u8-vec) (u8-vec-set buf pos 92))
-                ((b2 !u8-vec) (u8-vec-set b1 (fx+ pos 1) 117))
-                ((b3 !u8-vec) (u8-vec-set b2 (fx+ pos 2) 48))
-                ((b4 !u8-vec) (u8-vec-set b3 (fx+ pos 3) 48))
-                ((b5 !u8-vec) (u8-vec-set b4 (fx+ pos 4) (hex-byte (fxshr b 4))))
-                ((b6 !u8-vec) (u8-vec-set b5 (fx+ pos 5) (hex-byte (fxand b 15)))))
+         (let (((b6 !u8-vec) (vec-set-seq! u8-vec buf pos 92 117 48 48
+                               (hex-byte (fxshr b 4)) (hex-byte (fxand b 15)))))
            (buf-write-jstr-loop b6 (fx+ pos 6) s (fx+ i 1) n)))
         (t (buf-write-jstr-loop (u8-vec-set buf pos b) (fx+ pos 1) s (fx+ i 1) n))))))
 
@@ -2671,144 +2591,28 @@
          (u8-vec-set b2 (fx+ (fx+ pos 1) n) 34)))
       (t (buf-write-jstr-loop b1 (fx+ pos 1) s 0 n)))))
 
-;; Write paragraph entries directly into !u8-vec buf.
-(def- buf-write-paragraphs ((blocks any) (off Off) (is-ascii bool) (first bool) (pos i64) (buf !u8-vec) (tbl str)) -> !u8-vec
-  (if (null blocks)
-    buf
-    (let* ((b (car blocks))
-           (s16 (if is-ascii (blk-rs b) (offsets-to16 off (blk-rs b))))
-           (e16 (if is-ascii (blk-re b) (offsets-to16 off (blk-re b))))
-           (k (blk-kind b))
-           (lv (blk-level b))
-           (dp (blk-depth b))
-           (qd (blk-qdepth b))
-           (ds (u64-dec-len s16))
-           (de (u64-dec-len e16))
-           (dk (if (fx< k 10) 1 2))
-           (dlv (if (fx< lv 10) 1 (u64-dec-len lv)))
-           (ddp (if (fx< dp 10) 1 (u64-dec-len dp)))
-           (dqd (if (fx< qd 10) 1 (u64-dec-len qd)))
-           ((b0 !u8-vec) (if first buf (u8-vec-set buf pos 44)))
-           (p0 (if first pos (fx+ pos 1)))
-           ((b1 !u8-vec) (u8-vec-set b0 p0 91))
-           (p1 (fx+ p0 1))
-           ((b2 !u8-vec) (buf-write-uint b1 p1 s16 ds tbl))
-           (p2 (fx+ p1 ds))
-           ((b3 !u8-vec) (u8-vec-set b2 p2 44))
-           (p3 (fx+ p2 1))
-           ((b4 !u8-vec) (buf-write-uint b3 p3 e16 de tbl))
-           (p4 (fx+ p3 de))
-           ((b5 !u8-vec) (u8-vec-set b4 p4 44))
-           (p5 (fx+ p4 1))
-           ((b6 !u8-vec) (if (fx= dk 1) (u8-vec-set b5 p5 (fx+ 48 k)) (buf-write-uint b5 p5 k dk tbl)))
-           (p6 (fx+ p5 dk))
-           ((b7 !u8-vec) (u8-vec-set b6 p6 44))
-           (p7 (fx+ p6 1))
-           ((b8 !u8-vec) (if (fx= dlv 1) (u8-vec-set b7 p7 (fx+ 48 lv)) (buf-write-uint b7 p7 lv dlv tbl)))
-           (p8 (fx+ p7 dlv))
-           ((b9 !u8-vec) (u8-vec-set b8 p8 44))
-           (p9 (fx+ p8 1))
-           ((b10 !u8-vec) (if (fx= ddp 1) (u8-vec-set b9 p9 (fx+ 48 dp)) (buf-write-uint b9 p9 dp ddp tbl)))
-           (p10 (fx+ p9 ddp))
-           ((b11 !u8-vec) (u8-vec-set b10 p10 44))
-           (p11 (fx+ p10 1))
-           ((b12 !u8-vec) (if (fx= dqd 1) (u8-vec-set b11 p11 (fx+ 48 qd)) (buf-write-uint b11 p11 qd dqd tbl)))
-           (p12 (fx+ p11 dqd))
-           ((b13 !u8-vec) (u8-vec-set b12 p12 93)))
-      (buf-write-paragraphs (cdr blocks) off is-ascii nil (fx+ p12 1) b13 tbl))))
-
-;; Write span entries directly into !u8-vec buf.
-(def- buf-write-spans ((spans any) (off Off) (is-ascii bool) (first bool) (pos i64) (buf !u8-vec) (tbl str)) -> !u8-vec
-  (if (null spans)
-    buf
-    (let* ((sp (car spans))
-           (s16 (if is-ascii (spn-s sp) (offsets-to16 off (spn-s sp))))
-           (e16 (if is-ascii (spn-e sp) (offsets-to16 off (spn-e sp))))
-           (fl (spn-fl sp))
-           (hr (spn-hr sp))
-           (ds (u64-dec-len s16))
-           (de (u64-dec-len e16))
-           (dfl (if (fx< fl 10) 1 (u64-dec-len fl)))
-           (hr-empty (fx= (len hr) 0))
-           (dhr (if hr-empty 2 (json-str-len hr)))
-           ((b0 !u8-vec) (if first buf (u8-vec-set buf pos 44)))
-           (p0 (if first pos (fx+ pos 1)))
-           ((b1 !u8-vec) (u8-vec-set b0 p0 91))
-           (p1 (fx+ p0 1))
-           ((b2 !u8-vec) (buf-write-uint b1 p1 s16 ds tbl))
-           (p2 (fx+ p1 ds))
-           ((b3 !u8-vec) (u8-vec-set b2 p2 44))
-           (p3 (fx+ p2 1))
-           ((b4 !u8-vec) (buf-write-uint b3 p3 e16 de tbl))
-           (p4 (fx+ p3 de))
-           ((b5 !u8-vec) (u8-vec-set b4 p4 44))
-           (p5 (fx+ p4 1))
-           ((b6 !u8-vec) (if (fx= dfl 1) (u8-vec-set b5 p5 (fx+ 48 fl)) (buf-write-uint b5 p5 fl dfl tbl)))
-           (p6 (fx+ p5 dfl))
-           ((b7 !u8-vec) (u8-vec-set b6 p6 44))
-           (p7 (fx+ p6 1))
-           ((b8 !u8-vec) (if hr-empty
-                           (let (((bx !u8-vec) (u8-vec-set b7 p7 34)))
-                             (u8-vec-set bx (fx+ p7 1) 34))
-                           (buf-write-jstr b7 p7 hr dhr)))
-           (p8 (fx+ p7 dhr))
-           ((b9 !u8-vec) (u8-vec-set b8 p8 93)))
-      (buf-write-spans (cdr spans) off is-ascii nil (fx+ p8 1) b9 tbl))))
-
-;; Write merged hidden range entries directly into !u8-vec buf.
-(def- buf-write-hidden ((hidden any) (off Off) (is-ascii bool) (first bool) (pos i64) (buf !u8-vec) (tbl str)) -> !u8-vec
-  (if (null hidden)
-    buf
-    (let* ((h (car hidden))
-           (s16 (if is-ascii (car h) (offsets-to16 off (car h))))
-           (e16 (if is-ascii (cdr h) (offsets-to16 off (cdr h))))
-           (ds (u64-dec-len s16))
-           (de (u64-dec-len e16))
-           ((b0 !u8-vec) (if first buf (u8-vec-set buf pos 44)))
-           (p0 (if first pos (fx+ pos 1)))
-           ((b1 !u8-vec) (u8-vec-set b0 p0 91))
-           (p1 (fx+ p0 1))
-           ((b2 !u8-vec) (buf-write-uint b1 p1 s16 ds tbl))
-           (p2 (fx+ p1 ds))
-           ((b3 !u8-vec) (u8-vec-set b2 p2 44))
-           (p3 (fx+ p2 1))
-           ((b4 !u8-vec) (buf-write-uint b3 p3 e16 de tbl))
-           (p4 (fx+ p3 de))
-           ((b5 !u8-vec) (u8-vec-set b4 p4 93)))
-      (buf-write-hidden (cdr hidden) off is-ascii nil (fx+ p4 1) b5 tbl))))
-
-;; Write replacement entries directly into !u8-vec buf.
-(def- buf-write-replaced ((repl any) (off Off) (is-ascii bool) (first bool) (pos i64) (buf !u8-vec) (tbl str)) -> !u8-vec
-  (if (null repl)
-    buf
-    (let* ((r (car repl))
-           (s16 (if is-ascii (rpl-s r) (offsets-to16 off (rpl-s r))))
-           (e16 (if is-ascii (rpl-e r) (offsets-to16 off (rpl-e r))))
-           (rk (rpl-kind r))
-           (rt (rpl-txt r))
-           (ds (u64-dec-len s16))
-           (de (u64-dec-len e16))
-           (drt (if (fx= (len rt) 0) 2 (json-str-len rt)))
-           ((b0 !u8-vec) (if first buf (u8-vec-set buf pos 44)))
-           (p0 (if first pos (fx+ pos 1)))
-           ((b1 !u8-vec) (u8-vec-set b0 p0 91))
-           (p1 (fx+ p0 1))
-           ((b2 !u8-vec) (buf-write-uint b1 p1 s16 ds tbl))
-           (p2 (fx+ p1 ds))
-           ((b3 !u8-vec) (u8-vec-set b2 p2 44))
-           (p3 (fx+ p2 1))
-           ((b4 !u8-vec) (buf-write-uint b3 p3 e16 de tbl))
-           (p4 (fx+ p3 de))
-           ((b5 !u8-vec) (u8-vec-set b4 p4 44))
-           (p5 (fx+ p4 1))
-           ((b6 !u8-vec) (u8-vec-set b5 p5 (fx+ 48 rk)))
-           (p6 (fx+ p5 1))
-           ((b7 !u8-vec) (u8-vec-set b6 p6 44))
-           (p7 (fx+ p6 1))
-           ((b8 !u8-vec) (buf-write-jstr b7 p7 rt drt))
-           (p8 (fx+ p7 drt))
-           ((b9 !u8-vec) (u8-vec-set b8 p8 93)))
-      (buf-write-replaced (cdr repl) off is-ascii nil (fx+ p8 1) b9 tbl))))
+;; Wire JSON schema generating len-*, buf-write-*, and exact-sized encode-wire-json.
+(def-json-tuple-codecs encode-wire-json
+  ("p" paragraphs
+    (u16 blk-rs)
+    (u16 blk-re)
+    (u8-2 blk-kind)
+    (u8 blk-level)
+    (u8 blk-depth)
+    (u8 blk-qdepth))
+  ("s" spans
+    (u16 spn-s)
+    (u16 spn-e)
+    (u8 spn-fl)
+    (jstr spn-hr))
+  ("h" hidden
+    (u16 car)
+    (u16 cdr))
+  ("r" replaced
+    (u16 rpl-s)
+    (u16 rpl-e)
+    (digit rpl-kind)
+    (jstr rpl-txt)))
 
 ;; Largest accepted source in bytes (256 MiB, the rt_ffi_read_str cap): keeps every offset below 2^28, so the
 ;; 30-bit packed sort keys (flatten events, hidden ranges) provably fit in a 61-bit fixnum.
@@ -2877,30 +2681,8 @@
          (res (analyze-blocks-loop source blocks is-ascii has-reveal (car rev8) (cdr rev8) ord-map nil nil nil))
          (spans (nth 0 res))
          (hidden (nth 1 res))
-         (replaced (stable-sort (nth 2 res) repl-le-p))
-         (l0 6)
-         (l1 (len-paragraphs blocks off is-ascii t l0))
-         (l2 (fx+ l1 7))
-         (l3 (len-spans spans off is-ascii t l2))
-         (l4 (fx+ l3 7))
-         (l5 (len-hidden hidden off is-ascii t l4))
-         (l6 (fx+ l5 7))
-         (l7 (len-replaced replaced off is-ascii t l6))
-         (exact-len (fx+ l7 2)))
-    (if (and (fx>= max-cap 0) (fx< max-cap exact-len))
-      (cons exact-len nil)
-      (let* ((tbl (dec-pair-tbl))
-             ((b0 !u8-vec) (u8-vec-make exact-len 0))
-             ((b1 !u8-vec) (buf-write-lit-loop b0 0 "{\"p\":[" 0 6))
-             ((b2 !u8-vec) (buf-write-paragraphs blocks off is-ascii t l0 b1 tbl))
-             ((b3 !u8-vec) (buf-write-lit-loop b2 l1 "],\"s\":[" 0 7))
-             ((b4 !u8-vec) (buf-write-spans spans off is-ascii t l2 b3 tbl))
-             ((b5 !u8-vec) (buf-write-lit-loop b4 l3 "],\"h\":[" 0 7))
-             ((b6 !u8-vec) (buf-write-hidden hidden off is-ascii t l4 b5 tbl))
-             ((b7 !u8-vec) (buf-write-lit-loop b6 l5 "],\"r\":[" 0 7))
-             ((b8 !u8-vec) (buf-write-replaced replaced off is-ascii t l6 b7 tbl))
-             (bf (buf-write-lit-loop b8 l7 "]}" 0 2)))
-        (cons exact-len bf)))))
+         (replaced (stable-sort (nth 2 res) repl-le-p)))
+    (encode-wire-json blocks spans hidden replaced off is-ascii max-cap)))
 
 ;; Convert u8-vec to string via byte chunks for exact-md-style-json callers.
 (def- u8-vec-to-str-loop ((v u8-vec) (i i64) (n i64) (acc any)) -> any
