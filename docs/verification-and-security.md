@@ -807,7 +807,7 @@ a pin. Other changes to the layout of a Lean model may.
 ### Complete Lean 4 Verification Inventory
 
 Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`),
-**456** Lean 4 proof files prove **17,392 public / 24,764 total deduplicated theorems** with
+**456** Lean 4 proof files prove **17,412 public / 24,784 total deduplicated theorems** with
 **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in
 [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private
 helpers).
@@ -940,8 +940,8 @@ the approved recovery process.
 - **ACR Green-Actor Runtime:**
   - **Directory / Files:** [`bench/verify/acr/`](../bench/verify/acr/) (16 generated and proof modules for decision rules of 8 protocols, extracted from `lib/acr_*.aln` and checked by [`check-acr-extraction.aln`](../bench/verify/app_bind/check-acr-extraction.aln) with 89 production faults and an alarm for edits of the live callers, and 19 hand-written models that do not detect regressions in shipped code: `A64PreemptSafe`, `AcrProtocols`, `AdaptiveNurseryEpollH3Safety`, `ChaseLevDequeSafety`, `CrdtSec`, `DirectHandoff`, `DirtyIoOffloadSafety`, `GcSemiSpaceSafety`, `LifecycleWave2Safety`, `PreemptSafe`, `QuicH2Safety`, `RaftSafety`, `RaftWalMembershipSafety`, `SessionSafety`, `SlabDetachment`, `TemplateDeltaLaneSafety`, `TreeShakePoolSafety`, `UringPbufSafety`, `UringSendZcSafety`)
   - **Files:** 35
-  - **Public Theorems:** 1,902 (1,774 over hand-written models, 86 claims over extracted code, 42 generated bridges)
-  - **Total Theorems:** 2,374
+  - **Public Theorems:** 1,922 (1,794 over hand-written models, 86 claims over extracted code, 42 generated bridges)
+  - **Total Theorems:** 2,394
   - **Make Target / Notes:** `make verify-acr` (also run by `make verify`; atomic-step SC transition models including [`ChaseLevDequeSafety.lean`](../bench/verify/acr/ChaseLevDequeSafety.lean) with hardware x86-64/AArch64 barriers verified separately via `objdump`)
 - **Cryptography & TLS/ASN.1:**
   - **Directory / Files:** [`bench/verify/crypto/`](../bench/verify/crypto/) (`AesCt*`, `Asn1Der*`, `ChaChaGhash*`, `Ed25519Proofs`, `Field25519*`, `MlDsa*`, `MlKem*`, `Noise*`, `P256*`, `Poly1305*`, `QuicKeyUpdate*`, `Scalar25519*`, `SlhDsa*`, `TlsQuicKeySchedule*`, `TlsSansIo*`)
@@ -4425,8 +4425,8 @@ the approved recovery process.
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
   - **Files:** **456**
-  - **Public Theorems:** **17,392**
-  - **Total Theorems:** **24,764**
+  - **Public Theorems:** **17,412**
+  - **Total Theorems:** **24,784**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**
