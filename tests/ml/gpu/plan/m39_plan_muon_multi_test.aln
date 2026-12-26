@@ -1610,12 +1610,10 @@
 ;; Gate 5: CPU compiled-plan parity (bitwise vs emulation, tolerance vs exact f64) and invalid-arg rejection
 ;; ---------------------------------------------------------------------------
 
-;; Locates the alien-ml-rt daemon.
+;; Locates the alien-ml-rt daemon via env override or rt/rt-build-daemon.
 (def- find-rt-bin () -> str (!io !fs !fs-ro !exec !net !try)
   (let ((eb (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
-    (cond ((fx> (len eb) 0) eb)
-          ((sh/exec-p "ext/ml/build/alien-ml-rt") "ext/ml/build/alien-ml-rt")
-          (t (error "alien-ml-rt binary not found")))))
+    (if (fx> (len eb) 0) eb (str (ok! "rt-build-daemon" (rt/rt-build-daemon "." nil))))))
 
 ;; Uploads v as f32 (or bf16 when bf) and returns the handle.
 (def- up! ((sess rt/RtSession) (v f64-vec) (bf bool)) -> i64 (!io !fs !fs-ro !exec !net !try)

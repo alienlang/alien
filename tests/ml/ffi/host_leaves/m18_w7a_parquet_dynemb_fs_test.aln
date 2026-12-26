@@ -829,17 +829,20 @@
          (chk! (cat "DynEmb FREE reply: " (str rdf))
                (and (eq (car rdf) 'ok) (s/starts-with (s/trim (str (cdr rdf))) "OK "))))))
 
+;; Resolves live CPU daemon binary via ALIEN_ML_RT_BIN or verified rt/rt-build-daemon cache.
+(def- resolve-rt-bin! () -> (pair sym any) (!fs !fs-ro !exec)
+  (let ((eb (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
+    (if (and (fx> (len eb) 0) (sh/exec-p eb))
+      (cons 'ok eb)
+      (rt/rt-build-daemon "." nil))))
+
 ;; Runs live daemon E2E: Pure-Alien Parquet V1 Snappy+CRC32 (raw/mod/murmur32/CSR), checked-in Parquet & Arrow, and DynEmb.
-;; Verifies ext/ml/build/alien-ml-rt is at least as new as all Wave 7A source files so stale binaries cannot mask regressions.
 (def- verify-live-daemon-e2e! ((tmp str)) -> bool (!io !fs !fs-ro !exec !net !try)
-  (let ((rt-bin "ext/ml/build/alien-ml-rt"))
-    (cond
-      ((not (sh/file-p rt-bin))
-       (progn (print "[SKIP] Live daemon E2E: ext/ml/build/alien-ml-rt not built yet") t))
-      ((artifact-stale-p rt-bin)
-       (chk! "Live daemon ext/ml/build/alien-ml-rt is older than Wave 7A source files (rebuild required)" nil))
-      (t
-       (let* ((pq-path (sh/path-join tmp "w7a_pure.parquet"))
+  (let ((br (resolve-rt-bin!)))
+    (if (not (eq (car br) 'ok))
+      (chk! (cat "Live daemon build failed: " (str br)) nil)
+      (let* ((rt-bin (str (cdr br)))
+             (pq-path (sh/path-join tmp "w7a_pure.parquet"))
              (_wp (write-file pq-path (build-pure-aln-parquet-v1)))
              (sr (rt/rt-start rt-bin "cpu"))
              (s (if (eq (car sr) 'ok) (cdr sr) nil)))
@@ -913,7 +916,7 @@
                      (chk! (cat "Checked-in Arrow Stream E2E: " (str ra2r)) (and (eq (car ra2r) 'ok) (s/starts-with (s/trim (str (cdr ra2r))) "OK ")))
                      de-ok)
               (progn (print "[PASS] Live daemon E2E: Pure-Alien Parquet V1 Snappy+CRC32(raw/mod/murmur32/CSR), V2+Dict, Arrow File+Stream, DynEmb LFU+BWD") t)
-              nil))))))))
+              nil)))))))
 
 ;; CLI entrypoint: runs all 5 Wave 7A verification gates and prints M18_W7A_PARQUET_DYNEMB_FS_OK.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !net !try)

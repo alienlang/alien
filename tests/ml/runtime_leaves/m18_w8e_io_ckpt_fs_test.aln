@@ -1264,9 +1264,17 @@
       (print "[PASS] Gate 3: 37/37 C-ABI parity + valid-selector boundary probes + 6,000-iter hostile fuzz + deferred mock-CUDA passed Clang trap-UBSan"))
     t))
 
+;; Resolves live CPU daemon binary via ALIEN_ML_RT_BIN or verified rt/rt-build-daemon cache.
+(def- resolve-rt-bin! () -> str (!io !fs !fs-ro !exec)
+  (let ((eb (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
+    (if (and (fx> (len eb) 0) (sh/exec-p eb))
+      eb
+      (str (unwrap-ok! "rt-build-daemon" (rt/rt-build-daemon "." nil))))))
+
 ;; Gate 4: live --backend cpu daemon verification of Safetensors + Bulk-IO + Async-Ckpt roundtrips.
 (def- run-gate4-live-cpu-daemon! ((tmp str)) -> bool (!io !fs !fs-ro !net !exec !try)
-  (let* ((sr (rt/rt-start "ext/ml/build/alien-ml-rt" "cpu"))
+  (let* ((rt-bin (resolve-rt-bin!))
+         (sr (rt/rt-start rt-bin "cpu"))
          (sess (unwrap-ok! "rt-start cpu" sr))
          (tr (xa-try (lambda () -> bool
                        (let* ((fv1 (f32-vec-from-list (list 1.5 -2.25 3.75 4.0)))

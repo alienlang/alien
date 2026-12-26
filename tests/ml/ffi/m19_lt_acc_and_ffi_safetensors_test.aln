@@ -102,15 +102,14 @@
 (def- require-cuda-p () -> bool !ffi
   (equal (env-str "ALIEN_ML_REQUIRE_CUDA") "1"))
 
-;; Resolves the alien-ml-rt daemon binary path, building into tmp if needed.
-(def- resolve-rt-bin! ((tmp str)) -> str (!ffi !fs !fs-ro !exec)
+;; Resolves the alien-ml-rt daemon binary path via env override or rt/rt-build-daemon.
+(def- resolve-rt-bin! () -> str (!ffi !fs !fs-ro !exec)
   (let* ((e1 (env-str "ALIEN_ML_RT_BIN"))
          (e2 (env-str "ALIEN_ML_RT")))
     (cond
       ((and (fx> (len e1) 0) (sh/exec-p e1)) e1)
       ((and (fx> (len e2) 0) (sh/exec-p e2)) e2)
-      ((sh/exec-p "ext/ml/build/alien-ml-rt") "ext/ml/build/alien-ml-rt")
-      (t (ok! "build daemon" (rt/rt-build-daemon (sh/path-join tmp "alien-ml-rt") nil))))))
+      (t (ok! "build daemon" (rt/rt-build-daemon "." nil))))))
 
 ;; Encodes a single F32 [2,3] tensor into a valid safetensors binary blob.
 (def- make-min-safetensors ((raw-w str)) -> str
@@ -233,7 +232,7 @@
   (sh/with-temp-dir
     "m19_daemon_lt_acc"
     (lambda (tmp)
-      (let* ((rt-bin (make-rt-launcher! tmp (resolve-rt-bin! tmp)))
+      (let* ((rt-bin (make-rt-launcher! tmp (resolve-rt-bin!)))
              (_pg (test-daemon-pathguard-same-leaf! rt-bin))
              ;; 1. CPU daemon: wrapper epilogue validation and clean ERR_UNSUPPORTED on CPU.
              (cpu (ok! "start cpu daemon" (rt/rt-start rt-bin "cpu")))

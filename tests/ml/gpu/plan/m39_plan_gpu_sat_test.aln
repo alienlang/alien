@@ -60,10 +60,10 @@
 (def- err! ((msg str) (r any)) -> bool
   (if (and (pairp r) (eq (car r) 'err)) t (error (cat "EXPECT_ERR_FAIL: " msg " -> " (format-sexp r)))))
 
-;; Resolves the alien-ml-rt daemon binary path.
-(def- resolve-rt-bin () -> str (!fs-ro !exec !try)
+;; Resolves the alien-ml-rt daemon binary path via env override or rt/rt-build-daemon.
+(def- resolve-rt-bin () -> str (!fs !fs-ro !exec !try)
   (let ((b1 (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
-    (if (fx> (len b1) 0) b1 "ext/ml/build/alien-ml-rt")))
+    (if (fx> (len b1) 0) b1 (str (ok! "rt-build-daemon" (rt/rt-build-daemon "." nil))))))
 
 ;; Rounds f64 to IEEE-754 f32.
 (def- r32 ((x f64)) -> f64

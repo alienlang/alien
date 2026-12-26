@@ -1219,12 +1219,11 @@
   (let ((raw (read-file "/proc/self/cmdline")))
     (split-nul raw 0 0 (len raw) nil)))
 
-;; Resolves an existing alien-ml-rt binary (avoiding a 2-minute C rebuild when already present), building only if absent.
+;; Resolves the alien-ml-rt daemon binary via env override or verified rt/rt-build-daemon cache.
 (def- resolve-rt-bin! () -> str (!io !fs !fs-ro !exec !try)
   (let* ((e1 (sh/getenv-or "ALIEN_ML_RT_BIN" ""))
-         (e2 (if (fx> (len e1) 0) e1 (sh/getenv-or "ALIEN_ML_RT" "")))
-         (cand (if (fx> (len e2) 0) e2 "ext/ml/build/alien-ml-rt")))
-    (if (sh/exec-p cand) cand (assert-ok "rt-build-daemon" (rt/rt-build-daemon "." nil)))))
+         (e2 (if (fx> (len e1) 0) e1 (sh/getenv-or "ALIEN_ML_RT" ""))))
+    (if (and (fx> (len e2) 0) (sh/exec-p e2)) e2 (assert-ok "rt-build-daemon" (rt/rt-build-daemon "." nil)))))
 
 ;; Unit-checks ln-bf16-fwd-match positive (biased & unbiased at cols == 64) and all 6 negative cases,
 ;; plus fz-env-flag-on-p default-on and opt-out spellings.

@@ -8,46 +8,2557 @@
 ;;; ext/ml source, the build mode and the host ISA. That cache's binary, ext/ml/build/alien-ml-rt-native, is only verified
 ;;; when rt-build-daemon hands it out: seven tests that opened it directly ran a daemon left over from older ext/ml
 ;;; sources after any edit (and m12_opt3_bf16_recsys_test failed outright when it was absent), so naming it counts too.
-;;; So does naming ext/ml/build/alien-ml-rt, the packed binary that only make ml-runtime builds.
-;;; GPU and CUDA tests (gpu_*.aln, *_cuda_*.aln) run on a CUDA host with a daemon built for it and are out of scope.
+;;; So does naming ext/ml/build/alien-ml-rt, the packed binary that only make ml-runtime builds, in tests that launch a
+;;; daemon instead of auditing that packed ELF artifact itself. Only a closed, explicit exact-filename allowlist of
+;;; verified packed-artifact auditors (12 audit-only ELF/Mach-O leaf suites, plus 2 build-and-test suites
+;;; m15_ptx_diet_test.aln and daemon_flags_test.aln verified to unconditionally invoke `make ... ml-runtime` before
+;;; launching) may name ext/ml/build/alien-ml-rt. Allowlisted files undergo escape-decoded, POSIX-path-normalized,
+;;; lexically scoped, interprocedural S-expression taint and string-summary analysis so binding a packed path or
+;;; path-prefix fragment to a variable, helper, or wrapper parameter and launching it across lines or forms is
+;;; rejected fail-closed. Live GPU/CUDA driver tests (gpu_*.aln, non-_fs_test *_cuda_*.aln) run on a CUDA host and are
+;;; out of scope; all *_cuda_*_fs_test.aln leaf suites (including m18_w8b_cuda_core_fs_test.aln) ARE covered.
 ;;;
 ;;; Run from repo root: build/alien -O1 --lib-dir lib --file tests/ml/core/m12_rt_daemon_freshness_test.aln --run main
 
 (import str :as s)
 
-;; Quoted daemon paths that no build step refreshes or verifies when a test opens them itself (the
-;; rt-build-daemon cache binaries included: only rt-build-daemon checks them against the sources).
-(def- stale-paths () -> (list str)
-  (list (cat (bytes-byte 34) "build/alien_ml_rt" (bytes-byte 34))
-        (cat (bytes-byte 34) "./build/alien_ml_rt" (bytes-byte 34))
-        (cat (bytes-byte 34) "build/alien-ml-rt" (bytes-byte 34))
-        (cat (bytes-byte 34) "./build/alien-ml-rt" (bytes-byte 34))
-        (cat (bytes-byte 34) "ext/ml/build/alien-ml-rt" (bytes-byte 34))
-        (cat (bytes-byte 34) "./ext/ml/build/alien-ml-rt" (bytes-byte 34))
-        (cat (bytes-byte 34) "ext/ml/build/alien-ml-rt-native" (bytes-byte 34))
-        (cat (bytes-byte 34) "./ext/ml/build/alien-ml-rt-native" (bytes-byte 34))
-        (cat (bytes-byte 34) "ext/ml/build/alien-ml-rt-asan" (bytes-byte 34))
-        (cat (bytes-byte 34) "./ext/ml/build/alien-ml-rt-asan" (bytes-byte 34))))
+;; Raw unquoted stale daemon paths forbidden in EVERY covered ML test.
+(def- always-stale-raw () -> (list str)
+  (list "build/alien_ml_rt"
+        "./build/alien_ml_rt"
+        "build/alien-ml-rt"
+        "./build/alien-ml-rt"
+        "ext/ml/build/alien-ml-rt-native"
+        "./ext/ml/build/alien-ml-rt-native"
+        "ext/ml/build/alien-ml-rt-asan"
+        "./ext/ml/build/alien-ml-rt-asan"))
+
+;; Wraps each string in xs with ASCII double quotes.
+(def- quote-all ((xs (list str))) -> (list str)
+  (if (null xs)
+    nil
+    (let ((q (bytes-byte 34)))
+      (cons (cat q (car xs) q) (quote-all (cdr xs))))))
+
+;; Quoted daemon paths forbidden in EVERY covered ML test (unverified build/ paths and private rt-build-daemon caches).
+(def- always-stale-paths () -> (list str)
+  (quote-all (always-stale-raw)))
+
+;; Quoted make ml-runtime packed binary paths forbidden in daemon-running tests.
+(def- packed-rt-paths () -> (list str)
+  (let ((q (bytes-byte 34)))
+    (list (cat q "ext/ml/build/alien-ml-rt" q)
+          (cat q "./ext/ml/build/alien-ml-rt" q)
+          (cat "/ext/ml/build/alien-ml-rt" q))))
+
+;; Env-override assignments pointing directly at the packed make ml-runtime binary (forbidden in EVERY covered test).
+(def- packed-env-overrides () -> (list str)
+  (list "ALIEN_ML_RT_BIN=ext/ml/build/alien-ml-rt"
+        "ALIEN_ML_RT_BIN=./ext/ml/build/alien-ml-rt"
+        "ALIEN_ML_RT=ext/ml/build/alien-ml-rt"
+        "ALIEN_ML_RT=./ext/ml/build/alien-ml-rt"))
+
+;; Launch/override markers forbidden on any line that also names a packed binary path, even inside allowlisted auditors.
+(def- daemon-launch-markers () -> (list str)
+  (let ((q (bytes-byte 34)))
+    (list "rt-start"
+          "ALIEN_ML_RT_BIN"
+          (cat q "ALIEN_ML_RT" q)
+          "ALIEN_ML_RT="
+          "--rt-bin"
+          "proc-spawn"
+          "exec-cmd"
+          "sys-exec"
+          "exec-env"
+          "exec-in-dir"
+          "exec-timeout"
+          "exec-timed"
+          "exec-timed-rss"
+          "exec-ulimit-v"
+          "run-parallel")))
 
 ;; True when some needle occurs in line.
 (def- has-any-p ((line str) (needles (list str))) -> bool
   (and (not (null needles)) (or (s/contains line (car needles)) (has-any-p line (cdr needles)))))
 
-;; True for a code line naming a stale daemon path; ;-comment lines are documentation, not resolution.
-(def- offending-line-p ((line str)) -> bool
+;; Closed exact-filename allowlist of pure ELF/Mach-O audit-only leaf suites (NEVER allowed to launch packed binary).
+(def- packed-elf-auditors () -> (list str)
+  (list "m18_c1_metal_fill_rand_fs_test.aln"
+        "m18_c7c_vulkan_ops_fs_test.aln"
+        "m18_c7d_dw_stream_hsoc_fs_test.aln"
+        "m18_w6_rt_plan_fs_test.aln"
+        "m18_w7b_hybrid_tbe_hstu_fs_test.aln"
+        "m18_w7c_cpu_pr1_fs_test.aln"
+        "m18_w8d_nccl_tp_ep_fs_test.aln"
+        "m18_w8f_shampoo_pretrain_fs_test.aln"
+        "m18_w9a_cpu_bf16_fs_test.aln"
+        "m18_w9b_cuda_kv_fs_test.aln"
+        "m18_w9c_cuda_recsys_fast_fs_test.aln"
+        "m18_w9d_dist_llm_fs_test.aln"))
+
+;; Closed exact-filename allowlist of packed-runtime suites that explicitly rebuild `make ... ml-runtime` before testing.
+(def- packed-build-auditors () -> (list str)
+  (list "daemon_flags_test.aln"
+        "m15_ptx_diet_test.aln"))
+
+;; True iff name is a pure ELF/Mach-O audit-only packed-artifact auditor.
+(def- packed-elf-auditor-p ((name str)) -> bool
+  (not (null (member name (packed-elf-auditors)))))
+
+;; True iff name is a packed-runtime build-and-test auditor.
+(def- packed-build-auditor-p ((name str)) -> bool
+  (not (null (member name (packed-build-auditors)))))
+
+;; True iff name is in either closed allowlist of packed-artifact auditors.
+(def- packed-artifact-auditor-p ((name str)) -> bool
+  (or (packed-elf-auditor-p name) (packed-build-auditor-p name)))
+
+;; ---------------------------------------------------------------------------
+;; POSIX path normalization & string escape decoding
+;; ---------------------------------------------------------------------------
+
+;; Collapses empty, ".", and ".." path segments into canonical POSIX form.
+(def- norm-path-segs ((segs (list str)) (abs-p bool) (stk (list str))) -> (list str)
+  (if (null segs)
+    (reverse stk)
+    (let ((seg (car segs)))
+      (cond
+        ((or (equal seg "") (equal seg "."))
+         (norm-path-segs (cdr segs) abs-p stk))
+        ((equal seg "..")
+         (cond
+           ((and (not (null stk)) (not (equal (car stk) "..")) (not (equal (car stk) "<dyn>")))
+            (norm-path-segs (cdr segs) abs-p (cdr stk)))
+           (abs-p (norm-path-segs (cdr segs) abs-p stk))
+           (t (norm-path-segs (cdr segs) abs-p (cons ".." stk)))))
+        (t (norm-path-segs (cdr segs) abs-p (cons seg stk)))))))
+
+;; Normalizes POSIX path segments (// -> /, /./ -> /, leading ./, and /foo/../ collapse).
+(def- normalize-posix-path ((p str)) -> str
+  (if (fx< (string-find p "/" 0) 0)
+    p
+    (let* ((abs-p (s/starts-with p "/"))
+           (joined (string-join (norm-path-segs (s/split-char p 47) abs-p nil) "/")))
+      (if abs-p (cat "/" joined) joined))))
+
+;; True when a decoded string literal names an always-stale daemon path after POSIX normalization.
+(def- always-stale-path-p ((txt str)) -> bool
+  (let ((np (normalize-posix-path txt)))
+    (or (equal np "build/alien_ml_rt")
+        (equal np "build/alien-ml-rt")
+        (equal np "ext/ml/build/alien-ml-rt-native")
+        (s/ends-with np "/ext/ml/build/alien-ml-rt-native")
+        (equal np "ext/ml/build/alien-ml-rt-asan")
+        (s/ends-with np "/ext/ml/build/alien-ml-rt-asan")
+        (and (s/ends-with np "/build/alien_ml_rt")
+             (not (s/ends-with np "ext/ml/build/alien_ml_rt")))
+        (and (s/ends-with np "/build/alien-ml-rt")
+             (not (s/ends-with np "ext/ml/build/alien-ml-rt"))))))
+
+;; True when a decoded string literal names the make ml-runtime packed binary after POSIX normalization.
+(def- packed-rt-path-p ((txt str)) -> bool
+  (let ((np (normalize-posix-path txt)))
+    (or (equal np "ext/ml/build/alien-ml-rt")
+        (s/ends-with np "/ext/ml/build/alien-ml-rt"))))
+
+;; Scans until whitespace, quote, semicolon, or end of string.
+(def- scan-env-token-end ((s str) (i i64) (n i64)) -> i64
+  (if (fx>= i n)
+    n
+    (let ((ch (byte s i)))
+      (if (or (ws-byte-p ch) (fx= ch 34) (fx= ch 39) (fx= ch 59))
+        i
+        (scan-env-token-end s (fx+ i 1) n)))))
+
+;; True when txt contains `<key><path>` targeting a packed or always-stale daemon path after POSIX normalization.
+(def- env-assign-targets-path-p ((txt str) (key str) (pos i64)) -> bool
+  (let ((idx (string-find txt key pos)))
+    (if (fx< idx 0)
+      nil
+      (let* ((vs (fx+ idx (len key)))
+             (ve (scan-env-token-end txt vs (len txt)))
+             (val (sub txt vs ve)))
+        (or (packed-rt-path-p val)
+            (always-stale-path-p val)
+            (env-assign-targets-path-p txt key vs))))))
+
+;; True when a decoded string literal names an always-stale daemon path.
+(def- always-stale-str-p ((txt str)) -> bool
+  (always-stale-path-p txt))
+
+;; True when a decoded string literal embeds a packed or stale env-override assignment.
+(def- packed-env-str-p ((txt str)) -> bool
+  (or (has-any-p txt (packed-env-overrides))
+      (env-assign-targets-path-p txt "ALIEN_ML_RT_BIN=" 0)
+      (env-assign-targets-path-p txt "ALIEN_ML_RT=" 0)))
+
+;; True when a decoded string literal names the make ml-runtime packed binary or a packed env-override assignment.
+(def- packed-rt-str-p ((txt str)) -> bool
+  (or (packed-rt-path-p txt) (packed-env-str-p txt)))
+
+;; True when a decoded string literal names a packed/stale directory prefix after POSIX normalization.
+(def- packed-dir-prefix-p ((txt str)) -> bool
+  (let ((np (normalize-posix-path txt)))
+    (or (equal np "ext/ml/build")
+        (s/ends-with np "/ext/ml/build")
+        (equal np "ext/ml")
+        (s/ends-with np "/ext/ml")
+        (equal np "build")
+        (s/ends-with np "/build"))))
+
+;; True when a decoded string literal names a daemon env-override key or --rt-bin CLI flag.
+(def- env-flag-key-str-p ((txt str)) -> bool
+  (or (equal txt "ALIEN_ML_RT_BIN")
+      (equal txt "ALIEN_ML_RT")
+      (equal txt "ALIEN_ML_RT_BIN=")
+      (equal txt "ALIEN_ML_RT=")
+      (equal txt "--rt-bin")
+      (s/starts-with txt "ALIEN_ML_RT_BIN=")
+      (s/starts-with txt "ALIEN_ML_RT=")))
+
+;; Priority rank for selecting the most path-relevant static value across branches/callsites.
+(def- str-val-priority ((v any)) -> i64
+  (cond
+    ((stringp v)
+     (let ((sv (str v)))
+       (cond
+         ((or (packed-rt-str-p sv) (always-stale-str-p sv) (env-flag-key-str-p sv)) 3)
+         ((or (packed-dir-prefix-p sv) (s/contains sv "alien-ml-rt") (s/contains sv "alien_ml_rt")) 2)
+         ((equal sv "<dyn>") 0)
+         (t 1))))
+    ((and (pairp v) (eq (car v) 'slist)) 1)
+    (t 0)))
+
+;; Picks the higher-priority static value (packed path > packed dir/fragment > other static value > nil).
+(def- pick-better-val ((a any) (b any)) -> any
+  (if (fx>= (str-val-priority a) (str-val-priority b)) a b))
+
+;; Read-only ELF/Mach-O inspection tools allowed as argv[0] of exec-cmd in pure ELF auditors.
+(def- inspector-tool-str-p ((txt str)) -> bool
+  (not (null (member txt (list "nm" "/usr/bin/nm" "readelf" "llvm-readelf" "greadelf"
+                               "objdump" "llvm-objdump" "dyld_info" "/usr/bin/dyld_info"
+                               "otool" "/usr/bin/otool")))))
+
+;; Returns the unqualified symbol base after the last '/'.
+(def- sym-base-go ((s str) (i i64) (last i64)) -> str
+  (if (fx>= i (len s))
+    (if (fx< last 0) s (sub s (fx+ last 1) (len s)))
+    (sym-base-go s (fx+ i 1) (if (fx= (byte s i) 47) i last))))
+
+(def- sym-base ((name str)) -> str
+  (sym-base-go name 0 -1))
+
+;; ---------------------------------------------------------------------------
+;; S-expression tokenizer & parser with escape decoding and 1-based lines
+;; ---------------------------------------------------------------------------
+
+(def- ws-byte-p ((ch i64)) -> bool
+  (or (fx= ch 32) (fx= ch 9) (fx= ch 13) (fx= ch 10)))
+
+(def- sym-delim-p ((ch i64)) -> bool
+  (or (ws-byte-p ch) (fx= ch 40) (fx= ch 41) (fx= ch 34) (fx= ch 59)
+      (fx= ch 39) (fx= ch 44) (fx= ch 96)))
+
+;; Decodes Alien's exact string and |symbol| escapes (\n, \r, \t, \", \\, and \c -> c; no \xHH hex escapes).
+(def- unescape-str-go ((s str) (i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (let ((bs (string-find s "\\" i)))
+      (if (fx< bs 0)
+        (bytes-concat (reverse (cons (sub s i n) acc)))
+        (let ((acc1 (if (fx> bs i) (cons (sub s i bs) acc) acc)))
+          (if (fx>= (fx+ bs 1) n)
+            (bytes-concat (reverse (cons "\\" acc1)))
+            (let ((ec (byte s (fx+ bs 1))))
+              (cond
+                ((fx= ec 110) (unescape-str-go s (fx+ bs 2) n (cons "\n" acc1)))
+                ((fx= ec 114) (unescape-str-go s (fx+ bs 2) n (cons "\r" acc1)))
+                ((fx= ec 116) (unescape-str-go s (fx+ bs 2) n (cons "\t" acc1)))
+                ((fx= ec 92) (unescape-str-go s (fx+ bs 2) n (cons "\\" acc1)))
+                ((fx= ec 34) (unescape-str-go s (fx+ bs 2) n (cons (bytes-byte 34) acc1)))
+                (t (unescape-str-go s (fx+ bs 2) n (cons (bytes-byte ec) acc1)))))))))))
+
+(def- unescape-str ((raw str)) -> str
+  (if (fx< (string-find raw "\\" 0) 0) raw (unescape-str-go raw 0 (len raw) nil)))
+
+(def- skip-comment ((src str) (i i64) (n i64)) -> i64
+  (cond
+    ((fx>= i n) n)
+    ((fx= (byte src i) 10) i)
+    (t (skip-comment src (fx+ i 1) n))))
+
+;; Scans a delimited string (term=34) or |symbol| (term=124) body to its closing delimiter, tracking line numbers.
+(def- scan-delim-end ((src str) (i i64) (n i64) (line i64) (term i64) (esc bool)) -> (pair i64 i64)
+  (if (fx>= i n)
+    (cons n line)
+    (let ((ch (byte src i)))
+      (cond
+        (esc (scan-delim-end src (fx+ i 1) n (if (fx= ch 10) (fx+ line 1) line) term nil))
+        ((fx= ch 92) (scan-delim-end src (fx+ i 1) n line term t))
+        ((fx= ch term) (cons (fx+ i 1) line))
+        ((fx= ch 10) (scan-delim-end src (fx+ i 1) n (fx+ line 1) term nil))
+        (t (scan-delim-end src (fx+ i 1) n line term nil))))))
+
+(def- scan-sym-end ((src str) (i i64) (n i64)) -> i64
+  (if (or (fx>= i n) (sym-delim-p (byte src i)))
+    i
+    (scan-sym-end src (fx+ i 1) n)))
+
+(def- tokenize-go ((src str) (i i64) (n i64) (line i64) (acc (list any))) -> (list any)
+  (if (fx>= i n)
+    (reverse acc)
+    (let ((ch (byte src i)))
+      (cond
+        ((fx= ch 10) (tokenize-go src (fx+ i 1) n (fx+ line 1) acc))
+        ((ws-byte-p ch) (tokenize-go src (fx+ i 1) n line acc))
+        ((fx= ch 59) (tokenize-go src (skip-comment src (fx+ i 1) n) n line acc))
+        ((fx= ch 40) (tokenize-go src (fx+ i 1) n line (cons (list 'lp "" line) acc)))
+        ((fx= ch 41) (tokenize-go src (fx+ i 1) n line (cons (list 'rp "" line) acc)))
+        ((fx= ch 39) (tokenize-go src (fx+ i 1) n line (cons (list 'q "quote" line) acc)))
+        ((fx= ch 96) (tokenize-go src (fx+ i 1) n line (cons (list 'q "quasiquote" line) acc)))
+        ((fx= ch 44)
+         (if (and (fx< (fx+ i 1) n) (fx= (byte src (fx+ i 1)) 64))
+           (tokenize-go src (fx+ i 2) n line (cons (list 'q "unquote-splicing" line) acc))
+           (tokenize-go src (fx+ i 1) n line (cons (list 'q "unquote" line) acc))))
+        ((fx= ch 34)
+         (let* ((se (scan-delim-end src (fx+ i 1) n line 34 nil))
+                (end-i (car se))
+                (body-end (if (and (fx> end-i (fx+ i 1)) (fx= (byte src (fx- end-i 1)) 34))
+                            (fx- end-i 1)
+                            end-i))
+                (txt (unescape-str (sub src (fx+ i 1) body-end))))
+           (tokenize-go src end-i n (cdr se) (cons (list 'str txt line) acc))))
+        ((fx= ch 124)
+         (let* ((se (scan-delim-end src (fx+ i 1) n line 124 nil))
+                (end-i (car se))
+                (body-end (if (and (fx> end-i (fx+ i 1)) (fx= (byte src (fx- end-i 1)) 124))
+                            (fx- end-i 1)
+                            end-i))
+                (txt (unescape-str (sub src (fx+ i 1) body-end))))
+           (tokenize-go src end-i n (cdr se) (cons (list 'sym (fold-sym txt) line) acc))))
+        (t
+         (let ((j (scan-sym-end src i n)))
+           (tokenize-go src j n line (cons (list 'sym (fold-sym (sub src i j)) line) acc))))))))
+
+(def- node-kind ((nd any)) -> sym (car nd))
+
+;; ASCII case-folds an identifier token to lowercase, matching Alien's case-insensitive symbol resolution.
+(def- fold-sym-go ((s str) (i i64) (n i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (apply cat (reverse acc))
+    (let ((b (byte s i)))
+      (fold-sym-go s (fx+ i 1) n
+                   (cons (if (and (fx>= b 65) (fx<= b 90))
+                           (sub "abcdefghijklmnopqrstuvwxyz" (fx- b 65) (fx- b 64))
+                           (sub s i (fx+ i 1)))
+                         acc)))))
+
+(def- fold-sym ((s str)) -> str
+  (fold-sym-go s 0 (len s) nil))
+(def- node-val ((nd any)) -> any (nth 1 nd))
+(def- node-line ((nd any)) -> i64 (nth 2 nd))
+
+(def- sym-node-p ((nd any) (want str)) -> bool
+  (and (eq (node-kind nd) 'sym) (equal (str (node-val nd)) want)))
+
+(def- parse-list ((toks (list any)) (ln i64) (acc (list any))) -> (pair any (list any))
+  (cond
+    ((null toks) (cons (list 'list (reverse acc) ln) nil))
+    ((eq (node-kind (car toks)) 'rp) (cons (list 'list (reverse acc) ln) (cdr toks)))
+    (t (let ((r (parse-one toks)))
+         (if (null r)
+           (cons (list 'list (reverse acc) ln) nil)
+           (parse-list (cdr r) ln (cons (car r) acc)))))))
+
+(def- parse-one ((toks (list any))) -> any
+  (if (null toks)
+    nil
+    (let* ((tk (car toks)) (k (node-kind tk)) (ln (node-line tk)))
+      (cond
+        ((eq k 'lp) (parse-list (cdr toks) ln nil))
+        ((eq k 'rp) (parse-one (cdr toks)))
+        ((eq k 'q)
+         (let ((r (parse-one (cdr toks))))
+           (if (null r)
+             nil
+             (cons (list 'list (list (list 'sym (str (node-val tk)) ln) (car r)) ln) (cdr r)))))
+        (t (cons tk (cdr toks)))))))
+
+(def- parse-all ((toks (list any)) (acc (list any))) -> (list any)
+  (if (null toks)
+    (reverse acc)
+    (let ((r (parse-one toks)))
+      (if (null r) (reverse acc) (parse-all (cdr r) (cons (car r) acc))))))
+
+(def- parse-forms ((src str)) -> (list any)
+  (let ((start (if (s/starts-with src "#!") (skip-comment src 2 (len src)) 0)))
+    (parse-all (tokenize-go src start (len src) 1 nil) nil)))
+
+;; ---------------------------------------------------------------------------
+;; AST signature, binding, static string, inspector, and taint helpers
+;; ---------------------------------------------------------------------------
+
+(def- effect-node-p ((nd any)) -> bool
+  (cond
+    ((eq (node-kind nd) 'sym) (s/starts-with (str (node-val nd)) "!"))
+    ((and (eq (node-kind nd) 'list) (not (null (node-val nd))))
+     (let ((h (car (node-val nd))))
+       (and (eq (node-kind h) 'sym) (s/starts-with (str (node-val h)) "!"))))
+    (t nil)))
+
+;; Skips optional `-> <ret-type> [!eff | (!eff ...)]` prefix before a def/lambda body.
+(def- skip-sig ((xs (list any))) -> (list any)
+  (if (and (not (null xs)) (sym-node-p (car xs) "->") (not (null (cdr xs))))
+    (let ((after (cdr (cdr xs))))
+      (if (and (not (null after)) (effect-node-p (car after))) (cdr after) after))
+    xs))
+
+;; Extracts parameter names from `((a str) (b i64))` or `(a b)`.
+(def- extract-param-names ((ps (list any)) (acc (list str))) -> (list str)
+  (if (null ps)
+    (reverse acc)
+    (let ((p (car ps)))
+      (cond
+        ((eq (node-kind p) 'sym) (extract-param-names (cdr ps) (cons (str (node-val p)) acc)))
+        ((and (eq (node-kind p) 'list) (not (null (node-val p))) (eq (node-kind (car (node-val p))) 'sym))
+         (extract-param-names (cdr ps) (cons (str (node-val (car (node-val p)))) acc)))
+        (t (extract-param-names (cdr ps) acc))))))
+
+(def- def-head-p ((h str)) -> bool
+  (not (null (member h (list "def" "def-" "defn" "defun" "defconst" "defvar")))))
+
+(def- defmacro-head-p ((h str)) -> bool
+  (or (equal h "defmacro") (equal h "defmacro-")))
+
+;; Parses a top-level def/def-/defn/defun/defconst/defvar form into (list name is-fn params body) or nil.
+(def- parse-top-def ((nd any)) -> any
+  (if (not (eq (node-kind nd) 'list))
+    nil
+    (let ((es (node-val nd)))
+      (if (or (fx< (length es) 3) (not (eq (node-kind (car es)) 'sym))
+              (not (def-head-p (str (node-val (car es)))))
+              (not (eq (node-kind (nth 1 es)) 'sym)))
+        nil
+        (let ((name (str (node-val (nth 1 es)))) (e2 (nth 2 es)))
+          (if (and (fx>= (length es) 4) (eq (node-kind e2) 'list))
+            (list name t (extract-param-names (node-val e2) nil) (skip-sig (cdr (cdr (cdr es)))))
+            (list name nil nil (skip-sig (cdr (cdr es))))))))))
+
+;; Collects all top-level function definitions as name -> (cons params body) for call-site helper summarization.
+(def- collect-fn-bodies ((forms (list any)) (fb any)) -> any
+  (if (null forms)
+    fb
+    (let ((td (parse-top-def (car forms))))
+      (if (and (not (null td)) (nth 1 td) (not (null (nth 3 td))))
+        (collect-fn-bodies (cdr forms) (put fb (str (car td)) (cons (nth 2 td) (nth 3 td))))
+        (collect-fn-bodies (cdr forms) fb)))))
+
+;; ---------------------------------------------------------------------------
+;; Local defmacro template expansion (forwards let-bound args through macros)
+;; ---------------------------------------------------------------------------
+
+;; Splits macro parameter list `(a b &rest xs)` into (cons fixed-params rest-param-or-empty).
+(def- split-macro-params ((ps (list str)) (acc (list str))) -> (pair (list str) str)
+  (cond
+    ((null ps) (cons (reverse acc) ""))
+    ((and (or (equal (car ps) "&rest") (equal (car ps) "&body")) (not (null (cdr ps))))
+     (cons (reverse acc) (car (cdr ps))))
+    (t (split-macro-params (cdr ps) (cons (car ps) acc)))))
+
+;; Parses a top-level `(defmacro name (params...) body...)` into (list name fixed rest body-node) or nil.
+(def- parse-defmacro ((nd any)) -> any
+  (if (not (eq (node-kind nd) 'list))
+    nil
+    (let ((es (node-val nd)))
+      (if (or (fx< (length es) 4) (not (eq (node-kind (car es)) 'sym))
+              (not (defmacro-head-p (str (node-val (car es)))))
+              (not (eq (node-kind (nth 1 es)) 'sym))
+              (not (eq (node-kind (nth 2 es)) 'list)))
+        nil
+        (let* ((name (str (node-val (nth 1 es))))
+               (sp (split-macro-params (extract-param-names (node-val (nth 2 es)) nil) nil))
+               (body (skip-sig (cdr (cdr (cdr es)))))
+               (ln (node-line nd))
+               (bnode (cond
+                        ((null body) (list 'sym "nil" ln))
+                        ((null (cdr body)) (car body))
+                        (t (list 'list (cons (list 'sym "progn" ln) body) ln)))))
+          (list name (car sp) (cdr sp) bnode))))))
+
+(def- collect-macros ((forms (list any)) (mm any) (found bool)) -> (pair any bool)
+  (if (null forms)
+    (cons mm found)
+    (let ((dm (parse-defmacro (car forms))))
+      (if (not (null dm))
+        (collect-macros (cdr forms) (put mm (str (car dm)) (cdr dm)) t)
+        (collect-macros (cdr forms) mm found)))))
+
+(def- bind-macro-params ((fps (list str)) (args (list any)) (env any)) -> (pair any (list any))
+  (cond
+    ((null fps) (cons env args))
+    ((null args) (bind-macro-params (cdr fps) nil (put env (car fps) (list 'sym "nil" 1))))
+    (t (bind-macro-params (cdr fps) (cdr args) (put env (car fps) (car args))))))
+
+(def- macro-eval-list ((xs (list any)) (env any) (rname str) (rargs (list any)) (ln i64)
+                       (fbodies any) (seen any) (depth i64) (acc (list any))) -> (list any)
+  (if (null xs)
+    (reverse acc)
+    (macro-eval-list (cdr xs) env rname rargs ln fbodies seen depth
+                     (cons (macro-eval (car xs) env rname rargs ln fbodies seen depth) acc))))
+
+(def- macro-eval-append ((xs (list any)) (env any) (rname str) (rargs (list any)) (ln i64)
+                         (fbodies any) (seen any) (depth i64) (acc (list any))) -> (list any)
+  (if (null xs)
+    acc
+    (let ((v (macro-eval (car xs) env rname rargs ln fbodies seen depth)))
+      (if (eq (node-kind v) 'list)
+        (macro-eval-append (cdr xs) env rname rargs ln fbodies seen depth (append acc (node-val v)))
+        (macro-eval-append (cdr xs) env rname rargs ln fbodies seen depth (append acc (list v)))))))
+
+(def- macro-eval-let-bs ((bs (list any)) (oenv any) (denv any) (rname str) (rargs (list any)) (ln i64)
+                         (fbodies any) (seen any) (depth i64) (seq bool)) -> any
+  (if (null bs)
+    denv
+    (let ((b (car bs)))
+      (if (and (eq (node-kind b) 'list) (fx>= (length (node-val b)) 2)
+               (eq (node-kind (car (node-val b))) 'sym))
+        (let* ((vn (str (node-val (car (node-val b)))))
+               (ev (macro-eval (nth 1 (node-val b)) (if seq denv oenv) rname rargs ln fbodies seen depth)))
+          (macro-eval-let-bs (cdr bs) oenv (put denv vn ev) rname rargs ln fbodies seen depth seq))
+        (macro-eval-let-bs (cdr bs) oenv denv rname rargs ln fbodies seen depth seq)))))
+
+(def- macro-qq-list ((xs (list any)) (env any) (rname str) (rargs (list any)) (ln i64)
+                     (fbodies any) (seen any) (depth i64) (acc (list any))) -> (list any)
+  (if (null xs)
+    acc
+    (let ((x (car xs)))
+      (if (and (eq (node-kind x) 'list) (fx= (length (node-val x)) 2)
+               (sym-node-p (car (node-val x)) "unquote-splicing"))
+        (let* ((arg (nth 1 (node-val x)))
+               (sp (if (and (fx> (len rname) 0) (sym-node-p arg rname))
+                     rargs
+                     (let ((ev (macro-eval arg env rname rargs ln fbodies seen depth)))
+                       (if (eq (node-kind ev) 'list) (node-val ev) (list ev))))))
+          (macro-qq-list (cdr xs) env rname rargs ln fbodies seen depth (append acc sp)))
+        (macro-qq-list (cdr xs) env rname rargs ln fbodies seen depth
+                       (append acc (list (macro-qq-expand x env rname rargs ln fbodies seen depth))))))))
+
+(def- macro-qq-expand ((nd any) (env any) (rname str) (rargs (list any)) (ln i64)
+                       (fbodies any) (seen any) (depth i64)) -> any
+  (if (not (eq (node-kind nd) 'list))
+    (list (node-kind nd) (node-val nd) ln)
+    (let ((es (node-val nd)))
+      (cond
+        ((null es) (list 'list nil ln))
+        ((and (fx= (length es) 2) (sym-node-p (car es) "unquote"))
+         (macro-eval (nth 1 es) env rname rargs ln fbodies seen depth))
+        (t (list 'list (macro-qq-list es env rname rargs ln fbodies seen depth nil) ln))))))
+
+(def- macro-eval ((nd any) (env any) (rname str) (rargs (list any)) (ln i64)
+                  (fbodies any) (seen any) (depth i64)) -> any
+  (let ((k (node-kind nd)))
+    (cond
+      ((eq k 'sym)
+       (let* ((nm (str (node-val nd)))
+              (bv (get env nm)))
+         (cond
+           ((not (null bv)) bv)
+           ((and (fx> (len rname) 0) (equal nm rname)) (list 'list rargs ln))
+           (t (list 'sym nm ln)))))
+      ((eq k 'str) (list 'str (node-val nd) ln))
+      ((eq k 'list)
+       (let ((es (node-val nd)))
+         (if (or (null es) (not (eq (node-kind (car es)) 'sym)))
+           (list 'list (macro-eval-list es env rname rargs ln fbodies seen depth nil) ln)
+           (let ((h (str (node-val (car es)))))
+             (cond
+               ((and (equal h "quote") (fx= (length es) 2)) (nth 1 es))
+               ((and (equal h "quasiquote") (fx= (length es) 2))
+                (macro-qq-expand (nth 1 es) env rname rargs ln fbodies seen depth))
+               ((equal h "list")
+                (list 'list (macro-eval-list (cdr es) env rname rargs ln fbodies seen depth nil) ln))
+               ((and (equal h "cons") (fx= (length es) 3))
+                (let ((hv (macro-eval (nth 1 es) env rname rargs ln fbodies seen depth))
+                      (tv (macro-eval (nth 2 es) env rname rargs ln fbodies seen depth)))
+                  (if (eq (node-kind tv) 'list)
+                    (list 'list (cons hv (node-val tv)) ln)
+                    (list 'list (list hv tv) ln))))
+               ((equal h "append")
+                (list 'list (macro-eval-append (cdr es) env rname rargs ln fbodies seen depth nil) ln))
+               ((and (or (equal h "let") (equal h "let*")) (fx>= (length es) 3) (eq (node-kind (nth 1 es)) 'list))
+                (let ((env2 (macro-eval-let-bs (node-val (nth 1 es)) env env rname rargs ln fbodies seen depth (equal h "let*"))))
+                  (macro-eval (last-node (cdr (cdr es))) env2 rname rargs ln fbodies seen depth)))
+               ((and (equal h "progn") (fx>= (length es) 2))
+                (macro-eval (last-node (cdr es)) env rname rargs ln fbodies seen depth))
+               ((and (equal h "if") (fx>= (length es) 3))
+                (let ((tst (nth 1 es))
+                      (th (nth 2 es))
+                      (el (if (fx>= (length es) 4) (nth 3 es) (list 'sym "nil" ln))))
+                  (cond
+                    ((sym-node-p tst "nil") (macro-eval el env rname rargs ln fbodies seen depth))
+                    ((sym-node-p tst "t") (macro-eval th env rname rargs ln fbodies seen depth))
+                    (t (list 'list
+                             (list (list 'sym "progn" ln)
+                                   (macro-eval th env rname rargs ln fbodies seen depth)
+                                   (macro-eval el env rname rargs ln fbodies seen depth))
+                             ln)))))
+               (t
+                (let ((fb (get fbodies h)))
+                  (if (and (not (null fb)) (fx> depth 0) (null (get seen h)))
+                    (let* ((ev-args (macro-eval-list (cdr es) env rname rargs ln fbodies seen depth nil))
+                           (bp (bind-macro-params (car fb) ev-args (map))))
+                      (macro-eval (last-node (cdr fb)) (car bp) "" nil ln fbodies (put seen h t) (fx- depth 1)))
+                    (list 'list (macro-eval-list es env rname rargs ln fbodies seen depth nil) ln)))))))))
+      (t nd))))
+
+(def- expand-macros-list ((xs (list any)) (mm any) (fbodies any) (seen any) (depth i64) (acc (list any))) -> (list any)
+  (if (null xs)
+    (reverse acc)
+    (expand-macros-list (cdr xs) mm fbodies seen depth
+                        (cons (expand-macros-node (car xs) mm fbodies seen depth) acc))))
+
+(def- expand-macros-let-bs ((bs (list any)) (mm any) (fbodies any) (seen any) (depth i64) (acc (list any))) -> (list any)
+  (if (null bs)
+    (reverse acc)
+    (let ((b (car bs)))
+      (if (and (eq (node-kind b) 'list) (fx>= (length (node-val b)) 2))
+        (let* ((be (node-val b))
+               (rhs2 (expand-macros-node (nth 1 be) mm fbodies seen depth)))
+          (expand-macros-let-bs (cdr bs) mm fbodies seen depth
+                                (cons (list 'list (cons (car be) (cons rhs2 (cdr (cdr be)))) (node-line b)) acc)))
+        (expand-macros-let-bs (cdr bs) mm fbodies seen depth (cons b acc))))))
+
+(def- expand-macros-cond-cs ((cs (list any)) (mm any) (fbodies any) (seen any) (depth i64) (keep-pat bool)
+                             (acc (list any))) -> (list any)
+  (if (null cs)
+    (reverse acc)
+    (let ((c (car cs)))
+      (if (and (eq (node-kind c) 'list) (not (null (node-val c))))
+        (let* ((ce (node-val c))
+               (ce2 (if keep-pat
+                      (cons (car ce) (expand-macros-list (cdr ce) mm fbodies seen depth nil))
+                      (expand-macros-list ce mm fbodies seen depth nil))))
+          (expand-macros-cond-cs (cdr cs) mm fbodies seen depth keep-pat (cons (list 'list ce2 (node-line c)) acc)))
+        (expand-macros-cond-cs (cdr cs) mm fbodies seen depth keep-pat (cons c acc))))))
+
+;; Preserves optional `-> <ret-type> [!eff]` signature prefix while expanding body forms.
+(def- expand-macros-sig-body ((xs (list any)) (mm any) (fbodies any) (seen any) (depth i64)) -> (list any)
+  (if (and (not (null xs)) (sym-node-p (car xs) "->") (not (null (cdr xs))))
+    (let ((after (cdr (cdr xs))))
+      (if (and (not (null after)) (effect-node-p (car after)))
+        (cons (car xs) (cons (nth 1 xs) (cons (car after) (expand-macros-list (cdr after) mm fbodies seen depth nil))))
+        (cons (car xs) (cons (nth 1 xs) (expand-macros-list after mm fbodies seen depth nil)))))
+    (expand-macros-list xs mm fbodies seen depth nil)))
+
+(def- expand-macros-node ((nd any) (mm any) (fbodies any) (seen any) (depth i64)) -> any
+  (if (not (eq (node-kind nd) 'list))
+    nd
+    (let ((es (node-val nd)) (ln (node-line nd)))
+      (if (null es)
+        nd
+        (let ((hd (car es)))
+          (if (not (eq (node-kind hd) 'sym))
+            (list 'list (expand-macros-list es mm fbodies seen depth nil) ln)
+            (let ((h (str (node-val hd))))
+              (cond
+                ((or (equal h "quote") (defmacro-head-p h)) nd)
+                ((and (def-head-p h) (fx>= (length es) 3))
+                 (if (and (fx>= (length es) 4) (eq (node-kind (nth 2 es)) 'list))
+                   (list 'list (cons hd (cons (nth 1 es) (cons (nth 2 es)
+                                                               (expand-macros-sig-body (cdr (cdr (cdr es))) mm fbodies seen depth)))) ln)
+                   (list 'list (cons hd (cons (nth 1 es) (expand-macros-sig-body (cdr (cdr es)) mm fbodies seen depth))) ln)))
+                ((and (or (equal h "let") (equal h "let*")) (fx>= (length es) 3) (eq (node-kind (nth 1 es)) 'list))
+                 (let ((bs2 (list 'list (expand-macros-let-bs (node-val (nth 1 es)) mm fbodies seen depth nil) (node-line (nth 1 es))))
+                       (body2 (expand-macros-list (cdr (cdr es)) mm fbodies seen depth nil)))
+                   (list 'list (cons hd (cons bs2 body2)) ln)))
+                ((and (equal h "lambda") (fx>= (length es) 3) (eq (node-kind (nth 1 es)) 'list))
+                 (list 'list (cons hd (cons (nth 1 es) (expand-macros-sig-body (cdr (cdr es)) mm fbodies seen depth))) ln))
+                ((equal h "cond")
+                 (list 'list (cons hd (expand-macros-cond-cs (cdr es) mm fbodies seen depth nil nil)) ln))
+                ((and (equal h "match") (fx>= (length es) 3))
+                 (list 'list (cons hd (cons (expand-macros-node (nth 1 es) mm fbodies seen depth)
+                                            (expand-macros-cond-cs (cdr (cdr es)) mm fbodies seen depth t nil))) ln))
+                (t
+                 (let ((ms (get mm h)))
+                   (if (and (not (null ms)) (fx> depth 0) (null (get seen h)))
+                     (let* ((bp (bind-macro-params (nth 0 ms) (cdr es) (map)))
+                            (exp (macro-eval (nth 2 ms) (car bp) (str (nth 1 ms)) (cdr bp) ln fbodies (map) 4)))
+                       (expand-macros-node exp mm fbodies (put seen h t) (fx- depth 1)))
+                     (list 'list (expand-macros-list es mm fbodies seen depth nil) ln))))))))))))
+
+;; Expands local top-level defmacro calls across forms (O(N) no-op when no defmacro is present).
+(def- expand-macros-forms ((forms (list any))) -> (list any)
+  (let ((cm (collect-macros forms (map) nil)))
+    (if (not (cdr cm))
+      forms
+      (expand-macros-list forms (car cm) (collect-fn-bodies forms (map)) (map) 8 nil))))
+
+;; Read-only file summary context: (list gfstr fbodies gs imps)
+(def- mk-fctx ((gfstr any) (fbodies any) (gs any)) -> (list any)
+  (list gfstr fbodies gs (map)))
+
+(def- mk-fctx-imps ((gfstr any) (fbodies any) (gs any) (imps any)) -> (list any)
+  (list gfstr fbodies gs imps))
+
+(def- fctx-gfstr ((fctx (list any))) -> any (nth 0 fctx))
+(def- fctx-fbodies ((fctx (list any))) -> any (nth 1 fctx))
+(def- fctx-gs ((fctx (list any))) -> any (nth 2 fctx))
+(def- fctx-imps ((fctx (list any))) -> any (nth 3 fctx))
+
+;; Finds `:as <alias>` anywhere among an `(import <mod> ...)` option list, defaulting to `mod-name`.
+(def- find-import-as ((opts (list any)) (mod-name str)) -> str
+  (cond
+    ((or (null opts) (null (cdr opts))) mod-name)
+    ((and (sym-node-p (car opts) ":as") (eq (node-kind (nth 1 opts)) 'sym))
+     (str (node-val (nth 1 opts))))
+    (t (find-import-as (cdr opts) mod-name))))
+
+;; Collects top-level `(import <mod> [:only (...)] [:as <alias>])` into alias -> mod.
+(def- collect-imports ((forms (list any)) (imps any)) -> any
+  (if (null forms)
+    imps
+    (let ((f (car forms)))
+      (if (and (eq (node-kind f) 'list) (fx>= (length (node-val f)) 2)
+               (sym-node-p (car (node-val f)) "import")
+               (eq (node-kind (nth 1 (node-val f))) 'sym))
+        (let* ((es (node-val f))
+               (mod-name (str (node-val (nth 1 es))))
+               (alias (find-import-as (cdr (cdr es)) mod-name)))
+          (collect-imports (cdr forms) (put imps alias mod-name)))
+        (collect-imports (cdr forms) imps)))))
+
+;; True iff qualified symbol `s` resolves strictly to `<alias>/<want-fn>` where `(import <want-mod> ... :as <alias>)`
+;; is present in the file and `s` is shadowed by neither a top-level definition nor a lexical binding in `mv`.
+(def- imported-fn-p ((s str) (want-mod str) (want-fn str) (mv any) (fctx (list any))) -> bool
+  (let ((si (string-find s "/" 0)))
+    (and (fx> si 0)
+         (equal (sub s (fx+ si 1) (len s)) want-fn)
+         (equal (or (get (fctx-imps fctx) (sub s 0 si)) "") want-mod)
+         (null (get (fctx-fbodies fctx) s))
+         (null (get mv s)))))
+
+;; True iff none of the core primitive names in `xs` is shadowed by a top-level def or lexical binding in `mv`.
+(def- unshadowed-cores-p ((xs (list str)) (mv any) (fctx (list any))) -> bool
+  (or (null xs)
+      (and (null (get (fctx-fbodies fctx) (car xs)))
+           (null (get mv (car xs)))
+           (unshadowed-cores-p (cdr xs) mv fctx))))
+
+;; Marks function parameter names as lexically bound (`'shad`) in an initial lexical map.
+(def- init-param-shad ((ps (list str)) (mv any)) -> any
+  (if (null ps) mv (init-param-shad (cdr ps) (put mv (car ps) 'shad))))
+
+;; Returns the last element of a non-empty list, or nil.
+(def- last-node ((xs (list any))) -> any
+  (cond
+    ((null xs) nil)
+    ((null (cdr xs)) (car xs))
+    (t (last-node (cdr xs)))))
+
+;; Filters out empty strings for join-nonempty evaluation.
+(def- filter-nonempty ((xs (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null xs) (reverse acc))
+    ((fx= (len (car xs)) 0) (filter-nonempty (cdr xs) acc))
+    (t (filter-nonempty (cdr xs) (cons (car xs) acc)))))
+
+;; Normalizes a static value for binding storage (drops bare "<dyn>" sentinel).
+(def- keep-static-val ((v any)) -> any
+  (if (or (null v) (and (stringp v) (equal (str v) "<dyn>"))) nil v))
+
+;; Applies (vn . sv) static-string mutations monotonically onto senv.
+(def- apply-senv-muts ((muts (list (pair str any))) (senv any)) -> any
+  (if (null muts)
+    senv
+    (let* ((m (car muts)) (vn (car m)) (sv (cdr m)))
+      (apply-senv-muts (cdr muts) (if (null sv) senv (put senv vn (pick-better-val (get senv vn) sv)))))))
+
+(def- filter-senv-muts ((muts (list (pair str any))) (fm any) (acc (list (pair str any)))) -> (list (pair str any))
+  (if (null muts)
+    (reverse acc)
+    (let ((m (car muts)))
+      (if (not (null (get fm (car m))))
+        (filter-senv-muts (cdr muts) fm acc)
+        (filter-senv-muts (cdr muts) fm (cons m acc))))))
+
+(def- collect-senv-muts-let-bs ((bs (list any)) (os any) (ds any) (fctx (list any)) (seen any) (depth i64)
+                                (seen-fm any) (acc (list (pair str any))) (seq bool)) -> (list any)
+  (if (null bs)
+    (list ds acc)
+    (let ((b (car bs)))
+      (if (and (eq (node-kind b) 'list) (fx>= (length (node-val b)) 2)
+               (eq (node-kind (car (node-val b))) 'sym))
+        (let* ((vn (str (node-val (car (node-val b)))))
+               (rhs (nth 1 (node-val b)))
+               (cur-s (if seq ds os))
+               (m1 (collect-senv-muts rhs cur-s fctx seen depth))
+               (sv (keep-static-val (eval-static-val-d rhs cur-s fctx seen depth)))
+               (os2 (if (or seq (null m1)) os (apply-senv-muts m1 os)))
+               (m1-dst (if seq m1 (filter-senv-muts m1 seen-fm nil)))
+               (ds1 (if (null m1-dst) ds (apply-senv-muts m1-dst ds)))
+               (ds2 (put ds1 vn sv))
+               (esc (if seq (filter-senv-muts m1 seen-fm nil) m1)))
+          (collect-senv-muts-let-bs (cdr bs) os2 ds2 fctx seen depth (put seen-fm vn t) (append acc esc) seq))
+        (let* ((cur-s (if seq ds os))
+               (m1 (collect-senv-muts b cur-s fctx seen depth))
+               (os2 (if (or seq (null m1)) os (apply-senv-muts m1 os)))
+               (m1-dst (if seq m1 (filter-senv-muts m1 seen-fm nil)))
+               (ds1 (if (null m1-dst) ds (apply-senv-muts m1-dst ds)))
+               (esc (if seq (filter-senv-muts m1 seen-fm nil) m1)))
+          (collect-senv-muts-let-bs (cdr bs) os2 ds1 fctx seen depth seen-fm (append acc esc) seq))))))
+
+(def- collect-senv-muts-seq ((xs (list any)) (senv any) (fctx (list any)) (seen any) (depth i64)
+                             (acc (list (pair str any)))) -> (list (pair str any))
+  (if (null xs)
+    acc
+    (let* ((m1 (collect-senv-muts (car xs) senv fctx seen depth))
+           (senv2 (if (null m1) senv (apply-senv-muts m1 senv))))
+      (collect-senv-muts-seq (cdr xs) senv2 fctx seen depth (append acc m1)))))
+
+;; Collects escaping `set!` static-string mutations inside nd (O(size) fast nil when no `set!` is present).
+(def- collect-senv-muts ((nd any) (senv any) (fctx (list any)) (seen any) (depth i64)) -> (list (pair str any))
+  (if (not (eq (node-kind nd) 'list))
+    nil
+    (let ((es (node-val nd)))
+      (if (null es)
+        nil
+        (let ((hd (car es)))
+          (if (not (eq (node-kind hd) 'sym))
+            (collect-senv-muts-seq es senv fctx seen depth nil)
+            (let ((h (str (node-val hd))))
+              (cond
+                ((or (equal h "quote") (equal h "lambda")) nil)
+                ((and (equal h "set!") (fx>= (length es) 3) (eq (node-kind (nth 1 es)) 'sym))
+                 (let* ((vn (str (node-val (nth 1 es))))
+                        (rhs (nth 2 es))
+                        (m0 (collect-senv-muts rhs senv fctx seen depth))
+                        (senv1 (if (null m0) senv (apply-senv-muts m0 senv)))
+                        (sv (keep-static-val (eval-static-val-d rhs senv1 fctx seen depth))))
+                   (append m0 (list (cons vn sv)))))
+                ((and (or (equal h "let") (equal h "let*")) (fx>= (length es) 3) (eq (node-kind (nth 1 es)) 'list))
+                 (let* ((bs (node-val (nth 1 es)))
+                        (pr (collect-senv-muts-let-bs bs senv senv fctx seen depth (map) nil (equal h "let*")))
+                        (bm (collect-senv-muts-seq (cdr (cdr es)) (nth 0 pr) fctx seen depth nil))
+                        (fm (binding-names-map bs (map))))
+                   (append (nth 1 pr) (filter-senv-muts bm fm nil))))
+                (t (collect-senv-muts-seq (cdr es) senv fctx seen depth nil))))))))))
+
+;; Evaluates a list of string arguments for cat/path-join/list, replacing dynamic pieces with "<dyn>".
+(def- eval-static-args-d ((args (list any)) (senv any) (fctx (list any)) (seen any) (depth i64)
+                          (acc (list str))) -> (list str)
+  (if (null args)
+    (reverse acc)
+    (let ((v (eval-static-val-d (car args) senv fctx seen depth)))
+      (eval-static-args-d (cdr args) senv fctx seen depth (cons (if (stringp v) (str v) "<dyn>") acc)))))
+
+;; Flattens `(append l1 l2 ...)` into a single static string list, or nil if any arg is non-list.
+(def- eval-append-slists-d ((args (list any)) (senv any) (fctx (list any)) (seen any) (depth i64)
+                            (acc (list str))) -> any
+  (if (null args)
+    acc
+    (let ((v (eval-static-val-d (car args) senv fctx seen depth)))
+      (if (not (and (pairp v) (eq (car v) 'slist)))
+        nil
+        (eval-append-slists-d (cdr args) senv fctx seen depth (append acc (cdr v)))))))
+
+;; Binds call-site evaluated arguments to a parameterized helper's formal parameters for return-value summarization.
+(def- bind-call-senv ((ps (list str)) (args (list any)) (caller-senv any) (callee-senv any)
+                      (fctx (list any)) (seen any) (depth i64)) -> any
+  (cond
+    ((null ps) callee-senv)
+    ((null args) (bind-call-senv (cdr ps) nil caller-senv (put callee-senv (car ps) nil) fctx seen depth))
+    (t
+     (let ((sv (keep-static-val (eval-static-val-d (car args) caller-senv fctx seen depth))))
+       (bind-call-senv (cdr ps) (cdr args) caller-senv (put callee-senv (car ps) sv) fctx seen depth)))))
+
+;; Evaluates a sequence of body statements, threading all `set!` updates into senv, returning tail static value.
+(def- eval-seq-static-val-d ((xs (list any)) (senv any) (fctx (list any)) (seen any) (depth i64)) -> any
+  (cond
+    ((null xs) nil)
+    ((null (cdr xs)) (eval-static-val-d (car xs) senv fctx seen depth))
+    (t
+     (let* ((m1 (collect-senv-muts (car xs) senv fctx seen depth))
+            (senv2 (if (null m1) senv (apply-senv-muts m1 senv))))
+       (eval-seq-static-val-d (cdr xs) senv2 fctx seen depth)))))
+
+(def- eval-seq-static-val ((xs (list any)) (senv any) (fctx (list any))) -> any
+  (eval-seq-static-val-d xs senv fctx (map) 6))
+
+;; Evaluates cond/match clauses and returns the highest-priority static value among branches.
+(def- eval-clauses-static-val-d ((cs (list any)) (senv any) (fctx (list any)) (seen any) (depth i64)
+                                 (best any)) -> any
+  (if (null cs)
+    best
+    (let ((c (car cs)))
+      (if (and (eq (node-kind c) 'list) (fx>= (length (node-val c)) 2))
+        (let ((v (eval-seq-static-val-d (cdr (node-val c)) senv fctx seen depth)))
+          (eval-clauses-static-val-d (cdr cs) senv fctx seen depth (pick-better-val best v)))
+        (eval-clauses-static-val-d (cdr cs) senv fctx seen depth best)))))
+
+;; Evaluates static strings and static string-lists (`(cons 'slist xs)`), tracking top-level function summaries,
+;; call-site argument binding for parameterized helpers, lexical let/let*/progn/set!/if/cond/match scopes,
+;; and cat/path-join/string-join/join-nonempty/bytes-concat/str.
+(def- eval-static-val-d ((nd any) (senv any) (fctx (list any)) (seen any) (depth i64)) -> any
+  (let ((k (node-kind nd)))
+    (cond
+      ((eq k 'str) (str (node-val nd)))
+      ((eq k 'sym) (get senv (str (node-val nd))))
+      ((eq k 'list)
+       (let ((es (node-val nd)))
+         (if (or (null es) (not (eq (node-kind (car es)) 'sym)))
+           nil
+           (let* ((h (str (node-val (car es)))) (hb (sym-base h)))
+             (cond
+               ((and (or (equal hb "cat") (equal hb "string-append")) (fx>= (length es) 2))
+                (string-join (eval-static-args-d (cdr es) senv fctx seen depth nil) ""))
+               ((and (equal hb "path-join") (fx>= (length es) 2))
+                (string-join (eval-static-args-d (cdr es) senv fctx seen depth nil) "/"))
+               ((and (equal hb "str") (fx= (length es) 2))
+                (let ((v (eval-static-val-d (nth 1 es) senv fctx seen depth)))
+                  (if (stringp v) v nil)))
+               ((and (equal hb "list") (fx>= (length es) 2))
+                (cons 'slist (eval-static-args-d (cdr es) senv fctx seen depth nil)))
+               ((and (equal hb "cons") (fx= (length es) 3))
+                (let ((h1 (eval-static-val-d (nth 1 es) senv fctx seen depth))
+                      (t1 (eval-static-val-d (nth 2 es) senv fctx seen depth)))
+                  (if (not (and (pairp t1) (eq (car t1) 'slist)))
+                    nil
+                    (cons 'slist (cons (if (stringp h1) (str h1) "<dyn>") (cdr t1))))))
+               ((and (equal hb "append") (fx>= (length es) 2))
+                (let ((flat (eval-append-slists-d (cdr es) senv fctx seen depth nil)))
+                  (if (null flat) nil (cons 'slist flat))))
+               ((and (equal hb "quote") (fx= (length es) 2) (eq (node-kind (nth 1 es)) 'list)
+                     (not (null (node-val (nth 1 es)))))
+                (cons 'slist (eval-static-args-d (node-val (nth 1 es)) senv fctx seen depth nil)))
+               ((and (or (equal h "quasiquote") (equal h "unquote") (equal h "unquote-splicing"))
+                     (fx= (length es) 2))
+                (eval-static-val-d (nth 1 es) senv fctx seen depth))
+               ((and (equal hb "string-join") (fx= (length es) 3))
+                (let ((xs (eval-static-val-d (nth 1 es) senv fctx seen depth))
+                      (sep (eval-static-val-d (nth 2 es) senv fctx seen depth)))
+                  (if (and (pairp xs) (eq (car xs) 'slist) (stringp sep))
+                    (string-join (cdr xs) (str sep))
+                    nil)))
+               ((and (equal hb "join-nonempty") (fx= (length es) 3))
+                (let ((xs (eval-static-val-d (nth 1 es) senv fctx seen depth))
+                      (sep (eval-static-val-d (nth 2 es) senv fctx seen depth)))
+                  (if (and (pairp xs) (eq (car xs) 'slist) (stringp sep))
+                    (string-join (filter-nonempty (cdr xs) nil) (str sep))
+                    nil)))
+               ((and (equal hb "bytes-concat") (fx= (length es) 2))
+                (let ((xs (eval-static-val-d (nth 1 es) senv fctx seen depth)))
+                  (if (and (pairp xs) (eq (car xs) 'slist)) (string-join (cdr xs) "") nil)))
+               ((and (equal h "set!") (fx>= (length es) 3))
+                (eval-static-val-d (nth 2 es) senv fctx seen depth))
+               ((and (or (equal h "let") (equal h "let*")) (fx>= (length es) 3) (eq (node-kind (nth 1 es)) 'list))
+                (let ((pr (collect-senv-muts-let-bs (node-val (nth 1 es)) senv senv fctx seen depth (map) nil (equal h "let*"))))
+                  (eval-seq-static-val-d (cdr (cdr es)) (nth 0 pr) fctx seen depth)))
+               ((and (equal h "progn") (fx>= (length es) 2))
+                (eval-seq-static-val-d (cdr es) senv fctx seen depth))
+               ((and (equal h "if") (fx>= (length es) 3))
+                (let ((v1 (eval-static-val-d (nth 2 es) senv fctx seen depth))
+                      (v2 (if (fx>= (length es) 4) (eval-static-val-d (nth 3 es) senv fctx seen depth) nil)))
+                  (pick-better-val v1 v2)))
+               ((equal h "cond") (eval-clauses-static-val-d (cdr es) senv fctx seen depth nil))
+               ((and (equal h "match") (fx>= (length es) 3))
+                (eval-clauses-static-val-d (cdr (cdr es)) senv fctx seen depth nil))
+               (t
+                (let ((fb (get (fctx-fbodies fctx) h)))
+                  (if (and (not (null fb)) (not (null (car fb))) (fx> depth 0) (null (get seen h)))
+                    (let* ((callee-senv (bind-call-senv (car fb) (cdr es) senv (fctx-gs fctx) fctx seen (fx- depth 1)))
+                           (res (eval-seq-static-val-d (cdr fb) callee-senv fctx (put seen h t) (fx- depth 1))))
+                      (if (not (null res)) res (get (fctx-gfstr fctx) h)))
+                    (get (fctx-gfstr fctx) h)))))))))
+      (t nil))))
+
+(def- eval-static-val ((nd any) (senv any) (fctx (list any))) -> any
+  (eval-static-val-d nd senv fctx (map) 6))
+
+(def- eval-static-str ((nd any) (senv any) (fctx (list any))) -> any
+  (let ((v (eval-static-val nd senv fctx)))
+    (if (stringp v) v nil)))
+
+;; Applies (list vn tp ep sv) mutations monotonically onto (tmap . senv) or (emap . senv).
+(def- apply-tes-muts-t ((muts (list any)) (tmap any) (senv any)) -> (pair any any)
+  (if (null muts)
+    (cons tmap senv)
+    (let* ((m (car muts)) (vn (str (nth 0 m))) (tp (nth 1 m)) (sv (nth 3 m))
+           (t2 (if tp (put tmap vn t) tmap))
+           (s2 (if (null sv) senv (put senv vn (pick-better-val (get senv vn) sv)))))
+      (apply-tes-muts-t (cdr muts) t2 s2))))
+
+(def- apply-tes-muts-e ((muts (list any)) (emap any) (senv any)) -> (pair any any)
+  (if (null muts)
+    (cons emap senv)
+    (let* ((m (car muts)) (vn (str (nth 0 m))) (ep (nth 2 m)) (sv (nth 3 m))
+           (e2 (if ep (put emap vn t) emap))
+           (s2 (if (null sv) senv (put senv vn (pick-better-val (get senv vn) sv)))))
+      (apply-tes-muts-e (cdr muts) e2 s2))))
+
+(def- collect-tes-muts-let-bs ((bs (list any)) (ot any) (oe any) (os any) (dt any) (de any) (ds any)
+                               (fctx (list any)) (seen-fm any) (acc (list any)) (seq bool)) -> (list any)
+  (if (null bs)
+    (list dt de ds acc)
+    (let ((b (car bs)))
+      (if (and (eq (node-kind b) 'list) (fx>= (length (node-val b)) 2)
+               (eq (node-kind (car (node-val b))) 'sym))
+        (let* ((vn (str (node-val (car (node-val b)))))
+               (rhs (nth 1 (node-val b)))
+               (ct (if seq dt ot)) (ce (if seq de oe)) (cs (if seq ds os))
+               (m1 (collect-tes-muts rhs ct ce cs fctx))
+               (sv (keep-static-val (eval-static-val rhs cs fctx)))
+               (tp (tail-packed-p rhs ct cs fctx))
+               (ep (tail-env-p rhs ce cs fctx))
+               (ot2 (if (or seq (null m1)) ot (car (apply-tes-muts-t m1 ot os))))
+               (oe2 (if (or seq (null m1)) oe (car (apply-tes-muts-e m1 oe os))))
+               (os2 (if (or seq (null m1)) os (cdr (apply-tes-muts-t m1 ot os))))
+               (m1-dst (if seq m1 (filter-muts m1 seen-fm nil)))
+               (dt1 (if (null m1-dst) dt (car (apply-tes-muts-t m1-dst dt ds))))
+               (de1 (if (null m1-dst) de (car (apply-tes-muts-e m1-dst de ds))))
+               (ds1 (if (null m1-dst) ds (cdr (apply-tes-muts-t m1-dst dt ds))))
+               (esc (if seq (filter-muts m1 seen-fm nil) m1)))
+          (collect-tes-muts-let-bs (cdr bs) ot2 oe2 os2 (put dt1 vn (if tp t nil)) (put de1 vn (if ep t nil))
+                                   (put ds1 vn sv) fctx (put seen-fm vn t) (append acc esc) seq))
+        (let* ((ct (if seq dt ot)) (ce (if seq de oe)) (cs (if seq ds os))
+               (m1 (collect-tes-muts b ct ce cs fctx))
+               (ot2 (if (or seq (null m1)) ot (car (apply-tes-muts-t m1 ot os))))
+               (oe2 (if (or seq (null m1)) oe (car (apply-tes-muts-e m1 oe os))))
+               (os2 (if (or seq (null m1)) os (cdr (apply-tes-muts-t m1 ot os))))
+               (m1-dst (if seq m1 (filter-muts m1 seen-fm nil)))
+               (dt1 (if (null m1-dst) dt (car (apply-tes-muts-t m1-dst dt ds))))
+               (de1 (if (null m1-dst) de (car (apply-tes-muts-e m1-dst de ds))))
+               (ds1 (if (null m1-dst) ds (cdr (apply-tes-muts-t m1-dst dt ds))))
+               (esc (if seq (filter-muts m1 seen-fm nil) m1)))
+          (collect-tes-muts-let-bs (cdr bs) ot2 oe2 os2 dt1 de1 ds1 fctx seen-fm (append acc esc) seq))))))
+
+(def- collect-tes-muts-seq ((xs (list any)) (tmap any) (emap any) (senv any) (fctx (list any))
+                            (acc (list any))) -> (list any)
+  (if (null xs)
+    acc
+    (let* ((m1 (collect-tes-muts (car xs) tmap emap senv fctx))
+           (t2 (if (null m1) tmap (car (apply-tes-muts-t m1 tmap senv))))
+           (e2 (if (null m1) emap (car (apply-tes-muts-e m1 emap senv))))
+           (s2 (if (null m1) senv (cdr (apply-tes-muts-t m1 tmap senv)))))
+      (collect-tes-muts-seq (cdr xs) t2 e2 s2 fctx (append acc m1)))))
+
+;; Collects escaping `set!` (vn tp ep sv) mutations inside nd (fast nil when no `set!` is present).
+(def- collect-tes-muts ((nd any) (tmap any) (emap any) (senv any) (fctx (list any))) -> (list any)
+  (if (not (eq (node-kind nd) 'list))
+    nil
+    (let ((es (node-val nd)))
+      (if (null es)
+        nil
+        (let ((hd (car es)))
+          (if (not (eq (node-kind hd) 'sym))
+            (collect-tes-muts-seq es tmap emap senv fctx nil)
+            (let ((h (str (node-val hd))))
+              (cond
+                ((or (equal h "quote") (equal h "lambda")) nil)
+                ((and (equal h "set!") (fx>= (length es) 3) (eq (node-kind (nth 1 es)) 'sym))
+                 (let* ((vn (str (node-val (nth 1 es))))
+                        (rhs (nth 2 es))
+                        (m0 (collect-tes-muts rhs tmap emap senv fctx))
+                        (t1 (if (null m0) tmap (car (apply-tes-muts-t m0 tmap senv))))
+                        (e1 (if (null m0) emap (car (apply-tes-muts-e m0 emap senv))))
+                        (s1 (if (null m0) senv (cdr (apply-tes-muts-t m0 tmap senv))))
+                        (sv (keep-static-val (eval-static-val rhs s1 fctx)))
+                        (tp (tail-packed-p rhs t1 s1 fctx))
+                        (ep (tail-env-p rhs e1 s1 fctx)))
+                   (append m0 (list (list vn tp ep sv)))))
+                ((and (or (equal h "let") (equal h "let*")) (fx>= (length es) 3) (eq (node-kind (nth 1 es)) 'list))
+                 (let* ((bs (node-val (nth 1 es)))
+                        (pr (collect-tes-muts-let-bs bs tmap emap senv tmap emap senv fctx (map) nil (equal h "let*")))
+                        (bm (collect-tes-muts-seq (cdr (cdr es)) (nth 0 pr) (nth 1 pr) (nth 2 pr) fctx nil))
+                        (fm (binding-names-map bs (map))))
+                   (append (nth 3 pr) (filter-muts bm fm nil))))
+                (t (collect-tes-muts-seq (cdr es) tmap emap senv fctx nil))))))))))
+
+;; True when any element in xs satisfies expr-packed-p.
+(def- any-expr-packed-p ((xs (list any)) (tmap any) (senv any) (fctx (list any))) -> bool
+  (and (not (null xs))
+       (or (expr-packed-p (car xs) tmap senv fctx)
+           (any-expr-packed-p (cdr xs) tmap senv fctx))))
+
+;; True when nd directly is, constructs, or references a packed-path literal or tainted symbol.
+(def- expr-packed-p ((nd any) (tmap any) (senv any) (fctx (list any))) -> bool
+  (let ((sv (eval-static-str nd senv fctx)))
+    (cond
+      ((and (stringp sv) (packed-rt-str-p (str sv))) t)
+      ((eq (node-kind nd) 'str) (packed-rt-str-p (str (node-val nd))))
+      ((eq (node-kind nd) 'sym) (not (null (get tmap (str (node-val nd))))))
+      ((eq (node-kind nd) 'list)
+       (let ((es (node-val nd)))
+         (cond
+           ((null es) nil)
+           ((and (sym-node-p (car es) "let") (fx>= (length es) 3) (eq (node-kind (nth 1 es)) 'list))
+            (let ((pr (extend-let-ts (node-val (nth 1 es)) tmap senv tmap senv fctx (map))))
+              (or (any-binding-rhs-packed-p (node-val (nth 1 es)) tmap senv fctx)
+                  (any-expr-packed-p (cdr (cdr es)) (car pr) (cdr pr) fctx))))
+           ((and (sym-node-p (car es) "let*") (fx>= (length es) 3) (eq (node-kind (nth 1 es)) 'list))
+            (let ((pr (extend-letstar-ts (node-val (nth 1 es)) tmap senv fctx nil)))
+              (or (nth 2 pr) (any-expr-packed-p (cdr (cdr es)) (nth 0 pr) (nth 1 pr) fctx))))
+           (t (any-expr-packed-p es tmap senv fctx)))))
+      (t nil))))
+
+(def- any-binding-rhs-packed-p ((bs (list any)) (tmap any) (senv any) (fctx (list any))) -> bool
+  (if (null bs)
+    nil
+    (let ((b (car bs)))
+      (or (and (eq (node-kind b) 'list) (fx>= (length (node-val b)) 2)
+               (expr-packed-p (nth 1 (node-val b)) tmap senv fctx))
+          (any-binding-rhs-packed-p (cdr bs) tmap senv fctx)))))
+
+(def- extend-let-ts ((bs (list any)) (ot any) (os any) (dt any) (ds any) (fctx (list any)) (seen-fm any)) -> (pair any any)
+  (if (null bs)
+    (cons dt ds)
+    (let ((b (car bs)))
+      (if (and (eq (node-kind b) 'list) (fx>= (length (node-val b)) 2)
+               (eq (node-kind (car (node-val b))) 'sym))
+        (let* ((vn (str (node-val (car (node-val b)))))
+               (rhs (nth 1 (node-val b)))
+               (m1 (collect-tes-muts rhs ot (map) os fctx))
+               (sv (keep-static-val (eval-static-val rhs os fctx)))
+               (tp (tail-packed-p rhs ot os fctx))
+               (op (if (null m1) (cons ot os) (apply-tes-muts-t m1 ot os)))
+               (m1-u (filter-muts m1 seen-fm nil))
+               (dp (if (null m1-u) (cons dt ds) (apply-tes-muts-t m1-u dt ds))))
+          (extend-let-ts (cdr bs) (car op) (cdr op) (put (car dp) vn (if tp t nil)) (put (cdr dp) vn sv)
+                         fctx (put seen-fm vn t)))
+        (extend-let-ts (cdr bs) ot os dt ds fctx seen-fm)))))
+
+(def- extend-letstar-ts ((bs (list any)) (ct any) (cs any) (fctx (list any)) (hit bool)) -> (list any)
+  (if (null bs)
+    (list ct cs hit)
+    (let ((b (car bs)))
+      (if (and (eq (node-kind b) 'list) (fx>= (length (node-val b)) 2)
+               (eq (node-kind (car (node-val b))) 'sym))
+        (let* ((vn (str (node-val (car (node-val b)))))
+               (rhs (nth 1 (node-val b)))
+               (hit2 (or hit (expr-packed-p rhs ct cs fctx)))
+               (m1 (collect-tes-muts rhs ct (map) cs fctx))
+               (sv (keep-static-val (eval-static-val rhs cs fctx)))
+               (tp (tail-packed-p rhs ct cs fctx))
+               (cp (if (null m1) (cons ct cs) (apply-tes-muts-t m1 ct cs))))
+          (extend-letstar-ts (cdr bs) (put (car cp) vn (if tp t nil)) (put (cdr cp) vn sv) fctx hit2))
+        (extend-letstar-ts (cdr bs) ct cs fctx hit)))))
+
+;; True when any element in xs satisfies expr-env-p.
+(def- any-expr-env-p ((xs (list any)) (emap any) (senv any) (fctx (list any))) -> bool
+  (and (not (null xs))
+       (or (expr-env-p (car xs) emap senv fctx)
+           (any-expr-env-p (cdr xs) emap senv fctx))))
+
+(def- any-binding-rhs-env-p ((bs (list any)) (emap any) (senv any) (fctx (list any))) -> bool
+  (if (null bs)
+    nil
+    (let ((b (car bs)))
+      (or (and (eq (node-kind b) 'list) (fx>= (length (node-val b)) 2)
+               (expr-env-p (nth 1 (node-val b)) emap senv fctx))
+          (any-binding-rhs-env-p (cdr bs) emap senv fctx)))))
+
+(def- extend-let-es ((bs (list any)) (oe any) (os any) (de any) (ds any) (fctx (list any)) (seen-fm any)) -> (pair any any)
+  (if (null bs)
+    (cons de ds)
+    (let ((b (car bs)))
+      (if (and (eq (node-kind b) 'list) (fx>= (length (node-val b)) 2)
+               (eq (node-kind (car (node-val b))) 'sym))
+        (let* ((vn (str (node-val (car (node-val b)))))
+               (rhs (nth 1 (node-val b)))
+               (m1 (collect-tes-muts rhs (map) oe os fctx))
+               (sv (keep-static-val (eval-static-val rhs os fctx)))
+               (ep (tail-env-p rhs oe os fctx))
+               (op (if (null m1) (cons oe os) (apply-tes-muts-e m1 oe os)))
+               (m1-u (filter-muts m1 seen-fm nil))
+               (dp (if (null m1-u) (cons de ds) (apply-tes-muts-e m1-u de ds))))
+          (extend-let-es (cdr bs) (car op) (cdr op) (put (car dp) vn (if ep t nil)) (put (cdr dp) vn sv)
+                         fctx (put seen-fm vn t)))
+        (extend-let-es (cdr bs) oe os de ds fctx seen-fm)))))
+
+(def- extend-letstar-es ((bs (list any)) (ce any) (cs any) (fctx (list any)) (hit bool)) -> (list any)
+  (if (null bs)
+    (list ce cs hit)
+    (let ((b (car bs)))
+      (if (and (eq (node-kind b) 'list) (fx>= (length (node-val b)) 2)
+               (eq (node-kind (car (node-val b))) 'sym))
+        (let* ((vn (str (node-val (car (node-val b)))))
+               (rhs (nth 1 (node-val b)))
+               (hit2 (or hit (expr-env-p rhs ce cs fctx)))
+               (m1 (collect-tes-muts rhs (map) ce cs fctx))
+               (sv (keep-static-val (eval-static-val rhs cs fctx)))
+               (ep (tail-env-p rhs ce cs fctx))
+               (cp (if (null m1) (cons ce cs) (apply-tes-muts-e m1 ce cs))))
+          (extend-letstar-es (cdr bs) (put (car cp) vn (if ep t nil)) (put (cdr cp) vn sv) fctx hit2))
+        (extend-letstar-es (cdr bs) ce cs fctx hit)))))
+
+;; True when nd directly is or references an ALIEN_ML_RT* / --rt-bin env-override key.
+(def- expr-env-p ((nd any) (emap any) (senv any) (fctx (list any))) -> bool
+  (let ((sv (eval-static-str nd senv fctx)))
+    (cond
+      ((and (stringp sv) (env-flag-key-str-p (str sv))) t)
+      ((eq (node-kind nd) 'str) (env-flag-key-str-p (str (node-val nd))))
+      ((eq (node-kind nd) 'sym) (not (null (get emap (str (node-val nd))))))
+      ((eq (node-kind nd) 'list)
+       (let ((es (node-val nd)))
+         (cond
+           ((null es) nil)
+           ((and (sym-node-p (car es) "let") (fx>= (length es) 3) (eq (node-kind (nth 1 es)) 'list))
+            (let ((pr (extend-let-es (node-val (nth 1 es)) emap senv emap senv fctx (map))))
+              (or (any-binding-rhs-env-p (node-val (nth 1 es)) emap senv fctx)
+                  (any-expr-env-p (cdr (cdr es)) (car pr) (cdr pr) fctx))))
+           ((and (sym-node-p (car es) "let*") (fx>= (length es) 3) (eq (node-kind (nth 1 es)) 'list))
+            (let ((pr (extend-letstar-es (node-val (nth 1 es)) emap senv fctx nil)))
+              (or (nth 2 pr) (any-expr-env-p (cdr (cdr es)) (nth 0 pr) (nth 1 pr) fctx))))
+           (t (any-expr-env-p es emap senv fctx)))))
+      (t nil))))
+
+;; Evaluates a sequence of body statements for tail-packed-p, threading all `set!` updates.
+(def- seq-tail-packed-p ((xs (list any)) (tmap any) (senv any) (fctx (list any))) -> bool
+  (cond
+    ((null xs) nil)
+    ((null (cdr xs)) (tail-packed-p (car xs) tmap senv fctx))
+    (t
+     (let* ((m1 (collect-tes-muts (car xs) tmap (map) senv fctx))
+            (pr (if (null m1) (cons tmap senv) (apply-tes-muts-t m1 tmap senv))))
+       (seq-tail-packed-p (cdr xs) (car pr) (cdr pr) fctx)))))
+
+;; True when any cond/match clause's tail body satisfies tail-packed-p.
+(def- clauses-tail-packed-p ((cs (list any)) (tmap any) (senv any) (fctx (list any))) -> bool
+  (if (null cs)
+    nil
+    (let ((c (car cs)))
+      (or (and (eq (node-kind c) 'list) (fx>= (length (node-val c)) 2)
+               (seq-tail-packed-p (cdr (node-val c)) tmap senv fctx))
+          (clauses-tail-packed-p (cdr cs) tmap senv fctx)))))
+
+;; True when the return value (tail position) of nd evaluates to or depends on a packed path.
+(def- tail-packed-p ((nd any) (tmap any) (senv any) (fctx (list any))) -> bool
+  (cond
+    ((null nd) nil)
+    ((not (eq (node-kind nd) 'list)) (expr-packed-p nd tmap senv fctx))
+    (t
+     (let ((es (node-val nd)))
+       (if (or (null es) (not (eq (node-kind (car es)) 'sym)))
+         (expr-packed-p nd tmap senv fctx)
+         (let ((h (str (node-val (car es)))))
+           (cond
+             ((and (equal h "let") (fx>= (length es) 3) (eq (node-kind (nth 1 es)) 'list))
+              (let ((pr (extend-let-ts (node-val (nth 1 es)) tmap senv tmap senv fctx (map))))
+                (seq-tail-packed-p (cdr (cdr es)) (car pr) (cdr pr) fctx)))
+             ((and (equal h "let*") (fx>= (length es) 3) (eq (node-kind (nth 1 es)) 'list))
+              (let ((pr (extend-letstar-ts (node-val (nth 1 es)) tmap senv fctx nil)))
+                (seq-tail-packed-p (cdr (cdr es)) (nth 0 pr) (nth 1 pr) fctx)))
+             ((equal h "progn")
+              (if (fx< (length es) 2) nil (seq-tail-packed-p (cdr es) tmap senv fctx)))
+             ((equal h "if")
+              (or (and (fx>= (length es) 3) (tail-packed-p (nth 2 es) tmap senv fctx))
+                  (and (fx>= (length es) 4) (tail-packed-p (nth 3 es) tmap senv fctx))))
+             ((equal h "cond") (clauses-tail-packed-p (cdr es) tmap senv fctx))
+             ((equal h "match") (if (fx< (length es) 3) nil (clauses-tail-packed-p (cdr (cdr es)) tmap senv fctx)))
+             ((equal h "lambda")
+              (if (fx< (length es) 3) nil (seq-tail-packed-p (skip-sig (cdr (cdr es))) tmap senv fctx)))
+             (t (expr-packed-p nd tmap senv fctx)))))))))
+
+;; Evaluates a sequence of body statements for tail-env-p, threading all `set!` updates.
+(def- seq-tail-env-p ((xs (list any)) (emap any) (senv any) (fctx (list any))) -> bool
+  (cond
+    ((null xs) nil)
+    ((null (cdr xs)) (tail-env-p (car xs) emap senv fctx))
+    (t
+     (let* ((m1 (collect-tes-muts (car xs) (map) emap senv fctx))
+            (pr (if (null m1) (cons emap senv) (apply-tes-muts-e m1 emap senv))))
+       (seq-tail-env-p (cdr xs) (car pr) (cdr pr) fctx)))))
+
+(def- clauses-tail-env-p ((cs (list any)) (emap any) (senv any) (fctx (list any))) -> bool
+  (if (null cs)
+    nil
+    (let ((c (car cs)))
+      (or (and (eq (node-kind c) 'list) (fx>= (length (node-val c)) 2)
+               (seq-tail-env-p (cdr (node-val c)) emap senv fctx))
+          (clauses-tail-env-p (cdr cs) emap senv fctx)))))
+
+;; True when the return value (tail position) of nd evaluates to an env-override key.
+(def- tail-env-p ((nd any) (emap any) (senv any) (fctx (list any))) -> bool
+  (cond
+    ((null nd) nil)
+    ((not (eq (node-kind nd) 'list)) (expr-env-p nd emap senv fctx))
+    (t
+     (let ((es (node-val nd)))
+       (if (or (null es) (not (eq (node-kind (car es)) 'sym)))
+         (expr-env-p nd emap senv fctx)
+         (let ((h (str (node-val (car es)))))
+           (cond
+             ((and (equal h "let") (fx>= (length es) 3) (eq (node-kind (nth 1 es)) 'list))
+              (let ((pr (extend-let-es (node-val (nth 1 es)) emap senv emap senv fctx (map))))
+                (seq-tail-env-p (cdr (cdr es)) (car pr) (cdr pr) fctx)))
+             ((and (equal h "let*") (fx>= (length es) 3) (eq (node-kind (nth 1 es)) 'list))
+              (let ((pr (extend-letstar-es (node-val (nth 1 es)) emap senv fctx nil)))
+                (seq-tail-env-p (cdr (cdr es)) (nth 0 pr) (nth 1 pr) fctx)))
+             ((equal h "progn")
+              (if (fx< (length es) 2) nil (seq-tail-env-p (cdr es) emap senv fctx)))
+             ((equal h "if")
+              (or (and (fx>= (length es) 3) (tail-env-p (nth 2 es) emap senv fctx))
+                  (and (fx>= (length es) 4) (tail-env-p (nth 3 es) emap senv fctx))))
+             ((equal h "cond") (clauses-tail-env-p (cdr es) emap senv fctx))
+             ((equal h "match") (if (fx< (length es) 3) nil (clauses-tail-env-p (cdr (cdr es)) emap senv fctx)))
+             ((equal h "lambda")
+              (if (fx< (length es) 3) nil (seq-tail-env-p (skip-sig (cdr (cdr es))) emap senv fctx)))
+             (t (expr-env-p nd emap senv fctx)))))))))
+
+;; True when every expr in xs satisfies pure-inspector-expr-p.
+(def- all-inspector-p ((xs (list any)) (imap any) (ifns any)) -> bool
+  (or (null xs)
+      (and (pure-inspector-expr-p (car xs) imap ifns) (all-inspector-p (cdr xs) imap ifns))))
+
+;; Lexically extends imap for let (parallel) or let* (sequential) inside pure-inspector-expr-p.
+(def- extend-let-im ((bs (list any)) (oim any) (dim any) (ifns any) (seq bool)) -> any
+  (if (null bs)
+    dim
+    (let ((b (car bs)))
+      (if (and (eq (node-kind b) 'list) (fx>= (length (node-val b)) 2)
+               (eq (node-kind (car (node-val b))) 'sym))
+        (let* ((vn (str (node-val (car (node-val b)))))
+               (ok (pure-inspector-expr-p (nth 1 (node-val b)) (if seq dim oim) ifns))
+               (dim2 (put dim vn (if ok t nil))))
+          (extend-let-im (cdr bs) oim dim2 ifns seq))
+        (extend-let-im (cdr bs) oim dim ifns seq)))))
+
+;; True when nd provably resolves ONLY to a read-only ELF/Mach-O inspection tool (or nil).
+(def- pure-inspector-expr-p ((nd any) (imap any) (ifns any)) -> bool
+  (let ((k (node-kind nd)))
+    (cond
+      ((eq k 'str) (inspector-tool-str-p (str (node-val nd))))
+      ((eq k 'sym)
+       (let ((s (str (node-val nd))))
+         (or (equal s "nil") (not (null (get imap s))))))
+      ((eq k 'list)
+       (let ((es (node-val nd)))
+         (if (or (null es) (not (eq (node-kind (car es)) 'sym)))
+           nil
+           (let* ((h (str (node-val (car es)))) (hb (sym-base h)))
+             (cond
+               ((and (or (equal hb "which") (equal hb "sys-which") (equal hb "tool")) (fx= (length es) 2))
+                (and (eq (node-kind (nth 1 es)) 'str) (inspector-tool-str-p (str (node-val (nth 1 es))))))
+               ((and (equal hb "str") (fx= (length es) 2))
+                (pure-inspector-expr-p (nth 1 es) imap ifns))
+               ((equal h "if")
+                (and (fx>= (length es) 3)
+                     (pure-inspector-expr-p (nth 2 es) imap ifns)
+                     (or (fx< (length es) 4) (pure-inspector-expr-p (nth 3 es) imap ifns))))
+               ((equal h "or") (and (fx>= (length es) 2) (all-inspector-p (cdr es) imap ifns)))
+               ((and (or (equal h "let") (equal h "let*")) (fx>= (length es) 3) (eq (node-kind (nth 1 es)) 'list))
+                (let ((im2 (extend-let-im (node-val (nth 1 es)) imap imap ifns (equal h "let*"))))
+                  (pure-inspector-expr-p (last-node (cdr (cdr es))) im2 ifns)))
+               ((and (fx= (length es) 1) (not (null (get ifns h)))) t)
+               (t nil))))))
+      (t nil))))
+
+;; Collects 0-arg helper functions whose tail expression is a pure read-only inspector lookup (e.g. find-readelf).
+(def- collect-insp-fns ((forms (list any)) (ifns any)) -> any
+  (if (null forms)
+    ifns
+    (let ((td (parse-top-def (car forms))))
+      (if (and (not (null td)) (nth 1 td) (null (nth 2 td)) (not (null (nth 3 td))))
+        (let* ((body (nth 3 td))
+               (ok (pure-inspector-expr-p (last-node body) (map) ifns)))
+          (collect-insp-fns (cdr forms) (if ok (put ifns (str (car td)) t) ifns)))
+        (collect-insp-fns (cdr forms) ifns)))))
+
+;; ---------------------------------------------------------------------------
+;; Lexical environment & scope-safe mutation helpers
+;; ---------------------------------------------------------------------------
+
+;; Lexical env tuple: (list lt le ls im)
+(def- bind-var-env ((vn str) (rhs any) (eval-env (list any)) (dst-env (list any)) (fctx (list any)) (ifns any)) -> (list any)
+  (let* ((sv (keep-static-val (eval-static-val rhs (nth 2 eval-env) fctx)))
+         (tp (tail-packed-p rhs (nth 0 eval-env) (nth 2 eval-env) fctx))
+         (ep (tail-env-p rhs (nth 1 eval-env) (nth 2 eval-env) fctx))
+         (ip (pure-inspector-expr-p rhs (nth 3 eval-env) ifns)))
+    (list (put (nth 0 dst-env) vn (if tp t nil))
+          (put (nth 1 dst-env) vn (if ep t nil))
+          (put (nth 2 dst-env) vn sv)
+          (put (nth 3 dst-env) vn (if ip t nil)))))
+
+;; Shadows parameter names with nil (or supplied parameter summaries for callee bodies).
+(def- apply-fn-params ((ps (list str)) (pm-t any) (pm-e any) (pm-s any) (env (list any))) -> (list any)
+  (if (null ps)
+    env
+    (let* ((p (car ps))
+           (tv (if (null pm-t) nil (get pm-t p)))
+           (ev (if (null pm-e) nil (get pm-e p)))
+           (sv (if (null pm-s) nil (get pm-s p))))
+      (apply-fn-params (cdr ps) pm-t pm-e pm-s
+                       (list (put (nth 0 env) p (if tv t nil))
+                             (put (nth 1 env) p (if ev t nil))
+                             (put (nth 2 env) p sv)
+                             (put (nth 3 env) p nil))))))
+
+;; Collects variable names introduced by a let/let* binding list into a frame map.
+(def- binding-names-map ((bs (list any)) (fm any)) -> any
+  (if (null bs)
+    fm
+    (let ((b (car bs)))
+      (if (and (eq (node-kind b) 'list) (fx>= (length (node-val b)) 2)
+               (eq (node-kind (car (node-val b))) 'sym))
+        (binding-names-map (cdr bs) (put fm (str (node-val (car (node-val b)))) t))
+        (binding-names-map (cdr bs) fm)))))
+
+(def- str-list-map ((xs (list str)) (fm any)) -> any
+  (if (null xs) fm (str-list-map (cdr xs) (put fm (car xs) t))))
+
+;; Filters a set!-mutation alist `(list (list vn tp ep sv ip) ...)`, dropping any vars bound in frame fm.
+(def- filter-muts ((muts (list any)) (fm any) (acc (list any))) -> (list any)
+  (if (null muts)
+    (reverse acc)
+    (let ((m (car muts)))
+      (if (not (null (get fm (str (nth 0 m)))))
+        (filter-muts (cdr muts) fm acc)
+        (filter-muts (cdr muts) fm (cons m acc))))))
+
+;; Applies a set!-mutation alist monotonically onto a lexical env (for enclosing scopes / while loops).
+(def- apply-muts-env ((muts (list any)) (env (list any))) -> (list any)
+  (if (null muts)
+    env
+    (let* ((m (car muts)) (vn (str (nth 0 m)))
+           (tp (nth 1 m)) (ep (nth 2 m)) (sv (nth 3 m)) (ip (nth 4 m))
+           (lt (nth 0 env)) (le (nth 1 env)) (ls (nth 2 env)) (im (nth 3 env))
+           (lt2 (if tp (put lt vn t) lt))
+           (le2 (if ep (put le vn t) le))
+           (ls2 (if (null sv) ls (put ls vn (pick-better-val (get ls vn) sv))))
+           (im2 (if ip im (put im vn nil))))
+      (apply-muts-env (cdr muts) (list lt2 le2 ls2 im2)))))
+
+;; Applies surviving top-level set! mutations into global maps (gt, ge, gs), tracking a direct boolean changed bit.
+;; Returns (list gt ge gs changed).
+(def- apply-muts-global ((muts (list any)) (gt any) (ge any) (gs any) (ch bool)) -> (list any)
+  (if (null muts)
+    (list gt ge gs ch)
+    (let* ((m (car muts)) (vn (str (nth 0 m)))
+           (tp (nth 1 m)) (ep (nth 2 m)) (sv (nth 3 m))
+           (add-t (and tp (null (get gt vn))))
+           (add-e (and ep (null (get ge vn))))
+           (cur-s (get gs vn))
+           (best-s (if (null sv) cur-s (pick-better-val cur-s sv)))
+           (add-s (and (not (null best-s)) (not (equal cur-s best-s))))
+           (gt2 (if add-t (put gt vn t) gt))
+           (ge2 (if add-e (put ge vn t) ge))
+           (gs2 (if add-s (put gs vn best-s) gs)))
+      (apply-muts-global (cdr muts) gt2 ge2 gs2 (or ch add-t add-e add-s)))))
+
+;; ---------------------------------------------------------------------------
+;; Linear global + interprocedural fixpoint (zero length/map-keys calls)
+;; ---------------------------------------------------------------------------
+
+(def- collect-fn-defs ((forms (list any)) (fdefs any)) -> any
+  (if (null forms)
+    fdefs
+    (let ((td (parse-top-def (car forms))))
+      (if (and (not (null td)) (nth 1 td))
+        (collect-fn-defs (cdr forms) (put fdefs (str (car td)) (nth 2 td)))
+        (let ((dm (parse-defmacro (car forms))))
+          (if (not (null dm))
+            (let* ((fps (nth 1 dm))
+                   (rn (str (nth 2 dm)))
+                   (all-ps (if (fx> (len rn) 0) (append fps (list "&rest" rn)) fps)))
+              (collect-fn-defs (cdr forms) (put fdefs (str (car dm)) all-ps)))
+            (collect-fn-defs (cdr forms) fdefs)))))))
+
+;; Propagates one call-site argument into callee parameter pn in cst.
+(def- prop-one-arg ((callee str) (pn str) (arg any) (env (list any)) (fctx (list any)) (cst (list any))) -> (list any)
+  (let* ((lt (nth 0 env)) (le (nth 1 env)) (ls (nth 2 env))
+         (pt (nth 0 cst)) (pe (nth 1 cst)) (ps-m (nth 2 cst)) (ch (nth 3 cst))
+         (cur-t (or (get pt callee) (map)))
+         (cur-e (or (get pe callee) (map)))
+         (cur-s (or (get ps-m callee) (map)))
+         (add-t (and (expr-packed-p arg lt ls fctx) (null (get cur-t pn))))
+         (add-e (and (expr-env-p arg le ls fctx) (null (get cur-e pn))))
+         (sv (keep-static-val (eval-static-val arg ls fctx)))
+         (prev-s (get cur-s pn))
+         (best-s (if (null sv) prev-s (pick-better-val prev-s sv)))
+         (add-s (and (not (null best-s)) (not (equal prev-s best-s))))
+         (pt2 (if add-t (put pt callee (put cur-t pn t)) pt))
+         (pe2 (if add-e (put pe callee (put cur-e pn t)) pe))
+         (ps2 (if add-s (put ps-m callee (put cur-s pn best-s)) ps-m)))
+    (list pt2 pe2 ps2 (or ch add-t add-e add-s))))
+
+;; Propagates tainted/env/static-string arguments of calls `(callee a0 ...)` into ptaint/penv/pstr (including &rest).
+;; Call-prop state: (list ptaint penv pstr changed)
+(def- prop-call-args ((callee str) (ps (list str)) (args (list any))
+                      (env (list any)) (fctx (list any)) (cst (list any))) -> (list any)
+  (if (or (null ps) (null args))
+    cst
+    (let ((pn (car ps)))
+      (if (and (or (equal pn "&rest") (equal pn "&body")) (not (null (cdr ps))))
+        (prop-call-args callee ps (cdr args) env fctx (prop-one-arg callee (car (cdr ps)) (car args) env fctx cst))
+        (prop-call-args callee (cdr ps) (cdr args) env fctx (prop-one-arg callee pn (car args) env fctx cst))))))
+
+;; Lexically walks let/let* binding RHSs, propagating set! mutations into subsequent bindings & body.
+;; Returns (list dst-env cst esc-muts).
+(def- prop-let-rhs ((bs (list any)) (eval-env (list any)) (dst-env (list any)) (fdefs any) (fctx (list any))
+                    (ifns any) (cst (list any)) (muts (list any)) (seen-fm any) (seq bool)) -> (list any)
+  (if (null bs)
+    (list dst-env cst muts)
+    (let ((b (car bs)))
+      (if (and (eq (node-kind b) 'list) (fx>= (length (node-val b)) 2)
+               (eq (node-kind (car (node-val b))) 'sym))
+        (let* ((vn (str (node-val (car (node-val b)))))
+               (rhs (nth 1 (node-val b)))
+               (cur-eval (if seq dst-env eval-env))
+               (r (prop-calls-node rhs fdefs cur-eval fctx ifns cst))
+               (m1 (cdr r))
+               (eval2 (if (or seq (null m1)) eval-env (apply-muts-env m1 eval-env)))
+               (m1-dst (if seq m1 (filter-muts m1 seen-fm nil)))
+               (dst1 (if (null m1-dst) dst-env (apply-muts-env m1-dst dst-env)))
+               (dst2 (bind-var-env vn rhs cur-eval dst1 fctx ifns))
+               (esc (if seq (filter-muts m1 seen-fm nil) m1)))
+          (prop-let-rhs (cdr bs) eval2 dst2 fdefs fctx ifns (car r) (append muts esc) (put seen-fm vn t) seq))
+        (let* ((cur-eval (if seq dst-env eval-env))
+               (r (prop-calls-node b fdefs cur-eval fctx ifns cst))
+               (m1 (cdr r))
+               (eval2 (if (or seq (null m1)) eval-env (apply-muts-env m1 eval-env)))
+               (m1-dst (if seq m1 (filter-muts m1 seen-fm nil)))
+               (dst1 (if (null m1-dst) dst-env (apply-muts-env m1-dst dst-env)))
+               (esc (if seq (filter-muts m1 seen-fm nil) m1)))
+          (prop-let-rhs (cdr bs) eval2 dst1 fdefs fctx ifns (car r) (append muts esc) seen-fm seq))))))
+
+(def- prop-lambda-args ((ps (list str)) (args (list any)) (eval-env (list any)) (dst-env (list any))
+                        (fdefs any) (fctx (list any)) (ifns any) (cst (list any)) (muts (list any))) -> (list any)
+  (cond
+    ((and (null ps) (null args)) (list dst-env cst muts))
+    ((null args)
+     (prop-lambda-args (cdr ps) nil eval-env
+                       (list (put (nth 0 dst-env) (car ps) nil) (put (nth 1 dst-env) (car ps) nil)
+                             (put (nth 2 dst-env) (car ps) nil) (put (nth 3 dst-env) (car ps) nil))
+                       fdefs fctx ifns cst muts))
+    ((null ps)
+     (let ((r (prop-calls-node (car args) fdefs eval-env fctx ifns cst)))
+       (prop-lambda-args nil (cdr args) eval-env dst-env fdefs fctx ifns (car r) (append muts (cdr r)))))
+    (t
+     (let* ((r (prop-calls-node (car args) fdefs eval-env fctx ifns cst))
+            (dst2 (bind-var-env (car ps) (car args) eval-env dst-env fctx ifns)))
+       (prop-lambda-args (cdr ps) (cdr args) eval-env dst2 fdefs fctx ifns (car r) (append muts (cdr r)))))))
+
+(def- prop-calls-seq ((xs (list any)) (fdefs any) (env (list any)) (fctx (list any)) (ifns any)
+                      (cst (list any)) (muts (list any))) -> (pair any (list any))
+  (if (null xs)
+    (cons cst muts)
+    (let* ((r (prop-calls-node (car xs) fdefs env fctx ifns cst))
+           (m1 (cdr r))
+           (env2 (if (null m1) env (apply-muts-env m1 env))))
+      (prop-calls-seq (cdr xs) fdefs env2 fctx ifns (car r) (append muts m1)))))
+
+(def- prop-calls-node ((nd any) (fdefs any) (env (list any)) (fctx (list any)) (ifns any)
+                       (cst (list any))) -> (pair any (list any))
+  (if (not (eq (node-kind nd) 'list))
+    (cons cst nil)
+    (let ((es (node-val nd)))
+      (if (null es)
+        (cons cst nil)
+        (let ((hd (car es)))
+          (cond
+            ((and (eq (node-kind hd) 'sym)
+                  (or (equal (str (node-val hd)) "let") (equal (str (node-val hd)) "let*"))
+                  (fx>= (length es) 3) (eq (node-kind (nth 1 es)) 'list))
+             (let* ((bs (node-val (nth 1 es)))
+                    (seq (equal (str (node-val hd)) "let*"))
+                    (pr (prop-let-rhs bs env env fdefs fctx ifns cst nil (map) seq))
+                    (br (prop-calls-seq (cdr (cdr es)) fdefs (nth 0 pr) fctx ifns (nth 1 pr) nil))
+                    (fm (binding-names-map bs (map))))
+               (cons (car br) (append (nth 2 pr) (filter-muts (cdr br) fm nil)))))
+            ((and (eq (node-kind hd) 'sym) (equal (str (node-val hd)) "set!")
+                  (fx>= (length es) 3) (eq (node-kind (nth 1 es)) 'sym))
+             (let* ((vn (str (node-val (nth 1 es))))
+                    (rhs (nth 2 es))
+                    (r (prop-calls-node rhs fdefs env fctx ifns cst))
+                    (m0 (cdr r))
+                    (env1 (if (null m0) env (apply-muts-env m0 env)))
+                    (sv (keep-static-val (eval-static-val rhs (nth 2 env1) fctx)))
+                    (tp (tail-packed-p rhs (nth 0 env1) (nth 2 env1) fctx))
+                    (ep (tail-env-p rhs (nth 1 env1) (nth 2 env1) fctx))
+                    (ip (pure-inspector-expr-p rhs (nth 3 env1) ifns)))
+               (cons (car r) (append m0 (list (list vn tp ep sv ip))))))
+            ((and (eq (node-kind hd) 'sym) (equal (str (node-val hd)) "lambda")
+                  (fx>= (length es) 3) (eq (node-kind (nth 1 es)) 'list))
+             (let* ((lps (extract-param-names (node-val (nth 1 es)) nil))
+                    (lbody (skip-sig (cdr (cdr es))))
+                    (env2 (apply-fn-params lps nil nil nil env))
+                    (br (prop-calls-seq lbody fdefs env2 fctx ifns cst nil)))
+               (cons (car br) (filter-muts (cdr br) (str-list-map lps (map)) nil))))
+            ((and (eq (node-kind hd) 'list) (fx>= (length (node-val hd)) 3)
+                  (sym-node-p (car (node-val hd)) "lambda")
+                  (eq (node-kind (nth 1 (node-val hd))) 'list))
+             (let* ((lps (extract-param-names (node-val (nth 1 (node-val hd))) nil))
+                    (lbody (skip-sig (cdr (cdr (node-val hd)))))
+                    (ar (prop-lambda-args lps (cdr es) env env fdefs fctx ifns cst nil))
+                    (br (prop-calls-seq lbody fdefs (nth 0 ar) fctx ifns (nth 1 ar) nil)))
+               (cons (car br) (append (nth 2 ar) (filter-muts (cdr br) (str-list-map lps (map)) nil)))))
+            ((and (eq (node-kind hd) 'sym) (equal (str (node-val hd)) "while") (fx>= (length es) 3))
+             (let* ((r1 (prop-calls-seq (cdr es) fdefs env fctx ifns cst nil))
+                    (env2 (if (null (cdr r1)) env (apply-muts-env (cdr r1) env))))
+               (prop-calls-seq (cdr es) fdefs env2 fctx ifns (car r1) nil)))
+            (t
+             (let ((cst1 (if (eq (node-kind hd) 'sym)
+                           (let ((ps (get fdefs (str (node-val hd)))))
+                             (if (not (null ps))
+                               (prop-call-args (str (node-val hd)) ps (cdr es) env fctx cst)
+                               cst))
+                           cst)))
+               (prop-calls-seq es fdefs env fctx ifns cst1 nil)))))))))
+
+;; Runs one linear global fixpoint pass over all top-level forms.
+;; Global state: (list gt ge gs gfstr pt pe pstr changed)
+(def- global-pass ((forms (list any)) (fdefs any) (fbodies any) (ifns any) (gst (list any))) -> (list any)
+  (if (null forms)
+    gst
+    (let* ((f (car forms))
+           (gt (nth 0 gst)) (ge (nth 1 gst)) (gs (nth 2 gst)) (gfstr (nth 3 gst))
+           (pt (nth 4 gst)) (pe (nth 5 gst)) (ps-m (nth 6 gst)) (ch (nth 7 gst))
+           (fctx (mk-fctx gfstr fbodies gs))
+           (td (parse-top-def f))
+           (dm (if (null td) (parse-defmacro f) nil))
+           (fn-name (cond ((not (null td)) (str (car td))) ((not (null dm)) (str (car dm))) (t "")))
+           (is-fn (or (and (not (null td)) (nth 1 td)) (not (null dm))))
+           (params (cond
+                     ((not (null td)) (nth 2 td))
+                     ((not (null dm))
+                      (let ((rn (str (nth 2 dm))))
+                        (if (fx> (len rn) 0) (append (nth 1 dm) (list rn)) (nth 1 dm))))
+                     (t nil)))
+           (body (cond ((not (null td)) (nth 3 td)) ((not (null dm)) (list (nth 3 dm))) (t nil)))
+           (base-env (list gt ge gs (map)))
+           (self-env (if is-fn (apply-fn-params params nil nil nil base-env) base-env))
+           (call-env (if is-fn
+                       (apply-fn-params params (get pt fn-name) (get pe fn-name) (get ps-m fn-name) base-env)
+                       base-env))
+           (pr (if (and (null td) (null dm))
+                 (prop-calls-node f fdefs base-env fctx ifns (list pt pe ps-m nil))
+                 (prop-calls-seq body fdefs call-env fctx ifns (list pt pe ps-m nil) nil)))
+           (cst (car pr))
+           (top-muts (if is-fn (filter-muts (cdr pr) (str-list-map params (map)) nil) (cdr pr)))
+           (gm (apply-muts-global top-muts gt ge gs nil))
+           (gt1 (nth 0 gm)) (ge1 (nth 1 gm)) (gs1 (nth 2 gm)) (g-ch (nth 3 gm))
+           (fctx1 (mk-fctx gfstr fbodies gs1))
+           (add-gt (and (not (null td)) (not (null body)) (null (get gt1 fn-name))
+                        (seq-tail-packed-p body (nth 0 self-env) (nth 2 self-env) fctx1)))
+           (add-ge (and (not (null td)) (not (null body)) (null (get ge1 fn-name))
+                        (seq-tail-env-p body (nth 1 self-env) (nth 2 self-env) fctx1)))
+           (gt2 (if add-gt (put gt1 fn-name t) gt1))
+           (ge2 (if add-ge (put ge1 fn-name t) ge1))
+           (sv (if (and (not (null td)) (not (null body)))
+                 (keep-static-val (eval-seq-static-val body (nth 2 self-env) fctx1))
+                 nil))
+           (cur-gs (get gs1 fn-name))
+           (best-gs (if (and (not (null td)) (not is-fn) (not (null sv))) (pick-better-val cur-gs sv) cur-gs))
+           (add-gs (and (not (null td)) (not is-fn) (not (null best-gs)) (not (equal cur-gs best-gs))))
+           (gs2 (if add-gs (put gs1 fn-name best-gs) gs1))
+           (cur-fs (get gfstr fn-name))
+           (best-fs (if (and (not (null td)) is-fn (not (null sv))) (pick-better-val cur-fs sv) cur-fs))
+           (add-fs (and (not (null td)) is-fn (not (null best-fs)) (not (equal cur-fs best-fs))))
+           (gfstr2 (if add-fs (put gfstr fn-name best-fs) gfstr)))
+      (global-pass (cdr forms) fdefs fbodies ifns
+                   (list gt2 ge2 gs2 gfstr2 (nth 0 cst) (nth 1 cst) (nth 2 cst)
+                         (or ch g-ch add-gt add-ge add-gs add-fs (nth 3 cst)))))))
+
+(def- global-fixpoint ((forms (list any)) (fdefs any) (fbodies any) (ifns any) (gst (list any)) (rem i64)) -> (list any)
+  (if (fx<= rem 0)
+    gst
+    (let ((gst2 (global-pass forms fdefs fbodies ifns
+                             (list (nth 0 gst) (nth 1 gst) (nth 2 gst) (nth 3 gst)
+                                   (nth 4 gst) (nth 5 gst) (nth 6 gst) nil))))
+      (if (nth 7 gst2) (global-fixpoint forms fdefs fbodies ifns gst2 (fx- rem 1)) gst2))))
+
+;; ---------------------------------------------------------------------------
+;; Sink checks on parsed forms (pure ELF auditors & build-and-test auditors)
+;; ---------------------------------------------------------------------------
+
+(def- rt-start-head-p ((h str)) -> bool
+  (s/contains (sym-base h) "rt-start"))
+
+;; All process-execution / daemon-launch primitives forbidden on packed binaries in pure ELF auditors.
+;; Note: sh/exec-p (file executability predicate) is intentionally excluded and stays allowed.
+(def- hard-launch-head-p ((h str)) -> bool
+  (let ((hb (sym-base h)))
+    (or (s/contains hb "rt-start")
+        (equal hb "proc-spawn")
+        (equal hb "sys-exec")
+        (equal hb "exec-env")
+        (equal hb "exec-in-dir")
+        (equal hb "exec-timeout")
+        (equal hb "exec-timed")
+        (equal hb "exec-timed-rss")
+        (equal hb "exec-ulimit-v")
+        (equal hb "run-parallel"))))
+
+(def- exec-cmd-head-p ((h str)) -> bool
+  (equal (sym-base h) "exec-cmd"))
+
+(def- non-pair-form-p ((h str)) -> bool
+  (not (null (member h (list "let" "let*" "progn" "if" "cond" "match" "lambda"
+                             "def" "def-" "defn" "defun" "defmacro" "defmacro-" "defconst" "defvar"
+                             "and" "or" "while")))))
+
+;; True when cmd-node is `(list <inspector-argv0> ...)` with a provably safe inspector argv[0]
+;; and zero env-override keys in the argv list.
+(def- safe-inspector-exec-cmd-p ((cmd-nd any) (env (list any)) (fctx (list any)) (ifns any)) -> bool
+  (if (not (eq (node-kind cmd-nd) 'list))
+    nil
+    (let ((es (node-val cmd-nd)))
+      (and (fx>= (length es) 2)
+           (sym-node-p (car es) "list")
+           (pure-inspector-expr-p (nth 1 es) (nth 3 env) ifns)
+           (not (expr-packed-p (nth 1 es) (nth 0 env) (nth 2 env) fctx))
+           (not (any-expr-env-p (cdr es) (nth 1 env) (nth 2 env) fctx))))))
+
+;; True when a direct literal/static string in args is a packed path (used for inline rt-start check).
+(def- any-direct-packed-lit-p ((xs (list any)) (senv any) (fctx (list any))) -> bool
+  (if (null xs)
+    nil
+    (let ((sv (eval-static-str (car xs) senv fctx)))
+      (or (and (stringp sv) (packed-rt-str-p (str sv)))
+          (any-direct-packed-lit-p (cdr xs) senv fctx)))))
+
+;; Lexically checks let/let* binding RHSs, propagating set! mutations into subsequent bindings & body.
+;; Returns (list dst-env acc esc-muts).
+(def- check-sinks-let-bs ((path str) (bs (list any)) (eval-env (list any)) (dst-env (list any))
+                          (fctx (list any)) (ifns any) (build-mode bool) (acc (list str)) (muts (list any))
+                          (seen-fm any) (seq bool)) -> (list any)
+  (if (null bs)
+    (list dst-env acc muts)
+    (let ((b (car bs)))
+      (if (and (eq (node-kind b) 'list) (fx>= (length (node-val b)) 2)
+               (eq (node-kind (car (node-val b))) 'sym))
+        (let* ((vn (str (node-val (car (node-val b)))))
+               (rhs (nth 1 (node-val b)))
+               (cur-eval (if seq dst-env eval-env))
+               (r (check-sinks-node path rhs cur-eval fctx ifns build-mode acc))
+               (m1 (cdr r))
+               (eval2 (if (or seq (null m1)) eval-env (apply-muts-env m1 eval-env)))
+               (m1-dst (if seq m1 (filter-muts m1 seen-fm nil)))
+               (dst1 (if (null m1-dst) dst-env (apply-muts-env m1-dst dst-env)))
+               (dst2 (bind-var-env vn rhs cur-eval dst1 fctx ifns))
+               (esc (if seq (filter-muts m1 seen-fm nil) m1)))
+          (check-sinks-let-bs path (cdr bs) eval2 dst2 fctx ifns build-mode (car r) (append muts esc)
+                              (put seen-fm vn t) seq))
+        (let* ((cur-eval (if seq dst-env eval-env))
+               (r (check-sinks-node path b cur-eval fctx ifns build-mode acc))
+               (m1 (cdr r))
+               (eval2 (if (or seq (null m1)) eval-env (apply-muts-env m1 eval-env)))
+               (m1-dst (if seq m1 (filter-muts m1 seen-fm nil)))
+               (dst1 (if (null m1-dst) dst-env (apply-muts-env m1-dst dst-env)))
+               (esc (if seq (filter-muts m1 seen-fm nil) m1)))
+          (check-sinks-let-bs path (cdr bs) eval2 dst1 fctx ifns build-mode (car r) (append muts esc) seen-fm seq))))))
+
+(def- check-sinks-lambda-args ((path str) (ps (list str)) (args (list any)) (eval-env (list any))
+                               (dst-env (list any)) (fctx (list any)) (ifns any) (build-mode bool)
+                               (acc (list str)) (muts (list any))) -> (list any)
+  (cond
+    ((and (null ps) (null args)) (list dst-env acc muts))
+    ((null args)
+     (check-sinks-lambda-args path (cdr ps) nil eval-env
+                              (list (put (nth 0 dst-env) (car ps) nil) (put (nth 1 dst-env) (car ps) nil)
+                                    (put (nth 2 dst-env) (car ps) nil) (put (nth 3 dst-env) (car ps) nil))
+                              fctx ifns build-mode acc muts))
+    ((null ps)
+     (let ((r (check-sinks-node path (car args) eval-env fctx ifns build-mode acc)))
+       (check-sinks-lambda-args path nil (cdr args) eval-env dst-env fctx ifns build-mode (car r) (append muts (cdr r)))))
+    (t
+     (let* ((r (check-sinks-node path (car args) eval-env fctx ifns build-mode acc))
+            (dst2 (bind-var-env (car ps) (car args) eval-env dst-env fctx ifns)))
+       (check-sinks-lambda-args path (cdr ps) (cdr args) eval-env dst2 fctx ifns build-mode (car r) (append muts (cdr r)))))))
+
+;; Checks a sequence of expressions lexically, threading escaping set! mutations. Returns (cons acc muts).
+(def- check-sinks-seq ((path str) (xs (list any)) (env (list any)) (fctx (list any)) (ifns any)
+                       (build-mode bool) (acc (list str)) (muts (list any))) -> (pair (list str) (list any))
+  (if (null xs)
+    (cons acc muts)
+    (let* ((r (check-sinks-node path (car xs) env fctx ifns build-mode acc))
+           (m1 (cdr r))
+           (env2 (if (null m1) env (apply-muts-env m1 env))))
+      (check-sinks-seq path (cdr xs) env2 fctx ifns build-mode (car r) (append muts m1)))))
+
+;; True for control-flow/definition heads whose subexpressions are walked directly (skip redundant whole-subtree eval).
+(def- ctrl-form-head-p ((h str)) -> bool
+  (not (null (member h (list "let" "let*" "progn" "if" "cond" "match" "lambda" "while"
+                             "def" "def-" "defn" "defun" "defmacro" "defmacro-" "defconst" "defvar")))))
+
+;; Checks a single AST node for sink violations in an allowlisted auditor under strict lexical scoping.
+;; Returns (cons acc muts).
+(def- check-sinks-node ((path str) (nd any) (env (list any)) (fctx (list any)) (ifns any)
+                        (build-mode bool) (acc (list str))) -> (pair (list str) (list any))
+  (let* ((k (node-kind nd))
+         (ln (node-line nd))
+         (lt (nth 0 env))
+         (le (nth 1 env))
+         (ls (nth 2 env))
+         (es (if (eq k 'list) (node-val nd) nil))
+         (h0 (if (and (not (null es)) (eq (node-kind (car es)) 'sym)) (str (node-val (car es))) ""))
+         (sv (if (ctrl-form-head-p h0) nil (eval-static-str nd ls fctx)))
+         (lit-bad (or (and (stringp sv) (or (always-stale-str-p (str sv)) (packed-env-str-p (str sv))))
+                      (and (eq k 'str)
+                           (or (always-stale-str-p (str (node-val nd)))
+                               (packed-env-str-p (str (node-val nd)))))))
+         (acc1 (if lit-bad (cons (cat path ":" (str ln)) acc) acc)))
+    (cond
+      ((not (eq k 'list)) (cons acc1 nil))
+      ((null es) (cons acc1 nil))
+      (t
+       (let* ((hd (car es))
+              (h h0)
+              (args (cdr es)))
+         (cond
+           ((and (or (equal h "let") (equal h "let*"))
+                 (fx>= (length es) 3) (eq (node-kind (nth 1 es)) 'list))
+            (let* ((bs (node-val (nth 1 es)))
+                   (seq (equal h "let*"))
+                   (pr (check-sinks-let-bs path bs env env fctx ifns build-mode acc1 nil (map) seq))
+                   (br (check-sinks-seq path (cdr (cdr es)) (nth 0 pr) fctx ifns build-mode (nth 1 pr) nil))
+                   (fm (binding-names-map bs (map))))
+              (cons (car br) (append (nth 2 pr) (filter-muts (cdr br) fm nil)))))
+           ((and (equal h "set!") (fx>= (length es) 3) (eq (node-kind (nth 1 es)) 'sym))
+            (let* ((vn (str (node-val (nth 1 es))))
+                   (rhs (nth 2 es))
+                   (r (check-sinks-node path rhs env fctx ifns build-mode acc1))
+                   (m0 (cdr r))
+                   (env1 (if (null m0) env (apply-muts-env m0 env)))
+                   (rsv (keep-static-val (eval-static-val rhs (nth 2 env1) fctx)))
+                   (tp (tail-packed-p rhs (nth 0 env1) (nth 2 env1) fctx))
+                   (ep (tail-env-p rhs (nth 1 env1) (nth 2 env1) fctx))
+                   (ip (pure-inspector-expr-p rhs (nth 3 env1) ifns)))
+              (cons (car r) (append m0 (list (list vn tp ep rsv ip))))))
+           ((and (equal h "lambda") (fx>= (length es) 3) (eq (node-kind (nth 1 es)) 'list))
+            (let* ((lps (extract-param-names (node-val (nth 1 es)) nil))
+                   (lbody (skip-sig (cdr (cdr es))))
+                   (env2 (apply-fn-params lps nil nil nil env))
+                   (br (check-sinks-seq path lbody env2 fctx ifns build-mode acc1 nil)))
+              (cons (car br) (filter-muts (cdr br) (str-list-map lps (map)) nil))))
+           ((and (eq (node-kind hd) 'list) (fx>= (length (node-val hd)) 3)
+                 (sym-node-p (car (node-val hd)) "lambda")
+                 (eq (node-kind (nth 1 (node-val hd))) 'list))
+            (let* ((lps (extract-param-names (node-val (nth 1 (node-val hd))) nil))
+                   (lbody (skip-sig (cdr (cdr (node-val hd)))))
+                   (ar (check-sinks-lambda-args path lps args env env fctx ifns build-mode acc1 nil))
+                   (br (check-sinks-seq path lbody (nth 0 ar) fctx ifns build-mode (nth 1 ar) nil)))
+              (cons (car br) (append (nth 2 ar) (filter-muts (cdr br) (str-list-map lps (map)) nil)))))
+           ((and (equal h "while") (fx>= (length es) 3))
+            (let* ((r1 (check-sinks-seq path args env fctx ifns build-mode acc1 nil))
+                   (env2 (if (null (cdr r1)) env (apply-muts-env (cdr r1) env))))
+              (if (null (cdr r1))
+                r1
+                (check-sinks-seq path args env2 fctx ifns build-mode (car r1) nil))))
+           (t
+            (let* ((pair-bad (and (not (non-pair-form-p h))
+                                  (any-expr-env-p args le ls fctx)
+                                  (any-expr-packed-p args lt ls fctx)))
+                   (launch-bad
+                     (if build-mode
+                       (and (rt-start-head-p h) (any-direct-packed-lit-p args ls fctx))
+                       (or (and (hard-launch-head-p h) (any-expr-packed-p args lt ls fctx))
+                           (and (exec-cmd-head-p h) (any-expr-packed-p args lt ls fctx)
+                                (or (null args)
+                                    (not (safe-inspector-exec-cmd-p (car args) env fctx ifns)))))))
+                   (acc2 (if (or pair-bad launch-bad) (cons (cat path ":" (str ln)) acc1) acc1)))
+              (check-sinks-seq path es env fctx ifns build-mode acc2 nil)))))))))
+
+;; ---------------------------------------------------------------------------
+;; Unconditional `make ... ml-runtime` verification for packed-build-auditors
+;; ---------------------------------------------------------------------------
+
+;; True iff nd is `(list "/bin/sh" "-c" (cat "command -v " <param> " 2>/dev/null"))`.
+(def- cmd-v-argv-p ((nd any) (param str)) -> bool
+  (and (eq (node-kind nd) 'list)
+       (let ((es (node-val nd)))
+         (and (fx= (length es) 4)
+              (sym-node-p (car es) "list")
+              (eq (node-kind (nth 1 es)) 'str) (equal (str (node-val (nth 1 es))) "/bin/sh")
+              (eq (node-kind (nth 2 es)) 'str) (equal (str (node-val (nth 2 es))) "-c")
+              (eq (node-kind (nth 3 es)) 'list)
+              (let ((ce (node-val (nth 3 es))))
+                (and (fx= (length ce) 4)
+                     (sym-node-p (car ce) "cat")
+                     (eq (node-kind (nth 1 ce)) 'str) (equal (str (node-val (nth 1 ce))) "command -v ")
+                     (sym-node-p (nth 2 ce) param)
+                     (eq (node-kind (nth 3 ce)) 'str)
+                     (equal (str (node-val (nth 3 ce))) " 2>/dev/null")))))))
+
+;; True iff nd is `(<sh-alias>/exec-cmd (list "/bin/sh" "-c" (cat "command -v " <param> " 2>/dev/null")) "")`
+;; resolving strictly to the imported `sh` module (never bare/shadowed `exec-cmd`).
+(def- cmd-v-exec-p ((nd any) (param str) (mv any) (fctx (list any))) -> bool
+  (and (eq (node-kind nd) 'list)
+       (let ((es (node-val nd)))
+         (and (fx= (length es) 3)
+              (eq (node-kind (car es)) 'sym)
+              (imported-fn-p (str (node-val (car es))) "sh" "exec-cmd" mv fctx)
+              (cmd-v-argv-p (nth 1 es) param)
+              (eq (node-kind (nth 2 es)) 'str) (equal (str (node-val (nth 2 es))) "")))))
+
+;; True iff nd is `(if (fx= (at <rv> 0) 0) (<str-alias>/trim (at <rv> 1)) "")` resolving strictly to `str/trim`.
+(def- cmd-v-result-p ((nd any) (rv str) (mv any) (fctx (list any))) -> bool
+  (and (eq (node-kind nd) 'list)
+       (let ((es (node-val nd)))
+         (and (fx= (length es) 4)
+              (sym-node-p (car es) "if")
+              (eq (node-kind (nth 1 es)) 'list)
+              (let ((te (node-val (nth 1 es))))
+                (and (fx= (length te) 3)
+                     (eq (node-kind (car te)) 'sym)
+                     (or (equal (str (node-val (car te))) "fx=") (equal (str (node-val (car te))) "="))
+                     (eq (node-kind (nth 1 te)) 'list)
+                     (let ((ae (node-val (nth 1 te))))
+                       (and (fx= (length ae) 3) (sym-node-p (car ae) "at")
+                            (sym-node-p (nth 1 ae) rv) (sym-node-p (nth 2 ae) "0")))
+                     (sym-node-p (nth 2 te) "0")))
+              (eq (node-kind (nth 2 es)) 'list)
+              (let ((tre (node-val (nth 2 es))))
+                (and (fx= (length tre) 2)
+                     (eq (node-kind (car tre)) 'sym)
+                     (imported-fn-p (str (node-val (car tre))) "str" "trim" mv fctx)
+                     (eq (node-kind (nth 1 tre)) 'list)
+                     (let ((ae (node-val (nth 1 tre))))
+                       (and (fx= (length ae) 3) (sym-node-p (car ae) "at")
+                            (sym-node-p (nth 1 ae) rv) (sym-node-p (nth 2 ae) "1")))))
+              (eq (node-kind (nth 3 es)) 'str) (equal (str (node-val (nth 3 es))) "")))))
+
+;; True iff local helper `fn` is a verified 1-parameter PATH lookup for its argument via imported `sh` + `str` modules.
+(def- verified-make-resolver-p ((fn str) (fctx (list any))) -> bool
+  (let ((entry (get (fctx-fbodies fctx) fn)))
+    (if (null entry)
+      nil
+      (let ((ps (car entry)) (body (cdr entry)))
+        (if (or (not (fx= (length ps) 1)) (not (fx= (length body) 1)))
+          nil
+          (let* ((p (car ps)) (b (car body))
+                 (pmv (put (map) p 'shad)))
+            (and (unshadowed-cores-p (list "list" "cat" "at" "fx=" "=") pmv fctx)
+                 (eq (node-kind b) 'list)
+                 (let ((es (node-val b)))
+                   (cond
+                     ((and (fx= (length es) 2) (eq (node-kind (car es)) 'sym)
+                           (imported-fn-p (str (node-val (car es))) "sh" "sys-which" pmv fctx)
+                           (sym-node-p (nth 1 es) p))
+                      t)
+                     ((and (fx= (length es) 3) (sym-node-p (car es) "let")
+                           (eq (node-kind (nth 1 es)) 'list) (fx= (length (node-val (nth 1 es))) 1))
+                      (let ((bnd (car (node-val (nth 1 es)))))
+                        (and (eq (node-kind bnd) 'list) (fx= (length (node-val bnd)) 2)
+                             (eq (node-kind (car (node-val bnd))) 'sym)
+                             (let* ((rv (str (node-val (car (node-val bnd)))))
+                                    (rmv (put pmv rv 'shad)))
+                               (and (unshadowed-cores-p (list "at" "fx=" "=") rmv fctx)
+                                    (cmd-v-exec-p (nth 1 (node-val bnd)) p pmv fctx)
+                                    (cmd-v-result-p (nth 2 es) rv rmv fctx))))))
+                     (t nil))))))))))
+
+;; True iff nd initializes a variable holding the verified `make` executable path (respecting lexical shadowing in `mv`).
+(def- make-var-rhs-p ((nd any) (mv any) (fctx (list any))) -> bool
+  (cond
+    ((and (eq (node-kind nd) 'str) (equal (str (node-val nd)) "make")) t)
+    ((and (eq (node-kind nd) 'list) (fx= (length (node-val nd)) 2)
+          (eq (node-kind (car (node-val nd))) 'sym)
+          (eq (node-kind (nth 1 (node-val nd))) 'str)
+          (equal (str (node-val (nth 1 (node-val nd)))) "make"))
+     (let ((h (str (node-val (car (node-val nd))))))
+       (and (null (get mv h))
+            (or (imported-fn-p h "sh" "sys-which" mv fctx)
+                (verified-make-resolver-p h fctx)))))
+    (t nil)))
+
+;; True iff byte c is an ASCII decimal digit [0-9].
+(def- make-digit-p ((c i64)) -> bool
+  (and (fx>= c 48) (fx<= c 57)))
+
+;; True iff s[i..n) consists solely of ASCII decimal digits.
+(def- make-all-digits-p ((s str) (i i64) (n i64)) -> bool
+  (or (fx>= i n) (and (make-digit-p (byte s i)) (make-all-digits-p s (fx+ i 1) n))))
+
+;; True iff s is a positive decimal integer [1-9][0-9]*.
+(def- make-pos-digits-p ((s str)) -> bool
+  (and (fx> (len s) 0) (fx> (byte s 0) 48) (make-all-digits-p s 0 (len s))))
+
+;; True iff sv is `-j<digits>` with positive digits.
+(def- make-j-digits-p ((sv str)) -> bool
+  (and (s/starts-with sv "-j") (fx> (len sv) 2) (make-pos-digits-p (sub sv 2 (len sv)))))
+
+;; Closed allowlist of benign concurrency-bounding env vars accepted by make ml-runtime auditors.
+(def- safe-make-env-pair-p ((k str) (v str)) -> bool
+  (and (or (equal k "ALIEN_STAGE0_JOBS")
+           (equal k "OMP_NUM_THREADS")
+           (equal k "ALIEN_PAR_WORKERS")
+           (equal k "VERIFY_JOBS"))
+       (make-pos-digits-p v)))
+
+;; Closed allowlist of exact Make variable overrides needed by packed-build auditors (pins build dir to ext/ml/build).
+(def- safe-make-kv-p ((sv str)) -> bool
+  (or (equal sv "ML_GEN_PTX=1")
+      (equal sv "ML_HSOC_GEN_PTX=1")
+      (equal sv "ML_RT_PACK_PTX=1")))
+
+;; Strict allowlist for exec-env environment entries passed to make: only literal nil, or `(list ...)` of
+;; pair-shaped literal `(cons "KEY" "<pos-int>")` for closed concurrency-bounding env keys (sh/exec-env requires pairs).
+(def- make-env-entry-ok-p ((nd any)) -> bool
+  (and (eq (node-kind nd) 'list)
+       (let ((es (node-val nd)))
+         (and (fx= (length es) 3)
+              (sym-node-p (car es) "cons")
+              (eq (node-kind (nth 1 es)) 'str)
+              (eq (node-kind (nth 2 es)) 'str)
+              (safe-make-env-pair-p (str (node-val (nth 1 es))) (str (node-val (nth 2 es))))))))
+
+(def- all-make-env-entries-ok-p ((xs (list any))) -> bool
+  (or (null xs) (and (make-env-entry-ok-p (car xs)) (all-make-env-entries-ok-p (cdr xs)))))
+
+(def- make-env-ok-p ((nd any)) -> bool
+  (cond
+    ((sym-node-p nd "nil") t)
+    ((eq (node-kind nd) 'list)
+     (let ((es (node-val nd)))
+       (and (not (null es)) (sym-node-p (car es) "list") (all-make-env-entries-ok-p (cdr es)))))
+    (t nil)))
+
+;; Strict allowlist for make argv[1..]: accepts ONLY literal strings drawn from explicit benign build flags
+;; (`-j`, `-j <digits>`, `-j<digits>`, `-s`, `--silent`, `--no-print-directory`, `-B`, `--always-make`, `-C <dir>`,
+;; exact `-o build/alien-run` order-only host-runner guard used by m15_ptx_diet_test.aln, safe `KEY=VAL` overrides,
+;; and the `"ml-runtime"` target). Rejects EVERY other flag, abbreviated long option (e.g. `--dry-r`), `-o <other>`,
+;; `--old-file`, `--assume-old`, `-n`, `-q`, `-t`, `-f`, dynamic arguments, and unknown targets.
+(def- make-argv-ok-p ((args (list any)) (expect sym) (has-target bool)) -> bool
+  (if (null args)
+    (and has-target (or (eq expect 'none) (eq expect 'opt-jobs)))
+    (let ((a (car args)))
+      (if (not (eq (node-kind a) 'str))
+        nil
+        (let ((sv (str (node-val a))))
+          (cond
+            ((eq expect 'dir)
+             (and (equal sv ".")
+                  (make-argv-ok-p (cdr args) 'none has-target)))
+            ((eq expect 'old-tool)
+             (and (equal sv "build/alien-run")
+                  (make-argv-ok-p (cdr args) 'none has-target)))
+            ((and (eq expect 'opt-jobs) (make-pos-digits-p sv))
+             (make-argv-ok-p (cdr args) 'none has-target))
+            ((equal sv "ml-runtime")
+             (make-argv-ok-p (cdr args) 'none t))
+            ((equal sv "-j")
+             (make-argv-ok-p (cdr args) 'opt-jobs has-target))
+            ((or (make-j-digits-p sv)
+                 (equal sv "-s")
+                 (equal sv "--silent")
+                 (equal sv "--no-print-directory")
+                 (equal sv "-B")
+                 (equal sv "--always-make"))
+             (make-argv-ok-p (cdr args) 'none has-target))
+            ((equal sv "-C")
+             (make-argv-ok-p (cdr args) 'dir has-target))
+            ((equal sv "-o")
+             (make-argv-ok-p (cdr args) 'old-tool has-target))
+            ((safe-make-kv-p sv)
+             (make-argv-ok-p (cdr args) 'none has-target))
+            (t nil)))))))
+
+;; True iff nd is a direct `(exec-cmd|sys-exec|exec-env ... (list <make> ... "ml-runtime" ...) ...)` call
+;; with strictly allowlisted literal make argv/env, `"make"`/make-var as argv[0], and zero launching side-arguments.
+(def- direct-make-ml-rt-call-p ((nd any) (mv any) (lfn any) (fctx (list any))) -> bool
+  (if (not (eq (node-kind nd) 'list))
+    nil
+    (let ((es (node-val nd)))
+      (if (or (null es) (not (eq (node-kind (car es)) 'sym)))
+        nil
+        (let* ((hs (str (node-val (car es))))
+               (is-cmd (or (imported-fn-p hs "sh" "exec-cmd" mv fctx)
+                           (and (equal hs "sys-exec")
+                                (null (get (fctx-fbodies fctx) "sys-exec"))
+                                (null (get mv "sys-exec")))))
+               (is-env (imported-fn-p hs "sh" "exec-env" mv fctx))
+               (argv (cond
+                       ((and is-cmd (fx>= (length es) 2)) (nth 1 es))
+                       ((and is-env (fx>= (length es) 3)) (nth 2 es))
+                       (t nil)))
+               (extra-ok (cond
+                           ((and is-cmd (fx>= (length es) 2))
+                            (and (unshadowed-cores-p (list "list") mv fctx)
+                                 (not (any-build-may-launch-p (cdr (cdr es)) lfn fctx))))
+                           ((and is-env (fx>= (length es) 3))
+                            (and (unshadowed-cores-p (list "list" "cons") mv fctx)
+                                 (not (build-may-launch-p (nth 1 es) lfn fctx))
+                                 (make-env-ok-p (nth 1 es))
+                                 (not (any-build-may-launch-p (cdr (cdr (cdr es))) lfn fctx))))
+                           (t nil))))
+          (if (or (not extra-ok) (null argv) (not (eq (node-kind argv) 'list)))
+            nil
+            (let ((ae (node-val argv)))
+              (and (fx>= (length ae) 3)
+                   (sym-node-p (car ae) "list")
+                   (let ((a0 (nth 1 ae)))
+                     (or (and (eq (node-kind a0) 'str) (equal (str (node-val a0)) "make"))
+                         (and (eq (node-kind a0) 'sym) (eq (get mv (str (node-val a0))) 'make))))
+                   (make-argv-ok-p (cdr (cdr ae)) 'none nil)))))))))
+
+;; True when nd directly launches or references a packed binary or calls a function in lfn.
+(def- build-may-launch-p ((nd any) (lfn any) (fctx (list any))) -> bool
+  (let* ((k (node-kind nd))
+         (es (if (eq k 'list) (node-val nd) nil))
+         (h0 (if (and (not (null es)) (eq (node-kind (car es)) 'sym)) (str (node-val (car es))) ""))
+         (sv (if (ctrl-form-head-p h0) nil (eval-static-str nd (fctx-gs fctx) fctx))))
+    (cond
+      ((and (stringp sv) (packed-rt-str-p (str sv))) t)
+      ((eq k 'str) (packed-rt-str-p (str (node-val nd))))
+      ((eq k 'list)
+       (if (null es)
+         nil
+         (or (and (eq (node-kind (car es)) 'sym)
+                  (let ((h h0))
+                    (or (hard-launch-head-p h) (not (null (get lfn h))))))
+             (any-build-may-launch-p es lfn fctx))))
+      (t nil))))
+
+(def- any-build-may-launch-p ((xs (list any)) (lfn any) (fctx (list any))) -> bool
+  (and (not (null xs)) (or (build-may-launch-p (car xs) lfn fctx) (any-build-may-launch-p (cdr xs) lfn fctx))))
+
+;; True when a branch genuinely aborts/exits without returning (never reaches a subsequent daemon launch).
+;; Deliberately excludes returning skip helpers such as tk/skip-suite! (which prints and returns t).
+(def- abort-branch-p ((nd any) (lfn any) (fctx (list any))) -> bool
+  (if (or (not (eq (node-kind nd) 'list)) (build-may-launch-p nd lfn fctx))
+    nil
+    (let ((es (node-val nd)))
+      (if (or (null es) (not (eq (node-kind (car es)) 'sym)))
+        nil
+        (let* ((h (str (node-val (car es)))) (hb (sym-base h)))
+          (cond
+            ((or (equal hb "error") (equal hb "fail!") (equal hb "panic!")
+                 (equal hb "exit") (equal hb "sys-exit"))
+             t)
+            ((equal h "progn") (any-abort-branch-p (cdr es) lfn fctx))
+            (t nil)))))))
+
+(def- any-abort-branch-p ((xs (list any)) (lfn any) (fctx (list any))) -> bool
+  (cond
+    ((null xs) nil)
+    ((abort-branch-p (car xs) lfn fctx) t)
+    ((build-may-launch-p (car xs) lfn fctx) nil)
+    (t (any-abort-branch-p (cdr xs) lfn fctx))))
+
+;; True when a branch calls tk/skip! or aborts without launching.
+(def- skip-only-branch-p ((nd any) (lfn any) (fctx (list any))) -> bool
+  (or (abort-branch-p nd lfn fctx)
+      (and (eq (node-kind nd) 'list) (not (null (node-val nd)))
+           (eq (node-kind (car (node-val nd))) 'sym)
+           (equal (sym-base (str (node-val (car (node-val nd))))) "skip!")
+           (not (build-may-launch-p nd lfn fctx)))))
+
+;; True specifically when tst checks that a make-var mk (bound to tool/which "make") is empty/missing.
+(def- missing-make-test-p ((tst any) (mv any)) -> bool
+  (if (not (eq (node-kind tst) 'list))
+    nil
+    (let ((es (node-val tst)))
+      (cond
+        ((and (fx= (length es) 2) (eq (node-kind (car es)) 'sym)
+              (equal (str (node-val (car es))) "null")
+              (eq (node-kind (nth 1 es)) 'sym)
+              (eq (get mv (str (node-val (nth 1 es)))) 'make))
+         t)
+        ((and (fx= (length es) 3) (eq (node-kind (car es)) 'sym)
+              (equal (str (node-val (car es))) "equal")
+              (eq (node-kind (nth 1 es)) 'sym) (eq (get mv (str (node-val (nth 1 es)))) 'make)
+              (eq (node-kind (nth 2 es)) 'str) (equal (str (node-val (nth 2 es))) ""))
+         t)
+        ((and (fx= (length es) 3) (eq (node-kind (car es)) 'sym)
+              (or (equal (str (node-val (car es))) "fx=") (equal (str (node-val (car es))) "="))
+              (eq (node-kind (nth 1 es)) 'list) (fx= (length (node-val (nth 1 es))) 2)
+              (sym-node-p (car (node-val (nth 1 es))) "len")
+              (eq (node-kind (nth 1 (node-val (nth 1 es)))) 'sym)
+              (eq (get mv (str (node-val (nth 1 (node-val (nth 1 es)))))) 'make)
+              (sym-node-p (nth 2 es) "0"))
+         t)
+        (t nil)))))
+
+;; Walks let/let* bindings in order, checking for unconditional build before any launch and extending mv lexically.
+;; Returns (cons status mv2) where status is 'built, 'launched, or 'none.
+(def- uncond-builds-let-bs ((bs (list any)) (omv any) (dmv any) (bfn any) (lfn any) (fctx (list any))
+                            (seq bool)) -> (pair sym any)
+  (if (null bs)
+    (cons 'none dmv)
+    (let ((b (car bs)))
+      (cond
+        ((and (eq (node-kind b) 'list) (fx>= (length (node-val b)) 2)
+              (eq (node-kind (car (node-val b))) 'sym))
+         (let* ((vn (str (node-val (car (node-val b)))))
+                (rhs (nth 1 (node-val b)))
+                (cur-mv (if seq dmv omv)))
+           (cond
+             ((uncond-builds-node-p rhs cur-mv bfn lfn fctx nil) (cons 'built dmv))
+             ((build-may-launch-p rhs lfn fctx) (cons 'launched dmv))
+             (t (uncond-builds-let-bs (cdr bs) omv
+                                      (put dmv vn (if (make-var-rhs-p rhs cur-mv fctx) 'make 'shad))
+                                      bfn lfn fctx seq)))))
+        ((uncond-builds-node-p b (if seq dmv omv) bfn lfn fctx nil) (cons 'built dmv))
+        ((build-may-launch-p b lfn fctx) (cons 'launched dmv))
+        (t (uncond-builds-let-bs (cdr bs) omv dmv bfn lfn fctx seq))))))
+
+;; Verifies a `cond` form: requires explicit `(t ...)` default (no implicit fallthrough); every non-aborting
+;; clause in a helper or non-tail cond must prove a build; in entrypoint tail position only, non-default clauses
+;; may exit cleanly without launching while `(t ...)` must build (or abort after an earlier building clause).
+(def- uncond-builds-cond-p ((cs (list any)) (mv any) (bfn any) (lfn any) (fctx (list any))
+                            (in-main-tail bool) (has-build bool)) -> bool
+  (if (null cs)
+    nil
+    (let ((c (car cs)))
+      (if (or (not (eq (node-kind c) 'list)) (fx< (length (node-val c)) 2))
+        nil
+        (let ((tst (car (node-val c))) (body (cdr (node-val c))))
+          (cond
+            ((sym-node-p tst "t")
+             (or (uncond-builds-seq-p body mv bfn lfn fctx in-main-tail)
+                 (and has-build (any-abort-branch-p body lfn fctx))))
+            ((build-may-launch-p tst lfn fctx) nil)
+            (t
+             (let ((b-ok (uncond-builds-seq-p body mv bfn lfn fctx in-main-tail))
+                   (a-ok (any-abort-branch-p body lfn fctx))
+                   (tail-exit-ok (and in-main-tail (not (any-build-may-launch-p body lfn fctx)))))
+               (if (or b-ok a-ok tail-exit-ok)
+                 (uncond-builds-cond-p (cdr cs) mv bfn lfn fctx in-main-tail (or has-build b-ok))
+                 nil)))))))))
+
+;; Walks a sequence of expressions; succeeds iff an unconditional build runs BEFORE any launch/packed-path use.
+(def- uncond-builds-seq-p ((xs (list any)) (mv any) (bfn any) (lfn any) (fctx (list any))
+                           (in-main-tail bool)) -> bool
+  (if (null xs)
+    nil
+    (let ((is-tail (and in-main-tail (null (cdr xs)))))
+      (cond
+        ((uncond-builds-node-p (car xs) mv bfn lfn fctx is-tail) t)
+        ((build-may-launch-p (car xs) lfn fctx) nil)
+        (t (uncond-builds-seq-p (cdr xs) mv bfn lfn fctx in-main-tail))))))
+
+;; True iff nd unconditionally executes a direct `make ... ml-runtime` build before any launch.
+(def- uncond-builds-node-p ((nd any) (mv any) (bfn any) (lfn any) (fctx (list any))
+                            (in-main-tail bool)) -> bool
+  (if (not (eq (node-kind nd) 'list))
+    nil
+    (let ((es (node-val nd)))
+      (cond
+        ((null es) nil)
+        ((direct-make-ml-rt-call-p nd mv lfn fctx) t)
+        ((not (eq (node-kind (car es)) 'sym)) nil)
+        (t
+         (let ((h (str (node-val (car es)))))
+           (cond
+             ((and (not (null (get bfn h))) (null (get mv h))) (not (any-build-may-launch-p (cdr es) lfn fctx)))
+             ((and (or (equal h "let") (equal h "let*"))
+                   (fx>= (length es) 3) (eq (node-kind (nth 1 es)) 'list))
+              (let ((r (uncond-builds-let-bs (node-val (nth 1 es)) mv mv bfn lfn fctx (equal h "let*"))))
+                (cond
+                  ((eq (car r) 'built) t)
+                  ((eq (car r) 'launched) nil)
+                  (t (uncond-builds-seq-p (cdr (cdr es)) (cdr r) bfn lfn fctx in-main-tail)))))
+             ((equal h "progn") (uncond-builds-seq-p (cdr es) mv bfn lfn fctx in-main-tail))
+             ((and (equal h "if") (fx= (length es) 4))
+              (let ((tst (nth 1 es)) (th (nth 2 es)) (el (nth 3 es)))
+                (cond
+                  ((uncond-builds-node-p tst mv bfn lfn fctx nil) t)
+                  ((build-may-launch-p tst lfn fctx) nil)
+                  ((and (uncond-builds-node-p th mv bfn lfn fctx in-main-tail)
+                        (uncond-builds-node-p el mv bfn lfn fctx in-main-tail))
+                   t)
+                  ((and (not (sym-node-p tst "t"))
+                        (or (abort-branch-p th lfn fctx)
+                            (and in-main-tail (not (build-may-launch-p th lfn fctx))))
+                        (uncond-builds-node-p el mv bfn lfn fctx in-main-tail))
+                   t)
+                  ((and (not (sym-node-p tst "nil"))
+                        (or (abort-branch-p el lfn fctx)
+                            (and in-main-tail (not (build-may-launch-p el lfn fctx))))
+                        (uncond-builds-node-p th mv bfn lfn fctx in-main-tail))
+                   t)
+                  ((and (missing-make-test-p tst mv) (skip-only-branch-p th lfn fctx)
+                        (uncond-builds-node-p el mv bfn lfn fctx in-main-tail))
+                   t)
+                  (t nil))))
+             ((and (equal h "cond") (fx>= (length es) 2))
+              (uncond-builds-cond-p (cdr es) mv bfn lfn fctx in-main-tail nil))
+             (t nil))))))))
+
+(def- launch-fn-pass ((forms (list any)) (lfn any) (fctx (list any)) (ch bool)) -> (pair any bool)
+  (if (null forms)
+    (cons lfn ch)
+    (let ((td (parse-top-def (car forms))))
+      (if (and (not (null td)) (nth 1 td) (not (null (nth 3 td)))
+               (null (get lfn (str (car td))))
+               (any-build-may-launch-p (nth 3 td) lfn fctx))
+        (launch-fn-pass (cdr forms) (put lfn (str (car td)) t) fctx t)
+        (launch-fn-pass (cdr forms) lfn fctx ch)))))
+
+(def- launch-fn-fixpoint ((forms (list any)) (lfn any) (fctx (list any)) (rem i64)) -> any
+  (if (fx<= rem 0)
+    lfn
+    (let ((lr (launch-fn-pass forms lfn fctx nil)))
+      (if (cdr lr)
+        (launch-fn-fixpoint forms (car lr) fctx (fx- rem 1))
+        (car lr)))))
+
+(def- build-fn-pass ((forms (list any)) (bfn any) (lfn any) (fctx (list any)) (ch bool)) -> (pair any bool)
+  (if (null forms)
+    (cons bfn ch)
+    (let ((td (parse-top-def (car forms))))
+      (if (and (not (null td)) (nth 1 td) (not (null (nth 3 td)))
+               (null (get bfn (str (car td))))
+               (let* ((fn-name (str (car td)))
+                      (is-main (or (equal fn-name "main") (equal fn-name "xa-cli-main")))
+                      (init-mv (init-param-shad (nth 2 td) (map))))
+                 (uncond-builds-seq-p (nth 3 td) init-mv bfn lfn fctx is-main)))
+        (build-fn-pass (cdr forms) (put bfn (str (car td)) t) lfn fctx t)
+        (build-fn-pass (cdr forms) bfn lfn fctx ch)))))
+
+(def- build-fn-fixpoint ((forms (list any)) (bfn any) (lfn any) (fctx (list any)) (rem i64)) -> any
+  (if (fx<= rem 0)
+    bfn
+    (let ((br (build-fn-pass forms bfn lfn fctx nil)))
+      (if (cdr br)
+        (build-fn-fixpoint forms (car br) lfn fctx (fx- rem 1))
+        (car br)))))
+
+;; Computes the full transitive launch set BEFORE proving build-before-launch helpers and entrypoints.
+(def- has-make-ml-runtime-p ((forms (list any))) -> bool
+  (let* ((exp-forms (expand-macros-forms forms))
+         (imps (collect-imports exp-forms (map)))
+         (fbodies (collect-fn-bodies exp-forms (map)))
+         (rs (regular-str-fixpoint exp-forms fbodies (map) (map) 4))
+         (fctx (mk-fctx-imps (nth 1 rs) fbodies (nth 0 rs) imps))
+         (lfn (launch-fn-fixpoint exp-forms (map) fctx 16))
+         (bfn (build-fn-fixpoint exp-forms (map) lfn fctx 16)))
+    (or (not (null (get bfn "main")))
+        (not (null (get bfn "xa-cli-main"))))))
+
+;; ---------------------------------------------------------------------------
+;; Top-level form checkers (allowlisted auditors & regular tests)
+;; ---------------------------------------------------------------------------
+
+;; Checks all top-level forms of an allowlisted auditor using converged file/form taint and strict lexical scoping.
+(def- check-auditor-forms ((path str) (forms (list any)) (fbodies any) (gst (list any)) (ifns any)
+                           (build-mode bool) (acc (list str))) -> (list str)
+  (if (null forms)
+    acc
+    (let* ((f (car forms))
+           (gt (nth 0 gst)) (ge (nth 1 gst)) (gs (nth 2 gst)) (gfstr (nth 3 gst))
+           (pt (nth 4 gst)) (pe (nth 5 gst)) (ps-m (nth 6 gst))
+           (fctx (mk-fctx gfstr fbodies gs))
+           (td (parse-top-def f))
+           (dm (if (null td) (parse-defmacro f) nil))
+           (fn-name (cond ((not (null td)) (str (car td))) ((not (null dm)) (str (car dm))) (t "")))
+           (is-fn (or (and (not (null td)) (nth 1 td)) (not (null dm))))
+           (params (cond
+                     ((not (null td)) (nth 2 td))
+                     ((not (null dm))
+                      (let ((rn (str (nth 2 dm))))
+                        (if (fx> (len rn) 0) (append (nth 1 dm) (list rn)) (nth 1 dm))))
+                     (t nil)))
+           (body (cond ((not (null td)) (nth 3 td)) ((not (null dm)) (list (nth 3 dm))) (t nil)))
+           (base-env (list gt ge gs (map)))
+           (env (if is-fn
+                  (apply-fn-params params (get pt fn-name) (get pe fn-name)
+                                   (if build-mode nil (get ps-m fn-name)) base-env)
+                  base-env))
+           (r (if (and (null td) (null dm))
+                (check-sinks-node path f env fctx ifns build-mode acc)
+                (check-sinks-seq path body env fctx ifns build-mode acc nil))))
+      (check-auditor-forms path (cdr forms) fbodies gst ifns build-mode (car r)))))
+
+;; Lexically checks a non-allowlisted file's AST for statically constructed or escaped stale/packed paths,
+;; propagating set! mutations from let/let* binding RHSs into subsequent bindings and body.
+(def- check-regular-let-bs ((path str) (bs (list any)) (ols any) (dls any) (fctx (list any))
+                            (acc (list str)) (muts (list any)) (seen-fm any) (seq bool)) -> (list any)
+  (if (null bs)
+    (list dls acc muts)
+    (let ((b (car bs)))
+      (if (and (eq (node-kind b) 'list) (fx>= (length (node-val b)) 2)
+               (eq (node-kind (car (node-val b))) 'sym))
+        (let* ((vn (str (node-val (car (node-val b)))))
+               (rhs (nth 1 (node-val b)))
+               (cur-ls (if seq dls ols))
+               (r (check-regular-node path rhs cur-ls fctx acc))
+               (m1 (cdr r))
+               (sv (keep-static-val (eval-static-val rhs cur-ls fctx)))
+               (ols2 (if (or seq (null m1)) ols (apply-muts-ls m1 ols)))
+               (m1-dst (if seq m1 (filter-muts m1 seen-fm nil)))
+               (dls1 (if (null m1-dst) dls (apply-muts-ls m1-dst dls)))
+               (esc (if seq (filter-muts m1 seen-fm nil) m1)))
+          (check-regular-let-bs path (cdr bs) ols2 (put dls1 vn sv) fctx (car r) (append muts esc)
+                                (put seen-fm vn t) seq))
+        (let* ((cur-ls (if seq dls ols))
+               (r (check-regular-node path b cur-ls fctx acc))
+               (m1 (cdr r))
+               (ols2 (if (or seq (null m1)) ols (apply-muts-ls m1 ols)))
+               (m1-dst (if seq m1 (filter-muts m1 seen-fm nil)))
+               (dls1 (if (null m1-dst) dls (apply-muts-ls m1-dst dls)))
+               (esc (if seq (filter-muts m1 seen-fm nil) m1)))
+          (check-regular-let-bs path (cdr bs) ols2 dls1 fctx (car r) (append muts esc) seen-fm seq))))))
+
+(def- apply-muts-ls ((muts (list any)) (ls any)) -> any
+  (if (null muts)
+    ls
+    (let* ((m (car muts)) (vn (str (nth 0 m))) (sv (nth 3 m)))
+      (apply-muts-ls (cdr muts) (if (null sv) ls (put ls vn (pick-better-val (get ls vn) sv)))))))
+
+(def- shadow-params-ls ((ps (list str)) (ls any)) -> any
+  (if (null ps) ls (shadow-params-ls (cdr ps) (put ls (car ps) nil))))
+
+(def- check-regular-seq ((path str) (xs (list any)) (ls any) (fctx (list any))
+                         (acc (list str)) (muts (list any))) -> (pair (list str) (list any))
+  (if (null xs)
+    (cons acc muts)
+    (let* ((r (check-regular-node path (car xs) ls fctx acc))
+           (m1 (cdr r))
+           (ls2 (if (null m1) ls (apply-muts-ls m1 ls))))
+      (check-regular-seq path (cdr xs) ls2 fctx (car r) (append muts m1)))))
+
+(def- check-regular-node ((path str) (nd any) (ls any) (fctx (list any)) (acc (list str))) -> (pair (list str) (list any))
+  (let* ((k (node-kind nd))
+         (ln (node-line nd))
+         (es (if (eq k 'list) (node-val nd) nil))
+         (h0 (if (and (not (null es)) (eq (node-kind (car es)) 'sym)) (str (node-val (car es))) ""))
+         (sv (if (ctrl-form-head-p h0) nil (eval-static-str nd ls fctx)))
+         (bad (or (and (stringp sv) (or (always-stale-str-p (str sv)) (packed-rt-str-p (str sv))))
+                  (and (eq k 'str)
+                       (or (always-stale-str-p (str (node-val nd)))
+                           (packed-rt-str-p (str (node-val nd)))))))
+         (acc1 (if bad (cons (cat path ":" (str ln)) acc) acc)))
+    (cond
+      ((not (eq k 'list)) (cons acc1 nil))
+      ((null es) (cons acc1 nil))
+      (t
+       (let ((h h0))
+         (cond
+           ((and (or (equal h "let") (equal h "let*"))
+                 (fx>= (length es) 3) (eq (node-kind (nth 1 es)) 'list))
+            (let* ((bs (node-val (nth 1 es)))
+                   (pr (check-regular-let-bs path bs ls ls fctx acc1 nil (map) (equal h "let*")))
+                   (br (check-regular-seq path (cdr (cdr es)) (nth 0 pr) fctx (nth 1 pr) nil))
+                   (fm (binding-names-map bs (map))))
+              (cons (car br) (append (nth 2 pr) (filter-muts (cdr br) fm nil)))))
+           ((and (equal h "set!") (fx>= (length es) 3) (eq (node-kind (nth 1 es)) 'sym))
+            (let* ((vn (str (node-val (nth 1 es))))
+                   (rhs (nth 2 es))
+                   (r (check-regular-node path rhs ls fctx acc1))
+                   (m0 (cdr r))
+                   (ls1 (if (null m0) ls (apply-muts-ls m0 ls)))
+                   (rsv (keep-static-val (eval-static-val rhs ls1 fctx))))
+              (cons (car r) (append m0 (list (list vn nil nil rsv nil))))))
+           ((and (equal h "lambda") (fx>= (length es) 3) (eq (node-kind (nth 1 es)) 'list))
+            (let* ((lps (extract-param-names (node-val (nth 1 es)) nil))
+                   (lbody (skip-sig (cdr (cdr es))))
+                   (br (check-regular-seq path lbody (shadow-params-ls lps ls) fctx acc1 nil)))
+              (cons (car br) (filter-muts (cdr br) (str-list-map lps (map)) nil))))
+           (t (check-regular-seq path es ls fctx acc1 nil))))))))
+
+(def- check-regular-forms ((path str) (forms (list any)) (gs any) (fctx (list any)) (acc (list str))) -> (list str)
+  (if (null forms)
+    acc
+    (let* ((f (car forms))
+           (td (parse-top-def f))
+           (dm (if (null td) (parse-defmacro f) nil))
+           (r (cond
+                ((and (not (null td)) (nth 1 td))
+                 (check-regular-seq path (nth 3 td) (shadow-params-ls (nth 2 td) gs) fctx acc nil))
+                ((not (null dm))
+                 (let* ((rn (str (nth 2 dm)))
+                        (mps (if (fx> (len rn) 0) (append (nth 1 dm) (list rn)) (nth 1 dm))))
+                   (check-regular-node path (nth 3 dm) (shadow-params-ls mps gs) fctx acc)))
+                (t (check-regular-node path f gs fctx acc)))))
+      (check-regular-forms path (cdr forms) gs fctx (car r)))))
+
+;; ---------------------------------------------------------------------------
+;; Line-level & whole-file scanning
+;; ---------------------------------------------------------------------------
+
+;; True when code combines a packed binary path with a daemon launch or env override on one line.
+(def- packed-launch-line-p ((code str)) -> bool
+  (or (has-any-p code (packed-env-overrides))
+      (and (has-any-p code (packed-rt-paths)) (has-any-p code (daemon-launch-markers)))))
+
+;; True for a code line naming a forbidden daemon path; ;-comment lines are documentation, not resolution.
+(def- offending-line-for-p ((name str) (line str)) -> bool
   (let ((code (s/trim line)))
-    (and (not (s/starts-with code ";")) (has-any-p code (stale-paths)))))
+    (and (not (s/starts-with code ";"))
+         (or (has-any-p code (always-stale-paths))
+             (packed-launch-line-p code)
+             (and (not (packed-artifact-auditor-p name)) (has-any-p code (packed-rt-paths)))))))
+
+;; True for a code line naming any stale daemon path in a regular CPU ML test.
+(def- offending-line-p ((line str)) -> bool
+  (offending-line-for-p "regular_test.aln" line))
 
 ;; Collects "file:line" for each offending line, numbering from n.
-(def- scan-lines ((file str) (lines (list str)) (n i64) (acc (list str))) -> (list str)
+(def- scan-lines ((file str) (name str) (lines (list str)) (n i64) (acc (list str))) -> (list str)
   (cond
     ((null lines) acc)
-    ((offending-line-p (car lines)) (scan-lines file (cdr lines) (fx+ n 1) (cons (cat file ":" (str n)) acc)))
-    (t (scan-lines file (cdr lines) (fx+ n 1) acc))))
+    ((offending-line-for-p name (car lines))
+     (scan-lines file name (cdr lines) (fx+ n 1) (cons (cat file ":" (str n)) acc)))
+    (t (scan-lines file name (cdr lines) (fx+ n 1) acc))))
 
-;; True for a CPU test source this lint covers (not a GPU or CUDA test, not this file).
+;; Deduplicates offender strings while preserving order.
+(def- dedup-strs ((xs (list str)) (seen any) (acc (list str))) -> (list str)
+  (cond
+    ((null xs) (reverse acc))
+    ((not (null (get seen (car xs)))) (dedup-strs (cdr xs) seen acc))
+    (t (dedup-strs (cdr xs) (put seen (car xs) t) (cons (car xs) acc)))))
+
+;; Lightweight linear fixpoint for non-allowlisted files: summarizes top-level constants (gs) and functions (gfstr)
+;; without running interprocedural call-arg taint propagation.
+(def- regular-str-pass ((forms (list any)) (fbodies any) (gs any) (gfstr any) (ch bool)) -> (list any)
+  (if (null forms)
+    (list gs gfstr ch)
+    (let* ((td (parse-top-def (car forms)))
+           (fn-name (if (null td) "" (str (car td))))
+           (is-fn (and (not (null td)) (nth 1 td)))
+           (params (if (null td) nil (nth 2 td)))
+           (body (if (null td) nil (nth 3 td)))
+           (self-ls (if is-fn (shadow-params-ls params gs) gs))
+           (fctx (mk-fctx gfstr fbodies gs))
+           (sv (if (and (not (null td)) (not (null body)))
+                 (keep-static-val (eval-seq-static-val body self-ls fctx))
+                 nil))
+           (cur-gs (get gs fn-name))
+           (best-gs (if (and (not (null td)) (not is-fn) (not (null sv))) (pick-better-val cur-gs sv) cur-gs))
+           (add-gs (and (not (null td)) (not is-fn) (not (null best-gs)) (not (equal cur-gs best-gs))))
+           (gs2 (if add-gs (put gs fn-name best-gs) gs))
+           (cur-fs (get gfstr fn-name))
+           (best-fs (if (and is-fn (not (null sv))) (pick-better-val cur-fs sv) cur-fs))
+           (add-fs (and is-fn (not (null best-fs)) (not (equal cur-fs best-fs))))
+           (gfstr2 (if add-fs (put gfstr fn-name best-fs) gfstr)))
+      (regular-str-pass (cdr forms) fbodies gs2 gfstr2 (or ch add-gs add-fs)))))
+
+(def- regular-str-fixpoint ((forms (list any)) (fbodies any) (gs any) (gfstr any) (rem i64)) -> (list any)
+  (if (fx<= rem 0)
+    (list gs gfstr)
+    (let ((r (regular-str-pass forms fbodies gs gfstr nil)))
+      (if (nth 2 r)
+        (regular-str-fixpoint forms fbodies (nth 0 r) (nth 1 r) (fx- rem 1))
+        (list (nth 0 r) (nth 1 r))))))
+
+;; Scans one file's full source text with both line checks and full AST checks (no substring skip).
+(def- scan-source ((path str) (name str) (src str) (acc (list str))) -> (list str)
+  (let* ((acc1 (scan-lines path name (s/split-lines src) 1 acc))
+         (forms (expand-macros-forms (parse-forms src)))
+         (fbodies (collect-fn-bodies forms (map))))
+    (cond
+      ((packed-artifact-auditor-p name)
+       (let* ((build-mode (packed-build-auditor-p name))
+              (fdefs (collect-fn-defs forms (map)))
+              (ifns (collect-insp-fns forms (map)))
+              (gst (global-fixpoint forms fdefs fbodies ifns
+                                    (list (map) (map) (map) (map) (map) (map) (map) nil) 16))
+              (acc2 (if (and build-mode (not (has-make-ml-runtime-p forms)))
+                      (cons (cat path ":1(missing-make-ml-runtime)") acc1)
+                      acc1)))
+         (check-auditor-forms path forms fbodies gst ifns build-mode acc2)))
+      (t
+       (let* ((rs (regular-str-fixpoint forms fbodies (map) (map) 8))
+              (fctx (mk-fctx (nth 1 rs) fbodies (nth 0 rs))))
+         (check-regular-forms path forms (nth 0 rs) fctx acc1))))))
+
+;; True for a CPU or leaf-audit test source this lint covers (excludes live GPU/CUDA driver tests,
+;; except *_cuda_*_fs_test.aln leaf suites which run on CPU hosts too, and excludes this file).
 (def- covered-p ((name str)) -> bool
-  (and (s/ends-with name ".aln") (not (s/starts-with name "gpu_")) (not (s/contains name "_cuda_"))
+  (and (s/ends-with name ".aln")
+       (not (s/starts-with name "gpu_"))
+       (or (not (s/contains name "_cuda_")) (s/ends-with name "_fs_test.aln"))
        (not (equal name "m12_rt_daemon_freshness_test.aln"))))
 
 ;; Scans every covered file in dir and returns all offenders.
@@ -56,7 +2567,7 @@
     ((null names) acc)
     ((covered-p (car names))
      (let ((path (cat dir "/" (car names))))
-       (scan-files dir (cdr names) (scan-lines path (s/split-lines (read-file path)) 1 acc))))
+       (scan-files dir (cdr names) (scan-source path (car names) (read-file path) acc))))
     (t (scan-files dir (cdr names) acc))))
 
 ;; Scans tests/ml and every ML test subdirectory, returning all offenders.
@@ -69,12 +2580,16 @@
 (def- check ((label str) (ok bool)) -> bool
   (if ok t (error (cat "M12 RT DAEMON FRESHNESS FAIL: " label))))
 
-;; Checks the detector on fixed lines, then requires zero offenders across tests/ml.
+;; True when scanning src under filename name reports >= 1 violation.
+(def- source-offends-p ((name str) (src str)) -> bool
+  (not (null (scan-source name name src nil))))
+
+;; Checks the detector on fixed lines and whole-file AST cases, then requires zero offenders across tests/ml.
 (def main () -> i64 (!io !fs-ro)
-  (let ((q (bytes-byte 34)))
+  (let ((q (bytes-byte 34)) (bs "\\"))
     (check "detects a getenv default" (offending-line-p (cat "(sh/getenv-or " q "X" q " " q "build/alien-ml-rt" q ")")))
     (check "detects a prebuilt shortcut" (offending-line-p (cat "((sh/exec-p " q "./build/alien_ml_rt" q ") x)")))
-    (check "detects a flag default" (offending-line-p (cat "(cli-flag-or argv " q "--rt" q " " q "build/alien_ml_rt" q ")")))
+    (check "detects a flag default" (offending-line-p (cat "(cli-flag-or argv " q "--rt" q " " q "build/alien-ml-rt" q ")")))
     (check "ignores comment lines" (not (offending-line-p (cat "  ;; default " q "build/alien-ml-rt" q))))
     (check "detects the rt-build-daemon cache opened directly" (offending-line-p (cat "(sh/exec-p " q "ext/ml/build/alien-ml-rt-native" q ")")))
     (check "detects the make ml-runtime binary opened directly" (offending-line-p (cat "(sh/exec-p " q "ext/ml/build/alien-ml-rt" q ")")))
@@ -82,7 +2597,552 @@
     (check "detects the ./ ASan cache opened directly"
            (offending-line-p (cat "(sh/exec-p " q "./ext/ml/build/alien-ml-rt-asan" q ")")))
     (check "ignores rt-build-daemon itself" (not (offending-line-p (cat "(rt/rt-build-daemon " q "." q " nil)"))))
-    (let ((bad (reverse (scan-dirs (list "tests/ml" "tests/ml/core" "tests/ml/cpu" "tests/ml/ffi" "tests/ml/gpu" "tests/ml/llm"
+    (check "allows packed-artifact audit in allowlisted _fs_test"
+           (not (offending-line-for-p "m18_w8f_shampoo_pretrain_fs_test.aln"
+                                      (cat "(elf64-audit " q "ext/ml/build/alien-ml-rt" q ")"))))
+    (check "allows sh/exec-p on packed binary in allowlisted auditor"
+           (not (source-offends-p "m18_w8f_shampoo_pretrain_fs_test.aln"
+                                  (cat "(def- f () (sh/exec-p " q "ext/ml/build/alien-ml-rt" q "))"))))
+    (check "rejects non-allowlisted _fs_test referencing packed binary"
+           (offending-line-for-p "m18_w99_arbitrary_fs_test.aln"
+                                 (cat "(let ((rt-bin " q "ext/ml/build/alien-ml-rt" q ")) rt-bin)")))
+    (check "rejects migrated live-launching _fs_test referencing packed binary"
+           (offending-line-for-p "m18_w7_cpu_fused_fs_test.aln"
+                                 (cat "(let ((rt-bin " q "ext/ml/build/alien-ml-rt" q ")) rt-bin)")))
+    (check "covers _cuda_*_fs_test.aln suites (XL1)" (covered-p "m18_w8b_cuda_core_fs_test.aln"))
+    (check "still excludes live CUDA driver suites" (not (covered-p "m31_cuda_fp8_quant_fused_test.aln")))
+    (check "rejects packed binary in migrated m18_w8b_cuda_core_fs_test (XL1)"
+           (source-offends-p "m18_w8b_cuda_core_fs_test.aln"
+                             (cat "(def- f () (rt/rt-start " q "ext/ml/build/alien-ml-rt" q " " q "cpu" q "))")))
+    (check "rejects inline rt-start inside allowlisted packed-artifact auditor"
+           (source-offends-p "m18_w8f_shampoo_pretrain_fs_test.aln"
+                             (cat "(def- f () (rt/rt-start " q "ext/ml/build/alien-ml-rt" q " " q "cpu" q "))")))
+    (check "rejects multi-line bound alias passed to rt-start inside allowlisted auditor (R2-M1)"
+           (source-offends-p "m18_w8f_shampoo_pretrain_fs_test.aln"
+                             (cat "(def- gate4 ()\n"
+                                  "  (let* ((stale " q "ext/ml/build/alien-ml-rt" q ")\n"
+                                  "         (sr (rt/rt-start stale " q "cpu" q ")))\n"
+                                  "    sr))")))
+    (check "rejects POSIX dot-segment packed alias in allowlisted auditor (XM1)"
+           (source-offends-p "m18_w8f_shampoo_pretrain_fs_test.aln"
+                             (cat "(def- gate4 ()\n"
+                                  "  (let* ((stale " q "ext/ml/./build/alien-ml-rt" q ")\n"
+                                  "         (sr (rt/rt-start stale " q "cpu" q ")))\n"
+                                  "    sr))")))
+    (check "rejects POSIX parent-segment & double-slash packed alias (XM1)"
+           (source-offends-p "m18_w8f_shampoo_pretrain_fs_test.aln"
+                             (cat "(def- gate4 ()\n"
+                                  "  (let* ((stale " q "./ext/ml//tmp/../build/./alien-ml-rt" q ")\n"
+                                  "         (sr (rt/rt-start stale " q "cpu" q ")))\n"
+                                  "    sr))")))
+    (check "rejects backslash-escaped slash packed alias in allowlisted auditor (XM1)"
+           (source-offends-p "m18_w8f_shampoo_pretrain_fs_test.aln"
+                             (cat "(def- gate4 ()\n"
+                                  "  (let* ((stale " q "ext/ml" bs "/build/alien-ml-rt" q ")\n"
+                                  "         (sr (rt/rt-start stale " q "cpu" q ")))\n"
+                                  "    sr))")))
+    (check "does NOT mis-decode \\x2f as / (matches Alien exact string escape semantics) (XM1)"
+           (not (source-offends-p "m18_w8f_shampoo_pretrain_fs_test.aln"
+                                  (cat "(def- gate4 ()\n"
+                                       "  (let* ((stale " q "ext/ml" bs "x2fbuild/alien-ml-rt" q ")\n"
+                                       "         (sr (rt/rt-start stale " q "cpu" q ")))\n"
+                                       "    sr))"))))
+    (check "rejects pipe-escaped |sh/exec-cmd| with let-bound packed path (XM1)"
+           (let ((src (cat "(def- gate4 ()\n"
+                           "  (let ((s " q "ext/ml/build/alien-ml-rt" q "))\n"
+                           "    (|sh/exec-cmd| (list s " q "--help" q ") " q q ")))")))
+             (and (null (scan-lines "m18_w8f_shampoo_pretrain_fs_test.aln" "m18_w8f_shampoo_pretrain_fs_test.aln"
+                                    (s/split-lines src) 1 nil))
+                  (source-offends-p "m18_w8f_shampoo_pretrain_fs_test.aln" src))))
+    (check "rejects backslash+pipe-escaped |sh\\/exec-cmd| and |rt/rt-start| (XM1)"
+           (and (source-offends-p "m18_w8f_shampoo_pretrain_fs_test.aln"
+                                  (cat "(def- gate4 ()\n"
+                                       "  (let ((s " q "ext/ml/build/alien-ml-rt" q "))\n"
+                                       "    (|sh" bs "/exec-cmd| (list s " q "--help" q ") " q q ")))"))
+                (source-offends-p "m18_w8f_shampoo_pretrain_fs_test.aln"
+                                  (cat "(def- gate4 ()\n"
+                                       "  (let ((s " q "ext/ml/build/alien-ml-rt" q "))\n"
+                                       "    (|rt/rt-start| s " q "cpu" q ")))"))))
+    (check "rejects set! inside let* binding RHS propagating to subsequent binding (XM2)"
+           (let ((src (cat "(def- gate4 ()\n"
+                           "  (let* ((p " q "safe" q ")\n"
+                           "         (_ (set! p " q "ext/ml/build/alien-ml-rt" q "))\n"
+                           "         (q p))\n"
+                           "    (rt/rt-start q " q "cpu" q ")))")))
+             (and (null (scan-lines "m18_w8f_shampoo_pretrain_fs_test.aln" "m18_w8f_shampoo_pretrain_fs_test.aln"
+                                    (s/split-lines src) 1 nil))
+                  (source-offends-p "m18_w8f_shampoo_pretrain_fs_test.aln" src))))
+    (check "rejects set! inside let* binding RHS propagating to let* body (XM2)"
+           (let ((src (cat "(def- gate4 ()\n"
+                           "  (let* ((p " q "safe" q ")\n"
+                           "         (_ (set! p " q "ext/ml/build/alien-ml-rt" q ")))\n"
+                           "    (rt/rt-start p " q "cpu" q ")))")))
+             (and (null (scan-lines "m18_w8f_shampoo_pretrain_fs_test.aln" "m18_w8f_shampoo_pretrain_fs_test.aln"
+                                    (s/split-lines src) 1 nil))
+                  (source-offends-p "m18_w8f_shampoo_pretrain_fs_test.aln" src))))
+    (check "rejects set! of dir prefix inside let* RHS composed with cat in body (XM2)"
+           (source-offends-p "m18_w8f_shampoo_pretrain_fs_test.aln"
+                             (cat "(def- gate4 ()\n"
+                                  "  (let* ((d " q "safe" q ")\n"
+                                  "         (_ (set! d " q "ext/ml/build" q "))\n"
+                                  "         (p (cat d " q "/alien-ml-rt" q ")))\n"
+                                  "    (rt/rt-start p " q "cpu" q ")))")))
+    (check "rejects set! inside let* RHS in non-allowlisted test (XM2)"
+           (source-offends-p "m18_w8b_cuda_core_fs_test.aln"
+                             (cat "(def- f ()\n"
+                                  "  (let* ((d " q "safe" q ")\n"
+                                  "         (_ (set! d " q "ext/ml/build" q ")))\n"
+                                  "    (cat d " q "/alien-ml-rt" q ")))")))
+    (check "rejects parameterized helper returning packed path from call-site arg (XM2)"
+           (let ((src (cat "(defn mk (d) (cat d " q "/alien-ml-rt" q "))\n"
+                           "(def- gate4 ()\n"
+                           "  (let ((p (mk " q "ext/ml/build" q ")))\n"
+                           "    (rt/rt-start p " q "cpu" q ")))")))
+             (and (null (scan-lines "m18_w8f_shampoo_pretrain_fs_test.aln" "m18_w8f_shampoo_pretrain_fs_test.aln"
+                                    (s/split-lines src) 1 nil))
+                  (source-offends-p "m18_w8f_shampoo_pretrain_fs_test.aln" src))))
+    (check "rejects parameterized helper returning packed path in non-allowlisted test (XM2)"
+           (source-offends-p "m18_w8b_cuda_core_fs_test.aln"
+                             (cat "(def- mk ((d str)) -> str (cat d " q "/alien-ml-rt" q "))\n"
+                                  "(def- f () (mk " q "ext/ml/build" q "))")))
+    (check "keeps parameterized helper context-sensitive across safe and audit call sites (XM2)"
+           (not (source-offends-p "m18_w8f_shampoo_pretrain_fs_test.aln"
+                                  (cat "(defn mk (d b) (cat d " q "/" q " b))\n"
+                                       "(def- aud ()\n"
+                                       "  (let ((nm (sh/which " q "nm" q "))\n"
+                                       "        (p (mk " q "ext/ml/build" q " " q "alien-ml-rt" q ")))\n"
+                                       "    (sh/exec-cmd (list (str nm) " q "-D" q " p) " q q ")))\n"
+                                       "(def- ok ()\n"
+                                       "  (let ((p (mk " q "/usr/bin" q " " q "true" q ")))\n"
+                                       "    (sh/exec-cmd (list p) " q q ")))"))))
+    (check "rejects quasiquote macro forwarding let-bound packed path to launcher (XM2/XL2)"
+           (let ((src (cat "(defmacro boot-m (p)\n"
+                           "  `(rt/rt-start ,p " q "cpu" q "))\n"
+                           "(def- gate4 ()\n"
+                           "  (let ((s " q "ext/ml/build/alien-ml-rt" q "))\n"
+                           "    (boot-m s)))")))
+             (and (null (scan-lines "m18_w8f_shampoo_pretrain_fs_test.aln" "m18_w8f_shampoo_pretrain_fs_test.aln"
+                                    (s/split-lines src) 1 nil))
+                  (source-offends-p "m18_w8f_shampoo_pretrain_fs_test.aln" src))))
+    (check "rejects list-based macro forwarding let-bound packed path to exec-cmd (XM2/XL2)"
+           (let ((src (cat "(defmacro exec-m (p)\n"
+                           "  (list 'sh/exec-cmd (list 'list p " q "--help" q ") " q q "))\n"
+                           "(def- gate4 ()\n"
+                           "  (let ((s " q "ext/ml/build/alien-ml-rt" q "))\n"
+                           "    (exec-m s)))")))
+             (and (null (scan-lines "m18_w8f_shampoo_pretrain_fs_test.aln" "m18_w8f_shampoo_pretrain_fs_test.aln"
+                                    (s/split-lines src) 1 nil))
+                  (source-offends-p "m18_w8f_shampoo_pretrain_fs_test.aln" src))))
+    (check "rejects &rest splicing macro forwarding let-bound packed path to exec-cmd (XM2/XL2)"
+           (let ((src (cat "(defmacro splice-m (&rest xs)\n"
+                           "  `(sh/exec-cmd (list ,@xs) " q q "))\n"
+                           "(def- gate4 ()\n"
+                           "  (let ((s " q "ext/ml/build/alien-ml-rt" q "))\n"
+                           "    (splice-m s " q "--backend" q " " q "cpu" q ")))")))
+             (and (null (scan-lines "m18_w8f_shampoo_pretrain_fs_test.aln" "m18_w8f_shampoo_pretrain_fs_test.aln"
+                                    (s/split-lines src) 1 nil))
+                  (source-offends-p "m18_w8f_shampoo_pretrain_fs_test.aln" src))))
+    (check "rejects escaped packed path in non-allowlisted test (XM1)"
+           (source-offends-p "m18_w8b_cuda_core_fs_test.aln"
+                             (cat "(def- f () " q "ext/ml" bs "/build/alien" bs "-ml-rt" q ")")))
+    (check "rejects top-level dir-prefix helper composed with cat passed to rt-start (XM2)"
+           (source-offends-p "m18_w8f_shampoo_pretrain_fs_test.aln"
+                             (cat "(def- review-rt-dir () -> str " q "ext/ml/build" q ")\n"
+                                  "(def- gate4 () (rt/rt-start (cat (review-rt-dir) " q "/alien-ml-rt" q ") " q "cpu" q "))")))
+    (check "rejects top-level dir-prefix helper composed with string-join passed to rt-start (XM2)"
+           (source-offends-p "m18_w8f_shampoo_pretrain_fs_test.aln"
+                             (cat "(def- review-rt-dir () -> str " q "ext/ml/./build" q ")\n"
+                                  "(def- gate4 ()\n"
+                                  "  (let ((p (string-join (list (review-rt-dir) " q "alien-ml-rt" q ") " q "/" q ")))\n"
+                                  "    (rt/rt-start p " q "cpu" q ")))")))
+    (check "preserves outer dir binding across unrelated inner let shadowing (XM2)"
+           (source-offends-p "m18_w8f_shampoo_pretrain_fs_test.aln"
+                             (cat "(def- gate4 ()\n"
+                                  "  (let ((dir " q "ext/ml/build" q "))\n"
+                                  "    (let ((dir " q "safe" q ")) (print dir))\n"
+                                  "    (rt/rt-start (cat dir " q "/alien-ml-rt" q ") " q "cpu" q ")))")))
+    (check "rejects multi-hop alias chain passed to rt-start inside allowlisted auditor"
+           (source-offends-p "m18_w8f_shampoo_pretrain_fs_test.aln"
+                             (cat "(def- gate4 ()\n"
+                                  "  (let* ((a " q "ext/ml/build/alien-ml-rt" q ")\n"
+                                  "         (b a)\n"
+                                  "         (c (str b)))\n"
+                                  "    (rt/rt-start-device c " q "cpu" q " 0)))")))
+    (check "rejects top-level helper returning packed path passed to rt-start"
+           (source-offends-p "m18_w8f_shampoo_pretrain_fs_test.aln"
+                             (cat "(def- get-rt () -> str " q "ext/ml/build/alien-ml-rt" q ")\n"
+                                  "(def- gate4 () (let ((p (get-rt))) (rt/rt-start p " q "cpu" q ")))")))
+    (check "rejects wrapper function interprocedurally launching packed path"
+           (source-offends-p "m18_w8f_shampoo_pretrain_fs_test.aln"
+                             (cat "(def- boot! ((p str)) (rt/rt-start p " q "cpu" q "))\n"
+                                  "(def- gate4 () (let ((s " q "ext/ml/build/alien-ml-rt" q ")) (boot! s)))")))
+    (check "rejects 2-hop wrapper chain interprocedurally launching packed path"
+           (source-offends-p "m18_w8f_shampoo_pretrain_fs_test.aln"
+                             (cat "(def- w2 ((q str)) (rt/rt-start q " q "cpu" q "))\n"
+                                  "(def- w1 ((p str)) (w2 p))\n"
+                                  "(def- gate4 () (let ((s " q "ext/ml/build/alien-ml-rt" q ")) (w1 s)))")))
+    (check "rejects dynamic-prefix multi-segment path-join packed path passed to rt-start"
+           (source-offends-p "m18_w8f_shampoo_pretrain_fs_test.aln"
+                             (cat "(def- gate4 ()\n"
+                                  "  (let ((p (sh/path-join (sh/cwd) " q "ext" q " " q "ml" q " " q "build" q " " q "alien-ml-rt" q ")))\n"
+                                  "    (rt/rt-start p " q "cpu" q ")))")))
+    (check "rejects split path-join packed path alias passed to rt-start"
+           (source-offends-p "m18_w8f_shampoo_pretrain_fs_test.aln"
+                             (cat "(def- gate4 ()\n"
+                                  "  (let* ((d " q "ext/ml/build" q ")\n"
+                                  "         (b " q "alien-ml-rt" q ")\n"
+                                  "         (p (sh/path-join d b)))\n"
+                                  "    (rt/rt-start p " q "cpu" q ")))")))
+    (check "rejects multi-line ALIEN_ML_RT_BIN env-key alias paired with packed alias"
+           (source-offends-p "m18_w8f_shampoo_pretrain_fs_test.aln"
+                             (cat "(def- gate4 ()\n"
+                                  "  (let* ((k " q "ALIEN_ML_RT_BIN" q ")\n"
+                                  "         (s " q "ext/ml/build/alien-ml-rt" q "))\n"
+                                  "    (cons k s)))")))
+    (check "rejects exec-cmd directly executing packed alias inside allowlisted auditor"
+           (source-offends-p "m18_w8f_shampoo_pretrain_fs_test.aln"
+                             (cat "(def- gate4 ()\n"
+                                  "  (let ((s " q "ext/ml/build/alien-ml-rt" q "))\n"
+                                  "    (sh/exec-cmd (list s " q "--backend" q " " q "cpu" q ") " q q ")))")))
+    (check "rejects exec-timeout executing packed path in allowlisted auditor (XL1)"
+           (source-offends-p "m18_w8f_shampoo_pretrain_fs_test.aln"
+                             (cat "(def- gate4 ()\n"
+                                  "  (let ((s " q "ext/ml/build/alien-ml-rt" q "))\n"
+                                  "    (sh/exec-timeout 10 nil (list s " q "--help" q ") " q q ")))")))
+    (check "rejects exec-in-dir executing packed path in allowlisted auditor (XL1)"
+           (source-offends-p "m18_w8f_shampoo_pretrain_fs_test.aln"
+                             (cat "(def- gate4 ()\n"
+                                  "  (let ((s " q "ext/ml/build/alien-ml-rt" q "))\n"
+                                  "    (sh/exec-in-dir " q "." q " nil (list s " q "--help" q ") " q q ")))")))
+    (check "rejects exec-timed executing packed path in allowlisted auditor (XL1)"
+           (source-offends-p "m18_w8f_shampoo_pretrain_fs_test.aln"
+                             (cat "(def- gate4 ()\n"
+                                  "  (let ((s " q "ext/ml/build/alien-ml-rt" q "))\n"
+                                  "    (sh/exec-timed (list s " q "--help" q ") " q q ")))")))
+    (check "rejects exec-timed-rss executing packed path in allowlisted auditor (XL1)"
+           (source-offends-p "m18_w8f_shampoo_pretrain_fs_test.aln"
+                             (cat "(def- gate4 ()\n"
+                                  "  (let ((s " q "ext/ml/build/alien-ml-rt" q "))\n"
+                                  "    (sh/exec-timed-rss (list s " q "--help" q ") " q q ")))")))
+    (check "rejects exec-ulimit-v executing packed path in allowlisted auditor (XL1)"
+           (source-offends-p "m18_w8f_shampoo_pretrain_fs_test.aln"
+                             (cat "(def- gate4 ()\n"
+                                  "  (let ((s " q "ext/ml/build/alien-ml-rt" q "))\n"
+                                  "    (sh/exec-ulimit-v 1048576 (list s " q "--help" q ") " q q ")))")))
+    (check "rejects run-parallel executing packed path in allowlisted auditor (XL1)"
+           (source-offends-p "m18_w8f_shampoo_pretrain_fs_test.aln"
+                             (cat "(def- gate4 ()\n"
+                                  "  (let ((s " q "ext/ml/build/alien-ml-rt" q "))\n"
+                                  "    (sh/run-parallel 1 (list (list s " q "--help" q ")))))")))
+    (check "allows read-only nm inspection of packed alias in allowlisted ELF auditor"
+           (not (source-offends-p "m18_c7d_dw_stream_hsoc_fs_test.aln"
+                                  (cat "(def- aud ((bin str)) (let ((nm (sh/which " q "nm" q ")))\n"
+                                       "  (sh/exec-cmd (list (str nm) " q "-D" q " bin) " q q ")))\n"
+                                       "(def- go () (let ((bin " q "ext/ml/build/alien-ml-rt" q ")) (aud bin)))"))))
+    (check "rejects packed-build auditor if make ml-runtime is removed"
+           (source-offends-p "daemon_flags_test.aln"
+                             (cat "(def- f () (sh/file-size " q "ext/ml/build/alien-ml-rt" q "))")))
+    (check "rejects packed-build auditor with conditional argv on make ml-runtime (XM3)"
+           (source-offends-p "daemon_flags_test.aln"
+                             (cat "(def- runtime-build ()\n"
+                                  "  (sh/exec-env nil (if nil (list " q "make" q " " q "-j2" q " " q "ML_RT_PACK_PTX=1" q " " q "ml-runtime" q ") (list " q "/bin/true" q ")) " q q "))\n"
+                                  "(def xa-cli-main () (runtime-build) (sh/file-size " q "ext/ml/build/alien-ml-rt" q ") 0)")))
+    (check "rejects packed-build auditor with make ml-runtime hidden in dead if branch (XM3)"
+           (source-offends-p "daemon_flags_test.aln"
+                             (cat "(def- runtime-build ()\n"
+                                  "  (if nil (sh/exec-cmd (list " q "make" q " " q "ml-runtime" q ") " q q ") nil))\n"
+                                  "(def xa-cli-main () (runtime-build) (sh/file-size " q "ext/ml/build/alien-ml-rt" q ") 0)")))
+    (check "rejects packed-build auditor with make ml-runtime hidden in when/and/or (XM3)"
+           (and (source-offends-p "daemon_flags_test.aln"
+                                  (cat "(def xa-cli-main () (when flag (sh/exec-cmd (list " q "make" q " " q "ml-runtime" q ") " q q ")) 0)"))
+                (source-offends-p "daemon_flags_test.aln"
+                                  (cat "(def xa-cli-main () (and flag (sh/exec-cmd (list " q "make" q " " q "ml-runtime" q ") " q q ")) 0)"))
+                (source-offends-p "daemon_flags_test.aln"
+                                  (cat "(def xa-cli-main () (or t (sh/exec-cmd (list " q "make" q " " q "ml-runtime" q ") " q q ")) 0)"))))
+    (check "rejects packed-build auditor with uncalled make ml-runtime helper (XM3)"
+           (source-offends-p "daemon_flags_test.aln"
+                             (cat "(def- dead () (sh/exec-cmd (list " q "make" q " " q "ml-runtime" q ") " q q "))\n"
+                                  "(def xa-cli-main () (sh/file-size " q "ext/ml/build/alien-ml-rt" q ") 0)")))
+    (check "rejects non-allowlisted & dry-run make flags (--dry-r, -o ml-runtime, --old-file, --assume-old, -n, -q, -t, -sn, MAKEFLAGS/MFLAGS/GNUMAKEFLAGS) (XM3)"
+           (let ((mk-bad (lambda ((flags str)) -> bool
+                           (let ((src (cat "(def- runtime-build () (sh/exec-cmd (list " q "make" q " " flags ") " q q "))\n"
+                                           "(def xa-cli-main () (runtime-build) (sh/file-size " q "ext/ml/build/alien-ml-rt" q ") 0)")))
+                             (and (not (has-make-ml-runtime-p (parse-forms src)))
+                                  (source-offends-p "daemon_flags_test.aln" src))))))
+             (and (mk-bad (cat q "-n" q " " q "ml-runtime" q))
+                  (mk-bad (cat q "-q" q " " q "ml-runtime" q))
+                  (mk-bad (cat q "-t" q " " q "ml-runtime" q))
+                  (mk-bad (cat q "--dry-r" q " " q "ml-runtime" q))
+                  (mk-bad (cat q "--dry-run" q " " q "ml-runtime" q))
+                  (mk-bad (cat q "--just-print" q " " q "ml-runtime" q))
+                  (mk-bad (cat q "--recon" q " " q "ml-runtime" q))
+                  (mk-bad (cat q "-sn" q " " q "ml-runtime" q))
+                  (mk-bad (cat q "-o" q " " q "ml-runtime" q))
+                  (mk-bad (cat q "-o" q " " q "ml-runtime" q " " q "ml-runtime" q))
+                  (mk-bad (cat q "-o" q " " q "ext/ml/build/alien-ml-rt" q " " q "ml-runtime" q))
+                  (mk-bad (cat q "--old-file" q " " q "ml-runtime" q " " q "ml-runtime" q))
+                  (mk-bad (cat q "--old-file=build/alien-run" q " " q "ml-runtime" q))
+                  (mk-bad (cat q "--assume-old" q " " q "ml-runtime" q " " q "ml-runtime" q))
+                  (mk-bad (cat q "-f" q " " q "/dev/null" q " " q "ml-runtime" q))
+                  (mk-bad (cat q "MAKEFLAGS=-n" q " " q "ml-runtime" q))
+                  (mk-bad (cat q "MFLAGS=-n" q " " q "ml-runtime" q))
+                  (mk-bad (cat q "GNUMAKEFLAGS=-n" q " " q "ml-runtime" q))
+                  (mk-bad (cat q "MAKEFLAGS=sn" q " " q "ml-runtime" q))
+                  (mk-bad (cat q "ML_RT_BUILD=build/r6-alt" q " " q "ml-runtime" q))
+                  (mk-bad (cat q "ML_RT_PACK_PTX=0" q " " q "ml-runtime" q))
+                  (mk-bad (cat q "CC=/bin/true" q " " q "ml-runtime" q))
+                  (mk-bad (cat q "-C" q " " q "other" q " " q "ml-runtime" q))
+                  (not (has-make-ml-runtime-p
+                         (parse-forms
+                           (cat "(def- runtime-build ()\n"
+                                "  (sh/exec-env (list (cons " q "ML_RT_BUILD" q " " q "build/r6-alt" q ")) (list " q "make" q " " q "ml-runtime" q ") " q q "))\n"
+                                "(def xa-cli-main () (runtime-build) 0)"))))
+                  (not (has-make-ml-runtime-p
+                         (parse-forms
+                           (cat "(def- runtime-build ()\n"
+                                "  (sh/exec-env (list " q "VERIFY_JOBS=1" q ") (list " q "make" q " " q "ml-runtime" q ") " q q "))\n"
+                                "(def xa-cli-main () (runtime-build) 0)"))))
+                  (not (has-make-ml-runtime-p
+                         (parse-forms
+                           (cat "(def- tool ((x str)) " q "/bin/true" q ")\n"
+                                "(def- runtime-build ()\n"
+                                "  (let ((mk (tool " q "make" q "))) (sh/exec-cmd (list mk " q "ml-runtime" q ") " q q ")))\n"
+                                "(def xa-cli-main () (runtime-build) 0)"))))
+                  (not (has-make-ml-runtime-p
+                         (parse-forms
+                           (cat "(def- sys-which ((x str)) " q "/bin/true" q ")\n"
+                                "(def- runtime-build ()\n"
+                                "  (let ((mk (sys-which " q "make" q "))) (sh/exec-cmd (list mk " q "ml-runtime" q ") " q q ")))\n"
+                                "(def xa-cli-main () (runtime-build) 0)"))))
+                  (not (has-make-ml-runtime-p
+                         (parse-forms
+                           (cat "(def- runtime-build ()\n"
+                                "  (let ((f " q "-n" q ")) (sh/exec-cmd (list " q "make" q " f " q "ml-runtime" q ") " q q ")))\n"
+                                "(def xa-cli-main () (runtime-build) 0)"))))
+                  (not (has-make-ml-runtime-p
+                         (parse-forms
+                           (cat "(def- runtime-build ()\n"
+                                "  (sh/exec-env (list (cons " q "MAKEFLAGS" q " " q "-n" q ")) (list " q "make" q " " q "ml-runtime" q ") " q q "))\n"
+                                "(def xa-cli-main () (runtime-build) 0)"))))
+                  (not (has-make-ml-runtime-p
+                         (parse-forms
+                           (cat "(import sh :as sh)\n(import str :as s)\n"
+                                "(def- exec-cmd ((a any) (in str)) (list 0 " q "/bin/true" q " " q q "))\n"
+                                "(def- tool ((name str))\n"
+                                "  (let ((r (exec-cmd (list " q "/bin/sh" q " " q "-c" q " (cat " q "command -v " q " name " q " 2>/dev/null" q ")) " q q ")))\n"
+                                "    (if (fx= (at r 0) 0) (s/trim (at r 1)) " q q ")))\n"
+                                "(def- runtime-build ()\n"
+                                "  (let ((mk (tool " q "make" q "))) (sh/exec-cmd (list mk " q "ml-runtime" q ") " q q ")))\n"
+                                "(def xa-cli-main () (runtime-build) 0)"))))
+                  (not (has-make-ml-runtime-p
+                         (parse-forms
+                           (cat "(import sh :as sh)\n(import str :as s)\n"
+                                "(def- trim ((x str)) " q "/bin/true" q ")\n"
+                                "(def- tool ((name str))\n"
+                                "  (let ((r (sh/exec-cmd (list " q "/bin/sh" q " " q "-c" q " (cat " q "command -v " q " name " q " 2>/dev/null" q ")) " q q ")))\n"
+                                "    (if (fx= (at r 0) 0) (trim (at r 1)) " q q ")))\n"
+                                "(def- runtime-build ()\n"
+                                "  (let ((mk (tool " q "make" q "))) (sh/exec-cmd (list mk " q "ml-runtime" q ") " q q ")))\n"
+                                "(def xa-cli-main () (runtime-build) 0)"))))
+                  (not (has-make-ml-runtime-p
+                         (parse-forms
+                           (cat "(import fake_sh :as sh)\n"
+                                "(def- runtime-build ()\n"
+                                "  (sh/exec-cmd (list " q "make" q " " q "ml-runtime" q ") " q q "))\n"
+                                "(def xa-cli-main () (runtime-build) 0)"))))
+                  (not (has-make-ml-runtime-p
+                         (parse-forms
+                           (cat "(import sh :as sh)\n"
+                                "(def- runtime-build ()\n"
+                                "  (let ((sh/exec-cmd (lambda (a in) (list 0 " q q " " q q "))))\n"
+                                "    (sh/exec-cmd (list " q "make" q " " q "ml-runtime" q ") " q q ")))\n"
+                                "(def xa-cli-main () (runtime-build) 0)"))))
+                  (not (has-make-ml-runtime-p
+                         (parse-forms
+                           (cat "(import sh :as sh)\n(import str :as s)\n"
+                                "(def- tool ((name str))\n"
+                                "  (let ((r (sh/exec-cmd (list " q "/bin/sh" q " " q "-c" q " (cat " q "command -v " q " name " q " 2>/dev/null" q ")) " q q ")))\n"
+                                "    (if (fx= (at r 0) 0) (s/trim (at r 1)) " q q ")))\n"
+                                "(def- runtime-build ()\n"
+                                "  (let ((tool (lambda (x) " q "/bin/true" q ")))\n"
+                                "    (let ((mk (tool " q "make" q "))) (sh/exec-cmd (list mk " q "ml-runtime" q ") " q q "))))\n"
+                                "(def xa-cli-main () (runtime-build) 0)"))))
+                  (not (has-make-ml-runtime-p
+                         (parse-forms
+                           (cat "(import sh :as sh)\n"
+                                "(def- runtime-build () (sh/exec-cmd (list " q "make" q " " q "ml-runtime" q ") " q q "))\n"
+                                "(def xa-cli-main () (let ((runtime-build (lambda () nil))) (runtime-build)) 0)"))))
+                  (not (has-make-ml-runtime-p
+                         (parse-forms
+                           (cat "(import sh :as sh)\n"
+                                "(def- runtime-build () (sh/exec-cmd (list " q "make" q " " q "ml-runtime" q ") " q q "))\n"
+                                "(def xa-cli-main () (let ((Runtime-Build (lambda () nil))) (runtime-build)) 0)"))))
+                  (not (has-make-ml-runtime-p
+                         (parse-forms
+                           (cat "(import sh :as sh)\n"
+                                "(def- runtime-build ()\n"
+                                "  (let ((SH/EXEC-CMD (lambda (a in) (list 0 " q q " " q q "))))\n"
+                                "    (sh/exec-cmd (list " q "make" q " " q "ml-runtime" q ") " q q ")))\n"
+                                "(def xa-cli-main () (runtime-build) 0)"))))
+                  (not (has-make-ml-runtime-p
+                         (parse-forms
+                           (cat "(import sh :as sh)\n(import str :as s)\n"
+                                "(def- tool ((name str))\n"
+                                "  (let ((r (sh/exec-cmd (list " q "/bin/sh" q " " q "-c" q " (cat " q "command -v " q " name " q " 2>/dev/null" q ")) " q q ")))\n"
+                                "    (if (fx= (at r 0) 0) (s/trim (at r 1)) " q q ")))\n"
+                                "(def- runtime-build ()\n"
+                                "  (let ((TOOL (lambda (x) " q "/bin/true" q ")))\n"
+                                "    (let ((mk (tool " q "make" q "))) (sh/exec-cmd (list mk " q "ml-runtime" q ") " q q "))))\n"
+                                "(def xa-cli-main () (runtime-build) 0)"))))
+                  (not (has-make-ml-runtime-p
+                         (parse-forms
+                           (cat "(import sh :as sh)\n"
+                                "(def- runtime-build ((SH/EXEC-CMD any))\n"
+                                "  (sh/exec-cmd (list " q "make" q " " q "ml-runtime" q ") " q q "))\n"
+                                "(def xa-cli-main () (runtime-build (lambda (a in) nil)) 0)")))))))
+    (check "accepts strictly allowlisted benign make flags (-j, -j2, -s, --silent, --no-print-directory, -B, --always-make, -C, safe KEY=VAL, -o build/alien-run) (XM3)"
+           (and (has-make-ml-runtime-p
+                  (parse-forms
+                    (cat "(import sh :only (exec-cmd) :as shell)\n"
+                         "(def- runtime-build ()\n"
+                         "  (shell/exec-cmd (list " q "make" q " " q "-o" q " " q "build/alien-run" q " " q "-j2" q " " q "ml-runtime" q ") " q q "))\n"
+                         "(def xa-cli-main () (runtime-build) 0)")))
+                (has-make-ml-runtime-p
+                  (parse-forms
+                    (cat "(import sh :as sh)\n(import str :as s)\n"
+                         "(def- tool ((name str))\n"
+                         "  (let ((r (sh/exec-cmd (list " q "/bin/sh" q " " q "-c" q " (cat " q "command -v " q " name " q " 2>/dev/null" q ")) " q q ")))\n"
+                         "    (if (fx= (at r 0) 0) (s/trim (at r 1)) " q q ")))\n"
+                         "(def- runtime-build ()\n"
+                         "  (let ((mk (tool " q "make" q ")))\n"
+                         "    (sh/exec-cmd (list mk " q "-j" q " " q "-s" q " " q "--silent" q " " q "--no-print-directory" q " " q "-B" q " " q "--always-make" q " " q "-C" q " " q "." q " " q "ML_RT_PACK_PTX=1" q " " q "ml-runtime" q ") " q q ")))\n"
+                         "(def xa-cli-main () (runtime-build) 0)")))))
+    (check "rejects helper cond branch calling returning tk/skip-suite! without building (XM3)"
+           (let ((src1 (cat "(import sh :as sh)\n"
+                            "(def- maybe-build ()\n"
+                            "  (cond\n"
+                            "    (skip-flag (tk/skip-suite! " q "suite" q " " q "reason" q "))\n"
+                            "    (t (sh/exec-cmd (list " q "make" q " " q "ml-runtime" q ") " q q "))))\n"
+                            "(def xa-cli-main ()\n"
+                            "  (maybe-build)\n"
+                            "  (sh/file-size " q "ext/ml/build/alien-ml-rt" q ")\n"
+                            "  0)"))
+                 (src2 (cat "(import sh :as sh)\n"
+                            "(def- maybe-build ()\n"
+                            "  (cond\n"
+                            "    (do-build (sh/exec-cmd (list " q "make" q " " q "ml-runtime" q ") " q q "))\n"
+                            "    (t (tk/skip-suite! " q "suite" q " " q "reason" q "))))\n"
+                            "(def xa-cli-main ()\n"
+                            "  (maybe-build)\n"
+                            "  (sh/file-size " q "ext/ml/build/alien-ml-rt" q ")\n"
+                            "  0)"))
+                 (ok-exit (cat "(import sh :as sh)\n"
+                               "(def- maybe-build ()\n"
+                               "  (cond\n"
+                               "    (fatal-flag (os/exit 1))\n"
+                               "    (t (sh/exec-cmd (list " q "make" q " " q "ml-runtime" q ") " q q "))))\n"
+                               "(def xa-cli-main ()\n"
+                               "  (maybe-build)\n"
+                               "  (sh/file-size " q "ext/ml/build/alien-ml-rt" q ")\n"
+                               "  0)")))
+             (and (not (has-make-ml-runtime-p (parse-forms src1)))
+                  (source-offends-p "daemon_flags_test.aln" src1)
+                  (not (has-make-ml-runtime-p (parse-forms src2)))
+                  (source-offends-p "daemon_flags_test.aln" src2)
+                  (has-make-ml-runtime-p (parse-forms ok-exit)))))
+    (check "rejects helper cond with non-aborting non-building clause (XM3/XL1)"
+           (let ((src (cat "(def- maybe-build ()\n"
+                           "  (cond\n"
+                           "    (skip-flag (print " q "skipping build" q "))\n"
+                           "    (t (sh/exec-cmd (list " q "make" q " " q "ml-runtime" q ") " q q "))))\n"
+                           "(def xa-cli-main ()\n"
+                           "  (maybe-build)\n"
+                           "  (sh/file-size " q "ext/ml/build/alien-ml-rt" q ")\n"
+                           "  0)")))
+             (and (null (scan-lines "daemon_flags_test.aln" "daemon_flags_test.aln" (s/split-lines src) 1 nil))
+                  (not (has-make-ml-runtime-p (parse-forms src)))
+                  (source-offends-p "daemon_flags_test.aln" src))))
+    (check "rejects helper cond with missing default (implicit fallthrough) (XM3/XL1)"
+           (let ((src (cat "(def- maybe-build ()\n"
+                           "  (cond\n"
+                           "    (flag (sh/exec-cmd (list " q "make" q " " q "ml-runtime" q ") " q q "))))\n"
+                           "(def xa-cli-main ()\n"
+                           "  (maybe-build)\n"
+                           "  (sh/file-size " q "ext/ml/build/alien-ml-rt" q ")\n"
+                           "  0)")))
+             (and (null (scan-lines "daemon_flags_test.aln" "daemon_flags_test.aln" (s/split-lines src) 1 nil))
+                  (not (has-make-ml-runtime-p (parse-forms src)))
+                  (source-offends-p "daemon_flags_test.aln" src))))
+    (check "rejects non-tail cond in entrypoint with non-aborting non-building clause before launch (XM3)"
+           (let ((src (cat "(def- runtime-build () (sh/exec-cmd (list " q "make" q " " q "ml-runtime" q ") " q q "))\n"
+                           "(def- launch-bin ((p str)) (proc-spawn (list p)))\n"
+                           "(def- run-it ()\n"
+                           "  (let ((b " q "ext/ml/build/alien-ml-rt" q "))\n"
+                           "    (launch-bin b)))\n"
+                           "(def xa-cli-main ()\n"
+                           "  (cond\n"
+                           "    (flag (print " q "skipped" q "))\n"
+                           "    (t (runtime-build)))\n"
+                           "  (run-it)\n"
+                           "  0)")))
+             (and (null (scan-lines "daemon_flags_test.aln" "daemon_flags_test.aln" (s/split-lines src) 1 nil))
+                  (not (has-make-ml-runtime-p (parse-forms src)))
+                  (source-offends-p "daemon_flags_test.aln" src))))
+    (check "rejects multiline 3-hop launch-before-build via AST verdict directly (not masked by line heuristic) (XM3/XM4)"
+           (let ((ml-lbb
+                   (cat "(def- launch ((cmd (list str))) (proc-spawn cmd))\n"
+                        "(def- exercise ()\n"
+                        "  (let ((bin " q "ext/ml/build/alien-ml-rt" q "))\n"
+                        "    (launch (list bin " q "--backend" q " " q "cpu" q "))))\n"
+                        "(def- build-test () (exercise))\n"
+                        "(def- runtime-build () (sh/exec-cmd (list " q "make" q " " q "ml-runtime" q ") " q q "))\n"
+                        "(def xa-cli-main ()\n"
+                        "  (cond\n"
+                        "    (no-host (tk/skip-suite! " q "daemon" q " " q "no host" q ") 0)\n"
+                        "    (t (sh/with-temp-dir " q "t" q " (lambda (dir) (build-test)))\n"
+                        "       (runtime-build)\n"
+                        "       0)))"))
+                 (ml-bbl
+                   (cat "(import sh :as sh)\n"
+                        "(def- launch ((cmd (list str))) (proc-spawn cmd))\n"
+                        "(def- exercise ()\n"
+                        "  (let ((bin " q "ext/ml/build/alien-ml-rt" q "))\n"
+                        "    (launch (list bin " q "--backend" q " " q "cpu" q "))))\n"
+                        "(def- build-test () (exercise))\n"
+                        "(def- runtime-build () (sh/exec-cmd (list " q "make" q " " q "ml-runtime" q ") " q q "))\n"
+                        "(def xa-cli-main ()\n"
+                        "  (cond\n"
+                        "    (no-host (tk/skip-suite! " q "daemon" q " " q "no host" q ") 0)\n"
+                        "    (t (runtime-build)\n"
+                        "       (sh/with-temp-dir " q "t" q " (lambda (dir) (build-test)))\n"
+                        "       0)))")))
+             (and (null (scan-lines "daemon_flags_test.aln" "daemon_flags_test.aln" (s/split-lines ml-lbb) 1 nil))
+                  (not (has-make-ml-runtime-p (parse-forms ml-lbb)))
+                  (source-offends-p "daemon_flags_test.aln" ml-lbb)
+                  (has-make-ml-runtime-p (parse-forms ml-bbl))
+                  (not (source-offends-p "daemon_flags_test.aln" ml-bbl)))))
+    (check "allows packed-build auditor with unconditional make ml-runtime before test (XM3)"
+           (not (source-offends-p "daemon_flags_test.aln"
+                                  (cat "(import sh :as sh)\n"
+                                       "(def- runtime-build () (sh/exec-cmd (list " q "make" q " " q "ml-runtime" q ") " q q "))\n"
+                                       "(def xa-cli-main () (runtime-build) (sh/file-size " q "ext/ml/build/alien-ml-rt" q ") 0)"))))
+    (check "rejects ALIEN_ML_RT_BIN= packed override inside allowlisted auditor"
+           (offending-line-for-p "m18_w8f_shampoo_pretrain_fs_test.aln"
+                                 (cat "(list " q "env" q " " q "ALIEN_ML_RT_BIN=ext/ml/build/alien-ml-rt" q ")")))
+    (check "rejects normalized ALIEN_ML_RT_BIN= packed override inside allowlisted auditor (XM1)"
+           (source-offends-p "m18_w8f_shampoo_pretrain_fs_test.aln"
+                             (cat "(def- f () (list " q "env" q " " q "ALIEN_ML_RT_BIN=ext/ml/./build/alien-ml-rt" q "))")))
+    (check "rejects ALIEN_ML_RT_BIN env pair with packed path inside allowlisted auditor"
+           (offending-line-for-p "m18_w8f_shampoo_pretrain_fs_test.aln"
+                                 (cat "(cons " q "ALIEN_ML_RT_BIN" q " " q "ext/ml/build/alien-ml-rt" q ")")))
+    (check "still rejects private native cache inside allowlisted _fs_test"
+           (offending-line-for-p "m18_w8f_shampoo_pretrain_fs_test.aln"
+                                 (cat "(sh/exec-p " q "ext/ml/build/alien-ml-rt-native" q ")")))
+    (check "still rejects stale build/ path inside packed-artifact auditor"
+           (offending-line-for-p "m15_ptx_diet_test.aln"
+                                 (cat "(sh/exec-p " q "build/alien-ml-rt" q ")")))
+    (let ((bad (dedup-strs
+                 (reverse (scan-dirs (list "tests/ml" "tests/ml/core" "tests/ml/cpu" "tests/ml/ffi" "tests/ml/gpu" "tests/ml/llm"
                                            "tests/ml/recsys" "tests/ml/recsys_perf" "tests/ml/core/regressions"
                                            "tests/ml/cpu/hot_kernels" "tests/ml/ffi/cuda_leaves" "tests/ml/ffi/gir"
                                            "tests/ml/ffi/host_leaves" "tests/ml/ffi/inproc"
@@ -95,7 +3155,8 @@
                                            "tests/ml/recsys_perf/host_io" "tests/ml/recsys_perf/multi_task"
                                            "tests/ml/recsys_perf/sequence" "tests/ml/recsys_perf/serving"
                                            "tests/ml/rt_cuda" "tests/ml/runtime_leaves")
-                                     nil))))
+                                     nil))
+                 (map) nil)))
       (check (cat "CPU ML tests resolve the daemon from an unverified build/ path: " (string-join bad ", ")) (null bad))
       (print "M12_RT_DAEMON_FRESHNESS_OK")
       0)))

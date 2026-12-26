@@ -87,10 +87,10 @@
       ((not (null (sh/which name))) (str (sh/which name)))
       (t (error (cat "M39_BGRADA_FAIL: missing tool " name))))))
 
-;; Resolves the alien-ml-rt daemon binary path.
-(def- resolve-rt-bin () -> str (!fs-ro !exec !try)
+;; Resolves the alien-ml-rt daemon binary path via env override or rt/rt-build-daemon.
+(def- resolve-rt-bin () -> str (!fs !fs-ro !exec !try)
   (let ((b1 (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
-    (if (fx> (len b1) 0) b1 "ext/ml/build/alien-ml-rt")))
+    (if (fx> (len b1) 0) b1 (str (ok! "rt-build-daemon" (rt/rt-build-daemon "." nil))))))
 
 ;; Absolute f64 value.
 (def- abs64 ((x f64)) -> f64

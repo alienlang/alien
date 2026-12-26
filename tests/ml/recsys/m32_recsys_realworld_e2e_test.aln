@@ -28,8 +28,33 @@
 (def- jnum ((v any)) -> f64
   (if (f64p v) v (f64 v)))
 
+;; True only when an rt-start error message specifically indicates missing/unavailable CUDA (never init-fail/crash/EOF).
+(def- cuda-unavailable-err-p ((msg str)) -> bool
+  (s/starts-with msg "ERR_NO_CUDA UNAVAILABLE:"))
+
 ;; Gate 1: Tests decomposed recsys_serve_cli & recsys_serve_http helpers + results JSON invariants.
 (def- gate1-cpu-and-results! () -> bool (!io !fs !fs-ro !exec !try)
+  ;; Verify CUDA-unavailable vs init-fail/crash/EOF error classifier (XL3 fail-closed guard)
+  (check "cuda-unavailable-err-p accepts ERR_NO_CUDA UNAVAILABLE"
+         (cuda-unavailable-err-p "ERR_NO_CUDA UNAVAILABLE: no device"))
+  (check "cuda-unavailable-err-p rejects ERR_CUDA_INIT_FAIL"
+         (not (cuda-unavailable-err-p "ERR_CUDA_INIT_FAIL: cuInit rc=100")))
+  (check "cuda-unavailable-err-p rejects generic libcuda banner"
+         (not (cuda-unavailable-err-p "dlopen libcuda.so.1 failed")))
+  (check "cuda-unavailable-err-p rejects generic no CUDA"
+         (not (cuda-unavailable-err-p "no CUDA runtime available")))
+  (check "cuda-unavailable-err-p rejects generic CUDA device"
+         (not (cuda-unavailable-err-p "CUDA device unavailable")))
+  (check "cuda-unavailable-err-p rejects generic cuInit"
+         (not (cuda-unavailable-err-p "cuInit failed")))
+  (check "cuda-unavailable-err-p rejects non-prefix ERR_NO_CUDA"
+         (not (cuda-unavailable-err-p "rt-start: malformed READY handshake: ERR_NO_CUDA UNAVAILABLE: x")))
+  (check "cuda-unavailable-err-p rejects EOF crash"
+         (not (cuda-unavailable-err-p "rt-start: failed to read READY line: EOF")))
+  (check "cuda-unavailable-err-p rejects spawn error"
+         (not (cuda-unavailable-err-p "rt-start: proc-spawn failed: EACCES")))
+  (check "cuda-unavailable-err-p rejects malformed handshake"
+         (not (cuda-unavailable-err-p "rt-start: malformed READY handshake: segfault")))
   ;; Verify recsys_serve_cli pure helpers
   (check "shm-wait-capacity > 0" (fx> (rsc/shm-wait-capacity) 0))
   (check "int-in-bounds-p accepts boundary" (and (rsc/int-in-bounds-p 0 0 65535) (rsc/int-in-bounds-p 65535 0 65535)))
@@ -87,22 +112,32 @@
   (print "  [OK] Gate 1: decomposed recsys_serve_{cli,http} helpers + serve_recsys --acr compile + results JSON invariants")
   t)
 
-;; Resolves alien-ml-rt binary if present.
-(def- find-rt-bin () -> str (!fs-ro !exec)
+;; Resolves alien-ml-rt binary via ALIEN_ML_RT_BIN override or rt/rt-build-daemon.
+;; Returns (cons 'ok path) or (cons 'no-cc reason); fails closed on any build error.
+(def- resolve-rt-bin! () -> (pair sym str) (!fs !fs-ro !exec)
   (let ((env-b (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
-    (cond
-      ((and (fx> (len env-b) 0) (sh/file-p env-b)) env-b)
-      ((sh/file-p "ext/ml/build/alien-ml-rt") "ext/ml/build/alien-ml-rt")
-      (t ""))))
+    (if (fx> (len env-b) 0)
+      (progn
+        (check (cat "ALIEN_ML_RT_BIN is not executable: " env-b) (sh/exec-p env-b))
+        (cons 'ok env-b))
+      (let ((br (rt/rt-build-daemon "." nil)))
+        (cond
+          ((eq (car br) 'ok) (cons 'ok (str (cdr br))))
+          ((eq (car br) 'no-cc) (cons 'no-cc (str (cdr br))))
+          (t (progn (check (cat "rt-build-daemon failed: " (str (cdr br))) nil) (cons 'err (str (cdr br))))))))))
 
-;; Gate 2: Runs live GPU 4-stage E2E validation when CUDA daemon is available (honest [SKIP] on CPU-only hosts).
+;; Gate 2: Runs live GPU 4-stage E2E validation when CUDA daemon is available (honest [SKIP] if no C compiler or CUDA GPU).
 (def- gate2-live-gpu-e2e! () -> bool (!io !fs !fs-ro !net !exec !try)
-  (let ((rt-bin (find-rt-bin)))
-    (if (fx= (len rt-bin) 0)
-      (progn (print "[SKIP] m32_recsys_realworld_e2e Gate 2: alien-ml-rt not found") t)
-      (let ((probe (rt/rt-start rt-bin "cuda")))
+  (let ((rr (resolve-rt-bin!)))
+    (if (eq (car rr) 'no-cc)
+      (progn (print (cat "[SKIP] m32_recsys_realworld_e2e Gate 2: " (cdr rr))) t)
+      (let* ((rt-bin (cdr rr))
+             (probe (rt/rt-start rt-bin "cuda")))
         (if (eq (car probe) 'err)
-          (progn (print "[SKIP] m32_recsys_realworld_e2e Gate 2: CUDA device unavailable") t)
+          (let ((emsg (str (cdr probe))))
+            (if (cuda-unavailable-err-p emsg)
+              (progn (print (cat "[SKIP] m32_recsys_realworld_e2e Gate 2: CUDA device unavailable (" emsg ")")) t)
+              (check (cat "CUDA daemon startup failed (not CUDA-unavailable): " emsg) nil)))
           (let* ((_st (rt/rt-stop (cdr probe)))
                  (tmp (sh/mktemp-dir "m32_gpu_e2e_"))
                  (ebin (sh/path-join tmp "bench_e2e"))

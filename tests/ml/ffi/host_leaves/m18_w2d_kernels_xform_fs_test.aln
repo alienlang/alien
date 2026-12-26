@@ -6,6 +6,7 @@
 ;;;   - ext/ml/kernels/rt_cuda_xform_leaves.aln (xf_as_*)
 
 (import devtools.mod_path :as mp)
+(import fs_safe :as fss)
 (import sh :as sh)
 (import str :as s)
 (import ml.runtime_build :as rtbuild)
@@ -548,28 +549,374 @@
     ((s/ends-with (car xs) ".o") (pick-dot-o (cdr xs) (cons (car xs) acc)))
     (t (pick-dot-o (cdr xs) acc))))
 
-;; True iff p is a regular non-symlink file (lstat S_IFREG).
-(def- regular-obj-p ((p str)) -> bool (!fs-ro)
-  (let ((ls (sys-lstat p)))
-    (and (pairp ls) (fx= (fxand (nth 2 ls) 61440) 32768))))
+;; True iff p is a regular non-symlink file (lstat S_IFREG), failing closed on lstat errors.
+(def- regular-obj-p ((p str)) -> bool (!fs-ro !try)
+  (let ((tr (xa-try (lambda () -> any (sys-lstat p)))))
+    (if (eq (at tr 0) 'ok)
+      (let ((ls (at tr 1)))
+        (and (pairp ls) (fx= (fxand (nth 2 ls) 61440) 32768)))
+      nil)))
 
-;; Partitions xs into (in-dir . outside-dir) by whether each path contains needle.
-(def- partition-objs ((xs (list str)) (needle str) (in-acc (list str)) (out-acc (list str))) -> (pair (list str) (list str))
-  (cond
-    ((null xs) (cons (reverse in-acc) (reverse out-acc)))
-    ((s/contains (car xs) needle) (partition-objs (cdr xs) needle (cons (car xs) in-acc) out-acc))
-    (t (partition-objs (cdr xs) needle in-acc (cons (car xs) out-acc)))))
+;; True iff raw path p contains any ".." path component BEFORE normalization.
+(def- has-dotdot-seg-p ((p str)) -> bool
+  (not (null (member ".." (s/split-char p 47)))))
 
-;; Verifies every .o path contains needle intact and exists as a regular file on disk.
-(def- all-objs-exist-with ((xs (list str)) (needle str)) -> bool (!fs-ro)
+;; Collapses empty, ".", and ".." POSIX path segments into canonical form.
+(def- norm-path-segs ((segs (list str)) (abs-p bool) (stk (list str))) -> (list str)
+  (if (null segs)
+    (reverse stk)
+    (let ((seg (car segs)))
+      (cond
+        ((or (equal seg "") (equal seg "."))
+         (norm-path-segs (cdr segs) abs-p stk))
+        ((equal seg "..")
+         (cond
+           ((and (not (null stk)) (not (equal (car stk) "..")))
+            (norm-path-segs (cdr segs) abs-p (cdr stk)))
+           (abs-p (norm-path-segs (cdr segs) abs-p stk))
+           (t (norm-path-segs (cdr segs) abs-p (cons ".." stk)))))
+        (t (norm-path-segs (cdr segs) abs-p (cons seg stk)))))))
+
+;; Normalizes POSIX path p (collapses //, /./, trailing /, and /foo/../).
+(def- normalize-posix-path ((p str)) -> str
+  (if (fx< (string-find p "/" 0) 0)
+    p
+    (let* ((abs-p (s/starts-with p "/"))
+           (joined (string-join (norm-path-segs (s/split-char p 47) abs-p nil) "/")))
+      (if abs-p (cat "/" joined) joined))))
+
+;; Canonical directory prefix with a single trailing '/'.
+(def- dir-prefix ((dir str)) -> str
+  (let ((nd (normalize-posix-path dir)))
+    (if (equal nd "/") "/" (cat nd "/"))))
+
+;; True iff raw path p has NO ".." component before normalization and its normalized path is a direct child
+;; of normalized dir (rejects subdirectories, parent escapes, and symlink-hop `hop/..` escapes).
+(def- exact-direct-child-p ((p str) (dir str)) -> bool
+  (and (not (has-dotdot-seg-p p))
+       (not (has-dotdot-seg-p dir))
+       (let ((np (normalize-posix-path p))
+             (pfx (dir-prefix dir)))
+         (and (s/starts-with np pfx)
+              (let ((rest (sub np (len pfx) (len np))))
+                (and (fx> (len rest) 0) (fx< (string-find rest "/" 0) 0)))))))
+
+;; True iff every path in xs satisfies exact-direct-child-p under dir (rejecting any raw "..").
+(def- all-exact-direct-child-p ((xs (list str)) (dir str)) -> bool
   (cond
     ((null xs) t)
-    ((and (s/contains (car xs) needle) (regular-obj-p (car xs))) (all-objs-exist-with (cdr xs) needle))
+    ((exact-direct-child-p (car xs) dir) (all-exact-direct-child-p (cdr xs) dir))
     (t nil)))
+
+;; Partitions xs into (in-dir . outside-dir) by exact normalized direct-child membership under dir.
+(def- partition-objs-in-dir ((xs (list str)) (dir str) (in-acc (list str)) (out-acc (list str))) -> (pair (list str) (list str))
+  (cond
+    ((null xs) (cons (reverse in-acc) (reverse out-acc)))
+    ((exact-direct-child-p (car xs) dir) (partition-objs-in-dir (cdr xs) dir (cons (car xs) in-acc) out-acc))
+    (t (partition-objs-in-dir (cdr xs) dir in-acc (cons (car xs) out-acc)))))
+
+;; True iff p resolves canonically via syscalls to a direct child of canonical dir cdir (verifying resolved
+;; parent directory matches cdir and rejecting symlink hops/targets outside cdir).
+(def- resolved-parent-matches-cdir-p ((p str) (cdir str)) -> bool (!fs-ro !try)
+  (let ((rp (fss/realpath-m p))
+        (rpar (fss/realpath-m (sh/dirname p))))
+    (and (car rp)
+         (car rpar)
+         (equal (cdr rpar) cdir)
+         (let ((cpath (cdr rp))
+               (pfx (dir-prefix cdir)))
+           (and (s/starts-with cpath pfx)
+                (let ((rest (sub cpath (len pfx) (len cpath))))
+                  (and (fx> (len rest) 0) (fx< (string-find rest "/" 0) 0))))))))
+
+;; Resolves dir canonically and verifies p's resolved parent directory & target stay direct children of dir.
+(def- resolved-parent-matches-dir-p ((p str) (dir str)) -> bool (!fs-ro !try)
+  (let ((rdir (fss/realpath-m dir)))
+    (and (car rdir) (resolved-parent-matches-cdir-p p (cdr rdir)))))
+
+(def- all-regular-objs-in-cdir-p ((xs (list str)) (dir str) (cdir str)) -> bool (!fs-ro !try)
+  (cond
+    ((null xs) t)
+    ((and (exact-direct-child-p (car xs) dir)
+          (regular-obj-p (car xs))
+          (resolved-parent-matches-cdir-p (car xs) cdir))
+     (all-regular-objs-in-cdir-p (cdr xs) dir cdir))
+    (t nil)))
+
+;; Verifies every .o path has no raw "..", is an exact direct child of dir, exists as a regular non-symlink file,
+;; and has its resolved parent directory matching canonical dir.
+(def- all-regular-objs-in-dir-p ((xs (list str)) (dir str)) -> bool (!fs-ro !try)
+  (and (not (has-dotdot-seg-p dir))
+       (not (fss/symlink-p dir))
+       (let ((rdir (fss/realpath-m dir)))
+         (and (car rdir) (all-regular-objs-in-cdir-p xs dir (cdr rdir))))))
+
+;; Normalizes and sorts paths xs.
+(def- sorted-norm-paths ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs)
+    (s/sort-strings acc)
+    (sorted-norm-paths (cdr xs) (cons (normalize-posix-path (car xs)) acc))))
+
+;; Builds sorted exact normalized direct-child paths under dir for basenames bns.
+(def- expected-dir-paths ((dir str) (bns (list str)) (acc (list str))) -> (list str)
+  (if (null bns)
+    (s/sort-strings acc)
+    (expected-dir-paths dir (cdr bns) (cons (cat (dir-prefix dir) (car bns)) acc))))
+
+;; True iff paths contain NO raw ".." components and match exact 1:1 unique direct-child paths under dir for bns.
+(def- exact-dir-paths-match-p ((paths (list str)) (dir str) (bns (list str))) -> bool
+  (and (all-exact-direct-child-p paths dir)
+       (let ((got (sorted-norm-paths paths nil))
+             (want (expected-dir-paths dir bns nil)))
+         (and (strictly-unique-sorted-p got) (equal got want)))))
+
+;; Extracts sorted basenames of paths xs (pure string suffix after last '/').
+(def- sorted-basenames ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs)
+    (s/sort-strings acc)
+    (let* ((p (car xs))
+           (i (s/last-index-of p "/"))
+           (bn (if (fx>= i 0) (sub p (fx+ i 1) (len p)) p)))
+      (sorted-basenames (cdr xs) (cons bn acc)))))
+
+;; True iff byte c is an ASCII identifier char [A-Za-z0-9_].
+(def- obj-id-ch-p ((c i64)) -> bool
+  (or (and (fx>= c 48) (fx<= c 57))
+      (and (fx>= c 65) (fx<= c 90))
+      (and (fx>= c 97) (fx<= c 122))
+      (fx= c 95)))
+
+;; Scans ASCII identifier bytes starting at i in txt and returns the end index.
+(def- scan-obj-id-end ((txt str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (obj-id-ch-p (byte txt i)))
+    (scan-obj-id-end txt (fx+ i 1) n)
+    i))
+
+;; Strips trailing CR if present on a physical line.
+(def- strip-cr ((ln str)) -> str
+  (let ((n (len ln)))
+    (if (and (fx> n 0) (fx= (byte ln (fx- n 1)) 13)) (sub ln 0 (fx- n 1)) ln)))
+
+;; Counts consecutive trailing backslashes at the end of ln.
+(def- count-trailing-bs ((ln str) (i i64) (acc i64)) -> i64
+  (if (and (fx>= i 0) (fx= (byte ln i) 92))
+    (count-trailing-bs ln (fx- i 1) (fx+ acc 1))
+    acc))
+
+;; Skips leading ASCII spaces/tabs when joining a Makefile line continuation.
+(def- skip-leading-htws ((s str) (i i64) (n i64)) -> str
+  (if (and (fx< i n) (let ((c (byte s i))) (or (fx= c 32) (fx= c 9))))
+    (skip-leading-htws s (fx+ i 1) n)
+    (sub s i n)))
+
+;; Joins GNU Make backslash-newline continuations into logical lines (handles odd vs even trailing backslashes).
+(def- join-mk-continuations ((lines (list str)) (cur str) (in-cont bool) (acc (list str))) -> (list str)
+  (if (null lines)
+    (reverse (if in-cont (cons cur acc) acc))
+    (let* ((raw (strip-cr (car lines)))
+           (seg (if in-cont (cat cur " " (skip-leading-htws raw 0 (len raw))) raw))
+           (n (len seg))
+           (tbs (count-trailing-bs seg (fx- n 1) 0)))
+      (if (fx= (fxand tbs 1) 1)
+        (join-mk-continuations (cdr lines) (sub seg 0 (fx- n 1)) t acc)
+        (join-mk-continuations (cdr lines) "" nil (cons seg acc))))))
+
+;; Strips an unescaped `# ...` comment to end-of-line (preserving `\#` escaped hashes).
+(def- strip-mk-comment-go ((ln str) (i i64) (n i64) (bs-run i64)) -> str
+  (if (fx>= i n)
+    ln
+    (let ((c (byte ln i)))
+      (cond
+        ((fx= c 92) (strip-mk-comment-go ln (fx+ i 1) n (fx+ bs-run 1)))
+        ((and (fx= c 35) (fx= (fxand bs-run 1) 0)) (sub ln 0 i))
+        (t (strip-mk-comment-go ln (fx+ i 1) n 0))))))
+
+(def- strip-mk-comments ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines)
+    (reverse acc)
+    (let ((ln (car lines)))
+      (strip-mk-comments (cdr lines) (cons (strip-mk-comment-go ln 0 (len ln) 0) acc)))))
+
+;; Preprocesses Makefile text by joining `\` continuations first and then stripping `# ...` comments.
+(def- preprocess-makefile ((mk str)) -> str
+  (string-join (strip-mk-comments (join-mk-continuations (s/split-lines mk) "" nil nil) nil) "\n"))
+
+;; Collects all declared $(ML_RT_BUILD)/<name>.o basenames from preprocessed Makefile text into an O(1) map.
+(def- parse-makefile-rt-objs-loop ((mk str) (pfx str) (pos i64) (n i64) (acc (map str bool))) -> (map str bool)
+  (let ((i (string-find mk pfx pos)))
+    (if (fx< i 0)
+      acc
+      (let* ((start (fx+ i (len pfx)))
+             (end (scan-obj-id-end mk start n))
+             (has-o (and (fx> end start)
+                         (fx<= (fx+ end 2) n)
+                         (fx= (byte mk end) 46)
+                         (fx= (byte mk (fx+ end 1)) 111)
+                         (or (fx= (fx+ end 2) n)
+                             (let ((nx (byte mk (fx+ end 2))))
+                               (and (not (obj-id-ch-p nx)) (not (fx= nx 46)))))))
+             (next-acc (if has-o (put acc (sub mk start (fx+ end 2)) t) acc)))
+        (parse-makefile-rt-objs-loop mk pfx (fx+ end 1) n next-acc)))))
+
+;; Parses declared $(ML_RT_BUILD)/*.o basenames from Makefile text after stripping comments & joining continuations.
+(def- parse-makefile-rt-objs ((mk-raw str)) -> (map str bool)
+  (let ((mk (preprocess-makefile mk-raw)))
+    (parse-makefile-rt-objs-loop mk "$(ML_RT_BUILD)/" 0 (len mk) (make-map))))
+
+;; Parses declared $(ML_RT_BUILD)/*.o basenames from repo Makefile as an independent source of truth.
+(def- makefile-rt-objs () -> (map str bool) (!fs-ro)
+  (parse-makefile-rt-objs (read-file "Makefile")))
+
+;; Negative-control self-checks for raw ".." rejection, symlink/resolved-parent verification,
+;; exact normalized sdir path matching, and Makefile comment stripping (XM5).
+(def- verify-xm5-negative-controls! ((tmp str)) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((dir "/tmp/w2d_nc/space dir")
+         (bns (list "rt_cuda_kernels_leaves.o" "rt_cuda_xform_leaves.o"))
+         (good (list "/tmp/w2d_nc/space dir/rt_cuda_kernels_leaves.o"
+                     "/tmp/w2d_nc/space dir/./rt_cuda_xform_leaves.o"))
+         (wrong-parent (list "/tmp/other/space dir/rt_cuda_kernels_leaves.o"
+                             "/tmp/w2d_nc/space dir/rt_cuda_xform_leaves.o"))
+         (wrong-subdir (list "/tmp/w2d_nc/space dir/sub/rt_cuda_kernels_leaves.o"
+                             "/tmp/w2d_nc/space dir/rt_cuda_xform_leaves.o"))
+         (wrong-escape (list "/tmp/w2d_nc/space dir/../other/rt_cuda_kernels_leaves.o"
+                             "/tmp/w2d_nc/space dir/rt_cuda_xform_leaves.o"))
+         (wrong-hop (list "space dir/hop/../rt_cuda_kernels_leaves.o"
+                          "space dir/rt_cuda_xform_leaves.o"))
+         (wrong-other (list "/tmp/other/rt_cuda_kernels_leaves.o"
+                            "/tmp/w2d_nc/space dir/rt_cuda_xform_leaves.o"))
+         (nc-root (sh/path-join tmp "xm5_nc"))
+         (nc-sdir (sh/path-join nc-root "space dir"))
+         (nc-other (sh/path-join nc-root "other"))
+         (nc-nested (sh/path-join nc-other "nested"))
+         (_m1 (sh/mkdir-p nc-sdir))
+         (_m2 (sh/mkdir-p nc-nested))
+         (nc-k (sh/path-join nc-sdir "rt_cuda_kernels_leaves.o"))
+         (nc-x (sh/path-join nc-sdir "rt_cuda_xform_leaves.o"))
+         (nc-other-k (sh/path-join nc-other "rt_cuda_kernels_leaves.o"))
+         (_w1 (write-file nc-k "real-k"))
+         (_w2 (write-file nc-x "real-x"))
+         (_w3 (write-file nc-other-k "other-k"))
+         (nc-hop (sh/path-join nc-sdir "hop"))
+         (ln-hop (sh/exec-cmd (list "ln" "-s" nc-nested nc-hop) ""))
+         (nc-sym-out (sh/path-join nc-sdir "rt_sym_out_leaves.o"))
+         (ln-out (sh/exec-cmd (list "ln" "-s" nc-other-k nc-sym-out) ""))
+         (nc-sym-in (sh/path-join nc-sdir "rt_sym_in_leaves.o"))
+         (ln-in (sh/exec-cmd (list "ln" "-s" nc-k nc-sym-in) ""))
+         (hop-escape (cat nc-sdir "/hop/../rt_cuda_kernels_leaves.o"))
+         (mk-sample
+           (string-join
+             (list "# $(ML_RT_BUILD)/rt_comment_only_leaves.o"
+                   "# commented continuation \\"
+                   "$(ML_RT_BUILD)/rt_cont_comment_leaves.o"
+                   "ML_REAL := $(ML_RT_BUILD)/rt_real_a_leaves.o \\"
+                   "  $(ML_RT_BUILD)/rt_real_b_leaves.o # $(ML_RT_BUILD)/rt_inline_comment_leaves.o")
+             "\n"))
+         (mk-map (parse-makefile-rt-objs mk-sample)))
+    (chk! "XM5 setup: temp symlinks created"
+          (and (fx= (at ln-hop 0) 0) (fx= (at ln-out 0) 0) (fx= (at ln-in 0) 0)))
+    (chk! "XM5 setup sanity: hop/../rt_cuda_kernels_leaves.o resolves via symlink to regular file in other/"
+          (regular-obj-p hop-escape))
+    (chk! "XM5 positive: exact normalized sdir paths match" (exact-dir-paths-match-p good dir bns))
+    (chk! "XM5 positive: real regular files in temp sdir pass lexical + canonical parent verification"
+          (let ((real-good (list nc-k (cat nc-sdir "/./rt_cuda_xform_leaves.o"))))
+            (and (exact-dir-paths-match-p real-good nc-sdir bns)
+                 (all-regular-objs-in-dir-p real-good nc-sdir))))
+    (chk! "XM5 negative: raw .. component in space dir/hop/../rt_cuda_kernels_leaves.o rejected before normalization"
+          (and (has-dotdot-seg-p "space dir/hop/../rt_cuda_kernels_leaves.o")
+               (not (exact-direct-child-p "space dir/hop/../rt_cuda_kernels_leaves.o" "space dir"))
+               (not (exact-dir-paths-match-p wrong-hop "space dir" bns))))
+    (chk! "XM5 negative: real temp-dir symlink hop -> other/nested escape space dir/hop/../rt_cuda_kernels_leaves.o rejected"
+          (and (has-dotdot-seg-p hop-escape)
+               (not (exact-direct-child-p hop-escape nc-sdir))
+               (not (exact-dir-paths-match-p (list hop-escape nc-x) nc-sdir bns))
+               (not (resolved-parent-matches-dir-p hop-escape nc-sdir))
+               (not (all-regular-objs-in-dir-p (list hop-escape nc-x) nc-sdir))))
+    (chk! "XM5 negative: symlink .o objects inside sdir (outside and intra-dir) rejected"
+          (and (not (regular-obj-p nc-sym-out))
+               (not (resolved-parent-matches-dir-p nc-sym-out nc-sdir))
+               (not (all-regular-objs-in-dir-p (list nc-sym-out) nc-sdir))
+               (not (regular-obj-p nc-sym-in))
+               (not (all-regular-objs-in-dir-p (list nc-sym-in) nc-sdir))))
+    (chk! "XM5 negative: different parent dir containing /space dir/ with same basename is rejected"
+          (and (not (exact-dir-paths-match-p wrong-parent dir bns))
+               (not (exact-direct-child-p "/tmp/other/space dir/rt_cuda_kernels_leaves.o" dir))))
+    (chk! "XM5 negative: nested subdir under sdir with same basename is rejected"
+          (not (exact-dir-paths-match-p wrong-subdir dir bns)))
+    (chk! "XM5 negative: .. parent escape from sdir with same basename is rejected"
+          (not (exact-dir-paths-match-p wrong-escape dir bns)))
+    (chk! "XM5 negative: different dir with same basename is rejected"
+          (not (exact-dir-paths-match-p wrong-other dir bns)))
+    (chk! "XM5 positive: real + line-continued Makefile $(ML_RT_BUILD)/*.o declarations parsed"
+          (and (map-has mk-map "rt_real_a_leaves.o") (map-has mk-map "rt_real_b_leaves.o")))
+    (chk! "XM5 negative: full-line Makefile comment declaration is rejected"
+          (not (map-has mk-map "rt_comment_only_leaves.o")))
+    (chk! "XM5 negative: backslash-continued Makefile comment declaration is rejected"
+          (not (map-has mk-map "rt_cont_comment_leaves.o")))
+    (chk! "XM5 negative: inline Makefile # comment declaration is rejected"
+          (not (map-has mk-map "rt_inline_comment_leaves.o")))
+    t))
+
+;; True iff sorted list xs has strictly increasing unique entries.
+(def- strictly-unique-sorted-p ((xs (list str))) -> bool
+  (cond
+    ((or (null xs) (null (cdr xs))) t)
+    ((equal (car xs) (car (cdr xs))) nil)
+    (t (strictly-unique-sorted-p (cdr xs)))))
+
+;; Returns the first item in xs absent from m, or "" if all items are present.
+(def- first-missing-in-map ((xs (list str)) (m (map str bool))) -> str
+  (cond
+    ((null xs) "")
+    ((not (map-has m (car xs))) (car xs))
+    (t (first-missing-in-map (cdr xs) m))))
+
+;; Parses multi-object nm output, verifying every object defines >= 1 global symbol with zero cross-object duplicates.
+(def- audit-nm-multi-lines! ((lines (list str)) (is-mac bool) (cur-obj str) (cur-cnt i64) (seen-objs i64)
+                             (seen-syms (map str bool))) -> i64
+  (if (null lines)
+    (progn
+      (if (fx> (len cur-obj) 0)
+        (chk! (cat "leaf object defines 0 global symbols: " cur-obj) (fx> cur-cnt 0))
+        t)
+      seen-objs)
+    (let ((ln (s/trim (car lines))))
+      (cond
+        ((fx= (len ln) 0)
+         (audit-nm-multi-lines! (cdr lines) is-mac cur-obj cur-cnt seen-objs seen-syms))
+        ((s/ends-with ln ":")
+         (if (fx> (len cur-obj) 0)
+           (chk! (cat "leaf object defines 0 global symbols: " cur-obj) (fx> cur-cnt 0))
+           t)
+         (audit-nm-multi-lines! (cdr lines) is-mac (sub ln 0 (fx- (len ln) 1)) 0 (fx+ seen-objs 1) seen-syms))
+        (t
+         (let ((syms (extract-nm-lines (list ln) is-mac nil)))
+           (if (null syms)
+             (audit-nm-multi-lines! (cdr lines) is-mac cur-obj cur-cnt seen-objs seen-syms)
+             (let ((sym (car syms)))
+               (chk! (cat "duplicate global symbol across leaf objects: " sym " in " cur-obj)
+                     (not (map-has seen-syms sym)))
+               (audit-nm-multi-lines! (cdr lines) is-mac cur-obj (fx+ cur-cnt 1) seen-objs (put seen-syms sym t))))))))))
+
+;; Relocatable-links all emitted leaf objects together and audits per-object non-empty unique global symbols.
+(def- audit-leaf-objs-link-and-syms! ((tmp str) (cc str) (all-objs (list str))) -> bool (!io !fs !fs-ro !exec !try)
+  (let* ((merged-o (sh/path-join tmp "w2_merged.o"))
+         (lr (sh/exec-cmd (append (list cc "-r" "-nostdlib" "-o" merged-o) all-objs) "")))
+    (chk! (cat "cc -r relocatable link of emitted leaf objects failed: " (at lr 2))
+          (and (fx= (at lr 0) 0) (regular-obj-p merged-o)))
+    (let* ((un (sh/exec-cmd (list "uname" "-s") ""))
+           (is-mac (and (fx= (at un 0) 0) (s/contains (at un 1) "Darwin")))
+           (nm (sh/which "nm")))
+      (chk! "nm tool required for unique leaf-object global symbol audit" (stringp nm))
+      (let* ((nr (sh/exec-cmd (append (if is-mac (list (str nm) "-gU") (list (str nm) "-g" "--defined-only")) all-objs) ""))
+             (_ok (chk! (cat "nm leaf-object audit failed: " (at nr 2)) (fx= (at nr 0) 0)))
+             (n-seen (audit-nm-multi-lines! (s/split-lines (at nr 1)) is-mac "" 0 0 (make-map))))
+        (chk! (cat "nm leaf-object audit count mismatch: expected " (str (len all-objs)) ", saw " (str n-seen))
+              (fx= n-seen (len all-objs)))
+        t))))
 
 ;; Verifies a plain-C standalone build of ext/ml/alien_ml_rt.c (no PTX or W2 leaf flags) boots `--backend cpu` cleanly,
 ;; and verifies space-containing output directories survive rb/w2-leaf-flags without whitespace splitting.
-(def- run-standalone-and-space-tests! ((tmp str) (cc str)) -> bool (!io !fs !fs-ro !exec)
+(def- run-standalone-and-space-tests! ((tmp str) (cc str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((sdir (sh/path-join tmp "space dir"))
          (_mk (sh/mkdir-p sdir))
          (flags (rtbuild/w2-leaf-flags "." sdir))
@@ -607,20 +954,44 @@
          (w10d (rtbuild/emit-ptx-overlays-into "." tmp "w10d-shampoo-cg"))
          (c7a (rtbuild/emit-ptx-overlays-into "." tmp "c7a"))
          (c8b (rtbuild/emit-ptx-overlays-into "." tmp "c8b"))
-         (parts (partition-objs objs "/space dir/" nil nil))
+         (parts (partition-objs-in-dir objs sdir nil nil))
          (wave-objs (car parts))
-         (cpu-objs (cdr parts)))
-    (chk! "space-dir returned 130 leaf .o paths (129 wave leaves + 1 cached W1C CPU leaf)"
-          (fx= (len objs) 130))
-    (chk! "space-dir partitioned into exact 129 wave leaf .o paths including the iSTFT and TBE CPU leaves"
-          (and (fx= (len wave-objs) 129) (all-objs-exist-with wave-objs "/space dir/")
+         (cpu-objs (cdr parts))
+         (sdir-objs (s/sort-strings (pick-dot-o (sys-readdir sdir) nil)))
+         (wave-names (sorted-basenames wave-objs nil))
+         (n-wave (len sdir-objs))
+         (mk-objs (makefile-rt-objs))
+         (miss-mk (first-missing-in-map wave-names mk-objs)))
+    (verify-xm5-negative-controls! tmp)
+    (chk! (cat "space-dir emitted >= 129 wave leaf .o files, got " (str n-wave))
+          (fx>= n-wave 129))
+    (chk! (cat "space-dir returned exact " (str (fx+ n-wave 1)) " leaf .o paths (" (str n-wave) " wave leaves + 1 cached W1C CPU leaf), got " (str (len objs)))
+          (fx= (len objs) (fx+ n-wave 1)))
+    (chk! "space-dir wave leaf .o basenames are strictly unique"
+          (strictly-unique-sorted-p wave-names))
+    (chk! (cat "space-dir emitted undeclared wave leaf .o absent from Makefile: " miss-mk)
+          (fx= (len miss-mk) 0))
+    (chk! "space-dir wave leaf .o exact normalized paths match emitted sdir objects 1:1 without whitespace splitting"
+          (and (fx= (len wave-objs) n-wave)
+               (exact-dir-paths-match-p wave-objs sdir sdir-objs)
+               (all-regular-objs-in-dir-p wave-objs sdir)
                (regular-obj-p (sh/path-join sdir "rt_cpu_pr1_istft_leaves.o"))
-               (regular-obj-p (sh/path-join sdir "rt_tbe_cpu_leaves.o"))))
+               (regular-obj-p (sh/path-join sdir "rt_tbe_cpu_leaves.o"))
+               (regular-obj-p (sh/path-join sdir "rt_cuda_kernels_leaves.o"))
+               (regular-obj-p (sh/path-join sdir "rt_cuda_xform_leaves.o"))))
     (chk! "space-dir partitioned into exact 1 cached W1C CPU leaf object (rt_ops_plan_leaves.o) existing as regular file"
           (and (fx= (len cpu-objs) 1)
-               (s/contains (car cpu-objs) "/cpu_leaves/")
-               (s/ends-with (car cpu-objs) "/rt_ops_plan_leaves.o")
-               (regular-obj-p (car cpu-objs))))
+               (let* ((raw-cpu (car cpu-objs))
+                      (rcpu (fss/realpath-m raw-cpu))
+                      (rroot (fss/realpath-m "ext/ml/build/cpu_leaves")))
+                 (and (not (has-dotdot-seg-p raw-cpu))
+                      (regular-obj-p raw-cpu)
+                      (not (fss/symlink-p (sh/dirname raw-cpu)))
+                      (car rcpu)
+                      (car rroot)
+                      (s/starts-with (cdr rcpu) (dir-prefix (cdr rroot)))
+                      (s/ends-with (cdr rcpu) "/rt_ops_plan_leaves.o")))))
+    (audit-leaf-objs-link-and-syms! tmp cc objs)
     (chk! "w2b1+w5a+w3+w1b+w7a+w7b+w7c+w9b+w9a+w6-plan+w7-cpufused+w7-cuda-ops+w7rt+w7-tbe-ann+w9c+w8b+w8a+w8c+c9e+w9d+w8f+w8e+w7dl+w10+c7b+w8d+w11+w10a+w10b+w10c+w10d+c7a+c8b leaves for standalone cpu daemon"
           (and (eq (car w2b1) 'ok) (eq (car w5a) 'ok) (eq (car w3) 'ok) (eq (car w1b) 'ok) (eq (car w7a) 'ok) (eq (car w7b) 'ok) (eq (car w7c) 'ok) (eq (car w9b) 'ok) (eq (car w9a) 'ok) (eq (car w6p) 'ok) (eq (car w7cf) 'ok) (eq (car w7co) 'ok) (eq (car w7rt) 'ok) (eq (car w7ta) 'ok) (eq (car w9c) 'ok) (eq (car w8b) 'ok) (eq (car w8a) 'ok) (eq (car w8c) 'ok) (eq (car c9e) 'ok) (eq (car w9d) 'ok) (eq (car w8f) 'ok) (eq (car w8e) 'ok) (eq (car w7dl) 'ok) (eq (car w10) 'ok) (eq (car c7b) 'ok) (eq (car w8d) 'ok) (eq (car w11) 'ok) (eq (car w10a) 'ok) (eq (car w10b) 'ok) (eq (car w10c) 'ok) (eq (car w10d) 'ok) (eq (car c7a) 'ok) (eq (car c8b) 'ok)))
     (let* ((cpu-exe (sh/path-join tmp "alien_ml_rt_plain_cpu"))
