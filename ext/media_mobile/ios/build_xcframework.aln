@@ -28,19 +28,19 @@
     (sh/mkdir-p sdir)
     (let ((r1 (sh/exec-cmd (list alien-bin "--lib-dir" "lib" "--target" target "--minos" minos-val
                                  "--out-obj" a-obj "--lib" "--strict-types" "--strict-c-abi"
-                                 "--lib-prefix" "amm_" "--file" entry) "")))
+                                 "--lib-prefix" "amm_" "--emit-header" (cat sdir "/amm_native.h") "--file" entry) "")))
       (if (not (= (at r1 0) 0))
         (progn (print (cat "build_xcframework: alien compile failed for " slice-name)) 1)
         (let ((rs (sh/exec-cmd (list alien-bin "--alien-s" "--hidden" "--target" target "--minos" minos-val
                                      "-Os" "--verify-ir" "--caps" "none" "--file" "lib/media_core_leaf_s.aln"
-                                     "--out-obj" s-obj) "")))
+                                     "--emit-header" (cat sdir "/amm_leaf_s.h") "--out-obj" s-obj) "")))
           (if (not (= (at rs 0) 0))
             (progn (print (cat "build_xcframework: alien-s leaf compile failed for " slice-name)) 1)
             (let ((r2 (sh/exec-cmd (list "xcrun" "--sdk" sdk "clang" "-std=c11" "-Wall" "-Wextra" "-Werror"
                                          "-Wpedantic" "-O2" "-arch" "arm64" "-isysroot" sdk-path
                                          (cat minos-flag "=" minos-val)
                                          (cat "-DAMM_PROFILE=" profile)
-                                         "-Iext/media_mobile/core" "-c" "ext/media_mobile/core/amm_core.c"
+                                         "-Iext/media_mobile/core" (cat "-I" sdir) "-c" "ext/media_mobile/core/amm_core.c"
                                          "-o" c-obj) "")))
               (if (not (= (at r2 0) 0))
                 (progn (print (cat "build_xcframework: clang compile failed for " slice-name)) 1)

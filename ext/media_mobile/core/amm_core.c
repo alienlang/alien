@@ -1,32 +1,17 @@
 /* Mobile Media C11 boundary: public ABI, host allocation, TLS and the pthread worker.
- * lib/media_core_leaf_s.aln owns admission, diagnostics, wire formats and output transfer. */
+ * lib/media_core_leaf_s.aln owns admission, diagnostics, wire formats and output transfer.
+ * The compiler generates amm_leaf_s.h and amm_native.h with the objects linked here (--emit-header). */
 #if !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
 #endif
 #include "amm_core.h"
 #include "amm_leaf_s.h"
+#include "amm_native.h"
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-
-extern int32_t amm_alien_lib_init(void), amm_alien_lib_thread_detach(void), amm_alien_lib_shutdown(void);
-extern const char *amm_alien_last_error(void);
-extern int64_t amm_native_exif_orient(const void *in, int64_t n, void *e, int64_t ec);
-extern int64_t amm_native_decode(const void *in, int64_t n, const void *lw, void *ac, void *mw, void *e, int64_t ec);
-#if AMM_PROFILE >= 1
-extern int64_t amm_native_encode(const void *p, int64_t n, int64_t w, int64_t h, int64_t pf, int64_t df,
-                                 int64_t q, const void *lw, void *ac, void *mw, void *e, int64_t ec);
-extern int64_t amm_native_camera_grade(const void *nv, int64_t n, int64_t sw, int64_t sh, int64_t ys, int64_t us,
-                                       int64_t dw, int64_t dh, int64_t pr, int64_t sd, void *o, int64_t oc, void *e, int64_t ec);
-extern int64_t amm_native_probe(const void *in, int64_t n, void *pw, void *e, int64_t ec);
-extern int64_t amm_native_decode_region(const void *in, int64_t n, int64_t rx, int64_t ry, int64_t rw, int64_t rh,
-                                        const void *lw, void *ac, void *mw, void *e, int64_t ec);
-extern int64_t amm_native_extract_meta(const void *in, int64_t n, void *mc, void *lw, void *e, int64_t ec);
-extern int64_t amm_native_decode_thumbnail(const void *in, int64_t n, int64_t mw, int64_t mh, const void *lw,
-                                           void *ac, void *mt, void *e, int64_t ec);
-#endif
 
 typedef enum { AMM_LC_INIT, AMM_LC_STARTING, AMM_LC_RUNNING, AMM_LC_DRAINING, AMM_LC_SHUTDOWN } AmmLifecycle;
 /* Fixed tags shared with amm_s_gate/admit/result/publish. No C enum is embedded in a wire record. */
@@ -168,7 +153,7 @@ static void amm_discard(AmmRequest *r) {
 /* The validated argument vectors are the existing leaf ABI. Profile 0 must never link full-only exports. */
 static int64_t amm_native_call(AmmRequest *r) {
     const int64_t *a = r->args;
-    const void *in = (const void *)(uintptr_t)a[0];
+    void *in = (void *)(uintptr_t)a[0];
     int64_t n = a[1], cap = sizeof(r->err_msg);
     void *e = r->err_msg, *w = r->wire, *l = r->limits;
     switch (r->kind) {

@@ -38,14 +38,42 @@ Embeddable C11, Apple (iOS/macOS), Android 15, and zero-import Web/Wasm32 SDK fo
 
 ## Building
 
-- **Freestanding Typed Alien-S core leaf object (required by `amm_core.c` in both profiles; targets 64-bit little-endian platforms with `sizeof(uintptr_t) == 8`, enforced via compile-time `_Static_assert`):**
-  - `build/alien --alien-s --hidden --target x86-64-linux -O2 --verify-ir --file lib/media_core_leaf_s.aln --out-obj /tmp/amm_core_leaf_s.o` (substitute the matching `--target` for AArch64 Linux, Android, iOS, or macOS).
-- **Native C11 (decode-only):**
-  - `build/alien --lib-dir lib --out-obj /tmp/amm_decode.o --lib --strict-types --strict-c-abi --lib-prefix amm_ --file lib/media_ffi_decode_native.aln`
-  - `gcc -std=c11 -Wall -Wextra -Werror -Wpedantic -DAMM_PROFILE=0 -Iext/media_mobile/core ext/media_mobile/core/amm_core.c /tmp/amm_decode.o /tmp/amm_core_leaf_s.o -lpthread -lm`
-- **Native C11 (full):**
-  - `build/alien --lib-dir lib --out-obj /tmp/amm_full.o --lib --strict-types --strict-c-abi --lib-prefix amm_ --file lib/media_ffi_full_native.aln`
-  - `gcc -std=c11 -Wall -Wextra -Werror -Wpedantic -DAMM_PROFILE=1 -Iext/media_mobile/core ext/media_mobile/core/amm_core.c /tmp/amm_full.o /tmp/amm_core_leaf_s.o -lpthread -lm`
+Run these from the repository root. `tests/media/sdk_build_test.aln` runs the native C11 commands exactly as written.
+
+- **Requirements:** `amm_core.c` needs a 64-bit little-endian target. Other targets stop at a compile-time `_Static_assert` or `#error`.
+- **Generated headers:** `amm_leaf_s.h` and `amm_native.h` are private to the build. Keep them in a build directory. Your app needs only `ext/media_mobile/core/amm_core.h`.
+- **Other targets:** replace `x86-64-linux` in both `build/alien` commands with your target, such as `aarch64-linux` or `aarch64-apple-darwin`. `gcc` must compile for the same target.
+
+Native C11, decode-only, with your code in `app.c`:
+
+```sh
+mkdir -p build/media_sdk/decode
+build/alien --alien-s --hidden --target x86-64-linux -O2 --verify-ir --caps none --file lib/media_core_leaf_s.aln \
+  --emit-header build/media_sdk/decode/amm_leaf_s.h --out-obj build/media_sdk/decode/amm_core_leaf_s.o
+build/alien --lib-dir lib --lib --target x86-64-linux --strict-types --strict-c-abi --lib-prefix amm_ \
+  --file lib/media_ffi_decode_native.aln --emit-header build/media_sdk/decode/amm_native.h --out-obj build/media_sdk/decode/amm_native.o
+gcc -std=c11 -O2 -Wall -Wextra -Werror -Wpedantic -DAMM_PROFILE=0 -Iext/media_mobile/core -Ibuild/media_sdk/decode \
+  -c ext/media_mobile/core/amm_core.c -o build/media_sdk/decode/amm_core.o
+ar rcs build/media_sdk/decode/libalien_media.a build/media_sdk/decode/amm_core.o build/media_sdk/decode/amm_core_leaf_s.o build/media_sdk/decode/amm_native.o
+gcc -std=c11 -Iext/media_mobile/core app.c build/media_sdk/decode/libalien_media.a -lpthread -lm -o app
+```
+
+Native C11, full profile, with your code in `app.c`:
+
+```sh
+mkdir -p build/media_sdk/full
+build/alien --alien-s --hidden --target x86-64-linux -O2 --verify-ir --caps none --file lib/media_core_leaf_s.aln \
+  --emit-header build/media_sdk/full/amm_leaf_s.h --out-obj build/media_sdk/full/amm_core_leaf_s.o
+build/alien --lib-dir lib --lib --target x86-64-linux --strict-types --strict-c-abi --lib-prefix amm_ \
+  --file lib/media_ffi_full_native.aln --emit-header build/media_sdk/full/amm_native.h --out-obj build/media_sdk/full/amm_native.o
+gcc -std=c11 -O2 -Wall -Wextra -Werror -Wpedantic -DAMM_PROFILE=1 -Iext/media_mobile/core -Ibuild/media_sdk/full \
+  -c ext/media_mobile/core/amm_core.c -o build/media_sdk/full/amm_core.o
+ar rcs build/media_sdk/full/libalien_media.a build/media_sdk/full/amm_core.o build/media_sdk/full/amm_core_leaf_s.o build/media_sdk/full/amm_native.o
+gcc -std=c11 -Iext/media_mobile/core app.c build/media_sdk/full/libalien_media.a -lpthread -lm -o app
+```
+
+Other targets:
+
 - **Apple XCFramework (3 arm64 slices):** `./ext/media_mobile/ios/build_xcframework.aln` (decode-only) or `./ext/media_mobile/ios/build_xcframework.aln full` (`AMM_PROFILE=1`; prints `[SKIP]` off macOS or without Xcode).
 - **Android 15 (16 KiB-aligned JNI `.so`):** `./ext/media_mobile/android/build_aar.aln` (decode-only) or `./ext/media_mobile/android/build_aar.aln full` (`AMM_PROFILE=1`; prints `[SKIP]` without Android NDK).
 - **Web / Wasm32 (zero-import):** `./ext/media_mobile/web/build_web.aln <out_dir>` and `./tests/media/web_sdk_suite.aln <out_dir>`.

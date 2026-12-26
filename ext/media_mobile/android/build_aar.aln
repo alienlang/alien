@@ -6,6 +6,7 @@
 ;;;   full ("full" arg): AMM_PROFILE=1 full profile (lib/media_ffi_full_native.aln; includes
 ;;;                      nativeEncode, nativeProbe, nativeDecodeRegion, nativeDecodeThumbnail,
 ;;;                      and nativeExtractMeta).
+;;; Objects and generated C headers go to build/obj, so jniLibs holds only the .so that ships.
 ;;; Links with -Wl,-z,max-page-size=16384. Prints [SKIP] and exits 0 when Android NDK is absent.
 ;;; Full AAR packaging on an Android SDK host:
 ;;;   1. kotlinc ext/media_mobile/android/kotlin/AlienMedia.kt -d classes.jar
@@ -36,25 +37,30 @@
         (print "[SKIP] build_aar: Android NDK (aarch64-linux-android35-clang) not found")
         0)
       (let* ((out-dir "ext/media_mobile/android/build/jniLibs/arm64-v8a")
-             (a-obj (cat out-dir "/amm_alien.o"))
-             (s-obj (cat out-dir "/amm_core_leaf_s.o"))
+             (obj-dir "ext/media_mobile/android/build/obj/arm64-v8a")
+             (a-obj (cat obj-dir "/amm_alien.o"))
+             (s-obj (cat obj-dir "/amm_core_leaf_s.o"))
              (so-out (cat out-dir "/libalien_media_jni.so")))
+        (sh/rm-rf out-dir)
         (sh/mkdir-p out-dir)
+        (sh/mkdir-p obj-dir)
         (let ((r1 (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--target" "aarch64-linux-android"
                                      "--android-api" "35" "--out-obj" a-obj "--lib"
                                      "--strict-types" "--strict-c-abi" "--lib-prefix" "amm_"
+                                     "--emit-header" (cat obj-dir "/amm_native.h")
                                      "--file" entry) "")))
           (if (not (= (at r1 0) 0))
             (progn (print "build_aar: alien aarch64-linux-android compile failed") 1)
             (let ((rs (sh/exec-cmd (list "build/alien" "--alien-s" "--hidden" "--target" "aarch64-linux-android"
                                          "--android-api" "35" "-Os" "--verify-ir" "--caps" "none"
+                                         "--emit-header" (cat obj-dir "/amm_leaf_s.h")
                                          "--file" "lib/media_core_leaf_s.aln" "--out-obj" s-obj) "")))
               (if (not (= (at rs 0) 0))
                 (progn (print "build_aar: alien-s leaf aarch64-linux-android compile failed") 1)
                 (let ((r2 (sh/exec-cmd (list ndk-cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-Wpedantic"
                                              "-O2" "-shared" "-fPIC" "-Wl,-z,max-page-size=16384"
                                              (cat "-DAMM_PROFILE=" profile)
-                                             "-Iext/media_mobile/core"
+                                             "-Iext/media_mobile/core" (cat "-I" obj-dir)
                                              "ext/media_mobile/core/amm_core.c"
                                              "ext/media_mobile/android/jni/amm_jni.c"
                                              a-obj s-obj "-lm" "-o" so-out) "")))
