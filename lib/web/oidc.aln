@@ -568,7 +568,7 @@
     (or (null typ) (equal (wt/ascii-lower typ) "jwt") (equal (wt/ascii-lower typ) "application/jwt")))
 
   ;; Decode and police the protected header; returns (alg . kid) for an allowed, non-critical, plain-JWT-typed JWS
-  ;; that carries no untrusted key material (jku, jwk, x5u, x5c).
+  ;; that carries no untrusted key material (jku, jwk, x5u, x5c) and does not declare a nested JWT payload (cty).
   (def- header-check ((hdr-b64 str) (algs (list str))) -> (res/Result (pair str (? str)) str)
     (match (crypto/base64url-nopad-decode hdr-b64)
       ((res/Err _) (res/Err "oidc: invalid JOSE header encoding"))
@@ -579,17 +579,19 @@
            (let* ((hdr (cdr parsed))
                   (alg (obj-str hdr "alg"))
                   (kid (obj-str hdr "kid"))
-                  (typ (obj-str hdr "typ")))
+                  (typ (obj-str hdr "typ"))
+                  (cty (obj-str hdr "cty")))
              (cond
                ((null alg) (res/Err "oidc: JOSE header alg missing"))
                ((equal (wt/ascii-lower alg) "none") (res/Err "oidc: alg=none refused"))
                ((not (list-has-p algs alg)) (res/Err (cat "oidc: alg not allowed: " (sanitize-text alg))))
                ((or (has hdr "crit") (has hdr "b64") (has hdr "jku") (has hdr "jwk") (has hdr "x5u") (has hdr "x5c"))
                 (res/Err "oidc: unsupported or untrusted JOSE header parameter"))
-               ((or (obj-non-str-p hdr "kid") (obj-non-str-p hdr "typ")) (res/Err "oidc: malformed kid/typ"))
-               ((and (not (null kid)) (not (token-ok-p kid 256 1))) (res/Err "oidc: malformed kid"))
+               ((or (obj-non-str-p hdr "kid") (obj-non-str-p hdr "typ") (obj-non-str-p hdr "cty")) (res/Err "oidc: malformed kid/typ/cty"))
+               ((and (not (null kid)) (not (webauth/jwks-kid-valid-p kid))) (res/Err "oidc: malformed kid"))
                ((not (typ-ok-p typ))
                 (res/Err "oidc: typ is not JWT (access token or other typed JWT presented as id_token)"))
+               ((and (not (null cty)) (webauth/jose-nested-cty-p cty)) (res/Err "oidc: nested JWT refused (cty=JWT)"))
                (t (res/Ok (cons alg kid))))))))))
 
   ;; Audience: string or non-empty array of strings containing client_id; multi-aud requires azp == client_id.
@@ -763,8 +765,9 @@
                     (webauth/jwks-verify-sig ks allowed-algs alg kid inp sig)))))
            (oidc-verify-id-token-with-hook token allowed-algs verify cfg))))))
 
-  ;; Parse a strict RFC 7517 JWKS JSON document (fail closed on any malformed, private or symmetric key) and verify
-  ;; an ID Token against it with oidc-verify-id-token-jwks.
+  ;; Parse a strict RFC 7517 JWKS JSON document, skipping keys that cannot be used (fail closed when none is left, when any
+  ;; entry has a private member name at its top level, and for a token naming the kid of a malformed, weak or symmetric key), and verify an ID
+  ;; Token against the rest.
   (def oidc-verify-id-token-jwks-json ((token str) (jwks-json str) (allowed-algs (list str)) (cfg OidcVerifyCfg))
     -> (res/Result OidcIdTokenClaims str)
     (let ((ae (jwks-algs-error allowed-algs)))

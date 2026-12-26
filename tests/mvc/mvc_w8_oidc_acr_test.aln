@@ -88,6 +88,16 @@
   (cat "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"use\":\"sig\",\"alg\":\"EdDSA\",\"kid\":\"k1\",\"x\":"
        (json/quote-str (b64 (must "idp pub" (crypto/ed25519-public-key (idp-seed))))) "}]}"))
 
+;; The JWKS document with a second key k2, malformed until it is repaired.
+(def- jwks-two-json ((repaired bool)) -> str
+  (let ((d (jwks-json)))
+    (cat (sub d 0 (fx- (len d) 2)) ",{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"kid\":\"k2\",\"x\":"
+         (if repaired (json/quote-str (b64 (must "k2 pub" (crypto/ed25519-public-key (crypto/sha256 "aw8 second key"))))) "\"AA\"") "}]}")))
+
+;; The JWKS document with a second key that publishes its private half.
+(def- jwks-leaky-json () -> str
+  (let ((d (jwks-two-json t))) (cat (sub d 0 (fx- (len d) 3)) ",\"d\":\"AA\"}]}")))
+
 ;; Counter protocol for IdP hits per path and the emails AppCreateAccount received.
 (data IdpLog (JwksHit (path str)) (JwksCount (path str) (reply (pid Cnt))) (CreateSeen (email str)) (CreateLog (reply (pid Seen))))
 
@@ -164,6 +174,10 @@
       ((equal p "/jwks2") (progn (send c (JwksHit p)) (recv-match ((:after 300) t)) (wt/resp-json 200 (jwks-json))))
       ((equal p "/jwks-html") (progn (send c (JwksHit p)) (wt/resp-text 200 "<html><body>502 Bad Gateway</body></html>")))
       ((equal p "/jwks-slow") (progn (send c (JwksHit p)) (recv-match ((:after 8000) t)) (wt/resp-json 200 (jwks-json))))
+      ((equal p "/jwks-odd") (progn (send c (JwksHit p)) (wt/resp-json 200 (jwks-two-json nil))))
+      ((equal p "/jwks-leaky") (progn (send c (JwksHit p)) (wt/resp-json 200 (jwks-leaky-json))))
+      ((equal p "/jwks-turns-leaky") (let ((seen (jwks-hits c p))) (send c (JwksHit p)) (wt/resp-json 200 (if (fx= seen 0) (jwks-json) (jwks-leaky-json)))))
+      ((equal p "/jwks-repair") (let ((seen (jwks-hits c p))) (send c (JwksHit p)) (wt/resp-json 200 (jwks-two-json (fx> seen 0)))))
       ((equal p "/jwks-prime-slow")
        (let ((seen (jwks-hits c p)))
          (send c (JwksHit p))
@@ -609,37 +623,41 @@
 ;; rejects 61-bit wraparound, future/negative fetched-ms, empty, and > 64 KiB documents, and never extends
 ;; fetched-ms on an empty or oversize refresh.
 (def- test-jwks-refresh-expiry () -> bool
-  (let* ((d (jwks-json))
-         (over (rep-str "a" 65537 nil))
-         (e-empty (as/jwks-refresh-entry "" d 10 3599000))
+  (let* ((ix (lambda ((body str)) -> (? ao/OidcJwks) (ao/oidc-jwks-index body)))
+         (text (lambda ((x (? ao/OidcJwks))) -> str (if (null x) "" (ao/oidcjwks-doc x))))
+         (txt (jwks-json)) (d (funcall ix txt)) (old (funcall ix (jwks-two-json t)))
+         ;; An empty body and one past 64 KiB (valid JSON with a usable key) never become a document.
+         (empty (funcall ix "")) (over (funcall ix (cat (sub txt 0 (fx- (len txt) 1)) ",\"pad\":\"" (rep-str "a" 65537 nil) "\"}")))
+         (e-empty (as/jwks-refresh-entry empty d 10 3599000))
          (e-over (as/jwks-refresh-entry over d 10 3599000))
          (e-nil (as/jwks-refresh-entry nil d 10 3599000))
-         (e-ok (as/jwks-refresh-entry d "old" 10 3600011))
+         (e-ok (as/jwks-refresh-entry d old 10 3600011))
          (e-exp (as/jwks-refresh-entry nil d 10 3600010)))
-    (chk "failed refresh can fall back to a still-fresh JWKS" (equal (as/jwks-refresh-doc nil d 10 3600009) d))
+    (chk "an empty or oversize body is no document" (and (not (null d)) (not (null old)) (null empty) (null over)))
+    (chk "failed refresh can fall back to a still-fresh JWKS" (equal (funcall text (as/jwks-refresh-doc nil d 10 3600009)) txt))
     (chk "failed refresh refuses a JWKS at exact expiry" (null (as/jwks-refresh-doc nil d 10 3600010)))
     (chk "failed refresh refuses an older JWKS" (null (as/jwks-refresh-doc nil d 10 3600011)))
-    (chk "a successful refresh replaces the expired JWKS" (equal (as/jwks-refresh-doc d "old" 10 3600011) d))
+    (chk "a successful refresh replaces the expired JWKS" (equal (funcall text (as/jwks-refresh-doc d old 10 3600011)) txt))
     (chk "w18 future fetched-ms > now is never fresh" (null (as/jwks-refresh-doc nil d 5000 4999)))
     (chk "w18 negative fetched-ms wraparound is never fresh" (null (as/jwks-refresh-doc nil d -1000000000000000000 1000000000000000000)))
-    (chk "w18 empty cached doc is never fresh" (null (as/jwks-refresh-doc nil "" 10 20)))
+    (chk "w18 empty cached doc is never fresh" (null (as/jwks-refresh-doc nil empty 10 20)))
     (chk "w18 >64KiB cached doc is never fresh" (null (as/jwks-refresh-doc nil over 10 20)))
-    (chk "w18 empty refresh falls back to fresh cache" (equal (as/jwks-refresh-doc "" d 10 20) d))
-    (chk "w18 >64KiB refresh falls back to fresh cache" (equal (as/jwks-refresh-doc over d 10 20) d))
+    (chk "w18 empty refresh falls back to fresh cache" (equal (funcall text (as/jwks-refresh-doc empty d 10 20)) txt))
+    (chk "w18 >64KiB refresh falls back to fresh cache" (equal (funcall text (as/jwks-refresh-doc over d 10 20)) txt))
     (chk "w18 >64KiB refresh with expired cache returns nil" (null (as/jwks-refresh-doc over d 10 3600010)))
     (chk "w18 empty refresh preserves fetched-ms (does not extend stale lifetime)"
-      (and (equal (car e-empty) d) (fx= (cdr e-empty) 10)))
+      (and (equal (funcall text (car e-empty)) txt) (fx= (cdr e-empty) 10)))
     (chk "w18 >64KiB refresh preserves fetched-ms (does not extend stale lifetime)"
-      (and (equal (car e-over) d) (fx= (cdr e-over) 10)))
+      (and (equal (funcall text (car e-over)) txt) (fx= (cdr e-over) 10)))
     (chk "w18 nil refresh preserves fetched-ms"
-      (and (equal (car e-nil) d) (fx= (cdr e-nil) 10)))
+      (and (equal (funcall text (car e-nil)) txt) (fx= (cdr e-nil) 10)))
     (chk "w18 valid refresh updates doc and fetched-ms to now"
-      (and (equal (car e-ok) d) (fx= (cdr e-ok) 3600011)))
+      (and (equal (funcall text (car e-ok)) txt) (fx= (cdr e-ok) 3600011)))
     (chk "w18 stale doc expires on schedule with preserved fetched-ms"
       (and (null (car e-exp)) (fx= (cdr e-exp) 10)))
-    (chk "w18 jwks-doc-for-kid accepts matching kid" (equal (as/jwks-doc-for-kid d "k1") d))
+    (chk "w18 jwks-doc-for-kid accepts matching kid" (equal (as/jwks-doc-for-kid d "k1") txt))
     (chk "w18 jwks-doc-for-kid rejects unknown kid" (null (as/jwks-doc-for-kid d "unknown-kid")))
-    (chk "w18 jwks-doc-for-kid accepts nil kid" (equal (as/jwks-doc-for-kid d nil) d))
+    (chk "w18 jwks-doc-for-kid accepts nil kid" (equal (as/jwks-doc-for-kid d nil) txt))
     (chk "w18 jwks-doc-for-kid rejects nil doc" (null (as/jwks-doc-for-kid nil "k1")))))
 
 ;; Wave 18 hostile-input hardening for jwks-get: unknown kid on throttled warm cache and slow-fetch timeout
@@ -683,6 +701,71 @@
     (chk "w18 jwks-get rejects empty kid" (null (as/jwks-get j "idp" "" 1000)))
     (chk "w18 jwks-get rejects >256B kid" (null (as/jwks-get j "idp" over257 1000)))))
 
+;; Look up kid n times in turn, returning how many lookups were answered with a document.
+(def- jwks-answers ((j (pid as/JwksMsg)) (p str) (kid str) (n i64) (acc i64)) -> i64 (!io !actors !try)
+  (if (fx<= n 0) acc (jwks-answers j p kid (fx- n 1) (if (null (as/jwks-get j p kid 2000)) acc (fx+ acc 1)))))
+
+;; The kid of a refused key is not a cache hit: a repaired key is fetched again once the throttle allows it, a flood of
+;; tokens naming a refused kid never fetches more than once per 60 s, and the usable key is served throughout.
+(def- test-jwks-refused-kid ((e Env)) -> bool (!io !actors !try !fs-ro !fs)
+  (let* ((c (env-counter e)) (port (srv/web-server-port (env-idp e))) (http0 (cc/client-cfg-default))
+         (http1 (cc/make-clientcfg 0 0 200 1000 10000 16384 65536 1048576 (list port) t nil (cc/clientcfg-sensitive-headers http0) 5 30000 1 8 64
+                  16777216 64 16 4 30000))
+         (cl (must "refused-kid client" (wc/client-start http1 "")))
+         (mk (lambda ((id str) (path str)) -> ao/OidcProvider
+               (provider (env-base e) (app/mvc-app-origin (env-h e)) id "/token" path (list "EdDSA") t)))
+         (ps (list (funcall mk "odd" "/jwks-odd") (funcall mk "repair" "/jwks-repair")))
+         (j60 (as/jwks-start cl ps 2000 (self)))
+         (odd-k1 (as/jwks-get j60 "odd" "k1" 2000))
+         (flood (jwks-answers j60 "odd" "k2" 300 0))
+         (still-k1 (jwks-answers j60 "odd" "k1" 20 0))
+         (odd-hits (jwks-hits c "/jwks-odd"))
+         (js (as/jwks-start-with-throttle cl ps 2000 1500 (self)))
+         (rep-k1 (as/jwks-get js "repair" "k1" 2000))
+         (early-k2 (as/jwks-get js "repair" "k2" 1000))
+         (early-hits (jwks-hits c "/jwks-repair"))
+         (_w (recv-match ((:after 1600) t)))
+         (late-k2 (as/jwks-get js "repair" "k2" 2000))
+         (late-hits (jwks-hits c "/jwks-repair"))
+         (_s1 (as/jwks-stop j60 1000)) (_s2 (as/jwks-stop js 1000)) (_s3 (wc/client-stop cl 1000)))
+    (chk "a set with one malformed key is served for its good key" (and (not (null odd-k1)) (not (null rep-k1))))
+    (chk (cat "a refused kid is never a cache hit: " (str flood)) (fx= flood 0))
+    (chk (cat "300 lookups of a refused kid fetch nothing within 60 s: " (str odd-hits)) (fx= odd-hits 1))
+    (chk "the good key is served during and after the flood" (fx= still-k1 20))
+    (chk "a refused kid waits for the throttle" (and (null early-k2) (fx= early-hits 1)))
+    (chk "the repaired key is served after one more fetch" (and (not (null late-k2)) (fx= late-hits 2)))))
+
+;; A set that publishes a private key is refused as a document: it is never served, it never replaces a healthy cached
+;; set, and a flood of lookups cannot turn it into more than one fetch per throttle window.
+(def- test-jwks-leaky-set ((e Env)) -> bool (!io !actors !try !fs-ro !fs)
+  (let* ((c (env-counter e)) (port (srv/web-server-port (env-idp e))) (http0 (cc/client-cfg-default))
+         (http1 (cc/make-clientcfg 0 0 200 1000 10000 16384 65536 1048576 (list port) t nil (cc/clientcfg-sensitive-headers http0) 5 30000 1 8 64
+                  16777216 64 16 4 30000))
+         (cl (must "leaky-set client" (wc/client-start http1 "")))
+         (mk (lambda ((id str) (path str)) -> ao/OidcProvider
+               (provider (env-base e) (app/mvc-app-origin (env-h e)) id "/token" path (list "EdDSA") t)))
+         (ps (list (funcall mk "leaky" "/jwks-leaky") (funcall mk "turns" "/jwks-turns-leaky")))
+         (j60 (as/jwks-start cl ps 2000 (self)))
+         (leaky-k1 (jwks-answers j60 "leaky" "k1" 150 0)) (leaky-k2 (jwks-answers j60 "leaky" "k2" 150 0))
+         (leaky-nil (as/jwks-get j60 "leaky" nil 2000)) (leaky-hits (jwks-hits c "/jwks-leaky"))
+         (js (as/jwks-start-with-throttle cl ps 2000 1500 (self)))
+         (healthy (as/jwks-get js "turns" "k1" 2000))
+         (_w (recv-match ((:after 1600) t)))
+         (t0 (sys-time-ns))
+         (refresh-k2 (as/jwks-get js "turns" "k2" 2000))
+         (hits2 (jwks-hits c "/jwks-turns-leaky"))
+         (after (as/jwks-get js "turns" "k1" 2000))
+         (flood (jwks-answers js "turns" "k2" 300 0))
+         (hits3 (jwks-hits c "/jwks-turns-leaky"))
+         (windows (fx/ (fx- (sys-time-ns) t0) 1500000000))
+         (_s1 (as/jwks-stop j60 1000)) (_s2 (as/jwks-stop js 1000)) (_s3 (wc/client-stop cl 1000)))
+    (chk "a set with a private key is never served" (and (fx= leaky-k1 0) (fx= leaky-k2 0) (null leaky-nil)))
+    (chk (cat "301 lookups of a refused set fetch once per 60 s: " (str leaky-hits)) (fx= leaky-hits 1))
+    (chk "the healthy set is cached first" (equal healthy (jwks-json)))
+    (chk "a refresh that brings a private key is refused" (and (null refresh-k2) (fx= hits2 2)))
+    (chk "the healthy cached set survives the refused one" (equal after (jwks-json)))
+    (chk (cat "a flood after a refused refresh stays within the throttle: " (str hits3)) (and (fx= flood 0) (fx<= hits3 (fx+ 2 windows))))))
+
 ;; Run n warm jwks-get cache hits alternating providers, returning count of non-nil hits.
 (def- jwks-warm-hits ((j (pid as/JwksMsg)) (n i64) (ok i64)) -> i64 (!io !actors !try)
   (if (fx<= n 0) ok
@@ -725,6 +808,8 @@
     (test-create-tenant e)
     (test-jwks-invalid e)
     (test-jwks-hostile e)
+    (test-jwks-refused-kid e)
+    (test-jwks-leaky-set e)
     (test-jwks-refresh-expiry)
     (af/auth-flows-stop (env-svc e) 2000)
     (srv/web-server-stop (env-idp e))

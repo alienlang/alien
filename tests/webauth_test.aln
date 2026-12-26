@@ -337,79 +337,115 @@
                                "{\"iat\":99999999999999999999999999}" "{\"iat\":true}"))
          (check (and (bad-p (w/jwt-sign-hs256 "short" body)) (bad-p (w/jwt-sign-hs512 key body))
                      (bad-p (w/jwt-sign-ed25519 42 body)) (bad-p (w/jwt-sign-hs256 key "{\"x\":0,\"x\":1}"))) "signing input validation")
-         (t-policy key) (t-jwt-boundaries key) (t-jwt-header-hardening key))))
+         (t-policy key) (t-jwt-boundaries key) (t-jwt-header-interop key) (t-jwt-header-hardening key)
+         (t-jwt-not-a-claims-set key) (t-jwt-oversized-header key) (t-jwt-zero-secret))))
 
-;; Verify Wave-4 hostile JOSE header hardening on symmetric JWTs (kid control/whitespace, typ/cty confusion).
+;; The exact signing input for raw header and body bytes.
+(def- parts ((header str) (body str)) -> str
+  (cat (c/base64url-nopad-encode header) "." (c/base64url-nopad-encode body)))
+
+;; Sign body with all three single-key algorithms under a header holding alg followed by the raw extra members.
+(def- single-key-verdicts ((key str) (extra str) (body str)) -> (list (r/Result str str))
+  (let* ((key512 (cat key key))
+         (seed (hx "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60"))
+         (public-key (hx "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"))
+         (header (lambda ((algorithm str)) -> str (cat "{\"alg\":\"" algorithm "\"" extra "}")))
+         (in512 (parts (funcall header "HS512") body))
+         (in-ed (parts (funcall header "EdDSA") body)))
+    (list (w/jwt-verify-hs256 key (fixture key (funcall header "HS256") body) 0)
+          (w/jwt-verify-hs512 key512 (cat in512 "." (c/base64url-nopad-encode (c/hmac-sha512 key512 in512))) 0)
+          (w/jwt-verify-ed25519 public-key
+            (cat in-ed "." (c/base64url-nopad-encode (ok-str (c/ed25519-sign seed in-ed)))) 0))))
+
+;; True iff every verdict carries exactly this payload or message.
+(def- all-verdicts ((verdicts (list (r/Result str str))) (want str)) -> bool
+  (or (null verdicts) (and (equal (ok-str (car verdicts)) want) (all-verdicts (cdr verdicts) want))))
+
+;; Require HS256, HS512 and EdDSA to give one verdict for each extra header member.
+(def- header-members ((key str) (members (list str)) (want str)) -> bool
+  (or (null members)
+      (and (check (all-verdicts (single-key-verdicts key (cat "," (car members)) "{}") want)
+             (cat "header member " (car members) " -> " want))
+           (header-members key (cdr members) want))))
+
+;; RFC 7515 interop: with one caller-supplied key, kid only has to be a string, and typ, unknown parameters and any cty but JWT never reject a token.
+(def- t-jwt-header-interop ((key str)) -> bool
+  (header-members key
+    (list "\"kid\":\"\"" "\"kid\":\"my key 2024\"" "\"kid\":\"cl\\u00e9-1\"" "\"kid\":\"k\\u0000\\r\\n\\t\\u007f\"" "\"kid\":\"../k?a=1#b\""
+          (cat "\"kid\":\"" (repeat "k" 9) "\"") "\"kid\":\"arn:aws:kms:us-east-1:111122223333:key/abcd\""
+          "\"typ\":\"\"" "\"typ\":\" JWT \"" "\"typ\":\"at+jwt\"" "\"typ\":\"application/jwt; charset=utf-8\""
+          "\"cty\":\"\"" "\"cty\":\"JWE\"" "\"cty\":\"JWTx\"" "\"cty\":\"text/jwt\"" "\"cty\":\"application/jwt+x\"" "\"cty\":\"; JWT\"" "\"cty\":\"J WT\"" "\"cty\":\"application/json; charset=utf-8\""
+          "\"iv\":\"AA\"" "\"tag\":\"AA\"" "\"apu\":\"AA\"" "\"apv\":\"AA\"" "\"zip\":\"DEF\"" "\"p2s\":\"AA\"" "\"p2c\":1000"
+          "\"epk\":{\"kty\":\"OKP\"}" "\"enc\":\"A256GCM\"" "\"enc\":null" "\"x5t\":\"AA\"" "\"x-meta\":{\"crit\":[\"exp\"],\"jku\":\"u\"}")
+    "{}"))
+
+;; Rejections that following RFC 7515 must not weaken: algorithm, crit, b64, key-carrying and mistyped headers, cty JWT over plain claims, and duplicate names.
 (def- t-jwt-header-hardening ((key str)) -> bool
-  (let ((long-kid (cat "{\"alg\":\"HS256\",\"kid\":\"" (repeat "k" 9) "\"}")))
-    (and (bad-headers key
-           (list "{\"alg\":\"HS256\",\"kid\":\"\"}"
-                 "{\"alg\":\"HS256\",\"kid\":\"k\\u0000evil\"}"
-                 "{\"alg\":\"HS256\",\"kid\":\"k\\r\\n\"}"
-                 "{\"alg\":\"HS256\",\"kid\":\"a b\"}"
-                 "{\"alg\":\"HS256\",\"kid\":\"k\\tx\"}"
-                 "{\"alg\":\"HS256\",\"kid\":\"k\\u007fx\"}"
-                 long-kid
-                 "{\"alg\":\"HS256\",\"typ\":\"\"}"
-                 "{\"alg\":\"HS256\",\"typ\":\"JWT\\u0000\"}"
-                 "{\"alg\":\"HS256\",\"typ\":\" JWT\"}"
-                 "{\"alg\":\"HS256\",\"typ\":\"JWT \"}"
-                 "{\"alg\":\"HS256\",\"typ\":\"   \"}"
-                 "{\"alg\":\"HS256\",\"typ\":\"J\\tWT\"}"
-                 "{\"alg\":\"HS256\",\"typ\":\"J\\r\\nWT\"}"
-                 "{\"alg\":\"HS256\",\"cty\":123}"
-                 "{\"alg\":\"HS256\",\"cty\":null}"
-                 "{\"alg\":\"HS256\",\"cty\":[]}"
-                 "{\"alg\":\"HS256\",\"cty\":\"\"}"
-                 "{\"alg\":\"HS256\",\"cty\":\"JWT\"}"
-                 "{\"alg\":\"HS256\",\"cty\":\"jwt\"}"
-                 "{\"alg\":\"HS256\",\"cty\":\"JwT\"}"
-                 "{\"alg\":\"HS256\",\"cty\":\"application/jwt\"}"
-                 "{\"alg\":\"HS256\",\"cty\":\"application/JWT\"}"
-                 "{\"alg\":\"HS256\",\"cty\":\"Application/Jwt; charset=utf-8\"}"
-                 "{\"alg\":\"HS256\",\"cty\":\"JWE\"}"
-                 "{\"alg\":\"HS256\",\"cty\":\"jwe\"}"
-                 "{\"alg\":\"HS256\",\"cty\":\"application/jwe\"}"
-                 "{\"alg\":\"HS256\",\"cty\":\"Application/JWE; charset=utf-8\"}"
-                 "{\"alg\":\"HS256\",\"enc\":\"A256GCM\"}"
-                 "{\"alg\":\"HS256\",\"enc\":null}"
-                 "{\"alg\":\"HS256\",\"\\u0065nc\":\"A256GCM\"}"
-                 "{\"alg\":\"HS256\",\"zip\":\"DEF\"}"
-                 "{\"alg\":\"HS256\",\"zip\":false}"
-                 "{\"alg\":\"HS256\",\"epk\":{\"kty\":\"OKP\"}}"
-                 "{\"alg\":\"HS256\",\"p2s\":\"AA\"}"
-                 "{\"alg\":\"HS256\",\"p2c\":1000}"
-                 "{\"alg\":\"HS256\",\"iv\":\"AA\"}"
-                 "{\"alg\":\"HS256\",\"tag\":\"AA\"}"
-                 "{\"alg\":\"HS256\",\"apu\":\"AA\"}"
-                 "{\"alg\":\"HS256\",\"apv\":\"AA\"}"
-                 "{\"alg\":\"HS256\",\"cty\":\" application/json\"}"
-                 "{\"alg\":\"HS256\",\"cty\":\"application/json \"}"
-                 "{\"alg\":\"HS256\",\"cty\":\"a\\u0000b\"}"))
-         (check (equal (ok-str (w/jwt-verify-hs256 key
-                                 (fixture key "{\"alg\":\"HS256\",\"kid\":\"arn:aws:kms:us-east-1:111122223333:key/abcd\",\"typ\":\"at+jwt\",\"cty\":\"application/json\"}" "{}") 0))
-                       "{}")
-                "AWS KMS ARN kid and valid typ/cty accepted")
-         (check (equal (ok-str (w/jwt-verify-hs256 key
-                                 (fixture key "{\"alg\":\"HS256\",\"kid\":\"a/b\",\"typ\":\"application/json; charset=utf-8\",\"cty\":\"application/json; charset=utf-8\"}" "{}") 0))
-                       "{}")
-                "slash kid and MIME typ/cty with interior space accepted")
-         (check (equal (ok-str (w/jwt-verify-hs256 key
-                                 (fixture key "{\"alg\":\"HS256\",\"kid\":\"k-1.v2\",\"typ\":\"application/jwt; charset=utf-8\",\"cty\":\"application/json\"}" "{}") 0))
-                       "{}")
-                "application/jwt typ with parameter accepted")
-         (check (equal (ok-str (w/jwt-verify-hs256 key
-                                 (fixture key "{\"alg\":\"HS256\",\"cty\":\"jweb\"}" "{}") 0))
-                       "{}")
-                "non-JWE cty prefix jweb accepted")
-         (check (equal (ok-str (w/jwt-verify-hs256 key
-                                 (fixture key "{\"alg\":\"HS256\",\"cty\":\"application/jwe-foo\"}" "{}") 0))
-                       "{}")
-                "non-JWE cty prefix application/jwe-foo accepted")
-         (check (equal (ok-str (w/jwt-verify-hs256 key
-                                 (fixture key "{\"alg\":\"HS256\",\"cty\":\"application/jwe+json\"}" "{}") 0))
-                       "{}")
-                "non-JWE cty prefix application/jwe+json accepted"))))
+  (and (header-members key
+         (list "\"crit\":[]" "\"crit\":[\"exp\"]" "\"crit\":[\"b64\"],\"b64\":false" "\"crit\":[\"b64\"],\"b64\":true" "\"\\u0063rit\":[\"x\"]"
+               "\"b64\":false" "\"b64\":true" "\"jku\":\"https://evil.test/k\"" "\"jwk\":{}" "\"x5u\":\"https://evil.test/c\"" "\"x5c\":[\"AA\"]"
+               "\"kid\":7" "\"kid\":null" "\"kid\":[\"k\"]" "\"typ\":7" "\"typ\":null" "\"cty\":123" "\"cty\":null" "\"cty\":[]"
+               "\"cty\":\"JWT\"" "\"cty\":\"jwt\"" "\"cty\":\"JwT\"" "\"cty\":\"application/jwt\"" "\"cty\":\"Application/JWT\"" "\"cty\":\"\\u004aWT\""
+               "\"cty\":\"JWT \"" "\"cty\":\" jwt\"" "\"cty\":\"JWT;\"" "\"cty\":\"application/jwt; charset=utf-8\"" "\"cty\":\"\\tApplication/JWT \\t;a=b;c\""
+               "\"cty\":\"\\rJWT\"" "\"cty\":\"JWT\\n\"" "\"cty\":\"\\u000bJWT\"" "\"cty\":\"JWT\\f\"" "\"cty\":\"\\r\\n\\u000b\\f\\t application/jwt\\r\\n;x\""
+               "\"alg\":\"HS256\"" "\"a\\u006cg\":\"none\"" "\"kid\":\"a\",\"kid\":\"b\"" "\"kid\":\"a\",\"\\u006bid\":\"b\""
+               "\"typ\":\"JWT\",\"typ\":\"JWT\"" "\"enc\":\"a\",\"enc\":\"b\"" "\"x\":1,\"x\":1"
+               (cat "\"x\":" (repeat "[" 6) (repeat "]" 6)))
+         "webauth: invalid JOSE header or algorithm mismatch")
+       (bad-headers key
+         (list "{\"alg\":\"none\"}" "{\"alg\":\"nOnE\"}" "{\"alg\":\"\"}" "{\"alg\":null}" "{\"alg\":\"hs256\"}" "{\"alg\":\"HS384\"}"
+               "{\"alg\":\"RS256\"}" "{\"alg\":\"ES256\"}" "{\"alg\":\"dir\",\"enc\":\"A256GCM\"}" "{\"alg\":\"RSA-OAEP\",\"enc\":\"A256GCM\"}"))))
+
+;; A JWE or a nested token is refused as a signed claims set, whether or not a header declares it.
+(def- t-jwt-not-a-claims-set ((key str)) -> bool
+  (let* ((inner (ok-str (w/jwt-sign-hs256 key "{\"sub\":\"admin\"}")))
+         (jwe-header (c/base64url-nopad-encode "{\"alg\":\"dir\",\"enc\":\"A256GCM\"}"))
+         (jwe (cat jwe-header "..AAAAAAAAAAAAAAAA.AAAA.AAAAAAAAAAAAAAAAAAAAAA")))
+    (and (check (all-verdicts (single-key-verdicts key ",\"cty\":\"JWT\"" inner) "webauth: invalid JOSE header or algorithm mismatch")
+           "signed nested JWT")
+         (check (all-verdicts (single-key-verdicts key ",\"typ\":\"JWT\"" inner) "webauth: invalid JWT claims object")
+           "signed nested JWT without cty")
+         (check (all-verdicts (single-key-verdicts key ",\"cty\":\"JWE\"" jwe) "webauth: invalid JWT claims object")
+           "signed nested JWE")
+         (check (equal (ok-str (w/jwt-verify-hs256 key jwe 0)) "webauth: expected three nonempty JWT segments") "five-segment JWE"))))
+
+;; Headers stay bounded by the token ceiling: the hard default and a lower caller limit.
+(def- t-jwt-oversized-header ((key str)) -> bool
+  (let* ((header (lambda ((doublings i64)) -> str (cat "{\"alg\":\"HS256\",\"kid\":\"" (repeat "k" doublings) "\"}")))
+         (big (fixture key (funcall header 16) "{}")) (mid (fixture key (funcall header 13) "{}"))
+         (limit (lambda ((n i64)) -> w/JwtVerifyOpts (w/make-jwtverifyopts 0 0 nil nil nil nil n))))
+    (and (check (equal (ok-str (w/jwt-verify-hs256 key big 0)) "webauth: JWT exceeds byte limit") "64 KiB kid")
+         (check (equal (ok-str (w/jwt-verify-hs256-opts key mid (funcall limit 8192))) "webauth: JWT exceeds byte limit") "8 KiB kid over an 8 KiB limit")
+         (check (equal (ok-str (w/jwt-verify-hs256-opts key mid (funcall limit 65536))) "{}") "8 KiB kid under the default limit")
+         (t-jose-header-bounds))))
+
+;; The exported header check bounds size and nesting by itself: 65,536 encoded bytes and 60 levels pass, one more of either fails.
+(def- t-jose-header-bounds () -> bool
+  (let* ((verdict (lambda ((encoded str)) -> str
+                    (match (w/jose-header-check encoded (list "HS256")) ((r/Ok ak) (car ak)) ((r/Err e) e))))
+         (padded (lambda ((n i64)) -> str (c/base64url-nopad-encode (cat "{\"alg\":\"HS256\",\"x\":\"" (sub (repeat "k" 16) 0 n) "\"}"))))
+         (nested (lambda ((n i64)) -> str
+                   (c/base64url-nopad-encode (cat "{\"alg\":\"HS256\",\"x\":" (sub (repeat "[" 7) 0 n) (sub (repeat "]" 7) 0 n) "}"))))
+         (at-limit (funcall padded 49130)) (over (funcall padded 49131)))
+    (and (check (and (fx= (len at-limit) 65536) (equal (funcall verdict at-limit) "HS256")) (cat "header at the byte limit: " (str (len at-limit))))
+         (check (equal (funcall verdict over) "webauth: JOSE header exceeds byte limit") "header over the byte limit")
+         (check (equal (funcall verdict (funcall nested 59)) "HS256") "60 levels")
+         (check (and (equal (funcall verdict (funcall nested 60)) "webauth: invalid JOSE header JSON")
+                     (equal (funcall verdict (funcall nested 127)) "webauth: invalid JOSE header JSON")) "over 60 levels"))))
+
+;; An all-zero HMAC secret is refused by signers and by verifiers of a correctly signed token; one nonzero byte is enough to pass.
+(def- t-jwt-zero-secret () -> bool
+  (let* ((zero64 (repeat (bytes-byte 0) 6)) (zero32 (sub zero64 0 32)) (almost (cat (sub zero64 0 63) (bytes-byte 1)))
+         (header "{\"alg\":\"HS512\"}") (in512 (parts header "{}"))
+         (bad-key "webauth: invalid JWT algorithm or key"))
+    (and (check (and (fx= (len zero32) 32) (fx= (byte zero32 31) 0)) "the fixture secret holds raw zero bytes")
+         (check (equal (ok-str (w/jwt-verify-hs256 zero32 (fixture zero32 "{\"alg\":\"HS256\"}" "{}") 0)) bad-key) "HS256 all-zero verify")
+         (check (equal (ok-str (w/jwt-verify-hs256 zero64 (fixture zero64 "{\"alg\":\"HS256\"}" "{}") 0)) bad-key) "HS256 long all-zero verify")
+         (check (equal (ok-str (w/jwt-verify-hs512 zero64 (cat in512 "." (c/base64url-nopad-encode (c/hmac-sha512 zero64 in512))) 0)) bad-key)
+           "HS512 all-zero verify")
+         (check (and (bad-p (w/jwt-sign-hs256 zero32 "{}")) (bad-p (w/jwt-sign-hs512 zero64 "{}"))) "all-zero sign")
+         (check (and (equal (ok-str (w/jwt-verify-hs256 almost (ok-str (w/jwt-sign-hs256 almost "{}")) 0)) "{}")
+                     (equal (ok-str (w/jwt-verify-hs512 almost (ok-str (w/jwt-sign-hs512 almost "{}")) 0)) "{}")) "one nonzero byte"))))
 
 ;; The same pure suite is runnable in every compilation/GC mode and architecture.
 (def main () -> str

@@ -549,8 +549,8 @@ Three pure modules (`--caps none --strict-types`) cover the usual production nee
 
 [`web.auth`](../lib/web/auth.aln) is fail closed throughout and compares secrets with the constant-time `auth-ct-eq`:
 
-- **HS256 JWT:** `jwt-sign-hs256` and `jwt-verify-hs256` (secret, token, trusted Unix time, optional expected issuer and audience) require a secret of at least 32 bytes, `alg` exactly `HS256`, canonical base64url, an `exp` claim, valid `nbf`, and a positive trusted clock.
-  - `none`, a wrong algorithm or extra segments are rejected. A valid token is still not object authorization.
+- **HS256 JWT:** `jwt-sign-hs256` and `jwt-verify-hs256` (secret, token, trusted Unix time, optional expected issuer and audience) require a secret of 32 to 65,536 bytes that is not all zero, `alg` exactly `HS256`, canonical base64url, an `exp` claim, valid `nbf`, and a positive trusted clock.
+  - `none`, a wrong algorithm, extra segments, any `crit` or `b64`, key-carrying headers (`jku`, `jwk`, `x5u`, `x5c`) and `cty: JWT` are rejected. Other header parameters are ignored. A valid token is still not object authorization.
 - **CSRF:** `csrf-cfg-build` takes a 32-byte-plus secret, cookie name, header name and expected Origin.
   - `csrf-token-make` mints an HMAC-bound `<nonce>.<mac>` token for a session ID and a fresh nonce of at least 16 bytes, and `csrf-verify` checks it in constant time.
   - `csrf-middleware` passes `GET`, `HEAD` and `OPTIONS` (`csrf-safe-method-p`), requires same-origin `Sec-Fetch-Site` or the exact Origin, and answers `403` unless the cookie and header (or `csrf_token` form field) tokens match and verify for the session your function returns.
