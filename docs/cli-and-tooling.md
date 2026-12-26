@@ -3016,7 +3016,7 @@ the kernel's companion-policy bindings (`AOSP1`, `AOSN1`, `AOSD1`, `AOSH1`):
 
 ### Alien-ML Serving Launcher (`tools/scripts/alien-ml-serve.aln`)
 
-[`tools/scripts/alien-ml-serve.aln`](../tools/scripts/alien-ml-serve.aln) is a one-command OpenAI serving launcher built on [`lib/ml/model_detect.aln`](../lib/ml/model_detect.aln). It detects the architecture, quantization, shard set, weight size, TP degree and engine of a model directory, prints a startup plan with the exact launch line, and serves the 4-GPU TP4 engines (`tp4-awq`, `tp4-qwen3`) through [`lib/ml/tp4_oai_server.aln`](../lib/ml/tp4_oai_server.aln):
+[`tools/scripts/alien-ml-serve.aln`](../tools/scripts/alien-ml-serve.aln) is a one-command OpenAI serving launcher built on [`lib/ml/serve_mods/model_detect.aln`](../lib/ml/serve_mods/model_detect.aln). It detects the architecture, quantization, shard set, weight size, TP degree and engine of a model directory, prints a startup plan with the exact launch line, and serves the 4-GPU TP4 engines (`tp4-awq`, `tp4-qwen3`) through [`lib/ml/models_mods/tp4_oai_server.aln`](../lib/ml/models_mods/tp4_oai_server.aln):
 
 ```bash
 ./tools/scripts/alien-ml-serve.aln --model /path/to/llama3_3_70b_awq_int4 --vram-gb 24 --plan-only
@@ -3125,7 +3125,7 @@ All major subsystem and formal-verification runners support parallel execution a
     matrix; `pure_gpu` runs M31 lint fixtures, `gen_unicode_tables.aln --check`, and
     [`ext/ml/fsm`](../ext/ml/fsm/) `test test-adversarial fuzz`), then
     [`tests/ml/llm/m15_model_detect_and_size_test.aln`](../tests/ml/llm/m15_model_detect_and_size_test.aln)
-    (the `lib/ml/model_detect.aln` model auto-detector and the size ratchet),
+    (the `lib/ml/serve_mods/model_detect.aln` model auto-detector and the size ratchet),
     `tools/scripts/check-ml-rt-size.aln --check` (per-header, embedded-PTX, and `alien-ml-rt` /
     `libalien_ml_rt.so` byte budgets: 12 MiB for packed-PTX builds, the legacy budget for unpacked ones;
     `--require-packed`, passed when `ML_RT_PACK_PTX=1`, fails an unpacked build; `--lib PATH` overrides the

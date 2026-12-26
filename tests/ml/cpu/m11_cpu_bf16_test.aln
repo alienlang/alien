@@ -866,7 +866,7 @@
 ;; Runs Gate 5: 20-step DLRM training FP32 vs CPU BF16 AMP + --caps none purity check.
 (def test-gate-5-dlrm-amp! ((sess rt/RtSession) (tmpdir str)) -> bool (!io !fs !fs-ro !net !exec !try)
   (print "[Gate 5] CPU BF16 AMP DLRM (20-step loss curve vs FP32) + mixed_precision --caps none...")
-  ;; 5a. Verify lib/ml/mixed_precision.aln stays 100% pure under --caps none
+  ;; 5a. Verify lib/ml/train_mods/mixed_precision.aln stays 100% pure under --caps none
   (let* ((probe (sh/path-join tmpdir "caps_mp.aln"))
          (_w (write-file probe
                          (cat "(import ml.mixed_precision :as mp)\n(import ml.tensor :as ten)\n"

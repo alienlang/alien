@@ -46,7 +46,7 @@
                                "--fail-on-opt-fallback" "--json") ""))
          (dec (j/decode (at r 1))))
     (check (cat path ": " (at r 2)) (eq (car dec) 'ok))
-    (if (and (equal path "lib/ml/serve_gpu.aln") (fx= (at r 0) 1)
+    (if (and (equal path "lib/ml/serve_mods/serve_gpu.aln") (fx= (at r 0) 1)
              (equal (get (cdr dec) "error")
                     "Capability error in ml.tensor/eval-op-buffer: dynamic closure call requires !dyn when module has escaping effectful closures"))
       (progn (print "[SKIP] serve_gpu transport blocked by ml.tensor !dyn; checking both isolated CPU targets") t)
@@ -82,7 +82,7 @@
 ;; every chunk boundary, the sequence numbers, and the handles themselves through their sum, so an
 ;; off-by-one at 128 can't hide behind a correct count.
 (def- ep8-chunks ((dir str)) -> bool (!io !exec !fs !fs-ro)
-  (let* ((src (read-file "lib/ml/ep8_moe_train.aln"))
+  (let* ((src (read-file "lib/ml/train_mods/ep8_moe_train.aln"))
          (file (sh/path-join dir "ep8.aln"))
          (program
            (cat "(module ml.runtime (export RtSession make-rtsession rtsession-p) (struct RtSession (x i64)))\n"

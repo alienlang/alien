@@ -1,8 +1,8 @@
 # CPU ANN Retrieval Engine (`ANN_*` verbs, `ml.ann`, `ml.ann_rt`)
 
-The `alien-ml-rt` daemon ships a CPU approximate nearest neighbor engine for the retrieval stage of recommendation pipelines. It mirrors the open-source FAISS index family (`IndexFlat`, `IndexIVFFlat`, `IndexIVFPQ`, `IndexHNSWFlat`) and hnswlib, and is driven from Alien through [`lib/ml/ann_rt.aln`](../../../lib/ml/ann_rt.aln).
+The `alien-ml-rt` daemon ships a CPU approximate nearest neighbor engine for the retrieval stage of recommendation pipelines. It mirrors the open-source FAISS index family (`IndexFlat`, `IndexIVFFlat`, `IndexIVFPQ`, `IndexHNSWFlat`) and hnswlib, and is driven from Alien through [`lib/ml/train_mods/ann_rt.aln`](../../../lib/ml/train_mods/ann_rt.aln).
 
-Pure references live in [`lib/ml/ann.aln`](../../../lib/ml/ann.aln) (`--caps none`), the engine in [`ext/ml/rt_ann_ops.h`](../../../ext/ml/rt_ann_ops.h), the tests in [`tests/ml/recsys/m11_ann_test.aln`](../../../tests/ml/recsys/m11_ann_test.aln), and a full retrieve-then-rank demo in [`examples/ml/two_stage_retrieval.aln`](../../../examples/ml/two_stage_retrieval.aln).
+Pure references live in [`lib/ml/train_mods/ann.aln`](../../../lib/ml/train_mods/ann.aln) (`--caps none`), the engine in [`ext/ml/rt_ann_ops.h`](../../../ext/ml/rt_ann_ops.h), the tests in [`tests/ml/recsys/m11_ann_test.aln`](../../../tests/ml/recsys/m11_ann_test.aln), and a full retrieve-then-rank demo in [`examples/ml/two_stage_retrieval.aln`](../../../examples/ml/two_stage_retrieval.aln).
 
 ## Index types
 

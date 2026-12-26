@@ -82,7 +82,7 @@
 
 ;; Compiles and runs the --caps none purity probe and checks the module carries no !dyn.
 (def- caps-none! ((dir str)) -> bool (!io !fs !fs-ro !exec !try)
-  (let ((src-text (read-file "lib/ml/plan_dcn_fuse.aln")))
+  (let ((src-text (read-file "lib/ml/plan_mods/plan_dcn_fuse.aln")))
     (check "plan_dcn_fuse carries 0 !dyn" (fx= (count-sub src-text "!dyn" 0 0) 0))
     (if (not (sh/exec-p "build/alien"))
       (progn (print "[SKIP] --caps none probe: build/alien not found") t)

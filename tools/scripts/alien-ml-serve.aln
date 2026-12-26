@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tools/scripts/alien-ml-serve.aln -- Unified single-command Alien-ML OpenAI serving launcher
 ;;;
-;;; Auto-detects a HuggingFace / local model directory with lib/ml/model_detect.aln (architecture, quantization,
+;;; Auto-detects a HuggingFace / local model directory with lib/ml/serve_mods/model_detect.aln (architecture, quantization,
 ;;; shard count, weight GiB, memory TP, TP degree, recommended engine), prints a startup plan with the exact launch
 ;;; command and environment, and launches the native OpenAI HTTP/SSE server for the 4-GPU TP4 engines. Single-GPU
 ;;; dense Llama checkpoints (engine llama3-serve) get a launch line for the standalone build/alien-serve server

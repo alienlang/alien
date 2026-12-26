@@ -1,4 +1,4 @@
-;;; tests/ml/cpu/m15_quant_ptq_test.aln -- Pure (--caps none) unit tests for lib/ml/quant_ptq.aln
+;;; tests/ml/cpu/m15_quant_ptq_test.aln -- Pure (--caps none) unit tests for lib/ml/train_mods/quant_ptq.aln
 ;;;
 ;;; Run under --caps none:
 ;;;   build/alien -O1 --caps none --lib-dir lib --file tests/ml/cpu/m15_quant_ptq_test.aln --run main

@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; Deterministic CPU/mock-CUDA regression suite for ext/ml/rt_cuda_ep8_train.h and lib/ml/ep8_moe_train.aln:
+;;; Deterministic CPU/mock-CUDA regression suite for ext/ml/rt_cuda_ep8_train.h and lib/ml/train_mods/ep8_moe_train.aln:
 ;;;   1. Pure Alien guards: ep8-comm-ckpt-layers-ok-p (nl <= 0 / > 64 rejection) and ep8-comm-ckpt-budget-ok-p
 ;;;      (vram_free <= 0 fail-closed when vram_total > 0, 40% free cap, and 8.5 GiB fallback when vram_total == 0).
 ;;;   2. Host-only C11 mock-CUDA driver: all 16 optional async-memcpy symbol masks, mid-forward failure comm-cache

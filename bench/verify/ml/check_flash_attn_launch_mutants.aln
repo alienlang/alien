@@ -31,7 +31,7 @@
 
 ;; Run the sampler on the real definitions with wider exports.
 (def- sample! ((dir str)) -> str (!io !fs !exec !try)
-  (let* ((psrc (mp/locate "." "lib/ml/plan_pattern_fuse.aln")) (asrc (mp/locate "." "lib/ml/cuda_attn_mods/cuda_flash_attn_plan.aln"))
+  (let* ((psrc (mp/locate "." "lib/ml/plan_mods/plan_pattern_fuse.aln")) (asrc (mp/locate "." "lib/ml/cuda_attn_mods/cuda_flash_attn_plan.aln"))
          (plan (read-file psrc)) (attn (read-file asrc)) (src (cat dir "/Sample.aln"))
          (_p (write-file (cat dir "/" psrc) (change plan "(export SessCfg " "(export grid-of SessCfg ")))
          (_a (write-file (cat dir "/" asrc) (change attn "(export fa-dt-ok-p " "(export dc16 fa16-bwd-maxreg fa32-bwd-maxreg fa-dt-ok-p ")))
@@ -606,7 +606,7 @@
       (progn
         (sh/mkdir-p (cat dir "/lib/ml")) (sh/mkdir-p (cat dir "/bench/verify/ml"))
         (copy-files! dir (list "lib/TOPIC-FOLDERS" "lib/common_util.aln" "lib/str.aln" "lib/ml/bin_codec.aln" "lib/ml/num.aln"
-                               "lib/ml/cuda_attn_mods/cuda_flash_attn_plan.aln" "lib/ml/plan_pattern_fuse.aln"
+                               "lib/ml/cuda_attn_mods/cuda_flash_attn_plan.aln" "lib/ml/plan_mods/plan_pattern_fuse.aln"
                                "bench/verify/ml/check_flash_attn_launch_plans.aln" "bench/verify/verif_targets.aln"
                                "bench/verify/ml/flash_attn_launch_roots.txt" "bench/verify/ml/FlashAttnLaunchExtracted.lean"))
         (check-wiring! dir)
