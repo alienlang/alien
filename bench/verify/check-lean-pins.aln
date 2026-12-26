@@ -1486,7 +1486,7 @@
 ;; Only the ml_mobile vector harness checks piece-sha256, so no other manifest may carry it.
 (def- mlm-piece-ok-p ((piece any) (vharn str)) -> bool
   (or (null piece)
-      (and (equal vharn "bench/verify/ml_mobile/check-ml-mobile-vectors.aln")
+      (and (or (equal vharn "bench/verify/ml_mobile/check-ml-mobile-vectors.aln") (equal vharn "bench/verify/ml_mobile/check-ml-mobile-vectors.als"))
            (hex64-lower-p piece 0 (len piece)))))
 
 ;; Verify `(ml-mobile-pin ...)` manifest (toolchain, whole-file LF SHA-256, wired vector-harness, pinned/model constants).
@@ -1562,6 +1562,10 @@
 
 (def- ascii-upper ((s str)) -> str
   (ascii-upper-loop s 0 (len s) nil))
+
+;; Path p of an Alien source, or its `.als` name when the tree only has that.
+(def- held-path ((root str) (p str)) -> str !fs-ro
+  (let ((q (cat (sub p 0 (fx- (len p) 4)) ".als"))) (if (and (not (sh/file-p (sh/path-join root p))) (sh/file-p (sh/path-join root q))) q p)))
 
 ;; Map a `(db-mobile-pin ...)` `(constants ...)` key to `(src-rel . sym-name)` or nil if unknown.
 (def- dbm-const-source ((k str))
@@ -1780,7 +1784,7 @@
          (vec 'err "db-mobile-pin malformed constants entry (expected (sym fixnum))" 0 fcache)
          (let* ((k (str (car e)))
                 (want (car (cdr e)))
-                (src (dbm-const-source k)))
+                (src0 (dbm-const-source k)) (src (if (null src0) nil (cons (held-path root (car src0)) (cdr src0)))))
            (cond
              ((null src) (vec 'err (cat "db-mobile-pin unknown constant '" k "'") 0 fcache))
              ((has lvals k) (vec 'err (cat "db-mobile-pin duplicate constant '" k "'") 0 fcache))
@@ -1799,7 +1803,7 @@
     (vec 'err (cat pins-rel ": db-mobile-pin is restricted to bench/verify/db_mobile/DbMobileProofs.pins") fcache)
     (let* ((pf (parse-dbm-fields fields (map)))
            (base-lean "bench/verify/db_mobile/DbMobileProofs.lean")
-           (vharn "bench/verify/db_mobile/check-db-mobile-vectors.aln"))
+           (vharn (held-path root "bench/verify/db_mobile/check-db-mobile-vectors.aln")))
       (cond
         ((not (eq (car pf) 'ok)) (vec 'err (cat pins-rel ": " (cdr pf)) fcache))
         ((and (not (null expect-lean)) (not (equal base-lean expect-lean)))
@@ -1996,8 +2000,8 @@
      (vec 'err (cat "diff-harness must be a dedicated harness, not " dh-rel) fcache))
     ((and (fx> (len def-lean) 0) (equal dh-rel def-lean))
      (vec 'err (cat "diff-harness cannot be the proof file itself: " dh-rel) fcache))
-    ((not (or (s/ends-with dh-rel ".aln") (s/ends-with dh-rel ".lean")))
-     (vec 'err (cat "diff-harness must be a .aln or .lean file: " dh-rel) fcache))
+    ((not (or (s/ends-with dh-rel ".aln") (s/ends-with dh-rel ".als") (s/ends-with dh-rel ".lean")))
+     (vec 'err (cat "diff-harness must be a .aln, .als or .lean file: " dh-rel) fcache))
     (t
      ;; The Makefile runs this file by its exact path, so it is not looked up like a module.
      (let* ((sp (safe-repo-path-rp root root-rp dh-rel)) (rd (if (eq (car sp) 'ok) (safe-read-file (cdr sp) dh-rel) sp)))
@@ -2766,6 +2770,18 @@
          (f11 (fx+ f10 (assert-selftest "r25 negative: lean --load-dynlib=lib/evil.so <harness.lean> rejected" (verify-one-pins tmp "ok.pins" "Model.lean") nil))))
     f11))
 
+;; The same manifest after its harness and its sources were renamed to `.als`. The files are put back.
+(def- run-dbm-als-selftests ((droot str)) -> i64 (!io !fs !exec !try)
+  (let* ((mk (sh/path-join droot "Makefile")) (old (read-file mk)) (h "bench/verify/db_mobile/check-db-mobile-vectors.") (pins "bench/verify/db_mobile/DbMobileProofs.pins") (src "lib/db_mobile/registers.")
+         (mv (lambda ((p str) (from str) (to str)) (sys-rename (sh/path-join droot (cat p from)) (sh/path-join droot (cat p to)))))
+         (_m (mv h "aln" "als")) (_n (mv src "aln" "als")) (_w (write-file mk (s/replace-all old (cat h "aln") (cat h "als"))))
+         (r (sh/exec-cmd (list "cat" (sh/path-join droot pins)) ""))
+         (f0 (assert-selftest "db-mobile-pin positive: harness and a source renamed to .als" (verify-one-pins droot pins nil) t))
+         (raw (read-file (sh/path-join droot (cat src "als")))) (_c (write-file (sh/path-join droot (cat src "als")) (s/replace-all raw "65535" "65534")))
+         (f1 (fx+ f0 (assert-selftest "db-mobile-pin negative: constant changed in the renamed source" (verify-one-pins droot pins nil) nil)))
+         (_b (write-file (sh/path-join droot (cat src "als")) raw)) (_o (mv h "als" "aln")) (_p (mv src "als" "aln")) (_q (write-file mk old)))
+    f1))
+
 ;; Run isolated positive and negative `(db-mobile-pin ...)` unit tests inside tmp/dbm.
 (def- run-dbm-pin-selftests ((tmp str)) -> i64 (!io !fs !exec !try)
   (let* ((droot (sh/path-join tmp "dbm"))
@@ -2818,6 +2834,7 @@
          (_w0 (write-file (sh/path-join droot prel) p-ok))
          (f0 (assert-selftest "db-mobile-pin positive (sha + wired harness + 13 model + 24 live consts)"
                (verify-one-pins droot prel lrel) t))
+         (f0 (fx+ f0 (run-dbm-als-selftests droot)))
          (_w1 (write-file (sh/path-join droot prel) (s/replace-all p-ok psha "0000000000000000000000000000000000000000000000000000000000000000")))
          (f1 (fx+ f0 (assert-selftest "db-mobile-pin negative: tampered prefix-sha256 rejected"
                        (verify-one-pins droot prel lrel) nil)))
@@ -3087,7 +3104,7 @@
              (f14 (fx+ f13 (run-topic-folder-selftests tmp)))
              (_rm (sh/rm-rf tmp)))
         (if (fx= f14 0)
-          (progn (print "[PASS] check-lean-pins --self-test: 206/206 checks passed") 0)
+          (progn (print "[PASS] check-lean-pins --self-test: 208/208 checks passed") 0)
           (progn (print-err (cat "[FAIL] check-lean-pins --self-test: " (str f14) " failure(s)")) 1))))))
 
 ;; Parse CLI arguments into #(root expect-lean all-p st-p req-lean help-p paths err-msg).

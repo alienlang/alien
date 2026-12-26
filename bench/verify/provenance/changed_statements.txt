@@ -1,0 +1,3 @@
+# Statements and support definitions that a push changed on purpose although the provenance ratchet refuses the change.
+# A record is `@ path name`, `- old text` and `+ new text`. The refusal prints the lines to add. A record allows its
+# change once: records that are already on main allow nothing and may be removed.

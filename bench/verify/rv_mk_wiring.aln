@@ -214,12 +214,13 @@
                   (upper-ident-rest-p nm 4 (fx- n 9)))))))
 
   ;; True iff nm matches `[A-Z][A-Z0-9_]*_LEAN_FILES` (strictly validated `.lean` file lists for `verify-*` prereqs).
-  (def- lean-files-var-p ((nm str)) -> bool
-    (let ((n (len nm)))
-      (and (fx>= n 12) (s/ends-with nm "_LEAN_FILES")
-           (let ((b0 (byte nm 0)))
-             (and (fx>= b0 65) (fx<= b0 90)
-                  (upper-ident-rest-p nm 1 (fx- n 11)))))))
+  (def- lean-files-var-p ((nm str)) -> bool (upper-suffix-p nm "_LEAN_FILES"))
+
+  ;; True iff nm is an upper-case identifier in front of suffix sfx.
+  (def- upper-suffix-p ((nm str) (sfx str)) -> bool
+    (let ((k (fx- (len nm) (len sfx))))
+      (and (fx>= k 1) (s/ends-with nm sfx)
+           (let ((b0 (byte nm 0))) (and (fx>= b0 65) (fx<= b0 90) (upper-ident-rest-p nm 1 k))))))
 
   ;; Classify a Makefile variable name into its safe verification kind, or 'none if unallowed in verified recipes.
   (def- allowed-var-kind ((name str)) -> sym
@@ -236,9 +237,7 @@
       ((equal name "BUILD_CACHE_DIR") 'cache-dir)
       ((equal name "NO_CACHE") 'no-cache)
       ((equal name "CURDIR") 'curdir)
-      ((or (equal name "VERIFY_JOBS") (equal name "WIRE_MUTANT_JOBS") (equal name "ASN1_MUTANT_JOBS")
-           (equal name "QUIC_MUTANT_JOBS") (equal name "TLS13_MUTANT_JOBS") (equal name "HTTP2_MUTANT_JOBS")
-           (equal name "CBOR_MUTANT_JOBS") (equal name "PROTO_MUTANT_JOBS") (equal name "DB_MOBILE_TEST_JOBS"))
+      ((or (equal name "VERIFY_JOBS") (equal name "DB_MOBILE_TEST_JOBS") (upper-suffix-p name "_MUTANT_JOBS"))
        'jobs)
       ((or (lean-files-var-p name) (equal name "VERIFY_DOMAIN_FILES"))
        'lean-files)
@@ -1178,6 +1177,13 @@
                     (t
                      (scan-makefile rest nil nil nil cond-depth nil nil -1 nil seen bad ml-st t t used-dbg tcounts recs rg phony))))))))))))
 
+  ;; Names among nms whose definitions `var-def-safe-p` only accepts as a number of jobs or a list of Lean files.
+  (def- value-vars ((nms (list str)) (acc (list str))) -> (list str)
+    (cond
+      ((null nms) acc)
+      ((member (allowed-var-kind (car nms)) '(jobs lean-files)) (value-vars (cdr nms) (cons (car nms) acc)))
+      (t (value-vars (cdr nms) acc))))
+
   ;; Keep allowlisted names that are not marked bad (requiring explicit safe def for shell/PATH macros).
   (def- filter-safe-vars ((names (list str)) (seen (map str i64)) (bad (map str bool)) (acc (map str bool))) -> (map str bool)
     (if (null names)
@@ -1198,17 +1204,9 @@
                          (not (has seen "CACHE_OS_SH")) (not (has seen "BUILD_CACHE_DIR"))))
              (bad1 (if sc-bad (put bad "SCRIPT_CACHE_SH" t) bad))
              (bad2 (if (has seen "CURDIR") (put (put bad1 "TOOL_PATH" t) "TV_LEAN_RESOLVE_SH" t) bad1))
-             (names (list "SCRIPT_CACHE_SH" "TV_LEAN_RESOLVE_SH" "CONTRACTS_FRESH_SH" "TOOL_PATH"
-                          "VERIFY_JOBS" "WIRE_MUTANT_JOBS" "ASN1_MUTANT_JOBS" "QUIC_MUTANT_JOBS"
-                          "TLS13_MUTANT_JOBS" "HTTP2_MUTANT_JOBS" "CBOR_MUTANT_JOBS" "PROTO_MUTANT_JOBS"
-                          "ZSTD_LEAN_FILES" "CODEC_LEAN_FILES" "F32_MATH_LEAN_FILES" "SWISS_MAP_LEAN_FILES"
-                          "WIRE_CHECKED_LEAN_FILES" "DNS_CHECKED_LEAN_FILES" "WS_CHECKED_LEAN_FILES"
-                          "ASN1_CHECKED_LEAN_FILES" "QUIC_CHECKED_LEAN_FILES" "TLS13_CHECKED_LEAN_FILES"
-                          "HTTP2_CHECKED_LEAN_FILES" "CBOR_CHECKED_LEAN_FILES" "PROTO_CHECKED_LEAN_FILES"
-                          "TV_X86_LEAN_FILES" "TV_VALIDATORS_LEAN_FILES" "FSM_LEAN_FILES" "MEDIA_LEAN_FILES"
-                          "TOUCH_LEAN_FILES" "TOUCH_KIT_LEAN_FILES" "GAME_LEAN_FILES" "VAULT_LEAN_FILES"
-                          "DB_MOBILE_LEAN_FILES" "VERIFY_DOMAIN_FILES" "ALIENFS_MODULARITY_BASE_ARGS"
-                          "BPK_MODULARITY_BASE_ARGS" "CC" "LEAN")))
+             (names (append (value-vars (map-keys seen) nil)
+                      (list "SCRIPT_CACHE_SH" "TV_LEAN_RESOLVE_SH" "CONTRACTS_FRESH_SH" "TOOL_PATH" "VERIFY_JOBS"
+                            "VERIFY_DOMAIN_FILES" "ALIENFS_MODULARITY_BASE_ARGS" "BPK_MODULARITY_BASE_ARGS" "CC" "LEAN"))))
         (filter-safe-vars names seen bad2 (map)))))
 
   ;; True iff a tab-indented Make recipe line carries Make's ignore-error `-` prefix (`\t-`, `\t@-`, `\t+-`).
@@ -1383,7 +1381,7 @@
         (or (equal c "build/alien-run") (equal c "build/alien") (equal c "build/alien-lean")
             (equal c "build/alien-ir-verify") (equal c "alien-run") (equal c "alien")
             (equal c "alien-lean") (equal c "alien-ir-verify")
-            (equal c "$(ALIEN_LEAN)") (equal c "lean") (s/ends-with c ".aln")
+            (equal c "$(ALIEN_LEAN)") (equal c "lean") (s/ends-with c ".aln") (s/ends-with c ".als")
             (and (fx>= lean-st 3) (or (equal c "\"$$LEAN_BIN\"") (equal c "$$LEAN_BIN")))))))
 
   ;; True iff `cd <dir>` strictly targets `.` (forbids `cd <subdir>` that could redirect relative harness paths).
@@ -1728,14 +1726,16 @@
 
   ;; Require the actual comparison modes, not just the path of the harness. Unknown argument
   ;; combinations (including quoted flags and help) are not evidence of a live invocation.
-  (def- live-mode-p (path args)
-    (cond
-      ((or (equal path "tests/run_os_formal_test.aln") (equal path "tests/ml/pure_aln_gpu_sm90a_bridge_test.aln"))
-       (equal args (list "--require-lean")))
-      ((equal path "bench/verify/ml_mobile/check-ml-mobile-vectors.aln") (equal args (list "--check")))
-      ((equal path "bench/verify/db_mobile/check-db-mobile-vectors.aln")
-       (or (equal args (list "--check")) (equal args (list "--check" "--lean" "\"$$LEAN_BIN\""))))
-      (t (or (null args) (equal args (list "--check")) (equal args (list "--require-lean"))))))
+  ;; An `.als` harness needs the same arguments as an `.aln` one.
+  (def- live-mode-p (path0 args)
+    (let ((path (if (s/ends-with path0 ".als") (cat (sub path0 0 (fx- (len path0) 4)) ".aln") path0)))
+      (cond
+       ((or (equal path "tests/run_os_formal_test.aln") (equal path "tests/ml/pure_aln_gpu_sm90a_bridge_test.aln"))
+        (equal args (list "--require-lean")))
+       ((equal path "bench/verify/ml_mobile/check-ml-mobile-vectors.aln") (equal args (list "--check")))
+       ((equal path "bench/verify/db_mobile/check-db-mobile-vectors.aln")
+        (or (equal args (list "--check")) (equal args (list "--check" "--lean" "\"$$LEAN_BIN\""))))
+       (t (or (null args) (equal args (list "--check")) (equal args (list "--require-lean")))))))
 
   ;; Closed-world `lean` flag allowlist: permits ONLY `-DwarningAsError=true` plus `.lean` file args matching dh-rel.
   (def- lean-args-invoke-harness-p ((args (list str)) (dh-rel str) (matched bool)) -> bool

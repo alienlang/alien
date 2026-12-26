@@ -1411,8 +1411,11 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
   and `.lean` files. [`bench/verify/run_verify.aln`](../bench/verify/run_verify.aln) adds
   `--provenance-check FILE`, `--provenance-audit`, `--provenance-ratchet BASE [--head HEAD]`, and
   `--provenance-selftest` (implemented in
-  [`bench/verify/rv_provenance.aln`](../bench/verify/rv_provenance.aln)) to enforce 3-tier
-  `-- @alien-proof: extracted | pinned-model | design-spec` headers.
+  [`bench/verify/rv_provenance.aln`](../bench/verify/rv_provenance.aln)) to enforce
+  `-- @alien-proof: proof-of-extracted | proof-of-unshipped | pinned-model | design-model-only` headers and to read
+  `extracted-typed` or `extracted-boxed` for generated files. `extracted` and `design-spec` are old names.
+  `--statement-links SCOPE [--update]` asks Lean which public statements reach extracted code. `SCOPE` is a file, `all`,
+  or `unverified` for the proofs that `make verify` does not pass to `--verify-acr-file`.
 - **`make install-hooks`:** Installs immutable copies of repo-managed Git hooks
   [`.githooks/pre-commit`](../.githooks/pre-commit) and [`.githooks/pre-push`](../.githooks/pre-push), the
   full 5-binary trusted toolchain (`alien-compiler`, `alien`, `alien-run`, `alien-fmt`, `alien-lean`), and a

@@ -55,6 +55,8 @@ Every reviewer MUST actively audit and reject (`REQUEST_CHANGES` as HIGH or MEDI
    `-O1 == -O2` parity, fd/memory leaks and Lean 4 semantic gaps (`sorry`/`sorryAx`, false-pass `--verify`).
    Apply the [proof authoring rules](proof-authoring.md) at design and code review. Return `REQUEST_CHANGES`
    for uncoupled shadow models or finite-domain proofs that add nothing over exhaustive Pure `.aln` tests.
+   Reject text that counts `design-model-only` or `proof-of-unshipped` theorems as proofs about shipped code: they
+   do not catch regressions in it.
    Check each obligation against the base, its production binding and its own falsifying witness. Reject silent
    retirements, weaker guarantees and proof-script failures presented as semantic kills.
 
