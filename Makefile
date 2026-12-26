@@ -1381,7 +1381,7 @@ test-dw-stream: $(ML_DW_STREAM_DEPS)
 	fi
 
 alien-serve: build/alien-serve
-build/alien-serve: tools/ml/alien_serve.aln lib/ml/openai_server.aln build/alien
+build/alien-serve: tools/ml/alien_serve.aln lib/ml/serve_mods/openai_server.aln build/alien
 	build/alien --acr -O2 --lib-dir lib --file tools/ml/alien_serve.aln --out-elf $@
 
 test-ml-serve: build/alien build/alien-run build/alien-ir-verify $(ML_DLPACK_LIVE_DEP)

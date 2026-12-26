@@ -517,7 +517,7 @@
       (list "bench/verify/ml/DlrmLaunchProofs.lean")
       "./bench/verify/run_verify.aln --emit-crypto-extraction DlrmLaunchExtracted > bench/verify/ml/DlrmLaunchExtracted.lean")
     (rv-entry "flash-attn-launch" "FlashAttnLaunchExtracted" "bench/verify/ml/FlashAttnLaunchExtracted.lean"
-      (list "lib/ml/plan_pattern_fuse.aln" "lib/ml/cuda_attn_mods/cuda_flash_attn_plan.aln" "lib/ml/bin_codec.aln" "lib/ml/num.aln"
+      (list "lib/ml/plan_mods/plan_pattern_fuse.aln" "lib/ml/cuda_attn_mods/cuda_flash_attn_plan.aln" "lib/ml/bin_codec.aln" "lib/ml/num.aln"
             "lib/common_util.aln" "lib/str.aln" "bench/verify/ml/flash_attn_launch_roots.txt")
       (list "bench/verify/ml/FlashAttnLaunchProofs.lean")
       "./bench/verify/run_verify.aln --emit-crypto-extraction FlashAttnLaunchExtracted > bench/verify/ml/FlashAttnLaunchExtracted.lean")

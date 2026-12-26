@@ -1,6 +1,6 @@
 ;;; bench/ml/bench_qwen3_vl.aln -- End-to-End Qwen3-VL-8B-Instruct Multimodal QA & Benchmark (Wave 5)
 ;;;
-;;; Runs real Qwen3-VL-8B-Instruct on CUDA via lib/ml/qwen3_vl_serve.aln:
+;;; Runs real Qwen3-VL-8B-Instruct on CUDA via lib/ml/models_mods/qwen3_vl_serve.aln:
 ;;;   --mode qa    Encodes all 5 real RGB test images from cases.json, saves ViT + DeepStack
 ;;;                outputs and teacher-forced multimodal logits to safetensors for PyTorch
 ;;;                parity verification, and generates greedy visual reasoning answers.

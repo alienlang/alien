@@ -124,7 +124,7 @@ Build the compiler and runtime once (`make build/alien ext/ml/build/alien-ml-rt`
     [`lib/ml/cuda_recsys_mods/cuda_hstu_prefix_cache.aln`](../lib/ml/cuda_recsys_mods/cuda_hstu_prefix_cache.aln),
     [`lib/ml/cuda_recsys_mods/cuda_hstu_sm90a.aln`](../lib/ml/cuda_recsys_mods/cuda_hstu_sm90a.aln).
 - **Two-Tower Retrieval, Ranking Losses & Optimizers:**
-  - CPU ANN retrieval (`flat`, `ivf_flat`, `ivf_pq`, `hnsw`): [`lib/ml/ann.aln`](../lib/ml/ann.aln), [`lib/ml/ann_rt.aln`](../lib/ml/ann_rt.aln), [CPU ANN Guide](designs/ml/ml-ann.md).
+  - CPU ANN retrieval (`flat`, `ivf_flat`, `ivf_pq`, `hnsw`): [`lib/ml/train_mods/ann.aln`](../lib/ml/train_mods/ann.aln), [`lib/ml/train_mods/ann_rt.aln`](../lib/ml/train_mods/ann_rt.aln), [CPU ANN Guide](designs/ml/ml-ann.md).
   - Fused multi-task BCE/Focal, InfoNCE/Log-Q, chunked CE/sampled-softmax, ListNet/LambdaRank,
     LayerNorm/RMSNorm, and multi-tensor AdamW:
     [`lib/ml/cuda_recsys_mods/cuda_recsys_loss.aln`](../lib/ml/cuda_recsys_mods/cuda_recsys_loss.aln),

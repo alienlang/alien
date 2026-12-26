@@ -135,7 +135,7 @@
 ;; Compile the real split binding and private planner without the following distributed barrier.
 ;; The public balancing policy alone cannot exercise arbitrary move counts.
 (def- split-pairs ((dir str)) -> bool (!io !fs !fs-ro !exec)
-  (let* ((src (read-file "lib/ml/cluster_migrate_70b.aln"))
+  (let* ((src (read-file "lib/ml/serve_mods/cluster_migrate_70b.aln"))
          (call (string-find src "(take-p " (string-find src "(def mig-rebalance-split! " 0)))
          (barrier (string-find src "(wb0 " call))
          (plan (string-find src "(def- plan-pairs-go " 0))

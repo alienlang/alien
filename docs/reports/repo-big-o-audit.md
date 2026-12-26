@@ -166,7 +166,7 @@ SECTION 1: CORE -- src/ COMPILER, RUNTIME, AUDIO_RT, DB, NET, MVC
 SECTION 2: ML & GPU -- lib/ml/ INFERENCE, SCHEDULERS, QUANT, TRAIN
 ================================================================================
 
-[ML-01] [P0] lib/ml/infer_engine.aln:1206 (sample-batch-row!)
+[ML-01] [P0] lib/ml/serve_mods/infer_engine.aln:1206 (sample-batch-row!)
   Trap Class : A (Per-token full list copy in autoregressive LLM decode loop!)
   Code       : (gen2 (list-append (inferrequest-gen-ids req) (list tok)))
   Bound      : Unbounded generated sequence length T (e.g. 4,096 to 32,768 tokens per request!)
@@ -175,7 +175,7 @@ SECTION 2: ML & GPU -- lib/ml/ INFERENCE, SCHEDULERS, QUANT, TRAIN
                reversing once at completion/readout, or switch `gen-ids` to `pvec` with
                O(1) amortized `(pvec-push ...)`.
 
-[ML-02] [P0] lib/ml/llama3_scheduler.aln:1749 (merge-toks)
+[ML-02] [P0] lib/ml/models_mods/llama3_scheduler.aln:1749 (merge-toks)
   Trap Class : A (Per-step full list copy across every active batch sequence!)
   Code       : (merge-toks (cdr outs) (cdr toks) max-new stop (cons (append (car outs) (list (car toks))) acc))
   Bound      : Batch size B x generated tokens T (1,000+ decode steps)
@@ -183,7 +183,7 @@ SECTION 2: ML & GPU -- lib/ml/ INFERENCE, SCHEDULERS, QUANT, TRAIN
   Fix Sketch : Keep each sequence's output tokens reversed via O(1) `(cons (car toks) (car outs))`
                and reverse once when returning completed sequences (or use `pvec`).
 
-[ML-03] [P1] lib/ml/llama3_70b_spec.aln:239 (pad-to) & lib/ml/llama3_70b_tp4.aln:153 (pad-zero)
+[ML-03] [P1] lib/ml/models_mods/llama3_70b_spec.aln:239 (pad-to) & lib/ml/models_mods/llama3_70b_tp4.aln:153 (pad-zero)
   Trap Class : A + B (`length` + `nth-i64` + snoc `append` on every padding step)
   Code       : (if (fx>= (length xs) n) xs (pad-to (append xs (list (_cu/nth-i64 xs (fx- (length xs) 1)))) n))
   Bound      : Target chunk / batch pad length n
@@ -191,7 +191,7 @@ SECTION 2: ML & GPU -- lib/ml/ INFERENCE, SCHEDULERS, QUANT, TRAIN
   Fix Sketch : Compute `k = (length xs)` and `last-v` ONCE, build the `(n - k)` pad list
                in O(n - k) via `cons`, and execute ONE `(append xs pad-list)`.
 
-[ML-04] [P1] lib/ml/alien_quant.aln:1266, 1274 & lib/ml/ep8_moe_train.aln:858, 877
+[ML-04] [P1] lib/ml/train_mods/alien_quant.aln:1266, 1274 & lib/ml/train_mods/ep8_moe_train.aln:858, 877
   Functions  : splora-fwd-all!, splora-bwd-all!, run-fwd-layers!, run-bwd-layers!
   Trap Class : B (Dynamic O(L) linked-list `(nth i ls)` / `(nth l bounds)` inside layer loops)
   Code       : (splora-block-fwd! sess c (nth i ls) (nth i bounds) (nth (fx+ i 1) bounds) ...)
@@ -201,7 +201,7 @@ SECTION 2: ML & GPU -- lib/ml/ INFERENCE, SCHEDULERS, QUANT, TRAIN
   Fix Sketch : Store `layers` and `bounds` as `(vec ...)` for O(1) `(at bounds l)` indexing,
                or walk `(cdr ls)` and `(cdr bounds)` in lockstep.
 
-[ML-05] [P1] lib/ml/plan_sparse_batch.aln:150 (index-waves)
+[ML-05] [P1] lib/ml/plan_mods/plan_sparse_batch.aln:150 (index-waves)
   Trap Class : A (Per-wave snoc append onto layer insertion bucket)
   Code       : (put ins-m li (append (map-get-or ins-m li nil) (list w)))
   Bound      : Unbounded sparse-batch embedding waves W
@@ -209,14 +209,14 @@ SECTION 2: ML & GPU -- lib/ml/ INFERENCE, SCHEDULERS, QUANT, TRAIN
   Fix Sketch : Prepend `(cons w (map-get-or ins-m li nil))` and reverse buckets once
                after indexing completes.
 
-[ML-06] [P2] lib/ml/tp4_awq_engine.aln:899 (collect-rrs)
+[ML-06] [P2] lib/ml/models_mods/tp4_awq_engine.aln:899 (collect-rrs)
   Trap Class : A + B (Linear `in-i64-list-p` + snoc `append`)
   Code       : (if (in-i64-list-p rr acc) acc (append acc (list rr)))
   Bound      : Bucket count B
   Complexity : O(B^2) -> O(B)
   Fix Sketch : Track seen values in HAMT, `cons` onto reversed accumulator, reverse once.
 
-[ML-07] [P2] lib/ml/alien_quant.aln:705, 977, 1019 (compress-layers-sp24!, awq-layers-loop!, w8a8-layers-loop!)
+[ML-07] [P2] lib/ml/train_mods/alien_quant.aln:705, 977, 1019 (compress-layers-sp24!, awq-layers-loop!, w8a8-layers-loop!)
   Trap Class : B (Dynamic `(nth idx (aqcalibstats-attn cs))` across layers)
   Bound      : Model layer depth L (80..128)
   Complexity : O(L^2) -> O(L)

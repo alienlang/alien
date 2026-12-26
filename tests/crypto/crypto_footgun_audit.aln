@@ -31,7 +31,7 @@
       (s/starts-with p "lib/mvc/") (s/starts-with p "lib/db/") (s/starts-with p "lib/db_mobile/")
       (s/starts-with p "lib/dw/") (s/starts-with p "lib/browser/") (s/starts-with p "lib/privacy/")
       (s/starts-with p "lib/os") (s/starts-with p "lib/crypto")
-      (member p '("lib/ml/serve_gpu.aln" "lib/websocket.aln"
+      (member p '("lib/ml/serve_mods/serve_gpu.aln" "lib/websocket.aln"
                   "lib/touch/dev_server.aln"))))
 ;; Recognize known auth operands and MAC producers without matching public ETags, JWT algs or key IDs.
 (def- auth-name-p ((n str)) -> bool
@@ -67,14 +67,14 @@
                     "auth-ct-eq" "tls-finished-ok" "has-path-resp" "hs-cli-fin" "hs-srv-fin"
                     "bearer-hdr-matches-p"))
       (and (equal p "lib/acr_quic.aln") (s/contains fnm "path-response"))
-      (and (equal p "lib/ml/serve_gpu.aln") (s/contains fnm "shutdown"))))
+      (and (equal p "lib/ml/serve_mods/serve_gpu.aln") (s/contains fnm "shutdown"))))
 
 ;; Restrict public comparisons in otherwise sensitive helpers to their specific structural check.
 (def- public-comparison-p ((p str) (fnm str) (x any)) -> bool
   (or (and (equal p "lib/acr_tls_pqc.aln") (equal fnm "tls-pqc-self-check")
            (equal (name (arg (arg x 1) 0)) "hmac-sha384-impl")
            (equal (name (arg (arg x 2) 0)) "unhex"))
-      (and (equal p "lib/ml/serve_gpu.aln") (equal fnm "shutdown-route") (equal x '(equal method "POST")))
+      (and (equal p "lib/ml/serve_mods/serve_gpu.aln") (equal fnm "shutdown-route") (equal x '(equal method "POST")))
       ;; Public wire prefixes, encoding labels, and local transaction/cancellation counters.
       (and (equal p "lib/mvc/telemetry_core.aln") (equal fnm "bearer-hdr-matches-p") (equal x '(string-eq-at trimmed 0 "Bearer ")))
       (and (equal p "lib/acr_grpc.aln")
@@ -358,7 +358,7 @@
             (pairp (cdr x)) (weak-p (name (arg x 1)))) "legacy-alg")
       ((and (or (weak-p op) (and security (equal op "rc2"))) (not (legacy-p p fnm op))
             ;; Local activation hash variable in an ML checkpoint tuple binding, not a SHA-1 call.
-            (not (and (equal p "lib/ml/trainer.aln") (equal x '(sha1 (at w-res 2)))))
+            (not (and (equal p "lib/ml/train_mods/trainer.aln") (equal x '(sha1 (at w-res 2)))))
             ;; Non-crypto local let*-binding variables named `rc2` (row count / retired contacts, 1-expr binding only).
             (not (and (equal op "rc2") (not (s/contains (str (car x)) "/"))
                       (pairp (cdr x)) (null (cdr (cdr x)))
@@ -646,7 +646,7 @@
          (null (scan auth "(let ((tick (sys-time-ns))) (let ((tick (sys-random-bytes 32))) (new-key tick)))"))
          (equal (scan "lib/web/live.aln" "(equal (attachgrant-session-id grant) sid)") "<top>: non-ct-compare (equal)")
          (equal (scan "lib/acr_quic.aln" "(def- has-path-resp (d want) (equal d want))") "has-path-resp: non-ct-compare (equal)")
-         (equal (scan "lib/ml/serve_gpu.aln" "(def- shutdown-route (token given) (equal given token))")
+         (equal (scan "lib/ml/serve_mods/serve_gpu.aln" "(def- shutdown-route (token given) (equal given token))")
                 "shutdown-route: non-ct-compare (equal)")
          (equal (scan tls "(def acr-tls-connect-opts (opts) (get-or opts 'insecure-skip-verify \"true\"))") "tls-default")
          (equal (scan "lib/crypto_hash.aln" "(def leak () -> str !fs-ro (read-file path))") "pure-module-effect")

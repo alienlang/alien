@@ -47,9 +47,9 @@
 (def- opt-hot-specs () -> (list any)
   (list (vec "lib/ml/gpu_mods/philox.aln" (list "ml.philox/fill-normal-loop" "ml.philox/fill-uniform-loop") t)
         (vec "lib/ml/bin_codec.aln" (list "ml.bin_codec/unpack-f64-loop") t)
-        (vec "lib/ml/ann.aln" (list "ml.ann/assign-loop" "ml.ann/encode-loop" "ml.ann/lut-loop" "ml.ann/split-loop") t)
+        (vec "lib/ml/train_mods/ann.aln" (list "ml.ann/assign-loop" "ml.ann/encode-loop" "ml.ann/lut-loop" "ml.ann/split-loop") t)
         (vec "lib/ml/recsys_core_mods/gbdt.aln" (list "ml.gbdt/grad-hess-log") nil)
-        (vec "lib/ml/quant_ptq.aln" (list "ml.quant_ptq/matmul-w8a16-cols") t)
+        (vec "lib/ml/train_mods/quant_ptq.aln" (list "ml.quant_ptq/matmul-w8a16-cols") t)
         (vec "lib/ml/recsys_core_mods/ensemble_recsys.aln"
              (list "ml.ensemble_recsys/apply-blend-loop" "ml.ensemble_recsys/blend-add-bias"
                    "ml.ensemble_recsys/blend-add-model")
@@ -69,21 +69,21 @@
                    "ml.recsys_emb_cache/dedup-loop!" "ml.recsys_emb_cache/resolve-hits-loop!"
                    "ml.recsys_emb_cache/uniq-slot-loop!")
              t)
-        (vec "lib/ml/structured_decode.aln"
+        (vec "lib/ml/serve_mods/structured_decode.aln"
              (list "ml.structured_decode/build-min-acc" "ml.structured_decode/copy-bm-row"
                    "ml.structured_decode/fill-ascii-ns" "ml.structured_decode/group-reps-v"
                    "ml.structured_decode/order-groups" "ml.structured_decode/pack-ns-word"
                    "ml.structured_decode/pack-u32-sb" "ml.structured_decode/rev-bfs")
              nil)
-        (vec "lib/ml/llama3_tokenizer.aln"
+        (vec "lib/ml/models_mods/llama3_tokenizer.aln"
              (list "ml.llama3_tokenizer/bpe-drain-pend" "ml.llama3_tokenizer/bpe-hp-sift-down"
                    "ml.llama3_tokenizer/bpe-hp-sift-up")
              nil)
-        (vec "lib/ml/infer_model.aln" (list "ml.infer_model/rope-pack-lanes") nil)
+        (vec "lib/ml/serve_mods/infer_model.aln" (list "ml.infer_model/rope-pack-lanes") nil)
         (vec "lib/ml/tensor.aln"
              (list "ml.tensor/matmul-dot-loop" "ml.tensor/matmul-row-axpy1" "ml.tensor/matmul-row-axpy4")
              nil)
-        (vec "lib/ml/llama3_scheduler.aln"
+        (vec "lib/ml/models_mods/llama3_scheduler.aln"
              (list "ml.llama3_scheduler/rx-heap-fill" "ml.llama3_scheduler/rx-heap-sift-down")
              nil)))
 
@@ -147,7 +147,7 @@
 
 ;; Verifies infer_model rope-pack-lanes emits zero boxed rt_b_f64_mul notes and explicit rc==0.
 (def- check-rope-no-boxed-mul! () -> bool (!io !exec)
-  (let* ((r (sys-exec (list "./build/alien" "--lib-dir" "lib" "--file" "lib/ml/infer_model.aln"
+  (let* ((r (sys-exec (list "./build/alien" "--lib-dir" "lib" "--file" "lib/ml/serve_mods/infer_model.aln"
                             "-O2" "--check-only" "--opt-notes" "--json"
                             "--opt-notes-fn" "ml.infer_model/rope-pack-lanes")
                       ""))
