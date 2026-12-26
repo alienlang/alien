@@ -1217,10 +1217,9 @@ theorem ed_comb_recode_correct (s : Nat) (hs : s < 2 ^ 255) :
 def clampScalar (s : Nat) : Nat :=
   (byteAt s 0 &&& 248) + 256 * (s / 256 % 2 ^ 240) + 2 ^ 248 * ((byteAt s 31 &&& 127) ||| 64)
 
-set_option maxRecDepth 8192 in
 theorem clamp_bytes : ∀ b, b < 256 → (b &&& 248) % 8 = 0 ∧ b &&& 248 < 256 ∧
     64 ≤ ((b &&& 127) ||| 64) ∧ ((b &&& 127) ||| 64) < 128 := by
-  decide
+  decide +kernel
 
 /-- Clamped scalars have the low three bits clear, bit 255 clear and bit 254 set: they lie in
     `[2^254, 2^255)` and are multiples of the cofactor 8. -/
