@@ -1,0 +1,486 @@
+;;; MySQL / MariaDB client/server packets: one direction of a plaintext command phase, plus HandshakeV10.
+;;; No TLS, compression, authentication replies, result-set rows, CLIENT_QUERY_ATTRIBUTES prefixes on COM_QUERY,
+;;; MariaDB progress packets (ERR code 65535), or session state (after COM_QUIT included).
+;;; Server-slice sequence restart assumes single-chunk client requests (reply restarts at seq 1; replies to
+;;; multi-chunk requests starting at seq >= 2 validate in a fresh slice with explicit starting seq).
+;;; Flags: 1 server to client, 2 CLIENT_PROTOCOL_41, 4 strict, 8 allow HandshakeV10, 16 CLIENT_DEPRECATE_EOF.
+;;; Embedded NUL (0x00) is rejected in both strict and non-strict modes on COM_QUERY, COM_INIT_DB, COM_STMT_PREPARE
+;;; and ERR text; non-strict relaxes RFC 3629 UTF-8 validation to arbitrary non-NUL octets.
+;;; Strict adds shortest lenenc integers, a zero handshake filler, zero reserved auth_len when CLIENT_PLUGIN_AUTH
+;;; is clear, printable ASCII version and plugin names, nonempty COM_QUERY, and RFC 3629 UTF-8 text.
+;;; A logical message is a run of chunks: every chunk of exactly `max-chunk` octets (16777215 on the wire,
+;;; smaller only in tests) must be continued, and a shorter chunk, possibly empty, ends the message.
+;;; Budgets: `max-packets` physical packets in the slice, `max-payload` octets in each logical message.
+;;; Metadata: rc, packets, consumed octets, first tag (-1 if none), last sequence id (-1 if none), largest
+;;; payload, messages, error flags (1 more input may help, 2 the failing message is chunked, 4 prefix kept).
+;;; Errors: -1 arguments, -2 incomplete, -3 sequence, -4 packet budget, -5 payload budget or chunk length,
+;;; -6 tag, -7 length or layout, -8 lenenc integer, -9 policy, -10 text or reserved octets.
+;;; Inspired by the checked-codec methodology of https://github.com/anthropics/rattle.
+(module mysql_checked
+  (export mysql-meta-new mysql-meta-rc mysql-meta-packets mysql-meta-consumed mysql-meta-first-tag
+          mysql-meta-last-seq mysql-meta-max-payload mysql-meta-messages mysql-meta-error-flags
+          mysql-validate-into mysql-validate mysql-decode-lenenc mysql-decode-lenenc-str
+          mysql-lenenc-size mysql-packet-size mysql-com-query-size mysql-com-stmt-close-size
+          mysql-ok-size mysql-err-size mysql-eof-size mysql-handshake-v10-size
+          mysql-encode-lenenc-into mysql-encode-lenenc mysql-encode-packet-into mysql-encode-packet
+          mysql-encode-com-query-into mysql-encode-com-query mysql-encode-com-ping-into
+          mysql-encode-com-quit-into mysql-encode-com-stmt-close-into mysql-encode-ok-into
+          mysql-encode-err-into mysql-encode-eof-into mysql-encode-handshake-v10-into)
+
+  ;; Allocate the caller-owned record once.
+  (def mysql-meta-new () -> !i64-vec (i64-vec-make 8 0))
+
+  ;; A short record has no readable fields.
+  (def- field ((m &i64-vec) (i i64)) -> i64
+    (if (and (>= (i64-vec-len m) 8) (>= i 0) (< i (i64-vec-len m))) (i64-vec-ref m i) -1))
+
+  ;; Total metadata update, including for short caller records.
+  (def- store ((m !i64-vec) (i i64) (v i64)) -> !i64-vec
+    (if (and (>= i 0) (< i (i64-vec-len m))) (i64-vec-set m i v) m))
+
+  ;; Status of the last validation.
+  (def mysql-meta-rc ((m &i64-vec)) -> i64 (field m 0))
+
+  ;; Physical packets in the committed messages.
+  (def mysql-meta-packets ((m &i64-vec)) -> i64 (field m 1))
+
+  ;; Committed prefix length relative to the requested offset.
+  (def mysql-meta-consumed ((m &i64-vec)) -> i64 (field m 2))
+
+  ;; Leading payload octet of the first committed message.
+  (def mysql-meta-first-tag ((m &i64-vec)) -> i64 (field m 3))
+
+  ;; Sequence id of the last committed packet.
+  (def mysql-meta-last-seq ((m &i64-vec)) -> i64 (field m 4))
+
+  ;; Largest committed logical payload.
+  (def mysql-meta-max-payload ((m &i64-vec)) -> i64 (field m 5))
+
+  ;; Committed logical messages.
+  (def mysql-meta-messages ((m &i64-vec)) -> i64 (field m 6))
+
+  ;; Context of a failure, zero on success.
+  (def mysql-meta-error-flags ((m &i64-vec)) -> i64 (field m 7))
+
+  ;; Write the whole record at a message boundary, leaving spare capacity alone.
+  (def- record ((m !i64-vec) (rc i64) (k i64) (used i64) (first i64) (seq i64)
+                (big i64) (msgs i64) (ctx i64)) -> !i64-vec
+    (store (store (store (store
+      (store (store (store (store m 0 rc) 1 k) 2 used) 3 first)
+      4 seq) 5 big) 6 msgs) 7 ctx))
+
+  ;; Prevent negative-index normalization on malformed input.
+  (def- load ((b &u8-vec) (i i64)) -> i64
+    (if (and (>= i 0) (< i (u8-vec-len b))) (u8-vec-ref b i) -1))
+
+  ;; Policy and capability bits are independent.
+  (def- on? ((f i64) (mask i64)) -> bool (not (= (fxand f mask) 0)))
+
+  ;; Inclusive single-octet range test.
+  (def- between ((c i64) (lo i64) (hi i64)) -> bool (and (>= c lo) (<= c hi)))
+
+  ;; Full chunks before logical octet `i`.
+  (def- fulls ((i i64) (c i64)) -> i64 (if (or (< i c) (<= c 0)) 0 (/ i c)))
+
+  ;; Logical payload octet `i` of the message whose first header is at `p`: skip one header per full chunk.
+  (def- oct ((b &u8-vec) (p i64) (c i64) (i i64)) -> i64
+    (load b (+ (+ (+ p 4) i) (* 4 (fulls i c)))))
+
+  ;; Little-endian pair inside a logical payload.
+  (def- le2 ((b &u8-vec) (p i64) (c i64) (i i64)) -> i64
+    (+ (oct b p c i) (* 256 (oct b p c (+ i 1)))))
+
+  ;; Little-endian quad, below 2^32.
+  (def- le4 ((b &u8-vec) (p i64) (c i64) (i i64)) -> i64
+    (+ (le2 b p c i) (* 65536 (le2 b p c (+ i 2)))))
+
+  ;; Header length field, outside the logical payload.
+  (def- u24 ((b &u8-vec) (p i64)) -> i64
+    (+ (+ (load b p) (* 256 (load b (+ p 1)))) (* 65536 (load b (+ p 2)))))
+
+  ;; Sequence ids wrap from 255 to 0.
+  (def- seq-next ((seq i64)) -> i64 (if (= seq 255) 0 (+ seq 1)))
+
+  ;; Walk one chunk run and return its total payload. `n` counts the full chunks already accepted.
+  (def- chunks ((b &u8-vec) (p i64) (e i64) (seq i64) (c i64) (cap i64) (n i64) (quota i64)) -> i64
+    (requires (>= quota 0))
+    (decreases quota)
+    (cond ((<= quota 0) -4) ((< (- e p) 4) -2)
+          (t (let ((len (u24 b p)))
+               (cond ((not (= (load b (+ p 3)) seq)) -3)
+                     ((or (> len c) (> len (- cap n))) -5)
+                     ((> len (- (- e p) 4)) -2)
+                     ((< len c) (+ n len))
+                     (t (chunks b (+ (+ p 4) len) e (seq-next seq) c cap (+ n len) (- quota 1))))))))
+
+  ;; Client commands restart at 0. A server continues its response, starts another at 1, or replies to the
+  ;; client's handshake response at 2. The first server message of a slice may resume at any id.
+  (def- start? ((server bool) (tag i64) (seq i64) (msgs i64) (first i64) (prev i64)) -> bool
+    (cond ((not server) (= seq 0))
+          ((= tag 10) (and (= msgs 0) (= seq 0)))
+          ((= msgs 0) t)
+          (t (or (= seq 1) (= seq (seq-next prev)) (and (= msgs 1) (= first 10) (= seq 2))))))
+
+  ;; Octets of a lenenc integer by its lead octet; 0 for NULL (251), ERR (255) and missing input.
+  (def- int-size ((a i64)) -> i64
+    (cond ((< a 0) 0) ((< a 251) 1) ((= a 252) 3) ((= a 253) 4) ((= a 254) 9) (t 0)))
+
+  ;; Strict mode admits only values that need their width.
+  (def- floor-ok ((v i64) (low i64) (strict bool)) -> i64 (if (and strict (< v low)) -8 v))
+
+  ;; Decode one integer inside the first `n` payload octets. Check the top octet before composing 64 bits.
+  (def- lenenc ((b &u8-vec) (p i64) (c i64) (i i64) (n i64) (strict bool)) -> i64
+    (if (>= i n) -7
+      (let* ((a (oct b p c i)) (k (int-size a)))
+        (cond ((= k 0) -8) ((> k (- n i)) -7) ((= k 1) a)
+              ((= k 3) (floor-ok (le2 b p c (+ i 1)) 251 strict))
+              ((= k 4) (floor-ok (+ (le2 b p c (+ i 1)) (* 65536 (oct b p c (+ i 3)))) 65536 strict))
+              ((> (oct b p c (+ i 8)) 15) -8)
+              (t (floor-ok (+ (le4 b p c (+ i 1)) (* 4294967296 (le4 b p c (+ i 5)))) 16777216 strict))))))
+
+  ;; RFC 3629 widths of characters that start with a high octet.
+  (def- width ((a i64) (b i64) (c i64) (d i64)) -> i64
+    (cond
+      ((and (between a 194 223) (between b 128 191)) 2)
+      ((and (between a 224 239) (between b (if (= a 224) 160 128) (if (= a 237) 159 191))
+            (between c 128 191)) 3)
+      ((and (between a 240 244) (between b (if (= a 240) 144 128) (if (= a 244) 143 191))
+            (between c 128 191) (between d 128 191)) 4)
+      (t 0)))
+
+  ;; Do not let a continuation octet come from the next message.
+  (def- peek ((b &u8-vec) (p i64) (c i64) (i i64) (n i64)) -> i64 (if (< i n) (oct b p c i) -1))
+
+  ;; Octets of the character at `i`, or 0. NUL is never text; UTF-8 is checked in strict mode only.
+  (def- char-size ((b &u8-vec) (p i64) (c i64) (i i64) (n i64) (utf bool)) -> i64
+    (let ((a (oct b p c i)))
+      (cond ((<= a 0) 0) ((or (not utf) (< a 128)) 1)
+            (t (width a (peek b p c (+ i 1) n) (peek b p c (+ i 2) n) (peek b p c (+ i 3) n))))))
+
+  ;; Text runs exactly to the end of the payload.
+  (def- text? ((b &u8-vec) (p i64) (c i64) (i i64) (n i64) (utf bool) (left i64)) -> bool
+    (requires (>= left 0))
+    (decreases left)
+    (cond ((>= i n) (= i n)) ((<= left 0) nil)
+          (t (let ((k (char-size b p c i n utf)))
+               (and (> k 0) (text? b p c (+ i k) n utf (- left 1)))))))
+
+  ;; Status form of the text check.
+  (def- text ((b &u8-vec) (p i64) (c i64) (i i64) (n i64) (strict bool)) -> i64
+    (if (and (<= i n) (text? b p c i n strict (- n i))) 0 -10))
+
+  ;; Index just past a NUL terminator, or an error.
+  (def- string-end ((b &u8-vec) (p i64) (c i64) (i i64) (strict bool) (left i64)) -> i64
+    (requires (>= left 0))
+    (decreases left)
+    (if (<= left 0) -7
+      (let ((a (oct b p c i)))
+        (cond ((= a 0) (+ i 1)) ((and strict (not (between a 32 126))) -10)
+              (t (string-end b p c (+ i 1) strict (- left 1)))))))
+
+  ;; Reserved handshake filler.
+  (def- zeros? ((b &u8-vec) (p i64) (c i64) (i i64) (left i64)) -> bool
+    (requires (>= left 0))
+    (decreases left)
+    (or (<= left 0) (and (= (oct b p c i) 0) (zeros? b p c (+ i 1) (- left 1)))))
+
+  ;; SQLSTATE alphabet.
+  (def- state-char? ((a i64)) -> bool (or (between a 48 57) (between a 65 90)))
+
+  ;; Marker and five characters at `i`; the caller has checked the length.
+  (def- sqlstate? ((b &u8-vec) (p i64) (c i64) (i i64)) -> bool
+    (and (= (oct b p c i) 35) (state-char? (oct b p c (+ i 1))) (state-char? (oct b p c (+ i 2)))
+         (state-char? (oct b p c (+ i 3))) (state-char? (oct b p c (+ i 4))) (state-char? (oct b p c (+ i 5)))))
+
+  ;; Two integers, then status and warnings under protocol 4.1. The rest is opaque: its layout depends on
+  ;; CLIENT_SESSION_TRACK (and, before 4.1, on CLIENT_TRANSACTIONS).
+  (def- ok-body ((b &u8-vec) (p i64) (c i64) (n i64) (f i64)) -> i64
+    (let ((rows (lenenc b p c 1 n (on? f 4))))
+      (if (< rows 0) rows
+        (let* ((i (+ 1 (int-size (oct b p c 1)))) (id (lenenc b p c i n (on? f 4))))
+          (cond ((< id 0) id)
+                ((and (on? f 2) (< (- n (+ i (int-size (oct b p c i)))) 4)) -7)
+                (t 0))))))
+
+  ;; Error code, SQLSTATE under protocol 4.1, and a message to the end of the payload.
+  (def- err-body ((b &u8-vec) (p i64) (c i64) (n i64) (f i64)) -> i64
+    (cond ((< n (if (on? f 2) 9 3)) -7)
+          ((and (on? f 2) (not (sqlstate? b p c 3))) -10)
+          (t (text b p c (if (on? f 2) 9 3) n (on? f 4)))))
+
+  ;; Octets of the second scramble part: absent without CLIENT_SECURE_CONNECTION.
+  (def- scramble ((low i64) (len i64)) -> i64
+    (cond ((not (on? low 32768)) 0) ((> len 21) (- len 8)) (t 13)))
+
+  ;; Everything after the version string, which ends at `z`.
+  (def- handshake-tail ((b &u8-vec) (p i64) (c i64) (z i64) (n i64) (f i64)) -> i64
+    (cond ((< (- n z) 31) -7)
+          ((not (= (oct b p c (+ z 12)) 0)) -7)
+          ((and (on? f 4) (not (zeros? b p c (+ z 21) 10))) -10)
+          (t (let ((plug (on? (le2 b p c (+ z 18)) 8)) (alen (oct b p c (+ z 20))))
+               (if (and (on? f 4) (not plug) (not (= alen 0))) -10
+                 (let* ((q (+ (+ z 31) (scramble (le2 b p c (+ z 13)) (if plug alen 0))))
+                        (end (cond ((> q n) -7) (plug (string-end b p c q (on? f 4) (- n q)))
+                                   (t q))))
+                   (cond ((< end 0) end) ((= end n) 0) (t -7))))))))
+
+  ;; Protocol version 10 greeting.
+  (def- handshake ((b &u8-vec) (p i64) (c i64) (n i64) (f i64)) -> i64
+    (if (< n 1) -7
+      (let ((z (string-end b p c 1 (on? f 4) (- n 1)))) (if (< z 0) z (handshake-tail b p c z n f)))))
+
+  ;; Server packets. With CLIENT_DEPRECATE_EOF, tag 254 is an OK packet of 7 to 16777214 octets.
+  (def- reply ((b &u8-vec) (p i64) (c i64) (n i64) (f i64)) -> i64
+    (let ((tag (oct b p c 0)))
+      (cond ((= tag 0) (ok-body b p c n f)) ((= tag 255) (err-body b p c n f))
+            ((= tag 254) (cond ((not (on? f 16)) (if (= n (if (on? f 2) 5 1)) 0 -7))
+                               ((or (< n 7) (>= n 16777215)) -9) (t (ok-body b p c n f))))
+            ((= tag 10) (if (on? f 8) (handshake b p c n f) -9))
+            (t -6))))
+
+  ;; One cursor type at most, optional PARAMETER_COUNT_AVAILABLE (bit 3), exactly one iteration.
+  ;; Parameters depend on the prepared statement.
+  (def- execute ((b &u8-vec) (p i64) (c i64) (n i64)) -> i64
+    (if (< n 10) -7
+      (let* ((flags (oct b p c 5)) (cursor (mod flags 8)))
+        (if (and (between flags 0 15) (or (= cursor 0) (= cursor 1) (= cursor 2) (= cursor 4))
+                 (= (le4 b p c 6) 1)) 0 -7))))
+
+  ;; Client commands with their exact or least lengths.
+  (def- command ((b &u8-vec) (p i64) (c i64) (n i64) (f i64)) -> i64
+    (let ((tag (oct b p c 0)))
+      (cond ((or (= tag 1) (= tag 14) (= tag 31)) (if (= n 1) 0 -7))
+            ((or (= tag 2) (= tag 22)) (if (< n 2) -7 (text b p c 1 n (on? f 4))))
+            ((= tag 3) (if (and (on? f 4) (< n 2)) -7 (text b p c 1 n (on? f 4))))
+            ((= tag 23) (execute b p c n)) ((= tag 25) (if (= n 5) 0 -7)) (t -6))))
+
+  ;; Frame, sequence position, then content. An empty logical message has no tag.
+  (def- message ((b &u8-vec) (p i64) (e i64) (f i64) (c i64) (cap i64) (msgs i64) (first i64)
+                 (prev i64) (quota i64)) -> i64
+    (requires (>= quota 0))
+    (let ((n (chunks b p e (load b (+ p 3)) c cap 0 quota)))
+      (cond ((< n 0) n) ((= n 0) -7)
+            ((not (start? (on? f 1) (oct b p c 0) (load b (+ p 3)) msgs first prev)) -3)
+            (t (let ((err (if (on? f 1) (reply b p c n f) (command b p c n f)))) (if (< err 0) err n))))))
+
+  ;; Touch only the status and context, so the committed prefix survives by construction.
+  (def- reject ((m !i64-vec) (rc i64) (chunked bool) (msgs i64)) -> !i64-vec
+    (store (store m 0 rc) 7 (+ (+ (if (= rc -2) 1 0) (if chunked 2 0)) (if (> msgs 0) 4 0))))
+
+  ;; Commit one whole message at a time. `fuel` bounds messages by the packet budget.
+  (def- stream ((b &u8-vec) (off i64) (p i64) (e i64) (f i64) (c i64) (mp i64) (cap i64)
+                (m !i64-vec) (fuel i64)) -> !i64-vec
+    (requires (>= fuel 0))
+    (decreases fuel)
+    (let ((k (field m 1)) (first (field m 3)) (prev (field m 4)) (big (field m 5)) (msgs (field m 6)))
+      (cond ((>= p e) m)
+            ((>= k mp) (reject m -4 nil msgs))
+            ((<= fuel 0) (reject m -4 nil msgs))
+            (t (let ((n (message b p e f c cap msgs first prev (- mp k))))
+                 (if (< n 0) (reject m n (and (>= (- e p) 4) (= (u24 b p) c)) msgs)
+                   (let* ((parts (+ (fulls n c) 1)) (q (+ (+ p n) (* 4 parts))))
+                     (stream b off q e f c mp cap
+                             (record m 0 (+ k parts) (- q off) (if (= msgs 0) (oct b p c 0) first)
+                                     (mod (+ (load b (+ p 3)) (- parts 1)) 256) (if (> n big) n big) (+ msgs 1) 0)
+                             (- fuel 1)))))))))
+
+  ;; Check all public arguments before subtraction or input access.
+  (def- valid? ((n i64) (off i64) (end i64) (flags i64) (c i64) (mp i64) (cap i64)) -> bool
+    (and (>= off 0) (>= end off) (<= end n) (>= flags 0) (<= flags 31)
+         (>= c 1) (<= c 16777215) (>= mp 0) (>= cap 0)))
+
+  ;; Validate a possibly empty run of messages, reusing eight slots without heap allocation.
+  (def mysql-validate-into ((b &u8-vec) (off i64) (end i64) (flags i64) (max-chunk i64)
+                            (max-packets i64) (max-payload i64) (m !i64-vec)) -> !i64-vec
+    (cond ((< (i64-vec-len m) 8) (store m 0 -1))
+          ((not (valid? (u8-vec-len b) off end flags max-chunk max-packets max-payload))
+           (record m -1 0 0 -1 -1 0 0 0))
+          (t (stream b off off end flags max-chunk max-packets max-payload
+                     (record m 0 0 0 -1 -1 0 0 0) max-packets))))
+
+  ;; One-shot validation for callers that do not maintain a reusable record.
+  (def mysql-validate ((b &u8-vec) (off i64) (end i64) (flags i64) (max-chunk i64)
+                       (max-packets i64) (max-payload i64)) -> !i64-vec
+    (mysql-validate-into b off end flags max-chunk max-packets max-payload (mysql-meta-new)))
+
+  ;; Value of the integer at `off`, or a negative error. Values from 2^60 are out of range.
+  (def mysql-decode-lenenc ((b &u8-vec) (off i64) (end i64) (strict bool)) -> i64
+    (if (and (>= off 0) (<= off end) (<= end (u8-vec-len b)))
+      (lenenc b (- off 4) 1152921504606846975 0 (- end off) strict) -1))
+
+  ;; Exclusive end of the string at `off`. Its bytes start at the end minus the decoded length.
+  (def mysql-decode-lenenc-str ((b &u8-vec) (off i64) (end i64) (strict bool)) -> i64
+    (let ((n (mysql-decode-lenenc b off end strict)))
+      (if (< n 0) n
+        (let ((p (+ off (int-size (load b off))))) (if (> n (- end p)) -7 (+ p n))))))
+
+  ;; Only write octets to valid output indices.
+  (def- put ((out !u8-vec) (i i64) (v i64)) -> !u8-vec
+    (if (and (>= i 0) (< i (u8-vec-len out)) (>= v 0) (<= v 255)) (u8-vec-set out i v) out))
+
+  ;; Little-endian integer of exactly `k` octets. Zero also clears a field.
+  (def- put-le ((out !u8-vec) (p i64) (v i64) (k i64)) -> !u8-vec
+    (requires (>= k 0))
+    (decreases k)
+    (if (<= k 0) out (put-le (put out p (mod v 256)) (+ p 1) (/ v 256) (- k 1))))
+
+  ;; Copy one borrowed span.
+  (def- copy ((out !u8-vec) (p i64) (b &u8-vec) (i i64) (left i64)) -> !u8-vec
+    (requires (>= left 0))
+    (decreases left)
+    (if (<= left 0) out (copy (put out p (load b i)) (+ p 1) b (+ i 1) (- left 1))))
+
+  ;; A frame is written whole or not at all.
+  (def- holds? ((out &u8-vec) (wp i64) (size i64)) -> bool
+    (and (> size 0) (>= wp 0) (<= wp (u8-vec-len out)) (<= size (- (u8-vec-len out) wp))))
+
+  ;; Unsigned field of `limit` + 1 values.
+  (def- fits? ((v i64) (limit i64)) -> bool (and (>= v 0) (<= v limit)))
+
+  ;; A borrowed span inside its vector.
+  (def- span? ((b &u8-vec) (p i64) (n i64)) -> bool
+    (and (>= p 0) (>= n 0) (<= p (u8-vec-len b)) (<= n (- (u8-vec-len b) p))))
+
+  ;; Shortest encoding, or -1 for a negative value.
+  (def mysql-lenenc-size ((v i64)) -> i64
+    (cond ((< v 0) -1) ((< v 251) 1) ((< v 65536) 3) ((< v 16777216) 4) (t 9)))
+
+  ;; Single-packet frame size, or -1. A full chunk would need a continuation.
+  (def mysql-packet-size ((seq i64) (n i64)) -> i64
+    (if (and (fits? seq 255) (fits? n 16777214)) (+ n 4) -1))
+
+  ;; Nonempty statement without NUL.
+  (def mysql-com-query-size ((b &u8-vec) (p i64) (n i64)) -> i64
+    (if (and (span? b p n) (> n 0) (= (text b (- p 4) 1152921504606846975 0 n nil) 0))
+      (mysql-packet-size 0 (+ n 1)) -1))
+
+  ;; Statement ids have 32 bits.
+  (def mysql-com-stmt-close-size ((id i64)) -> i64 (if (fits? id 4294967295) 9 -1))
+
+  ;; Protocol 4.1 OK with trailing octets supplied by the caller.
+  (def mysql-ok-size ((seq i64) (rows i64) (id i64) (status i64) (warnings i64) (info &u8-vec)) -> i64
+    (if (and (fits? status 65535) (fits? warnings 65535) (>= rows 0) (>= id 0))
+      (mysql-packet-size seq (+ (+ 5 (u8-vec-len info)) (+ (mysql-lenenc-size rows) (mysql-lenenc-size id)))) -1))
+
+  ;; Exactly five SQLSTATE characters.
+  (def- state? ((b &u8-vec)) -> bool
+    (and (= (u8-vec-len b) 5) (state-char? (load b 0)) (state-char? (load b 1)) (state-char? (load b 2))
+         (state-char? (load b 3)) (state-char? (load b 4))))
+
+  ;; Protocol 4.1 error with a message free of NUL.
+  (def mysql-err-size ((seq i64) (code i64) (state &u8-vec) (msg &u8-vec)) -> i64
+    (if (and (fits? code 65535) (state? state)
+             (= (text msg -4 1152921504606846975 0 (u8-vec-len msg) nil) 0))
+      (mysql-packet-size seq (+ 9 (u8-vec-len msg))) -1))
+
+  ;; Protocol 4.1 EOF.
+  (def mysql-eof-size ((seq i64) (warnings i64) (status i64)) -> i64
+    (if (and (fits? warnings 65535) (fits? status 65535)) (mysql-packet-size seq 5) -1))
+
+  ;; Printable ASCII, so that the terminator is unambiguous.
+  (def- name? ((b &u8-vec) (i i64) (left i64)) -> bool
+    (requires (>= left 0))
+    (decreases left)
+    (or (<= left 0) (and (between (load b i) 32 126) (name? b (+ i 1) (- left 1)))))
+
+  ;; A 20-octet scramble and both CLIENT_SECURE_CONNECTION and CLIENT_PLUGIN_AUTH are mandatory.
+  (def mysql-handshake-v10-size ((version &u8-vec) (conn i64) (salt &u8-vec) (caps i64) (charset i64)
+                                 (status i64) (plugin &u8-vec)) -> i64
+    (if (and (fits? conn 4294967295) (= (u8-vec-len salt) 20) (fits? caps 4294967295) (on? caps 32768)
+             (on? caps 524288) (fits? charset 255) (fits? status 65535)
+             (name? version 0 (u8-vec-len version)) (name? plugin 0 (u8-vec-len plugin)))
+      (mysql-packet-size 0 (+ (+ 47 (u8-vec-len version)) (u8-vec-len plugin))) -1))
+
+  ;; Length and sequence id.
+  (def- head ((out !u8-vec) (wp i64) (n i64) (seq i64)) -> !u8-vec
+    (put (put-le out wp n 3) (+ wp 3) seq))
+
+  ;; Marker, then the value in the remaining octets. The caller has checked the size.
+  (def- put-lenenc ((out !u8-vec) (p i64) (v i64)) -> !u8-vec
+    (let ((k (mysql-lenenc-size v)))
+      (if (<= k 1) (put out p v)
+        (put-le (put out p (cond ((= k 3) 252) ((= k 4) 253) (t 254))) (+ p 1) v (- k 1)))))
+
+  ;; Output for one frame; a failed size gives an empty vector, which then stays empty.
+  (def- fresh ((n i64)) -> !u8-vec
+    (if (and (>= n 0) (<= n 268435456)) (u8-vec-make n 0) (u8-vec-make 0 0)))
+
+  ;; Every `-into` encoder leaves `out` unchanged when its size function reports -1 or the frame does not fit.
+  (def mysql-encode-lenenc-into ((out !u8-vec) (wp i64) (v i64)) -> !u8-vec
+    (if (holds? out wp (mysql-lenenc-size v)) (put-lenenc out wp v) out))
+
+  ;; Fresh vector, empty on invalid input.
+  (def mysql-encode-lenenc ((v i64)) -> !u8-vec
+    (mysql-encode-lenenc-into (fresh (mysql-lenenc-size v)) 0 v))
+
+  ;; Any payload shorter than a full chunk, including the empty terminating chunk.
+  (def mysql-encode-packet-into ((out !u8-vec) (wp i64) (seq i64) (b &u8-vec) (p i64) (n i64)) -> !u8-vec
+    (if (and (span? b p n) (holds? out wp (mysql-packet-size seq n)))
+      (copy (head out wp n seq) (+ wp 4) b p n) out))
+
+  ;; Fresh vector, empty on invalid input.
+  (def mysql-encode-packet ((seq i64) (b &u8-vec) (p i64) (n i64)) -> !u8-vec
+    (mysql-encode-packet-into (fresh (if (span? b p n) (mysql-packet-size seq n) -1)) 0 seq b p n))
+
+  ;; Commands always use sequence id 0.
+  (def mysql-encode-com-query-into ((out !u8-vec) (wp i64) (b &u8-vec) (p i64) (n i64)) -> !u8-vec
+    (if (holds? out wp (mysql-com-query-size b p n))
+      (copy (put (head out wp (+ n 1) 0) (+ wp 4) 3) (+ wp 5) b p n) out))
+
+  ;; Fresh vector, empty on invalid input.
+  (def mysql-encode-com-query ((b &u8-vec) (p i64) (n i64)) -> !u8-vec
+    (mysql-encode-com-query-into (fresh (mysql-com-query-size b p n)) 0 b p n))
+
+  ;; Five octets.
+  (def mysql-encode-com-ping-into ((out !u8-vec) (wp i64)) -> !u8-vec
+    (if (holds? out wp 5) (put (head out wp 1 0) (+ wp 4) 14) out))
+
+  ;; Five octets.
+  (def mysql-encode-com-quit-into ((out !u8-vec) (wp i64)) -> !u8-vec
+    (if (holds? out wp 5) (put (head out wp 1 0) (+ wp 4) 1) out))
+
+  ;; Nine octets.
+  (def mysql-encode-com-stmt-close-into ((out !u8-vec) (wp i64) (id i64)) -> !u8-vec
+    (if (holds? out wp (mysql-com-stmt-close-size id))
+      (put-le (put (head out wp 5 0) (+ wp 4) 25) (+ wp 5) id 4) out))
+
+  ;; Status precedes warnings, the reverse of EOF.
+  (def mysql-encode-ok-into ((out !u8-vec) (wp i64) (seq i64) (rows i64) (id i64) (status i64)
+                             (warnings i64) (info &u8-vec)) -> !u8-vec
+    (let ((size (mysql-ok-size seq rows id status warnings info)))
+      (if (holds? out wp size)
+        (let* ((p (+ (+ wp 5) (mysql-lenenc-size rows))) (q (+ p (mysql-lenenc-size id)))
+               ((a !u8-vec) (put (head out wp (- size 4) seq) (+ wp 4) 0))
+               ((z !u8-vec) (put-lenenc (put-lenenc a (+ wp 5) rows) p id)))
+          (copy (put-le (put-le z q status 2) (+ q 2) warnings 2) (+ q 4) info 0 (u8-vec-len info)))
+        out)))
+
+  ;; Error code, marker, SQLSTATE and message.
+  (def mysql-encode-err-into ((out !u8-vec) (wp i64) (seq i64) (code i64) (state &u8-vec)
+                              (msg &u8-vec)) -> !u8-vec
+    (let ((size (mysql-err-size seq code state msg)))
+      (if (holds? out wp size)
+        (let* (((a !u8-vec) (put (head out wp (- size 4) seq) (+ wp 4) 255))
+               ((z !u8-vec) (put (put-le a (+ wp 5) code 2) (+ wp 7) 35)))
+          (copy (copy z (+ wp 8) state 0 5) (+ wp 13) msg 0 (u8-vec-len msg)))
+        out)))
+
+  ;; Warnings precede status.
+  (def mysql-encode-eof-into ((out !u8-vec) (wp i64) (seq i64) (warnings i64) (status i64)) -> !u8-vec
+    (if (holds? out wp (mysql-eof-size seq warnings status))
+      (put-le (put-le (put (head out wp 5 seq) (+ wp 4) 254) (+ wp 5) warnings 2) (+ wp 7) status 2) out))
+
+  ;; The scramble splits 8 + 12 around the fixed fields and its second part ends in NUL.
+  (def mysql-encode-handshake-v10-into ((out !u8-vec) (wp i64) (version &u8-vec) (conn i64) (salt &u8-vec)
+                                        (caps i64) (charset i64) (status i64) (plugin &u8-vec)) -> !u8-vec
+    (let ((size (mysql-handshake-v10-size version conn salt caps charset status plugin)))
+      (if (holds? out wp size)
+        (let* ((z (+ (+ wp 5) (u8-vec-len version)))
+               ((a !u8-vec) (copy (put (head out wp (- size 4) 0) (+ wp 4) 10) (+ wp 5) version 0 (u8-vec-len version)))
+               ((d !u8-vec) (copy (put-le (put a z 0) (+ z 1) conn 4) (+ z 5) salt 0 8))
+               ((g !u8-vec) (put (put-le (put d (+ z 13) 0) (+ z 14) (mod caps 65536) 2) (+ z 16) charset))
+               ((h !u8-vec) (put-le (put-le g (+ z 17) status 2) (+ z 19) (/ caps 65536) 2))
+               ((k !u8-vec) (copy (put-le (put h (+ z 21) 21) (+ z 22) 0 10) (+ z 32) salt 8 12)))
+          (put (copy (put k (+ z 44) 0) (+ z 45) plugin 0 (u8-vec-len plugin))
+               (+ (+ z 45) (u8-vec-len plugin)) 0))
+        out))))

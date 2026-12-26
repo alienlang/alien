@@ -38,7 +38,7 @@ claim. Debt includes uncoupled models and dead lemmas; allow no additions and dr
 
 ## 3. Reusable Checked Wire Codecs & Checked-Emitter Proof-Split Pattern
 
-- **Reuse All 53 Verified Checked Wire, Network Packet, Web, Auth, PKI, SSHv2, ELF64, PE32/PE32+, Mach-O,
+- **Reuse All 54 Verified Checked Wire, Network Packet, Web, Auth, PKI, SSHv2, ELF64, PE32/PE32+, Mach-O,
   PCAP/PCAPNG, RTP/RTCP, Media, Archive, Compression, Audio, Font, Database, Columnar & Document Codecs First:** Before authoring
   any network, wire, web, binary, auth, PKI, SSHv2, ELF64, PE32/PE32+, Mach-O, PCAP/PCAPNG, RTP/RTCP, media,
   archive, compression, audio, font, database, columnar, or document parser/validator, reuse Alien's Lean-4.36.0-extracted checked
@@ -94,6 +94,7 @@ claim. Debt includes uncoupled models and dead lemmas; allow no additions and dr
   - `lib/ebml_checked.aln` (`make verify-ebml-checked`, [`bench/verify/ebml_checked/`](../../bench/verify/ebml_checked/))
   - `lib/pgwire_checked.aln` (`make verify-pgwire-checked`, [`bench/verify/pgwire_checked/`](../../bench/verify/pgwire_checked/)). Choose the PostgreSQL direction explicitly; only a zero status accepts the complete span.
   - `lib/resp_checked.aln` (`make verify-resp-checked`, [`bench/verify/resp_checked/`](../../bench/verify/resp_checked/)). A failed frame leaves the committed RESP2/RESP3 prefix intact; resume at `off + consumed`.
+  - `lib/checked_mods/mysql_checked.aln` (`make verify-mysql-checked`, [`bench/verify/mysql_checked/`](../../bench/verify/mysql_checked/)). Pass the negotiated direction and capabilities as flags; resume at `off + consumed`.
   - `lib/pdf_checked.aln` (`make verify-pdf-checked`, [`bench/verify/pdf_checked/`](../../bench/verify/pdf_checked/))
   - `lib/arrow_ipc_checked.aln` (`make verify-arrow-ipc-checked`, [`bench/verify/arrow_ipc_checked/`](../../bench/verify/arrow_ipc_checked/))
 - **Checked Codec Emitter & Proof-Split Pattern ([`lib/codec_emit.aln`](../../lib/codec_emit.aln),

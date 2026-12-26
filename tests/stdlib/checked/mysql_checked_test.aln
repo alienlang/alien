@@ -1,0 +1,339 @@
+;;; MySQL / MariaDB packet vectors, sequence and policy composition, chunk runs and transaction boundaries.
+(import mysql_checked :as q)
+
+;; Value of one lowercase hexadecimal digit.
+(def- nibble ((c i64)) -> i64 (if (> c 90) (- c 87) (- c 48)))
+
+;; Decode a hexadecimal literal in place.
+(def- fill ((s str) (b !u8-vec) (i i64)) -> !u8-vec
+  (if (>= i (u8-vec-len b)) b
+    (fill s (u8-vec-set b i (+ (* 16 (nibble (byte s (* 2 i)))) (nibble (byte s (+ (* 2 i) 1))))) (+ i 1))))
+
+;; Borrowable input for fixed goldens.
+(def- wire ((s str)) -> u8-vec (fill s (u8-vec-make (/ (len s) 2) 0) 0))
+
+;; Two hexadecimal digits.
+(def- hex ((v i64)) -> str (let ((d "0123456789abcdef")) (cat (sub d (/ v 16) (+ (/ v 16) 1)) (sub d (mod v 16) (+ (mod v 16) 1)))))
+
+;; Frame a hexadecimal payload of at most 65535 octets.
+(def- pk ((seq i64) (body str)) -> str
+  (let ((n (/ (len body) 2))) (cat (hex (mod n 256)) (hex (/ n 256)) "00" (hex seq) body)))
+
+;; Repeat a wire fragment.
+(def- rep ((s str) (n i64) (acc str)) -> str (if (<= n 0) acc (rep s (- n 1) (cat acc s))))
+
+;; Match consecutive record slots against their expected values.
+(def- slots ((m &i64-vec) (i i64) (want (list i64))) -> bool
+  (or (null want) (and (= (i64-vec-ref m i) (car want)) (slots m (+ i 1) (cdr want)))))
+
+;; Compare every metadata slot at a nonzero offset, with explicit chunk size and budgets.
+(def- run ((s str) (f i64) (c i64) (mp i64) (cap i64) (want (list i64))) -> bool
+  (let ((b (wire (cat "ffffff" s "00"))))
+    (slots (q/mysql-validate b 3 (- (u8-vec-len b) 1) f c mp cap) 0 want)))
+
+;; Status with the standard chunk size and ample budgets.
+(def- code ((s str) (f i64)) -> i64
+  (let ((b (wire s))) (q/mysql-meta-rc (q/mysql-validate b 0 (u8-vec-len b) f 16777215 64 4096))))
+
+;; Each payload is framed alone; the exact error class matters, not just rejection.
+(def- cases ((f i64) (seq i64) (want i64) (xs (list str))) -> bool
+  (or (null xs) (and (= (code (pk seq (car xs)) f) want) (cases f seq want (cdr xs)))))
+
+;; Whole streams of already framed packets.
+(def- streams ((f i64) (want i64) (xs (list str))) -> bool
+  (or (null xs) (and (= (code (car xs) f) want) (streams f want (cdr xs)))))
+
+;; Exact and least command lengths, and tags outside the supported set.
+(def- commands () -> bool
+  (and (cases 0 0 0 (list "01" "0e" "1f" "0261" "0278c3a9" "03" "0373656c6563742031" "1661" "1901000000" "19ffffffff"
+                       "17010000000001000000" "17ffffffff0101000000" "17010000000201000000" "17010000000401000000"
+                       "17010000000801000000" "17010000000901000000" "170100000009010000000001"
+                       "17010000000a01000000" "17010000000c01000000" "1701000000000100000000ff"
+                       (cat "170100000009010000000001" (rep "fe00" 18 ""))))
+       (cases 4 0 0 (list "01" "0e" "1f" "0261" "0361" "037f0a0d0109" "1661" "1901000000" "17010000000001000000"
+                       "170100000009010000000001"))
+       (cases 0 0 -7 (list "0100" "0e00" "1f00" "02" "16" "19010000" "190100000000" "19" "17" "170100000000010000"
+                        "17010000000301000000" "17010000000501000000" "17010000000601000000" "17010000000701000000"
+                        "17010000000b01000000" "17010000000d01000000" "17010000000e01000000" "17010000000f01000000"
+                        "17010000001001000000" "1701000000ff01000000"
+                        "17010000000000000000" "17010000000002000000" "17010000000001010000" "17010000000001000100" "17010000000001000001"))
+       (cases 4 0 -7 (list "03" "02" "16")) (cases 0 0 -10 (list "026100" "0300" "03610062" "036100" "1600" "02006161"))
+       (cases 4 0 -10 (list "0380" "02ff" "16c3" "0361c3"))
+       (cases 0 0 -6 (list "00" "0a" "04" "05" "0d" "0f" "18" "1a" "1e" "20" "ff" "fe" "11" "15"))
+       (cases 1 0 -6 (list "01" "03" "0e" "02" "16" "17" "19" "1f" "fb" "fc" "fd" "09" "0b" "80"))
+       (run (pk 0 "170100000000010000") 0 16777215 9 99 (list -7 0 0 -1 -1 0 0 0))
+       (cases 0 1 -3 (list "01" "0e" "0361")) (cases 0 255 -3 (list "01"))))
+
+;; One strict query of arbitrary characters.
+(def- utf ((s str) (want i64)) -> bool
+  (and (cases 4 0 want (list (cat "03" s))) (cases 0 0 0 (list (cat "03" s)))
+       (cases 7 1 want (list (cat "ff0100233432303030" s))) (cases 3 1 0 (list (cat "ff0100233432303030" s)))))
+
+;; Lead, continuation, truncation and scalar-value boundaries; the next message never completes a character.
+(def- unicode () -> bool
+  (and (utf "01097f207e" 0) (utf "c280dfbf" 0) (utf "e0a080e0bfbf" 0) (utf "ed8080ed9fbf" 0) (utf "e18080e1bfbfec8080ee8080efbfbf" 0)
+       (utf "f0908080f0bfbfbf" 0) (utf "f1808080f1bfbfbff2808080f3808080f4808080f48fbfbf" 0)
+       (= (code "0500000003f2808080" 4) 0)
+       (utf "80" -10) (utf "bf" -10) (utf "c0af" -10)
+       (utf "c1bf" -10) (utf "c27f" -10) (utf "c2c0" -10) (utf "e09fbf" -10) (utf "eda080" -10) (utf "e1807f" -10)
+       (utf "e180c0" -10) (utf "e17f80" -10) (utf "e1c080" -10) (utf "f08fbfbf" -10) (utf "f4908080" -10) (utf "f1807f80" -10)
+       (utf "f180c080" -10) (utf "f180807f" -10) (utf "f18080c0" -10) (utf "f17f8080" -10) (utf "f1c08080" -10)
+       (utf "f5808080" -10) (utf "ff" -10) (utf "c2" -10) (utf "e180" -10) (utf "f18080" -10) (utf "61e1" -10)
+       (streams 4 -10 (list (cat (pk 0 "03c2") (pk 0 "03")) (cat (pk 0 "03c2") "800000000e") (cat (pk 0 "03e1") "800000000e") (cat (pk 0 "03e180") "800000000e")
+                         (cat (pk 0 "03f18080") "800000000e")))))
+
+;; Every width at both ends, canonicity in strict mode only, and the fixnum limit in either mode.
+(def- lenenc ((s str) (strict i64) (loose i64)) -> bool
+  (let* ((b (wire (cat "aa" s))) (n (u8-vec-len b)))
+    (and (= (q/mysql-decode-lenenc b 1 n t) strict) (= (q/mysql-decode-lenenc b 1 n nil) loose))))
+
+;; Independent byte-level expectations for the integer and string decoders.
+(def- integers () -> bool
+  (and (lenenc "00" 0 0) (lenenc "fa" 250 250) (lenenc "fb" -8 -8) (lenenc "ff" -8 -8) (lenenc "fcfb00" 251 251) (lenenc "fcfa00" -8 250)
+       (lenenc "fcffff" 65535 65535) (lenenc "fc0001" 256 256) (lenenc "fd000001" 65536 65536) (lenenc "fdffff00" -8 65535)
+       (lenenc "fdffffff" 16777215 16777215) (lenenc "fd030201" 66051 66051) (lenenc "fe0000000100000000" 16777216 16777216)
+       (lenenc "feffffff0000000000" -8 16777215) (lenenc "feffffffffffffff0f" 1152921504606846975 1152921504606846975)
+       (lenenc "fe0807060504030201" 72623859790382856 72623859790382856)
+       (lenenc "fe0000000000000010" -8 -8) (lenenc "feffffffffffffffff" -8 -8) (lenenc "fe0100000000000000" -8 1)
+       (lenenc "" -7 -7) (lenenc "fc" -7 -7) (lenenc "fcfb" -7 -7) (lenenc "fd0000" -7 -7) (lenenc "fe00000001000000" -7 -7) (lenenc "0163" 1 1)
+       (let ((b (wire "0361626304fcfb0001fb")))
+         (and (= (q/mysql-decode-lenenc-str b 0 10 t) 4) (= (q/mysql-decode-lenenc-str b 0 4 t) 4) (= (q/mysql-decode-lenenc-str b 0 3 t) -7)
+              (= (q/mysql-decode-lenenc-str b 4 10 t) 9) (= (q/mysql-decode-lenenc-str b 4 8 t) -7) (= (q/mysql-decode-lenenc-str b 9 10 t) -8)
+              (= (q/mysql-decode-lenenc-str b 5 10 t) -7) (= (q/mysql-decode-lenenc-str b 10 10 t) -7) (= (q/mysql-decode-lenenc-str b 7 10 nil) 8)
+              (= (q/mysql-decode-lenenc b -1 4 t) -1) (= (q/mysql-decode-lenenc b 5 4 t) -1) (= (q/mysql-decode-lenenc b 0 11 t) -1)
+              (= (q/mysql-decode-lenenc-str b 0 11 t) -1)))
+       (= (q/mysql-decode-lenenc-str (wire "fc02006162") 0 5 nil) 5) (= (q/mysql-decode-lenenc-str (wire "fc02006162") 0 5 t) -8)))
+
+;; Build and validate one 16 MiB 0xFE payload without interleaving mutations across allocating calls.
+(def- ok-upper-one ((b0 i64) (end i64) (want (list i64))) -> bool
+  (let* (((b !u8-vec) (u8-vec-make 16777223 0))
+         ((b !u8-vec) (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set b 0 b0) 1 255) 2 255) 3 1))
+         ((b !u8-vec) (u8-vec-set (u8-vec-set b 4 254) 8 1))
+         ((b !u8-vec) (u8-vec-set b 16777222 2)))
+    (slots (q/mysql-validate b 0 end 19 16777215 4 16777215) 0 want)))
+
+;; Real 16,777,215-octet 0xFE multi-packet payload (such as a huge text row) is NOT an OK packet under CLIENT_DEPRECATE_EOF.
+(def- ok-upper-bound () -> bool
+  (and (ok-upper-one 255 16777223 (list -9 0 0 -1 -1 0 0 2))
+       (ok-upper-one 254 16777218 (list 0 1 16777218 254 1 16777214 1 0))))
+
+;; OK layouts under both protocol generations and both roles of tag 254.
+(def- oks () -> bool
+  (and (cases 3 1 0 (list "00000002000000" "0001fcfb0002000000" "00fafa0200000068656c6c6f" "00fcfb00fd00000100000000" "00fcfa000002000000"))
+       (cases 7 1 0 (list "00000002000000" "00fcfb00fd00000100000000" "00feffffffffffffff0ffeffffffffffffff0f00000000" "0000000200000000ff"))
+       (cases 7 1 -8 (list "00fcfa000002000000" "0000fdffff0002000000" "00fb0002000000" "00ff0002000000" "0000fb02000000" "00fe00000000000000100002000000"))
+       (cases 3 1 -8 (list "00fb0002000000" "0000ff02000000" "00fe00000000000000100002000000"))
+       (cases 3 1 -7 (list "00" "0000" "000000" "000000020000" "00fcfb" "00fcfb00" "0000fcfb" "00000000" "00fcfb0000020000" "0000fcfb00020000"))
+       (cases 1 1 0 (list "000000" "00000002" "0000006f6b")) (cases 1 1 -7 (list "00" "0000"))
+       (cases 19 1 0 (list "fe000002000000" "00000002000000" "fe00000200000061"
+                        (cat "fe000002000000" (rep "61" 49 ""))))
+       (cases 23 1 0 (list (cat "fe000002000000" (rep "61" 49 ""))))
+       (cases 23 1 -8 (list "fefcfa000002000000"))
+       (cases 19 1 -9 (list "fe" "fe00000200" "fe0000020000")) (cases 17 1 -9 (list "fe" "fe0000000000")) (cases 17 1 0 (list "fe000000000000"))
+       (cases 19 1 -7 (list "fefcfb0000000000"))
+       (cases 3 1 0 (list "fe00000200")) (cases 3 1 -7 (list "fe" "fe000002" "fe0000020000" "fe000002000000"))
+       (cases 1 1 0 (list "fe")) (cases 1 1 -7 (list "fe00000200" "fe00")) (cases 0 0 -6 (list "fe00000200"))
+       (ok-upper-bound)))
+
+;; Error packets: marker, alphabet of each SQLSTATE position, message text, and the short form before 4.1.
+(def- errs () -> bool
+  (and (cases 3 1 0 (list "ff1504233238303030" "ff150423323830303061c3" "ffffff235a5a5a5a5a" "ff000023303041394861"))
+       (cases 7 1 0 (list "ff1504233238303030" "ff150423323830303061c3a90a")) (cases 7 1 -10 (list "ff150423323830303061c3"))
+       (cases 3 1 -10 (list "ff1504243238303030" "ff1504223238303030" "ff1504233238303030610062" "ff150423323830303000" "ff1504232f38303030" "ff1504233a38303030"
+                         "ff1504234038303030" "ff1504235b38303030" "ff1504236138303030" "ff15042332c0303030" "ff1504233238613030"
+                         "ff1504233238306130" "ff1504233238303061" "ff150423325f303030"))
+       (cases 3 1 -7 (list "ff" "ff15" "ff1504" "ff150423" "ff15042332383030"))
+       (cases 1 0 0 (list "ff1004" "ff1004546f6f206d616e79" "ff100423")) (cases 1 0 -7 (list "ff" "ff10")) (cases 1 0 -10 (list "ff100400"))
+       (cases 5 0 -10 (list "ff1004c3")) (cases 1 0 0 (list "ff1004c3"))))
+
+;; HandshakeV10 with replaceable version, filler, capability, length and tail fields.
+(def- greet ((version str) (gap str) (low str) (high str) (alen str) (zero str) (tail str)) -> str
+  (cat "0a" version "00" "01000000" "4142434445464748" gap low "ff" "0200" high alen zero tail))
+
+;; Capability bits decide which trailing fields exist; the greeting opens the stream and nothing follows it at 0.
+(def- greetings () -> bool
+  (let* ((ver "382e302e3336") (z "00000000000000000000") (salt "4142434445464748494a4b4c00") (plug "6d7973716c00")
+         (good (greet ver "00" "00a2" "0800" "15" z (cat salt plug))))
+    (and (cases 9 0 0 (list good (greet "" "00" "00a2" "0800" "15" z (cat salt plug)) (greet ver "00" "0080" "0000" "00" z salt)
+                        (greet ver "00" "ff7f" "0000" "15" z "") (greet ver "00" "ff7f" "0800" "15" z plug) (greet ver "00" "0080" "f7ff" "15" z salt) (greet ver "00" "0080" "0000" "16" z salt)
+                        (greet ver "00" "0080" "0800" "16" z (cat salt "00" plug)) (greet ver "00" "0080" "0800" "ff" z (cat (rep "5a" 247 "") plug))
+                        (greet ver "00" "0080" "0800" "08" z (cat salt plug)) (greet "38c3" "00" "0080" "0800" "15" z (cat salt "0900"))
+                        (greet ver "00" "0080" "0800" "15" "00000000000000000001" (cat salt plug)) (greet ver "00" "0080" "0800" "15" z (cat salt "00"))))
+         (cases 13 0 0 (list good (greet "207e" "00" "0080" "0800" "15" z (cat salt "207e00"))
+                         (greet ver "00" "0080" "0000" "00" z salt) (greet ver "00" "ff7f" "0000" "00" z "")))
+         (cases 13 0 -10 (list (greet "38c3" "00" "0080" "0800" "15" z (cat salt plug)) (greet "1f" "00" "0080" "0800" "15" z (cat salt plug))
+                            (greet "7f" "00" "0080" "0800" "15" z (cat salt plug)) (greet ver "00" "0080" "0800" "15" z (cat salt "0900"))
+                            (greet ver "00" "0080" "0800" "15" "01000000000000000000" (cat salt plug)) (greet ver "00" "0080" "0800" "15" "00000000000000000001" (cat salt plug))
+                            (greet ver "00" "0080" "0000" "15" z salt) (greet ver "00" "ff7f" "0000" "15" z "")))
+         (cases 9 0 -7 (list "0a" "0a38" "0a3800" (greet ver "01" "00a2" "0800" "15" z (cat salt plug)) (greet ver "00" "0080" "0000" "15" z (cat salt plug))
+                         (greet ver "00" "0080" "0000" "16" z (cat salt "5a"))
+                         (greet ver "00" "0080" "0800" "15" z salt) (greet ver "00" "0080" "0800" "15" z (cat salt "6d")) (greet ver "00" "0080" "0800" "15" z (cat salt plug "00"))
+                         (greet ver "00" "0080" "0800" "1b" z (cat salt plug)) (greet ver "00" "0080" "0000" "00" z "4142434445464748494a4b4c")
+                         (greet ver "00" "ff7f" "0000" "15" z "00") (greet ver "00" "ff7f" "0000" "15" "000000000000000000" "")))
+         (cases 1 0 -9 (list good "0a")) (cases 3 0 -9 (list good)) (cases 8 0 -6 (list good)) (cases 9 1 -3 (list good "0a"))
+         (streams 11 0 (list (cat (pk 0 good) (pk 2 "00000002000000")) (cat (pk 0 good) (pk 1 "ff1504233238303030"))
+                          (cat (pk 0 good) (pk 2 "00000002000000") (pk 1 "00000002000000"))))
+         (streams 11 -3 (list (cat (pk 0 good) (pk 0 good)) (cat (pk 0 good) (pk 3 "00000002000000")) (cat (pk 0 good) (pk 0 "00000002000000"))
+                           (cat (pk 255 "00000002000000") (pk 0 good)) (cat (pk 0 good) (pk 1 "00000002000000") (pk 3 "00000002000000"))
+                                (cat (pk 0 good) (pk 2 "00000002000000") (pk 3 "fe00000200") (pk 2 "00000002000000"))))
+         (run (cat (pk 0 good) (pk 2 "00000002000000")) 15 16777215 9 99 (list 0 2 73 10 2 58 2 0)))))
+
+;; Responses continue, restart at 1 or wrap; commands always restart at 0.
+(def- sequences () -> bool
+  (let ((ok "00000002000000") (eof "fe00000200"))
+    (and (streams 3 0 (list "" (pk 0 ok) (pk 7 ok) (pk 255 ok) (cat (pk 7 ok) (pk 8 eof)) (cat (pk 7 ok) (pk 1 ok)) (cat (pk 255 ok) (pk 0 eof))
+                         (cat (pk 254 eof) (pk 255 eof) (pk 0 ok) (pk 1 ok) (pk 2 ok))))
+         (streams 3 -3 (list (cat (pk 7 ok) (pk 7 ok)) (cat (pk 7 ok) (pk 9 ok)) (cat (pk 7 ok) (pk 0 ok)) (cat (pk 255 ok) (pk 2 ok))
+                          (cat (pk 0 ok) (pk 2 ok)) (cat (pk 5 ok) (pk 6 ok) (pk 2 ok))))
+         (streams 0 0 (list (cat (pk 0 "0e") (pk 0 "0361") (pk 0 "01")))) (streams 0 -3 (list (cat (pk 0 "0e") (pk 1 "0e")))))))
+
+;; Chunk runs with a four-octet limit: exact multiples need an empty final chunk, ids wrap, fields span headers.
+(def- chunked () -> bool
+  (let ((four "0400000003616263") (more "0400000164656667"))
+    (and (run (cat four "00000001") 0 4 9 99 (list 0 2 12 3 1 4 1 0)) (run (cat four "0100000164") 4 4 9 99 (list 0 2 13 3 1 5 1 0))
+         (run (cat four more "0100000268" "010000000e") 0 4 9 99 (list 0 4 26 3 0 9 2 0))
+         (run (cat four more "00000002") 0 4 3 8 (list 0 3 20 3 2 8 1 0)) (run (cat four more "00000002") 0 4 2 8 (list -4 0 0 -1 -1 0 0 2))
+         (run (cat four more "00000002") 0 4 3 7 (list -5 0 0 -1 -1 0 0 2)) (run (cat four "0100000164") 0 4 9 4 (list -5 0 0 -1 -1 0 0 2))
+         (run four 0 4 9 99 (list -2 0 0 -1 -1 0 0 3)) (run (cat four "000000") 0 4 9 99 (list -2 0 0 -1 -1 0 0 3))
+         (run (cat four "00000000") 0 4 9 99 (list -3 0 0 -1 -1 0 0 2)) (run (cat four "00000002") 0 4 9 99 (list -3 0 0 -1 -1 0 0 2))
+         (run (cat four "0200000164") 0 4 9 99 (list -2 0 0 -1 -1 0 0 3)) (run "05000000036162636465" 0 4 9 99 (list -5 0 0 -1 -1 0 0 0))
+         (run (cat four "0500000164") 0 4 9 99 (list -5 0 0 -1 -1 0 0 2)) (run (cat four "0100000100") 0 4 9 99 (list -10 0 0 -1 -1 0 0 2))
+         (run "040000ff00fcfb0004000000000200000000000161" 3 4 9 99 (list -7 0 0 -1 -1 0 0 2))
+         (run "040000ff00fcfb00040000000002000001000001ff" 3 4 9 99 (list 0 3 21 0 1 9 1 0))
+         (run "040000fe00fcfb00040000ff00020000" 3 4 9 99 (list -2 0 0 -1 -1 0 0 3))
+         (run "0100000003010000016101000002620000000301000000" 0 1 9 99 (list -2 4 19 3 3 3 1 7))
+         (run "010000000e00000001010000000e00000001" 0 1 9 99 (list 0 4 18 14 1 1 2 0))
+         (slots (q/mysql-validate (wire "010000") 0 1 0 1 9 99) 0 (list -2 0 0 -1 -1 0 0 1))
+         (slots (q/mysql-validate (wire "010000") 0 3 0 1 9 99) 0 (list -2 0 0 -1 -1 0 0 1))
+         (run four 0 4 1 99 (list -4 0 0 -1 -1 0 0 2)))))
+
+;; Fill a record so that no two slots agree.
+(def- ramp ((m !i64-vec) (i i64)) -> !i64-vec (if (= i 8) m (ramp (i64-vec-set m i (+ 10 i)) (+ i 1))))
+
+;; Invalid arguments must clear stale committed metadata.
+(def- bad ((o i64) (e i64) (f i64) (c i64) (mp i64) (cap i64)) -> bool
+  (slots (q/mysql-validate-into (wire "010000000e") o e f c mp cap (i64-vec-make 8 17)) 0 (list -1 0 0 -1 -1 0 0 0)))
+
+;; Argument bounds, record shapes and header length coefficients.
+(def- limits () -> bool
+  (let ((m (ramp (i64-vec-make 8 0) 0)) (z (q/mysql-validate-into (wire "00") 0 1 0 9 1 1 (i64-vec-make 7 5))) (ping "010000000e"))
+    (and (= (q/mysql-meta-rc m) 10) (= (q/mysql-meta-packets m) 11) (= (q/mysql-meta-consumed m) 12) (= (q/mysql-meta-first-tag m) 13)
+         (= (q/mysql-meta-last-seq m) 14) (= (q/mysql-meta-max-payload m) 15) (= (q/mysql-meta-messages m) 16) (= (q/mysql-meta-error-flags m) 17)
+         (slots z 0 (list -1 5 5 5 5 5 5)) (= (q/mysql-meta-packets z) -1) (= (i64-vec-len (q/mysql-validate-into (wire "00") 0 1 0 9 1 1 (i64-vec-make 0 0))) 0)
+         (slots (q/mysql-meta-new) 0 (list 0 0 0 0 0 0 0 0)) (= (i64-vec-len (q/mysql-meta-new)) 8)
+         (slots (q/mysql-validate-into (wire ping) 0 5 0 9 1 1 (i64-vec-make 9 77)) 0 (list 0 1 5 14 0 1 1 0 77))
+         (bad -1 5 0 9 1 1) (bad 3 2 0 9 1 1) (bad 0 6 0 9 1 1) (bad 0 5 -1 9 1 1) (bad 0 5 32 9 1 1) (bad 0 5 0 0 1 1)
+         (bad 0 5 0 16777216 1 1) (bad 0 5 0 9 -1 1) (bad 0 5 0 9 1 -1)
+         (slots (q/mysql-validate (wire ping) 5 5 31 1 0 0) 0 (list 0 0 0 -1 -1 0 0 0)) (run "" 0 1 0 0 (list 0 0 0 -1 -1 0 0 0))
+         (run ping 0 16777215 1 1 (list 0 1 5 14 0 1 1 0)) (run ping 0 16777215 0 1 (list -4 0 0 -1 -1 0 0 0)) (run ping 0 16777215 1 0 (list -5 0 0 -1 -1 0 0 0))
+         (run (cat ping ping) 0 9 1 9 (list -4 1 5 14 0 1 1 4)) (run (cat ping (pk 0 "0361")) 0 9 2 1 (list -5 1 5 14 0 1 1 4))
+         (run (cat (pk 0 "0361") ping) 0 9 2 9 (list 0 2 11 3 0 2 2 0)) (run (cat ping (pk 0 "0361")) 0 9 9 9 (list 0 2 11 14 0 2 2 0))
+         (= (code (cat "000100" "00" "03" (rep "61" 255 "")) 0) 0) (= (code (cat "0101" "0000" "03" (rep "61" 256 "")) 0) 0)
+         (= (code (cat "0001" "0000" "03" (rep "61" 255 "")) 0) 0) (= (code (cat "010001000e") 0) -5)
+         (streams 0 -2 (list "01" "010000" "01000000" "020000000e" (cat ping "01"))) (streams 0 -7 (list "00000000" (cat ping "00000000"))))))
+
+;; Preserve all committed fields across every late failure, and stop at the first error.
+(def- rollback ((f i64) (suffix str) (want i64) (ctx i64) (mp i64) (cap i64)) -> bool
+  (run (cat (pk 1 "00000002000000") (pk 2 "fe00000200") suffix) f 16777215 mp cap (list want 2 20 0 2 7 2 ctx)))
+
+;; Every error class after two committed messages.
+(def- transactions () -> bool
+  (and (rollback 3 "" 0 0 9 99) (rollback 3 "0700000300" -2 5 9 99) (rollback 3 (pk 4 "fe00000200") -3 4 9 99) (rollback 3 (pk 3 "fe00000200") -4 4 2 99)
+       (rollback 3 (pk 3 "0000000200000061") -5 4 9 7) (rollback 3 (pk 3 "05") -6 4 9 99) (rollback 3 (cat (pk 3 "00") (pk 4 "fe00000200")) -7 4 9 99)
+       (rollback 3 (pk 3 "00fb0002000000") -8 4 9 99) (rollback 3 (pk 3 "0a") -3 4 9 99) (rollback 3 (pk 3 "ff1504243238303030") -10 4 9 99)
+       (rollback 3 "ffffff03" -5 6 9 99) (rollback 3 "ffffff0300" -2 7 9 16777215)))
+
+;; Compare octets, not vector identity.
+(def- equal-from ((a &u8-vec) (b &u8-vec) (i i64)) -> bool
+  (or (>= i (u8-vec-len b)) (and (= (u8-vec-ref a i) (u8-vec-ref b i)) (equal-from a b (+ i 1)))))
+
+;; Exact image against a hexadecimal literal.
+(def- same ((a &u8-vec) (s str)) -> bool
+  (let ((b (wire s))) (and (= (u8-vec-len a) (u8-vec-len b)) (equal-from a b 0))))
+
+;; A wide output shows both the frame and the octets around it.
+(def- page ((n i64)) -> !u8-vec (u8-vec-make n 170))
+
+;; Integer images decode to the same value and fail closed.
+(def- widths ((vs (list i64))) -> bool
+  (or (null vs) (let ((b (q/mysql-encode-lenenc (car vs))))
+                  (and (= (q/mysql-lenenc-size (car vs)) (u8-vec-len b)) (= (q/mysql-decode-lenenc b 0 (u8-vec-len b) t) (car vs)) (widths (cdr vs))))))
+
+;; Client images, spans, sizes and refused inputs.
+(def- requests () -> bool
+  (let ((b (wire "0073656c6563742031ff")) (none (wire "")))
+    (and (widths (list 0 1 250 251 252 65535 65536 65537 16777215 16777216 4294967296 1152921504606846975))
+         (same (q/mysql-encode-lenenc 250) "fa") (same (q/mysql-encode-lenenc 251) "fcfb00") (same (q/mysql-encode-lenenc 66051) "fd030201")
+         (same (q/mysql-encode-lenenc 72623859790382856) "fe0807060504030201") (same (q/mysql-encode-lenenc -1) "") (= (q/mysql-lenenc-size -1) -1)
+         (same (q/mysql-encode-lenenc-into (page 5) 1 65535) "aafcffffaa") (same (q/mysql-encode-lenenc-into (page 3) 1 65535) "aaaaaa")
+         (same (q/mysql-encode-lenenc-into (page 5) -1 65535) "aaaaaaaaaa") (same (q/mysql-encode-lenenc-into (page 3) 3 1) "aaaaaa") (same (q/mysql-encode-lenenc-into (page 3) 4 1) "aaaaaa")
+         (same (q/mysql-encode-lenenc-into (page 2) 0 -1) "aaaa") (same (q/mysql-encode-lenenc-into (page 3) 2 7) "aaaa07")
+         (same (q/mysql-encode-packet 7 b 8 2) "0200000731ff") (same (q/mysql-encode-packet 255 b 10 0) "000000ff") (same (q/mysql-encode-packet 256 b 0 1) "")
+         (same (q/mysql-encode-packet -1 b 0 1) "") (same (q/mysql-encode-packet 0 b 0 11) "") (same (q/mysql-encode-packet 0 b 9 2) "") (same (q/mysql-encode-packet 0 b -1 1) "")
+         (same (q/mysql-encode-packet 0 b 0 -1) "") (same (q/mysql-encode-packet 0 b 11 0) "") (same (q/mysql-encode-packet-into (page 7) 1 3 b 0 2) "aa020000030073")
+         (same (q/mysql-encode-packet-into (page 6) 1 3 b 0 2) "aaaaaaaaaaaa") (same (q/mysql-encode-packet-into (page 6) 0 3 b 9 2) "aaaaaaaaaaaa")
+         (= (q/mysql-packet-size 0 16777214) 16777218) (= (q/mysql-packet-size 0 16777215) -1) (= (q/mysql-packet-size 0 -1) -1) (= (q/mysql-packet-size 256 0) -1) (= (q/mysql-packet-size -1 0) -1)
+         (= (q/mysql-packet-size 255 0) 4) (same (q/mysql-encode-com-query b 1 8) "090000000373656c6563742031") (same (q/mysql-encode-com-query b 9 1) "0200000003ff")
+         (same (q/mysql-encode-com-query b 0 2) "") (same (q/mysql-encode-com-query b 1 0) "") (same (q/mysql-encode-com-query b 9 2) "") (same (q/mysql-encode-com-query none 0 0) "")
+         (= (q/mysql-com-query-size b 1 8) 13) (= (q/mysql-com-query-size b 0 1) -1) (= (code "0200000003ff" 0) 0)
+         (same (q/mysql-encode-com-query-into (page 7) 1 b 1 1) "aa020000000373") (same (q/mysql-encode-com-query-into (page 6) 1 b 1 1) "aaaaaaaaaaaa")
+         (same (q/mysql-encode-com-ping-into (page 7) 1) "aa010000000eaa") (same (q/mysql-encode-com-quit-into (page 7) 1) "aa0100000001aa")
+         (same (q/mysql-encode-com-ping-into (page 5) 1) "aaaaaaaaaa") (same (q/mysql-encode-com-quit-into (page 5) 1) "aaaaaaaaaa") (same (q/mysql-encode-com-ping-into (page 5) 0) "010000000e")
+         (same (q/mysql-encode-com-stmt-close-into (page 11) 1 67305985) "aa050000001901020304aa") (same (q/mysql-encode-com-stmt-close-into (page 9) 0 4294967295) "0500000019ffffffff")
+         (same (q/mysql-encode-com-stmt-close-into (page 9) 0 4294967296) "aaaaaaaaaaaaaaaaaa") (same (q/mysql-encode-com-stmt-close-into (page 9) 0 -1) "aaaaaaaaaaaaaaaaaa")
+         (= (q/mysql-com-stmt-close-size 0) 9) (= (q/mysql-com-stmt-close-size -1) -1) (same (q/mysql-encode-com-stmt-close-into (page 8) 0 1) "aaaaaaaaaaaaaaaa"))))
+
+;; Server images, boundary fields and refused inputs.
+(def- responses () -> bool
+  (let ((none (wire "")) (hi (wire "6869")) (st (wire "3432533032")) (msg (wire "6e6f")) (salt (wire "4142434445464748494a4b4c4d4e4f5051525354")) (ver (wire "382e30")) (plug (wire "6d79")))
+    (and (same (q/mysql-encode-ok-into (page 17) 1 1 251 1 2 3 hi) "aa0b00000100fcfb0001020003006869aa") (same (q/mysql-encode-ok-into (page 11) 0 255 0 0 65535 65535 none) "070000ff000000ffffffff")
+         (= (q/mysql-ok-size 1 251 65536 2 3 hi) 18) (= (q/mysql-ok-size 1 -1 0 0 0 none) -1) (= (q/mysql-ok-size 1 0 -1 0 0 none) -1) (= (q/mysql-ok-size 1 0 0 65536 0 none) -1)
+         (= (q/mysql-ok-size 1 0 0 0 65536 none) -1) (= (q/mysql-ok-size 1 0 0 -1 0 none) -1) (= (q/mysql-ok-size 1 0 0 0 -1 none) -1) (= (q/mysql-ok-size 256 0 0 0 0 none) -1)
+         (same (q/mysql-encode-ok-into (page 10) 0 1 0 0 0 0 none) "aaaaaaaaaaaaaaaaaaaa")
+         (same (q/mysql-encode-err-into (page 17) 1 2 1146 st msg) "aa0b000002ff7a042334325330326e6faa") (same (q/mysql-encode-err-into (page 13) 0 2 65535 st none) "09000002ffffff233432533032")
+         (= (q/mysql-err-size 1 65536 st msg) -1) (= (q/mysql-err-size 1 -1 st msg) -1) (= (q/mysql-err-size 1 1 hi msg) -1) (= (q/mysql-err-size 1 1 (wire "343253303261") msg) -1)
+         (= (q/mysql-err-size 1 1 (wire "3432533061") msg) -1) (= (q/mysql-err-size 1 1 (wire "6132533032") msg) -1) (= (q/mysql-err-size 1 1 (wire "3461533032") msg) -1)
+         (= (q/mysql-err-size 1 1 (wire "3432613032") msg) -1) (= (q/mysql-err-size 1 1 (wire "3432536132") msg) -1) (= (q/mysql-err-size 1 1 st (wire "610062")) -1) (= (q/mysql-err-size 256 1 st msg) -1)
+         (= (q/mysql-err-size 1 1 st msg) 15) (same (q/mysql-encode-err-into (page 12) 0 2 1 st none) "aaaaaaaaaaaaaaaaaaaaaaaa")
+         (same (q/mysql-encode-eof-into (page 11) 1 3 1 2) "aa05000003fe01000200aa") (same (q/mysql-encode-eof-into (page 9) 0 3 65535 65535) "05000003feffffffff") (= (q/mysql-eof-size 1 65536 0) -1)
+         (= (q/mysql-eof-size 1 0 65536) -1) (= (q/mysql-eof-size 1 -1 0) -1) (= (q/mysql-eof-size 1 0 -1) -1) (= (q/mysql-eof-size 256 0 0) -1) (= (q/mysql-eof-size 0 0 0) 9) (same (q/mysql-encode-eof-into (page 8) 0 3 1 2) "aaaaaaaaaaaaaaaa")
+         (same (q/mysql-encode-handshake-v10-into (page 58) 1 ver 67305985 salt 2148106752 45 2 plug)
+           "aa340000000a382e30000102030441424344454647480000822d020009801500000000000000000000494a4b4c4d4e4f5051525354006d7900aa")
+         (= (code (cat "340000000a382e30000102030441424344454647480000822d020009801500000000000000000000494a4b4c4d4e4f505152535400" "6d7900") 13) 0)
+         (= (q/mysql-handshake-v10-size ver 4294967295 salt 4294967295 255 65535 plug) 56) (= (q/mysql-handshake-v10-size none 0 salt 557056 0 0 none) 51)
+         (= (q/mysql-handshake-v10-size ver 4294967296 salt 557056 0 0 plug) -1) (= (q/mysql-handshake-v10-size ver -1 salt 557056 0 0 plug) -1) (= (q/mysql-handshake-v10-size ver 0 hi 557056 0 0 plug) -1)
+         (= (q/mysql-handshake-v10-size ver 0 salt 4295524352 0 0 plug) -1) (= (q/mysql-handshake-v10-size ver 0 salt 32768 0 0 plug) -1) (= (q/mysql-handshake-v10-size ver 0 salt 524288 0 0 plug) -1)
+         (= (q/mysql-handshake-v10-size ver 0 salt 557056 256 0 plug) -1) (= (q/mysql-handshake-v10-size ver 0 salt 557056 -1 0 plug) -1) (= (q/mysql-handshake-v10-size ver 0 salt 557056 0 65536 plug) -1)
+         (= (q/mysql-handshake-v10-size (wire "3800") 0 salt 557056 0 0 plug) -1) (= (q/mysql-handshake-v10-size ver 0 salt 557056 0 0 (wire "7f")) -1) (= (q/mysql-handshake-v10-size (wire "1f") 0 salt 557056 0 0 plug) -1)
+         (same (q/mysql-encode-handshake-v10-into (page 50) 0 none 0 salt 557056 0 0 none) (rep "aa" 50 "")))))
+
+;; Every buffer encoder writes into the same output, laid out as one client stream and one server stream.
+(def- client ((b !u8-vec) (src &u8-vec) (n i64)) -> !u8-vec
+  (let* (((a !u8-vec) (q/mysql-encode-com-query-into b 0 src 0 3)) ((c !u8-vec) (q/mysql-encode-com-stmt-close-into (q/mysql-encode-com-ping-into a 8) 13 n))
+         ((d !u8-vec) (q/mysql-encode-packet-into c 22 0 src 3 1)))
+    (q/mysql-encode-com-quit-into (q/mysql-encode-lenenc-into d 31 n) 27)))
+
+;; Greeting, OK, EOF and ERR.
+(def- server ((b !u8-vec) (src &u8-vec) (salt &u8-vec) (state &u8-vec) (n i64)) -> !u8-vec
+  (let* (((a !u8-vec) (q/mysql-encode-handshake-v10-into b 0 salt n salt 557056 45 2 salt)) ((c !u8-vec) (q/mysql-encode-ok-into a 91 2 n 1152921504606846975 2 0 src)))
+    (q/mysql-encode-err-into (q/mysql-encode-eof-into c (+ 113 (q/mysql-lenenc-size n)) 3 0 2) (+ 122 (q/mysql-lenenc-size n)) 4 1064 state src)))
+
+;; Steady-state probe: both directions commit, a budget cut rolls back, and nothing is allocated per round.
+(def- spin ((b !u8-vec) (src &u8-vec) (salt &u8-vec) (state &u8-vec) (n i64) (m !i64-vec)) -> i64
+  (if (<= n 0) (q/mysql-meta-messages m)
+    (let* (((a !u8-vec) (client b src n)) ((z !i64-vec) (q/mysql-validate-into a 0 27 4 16777215 9 99 m)) (one (q/mysql-meta-messages z))
+           ((d !u8-vec) (server a src salt state n)) ((y !i64-vec) (q/mysql-validate-into d 0 (+ 139 (q/mysql-lenenc-size n)) 15 16777215 9 99 z))
+           (two (q/mysql-meta-messages y)) (rc (q/mysql-meta-rc y)) ((w !i64-vec) (q/mysql-validate-into d 0 91 15 16777215 9 9 y)))
+      (if (and (= one 4) (= two 4) (= rc 0)) (spin d src salt state (- n 1) w) -1))))
+
+;; Compare --gc-stats at two equal-width iteration counts.
+(def gc-probe ((n i64)) -> i64
+  (spin (u8-vec-make 160 1) (wire "c3a9610e") (wire "4142434445464748494a4b4c4d4e4f5051525354") (wire "3432303030") n (q/mysql-meta-new)))
+
+;; Mutants must produce an explicit failed assertion, not a process or compiler failure.
+(def main () -> str
+  (cond ((not (integers)) "MYSQL_ASSERT integers") ((not (commands)) "MYSQL_ASSERT commands") ((not (unicode)) "MYSQL_ASSERT unicode")
+        ((not (oks)) "MYSQL_ASSERT oks") ((not (errs)) "MYSQL_ASSERT errs") ((not (greetings)) "MYSQL_ASSERT greetings")
+        ((not (sequences)) "MYSQL_ASSERT sequences") ((not (chunked)) "MYSQL_ASSERT chunked") ((not (limits)) "MYSQL_ASSERT limits")
+        ((not (transactions)) "MYSQL_ASSERT transactions") ((not (requests)) "MYSQL_ASSERT requests") ((not (responses)) "MYSQL_ASSERT responses")
+        ((not (= (gc-probe 100) 0)) "MYSQL_ASSERT reuse") (t "MYSQL_CHECKED_OK ALL_TESTS_PASSED")))

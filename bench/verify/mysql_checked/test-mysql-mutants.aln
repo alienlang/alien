@@ -1,0 +1,1288 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir bench/verify
+;;; Checked MySQL: generated chunk runs, prefix replay and real production substitutions.
+;;; The full proof is the positive control. Each negative check isolates the exact
+;;; pinned declaration to prevent cascade errors, preserving source line numbers.
+(import devtools.mod_path :as mp)
+(import sh :as sh)
+(import str :as s)
+(import verify_mutants :as vm)
+(import mysql_checked :as q)
+
+;; Advance a reproducible 32-bit xorshift state.
+(def- step ((x i64)) -> i64
+  (let* ((a (fxxor x (fxand (fxshl x 13) 4294967295))) (b (fxxor a (fxshr a 17))))
+    (fxxor b (fxand (fxshl b 5) 4294967295))))
+
+;; Draw field `k` below `m` from its own whitened stream, so no two fields share state bits.
+(def- draw ((x i64) (k i64) (m i64)) -> i64
+  (mod (fxshr (step (step (+ 1 (fxand (+ (* k 40503) (fxxor x (* k 2654435))) 4294967295)))) 7) m))
+
+;; Payload octets are unconstrained, except that `low` keeps text free of NUL and of high octets.
+(def- noise ((b !u8-vec) (p i64) (n i64) (x i64) (low bool)) -> !u8-vec
+  (if (<= n 0) b (noise (u8-vec-set b p (if low (+ 1 (mod x 127)) (fxand (fxshr x 9) 255))) (+ p 1) (- n 1) (step x) low)))
+
+;; Independent little-endian writer.
+(def- word ((b !u8-vec) (p i64) (v i64) (k i64)) -> !u8-vec
+  (if (<= k 0) b (word (u8-vec-set b p (fxand v 255)) (+ p 1) (fxshr v 8) (- k 1))))
+
+;; Integer in a chosen width, shortest or not.
+(def- integer ((b !u8-vec) (p i64) (v i64) (w i64)) -> !u8-vec
+  (case w (1 (u8-vec-set b p v)) (3 (word (u8-vec-set b p 252) (+ p 1) v 2)) (4 (word (u8-vec-set b p 253) (+ p 1) v 3))
+    (else (word (u8-vec-set b p 254) (+ p 1) v 8))))
+
+;; A value that needs exactly width class `k`: 1, 3, 4 or 9 octets.
+(def- value ((k i64) (x i64)) -> i64
+  (case k (0 (mod x 251)) (1 (+ 251 (mod x 65285))) (2 (+ 65536 (mod x 16711680))) (else (+ 16777216 (* x 268435455)))))
+
+;; Octets of width class `k`.
+(def- octets ((k i64)) -> i64 (case k (0 1) (1 3) (2 4) (else 9)))
+
+;; Split a payload into chunks of `c`. Chunk `bad` gets a wrong sequence id.
+(def- run ((b !u8-vec) (p i64) (pay &u8-vec) (i i64) (n i64) (c i64) (seq i64) (bad i64)) -> !u8-vec
+  (let* ((k (if (< (- n i) c) (- n i) c)) ((a !u8-vec) (word b p k 3))
+         ((d !u8-vec) (u8-vec-set a (+ p 3) (if (= bad 0) (mod (+ seq 7) 256) (mod seq 256))))
+         ((z !u8-vec) (chunk d (+ p 4) pay i k)))
+    (if (= k c) (run z (+ (+ p 4) k) pay (+ i k) n c (+ seq 1) (- bad 1)) z)))
+
+;; Copy one chunk body.
+(def- chunk ((b !u8-vec) (p i64) (pay &u8-vec) (i i64) (k i64)) -> !u8-vec
+  (if (<= k 0) b (chunk (u8-vec-set b p (u8-vec-ref pay i)) (+ p 1) pay (+ i 1) (- k 1))))
+
+;; Compare a frame in place with an encoder image written at the same offset.
+(def- image? ((a &u8-vec) (b &u8-vec) (i i64) (e i64)) -> bool
+  (or (>= i e) (and (= (u8-vec-ref a i) (u8-vec-ref b i)) (image? a b (+ i 1) e))))
+
+;; Compare all eight slots with an independently computed record.
+(def- expect? ((m &i64-vec) (rc i64) (k i64) (used i64) (first i64) (seq i64) (big i64) (msgs i64) (ctx i64)) -> bool
+  (and (= (q/mysql-meta-rc m) rc) (= (q/mysql-meta-packets m) k) (= (q/mysql-meta-consumed m) used) (= (q/mysql-meta-first-tag m) first)
+       (= (q/mysql-meta-last-seq m) seq) (= (q/mysql-meta-max-payload m) big) (= (q/mysql-meta-messages m) msgs) (= (q/mysql-meta-error-flags m) ctx)))
+
+;; A committed first message, then one generated message in one of twelve modes: valid (0 to 3), wrong first id (4),
+;; wrong continuation id (5), truncated (6), payload budget (7), packet budget (8), content (9), tag (10), overlong (11).
+(def- structured ((left i64) (x i64) (b !u8-vec) (pay !u8-vec) (page !u8-vec) (m !i64-vec)) -> i64
+  (if (<= left 0)
+    0
+    (let* ((o (draw x 1 8))
+           (server (= (draw x 2 2) 1))
+           (strict (= (draw x 3 2) 1))
+           (mode (draw x 4 12))
+           (s0 (draw x 5 256))
+           (c (case (draw x 6 4) (0 6) (1 7) (2 16) (else 16777215)))
+           (extra (draw x 7 20))
+           (k1 (draw x 8 4))
+           (k2 (draw x 9 4))
+           (v1 (value k1 (draw x 10 4294967296)))
+           (v2 (value k2 (draw x 11 4294967296)))
+           (k3 (if (and (= mode 11) (< k1 3)) (+ k1 1) k1))
+           (w1 (octets k3))
+           (w2 (octets k2))
+           (status (draw x 12 65536))
+           (warnings (draw x 13 65536))
+           (n (if server (+ (+ 5 extra) (+ w1 w2)) (+ 2 extra)))
+           (hole (+ 1 (draw x 14 (- n 1))))
+           ((p1 !u8-vec) (noise pay 0 n (step x) (not server)))
+           ((p2 !u8-vec) (if server (word (word (integer (integer (u8-vec-set p1 0 (if (= mode 10) 1 0)) 1 v1 w1) (+ 1 w1) v2 w2) (+ (+ 1 w1) w2) status 2) (+ (+ 3 w1) w2) warnings 2)
+                           (u8-vec-set (u8-vec-set p1 hole (if (= mode 9) 0 65)) 0 (if (= mode 10) 5 3))))
+           (head (if server 9 5))
+           (big (if server 5 1))
+           (first (if server 254 14))
+           (seq1 (if server s0 0))
+           (parts (+ 1 (/ n c)))
+           (follow (if (= (draw x 15 2) 1) 1 (mod (+ s0 1) 256)))
+           (wrong (if (= (mod (+ s0 3) 256) 1) (mod (+ s0 4) 256) (mod (+ s0 3) 256)))
+           (seq2
+             (cond
+               ((= mode 4) (if server wrong (+ 1 (draw x 16 255))))
+               (server follow)
+               (t 0)))
+           ((a !u8-vec) (word (word b o (if server 5 1) 3) (+ o 3) (if server (+ s0 65024) 3584) 2))
+           ((d !u8-vec) (if server (word a (+ o 5) (+ warnings (* 65536 status)) 4) a))
+           ((z !u8-vec) (run d (+ o head) p2 0 n c seq2 (if (and (= mode 5) (> parts 1)) (+ 1 (draw x 17 (- parts 1))) -1)))
+           (end (+ (+ (+ o head) n) (* 4 parts)))
+           (cap (if (= mode 7) (if (> (- n 1) big) (- n 1) big) 99))
+           (rc (case mode (4 -3) (5 (if (> parts 1) -3 0)) (6 -2) (7 (if (> n cap) -5 0)) (8 -4) (9 (if server 0 -10)) (10 -6) (11 (if (and server strict (< k1 3)) -8 0)) (else 0)))
+           (flags (+ (if server 3 0) (if strict 4 0)))
+           ((r !i64-vec) (q/mysql-validate-into z o (if (= mode 6) (- end 1) end) flags c (if (= mode 8) parts 99) cap m))
+           (whole (and (= parts 1) (= rc 0) (not (= mode 11))))
+           ((g !u8-vec) (if whole (if server (q/mysql-encode-ok-into page (+ o head) seq2 v1 v2 status warnings (u8-vec-make 0 0))
+                                    (q/mysql-encode-com-query-into page (+ o head) p2 1 (- n 1))) page))
+           (ctx (+ (+ (if (= rc -2) 1 0) (if (and (>= n c) (not (and (= mode 8) (= parts 1)))) 2 0)) 4)))
+      (if (and (if (= rc 0) (expect? r 0 (+ 1 parts) (- end o) first (mod (+ seq2 (- parts 1)) 256) (if (> n big) n big) 2 0)
+                 (expect? r rc 1 head first seq1 big 1 ctx))
+               (or (not whole) (and server (> extra 0)) (image? z g (+ o head) end)))
+        (structured (- left 1) (step x) z p2 g r) x))))
+
+;; Compare every committed field after replaying exactly the reported raw prefix.
+(def- replay? ((a &i64-vec) (z &i64-vec) (i i64)) -> bool
+  (or (= i 7) (and (= (i64-vec-ref a i) (i64-vec-ref z i)) (replay? a z (+ i 1)))))
+
+;; Random octets behind plausible short headers, with independent offsets, lengths, chunk sizes and flags.
+(def- raw ((left i64) (x i64) (b !u8-vec)) -> i64
+  (if (<= left 0) 0
+    (let* ((n (draw x 1 100)) (o (draw x 2 16)) (f (draw x 3 32)) (c (+ 1 (draw x 4 9))) ((a !u8-vec) (noise b o n (step x) nil))
+           ((d !u8-vec) (if (= (draw x 5 4) 0) a (word a o (+ (draw x 6 9) (* 16777216 (draw x 7 2))) 4)))
+           ((h !u8-vec) (if (= (draw x 8 3) 0) d (u8-vec-set d (+ o 4) (case (draw x 9 8) (0 1) (1 3) (2 14) (3 25) (4 0) (5 255) (6 254) (else 10)))))
+           (m (q/mysql-validate h o (+ o n) f c 15 40)) (rc (q/mysql-meta-rc m)) (k (q/mysql-meta-consumed m)))
+      (if (and (>= rc -10) (<= rc 0) (>= k 0) (if (= rc 0) (= k n) (< k n)) (<= (q/mysql-meta-messages m) (q/mysql-meta-packets m)) (<= (q/mysql-meta-packets m) 15)
+               (<= (q/mysql-meta-max-payload m) 40)
+               (let ((z (q/mysql-validate h o (+ o k) f c 15 40))) (and (= (q/mysql-meta-rc z) 0) (replay? m z 1))))
+        (raw (- left 1) (step (step x)) h) x))))
+
+;; Return a reproducible first failing PRNG state.
+(def- fuzz () -> bool !io
+  (let ((x (structured 500000 314159265 (u8-vec-make 160 0) (u8-vec-make 64 0) (u8-vec-make 160 0) (q/mysql-meta-new)))
+        (y (raw 10000 271828183 (u8-vec-make 144 0))))
+    (if (and (= x 0) (= y 0)) (progn (print "[PASS] 500000 structured + 10000 raw; 0 violations") t)
+      (progn (print-err (cat "[FAIL] MySQL fuzz states: " (str x) " / " (str y))) nil))))
+
+;; Case-insensitive process, compiler, resource and placeholder exclusions.
+(def- exclusions () -> (list str)
+  (list "unknown module" "unknown identifier" "unknownidentifier" "unknown constant" "no such file"
+        "maxheartbeats" "heartbeat" "deterministic timeout" "timeout" "timed out" "deep recursion"
+        "maxrecdepth" "maximum recursion" "excessive memory" "not enough memory" "memory exhausted"
+        "cannot allocate memory" "memory limit exceeded" "out of memory" "std::bad_alloc" "stack overflow"
+        "interrupted" "aborting" "aborted" "segmentation fault" "segfault" "killed" "maximum number of steps"
+        "no space left on device" "bus error" "sigkill" "internal panic" "illegal instruction" "permission denied"
+        "too many open files" "disk quota exceeded" "terminated" "sorry" "oom" "warning:" "warning(" "linter."
+        "sigsegv" "sigbus" "sigabrt" "sigxcpu" "sigterm" "sigill" "core dumped" "stack exhausted"
+        "resource temporarily unavailable" "failed to create thread"
+        "stack space exceeded" "llvm error:" "panic at" "uncaught exception:"))
+
+;; Scan the whole stream, not merely the line that would earn credit.
+(def- clean? ((s0 str) (xs (list str))) -> bool
+  (or (null xs) (and (not (s/contains s0 (car xs))) (clean? s0 (cdr xs)))))
+
+;; Decimal diagnostic coordinates are nonempty, unsigned and bounded before conversion.
+(def- number-end ((ln str) (i i64)) -> i64
+  (if (and (< i (len ln)) (>= (byte ln i) 48) (<= (byte ln i) 57)) (number-end ln (+ i 1)) i))
+
+;; Accept only a fully closed nonempty dotted Lean diagnostic name.
+(def- name-end ((ln str) (i i64) (seen bool)) -> i64
+  (if (>= i (len ln)) -1
+    (let ((c (byte ln i)))
+      (cond ((and seen (string-eq-at ln i "): ")) (+ i 3))
+            ((and seen (= c 46)) (name-end ln (+ i 1) nil))
+            ((or (and (>= c 65) (<= c 90)) (and (>= c 97) (<= c 122)) (= c 95)
+                 (and seen (>= c 48) (<= c 57))) (name-end ln (+ i 1) t)) (t -1)))))
+
+;; Failures of a quantified proof script, beyond those of a closed decision.
+(def- script-failure? ((ln str) (i i64)) -> bool
+  (or (string-eq-at ln i "Tactic `rewrite` failed: Did not find an occurrence of the pattern")
+      (string-eq-at ln i "Tactic `rfl` failed: The left-hand side") (string-eq-at ln i "`grind` failed")
+      (string-eq-at ln i "omega could not prove the goal:") (string-eq-at ln i "`simp` made no progress") (string-eq-at ln i "Application type mismatch: The argument")
+      (string-eq-at ln i "Tactic `apply` failed: could not unify the conclusion of")))
+
+;; Only a proof failure, never a parser, name-resolution or elaborator setup error.
+(def- header? ((ln str) (pfx str) (lo i64) (hi i64) (quantified bool)) -> bool
+  (and (s/starts-with ln pfx)
+       (let* ((i (len pfx)) (j (number-end ln i)) (k (number-end ln (+ j 1)))
+              (msg (cond ((string-eq-at ln k ": error: ") (+ k 9))
+                         ((string-eq-at ln k ": error(") (name-end ln (+ k 8) nil)) (t -1))))
+         (and (> j i) (<= (- j i) 8) (< j (len ln)) (= (byte ln j) 58) (> k (+ j 1))
+              (>= (int (sub ln i j)) lo) (<= (int (sub ln i j)) hi) (> msg 0)
+              (or (string-eq-at ln msg "Tactic `decide` proved that the proposition")
+                  (string-eq-at ln msg "Tactic `decide` failed to reduce")
+                  (string-eq-at ln msg "unsolved goals") (string-eq-at ln msg "Type mismatch")
+                  (and quantified (script-failure? ln msg)))
+              (< (string-find ln ": error" msg) 0)))))
+
+;; An off-target diagnostic in either order invalidates the whole run.
+(def- hits? ((lines (list str)) (pfx str) (lo i64) (hi i64) (quantified bool) (hit bool)) -> bool
+  (if (null lines) hit
+    (let ((ln (car lines)))
+      (cond ((header? ln pfx lo hi quantified) (hits? (cdr lines) pfx lo hi quantified t))
+            ((or (s/starts-with ln pfx) (s/contains ln "error:") (s/contains ln "error(")
+                 (s/contains ln ": error") (s/contains ln ": info:")) nil)
+            (t (hits? (cdr lines) pfx lo hi quantified hit))))))
+
+;; Require exactly one diagnostic channel and ordinary Lean proof rejection status.
+(def- pinned-kill? ((rc i64) (out str) (err str) (pfx str) (lo i64) (hi i64) (quantified bool)) -> bool
+  (and (= rc 1) (> lo 0) (>= hi lo) (or (= (len err) 0) (= (len out) 0))
+       (let ((s0 (if (= (len out) 0) err out)))
+         (and (clean? (bytes-ascii-downcase s0) (exclusions)) (hits? (s/split-lines s0) pfx lo hi quantified nil)))))
+
+;; Closed decisions admit only the four closed failure kinds.
+(def- direct-kill? ((rc i64) (out str) (err str) (pfx str) (lo i64) (hi i64)) -> bool
+  (pinned-kill? rc out err pfx lo hi nil))
+
+;; Require exit 0, a printed MySQL test assertion, no full-pass banner, and clean stdout/stderr.
+(def- runtime-kill? ((rc i64) (out str) (err str)) -> bool
+  (and (= rc 0) (s/contains out "MYSQL_ASSERT ") (not (s/contains out "ALL_TESTS_PASSED"))
+       (clean? (bytes-ascii-downcase (cat out "\n" err)) (exclusions))))
+
+;; Require exit 0, empty stderr, clean output, and one standard-axiom-only report for the negated claim.
+(def- refute-ok? ((target str) (rc i64) (out str) (err str)) -> bool
+  (let ((full (cat "MysqlCheckedProof." target)))
+    (and (= rc 0) (= (len err) 0)
+         (clean? (bytes-ascii-downcase (cat out "\n" err)) (exclusions))
+         (vm/check-refute-axioms-ok? out (list full))
+         (bind ((ok bool) (tbl (map str (list str)))) (vm/parse-axioms-output out)
+           (and ok (= (length (map-keys tbl)) 1))))))
+
+;; Reject every crash or exclusion marker in stdout or stderr on a Phase 0 runtime kill.
+(def- runtime-rejects? ((xs (list str))) -> bool
+  (or (null xs)
+      (let ((m (car xs)))
+        (and (not (runtime-kill? 0 (cat "MYSQL_ASSERT framing\n" m "\n") ""))
+             (not (runtime-kill? 0 "MYSQL_ASSERT framing\n" m))
+             (not (runtime-kill? 0 (cat m "\nMYSQL_ASSERT framing\n") ""))
+             (runtime-rejects? (cdr xs))))))
+
+;; Compiled self-controls for Phase 0 runtime assertion classification.
+(def- runtime-controls? () -> bool
+  (and (runtime-kill? 0 "MYSQL_ASSERT framing\n" "")
+       (not (runtime-kill? 1 "MYSQL_ASSERT framing\n" ""))
+       (not (runtime-kill? 0 "framing\n" ""))
+       (not (runtime-kill? 0 "MYSQL_ASSERT framing\nMYSQL_CHECKED_OK ALL_TESTS_PASSED\n" ""))
+       (runtime-rejects? (list "SIGTERM" "SIGILL" "core dumped" "stack exhausted"))
+       (runtime-rejects? (crash-markers))))
+
+;; Compiled self-controls for Phase 4 refutation axiom auditing.
+(def- refute-controls? () -> bool
+  (let ((clean-none "'MysqlCheckedProof.t' does not depend on any axioms\n")
+        (clean-std "'MysqlCheckedProof.t' depends on axioms: [propext, Classical.choice, Quot.sound]\n"))
+    (and (refute-ok? "t" 0 clean-none "")
+         (refute-ok? "t" 0 clean-std "")
+         (not (refute-ok? "t" 1 clean-none ""))
+         (not (refute-ok? "t" 0 clean-none "stderr noise"))
+         (not (refute-ok? "t" 0 "" ""))
+         (not (refute-ok? "t" 0 "ok\n" ""))
+         (not (refute-ok? "t" 0 "'t' does not depend on any axioms\n" ""))
+         (not (refute-ok? "t" 0 "'MysqlCheckedProof.u' does not depend on any axioms\n" ""))
+         (not (refute-ok? "t" 0 (cat clean-none "'MysqlCheckedProof.u' does not depend on any axioms\n") ""))
+         (not (refute-ok? "t" 0 "'MysqlCheckedProof.t' depends on axioms: [propext, Lean.ofReduceBool]\n" ""))
+         (not (refute-ok? "t" 0 "'MysqlCheckedProof.t' depends on axioms: [Lean.trustCompiler]\n" ""))
+         (not (refute-ok? "t" 0 "'MysqlCheckedProof.t' depends on axioms: [propext, sorryAx]\n" ""))
+         (not (refute-ok? "t" 0 "'MysqlCheckedProof.t' depends on axioms: [auditBad]\n" ""))
+         (not (refute-ok? "t" 0 (cat clean-none "SIGTERM\n") "")))))
+
+;; Crash and resource markers as printed, independent of the exclusion list they must hit.
+(def- crash-markers () -> (list str)
+  (list "SIGSEGV" "SIGBUS" "SIGABRT" "SIGXCPU" "SIGKILL" "SIGTERM" "SIGILL" "core dumped" "stack exhausted"
+        "Resource temporarily unavailable" "failed to create thread"
+        "stack space exceeded" "Stack overflow detected. Aborting." "LLVM ERROR: out of memory" "LLVM ERROR: x" "PANIC at Lean.f"
+        "INTERNAL PANIC: x" "uncaught exception: x" "Segmentation fault" "Bus error" "Killed" "std::bad_alloc"
+        "(deterministic) timeout" "maximum recursion depth has been reached"))
+
+;; Exercise every marker after and before a real-looking hit, in either channel and any letter case.
+(def- rejects? ((xs (list str)) (hit str) (pfx str)) -> bool
+  (or (null xs)
+      (and (direct-kill? 1 hit "" pfx 5 5) (direct-kill? 1 "" hit pfx 5 5)
+           (not (direct-kill? 1 hit (car xs) pfx 5 5))
+           (not (direct-kill? 1 (cat hit (car xs)) "" pfx 5 5))
+           (not (direct-kill? 1 "" (cat hit (car xs)) pfx 5 5))
+           (not (direct-kill? 1 (cat hit (bytes-ascii-downcase (car xs))) "" pfx 5 5))
+           (not (direct-kill? 1 "" (cat (car xs) "\n" hit) pfx 5 5)) (rejects? (cdr xs) hit pfx))))
+
+;; Compiled controls run even in fuzz-only mode.
+(def- controls? () -> bool
+  (let ((hit "P:5:1: error: unsolved goals\n"))
+    (and (direct-kill? 1 hit "" "P:" 5 5) (direct-kill? 1 "" "P:5:0: error(lean.typeMismatch): Type mismatch" "P:" 5 5)
+         (not (direct-kill? 0 hit "" "P:" 5 5)) (not (direct-kill? 2 hit "" "P:" 5 5))
+         (not (direct-kill? 124 hit "" "P:" 5 5)) (not (direct-kill? 137 hit "" "P:" 5 5))
+         (rejects? (exclusions) hit "P:")
+         (rejects? (list "Q:5:1: error: unsolved goals" "P:4:1: error: unsolved goals" "P:6:0: error: unsolved goals"
+                         "P:5:1: warning: example: error: unsolved goals" "P:5:1: error(foo: unsolved goals"
+                         "P:5:1: error(lean.unknownIdentifier): Unknown identifier unsolved goals"
+                         "P:5:: error: unsolved goals" "P:5:1: error(): unsolved goals" "P:5:1x: error: unsolved goals"
+                         "P:5:1: info: example: error: unsolved goals" "`sorry`" "'sorry'" "sorryAx" "INTERNAL PANIC") hit "P:")
+         (rejects? (crash-markers) "MysqlCheckedProof.lean:5:1: error: unsolved goals\n" "MysqlCheckedProof.lean:")
+         (runtime-controls?)
+         (refute-controls?)
+         (trap-controls?)
+         (script-controls? (list "Tactic `rewrite` failed: Did not find an occurrence of the pattern" "`grind` failed"
+                                 "Tactic `rfl` failed: The left-hand side" "omega could not prove the goal:" "`simp` made no progress"
+                                 "Application type mismatch: The argument"
+                                 "Tactic `apply` failed: could not unify the conclusion of `f`")))))
+
+;; The checked 61-bit range error raised by the language runtime, raised in `floor-ok` itself.
+(def- overflow-head () -> str
+  (cat "LispError: i64 overflow: value is outside the 61-bit i64 range (-1152921504606846976 to 1152921504606846975)\n"
+       "Backtrace:\n  at mysql_checked/floor-ok\n"))
+
+;; The only edits that admit a 64-bit value above the fixnum range. Every other edit must fail an assertion.
+(def- weakened-guard? ((label str)) -> bool
+  (not (null (member label (list "M325_lenenc_sound" "M326_lenenc_sound")))))
+
+;; Outer stack frames only: one `  at name` per line up to a final line break.
+(def- frames? ((lines (list str))) -> bool
+  (and (pairp lines)
+       (let ((ln (car lines)))
+         (if (null (cdr lines)) (= (len ln) 0)
+           (and (s/starts-with ln "  at ") (> (len ln) 5) (< (string-find ln " " 5) 0) (frames? (cdr lines)))))))
+
+;; Those edits cannot reach an assertion: the next multiplication is a checked runtime error.
+(def- trap? ((label str) (rc i64) (out str) (err str)) -> bool
+  (let* ((head (overflow-head)) (n (len head)))
+    (and (weakened-guard? label) (= rc 1) (s/starts-with err head)
+         (frames? (s/split-str (sub err n (len err)) "\n")) (not (s/contains out "MYSQL_"))
+         (not (s/contains out "ALL_TESTS_PASSED")) (clean? (bytes-ascii-downcase (cat out "\n" err)) (exclusions)))))
+
+;; Each edit in `ids` must be denied the overflow exception even with a perfect diagnostic.
+(def- denied? ((ids (list str)) (err str)) -> bool
+  (or (null ids) (and (not (trap? (car ids) 1 "" err)) (denied? (cdr ids) err))))
+
+;; Every weakened guard is excused by the exact diagnostic, and by nothing else.
+(def- excused? ((ids (list str)) (err str)) -> bool
+  (or (null ids) (and (trap? (car ids) 1 "Built a.out\n" err) (excused? (cdr ids) err))))
+
+;; One rejected input per conjunct of `trap?`, so dropping any of them fails the gate. The diagnostic is
+;; spelled out here instead of being derived from the pattern under test.
+(def- trap-controls? () -> bool
+  (let* ((first "LispError: i64 overflow: value is outside the 61-bit i64 range (-1152921504606846976 to 1152921504606846975)\nBacktrace:\n")
+         (head (cat first "  at mysql_checked/floor-ok\n")) (good (cat head "  at mysql_checked/lenenc\n  at main\n")) (id "M325_lenenc_sound"))
+    (and (excused? (list "M325_lenenc_sound" "M326_lenenc_sound") good)
+         (denied? (list "M084_integer_edges" "M324_lenenc_sound" "M325" "lenenc_sound" "") good)
+         (denied? (list id) (cat first "  at mysql_checked/le4\n  at mysql_checked/floor-ok\n"))
+         (denied? (list id) (cat first "  at main\n  at mysql_checked/floor-ok\n"))
+         (denied? (list id) (cat first "note: x\n  at mysql_checked/floor-ok\n"))
+         (denied? (list id) (cat "note: x\n" good)) (denied? (list id) (cat good "note: x\n"))
+         (denied? (list id) (cat head "unrelated\n")) (denied? (list id) (cat head "  at main x\n"))
+         (denied? (list id) (cat head "  at main")) (denied? (list id) (sub head 0 (- (len head) 1)))
+         (denied? (list id) "LispError: out of memory\nBacktrace:\n  at mysql_checked/floor-ok\n  at main\n")
+         (denied? (list id) (cat (sub good 0 40) (sub good 41 (len good))))
+         (not (trap? id 0 "" good)) (not (trap? id 139 "" good)) (not (trap? id 1 "MYSQL_ASSERT numeric" good))
+         (not (trap? id 1 "ALL_TESTS_PASSED" good)) (not (trap? id 1 "Segmentation fault" good)))))
+
+;; The wider failure kinds count for quantified claims only, and only as whole diagnostics.
+(def- script-controls? ((xs (list str))) -> bool
+  (or (null xs)
+      (let ((hit (cat "P:5:1: error: " (car xs) "\n")))
+        (and (pinned-kill? 1 hit "" "P:" 5 5 t) (not (pinned-kill? 1 hit "" "P:" 5 5 nil)) (not (pinned-kill? 1 hit "" "P:" 6 9 t))
+             (not (pinned-kill? 1 (cat hit "P:5:1: error: Unknown identifier `x`\n") "" "P:" 5 5 t))
+             (not (pinned-kill? 1 (cat hit "(deterministic) timeout") "" "P:" 5 5 t)) (script-controls? (cdr xs))))))
+
+;; Production substitutions for command_edges.
+(def- command-edges () -> (list (list str))
+  (list
+    (list "M001_command_edges" "command_edges" "(or (= tag 1) (= tag 14) (= tag 31))" "(or (= tag 1) (= tag 14))")
+    (list "M002_command_edges" "command_edges" "(= tag 1) (= tag 14) (=" "(= tag 4) (= tag 14) (=")
+    (list "M003_command_edges" "command_edges" "(= tag 14) (= tag 31)" "(= tag 15) (= tag 31)")
+    (list "M004_command_edges" "command_edges" "(if (= n 1) 0 -7))\n" "(if (= n 1) 0 -6))\n")
+    (list "M005_command_edges" "command_edges" "(or (= tag 2) (= tag 22))" "(or (= tag 2) (= tag 21))")
+    (list "M006_command_edges" "command_edges" "(or (= tag 2) (= tag 22))" "(or (= tag 5) (= tag 22))")
+    (list "M007_command_edges" "command_edges" "(if (< n 2) -7 (text b p c 1 n (on? f 4))))\n            ((= tag 3)" "(if (< n 1) -7 (text b p c 1 n (on? f 4))))\n            ((= tag 3)")
+    (list "M008_command_edges" "command_edges" "(if (and (on? f 4) (< n 2)) -7" "(if (< n 2) -7")
+    (list "M009_command_edges" "command_edges" "(if (and (on? f 4) (< n 2)) -7" "(if (and (on? f 4) (< n 1)) -7")
+    (list "M010_command_edges" "command_edges" "(= tag 23)" "(= tag 24)")
+    (list "M011_command_edges" "command_edges" "(= tag 25)" "(= tag 26)")
+    (list "M012_command_edges" "command_edges" "(= n 5) 0 -7)) (t -6)" "(>= n 5) 0 -7)) (t -6)")
+    (list "M013_command_edges" "command_edges" "(= n 5) 0 -7)) (t -6)" "(<= n 5) 0 -7)) (t -6)")
+    (list "M014_command_edges" "command_edges" "(t -6))))\n\n  ;; Frame" "(t 0))))\n\n  ;; Frame")
+    (list "M015_command_edges" "command_edges" "(< n 10)" "(< n 9)")
+    (list "M016_command_edges" "command_edges" "(< n 10)" "(< n 11)")
+    (list "M017_command_edges" "command_edges" "(= cursor 0)" "(= cursor 3)")
+    (list "M018_command_edges" "command_edges" "(= cursor 1)" "(= cursor 5)")
+    (list "M019_command_edges" "command_edges" "(= cursor 2)" "(= cursor 6)")
+    (list "M020_command_edges" "command_edges" "(= cursor 4)" "(= cursor 7)")
+    (list "M021_command_edges" "command_edges" "(between flags 0 15)" "(between flags 0 31)")
+    (list "M360_command_edges" "command_edges" "(between flags 0 15)" "(between flags 0 7)")
+    (list "M361_command_edges" "command_edges" "(mod flags 8)" "flags")
+    (list "M022_command_edges" "command_edges" "(= (le4 b p c 6) 1)" "(<= (le4 b p c 6) 1)")
+    (list "M023_command_edges" "command_edges" "(= (le4 b p c 6) 1)" "(>= (le4 b p c 6) 1)")
+    (list "M024_command_edges" "command_edges" "(+ (le2 b p c i) (* 65536 (le2 b p c (+ i 2))))" "(le2 b p c i)")
+    (list "M025_command_edges" "command_edges" "(+ (oct b p c i) (* 256 (oct b p c (+ i 1))))" "(oct b p c i)")
+    (list "M026_command_edges" "command_edges" "(text b p c 1 n (on? f 4))))\n            ((= tag 3)" "(text b p c 1 n nil)))\n            ((= tag 3)")
+    (list "M028_command_edges" "command_edges" "((<= a 0) 0)" "((< a 0) 0)")))
+
+;; Production substitutions for text_edges.
+(def- text-edges () -> (list (list str))
+  (list
+    (list "M027_text_edges" "text_edges" "((<= a 0) 0)" "((<= a 9) 0)")
+    (list "M029_text_edges" "text_edges" "(or (not utf) (< a 128))" "(or (not utf) (< a 129))")
+    (list "M030_text_edges" "text_edges" "(or (not utf) (< a 128))" "(or (not utf) (< a 127))")
+    (list "M031_text_edges" "text_edges" "(or (not utf) (< a 128))" "(and (not utf) (< a 128))")
+    (list "M032_text_edges" "text_edges" "(or (not utf) (< a 128))" "t")
+    (list "M033_text_edges" "text_edges" "(peek b p c (+ i 2) n) (peek b p c (+ i 3) n)" "(peek b p c (+ i 1) n) (peek b p c (+ i 3) n)")
+    (list "M034_text_edges" "text_edges" "(peek b p c (+ i 3) n)" "(peek b p c (+ i 2) n)")
+    (list "M035_text_edges" "text_edges" "(if (< i n) (oct b p c i) -1)" "(if (< i (- n 1)) (oct b p c i) -1)")
+    (list "M036_text_edges" "text_edges" "(text? b p c (+ i k) n utf" "(text? b p c (+ i 1) n utf")
+    (list "M037_text_edges" "text_edges" "((>= i n) (= i n))" "((>= i n) nil)")
+    (list "M038_text_edges" "text_edges" "(if (and (<= i n) (text? b p c i n strict (- n i))) 0 -10)" "(if (and (<= i n) (text? b p c i n strict (- n i))) 0 -7)")))
+
+;; Production substitutions for utf8_edges.
+(def- utf8-edges () -> (list (list str))
+  (list
+    (list "M039_utf8_edges" "utf8_edges" "194 223" "195 223")
+    (list "M040_utf8_edges" "utf8_edges" "194 223" "194 222")
+    (list "M041_utf8_edges" "utf8_edges" "194 223" "193 223")
+    (list "M042_utf8_edges" "utf8_edges" "(between b 128 191)) 2" "(between b 127 191)) 2")
+    (list "M043_utf8_edges" "utf8_edges" "(between b 128 191)) 2" "(between b 128 192)) 2")
+    (list "M044_utf8_edges" "utf8_edges" "224 239" "225 239")
+    (list "M045_utf8_edges" "utf8_edges" "224 239" "224 238")
+    (list "M046_utf8_edges" "utf8_edges" "160 128" "159 128")
+    (list "M047_utf8_edges" "utf8_edges" "160 128" "161 128")
+    (list "M048_utf8_edges" "utf8_edges" "160 128" "160 127")
+    (list "M049_utf8_edges" "utf8_edges" "160 128" "160 129")
+    (list "M050_utf8_edges" "utf8_edges" "159 191)" "158 191)")
+    (list "M051_utf8_edges" "utf8_edges" "159 191)" "160 191)")
+    (list "M052_utf8_edges" "utf8_edges" "159 191)" "159 190)")
+    (list "M053_utf8_edges" "utf8_edges" "159 191)" "159 192)")
+    (list "M054_utf8_edges" "utf8_edges" "(between c 128 191)) 3" "(between c 127 191)) 3")
+    (list "M055_utf8_edges" "utf8_edges" "(between c 128 191)) 3" "(between c 128 192)) 3")
+    (list "M056_utf8_edges" "utf8_edges" "240 244" "241 244")
+    (list "M057_utf8_edges" "utf8_edges" "240 244" "240 243")
+    (list "M058_utf8_edges" "utf8_edges" "240 244" "240 245")
+    (list "M059_utf8_edges" "utf8_edges" "144 128" "143 128")
+    (list "M060_utf8_edges" "utf8_edges" "144 128" "145 128")
+    (list "M061_utf8_edges" "utf8_edges" "144 128" "144 127")
+    (list "M062_utf8_edges" "utf8_edges" "144 128" "144 129")
+    (list "M063_utf8_edges" "utf8_edges" "143 191)" "142 191)")
+    (list "M064_utf8_edges" "utf8_edges" "143 191)" "144 191)")
+    (list "M065_utf8_edges" "utf8_edges" "143 191)" "143 190)")
+    (list "M066_utf8_edges" "utf8_edges" "143 191)" "143 192)")
+    (list "M067_utf8_edges" "utf8_edges" "(between c 128 191) (between d" "(between c 127 191) (between d")
+    (list "M068_utf8_edges" "utf8_edges" "(between c 128 191) (between d" "(between c 128 192) (between d")
+    (list "M069_utf8_edges" "utf8_edges" "(between d 128 191)" "(between d 127 191)")
+    (list "M070_utf8_edges" "utf8_edges" "(between d 128 191)" "(between d 128 192)")))
+
+;; Production substitutions for integer_edges.
+(def- integer-edges () -> (list (list str))
+  (list
+    (list "M071_integer_edges" "integer_edges" "(< a 251) 1" "(< a 250) 1")
+    (list "M072_integer_edges" "integer_edges" "(< a 251) 1" "(< a 252) 1")
+    (list "M073_integer_edges" "integer_edges" "(= a 252) 3" "(= a 252) 4")
+    (list "M074_integer_edges" "integer_edges" "(= a 253) 4" "(= a 253) 3")
+    (list "M075_integer_edges" "integer_edges" "(= a 254) 9" "(>= a 254) 9")
+    (list "M076_integer_edges" "integer_edges" "((= k 0) -8)" "((= k 0) -7)")
+    (list "M077_integer_edges" "integer_edges" "((> k (- n i)) -7)" "((> k (- n i)) -8)")
+    (list "M078_integer_edges" "integer_edges" "251 strict" "252 strict")
+    (list "M079_integer_edges" "integer_edges" "251 strict" "250 strict")
+    (list "M080_integer_edges" "integer_edges" "65536 strict" "65537 strict")
+    (list "M081_integer_edges" "integer_edges" "65536 strict" "65535 strict")
+    (list "M082_integer_edges" "integer_edges" "16777216 strict" "16777217 strict")
+    (list "M083_integer_edges" "integer_edges" "16777216 strict" "16777215 strict")
+    (list "M084_integer_edges" "integer_edges" "15) -8)" "14) -8)")
+    (list "M085_integer_edges" "integer_edges" "(and strict (< v low))" "(< v low)")
+    (list "M086_integer_edges" "integer_edges" "(* 65536 (oct b p c (+ i 3)))" "(* 65536 (oct b p c (+ i 2)))")
+    (list "M087_integer_edges" "integer_edges" "(* 4294967296 (le4 b p c (+ i 5)))" "(* 4294967296 (le4 b p c (+ i 4)))")
+    (list "M088_integer_edges" "integer_edges" "(if (>= i n) -7" "(if (> i n) -7")
+    (list "M089_integer_edges" "integer_edges" "(* 256 (oct b p c (+ i 1)))" "(* 255 (oct b p c (+ i 1)))")
+    (list "M090_integer_edges" "integer_edges" "(* 65536 (le2 b p c (+ i 2)))" "(* 65535 (le2 b p c (+ i 2)))")
+    (list "M091_integer_edges" "integer_edges" "(>= off 0) (<= off end) (<= end (u8-vec-len b))" "(<= off end) (<= end (u8-vec-len b))")
+    (list "M092_integer_edges" "integer_edges" "(>= off 0) (<= off end) (<= end (u8-vec-len b))" "(>= off 0) (<= end (u8-vec-len b))")))
+
+;; Production substitutions for string_edges.
+(def- string-edges () -> (list (list str))
+  (list
+    (list "M093_string_edges" "string_edges" "(> n (- end p)) -7" "(>= n (- end p)) -7")
+    (list "M094_string_edges" "string_edges" "(> n (- end p)) -7" "(> n (- end off)) -7")
+    (list "M095_string_edges" "string_edges" "(> n (- end p)) -7" "(> n (- end p)) -8")
+    (list "M096_string_edges" "string_edges" "(if (> n (- end p)) -7 (+ p n))" "(if (> n (- end p)) -7 n)")
+    (list "M097_string_edges" "string_edges" "(+ off (int-size (load b off)))" "(+ off 1)")))
+
+;; Production substitutions for ok_edges.
+(def- ok-edges () -> (list (list str))
+  (list
+    (list "M098_ok_edges" "ok_edges" "(lenenc b p c 1 n (on? f 4))" "(lenenc b p c 1 n nil)")
+    (list "M099_ok_edges" "ok_edges" "(lenenc b p c i n (on? f 4))" "(lenenc b p c i n nil)")
+    (list "M100_ok_edges" "ok_edges" "(lenenc b p c i n (on? f 4))" "(lenenc b p c 2 n (on? f 4))")
+    (list "M101_ok_edges" "ok_edges" "4)) -7)\n                (t 0)" "5)) -7)\n                (t 0)")
+    (list "M102_ok_edges" "ok_edges" "4)) -7)\n                (t 0)" "3)) -7)\n                (t 0)")
+    (list "M103_ok_edges" "ok_edges" "((and (on? f 2) (< (- n (+ i" "((and (on? f 1) (< (- n (+ i")
+    (list "M104_ok_edges" "ok_edges" "((< id 0) id)" "((< id -7) id)")
+    (list "M105_ok_edges" "ok_edges" "(< (- n (+ i (int-size (oct b p c i)))) 4)" "(< (- n i) 4)")))
+
+;; Production substitutions for reply_edges.
+(def- reply-edges () -> (list (list str))
+  (list
+    (list "M106_reply_edges" "reply_edges" "(if (on? f 2) 5 1)" "(if (on? f 2) 5 2)")
+    (list "M107_reply_edges" "reply_edges" "(if (on? f 2) 5 1)" "(if (on? f 2) 6 1)")
+    (list "M108_reply_edges" "reply_edges" "(= n (if (on? f 2) 5 1))" "(>= n (if (on? f 2) 5 1))")
+    (list "M109_reply_edges" "reply_edges" "((or (< n 7) (>= n 16777215)) -9)" "((or (< n 8) (>= n 16777215)) -9)")
+    (list "M110_reply_edges" "reply_edges" "((or (< n 7) (>= n 16777215)) -9)" "((or (< n 7) (>= n 16777215)) -7)")
+    (list "M362_reply_edges" "reply_edges" "(>= n 16777215)" "(> n 16777215)")
+    (list "M111_reply_edges" "reply_edges" "(not (on? f 16))" "(not (on? f 2))")
+    (list "M112_reply_edges" "reply_edges" "(= tag 254)" "(= tag 253)")
+    (list "M131_reply_edges" "reply_edges" "(= tag 255)" "(= tag 251)")
+    (list "M164_reply_edges" "reply_edges" "(if (on? f 8) (handshake b p c n f) -9)" "(if (on? f 8) (handshake b p c n f) -6)")))
+
+;; Production substitutions for err_edges.
+(def- err-edges () -> (list (list str))
+  (list
+    (list "M113_err_edges" "err_edges" "(if (on? f 2) 9 3)) -7" "(if (on? f 2) 10 3)) -7")
+    (list "M114_err_edges" "err_edges" "(if (on? f 2) 9 3)) -7" "(if (on? f 2) 9 4)) -7")
+    (list "M115_err_edges" "err_edges" "(if (on? f 2) 9 3)) -7" "(if (on? f 2) 9 2)) -7")
+    (list "M116_err_edges" "err_edges" "(= (oct b p c i) 35)" "(>= (oct b p c i) 35)")
+    (list "M117_err_edges" "err_edges" "(= (oct b p c i) 35)" "(<= (oct b p c i) 35)")
+    (list "M118_err_edges" "err_edges" "(state-char? (oct b p c (+ i 1)))" "t")
+    (list "M119_err_edges" "err_edges" "(state-char? (oct b p c (+ i 2)))" "t")
+    (list "M120_err_edges" "err_edges" "(state-char? (oct b p c (+ i 3)))" "t")
+    (list "M121_err_edges" "err_edges" "(state-char? (oct b p c (+ i 4)))" "t")
+    (list "M122_err_edges" "err_edges" "(state-char? (oct b p c (+ i 5)))" "t")
+    (list "M123_err_edges" "err_edges" "48 57) (between" "47 57) (between")
+    (list "M124_err_edges" "err_edges" "48 57) (between" "48 58) (between")
+    (list "M125_err_edges" "err_edges" "48 57) (between" "49 57) (between")
+    (list "M126_err_edges" "err_edges" "48 57) (between" "48 56) (between")
+    (list "M127_err_edges" "err_edges" "65 90" "64 90")
+    (list "M128_err_edges" "err_edges" "65 90" "65 91")
+    (list "M129_err_edges" "err_edges" "65 90" "66 90")
+    (list "M130_err_edges" "err_edges" "65 90" "65 89")
+    (list "M132_err_edges" "err_edges" "((and (on? f 2) (not (sqlstate? b p c 3))) -10)" "((and (on? f 2) (not (sqlstate? b p c 3))) -7)")
+    (list "M133_err_edges" "err_edges" "(text b p c (if (on? f 2) 9 3) n (on? f 4))" "(text b p c (if (on? f 2) 9 3) n nil)")
+    (list "M134_err_edges" "err_edges" "(text b p c (if (on? f 2) 9 3) n (on? f 4))" "0")))
+
+;; Production substitutions for greeting_edges.
+(def- greeting-edges () -> (list (list str))
+  (list
+    (list "M135_greeting_edges" "greeting_edges" "(+ z 12)) 0)) -7" "(+ z 11)) 0)) -7")
+    (list "M136_greeting_edges" "greeting_edges" "(zeros? b p c (+ z 21) 10)" "(zeros? b p c (+ z 21) 9)")
+    (list "M137_greeting_edges" "greeting_edges" "(zeros? b p c (+ z 21) 10)" "(zeros? b p c (+ z 22) 9)")
+    (list "M138_greeting_edges" "greeting_edges" "((and (on? f 4) (not (zeros?" "((and (on? f 1) (not (zeros?")
+    (list "M147_greeting_edges" "greeting_edges" "(+ (+ z 31) (scramble" "(+ (+ z 30) (scramble")
+    (list "M148_greeting_edges" "greeting_edges" "(oct b p c (+ z 20))" "(oct b p c (+ z 15))")
+    (list "M149_greeting_edges" "greeting_edges" "(le2 b p c (+ z 13))" "(le2 b p c (+ z 16))")
+    (list "M150_greeting_edges" "greeting_edges" "(on? (le2 b p c (+ z 18)) 8)" "(on? (le2 b p c (+ z 18)) 4)")
+    (list "M151_greeting_edges" "greeting_edges" "(on? (le2 b p c (+ z 18)) 8)" "(on? (le2 b p c (+ z 13)) 8)")
+    (list "M152_greeting_edges" "greeting_edges" "(string-end b p c q (on? f 4) (- n q))" "(string-end b p c q nil (- n q))")
+    (list "M153_greeting_edges" "greeting_edges" "((= end n) 0) (t -7)" "((<= end n) 0) (t -7)")
+    (list "M154_greeting_edges" "greeting_edges" "((> q n) -7)" "((> q n) -9)")
+    (list "M155_greeting_edges" "greeting_edges" "(< (- n z) 31) -7" "(< (- n z) 31) -10")
+    (list "M156_greeting_edges" "greeting_edges" "(string-end b p c 1 (on? f 4) (- n 1))" "(string-end b p c 1 nil (- n 1))")
+    (list "M157_greeting_edges" "greeting_edges" "(string-end b p c 1 (on? f 4) (- n 1))" "(string-end b p c 2 (on? f 4) (- n 1))")
+    (list "M165_greeting_edges" "greeting_edges" "(if (< z 0) z (handshake-tail" "(if (< z -10) z (handshake-tail")
+    (list "M364_greeting_edges" "greeting_edges" "(not (= alen 0))" "nil")
+    (list "M365_greeting_edges" "greeting_edges" "(if plug alen 0)" "alen")))
+
+;; Production substitutions for scramble_edges.
+(def- scramble-edges () -> (list (list str))
+  (list
+    (list "M139_scramble_edges" "scramble_edges" "(on? low 32768)" "(on? low 16384)")
+    (list "M140_scramble_edges" "scramble_edges" "(> len 21) (- len 8)" "(> len 21) 13")
+    (list "M141_scramble_edges" "scramble_edges" "(- len 8)" "(- len 9)")
+    (list "M142_scramble_edges" "scramble_edges" "(t 13)" "(t 12)")
+    (list "M143_scramble_edges" "scramble_edges" "(> len 21)" "(> len 0)")))
+
+;; Production substitutions for filler_edges.
+(def- filler-edges () -> (list (list str))
+  (list
+    (list "M144_filler_edges" "filler_edges" "(= (oct b p c i) 0) (zeros?" "(>= (oct b p c i) 0) (zeros?")
+    (list "M145_filler_edges" "filler_edges" "(zeros? b p c (+ i 1) (- left 1))" "t")
+    (list "M146_filler_edges" "filler_edges" "(or (<= left 0) (and (= (oct b p c i) 0) (z" "(or (<= left 1) (and (= (oct b p c i) 0) (z")))
+
+;; Production substitutions for name_edges.
+(def- name-edges () -> (list (list str))
+  (list
+    (list "M158_name_edges" "name_edges" "(between a 32 126))) -10" "(between a 31 126))) -10")
+    (list "M159_name_edges" "name_edges" "(between a 32 126))) -10" "(between a 32 127))) -10")
+    (list "M160_name_edges" "name_edges" "(between a 32 126))) -10" "(between a 33 126))) -10")
+    (list "M161_name_edges" "name_edges" "(between a 32 126))) -10" "(between a 32 125))) -10")
+    (list "M162_name_edges" "name_edges" "((and strict (not (between a" "((and (not (between a")
+    (list "M163_name_edges" "name_edges" "(if (<= left 0) -7\n      (let ((a" "(if (<= left 0) -8\n      (let ((a")))
+
+;; Production substitutions for sequence_edges.
+(def- sequence-edges () -> (list (list str))
+  (list
+    (list "M166_sequence_edges" "sequence_edges" "((not server) (= seq 0))" "((not server) t)")
+    (list "M167_sequence_edges" "sequence_edges" "((not server) (= seq 0))" "((not server) (or (= msgs 0) (= seq 0)))")
+    (list "M168_sequence_edges" "sequence_edges" "(and (= msgs 0) (= seq 0))" "(= seq 0)")
+    (list "M169_sequence_edges" "sequence_edges" "((= msgs 0) t)" "((= msgs 0) (> seq 0))")
+    (list "M170_sequence_edges" "sequence_edges" "(or (= seq 1) (= seq (seq-next" "(or (= seq 0) (= seq (seq-next")
+    (list "M171_sequence_edges" "sequence_edges" "(= seq (seq-next prev))" "(= seq (+ prev 1))")
+    (list "M172_sequence_edges" "sequence_edges" "(= seq (seq-next prev))" "(= seq prev)")
+    (list "M173_sequence_edges" "sequence_edges" "(and (= msgs 1) (= first 10) (= seq 2))" "(= seq 2)")
+    (list "M174_sequence_edges" "sequence_edges" "(and (= msgs 1) (= first 10) (= seq 2))" "(and (= first 10) (= seq 2))")
+    (list "M175_sequence_edges" "sequence_edges" "(and (= msgs 1) (= first 10) (= seq 2))" "(and (= msgs 1) (= seq 2))")
+    (list "M176_sequence_edges" "sequence_edges" "(and (= msgs 1) (= first 10) (= seq 2))" "(and (= msgs 1) (= first 10) (= seq 3))")))
+
+;; Production substitutions for budget_edges.
+(def- budget-edges () -> (list (list str))
+  (list
+    (list "M177_budget_edges" "budget_edges" "(mod (+ (load b (+ p 3)) (- parts 1)) 256)" "1")
+    (list "M197_budget_edges" "budget_edges" "((<= quota 0) -4)" "((<= quota 1) -4)")
+    (list "M198_budget_edges" "budget_edges" "(>= k mp) (reject m -4 nil" "(>= k mp) (reject m -5 nil")
+    (list "M199_budget_edges" "budget_edges" "(> len (- (- e p) 4)) -2" "(> len (- (- e p) 3)) -2")
+    (list "M200_budget_edges" "budget_edges" "(* 256 (load b (+ p 1)))" "(* 256 (load b p))")
+    (list "M201_budget_edges" "budget_edges" "(* 65536 (load b (+ p 2)))" "(load b (+ p 2))")
+    (list "M202_budget_edges" "budget_edges" "((= n 0) -7)\n" "((= n 0) -6)\n")
+    (list "M203_budget_edges" "budget_edges" "(if (= msgs 0) (oct b p c 0) first)" "(oct b p c 0)")
+    (list "M204_budget_edges" "budget_edges" "(if (= msgs 0) (oct b p c 0) first)" "first")
+    (list "M205_budget_edges" "budget_edges" "(if (> n big) n big)" "big")
+    (list "M206_budget_edges" "budget_edges" "(+ msgs 1) 0)" "msgs 0)")
+    (list "M207_budget_edges" "budget_edges" "(if (= msgs 0) (oct b p c 0) first)" "(if (= msgs 0) n first)")
+    (list "M208_budget_edges" "budget_edges" "(+ (load b p) (* 256" "(+ 0 (* 256")))
+
+;; Production substitutions for chunk_edges.
+(def- chunk-edges () -> (list (list str))
+  (list
+    (list "M178_chunk_edges" "chunk_edges" "(if (= seq 255) 0 (+ seq 1))" "(if (= seq 0) 0 (+ seq 1))")
+    (list "M179_chunk_edges" "chunk_edges" "(< (- e p) 4) -2" "(< (- e p) 4) -5")
+    (list "M180_chunk_edges" "chunk_edges" "(not (= (load b (+ p 3)) seq)) -3" "(not (= (load b (+ p 3)) seq)) -2")
+    (list "M181_chunk_edges" "chunk_edges" "(or (> len c) (> len (- cap n)))" "(> len (- cap n))")
+    (list "M182_chunk_edges" "chunk_edges" "(or (> len c) (> len (- cap n)))" "(or (> len c) (> len cap))")
+    (list "M183_chunk_edges" "chunk_edges" "((< len c) (+ n len))" "((<= len c) (+ n len))")
+    (list "M184_chunk_edges" "chunk_edges" "((< len c) (+ n len))" "((< len c) len)")
+    (list "M185_chunk_edges" "chunk_edges" "(chunks b (+ (+ p 4) len) e" "(chunks b (+ (+ p 3) len) e")
+    (list "M186_chunk_edges" "chunk_edges" "c cap (+ n len) (- quota 1)" "c cap len (- quota 1)")
+    (list "M187_chunk_edges" "chunk_edges" "(* 4 (fulls i c))" "(* 3 (fulls i c))")
+    (list "M188_chunk_edges" "chunk_edges" "(* 4 (fulls i c))" "0")
+    (list "M189_chunk_edges" "chunk_edges" "(if (or (< i c) (<= c 0)) 0 (/ i c))" "(if (or (<= i c) (<= c 0)) 0 (/ i c))")
+    (list "M190_chunk_edges" "chunk_edges" "(+ (fulls n c) 1)" "1")
+    (list "M191_chunk_edges" "chunk_edges" "(* 4 parts)" "(+ 3 parts)")
+    (list "M192_chunk_edges" "chunk_edges" "(- parts 1)) 256" "parts) 256")
+    (list "M193_chunk_edges" "chunk_edges" "(if chunked 2 0)" "(if chunked 0 2)")
+    (list "M194_chunk_edges" "chunk_edges" "(and (>= (- e p) 4) (= (u24 b p) c))" "(= (u24 b p) (+ c 1))")
+    (list "M195_chunk_edges" "chunk_edges" "(if (> n big) n big)" "n")
+    (list "M196_chunk_edges" "chunk_edges" "(+ k parts)" "(+ k 1)")
+    (list "M370_chunk_edges" "chunk_edges" "(>= (- e p) 4)" "(>= (- e p) 1)")
+    (list "M371_chunk_edges" "chunk_edges" "(>= (- e p) 4)" "(>= (- e p) 0)")
+    (list "M372_chunk_edges" "chunk_edges" "(>= (- e p) 4)" "(> (- e p) 0)")))
+
+;; Production substitutions for argument_edges.
+(def- argument-edges () -> (list (list str))
+  (list
+    (list "M209_argument_edges" "argument_edges" "(>= off 0) (>= end" "(>= off -1) (>= end")
+    (list "M210_argument_edges" "argument_edges" "(>= end off)" "(>= end 0)")
+    (list "M211_argument_edges" "argument_edges" "(<= end n)" "(<= end (+ n 1))")
+    (list "M212_argument_edges" "argument_edges" "(>= flags 0)" "(>= flags -1)")
+    (list "M213_argument_edges" "argument_edges" "(<= flags 31)" "(<= flags 32)")
+    (list "M214_argument_edges" "argument_edges" "(>= c 1)" "(>= c 0)")
+    (list "M215_argument_edges" "argument_edges" "(<= c 16777215)" "(<= c 16777216)")
+    (list "M216_argument_edges" "argument_edges" "(<= c 16777215)" "(< c 16777215)")
+    (list "M217_argument_edges" "argument_edges" "(>= mp 0)" "(> mp 0)")
+    (list "M218_argument_edges" "argument_edges" "(>= cap 0)" "(>= cap -1)")
+    (list "M219_argument_edges" "argument_edges" "(>= cap 0)" "(> cap 0)")
+    (list "M220_argument_edges" "argument_edges" "(< (i64-vec-len m) 8) (store m 0 -1)" "(< (i64-vec-len m) 7) (store m 0 -1)")
+    (list "M221_argument_edges" "argument_edges" "(store m 0 -1)" "m")
+    (list "M222_argument_edges" "argument_edges" "(>= (i64-vec-len m) 8)" "(>= (i64-vec-len m) 7)")
+    (list "M223_argument_edges" "argument_edges" "i64-vec-make 8 0" "i64-vec-make 8 -1")
+    (list "M224_argument_edges" "argument_edges" "(field m 0)" "(field m 1)")
+    (list "M225_argument_edges" "argument_edges" "mysql-meta-packets ((m &i64-vec)) -> i64 (field m 1)" "mysql-meta-packets ((m &i64-vec)) -> i64 (field m 0)")
+    (list "M226_argument_edges" "argument_edges" "(field m 2)" "(field m 3)")
+    (list "M227_argument_edges" "argument_edges" "mysql-meta-first-tag ((m &i64-vec)) -> i64 (field m 3)" "mysql-meta-first-tag ((m &i64-vec)) -> i64 (field m 4)")
+    (list "M228_argument_edges" "argument_edges" "mysql-meta-last-seq ((m &i64-vec)) -> i64 (field m 4)" "mysql-meta-last-seq ((m &i64-vec)) -> i64 (field m 3)")
+    (list "M229_argument_edges" "argument_edges" "mysql-meta-max-payload ((m &i64-vec)) -> i64 (field m 5)" "mysql-meta-max-payload ((m &i64-vec)) -> i64 (field m 4)")
+    (list "M230_argument_edges" "argument_edges" "mysql-meta-messages ((m &i64-vec)) -> i64 (field m 6)" "mysql-meta-messages ((m &i64-vec)) -> i64 (field m 5)")
+    (list "M231_argument_edges" "argument_edges" "(field m 7)" "(field m 6)")))
+
+;; Production substitutions for rollback_edges.
+(def- rollback-edges () -> (list (list str))
+  (list
+    (list "M232_rollback_edges" "rollback_edges" "(if (= rc -2) 1 0)" "(if (= rc -3) 1 0)")
+    (list "M233_rollback_edges" "rollback_edges" "(if (> msgs 0) 4 0)" "(if (> msgs 2) 4 0)")
+    (list "M234_rollback_edges" "rollback_edges" "(store (store m 0 rc) 7" "(store (store m 1 rc) 7")
+    (list "M235_rollback_edges" "rollback_edges" "(reject m n (and" "(reject m -5 (and")
+    (list "M236_rollback_edges" "rollback_edges" "(reject m n (and" "(reject (record m 0 0 0 -1 -1 0 0 0) n (and")
+    (list "M237_rollback_edges" "rollback_edges" "(field m 4)) (big" "(field m 5)) (big")
+    (list "M238_rollback_edges" "rollback_edges" "(- q off) (if" "q (if")
+    (list "M239_rollback_edges" "rollback_edges" "(stream b off q e" "(stream b q q e")
+    (list "M240_rollback_edges" "rollback_edges" "(if (< err 0) err n)" "(if (< err 0) -7 n)")
+    (list "M241_rollback_edges" "rollback_edges" "4 seq) 5 big) 6 msgs) 7 ctx" "5 seq) 4 big) 6 msgs) 7 ctx")))
+
+;; Production substitutions for size_edges.
+(def- size-edges () -> (list (list str))
+  (list
+    (list "M242_size_edges" "size_edges" "(< v 251) 1" "(<= v 251) 1")
+    (list "M243_size_edges" "size_edges" "(< v 251) 1" "(< v 250) 1")
+    (list "M244_size_edges" "size_edges" "(< v 65536) 3" "(<= v 65536) 3")
+    (list "M245_size_edges" "size_edges" "(< v 65536) 3" "(< v 65535) 3")
+    (list "M246_size_edges" "size_edges" "(< v 16777216) 4" "(<= v 16777216) 4")
+    (list "M247_size_edges" "size_edges" "(< v 16777216) 4" "(< v 16777215) 4")
+    (list "M248_size_edges" "size_edges" "(< v 0) -1" "(< v 0) 0")
+    (list "M249_size_edges" "size_edges" "(fits? seq 255)" "(fits? seq 256)")
+    (list "M250_size_edges" "size_edges" "(fits? seq 255)" "(fits? seq 254)")
+    (list "M251_size_edges" "size_edges" "(fits? n 16777214)" "(fits? n 16777215)")
+    (list "M252_size_edges" "size_edges" "(fits? n 16777214)" "(fits? n 16777213)")
+    (list "M253_size_edges" "size_edges" "(+ n 4) -1" "(+ n 5) -1")
+    (list "M254_size_edges" "size_edges" "(and (>= v 0) (<= v limit))" "(<= v limit)")
+    (list "M255_size_edges" "size_edges" "(> n 0) (= (text" "(>= n 0) (= (text")
+    (list "M256_size_edges" "size_edges" "(= (text b (- p 4) 1152921504606846975 0 n nil) 0)" "t")
+    (list "M257_size_edges" "size_edges" "(fits? id 4294967295)" "(fits? id 4294967296)")
+    (list "M258_size_edges" "size_edges" "(fits? id 4294967295)" "(fits? id 4294967294)")
+    (list "M259_size_edges" "size_edges" "(fits? status 65535) (fits? warnings 65535) (>=" "(fits? warnings 65535) (>=")
+    (list "M260_size_edges" "size_edges" "(fits? status 65535) (fits? warnings 65535) (>=" "(fits? status 65535) (>=")
+    (list "M261_size_edges" "size_edges" "(>= rows 0) (>= id 0)" "(>= id 0)")
+    (list "M262_size_edges" "size_edges" "(>= rows 0) (>= id 0)" "(>= rows 0)")
+    (list "M263_size_edges" "size_edges" "(+ 5 (u8-vec-len info))" "(+ 6 (u8-vec-len info))")
+    (list "M264_size_edges" "size_edges" "(fits? code 65535)" "(fits? code 65536)")
+    (list "M265_size_edges" "size_edges" "(fits? code 65535)" "(fits? code 65534)")
+    (list "M266_size_edges" "size_edges" "(= (u8-vec-len b) 5)" "(>= (u8-vec-len b) 5)")
+    (list "M267_size_edges" "size_edges" "(state-char? (load b 0))" "t")
+    (list "M268_size_edges" "size_edges" "(state-char? (load b 1))" "t")
+    (list "M269_size_edges" "size_edges" "(state-char? (load b 2))" "t")
+    (list "M270_size_edges" "size_edges" "(state-char? (load b 3))" "t")
+    (list "M271_size_edges" "size_edges" "(state-char? (load b 4))" "t")
+    (list "M272_size_edges" "size_edges" "(= (text msg -4 1152921504606846975 0 (u8-vec-len msg) nil) 0)" "t")
+    (list "M273_size_edges" "size_edges" "(+ 9 (u8-vec-len msg))" "(+ 8 (u8-vec-len msg))")
+    (list "M274_size_edges" "size_edges" "(fits? warnings 65535) (fits? status 65535)) (mysql" "(fits? status 65535)) (mysql")
+    (list "M275_size_edges" "size_edges" "(fits? warnings 65535) (fits? status 65535)) (mysql" "(fits? warnings 65535)) (mysql")
+    (list "M276_size_edges" "size_edges" "(mysql-packet-size seq 5)" "(mysql-packet-size seq 6)")))
+
+;; Production substitutions for greeting_size_edges.
+(def- greeting-size-edges () -> (list (list str))
+  (list
+    (list "M277_greeting_size_edges" "greeting_size_edges" "(fits? conn 4294967295)" "(fits? conn 4294967296)")
+    (list "M278_greeting_size_edges" "greeting_size_edges" "(fits? conn 4294967295)" "(fits? conn 4294967294)")
+    (list "M279_greeting_size_edges" "greeting_size_edges" "(= (u8-vec-len salt) 20)" "t")
+    (list "M280_greeting_size_edges" "greeting_size_edges" "(fits? caps 4294967295)" "(fits? caps 4295524352)")
+    (list "M281_greeting_size_edges" "greeting_size_edges" "(on? caps 32768)" "t")
+    (list "M282_greeting_size_edges" "greeting_size_edges" "(on? caps 524288)" "t")
+    (list "M283_greeting_size_edges" "greeting_size_edges" "(fits? charset 255)" "(fits? charset 256)")
+    (list "M284_greeting_size_edges" "greeting_size_edges" "(fits? charset 255)" "(fits? charset 254)")
+    (list "M285_greeting_size_edges" "greeting_size_edges" "(fits? status 65535)\n" "(fits? status 65536)\n")
+    (list "M286_greeting_size_edges" "greeting_size_edges" "(name? version 0 (u8-vec-len version))" "t")
+    (list "M287_greeting_size_edges" "greeting_size_edges" "(name? plugin 0 (u8-vec-len plugin))" "t")
+    (list "M288_greeting_size_edges" "greeting_size_edges" "(between (load b i) 32 126)" "(between (load b i) 31 126)")
+    (list "M289_greeting_size_edges" "greeting_size_edges" "(between (load b i) 32 126)" "(between (load b i) 32 127)")
+    (list "M290_greeting_size_edges" "greeting_size_edges" "(+ 47 (u8-vec-len version))" "(+ 46 (u8-vec-len version))")))
+
+;; Production substitutions for encoder_goldens.
+(def- encoder-goldens () -> (list (list str))
+  (list
+    (list "M291_encoder_goldens" "encoder_goldens" "(mod v 256)" "(mod v 255)")
+    (list "M292_encoder_goldens" "encoder_goldens" "(/ v 256)" "(/ v 255)")
+    (list "M293_encoder_goldens" "encoder_goldens" "(put-le (put out p (mod v 256)) (+ p 1)" "(put-le (put out p (mod v 256)) (+ p 2)")
+    (list "M294_encoder_goldens" "encoder_goldens" "(put out p (load b i)) (+ p 1) b (+ i 1)" "(put out p (load b i)) (+ p 1) b i")
+    (list "M295_encoder_goldens" "encoder_goldens" "(+ wp 3) seq" "(+ wp 3) 0")
+    (list "M296_encoder_goldens" "encoder_goldens" "(put-le out wp n 3)" "(put-le out wp (+ n 1) 3)")
+    (list "M297_encoder_goldens" "encoder_goldens" "((= k 3) 252)" "((= k 3) 253)")
+    (list "M298_encoder_goldens" "encoder_goldens" "((= k 4) 253)" "((= k 4) 254)")
+    (list "M299_encoder_goldens" "encoder_goldens" "(t 254)" "(t 255)")
+    (list "M300_encoder_goldens" "encoder_goldens" "(<= size (- (u8-vec-len out) wp))" "(<= size (u8-vec-len out))")
+    (list "M301_encoder_goldens" "encoder_goldens" "(> size 0) (>= wp 0)" "(> size 0)")
+    (list "M302_encoder_goldens" "encoder_goldens" "(<= n (- (u8-vec-len b) p))" "(<= n (u8-vec-len b))")
+    (list "M303_encoder_goldens" "encoder_goldens" "(+ wp 4) 14)" "(+ wp 4) 15)")
+    (list "M304_encoder_goldens" "encoder_goldens" "(+ wp 4) 1) out" "(+ wp 4) 2) out")
+    (list "M305_encoder_goldens" "encoder_goldens" "(+ wp 4) 25)" "(+ wp 4) 24)")
+    (list "M306_encoder_goldens" "encoder_goldens" "(put (head out wp (- size 4) seq) (+ wp 4) 0)" "(put (head out wp (- size 4) seq) (+ wp 4) 254)")
+    (list "M307_encoder_goldens" "encoder_goldens" "q status 2) (+ q 2) warnings 2" "q warnings 2) (+ q 2) status 2")
+    (list "M308_encoder_goldens" "encoder_goldens" "(+ wp 4) 255)" "(+ wp 4) 254)")
+    (list "M309_encoder_goldens" "encoder_goldens" "(+ wp 7) 35)" "(+ wp 7) 36)")
+    (list "M310_encoder_goldens" "encoder_goldens" "(copy z (+ wp 8) state 0 5)" "(copy z (+ wp 8) state 0 4)")
+    (list "M311_encoder_goldens" "encoder_goldens" "(+ wp 4) 254) (+ wp 5) warnings 2) (+ wp 7) status 2" "(+ wp 4) 254) (+ wp 5) status 2) (+ wp 7) warnings 2")
+    (list "M312_encoder_goldens" "encoder_goldens" "(+ wp 4) 10)" "(+ wp 4) 9)")
+    (list "M313_encoder_goldens" "encoder_goldens" "salt 0 8" "salt 0 7")
+    (list "M314_encoder_goldens" "encoder_goldens" "(put h (+ z 21) 21)" "(put h (+ z 21) 20)")
+    (list "M315_encoder_goldens" "encoder_goldens" "salt 8 12" "salt 7 12")
+    (list "M316_encoder_goldens" "encoder_goldens" "(mod caps 65536) 2) (+ z 16) charset" "(mod caps 65536) 2) (+ z 16) 0")
+    (list "M317_encoder_goldens" "encoder_goldens" "(/ caps 65536)" "(/ caps 65535)")))
+
+;; A tactic script refuting a universal claim from one concrete instance of it.
+(def- at-point ((instance str)) -> str (cat "intro h\n  have x := " instance "\n  revert x\n  decide +kernel"))
+
+;; Universal validator claims. The fifth column refutes the quantified statement on the edit.
+(def- validator-claims () -> (list (list str))
+  (list
+    (list "M318_arguments_iff" "arguments_iff" "(>= mp 0)" "t"
+      (at-point "h 0 0 0 0 1 (-1) 0"))
+    (list "M319_invalid_arguments" "invalid_arguments" "(record m -1 0 0 -1 -1 0 0 0)" "(record m -1 1 0 -1 -1 0 0 0)"
+      (at-point "h [] 0 1 0 1 0 0 (by decide +kernel)"))
+    (list "M320_prefix_rollback" "prefix_rollback" "(if (> msgs 0) 4 0)" "(if (>= msgs 0) 4 0)"
+      (at-point "h [0,0,0,0,0,0,0,0] (by decide +kernel) (-7) 0 false"))
+    (list "M321_framing_exact" "framing_exact" "(seq-next seq)" "(seq-next (seq-next seq))"
+      (at-point "(h [1,0,0,0,9,0,0,0,2] 0 9 0 1 9 0 2 (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)).2.2.2.2 1 (by decide +kernel) (by decide +kernel)"))
+    (list "M322_framing_exact" "framing_exact" "(< len c) (+ n len)" "(< len c) (+ n 0)"
+      (at-point "(h [1,0,0,0,9] 0 5 0 9 9 0 1 (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)).2.2.2.2 0 (by decide +kernel) (by decide +kernel)"))
+    (list "M368_chunks_quota_zero" "chunks_quota_zero" "((<= quota 0) -4) ((< (- e p) 4) -2)" "((< (- e p) 4) -2) ((<= quota 0) -4)"
+      (at-point "h [] 0 0 0 1 9 0"))
+    (list "M323_start_iff" "start_iff" "((= tag 10) (and" "((= tag 11) (and"
+      (at-point "h true 10 0 1 0 255"))
+    (list "M324_lenenc_sound" "lenenc_sound" "((> k (- n i)) -7)" "((> k (+ (- n i) 1)) -7)"
+      (at-point "h [0,0,0,0,252,251,0] 0 9 0 2 true (by decide +kernel) (by\n    intro i a b\n    have c : i = 0 \\/ i = 1 := by omega\n    rcases c with rfl | rfl <;> decide +kernel) (by decide +kernel)"))
+    (list "M325_lenenc_sound" "lenenc_sound" "15) -8)" "16) -8)"
+      (at-point "h [0,0,0,0,254,0,0,0,0,0,0,0,16] 0 99 0 9 true (by decide +kernel) (by\n    intro i a b\n    have c : i = 0 \\/ i = 1 \\/ i = 2 \\/ i = 3 \\/ i = 4 \\/ i = 5 \\/ i = 6 \\/ i = 7 \\/ i = 8 := by omega\n    rcases c with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> decide +kernel) (by decide +kernel)"))
+    (list "M326_lenenc_sound" "lenenc_sound" "15) -8)" "255) -8)"
+      (at-point "h [0,0,0,0,254,0,0,0,0,0,0,0,16] 0 99 0 9 true (by decide +kernel) (by\n    intro i a b\n    have c : i = 0 \\/ i = 1 \\/ i = 2 \\/ i = 3 \\/ i = 4 \\/ i = 5 \\/ i = 6 \\/ i = 7 \\/ i = 8 := by omega\n    rcases c with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl <;> decide +kernel) (by decide +kernel)"))
+    (list "M327_framing_mapped" "framing_mapped" "(load b (+ (+ (+ p 4) i)" "(load b (+ (+ (+ p 5) i)"
+      (at-point "h [1,0,0,0,9] 0 5 0 9 9 1 (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) 0 (by decide +kernel) (by decide +kernel)"))
+    (list "M328_decode_sound" "decode_sound" "(<= off end) (<= end (u8-vec-len b)))\n      (lenenc" "(<= off end) (<= end (+ (u8-vec-len b) 1)))\n      (lenenc"
+      (at-point "h [5] 0 2 true (by decide +kernel) (by decide +kernel)"))
+    (list "M329_decode_string_sound" "decode_string_sound" "(> n (- end p)) -7" "(> n (- (+ end 1) p)) -7"
+      (at-point "h [2,9,9] 0 2 true (by decide +kernel)"))
+    (list "M330_utf8_scalar" "utf8_scalar" "(if (= a 224) 160 128)" "128"
+      (at-point "h 224 128 128 0"))
+    (list "M367_utf8_width_iff" "utf8_width_iff" "(between a 240 244)" "(and (between a 240 244) (not (= a 242)))"
+      (at-point "(h [] 0 1 0 0 242 128 128 128).2.2.2"))
+    (list "M331_text_sound" "text_sound" "(text? b p c (+ i k)" "(text? b p c (+ i (+ k 1))"
+      (at-point "(h [0,0,0,0,65,0] 0 9 0 2 false 2 (by decide +kernel) (by decide +kernel)).2 1 (by decide +kernel) (by decide +kernel)"))
+    (list "M332_string_end_sound" "string_end_sound" "((= a 0) (+ i 1))" "((= a 0) i)"
+      (at-point "(h [0,0,0,0,0] 0 9 0 true 1 (by decide +kernel) (by decide +kernel) (by decide +kernel)).1"))
+    (list "M333_ok_sound" "ok_sound" "((and (on? f 2) (< (- n (+ i" "((and (on? f 8) (< (- n (+ i"
+      (at-point "h [0,0,0,0,0,0,0] 0 9 3 2 (by\n    intro i a b\n    have c : i = 0 \\/ i = 1 \\/ i = 2 := by omega\n    rcases c with rfl | rfl | rfl <;> decide +kernel) (by decide +kernel)"))
+    (list "M334_err_sound" "err_sound" "(not (sqlstate? b p c 3))" "(sqlstate? b p c 3)"
+      (at-point "((h [0,0,0,0,255,1,1,1,1,1,1,1,1] 0 99 9 2 (by decide +kernel)).2.2 (by decide +kernel)).2.1"))
+    (list "M335_scramble_length" "scramble_length" "((> len 21) (- len 8))" "((> len 22) (- len 8))"
+      (at-point "h 32768 22"))
+    (list "M336_handshake_sound" "handshake_sound" "(not (= (oct b p c (+ z 12)) 0))" "(not (>= (oct b p c (+ z 12)) 0))"
+      (cat "intro h\n"
+        "  have g := h [0,0,0,0,10,0,1,0,0,0,65,66,67,68,69,70,71,72,1,255,127,255,2,0,0,0,21,0,0,0,0,0,0,0,0,0,0] 0 99 33 0 (by decide +kernel)\n"
+        "  obtain <(z, _, _, clean, filler, _)> := g\n"
+        "  have e : z = 2 := by\n"
+        "    apply Decidable.byContradiction; intro ne\n"
+        "    exact (clean 1 (by decide) (by omega)).1 (by decide +kernel)\n"
+        "  subst e; revert filler; decide +kernel"))
+    (list "M366_handshake_sound" "handshake_sound" "(and (on? f 4) (not plug) (not (= alen 0)))" "nil"
+      (cat "intro h\n"
+        "  have g := h [0,0,0,0,10,0,1,0,0,0,65,66,67,68,69,70,71,72,0,255,127,255,2,0,0,0,21,0,0,0,0,0,0,0,0,0,0] 0 99 33 13 (by decide +kernel)\n"
+        "  obtain <(z, _, _, clean, _, _, resv, _)> := g\n"
+        "  have e : z = 2 := by\n"
+        "    apply Decidable.byContradiction; intro ne\n"
+        "    exact (clean 1 (by decide) (by omega)).1 (by decide +kernel)\n"
+        "  subst e\n"
+        "  have x := resv (by decide +kernel) (by decide +kernel)\n"
+        "  revert x; decide +kernel"))
+    (list "M337_command_sound" "command_sound" "(if (= n 1) 0 -7))\n" "(if (>= n 1) 0 -7))\n"
+      (cat "intro h\n"
+        "  have x := h [0,0,0,0,1,0] 0 9 2 0 (by decide +kernel)\n"
+        "  dsimp only at x\n"
+        "  rw [show mysql_checked_oct_typed [0,0,0,0,1,0] 0 9 0 = 1 by decide +kernel] at x\n"
+        "  rcases x with <(_, e)> | <(e, _)> | <(e, _)> | <(e, _)> | <(e, _)> <;> exact absurd e (by decide)"))
+    (list "M338_reply_sound" "reply_sound" "((or (< n 7) (>= n 16777215)) -9)" "((or (< n 6) (>= n 16777215)) -9)"
+      (at-point "h [0,0,0,0,254,0,0,0,0,0] 0 9 6 17 (by decide +kernel)"))
+    (list "M363_reply_sound" "reply_sound" "(or (< n 7) (>= n 16777215))" "(< n 7)"
+      (at-point "h [0,0,0,0,254,0,0,0,0,0,0] 0 16777215 16777215 19 (by decide +kernel)"))
+    (list "M339_message_sound" "message_sound" "(if (< err 0) err n)" "(if (< err -9) err n)"
+      (cat "intro h\n"
+        "  obtain <(_, _, _, _, x)> := h [1,0,0,0,9] 0 5 0 9 9 0 0 0 1 (by decide +kernel) (by decide +kernel)\n"
+        "  revert x\n"
+        "  decide +kernel"))
+    (list "M340_validate_sound" "validate_sound" "(record m 0 0 0 -1 -1 0 0 0)" "(record m 0 1 0 -1 -1 0 0 0)"
+      (cat "intro h\n"
+        "  have t := h [] 0 0 0 1 0 0 (by decide +kernel)\n"
+        "  have key : forall p m z, m = [0,0,0,-1,-1,0,0,0] -> Commits [] 0 0 0 1 0 0 p m z -> z[1]? = some 0 := by\n"
+        "    intro p m z eq s\n"
+        "    cases s with\n"
+        "    | done => rw [eq]; rfl\n"
+        "    | fail _ _ _ _ _ => cases eq; rfl\n"
+        "    | commit msg fit _ _ _ =>\n"
+        "      cases eq\n"
+        "      obtain <(_, _, pos, _)> := msg\n"
+        "      have := Int.ediv_nonneg (Int.le_of_lt pos) (show (0:Int) <= 1 by decide)\n"
+        "      omega\n"
+        "  exact absurd (key _ _ _ rfl t) (by decide +kernel)"))
+    (list "M369_stream_sound" "stream_sound" "(and (>= (- e p) 4) (= (u24 b p) c))" "(= (u24 b p) c)"
+      (cat "intro h\n"
+        "  have t := h [1,0,0] 0 0 1 0 1 1 9 0 0 (-1) (-1) 0 0 1 (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)\n"
+        "  have key : forall p m z, p = 0 -> m = [0,0,0,-1,-1,0,0,0] -> z = [-2,0,0,-1,-1,0,0,3] -> Commits [1,0,0] 0 1 0 1 1 9 p m z -> False := by\n"
+        "    intro p m z hp hm hz s\n"
+        "    cases s with\n"
+        "    | done => omega\n"
+        "    | fail _ _ hc _ _ =>\n"
+        "      simp only [List.cons.injEq, and_true] at hz\n"
+        "      obtain <(hrc, _, _, _, _, _, hmsgs, hctx)> := hz\n"
+        "      rw [hrc, hmsgs] at hctx\n"
+        "      grind\n"
+        "    | commit msg _ _ inside _ =>\n"
+        "      obtain <(_, _, pos, _)> := msg\n"
+        "      have := Int.ediv_nonneg (Int.le_of_lt pos) (show (0:Int) <= 1 by decide)\n"
+        "      omega\n"
+        "  exact key _ _ _ rfl rfl (by decide +kernel) t"))
+    (list "M341_validate_bounds" "validate_bounds" "(record m 0 0 0 -1 -1 0 0 0)" "(record m 0 0 0 -1 -1 0 1 0)"
+      (cat "intro h\n"
+        "  obtain <(rc, k, used, first, seq, big, msgs, ctx, e, _, _, a, _)> := h [] 0 0 0 1 0 0 (by decide +kernel)\n"
+        "  rw [show mysql_checked_mysql_validate_typed [] 0 0 0 1 0 0 = [0,0,0,-1,-1,0,1,0] by decide +kernel] at e\n"
+        "  simp only [List.cons.injEq, and_true] at e\n"
+        "  omega"))))
+
+;; Universal encoder images and round trips.
+(def- encoder-claims () -> (list (list str))
+  (list
+    (list "M342_lenenc_image" "lenenc_image" "(put-lenenc out wp v) out" "(put-lenenc out wp (+ v 1)) out"
+      (at-point "h [0] 0 5"))
+    (list "M343_packet_image" "packet_image" "(copy (head out wp n seq) (+ wp 4) b p n)" "(copy (head out wp n seq) (+ wp 3) b p n)"
+      (at-point "h [0,0,0,0,0] [7] 0 3 0 1"))
+    (list "M344_query_image" "query_image" "(+ wp 5) b p n" "(+ wp 4) b p n"
+      (at-point "h [0,0,0,0,0,0] [65] 0 0 1"))
+    (list "M345_command_images" "command_images" "(+ wp 5) id 4)" "(+ wp 5) id 3)"
+      (at-point "h [9,9,9,9,9,9,9,9,9] 0 16777216"))
+    (list "M346_ok_image" "ok_image" "(+ q 4) info 0" "(+ q 3) info 0"
+      (at-point "h [0,0,0,0,0,0,0,0,0,0,0,0] 0 1 0 0 0 0 [7]"))
+    (list "M347_err_image" "err_image" "(+ wp 13) msg" "(+ wp 12) msg"
+      (at-point "h [0,0,0,0,0,0,0,0,0,0,0,0,0,0] 0 1 1 [65,65,65,65,65] [66] (by decide +kernel)"))
+    (list "M348_eof_image" "eof_image" "(+ wp 7) status 2)" "(+ wp 7) status 1)"
+      (at-point "h [0,0,0,0,0,0,0,0,0] 0 0 0 256"))
+    (list "M349_handshake_image" "handshake_image" "(put k (+ z 44) 0) (+ z 45) plugin" "(put k (+ z 44) 0) (+ z 44) plugin"
+      (at-point "h (List.replicate 52 0) [] (List.replicate 20 65) [66] 0 0 557056 0 0"))
+    (list "M350_fresh_images" "fresh_images" "(fresh (mysql-com-query-size b p n)) 0" "(fresh (mysql-com-query-size b p n)) 1"
+      (at-point "h [65] 0 0 0 1"))
+    (list "M351_fresh_images" "fresh_images" "(mysql-packet-size seq n) -1)) 0" "(mysql-packet-size seq n) -1)) 1"
+      (at-point "h [65] 0 0 0 1"))
+    (list "M352_lenenc_round_trip" "lenenc_round_trip" "0 (- end off) strict" "0 (- end 1) strict"
+      (at-point "h 5 true (by decide +kernel) (by decide +kernel)"))
+    (list "M353_packet_commit" "packet_commit" "(+ msgs 1) 0)" "(+ msgs 1) 1)"
+      (at-point "h 0 [14] 14 0 1 1 (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)"))
+    (list "M354_query_round_trip" "query_round_trip" "(= tag 3)" "(= tag 4)"
+      (at-point "h [65] 0 1 0 1 9 (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)"))
+    (list "M355_command_round_trip" "command_round_trip" "(= tag 14) (= tag 31)" "(= tag 13) (= tag 31)"
+      (at-point "h 0 0 1 9 (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)"))
+    (list "M356_ok_round_trip" "ok_round_trip" "(+ 1 (int-size (oct b p c 1)))" "(+ 2 (int-size (oct b p c 1)))"
+      (at-point "h 0 0 0 0 0 3 1 99 [] (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)"))
+    (list "M357_eof_round_trip" "eof_round_trip" "(if (on? f 2) 5 1)" "(if (on? f 2) 4 1)"
+      (at-point "h 0 0 0 3 1 9 (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)"))
+    (list "M358_err_round_trip" "err_round_trip" "(if (on? f 2) 9 3)) -7" "(if (on? f 2) 15 3)) -7"
+      (at-point "h 0 0 3 1 99 [65,65,65,65,65] [] (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)"))
+    (list "M359_handshake_round_trip" "handshake_round_trip" "(on? f 8) (handshake" "(on? f 16) (handshake"
+      (at-point "h [] (List.replicate 20 65) [] 0 557056 0 0 9 1 99 (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)"))))
+
+;; Join the per-theorem catalogs in order.
+(def- concat ((xs (list (list (list str))))) -> (list (list str))
+  (if (null xs) nil (append (car xs) (concat (cdr xs)))))
+
+;; Keep the mutation order deterministic across job counts.
+(def- mysql-mutants () -> (list (list str))
+  (concat
+    (list (command-edges) (text-edges) (utf8-edges) (integer-edges) (string-edges) (ok-edges) (reply-edges) (err-edges) (greeting-edges) (scramble-edges) (filler-edges) (name-edges) (sequence-edges) (budget-edges) (chunk-edges) (argument-edges) (rollback-edges) (size-edges) (greeting-size-edges) (encoder-goldens)
+          (validator-claims) (encoder-claims))))
+
+;; Replace the unique occurrence of `needle` in `haystack`; returns `(nil . haystack)` if 0 or >= 2 hits.
+(def- replace-unique ((haystack str) (needle str) (repl str)) -> (values bool str)
+  (let ((idx (string-find haystack needle 0)))
+    (if (or (fx< idx 0) (fx>= (string-find haystack needle (fx+ idx 1)) 0))
+      (values nil haystack)
+      (values t (cat (sub haystack 0 idx) (cat repl (sub haystack (fx+ idx (len needle)) (len haystack))))))))
+
+;; Lookup roots column for `mod-name` in `bench/verify/mysql_checked/mysql_roots.txt`.
+(def- find-manifest-roots ((lines (list str)) (mod-name str)) -> str
+  (if (null lines)
+    ""
+    (let* ((ln (s/trim (car lines)))
+           (cols (if (fx> (len ln) 0) (s/split-str ln "|") nil)))
+      (if (and (fx= (length cols) 4) (equal (car cols) mod-name))
+        (nth 3 cols)
+        (find-manifest-roots (cdr lines) mod-name)))))
+
+;; Return true when `t0` starts a new top-level Lean declaration or boundary ending the previous theorem.
+(def- thm-boundary-line? ((t0 str)) -> bool
+  (or (s/starts-with t0 "theorem ") (s/starts-with t0 "private theorem ") (s/starts-with t0 "set_option ")
+      (s/starts-with t0 "#print axioms ")
+      (s/starts-with t0 "inductive ") (s/starts-with t0 "def ") (s/starts-with t0 "abbrev ")
+      (s/starts-with t0 "private def ") (s/starts-with t0 "end ")))
+
+;; Scan exact Lean identifier end index starting at `i`.
+(def- scan-ident-end ((st str) (i i64)) -> i64
+  (if (fx>= i (len st))
+    i
+    (let ((c (byte st i)))
+      (if (or (fx= c 32) (fx= c 9) (fx= c 13) (fx= c 58) (fx= c 40) (fx= c 123) (fx= c 91))
+        i
+        (scan-ident-end st (fx+ i 1))))))
+
+;; Single-pass O(lines) indexer for top-level public `theorem <name>` spans, stopping at `#print axioms `.
+(def- index-thm-spans-loop ((lines (list str)) (ln i64) (cur-name str) (cur-start i64)
+                            (acc (map str (pair i64 i64)))) -> (map str (pair i64 i64))
+  (if (null lines)
+    (if (fx> (len cur-name) 0) (put acc cur-name (cons cur-start (fx- ln 1))) acc)
+    (let* ((t0 (car lines))
+           (acc1 (if (and (fx> (len cur-name) 0) (thm-boundary-line? t0))
+                   (put acc cur-name (cons cur-start (fx- ln 1)))
+                   acc)))
+      (cond
+        ((s/starts-with t0 "#print axioms ") acc1)
+        ((s/starts-with t0 "theorem ")
+         (let ((nm (sub t0 8 (scan-ident-end t0 8))))
+           (index-thm-spans-loop (cdr lines) (fx+ ln 1) nm ln acc1)))
+        ((thm-boundary-line? t0)
+         (index-thm-spans-loop (cdr lines) (fx+ ln 1) "" -1 acc1))
+        (t
+         (index-thm-spans-loop (cdr lines) (fx+ ln 1) cur-name cur-start acc1))))))
+
+;; Build O(lines) map from top-level public theorem name to 1-indexed `[start . end]` span.
+(def- index-thm-spans ((lines (list str))) -> (map str (pair i64 i64))
+  (index-thm-spans-loop lines 1 "" -1 (make-map)))
+
+;; O(1) lookup of 1-indexed `[start . end]` line span for an exact public theorem name.
+(def- find-thm-span ((idx (map str (pair i64 i64))) (target-thm str)) -> (pair i64 i64)
+  (let ((sp (get idx target-thm)))
+    (if (null sp) (cons -1 -1) sp)))
+
+;; Return the pinned expected mutant catalog size (372).
+(def- expected-mutant-count () -> i64 372)
+
+;; Every public companion theorem must be the target of at least one edit (61).
+(def- expected-theorem-count () -> i64 61)
+
+;; Check for duplicate mutant IDs in O(M) via `(map str bool)`.
+(def- find-dup-id ((ms (list (list str))) (seen (map str bool))) -> str
+  (if (null ms)
+    ""
+    (let ((id (car (car ms))))
+      (if (not (null (get seen id))) id (find-dup-id (cdr ms) (put seen id t))))))
+
+;; Check for duplicate `(needle, repl)` edit pairs in O(M) via `(map str bool)`.
+(def- find-dup-edit ((ms (list (list str))) (seen (map str bool))) -> str
+  (if (null ms)
+    ""
+    (let* ((m (car ms))
+           (key (cat (nth 2 m) (cat "\n>>>\n" (nth 3 m)))))
+      (if (not (null (get seen key))) (car m) (find-dup-edit (cdr ms) (put seen key t))))))
+
+;; Count unique targeted public theorems across `ms` in O(M) via `(map str bool)`.
+(def- count-unique-targets ((ms (list (list str))) (seen (map str bool)) (n i64)) -> i64
+  (if (null ms)
+    n
+    (let ((thm (nth 1 (car ms))))
+      (if (not (null (get seen thm)))
+        (count-unique-targets (cdr ms) seen n)
+        (count-unique-targets (cdr ms) (put seen thm t) (fx+ n 1))))))
+
+;; Return the first target theorem missing from the public theorem index, or `""` if all exist.
+(def- find-missing-target ((ms (list (list str))) (thm-idx (map str (pair i64 i64)))) -> str
+  (if (null ms)
+    ""
+    (let ((thm (nth 1 (car ms))))
+      (if (fx< (car (find-thm-span thm-idx thm)) 0)
+        thm
+        (find-missing-target (cdr ms) thm-idx)))))
+
+;; Return the first mutant ID whose edit needle fails to match uniquely in `src`, or `""` if all match.
+(def- find-bad-needle ((ms (list (list str))) (src str)) -> str
+  (if (null ms)
+    ""
+    (let* ((m (car ms))
+           (needle (nth 2 m))
+           (repl (nth 3 m)))
+      (bind ((ok bool) (_out str)) (replace-unique src needle repl)
+        (if ok (find-bad-needle (cdr ms) src) (car m))))))
+
+;; Validate mutant catalog cardinality, uniqueness, public theorem coverage, and unique edit needles.
+(def- validate-mutant-catalog ((ms (list (list str))) (thm-idx (map str (pair i64 i64)))
+                               (src str)) -> bool !io
+  (let ((cnt (length ms))
+        (exp (expected-mutant-count))
+        (ut (count-unique-targets ms (make-map) 0))
+        (exp-t (expected-theorem-count))
+        (dup (find-dup-id ms (make-map)))
+        (dup-e (find-dup-edit ms (make-map)))
+        (miss (find-missing-target ms thm-idx))
+        (bad-n (find-bad-needle ms src)))
+    (cond
+      ((not (fx= cnt exp))
+       (progn (print-err (cat "[FAIL] mysql mutants: expected " (str exp) " mutants, found " (str cnt))) nil))
+      ((not (fx= ut exp-t))
+       (progn (print-err (cat "[FAIL] mysql mutants: expected " (str exp-t) " unique public theorems, found " (str ut))) nil))
+      ((fx> (len dup) 0)
+       (progn (print-err (cat "[FAIL] mysql mutants: duplicate mutant id " dup)) nil))
+      ((fx> (len dup-e) 0)
+       (progn (print-err (cat "[FAIL] mysql mutants: duplicate mutant edit on " dup-e)) nil))
+      ((fx> (len miss) 0)
+       (progn (print-err (cat "[FAIL] mysql mutants: target theorem not public in proof file: " miss)) nil))
+      ((fx> (len bad-n) 0)
+       (progn (print-err (cat "[FAIL] mysql mutants: needle not unique in lib/checked_mods/mysql_checked.aln: " bad-n)) nil))
+      (t t))))
+
+;; Parse `--lean <path>` CLI argument or fall back to `sh/find-lean`.
+(def- parse-lean-arg ((args (list str))) -> str (!fs-ro !exec !try)
+  (cond
+    ((null args) (let ((l (sh/find-lean))) (if (stringp l) l "")))
+    ((and (equal (car args) "--lean") (pairp (cdr args))) (cadr args))
+    (else (parse-lean-arg (cdr args)))))
+
+;; Clamp parallel job count to `1..2`.
+(def- clamp-jobs ((j i64)) -> i64
+  (cond ((fx< j 1) 1) ((fx> j 2) 2) (t j)))
+
+;; Parse `--jobs <N>` CLI argument or `MYSQL_MUTANT_JOBS` env var (default 2).
+(def- parse-jobs-arg ((args (list str))) -> i64 (!io !exec)
+  (cond
+    ((null args)
+     (let ((ev (sh/getenv "MYSQL_MUTANT_JOBS")))
+       (if (and (stringp ev) (fx> (len ev) 0)) (clamp-jobs (int ev)) 2)))
+    ((and (equal (car args) "--jobs") (pairp (cdr args))) (clamp-jobs (int (cadr args))))
+    (else (parse-jobs-arg (cdr args)))))
+
+;; Return true iff `flag` appears in CLI `args`.
+(def- has-flag? ((args (list str)) (flag str)) -> bool
+  (cond
+    ((null args) nil)
+    ((equal (car args) flag) t)
+    (t (has-flag? (cdr args) flag))))
+
+;; Precompile shared `.olean` files once and verify unmutated `MysqlCheckedProof.lean` compiles cleanly.
+(def- build-positive-control ((lean-bin str) (base-dir str) (proof-file str)) -> bool (!io !fs !exec !try)
+  (let* ((lp (cat "LEAN_PATH=" base-dir))
+         (r0 (sh/exec-cmd (list "/usr/bin/env" lp lean-bin "-DwarningAsError=true"
+                                "-o" (sh/path-join base-dir "AlienPrelude.olean")
+                                "bench/verify/AlienPrelude.lean") ""))
+         (r1 (if (fx= (at r0 0) 0)
+               (sh/exec-cmd (list "/usr/bin/env" lp lean-bin "-DwarningAsError=true"
+                                  "-o" (sh/path-join base-dir "AlienTypedPrelude.olean")
+                                  "bench/verify/AlienTypedPrelude.lean") "")
+               r0))
+         (r2 (if (fx= (at r1 0) 0)
+               (sh/exec-cmd (list "/usr/bin/env" lp lean-bin "-DwarningAsError=true"
+                                  "-o" (sh/path-join base-dir "MysqlCheckedExtracted.olean")
+                                  "bench/verify/mysql_checked/MysqlCheckedExtracted.lean") "")
+               r1))
+         (r3 (if (fx= (at r2 0) 0)
+               (sh/exec-cmd (list "/usr/bin/env" lp lean-bin "-DwarningAsError=true" proof-file) "")
+               r2)))
+    (if (fx= (at r3 0) 0)
+      (progn (print "[PASS] positive control: unmutated MysqlCheckedProof.lean compiles cleanly") t)
+      (progn (print-err (cat "[FAIL] positive control failed: " (at r3 1) (at r3 2))) nil))))
+
+;; Name declared by a theorem or definition line, or the empty string for options and other commands.
+(def- decl-name ((ln str) (heads (list str))) -> str
+  (cond ((null heads) "")
+        ((s/starts-with ln (car heads)) (sub ln (len (car heads)) (scan-ident-end ln (len (car heads)))))
+        (t (decl-name ln (cdr heads)))))
+
+;; Every declaration keyword used by the proof file.
+(def- theorem-name ((ln str)) -> str
+  (decl-name ln (list "theorem " "private theorem " "def " "private def " "abbrev " "inductive ")))
+
+;; Split into declarations, last first, each with its lines reversed. Only options and the header are unnamed.
+(def- blocks ((xs (list str)) (name str) (cur (list str)) (acc (list (pair str (list str))))) -> (list (pair str (list str)))
+  (cond ((or (null xs) (s/starts-with (car xs) "#print axioms ")) (cons (cons name cur) acc))
+        ((thm-boundary-line? (car xs)) (blocks (cdr xs) (theorem-name (car xs)) (list (car xs)) (cons (cons name cur) acc)))
+        (t (blocks (cdr xs) name (cons (car xs) cur) acc))))
+
+;; Bytes that extend a Lean identifier.
+(def- ident-byte? ((c i64)) -> bool
+  (or (and (>= c 48) (<= c 57)) (and (>= c 65) (<= c 90)) (and (>= c 97) (<= c 122)) (= c 95) (= c 39)))
+
+;; Whole-identifier occurrence at or after `i`.
+(def- mentions? ((text str) (name str) (i i64)) -> bool
+  (let* ((p (string-find text name i)) (q (+ p (len name))))
+    (and (>= p 0)
+         (or (and (or (= p 0) (not (ident-byte? (byte text (- p 1))))) (or (>= q (len text)) (not (ident-byte? (byte text q)))))
+             (mentions? text name (+ p 1))))))
+
+;; Move reversed lines to the front of `acc`, optionally blanked to preserve line numbers.
+(def- lay ((xs (list str)) (keep bool) (acc (list str))) -> (list str)
+  (if (null xs) acc (lay (cdr xs) keep (cons (if keep (car xs) "") acc))))
+
+;; Walk back from the target. Keep exactly the definitions and theorems it transitively names, so a
+;; diagnostic on the target line span is neither a cascade nor a failure of an unrelated claim.
+(def- isolate ((bs (list (pair str (list str)))) (target str) (need str) (acc (list str))) -> str
+  (if (null bs) (string-join acc "\n")
+    (let* ((name (car (car bs))) (xs (cdr (car bs))) (hit (equal name target)))
+      (if (and (= (len need) 0) (not hit)) (isolate (cdr bs) target need acc)
+        (let ((keep (or hit (= (len name) 0) (mentions? need name 0))))
+          (isolate (cdr bs) target (if (and keep (> (len name) 0)) (cat need "\n" (string-join xs "\n")) need)
+                   (lay xs keep acc)))))))
+
+;; First colon outside every bracket: the end of the theorem's binders.
+(def- colon ((text str) (i i64) (depth i64)) -> i64
+  (if (>= i (len text)) -1
+    (let ((c (byte text i)))
+      (cond ((or (= c 40) (= c 91) (= c 123)) (colon text (+ i 1) (+ depth 1)))
+            ((or (= c 41) (= c 93) (= c 125)) (colon text (+ i 1) (- depth 1)))
+            ((and (= c 58) (= depth 0)) i) (t (colon text (+ i 1) depth))))))
+
+;; Require a separate kernel proof of the negated statement too, quantifiers included. In particular,
+;; a failed tactic or stuck reduction alone can never count as a semantic kill.
+(def- counterexample ((root str) (target str) (proof str) (script str)) -> bool (!fs !try)
+  (let* ((decl (cat "\ntheorem " target " ")) (i (string-find proof decl 0)) (b (+ i (len decl)))
+         (c (if (< i 0) -1 (colon proof b 0))) (e (if (< c 0) -1 (string-find proof " := by" c))))
+    (and (> e 0)
+         (let ((binders (s/trim (sub proof b c))))
+           (sh/write-atomic (sh/path-join root "Counterexample.lean")
+             (cat (sub proof 0 (+ i 1)) "set_option linter.unusedVariables false in\ntheorem " target " : Not (" (if (= (len binders) 0) "" (cat "forall " binders ", "))
+                  (sub proof (+ c 1) e) ") := by\n  " script "\n#print axioms " target "\n") 420)))))
+
+;; Closed regression theorems are decidable; quantified claims carry an explicit refutation script. This file
+;; stays ASCII, so scripts spell Lean's anonymous-constructor brackets as `<(` and `)>`.
+(def- refutation ((m (list str))) -> str
+  (if (= (length m) 5)
+    (s/replace-all (s/replace-all (nth 4 m) "<(" (s/hex-to-bytes "e29fa8")) ")>" (s/hex-to-bytes "e29fa9"))
+    "decide +kernel"))
+
+;; Store an independent module and proof per worker. No shared mutable compiler input.
+(def- prepare ((dir str) (ms (list (list str))) (src str) (decls (list (pair str (list str))))) -> bool (!fs !try)
+  (or (null ms)
+      (let* ((m (car ms)) (root (sh/path-join dir (car m)))
+             (pin (isolate decls (nth 1 m) "" nil)))
+        (bind ((ok bool) (body str)) (replace-unique src (nth 2 m) (nth 3 m))
+          (and ok (sh/mkdir-p root) (sh/write-atomic (sh/path-join root "mysql_checked.aln") body 420)
+               (sh/write-atomic (sh/path-join root "MysqlCheckedProof.lean") pin 420)
+               (counterexample root (nth 1 m) pin (refutation m))
+               (prepare dir (cdr ms) src decls))))))
+
+;; Lean name of the typed companion of a manifest root.
+(def- typed-name ((root str)) -> str
+  (cat (s/replace-all (s/replace-all (s/replace-all root "/" "_") "-" "_") "?" "_p") "_typed"))
+
+;; Extract only the functions the isolated proof names; the extractor adds their callees. The unmutated
+;; full extraction and proof are checked first, so this narrows the work, not the claim.
+(def- needed-roots ((roots (list str)) (pin str) (acc str)) -> str
+  (if (null roots) acc
+    (needed-roots (cdr roots) pin
+      (if (mentions? pin (typed-name (car roots)) 0) (if (= (len acc) 0) (car roots) (cat acc "," (car roots))) acc))))
+
+;; Compile and execute the same unit suite for each edited module, in the pure sandbox and under a hard
+;; process limit. Keep all Lean dependencies on the isolated path, with the mutant's own module first.
+(def- jobs-for ((dir str) (base str) (ms (list (list str))) (lean str) (roots str) (phase i64))
+    -> (list (tuple str (list (? str)) (? (list (pair str (? str)))) (? str) i64)) (!fs-ro !try)
+  (if (null ms) nil
+    (let* ((label (car (car ms))) (root (sh/path-join dir label))
+           (entry (sh/path-join root "mysql_checked.aln")) (exp (sh/path-join root "expanded.aln"))
+           (ext (sh/path-join root "MysqlCheckedExtracted.lean")) (ol (sh/path-join root "MysqlCheckedExtracted.olean"))
+           (proof (sh/path-join root "MysqlCheckedProof.lean"))
+           (lp (list (cons "LEAN_PATH" (cat root ":" base))))
+           (cmd (case phase
+                  (0 (list "/usr/bin/timeout" "-k" "5" "100" "./build/alien" "--strict-types" "--caps" "none" "--lib-dir" root "--file" "tests/stdlib/checked/mysql_checked_test.aln" "--run" "main"))
+                  (1 (list "./build/alien" "--expand-macros" "--lib-dir" root "--file" entry "--out" exp))
+                  (2 (list "./build/alien-lean" "--file" exp "--roots" (needed-roots (s/split-str roots ",") (sh/read-file-or proof "") "") "--module" "MysqlCheckedExtracted"
+                           "--typed" "--import-prelude" "--out" ext))
+                  (3 (list lean "-j1" "-R" root "-DwarningAsError=true" "-o" ol ext))
+                  (4 (list lean "-j1" "-DwarningAsError=true" (sh/path-join root "Counterexample.lean")))
+                  (else (list lean "-j1" "-DwarningAsError=true" proof)))))
+      (cons (vec label cmd lp nil 120) (jobs-for dir base (cdr ms) lean roots phase)))))
+
+;; A runtime assertion (or the pinned checked overflow) is mandatory. Crashes and setup errors fail closed.
+(def- check-batch ((dir str) (ms (list (list str))) (idx (map str (pair i64 i64))) (phase i64)
+                   (rs (list (tuple str i64 str str i64)))) -> bool !io
+  (if (or (null ms) (null rs)) (and (null ms) (null rs))
+    (let* ((m (car ms)) (label (car m)) (u (car rs)) (rc (at u 1)) (out (at u 2)) (err (at u 3))
+           (target (nth 1 m)) (span (find-thm-span idx target))
+           (pfx (cat (sh/path-join dir label) "/MysqlCheckedProof.lean:"))
+           (ok (and (equal (at u 0) label)
+                    (case phase
+                      (0 (or (runtime-kill? rc out err) (trap? label rc out err)))
+                      (4 (refute-ok? target rc out err))
+                      (5 (pinned-kill? rc out err pfx (car span) (cdr span) (= (length m) 5)))
+                      (else (= rc 0))))))
+      (if ok
+        (progn (if (= phase 5) (print-err (cat "[PASS] " label " runtime + Lean KILLED in " target " rc=1")) nil)
+               (check-batch dir (cdr ms) idx phase (cdr rs)))
+        (progn (print-err (cat "[FAIL] " label " phase=" (str phase) " rc=" (str rc) " " out err)) nil)))))
+
+;; Never run proof classification unless runtime, expansion, extraction and compilation succeeded.
+(def- phases ((dir str) (base str) (ms (list (list str))) (lean str) (roots str) (phase i64)
+              (idx (map str (pair i64 i64))) (workers i64)) -> bool (!io !fs !exec !actors !try)
+  (or (> phase 5)
+      (and (check-batch dir ms idx phase (sh/run-parallel workers (jobs-for dir base ms lean roots phase)))
+           (phases dir base ms lean roots (+ phase 1) idx workers))))
+
+;; Destroy each batch immediately; peak temporary disk use is independent of catalog size.
+(def- batches ((base str) (ms (list (list str))) (src str) (decls (list (pair str (list str)))) (idx (map str (pair i64 i64)))
+               (lean str) (roots str) (workers i64)) -> bool (!io !fs !exec !actors !try)
+  (or (null ms)
+      (let* ((pair (and (= workers 2) (pairp (cdr ms))))
+             (batch (if pair (list (car ms) (cadr ms)) (list (car ms)))))
+        (and (sh/with-temp-dir "mysql-batch"
+               (lambda ((dir str))
+                 (and (prepare dir batch src decls) (phases dir base batch lean roots 0 idx workers))))
+             (batches base (if pair (cddr ms) (cdr ms)) src decls idx lean roots workers)))))
+
+;; Compile a genuine negative control and reject its error outside the pinned span.
+(def- negative ((base str) (lean str)) -> bool (!fs !exec !try)
+  (let ((file (sh/path-join base "Control.lean")))
+    (and (sh/write-atomic file "import MysqlCheckedExtracted\ntheorem mysqlNegativeControl : 1 = 2 := by decide +kernel\n" 420)
+         (let* ((z (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" base) lean "-j1" file) "")) (pfx (cat file ":")))
+           (and (direct-kill? (at z 0) (at z 1) (at z 2) pfx 2 2)
+                (not (direct-kill? (at z 0) (at z 1) (at z 2) pfx 3 4)))))))
+
+;; Require a passing runtime baseline as well as the unmutated full Lean proof.
+(def- suite ((lean str) (workers i64)) -> bool (!io !fs !exec !actors !try)
+  (let* ((proof "bench/verify/mysql_checked/MysqlCheckedProof.lean") (lines (s/split-lines (sh/read-file-or proof "")))
+         (idx (index-thm-spans lines)) (ms (mysql-mutants))
+         (src (sh/read-file-or (mp/locate "." "lib/mysql_checked.aln") ""))
+         (roots (find-manifest-roots (s/split-lines (sh/read-file-or "bench/verify/mysql_checked/mysql_roots.txt" ""))
+                                     "MysqlCheckedExtracted"))
+         (z (sh/exec-cmd (list "./build/alien" "--lib-dir" "lib" "--file" "tests/stdlib/checked/mysql_checked_test.aln" "--run" "main") "")))
+    (and (= (at z 0) 0) (s/contains (at z 1) "MYSQL_CHECKED_OK ALL_TESTS_PASSED")
+         (> (len roots) 0) (validate-mutant-catalog ms idx src)
+         (sh/with-temp-dir "mysql-control"
+           (lambda ((base str))
+             (and (build-positive-control lean base proof) (negative base lean)
+                  (batches base ms src (blocks lines "" nil nil) idx lean roots workers)))))))
+
+;; The standard gate always runs all 510000 fuzz inputs and the whole catalog.
+(def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
+  (let ((args (cdr (sys-argv))))
+    (cond ((not (controls?)) (progn (print-err "[FAIL] classifier self-controls") 1))
+          ((not (fuzz)) 1) ((has-flag? args "--fuzz-only") 0)
+          ((not (suite (parse-lean-arg args) (parse-jobs-arg args))) (progn (print-err "[FAIL] MySQL mutation gate") 1))
+          (t (progn (let ((n (str (expected-mutant-count))))
+                    (print (cat "[PASS] " n "/" n " runtime + target-pinned Lean kills (rc=1); 0 timeouts or infrastructure failures"))) 0)))))

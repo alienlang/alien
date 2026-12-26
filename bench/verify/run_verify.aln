@@ -3914,6 +3914,9 @@
     (vec "RespCheckedExtracted" 'extracted-typed "bench/verify/resp_checked/RespCheckedExtracted.lean"
          "lib/resp_checked.aln"
          "@manifest:bench/verify/resp_checked/resp_roots.txt")
+    (vec "MysqlCheckedExtracted" 'extracted-typed "bench/verify/mysql_checked/MysqlCheckedExtracted.lean"
+         "lib/checked_mods/mysql_checked.aln"
+         "@manifest:bench/verify/mysql_checked/mysql_roots.txt")
     (vec "EbmlCheckedExtracted" 'extracted-typed "bench/verify/ebml_checked/EbmlCheckedExtracted.lean"
          "lib/ebml_checked.aln"
          "@manifest:bench/verify/ebml_checked/ebml_roots.txt")
@@ -12511,6 +12514,15 @@
           (cons 'err (cat label ": forbidden import '" bad "' outside strict resp_checked Init-only allowlist")))
          ((null (member "RespCheckedExtracted" imps))
           (cons 'err (cat label ": missing mandatory 'import RespCheckedExtracted'")))
+         (t (cons 'ok nil)))))
+    ((equal label "MysqlCheckedProof.lean")
+     (let* ((imps (rv-lean-file-imports raw))
+            (bad (rv-first-disallowed-import imps (list "Init" "AlienPrelude" "AlienTypedPrelude" "MysqlCheckedExtracted"))))
+       (cond
+         ((not (null bad))
+          (cons 'err (cat label ": forbidden import '" bad "' outside strict mysql_checked Init-only allowlist")))
+         ((null (member "MysqlCheckedExtracted" imps))
+          (cons 'err (cat label ": missing mandatory 'import MysqlCheckedExtracted'")))
          (t (cons 'ok nil)))))
     ((equal label "EbmlCheckedProof.lean")
      (let* ((imps (rv-lean-file-imports raw))
