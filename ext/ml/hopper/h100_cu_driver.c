@@ -1,8 +1,4 @@
-/* Zero-CUDA-header C11 CUDA Driver API shim (dlopen("libcuda.so.1")) for Pure-Alien Hopper Batch 1 & 2.
- * Uses CUDA 12.5+ CUlibrary (once-per-process condvar-serialized load into fixed 8-slot table), full
- * entry-to-return PTHREAD_CANCEL_DISABLE (deferred POSIX cancellation only), per-(kernel, dev) >48KB
- * SMEM opt-in cache, exact CUresult propagation (Batch 1), and pinned cuMemFreeAsync cleanup.
- */
+/* C11 CUDA Driver API shim (dlopen("libcuda.so.1")) for Pure-Alien Hopper & AlienServe. */
 #ifndef _POSIX_C_SOURCE
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -17,6 +13,8 @@ typedef void *CUcontext, *CUlibrary, *CUkernel, *CUfunction, *CUstream;
 enum { CU_OK = 0, CU_ERR_NOT_INIT = 3, CU_ERR_CTX_DEAD = 709, MIN_DRV_VER = 12050, MAX_MODS = 8, MAX_FNS = 48, MAX_ARCH = 32, MAX_SMEM_C = 64 };
 #define H100_HIDDEN __attribute__((visibility("hidden")))
 #define H100_EXPORT __attribute__((visibility("default")))
+#define MU_LOCK() pthread_mutex_lock(&g_mu)
+#define MU_UNLOCK() pthread_mutex_unlock(&g_mu)
 #ifdef ALIEN_H100_BATCH1
 #define H100_TAG "alien_h100_batch1"
 #elif defined(ALIEN_H100_DRV_ONLY)
@@ -44,6 +42,7 @@ static CUresult (*f_launch)(CUfunction, unsigned, unsigned, unsigned, unsigned, 
 static CUresult (*f_alloc_async)(uint64_t *, size_t, CUstream), (*f_free_async)(uint64_t, CUstream);
 static CUresult (*f_memset_d8)(uint64_t, unsigned char, size_t, CUstream), (*f_kern_attr)(int, int, CUkernel, CUdevice);
 static CUresult (*f_tmap_2d)(void *, int, uint32_t, void *, const uint64_t *, const uint64_t *, const uint32_t *, const uint32_t *, int, int, int, int);
+static CUresult (*f_ctx_set)(CUcontext), (*f_graph_launch)(void *, CUstream);
 typedef struct { CUcontext ctx; unsigned long long cid; CUresult err; int8_t pushed; } CtxGuard;
 typedef struct { CUlibrary lib; int32_t n_fns; int8_t loading; char fn_names[MAX_FNS][64]; CUkernel kerns[MAX_FNS]; } LibSlot;
 typedef struct { unsigned long long cid; int32_t is_sm90a; uint64_t tick; } ArchSlot;
@@ -60,15 +59,15 @@ static void cu_load_syms_locked(void) {
     g_lib = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_LOCAL); if (!g_lib) g_lib = dlopen("libcuda.so", RTLD_LAZY | RTLD_LOCAL);
     if (!g_lib) return;
     const struct { void *dst; const char *a, *b; } tab[] = {
-        {&f_init, "cuInit", NULL}, {&f_drv_ver, "cuDriverGetVersion", NULL}, {&f_ctx_dev, "cuCtxGetDevice", NULL},
-        {&f_ctx_get, "cuCtxGetCurrent", NULL}, {&f_ctx_push, "cuCtxPushCurrent_v2", "cuCtxPushCurrent"},
-        {&f_ctx_pop, "cuCtxPopCurrent_v2", "cuCtxPopCurrent"}, {&f_ctx_id, "cuCtxGetId", NULL},
-        {&f_stream_ctx, "cuStreamGetCtx", NULL}, {&f_prim_ret, "cuDevicePrimaryCtxRetain", NULL},
-        {&f_dev_attr, "cuDeviceGetAttribute", NULL}, {&f_lib_load, "cuLibraryLoadData", NULL},
-        {&f_lib_get_kern, "cuLibraryGetKernel", NULL}, {&f_launch, "cuLaunchKernel", NULL},
-        {&f_alloc_async, "cuMemAllocAsync", NULL}, {&f_free_async, "cuMemFreeAsync", NULL},
-        {&f_memset_d8, "cuMemsetD8Async", NULL}, {&f_kern_attr, "cuKernelSetAttribute", NULL},
-        {&f_tmap_2d, "cuTensorMapEncodeTiled", NULL}};
+        {&f_init, "cuInit", 0}, {&f_drv_ver, "cuDriverGetVersion", 0}, {&f_ctx_dev, "cuCtxGetDevice", 0},
+        {&f_ctx_get, "cuCtxGetCurrent", 0}, {&f_ctx_push, "cuCtxPushCurrent_v2", "cuCtxPushCurrent"},
+        {&f_ctx_pop, "cuCtxPopCurrent_v2", "cuCtxPopCurrent"}, {&f_ctx_id, "cuCtxGetId", 0},
+        {&f_stream_ctx, "cuStreamGetCtx", 0}, {&f_prim_ret, "cuDevicePrimaryCtxRetain", 0},
+        {&f_dev_attr, "cuDeviceGetAttribute", 0}, {&f_lib_load, "cuLibraryLoadData", 0},
+        {&f_lib_get_kern, "cuLibraryGetKernel", 0}, {&f_launch, "cuLaunchKernel", 0},
+        {&f_alloc_async, "cuMemAllocAsync", 0}, {&f_free_async, "cuMemFreeAsync", 0},
+        {&f_memset_d8, "cuMemsetD8Async", 0}, {&f_kern_attr, "cuKernelSetAttribute", 0},
+        {&f_tmap_2d, "cuTensorMapEncodeTiled", 0}, {&f_ctx_set, "cuCtxSetCurrent", 0}, {&f_graph_launch, "cuGraphLaunch", 0}};
     for (size_t i = 0; i < sizeof(tab) / sizeof(tab[0]); ++i) load_sym(tab[i].dst, tab[i].a, tab[i].b);
 }
 static int ctx_leave(CtxGuard *g) {
@@ -77,9 +76,14 @@ static int ctx_leave(CtxGuard *g) {
     if (rc != CU_OK) { g->err = rc; log_err("cuCtxPopCurrent", rc); return 0; }
     return 1;
 }
+static int32_t cu_finish(CtxGuard *g, CUresult rc, const char *op) {
+    int left = ctx_leave(g);
+    if (rc != CU_OK) { log_err(op, rc); return drv_err(rc); }
+    return left ? 0 : drv_err(g->err);
+}
 static int ctx_bind(CUstream stream, CtxGuard *g, int need_id) {
     memset(g, 0, sizeof(*g));
-    pthread_mutex_lock(&g_mu); cu_load_syms_locked(); pthread_mutex_unlock(&g_mu);
+    MU_LOCK(); cu_load_syms_locked(); MU_UNLOCK();
     if (!f_ctx_get) return 0;
     CUcontext cur = NULL, tgt = NULL; CUresult rc = f_ctx_get(&cur);
     if (rc == CU_ERR_NOT_INIT && f_init && (rc = f_init(0u)) == CU_OK) rc = f_ctx_get(&cur);
@@ -87,9 +91,9 @@ static int ctx_bind(CUstream stream, CtxGuard *g, int need_id) {
     if ((uintptr_t)stream > 2u) {
         if (!f_stream_ctx || (rc = f_stream_ctx(stream, &tgt)) != CU_OK || !tgt) { g->err = rc; log_err("cuStreamGetCtx", rc ? rc : -10); return 0; }
     } else if (!(tgt = cur)) {
-        pthread_mutex_lock(&g_mu);
-        if (!g_prim_ctx && f_prim_ret) { if ((rc = f_prim_ret(&g_prim_ctx, 0)) != CU_OK) g_prim_ctx = NULL; }
-        tgt = g_prim_ctx; pthread_mutex_unlock(&g_mu);
+        MU_LOCK();
+        if (!g_prim_ctx && f_prim_ret && (rc = f_prim_ret(&g_prim_ctx, 0)) != CU_OK) g_prim_ctx = NULL;
+        tgt = g_prim_ctx; MU_UNLOCK();
     }
     if (!tgt) { g->err = rc; log_err("cuDevicePrimaryCtxRetain", rc ? rc : -2); return 0; }
     if (tgt != cur) { if (!f_ctx_push || (rc = f_ctx_push(tgt)) != CU_OK) { g->err = rc; log_err("cuCtxPushCurrent", rc ? rc : -10); return 0; } g->pushed = 1; }
@@ -105,42 +109,37 @@ static int32_t cu_check_sm90a_i(void *stream) {
     CtxGuard g = {0}; int dver = 0;
     if (!ctx_bind((CUstream)stream, &g, 1)) return drv_chk(g.err);
     CUresult vr = f_drv_ver ? f_drv_ver(&dver) : 999;
-    if (vr != CU_OK) { (void)ctx_leave(&g); log_err("cuDriverGetVersion", vr); return drv_err(vr); }
+    if (vr != CU_OK) return cu_finish(&g, vr, "cuDriverGetVersion");
     if (dver < MIN_DRV_VER) { (void)ctx_leave(&g); log_err("cuDriverGetVersion", dver); return H100_UNSUP_RC; }
-    pthread_mutex_lock(&g_mu);
-    for (int32_t i = 0; i < g_n_arch; ++i) if (g_arch[i].cid == g.cid) {
-        g_arch[i].tick = ++g_tick; int32_t ok = g_arch[i].is_sm90a; pthread_mutex_unlock(&g_mu); return ctx_leave(&g) ? (ok ? 0 : H100_UNSUP_RC) : drv_err(g.err);
-    }
-    pthread_mutex_unlock(&g_mu);
+    MU_LOCK();
+    for (int32_t i = 0; i < g_n_arch; ++i) if (g_arch[i].cid == g.cid) { g_arch[i].tick = ++g_tick; int32_t ok = g_arch[i].is_sm90a; MU_UNLOCK(); return ctx_leave(&g) ? (ok ? 0 : H100_UNSUP_RC) : drv_err(g.err); }
+    MU_UNLOCK();
     CUdevice dev = 0; int maj = 0, min_cc = 0;
     CUresult r = (f_ctx_dev && f_dev_attr) ? f_ctx_dev(&dev) : 999;
     if (r == CU_OK) r = f_dev_attr(&maj, 75, dev);
     if (r == CU_OK) r = f_dev_attr(&min_cc, 76, dev);
-    if (r != CU_OK) { (void)ctx_leave(&g); log_err("cuDeviceGetAttribute", r); return drv_err(r); }
+    if (r != CU_OK) return cu_finish(&g, r, "cuDeviceGetAttribute");
     int32_t ok = (maj == 9 && min_cc == 0) ? 1 : 0, dst = -1;
-    pthread_mutex_lock(&g_mu);
+    MU_LOCK();
     for (int32_t i = 0; i < g_n_arch; ++i) if (g_arch[i].cid == g.cid) { dst = i; break; }
-    if (dst < 0) {
-        dst = g_n_arch < MAX_ARCH ? g_n_arch++ : 0;
-        if (dst == 0 && g_n_arch == MAX_ARCH) for (int32_t i = 1; i < MAX_ARCH; ++i) if (g_arch[i].tick < g_arch[dst].tick) dst = i;
-    }
+    if (dst < 0) { dst = g_n_arch < MAX_ARCH ? g_n_arch++ : 0; if (dst == 0 && g_n_arch == MAX_ARCH) for (int32_t i = 1; i < MAX_ARCH; ++i) if (g_arch[i].tick < g_arch[dst].tick) dst = i; }
     g_arch[dst] = (ArchSlot){.cid = g.cid, .is_sm90a = ok, .tick = ++g_tick};
-    pthread_mutex_unlock(&g_mu); return ctx_leave(&g) ? (ok ? 0 : H100_UNSUP_RC) : drv_err(g.err);
+    MU_UNLOCK(); return ctx_leave(&g) ? (ok ? 0 : H100_UNSUP_RC) : drv_err(g.err);
 }
 static int64_t cu_pin_mod_i(int32_t mod_id, const char *ptx, void *stream) {
     CtxGuard g = {0};
     if (mod_id <= 0 || mod_id >= MAX_MODS || !ctx_bind((CUstream)stream, &g, 1)) { (void)ctx_leave(&g); return drv_err(g.err); }
-    pthread_mutex_lock(&g_mu);
+    MU_LOCK();
     while (!g_libs[mod_id].lib && g_libs[mod_id].loading) pthread_cond_wait(&g_cv, &g_mu);
-    if (g_libs[mod_id].lib) { pthread_mutex_unlock(&g_mu); return ctx_leave(&g) ? (int64_t)mod_id : drv_err(g.err); }
-    if (!ptx || !ptx[0]) { pthread_mutex_unlock(&g_mu); return ctx_leave(&g) ? 0 : drv_err(g.err); }
-    if (!f_lib_load) { pthread_mutex_unlock(&g_mu); (void)ctx_leave(&g); return drv_err(0); }
-    g_libs[mod_id].loading = 1; pthread_mutex_unlock(&g_mu);
+    if (g_libs[mod_id].lib) { MU_UNLOCK(); return ctx_leave(&g) ? (int64_t)mod_id : drv_err(g.err); }
+    if (!ptx || !ptx[0]) { MU_UNLOCK(); return cu_finish(&g, CU_OK, ""); }
+    if (!f_lib_load) { MU_UNLOCK(); (void)ctx_leave(&g); return drv_err(0); }
+    g_libs[mod_id].loading = 1; MU_UNLOCK();
     char elog[2048] = {0}; int opts[2] = {5, 6}; void *vals[2] = {(void *)elog, (void *)(uintptr_t)sizeof(elog)};
     CUlibrary lib = NULL; CUresult rc = f_lib_load(&lib, ptx, opts, vals, 2u, NULL, NULL, 0u);
-    pthread_mutex_lock(&g_mu);
+    MU_LOCK();
     if (rc == CU_OK && lib) { g_libs[mod_id].lib = lib; g_libs[mod_id].n_fns = 0; }
-    g_libs[mod_id].loading = 0; pthread_cond_broadcast(&g_cv); pthread_mutex_unlock(&g_mu);
+    g_libs[mod_id].loading = 0; pthread_cond_broadcast(&g_cv); MU_UNLOCK();
     if (rc != CU_OK || !lib) {
         (void)ctx_leave(&g); log_err("cuLibraryLoadData", rc); elog[sizeof(elog) - 1] = '\0';
         if (elog[0] && !g_quiet) { (void)fwrite(elog, 1, strlen(elog), stderr); (void)fputc('\n', stderr); }
@@ -151,41 +150,38 @@ static int64_t cu_pin_mod_i(int32_t mod_id, const char *ptx, void *stream) {
 static CUresult ensure_smem_optin(CUkernel kern, uint32_t smem) {
     CUdevice dev = 0; CUresult sr = (f_ctx_dev && f_kern_attr) ? f_ctx_dev(&dev) : 999;
     if (sr != CU_OK) return sr;
-    pthread_mutex_lock(&g_mu);
+    MU_LOCK();
     for (int32_t i = 0; i < g_n_smem; ++i) if (g_smem[i].kern == kern && g_smem[i].dev == dev) {
-        if (g_smem[i].smem >= smem) { pthread_mutex_unlock(&g_mu); return CU_OK; }
-        if ((sr = f_kern_attr(8, (int)smem, kern, dev)) == CU_OK) { g_smem[i].smem = smem; }
-        pthread_mutex_unlock(&g_mu); return sr;
+        if (g_smem[i].smem >= smem) { MU_UNLOCK(); return CU_OK; }
+        if ((sr = f_kern_attr(8, (int)smem, kern, dev)) == CU_OK) g_smem[i].smem = smem;
+        MU_UNLOCK(); return sr;
     }
-    if ((sr = f_kern_attr(8, (int)smem, kern, dev)) == CU_OK && g_n_smem < MAX_SMEM_C)
-        g_smem[g_n_smem++] = (SmemSlot){.kern = kern, .dev = dev, .smem = smem};
-    pthread_mutex_unlock(&g_mu); return sr;
+    if ((sr = f_kern_attr(8, (int)smem, kern, dev)) == CU_OK && g_n_smem < MAX_SMEM_C) g_smem[g_n_smem++] = (SmemSlot){.kern = kern, .dev = dev, .smem = smem};
+    MU_UNLOCK(); return sr;
 }
 static CUkernel lookup_kern(int64_t tok, const char *fn_name, CUresult *grc) {
-    CUkernel k = NULL; *grc = CU_OK; pthread_mutex_lock(&g_mu); LibSlot *s = &g_libs[tok];
+    CUkernel k = NULL; *grc = CU_OK; MU_LOCK(); LibSlot *s = &g_libs[tok];
     for (int32_t j = 0; s->lib && j < s->n_fns; ++j) if (!strcmp(s->fn_names[j], fn_name)) { k = s->kerns[j]; break; }
-    if (s->lib && !k && s->n_fns < MAX_FNS && (*grc = f_lib_get_kern(&k, s->lib, fn_name)) == CU_OK && k) {
-        strncpy(s->fn_names[s->n_fns], fn_name, 63); s->fn_names[s->n_fns][63] = '\0'; s->kerns[s->n_fns++] = k;
-    }
-    pthread_mutex_unlock(&g_mu); return k;
+    if (s->lib && !k && s->n_fns < MAX_FNS && (*grc = f_lib_get_kern(&k, s->lib, fn_name)) == CU_OK && k) { strncpy(s->fn_names[s->n_fns], fn_name, 63); s->fn_names[s->n_fns][63] = '\0'; s->kerns[s->n_fns++] = k; }
+    MU_UNLOCK(); return k;
 }
 static int32_t cu_set_attr_i(int64_t tok, const char *fn, int32_t attr, int32_t val, void *st) {
     CtxGuard g = {0}; CUresult grc = CU_OK, sr = 999; CUdevice dev = 0;
     if (tok <= 0 || tok >= MAX_MODS || !fn || !ctx_bind((CUstream)st, &g, 1) || !f_lib_get_kern || !f_kern_attr || !f_ctx_dev) { (void)ctx_leave(&g); return drv_err(g.err); }
     CUkernel kern = lookup_kern(tok, fn, &grc); if (!kern) { (void)ctx_leave(&g); log_err("cuLibraryGetKernel", grc ? grc : -10); return drv_err(grc); }
     if ((sr = f_ctx_dev(&dev)) == CU_OK) sr = (attr == 8 && val > 0) ? ensure_smem_optin(kern, (uint32_t)val) : f_kern_attr(attr, val, kern, dev);
-    int left = ctx_leave(&g); if (sr != CU_OK) { log_err("cuKernelSetAttribute", sr); return drv_err(sr); } return left ? 0 : drv_err(g.err);
+    return cu_finish(&g, sr, "cuKernelSetAttribute");
 }
 static int32_t cu_launch_i(int64_t tok, const char *fn, uint32_t gx, uint32_t gy, uint32_t gz, uint32_t bx, uint32_t by, uint32_t bz, uint32_t smem, void *st, void *params) {
     CtxGuard g = {0}; CUresult grc = CU_OK;
     if (tok <= 0 || tok >= MAX_MODS || !fn || !params || !ctx_bind((CUstream)st, &g, 1) || !f_launch || !f_lib_get_kern) { (void)ctx_leave(&g); return drv_err(g.err); }
     CUkernel kern = lookup_kern(tok, fn, &grc); if (!kern) { (void)ctx_leave(&g); log_err("cuLibraryGetKernel", grc ? grc : -10); return drv_err(grc); }
-    if (smem > 49152u) { CUresult sr = ensure_smem_optin(kern, smem); if (sr != CU_OK) { (void)ctx_leave(&g); log_err("cuKernelSetAttribute", sr); return drv_err(sr); } }
+    if (smem > 49152u) { CUresult sr = ensure_smem_optin(kern, smem); if (sr != CU_OK) return cu_finish(&g, sr, "cuKernelSetAttribute"); }
     CUresult rc = f_launch((CUfunction)kern, gx, gy, gz, bx, by, bz, smem, (CUstream)st, (void **)params, NULL);
-    if (rc == CU_ERR_CTX_DEAD) { pthread_mutex_lock(&g_mu); purge_arch_locked(g.cid);
+    if (rc == CU_ERR_CTX_DEAD) { MU_LOCK(); purge_arch_locked(g.cid);
         for (int32_t i = 0; i < g_n_smem; ) if (g_smem[i].kern == kern) g_smem[i] = g_smem[--g_n_smem]; else ++i;
-        pthread_mutex_unlock(&g_mu); }
-    int left = ctx_leave(&g); if (rc != CU_OK) { log_err("cuLaunchKernel", rc); return drv_err(rc); } return left ? 0 : drv_err(g.err);
+        MU_UNLOCK(); }
+    return cu_finish(&g, rc, "cuLaunchKernel");
 }
 static uint64_t cu_alloc_async_i(uint64_t bytes, void *stream) {
     CtxGuard g = {0}; uint64_t dptr = 0;
@@ -193,12 +189,7 @@ static uint64_t cu_alloc_async_i(uint64_t bytes, void *stream) {
     CUresult rc = f_alloc_async(&dptr, (size_t)bytes, (CUstream)stream); int left = ctx_leave(&g);
     if (rc != CU_OK) { log_err("cuMemAllocAsync", rc); return 0ULL; }
     if (!left) {
-        if (dptr) {
-            CUcontext cur = NULL; int pushed = (!f_ctx_get || f_ctx_get(&cur) != CU_OK || cur != g.ctx) && f_ctx_push && f_ctx_push(g.ctx) == CU_OK;
-            CUresult fr = f_free_async(dptr, (CUstream)stream);
-            if (pushed && f_ctx_pop) { CUcontext tmp = NULL; (void)f_ctx_pop(&tmp); }
-            if (fr != CU_OK) log_err("cuMemFreeAsync(rollback)", fr);
-        }
+        if (dptr) { CUcontext cur = NULL, tmp = NULL; int ok = f_ctx_get && !f_ctx_get(&cur) && cur == g.ctx, p = !ok && f_ctx_push && !f_ctx_push(g.ctx); if (ok || p) { CUresult fr = f_free_async(dptr, stream); if (p && f_ctx_pop) (void)f_ctx_pop(&tmp); if (fr) log_err("cuMemFreeAsync(rollback)", fr); } }
         return 0ULL;
     }
     if (dptr) t_alloc_ctx = g.ctx;
@@ -211,23 +202,18 @@ static int32_t cu_free_async_i(uint64_t dptr, void *stream) {
     if (sctx) {
         if (!f_ctx_get || f_ctx_get(&cur) != CU_OK || cur != sctx) { if (!f_ctx_push || f_ctx_push(sctx) != CU_OK) { log_err("cuCtxPushCurrent(free)", -10); return drv_err(0); } g.pushed = 1; }
     } else if (!ctx_bind((CUstream)stream, &g, 0)) { (void)ctx_leave(&g); return drv_err(g.err); }
-    CUresult rc = f_free_async(dptr, (CUstream)stream); int left = ctx_leave(&g);
-    if (rc != CU_OK) { log_err("cuMemFreeAsync", rc); return drv_err(rc); }
-    return left ? 0 : drv_err(g.err);
+    return cu_finish(&g, f_free_async(dptr, (CUstream)stream), "cuMemFreeAsync");
 }
 static int32_t cu_memset_d8_i(uint64_t dptr, uint32_t val, uint64_t nbytes, void *stream) {
     CtxGuard g = {0}; if (!nbytes) return 0;
     if (!ctx_bind((CUstream)stream, &g, 0) || !f_memset_d8) { (void)ctx_leave(&g); return drv_err(g.err); }
-    CUresult rc = f_memset_d8(dptr, (unsigned char)(val & 0xFFu), (size_t)nbytes, (CUstream)stream); int left = ctx_leave(&g);
-    if (rc != CU_OK) { log_err("cuMemsetD8Async", rc); return drv_err(rc); }
-    return left ? 0 : drv_err(g.err);
+    return cu_finish(&g, f_memset_d8(dptr, (unsigned char)(val & 0xFFu), (size_t)nbytes, (CUstream)stream), "cuMemsetD8Async");
 }
 static int32_t cu_tma_2d_u8_i(void *tmap, uint64_t base, uint64_t rows, uint64_t cols, uint32_t br, uint32_t bc, void *st) {
     CtxGuard g = {0}; if (!tmap || !base || !ctx_bind((CUstream)st, &g, 0) || !f_tmap_2d) { (void)ctx_leave(&g); return drv_err(g.err); }
     uint64_t gd[2] = {cols, rows}, gs[1] = {cols}; uint32_t bd[2] = {bc, br}, es[2] = {1u, 1u};
-    CUresult rc = f_tmap_2d(tmap, 0, 2u, (void *)(uintptr_t)base, gd, gs, bd, es, 0, 3, 2, 0); int left = ctx_leave(&g);
-    if (rc != CU_OK) { log_err("cuTensorMapEncodeTiled", rc); return -1; }
-    return left ? 0 : drv_err(g.err);
+    CUresult rc = f_tmap_2d(tmap, 0, 2u, (void *)(uintptr_t)base, gd, gs, bd, es, 0, 3, 2, 0);
+    return (rc != CU_OK) ? ((void)ctx_leave(&g), log_err("cuTensorMapEncodeTiled", rc), -1) : cu_finish(&g, CU_OK, "");
 }
 #define H100_WRAP(T, EXPR) do { int _o = cancel_off(); T _r = (EXPR); cancel_on(_o); return _r; } while (0)
 H100_HIDDEN int32_t h100_cu_check_sm90a(void *st) { H100_WRAP(int32_t, cu_check_sm90a_i(st)); }
@@ -239,11 +225,20 @@ H100_HIDDEN uint64_t h100_cu_alloc_async(uint64_t b, void *st) { H100_WRAP(uint6
 H100_HIDDEN int32_t h100_cu_free_async(uint64_t d, void *st, int64_t tok) { (void)tok; H100_WRAP(int32_t, cu_free_async_i(d, st)); }
 H100_HIDDEN int32_t h100_cu_memset_d8_async(uint64_t d, uint32_t v, uint64_t n, void *st) { H100_WRAP(int32_t, cu_memset_d8_i(d, v, n, st)); }
 H100_HIDDEN int32_t h100_cu_tma_encode_2d_u8(void *tm, uint64_t b, uint64_t r, uint64_t c, uint32_t br, uint32_t bc, void *st) { H100_WRAP(int32_t, cu_tma_2d_u8_i(tm, b, r, c, br, bc, st)); }
-H100_HIDDEN void *h100_cu_reg_mu(void) { return &g_reg_mu; }
-H100_HIDDEN void *h100_cu_reg_cv(void) { return &g_reg_cv; }
-H100_HIDDEN void *h100_cu_reg_buf(void) { return g_reg_buf; }
-H100_HIDDEN int32_t h100_cu_cancel_off(void) { return (int32_t)cancel_off(); }
+H100_HIDDEN void *h100_cu_reg_mu(void) { return &g_reg_mu; } H100_HIDDEN void *h100_cu_reg_cv(void) { return &g_reg_cv; }
+H100_HIDDEN void *h100_cu_reg_buf(void) { return g_reg_buf; } H100_HIDDEN int32_t h100_cu_cancel_off(void) { return (int32_t)cancel_off(); }
 H100_HIDDEN void h100_cu_cancel_on(int32_t old) { cancel_on((int)old); }
+#ifdef ALIEN_H100_DRV_ONLY
+typedef struct { CUcontext c; void *g; CUstream s; int32_t r; } GArg;
+static void *gl_fn(void *p) { GArg *a = p; CUresult r = (f_ctx_set && f_graph_launch) ? f_ctx_set(a->c) : -1; a->r = (r == CU_OK) ? f_graph_launch(a->g, a->s) : r; return NULL; }
+static int32_t cu_gpair_i(void *c0, void *g0, void *s0, void *c1, void *g1, void *s1) {
+    MU_LOCK(); cu_load_syms_locked(); MU_UNLOCK(); if (!f_ctx_set || !f_graph_launch) return -1;
+    GArg a = {c1, g1, s1, -1}; pthread_t th; int pr = pthread_create(&th, NULL, gl_fn, &a);
+    int32_t r0 = f_ctx_set(c0); if (!r0) r0 = f_graph_launch(g0, s0);
+    if (!pr) pthread_join(th, NULL); else { gl_fn(&a); int32_t s = f_ctx_set(c0); if (!a.r) a.r = s; } return r0 ? r0 : a.r;
+}
+H100_HIDDEN int32_t h100_cu_graph_launch_pair(void *c0, void *g0, void *s0, void *c1, void *g1, void *s1) { H100_WRAP(int32_t, cu_gpair_i(c0, g0, s0, c1, g1, s1)); }
+#endif
 #ifdef ALIEN_H100_BATCH1
 extern H100_HIDDEN int32_t h100_b1_flash_decode_impl(const void *, const void *, const void *, const int32_t *, void *, float *, float *, const int32_t *, float, void *);
 extern H100_HIDDEN int32_t h100_b1_qkv_rope_fwd_impl(const void *, const float *, const float *, const void *, const void *, void *, void *, void *, float *, float *, const int32_t *, void *);

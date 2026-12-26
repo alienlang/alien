@@ -67,8 +67,10 @@ class CommBackend:
         self.comm: Optional[ctypes.c_void_p] = None
         self.nccl_version = "unknown"
         self.symm_ok = False
+        self.symm_disabled_reason: Optional[str] = None
         self.symm_group = None
         self.symm_buf: Optional[torch.Tensor] = None
+        self.symm_stream = torch.cuda.Stream(device=f"cuda:{rank}")
 
         # Enable direct PCIe P2P in NCCL on W=2 (faster on 2-GPU PHB); keep NCCL auto-SHM on
         # W>=4 where forcing PCIe P2P collapses large-message PHB bandwidth by >10x.
@@ -145,20 +147,26 @@ class CommBackend:
             self.nccl_version = self._query_nccl_version(lib)
             self.backend_name = "libnccl_direct_stream"
 
-        if use_symm and symm_mem is not None and world >= 2:
+        if not use_symm:
+            self.symm_disabled_reason = "disabled_by_env"
+        elif symm_mem is None:
+            self.symm_disabled_reason = "symm_mem_module_unavailable"
+        elif world >= 2:
             try:
                 pg = dist.group.WORLD
                 symm_mem.enable_symm_mem_for_group(pg.group_name)
                 buf = symm_mem.empty((SYMM_MAX_BYTES // 2,), dtype=torch.bfloat16, device=f"cuda:{rank}")
                 symm_mem.rendezvous(buf, group=pg)
-                # Warm up one_shot_all_reduce outside capture
-                _ = torch.ops.symm_mem.one_shot_all_reduce(buf[:2048], "sum", pg.group_name)
-                torch.cuda.synchronize()
+                with torch.cuda.stream(self.symm_stream):
+                    _ = torch.ops.symm_mem.one_shot_all_reduce(buf[:2048], "sum", pg.group_name)
+                self.symm_stream.synchronize()
                 self.symm_group = pg.group_name
                 self.symm_buf = buf
                 self.symm_ok = True
-            except Exception:
+                self.symm_disabled_reason = None
+            except Exception as e:
                 self.symm_ok = False
+                self.symm_disabled_reason = f"{type(e).__name__}: {e}"
                 self.symm_group = None
                 self.symm_buf = None
 
@@ -340,14 +348,16 @@ def _apply_rope(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.
 
 def _try_compile(fn, enabled: bool):
     if not enabled:
-        return fn
+        return fn, False
     try:
-        return torch.compile(fn, mode="default")
+        return torch.compile(fn, mode="default"), True
     except Exception:
-        return fn
+        return fn, False
 
 
-def run_colls(comm: CommBackend, rank: int, world: int, out_metrics: Dict[str, Any]) -> None:
+def run_colls(
+    comm: CommBackend, rank: int, world: int, out_metrics: Dict[str, Any], symm_max_bytes: int = -1
+) -> None:
     """Workload 1: Collective microbench (AllReduce 4KB..64MB, AllGather & ReduceScatter 1/16/64MB)."""
     dev = torch.device(f"cuda:{rank}")
     ar_sizes = [
@@ -402,44 +412,55 @@ def run_colls(comm: CommBackend, rank: int, world: int, out_metrics: Dict[str, A
         del g, t
 
         # 2. PyTorch native symm_mem one_shot_all_reduce:
-        #    W=2: CUDAGraph-captured up to 256 KB;
-        #    W=4: CUDAGraph-captured up to 16 KB (4-GPU PHB P2P degrades/stalls >=64 KB).
-        symm_lim = 262144 if world == 2 else 16384
+        #    W=2: CUDAGraph-captured up to 64 KB default (PyTorch 2.14 symm_mem CUDAGraph replay deadlocks at 256 KB on 2-GPU PCIe PHB);
+        #    W=4: CUDAGraph-captured up to 16 KB.
+        symm_lim = symm_max_bytes if symm_max_bytes >= 0 else (65536 if world == 2 else 16384)
         if comm.symm_ok and nbytes <= symm_lim:
             sb = symm_mem.empty((nbytes // 2,), dtype=torch.bfloat16, device=dev)
             symm_mem.rendezvous(sb, group=dist.group.WORLD)
             sb.fill_(0.25)
+            expected_val = 0.25 * float(world)
             use_graph_s = (world == 2) or (nbytes <= 16384)
             if use_graph_s:
-                cap_s = torch.cuda.Stream(device=dev)
+                cap_s = comm.symm_stream
+                cap_s.wait_stream(torch.cuda.current_stream(device=dev))
                 with torch.cuda.stream(cap_s):
                     for _ in range(5):
-                        _ = torch.ops.symm_mem.one_shot_all_reduce(sb, "sum", comm.symm_group)
+                        _so_chk = torch.ops.symm_mem.one_shot_all_reduce(sb, "sum", comm.symm_group)
+                comm.barrier()
+                assert float((_so_chk.float() - expected_val).abs().max().item()) < 0.05
+                del _so_chk
                 comm.barrier()
                 gs = torch.cuda.CUDAGraph()
                 with torch.cuda.graph(gs, stream=cap_s):
                     _so = torch.ops.symm_mem.one_shot_all_reduce(sb, "sum", comm.symm_group)
                 comm.barrier()
-                for _ in range(warmup):
-                    gs.replay()
+                with torch.cuda.stream(cap_s):
+                    for _ in range(warmup):
+                        gs.replay()
                 comm.barrier()
                 t0 = time.perf_counter()
-                for _ in range(iters):
-                    gs.replay()
+                with torch.cuda.stream(cap_s):
+                    for _ in range(iters):
+                        gs.replay()
                 comm.barrier()
                 us_s = (time.perf_counter() - t0) * 1e6 / iters
+                assert float((_so.float() - expected_val).abs().max().item()) < 0.05
                 comm.barrier()
-                del gs, _so, cap_s
+                del gs, _so
             else:
                 for _ in range(5):
-                    _ = torch.ops.symm_mem.one_shot_all_reduce(sb, "sum", comm.symm_group)
+                    _so_e = torch.ops.symm_mem.one_shot_all_reduce(sb, "sum", comm.symm_group)
                 comm.barrier()
+                assert float((_so_e.float() - expected_val).abs().max().item()) < 0.05
                 e_iters = 30
                 t0 = time.perf_counter()
                 for _ in range(e_iters):
-                    _ = torch.ops.symm_mem.one_shot_all_reduce(sb, "sum", comm.symm_group)
+                    _so_e = torch.ops.symm_mem.one_shot_all_reduce(sb, "sum", comm.symm_group)
                 comm.barrier()
                 us_s = (time.perf_counter() - t0) * 1e6 / e_iters
+                assert float((_so_e.float() - expected_val).abs().max().item()) < 0.05
+                del _so_e
             busbw_s = (nbytes / (us_s * 1e3)) * 2.0 * (world - 1) / world
             if rank == 0:
                 out_metrics[f"allreduce_symm_w{world}_{nbytes}"] = {
@@ -578,7 +599,7 @@ def run_colls(comm: CommBackend, rank: int, world: int, out_metrics: Dict[str, A
 
 
 def run_tp_8b(
-    comm: CommBackend, rank: int, tp: int, use_compile: bool, out_metrics: Dict[str, Any]
+    comm: CommBackend, rank: int, tp: int, use_compile: bool, out_metrics: Dict[str, Any], symm_max_bytes: int = -1
 ) -> None:
     """Workload 2: TP2 & TP4 Llama-3-8B BF16 Decode (B=1,8,32) & Prefill (S=128,512) + CUDA Graph."""
     dev = torch.device(f"cuda:{rank}")
@@ -632,8 +653,10 @@ def run_tp_8b(
         ffo = F.silu(g_part) * u_part
         return x2, F.linear(ffo, wdown)
 
-    attn_fn = _try_compile(attn_pre, use_compile)
-    mlp_fn = _try_compile(mlp_block, use_compile)
+    attn_fn, attn_compiled = _try_compile(attn_pre, use_compile)
+    mlp_fn, mlp_compiled = _try_compile(mlp_block, use_compile)
+    if rank == 0:
+        out_metrics["torch_compile_used"] = bool(out_metrics.get("torch_compile_used", False) or attn_compiled or mlp_compiled)
 
     shapes = [
         ("decode_b1", 1, 1, True, 5, 40),
@@ -650,7 +673,8 @@ def run_tp_8b(
             sin = sin_full[:, :, 127:128, :] if is_dec else sin_full[:, :, :sq, :]
 
             ar_bytes = b * sq * d * 2
-            use_symm_ar = comm.symm_ok and ((tp == 2 and ar_bytes <= 262144) or (tp == 4 and ar_bytes <= 8192))
+            tp_symm_lim = symm_max_bytes if symm_max_bytes >= 0 else (16384 if tp == 2 else 8192)
+            use_symm_ar = comm.symm_ok and (ar_bytes <= tp_symm_lim)
             tp_symm_buf = None
             if use_symm_ar:
                 tp_symm_buf = symm_mem.empty((b * sq * d,), dtype=torch.bfloat16, device=dev)
@@ -673,10 +697,14 @@ def run_tp_8b(
                     x = x + t2
                 return _rmsnorm(x, rnf)
 
-            cap_s = torch.cuda.Stream(device=dev)
+            cap_s = comm.symm_stream
+            cap_s.wait_stream(torch.cuda.current_stream(device=dev))
             with torch.cuda.stream(cap_s):
                 for _ in range(3):
-                    _ = full_pass()
+                    _out_chk = full_pass()
+            comm.barrier()
+            assert torch.isfinite(_out_chk).all(), f"tp{tp}_{tag}: non-finite warmup output"
+            del _out_chk
             comm.barrier()
 
             g = torch.cuda.CUDAGraph()
@@ -684,24 +712,28 @@ def run_tp_8b(
                 _out = full_pass()
             comm.barrier()
 
-            for _ in range(warmup):
-                g.replay()
+            with torch.cuda.stream(cap_s):
+                for _ in range(warmup):
+                    g.replay()
             comm.barrier()
 
             t0 = time.perf_counter()
-            for _ in range(iters):
-                g.replay()
+            with torch.cuda.stream(cap_s):
+                for _ in range(iters):
+                    g.replay()
             comm.barrier()
             ms = (time.perf_counter() - t0) * 1e3 / iters
+            assert torch.isfinite(_out).all(), f"tp{tp}_{tag}: non-finite timed output"
             tok_s = (b * sq * 1000.0) / ms
+            pt_path = "symm_mem" if use_symm_ar else "nccl"
             if rank == 0:
-                out_metrics[f"tp{tp}_{tag}"] = {"ms": round(ms, 4), "tok_s": round(tok_s, 4)}
+                out_metrics[f"tp{tp}_{tag}"] = {"ms": round(ms, 4), "tok_s": round(tok_s, 4), "pt_path": pt_path}
                 print(
-                    f"METRIC pt tp_llama8b tag={tag} tp={tp} b={b} s={sq} ms={ms:.4f} tok_s={tok_s:.4f}",
+                    f"METRIC pt tp_llama8b tag={tag} tp={tp} b={b} s={sq} pt_path={pt_path} ms={ms:.4f} tok_s={tok_s:.4f}",
                     flush=True,
                 )
             comm.barrier()
-            del g, _out, x0, tp_symm_buf, cap_s
+            del g, _out, x0, tp_symm_buf
             comm.barrier()
 
     del layers, k_caches, v_caches, cos_full, sin_full, rnf
@@ -757,7 +789,7 @@ def _fsdp_setup_state(dev: torch.device, world: int, use_compile: bool) -> Dict[
     w_sh = [torch.full((shard_n,), 0.01, dtype=torch.bfloat16, device=dev) for _ in range(nl)]
     p_f32 = [nn.Parameter(torch.full((shard_n,), 0.01, dtype=torch.float32, device=dev)) for _ in range(nl)]
     g_sh = [torch.empty((shard_n,), dtype=torch.bfloat16, device=dev) for _ in range(nl)]
-    layer_mod = _try_compile(Llama1BLayerFn().to(dev), use_compile)
+    layer_mod, fsdp_compiled = _try_compile(Llama1BLayerFn().to(dev), use_compile)
     try:
         opt = torch.optim.AdamW(p_f32, lr=1e-4, betas=(0.9, 0.95), eps=1e-8, weight_decay=0.01, fused=True)
     except Exception:
@@ -781,6 +813,7 @@ def _fsdp_setup_state(dev: torch.device, world: int, use_compile: bool) -> Dict[
         "ev_ag": [torch.cuda.Event(enable_timing=False) for _ in range(2)],
         "ev_rs": [torch.cuda.Event(enable_timing=False) for _ in range(2)],
         "layer_mod": layer_mod,
+        "layer_compiled": fsdp_compiled,
         "opt": opt,
         "x_in": torch.full((b, sq, d), 0.1, dtype=torch.bfloat16, device=dev),
         "dy_in": torch.full((b, sq, d), 0.01, dtype=torch.bfloat16, device=dev),
@@ -881,6 +914,8 @@ def run_fsdp_1b(
 ) -> None:
     """Workload 3: DP4 Overlapped FSDP/ZeRO-2 Llama-3-1B BF16 Training (4 GPUs, B=2/GPU, S=512)."""
     st = _fsdp_setup_state(torch.device(f"cuda:{rank}"), world, use_compile)
+    if rank == 0:
+        out_metrics["torch_compile_used"] = bool(out_metrics.get("torch_compile_used", False) or st.get("layer_compiled", False))
     if parity_only:
         _fsdp_one_step(comm, st, do_opt=False)
         if rank == 0:
@@ -927,26 +962,42 @@ def _worker(
     use_native: bool,
     use_compile: bool,
     out_file: str,
+    symm_max_bytes: int,
 ) -> None:
-    comm = CommBackend(rank, world, port, use_native)
+    use_symm = os.environ.get("ALIEN_ML_PT_DISABLE_SYMM") != "1"
+    comm = CommBackend(rank, world, port, use_native, use_symm=use_symm)
     p2p_lvl = os.environ.get("NCCL_P2P_LEVEL", "auto")
     if rank == 0:
         print(f"INFO pt w={world} nccl_p2p_level={p2p_lvl} symm={int(comm.symm_ok)}", flush=True)
+    eff_mode = "tp" if mode == "tp2" else mode
+    if not comm.symm_ok:
+        symm_max_b = 0
+    elif symm_max_bytes >= 0:
+        symm_max_b = symm_max_bytes
+    elif eff_mode == "tp":
+        symm_max_b = 16384 if world == 2 else 8192
+    else:
+        symm_max_b = 65536 if world == 2 else 16384
     metrics: Dict[str, Any] = {
         "world": world,
         "nccl_backend": comm.backend_name,
+        "comparator_mode": "nccl_and_symm_mem" if comm.symm_ok else "nccl_only",
+        "symm_mem_available": symm_mem is not None,
         "symm_mem_enabled": comm.symm_ok,
+        "symm_mem_max_bytes": symm_max_b,
+        "symm_mem_disabled_reason": comm.symm_disabled_reason,
         "nccl_p2p_level": p2p_lvl,
         "torch_compile": use_compile,
+        "torch_compile_used": False,
         "pytorch_version": torch.__version__.split("+", 1)[0],
     }
     try:
-        if mode in ("all", "colls"):
-            run_colls(comm, rank, world, metrics)
-        if mode in ("all", "tp"):
-            run_tp_8b(comm, rank, world, use_compile, metrics)
-        if world == 4 and mode in ("all", "fsdp", "fsdp-parity"):
-            run_fsdp_1b(comm, rank, world, use_compile, metrics, parity_only=(mode == "fsdp-parity"))
+        if eff_mode in ("all", "colls"):
+            run_colls(comm, rank, world, metrics, symm_max_bytes=symm_max_bytes)
+        if eff_mode in ("all", "tp"):
+            run_tp_8b(comm, rank, world, use_compile, metrics, symm_max_bytes=symm_max_bytes)
+        if world == 4 and eff_mode in ("all", "fsdp", "fsdp-parity"):
+            run_fsdp_1b(comm, rank, world, use_compile, metrics, parity_only=(eff_mode == "fsdp-parity"))
         if rank == 0 and out_file:
             write_compact_json(out_file, metrics)
     finally:
@@ -958,7 +1009,10 @@ def main() -> int:
     ap.add_argument("--world", type=int, default=4, choices=[2, 4], help="Number of GPUs (2 or 4)")
     ap.add_argument("--port", type=int, default=29780, help="Bootstrap TCP port")
     ap.add_argument(
-        "--mode", default="all", choices=["all", "colls", "tp", "fsdp", "fsdp-parity"], help="Benchmark slice"
+        "--mode", default="all", choices=["all", "colls", "tp", "tp2", "fsdp", "fsdp-parity"], help="Benchmark slice"
+    )
+    ap.add_argument(
+        "--symm-mem-max-bytes", type=int, default=-1, help="Max payload bytes for PyTorch symm_mem (-1 = auto)"
     )
     ap.add_argument("--no-compile", action="store_true", help="Disable torch.compile")
     ap.add_argument("--out-json", default="", help="Optional JSON output path")
@@ -973,7 +1027,7 @@ def main() -> int:
     use_compile = not args.no_compile
     mp.spawn(
         _worker,
-        args=(args.world, args.port, args.mode, use_native, use_compile, args.out_json),
+        args=(args.world, args.port, args.mode, use_native, use_compile, args.out_json, args.symm_mem_max_bytes),
         nprocs=args.world,
         join=True,
     )

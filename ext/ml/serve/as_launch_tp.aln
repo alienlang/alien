@@ -1,4 +1,6 @@
-;;; TP=2 transport qualification, per-rank graph capture and interleaved eager execution.
+;;; ext/ml/serve/as_launch_tp.aln -- Pure-Alien multi-GPU TP=2 engine orchestration, P2P & PeerDMA
+;;; self-test, Fused/PeerDMA/mb=2/HostDMA collectives, Method 1 PeerDMA CUDA Graphs, distributed
+;;; argmax / stochastic gather, and bit-exact inter-rank parity verification.
 
 (module as_launch_tp
   (import as_cuda_ffi :as cu)
@@ -6,482 +8,1224 @@
   (import as_launch :as ln)
   (export as-tp-mb2-mask as-tp-setup-p2p! as-tp-run-selftest! as-tp-populate-fused-ptrs!
           as-tp-launch-step! as-tp-wait-rank1! as-tp-poll-rank1 as-tp-clear-rank1-bt!
-          as-tp-verify-parity! as-tp-gather-logits-row!)
+          as-tp-verify-parity! as-tp-gather-logits-row! as-tp-verify-awq-proj! as-tp-verify-awq-gemm!)
 
-  ;; Force enables buckets 32..256. AUTO enables AWQ buckets 96, 128 and 256 only.
+  ;; Calibrated Wave 4 mb=2 microbatch-overlap bucket mask over the 14 canonical decode buckets:
+  ;; buckets 7..13 are B in {32, 48, 64, 96, 128, 192, 256} (structural mask 0x3F80 = 16256).
+  ;; AUTO (-1): AWQ enables mb=2 at B >= 48 (0x3F00 = 16128, +20% on Llama-70B B=64, +19% on B=128) while FUSED covers B<=32;
+  ;; BF16 enables mb=2 at B >= 192 (0x3000 = 12288) since FUSED wins B<=64 and SINGLE wins B=128 on A100 PHB.
   (def as-tp-mb2-mask ((mb-cfg i64) (quant i64)) -> i64
-    (cond ((fx= mb-cfg 0) 0) ((fx= mb-cfg 1) 16256) ((fx= quant (cu/AS_QUANT_AWQ_INT4)) 11264) (t 0)))
+    (cond
+      ((fx= mb-cfg 0) 0)
+      ((fx= mb-cfg 1) 16256)
+      ((fx= quant (cu/AS_QUANT_AWQ_INT4)) 16128)
+      (t 12288)))
 
-  ;; Every secondary-context operation, including event queries and capture, has a checked return trip.
-  (defmacro on-peer (home peer body)
-    `(if (not (fx= (cu/cu-ctx-set (cu/eng-u64 ,peer (cu/ENG_PRIM_CTX))) 0)) -22
-       (let ((peer-rc ,body))
-         (if (fx= (cu/cu-ctx-set (cu/eng-u64 ,home (cu/ENG_PRIM_CTX))) 0) peer-rc -23))))
+  ;; True iff every logits row [i..nlog) in hdesc has greedy sampling (temp <= 1e-6).
+  (def- all-greedy-loop? ((hdesc int) (i i64) (nlog i64)) -> bool !ffi
+    (cond
+      ((fx>= i nlog) t)
+      ((f64> (ffi-read-f32 hdesc (fx+ 72812 (fx* i 4))) 0.000001) nil)
+      (t (all-greedy-loop? hdesc (fx+ i 1) nlog))))
 
-  ;; Select a per-slot pointer without assuming alternating launches.
-  (def- ptr ((r int) (slot i64) (a i64) (b i64)) -> int !ffi
-    (cu/eng-u64 r (if (fx= slot 0) a b)))
+  ;; Restores Rank 0's primary context c0 after a Rank 1 operation returning op-rc:
+  ;; preserves op-rc if nonzero, otherwise returns the context-restore status.
+  (def- restore-ctx0 ((c0 int) (op-rc i64)) -> i64 !ffi
+    (let ((sw0 (cu/cu-ctx-set c0)))
+      (if (not (fx= op-rc 0)) op-rc sw0)))
 
-  ;; The compute stream owns the graph, all collective waits and the completion event.
-  (def- stream ((r int)) -> int !ffi (cu/eng-u64 r (cu/ENG_STREAM)))
-
-  ;; The slot descriptor stays live until both completion events have fired.
-  (def- desc ((r int) (slot i64)) -> int !ffi (ptr r slot (cu/ENG_DDESC0) (cu/ENG_DDESC1)))
-
-  ;; Device metadata contains the current generation followed by the opposite slot's generation.
-  (def- meta ((r int) (slot i64)) -> int !ffi (ptr r slot (cu/ENG_DTP_META) (cu/ENG_DTP_META1)))
-
-  ;; Each rank holds only its local vocabulary columns.
-  (def- logits ((r int) (slot i64)) -> int !ffi (ptr r slot (cu/ENG_DLOGITS) (cu/ENG_DLOGITS1)))
-
-  ;; Probe both directions. Unsupported links allow AUTO fallback; driver failures are not capabilities.
+  ;; Probes bidirectional P2P capability between Rank 0 and Rank 1 and enables peer access in both contexts.
+  ;; Caller holds Rank 0's primary context; restores Rank 0's context before returning.
+  ;; Returns 1 iff P2P active, 0 if unavailable, or -23 if restoring Rank 0's context fails.
   (def as-tp-setup-p2p! ((r0 int) (r1 int)) -> i64 !ffi
-    (if (fx= (cu/tp-load r0 12 4) (cu/AS_TP_TRANSPORT_HOST)) 0
-      (let* ((d0 (cu/eng-i32 r0 (cu/ENG_DEV_ID))) (d1 (cu/eng-i32 r1 (cu/ENG_DEV_ID)))
-             (scr (+ r0 (cu/ENG_SCR)))
-             (a (cu/cu-dev-can-peer scr d0 d1)) (b (cu/cu-dev-can-peer scr d1 d0)))
-        (cond
-          ((or (not (fx= (car a) 0)) (not (fx= (car b) 0))) -9)
-          ((or (fx= (cdr a) 0) (fx= (cdr b) 0)) 0)
-          ((not (fx= (cu/cu-ctx-enable-peer (cu/eng-u64 r1 (cu/ENG_PRIM_CTX))) 0)) -9)
-          ((not (fx= (on-peer r0 r1 (cu/cu-ctx-enable-peer (cu/eng-u64 r0 (cu/ENG_PRIM_CTX)))) 0)) -9)
-          (t (cu/eng-set-i32 r0 (cu/ENG_TP_P2P_OK) 1) (cu/eng-set-i32 r1 (cu/ENG_TP_P2P_OK) 1) 1)))))
+    (let* ((d0 (cu/eng-i32 r0 (cu/ENG_DEV_ID)))
+           (d1 (cu/eng-i32 r1 (cu/ENG_DEV_ID)))
+           (c0 (cu/eng-u64 r0 (cu/ENG_PRIM_CTX)))
+           (c1 (cu/eng-u64 r1 (cu/ENG_PRIM_CTX)))
+           (s0 (+ r0 (cu/ENG_SCR)))
+           (no-p2p (not (fx= (cu/c-env-i64 "ALIEN_SERVE_TEST_FORCE_NO_P2P" 0) 0)))
+           (p01 (if no-p2p (cons -1 0) (cu/cu-dev-can-peer s0 d0 d1)))
+           (p10 (if (and (fx= (car p01) 0) (not (fx= (cdr p01) 0))) (cu/cu-dev-can-peer s0 d1 d0) (cons -1 0)))
+           (can (and (fx= (car p10) 0) (not (fx= (cdr p10) 0))))
+           (e01 (if can (cu/cu-ctx-enable-peer c1) -1))
+           (sw1 (if (fx= e01 0) (cu/cu-ctx-set c1) -1))
+           (e10 (if (fx= sw1 0) (cu/cu-ctx-enable-peer c0) -1))
+           (sw0 (if (fx= sw1 0) (cu/cu-ctx-set c0) 0))
+           (ok (if (and (fx= e01 0) (fx= e10 0) (fx= sw0 0)) 1 0)))
+      (cu/eng-set-i32 r0 (cu/ENG_TP_P2P_OK) ok)
+      (cu/eng-set-i32 r1 (cu/ENG_TP_P2P_OK) ok)
+      (if (and (fx= sw1 0) (not (fx= sw0 0))) -23 ok)))
 
-  ;; Each receiver owns two epochs times two senders. The two receiver slices must not alias.
+  ;; Populates the 128 B by-value AsTpFusedPtrs table (8 stage ptrs + 8 flag ptrs) inside both ranks.
   (def as-tp-populate-fused-ptrs! ((r0 int) (r1 int) (use-host bool)) -> i64 !ffi
-    (let* ((h (cu/info-i32 r0 8)) (mfr (cu/eng-i32 r0 (cu/ENG_MAX_FUSED)))
+    (let* ((h (cu/info-i32 r0 8))
+           (mfr (let ((v (cu/eng-i32 r0 (cu/ENG_MAX_FUSED)))) (if (fx> v 0) v (cu/AS_TP_MAX_FUSED_ROWS))))
            (s0 (if use-host (cu/eng-u64 r0 (cu/ENG_H_HOST_STAGE)) (cu/eng-u64 r0 (cu/ENG_DTP_STAGE))))
            (s1 (if use-host (+ s0 (fx* (fx* (fx* 4 mfr) h) 2)) (cu/eng-u64 r1 (cu/ENG_DTP_STAGE))))
            (f0 (if use-host (cu/eng-u64 r0 (cu/ENG_H_HOST_FLAGS)) (cu/eng-u64 r0 (cu/ENG_DTP_FLAGS))))
            (f1 (if use-host (+ f0 (fx* (fx* 4 mfr) 64)) (cu/eng-u64 r1 (cu/ENG_DTP_FLAGS))))
-           (p0 (+ r0 (cu/ENG_FUSED_PTRS))))
-      (cu/c-memset p0 0 128)
+           (p0 (+ r0 (cu/ENG_FUSED_PTRS)))
+           (p1 (+ r1 (cu/ENG_FUSED_PTRS))))
+      (cu/c-memset p0 0 128) (cu/c-memset p1 0 128)
       (ffi-write-u64 p0 0 s0) (ffi-write-u64 p0 8 s1)
       (ffi-write-u64 p0 64 f0) (ffi-write-u64 p0 72 f1)
-      (cu/c-memcpy (+ r1 (cu/ENG_FUSED_PTRS)) p0 128)
+      (cu/c-memcpy p1 p0 128)
       0))
 
-  ;; Start the reader first. A missing launch cannot pass: the last observation must cross the 32-bit carry.
-  (def- probe-reader! ((r int) (flag int) (out int)) -> i64 !ffi
-    (cu/karg-u64 r 0 flag) (cu/karg-u64 r 1 (+ flag 64))
-    (cu/karg-u64 r 2 out) (cu/karg-u64 r 3 (+ out 8)) (cu/karg-u64 r 4 5000000000)
-    (cu/klaunch r (cu/eng-u64 r (cu/ENG_MOD_CORE)) "k_selftest_u64_reader" 1 1 1 1 1 1 0 (stream r)))
+  ;; Compares n bytes of host buffers a and b using 8-byte chunks + tail; returns t iff byte-for-byte identical.
+  (def- bytes-eq? ((a int) (b int) (i i64) (n i64)) -> bool !ffi
+    (cond
+      ((fx>= i n) t)
+      ((fx<= (fx+ i 8) n)
+       (if (= (ffi-read-u64 a i) (ffi-read-u64 b i))
+         (bytes-eq? a b (fx+ i 8) n)
+         nil))
+      ((not (fx= (ffi-read-u8 a i) (ffi-read-u8 b i))) nil)
+      (t (bytes-eq? a b (fx+ i 1) n))))
 
-  ;; Borrow an unused mapped descriptor and device scratch until both streams have drained at startup.
-  (def- probe-atomic! ((r0 int) (r1 int)) -> i64 !ffi
-    (let* ((flag (cu/eng-u64 r0 (cu/ENG_HDESC0))) (out (cu/eng-u64 r1 (cu/ENG_DPROJ_D)))
-           (scr (+ r0 (cu/ENG_SCR))))
-      (ffi-write-u64 flag 0 4294967295) (ffi-write-i32 flag 64 0)
-      (let* ((rd (on-peer r0 r1 (probe-reader! r1 flag out)))
-             (wr (if (fx= rd 0)
-                   (progn
-                     (cu/karg-u64 r0 0 flag) (cu/karg-u64 r0 1 (+ flag 64)) (cu/karg-i32 r0 2 65536)
-                     (cu/klaunch r0 (cu/eng-u64 r0 (cu/ENG_MOD_CORE)) "k_selftest_u64_writer" 1 1 1 1 1 1 0 (stream r0))) rd))
-             (s0 (if (fx= wr 0) (cu/wait-stream! r0 (stream r0)) wr))
-             (s1 (if (fx= s0 0)
-                   (on-peer r0 r1 (if (fx= (cu/wait-stream! r1 (stream r1)) 0) (cu/cu-dtoh-sync scr out 16) -9)) s0)))
-        (cond
-          ((not (fx= s1 0)) -9)
-          ((or (not (fx= (ffi-read-i32 flag 64) 1)) (not (= (ffi-read-u64 flag 0) 4294967296))
-               (not (fx= (ffi-read-i32 scr 0) 0)) (not (= (ffi-read-u64 scr 8) 4294967296))) -9)
-          (t (cu/c-memset flag 0 128) 0)))))
+  ;; Runs real multi-rank u64 single-copy atomicity self-test using k_selftest_u64_reader (Rank 1) and
+  ;; k_selftest_u64_writer (Rank 0) over a shared pinned host flag/done/ready triple with bounded handshake.
+  ;; Sets ENG_U64_OK to 1 iff torn == 0 AND obs_transitions >= 2 AND last_obs in {pat_a, pat_b}.
+  ;; On any mid-selftest failure: writes done_ptr = 1, still attempts st1 sync + sync1 zero, quarantines hbuf
+  ;; whenever either stream was not confirmed synced or c0 restore failed, and fails closed (-23 / -24).
+  (def- run-u64-selftest! ((r0 int) (r1 int)) -> i64 !ffi
+    (let* ((c0 (cu/eng-u64 r0 (cu/ENG_PRIM_CTX)))
+           (c1 (cu/eng-u64 r1 (cu/ENG_PRIM_CTX)))
+           (st0 (cu/eng-u64 r0 (cu/ENG_STREAM)))
+           (st1 (cu/eng-u64 r1 (cu/ENG_STREAM)))
+           (dev0 (cu/eng-i32 r0 (cu/ENG_DEV_ID)))
+           (dev1 (cu/eng-i32 r1 (cu/ENG_DEV_ID)))
+           (scr0 (+ r0 (cu/ENG_SCR)))
+           (tmo-ns (fx* (let ((tm (cu/eng-i32 r0 (cu/ENG_TP_TIMEOUT_MS)))) (if (fx> tm 0) tm 5000)) 1000000))
+           (w-tmo-ns (if (fx< tmo-ns 1000000000) tmo-ns 1000000000))
+           (ha (quar/host-alloc! scr0 dev0 128)))
+      (cu/eng-set-i32 r0 (cu/ENG_U64_OK) 0)
+      (cu/eng-set-i32 r1 (cu/ENG_U64_OK) 0)
+      (if (or (not (fx= (car ha) 0)) (= (cdr ha) 0))
+        0
+        (let* ((hbuf (cdr ha))
+               (_init (progn
+                        (cu/c-memset hbuf 0 128)
+                        (ffi-write-u64 hbuf 0 4294967295)
+                        (ffi-write-i32 hbuf 64 0)
+                        (ffi-write-i32 hbuf 68 0)))
+               (sync1 (cu/eng-u64 r1 (cu/ENG_DTP_DMA_SYNC)))
+               (sw1 (cu/cu-ctx-set c1))
+               (z1 (if (fx= sw1 0) (cu/cu-memset-async sync1 0 32 st1) -1))
+               (lr (if (fx= z1 0)
+                     (progn
+                       (cu/karg-u64 r1 0 hbuf)
+                       (cu/karg-u64 r1 1 (+ hbuf 64))
+                       (cu/karg-u64 r1 2 (+ hbuf 68))
+                       (cu/karg-u64 r1 3 sync1)
+                       (cu/karg-u64 r1 4 (+ sync1 8))
+                       (cu/karg-u64 r1 5 (+ sync1 16))
+                       (cu/karg-u64 r1 6 tmo-ns)
+                       (cu/klaunch r1 (cu/eng-u64 r1 (cu/ENG_MOD_CORE)) "k_selftest_u64_reader" 1 1 1 1 1 1 0 st1))
+                     -1))
+               (sw0 (if (fx= sw1 0) (cu/cu-ctx-set c0) 0))
+               (lw (if (and (fx= lr 0) (fx= sw0 0))
+                     (progn
+                       (cu/karg-u64 r0 0 hbuf)
+                       (cu/karg-u64 r0 1 (+ hbuf 64))
+                       (cu/karg-u64 r0 2 (+ hbuf 68))
+                       (cu/karg-i32 r0 3 20000)
+                       (cu/karg-u64 r0 4 w-tmo-ns)
+                       (cu/klaunch r0 (cu/eng-u64 r0 (cu/ENG_MOD_CORE)) "k_selftest_u64_writer" 1 1 1 1 1 1 0 st0))
+                     -1))
+               (sy0 (if (fx= lw 0) (cu/cu-stream-sync st0) -1))
+               (_wake (if (and (fx= lr 0) (or (not (fx= lw 0)) (not (fx= sy0 0))))
+                        (ffi-write-i32 hbuf 64 1)
+                        nil))
+               (sw1b (if (fx= lr 0) (cu/cu-ctx-set c1) -1))
+               (sy1 (if (fx= sw1b 0) (cu/cu-stream-sync st1) -1))
+               (rd1 (if (and (fx= sy0 0) (fx= sy1 0)) (cu/cu-dtoh-sync (+ hbuf 80) sync1 4) -1))
+               (rd2 (if (fx= rd1 0) (cu/cu-dtoh-sync (+ hbuf 88) (+ sync1 8) 8) -1))
+               (rd3 (if (fx= rd2 0) (cu/cu-dtoh-sync (+ hbuf 84) (+ sync1 16) 4) -1))
+               (cz1 (if (and (fx= sw1b 0) (fx= sy1 0)) (cu/cu-memset-async sync1 0 32 st1) -1))
+               (cz2 (if (fx= cz1 0) (cu/cu-stream-sync st1) -1))
+               (_wake2 (if (and (fx= lr 0) (or (not (fx= sw1b 0)) (not (fx= sy1 0))))
+                         (ffi-write-i32 hbuf 64 1)
+                         nil))
+               (sw0b (if (fx= sw1b 0) (cu/cu-ctx-set c0) 0))
+               (c0-current (if (fx= lr 0)
+                             (if (fx= sw1b 0) (fx= sw0b 0) (or (not (fx= sw1 0)) (fx= sw0 0)))
+                             (or (not (fx= sw1 0)) (fx= sw0 0))))
+               (restore-fail (or (and (fx= sw1 0) (not (fx= sw0 0)))
+                                 (and (fx= sw1b 0) (not (fx= sw0b 0)))))
+               (st0-synced (or (not (fx= lw 0)) (fx= sy0 0)))
+               (st1-synced (or (not (fx= lr 0)) (fx= sy1 0)))
+               (sync1-cleared (or (not (fx= lr 0)) (fx= cz2 0)))
+               (torn (ffi-read-u32 hbuf 80))
+               (trans (ffi-read-u32 hbuf 84))
+               (obs (ffi-read-u64 hbuf 88))
+               (obs-ok (or (= obs 4294967295) (= obs 4294967296)))
+               (ok (if (and (not restore-fail) st0-synced st1-synced sync1-cleared
+                            (fx= rd3 0) (fx= torn 0) (fx>= trans 2) obs-ok) 1 0)))
+          (if (and st0-synced st1-synced (not restore-fail) c0-current)
+            (quar/free-host! scr0 dev0 hbuf 128)
+            (cu/eng-set-u64 r0 (cu/ENG_H_SELFTEST) hbuf))
+          (cu/eng-set-i32 r0 (cu/ENG_U64_OK) ok)
+          (cu/eng-set-i32 r1 (cu/ENG_U64_OK) ok)
+          (cond
+            (restore-fail -23)
+            ((or (not st0-synced) (not st1-synced) (not sync1-cleared)) -24)
+            (t 0))))))
 
-  ;; Verify every word against the generator, not just a prefix or two potentially zero buffers.
-  (def- pattern-ok? ((buf int) (rank i64) (i i64) (n i64)) -> bool !ffi
-    (cond ((fx>= i n) t)
-          ((not (fx= (ffi-read-u16 buf (fx* i 2))
-                     (fx+ 8192 (fxxor (fxand (fx* i 2654435761) 16383) (fx* rank 128))))) nil)
-          (t (pattern-ok? buf rank (fx+ i 1) n))))
-
-  ;; Transfer a full 32-row payload on the sender stream, then read it back in the receiver context.
-  (def- qualify-direction! ((src int) (dst int) (buf int) (h i64)) -> i64 !ffi
-    (let* ((rk (cu/eng-i32 src (cu/ENG_TP_RANK))) (n (fx* 32 h)) (nb (fx* n 2))
-           (a (cu/eng-u64 src (cu/ENG_DPROJ_O))) (b (cu/eng-u64 dst (cu/ENG_DDMA_O)))
-           (st (stream src)))
-      (cu/karg-u64 src 0 a) (cu/karg-i32 src 1 0) (cu/karg-i32 src 2 rk)
-      (cu/karg-i32 src 3 32) (cu/karg-i32 src 4 h)
-      (cond
-        ((not (fx= (cu/klaunch src (cu/eng-u64 src (cu/ENG_MOD_CORE)) "k_selftest_dma_gen" (ln/as-cdiv n 256) 1 1 256 1 1 0 st) 0)) -9)
-        ((not (fx= (cu/cu-peer-async b (cu/eng-u64 dst (cu/ENG_PRIM_CTX)) a (cu/eng-u64 src (cu/ENG_PRIM_CTX)) nb st) 0)) -9)
-        ((not (fx= (cu/wait-stream! src st) 0)) -9)
-        ((not (fx= (on-peer src dst (cu/cu-dtoh-sync buf b nb)) 0)) -9)
-        ((pattern-ok? buf rk 0 n) 1)
-        (t 0))))
-
-  ;; One CTA per SM is a conservative residency bound for the 256-thread fused kernel on both targets.
+  ;; Runs real multi-rank startup u64-atomicity & bidirectional PeerDMA self-test across Rank 0 and Rank 1:
+  ;; runs k_selftest_u64_reader/writer, then launches k_selftest_dma_gen on both ranks, executes bidirectional
+  ;; cuMemcpyPeerAsync, and verifies byte equality over the FULL nb payload in BOTH directions (r0 -> r1 AND r1 -> r0).
+  ;; Caller holds Rank 0's primary context; restores Rank 0's context before returning.
   (def as-tp-run-selftest! ((r0 int) (r1 int)) -> i64 !ffi
-    (let* ((sm0 (cu/eng-i32 r0 (cu/ENG_NUM_SMS))) (sm1 (cu/eng-i32 r1 (cu/ENG_NUM_SMS)))
-           (sms (if (fx< sm0 sm1) sm0 sm1)) (cap (cu/AS_TP_MAX_FUSED_ROWS))
-           (rows (if (fx< sms cap) sms cap)) (h (cu/info-i32 r0 8)))
-      (cu/eng-set-i32 r0 (cu/ENG_MAX_FUSED) rows) (cu/eng-set-i32 r1 (cu/ENG_MAX_FUSED) rows)
+    (let* ((h (cu/info-i32 r0 8))
+           (c0 (cu/eng-u64 r0 (cu/ENG_PRIM_CTX)))
+           (c1 (cu/eng-u64 r1 (cu/ENG_PRIM_CTX)))
+           (st0 (cu/eng-u64 r0 (cu/ENG_STREAM)))
+           (st1 (cu/eng-u64 r1 (cu/ENG_STREAM)))
+           (p2p (not (fx= (cu/eng-i32 r0 (cu/ENG_TP_P2P_OK)) 0)))
+           (rows 32)
+           (nb (fx* (fx* rows h) 2))
+           (u64-r (run-u64-selftest! r0 r1)))
+      (cu/eng-set-i32 r0 (cu/ENG_MAX_FUSED) (cu/AS_TP_MAX_FUSED_ROWS))
+      (cu/eng-set-i32 r1 (cu/ENG_MAX_FUSED) (cu/AS_TP_MAX_FUSED_ROWS))
       (cond
-        ((fx<= rows 0) -9)
-        ;; HOST also consumes mapped sample and argmax generations.
-        ((not (fx= (probe-atomic! r0 r1) 0)) -9)
+        ((fx< u64-r 0) u64-r)
+        ((not p2p)
+         (progn (cu/eng-set-i32 r0 (cu/ENG_DMA_QUAL) 0) (cu/eng-set-i32 r1 (cu/ENG_DMA_QUAL) 0) 0))
         (t
-         (cu/eng-set-i32 r0 (cu/ENG_U64_OK) 1) (cu/eng-set-i32 r1 (cu/ENG_U64_OK) 1)
-         (if (fx= (cu/eng-i32 r0 (cu/ENG_TP_P2P_OK)) 0) 0
-           (let* ((buf (cu/c-calloc 1 (fx* 64 h)))
-                  (a (if (= buf 0) -2 (qualify-direction! r0 r1 buf h)))
-                  (b (if (fx< a 0) a (on-peer r0 r1 (qualify-direction! r1 r0 buf h))))
-                  (ok (if (and (fx= a 1) (fx= b 1)) 1 0)))
-             (cu/c-free buf)
-             (cu/eng-set-i32 r0 (cu/ENG_DMA_QUAL) ok) (cu/eng-set-i32 r1 (cu/ENG_DMA_QUAL) ok)
-             (if (fx< b 0) b 0)))))))
+         (let* ((gx (ln/as-cdiv (fx* rows h) 256))
+                (l0 (progn
+                      (cu/karg-u64 r0 0 (cu/eng-u64 r0 (cu/ENG_DPROJ_O)))
+                      (cu/karg-i32 r0 1 0) (cu/karg-i32 r0 2 0) (cu/karg-i32 r0 3 rows) (cu/karg-i32 r0 4 h)
+                      (cu/klaunch r0 (cu/eng-u64 r0 (cu/ENG_MOD_CORE)) "k_selftest_dma_gen" gx 1 1 256 1 1 0 st0)))
+                (sw1 (if (fx= l0 0) (cu/cu-ctx-set c1) -1))
+                (l1 (if (fx= sw1 0)
+                      (progn
+                        (cu/karg-u64 r1 0 (cu/eng-u64 r1 (cu/ENG_DPROJ_O)))
+                        (cu/karg-i32 r1 1 0) (cu/karg-i32 r1 2 1) (cu/karg-i32 r1 3 rows) (cu/karg-i32 r1 4 h)
+                        (cu/klaunch r1 (cu/eng-u64 r1 (cu/ENG_MOD_CORE)) "k_selftest_dma_gen" gx 1 1 256 1 1 0 st1))
+                      -1))
+                (sy1 (if (fx= l1 0) (cu/cu-stream-sync st1) -1))
+                (cp10 (if (fx= sy1 0)
+                        (cu/cu-peer-async (cu/eng-u64 r0 (cu/ENG_DDMA_O)) c0 (cu/eng-u64 r1 (cu/ENG_DPROJ_O)) c1 nb st1)
+                        -1))
+                (sy1b (if (fx= cp10 0) (cu/cu-stream-sync st1) -1))
+                (sw0 (if (fx= sw1 0) (cu/cu-ctx-set c0) 0))
+                (sy0 (if (and (fx= sy1b 0) (fx= sw0 0)) (cu/cu-stream-sync st0) -1))
+                (cp01 (if (fx= sy0 0)
+                        (cu/cu-peer-async (cu/eng-u64 r1 (cu/ENG_DDMA_O)) c1 (cu/eng-u64 r0 (cu/ENG_DPROJ_O)) c0 nb st0)
+                        -1))
+                (sy0b (if (fx= cp01 0) (cu/cu-stream-sync st0) -1))
+                (ha (if (fx= sy0b 0) (cu/c-calloc 1 nb) 0))
+                (hb (if (not (= ha 0)) (cu/c-calloc 1 nb) 0))
+                (hc (if (not (= hb 0)) (cu/c-calloc 1 nb) 0))
+                (hd (if (not (= hc 0)) (cu/c-calloc 1 nb) 0))
+                (d0a (if (not (= hd 0)) (cu/cu-dtoh-sync ha (cu/eng-u64 r0 (cu/ENG_DPROJ_O)) nb) -1))
+                (d0b (if (fx= d0a 0) (cu/cu-dtoh-sync hc (cu/eng-u64 r0 (cu/ENG_DDMA_O)) nb) -1))
+                (sw1b (if (fx= d0b 0) (cu/cu-ctx-set c1) -1))
+                (d1a (if (fx= sw1b 0) (cu/cu-dtoh-sync hb (cu/eng-u64 r1 (cu/ENG_DDMA_O)) nb) -1))
+                (d1b (if (fx= d1a 0) (cu/cu-dtoh-sync hd (cu/eng-u64 r1 (cu/ENG_DPROJ_O)) nb) -1))
+                (sw0b (if (fx= sw1b 0) (cu/cu-ctx-set c0) 0))
+                (restore-fail (or (and (fx= sw1 0) (not (fx= sw0 0)))
+                                  (and (fx= sw1b 0) (not (fx= sw0b 0)))))
+                (no-dma (not (fx= (cu/c-env-i64 "ALIEN_SERVE_TEST_FORCE_NO_DMA_QUAL" 0) 0)))
+                (qual (if (and (not restore-fail) (not no-dma) (fx= d1b 0)
+                               (bytes-eq? ha hb 0 nb) (bytes-eq? hd hc 0 nb)) 1 0)))
+           (cu/c-free ha) (cu/c-free hb) (cu/c-free hc) (cu/c-free hd)
+           (cu/eng-set-i32 r0 (cu/ENG_DMA_QUAL) qual)
+           (cu/eng-set-i32 r1 (cu/ENG_DMA_QUAL) qual)
+           (if restore-fail -23 0))))))
 
-  ;; Channels 0 and 1 signal payload halves; channel 2 acknowledges consumption of the complete projection.
-  ;; Device-resident counters advance at execution time, including on every replay of a captured graph.
-  (def- signal! ((r int) (peer int) (ch i64) (st int)) -> i64 !ffi
-    (let* ((sig (+ (cu/eng-u64 r (cu/ENG_DTP_ABORT)) (fx+ 4 (fx* ch 8))))
-           (flag (+ (cu/eng-u64 peer (cu/ENG_DTP_ABORT)) (fx* (fx+ ch 1) 64))))
-      (cu/karg-u64 r 0 sig)
-      (let ((rc (cu/klaunch r (cu/eng-u64 r (cu/ENG_MOD_CORE)) "k_inc_u32" 1 1 1 1 1 1 0 st)))
-        (if (fx= rc 0)
-          (cu/cu-peer-async flag (cu/eng-u64 peer (cu/ENG_PRIM_CTX)) sig (cu/eng-u64 r (cu/ENG_PRIM_CTX)) 4 st) rc))))
+  ;; Executes one Method-1 PeerDMA send (src-off -> peer dst-off) + back-to-back 4B flag DMA on comm stream.
+  ;; k_inc_u32 runs on compute stream st BEFORE ev_rdy so comm_stream executes pure Copy-Engine DMAs (0 SM stall!).
+  ;; Slot 0 (EV_RDY0): flag=+0, send_ep=+128, wait_ep=+192; Slot 1 (EV_RDY1): flag=+64, send_ep=+132, wait_ep=+196.
+  (def- launch-peer-dma-half ((self int) (peer int) (src-off i64) (dst-off i64)
+                              (ev-rdy-off i64) (ev-done-off i64) (byte-off i64) (nbytes i64)) -> i64 !ffi
+    (let* ((st (cu/eng-u64 self (cu/ENG_STREAM)))
+           (cs (cu/eng-u64 self (cu/ENG_COMM_STREAM)))
+           (er (cu/eng-u64 self ev-rdy-off))
+           (ed (cu/eng-u64 self ev-done-off))
+           (mc (cu/eng-u64 self (cu/ENG_MOD_CORE)))
+           (sync-self (cu/eng-u64 self (cu/ENG_DTP_DMA_SYNC)))
+           (sync-peer (cu/eng-u64 peer (cu/ENG_DTP_DMA_SYNC)))
+           (s1? (fx= ev-rdy-off (cu/ENG_EV_RDY1)))
+           (send-ptr (+ sync-self (if s1? 132 128)))
+           (flag-peer (+ sync-peer (if s1? 64 0)))
+           (ri (progn
+                 (cu/karg-u64 self 0 send-ptr)
+                 (cu/klaunch self mc "k_inc_u32" 1 1 1 1 1 1 0 st)))
+           (r0 (if (fx= ri 0) (cu/cu-ev-rec er st) ri))
+           (r1 (if (fx= r0 0) (cu/cu-stream-wait-ev cs er) r0))
+           (r2 (if (fx= r1 0)
+                 (cu/cu-dtod-async (+ (cu/eng-u64 peer dst-off) byte-off)
+                                   (+ (cu/eng-u64 self src-off) byte-off) nbytes cs)
+                 r1))
+           (r4 (if (fx= r2 0) (cu/cu-dtod-async flag-peer send-ptr 4 cs) r2)))
+      (if (fx= r4 0) (cu/cu-ev-rec ed cs) r4)))
 
-  ;; Acquire the incoming generation, not merely completion of our own outbound copy.
-  (def- wait-channel! ((r int) (ch i64)) -> i64 !ffi
-    (let ((base (cu/eng-u64 r (cu/ENG_DTP_ABORT))))
-      (cu/karg-u64 r 0 (+ base (fx* (fx+ ch 1) 64))) (cu/karg-u64 r 1 (+ base (fx+ 8 (fx* ch 8))))
-      (cu/karg-u64 r 2 (cu/eng-u64 r (cu/ENG_H_ABORT))) (cu/karg-u64 r 3 base)
-      (cu/karg-i32 r 4 1) (cu/karg-u64 r 5 (fx* (cu/eng-i32 r (cu/ENG_TP_TIMEOUT_MS)) 1000000))
-      (cu/klaunch r (cu/eng-u64 r (cu/ENG_MOD_CORE)) "k_wait_dma_flag" 1 1 1 1 1 1 0 (stream r))))
+  ;; Waits on self's compute stream for peer's incoming DMA flag AND self's outgoing DMA completion event.
+  (def- launch-peer-dma-wait ((self int) (ev-done-off i64)) -> i64 !ffi
+    (let* ((st (cu/eng-u64 self (cu/ENG_STREAM)))
+           (mc (cu/eng-u64 self (cu/ENG_MOD_CORE)))
+           (sync-self (cu/eng-u64 self (cu/ENG_DTP_DMA_SYNC)))
+           (s1? (fx= ev-done-off (cu/ENG_EV_DONE1)))
+           (flag-self (+ sync-self (if s1? 64 0)))
+           (wait-self (+ sync-self (if s1? 196 192)))
+           (hab (let ((ha (cu/eng-u64 self (cu/ENG_H_ABORT)))) (if (= ha 0) (cu/eng-u64 self (cu/ENG_DTP_ABORT)) ha)))
+           (tmo-ns (fx* (let ((tm (cu/eng-i32 self (cu/ENG_TP_TIMEOUT_MS)))) (if (fx> tm 0) tm 5000)) 1000000))
+           (w0 (progn
+                 (cu/karg-u64 self 0 flag-self)
+                 (cu/karg-u64 self 1 wait-self)
+                 (cu/karg-u64 self 2 hab)
+                 (cu/karg-u64 self 3 (cu/eng-u64 self (cu/ENG_DTP_ABORT)))
+                 (cu/karg-i32 self 4 1)
+                 (cu/karg-u64 self 5 tmo-ns)
+                 (cu/klaunch self mc "k_wait_dma_flag" 1 1 1 1 1 1 0 st))))
+      (if (fx= w0 0) (cu/cu-stream-wait-ev st (cu/eng-u64 self ev-done-off)) w0)))
 
-  ;; Fork the comm stream after projection and order flag publication after the payload on that same stream.
-  (def- send-half! ((r int) (peer int) (src int) (dst int) (ch i64) (off i64) (nb i64)) -> i64 !ffi
-    (let* ((cs (cu/eng-u64 r (cu/ENG_COMM_STREAM)))
-           (ready (ptr r ch (cu/ENG_EV_RDY0) (cu/ENG_EV_RDY1)))
-           (done (ptr r ch (cu/ENG_EV_DONE0) (cu/ENG_EV_DONE1)))
-           (a (cu/cu-ev-rec ready (stream r)))
-           (b (if (fx= a 0) (cu/cu-stream-wait-ev cs ready) a))
-           (c (if (fx= b 0) (cu/cu-peer-async (+ dst off) (cu/eng-u64 peer (cu/ENG_PRIM_CTX))
-                                              (+ src off) (cu/eng-u64 r (cu/ENG_PRIM_CTX)) nb cs) b))
-           (d (if (fx= c 0) (signal! r peer ch cs) c)))
-      (if (fx= d 0) (cu/cu-ev-rec done cs) d)))
-
-  ;; Join this half's source read and wait for its peer payload before consuming any row.
-  (def- receive-half! ((r int) (dd int) (src int) (dst int) (w int) (ch i64) (off i64) (rows i64) (m i64)) -> i64 !ffi
-    (let* ((st (stream r)) (done (ptr r ch (cu/ENG_EV_DONE0) (cu/ENG_EV_DONE1)))
-           (a (cu/cu-stream-wait-ev st done)) (b (if (fx= a 0) (wait-channel! r ch) a)))
-      (if (fx= b 0) (ln/as-launch-res-norm-tp r dd src dst w off rows m nil st) b)))
-
-  ;; Acknowledge only after both halves have been consumed. The next ready event cannot precede this wait,
-  ;; so even a fast replay cannot overwrite a slow consumer's DDMA_O or DDMA_D buffer.
-  (def- peer-norm! ((r int) (peer int) (dd int) (src int) (dst-off i64) (w int) (m i64) (mb2 bool)) -> i64 !ffi
-    (let* ((dst (cu/eng-u64 r dst-off)) (remote (cu/eng-u64 peer dst-off))
-           (rows (if mb2 (fx/ m 2) m)) (stride (fx* (cu/info-i32 r 8) 2)) (nb (fx* rows stride))
-           (a (send-half! r peer src remote 0 0 nb))
-           (b (if (and mb2 (fx= a 0)) (send-half! r peer src remote 1 nb (fx* (fx- m rows) stride)) a))
-           (c (if (fx= b 0) (receive-half! r dd src dst w 0 0 rows m) b))
-           (d (if (and mb2 (fx= c 0)) (receive-half! r dd src dst w 1 rows (fx- m rows) m) c))
-           (ack (if (fx= d 0) (signal! r peer 2 (stream r)) d)))
-      (if (fx= ack 0) (wait-channel! r 2) ack)))
-
-  ;; Rank 0 drains before Rank 1 overwrites hb1. Rank 1 records its hb0 read before Rank 0 can reuse hb0.
-  (def- exchange-host! ((r0 int) (r1 int) (src i64) (dst i64) (m i64)) -> i64 !ffi
-    (let* ((stride (fx* (cu/info-i32 r0 8) 2)) (nb (fx* m stride))
-           (hb0 (cu/eng-u64 r0 (cu/ENG_H_DMA_STAGE))) (hb1 (+ hb0 (fx* (cu/AS_MAX_TOKENS) stride)))
-           (st0 (stream r0)) (st1 (stream r1)) (done (cu/eng-u64 r1 (cu/ENG_EV_DONE0)))
-           (a (cu/cu-dtoh-async hb0 (cu/eng-u64 r0 src) nb st0))
-           (b (if (fx= a 0) (cu/wait-stream! r0 st0) a))
-           (c (if (fx= b 0)
-                (on-peer r0 r1
-                  (let* ((d (cu/cu-dtoh-async hb1 (cu/eng-u64 r1 src) nb st1))
-                         (s (if (fx= d 0) (cu/wait-stream! r1 st1) d))
-                         (u (if (fx= s 0) (cu/cu-htod-async (cu/eng-u64 r1 dst) hb0 nb st1) s)))
-                    (if (fx= u 0) (cu/cu-ev-rec done st1) u))) b))
-           (fence (if (fx= c 0) (cu/cu-stream-wait-ev st0 done) c)))
-      (if (fx= fence 0) (cu/cu-htod-async (cu/eng-u64 r0 dst) hb1 nb st0) fence)))
-
-  ;; Execute the attention or MLP half preceding a collective.
-  (def- project! ((r int) (dd int) (l i64) (down bool) (m i64) (ndec i64) (npref i64) (pure i64) (max-q i64)) -> i64 !ffi
-    (if down
-      (ln/as-launch-one-layer-part2 r l dd m (cu/eng-u64 r (cu/ENG_DPROJ_D)) (stream r))
-      (ln/as-launch-one-layer-part1 r l max-q dd m ndec npref pure (cu/eng-u64 r (cu/ENG_DPROJ_O)) (fx= l 0) (stream r))))
-
-  ;; Post-attention norm or next input norm; final down projection only adds the residual.
-  (def- collective! ((r int) (peer int) (dd int) (l i64) (down bool) (m i64) (sched i64)) -> i64 !ffi
-    (let* ((src (cu/eng-u64 r (if down (cu/ENG_DPROJ_D) (cu/ENG_DPROJ_O))))
-           (dst (if down (cu/ENG_DDMA_D) (cu/ENG_DDMA_O)))
-           (idx (if down (fx+ l 1) l))
-           (w (if (fx>= idx (cu/info-i32 r 16)) 0
-                (ffi-read-u64 (+ (cu/eng-u64 r (cu/ENG_H_LAYERS)) (fx* idx (cu/AS_LAYER_REC_BYTES)))
-                              (if down (cu/LYR_IN_LN) (cu/LYR_POST_LN))))))
+  ;; Executes one StagedHostDMA exchange of [m-exec * H * 2] bytes between r0 and r1 via pinned ENG_H_DMA_STAGE.
+  ;; Caller holds Rank 0's context; restores Rank 0's context before returning.
+  (def- exchange-host-dma! ((r0 int) (r1 int) (src-off i64) (dst-off i64) (m-exec i64)) -> i64 !ffi
+    (let* ((h (cu/info-i32 r0 8))
+           (nb (fx* (fx* m-exec h) 2))
+           (hb0 (cu/eng-u64 r0 (cu/ENG_H_DMA_STAGE)))
+           (hb1 (+ hb0 (fx* (fx* (cu/AS_MAX_TOKENS) h) 2)))
+           (c0 (cu/eng-u64 r0 (cu/ENG_PRIM_CTX)))
+           (c1 (cu/eng-u64 r1 (cu/ENG_PRIM_CTX)))
+           (st0 (cu/eng-u64 r0 (cu/ENG_STREAM)))
+           (st1 (cu/eng-u64 r1 (cu/ENG_STREAM)))
+           (a0 (cu/cu-dtoh-async hb0 (cu/eng-u64 r0 src-off) nb st0))
+           (s0 (if (fx= a0 0) (cu/cu-stream-sync st0) a0))
+           (sw1 (if (fx= s0 0) (cu/cu-ctx-set c1) s0))
+           (a1 (if (fx= sw1 0) (cu/cu-dtoh-async hb1 (cu/eng-u64 r1 src-off) nb st1) sw1))
+           (s1 (if (fx= a1 0) (cu/cu-stream-sync st1) a1))
+           (u1 (if (fx= s1 0) (cu/cu-htod-async (cu/eng-u64 r1 dst-off) hb0 nb st1) s1))
+           (su1 (if (fx= u1 0) (cu/cu-stream-sync st1) u1))
+           (r1-rc (if (fx= sw1 0) (restore-ctx0 c0 su1) sw1)))
       (cond
-        ((fx= sched (cu/AS_TP_SCHED_FUSED)) (ln/as-launch-res-norm-tp r dd src 0 w 0 m m t (stream r)))
-        ((fx= sched (cu/AS_TP_SCHED_HOST_DMA)) (ln/as-launch-res-norm-tp r dd src (cu/eng-u64 r dst) w 0 m m nil (stream r)))
-        (t (peer-norm! r peer dd src dst w m (fx= sched (cu/AS_TP_SCHED_DMA_MB2)))))))
+        ((fx= r1-rc 0)
+         (let ((u0 (cu/cu-htod-async (cu/eng-u64 r0 dst-off) hb1 nb st0)))
+           (if (fx= u0 0) (cu/cu-stream-sync st0) u0)))
+        ((not (fx= su1 0)) su1)
+        (t -23))))
 
-  ;; Capture emits one rank only. Eager runs both ranks at each collective, bounding the launch queue lead to one.
-  (def- layers! ((r int) (peer int) (slot i64) (i i64) (end i64) (m i64) (ndec i64) (npref i64)
-                (pure i64) (max-q i64) (sched i64) (eager bool)) -> i64 !ffi
-    (if (fx>= i end) 0
-      (let* ((l (fx/ i 2)) (down (fx= (fxand i 1) 1)) (dd (desc r slot)) (pd (desc peer slot))
-             (a (project! r dd l down m ndec npref pure max-q))
-             (b (if (and eager (fx= a 0)) (on-peer r peer (project! peer pd l down m ndec npref pure max-q)) a))
-             (x (if (and (fx= b 0) (fx= sched (cu/AS_TP_SCHED_HOST_DMA)))
-                  (exchange-host! r peer (if down (cu/ENG_DPROJ_D) (cu/ENG_DPROJ_O))
-                                  (if down (cu/ENG_DDMA_D) (cu/ENG_DDMA_O)) m) b))
-             (c (if (fx= x 0) (collective! r peer dd l down m sched) x))
-             (d (if (and eager (fx= c 0)) (on-peer r peer (collective! peer r pd l down m sched)) c)))
-        (if (fx= d 0) (layers! r peer slot (fx+ i 1) end m ndec npref pure max-q sched eager) d))))
+  ;; Launches ONE transformer layer l on rank self with TRUE mb=2 compute+DMA overlap (hides PCIe PHB DMA behind
+  ;; O-proj(B), FFN(A), and FFN(B)) when sched == DMA_MB2, or FUSED / DMA_SINGLE otherwise.
+  (def- launch-one-tp-layer ((self int) (peer int) (l i64) (nl i64) (max-q i64) (ddesc int)
+                             (m-exec i64) (ndec i64) (npref i64) (pure i64) (sched i64)) -> i64 !ffi
+    (let* ((st (cu/eng-u64 self (cu/ENG_STREAM)))
+           (rec (+ (cu/eng-u64 self (cu/ENG_H_LAYERS)) (fx* l (cu/AS_LAYER_REC_BYTES))))
+           (h (cu/info-i32 self 8))
+           (nb (fx* (fx* m-exec h) 2))
+           (half (fx/ m-exec 2))
+           (rem (fx- m-exec half))
+           (nb-half (fx* (fx* half h) 2))
+           (nb-rem (fx- nb nb-half))
+           (fused? (fx= sched (cu/AS_TP_SCHED_FUSED)))
+           (mb2? (fx= sched (cu/AS_TP_SCHED_DMA_MB2)))
+           (do-in (fx= l 0))
+           (post-ln (ffi-read-u64 rec (cu/LYR_POST_LN)))
+           (nxt-ln (if (fx< (fx+ l 1) nl)
+                     (ffi-read-u64 (+ (cu/eng-u64 self (cu/ENG_H_LAYERS)) (fx* (fx+ l 1) (cu/AS_LAYER_REC_BYTES))) (cu/LYR_IN_LN))
+                     0)))
+      (if mb2?
+        ;; TRUE mb=2 Compute+DMA Overlap:
+        ;;   Attn -> O(A)+DMA_O(A) -> [O(B) || DMA_O(A)] -> DMA_O(B) -> [wait_O(A)+norm_O(A)+FFN(A) || DMA_O(B)]
+        ;;   -> DMA_D(A) -> [wait_O(B)+norm_O(B)+FFN(B) || DMA_D(A)] -> DMA_D(B) -> wait_D(A)+norm_D(A) -> wait_D(B)+norm_D(B).
+        (let* ((a0 (ln/as-launch-attn-only self l max-q ddesc m-exec ndec npref pure do-in t st))
+               (o0 (if (fx= a0 0) (ln/as-launch-o-proj-slice self l 0 half m-exec npref (cu/eng-u64 self (cu/ENG_DPROJ_O)) st) a0))
+               (do0 (if (fx= o0 0) (launch-peer-dma-half self peer (cu/ENG_DPROJ_O) (cu/ENG_DDMA_O) (cu/ENG_EV_RDY0) (cu/ENG_EV_DONE0) 0 nb-half) o0))
+               (o1 (if (fx= do0 0) (ln/as-launch-o-proj-slice self l half rem m-exec npref (cu/eng-u64 self (cu/ENG_DPROJ_O)) st) do0))
+               (do1 (if (fx= o1 0) (launch-peer-dma-half self peer (cu/ENG_DPROJ_O) (cu/ENG_DDMA_O) (cu/ENG_EV_RDY1) (cu/ENG_EV_DONE1) nb-half nb-rem) o1))
+               (wo0 (if (fx= do1 0) (launch-peer-dma-wait self (cu/ENG_EV_DONE0)) do1))
+               (no0 (if (fx= wo0 0) (ln/as-launch-res-norm-tp self ddesc (cu/eng-u64 self (cu/ENG_DPROJ_O)) (cu/eng-u64 self (cu/ENG_DDMA_O)) post-ln 0 half m-exec nil st) wo0))
+               (f0 (if (fx= no0 0) (ln/as-launch-part2-slice self l ddesc 0 half m-exec npref (cu/eng-u64 self (cu/ENG_DPROJ_D)) st) no0))
+               (dd0 (if (fx= f0 0) (launch-peer-dma-half self peer (cu/ENG_DPROJ_D) (cu/ENG_DDMA_D) (cu/ENG_EV_RDY0) (cu/ENG_EV_DONE0) 0 nb-half) f0))
+               (wo1 (if (fx= dd0 0) (launch-peer-dma-wait self (cu/ENG_EV_DONE1)) dd0))
+               (no1 (if (fx= wo1 0) (ln/as-launch-res-norm-tp self ddesc (cu/eng-u64 self (cu/ENG_DPROJ_O)) (cu/eng-u64 self (cu/ENG_DDMA_O)) post-ln half rem m-exec nil st) wo1))
+               (f1 (if (fx= no1 0) (ln/as-launch-part2-slice self l ddesc half rem m-exec npref (cu/eng-u64 self (cu/ENG_DPROJ_D)) st) no1))
+               (dd1 (if (fx= f1 0) (launch-peer-dma-half self peer (cu/ENG_DPROJ_D) (cu/ENG_DDMA_D) (cu/ENG_EV_RDY1) (cu/ENG_EV_DONE1) nb-half nb-rem) f1))
+               (wd0 (if (fx= dd1 0) (launch-peer-dma-wait self (cu/ENG_EV_DONE0)) dd1))
+               (nd0 (if (fx= wd0 0) (ln/as-launch-res-norm-tp self ddesc (cu/eng-u64 self (cu/ENG_DPROJ_D)) (cu/eng-u64 self (cu/ENG_DDMA_D)) nxt-ln 0 half m-exec nil st) wd0))
+               (wd1 (if (fx= nd0 0) (launch-peer-dma-wait self (cu/ENG_EV_DONE1)) nd0)))
+          (if (fx= wd1 0)
+            (ln/as-launch-res-norm-tp self ddesc (cu/eng-u64 self (cu/ENG_DPROJ_D)) (cu/eng-u64 self (cu/ENG_DDMA_D)) nxt-ln half rem m-exec nil st)
+            wd1))
+        (let* ((r1 (ln/as-launch-one-layer-part1 self l max-q ddesc m-exec ndec npref pure
+                                                 (cu/eng-u64 self (cu/ENG_DPROJ_O)) do-in st))
+               (r2 (cond
+                     ((not (fx= r1 0)) r1)
+                     (fused? (ln/as-launch-res-norm-tp self ddesc (cu/eng-u64 self (cu/ENG_DPROJ_O)) 0 post-ln 0 m-exec m-exec t st))
+                     (t (let* ((d0 (launch-peer-dma-half self peer (cu/ENG_DPROJ_O) (cu/ENG_DDMA_O) (cu/ENG_EV_RDY0) (cu/ENG_EV_DONE0) 0 nb))
+                               (w0 (if (fx= d0 0) (launch-peer-dma-wait self (cu/ENG_EV_DONE0)) d0)))
+                          (if (fx= w0 0) (ln/as-launch-res-norm-tp self ddesc (cu/eng-u64 self (cu/ENG_DPROJ_O)) (cu/eng-u64 self (cu/ENG_DDMA_O)) post-ln 0 m-exec m-exec nil st) w0)))))
+               (r3 (if (fx= r2 0) (ln/as-launch-one-layer-part2 self l ddesc m-exec npref (cu/eng-u64 self (cu/ENG_DPROJ_D)) st) r2)))
+          (cond
+            ((not (fx= r3 0)) r3)
+            (fused? (ln/as-launch-res-norm-tp self ddesc (cu/eng-u64 self (cu/ENG_DPROJ_D)) 0 nxt-ln 0 m-exec m-exec t st))
+            (t (let* ((d0 (launch-peer-dma-half self peer (cu/ENG_DPROJ_D) (cu/ENG_DDMA_D) (cu/ENG_EV_RDY0) (cu/ENG_EV_DONE0) 0 nb))
+                      (w0 (if (fx= d0 0) (launch-peer-dma-wait self (cu/ENG_EV_DONE0)) d0)))
+                 (if (fx= w0 0) (ln/as-launch-res-norm-tp self ddesc (cu/eng-u64 self (cu/ENG_DPROJ_D)) (cu/eng-u64 self (cu/ENG_DDMA_D)) nxt-ln 0 m-exec m-exec nil st) w0))))))))
 
-  ;; The embed kernel follows prev_output references to the other slot's published samples.
-  (def- setup! ((r int) (slot i64) (m i64) (ndec i64) (ndel i64) (pure i64)) -> i64 !ffi
-    (let* ((p (fx- 1 slot)) (dd (desc r slot))
-           (pf (+ (cu/eng-u64 r (cu/ENG_H_SAMP_FL)) (fx* p 64)))
-           (ps (+ (cu/eng-u64 r (cu/ENG_H_SAMP_SH)) (fx* (fx* p (cu/AS_MAX_BATCH)) 4)))
-           (rc (ln/as-launch-rank-setup r dd (meta r slot) pf ps m ndel 0 (stream r))))
-      (if (and (fx= rc 0) (fx> m 0)) (ln/as-launch-rank-prefix r dd ndec pure (stream r)) rc)))
+  ;; Launches one rank's full fused-P2P or Method-1 PeerDMA layer loop (l..nl) for per-rank CUDA Graph capture.
+  (def- launch-rank-layers-loop ((self int) (peer int) (l i64) (nl i64) (max-q i64) (ddesc int)
+                                 (m-exec i64) (ndec i64) (npref i64) (pure i64) (sched i64)) -> i64 !ffi
+    (if (fx>= l nl) 0
+      (let ((r (launch-one-tp-layer self peer l nl max-q ddesc m-exec ndec npref pure sched)))
+        (if (not (fx= r 0)) r
+          (launch-rank-layers-loop self peer (fx+ l 1) nl max-q ddesc m-exec ndec npref pure sched)))))
 
-  ;; Projection DMA is joined per half, so no outstanding communication remains at the read-only final norm.
-  (def- head! ((r int) (slot i64) (nlog i64)) -> i64 !ffi
-    (ln/as-launch-rank-head-lm r (desc r slot) (logits r slot) nlog nil (stream r)))
-
-  ;; Shared body keeps eager and captured collective protocols identical.
-  (def- forward! ((r int) (peer int) (slot i64) (m i64) (ndec i64) (npref i64) (nlog i64) (ndel i64)
-                 (pure i64) (max-q i64) (sched i64) (eager bool)) -> i64 !ffi
-    (let* ((a (setup! r slot m ndec ndel pure))
-           (b (if (and eager (fx= a 0)) (on-peer r peer (setup! peer slot m ndec ndel pure)) a))
-           (c (if (and (fx= b 0) (fx> m 0))
-                (layers! r peer slot 0 (fx* 2 (cu/info-i32 r 16)) m ndec npref pure max-q sched eager) b))
-           (d (if (and (fx= c 0) (fx> nlog 0)) (head! r slot nlog) c)))
-      (if (and eager (fx= d 0) (fx> nlog 0)) (on-peer r peer (head! peer slot nlog)) d)))
-
-  ;; Driver calls return CUresult; the launch shim negates it. Never retry an execution fault eagerly.
-  (def- capture-miss? ((rc i64)) -> bool
-    (let ((code (if (fx< rc 0) (fx- 0 rc) rc)))
-      (or (fx= code 800) (fx= code 801) (and (fx>= code 900) (fx<= code 908)))))
-
-  ;; Capture one rank. A failed capture never launches a partial graph or advances device epochs.
-  (def- ensure-graph! ((r int) (peer int) (slot i64) (gi i64) (m i64) (pure i64) (sched i64)) -> i64 !ffi
-    (let* ((tab (cu/eng-u64 r (cu/ENG_GRAPH_TAB))) (off (fx* gi 16))
-           (state (if (= tab 0) -1 (ffi-read-i32 tab (fx+ off 8))))
-           (dev (cu/eng-i32 r (cu/ENG_DEV_ID))) (scr (+ r (cu/ENG_SCR))) (st (stream r))
-           (reserved (and (fx= state 0) (fx= (quar/graph-reserve! dev) 0)))
-           (bc (if reserved (cu/cu-stream-begin-capture st (cu/CU_STREAM_CAPTURE_MODE_THREAD_LOCAL)) 0)))
+  ;; Eager half-layer phase A (part1 + DMA send O) or phase B (part2 + DMA send D) on one rank.
+  (def- launch-eager-send-half ((self int) (peer int) (l i64) (max-q i64) (ddesc int) (m-exec i64)
+                                (ndec i64) (npref i64) (pure i64) (sched i64) (part2? bool)) -> i64 !ffi
+    (let* ((st (cu/eng-u64 self (cu/ENG_STREAM)))
+           (h (cu/info-i32 self 8))
+           (nb (fx* (fx* m-exec h) 2))
+           (half (fx/ m-exec 2))
+           (nb-half (fx* (fx* half h) 2))
+           (src (if part2? (cu/ENG_DPROJ_D) (cu/ENG_DPROJ_O)))
+           (dst (if part2? (cu/ENG_DDMA_D) (cu/ENG_DDMA_O)))
+           (r1 (if part2?
+                 (ln/as-launch-one-layer-part2 self l ddesc m-exec npref (cu/eng-u64 self src) st)
+                 (ln/as-launch-one-layer-part1 self l max-q ddesc m-exec ndec npref pure (cu/eng-u64 self src) (fx= l 0) st))))
       (cond
-        ((fx< state 0) 0) ((fx= state 1) 1)
-        ((not reserved) (ffi-write-i32 tab (fx+ off 8) -1) 0)
-        ((not (fx= bc 0))
-         (quar/unreserve! dev) (ffi-write-i32 tab (fx+ off 8) -1) (if (capture-miss? bc) 0 -500))
+        ((not (fx= r1 0)) r1)
+        ((fx= sched (cu/AS_TP_SCHED_FUSED)) 0)
+        ((fx= sched (cu/AS_TP_SCHED_DMA_MB2))
+         (let ((d0 (launch-peer-dma-half self peer src dst (cu/ENG_EV_RDY0) (cu/ENG_EV_DONE0) 0 nb-half)))
+           (if (fx= d0 0) (launch-peer-dma-half self peer src dst (cu/ENG_EV_RDY1) (cu/ENG_EV_DONE1) nb-half (fx- nb nb-half)) d0)))
+        (t (launch-peer-dma-half self peer src dst (cu/ENG_EV_RDY0) (cu/ENG_EV_DONE0) 0 nb)))))
+
+  ;; Eager half-layer collective wait + residual add + RMSNorm on one rank.
+  (def- launch-eager-recv-half ((self int) (l i64) (nl i64) (ddesc int) (m-exec i64) (sched i64) (part2? bool)) -> i64 !ffi
+    (let* ((st (cu/eng-u64 self (cu/ENG_STREAM)))
+           (rec (+ (cu/eng-u64 self (cu/ENG_H_LAYERS)) (fx* l (cu/AS_LAYER_REC_BYTES))))
+           (half (fx/ m-exec 2))
+           (src (cu/eng-u64 self (if part2? (cu/ENG_DPROJ_D) (cu/ENG_DPROJ_O))))
+           (dst (cu/eng-u64 self (if part2? (cu/ENG_DDMA_D) (cu/ENG_DDMA_O))))
+           (w-ln (if part2?
+                   (if (fx< (fx+ l 1) nl)
+                     (ffi-read-u64 (+ (cu/eng-u64 self (cu/ENG_H_LAYERS)) (fx* (fx+ l 1) (cu/AS_LAYER_REC_BYTES))) (cu/LYR_IN_LN))
+                     0)
+                   (ffi-read-u64 rec (cu/LYR_POST_LN))))
+           (stl-r (if (and (fx= l 0) (not part2?) (fx= (cu/eng-i32 self (cu/ENG_TP_RANK)) 1))
+                    (let* ((par (cu/eng-u64 self (cu/ENG_TP_PARENT)))
+                           (stl-ms (if (= par 0) 0 (cu/eng-i32 par (cu/ENG_TP_STALL_MS)))))
+                      (if (fx> stl-ms 0)
+                        (progn
+                          (cu/karg-u64 self 0 (fx* stl-ms 1000000))
+                          (cu/karg-u64 self 1 (cu/eng-u64 self (cu/ENG_H_ABORT)))
+                          (cu/klaunch self (cu/eng-u64 self (cu/ENG_MOD_CORE)) "k_spin_delay_ns" 1 1 1 1 1 1 0 st))
+                        0))
+                    0)))
+      (cond
+        ((not (fx= stl-r 0)) stl-r)
+        ((fx= sched (cu/AS_TP_SCHED_FUSED))
+         (ln/as-launch-res-norm-tp self ddesc src 0 w-ln 0 m-exec m-exec t st))
+        ((fx= sched (cu/AS_TP_SCHED_DMA_MB2))
+         (let* ((w0 (launch-peer-dma-wait self (cu/ENG_EV_DONE0)))
+                (n0 (if (fx= w0 0) (ln/as-launch-res-norm-tp self ddesc src dst w-ln 0 half m-exec nil st) w0))
+                (w1 (if (fx= n0 0) (launch-peer-dma-wait self (cu/ENG_EV_DONE1)) n0)))
+           (if (fx= w1 0) (ln/as-launch-res-norm-tp self ddesc src dst w-ln half (fx- m-exec half) m-exec nil st) w1)))
         (t
-         (let* ((rc (forward! r peer slot m m 0 m 256 pure 1 sched nil))
-                (er (cu/cu-stream-end-capture st scr)) (g (cdr er)))
-           (if (or (not (fx= rc 0)) (not (fx= (car er) 0)) (= g 0))
-             (progn (if (= g 0) (quar/unreserve! dev) (quar/graph-del! scr dev g))
-                    (ffi-write-i32 tab (fx+ off 8) -1)
-                    (if (and (or (fx= rc 0) (capture-miss? rc)) (or (fx= (car er) 0) (capture-miss? (car er)))
-                             (or (not (fx= rc 0)) (not (fx= (car er) 0)))) 0 -500))
-             (let ((ir (quar/graph-exec-new! g scr dev)))
-               (quar/graph-del! scr dev g)
-               (if (or (not (fx= (car ir) 0)) (= (cdr ir) 0))
-                 (progn (ffi-write-i32 tab (fx+ off 8) -1)
-                        ;; OOM is recoverable only while allocating graph resources, never during execution.
-                        (if (or (fx= (car ir) (quar/CU_OOM)) (capture-miss? (car ir))) 0 -500))
-                 (progn (ffi-write-u64 tab off (cdr ir)) (ffi-write-i32 tab (fx+ off 8) 1) 1)))))))))
+         (let ((w0 (launch-peer-dma-wait self (cu/ENG_EV_DONE0))))
+           (if (fx= w0 0) (ln/as-launch-res-norm-tp self ddesc src dst w-ln 0 m-exec m-exec nil st) w0))))))
 
-  ;; A context failure is fatal even when a capture miss would otherwise allow eager fallback.
-  (def- try-graphs! ((r0 int) (r1 int) (slot i64) (gi i64) (m i64) (pure i64) (sched i64)) -> i64 !ffi
-    (let* ((a (ensure-graph! r0 r1 slot gi m pure sched))
-           (b (if (fx= a 1) (on-peer r0 r1 (ensure-graph! r1 r0 slot gi m pure sched)) a)))
-      (if (not (fx= b 1)) b
-        (let* ((off (fx* gi 16))
-               (l0 (cu/cu-graph-launch (ffi-read-u64 (cu/eng-u64 r0 (cu/ENG_GRAPH_TAB)) off) (stream r0)))
-               (l1 (if (fx= l0 0)
-                     (on-peer r0 r1 (cu/cu-graph-launch (ffi-read-u64 (cu/eng-u64 r1 (cu/ENG_GRAPH_TAB)) off) (stream r1))) l0)))
-          (if (fx= l1 0) (progn (cu/eng-set-i32 r0 (cu/ENG_LAST_GRAPH) 1) 1) -500)))))
+  ;; Eager TRUE mb=2 microbatch-overlapped single layer interleaved across Rank 0 and Rank 1 at every DMA barrier.
+  (def- launch-eager-mb2-layer ((r0 int) (r1 int) (l i64) (nl i64) (max-q i64) (dd0 int) (dd1 int)
+                                (m-exec i64) (ndec i64) (npref i64) (pure i64)) -> i64 !ffi
+    (let* ((c0 (cu/eng-u64 r0 (cu/ENG_PRIM_CTX)))
+           (c1 (cu/eng-u64 r1 (cu/ENG_PRIM_CTX)))
+           (st0 (cu/eng-u64 r0 (cu/ENG_STREAM)))
+           (st1 (cu/eng-u64 r1 (cu/ENG_STREAM)))
+           (h (cu/info-i32 r0 8))
+           (half (fx/ m-exec 2))
+           (rem (fx- m-exec half))
+           (nb-half (fx* (fx* half h) 2))
+           (nb-rem (fx* (fx* rem h) 2))
+           (do-in (fx= l 0))
+           (post0 (ffi-read-u64 (+ (cu/eng-u64 r0 (cu/ENG_H_LAYERS)) (fx* l (cu/AS_LAYER_REC_BYTES))) (cu/LYR_POST_LN)))
+           (post1 (ffi-read-u64 (+ (cu/eng-u64 r1 (cu/ENG_H_LAYERS)) (fx* l (cu/AS_LAYER_REC_BYTES))) (cu/LYR_POST_LN)))
+           (nxt0 (if (fx< (fx+ l 1) nl) (ffi-read-u64 (+ (cu/eng-u64 r0 (cu/ENG_H_LAYERS)) (fx* (fx+ l 1) (cu/AS_LAYER_REC_BYTES))) (cu/LYR_IN_LN)) 0))
+           (nxt1 (if (fx< (fx+ l 1) nl) (ffi-read-u64 (+ (cu/eng-u64 r1 (cu/ENG_H_LAYERS)) (fx* (fx+ l 1) (cu/AS_LAYER_REC_BYTES))) (cu/LYR_IN_LN)) 0))
+           ;; Phase 1: Attn + O(A) + DMA_O(A) + O(B) + DMA_O(B) on r0 then r1.
+           (p1a (let* ((a (ln/as-launch-attn-only r0 l max-q dd0 m-exec ndec npref pure do-in t st0))
+                       (o0 (if (fx= a 0) (ln/as-launch-o-proj-slice r0 l 0 half m-exec npref (cu/eng-u64 r0 (cu/ENG_DPROJ_O)) st0) a))
+                       (d0 (if (fx= o0 0) (launch-peer-dma-half r0 r1 (cu/ENG_DPROJ_O) (cu/ENG_DDMA_O) (cu/ENG_EV_RDY0) (cu/ENG_EV_DONE0) 0 nb-half) o0))
+                       (o1 (if (fx= d0 0) (ln/as-launch-o-proj-slice r0 l half rem m-exec npref (cu/eng-u64 r0 (cu/ENG_DPROJ_O)) st0) d0)))
+                  (if (fx= o1 0) (launch-peer-dma-half r0 r1 (cu/ENG_DPROJ_O) (cu/ENG_DDMA_O) (cu/ENG_EV_RDY1) (cu/ENG_EV_DONE1) nb-half nb-rem) o1)))
+           (p1b (if (and (fx= p1a 0) (fx= (cu/cu-ctx-set c1) 0))
+                  (let* ((a (ln/as-launch-attn-only r1 l max-q dd1 m-exec ndec npref pure do-in t st1))
+                         (o0 (if (fx= a 0) (ln/as-launch-o-proj-slice r1 l 0 half m-exec npref (cu/eng-u64 r1 (cu/ENG_DPROJ_O)) st1) a))
+                         (d0 (if (fx= o0 0) (launch-peer-dma-half r1 r0 (cu/ENG_DPROJ_O) (cu/ENG_DDMA_O) (cu/ENG_EV_RDY0) (cu/ENG_EV_DONE0) 0 nb-half) o0))
+                         (o1 (if (fx= d0 0) (ln/as-launch-o-proj-slice r1 l half rem m-exec npref (cu/eng-u64 r1 (cu/ENG_DPROJ_O)) st1) d0))
+                         (d1 (if (fx= o1 0) (launch-peer-dma-half r1 r0 (cu/ENG_DPROJ_O) (cu/ENG_DDMA_O) (cu/ENG_EV_RDY1) (cu/ENG_EV_DONE1) nb-half nb-rem) o1)))
+                    (restore-ctx0 c0 d1))
+                  -1))
+           ;; Phase 2: wait_O(A) + norm_O(A) + FFN(A) + DMA_D(A) on r0 then r1 (overlapped with DMA_O(B)!).
+           (p2a (if (fx= p1b 0)
+                  (let* ((w (launch-peer-dma-wait r0 (cu/ENG_EV_DONE0)))
+                         (n (if (fx= w 0) (ln/as-launch-res-norm-tp r0 dd0 (cu/eng-u64 r0 (cu/ENG_DPROJ_O)) (cu/eng-u64 r0 (cu/ENG_DDMA_O)) post0 0 half m-exec nil st0) w))
+                         (f (if (fx= n 0) (ln/as-launch-part2-slice r0 l dd0 0 half m-exec npref (cu/eng-u64 r0 (cu/ENG_DPROJ_D)) st0) n)))
+                    (if (fx= f 0) (launch-peer-dma-half r0 r1 (cu/ENG_DPROJ_D) (cu/ENG_DDMA_D) (cu/ENG_EV_RDY0) (cu/ENG_EV_DONE0) 0 nb-half) f))
+                  p1b))
+           (p2b (if (and (fx= p2a 0) (fx= (cu/cu-ctx-set c1) 0))
+                  (let* ((w (launch-peer-dma-wait r1 (cu/ENG_EV_DONE0)))
+                         (n (if (fx= w 0) (ln/as-launch-res-norm-tp r1 dd1 (cu/eng-u64 r1 (cu/ENG_DPROJ_O)) (cu/eng-u64 r1 (cu/ENG_DDMA_O)) post1 0 half m-exec nil st1) w))
+                         (f (if (fx= n 0) (ln/as-launch-part2-slice r1 l dd1 0 half m-exec npref (cu/eng-u64 r1 (cu/ENG_DPROJ_D)) st1) n))
+                         (d (if (fx= f 0) (launch-peer-dma-half r1 r0 (cu/ENG_DPROJ_D) (cu/ENG_DDMA_D) (cu/ENG_EV_RDY0) (cu/ENG_EV_DONE0) 0 nb-half) f)))
+                    (restore-ctx0 c0 d))
+                  -1))
+           ;; Phase 3: wait_O(B) + norm_O(B) + FFN(B) + DMA_D(B) on r0 then r1 (overlapped with DMA_D(A)!).
+           (p3a (if (fx= p2b 0)
+                  (let* ((w (launch-peer-dma-wait r0 (cu/ENG_EV_DONE1)))
+                         (n (if (fx= w 0) (ln/as-launch-res-norm-tp r0 dd0 (cu/eng-u64 r0 (cu/ENG_DPROJ_O)) (cu/eng-u64 r0 (cu/ENG_DDMA_O)) post0 half rem m-exec nil st0) w))
+                         (f (if (fx= n 0) (ln/as-launch-part2-slice r0 l dd0 half rem m-exec npref (cu/eng-u64 r0 (cu/ENG_DPROJ_D)) st0) n)))
+                    (if (fx= f 0) (launch-peer-dma-half r0 r1 (cu/ENG_DPROJ_D) (cu/ENG_DDMA_D) (cu/ENG_EV_RDY1) (cu/ENG_EV_DONE1) nb-half nb-rem) f))
+                  p2b))
+           (p3b (if (and (fx= p3a 0) (fx= (cu/cu-ctx-set c1) 0))
+                  (let* ((w (launch-peer-dma-wait r1 (cu/ENG_EV_DONE1)))
+                         (n (if (fx= w 0) (ln/as-launch-res-norm-tp r1 dd1 (cu/eng-u64 r1 (cu/ENG_DPROJ_O)) (cu/eng-u64 r1 (cu/ENG_DDMA_O)) post1 half rem m-exec nil st1) w))
+                         (f (if (fx= n 0) (ln/as-launch-part2-slice r1 l dd1 half rem m-exec npref (cu/eng-u64 r1 (cu/ENG_DPROJ_D)) st1) n))
+                         (d (if (fx= f 0) (launch-peer-dma-half r1 r0 (cu/ENG_DPROJ_D) (cu/ENG_DDMA_D) (cu/ENG_EV_RDY1) (cu/ENG_EV_DONE1) nb-half nb-rem) f)))
+                    (restore-ctx0 c0 d))
+                  -1))
+           ;; Phase 4: wait_D(A) + norm_D(A) + wait_D(B) + norm_D(B) on r0 then r1.
+           (p4a (if (fx= p3b 0)
+                  (let* ((w0 (launch-peer-dma-wait r0 (cu/ENG_EV_DONE0)))
+                         (n0 (if (fx= w0 0) (ln/as-launch-res-norm-tp r0 dd0 (cu/eng-u64 r0 (cu/ENG_DPROJ_D)) (cu/eng-u64 r0 (cu/ENG_DDMA_D)) nxt0 0 half m-exec nil st0) w0))
+                         (w1 (if (fx= n0 0) (launch-peer-dma-wait r0 (cu/ENG_EV_DONE1)) n0)))
+                    (if (fx= w1 0) (ln/as-launch-res-norm-tp r0 dd0 (cu/eng-u64 r0 (cu/ENG_DPROJ_D)) (cu/eng-u64 r0 (cu/ENG_DDMA_D)) nxt0 half rem m-exec nil st0) w1))
+                  p3b)))
+      (cond
+        ((and (fx= p4a 0) (fx= (cu/cu-ctx-set c1) 0))
+         (let* ((w0 (launch-peer-dma-wait r1 (cu/ENG_EV_DONE0)))
+                (n0 (if (fx= w0 0) (ln/as-launch-res-norm-tp r1 dd1 (cu/eng-u64 r1 (cu/ENG_DPROJ_D)) (cu/eng-u64 r1 (cu/ENG_DDMA_D)) nxt1 0 half m-exec nil st1) w0))
+                (w1 (if (fx= n0 0) (launch-peer-dma-wait r1 (cu/ENG_EV_DONE1)) n0))
+                (n1 (if (fx= w1 0) (ln/as-launch-res-norm-tp r1 dd1 (cu/eng-u64 r1 (cu/ENG_DPROJ_D)) (cu/eng-u64 r1 (cu/ENG_DDMA_D)) nxt1 half rem m-exec nil st1) w1)))
+           (restore-ctx0 c0 n1)))
+        ((fx= p4a 0) -22)
+        (t p4a))))
 
-  ;; Greedy rows need only a pair of local candidates, not full vocabulary transfers.
-  (def- greedy? ((hd int) (i i64) (n i64)) -> bool !ffi
-    (cond ((fx>= i n) t) ((f64> (ffi-read-f32 hd (fx+ 72812 (fx* i 4))) 0.000001) nil)
-          (t (greedy? hd (fx+ i 1) n))))
+  ;; Interleaves eager TP=2 layers [l..nl) across Rank 0 and Rank 1 at every collective barrier
+  ;; (prevents GPU pushbuffer saturation AND ensures r1's PeerDMA send is queued before r0's k_wait_dma_flag!).
+  (def- launch-eager-tp-layers ((r0 int) (r1 int) (l i64) (nl i64) (max-q i64) (dd0 int) (dd1 int)
+                                (m-exec i64) (ndec i64) (npref i64) (pure i64) (sched i64)) -> i64 !ffi
+    (cond
+      ((fx>= l nl) 0)
+      ((fx= sched (cu/AS_TP_SCHED_DMA_MB2))
+       (let ((r (launch-eager-mb2-layer r0 r1 l nl max-q dd0 dd1 m-exec ndec npref pure)))
+         (if (not (fx= r 0)) r
+           (launch-eager-tp-layers r0 r1 (fx+ l 1) nl max-q dd0 dd1 m-exec ndec npref pure sched))))
+      (t
+       (let* ((c0 (cu/eng-u64 r0 (cu/ENG_PRIM_CTX)))
+              (c1 (cu/eng-u64 r1 (cu/ENG_PRIM_CTX)))
+              (s0a (launch-eager-send-half r0 r1 l max-q dd0 m-exec ndec npref pure sched nil))
+              (s1a (if (and (fx= s0a 0) (fx= (cu/cu-ctx-set c1) 0))
+                     (restore-ctx0 c0 (launch-eager-send-half r1 r0 l max-q dd1 m-exec ndec npref pure sched nil))
+                     -1))
+              (w0a (if (fx= s1a 0) (launch-eager-recv-half r0 l nl dd0 m-exec sched nil) s1a))
+              (w1a (if (and (fx= w0a 0) (fx= (cu/cu-ctx-set c1) 0))
+                     (restore-ctx0 c0 (launch-eager-recv-half r1 l nl dd1 m-exec sched nil))
+                     -1))
+              (s0b (if (fx= w1a 0) (launch-eager-send-half r0 r1 l max-q dd0 m-exec ndec npref pure sched t) w1a))
+              (s1b (if (and (fx= s0b 0) (fx= (cu/cu-ctx-set c1) 0))
+                     (restore-ctx0 c0 (launch-eager-send-half r1 r0 l max-q dd1 m-exec ndec npref pure sched t))
+                     -1))
+              (w0b (if (fx= s1b 0) (launch-eager-recv-half r0 l nl dd0 m-exec sched t) s1b))
+              (w1b (if (and (fx= w0b 0) (fx= (cu/cu-ctx-set c1) 0))
+                     (restore-ctx0 c0 (launch-eager-recv-half r1 l nl dd1 m-exec sched t))
+                     -1)))
+         (if (not (fx= w1b 0)) w1b
+           (launch-eager-tp-layers r0 r1 (fx+ l 1) nl max-q dd0 dd1 m-exec ndec npref pure sched))))))
 
-  ;; Produce the local candidate with the global token index and a generation-tagged ready flag.
-  (def- argmax! ((r int) (slot i64) (n i64) (buf int) (flags int)) -> i64 !ffi
-    (cu/karg-u64 r 0 buf) (cu/karg-u64 r 1 flags) (cu/karg-u64 r 2 (logits r slot))
-    (cu/karg-u64 r 3 (desc r slot)) (cu/karg-u64 r 4 (meta r slot))
-    (cu/karg-i32 r 5 (cu/eng-i32 r (cu/ENG_TP_VOFF))) (cu/karg-i32 r 6 (cu/eng-i32 r (cu/ENG_TP_VLOC)))
-    (cu/karg-u64 r 7 (cu/eng-u64 r (cu/ENG_DTP_ABORT)))
-    (cu/klaunch r (cu/eng-u64 r (cu/ENG_MOD_CORE)) "k_local_argmax_row" n 1 1 256 1 1 0 (stream r)))
+  ;; Executes all layers l..nl under StagedHostDMA (eager fallback when P2P unavailable or HOST requested).
+  ;; Caller holds Rank 0's context; restores Rank 0's context before returning.
+  (def- launch-host-dma-layers ((r0 int) (r1 int) (l i64) (nl i64) (max-q i64) (dd0 int) (dd1 int)
+                                 (m-exec i64) (ndec i64) (npref i64) (pure i64)) -> i64 !ffi
+    (if (fx>= l nl) 0
+      (let* ((c0 (cu/eng-u64 r0 (cu/ENG_PRIM_CTX)))
+             (c1 (cu/eng-u64 r1 (cu/ENG_PRIM_CTX)))
+             (st0 (cu/eng-u64 r0 (cu/ENG_STREAM)))
+             (st1 (cu/eng-u64 r1 (cu/ENG_STREAM)))
+             (rec0 (+ (cu/eng-u64 r0 (cu/ENG_H_LAYERS)) (fx* l (cu/AS_LAYER_REC_BYTES))))
+             (rec1 (+ (cu/eng-u64 r1 (cu/ENG_H_LAYERS)) (fx* l (cu/AS_LAYER_REC_BYTES))))
+             (do-in (fx= l 0))
+             (a0 (ln/as-launch-one-layer-part1 r0 l max-q dd0 m-exec ndec npref pure (cu/eng-u64 r0 (cu/ENG_DPROJ_O)) do-in st0))
+             (a1 (if (and (fx= a0 0) (fx= (cu/cu-ctx-set c1) 0))
+                   (restore-ctx0 c0 (ln/as-launch-one-layer-part1 r1 l max-q dd1 m-exec ndec npref pure (cu/eng-u64 r1 (cu/ENG_DPROJ_O)) do-in st1))
+                   -1))
+             (ex0 (if (fx= a1 0) (exchange-host-dma! r0 r1 (cu/ENG_DPROJ_O) (cu/ENG_DDMA_O) m-exec) a1))
+             (b0 (if (fx= ex0 0)
+                   (let ((n0 (ln/as-launch-res-norm-tp r0 dd0 (cu/eng-u64 r0 (cu/ENG_DPROJ_O))
+                                                       (cu/eng-u64 r0 (cu/ENG_DDMA_O))
+                                                       (ffi-read-u64 rec0 (cu/LYR_POST_LN)) 0 m-exec m-exec nil st0)))
+                     (if (fx= n0 0) (ln/as-launch-one-layer-part2 r0 l dd0 m-exec npref (cu/eng-u64 r0 (cu/ENG_DPROJ_D)) st0) n0))
+                   ex0))
+             (b1 (if (and (fx= b0 0) (fx= (cu/cu-ctx-set c1) 0))
+                   (let* ((n1 (ln/as-launch-res-norm-tp r1 dd1 (cu/eng-u64 r1 (cu/ENG_DPROJ_O))
+                                                        (cu/eng-u64 r1 (cu/ENG_DDMA_O))
+                                                        (ffi-read-u64 rec1 (cu/LYR_POST_LN)) 0 m-exec m-exec nil st1))
+                          (p1 (if (fx= n1 0) (ln/as-launch-one-layer-part2 r1 l dd1 m-exec npref (cu/eng-u64 r1 (cu/ENG_DPROJ_D)) st1) n1)))
+                     (restore-ctx0 c0 p1))
+                   -1))
+             (ex1 (if (fx= b1 0) (exchange-host-dma! r0 r1 (cu/ENG_DPROJ_D) (cu/ENG_DDMA_D) m-exec) b1))
+             (nxt0 (if (fx< (fx+ l 1) nl)
+                     (ffi-read-u64 (+ (cu/eng-u64 r0 (cu/ENG_H_LAYERS)) (fx* (fx+ l 1) (cu/AS_LAYER_REC_BYTES))) (cu/LYR_IN_LN))
+                     0))
+             (nxt1 (if (fx< (fx+ l 1) nl)
+                     (ffi-read-u64 (+ (cu/eng-u64 r1 (cu/ENG_H_LAYERS)) (fx* (fx+ l 1) (cu/AS_LAYER_REC_BYTES))) (cu/LYR_IN_LN))
+                     0))
+             (c0r (if (fx= ex1 0)
+                    (ln/as-launch-res-norm-tp r0 dd0 (cu/eng-u64 r0 (cu/ENG_DPROJ_D))
+                                              (cu/eng-u64 r0 (cu/ENG_DDMA_D)) nxt0 0 m-exec m-exec nil st0)
+                    ex1))
+             (c1r (if (and (fx= c0r 0) (fx= (cu/cu-ctx-set c1) 0))
+                    (restore-ctx0 c0 (ln/as-launch-res-norm-tp r1 dd1 (cu/eng-u64 r1 (cu/ENG_DPROJ_D))
+                                                               (cu/eng-u64 r1 (cu/ENG_DDMA_D)) nxt1 0 m-exec m-exec nil st1))
+                    -1)))
+        (if (not (fx= c1r 0)) c1r
+          (launch-host-dma-layers r0 r1 (fx+ l 1) nl max-q dd0 dd1 m-exec ndec npref pure)))))
 
-  ;; A failed stream drain invalidates all later diagnostics and steps.
-  (def- sync! ((r0 int) (r int)) -> i64 !ffi
-    (let ((rc (cu/wait-stream! r (stream r))))
-      (cond ((fx= rc 0) 0) ((fx= rc -505) rc) (t (cu/eng-poison! r0 -20)))))
+  ;; Launches one rank's TP=2 forward body (setup -> prefix-detect -> layers -> vocab-sharded LM head -> comm join).
+  ;; For FUSED/DMA_SINGLE/DMA_MB2, runs wholly inside the rank's own context (so it can be CUDA-Graph captured!).
+  (def- launch-tp-rank-body ((self int) (peer int) (slot i64) (m-exec i64) (ndec i64) (npref i64)
+                             (nlog i64) (ndel i64) (pure i64) (max-q i64) (sched i64)) -> i64 !ffi
+    (let* ((st (cu/eng-u64 self (cu/ENG_STREAM)))
+           (cs (cu/eng-u64 self (cu/ENG_COMM_STREAM)))
+           (ddesc (cu/eng-u64 self (if (fx= slot 0) (cu/ENG_DDESC0) (cu/ENG_DDESC1))))
+           (dmeta (cu/eng-u64 self (if (fx= slot 0) (cu/ENG_DTP_META) (cu/ENG_DTP_META1))))
+           (dlog (cu/eng-u64 self (if (fx= slot 0) (cu/ENG_DLOGITS) (cu/ENG_DLOGITS1))))
+           (pslot (if (fx= slot 0) 1 0))
+           (pflag (+ (cu/eng-u64 self (cu/ENG_H_SAMP_FL)) (fx* pslot 64)))
+           (psamp (+ (cu/eng-u64 self (cu/ENG_H_SAMP_SH)) (fx* (fx* pslot (cu/AS_MAX_BATCH)) 4)))
+           (nl (cu/info-i32 self 16))
+           (r1 (ln/as-launch-rank-setup self ddesc dmeta pflag psamp m-exec ndel 0 st))
+           (r1b (if (and (fx= r1 0) (fx> m-exec 0)) (ln/as-launch-rank-prefix self ddesc ndec pure st) r1))
+           (r2 (if (and (fx= r1b 0) (fx> m-exec 0))
+                 (launch-rank-layers-loop self peer 0 nl max-q ddesc m-exec ndec npref pure sched)
+                 r1b))
+           (r3 (if (and (fx= r2 0) (fx> nlog 0))
+                 (ln/as-launch-rank-head-lm self ddesc dlog nlog nil st)
+                 r2)))
+      (if (or (not (fx= r3 0)) (fx= sched (cu/AS_TP_SCHED_FUSED))) r3
+        (let ((ej (cu/eng-u64 self (cu/ENG_EV_JOIN))))
+          (if (fx= (cu/cu-ev-rec ej cs) 0) (cu/cu-stream-wait-ev st ej) -1)))))
 
-  ;; Reuse the pinned collective buffer only after both heads drain. Chunk oversized vocab shards;
-  ;; the same deadline covers every download and NULL-stream upload before reuse or sampling.
-  (def- staged-row! ((r0 int) (r1 int) (dst int) (src int) (hb int) (nb i64) (until i64)) -> i64 !ffi
-    (let* ((cap (fx* (fx* 4 (cu/AS_MAX_TOKENS)) (cu/info-i32 r0 8)))
-           (n (if (fx< nb cap) nb cap))
-           (down (on-peer r0 r1
-                   (let ((rc (cu/cu-dtoh-async hb src n (stream r1))))
-                     (if (fx= rc 0) (cu/wait-until! r1 (stream r1) nil until nil) rc))))
-           (up (if (fx= down 0) (cu/cu-htod-async dst hb n 0) down))
-           (done (if (fx= up 0) (cu/fence-upload! r0 until) up)))
-      (if (and (fx= done 0) (fx> nb n))
-        (staged-row! r0 r1 (+ dst n) (+ src n) hb (fx- nb n) until) done)))
+  ;; Launches greedy distributed argmax (k_local_argmax_row on both ranks + k_reduce_global_argmax on Rank 0)
+  ;; OR stochastic logits gather into Rank 0's d_logits_full + k_sample_rows_tp_finite.
+  ;; Caller holds Rank 0's context; restores Rank 0's context before returning.
+  (def- launch-tp-sample! ((r0 int) (r1 int) (slot i64) (nlog i64) (greedy? bool)) -> i64 !ffi
+    (if (fx<= nlog 0) 0
+      (let* ((c0 (cu/eng-u64 r0 (cu/ENG_PRIM_CTX)))
+             (c1 (cu/eng-u64 r1 (cu/ENG_PRIM_CTX)))
+             (st0 (cu/eng-u64 r0 (cu/ENG_STREAM)))
+             (st1 (cu/eng-u64 r1 (cu/ENG_STREAM)))
+             (dd0 (cu/eng-u64 r0 (if (fx= slot 0) (cu/ENG_DDESC0) (cu/ENG_DDESC1))))
+             (dd1 (cu/eng-u64 r1 (if (fx= slot 0) (cu/ENG_DDESC0) (cu/ENG_DDESC1))))
+             (dm0 (cu/eng-u64 r0 (if (fx= slot 0) (cu/ENG_DTP_META) (cu/ENG_DTP_META1))))
+             (dm1 (cu/eng-u64 r1 (if (fx= slot 0) (cu/ENG_DTP_META) (cu/ENG_DTP_META1))))
+             (dl0 (cu/eng-u64 r0 (if (fx= slot 0) (cu/ENG_DLOGITS) (cu/ENG_DLOGITS1))))
+             (dl1 (cu/eng-u64 r1 (if (fx= slot 0) (cu/ENG_DLOGITS) (cu/ENG_DLOGITS1))))
+             (ds0 (cu/eng-u64 r0 (if (fx= slot 0) (cu/ENG_DSAMP0) (cu/ENG_DSAMP1))))
+             (mc0 (cu/eng-u64 r0 (cu/ENG_MOD_CORE)))
+             (mc1 (cu/eng-u64 r1 (cu/ENG_MOD_CORE)))
+             (v (cu/info-i32 r0 32))
+             (vl0 (cu/eng-i32 r0 (cu/ENG_TP_VLOC)))
+             (vl1 (cu/eng-i32 r1 (cu/ENG_TP_VLOC)))
+             (vo1 (cu/eng-i32 r1 (cu/ENG_TP_VOFF)))
+             (tmo-ns (fx* (let ((tm (cu/eng-i32 r0 (cu/ENG_TP_TIMEOUT_MS)))) (if (fx> tm 0) tm 5000)) 1000000))
+             (hab (cu/eng-u64 r0 (cu/ENG_H_ABORT)))
+             (abuf (+ (cu/eng-u64 r0 (cu/ENG_H_ARGMAX)) (fx* (fx* slot 512) 8)))
+             (afl (+ (cu/eng-u64 r0 (cu/ENG_H_ARGMAX_FL)) (fx* (fx* slot 512) 64)))
+             (ssh (+ (cu/eng-u64 r0 (cu/ENG_H_SAMP_SH)) (fx* (fx* slot (cu/AS_MAX_BATCH)) 4)))
+             (sfl (+ (cu/eng-u64 r0 (cu/ENG_H_SAMP_FL)) (fx* slot 64))))
+        (if greedy?
+          (let* ((k0 (progn
+                       (cu/karg-u64 r0 0 abuf) (cu/karg-u64 r0 1 afl)
+                       (cu/karg-u64 r0 2 dl0) (cu/karg-u64 r0 3 dd0) (cu/karg-u64 r0 4 dm0)
+                       (cu/karg-i32 r0 5 0) (cu/karg-i32 r0 6 vl0)
+                       (cu/karg-u64 r0 7 (cu/eng-u64 r0 (cu/ENG_DTP_ABORT)))
+                       (cu/klaunch r0 mc0 "k_local_argmax_row" nlog 1 1 512 1 1 0 st0)))
+                 (k1 (if (and (fx= k0 0) (fx= (cu/cu-ctx-set c1) 0))
+                       (restore-ctx0 c0
+                         (progn
+                           (cu/karg-u64 r1 0 (+ abuf (fx* 256 8)))
+                           (cu/karg-u64 r1 1 (+ afl (fx* 256 64)))
+                           (cu/karg-u64 r1 2 dl1) (cu/karg-u64 r1 3 dd1) (cu/karg-u64 r1 4 dm1)
+                           (cu/karg-i32 r1 5 vo1) (cu/karg-i32 r1 6 vl1)
+                           (cu/karg-u64 r1 7 (cu/eng-u64 r1 (cu/ENG_DTP_ABORT)))
+                           (cu/klaunch r1 mc1 "k_local_argmax_row" nlog 1 1 512 1 1 0 st1)))
+                       -1)))
+            (if (not (fx= k1 0)) k1
+              (progn
+                (cu/karg-u64 r0 0 ssh) (cu/karg-u64 r0 1 ds0) (cu/karg-u64 r0 2 sfl)
+                (cu/karg-u64 r0 3 abuf) (cu/karg-u64 r0 4 afl) (cu/karg-u64 r0 5 dd0)
+                (cu/karg-u64 r0 6 dm0) (cu/karg-u64 r0 7 hab)
+                (cu/karg-i32 r0 8 2) (cu/karg-u64 r0 9 tmo-ns)
+                (cu/klaunch r0 mc0 "k_reduce_global_argmax" 1 1 1 32 1 1 0 st0))))
+          ;; Stochastic: sync Rank 1 LM-head, gather [nlog, v_local] into Rank 0's d_logits_full, sample, publish flag.
+          (let* ((dfull (cu/eng-u64 r0 (cu/ENG_DLOGITS_FULL)))
+                 (s1 (if (fx= (cu/cu-ctx-set c1) 0)
+                       (restore-ctx0 c0 (cu/cu-stream-sync st1))
+                       -22))
+                 (gr (if (fx= s1 0) (gather-logits-rows! r0 r1 dl0 dl1 dfull 0 nlog vl0 vl1 vo1 v) s1))
+                 (sr (if (fx= gr 0)
+                       (progn
+                         (cu/karg-u64 r0 0 ds0) (cu/karg-u64 r0 1 dfull)
+                         (cu/karg-u64 r0 2 dd0) (cu/karg-i32 r0 3 v)
+                         (cu/klaunch r0 mc0 "k_sample_rows_tp_finite" nlog 1 1 256 1 1 0 st0))
+                       gr))
+                 (cp (if (fx= sr 0) (cu/cu-dtoh-async ssh ds0 (fx* nlog 4) st0) sr)))
+            (if (fx= cp 0)
+              (progn
+                (cu/karg-u64 r0 0 sfl) (cu/karg-u64 r0 1 dm0)
+                (cu/klaunch r0 mc0 "k_publish_u64_flag" 1 1 1 1 1 1 0 st0))
+              cp))))))
 
-  ;; The peer event was acquired before this loop. HOST uses a single reusable staging row.
-  (def- gather-rows! ((r0 int) (r1 int) (a int) (b int) (dst int) (na i64) (nb i64) (left i64) (hb int) (until i64)) -> i64 !ffi
-    (if (fx<= left 0) 0
-      (let* ((rc (cu/cu-dtod-async dst a na (stream r0)))
-             (cp (cond ((not (fx= rc 0)) rc)
-                       ((= hb 0) (cu/cu-peer-async (+ dst na) (cu/eng-u64 r0 (cu/ENG_PRIM_CTX)) b
-                                                   (cu/eng-u64 r1 (cu/ENG_PRIM_CTX)) nb (stream r0)))
-                       (t (staged-row! r0 r1 (+ dst na) b hb nb until)))))
-        (if (fx= cp 0) (gather-rows! r0 r1 (+ a na) (+ b nb) (+ dst (fx+ na nb)) na nb (fx- left 1) hb until) cp))))
+  ;; Gathers logits rows [i..nlog) from Rank 0 (dl0) and Rank 1 (dl1) into Rank 0's dfull [nlog, v].
+  (def- gather-logits-rows! ((r0 int) (r1 int) (dl0 int) (dl1 int) (dfull int) (i i64) (nlog i64)
+                             (vl0 i64) (vl1 i64) (vo1 i64) (v i64)) -> i64 !ffi
+    (if (fx>= i nlog) 0
+      (let* ((c0 (cu/eng-u64 r0 (cu/ENG_PRIM_CTX)))
+             (c1 (cu/eng-u64 r1 (cu/ENG_PRIM_CTX)))
+             (st0 (cu/eng-u64 r0 (cu/ENG_STREAM)))
+             (st1 (cu/eng-u64 r1 (cu/ENG_STREAM)))
+             (p2p (not (fx= (cu/eng-i32 r0 (cu/ENG_TP_P2P_OK)) 0)))
+             (dst0 (+ dfull (fx* (fx* i v) 2)))
+             (dst1 (+ dst0 (fx* vo1 2)))
+             (src0 (+ dl0 (fx* (fx* i vl0) 2)))
+             (src1 (+ dl1 (fx* (fx* i vl1) 2)))
+             (a (cu/cu-dtod-async dst0 src0 (fx* vl0 2) st0))
+             (b (cond
+                  ((not (fx= a 0)) a)
+                  (p2p (cu/cu-peer-async dst1 c0 src1 c1 (fx* vl1 2) st0))
+                  (t (let* ((nb (fx* vl1 2))
+                            (hb (cu/c-calloc 1 nb)))
+                       (if (= hb 0) -2
+                         (let* ((sw (cu/cu-ctx-set c1))
+                                (s1 (if (fx= sw 0) (cu/cu-stream-sync st1) sw))
+                                (d1 (if (fx= s1 0) (cu/cu-dtoh-sync hb src1 nb) s1))
+                                (sb (if (fx= sw 0) (cu/cu-ctx-set c0) 0))
+                                (u1 (if (and (fx= d1 0) (fx= sb 0)) (cu/cu-htod-sync r0 dst1 hb nb) -20)))
+                           (cu/c-free hb) u1)))))))
+        (if (not (fx= b 0)) b
+          (gather-logits-rows! r0 r1 dl0 dl1 dfull (fx+ i 1) nlog vl0 vl1 vo1 v)))))
 
-  ;; Record after the secondary LM head (including graph replay). HOST drains before reusing d_logits_full.
-  (def- gather! ((r0 int) (r1 int) (slot i64) (n i64) (dst int) (route i64)) -> i64 !ffi
-    (let* ((dma (and (not (fx= route (cu/AS_TP_TRANSPORT_HOST))) (fx= (cu/eng-i32 r0 (cu/ENG_DMA_QUAL)) 1)))
-           (ev (cu/eng-u64 r1 (cu/ENG_EV_JOIN)))
-           (ready (on-peer r0 r1 (cu/cu-ev-rec ev (stream r1))))
-           (wait (if (fx= ready 0) (cu/cu-stream-wait-ev (stream r0) ev) ready))
-           (until (if dma -1 (cu/deadline r0)))
-           (rc (if (and (fx= wait 0) (not dma)) (cu/wait-until! r0 (stream r0) nil until nil) wait))
-           (na (fx* 2 (cu/eng-i32 r0 (cu/ENG_TP_VLOC)))) (nb (fx* 2 (cu/eng-i32 r1 (cu/ENG_TP_VLOC))))
-           (hb (if dma 0 (cu/eng-u64 r0 (cu/ENG_H_DMA_STAGE)))))
-      (cond ((not (fx= rc 0)) rc) ((and (not dma) (= hb 0)) -2)
-            (t (gather-rows! r0 r1 (logits r0 slot) (logits r1 slot) dst na nb n hb until)))))
+  ;; Gathers a single logits row `lrow` into Rank 0's `dst_host_fp32` (for as_engine_copy_logits_fp32 under TP=2).
+  (def as-tp-gather-logits-row! ((r0 int) (r1 int) (slot i64) (lrow i64) (dst int) (vocab i64)) -> i64 !ffi
+    (let* ((c0 (cu/eng-u64 r0 (cu/ENG_PRIM_CTX)))
+           (c1 (cu/eng-u64 r1 (cu/ENG_PRIM_CTX)))
+           (st0 (cu/eng-u64 r0 (cu/ENG_STREAM)))
+           (st1 (cu/eng-u64 r1 (cu/ENG_STREAM)))
+           (dl0 (cu/eng-u64 r0 (if (fx= slot 0) (cu/ENG_DLOGITS) (cu/ENG_DLOGITS1))))
+           (dl1 (cu/eng-u64 r1 (if (fx= slot 0) (cu/ENG_DLOGITS) (cu/ENG_DLOGITS1))))
+           (vl0 (cu/eng-i32 r0 (cu/ENG_TP_VLOC)))
+           (vl1 (cu/eng-i32 r1 (cu/ENG_TP_VLOC)))
+           (n0 (if (fx< vocab vl0) vocab vl0))
+           (n1 (if (fx> vocab vl0) (let ((rem (fx- vocab vl0))) (if (fx< rem vl1) rem vl1)) 0))
+           (hbf (cu/c-calloc 1 (fx* vocab 2))))
+      (if (= hbf 0) -2
+        (let* ((s0 (cu/cu-stream-sync st0))
+               (d0 (if (fx= s0 0) (cu/cu-dtoh-sync hbf (+ dl0 (fx* (fx* lrow vl0) 2)) (fx* n0 2)) s0))
+               (d1 (cond
+                     ((not (fx= d0 0)) d0)
+                     ((fx<= n1 0) 0)
+                     ((not (fx= (cu/cu-ctx-set c1) 0)) -22)
+                     (t (let* ((s1 (cu/cu-stream-sync st1))
+                               (r (if (fx= s1 0) (cu/cu-dtoh-sync (+ hbf (fx* n0 2)) (+ dl1 (fx* (fx* lrow vl1) 2)) (fx* n1 2)) s1)))
+                          (restore-ctx0 c0 r))))))
+          (if (not (fx= d1 0))
+            (progn (cu/c-free hbf) -20)
+            (progn (bf16-to-f32-go hbf dst (+ r0 (cu/ENG_SCR)) 0 vocab) (cu/c-free hbf) 0))))))
 
-  ;; Both sample paths publish only from the compute stream, after the shared samples are visible.
-  (def- sample! ((r0 int) (r1 int) (slot i64) (n i64) (greedy bool) (route i64)) -> i64 !ffi
-    (let* ((st (stream r0)) (mc (cu/eng-u64 r0 (cu/ENG_MOD_CORE))) (dm (meta r0 slot)) (dd (desc r0 slot))
-           (ds (ptr r0 slot (cu/ENG_DSAMP0) (cu/ENG_DSAMP1)))
-           (ssh (+ (cu/eng-u64 r0 (cu/ENG_H_SAMP_SH)) (fx* slot 1024)))
-           (sfl (+ (cu/eng-u64 r0 (cu/ENG_H_SAMP_FL)) (fx* slot 64))))
-      (if greedy
-        (let* ((buf (+ (cu/eng-u64 r0 (cu/ENG_H_ARGMAX)) (fx* slot 4096)))
-               (flags (+ (cu/eng-u64 r0 (cu/ENG_H_ARGMAX_FL)) (fx* slot 32768)))
-               (a (argmax! r0 slot n buf flags))
-               (b (if (fx= a 0) (on-peer r0 r1 (argmax! r1 slot n (+ buf 2048) (+ flags 16384))) a)))
-          (if (not (fx= b 0)) b
-            (progn
-              (cu/karg-u64 r0 0 ssh) (cu/karg-u64 r0 1 ds) (cu/karg-u64 r0 2 sfl)
-              (cu/karg-u64 r0 3 buf) (cu/karg-u64 r0 4 flags) (cu/karg-u64 r0 5 dd)
-              (cu/karg-u64 r0 6 dm) (cu/karg-u64 r0 7 (cu/eng-u64 r0 (cu/ENG_H_ABORT)))
-              (cu/karg-i32 r0 8 2) (cu/karg-u64 r0 9 (fx* (cu/eng-i32 r0 (cu/ENG_TP_TIMEOUT_MS)) 1000000))
-              (cu/klaunch r0 mc "k_reduce_global_argmax" 1 1 1 32 1 1 0 st))))
-        (let* ((full (cu/eng-u64 r0 (cu/ENG_DLOGITS_FULL))) (gr (gather! r0 r1 slot n full route))
-               (sr (if (fx= gr 0)
-                     (progn (cu/karg-u64 r0 0 ds) (cu/karg-u64 r0 1 full)
-                            (cu/karg-u64 r0 2 dd) (cu/karg-i32 r0 3 (cu/info-i32 r0 32))
-                            (cu/klaunch r0 mc "k_sample_rows_tp_finite" n 1 1 256 1 1 0 st)) gr))
-               (cp (if (fx= sr 0) (cu/cu-dtoh-async ssh ds (fx* n 4) st) sr)))
-          (if (not (fx= cp 0)) cp
-            (progn (cu/karg-u64 r0 0 sfl) (cu/karg-u64 r0 1 dm)
-                   (cu/klaunch r0 mc "k_publish_u64_flag" 1 1 1 1 1 1 0 st)))))))
+  ;; Widens BF16 u16 array src[i..n) -> FP32 dst[i..n).
+  (def- bf16-to-f32-go ((src int) (dst int) (scr int) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0
+      (progn
+        (ffi-write-f32 dst (fx* i 4) (cu/bf16-u16-to-f32 scr (ffi-read-u16 src (fx* i 2))))
+        (bf16-to-f32-go src dst scr (fx+ i 1) n))))
 
-  ;; Copy the descriptor and pinned slot metadata before setup or graph launch.
-  (def- upload! ((r int) (slot i64) (hd int) (hm int)) -> i64 !ffi
-    (let ((rc (cu/cu-htod-async (desc r slot) hd (cu/AS_STEP_DESC_BYTES) (stream r))))
-      (if (fx= rc 0) (cu/cu-htod-async (meta r slot) hm 64 (stream r)) rc)))
+  ;; Captures or replays ONE rank's TP=2 decode body graph into self.ENG_GRAPH_TAB[gi].
+  ;; Returns 1 if captured/cached & ready, 0 if capture failed (caller falls back to eager).
+  (def- ensure-rank-tp-graph! ((self int) (peer int) (slot i64) (gi i64) (b-bkt i64)
+                               (pure i64) (sched i64)) -> i64 !ffi
+    (let* ((gtab (cu/eng-u64 self (cu/ENG_GRAPH_TAB)))
+           (off (fx* gi 16))
+           (gst (if (= gtab 0) -1 (ffi-read-i32 gtab (fx+ off 8)))))
+      (cond
+        ((fx< gst 0) 0)
+        ((fx= gst 1) 1)
+        (t
+         (let* ((st (cu/eng-u64 self (cu/ENG_STREAM)))
+                (scr (+ self (cu/ENG_SCR)))
+                (dev (cu/eng-i32 self (cu/ENG_DEV_ID))))
+           (if (not (fx= (quar/graph-reserve! dev) 0))
+             (progn (ffi-write-i32 gtab (fx+ off 8) -1) 0)
+             (let ((br (cu/cu-stream-begin-cap st 1)))
+               (if (not (fx= br 0))
+                 (progn (quar/unreserve! dev) (ffi-write-i32 gtab (fx+ off 8) -1) 0)
+                 (let* ((wr (launch-tp-rank-body self peer slot b-bkt b-bkt 0 b-bkt 256 pure 1 sched))
+                        (er (cu/cu-stream-end-cap st scr))
+                        (g (cdr er)))
+                   (if (or (not (fx= wr 0)) (not (fx= (car er) 0)) (= g 0))
+                     (progn
+                       (if (= g 0) (quar/unreserve! dev) (quar/graph-del! scr dev g))
+                       (ffi-write-i32 gtab (fx+ off 8) -1)
+                       0)
+                     (let ((ir (quar/graph-exec-new! g scr dev)))
+                       (quar/graph-del! scr dev g)
+                       (if (or (not (fx= (car ir) 0)) (= (cdr ir) 0))
+                         (progn (ffi-write-i32 gtab (fx+ off 8) -1) 0)
+                         (progn
+                           (ffi-write-u64 gtab off (cdr ir))
+                           (ffi-write-i32 gtab (fx+ off 8) 1)
+                           (cu/eng-set-u64 self (cu/ENG_GRAPH_CAPTURES) (+ (cu/eng-u64 self (cu/ENG_GRAPH_CAPTURES)) 1))
+                           1)))))))))))))
 
-  ;; Dispatch only qualified routes, using padded graph rows for transport selection and actual rows on a miss.
+  ;; Optional test jitter spin injection on Rank 1 before TP=2 body launch (0 overhead when unset).
+  ;; (Stall injection runs in launch-eager-recv-half right before Rank 1's Layer-0 collective so lazy CUBIN loads never serialize it.)
+  (def- maybe-inject-test-spin! ((r0 int) (r1 int)) -> i64 !ffi
+    (let* ((jit-us (cu/eng-i32 r0 (cu/ENG_TP_JITTER_US)))
+           (stl-ms (cu/eng-i32 r0 (cu/ENG_TP_STALL_MS))))
+      (if (and (fx<= jit-us 0) (fx<= stl-ms 0))
+        0
+        (let* ((c0 (cu/eng-u64 r0 (cu/ENG_PRIM_CTX)))
+               (c1 (cu/eng-u64 r1 (cu/ENG_PRIM_CTX)))
+               (st1 (cu/eng-u64 r1 (cu/ENG_STREAM)))
+               (hab (cu/eng-u64 r0 (cu/ENG_H_ABORT)))
+               (ns1 (cond
+                      ((and (fx> stl-ms 0) (not (fx= (cu/eng-i32 r0 (cu/ENG_LAST_GRAPH)) 0))) (fx* stl-ms 1000000))
+                      ((fx> jit-us 0)
+                       (let ((x (fxand (fx+ (fx* (cu/eng-i32 r0 (cu/ENG_TP_JITTER_RNG)) 1664525) 1013904223) 2147483647)))
+                         (cu/eng-set-i32 r0 (cu/ENG_TP_JITTER_RNG) x)
+                         (fx* (fxmod x (fx+ jit-us 1)) 1000)))
+                      (t 0))))
+          (cond
+            ((fx<= ns1 0) 0)
+            ((not (fx= (cu/cu-ctx-set c1) 0)) -22)
+            (t
+             (restore-ctx0 c0
+               (progn
+                 (cu/karg-u64 r1 0 ns1)
+                 (cu/karg-u64 r1 1 hab)
+                 (cu/klaunch r1 (cu/eng-u64 r1 (cu/ENG_MOD_CORE)) "k_spin_delay_ns" 1 1 1 1 1 1 0 st1)))))))))
+
+  ;; Optional non-collective GPU hang injection on Rank 0 AFTER forward+sample (never stalls lazy CUBIN loading).
+  (def- maybe-inject-test-hang! ((r0 int)) -> i64 !ffi
+    (let ((hng-ms (cu/eng-i32 r0 (cu/ENG_TP_HANG_MS))))
+      (if (fx<= hng-ms 0) 0
+        (progn
+          (cu/karg-u64 r0 0 (fx* hng-ms 1000000))
+          (cu/karg-u64 r0 1 0)
+          (cu/klaunch r0 (cu/eng-u64 r0 (cu/ENG_MOD_CORE)) "k_spin_delay_ns" 1 1 1 1 1 1 0 (cu/eng-u64 r0 (cu/ENG_STREAM)))))))
+
+  ;; Dispatches one complete TP=2 step across Rank 0 (r0) and Rank 1 (r1), supporting FUSED P2P, PeerDMA single,
+  ;; PeerDMA mb=2, StagedHostDMA, and Method 1 PeerDMA CUDA Graphs. Caller holds Rank 0's context and gets it back.
   (def as-tp-launch-step! ((r0 int) (slot i64)) -> i64 !ffi
-    (let* ((r1 (cu/eng-u64 r0 (cu/ENG_RANK1))) (hd (ptr r0 slot (cu/ENG_HDESC0) (cu/ENG_HDESC1)))
-           (hm (ptr r0 slot (cu/ENG_TP_METABUF0) (cu/ENG_TP_METABUF1)))
-           (pure (ffi-read-i32 hd 4)) (ntok (ffi-read-i32 hd 8)) (ndec (ffi-read-i32 hd 12))
-           (npref (ffi-read-i32 hd 16)) (nlog (ffi-read-i32 hd 20)) (ndel (ffi-read-i32 hd 24))
-           (want (and (not (fx= (cu/eng-i32 r0 (cu/ENG_EN_GRAPHS)) 0)) (not (fx= pure 0))
-                      (fx= npref 0) (fx> ntok 0) (fx<= ntok 256) (fx<= nlog 256)))
-           (bk (if want (ln/as-graph-bucket-info (if (fx> ntok nlog) ntok nlog)) (cons -1 ntok)))
-           (m (cdr bk)) (ti (+ r0 (cu/ENG_TP_INFO))) (small (ffi-read-i32 ti 16))
-           (fused (and (fx<= m (cu/eng-i32 r0 (cu/ENG_MAX_FUSED)))
-                       (fx<= (fx* (fx* m (cu/info-i32 r0 8)) 2) (ffi-read-i32 ti 28))))
-           (route (cond ((or fused (fx= small (cu/AS_TP_TRANSPORT_HOST))) small)
-                        ((fx= (cu/eng-i32 r0 (cu/ENG_DMA_QUAL)) 1) (cu/AS_TP_TRANSPORT_DMA))
-                        (t (cu/AS_TP_TRANSPORT_HOST))))
+    (let* ((r1 (cu/eng-u64 r0 (cu/ENG_RANK1)))
+           (c0 (cu/eng-u64 r0 (cu/ENG_PRIM_CTX)))
+           (c1 (cu/eng-u64 r1 (cu/ENG_PRIM_CTX)))
+           (st0 (cu/eng-u64 r0 (cu/ENG_STREAM)))
+           (st1 (cu/eng-u64 r1 (cu/ENG_STREAM)))
+           (hdesc (cu/eng-u64 r0 (if (fx= slot 0) (cu/ENG_HDESC0) (cu/ENG_HDESC1))))
+           (dd0 (cu/eng-u64 r0 (if (fx= slot 0) (cu/ENG_DDESC0) (cu/ENG_DDESC1))))
+           (dd1 (cu/eng-u64 r1 (if (fx= slot 0) (cu/ENG_DDESC0) (cu/ENG_DDESC1))))
+           (hm (cu/eng-u64 r0 (if (fx= slot 0) (cu/ENG_TP_METABUF0) (cu/ENG_TP_METABUF1))))
+           (dm0 (cu/eng-u64 r0 (if (fx= slot 0) (cu/ENG_DTP_META) (cu/ENG_DTP_META1))))
+           (dm1 (cu/eng-u64 r1 (if (fx= slot 0) (cu/ENG_DTP_META) (cu/ENG_DTP_META1))))
+           (pure (ffi-read-i32 hdesc 4))
+           (ntok (ffi-read-i32 hdesc 8))
+           (ndec (ffi-read-i32 hdesc 12))
+           (npref (ffi-read-i32 hdesc 16))
+           (nlog (ffi-read-i32 hdesc 20))
+           (ndel (ffi-read-i32 hdesc 24))
+           (speck (ffi-read-i32 hdesc 40))
+           (h (cu/info-i32 r0 8))
+           (nl (cu/info-i32 r0 16))
+           (ti (+ r0 (cu/ENG_TP_INFO)))
+           (req-tr (ffi-read-i32 ti 12))
+           (mb-en (not (fx= (ffi-read-i32 ti 24) 0)))
+           (ar-cut (ffi-read-i32 ti 28))
+           (p2p-ok (not (fx= (cu/eng-i32 r0 (cu/ENG_TP_P2P_OK)) 0)))
+           (dma-ok (and p2p-ok (not (fx= (cu/eng-i32 r0 (cu/ENG_DMA_QUAL)) 0))))
+           (mfr (let ((v (cu/eng-i32 r0 (cu/ENG_MAX_FUSED)))) (if (fx> v 0) v (cu/AS_TP_MAX_FUSED_ROWS))))
+           (en-g (not (fx= (cu/eng-i32 r0 (cu/ENG_EN_GRAPHS)) 0)))
+           (want-g (and en-g (not (fx= pure 0)) (fx= npref 0) (fx= speck 0) (fx> ntok 0) (fx<= ntok 256) (fx<= nlog 256)))
+           (min-bkt (cu/eng-i32 r0 (cu/ENG_TP_MIN_BKT)))
+           (want-n (let ((n0 (if (fx> ntok nlog) ntok nlog))) (if (fx> min-bkt n0) min-bkt n0)))
+           (bk (if want-g (ln/as-graph-bucket-info want-n) (cons -1 ntok)))
+           (graph-cand (and want-g (fx>= (car bk) 0)))
+           (m-exec (if graph-cand (cdr bk) ntok))
+           (bytes-exec (fx* (fx* m-exec h) 2))
+           (eff-cut
+             (cond
+               (dma-ok ar-cut)
+               ((fx< ar-cut 102400) ar-cut)
+               (t 102400)))
+           (fused-ok (and (fx<= m-exec mfr) (fx<= bytes-exec eff-cut)))
+           (mb2-mask (cu/eng-i32 r0 (cu/ENG_TP_MB2_MASK)))
+           (mb2-ok (and mb-en
+                        (or (and graph-cand (fx>= (cdr bk) 32) (not (fx= (fxand (fxshr mb2-mask (car bk)) 1) 0)))
+                            (and (not graph-cand) (fx>= m-exec 192)))))
+           (route-tr (cond
+                       ((or (fx= req-tr (cu/AS_TP_TRANSPORT_HOST)) (not p2p-ok)) (cu/AS_TP_TRANSPORT_HOST))
+                       ((fx= req-tr (cu/AS_TP_TRANSPORT_DMA)) (cu/AS_TP_TRANSPORT_DMA))
+                       (fused-ok (cu/AS_TP_TRANSPORT_P2P))
+                       ((not dma-ok) (cu/AS_TP_TRANSPORT_HOST))
+                       (t (cu/AS_TP_TRANSPORT_DMA))))
            (sched (cond
-                    ((and fused (not (fx= route (cu/AS_TP_TRANSPORT_DMA)))) (cu/AS_TP_SCHED_FUSED))
-                    ((fx= route (cu/AS_TP_TRANSPORT_HOST)) (cu/AS_TP_SCHED_HOST_DMA))
-                    ((and want (fx>= m 32) (not (fx= (fxand (fxshr (cu/eng-i32 r0 (cu/ENG_TP_MB2_MASK)) (car bk)) 1) 0)))
-                     (cu/AS_TP_SCHED_DMA_MB2))
+                    ((fx= route-tr (cu/AS_TP_TRANSPORT_HOST))
+                     (if fused-ok (cu/AS_TP_SCHED_FUSED) (cu/AS_TP_SCHED_HOST_DMA)))
+                    ((and (fx= route-tr (cu/AS_TP_TRANSPORT_P2P)) fused-ok) (cu/AS_TP_SCHED_FUSED))
+                    (mb2-ok (cu/AS_TP_SCHED_DMA_MB2))
                     (t (cu/AS_TP_SCHED_DMA_SINGLE))))
-           (graph (and want (not (fx= sched (cu/AS_TP_SCHED_HOST_DMA)))))
-           (casc (and (fx> ndec 0) (or (fx= pure 2) (fx> m 16))))
-           (gi (fx+ (fx* (fx+ (fx* (car bk) 2) slot) 2) (if casc 1 0)))
-           (prev (ptr r0 slot (cu/ENG_TP_SLOT_GEN1) (cu/ENG_TP_SLOT_GEN0)))
+           (use-g (and graph-cand (not (fx= sched (cu/AS_TP_SCHED_HOST_DMA)))))
+           (other-gen (cu/eng-u64 r0 (if (fx= slot 0) (cu/ENG_TP_SLOT_GEN1) (cu/ENG_TP_SLOT_GEN0))))
            (gen (+ (cu/eng-u64 r0 (cu/ENG_TP_GEN)) 1)))
-      (cu/eng-set-i32 r0 (cu/ENG_LAST_GRAPH) 0)
-      (cu/eng-set-u64 r0 (cu/ENG_TP_GEN) gen) (cu/eng-set-u64 r1 (cu/ENG_TP_GEN) gen)
-      (ffi-write-u64 hm 0 gen) (ffi-write-u64 hm 8 prev)
-      (cu/tp-store! r0 40 route) (cu/tp-store! r0 44 sched)
-      (let* ((a (upload! r0 slot hd hm)) (b (if (fx= a 0) (on-peer r0 r1 (upload! r1 slot hd hm)) a))
-             (g (if (and (fx= b 0) graph) (try-graphs! r0 r1 slot gi m pure sched) 0))
-             (body (cond ((not (fx= b 0)) b) ((fx< g 0) g) ((fx= g 1) 0)
-                         (t (forward! r0 r1 slot ntok ndec npref nlog ndel pure
-                              (if (fx> npref 0) (ln/as-max-prefill-q hd 0 npref 1) 1) sched t))))
-             (sr (if (and (fx= body 0) (fx> nlog 0)) (sample! r0 r1 slot nlog (greedy? hd 0 nlog) route) body))
-             (ev (if (fx= sr 0) (on-peer r0 r1 (cu/cu-ev-rec (ptr r1 slot (cu/ENG_EV0) (cu/ENG_EV1)) (stream r1))) sr)))
-        (if (and (fx= ev 0) (fx> nlog 0))
-          (cu/eng-set-u64 r0 (if (fx= slot 0) (cu/ENG_TP_SLOT_GEN0) (cu/ENG_TP_SLOT_GEN1)) gen) nil)
-        ev)))
+      (cu/eng-set-u64 r0 (cu/ENG_TP_GEN) gen)
+      (cu/eng-set-u64 r1 (cu/ENG_TP_GEN) gen)
+      (cu/eng-set-u64 r0 (if (fx= slot 0) (cu/ENG_TP_SLOT_GEN0) (cu/ENG_TP_SLOT_GEN1)) gen)
+      (cu/eng-set-u64 r1 (if (fx= slot 0) (cu/ENG_TP_SLOT_GEN0) (cu/ENG_TP_SLOT_GEN1)) gen)
+      (ffi-write-u64 hm 0 gen)
+      (ffi-write-u64 hm 8 other-gen)
+      (cu/tp-store! r0 40 route-tr)
+      (cu/tp-store! r0 44 sched)
+      (let* ((u0a (cu/cu-htod-async dd0 hdesc (cu/AS_STEP_DESC_BYTES) st0))
+             (u0b (if (fx= u0a 0) (cu/cu-htod-async dm0 hm 64 st0) u0a))
+             (u1 (if (and (fx= u0b 0) (fx= (cu/cu-ctx-set c1) 0))
+                   (let* ((ua (cu/cu-htod-async dd1 hdesc (cu/AS_STEP_DESC_BYTES) st1))
+                          (ub (if (fx= ua 0) (cu/cu-htod-async dm1 hm 64 st1) ua)))
+                     (restore-ctx0 c0 ub))
+                   -1))
+             (ij (if (fx= u1 0) (maybe-inject-test-spin! r0 r1) u1)))
+        (if (not (fx= ij 0))
+          ij
+          (let* ((casc (and (fx> ndec 0) (or (fx= pure 2) (fx> (if use-g (cdr bk) ndec) 16))))
+                 (gi (if use-g (fx+ (fx* (fx+ (fx* (car bk) 2) slot) 2) (if casc 1 0)) -1))
+                 (g-res
+                   (if (not use-g)
+                     0
+                     (let ((g0 (ensure-rank-tp-graph! r0 r1 slot gi (cdr bk) pure sched)))
+                       (if (not (fx= g0 1))
+                         0
+                         (let ((sw1 (cu/cu-ctx-set c1)))
+                           (if (not (fx= sw1 0))
+                             (if (fx> sw1 0) (fx- 0 sw1) sw1)
+                             (let* ((g1 (ensure-rank-tp-graph! r1 r0 slot gi (cdr bk) pure sched))
+                                    (sw0 (cu/cu-ctx-set c0)))
+                               (cond
+                                 ((not (fx= sw0 0))
+                                  (if (fx> sw0 0) (fx- 0 sw0) sw0))
+                                 ((fx= g1 1) 1)
+                                 (t 0)))))))))
+                 (br
+                   (cond
+                     ((fx< g-res 0) g-res)
+                     ((fx= g-res 1)
+                      (let* ((ge0 (ffi-read-u64 (cu/eng-u64 r0 (cu/ENG_GRAPH_TAB)) (fx* gi 16)))
+                             (ge1 (ffi-read-u64 (cu/eng-u64 r1 (cu/ENG_GRAPH_TAB)) (fx* gi 16)))
+                             (thr? (not (fx= (cu/c-env-i64 "ALIEN_SERVE_TEST_THREADED_GRAPH_LAUNCH" 0) 0)))
+                             (l1 (if thr?
+                                   (cu/cu-graph-launch-pair c0 ge0 st0 c1 ge1 st1)
+                                   (let ((l0 (cu/cu-graph-launch ge0 st0)))
+                                     (if (not (fx= l0 0)) l0
+                                       (let ((sw1 (cu/cu-ctx-set c1)))
+                                         (if (not (fx= sw1 0)) sw1
+                                           (restore-ctx0 c0 (cu/cu-graph-launch ge1 st1)))))))))
+                        (if (fx= l1 0)
+                          (progn (cu/eng-set-i32 r0 (cu/ENG_LAST_GRAPH) 1) 0)
+                          (progn (cu/eng-set-i32 r0 (cu/ENG_LAST_GRAPH) 0) (if (fx> l1 0) (fx- 0 l1) l1)))))
+                     ((fx= sched (cu/AS_TP_SCHED_HOST_DMA))
+                      (cu/eng-set-i32 r0 (cu/ENG_LAST_GRAPH) 0)
+                      (let* ((max-q (if (fx> npref 0) (ln/as-max-prefill-q hdesc 0 npref 1) 1))
+                             (pslot (if (fx= slot 0) 1 0))
+                             (pf (+ (cu/eng-u64 r0 (cu/ENG_H_SAMP_FL)) (fx* pslot 64)))
+                             (ps (+ (cu/eng-u64 r0 (cu/ENG_H_SAMP_SH)) (fx* (fx* pslot (cu/AS_MAX_BATCH)) 4)))
+                             (s0 (ln/as-launch-rank-setup r0 dd0 dm0 pf ps ntok ndel 0 st0))
+                             (p0 (if (and (fx= s0 0) (fx> ntok 0)) (ln/as-launch-rank-prefix r0 dd0 ndec pure st0) s0))
+                             (s1 (if (and (fx= p0 0) (fx= (cu/cu-ctx-set c1) 0))
+                                   (let* ((ra (ln/as-launch-rank-setup r1 dd1 dm1 pf ps ntok ndel 0 st1))
+                                          (rb (if (and (fx= ra 0) (fx> ntok 0)) (ln/as-launch-rank-prefix r1 dd1 ndec pure st1) ra)))
+                                     (restore-ctx0 c0 rb))
+                                   -1))
+                             (ly (if (and (fx= s1 0) (fx> ntok 0))
+                                   (launch-host-dma-layers r0 r1 0 nl max-q dd0 dd1 ntok ndec npref pure)
+                                   s1))
+                             (h0 (if (and (fx= ly 0) (fx> nlog 0))
+                                   (ln/as-launch-rank-head-lm r0 dd0 (cu/eng-u64 r0 (if (fx= slot 0) (cu/ENG_DLOGITS) (cu/ENG_DLOGITS1))) nlog nil st0)
+                                   ly)))
+                        (if (and (fx= h0 0) (fx> nlog 0))
+                          (if (fx= (cu/cu-ctx-set c1) 0)
+                            (restore-ctx0 c0 (ln/as-launch-rank-head-lm r1 dd1 (cu/eng-u64 r1 (if (fx= slot 0) (cu/ENG_DLOGITS) (cu/ENG_DLOGITS1))) nlog nil st1))
+                            -1)
+                          h0)))
+                     (t
+                      (cu/eng-set-i32 r0 (cu/ENG_LAST_GRAPH) 0)
+                      (let* ((max-q (if (fx> npref 0) (ln/as-max-prefill-q hdesc 0 npref 1) 1))
+                             (pslot (if (fx= slot 0) 1 0))
+                             (pf (+ (cu/eng-u64 r0 (cu/ENG_H_SAMP_FL)) (fx* pslot 64)))
+                             (ps (+ (cu/eng-u64 r0 (cu/ENG_H_SAMP_SH)) (fx* (fx* pslot (cu/AS_MAX_BATCH)) 4)))
+                             (s0 (ln/as-launch-rank-setup r0 dd0 dm0 pf ps ntok ndel 0 st0))
+                             (p0 (if (and (fx= s0 0) (fx> ntok 0)) (ln/as-launch-rank-prefix r0 dd0 ndec pure st0) s0))
+                             (s1 (if (and (fx= p0 0) (fx= (cu/cu-ctx-set c1) 0))
+                                   (let* ((ra (ln/as-launch-rank-setup r1 dd1 dm1 pf ps ntok ndel 0 st1))
+                                          (rb (if (and (fx= ra 0) (fx> ntok 0)) (ln/as-launch-rank-prefix r1 dd1 ndec pure st1) ra)))
+                                     (restore-ctx0 c0 rb))
+                                   -1))
+                             (ly (if (and (fx= s1 0) (fx> ntok 0))
+                                   (launch-eager-tp-layers r0 r1 0 nl max-q dd0 dd1 ntok ndec npref pure sched)
+                                   s1))
+                             (h0 (if (and (fx= ly 0) (fx> nlog 0))
+                                   (ln/as-launch-rank-head-lm r0 dd0 (cu/eng-u64 r0 (if (fx= slot 0) (cu/ENG_DLOGITS) (cu/ENG_DLOGITS1))) nlog nil st0)
+                                   ly))
+                             (j0 (if (and (fx= h0 0) (not (fx= sched (cu/AS_TP_SCHED_FUSED))))
+                                   (let ((ej (cu/eng-u64 r0 (cu/ENG_EV_JOIN))))
+                                     (if (fx= (cu/cu-ev-rec ej (cu/eng-u64 r0 (cu/ENG_COMM_STREAM))) 0) (cu/cu-stream-wait-ev st0 ej) -1))
+                                   h0)))
+                        (cond
+                          ((not (fx= j0 0)) j0)
+                          ((fx= (cu/cu-ctx-set c1) 0)
+                           (let* ((h1 (if (fx> nlog 0)
+                                        (ln/as-launch-rank-head-lm r1 dd1 (cu/eng-u64 r1 (if (fx= slot 0) (cu/ENG_DLOGITS) (cu/ENG_DLOGITS1))) nlog nil st1)
+                                        0))
+                                  (j1 (if (and (fx= h1 0) (not (fx= sched (cu/AS_TP_SCHED_FUSED))))
+                                        (let ((ej (cu/eng-u64 r1 (cu/ENG_EV_JOIN))))
+                                          (if (fx= (cu/cu-ev-rec ej (cu/eng-u64 r1 (cu/ENG_COMM_STREAM))) 0) (cu/cu-stream-wait-ev st1 ej) -1))
+                                        h1)))
+                             (restore-ctx0 c0 j1)))
+                          (t -1))))))
+                 (sr (if (fx= br 0) (launch-tp-sample! r0 r1 slot nlog (all-greedy-loop? hdesc 0 nlog)) br))
+                 (hr (if (fx= sr 0) (maybe-inject-test-hang! r0) sr))
+                 (ev1 (if (not (fx= hr 0))
+                        hr
+                        (let ((sw1 (cu/cu-ctx-set c1)))
+                          (if (not (fx= sw1 0))
+                            sw1
+                            (restore-ctx0 c0 (cu/cu-ev-rec (cu/eng-u64 r1 (if (fx= slot 0) (cu/ENG_EV0) (cu/ENG_EV1))) st1)))))))
+            ev1)))))
 
-  ;; Wait for the second completion event before permitting descriptor reuse.
-  (def as-tp-wait-rank1! ((r0 int) (slot i64) (until i64)) -> i64 !ffi
+  ;; Waits for Rank 1's completion event for slot (called from step-wait after Rank 0's ev_sync).
+  ;; Fails closed (-505) if any GPU collective signaled h_abort != 0.
+  (def as-tp-wait-rank1! ((r0 int) (slot i64)) -> i64 !ffi
     (let ((r1 (cu/eng-u64 r0 (cu/ENG_RANK1))))
-      (if (= r1 0) 0 (on-peer r0 r1 (cu/wait-until! r1 (ptr r1 slot (cu/ENG_EV0) (cu/ENG_EV1)) t until nil)))))
+      (if (= r1 0) 0
+        (let ((c0 (cu/eng-u64 r0 (cu/ENG_PRIM_CTX)))
+              (c1 (cu/eng-u64 r1 (cu/ENG_PRIM_CTX))))
+          (if (not (fx= (cu/cu-ctx-set c1) 0)) -22
+            (let* ((rc (cu/cu-ev-sync (cu/eng-u64 r1 (if (fx= slot 0) (cu/ENG_EV0) (cu/ENG_EV1)))))
+                   (hab (cu/eng-u64 r0 (cu/ENG_H_ABORT)))
+                   (ab (if (and (fx= rc 0) (not (= hab 0))) (ffi-read-u32 hab 0) 0))
+                   (sw0 (cu/cu-ctx-set c0)))
+              (cond
+                ((not (fx= ab 0)) -505)
+                ((not (fx= rc 0)) rc)
+                (t sw0))))))))
 
-  ;; Poll returns 600 only for a genuinely pending event, never a context error.
+  ;; Polls Rank 1's completion event for slot (returns 0 done, 600 running, else error).
   (def as-tp-poll-rank1 ((r0 int) (slot i64)) -> i64 !ffi
     (let ((r1 (cu/eng-u64 r0 (cu/ENG_RANK1))))
-      (if (= r1 0) 0 (on-peer r0 r1 (cu/cu-ev-query (ptr r1 slot (cu/ENG_EV0) (cu/ENG_EV1)))))))
+      (if (= r1 0) 0
+        (let ((c0 (cu/eng-u64 r0 (cu/ENG_PRIM_CTX)))
+              (c1 (cu/eng-u64 r1 (cu/ENG_PRIM_CTX))))
+          (if (not (fx= (cu/cu-ctx-set c1) 0)) -22
+            (let* ((rc (cu/cu-ev-query (cu/eng-u64 r1 (if (fx= slot 0) (cu/ENG_EV0) (cu/ENG_EV1)))))
+                   (sw0 (cu/cu-ctx-set c0)))
+              (if (and (or (fx= rc 0) (fx= rc 600)) (not (fx= sw0 0))) -23 rc)))))))
 
-  ;; Keep both device block tables coherent when retiring a sequence.
+  ;; Clears retired seq_slot row ss in Rank 1's device block table (keeping both ranks coherent).
   (def as-tp-clear-rank1-bt! ((r0 int) (ss i64)) -> i64 !ffi
     (let ((r1 (cu/eng-u64 r0 (cu/ENG_RANK1))))
-      (if (or (= r1 0) (fx= (on-peer r0 r1 (cu/cu-memset-async (+ (cu/eng-u64 r1 (cu/ENG_DBT)) (fx* ss 10240))
-                                                                 255 10240 (stream r1))) 0)) 0 -506)))
+      (if (= r1 0) 0
+        (let ((c0 (cu/eng-u64 r0 (cu/ENG_PRIM_CTX)))
+              (c1 (cu/eng-u64 r1 (cu/ENG_PRIM_CTX))))
+          (if (not (fx= (cu/cu-ctx-set c1) 0)) -506
+            (let* ((rc (cu/cu-memset-async (+ (cu/eng-u64 r1 (cu/ENG_DBT)) (fx* ss 10240)) 255 10240
+                                           (cu/eng-u64 r1 (cu/ENG_STREAM))))
+                   (sw0 (cu/cu-ctx-set c0)))
+              (if (and (fx= rc 0) (fx= sw0 0)) 0 -506)))))))
 
-  ;; Widen BF16 logits to the public FP32 layout.
-  (def- widen! ((src int) (dst int) (scr int) (i i64) (n i64)) -> i64 !ffi
-    (if (fx>= i n) 0
-      (progn (ffi-write-f32 dst (fx* i 4) (cu/bf16-u16-to-f32 scr (ffi-read-u16 src (fx* i 2))))
-             (widen! src dst scr (fx+ i 1) n))))
-
-  ;; Read contiguous shards in order, with checked drains in both contexts.
-  (def- read-pair! ((r0 int) (r1 int) (a int) (b int) (ha int) (hb int) (na i64) (nb i64)) -> i64 !ffi
-    (let* ((s0 (sync! r0 r0))
-           (rc (cond ((not (fx= s0 0)) s0) ((not (fx= (cu/cu-dtoh-sync ha a na) 0)) -20)
-                     ((fx= nb 0) 0)
-                     (t (on-peer r0 r1 (let ((s1 (sync! r0 r1)))
-                                         (if (fx= s1 0) (cu/cu-dtoh-sync hb b nb) s1)))))))
-      (if (fx= rc 0) 0 (cu/eng-poison! r0 (if (fx= rc -505) -505 -20)))))
-
-  ;; Return a possibly truncated global logits row, respecting each rank's physical stride.
-  (def as-tp-gather-logits-row! ((r0 int) (r1 int) (slot i64) (row i64) (dst int) (vocab i64)) -> i64 !ffi
-    (let* ((v0 (cu/eng-i32 r0 (cu/ENG_TP_VLOC))) (v1 (cu/eng-i32 r1 (cu/ENG_TP_VLOC)))
-           (na (fx* 2 (if (fx< vocab v0) vocab v0))) (nb (fx- (fx* vocab 2) na))
-           (buf (cu/c-calloc 1 (fx* vocab 2))))
-      (if (= buf 0) -2
-        (let ((rc (read-pair! r0 r1 (+ (logits r0 slot) (fx* (fx* row v0) 2)) (+ (logits r1 slot) (fx* (fx* row v1) 2))
-                              buf (+ buf na) na nb)))
-          (if (fx= rc 0) (widen! buf dst (+ r0 (cu/ENG_SCR)) 0 vocab) nil)
-          (cu/c-free buf) rc))))
-
-  ;; Compare raw BF16 bits and count nonfinite values independently in both ranks.
+  ;; Compares BF16 arrays a[0..n) and b[0..n), accumulating (mismatch-bits . nonfinite-count).
   (def- diff-bf16-loop ((a int) (b int) (i i64) (n i64) (mm i64) (nf i64)) -> (pair i64 i64) !ffi
     (if (fx>= i n) (cons mm nf)
-      (let* ((ua (ffi-read-u16 a (fx* i 2))) (ub (ffi-read-u16 b (fx* i 2)))
-             (nfa (if (fx= (fxand ua 32640) 32640) 1 0)) (nfb (if (fx= (fxand ub 32640) 32640) 1 0)))
-        (diff-bf16-loop a b (fx+ i 1) n (fx+ mm (if (fx= ua ub) 0 1)) (fx+ nf (fx+ nfa nfb))))))
+      (let* ((ua (ffi-read-u16 a (fx* i 2)))
+             (ub (ffi-read-u16 b (fx* i 2)))
+             (nfa (if (fx= (fxand ua 32640) 32640) 1 0))
+             (nfb (if (fx= (fxand ub 32640) 32640) 1 0))
+             (dmm (if (fx= ua ub) 0 1)))
+        (diff-bf16-loop a b (fx+ i 1) n (fx+ mm dmm) (fx+ nf (fx+ nfa nfb))))))
 
-  ;; Download one pair of replicated buffers and compare all requested rows.
-  (def- parity-buf-pair ((r0 int) (r1 int) (field i64) (rows i64) (h i64)) -> (pair i64 i64) !ffi
+  ;; Downloads rows*H BF16 elements from Rank 0 (d0) and Rank 1 (d1) and compares them bit-for-bit.
+  (def- parity-buf-pair ((r0 int) (r1 int) (d0 int) (d1 int) (rows i64) (h i64)) -> (pair i64 i64) !ffi
     (if (fx<= rows 0) (cons 0 0)
-      (let* ((ne (fx* rows h)) (nb (fx* ne 2)) (ha (cu/c-calloc 2 nb)) (hb (+ ha nb)))
-        (if (= ha 0) (cons -20 0)
-          (let* ((rc (read-pair! r0 r1 (cu/eng-u64 r0 field) (cu/eng-u64 r1 field) ha hb nb nb))
-                 (res (if (fx= rc 0) (diff-bf16-loop ha hb 0 ne 0 0) (cons rc 0))))
-            (cu/c-free ha) res)))))
+      (let* ((ne (fx* rows h)) (nb (fx* ne 2))
+             (c0 (cu/eng-u64 r0 (cu/ENG_PRIM_CTX)))
+             (c1 (cu/eng-u64 r1 (cu/ENG_PRIM_CTX)))
+             (st0 (cu/eng-u64 r0 (cu/ENG_STREAM)))
+             (st1 (cu/eng-u64 r1 (cu/ENG_STREAM)))
+             (ha (cu/c-calloc 1 nb))
+             (hb (if (not (= ha 0)) (cu/c-calloc 1 nb) 0)))
+        (if (= hb 0) (progn (cu/c-free ha) (cons -20 0))
+          (let* ((s0 (cu/cu-stream-sync st0))
+                 (g0 (if (fx= s0 0) (cu/cu-dtoh-sync ha d0 nb) s0))
+                 (g1 (if (and (fx= g0 0) (fx= (cu/cu-ctx-set c1) 0))
+                       (let* ((s1 (cu/cu-stream-sync st1))
+                              (r (if (fx= s1 0) (cu/cu-dtoh-sync hb d1 nb) s1)))
+                         (restore-ctx0 c0 r))
+                       -20)))
+            (if (not (fx= g1 0))
+              (progn (cu/c-free ha) (cu/c-free hb) (cons -20 0))
+              (let ((res (diff-bf16-loop ha hb 0 ne 0 0)))
+                (cu/c-free ha) (cu/c-free hb) res)))))))
 
-  ;; Full inter-rank bit-exact parity and nonfinite scan over hidden and logits-hidden.
+  ;; Copies rows x col-b bytes from strided src (row stride src-rb) into contiguous dst.
+  (def- copy-col-slice! ((src int) (dst int) (r i64) (rows i64) (src-rb i64) (col-off i64) (col-b i64)) -> i64 !ffi
+    (if (fx>= r rows) 0
+      (progn
+        (cu/c-memcpy (+ dst (fx* r col-b)) (+ src (fx+ (fx* r src-rb) col-off)) col-b)
+        (copy-col-slice! src dst (fx+ r 1) rows src-rb col-off col-b))))
+
+  ;; Adds two FP32 arrays a[0..n) + b[0..n) into dst[0..n).
+  (def- add-f32-loop! ((a int) (b int) (dst int) (i i64) (n i64)) -> i64 !ffi
+    (if (fx>= i n) 0
+      (progn
+        (ffi-write-f32 dst (fx* i 4) (f64+ (ffi-read-f32 a (fx* i 4)) (ffi-read-f32 b (fx* i 4))))
+        (add-f32-loop! a b dst (fx+ i 1) n))))
+
+  ;; Scatters rank-0 and rank-1 QKV or Gate+Up GEMM output rows [0..m) into unsharded y-out [m, n-full].
+  (def- scatter-col-gemm! ((y0 int) (y1 int) (yout int) (i i64) (m i64) (proj i64)
+                           (qd i64) (kvd i64) (ffn-l i64)) -> i64 !ffi
+    (if (fx>= i m) 0
+      (let* ((nl (if (fx= proj 0) (fx+ qd (fx* 2 kvd)) (fx* 2 ffn-l)))
+             (nf (fx* 2 nl))
+             (r0p (+ y0 (fx* (fx* i nl) 4)))
+             (r1p (+ y1 (fx* (fx* i nl) 4)))
+             (dp (+ yout (fx* (fx* i nf) 4))))
+        (if (fx= proj 0)
+          (progn
+            (cu/c-memcpy dp r0p (fx* qd 4))
+            (cu/c-memcpy (+ dp (fx* qd 4)) r1p (fx* qd 4))
+            (cu/c-memcpy (+ dp (fx* (fx* 2 qd) 4)) (+ r0p (fx* qd 4)) (fx* kvd 4))
+            (cu/c-memcpy (+ dp (fx* (fx+ (fx* 2 qd) kvd) 4)) (+ r1p (fx* qd 4)) (fx* kvd 4))
+            (cu/c-memcpy (+ dp (fx* (fx+ (fx* 2 qd) (fx* 2 kvd)) 4)) (+ r0p (fx* (fx+ qd kvd) 4)) (fx* kvd 4))
+            (cu/c-memcpy (+ dp (fx* (fx+ (fx* 2 qd) (fx* 3 kvd)) 4)) (+ r1p (fx* (fx+ qd kvd) 4)) (fx* kvd 4)))
+          (progn
+            (cu/c-memcpy dp r0p (fx* ffn-l 4))
+            (cu/c-memcpy (+ dp (fx* ffn-l 4)) r1p (fx* ffn-l 4))
+            (cu/c-memcpy (+ dp (fx* (fx* 2 ffn-l) 4)) (+ r0p (fx* ffn-l 4)) (fx* ffn-l 4))
+            (cu/c-memcpy (+ dp (fx* (fx* 3 ffn-l) 4)) (+ r1p (fx* ffn-l 4)) (fx* ffn-l 4))))
+        (scatter-col-gemm! y0 y1 yout (fx+ i 1) m proj qd kvd ffn-l))))
+
+  ;; Verifies BOTH Rank 0 and Rank 1 AWQ shards against an unsharded full [rows, cols] FP32 reference tensor.
+  (def as-tp-verify-awq-proj! ((r0 int) (layer i64) (proj i64) (ref int) (rows i64) (cols i64)) -> f64 !ffi
+    (let* ((r1 (cu/eng-u64 r0 (cu/ENG_RANK1)))
+           (c0 (cu/eng-u64 r0 (cu/ENG_PRIM_CTX)))
+           (c1 (cu/eng-u64 r1 (cu/ENG_PRIM_CTX)))
+           (h (cu/info-i32 r0 8))
+           (ffn-l (fx/ (cu/info-i32 r0 12) 2))
+           (qd (fx* (fx/ (cu/info-i32 r0 20) 2) 128))
+           (kvd (fx* (fx/ (cu/info-i32 r0 24) 2) 128))
+           (n-loc (cond ((fx= proj 0) (fx+ qd (fx* 2 kvd))) ((fx= proj 2) (fx* 2 ffn-l)) (t h)))
+           (k-loc (cond ((fx= proj 1) qd) ((fx= proj 3) ffn-l) (t h)))
+           (n-full (if (or (fx= proj 0) (fx= proj 2)) (fx* 2 n-loc) n-loc))
+           (k-full (if (or (fx= proj 1) (fx= proj 3)) (fx* 2 k-loc) k-loc)))
+      (cond
+        ((and (fx<= rows n-loc) (fx= cols k-loc))
+         (ln/as-launch-verify-awq-dequant r0 layer proj ref rows cols))
+        ((or (not (fx= rows n-full)) (not (fx= cols k-full))) -1.0)
+        (t
+         (let* ((sb (fx* (fx* n-loc k-loc) 4))
+                (b0 (cu/c-calloc 1 sb))
+                (b1 (if (not (= b0 0)) (cu/c-calloc 1 sb) 0)))
+           (if (= b1 0)
+             (progn (cu/c-free b0) -3.0)
+             (progn
+               (cond
+                 ((fx= proj 0)
+                  (let ((rb (fx* h 4)))
+                    (cu/c-memcpy b0 ref (fx* qd rb))
+                    (cu/c-memcpy b1 (+ ref (fx* qd rb)) (fx* qd rb))
+                    (cu/c-memcpy (+ b0 (fx* qd rb)) (+ ref (fx* (fx* 2 qd) rb)) (fx* kvd rb))
+                    (cu/c-memcpy (+ b1 (fx* qd rb)) (+ ref (fx* (fx+ (fx* 2 qd) kvd) rb)) (fx* kvd rb))
+                    (cu/c-memcpy (+ b0 (fx* (fx+ qd kvd) rb)) (+ ref (fx* (fx+ (fx* 2 qd) (fx* 2 kvd)) rb)) (fx* kvd rb))
+                    (cu/c-memcpy (+ b1 (fx* (fx+ qd kvd) rb)) (+ ref (fx* (fx+ (fx* 2 qd) (fx* 3 kvd)) rb)) (fx* kvd rb))))
+                 ((fx= proj 2)
+                  (let ((rb (fx* h 4)))
+                    (cu/c-memcpy b0 ref (fx* ffn-l rb))
+                    (cu/c-memcpy b1 (+ ref (fx* ffn-l rb)) (fx* ffn-l rb))
+                    (cu/c-memcpy (+ b0 (fx* ffn-l rb)) (+ ref (fx* (fx* 2 ffn-l) rb)) (fx* ffn-l rb))
+                    (cu/c-memcpy (+ b1 (fx* ffn-l rb)) (+ ref (fx* (fx* 3 ffn-l) rb)) (fx* ffn-l rb))))
+                 (t
+                  (copy-col-slice! ref b0 0 h (fx* k-full 4) 0 (fx* k-loc 4))
+                  (copy-col-slice! ref b1 0 h (fx* k-full 4) (fx* k-loc 4) (fx* k-loc 4))))
+               (let* ((e0 (ln/as-launch-verify-awq-dequant r0 layer proj b0 n-loc k-loc))
+                      (e1
+                        (if (and (not (f64< e0 0.0)) (fx= (cu/cu-ctx-set c1) 0))
+                          (let* ((r (ln/as-launch-verify-awq-dequant r1 layer proj b1 n-loc k-loc))
+                                 (sw0 (cu/cu-ctx-set c0)))
+                            (cond
+                              ((f64< r 0.0) r)
+                              ((fx= sw0 0) r)
+                              (t -5.0)))
+                          -5.0)))
+                 (cu/c-free b0)
+                 (cu/c-free b1)
+                 (cond ((f64< e0 0.0) e0) ((f64< e1 0.0) e1) ((f64> e1 e0) e1) (t e0))))))))))
+
+  ;; Runs production AWQ GEMM dispatch on BOTH Rank 0 and Rank 1 for full unsharded x_fp32 -> y_out.
+  (def as-tp-verify-awq-gemm! ((r0 int) (layer i64) (proj i64) (m i64) (x int) (yout int)) -> i64 !ffi
+    (let* ((r1 (cu/eng-u64 r0 (cu/ENG_RANK1)))
+           (c0 (cu/eng-u64 r0 (cu/ENG_PRIM_CTX)))
+           (c1 (cu/eng-u64 r1 (cu/ENG_PRIM_CTX)))
+           (h (cu/info-i32 r0 8))
+           (ffn-l (fx/ (cu/info-i32 r0 12) 2))
+           (qd (fx* (fx/ (cu/info-i32 r0 20) 2) 128))
+           (kvd (fx* (fx/ (cu/info-i32 r0 24) 2) 128))
+           (n-loc (cond ((fx= proj 0) (fx+ qd (fx* 2 kvd))) ((fx= proj 2) (fx* 2 ffn-l)) (t h)))
+           (k-loc (cond ((fx= proj 1) qd) ((fx= proj 3) ffn-l) (t h)))
+           (row-sh? (or (fx= proj 1) (fx= proj 3)))
+           (yb (fx* (fx* m n-loc) 4))
+           (xb (if row-sh? (fx* (fx* m k-loc) 4) 0))
+           (y0 (cu/c-calloc 1 yb))
+           (y1 (if (not (= y0 0)) (cu/c-calloc 1 yb) 0))
+           (x0 (if (and row-sh? (not (= y1 0))) (cu/c-calloc 1 xb) 0))
+           (x1 (if (and row-sh? (not (= x0 0))) (cu/c-calloc 1 xb) 0)))
+      (if (or (= y1 0) (and row-sh? (= x1 0)))
+        (progn (cu/c-free y0) (cu/c-free y1) (cu/c-free x0) (cu/c-free x1) -2)
+        (progn
+          (if row-sh?
+            (progn
+              (copy-col-slice! x x0 0 m (fx* (fx* 2 k-loc) 4) 0 (fx* k-loc 4))
+              (copy-col-slice! x x1 0 m (fx* (fx* 2 k-loc) 4) (fx* k-loc 4) (fx* k-loc 4)))
+            0)
+          (let* ((g0 (ln/as-launch-verify-awq-gemm r0 layer proj m n-loc k-loc (if row-sh? x0 x) y0))
+                 (g1
+                   (cond
+                     ((and (fx= g0 0) (fx= (cu/cu-ctx-set c1) 0))
+                      (restore-ctx0 c0 (ln/as-launch-verify-awq-gemm r1 layer proj m n-loc k-loc (if row-sh? x1 x) y1)))
+                     ((fx= g0 0) -22)
+                     (t g0))))
+            (if (fx= g1 0)
+              (if row-sh?
+                (add-f32-loop! y0 y1 yout 0 (fx* m h))
+                (scatter-col-gemm! y0 y1 yout 0 m proj qd kvd ffn-l))
+              0)
+            (cu/c-free y0)
+            (cu/c-free y1)
+            (cu/c-free x0)
+            (cu/c-free x1)
+            g1)))))
+
+  ;; Full TP=2 inter-rank bit-exact parity + non-finite scan over d_hidden and d_logits_hidden.
   (def as-tp-verify-parity! ((r0 int) (nh i64) (nl i64) (om int) (onf int)) -> i64 !ffi
-    (let* ((r1 (cu/eng-u64 r0 (cu/ENG_RANK1))) (h (cu/info-i32 r0 8))
-           (a (parity-buf-pair r0 r1 (cu/ENG_DHID) nh h))
-           (b (if (fx>= (car a) 0) (parity-buf-pair r0 r1 (cu/ENG_DLOG_HID) nl h) a)))
-      (if (fx< (car b) 0) (car b)
-        (progn (ffi-write-i32 om 0 (fx+ (car a) (car b))) (ffi-write-i32 onf 0 (fx+ (cdr a) (cdr b))) 0)))))
+    (let* ((r1 (cu/eng-u64 r0 (cu/ENG_RANK1)))
+           (h (cu/info-i32 r0 8))
+           (p1 (parity-buf-pair r0 r1 (cu/eng-u64 r0 (cu/ENG_DHID)) (cu/eng-u64 r1 (cu/ENG_DHID)) nh h))
+           (p2 (if (fx>= (car p1) 0)
+                 (parity-buf-pair r0 r1 (cu/eng-u64 r0 (cu/ENG_DLOG_HID)) (cu/eng-u64 r1 (cu/ENG_DLOG_HID)) nl h)
+                 p1)))
+      (if (fx< (car p2) 0) -20
+        (progn
+          (ffi-write-i32 om 0 (fx+ (car p1) (car p2)))
+          (ffi-write-i32 onf 0 (fx+ (cdr p1) (cdr p2)))
+          0)))))

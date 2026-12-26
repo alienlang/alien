@@ -6,7 +6,7 @@
 ;;; Usage (repo root): alien-run --lib-dir lib tests/ml/llm/alien_serve_host_test.aln [<path/to/libalien_serve_cuda.so>]
 ;;; `make -C ext/ml/serve test-host` passes the host-only DSO it just linked with CUDA_LIBS=; without an argument the
 ;;; suite builds one itself through `make -C ext/ml/serve BUILD_DIR=<tmp> CUDA_LIBS= lib`. Before anything runs the DSO
-;;; must carry SONAME libalien_serve_cuda.so, DF_1_NODELETE, exactly 48 `T as_*` exports and NEED neither libcudart,
+;;; must carry SONAME libalien_serve_cuda.so, DF_1_NODELETE, exactly 49 `T as_*` exports and NEED neither libcudart,
 ;;; libcublas nor libcuda (the mock driver is supplied at load time).
 
 (import sh :as sh)
@@ -28,16 +28,16 @@
           ((sh/exec-p dflt) dflt)
           (t name))))
 
-;; Checks the production DSO invariants of so (SONAME, NODELETE, 48 exports, no CUDA runtime / driver in NEEDED).
+;; Checks the production DSO invariants of so (SONAME, NODELETE, 49 exports, no CUDA runtime / driver in NEEDED).
 (def- check-dso! ((so str)) -> i64 (!io !exec)
   (let* ((dyn (run-ok! "readelf -d" nil (list "readelf" "-d" so)))
          (syms (run-ok! "nm -D" nil (list "nm" "-D" "--defined-only" so))))
     (if (and (fx>= (string-find dyn "Library soname: [libalien_serve_cuda.so]" 0) 0)
              (fx>= (string-find dyn "NODELETE" 0) 0)
-             (fx= (count-sub syms " T as_" 0 0) 48)
+             (fx= (count-sub syms " T as_" 0 0) 49)
              (fx< (string-find dyn "libcudart" 0) 0) (fx< (string-find dyn "libcublas" 0) 0)
              (fx< (string-find dyn "libcuda" 0) 0))
-      (progn (print (cat "[PASS] " so ": SONAME libalien_serve_cuda.so, NODELETE, 48 `T as_*` exports, no libcudart / libcublas / libcuda in NEEDED")) 0)
+      (progn (print (cat "[PASS] " so ": SONAME libalien_serve_cuda.so, NODELETE, 49 `T as_*` exports, no libcudart / libcublas / libcuda in NEEDED")) 0)
       (error (cat "alien_serve_host_test FAILED: " so " is not the host-only production DSO:\n" dyn)))))
 
 ;; C probe printing `<field-id> <offsetof(AsStepDesc, field)>` for the 21 descriptor fields the suite writes directly

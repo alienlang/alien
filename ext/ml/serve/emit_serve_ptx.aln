@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; ext/ml/serve/emit_serve_ptx.aln -- Build-time CLI emitting & statically verifying all
-;;; 99 AlienServe PTX kernels across sm_80 (PTX 7.4) and sm_90a (PTX 8.0 + Hopper 8.5),
+;;; 101 AlienServe PTX kernels across sm_80 (PTX 7.4) and sm_90a (PTX 8.0 + Hopper 8.5),
 ;;; plus optional ptxas -O3 --verbose zero-spill/zero-stack/zero-warning gate when ptxas is present.
 
 (import as_ptx_setup :as setup)
@@ -61,13 +61,13 @@
   (cond
     ((equal mode "setup_tp") 18)
     ((equal mode "norms_sample") 16)
-    ((equal mode "gemv") 13)
+    ((equal mode "gemv") 14)
     ((equal mode "awq") 24)
     ((equal mode "attn") 8)
     ((equal mode "fq4") 4)
     ((equal mode "nvfp4") 4)
     ((equal mode "hybrid_gqa") 8)
-    ((equal mode "hopper") 4)
+    ((equal mode "hopper") 5)
     (t 0)))
 
 ;; Emits and statically verifies one named AlienServe PTX module for arch, optionally writing out.
@@ -198,9 +198,9 @@
   (if (null names) acc
     (export-lines (cdr names) (cons (cat "    " (car names) ";\n") acc))))
 
-;; Generates the linker version script of the 48 public C11 ABI exports from the export-c forms of the host engine
-;; source src-path and writes it to out; fails closed unless the Alien reader accepts the source and exactly 48 export-c
-;; forms (direct children of top-level module forms) name 48 DISTINCT C identifiers (quoted / commented / string data never
+;; Generates the linker version script of the 49 public C11 ABI exports from the export-c forms of the host engine
+;; source src-path and writes it to out; fails closed unless the Alien reader accepts the source and exactly 49 export-c
+;; forms (direct children of top-level module forms) name 49 DISTINCT C identifiers (quoted / commented / string data never
 ;; counts, duplicates, malformed names and bare top-level export-c forms are rejected).
 (def- emit-exports-map ((out str) (src-path str)) -> i64 (!io !fs !try)
   (let ((rr (xa-try (lambda () (read-file src-path)))))
@@ -211,11 +211,11 @@
           (progn (print-err (cat "FAIL: " src-path ": " (cdr r))) 1)
           (let* ((names (cdr r))
                  (nd (map-len (name-set names (map)))))
-            (if (not (and (fx= (len names) 48) (fx= nd 48)))
-              (progn (print-err (cat "FAIL: expected exactly 48 DISTINCT export-c symbols, found " (str (len names))
+            (if (not (and (fx= (len names) 49) (fx= nd 49)))
+              (progn (print-err (cat "FAIL: expected exactly 49 DISTINCT export-c symbols, found " (str (len names))
                                      " forms / " (str nd) " distinct")) 1)
               (progn (write-file out (exports-map-text names))
-                     (print (cat "EXPORTS-MAP 48 symbols -> " out))
+                     (print (cat "EXPORTS-MAP 49 symbols -> " out))
                      0))))))))
 
 ;; CLI entry: --verify-all | --emit-exports-map <out> <host-engine.aln> | (sm_80|sm_90a) <out> | <mode> (sm_80|sm_90a) <out>.
@@ -229,7 +229,7 @@
               (r90 (if (fx= r80 0) (verify-arch-mods "sm_90a" has-ptxas) r80))
               (rh (if (fx= r90 0) (emit-mod "hopper" "sm_90a" "" has-ptxas) r90)))
          (if (fx= rh 0)
-           (progn (print "PASS: all 99 AlienServe kernels verified on sm_80 (95) + sm_90a (95 C-ABI + 4 Hopper WGMMA/TMA)") 0)
+           (progn (print "PASS: all 101 AlienServe kernels verified on sm_80 (96) + sm_90a (96 C-ABI + 5 Hopper WGMMA/TMA)") 0)
            rh)))
       ((and (fx= (len args) 4) (equal (at args 1) "--emit-exports-map"))
        (emit-exports-map (at args 2) (at args 3)))

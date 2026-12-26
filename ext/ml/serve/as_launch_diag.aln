@@ -35,6 +35,14 @@
     (let ((r (quar/alloc! (+ tmp (cu/ENG_SCR)) 0 sz)))
       (if (fx= (car r) 0) (dg-track! tmp 1344 1352 (cdr r) sz) 0)))
 
+  ;; Defers every tracked device buffer of tmp into device 0's quarantine without calling CUDA (caller holds quar/reg-lock!).
+  (def- dg-defer-dev-list! ((tmp int) (i i64)) -> i64 !ffi
+    (let ((lst (ffi-read-u64 tmp 1344)))
+      (if (or (= lst 0) (fx>= i (ffi-read-i32 tmp 1352))) (progn (cu/c-free lst) 0)
+        (progn
+          (quar/defer-dev-locked! 0 (ffi-read-u64 lst (fx* i 16)) (ffi-read-i64-fx lst (fx+ (fx* i 16) 8)))
+          (dg-defer-dev-list! tmp (fx+ i 1))))))
+
   ;; Frees every tracked pointer in the list at (loff, coff) using freer-kind (0 = device through the process quarantine
   ;; of device 0 with its exact recorded size, so a failed cuMemFree retains the allocation instead of orphaning it,
   ;; 1 = host).
@@ -284,30 +292,41 @@
                     (cu/c-free fl-d) (cu/c-free fl-h) (cu/c-free tmp) nil)
                   (let* ((is90 (and (fx= (cdr maj-r) 9) (fx= (cdr min-r) 0)))
                          (mc (cu/as-drv-pin-mod (if is90 4 1) (ptx/as-core-ptx-str (if is90 'sm_90a 'sm_80)) (cdr st-r))))
-                    (list tmp (cdr pg) mc (cdr st-r)))))))))))
+                    (list tmp (cdr pg) mc (cdr st-r) (cdr ctx-r)))))))))))
 
-  ;; Closes a diagnostic session. The stream is drained FIRST: when the drain fails, or an upload's NULL-stream fence
-  ;; failed (the session record was quarantined by cu-htod-sync), nothing is released (device buffers, host buffers,
-  ;; stream, primary context and the session record are quarantined) and the result is -24.
-  ;; After a clean drain every buffer is freed, the stream destroyed (a failed cuStreamDestroy moves the stream into its reserved
-  ;; quarantine record) and the primary context released, and the
-  ;; caller's context restored: a failed restore forfeits the primary-context release and turns a non-negative result
-  ;; into -23. The caller's context is restored on every path.
+  ;; Closes a diagnostic session. The stream is drained FIRST; if quar/drain-no-l2! fails to restore device 0's context
+  ;; and a single retry also fails, all tracked device buffers and the stream are deferred into as_quar with ZERO CUDA
+  ;; free calls on the peer context, caller's context is restored, and -23 is returned.
   (def- dg-end ((ses any) (rc i64)) -> i64 !ffi
-    (let* ((tmp (nth 0 ses)) (st (nth 3 ses))
+    (let* ((tmp (nth 0 ses)) (st (nth 3 ses)) (ctx0 (nth 4 ses))
            (sr (cu/cu-stream-sync st)))
       (if (or (not (fx= sr 0)) (cu/quarantined? tmp))
         (progn (cu/cu-ctx-set (nth 1 ses)) -24)
-        (progn
-          (quar/drain-no-l2! (+ tmp (cu/ENG_SCR)) 0)
-          (dg-free-list! tmp 1344 1352 0 0)
-          (dg-free-list! tmp 1360 1368 1 0)
-          (quar/stream-del! (+ tmp (cu/ENG_SCR)) 0 st)
-          (let ((rr (cu/cu-ctx-set (nth 1 ses))))
-            (if (fx= rr 0) (quar/release-ref! 0) nil)
-            (quar/release-dev! 0)
-            (cu/c-free tmp)
-            (if (and (not (fx= rr 0)) (fx>= rc 0)) -23 rc))))))
+        (let* ((dr (quar/drain-no-l2! (+ tmp (cu/ENG_SCR)) 0))
+               (re-ok (if (fx< dr 0) (fx= (cu/cu-ctx-set ctx0) 0) t)))
+          (if (not re-ok)
+            (let ((old (quar/reg-lock!)))
+              (dg-defer-dev-list! tmp 0)
+              (dg-free-list! tmp 1360 1368 1 0)
+              (quar/defer-stream-locked! 0 st)
+              (quar/adopt-ref-locked! 0)
+              (quar/release-dev-locked! 0)
+              (quar/reg-unlock! old)
+              (cu/c-free tmp)
+              (cu/cu-ctx-set (nth 1 ses))
+              -23)
+            (progn
+              (dg-free-list! tmp 1344 1352 0 0)
+              (dg-free-list! tmp 1360 1368 1 0)
+              (quar/stream-del! (+ tmp (cu/ENG_SCR)) 0 st)
+              (let ((rr (cu/cu-ctx-set (nth 1 ses))))
+                (if (fx= rr 0) (quar/release-ref! 0) nil)
+                (quar/release-dev! 0)
+                (cu/c-free tmp)
+                (cond
+                  ((and (not (fx= rr 0)) (fx>= rc 0)) -23)
+                  ((and (fx< dr 0) (fx>= rc 0)) -23)
+                  (t rc)))))))))
 
   ;; Real Gate A fused epilogue verification: executes each fused split-K epilogue against its unfused
   ;; reference on deterministic non-zero asymmetric BF16/FP32 data and compares bit-for-bit (0 = all identical).

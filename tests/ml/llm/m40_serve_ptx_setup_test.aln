@@ -33,9 +33,10 @@
     ("k_spin_delay_ns" "u64 p_delay_ns" "u64 p_h_abort")
     ("k_wait_dma_flag" "u64 p_my_flags" "u64 p_d_wait_ep" "u64 p_h_abort" "u64 p_d_local_abort"
       "s32 p_num_peers" "u64 p_timeout_ns")
-    ("k_selftest_u64_writer" "u64 p_flag_ptr" "u64 p_done_ptr" "s32 p_iters")
-    ("k_selftest_u64_reader" "u64 p_flag_ptr" "u64 p_done_ptr" "u64 p_d_torn_count" "u64 p_d_last_obs"
-      "u64 p_timeout_ns")))
+    ("k_selftest_u64_writer" "u64 p_flag_ptr" "u64 p_done_ptr" "u64 p_ready_ptr"
+      "s32 p_iters" "u64 p_timeout_ns")
+    ("k_selftest_u64_reader" "u64 p_flag_ptr" "u64 p_done_ptr" "u64 p_ready_ptr"
+      "u64 p_d_torn_count" "u64 p_d_last_obs" "u64 p_d_transitions" "u64 p_timeout_ns")))
 
 ;; Collects the declarations in a parameter block, independent of indentation and trailing commas.
 (def- params ((lines (list str)) (acc (list str))) -> (list str)
@@ -122,13 +123,15 @@
   (check-op-order (nth 7 entries) '("ld.relaxed.sys.global.u32") 0)
   (check-op-order (nth 8 entries) '("ld.relaxed.sys.global.u32" "ld.acquire.sys.global.u32"
                                     "ld.relaxed.sys.global.u32" "st.release.sys.global.u32") 0)
-  (check-op-order (nth 9 entries) '("st.release.sys.global.u64" "st.release.sys.global.u64"
+  (check-op-order (nth 9 entries) '("ld.acquire.sys.global.u32" "st.release.sys.global.u32"
+                                    "st.release.sys.global.u64" "st.release.sys.global.u64"
                                     "st.release.sys.global.u32") 0)
-  (check-op-order (nth 10 entries) '("ld.acquire.sys.global.u64" "ld.acquire.sys.global.u32"
-                                     "ld.acquire.sys.global.u64") 0)
+  (check-op-order (nth 10 entries) '("st.release.sys.global.u32" "ld.acquire.sys.global.u64"
+                                     "ld.acquire.sys.global.u32" "ld.acquire.sys.global.u64") 0)
   (expect "spin-delay timer" 2 (count-sub (nth 7 entries) "%globaltimer;" 0 0))
   (expect "DMA wait timer" 2 (count-sub (nth 8 entries) "%globaltimer;" 0 0))
   (expect "DMA peer stride" t (fx>= (string-find (nth 8 entries) ", 64;" 0) 0))
+  (expect "qualification writer timer" 2 (count-sub (nth 9 entries) "%globaltimer;" 0 0))
   (expect "qualification reader timer" 2 (count-sub (nth 10 entries) "%globaltimer;" 0 0)))
 
 ;; Checks assembler resource reports, including exact zero rather than an accidental 10-byte suffix.

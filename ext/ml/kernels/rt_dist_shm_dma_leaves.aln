@@ -289,9 +289,11 @@
           (set! ch cfg_chunk_bytes)
           (if (u<= xfer_bytes 1048576)
             (set! ch (shr (+ xfer_bytes 3) 2))
-            (if (u<= xfer_bytes 16777216)
-              (set! ch 1048576)
-              (set! ch 2097152))))
+            (if (u<= xfer_bytes 8388608)
+              (set! ch 2097152)
+              (if (u<= xfer_bytes 16777216)
+                (set! ch 1048576)
+                (set! ch 2097152)))))
         (if (u> ch 65536)
           (set! ch (bit-and (+ ch 65535) (bit-not 65535)))
           (set! ch (bit-and (+ ch 15) (bit-not 15))))
@@ -452,7 +454,7 @@
           (if (= kind 1)
             (progn
               (if (!= (bit-and in_b 15) 0) (return 0))
-              (if (u<= in_b 524288)
+              (if (u<= in_b 1048576)
                 (progn
                   (if (>= w 3)
                     (let* ((sh i64 (call-leaf ml_udiv64 in_b w))

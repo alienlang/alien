@@ -115,7 +115,7 @@
          (nm (sh/which "nm"))
          (_nm (chk! "nm tool is required for .so/.dylib symbol leak audit" (stringp nm)))
          (leaf-syms (collect-all-obj-globals (str nm) darwin-p objs nil))
-         (_cnt (chk! "expected 76 defined global leaf symbols across W3C .o files" (fx= (len leaf-syms) 76)))
+         (_cnt (chk! "expected 77 defined global leaf symbols across W3C .o files" (fx= (len leaf-syms) 77)))
          (ar (find-tool "alien-run"))
          (adir (sh/path-join tmp "so_audit"))
          (_md (sh/mkdir-p adir))

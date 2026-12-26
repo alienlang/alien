@@ -450,6 +450,18 @@
             (field-put! P2pArLaunchOut is_generic out 0 gen)
             (return 0)))))
 
+    ;; Plans W=2 Direct GPU-IPC P2P fused AR+RMSNorm (BF16, cols <= 8192).
+    ;; Returns nctas in [1..8] if eligible, 0 otherwise.
+    (def p2p_as_ar_rmsnorm_plan ((flags i64) (rows i64) (cols i64) (cta_stride i64) (ptr_or i64)) -> i64
+      ;; flags: bit0=ready, bit1=is_shm, bit2=w_is_2, bit3=dtypes_bf16.
+      (if (or (!= (bit-and flags 15) 13) (= rows 0) (u< cols 8) (!= (bit-and cols 7) 0)
+              (u> cols 8192) (!= (bit-and ptr_or 15) 0))
+        (return 0))
+      (let* ((nc i64 (if (u< rows 8) rows 8))
+             (mr i64 (if (u< rows 8) 1 (shr (+ rows 7) 3))))
+        (if (u> (* mr (shl cols 1)) cta_stride) (return 0))
+        (return nc)))
+
     ;; Parses P2P allreduce op: "sum"->(0|(0<<8)), "mean"/"avg"->(1|(4<<8)), "max"->(2|(2<<8)), else -1.
     (def p2p_as_parse_redop ((s (slice u8))) -> i64
       (let ((n i64 (len s)))

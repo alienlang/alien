@@ -1854,25 +1854,19 @@ static bool rt_dma_cap_join(CudaApi *cu, RtDmaCap *c, CUstream stream, bool ok) 
     return ok && j_ok;
 }
 
-/* Shared channel entry & setup gate for rt_dma_cap_coll / rt_dma_cap_ar_rmsnorm (abort_flag checked AFTER eligibility).
- * Returns: 1 = ready (*c_out set), 0 = fallback to NCCL, -1 = error. */
 static int rt_dma_cap_enter(RtState *st, RtDistGroup *pg, RtDmaCap **c_out, DIST_ERRORS) {
     if (!st || !pg || pg->world_size < 2 || pg->world_size > RT_DMA_MAX_W) return 0;
     if ((pg->owner && pg->owner != st) || (unsigned)pg->pg_id >= RT_MAX_DIST_GROUPS) return 0;
     RtDmaCap *c = &g_dma_cap[pg->pg_id];
     uint64_t close_gen = g_dist_close_gen[pg->pg_id];
-    int64_t fl = (c->tried ? 1LL : 0LL) | ((!c->st || c->st == st) ? 2LL : 0LL) |
-                 (st->cu.is_capturing ? 4LL : 0LL);
+    int64_t fl = (c->tried ? 1LL : 0LL) | ((!c->st || c->st == st) ? 2LL : 0LL) | (st->cu.is_capturing ? 4LL : 0LL);
     int64_t er = w8c_dma_cap_entry_route(c->state, (int64_t)c->gen, (int64_t)close_gen, fl);
     if (er == 0) return 0;
-    /* Run collective negotiation ONCE per process group BEFORE checking any rank-local env vars or size thresholds,
-     * so no rank can unilaterally skip Phase 1 ncclAllGather when env vars differ across ranks. */
     if (er == 1) {
         if (!rt_dma_cap_setup(st, pg, c, DIST_ERR)) return -1;
         if (c->state != RT_DMA_READY || c->gen != close_gen) return 0;
     }
-    *c_out = c;
-    return 1;
+    *c_out = c; return 1;
 }
 
 static bool rt_dma_cap_record_order(RtState *st, RtDistGroup *pg, RtDmaCap *c, CUstream stream, DIST_ERRORS) {
@@ -1887,25 +1881,20 @@ static bool rt_dma_cap_record_order(RtState *st, RtDistGroup *pg, RtDmaCap *c, C
     return rt_capture_group(st, pg->pg_id, c->dma_gen, false, DIST_ERR);
 }
 
-static bool rt_dma_cap_prep(RtState *st, RtDistGroup *pg, RtDmaCap *c, CUstream stream,
-                            char *ec, char *eb, size_t es) {
-    /* Checks abort_flag ONLY after collective/rmsnorm eligibility is confirmed (so ineligible ops still fall back to NCCL). */
+static bool rt_dma_cap_prep(RtState *st, RtDistGroup *pg, RtDmaCap *c, CUstream stream, DIST_ERRORS) {
     bool ab = (c->map && __atomic_load_n(&rt_dma_cap_ctl(c)->abort_flag, __ATOMIC_ACQUIRE) != 0u);
     int64_t fl = 3LL | (st->cu.is_capturing ? 4LL : 0LL) | (ab ? 8LL : 0LL);
     if (w8c_dma_cap_entry_route(c->state, (int64_t)c->gen, (int64_t)g_dist_close_gen[pg->pg_id], fl) < 0) {
         if (!st->cu.is_capturing) rt_dist_abort_group(pg);
-        return rt_dist_errf(ec, eb, es, "ERR_DIST_TIMEOUT", "SHM DMA cap channel faulted on prior collective");
+        return rt_dist_errf(DIST_ERR, "ERR_DIST_TIMEOUT", "SHM DMA cap channel faulted on prior collective");
     }
-    /* Serializes concurrent eager streams / graph replays via ev_done, AND intra-capture branches via ev_cap_order. */
     int64_t order = c9e_dma_order(st->cu.is_capturing, 0, c->cap_has_prev, c->has_ev_done);
-    if (order == 1 && !rt_dma_done(st, c, stream, false, ec, eb, es)) return false;
+    if (order == 1 && !rt_dma_done(st, c, stream, false, DIST_ERR)) return false;
     if (order == 2 && c->ev_cap_order && st->cu.cuStreamWaitEvent(stream, c->ev_cap_order, 0u) != CUDA_SUCCESS)
-        return rt_dist_errf(ec, eb, es, "ERR_CUDA", "SHM DMA cap ev_cap_order stream wait failed");
+        return rt_dist_errf(DIST_ERR, "ERR_CUDA", "SHM DMA cap ev_cap_order stream wait failed");
     return true;
 }
 
-/* Capture-safe & eager Full-Duplex Host-SHM DMA collective router for rt_streams_nccl_capture_op.
- * Returns: 1 = executed via Host-SHM DMA, 0 = not eligible / fallback to NCCL, -1 = error (errcode set). */
 static int rt_dma_cap_coll(RtState *st, RtDistGroup *pg, int kind, const RtSlot *in, RtSlot *out,
                            int op_code, CUstream stream, DIST_ERRORS) {
     if (!in || !out) return 0;
@@ -1944,12 +1933,21 @@ static int rt_dma_cap_coll(RtState *st, RtDistGroup *pg, int kind, const RtSlot 
     return rt_dma_cap_record_order(st, pg, c, stream, DIST_ERR) ? 1 : -1;
 }
 
-/* Capture-safe & eager Zero-Copy Fused AllReduce_sum + optional Residual + RMSNorm (BF16).
- * Returns: 1 = executed via fused ZC kernel, 0 = ineligible (caller falls back to AR + RMSNorm), -1 = error. */
+static bool rt_dma_cap_ensure(RtState *st, RtDistGroup *pg, DIST_ERRORS) {
+    RtDmaCap *c = NULL;
+    return (!st || !pg || st->cu.is_capturing) ? true : (rt_dma_cap_enter(st, pg, &c, DIST_ERR) >= 0);
+}
+static bool rt_dma_cap_is_ready(const RtState *st, const RtDistGroup *pg) {
+    if (!st || !pg || pg->world_size < 2 || pg->world_size > RT_DMA_MAX_W || (pg->owner && pg->owner != st)) return false;
+    const RtDmaCap *c = &g_dma_cap[pg->pg_id];
+    return (!c->st || c->st == st) && c->state == RT_DMA_READY && c->gen == g_dist_close_gen[pg->pg_id];
+}
 static int rt_dma_cap_ar_rmsnorm(RtState *st, RtDistGroup *pg, const RtSlot *in, const RtSlot *res,
                                  const RtSlot *weight, RtSlot *out, uint64_t rows, uint64_t cols, float eps,
                                  CUstream stream, DIST_ERRORS) {
     if (!in || !weight || !out) return 0;
+    int p2p_rc = rt_p2p_ar_rmsnorm_try_launch(st, pg, in, res, weight, out, rows, cols, eps, stream, DIST_ERR);
+    if (p2p_rc != 0) return p2p_rc;
     RtDmaCap *c = NULL;
     int er = rt_dma_cap_enter(st, pg, &c, DIST_ERR);
     if (er <= 0) return er;

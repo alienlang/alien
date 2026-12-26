@@ -113,24 +113,27 @@
                                 acc)))
         (unescape-c-str src (fx+ i 1) n (cons (sub src i (fx+ i 1)) acc))))))
 
-;; Scans lines after RT_DMA_CAP_PTX[] = and concatenates every quoted string literal until ';'.
-(def- extract-ptx-lines ((lines (list str)) (in-ptx bool) (acc (list str))) -> str
+;; Extracts a named static C string array body (e.g. RT_DMA_CAP_PTX[] =) into raw PTX text.
+(def- extract-ptx-named ((lines (list str)) (marker str) (in-arr bool) (acc (list str))) -> str
   (if (null lines)
     (string-join (reverse acc) "")
     (let ((ln (s/trim (car lines))))
       (cond
-        ((not in-ptx)
-         (extract-ptx-lines (cdr lines) (s/contains ln "RT_DMA_CAP_PTX[] =") acc))
+        ((not in-arr)
+         (extract-ptx-named (cdr lines) marker (s/contains ln marker) acc))
         (t
          (if (not (s/starts-with ln "\""))
-           (extract-ptx-lines (cdr lines) t acc)
+           (extract-ptx-named (cdr lines) marker t acc)
            (let* ((rest (sub ln 1 (len ln)))
                   (q2 (string-find rest "\"" 0))
                   (chunk (if (fx>= q2 0) (unescape-c-str rest 0 q2 nil) ""))
                   (done (s/ends-with ln "\";")))
              (if done
                (string-join (reverse (cons chunk acc)) "")
-               (extract-ptx-lines (cdr lines) t (cons chunk acc))))))))))
+               (extract-ptx-named (cdr lines) marker t (cons chunk acc))))))))))
+
+(def- extract-ptx-lines ((lines (list str)) (in-arr bool) (acc (list str))) -> str
+  (extract-ptx-named lines "RT_DMA_CAP_PTX[] =" in-arr acc))
 
 ;; Discovers ptxas via PATH or standard /usr/local/cuda* directories.
 (def- find-ptxas! () -> str (!io !fs-ro !exec)
@@ -192,7 +195,24 @@
                         (write-file tmp ptx)
                         (check-ptxas-arch! ptxas tmp "sm_80")
                         (check-ptxas-arch! ptxas tmp "sm_90")
-                        (print-err "[PASS] T1 ptxas sm_80 + sm_90 compiled all 12 RT_DMA_CAP_PTX kernels (0 spills, 0 stack)")
+                        (let ((ov2 (rb/emit-ptx-overlays "." "nccl-p2p")))
+                          (check! (cat "emit nccl-p2p PTX overlay: " (str (cdr ov2))) (eq (car ov2) 'ok))
+                          (let* ((od2 (car (cdr ov2)))
+                                 (s2 (read-file (sh/path-join od2 "rt_nccl_p2p_ptx.h")))
+                                 (p2 (extract-ptx-named (s/split-lines s2) "RT_CUDA_P2P_AR_RMSNORM_PTX[] =" nil nil))
+                                 (t2 (sh/path-join od2 "p2p_rn.ptx")))
+                            (check! "extracted RT_CUDA_P2P_AR_RMSNORM_PTX non-empty" (fx> (len p2) 500))
+                            (write-file t2 p2)
+                            (let* ((c80 (sh/exec-cmd (list ptxas "-arch=sm_80" "-v" t2 "-o" (cat t2 ".80.cubin")) ""))
+                                   (o80 (cat (at c80 1) "\n" (at c80 2)))
+                                   (c90 (sh/exec-cmd (list ptxas "-arch=sm_90" "-v" t2 "-o" (cat t2 ".90.cubin")) ""))
+                                   (o90 (cat (at c90 1) "\n" (at c90 2))))
+                              (check! (cat "ptxas sm_80 p2p_rmsnorm rc=0: " o80) (fx= (at c80 0) 0))
+                              (check! (cat "ptxas sm_90 p2p_rmsnorm rc=0: " o90) (fx= (at c90 0) 0))
+                              (check! "ptxas sm_80 p2p_rmsnorm 0 spills" (fx= (check-ptxas-lines-zero! "sm_80" (s/split-lines o80) 0) 1))
+                              (check! "ptxas sm_90 p2p_rmsnorm 0 spills" (fx= (check-ptxas-lines-zero! "sm_90" (s/split-lines o90) 0) 1)))
+                            (sh/rm-rf od2)))
+                        (print-err "[PASS] T1 ptxas sm_80 + sm_90 compiled all 12 RT_DMA_CAP_PTX + P2P AR+RMSNorm kernels (0 spills, 0 stack)")
                         t))))
                (_rm (sh/rm-rf odir)))
           (if (and (vecp r) (eq (at r 0) 'ok))
@@ -734,12 +754,22 @@
          (_rn5 (check-ar-rmsnorm! sess rank 1 16384 t "none" "shm_dma_fused" "T11_1x16384_wide_fused"))
          (_rn5b (check-ar-rmsnorm! sess rank 1 16384 t "in" "shm_dma_fused" "T11_1x16384_wide_in_ip"))
          (_rn6 (check-ar-rmsnorm! sess rank 64 16384 t "none" "fallback_shm_dma" "T11_64x16384_wide_fb"))
-         (_rn7 (check-ar-rmsnorm-edges! sess rank)))
+         (_rn7 (check-ar-rmsnorm-edges! sess rank))
+         ;; T12: Wave 2C/W3 wiring -- DIST_P2P_ALLREDUCE 1 MiB -> shm_dma (0 NCCL fallback) + 32x4096 & 16x8192 AR+RMSNorm parity
+         (p1m-in (rpc-i64! sess (cat "FILL bf16 524288 " (str (f64 (fx+ rank 1)))) "t12 1m in"))
+         (p1m-out (rpc-i64! sess "FILL bf16 524288 0.0" "t12 1m out"))
+         (p1m-path (str (ok! "t12 p2p 1m" (rpc! sess (cat "DIST_P2P_ALLREDUCE 0 " (str p1m-in) " " (str p1m-out) " sum")))))
+         (_s12 (ok! "t12 sy" (rt/rt-sync sess)))
+         (_c12a (check! (cat "T12 DIST_P2P_ALLREDUCE 1MiB expected shm_dma, got " p1m-path) (equal p1m-path "shm_dma")))
+         (_c12b (check-near-stride! "T12 DIST_P2P_ALLREDUCE 1MiB parity" (download-dt! sess "bf16" p1m-out) 3.0 0.05 0))
+         (_f12 (free-all! sess (list p1m-in p1m-out)))
+         (_rn12a (check-ar-rmsnorm! sess rank 32 4096 t "none" "shm_dma_fused" "T12_32x4096_res"))
+         (_rn12b (check-ar-rmsnorm! sess rank 16 8192 t "none" "shm_dma_fused" "T12_16x8192_res")))
     (ok! "w2b p2pf" (rpc! sess "DIST_P2P_AR_FREE 0"))
     (ok! "w2b dd" (rt/rt-dist-destroy sess 0))
     (rt/rt-stop sess)
     (if (fx= rank 0)
-      (print-err (cat "[PASS] T11 non-constant CPU-FP64 AR+RMSNorm (cold_fb, 1x4096, 8x4096 res_ip/in_ip, 4x8192, 1x16384 wide+in_ip, 64x16384 fb, w==out trap, 2^-66 & 3e19) [" want-mode "]"))
+      (print-err (cat "[PASS] T11+T12 non-constant CPU-FP64 AR+RMSNorm (incl 32x4096, 16x8192) & DIST_P2P_ALLREDUCE 1MiB->shm_dma [" want-mode "]"))
       nil)
     0))
 

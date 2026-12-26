@@ -12,6 +12,14 @@
   (import as_ptx_common :as c)
   (export norm-kernels)
 
+  ;; Exact IEEE-754 1.0 / sqrt.rn.f32(x) for high-precision RMSNorm parity against FP32/PyTorch BF16.
+  (def- ieee-rsqrt ((x any)) -> any
+    (cg/c-binop 'f32 'div (c/f32f 1.0) (cg/c-math 'sqrt-rn x)))
+
+  ;; Exact IEEE-754 SiLU(x) = x / (1 + expf_ieee(-x)) for SwiGLU parity.
+  (def- ieee-silu ((x any)) -> any
+    (cg/c-binop 'f32 'div x (c/add-f32 (c/f32f 1.0) (cg/c-expf-ieee (cg/c-unop 'f32 'neg x)))))
+
   ;; Emits the shared RMSNorm writeback of normalized element v * inv * w to BF16 and/or FP16.
   (def- store-norm-out ((bf-dst any) (f16-dst any) (off any) (v any) (inv any) (w any)) -> (list any)
     (let ((y (c/mul-f32 (c/mul-f32 v inv) w)))
@@ -57,7 +65,7 @@
                       (cg/c-set "ssq" 'f32 (c/fma-f32 (c/vf32 "x") (c/vf32 "x") (c/vf32 "ssq"))))))
             (c/cta-sum-f32 "ssq" "smem" "total")
             (list
-              (cg/c-let "inv" 'f32 (cg/c-math 'rsqrt-ftz
+              (cg/c-let "inv" 'f32 (ieee-rsqrt
                 (c/add-f32 (cg/c-binop 'f32 'div (c/vf32 "total") (cg/c-cast 'f32 'i32 h)) (c/vf32 "eps"))))
               (cg/c-for "c" 'i32 tid h bdim
                 (append
@@ -90,15 +98,17 @@
                 (list (cg/c-let "rv" 'f32 (cg/c-bf16-to-f32 (cg/c-ld 'u16 'global (cg/c-ptr-add (c/vu64 "rptr") off))))
                       (cg/c-let "dv" 'f32 (cg/c-bf16-to-f32 (cg/c-ld 'u16 'global (cg/c-ptr-add (c/vu64 "dptr") off))))
                       (cg/c-let "sv" 'f32 (c/add-f32 (c/vf32 "rv") (c/vf32 "dv")))
-                      (cg/c-st 'global 'u16 (cg/c-ptr-add (c/vu64 "rptr") off) (cg/c-f32-to-bf16 (c/vf32 "sv")))
                       (cg/c-set "ssq" 'f32 (c/fma-f32 (c/vf32 "sv") (c/vf32 "sv") (c/vf32 "ssq"))))))
             (c/cta-sum-f32 "ssq" "smem" "total")
             (list
-              (cg/c-let "inv" 'f32 (cg/c-math 'rsqrt-ftz
+              (cg/c-let "inv" 'f32 (ieee-rsqrt
                 (c/add-f32 (cg/c-binop 'f32 'div (c/vf32 "total") (cg/c-cast 'f32 'i32 h)) (c/vf32 "eps"))))
               (cg/c-for "c" 'i32 tid h bdim
                 (append
-                  (list (cg/c-let "sv" 'f32 (cg/c-bf16-to-f32 (cg/c-ld 'u16 'global (cg/c-ptr-add (c/vu64 "rptr") off))))
+                  (list (cg/c-let "rv" 'f32 (cg/c-bf16-to-f32 (cg/c-ld 'u16 'global (cg/c-ptr-add (c/vu64 "rptr") off))))
+                        (cg/c-let "dv" 'f32 (cg/c-bf16-to-f32 (cg/c-ld 'u16 'global (cg/c-ptr-add (c/vu64 "dptr") off))))
+                        (cg/c-let "sv" 'f32 (c/add-f32 (c/vf32 "rv") (c/vf32 "dv")))
+                        (cg/c-st 'global 'u16 (cg/c-ptr-add (c/vu64 "rptr") off) (cg/c-f32-to-bf16 (c/vf32 "sv")))
                         (cg/c-let "wv" 'f32 (cg/c-bf16-to-f32 (cg/c-ld 'u16 'global (cg/c-ptr-add (c/vu64 "weight") off)))))
                   (store-norm-out (c/vu64 "yptr") (c/vu64 "hptr") off (c/vf32 "sv") (c/vf32 "inv") (c/vf32 "wv"))))))
           nil))))
@@ -125,7 +135,7 @@
                 (cg/c-sync 0)
                 (cg/c-let "tot" 'f32 (c/add-f32 (cg/c-ld 'f32 'shared (c/smem-off "sm" (c/u32i 0)))
                                                 (cg/c-ld 'f32 'shared (c/smem-off "sm" (c/u32i 4)))))
-                (cg/c-let "inv" 'f32 (cg/c-math 'rsqrt-ftz
+                (cg/c-let "inv" 'f32 (ieee-rsqrt
                   (c/add-f32 (c/mul-f32 (c/vf32 "tot") (c/f32f 0.0078125)) (c/vf32 "eps"))))
                 (cg/c-let "w0" 'f32 (cg/c-bf16-to-f32 (cg/c-ld 'u16 'global (cg/c-ptr-add w-e o0))))
                 (cg/c-let "w1" 'f32 (cg/c-bf16-to-f32 (cg/c-ld 'u16 'global (cg/c-ptr-add w-e o1))))
@@ -212,7 +222,7 @@
           (cg/c-let "ffn2" 'i32 (c/add-i32 ffn ffn))
           (cg/c-let "g" 'f32 (cg/c-bf16-to-f32 (cg/c-ld 'u16 'global (c/row-ptr-bf16 (c/vu64 "gate_up") row (c/vi32 "ffn2") col))))
           (cg/c-let "u" 'f32 (cg/c-bf16-to-f32 (cg/c-ld 'u16 'global (c/row-ptr-bf16 (c/vu64 "gate_up") row (c/vi32 "ffn2") (c/add-i32 col ffn)))))
-          (cg/c-let "y" 'f32 (c/mul-f32 (cg/c-silu-fast (c/vf32 "g")) (c/vf32 "u")))
+          (cg/c-let "y" 'f32 (c/mul-f32 (ieee-silu (c/vf32 "g")) (c/vf32 "u")))
           (cg/c-if (cg/c-cmp 'ne 'u64 (c/vu64 "out_f16") (c/u64i 0))
             (list (cg/c-st 'global 'u16 (c/row-ptr-bf16 (c/vu64 "out_f16") row ffn col) (cg/c-f32-to-f16 (c/vf32 "y"))))
             (list (cg/c-st 'global 'u16 (c/row-ptr-bf16 (c/vu64 "out") row ffn col) (cg/c-f32-to-bf16 (c/vf32 "y")))))))))
@@ -240,14 +250,16 @@
                 (list (cg/c-let "rv" 'f32 (cg/c-bf16-to-f32 (cg/c-ld 'u16 'global (cg/c-ptr-add (c/vu64 "rptr") off))))
                       (cg/c-let "dv" 'f32 (cg/c-bf16-to-f32 (cg/c-ld 'u16 'global (cg/c-ptr-add (c/vu64 "dptr") off))))
                       (cg/c-let "sv" 'f32 (c/add-f32 (c/vf32 "rv") (c/vf32 "dv")))
-                      (cg/c-st 'global 'u16 (cg/c-ptr-add (c/vu64 "rptr") off) (cg/c-f32-to-bf16 (c/vf32 "sv")))
                       (cg/c-set "ssq" 'f32 (c/fma-f32 (c/vf32 "sv") (c/vf32 "sv") (c/vf32 "ssq"))))))
             (c/cta-sum-f32 "ssq" "smem" "total")
             (list
-              (cg/c-let "inv" 'f32 (cg/c-math 'rsqrt-ftz
+              (cg/c-let "inv" 'f32 (ieee-rsqrt
                 (c/add-f32 (cg/c-binop 'f32 'div (c/vf32 "total") (cg/c-cast 'f32 'i32 h)) (c/vf32 "eps"))))
               (cg/c-for "c" 'i32 tid h bdim
-                (list (cg/c-let "sv" 'f32 (cg/c-bf16-to-f32 (cg/c-ld 'u16 'global (cg/c-ptr-add (c/vu64 "rptr") off))))
+                (list (cg/c-let "rv" 'f32 (cg/c-bf16-to-f32 (cg/c-ld 'u16 'global (cg/c-ptr-add (c/vu64 "rptr") off))))
+                      (cg/c-let "dv" 'f32 (cg/c-bf16-to-f32 (cg/c-ld 'u16 'global (cg/c-ptr-add (c/vu64 "dptr") off))))
+                      (cg/c-let "sv" 'f32 (c/add-f32 (c/vf32 "rv") (c/vf32 "dv")))
+                      (cg/c-st 'global 'u16 (cg/c-ptr-add (c/vu64 "rptr") off) (cg/c-f32-to-bf16 (c/vf32 "sv")))
                       (cg/c-let "wv" 'f32 (cg/c-bf16-to-f32 (cg/c-ld 'u16 'global (cg/c-ptr-add (c/vu64 "weight") off))))
                       (cg/c-st 'global 'u16 (cg/c-ptr-add (c/vu64 "yptr") off)
                                (cg/c-f32-to-bf16 (c/mul-f32 (c/mul-f32 (c/vf32 "sv") (c/vf32 "inv")) (c/vf32 "wv"))))))))
@@ -285,7 +297,7 @@
                       (cg/c-set "ssq" 'f32 (c/fma-f32 (c/vf32 "xv") (c/vf32 "xv") (c/vf32 "ssq"))))))
             (c/cta-sum-f32 "ssq" "smem" "total")
             (list
-              (cg/c-let "inv" 'f32 (cg/c-math 'rsqrt-ftz
+              (cg/c-let "inv" 'f32 (ieee-rsqrt
                 (c/add-f32 (cg/c-binop 'f32 'div (c/vf32 "total") (cg/c-cast 'f32 'i32 h)) (c/vf32 "eps"))))
               (cg/c-for "c" 'i32 tid h bdim
                 (list (cg/c-let "xv" 'f32 (cg/c-bf16-to-f32 (cg/c-ld 'u16 'global (cg/c-ptr-add (c/vu64 "hptr") off))))
@@ -331,7 +343,7 @@
                       (cg/c-set "ssq" 'f32 (c/fma-f32 (c/vf32 "sv") (c/vf32 "sv") (c/vf32 "ssq"))))))
             (c/cta-sum-f32 "ssq" "smem" "total")
             (list
-              (cg/c-let "inv" 'f32 (cg/c-math 'rsqrt-ftz
+              (cg/c-let "inv" 'f32 (ieee-rsqrt
                 (c/add-f32 (cg/c-binop 'f32 'div (c/vf32 "total") (cg/c-cast 'f32 'i32 h)) (c/vf32 "eps"))))
               (cg/c-for "c" 'i32 tid h bdim
                 (append
@@ -364,7 +376,7 @@
                   (cg/c-set "us" 'f32 (c/add-f32 (c/vf32 "us") (cg/c-ld 'f32 'global (cg/c-ptr-add (c/vu64 "ub") (c/vu64 "so")))))))
           (cg/c-let "gr" 'f32 (cg/c-bf16-to-f32 (cg/c-f32-to-bf16 (c/vf32 "gs"))))
           (cg/c-let "ur" 'f32 (cg/c-bf16-to-f32 (cg/c-f32-to-bf16 (c/vf32 "us"))))
-          (cg/c-let "y" 'f32 (c/mul-f32 (cg/c-silu-fast (c/vf32 "gr")) (c/vf32 "ur")))
+          (cg/c-let "y" 'f32 (c/mul-f32 (ieee-silu (c/vf32 "gr")) (c/vf32 "ur")))
           (cg/c-if (cg/c-cmp 'ne 'u64 (c/vu64 "out_f16") (c/u64i 0))
             (list (cg/c-st 'global 'u16 (c/row-ptr-bf16 (c/vu64 "out_f16") row ffn col) (cg/c-f32-to-f16 (c/vf32 "y"))))
             (list (cg/c-st 'global 'u16 (c/row-ptr-bf16 (c/vu64 "out") row ffn col) (cg/c-f32-to-bf16 (c/vf32 "y")))))))))
@@ -422,7 +434,7 @@
                   (cg/c-sync 0)
                   (cg/c-let "tot" 'f32 (c/add-f32 (cg/c-ld 'f32 'shared (c/smem-off "sm" (c/u32i 0)))
                                                   (cg/c-ld 'f32 'shared (c/smem-off "sm" (c/u32i 4)))))
-                  (cg/c-let "inv" 'f32 (cg/c-math 'rsqrt-ftz
+                  (cg/c-let "inv" 'f32 (ieee-rsqrt
                     (c/add-f32 (c/mul-f32 (c/vf32 "tot") (c/f32f 0.0078125)) (c/vf32 "eps"))))
                   (cg/c-set "x0" 'f32 (c/mul-f32 (c/mul-f32 (c/vf32 "x0") (c/vf32 "inv"))
                     (cg/c-bf16-to-f32 (cg/c-ld 'u16 'global (cg/c-ptr-add (c/vu64 "wptr") (c/idx-i32 d 2))))))

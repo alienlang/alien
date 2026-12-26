@@ -11,7 +11,7 @@
   (import as_st :as st)
   (import sjson :as sj)
   (import ml.math_pure :as mp)
-  (export as-parse-config as-load-weights as-free-layer-weights)
+  (export as-parse-config as-load-weights as-free-layer-weights as-quarantine-layer-weights)
 
   ;; Appends one EOS token ID into inf->eos_ids[0..3] if valid and not already present.
   (def- add-eos! ((inf int) (vocab i64) (eid i64)) -> i64 !ffi
@@ -133,8 +133,8 @@
         (cond ((sj/json-true-p v) 1) ((or (sj/json-false-p v) (sj/json-null-p v)) 0) (t -1)))))
 
   ;; Computes exact FP32 RoPE inv_freq[i..64) into host buffer hbuf, applying the Llama-3 smooth
-  ;; wavelength scaling when l3 is (list factor low high orig).
-  (def- fill-inv-freq! ((hbuf int) (theta f64) (l3 any) (i i64)) -> i64 !ffi
+  ;; wavelength scaling when l3 is (list factor low high orig). Returns -1 if inv_freq * mpos overflows FP32.
+  (def- fill-inv-freq! ((hbuf int) (theta f64) (l3 any) (mpos i64) (i i64)) -> i64 !ffi
     (if (fx>= i 64) 0
       (let* ((freq (f64/ 1.0 (mp/exp (f64* (f64/ (f64 (fx* 2 i)) 128.0) (mp/log theta)))))
              (out (if (eq l3 'none) freq
@@ -144,9 +144,13 @@
                         ((f64< (f64/ og lo) wl) (f64/ freq fa))
                         ((f64< wl (f64/ og hi)) freq)
                         (t (let ((sm (f64/ (f64- (f64/ og wl) lo) (f64- hi lo))))
-                             (f64+ (f64* (f64- 1.0 sm) (f64/ freq fa)) (f64* sm freq)))))))))
-        (ffi-write-f32 hbuf (fx* i 4) out)
-        (fill-inv-freq! hbuf theta l3 (fx+ i 1)))))
+                             (f64+ (f64* (f64- 1.0 sm) (f64/ freq fa)) (f64* sm freq))))))))
+             (ang (f64* out (f64 mpos))))
+        (if (or (not (f64= out out)) (not (f64= ang ang)) (f64< out 0.0) (f64> out 1.0e30) (f64> ang 1.0e30))
+          -1
+          (progn
+            (ffi-write-f32 hbuf (fx* i 4) out)
+            (fill-inv-freq! hbuf theta l3 mpos (fx+ i 1)))))))
 
   ;; Writes parsed geometry + EOS ids + planning estimates into eng's AsModelInfo and stores tie/rope/inv_freq.
   (def- commit-config! ((eng int) (m any) (mdir str) (arch i64) (quant i64) (h i64) (ffn i64) (nl i64)
@@ -154,34 +158,37 @@
                         (max-kv-blks i64) (tie i64) (l3 any)) -> i64 !ffi
     (let* ((inf (+ eng (cu/ENG_INFO)))
            (hf (cu/c-calloc 64 4)))
-      (if (= hf 0) -4
-        (progn
-          (fill-inv-freq! hf theta l3 0)
-          (cu/eng-set-u64 eng (cu/ENG_H_INVFREQ) hf)
-          (cu/eng-set-i32 eng (cu/ENG_TIE_EMBED) tie)
-          (cu/eng-set-i32 eng (cu/ENG_ROPE_L3) (if (eq l3 'none) 0 1))
-          (ffi-write-i32 inf 0 arch) (ffi-write-i32 inf 4 quant)
-          (ffi-write-i32 inf 8 h) (ffi-write-i32 inf 12 ffn)
-          (ffi-write-i32 inf 16 nl) (ffi-write-i32 inf 20 nq)
-          (ffi-write-i32 inf 24 nkv) (ffi-write-i32 inf 28 hd)
-          (ffi-write-i32 inf 32 v) (ffi-write-i32 inf 36 mpos)
-          (ffi-write-i32 inf 40 max-kv-blks) (ffi-write-i32 inf 44 0)
-          (ffi-write-i32 inf 48 (if (fx= arch (cu/AS_ARCH_QWEN3)) 1 0))
-          (ffi-write-i32 inf 52 -1) (ffi-write-i32 inf 56 -1)
-          (ffi-write-i32 inf 60 -1) (ffi-write-i32 inf 64 -1)
-          (ffi-write-i32 inf 68 0)
-          (parse-eos-map! inf v m)
-          (let ((gr (st/st-read-file (cat mdir "/generation_config.json") 1048576)))
-            (if (eq (car gr) 'ok)
-              (let ((gdec (sj/decode (cdr gr))))
-                (if (and (eq (car gdec) 'ok) (mapp (cdr gdec))) (parse-eos-map! inf v (cdr gdec)) nil))
-              nil))
-          (if (and (fx= arch (cu/AS_ARCH_LLAMA3)) (fx= (ffi-read-i32 inf 68) 1) (fx= (ffi-read-i32 inf 52) 128009))
-            (progn (add-eos! inf v 128001) (add-eos! inf v 128008)) nil)
-          (ffi-write-f32 inf 72 eps) (ffi-write-f32 inf 76 theta)
-          (ffi-write-u64 inf 80 0) (ffi-write-u64 inf 88 0) (ffi-write-u64 inf 96 0)
-          (ffi-write-f64 inf 104 0.0) (ffi-write-f64 inf 112 0.0)
-          0))))
+      (cond
+        ((= hf 0) -4)
+        ((not (fx= (fill-inv-freq! hf theta l3 mpos 0) 0))
+         (progn (cu/c-free hf) -5))
+        (t
+         (progn
+           (cu/eng-set-u64 eng (cu/ENG_H_INVFREQ) hf)
+         (cu/eng-set-i32 eng (cu/ENG_TIE_EMBED) tie)
+         (cu/eng-set-i32 eng (cu/ENG_ROPE_L3) (if (eq l3 'none) 0 1))
+         (ffi-write-i32 inf 0 arch) (ffi-write-i32 inf 4 quant)
+         (ffi-write-i32 inf 8 h) (ffi-write-i32 inf 12 ffn)
+         (ffi-write-i32 inf 16 nl) (ffi-write-i32 inf 20 nq)
+         (ffi-write-i32 inf 24 nkv) (ffi-write-i32 inf 28 hd)
+         (ffi-write-i32 inf 32 v) (ffi-write-i32 inf 36 mpos)
+         (ffi-write-i32 inf 40 max-kv-blks) (ffi-write-i32 inf 44 0)
+         (ffi-write-i32 inf 48 (if (fx= arch (cu/AS_ARCH_QWEN3)) 1 0))
+         (ffi-write-i32 inf 52 -1) (ffi-write-i32 inf 56 -1)
+         (ffi-write-i32 inf 60 -1) (ffi-write-i32 inf 64 -1)
+         (ffi-write-i32 inf 68 0)
+         (parse-eos-map! inf v m)
+         (let ((gr (st/st-read-file (cat mdir "/generation_config.json") 1048576)))
+           (if (eq (car gr) 'ok)
+             (let ((gdec (sj/decode (cdr gr))))
+               (if (and (eq (car gdec) 'ok) (mapp (cdr gdec))) (parse-eos-map! inf v (cdr gdec)) nil))
+             nil))
+         (if (and (fx= arch (cu/AS_ARCH_LLAMA3)) (fx= (ffi-read-i32 inf 68) 1) (fx= (ffi-read-i32 inf 52) 128009))
+           (progn (add-eos! inf v 128001) (add-eos! inf v 128008)) nil)
+         (ffi-write-f32 inf 72 eps) (ffi-write-f32 inf 76 theta)
+         (ffi-write-u64 inf 80 0) (ffi-write-u64 inf 88 0) (ffi-write-u64 inf 96 0)
+         (ffi-write-f64 inf 104 0.0) (ffi-write-f64 inf 112 0.0)
+         0)))))
 
   ;; Validates the decoded config map m and commits it to eng; returns 0 or a negative fail-closed code.
   (def- config-from-map! ((eng int) (m any) (mdir str) (max-kv-blks i64) (tp-sz i64)) -> i64 !ffi
@@ -545,6 +552,51 @@
                              (quar/free-q! scr dev lm (cu/eng-sized eng (cu/ENG_DLM_HEAD))))
                            (fx+ (quar/free-q! scr dev (cu/eng-u64 eng (cu/ENG_DFINAL_NORM)) (cu/eng-sized eng (cu/ENG_DFINAL_NORM)))
                                 (quar/free-q! scr dev (cu/eng-u64 eng (cu/ENG_DINV_FREQ)) (cu/eng-sized eng (cu/ENG_DINV_FREQ))))))))
+        (cu/c-free (cu/eng-u64 eng (cu/ENG_H_INVFREQ)))
+        (cu/eng-set-u64 eng (cu/ENG_H_INVFREQ) 0)
+        (fx+ n-l n-g))))
+
+  ;; Quarantines one weight slot without issuing any CUDA API call (caller holds quar/reg-lock!).
+  (def- defer-slot! ((dev i64) (rec int) (off i64)) -> i64 !ffi
+    (quar/defer-dev-locked! dev (ffi-read-u64 rec off) (ffi-read-i64-fx rec (fx+ off (cu/LYR_SZ)))))
+
+  ;; Quarantines all 6 GPU pointers of one projection slot without calling CUDA (caller holds quar/reg-lock!).
+  (def- defer-proj-slot! ((dev i64) (rec int) (off i64)) -> i64 !ffi
+    (fx+ (defer-slot! dev rec off)
+         (fx+ (defer-slot! dev rec (fx+ off 8))
+              (fx+ (defer-slot! dev rec (fx+ off 16))
+                   (fx+ (defer-slot! dev rec (fx+ off 24))
+                        (fx+ (defer-slot! dev rec (fx+ off 32))
+                             (defer-slot! dev rec (fx+ off 40))))))))
+
+  ;; Quarantines all per-layer weight allocations [l..nl) without calling CUDA (caller holds quar/reg-lock!).
+  (def- defer-layers-loop ((dev i64) (hlyrs int) (l i64) (nl i64) (acc i64)) -> i64 !ffi
+    (if (fx>= l nl) acc
+      (let* ((rec (+ hlyrs (fx* l (cu/AS_LAYER_REC_BYTES))))
+             (n0 (fx+ (defer-slot! dev rec (cu/LYR_IN_LN))
+                      (fx+ (defer-slot! dev rec (cu/LYR_POST_LN))
+                           (fx+ (defer-slot! dev rec (cu/LYR_Q_NORM))
+                                (defer-slot! dev rec (cu/LYR_K_NORM))))))
+             (n1 (fx+ (defer-proj-slot! dev rec (cu/LYR_QKV)) (defer-proj-slot! dev rec (cu/LYR_O))))
+             (n2 (fx+ (defer-proj-slot! dev rec (cu/LYR_GATE_UP)) (defer-proj-slot! dev rec (cu/LYR_DOWN)))))
+        (defer-layers-loop dev hlyrs (fx+ l 1) nl (fx+ acc (fx+ n0 (fx+ n1 n2)))))))
+
+  ;; Pushes all global and per-layer weight allocations of eng into as_quar without any CUDA calls
+  ;; (PRECONDITION: caller holds quar/reg-lock!), and frees host arrays.
+  (def as-quarantine-layer-weights ((eng int)) -> i64 !ffi
+    (let* ((hlyrs (cu/eng-u64 eng (cu/ENG_H_LAYERS)))
+           (nl (cu/info-i32 eng 16))
+           (emb (cu/eng-u64 eng (cu/ENG_DEMBED)))
+           (lm (cu/eng-u64 eng (cu/ENG_DLM_HEAD)))
+           (dev (cu/eng-i32 eng (cu/ENG_DEV_ID)))
+           (n-l (if (and (not (= hlyrs 0)) (fx> nl 0)) (defer-layers-loop dev hlyrs 0 nl 0) 0)))
+      (cu/c-free hlyrs)
+      (cu/eng-set-u64 eng (cu/ENG_H_LAYERS) 0)
+      (let ((n-g (fx+ (quar/defer-dev-locked! dev emb (cu/eng-sized eng (cu/ENG_DEMBED)))
+                      (fx+ (if (or (= lm emb) (fx= (cu/eng-sized eng (cu/ENG_DLM_HEAD)) 0)) 0
+                             (quar/defer-dev-locked! dev lm (cu/eng-sized eng (cu/ENG_DLM_HEAD))))
+                           (fx+ (quar/defer-dev-locked! dev (cu/eng-u64 eng (cu/ENG_DFINAL_NORM)) (cu/eng-sized eng (cu/ENG_DFINAL_NORM)))
+                                (quar/defer-dev-locked! dev (cu/eng-u64 eng (cu/ENG_DINV_FREQ)) (cu/eng-sized eng (cu/ENG_DINV_FREQ))))))))
         (cu/c-free (cu/eng-u64 eng (cu/ENG_H_INVFREQ)))
         (cu/eng-set-u64 eng (cu/ENG_H_INVFREQ) 0)
         (fx+ n-l n-g)))))

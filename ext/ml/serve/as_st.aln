@@ -269,8 +269,19 @@
   ;; True iff tensor view tv has exactly the dims in want (list of i64).
   (def st-shape-eq? ((tv any) (want any)) -> bool (equal (nth 4 tv) want))
 
+  ;; True iff a BF16 u16 value (already verified |v| <= 4096.0) is exactly representable in IEEE-754 FP16.
+  (def- bf16-fp16-exact? ((b i64)) -> bool
+    (let ((mag (fxand b 32767)))
+      (if (fx= mag 0) t
+        (let ((e (fxshr mag 7))
+              (m (fxand mag 127)))
+          (cond
+            ((fx>= e 110) t)
+            ((fx< e 103) nil)
+            (t (fx= (fxand m (fx- (fxshl 1 (fx- 110 e)) 1)) 0)))))))
+
   ;; Converts n source elements of src into dst; returns 0 or -30 on an invalid AWQ scale.
-  ;; mode 1 F16->BF16, 2 F32->BF16, 3 F16->F32*, 4 BF16->F32*, 5 F32->F32* (* = scale validated).
+  ;; mode 1 F16->BF16, 2 F32->BF16, 3 F16->F32*, 4 BF16->F32* (* = scale validated: finite, |s|<=4096, FP16-exact).
   (def- conv-chunk! ((mode i64) (src int) (dst int) (i i64) (n i64)) -> i64 !ffi
     (cond
       ((fx>= i n) 0)
@@ -280,10 +291,14 @@
       ((fx= mode 2)
        (ffi-write-u16 dst (fx* i 2) (cu/f32-bits-to-bf16-bits (ffi-read-u32 src (fx* i 4))))
        (conv-chunk! mode src dst (fx+ i 1) n))
+      ((fx= mode 4)
+       (let* ((b (ffi-read-u16 src (fx* i 2)))
+              (u (fxshl b 16)))
+         (if (or (fx> (fxand u 2147483647) 1166016512) (not (bf16-fp16-exact? b))) -30
+           (progn (ffi-write-i32 dst (fx* i 4) u)
+                  (conv-chunk! mode src dst (fx+ i 1) n)))))
       (t
-       (let ((u (cond ((fx= mode 3) (cu/f16-bits-to-f32-bits (ffi-read-u16 src (fx* i 2))))
-                      ((fx= mode 4) (fxshl (ffi-read-u16 src (fx* i 2)) 16))
-                      (t (ffi-read-u32 src (fx* i 4))))))
+       (let ((u (cu/f16-bits-to-f32-bits (ffi-read-u16 src (fx* i 2)))))
          (if (fx> (fxand u 2147483647) 1166016512) -30
            (progn (ffi-write-i32 dst (fx* i 4) u)
                   (conv-chunk! mode src dst (fx+ i 1) n)))))))
@@ -342,17 +357,16 @@
         ((or (not (equal (nth 1 tv) want-dt)) (not (st-shape-eq? tv want-shape))) -2)
         (t (upload-tensor! tv d-dst 4 0 own)))))
 
-  ;; Uploads AutoAWQ scales (F16/BF16/F32, exact want-shape) widened to FP32; every scale must be finite
-  ;; with |s| <= 4096 so dequantized FP16 products stay finite.
+  ;; Uploads AutoAWQ scales (strict F16 or FP16-exact BF16, exact want-shape) widened to FP32; every scale must be finite
+  ;; with |s| <= 4096 so dequantized FP16 products stay finite. Rejects F32 scales fail-closed.
   (def st-upload-scales-f32! ((repo any) (tname str) (want-shape any) (d-dst int) (own int)) -> i64 !ffi
     (let ((tv (st-find repo tname)))
       (if (null tv) -1
         (let ((dt (nth 1 tv)))
           (cond
-            ((not (or (equal dt "BF16") (equal dt "F16") (equal dt "F32"))) -2)
+            ((not (or (equal dt "BF16") (equal dt "F16"))) -2)
             ((not (st-shape-eq? tv want-shape)) -2)
-            (t (upload-tensor! tv d-dst (if (equal dt "F32") 4 2)
-                               (cond ((equal dt "F16") 3) ((equal dt "BF16") 4) (t 5)) own)))))))
+            (t (upload-tensor! tv d-dst 2 (if (equal dt "F16") 3 4) own)))))))
 
   ;; Reads `rows` strided row slices [c0, c0+nc) from fp into contiguous staging buffer sbuf (zero full-tensor host buffer).
   (def- read-strided-rows! ((fp int) (base-off i64) (row-bytes i64) (col-off-b i64) (slice-b i64)
@@ -436,16 +450,15 @@
              (fx< c0 0) (fx<= nc 0) (fx> (fx+ c0 nc) full-c)) -2)
         (t (upload-2d-slice! tv full-c r0 nr c0 nc d-dst 4 0 own)))))
 
-  ;; Uploads 2D slice [r0..r0+nr) x [c0..c0+nc) of AutoAWQ scales [full-r, full-c] widened to validated FP32.
+  ;; Uploads 2D slice [r0..r0+nr) x [c0..c0+nc) of AutoAWQ scales [full-r, full-c] (strict F16 / FP16-exact BF16).
   (def st-upload-scales-f32-slice! ((repo any) (tname str) (full-r i64) (full-c i64)
                                     (r0 i64) (nr i64) (c0 i64) (nc i64) (d-dst int) (own int)) -> i64 !ffi
     (let ((tv (st-find repo tname)))
       (if (null tv) -1
         (let ((dt (nth 1 tv)))
           (cond
-            ((not (or (equal dt "BF16") (equal dt "F16") (equal dt "F32"))) -2)
+            ((not (or (equal dt "BF16") (equal dt "F16"))) -2)
             ((or (not (st-shape-eq? tv (list full-r full-c)))
                  (fx< r0 0) (fx<= nr 0) (fx> (fx+ r0 nr) full-r)
                  (fx< c0 0) (fx<= nc 0) (fx> (fx+ c0 nc) full-c)) -2)
-            (t (upload-2d-slice! tv full-c r0 nr c0 nc d-dst (if (equal dt "F32") 4 2)
-                                 (cond ((equal dt "F16") 3) ((equal dt "BF16") 4) (t 5)) own))))))))
+            (t (upload-2d-slice! tv full-c r0 nr c0 nc d-dst 2 (if (equal dt "F16") 3 4) own))))))))
