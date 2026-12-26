@@ -1,6 +1,7 @@
 ;;; tests/acr/win64/win64_msg_memory.aln -- Messages over one 4 KiB page must not cost memory once they are gone.
-;;; Usage: win64_msg_memory.exe -- send|refuse|kill [<done-file> <sampled-file>], with ALIEN_ACR_MAX_MBOX=4 for
-;;; refuse. The live runner limits the peak working set: one stranded page per message would add about 160 MiB. It
+;;; Usage: win64_msg_memory.exe -- send|refuse|try-refuse|kill [<done-file> <sampled-file>],
+;;; with ALIEN_ACR_MAX_MBOX=4 for the refuse modes. The live runner limits the peak working set: one stranded
+;;; page per message would add about 160 MiB for each run of 40,000. It
 ;;; passes both files, and this child creates the first when the work is over and waits for the second, so the
 ;;; runner can take its last sample while the child is still there. Portable: Linux ACR prints the same line, and
 ;;; without the files it simply runs and exits.
@@ -8,8 +9,20 @@
 (import acr_pure_helpers :only (repeat-to))
 (import acr_supervisor :as sup)
 
-;; A message that outgrows its first page while it is encoded.
+;; Hook stub that the ACR pass rewrites to rt_acr_try_send. Its body never runs in an ACR build.
+(def- __acr_rt_try_send ((p pid) (msg any)) -> bool !actors
+  (progn (send p msg) t))
+
+;; One 8 KiB string. The encoder shares a string this large by reference, so its bytes never enter the message.
 (def- big () -> str (repeat-to "message page " 8192))
+
+;; Strings i..11 of the multi-page message, each 1 KiB and unlike the rest.
+(def- pages-from ((i i64)) -> (list str)
+  (if (fx= i 12) nil (cons (repeat-to (cat "page-" (str i) " ") 1024) (pages-from (fx+ i 1)))))
+
+;; A message of over three pages with no element over 4 KiB, so nothing in it can be shared by reference. The
+;; encoder has to copy every byte in, growing the message block twice and freeing the block it outgrew each time.
+(def- paged () -> (list str) (pages-from 0))
 
 ;; Fail with label unless ok holds.
 (def- check ((label str) (ok bool)) -> bool
@@ -28,6 +41,36 @@
 (def- refuse-all ((me pid) (m str) (n i64)) -> i64 (!actors !try)
   (if (fx= n 0) 0
     (progn (check "refused" (eq (at (xa-try (lambda () (send me m))) 0) 'err)) (refuse-all me m (fx- n 1)))))
+
+;; Each of n non-raising sends must come back nil, whether the mailbox is full or the message cannot be encoded.
+(def- try-refuse-all ((me pid) (m any) (n i64)) -> i64 !actors
+  (if (fx= n 0) 0
+    (progn (check "try_send refused" (null (__acr_rt_try_send me m))) (try-refuse-all me m (fx- n 1)))))
+
+;; The mixed refusals, with a fresh backing string every time. One shared string reused 40,000 times would
+;; hide a missing reference decrement behind a single allocation, where distinct ones would strand them all.
+(def- try-refuse-mixed ((me pid) (pages (list str)) (n i64)) -> i64 !actors
+  (if (fx= n 0) 0
+    (progn (check "mixed refused" (null (__acr_rt_try_send me (cons (repeat-to (cat "mixed-" (str n) " ") 8192) pages))))
+      (try-refuse-mixed me pages (fx- n 1)))))
+
+;; The reply path of the ETS servers: it encodes before it learns the mailbox is full, so a dropped reply has to
+;; give back everything it took, and so does a message it cannot encode at all. Send and receive the multi-page
+;; message first, while there is still room for it, and try the unencodable one against an empty mailbox so that
+;; nil can only mean the encoding failed. The mixed message matters on its own: it carries a shared reference
+;; and still outgrows its block twice, so freeing it has to release the reference and the grown block together.
+(def- try-refuse ((me pid)) -> i64 !actors
+  (let* ((pages (paged)) (shared (big)) (mixed (cons shared pages)))
+    (check "multi-page accepted" (__acr_rt_try_send me pages))
+    (check "multi-page intact" (equal (cdr (recv-timeout 10000)) pages))
+    (check "mixed accepted" (__acr_rt_try_send me mixed))
+    (check "mixed intact" (equal (cdr (recv-timeout 10000)) mixed))
+    (try-refuse-all me (list 1 (lambda () 2)) 40000)
+    (check "nothing queued" (null (recv-timeout 0)))
+    (fill me 4)
+    (try-refuse-all me shared 40000)
+    (try-refuse-all me pages 40000)
+    (try-refuse-mixed me pages 40000)))
 
 ;; Keep every message queued until the kill.
 (def- victim () -> i64 !actors (recv-match ('never 0)))
@@ -72,12 +115,13 @@
 
 (def xa-cli-main () -> i64 (!io !fs !actors !try)
   (let* ((av (cli-args)) (n (length av)) (mode (list-head-or av "")) (me (self)))
-    (check "expected -- send|refuse|kill [<done-file> <sampled-file>]" (or (fx= n 1) (fx= n 3)))
+    (check "expected -- send|refuse|try-refuse|kill [<done-file> <sampled-file>]" (or (fx= n 1) (fx= n 3)))
     (cond
       ((equal mode "send") (send-all me (big) 40000))
       ((equal mode "refuse") (fill me 4) (refuse-all me (big) 40000))
+      ((equal mode "try-refuse") (try-refuse me))
       ((equal mode "kill") (kill-rounds me (big) 400))
-      (t (error "win64_msg_memory: expected -- send|refuse|kill [<done-file> <sampled-file>]")))
+      (t (error "win64_msg_memory: expected -- send|refuse|try-refuse|kill [<done-file> <sampled-file>]")))
     (if (fx= n 3) (report-done (nth 1 av) (nth 2 av)) nil)
     (print (cat "PASS win64_msg_memory: mode=" mode))
     0))

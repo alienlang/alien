@@ -1,0 +1,84 @@
+;;; tests/acr/win64/win64_try_send.aln -- Non-raising sends (rt_acr_try_send), the reply path of the ETS servers.
+;;; Run with ALIEN_ACR_MAX_MBOX=4. A full mailbox refuses a message with nil where send raises, accepted messages
+;;; arrive once and in order, and a dead receiver counts as accepted. Another actor's mailbox refuses at the
+;;; same cap, and heap messages to it after a kill are dropped rather than kept. Portable: Linux prints this too.
+
+(import acr_supervisor :as sup)
+
+;; Hook stub that the ACR pass rewrites to rt_acr_try_send. Its body never runs in an ACR build.
+(def- __acr_rt_try_send ((p pid) (msg any)) -> bool !actors
+  (progn (send p msg) t))
+
+;; Fail with label unless ok holds.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "win64_try_send FAIL: " label))))
+
+;; Message i as an immediate, a pair of immediates or a heap value. Each takes another path to the mailbox.
+(def- message ((kind i64) (i i64)) -> any
+  (cond ((fx= kind 0) i) ((fx= kind 1) (cons i 'tag)) (t (list i (cat "text-" (str i)) (vec i 2.5)))))
+
+;; Results of sending messages i..n-1 to me.
+(def- fill ((me pid) (kind i64) (i i64) (n i64) (acc (list bool))) -> (list bool) !actors
+  (if (fx= i n) (reverse acc) (fill me kind (fx+ i 1) n (cons (__acr_rt_try_send me (message kind i)) acc))))
+
+;; Everything in the mailbox, in arrival order. recv-timeout returns (ok . message).
+(def- drain ((acc (list any))) -> (list any) !actors
+  (let ((r (recv-timeout 0))) (if (null r) (reverse acc) (drain (cons (cdr r) acc)))))
+
+;; Messages lo..hi-1 of one kind.
+(def- messages ((kind i64) (i i64) (hi i64)) -> (list any)
+  (if (fx= i hi) nil (cons (message kind i) (messages kind (fx+ i 1) hi))))
+
+;; Fill this actor's own mailbox past the cap of four, drain it, and fill it again: each refusal must free its message
+;; and leave the count right.
+(def- rounds ((kind i64) (left i64)) -> bool (!actors !try)
+  (if (fx= left 0) t
+    (progn
+      (check "four accepted, two refused" (equal (fill (self) kind 0 6 nil) (list t t t t nil nil)))
+      (check "send raises on the same mailbox"
+        (eq (at (xa-try (lambda () (send (self) (message kind 9)))) 0) 'err))
+      (check "accepted messages in order" (equal (drain nil) (messages kind 0 4)))
+      (rounds kind (fx- left 1)))))
+
+;; Compute until killed. A victim waiting in recv-match would stash what arrives, and stashed messages do not
+;; count towards the cap, so only a hog keeps its mailbox exactly as the sender filled it.
+(def- hog ((n i64) (acc i64)) -> i64 !actors
+  (if (fx= n 0) acc (hog (fx- n 1) (fxxor acc (fxand (fx+ n 12345) 65535)))))
+
+;; Actor whose mailbox another actor fills.
+(def- victim () -> i64 !actors (hog 2000000000 1))
+
+;; Heap messages to a dead receiver keep counting as accepted, however many arrive after the kill.
+(def- dead-loop ((p pid) (n i64)) -> bool !actors
+  (or (fx= n 0) (progn (check "dead receiver drops heap" (__acr_rt_try_send p (message 2 n))) (dead-loop p (fx- n 1)))))
+
+;; Fill another actor's mailbox past the cap, then kill it with the messages still queued.
+(def- cross-actor () -> bool (!actors !try)
+  (let ((v (spawn victim nil)))
+    (monitor v)
+    (check "another actor refuses at the cap" (equal (fill v 2 0 6 nil) (list t t t t nil nil)))
+    (check "send raises across actors" (eq (at (xa-try (lambda () (send v (message 2 9)))) 0) 'err))
+    (sup/exit-actor v 'kill)
+    (check "victim ended"
+      (recv-match
+        ((list 'down p reason) :when (and (equal p v) (eq reason 'error)) t)
+        ((:after 10000) nil)))
+    (dead-loop v 5000)))
+
+;; Every message kind, then report to the parent.
+(def- all-kinds ((parent pid)) -> i64 (!actors !try)
+  (progn (rounds 0 50) (rounds 1 50) (rounds 2 2000) (send parent 'kinds-ok) 0))
+
+(def xa-cli-main () -> i64 (!io !actors !try)
+  (progn
+    (all-kinds (self))
+    (check "native main run" (equal (drain nil) (list 'kinds-ok)))
+    (let ((worker (spawn all-kinds (list (self)))))
+      (monitor worker)
+      ;; A failed check ends the actor, so its DOWN notice arrives in place of the report.
+      (check "actor run" (equal (recv-timeout 60000) (cons 'ok 'kinds-ok)))
+      (check "receiver ended" (not (null (recv-timeout 10000))))
+      (check "dead receiver accepts" (__acr_rt_try_send worker (message 2 1))))
+    (cross-actor)
+    (print "PASS win64_try_send: cap=ok order=ok dead=ok")
+    0))

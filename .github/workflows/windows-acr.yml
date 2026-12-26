@@ -59,6 +59,7 @@ jobs:
             tests/acr/win64/win64_msg_memory.aln
             tests/acr/win64/win64_fault_paths.aln
             tests/acr/win64/win64_subproc.aln
+            tests/acr/win64/win64_try_send.aln
             tests/acr/win64/win64_winsock_reactor.aln
             tests/acr/win64/win64_port_sharing.aln
             tests/acr/t01_basic_ping_pong.aln
@@ -68,9 +69,11 @@ jobs:
             tests/acr/t05_monitor_crash_isolation.aln
             tests/acr/t06_first_class_bclos.aln
             tests/acr/t07_multicore_mn_scale.aln
+            tests/acr/t33_acr_otp_ets_wss.aln
             tests/acr/scheduler/t09_work_stealing.aln
             tests/acr/lifecycle/t12_links_supervisor.aln
             tests/acr/scheduler/t15_acr_par_future.aln
+            tests/acr/ets/t74_acr_ets_packed.aln
             tests/acr/memory/t15_small_stack_deep_equal.aln
             tests/acr/memory/t16_guard_headroom.aln
             tests/acr/memory/t27_large_frame_stack_guard.aln

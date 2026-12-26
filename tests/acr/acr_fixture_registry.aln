@@ -320,6 +320,7 @@
           "win64_msg_memory"
           "win64_port_sharing"
           "win64_subproc"
+          "win64_try_send"
           "win64_wait_races"
           "win64_winsock_reactor"))
 

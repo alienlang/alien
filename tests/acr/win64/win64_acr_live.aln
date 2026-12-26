@@ -78,6 +78,9 @@
 (extern-c wal-shutdown "shutdown" ((s i64) (how i32)) -> i32)
 (extern-c wal-recv "recv" ((s i64) (buf c-ptr) (size i32) (flags i32)) -> i32)
 (extern-c wal-closesocket "closesocket" ((s i64)) -> i32)
+(extern-c wal-connect "connect" ((s i64) (addr c-ptr) (size i32)) -> i32)
+(extern-c wal-load "LoadLibraryA" ((name c-str)) -> i64)
+(extern-c wal-unload "FreeLibrary" ((mod i64)) -> i32)
 
 ;; One child run. In out and err, # stands for one or more digits or points, and a final * for any rest.
 ;;   mode   plain  capture output in a file
@@ -89,6 +92,9 @@
 ;;                 waits for the last sample, so memory from its final milliseconds cannot slip past the poll
 ;;          ports  like plain, but try to take the ports the child reports with SO_REUSEADDR, then let it go on and
 ;;                 count its open handles each time it asks. No later count may be well above the first
+;;          tcp    like plain, but the child pauses with a server port in a file while the runner reads the native
+;;                 TCP table for that process. A socket the reactor invalidated without closing is still there
+;;          tcp-exit  like tcp, but the runner makes the child exit in the middle of its reading. For the self-check
 ;;          cet    like plain, but under strict hardware shadow stacks or not at all
 ;;   cpu    least child CPU time as a percentage of wall time, zero for no demand. Above 100 needs two threads
 ;;          running at once.
@@ -419,16 +425,23 @@
     (if (eq r 'run) (await-stall proc deadline rd release (or open first) buf more note2)
       (vec r (bytes-concat (reverse more)) note2))))
 
+;; A sockaddr_in for 127.0.0.1 and port, written at buf.
+(def- loopback-addr ((buf int) (port i64)) -> int !ffi
+  (ffi-write-i64 buf 0 0)
+  (ffi-write-i64 buf 8 0)
+  (ffi-write-u8 buf 0 2)
+  (ffi-write-u8 buf 2 (fxshr port 8))
+  (ffi-write-u8 buf 3 (fxand port 255))
+  (ffi-write-u8 buf 4 127)
+  (ffi-write-u8 buf 7 1)
+  buf)
+
 ;; Loopback listener on an ephemeral port, in nonblocking mode. Returns the socket and its port.
 (def- peer-listen () -> (pair i64 i64) !ffi
   (let ((buf (ffi-alloc-buf 512)))
     (wal-wsa-start 514 buf)
     (let ((s (wal-socket 2 1 6)))
-      (ffi-write-i64 buf 0 0)
-      (ffi-write-i64 buf 8 0)
-      (ffi-write-u8 buf 0 2)
-      (ffi-write-u8 buf 4 127)
-      (ffi-write-u8 buf 7 1)
+      (loopback-addr buf 0)
       (ffi-write-i32 buf 16 16)
       (ffi-write-i32 buf 24 1)
       (let* ((ok (and (fx>= s 0) (fx= (wal-bind s buf 16) 0) (fx= (wal-listen s 1) 0)
@@ -742,6 +755,100 @@
         ((and (eq r 'timeout) (not released)) (vec 'timeout (child-peak proc) note))
         (t (vec r peak note))))))
 
+;; Contents of a small file a child wrote, or an empty string.
+(def- read-text-file ((path str)) -> str !ffi
+  (let ((h (with-wide path (lambda ((w int)) (wal-open w 2147483648 3 0 3 128 0)))))
+    (if (fx= h -1) "" (read-capture h))))
+
+;; Decimal number at the start of s, or 0 when it does not start with one.
+(def- leading-int ((s str) (i i64) (acc i64)) -> i64
+  (if (and (fx< i (len s)) (fx>= (byte s i) 48) (fx<= (byte s i) 57))
+    (leading-int s (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte s i) 48)))
+    acc))
+
+;; States of the table rows this process owns as a client of port, leaving out TIME_WAIT. A client that closed
+;; first leaves only that state behind and holds no socket, while one that was never closed sits in CLOSE_WAIT
+;; once the server has gone. Rows are MIB_TCPROW_OWNER_PID records, and their ports are in network order.
+(def- tcp-live-from ((buf int) (i i64) (n i64) (pid i64) (port i64) (acc (list i64))) -> (list i64) !ffi
+  (if (fx>= i n) (reverse acc)
+    (let* ((p (fx+ 4 (fx* i 24))) (state (ffi-read-i32 buf p))
+           (remote (fx+ (fx* (ffi-read-u8 buf (fx+ p 16)) 256) (ffi-read-u8 buf (fx+ p 17)))))
+      (tcp-live-from buf (fx+ i 1) n pid port
+        (if (and (fx= (ffi-read-i32 buf (fx+ p 20)) pid) (fx= remote port) (not (fx= state 11)) (not (fx= state 1)))
+          (cons state acc) acc)))))
+
+;; One reading of the native TCP table with a buffer of cap bytes. Windows answers 122 and the size it needs
+;; when the table has outgrown the buffer, so a bigger second reading is the caller's job.
+(def- tcp-live-sized ((fn i64) (pid i64) (port i64) (cap i64)) -> (tuple i64 i64 (list i64)) !ffi
+  (let* ((size (ffi-alloc-buf 8)) (_s (ffi-write-i32 size 0 cap)) (buf (ffi-alloc-buf cap))
+         (rc (call-c-fn (c-fn (c-ptr c-ptr i32 u32 u32 u32) -> u32) fn buf size 0 2 5 0))
+         (need (ffi-read-i32 size 0))
+         (states (if (fx= rc 0) (tcp-live-from buf 0 (ffi-read-i32 buf 0) pid port nil) nil)))
+    (ffi-free-buf size 8)
+    (ffi-free-buf buf cap)
+    (vec rc need states)))
+
+;; Live client states for pid and port, beside whether the table could be read at all. TCP_TABLE_OWNER_PID_ALL
+;; is class 5, which is what makes a row name its owning process rather than the whole machine.
+(def- tcp-live ((fn i64) (pid i64) (port i64)) -> (pair bool (list i64)) !ffi
+  (let* ((first (tcp-live-sized fn pid port 262144))
+         (r (if (and (fx= (at first 0) 122) (fx> (at first 1) 262144))
+                (tcp-live-sized fn pid port (fx+ (at first 1) 65536)) first)))
+    (cons (fx= (at r 0) 0) (at r 2))))
+
+;; Read the table for a child known to be there when the reading starts. leave is empty except in the self-check,
+;; where creating that file sends the child away in the middle of the reading, after anything the caller looked at
+;; first and before the table itself.
+(def- tcp-reading ((fn i64) (proc i64) (port i64) (leave str)) -> (pair bool (list i64)) !ffi
+  (if (equal leave "") nil (progn (release-child leave) (wal-wait proc 10000)))
+  (tcp-live fn (wal-pid proc) port))
+
+;; Wait for the child's client sockets to leave the native table, because the reactor invalidates its record
+;; first and closes the socket from a drain of its own. A child that ends meanwhile proves nothing, since the
+;; kernel closes what it leaked, so every reading counts only if the child outlives it. Windows closes the
+;; sockets of a dying process shortly before it signals the process, which is why the child gets 50 ms to show
+;; that it has ended.
+(def- tcp-poll-note ((fn i64) (proc i64) (deadline i64) (port i64) (leave str) (tries i64)) -> str (!io !ffi)
+  (let* ((live (tcp-reading fn proc port leave)) (state (poll-child proc 50 deadline)))
+    (cond
+      ((not (eq state 'run)) "tcp child ended while the runner read the native TCP table")
+      ((not (car live)) "the runner could not read the native TCP table")
+      ((null (cdr live)) "")
+      ((fx<= tries 0)
+       (cat "native TCP table still holds a client socket for port " (str port)
+            ": states " (format-sexp (cdr live))))
+      (t (tcp-poll-note fn proc deadline port leave (fx- tries 1))))))
+
+;; One check of the native table, with GetExtendedTcpTable loaded by name so that linking this runner needs no
+;; extra library. The library stays loaded for every reading of the check and is released after the last.
+(def- tcp-release-note ((proc i64) (deadline i64) (port i64) (leave str)) -> str (!io !ffi)
+  (let ((lib (wal-load "iphlpapi.dll")))
+    (if (fx= lib 0) "the runner could not load iphlpapi.dll"
+      (unwind-protect
+        (let ((fn (wal-export lib "GetExtendedTcpTable")))
+          (if (fx= fn 0) "the runner could not find GetExtendedTcpTable in iphlpapi.dll"
+            (tcp-poll-note fn proc deadline port leave 100)))
+        (wal-unload lib)))))
+
+;; Wait for a child that pauses at a checkpoint carrying its server port, read the native TCP table while it is
+;; still there, and only then let it continue. The release happens whatever the table said, so a leak reaches
+;; the log as itself rather than as a child that hung. The child renames its checkpoint into place, so a file that
+;; exists is complete.
+(def- await-tcp ((proc i64) (deadline i64) (done str) (sampled str) (leave str) (peak i64) (released bool) (note str))
+  -> (tuple sym i64 str) (!io !ffi)
+  (if (and (not released) (exists-p done))
+    (let* ((port (leading-int (read-text-file done) 0 0))
+           (found (if (fx> port 0) (tcp-release-note proc deadline port leave)
+                      "tcp child checkpoint did not carry a server port"))
+           (refused (release-child sampled)))
+      (if (not (equal refused "")) (vec 'broken peak refused)
+        (await-tcp proc deadline done sampled leave peak t found)))
+    (let* ((now (child-peak proc)) (most (if (fx> now peak) now peak)) (r (poll-child proc 10 deadline)))
+      (cond
+        ((eq r 'run) (await-tcp proc deadline done sampled leave most released note))
+        ((and (eq r 'exit) (not released)) (vec 'exit most "tcp child ended without its checkpoint"))
+        (t (vec r most note))))))
+
 ;; Kill what is still running, saying what TerminateProcess and the wait after it answered. A child that exited on
 ;; its own in the gap after the last poll, one the system would not kill and one that is still marked as running
 ;; look alike in a bare timeout, and the exit status alone cannot tell them apart.
@@ -763,13 +870,16 @@
 (def- not-run ((why str)) -> LiveRun
   (make-LiveRun 'unstarted 0 "" "" 0 0 "unknown" why 0 "" ""))
 
-;; Wait for a child that writes to a file and has no peer: memory and port cases get their handshake, the rest a poll.
+;; Wait for a child that writes to a file and has no peer: memory, port and tcp cases get their handshake, the rest a poll.
 (def- await-file ((proc i64) (deadline i64) (dir str) (mode sym)) -> (tuple sym i64 str) (!io !ffi)
   (cond
     ((eq mode 'mem)
      (await-mem proc deadline (cat dir "/memory-done.txt") (cat dir "/memory-sampled.txt") 0 nil ""))
     ((eq mode 'ports)
      (await-ports proc deadline (cat dir "/ports.txt") (cat dir "/ports-tried.txt")))
+    ((or (eq mode 'tcp) (eq mode 'tcp-exit))
+     (let ((sampled (cat dir "/tcp-sampled.txt")))
+       (await-tcp proc deadline (cat dir "/tcp-checkpoint.txt") sampled (if (eq mode 'tcp) "" sampled) 0 nil "")))
     (t (let ((r (await-peak proc deadline 0))) (vec (car r) (cdr r) "")))))
 
 ;; Run a child whose output goes to a file. In peer mode extra holds the raw listener.
@@ -1126,6 +1236,7 @@
          (memory (lambda ((mode str) (env (list (pair str str)))) -> LiveCase
                    (make-LiveCase (cat "msg-memory/" mode) "win64_msg_memory.exe" (list mode "@memory-done" "@memory-sampled") env 120000 0
                      (cat "PASS win64_msg_memory: mode=" mode "\n") "" 'mem 0)))
+         (sends "win64_try_send.exe") (sends-ok "PASS win64_try_send: cap=ok order=ok dead=ok\n") (mbox4 (cons "ALIEN_ACR_MAX_MBOX" "4"))
          (abi-ok "PASS win64_fiber_abi: actors=16 rounds=12 depth=400 values=8 cleanup=ok crash=ok\n")
          (one-dirty (cons (cons "ALIEN_ACR_DIRTY_WORKERS" "1") (sched 1 0 0 0))) (nil-ok "PASS win64_dirty_cancel: mode=nil\n")
          (files-ok "PASS win64_dirty_cancel: mode=files bodies=5 writers=24 reopens=5000 closures=ok errors=ok\n")
@@ -1159,8 +1270,12 @@
       (make-LiveCase "wait-races/print-big-w4" waits '("print-big") (sched 4 0 0 0) 60000 0
         "PASS win64_wait_races: mode=print-big lines=60\n" "" 'print-big 0)
       (memory "send" (sched 2 0 64 0))
-      (memory "refuse" (cons (cons "ALIEN_ACR_MAX_MBOX" "4") (sched 2 0 64 0)))
+      (memory "refuse" (cons mbox4 (sched 2 0 64 0)))
+      (memory "try-refuse" (cons mbox4 (sched 2 0 64 0)))
       (memory "kill" (sched 4 0 64 0))
+      (plain "try-send/w1" sends nil (cons mbox4 (sched 1 0 0 0)) 60000 sends-ok)
+      (plain "try-send/w2-budget1" sends nil (cons mbox4 (sched 2 1 64 0)) 60000 sends-ok)
+      (plain "try-send/w8" sends nil (cons mbox4 (sched 8 0 64 0)) 60000 sends-ok)
       (plain "dirty/files-w1" dirty '("files" "@dir" "@links") (sched 1 0 0 0) 90000 files-ok)
       (plain "dirty/files-w4-budget1" dirty '("files" "@dir" "@links") (sched 4 1 64 0) 90000 files-ok)
       (plain "stock/files" "win64_fs_parity.exe" '("files" "@dir" "@links") (sched 0 0 0 0) 90000 "ok empty directory\n*")
@@ -1215,7 +1330,9 @@
   (let ((steal "PASS t09_work_stealing: actors=8 chunks=12 iters=15000000 checksum=134220144 ping_rounds=50 ping_max_us=# serial_est_ms=# elapsed_ms=# speedup_x=#\n")
         (scale "PASS t07_multicore_mn_scale: ring_hops=5000 live_barrier=2000 churn=2000 elapsed_ms=#\n")
         (par (cat "t15: futures-main ok\nt15: futures-in-actor ok\nt15: par-let ok\nt15: pmap-pfold ok\nt15: errors ok\n"
-                  "t15: map-cache-park-gc ok\nPASS t15_acr_par_future: futures=ok par_let=ok pmap_pfold=ok errors=ok\n")))
+                  "t15: map-cache-park-gc ok\nPASS t15_acr_par_future: futures=ok par_let=ok pmap_pfold=ok errors=ok\n"))
+        (otp "PASS t33_acr_otp_ets_wss: gen_srv=1000 dyn_sup=6 task_pool=32 pub_sub=10 ets_ops=1600 wss_checks=13 total_ms=#\n")
+        (packed "PASS t74_acr_ets_packed: str_fuzz=2500 i64_fuzz=3000 wheel_oracle=4000 conc=1600 regressions=10 checks=6\n"))
     (list
       (plain "t01/w2-budget1" "t01_basic_ping_pong.exe" nil (sched 2 1 64 0) 60000
         "PASS t01_basic_ping_pong: nil=ok payloads=8 rounds=20 capture=ok\n")
@@ -1237,6 +1354,10 @@
         "PASS t12_links_supervisor: trap_exit=ok unlink=ok cascade_kill=ok one_for_one=ok one_for_all=ok rest_for_one=ok sliding_window=ok\n")
       (plain "t15-par/w2" "t15_acr_par_future.exe" nil (sched 2 0 0 0) 60000 par)
       (plain "t15-par/w8-budget1" "t15_acr_par_future.exe" nil (sched 8 1 64 0) 60000 par)
+      (make-LiveCase "t33/w2" "t33_acr_otp_ets_wss.exe" '("@tcp-checkpoint" "@tcp-sampled") (sched 2 0 0 0) 120000 0 otp "" 'tcp 0)
+      (make-LiveCase "t33/w8" "t33_acr_otp_ets_wss.exe" '("@tcp-checkpoint" "@tcp-sampled") (sched 8 0 64 0) 120000 0 otp "" 'tcp 0)
+      (plain "t74/w2" "t74_acr_ets_packed.exe" nil (sched 2 0 0 0) 120000 packed)
+      (plain "t74/w8" "t74_acr_ets_packed.exe" nil (sched 8 0 64 0) 120000 packed)
       (plain "t15-stack/w2" "t15_small_stack_deep_equal.exe" nil (cons (cons "ALIEN_ACR_STACK_KB" "64") (sched 2 0 0 0)) 60000
         "PASS t15_small_stack_deep_equal: shallow=ok deep_list=error deep_vec=error deep_key=error sibling=ok\n")
       (plain "t16/w2" "t16_guard_headroom.exe" nil (sched 2 0 0 0) 60000
@@ -1281,8 +1402,6 @@
     "fault injection for dirty pool growth failure, saturated metadata lane and late completion after a detach"
     "idle CPU and per-process handle baselines"
     "t44 linear sends: the suite runs the Linux compiler through sys-exec"
-    "t33 ETS/WSS suite: Windows ACR does not cover all TLS and WebSocket paths"
-    "t74 packed ETS suite: rt_acr_try_send is not supported on Windows ACR"
     "t76 lifecycle suite: it depends on Unix-only runtime test hooks"))
 
 ;;; Runner -------------------------------------------------------------------------------------------------
@@ -1318,6 +1437,8 @@
                 ((equal a "@memory-sampled") (cat dir "/memory-sampled.txt"))
                 ((equal a "@ports") (cat dir "/ports.txt"))
                 ((equal a "@ports-tried") (cat dir "/ports-tried.txt"))
+                ((equal a "@tcp-checkpoint") (cat dir "/tcp-checkpoint.txt"))
+                ((equal a "@tcp-sampled") (cat dir "/tcp-sampled.txt"))
                 (t a))
           acc)))))
 
@@ -1634,6 +1755,40 @@
         (lambda ((any PortTry))
           (if (and (publish-ports ports go held (PortTry-port any)) (ask-counts ports go (PortTry-port held) leak 1)) 0 9))))))
 
+;; Accept the one client of a nonblocking listener, waiting for it to arrive.
+(def- accept-poll ((ls i64) (n i64)) -> i64 !ffi
+  (let ((c (wal-accept ls 0 0)))
+    (cond ((fx>= c 0) c) ((fx= n 0) -1) (t (wal-sleep 5) (accept-poll ls (fx- n 1))))))
+
+;; Publish port as a tcp checkpoint: write it beside path, then rename it into place. The pause falls between
+;; the first digit and the rest, where a reader of an unfinished file would take a wrong port for a whole one.
+(def- publish-port ((path str) (port i64) (pause i64)) -> bool (!fs !ffi)
+  (let* ((tmp (cat path ".tmp")) (h (capture-file tmp)) (text (str port)) (n (len text)) (buf (ffi-alloc-buf 64)) (got (ffi-ptr-add buf 32)))
+    (ffi-write-bytes buf n text)
+    (wal-write h buf 1 got 0)
+    (wal-sleep pause)
+    (wal-write h (ffi-ptr-add buf 1) (fx- n 1) got 0)
+    (ffi-free-buf buf 64)
+    (wal-close h)
+    (sys-rename tmp path)))
+
+;; A loopback client whose server has gone, held at the checkpoint of a tcp case. Keeping the client open is
+;; what a reactor that invalidates its record without closing the socket leaves behind, and the native table
+;; has to say so; closing it, as clean does, is the same child behaving itself. Slow leaks too, and takes its time
+;; to write the checkpoint.
+(def- tcp-child ((rest (list str)) (kind sym)) -> i64 (!io !fs !ffi)
+  (let* ((lp (peer-listen)) (ls (car lp)) (port (cdr lp)) (buf (ffi-alloc-buf 64)) (c (wal-socket 2 1 6))
+         (connected (fx= (wal-connect c (loopback-addr buf port) 16) 0)) (a (if connected (accept-poll ls 2000) -1)))
+    (ffi-free-buf buf 64)
+    (if (or (not connected) (fx< a 0)) 8
+      (progn
+        (wal-closesocket a)
+        (if (eq kind 'clean) (wal-closesocket c) nil)
+        (let* ((published (publish-port (nth 0 rest) port (if (eq kind 'slow) 500 0)))
+               (done (wait-file (nth 1 rest) 4000)))
+          (wal-closesocket ls)
+          (if (and published done) (progn (print "child tcp") 0) 8))))))
+
 ;; Bodies of the self-check children, which run this same executable.
 (def- self-child ((kind str) (rest (list str))) -> i64 (!io !fs !try !ffi)
   (cond
@@ -1658,6 +1813,9 @@
     ((equal kind "loopback-ports") (print "child ports") (offer-ports (nth 0 rest) (nth 1 rest) nil))
     ((equal kind "closed-sockets") (print "child ports") (offer-counts (nth 0 rest) (nth 1 rest) nil))
     ((equal kind "leaked-sockets") (print "child ports") (offer-counts (nth 0 rest) (nth 1 rest) t))
+    ((equal kind "tcp-clean") (tcp-child rest 'clean))
+    ((equal kind "tcp-leak") (tcp-child rest 'leak))
+    ((equal kind "tcp-slow") (tcp-child rest 'slow))
     ((equal kind "args") (print (cat "child args " (string-join rest "|"))) 0)
     ((equal kind "code") (print "child code") 7)
     ((equal kind "err") (print "child err") (print-err "diagnostic") 0)
@@ -1854,10 +2012,26 @@
       "child ports\n" 'ports 0) "")
     (self-case exe root 30 (mk "sockets left open after a refused bind" '("leaked-sockets" "@ports" "@ports-tried")
       20000 "child ports\n" 'ports 0) "child kept # more handles open at handle count 4")
+    (self-case exe root 31 (mk "tcp checkpoint" '("tcp-clean" "@tcp-checkpoint" "@tcp-sampled") 20000
+      "child tcp\n" 'tcp 0) "")
+    ;; This child never closes its client, so the native table keeps it in CLOSE_WAIT at the checkpoint.
+    (self-case exe root 32 (mk "tcp socket leaked" '("tcp-leak" "@tcp-checkpoint" "@tcp-sampled") 20000
+      "child tcp\n" 'tcp 0) "native TCP table still holds a client socket for port #: states *")
+    (self-case exe root 33 (mk "tcp without checkpoint" '("ok") 20000 "child ok # 3\n" 'tcp 0)
+      "tcp child ended without its checkpoint")
+    ;; The same leak behind a checkpoint that takes half a second to write. A runner that read it early would look
+    ;; for the wrong port, find nothing and pass.
+    (self-case exe root 34 (mk "tcp delayed checkpoint" '("tcp-slow" "@tcp-checkpoint" "@tcp-sampled") 20000
+      "child tcp\n" 'tcp 0) "native TCP table still holds a client socket for port #: states *")
+    ;; This one leaks too, but the runner lets it go in the middle of the reading, so it is alive just before the
+    ;; table is read and gone from it. Its exit status and output are fine, and only a check made after the reading
+    ;; can tell that the empty table is no released socket.
+    (self-case exe root 35 (mk "tcp exit during the reading" '("tcp-leak" "@tcp-checkpoint" "@tcp-sampled") 20000
+      "child tcp\n" 'tcp-exit 0) "tcp child ended while the runner read the native TCP table")
     (self-pure)
     (self-ports)
-    (print "[PASS] runner self-check (31 children)")
-    31))
+    (print "[PASS] runner self-check (36 children)")
+    36))
 
 ;; Read the options after the stage directory. Unknown ones fail instead of silently running a different selection.
 (def- parse-options ((av (list str)) (only str) (need-cet bool) (need-takeover bool)) -> LiveOpts
