@@ -1324,10 +1324,9 @@
   16)(veq(vload(vec i8 16)cur 0)tv))(e1(vec i8 16)(veq(vload(vec i8 16)cur 16)tv)))($x12(vred min(vor e0 e1)
   )($x9(at(-(ptr->i64 cur)(ptr->i64 sp))m0(vmask e0))($x14(!= m0 0)(fix-word(shl(+ at(ctz m0))3)))(ret(
   fix-word(shl($x40 at 16(ctz(vmask e1)))3))))))(set! cur(ptr+ cur 32))($x24 k 1))($x9(pos(-(ptr->i64 cur)(
-  ptr->i64 sp)))(if(<=(+ pos 16)slen)(let((e(vec i8 16)(veq(vload(vec i8 16)cur 0)tv)))($x14(!=(vred min e)0
-  )(fix-word(shl(+ pos(ctz(vmask e)))3)))($x23 pos 16)))(if(< pos slen)(let*((last i64(- slen 16))(hm ptr(
-  i64->ptr(val->i64(data\"rt_d_simd_hmask\"))))(m i64(and(vmask(veq(vload(vec i8 16)sp last)tv))(load i64 hm
-  (shl(- pos last)3)))))($x14(!= m 0)(fix-word(shl(+ last(ctz m))3)))))(ret(i64->val -8)))))(portable(ret(
+  ptr->i64 sp)))(while(< pos slen)(let*((last i64(select(<=(+ pos 16)slen)pos(- slen 16)))(e(vec i8 16)(veq(
+  vload(vec i8 16)sp last)tv)))($x12(vred min e)($x9(m(shr(vmask e)(- pos last)))($x14(!= m 0)(fix-word(shl(
+  + pos(ctz m))3))))))($x23 pos 16))(ret(i64->val -8)))))(portable(ret(
   i64->val -8)))))")))
 
 ;; Builds the 4-splat whitespace classifier expression `(vor (vor (veq v k0) (veq v k1)) (vor (veq v k2) (veq v k3)))`.

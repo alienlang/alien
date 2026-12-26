@@ -1645,7 +1645,7 @@
          (otel-p (xa-cli-otel-p)) (otel-sym (xa-lrt-otel-abi-sym otel-p)) (drop-otel (xa-lrt-otel-abi-sym (not otel-p)))
          (has-from (pairp rt-from-paths)) (req-syms (if has-from (xa-lrt-scan-undef-rt-syms rt-from-paths td (map) nil) nil))
          (_abi-chk (if has-from (xa-lrt-check-a64-abi-match req-syms td otel-sym) t))
-         (td1 (xa-air-rt-target-with-otel td otel-p))
+         (td1 (xa-air-rt-target-with-opts td otel-p (eq o2-mode 'size)))
          (u-refs0 (if has-from req-syms (xa-lrt-full-lib-rt-roots (xa-air-rt-with-otel-forms (xa-air-rt-full-merged-forms-for-lazy td1) otel-p) drop-otel nil)))
          (bclo-refs0 (if has-from (xa-lrt-bclo-keys-from-syms req-syms bclo-tbl nil) (xa-air-rt-bclo-keys-for bclo-tbl otel-p)))
          (bclo-flbls (xa-be-a64-collect-bclo-flbls bclo-refs0 bclo-tbl nil))

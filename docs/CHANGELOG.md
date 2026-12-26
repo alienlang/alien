@@ -6,6 +6,17 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Closed AArch64 NEON runtime parity across 10 reachable byte/string/JSON/HTML/HAMT/FFI helpers (`rt_w1d_u8_sum_lanes`,
+  `rt_w1x_eq_bytes_avx_val`, `rt_b_u8_vec_eq_range`, `rt_w1d_eq_bytes_raw`, `rt_b_bytes_find_json_special`,
+  `rt_b_bytes_find_byte_in`, `rt_w1x_find_byte_sse`, `rt_w1x_html_special_sse`, `rt_ffi_scan_copy_json_str`,
+  `rt_ffi_scan_copy_json_str_long`) with `"aarch64-os"` `-Os` impl-chain gating, delivering 1.55x Grace / 1.44x M4 Pro
+  speedups on `u8-vec-sum`, 1.23x Grace / 1.51x M4 Pro on `u8-vec-eq-range`, -23.4% `hot.aln json` JSON special-scan
+  instructions, 2.05x fewer instructions on 1 KiB `ffi-scan-copy-json-str`, and 2.03x fewer instructions on 1 KiB HAMT
+  key equality (`rt_w1d_eq_bytes_raw`) while keeping short/bounded scans frameless (`<=` baseline instructions) and zero
+  `-Os` / guarded binary size regression (`-64 B` `mini_os_a64`, `+0 B` `app_dbm_native_a64`, `-432 B` / `-60 B`
+  `.text` `app_media_full_a64`, `-60 B` `.text` `--lib -Os --emit-lib-rt`, `-60 B` `.text` / `-256 B` `.rodata` `hot.aln -Os` object,
+  `+0 B` `deltablue_os_a64` / `bounce_os_a64`) with byte-identical x86-64/Wasm32 output.
+
 - Added [`--error-format=json`](cli-and-tooling.md) backed by pure
   [`lib/devtools_mods/diag_json.aln`](../lib/devtools_mods/diag_json.aln) for structured RFC 8259 UTF-8
   compiler/CLI diagnostics, isolated process-group deadline reaping in

@@ -20,9 +20,113 @@
 (def- check-closure ((f (fn (str i64 i64 i64) i64)) (s str)) -> bool
   (fx= (funcall f s 2 (len s) 97) 3))
 
+;; Build a deterministic ASCII string of length n with bytes in [65..90].
+(def- mk-ascii ((n i64) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb)
+    (mk-ascii n (fx+ i 1) (strbuf-push-byte! sb (fx+ 65 (fxmod i 26))))))
+
+;; Populate a u8-vec of length n with byte values (i * 7 + 3) mod 256.
+(def- fill-u8 ((v !u8-vec) (i i64) (n i64)) -> !u8-vec
+  (if (fx>= i n) v (fill-u8 (u8-vec-set v i (fxand (fx+ (fx* i 7) 3) 255)) (fx+ i 1) n)))
+
+;; Reference scalar sum for fill-u8 of length n.
+(def- ref-u8-sum ((i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (ref-u8-sum (fx+ i 1) n (fx+ acc (fxand (fx+ (fx* i 7) 3) 255)))))
+
+;; Verify bytes-find-byte, bytes-find-byte-in, and u8-vec-find across 0..66B (including 8..31B misses and hits).
+(def- check-find-boundaries ((n i64)) -> bool
+  (if (fx> n 66) t
+    (let* ((s (mk-ascii n 0 (strbuf-new n)))
+           (v (u8-vec-copy-str (u8-vec-make n 0) 0 s))
+           (miss-ok (and (fx= (bytes-find-byte s 0 33) -1)
+                         (fx= (bytes-find-byte-in s 0 n 33) -1)
+                         (fx= (u8-vec-find v 33 0) -1)))
+           (hit-ok (if (fx= n 0) t
+                     (let* ((last (fx- n 1))
+                            (s2 (cat (sub s 0 last) "!"))
+                            (v2 (u8-vec-set (u8-vec-copy-str (u8-vec-make n 0) 0 s) last 33)))
+                       (and (fx= (bytes-find-byte s2 0 33) last)
+                            (fx= (bytes-find-byte-in s2 0 n 33) last)
+                            (fx= (u8-vec-find v2 33 0) last))))))
+      (and miss-ok hit-ok (check-find-boundaries (fx+ n 1))))))
+
+;; Verify equal, slice-eq (direct rt_w1d_eq_bytes_raw), HAMT lookup/delete, and u8-vec-eq-range across 0..145B.
+(def- check-eq-and-sum ((n i64)) -> bool
+  (if (fx> n 145) t
+    (let* ((s1 (mk-ascii n 0 (strbuf-new n)))
+           (s2 (mk-ascii n 0 (strbuf-new n)))
+           (sl1 (slice s1 0 n))
+           (sl2 (slice s2 0 n))
+           (m (put (make-map) s1 n))
+           (v1 (fill-u8 (u8-vec-make n 0) 0 n))
+           (v2 (fill-u8 (u8-vec-make n 0) 0 n))
+           (eq-ok (and (equal s1 s2)
+                       (slice-eq sl1 sl2)
+                       (has m s2)
+                       (fx= (get m s2) n)
+                       (not (has (del m s2) s1))
+                       (u8-vec-eq-range v1 0 v2 0 n)
+                       (fx= (u8-vec-sum v1) (ref-u8-sum 0 n 0))))
+           (neq-ok (if (fx= n 0) t
+                     (let* ((mid (fx/ n 2))
+                            (last (fx- n 1))
+                            (sb0 (cat "!" (sub s1 1 n)))
+                            (sbm (cat (sub s1 0 mid) "!" (sub s1 (fx+ mid 1) n)))
+                            (sbl (cat (sub s1 0 last) "!"))
+                            (vb0 (u8-vec-set (fill-u8 (u8-vec-make n 0) 0 n) 0 (fxxor (at v1 0) 1)))
+                            (vbm (u8-vec-set (fill-u8 (u8-vec-make n 0) 0 n) mid (fxxor (at v1 mid) 1)))
+                            (vbl (u8-vec-set (fill-u8 (u8-vec-make n 0) 0 n) last (fxxor (at v1 last) 1))))
+                       (and (not (equal s1 sb0)) (not (equal s1 sbm)) (not (equal s1 sbl))
+                            (not (slice-eq sl1 (slice sb0 0 n)))
+                            (not (slice-eq sl1 (slice sbm 0 n)))
+                            (not (slice-eq sl1 (slice sbl 0 n)))
+                            (not (has m sb0)) (not (has m sbm)) (not (has m sbl))
+                            (not (u8-vec-eq-range v1 0 vb0 0 n))
+                            (not (u8-vec-eq-range v1 0 vbm 0 n))
+                            (not (u8-vec-eq-range v1 0 vbl 0 n)))))))
+      (and eq-ok neq-ok (check-eq-and-sum (fx+ n 1))))))
+
+;; Verify bytes-find-json-special across the 16B and 128B dispatch boundaries and bytes-find-html-special across 0..136B.
+(def- check-json-html-boundaries ((n i64)) -> bool
+  (if (fx> n 136) t
+    (let* ((s (mk-ascii n 0 (strbuf-new n)))
+           (miss-ok (and (fx= (bytes-find-json-special s 0 n) n)
+                         (fx= (bytes-find-html-special s 0) -1)))
+           (hit-ok (if (fx= n 0) t
+                     (let* ((last (fx- n 1))
+                            (sj (cat (sub s 0 last) "\""))
+                            (sh (cat (sub s 0 last) "<")))
+                       (and (fx= (bytes-find-json-special sj 0 n) last)
+                            (fx= (bytes-find-json-special sj 0 last) last)
+                            (fx= (bytes-find-html-special sh 0) last))))))
+      (and miss-ok hit-ok (check-json-html-boundaries (fx+ n 1))))))
+
+;; Verify every interior bounded window width 1..15 inside a 256B backing string (hits & misses stay scalar and exact).
+(def- check-short-window-width ((long256 str) (with-q str) (w i64)) -> bool
+  (if (fx> w 15) t
+    (let* ((lo (fx- 121 w))
+           (hi 121))
+      (and (fx= (bytes-find-byte-in long256 lo hi 33) -1)
+           (fx= (bytes-find-byte-in with-q lo hi 34) 120)
+           (fx= (bytes-find-byte-in with-q (fx- 120 w) 120 34) -1)
+           (fx= (bytes-find-json-special long256 lo hi) hi)
+           (fx= (bytes-find-json-special with-q lo hi) 120)
+           (fx= (bytes-find-json-special with-q (fx- 120 w) 120) 120)
+           (check-short-window-width long256 with-q (fx+ w 1))))))
+
+;; Verify short bounded windows (widths 1..15) inside a 256B backing string.
+(def- check-short-window-in-long () -> bool
+  (let* ((long256 (mk-ascii 256 0 (strbuf-new 256)))
+         (with-q (cat (sub long256 0 120) "\"" (sub long256 121 256))))
+    (check-short-window-width long256 with-q 1)))
+
 ;; Pin the clamping, JSON whitespace classification, and zero-copy exact comparison semantics.
 (def main () -> str
   (if (and (check-bytes "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" 0 0)
+           (check-find-boundaries 0)
+           (check-eq-and-sum 0)
+           (check-json-html-boundaries 0)
+           (check-short-window-in-long)
            (fx= (bytes-find-byte-in "abca" -10 300 97) 0)
            (fx= (bytes-find-byte-in "abca" 1 3 97) -1)
            (fx= (bytes-find-byte-in "abca" 3 4 -159) 3)

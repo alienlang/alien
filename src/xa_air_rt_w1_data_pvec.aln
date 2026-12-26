@@ -1256,7 +1256,8 @@
 (def- xa-air-rt-w1d-pvec-p11b ()
   '(
     ;; Exact sum of n bytes at p returning a tagged fixnum val: on x86-64, 64B AVX-512BW vpsadbw (256B/iter) or 32B
-    ;; AVX2 vpsadbw (64B/iter), falling through to 32B/iter 64-bit SWAR + word/byte tail (and pure SWAR on other targets).
+    ;; AVX2 vpsadbw (64B/iter); on AArch64, 16B NEON vsad (64B/iter + 16B tail); falling through to 32B/iter 64-bit
+    ;; SWAR + word/byte tail (and pure SWAR on other targets).
     (parse-s "rt_w1d_u8_sum_lanes" ((p i64) (n i64)) (val) (attrs noguard)
       "(routine \"rt_w1d_u8_sum_lanes\" ((p i64) (n i64)) -> (val) (attrs noguard) (let
       ((c ptr (i64->ptr p)) (tot i64 0))
@@ -1289,6 +1290,17 @@
               (if (>= n 32) (progn (set! a0 (vadd a0 (vsad (vload (vec i8 32) c 0) vz))) (set! c (ptr+ c 32)) (set! n (- n 32))))
               (let* ((s4 (vec i64 4) (vadd a0 a1)) (s2 (vec i64 2) (vadd (vget (vec i64 2) s4 0) (vget (vec i64 2) s4 1))))
                 (vzeroupper) (set! tot (+ (vget i64 s2 0) (vget i64 s2 1)))))))
+        (aarch64-os (progn))
+        (aarch64
+          (if (>= n 16)
+            (let* ((vz (vec i8 16) (vzero (vec i8 16))) (a0 (vec i64 2) (vzero (vec i64 2))) (a1 (vec i64 2) (vzero (vec i64 2))))
+              (while (>= n 64)
+                (set! a0 (vadd a0 (vsad (vload (vec i8 16) c 0) vz))) (set! a1 (vadd a1 (vsad (vload (vec i8 16) c 16) vz)))
+                (set! a0 (vadd a0 (vsad (vload (vec i8 16) c 32) vz))) (set! a1 (vadd a1 (vsad (vload (vec i8 16) c 48) vz)))
+                (set! c (ptr+ c 64)) (set! n (- n 64)))
+              (while (>= n 16)
+                (set! a0 (vadd a0 (vsad (vload (vec i8 16) c 0) vz))) (set! c (ptr+ c 16)) (set! n (- n 16)))
+              (set! tot (vred add (vadd a0 a1))))))
         (portable (progn)))
       (let ((m0f i64 (or 71777214294589695 (and n 0))) (nq i64 (shr n 5))) (while (> nq 0)
       (let ((blk i64 (if (u< nq 64) nq 64)) (ln0 i64 0) (ln1 i64 0)) (set! nq (- nq blk)) (while (> blk 0)

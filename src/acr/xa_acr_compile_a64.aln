@@ -948,7 +948,7 @@
                   (u-refs1 (xa-acr-drop-stash-refs (xa-air-rt-shake-scan-mod-fns opt-fns u-refs0) nil))
                   (asm-refs (xa-acr-rt-stock-asm-refs))
                   (otel-p (xa-cmod-otel-p cmod0b))
-                  (rt-tgt (xa-air-rt-target-with-otel "aarch64" otel-p))
+                  (rt-tgt (xa-air-rt-target-with-opts "aarch64" otel-p (xa-cmod-opt-size-p cmod0b)))
                   (u-refs (if (null asm-refs) u-refs1 (xa-append-fast asm-refs u-refs1)))
                   (cli-main-p (xa-air-m4b-main-export-p cmod0c))
                   (extra-roots (xa-acr-a64-rt-extra-roots cmod0c u-refs bclo-refs2 bclo-flbls cli-main-p otel-p))
@@ -1173,7 +1173,7 @@
          (data-map (nth 3 s1))
          (lmod0 (nth 4 s1))
          (otel-p (xa-cmod-otel-p cmod0b))
-         (td1 (xa-air-rt-target-with-otel td1 otel-p))
+         (td1 (xa-air-rt-target-with-opts td1 otel-p (xa-cmod-opt-size-p cmod0b)))
          (uses-jit-p (nth 5 s1))
          (bclo-refs0 (nth 6 s1)))
     (if uses-jit-p
