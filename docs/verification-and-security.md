@@ -807,13 +807,13 @@ a pin. Other changes to the layout of a Lean model may.
 ### Complete Lean 4 Verification Inventory
 
 Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`),
-**454** Lean 4 proof files prove **17,320 public / 24,594 total deduplicated theorems** with
+**456** Lean 4 proof files prove **17,392 public / 24,764 total deduplicated theorems** with
 **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in
 [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private
 helpers).
 
 `make check-lean-extraction` runs the fast zero-Lean parallel extraction-drift gate
-([`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln), `~5-10 s` across 153
+([`bench/verify/check-lean-extraction.aln`](../bench/verify/check-lean-extraction.aln), `~5-10 s` across 160
 deterministic checks covering 100% of `alien-lean`, `os_*_extract`, `os_whole_audit`, `audio_rt`,
 `mvc-privacy`, browser, and Web W7/W8 targets plus all `check*extraction.aln` scripts with fail-closed
 `--check-manifest` auditing, transitive `.aln` import closure, and `< 0.2 s` targeted `--trusted-mode`
@@ -831,7 +831,7 @@ the approved recovery process.
 `make verify` runs the core suites and live compiler gates together with:
 - **Runtime, TV, ML, MoE, crypto, MVC, Zstd, Checked Codec Emitter, f32 Math, SwissTable, Checked
   Wire/DNS/WebSocket/ASN.1/QUIC/TLS
-  1.3/HTTP/2/CBOR/Protobuf/MessagePack/JWT/HTTP/1.1/URI/PEM/X.509/COSE/Multipart/SSHv2/ELF64/PE32+COFF/Mach-O/PCAP+PCAPNG/NetPkt/RTP+RTCP/PNG/Tar/Zip/Gzip+Zlib/XAOA/GIF/WAV/BMP/WebP/Zstd/LZ4/FLAC/JPEG/Bzip2/XZ/Brotli/TTF/Snappy/SQLite3/Ogg/MP4/TIFF/Parquet/EBML/RESP/PostgreSQL/MQTT/Arrow IPC/PDF
+  1.3/HTTP/2/CBOR/Protobuf/MessagePack/JWT/HTTP/1.1/URI/PEM/X.509/COSE/Multipart/SSHv2/ELF64/PE32+COFF/Mach-O/PCAP+PCAPNG/NetPkt/RTP+RTCP/PNG/Tar/Zip/Gzip+Zlib/XAOA/GIF/WAV/BMP/WebP/Zstd/LZ4/FLAC/JPEG/Bzip2/XZ/Brotli/TTF/Snappy/SQLite3/Ogg/MP4/TIFF/Parquet/EBML/RESP/MySQL/PostgreSQL/MQTT/Arrow IPC/PDF
   Codecs & TV x86-64 / Validators:** `make verify-acr`, `make verify-tv`, `make verify-ml`,
   `make verify-moe`, `make verify-crypto`, `make verify-mvc`, `make verify-zstd`, `make verify-codec`,
   `make verify-f32-math`, `make verify-swiss-map`, `make verify-wire-checked`, `make verify-dns-checked`,
@@ -849,7 +849,7 @@ the approved recovery process.
   `make verify-pe-checked`, `make verify-snappy-checked`, `make verify-macho-checked`,
   `make verify-sqlite-checked`, `make verify-ogg-checked`, `make verify-mp4-checked`,
   `make verify-pcap-checked`, `make verify-net-pkt-checked`, `make verify-rtp-rtcp-checked`,
-  `make verify-brotli-checked`, `make verify-tiff-checked`, `make verify-mqtt-checked`, `make verify-parquet-checked`, `make verify-ebml-checked`, `make verify-resp-checked`, `make verify-arrow-ipc-checked`, `make verify-pgwire-checked`, `make verify-pdf-checked`, `make verify-tv-x86`, `make verify-tv-validators`
+  `make verify-brotli-checked`, `make verify-tiff-checked`, `make verify-mqtt-checked`, `make verify-parquet-checked`, `make verify-ebml-checked`, `make verify-resp-checked`, `make verify-mysql-checked`, `make verify-arrow-ipc-checked`, `make verify-pgwire-checked`, `make verify-pdf-checked`, `make verify-tv-x86`, `make verify-tv-validators`
 - **Parallel domain batch (`make verify-domains`):** `verify-web-core`, `verify-wave6`, `verify-wave7`, `verify-wave75`, `verify-wave8`, `verify-db`, `verify-db-mobile`, `verify-media`, `verify-dw`, `verify-playground`, `verify-browser`, `verify-touch`, `verify-contracts`
 - **OS, Typed Alien-S, interlock, audio, games, mobile ML, diffusion, OpenTelemetry, AlienTrain-GPU,
   AlienVLM, AlienDW-GPU & Typed Extraction Support/Pilots:** `make verify-os`, `make verify-os-extract`,
@@ -4089,6 +4089,83 @@ the approved recovery process.
     fixnum apart from legacy nulls. `resp-encode-int` takes `int` to cover the full signed 64-bit range.
     Encoders return an empty vector on invalid input or if the wire image exceeds the vector size limit.
 
+<a id="mysql-and-mariadb-packets"></a>
+
+- **Checked MySQL and MariaDB packets (`bench/verify/mysql_checked/`):**
+  - **Directory / Files:** [`bench/verify/mysql_checked/`](../bench/verify/mysql_checked/) (`MysqlCheckedExtracted`, `MysqlCheckedProof`)
+  - **Files:** 2
+  - **Public Theorems:** 72
+  - **Total Theorems:** 170
+  - **Make Target / Notes:** `make verify-mysql-checked MYSQL_MUTANT_JOBS=1` verifies 83 typed roots from
+    [`lib/checked_mods/mysql_checked.aln`](../lib/checked_mods/mysql_checked.aln) with Lean 4.36.0. The proofs concern the typed
+    definitions, not machine code.
+  - **Production guarantees:** the 61 public / 159 total theorems of
+    [`MysqlCheckedProof.lean`](../bench/verify/mysql_checked/MysqlCheckedProof.lean), where 41 public theorems
+    quantify over their inputs and 20 fix exact boundary records. Each holds under its stated hypotheses.
+    - `framing_exact`, `framing_mapped` and `chunks_quota_zero` give the layout of every accepted chunk run: each
+      header length, each sequence id modulo 256, both budgets, packet-budget precedence over truncation, and an
+      input octet behind every logical payload octet.
+    - `validate_sound` derives the record of any valid slice from whole-message commits with exact error-flags
+      context on failure, and `prefix_rollback` shows that a failure changes only the status and its context.
+      `validate_bounds` bounds every counter and shows that success consumes the whole slice.
+    - `lenenc_sound`, `decode_sound` and `lenenc_round_trip` cover the range `0` to `2^60 - 1`, the NULL and ERR
+      lead octets and the shortest form in strict mode.
+    - `utf8_scalar` and `utf8_width_iff` prove bidirectional RFC 3629 UTF-8 width soundness and completeness across
+      every valid lead-byte range (`0x00..0x7F`, `0xC2..0xDF`, `0xE0..0xEF`, `0xF0..0xF4`).
+    - `command_sound`, `ok_sound`, `err_sound`, `reply_sound` and `handshake_sound` state what an accepted
+      payload must contain, including the `7 <= n < 16777215` upper bound on `0xFE` OK packets under
+      `CLIENT_DEPRECATE_EOF`, `COM_STMT_EXECUTE` flags `{0, 1, 2, 4, 8, 9, 10, 12}`, and strict zero reserved
+      `auth_len` / fixed 13-byte scramble when `CLIENT_PLUGIN_AUTH` is clear. They do not say that every other
+      payload is rejected with a particular code.
+    - The `*_image` theorems specify the whole output of every encoder, including the octets around the frame
+      and the unchanged output on refusal. The `*_round_trip` theorems show that the validator commits each
+      encoded frame exactly. Strict acceptance of a query or error message assumes that its text is UTF-8.
+  - **Generated helpers:** the 11 theorems of `MysqlCheckedExtracted.lean` are not functional guarantees.
+    8 `mysql_checked_*_spec` theorems only restate that the fuel of a recursive definition is nonnegative.
+    3 `*_aval_bridge` theorems equate the boxed and typed forms of `between`, `valid?` and `fits?`.
+  - **Mutation gate:** the [runner](../bench/verify/mysql_checked/test-mysql-mutants.aln) checks 372 production
+    edits, with at least one pinned to each of the 61 companion theorems. Every edit must fail at run time, fail
+    the proof of its pinned theorem inside that theorem's own source lines, and admit a kernel proof that the
+    pinned statement is false on the mutant, quantifiers included. The lemmas used by the pinned proof must
+    still check, so a cascade never counts. Per edit, only the functions named by the isolated proof and their
+    callees are extracted again. Two edits weaken the limit on 64-bit integers and stop at the runtime's checked
+    61-bit range error instead of an assertion. The unmodified full proof must pass first. Fuzzing covers
+    500,000 generated streams, checked against an independent model, and 10,000 raw slices.
+  - **Usage:** Import `mysql_checked` as `q`. Pass `(q/mysql-meta-new)` once, then reuse the returned record in
+    `(q/mysql-validate-into b off end flags max-chunk max-packets max-payload m)`. `max-chunk` is `16777215` on
+    the wire; smaller values only make chunk runs cheap to test. Slots 0 through 7 hold status, packets, relative
+    octets consumed, first tag, last sequence id, largest payload, messages and error flags. Tag and
+    sequence id are `-1` before the first message. An empty slice succeeds. A failed message contributes nothing.
+    Error flag 1 means that more input may complete the message, 2 that it spans several packets and 4 that
+    a prefix was committed. Resume at `off + consumed`.
+  - **Flags:** 1 server to client, 2 `CLIENT_PROTOCOL_41`, 4 strict, 8 allow `HandshakeV10`, 16
+    `CLIENT_DEPRECATE_EOF`. Embedded `NUL` (`0x00`) is rejected in both strict and non-strict modes on
+    `COM_QUERY`, `COM_INIT_DB`, `COM_STMT_PREPARE` and `ERR` text; non-strict relaxes RFC 3629 UTF-8 validation
+    to arbitrary non-NUL octets, not raw NUL bytes. Strict mode requires shortest integers, a zero greeting
+    filler, a zero reserved `auth_len` byte when `CLIENT_PLUGIN_AUTH` is clear, printable ASCII version and
+    plugin names, a nonempty `COM_QUERY`, and RFC 3629 UTF-8 in SQL text, schema names and error messages. Leave
+    strict off for other non-UTF-8 connection character sets (still NUL-free), for non-UTF-8 binary literals
+    without embedded NUL, and for MariaDB servers that announce extended capabilities in the filler.
+  - **Sequence ids:** Each command starts at 0. A greeting must open the slice at 0, and the next server message
+    is 1 or 2. Any other server message continues the previous id or starts another response at 1. Server-slice
+    sequence restart assumes single-chunk client requests (reply restarts at seq 1; replies to multi-chunk
+    requests starting at seq >= 2 validate in a fresh slice with explicit starting seq). The first message of a
+    server slice may resume at any id. Requests and responses are not matched with each other.
+  - **Scope:** `COM_QUIT`, `COM_INIT_DB`, `COM_QUERY`, `COM_PING`, `COM_STMT_PREPARE`, `COM_STMT_EXECUTE`,
+    `COM_STMT_CLOSE`, `COM_RESET_CONNECTION`, OK, ERR, EOF and `HandshakeV10`, following the
+    [MySQL client/server protocol](https://dev.mysql.com/doc/dev/mysql-server/latest/PAGE_PROTOCOL.html). Other tags
+    are rejected, including authentication replies, result-set rows and `LOCAL INFILE`. `CLIENT_QUERY_ATTRIBUTES`
+    (`COM_QUERY` `<param_count><param_set_count>` prefix) and MariaDB progress packets (`ERR` code `65535`) are
+    explicitly out of scope. TLS and compressed packets must be unwrapped first. Bound parameters and the octets
+    after the fixed OK fields are not interpreted.
+  - **Encoders:** Each `-into` encoder takes the output, a position and the fields, returns the output, and leaves it
+    unchanged on refusal. The matching size function gives the frame size, or `-1` for fields it refuses.
+    `mysql-encode-lenenc`, `mysql-encode-packet` and `mysql-encode-com-query` return a fresh vector, empty on refusal.
+    Integers from `2^60` are outside the codec. Payloads of 16,777,215 octets or more need several packets and are refused.
+  - **Status:** `0` success, `-1` arguments (including flags outside 0..31 or short metadata), `-2` incomplete
+    message, `-3` sequence id, `-4` packet budget, `-5` payload budget or chunk length, `-6` unsupported tag,
+    `-7` length or layout, `-8` length-encoded integer, `-9` policy, `-10` text or reserved octets.
+
 - **Checked RFC 8794 EBML v1 & Matroska/WebM Anti-CVE Framing Codec & Canonical Single-Track Encoder (`bench/verify/ebml_checked/`):**
   - **Directory / Files:** [`bench/verify/ebml_checked/`](../bench/verify/ebml_checked/) (`EbmlCheckedExtracted`, `EbmlCheckedProof`)
   - **Files:** 2
@@ -4347,9 +4424,9 @@ the approved recovery process.
     `mul_div_go_spec` V-06 termination-measure non-negativity).
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **454**
-  - **Public Theorems:** **17,320**
-  - **Total Theorems:** **24,594**
+  - **Files:** **456**
+  - **Public Theorems:** **17,392**
+  - **Total Theorems:** **24,764**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**
