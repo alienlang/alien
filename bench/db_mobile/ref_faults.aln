@@ -1,0 +1,55 @@
+;;; bench/db_mobile/ref_faults.aln -- Fault test of the SQLite reference drivers, linked by ref_build.aln into a
+;;; second copy of each driver only, between the driver and SQLite and the clock (ld --wrap).
+;;;
+;;; REF_FAULT names one call and REF_FAULT_AT counts the calls of it to let pass first. An open or a prepare then
+;;; succeeds without writing the caller's slot, which the driver must treat as a failure rather than as the handle
+;;; of an earlier call, while an exec or a clock read simply fails. A faulty
+;;; finalize still destroys the statement first, because otherwise closing the database would fail later and hide a
+;;; driver that ignored the finalize error. Only that one call, because a later failure
+;;; would hide that the driver accepted it.
+
+(extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+(extern-c c-setenv "setenv" ((name c-str) (value c-str) (overwrite i32)) -> i32)
+(extern-c c-calloc "calloc" ((n u64) (size u64)) -> c-ptr)
+(extern-c real-open "__real_sqlite3_open" ((name c-ptr) (out-sq c-ptr)) -> i32)
+(extern-c real-open2 "__real_sqlite3_open_v2" ((name c-ptr) (out-sq c-ptr) (flags i32) (vfs c-ptr)) -> i32)
+(extern-c real-prepare "__real_sqlite3_prepare_v2"
+          ((sq c-ptr) (sql c-ptr) (n i32) (out-st c-ptr) (tail c-ptr)) -> i32)
+(extern-c real-exec "__real_sqlite3_exec" ((sq c-ptr) (sql c-ptr) (cb c-ptr) (arg c-ptr) (err c-ptr)) -> i32)
+(extern-c real-finalize "__real_sqlite3_finalize" ((stmt c-ptr)) -> i32)
+(extern-c real-clock "__real_clock_gettime" ((clk i32) (ts c-ptr)) -> i32)
+
+(def- env ((name str)) -> str !ffi (or (ffi-read-cstr (c-getenv name) 64) ""))
+
+;; True once, for the call of name that REF_FAULT_AT counts down to.
+(def- fault-p ((name str)) -> bool !ffi
+  (if (not (equal (env "REF_FAULT") name))
+    nil
+    (let ((left (env "REF_FAULT_AT")))
+      (c-setenv "REF_FAULT_AT"
+        (cond
+          ((equal left "0") "done")
+          ((equal left "done") left)
+          (t (str (- (int left) 1))))
+        1)
+      (equal left "0"))))
+
+;; Where a call must write its handle: at slot, or into a block that nobody reads if this call is the faulty one.
+(def- slot-at ((name str) (slot int)) -> int !ffi (if (fault-p name) (c-calloc 1 8) slot))
+
+(def open ((name int) (slot int)) -> i64 !ffi (real-open name (slot-at "open" slot)))
+(def open2 ((name int) (slot int) (flags i64) (vfs int)) -> i64 !ffi (real-open2 name (slot-at "open2" slot) flags vfs))
+(def prepare ((db int) (sql int) (n i64) (slot int) (tail int)) -> i64 !ffi
+  (real-prepare db sql n (slot-at "prepare" slot) tail))
+(def exec ((db int) (sql int) (cb int) (arg int) (err int)) -> i64 !ffi
+  (if (fault-p "exec") 1 (real-exec db sql cb arg err)))
+(def finalize ((stmt int)) -> i64 !ffi
+  (let ((bad (fault-p "finalize")) (rc (real-finalize stmt))) (if bad 10 rc)))
+(def clock ((clk i64) (ts int)) -> i64 !ffi (if (fault-p "clock") -1 (real-clock clk ts)))
+
+(export-c "ref_fault_sqlite3_open" open ((name c-ptr) (out-sq c-ptr)) -> i32)
+(export-c "ref_fault_sqlite3_open_v2" open2 ((name c-ptr) (out-sq c-ptr) (flags i32) (vfs c-ptr)) -> i32)
+(export-c "ref_fault_sqlite3_prepare_v2" prepare ((sq c-ptr) (sql c-ptr) (n i32) (out-st c-ptr) (tail c-ptr)) -> i32)
+(export-c "ref_fault_sqlite3_exec" exec ((sq c-ptr) (sql c-ptr) (cb c-ptr) (arg c-ptr) (err c-ptr)) -> i32)
+(export-c "ref_fault_clock_gettime" clock ((clk i32) (ts c-ptr)) -> i32)
+(export-c "ref_fault_sqlite3_finalize" finalize ((stmt c-ptr)) -> i32)

@@ -15,6 +15,7 @@
 (import db.vector :as dv)
 (import db_mobile.vector :as vc)
 (import db_mobile.vector_seg :as vs)
+(import ref_build :only (build-ref json-keys-p check-ref-host ref-strfromd-p))
 
 ;; Declare CLI options for the W7 vector benchmark.
 (def- w7-options ()
@@ -435,43 +436,57 @@
       nil
       (fx= (at (sh/exec-cmd (list cc pc "-lsqlite3" "-o" pb) "") 0) 0))))
 
-;; Build & run matched -O3 -march=native C11 + SQLite3 BLOB reference baseline and verify exact top-10 oracle parity.
+;; The members of the reference report, in order, as the C program printed them.
+(def- ref-keys () -> (list str)
+  (list "n_vectors" "dim" "metric" "ranking_key" "reopen_page_cache" "n_queries" "sqlite_insert_ms"
+        "sqlite_reopen_load_ms" "query_p50_ms" "query_p99_ms" "query_qps" "top10_hash" "vmhwm_kb"))
+
+;; Top ten hashes of the default scale, recorded from the C program. Both sides generate the corpus, so agreeing
+;; with each other would not show a fault that reached both. "" where no scale is recorded.
+(def- recorded-hashes ((n i64) (nq i64)) -> str
+  (if (and (fx= n 10000) (fx= nq 50)) "772c60865687696c 9c6a5024abf145d3" ""))
+
+;; Build and run the matched -O3 -march=native C11 and SQLite BLOB reference, whose scan and loops are the baseline
+;; and whose driver is Alien, and verify exact top ten oracle parity. Building it checks the driver against the C
+;; headers, the recorded corpus and a set of faulty SQLite and clock calls first.
 (def- run-sqlite-c11-ref ((n i64) (nq i64) (oh128 str) (oh384 str)) -> str (!io !fs !fs-ro !exec !try)
   (let* ((script (sh/getenv "ALIEN_SCRIPT_PATH"))
          (root (or (if (null script) nil (find-w7-root (sh/dirname script))) (find-w7-root (sh/cwd))))
          (cc (or (sh/sys-which "gcc") (sh/sys-which "cc"))))
     (cond
-      ((or (null root) (null cc))
-       (progn (print-err "[SKIP] sqlite3_c11_exact: cc or bench_w7_sqlite_ref.c not found") "null"))
+      ((or (null root) (null cc) (not (sh/file-p (sh/path-join root "build/alien"))))
+       (progn (print-err "[SKIP] sqlite3_c11_exact: cc, build/alien or bench_w7_sqlite_ref.c not found") "null"))
       (t
        (sh/with-temp-dir "dbm-w7-ref"
          (lambda (wd) -> str
-           (if (not (probe-sqlite3-dev cc wd))
-             (progn (print-err "[SKIP] sqlite3_c11_exact: libsqlite3-dev not found") "null")
-             (let* ((bin (sh/path-join wd "bench_w7_sqlite_ref"))
-                    (src (sh/path-join root "bench/db_mobile/bench_w7_sqlite_ref.c"))
-                    (cr (sh/exec-cmd (list cc "-std=c11" "-O3" "-march=native" "-Wall" "-Wextra" "-Werror"
-                                           src "-lsqlite3" "-lm" "-o" bin) "")))
-               (if (not (fx= (at cr 0) 0))
-                 (error (cat "bench_w7_sqlite_ref compile failed:\n" (at cr 2)))
-                 (let* ((r128 (sh/exec-cmd (list bin (sh/path-join wd "ref128.db") (str n) "128" (str nq)) ""))
-                        (r384 (if (fx= (at r128 0) 0)
-                                (sh/exec-cmd (list bin (sh/path-join wd "ref384.db") (str n) "384" (str nq)) "")
-                                r128)))
-                   (if (not (fx= (at r384 0) 0))
-                     (error (cat "bench_w7_sqlite_ref failed: " (at r384 2)))
-                     (let* ((j128 (s/trim (at r128 1)))
-                            (j384 (s/trim (at r384 1)))
-                            (h128 (json-str-field j128 "top10_hash"))
-                            (h384 (json-str-field j384 "top10_hash")))
-                       (if (or (not (equal h128 oh128)) (not (equal h384 oh384)))
-                         (error (cat "W7 PARITY MISMATCH: sqlite3_c11_exact hash (" h128 ", " h384
-                                     ") != Alien oracle (" oh128 ", " oh384 ")"))
-                         (cat "{\"compiler_flags\":\"-std=c11 -O3 -march=native\","
-                              "\"comparison_note\":\"exact brute-force scan in C11/f64 vs Alien exact brute-force (and Alien HNSW ANN separately)\","
-                              "\"parity_ok\":true,"
-                              "\"dim_128\":" j128 ","
-                              "\"dim_384\":" j384 "}"))))))))))))))
+           (if (or (not (probe-sqlite3-dev cc wd)) (not (ref-strfromd-p cc)))
+             (progn (print-err "[SKIP] sqlite3_c11_exact: cc cannot link libsqlite3 or strfromd") "null")
+             (let* ((bin (build-ref root (sh/path-join root "build/alien") wd cc "w7"))
+                    (r128 (sh/exec-cmd (list bin (sh/path-join wd "ref128.db") (str n) "128" (str nq)) ""))
+                    (r384 (if (fx= (at r128 0) 0)
+                            (sh/exec-cmd (list bin (sh/path-join wd "ref384.db") (str n) "384" (str nq)) "")
+                            r128)))
+               (if (not (fx= (at r384 0) 0))
+                 (error (cat "bench_w7_sqlite_ref failed: " (at r384 2)))
+                 (let* ((j128 (s/trim (at r128 1)))
+                        (j384 (s/trim (at r384 1)))
+                        (h128 (json-str-field j128 "top10_hash"))
+                        (h384 (json-str-field j384 "top10_hash"))
+                        (recorded (recorded-hashes n nq)))
+                   (cond
+                     ((not (and (json-keys-p j128 (ref-keys)) (json-keys-p j384 (ref-keys))))
+                      (error (cat "the W7 reference report changed shape: " j128 " " j384)))
+                     ((and (not (equal recorded "")) (not (equal (cat h128 " " h384) recorded)))
+                      (error (cat "W7 RECORDED HASH MISMATCH: got " h128 " " h384 ", recorded " recorded)))
+                     ((or (not (equal h128 oh128)) (not (equal h384 oh384)))
+                      (error (cat "W7 PARITY MISMATCH: sqlite3_c11_exact hash (" h128 ", " h384
+                                  ") != Alien oracle (" oh128 ", " oh384 ")")))
+                     (t
+                      (cat "{\"compiler_flags\":\"-std=c11 -O3 -march=native\","
+                           "\"comparison_note\":\"exact brute-force scan in C11/f64 vs Alien exact brute-force (and Alien HNSW ANN separately)\","
+                           "\"parity_ok\":true,"
+                           "\"dim_128\":" j128 ","
+                           "\"dim_384\":" j384 "}")))))))))))))
 
 ;; Preflight requested scale `n` against the decoder slab limit for dim=384 (`padded_rw(384) = 392`).
 (def- w7-max-scale-for-384 () -> i64 (fx/ 16777216 392))
@@ -493,6 +508,7 @@
           ((or (fx< n 10) (fx> n (w7-max-scale-for-384)))
            (progn (print-err (cat "bench_w7_vector: --scale must be in [10, " (str (w7-max-scale-for-384)) "] for dim=384")) 2))
           (t
+           (check-ref-host)
            (let* ((p128 (run-one-dim n 128 nq))
                   (p384 (run-one-dim n 384 nq))
                   (ref-json (run-sqlite-c11-ref n nq (cdr p128) (cdr p384)))

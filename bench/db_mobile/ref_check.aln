@@ -1,0 +1,84 @@
+;;; bench/db_mobile/ref_check.aln -- Checks of ref_host.aln that both SQLite reference check programs run: C's rules
+;;; for a numeric argument, percentiles over shuffled samples, and the numbers that reach the JSON.
+
+(module ref_check
+  (import ref_host :as h)
+  (export check-host)
+
+  ;; Arguments as strtoull and strtol read them, with the answer written as text and nil for a rejection. Blanks
+  ;; before a number, a sign, overflow, trailing text and a wrapped negative are all here, because the drivers can
+  ;; only be as strict as this is.
+  (def- cases () -> (list (pair str str))
+    (list (cons "u:" "nil") (cons "u: " "nil") (cons "u:+" "nil") (cons "u:5" "5") (cons "u: 5" "5")
+          (cons "u:+5" "5") (cons "u:007" "7") (cons "u:\t\n42" "42") (cons "u:5 " "nil") (cons "u:5x" "nil")
+          (cons "u:0x10" "nil") (cons "u:-1" "18446744073709551615") (cons "u: -0" "0")
+          (cons "u:18446744073709551615" "18446744073709551615") (cons "u:18446744073709551616" "nil")
+          (cons "u:99999999999999999999999" "nil") (cons "s:-5" "-5") (cons "s:  -0" "0") (cons "s:+42" "42")
+          (cons "s:9223372036854775807" "9223372036854775807") (cons "s:9223372036854775808" "nil")
+          (cons "s:-9223372036854775808" "-9223372036854775808") (cons "s:-9223372036854775809" "nil")
+          (cons "s:12a" "nil") (cons "s:" "nil")))
+
+  (def- check-cases ((xs (list (pair str str)))) -> bool (!io !ffi)
+    (if (null xs)
+      t
+      (let* ((text (car (car xs))) (v (h/parse-c-int (sub text 2 (len text)) (fx= (char-code-at text 0) 117))))
+        (h/check (equal (if (null v) "nil" (str v)) (cdr (car xs))) (cat "numeric argument " text))
+        (check-cases (cdr xs)))))
+
+  ;; n copies of a digit, for an argument far longer than any number C accepts.
+  (def- digits-text ((n i64) (sb !strbuf)) -> str
+    (if (fx<= n 0) (strbuf-to-str sb) (digits-text (fx- n 1) (strbuf-push-byte! sb 57))))
+
+  ;; Write the samples 1..n microseconds in the order 1, 38, 75, 12 and so on, so nothing here can pass by leaving
+  ;; them as they arrived.
+  (def- shuffled ((p int) (i i64) (n i64)) -> bool !ffi
+    (if (fx= i n)
+      t
+      (progn (ffi-write-i64 p (fx* 8 i) (fx* 1000 (fx+ 1 (fxmod (fx* 37 i) n)))) (shuffled p (fx+ i 1) n))))
+
+  ;; Whether the samples are now 1..n microseconds in order.
+  (def- in-order-p ((p int) (i i64) (n i64)) -> bool !ffi
+    (or (fx= i n) (and (fx= (ffi-read-i64 p (fx* 8 i)) (fx* 1000 (fx+ i 1))) (in-order-p p (fx+ i 1) n))))
+
+  ;; Whether a percentile over these samples is accepted at all.
+  (def- reports-p ((p int) (n i64)) -> bool (!ffi !try)
+    (eq (at (xa-try (lambda () -> f64 (h/pct-us p n 0.50))) 0) 'ok))
+
+  ;; Percentiles need the sort, their two index rules differ, an empty series is zero, and a sample that no loop
+  ;; wrote must end the run rather than report a negative latency.
+  (def- check-percentiles () -> bool (!io !ffi !try)
+    (let ((p (h/latencies 101)))
+      (h/check (not (reports-p p 100)) "latencies that were not stored")
+      (shuffled p 0 100)
+      (h/check (and (f64= (h/pct-us p 100 0.50) 50.0) (f64= (h/pct-us p 100 0.99) 99.0)) "microsecond percentiles")
+      ;; A hundred samples is where an index off by one sample shows, in either rule.
+      (h/check (and (fx= (h/pct-ns p 100 50) 50000) (fx= (h/pct-ns p 100 99) 99000)) "nanosecond percentiles")
+      (h/check (in-order-p p 0 100) "sort of shuffled samples")
+      (ffi-write-i64 p (fx* 8 57) -1)
+      (h/check (not (reports-p p 100)) "a latency that was not stored")
+      (shuffled p 0 101)
+      ;; A second size, where both index rules land one sample from the end rather than on it.
+      (h/check (and (f64= (h/pct-us p 101 0.99) 100.0) (fx= (h/pct-ns p 101 99) 100000)
+                    (f64= (h/pct-us p 101 0.50) 51.0) (fx= (h/pct-ns p 101 50) 51000))
+               "percentile indices")
+      (h/check (and (f64= (h/pct-us p 0 0.50) 0.0) (fx= (h/pct-ns p 0 50) 0)) "an empty series")
+      (h/free-mem p)))
+
+  ;; Run every shared check.
+  (def check-host () -> bool (!io !fs !ffi !try)
+    (check-cases (cases))
+    (h/check (and (null (h/parse-c-int (digits-text 120000 (strbuf-new 120000)) t))
+                  (null (h/parse-c-int (digits-text 120000 (strbuf-new 120000)) nil))
+                  (equal (str (h/parse-c-int "00000000000000000000042" t)) "42"))
+             "an argument with a hundred thousand digits")
+    (check-percentiles)
+    (h/check (equal (cat (h/fmt-f64 "%.2f" 0.125) " " (h/fmt-f64 "%.2f" 2.675) " " (h/fmt-f64 "%.3f" 0.9996)
+                         " " (h/fmt-f64 "%.3f" 1234567.25) " " (h/fmt-f64 "%.2f" 0.0))
+                    "0.12 2.67 1.000 1234567.250 0.00")
+             "JSON numbers")
+    (let ((p (h/mem (h/sample-bytes))))
+      (ffi-write-u64 p 0 14695981039346656037)
+      (h/check (equal (h/hash-hex p) "cbf29ce484222325") "hash digits")
+      (h/check (fx> (h/vmhwm-kb p) 0) "peak memory")
+      (h/check (equal (h/digest-hex "") "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855") "digest")
+      (h/free-mem p))))

@@ -139,7 +139,12 @@ Three parity-verified harnesses measure AlienDB Mobile against SQLite `3.34.1` W
   - With the cache evicted, open plus the first query leads both SQLite3 arms. The total trails SQLite3 with a 512 MiB mapping (`5.813 ms` vs `4.683 ms`, Active WIP).
   - The first durable commit after reopening also trails (`2.853 ms` vs `1.266 ms`, Active WIP).
 
-Reproduce all benchmarks and refresh the SVG charts end-to-end with:
+Reproduce all benchmarks and refresh the SVG charts end-to-end with the commands below. The search, bulk load and
+open harness and the W7 SQLite reference now run on **Linux on x86-64 with glibc 2.25 or later** only, because their
+Alien drivers emit that target and format numbers through `strfromd`. The build says so before compiling anything
+when the host doesn't qualify. The committed search and W7 results above still come from the earlier C drivers, so a
+refresh isn't directly interchangeable with them: document generation inside the bulk-load timer is a little cheaper
+in wall time now, and the compact query records also use much less memory when a run asks for very many queries.
 
 ```bash
 ./build/alien-run --lib-dir lib bench/db_mobile/size_report.aln --out-json bench/db_mobile/results_sizes.json

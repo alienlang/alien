@@ -3,10 +3,15 @@
 ;;; Compiles both engines at -O2 using argument vectors (zero shell interpolation), verifies matching
 ;;; aggregate parity hashes on identical deterministic Zipf corpora (10,000 and 100,000 records),
 ;;; and writes bench/db_mobile/results.json.
+;;;
+;;; --quick runs one small scale and writes no results, and --out-json <path> writes them elsewhere. Building the
+;;; SQLite side checks its driver against the C headers, the recorded corpus and a set of faulty SQLite and clock
+;;; calls first, and every scale must also match the hashes recorded from the C driver.
 
 (import sh :as sh)
 (import str :as s)
 (import dbm_bench_kit :only (must-exec-argv))
+(import ref_build :only (build-ref json-keys-p check-ref-host ref-strfromd-p))
 
 ;; Extract a JSON string value for key `"key":"val"` from a compact single-line JSON object.
 (def- json-str-field ((line str) (key str)) -> str
@@ -18,7 +23,32 @@
              (e0 (string-find line "\"" s0)))
         (if (fx< e0 0) "" (sub line s0 e0))))))
 
-;; Run one matched scale (n-docs, n-queries) and verify non-empty equal match_hash and srank_hash parity.
+;; Extract a JSON integer value as text, or "" where the member is not there.
+(def- json-int-field ((line str) (key str)) -> str
+  (let* ((pat (cat "\"" key "\":")) (idx (string-find line pat 0)))
+    (if (fx< idx 0) "" (digits-at line (fx+ idx (len pat)) (strbuf-new 24)))))
+(def- digits-at ((line str) (i i64) (sb !strbuf)) -> str
+  (if (and (fx< i (len line)) (fx>= (char-code-at line i) 48) (fx<= (char-code-at line i) 57))
+    (digits-at line (fx+ i 1) (strbuf-push-byte! sb (char-code-at line i)))
+    (strbuf-to-str sb)))
+
+;; The members of the SQLite reports, in order, as the C driver printed them.
+(def- sqlite-keys () -> (list str)
+  (list "engine" "version" "n_docs" "n_keystrokes" "w1_bulk_load_ms" "w2_match_12_p50_us" "w2_match_12_p99_us"
+        "w2_match_3p_p50_us" "w2_match_3p_p99_us" "w2_srank_12_p50_us" "w2_srank_12_p99_us" "w2_bm25_p50_us"
+        "w2_bm25_p99_us" "w3_pk_read_us" "w3_range50_us" "w3_batch1k_upd_ms" "match_hash" "srank_hash" "pk_acc"
+        "vmhwm_kb"))
+
+;; Match hash, static-rank hash, point and range accumulator and keystrokes of a scale, recorded from the C driver.
+;; Both engines generate the corpus, so agreeing with each other would not show a fault that reached both.
+(def- recorded ((n-docs i64) (n-queries i64)) -> str
+  (cond
+    ((and (fx= n-docs 2000) (fx= n-queries 20)) "510986034391971981 740502932547367805 4793615894260 160")
+    ((and (fx= n-docs 10000) (fx= n-queries 200)) "336894652706431684 470032258259738686 4792760167344 1600")
+    ((and (fx= n-docs 100000) (fx= n-queries 1000)) "589111362385543272 55133053022937382 4734050253038 8000")
+    (t "")))
+
+;; Run one matched scale and verify the report shape, the recorded hashes and parity between the engines.
 (def- run-scale ((tmp str) (n-docs i64) (n-queries i64)) -> str (!exec !io)
   (let* ((sq-bin (sh/path-join tmp "sqlite_fts5_bench"))
          (al-bin (sh/path-join tmp "alien_dbm_bench"))
@@ -29,63 +59,90 @@
          (mh-sq (json-str-field sq-out "match_hash"))
          (mh-al (json-str-field al-out "match_hash"))
          (sh-sq (json-str-field sq-out "srank_hash"))
-         (sh-al (json-str-field al-out "srank_hash")))
-    (if (or (equal mh-sq "") (equal mh-sq "0") (equal sh-sq "") (equal sh-sq "0")
-            (not (equal mh-sq mh-al)) (not (equal sh-sq sh-al)))
-      (error (cat "PARITY MISMATCH at n=" (str n-docs)
-                  ": sqlite match=" mh-sq " srank=" sh-sq
-                  " vs alien match=" mh-al " srank=" sh-al))
-      (let ()
-        (print (cat "[PASS] scale n=" (str n-docs) " (" (str (fx* n-queries 8))
-                    " keystrokes): matching parity hashes match_hash=" mh-al " srank_hash=" sh-al))
-        (cat "{\"n_docs\":" (str n-docs) ",\"n_keystrokes\":" (str (fx* n-queries 8))
-             ",\"parity_ok\":true,\"sqlite\":" sq-out ",\"sqlite_reopen\":" sq-re
-             ",\"alien\":" al-out "}")))))
+         (sh-al (json-str-field al-out "srank_hash"))
+         (got (cat mh-sq " " sh-sq " " (json-int-field sq-out "pk_acc") " "
+                   (json-int-field sq-out "n_keystrokes"))))
+    (cond
+      ((not (and (json-keys-p sq-out (sqlite-keys)) (json-keys-p sq-re (list "w5_cold_open_ms" "vmhwm_kb"))))
+       (error (cat "the SQLite report changed shape at n=" (str n-docs) ": " sq-out " " sq-re)))
+      ((not (equal got (recorded n-docs n-queries)))
+       (error (cat "RECORDED HASH MISMATCH at n=" (str n-docs) ": got " got ", recorded "
+                   (recorded n-docs n-queries))))
+      ((or (equal mh-sq "") (equal mh-sq "0") (equal sh-sq "") (equal sh-sq "0")
+           (not (equal mh-sq mh-al)) (not (equal sh-sq sh-al)))
+       (error (cat "PARITY MISMATCH at n=" (str n-docs)
+                   ": sqlite match=" mh-sq " srank=" sh-sq
+                   " vs alien match=" mh-al " srank=" sh-al)))
+      (t
+       (print (cat "[PASS] scale n=" (str n-docs) " (" (str (fx* n-queries 8))
+                   " keystrokes): matching parity hashes match_hash=" mh-al " srank_hash=" sh-al))
+       (cat "{\"n_docs\":" (str n-docs) ",\"n_keystrokes\":" (str (fx* n-queries 8))
+            ",\"parity_ok\":true,\"sqlite\":" sq-out ",\"sqlite_reopen\":" sq-re
+            ",\"alien\":" al-out "}")))))
 
-;; Execute build + 10k/100k parity benchmarks inside tmp (called under xa-try for guaranteed cleanup).
-(def- run-bench-in-tmp ((root str) (alien-bin str) (tmp str)) -> i64 (!exec !fs !fs-ro !io !try)
+;; Build both engines inside tmp and run the scales, writing the results unless this is a quick check.
+(def- run-bench-in-tmp ((root str) (alien-bin str) (tmp str) (quick bool) (out-path str))
+    -> i64 (!exec !fs !fs-ro !io !try)
+  (check-ref-host)
   (let* ((probe-c (sh/path-join tmp "probe.c"))
          (probe-bin (sh/path-join tmp "probe"))
          (_wp (sh/write-atomic probe-c "#include <sqlite3.h>\nint main(void){return 0;}\n" nil))
          (chk (sh/exec-cmd (list "cc" probe-c "-lsqlite3" "-o" probe-bin) "")))
-    (if (not (fx= (at chk 0) 0))
-      (progn (print "[SKIP] db_mobile bench: cc or libsqlite3-dev not found") 0)
-      (let* ((sq-src (sh/path-join root "bench/db_mobile/sqlite_fts5_bench.c"))
-             (sq-bin (sh/path-join tmp "sqlite_fts5_bench"))
+    (if (or (not (fx= (at chk 0) 0)) (not (ref-strfromd-p "cc")))
+      (progn (print "[SKIP] db_mobile bench: cc cannot link libsqlite3 or strfromd") 0)
+      (let* ((_sq (build-ref root alien-bin tmp "cc" "fts"))
              (al-src (sh/path-join root "bench/db_mobile/alien_dbm_bench.aln"))
              (al-bin (sh/path-join tmp "alien_dbm_bench"))
-             (_cc (must-exec-argv (list "cc" "-O2" "-std=c11" "-Wall" "-Wextra" "-Werror"
-                                        sq-src "-lsqlite3" "-lm" "-o" sq-bin)))
              (_al (must-exec-argv (list alien-bin "--file" al-src "--bin" al-bin
                                         "-O2" "--lib-dir" (sh/path-join root "lib"))))
-             (r10k (run-scale tmp 10000 200))
-             (r100k (run-scale tmp 100000 1000))
-             (sizes-p (sh/path-join root "bench/db_mobile/results_sizes.json"))
-             (sizes (if (sh/file-p sizes-p) (s/trim (sh/read-file-or sizes-p "{}")) "{}"))
-             (doc (cat "{\n  \"suite\": \"alien-db-mobile-vs-sqlite3-fts5\",\n"
-                       "  \"scales\": [\n    " r10k ",\n    " r100k "\n  ],\n"
-                       "  \"sizes\": " sizes "\n}\n"))
-             (_w (sh/write-atomic (sh/path-join root "bench/db_mobile/results.json") doc nil)))
-        (print (cat "[OK] Wrote " root "/bench/db_mobile/results.json"))
-        0))))
+             (scales (if quick
+                       (run-scale tmp 2000 20)
+                       (cat (run-scale tmp 10000 200) ",\n    " (run-scale tmp 100000 1000)))))
+        (if (and quick (equal out-path ""))
+          (progn (print "[PASS] run_bench --quick: both engines agree with the recorded hashes") 0)
+          (let* ((sizes-p (sh/path-join root "bench/db_mobile/results_sizes.json"))
+                 (sizes (if (sh/file-p sizes-p) (s/trim (sh/read-file-or sizes-p "{}")) "{}"))
+                 (out (if (equal out-path "") (sh/path-join root "bench/db_mobile/results.json") out-path))
+                 (doc (cat "{\n  \"suite\": \"alien-db-mobile-vs-sqlite3-fts5\",\n"
+                           "  \"scales\": [\n    " scales "\n  ],\n"
+                           "  \"sizes\": " sizes "\n}\n")))
+            (if (sh/write-atomic out doc nil)
+              (progn (print (cat "[OK] Wrote " out)) 0)
+              (error (cat "failed to write " out)))))))))
+
+;; The options of args: whether it is a quick check, where the results go, the words that are left, and whether an
+;; option was malformed. A missing, empty or option-looking --out-json value is a usage error;
+;; a literal filename that starts with dashes can be written with ./ in front of it.
+(def- options ((args (list str)) (quick bool) (out str) (rest (list str))) -> (values bool str (list str) bool)
+  (cond
+    ((null args) (values quick out (reverse rest) nil))
+    ((equal (car args) "--quick") (options (cdr args) t out rest))
+    ((equal (car args) "--out-json")
+     (if (or (null (cdr args)) (equal (car (cdr args)) "") (s/starts-with (car (cdr args)) "--"))
+       (values quick out nil t)
+       (options (cdr (cdr args)) quick (car (cdr args)) rest)))
+    (t (options (cdr args) quick out (cons (car args) rest)))))
 
 ;; Entry point: preflight cc/libsqlite3/alien, build in private mktemp dir with guaranteed cleanup, write JSON.
 (def xa-cli-main () -> i64 (!exec !fs !fs-ro !io !try)
   (let* ((raw-args (sys-argv))
          (args0 (if (null raw-args) nil (cdr raw-args)))
-         (args (if (and (not (null args0)) (equal (car args0) "--")) (cdr args0) args0))
-         (root (if (and (not (null args)) (not (equal (car args) ""))) (car args) "."))
-         (alien-bin (if (and (not (null args)) (not (null (cdr args))) (not (equal (car (cdr args)) "")))
-                      (car (cdr args))
-                      (sh/path-join root "build/alien"))))
-    (if (not (sh/file-p alien-bin))
-      (let () (print (cat "[SKIP] db_mobile bench: alien binary not found at " alien-bin)) 0)
-      (let ((mk (sh/exec-cmd (list "mktemp" "-d" "/tmp/alien_dbm_bench.XXXXXX") "")))
-        (if (not (fx= (at mk 0) 0))
-          (error "mktemp -d failed")
-          (let* ((tmp (s/trim (at mk 1)))
-                 (tr (xa-try (lambda () -> i64 (run-bench-in-tmp root alien-bin tmp))))
-                 (_rm (sh/exec-cmd (list "rm" "-rf" "--" tmp) "")))
-            (if (eq (at tr 0) 'ok)
-              (at tr 1)
-              (progn (print-err (cat "[FAIL] run_bench: " (str (at tr 1)))) 1))))))))
+         (args (if (and (not (null args0)) (equal (car args0) "--")) (cdr args0) args0)))
+    (bind (quick out-path rest bad) (options args nil "" nil)
+      (if bad
+        (progn (print-err "Usage: run_bench.aln [--quick] [--out-json <path>] [root] [alien-bin]") 2)
+      (let* ((root (if (and (not (null rest)) (not (equal (car rest) ""))) (car rest) "."))
+             (alien-bin (if (and (not (null rest)) (not (null (cdr rest))) (not (equal (car (cdr rest)) "")))
+                          (car (cdr rest))
+                          (sh/path-join root "build/alien"))))
+        (if (not (sh/file-p alien-bin))
+          (let () (print (cat "[SKIP] db_mobile bench: alien binary not found at " alien-bin)) 0)
+          (let ((mk (sh/exec-cmd (list "mktemp" "-d" "/tmp/alien_dbm_bench.XXXXXX") "")))
+            (if (not (fx= (at mk 0) 0))
+              (error "mktemp -d failed")
+              (let* ((tmp (s/trim (at mk 1)))
+                     (tr (xa-try (lambda () -> i64 (run-bench-in-tmp root alien-bin tmp quick out-path))))
+                     (_rm (sh/exec-cmd (list "rm" "-rf" "--" tmp) "")))
+                (if (eq (at tr 0) 'ok)
+                  (at tr 1)
+                  (progn (print-err (cat "[FAIL] run_bench: " (str (at tr 1)))) 1)))))))))))

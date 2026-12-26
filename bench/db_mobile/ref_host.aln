@@ -1,0 +1,210 @@
+;;; bench/db_mobile/ref_host.aln -- What the SQLite reference benchmark drivers share: memory, the SQLite calls that set
+;;; a benchmark up, argument parsing with C's rules, percentiles, peak memory and JSON numbers.
+;;;
+;;; The calls here run a handful of times per benchmark, some of them inside an open timer, where a call from Alien
+;;; adds well under a microsecond in total. The loops that make calls per row or per query stay in C. ref_build.aln
+;;; compares every declaration below with the C headers. The name of a pointer parameter stands for its C type there:
+;;; sq is a sqlite3 *, stmt a sqlite3_stmt * and so on. Linux on x86-64 only, as the R2 drivers are.
+
+(module ref_host
+  (import ref_abi :as a)
+  (export die need check digest-hex mem free-mem latencies cptr-str put-text! parse-c-int vmhwm-kb sample-bytes fmt-f64 hash-hex pct-us
+          pct-ns sq-check sq-open sq-open-readonly sq-exec sq-prepare sq-finalize sq-finalize-rc sq-close sq-libversion
+          sq-errmsg)
+
+  (extern-c c-exit "exit" ((code i32)) -> void)
+  (extern-c c-malloc "malloc" ((n u64)) -> c-ptr)
+  (extern-c c-free "free" ((block c-ptr)) -> void)
+  (extern-c c-strfromd "strfromd" ((chars c-ptr) (n u64) (fmt c-str) (v f64)) -> i32)
+  (extern-c q-open "sqlite3_open" ((name c-str) (out-sq c-ptr)) -> i32)
+  (extern-c q-open2 "sqlite3_open_v2" ((name c-str) (out-sq c-ptr) (flags i32) (vfs c-ptr)) -> i32)
+  (extern-c q-exec "sqlite3_exec" ((sq c-ptr) (sql c-str) (cb c-ptr) (arg c-ptr) (err c-ptr)) -> i32)
+  (extern-c q-errmsg "sqlite3_errmsg" ((sq c-ptr)) -> c-ptr)
+  (extern-c q-prepare "sqlite3_prepare_v2" ((sq c-ptr) (sql c-str) (n i32) (out-st c-ptr) (tail c-ptr)) -> i32)
+  (extern-c q-finalize "sqlite3_finalize" ((stmt c-ptr)) -> i32)
+  (extern-c q-close "sqlite3_close" ((sq c-ptr)) -> i32)
+  (extern-c q-libversion "sqlite3_libversion" () -> c-ptr)
+  (extern-c l-status "r2_status_kib" ((in-text c-ptr) (n i64) (into-kib c-ptr) (cap i64)) -> i64)
+  (extern-c l-sort "w3_sort" ((lats c-ptr) (n i64)) -> i64)
+
+  ;; End the process with code and a message, without a report.
+  (def die ((code i64) (msg str)) -> bool (!io !ffi)
+    (print-err msg)
+    (c-exit code)
+    nil)
+
+  ;; End the process unless ok. msg is evaluated only then.
+  (defmacro need (ok code msg)
+    `(if ,ok t (die ,code ,msg)))
+
+  ;; A check program's assertion.
+  (def check ((ok bool) (what str)) -> bool (!io !ffi) (need ok 1 (cat "[FAIL] " what)))
+
+  ;; SHA-256 of s as hexadecimal digits.
+  (def digest-hex ((s str)) -> str (digest-bytes (sha256 s) 0 (strbuf-new 64)))
+  (def- digest-bytes ((s str) (i i64) (sb !strbuf)) -> str
+    (if (fx>= i (len s))
+      (strbuf-to-str sb)
+      (let ((b (char-code-at s i)))
+        (digest-bytes s (fx+ i 1)
+                      (strbuf-push-byte! (strbuf-push-byte! sb (hex-digit (fxshr b 4))) (hex-digit (fxand b 15)))))))
+
+  ;; n uninitialized bytes, or the end of the process.
+  (def mem ((n i64)) -> int (!io !ffi)
+    (let ((p (c-malloc n)))
+      (need (not (= p 0)) 1 "out of memory")
+      p))
+  (def free-mem ((p int)) -> bool !ffi (c-free p) t)
+
+  ;; Slots for n latencies, each -1 until a timed loop writes it, so a lost latency cannot pass as a sample.
+  (def latencies ((n i64)) -> int (!io !ffi)
+    (let ((p (mem (fx* 8 n)))) (ffi-memset p 255 (fx* 8 n)) p))
+
+  ;; The C string at p, or "" for NULL.
+  (def cptr-str ((p int)) -> str !ffi (or (ffi-read-cstr p 65536) ""))
+
+  ;; Copy s and a final NUL to p, which must have room.
+  (def put-text! ((p int) (s str)) -> int !ffi
+    (ffi-write-bytes p (len s) s)
+    (ffi-write-u8 p (len s) 0)
+    p)
+
+  ;; ---- Arguments, with the rules of strtol and strtoull ----
+
+  ;; True iff c is a blank that C skips before a number.
+  (def- blank-p ((c i64)) -> bool (or (fx= c 32) (and (fx>= c 9) (fx<= c 13))))
+
+  ;; First index from i that is not a blank.
+  (def- skip-blanks ((s str) (i i64)) -> i64
+    (if (and (fx< i (len s)) (blank-p (char-code-at s i))) (skip-blanks s (fx+ i 1)) i))
+
+  ;; The magnitude of the digits from i on, added to acc, or nil if anything else follows or the magnitude passes
+  ;; limit. The limit is checked as the digits arrive, because an argument can be a hundred thousand digits long and
+  ;; C rejects it at once rather than building the number. Leading zeros cost nothing either way.
+  (def- digits ((s str) (i i64) (acc int) (seen bool) (limit int)) -> (? int)
+    (cond
+      ((> acc limit) nil)
+      ((fx>= i (len s)) (if seen acc nil))
+      ((and (fx>= (char-code-at s i) 48) (fx<= (char-code-at s i) 57))
+       (digits s (fx+ i 1) (+ (* acc 10) (fx- (char-code-at s i) 48)) t limit))
+      (t nil)))
+
+  ;; s as C reads it: strtoull where unsigned, strtol otherwise, on a 64-bit long. nil where C reports an error or
+  ;; leaves anything over, which covers overflow, a blank string, a lone sign and trailing text. A negative
+  ;; unsigned value wraps, as it does in C.
+  (def parse-c-int ((s str) (unsigned bool)) -> (? int)
+    (let* ((i (skip-blanks s 0))
+           (c (if (fx< i (len s)) (char-code-at s i) 0))
+           (neg (fx= c 45))
+           (limit (cond (unsigned 18446744073709551615) (neg 9223372036854775808) (t 9223372036854775807)))
+           (mag (digits s (if (or neg (fx= c 43)) (fx+ i 1) i) 0 nil limit)))
+      (cond
+        ((null mag) nil)
+        (unsigned (if neg (mod (- 18446744073709551616 mag) 18446744073709551616) mag))
+        (neg (- mag))
+        (t mag))))
+
+  ;; ---- Peak memory ----
+
+  ;; Bytes of scratch that vmhwm-kb needs, which bounds the length of /proc/self/status.
+  (def sample-bytes () -> i64 16408)
+
+  ;; Read fd to its end into p from byte n on; -1 on an error or if the text fills cap bytes.
+  (def- read-all ((fd i64) (p int) (n i64) (cap i64)) -> i64 (!io !ffi)
+    (let ((r (if (fx>= n cap) -1 (sys-fd-read-ptr fd (+ p n) (fx- cap n)))))
+      (cond ((fx< r 0) -1) ((fx= r 0) n) (t (read-all fd p (fx+ n r) cap)))))
+
+  ;; Peak resident set of this process in KiB, through scratch that the driver allocated before timing, or 0 where
+  ;; /proc/self/status cannot be read. r2_status_kib of r2_leaf_s.als parses it, so nothing here allocates a string
+  ;; that could raise the peak it reports.
+  (def vmhwm-kb ((scratch int)) -> i64 (!io !fs !ffi)
+    (let* ((fd (fd-open "/proc/self/status" 0 0))
+           (n (if (fx< fd 0) -1 (read-all fd scratch 0 16384)))
+           (out (+ scratch 16384)))
+      (if (fx< fd 0) 0 (fd-close fd))
+      (if (and (fx> n 0) (fx= (l-status scratch n out 24) 3)) (ffi-read-i64 out 0) 0)))
+
+  ;; ---- Numbers and percentiles ----
+
+  ;; x as C prints it with format fmt ("%.3f"), through strfromd, so the JSON digits are printf's own.
+  (def fmt-f64 ((fmt str) (x f64)) -> str (!io !ffi)
+    (let* ((buf (mem 64)) (n (c-strfromd buf 64 fmt x)))
+      (need (and (fx>= n 0) (fx< n 64)) 1 "strfromd failed")
+      (let ((s (ffi-read-str buf n))) (c-free buf) s)))
+
+  ;; The 64-bit word at p as 16 hexadecimal digits.
+  (def hash-hex ((p int)) -> str !ffi (hex-digits p 7 (strbuf-new 16)))
+  (def- hex-digits ((p int) (i i64) (sb !strbuf)) -> str !ffi
+    (if (fx< i 0)
+      (strbuf-to-str sb)
+      (let ((b (ffi-read-u8 p i)))
+        (hex-digits p (fx- i 1)
+                    (strbuf-push-byte! (strbuf-push-byte! sb (hex-digit (fxshr b 4))) (hex-digit (fxand b 15)))))))
+  (def- hex-digit ((d i64)) -> i64 (if (fx< d 10) (fx+ d 48) (fx+ d 87)))
+
+  ;; Sort the n latencies at p with w3_sort of w3_leaf_s.als. A latency that no loop wrote is still -1 and ends the
+  ;; run here, which the check programs show on shuffled input.
+  (def- sorted ((p int) (n i64)) -> int !ffi
+    (if (fx<= n 0)
+      p
+      (progn (l-sort p n) (if (fx< (ffi-read-i64 p 0) 0) (error "a latency was not stored") p))))
+
+  ;; The q quantile of the n latencies at p in microseconds, at the index that the C benchmark took: q times n - 1,
+  ;; in binary64, truncated. 0 where there are no samples.
+  (def pct-us ((p int) (n i64) (q f64)) -> f64 !ffi
+    (if (fx<= n 0)
+      0.0
+      (f64/ (f64 (ffi-read-i64 (sorted p n) (fx* 8 (f64->int (f64* q (f64 (fx- n 1))))))) 1000.0)))
+
+  ;; The pct percent latency of the n at p in nanoseconds, at the integer index that the C benchmark took.
+  (def pct-ns ((p int) (n i64) (pct i64)) -> i64 !ffi
+    (if (fx<= n 0) 0 (ffi-read-i64 (sorted p n) (fx* 8 (fx/ (fx* (fx- n 1) pct) 100)))))
+
+  ;; ---- SQLite setup ----
+
+  ;; SQLite's own message for db, or "?" without one.
+  (def sq-errmsg ((db int)) -> str !ffi (if (= db 0) "?" (cptr-str (q-errmsg db))))
+
+  ;; sqlite3 must have returned want; any other code ends the run with SQLite's message and no report.
+  (def sq-check ((db int) (rc i64) (want i64) (what str)) -> bool (!io !ffi)
+    (need (fx= rc want) 1
+          (cat "SQLite rc=" (str rc) " (expected " (str want) ") at " what ": " (sq-errmsg db))))
+
+  ;; The pointer that a call stored in slot, which the caller cleared first, so a call that stores nothing cannot
+  ;; leave the pointer of an earlier one.
+  (def- stored ((db int) (slot int) (rc i64) (what str)) -> int (!io !ffi)
+    (sq-check db rc (a/sqlite-ok) what)
+    (let ((p (ffi-read-ptr slot 0)))
+      (need (not (= p 0)) 1 (cat "SQLite stored no handle at " what))
+      p))
+
+  ;; Open path, writable or read-only, storing the handle through the cleared slot.
+  (def sq-open ((path str) (slot int)) -> int (!io !ffi)
+    (ffi-write-i64 slot 0 0)
+    (let ((rc (q-open path slot))) (stored (ffi-read-ptr slot 0) slot rc "sqlite3_open")))
+  (def sq-open-readonly ((path str) (slot int)) -> int (!io !ffi)
+    (ffi-write-i64 slot 0 0)
+    (let ((rc (q-open2 path slot (a/sqlite-open-readonly) 0)))
+      (stored (ffi-read-ptr slot 0) slot rc "sqlite3_open_v2")))
+
+  ;; Run sql, which may hold several statements. SQLite reports an error through the connection, so no error string
+  ;; is asked for.
+  (def sq-exec ((db int) (sql str)) -> bool (!io !ffi)
+    (let ((rc (q-exec db sql 0 0 0)))
+      (need (fx= rc (a/sqlite-ok)) 1 (cat "SQLite error (" sql "): " (sq-errmsg db)))))
+
+  ;; Prepare sql as a statement that the benchmark reuses, through the cleared slot.
+  (def sq-prepare ((db int) (sql str) (slot int)) -> int (!io !ffi)
+    (ffi-write-i64 slot 0 0)
+    (stored db slot (q-prepare db sql -1 slot 0) sql))
+
+  ;; Finalize a statement, where an error ends the run, and the same call for check programs that provoked one.
+  (def sq-finalize ((db int) (stmt int)) -> bool (!io !ffi)
+    (sq-check db (q-finalize stmt) (a/sqlite-ok) "sqlite3_finalize"))
+  (def sq-finalize-rc ((stmt int)) -> i64 !ffi (q-finalize stmt))
+
+  ;; Close a database whose statements are all finalized.
+  (def sq-close ((db int)) -> bool (!io !ffi) (sq-check db (q-close db) (a/sqlite-ok) "sqlite3_close"))
+
+  ;; The version of SQLite that this process linked.
+  (def sq-libversion () -> str !ffi (cptr-str (q-libversion))))

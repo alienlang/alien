@@ -1,5 +1,5 @@
 ;;; bench/db_mobile/alien_dbm_bench.aln -- AlienDB Mobile native benchmark harness
-;;; Implements the IDENTICAL deterministic xorshift32 Zipf corpus & keystroke query log as sqlite_fts5_bench.c
+;;; Implements the IDENTICAL deterministic xorshift32 Zipf corpus & keystroke query log as the SQLite reference (ref_fts.aln, ref_leaf_s.als)
 ;;; (docs/ALIEN-DB-MOBILE-DESIGN.md sections 12.2-12.4). Fails loudly on any query/load error and outputs one
 ;;; strict JSON line with W1 bulk load, W2 matched match-set / static-rank & product BM25+cache, W3 in-memory
 ;;; HAMT microbenchmarks, W5 in-process ADMF segment open, and VmHWM peak memory.
@@ -11,7 +11,7 @@
 (import db_mobile.search :as srch)
 (import db_mobile.search_seg :as sseg)
 
-;; Advance xorshift32 state identically to sqlite_fts5_bench.c (unsigned 32-bit).
+;; Advance xorshift32 state identically to the SQLite reference (unsigned 32-bit).
 (def- rng-step ((x i64)) -> i64
   (let* ((a (fxand (fxxor x (fxshl x 13)) 4294967295))
          (b (fxand (fxxor a (fxshr a 17)) 4294967295))
@@ -23,7 +23,7 @@
   (let ((u (fxand x 65535)))
     (fxshr (fx* (fx* u u) 50000) 32)))
 
-;; Format deterministic lowercase ASCII pseudo-word for vocab index v (exact match with sqlite_fts5_bench.c).
+;; Format deterministic lowercase ASCII pseudo-word for vocab index v (exact match with the SQLite reference).
 (def- fmt-word ((v i64)) -> str
   (let* ((extra (fx+ 1 (fxmod v 4)))
          (h (fxand (fx* v 2654435761) 4294967295))
@@ -54,7 +54,7 @@
            ((sb1 !strbuf) (if (fx> i 0) (strbuf-push-byte! sb 32) sb)))
       (gen-words-loop vocab (fx+ i 1) cnt r1 (strbuf-push-str! sb1 w)))))
 
-;; One generated keystroke query matching sqlite_fts5_bench.c.
+;; One generated keystroke query matching the SQLite reference.
 (struct KsQuery (text str) (last-len i64) (single-tok bool))
 
 ;; Append 1..m prefixes of w1 to acc.
@@ -69,7 +69,7 @@
     acc
     (add-p2-loop w1 w2 (fx+ k 1) m2 (cons (make-ksquery (cat w1 (cat " " (sub w2 0 k))) k nil) acc))))
 
-;; Generate the exact same typed keystroke query log as sqlite_fts5_bench.c.
+;; Generate the exact same typed keystroke query log as the SQLite reference (ref_fts.aln, ref_leaf_s.als).
 (def- gen-queries-loop ((vocab (vec str)) (q i64) (nq i64) (r i64) (acc (list KsQuery))) -> (list KsQuery)
   (if (fx>= q nq)
     (reverse acc)
@@ -143,7 +143,7 @@
        (if (fx< v 0) 0 v)))
     (t (find-vmhwm-line (cdr ls)))))
 
-;; FNV-1a 60-bit-safe digest helper matching sqlite_fts5_bench.c bit-for-bit.
+;; FNV-1a 60-bit-safe digest helper matching the SQLite reference bit-for-bit.
 (def- hash-pks ((pks (list i64)) (acc i64)) -> i64
   (if (null pks)
     acc

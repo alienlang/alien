@@ -1,0 +1,28 @@
+;;; bench/db_mobile/ref_abi.aln -- Constants and record layout that the SQLite reference benchmark drivers share with
+;;; sqlite3.h and ref_leaf_s.als. ref_build.aln asserts the SQLite constants against the real header, and the check
+;;; programs pin digests of the records, so a number cannot be checked in one place and wrong in the other.
+
+(module ref_abi
+  (export sqlite-ok sqlite-row sqlite-done sqlite-open-readonly query-bytes query-last-len query-single query-text
+          query-text-bytes abi-facts)
+
+  ;; Constants of sqlite3.h that the drivers use.
+  (def sqlite-ok () -> i64 0)
+  (def sqlite-row () -> i64 100)
+  (def sqlite-done () -> i64 101)
+  (def sqlite-open-readonly () -> i64 1)
+
+  ;; One keystroke query record of ref_leaf_s.als: the length of the last token, 1 if the query has one token, and
+  ;; the text with a NUL. These are the only offsets that Alien reads in memory that another language wrote; the
+  ;; timed loops take whole buffers and statements, so no C struct is shared.
+  (def query-bytes () -> i64 16)
+  (def query-last-len () -> i64 0)
+  (def query-single () -> i64 1)
+  (def query-text () -> i64 2)
+  (def query-text-bytes () -> i64 14)
+
+  ;; C conditions that hold if the constants above match sqlite3.h, built from the definitions themselves.
+  (def abi-facts () -> (list str)
+    (list (cat "SQLITE_OK == " (str (sqlite-ok))) (cat "SQLITE_ROW == " (str (sqlite-row)))
+          (cat "SQLITE_DONE == " (str (sqlite-done))) (cat "SQLITE_OPEN_READONLY == " (str (sqlite-open-readonly)))
+          "sizeof(sqlite3_int64) == 8" "sizeof(double) == 8" "sizeof(float) == 4" "sizeof(clockid_t) == 4")))
