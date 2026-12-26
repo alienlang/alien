@@ -56,17 +56,19 @@
     `(let ((ws-s ,s) (ws-i ,i) (ws-n ,n))
        (if (and (fx< ws-i ws-n) (fx> (byte ws-s ws-i) 32)) ws-i (skip-ws-slow ws-s ws-i ws-n))))
 
-  ;; Decodes an ASCII hex digit byte to 0..15, or -1 on invalid hex.
-  (def- hex-val ((b i64)) -> i64
-    (cond
-      ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
-      ((and (fx>= b 65) (fx<= b 70)) (fx- b 55))
-      ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
-      (t -1)))
+  ;; Decodes an ASCII hex digit byte to 0..15, or -1 on invalid hex (inline macro, 0 call overhead).
+  (defmacro hex-val (b)
+    `(let ((hv--b ,b))
+       (cond
+         ((and (fx>= hv--b 48) (fx<= hv--b 57)) (fx- hv--b 48))
+         ((and (fx>= hv--b 97) (fx<= hv--b 102)) (fx- hv--b 87))
+         ((and (fx>= hv--b 65) (fx<= hv--b 70)) (fx- hv--b 55))
+         (t -1))))
 
-  ;; Encodes a Unicode scalar value directly into out in 1..4 UTF-8 bytes via inline strbuf word pushes.
+  ;; Encodes a Unicode scalar value directly into out in 1..4 UTF-8 bytes via inline strbuf word pushes (non-acyclic 1 copy).
   (def- push-utf8 ((out !strbuf) (cp i64)) -> !strbuf
     (cond
+      ((fx< cp 0) (push-utf8 out cp))
       ((fx< cp 128) (strbuf-push-byte! out cp))
       ((fx< cp 2048) (strbuf-push-u16! out (fxor (fxor 192 (fxshr cp 6)) (fxshl (fxor 128 (fxand cp 63)) 8))))
       ((fx< cp 65536)
@@ -80,20 +82,11 @@
 
   ;; === String parser ===
 
-  ;; SWAR 4-byte JSON special detector: non-zero iff any lane of u32 w is < 32, >= 128, '"', or '\\'.
-  (defmacro swar-bad-u32 (w)
-    `(let ((sw--w ,w))
-       (fxand (fxor sw--w (fxor (fx- sw--w 538976288)
-         (fxor (fx- (fxxor sw--w 572662306) 16843009) (fx- (fxxor sw--w 1549556828) 16843009)))) 2155905152)))
+  ;; Carry-free 4-byte u32 JSON special detector (shared from json_scan).
+  (defmacro swar-bad-u32 (w) `(scan/swar-bad-u32 ,w))
 
-  ;; Sequential untagged u64 8-byte JSON special detector (0 iff all bytes in [32..127] \ {'"', '\\'}; lowest set bit = first special).
-  (defmacro swar-bad-u64 (w)
-    (let ((c20 (* 32 72340172838076673)) (c22 (* 34 72340172838076673)) (c5c (* 92 72340172838076673))
-          (c01 72340172838076673) (c80 (* 128 72340172838076673)))
-      `(let* ((su--w ,w) (su--a (u64-or su--w (u64- su--w ,c20)))
-              (su--b (u64-or su--a (u64- (u64-xor su--w ,c22) ,c01)))
-              (su--c (u64-or su--b (u64- (u64-xor su--w ,c5c) ,c01))))
-         (u64-and su--c ,c80))))
+  ;; Carry-free 8-byte u64 JSON special detector (shared from json_scan).
+  (defmacro swar-bad-u64 (w) `(scan/swar-bad-u64 ,w))
 
   ;; Cold \uXXXX and UTF-16 surrogate pair decoder for parse-str-sb (non-acyclic, 1 copy).
   (def- parse-str-u-escape ((s str) (j i64) (n i64)) -> (values i64 str i64)
@@ -180,7 +173,7 @@
   ;; Tests for non-finite IEEE 754 values without allocating or formatting a decimal string.
   (defmacro f64-finite-p (x) `(let* ((ff--x ,x) (ff--d (f64- ff--x ff--x))) (f64= ff--d ff--d)))
 
-  ;; Tests whether all 4 bytes of u32 w are ASCII decimal digits '0'..'9' in 1 branch.
+  ;; Tests whether all 4 bytes of u32 w are ASCII decimal digits '0'..'9' in 1 branch (fxor = bitwise OR, fxxor = XOR).
   (defmacro swar-4d-ok? (w)
     `(let ((sd--w ,w)) (fx= (fxand (fxor sd--w (fxor (fx- sd--w 808464432) (fx+ sd--w 1179010630))) 2155905152) 0)))
 
@@ -189,7 +182,7 @@
     `(let* ((sv--d (fx- ,w 808464432)) (sv--v1 (fxand (fxshr (fx* sv--d 2561) 8) 16711935)))
        (fxand (fxshr (fx* sv--v1 6553601) 16) 65535)))
 
-  ;; Scans and folds up to 18 decimal digits with 4-digit SWAR, returning (values acc end-pos).
+  ;; Scans and folds up to 18 decimal digits with 4-digit SWAR + inline 0..3 tail decode, returning (values acc end-pos).
   (def- scan-int-fast ((s str) (i i64) (lim i64) (acc i64)) -> (values i64 i64)
     (cond
       ((fx>= i lim) (values acc i))
@@ -197,7 +190,12 @@
        (let ((w (bytes-u32-at s i)))
          (if (swar-4d-ok? w) (scan-int-fast s (fx+ i 4) lim (fx+ (fx* acc 10000) (swar-4d-val w)))
            (let ((d0 (fx- (fxand w 255) 48)))
-             (if (and (fx>= d0 0) (fx<= d0 9)) (scan-int-fast s (fx+ i 1) lim (fx+ (fx* acc 10) d0)) (values acc i))))))
+             (if (or (fx< d0 0) (fx> d0 9)) (values acc i)
+               (let ((a1 (fx+ (fx* acc 10) d0)) (d1 (fx- (fxand (fxshr w 8) 255) 48)))
+                 (if (or (fx< d1 0) (fx> d1 9)) (values a1 (fx+ i 1))
+                   (let ((a2 (fx+ (fx* a1 10) d1)) (d2 (fx- (fxand (fxshr w 16) 255) 48)))
+                     (if (or (fx< d2 0) (fx> d2 9)) (values a2 (fx+ i 2))
+                       (values (fx+ (fx* a2 10) d2) (fx+ i 3)))))))))))
       (t (let ((d (fx- (byte s i) 48)))
            (if (and (fx>= d 0) (fx<= d 9)) (scan-int-fast s (fx+ i 1) lim (fx+ (fx* acc 10) d)) (values acc i))))))
 
@@ -232,48 +230,47 @@
        (9 1000000000.0) (10 10000000000.0) (11 100000000000.0) (12 1000000000000.0) (13 10000000000000.0)
        (14 100000000000000.0) (else 1000000000000000.0)))
 
-  ;; Clinger's fast path for a plain decimal of at most 15 significant digits with no exponent (compact non-acyclic 1 copy).
-  (def- (parse-float-fast v) ((s str) (start i64) (i1 i64) (dot i64) (acc i64) (n i64) (neg bool)) -> (values bool v i64)
-    (if (fx< (len s) 0) (parse-float-fast s start i1 dot acc n neg)
-      (let* ((f0 (fx+ dot 1)) (room (fx- 15 (fx- dot i1))) (d0 (if (fx< f0 n) (fx- (byte s f0) 48) -1)))
-        (if (or (fx<= room 0) (fx< d0 0) (fx> d0 9)) (parse-number-slow s start i1 dot n)
-          (let* ((f2 (fx+ f0 2)) (d1 (if (and (fx>= room 2) (fx<= f2 n)) (fx- (byte s (fx+ f0 1)) 48) -1))
-                 (b2 (if (and (fx>= d1 0) (fx<= d1 9) (fx< f2 n)) (byte s f2) -1)))
-            (if (and (fx>= d1 0) (fx<= d1 9) (not (digit-p b2)) (not (fx= b2 101)) (not (fx= b2 69)))
-              (let ((fv (f64/ (f64 (fx+ (fx* acc 100) (fx+ (fx* d0 10) d1))) 100.0))) (values t (json-node (if neg (f64* -1.0 fv) fv)) f2))
+  ;; 6-param zero-TLS-spill Clinger fast path for plain decimals <= 15 sig digits (single u4/u4b guard, 2/1/6-digit SWAR).
+  (def- (parse-float-fast v) ((s str) (i1 i64) (dot i64) (acc i64) (n i64) (neg bool)) -> (values bool v i64)
+    (if (fx< (len s) 0) (parse-float-fast s i1 dot acc n neg)
+      (let* ((f0 (fx+ dot 1)) (room (fx- 15 (fx- dot i1)))
+             (d0 (if (fx< f0 n) (fx- (byte s f0) 48) -1)))
+        (if (or (fx<= room 0) (fx< d0 0) (fx> d0 9))
+          (parse-number-slow s (if neg (fx- i1 1) i1) i1 dot n)
+          (bind ((ok bool) (fv f64) (ep i64))
+            (if (and (fx>= room 2) (fx<= (fx+ f0 4) n))
+              (let* ((u4 (bytes-u32-at s f0)) (b1 (fxand (fxshr u4 8) 255)) (b2 (fxand (fxshr u4 16) 255)))
+                (cond
+                  ((and (digit-p b1) (not (digit-p b2)) (not (fx= b2 101)) (not (fx= b2 69)))
+                   (values t (f64/ (f64 (fx+ (fx* acc 100) (fx+ (fx* d0 10) (fx- b1 48)))) 100.0) (fx+ f0 2)))
+                  ((and (not (digit-p b1)) (not (fx= b1 101)) (not (fx= b1 69)))
+                   (values t (f64/ (f64 (fx+ (fx* acc 10) d0)) 10.0) (fx+ f0 1)))
+                  ((and (fx>= room 6) (fx<= (fx+ f0 8) n) (swar-4d-ok? u4))
+                   (let* ((u4b (bytes-u32-at s (fx+ f0 4))) (b4 (fxand u4b 255))
+                          (b5 (fxand (fxshr u4b 8) 255)) (b6 (fxand (fxshr u4b 16) 255)))
+                     (if (and (digit-p b4) (digit-p b5) (not (digit-p b6)) (not (fx= b6 101)) (not (fx= b6 69)))
+                       (values t (f64/ (f64 (fx+ (fx* (fx+ (fx* acc 10000) (swar-4d-val u4)) 100)
+                                              (fx+ (fx* (fx- b4 48) 10) (fx- b5 48)))) 1000000.0) (fx+ f0 6))
+                       (values nil 0.0 0))))
+                  (t (values nil 0.0 0))))
+              (values nil 0.0 0))
+            (if ok
+              (values t (json-node (if neg (f64* -1.0 fv) fv)) ep)
               (bind ((m i64) (e i64)) (scan-int-fast s f0 (if (fx< (fx+ f0 room) n) (fx+ f0 room) n) acc)
-                (if (and (fx< e n) (let ((b (byte s e))) (or (digit-p b) (fx= b 101) (fx= b 69)))) (parse-number-slow s start i1 dot n)
-                  (let ((fv (f64/ (f64 m) (pow10-f64 (fx- e f0))))) (values t (json-node (if neg (f64* -1.0 fv) fv)) e))))))))))
-
-  ;; Expands the post-digit dispatch after scanning an integer prefix acc ending at pos: returns fixnum directly on
-  ;; delimiters, or dispatches to Clinger float / slow number parser on '.', 'e', 'E', or overflow digit.
-  (defmacro finish-num (s start i1 pos acc n neg)
-    `(let ((fn-p ,pos) (fn-a ,acc))
-       (if (fx>= fn-p ,n)
-         (values t (json-node (if ,neg (fx- 0 fn-a) fn-a)) fn-p)
-         (let ((fn-b (byte ,s fn-p)))
-           (cond
-             ((fx= fn-b 46) (parse-float-fast ,s ,start ,i1 fn-p fn-a ,n ,neg))
-             ((or (fx= fn-b 101) (fx= fn-b 69) (and (fx>= fn-b 48) (fx<= fn-b 57)))
-              (parse-number-slow ,s ,start ,i1 fn-p ,n))
-             (t (values t (json-node (if ,neg (fx- 0 fn-a) fn-a)) fn-p)))))))
+                (if (and (fx< e n) (let ((b (byte s e))) (or (digit-p b) (fx= b 101) (fx= b 69))))
+                  (parse-number-slow s (if neg (fx- i1 1) i1) i1 dot n)
+                  (let ((fv2 (f64/ (f64 m) (pow10-f64 (fx- e f0)))))
+                    (values t (json-node (if neg (f64* -1.0 fv2) fv2)) e))))))))))
 
   ;; Shared 4..18-digit SWAR integer scanner (precondition: w = bytes-u32-at s i passed swar-4d-ok?, i+4 <= n; non-acyclic 1 copy).
   (def- parse-digits-4plus ((s str) (i i64) (n i64) (w i64)) -> (values i64 i64 i64)
     (if (fx< (len s) 0)
       (parse-digits-4plus s i n w)
-      (let ((v4 (swar-4d-val w)) (p4 (fx+ i 4)))
-        (if (fx>= p4 n)
-          (values v4 p4 -1)
-          (let ((b4 (byte s p4)))
-            (if (not (digit-p b4))
-              (values v4 p4 b4)
-              (let* ((cap (fx+ i 18)) (lim (if (fx< cap n) cap n)))
-                (bind ((a2 i64) (i2 i64)) (scan-int-fast s (fx+ i 5) lim (fx+ (fx* v4 10) (fx- b4 48)))
-                  (values a2 i2 (if (fx< i2 n) (byte s i2) -1))))))))))
+      (let* ((v4 (swar-4d-val w)) (p4 (fx+ i 4)) (cap (fx+ i 18)) (lim (if (fx< cap n) cap n)))
+        (bind ((a2 i64) (i2 i64)) (scan-int-fast s p4 lim v4)
+          (values a2 i2 (if (fx< i2 n) (byte s i2) -1))))))
 
-  ;; Cold RFC 8259 numeric path for negative numbers (start at '-', i1 = start+1, neg = t) and positive numbers near
-  ;; end-of-buffer (i1 = start, neg = nil), keeping positive fast-path registers free of neg.
+  ;; Cold RFC 8259 numeric path for negative numbers (i1 = start+1, neg = t) and positive numbers near EOF (i1 = start, neg = nil).
   (def- (parse-num-cold v) ((s str) (start i64) (i1 i64) (n i64) (neg bool)) -> (values bool v i64)
     (if (fx>= i1 n)
       (values nil (json-node "invalid JSON number") start)
@@ -286,20 +283,24 @@
                (let ((nb (byte s next)))
                  (cond
                    ((digit-p nb) (values nil (json-node "leading zero in JSON number") start))
-                   ((fx= nb 46) (parse-float-fast s start i1 next 0 n neg))
+                   ((fx= nb 46) (parse-float-fast s i1 next 0 n neg))
                    ((or (fx= nb 101) (fx= nb 69)) (parse-number-slow s start i1 next n))
                    (t (values t (json-node 0) next)))))))
-          (t
-           (let ((w (if (fx<= (fx+ i1 4) n) (bytes-u32-at s i1) 0)))
-             (if (and (fx<= (fx+ i1 4) n) (swar-4d-ok? w))
-               (bind ((acc i64) (pos i64) (nb i64)) (parse-digits-4plus s i1 n w)
-                 (cond
-                   ((fx= nb 46) (parse-float-fast s start i1 pos acc n neg))
-                   ((or (fx= nb 101) (fx= nb 69) (digit-p nb)) (parse-number-slow s start i1 pos n))
-                   (t (values t (json-node (if neg (fx- 0 acc) acc)) pos))))
-               (let* ((cap (fx+ i1 18)) (lim (if (fx< cap n) cap n)))
-                 (bind ((acc i64) (i2 i64)) (scan-int-fast s (fx+ i1 1) lim d0)
-                   (finish-num s start i1 i2 acc n neg))))))))))
+          ((fx<= (fx+ i1 4) n)
+           (let ((w (bytes-u32-at s i1)))
+             (bind ((acc i64) (pos i64) (nb i64))
+               (if (swar-4d-ok? w)
+                 (parse-digits-4plus s i1 n w)
+                 (let ((b1 (fxand (fxshr w 8) 255)))
+                   (if (not (digit-p b1)) (values d0 (fx+ i1 1) b1)
+                     (let ((a2 (fx+ (fx* d0 10) (fx- b1 48))) (b2 (fxand (fxshr w 16) 255)))
+                       (if (not (digit-p b2)) (values a2 (fx+ i1 2) b2)
+                         (values (fx+ (fx* a2 10) (fx- b2 48)) (fx+ i1 3) (fxshr w 24)))))))
+               (cond
+                 ((fx= nb 46) (parse-float-fast s i1 pos acc n neg))
+                 ((or (fx= nb 101) (fx= nb 69) (digit-p nb)) (parse-number-slow s start i1 pos n))
+                 (t (values t (json-node (if neg (fx- 0 acc) acc)) pos))))))
+          (t (parse-number-slow s start i1 (fx+ i1 1) n))))))
 
   ;; Non-negative RFC 8259 numeric fast path using one bytes-u32-at load (non-acyclic 1 compact copy; 0 duplicate inlines).
   (def- (parse-pos-number v) ((s str) (i i64) (n i64)) -> (values bool v i64)
@@ -311,7 +312,7 @@
          (cond
            ((not (digit-p b1))
             (cond
-              ((fx= b1 46) (parse-float-fast s i i (fx+ i 1) (fx- b0 48) n nil))
+              ((fx= b1 46) (parse-float-fast s i (fx+ i 1) (fx- b0 48) n nil))
               ((or (fx= b1 101) (fx= b1 69)) (parse-number-slow s i i (fx+ i 1) n))
               (t (values t (json-node (fx- b0 48)) (fx+ i 1)))))
            ((fx= b0 48) (values nil (json-node "leading zero in JSON number") i))
@@ -326,7 +327,7 @@
                   (if (not (digit-p b2)) (values a2 (fx+ i 2) b2)
                     (values (fx+ (fx* a2 10) (fx- b2 48)) (fx+ i 3) (fxshr w 24)))))
               (cond
-                ((fx= nb 46) (parse-float-fast s i i pos acc n nil))
+                ((fx= nb 46) (parse-float-fast s i pos acc n nil))
                 ((or (fx= nb 101) (fx= nb 69) (digit-p nb)) (parse-number-slow s i i pos n))
                 (t (values t (json-node acc) pos))))))))))
 
@@ -396,10 +397,9 @@
   (def- (parse-obj-array v) ((s str) (i i64) (n i64) (du i64)) -> (values bool v i64)
     (let ((du2 (fx+ du 2))) (obj-arr-unroll 0 7 i ())))
 
-  ;; Fills fresh unique dst[idx..0] backwards from reversed element list acc in one zero-alloc pass (no reverse, no
-  ;; apply vec, no old-gen write barriers).
-  (def- (fill-rev-vec v) ((acc (list v)) (dst (!vec v)) (idx i64)) -> (vec v)
-    (if (fx< idx 0) (let ((done dst)) done) (fill-rev-vec (cdr acc) (vec-set dst idx (car acc)) (fx- idx 1))))
+  ;; Fills fresh unique dst[idx..0] backwards from reversed element list acc (dst at param 0 -> __pwf, 0 write barriers).
+  (def- (fill-rev-vec v) ((dst (!vec v)) (acc (list v)) (idx i64)) -> (vec v)
+    (if (fx< idx 0) (let ((done dst)) done) (fill-rev-vec (vec-set dst idx (car acc)) (cdr acc) (fx- idx 1))))
 
   ;; Parses elements past the unrolled prefix, consing them onto acc (newest first) while counting cnt, then fills dst at ']'.
   (def- (parse-array-loop v) ((s str) (i i64) (n i64) (acc (list v)) (cnt i64) (du i64)) -> (values bool v i64)
@@ -407,7 +407,7 @@
       (cond
         ((not ok) (values nil val next))
         (more (parse-array-loop s next n (cons val acc) (fx+ cnt 1) du))
-        (t (values t (json-node (fill-rev-vec acc (vec-make (fx+ cnt 1) val) (fx- cnt 1))) next)))))
+        (t (values t (json-node (fill-rev-vec (vec-make (fx+ cnt 1) val) acc (fx- cnt 1))) next)))))
 
   ;; Compile-time 1..5 unroller for general non-empty JSON arrays (zero cons cells for length <= 5, compact code size).
   (defmacro arr-unroll (k maxk pos vs)
@@ -448,6 +448,16 @@
                (values -1 "expected string key in JSON object" nx))))
           ((fx< b 0) (values -1 "unterminated JSON object" j))
           (t (values -1 "expected ',' or '}' in JSON object" j))))))
+
+  ;; Cold whitespace/error separator continuation for parse-object-first (non-acyclic 1 copy, shrinks parse-object-first ~1 KB).
+  (def- (parse-obj-first-slow v) ((s str) (v-next i64) (n i64) (kstr str) (val v) (du i64)) -> (values bool v i64)
+    (if (fx< (len s) 0)
+      (parse-obj-first-slow s v-next n kstr val du)
+      (bind ((tag i64) (msg str) (pos i64)) (parse-obj-sep-slow s v-next n)
+        (cond
+          ((fx= tag 1) (let (((e (!map str v)) (map))) (parse-object-loop s pos n (map-put e kstr val) du)))
+          ((fx= tag 0) (let (((e (map str v)) (map))) (values t (json-node (map-put e kstr val)) pos)))
+          (t (values nil (json-node msg) pos))))))
 
   ;; General non-loop first-member object parser: direct inline bytes-u56-at value dispatch (zero defmacro compile bloat!),
   ;; 1/2/4-digit int and 3-frac-digit float fast paths (all other forms fall back), and direct 1-key map-put.
@@ -496,14 +506,9 @@
                 ((fx= b1 125) (let (((e (map str v)) (map))) (values t (json-node (map-put e kstr val)) (fx+ v-next 1))))
                 ((and (fx= b1 44) (fx< (fx+ v-next 1) n) (fx= (byte s (fx+ v-next 1)) 34))
                  (let (((e (!map str v)) (map))) (parse-object-loop s (fx+ v-next 1) n (map-put e kstr val) du)))
-                (t
-                 (bind ((tag i64) (msg str) (pos i64)) (parse-obj-sep-slow s v-next n)
-                   (cond
-                     ((fx= tag 1) (let (((e (!map str v)) (map))) (parse-object-loop s pos n (map-put e kstr val) du)))
-                     ((fx= tag 0) (let (((e (map str v)) (map))) (values t (json-node (map-put e kstr val)) pos)))
-                     (t (values nil (json-node msg) pos))))))))))))
+                (t (parse-obj-first-slow s v-next n kstr val du)))))))))
 
-  ;; Hot object-member loop for keys 2..N (strictly 5-reg self-tail-recursive, compact 1-copy key/value paths for tiny binary size).
+  ;; Hot object-member loop for keys 2..N (strictly 5-reg self-tail-recursive, compact inline str/num/null fast paths).
   (def- (parse-object-loop v) ((s str) (i i64) (n i64) (m (!map str v)) (du i64)) -> (values bool v i64)
     (bind ((kok bool) (key str) (k-next i64)) (parse-string s i n)
       (cond
@@ -520,6 +525,10 @@
                (cond
                  ((fx= vb 34) (bind ((sok bool) (st str) (sn i64)) (parse-string s vp n) (values sok (json-node st) sn)))
                  ((and (fx>= vb 48) (fx<= vb 57)) (parse-pos-number s vp n))
+                 ((fx= vb 45) (parse-num-cold s vp (fx+ vp 1) n t))
+                 ((and (fx= vb 116) (fx<= (fx+ vp 4) n) (fx= (bytes-u32-at s vp) 1702195828)) (values t (json-node 'json-true) (fx+ vp 4)))
+                 ((and (fx= vb 102) (fx<= (fx+ vp 5) n) (fx= (bytes-u32-at s vp) 1936482662) (fx= (byte s (fx+ vp 4)) 101)) (values t (json-node 'json-false) (fx+ vp 5)))
+                 ((and (fx= vb 110) (fx<= (fx+ vp 4) n) (fx= (bytes-u32-at s vp) 1819047278)) (values t (json-node 'json-null) (fx+ vp 4)))
                  (t (parse-value s vp n (fx+ du 2)))))
              (parse-colon-val-slow s k-next n du))
            (if (not vok) (values nil val v-next)
@@ -606,8 +615,7 @@
               (let ((b (byte s j)))
                 (cond
                   ((fx= b 93)
-                   (let ((arr (if (fx= cnt 0) (vec val) (fill-rev-vec acc (vec-make (fx+ cnt 1) val) (fx- cnt 1)))))
-                     (parse-deep-vm s (fx+ j 1) n (fx- du 2) 1 (json-node arr) rest)))
+                   (parse-deep-vm s (fx+ j 1) n (fx- du 2) 1 (json-node (fill-rev-vec (vec-make (fx+ cnt 1) val) acc (fx- cnt 1))) rest))
                   ((fx= b 44)
                    (parse-deep-vm s (skip-ws-slow s (fx+ j 1) n) n du 0 val (cons (JPArr (cons val acc) (fx+ cnt 1)) rest)))
                   (t (values nil (json-node "expected ',' or ']' in JSON array") j))))))
@@ -632,21 +640,19 @@
       (case (byte s p)
         (34 (bind ((ok bool) (text str) (next i64)) (parse-string s p n) (values ok (json-node text) next)))
         (123
-         (cond
-           ((fx>= du 256) (values nil (json-node "JSON nesting depth exceeded") p))
-           ((fx>= du 24) (parse-deep-vm s p n du 0 (json-node nil) nil))
-           (t (let ((p1 (skip-ws s (fx+ p 1) n)))
-                (cond
-                  ((fx>= p1 n) (values nil (json-node "expected string key in JSON object") p1))
-                  ((fx= (byte s p1) 125) (values t (json-node (map)) (fx+ p1 1)))
-                  ((fx= (byte s p1) 34) (parse-object-first s p1 n du))
-                  (t (values nil (json-node "expected string key in JSON object") p1)))))))
+         (if (fx>= du 24)
+           (parse-deep-vm s p n du 0 (json-node nil) nil)
+           (let ((p1 (skip-ws s (fx+ p 1) n)))
+             (cond
+               ((fx>= p1 n) (values nil (json-node "expected string key in JSON object") p1))
+               ((fx= (byte s p1) 125) (values t (json-node (map)) (fx+ p1 1)))
+               ((fx= (byte s p1) 34) (parse-object-first s p1 n du))
+               (t (values nil (json-node "expected string key in JSON object") p1))))))
         (91
-         (cond
-           ((fx>= du 256) (values nil (json-node "JSON nesting depth exceeded") p))
-           ((fx>= du 24) (parse-deep-vm s p n du 0 (json-node nil) nil))
-           (t (let ((p1 (skip-ws s (fx+ p 1) n)))
-                (if (and (fx< p1 n) (fx= (byte s p1) 93)) (values t (json-node #()) (fx+ p1 1)) (parse-array s p1 n du))))))
+         (if (fx>= du 24)
+           (parse-deep-vm s p n du 0 (json-node nil) nil)
+           (let ((p1 (skip-ws s (fx+ p 1) n)))
+             (if (and (fx< p1 n) (fx= (byte s p1) 93)) (values t (json-node #()) (fx+ p1 1)) (parse-array s p1 n du)))))
         (116 (if (and (fx<= (fx+ p 4) n) (fx= (bytes-u32-at s p) 1702195828)) (values t (json-node 'json-true) (fx+ p 4)) (unexpected-char p)))
         (102 (if (and (fx<= (fx+ p 5) n) (fx= (bytes-u32-at s p) 1936482662) (fx= (byte s (fx+ p 4)) 101)) (values t (json-node 'json-false) (fx+ p 5)) (unexpected-char p)))
         (110 (if (and (fx<= (fx+ p 4) n) (fx= (bytes-u32-at s p) 1819047278)) (values t (json-node 'json-null) (fx+ p 4)) (unexpected-char p)))
@@ -703,14 +709,17 @@
     (cond ((fx< (len s) 0) (skip-ws-slow s i n)) ((fx>= i n) i)
           ((fx= n (len s)) (bytes-skip-ws s i)) (t (bytes-skip-json-ws s i n))))
 
-  ;; Scans plain UTF-8 bytes in s[i..n) via 8B u64 SWAR fast path (zero SIMD call on 0..7B spans between escapes).
+  ;; Scans plain UTF-8 bytes in s[i..n) via carry-free 8B u64 SWAR first-word check + SIMD tail (non-acyclic 1 copy).
   (def- scan-str-stop ((s str) (i i64) (n i64)) -> i64
-    (if (fx>= i n) n
-      (let ((j0 (if (fx<= (fx+ i 8) n)
-                  (let ((m (swar-bad-u64 (bytes-u64-at s i))))
-                    (if (not (u64= m 0)) (fx+ i (fxshr (i64-ctz m) 3)) (bytes-find-json-special s (fx+ i 8) n)))
-                  (bytes-find-json-special s i n))))
-        (if (or (fx>= j0 n) (fx< (byte s j0) 128)) j0 (scan/scan-plain s j0 n)))))
+    (cond
+      ((fx< (len s) 0) (scan-str-stop s i n))
+      ((fx>= i n) n)
+      (t
+       (let ((j0 (if (fx<= (fx+ i 8) n)
+                   (let ((m (swar-bad-u64 (bytes-u64-at s i))))
+                     (if (not (u64= m 0)) (fx+ i (fxshr (i64-ctz m) 3)) (bytes-find-json-special s (fx+ i 8) n)))
+                   (bytes-find-json-special s i n))))
+         (if (or (fx>= j0 n) (fx< (byte s j0) 128)) j0 (scan/scan-plain s j0 n))))))
 
   ;; Escapes s[0..n) from first special byte j into affine !strbuf under 64 MiB limit (non-acyclic, 1 copy).
   (def- quote-str-slow ((s str) (j i64) (n i64)) -> str
@@ -779,32 +788,22 @@
   (def strbuf-push-json-field-bool! ((sb !strbuf) (prefix str) (v bool)) -> !strbuf
     (check-json-cap! (strbuf-push-str! (strbuf-push-str! sb prefix) (if v "true" "false"))))
 
-  ;; Appends s[i..end) JSON-escaped without closing quote via direct SIMD bytes-find-json-special and 1-byte tail fast path.
+  ;; Appends s[i..end) JSON-escaped without closing quote via direct SIMD bytes-find-json-special.
   (def- push-json-open-body! ((sb !strbuf) (s str) (i i64) (end i64) (checked bool)) -> !strbuf
-    (cond
-      ((fx>= i end) (if checked (check-json-cap! sb) sb))
-      ((fx= (fx+ i 1) end)
-       (let* ((b (byte s i))
-              ((sb1 !strbuf) (if (and (fx>= b 32) (fx< b 128) (not (fx= b 34)) (not (fx= b 92)))
-                               (strbuf-push-byte! sb b)
-                               (push-esc sb b))))
-         (if checked (check-json-cap! sb1) sb1)))
-      (t
-       (let ((j0 (bytes-find-json-special s i end)))
-         (if (fx>= j0 end)
-           (let (((sb1 !strbuf) (strbuf-push-slice! sb s i end)))
-             (if checked (check-json-cap! sb1) sb1))
-           (let* ((j (if (fx< (byte s j0) 128) j0 (scan/scan-plain s j0 end)))
-                  ((sb1 !strbuf) (cond
-                                   ((fx> j (fx+ i 1)) (strbuf-push-slice! sb s i j))
-                                   ((fx> j i) (strbuf-push-byte! sb (byte s i)))
-                                   (t sb))))
-             (if (fx>= j end)
-               (if checked (check-json-cap! sb1) sb1)
-               (let (((sb2 !strbuf) (push-esc sb1 (byte s j))))
-                 (if (and checked (fx> (strbuf-len sb2) 67108864))
-                   (error "String length limit exceeded (limit 67108864 bytes)\n")
-                   (push-json-open-body! sb2 s (fx+ j 1) end checked))))))))))
+    (if (fx>= i end)
+      (if checked (check-json-cap! sb) sb)
+      (let ((j0 (bytes-find-json-special s i end)))
+        (if (fx>= j0 end)
+          (let (((sb1 !strbuf) (strbuf-push-slice! sb s i end)))
+            (if checked (check-json-cap! sb1) sb1))
+          (let* ((j (if (fx< (byte s j0) 128) j0 (scan/scan-plain s j0 end)))
+                 ((sb1 !strbuf) (if (fx> j i) (strbuf-push-slice! sb s i j) sb)))
+            (if (fx>= j end)
+              (if checked (check-json-cap! sb1) sb1)
+              (let (((sb2 !strbuf) (push-esc sb1 (byte s j))))
+                (if (and checked (fx> (strbuf-len sb2) 67108864))
+                  (error "String length limit exceeded (limit 67108864 bytes)\n")
+                  (push-json-open-body! sb2 s (fx+ j 1) end checked)))))))))
 
   ;; Appends prefix-q (ending with opening '"') and JSON-escaped slice s[lo..hi) without closing '"' (fused into next prefix).
   ;; Enforces the aggregate 64 MiB output cap unconditionally on every growth path (raises matching quote-str).
@@ -821,19 +820,7 @@
               (cond
                 ((fx= lo hi) sb1)
                 ((fx> slen rem) (error "String length limit exceeded (limit 67108864 bytes)\n"))
-                (t
-                 (let ((checked (or (fx> slen 65536) (fx> slen (fx/ rem 6))))
-                       (j0 (bytes-find-json-special s lo hi)))
-                   (if (fx>= j0 hi)
-                     (strbuf-push-slice! sb1 s lo hi)
-                     (let* ((j (if (fx< (byte s j0) 128) j0 (scan/scan-plain s j0 hi)))
-                            ((sb2 !strbuf) (if (fx> j lo) (strbuf-push-slice! sb1 s lo j) sb1)))
-                       (if (fx>= j hi)
-                         (if checked (check-json-cap! sb2) sb2)
-                         (let (((sb3 !strbuf) (push-esc sb2 (byte s j))))
-                           (if (and checked (fx> (strbuf-len sb3) limit))
-                             (error "String length limit exceeded (limit 67108864 bytes)\n")
-                             (push-json-open-body! sb3 s (fx+ j 1) hi checked)))))))))))))))
+                (t (push-json-open-body! sb1 s lo hi (or (fx> slen 65536) (fx> slen (fx/ rem 6))))))))))))
 
   ;; Appends prefix-q (ending with opening '"') and JSON-escaped string v without closing '"' (fused into next prefix).
   (def strbuf-push-json-field-str-open! ((sb !strbuf) (prefix-q str) (v str)) -> !strbuf
@@ -896,13 +883,8 @@
 
   ;; Returns the exact decoded UTF-8 member name that quote-str produces (zero-copy when s is already valid UTF-8).
   (def- canonical-json-key ((s str)) -> str
-    (let* ((n (len s))
-           (j (scan/scan-utf8 s 0 n)))
-      (if (fx>= j n)
-        s
-        (let* (((o0 !strbuf) (strbuf-new (fx+ n 32)))
-               ((o1 !strbuf) (if (fx> j 0) (strbuf-push-slice! o0 s 0 j) o0)))
-          (canonical-json-key-sb s (fx+ j 1) n (push-utf8 o1 (byte s j)))))))
+    (let ((n (len s)))
+      (if (fx>= (scan/scan-utf8 s 0 n) n) s (canonical-json-key-sb s 0 n (strbuf-new (fx+ n 32))))))
 
   ;; Precomputes (cons valid-utf8-string-keys all-canonical-string-keys) so valid UTF-8 keys take precedence over
   ;; colliding invalid-UTF-8 string keys and all string keys take precedence over colliding coerced non-string keys.
@@ -929,12 +911,8 @@
   (def- (bigint-within-4300-p a) ((raw-val a) (tag str)) -> bool
     (if (fx< (len tag) 0)
       (bigint-within-4300-p raw-val tag)
-      (let* ((val (json-node raw-val))
-             (negative (< val 0)))
-        (if (if negative (> val -340282366920938463463374607431768211456) (< val 340282366920938463463374607431768211456))
-          t
-          (let ((bound (pow-int-loop 10 4300 1)))
-            (if negative (> val (- 0 bound)) (< val bound)))))))
+      (let* ((val (json-node raw-val)) (av (if (< val 0) (- 0 val) val)))
+        (or (< av 340282366920938463463374607431768211456) (< av (pow-int-loop 10 4300 1))))))
 
   ;; Worklist item for O(1)-stack iterative validation of deeply nested arrays and maps.
   (data (JValW a)
@@ -944,34 +922,25 @@
   ;; Self-tail-recursive validator checking depth <= 128 and integers <= 4300 digits in O(1) Wasm32 stack.
   (def- (validate-work a) ((raw-val a) (depth i64) (have bool) (stk (list (JValW a)))) -> (? str)
     (if (not have)
-      (if (null stk)
-        nil
+      (if (null stk) nil
         (let ((rest (cdr stk)))
           (match (car stk)
             ((JVVec v i n d)
              (if (fx>= i n) (validate-work raw-val d nil rest)
-               (validate-work (vec-ref v i) d t (if (fx< (fx+ i 1) n) (cons (JVVec v (fx+ i 1) n d) rest) rest))))
+               (validate-work (vec-ref v i) d t (cons (JVVec v (fx+ i 1) n d) rest))))
             ((JVMap m ks d)
              (if (null ks) (validate-work raw-val d nil rest)
-               (validate-work (map-get m (car ks)) d t (if (null (cdr ks)) rest (cons (JVMap m (cdr ks) d) rest))))))))
+               (validate-work (map-get m (car ks)) d t (cons (JVMap m (cdr ks) d) rest)))))))
       (let ((val (json-node raw-val)))
         (cond
           ((fixnump val) (validate-work raw-val depth nil stk))
           ((numberp val)
-           (if (bigint-within-4300-p val "")
-             (validate-work raw-val depth nil stk)
-             "json/stringify: integer exceeds 4300 digits"))
-          ((vecp val)
+           (if (bigint-within-4300-p val "") (validate-work raw-val depth nil stk) "json/stringify: integer exceeds 4300 digits"))
+          ((or (vecp val) (mapp val))
            (cond
              ((fx>= depth 128) "json/stringify: nesting depth exceeds 128")
-             ((fx= (vec-len val) 0) (validate-work raw-val depth nil stk))
-             (t (validate-work raw-val depth nil (cons (JVVec val 0 (vec-len val) (fx+ depth 1)) stk)))))
-          ((mapp val)
-           (if (fx>= depth 128)
-             "json/stringify: nesting depth exceeds 128"
-             (let ((ks (map-keys val)))
-               (if (null ks) (validate-work raw-val depth nil stk)
-                 (validate-work raw-val depth nil (cons (JVMap val ks (fx+ depth 1)) stk))))))
+             ((vecp val) (validate-work raw-val depth nil (cons (JVVec val 0 (vec-len val) (fx+ depth 1)) stk)))
+             (t (validate-work raw-val depth nil (cons (JVMap val (map-keys val) (fx+ depth 1)) stk)))))
           (t (validate-work raw-val depth nil stk))))))
 
   ;; Leaves one code byte in the builder: 1 nesting depth, 2 integer digits, 3 string size.
@@ -1021,43 +990,30 @@
                 ((stringp mv)
                  (let (((o2 !strbuf) (write-quoted o1 mv)))
                    (if (and (fx> (string-length mv) 65536) (fx= (strbuf-len o2) 1)) o2 (strbuf-push-byte! o2 125))))
-                ((fixnump mv)
-                 (if (and (fx>= mv 0) (fx< mv 10))
-                   (strbuf-push-u16! o1 (fxor (fx+ 48 mv) 32000))
-                   (strbuf-push-byte! (strbuf-push-i64! o1 mv) 125)))
+                ((fixnump mv) (strbuf-push-byte! (strbuf-push-i64! o1 mv) 125))
                 ((or (eq mv 'json-true) (eq mv t) (eq mv 'json-null) (null mv))
                  (strbuf-push-byte!
                    (strbuf-push-u32! o1 (if (or (eq mv 'json-true) (eq mv t)) 1702195828 1819047278)) 125))
-                ((eq mv 'json-false) (strbuf-push-u16! (strbuf-push-u32! o1 1936482662) 32101))
-                ((f64p mv) (strbuf-push-byte! (scan/strbuf-push-json-f64! mv o1) 125))
+                ((f64p mv) (strbuf-push-byte! (scan/push-json-f64! o1 mv) 125))
                 (t (let (((o2 !strbuf) (write-val o1 mv depth (inherit-off off)))) (after-child o2 (strbuf-push-byte! o2 125)))))))))))
 
-  ;; Expands the step after a child write into builder o: a failed child leaves only its code byte (kept), a builder
-  ;; past the 64 MiB size limit fails with code 3 at once (so it never grows toward the runtime's builder cap), and
-  ;; anything else continues with next.
+  ;; Checks child write result o: keeps 1-byte failure codes, fails with code 3 past 64 MiB, else runs next.
   (defmacro after-child (o next)
     `(let ((child-len (strbuf-len ,o)))
        (cond ((fx= child-len 1) ,o) ((fx> child-len 67108864) (fail-with ,o 3)) (t ,next))))
 
-  ;; Appends the RFC 8259 escape of one special byte, or the lossy Latin-1 \u00XX of an invalid UTF-8 byte, using
-  ;; inline 16-bit and 32-bit strbuf word stores (zero rt_fbip_strbuf_push_str calls).
+  ;; Appends the RFC 8259 escape of one special byte, or lossy Latin-1 \u00XX of an invalid UTF-8 byte (non-acyclic 1 copy).
   (def- push-esc ((out !strbuf) (b i64)) -> !strbuf
-    (case b
-      (34 (strbuf-push-u16! out 8796))
-      (92 (strbuf-push-u16! out 23644))
-      (8  (strbuf-push-u16! out 25180))
-      (12 (strbuf-push-u16! out 26204))
-      (10 (strbuf-push-u16! out 28252))
-      (13 (strbuf-push-u16! out 29276))
-      (9  (strbuf-push-u16! out 29788))
-      (else
-       (let ((hi (byte "0123456789abcdef" (fxshr b 4)))
-             (lo (byte "0123456789abcdef" (fxand b 15))))
-         (strbuf-push-u16! (strbuf-push-u32! out 808482140) (fxor hi (fxshl lo 8)))))))
+    (if (fx< b 0)
+      (push-esc out b)
+      (let ((w (case b (34 8796) (92 23644) (8 25180) (12 26204) (10 28252) (13 29276) (9 29788) (else 0))))
+        (if (not (fx= w 0))
+          (strbuf-push-u16! out w)
+          (let ((hi (byte "0123456789abcdef" (fxshr b 4)))
+                (lo (byte "0123456789abcdef" (fxand b 15))))
+            (strbuf-push-u16! (strbuf-push-u32! out 808482140) (fxor hi (fxshl lo 8))))))))
 
-  ;; Appends s[i..n) given its first special byte at j, escaping each one, then the closing quote.
-  ;; checked (strings over 64 KiB) fails with code 3 as soon as the builder passes the size limit, since escapes can
-  ;; grow a string sixfold.
+  ;; Appends s[i..n) from first special byte j, escaping each special and enforcing the 64 MiB cap when checked.
   (def- write-escape-loop ((s str) (i i64) (j i64) (n i64) (checked bool) (out !strbuf)) -> !strbuf
     (let (((o1 !strbuf) (if (fx> j i) (strbuf-push-slice! out s i j) out)))
       (if (fx>= j n)
@@ -1073,7 +1029,7 @@
     `(let ((pb--b ,b))
        (and (fx< (fxand (fx- pb--b 32) 255) 96) (not (fx= pb--b 34)) (not (fx= pb--b 92)))))
 
-  ;; Finishes quoting s[0..n) given first stop j0 (j0 < 0 scans n > 8: 9..16B inline 2x u64 SWAR, else SIMD; out param 0 -> __pwf).
+  ;; Finishes quoting s[0..n) given first stop j0 (j0 < 0 scans n > 8: 9..16B inline carry-free u64 SWAR, else SIMD; __pwf).
   (def- write-quoted-from ((out !strbuf) (s str) (j0 i64) (n i64)) -> !strbuf
     (cond
       ((fx< (string-length s) 0) (write-quoted-from out s j0 n))
@@ -1129,10 +1085,11 @@
              (write-quoted-from out s (fxshr (i64-ctz m0) 3) n))))
         (else (write-quoted-from out s -1 n)))))
 
-  ;; Appends a quoted member name and its colon; a failed name write leaves only its code byte.
+  ;; Appends a quoted member name and its colon; a failed name write leaves only its code byte (non-acyclic 1 copy).
   (def- write-key ((key str) (out !strbuf)) -> !strbuf
-    (let (((o !strbuf) (write-quoted out key)))
-      (if (fx= (strbuf-len o) 1) o (strbuf-push-byte! o 58))))
+    (if (fx< (len key) 0) (write-key key out)
+      (let (((o !strbuf) (write-quoted out key)))
+        (if (fx= (strbuf-len o) 1) o (strbuf-push-byte! o 58)))))
 
   ;; Cold BigInt serializer checking the 4300-digit cap (non-acyclic so write-val stays compact on fixnums).
   (def- (write-bigint a) ((raw-val a) (out !strbuf) (tag str)) -> !strbuf
@@ -1148,28 +1105,23 @@
     `(let ((wi--v (json-node ,raw-val)))
        (if (fixnump wi--v) (strbuf-push-i64! ,out wi--v) (write-bigint wi--v ,out ""))))
 
-  ;; Appends elements i..n of v after its opening bracket (out at param 0 -> __pwf, 0 rt_x64_wr_slow!, early ']' at i+1==n).
+  ;; Appends elements i..n of v after its opening bracket (compact shared comma/close path, __pwf, inline str/f64/1-key).
   (def- (write-vec-loop a sh) ((out !strbuf) (v (JsonArr a)) (i i64) (n i64) (depth i64) (eshape sh)) -> !strbuf
     (cond
       ((fx> (strbuf-len out) 67108864) (fail-with out 3))
       ((fx>= i n) (strbuf-push-byte! out 93))
       (t
        (let ((el (vec-ref v i)))
-         (cond
-           ((stringp el)
-            (let* (((o1 !strbuf) (if (fx= i 0) out (strbuf-push-byte! out 44)))
-                   ((o2 !strbuf) (write-quoted o1 el)))
-              (cond
-                ((and (fx> (string-length el) 65536) (fx= (strbuf-len o2) 1)) o2)
-                ((fx>= (fx+ i 1) n) (strbuf-push-byte! o2 93))
-                (t (write-vec-loop o2 v (fx+ i 1) n depth eshape)))))
-           ((and (mapp el) (fx< depth 12) (fx= (len el) 1))
-            (let (((o2 !strbuf) (write-map-single out el eshape (fx+ depth 1) (fx> i 0))))
-              (cond ((fx= (strbuf-len o2) 1) o2) ((fx>= (fx+ i 1) n) (strbuf-push-byte! o2 93)) (t (write-vec-loop o2 v (fx+ i 1) n depth eshape)))))
-           (t
-            (let* (((o1 !strbuf) (if (fx= i 0) out (strbuf-push-byte! out 44)))
-                   ((o2 !strbuf) (write-val o1 el depth eshape)))
-              (cond ((fx= (strbuf-len o2) 1) o2) ((fx>= (fx+ i 1) n) (strbuf-push-byte! o2 93)) (t (write-vec-loop o2 v (fx+ i 1) n depth eshape))))))))))
+         (if (and (mapp el) (fx< depth 12) (fx= (len el) 1))
+           (let (((o2 !strbuf) (write-map-single out el eshape (fx+ depth 1) (fx> i 0))))
+             (cond ((fx= (strbuf-len o2) 1) o2) ((fx>= (fx+ i 1) n) (strbuf-push-byte! o2 93)) (t (write-vec-loop o2 v (fx+ i 1) n depth eshape))))
+           (let* (((o1 !strbuf) (if (fx= i 0) out (strbuf-push-byte! out 44)))
+                  ((o2 !strbuf)
+                   (cond
+                     ((stringp el) (write-quoted o1 el))
+                     ((f64p el) (scan/push-json-f64! o1 el))
+                     (t (write-val o1 el depth eshape)))))
+             (cond ((fx= (strbuf-len o2) 1) o2) ((fx>= (fx+ i 1) n) (strbuf-push-byte! o2 93)) (t (write-vec-loop o2 v (fx+ i 1) n depth eshape)))))))))
 
   ;; Classifies map keys for one pass: 0 when every key is a plain <=64 KiB string needing no escape (copied as is),
   ;; 1 when every key is valid UTF-8 text, 2 when a non-string or invalid UTF-8 key needs the coercing writer.
@@ -1185,29 +1137,26 @@
               ((fx= (scan/scan-utf8 key 0 n) n) (keys-class (cdr keys) 1))
               (t 2)))))))
 
-  ;; Packs sorted string keys into a flat (vec str) and (for cls=0) preformatted compact prefixes '{"k0":' / ',"ki":'.
-  (def- (fill-shape-keys k) ((ks (list k)) (i i64) (plain bool) (kv (!vec str)) (pv (!vec str)) (kbytes i64))
-    -> (values (vec str) (vec str) i64)
+  ;; Packs sorted string keys (0..k-1) and (for cls=0) preformatted prefixes (2k..3k-1) into one flat affine vector av.
+  (def- (fill-shape-keys k sh) ((ks (list k)) (i i64) (klen i64) (plain bool) (av (!vec sh))) -> (!vec sh)
     (if (null ks)
-      (values kv pv kbytes)
+      av
       (let* (((key str) (json-node (car ks)))
-             (pref (if plain (cat (if (fx= i 0) "{\"" ",\"") key "\":") ""))
-             ((kv1 (!vec str)) (vec-set kv i key))
-             ((pv1 (!vec str)) (if plain (vec-set pv i pref) pv)))
-        (fill-shape-keys (cdr ks) (fx+ i 1) plain kv1 pv1
-          (let ((nk (fx+ kbytes (fx+ (len key) 4)))) (if (fx> nk 65537) 65537 nk))))))
+             ((av1 (!vec sh)) (vec-set av i (json-node key)))
+             ((av2 (!vec sh)) (if plain (vec-set av1 (fx+ i (fxshl klen 1)) (json-node (cat (if (fx= i 0) "{\"" ",\"") key "\":"))) av1)))
+        (fill-shape-keys (cdr ks) (fx+ i 1) klen plain av2))))
 
-  ;; Builds aligned child shapes (vec sh) and accumulates saturated estimated byte length for map m's keys.
-  (def- (fill-kid-shapes v sh) ((m (map str v)) (kv (vec str)) (i i64) (n i64) (depth i64) (levels i64)
-                                (budget i64) (est i64) (cv (!vec sh))) -> (values (vec sh) i64 i64)
+  ;; Builds aligned child shapes into av[k..2k-1] in place and accumulates saturated estimated byte length for map m's keys.
+  (def- (fill-kid-shapes v sh) ((m (map str v)) (i i64) (n i64) (depth i64) (levels i64)
+                                (budget i64) (est i64) (av (!vec sh))) -> (values (vec sh) i64 i64)
     (if (fx>= i n)
-      (values cv est budget)
-      (bind (kid (eb i64) (rest i64)) (shape-of (map-get m (vec-ref kv i)) depth levels budget)
-        (let ((ns (fx+ est eb)))
-          (fill-kid-shapes m kv (fx+ i 1) n depth levels rest (if (fx> ns 65537) 65537 ns) (vec-set cv i kid))))))
+      (values av est budget)
+      (let (((key str) (json-node (vec-ref av i))))
+        (bind (kid (eb i64) (rest i64)) (shape-of (map-get m key) depth levels budget)
+          (let ((ns (fx+ est (fx+ (fx+ (len key) 4) eb))))
+            (fill-kid-shapes m (fx+ i 1) n depth levels rest (if (fx> ns 65537) 65537 ns) (vec-set av (fx+ i n) kid)))))))
 
-  ;; Shape hints let same-shaped siblings reuse one canonical sorted key vector, preformatted prefixes, and saturated
-  ;; byte-size estimate (capped at 65537 so nested DAGs never wrap 61-bit fixnums) for top-level strbuf pre-sizing.
+  ;; Shape hints let same-shaped siblings reuse one flat 3*k key/kid/prefix vector and saturated byte-size estimate.
   (def- (shape-of a sh) ((raw a) (depth i64) (levels i64) (budget i64)) -> (values sh i64 i64)
     (let ((val (json-node raw)))
       (cond
@@ -1223,13 +1172,12 @@
                     (cls (keys-class keys 0)))
                (if (fx= cls 2)
                  (values (json-node nil) (if (fx> k 4096) 65537 (fx* k 16)) (fx- budget k))
-                 (let ((plain (fx= cls 0)))
-                   (bind ((kvec (vec str)) (pvec (vec str)) (kbytes i64))
-                         (fill-shape-keys keys 0 plain (vec-make k "") (vec-make (if plain k 0) "") 2)
-                     (bind ((cvec (vec sh)) (vbytes i64) (rest i64))
-                           (fill-kid-shapes (json-node val) kvec 0 k (fx+ depth 1) (fx- levels 1)
-                             (fx- budget k) kbytes (vec-make k (json-node nil)))
-                       (values (json-node (vec 'json--mshape cls k kvec pvec cvec)) vbytes rest)))))))))
+                 (let* ((plain (fx= cls 0))
+                        ((av0 (!vec sh))
+                         (fill-shape-keys keys 0 k plain (vec-make (if plain (fx+ k (fxshl k 1)) (fxshl k 1)) (json-node nil)))))
+                   (bind ((av (vec sh)) (vbytes i64) (rest i64))
+                         (fill-kid-shapes (json-node val) 0 k (fx+ depth 1) (fx- levels 1) (fx- budget k) 2 av0)
+                     (values (json-node (vec 'json--mshape cls k av)) vbytes rest))))))))
         ((and (vecp val) (fx> (vec-len val) 0))
          (bind (e (eb i64) (rest i64)) (shape-of (vec-ref val 0) (fx+ depth 1) (fx- levels 1) (fx- budget 1))
            (let* ((vn (vec-len val))
@@ -1239,13 +1187,26 @@
              (values (json-node (vec 'json--ashape e)) ve rest))))
         (t (values (json-node nil) 5 (fx- budget 1))))))
 
-  ;; The hint built for the first of several siblings: skips speculative shape-of on scalars, 1-key maps, and mismatches.
+  ;; Checks in O(k) time (0 allocs) that map m contains every key in flat shape vector av[0..k-1].
+  (def- (shape-keys-match-p v sh) ((m (map str v)) (av (vec sh)) (i i64) (k i64)) -> bool
+    (cond
+      ((fx>= i k) t)
+      ((map-has m (json-node (vec-ref av i))) (shape-keys-match-p m av (fx+ i 1) k))
+      (t nil)))
+
+  ;; The hint built for the first of several siblings (non-acyclic 1 copy via siblings>=0, verifies map key-set parity).
   (def- (sibling-shape a sh) ((first a) (second a) (depth i64) (siblings i64)) -> sh
-    (let ((e0 (json-node first)) (e1 (json-node second)))
-      (if (or (and (mapp e0) (mapp e1) (fx>= (map-len e0) 2) (fx= (map-len e0) (map-len e1)))
-              (and (vecp e0) (vecp e1) (fx> (vec-len e0) 0) (fx> (vec-len e1) 0)))
-        (bind (shape (_eb i64) (_rest i64)) (shape-of first depth 8 (if (fx< siblings 32) (fx* 8 siblings) 256)) shape)
-        (json-node nil))))
+    (if (fx< siblings 0)
+      (sibling-shape first second depth siblings)
+      (let ((e0 (json-node first)) (e1 (json-node second)))
+        (if (or (and (mapp e0) (mapp e1) (fx>= (map-len e0) 2) (fx= (map-len e0) (map-len e1)))
+                (and (vecp e0) (vecp e1) (fx> (vec-len e0) 0) (fx> (vec-len e1) 0)))
+          (bind (shape (_eb i64) (_rest i64)) (shape-of first depth 8 (if (fx< siblings 32) (fx* 8 siblings) 256))
+            (let ((sv (json-node shape)))
+              (if (and (mapp e0) (not (null sv))
+                       (not (shape-keys-match-p e1 (json-node (vec-ref sv 3)) 0 (vec-ref sv 2))))
+                (json-node nil) shape)))
+          (json-node nil)))))
 
   ;; The hint every value of a map written without shaped emission inherits: 'off and sealed 'json--mshape stay 'off, else nil.
   ;; Acyclic 1-copy def-: inlined at -O2, shared compact copy at -O1/wasm32.
@@ -1254,27 +1215,25 @@
       (if (or (eq sv 'off) (and (vecp sv) (fx>= (len sv) 1) (eq (vec-ref sv 0) 'json--mshape)))
         (json-node 'off) (json-node nil))))
 
-  ;; Closed-world 6-register-param shaped plain-ASCII map emitter (out at param 0, single loop back-edge, compact prefix emit).
+  ;; Closed-world 4-param zero-spill shaped plain-ASCII map emitter (flat 3*k vector av: keys|kids|prefs, __pwf).
   ;; ind packs (i | (n << 16) | (depth << 36)) with n <= 65535; (fx+ ind 1) advances i in 1 instruction.
-  (def- (write-members-shaped v sh) ((out !strbuf) (m (map str v)) (kvec (vec str)) (pvec (vec str)) (cvec (vec sh))
-                                     (ind i64)) -> !strbuf
+  (def- (write-members-shaped v sh) ((out !strbuf) (m (map str v)) (av (vec sh)) (ind i64)) -> !strbuf
     (if (fx> (strbuf-len out) 67108864)
       (fail-with out 3)
       (let ((i (fxand ind 65535)) (n (fxand (fxshr ind 16) 65535)))
         (if (fx>= i n) (strbuf-push-byte! out 125)
-          (let ((key (vec-ref kvec i)) (pref (vec-ref pvec i)))
+          (let ((key (json-node (vec-ref av i))) (pref (json-node (vec-ref av (fx+ i (fxshl n 1))))))
             (if (and (stringp key) (stringp pref))
-              (let* ((val (map-get m key)) (pn (len pref))
+              (let* ((val (map-get m key)) (pn (string-length pref)) (nx (fx+ ind 1))
                      ((o1 !strbuf)
                       (cond
                         ((fx= pn 8) (strbuf-push-u64! out (bytes-u64-at pref 0)))
                         ((fx= pn 7) (strbuf-push-u56! out (bytes-u56-at pref 0)))
-                        (t (strbuf-push-str! out pref))))
-                     (nx (fx+ ind 1)))
+                        (t (strbuf-push-str! out pref)))))
                 (cond
                   ((stringp val)
                    (let (((o2 !strbuf) (write-quoted o1 val)))
-                     (if (and (fx> (string-length val) 65536) (fx= (strbuf-len o2) 1)) o2 (write-members-shaped o2 m kvec pvec cvec nx))))
+                     (if (and (fx> (string-length val) 65536) (fx= (strbuf-len o2) 1)) o2 (write-members-shaped o2 m av nx))))
                   ((fixnump val)
                    (write-members-shaped
                      (cond
@@ -1283,15 +1242,15 @@
                         (let* ((d0 (fxshr (fx* val 205) 11)) (d1 (fx- val (fx* d0 10))))
                           (strbuf-push-u16! o1 (fxor 12336 (fxor d0 (fxshl d1 8))))))
                        (t (strbuf-push-i64! o1 val)))
-                     m kvec pvec cvec nx))
-                  ((f64p val) (write-members-shaped (scan/strbuf-push-json-f64! val o1) m kvec pvec cvec nx))
+                     m av nx))
+                  ((f64p val) (write-members-shaped (scan/push-json-f64! o1 val) m av nx))
                   ((or (eq val 'json-true) (eq val 'json-null))
                    (write-members-shaped
-                     (strbuf-push-u32! o1 (if (eq val 'json-true) 1702195828 1819047278)) m kvec pvec cvec nx))
-                  ((eq val 'json-false) (write-members-shaped (strbuf-push-byte! (strbuf-push-u32! o1 1936482662) 101) m kvec pvec cvec nx))
+                     (strbuf-push-u32! o1 (if (eq val 'json-true) 1702195828 1819047278)) m av nx))
+                  ((eq val 'json-false) (write-members-shaped (strbuf-push-byte! (strbuf-push-u32! o1 1936482662) 101) m av nx))
                   ((and (null val) (not (map-has m key))) (fail-with o1 4))
-                  (t (let (((o2 !strbuf) (write-val o1 val (fxshr ind 36) (vec-ref cvec i))))
-                       (if (fx= (strbuf-len o2) 1) o2 (write-members-shaped o2 m kvec pvec cvec nx))))))
+                  (t (let (((o2 !strbuf) (write-val o1 val (fxshr ind 36) (vec-ref av (fx+ i n)))))
+                       (if (fx= (strbuf-len o2) 1) o2 (write-members-shaped o2 m av nx))))))
               (fail-with out 4)))))))
 
   ;; Writes unhinted members in key order; plain keys (guaranteed <= 64 KiB by keys-class 0) are copied between quotes.
@@ -1310,22 +1269,16 @@
              ((o3 !strbuf) (if (and (not plain) (fx= (strbuf-len o2) 1)) o2 (write-val o2 val depth kids))))
         (after-child o3 (write-members m (cdr keys) kids nil plain depth o3)))))
 
-  ;; Cold helper filtering shadowed/coerced keys for cls=2 maps; on shadowed error returns (ec, accepted prefix)
-  ;; so both write-map and write-deep-vm emit earlier members first and report the first error in exact key order.
+  ;; Cold helper filtering shadowed/coerced keys for cls=2 maps; on shadowed error returns (ec, accepted prefix).
   (def- (filter-deep-slow-keys k v) ((m (map k v)) (keys (list k)) (valid-strs KeySet) (all-strs KeySet)
                                      (seen-bad KeySet) (coerced KeySet) (d i64) (acc (list k))) -> (values i64 (list k))
     (if (null keys)
       (values 0 (reverse acc))
-      (let* ((k0 (car keys))
-             (rk (cdr keys))
-             (kn (json-node k0))
-             (mv (map-get m k0))
-             (is-str (stringp kn))
-             (ks (if is-str kn (str kn)))
-             (fast-ok (and is-str (map-has valid-strs ks)))
-             (ck (if fast-ok "" (canonical-json-key ks)))
+      (let* ((k0 (car keys)) (rk (cdr keys)) (kn (json-node k0)) (mv (map-get m k0))
+             (is-str (stringp kn)) (ks (if is-str kn (str kn))) (ck (canonical-json-key ks))
+             (is-valid (and is-str (eq ck ks)))
              (shadowed (cond
-                         (fast-ok nil)
+                         (is-valid nil)
                          (is-str (or (map-has valid-strs ck) (map-has seen-bad ck)))
                          (t (or (map-has all-strs ck) (map-has coerced ck))))))
         (if shadowed
@@ -1333,24 +1286,32 @@
             (if (null err)
               (filter-deep-slow-keys m rk valid-strs all-strs seen-bad coerced d acc)
               (values (if (equal err "json/stringify: nesting depth exceeds 128") 1 2) (reverse acc))))
-          (let ((sb1 (if (or fast-ok (not is-str)) seen-bad (map-put seen-bad ck t)))
+          (let ((sb1 (if (or is-valid (not is-str)) seen-bad (map-put seen-bad ck t)))
                 (co1 (if is-str coerced (map-put coerced ck t))))
             (filter-deep-slow-keys m rk valid-strs all-strs sb1 co1 d (cons k0 acc)))))))
 
-  ;; Appends a non-empty map's members after its opening brace, choosing the cheapest key writer that is exact (non-acyclic 1 copy).
+  ;; Shared cold cls=2 key filter returning (values err-code filtered-keys) for both write-map and write-deep-vm (1 copy).
+  (def- (slow-map-keys k v) ((m (map k v)) (keys (list k)) (d i64)) -> (values i64 (list k))
+    (if (fx< d -1) (slow-map-keys m keys d)
+      (let ((ksets (string-key-sets keys (map) (map))))
+        (filter-deep-slow-keys m keys (car ksets) (cdr ksets) (map) (map) d nil))))
+
+  ;; Appends a non-empty map's members after its opening brace, learning a verified map-of-maps shape for >= 4 map values.
   (def- (write-map k v sh) ((m (map k v)) (keys (list k)) (off sh) (depth i64) (out !strbuf)) -> !strbuf
     (if (fx< depth -1)
       (write-map m keys off depth out)
-      (let ((cls (keys-class keys 0)))
+      (let* ((cls (keys-class keys 0))
+             (kids (if (and (null (json-node off)) (fx>= (len m) 4) (pairp keys) (pairp (cdr keys)))
+                     (let ((v0 (get m (car keys))))
+                       (if (mapp (json-node v0))
+                         (sibling-shape v0 (get m (car (cdr keys))) depth (len m))
+                         off))
+                     off)))
         (if (fx< cls 2)
-          (write-members m keys off t (fx= cls 0) depth out)
-          (let ((ksets (string-key-sets keys (map) (map))))
-            (bind ((ec i64) (fks (list k)))
-              (filter-deep-slow-keys m keys (car ksets) (cdr ksets) (map) (map) depth nil)
-              (let (((o !strbuf) (write-members m fks off t nil depth out)))
-                (if (or (fx= ec 0) (fx= (strbuf-len o) 1))
-                  o
-                  (fail-with o ec)))))))))
+          (write-members m keys kids t (fx= cls 0) depth out)
+          (bind ((ec i64) (fks (list k))) (slow-map-keys m keys depth)
+            (let (((o !strbuf) (write-members m fks kids t nil depth out)))
+              (if (or (fx= ec 0) (fx= (strbuf-len o) 1)) o (fail-with o ec))))))))
 
   ;; The shape hint for an array's elements: reuses an inherited ashape, honours 'off/'json--no-shape, or calls sibling-shape.
   (defmacro vec-elem-shape (v shape depth)
@@ -1375,43 +1336,29 @@
       (strbuf-push-str! out lit)))
 
   ;; Self-tail-recursive deep JSON serializer invoked for depth >= 12 (O(1) Wasm32 call stack up to depth 128).
-  ;; mode: 0=emit raw-val at depth, 1=check out and advance top frame of stk.
+  ;; mode: 0=emit raw-val at depth, 1=check fail-sentinel (olen==1) and advance stk, 2=advance stk right after '{'.
   (def- (write-deep-vm a) ((raw-val a) (depth i64) (mode i64) (stk (list (JWriteFrame a))) (out !strbuf)) -> !strbuf
     (if (fx= mode 0)
       (let ((val (json-node raw-val)))
         (cond
-          ((vecp val)
+          ((or (vecp val) (mapp val))
            (cond
              ((fx>= depth 128) (fail-with out 1))
-             ((fx= (vec-len val) 0) (write-deep-vm raw-val depth 1 stk (deep-push-str! out "[]")))
-             (t (let ((n (vec-len val)) (d1 (fx+ depth 1)))
-                  (write-deep-vm (vec-ref val 0) d1 0 (cons (JWArr val 1 n d1) stk) (deep-push-str! out "["))))))
-          ((mapp val)
-           (if (fx>= depth 128)
-             (fail-with out 1)
-             (let ((keys (map-keys val)))
-               (if (null keys)
-                 (write-deep-vm raw-val depth 1 stk (deep-push-str! out "{}"))
-                 (let ((cls (keys-class keys 0)) (d1 (fx+ depth 1)) ((o1 !strbuf) (deep-push-str! out "{")))
-                   (if (fx< cls 2)
-                     (write-deep-vm raw-val d1 1 (cons (JWMap val keys t d1 0) stk) o1)
-                     (let ((ksets (string-key-sets keys (map) (map))))
-                       (bind ((ec i64) (fks (list a)))
-                         (filter-deep-slow-keys val keys (car ksets) (cdr ksets) (map) (map) d1 nil)
-                         (write-deep-vm raw-val d1 1 (cons (JWMap val fks t d1 ec) stk) o1)))))))))
-          (t
-           (let (((o1 !strbuf)
-                   (cond
-                     ((numberp val) (if (fixnump val) (deep-push-str! out (str val)) (write-bigint val out "")))
-                     ((or (eq val 'json-null) (null val)) (deep-push-str! out "null"))
-                     ((or (eq val 'json-true) (eq val t)) (deep-push-str! out "true"))
-                     ((eq val 'json-false) (deep-push-str! out "false"))
-                     ((f64p val) (deep-push-str! out (if (f64-finite-p val) (f64->str val) "null")))
-                     (t (write-quoted out (cond ((stringp val) val) ((symbolp val) (str val)) (t (format-sexp val))))))))
-             (write-deep-vm raw-val depth 1 stk o1)))))
+             ((vecp val)
+              (let ((n (vec-len val)) (d1 (fx+ depth 1)))
+                (if (fx= n 0) (write-deep-vm raw-val depth 1 stk (deep-push-str! out "[]"))
+                  (write-deep-vm (vec-ref val 0) d1 0 (cons (JWArr val 1 n d1) stk) (deep-push-str! out "[")))))
+             (t
+              (let ((keys (map-keys val)) (d1 (fx+ depth 1)))
+                (if (null keys)
+                  (write-deep-vm raw-val depth 1 stk (deep-push-str! out "{}"))
+                  (bind ((ec i64) (fks (list a)))
+                    (if (fx< (keys-class keys 0) 2) (values 0 keys) (slow-map-keys val keys d1))
+                    (write-deep-vm raw-val d1 2 (cons (JWMap val fks t d1 ec) stk) (deep-push-str! out "{"))))))))
+          (t (write-deep-vm raw-val depth 1 stk (write-val out val depth (json-node nil))))))
       (let ((olen (strbuf-len out)))
         (cond
-          ((fx= olen 1) out)
+          ((and (fx= mode 1) (fx= olen 1)) out)
           ((fx> olen 67108864) (fail-with out 3))
           ((null stk) out)
           (t
@@ -1430,10 +1377,8 @@
                          ((o2 !strbuf) (write-key (if (stringp key) key (str key)) o1)))
                     (if (fx= (strbuf-len o2) 1) o2 (write-deep-vm val d 0 (cons (JWMap m (cdr keys) nil d end-err) rest) o2))))))))))))
 
-  ;; Appends RFC 8259 JSON for any Alien value at container depth depth. val is any Alien value, not only decoded
-  ;; JSON: symbols and unsupported values become JSON strings (all through write-quoted's size checks). shape is a
-  ;; hint from a same-shaped sibling (or nil): a map with exactly its key set reuses its sorted keys, and an array
-  ;; passes its element shape on. Switches to O(1)-stack write-deep-vm at depth >= 12 for Wasm32 --wasm-compact safety.
+  ;; Appends RFC 8259 JSON for any Alien value at container depth depth, reusing sibling shape hints when matched.
+  ;; Switches to O(1)-stack write-deep-vm at depth >= 12 for Wasm32 --wasm-compact safety.
   (def- (write-val a sh) ((out !strbuf) (raw-val a) (depth i64) (shape sh)) -> !strbuf
     (let ((val (json-node raw-val)))
       (cond
@@ -1441,45 +1386,30 @@
         ((numberp val) (write-int val out))
         ((vecp val)
          (cond
-           ((fx>= depth 128) (fail-with out 1))
            ((fx>= depth 12) (write-deep-vm val depth 0 nil out))
            ((fx= (len val) 0) (strbuf-push-u16! out 23899))
            (t (write-vec-loop (strbuf-push-byte! out 91) val 0 (len val) (fx+ depth 1) (vec-elem-shape val shape depth)))))
         ((mapp val)
          (let ((k (len val)))
            (cond
-             ((fx>= depth 128) (fail-with out 1))
              ((fx>= depth 12) (write-deep-vm val depth 0 nil out))
              ((fx= k 0) (strbuf-push-u16! out 32123))
              ((fx= k 1) (write-map-single out val (inherit-off shape) (fx+ depth 1) nil))
              (t
               (let ((sv0 (json-node shape)) (d1 (fx+ depth 1)))
-                (if (and (fx<= k 65535) (vecp sv0) (fx>= (len sv0) 6) (eq (vec-ref sv0 0) 'json--mshape)
+                (if (and (fx<= k 65535) (vecp sv0) (fx>= (len sv0) 4) (eq (vec-ref sv0 0) 'json--mshape)
                          (fixnump (vec-ref sv0 1)) (fx= (vec-ref sv0 1) 0)
                          (fixnump (vec-ref sv0 2)) (fx= (vec-ref sv0 2) k)
-                         (let ((kv (vec-ref sv0 3)) (pv (vec-ref sv0 4)) (cv (vec-ref sv0 5)))
-                           (and (vecp kv) (vecp pv) (vecp cv)
-                                (fx= (len kv) k) (fx= (len pv) k) (fx= (len cv) k))))
-                  (write-members-shaped out (json-node val) (json-node (vec-ref sv0 3)) (json-node (vec-ref sv0 4))
-                    (json-node (vec-ref sv0 5)) (fxor (fxshl k 16) (fxshl d1 36)))
+                         (let ((av (vec-ref sv0 3))) (and (vecp av) (fx= (len av) (fx+ k (fxshl k 1))))))
+                  (write-members-shaped out (json-node val) (json-node (vec-ref sv0 3)) (fxor (fxshl k 16) (fxshl d1 36)))
                   (write-map val (map-keys val) (inherit-off shape) d1 (strbuf-push-byte! out 123))))))))
         ((or (eq val 'json-null) (null val) (eq val 'json-true) (eq val t))
          (strbuf-push-u32! out (if (or (eq val 'json-null) (null val)) 1819047278 1702195828)))
         ((eq val 'json-false) (strbuf-push-byte! (strbuf-push-u32! out 1936482662) 101))
-        ((f64p val) (scan/strbuf-push-json-f64! val out))
+        ((f64p val) (scan/push-json-f64! out val))
         (t (write-quoted out (if (symbolp val) (str val) (format-sexp val)))))))
 
-  ;; Zero-allocation saturated (<= 65537) serialized byte estimate for small top-level strbuf pre-sizing.
-  (def- (est-bytes a) ((raw a) (depth i64)) -> i64
-    (let ((val (json-node raw)))
-      (cond
-        ((stringp val) (let ((sl (fx+ (len val) 2))) (if (fx> sl 65537) 65537 sl)))
-        ((or (numberp val) (fx>= depth 8)) 8)
-        ((mapp val) (let ((k (len val))) (cond ((fx= k 0) 2) ((fx> k 2048) 65537) (t (fx* k 32)))))
-        ((vecp val) (let ((vn (len val))) (if (fx= vn 0) 2 (let ((eb (est-bytes (vec-ref val 0) (fx+ depth 1)))) (if (or (fx> eb 65536) (fx> vn 65536)) 65537 (let ((x (fx+ 2 (fx* vn (fx+ eb 1))))) (if (fx> x 65537) 65537 x)))))))
-        (t 5))))
-
-  ;; O(1) bounded byte estimate for arrays >= 8 elems: 1-elem est-bytes for n < 64, 3-elem shape-of (+37.5%) for n >= 64 (non-acyclic 1 copy).
+  ;; O(1) bounded byte estimate for arrays >= 8 elems: zero-alloc 1-elem estimate for n < 64, 3-elem shape-of for n >= 64.
   (def- (est-vec-cap a) ((v (JsonArr a)) (d1 i64)) -> i64
     (if (fx< d1 -1)
       (est-vec-cap v d1)
@@ -1491,7 +1421,11 @@
                      (bind (_s1 (b1 i64) (_r1 i64)) (shape-of (vec-ref v (fxshr n 1)) d1 8 64)
                        (bind (_s2 (b2 i64) (_r2 i64)) (shape-of (vec-ref v (fx- n 1)) d1 8 64)
                          (let ((m1 (if (fx< b1 b0) b1 b0))) (if (fx< b2 m1) b2 m1)))))
-                   (est-bytes e0 d1))))
+                   (let ((ev (json-node e0)))
+                     (cond
+                       ((stringp ev) (let ((sl (fx+ (len ev) 2))) (if (fx> sl 65537) 65537 sl)))
+                       ((mapp ev) (let ((k (len ev))) (cond ((fx= k 0) 2) ((fx> k 2048) 65537) (t (fx* k 32)))))
+                       (t 16))))))
         (if (and (fx> eb 0) (fx<= eb 65536))
           (let* ((re (fx* n (fx+ eb 1))) (lo (if large 512 256))
                  (pad (if large (fx+ re (fx+ (fxshr re 2) (fx+ (fxshr re 3) 256))) (fx+ re (fx+ (fxshr re 3) 64)))))
@@ -1509,20 +1443,15 @@
   (def- (top-shape-and-cap a sh) ((raw a) (start-depth i64) (plain bool)) -> (values sh i64)
     (let ((v0 (json-node raw)))
       (cond
-        (plain
-         (values (json-node 'off)
-           (cond ((and (vecp v0) (fx> (len v0) 8)) 4096) ((and (vecp v0) (fx>= (len v0) 4)) 512)
-                 ((and (mapp v0) (fx> (len v0) 4)) 1024) (t 256))))
-        ((and (vecp v0) (fx>= (len v0) 8))
+        ((and (not plain) (vecp v0) (fx>= (len v0) 8))
          (let* ((n (len v0)) (d1 (fx+ start-depth 1))
                 (esh (sibling-shape (vec-ref v0 0) (vec-ref v0 1) d1 n)))
            (values (if (null (json-node esh)) (json-node 'json--no-shape) (json-node (vec 'json--ashape esh))) (est-vec-cap v0 d1))))
-        ((and (mapp v0) (fx>= (len v0) 1) (fx<= (len v0) 4))
+        ((and (not plain) (mapp v0) (fx>= (len v0) 1) (fx<= (len v0) 4))
          (values (json-node nil) (est-root-map-cap v0 (map-keys v0) (fx+ start-depth 1) 256)))
         (t
-         (values (json-node nil)
-           (cond ((and (vecp v0) (fx> (len v0) 8)) 4096) ((and (vecp v0) (fx>= (len v0) 4)) 512)
-                 ((and (mapp v0) (fx> (len v0) 4)) 1024) (t 256)))))))
+         (values (if plain (json-node 'off) (json-node nil))
+           (if (vecp v0) (if (fx> (len v0) 8) 4096 512) 256))))))
 
   ;; Runs the single-builder writer from start-depth: (t . json) or (nil . err), retrying hint-free on failure.
   (def- (write-top a) ((val a) (start-depth i64) (plain bool)) -> (pair bool str)
@@ -1539,8 +1468,10 @@
           ((fx= code 1) (cons nil "json/stringify: nesting depth exceeds 128"))
           (t (cons nil "json/stringify: integer exceeds 4300 digits"))))))
 
-  ;; Non-throwing serializer starting at enclosing container depth start-depth, returning (t . json) or (nil . err).
-  (def (try-stringify-at-depth a) ((val a) (start-depth i64)) -> (pair bool str) (write-top val start-depth nil))
+  ;; Non-throwing serializer starting at enclosing container depth start-depth (clamped >= 0), returning (t . json) or (nil . err).
+  (def (try-stringify-at-depth a) ((val a) (start-depth i64)) -> (pair bool str)
+    (let ((sd (if (fx< start-depth 0) 0 start-depth)))
+      (write-top val sd nil)))
 
   ;; Serializes any Alien value to RFC 8259 JSON (non-finite floats -> null, depth <= 128, coerced keys deduplicated).
   (def (stringify a) ((val a)) -> str
@@ -1618,13 +1549,16 @@
   (def (parse-unique-capped v) ((s str) (cap i64)) -> (ParseResult v)
     (parse-at-depth s (fx- 128 (cond ((fx< cap 0) 0) ((fx> cap 128) 128) (t cap))) t))
 
-  ;; Decodes a 4-digit hex escape \uXXXX into a 16-bit codepoint value, or -1 on syntax error.
+  ;; Decodes a 4-digit hex escape \uXXXX into a 16-bit codepoint value, or -1 on syntax error (non-acyclic 1 copy).
   (def- parse-hex4 ((s str) (i i64) (n i64)) -> i64
-    (if (fx> (fx+ i 4) n) -1
-      (let ((d0 (hex-val (byte s i))) (d1 (hex-val (byte s (fx+ i 1))))
-            (d2 (hex-val (byte s (fx+ i 2)))) (d3 (hex-val (byte s (fx+ i 3)))))
-        (if (or (fx< d0 0) (fx< d1 0) (fx< d2 0) (fx< d3 0)) -1
-          (fxor (fxshl d0 12) (fxor (fxshl d1 8) (fxor (fxshl d2 4) d3)))))))
+    (cond
+      ((fx< (len s) 0) (parse-hex4 s i n))
+      ((fx> (fx+ i 4) n) -1)
+      (t
+       (let ((d0 (hex-val (byte s i))) (d1 (hex-val (byte s (fx+ i 1))))
+             (d2 (hex-val (byte s (fx+ i 2)))) (d3 (hex-val (byte s (fx+ i 3)))))
+         (if (or (fx< d0 0) (fx< d1 0) (fx< d2 0) (fx< d3 0)) -1
+           (fxor (fxshl d0 12) (fxor (fxshl d1 8) (fxor (fxshl d2 4) d3))))))))
 
   ;; Returns the single (key . val) pair of a 1-entry map in one HAMT traversal (no sort, no map-get).
   (def- (single-kv-fn k v) ((_acc (? (pair k v))) (key k) (val v)) -> (? (pair k v)) (cons key val))
@@ -1647,41 +1581,35 @@
                      ((fx= d 1) (strbuf-push-byte! out (byte s i)))
                      (t (strbuf-push-slice! out s i j))))
                   (nx (fx+ j 2))
-                  (ch (cond ((fx= e 34) 34) ((fx= e 110) 10) ((fx= e 92) 92) ((fx= e 116) 9) ((fx= e 114) 13)
-                            ((fx= e 47) 47) ((fx= e 98) 8) ((fx= e 102) 12) (t -1))))
+                  (ch (case e (34 34) (110 10) (92 92) (116 9) (114 13) (47 47) (98 8) (102 12) (else -1))))
              (cond
                ((fx>= ch 0)
                 (let (((o2 !strbuf) (strbuf-push-byte! o1 ch)))
-                  (cond
-                    ((and (fx< nx n) (fx= (byte s nx) 34)) (values t (strbuf-to-str o2) (fx+ nx 1)))
-                    ((fx<= (fx+ nx 8) n)
-                     (let* ((w (bytes-u64-at s nx)) (m (swar-bad-u64 w)))
-                       (if (not (u64= m 0))
-                         (let* ((tz (i64-ctz m)) (j2 (fx+ nx (fxshr tz 3))) (hb (u64-and (u64-shr w (fxand tz 56)) 255)))
-                           (if (u64= hb 34)
-                             (values t (strbuf-to-str (strbuf-push-slice! o2 s nx j2)) (fx+ j2 1))
-                             (parse-str-sb o2 s nx (if (u64< hb 128) j2 (scan/scan-plain s j2 n)) n)))
-                         (parse-str-sb o2 s nx (scan-str-stop s (fx+ nx 8) n) n))))
-                    (t (parse-str-sb o2 s nx (scan-str-stop s nx n) n)))))
+                  (if (and (fx< nx n) (fx= (byte s nx) 34))
+                    (values t (strbuf-to-str o2) (fx+ nx 1))
+                    (parse-str-sb o2 s nx (scan-str-stop s nx n) n))))
                ((fx= e 117)
                 (bind ((cp i64) (emsg str) (nxu i64)) (parse-str-u-escape s j n)
                   (if (fx< cp 0) (values nil emsg nxu)
                     (parse-str-sb (push-utf8 o1 cp) s nxu (scan-str-stop s nxu n) n))))
                (t (values nil "unknown escape in JSON string" j)))))))))
 
-  ;; Replaces nil leaf hints inside a shape child vector with 'off so streaming write-val never speculates sibling shapes.
-  (def- (shape-kids-no-spec sh) ((kids (vec sh)) (i i64) (n i64) (out (vec sh))) -> (vec sh)
-    (if (fx>= i n) out (shape-kids-no-spec kids (fx+ i 1) n (vec-set out i (shape-no-spec (vec-ref kids i))))))
+  ;; Copies flat shape vector av into a fresh vector, replacing nil leaf hints in av[k..2k-1] with 'off.
+  (def- (shape-kids-no-spec sh) ((av (vec sh)) (i i64) (k i64) (an i64) (out (!vec sh))) -> (vec sh)
+    (if (fx>= i an) out
+      (let ((el (vec-ref av i)))
+        (shape-kids-no-spec av (fx+ i 1) k an
+          (vec-set out i (if (and (fx>= i k) (fx< i (fxshl k 1))) (shape-no-spec el) el))))))
 
   ;; Marks non-hinted leaves of a shape tree as 'off so nested arrays never trigger speculative code-4 aborts.
   (def- (shape-no-spec sh) ((shape sh)) -> sh
     (let ((sv (json-node shape)))
       (cond
         ((null sv) (json-node 'off))
-        ((and (vecp sv) (fx>= (vec-len sv) 6) (eq (vec-ref sv 0) 'json--mshape))
-         (let* ((kids (vec-ref sv 5)) (kn (vec-len kids)))
-           (json-node (vec 'json--mshape (vec-ref sv 1) (vec-ref sv 2) (vec-ref sv 3) (vec-ref sv 4)
-                        (shape-kids-no-spec kids 0 kn (vec-make kn (json-node 'off)))))))
+        ((and (vecp sv) (fx>= (vec-len sv) 4) (eq (vec-ref sv 0) 'json--mshape))
+         (let* ((k (vec-ref sv 2)) (av (vec-ref sv 3)) (an (vec-len av)))
+           (json-node (vec 'json--mshape (vec-ref sv 1) k
+                        (shape-kids-no-spec av 0 k an (vec-make an (json-node nil)))))))
         ((and (vecp sv) (fx>= (vec-len sv) 2) (eq (vec-ref sv 0) 'json--ashape))
          (json-node (vec 'json--ashape (shape-no-spec (vec-ref sv 1)))))
         (t shape))))
@@ -1690,13 +1618,13 @@
   (def (stringify-shape a sh) ((val a)) -> sh
     (bind (shape (_eb i64) (_rest i64)) (shape-of val 0 8 256) (shape-no-spec (json-node shape))))
 
-  ;; Verifies in O(k) time (4 reg params, 0 TLS spills, 0 allocs) that every key in kvec exists in m and children match.
-  (def- (shape-kids-match-p v sh) ((m (map str v)) (kvec (vec str)) (cvec (vec sh)) (ind i64)) -> bool
+  ;; Verifies in O(k) time (3 reg params, 0 TLS spills, 0 allocs) that every key in av[0..k-1] exists in m and kids match.
+  (def- (shape-kids-match-p v sh) ((m (map str v)) (av (vec sh)) (ind i64)) -> bool
     (let ((i (fxand ind 65535)) (n (fxand (fxshr ind 16) 65535)))
       (if (fx>= i n) t
-        (let ((rk (vec-ref kvec i)) (ck (vec-ref cvec i)))
-          (if (and (map-has m rk) (or (eq (json-node ck) 'off) (shape-matches-p (map-get m rk) ck (fxshr ind 32))))
-            (shape-kids-match-p m kvec cvec (fx+ ind 1)) nil)))))
+        (let ((rk (json-node (vec-ref av i))) (ck (vec-ref av (fx+ i n))))
+          (if (and (stringp rk) (map-has m rk) (or (eq (json-node ck) 'off) (shape-matches-p (map-get m rk) ck (fxshr ind 32))))
+            (shape-kids-match-p m av (fx+ ind 1)) nil)))))
 
   ;; Checks that every element of array v satisfies element shape esh.
   (def- (shape-vec-match-p a sh) ((v (JsonArr a)) (i i64) (n i64) (esh sh) (depth i64)) -> bool
@@ -1712,12 +1640,11 @@
         ((eq sv 'off) t)
         ((or (fx> depth 128) (not (vecp sv)) (fx< (vec-len sv) 2)) nil)
         ((eq (vec-ref sv 0) 'json--mshape)
-         (and (fx>= (vec-len sv) 6) (mapp val) (fixnump (vec-ref sv 1)) (fixnump (vec-ref sv 2))
-              (let ((cls (vec-ref sv 1)) (k (vec-ref sv 2)) (kv (vec-ref sv 3)) (pv (vec-ref sv 4)) (cv (vec-ref sv 5)))
-                (and (fx<= k 65535) (or (fx= cls 0) (fx= cls 1)) (fx= (map-len val) k)
-                     (vecp kv) (vecp pv) (vecp cv) (fx= (vec-len kv) k) (fx= (vec-len cv) k)
-                     (or (fx= cls 1) (fx= (vec-len pv) k))
-                     (shape-kids-match-p (json-node val) (json-node kv) (json-node cv)
+         (and (fx>= (vec-len sv) 4) (mapp val) (fixnump (vec-ref sv 1)) (fixnump (vec-ref sv 2))
+              (let ((cls (vec-ref sv 1)) (k (vec-ref sv 2)) (av (vec-ref sv 3)))
+                (and (fx<= k 65535) (or (fx= cls 0) (fx= cls 1)) (fx= (map-len val) k) (vecp av)
+                     (fx= (vec-len av) (if (fx= cls 0) (fx+ k (fxshl k 1)) (fxshl k 1)))
+                     (shape-kids-match-p (json-node val) (json-node av)
                        (fxor (fxshl k 16) (fxshl (fx+ depth 1) 32)))))))
         ((eq (vec-ref sv 0) 'json--ashape)
          (and (vecp val)

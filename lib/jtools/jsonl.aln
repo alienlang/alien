@@ -55,9 +55,9 @@
              (next (if (fx< nl 0) n (fx+ nl 1))))
         (if (or (fx>= pos end) (and (fx<= (byte s pos) 32) (fx= (bytes-skip-json-ws s pos end) end)))
           (parse-lines-loop s next n (fx+ line-no 1) acc recover)
-          (bind ((ok bool) (val v)) (json/parse-range-vals s pos end)
+          (bind ((ok bool) val) (json/parse-range-vals s pos end)
             (if ok
-              (parse-lines-loop s next n (fx+ line-no 1) (cons val acc) recover)
+              (parse-lines-loop s next n (fx+ line-no 1) (cons (jsonl-node val) acc) recover)
               (cons nil (jsonl-node
                           (if (and recover (fx< nl 0))
                             (cons (reverse acc) (sub s pos end))
@@ -83,9 +83,9 @@
              (next (if (fx< nl 0) n (fx+ nl 1))))
         (if (or (fx>= pos end) (and (fx<= (byte s pos) 32) (fx= (bytes-skip-json-ws s pos end) end)))
           (fold-lines-loop s next n (fx+ line-no 1) acc f)
-          (bind ((ok bool) (val v)) (json/parse-range-vals s pos end)
+          (bind ((ok bool) val) (json/parse-range-vals s pos end)
             (if ok
-              (fold-lines-loop s next n (fx+ line-no 1) (funcall f acc val line-no) f)
+              (fold-lines-loop s next n (fx+ line-no 1) (funcall f acc (jsonl-node val) line-no) f)
               (cons nil (jsonl-node (cat "JSONL parse error at line " (str line-no) ": " (jsonl-node val))))))))))
 
   ;; Folds f over the JSON value of every non-blank line in order as (f acc value line-no) with 1-based line numbers.
@@ -186,25 +186,33 @@
            (values (if (fx= (byte s (fx- i 1)) 48) 3 2) (jsonl-node (f64/ (f64 acc) (f64 sc))) i)))
         (t (values 1 (jsonl-node nil) i)))))
 
-  ;; Wraps child 'json--mshape entries recursively (bounded by json/stringify-shape depth 8).
-  (def- (build-fast-kids c) ((cv (vec c)) (i i64) (k i64) (out (!vec c))) -> (vec c)
+  ;; Copies k string entries from flat shape vector av[off..off+k) into a typed (vec str) for FastShape.
+  (def- (copy-shape-strs c) ((av (vec c)) (off i64) (i i64) (k i64) (out (!vec str))) -> (vec str)
+    (if (fx>= i k)
+      (let (((done (vec str)) out)) done)
+      (copy-shape-strs av off (fx+ i 1) k (put out i (jsonl-node (vec-ref av (fx+ off i)))))))
+
+  ;; Wraps child 'json--mshape entries from av[k..2k) recursively (bounded by json/stringify-shape depth 8).
+  (def- (build-fast-kids c) ((av (vec c)) (i i64) (k i64) (out (!vec c))) -> (vec c)
     (if (fx>= i k)
       (let (((done (vec c)) out)) done)
-      (build-fast-kids cv (fx+ i 1) k (put out i (jsonl-node (init-fast-shape "" -1 0 0 (vec-ref cv i)))))))
+      (build-fast-kids av (fx+ i 1) k (put out i (jsonl-node (init-fast-shape "" -1 0 0 (vec-ref av (fx+ k i))))))))
 
-  ;; Builds FastShape from cls=0 'json--mshape (k <= 32): pos<0 child; pos>=0 verifies s[pos..) and next non-blank line match p0.
+  ;; Builds FastShape from flat 4-slot cls=0 'json--mshape (k <= 32, av = keys|kids|prefs): pos<0 child; pos>=0 verifies p0.
   (def- (init-fast-shape sh c) ((s str) (pos i64) (next i64) (n i64) (sh-raw sh)) -> (? (FastShape c sh))
     (if (vecp sh-raw)
       (let (((sh (vec c)) (jsonl-node sh-raw)))
-        (if (eq (vec-ref sh 1) 0)
-          (let (((k i64) (jsonl-node (vec-ref sh 2))) ((pv (vec str)) (jsonl-node (vec-ref sh 4))))
-            (if (and (fx<= k 32)
+        (if (and (fx>= (vec-len sh) 4) (eq (vec-ref sh 0) 'json--mshape) (eq (vec-ref sh 1) 0))
+          (let (((k i64) (jsonl-node (vec-ref sh 2))) ((av (vec c)) (jsonl-node (vec-ref sh 3))))
+            (if (and (fx> k 0) (fx<= k 32) (fx= (vec-len av) (fx+ k (fxshl k 1)))
                      (or (fx< pos 0)
-                         (let ((p0 (vec-ref pv 0)))
+                         (let (((p0 str) (jsonl-node (vec-ref av (fxshl k 1)))))
                            (and (bytes-span-eq s pos p0)
                                 (bytes-span-eq s (bytes-skip-json-ws s next n) p0)))))
-              (vec (jsonl-node (vec-ref sh 3)) pv
-                   (build-fast-kids (jsonl-node (vec-ref sh 5)) 0 k (vec-make k (jsonl-node nil))) sh-raw)
+              (vec (copy-shape-strs av 0 0 k (vec-make k ""))
+                   (copy-shape-strs av (fxshl k 1) 0 k (vec-make k ""))
+                   (build-fast-kids av 0 k (vec-make k (jsonl-node nil)))
+                   sh-raw)
               nil))
           nil))
       nil))
@@ -287,7 +295,7 @@
              (shaped (fx>= budget 64)))
         (if (or (fx>= pos end) (and (fx<= b0 32) (fx= (bytes-skip-json-ws s pos end) end)))
           (filter-encode-loop s next n (fx+ line-no 1) pred shape budget out)
-          (bind ((rc0 i64) (val0 v))
+          (bind ((rc0 i64) val0)
             (if (and shaped (fx= b0 123) (fx<= (fx- end pos) 4096))
               (let (((fsh (FastShape c sh)) (jsonl-node shape)) ((m0 (!map str v)) (make-map)))
                 (bind ((src i64) sval (nx i64))
@@ -296,15 +304,15 @@
                     (values (if (fx= nx end) src 3) sval)
                     (values 1 (jsonl-node nil)))))
               (values 1 (jsonl-node nil)))
-            (bind ((rc i64) (val v))
+            (bind ((rc i64) val)
               (if (fx>= rc0 2)
                 (values rc0 val0)
                 (bind ((ok bool) rval) (json/parse-range-vals s pos end) (values (if ok 1 0) rval)))
               (if (fx= rc 0)
                 (cons nil (cat "JSONL parse error at line " (str line-no) ": " (jsonl-node val)))
-                (let ((keep (funcall pred val line-no))
+                (let ((keep (funcall pred (jsonl-node val) line-no))
                       (sh0 (if shaped (let (((f (FastShape c sh)) (jsonl-node shape))) (at f 3)) shape)))
-                  (bind ((sh1 sh) (bud1 i64))
+                  (bind (sh1 (bud1 i64))
                     (cond
                       ((fx= budget 0) (values shape 0))
                       (shaped
