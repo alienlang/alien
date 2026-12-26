@@ -1,0 +1,370 @@
+;;; Wave-8M differential, carry-free SWAR, 0-idiv Bloom, cap-boundary, and O(1)-stack Wasm32 parity test for css_selector_parse.
+
+(import css_selector_parse :as cp)
+(import result :as res)
+
+;; Raises on failed assertion so every backend exits non-zero on mismatch.
+(def- assert-eq ((ok bool) (msg str)) -> i64
+  (if ok 0 (error (cat "css_selector_parse_w8m_test FAIL: " msg))))
+
+;; Converts a binary byte string to lowercase hex.
+(def- hex-str ((s str) (i i64) (out !strbuf)) -> str
+  (if (fx>= i (len s))
+    (strbuf-to-str out)
+    (let ((b (byte s i)) (d "0123456789abcdef"))
+      (hex-str s (fx+ i 1) (strbuf-push-byte! (strbuf-push-byte! out (byte d (fxshr b 4))) (byte d (fxand b 15)))))))
+
+;; Repeats string s k times into out.
+(def- rep-str ((s str) (k i64) (out !strbuf)) -> str
+  (if (fx<= k 0) (strbuf-to-str out) (rep-str s (fx- k 1) (strbuf-push-str! out s))))
+
+;; Appends a length-prefixed string "<len>:<bytes>;" to out for unambiguous serialization.
+(def- push-lstr ((out !strbuf) (s str)) -> !strbuf
+  (strbuf-push-byte! (strbuf-push-str! (strbuf-push-byte! (strbuf-push-str! out (str (len s))) 58) s) 59))
+
+;; Appends an integer followed by ';' to out.
+(def- push-int ((out !strbuf) (v i64)) -> !strbuf
+  (strbuf-push-byte! (strbuf-push-str! out (str v)) 59))
+
+;; Appends a list of i64 values tagged as "[n:v0;v1;...]" to out.
+(def- push-i64-list ((out !strbuf) (xs (list i64))) -> !strbuf
+  (if (null xs) (strbuf-push-byte! out 93) (push-i64-list (push-int out (car xs)) (cdr xs))))
+
+;; Work item for O(1)-stack canonical serialization of CssComplex and CssSimple trees.
+(data SerItem
+  (SIComplex (cs (list cp/CssComplex)))
+  (SIParts (ps (list (list cp/CssSimple))))
+  (SISimple (xs (list cp/CssSimple)))
+  (SIMark (tag i64)))
+
+;; Serializes selector ASTs unambiguously in O(1) call stack (safe under --wasm-no-tail-call).
+(def- ser-ast ((stk (list SerItem)) (out !strbuf)) -> !strbuf
+  (if (null stk)
+    out
+    (let ((rest (cdr stk)))
+      (match (car stk)
+        ((SIMark tag) (ser-ast rest (strbuf-push-byte! out tag)))
+        ((SIComplex cs)
+         (if (null cs)
+           (ser-ast rest (strbuf-push-byte! out 125))
+           (let* ((c (car cs))
+                  ((o1 !strbuf) (push-int (strbuf-push-byte! out 67) (cp/csscomplex-lead c)))
+                  ((o2 !strbuf) (push-i64-list (strbuf-push-byte! o1 91) (cp/csscomplex-combs c))))
+             (ser-ast (cons (SIParts (cp/csscomplex-parts c)) (cons (SIComplex (cdr cs)) rest)) o2))))
+        ((SIParts ps)
+         (if (null ps)
+           (ser-ast rest (strbuf-push-byte! out 47))
+           (ser-ast (cons (SISimple (car ps)) (cons (SIParts (cdr ps)) rest)) (strbuf-push-byte! out 80))))
+        ((SISimple xs)
+         (if (null xs)
+           (ser-ast rest (strbuf-push-byte! out 46))
+           (let ((s1 (cons (SISimple (cdr xs)) rest)))
+             (match (car xs)
+               ((cp/SType nm id) (ser-ast s1 (push-int (push-lstr (strbuf-push-byte! out 84) nm) id)))
+               ((cp/SUniversal) (ser-ast s1 (strbuf-push-byte! out 85)))
+               ((cp/SId nm) (ser-ast s1 (push-lstr (strbuf-push-byte! out 73) nm)))
+               ((cp/SClass nm bits) (ser-ast s1 (push-int (push-lstr (strbuf-push-byte! out 75) nm) bits)))
+               ((cp/SAttr nm op v fl)
+                (ser-ast s1 (push-int (push-lstr (push-int (push-lstr (strbuf-push-byte! out 65) nm) op) v) fl)))
+               ((cp/SPseudo k) (ser-ast s1 (push-int (strbuf-push-byte! out 81) k)))
+               ((cp/SNth k a b of)
+                (let (((o1 !strbuf) (push-int (push-int (push-int (strbuf-push-byte! out 78) k) a) b)))
+                  (ser-ast (cons (SIComplex of) s1) o1)))
+               ((cp/SNot sels) (ser-ast (cons (SIComplex sels) s1) (strbuf-push-byte! out 33)))
+               ((cp/SIs sels z)
+                (ser-ast (cons (SIComplex sels) s1) (strbuf-push-byte! (strbuf-push-byte! out 63) (if z 49 48))))
+               ((cp/SHas rels) (ser-ast (cons (SIComplex rels) s1) (strbuf-push-byte! out 72)))))))))))
+
+;; Serializes specificity list-of-triples unambiguously into out.
+(def- ser-specs ((xs (list (list i64))) (out !strbuf)) -> !strbuf
+  (if (null xs)
+    (strbuf-push-byte! out 36)
+    (ser-specs (cdr xs) (push-i64-list (strbuf-push-byte! out 91) (car xs)))))
+
+;; Records one css-parse-limited result (tagged Ok + AST + flags + specs, or Err + message) into out.
+(def- rec-parse ((src str) (cap int) (out !strbuf)) -> !strbuf
+  (match (cp/css-parse-limited src cap)
+    ((res/Err msg) (push-lstr (strbuf-push-byte! out 69) msg))
+    ((res/Ok sel)
+     (let* (((o1 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! out 79)
+                            (if (cp/cssselector-of-type sel) 49 48))
+                            (if (cp/cssselector-has sel) 49 48)))
+            ((o2 !strbuf) (ser-ast (list (SIComplex (cp/cssselector-list sel))) o1)))
+       (ser-specs (cp/css-selector-specificity sel) o2)))))
+
+;; Independent reference byte-by-byte FNV-1a + fxmod Bloom signature for differential checks.
+(def- ref-fnv ((s str) (i i64) (n i64) (h i64)) -> i64
+  (if (fx>= i n) h (ref-fnv s (fx+ i 1) n (fxand (fx* (fxxor h (byte s i)) 16777619) 4294967295))))
+
+;; Reference css-class-bits using hardware fxmod.
+(def- ref-class-bits ((s str)) -> i64
+  (let ((h (ref-fnv s 0 (len s) 2166136261)))
+    (fxor (fxshl 1 (fxmod h 60)) (fxshl 1 (fxmod (fxshr h 8) 60)))))
+
+;; Checks one css-class-bits differential case and appends its result to out.
+(def- check-bloom-one ((s str) (label str) (out !strbuf)) -> !strbuf
+  (let* ((got (cp/css-class-bits s))
+         (want (ref-class-bits s))
+         (_ (assert-eq (fx= got want) (cat "bloom mismatch at " label))))
+    (push-int (strbuf-push-byte! out 66) got)))
+
+;; Verifies css-class-bits across lengths 0..41, all 256 byte values, and explicit "" plus mod 60 == 59 cases.
+(def- check-bloom-diff ((k i64) (out !strbuf) (cnt i64)) -> (values str i64)
+  (if (fx>= k 256)
+    (let* (((o1 !strbuf) (check-bloom-one "" "empty" out))
+           ((o2 !strbuf) (check-bloom-one "c65" "h-mod60-59" o1))
+           ((o3 !strbuf) (check-bloom-one "c18" "hshr8-mod60-59" o2))
+           ((o4 !strbuf) (check-bloom-one "c1134" "both-mod60-59" o3))
+           (_ (assert-eq (fx= (cp/css-class-bits "c1134") (fxshl 1 59)) "both-mod60-59 exact bit 59")))
+      (values (strbuf-to-str o4) (fx+ cnt 4)))
+    (let* ((s1 (cat (rep-str "a" (fxmod k 35) (strbuf-new 36)) (bytes-byte k) (rep-str "z" (fxand k 7) (strbuf-new 8))))
+           ((o1 !strbuf) (check-bloom-one s1 (cat "k=" (str k)) out)))
+      (check-bloom-diff (fx+ k 1) o1 (fx+ cnt 1)))))
+
+;; Reference CSS identifier byte predicate for lane-exact SWAR verification.
+(def- ref-ident-byte? ((b i64)) -> bool
+  (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))
+      (and (fx>= b 48) (fx<= b 57)) (fx= b 45) (fx= b 95) (fx>= b 128)))
+
+;; Reference CSS whitespace byte predicate {SP,HT,LF,FF,CR}.
+(def- ref-ws-byte? ((b i64)) -> bool
+  (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 12) (fx= b 13)))
+
+;; True when parse result r is a single complex selector with one SClass of exact byte length want-len.
+(def- single-class-len? ((r (res/Result cp/CssSelector str)) (want-len i64)) -> bool
+  (match r
+    ((res/Err _) nil)
+    ((res/Ok sel)
+     (let ((cs (cp/cssselector-list sel)))
+       (if (and (pairp cs) (null (cdr cs)))
+         (let ((ps (cp/csscomplex-parts (car cs))))
+           (if (and (pairp ps) (null (cdr ps)))
+             (let ((xs (car ps)))
+               (if (and (pairp xs) (null (cdr xs)))
+                 (match (car xs) ((cp/SClass nm _) (fx= (len nm) want-len)) (_ nil))
+                 nil))
+             nil))
+         nil)))))
+
+;; True when parse result r is a single complex selector with one SType named want-nm.
+(def- single-type-eq? ((r (res/Result cp/CssSelector str)) (want-nm str)) -> bool
+  (match r
+    ((res/Err _) nil)
+    ((res/Ok sel)
+     (let ((cs (cp/cssselector-list sel)))
+       (if (and (pairp cs) (null (cdr cs)))
+         (let ((ps (cp/csscomplex-parts (car cs))))
+           (if (and (pairp ps) (null (cdr ps)))
+             (let ((xs (car ps)))
+               (if (and (pairp xs) (null (cdr xs)))
+                 (match (car xs) ((cp/SType nm _) (equal nm want-nm)) (_ nil))
+                 nil))
+             nil))
+         nil)))))
+
+;; True when parse result r is a single compound [a][x=want-val] with exact decoded attribute value.
+(def- attr-val-eq? ((r (res/Result cp/CssSelector str)) (want-val str)) -> bool
+  (match r
+    ((res/Err _) nil)
+    ((res/Ok sel)
+     (let ((cs (cp/cssselector-list sel)))
+       (if (and (pairp cs) (null (cdr cs)))
+         (let ((ps (cp/csscomplex-parts (car cs))))
+           (if (and (pairp ps) (null (cdr ps)))
+             (let ((xs (car ps)))
+               (if (and (pairp xs) (pairp (cdr xs)) (null (cdr (cdr xs))))
+                 (match (car (cdr xs)) ((cp/SAttr _ _ v _) (equal v want-val)) (_ nil))
+                 nil))
+             nil))
+         nil)))))
+
+;; Sweeps all 256 bytes x all 9 lanes (0..7 in 8B SWAR word + tail lane 8) across ident, skip-ws, and string scanners.
+(def- check-swar-lanes ((lane i64) (b i64) (out !strbuf) (cnt i64)) -> (values str i64)
+  (cond
+    ((fx>= lane 9) (values (strbuf-to-str out) cnt))
+    ((fx>= b 256) (check-swar-lanes (fx+ lane 1) 0 out cnt))
+    (t
+     (let* ((ch (bytes-byte b))
+            (pfx-a (rep-str "a" lane (strbuf-new 10)))
+            (sfx-b (rep-str "b" (fx- 9 lane) (strbuf-new 10)))
+            (id-sel (cat ".aaaaaaaa" pfx-a ch (rep-str "b" (fx- 8 lane) (strbuf-new 10))))
+            (_ (assert-eq (eq (single-class-len? (cp/css-parse-selector id-sel) 17) (ref-ident-byte? b))
+                          (cat "ident SWAR mismatch lane=" (str lane) " b=" (str b))))
+            (ws-sel (cat " " (rep-str " " (fx+ 8 lane) (strbuf-new 18)) ch (rep-str " " (fx- 8 lane) (strbuf-new 10)) "div"))
+            (_ (assert-eq (eq (single-type-eq? (cp/css-parse-selector ws-sel) "div") (ref-ws-byte? b))
+                          (cat "skip-ws SWAR mismatch lane=" (str lane) " b=" (str b))))
+            (body (cat pfx-a ch sfx-b))
+            (s-dq (cat "a[x=\"" body "\"]"))
+            (s-sq (cat "a[x='" body "']"))
+            (dq-want (and (not (fx= b 34)) (not (fx= b 92)) (not (fx= b 10)) (not (fx= b 12)) (not (fx= b 13))))
+            (sq-want (and (not (fx= b 39)) (not (fx= b 92)) (not (fx= b 10)) (not (fx= b 12)) (not (fx= b 13))))
+            (_ (assert-eq (eq (attr-val-eq? (cp/css-parse-selector s-dq) body) dq-want)
+                          (cat "str-dq SWAR mismatch lane=" (str lane) " b=" (str b))))
+            (_ (assert-eq (eq (attr-val-eq? (cp/css-parse-selector s-sq) body) sq-want)
+                          (cat "str-sq SWAR mismatch lane=" (str lane) " b=" (str b)))))
+       (if (fx= (fxand b 3) 0)
+         (let* (((o1 !strbuf) (rec-parse id-sel 65536 out))
+                ((o2 !strbuf) (rec-parse ws-sel 65536 o1))
+                ((o3 !strbuf) (rec-parse s-dq 65536 o2)))
+           (check-swar-lanes lane (fx+ b 1) o3 (fx+ cnt 3)))
+         (check-swar-lanes lane (fx+ b 1) out cnt))))))
+
+;; Tests adjacent carry-trap byte pairs at offsets 0/1..6/7 and word boundary 7/8 across all 4 SWAR scanners.
+(def- check-carry-pairs ((ps (vec (pair i64 i64))) (pi i64) (off i64) (out !strbuf) (cnt i64)) -> (values str i64)
+  (cond
+    ((fx>= pi (len ps)) (values (strbuf-to-str out) cnt))
+    ((fx>= off 8) (check-carry-pairs ps (fx+ pi 1) 0 out cnt))
+    (t
+     (let* ((pr (at ps pi))
+            (pair-s (cat (bytes-byte (car pr)) (bytes-byte (cdr pr))))
+            (pa (rep-str "a" off (strbuf-new 10)))
+            (sa (rep-str "z" (fx- 10 off) (strbuf-new 12)))
+            (ps-ws (rep-str " " (fx+ 9 off) (strbuf-new 18)))
+            (ss-ws (rep-str " " (fx- 10 off) (strbuf-new 12)))
+            (s1 (cat ".xxxxxxxx" pa pair-s sa))
+            (s2 (cat ps-ws pair-s ss-ws "p"))
+            (s3 (cat "a[d=\"" pa pair-s sa "\"]"))
+            (s4 (cat "a[" pa pair-s sa "]"))
+            ((o1 !strbuf) (rec-parse s1 65536 out))
+            ((o2 !strbuf) (rec-parse s2 65536 o1))
+            ((o3 !strbuf) (rec-parse s3 65536 o2))
+            ((o4 !strbuf) (rec-parse s4 65536 o3)))
+       (check-carry-pairs ps pi (fx+ off 1) o4 (fx+ cnt 4))))))
+
+;; Runs a vector of (selector . cap) cases into the golden digest.
+(def- run-cap-cases ((xs (vec (pair str int))) (i i64) (out !strbuf) (cnt i64)) -> (values str i64)
+  (if (fx>= i (len xs))
+    (values (strbuf-to-str out) cnt)
+    (let ((pr (at xs i)))
+      (run-cap-cases xs (fx+ i 1) (rec-parse (car pr) (cdr pr) out) (fx+ cnt 1)))))
+
+;; Builds comprehensive cap, nesting, compound-limit, escape, pseudo, error-precedence, and specificity cases.
+(def- build-edge-cases () -> (vec (pair str int))
+  (let* ((c512 (cat "a" (rep-str " > b" 512 (strbuf-new 2048))))
+         (c513 (cat "a" (rep-str " > b" 513 (strbuf-new 2056))))
+         (c514 (cat "a" (rep-str " > b" 514 (strbuf-new 2060))))
+         (d32 (cat (rep-str ":is(" 32 (strbuf-new 128)) "a" (rep-str ")" 32 (strbuf-new 32))))
+         (d33 (cat (rep-str ":is(" 33 (strbuf-new 132)) "a" (rep-str ")" 33 (strbuf-new 33))))
+         (d34 (cat (rep-str ":is(" 34 (strbuf-new 136)) "a" (rep-str ")" 34 (strbuf-new 34))))
+         (s65536 (cat "." (rep-str "a" 65535 (strbuf-new 65535))))
+         (s65537 (cat "." (rep-str "a" 65536 (strbuf-new 65536)))))
+    (vec
+      (cons "div" 3) (cons "div" 2) (cons "" 0) (cons "a" 0) (cons "" -1)
+      (cons "div.ok" 1000000000000000000000000000000)
+      (cons s65536 65536) (cons s65537 65536)
+      (cons c512 65536) (cons c513 65536) (cons c514 65536)
+      (cons d32 65536) (cons d33 65536) (cons d34 65536)
+      (cons (cat "/* c1 */  \t\n" (bytes-byte 12) "\r  div /* c2 */ > /* c3 */ span.cls#id[DATA-A=\"val\" I]") 65536)
+      (cons "div /* unterminated comment" 65536)
+      (cons "/* lead */a" 65536)
+      (cons "a[x=\"plain-long-0123456789abcdef\"]" 65536)
+      (cons "a[x='single-quote-0123456789abcdef']" 65536)
+      (cons "a[x=\"esc\\20 space\\000061next\\0 nul\\d800 sur\\110000 big\\a9 copy\"]" 65536)
+      (cons (cat "a[x=\"cont\\\r\nline\\\nnext\\" (bytes-byte 12) "more\\\rend\"]") 65536)
+      (cons "a[x=\"eof-bs\\" 65536)
+      (cons "a[x=\"eof-unterm" 65536)
+      (cons "a[x=\"bad\nline\"]" 65536)
+      (cons "a[x=\"bad\rline\"]" 65536)
+      (cons (cat "a[x=\"bad" (bytes-byte 12) "line\"]") 65536)
+      (cons (cat "a[x=\"ctrl" (bytes-byte 0) (bytes-byte 1) (bytes-byte 9) (bytes-byte 11) "ok\"]") 65536)
+      (cons (cat "a[x=\"hi" (bytes-byte 138) (bytes-byte 140) (bytes-byte 141) (bytes-byte 162) (bytes-byte 167) (bytes-byte 220) "\"]") 65536)
+      (cons ".\\31 23.-\\61 bc.--custom-prop.\\0 .\\dfff .\\110000 .foo\\bar" 65536)
+      (cons "div:root:empty:first-child:last-child:only-child:first-of-type:last-of-type:only-of-type:link:any-link:checked:disabled:enabled:scope:defined" 65536)
+      (cons "div:ROOT:FIRST-OF-TYPE:ANY-LINK:DEFINED" 65536)
+      (cons "li:nth-child(2n+1 of .a, .b):nth-last-child(odd of div.x):nth-of-type(even):nth-last-of-type(-n+3)" 65536)
+      (cons "li:nth-child(2147483648n - 2147483649):nth-child(99999999999999999999n+99999999999999999999)" 65536)
+      (cons "li:nth-child(-2147483649n + 2147483648):nth-child(ODD):nth-child(EvEn):nth-child(+3N - 0)" 65536)
+      (cons "li:nth-child(oddity)" 65536)
+      (cons "li:nth-child(2n of-foo)" 65536)
+      (cons "li:nth-of-type(2n of .a)" 65536)
+      (cons ":is(.a, #b, div.c):where(#x, .y):matches(.m):-webkit-any(.w):not(.n, #m)" 65536)
+      (cons ":has(> a, + b, ~ c, d)" 65536)
+      (cons ":has(a), :has(b)" 65536)
+      (cons ":has(a) :has(b)" 65536)
+      (cons ":has(:has(a))" 65536)
+      (cons ":has(:has(a)))" 65536)
+      (cons ":has(:not(:has(a)))" 65536)
+      (cons ":has(:nth-child(2n of :has(a)))" 65536)
+      (cons ":has(:has(a)) ???" 65536)
+      (cons ":has(:has(a) ???)" 65536)
+      (cons "div:nth-child(2n+1 of :first-of-type)" 65536)
+      (cons "div:nth-child(2n+1 of :has(> span))" 65536)
+      (cons "div::before" 65536)
+      (cons "div:" 65536)
+      (cons "div:unknown-pseudo" 65536)
+      (cons "div:unknown-func(a)" 65536)
+      (cons "div#" 65536)
+      (cons "div." 65536)
+      (cons "div[]" 65536)
+      (cons "div[a" 65536)
+      (cons "div[a!=b]" 65536)
+      (cons "div[a=]" 65536)
+      (cons "div[a=123]" 65536)
+      (cons "div[a=\"b\" x]" 65536)
+      (cons "div[a~=b][c|=d][e^=f][g$=h][i*=j s][k=\"l\" i]" 65536)
+      (cons "div:nth-child(2n+)" 65536)
+      (cons "div:nth-child(2n 3)" 65536)
+      (cons "div!" 65536)
+      (cons ":is(a" 65536)
+      (cons "" 65536)
+      (cons "   " 65536)
+      (cons ",a" 65536)
+      (cons "a," 65536)
+      (cons "a > > b" 65536)
+      (cons "* + * ~ * > *" 65536)
+      (cons (cat "a[" (rep-str "a" 8 (strbuf-new 8)) "A=\"1\"]") 65536)
+      (cons (cat "a[" (rep-str "a" 8 (strbuf-new 8)) (bytes-byte 193) "=\"1\"]") 65536)
+      (cons (cat "a[" (rep-str "a" 8 (strbuf-new 8)) "@=\"1\"]") 65536)
+      (cons (cat "a[" (rep-str "a" 8 (strbuf-new 8)) "[=\"1\"]") 65536))))
+
+;; Verifies O(1)-stack Wasm32 --wasm-no-tail-call safety on large chains, wide selector lists, and 8 KiB tokens.
+(def- check-o1-stack () -> i64
+  (let* ((chain500 (cat "div" (rep-str " > section.item" 500 (strbuf-new 8000))))
+         (r1 (cp/css-parse-selector chain500))
+         (_ (assert-eq (match r1 ((res/Ok s) (fx= (length (cp/cssselector-list s)) 1)) ((res/Err _) nil)) "chain500"))
+         (wide2k (cat "a0" (rep-str ", a.cls#id[k=\"v\"]" 2000 (strbuf-new 36000))))
+         (r2 (cp/css-parse-selector wide2k))
+         (_ (assert-eq (match r2 ((res/Ok s) (and (fx= (length (cp/cssselector-list s)) 2001)
+                                                  (fx= (length (cp/css-selector-specificity s)) 2001)))
+                              ((res/Err _) nil)) "wide2k"))
+         (ws8k (cat (rep-str (cat " \t\n" (bytes-byte 12) "\r   ") 1024 (strbuf-new 8192)) "/* c */"
+                    (rep-str " " 1024 (strbuf-new 1024)) "div"))
+         (r3 (cp/css-parse-selector ws8k))
+         (_ (assert-eq (match r3 ((res/Ok _) t) ((res/Err _) nil)) "ws8k"))
+         (str8k (cat "a[x=\"" (rep-str "abcdefgh\\20 " 680 (strbuf-new 8192)) "\"]"))
+         (r4 (cp/css-parse-selector str8k))
+         (_ (assert-eq (match r4 ((res/Ok _) t) ((res/Err _) nil)) "str8k"))
+         (id8k (cat "." (rep-str "a0b1c2d3" 1024 (strbuf-new 8192))))
+         (r5 (cp/css-parse-selector id8k))
+         (_ (assert-eq (match r5 ((res/Ok _) t) ((res/Err _) nil)) "id8k"))
+         (_ (assert-eq (match (cp/css-parse-selector ":has(:has(a)))")
+                         ((res/Err m) (equal m "css: unexpected trailing characters"))
+                         ((res/Ok _) nil))
+                       "nested-has-trailing-rparen"))
+         (_ (assert-eq (match (cp/css-parse-selector 42) ((res/Err m) (equal m "css: selector must be a string")) ((res/Ok _) nil)) "non-str")))
+    0))
+
+;; Computes the golden SHA-256 parity digest and exact runtime case count across all corpus categories.
+(def- compute-golden () -> (values str i64)
+  (let* ((pairs (vec (cons 127 128) (cons 255 127) (cons 255 255) (cons 128 127) (cons 127 127)
+                     (cons 64 65) (cons 90 91) (cons 47 48) (cons 57 58)
+                     (cons 8 9) (cons 13 14) (cons 11 12) (cons 10 11)
+                     (cons 31 32) (cons 91 92) (cons 33 34) (cons 38 39)
+                     (cons 193 194) (cons 138 141) (cons 160 162)))
+         (edges (build-edge-cases)))
+    (bind (s1 c1) (check-bloom-diff 0 (strbuf-new 4096) 0)
+      (bind (s2 c2) (check-swar-lanes 0 0 (strbuf-new 65536) 0)
+        (bind (s3 c3) (check-carry-pairs pairs 0 0 (strbuf-new 65536) 0)
+          (bind (s4 c4) (run-cap-cases edges 0 (strbuf-new 32768) 0)
+            (let* ((total (fx+ (fx+ c1 c2) (fx+ c3 c4)))
+                   (payload (cat s1 s2 s3 s4 "COUNT=" (str total) ";")))
+              (values (hex-str (sha256 payload) 0 (strbuf-new 64)) total))))))))
+
+;; Entrypoint executing all Wave-8M differential, SWAR, carry-trap, O(1)-stack, and golden-digest assertions.
+(def main () -> str
+  (let* ((_ (check-o1-stack)))
+    (bind (dg cnt) (compute-golden)
+      (let* ((_ (assert-eq (fx>= cnt 1000) (cat "expected >= 1000 cases, got " (str cnt))))
+             (_ (assert-eq (equal dg "d3665668af36e75a277d6c9cbceceabe35eb2fd330e3bf5b68e9f7e1dc005484")
+                           (cat "golden digest mismatch (cnt=" (str cnt) "): got " dg))))
+        (cat "ALL_TESTS_PASSED " (str cnt) " cases DIGEST=" dg)))))
