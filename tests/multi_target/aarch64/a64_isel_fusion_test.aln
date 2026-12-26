@@ -176,6 +176,11 @@
        "    (if (and (equal z1 (list -1 -1 0)) (equal z4096 (list -4096 -4096 0))) 0 2)))\n"
        "(run-all)\n"))
 
+;; Format stdout plus non-empty stderr for a failed direct emitter probe diagnostic.
+(def- emitter-fail-detail ((out str) (r (vec any))) -> str
+  (let ((err (s/trim (vec-ref r 2))))
+    (if (fx= (len err) 0) out (cat out "\nstderr: " err))))
+
 ;; Direct backend emitter probe: verify `xa-be-a64-emit-subs-flags` never emits `Rn = 31` (`sp`) for `subs-i`/`subs-i12`.
 (def- check-subs-emitter ((selftest str)) -> i64 (!io !exec)
   (let* ((r1 (sh/exec-cmd (list selftest "--call" "xa-be-a64-emit-subs-flags" "--args" "(0 (imm-i 0) (imm-i 1) () () 0 () ())") ""))
@@ -185,11 +190,11 @@
          (o2 (s/trim (vec-ref r2 1)))
          (o3 (s/trim (vec-ref r3 1)))
          (f1 (ck400 (and (fx= (vec-ref r1 0) 0) (equal o1 "(((subs-i 0 16 1) (movz 16 0 0)))"))
-               "direct emitter probe: subs-i (0 - 1) loads x16 (Rn != 31)" o1))
+               "direct emitter probe: subs-i (0 - 1) loads x16 (Rn != 31)" (emitter-fail-detail o1 r1)))
          (f2 (ck400 (and (fx= (vec-ref r2 0) 0) (equal o2 "(((subs-i12 0 16 1) (movz 16 0 0)))"))
-               "direct emitter probe: subs-i12 (0 - 4096) loads x16 (Rn != 31)" o2))
+               "direct emitter probe: subs-i12 (0 - 4096) loads x16 (Rn != 31)" (emitter-fail-detail o2 r2)))
          (f3 (ck400 (and (fx= (vec-ref r3 0) 0) (equal o3 "(((subs-r 0 31 16) (movn 16 0 0)))"))
-               "direct emitter probe: subs-r (0 - -1) uses xzr (Rn = 31)" o3)))
+               "direct emitter probe: subs-r (0 - -1) uses xzr (Rn = 31)" (emitter-fail-detail o3 r3))))
     (fx+ f1 (fx+ f2 f3))))
 
 ;; Find the MIR dump entry in `entries` whose `(csp-v1 ... (imap (fn <name>) ...))` matches AIR function `fn-name`.
@@ -420,7 +425,8 @@
          (strict (no-skip-strict-mode-p))
          (alien (env-or "ALIEN" "build/alien"))
          (comp (env-or "COMPILER" "build/alien-compiler"))
-         (selftest (env-or "SELFTEST" "build/alien-compiler-selftest"))
+         (st-def (if (sh/exec-p "build/alien-compiler-selftest") "build/alien-compiler-selftest" comp))
+         (selftest (env-or "SELFTEST" st-def))
          (irv (env-or "IRV" "build/alien-ir-verify"))
          (qemu (sh/find-qemu-aarch64))
          (od (find-a64-objdump))

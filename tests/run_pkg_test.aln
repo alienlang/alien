@@ -751,6 +751,11 @@
      (cat "missing exact stdout marker line " marker))
     (t "")))
 
+;; JS snippet forwarding WASI fd_write through a JS wrapper so Node avoids its native fast-callback GC crash.
+(def- wasi-safe-imports-js () -> str
+  (cat "const imps=w.getImportObject(),fw=imps.wasi_snapshot_preview1.fd_write;"
+       "imps.wasi_snapshot_preview1={...imps.wasi_snapshot_preview1,fd_write:(fd,iv,n,nw)=>fw(fd,iv,n,nw)};"))
+
 ;; Fail-closed wasm32-wasip1 -O2 --wasm-compact --wasm-no-tail-call gate: verifies .wasm existence, rc=0,
 ;; zero alien_last_error or [SKIP-SUITE] on stdout/stderr, and exact dedicated stdout marker line.
 (def run-wasm32-compact-strict (repo-dir alien tmp-dir name file extra-flags marker tally) (!io !fs-ro !exec)
@@ -777,7 +782,8 @@
                  (p1 (fx+ p0 1))
                  (js (cat "const fs=require('node:fs'),{WASI}=require('node:wasi'),p=process.argv[1];"
                           "const w=new WASI({version:'preview1',args:[p],env:{}});"
-                          "WebAssembly.instantiate(fs.readFileSync(p),w.getImportObject())"
+                          (wasi-safe-imports-js)
+                          "WebAssembly.instantiate(fs.readFileSync(p),imps)"
                           ".then(({instance})=>{const rc=w.start(instance)||0;const e=instance.exports;"
                           "const lp=e.alien_last_error?e.alien_last_error():0;"
                           "if(lp){const m=new Uint8Array(e.memory.buffer);"
@@ -795,35 +801,40 @@
                 (print (cat "[PASS] " name " wasm32 compact/no-tail-call -O2 (node wasi)"))
                 (cons (fx+ p1 1) f0)))))))))
 
-;; Builds file for wasm32-wasip1 -O2 with --wasm-compact --wasm-no-tail-call and verifies marker under Node WASI.
-(def- run-wasm32-compact-impl (repo-dir alien tmp-dir name file extra-flags marker whole-line tally) (!io !fs-ro !exec)
+;; Builds file for wasm32-wasip1 at opt-flag (-O1 or -O2) with --wasm-compact --wasm-no-tail-call and verifies marker under Node WASI.
+(def- run-wasm32-compact-opt (repo-dir alien tmp-dir name file opt-flag extra-flags marker whole-line tally) (!io !fs-ro !exec)
   (if (pkg-fast-p)
     tally
     (let ((node (sh/sys-which "node")))
       (if (null node)
         (progn
-          (print (cat "[SKIP] " name " wasm32 compact/no-tail-call -O2: node not found"))
+          (print (cat "[SKIP] " name " wasm32 compact/no-tail-call " opt-flag ": node not found"))
           tally)
-        (let* ((wout (sh/path-join tmp-dir (cat name "_cmp_w2.wasm")))
+        (let* ((wout (sh/path-join tmp-dir (cat name "_cmp_" (if (equal opt-flag "-O1") "w1" "w2") ".wasm")))
                (js (cat "const fs=require('node:fs'),{WASI}=require('node:wasi'),p=process.argv[1];"
                         "const w=new WASI({version:'preview1',args:[p],env:{}});"
-                        "WebAssembly.instantiate(fs.readFileSync(p),w.getImportObject())"
+                        (wasi-safe-imports-js)
+                        "WebAssembly.instantiate(fs.readFileSync(p),imps)"
                         ".then(({instance})=>{const rc=w.start(instance)||0;const e=instance.exports;"
                         "const lp=e.alien_last_error?e.alien_last_error():0;"
                         "if(lp){const m=new Uint8Array(e.memory.buffer);"
                         "console.error(new TextDecoder().decode(m.subarray(lp,m.indexOf(0,lp))));process.exit(2);}"
                         "process.exitCode=rc;})"
                         ".catch(e=>{console.error(e&&e.message?e.message:e);process.exit(3);});"))
-               (t1 (run-strict-marker-check repo-dir (cat name " build wasm32 compact/no-tail-call -O2")
-                     (append (list alien "-O2" "--target" "wasm32-wasip1" "--wasm-compact" "--wasm-no-tail-call")
+               (t1 (run-strict-marker-check repo-dir (cat name " build wasm32 compact/no-tail-call " opt-flag)
+                     (append (list alien opt-flag "--target" "wasm32-wasip1" "--wasm-compact" "--wasm-no-tail-call")
                              (append extra-flags (list "--lib-dir" "lib" "--file" file "--out-obj" wout)))
                      nil nil tally)))
           (if (sh/file-p wout)
-            (run-strict-check-impl repo-dir (cat name " wasm32 compact/no-tail-call -O2 (node wasi)")
+            (run-strict-check-impl repo-dir (cat name " wasm32 compact/no-tail-call " opt-flag " (node wasi)")
               (list node "-e" js wout) nil marker whole-line t1)
             (progn
-              (print (cat "[FAIL] " name " wasm32 compact/no-tail-call -O2 (node wasi): missing output " wout))
+              (print (cat "[FAIL] " name " wasm32 compact/no-tail-call " opt-flag " (node wasi): missing output " wout))
               (cons (car t1) (fx+ (cdr t1) 1)))))))))
+
+;; Builds file for wasm32-wasip1 -O2 with --wasm-compact --wasm-no-tail-call and verifies marker under Node WASI.
+(def- run-wasm32-compact-impl (repo-dir alien tmp-dir name file extra-flags marker whole-line tally) (!io !fs-ro !exec)
+  (run-wasm32-compact-opt repo-dir alien tmp-dir name file "-O2" extra-flags marker whole-line tally))
 
 ;; Builds file for wasm32-wasip1 -O2 with --wasm-compact --wasm-no-tail-call and verifies marker under Node WASI.
 (def run-wasm32-compact-marker (repo-dir alien tmp-dir name file extra-flags marker tally) (!io !fs-ro !exec)
@@ -905,7 +916,8 @@
       (t
        (let* ((js (cat "const fs=require('node:fs'),{WASI}=require('node:wasi'),p=process.argv[1];"
                        "const w=new WASI({version:'preview1',args:[p],env:{}});"
-                       "WebAssembly.instantiate(fs.readFileSync(p),w.getImportObject())"
+                       (wasi-safe-imports-js)
+                       "WebAssembly.instantiate(fs.readFileSync(p),imps)"
                        ".then(({instance})=>{const rc=w.start(instance)||0;const e=instance.exports;"
                        "if(typeof e.alien_last_error!=='function'){console.error('missing alien_last_error export');process.exit(2);}"
                        "const lp=e.alien_last_error();"
@@ -1364,7 +1376,8 @@
              (_w2 (write-file runner
                     (cat "const fs=require('node:fs'),{WASI}=require('node:wasi'),p=process.argv[2],id=BigInt(process.argv[3]);"
                          "const w=new WASI({version:'preview1',args:[p],env:{}});"
-                         "WebAssembly.instantiate(fs.readFileSync(p),w.getImportObject())"
+                         (wasi-safe-imports-js)
+                         "WebAssembly.instantiate(fs.readFileSync(p),imps)"
                          ".then(({instance})=>{w.start(instance);const e=instance.exports;"
                          "const rc=Number(e.wasm_1024p_case(id));"
                          "const lp=e.alien_last_error?e.alien_last_error():0;"
@@ -1560,7 +1573,8 @@
                (_w2 (write-file runner
                       (cat "const fs=require('node:fs'),{WASI}=require('node:wasi'),p=process.argv[2];"
                            "const w=new WASI({version:'preview1',args:[p],env:{}});"
-                           "WebAssembly.instantiate(fs.readFileSync(p),w.getImportObject())"
+                           (wasi-safe-imports-js)
+                           "WebAssembly.instantiate(fs.readFileSync(p),imps)"
                            ".then(({instance})=>{const rc=w.start(instance)||0;const e=instance.exports;"
                            "const lp=e.alien_last_error?e.alien_last_error():0;"
                            "if(lp){const m=new Uint8Array(e.memory.buffer);"
@@ -1736,6 +1750,38 @@
       (run-zstd-fse-enc-alloc bin (run-zstd-fse-enc-oracle bin ran))
       ran)))
 
+;; Exercises lib/zstd compress/decompress/limits/xxh64 under the default 256 MiB (4096-page) compact Wasm32 heap cap.
+(def- run-zstd-wasm32-4096p ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs !fs-ro !exec)
+  (let* ((wsrc (sh/path-join tmp-dir "zstd_4096p_wasi.aln"))
+         (_w (write-file wsrc
+               (cat "(import zstd :as z)\n"
+                    "(import compress_bytes :as b)\n"
+                    "(import result :as res)\n"
+                    "(def- rt ((p str) (lvl i64)) -> bool\n"
+                    "  (match (z/zstd-compress-level-par p lvl 1)\n"
+                    "    ((res/Err _) nil)\n"
+                    "    ((res/Ok c)\n"
+                    "     (match (z/decompress c)\n"
+                    "       ((res/Ok d) (equal d p))\n"
+                    "       ((res/Err _) nil)))))\n"
+                    "(def main () -> i64 !io\n"
+                    "  (let* ((p (b/repeat-pattern \"Alien Zstd compact 4096-page default-cap roundtrip 0123456789abcdef \" 65536))\n"
+                    "         (rle (b/repeat-byte 90 16384))\n"
+                    "         (lim-ok (match (z/zstd-compress-level-par p 3 1)\n"
+                    "                   ((res/Err _) nil)\n"
+                    "                   ((res/Ok c)\n"
+                    "                    (match (z/decompress-limits c 1024 8388608)\n"
+                    "                      ((res/Err msg) (equal msg \"compression: output exceeds limit\"))\n"
+                    "                      ((res/Ok _) nil)))))\n"
+                    "         (ok (and (rt \"\" 3) (rt rle 3) (rt p 1) (rt p 3) (rt p 6) (rt p 9) lim-ok\n"
+                    "                  (= (z/xxh64 \"hello\") 2794345569481354659))))\n"
+                    "    (if ok (progn (print \"ZSTD_WASM_4096P_OK\") 0) 1)))\n"))))
+    (->> tally
+      (run-wasm32-compact-opt repo-dir alien tmp-dir "zstd_4096p" wsrc "-O1"
+        (list "--strict-types" "--caps" "io") "ZSTD_WASM_4096P_OK" nil)
+      (run-wasm32-compact-opt repo-dir alien tmp-dir "zstd_4096p" wsrc "-O2"
+        (list "--strict-types" "--caps" "io") "ZSTD_WASM_4096P_OK" nil))))
+
 ;; Drives the Zstandard or LZ4 gates, including a successful scale decode, capped bomb rejection, and checked codecs.
 (def run-compression (repo-dir alien tmp-dir kind tally) (!io !fs !fs-ro !exec)
   (let* ((name kind)
@@ -1772,8 +1818,13 @@
                    (if (equal kind "zstd") (list "zstd-many") (list "lz4-many" "lz4-past-128mib")) "COMPRESSION_R54_OK"))))
     (cond
       ((equal kind "zstd")
+       ;; Retain default 256 MiB (4096-page) compact Wasm32 coverage via run-zstd-wasm32-4096p, while running the full
+       ;; zstd_test.aln corpus (observed 6304-page peak on its large multi-frame/64.5 MiB bomb cases) at 8192 pages.
        (->> done
-         (run-pure-wasm32-compact repo-dir alien tmp-dir name file)
+         (run-zstd-wasm32-4096p repo-dir alien tmp-dir)
+         (run-pure-wasm32-opts repo-dir alien tmp-dir name file
+           (list "--wasm-compact" "--wasm-no-tail-call" "--wasm-max-pages" "8192")
+           " compact/no-tail-call" "_cmp")
          (run-zstd-fse-enc repo-dir alien tmp-dir)
          (run-named-checked-codec repo-dir alien tmp-dir "zstd_checked")
          (run-line-check repo-dir "zstd Huffman encoder literal and allocation matrix"
@@ -2229,7 +2280,8 @@
                       nil nil tally))
              (js (cat "const fs=require('fs'),{WASI}=require('wasi');"
                       "const w=new WASI({version:'preview1',args:['m.wasm']});"
-                      "WebAssembly.instantiate(fs.readFileSync(process.argv[1]),{wasi_snapshot_preview1:w.wasiImport})"
+                      (wasi-safe-imports-js)
+                      "WebAssembly.instantiate(fs.readFileSync(process.argv[1]),imps)"
                       ".then(r=>w.start(r.instance));")))
         (if (fx> (car built) (car tally))
           (run-marker-check repo-dir "modexp_ct_test wasm32-wasi -O2 (node)" (list node "-e" js wasm) nil marker built)
@@ -3552,7 +3604,8 @@
               (_r (write-file runner
                     (cat "const fs=require('node:fs'),{WASI}=require('node:wasi'),p=process.argv[2];"
                          "const w=new WASI({version:'preview1',args:[p],env:{}});"
-                         "WebAssembly.instantiate(fs.readFileSync(p),w.getImportObject())"
+                         (wasi-safe-imports-js)
+                         "WebAssembly.instantiate(fs.readFileSync(p),imps)"
                          ".then(({instance})=>{const rc=w.start(instance)||0;const e=instance.exports;"
                          "const lp=e.alien_last_error?e.alien_last_error():0;"
                          "if(lp){const m=new Uint8Array(e.memory.buffer);"
@@ -5493,14 +5546,8 @@
       (rat run-a64-cases "html5" "tests/stdlib/formats/markup/html5_test.aln" ("main")
         "ALL_TESTS_PASSED 646 checks DIGEST=bc8f08958f7f40e527ac83b13bbf11cad634d3b5a9b894496ce77db49a1af721")
       (rat run-pure-wasm32-compact "html5" "tests/stdlib/formats/markup/html5_test.aln") (rat run-html5-u64-wasm32)
-      (ra run-opt-fallback-dual-fn "html5_ent u64 entity decoder hot kernels" "lib/document_mods/html5_ent.aln"
-        "html5_ent/html-decode-until-lt-fast,html5_ent/fast-ent-w7-u8,html5_ent/u8-copy-raw")
-      (ra run-opt-fallback-dual-fn "html5 fast-path PTW hot kernels" "lib/document_mods/html5.aln"
-        "html5/fp-loop,html5/fp-attrs-clean,html5/fp-bang")
-      (ra run-opt-fallback-dual-fn "html5_dom tag-index builder hot kernels" "lib/document_mods/html5_dom.aln"
-        "html5_dom/build-tidx-tail,html5_dom/fp-build-tidx")
-      (ra run-opt-fallback-dual-fn "html5_tok UTF-8 validator hot kernel" "lib/document_mods/html5_tok.aln"
-        "html5_tok/utf8-valid-at")
+      (ra run-opt-fallback-dual-fn "html5 hot kernels (ent, PTW, dom, tok)" "tests/stdlib/formats/markup/html5_test.aln"
+        "html5_ent/html-decode-until-lt-fast,html5_ent/fast-ent-w7-u8,html5_ent/u8-copy-raw,html5/fp-loop,html5/fp-attrs-clean,html5/fp-bang,html5_dom/build-tidx-tail,html5_dom/fp-build-tidx,html5_tok/utf8-valid-at")
       (ra run-modes "html5_hostile crafted bombs + 6,000 mutants --strict-types --caps io,fs-ro,try" "tests/stdlib/formats/markup/html5_hostile_test.aln"
         ("--strict-types" "--caps" "io,fs-ro,try") "ALL_TESTS_PASSED" all)
       (rat run-caps-a64 "html5_hostile" "tests/stdlib/formats/markup/html5_hostile_test.aln" "io,fs-ro,try")
@@ -5760,7 +5807,8 @@
                    (p1 (fx+ p0 1))
                    (js (cat "const fs=require('node:fs'),{WASI}=require('node:wasi'),p=process.argv[1];"
                             "const w=new WASI({version:'preview1',args:[p],env:{}});"
-                            "WebAssembly.instantiate(fs.readFileSync(p),w.getImportObject())"
+                            (wasi-safe-imports-js)
+                            "WebAssembly.instantiate(fs.readFileSync(p),imps)"
                             ".then(({instance})=>{const rc=w.start(instance)||0;const e=instance.exports;"
                             "const lp=e.alien_last_error?e.alien_last_error():0;"
                             "if(lp){const m=new Uint8Array(e.memory.buffer);"
