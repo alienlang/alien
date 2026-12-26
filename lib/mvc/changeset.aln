@@ -103,17 +103,22 @@
       (let ((k (bytes-find-non-ascii s i)))
         (if (fx>= k n) (fx+ acc (fx- n i))
           (let ((m (utf8-seq-len s k n))) (if (fx= m 0) -1 (utf8-count-loop s (fx+ k m) n (fx+ (fx+ acc (fx- k i)) 1))))))))
-  ;; Number of Unicode scalar values in s, or -1 if s is not well-formed UTF-8 (1..16B SWAR short-ASCII fast path + SIMD).
+  ;; Number of Unicode scalar values in s, or -1 if s is not well-formed UTF-8 (1..32B SWAR short-ASCII fast path + SIMD).
   (def utf8-length ((s str)) -> i64
     (let ((n (len s)))
       (cond
         ((fx= n 0) 0)
-        ((fx< n 4)
-         (if (fx= (fxand (fxor (byte s 0) (fxor (byte s (fx- n 1)) (byte s (fxshr n 1)))) 128) 0)
+        ((fx< n 4) (if (fx= (fxand (fxor (byte s 0) (fxor (byte s (fx- n 1)) (byte s (fxshr n 1)))) 128) 0) n (utf8-count-loop s 0 n 0)))
+        ((fx< n 8) (if (fx= (fxand (fxor (bytes-u32-at s 0) (bytes-u32-at s (fx- n 4))) 2155905152) 0) n (utf8-count-loop s 0 n 0)))
+        ((fx<= n 16)
+         (if (u64= (u64-and (u64-or (bytes-u64-at s 0) (bytes-u64-at s (fx- n 8))) 9259542123273814144) (u64-or 0 0))
            n (utf8-count-loop s 0 n 0)))
-        ((and (fx>= n 8) (fx<= n 16)
-              (u64= (u64-and (u64-or (bytes-u64-at s 0) (bytes-u64-at s (fx- n 8))) (u64-or 2155905152 (u64-shl 2155905152 32))) (u64-or 0 0))) n)
-        ((and (fx< n 8) (fx= (fxand (fxor (bytes-u32-at s 0) (bytes-u32-at s (fx- n 4))) 2155905152) 0)) n)
+        ((fx<= n 32)
+         (if (u64= (u64-and (u64-or (u64-or (bytes-u64-at s 0) (bytes-u64-at s 8))
+                                    (u64-or (bytes-u64-at s (fx- n 16)) (bytes-u64-at s (fx- n 8))))
+                            9259542123273814144)
+                   (u64-or 0 0))
+           n (utf8-count-loop s 0 n 0)))
         (t (utf8-count-loop s 0 n 0)))))
   ;; Code point length lo <= n <= hi; ill-formed UTF-8 records error "utf8" (inline valid fast path).
   (def (validate-utf8-length a) ((cs (core/Changeset a)) (field str) (v str) (lo i64) (hi i64)) -> (core/Changeset a)
@@ -198,13 +203,14 @@
           (emit-sorted-errs! (push-jstr-body! (strbuf-push-byte! (strbuf-push-u16! sb 11298) 34) (core/fielderr-msg e)) (cdr es) prev plen)
           (let (((s1 !strbuf) (strbuf-push-u32! (push-jstr-body! (strbuf-push-u32! sb 573332770) f) 576404002)))
             (emit-sorted-errs! (push-jstr-body! s1 (core/fielderr-msg e)) (cdr es) f fl))))))
-  ;; Zero-alloc 6-arg scan finding first occurrence & bitmask of smallest un-emitted field in es (0 TLS spills).
-  (def- find-min-mask ((es (list core/FieldErr)) (bit i64) (done i64) (be (? core/FieldErr)) (bf str) (bmask i64)) -> (values (? core/FieldErr) i64)
+  ;; Zero-alloc 6-arg scan finding first occurrence & bitmask of smallest un-emitted field in es (0 TLS spills; first-byte fast reject).
+  (def- find-min-mask ((es (list core/FieldErr)) (bit i64) (done i64) (be core/FieldErr) (bf str) (bmask i64)) -> (values core/FieldErr i64)
     (cond ((null es) (values be bmask))
           ((not (fx= (fxand done bit) 0)) (find-min-mask (cdr es) (fxshl bit 1) done be bf bmask))
           (t (let* ((e (car es)) (f (core/fielderr-field e)) (nb (fxshl bit 1)))
-               (cond ((null be) (find-min-mask (cdr es) nb done e f bit))
-                     ((eq f bf) (find-min-mask (cdr es) nb done be bf (fxor bmask bit)))
+               (cond ((eq f bf) (find-min-mask (cdr es) nb done be bf (fxor bmask bit)))
+                     ((and (fx> (len f) 0) (fx> (len bf) 0) (not (fx= (byte f 0) (byte bf 0))))
+                      (if (fx< (byte f 0) (byte bf 0)) (find-min-mask (cdr es) nb done e f bit) (find-min-mask (cdr es) nb done be bf bmask)))
                      (t (let ((c (str-cmp f bf (len f) (len bf))))
                           (cond ((fx= c 0) (find-min-mask (cdr es) nb done be bf (fxor bmask bit)))
                                 ((fx< c 0) (find-min-mask (cdr es) nb done e f bit))
@@ -215,15 +221,19 @@
           ((not (fx= (fxand rem bit) 0))
            (push-mask-msgs! (push-jstr-body! (strbuf-push-byte! (strbuf-push-u16! sb 11298) 34) (core/fielderr-msg (car es))) (cdr es) (fxshl bit 1) (fx- rem bit)))
           (t (push-mask-msgs! sb (cdr es) (fxshl bit 1) rem))))
-  ;; Zero-alloc bitmask emitter for <= 16 unsorted errors: emits single-error fields directly without a second scan.
-  (def- emit-mask-fields! ((sb !strbuf) (es (list core/FieldErr)) (done i64) (all-mask i64)) -> !strbuf
-    (bind ((be (? core/FieldErr)) (bmask i64)) (find-min-mask es 1 done nil "" 0)
-      (if (null be) (strbuf-push-u32! sb 2105367842)
-        (let* (((s1 !strbuf) (if (fx= done 0) sb (strbuf-push-u32! sb 573332770)))
-               ((s2 !strbuf) (push-jstr-body! (strbuf-push-u32! (push-jstr-body! s1 (core/fielderr-field be)) 576404002) (core/fielderr-msg be)))
-               (extra (fxand bmask (fx- bmask 1)))
-               ((s3 !strbuf) (if (fx= extra 0) s2 (push-mask-msgs! s2 es 1 extra))) (done2 (fxor done bmask)))
-          (if (fx= done2 all-mask) (strbuf-push-u32! s3 2105367842) (emit-mask-fields! s3 es done2 all-mask))))))
+  ;; Zero-alloc bitmask emitter for <= 16 unsorted errors: trims leading done prefix, skips scan when 1 error left.
+  (def- emit-mask-fields! ((sb !strbuf) (es (list core/FieldErr)) (bit i64) (done i64) (all-mask i64)) -> !strbuf
+    (cond
+      ((null es) (strbuf-push-u32! sb 2105367842))
+      ((not (fx= (fxand done bit) 0)) (emit-mask-fields! sb (cdr es) (fxshl bit 1) done all-mask))
+      (t (let ((e0 (car es)) (rem (fx- all-mask done)))
+           (bind ((be core/FieldErr) (bmask i64))
+                 (if (fx= rem bit) (values e0 bit) (find-min-mask (cdr es) (fxshl bit 1) done e0 (core/fielderr-field e0) bit))
+             (let* (((s1 !strbuf) (if (fx= done 0) sb (strbuf-push-u32! sb 573332770)))
+                    ((s2 !strbuf) (push-jstr-body! (strbuf-push-u32! (push-jstr-body! s1 (core/fielderr-field be)) 576404002) (core/fielderr-msg be)))
+                    (extra (fxand bmask (fx- bmask 1)))
+                    ((s3 !strbuf) (if (fx= extra 0) s2 (push-mask-msgs! s2 es bit extra))) (done2 (fxor done bmask)))
+               (if (fx= done2 all-mask) (strbuf-push-u32! s3 2105367842) (emit-mask-fields! s3 es bit done2 all-mask))))))))
   ;; Append "field":[msgs] members for sorted map keys directly into sb (rare >16-error or >1 MiB path, skips 1-elem reverse).
   (def- push-map-fields! ((sb !strbuf) (ks (list str)) (g (map str (list str))) (first bool)) -> !strbuf
     (if (null ks) sb
@@ -244,11 +254,17 @@
            (if (fx>= tag 0)
              (let* ((sz (fxshr tag 5)) (cnt (fx+ (fxand (fxshr tag 1) 15) 1))
                     ((sb0 !strbuf) (push-err-headq! (strbuf-new (fx+ sz (if (fx<= cnt 6) 64 (fx+ 24 (fxshl cnt 3))))))))
-               (if (fx= (fxand tag 1) 1)
-                 (let* ((e0 (car es)) (f0 (core/fielderr-field e0))
-                        ((s0 !strbuf) (push-jstr-body! (strbuf-push-u32! (push-jstr-body! sb0 f0) 576404002) (core/fielderr-msg e0))))
-                   (strbuf-to-str (emit-sorted-errs! s0 (cdr es) f0 (len f0))))
-                 (strbuf-to-str (emit-mask-fields! sb0 es 0 (fx- (fxshl 1 cnt) 1)))))
+               (cond
+                 ((fx= (fxand tag 1) 1)
+                  (let* ((e0 (car es)) (f0 (core/fielderr-field e0))
+                         ((s0 !strbuf) (push-jstr-body! (strbuf-push-u32! (push-jstr-body! sb0 f0) 576404002) (core/fielderr-msg e0))))
+                    (strbuf-to-str (emit-sorted-errs! s0 (cdr es) f0 (len f0)))))
+                 ((fx= cnt 2)
+                  (let* ((e0 (car es)) (e1 (car (cdr es)))
+                         ((s1 !strbuf) (push-jstr-body! (strbuf-push-u32! (push-jstr-body! sb0 (core/fielderr-field e1)) 576404002) (core/fielderr-msg e1)))
+                         ((s2 !strbuf) (push-jstr-body! (strbuf-push-u32! (push-jstr-body! (strbuf-push-u32! s1 573332770) (core/fielderr-field e0)) 576404002) (core/fielderr-msg e0))))
+                    (strbuf-to-str (strbuf-push-u32! s2 2105367842))))
+                 (t (strbuf-to-str (emit-mask-fields! sb0 es 1 0 (fx- (fxshl 1 cnt) 1))))))
              (let* ((g (group-errors es (map))) ((sb1 !strbuf) (push-map-fields! (push-err-head! (strbuf-new 128)) (map-keys g) g t)))
                (strbuf-to-str (cap-push-u16! sb1 32125))))))))
   ;; Render the original validation messages for callers without secret inputs.
@@ -258,11 +274,13 @@
   ;; Normalize a field name for secret matching (ASCII lowercase, mapping '-' to '_').
   (def- norm-secret-key ((s str) (i i64) (n i64) (sb !strbuf)) -> str
     (if (fx>= i n) (strbuf-to-str sb) (norm-secret-key s (fx+ i 1) n (strbuf-push-byte! sb (norm-ch (byte s i))))))
-  ;; Zero-alloc normalized equality of raw field name f against raw secret name s0 (same length n).
+  ;; Zero-alloc normalized equality of raw field name f against raw secret name s0 (same length n; equal-byte fast path).
   (def- secret-eq-at? ((f str) (s0 str) (i i64) (n i64)) -> bool
-    (cond ((fx>= i n) t) ((fx= (norm-ch (byte f i)) (norm-ch (byte s0 i))) (secret-eq-at? f s0 (fx+ i 1) n)) (t nil)))
+    (if (fx>= i n) t
+      (let ((a (byte f i)) (b (byte s0 i)))
+        (if (or (fx= a b) (fx= (norm-ch a) (norm-ch b))) (secret-eq-at? f s0 (fx+ i 1) n) nil))))
   ;; True iff raw field name f matches raw secret s0 (length n0) after normalization, with strictly zero allocation.
-  (def- secret-eq? ((f str) (s0 str) (n0 i64)) -> bool (and (fx= (len f) n0) (secret-eq-at? f s0 0 n0)))
+  (def- secret-eq? ((f str) (s0 str) (n0 i64)) -> bool (or (eq f s0) (and (fx= (len f) n0) (secret-eq-at? f s0 0 n0))))
   ;; Build a normalized secret-name set once in O(S) so redaction checks run in O(1) per error.
   (def- norm-secret-set ((secrets (list str)) (acc (map str bool))) -> (map str bool)
     (if (null secrets) acc
@@ -278,7 +296,7 @@
   ;; True iff field f (length fl) matches any secret in ss (or ss has > rem secrets, forcing set fallback).
   (def- field-in-secrets? ((f str) (fl i64) (ss (list str)) (rem i64)) -> bool
     (cond ((null ss) nil) ((fx<= rem 0) t)
-          ((let ((s0 (car ss))) (and (fx= fl (len s0)) (secret-eq-at? f s0 0 fl))) t)
+          ((let ((s0 (car ss))) (or (eq f s0) (and (fx= fl (len s0)) (secret-eq-at? f s0 0 fl)))) t)
           (t (field-in-secrets? f fl (cdr ss) (fx- rem 1)))))
   ;; True iff any error in es matches any secret in ss (walks es once in outer loop, skipping repeated consecutive fields).
   (def- has-any-secret-err? ((es (list core/FieldErr)) (ss (list str)) (prev (? str))) -> bool
