@@ -2511,6 +2511,11 @@ check-pure-aln-gpu: build/alien-compiler build/alien build/alien-run
 # -mcpu=generic because its driver keeps the Apple CPU, with DotProd, when only -march is given (Section 7.1).
 MLM_DIR := ext/ml_mobile
 MLM_BUILD := build/ml_mobile
+MLM_HDR_LIST := tools/ml/ml_mobile_header_dirs.txt
+MLM_HDR_SUBDIRS := $(strip $(shell [ -f $(MLM_HDR_LIST) ] && awk 'NF && !/^[ \t]*\043/' $(MLM_HDR_LIST)))
+MLM_HDR_ALL_DIRS := $(MLM_DIR) $(addprefix $(MLM_DIR)/,$(MLM_HDR_SUBDIRS))
+MLM_INC_FLAGS := $(addprefix -I,$(MLM_HDR_ALL_DIRS))
+MLM_HEADERS := $(foreach d,$(MLM_HDR_ALL_DIRS),$(wildcard $(d)/*.h))
 MLM_FS_TARGET := $(if $(filter aarch64 arm64,$(HOST_ARCH)),aarch64-none,$(if $(filter x86_64 amd64,$(HOST_ARCH)),x86-64-none,unsupported))
 # Runtime archive supports Linux (x86_64/aarch64) and Apple Silicon macOS (DARWIN_HOST=Darwin-arm64);
 # Intel macOS (Darwin-x86_64) and unknown host OS/arch are rejected fail-closed via MLM_HOST_ERR / check-ampk-host.
@@ -2589,7 +2594,7 @@ ml-mobile-runtime: $(MLM_BUILD)/libampk.a
 
 $(MLM_BUILD)/libampk.a: $(if $(MLM_HOST_ERR),check-ampk-host) $(MLM_UNITS:%=$(MLM_DIR)/%.c) $(MLM_COLD_UNITS:%=$(MLM_DIR)/%.c) \
 	$(MLM_DIR)/ampk_tier_dotprod.c $(MLM_DIR)/ampk_tier_i8mm.c $(MLM_DIR)/ampk_fenv.c \
-	$(wildcard $(MLM_DIR)/*.h) lib/ml_mobile/open_native.aln lib/ml_mobile/metal_native.aln \
+	$(MLM_HDR_LIST) $(MLM_HEADERS) lib/ml_mobile/open_native.aln lib/ml_mobile/metal_native.aln \
 	lib/ml_mobile_host_native.aln lib/ml_mobile_metal_native.aln $(MLM_DIR)/ampk_view_s.aln \
 	$(MLM_DIR)/ampk_plan_s.aln $(MLM_DIR)/ampk_scalar_s.aln \
 	$(MLM_FP_LEAVES:%=$(MLM_LEAF_DIR)ml_mobile_%_native.aln) \
@@ -2597,11 +2602,11 @@ $(MLM_BUILD)/libampk.a: $(if $(MLM_HOST_ERR),check-ampk-host) $(MLM_UNITS:%=$(ML
 	ext/ml/kernels/build_fs_leaf_obj.aln build/alien build/alien-ir-verify build/alien-run Makefile
 	@if [ -n "$(MLM_HOST_ERR)" ]; then echo "ERROR: $(MLM_HOST_ERR)" >&2; exit 1; fi
 	mkdir -p $(MLM_BUILD)
-	for u in $(MLM_UNITS); do $(CC) $(MLM_CFLAGS) $(MLM_ISA) -I$(MLM_DIR) -c $(MLM_DIR)/$$u.c -o $(MLM_BUILD)/$$u.o || exit 1; done
-	COLD_F="$(MLM_COLD_FLAGS)"; echo 'int x;' | $(CC) -x c $$COLD_F -c - -o /dev/null 2>/dev/null || COLD_F=-Os; for u in $(MLM_COLD_UNITS); do $(CC) $(MLM_CFLAGS) $$COLD_F $(MLM_ISA) -DAMPK_SPEECH_STRONG=1 -DAMPK_VISION_STRONG=1 -I$(MLM_DIR) -c $(MLM_DIR)/$$u.c -o $(MLM_BUILD)/$$u.o || exit 1; done
-	$(CC) $(MLM_CFLAGS) $(MLM_ISA_DOTPROD) -I$(MLM_DIR) -c $(MLM_DIR)/ampk_tier_dotprod.c -o $(MLM_BUILD)/ampk_tier_dotprod.o
-	$(CC) $(MLM_CFLAGS) $(MLM_ISA_I8MM) -I$(MLM_DIR) -c $(MLM_DIR)/ampk_tier_i8mm.c -o $(MLM_BUILD)/ampk_tier_i8mm.o
-	$(CC) $(MLM_CFLAGS) $(MLM_ISA) -frounding-math -I$(MLM_DIR) -c $(MLM_DIR)/ampk_fenv.c -o $(MLM_BUILD)/ampk_fenv.o
+	for u in $(MLM_UNITS); do $(CC) $(MLM_CFLAGS) $(MLM_ISA) $(MLM_INC_FLAGS) -c $(MLM_DIR)/$$u.c -o $(MLM_BUILD)/$$u.o || exit 1; done
+	COLD_F="$(MLM_COLD_FLAGS)"; echo 'int x;' | $(CC) -x c $$COLD_F -c - -o /dev/null 2>/dev/null || COLD_F=-Os; for u in $(MLM_COLD_UNITS); do $(CC) $(MLM_CFLAGS) $$COLD_F $(MLM_ISA) -DAMPK_SPEECH_STRONG=1 -DAMPK_VISION_STRONG=1 $(MLM_INC_FLAGS) -c $(MLM_DIR)/$$u.c -o $(MLM_BUILD)/$$u.o || exit 1; done
+	$(CC) $(MLM_CFLAGS) $(MLM_ISA_DOTPROD) $(MLM_INC_FLAGS) -c $(MLM_DIR)/ampk_tier_dotprod.c -o $(MLM_BUILD)/ampk_tier_dotprod.o
+	$(CC) $(MLM_CFLAGS) $(MLM_ISA_I8MM) $(MLM_INC_FLAGS) -c $(MLM_DIR)/ampk_tier_i8mm.c -o $(MLM_BUILD)/ampk_tier_i8mm.o
+	$(CC) $(MLM_CFLAGS) $(MLM_ISA) -frounding-math $(MLM_INC_FLAGS) -c $(MLM_DIR)/ampk_fenv.c -o $(MLM_BUILD)/ampk_fenv.o
 	build/alien-run --lib-dir lib ext/ml/kernels/build_fs_leaf_obj.aln --src lib/ml_mobile/open_native.aln --quoted-def xa-mlm-open-fits-src --target $(MLM_FS_TARGET) --format $(MLM_FS_FORMAT) $(MLM_FS_MINOS) --visibility hidden --out $(MLM_BUILD)/open_native_fits.o
 	build/alien-run --lib-dir lib ext/ml/kernels/build_fs_leaf_obj.aln --src lib/ml_mobile/open_native.aln --quoted-def xa-mlm-open-proc-src --target $(MLM_FS_TARGET) --format $(MLM_FS_FORMAT) $(MLM_FS_MINOS) --visibility hidden --out $(MLM_BUILD)/open_native_proc.o
 	build/alien-run --lib-dir lib ext/ml/kernels/build_fs_leaf_obj.aln --src lib/ml_mobile/metal_native.aln \

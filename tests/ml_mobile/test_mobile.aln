@@ -151,7 +151,7 @@
   (if (null defs)
     (reverse acc)
     (let* ((d (car defs))
-           (r (sh/exec-cmd (append (list cl "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile")
+           (r (sh/exec-cmd (append (list cl "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile" "-Iext/ml_mobile/include")
                                    (append (if (equal d "") nil (list d)) (list "-fsyntax-only" gate))) "")))
       (gate-syntax-errors cl gate (cdr defs) (if (fx= (at r 0) 0) acc (cons (cat (if (equal d "") "FULL" d) (cat ": " (at r 2))) acc))))))
 
@@ -262,7 +262,7 @@
 ;; Compile both C boundaries under the same flags. Linux archive members may have absolute relocations.
 (def- link-jni-bin ((cc str) (flags (list str)) (rt-obj str) (liba str) (out-bin str)) -> (vec any) (!io !fs-ro !exec)
   (sh/exec-cmd (cons cc (append flags (if (host-darwin-p) nil (list "-no-pie"))
-                                (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile" "-Itests/ml_mobile/mock_jni"
+                                (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile" "-Iext/ml_mobile/include" "-Itests/ml_mobile/mock_jni"
                                       (input-of "jni-shim") (input-of "jni-test") rt-obj
                                       (jni-native-obj (sh/dirname rt-obj)) liba)
                                 (tc/host-link-libs) (list "-lm" "-o" out-bin))) ""))
@@ -318,7 +318,7 @@
   (let* ((shim-o (cat dir "/jni_probe_shim.o"))
          (stub-o (cat dir "/jni_probe_stub.o"))
          (ub (list "-std=c11" "-O1" "-fsanitize=undefined" "-fsanitize-trap=undefined"
-                   "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile" "-Itests/ml_mobile/mock_jni"))
+                   "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile" "-Iext/ml_mobile/include" "-Itests/ml_mobile/mock_jni"))
          (c1 (sh/exec-cmd (cons cl (append ub (list "-c" (input-of "jni-shim") "-o" shim-o))) ""))
          (c2 (if (fx= (at c1 0) 0)
                (sh/exec-cmd (cons cl (append ub (list "-DAMPK_JNI_IMG_PROBE" "-c" (input-of "jni-test") "-o" stub-o))) "")
@@ -535,7 +535,7 @@
          (c2 (if (fx= (at c1 0) 0)
                (sh/exec-cmd (cons cl (append (list "-std=c11" "-O2" "-D_POSIX_C_SOURCE=200809L" "-DAMPK_BENCH_LIB_MAIN"
                                                    "-include" drv-h "-Wall" "-Wextra" "-Werror"
-                                                   "-Wmissing-prototypes" "-Wstrict-prototypes" "-Iext/ml_mobile"
+                                                   "-Wmissing-prototypes" "-Wstrict-prototypes" "-Iext/ml_mobile" "-Iext/ml_mobile/include"
                                                    drv-o (input-of "bench-drv") liba "-o" drv-bin)
                                              plat-link)) "")
                c1)))
@@ -618,16 +618,16 @@
                                                       plat-link)) "")
                         ca))
                 (c1 (if (fx= (at c-ao 0) 0)
-                      (sh/exec-cmd (cons cl (append (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile"
+                      (sh/exec-cmd (cons cl (append (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile" "-Iext/ml_mobile/include"
                                                           drv-obj (input-of "bench-drv") liba "-o" drv) plat-link)) "")
                       c-ao))
                 (c2 (if (fx= (at c1 0) 0)
                       (sh/exec-cmd (cons cl (append (list "-std=c11" "-O1" "-fsanitize=undefined" "-fsanitize-trap=undefined"
-                                                          "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile"
+                                                          "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile" "-Iext/ml_mobile/include"
                                                           drv-obj (input-of "bench-drv") liba "-o" drv-ub) plat-link)) "")
                       c1))
                 (c3 (if (or (null gc) is-mac) (vec 0 "" "")
-                      (sh/exec-cmd (list gc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile"
+                      (sh/exec-cmd (list gc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile" "-Iext/ml_mobile/include"
                                          drv-obj (input-of "bench-drv") liba "-pthread" "-lm" "-o" drv-gc) "")))
                 (ra (if (fx= (at c-ao 0) 0) (sh/exec-cmd (list drv-ao) "") (vec 1 "" (at c-ao 2))))
                 ;; 10-token prompt (> P=8) verifies multi-chunk prefill_chunks == 2 + sampled_10ms!
@@ -705,7 +705,7 @@
                       (vec 1 "" (at ca 2))))
                 (hb (cat dir "/ampk_apple_host"))
                 (ch (if (fx= (at cs 0) 0)
-                      (sh/exec-cmd (list cl "-arch" "arm64" "-O2" "-Iext/ml_mobile" (input-of "apple-host")
+                      (sh/exec-cmd (list cl "-arch" "arm64" "-O2" "-Iext/ml_mobile" "-Iext/ml_mobile/include" (input-of "apple-host")
                                          liba ap-o "-framework" "Foundation" "-o" hb) "")
                       (vec 1 "" (at cs 2))))
                 (rh (if (fx= (at ch 0) 0) (sh/exec-cmd (list hb model-path "--threads" "2") "") (vec 1 "" (at ch 2))))

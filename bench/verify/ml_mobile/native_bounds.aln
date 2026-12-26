@@ -165,7 +165,7 @@
       (and (build (append args (list "--allow-syscall" "--file" out "--out-obj" (cat dir "/finish.o"))))
            (build (append args (list "--allow-fp-simd" "--file" "lib/ml_mobile_math_native.aln" "--quoted-def"
                                      "xa-mlm-math-e10-src" "--out-obj" (cat dir "/math.o"))))
-           (build (list cc "-std=c11" "-O2" "-ffreestanding" "-fno-stack-protector" "-Iext/ml_mobile"
+           (build (list cc "-std=c11" "-O2" "-ffreestanding" "-fno-stack-protector" "-Iext/ml_mobile" "-Iext/ml_mobile/include"
                         "-c" entry "-o" (cat dir "/entry.o"))))))
 
   ;; Compile the whole translation unit from the same snapshot for clean, mutant and restored runs.
@@ -173,7 +173,7 @@
     (let ((src (cat dir "/ampk_ops_text.c")) (obj (cat dir "/ops.o")) (exe (cat dir "/kv")))
       (write-file src text)
       (if (and (build (list cc "-std=c11" "-O2" "-ffp-contract=off" "-ffreestanding" "-fno-stack-protector"
-                             "-ffunction-sections" "-fdata-sections" "-Iext/ml_mobile" "-c" src "-o" obj))
+                             "-ffunction-sections" "-fdata-sections" "-Iext/ml_mobile" "-Iext/ml_mobile/include" "-c" src "-o" obj))
                (build (list ld "-static" "--gc-sections" "--threads=1" "-e" "start" (cat dir "/entry.o")
                             obj (cat dir "/math.o") (cat dir "/finish.o") "-o" exe)))
         (let ((r (sh/exec-cmd (list exe) "")))
@@ -244,7 +244,7 @@
     (let* ((name (if dp "dotprod" "i8mm")) (path (cat dir "/" name))
            (march (if dp "-march=armv8.2-a+dotprod" "-march=armv8.2-a+dotprod+i8mm")))
       (if (build (list cc "--target=aarch64-linux-gnu" march "-O2" "-ffreestanding" "-ffp-contract=off"
-                       "-fno-stack-protector" "-fstack-usage" "-c" (cat "ext/ml_mobile/ampk_tier_" name ".c")
+                       "-fno-stack-protector" "-fstack-usage" "-Iext/ml_mobile" "-Iext/ml_mobile/include" "-c" (cat "ext/ml_mobile/ampk_tier_" name ".c")
                        "-o" (cat path ".o")))
         (frames (s/split-lines (sh/read-file-or (cat path ".su") "")) dp acc) (vec -1))))
 

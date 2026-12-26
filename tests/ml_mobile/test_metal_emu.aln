@@ -42,7 +42,7 @@
            (obj (cat dir (cat "/" (cat pfx (cat "_" (cat (str idx) ".o"))))))
            (fenv (if (s/contains src "fenv") (list "-frounding-math") nil))
            (argv (cons cc (append (list "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
-                                        "-fno-lto" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile" "-c")
+                                        "-fno-lto" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile" "-Iext/ml_mobile/include" "-c")
                                   (append fenv (list src "-o" obj)))))
            (r (sh/exec-cmd argv "")))
       (if (fx= (at r 0) 0)
@@ -168,7 +168,7 @@
          (dump-bin (cat dir "/emu_dump"))
          (b (if (and (car co) (fx= (at (car e10r) 0) 0))
               (sh/exec-cmd (cons cxx (append (list "-std=c++17" "-O2" "-DAMPK_EMU_DUMP" "-Wall" "-Wextra"
-                                                   "-Werror" "-Iext/ml_mobile" (input-of "emu") mobj m3obj)
+                                                   "-Werror" "-Iext/ml_mobile" "-Iext/ml_mobile/include" (input-of "emu") mobj m3obj)
                                              (tc/runtime-leaves (input-of "open-native") (tc/host-alien-target) dir nil)
                                              (append (cdr e10r) (append (cdr co) (list "-o" dump-bin))))) "")
               (vec 1 "" (at (car e10r) 2)))))
@@ -192,7 +192,7 @@
   -> (vec any) (!io !fs-ro !exec)
   (let* ((sc-obj (cat dir (cat "/scalar_" (cat tag ".o"))))
          (c1 (sh/exec-cmd (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
-                                "-fno-lto" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile"
+                                "-fno-lto" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile" "-Iext/ml_mobile/include"
                                 "-c" "ext/ml_mobile/ampk_tier_scalar.c" "-o" sc-obj) ""))
          (ap-obj (cat dir "/metal_apple_e3_native.o"))
          (c2 (if (fx= (at c1 0) 0) (tc/build-metal-apple-e3-obj (tc/host-alien-target) ap-obj) c1))
@@ -204,7 +204,7 @@
     (if (fx= (at (car e10r) 0) 0)
       (sh/exec-cmd (cons cxx (append (list "-std=c++17" "-ffp-contract=off" "-fno-fast-math"
                                            "-fno-lto" "-Wall" "-Wextra" "-Werror" "-Wno-attributes"
-                                           "-pthread" "-Iext/ml_mobile" def-k)
+                                           "-pthread" "-Iext/ml_mobile" "-Iext/ml_mobile/include" def-k)
                                      (append extra tail))) "")
       (car e10r))))
 

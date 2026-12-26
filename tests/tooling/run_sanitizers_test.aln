@@ -399,7 +399,7 @@
 
 ;; The production floating-point flags of every ml_mobile unit (Section 5.1).
 (def- mlm-flags () -> (list str)
-  (list "-Iext/ml_mobile" "-ffp-contract=off" "-fno-fast-math" "-fno-lto"))
+  (list "-Iext/ml_mobile" "-Iext/ml_mobile/include" "-ffp-contract=off" "-fno-fast-math" "-fno-lto"))
 
 ;; Small Stage-0 evaluation smokes as (source expected-stdout-file); t15 carries its expectation inline.
 (def- stage0-smokes () -> (list (list str))

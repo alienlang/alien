@@ -58,7 +58,7 @@
         (let* ((bin (cat dir "/xxh-" label)) (src (cat bin ".c"))
                (_ (write-file src (bridge ref (fx/base-package))))
                (gc (if (s/contains tgt "apple") "-Wl,-dead_strip" "-Wl,--gc-sections"))
-               (cmd (append (list cc "-std=c11" "-Iext/ml_mobile" "-O2" "-ffunction-sections" "-fdata-sections" gc)
+               (cmd (append (list cc "-std=c11" "-Iext/ml_mobile" "-Iext/ml_mobile/include" "-O2" "-ffunction-sections" "-fdata-sections" gc)
                             flags (list src "ext/ml_mobile/ampk_run.c" "ext/ml_mobile/ampk_validate.c"
                                         (tc/view-obj tgt dir) (tc/wt-obj "xxh64" tgt dir) "-o" bin)))
                (c (sh/exec-cmd cmd ""))
