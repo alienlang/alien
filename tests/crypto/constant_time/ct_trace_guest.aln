@@ -1,0 +1,125 @@
+;;; tests/crypto/constant_time/ct_trace_guest.aln -- Guest program traced by ct_trace_test.aln (never run natively)
+;;;
+;;; `--call main --args "(op)" -- v` runs one library operation on secrets derived from the one-digit variant v.
+;;; Everything public (peer keys, nonces, lengths, moduli, the ML-KEM encapsulation key) is the same for every v, so two
+;;; runs of one op may only differ where the operation lets a secret steer control flow, a memory address or a divide. Ops 1..29 return the output length
+;;; (or a negative number on failure); ops 90..93 are leaky controls; op 80 is a functional check of the inputs.
+
+(import result :as r)
+(import crypto :as c)
+(import crypto_sha3 :as s3)
+(import crypto_p256 :as p)
+(import crypto_mlkem :as kem)
+(import crypto_mldsa :as dsa)
+(import crypto_hpke :as hp)
+(import crypto_safe :as safe)
+(import crypto_wl_ecc :as wl)
+(import crypto_xeddsa :as xe)
+(import crypto_blake3 :as b3)
+(import crypto_stream :as cs)
+(import argon2 :as a2)
+(import acr_tls_crypto :as tc)
+
+;; n bytes derived from a 4-byte label and the variant (no variant-dependent branch, index or string length).
+(def- bytes-of ((label str) (v i64) (n i64)) -> str
+  (s3/shake256 (bytes-patch-u32 (cat label "0000") 4 v) n))
+
+;; Output length of a string result, or -1.
+(def- n-of ((x (r/Result str str))) -> i64
+  (match x ((r/Ok s) (len s)) ((r/Err _) -1)))
+
+;; The string of a result, or "".
+(def- ok-of ((x (r/Result str str))) -> str
+  (match x ((r/Ok s) s) ((r/Err _) "")))
+
+;; ByteEncode_12 bytes with every coefficient below 2048 < q: clear bit 11 of both coefficients of each 3-byte group.
+(def- coeffs ((s str) (i i64) (n i64) (sb !strbuf)) -> !strbuf
+  (if (fx>= i n)
+    sb
+    (coeffs s (fx+ i 3) n
+            (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb (byte s i)) (fxand (byte s (fx+ i 1)) 247))
+                               (fxand (byte s (fx+ i 2)) 127)))))
+
+;; Expanded decapsulation key of rank k from a fixed seed.
+(def- kem-dk0 ((k i64)) -> str
+  (let ((seed (bytes-of "seed" 0 64)))
+    (ok-of (cond ((fx= k 2) (kem/mlkem512-expand-seed seed)) ((fx= k 3) (kem/mlkem768-expand-seed seed))
+                 (t (kem/mlkem1024-expand-seed seed))))))
+
+;; The fixed key of rank k with its secret halves s-hat and z replaced by variant bytes (ek and H(ek) unchanged).
+(def- kem-dk ((k i64) (v i64)) -> str
+  (let* ((dk (kem-dk0 k)) (n (fx* 384 k)) (s (strbuf-to-str (coeffs (bytes-of "shat" v n) 0 n (strbuf-new n)))))
+    (cat (cat s (sub dk n (fx- (len dk) 32))) (bytes-of "zrej" v 32))))
+
+;; ML-KEM decapsulation of ct with an expanded key of rank k.
+(def- kem-dec ((k i64) (dk str) (ct str)) -> (r/Result str str)
+  (cond ((fx= k 2) (kem/mlkem512-decaps dk ct)) ((fx= k 3) (kem/mlkem768-decaps dk ct)) (t (kem/mlkem1024-decaps dk ct))))
+
+;; ML-KEM-768 encapsulation of the variant message to the fixed key.
+(def- kem-enc ((v i64)) -> (pair str str)
+  (match (kem/mlkem768-encaps-internal (sub (kem-dk0 3) 1152 2336) (bytes-of "mesg" v 32))
+    ((r/Ok e) (cons (kem/kemenc-ct e) (kem/kemenc-ss e)))
+    ((r/Err _) (cons "" ""))))
+
+;; The encapsulated ciphertext of variant v / 2, intact for even v and with one bit flipped for odd v.
+(def- kem-ct ((v i64)) -> str
+  (let ((ct (car (kem-enc (fxshr v 1)))))
+    (bytes-patch-u32 ct 8 (fxxor (bytes-u32-at ct 8) (fxand v 1)))))
+
+;; Variant-independent odd 512-bit modulus with its top bit set.
+(def- modulus () -> str (cat (cat (sub (bytes-of "topb" 0 2) 0 2) (bytes-of "modu" 0 60)) "za"))
+
+;; Early-exit comparison: the control that branches on secret bytes.
+(def- early-eq ((a str) (b str) (i i64)) -> i64
+  (cond ((fx>= i 32) 1) ((not (fx= (fxand (byte a i) 1) (fxand (byte b i) 1))) 0) (t (early-eq a b (fx+ i 1)))))
+
+;; 1 when valid and tampered ciphertexts reach both outcomes of the implicit-rejection select.
+(def- kem-sanity () -> i64
+  (let* ((good (ok-of (kem-dec 3 (kem-dk0 3) (kem-ct 4)))) (bad (ok-of (kem-dec 3 (kem-dk0 3) (kem-ct 5)))))
+    (if (and (fx= (len good) 32) (fx= (len bad) 32) (equal good (cdr (kem-enc 2))) (not (equal good bad))) 1 0)))
+
+;; Symmetric, hash and KDF operations.
+(def- symmetric ((op i64) (v i64) (k32 str) (m str)) -> i64
+  (let ((n12 "0123456789ab"))
+    (cond
+      ((fx= op 20) (n-of (c/chacha20-poly1305-seal k32 n12 "ad" m)))
+      ((fx= op 21) (n-of (hp/aes256-gcm-seal k32 n12 "ad" m)))
+      ((fx= op 22) (match (safe/gcm-siv256-key k32) ((r/Ok k) (n-of (safe/aes256-gcm-siv-seal k n12 "ad" m))) ((r/Err _) -1)))
+      ((fx= op 23) (n-of (cs/aes256-cbc-hmac-sha256-seal k32 (bytes-of "mack" v 32) "0123456789abcdef" "ad" m)))
+      ((fx= op 24) (len (bytes-aes128-ccm-star-seal (sub k32 0 16) "0123456789abc" "ad" m 8)))
+      ((fx= op 25) (len (tc/hkdf-expand-label-impl k32 "key" "" 32)))
+      ((fx= op 26) (len (c/hmac-sha512 k32 m)))
+      ((fx= op 27) (n-of (b3/blake3-keyed k32 (bytes-of "long" v 1500))))
+      ((fx= op 28) (n-of (a2/argon2i m "saltsaltsalt" 16 1 1 32)))
+      ((fx= op 29) (n-of (c/pbkdf2-hmac-sha256 m "salt" 5 40)))
+      (t -9))))
+
+;; The variant digit: the last raw argument, read here because the --args parser classifies digits through a table.
+(def- variant () -> i64 !io
+  (let ((av (sys-argv))) (fx- (byte (nth (fx- (len av) 1) av) 0) 48)))
+
+;; Entry point: run op on the secrets of the variant.
+(def main ((op i64)) -> i64 !io
+  (run-op op (variant)))
+
+;; Run op on the secrets of variant v.
+(def- run-op ((op i64) (v i64)) -> i64
+  (let ((k32 (bytes-of "keyk" v 32)) (m (bytes-of "mesg" v 48)))
+    (cond
+      ((fx= op 10) (n-of (kem-dec 2 (kem-dk 2 v) (bytes-of "ctxt" 0 768))))
+      ((fx= op 11) (n-of (kem-dec 3 (kem-dk 3 v) (bytes-of "ctxt" 0 1088))))
+      ((fx= op 12) (n-of (kem-dec 4 (kem-dk 4 v) (bytes-of "ctxt" 0 1568))))
+      ((fx= op 13) (n-of (kem-dec 3 (kem-dk0 3) (kem-ct v))))
+      ((fx= op 14) (match (p/p256-sign k32 m) ((r/Ok s) (fx+ (len (car s)) (len (cdr s)))) ((r/Err _) -1)))
+      ((fx= op 15) (n-of (c/ed25519-sign k32 m)))
+      ((fx= op 16) (n-of (c/x25519 k32 (bytes-of "peer" 0 32))))
+      ((fx= op 17) (n-of (xe/xeddsa-sign k32 m (bytes-of "nonc" v 64))))
+      ((fx= op 18) (len (bytes-modexp-ct (bytes-of "base" v 64) (bytes-of "expo" v 64) (modulus))))
+      ((fx= op 19) (n-of (wl/p256-ecdh k32 (ok-of (p/p256-public-key (bytes-of "peer" 0 32))))))
+      ((and (fx>= op 20) (fx< op 30)) (symmetric op v k32 m))
+      ((fx= op 30) (n-of (dsa/mldsa-sign 44 (bytes-of "dsak" 0 32) (bytes-of "mesg" v 32) "" (bytes-of "rand" v 32))))
+      ((fx= op 80) (kem-sanity))
+      ((fx= op 90) (fx+ 32 (fxand 0 (early-eq k32 (bytes-of "keyk" 0 32) 0))))
+      ((fx= op 91) (fx+ 256 (byte (modulus) (fxand (byte k32 0) 31))))
+      ((fx= op 92) (fx+ 100 (fxand 1 (fx/ 1000003 (fxor (byte k32 1) 1)))))
+      (t -9))))

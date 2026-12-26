@@ -1,0 +1,144 @@
+#!/usr/bin/env alien-run
+;;; tests/crypto/constant_time/rt_ct_taint_test.aln -- CT-taint audit of the runtime routines behind the trusted summaries
+;;;
+;;; Run from the repository root: build/alien-run --lib-dir lib tests/crypto/constant_time/rt_ct_taint_test.aln
+;;; `alien-ir-verify --ct-check` takes a call to `bytes-modexp-ct`, `i64-vec-ecc`, `i64-vec-ntt`, `bytes-keccak-*`,
+;;; `bytes-sha512`, `bytes-blake2b` and the other crypto builtins as constant-time on the word of a summary; nothing
+;;; checks that the compiled routine deserves it. This suite does, for the portable code each of them falls back to (and
+;;; always uses on AArch64 for the field VM and modexp). It appends rt_ct_dump_drv.aln to build/xa_compiler_all.aln,
+;;; compiles that (about 20 s, 2 minutes of CPU), dumps the routines for x86-64 and AArch64 at -O1 and -O2 and checks each
+;;; with every pointed-to key, state, message and scratch byte secret.
+;;;   both     Level A (AIR-L) and Level B (post-RA MIR) pass in all four configurations.
+;;;   a64      Level A passes in all four, Level B on AArch64; on x86-64 the MIR uses forms Level B does not model.
+;;;   air      Level A passes in all four; Level B fails closed on unmodeled forms or lost pointer facts.
+;;; Hardware leaves the routines dispatch to are stubs here; ct_leaf_audit_test.aln audits their machine code.
+;;; Prints "RT_CT_TAINT_PASSED <n> checks"; a missing tool prints [SKIP].
+
+(import sh :as sh)
+(import str :as s)
+
+;; Routines that pass both levels in every configuration (p = secret buffer, P = public buffer, a bare index = secret i64).
+(def- specs-both () -> (list str)
+  (list "rt_w1d_sha256_blocks_scalar:0p,1p"
+        "rt_w1d_mldsa_ntt:0p" "rt_w1d_mldsa_invntt:0p" "rt_w1d_mlkem_ntt:0p" "rt_w1d_mlkem_invntt:0p"
+        "rt_w1d_pqmul_dsa:0p,1p,2p" "rt_w1d_pqmul_kem:0p,1p,2p"
+        "rt_w1d_aes_cbcmac_sw_run:0p,1p,3p" "rt_w1d_aes256_cbc_sw:0p,1p,2p,4p"
+        "rt_w1d_siv_mulx_ghash:0p" "rt_w1d_siv_ctr_sw:0p,1p,2p,4p"
+        "rt_w1d_modexp_ct_gather:0p,1p,2" "rt_w1d_modexp_win5:0p" "rt_w1d_modexp_win4:0p"
+        "rt_w1d_modexp_rmodn_fast:0p,1p,2p"
+        "rt_w1d_ecc_p384_booth:0p" "rt_w1d_ecc_p384_zero_mask:0p"
+        "rt_w1d_ecc_mul:0p,1p,2p,4p" "rt_w1d_ecc_sqr:0p,1p,4p" "rt_w1d_ecc_add:0p,1p,2p" "rt_w1d_ecc_sub:0p,1p,2p"
+        "rt_w1d_ecc_cswap:0p,1p,3" "rt_w1d_ecc_cmov:0p,1p,3" "rt_w1d_ecc_lookup:0p,1P,4"
+        "rt_w1d_ecc_pack:0p,1p,3p" "rt_w1d_ecc_unpack:0p,1p,3p" "rt_w1d_p256_inv:0p,1p,3p" "rt_w1d_ecc_san:0p"))
+
+;; Routines that pass Level A everywhere and Level B on AArch64.
+(def- specs-a64 () -> (list str)
+  (list "rt_w1d_sha1_compress:0p,1p,3p" "rt_w1d_blake2b_compress:0p,1p" "rt_w1d_ecc_x25519_ladder:0p,1p,3p"
+        "rt_w1d_modexp_mont_mul_sw:0p,1p,2p,3p,4p" "rt_w1d_modexp_setup_r2:0p" "rt_w1d_modexp_reduce_base:0p,1p"
+        "rt_w1d_modexp_stepw:0p,1"))
+
+;; Routines that pass Level A everywhere.
+(def- specs-air () -> (list str)
+  (list "rt_w1d_sha512_block_sw:0p,1p,2P" "rt_w1d_argon2_fill_block_sw:0p,1p,2p,3p"
+        "rt_w1d_keccak_p:0p" "rt_w1d_keccak_p4:0p" "rt_w1d_hmac_sha1_raw:0p,2p,4p"
+        "rt_w1d_aes_ecb_dec_sw_run:0p,2p,3p" "rt_w1d_aes_ctr_sw_run:0p,1p,2p,4p" "rt_w1d_ccm_feed:0p,1p,2p"
+        "rt_w1d_ecc_p256_dbl_sw:0p" "rt_w1d_ecc_p256_madd_sw:0p,1p,2,3p" "rt_w1d_ecc_p256_comb:0p,1P"
+        "rt_w1d_ecc_p256_vmul:0p" "rt_w1d_ecc_p256_vmul5:0p" "rt_w1d_ecc_inv_n:0p,1p"
+        "rt_w1d_ecc_ed_dbl_sw:0p" "rt_w1d_ecc_ed_add_sw:0p,1p,2" "rt_w1d_ecc_p384_mulp:0p,1p,2p"))
+
+;; Controls that must fail at Level A with the needle: the variable-time inverse for public scalars (field VM opcode
+;; `invn` with f = 0) and a bit shift by a secret count that moves whole words.
+(def- specs-leaky () -> (list (list str))
+  (list (list "rt_w1d_ecc_inv_n_pub:0p,1p" "secret branch condition")
+        (list "rt_w1d_modexp_shl_bits:0p,1" "secret table lookup")))
+
+;; Routine name of a spec.
+(def- fn-of ((spec str)) -> str (sub spec 0 (string-find spec ":" 0)))
+
+;; First elements of (spec needle) pairs.
+(def- firsts ((xs (list (list str)))) -> (list str)
+  (if (null xs) nil (cons (nth 0 (car xs)) (firsts (cdr xs)))))
+
+;; Every checked spec.
+(def- all-specs () -> (list str)
+  (append (specs-both) (append (specs-a64) (append (specs-air) (firsts (specs-leaky))))))
+
+;; Names of specs.
+(def- fns-of ((specs (list str))) -> (list str)
+  (if (null specs) nil (cons (fn-of (car specs)) (fns-of (cdr specs)))))
+
+;; "--ct-check" arguments.
+(def- ct-args ((specs (list str))) -> (list str)
+  (if (null specs) nil (cons "--ct-check" (cons (car specs) (ct-args (cdr specs))))))
+
+;; Run argv; returns (rc . stdout+stderr).
+(def- run ((argv (list str))) -> (pair i64 str) !exec
+  (let ((r (sh/exec-cmd argv nil))) (cons (at r 0) (cat (at r 1) (at r 2)))))
+
+;; Report block of spec in the verifier output, or "".
+(def- report ((out str) (spec str)) -> str
+  (let* ((k (string-find out (cat "[dump] " spec " ") 0)) (e (if (fx< k 0) -1 (string-find out "\nCT-CHECK " k))))
+    (cond ((fx< k 0) "") ((fx< e 0) (sub out k (len out))) (t (sub out k e)))))
+
+;; Labels of the specs whose report lacks any of the marks.
+(def- lacking ((out str) (cfg str) (specs (list str)) (m1 str) (m2 str) (fails (list str))) -> (list str)
+  (if (null specs)
+    fails
+    (let ((r (report out (car specs))))
+      (lacking out cfg (cdr specs) m1 m2
+               (if (and (s/contains r m1) (s/contains r m2)) fails (cons (cat cfg " " (car specs) ": " r) fails))))))
+
+;; Labels of the controls that were not rejected at Level A with their needle.
+(def- uncaught ((out str) (cfg str) (cases (list (list str))) (fails (list str))) -> (list str)
+  (if (null cases)
+    fails
+    (let ((r (report out (nth 0 (car cases)))))
+      (uncaught out cfg (cdr cases)
+                (if (and (s/contains r "levelA=fail") (s/contains r (nth 1 (car cases)))) fails
+                  (cons (cat cfg " control " (nth 0 (car cases)) " not caught: " r) fails))))))
+
+;; Dump the routines for one target and optimization level and check every group.
+(def- check-config ((ivf str) (dumper str) (dir str) (target str) (opt str)) -> (list str) (!io !fs-ro !exec)
+  (let* ((cfg (cat target " " opt))
+         (path (cat dir "/rt.airdump"))
+         (d (run (append (list dumper "--call" "ct-rt-dump-cli" "--" target opt path) (fns-of (all-specs))))))
+    (if (not (fx= (car d) 0))
+      (list (cat cfg " dump failed: " (cdr d)))
+      (let* ((out (cdr (run (append (list ivf "--air-file" path "--ct-rt") (ct-args (all-specs))))))
+             (a "levelA=pass") (b "levelB=pass")
+             (f (lacking out cfg (specs-both) a b nil))
+             (f (lacking out cfg (specs-a64) a (if (equal target "aarch64-linux") b a) f))
+             (f (lacking out cfg (specs-air) a a f))
+             (f (uncaught out cfg (specs-leaky) f)))
+        (progn (print (cat (if (null f) "[PASS] " "[FAIL] ") cfg ": " (str (len (all-specs))) " runtime routines")) f)))))
+
+;; Compile the dump driver and check all four configurations: failure labels.
+(def- suite ((ivf str) (comp str) (dir str)) -> (list str) (!io !fs-ro !fs !exec)
+  (let* ((src (cat dir "/dumper.aln")) (dumper (cat dir "/dumper"))
+         (_w (write-file src (cat (read-file "build/xa_compiler_all.aln") "\n"
+                                  (read-file "tests/crypto/constant_time/rt_ct_dump_drv.aln"))))
+         (c (run (list comp "--call" "xa-compile-air-m4b-elf-packed" "--aln-file-arg" src "--out-elf" dumper "--" "--compiler-host"))))
+    (if (not (fx= (car c) 0))
+      (list (cat "dump driver does not compile: " (cdr c)))
+      (append (check-config ivf dumper dir "x86-64-linux" "-O1")
+              (append (check-config ivf dumper dir "x86-64-linux" "-O2")
+                      (append (check-config ivf dumper dir "aarch64-linux" "-O1")
+                              (check-config ivf dumper dir "aarch64-linux" "-O2")))))))
+
+;; Print every label.
+(def- print-all ((xs (list str))) -> i64 !io
+  (if (null xs) 0 (progn (print (cat "FAIL " (car xs))) (print-all (cdr xs)))))
+
+;; Entry point: preflight the tools, then run the suite in a private temporary directory.
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro !try)
+  (let ((ivf (sh/realpath-existing "build/alien-ir-verify")) (comp (sh/realpath-existing "build/alien-compiler")))
+    (cond
+      ((or (null ivf) (not (sh/safe-exe-p ivf)))
+       (progn (print "[SKIP] rt_ct_taint_test: build/alien-ir-verify not found") 0))
+      ((or (null comp) (not (sh/safe-exe-p comp)) (not (sh/file-p "build/xa_compiler_all.aln")))
+       (progn (print "[SKIP] rt_ct_taint_test: build/alien-compiler or build/xa_compiler_all.aln not found") 0))
+      (t
+       (let ((fails (sh/with-temp-dir "rt-ct" (lambda ((dir str)) -> (list str) (suite ivf comp dir)))))
+         (if (null fails)
+           (progn (print (cat "RT_CT_TAINT_PASSED " (str (fx* 4 (len (all-specs)))) " checks")) 0)
+           (progn (print-all fails) 1)))))))
