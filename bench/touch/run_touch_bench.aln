@@ -4,7 +4,9 @@
 ;;;
 ;;; Usage:
 ;;;   build/alien-run bench/touch/run_touch_bench.aln \
-;;;                   [--quick] [--runs N] <out_dir>
+;;;                   [--quick] [--runs N] <out_dir> | --self-check <out_dir>
+;;;
+;;; --self-check builds the drivers and checks them against each other in a few seconds instead of measuring.
 ;;;
 ;;; All timed stages (`alien-ambc`, `alien-aot-emit`, etc.) use *prebuilt*
 ;;; native binaries for `emit-bytecode` and `emit-aot` so the compile suite
@@ -14,12 +16,15 @@
 
 (import sh :as sh)
 (import str :as s)
+(import engine_stats :as st)
+(import touch.codec :as cod)
+(import result :as res)
 
 ;; ---------------------------------------------------------------------------
 ;; Workload plan (full and --quick variants)
 ;; ---------------------------------------------------------------------------
 
-;; (id, name, source-aln, frames) rows matching bench_engine.c + native_bench.
+;; (id, name, source-aln, frames) rows matching bench_engine.aln + native_bench.
 (def- workloads-full () -> (list (vec str))
   (list
     (vec "w1" "flex-layout-500"      "bench/touch/workloads/w1_flex500.aln" "200")
@@ -172,20 +177,45 @@
 ;; Native engine binaries
 ;; ---------------------------------------------------------------------------
 
-;; Build all host leaves alongside the iOS adapter; stop at the first failed compile.
-(def- ios-leaf-obj ((out-dir str)) -> (? str) (!io !exec)
-  (let* ((o (cat out-dir "/am_ios_leaf_s.o"))
-         (os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
+;; Alien target of this host, or "" with a diagnostic when the engine leaves do not support it.
+(def- host-target () -> str (!io !exec)
+  (let* ((os (s/trim (at (sh/exec-cmd (list "uname" "-s") "") 1)))
          (arch (s/trim (at (sh/exec-cmd (list "uname" "-m") "") 1)))
-         (tgt (cond ((and (equal os "Darwin") (or (equal arch "arm64") (equal arch "aarch64")))
-                     "aarch64-apple-darwin")
-                    ((and (equal os "Linux") (or (equal arch "aarch64") (equal arch "arm64")))
-                     "aarch64-linux")
-                    ((and (equal os "Linux") (equal arch "x86_64")) "x86-64-linux")
-                    (t "")))
-         (alien (if (= (at (sh/exec-cmd (list "test" "-f" "build/alien") "") 0) 0) "build/alien" "alien")))
+         (arm (or (equal arch "arm64") (equal arch "aarch64"))))
+    (cond
+      ((and (equal os "Darwin") arm) "aarch64-apple-darwin")
+      ((and (equal os "Linux") arm) "aarch64-linux")
+      ((and (equal os "Linux") (equal arch "x86_64")) "x86-64-linux")
+      (t (print-err (cat "[ios-leaf] FAILED: unsupported host " os "/" arch)) ""))))
+
+;; The checkout's compiler, or the installed one.
+(def- host-alien () -> str !fs-ro (if (sh/file-p "build/alien") "build/alien" "alien"))
+
+;; Link inputs of one Alien driver, bench/touch/<name>.aln: the timed C calls, the driver object and its leaves. Returns
+;; nil with a diagnostic when a compile fails.
+(def- driver-objs ((out-dir str) (name str)) -> (list str) (!io !exec !fs-ro)
+  (let* ((tgt (host-target))
+         (leaf (cat out-dir "/engine_leaf_s.o"))
+         (obj (cat out-dir "/" name ".o"))
+         (r1 (if (equal tgt "")
+               (vec 1 "" "unsupported host")
+               (sh/exec-cmd (list (host-alien) "--alien-s" "--hidden" "--target" tgt "-O2" "--verify-ir"
+                                  "--file" "bench/touch/engine_leaf_s.als" "--out-obj" leaf) nil)))
+         (r2 (if (= (at r1 0) 0)
+               (sh/exec-cmd (list (host-alien) "--lib-dir" "lib" "--strict-types" "--caps" "ffi,io,fs-ro" "--target" tgt
+                                  "-O2" "--verify-ir" "--file" (cat "bench/touch/" name ".aln") "--out-obj" obj) nil)
+               r1)))
+    (if (= (at r2 0) 0)
+      (list "bench/touch/engine_clock.c" obj leaf)
+      (progn (print-err (cat "[driver] FAILED " name " (rc=" (str (at r2 0)) "): " (at r2 1) (at r2 2))) nil))))
+
+;; Build all host leaves alongside the iOS adapter; stop at the first failed compile.
+(def- ios-leaf-obj ((out-dir str)) -> (? str) (!io !exec !fs-ro)
+  (let* ((o (cat out-dir "/am_ios_leaf_s.o"))
+         (tgt (host-target))
+         (alien (host-alien)))
     (if (equal tgt "")
-      (progn (print-err (cat "[ios-leaf] FAILED: unsupported host " os "/" arch)) nil)
+      nil
       (let* ((co (cat out-dir "/am_core_leaf_s.o"))
              (ao (cat out-dir "/am_core_aot_leaf_s.o"))
              (ro (cat out-dir "/am_core_reload_leaf_s.o"))
@@ -257,56 +287,63 @@
                 (cat (sh/dirname leaf-o) "/am_reload_leaf_s.o"))
           (core-c-srcs leaf-o)))
 
-;; Compile the dev bench-engine (static engine linked against the C11 core
-;; + mock iOS host adapter + reload symbols) and return the artifact path.
-(def- build-bench-engine ((p Pre) (out-dir str)) -> (? str) (!io !exec)
-  (let ((clang-bin (Pre-clang p)))
-    (if (null clang-bin)
-      (progn (print "[bench-engine] SKIP: clang not found") nil)
-      (let ((leaf-o (ios-leaf-obj out-dir)))
-        (if (null leaf-o)
-          nil
-          (let* ((bin (cat out-dir "/bench-engine"))
-                 (cmd (append
-                        (list clang-bin "-std=c11" "-O2"
-                              "-Wall" "-Wextra" "-Werror"
-                              "-Iext/touch/core" "-Iext/touch/ios"
-                              "bench/touch/bench_engine.c")
-                        (append (core-c-srcs-dev leaf-o) (list "-o" bin))))
-                 (res (sh/exec-cmd cmd nil)))
-            (if (= (at res 0) 0)
-              (progn (print (cat "[bench-engine] built " bin)) bin)
-              (progn (print (cat "[bench-engine] FAILED: " (at res 2))) nil))))))))
+;; Clang flags of the engine and its drivers.
+(def- engine-cflags () -> (list str)
+  (list "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-Iext/touch/core" "-Iext/touch/ios"))
 
-;; Build one bench-aot-<wid> binary linking bench_engine.c + <wid>_aot.c with
-;; -DAM_BENCH_AOT_VTABLE -DALIEN_TOUCH_RELEASE; the release engine path never
-;; links am_reload.c (verified by audit-release-symbols in Wave 2 tests).
-(def- build-bench-aot ((p Pre) (out-dir str) (wid str))
-  -> (? str) (!io !exec)
+;; Compile the C files of `srcs` to objects named after `tag` and keep the objects as they are. Returns nil with a
+;; diagnostic when a compile fails.
+(def- compile-srcs ((clang str) (out-dir str) (tag str) (defs (list str)) (srcs (list str)) (acc (list str)))
+  -> (list str) (!io !exec)
+  (cond
+    ((null srcs) (reverse acc))
+    ((s/ends-with (car srcs) ".o") (compile-srcs clang out-dir tag defs (cdr srcs) (cons (car srcs) acc)))
+    (t
+      (let* ((obj (cat out-dir "/" tag "-" (sh/basename (car srcs)) ".o"))
+             (res (sh/exec-cmd (append (cons clang (engine-cflags)) (append defs (list "-c" (car srcs) "-o" obj))) nil)))
+        (if (= (at res 0) 0)
+          (compile-srcs clang out-dir tag defs (cdr srcs) (cons obj acc))
+          (progn (print (cat "[engine] FAILED " (car srcs) ": " (at res 2))) nil))))))
+
+;; Compile the C11 engine, its leaves and the mock iOS host adapter once for all drivers of one configuration. The
+;; release engine never links am_reload.c (verified by audit-release-symbols in Wave 2 tests). Returns nil when clang is
+;; missing or a compile fails.
+(def- engine-objs ((p Pre) (out-dir str) (release bool)) -> (list str) (!io !exec !fs-ro)
   (let ((clang-bin (Pre-clang p)))
     (if (null clang-bin)
-      nil
+      (progn (print "[engine] SKIP: clang not found") nil)
       (let ((leaf-o (ios-leaf-obj out-dir)))
-        (if (null leaf-o)
-          nil
-          (let* ((aot-c (cat out-dir "/" wid "_aot.c"))
-                 (bin (cat out-dir "/bench-aot-" wid))
-                 (cmd (append
-                        (list clang-bin "-std=c11" "-O2"
-                              "-Wall" "-Wextra" "-Werror"
-                              "-DAM_BENCH_AOT_VTABLE" "-DALIEN_TOUCH_RELEASE"
-                              "-Iext/touch/core" "-Iext/touch/ios"
-                              "bench/touch/bench_engine.c"
-                              aot-c)
-                        (append (core-c-srcs leaf-o) (list "-o" bin))))
-                 (res (sh/exec-cmd cmd nil)))
-            (if (= (at res 0) 0)
-              (progn (print (cat "[bench-aot] built " bin)) bin)
-              (progn (print (cat "[bench-aot] FAILED " bin ": " (at res 2))) nil))))))))
+        (cond
+          ((null leaf-o) nil)
+          (release (compile-srcs clang-bin out-dir "rel" (list "-DALIEN_TOUCH_RELEASE") (core-c-srcs leaf-o) nil))
+          (t (compile-srcs clang-bin out-dir "dev" nil (core-c-srcs-dev leaf-o) nil)))))))
+
+;; Link one Alien driver with the `engine` objects as `bin`. `extra` holds flags for engine_clock.c and more inputs.
+;; Returns the path, or nil when an input is missing or the link fails.
+(def- link-driver ((p Pre) (out-dir str) (name str) (bin str) (extra (list str)) (engine (list str)))
+  -> (? str) (!io !exec !fs-ro)
+  (let ((clang-bin (Pre-clang p)))
+    (if (or (null clang-bin) (null engine))
+      nil
+      (let* ((objs (driver-objs out-dir name))
+             (cmd (append (cons clang-bin (engine-cflags)) (append extra (append objs (append engine (list "-o" bin))))))
+             (res (if (null objs) (vec 1 "" "driver compile") (sh/exec-cmd cmd nil))))
+        (if (= (at res 0) 0)
+          (progn (print (cat "[" name "] built " bin)) bin)
+          (progn (print (cat "[" name "] FAILED " bin ": " (at res 2))) nil))))))
+
+;; The dev bench-engine: bench_engine.aln over the dev engine.
+(def- build-bench-engine ((p Pre) (out-dir str) (dev (list str))) -> (? str) (!io !exec !fs-ro)
+  (link-driver p out-dir "bench_engine" (cat out-dir "/bench-engine") nil dev))
+
+;; One bench-aot-<wid> binary: bench_engine.aln plus <wid>_aot.c over the release engine.
+(def- build-bench-aot ((p Pre) (out-dir str) (wid str) (rel (list str))) -> (? str) (!io !exec !fs-ro)
+  (link-driver p out-dir "bench_engine" (cat out-dir "/bench-aot-" wid)
+    (list "-DALIEN_TOUCH_RELEASE" (cat out-dir "/" wid "_aot.c")) rel))
 
 ;; Compile the JS+C11 boundary addon as `am_napi_addon.node` so Node arms can
 ;; drive the shared engine via N-API without any am_vm bytecode execution.
-(def- build-napi-addon ((p Pre) (out-dir str)) -> (? str) (!io !exec)
+(def- build-napi-addon ((p Pre) (out-dir str)) -> (? str) (!io !exec !fs-ro)
   (let ((clang-bin (Pre-clang p))
         (node-bin (Pre-node p)))
     (cond
@@ -328,25 +365,9 @@
                 (progn (print (cat "[addon] built " lib)) lib)
                 (progn (print (cat "[addon] FAILED: " (at res 2))) nil)))))))))
 
-;; Build bench_reload_iter.c helper for the C3 hot-reload iteration measure.
-(def- build-reload-iter ((p Pre) (out-dir str)) -> (? str) (!io !exec)
-  (let ((clang-bin (Pre-clang p)))
-    (if (null clang-bin)
-      nil
-      (let ((leaf-o (ios-leaf-obj out-dir)))
-        (if (null leaf-o)
-          nil
-          (let* ((bin (cat out-dir "/bench-reload-iter"))
-                 (cmd (append
-                        (list clang-bin "-std=c11" "-O2"
-                              "-Wall" "-Wextra" "-Werror"
-                              "-Iext/touch/core" "-Iext/touch/ios"
-                              "bench/touch/bench_reload_iter.c")
-                        (append (core-c-srcs-dev leaf-o) (list "-o" bin))))
-                 (res (sh/exec-cmd cmd nil)))
-            (if (= (at res 0) 0)
-              (progn (print (cat "[reload-iter] built " bin)) bin)
-              (progn (print (cat "[reload-iter] FAILED: " (at res 2))) nil))))))))
+;; The bench_reload_iter.aln driver for the C3 hot-reload iteration measure.
+(def- build-reload-iter ((p Pre) (out-dir str) (dev (list str))) -> (? str) (!io !exec !fs-ro)
+  (link-driver p out-dir "bench_reload_iter" (cat out-dir "/bench-reload-iter") nil dev))
 
 ;; ---------------------------------------------------------------------------
 ;; Runtime arm invokers
@@ -356,7 +377,7 @@
 (def- argv-with-flag ((argv (list str)) (flag (? str))) -> (list str)
   (if (null flag) argv (append argv (list flag))))
 
-;; Invoke the C bench-engine or AOT release binary for one workload and arm,
+;; Invoke the bench-engine or AOT release binary for one workload and arm,
 ;; returning its one-line JSON payload or nil on failure.
 (def- arm-engine ((engine any) (wid str) (ambc any) (warm str) (frames str)
                   (runs str) (label str) (mode str) (end-to-end bool))
@@ -494,27 +515,8 @@
     ((null (cdr xs)) (str (car xs)))
     (t (cat (str (car xs)) "," (join-ints (cdr xs))))))
 
-;; Sort list of i64 via quicksort; used for median.
-(def- qs-i64 ((xs (list i64))) -> (list i64)
-  (if (or (null xs) (null (cdr xs)))
-    xs
-    (let* ((pivot (car xs))
-           (rest (cdr xs))
-           (parts (partition-i64 pivot rest nil nil)))
-      (append (qs-i64 (car parts)) (cons pivot (qs-i64 (cdr parts)))))))
-
-;; Lomuto partition over i64 used by qs-i64 (quicksort).
-(def- partition-i64 ((p i64) (xs (list i64)) (lo (list i64)) (hi (list i64))) -> (pair (list i64) (list i64))
-  (cond
-    ((null xs) (cons lo hi))
-    ((< (car xs) p) (partition-i64 p (cdr xs) (cons (car xs) lo) hi))
-    (t (partition-i64 p (cdr xs) lo (cons (car xs) hi)))))
-
-;; Return the median i64 (upper-middle element for even-length inputs).
-(def- median-i64 ((xs (list i64))) -> i64
-  (let* ((sorted (qs-i64 xs))
-         (n (len sorted)))
-    (if (= n 0) 0 (nth (/ n 2) sorted))))
+;; Return the median i64 (upper-middle element for even-length inputs), or 0 without samples.
+(def- median-i64 ((xs (list i64))) -> i64 (st/percentile (st/sorted xs) 50))
 
 ;; Return byte length of `p` or 0 when the file is missing.
 (def- file-size-or-zero ((p str)) -> i64 !fs-ro
@@ -1067,7 +1069,7 @@
       (c3-edit-emit-loop emit-bc src ambc-out (- left 1) (+ seq 1)
         (cons (cons ok (if ok (- t1 t0) 0)) acc)))))
 
-;; Invoke the C bench_reload_iter helper with `--trials N`. The binary boots
+;; Invoke the bench_reload_iter driver with `--trials N`. The binary boots
 ;; AmApp + AmIosHost ONCE, runs N real reload+apply+commit trials in-process,
 ;; and prints `trial_ns=<ns>` per trial. Returns (ok . (list i64)) with the
 ;; parsed per-trial ns values.
@@ -1895,21 +1897,253 @@
 ;; Build all bench-aot-<wid> binaries, returning (wid . bin-path) pairs.
 ;; ---------------------------------------------------------------------------
 
-;; Helper `build-all-aot-bins`.
-(def- build-all-aot-bins ((p Pre) (out-dir str) (wls (list (vec str))))
-  -> (list (pair str str)) (!io !exec)
-  (build-aot-bins-loop p out-dir wls nil))
-
-;; Per-workload: build bench-aot-<wid> and append (wid . bin) to acc.
-(def- build-aot-bins-loop ((p Pre) (out-dir str) (wls (list (vec str)))
-                           (acc (list (pair str str))))
-  -> (list (pair str str)) (!io !exec)
+;; Build bench-aot-<wid> over the release engine for every workload; returns the (wid . bin) pairs that linked.
+(def- build-aot-bins ((p Pre) (out-dir str) (rel (list str)) (wls (list (vec str))) (acc (list (pair str str))))
+  -> (list (pair str str)) (!io !exec !fs-ro)
   (if (null wls)
     (reverse acc)
-    (let* ((wid (at (car wls) 0))
-           (bin (build-bench-aot p out-dir wid)))
-      (build-aot-bins-loop p out-dir (cdr wls)
-        (if (null bin) acc (cons (cons wid bin) acc))))))
+    (let* ((wid (at (car wls) 0)) (bin (build-bench-aot p out-dir wid rel)))
+      (build-aot-bins p out-dir rel (cdr wls) (if (null bin) acc (cons (cons wid bin) acc))))))
+
+;; ---------------------------------------------------------------------------
+;; --self-check: the drivers against native_bench.aln, their CLI errors, the statistics and the zero-GC leaves
+;; ---------------------------------------------------------------------------
+
+;; Print one check result; returns 1 for a failure.
+(def- sc ((ok bool) (what str)) -> i64 !io
+  (progn (print (cat (if ok "[PASS] " "[FAIL] ") what)) (if ok 0 1)))
+
+;; Fields that do not depend on time, as `trace/last bytes/last ops/total bytes`.
+(def- patch-facts ((raw str)) -> str
+  (cat (scrape-str raw "trace_fnv1a") "/" (scrape-str raw "last_patch_bytes") "/" (scrape-str raw "last_patch_ops")
+       "/" (scrape-str raw "total_patch_bytes")))
+
+;; Latency percentiles must be positive and ascending. In every workload the State copy is smaller than the tree copy,
+;; which is smaller than the frame arena. sc-probe checks that the drivers read the right stats fields.
+(def- sane-numbers? ((raw str)) -> bool
+  (let ((p50 (scrape-int raw "p50_ns")) (p95 (scrape-int raw "p95_ns")) (state (scrape-int raw "state_bytes_copied"))
+        (tree (scrape-int raw "tree_bytes_copied")))
+    (and (> p50 0) (<= p50 p95) (<= p95 (scrape-int raw "p99_ns")) (> (scrape-int raw "median_run_p50_ns") 0)
+         (> state 0) (> tree state) (> (scrape-int raw "frame_arena_peak_bytes") tree))))
+
+;; One engine arm must reproduce the patch facts of the pure-Alien arm and echo its own settings.
+(def- sc-arm ((bin str) (wid str) (ambc str) (mode str) (e2e bool) (want str)) -> i64 (!io !exec)
+  (let* ((raw (arm-engine bin wid ambc "3" "5" "2" "sc" mode e2e)) (out (if (null raw) "" raw)))
+    (sc (and (equal (patch-facts out) want) (sane-numbers? out) (equal (scrape-str out "mode") mode)
+             (equal (scrape-str out "arm") "sc") (equal (scrape-str out "end_to_end") (if e2e "true" "false"))
+             (= (scrape-int out "warm") 3) (= (scrape-int out "frames") 5) (= (scrape-int out "runs") 2))
+      (cat "driver " wid " " mode (if e2e " end-to-end" "") " == native_bench"))))
+
+;; Every workload under both execution modes, with and without the mock host. The AOT arm without a host gets no AMBC
+;; image, so it cannot fall back to the VM.
+(def- sc-workloads ((engine str) (native str) (aots (list (pair str str))) (out-dir str) (acc i64)) -> i64 (!io !exec)
+  (if (null aots)
+    acc
+    (let* ((wid (car (car aots)))
+           (aot (cdr (car aots)))
+           (ambc (cat out-dir "/" wid ".ambc"))
+           (raw (arm-alien-native native wid "3" "5" "2" "sc" nil))
+           (want (patch-facts (if (null raw) "?" raw))))
+      (sc-workloads engine native (cdr aots) out-dir
+        (+ (+ acc (+ (sc-arm engine wid ambc "vm" nil want) (sc-arm engine wid ambc "vm" t want)))
+           (+ (sc-arm aot wid "-" "aot-vtable" nil want) (sc-arm aot wid ambc "aot-vtable" t want)))))))
+
+;; `argv` must exit 1, print nothing on stdout and name `why` on stderr.
+(def- sc-reject ((argv (list str)) (why str)) -> i64 (!io !exec)
+  (let ((r (sh/exec-cmd argv nil)))
+    (sc (and (= (at r 0) 1) (equal (at r 1) "") (s/contains (at r 2) why)) (cat "driver rejects: " why))))
+
+;; Bad driver command lines and images.
+(def- sc-rejects ((engine str) (reload str) (out-dir str)) -> i64 (!io !exec !fs !try)
+  (let* ((w1 (cat out-dir "/w1.ambc"))
+         (empty (cat out-dir "/empty.ambc"))
+         (bad (cat out-dir "/bad.ambc"))
+         (_ (sh/write-atomic empty "" nil))
+         (_ (sh/write-atomic bad "AMBC but not really" nil)))
+    (+ (+ (+ (sc-reject (list engine "w9" w1 "x" "1" "1" "1" "vm") "unknown workload")
+             (+ (sc-reject (list engine "w1" w1 "x" "0" "1" "1" "vm") "warmup must be 1..1000000")
+                (+ (sc-reject (list engine "w1" w1 "x" "1" "1x" "1" "vm") "frames must be 1..1000000")
+                   (sc-reject (list engine "w1" w1 "x" "1" "1" "1000001" "vm") "runs must be 1..1000000"))))
+          (+ (sc-reject (list engine "w1" w1 "x" "1" "1" "1" "jit") "bench_engine: mode")
+             (sc-reject (list engine "w1" w1 "x" "1" "1" "1" "aot-vtable") "requires a linked AOT vtable")))
+       (+ (+ (sc-reject (list engine "w1" w1 "x" "1" "1" "1") "usage: bench_engine")
+             (sc-reject (list engine "w1" empty "x" "1" "1" "1" "vm") "bad AMBC size 0"))
+          (+ (sc-reject (list engine "w1" bad "x" "1" "1" "1" "vm") "am_app_load_bytecode")
+             (+ (sc-reject (list engine "w3" w1 "x" "1" "1" "1" "vm") "missing list window")
+                (+ (sc-reject (list reload) "usage: bench_reload_iter")
+                   (sc-reject (list reload empty) "bad AMBC size 0"))))))))
+
+;; `reload --trials v` for every bad count v.
+(def- sc-bad-trials ((reload str) (w1 str) (vs (list str)) (acc i64)) -> i64 (!io !exec)
+  (if (null vs)
+    acc
+    (sc-bad-trials reload w1 (cdr vs)
+      (+ acc (sc-reject (list reload w1 "--trials" (car vs)) (cat "--trials must be 1..1000000, got '" (car vs) "'"))))))
+
+;; The reload driver must exit 0 and report one positive time per trial, with one trial by default. Bad counts and
+;; unknown arguments are errors.
+(def- sc-reload ((reload str) (out-dir str)) -> i64 (!io !exec)
+  (let* ((w1 (cat out-dir "/w1.ambc"))
+         (r3 (run-reload-iter-in-process reload (cat out-dir "/w3.ambc") 3))
+         (r1 (sh/exec-cmd (list reload w1) nil)))
+    (+ (+ (sc (and (car r3) (> (car (cdr r3)) 0)) "reload driver: 3 trials")
+          (sc (and (= (at r1 0) 0) (= (len (parse-trial-ns-lines (s/split-lines (at r1 1)) nil)) 1)) "reload driver: 1 trial by default"))
+       (+ (sc-bad-trials reload w1 (list "0" "-1" "+2" "3x" "" "1000001" "18446744073709551617") 0)
+          (+ (sc-reject (list reload w1 "--trials") "usage: bench_reload_iter")
+             (sc-reject (list reload w1 "--trial" "2") "usage: bench_reload_iter"))))))
+
+;; Scrolling 920 turns reaches the bottom of the 10,000-row list at turn 908, where the window stops moving.
+(def- sc-bottom ((engine str) (native str) (out-dir str)) -> i64 (!io !exec)
+  (let* ((w3 (cat out-dir "/w3.ambc"))
+         (a (arm-engine engine "w3" w3 "10" "910" "1" "sc" "vm" nil))
+         (b (arm-alien-native native "w3" "10" "910" "1" "sc" nil)))
+    (sc (and (not (null a)) (not (null b)) (equal (patch-facts (if (null a) "" a)) (patch-facts (if (null b) "?" b))))
+      "driver w3 at the bottom of the list == native_bench")))
+
+;; Sorting and nearest-rank indexing against hand-computed values.
+(def- sc-stats () -> i64 !io
+  (let ((v (st/sorted (list 9 2 7 2 100 1 5))) (one (st/sorted (list 4))))
+    (+ (sc (equal (list (at v 0) (at v 1) (at v 2) (at v 3) (at v 4) (at v 5) (at v 6)) (list 1 2 2 5 7 9 100)) "stats: sort")
+       (sc (equal (list (st/percentile v 50) (st/percentile v 95) (st/percentile v 80) (st/percentile one 99)
+                        (st/percentile (st/sorted (list 3 8)) 50) (st/percentile (st/sorted nil) 50))
+                  (list 5 100 9 4 8 0)) "stats: percentiles"))))
+
+;; Link engine_leaf_test.aln with the leaves alone and run it.
+(def- sc-leaves ((clang str) (out-dir str)) -> i64 (!io !exec !fs-ro)
+  (let* ((bin (cat out-dir "/engine-leaf-test"))
+         (objs (driver-objs out-dir "engine_leaf_test"))
+         (r1 (if (null objs) (vec 1 "" "compile failed") (sh/exec-cmd (append (cons clang (cdr objs)) (list "-o" bin)) nil)))
+         (r2 (if (= (at r1 0) 0) (sh/exec-cmd (list bin) nil) r1)))
+    (if (= (at r2 0) 0) nil (print-err (at r2 2)))
+    (sc (and (= (at r2 0) 0) (s/contains (at r2 1) "[PASS] engine_leaf_s")) "zero-GC leaves")))
+
+;; Compile the probe and its clock; returns the engine_clock.c renames plus both objects, or nil with a diagnostic.
+(def- probe-inputs ((out-dir str)) -> (list str) (!io !exec !fs-ro)
+  (let* ((fake (cat out-dir "/engine_fake_clock.o"))
+         (probe (cat out-dir "/engine_probe.o"))
+         (tgt (host-target))
+         (r1 (sh/exec-cmd (list (host-alien) "--alien-s" "--hidden" "--allow-static-mut" "--target" tgt "-O2"
+                                "--verify-ir" "--file" "bench/touch/engine_fake_clock.als" "--out-obj" fake) nil))
+         (r2 (if (= (at r1 0) 0)
+               (sh/exec-cmd (list (host-alien) "--lib" "--lib-prefix" "bench_probe_" "--lib-dir" "lib" "--strict-types"
+                                  "--caps" "ffi,io" "--target" tgt "-O2" "--verify-ir"
+                                  "--file" "bench/touch/engine_probe.aln" "--out-obj" probe) nil)
+               r1)))
+    (if (= (at r2 0) 0)
+      (list "-Dclock_gettime=bench_fake_clock" "-Dam_app_step=bench_probe_step"
+            "-Dam_app_provide_measures=bench_probe_measures" "-Dam_app_commit=bench_probe_commit"
+            "-Dam_ios_host_apply_patch=bench_probe_apply" "-Dam_app_hot_reload_authenticated=bench_probe_reload"
+            "-Dam_app_get_stats=bench_probe_stats" probe fake)
+      (progn (print-err (cat "[probe] FAILED: " (at r2 1) (at r2 2))) nil))))
+
+;; Run `argv` with each planted (fault . reason). It must exit 1 naming the reason, with exactly `out` on stdout.
+(def- sc-faults ((argv (list str)) (out str) (faults (list (pair str str))) (acc i64)) -> i64 (!io !exec)
+  (if (null faults)
+    acc
+    (let* ((fault (car (car faults)))
+           (r (sh/exec-env (list (cons "BENCH_FAULT" fault)) argv nil))
+           (ok (and (= (at r 0) 1) (equal (at r 1) out) (s/contains (at r 2) (cdr (car faults))))))
+      (sc-faults argv out (cdr faults) (+ acc (sc ok (cat (sh/basename (car argv)) " fails on fault " fault)))))))
+
+;; Hex of the AMEV packet that the pure-Alien codec encodes for one event.
+(def- event-hex ((epoch i64) (seq i64) (ev cod/AmevRecord)) -> str
+  (match (cod/encode-amev (cod/make-amevpacket 0 epoch seq (list ev)))
+    ((res/Ok bs) (hex-of bs 0 ""))
+    ((res/Err _) "")))
+
+;; Bytes s[i..] in hex, appended to `acc`.
+(def- hex-of ((bs str) (i i64) (acc str)) -> str
+  (if (>= i (len bs))
+    acc
+    (let* ((b (byte bs i)) (hi (/ b 16)) (lo (mod b 16)) (d "0123456789abcdef"))
+      (hex-of bs (+ i 1) (cat acc (sub d hi (+ hi 1)) (sub d lo (+ lo 1)))))))
+
+;; The driver's event packets must equal the pure-Alien encoding of a viewport and two events.
+(def- sc-events ((engine str) (wid str) (ambc str) (h i64) (e1 cod/AmevRecord) (e2 cod/AmevRecord)) -> i64 (!io !exec)
+  (let* ((r (sh/exec-env (list (cons "BENCH_FAULT" "events")) (list engine wid ambc "sc" "1" "1" "1" "vm") nil))
+         (want (cat (event-hex 0 0 (cod/make-amevrecord 1 0 0 0 16 5120 h 0 0 1 "")) "\n"
+                    (event-hex 1 1 e1) "\n" (event-hex 1 2 e2) "\n")))
+    (sc (and (= (at r 0) 0) (equal (at r 2) want)) (cat "probe: " wid " event packets"))))
+
+;; Exact results of the probe builds. Interval j of a process lasts 4j + 1 ns plus the cost of the engine calls in it
+;; (engine_probe.aln). Turn t takes 16t + 6 ns, or 36t + 15 ns with a host, plus 11 or 111 ms, and every w3
+;; turn answers one 2 ms measure batch. Each run has one
+;; viewport, one warm-up and three sampled turns. The reload boot takes three intervals. Stats field i reads 1000 + i.
+(def- sc-exact ((engine str) (reload str) (w1 str) (w3 str)) -> i64 (!io !exec)
+  (let* ((run (list engine "w1" w1 "sc" "1" "3" "2" "vm"))
+         (a (at (sh/exec-cmd run nil) 1))
+         (b (at (sh/exec-cmd (append run (list "--end-to-end")) nil) 1))
+         (c (at (sh/exec-cmd (list reload w1 "--trials" "2") nil) 1))
+         (d (at (sh/exec-cmd (list engine "w3" w3 "sc" "1" "3" "2" "vm") nil) 1)))
+    (+ (+ (sc (s/contains d "\"p50_ns\":13000118,\"p95_ns\":13000150,\"p99_ns\":13000150,\"median_run_p50_ns\":13000134}")
+            "probe: engine latencies with measure replies")
+          (+ (sc (s/contains a "\"p50_ns\":11000118,\"p95_ns\":11000150,\"p99_ns\":11000150,\"median_run_p50_ns\":11000134}")
+            "probe: engine latencies")
+          (sc (s/contains b "\"p50_ns\":111000267,\"p95_ns\":111000339,\"p99_ns\":111000339,\"median_run_p50_ns\":111000303}")
+            "probe: end-to-end latencies")))
+       (+ (sc (s/contains a "\"frame_arena_peak_bytes\":1002,\"state_bytes_copied\":1000,\"tree_bytes_copied\":1001,")
+            "probe: stats fields")
+          (sc (equal c "trial_ns=1110000013\ntrial_ns=1110000017\n") "probe: reload latencies")))))
+
+;; Build both drivers over the probe and check exact latencies, event packets and every planted fault.
+(def- sc-probe ((pre Pre) (out-dir str) (dev (list str))) -> i64 (!io !exec !fs-ro)
+  (let* ((in (probe-inputs out-dir))
+         (engine (if (null in) nil (link-driver pre out-dir "bench_engine" (cat out-dir "/probe-engine") in dev)))
+         (reload (if (null engine) nil (link-driver pre out-dir "bench_reload_iter" (cat out-dir "/probe-reload") in dev)))
+         (w1 (cat out-dir "/w1.ambc"))
+         (w3 (cat out-dir "/w3.ambc")))
+    (if (or (null engine) (null reload))
+      (sc nil "probe builds")
+      (+ (+ (+ (sc-exact engine reload w1 w3)
+               (sc-events engine "w1" w1 20480 (cod/make-amevrecord 2 2 1 1 0 0 0 1 0 0 "")
+                 (cod/make-amevrecord 2 2 1 2 0 0 0 1 0 0 "")))
+            (sc-events engine "w3" w3 10240 (cod/make-amevrecord 6 1 0 0 7040 10240 0 1 0 1 "")
+              (cod/make-amevrecord 6 1 0 0 14080 10240 0 1 0 2 "")))
+         (+ (sc-faults (list engine "w3" w3 "sc" "1" "3" "2" "vm" "--end-to-end") ""
+              (list (cons "step:2" "turn=1 staged patch expected, rc=-1") (cons "measures:1" "turn=0 staged patch expected, rc=-1")
+                    (cons "clock:3" "turn=2 staged patch expected, rc=-201 (clock read failed)")
+                    (cons "open-clock:3" "turn=2 am_ios_host_apply_patch rc=-201 (clock") (cons "open-commit-clock:3" "turn=3 staged patch expected, rc=-201 (clock") (cons "scroll:3" "turn=2 incorrect visible window") (cons "jump:3" "turn=2 incorrect visible window")
+                    (cons "seq:3" "turn=2 patch sequence") (cons "trailing:4" "turn=3 AMBP trailing bytes")
+                    (cons "empty:3" "turn=2 steady-state frame emitted 0 ops") (cons "flip:8" "patch trace diverged")
+                    (cons "apply:4" "turn=3 am_ios_host_apply_patch rc=-1") (cons "reset:5" "turn=4 am_ios_host_apply_patch asked for a host reset")
+                    (cons "commit:3" "turn=2 am_app_commit rc=-1") (cons "commit-clock:10" "turn=4 am_app_commit rc=-201 (clock")) 0)
+            (+ (sc-faults (list reload w1 "--trials" "3") "trial_ns=1110000013\n"
+                 (list (cons "reload:3" "trial 1 am_app_hot_reload_authenticated rc=-28") (cons "apply:3" "trial 1 host apply rc=-1")
+                       (cons "reset:3" "trial 1 host apply rc=1") (cons "commit:3" "trial 1 post-reload commit rc=-1")
+                       (cons "commit-clock:3" "trial 1 post-reload commit rc=-201 (clock") (cons "open-commit-clock:2" "trial 1 post-reload commit rc=-201 (clock")) 0)
+               (sc-faults (list reload w1) ""
+                 (list (cons "step:1" "boot step") (cons "apply:1" "boot host apply") (cons "reset:1" "boot host apply")
+                       (cons "commit:1" "boot commit")) 0)))))))
+
+;; Build every driver in `out-dir` and check it; returns the number of failures.
+(def- sc-drivers ((pre Pre) (clang str) (out-dir str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((wls (workloads-quick))
+         (native (cat out-dir "/native-bench"))
+         (tools (prebuild-tools out-dir))
+         (compiled (compile-all (car tools) (cdr tools) wls out-dir))
+         (dev (engine-objs pre out-dir nil))
+         (aots (build-aot-bins pre out-dir (engine-objs pre out-dir t) wls nil))
+         (native-ok (prebuild-tool "bench/touch/native_bench.aln" native))
+         (engine (build-bench-engine pre out-dir dev))
+         (reload (build-reload-iter pre out-dir dev)))
+    (cond
+      ((null engine) (sc nil "bench-engine build"))
+      ((null reload) (sc nil "bench-reload-iter build"))
+      ((not (and native-ok (= (len aots) (len wls)) (= (len compiled) (len wls)))) (sc nil "workload builds"))
+      (t
+        (+ (+ (sc-workloads engine native aots out-dir 0) (+ (sc-bottom engine native out-dir) (sc-rejects engine reload out-dir)))
+           (+ (sc-reload reload out-dir) (+ (sc-leaves clang out-dir) (sc-probe pre out-dir dev))))))))
+
+;; Run every check; returns the exit code.
+(def- self-check ((out-dir str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((pre (run-preflight))
+         (clang (Pre-clang pre))
+         (stats (sc-stats))
+         (fails (if (null clang)
+                  (progn (print "[SKIP] engine drivers: clang not found") stats)
+                  (+ stats (sc-drivers pre clang out-dir)))))
+    (print (cat "[self-check] failures=" (str fails)))
+    (if (= fails 0) 0 1)))
 
 ;; ---------------------------------------------------------------------------
 ;; CLI parsing + entrypoint
@@ -1918,12 +2152,15 @@
 ;; Helper `xa-cli-main`.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try !actors)
   (let* ((args (cdr (sys-argv)))
-         (parsed (parse-args args nil nil)))
+         (self (and (= (len args) 2) (equal (car args) "--self-check")))
+         (parsed (parse-args (if self (cdr args) args) nil nil)))
     (cond
       ((or (not (pairp parsed)) (null (cdr (cdr parsed))))
         (progn
-          (print "usage: run_touch_bench.aln [--quick] [--runs N] <out_dir>")
+          (print "usage: run_touch_bench.aln [--quick] [--runs N] <out_dir> | --self-check <out_dir>")
           2))
+      (self
+        (if (sh/mkdir-p (cadr args)) (self-check (resolve-symlink (cadr args))) (progn (print "ERROR: cannot create out_dir") 2)))
       (t
         (run-main (car parsed) (car (cdr parsed)) (nth 2 parsed))))))
 
@@ -1979,13 +2216,14 @@
          (compiled (compile-all emit-bc emit-aot wls out-dir))
          (_c (print (cat "[run] " (str (len compiled)) "/"
                          (str (len wls)) " workloads: ambc + aot_c emitted")))
-         (engine (build-bench-engine pre out-dir))
-         (aot-bins (build-all-aot-bins pre out-dir wls))
+         (dev (engine-objs pre out-dir nil))
+         (engine (build-bench-engine pre out-dir dev))
+         (aot-bins (build-aot-bins pre out-dir (engine-objs pre out-dir t) wls nil))
          (native-bin-path (cat out-dir "/native-bench"))
          (native-bin (if (prebuild-tool "bench/touch/native_bench.aln" native-bin-path)
                        native-bin-path nil))
          (addon (build-napi-addon pre out-dir))
-         (reload-iter (build-reload-iter pre out-dir))
+         (reload-iter (build-reload-iter pre out-dir dev))
          (arm-pair (run-all-arms pre engine addon aot-bins native-bin wls out-dir
                                  warm runs-s))
          (arm-triples (car arm-pair))

@@ -34,7 +34,7 @@ const addonPath = path.resolve(process.cwd(), rawAddonPath);
 const addon = require(addonPath);
 
 /* ------------------------------------------------------------------------- */
-/* Workload table (must match bench_engine.c and native_bench.aln).          */
+/* Workload table (must match bench_engine.aln and native_bench.aln).        */
 /* ------------------------------------------------------------------------- */
 
 const WORKLOADS = {
@@ -99,7 +99,7 @@ function readU32LE(buf, off) {
 }
 
 /* ------------------------------------------------------------------------- */
-/* Event synthesis (identical LE byte layout to bench_engine.c).             */
+/* Event synthesis (identical LE byte layout to engine_ffi.aln).             */
 /* ------------------------------------------------------------------------- */
 
 function buildEvent(viewEpoch, lastAppliedSeq, rec) {
@@ -149,7 +149,7 @@ function scrollEvent(viewEpoch, lastSeq, node, yQ4, vpH, gen, sampleSeq) {
 }
 
 /* ------------------------------------------------------------------------- */
-/* Measurement reply (matches bench_engine.c formula exactly).               */
+/* Measurement reply (matches engine_leaf_s.als formula exactly).            */
 /* ------------------------------------------------------------------------- */
 
 function buildMeasureReply(ammq, round, token, envGen) {

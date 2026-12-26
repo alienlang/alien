@@ -1,0 +1,210 @@
+;;; bench/touch/engine_ffi.aln -- Calls from the Alien bench drivers into the ext/touch C engine, shared by
+;;; bench_engine.aln and bench_reload_iter.aln.
+;;;
+;;; engine_clock.c holds the timed calls and asserts at compile time the struct fields and constants used here. One zeroed block
+;;; `ws` holds every struct and buffer that Alien code passes to the engine.
+
+(module engine_ffi
+  (export fail check rc-text load-file count-arg
+          app-open app-destroy step commit elapsed elapsed-slot
+          host-open host-free apply-patch ws-new
+          send-viewport! send-tap! send-scroll!
+          patch-len patch-begin! patch-seq patch-next! patch-left op-u32 stats! stats-u32
+          trace-reset! trace-patch! trace-hex)
+
+  (extern-c c-create "am_app_create" ((mask u32)) -> c-ptr)
+  (extern-c c-destroy "am_app_destroy" ((app c-ptr)) -> void)
+  (extern-c c-load "am_app_load_bytecode" ((app c-ptr) (bc c-ptr) (n u64)) -> i32)
+  (extern-c c-register-aot "am_app_register_aot" ((app c-ptr) (vtable c-ptr)) -> i32)
+  (extern-c c-step "bench_step"
+    ((app c-ptr) (ev c-ptr) (n u64) (pe c-ptr) (rounds i32) (fixed i32) (ns c-ptr)) -> i32)
+  (extern-c c-commit "bench_commit" ((app c-ptr) (pe c-ptr) (ns c-ptr)) -> i32)
+  (extern-c c-stats "bench_stats" ((app c-ptr) (out c-ptr)) -> void)
+  (extern-c c-epoch "am_app_committed_view_epoch" ((app c-ptr)) -> u32)
+  (extern-c c-frame-seq "am_app_committed_frame_seq" ((app c-ptr)) -> u32)
+  (extern-c c-amev-header "am_amev_write_header"
+    ((buf c-ptr) (cap u64) (flags u32) (epoch u32) (seq u32) (count u32)) -> i32)
+  (extern-c c-amev-record "am_amev_write_record" ((buf c-ptr) (cap u64) (rec c-ptr)) -> i32)
+  (extern-c c-ambp-header "am_ambp_parse_header"
+    ((buf c-ptr) (n u64) (flags c-ptr) (epoch c-ptr) (seq c-ptr) (ops c-ptr)) -> i32)
+  (extern-c c-ambp-next "am_ambp_next_op" ((buf c-ptr) (n u64) (pos c-ptr) (op c-ptr)) -> i32)
+  (extern-c c-vtable "am_bench_aot_get_vtable" () -> c-ptr)
+  (extern-c c-host-new "bench_ios_host" () -> c-ptr)
+  (extern-c c-host-free "am_ios_host_destroy" ((host c-ptr)) -> void)
+  (extern-c c-host-load "am_ios_host_load_bytecode" ((host c-ptr) (bc c-ptr) (n u64)) -> i32)
+  (extern-c c-host-apply "bench_apply" ((host c-ptr) (pe c-ptr) (ns c-ptr)) -> i32)
+  (extern-c c-fnv1a "bench_fnv1a" ((acc c-ptr) (acc-n i64) (buf c-ptr) (n i64)) -> i64)
+
+  ;; Workspace slots. AmPatchEnvelope is at 0, so `ws` itself points to it.
+  (def- ws-event ((ws int)) -> int !ffi (ffi-ptr-add ws 128))
+  (def- ws-amev ((ws int)) -> int !ffi (ffi-ptr-add ws 192))
+  (def- ws-op ((ws int)) -> int !ffi (ffi-ptr-add ws 256))
+  (def- ws-stats ((ws int)) -> int !ffi (ffi-ptr-add ws 448))
+  ;; The parsed AMBP header fields, then the op cursor at +16.
+  (def- ws-head ((ws int)) -> int !ffi (ffi-ptr-add ws 480))
+  (def- ws-trace ((ws int)) -> int !ffi (ffi-ptr-add ws 512))
+  ;; Where engine_clock.c stores the nanoseconds of the last timed call.
+  (def elapsed-slot ((ws int)) -> int !ffi (ffi-ptr-add ws 520))
+  (def elapsed ((ws int)) -> i64 !ffi (ffi-read-i64-fx (elapsed-slot ws) 0))
+
+  ;; Allocate the zeroed workspace. It lives until the process exits.
+  (def ws-new () -> int !ffi (ffi-alloc-buf 528))
+
+  ;; Abort the benchmark with a diagnostic on stderr and exit status 1.
+  (def fail ((msg str)) -> i64 (progn (error msg) 1))
+
+  ;; Abort with `what` unless `ok` holds.
+  (def check ((ok bool) (what str)) -> i64 (if ok 0 (fail what)))
+
+  ;; Abort unless the engine status `rc` is AM_OK.
+  (def- check-ok ((rc i64) (what str)) -> i64 (if (fx= rc 0) 0 (fail (cat what " rc=" (str rc)))))
+
+  ;; Text for a status of engine_clock.c. It adds -200 and -201 to the engine and host statuses.
+  (def rc-text ((rc i64)) -> str
+    (cat "rc=" (str rc)
+         (cond ((fx= rc -200) " (malformed measure batch)") ((fx= rc -201) " (clock read failed)") (t ""))))
+
+  ;; Value of the all-digit string s[i..], or -1 for any other byte and for values above 1000000.
+  (def- count-loop ((s str) (i i64) (acc i64)) -> i64
+    (cond
+      ((fx> acc 1000000) -1)
+      ((fx>= i (len s)) acc)
+      (t (let ((d (fx- (byte s i) 48))) (if (or (fx< d 0) (fx> d 9)) -1 (count-loop s (fx+ i 1) (fx+ (fx* acc 10) d)))))))
+
+  ;; Parse a decimal count of 1..1000000. Aborts naming `what` on anything else.
+  (def count-arg ((s str) (what str)) -> i64
+    (let ((v (count-loop s 0 0)))
+      (if (fx> v 0) v (fail (cat what " must be 1..1000000, got '" s "'")))))
+
+  ;; Copy the file at `path` (1 .. max-n bytes) into C memory; returns (address . length).
+  (def load-file ((path str) (max-n i64)) -> (pair int i64) (!fs-ro !ffi)
+    (let* ((s (read-file path))
+           (n (len s))
+           (_ (check (and (fx> n 0) (fx<= n max-n)) (cat "bad AMBC size " (str n) ": " path)))
+           (p (ffi-alloc-buf n)))
+      (ffi-write-bytes p n s)
+      (cons p n)))
+
+  ;; Create an engine instance that runs the linked AOT vtable, or the `n` AMBC bytes at `bc`.
+  (def app-open ((bc int) (n i64) (aot bool)) -> int !ffi
+    (let* ((app (c-create 0))
+           (_ (check (not (= app 0)) "am_app_create"))
+           (vtable (if aot (c-vtable) 0)))
+      (check (not (and aot (= vtable 0))) "mode=aot-vtable requires a linked AOT vtable")
+      (if aot
+        (check-ok (c-register-aot app vtable) "am_app_register_aot")
+        (check-ok (c-load app bc n) "am_app_load_bytecode"))
+      app))
+
+  ;; Release an engine instance.
+  (def app-destroy ((app int)) -> i64 !ffi (progn (c-destroy app) 0))
+
+  ;; Create the mock iOS host, loading the AMBC image when there is one. One host exists at a time.
+  (def host-open ((bc int) (n i64)) -> int !ffi
+    (let* ((host (c-host-new)) (_ (check (not (= host 0)) "am_ios_host_create")))
+      (if (fx> n 0) (check-ok (c-host-load host bc n) "am_ios_host_load_bytecode") 0)
+      host))
+
+  ;; Release the mock iOS host.
+  (def host-free ((host int)) -> i64 !ffi (progn (c-host-free host) 0))
+
+  ;; Encode the AMEV packet for the filled event record against the committed view `epoch`.
+  (def- encode-event! ((ws int) (app int) (epoch i64)) -> i64 !ffi
+    (let ((buf (ws-amev ws)))
+      (check (fx= (c-amev-header buf 64 0 epoch (c-frame-seq app) 1) 20) "AMEV header")
+      (check (fx= (c-amev-record (ffi-ptr-add buf 20) 44 (ws-event ws)) 44) "AMEV record")))
+
+  ;; Clear the event record, then set its kind and target node.
+  (def- event-begin! ((ws int) (kind i64) (node i64)) -> int !ffi
+    (let ((ev (ws-event ws)))
+      (ffi-memset ev 0 64)
+      (ffi-write-u8 ev 0 kind)
+      (ffi-write-i32 ev 4 node)
+      ev))
+
+  ;; Stage a VIEWPORT event at 1x scale for measure environment 1.
+  (def send-viewport! ((ws int) (app int) (w i64) (h i64)) -> i64 !ffi
+    (let ((ev (event-begin! ws 1 0)))
+      (ffi-write-i64 ev 16 16)
+      (ffi-write-i32 ev 24 w)
+      (ffi-write-i32 ev 28 h)
+      (ffi-write-i32 ev 52 1)
+      (encode-event! ws app (c-epoch app))))
+
+  ;; Stage a TAP on `node` for handler 1.
+  (def send-tap! ((ws int) (app int) (node i64) (ts-ms i64)) -> i64 !ffi
+    (let ((ev (event-begin! ws 2 node)) (epoch (c-epoch app)))
+      (ffi-write-i32 ev 8 1)
+      (ffi-write-i32 ev 12 ts-ms)
+      (ffi-write-i32 ev 32 epoch)
+      (encode-event! ws app epoch)))
+
+  ;; Stage a SCROLL sample for the lazy list `node`.
+  (def send-scroll! ((ws int) (app int) (node i64) (y i64) (h i64) (gen i64) (seq i64)) -> i64 !ffi
+    (let ((ev (event-begin! ws 6 node)) (epoch (c-epoch app)))
+      (ffi-write-i64 ev 16 y)
+      (ffi-write-i32 ev 24 h)
+      (ffi-write-i32 ev 32 epoch)
+      (ffi-write-i32 ev 36 gen)
+      (ffi-write-i32 ev 52 seq)
+      (encode-event! ws app epoch)))
+
+  ;; Step the engine with the staged event and answer up to `rounds` measure batches, where `fixed` selects the metric
+  ;; of bench_measure_reply. Returns the last status, -200 for a malformed batch, or -201 when a clock
+  ;; read failed. commit and apply-patch also return -201 for that.
+  (def step ((ws int) (app int) (rounds i64) (fixed i64)) -> i64 !ffi
+    (c-step app (ws-amev ws) 64 ws rounds fixed (elapsed-slot ws)))
+
+  ;; Commit the staged patch; returns the engine status.
+  (def commit ((ws int) (app int)) -> i64 !ffi (c-commit app ws (elapsed-slot ws)))
+
+  ;; Apply the staged patch to the mock host; returns its status, or 1 when it asks for a host reset.
+  (def apply-patch ((ws int) (host int)) -> i64 !ffi (c-host-apply host ws (elapsed-slot ws)))
+
+  ;; Address and length of the staged AMBP patch.
+  (def- patch-ptr ((ws int)) -> int !ffi (ffi-read-ptr ws 16))
+  (def patch-len ((ws int)) -> i64 !ffi (ffi-read-u32 ws 24))
+
+  ;; Parse the staged patch header, move the cursor to its first op and return the op count.
+  (def patch-begin! ((ws int)) -> i64 !ffi
+    (let* ((h (ws-head ws))
+           (rc (c-ambp-header (patch-ptr ws) (patch-len ws) h (ffi-ptr-add h 4) (ffi-ptr-add h 8) (ffi-ptr-add h 12))))
+      (check-ok rc "AMBP header")
+      (ffi-write-i64 h 16 20)
+      (ffi-read-u32 h 12)))
+
+  ;; Frame sequence number of the parsed patch header.
+  (def patch-seq ((ws int)) -> i64 !ffi (ffi-read-u32 (ws-head ws) 8))
+
+  ;; Decode the next op and return its opcode.
+  (def patch-next! ((ws int)) -> i64 !ffi
+    (let* ((op (ws-op ws)) (rc (c-ambp-next (patch-ptr ws) (patch-len ws) (ffi-ptr-add (ws-head ws) 16) op)))
+      (check-ok rc "AMBP op")
+      (ffi-read-u8 op 0)))
+
+  ;; Bytes of the staged patch that the ops decoded so far do not cover.
+  (def patch-left ((ws int)) -> i64 !ffi (fx- (patch-len ws) (ffi-read-i64-fx (ws-head ws) 16)))
+
+  ;; u32 field of the last decoded AmBpOp.
+  (def op-u32 ((ws int) (off i64)) -> i64 !ffi (ffi-read-u32 (ws-op ws) off))
+
+  ;; Read AmAppStats from the engine; stats-u32 then returns one u32 field of it.
+  (def stats! ((ws int) (app int)) -> i64 !ffi (progn (c-stats app (ws-stats ws)) 0))
+  (def stats-u32 ((ws int) (off i64)) -> i64 !ffi (ffi-read-u32 (ws-stats ws) off))
+
+  ;; Restart the FNV-1a trace at its offset basis.
+  (def trace-reset! ((ws int)) -> i64 !ffi (progn (ffi-write-u64 (ws-trace ws) 0 14695981039346656037) 0))
+
+  ;; Fold the staged patch bytes into the trace.
+  (def trace-patch! ((ws int)) -> i64 !ffi (c-fnv1a (ws-trace ws) 8 (patch-ptr ws) (patch-len ws)))
+
+  ;; The trace as 16 lowercase hex digits.
+  (def trace-hex ((ws int)) -> str !ffi (trace-hex-loop (ws-trace ws) 7 ""))
+
+  ;; Append bytes i..0 of the little-endian state at `p` to `acc` in hex.
+  (def- trace-hex-loop ((p int) (i i64) (acc str)) -> str !ffi
+    (if (fx< i 0)
+      acc
+      (let ((b (ffi-read-u8 p i)) (hex "0123456789abcdef"))
+        (trace-hex-loop p (fx- i 1)
+          (cat acc (sub hex (fxshr b 4) (fx+ (fxshr b 4) 1)) (sub hex (fxand b 15) (fx+ (fxand b 15) 1))))))))

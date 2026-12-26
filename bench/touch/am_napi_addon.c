@@ -51,7 +51,7 @@
 
 /* Per-app handle: owns the AmApp, the AMBC byte copy, the iOS mock host +
  * UIKit mock, and the host-op function table. One persistent AmIosHost +
- * AmMockUIKit are allocated per createApp() call (matching bench_engine.c's
+ * AmMockUIKit are allocated per createApp() call (matching bench_engine.aln's
  * end-to-end path) so the shadow tree accumulates committed state across
  * every frame of the run. */
 typedef struct {

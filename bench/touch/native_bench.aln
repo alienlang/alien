@@ -7,7 +7,7 @@
 ;;; workload through `app/app-init` / `app/app-step` / `app/app-commit` for
 ;;; warm + samples turns x runs, FNV-1a hashes the exact AMBP patch bytes
 ;;; (byte-identical to the C11 engine's hash for all 5 workloads), and
-;;; reports JSON matching the bench_engine.c output format so the
+;;; reports JSON matching the bench_engine.aln output format so the
 ;;; orchestrator can verify byte-for-byte parity across
 ;;; alien-native == alien-dev-vm == alien-aot-release == ...
 ;;;
@@ -76,7 +76,7 @@
   (let ((_ ev)) (res/Ok (cons st nil))))
 
 ;; Shared text measurer: matches lib/touch/layout.aln callback order
-;; (text font-id font-weight font-size-q4 max-w-q4) and bench_engine.c's formula.
+;; (text font-id font-weight font-size-q4 max-w-q4) and bench_measure_reply in engine_leaf_s.als.
 (def- bench-measure ((text str) (font-id i64) (font-weight i64)
                      (font-size-q4 i64) (max-w-q4 i64)) -> (pair i64 i64)
   (let* ((_f font-id) (_w font-weight) (_m max-w-q4)
@@ -316,7 +316,7 @@
      (res/Some (app/make-appspec init-bench update-bump w5-view (res/None) bench-measure)))
     (t (res/None))))
 
-;; Human-readable workload name mirroring bench_engine.c WORKLOADS table.
+;; Human-readable workload name mirroring bench_engine.aln workloads table.
 (def- workload-name ((wid str)) -> str
   (cond
     ((equal wid "w1") "flex-layout-500")
@@ -329,7 +329,7 @@
 ;; True iff the workload is scroll-driven (only W3).
 (def- scroll-driven? ((wid str)) -> bool (equal wid "w3"))
 
-;; Viewport dimensions matching the WORKLOADS table in bench_engine.c.
+;; Viewport dimensions matching the workloads table in bench_engine.aln.
 (def- vp-dims ((wid str)) -> (pair i64 i64)
   (cond
     ((equal wid "w1") (cons 5120 20480))
@@ -340,10 +340,10 @@
     (t (cons 5120 20480))))
 
 ;; ---------------------------------------------------------------------------
-;; Event synthesis (byte-identical semantics to bench_engine.c make_* helpers)
+;; Event synthesis (byte-identical semantics to engine_ffi.aln send-* helpers)
 ;; ---------------------------------------------------------------------------
 
-;; Build a VIEWPORT AMEV packet matching bench_engine.c's make_viewport_event
+;; Build a VIEWPORT AMEV packet matching send-viewport! in engine_ffi.aln
 ;; byte-for-byte. Returns the encoded bytes (or "" plus an error on failure).
 (def- mk-viewport-amev ((view-epoch i64) (last-seq i64) (env-gen i64)
                         (w-q4 i64) (h-q4 i64)) -> str
@@ -364,8 +364,8 @@
       ((res/Ok bs) bs))))
 
 ;; Build a SCROLL AMEV packet. handler-id is 0 (scroll is unbound; the
-;; engine routes it directly to the list node). Matches bench_engine.c's
-;; make_scroll_event byte-for-byte (Neon M3).
+;; engine routes it directly to the list node). Matches send-scroll!
+;; in engine_ffi.aln byte-for-byte (Neon M3).
 (def- mk-scroll-amev ((view-epoch i64) (last-seq i64) (node-id i64)
                       (y-q4 i64) (vp-h-q4 i64) (scroll-gen i64) (sample-seq i64))
   -> str
@@ -378,7 +378,7 @@
 
 ;; ---------------------------------------------------------------------------
 ;; 64-bit FNV-1a using a (hi32, lo32) split so each half fits Alien's
-;; 61-bit tagged fixnum. The semantics match `bench_engine.c`'s C11 FNV
+;; 61-bit tagged fixnum. The semantics match `bench_fnv1a` in engine_leaf_s.als
 ;; (`acc = (acc ^ byte) * UINT64_C(1099511628211)`), wrapped mod 2^64.
 ;; Prime split: prime_hi = 1, prime_lo = 0x1b3 = 435.
 ;; ---------------------------------------------------------------------------

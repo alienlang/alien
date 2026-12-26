@@ -660,6 +660,14 @@
       "tests/touch/c11/test_wave3_amev_validation_c.aln"
       "bench/touch/native_bench.aln"
       "bench/touch/run_touch_bench.aln"
+      "bench/touch/bench_engine.aln"
+      "bench/touch/bench_reload_iter.aln"
+      "bench/touch/engine_fake_clock.als"
+      "bench/touch/engine_ffi.aln"
+      "bench/touch/engine_leaf_s.als"
+      "bench/touch/engine_leaf_test.aln"
+      "bench/touch/engine_probe.aln"
+      "bench/touch/engine_stats.aln"
       "bench/touch/bench_aot_arm64.aln"
       "bench/touch/workloads/w1_flex500.aln"
       "bench/touch/workloads/w2_diff1k.aln"
@@ -1625,8 +1633,9 @@
                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "examples/alienpic/mvc/test_alienpic_db.aln")))
          (f39 (varlist-prim-e2e-suite s4))
          (f40 (run "Native Swift 6 + Kotlin/Compose codegen 4-engine ATOB parity & eject security" (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/aot/test_native_codegen_parity.aln" (cat s4 "/native_codegen"))))
-         (f41 (run "Pure-Alien Touch iteration GIF & Full-HD video compositor suite" (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/tooling/test_render_iteration_gif_video.aln"))))
-    (+ f13 (+ f15 (+ f16 (+ f17 (+ f18 (+ f19 (+ f20 (+ f21 (+ f22 (+ f25 (+ f27 (+ f29 (+ f30 (+ f31 (+ f32 (+ f33 (+ f34 (+ f35 (+ f36 (+ f38 (+ f39 (+ f40 f41))))))))))))))))))))))))
+         (f41 (run "Pure-Alien Touch iteration GIF & Full-HD video compositor suite" (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/tooling/test_render_iteration_gif_video.aln")))
+         (f42 (run "C engine bench drivers self-check (engine_leaf_test, injected faults, exact latencies)" (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "bench/touch/run_touch_bench.aln" "--self-check" (cat s4 "/bench_drivers")))))
+    (+ f13 (+ f15 (+ f16 (+ f17 (+ f18 (+ f19 (+ f20 (+ f21 (+ f22 (+ f25 (+ f27 (+ f29 (+ f30 (+ f31 (+ f32 (+ f33 (+ f34 (+ f35 (+ f36 (+ f38 (+ f39 (+ f40 (+ f41 f42)))))))))))))))))))))))))
 
 ;; Run all 4 shards sequentially (--inner mode) after building shared AMBC fixtures once.
 (def- run-all ((root str)) -> i64 (!io !fs !fs-ro !exec !try)

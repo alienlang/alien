@@ -1,0 +1,209 @@
+;;; bench/touch/bench_engine.aln -- AlienTouch runtime benchmark over the C11 engine in ext/touch/core.
+;;;
+;;; Runs one workload (w1 flex-layout-500, w2 tree-diff-1000, w3 lazy-list-10k-scroll, w4 single-row-bump-10k or
+;;; w5 streaming-chat-60fps) for warm-up plus sampled frames in each of several runs, and prints one JSON line with
+;;; engine latency, or engine plus mock iOS host latency under --end-to-end.
+;;;
+;;; Every run must reproduce the same FNV-1a hash of the exact AMBP patch bytes. The VM and AOT arms, native_bench.aln
+;;; and the JS-boundary arm share that trace. The clock covers only the engine step with its measure replies, the
+;;; optional host apply and the commit. Patch checks and hashing stay outside it.
+;;;
+;;; run_touch_bench.aln compiles this file with --out-obj and links it with engine_clock.c, engine_leaf_s.als, the
+;;; engine objects and, for the AOT arm, the C file from emit_aot.aln.
+;;;
+;;; Usage:
+;;;   bench-engine <workload> <ambc-path> <arm-label> <warmup> <frames> <runs> <vm|aot-vtable> [--end-to-end]
+;;;
+;;; An <ambc-path> of "-" skips the AMBC image, which only the AOT arm without a host can do.
+
+(import engine_ffi :as e)
+(import engine_stats :as st)
+
+;; One workload. `scroll` drives frames by scrolling lazy list 42 instead of tapping the bound button.
+(struct Workload (id str) (name str) (scroll bool) (viewport-h i64))
+
+;; Every workload uses a 320 pt wide viewport.
+(def- workloads () -> (list Workload)
+  (list
+    (make-Workload "w1" "flex-layout-500" nil 20480)
+    (make-Workload "w2" "tree-diff-1000" nil 20480)
+    (make-Workload "w3" "lazy-list-10k-scroll" t 10240)
+    (make-Workload "w4" "single-row-bump-10k" nil 1968)
+    (make-Workload "w5" "streaming-chat-60fps" nil 20480)))
+
+;; Look a workload up by id or full name.
+(def- find-workload ((name str) (ws (list Workload))) -> (? Workload)
+  (cond
+    ((null ws) nil)
+    ((or (equal name (Workload-id (car ws))) (equal name (Workload-name (car ws)))) (car ws))
+    (t (find-workload name (cdr ws)))))
+
+;; Fixed inputs of one benchmark process.
+(struct Plan (wl Workload) (ws int) (bc int) (bc-len i64) (aot bool) (end-to-end bool) (warm i64) (samples i64))
+
+;; Event targets found in patches: the tapped button, then the scrolled list and its scroll generation. A node id of 0
+;; means not found.
+(struct Targets (tap i64) (lazy i64) (gen i64))
+
+;; Result of one run. `frames` holds one latency per sampled frame.
+(struct Run (trace str) (frames (list i64)) (patch-bytes i64) (patch-ops i64) (total-bytes i64)
+  (arena-peak i64) (state-bytes i64) (tree-bytes i64))
+
+;; Abort with the workload, the turn and what went wrong.
+(def- fail-turn ((p Plan) (turn i64) (what str)) -> i64
+  (e/fail (cat "bench_engine: workload=" (Workload-name (Plan-wl p)) " turn=" (str turn) " " what)))
+
+;; A scrolled frame must carry one window, of the 10,000-row list 42, that shows 16 rows from the first visible row with at
+;; most 8 extra rows. Scrolling stops at row 9984, the last one with 16 rows left.
+(def- check-window ((p Plan) (turn i64) (seen Targets)) -> i64 (!ffi)
+  (let* ((ws (Plan-ws p))
+         (row (fx* turn 11))
+         (visible (if (fx> row 9984) 9984 row))
+         (first (e/op-u32 ws 68))
+         (end (e/op-u32 ws 72)))
+    (if (and (fx= (Targets-lazy seen) 0) (fx= (e/op-u32 ws 60) 42) (fx= (e/op-u32 ws 64) 10000)
+             (fx= (e/op-u32 ws 84) 640) (fx<= first visible) (fx>= end (fx+ visible 16)) (fx<= (fx- end first) 24))
+      0
+      (fail-turn p turn "incorrect visible window"))))
+
+;; Walk the `left` remaining ops of the staged patch. A bind of (TAP, handler 1) on turn 0 sets the tap target, and the
+;; window of a scrolled workload sets the scroll target.
+(def- walk-ops ((p Plan) (turn i64) (left i64) (seen Targets)) -> Targets (!ffi)
+  (if (fx<= left 0)
+    seen
+    (let* ((ws (Plan-ws p)) (op (e/patch-next! ws)))
+      (cond
+        ((and (fx= op 13) (Workload-scroll (Plan-wl p)))
+         (check-window p turn seen)
+         (walk-ops p turn (fx- left 1) (make-Targets (Targets-tap seen) (e/op-u32 ws 4) (e/op-u32 ws 76))))
+        ((and (fx= op 11) (fx= turn 0) (fx= (e/op-u32 ws 8) 2) (fx= (e/op-u32 ws 12) 1))
+         (walk-ops p turn (fx- left 1) (make-Targets (e/op-u32 ws 4) (Targets-lazy seen) (Targets-gen seen))))
+        (t (walk-ops p turn (fx- left 1) seen))))))
+
+;; Check every op of the staged patch, its length and its sequence number; returns the targets of the next event.
+(def- check-patch ((p Plan) (turn i64) (ops i64) (tap i64)) -> Targets (!ffi)
+  (let* ((ws (Plan-ws p)) (at (walk-ops p turn ops (make-Targets tap 0 0))))
+    (cond
+      ((not (fx= (e/patch-left ws) 0)) (fail-turn p turn "AMBP trailing bytes"))
+      ((not (fx= (e/patch-seq ws) (fx+ turn 1))) (fail-turn p turn "patch sequence"))
+      ((and (fx> turn (Plan-warm p)) (fx= ops 0)) (fail-turn p turn "steady-state frame emitted 0 ops"))
+      ((and (Workload-scroll (Plan-wl p)) (fx= (Targets-lazy at) 0)) (fail-turn p turn "missing list window"))
+      (t 0))
+    at))
+
+;; Stage the event of `turn`: the viewport first, then a scroll of 11 rows or a tap per frame.
+(def- send-event! ((p Plan) (app int) (turn i64) (at Targets)) -> i64 (!ffi)
+  (let ((ws (Plan-ws p)) (h (Workload-viewport-h (Plan-wl p))))
+    (cond
+      ((fx= turn 0) (e/send-viewport! ws app 5120 h))
+      ((Workload-scroll (Plan-wl p))
+       (e/send-scroll! ws app (Targets-lazy at) (fx* (fx* turn 11) 640) h (Targets-gen at) turn))
+      ((fx= (Targets-tap at) 0) (fail-turn p turn "has no bound (TAP, handler 1) node to tap"))
+      (t (e/send-tap! ws app (Targets-tap at) turn)))))
+
+;; Apply the staged patch to the host and return the elapsed time.
+(def- timed-apply ((p Plan) (host int) (turn i64)) -> i64 (!ffi)
+  (let ((rc (e/apply-patch (Plan-ws p) host)))
+    (if (fx= rc 0)
+      (e/elapsed (Plan-ws p))
+      (fail-turn p turn (cat "am_ios_host_apply_patch " (if (fx= rc 1) "asked for a host reset" (e/rc-text rc)))))))
+
+;; Run turns turn..warm+samples, then collect the run totals. `ops` is the op count of the previous patch.
+(def- run-turns ((p Plan) (app int) (host int) (turn i64) (at Targets) (frames (list i64)) (ops i64) (total i64))
+  -> Run (!ffi)
+  (let ((ws (Plan-ws p)) (warm (Plan-warm p)))
+    (if (fx> turn (fx+ warm (Plan-samples p)))
+      (progn
+        (e/stats! ws app)
+        (make-Run (e/trace-hex ws) frames (e/patch-len ws) ops total
+          (e/stats-u32 ws 8) (e/stats-u32 ws 0) (e/stats-u32 ws 4)))
+      (let* ((_ (send-event! p app turn at))
+             (rc (e/step ws app 16 0))
+             (step-ns (e/elapsed ws))
+             (_ (if (fx= rc 2) 0 (fail-turn p turn (cat "staged patch expected, " (e/rc-text rc)))))
+             (ops1 (e/patch-begin! ws))
+             (at1 (check-patch p turn ops1 (Targets-tap at)))
+             (_ (e/trace-patch! ws))
+             (host-ns (if (= host 0) 0 (timed-apply p host turn)))
+             (rc2 (e/commit ws app))
+             (_ (if (fx= rc2 0) 0 (fail-turn p turn (cat "am_app_commit " (e/rc-text rc2)))))
+             (ns (fx+ (fx+ step-ns host-ns) (e/elapsed ws))))
+        (run-turns p app host (fx+ turn 1) at1 (if (fx> turn warm) (cons ns frames) frames) ops1
+          (fx+ total (e/patch-len ws)))))))
+
+;; One run on a fresh engine and, when requested, one mock host that keeps its view tree across frames.
+(def- run-once ((p Plan)) -> Run (!ffi)
+  (let* ((app (e/app-open (Plan-bc p) (Plan-bc-len p) (Plan-aot p)))
+         (host (if (Plan-end-to-end p) (e/host-open (Plan-bc p) (Plan-bc-len p)) 0))
+         (_ (e/trace-reset! (Plan-ws p)))
+         (r (run-turns p app host 0 (make-Targets 0 0 0) nil 0 0)))
+    (if (= host 0) 0 (e/host-free host))
+    (e/app-destroy app)
+    r))
+
+;; Run `left` more times. Every run must repeat the trace of the first one.
+(def- run-all ((p Plan) (left i64) (acc (list Run))) -> (list Run) (!ffi)
+  (if (fx<= left 0)
+    acc
+    (let ((r (run-once p)))
+      (e/check (or (null acc) (equal (Run-trace r) (Run-trace (car acc))))
+        "bench_engine: per-frame patch trace diverged between runs")
+      (run-all p (fx- left 1) (cons r acc)))))
+
+;; Median latency of every run.
+(def- run-medians ((rs (list Run)) (acc (list i64))) -> (list i64)
+  (if (null rs) acc (run-medians (cdr rs) (cons (st/percentile (st/sorted (Run-frames (car rs))) 50) acc))))
+
+;; Largest value of one non-negative field over all runs.
+(def- peak ((get (fn (Run) i64)) (rs (list Run)) (m i64)) -> i64
+  (if (null rs) m (let ((v (funcall get (car rs)))) (peak get (cdr rs) (if (fx> v m) v m)))))
+
+;; Prepend the frames of every run to `acc`.
+(def- all-frames ((rs (list Run)) (acc (list i64))) -> (list i64)
+  (if (null rs) acc (all-frames (cdr rs) (append (Run-frames (car rs)) acc))))
+
+;; Render the result line. Byte counts come from the last run, and all runs share one trace.
+(def- report ((p Plan) (label str) (mode str) (rs (list Run))) -> str
+  (let* ((all (st/sorted (all-frames rs nil)))
+         (medians (st/sorted (run-medians rs nil)))
+         (last (car rs))
+         (_ (e/check (fx= (len all) (fx* (len rs) (Plan-samples p))) "bench_engine: frame count")))
+    (cat "{\"arm\":\"" label "\",\"workload\":\"" (Workload-name (Plan-wl p)) "\",\"mode\":\"" mode
+         "\",\"end_to_end\":" (if (Plan-end-to-end p) "true" "false")
+         ",\"warm\":" (str (Plan-warm p)) ",\"frames\":" (str (Plan-samples p)) ",\"runs\":" (str (len rs))
+         ",\"trace_fnv1a\":\"" (Run-trace last)
+         "\",\"frame_arena_peak_bytes\":" (str (peak Run-arena-peak rs 0))
+         ",\"state_bytes_copied\":" (str (peak Run-state-bytes rs 0))
+         ",\"tree_bytes_copied\":" (str (peak Run-tree-bytes rs 0))
+         ",\"last_patch_bytes\":" (str (Run-patch-bytes last))
+         ",\"last_patch_ops\":" (str (Run-patch-ops last))
+         ",\"total_patch_bytes\":" (str (Run-total-bytes last))
+         ",\"p50_ns\":" (str (st/percentile all 50)) ",\"p95_ns\":" (str (st/percentile all 95))
+         ",\"p99_ns\":" (str (st/percentile all 99))
+         ",\"median_run_p50_ns\":" (str (st/percentile medians 50)) "}")))
+
+;; Validate the seven positional arguments, run the plan and print its JSON line.
+(def- bench ((args (list str))) -> i64 (!io !fs-ro !ffi)
+  (let* ((wl (find-workload (nth 0 args) (workloads)))
+         (mode (nth 6 args))
+         (warm (e/count-arg (nth 3 args) "bench_engine: warmup"))
+         (samples (e/count-arg (nth 4 args) "bench_engine: frames"))
+         (runs (e/count-arg (nth 5 args) "bench_engine: runs")))
+    (cond
+      ((null wl) (e/fail "bench_engine: unknown workload"))
+      ((not (or (equal mode "vm") (equal mode "aot-vtable"))) (e/fail "bench_engine: mode"))
+      (t
+        (let* ((bc (if (equal (nth 1 args) "-") (cons 0 0) (e/load-file (nth 1 args) 4194303)))
+               (e2e (and (> (len args) 7) (equal (nth 7 args) "--end-to-end")))
+               (p (make-Plan wl (e/ws-new) (car bc) (cdr bc) (equal mode "aot-vtable") e2e warm samples)))
+          (print (report p (nth 2 args) mode (run-all p runs nil)))
+          0)))))
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!io !fs-ro !ffi)
+  (let ((args (cdr (sys-argv))))
+    (if (< (len args) 7)
+      (progn
+        (print-err "usage: bench_engine <workload> <ambc-path> <arm-label> <warmup> <frames> <runs> <mode> [--end-to-end]")
+        1)
+      (bench args))))

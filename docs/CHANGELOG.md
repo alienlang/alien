@@ -230,6 +230,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   and in up to 1 KiB window-mask chunks for dense runs, with exact arithmetic byte and step budgets across all paths
   including `urlencode` (zero `strbuf-len` calls) and zero-copy tight-budget preflight. Results, limits and errors are
   unchanged.
+- **Touch bench drivers in Alien:** Ported `bench_engine.c` and `bench_reload_iter.c` to Alien, retired the duplicate
+  `feed_vm.c`, and kept only a small C shim around the timed engine calls. Traces, JSON fields and engine call
+  sequences are unchanged. In Callgrind runs of 8 warm-up and 40 sampled frames, the timed regions of `w1` to `w5` ran at
+  most 0.2% more instructions. A frame at the bottom of the `w3` list, which does almost no work, ran up to 0.73% more.
+  The touch suite now self-checks the drivers with injected engine faults.
 - **Multi-target regression audits:** Keep Wave-4U WASI writes off Node's fast native callback, compare Mach-O branch targets using emitted DWARF spans without external tools, and verify AArch64 MV epilogue and NEON byte equality codegen.
 - Scaled pure `lib/flac*.aln` (RFC 9639 lossless audio) and `lib/webp_mods/webp*.aln` (VP8/VP8L still + animation) codecs
   across T=1, 2, 3, 4, 8, and 16 via statically separated `pmap-vec` `-par` APIs with 100% bit-exact parity

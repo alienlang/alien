@@ -1,0 +1,100 @@
+;;; bench/touch/engine_probe.aln -- Sits between engine_clock.c and the C engine in the `--self-check` builds of
+;;; run_touch_bench.aln, which rename the engine calls of engine_clock.c to the exports below.
+;;;
+;;; Every call reaches the real engine and costs a fixed time on engine_fake_clock.als: step 1, measures 2, commit 10,
+;;; host apply 100 and reload 1000 ms. BENCH_FAULT=<name>:<turn> plants one fault. Turns count steps and reloads from 1
+;;; over the whole process. BENCH_FAULT=events prints each AMEV packet in hex on stderr.
+;;;
+;;; Built as a `--lib` object, because the driver that calls it is an Alien program of its own.
+
+(extern-c c-getenv "getenv" ((name c-str)) -> c-ptr)
+(extern-c c-call "bench_fake_call" ((cost i64) (step i64)) -> i64)
+(extern-c c-break "bench_fake_break" ((skip i64)) -> i64)
+(extern-c c-step "am_app_step" ((app c-ptr) (ev c-ptr) (n u64) (pe c-ptr) (me c-ptr)) -> i32)
+(extern-c c-measures "am_app_provide_measures"
+  ((app c-ptr) (tok u64) (buf c-ptr) (n u64) (pe c-ptr) (me c-ptr)) -> i32)
+(extern-c c-commit "am_app_commit" ((app c-ptr) (tok u64)) -> i32)
+(extern-c c-apply "am_ios_host_apply_patch" ((host c-ptr) (pe c-ptr) (reset c-ptr)) -> i32)
+(extern-c c-reload "am_app_hot_reload_authenticated"
+  ((app c-ptr) (auth c-ptr) (req c-ptr) (n u64) (vp c-ptr) (vp-n u64) (pe c-ptr) (me c-ptr) (mac c-ptr)) -> i32)
+
+;; Value of BENCH_FAULT, or "".
+(def- fault-env () -> str !ffi
+  (let ((p (c-getenv "BENCH_FAULT")))
+    (if (= p 0) "" (let ((s (ffi-read-cstr p 64))) (if (null s) "" s)))))
+
+;; True when the planted fault is `name` in turn `turn`.
+(def- fault? ((name str) (turn i64)) -> bool !ffi (equal (fault-env) (cat name ":" (str turn))))
+
+;; Plant the patch faults of `turn` in the staged patch of `pe`; returns `rc`.
+(def- damage! ((pe int) (turn i64) (rc i64)) -> i64 !ffi
+  (if (not (fx= rc 2))
+    rc
+    (let ((buf (ffi-read-ptr pe 16)) (n (ffi-read-u32 pe 24)))
+      (cond
+        ((fault? "seq" turn) (ffi-write-i32 buf 12 0))
+        ((fault? "flip" turn) (ffi-write-u8 buf (fx- n 1) (fxxor (ffi-read-u8 buf (fx- n 1)) 1)))
+        ((fault? "trailing" turn) (ffi-write-i32 pe 24 (fx+ n 1)))
+        ((fault? "empty" turn) (ffi-write-i32 buf 16 0) (ffi-write-i32 pe 24 20))
+        (t nil))
+      rc)))
+
+;; Bytes p[i..n) in hex, appended to `acc`.
+(def- hex ((p int) (i i64) (n int) (acc str)) -> str !ffi
+  (if (>= i n)
+    acc
+    (let* ((b (ffi-read-u8 p i)) (hi (fxshr b 4)) (lo (fxand b 15)) (d "0123456789abcdef"))
+      (hex p (fx+ i 1) n (cat acc (sub d hi (fx+ hi 1)) (sub d lo (fx+ lo 1)))))))
+
+;; Fail one clock read: `name` hits the read that closes the current interval, and open-`name` the read that opens the
+;; next one.
+(def- clock-faults! ((name str) (turn i64)) -> i64 !ffi
+  (cond ((fault? name turn) (c-break 0)) ((fault? (cat "open-" name) turn) (c-break 1)) (t 0)))
+
+;; am_app_step. The scroll and jump faults send the list to
+;; row 0 or 500 (AMEV arg0, 16 bytes into the record), so the engine answers with a valid window in the wrong place.
+(def step ((app int) (ev int) (n int) (pe int) (me int)) -> i64 (!io !ffi)
+  (let ((turn (c-call 1000000 1)))
+    (if (equal (fault-env) "events") (print-err (hex ev 0 n "")) nil)
+    (if (fault? "scroll" turn) (ffi-write-i64 ev 36 0) nil)
+    (if (fault? "jump" turn) (ffi-write-i64 ev 36 320000) nil)
+    (let ((rc (damage! pe turn (c-step app ev n pe me))))
+      (clock-faults! "clock" turn)
+      (if (fault? "step" turn) -1 rc))))
+
+;; am_app_provide_measures.
+(def measures ((app int) (tok int) (buf int) (n int) (pe int) (me int)) -> i64 !ffi
+  (let* ((turn (c-call 2000000 0)) (rc (damage! pe turn (c-measures app tok buf n pe me))))
+    (if (fault? "measures" turn) -1 rc)))
+
+;; am_app_commit.
+(def commit ((app int) (tok int)) -> i64 !ffi
+  (let ((turn (c-call 10000000 0)) (rc (c-commit app tok)))
+    (clock-faults! "commit-clock" turn)
+    (if (fault? "commit" turn) -1 rc)))
+
+;; am_ios_host_apply_patch. The reset fault asks for a host reset after a successful apply.
+(def apply-patch ((host int) (pe int) (reset int)) -> i64 !ffi
+  (let ((turn (c-call 100000000 0)) (rc (c-apply host pe reset)))
+    (if (fault? "reset" turn) (ffi-write-u8 reset 0 1) nil)
+    (if (fault? "apply" turn) -1 rc)))
+
+;; am_app_hot_reload_authenticated, which starts a turn like a step.
+(def reload ((app int) (auth int) (req int) (n int) (vp int) (vp-n int) (pe int) (me int) (mac int)) -> i64 !ffi
+  (let ((turn (c-call 1000000000 1)) (rc (c-reload app auth req n vp vp-n pe me mac)))
+    (if (fault? "reload" turn) -28 rc)))
+
+;; am_app_get_stats: u32 field i reads 1000 + i, so a driver that reads the wrong field reports the wrong number.
+(def stats ((app int) (out int)) -> i64 !ffi (stats-from app out 0))
+
+;; Fill fields i..8.
+(def- stats-from ((app int) (out int) (i i64)) -> i64 !ffi
+  (if (fx>= i 8) 0 (progn (ffi-write-i32 out (fx* i 4) (fx+ 1000 i)) (stats-from app out (fx+ i 1)))))
+
+(export-c "bench_probe_step" step ((app c-ptr) (ev c-ptr) (n u64) (pe c-ptr) (me c-ptr)) -> i32)
+(export-c "bench_probe_measures" measures ((app c-ptr) (tok u64) (buf c-ptr) (n u64) (pe c-ptr) (me c-ptr)) -> i32)
+(export-c "bench_probe_commit" commit ((app c-ptr) (tok u64)) -> i32)
+(export-c "bench_probe_apply" apply-patch ((host c-ptr) (pe c-ptr) (reset c-ptr)) -> i32)
+(export-c "bench_probe_reload" reload
+  ((app c-ptr) (auth c-ptr) (req c-ptr) (n u64) (vp c-ptr) (vp-n u64) (pe c-ptr) (me c-ptr) (mac c-ptr)) -> i32)
+(export-c "bench_probe_stats" stats ((app c-ptr) (out c-ptr)) -> void)

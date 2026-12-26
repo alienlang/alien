@@ -1,0 +1,94 @@
+;;; bench/touch/bench_reload_iter.aln -- Times the dev hot-reload path, the `alien-dev-hot-reload` row that
+;;; run_touch_bench.aln reports in stage C3.
+;;;
+;;; Boots one engine and one mock iOS host from the AMBC image and commits a viewport frame. Each trial then signs the
+;;; same image with the client HMAC and times am_app_hot_reload_authenticated, am_ios_host_apply_patch and
+;;; am_app_commit together, printing one `trial_ns=<ns>` line. Any failure exits non-zero.
+;;; tests/touch/test_wave2_aot_reload.aln covers bad keys, replays and tampering.
+;;;
+;;; run_touch_bench.aln compiles and links this file like bench_engine.aln, plus am_reload.c.
+;;;
+;;; Usage: bench-reload-iter <new_app.ambc> [--trials N]
+
+(import engine_ffi :as e)
+
+(extern-c c-auth-init "am_reload_auth_init" ((auth c-ptr) (key c-ptr)) -> void)
+(extern-c c-challenge "am_reload_challenge" ((auth c-ptr) (nonce-h c-ptr)) -> void)
+(extern-c c-client-mac "am_reload_client_mac"
+  ((key c-ptr) (nonce-h c-ptr) (nonce-c c-ptr) (seq u64) (bc c-ptr) (n u32) (mac c-ptr)) -> void)
+(extern-c c-reload "bench_reload"
+  ((app c-ptr) (host c-ptr) (auth c-ptr) (req c-ptr) (n u64) (pe c-ptr) (ns c-ptr) (stage c-ptr)) -> i32)
+(extern-c c-prand "bench_prand" ((out c-ptr) (n i64) (seed i64)) -> i64)
+
+;; Reload session: the engine, its host, the AMBC image and the secrets block, which holds AmReloadAuth, the key at 64,
+;; the host nonce at 96 and the reached stage at 112. `req` receives each request.
+(struct Session (ws int) (app int) (host int) (bc int) (bc-len i64) (keys int) (req int))
+
+;; Abort with the tool name, a context and the engine status.
+(def- fail-rc ((what str) (rc i64)) -> i64 (e/fail (cat "bench_reload_iter: " what " " (e/rc-text rc))))
+
+;; Start the engine and host, then render and commit the first 1024 x 768 frame.
+(def- boot ((bc int) (n i64)) -> Session (!io !ffi)
+  (let* ((ws (e/ws-new))
+         (app (e/app-open bc n nil))
+         (host (e/host-open bc n))
+         (_ (e/send-viewport! ws app 16384 12288))
+         (rc (e/step ws app 4 1))
+         (_ (if (fx= rc 2) 0 (fail-rc "boot step" rc)))
+         (rc2 (e/apply-patch ws host))
+         (_ (if (fx= rc2 0) 0 (fail-rc "boot host apply (1 = host reset)" rc2)))
+         (rc3 (e/commit ws app))
+         (_ (if (fx= rc3 0) 0 (fail-rc "boot commit" rc3)))
+         (keys (ffi-alloc-buf 128)))
+    (c-prand (ffi-ptr-add keys 64) 32 (sys-wall-seconds))
+    (c-prand (ffi-ptr-add keys 96) 16 4369)
+    (c-auth-init keys (ffi-ptr-add keys 64))
+    (make-Session ws app host bc n keys (ffi-alloc-buf (fx+ 60 n)))))
+
+;; Write the signed reload request for sequence number `seq`: client nonce, sequence, length, MAC and image.
+(def- sign-request! ((s Session) (seq i64)) -> i64 (!ffi)
+  (let ((keys (Session-keys s)) (req (Session-req s)) (n (Session-bc-len s)))
+    (c-prand req 16 (fx+ 8737 seq))
+    (c-challenge keys (ffi-ptr-add keys 96))
+    (ffi-write-i64 req 16 seq)
+    (ffi-write-i32 req 24 n)
+    (c-client-mac (ffi-ptr-add keys 64) (ffi-ptr-add keys 96) req seq (Session-bc s) n (ffi-ptr-add req 28))
+    (ffi-memcpy (ffi-ptr-add req 60) (Session-bc s) n)))
+
+;; Run one signed reload through host apply and commit; returns its nanoseconds.
+(def- trial ((s Session) (seq i64)) -> i64 (!ffi)
+  (let* ((ws (Session-ws s))
+         (stage (ffi-ptr-add (Session-keys s) 112))
+         (_ (sign-request! s seq))
+         (rc (c-reload (Session-app s) (Session-host s) (Session-keys s) (Session-req s) (fx+ 60 (Session-bc-len s))
+               ws (e/elapsed-slot ws) stage))
+         (at (ffi-read-u32 stage 0)))
+    (if (fx= at 3)
+      (e/elapsed ws)
+      (fail-rc
+        (cat "trial " (str (fx- seq 1))
+             (cond ((fx= at 0) " am_app_hot_reload_authenticated") ((fx= at 1) " host apply") (t " post-reload commit")))
+        rc))))
+
+;; Run trials seq..n. Each result prints before the next trial starts, outside the timed interval.
+(def- run-trials ((s Session) (seq i64) (n i64)) -> i64 (!io !ffi)
+  (if (fx> seq n)
+    0
+    (let ((ns (trial s seq)))
+      (write-stdout (cat "trial_ns=" (str ns) "\n"))
+      (run-trials s (fx+ seq 1) n))))
+
+;; Boot from the image at `path`, run `n` trials and release everything.
+(def- bench ((path str) (n i64)) -> i64 (!io !fs-ro !ffi)
+  (let* ((bc (e/load-file path 4194304)) (s (boot (car bc) (cdr bc))))
+    (run-trials s 1 n)
+    (e/host-free (Session-host s))
+    (e/app-destroy (Session-app s))))
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!io !fs-ro !ffi)
+  (let* ((args (cdr (sys-argv))) (n (len args)))
+    (cond
+      ((fx= n 1) (bench (car args) 1))
+      ((and (fx= n 3) (equal (cadr args) "--trials")) (bench (car args) (e/count-arg (nth 2 args) "bench_reload_iter: --trials")))
+      (t (print-err "usage: bench_reload_iter <new_app.ambc> [--trials N]") 1))))
