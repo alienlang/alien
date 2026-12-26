@@ -1,6 +1,6 @@
 ;;; Requests that a server refuses, sent with GET and with HEAD, for head_error_test.aln and head_error_acr_test.aln.
 (module head_error_helpers
-  (export Peer make-peer peer-port peer-pin chk need rep ask h1 ask-peer tls-half
+  (export Peer make-peer peer-port peer-pin chk need rep ask h1 ask-peer ask-pieces tls-half
     fields-len full same-fields each-refused in-step no-body endless late-end)
   (import acr_net :as net)
   (import acr_tls :as tls)
@@ -58,7 +58,7 @@
         (tls-pieces c1 (cdr ps)))))
 
   ;; The whole reply of p to the pieces ps.
-  (def- ask-pieces ((p Peer) (ps (list str))) -> str (!io !fs-ro !actors)
+  (def ask-pieces ((p Peer) (ps (list str))) -> str (!io !fs-ro !actors)
     (if (equal (peer-pin p) "") (h1 (peer-port p) ps)
       (tls-all (tls-pieces (need "tls" (tls/acr-tls-connect-opts "127.0.0.1" (peer-port p) "localhost"
                                          (map 'pin (peer-pin p) 'alpn "http/1.1"))) ps) "")))

@@ -72,7 +72,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   looked like a raw word in `x22`. The compiled code was correct: the value is a negated fixnum or zero.
 - The web server no longer sends a body when it answers `HEAD` with an error of its own (RFC 9110 section 9.3.2). A bad
   request target, a missing asset, an unusable response from a handler and the like now give `HEAD` the status and fields
-  of `GET` alone, over plain HTTP/1.1 and HTTP/2, in MVC apps and in the development servers. Before, the text could be
+  of `GET` alone, over HTTP/1.1, HTTPS and HTTP/2, in MVC apps and in the development servers. Before, the text could be
   read as the start of the next HTTP/1.1 answer, and HTTP/2 clients gave up the stream. `acr_http`, refused `acr_ws`
   upgrades and the HTTP endpoint of the warehouse no longer send a body for `HEAD` either.
 - Fix stale `opt_notes_test` `-O2` leaf-loop provenance expectation: dead integer-specialized twin `sum-n__fx` is pruned (`854f5b33b1`), so `sum-n` inlining now reports `"into":["main"]`.

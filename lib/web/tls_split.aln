@@ -307,15 +307,15 @@
 
   ;; Incremental O(N) TLS header reader: scans a <=6-byte boundary bridge + cstr in-place and flattens once via bytes-concat.
   (def- tls-read-head ((conn tls/TLSConnection) (chunks (list str)) (tail str) (tot i64) (max-bytes i64) (dl-ns i64))
-    -> (pair (? tls/TLSConnection) (res/Result (pair str i64) i64)) !io
+    -> (pair (? tls/TLSConnection) (res/Result (pair str i64) h1/Refusal)) !io
     (if (fx>= tot max-bytes)
-      (cons conn (res/Err 431))
+      (cons conn (res/Err (h1/refuse-chunks 431 chunks)))
       (let ((rem-ms (rem-ms-until dl-ns)))
         (if (fx<= rem-ms 0)
-          (cons conn (res/Err 408))
+          (cons conn (res/Err (h1/refuse-chunks 408 chunks)))
           (let ((rd (tls/acr-tls-read conn rem-ms)))
             (if (or (null rd) (null (cdr rd)) (not (stringp (cdr rd))) (fx= (len (cdr rd)) 0))
-              (cons (if (null rd) nil (car rd)) (res/Err 0))
+              (cons (if (null rd) nil (car rd)) (res/Err (h1/make-refusal 0 nil)))
               (let* ((c1 (car rd))
                      (cstr (cdr rd))
                      (sc (tls-head-scan-chunk tail cstr tot))
@@ -324,17 +324,17 @@
                      (tot1 (sat-add-ns tot (len cstr))))
                 (if (fx>= hend 0)
                   (if (fx> hend max-bytes)
-                    (cons c1 (res/Err 431))
+                    (cons c1 (res/Err (h1/refuse-chunks 431 chunks1)))
                     (let ((full (if (null chunks) cstr (bytes-concat (reverse chunks1)))))
                       (cons c1 (res/Ok (cons full hend)))))
                   (tls-read-head c1 chunks1 (cdr sc) tot1 max-bytes dl-ns)))))))))
 
   ;; Check initial leftover buffer first before reading more TLS records for header delimiter.
   (def- tls-read-head-init ((conn tls/TLSConnection) (buf str) (max-bytes i64) (dl-ns i64))
-    -> (pair (? tls/TLSConnection) (res/Result (pair str i64) i64)) !io
+    -> (pair (? tls/TLSConnection) (res/Result (pair str i64) h1/Refusal)) !io
     (let ((hit0 (if (fx> (len buf) 0) (string-find buf "\r\n\r\n" 0) -1)))
       (if (fx>= hit0 0)
-        (if (fx> hit0 max-bytes) (cons conn (res/Err 431)) (cons conn (res/Ok (cons buf hit0))))
+        (if (fx> hit0 max-bytes) (cons conn (res/Err (h1/refuse-chunks 431 (list buf)))) (cons conn (res/Ok (cons buf hit0))))
         (let* ((n (len buf))
                (tail (if (fx>= n 3) (sub buf (fx- n 3) n) buf))
                (chunks (if (fx= n 0) nil (list buf))))
@@ -355,11 +355,12 @@
                 (tls-read-exact (car rd) (cons cstr chunks) (sat-add-ns tot (len cstr)) need dl-ns))))))))
 
   ;; Send an error response over TLS threading the UPDATED TLSConnection into close_notify (zero AEAD nonce reuse!).
-  (def- tls-write-err-and-close ((conn tls/TLSConnection) (st i64)) -> bool !io
+  ;; The answer to a HEAD (head) has the same fields and no body.
+  (def- tls-write-err-and-close ((conn tls/TLSConnection) (st i64) (head bool)) -> bool !io
     (let ((resp (if (fx= st 405)
                   (wt/resp-with-header (wt/resp-text 405 "Method Not Allowed") "allow" "GET, HEAD, OPTIONS")
                   (wt/resp-text st (wt/http-status-reason st)))))
-      (match (srv/web-serialize-h1-response resp nil nil)
+      (match (srv/web-serialize-h1-response resp head nil)
         ((res/Err _) (tls/acr-tls-close-notify conn) nil)
         ((res/Ok wire)
          (let ((c2 (tls/acr-tls-write conn wire)))
@@ -383,21 +384,23 @@
       (if (null c1)
         nil
         (match rr
-          ((res/Err st)
-           (if (fx> st 0) (tls-write-err-and-close c1 st) (tls/acr-tls-close-notify c1))
+          ((res/Err e)
+           (let ((st (h1/refusal-status e)))
+             (if (fx> st 0) (tls-write-err-and-close c1 st (h1/refusal-head e)) (tls/acr-tls-close-notify c1)))
            t)
           ((res/Ok hp)
-            (let ((raw (car hp))
-                  (hend (cdr hp)))
+            (let* ((raw (car hp))
+                   (hend (cdr hp))
+                   (is-head (h1/head-line-p raw 0)))
               (match (srv/web-parse-h1-request raw hend)
-                ((res/Err st) (tls-write-err-and-close c1 st))
+                ((res/Err st) (tls-write-err-and-close c1 st is-head))
                 ((res/Ok hd)
                   (let ((bstart (srv/h1head-body-start hd))
                         (cl (srv/h1head-content-len hd)))
                     (cond
-                      ((or (fx< bstart 0) (fx< cl 0)) (tls-write-err-and-close c1 400))
-                      ((srv/h1head-chunked hd) (tls-write-err-and-close c1 411))
-                      ((fx> cl max-body) (tls-write-err-and-close c1 413))
+                      ((or (fx< bstart 0) (fx< cl 0)) (tls-write-err-and-close c1 400 is-head))
+                      ((srv/h1head-chunked hd) (tls-write-err-and-close c1 411 is-head))
+                      ((fx> cl max-body) (tls-write-err-and-close c1 413 is-head))
                       (t
                        (let* ((need-total (sat-add-ns bstart cl))
                               (c1b (if (and (srv/h1head-expect-100 hd) (fx> cl 0) (fx< (len raw) need-total))
@@ -413,12 +416,11 @@
                              (if (null c2)
                                nil
                                (match (cdr br)
-                                 ((res/Err st) (tls-write-err-and-close c2 st))
+                                 ((res/Err st) (tls-write-err-and-close c2 st is-head))
                                  ((res/Ok full)
                                    (let* ((body-s (if (fx= cl 0) "" (sub full bstart need-total)))
                                           (leftover (if (fx> (len full) need-total) (sub full need-total (len full)) ""))
                                           (meth (srv/h1head-method hd))
-                                          (is-head (equal meth "HEAD"))
                                           (ka (and (srv/h1head-keep-alive hd) (fx< (fx+ handled 1) max-ka)))
                                           (req (wt/make-webreq (wt/ProtoH1) meth (srv/h1head-path hd)
                                                  (srv/h1head-raw-query hd) (srv/h1head-authority hd) (srv/h1head-headers hd)
@@ -426,13 +428,13 @@
                                                  peer-addr (tls/acr-tls-peer-cert c2) 0 ""))
                                           (resp (funcall handler req (tls-req-env wall-off-s))))
                                      (match (wt/webresp-body resp)
-                                       ((wt/RespAssetId _) (tls-write-err-and-close c2 501))
+                                       ((wt/RespAssetId _) (tls-write-err-and-close c2 501 is-head))
                                        (_
                                          ;; Handler-emitted 1xx/out-of-range statuses would desync H1 framing: fail closed 500.
                                          (match (if (wt/resp-status-final-p (wt/webresp-status resp))
                                                   (srv/web-serialize-h1-response resp is-head ka)
                                                   (res/Err "invalid final status"))
-                                           ((res/Err _) (tls-write-err-and-close c2 500))
+                                           ((res/Err _) (tls-write-err-and-close c2 500 is-head))
                                            ((res/Ok wire)
                                              (let ((c3 (tls/acr-tls-write c2 (with-early-hints hd resp wire))))
                                                (cond

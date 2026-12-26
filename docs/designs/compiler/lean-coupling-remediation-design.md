@@ -1946,8 +1946,7 @@ Wave 8 pins cover selected web scenarios, not all earlier models. Require separa
     next step, like every name that begins with a colon.
   - When the server itself answers HEAD with an error (a bad target, two cookies over HTTP/2, a status that is not
     final), the answer has the status and the fields of GET and no body, as RFC 9110 section 9.3.2 asks. A request
-    without a readable method gets a body, and the connection ends. `web/server/head_error_test.aln` checks both. HTTP/1.1
-    over TLS (`lib/web/tls_split.aln`) still sends the text.
+    without a readable method gets a body, and the connection ends. `web/server/head_error_test.aln` checks both.
 - References: `verify-wave75`, `verify-domains`; `docs/internals/web-internals.md:52`; `docs/cli-and-tooling.md:728`.
 
 ### Web Waves 7 and 8
