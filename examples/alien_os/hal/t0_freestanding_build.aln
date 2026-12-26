@@ -8,7 +8,8 @@
 ;;;   - Strict positive allowlist over every FUNC symbol in .symtab + expanded denylist
 ;;;   - 100% MIR verified (--strict-unpriv for unpriv leaves; --allow-priv-isa for D4a priv leaves)
 ;;;   - Byte-for-byte SHA-256 provenance from linked .text back to --emit-symmap manifests.
-;;; Usage: examples/alien_os/hal/t0_freestanding_build.aln [--json] [--out-dir DIR] [--require-a64] [--require-tools]
+;;; Usage: examples/alien_os/hal/t0_freestanding_build.aln [--json] [--out-dir DIR] [--objdump-a64 PATH] [--require-a64] [--require-tools]
+;;;        (pass --objdump-a64 "" to explicitly disable the AArch64 objdump probe)
 ;;;        examples/alien_os/hal/t0_freestanding_build.aln --audit-elf ELF --arch x64|a64
 
 (import str :as s)
@@ -924,6 +925,50 @@
                   "elf_sha256" (file-sha256 elf-path))))
         (vec (fx= (len err) 0) err m)))))
 
+;; Validate every leaf entry in a symmap JSON leaves vector against bin-sz, returning "" if valid or an error.
+(def- validate-symmap-leaves-loop ((vs vec) (i i64) (n i64) (bin-sz i64)) -> str
+  (if (fx>= i n)
+    ""
+    (let ((lf (at vs i)))
+      (cond
+        ((not (mapp lf)) (cat "leaves[" (str i) "] is not an object"))
+        ((not (and (has lf "symbol") (stringp (get lf "symbol")) (fx> (len (get lf "symbol")) 0)))
+         (cat "leaves[" (str i) "].symbol invalid"))
+        ((not (and (has lf "offset") (fixnump (get lf "offset")) (fx>= (get lf "offset") 0)))
+         (cat "leaves[" (str i) "].offset invalid"))
+        ((not (and (has lf "size") (fixnump (get lf "size")) (fx>= (get lf "size") 0)))
+         (cat "leaves[" (str i) "].size invalid"))
+        ((or (fx> (get lf "offset") bin-sz) (fx> (get lf "size") (fx- bin-sz (get lf "offset"))))
+         (cat "leaves[" (str i) "] range exceeds binary extent (" (str bin-sz) " B)"))
+        (t (validate-symmap-leaves-loop vs (fx+ i 1) n bin-sz))))))
+
+;; Decode and validate a symmap JSON file against bin-path extent into (vec ok err-msg code-size code-sha256 leaves-list).
+(def- parse-symmap-json ((path str) (bin-path str)) -> (vec any) !fs-ro
+  (let ((bin-sz (len (read-file bin-path)))
+        (dec (sj/decode (read-file path))))
+    (cond
+      ((fx<= bin-sz 0)
+       (vec nil (cat "compiled binary is empty (" bin-path ")") 0 "" nil))
+      ((or (not (eq (car dec) 'ok)) (not (mapp (cdr dec))))
+       (vec nil (cat "malformed symmap JSON (" path "): " (str (cdr dec))) 0 "" nil))
+      (t
+       (let* ((m (cdr dec))
+              (sz (if (has m "code_size") (get m "code_size") nil))
+              (sha (if (has m "code_sha256") (get m "code_sha256") nil))
+              (lvs (if (has m "leaves") (get m "leaves") nil)))
+         (cond
+           ((not (and (fixnump sz) (fx= sz bin-sz)))
+            (vec nil (cat "malformed symmap JSON (" path "): code_size mismatch with binary (" (str bin-sz) " B)") 0 "" nil))
+           ((not (and (stringp sha) (fx> (len sha) 0)))
+            (vec nil (cat "malformed symmap JSON (" path "): invalid code_sha256") 0 "" nil))
+           ((not (vecp lvs))
+            (vec nil (cat "malformed symmap JSON (" path "): invalid leaves array") 0 "" nil))
+           (t
+            (let ((lerr (validate-symmap-leaves-loop lvs 0 (len lvs) bin-sz)))
+              (if (fx> (len lerr) 0)
+                (vec nil (cat "malformed symmap JSON (" path "): " lerr) 0 "" nil)
+                (vec t "" bin-sz sha (v2l lvs)))))))))))
+
 ;; Build, verify, link, and audit one freestanding T0 target (x86-64-none or aarch64-none).
 (def- build-one-target ((tools (map str str)) (work str) (out-dir str)
                         (tgt str) (arch str) (unpriv-src str) (priv-src str))
@@ -951,66 +996,84 @@
         (let ((pr (compile-and-verify-blob (get tools "alien") (get tools "irv") tgt p-aln p-bin p-sym p-mir t)))
           (if (not (at pr 0))
             (vec nil (at pr 1) (map))
-            (let* ((uj (cdr (sj/decode (read-file u-sym))))
-                   (pj (cdr (sj/decode (read-file p-sym))))
-                   (u-sz (map-get-or uj "code_size" 0))
-                   (u-sha (map-get-or uj "code_sha256" ""))
-                   (u-lvs (v2l (map-get-or uj "leaves" (vec))))
-                   (p-sz (map-get-or pj "code_size" 0))
-                   (p-sha (map-get-or pj "code_sha256" ""))
-                   (p-lvs (v2l (map-get-or pj "leaves" (vec))))
-                   (allow0 (symmap-name-set-loop u-lvs (map)))
-                   (allow1 (symmap-name-set-loop p-lvs allow0))
-                   (allow (put (put allow1 "_start" t) "rt_prim_oob" t))
-                   (asm-res (gen-t0-asm arch u-bin u-lvs p-bin p-lvs))
-                   (ctgt (if (equal arch "x64") "x86_64-none-elf" "aarch64-none-elf")))
-              (if (fx= (len (car asm-res)) 0)
-                (vec nil (cat "duplicate leaf symbol between unpriv and priv blobs (" tgt ")") (map))
-                (progn
-                  (write-file asm-p (car asm-res))
-                  (let ((ar (sh/exec-timeout 30 nil (list (get tools "clang") (cat "--target=" ctgt)
-                                                          "-c" asm-p "-o" obj-p) "")))
-                    (if (not (fx= (at ar 0) 0))
-                      (vec nil (cat "clang assemble failed (" tgt "): " (at ar 2)) (map))
-                      (let ((lr (sh/exec-timeout 30 nil (list (get tools "lld") "--no-undefined" "--gc-sections"
-                                                              "--build-id=none" "-z" "max-page-size=4096"
-                                                              "-T" ld-p "-o" elf-p obj-p) "")))
-                        (if (not (fx= (at lr 0) 0))
-                          (vec nil (cat "ld.lld link failed (" tgt "): " (at lr 2)) (map))
-                          (let ((au (audit-t0-elf (get tools "readelf") (get tools "nm")
-                                                  (if (equal arch "a64") (get tools "objdump-a64") (get tools "objdump"))
-                                                  elf-p arch t u-sz u-sha p-sz p-sha allow)))
-                            (if (not (at au 0))
-                              (vec nil (cat "ELF audit failed (" tgt "): " (at au 1)) (map))
-                              (let ((m (put (put (at au 2)
-                                         "mir_unpriv_fns" (at ur 2))
-                                         "mir_priv_fns" (at pr 2))))
-                                (if (fx> (len out-dir) 0)
-                                  (progn
-                                    (write-file (cat out-dir "/t0_unpriv_" arch ".bin") (read-file u-bin))
-                                    (write-file (cat out-dir "/t0_unpriv_" arch ".symmap.json") (read-file u-sym))
-                                    (write-file (cat out-dir "/t0_priv_" arch ".bin") (read-file p-bin))
-                                    (write-file (cat out-dir "/t0_priv_" arch ".symmap.json") (read-file p-sym))
-                                    (vec t "" m))
-                                  (vec t "" m))))))))))))))))))
+            (let* ((up (parse-symmap-json u-sym u-bin))
+                   (pp (parse-symmap-json p-sym p-bin)))
+              (cond
+                ((not (at up 0)) (vec nil (at up 1) (map)))
+                ((not (at pp 0)) (vec nil (at pp 1) (map)))
+                (t
+                 (let* ((u-sz (at up 2))
+                        (u-sha (at up 3))
+                        (u-lvs (at up 4))
+                        (p-sz (at pp 2))
+                        (p-sha (at pp 3))
+                        (p-lvs (at pp 4))
+                        (allow0 (symmap-name-set-loop u-lvs (map)))
+                        (allow1 (symmap-name-set-loop p-lvs allow0))
+                        (allow (put (put allow1 "_start" t) "rt_prim_oob" t))
+                        (asm-res (gen-t0-asm arch u-bin u-lvs p-bin p-lvs))
+                        (ctgt (if (equal arch "x64") "x86_64-none-elf" "aarch64-none-elf")))
+                   (if (fx= (len (car asm-res)) 0)
+                     (vec nil (cat "duplicate leaf symbol between unpriv and priv blobs (" tgt ")") (map))
+                     (progn
+                       (write-file asm-p (car asm-res))
+                       (let ((ar (sh/exec-timeout 30 nil (list (get tools "clang") (cat "--target=" ctgt)
+                                                               "-c" asm-p "-o" obj-p) "")))
+                         (if (not (fx= (at ar 0) 0))
+                           (vec nil (cat "clang assemble failed (" tgt "): " (at ar 2)) (map))
+                           (let ((lr (sh/exec-timeout 30 nil (list (get tools "lld") "--no-undefined" "--gc-sections"
+                                                                   "--build-id=none" "-z" "max-page-size=4096"
+                                                                   "-T" ld-p "-o" elf-p obj-p) "")))
+                             (if (not (fx= (at lr 0) 0))
+                               (vec nil (cat "ld.lld link failed (" tgt "): " (at lr 2)) (map))
+                               (let ((au (audit-t0-elf (get tools "readelf") (get tools "nm")
+                                                       (if (equal arch "a64") (get tools "objdump-a64") (get tools "objdump"))
+                                                       elf-p arch t u-sz u-sha p-sz p-sha allow)))
+                                 (if (not (at au 0))
+                                   (vec nil (cat "ELF audit failed (" tgt "): " (at au 1)) (map))
+                                   (let ((m (put (put (at au 2)
+                                              "mir_unpriv_fns" (at ur 2))
+                                              "mir_priv_fns" (at pr 2))))
+                                     (if (fx> (len out-dir) 0)
+                                       (progn
+                                         (write-file (cat out-dir "/t0_unpriv_" arch ".bin") (read-file u-bin))
+                                         (write-file (cat out-dir "/t0_unpriv_" arch ".symmap.json") (read-file u-sym))
+                                         (write-file (cat out-dir "/t0_priv_" arch ".bin") (read-file p-bin))
+                                         (write-file (cat out-dir "/t0_priv_" arch ".symmap.json") (read-file p-sym))
+                                         (vec t "" m))
+                                       (vec t "" m)))))))))))))))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 7. CLI Parsing & Entrypoint
 ;; ---------------------------------------------------------------------------
 
-;; Parse CLI arguments into an options map.
+;; Return true iff args has a following value token that does not start with "-".
+(def- has-opt-val-p ((rest (list str))) -> bool
+  (and (pairp rest) (not (s/starts-with (car rest) "-"))))
+
+;; Parse CLI arguments into an options map, recording "arg-err" on missing or flag-swallowing values.
 (def- parse-args-loop ((args (list str)) (m (map str any))) -> (map str any)
   (cond
     ((null args) m)
     ((equal (car args) "--json") (parse-args-loop (cdr args) (put m "json" t)))
     ((equal (car args) "--require-a64") (parse-args-loop (cdr args) (put m "req-a64" t)))
     ((equal (car args) "--require-tools") (parse-args-loop (cdr args) (put m "req-tools" t)))
-    ((and (equal (car args) "--out-dir") (pairp (cdr args)))
-     (parse-args-loop (cdr (cdr args)) (put m "out-dir" (car (cdr args)))))
-    ((and (equal (car args) "--audit-elf") (pairp (cdr args)))
-     (parse-args-loop (cdr (cdr args)) (put m "audit-elf" (car (cdr args)))))
-    ((and (equal (car args) "--arch") (pairp (cdr args)))
-     (parse-args-loop (cdr (cdr args)) (put m "arch" (car (cdr args)))))
+    ((equal (car args) "--out-dir")
+     (if (has-opt-val-p (cdr args))
+       (parse-args-loop (cdr (cdr args)) (put m "out-dir" (car (cdr args))))
+       (put m "arg-err" "--out-dir requires a directory argument")))
+    ((equal (car args) "--objdump-a64")
+     (if (has-opt-val-p (cdr args))
+       (parse-args-loop (cdr (cdr args)) (put m "objdump-a64" (car (cdr args))))
+       (put m "arg-err" "--objdump-a64 requires a path argument (use \"\" to disable)")))
+    ((equal (car args) "--audit-elf")
+     (if (has-opt-val-p (cdr args))
+       (parse-args-loop (cdr (cdr args)) (put m "audit-elf" (car (cdr args))))
+       (put m "arg-err" "--audit-elf requires an ELF path argument")))
+    ((equal (car args) "--arch")
+     (if (has-opt-val-p (cdr args))
+       (parse-args-loop (cdr (cdr args)) (put m "arch" (car (cdr args))))
+       (put m "arg-err" "--arch requires x64 or a64")))
     (t (parse-args-loop (cdr args) m))))
 
 ;; Format one target metrics map as a compact JSON object.
@@ -1077,30 +1140,43 @@
                   "readelf" (find-tool "readelf"))
                   "nm" (find-tool "nm"))
                   "objdump" (find-tool "objdump"))
-                  "objdump-a64" (find-a64-objdump)))
+                  "objdump-a64" (if (has opts "objdump-a64") (get opts "objdump-a64") (find-a64-objdump))))
+         (arg-err (map-get-or opts "arg-err" ""))
          (audit-p (map-get-or opts "audit-elf" ""))
+         (as-json (map-get-or opts "json" nil))
          (req-a64 (map-get-or opts "req-a64" nil))
          (req-tools (or req-a64 (map-get-or opts "req-tools" nil)))
          (miss-core (first-missing-tool tools (list "alien" "irv")))
          (miss-opt (first-missing-tool tools (list "clang" "lld" "readelf" "nm" "objdump"))))
     (cond
+      ((fx> (len arg-err) 0)
+       (progn (print-err (cat "[FAIL] invalid CLI arguments: " arg-err)) 1))
       ((fx> (len audit-p) 0)
-       (let* ((arch (map-get-or opts "arch" "x64"))
-              (od (if (equal arch "a64") (get tools "objdump-a64") (get tools "objdump")))
-              (r (audit-t0-elf (get tools "readelf") (get tools "nm") od
-                               audit-p arch nil 0 "" 0 "" (map))))
-         (if (at r 0)
-           (progn (print (cat "AUDIT-PASS " audit-p)) 0)
-           (progn (print-err (cat "AUDIT-FAIL " audit-p ": " (at r 1))) 1))))
+       (if as-json
+         (progn (print-err "[FAIL] --json is not supported with --audit-elf") 1)
+         (let* ((arch (map-get-or opts "arch" "x64"))
+                (od (if (equal arch "a64") (get tools "objdump-a64") (get tools "objdump")))
+                (r (audit-t0-elf (get tools "readelf") (get tools "nm") od
+                                 audit-p arch nil 0 "" 0 "" (map))))
+           (if (at r 0)
+             (progn (print (cat "AUDIT-PASS " audit-p)) 0)
+             (progn (print-err (cat "AUDIT-FAIL " audit-p ": " (at r 1))) 1)))))
       ((fx> (len miss-core) 0)
        (progn (print-err (cat "[FAIL] missing core Alien tool: " miss-core)) 1))
       ((fx> (len miss-opt) 0)
-       (if req-tools
-         (progn (print-err (cat "[FAIL] required host tool not found: " miss-opt)) 1)
-         (progn (print (cat "[SKIP] t0_freestanding_build: " miss-opt " not found")) 0)))
+       (cond
+         (req-tools
+          (progn (print-err (cat "[FAIL] required host tool not found: " miss-opt)) 1))
+         (as-json
+          (progn
+            (print-err (cat "[SKIP] t0_freestanding_build: " miss-opt " not found"))
+            (print (cat "{\"schema\": \"alien-os-hal-freestanding-t0-v1\", \"skipped\": true, \"missing_tool\": \""
+                        miss-opt "\", \"x86_64_none\": null, \"aarch64_none\": null}"))
+            0))
+         (t
+          (progn (print (cat "[SKIP] t0_freestanding_build: " miss-opt " not found")) 0))))
       (t
        (let* ((out-dir (map-get-or opts "out-dir" ""))
-              (as-json (map-get-or opts "json" nil))
               (has-a64-od (objdump-supports-a64-p (get tools "objdump-a64")))
               (unpriv-src (cat (forms-to-src (hl/hal-leaf-mmio-src)) "\n"
                                (read-file "examples/alien_os/hal/t0_freestanding_leaves.aln")))
@@ -1118,7 +1194,9 @@
                  (cond
                    ((and (not has-a64-od) (not req-tools))
                     (progn
-                      (print "[SKIP] aarch64-none: aarch64-capable objdump not found")
+                      (if as-json
+                        (print-err "[SKIP] aarch64-none: aarch64-capable objdump not found")
+                        (print "[SKIP] aarch64-none: aarch64-capable objdump not found"))
                       (emit-report as-json (at rx 2) (map) nil)))
                    ((not has-a64-od)
                     (progn (print-err "[FAIL] aarch64-none: aarch64-capable objdump not found") 1))

@@ -1296,16 +1296,50 @@
 ;; Return the maximum of two i64 values.
 (def- max-i64 ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
 
+;; Return true iff m is a map containing all required non-negative fixnum fields in ks.
+(def- valid-nonneg-fields-loop ((m (map str any)) (ks (list str))) -> bool
+  (cond
+    ((null ks) t)
+    ((and (has m (car ks)) (fixnump (get m (car ks))) (fx>= (get m (car ks)) 0))
+     (valid-nonneg-fields-loop m (cdr ks)))
+    (t nil)))
+
+;; Return true iff m is a valid freestanding T0 target metrics map with bounded footprints and zero audit violations.
+(def- valid-t0-target-map-p ((m any)) -> bool
+  (and (mapp m)
+       (valid-nonneg-fields-loop m
+         (list "text_bytes" "rodata_bytes" "data_bytes" "bss_bytes"
+               "static_stack_bytes" "undef_symbols" "forbidden_symbols" "outside_allowlist"))
+       (fx<= (get m "text_bytes") 24576)
+       (fx<= (get m "rodata_bytes") 8192)
+       (fx<= (get m "data_bytes") 8192)
+       (fx<= (get m "bss_bytes") 8192)
+       (fx<= (get m "static_stack_bytes") 4096)
+       (fx= (get m "undef_symbols") 0)
+       (fx= (get m "forbidden_symbols") 0)
+       (fx= (get m "outside_allowlist") 0)))
+
 ;; Build and audit the bare-metal freestanding T0 ELF64 images via t0_freestanding_build.aln --json.
 (def- measure-t0-freestanding () -> (map str any) (!fs !exec)
   (let ((r (sh/exec-cmd (list "./build/alien-run" "--lib-dir" "lib"
-                              "examples/alien_os/hal/t0_freestanding_build.aln" "--json") "")))
+                              "examples/alien_os/hal/t0_freestanding_build.aln"
+                              "--json" "--require-a64") "")))
     (if (not (fx= (at r 0) 0))
-      (error (cat "t0_freestanding_build.aln --json failed: " (at r 1) " " (at r 2)))
+      (error (cat "t0_freestanding_build.aln --json --require-a64 failed: " (at r 1) " " (at r 2)))
       (let ((pr (json/parse (s/trim (at r 1)))))
-        (if (not (and (car pr) (mapp (cdr pr)) (has (cdr pr) "x86_64_none")))
-          (error "t0_freestanding_build.aln returned invalid JSON")
-          (cdr pr))))))
+        (cond
+          ((not (and (car pr) (mapp (cdr pr))))
+           (error "t0_freestanding_build.aln returned invalid JSON"))
+          ((and (has (cdr pr) "skipped") (json/json-true-p (get (cdr pr) "skipped")))
+           (error (cat "t0_freestanding_build.aln skipped (missing tool: "
+                       (str (if (has (cdr pr) "missing_tool") (get (cdr pr) "missing_tool") "unknown")) ")")))
+          ((not (and (has (cdr pr) "schema")
+                     (equal (get (cdr pr) "schema") "alien-os-hal-freestanding-t0-v1")))
+           (error "t0_freestanding_build.aln JSON missing or mismatched v1 schema"))
+          ((not (and (has (cdr pr) "x86_64_none") (valid-t0-target-map-p (get (cdr pr) "x86_64_none"))
+                     (has (cdr pr) "aarch64_none") (valid-t0-target-map-p (get (cdr pr) "aarch64_none"))))
+           (error "t0_freestanding_build.aln JSON missing or malformed x86_64_none/aarch64_none metrics"))
+          (t (cdr pr)))))))
 
 ;; Combine freestanding bare-metal T0 measurements with hosted probe metrics from build_hal.aln.
 (def- build-t0-footprint ((t0-hosted (map str any)) (fs (map str any))) -> (map str any)

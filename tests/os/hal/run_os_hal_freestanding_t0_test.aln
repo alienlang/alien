@@ -457,32 +457,70 @@
         (strbuf-push-str! sb (cat ".globl " nm "\n.type " nm ", @function\n"
                                   ".set " nm ", t0_blob + " (str off) "\n.size " nm ", " (str sz) "\n"))))))
 
+;; Validate every leaf entry in a symmap JSON leaves vector against bin-sz, returning "" if valid or an error.
+(def- validate-symmap-leaves-loop ((vs vec) (i i64) (n i64) (bin-sz i64)) -> str
+  (if (fx>= i n)
+    ""
+    (let ((lf (at vs i)))
+      (cond
+        ((not (mapp lf)) (cat "leaves[" (str i) "] is not an object"))
+        ((not (and (has lf "symbol") (stringp (get lf "symbol")) (fx> (len (get lf "symbol")) 0)))
+         (cat "leaves[" (str i) "].symbol invalid"))
+        ((not (and (has lf "offset") (fixnump (get lf "offset")) (fx>= (get lf "offset") 0)))
+         (cat "leaves[" (str i) "].offset invalid"))
+        ((not (and (has lf "size") (fixnump (get lf "size")) (fx>= (get lf "size") 0)))
+         (cat "leaves[" (str i) "].size invalid"))
+        ((or (fx> (get lf "offset") bin-sz) (fx> (get lf "size") (fx- bin-sz (get lf "offset"))))
+         (cat "leaves[" (str i) "] range exceeds binary extent (" (str bin-sz) " B)"))
+        (t (validate-symmap-leaves-loop vs (fx+ i 1) n bin-sz))))))
+
+;; Decode and validate a symmap JSON file against bin-path extent into (vec ok err-msg leaves-list).
+(def- parse-symmap-leaves ((path str) (bin-path str)) -> (vec any) !fs-ro
+  (let ((bin-sz (len (read-file bin-path)))
+        (sdec (sj/decode (read-file path))))
+    (cond
+      ((fx<= bin-sz 0)
+       (vec nil (cat "compiled binary is empty (" bin-path ")") nil))
+      ((or (not (eq (car sdec) 'ok)) (not (mapp (cdr sdec))))
+       (vec nil (cat "malformed symmap JSON (" path "): " (str (cdr sdec))) nil))
+      (t
+       (let* ((sj (cdr sdec))
+              (lvs (if (has sj "leaves") (get sj "leaves") nil)))
+         (if (not (vecp lvs))
+           (vec nil (cat "malformed symmap JSON (" path "): invalid leaves array") nil)
+           (let ((lerr (validate-symmap-leaves-loop lvs 0 (len lvs) bin-sz)))
+             (if (fx> (len lerr) 0)
+               (vec nil (cat "malformed symmap JSON (" path "): " lerr) nil)
+               (vec t "" (v2l lvs))))))))))
+
 ;; Compile and run the freestanding C parity runner for arch ("x64" or "a64").
 (def- run-parity-arch ((clang str) (lld str) (qemu str) (work str) (arch str)) -> bool (!io !fs !exec)
   (let* ((bin-p (cat work "/t0_unpriv_" arch ".bin"))
          (sym-p (cat work "/t0_unpriv_" arch ".symmap.json"))
-         (sj (cdr (sj/decode (read-file sym-p))))
-         (leaves (v2l (map-get-or sj "leaves" (vec))))
-         (asm-p (cat work "/t0_wrap_" arch ".S"))
-         (asm-o (cat work "/t0_wrap_" arch ".o"))
-         (c-o (cat work "/t0_runner_" arch ".o"))
-         (elf-p (cat work "/t0_runner_" arch ".elf"))
-         (ctgt (if (equal arch "x64") "x86_64-none-elf" "aarch64-none-elf")))
-    (write-file asm-p
-      (cat ".section .text,\"ax\",@progbits\n.p2align 4\nt0_blob:\n  .incbin \"" bin-p "\"\n"
-           (emit-bin-asm-loop leaves (strbuf-new 2048))))
-    (let* ((r1 (sh/exec-timeout 30 nil (list clang (cat "--target=" ctgt) "-c" asm-p "-o" asm-o) ""))
-           (r2 (sh/exec-timeout 30 nil (list clang (cat "--target=" ctgt) "-ffreestanding" "-fno-builtin"
-                                             "-fno-stack-protector" "-mgeneral-regs-only" "-O2" "-I" work
-                                             "-c" (cat work "/t0_runner.c") "-o" c-o) ""))
-           (r3 (sh/exec-timeout 30 nil (list lld "-static" "--no-undefined" "-o" elf-p c-o asm-o) "")))
-      (if (or (not (fx= (at r1 0) 0)) (not (fx= (at r2 0) 0)) (not (fx= (at r3 0) 0)))
-        (progn (print-err (cat "[FAIL] runner build (" arch "): " (at r1 2) (at r2 2) (at r3 2))) nil)
-        (let* ((cmd (if (equal arch "x64") (list elf-p) (list qemu elf-p)))
-               (rr (sh/exec-timeout 30 nil cmd "")))
-          (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) "T0_PARITY_PASS"))
-            (progn (print (cat "[PASS] T0 live execution + 15-root os_dev_access parity (" arch ")")) t)
-            (progn (print-err (cat "[FAIL] T0 runner (" arch ") rc=" (str (at rr 0)) " out=" (at rr 1) " err=" (at rr 2))) nil)))))))
+         (lp (parse-symmap-leaves sym-p bin-p)))
+    (if (not (at lp 0))
+      (progn (print-err (cat "[FAIL] " (at lp 1))) nil)
+      (let* ((leaves (at lp 2))
+             (asm-p (cat work "/t0_wrap_" arch ".S"))
+             (asm-o (cat work "/t0_wrap_" arch ".o"))
+             (c-o (cat work "/t0_runner_" arch ".o"))
+             (elf-p (cat work "/t0_runner_" arch ".elf"))
+             (ctgt (if (equal arch "x64") "x86_64-none-elf" "aarch64-none-elf")))
+        (write-file asm-p
+          (cat ".section .text,\"ax\",@progbits\n.p2align 4\nt0_blob:\n  .incbin \"" bin-p "\"\n"
+               (emit-bin-asm-loop leaves (strbuf-new 2048))))
+        (let* ((r1 (sh/exec-timeout 30 nil (list clang (cat "--target=" ctgt) "-c" asm-p "-o" asm-o) ""))
+               (r2 (sh/exec-timeout 30 nil (list clang (cat "--target=" ctgt) "-ffreestanding" "-fno-builtin"
+                                                 "-fno-stack-protector" "-mgeneral-regs-only" "-O2" "-I" work
+                                                 "-c" (cat work "/t0_runner.c") "-o" c-o) ""))
+               (r3 (sh/exec-timeout 30 nil (list lld "-static" "--no-undefined" "-o" elf-p c-o asm-o) "")))
+          (if (or (not (fx= (at r1 0) 0)) (not (fx= (at r2 0) 0)) (not (fx= (at r3 0) 0)))
+            (progn (print-err (cat "[FAIL] runner build (" arch "): " (at r1 2) (at r2 2) (at r3 2))) nil)
+            (let* ((cmd (if (equal arch "x64") (list elf-p) (list qemu elf-p)))
+                   (rr (sh/exec-timeout 30 nil cmd "")))
+              (if (and (fx= (at rr 0) 0) (s/contains (at rr 1) "T0_PARITY_PASS"))
+                (progn (print (cat "[PASS] T0 live execution + 15-root os_dev_access parity (" arch ")")) t)
+                (progn (print-err (cat "[FAIL] T0 runner (" arch ") rc=" (str (at rr 0)) " out=" (at rr 1) " err=" (at rr 2))) nil)))))))))
 
 ;; ---------------------------------------------------------------------------
 ;; 4. Negative Self-Tests (NEG-1..NEG-4)
@@ -732,24 +770,135 @@
 ;; 5. Main Entrypoint
 ;; ---------------------------------------------------------------------------
 
-;; Validate parsed build JSON metrics for one target object.
+;; Extract a required non-negative fixnum field from a JSON metrics map, returning -1 if missing or invalid.
+(def- json-req-nonneg-int ((m (map str any)) (k str)) -> i64
+  (if (not (has m k))
+    -1
+    (let ((v (get m k)))
+      (if (and (fixnump v) (fx>= v 0)) v -1))))
+
+;; Validate parsed build JSON metrics for one target object (strict type, presence, and budget checks).
+(def- validate-target-metrics ((m (map str any))) -> bool
+  (if (not (mapp m))
+    nil
+    (let* ((tb (json-req-nonneg-int m "text_bytes"))
+           (ro (json-req-nonneg-int m "rodata_bytes"))
+           (da (json-req-nonneg-int m "data_bytes"))
+           (bs (json-req-nonneg-int m "bss_bytes"))
+           (sb (json-req-nonneg-int m "static_stack_bytes"))
+           (lc (json-req-nonneg-int m "leaf_count"))
+           (un (json-req-nonneg-int m "undef_symbols"))
+           (fb (json-req-nonneg-int m "forbidden_symbols"))
+           (oa (json-req-nonneg-int m "outside_allowlist")))
+      (and (fx> tb 2000) (fx<= tb 24576)
+           (fx>= ro 0) (fx<= ro 8192)
+           (fx>= da 0) (fx<= da 8192)
+           (fx>= bs 0) (fx<= bs 8192)
+           (fx<= (fx+ ro (fx+ da bs)) 8192)
+           (fx>= sb 0) (fx<= sb 4096)
+           (fx>= lc 60) (fx= un 0) (fx= fb 0) (fx= oa 0)))))
+
+;; Validate parsed build JSON metrics for one target object and log PASS/FAIL.
 (def- check-target-json ((m (map str any)) (label str)) -> bool !io
-  (let* ((tb (map-get-or m "text_bytes" 999999))
-         (db (fx+ (map-get-or m "rodata_bytes" 999999)
-                  (fx+ (map-get-or m "data_bytes" 0) (map-get-or m "bss_bytes" 0))))
-         (sb (map-get-or m "static_stack_bytes" 999999))
-         (lc (map-get-or m "leaf_count" 0))
-         (un (map-get-or m "undef_symbols" 1))
-         (fb (map-get-or m "forbidden_symbols" 1))
-         (oa (map-get-or m "outside_allowlist" 1))
-         (ok (and (fx> tb 2000) (fx<= tb 24576) (fx<= db 8192) (fx<= sb 4096)
-                  (fx>= lc 60) (fx= un 0) (fx= fb 0) (fx= oa 0))))
+  (if (validate-target-metrics m)
+    (let ((tb (get m "text_bytes"))
+          (db (fx+ (get m "rodata_bytes") (fx+ (get m "data_bytes") (get m "bss_bytes"))))
+          (sb (get m "static_stack_bytes"))
+          (lc (get m "leaf_count")))
+      (print (cat "[PASS] " label ": .text=" (str tb) " B, .rodata+.data+.bss=" (str db)
+                  " B, stack=" (str sb) " B, leaves=" (str lc) ", undef=0, forbidden=0, outside=0"))
+      t)
+    (progn (print-err (cat "[FAIL] " label " metrics invalid or out of T0 budget")) nil)))
+
+;; Decode and validate the JSON report emitted by t0_freestanding_build.aln --json.
+;; Returns (vec ok err-msg x64-map a64-map-or-nil has-a64).
+(def- parse-build-report ((raw str)) -> (vec any)
+  (let ((dec (sj/decode raw)))
+    (if (or (not (eq (car dec) 'ok)) (not (mapp (cdr dec))))
+      (vec nil (cat "invalid JSON (" (str (cdr dec)) ")") nil nil nil)
+      (let* ((j (cdr dec))
+             (sch (if (has j "schema") (get j "schema") nil))
+             (has-x (has j "x86_64_none"))
+             (has-a (has j "aarch64_none"))
+             (x64-v (if has-x (get j "x86_64_none") nil))
+             (a64-v (if has-a (get j "aarch64_none") nil)))
+        (cond
+          ((not (and (stringp sch) (equal sch "alien-os-hal-freestanding-t0-v1")))
+           (vec nil "JSON missing or mismatched v1 schema" nil nil nil))
+          ((not (and has-x (mapp x64-v)))
+           (vec nil "JSON missing x86_64_none metrics object" nil nil nil))
+          ((not has-a)
+           (vec nil "JSON missing explicit aarch64_none field" nil nil nil))
+          ((sj/sjnull-p a64-v)
+           (vec t "" x64-v nil nil))
+          ((mapp a64-v)
+           (vec t "" x64-v a64-v t))
+          (t
+           (vec nil "JSON has non-object/non-null aarch64_none field" nil nil nil)))))))
+
+;; Verify parse-build-report and validate-target-metrics fail closed on malformed/prefixed/wrong-type JSON.
+(def- check-report-parser () -> bool !io
+  (let* ((good-m "{\"text_bytes\":4096,\"rodata_bytes\":512,\"data_bytes\":0,\"bss_bytes\":0,\"static_stack_bytes\":128,\"leaf_count\":63,\"undef_symbols\":0,\"forbidden_symbols\":0,\"outside_allowlist\":0}")
+         (r-pref (parse-build-report (cat "[SKIP] aarch64-none: objdump not found\n{\"schema\":\"alien-os-hal-freestanding-t0-v1\",\"x86_64_none\":" good-m ",\"aarch64_none\":null}")))
+         (r-sch (parse-build-report (cat "{\"schema\":\"other\",\"x86_64_none\":" good-m ",\"aarch64_none\":null}")))
+         (r-missa (parse-build-report (cat "{\"schema\":\"alien-os-hal-freestanding-t0-v1\",\"x86_64_none\":" good-m "}")))
+         (r-null (parse-build-report "{\"schema\":\"alien-os-hal-freestanding-t0-v1\",\"x86_64_none\":null,\"aarch64_none\":null}"))
+         (r-bada (parse-build-report (cat "{\"schema\":\"alien-os-hal-freestanding-t0-v1\",\"x86_64_none\":" good-m ",\"aarch64_none\":42}")))
+         (r-ok (parse-build-report (cat "{\"schema\":\"alien-os-hal-freestanding-t0-v1\",\"x86_64_none\":" good-m ",\"aarch64_none\":null}")))
+         (r-str (parse-build-report "{\"schema\":\"alien-os-hal-freestanding-t0-v1\",\"x86_64_none\":{\"text_bytes\":\"4096\",\"rodata_bytes\":512,\"data_bytes\":0,\"bss_bytes\":0,\"static_stack_bytes\":128,\"leaf_count\":63,\"undef_symbols\":0,\"forbidden_symbols\":0,\"outside_allowlist\":0},\"aarch64_none\":null}"))
+         (r-missd (parse-build-report "{\"schema\":\"alien-os-hal-freestanding-t0-v1\",\"x86_64_none\":{\"text_bytes\":4096,\"rodata_bytes\":512,\"bss_bytes\":0,\"static_stack_bytes\":128,\"leaf_count\":63,\"undef_symbols\":0,\"forbidden_symbols\":0,\"outside_allowlist\":0},\"aarch64_none\":null}"))
+         (ok (and (not (at r-pref 0)) (not (at r-sch 0)) (not (at r-missa 0))
+                  (not (at r-null 0)) (not (at r-bada 0))
+                  (at r-ok 0) (not (at r-ok 4)) (validate-target-metrics (at r-ok 2))
+                  (at r-str 0) (not (validate-target-metrics (at r-str 2)))
+                  (at r-missd 0) (not (validate-target-metrics (at r-missd 2))))))
     (if ok
-      (progn
-        (print (cat "[PASS] " label ": .text=" (str tb) " B, .rodata+.data+.bss=" (str db)
-                    " B, stack=" (str sb) " B, leaves=" (str lc) ", undef=0, forbidden=0, outside=0"))
-        t)
-      (progn (print-err (cat "[FAIL] " label " metrics out of T0 budget")) nil))))
+      (progn (print "[PASS] JSON report parser fail-closed checks (prefixed/schema/null/missing/typed rejected)") t)
+      (progn (print-err "[FAIL] JSON report parser fail-closed check failed") nil))))
+
+;; End-to-end regression: verify malformed --objdump-a64 flag-swallowing fails closed (rc != 0, empty stdout),
+;; and force t0_freestanding_build.aln --json through the missing-AArch64-objdump skip path via --objdump-a64 ""
+;; asserting exit 0, one pure JSON report on stdout (aarch64_none: null), and [SKIP] on stderr.
+(def- run-json-skip-regression ((has-a64 bool) (main-stderr str)) -> bool (!io !fs !exec)
+  (let* ((bad1 (sh/exec-timeout 60 nil
+                 (list "build/alien-run" "--lib-dir" "lib"
+                       "examples/alien_os/hal/t0_freestanding_build.aln"
+                       "--json" "--objdump-a64" "--require-tools")
+                 ""))
+         (bad2 (sh/exec-timeout 60 nil
+                 (list "build/alien-run" "--lib-dir" "lib"
+                       "examples/alien_os/hal/t0_freestanding_build.aln"
+                       "--json" "--objdump-a64")
+                 ""))
+         (bad-ok (and (not (fx= (at bad1 0) 0)) (fx= (len (at bad1 1)) 0)
+                      (s/contains (at bad1 2) "--objdump-a64")
+                      (not (fx= (at bad2 0) 0)) (fx= (len (at bad2 1)) 0)
+                      (s/contains (at bad2 2) "--objdump-a64"))))
+    (cond
+      ((not bad-ok)
+       (progn
+         (print-err (cat "[FAIL] malformed --objdump-a64 not rejected: rc1=" (str (at bad1 0))
+                         " rc2=" (str (at bad2 0)) " err1=" (at bad1 2) " err2=" (at bad2 2)))
+         nil))
+      ((not has-a64)
+       (if (s/contains main-stderr "[SKIP] aarch64-none:")
+         (progn (print "[PASS] --json missing-AArch64-objdump & malformed-flag regression verified directly") t)
+         (progn (print-err (cat "[FAIL] missing-AArch64-objdump stderr lacked [SKIP]: " main-stderr)) nil)))
+      (t
+       (let* ((sr (sh/exec-timeout 180 nil
+                    (list "build/alien-run" "--lib-dir" "lib"
+                          "examples/alien_os/hal/t0_freestanding_build.aln"
+                          "--json" "--objdump-a64" "")
+                    ""))
+              (spr (if (fx= (at sr 0) 0) (parse-build-report (at sr 1)) (vec nil "nonzero exit" nil nil nil))))
+         (if (and (fx= (at sr 0) 0) (at spr 0) (not (at spr 4))
+                  (validate-target-metrics (at spr 2))
+                  (s/contains (at sr 2) "[SKIP] aarch64-none:"))
+           (progn (print "[PASS] --json missing-AArch64-objdump & malformed-flag regression (rc=0, pure stdout JSON, aarch64_none=null, stderr [SKIP])") t)
+           (progn
+             (print-err (cat "[FAIL] --json missing-AArch64-objdump regression rc=" (str (at sr 0))
+                             " parse=" (at spr 1) " stdout=" (at sr 1) " stderr=" (at sr 2)))
+             nil)))))))
 
 ;; Execute the complete freestanding T0 HAL verification and differential parity suite.
 (def xa-cli-main () -> i64 (!io !fs !exec !try)
@@ -774,7 +923,8 @@
         (progn (print (cat "[SKIP] run_os_hal_freestanding_t0_test: " miss " not found")) 0))
       (sh/with-temp-dir "t0-hal-test-"
         (lambda ((work str)) -> i64
-          (let* ((bargv0 (list "build/alien-run" "--lib-dir" "lib"
+          (let* ((ok0 (check-report-parser))
+                 (bargv0 (list "build/alien-run" "--lib-dir" "lib"
                                "examples/alien_os/hal/t0_freestanding_build.aln"
                                "--json" "--out-dir" work))
                  (bargv (cond (req-a64 (append bargv0 (list "--require-a64")))
@@ -782,38 +932,58 @@
                               (t bargv0)))
                  (br (sh/exec-timeout 180 nil bargv "")))
             (if (not (fx= (at br 0) 0))
-              (progn (print-err (cat "[FAIL] t0_freestanding_build: " (at br 1) (at br 2))) 1)
-              (let* ((dec (sj/decode (at br 1)))
-                     (j (cdr dec))
-                     (x64-m (map-get-or j "x86_64_none" (map)))
-                     (a64-v (map-get-or j "aarch64_none" nil))
-                     (has-a64 (and (not (null a64-v)) (not (sj/sjnull-p a64-v))))
-                     (ok1 (check-target-json x64-m "x86-64-none"))
-                     (ok2 (if has-a64
-                            (check-target-json a64-v "aarch64-none")
-                            (if req-a64 nil (progn (print "[SKIP] aarch64-none build: optional cross-tool missing") t)))))
-                (write-file (cat work "/t0_parity_vectors.h") (gen-parity-header))
-                (write-file (cat work "/t0_runner.c") (cat (c-runner-head) (c-runner-drivers) (c-runner-main)))
-                (let* ((ok3 (run-parity-arch clang lld "" work "x64"))
-                       (ok4 (cond
-                              ((and has-a64 (fx> (len qemu) 0))
-                               (run-parity-arch clang lld qemu work "a64"))
-                              (req-a64
-                               (progn (print-err "[FAIL] qemu-aarch64 required by --require-a64") nil))
-                              (t
-                               (progn (print "[SKIP] aarch64-none execution: qemu-aarch64 not found") t))))
-                       (n1 (run-neg1-undef clang lld work))
-                       (n2 (run-neg2-forbidden clang lld work))
-                       (n3 (run-neg3-stack clang lld work has-a64))
-                       (n4 (run-neg4-priv-mir work))
-                       (n5 (run-neg5-forbid-ext clang lld work))
-                       (n6 (run-neg6-enter clang lld work))
-                       (n7 (run-neg7-indirect clang lld work has-a64))
-                       (n8 (run-neg8-tailcall clang lld work))
-                       (n9 (run-neg9-unmodelled clang lld work has-a64))
-                       (n10 (run-neg10-redzone-condbr-spinor clang lld work has-a64))
-                       (n11 (run-neg11-rbp-and-a64-postidx clang lld work has-a64))
-                       (n12 (run-neg12-fp-anchor-and-clobber clang lld work has-a64)))
-                  (if (and ok1 ok2 ok3 ok4 n1 n2 n3 n4 n5 n6 n7 n8 n9 n10 n11 n12)
-                    (progn (print "=== T0 FREESTANDING HW-HAL SUITE: ALL CHECKS PASSED ===") 0)
-                    (progn (print-err "=== T0 FREESTANDING HW-HAL SUITE: FAILED ===") 1)))))))))))
+              (progn
+                (print-err (cat "[FAIL] t0_freestanding_build exited " (str (at br 0))
+                                ": stdout=" (at br 1) " stderr=" (at br 2)))
+                1)
+              (let ((pr (parse-build-report (at br 1))))
+                (if (not (at pr 0))
+                  (progn
+                    (print-err (cat "[FAIL] t0_freestanding_build --json: " (at pr 1)
+                                    "\nstdout: " (at br 1) "\nstderr: " (at br 2)))
+                    1)
+                  (let* ((x64-m (at pr 2))
+                         (a64-v (at pr 3))
+                         (has-a64 (at pr 4))
+                         (ok1 (check-target-json x64-m "x86-64-none"))
+                         (ok2 (if has-a64
+                                (check-target-json a64-v "aarch64-none")
+                                (if req-tools
+                                  (progn (print-err "[FAIL] aarch64-none build required by --require-tools/--require-a64") nil)
+                                  (progn (print "[SKIP] aarch64-none build: optional cross-tool missing") t)))))
+                    (if (not (and ok0 ok1 ok2))
+                      (progn (print-err "=== T0 FREESTANDING HW-HAL SUITE: FAILED ===") 1)
+                      (progn
+                        (write-file (cat work "/t0_parity_vectors.h") (gen-parity-header))
+                        (write-file (cat work "/t0_runner.c") (cat (c-runner-head) (c-runner-drivers) (c-runner-main)))
+                        (let* ((ok-reg (run-json-skip-regression has-a64 (at br 2)))
+                               (ok3 (run-parity-arch clang lld "" work "x64"))
+                               (ran-a64-exec (and has-a64 (fx> (len qemu) 0)))
+                               (ok4 (cond
+                                      (ran-a64-exec
+                                       (run-parity-arch clang lld qemu work "a64"))
+                                      (req-a64
+                                       (progn (print-err "[FAIL] qemu-aarch64 required by --require-a64") nil))
+                                      ((not has-a64)
+                                       (progn (print "[SKIP] aarch64-none execution: aarch64-none build skipped") t))
+                                      (t
+                                       (progn (print "[SKIP] aarch64-none execution: qemu-aarch64 not found") t))))
+                               (n1 (run-neg1-undef clang lld work))
+                               (n2 (run-neg2-forbidden clang lld work))
+                               (n3 (run-neg3-stack clang lld work has-a64))
+                               (n4 (run-neg4-priv-mir work))
+                               (n5 (run-neg5-forbid-ext clang lld work))
+                               (n6 (run-neg6-enter clang lld work))
+                               (n7 (run-neg7-indirect clang lld work has-a64))
+                               (n8 (run-neg8-tailcall clang lld work))
+                               (n9 (run-neg9-unmodelled clang lld work has-a64))
+                               (n10 (run-neg10-redzone-condbr-spinor clang lld work has-a64))
+                               (n11 (run-neg11-rbp-and-a64-postidx clang lld work has-a64))
+                               (n12 (run-neg12-fp-anchor-and-clobber clang lld work has-a64)))
+                          (if (and ok-reg ok3 ok4 n1 n2 n3 n4 n5 n6 n7 n8 n9 n10 n11 n12)
+                            (progn
+                              (print (if (and has-a64 ran-a64-exec)
+                                       "=== T0 FREESTANDING HW-HAL SUITE: ALL CHECKS PASSED ==="
+                                       "=== T0 FREESTANDING HW-HAL SUITE: PASSED-WITH-SKIPS ==="))
+                              0)
+                            (progn (print-err "=== T0 FREESTANDING HW-HAL SUITE: FAILED ===") 1)))))))))))))))
