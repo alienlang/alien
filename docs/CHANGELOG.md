@@ -108,6 +108,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   values. In a separate `-O1` sweep, a flat color change was about 1.5x faster at width 1024. Images narrower than 8
   pixels keep the previous loop and do not use the wide-image optimization; a fully changed image 1 pixel wide measured
   about 5% slower at `-O1`. Reports are unchanged and are now tested against a plain reference.
+- The ML serve suites and the capstone v21 work directory no longer fail when `/dev/shm` or `TMPDIR` is mounted `noexec`, although the Wave 1 capstone suite's offline children still take `TMPDIR` from `lib/sh` and fail there. The radix mock publishes stats snapshots by rename and tries for 1.4 s to write its last one at shutdown, and otherwise the previous complete snapshot stays, and `make test-ml-serve` Valgrind steps no longer wait on debuginfod.
 - **Apple Silicon Metal overlay memory:** `ml.runtime_build` now emits `metal-msl`, `vulkan-spirv` and `shaders` through
   the small shader CLI instead of compiling the full CUDA PTX emitter graph, which exhausted the compiler heap for
   arm64 macOS objects. Emitted headers stay byte-identical and compile peak RSS drops more than `60x` for that target.

@@ -15,7 +15,7 @@
 (import ml_llm_test_helpers :only (count-sub))
 
 ;; Executes argv in the repo root with env, returning stdout; fails the suite with the full output otherwise.
-(def- run-ok! ((label str) (env (list (pair str str))) (argv (list str))) -> str (!io !exec)
+(def- run-ok! ((label str) (env (list (pair str (? str)))) (argv (list str))) -> str (!io !exec)
   (let ((r (sh/exec-in-dir "." env argv "")))
     (if (fx= (at r 0) 0)
       (at r 1)
@@ -71,6 +71,8 @@
     exe))
 
 ;; Runs the suite natively and under Valgrind Memcheck (fail closed on any error or definite / indirect leak).
+;; DEBUGINFOD_URLS is cleared for Valgrind alone, because with it Valgrind waits out network timeouts
+;; for debug information this suite never needs.
 (def- run-suite! ((dir str) (exe str)) -> i64 (!io !fs !exec)
   (let* ((env (list (cons "ALIEN_H100_QUIET" "1")))
          (offs (sh/path-join dir "desc_offsets.txt"))
@@ -82,7 +84,7 @@
         (if (null vg)
           (progn (print "[SKIP] Valgrind Memcheck alien_serve_host_test: valgrind not found") 0)
           (let* ((vlog (sh/path-join dir "vg.log"))
-                 (vout (run-ok! "valgrind alien_serve_host_test" env
+                 (vout (run-ok! "valgrind alien_serve_host_test" (cons (cons "DEBUGINFOD_URLS" nil) env)
                          (list vg "--leak-check=full" "--show-leak-kinds=definite,indirect"
                                "--errors-for-leak-kinds=definite,indirect" "--error-exitcode=99" (cat "--log-file=" vlog)
                                exe (sh/path-join dir "work_vg") offs)))

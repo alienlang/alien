@@ -1149,6 +1149,14 @@
 
 ;; ---- Phase 8: Ring-3 AlienFS storage service ----
 
+;; True only when a small executable written under base actually runs. Containers often mount
+;; /dev/shm noexec, and this suite builds the virtual machine it runs in its work directory. The guest
+;; images below are data, so they stay on tmpfs either way.
+(def- exec-base-p ((base str)) -> bool !exec
+  (fx= (at (sh/exec-cmd (list "/bin/sh" "-c"
+                              "d=$(mktemp -d -- \"$1/alien_exec_probe.XXXXXX\" 2>/dev/null) || exit 1; { echo '#!/bin/sh'; echo 'exit 0'; } > \"$d/p\" 2>/dev/null && chmod 700 \"$d/p\" && \"$d/p\" 2>/dev/null; rc=$?; rm -rf -- \"$d\"; exit $rc"
+                              "_" base) "") 0) 0))
+
 ;; Scratch directory for AlienFS guest images: tmpfs when available (device tickets keep their 500 ms deadline, so a
 ;; slow host fdatasync must not masquerade as a device fault), else the suite workdir.
 (def- afs-dir ((work str)) -> str (!fs-ro !exec)
@@ -1530,7 +1538,7 @@
                (summarize (append st-pre (append st-off (run-kvm-suite user-work afs-only))) req-kvm))))
           (t
            (let* ((rt (sh/exec-timeout 10 nil
-                        (list "mktemp" "-d" (if (sh/dir-p "/dev/shm") "/dev/shm/alien-os-capstone-XXXXXX"
+                        (list "mktemp" "-d" (if (exec-base-p "/dev/shm") "/dev/shm/alien-os-capstone-XXXXXX"
                                               "/tmp/alien-os-capstone-XXXXXX"))
                         ""))
                   (work (s/trim (at rt 1))))
