@@ -6,6 +6,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- **x86-64 Adler-32 NMAX chunk caps:** Raised `rt_adler32_hw` outer-loop modulo-65521 deferral caps to provable unsigned 32-bit NMAX limits (VNNI 48 -> 86, AVX2 128 -> 173, SSSE3 128 -> 347), lifting AVX-512 VNNI throughput +15.4% at 64 KiB (+13.5% at 1 MiB) and SSSE3 +10.0% with +0 B code size.
 - **Training arena C diet:** Deleted the dead internal `at_arena_manifest.h` C wrappers. The Typed Alien-S arena leaves already own the 672-byte sublayout bundle and the engine calls them directly, while the public training header now carries the `AtConfig` and `AtArenaPlan` layout assertions itself. A focused Alien test pins every bundle field offset and the small-config plan.
 - **C test programs in Alien:** The packed-PTX codec checks and the AlienDW-GPU header checks now run as Alien host programs
   that call the headers' C inline functions directly. The header boundary still builds with the same compilers under sanitizers, with DW UBSan now nonrecovering, and
