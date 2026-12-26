@@ -663,7 +663,7 @@
               (cond
                 ((tlv-constructed f)
                  (r/Err "x509_crl: AuthorityKeyIdentifier authorityCertSerialNumber must be primitive"))
-                ((fx> (fx- ve vs) 20)
+                ((not (xext/aki-serial-width-ok? val vs ve))
                  (r/Err "x509_crl: AuthorityKeyIdentifier authorityCertSerialNumber exceeds 20 octets"))
                 (t
                  (match (decode-uint val vs ve)
