@@ -280,7 +280,68 @@
         ((r/Ok txt)
          (match (pem/pem-decode-strict-all txt) ((r/Ok got) (blocks-eq? got blks128)) ((r/Err _) nil)))))))
 
-;; Run all Wave-7S PEM regressions; raises on any failure and returns PEM_REGRESS_OK ALL_TESTS_PASSED on zero failures.
+;; Verify Wave-11 PEM hostile-input regressions: PemLimits validation in decode-one, encoder label smuggling,
+;; RFC 1421 header smuggling, nested/mismatched boundaries, and non-canonical Base64 edge cases.
+(def- wave11-hostile-ok? () -> bool
+  (let* ((valid-pem "-----BEGIN TEST-----\nQUJD\n-----END TEST-----\n")
+         (bad-lim-neg (pem/make-pemlimits 1024 -1 1024 32 nil t))
+         (bad-lim-big (pem/make-pemlimits 1024 100001 1024 32 nil t))
+         (bad-lim-lbl0 (pem/make-pemlimits 1024 4 1024 0 nil t))
+         (lim-zero-blk (pem/pemlimits-with-max-blocks (pem/pem-default-limits) 0))
+         (lim-tiny-in (pem/pemlimits-with-max-input (pem/pem-default-limits) 16))
+         (hdr-ok "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,00112233\n\nQUJD\n-----END RSA PRIVATE KEY-----\n")
+         (hdr-no-blank "-----BEGIN TEST-----\nProc-Type: 4,ENCRYPTED\nQUJD\n-----END TEST-----\n")
+         (hdr-nested-end "-----BEGIN TEST-----\nProc-Type: 4,ENCRYPTED\n-----END TEST-----\n")
+         (hdr-folded "-----BEGIN TEST-----\nProc-Type: 4,ENCRYPTED\n continued\n\nQUJD\n-----END TEST-----\n")
+         (hdr-lead-sp "-----BEGIN TEST-----\n Key: val\n\nQUJD\n-----END TEST-----\n")
+         (hdr-17 (cat "-----BEGIN TEST-----\n" (rep-str (strbuf-new 256) "K: v\n" 17) "\nQUJD\n-----END TEST-----\n"))
+         (nested-begin "-----BEGIN TEST-----\nQUJD\n-----BEGIN TEST-----\nQUJD\n-----END TEST-----\n")
+         (len-mod4-1 "-----BEGIN TEST-----\nQUJDA\n-----END TEST-----\n")
+         (noncanon-3 "-----BEGIN TEST-----\nQUJ=\n-----END TEST-----\n")
+         (bad-pad-mid "-----BEGIN TEST-----\nQU=D\n-----END TEST-----\n")
+         (lbl-129 (rep-byte (strbuf-new 129) 65 129)))
+    (and
+      ;; pem-decode-one-opts must reject invalid PemLimits (never silently clamp negative/oversized max-blocks).
+      (err-eq? (pem/pem-decode-one-opts valid-pem "TEST" bad-lim-neg) "pem: invalid PemLimits")
+      (err-eq? (pem/pem-decode-one-opts valid-pem "TEST" bad-lim-big) "pem: invalid PemLimits")
+      (err-eq? (pem/pem-decode-one-opts valid-pem "TEST" bad-lim-lbl0) "pem: invalid PemLimits")
+      (err-eq? (pem/pem-decode-one-opts valid-pem "TEST" lim-zero-blk) "pem: block count exceeds max-blocks")
+      (err-eq? (pem/pem-decode-one-opts valid-pem "TEST" lim-tiny-in) "pem: input exceeds max-input-bytes")
+      (err-eq? (pem/pem-decode-one-opts "" "TEST" (pem/pem-default-limits)) "pem: no PEM blocks found")
+      (err-eq? (pem/pem-decode-one-opts (cat valid-pem valid-pem) "TEST" (pem/pem-default-limits))
+        "pem: expected single PEM block, found multiple")
+      (err-eq? (pem/pem-decode-one-opts valid-pem "OTHER" (pem/pem-default-limits))
+        "pem: expected label OTHER, got TEST")
+      ;; Encoder label smuggling & option bounds.
+      (match (pem/pem-encode "CERT\n-----END CERT-----" "ABC") ((r/Err e) (equal e "pem: invalid PEM label")) ((r/Ok _) nil))
+      (match (pem/pem-encode "CERT\r\n" "ABC") ((r/Err e) (equal e "pem: invalid PEM label")) ((r/Ok _) nil))
+      (match (pem/pem-encode "" "ABC") ((r/Err e) (equal e "pem: invalid PEM label")) ((r/Ok _) nil))
+      (match (pem/pem-encode " CERT" "ABC") ((r/Err e) (equal e "pem: invalid PEM label")) ((r/Ok _) nil))
+      (match (pem/pem-encode "CERT " "ABC") ((r/Err e) (equal e "pem: invalid PEM label")) ((r/Ok _) nil))
+      (match (pem/pem-encode "A  B" "ABC") ((r/Err e) (equal e "pem: invalid PEM label")) ((r/Ok _) nil))
+      (match (pem/pem-encode "A--B" "ABC") ((r/Err e) (equal e "pem: invalid PEM label")) ((r/Ok _) nil))
+      (match (pem/pem-encode lbl-129 "ABC") ((r/Err e) (equal e "pem: invalid PEM label")) ((r/Ok _) nil))
+      (match (pem/pem-encode-opts "CERT" "ABC" 257) ((r/Err e) (equal e "pem: line width out of range")) ((r/Ok _) nil))
+      (match (pem/pem-encode-all (list (pem/make-pemblock "BAD\nLABEL" "ABC" nil)))
+        ((r/Err e) (equal e "pem: invalid PEM label"))
+        ((r/Ok _) nil))
+      ;; Legacy Proc-Type/DEK-Info headers: accepted in lenient mode, rejected in strict mode, smuggling rejected.
+      (match (pem/pem-decode-one hdr-ok "RSA PRIVATE KEY")
+        ((r/Ok b) (and (equal (pem/pemblock-bytes b) "ABC") (fx= (len (pem/pemblock-headers b)) 2)))
+        ((r/Err _) nil))
+      (err-eq? (pem/pem-decode-strict hdr-ok "RSA PRIVATE KEY") "pem: non-canonical Base64 line length")
+      (err-eq? (pem/pem-decode-one hdr-no-blank "TEST") "pem: malformed legacy header line")
+      (err-eq? (pem/pem-decode-one hdr-nested-end "TEST") "pem: nested boundary inside legacy headers")
+      (err-eq? (pem/pem-decode-one hdr-folded "TEST") "pem: malformed legacy header line")
+      (err-eq? (pem/pem-decode-one hdr-lead-sp "TEST") "pem: invalid legacy header name")
+      (err-eq? (pem/pem-decode-one hdr-17 "TEST") "pem: too many legacy headers")
+      ;; Nested BEGIN and Base64 length/padding/trailing-bit rejections.
+      (err-eq? (pem/pem-decode-one nested-begin "TEST") "pem: mismatched or nested boundary inside block")
+      (err-eq? (pem/pem-decode-one len-mod4-1 "TEST") "pem: invalid Base64 payload")
+      (err-eq? (pem/pem-decode-one noncanon-3 "TEST") "pem: invalid Base64 payload")
+      (err-eq? (pem/pem-decode-one bad-pad-mid "TEST") "pem: invalid Base64 payload"))))
+
+;; Run all Wave-7S + Wave-11 PEM regressions; raises on any failure and returns PEM_REGRESS_OK ALL_TESTS_PASSED on zero failures.
 (def main () -> str
   (cond
     ((not (swar-label-pairs-ok? 0 0)) (error "FAIL: swar-label-pairs-ok?"))
@@ -292,4 +353,5 @@
     ((not (exact-error-parity-ok?)) (error "FAIL: exact-error-parity-ok?"))
     ((not (adversarial-cases-ok?)) (error "FAIL: adversarial-cases-ok?"))
     ((not (wasm-64k-ok?)) (error "FAIL: wasm-64k-ok?"))
+    ((not (wave11-hostile-ok?)) (error "FAIL: wave11-hostile-ok?"))
     (t "PEM_REGRESS_OK ALL_TESTS_PASSED")))

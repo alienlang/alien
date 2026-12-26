@@ -11,6 +11,8 @@
 (import argon2 :as a2)
 (import noise :as ns)
 (import age :as age)
+(import crypto_sha3 :as s3)
+(import crypto_hash :as ch)
 
 ;; ---------------------------------------------------------------------------
 ;; Deterministic SplitMix32 / LCG PRNG and byte mutation helpers
@@ -440,13 +442,189 @@
       (check-err-has "convert-bits frombits=9 rejected" "bit width" (b32/bech32-convert-bits "a" 9 8 t))
       (check-err-has "convert-bits tobits=9 rejected" "bit width" (b32/bech32-convert-bits "a" 8 9 t)))))
 
-;; Default entry for CI across -O1/-O2/GC64K/AArch64: all crafted bombs + Wave-4/Wave-8 regressions + 8,000 mutations.
+;; Assert that thunk raises an error whose exact message equals want (caught cleanly via xa-try).
+(def- check-raises-eq ((label str) (want str) (thunk (fn () str))) -> bool (!io !try)
+  (let ((tr (xa-try thunk)))
+    (cond
+      ((eq (at tr 0) 'ok)
+       (print (cat "[FAIL] expected raise in " label))
+       nil)
+      ((equal (str (at tr 1)) want) t)
+      (t
+       (print (cat "[FAIL] wrong raise in " label ": " (str (at tr 1))))
+       nil))))
+
+;; Verify Wave-11 Argon2 PHC, raw KDF parameter bounds, non-canonical Base64, and BLAKE2b hostile regressions.
+(def- run-argon2-wave11-regressions () -> bool (!io)
+  (let* ((lim (a2/argon2-limits 64 4 4 64 4096))
+         (p-ok (a2/argon2-params 'argon2id 16 1 1 32))
+         (salt16 "0123456789abcdef")
+         (phc-ok (ok! (a2/argon2-hash-phc p-ok "secret-pw" salt16 lim)))
+         (bad-lim-neg (a2/make-argon2limits -1 -1 -1 -1 -1))
+         (s-b64 "MDEyMzQ1Njc4OWFiY2RlZg")
+         (h-b64 "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"))
+    (and
+      ;; Positive controls: verify ok + wrong password returns Ok(nil) + parse succeeds.
+      (equal (a2/argon2-verify-limits "secret-pw" phc-ok lim) (res/Ok t))
+      (equal (a2/argon2-verify-limits "wrong-pw" phc-ok lim) (res/Ok nil))
+      (res/ok-p (a2/argon2-phc-parse-limits phc-ok lim))
+      ;; PHC syntax: leading zeros, signs, trailing garbage, wrong order, duplicate/missing params, extra '$', bad version.
+      (check-err-has "phc leading zero m" "leading zero"
+        (a2/argon2-phc-parse-limits (cat "$argon2id$v=19$m=016,t=1,p=1$" s-b64 "$" h-b64) lim))
+      (check-err-has "phc zero t" "leading zero"
+        (a2/argon2-phc-parse-limits (cat "$argon2id$v=19$m=16,t=0,p=1$" s-b64 "$" h-b64) lim))
+      (check-err-has "phc zero p" "leading zero"
+        (a2/argon2-phc-parse-limits (cat "$argon2id$v=19$m=16,t=1,p=0$" s-b64 "$" h-b64) lim))
+      (check-err-has "phc plus sign m" "invalid decimal"
+        (a2/argon2-phc-parse-limits (cat "$argon2id$v=19$m=+16,t=1,p=1$" s-b64 "$" h-b64) lim))
+      (check-err-has "phc minus sign m" "invalid decimal"
+        (a2/argon2-phc-parse-limits (cat "$argon2id$v=19$m=-16,t=1,p=1$" s-b64 "$" h-b64) lim))
+      (check-err-has "phc trailing garbage m" "invalid decimal"
+        (a2/argon2-phc-parse-limits (cat "$argon2id$v=19$m=16x,t=1,p=1$" s-b64 "$" h-b64) lim))
+      (check-err-has "phc wrong param order" "missing m="
+        (a2/argon2-phc-parse-limits (cat "$argon2id$v=19$t=1,m=16,p=1$" s-b64 "$" h-b64) lim))
+      (check-err-has "phc duplicate param" "malformed PHC parameter"
+        (a2/argon2-phc-parse-limits (cat "$argon2id$v=19$m=16,m=16,t=1,p=1$" s-b64 "$" h-b64) lim))
+      (check-err-has "phc missing p" "malformed PHC parameter"
+        (a2/argon2-phc-parse-limits (cat "$argon2id$v=19$m=16,t=1$" s-b64 "$" h-b64) lim))
+      (check-err-has "phc extra $ field" "exactly 5"
+        (a2/argon2-phc-parse-limits (cat phc-ok "$extra") lim))
+      (check-err-has "phc trailing $" "exactly 5"
+        (a2/argon2-phc-parse-limits (cat phc-ok "$") lim))
+      (check-err-has "phc wrong version v=16" "expected v=19"
+        (a2/argon2-phc-parse-limits (cat "$argon2id$v=16$m=16,t=1,p=1$" s-b64 "$" h-b64) lim))
+      (check-err-has "phc m < 8*p" "below 8 * lanes"
+        (a2/argon2-phc-parse-limits (cat "$argon2id$v=19$m=15,t=1,p=2$" s-b64 "$" h-b64) lim))
+      (check-err-has "phc m*t work bomb" "work limit"
+        (a2/argon2-phc-parse-limits (cat "$argon2id$v=19$m=131072,t=16,p=1$" s-b64 "$" h-b64) (a2/argon2-default-limits)))
+      ;; Non-canonical unpadded Base64: trailing non-zero bits, '=' padding, len % 4 == 1, whitespace/controls.
+      (check-err-has "phc b64 trailing bits 2-char" "non-canonical"
+        (a2/b64-std-nopad-decode "AB"))
+      (check-err-has "phc b64 trailing bits 3-char" "non-canonical"
+        (a2/b64-std-nopad-decode "AAB"))
+      (check-err-has "phc b64 '=' padding rejected" "invalid base64"
+        (a2/b64-std-nopad-decode "AAAA="))
+      (check-err-has "phc b64 len mod 4 == 1" "invalid base64 length"
+        (a2/b64-std-nopad-decode "AAAAA"))
+      (check-err-has "phc b64 embedded space" "invalid base64"
+        (a2/argon2-phc-parse-limits (cat "$argon2id$v=19$m=16,t=1,p=1$" s-b64 "$AAAA AAAA") lim))
+      (check-err-has "phc b64 trailing newline" "invalid base64"
+        (a2/argon2-phc-parse-limits (cat phc-ok "\n") lim))
+      (check-err-has "phc salt < 8 bytes" "shorter than 8"
+        (a2/argon2-phc-parse-limits (cat "$argon2id$v=19$m=16,t=1,p=1$AAAAAAAAAA$" h-b64) lim))
+      (check-err-has "phc hash < 4 bytes" "hash length out of range"
+        (a2/argon2-phc-parse-limits (cat "$argon2id$v=19$m=16,t=1,p=1$" s-b64 "$AAAA") lim))
+      ;; Raw KDF parameter bounds + unclamped negative Argon2Limits + BLAKE2b bounds.
+      (check-err-has "raw invalid variant" "unsupported variant"
+        (a2/argon2-hash-raw (a2/argon2-params 'argon2x 16 1 1 32) "pw" salt16 "" "" lim))
+      (check-err-has "raw p=0" "lanes out of range"
+        (a2/argon2-hash-raw (a2/argon2-params 'argon2id 16 1 0 32) "pw" salt16 "" "" lim))
+      (check-err-has "raw t=0" "passes out of range"
+        (a2/argon2-hash-raw (a2/argon2-params 'argon2id 16 0 1 32) "pw" salt16 "" "" lim))
+      (check-err-has "raw outlen=3" "tag length out of range"
+        (a2/argon2-hash-raw (a2/argon2-params 'argon2id 16 1 1 3) "pw" salt16 "" "" lim))
+      (check-err-has "raw m < 8*p" "memory KiB out of range"
+        (a2/argon2-hash-raw (a2/argon2-params 'argon2id 15 1 2 32) "pw" salt16 "" "" lim))
+      (check-err-has "raw salt 7 bytes" "at least 8 bytes"
+        (a2/argon2-hash-raw p-ok "pw" "1234567" "" "" lim))
+      (check-err-has "raw negative limits fail closed" "out of range"
+        (a2/argon2-hash-raw p-ok "pw" salt16 "" "" bad-lim-neg))
+      (check-err-has "blake2b outlen 0" "1..64" (a2/blake2b "abc" 0))
+      (check-err-has "blake2b outlen 65" "1..64" (a2/blake2b "abc" 65))
+      (check-err-has "blake2b key 65 bytes" "exceeds 64" (a2/blake2b-keyed (rep-byte 1 65) "abc" 32)))))
+
+;; Verify Wave-11 SHA-3 / SHAKE XOF and crypto_hash boundary regressions (wraparound, wrong-lane reads, OOM caps, parity).
+(def- run-sha3-hash-wave11-regressions () -> bool (!io !try)
+  (let* ((r4-0 (s3/shake-x4 "" "" "" "" 168 0))
+         (r4-136 (s3/shake-x4 "" "" "" "" 168 136))
+         (r4-168 (s3/shake-x4 "a" "b" "c" "d" 168 168))
+         (x128 (s3/shake128-absorb "abc"))
+         (x256 (s3/shake256-absorb "abc"))
+         (s128-sq (s3/shake128-squeeze-blocks x128 2))
+         (s256-sq (s3/shake256-squeeze-blocks x256 2))
+         (msg-56 (rep-byte 65 56))
+         (msg-64 (rep-byte 66 64))
+         (msg-65 (rep-byte 67 65)))
+    (and
+      ;; Positive controls: empty inputs, outlen=0/negative -> "", streaming XOF == one-shot at rate boundaries.
+      (equal (s3/shake128 "" 0) "")
+      (equal (s3/shake128 "" -5) "")
+      (equal (s3/shake256 "abc" 0) "")
+      (equal (s3/shake256 "abc" -1) "")
+      (equal (s3/xof-out (s3/shake128-squeeze-blocks x128 0)) "")
+      (equal (s3/xof-out (s3/shake128-squeeze-blocks x128 -3)) "")
+      (equal (s3/xof-out s128-sq) (s3/shake128 "abc" 336))
+      (equal (s3/xof-out s256-sq) (s3/shake256 "abc" 272))
+      (equal (s3/x4-out r4-0 0 0) "")
+      (equal (s3/x4-out r4-168 2 168) (s3/shake128 "c" 168))
+      (fx= (len (s3/sha3-224 "")) 28)
+      (fx= (len (s3/sha3-256 "")) 32)
+      (fx= (len (s3/sha3-384 "")) 48)
+      (fx= (len (s3/sha3-512 "")) 64)
+      ;; Hostile XOF outlen / squeeze / x4 bounds (caps, wrong-lane reads, 61-bit fixnum wraparound).
+      (check-raises-eq "shake128 > 64 MiB" "sha3: outlen exceeds 64 MiB limit"
+        (lambda () -> str (s3/shake128 "a" 67108865)))
+      (check-raises-eq "shake256 > 4 GiB" "sha3: outlen exceeds 64 MiB limit"
+        (lambda () -> str (s3/shake256 "a" 5000000000)))
+      (check-raises-eq "xof-squeeze-blocks huge n" "sha3: xof-squeeze-blocks output exceeds 64 MiB limit"
+        (lambda () -> str (s3/xof-out (s3/xof-squeeze-blocks x128 1000000))))
+      (check-raises-eq "shake-x4 negative outlen" "sha3: shake-x4 outlen out of range"
+        (lambda () -> str (s3/shake-x4 "a" "b" "c" "d" 168 -1)))
+      (check-raises-eq "shake-x4 huge outlen" "sha3: shake-x4 outlen out of range"
+        (lambda () -> str (s3/shake-x4 "a" "b" "c" "d" 168 16777017)))
+      (check-raises-eq "shake-x4 unequal lengths" "sha3: shake-x4 messages must have equal lengths"
+        (lambda () -> str (s3/shake-x4 "a" "bb" "c" "d" 168 32)))
+      (check-raises-eq "shake-x4 bad rate" "sha3: shake-x4 rate must be 136 (SHAKE256) or 168 (SHAKE128)"
+        (lambda () -> str (s3/shake-x4 "a" "b" "c" "d" 144 32)))
+      (check-raises-eq "x4-out lane < 0" "sha3: x4-out lane index must be in 0..3"
+        (lambda () -> str (s3/x4-out r4-168 -1 168)))
+      (check-raises-eq "x4-out lane > 3" "sha3: x4-out lane index must be in 0..3"
+        (lambda () -> str (s3/x4-out r4-168 4 168)))
+      (check-raises-eq "x4-out negative outlen" "sha3: x4-out outlen out of range"
+        (lambda () -> str (s3/x4-out r4-168 0 -1)))
+      ;; 2^59 + 168 wraps 4*outlen back to 4*168 in 61-bit fixnums, bypassing len(r) == 4*outlen + 800 without cap.
+      (check-raises-eq "x4-out fixnum wrap" "sha3: x4-out outlen out of range"
+        (lambda () -> str (s3/x4-out r4-168 0 576460752303423656)))
+      (check-raises-eq "x4-out truncated buffer" "sha3: x4-out buffer length mismatch"
+        (lambda () -> str (s3/x4-out "short" 0 168)))
+      (check-raises-eq "x4-xof lane < 0" "sha3: x4-xof lane index must be in 0..3"
+        (lambda () -> str (s3/xof-out (s3/x4-xof r4-168 -1 168 168))))
+      (check-raises-eq "x4-xof lane > 3" "sha3: x4-xof lane index must be in 0..3"
+        (lambda () -> str (s3/xof-out (s3/x4-xof r4-168 4 168 168))))
+      (check-raises-eq "x4-xof bad rate" "sha3: x4-xof rate must be 136 (SHAKE256) or 168 (SHAKE128)"
+        (lambda () -> str (s3/xof-out (s3/x4-xof r4-168 0 168 8))))
+      ;; 4 * (-168) + 800 == 128 passes buffer-length check without outlen < 0 guard.
+      (check-raises-eq "x4-xof negative outlen" "sha3: x4-xof requires non-negative block-aligned outlen in range"
+        (lambda () -> str (s3/xof-out (s3/x4-xof (sub r4-168 0 128) 0 -168 168))))
+      ;; 2^59 + 136 is divisible by 168 and wraps 4*outlen + 800 to 1344 == len(r4-136) without upper cap.
+      (check-raises-eq "x4-xof fixnum wrap" "sha3: x4-xof requires non-negative block-aligned outlen in range"
+        (lambda () -> str (s3/xof-out (s3/x4-xof r4-136 0 576460752303423624 168))))
+      (check-raises-eq "x4-xof truncated buffer" "sha3: x4-xof buffer length mismatch"
+        (lambda () -> str (s3/xof-out (s3/x4-xof "short" 0 168 168))))
+      (check-raises-eq "x4-xof unaligned outlen" "sha3: x4-xof requires non-negative block-aligned outlen in range"
+        (lambda () -> str (s3/xof-out (s3/x4-xof r4-168 0 100 168))))
+      ;; crypto_hash boundary controls: empty, 56/64/65B blocks, sha1-span clamping, sha1-pair, hmac > 64B key.
+      (equal (ch/sha1-hex "") "da39a3ee5e6b4b0d3255bfef95601890afd80709")
+      (equal (ch/sha1-span "abcdef" -5 3) (ch/sha1 "abc"))
+      (equal (ch/sha1-span "abcdef" 4 2) (ch/sha1 ""))
+      (equal (ch/sha1-span "abcdef" 99 120) (ch/sha1 ""))
+      (equal (ch/sha1-span "abcdef" 0 99) (ch/sha1 "abcdef"))
+      (equal (ch/sha1-pair "abc" "def") (ch/sha1 "abcdef"))
+      (equal (ch/sha1-pair "" msg-64) (ch/sha1 msg-64))
+      (fx= (len (ch/digest msg-56)) 32)
+      (fx= (len (ch/digest msg-64)) 32)
+      (fx= (len (ch/digest msg-65)) 32)
+      (fx= (len (ch/hmac (rep-byte 9 65) "")) 32))))
+
+;; Default entry for CI across -O1/-O2/GC64K/AArch64: all crafted bombs + Wave-4/8/11 regressions + 8,000 mutations.
 (def main () -> str (!io !try)
   (let* ((bombs-ok (run-crafted-bombs))
          (wave4-ok (run-age-wave4-regressions))
          (wave8-ok (run-bech32-wave8-regressions))
+         (wave11-a2-ok (run-argon2-wave11-regressions))
+         (wave11-s3-ok (run-sha3-hash-wave11-regressions))
          (fuzz-ok (run-fuzz 2000)))
-    (if (and bombs-ok wave4-ok wave8-ok fuzz-ok)
+    (if (and bombs-ok wave4-ok wave8-ok wave11-a2-ok wave11-s3-ok fuzz-ok)
       "CRYPTO_PROTO_HOSTILE_OK ALL_TESTS_PASSED"
       "CRYPTO_PROTO_HOSTILE_FAIL")))
 
@@ -455,7 +633,9 @@
   (let* ((bombs-ok (run-crafted-bombs))
          (wave4-ok (run-age-wave4-regressions))
          (wave8-ok (run-bech32-wave8-regressions))
+         (wave11-a2-ok (run-argon2-wave11-regressions))
+         (wave11-s3-ok (run-sha3-hash-wave11-regressions))
          (fuzz-ok (run-fuzz 20000)))
-    (if (and bombs-ok wave4-ok wave8-ok fuzz-ok)
+    (if (and bombs-ok wave4-ok wave8-ok wave11-a2-ok wave11-s3-ok fuzz-ok)
       "CRYPTO_PROTO_FUZZ80K_OK"
       "CRYPTO_PROTO_FUZZ80K_FAIL")))

@@ -561,15 +561,17 @@
 
   ;; Decode exactly one PEM block under explicit limits, optionally requiring expected-label when non-empty.
   (def pem-decode-one-opts ((text str) (expected-label str) (lim PemLimits)) -> (r/Result PemBlock str)
-    (match (pem-decode-all-opts text (pemlimits-with-max-blocks lim (if (fx< (pemlimits-max-blocks lim) 1) 0 2)))
-      ((r/Err e) (r/Err e))
-      ((r/Ok blocks)
-       (cond
-         ((null blocks) (r/Err "pem: no PEM block found"))
-         ((not (null (cdr blocks))) (r/Err "pem: expected single PEM block, found multiple"))
-         ((and (fx> (len expected-label) 0) (not (equal (pemblock-label (car blocks)) expected-label)))
-          (r/Err (cat "pem: expected label " expected-label ", got " (pemblock-label (car blocks)))))
-         (t (r/Ok (car blocks)))))))
+    (if (not (limits-valid? lim))
+      (r/Err "pem: invalid PemLimits")
+      (match (pem-decode-all-opts text (pemlimits-with-max-blocks lim (if (fx< (pemlimits-max-blocks lim) 1) 0 2)))
+        ((r/Err e) (r/Err e))
+        ((r/Ok blocks)
+         (cond
+           ((null blocks) (r/Err "pem: no PEM block found"))
+           ((not (null (cdr blocks))) (r/Err "pem: expected single PEM block, found multiple"))
+           ((and (fx> (len expected-label) 0) (not (equal (pemblock-label (car blocks)) expected-label)))
+            (r/Err (cat "pem: expected label " expected-label ", got " (pemblock-label (car blocks)))))
+           (t (r/Ok (car blocks))))))))
 
   ;; Decode exactly one PEM block under default limits (pass "" for expected-label to accept any valid label).
   (def pem-decode-one ((text str) (expected-label str)) -> (r/Result PemBlock str)
