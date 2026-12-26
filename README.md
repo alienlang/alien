@@ -518,7 +518,8 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
     - `Gemma-4-31B` NVFP4 ([results](bench/ml/results_msl_gemma4_31b_nvfp4_oss.json)): **1.69x** faster (`1.95x` less VRAM)
     - `GPT-OSS-120B` MXFP4 ([results](bench/ml/results_msl_gpt_oss_120b_mxfp4_oss.json)): **2.06x** faster
   - **Multi-GPU (2xH100, 4x/8xA100, 4xB300 Blackwell):**
-    - `2xH100` 70B TP2 ([results](bench/ml/results_msl_2xh100_sm90a_oss.json)): **1.15x-1.29x** faster decode, **1.02x-1.07x** prefill
+    - `2xH100` 70B TP2 decode ([results](bench/ml/results_msl_2xh100_sm90a_oss.json)): **1.15x-1.29x** faster
+    - `2xH100` 70B TP2 prefill (same results): **1.02x-1.07x** faster
     - `4xB300` TP4 70B/405B ([results](bench/ml/results_msl_4xgb300_blackwell_oss.json)): **1.37x-2.04x** faster
     - `8xA100` 70B TP8 ([results](bench/ml/results_8gpu_70b_oss.json)): **1.54x** faster
     - `4xA100` live HTTP/SSE vs vLLM & SGLang ([70B](bench/ml/results_msl_4gpu_live_serving_oss.json) | [235B MoE](bench/ml/results_msl_4gpu_235b_live_serving_oss.json)): **1.14x-1.52x** throughput (**4x-6x** faster cold start)
