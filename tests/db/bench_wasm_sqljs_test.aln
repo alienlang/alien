@@ -1,0 +1,408 @@
+#!/usr/bin/env alien-run
+;;; tests/db/bench_wasm_sqljs_test.aln -- Tests of bench/db/bench_wasm_vs_sqljs.aln and bench_wasm_wal_vs_sqljs.aln.
+;;;
+;;; A shell script stands in for the JavaScript engine and prints a worker result with known times and answers. The
+;;; summary, the report and every rejected wrong, missing or impossible value are checked against it. With Node and sql.js (NODE_PATH) both real workers also run.
+;;; ALIEN_REQUIRE_SQLJS=1 makes every skip a failure.
+;;; Run from the repository root: build/alien-run --lib-dir lib tests/db/bench_wasm_sqljs_test.aln
+
+(import sh :as sh)
+(import str :as s)
+(import testkit :as tk)
+
+;; Exit status, stdout and stderr.
+(type Out (tuple i64 str str))
+
+;; Require a condition.
+(def- must ((ok bool) (msg str)) -> bool !io (if ok t (tk/fail! msg)))
+
+;; True when nothing may be skipped.
+(def- required-p () -> bool !exec (equal (sh/getenv-or "ALIEN_REQUIRE_SQLJS" "") "1"))
+
+;; Skip a test, or fail when nothing may be skipped.
+(def- skip ((what str) (why str)) -> bool (!io !exec)
+  (if (required-p) (tk/fail! (cat "ALIEN_REQUIRE_SQLJS=1: " what ": " why)) (tk/skip! what why)))
+
+;; ---- Worker results ----
+
+;; Items joined to a JSON list.
+(def- arr ((items (list str))) -> str (cat "[" (string-join items ",") "]"))
+
+;; n copies of x.
+(def- dup ((n i64) (x str)) -> (list str) (if (fx= n 0) nil (cons x (dup (fx- n 1) x))))
+
+;; Ten copies of an answer.
+(def- ten ((x str)) -> str (arr (dup 10 x)))
+
+;; Nine times whose median is b.5, in ms.
+(def- nine ((b str)) -> str
+  (string-join (list (cat b ".9") (cat b ".1") (cat b ".8") (cat b ".2") (cat b ".7") (cat b ".3") (cat b ".6")
+                     (cat b ".4") (cat b ".5")) ","))
+
+;; nine after a slow warm-up sample.
+(def- times ((b str)) -> str (cat "[999," (nine b) "]"))
+
+;; Field with a measurement: times around b.5 and ten answers.
+(def- meas ((key str) (b str) (got str)) -> str (cat "\"" key "\":{\"ms\":" (times b) ",\"got\":" (ten got) "}"))
+
+;; meas with a warm-up and three samples.
+(def- meas3 ((key str) (b str) (got str)) -> str
+  (cat "\"" key "\":{\"ms\":[999," b ".9," b ".1," b ".5],\"got\":" (arr (dup 4 got)) "}"))
+
+;; Field with times of one and of many units of work. Each sample has two answers.
+(def- both ((key str) (one str) (many str) (got str)) -> str
+  (cat "\"" key "\":{\"one\":" (times one) ",\"many\":" (times many) ",\"got\":" (ten (cat got "," got)) "}"))
+
+;; Size and cold start fields of a module.
+(def- wasm-part ((raw str) (gzip str) (cold str)) -> str
+  (cat "\"wasm\":{\"raw\":" raw ",\"gzip\":" gzip "},\"cold\":[" (nine cold) "]"))
+
+;; Bulk load fields of an AlienDB profile.
+(def- ingest ((packed str) (build str) (single str) (staged str)) -> str
+  (string-join (list (meas "packed" packed "[\"10000\",\"374807471\"]") (meas "build" build "\"10000\"")
+                     (meas "single" single "\"10000\"") (meas "staged" staged "\"10000\"")) ","))
+
+;; Right result of bench_wasm_vs_sqljs.mjs.
+(def- sqljs-result () -> str
+  (cat "{\"runtime\":\"node v0\",\"truth\":[\"2499175000\",\"499835000\",\"999670000\",\"499835000\",\"374807471\",\"1874699941\",\"9576244\"]"
+    ",\"sqljs\":{"
+    (string-join
+      (list (wasm-part "1000" "400" "14") "\"glue\":{\"raw\":200,\"gzip\":100}"
+            (meas "build" "10" "[10000,374807471]") (meas "pk" "500" "\"2499175000\"")
+            (meas "idx" "100" "\"999670000\"") (meas "idx5k" "50" "\"499835000\"") (meas "sum" "30" "\"374807471\"")
+            (meas "agg" "3" "\"1874699941\"") (meas "txn" "20" "[10000,374807471]")) ",")
+    "},\"full\":{"
+    (string-join
+      (list (wasm-part "300" "125" "2") (ingest "12" "15" "150" "25")
+            (meas "ping50k" "5" "\"2499175000\"") (meas "ping10k" "1" "\"499835000\"")
+            (meas "pk" "20" "\"2499175000\"") (meas "pk6x" "60" "\"14995050000\"")
+            (meas "idx" "30" "\"999670000\"") (meas "idx6x" "130" "\"5998020000\"") (meas "idx5k" "28" "\"499835000\"")
+            (both "sum" "4" "44" "\"374807471\"") (both "agg" "1" "31" "\"1874699941\"")
+            (meas3 "hnsw50" "400" "\"24881\"") (meas3 "hnsw250" "440" "\"126561\"") "\"recall\":\"9940\""
+            (meas "fts200" "30" "\"912\"") (meas "fts1200" "130" "\"5400\"") "\"fts_verify\":\"1\""
+            (meas "reactive" "18" "\"9576244\"")) ",")
+    "},\"lite\":{" (wasm-part "90" "40" "1") "," (ingest "9" "13" "140" "24")
+    "},\"host\":{" (wasm-part "80" "30" "0") ",\"imports\":0,\"total\":" (times "11") ",\"stage\":" (times "2")
+    ",\"commit\":[0,9,9,9,9,9,9,9,9,9]" ",\"got\":" (ten "[\"10000\",\"374807471\"]") "}}\n"))
+
+;; Summary of sqljs-result.
+(def- sqljs-summary () -> str
+  (string-join
+    (list "=== AlienDB Pure AQL (wasm32) vs sql.js [node v0] ==="
+          "Wasm size (raw / gzip):  AlienDB=300 B / 125 B (0 B JS glue) vs sql.js=1200 B / 500 B (400 B wasm + 100 B js)"
+          "Cold start:              AlienDB=2.5 ms vs sql.js=14.5 ms (5.8x)"
+          "10k insert + B+Tree idx: AlienDB JS-packed alndb_put_batch=12.5 ms (in-wasm=15.5 ms, 1-by-1 single=150.5 ms) vs sql.js=10.5 ms (0.84x JS-batch / 0.68x in-wasm)"
+          "AlienDB-only 10k build and projection: full growing stage=25.5 ms; lite known-size lanes=24.5 ms"
+          "10k lite inserts: JS-packed=9.5 ms, single-row writes inside Wasm=140.5 ms"
+          "10k per-row host calls: AlienDB FFI staging + bulk commit=11.5 ms (staging=2.5, commit=9 ms) vs sql.js BEGIN/INSERTs/COMMIT with live index=20.5 ms (1.78x)"
+          "50k PK lookups:          AlienDB in-wasm=8 ms (+5.5 ms 50k JS->Wasm = 13.5 ms per-call; stateless E2E=20.5 ms) vs sql.js=500.5 ms"
+          "10k B+Tree idx lookups:  AlienDB in-wasm=20 ms (+1.5 ms 10k JS->Wasm = 21.5 ms per-call; stateless E2E=30.5 ms) vs sql.js=100.5 ms"
+          "50x SUM(bal>=50000):     AlienDB ColSegment=4 ms (stateless E2E=4.5 ms) vs sql.js=30.5 ms (7.63x)"
+          "Sweep comparison (ms, AlienDB / sql.js): {\"packed_10k\":[12.5,10.5],\"staged_10k_host_calls\":[11.5,20.5],\"pk_50k_stateless\":[20.5,500.5],\"secondary_5k_stateless\":[28.5,50.5],\"aggregate_50k_rows_excluding_build\":[0.3,3.5]}"
+          "Multimodal AQL (same .wasm, N/A in sql.js):"
+          "  HNSW 1k x 64-d:        build=390.5 ms, 50q=10 ms, Recall@10=99.4% (9940 bps)"
+          "  BM25 FTS 2k docs:      build=10.5 ms, 200q=20 ms, ground_truth=PASS"
+          "  Reactive 10k ticks:    18.5 ms (sum=9576244, ColSegment-verified=PASS)"
+          "WASM_VS_SQLJS_BENCH_OK\n") "\n"))
+
+;; Ten samples of a WAL arm that ends with count rows of checksum sum, after replaying size bytes.
+(def- wal-arm ((key str) (bytes str) (size str) (count str) (sum str) (extra str)) -> str
+  (let ((tail (cat ",\"bytes\":" bytes extra ",\"wal\":[" size "," size ",\"" sum "\"],\"sqlite\":[" count "," sum "]}")))
+    (cat "\"" key "\":" (arr (wal-samples (wal-times) tail)))))
+
+;; Last WAL arm, with the given byte counts and AlienDB times.
+(def- checkpoint-arm ((bytes str) (ms (list str))) -> str
+  (cat "\"checkpoint\":"
+       (arr (wal-samples ms (cat ",\"bytes\":" bytes ",\"wal\":[440,440,\"3025919768500\"],\"sqlite\":[11000,3025919768500]}")))))
+
+;; Cold reload arm of a base with size bytes.
+(def- cold-arm ((size str)) -> str
+  (wal-arm "cold_checkpoint_reload" (cat "[" size ",278]") size "10000" "2500315235000" (cat ",\"reloaded\":" size)))
+
+;; Reload arm of a torn log with size bytes, of which valid are replayed.
+(def- reload-arm ((size str) (valid str)) -> str
+  (wal-arm "reload_and_query" (cat "[" size ",303]") valid "11000" "3025919768500" ",\"repaired\":true"))
+
+;; Right AlienDB times of a WAL arm.
+(def- wal-times () -> (list str) (list "99" "1.9" "1.1" "1.8" "1.2" "1.7" "1.3" "1.6" "1.4" "1.5"))
+
+;; One sample per AlienDB time. sql.js takes 3 ms each time.
+(def- wal-samples ((ms (list str)) (tail str)) -> (list str)
+  (if (null ms) nil (cons (cat "{\"alien\":" (car ms) ",\"sql\":3" tail) (wal-samples (cdr ms) tail))))
+
+;; Right result of bench_wasm_wal_vs_sqljs.mjs.
+(def- wal-result () -> str
+  (cat "{" (string-join
+    (list "\"runtime\":\"node v0\"" "\"sqljs_version\":\"1.17.0\""
+          "\"imports\":[\"env.checkpoint_start:function\",\"env.replay_checksum:function\"]"
+          "\"sql_base\":[10000,2500315235000]" "\"wal_base\":[400,400,\"2500315235000\"]"
+          "\"sql_final\":[11000,3025919768500]" "\"torn_tail_bytes\":27"
+          (wal-arm "persist_100_row_commit" "[62,278]" "462" "10100" "2550573203350" "")
+          (wal-arm "persist_1000_row_commit" "[620,303]" "1020" "11000" "3025919768500" "")
+          (cold-arm "400") (reload-arm "517" "490")
+          (wal-arm "checkpoint_codec" "[440,303]" "440" "11000" "3025919768500" "")
+          (checkpoint-arm "[440,303]" (wal-times))) ",") "}\n"))
+
+;; ---- Runs ----
+
+;; Run a benchmark on the stand-in engine, or another one, in dir. The options after --engine are args.
+(def- bench ((bin str) (dir str) (engine str) (args (list str))) -> Out (!fs-ro !exec)
+  (sh/exec-timeout 100 (list (cons "ALIEN_SCRIPT_PATH" nil) (cons "SQLJS_DIR" nil) (cons "TMPDIR" dir))
+    (append (list bin "--engine" engine) args) ""))
+
+;; Run on the stand-in engine, which prints result.
+(def- fake ((bin str) (dir str) (result str) (args (list str))) -> Out (!fs !fs-ro !exec)
+  (progn (write-file (sh/path-join dir "result.json") result) (bench bin dir (sh/path-join dir "engine") args)))
+
+;; Replace the first occurrence of old, which must exist, after the text mark.
+(def- plant ((text str) (mark str) (old str) (new str)) -> str !io
+  (let* ((from (string-find text mark 0)) (hit (if (fx< from 0) -1 (string-find text old from))))
+    (if (fx< hit 0)
+      (tk/fail! (cat "fixture lacks " mark " " old))
+      (cat (sub text 0 hit) new (sub text (fx+ hit (len old)) (len text))))))
+
+;; Require exit status 1 and an error with the words, and no success marker.
+(def- refused ((r Out) (words str)) -> bool !io
+  (must (and (fx= (at r 0) 1) (s/contains (at r 2) words) (equal (at r 1) ""))
+        (cat "want exit 1 with '" words "', got " (str (at r 0)) ": " (at r 1) (at r 2))))
+
+;; Plant each fault (mark, old text, new text, error) in result. The benchmark must refuse it.
+(def- refuse-all ((bin str) (dir str) (args (list str)) (result str) (faults (list (tuple str str str str)))) -> bool
+  (!io !fs !fs-ro !exec)
+  (or (null faults)
+      (let ((f (car faults)))
+        (refused (fake bin dir (plant result (at f 0) (at f 1) (at f 2)) args) (at f 3))
+        (refuse-all bin dir args result (cdr faults)))))
+
+;; Wrong answers of bench_wasm_vs_sqljs.mjs, one per check.
+(def- sqljs-faults () -> (list (tuple str str str str))
+  (list
+    (vec "\"sqljs\"" "[10000,374807471]" "[9999,374807471]" "sql.js build count and checksum: got [9999,374807471]")
+    (vec "\"pk\"" "\"2499175000\"" "\"2499175001\"" "sql.js PK: got \"2499175001\", want \"2499175000\"")
+    (vec "\"idx\"" "\"999670000\"" "\"1\"" "sql.js secondary index")
+    (vec "\"idx5k\"" "\"499835000\"" "\"1\"" "sql.js secondary index")
+    (vec "\"sum\"" "\"374807471\"" "\"1\"" "sql.js sum_ge")
+    (vec "\"agg\"" "\"1874699941\"" "\"1\"" "sql.js aggregate")
+    (vec "\"txn\"" "[10000,374807471]" "[10000,1]" "sql.js per-row transaction")
+    (vec "\"packed\"" "\"374807471\"" "\"1\"" "AlienDB packed count and checksum")
+    (vec "\"full\":{\"wasm\"" "\"got\":[\"10000\"" "\"got\":[\"9\"" "alndb_wasm_build_10k: got \"9\"")
+    (vec "\"single\"" "\"10000\"" "\"9\"" "alndb_wasm_build_10k_single")
+    (vec "\"staged\"" "\"10000\"" "\"9\"" "alndb_wasm_build_staged")
+    (vec "\"ping50k\"" "\"2499175000\"" "\"1\"" "AlienDB ping boundary")
+    (vec "\"ping10k\"" "\"499835000\"" "\"1\"" "AlienDB 10k ping boundary")
+    (vec "\"ping10k\"" "\"2499175000\"" "\"1\"" "AlienDB PK")
+    (vec "\"pk6x\"" "\"14995050000\"" "\"1\"" "AlienDB wide PK sample")
+    (vec "\"pk6x\"" "\"999670000\"" "\"1\"" "AlienDB secondary index")
+    (vec "\"idx6x\"" "\"5998020000\"" "\"1\"" "AlienDB wide secondary sample")
+    (vec "\"idx6x\"" "\"499835000\"" "\"1\"" "AlienDB 5k secondary index")
+    (vec "\"many\"" "\"374807471\"" "\"1\"" "AlienDB aggregate")
+    (vec "\"many\"" "\"1874699941\"" "\"1\"" "AlienDB 50k-row aggregate")
+    (vec "\"hnsw250\"" "\"126561\"]}" "\"1\"]}" "AlienDB HNSW: got \"1\", want \"126561\"")
+    (vec "\"recall\"" "9940" "9499" "AlienDB HNSW Recall@10 invalid: 9499 bps")
+    (vec "\"recall\"" "9940" "10001" "AlienDB HNSW Recall@10 invalid: 10001 bps")
+    (vec "\"hnsw50\"" (arr (dup 4 "\"24881\"")) (arr (dup 4 "\"1\""))
+         "AlienDB HNSW: got \"1\", want \"24881\"")
+    (vec "\"fts200\"" (ten "\"912\"") (ten "\"1\"") "AlienDB FTS: got \"1\", want \"912\"")
+    (vec "\"fts1200\"" "\"5400\"]}" "\"1\"]}" "AlienDB FTS: got \"1\", want \"5400\"")
+    (vec "\"fts_verify\"" "\"1\"" "\"0\"" "AlienDB FTS ground-truth verification failed")
+    (vec "\"reactive\"" "\"9576244\"" "\"1\"" "AlienDB reactive")
+    (vec "\"lite\"" "\"374807471\"" "\"1\"" "AlienDB packed count and checksum")
+    (vec "\"imports\"" "0" "1" "Host staging adapter has imports")
+    (vec "\"commit\"" "\"374807471\"" "\"1\"" "AlienDB host staging count and checksum")
+    (vec "\"txn\"" "20.9" "null" "txn: a time is not a number")))
+
+;; Missing and impossible measurements of bench_wasm_vs_sqljs.mjs.
+(def- sqljs-gaps () -> (list (tuple str str str str))
+  (list
+    (vec "\"pk\"" "[999,500.9," "[999," "pk: 9 times, want 10")
+    (vec "\"pk\"" "[999," "[999,999," "pk: 11 times, want 10")
+    (vec "\"pk\"" "[\"2499175000\"," "[" "sql.js PK: 9 answers, want 10")
+    (vec "\"agg\":{\"one\"" "[999,1.9," "[999," "one: 9 times, want 10")
+    (vec "\"agg\":{\"one\"" "[999,31.9," "[999," "many: 9 times, want 10")
+    (vec "\"agg\":{\"one\"" "[\"1874699941\"," "[" "AlienDB 50k-row aggregate: 19 answers, want 20")
+    (vec "\"hnsw50\"" "[999,400.9," "[999," "hnsw50: 3 times, want 4")
+    (vec "\"hnsw50\"" "[\"24881\"," "[\"1\"," "AlienDB HNSW: got \"1\", want \"24881\"")
+    (vec "\"hnsw250\"" "[\"126561\"," "[" "AlienDB HNSW: 3 answers, want 4")
+    (vec "\"fts200\"" "[\"912\"," "[\"1\"," "AlienDB FTS: got \"1\", want \"912\"")
+    (vec "\"fts1200\"" "[\"5400\"," "[" "AlienDB FTS: 9 answers, want 10")
+    (vec "\"stage\":" "[999,2.9," "[999," "stage: 9 times, want 10")
+    (vec "\"commit\":" "[\"10000\",\"374807471\"]," "" "AlienDB host staging count and checksum: 9 answers, want 10")
+    (vec "\"sqljs\"" "[14.9," "[" "cold: 8 times, want 9")
+    (vec "\"sqljs\"" "14.9" "-14.9" "cold: a time is negative")
+    (vec "\"txn\"" "20.9" "-20.9" "txn: a time is negative")
+    (vec "\"txn\"" (nine "20") "0,0,0,0,0,0,0,0,0" "txn: the median time is 0")
+    (vec "\"stage\":" "2.9" "999" "host staging: total is not stage + commit")
+    (vec "{" "\"node v0\"" "\"\"" "worker result: no runtime")
+    (vec "\"stage\":" (nine "2") "0,0,0,0,0,0,0,0,0" "stage: the median time is 0")
+    (vec "\"sqljs\"" "\"gzip\":400" "\"gzip\":0" "no gzip size")
+    (vec "\"truth\"" "\"999670000\"" "\"1\"" "checksums of the worker")))
+
+;; Wrong answers of bench_wasm_wal_vs_sqljs.mjs, one per check.
+(def- wal-faults () -> (list (tuple str str str str))
+  (list
+    (vec "\"imports\"" "env.checkpoint_start" "env.other" "module imports")
+    (vec "\"sql_base\"" "2500315235000" "1" "base sql_base: got [10000,1], want [10000,2500315235000]")
+    (vec "\"wal_base\"" "[400,400" "[399,400" "base wal_base")
+    (vec "\"wal_base\"" "[400,400" "[null,null" "base wal_base")
+    (vec "\"persist_100_row_commit\"" "[462,462" "[461,461" "persist_100_row_commit wal")
+    (vec "\"reload_and_query\"" "[490,490" "[517,517" "reload_and_query wal")
+    (vec "\"checkpoint\"" "[440,440" "[0,0" "checkpoint wal")
+    (vec "\"sql_final\"" "11000" "10999" "final sql_final")
+    (vec "\"persist_100_row_commit\"" "\"2550573203350\"" "\"1\"" "persist_100_row_commit wal")
+    (vec "\"persist_1000_row_commit\"" "[11000," "[10999," "persist_1000_row_commit sqlite")
+    (vec "\"persist_1000_row_commit\"" "[620,303]" "[620,304]" "persist_1000_row_commit bytes")
+    (vec "\"cold_checkpoint_reload\"" "\"reloaded\":400" "\"reloaded\":399" "cold_checkpoint_reload reloaded")
+    (vec "\"reload_and_query\"" "\"repaired\":true" "\"repaired\":false" "reload_and_query repaired")
+    (vec "\"checkpoint_codec\"" "[440,440" "[439,440" "checkpoint_codec wal")
+    (vec "\"checkpoint\"" "1.9,\"sql\":3" "1.9,\"sql\":null" "sql: a time is not a number")))
+
+;; Missing and impossible measurements of bench_wasm_wal_vs_sqljs.mjs.
+(def- wal-gaps () -> (list (tuple str str str str))
+  (let ((right (checkpoint-arm "[440,303]" (wal-times)))
+        (bad (lambda ((bytes str) (ms (list str)) (why str)) -> (tuple str str str str)
+               (vec "\"checkpoint_codec\"" (checkpoint-arm "[440,303]" (wal-times)) (checkpoint-arm bytes ms) why))))
+    (list
+      (bad "[440,303]" (list "99" "1.5") "checkpoint: 2 samples, want 10")
+      (bad "[440,303]" (cons "99" (wal-times)) "checkpoint: 11 samples, want 10")
+      (bad "[440,303]" (list "99" "0" "0" "0" "0" "0" "0" "0" "0" "0") "checkpoint alien: the median time is 0")
+      (bad "[440,303]" (list "99" "-1" "1.1" "1.8" "1.2" "1.7" "1.3" "1.6" "1.4" "1.5") "alien: a time is negative")
+      (bad "[440,null]" (wal-times) "checkpoint: no byte counts")
+      (bad "[0,303]" (wal-times) "checkpoint: no byte counts")
+      (vec "{" "\"node v0\"" "null" "worker result: no runtime")
+      (vec "\"sqljs_version\"" "\"1.17.0\"" "null" "worker result: no sqljs_version")
+      (vec "\"persist_1000_row_commit\"" (cold-arm "400") (cold-arm "401") "cold_checkpoint_reload: 401 bytes, base has 400")
+      (vec "\"cold_checkpoint_reload\"" (reload-arm "517" "490") (reload-arm "27" "0") "reload_and_query: the log is not longer than the base")
+      (vec "\"checkpoint_codec\"" right (s/replace-all right "440" "441") "checkpoint: 441 bytes, checkpoint_codec has 440")
+      (vec "\"torn_tail_bytes\"" "27" "0" "torn_tail_bytes: got 0, want 27")
+      (vec "\"checkpoint_codec\"" right "\"checkpoint\":[]" "checkpoint: 0 samples, want 10"))))
+
+;; Report lines that must appear in the file at path.
+(def- has-lines ((path str) (parts (list str))) -> bool (!io !fs-ro)
+  (or (null parts)
+      (and (must (s/contains (read-file path) (car parts)) (cat path " lacks " (car parts))) (has-lines path (cdr parts)))))
+
+;; Compile one benchmark and return the path of its binary.
+(def- compiled ((root str) (name str)) -> str (!io !exec)
+  (let ((r (sh/exec-cmd (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib") "--lib-dir"
+                              (sh/path-join root "bench/playground") "--build-only"
+                              (sh/path-join root (cat "bench/db/" name ".aln"))) "")))
+    (must (fx= (at r 0) 0) (cat name " does not compile: " (at r 1) (at r 2)))
+    (s/trim (at r 1))))
+
+;; Summary, report, options and faults of bench_wasm_vs_sqljs.aln.
+(def- test-sqljs ((bin str) (dir str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((mods (list "--wasm" "a" "--lite-wasm" "b" "--host-rows-wasm" "c"))
+         (out (sh/path-join dir "report.json"))
+         (r (fake bin dir (sqljs-result) (append mods (list "--sqljs" "/p" "--gc-size" "4294967296" "--json" out)))))
+    (must (and (fx= (at r 0) 0) (equal (at r 1) (sqljs-summary))) (cat "wrong summary: " (at r 1) (at r 2)))
+    (must (equal (read-file (sh/path-join dir "seen.json"))
+                 "{\"runs\":9,\"sqljs\":[\"/p\",\"sql.js\"],\"wasm\":\"a\",\"lite\":\"b\",\"host_rows\":\"c\"}")
+          "wrong job")
+    (has-lines out
+      (list "{\n  \"runtime\": \"node v0\",\n  \"alien_gc_size_bytes\": 4294967296,\n  \"insert_methodology\": {\n"
+            "    \"packed_10k_samples_ms\": [\n      12.9,\n      12.1,\n" "    \"idx_5k\": \"499835000\",\n"
+            "    \"sum_50k_rows_marginal_ms\": 0.3,\n" "    \"sum_ge_50x_in_wasm_batch_speedup\": 7.63\n  }\n}\n"))
+    ;; Without a measurable marginal cost the report says null, and other differences stop at 0.01 ms.
+    (let ((flat (fake bin dir (plant (plant (sqljs-result) "\"agg\":{\"one\"" "\"many\":[999,31.9,31.1,31.8,31.2,31.7,31.3,31.6,31.4,31.5]"
+                                "\"many\":[999,1,1,1,1,1,1,1,1,1]") "\"pk6x\"" (nine "60") (nine "19")) mods)))
+      (must (and (fx= (at flat 0) 0) (s/contains (at flat 1) "\"aggregate_50k_rows_excluding_build\":[null,3.5]")
+                 (s/contains (at flat 1) "AlienDB in-wasm=0.01 ms (+5.5 ms"))
+            (cat "wrong limits: " (at flat 1) (at flat 2))))
+    (refuse-all bin dir mods (sqljs-result) (append (sqljs-faults) (sqljs-gaps)))
+    (refused (fake bin dir (plant (plant (sqljs-result) "\"sqljs\"" (nine "14") (string-join (dup 9 "1e308") ","))
+                             "\"full\"" (nine "2") (string-join (dup 9 "0.001") ",")) mods)
+             "a derived number is not finite")
+    (refused (fake bin dir "" mods) "worker result")
+    (refused (bench bin dir "/bin/false" mods) "/bin/false exited 1")
+    (refused (bench bin dir "no-such-engine" mods) "engine not found: no-such-engine")
+    (refused (bench bin dir "node" (list "--help")) "Invalid benchmark option: --help")
+    (refused (bench bin dir "node" (list "--json")) "Invalid benchmark option: --json")
+    (refuse-sizes bin dir (list "0" "01" "-1" "1e3" "4294967297" "99999999999999999999"))
+    (print "[PASS] bench_wasm_vs_sqljs: summary, report, options and faults")
+    t))
+
+;; Require that each --gc-size is refused.
+(def- refuse-sizes ((bin str) (dir str) (sizes (list str))) -> bool (!io !fs-ro !exec)
+  (or (null sizes)
+      (progn (refused (bench bin dir "node" (list "--gc-size" (car sizes))) "--gc-size must be a byte count")
+             (refuse-sizes bin dir (cdr sizes)))))
+
+;; File system type of dir as stat names it.
+(def- fs-type ((dir str)) -> str !exec (s/trim (at (sh/exec-cmd (list "stat" "-f" "-c" "%T" "--" dir) "") 1)))
+
+;; Report and faults of bench_wasm_wal_vs_sqljs.aln, for a dir on disk.
+(def- test-wal ((bin str) (dir str)) -> bool (!io !fs !fs-ro !exec)
+  (let* ((out (sh/path-join dir "wal.json")) (r (fake bin dir (wal-result) (list "--json" out))))
+    (must (and (fx= (at r 0) 0) (equal (at r 1) (read-file out))) (cat "wrong WAL report: " (at r 1) (at r 2)))
+    (has-lines out
+      (list "{\n  \"runtime\": \"node v0\",\n  \"sqljs_version\": \"1.17.0\",\n  \"wasm_target\": \"wasm32\",\n  \"nursery_bytes\": 16777216,\n  \"runs\": 9,\n  \"base_rows\": 10000,\n  \"replay_committed_frames\": 1000,\n  \"torn_tail_bytes\": 27,\n  \"filesystem_magic\": \"0x"
+            "  \"reload_and_query\": {\n    \"alien_ms\": 1.5,\n    \"sqljs_ms\": 3,\n    \"sqljs_over_alien\": 2,\n    \"bytes\": {\n      \"wal_with_torn_tail\": 517,\n      \"sqlite_export\": 303\n    },\n    \"samples_ms\": [\n      [\n        1.9,\n        3\n      ],\n"))
+    (refuse-all bin dir nil (wal-result) (append (wal-faults) (wal-gaps)))
+    (refused (fake bin dir (plant (wal-result) "\"checkpoint_codec\"" (checkpoint-arm "[440,303]" (wal-times))
+                             (s/replace-all (checkpoint-arm "[440,303]" (dup 10 "0.001")) "\"sql\":3" "\"sql\":1e308")) nil)
+             "a derived number is not finite")
+    (refused (bench bin dir "node" (list "--wasm" "x")) "Invalid benchmark option: --wasm")
+    (print "[PASS] bench_wasm_wal_vs_sqljs: report, options and faults")
+    t))
+
+;; Refusal of a memory file system, whose syncs cost nothing.
+(def- test-tmpfs ((bin str)) -> bool (!io !fs-ro !exec)
+  (let ((shm "/dev/shm"))
+    (if (not (and (sh/dir-p shm) (equal (fs-type shm) "tmpfs")
+                  (fx= (at (sh/exec-cmd (list "/bin/sh" "-c" "d=$(mktemp -d /dev/shm/alndb.XXXXXX) && rmdir \"$d\"") "") 0) 0)))
+      (skip "tmpfs refusal" "no writable tmpfs at /dev/shm")
+      (progn (refused (bench bin shm "node" nil) "not tmpfs or ramfs") (print "[PASS] tmpfs is refused") t))))
+
+;; Require that a --sqljs package that fails to load gives way to the installed one, here a stand-in that only fails.
+(def- test-fallback ((bin str) (node str) (dir str)) -> bool (!io !fs !fs-ro !exec)
+  (let ((pkg (sh/path-join dir "modules/sql.js")) (engine (sh/path-join dir "stub-engine")))
+    (sh/mkdir-p pkg)
+    (write-file (sh/path-join dir "broken.js") "throw new Error('broken override');\n")
+    (write-file (sh/path-join pkg "index.js") "module.exports = async () => { throw new Error('installed sql.js reached'); };\n")
+    (write-file (sh/path-join pkg "sql-wasm.wasm") "x")
+    (write-file (sh/path-join pkg "sql-wasm.js") "x")
+    (write-file engine (cat "#!/bin/sh\nNODE_PATH='" dir "/modules' exec '" node "' \"$@\"\n"))
+    (sh/chmod "755" engine)
+    (refused (bench bin dir engine (list "--wasm" "x" "--lite-wasm" "x" "--host-rows-wasm" "x"
+                                         "--sqljs" (sh/path-join dir "broken.js")))
+             "installed sql.js reached")
+    (print "[PASS] --sqljs falls back to the installed package")
+    t))
+
+;; Run both real workers. wal is nil without a disk for its files.
+(def- test-live ((sq str) (wal (? str)) (dir str)) -> bool (!io !fs !fs-ro !exec)
+  (let ((node (sh/which "node")))
+    (cond
+      ((null node) (skip "live workers" "node not found"))
+      ((not (test-fallback sq node dir)) nil)
+      ((not (fx= (at (sh/exec-cmd (list node "-e" "require.resolve('sql.js')") "") 0) 0))
+       (progn (refused (bench sq dir node (list "--wasm" "x" "--lite-wasm" "x" "--host-rows-wasm" "x")) "sql.js not found")
+              (skip "live workers" "sql.js not found (set NODE_PATH)")))
+      (t (let ((r (bench sq dir node nil)))
+           (must (and (fx= (at r 0) 0) (s/ends-with (at r 1) "WASM_VS_SQLJS_BENCH_OK\n")) (cat "live run: " (at r 2)))
+           (if (null wal) (skip "live workers" "TMPDIR is a memory file system")
+             (let ((w (bench wal dir node nil)))
+               (must (and (fx= (at w 0) 0) (s/contains (at w 1) "\n  \"checkpoint\": {")) (cat "live WAL run: " (at w 2)))
+               (print "[PASS] live workers with sql.js: bench_wasm_vs_sqljs and bench_wasm_wal_vs_sqljs")
+               t)))))))
+
+;; Run all tests from the repository root.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (sh/with-temp-dir "alndb-bench-test"
+    (lambda ((dir str)) -> i64
+      (let* ((root (or (sh/cwd) ".")) (sq (compiled root "bench_wasm_vs_sqljs"))
+             (wal (compiled root "bench_wasm_wal_vs_sqljs"))
+             (disk (not (member (fs-type dir) (list "tmpfs" "ramfs")))) (engine (sh/path-join dir "engine")))
+        (write-file engine (cat "#!/bin/sh\ncp \"$2\" '" dir "/seen.json' && cat '" dir "/result.json'\n"))
+        (write-file (sh/path-join dir "result.json") "")
+        (sh/chmod "755" engine)
+        (if (not (fx= (at (sh/exec-cmd (list engine "x" "/dev/null") "") 0) 0))
+          (or (and (required-p) (skip "bench_wasm_sqljs" "TMPDIR does not allow executables"))
+              (tk/skip-suite! "bench_wasm_sqljs" "TMPDIR does not allow executables"))
+          (progn
+            (test-sqljs sq dir)
+            (if disk (test-wal wal dir) (skip "bench_wasm_wal_vs_sqljs" "TMPDIR is a memory file system"))
+            (test-tmpfs wal)
+            (test-live sq (if disk wal nil) dir)
+            (print "BENCH_WASM_SQLJS_TEST_OK")))
+        0))))

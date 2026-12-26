@@ -1,0 +1,192 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir bench/playground
+;;; bench/db/bench_wasm_wal_vs_sqljs.aln -- Persistence of the AlienDB Wasm WAL vs sql.js images on V8 or JavaScriptCore.
+;;;
+;;; Usage, from the repository root:
+;;;   build/alien-run --lib-dir lib --lib-dir bench/playground bench/db/bench_wasm_wal_vs_sqljs.aln
+;;;     [--engine node|bun|PATH] [--json FILE]
+;;;
+;;; Uses real files as a durable host proxy for OPFS/IndexedDB, not a browser API benchmark. Builds
+;;; bench_wasm_wal_fixture.aln, runs bench_wasm_wal_vs_sqljs.mjs in the engine, checks every sample and answer against sums
+;;; computed here and prints medians of 9 samples as JSON. sql.js comes from Node's module search (NODE_PATH).
+
+(import pg_bench_json :as pj)
+(import result :as res)
+(import result_io :as rio)
+(import sh :as sh)
+(import str :as s)
+(import wasm_sqljs_kit :as k)
+
+;; Workload sizes. The worker holds the same numbers.
+(def- base-rows () -> i64 10000)
+(def- frames () -> i64 1000)
+(def- runs () -> i64 9)
+
+;; Bytes of the torn frame at the end of the log that the reload arm repairs.
+(def- torn () -> i64 27)
+
+;; GC nursery of the module in bytes.
+(def- nursery () -> i64 16777216)
+
+;; Sum of (id + 1) * balance over the ids below count.
+(def- weighted ((count i64) (acc i64)) -> i64
+  (if (fx= count 0) acc (weighted (fx- count 1) (fx+ acc (fx* count (k/bal (fx- count 1)))))))
+
+;; ---- Checks ----
+
+;; Require that field key of v is want.
+(def- check ((label str) (v pj/Json) (key str) (want str)) -> bool
+  (let ((got (k/text v key))) (if (equal got want) t (error (cat label " " key ": got " got ", want " want)))))
+
+;; Require that sql.js holds count rows with the expected balances.
+(def- check-sql ((label str) (v pj/Json) (key str) (count i64)) -> bool
+  (check label v key (cat "[" (str count) "," (str (weighted count 0)) "]")))
+
+;; Require that the WAL replay was given size bytes, consumed them all and found the expected balances.
+(def- check-wal ((label str) (v pj/Json) (key str) (count i64) (size i64)) -> bool
+  (check label v key (cat "[" (str size) "," (str size) ",\"" (str (weighted count 0)) "\"]")))
+
+;; Bytes of the base image that the worker replayed first.
+(def- base-size ((v pj/Json)) -> i64
+  (let ((size (pj/integer-of (cadr (k/items "base wal_base" "values" 3 (pj/field v "wal_base"))))))
+    (if (fx> size 0) size (error "base wal_base: no size"))))
+
+;; Require the extra facts of an arm: the reload consumed the checkpoint, or the torn tail is gone.
+(def- check-extra ((label str) (v pj/Json) (size i64)) -> bool
+  (cond ((equal label "cold_checkpoint_reload") (check label v "reloaded" (str size)))
+        ((equal label "reload_and_query") (check label v "repaired" "true"))
+        (t t)))
+
+;; Check every sample of an arm that ends with count rows in a WAL of size bytes. All write equally many bytes.
+(def- check-samples ((label str) (count i64) (size i64) (bytes str) (samples (list pj/Json))) -> bool
+  (or (null samples)
+      (let ((v (car samples)))
+        (check label v "bytes" bytes)
+        (check-wal label v "wal" count size)
+        (check-sql label v "sqlite" count)
+        (check-extra label v size)
+        (check-samples label count size bytes (cdr samples)))))
+
+;; ---- Report ----
+
+;; Field key of every sample.
+(def- column ((samples (list pj/Json)) (key str)) -> (list pj/Json)
+  (if (null samples) nil (cons (pj/field (car samples) key) (column (cdr samples) key))))
+
+;; The two byte counts of a sample.
+(def- byte-counts ((key str) (sample pj/Json)) -> (pair pj/Json pj/Json)
+  (let ((xs (k/items key "byte counts" 2 (pj/field sample "bytes"))))
+    (if (and (fx> (pj/integer-of (car xs)) 0) (fx> (pj/integer-of (cadr xs)) 0)) (cons (car xs) (cadr xs))
+      (error (cat key ": no byte counts")))))
+
+;; AlienDB byte count of the arm key.
+(def- arm-size ((v pj/Json) (key str)) -> i64
+  (pj/integer-of (car (byte-counts key (car (k/items key "samples" (fx+ (runs) 1) (pj/field v key)))))))
+
+;; Require that the arms agree on the files they share. base is the size of the base image.
+(def- check-sizes ((v pj/Json) (base i64)) -> bool
+  (let ((cold (arm-size v "cold_checkpoint_reload")) (codec (arm-size v "checkpoint_codec")) (full (arm-size v "checkpoint")))
+    (cond ((not (fx= cold base)) (error (cat "cold_checkpoint_reload: " (str cold) " bytes, base has " (str base))))
+          ((fx<= (fx- (arm-size v "reload_and_query") (torn)) base)
+           (error "reload_and_query: the log is not longer than the base"))
+          ((not (fx= full codec)) (error (cat "checkpoint: " (str full) " bytes, checkpoint_codec has " (str codec))))
+          (t t))))
+
+;; Rounded times of both sides per sample.
+(def- time-pairs ((alien (list f64)) (sql (list f64))) -> (list pj/Json)
+  (if (or (null alien) (null sql)) nil
+    (cons (pj/arr (list (k/ms (car alien)) (k/ms (car sql)))) (time-pairs (cdr alien) (cdr sql)))))
+
+;; Checked report section of the arm key, which ends with count rows. Its WAL holds more bytes than its AlienDB byte
+;; count: the base image before a commit, or a torn tail less. names are those of its two byte counts.
+(def- arm ((v pj/Json) (key str) (count i64) (more i64) (alien-name str) (sql-name str)) -> (pair str pj/Json)
+  (let* ((all (k/items key "samples" (fx+ (runs) 1) (pj/field v key)))
+         (bytes (byte-counts key (car all)))
+         (_c (check-samples key count (fx+ (pj/integer-of (car bytes)) more) (k/text (car all) "bytes") all))
+         (alien (k/timed (cat key " alien") (runs) (pj/arr (column all "alien"))))
+         (sql (k/timed (cat key " sql") (runs) (pj/arr (column all "sql"))))
+         (a (k/median alien)) (b (k/median sql)))
+    (cons key
+      (pj/obj
+        (list (cons "alien_ms" (k/ms a))
+              (cons "sqljs_ms" (k/ms b))
+              (cons "sqljs_over_alien" (k/fixed (f64/ b a) 3))
+              (cons "bytes" (pj/obj (list (cons alien-name (car bytes)) (cons sql-name (cdr bytes)))))
+              (cons "samples_ms" (pj/arr (time-pairs alien sql))))))))
+
+;; What each arm measures.
+(def- methodology () -> pj/Json
+  (pj/obj
+    (list
+      (cons "storage"
+        (pj/JStr "POSIX filesystem proxy, not OPFS or IndexedDB latency. Includes caller-buffer copies and sync calls; no power-loss test."))
+      (cons "commit"
+        (pj/JStr "Persistence only: encode and fdatasync the WAL delta vs export and atomically publish the full SQLite image. Applying the transaction to the live DB is excluded on both sides."))
+      (cons "reload"
+        (pj/JStr "Read and recover 1000 commits, run a weighted balance query, and repair the torn tail. SQLite reads its atomically published image, opens it, and runs the same query. Both checksums are verified outside the timer."))
+      (cons "checkpoint"
+        (pj/JStr "From already recovered state, encode and atomically publish generation 2 vs full SQLite export and publication. No old-generation deletion is timed."))
+      (cons "checkpoint_codec"
+        (pj/JStr "In-memory encoding and host copy, measured from already recovered state. Verification is outside the timer."))
+      (cons "cold_checkpoint_reload"
+        (pj/JStr "Fresh database from in-memory checkpoint, with warm compiled modules and no WAL tail, filesystem, or query in the timer. SQLite may defer page work until the verification query.")))))
+
+;; Check every answer of the worker and build the report. magic is the file system type in hexadecimal.
+(def- report ((v pj/Json) (magic str)) -> pj/Json
+  (let ((n (fx+ (base-rows) (frames))) (base (base-size v)))
+    (check "module" v "imports" "[\"env.checkpoint_start:function\",\"env.replay_checksum:function\"]")
+    (check-sql "base" v "sql_base" (base-rows))
+    (check-wal "base" v "wal_base" (base-rows) base)
+    (check-sql "final" v "sql_final" n)
+    (check "log" v "torn_tail_bytes" (str (torn)))
+    (check-sizes v base)
+    (pj/obj
+      (list (cons "runtime" (k/label-of v "runtime"))
+            (cons "sqljs_version" (k/label-of v "sqljs_version"))
+            (cons "wasm_target" (pj/JStr "wasm32"))
+            (cons "nursery_bytes" (pj/int-json (nursery)))
+            (cons "runs" (pj/int-json (runs)))
+            (cons "base_rows" (pj/int-json (base-rows)))
+            (cons "replay_committed_frames" (pj/int-json (frames)))
+            (cons "torn_tail_bytes" (pj/field v "torn_tail_bytes"))
+            (cons "filesystem_magic" (pj/JStr (cat "0x" magic)))
+            (cons "methodology" (methodology))
+            (arm v "persist_100_row_commit" (fx+ (base-rows) 100) base "wal_delta" "sqlite_export")
+            (arm v "persist_1000_row_commit" (fx+ (base-rows) 1000) base "wal_delta" "sqlite_export")
+            (arm v "cold_checkpoint_reload" (base-rows) 0 "wal_checkpoint" "sqlite_export")
+            (arm v "reload_and_query" n (fx- 0 (torn)) "wal_with_torn_tail" "sqlite_export")
+            (arm v "checkpoint_codec" n 0 "wal_checkpoint" "sqlite_export")
+            (arm v "checkpoint" n 0 "wal_checkpoint" "sqlite_export")))))
+
+;; ---- Run ----
+
+;; File system type of dir in hexadecimal. tmpfs and ramfs would make every sync free.
+(def- filesystem ((dir str)) -> str !exec
+  (let* ((r (sh/exec-cmd (list "stat" "-f" "-c" "%t" "--" dir) "")) (magic (s/trim (at r 1))))
+    (cond ((not (fx= (at r 0) 0)) (error (cat "stat -f failed: " (at r 2))))
+          ((member magic (list "1021994" "858458f6"))
+           (error "Use TMPDIR on disk-backed storage, not tmpfs or ramfs"))
+          (t magic))))
+
+;; Run the benchmark with its files in tmp.
+(def- bench ((opts (map str str)) (tmp str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((magic (filesystem tmp))
+         (wasm (k/build-wasm (k/file-dir) "ffi" (list "--gc-size" (str (nursery)) "--lib")
+                 "bench/db/bench_wasm_wal_fixture.aln" (sh/path-join tmp "wal.wasm")))
+         (v (k/run-worker (k/option opts "--engine") (sh/path-join (k/file-dir) "bench_wasm_wal_vs_sqljs.mjs") tmp
+              (list (cons "runs" (pj/int-json (runs))) (cons "wasm" (pj/JStr wasm)) (cons "dir" (pj/JStr tmp)))))
+         (text (pj/pretty (report v magic)))
+         (out (k/option opts "--json")))
+    (if (equal out "") t (write-file out (cat text "\n")))
+    (print text)
+    0))
+
+;; Parse the command line and run in a temporary directory.
+(def- start () -> i64 (!io !fs !fs-ro !exec !try)
+  (let ((opts (k/parse-options (cdr (sys-argv)) (list "--engine" "--json") (map))))
+    (sh/with-temp-dir "alndb-w14-wal" (lambda ((tmp str)) -> i64 (bench opts tmp)))))
+
+;; Exit status 0 on success and 1 on any error.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (match (rio/try-result start)
+    ((res/Ok status) status)
+    ((res/Err e) (progn (print-err (cat "Error: " e)) 1))))
