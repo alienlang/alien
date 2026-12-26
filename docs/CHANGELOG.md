@@ -149,6 +149,12 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   caller's `PATH` with `execvp`, which gives up at some errors where Python went on. `check` keeps the original's
   limit too: it tests that a result is consistent with the plan, not that it came from a real Windows run, so a
   receipt is only as trustworthy as whoever ran `run`.
+- The two [AlienDB Wasm vs `sql.js` benchmarks](db-internals.md) now run in Alien (`bench_wasm_vs_sqljs.aln` and
+  `bench_wasm_wal_vs_sqljs.aln`). Their JavaScript shrinks from 1,059 to 699 lines. The timed workloads
+  are unchanged, while some bookkeeping between the timers moved. The published numbers are from the JavaScript drivers.
+  The benchmarks now refuse runs with missing samples, wrong answers or a stopped clock. On a deterministic running clock,
+  reports and output are byte-identical to the replaced programs on Node and Bun. CI runs the real comparison against a
+  pinned `sql.js`.
 
 - In the [AlienDW](dw-internals.md) open-format interop test, Python now only calls PyArrow, DuckDB and
   ClickHouse (`bench/dw/test_w7d_open_interop.py`, 60 -> 23 LOC). Alien checks every row it reads, every column

@@ -234,7 +234,7 @@ AlienDB splits its 64 top-level modules into two strict profiles so nothing outs
   - **Artifacts**: `tests/db/fuzz_db_test.aln`, `tests/db/storage/fuzz_storage_wire_test.aln`
   - **Scope & Guarantee**: **3,150+ seeded fuzz cases** testing packed B+Tree bulk delete/reinsert, 500 corrupt mutations + every-offset truncation across Manifest/Ckpt/WAL codecs (`xa-try` 0 traps), multi-table SI schedules, and SQL rendering quoting.
   - Also verifies AQL SIMD/index/scalar aggregate parity, 256-slot `fd-mmap-*` ABA exhaustion, and 1..128-entry `io_uring` batch boundaries under `--gc-size 65536`.
-- **Durability & Security Hardening Invariants (covered by `make test-db`, which selects `67` suites):**
+- **Durability & Security Hardening Invariants (covered by `make test-db`, which selects `68` suites):**
   - **Pager & `pager_schema`:** `sync=0` WAL `fdatasync` barrier before checkpoint publication, single-`pwrite` WAL block writes, per-file vacuum generation word to fence stale readers across online compaction, and `O_CREAT|O_EXCL|O_NOFOLLOW` temp staging for `schema.aps.tmp`.
   - **WAL & `wal_fast`:** 32 KiB batched checkpoint writes in `wal_fast`, streaming chunked WAL replay to bound recovery memory, and sticky `last-ckpt-err` latching so failed checkpoints never silently advance.
   - **Distributed 2PC & Raft:** 2PC payload digest verification and durable primary epoch fencing across `acr_dist_alnr*`, plus Raft torn-tail atomic truncation and corrupt-metadata fail-closed startup in `acr_raft_tcp`.
@@ -276,7 +276,7 @@ All comparisons use identical datasets, schemas, and strictly asserted bit-exact
 **`PROOFS & RELIABILITY`**
 
 - **Machine-checked proofs:** `434` public proofs (`356` model + `68` extracted-code across `11` modules + `10` `--verify`, `0 sorry`)
-- **Strict build gate:** checks the 64 top-level `lib/db` modules under `--strict-types -O2`. The default `make test-db` target selects `67` suites.
+- **Strict build gate:** checks the 64 top-level `lib/db` modules under `--strict-types -O2`. The default `make test-db` target selects `68` suites.
 - **Chaos testing:** `12,100+` chaos-swarm trials (`0` lingering processes)
 
 </blockquote>
@@ -791,7 +791,34 @@ Measured with `bench/db/bench_alnr_srv.aln` + `bench/db/bench_alnr_vs_pg17.aln` 
 
 ### Edge WebAssembly (`wasm32`) vs `sql.js` & `ADBW` v3 Wasm WAL
 
-Measured with `bench/db/bench_wasm_vs_sqljs.mjs` ([`results_edge_w10.json`](../bench/db/results/results_edge_w10.json)) and `bench/db/bench_wasm_wal_vs_sqljs.mjs` ([`results_wasm_wal_w14.json`](../bench/db/results/results_wasm_wal_w14.json)) against `sql.js` 1.17.0 on Node 24.19.0 and Bun 1.3.11 (nine samples per arm, four-core affinity, checksums verified outside the timer).
+The published numbers were measured with the former JavaScript drivers of [`bench_wasm_vs_sqljs.aln`](../bench/db/bench_wasm_vs_sqljs.aln) ([`results_edge_w10.json`](../bench/db/results/results_edge_w10.json)) and [`bench_wasm_wal_vs_sqljs.aln`](../bench/db/bench_wasm_wal_vs_sqljs.aln) ([`results_wasm_wal_w14.json`](../bench/db/results/results_wasm_wal_w14.json)) against `sql.js` 1.17.0 on Node 24.19.0 and Bun 1.3.11 (nine samples per arm, three for HNSW, four-core affinity, checksums verified outside the timer).
+
+The recorded FTS checksum `13380` comes from an earlier tie order; today's is `912`. Each query has 123 to 999 documents
+tied for the top BM25 score. Ties now go to the lowest document ID, and relevance did not change.
+
+The drivers are now Alien programs that compute the expected answers, check the results, take the medians and write the
+reports. They refuse a run with missing samples, wrong answers, negative times or a median time of zero. A JavaScript
+worker next to each one holds the timed loops, cold starts and zlib sizes: both databases must pay the same costs in one
+engine process.
+
+The timed workloads are unchanged. Between the timers, the checksums, buffer frees and read-backs keep their old order, but
+some bookkeeping moved: the workers now keep every answer until the end, and Alien takes the medians after the last timer.
+The first program also checks its answers only then. Equal timed code does not guarantee equal times. In alternating runs of
+old and new (16 pairs per engine for the first program, 30 for the second, medians of the paired ratios), every `sql.js`
+time stays within 3% on Node 24.19.0 and Bun 1.3.11. AlienDB times stay within 6% on Node, with no significant
+difference. On Bun, five AlienDB times are 2% to 7% slower than before, most of all the single-row build (6%) and the
+reactive ticks (7%).
+
+To run them from the repository root, with `sql.js` installed in `$NODE_PATH`:
+
+```bash
+R="build/alien-run --lib-dir lib --lib-dir bench/playground"
+$R bench/db/bench_wasm_vs_sqljs.aln --gc-size 16777216 --json edge.json
+$R bench/db/bench_wasm_wal_vs_sqljs.aln --engine bun --json wal.json
+```
+
+`--engine` takes `node` (the default), `bun` or a path. On Node 22 the `checkpoint_codec` time of `sql.js` switches
+between about 0.8 and 1.8 ms from run to run, depending on when V8 collects garbage. Use the pinned Node 24.
 
 **Query & ingest sweep (`16 MiB` Wasm nursery, `alien_gc_size_bytes = 16777216`):**
 - **Packed 10k build:** lite **9.40 ms** (`13.40 ms` full) vs `sql.js` `11.41 ms` on Node (**1.21x** lite); lite **8.54 ms** (`10.48 ms` full) vs `13.75 ms` on Bun (**1.61x** lite / **1.31x** full).

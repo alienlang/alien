@@ -1233,6 +1233,24 @@ jobs:
             exit 1
           fi
 
+      # `make test-db` skips the real comparison without sql.js. Run it alone here, after the parallel suites.
+      - name: Run AlienDB Wasm vs pinned sql.js 1.17.0
+        if: matrix.shard == 1
+        timeout-minutes: 10
+        shell: bash
+        run: |
+          set -euo pipefail
+          pkg="$RUNNER_TEMP/node_modules/sql.js"
+          mkdir -p "$pkg"
+          curl --retry 3 --retry-all-errors --connect-timeout 15 --max-time 120 -fsSL \
+            https://registry.npmjs.org/sql.js/-/sql.js-1.17.0.tgz -o "$RUNNER_TEMP/sqljs.tgz"
+          printf '%s  %s\n' "0764479cba502816fe07510a9499a941899fe3bd71c51ccf56bb8a7afdc293bc" \
+            "$RUNNER_TEMP/sqljs.tgz" | sha256sum -c -
+          tar --no-same-owner -xzf "$RUNNER_TEMP/sqljs.tgz" --strip-components=1 -C "$pkg"
+          NODE_PATH="$RUNNER_TEMP/node_modules" ALIEN_REQUIRE_SQLJS=1 \
+            build/alien-run --lib-dir lib tests/db/bench_wasm_sqljs_test.aln | tee "$RUNNER_TEMP/sqljs.log"
+          grep -Fxq '[PASS] live workers with sql.js: bench_wasm_vs_sqljs and bench_wasm_wal_vs_sqljs' "$RUNNER_TEMP/sqljs.log"
+
   arm-host-crossbuild:
     name: Linux AArch64 host tools (cross-built on x86-64)
     runs-on: ubuntu-24.04

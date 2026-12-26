@@ -1,0 +1,134 @@
+;;; bench/db/wasm_sqljs_kit.aln -- Shared parts of bench_wasm_vs_sqljs.aln and bench_wasm_wal_vs_sqljs.aln.
+;;; Options, the account rows, checks of the answers, medians and the call of the JavaScript worker.
+
+(module wasm_sqljs_kit
+  (export parse-options option bal code probe
+          items times timed median fixed ms ratio text label-of check-all last-answer
+          file-dir build-wasm run-worker)
+  (import browser.js_builtins :as js)
+  (import pg_bench_json :as pj)
+  (import result :as res)
+  (import sh :as sh)
+  (import str :as s)
+
+  ;; ---- Options ----
+
+  ;; Options of the form --name value, for the given names. Any other argument is an error.
+  (def parse-options ((args (list str)) (names (list str)) (opts (map str str))) -> (map str str)
+    (cond ((null args) opts)
+          ((and (member (car args) names) (not (null (cdr args))))
+           (parse-options (cddr args) names (put opts (car args) (cadr args))))
+          (t (error (cat "Invalid benchmark option: " (car args))))))
+
+  ;; Value of an option, or "" when it is not given.
+  (def option ((opts (map str str)) (name str)) -> str (get-or opts name ""))
+
+  ;; ---- Rows ----
+
+  ;; Balance of account id.
+  (def bal ((id i64)) -> i64 (fxmod (fx+ (fx* id 7919) 13) 100000))
+
+  ;; Secondary index key of account id.
+  (def code ((id i64)) -> i64 (fxmod (fx+ (fx* id 31337) 7) 5000))
+
+  ;; Account that lookup i reads among n.
+  (def probe ((i i64) (n i64)) -> i64 (fxmod (fx* (fxmod i n) (fxmod 2654435761 n)) n))
+
+  ;; ---- Samples ----
+
+  ;; Require n items in the list v, which holds things of the given name.
+  (def items ((label str) (what str) (n i64) (v pj/Json)) -> (list pj/Json)
+    (let* ((xs (pj/items-of v)) (got (len xs)))
+      (if (fx= got n) xs (error (cat label ": " (str got) " " what ", want " (str n))))))
+
+  ;; The n times of the list v. A negative time or a median that rounds to 0 means that the clock is broken.
+  (def times ((label str) (n i64) (v pj/Json)) -> (list f64) (clocked label (times-of label (items label "times" n v))))
+
+  ;; The n scored times of the list v, which starts with a warm-up sample.
+  (def timed ((label str) (n i64) (v pj/Json)) -> (list f64)
+    (clocked label (cdr (times-of label (items label "times" (fx+ n 1) v)))))
+
+  ;; Each item as a time.
+  (def- times-of ((label str) (xs (list pj/Json))) -> (list f64)
+    (if (null xs)
+      nil
+      (let ((x (pj/number-of (car xs))))
+        (cond ((null x) (error (cat label ": a time is not a number")))
+              ((f64< x 0.0) (error (cat label ": a time is negative")))
+              (t (cons x (times-of label (cdr xs))))))))
+
+  ;; xs, unless their median rounds to 0.
+  (def- clocked ((label str) (xs (list f64))) -> (list f64)
+    (if (f64< (median xs) 0.0005) (error (cat label ": the median time is 0")) xs))
+
+  ;; Middle sample of an odd number of samples.
+  (def median ((xs (list f64))) -> f64
+    (let ((m (s/median-f64 xs))) (if (null m) (error "worker result: no samples") m)))
+
+  ;; x with the given number of decimals, as JSON, which has no infinity.
+  (def fixed ((x f64) (digits i64)) -> pj/Json
+    (if (pj/finite-p x) (pj/fixed x digits) (error "worker result: a derived number is not finite")))
+
+  ;; Milliseconds with three decimals, as JSON.
+  (def ms ((x f64)) -> pj/Json (fixed x 3))
+
+  ;; a / b with two decimals, for two number fields. b is not 0: checked times and sizes stay above 0.
+  (def ratio ((a pj/Json) (b pj/Json)) -> pj/Json
+    (let ((x (pj/number-of a)) (y (pj/number-of b)))
+      (if (or (null x) (null y) (f64= y 0.0)) (error "worker result: no ratio") (fixed (f64/ x y) 2))))
+
+  ;; JSON text of a field.
+  (def text ((v pj/Json) (key str)) -> str (pj/compact (pj/field v key)))
+
+  ;; Field that names what ran, a string that is not empty.
+  (def label-of ((v pj/Json) (key str)) -> pj/Json
+    (let ((name (pj/field v key))) (if (equal (pj/text-of name) "") (error (cat "worker result: no " key)) name)))
+
+  ;; Require n answers in the list v, all of them want.
+  (def check-all ((label str) (want str) (n i64) (v pj/Json)) -> bool
+    (check-items label want (items label "answers" n v)))
+
+  ;; check-all for the remaining items.
+  (def- check-items ((label str) (want str) (xs (list pj/Json))) -> bool
+    (cond ((null xs) t)
+          ((equal (pj/compact (car xs)) want) (check-items label want (cdr xs)))
+          (t (error (cat label ": got " (pj/compact (car xs)) ", want " want)))))
+
+  ;; Last answer of the measurement key in v, an integer that the worker writes as a string.
+  (def last-answer ((v pj/Json) (key str)) -> i64
+    (let ((got (reverse (pj/items-of (pj/field (pj/field v key) "got")))))
+      (or (if (null got) nil (s/parse-int-strict (pj/text-of (car got)))) (error (cat "worker result: no answer in " key)))))
+
+  ;; ---- Processes ----
+
+  ;; Directory of this benchmark: the one of the running script, or bench/db below the working directory.
+  (def file-dir () -> str !exec
+    (let ((script (sh/getenv-or "ALIEN_SCRIPT_PATH" "")))
+      (if (s/ends-with script "_vs_sqljs.aln") (sh/dirname script) "bench/db")))
+
+  ;; Run argv and return its stdout. Any other exit status than 0 is an error with its stderr.
+  (def- run ((argv (list str))) -> str !exec
+    (let ((r (sh/exec-cmd argv "")))
+      (if (fx= (at r 0) 0) (at r 1) (error (cat (car argv) " exited " (str (at r 0)) "\n" (at r 1) (at r 2))))))
+
+  ;; Compile the file src of the checkout to a wasm32 module at out.
+  (def build-wasm ((dir str) (caps str) (flags (list str)) (src str) (out str)) -> str !exec
+    (let ((root (sh/path-join dir "../..")))
+      (run (append (list (sh/path-join root "build/alien") "--target" "wasm32" "--caps" caps "--strict-types" "-O2")
+                   (append flags (list "--lib-dir" (sh/path-join root "lib") "--file" (sh/path-join root src)
+                                       "--out-obj" out))))
+      out))
+
+  ;; Absolute path of a JavaScript engine given as a path or as a name on PATH. The default is node.
+  (def- find-engine ((name0 str)) -> str (!fs-ro !exec)
+    (let* ((name (if (equal name0 "") "node" name0))
+           (path (if (s/contains name "/") (sh/abs-path name) (sh/which name))))
+      (if (or (null path) (not (sh/exec-p path))) (error (cat "engine not found: " name)) path)))
+
+  ;; Run the worker script file on a job, whose file goes to tmp, and return its result.
+  (def run-worker ((engine str) (file str) (tmp str) (job pj/Fields)) -> pj/Json (!fs !fs-ro !exec)
+    (let ((path (sh/path-join tmp "job.json")))
+      (write-file path (pj/compact (pj/obj job)))
+      (match (pj/parse-json (run (list (find-engine engine) file path)) "worker result")
+        ((res/Ok v) v)
+        ((res/Err e) (error e))))))

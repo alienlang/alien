@@ -1,0 +1,492 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir bench/playground
+;;; bench/db/bench_wasm_vs_sqljs.aln -- Fair head-to-head wasm32 benchmark:
+;;; full and lite AlienDB embeddings vs sql.js (SQLite WASM) in the same V8 or JavaScriptCore process.
+;;;
+;;; Usage, from the repository root:
+;;;   build/alien-run --lib-dir lib --lib-dir bench/playground bench/db/bench_wasm_vs_sqljs.aln [--engine node|bun|PATH]
+;;;     [--wasm FILE] [--lite-wasm FILE] [--host-rows-wasm FILE] [--sqljs PACKAGE] [--gc-size BYTES] [--json FILE]
+;;;
+;;; Builds the modules that no option names, runs bench_wasm_vs_sqljs.mjs in the engine, checks every sample and answer
+;;; against checksums computed here and reports medians of 9 samples (HNSW: 3). The worker holds the timed loops, the work
+;;; between them, the zlib sizes and the cold starts. sql.js comes from --sqljs, SQLJS_DIR or Node's module search
+;;; (NODE_PATH).
+;;;
+;;; The pure profiles do not retain database state across calls. The optional, import-free FFI adapter instead stages
+;;; one row per host call in a caller-owned buffer. It bulk builds the index at commit; SQLite maintains it per INSERT.
+
+(import pg_bench_json :as pj)
+(import result :as res)
+(import result_io :as rio)
+(import sh :as sh)
+(import str :as s)
+(import wasm_sqljs_kit :as k)
+
+;; Workload sizes. The worker's timed loops hold the same numbers.
+(def- n-rows () -> i64 10000)
+(def- pk-lookups () -> i64 50000)
+(def- idx-lookups () -> i64 10000)
+(def- short-idx-lookups () -> i64 5000)
+(def- agg-rows () -> i64 50000)
+(def- sum-thresh () -> i64 50000)
+(def- runs () -> i64 9)
+
+;; Scored samples of a measurement. The slow HNSW builds have 3.
+(def- runs-of ((key str)) -> i64 (if (s/starts-with key "hnsw") 3 (runs)))
+
+;; ---- Expected answers ----
+
+;; Independent checksums of every workload.
+(struct Truth (pk i64) (bnd-10k i64) (idx i64) (idx-5k i64) (sum-ge i64) (sum-50k i64) (react i64))
+
+;; Sum of the balances that lookups 0 to i - 1 read.
+(def- pk-sum ((i i64) (acc i64)) -> i64
+  (if (fx= i 0) acc (pk-sum (fx- i 1) (fx+ acc (k/bal (k/probe (fx- i 1) (n-rows)))))))
+
+;; Sum of balances per secondary key, over the ids from id.
+(def- code-sums ((id i64) (sums !i64-vec)) -> !i64-vec
+  (if (fx= id (n-rows))
+    sums
+    (let ((c (k/code id)))
+      (code-sums (fx+ id 1) (i64-vec-set sums c (fx+ (i64-vec-ref sums c) (k/bal id)))))))
+
+;; Sum of the balances that secondary lookups 0 to i - 1 read.
+(def- idx-sum ((sums i64-vec) (i i64) (acc i64)) -> i64
+  (if (fx= i 0) acc
+    (idx-sum sums (fx- i 1) (fx+ acc (i64-vec-ref sums (k/code (k/probe (fx- i 1) (n-rows))))))))
+
+;; Sum of the balances of at least the threshold among ids 0 to n - 1.
+(def- sum-ge ((n i64) (acc i64)) -> i64
+  (if (fx= n 0) acc
+    (let ((b (k/bal (fx- n 1)))) (sum-ge (fx- n 1) (if (fx>= b (sum-thresh)) (fx+ acc b) acc)))))
+
+;; Balances of 256 accounts after the updates from tick i to 10000.
+(def- ticks ((bals !i64-vec) (i i64)) -> !i64-vec
+  (if (fx= i 10000) bals
+    (ticks (i64-vec-set bals (fxmod (fx* i 37) 256) (fxmod (fx+ (fx* i 7919) 101) 100000)) (fx+ i 1))))
+
+;; Balances of accounts id to 255.
+(def- first-bals ((bals !i64-vec) (id i64)) -> !i64-vec
+  (if (fx= id 256) bals (first-bals (i64-vec-set bals id (k/bal id)) (fx+ id 1))))
+
+;; Sum of the balances of at least the threshold from id on.
+(def- vec-sum-ge ((bals i64-vec) (id i64) (acc i64)) -> i64
+  (if (fx= id (i64-vec-len bals)) acc
+    (let ((b (i64-vec-ref bals id))) (vec-sum-ge bals (fx+ id 1) (if (fx>= b (sum-thresh)) (fx+ acc b) acc)))))
+
+;; Compute every checksum.
+(def- ground-truth () -> Truth
+  (let (((sums i64-vec) (code-sums 0 (i64-vec-make 5000 0)))
+        ((bals i64-vec) (ticks (first-bals (i64-vec-make 256 0) 0) 0)))
+    (make-Truth (pk-sum (pk-lookups) 0) (pk-sum (idx-lookups) 0) (idx-sum sums (idx-lookups) 0)
+                (idx-sum sums (short-idx-lookups) 0) (sum-ge (n-rows) 0) (sum-ge (agg-rows) 0) (vec-sum-ge bals 0 0))))
+
+;; Checksums of the searches over their fixed data: sums of the best match's id. A brute-force BM25 gives the same FTS
+;; sums (ties go to the lowest id). HNSW is approximate: the sums of the exact nearest ids are 24555 and 126235, one
+;; near miss away. Change these only with the data or the search itself.
+(def- hnsw-50 () -> i64 24881)
+(def- hnsw-250 () -> i64 126561)
+(def- fts-200 () -> i64 912)
+(def- fts-1200 () -> i64 5400)
+
+;; ---- Checks ----
+
+;; Answer that the worker writes as a string.
+(def- big ((n i64)) -> str (cat "\"" (str n) "\""))
+
+;; Require one answer from every sample of the measurement key in v and from its warm-up.
+(def- check ((v pj/Json) (key str) (label str) (want str)) -> bool
+  (k/check-all label want (fx+ (runs-of key) 1) (pj/field (pj/field v key) "got")))
+
+;; check for samples of one and of many units of work, which have an answer each.
+(def- check-both ((v pj/Json) (key str) (label str) (want str)) -> bool
+  (k/check-all label want (fx* 2 (fx+ (runs-of key) 1)) (pj/field (pj/field v key) "got")))
+
+;; Require that the worker, which computes the checksums too, found the same ones.
+(def- check-truth ((v pj/Json) (truth Truth)) -> bool
+  (let ((want (cat "[" (string-join (list (big (truth-pk truth)) (big (truth-bnd-10k truth)) (big (truth-idx truth))
+                                          (big (truth-idx-5k truth)) (big (truth-sum-ge truth))
+                                          (big (truth-sum-50k truth)) (big (truth-react truth))) ",") "]")))
+    (or (equal (k/text v "truth") want)
+        (error (cat "checksums of the worker: got " (k/text v "truth") ", want " want)))))
+
+;; Check every sql.js answer.
+(def- check-sqljs ((v pj/Json) (truth Truth)) -> bool
+  (let ((loaded (cat "[" (str (n-rows)) "," (str (truth-sum-ge truth)) "]")))
+    (check v "build" "sql.js build count and checksum" loaded)
+    (check v "pk" "sql.js PK" (big (truth-pk truth)))
+    (check v "idx" "sql.js secondary index" (big (truth-idx truth)))
+    (check v "idx5k" "sql.js secondary index" (big (truth-idx-5k truth)))
+    (check v "sum" "sql.js sum_ge" (big (truth-sum-ge truth)))
+    (check v "agg" "sql.js aggregate" (big (truth-sum-50k truth)))
+    (check v "txn" "sql.js per-row transaction" loaded)))
+
+;; Check the bulk loads of one AlienDB profile.
+(def- check-ingest ((v pj/Json) (truth Truth)) -> bool
+  (let ((count (big (n-rows))))
+    (check v "packed" "AlienDB packed count and checksum" (cat "[" count "," (big (truth-sum-ge truth)) "]"))
+    (check v "build" "alndb_wasm_build_10k" count)
+    (check v "single" "alndb_wasm_build_10k_single" count)
+    (check v "staged" "alndb_wasm_build_staged" count)))
+
+;; Check the queries of the full AlienDB profile.
+(def- check-queries ((v pj/Json) (truth Truth)) -> bool
+  (progn
+    (check v "ping50k" "AlienDB ping boundary" (big (truth-pk truth)))
+    (check v "ping10k" "AlienDB 10k ping boundary" (big (truth-bnd-10k truth)))
+    (check v "pk" "AlienDB PK" (big (truth-pk truth)))
+    (check v "pk6x" "AlienDB wide PK sample" (big (fx* 6 (truth-pk truth))))
+    (check v "idx" "AlienDB secondary index" (big (truth-idx truth)))
+    (check v "idx6x" "AlienDB wide secondary sample" (big (fx* 6 (truth-idx truth))))
+    (check v "idx5k" "AlienDB 5k secondary index" (big (truth-idx-5k truth)))
+    (check-both v "sum" "AlienDB aggregate" (big (truth-sum-ge truth)))
+    (check-both v "agg" "AlienDB 50k-row aggregate" (big (truth-sum-50k truth)))
+    (check v "reactive" "AlienDB reactive" (big (truth-react truth)))))
+
+;; Check the search results and their separate quality checks.
+(def- check-search ((v pj/Json)) -> bool
+  (progn
+    (check v "hnsw50" "AlienDB HNSW" (big (hnsw-50)))
+    (check v "hnsw250" "AlienDB HNSW" (big (hnsw-250)))
+    (check v "fts200" "AlienDB FTS" (big (fts-200)))
+    (check v "fts1200" "AlienDB FTS" (big (fts-1200)))
+    (cond
+      ((or (fx< (recall v) 9500) (fx> (recall v) 10000))
+       (error (cat "AlienDB HNSW Recall@10 invalid: " (str (recall v)) " bps")))
+      ((not (equal (k/text v "fts_verify") "\"1\""))
+       (error (cat "AlienDB FTS ground-truth verification failed: " (k/text v "fts_verify"))))
+      (t t))))
+
+;; Recall@10 in basis points.
+(def- recall ((v pj/Json)) -> i64 (or (s/parse-int-strict (pj/text-of (pj/field v "recall"))) -1))
+
+;; ---- Statistics ----
+
+;; Scored times of the measurement key in v.
+(def- scored ((v pj/Json) (key str)) -> (list f64) (k/timed key (runs-of key) (pj/field (pj/field v key) "ms")))
+
+;; Median of the measurement key in v.
+(def- med ((v pj/Json) (key str)) -> f64 (k/median (scored v key)))
+
+;; Scored times of the list key in v.
+(def- list-of ((v pj/Json) (key str)) -> (list f64) (k/timed key (runs) (pj/field v key)))
+
+;; Median of the list key in v, rounded.
+(def- med-of ((v pj/Json) (key str)) -> pj/Json (k/ms (k/median (list-of v key))))
+
+;; A difference of two medians, at least 0.01 ms.
+(def- positive ((x f64)) -> f64 (if (f64> x 0.01) x 0.01))
+
+;; Time of one unit of extra work, per sample: (many - one) / units.
+(def- marginal ((one (list f64)) (many (list f64)) (units f64)) -> (list f64)
+  (if (or (null one) (null many)) nil
+    (cons (f64/ (f64- (car many) (car one)) units) (marginal (cdr one) (cdr many) units))))
+
+;; Median of marginal for the measurement key in v.
+(def- med-marginal ((v pj/Json) (key str) (units f64)) -> f64
+  (let ((m (pj/field v key))) (k/median (marginal (list-of m "one") (list-of m "many") units))))
+
+;; Rounded times.
+(def- samples ((xs (list f64))) -> pj/Json (pj/arr (samples-of xs)))
+
+;; Each time rounded.
+(def- samples-of ((xs (list f64))) -> (list pj/Json) (if (null xs) nil (cons (k/ms (car xs)) (samples-of (cdr xs)))))
+
+;; ---- Report ----
+
+;; Raw or gzip size of a file.
+(def- size ((v pj/Json) (file str) (kind str)) -> pj/Json
+  (let ((n (pj/field (pj/field v file) kind)))
+    (if (fx> (pj/integer-of n) 0) n (error (cat "worker result: no " kind " size of " file)))))
+
+;; Sum of two sizes.
+(def- plus ((a pj/Json) (b pj/Json)) -> pj/Json (pj/int-json (fx+ (pj/integer-of a) (pj/integer-of b))))
+
+;; Median cold start.
+(def- cold ((v pj/Json)) -> pj/Json (k/ms (k/median (k/times "cold" (runs) (pj/field v "cold")))))
+
+;; Report section of sql.js.
+(def- sqljs-json ((v pj/Json)) -> pj/Json
+  (pj/obj
+    (list (cons "wasm_raw_bytes" (size v "wasm" "raw"))
+          (cons "wasm_gzip_bytes" (size v "wasm" "gzip"))
+          (cons "js_glue_raw_bytes" (size v "glue" "raw"))
+          (cons "js_glue_gzip_bytes" (size v "glue" "gzip"))
+          (cons "total_raw_bytes" (plus (size v "wasm" "raw") (size v "glue" "raw")))
+          (cons "total_gzip_bytes" (plus (size v "wasm" "gzip") (size v "glue" "gzip")))
+          (cons "cold_start_ms" (cold v))
+          (cons "build_10k_ms" (k/ms (med v "build")))
+          (cons "build_10k_samples_ms" (samples (scored v "build")))
+          (cons "insert_10k_js_per_row_transaction_ms" (k/ms (med v "txn")))
+          (cons "pk_50k_ms" (k/ms (med v "pk")))
+          (cons "idx_10k_ms" (k/ms (med v "idx")))
+          (cons "idx_5k_ms" (k/ms (med v "idx5k")))
+          (cons "sum_ge_50x_ms" (k/ms (med v "sum")))
+          (cons "sum_50k_rows_ms" (k/ms (med v "agg"))))))
+
+;; Size, cold start and bulk load fields of one AlienDB profile.
+(def- ingest-fields ((v pj/Json)) -> pj/Fields
+  (let ((packed (k/ms (med v "packed"))))
+    (list (cons "wasm_raw_bytes" (size v "wasm" "raw"))
+          (cons "wasm_gzip_bytes" (size v "wasm" "gzip"))
+          (cons "cold_start_ms" (cold v))
+          (cons "build_10k_ms" packed)
+          (cons "build_10k_js_batch_ms" packed)
+          (cons "packed_10k_samples_ms" (samples (scored v "packed")))
+          (cons "build_10k_in_wasm_ms" (k/ms (med v "build")))
+          (cons "build_10k_single_row_ms" (k/ms (med v "single")))
+          (cons "build_10k_in_wasm_staged_ms" (k/ms (med v "staged"))))))
+
+;; Query fields of the full profile: stateless latency, and estimates that exclude the snapshot build.
+(def- query-fields ((v pj/Json)) -> pj/Fields
+  (let ((pk (positive (f64/ (f64- (med v "pk6x") (med v "pk")) 5.0)))
+        (idx (positive (f64/ (f64- (med v "idx6x") (med v "idx")) 5.0)))
+        (sum (pj/field v "sum")) (agg (pj/field v "agg"))
+        (agg-extra (med-marginal v "agg" 100.0)))
+    (list (cons "pk_50k_in_wasm_batch_ms" (k/ms pk))
+          (cons "pk_50k_js_wasm_boundary_ms" (k/ms (med v "ping50k")))
+          (cons "pk_50k_projected_per_call_ms" (k/ms (f64+ pk (med v "ping50k"))))
+          (cons "pk_50k_stateless_e2e_ms" (k/ms (med v "pk")))
+          (cons "idx_10k_in_wasm_batch_ms" (k/ms idx))
+          (cons "idx_10k_js_wasm_boundary_ms" (k/ms (med v "ping10k")))
+          (cons "idx_10k_projected_per_call_ms" (k/ms (f64+ idx (med v "ping10k"))))
+          (cons "idx_10k_stateless_e2e_ms" (k/ms (med v "idx")))
+          (cons "idx_5k_stateless_e2e_ms" (k/ms (med v "idx5k")))
+          (cons "sum_50k_rows_stateless_e2e_ms" (med-of agg "one"))
+          (cons "sum_50k_rows_marginal_ms" (if (f64> agg-extra 0.0) (k/ms agg-extra) (pj/JAtom "null")))
+          (cons "sum_ge_50x_in_wasm_batch_ms" (k/ms (positive (med-marginal v "sum" 10.0))))
+          (cons "sum_ge_50x_stateless_e2e_ms" (med-of sum "one")))))
+
+;; Full-profile operations that have no equivalent in the sql.js benchmark.
+(def- multimodal-json ((v pj/Json)) -> pj/Json
+  (let* ((h50 (med v "hnsw50")) (hq (positive (f64/ (f64- (med v "hnsw250") h50) 4.0)))
+         (f200 (med v "fts200")) (fq (positive (f64/ (f64- (med v "fts1200") f200) 5.0))))
+    (pj/obj
+      (list (cons "hnsw_1k_64d_build_ms" (k/ms (positive (f64- h50 hq))))
+            (cons "hnsw_1k_64d_50q_ms" (k/ms hq))
+            (cons "hnsw_1k_64d_total_ms" (k/ms h50))
+            (cons "hnsw_50q_checksum" (pj/JStr (str (k/last-answer v "hnsw50"))))
+            (cons "hnsw_recall_at_10_bps" (pj/int-json (recall v)))
+            (cons "hnsw_recall_at_10_pct" (pj/fixed (f64/ (f64 (recall v)) 100.0) 2))
+            (cons "fts_2k_build_ms" (k/ms (positive (f64- f200 fq))))
+            (cons "fts_2k_200q_ms" (k/ms fq))
+            (cons "fts_2k_total_ms" (k/ms f200))
+            (cons "fts_200q_checksum" (pj/JStr (str (k/last-answer v "fts200"))))
+            (cons "fts_ground_truth_verified" (pj/bool-json t))
+            (cons "reactive_10k_ticks_ms" (k/ms (med v "reactive")))
+            (cons "reactive_verified_sum" (pj/JStr (str (k/last-answer v "reactive"))))))))
+
+;; Report section of the full profile.
+(def- full-json ((v pj/Json)) -> pj/Json
+  (pj/obj
+    (append (ingest-fields v)
+      (append (list (cons "js_glue_raw_bytes" (pj/int-json 0))
+                    (cons "js_glue_gzip_bytes" (pj/int-json 0))
+                    (cons "total_raw_bytes" (size v "wasm" "raw"))
+                    (cons "total_gzip_bytes" (size v "wasm" "gzip")))
+              (append (query-fields v) (list (cons "multimodal" (multimodal-json v))))))))
+
+;; Require total = stage + commit in every sample. The worker takes all three from the same clock readings.
+(def- check-phases ((total (list f64)) (stage (list f64)) (commit (list f64))) -> bool
+  (or (null total)
+      (let ((d (f64- (car total) (f64+ (car stage) (car commit)))))
+        (if (or (f64> d 0.000001) (f64< d -0.000001))
+          (error "host staging: total is not stage + commit")
+          (check-phases (cdr total) (cdr stage) (cdr commit))))))
+
+;; Report section of the per-row host staging adapter.
+(def- host-json ((v pj/Json)) -> pj/Json
+  (let ((all (lambda ((key str)) -> (list f64) (k/times key (fx+ (runs) 1) (pj/field v key)))))
+    (check-phases (all "total") (all "stage") (all "commit"))
+    (host-fields v)))
+
+;; Fields of host-json.
+(def- host-fields ((v pj/Json)) -> pj/Json
+  (pj/obj
+    (list (cons "wasm_raw_bytes" (size v "wasm" "raw"))
+          (cons "wasm_gzip_bytes" (size v "wasm" "gzip"))
+          (cons "insert_10k_js_per_row_transaction_ms" (med-of v "total"))
+          (cons "stage_10k_js_per_row_ms" (med-of v "stage"))
+          (cons "bulk_commit_10k_ms" (med-of v "commit"))
+          (cons "transaction_10k_samples_ms" (samples (list-of v "total"))))))
+
+;; What each insert number measures.
+(def- methodology () -> pj/Json
+  (pj/obj
+    (list
+      (cons "diagnostic_builds"
+        (pj/JStr "The auxiliary builds entirely inside Wasm use fresh instances; instantiation is outside the timer. Scored packed and host staged ingestion reuse their instances."))
+      (cons "build_10k_js_batch_ms"
+        (pj/JStr "Exchange buffer allocation, JS packing and one Wasm bulk load with secondary index build. Verification and freeing are outside the timer."))
+      (cons "build_10k_in_wasm_staged_ms"
+        (pj/JStr "Full: generate and stage rows with the growing transaction buffer, then construct indexes and a balance ColSegment. Lite: known-size lanes plus indexed snapshot and ColSegment; not a public transaction benchmark."))
+      (cons "build_10k_single_row_ms"
+        (pj/JStr "One host call: 10k persistent row writes and index maintenance inside Wasm. Each sample uses a fresh instance, initialized outside its timer."))
+      (cons "insert_10k_js_per_row_transaction_ms"
+        (pj/JStr "AlienDB FFI adapter (zero Wasm imports, no persistent heap roots): 10k alndb_stage_row calls into caller-owned linear memory, then alndb_put_staged_batch builds the snapshot and index. Buffer allocation/free excluded. sql.js: BEGIN, one prepared insert per row with live secondary index, COMMIT. Schema and preparation excluded. Same per-row host-call shape, different index maintenance.")))))
+
+;; Named integers.
+(def- int-fields ((xs (list (pair str i64)))) -> pj/Fields
+  (if (null xs) nil (cons (cons (car (car xs)) (pj/int-json (cdr (car xs)))) (int-fields (cdr xs)))))
+
+;; Named checksums, as strings.
+(def- sum-fields ((xs (list (pair str i64)))) -> pj/Fields
+  (if (null xs) nil (cons (cons (car (car xs)) (pj/JStr (str (cdr (car xs))))) (sum-fields (cdr xs)))))
+
+;; Medians of AlienDB and sql.js side by side.
+(def- pair-json ((a pj/Json) (akey str) (b pj/Json) (bkey str)) -> pj/Json
+  (pj/arr (list (pj/field a akey) (pj/field b bkey))))
+
+;; How many times faster (or smaller) than sql.js.
+(def- ratios-json ((full pj/Json) (host pj/Json) (sq pj/Json)) -> pj/Json
+  (let ((vs (lambda ((a str) (b str)) -> pj/Json (k/ratio (pj/field sq a) (pj/field full b)))))
+    (pj/obj
+      (list (cons "insert_10k_js_per_row_transaction_speedup"
+                  (k/ratio (pj/field sq "insert_10k_js_per_row_transaction_ms")
+                           (pj/field host "insert_10k_js_per_row_transaction_ms")))
+            (cons "gzip_total_size_ratio_sqljs_over_aliendb" (vs "total_gzip_bytes" "total_gzip_bytes"))
+            (cons "cold_start_speedup" (vs "cold_start_ms" "cold_start_ms"))
+            (cons "build_10k_speedup" (vs "build_10k_ms" "build_10k_js_batch_ms"))
+            (cons "build_10k_js_batch_speedup" (vs "build_10k_ms" "build_10k_js_batch_ms"))
+            (cons "build_10k_in_wasm_speedup" (vs "build_10k_ms" "build_10k_in_wasm_ms"))
+            (cons "build_10k_single_row_speedup" (vs "build_10k_ms" "build_10k_single_row_ms"))
+            (cons "pk_50k_in_wasm_batch_speedup" (vs "pk_50k_ms" "pk_50k_in_wasm_batch_ms"))
+            (cons "pk_50k_projected_per_call_speedup" (vs "pk_50k_ms" "pk_50k_projected_per_call_ms"))
+            (cons "idx_10k_in_wasm_batch_speedup" (vs "idx_10k_ms" "idx_10k_in_wasm_batch_ms"))
+            (cons "idx_10k_projected_per_call_speedup" (vs "idx_10k_ms" "idx_10k_projected_per_call_ms"))
+            (cons "sum_ge_50x_in_wasm_batch_speedup" (vs "sum_ge_50x_ms" "sum_ge_50x_in_wasm_batch_ms"))))))
+
+;; Check every answer of the worker and build the whole report.
+(def- report ((v pj/Json) (gc-size str)) -> pj/Json
+  (let* ((truth (ground-truth)) (raw-full (pj/field v "full")) (raw-host (pj/field v "host"))
+         (_t (check-truth v truth))
+         (_s (check-sqljs (pj/field v "sqljs") truth))
+         (_f (and (check-ingest raw-full truth) (check-queries raw-full truth) (check-search raw-full)))
+         (_l (check-ingest (pj/field v "lite") truth))
+         (_i (or (equal (k/text raw-host "imports") "0") (error "Host staging adapter has imports")))
+         (_h (k/check-all "AlienDB host staging count and checksum"
+                          (cat "[" (big (n-rows)) "," (big (truth-sum-ge truth)) "]") (fx+ (runs) 1)
+                          (pj/field raw-host "got")))
+         (sq (sqljs-json (pj/field v "sqljs"))) (full (full-json raw-full)) (host (host-json raw-host)))
+    (pj/obj
+      (list
+        (cons "runtime" (k/label-of v "runtime"))
+        (cons "alien_gc_size_bytes" (if (equal gc-size "") (pj/JAtom "null") (pj/JNum (f64 gc-size))))
+        (cons "insert_methodology" (methodology))
+        (cons "dataset"
+          (pj/obj (int-fields (list (cons "rows" (n-rows)) (cons "pk_lookups" (pk-lookups))
+                                    (cons "idx_lookups" (idx-lookups)) (cons "short_idx_lookups" (short-idx-lookups))
+                                    (cons "large_aggregate_rows" (agg-rows)) (cons "sum_reps" 50)
+                                    (cons "sum_thresh" (sum-thresh)) (cons "runs_median" (runs))))))
+        (cons "checksums"
+          (pj/obj (sum-fields (list (cons "pk_50k" (truth-pk truth)) (cons "bnd_10k" (truth-bnd-10k truth))
+                                    (cons "idx_10k" (truth-idx truth)) (cons "idx_5k" (truth-idx-5k truth))
+                                    (cons "sum_ge" (truth-sum-ge truth)) (cons "sum_ge_50k_rows" (truth-sum-50k truth))
+                                    (cons "reactive_10k" (truth-react truth))))))
+        (cons "aliendb_aql_wasm32" full)
+        (cons "aliendb_lite_wasm32" (pj/obj (ingest-fields (pj/field v "lite"))))
+        (cons "aliendb_host_rows_wasm32" host)
+        (cons "sql_js" sq)
+        ;; Directly measured stateless query latency where noted; aggregate excludes build.
+        (cons "sweep_medians_ms"
+          (pj/obj
+            (list (cons "packed_10k" (pair-json full "build_10k_js_batch_ms" sq "build_10k_ms"))
+                  (cons "staged_10k_host_calls" (pair-json host "insert_10k_js_per_row_transaction_ms"
+                                                           sq "insert_10k_js_per_row_transaction_ms"))
+                  (cons "pk_50k_stateless" (pair-json full "pk_50k_stateless_e2e_ms" sq "pk_50k_ms"))
+                  (cons "secondary_5k_stateless" (pair-json full "idx_5k_stateless_e2e_ms" sq "idx_5k_ms"))
+                  (cons "aggregate_50k_rows_excluding_build"
+                        (pair-json full "sum_50k_rows_marginal_ms" sq "sum_50k_rows_ms")))))
+        (cons "ratios" (ratios-json full host sq))))))
+
+;; ---- Summary ----
+
+;; Text of a string without quotes, or JSON text of any other value.
+(def- plain ((v pj/Json)) -> str (match v ((pj/JStr s) s) (_ (pj/compact v))))
+
+;; Fill a template: each {name.key} becomes the text of field key of the section that name maps to.
+(def- fill ((tpl str) (from i64) (sections pj/Json) (acc (list str))) -> str
+  (let ((open (string-find tpl "{" from)))
+    (if (fx< open 0)
+      (bytes-concat (reverse (cons (sub tpl from (len tpl)) acc)))
+      (let* ((dot (string-find tpl "." open)) (close (string-find tpl "}" open))
+             (section (pj/field sections (sub tpl (fx+ open 1) dot))))
+        (fill tpl (fx+ close 1) sections
+              (cons (plain (pj/field section (sub tpl (fx+ dot 1) close))) (cons (sub tpl from open) acc)))))))
+
+;; Summary lines, with a, l, h, s, m and r for the AlienDB full, lite and host rows, sql.js, multimodal and ratio values.
+(def- summary-lines () -> (list str)
+  (list
+    "Wasm size (raw / gzip):  AlienDB={a.wasm_raw_bytes} B / {a.wasm_gzip_bytes} B (0 B JS glue) vs sql.js={s.total_raw_bytes} B / {s.total_gzip_bytes} B ({s.wasm_gzip_bytes} B wasm + {s.js_glue_gzip_bytes} B js)"
+    "Cold start:              AlienDB={a.cold_start_ms} ms vs sql.js={s.cold_start_ms} ms ({r.cold_start_speedup}x)"
+    "10k insert + B+Tree idx: AlienDB JS-packed alndb_put_batch={a.build_10k_js_batch_ms} ms (in-wasm={a.build_10k_in_wasm_ms} ms, 1-by-1 single={a.build_10k_single_row_ms} ms) vs sql.js={s.build_10k_ms} ms ({r.build_10k_speedup}x JS-batch / {r.build_10k_in_wasm_speedup}x in-wasm)"
+    "AlienDB-only 10k build and projection: full growing stage={a.build_10k_in_wasm_staged_ms} ms; lite known-size lanes={l.build_10k_in_wasm_staged_ms} ms"
+    "10k lite inserts: JS-packed={l.build_10k_js_batch_ms} ms, single-row writes inside Wasm={l.build_10k_single_row_ms} ms"
+    "10k per-row host calls: AlienDB FFI staging + bulk commit={h.insert_10k_js_per_row_transaction_ms} ms (staging={h.stage_10k_js_per_row_ms}, commit={h.bulk_commit_10k_ms} ms) vs sql.js BEGIN/INSERTs/COMMIT with live index={s.insert_10k_js_per_row_transaction_ms} ms ({r.insert_10k_js_per_row_transaction_speedup}x)"
+    "50k PK lookups:          AlienDB in-wasm={a.pk_50k_in_wasm_batch_ms} ms (+{a.pk_50k_js_wasm_boundary_ms} ms 50k JS->Wasm = {a.pk_50k_projected_per_call_ms} ms per-call; stateless E2E={a.pk_50k_stateless_e2e_ms} ms) vs sql.js={s.pk_50k_ms} ms"
+    "10k B+Tree idx lookups:  AlienDB in-wasm={a.idx_10k_in_wasm_batch_ms} ms (+{a.idx_10k_js_wasm_boundary_ms} ms 10k JS->Wasm = {a.idx_10k_projected_per_call_ms} ms per-call; stateless E2E={a.idx_10k_stateless_e2e_ms} ms) vs sql.js={s.idx_10k_ms} ms"
+    "50x SUM(bal>=50000):     AlienDB ColSegment={a.sum_ge_50x_in_wasm_batch_ms} ms (stateless E2E={a.sum_ge_50x_stateless_e2e_ms} ms) vs sql.js={s.sum_ge_50x_ms} ms ({r.sum_ge_50x_in_wasm_batch_speedup}x)"
+    "Sweep comparison (ms, AlienDB / sql.js): {top.sweep_medians_ms}"
+    "Multimodal AQL (same .wasm, N/A in sql.js):"
+    "  HNSW 1k x 64-d:        build={m.hnsw_1k_64d_build_ms} ms, 50q={m.hnsw_1k_64d_50q_ms} ms, Recall@10={m.hnsw_recall_at_10_pct}% ({m.hnsw_recall_at_10_bps} bps)"
+    "  BM25 FTS 2k docs:      build={m.fts_2k_build_ms} ms, 200q={m.fts_2k_200q_ms} ms, ground_truth=PASS"
+    "  Reactive 10k ticks:    {m.reactive_10k_ticks_ms} ms (sum={m.reactive_verified_sum}, ColSegment-verified=PASS)"
+    "WASM_VS_SQLJS_BENCH_OK"))
+
+;; Print the summary of a report.
+(def- print-summary ((r pj/Json)) -> bool !io
+  (let* ((full (pj/field r "aliendb_aql_wasm32"))
+         (sections (pj/obj (list (cons "top" r) (cons "a" full) (cons "l" (pj/field r "aliendb_lite_wasm32"))
+                                 (cons "h" (pj/field r "aliendb_host_rows_wasm32")) (cons "s" (pj/field r "sql_js"))
+                                 (cons "m" (pj/field full "multimodal")) (cons "r" (pj/field r "ratios"))))))
+    (print (cat "=== AlienDB Pure AQL (wasm32) vs sql.js [" (pj/text-of (pj/field r "runtime")) "] ==="))
+    (print (fill (string-join (summary-lines) "\n") 0 sections nil))
+    t))
+
+;; ---- Run ----
+
+;; True for a byte count from 1 to 2^32.
+(def- gc-size-p ((text str)) -> bool
+  (and (s/digits-p text) (not (fx= (byte text 0) 48)) (fx<= (len text) 10) (fx<= (or (s/parse-uint text) 0) 4294967296)))
+
+;; The module that an option names, or a fresh build of lib/db/<profile>.aln in tmp.
+(def- module-file ((opts (map str str)) (name str) (profile str) (caps str) (tmp str)) -> str !exec
+  (let ((given (k/option opts name)) (gc (k/option opts "--gc-size")))
+    (if (not (equal given "")) given
+      (k/build-wasm (k/file-dir) caps
+        (append (list "--wasm-strip" "--wasm-compact" "--wasm-no-eh" "--wasm-min-pages" "16")
+                (if (equal gc "") nil (list "--gc-size" gc)))
+        (cat "lib/db/" profile ".aln") (sh/path-join tmp (cat profile ".wasm"))))))
+
+;; Names to look sql.js up by, in order.
+(def- sqljs-names ((opts (map str str))) -> pj/Json !exec
+  (let ((dir (get-or opts "--sqljs" (sh/getenv-or "SQLJS_DIR" ""))))
+    (pj/strings (if (equal dir "") (list "sql.js") (list dir "sql.js")))))
+
+;; Run the benchmark with its files in tmp.
+(def- bench ((opts (map str str)) (tmp str)) -> i64 (!io !fs !fs-ro !exec)
+  (let* ((job (list (cons "runs" (pj/int-json (runs)))
+                    (cons "sqljs" (sqljs-names opts))
+                    (cons "wasm" (pj/JStr (module-file opts "--wasm" "embed_wasm" "none" tmp)))
+                    (cons "lite" (pj/JStr (module-file opts "--lite-wasm" "embed_lite_wasm" "none" tmp)))
+                    (cons "host_rows" (pj/JStr (module-file opts "--host-rows-wasm" "embed_wasm_host_rows" "ffi" tmp)))))
+         (v (k/run-worker (k/option opts "--engine") (sh/path-join (k/file-dir) "bench_wasm_vs_sqljs.mjs") tmp job))
+         (r (report v (k/option opts "--gc-size")))
+         (out (k/option opts "--json")))
+    (print-summary r)
+    (if (equal out "") t (write-file out (cat (pj/pretty r) "\n")))
+    0))
+
+;; Parse the command line and run in a temporary directory.
+(def- start () -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((opts (k/parse-options (cdr (sys-argv))
+                 (list "--engine" "--wasm" "--lite-wasm" "--host-rows-wasm" "--sqljs" "--json" "--gc-size") (map)))
+         (gc (k/option opts "--gc-size")))
+    (if (or (equal gc "") (gc-size-p gc))
+      (sh/with-temp-dir "alndb_w10_bench" (lambda ((tmp str)) -> i64 (bench opts tmp)))
+      (error "--gc-size must be a byte count from 1 to 4294967296"))))
+
+;; Exit status 0 on success and 1 on any error.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
+  (match (rio/try-result start)
+    ((res/Ok status) status)
+    ((res/Err e) (progn (print-err (cat "Error: " e)) 1))))
