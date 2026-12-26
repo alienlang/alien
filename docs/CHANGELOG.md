@@ -118,6 +118,7 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
     batch decode, VP8/VP8L/alpha/auto-crop animations, tight-budget exact error parity across VP8/VP8L/auto-crop,
     exact `total_work - 1` (`1469707`) anim-decode work re-check mutant kill, dual-error first-error-order checks,
     16x `16384x16384` WebP bomb rejection, and nested `pmap-vec` deadlock checks).
+- **`alien-ir-verify` false positives:** Carry tag-2 string proofs through cross-block register copies in x86-64 interprocedural parameter analysis (`os_kernel.aln` `-O2`) and match AArch64 A-CSP tag guards whose `tst` and `b.cond` are split by constant or register moves (`json_par.aln` `-O2`), with no codegen or budget change.
 - **AArch64 isel and ABI codegen optimizations:** Unify shift emission (`xa-be-a64-emit-shift`), streamline AArch64 instruction selection and call-ABI lowering (`xa_be_a64_{abi,isel_a,isel_b}.aln`), shrink compiler RW `.bss` and Darwin text size, and add `tests/multi_target/aarch64/a64_isel_abi_opt_test.aln`.
 - **AArch64 API/ELF emitter and terminator fast paths:** Optimize AArch64 ELF branch-relaxation/layout and terminator emission (`xa_be_a64_{api_a,api_b,elf,term}.aln`), improving `-O1` compile speed, shrinking `traits_demo -Os` by 2,016 B, and adding `tests/multi_target/aarch64/a64_api_elf_opt_test.aln`.
 - Scaled pure-stdlib structured data parsers, formatters, and validators across `T = 1, 2, 3, 4, 8, 16` cores with

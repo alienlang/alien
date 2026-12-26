@@ -400,6 +400,9 @@
             (lbl ".Lfx") (add-i 19 0 8) (bl "rt_b_cons")))) nil)
     (list
       (list "a64-csp-pos-andbm-gap-raw-spill" nil (xav-a64-csp-andbm-gap-dump "xfn_abgap_p1" nil))
+      (list "a64-csp-pos-tstbm-movz-gap" nil (xav-a64-csp-tstbm-gap-dump "xfn_tbgap_p1" '(movz 2 8 0) "ne"))
+      (list "a64-csp-pos-tstbm-movrr-gap" nil (xav-a64-csp-tstbm-gap-dump "xfn_tbgap_p2" '(mov-rr 2 1) "ne"))
+      (list "a64-csp-pos-tstbm-orr-gap" nil (xav-a64-csp-orr-gap-dump "xfn_tbgap_p3" '(movz 2 8 0)))
       (list "a64-csp-pos-nhr-char-code-at" nil (xav-a64-csp-nhr-call-dump "xfn_nhr_ok" "rt_b_char_code_at")))))
 
 ;; Build a `csp-v1` dump testing `and-bm r src 0 2` separated from `cbnz r` by unrelated instructions (`clob-src-p` nil)
@@ -430,6 +433,50 @@
                 ("r" ((main 16 0)) "x0") ("s0" ((main 18 0)) "x0") ("rv" ((main -1 0)) "=s0"))
           '(use) '(calls (16 (air 1 0 main) 1) (25 (rt trap) 0)))
         fname (xav-csp-t2 (val val) (val) legacy)))))
+
+;; Build a `csp-v1` dump guarded by the 4 instructions `guard` (9..12, ending in a `bcond` to .Ltrap); `p` (a `val` live
+;; across the safepoint) is rooted in GC slot 24 while its raw-slot copy is reloaded into `x17` after the call, which is
+;; sound only when the guard proves `x1` a fixnum. With `or-p` the AIR guard tests `a | p`, held in `x3` by `orr-r` at 9.
+;; `c` (`x2`) is a `val` no guard tests.
+(def- xav-a64-csp-tstbm-guard-dump ((fname str) (guard list) (or-p bool)) -> list
+  (let ((insts
+          (xav-csp-concat
+            (xav-csp-mk-fn fname
+              (xav-csp-concat (list 'gc2-48 '(mov-rr 19 0)) guard
+                '((stur-x 1 29 -48) (stur-x 1 29 -24) (mov-rr 0 19) (mov-rr 1 19) (bl "rt_b_cons")
+                  (ldur-x 17 29 -48) (mov-rr 0 17))))
+            '((lbl ".Ltrap") (mov-rr 0 1) (bl "rt_err_i64_val") (brk 0))))
+        (body
+          (if or-p
+            '((= (a0 i64) (l.val.bits a)) (= (b0 i64) (l.val.bits p)) (= (o0 i64) (l.or a0 b0))
+              (= (t0 i64) (l.and o0 (i 7))) (= (c0 b1) (l.eq t0 (i 0))) (br c0 ok bad))
+            '((= (b0 i64) (l.val.bits p)) (= (t0 i64) (l.and b0 (i 7))) (= (c0 b1) (l.eq t0 (i 0))) (br c0 ok bad))))
+        (irows
+          (if or-p
+            '((0 0 main 9 9) (0 1 main 9 9) (0 2 main 9 10) (0 3 main 10 10) (0 4 main 10 10) (0 5 main 10 13))
+            '((0 0 main 9 9) (0 1 main 9 9) (0 2 main 9 9) (0 3 main 9 13))))
+        (drows (if or-p '(("a0" ((main -1 0)) "=a") ("o0" ((main 9 0)) "x3")) nil)))
+    (xav-csp-v2-dump "a64-tbgap"
+      ((list 'func (string-to-symbol fname) '((a val) (p val) (c val)) '-> '(val) '(attrs)
+         (append '(block entry ((a val) (p val) (c val))) body)
+         '(block ok () (= (r val) (call.rt (sym rt_b_cons) a a)) (ret p))
+         '(block bad () (attrs cold) (trap (sym i64) p))))
+      (xav-csp-ev-fn fname 2 64 t insts nil
+        (list 'csp-v1 2 7
+          (cons 'imap (cons (list 'fn fname) (append irows '((1 0 main 13 18) (1 1 main 18 24) (2 0 main 24 28)))))
+          (cons 'def
+            (xav-csp-concat '(("a" ((main -2 0)) "x19") ("p" ((main -2 0)) "x1") ("c" ((main -2 0)) "x2") ("b0" ((main -1 0)) "=p")) drows
+              '(("r" ((main 17 0)) "x0"))))
+          '(use) '(calls (17 (air 1 0 main) 1) (26 (rt trap) 0)))
+        fname (xav-csp-t2 (val val val) (val) legacy)))))
+
+;; Guard dump whose `(tst-bm p 0 2)` + `(bcond cc .Ltrap)` has `mid` scheduled between them.
+(def- xav-a64-csp-tstbm-gap-dump ((fname str) (mid list) (cc str)) -> list
+  (xav-a64-csp-tstbm-guard-dump fname (list '(stur-x 16 29 -40) '(tst-bm 1 0 2) mid (list 'bcond cc ".Ltrap")) nil))
+
+;; Guard dump whose `(tst-bm (a | p) 0 2)` + `(bcond ne .Ltrap)` has `mid` scheduled between them.
+(def- xav-a64-csp-orr-gap-dump ((fname str) (mid list)) -> list
+  (xav-a64-csp-tstbm-guard-dump fname (list '(orr-r 3 0 1) '(tst-bm 3 0 2) mid '(bcond "ne" ".Ltrap")) t))
 
 ;; Build an AIR-bound `-v2` bottom-test loop dump exercising an R5-unboxed `l.val.bits` param (`fix-p`) carried in `x24`
 ;; across a safepoint call with step `step` and optional GC-slot store (`spill-gc-p`).
@@ -1006,7 +1053,18 @@
       (list "a64-csp-neg-r5ub-step1-gcslot" nil (xav-a64-csp-r5ub-dump "xfn_r5ub_n2" t 1 t) (xav-csp-err 'unproven))
       (list "a64-csp-neg-c0-gcok-tag0-param" nil (xav-a64-csp-c0-gcok-dump "xfn_r5ub_n3")
         "val tp live across a cold safepoint is in no root register or GC slot")
-      (list "a64-csp-neg-andbm-gap-src-clob" nil (xav-a64-csp-andbm-gap-dump "xfn_abgap_n1" t) "x17 read after a safepoint left it stale"))))
+      (list "a64-csp-neg-andbm-gap-src-clob" nil (xav-a64-csp-andbm-gap-dump "xfn_abgap_n1" t) "x17 read after a safepoint left it stale"))
+    (let ((mk (lambda ((sfx str) (fname str) (mid list) (cc str)) -> list
+                (list (cat "a64-csp-neg-tstbm-gap-" sfx) nil (xav-a64-csp-tstbm-gap-dump fname mid cc)
+                  "x17 read after a safepoint left it stale"))))
+      (list (funcall mk "src-clob" "xfn_tbgap_n1" '(mov-rr 1 0) "ne") (funcall mk "wrong-cc" "xfn_tbgap_n2" '(movz 2 8 0) "eq")
+        (funcall mk "reflag" "xfn_tbgap_n3" '(cmp-i 0 0) "ne") (funcall mk "reflag-tst" "xfn_tbgap_n4" '(tst-bm 0 0 2) "ne")
+        ;; An `orr-r` input overwritten after the test, and a flag setter hidden behind a skippable move.
+        (list "a64-csp-neg-tstbm-gap-orr-input-clob" nil (xav-a64-csp-orr-gap-dump "xfn_tbgap_n5" '(mov-rr 1 2))
+          "x17 read after a safepoint left it stale")
+        (list "a64-csp-neg-tstbm-gap-reflag-behind-move" nil
+          (xav-a64-csp-tstbm-guard-dump "xfn_tbgap_n6" '((tst-bm 1 0 2) (cmp-i 0 0) (movz 2 8 0) (bcond "ne" ".Ltrap")) nil)
+          "x17 read after a safepoint left it stale")))))
 
 ;; Build an A-CSP dump testing slot-scoped constant edge-rename: `x1` holds raw `i64` `l_1` refined to `(k . 7)` while
 ;; `x5` carries `h.const 7` for `val` param `mr`; when `bad-p`, `x5` omits `7` and only `x1` holds `7`.
