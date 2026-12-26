@@ -2777,3 +2777,205 @@
                      (->> s-core (xa-be-a64-e3 'mov-rr 16 17) (xa-be-a64-store-gpr d-res 16))
                      s-core)))
         (xa-be-a64-mul-ovf-finish "ne" d-flag mat-flag-p fg s-st)))))
+
+;; `st` with the evidence marker `(air-mark k)` on both code streams when `ctx` records AIR emission ranges for the
+;; dump evidence (slot 15): `k >= 0` opens instruction `k` of the current block (the terminator is `k = ninsts`),
+;; `k < 0` opens block `-1 - k`. xa-be-a64-ev-strip removes every marker before the post-emission passes.
+(def xa-be-a64-ev-mark (ctx k st)
+  (if (and (fx> (vec-len ctx) 15) (not (null (at ctx 15))))
+    (let ((m (list 'air-mark k))) (cons (cons m (car st)) (cons (cons m (car (cdr st))) (cdr (cdr st)))))
+    st))
+
+;; `st` with the fused-2-op evidence marker `(air-mark k t)`: attributes the fused instruction to `ins1` (`k`) and
+;; records dead intermediate `ins0` (`k - 1`) so `xa-be-a64-ev-defs` never anchors it to an unrelated operand reload.
+(def xa-be-a64-ev-mark-fused (ctx k st)
+  (if (and (fx> (vec-len ctx) 15) (not (null (at ctx 15))))
+    (let ((m (list 'air-mark k t))) (cons (cons m (car st)) (cons (cons m (car (cdr st))) (cdr (cdr st)))))
+    st))
+
+;; Normalize an `l.fcmp` instruction's predicate symbol (`==`/`!=`/`<`/`<=`/`>`/`>=`/IR pred) to its single AArch64 cc, or nil.
+(def xa-be-a64-fcmp-inst-cc (ins)
+  (let* ((fa (xa-air-inst-args ins))
+         (hp (and (pairp fa) (eq (xa-air-v-op-tag (car fa)) 'imm-sym)))
+         (p0 (if hp (string-downcase (xa-air-v-op-arg1 (car fa))) "eq"))
+         (p (cond ((equal p0 "==") "eq") ((equal p0 "!=") "une")
+                  ((equal p0 "<") "olt") ((equal p0 "<=") "ole")
+                  ((equal p0 ">") "ogt") ((equal p0 ">=") "oge") (t p0))))
+    (xa-be-a64-fcmp-single-cc p)))
+
+;; Match 64-bit `d0 = l.sub a b; c = l.<cmp> a b (or b a); d2 = l.select c t f` and emit `subs` + `csel` without `cmp`.
+(def xa-be-a64-try-subs-cmp-sel (ins0 ins1 ins2 op1 i use-cnt-m ctx st)
+  (let ((d0s (xa-air-inst-dsts ins0)) (d1s (xa-air-inst-dsts ins1)) (d2s (xa-air-inst-dsts ins2)))
+    (if (not (and (xa-be-x64-cmp-op-p op1) (pairp d0s) (null (cdr d0s)) (pairp d1s) (null (cdr d1s))
+                  (pairp d2s) (null (cdr d2s))))
+      nil
+      (let* ((d0 (car d0s)) (d1 (car d1s)) (d2 (car d2s)) (cname (xa-air-v-dst-name d1))
+             (a0s (xa-air-inst-args ins0)) (a1s (xa-air-inst-args ins1)) (a2s (xa-air-inst-args ins2))
+             (lm (at ctx 2)) (vm (at ctx 3)) (fr (at ctx 4))
+             (d0g (xa-be-x64-op-gpr-id (xa-be-a64-vreg-loc (xa-air-v-dst-name d0) lm vm fr)))
+             (dg (xa-be-x64-op-gpr-id (xa-be-a64-vreg-loc (xa-air-v-dst-name d2) lm vm fr)))
+             (same-p (and (equal (nth 0 a0s) (nth 0 a1s)) (equal (nth 1 a0s) (nth 1 a1s))))
+             (swap-p (and (not same-p) (equal (nth 0 a0s) (nth 1 a1s)) (equal (nth 1 a0s) (nth 0 a1s))))
+             (cc0 (xa-be-a64-cmp-op-cc op1))
+             (eff-cc (cond (same-p cc0) (swap-p (xa-be-a64-swap-cc cc0)) (t nil))))
+        (if (or (null eff-cc) (fx< d0g 0) (fx< dg 0) (not (xa-be-a64-ty64-p (xa-air-v-param-type d0)))
+                (xa-air-v-float-type-p (xa-air-v-param-type d2))
+                (not (equal (xa-be-a64-use-cnt-get use-cnt-m cname) 1))
+                (not (and (eq (xa-air-v-op-tag (nth 0 a2s)) 'var) (equal (xa-air-v-op-arg1 (nth 0 a2s)) cname))))
+          nil
+          (let* ((op-t (nth 1 a2s)) (op-f (nth 2 a2s))
+                 (kt (xa-be-a64-sel-arm-kind op-t lm vm fr)) (kf (xa-be-a64-sel-arm-kind op-f lm vm fr)))
+            (if (and (eq (car kt) 'mem) (eq (car kf) 'mem))
+              nil
+              (let ((s1 (->> st
+                          (xa-be-a64-emit-subs-flags d0g (nth 0 a0s) (nth 1 a0s) lm vm fr (at ctx 1))
+                          (xa-be-a64-ev-mark-fused ctx (fx+ i 2)))))
+                (xa-be-a64-emit-select-csel dg eff-cc kt kf op-t op-f lm vm fr (at ctx 1) s1)))))))))
+
+;; Lower a matched conditional `csinc`/`csneg`/`csinv` select (with optional fused `cmp-ins`) into one ARMv8 cs-op.
+(def xa-be-a64-try-csop-sel (arm-ins cmp-ins sel-ins air-fn ctx st)
+  (let* ((ucm (at ctx 8))
+         (ai (xa-be-a64-csop-arm-info arm-ins ucm))
+         (sd (xa-air-inst-dsts sel-ins)))
+    (if (or (null ai) (not (and (pairp sd) (null (cdr sd)) (xa-be-a64-ty64-p (xa-air-v-param-type (car sd))))))
+      nil
+      (let* ((lm (at ctx 2))
+             (vm (at ctx 3))
+             (fr (at ctx 4))
+             (dm (at ctx 1))
+             (sa (xa-air-inst-args sel-ins))
+             (op-c (nth 0 sa))
+             (op-t (nth 1 sa))
+             (op-f (nth 2 sa))
+             (dg (xa-be-x64-op-gpr-id (xa-be-a64-vreg-loc (xa-air-v-dst-name (car sd)) lm vm fr)))
+             (dn (nth 1 ai))
+             (src-op (nth 2 ai))
+             (t-m (and (eq (xa-air-v-op-tag op-t) 'var) (equal (xa-air-v-op-arg1 op-t) dn)))
+             (f-m (and (not t-m) (eq (xa-air-v-op-tag op-f) 'var) (equal (xa-air-v-op-arg1 op-f) dn)))
+             (other-op (if t-m op-f op-t)))
+        (if (or (fx< dg 0) (not (or t-m f-m)) (equal op-t op-f))
+          nil
+          (let* ((cf-ok
+                   (if (null cmp-ins)
+                     (cons 'cond "ne")
+                     (let* ((cop (xa-be-a64-op-str (xa-air-inst-op cmp-ins)))
+                            (cds (xa-air-inst-dsts cmp-ins))
+                            (cn (if (and (pairp cds) (null (cdr cds))) (xa-air-v-dst-name (car cds)) nil)))
+                       (cond
+                         ((or (null cn) (not (equal (xa-be-a64-use-cnt-get ucm cn) 1))
+                              (not (and (eq (xa-air-v-op-tag op-c) 'var) (equal (xa-air-v-op-arg1 op-c) cn))))
+                          nil)
+                         ((xa-be-x64-cmp-op-p cop) (cons 'icmp (xa-be-a64-cmp-op-cc cop)))
+                         ((equal cop "l.fcmp")
+                          (let ((cc1 (xa-be-a64-fcmp-inst-cc cmp-ins))) (if (null cc1) nil (cons 'fcmp cc1))))
+                         (t nil))))))
+            (if (null cf-ok)
+              nil
+              (let* ((sg (if (equal src-op '(imm-i 0)) 31 (xa-be-a64-op-gpr-reg src-op lm vm fr)))
+                     (og (if (equal other-op '(imm-i 0)) 31 (xa-be-a64-op-gpr-reg other-op lm vm fr)))
+                     (cres (cond
+                             ((eq (car cf-ok) 'cond)
+                              (let ((cg (xa-be-a64-op-gpr-reg op-c lm vm fr)))
+                                (cons "ne" (if (fx>= cg 0) (xa-be-a64-e3 'cmp-i cg 0 st)
+                                             (->> st (xa-be-a64-load-op-gpr op-c 16 lm vm fr nil dm) (xa-be-a64-e3 'cmp-i 16 0))))))
+                             ((eq (car cf-ok) 'icmp)
+                              (let ((ca (xa-air-inst-args cmp-ins)))
+                                (xa-be-a64-emit-cmp-flags-cc (cdr cf-ok) nil (nth 0 ca) (nth 1 ca) lm vm fr dm st)))
+                             (t
+                              (let ((fr0 (xa-be-a64-emit-fcmp-flags (xa-air-inst-args cmp-ins) (xa-air-fn-valtbl air-fn) lm vm fr dm st)))
+                                (cons (xa-be-a64-fcmp-single-cc (car fr0)) (cdr fr0))))))
+                     (ecc (car cres))
+                     (ucc (if t-m (xa-be-a64-invert-cc ecc) ecc))
+                     (ry (if (fx>= og 0) og 16))
+                     (rx (if (fx>= sg 0) sg 17))
+                     (s1 (if (fx>= og 0) (cdr cres) (xa-be-a64-load-op-gpr other-op 16 lm vm fr nil dm (cdr cres))))
+                     (s2 (if (fx>= sg 0) s1 (xa-be-a64-load-op-gpr src-op 17 lm vm fr nil dm s1))))
+                (xa-be-a64-e5 (nth 0 ai) dg ry rx ucc s2)))))))))
+
+;; True when `h.const` operand `op` loads cleanly into a single GPR without clobbering scratch registers or NZCV.
+(def- xa-be-a64-safe-hconst-op-p (op)
+  (let ((tg (xa-air-v-op-tag op)))
+    (or (eq tg 'imm-nil) (eq tg 'imm-t) (eq tg 'imm-sym)
+        (and (eq tg 'imm-i) (numberp (xa-air-v-op-arg1 op)) (not (f64p (xa-air-v-op-arg1 op)))
+             (xa-be-a64-fixnum-fits (xa-air-v-op-arg1 op))))))
+
+;; Match `c = l.<cmp>/l.fcmp; k1 = h.const v1; k2 = h.const v2; d = l.select c k1/k2 k2/k1`, returning match tuple or nil.
+(def xa-be-a64-match-cmp-2hconst-sel (ins0 ins1 ins2 ins3 use-cnt-m loc-map vmap fr)
+  (let ((o1 (xa-be-a64-op-str (xa-air-inst-op ins1))) (o2 (xa-be-a64-op-str (xa-air-inst-op ins2)))
+        (o3 (xa-be-a64-op-str (xa-air-inst-op ins3))))
+    (if (not (and (equal o1 "h.const") (equal o2 "h.const") (equal o3 "l.select")))
+      nil
+      (let ((d0s (xa-air-inst-dsts ins0)) (d1s (xa-air-inst-dsts ins1))
+            (d2s (xa-air-inst-dsts ins2)) (d3s (xa-air-inst-dsts ins3)))
+        (if (not (and (pairp d0s) (null (cdr d0s)) (pairp d1s) (null (cdr d1s))
+                      (pairp d2s) (null (cdr d2s)) (pairp d3s) (null (cdr d3s))))
+          nil
+          (let* ((op0 (xa-be-a64-op-str (xa-air-inst-op ins0)))
+                 (is-ic (xa-be-x64-cmp-op-p op0)) (is-fc (and (not is-ic) (equal op0 "l.fcmp")))
+                 (cn (xa-air-v-dst-name (car d0s))) (k1 (xa-air-v-dst-name (car d1s))) (k2 (xa-air-v-dst-name (car d2s)))
+                 (a3 (xa-air-inst-args ins3)) (oc (nth 0 a3)) (ot (nth 1 a3)) (of (nth 2 a3))
+                 (v1 (car (xa-air-inst-args ins1))) (v2 (car (xa-air-inst-args ins2)))
+                 (dg (xa-be-x64-op-gpr-id (xa-be-a64-vreg-loc (xa-air-v-dst-name (car d3s)) loc-map vmap fr)))
+                 (ord12 (and (eq (xa-air-v-op-tag ot) 'var) (equal (xa-air-v-op-arg1 ot) k1)
+                             (eq (xa-air-v-op-tag of) 'var) (equal (xa-air-v-op-arg1 of) k2)))
+                 (ord21 (and (not ord12) (eq (xa-air-v-op-tag ot) 'var) (equal (xa-air-v-op-arg1 ot) k2)
+                             (eq (xa-air-v-op-tag of) 'var) (equal (xa-air-v-op-arg1 of) k1))))
+            (if (or (not (or is-ic is-fc)) (fx< dg 0) (xa-air-v-float-type-p (xa-air-v-param-type (car d3s)))
+                    (not (and (eq (xa-air-v-op-tag oc) 'var) (equal (xa-air-v-op-arg1 oc) cn)))
+                    (not (equal (xa-be-a64-use-cnt-get use-cnt-m k1) 1))
+                    (not (equal (xa-be-a64-use-cnt-get use-cnt-m k2) 1))
+                    (not (or ord12 ord21)) (not (xa-be-a64-safe-hconst-op-p v1)) (not (xa-be-a64-safe-hconst-op-p v2)))
+              nil
+              (let* ((vt (if ord12 v1 v2)) (vf (if ord12 v2 v1))
+                     (g1 (xa-be-x64-op-gpr-id (xa-be-a64-vreg-loc k1 loc-map vmap fr)))
+                     (g2 (xa-be-x64-op-gpr-id (xa-be-a64-vreg-loc k2 loc-map vmap fr)))
+                     (gt (if ord12 g1 g2)) (gf (if ord12 g2 g1)))
+                (if is-ic
+                  (list 'icmp op0 dg vt vf cn gt gf)
+                  (let ((cc1 (xa-be-a64-fcmp-inst-cc ins0)))
+                    (if (null cc1) nil (list 'fcmp cc1 dg vt vf cn gt gf))))))))))))
+
+;; Emit fused `cmp`/`fcmp` + 2 `h.const` + `csel` leaving NZCV intact, returning `(cons eff-cc st1)`.
+(def xa-be-a64-emit-cmp-2hconst-sel (m ins0 air-fn ctx st)
+  (let* ((kind (nth 0 m)) (dg (nth 2 m)) (vt (nth 3 m)) (vf (nth 4 m)) (gt (nth 6 m)) (gf (nth 7 m))
+         (dm (at ctx 1)) (lm (at ctx 2)) (vm (at ctx 3)) (fr (at ctx 4))
+         (a0s (xa-air-inst-args ins0))
+         (cres (if (eq kind 'icmp)
+                 (xa-be-a64-emit-cmp-flags-cc (xa-be-a64-cmp-op-cc (nth 1 m)) nil (nth 0 a0s) (nth 1 a0s) lm vm fr dm st)
+                 (let ((fr0 (xa-be-a64-emit-fcmp-flags a0s (xa-air-fn-valtbl air-fn) lm vm fr dm st)))
+                   (cons (xa-be-a64-fcmp-single-cc (car fr0)) (cdr fr0)))))
+         (ecc (car cres)) (s0 (cdr cres))
+         (zt (equal vt '(imm-i 0))) (zf (equal vf '(imm-i 0)))
+         (rt (cond (zt 31) ((fx>= gt 0) gt) (t 16)))
+         (rf (cond (zf 31) ((and (fx>= gf 0) (not (fx= gf rt))) gf) (t 17)))
+         (s1 (if zt s0 (xa-be-a64-load-const-reg vt rt t dm s0)))
+         (s2 (if zf s1 (xa-be-a64-load-const-reg vf rf t dm s1))))
+    (cons ecc (xa-be-a64-e5 'csel dg rt rf ecc s2))))
+
+;; Match 64-bit const `l.shl`/`l.shr`/`l.sar` (`1..63`) feeding `l.<cmp>` into `(list cop cc other-op og src-op sg cnt)`.
+(def xa-be-a64-match-shift-cmp-pair (sh-ins cmp-ins use-cnt-m loc-map vmap fr)
+  (let* ((pop (xa-be-a64-op-str (xa-air-inst-op sh-ins))) (lop (xa-be-a64-op-str (xa-air-inst-op cmp-ins)))
+         (pd (xa-air-inst-dsts sh-ins)) (ld (xa-air-inst-dsts cmp-ins)))
+    (if (not (and (or (equal pop "l.shl") (equal pop "l.shr") (equal pop "l.sar")) (xa-be-x64-cmp-op-p lop)
+                  (pairp pd) (null (cdr pd)) (pairp ld) (null (cdr ld))
+                  (xa-be-a64-ty64-p (xa-air-v-param-type (car pd)))))
+      nil
+      (let* ((sn (xa-air-v-dst-name (car pd))) (pa (xa-air-inst-args sh-ins)) (sh-op (nth 1 pa))
+             (raw-k (if (and (eq (xa-air-v-op-tag sh-op) 'imm-i) (numberp (xa-air-v-op-arg1 sh-op))
+                             (not (f64p (xa-air-v-op-arg1 sh-op))))
+                      (xa-air-v-op-arg1 sh-op) -1)))
+        (if (or (not (equal (xa-be-a64-use-cnt-get use-cnt-m sn) 1)) (< raw-k 1) (> raw-k 63))
+          nil
+          (let* ((la (xa-air-inst-args cmp-ins)) (la0 (nth 0 la)) (la1 (nth 1 la))
+                 (rhs-m (and (eq (xa-air-v-op-tag la1) 'var) (equal (xa-air-v-op-arg1 la1) sn)))
+                 (lhs-m (and (not rhs-m) (eq (xa-air-v-op-tag la0) 'var) (equal (xa-air-v-op-arg1 la0) sn))))
+            (if (or (not (or rhs-m lhs-m)) (equal la0 la1))
+              nil
+              (let* ((other-op (if rhs-m la0 la1)) (src-op (nth 0 pa))
+                     (cc0 (xa-be-a64-cmp-op-cc lop)) (cc (if lhs-m (xa-be-a64-swap-cc cc0) cc0))
+                     (og (xa-be-a64-op-gpr-reg other-op loc-map vmap fr))
+                     (sg (xa-be-a64-op-gpr-reg src-op loc-map vmap fr))
+                     (cop (cond ((equal pop "l.shl") 'cmp-r-lsl) ((equal pop "l.shr") 'cmp-r-lsr) (t 'cmp-r-asr))))
+                (if (or (null cc) (and (fx< og 0) (fx< sg 0)) (not (eq (xa-air-v-op-tag other-op) 'var)))
+                  nil
+                  (list cop cc other-op og src-op sg raw-k))))))))))
