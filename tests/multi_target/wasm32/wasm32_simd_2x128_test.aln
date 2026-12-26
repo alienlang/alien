@@ -1141,25 +1141,33 @@
 (def- w4e-od-uncond-term-p ((ln str)) -> bool
   (or (w4e-od-uncond-jmp-p ln) (s/contains ln "\tret") (s/contains ln "\tud2")))
 
+;; True when `objdump -d` line `ln` clears upper YMM/ZMM register state (`vzeroupper` or `vzeroall`).
+(def- w4e-od-vzero-p ((ln str)) -> bool
+  (or (s/contains ln "\tvzeroupper") (s/contains ln "\tvzeroall")
+      (s/contains ln " vzeroupper") (s/contains ln " vzeroall")))
+
+;; True when `objdump -d` line `ln` is a `call`/`callq` clobbering caller-saved YMM/ZMM state.
+(def- w4e-od-call-p ((ln str)) -> bool
+  (or (s/contains ln "\tcall ") (s/contains ln "\tcall\t")
+      (s/contains ln "\tcallq ") (s/contains ln "\tcallq\t")
+      (s/contains ln " call ") (s/contains ln " callq ")))
+
 ;; One O(N) pass populating `insns` (FBIP `vec-set`), `a2i` (`addr -> idx`), `spills`, `ind-jmp`, and `zmm`.
 (def- w4e-od-fill-insns (cur (i i64) insns a2i (spills i64) (ind-jmp bool) (zmm i64))
   (if (null cur) (list insns a2i spills ind-jmp zmm)
     (let* ((it (car cur)) (a (car it)) (ln (cdr it))
-           (sp1 (if (and (s/contains ln "%ymm") (s/contains ln "%rbp)")) (fx+ spills 1) spills))
+           (sp1 (if (and (or (s/contains ln "%ymm") (s/contains ln "%zmm")) (s/contains ln "%rbp)")) (fx+ spills 1) spills))
            (ij1 (or ind-jmp (and (w4e-od-uncond-jmp-p ln) (s/contains ln "*"))))
            (z1 (if (s/contains ln "zmm") (fx+ zmm 1) zmm)))
       (w4e-od-fill-insns (cdr cur) (fx+ i 1) (vec-set insns i ln) (put a2i a i) sp1 ij1 z1))))
 
-;; One O(N) in-place pass filling affine `!i64-vec` prefix sum (`mode`: 0=`ymm`, 1=`vbroadcastsd`, 2=mem `vbroadcastsd`).
-(def- w4e-od-fill-ps (insns (i i64) (n i64) (mode i64) (ps !i64-vec)) -> !i64-vec
+;; One O(N) in-place pass filling affine `!i64-vec` prefix sum of memory `vbroadcastsd` instructions.
+(def- w4e-od-fill-mvb-ps (insns (i i64) (n i64) (ps !i64-vec)) -> !i64-vec
   (if (fx>= i n) ps
     (let* ((ln (vec-ref insns i)) (i1 (fx+ i 1))
-           (hit (cond
-                  ((fx= mode 0) (if (s/contains ln "ymm") 1 0))
-                  ((fx= mode 1) (if (s/contains ln "vbroadcastsd") 1 0))
-                  (t (if (and (s/contains ln "vbroadcastsd") (s/contains ln "(") (not (s/contains ln "%rbp)"))) 1 0))))
+           (hit (if (and (s/contains ln "vbroadcastsd") (s/contains ln "(") (not (s/contains ln "%rbp)"))) 1 0))
            (v (fx+ (i64-vec-ref ps i) hit)))
-      (w4e-od-fill-ps insns i1 n mode (i64-vec-set ps i1 v)))))
+      (w4e-od-fill-mvb-ps insns i1 n (i64-vec-set ps i1 v)))))
 
 ;; One O(N) pass resolving all direct jump edges into `(cons in-srcs edges)`.
 (def- w4e-od-build-edges (insns (i i64) (n i64) a2i in-srcs edges)
@@ -1172,27 +1180,119 @@
           (w4e-od-build-edges insns (fx+ i 1) n a2i
             (put in-srcs ti (cons i prev)) (cons (cons i ti) edges)))))))
 
+;; One O(E) in-place pass storing each direct jump edge's target index into affine `!i64-vec` `tgt` (`-1` if none).
+(def- w4e-od-mark-jmp-tgts (edges (tgt !i64-vec)) -> !i64-vec
+  (if (null edges) tgt
+    (let ((e (car edges)))
+      (w4e-od-mark-jmp-tgts (cdr edges) (i64-vec-set tgt (car e) (cdr e))))))
+
+;; Prepend every element of `xs` onto `stk` in O(|xs|).
+(def- w4e-od-push-list (xs stk)
+  (if (null xs) stk (w4e-od-push-list (cdr xs) (cons (car xs) stk))))
+
+;; Iterative O(N) forward-CFG DFS from entry node 0 marking reachable nodes in affine `!i64-vec` `reach`.
+(def- w4e-od-mark-reach (stk (n i64) insns (tgt &i64-vec) (reach !i64-vec)) -> !i64-vec
+  (if (null stk) reach
+    (let ((u (car stk)) (rest (cdr stk)))
+      (if (fx= (i64-vec-ref reach u) 1)
+        (w4e-od-mark-reach rest n insns tgt reach)
+        (let* ((s1 (if (and (fx< (fx+ u 1) n) (not (w4e-od-uncond-term-p (vec-ref insns u))))
+                     (cons (fx+ u 1) rest) rest))
+               (ti (i64-vec-ref tgt u))
+               (s2 (if (fx>= ti 0) (cons ti s1) s1)))
+          (w4e-od-mark-reach s2 n insns tgt (i64-vec-set reach u 1)))))))
+
+;; Filter direct jump edges to entry-reachable sources (`reach[src] == 1`), returning `(cons in-srcs edges)`.
+(def- w4e-od-filter-edges (edges (reach &i64-vec) in-srcs acc)
+  (if (null edges) (cons in-srcs (reverse acc))
+    (let* ((e (car edges)) (src (car e)) (dst (cdr e)))
+      (if (fx= (i64-vec-ref reach src) 1)
+        (let ((prev (if (has in-srcs dst) (get in-srcs dst) nil)))
+          (w4e-od-filter-edges (cdr edges) reach (put in-srcs dst (cons src prev)) (cons e acc)))
+        (w4e-od-filter-edges (cdr edges) reach in-srcs acc)))))
+
+;; Kosaraju pass 1: iterative O(N) forward-CFG DFS over entry-reachable nodes producing reverse-postorder `order`.
+(def- w4e-od-scc-dfs1 ((i i64) (n i64) stk insns (tgt &i64-vec) (reach &i64-vec) (vis !i64-vec) order)
+  (if (null stk)
+    (cond
+      ((fx>= i n) order)
+      ((or (fx= (i64-vec-ref reach i) 0) (fx= (i64-vec-ref vis i) 1))
+       (w4e-od-scc-dfs1 (fx+ i 1) n nil insns tgt reach vis order))
+      (t (w4e-od-scc-dfs1 (fx+ i 1) n (cons (cons i 0) nil) insns tgt reach vis order)))
+    (let* ((top (car stk)) (rest (cdr stk)) (u (car top)) (st (cdr top)))
+      (cond
+        ((fx= st 1) (w4e-od-scc-dfs1 i n rest insns tgt reach vis (cons u order)))
+        ((fx= (i64-vec-ref vis u) 1) (w4e-od-scc-dfs1 i n rest insns tgt reach vis order))
+        (t
+         (let* ((s1 (cons (cons u 1) rest))
+                (s2 (if (and (fx< (fx+ u 1) n) (not (w4e-od-uncond-term-p (vec-ref insns u))))
+                      (cons (cons (fx+ u 1) 0) s1) s1))
+                (ti (i64-vec-ref tgt u))
+                (s3 (if (fx>= ti 0) (cons (cons ti 0) s2) s2)))
+           (w4e-od-scc-dfs1 i n s3 insns tgt reach (i64-vec-set vis u 1) order)))))))
+
+;; Kosaraju pass 2: iterative O(N) reverse-CFG DFS over entry-reachable nodes assigning SCC ids in `scc`.
+(def- w4e-od-scc-dfs2 (order stk insns in-srcs (reach &i64-vec) (comp i64) (scc !i64-vec)) -> !i64-vec
+  (if (null stk)
+    (if (null order)
+      scc
+      (let ((u (car order)))
+        (if (fx>= (i64-vec-ref scc u) 0)
+          (w4e-od-scc-dfs2 (cdr order) nil insns in-srcs reach comp scc)
+          (w4e-od-scc-dfs2 (cdr order) (cons u nil) insns in-srcs reach (fx+ comp 1) scc))))
+    (let ((v (car stk)) (rest (cdr stk)))
+      (if (fx>= (i64-vec-ref scc v) 0)
+        (w4e-od-scc-dfs2 order rest insns in-srcs reach comp scc)
+        (let* ((s1 (w4e-od-push-list (if (has in-srcs v) (get in-srcs v) nil) rest))
+               (s2 (if (and (fx> v 0) (fx= (i64-vec-ref reach (fx- v 1)) 1)
+                            (not (w4e-od-uncond-term-p (vec-ref insns (fx- v 1)))))
+                     (cons (fx- v 1) s1) s1)))
+          (w4e-od-scc-dfs2 order s2 insns in-srcs reach comp (i64-vec-set scc v comp)))))))
+
 ;; One O(E) in-place pass marking jump target indices into affine `!i64-vec` `is-tgt`.
 (def- w4e-od-mark-tgts (edges (is-tgt !i64-vec)) -> !i64-vec
   (if (null edges) is-tgt
     (w4e-od-mark-tgts (cdr edges) (i64-vec-set is-tgt (cdr (car edges)) 1))))
 
-;; One O(N) in-place forward reachability pass filling affine `!i64-vec` `live-ft`: `1` iff `i` is reachable (from entry,
-;; prior live fall-through, or `is-tgt`) and can fall through to `i + 1` (dead padding gets `0`; targeted `nop`s get `1`).
-(def- w4e-od-build-live-ft (insns (is-tgt &i64-vec) (i i64) (n i64) (prev-ft i64) (live-ft !i64-vec)) -> !i64-vec
+;; One O(N) in-place pass filling affine `!i64-vec` `live-ft`: `1` iff `i` is entry-reachable and can fall through to `i + 1`.
+(def- w4e-od-build-live-ft (insns (reach &i64-vec) (i i64) (n i64) (live-ft !i64-vec)) -> !i64-vec
   (if (fx>= i n) live-ft
-    (let* ((reach (or (fx= prev-ft 1) (fx= (i64-vec-ref is-tgt i) 1)))
-           (ft (if (and reach (not (w4e-od-uncond-term-p (vec-ref insns i)))) 1 0)))
-      (w4e-od-build-live-ft insns is-tgt (fx+ i 1) n ft (i64-vec-set live-ft i ft)))))
+    (let ((ft (if (and (fx= (i64-vec-ref reach i) 1) (not (w4e-od-uncond-term-p (vec-ref insns i)))) 1 0)))
+      (w4e-od-build-live-ft insns reach (fx+ i 1) n (i64-vec-set live-ft i ft)))))
 
-;; One O(E) in-place pass marking vector loop backedge start (`is-end=nil`) or end (`is-end=t`) counts into `!i64-vec`.
-(def- w4e-od-mark-vloops (edges (ymm-ps &i64-vec) (is-end bool) (arr !i64-vec)) -> !i64-vec
+;; One O(N) in-place pass marking each SCC's vector tier bitmask (`1` = `ymm`, `2` = `zmm`) into `!i64-vec` `scc-tier`.
+(def- w4e-od-fill-scc-tier (insns (scc &i64-vec) (i i64) (n i64) (scc-tier !i64-vec)) -> !i64-vec
+  (if (fx>= i n) scc-tier
+    (let* ((ln (vec-ref insns i)) (c (i64-vec-ref scc i))
+           (bits (fxor (if (s/contains ln "ymm") 1 0) (if (s/contains ln "zmm") 2 0))))
+      (if (and (fx>= c 0) (fx> bits 0))
+        (w4e-od-fill-scc-tier insns scc (fx+ i 1) n (i64-vec-set scc-tier c (fxor (i64-vec-ref scc-tier c) bits)))
+        (w4e-od-fill-scc-tier insns scc (fx+ i 1) n scc-tier)))))
+
+;; One O(E) in-place pass marking true cyclic vector loop backedge start (`is-end=nil`) or end (`is-end=t`) counts into `!i64-vec`.
+;; Requires `scc[src] == scc[dst]` so acyclic cold backward trampolines (like `ptw-wrap` slow-path edge copies) are not misclassified as loops.
+(def- w4e-od-mark-vloops (edges (scc &i64-vec) (scc-tier &i64-vec) (is-end bool) (arr !i64-vec)) -> !i64-vec
   (if (null edges) arr
-    (let* ((e (car edges)) (src (car e)) (dst (cdr e)))
-      (if (and (fx< dst src) (fx> (fx- (i64-vec-ref ymm-ps (fx+ src 1)) (i64-vec-ref ymm-ps dst)) 0))
+    (let* ((e (car edges)) (src (car e)) (dst (cdr e)) (c (i64-vec-ref scc src)))
+      (if (and (fx< dst src) (fx>= c 0) (fx= c (i64-vec-ref scc dst)) (fx> (i64-vec-ref scc-tier c) 0))
         (let ((idx (if is-end src dst)))
-          (w4e-od-mark-vloops (cdr edges) ymm-ps is-end (i64-vec-set arr idx (fx+ (i64-vec-ref arr idx) 1))))
-        (w4e-od-mark-vloops (cdr edges) ymm-ps is-end arr)))))
+          (w4e-od-mark-vloops (cdr edges) scc scc-tier is-end (i64-vec-set arr idx (fx+ (i64-vec-ref arr idx) 1))))
+        (w4e-od-mark-vloops (cdr edges) scc scc-tier is-end arr)))))
+
+;; One O(E) in-place pass marking vector-loop SCC ids into affine `!i64-vec` `vscc`.
+(def- w4e-od-mark-vsccs (edges (scc &i64-vec) (scc-tier &i64-vec) (vscc !i64-vec)) -> !i64-vec
+  (if (null edges) vscc
+    (let* ((e (car edges)) (src (car e)) (dst (cdr e)) (c (i64-vec-ref scc src)))
+      (if (and (fx< dst src) (fx>= c 0) (fx= c (i64-vec-ref scc dst)) (fx> (i64-vec-ref scc-tier c) 0))
+        (w4e-od-mark-vsccs (cdr edges) scc scc-tier (i64-vec-set vscc c 1))
+        (w4e-od-mark-vsccs (cdr edges) scc scc-tier vscc)))))
+
+;; Count `vbroadcastsd` instructions belonging to any cyclic vector-loop SCC (`vscc[scc[i]] == 1`) in O(N).
+(def- w4e-od-count-vscc-vb (insns (scc &i64-vec) (vscc &i64-vec) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc
+    (let* ((c (i64-vec-ref scc i))
+           (hit (and (fx>= c 0) (fx= (i64-vec-ref vscc c) 1) (s/contains (vec-ref insns i) "vbroadcastsd"))))
+      (w4e-od-count-vscc-vb insns scc vscc (fx+ i 1) n (if hit (fx+ acc 1) acc)))))
 
 ;; Sweep `starts`/`ends[0..n)` in O(N) extracting maximal strictly-disjoint loop regions `(lo . hi)` without merging adjacent loops.
 (def- w4e-od-extract-regions ((starts &i64-vec) (ends &i64-vec) (i i64) (n i64) (depth i64) (start i64) acc)
@@ -1204,12 +1304,21 @@
         (w4e-od-extract-regions starts ends (fx+ i 1) n 0 -1 (cons (cons st1 i) acc))
         (w4e-od-extract-regions starts ends (fx+ i 1) n d2 st1 acc)))))
 
-;; Sum `vbroadcastsd` occurrences inside every disjoint vector loop region in O(|regions|) via O(1) `vb-ps` queries.
-(def- w4e-od-sum-vloop-vb (vloops (vb-ps &i64-vec) (acc i64)) -> i64
-  (if (null vloops) acc
-    (let ((lp (car vloops)))
-      (w4e-od-sum-vloop-vb (cdr vloops) vb-ps
-        (fx+ acc (fx- (i64-vec-ref vb-ps (fx+ (cdr lp) 1)) (i64-vec-ref vb-ps (car lp))))))))
+;; OR the vector-loop SCC tier bits (`1`=`ymm`, `2`=`zmm`) across disjoint region `[k..hi]`.
+(def- w4e-od-region-tier-bits ((scc &i64-vec) (vscc &i64-vec) (scc-tier &i64-vec) (k i64) (hi i64) (bits i64)) -> i64
+  (if (fx> k hi) bits
+    (let* ((c (i64-vec-ref scc k))
+           (b1 (if (and (fx>= c 0) (fx= (i64-vec-ref vscc c) 1)) (fxor bits (i64-vec-ref scc-tier c)) bits)))
+      (w4e-od-region-tier-bits scc vscc scc-tier (fx+ k 1) hi b1))))
+
+;; Count pure-`%ymm` (`tb == 1`) and `%zmm`-containing (`(tb & 2) != 0`) disjoint vector loop regions in O(N) total: `(cons ymm-lps zmm-lps)`.
+(def- w4e-od-count-tier-loops (vloops (scc &i64-vec) (vscc &i64-vec) (scc-tier &i64-vec) (yl i64) (zl i64)) -> (pair i64 i64)
+  (if (null vloops) (cons yl zl)
+    (let* ((lp (car vloops))
+           (tb (w4e-od-region-tier-bits scc vscc scc-tier (car lp) (cdr lp) 0)))
+      (w4e-od-count-tier-loops (cdr vloops) scc vscc scc-tier
+        (if (fx= tb 1) (fx+ yl 1) yl)
+        (if (not (fx= (fxand tb 2) 0)) (fx+ zl 1) zl)))))
 
 ;; Scan `srcs` targeting `k` inside `[lo..hi]` collecting external entries (`src < lo || src > hi`), aborting at `>= 2`.
 (def- w4e-od-ext-srcs (srcs (lo i64) (hi i64) (k i64) (cnt i64) found)
@@ -1230,7 +1339,7 @@
 (def- w4e-od-blk-start (insns (is-tgt &i64-vec) (k i64)) -> i64
   (cond
     ((fx< k 0) 0)
-    ((w4e-od-cf-p (vec-ref insns k)) (fx+ k 1))
+    ((or (w4e-od-cf-p (vec-ref insns k)) (w4e-od-vzero-p (vec-ref insns k)) (w4e-od-call-p (vec-ref insns k))) (fx+ k 1))
     ((fx= (i64-vec-ref is-tgt k) 1) k)
     ((fx= k 0) 0)
     (t (w4e-od-blk-start insns is-tgt (fx- k 1)))))
@@ -1244,7 +1353,8 @@
         (let* ((ed (cdr ext)) (src (car ed)) (kind (cdr ed))
                (end-idx (cond
                           ((fx>= kind 0) (if (fx= (i64-vec-ref is-tgt src) 1) -1 (fx- src 1)))
-                          ((w4e-od-cf-p (vec-ref insns src)) -1)
+                          ((or (w4e-od-cf-p (vec-ref insns src)) (w4e-od-vzero-p (vec-ref insns src))
+                               (w4e-od-call-p (vec-ref insns src))) -1)
                           (t src))))
           (if (fx< end-idx 0) 0
             (let ((st (w4e-od-blk-start insns is-tgt end-idx)))
@@ -1259,32 +1369,47 @@
       (w4e-od-min-dom-pre (cdr vloops) insns is-tgt in-srcs live-ft mvb-ps
         (if (or (fx< best 0) (fx< c best)) c best)))))
 
-;; Strictly worst-case O(N) affine `!i64-vec` CFG dominance analysis of disassembly `ot`: `(list nvl pre-mem in-lp spills zmm)`.
+;; Strictly worst-case O(N) affine `!i64-vec` CFG dominance + SCC analysis of disassembly `ot`:
+;; `(list nvl pre-mem in-lp spills zmm ymm-lps zmm-lps)`.
 (def- w4e-od-analyze-hoist ((ot str))
   (let* ((raw (w4e-od-parse-insns ot 0 (len ot) nil))
          (n (w4d-list-len raw 0)))
-    (if (fx= n 0) (list 0 0 99 99 99)
+    (if (fx= n 0) (list 0 0 99 99 99 0 0)
       (let* ((fi (w4e-od-fill-insns raw 0 (vec-make n "") (map) 0 nil 0))
              (insns (nth 0 fi)) (a2i (nth 1 fi)) (spills (nth 2 fi)) (ind-jmp (nth 3 fi)) (zmm (nth 4 fi))
-             ((ymm-ps !i64-vec) (w4e-od-fill-ps insns 0 n 0 (i64-vec-make (fx+ n 1) 0)))
-             ((vb-ps !i64-vec) (w4e-od-fill-ps insns 0 n 1 (i64-vec-make (fx+ n 1) 0)))
-             ((mvb-ps !i64-vec) (w4e-od-fill-ps insns 0 n 2 (i64-vec-make (fx+ n 1) 0)))
+             ((mvb-ps !i64-vec) (w4e-od-fill-mvb-ps insns 0 n (i64-vec-make (fx+ n 1) 0)))
              (eb (w4e-od-build-edges insns 0 n a2i (map) nil))
-             (in-srcs (car eb)) (edges (cdr eb))
+             ((tgt !i64-vec) (w4e-od-mark-jmp-tgts (cdr eb) (i64-vec-make n -1)))
+             ((reach !i64-vec) (w4e-od-mark-reach (list 0) n insns tgt (i64-vec-make n 0)))
+             (rf (w4e-od-filter-edges (cdr eb) reach (map) nil))
+             (in-srcs (car rf)) (edges (cdr rf))
              ((is-tgt !i64-vec) (w4e-od-mark-tgts edges (i64-vec-make n 0)))
-             ((live-ft !i64-vec) (w4e-od-build-live-ft insns is-tgt 0 n 1 (i64-vec-make n 0)))
-             ((starts !i64-vec) (w4e-od-mark-vloops edges ymm-ps nil (i64-vec-make n 0)))
-             ((ends !i64-vec) (w4e-od-mark-vloops edges ymm-ps t (i64-vec-make n 0)))
+             (order (w4e-od-scc-dfs1 0 n nil insns tgt reach (i64-vec-make n 0) nil))
+             ((scc !i64-vec) (w4e-od-scc-dfs2 order nil insns in-srcs reach 0 (i64-vec-make n -1)))
+             ((scc-tier !i64-vec) (w4e-od-fill-scc-tier insns scc 0 n (i64-vec-make (fx+ n 1) 0)))
+             ((vscc !i64-vec) (w4e-od-mark-vsccs edges scc scc-tier (i64-vec-make (fx+ n 1) 0)))
+             ((live-ft !i64-vec) (w4e-od-build-live-ft insns reach 0 n (i64-vec-make n 0)))
+             ((starts !i64-vec) (w4e-od-mark-vloops edges scc scc-tier nil (i64-vec-make n 0)))
+             ((ends !i64-vec) (w4e-od-mark-vloops edges scc scc-tier t (i64-vec-make n 0)))
              (vloops (w4e-od-extract-regions starts ends 0 n 0 -1 nil))
              (nvl (w4d-list-len vloops 0))
-             (in-lp (if (fx> nvl 0) (w4e-od-sum-vloop-vb vloops vb-ps 0) 99))
+             (tlps (w4e-od-count-tier-loops vloops scc vscc scc-tier 0 0))
+             (in-lp (if (fx> nvl 0) (w4e-od-count-vscc-vb insns scc vscc 0 n 0) 99))
              (pre-mem (if (or (fx= nvl 0) ind-jmp) 0
                         (w4e-od-min-dom-pre vloops insns is-tgt in-srcs live-ft mvb-ps -1))))
-        (list nvl pre-mem in-lp spills zmm)))))
+        (list nvl pre-mem in-lp spills zmm (car tlps) (cdr tlps))))))
 
-;; Verify x86-64 `objdump` of `splat-f64-direct!` hoists `>= 4` mem `vbroadcastsd` into a strictly dominating preheader
-;; block (`0` inside any vector loop, `0` `%rbp)`/`%ymm` spills), plus 5 negative CFG dominance & multi-loop self-checks.
-(def- check-w4e-x64-hoisted-splats ((alien str) (objdump str) (e-src str) (work str)) -> i64 (!io !exec !fs !fs-ro)
+;; True when `w4e-od-analyze-hoist` result `(nvl pre-mem in-lp spills zmm ymm-lps zmm-lps)` satisfies both x86-64 SysV `-O2` tiers unconditionally.
+(def- w4e-od-hoist-ok-p (res) -> bool
+  (and (fx>= (nth 0 res) 2)
+       (fx>= (nth 5 res) 1)
+       (fx>= (nth 6 res) 1)
+       (fx>= (nth 1 res) 4)
+       (fx= (nth 2 res) 0)
+       (fx= (nth 3 res) 0)))
+
+;; Self-test preheader dominance and barrier rejection (`bypass`/`merge`/`nop`/`entry`/`vzero*`/`call` + trampoline).
+(def- check-w4e-od-hoist-dom-tests () -> i64 !io
   (let* ((neg-byp (w4e-od-analyze-hoist
                     (cat "  1000:\t74 1e       \tje     1020\n"
                          "  1002:\tc4 c2 7d 19 \tvbroadcastsd 0xb(%r11),%ymm1\n"
@@ -1326,7 +1451,59 @@
                          "    1029:\t62 d2 fd 48 19 a3 23 \tvbroadcastsd 0x23(%r11),%zmm4\n"
                          "    1030:\t00 00 00 \n"
                          "    1033:\teb d4                \tjmp    1009 <_start+0x9>\n")))
-         (neg-2lp (w4e-od-analyze-hoist
+         (neg-vz (w4e-od-analyze-hoist
+                   (cat "  1002:\tc4 c2 7d 19 \tvbroadcastsd 0xb(%r11),%ymm1\n"
+                        "  1008:\tc4 c2 7d 19 \tvbroadcastsd 0x13(%r11),%ymm2\n"
+                        "  100e:\tc4 c2 7d 19 \tvbroadcastsd 0x1b(%r11),%ymm3\n"
+                        "  1014:\tc4 c2 7d 19 \tvbroadcastsd 0x23(%r11),%ymm4\n"
+                        "  101a:\tc5 f8 77    \tvzeroupper\n"
+                        "  1020:\tc4 c1 7d 10 \tvmovupd 0xb(%r11),%ymm5\n"
+                        "  1026:\t72 f8       \tjb     1020\n")))
+         (neg-vza (w4e-od-analyze-hoist
+                    (cat "  1002:\tc4 c2 7d 19 \tvbroadcastsd 0xb(%r11),%ymm1\n"
+                         "  1008:\tc4 c2 7d 19 \tvbroadcastsd 0x13(%r11),%ymm2\n"
+                         "  100e:\tc4 c2 7d 19 \tvbroadcastsd 0x1b(%r11),%ymm3\n"
+                         "  1014:\tc4 c2 7d 19 \tvbroadcastsd 0x23(%r11),%ymm4\n"
+                         "  101a:\tc5 fc 77    \tvzeroall\n"
+                         "  101e:\t90          \tnop\n"
+                         "  1020:\tc4 c1 7d 10 \tvmovupd 0xb(%r11),%ymm5\n"
+                         "  1026:\t72 f8       \tjb     1020\n")))
+         (neg-call (w4e-od-analyze-hoist
+                     (cat "  1002:\tc4 c2 7d 19 \tvbroadcastsd 0xb(%r11),%ymm1\n"
+                          "  1008:\tc4 c2 7d 19 \tvbroadcastsd 0x13(%r11),%ymm2\n"
+                          "  100e:\tc4 c2 7d 19 \tvbroadcastsd 0x1b(%r11),%ymm3\n"
+                          "  1014:\tc4 c2 7d 19 \tvbroadcastsd 0x23(%r11),%ymm4\n"
+                          "  101a:\te8 00 00 00 \tcall   2000 <foo>\n"
+                          "  101f:\t90          \tnop\n"
+                          "  1020:\tc4 c1 7d 10 \tvmovupd 0xb(%r11),%ymm5\n"
+                          "  1026:\t72 f8       \tjb     1020\n")))
+         (pos-trm (w4e-od-analyze-hoist
+                    (cat "  1000:\t75 2e       \tjne    1030\n"
+                         "  1002:\tc3          \tret\n"
+                         "  1004:\t62 d2 fd 48 \tvbroadcastsd 0xb(%r11),%zmm1\n"
+                         "  100a:\t62 d2 fd 48 \tvbroadcastsd 0x13(%r11),%zmm2\n"
+                         "  1010:\t62 d2 fd 48 \tvbroadcastsd 0x1b(%r11),%zmm3\n"
+                         "  1016:\t62 d2 fd 48 \tvbroadcastsd 0x23(%r11),%zmm4\n"
+                         "  1020:\t62 d1 fd 48 \tvmovupd 0xb(%r11),%zmm5\n"
+                         "  1026:\t72 f8       \tjb     1020\n"
+                         "  1028:\tc3          \tret\n"
+                         "  1030:\teb d2       \tjmp    1004\n"))))
+    (ck (and (fx= (nth 0 neg-byp) 1) (fx= (nth 1 neg-byp) 0) (fx= (nth 5 neg-byp) 1) (fx= (nth 6 neg-byp) 0)
+             (fx= (nth 0 neg-mid) 1) (fx= (nth 1 neg-mid) 2)
+             (fx= (nth 0 neg-nop) 1) (fx= (nth 1 neg-nop) 0)
+             (fx= (nth 0 neg-ent) 1) (fx= (nth 1 neg-ent) 0) (fx= (nth 4 neg-ent) 4)
+             (fx= (nth 0 neg-vz) 1) (fx= (nth 1 neg-vz) 0)
+             (fx= (nth 0 neg-vza) 1) (fx= (nth 1 neg-vza) 0)
+             (fx= (nth 0 neg-call) 1) (fx= (nth 1 neg-call) 0)
+             (fx= (nth 0 pos-trm) 1) (fx= (nth 1 pos-trm) 4) (fx= (nth 2 pos-trm) 0)
+             (fx= (nth 4 pos-trm) 5) (fx= (nth 5 pos-trm) 0) (fx= (nth 6 pos-trm) 1))
+      "w4e x64 O(N) dominance verifier rejects bypass/merge/nop/entry/vzero*/call & accepts trampolined preheader"
+      (cat "byp=" (str neg-byp) " mid=" (str neg-mid) " nop=" (str neg-nop) " ent=" (str neg-ent)
+           " vz=" (str neg-vz) " vza=" (str neg-vza) " call=" (str neg-call) " trm=" (str pos-trm)))))
+
+;; Self-test SCC membership, entry reachability (`neg-dead`), mixed-tier isolation, and `w4e-od-hoist-ok-p` tier predicates.
+(def- check-w4e-od-hoist-scc-tests () -> i64 !io
+  (let* ((neg-2lp (w4e-od-analyze-hoist
                     (cat "  1002:\tc4 c2 7d 19 \tvbroadcastsd 0xb(%r11),%ymm1\n"
                          "  1008:\tc4 c2 7d 19 \tvbroadcastsd 0x13(%r11),%ymm2\n"
                          "  100e:\tc4 c2 7d 19 \tvbroadcastsd 0x1b(%r11),%ymm3\n"
@@ -1335,24 +1512,94 @@
                          "  1026:\t72 f8       \tjb     1020\n"
                          "  1030:\tc4 c2 7d 19 \tvbroadcastsd 0xb(%r11),%ymm1\n"
                          "  1036:\t72 f8       \tjb     1030\n")))
-         (fn-neg (ck (and (fx= (nth 0 neg-byp) 1) (fx= (nth 1 neg-byp) 0)
-                          (fx= (nth 0 neg-mid) 1) (fx= (nth 1 neg-mid) 2)
-                          (fx= (nth 0 neg-nop) 1) (fx= (nth 1 neg-nop) 0)
-                          (fx= (nth 0 neg-ent) 1) (fx= (nth 1 neg-ent) 0) (fx= (nth 4 neg-ent) 4)
-                          (fx= (nth 0 neg-2lp) 2) (fx>= (nth 2 neg-2lp) 1))
-                   "w4e x64 O(N) dominance verifier rejects bypass je, mid-preheader merge, targeted nop, entry loop & 2nd-loop vb"
-                   (cat "byp=" (str neg-byp) " mid=" (str neg-mid) " nop=" (str neg-nop)
-                        " ent=" (str neg-ent) " 2lp=" (str neg-2lp)))))
+         (neg-zmm (w4e-od-analyze-hoist
+                    (cat "  1002:\t62 d2 fd 48 \tvbroadcastsd 0xb(%r11),%zmm1\n"
+                         "  1020:\t62 d2 fd 48 \tvbroadcastsd 0x13(%r11),%zmm2\n"
+                         "  1026:\t72 f8       \tjb     1020\n")))
+         (neg-mix (w4e-od-analyze-hoist
+                    (cat "  1002:\t62 d2 fd 48 \tvbroadcastsd 0xb(%r11),%zmm1\n"
+                         "  1008:\t62 d2 fd 48 \tvbroadcastsd 0x13(%r11),%zmm2\n"
+                         "  100e:\t62 d2 fd 48 \tvbroadcastsd 0x1b(%r11),%zmm3\n"
+                         "  1014:\t62 d2 fd 48 \tvbroadcastsd 0x23(%r11),%zmm4\n"
+                         "  1020:\t62 d1 fd 48 \tvmovupd 0xb(%r11),%zmm5\n"
+                         "  1026:\tc5 fc 57 c0 \tvxorps %ymm0,%ymm0,%ymm0\n"
+                         "  102a:\t72 f4       \tjb     1020\n")))
+         (neg-dead (w4e-od-analyze-hoist
+                     (cat "  1000:\tc4 c2 7d 19 \tvbroadcastsd 0xb(%r11),%ymm1\n"
+                          "  1006:\tc4 c2 7d 19 \tvbroadcastsd 0x13(%r11),%ymm2\n"
+                          "  100c:\tc4 c2 7d 19 \tvbroadcastsd 0x1b(%r11),%ymm3\n"
+                          "  1012:\tc4 c2 7d 19 \tvbroadcastsd 0x23(%r11),%ymm4\n"
+                          "  1020:\tc4 c1 7d 10 \tvmovupd 0xb(%r11),%ymm5\n"
+                          "  1026:\t72 f8       \tjb     1020\n"
+                          "  1028:\tc3          \tret\n"
+                          "  1030:\t62 d2 fd 48 \tvbroadcastsd 0xb(%r11),%zmm1\n"
+                          "  1036:\t62 d2 fd 48 \tvbroadcastsd 0x13(%r11),%zmm2\n"
+                          "  103c:\t62 d2 fd 48 \tvbroadcastsd 0x1b(%r11),%zmm3\n"
+                          "  1042:\t62 d2 fd 48 \tvbroadcastsd 0x23(%r11),%zmm4\n"
+                          "  1048:\teb 06       \tjmp    1050\n"
+                          "  1050:\t62 d1 fd 48 \tvmovupd 0xb(%r11),%zmm5\n"
+                          "  1056:\t72 f8       \tjb     1050\n")))
+         (neg-scc (w4e-od-analyze-hoist
+                    (cat "  1002:\tc4 c2 7d 19 \tvbroadcastsd 0xb(%r11),%ymm1\n"
+                         "  1008:\tc4 c2 7d 19 \tvbroadcastsd 0x13(%r11),%ymm2\n"
+                         "  100e:\tc4 c2 7d 19 \tvbroadcastsd 0x1b(%r11),%ymm3\n"
+                         "  1014:\tc4 c2 7d 19 \tvbroadcastsd 0x23(%r11),%ymm4\n"
+                         "  1020:\tc4 c1 7d 10 \tvmovupd 0xb(%r11),%ymm5\n"
+                         "  1026:\t74 08       \tje     1030\n"
+                         "  1028:\t48 ff c8    \tdec    %rax\n"
+                         "  102b:\t72 f3       \tjb     1020\n"
+                         "  102d:\tc3          \tret\n"
+                         "  1030:\tc4 c2 7d 19 \tvbroadcastsd 0xb(%r11),%ymm6\n"
+                         "  1036:\teb f0       \tjmp    1028\n")))
+         (pos-scc (w4e-od-analyze-hoist
+                    (cat "  1002:\tc4 c2 7d 19 \tvbroadcastsd 0xb(%r11),%ymm1\n"
+                         "  1008:\tc4 c2 7d 19 \tvbroadcastsd 0x13(%r11),%ymm2\n"
+                         "  100e:\tc4 c2 7d 19 \tvbroadcastsd 0x1b(%r11),%ymm3\n"
+                         "  1014:\tc4 c2 7d 19 \tvbroadcastsd 0x23(%r11),%ymm4\n"
+                         "  1020:\tc4 c1 7d 10 \tvmovupd 0xb(%r11),%ymm5\n"
+                         "  1026:\t74 08       \tje     1030\n"
+                         "  1028:\t75 0e       \tjne    1038\n"
+                         "  102a:\t48 ff c8    \tdec    %rax\n"
+                         "  102d:\t72 f1       \tjb     1020\n"
+                         "  102f:\tc3          \tret\n"
+                         "  1030:\tc4 c2 7d 19 \tvbroadcastsd 0xb(%r11),%ymm6\n"
+                         "  1036:\tc3          \tret\n"
+                         "  1038:\t48 ff c8    \tdec    %rax\n"
+                         "  103b:\t72 e3       \tjb     1020\n"
+                         "  103d:\tc3          \tret\n")))
+         (t-1y (not (w4e-od-hoist-ok-p '(1 4 0 0 0 1 0))))
+         (t-2y (not (w4e-od-hoist-ok-p '(2 4 0 0 0 2 0))))
+         (t-2z (not (w4e-od-hoist-ok-p '(2 4 0 0 8 0 2))))
+         (t-ok (w4e-od-hoist-ok-p '(2 4 0 0 8 1 1))))
+    (ck (and (fx= (nth 0 neg-2lp) 2) (fx>= (nth 2 neg-2lp) 1) (fx= (nth 5 neg-2lp) 2)
+             (fx= (nth 0 neg-zmm) 1) (fx= (nth 2 neg-zmm) 1) (fx= (nth 4 neg-zmm) 2) (fx= (nth 5 neg-zmm) 0) (fx= (nth 6 neg-zmm) 1)
+             (fx= (nth 0 neg-mix) 1) (fx= (nth 5 neg-mix) 0) (fx= (nth 6 neg-mix) 1)
+             (fx= (nth 0 neg-dead) 1) (fx= (nth 5 neg-dead) 1) (fx= (nth 6 neg-dead) 0) (not (w4e-od-hoist-ok-p neg-dead))
+             (fx= (nth 0 neg-scc) 1) (fx= (nth 2 neg-scc) 1)
+             (fx= (nth 0 pos-scc) 1) (fx= (nth 1 pos-scc) 4) (fx= (nth 2 pos-scc) 0) (fx= (nth 5 pos-scc) 1) (fx= (nth 6 pos-scc) 0)
+             t-1y t-2y t-2z t-ok)
+      "w4e x64 O(N) SCC+reachability verifier rejects 2nd-loop/zmm/mix/dead-zmm/SCC/1-YMM/2-YMM/2-ZMM & excludes acyclic vb"
+      (cat "2lp=" (str neg-2lp) " zmm=" (str neg-zmm) " mix=" (str neg-mix) " dead=" (str neg-dead)
+           " scc=" (str neg-scc) " pscc=" (str pos-scc) " tiers=" (str (list t-1y t-2y t-2z t-ok))))))
+
+;; Run all synthetic dominance, barrier, SCC, entry-reachability, and tier-predicate self-tests.
+(def- check-w4e-od-hoist-self-tests () -> i64 !io
+  (fx+ (check-w4e-od-hoist-dom-tests) (check-w4e-od-hoist-scc-tests)))
+
+;; Verify x86-64 `objdump` of `splat-f64-direct!` hoists `>= 4` mem `vbroadcastsd` into a strictly dominating preheader
+;; block for BOTH pure-AVX2 (`%ymm`) and AVX-512 (`%zmm`) vector loops (`0` in-loop, `0` spills), plus CFG self-checks.
+(def- check-w4e-x64-hoisted-splats ((alien str) (objdump str) (e-src str) (work str)) -> i64 (!io !exec !fs !fs-ro)
+  (let ((fn-neg (check-w4e-od-hoist-self-tests)))
     (if (fx= (len objdump) 0)
       (progn (print "[SKIP] w4e x64 splat-f64-direct! hoist check: objdump not available") fn-neg)
       (let* ((ex (jpath work "w4e_x64_hoist"))
              (cx (sh/exec-cmd (list alien "--lib-dir" "lib" "--file" e-src "-O2" "-g" "--bin" ex) ""))
              (od (if (fx= (vec-ref cx 0) 0) (sh/exec-cmd (list objdump "-d" "--disassemble=splat-f64-direct!" ex) "") (vec 1 "" "cx failed")))
-             (res (if (fx= (vec-ref od 0) 0) (w4e-od-analyze-hoist (vec-ref od 1)) (list 0 0 99 99 99))))
+             (res (if (fx= (vec-ref od 0) 0) (w4e-od-analyze-hoist (vec-ref od 1)) (list 0 0 99 99 99 0 0))))
         (fx+ fn-neg
-          (ck (and (fx= (vec-ref cx 0) 0) (fx= (vec-ref od 0) 0) (fx>= (nth 0 res) 1)
-                   (fx>= (nth 1 res) 4) (fx= (nth 2 res) 0) (fx= (nth 3 res) 0) (fx= (nth 4 res) 0))
+          (ck (and (fx= (vec-ref cx 0) 0) (fx= (vec-ref od 0) 0) (w4e-od-hoist-ok-p res))
             (cat "w4e x64 splat-f64-direct! O(N) dominating-preheader hoist (vloops=" (str (nth 0 res))
+                 ", pure_ymm_loops=" (str (nth 5 res)) ", zmm_loops=" (str (nth 6 res))
                  ", pre_mem_vb=" (str (nth 1 res)) ", in_loop_vb=" (str (nth 2 res))
                  ", rbp_spills=" (str (nth 3 res)) ", zmm=" (str (nth 4 res)) ")")
             (cat "res=" (str res) " " (vec-ref cx 2) (vec-ref od 2))))))))

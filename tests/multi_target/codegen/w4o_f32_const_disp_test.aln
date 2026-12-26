@@ -564,26 +564,237 @@
         (parse-hex ln (fx+ px 3) pr 0)
         (parse-rsp-sub-lines (cdr ls))))))
 
-;; True when stripped disassembly line `code` is an AVX arithmetic instruction reading `%ymm15` as a source operand.
-(def- avx-arith-reads-ymm15-p ((code str)) -> bool
-  (and (s/contains code "%ymm15,")
+;; True when stripped disassembly line `code` is an AVX arithmetic instruction reading `reg` as a source operand.
+(def- avx-arith-reads-reg-p ((code str) (reg str)) -> bool
+  (and (s/contains code (cat reg ","))
        (or (s/contains code "vaddps ") (s/contains code "vsubps ") (s/contains code "vmulps ")
            (s/contains code "vdivps ") (s/contains code "vminps ") (s/contains code "vmaxps ")
            (s/contains code "vaddpd ") (s/contains code "vsubpd ") (s/contains code "vmulpd ")
            (s/contains code "vdivpd ") (s/contains code "vminpd ") (s/contains code "vmaxpd "))))
 
-;; Scan `bc-hoist` disassembly lines for `(bcasts ymm15-bcast-defs subsequent-ymm15-arith-uses)`.
-(def- scan-bc-hoist-dis ((ls (list str)) (seen-def bool) (bcasts i64) (defs i64) (uses i64)) -> (list i64)
-  (if (null ls) (list bcasts defs uses)
+;; True when stripped AT&T disassembly line `code` ends with destination operand `suf`.
+(def- ends-with-p ((code str) (suf str)) -> bool
+  (let ((n (len code)) (m (len suf)))
+    (and (fx>= n m) (equal (sub code (fx- n m) n) suf))))
+
+;; Return the index of the last occurrence of byte `ch` in `s[0..i)`, or `-1`.
+(def- rfind-byte ((s str) (ch i64) (i i64)) -> i64
+  (cond ((fx<= i 0) -1) ((fx= (at s (fx- i 1)) ch) (fx- i 1)) (t (rfind-byte s ch (fx- i 1)))))
+
+;; Strip trailing `{...}` opmask/zeroing suffixes from `code` without touching earlier `{1toN}` decorators.
+(def- strip-opmask ((code str)) -> str
+  (let ((n (len code)))
+    (if (and (fx> n 0) (fx= (at code (fx- n 1)) 125))
+      (let ((lb (rfind-byte code 123 (fx- n 1))))
+        (if (fx>= lb 0) (strip-opmask (s/trim (sub code 0 lb))) code))
+      code)))
+
+;; Skip ASCII spaces and tabs in `s` starting at `i`.
+(def- bc-skip-ws ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (or (fx= (at s i) 32) (fx= (at s i) 9))) (bc-skip-ws s (fx+ i 1) n) i))
+
+;; Find end index of the token starting at `i` (up to space, tab, `<`, or end of `s`).
+(def- bc-tok-end ((s str) (i i64) (n i64)) -> i64
+  (if (and (fx< i n) (not (fx= (at s i) 32)) (not (fx= (at s i) 9)) (not (fx= (at s i) 60)))
+    (bc-tok-end s (fx+ i 1) n) i))
+
+;; Extract the instruction mnemonic and operand-start offset `(mnem . rest-idx)` from stripped disassembly `code`, skipping prefixes.
+(def- bc-mnem ((code str) (i i64)) -> (pair str i64)
+  (let* ((n (len code)) (p (bc-skip-ws code i n)) (e (bc-tok-end code p n)) (tok (sub code p e)))
+    (if (and (fx< e n) (member tok '("rep" "repz" "repne" "bnd" "notrack" "cs" "ds" "data16")))
+      (bc-mnem code e)
+      (cons tok e))))
+
+;; True when mnemonic `m` cannot fall through (`jmp`/`jmpq`/`ret`/`retq`/`ud2`).
+(def- bc-term-p ((m str)) -> bool (member m '("jmp" "jmpq" "ret" "retq" "ud2")))
+
+;; True when mnemonic `m` is a `call`/`callq` (which clobbers caller-saved XMM/YMM/ZMM registers on SysV x86-64).
+(def- bc-call-p ((m str)) -> bool (or (equal m "call") (equal m "callq")))
+
+;; True when stripped disassembly `code` is an indirect jump (`j*` with `*` operand).
+(def- bc-ind-jmp-p ((code str)) -> bool
+  (let* ((me (bc-mnem code 0)) (m (car me)) (e (cdr me)))
+    (and (fx>= (len m) 2) (fx= (at m 0) 106) (s/contains (sub code e (len code)) "*"))))
+
+;; Parse `(addr . code)` entries from `ls`, skipping empty/header lines; fail closed (`nil`) on any indirect jump.
+(def- bc-parse-lines ((ls (list str)) (acc (list any))) -> (list any)
+  (if (null ls) (reverse acc)
     (let* ((ln (car ls)) (hc (string-find ln "#" 0))
-           (code (s/trim (if (fx>= hc 0) (sub ln 0 hc) ln)))
+           (raw (s/trim (if (fx>= hc 0) (sub ln 0 hc) ln))))
+      (if (or (fx= (len raw) 0) (ends-with-p raw ">:"))
+        (bc-parse-lines (cdr ls) acc)
+        (let* ((col (string-find raw ":" 0))
+               (addr (if (fx> col 0) (parse-hex raw 0 col 0) -1))
+               (code (if (fx>= addr 0) (s/trim (sub raw (fx+ col 1) (len raw))) raw)))
+          (if (and (fx> (len code) 0) (bc-ind-jmp-p code))
+            nil
+            (bc-parse-lines (cdr ls) (if (fx> (len code) 0) (cons (cons addr code) acc) acc))))))))
+
+;; Populate `codes` vector and `a2i` (`addr -> idx`) map from parsed `(addr . code)` list `items`.
+(def- bc-fill-nodes ((items (list any)) (i i64) codes a2i) -> (pair any any)
+  (if (null items) (cons codes a2i)
+    (let* ((it (car items)) (a (car it)) (c (cdr it)))
+      (bc-fill-nodes (cdr items) (fx+ i 1) (vec-set codes i c) (if (fx>= a 0) (put a2i a i) a2i)))))
+
+;; Extract direct jump target index in `a2i` from `code`, `-2` on indirect jump, or `-1`.
+(def- bc-jmp-tgt ((code str) a2i) -> i64
+  (let* ((me (bc-mnem code 0)) (m (car me)) (e (cdr me)))
+    (if (and (fx>= (len m) 2) (fx= (at m 0) 106))
+      (if (s/contains (sub code e (len code)) "*")
+        -2
+        (let* ((n (len code)) (p (bc-skip-ws code e n)) (q (bc-tok-end code p n))
+               (a (if (fx> q p) (parse-hex code p q 0) -1)))
+          (if (and (fx>= a 0) (has a2i a)) (get a2i a) -1)))
+      -1)))
+
+;; Build CFG successor arrays (`fall`, `tgt`) and predecessor map `preds` over `codes[0..n)`.
+(def- bc-build-cfg (codes a2i (i i64) (n i64) fall tgt preds) -> (list any)
+  (if (fx>= i n) (list fall tgt preds)
+    (let* ((c (vec-ref codes i)) (m (car (bc-mnem c 0)))
+           (f (if (and (fx< (fx+ i 1) n) (not (bc-term-p m))) 1 0))
+           (t1 (bc-jmp-tgt c a2i))
+           (p1 (if (fx= f 1) (put preds (fx+ i 1) (cons i (if (has preds (fx+ i 1)) (get preds (fx+ i 1)) nil))) preds))
+           (p2 (if (fx>= t1 0) (put p1 t1 (cons i (if (has p1 t1) (get p1 t1) nil))) p1)))
+      (bc-build-cfg codes a2i (fx+ i 1) n (vec-set fall i f) (vec-set tgt i t1) p2))))
+
+;; Iterative DFS from entry node 0 marking reachable nodes in `reach`.
+(def- bc-mark-reach ((stk (list i64)) fall tgt (reach !i64-vec)) -> !i64-vec
+  (if (null stk) reach
+    (let ((u (car stk)) (rest (cdr stk)))
+      (if (fx= (i64-vec-ref reach u) 1)
+        (bc-mark-reach rest fall tgt reach)
+        (let* ((s1 (if (fx= (vec-ref fall u) 1) (cons (fx+ u 1) rest) rest))
+               (ti (vec-ref tgt u))
+               (s2 (if (fx>= ti 0) (cons ti s1) s1)))
+          (bc-mark-reach s2 fall tgt (i64-vec-set reach u 1)))))))
+
+;; Transfer 2-bit must-availability mask (`1`=`%ymm15`, `2`=`%zmm15`) across instruction `code`.
+(def- bc-xfer ((st i64) (code str)) -> i64
+  (let* ((dst (strip-opmask code))
+         (is-bc (s/contains code "vbroadcastss "))
+         (is-yd (and is-bc (ends-with-p code ",%ymm15")))
+         (is-zd (and is-bc (ends-with-p code ",%zmm15")))
+         (wr15 (or (ends-with-p dst ",%xmm15") (ends-with-p dst ",%ymm15") (ends-with-p dst ",%zmm15")
+                   (s/contains code "vzeroupper") (s/contains code "vzeroall") (bc-call-p (car (bc-mnem code 0))))))
+    (cond (is-yd 1) (is-zd 2) (wr15 0) (t st))))
+
+;; Initialize `av-in` (0 at entry, 3 at reachable non-entry nodes) and `av-out` for forward must-availability.
+(def- bc-init-avail (codes (reach &i64-vec) (i i64) (n i64) av-in av-out) -> (pair any any)
+  (if (fx>= i n) (cons av-in av-out)
+    (let* ((rc (fx= (i64-vec-ref reach i) 1))
+           (iv (if (and rc (fx> i 0)) 3 0))
+           (ov (if rc (bc-xfer iv (vec-ref codes i)) 0)))
+      (bc-init-avail codes reach (fx+ i 1) n (vec-set av-in i iv) (vec-set av-out i ov)))))
+
+;; Intersect `av-out[p]` across all reachable predecessors `p` in `ps`.
+(def- bc-meet-preds ((ps (list i64)) (reach &i64-vec) av-out (acc i64) (got bool)) -> i64
+  (if (null ps) (if got acc 0)
+    (let ((p (car ps)))
+      (if (fx= (i64-vec-ref reach p) 1)
+        (bc-meet-preds (cdr ps) reach av-out (fxand acc (vec-ref av-out p)) t)
+        (bc-meet-preds (cdr ps) reach av-out acc got)))))
+
+;; Run one forward sweep updating `av-in`/`av-out` for nodes `i..n-1`; returns `(changed av-in av-out)`.
+(def- bc-df-sweep (codes preds (reach &i64-vec) (i i64) (n i64) av-in av-out (chg bool)) -> (list any)
+  (cond
+    ((fx>= i n) (list chg av-in av-out))
+    ((not (fx= (i64-vec-ref reach i) 1))
+     (bc-df-sweep codes preds reach (fx+ i 1) n av-in av-out chg))
+    (t
+     (let* ((ps (if (has preds i) (get preds i) nil))
+            (nv (bc-meet-preds ps reach av-out 3 nil)))
+       (if (fx= nv (vec-ref av-in i))
+         (bc-df-sweep codes preds reach (fx+ i 1) n av-in av-out chg)
+         (bc-df-sweep codes preds reach (fx+ i 1) n
+           (vec-set av-in i nv) (vec-set av-out i (bc-xfer nv (vec-ref codes i))) t))))))
+
+;; Iterate forward must-availability to its greatest fixpoint (converges in <= 2*n updates).
+(def- bc-df-fix (codes preds (reach &i64-vec) (n i64) av-in av-out) -> any
+  (let ((r (bc-df-sweep codes preds reach 1 n av-in av-out nil)))
+    (if (nth 0 r) (bc-df-fix codes preds reach n (nth 1 r) (nth 2 r)) (nth 1 r))))
+
+;; Tally `(tb yb yd yu zb zd zu hz)` using CFG reachability and must-availability `av-in`.
+(def- bc-tally (codes (reach &i64-vec) av-in (i i64) (n i64) (tb i64) (yb i64) (yd i64) (yu i64) (zb i64) (zd i64) (zu i64) (hz i64)) -> (list i64)
+  (if (fx>= i n) (list tb yb yd yu zb zd zu hz)
+    (let* ((code (vec-ref codes i))
+           (rc (fx= (i64-vec-ref reach i) 1))
+           (av (vec-ref av-in i))
            (is-bc (s/contains code "vbroadcastss "))
-           (is-def (and is-bc (fx>= (len code) 7) (equal (sub code (fx- (len code) 7) (len code)) ",%ymm15")))
-           (is-use (and seen-def (not is-bc) (avx-arith-reads-ymm15-p code))))
-      (scan-bc-hoist-dis (cdr ls) (or seen-def is-def)
-        (if is-bc (fx+ bcasts 1) bcasts)
-        (if is-def (fx+ defs 1) defs)
-        (if is-use (fx+ uses 1) uses)))))
+           (is-yb (and is-bc (s/contains code ",%ymm")))
+           (is-zb (and is-bc (s/contains code ",%zmm")))
+           (is-yd (and is-bc (ends-with-p code ",%ymm15")))
+           (is-zd (and is-bc (ends-with-p code ",%zmm15")))
+           (is-yu (and rc (not (fx= (fxand av 1) 0)) (not is-bc) (avx-arith-reads-reg-p code "%ymm15")))
+           (is-zu (and rc (not (fx= (fxand av 2) 0)) (not is-bc) (avx-arith-reads-reg-p code "%zmm15"))))
+      (bc-tally codes reach av-in (fx+ i 1) n
+        (if is-bc (fx+ tb 1) tb)
+        (if is-yb (fx+ yb 1) yb) (if is-yd (fx+ yd 1) yd) (if is-yu (fx+ yu 1) yu)
+        (if is-zb (fx+ zb 1) zb) (if is-zd (fx+ zd 1) zd) (if is-zu (fx+ zu 1) zu)
+        (if (or (fx> hz 0) (s/contains code "%zmm")) 1 0)))))
+
+;; Scan `bc-hoist` disassembly for `(tb yb yd yu zb zd zu hz)` via reachable-CFG forward must-availability,
+;; invalidating `%ymm15`/`%zmm15` across cross-alias/opmask/call/`vzeroupper`/`vzeroall` writes and bypassing branches.
+(def- scan-bc-hoist-dis ((ls (list str))) -> (list i64)
+  (let* ((items (bc-parse-lines ls nil)) (n (len items)))
+    (if (fx= n 0) (list 0 0 0 0 0 0 0 0)
+      (let* ((na (bc-fill-nodes items 0 (vec-make n "") (map))) (codes (car na)) (a2i (cdr na))
+             (cfg (bc-build-cfg codes a2i 0 n (vec-make n 0) (vec-make n -1) (map)))
+             (fall (nth 0 cfg)) (tgt (nth 1 cfg)) (preds (nth 2 cfg))
+             ((reach !i64-vec) (bc-mark-reach (list 0) fall tgt (i64-vec-make n 0)))
+             (ia (bc-init-avail codes reach 0 n (vec-make n 0) (vec-make n 0)))
+             (av-in (bc-df-fix codes preds reach n (car ia) (cdr ia))))
+        (bc-tally codes reach av-in 0 n 0 0 0 0 0 0 0 0)))))
+
+;; Self-check `scan-bc-hoist-dis`: cross-alias, opmask, `call`/`vzero*`, indirect jump fail-closed, bypass/merge/dead-code, and positive `yu`/`zu`.
+(def- check-bc-hoist-scan () -> i64 !io
+  (let* ((yz (scan-bc-hoist-dis '("vbroadcastss 0x10(%rip),%ymm15" "vbroadcastss 0x20(%rip),%zmm15" "vaddps %ymm15,%ymm0,%ymm1")))
+         (zy (scan-bc-hoist-dis '("vbroadcastss 0x10(%rip),%zmm15" "vbroadcastss 0x20(%rip),%ymm15" "vaddps %zmm15,%zmm0,%zmm1")))
+         (vz (scan-bc-hoist-dis '("vbroadcastss 0x10(%rip),%ymm15" "vzeroupper" "vaddps %ymm15,%ymm0,%ymm1"
+                                  "vbroadcastss 0x20(%rip),%zmm15" "vzeroupper" "vaddps %zmm15,%zmm0,%zmm1")))
+         (vza (scan-bc-hoist-dis '("vbroadcastss 0x10(%rip),%ymm15" "vzeroall" "vaddps %ymm15,%ymm0,%ymm1"
+                                   "vbroadcastss 0x20(%rip),%zmm15" "vzeroall" "vaddps %zmm15,%zmm0,%zmm1")))
+         (cl (scan-bc-hoist-dis '("vbroadcastss 0x10(%rip),%ymm15" "call 2000 <foo>" "vaddps %ymm15,%ymm0,%ymm1"
+                                  "vbroadcastss 0x20(%rip),%zmm15" "callq *%rax" "vaddps %zmm15,%zmm0,%zmm1")))
+         (ind (scan-bc-hoist-dis '("  1000:\tvbroadcastss 0x10(%rip),%ymm15"
+                                   "  1008:\tvaddps %ymm15,%ymm0,%ymm1"
+                                   "  1010:\tjmp *%rax"
+                                   "  1018:\tret")))
+         (mk (scan-bc-hoist-dis '("vbroadcastss 0x10(%rip),%zmm15" "vaddps (%rax){1to16},%zmm0,%zmm15{%k1}{z}" "vaddps %zmm15,%zmm0,%zmm1"
+                                  "vbroadcastss 0x20(%rip),%ymm15" "vbroadcastss 0x30(%rip),%xmm15" "vaddps %ymm15,%ymm0,%ymm1")))
+         (byp (scan-bc-hoist-dis '("  1000:\tje 1020"
+                                   "  1008:\tvbroadcastss 0x10(%rip),%ymm15"
+                                   "  1010:\tjmp 1030"
+                                   "  1020:\tvaddps %ymm15,%ymm0,%ymm1"
+                                   "  1030:\tret")))
+         (mrg (scan-bc-hoist-dis '("  1000:\tje 1020"
+                                   "  1008:\tvbroadcastss 0x10(%rip),%ymm15"
+                                   "  1020:\tvaddps %ymm15,%ymm0,%ymm1"
+                                   "  1030:\tret")))
+         (dead (scan-bc-hoist-dis '("  1000:\tvbroadcastss 0x10(%rip),%ymm15"
+                                    "  1008:\tjmp 1020"
+                                    "  1010:\tvaddps %ymm15,%ymm0,%ymm1"
+                                    "  1020:\tret")))
+         (pos-y (scan-bc-hoist-dis '("  1000:\tvbroadcastss 0x10(%rip),%ymm15"
+                                     "  1008:\tvaddps %ymm0,%ymm15,%ymm1"
+                                     "  1010:\tvaddps %ymm2,%ymm15,%ymm3")))
+         (pos-z (scan-bc-hoist-dis '("  1000:\tvbroadcastss %xmm15,%zmm15"
+                                     "  1006:\tjmp 1020"
+                                     "  1010:\tvaddps %zmm1,%zmm15,%zmm1"
+                                     "  1016:\tvaddps %zmm2,%zmm15,%zmm2"
+                                     "  1020:\tjle 1010"
+                                     "  1026:\tret"))))
+    (ck (and (fx= (nth 3 yz) 0) (fx= (nth 6 zy) 0)
+             (fx= (nth 3 vz) 0) (fx= (nth 6 vz) 0)
+             (fx= (nth 3 vza) 0) (fx= (nth 6 vza) 0)
+             (fx= (nth 3 cl) 0) (fx= (nth 6 cl) 0)
+             (equal ind '(0 0 0 0 0 0 0 0)) (fx= (bc-jmp-tgt "jmp *%rax" (map)) -2)
+             (fx= (nth 3 mk) 0) (fx= (nth 6 mk) 0)
+             (fx= (nth 3 byp) 0) (fx= (nth 3 mrg) 0) (fx= (nth 3 dead) 0)
+             (fx= (nth 2 pos-y) 1) (fx= (nth 3 pos-y) 2) (fx= (nth 6 pos-y) 0)
+             (fx= (nth 5 pos-z) 1) (fx= (nth 6 pos-z) 2) (fx= (nth 3 pos-z) 0))
+      "scan-bc-hoist-dis CFG must-availability rejects bypass/merge/dead/cross-alias/opmask/call/ind-jmp/vzero* & accepts dominating yu/zu"
+      (cat "yz=" (str yz) " zy=" (str zy) " vz=" (str vz) " vza=" (str vza) " cl=" (str cl) " ind=" (str ind)
+           " mk=" (str mk) " byp=" (str byp) " mrg=" (str mrg) " dead=" (str dead) " pos-y=" (str pos-y) " pos-z=" (str pos-z)))))
 
 ;; Verify end-to-end x86-64 -O2 broadcast CSE, -O2/-O2 -g .text identity + DWARF lines, and spill remat.
 (def- check-w4pb-disasm ((alien str) (work str)) -> i64 (!io !fs-ro !fs !exec)
@@ -608,8 +819,9 @@
              (bdg (if (car c2) (cdr (run-cmd (list objd "-d" "--no-show-raw-insn" bo2g))) ""))
              (bh0 (sym-dis bdg "bc-hoist.lambda0"))
              (bhd (if (fx> (len bh0) 0) bh0 (sym-dis bdg "bc-hoist")))
-             (bm (scan-bc-hoist-dis (s/split-lines bhd) nil 0 0 0))
-             (nb (nth 0 bm)) (n15d (nth 1 bm)) (n15u (nth 2 bm))
+             (bm (scan-bc-hoist-dis (s/split-lines bhd)))
+             (tb (nth 0 bm)) (yb (nth 1 bm)) (yd (nth 2 bm)) (yu (nth 3 bm))
+             (zb (nth 4 bm)) (zd (nth 5 bm)) (zu (nth 6 bm)) (hz (nth 7 bm))
              (sd (if (car c3) (sym-dis (cdr (run-cmd (list objd "-d" "--no-show-raw-insn" so2))) "xfn_1") ""))
              (fb (parse-rsp-sub-lines (s/split-lines sd)))
              (_t1 (if (car c1) (run-cmd (list objc "-O" "binary" "--only-section=.text" bo2 bt1)) (cons nil "")))
@@ -619,9 +831,11 @@
         (+ (ck (and (car br1) (car br2) (equal (cdr br1) (cdr br2)) (s/contains (cdr br2) ":48:48 "))
              "bc-hoist -O1/-O2 parity across mixed hit/miss lanes and both output halves" (cdr br2))
            (ck (and (car sr1) (car sr2) (equal (cdr sr1) (cdr sr2))) "bc-many -O1/-O2 parity" (cdr sr2))
-           (ck (and (fx> (len bhd) 0) (fx>= nb 1) (fx< nb 18) (fx>= n15d 1) (fx>= n15u 2))
-             "x86-64 -O2 broadcast CSE in bc-hoist drops vbroadcastss and hoists into ymm15"
-             (cat (str nb) " bcasts, " (str n15d) " vbroadcastss->ymm15, " (str n15u) " ymm15 arith uses"))
+           (ck (and (fx> (len bhd) 0) (fx= tb (fx+ yb zb)) (fx>= yb 1) (fx< yb 18) (fx>= yd 1) (fx>= yu 2)
+                    (fx> hz 0) (fx>= zb 1) (fx< zb 18) (fx>= zd 1) (fx>= zu 2))
+             "x86-64 -O2 broadcast CSE in bc-hoist drops vbroadcastss and hoists into ymm15/zmm15"
+             (cat (str tb) " bcasts (" (str yb) " ymm, " (str yd) "->ymm15, " (str yu) " uses; "
+                  (str zb) " zmm, " (str zd) "->zmm15, " (str zu) " uses, zmm-tier=" (str hz) ")"))
            (ck (and (car _t1) (car _t2) (car (run-cmd (list "cmp" "-s" bt1 bt2))))
              "x86-64 -O2 vs -O2 -g .text is 0-byte identical across broadcast CSE" "text differs")
            (ck (and (s/contains dl " 10 ") (s/contains dl " 12 ") (s/contains dl " 20 ") (s/contains dl " 25 "))
@@ -751,14 +965,17 @@
 (def- le32 ((bs str) (p i64)) -> i64
   (fxor (at bs p) (fxor (fxshl (at bs (fx+ p 1)) 8) (fxor (fxshl (at bs (fx+ p 2)) 16) (fxshl (at bs (fx+ p 3)) 24)))))
 
-;; Return the instructions `(opcode . bits)` of the body `bs[p..end)` at the nesting `depth` in reverse onto `acc`, or nil unless
-;; its last `end` closes the function at `end`. Only `f32.const` (67) and `f64.const` (68) have bits other than 0.
+;; Return the instructions `(opcode . imm)` of the body `bs[p..end)` at the nesting `depth` in reverse onto `acc`, or nil
+;; unless its last `end` closes the function at `end`. `f32.const` (67), `f64.const` (68) carry raw bits; `local.*` (32..34) carry indices.
 (def- body-ops ((bs str) (p i64) (end i64) (depth i64) (acc (list any))) -> (list any)
   (if (fx>= p end) nil
     (let* ((op (at bs p)) (p1 (fx+ p 1)) (q (skip-imm bs op p1 end))
            (d (cond ((member op '(2 3 4 6)) (fx+ depth 1)) ((or (fx= op 11) (fx= op 24)) (fx- depth 1)) (t depth))))
       (if (or (fx< q 0) (and (fx< depth 2) (member op '(5 7 24 25)))) nil
-        (let ((a (cons (cons op (cond ((fx= op 67) (le32 bs p1)) ((fx= op 68) (+ (le32 bs p1) (* 4294967296 (le32 bs (fx+ p1 4))))) (t 0))) acc)))
+        (let ((a (cons (cons op (cond ((fx= op 67) (le32 bs p1))
+                                      ((fx= op 68) (+ (le32 bs p1) (* 4294967296 (le32 bs (fx+ p1 4)))))
+                                      ((or (fx= op 32) (fx= op 33) (fx= op 34)) (car (u32-at bs p1 end 0 0)))
+                                      (t 0))) acc)))
           (cond ((fx> d 0) (body-ops bs q end d a)) ((fx= q end) a) (t nil)))))))
 
 ;; Skip `n` groups of locals, each a count and a value type.
@@ -841,7 +1058,23 @@
        (ck (fx= (count-decoded decode-ops ops 0) 0) "decoder refuses unknown opcodes and subopcodes" (str (count-decoded decode-ops ops 0)))
        (ck (fx= (count-decoded decode-ops cut 0) 0) "decoder refuses unbalanced and truncated code" (str (count-decoded decode-ops cut 0)))
        (ck (and (fx= (count-decoded dec secs 0) 0) (null (wasm-bodies "")) (null (wasm-bodies (wasm-magic))) (null (wasm-bodies (cat "x" (wasm-of '(10 4 1 2 0 11))))))
-         "decoder refuses mismatched sections" (str (count-decoded dec secs 0))))))
+         "decoder refuses mismatched sections" (str (count-decoded dec secs 0)))
+       (let ((rbb (demotions-resolved '(((11 . 0) (33 . 0) (68 . 9221120237041090560) (182 . 0) (32 . 0)))))
+             (hok (demotions-resolved '(((11 . 0) (182 . 0) (32 . 0) (33 . 0) (68 . 4607182418800017408)))))
+             (mut (demotions-resolved '(((11 . 0) (33 . 0) (68 . 0) (182 . 0) (32 . 0) (33 . 0) (68 . 4607182418800017408)))))
+             (tee (demotions-resolved '(((11 . 0) (182 . 0) (34 . 0) (68 . 3709195899275879974)))))
+             (m-rhs (mixed-17-sites '(((11 . 0) (187 . 0) (182 . 0) (162 . 0) (32 . 0) (32 . 1) (33 . 0) (68 . 4610334938539176755))) 0 0 0))
+             (m-lhs (mixed-17-sites '(((11 . 0) (187 . 0) (182 . 0) (162 . 0) (32 . 1) (32 . 0) (33 . 0) (68 . 4610334938539176755))) 0 0 0))
+             (m-inl (mixed-17-sites '(((11 . 0) (187 . 0) (182 . 0) (162 . 0) (32 . 1) (68 . 4610334938539176755))) 0 0 0))
+             (m-nod (mixed-17-sites '(((11 . 0) (162 . 0) (32 . 1) (32 . 0) (33 . 0) (68 . 4610334938539176755))) 0 0 0))
+             (m-unc (mixed-17-sites '(((11 . 0) (162 . 0) (32 . 2) (32 . 1) (33 . 0) (68 . 4610334938539176755))) 0 0 0)))
+         (+ (ck (and (equal rbb '(0 0 0 1)) (equal hok '(1 0 0 1)) (equal mut '(0 0 0 1)) (equal tee '(1 0 0 1)))
+              "demotions-resolved handles local.tee + prologue consts while rejecting read-before-bind & reassigned locals"
+              (cat "rbb=" (str rbb) " hok=" (str hok) " mut=" (str mut) " tee=" (str tee)))
+            (ck (and (equal m-rhs '(1 1 1)) (equal m-lhs '(1 1 1)) (equal m-inl '(1 1 1))
+                     (equal m-nod '(1 1 0)) (equal m-unc '(1 0 0)))
+              "mixed-17-sites handles both f64.mul operand orders and catches missing demote or unaccounted f64.mul"
+              (cat "rhs=" (str m-rhs) " lhs=" (str m-lhs) " inl=" (str m-inl) " nod=" (str m-nod) " unc=" (str m-unc))))))))
 
 ;; True when the f64 `bits` are a NaN.
 (def- nan-bits-p ((bits int)) -> bool (> (mod bits 9223372036854775808) 9218868437227405312))
@@ -861,10 +1094,55 @@
 ;; Count the constants in all of `fs` with the opcode `op` and the bits `k`.
 (def- count-const ((fs (list any)) (op i64) (k any)) -> i64 (sum-bodies (lambda (ops) -> i64 (count-op ops op k 0)) fs 0))
 
-;; Return `(finite nan pairs)`: the demoted finite and NaN literals, and the promotions which are demoted at once.
-(def- demotions ((fs (list any))) -> (list i64)
-  (let ((go (lambda (a p) -> i64 (sum-bodies (lambda (ops) -> i64 (pairs-in ops a 182 p 0)) fs 0))))
-    (list (funcall go 68 (lambda (k) -> bool (not (nan-bits-p k)))) (funcall go 68 nan-bits-p) (funcall go 187 (lambda (k) -> bool t)))))
+;; Collect immutable entry-prologue `f64.const K; local.set L` bindings from forward `fops` into `consts`
+;; (`L -> K`, or `nil` if read before binding, overwritten anywhere, or initialized after control flow begins).
+(def- f64-const-locals-fwd ((fops (list any)) (in-pro bool) (prev-op i64) (prev-imm any) seen consts)
+  (if (null fops) consts
+    (let* ((op (caar fops)) (imm (cdar fops))
+           (cf (member op '(0 2 3 4 5 6 7 8 9 11 12 13 14 15 18 19 24 25)))
+           (np (and in-pro (not cf))))
+      (cond
+        ((or (fx= op 33) (fx= op 34))
+         (let* ((dup (has seen imm))
+                (k (if (and np (not dup) (fx= op 33) (fx= prev-op 68)) prev-imm nil)))
+           (f64-const-locals-fwd (cdr fops) np op imm (put seen imm t)
+             (if (or dup (null k)) (put consts imm nil) (put consts imm k)))))
+        ((and (fx= op 32) (not (has seen imm)))
+         (f64-const-locals-fwd (cdr fops) np op imm (put seen imm t) (put consts imm nil)))
+        (t (f64-const-locals-fwd (cdr fops) np op imm seen consts))))))
+
+;; Resolve the `f64` bit pattern directly feeding `f32.demote_f64` in reversed `prev` (tracing through `local.tee`), or `nil`.
+(def- demote-src-bits ((prev (list any)) consts) -> any
+  (if (null prev) nil
+    (let ((po (caar prev)) (pi (cdar prev)))
+      (cond ((equal po 68) pi)
+            ((equal po 32) (if (has consts pi) (get consts pi) nil))
+            ((equal po 34) (demote-src-bits (cdr prev) consts))
+            (t nil)))))
+
+;; Count in reversed `ops` each `f32.demote_f64` (182) immediately fed by an inline `f64.const K`, `local.tee`, or immutable
+;; entry-hoisted `local.get L` whose `f64` bit pattern satisfies `p`.
+(def- demote-f64-in ((ops (list any)) consts p (n i64)) -> i64
+  (if (or (null ops) (null (cdr ops))) n
+    (let* ((bits (if (equal (caar ops) 182) (demote-src-bits (cdr ops) consts) nil))
+           (hit (and (not (null bits)) (funcall p bits))))
+      (demote-f64-in (cdr ops) consts p (if hit (fx+ n 1) n)))))
+
+;; Accumulate `(finite nan pairs total-demotes)` across `fs` using immutable entry-prologue `f64.const` local bindings,
+;; counting finite demotions whose `f64` bit pattern satisfies `fin-p`.
+(def- demotions-resolved-go ((fs (list any)) fin-p (f i64) (n i64) (p i64) (td i64)) -> (list i64)
+  (if (null fs) (list f n p td)
+    (let* ((ops (car fs)) (cs (f64-const-locals-fwd (reverse ops) t -1 0 (map) (map))))
+      (demotions-resolved-go (cdr fs) fin-p
+        (fx+ f (demote-f64-in ops cs fin-p 0))
+        (fx+ n (demote-f64-in ops cs nan-bits-p 0))
+        (fx+ p (pairs-in ops 187 182 (lambda (k) -> bool t) 0))
+        (fx+ td (count-op ops 182 nil 0))))))
+
+;; Resolve inline and immutable entry-prologue `f64.const K; local.set L` bindings (e.g. Wave-4U-B `-Os`/compact const hoist),
+;; returning `(finite nan pairs total-demotes)` so unresolved or hoisted `f32.demote_f64` ops cannot slip through silently.
+(def- demotions-resolved ((fs (list any))) -> (list i64)
+  (demotions-resolved-go fs (lambda (k) -> bool (not (nan-bits-p k))) 0 0 0 0))
 
 ;; True when the binary32 bits of each of `rows` are an `f32.const` in `fs`.
 (def- has-consts-p ((rows (list any)) (fs (list any))) -> bool
@@ -877,12 +1155,55 @@
          (r (if (car b) (run-cmd (list nd (join-path work "run_wasm.mjs") w)) b)))
     (cons (car r) (cons (s/trim (cdr r)) (if (car b) (wasm-bodies (read-file w)) nil)))))
 
-;; Build the literal program for the profile `opts`, and compare its output with `want`. Its code must hold every literal as
-;; an `f32.const` and demote none. Only the strict -O2 profile (`o2-p`) drops the conversions between operations.
+;; Filter `fs` to the body(ies) of `lits` (uniquely holding `f32.const 16777217.0` = `1266679808`).
+(def- lits-bodies ((fs (list any)) (acc (list any))) -> (list any)
+  (if (null fs) (reverse acc)
+    (lits-bodies (cdr fs) (if (fx> (count-op (car fs) 67 1266679808 0) 0) (cons (car fs) acc) acc))))
+
+;; Filter `fs` to the body(ies) of `chain` (uniquely holding `f64.const 1.0e-39` = `4023340849777945987`).
+(def- chain-bodies ((fs (list any)) (acc (list any))) -> (list any)
+  (if (null fs) (reverse acc)
+    (chain-bodies (cdr fs) (if (fx> (count-op (car fs) 68 4023340849777945987 0) 0) (cons (car fs) acc) acc))))
+
+;; Count in reversed `ops` each `f32.demote_f64` (182) immediately fed by `local.tee` (34) resolving to `bits`.
+(def- tee-demote-in ((ops (list any)) consts (bits int) (n i64)) -> i64
+  (if (or (null ops) (null (cdr ops))) n
+    (let ((hit (and (equal (caar ops) 182) (equal (car (cadr ops)) 34)
+                    (equal (demote-src-bits (cdr ops) consts) bits))))
+      (tee-demote-in (cdr ops) consts bits (if hit (fx+ n 1) n)))))
+
+;; Verify `lit.aln` output, `f32.const` coverage, exact `lits` demotion count, and `chain`-scoped `0.1`/`1.0e-39`
+;; `local.tee` exactness guards (0 non-`-0.0` demotions elsewhere); only strict `-O2` drops conversion pairs.
 (def- check-lit-profile ((alien str) (nd str) (work str) (opts (list str)) (o2-p bool) (want str)) -> i64 (!io !fs-ro !fs !exec)
-  (let* ((lbl (cat "Wasm32 literals " (string-join opts " "))) (r (build-wasm alien nd work "lit.aln" opts)) (fs (cddr r)) (d (demotions fs)))
+  (let* ((lbl (cat "Wasm32 literals " (string-join opts " "))) (r (build-wasm alien nd work "lit.aln" opts)) (fs (cddr r))
+         (non-nz-p (lambda (k) -> bool (and (not (nan-bits-p k)) (not (= k 9223372036854775808)))))
+         (d (demotions-resolved fs))
+         (df (demotions-resolved-go fs non-nz-p 0 0 0 0))
+         (inl (sum-bodies (lambda (ops) -> i64 (pairs-in ops 68 182 (lambda (k) -> bool (not (nan-bits-p k))) 0)) fs 0))
+         (n-rows (len (lit-rows)))
+         (want-sh (if (member "-O0" opts) 0 (fx+ n-rows 1)))
+         (simd-o2 (and (member "-O2" opts) (not (member "--wasm-no-simd" opts)) (not (member "--wasm-embedded" opts))))
+         (want-cg (if simd-o2 1 0))
+         (chain-guards (if simd-o2 2 0))
+         (lfs (if fs (lits-bodies fs nil) nil))
+         (ld (if (fx= (len lfs) 1) (demotions-resolved lfs) '(-1 -1 -1 -1)))
+         (ldf (if (fx= (len lfs) 1) (demotions-resolved-go lfs non-nz-p 0 0 0 0) '(-1 -1 -1 -1)))
+         (cfs (if fs (chain-bodies fs nil) nil))
+         (cdf (if (fx= (len cfs) 1) (demotions-resolved-go cfs non-nz-p 0 0 0 0) '(-1 -1 -1 -1)))
+         (ccs (if (fx= (len cfs) 1) (f64-const-locals-fwd (reverse (car cfs)) t -1 0 (map) (map)) (map)))
+         (c01 (if (fx= (len cfs) 1) (tee-demote-in (car cfs) ccs 4591870180066957722 0) -1))
+         (c39 (if (fx= (len cfs) 1) (tee-demote-in (car cfs) ccs 4023340849777945987 0) -1))
+         (want-td (fx+ n-rows (fx+ want-sh (if o2-p 0 n-rows)))))
     (+ (ck (and (car r) (equal (cadr r) want)) (cat lbl ": output") (cat (cadr r) "\nwant:\n" want))
-       (ck (and fs (fx= (nth 0 d) 0) (has-consts-p (lit-rows) fs)) (cat lbl ": every literal is an f32.const") (str d))
+       (ck (and fs (fx= inl 0)
+                (fx= (len cfs) 1) (fx= c01 want-cg) (fx= c39 want-cg)
+                (fx= (nth 0 cdf) chain-guards) (fx= (nth 0 df) chain-guards)
+                (fx= (nth 0 d) (fx+ want-sh chain-guards))
+                (fx= (len lfs) 1) (fx= (nth 0 ldf) 0) (fx= (nth 0 ld) want-sh) (fx= (nth 3 ld) want-td)
+                (has-consts-p (lit-rows) fs))
+         (cat lbl ": every literal is an f32.const with exact lits demotion count and chain-scoped guards")
+         (cat "mod=" (str d) " lits=" (str ld) " ldf=" (str (nth 0 ldf)) " want-td=" (str want-td)
+              " chain=" (str (list (len cfs) c01 c39 (nth 0 cdf))) " non-nz=" (str (nth 0 df)) " inl=" (str inl)))
        (ck (and fs (equal (fx= (nth 2 d) 0) o2-p)) (cat lbl (if o2-p ": no pair of conversions is left" ": conversion pairs stay")) (str d)))))
 
 ;;; Uses which limit the folds at -O2. `four` and `five` share 0.3 and 0.7 in as many narrowings across a branch. `mixed` uses a
@@ -929,16 +1250,48 @@
 (def- live-widens ((fs (list any))) -> i64
   (sum-bodies (lambda (ops) -> i64 (if (fx> (count-op ops 68 4610334938539176755 0) 0) (pairs-in ops 182 187 (lambda (k) -> bool t) 0) 0)) fs 0))
 
+;; True when instruction `ins` (`(op . imm)`) resolves to `f64.const 1.7` (inline or immutable entry-prologue local).
+(def- op-is-17-p (ins consts) -> bool
+  (let ((op (car ins)) (imm (cdr ins)))
+    (or (and (equal op 68) (equal imm 4610334938539176755))
+        (and (equal op 32) (has consts imm) (equal (get consts imm) 4610334938539176755)))))
+
+;; Walk forward `fops` counting `(tot-muls m17 wid)` over every `f64.mul` (162) in a `1.7`-bearing body,
+;; recognizing `1.7` as either operand (`<x>; <1.7>; f64.mul` or `<1.7>; <scalar-op>; f64.mul`) and checking `182 -> 187`.
+(def- mixed-17-scan ((fops (list any)) consts (prev2 any) (prev1 any) (tot i64) (m17 i64) (wid i64)) -> (list i64)
+  (if (null fops) (list tot m17 wid)
+    (let* ((cur (car fops)) (rest (cdr fops)))
+      (if (equal (car cur) 162)
+        (let* ((rhs17 (and (pairp prev1) (op-is-17-p prev1 consts)))
+               (lhs17 (and (pairp prev2) (op-is-17-p prev2 consts) (pairp prev1) (member (car prev1) '(32 35 68))))
+               (hit (or rhs17 lhs17))
+               (ok (and hit (pairp rest) (pairp (cdr rest)) (equal (caar rest) 182) (equal (car (cadr rest)) 187))))
+          (mixed-17-scan rest consts prev1 cur (fx+ tot 1) (if hit (fx+ m17 1) m17) (if ok (fx+ wid 1) wid)))
+        (mixed-17-scan rest consts prev1 cur tot m17 wid)))))
+
+;; Sum `(tot-muls 1.7-muls 1.7-mul->demote->promote)` across all bodies of `fs` holding `1.7`.
+(def- mixed-17-sites ((fs (list any)) (tot i64) (m17 i64) (wid i64)) -> (list i64)
+  (if (null fs) (list tot m17 wid)
+    (let ((ops (car fs)))
+      (if (fx> (count-op ops 68 4610334938539176755 0) 0)
+        (let* ((fops (reverse ops))
+               (cs (f64-const-locals-fwd fops t -1 0 (map) (map)))
+               (r (mixed-17-scan fops cs nil nil 0 0 0)))
+          (mixed-17-sites (cdr fs) (fx+ tot (nth 0 r)) (fx+ m17 (nth 1 r)) (fx+ wid (nth 2 r))))
+        (mixed-17-sites (cdr fs) tot m17 wid)))))
+
 ;; Build the program of `uses-src` for `opts` and compare its output with `want`. At strict -O2 (`o2-p`) four narrowings of a
 ;; shared constant become literals, but five do not. At -O0 no constant is shared. `mixed` always keeps its demotions.
 (def- check-uses-profile ((alien str) (nd str) (work str) (opts (list str)) (o2-p bool) (want str)) -> i64 (!io !fs-ro !fs !exec)
   (let* ((lbl (cat "Wasm32 uses " (string-join opts " "))) (r (build-wasm alien nd work "uses.aln" opts)) (fs (cddr r))
          (k4 (count-const fs 68 4599075939470750515)) (l4 (count-const fs 67 1050253722)) (k5 (count-const fs 68 4604480259023595110))
-         (l5 (count-const fs 67 1060320051)) (m (live-widens fs)) (d (str (list k4 l4 k5 l5 m))))
+         (l5 (count-const fs 67 1060320051)) (m (live-widens fs)) (s17 (mixed-17-sites fs 0 0 0))
+         (tm17 (nth 0 s17)) (m17 (nth 1 s17)) (w17 (nth 2 s17))
+         (want-m (if (member "-O2" opts) 2 1)) (d (str (list k4 l4 k5 l5 m tm17 m17 w17))))
     (+ (ck (and (car r) (equal (cadr r) want)) (cat lbl ": output") (cat (cadr r) "\nwant:\n" want))
        (ck (cond ((member "-O0" opts) (and (fx= k4 0) (fx> l4 3) (fx= k5 0) (fx> l5 4))) (o2-p (and (fx= k4 0) (fx> l4 3) (fx> k5 0) (fx= l5 0)))
                  (t (and (fx> k4 0) (fx= l4 0) (fx> k5 0) (fx= l5 0)))) (cat lbl ": literals of shared constants") d)
-       (ck (and (fx> m 0) (fx= m (count-const fs 68 4610334938539176755))) (cat lbl ": a live promotion keeps its demotions") d))))
+       (ck (and (fx>= w17 want-m) (fx= tm17 m17) (fx= m17 w17) (fx= m w17)) (cat lbl ": a live promotion keeps its demotions") d))))
 
 ;; Emit the AIR-L check of one narrowing: of a constant variable, or with `imm-p` of a literal operand. `w` is nil for a NaN,
 ;; which has no fixed result but must become quiet.
@@ -971,10 +1324,10 @@
     (let* ((air (join-path work "lit.air")) (w (join-path work "lit_air.wasm")) (lbl (cat "Wasm32 backend literals " (car ms))) (_ (write-file air (lit-air)))
            (b (run-cmd (list sc "--call" "xa-be-wasm-f32-fmsub-fixture-cli" "--" air w (car ms))))
            (js "const m=new WebAssembly.Module(require('fs').readFileSync(process.argv[1]));console.log(String(new WebAssembly.Instance(m,{env:{dummy:()=>0n}}).exports.main()))")
-           (r (if (car b) (run-cmd (list nd "-e" js w)) b)) (d (demotions (if (car b) (wasm-bodies (read-file w)) nil))))
+           (r (if (car b) (run-cmd (list nd "-e" js w)) b)) (d (demotions-resolved (if (car b) (wasm-bodies (read-file w)) nil))))
       (check-lit-air sc nd work (cdr ms)
         (+ fails (ck (and (car r) (equal (s/trim (cdr r)) "42")) (cat lbl ": every result (else the failing row)") (cdr r))
-           (ck (equal d '(0 6 0)) (cat lbl ": only NaNs are demoted") (str d)))))))
+           (ck (equal d '(0 6 0 6)) (cat lbl ": only NaNs are demoted") (str d)))))))
 
 ;; Return the options of every Wasm32 profile, and whether it is a strict -O2 one.
 (def- profiles () -> (list any)
@@ -1023,7 +1376,7 @@
        (native "x86-64 -O1" "o1" (list "-O1") nil) (native "x86-64 -O2" "o2" (list "-O2") nil)
        (native "x86-64 -Os" "os" (list "-Os") nil) (native "x86-64 -O2 without AVX2" "o2" (list "-O2") (list "env" "ALIEN_NO_AVX2=1"))
        (ck (and (car ev) (equal (s/trim (cdr ev)) want)) "alien-eval output" (cdr ev)) (ck (car iv) "alien-ir-verify" (cdr iv))
-       (check-disasm alien work) (check-w4pb-disasm alien work) (check-policy alien work) (check-decoder) (check-decoder-types)
+       (check-disasm alien work) (check-bc-hoist-scan) (check-w4pb-disasm alien work) (check-policy alien work) (check-decoder) (check-decoder-types)
        (check-wasm alien work want) (check-lits alien work)
        (if (null qemu) (progn (print "[SKIP] AArch64: qemu-aarch64 not found") 0)
          (+ (check-a64 alien work qemu) (native "AArch64 -O1" "a1" (list "-O1" "--target" "aarch64-linux") (list qemu))
