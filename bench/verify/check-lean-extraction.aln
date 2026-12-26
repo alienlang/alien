@@ -446,7 +446,7 @@
             "bench/verify/bound/bound_suites.aln" "bench/verify/bound/bound_slice.aln" "bench/verify/bound/bound_lint.aln" "bench/verify/bound/bound_judge.aln")
       (list "bench/verify/dw/DwZonePruneProofs.lean") "./bench/verify/bound/check-bound-extraction.aln --suite dw-zone --update")))
 
-;; DB, media, touch, game, browser, audio-rt, privacy/MVC, ml-mobile, web vectors, and interlock checks.
+;; DB, media, touch, game, browser, audio-rt, privacy/MVC, and ML checks.
 (def- manifest-domains () -> (list CheckEntry)
   (list
     (rv-entry "db" "AlienDbExtracted" "bench/verify/db/AlienDbExtracted.lean"
@@ -593,7 +593,11 @@
             "lib/ml/cuda_rank_mods/cuda_dcn_tc_wide.aln" "lib/ml/cuda_rank_mods/cuda_dcn_tc_dw.aln" "lib/ml/cuda_attn_mods/cuda_attn_util.aln"
             "lib/common_util.aln" "bench/verify/ml/dcn_launch_roots.txt")
       (list "bench/verify/ml/DcnLaunchProofs.lean")
-      "./bench/verify/run_verify.aln --emit-crypto-extraction DcnLaunchExtracted > bench/verify/ml/DcnLaunchExtracted.lean")
+      "./bench/verify/run_verify.aln --emit-crypto-extraction DcnLaunchExtracted > bench/verify/ml/DcnLaunchExtracted.lean")))
+
+;; OCP MXFP, generated web verifier vectors, and extracted interlock modules.
+(def- manifest-web-vectors-and-interlock () -> (list CheckEntry)
+  (list
     (script-entry "ocp-mxfp-cdna4" "bench/verify/ml/check-ocp-mxfp-cdna4-extraction.aln" (list "--check")
       (list "bench/verify/ml/OcpMxfpCdna4Extracted.lean")
       (list "lib/ml/gpu_mods/ocp_mxfp_cdna4_contracts.aln")
@@ -613,16 +617,16 @@
       "build/alien-run --lib-dir lib tools/scripts/gen-w8-vectors.aln")
     (rv-entry "interlock-dsp" "DspSignalExtracted" "bench/verify/interlock/DspSignalExtracted.lean"
       (list "examples/wasm_embedded/dsp_signal.aln")
-      (list "bench/verify/interlock/EmbeddedKitProofs.lean")
-      "make crypto-extract")
+      (list "bench/verify/interlock/EmbeddedKitProofs.lean" "bench/verify/interlock/EmbeddedKitNativeBridges.lean")
+      "./bench/verify/run_verify.aln --emit-crypto-extraction DspSignalExtracted > bench/verify/interlock/DspSignalExtracted.lean")
     (rv-entry "interlock-fsm" "InterlockExtracted" "bench/verify/interlock/InterlockExtracted.lean"
       (list "examples/wasm_embedded/interlock_fsm.aln")
-      (list "bench/verify/interlock/EmbeddedKitProofs.lean")
-      "make crypto-extract")
+      (list "bench/verify/interlock/EmbeddedKitProofs.lean" "bench/verify/interlock/EmbeddedKitNativeBridges.lean")
+      "./bench/verify/run_verify.aln --emit-crypto-extraction InterlockExtracted > bench/verify/interlock/InterlockExtracted.lean")
     (rv-entry "interlock-crc8" "Crc8FrameExtracted" "bench/verify/interlock/Crc8FrameExtracted.lean"
       (list "examples/wasm_embedded/crc8_frame.aln")
-      (list "bench/verify/interlock/EmbeddedKitProofs.lean")
-      "make crypto-extract")
+      (list "bench/verify/interlock/EmbeddedKitProofs.lean" "bench/verify/interlock/EmbeddedKitNativeBridges.lean")
+      "./bench/verify/run_verify.aln --emit-crypto-extraction Crc8FrameExtracted > bench/verify/interlock/Crc8FrameExtracted.lean")
     (rv-entry "interlock-power" "PowerBudgetExtracted" "bench/verify/interlock/PowerBudgetExtracted.lean"
       (list "examples/wasm_embedded/power_budget.aln")
       (list "bench/verify/interlock/EmbeddedKitProofs.lean")
@@ -939,7 +943,9 @@
   (append (manifest-core-and-crypto)
     (append (manifest-codecs-and-wire)
       (append (manifest-formats)
-        (append (append (manifest-domains) (append (manifest-bound-code) (manifest-bound)))
+        (append (append (manifest-domains)
+                        (append (manifest-web-vectors-and-interlock)
+                                (append (manifest-bound-code) (manifest-bound))))
           (append (manifest-alien-s-and-os-extract)
             (append (manifest-os-core-and-ui) (manifest-os-net-and-vault))))))))
 

@@ -181,21 +181,21 @@
        "    repeat' split\n    all_goals omega"))
 
 ;; Extraction arguments shared by the four modules.
-(def- kit-module ((name str) (file str) (ext str) (roots str) (rows (list lx/Row)) (controls (list lx/Row))) -> lx/Extract
+(def- kit-module ((name str) (file str) (ext str) (roots str) (flags (list str)) (rows (list lx/Row)) (controls (list lx/Row))) -> lx/Extract
   (lx/make-Extract (cat "interlock " name) (cat "examples/wasm_embedded/" file ".aln") ext
-    (cat "bench/verify/interlock/" ext ".lean") roots nil rows controls))
+    (cat "bench/verify/interlock/" ext ".lean") roots flags rows controls))
 
 ;; The four kit modules with their faults and controls.
 (def- kit-modules () -> (list lx/Extract)
   (list
-    (kit-module "dsp" "dsp_signal" "DspSignalExtracted" "dsp-ema-step,dsp-clamp" (dsp-rows) nil)
-    (kit-module "fsm" "interlock_fsm" "InterlockExtracted" "interlock-pack,interlock-step,interlock-is-safe" (fsm-rows)
+    (kit-module "dsp" "dsp_signal" "DspSignalExtracted" "dsp-ema-step,dsp-clamp" (list "--typed") (dsp-rows) nil)
+    (kit-module "fsm" "interlock_fsm" "InterlockExtracted" "interlock-pack,interlock-step,interlock-is-safe" (list "--typed") (fsm-rows)
       (list (vec "fsm_same_guard" "extracted_interlock_matches_spec" "((fx= act 0) (if (fx= flt 1)" "((fx= act 0) (if (fx> flt 0)" "")))
     (kit-module "crc" "crc8_frame" "Crc8FrameExtracted" "crc8-byte,crc8-hdr24,frame-pack-hdr,frame-verify-hdr,replay-window-accept"
-      (crc-rows)
+      (list "--typed") (crc-rows)
       (list (vec "crc_same_test" "extracted_crc8_detects_any_byte_corruption" "(fx= (fxand c 128) 0)" "(fx< (fxand c 128) 128)" "")))
     (kit-module "power" "power_budget" "PowerBudgetExtracted" "power-clamp,power-ewma-step,power-duty-limit,power-budget-admit"
-      (power-rows)
+      nil (power-rows)
       ;; At 85 C the ramp is already zero, so a cutoff at 86 C changes the source but no result.
       (list (vec "power_same_cutoff" "extracted_power_duty_universal_safety_and_monotone" "(fx>= temp-c 85)" "(fx>= temp-c 86)"
                  "congrArg intOf (h.1 85 0 (by decide) (by decide) (by decide) (by decide) (by decide))" "power_duty_limit_eq_spec"

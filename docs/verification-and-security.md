@@ -807,7 +807,7 @@ a pin. Other changes to the layout of a Lean model may.
 ### Complete Lean 4 Verification Inventory
 
 Across `bench/verify/**/*.lean` (excluding negative refutation fixtures `*_neg_*.lean`),
-**466** Lean 4 proof files prove **17,496 public / 25,136 total deduplicated theorems** with
+**467** Lean 4 proof files prove **17,513 public / 25,163 total deduplicated theorems** with
 **`0 sorry`** and **`0 axiom`** (shared `alien-lean` prelude theorems live once in
 [`bench/verify/AlienPrelude.lean`](../bench/verify/AlienPrelude.lean); totals include private
 helpers).
@@ -827,7 +827,7 @@ not add up to the total above. `run_verify.aln --provenance-audit` fails when a 
   `*_checked` codecs. Users can import these modules, but no other shipped module does, so do not describe their proofs
   as covering code that Alien itself runs. Three more files, the two AlienDB proofs and `DcnLaunchProofs.lean`, rest on
   such modules in part.
-- **Extracted from code that does not ship:** 26 files, 828 public theorems. The same method, applied to a benchmark, a
+- **Extracted from code that does not ship:** 27 files, 839 public theorems. The same method, applied to a benchmark, a
   test, a fixture, an example program, or a reference model or mirror in the library. A file counts here when any of
   its sources does not ship. Theorems over such a source do not detect regressions in shipped code.
 - **Abstract design models:** 117 files, 7,883 public theorems. These files prove facts about models written by hand.
@@ -835,7 +835,7 @@ not add up to the total above. `run_verify.aln --provenance-audit` fails when a 
   includes 760 theorems in [`verify_sec_theorems.lean`](../bench/verify/browser/verify_sec_theorems.lean). Twelve of the files
   are mixed: they also hold theorems over extracted code, which do detect regressions, and are counted here because the
   weaker class wins.
-- **Everything else:** 175 files, 3,111 public theorems. Generated modules, the preludes, emitted certificates and
+- **Everything else:** 175 files, 3,117 public theorems. Generated modules, the preludes, emitted certificates and
   models with checked pins.
 
 `make check-lean-extraction` runs the fast zero-Lean parallel extraction-drift gate
@@ -1310,11 +1310,11 @@ the approved recovery process.
   - **Total Theorems:** 178
   - **Make Target / Notes:** `make verify-os-extract` (also run by `make verify`; see [AlienOS Extracted-Code & SMP Proofs](designs/os/alien-os-formal-extract.md))
 - **Hardware Sensor Interlock FSM & Embedded Safety-Critical Reference Kit:**
-  - **Directory / Files:** [`bench/verify/interlock/`](../bench/verify/interlock/) (`InterlockFsm`, `EmbeddedKitProofs`, `DspSignalExtracted`, `InterlockExtracted`, `Crc8FrameExtracted`, `PowerBudgetExtracted`)
-  - **Files:** 6
-  - **Public Theorems:** 24
-  - **Total Theorems:** 71
-  - **Make Target / Notes:** `make verify-interlock` (also run by `make verify`; Init-only capability interlock FSM + 288-entry transition-table parity & one-byte tamper gate, plus zero-drift `alien-lean` extracted proofs over all 4 modules in `examples/wasm_embedded/{dsp_signal,interlock_fsm,crc8_frame,power_budget}.aln`, audited via `bench/verify/run_verify.aln --verify-acr-file`)
+  - **Directory / Files:** [`bench/verify/interlock/`](../bench/verify/interlock/) (`InterlockFsm`, `EmbeddedKitProofs`, `EmbeddedKitNativeBridges`, `DspSignalExtracted`, `InterlockExtracted`, `Crc8FrameExtracted`, `PowerBudgetExtracted`)
+  - **Files:** 7
+  - **Public Theorems:** 41
+  - **Total Theorems:** 98
+  - **Make Target / Notes:** `make verify-interlock` (also run by `make verify`; Init-only capability interlock FSM + 288-entry transition-table parity & one-byte tamper gate, plus zero-drift `alien-lean --typed` extracted proofs and native `Int64` bridges for `dsp_signal`, `interlock_fsm`, and `crc8_frame` plus legacy `alien-lean` extraction for `power_budget` in `examples/wasm_embedded/`, audited via `bench/verify/run_verify.aln --verify-acr-file`)
 - **Audio DSP (`audio_rt`) Shared Model, Kernels & Helpers:**
   - **Directory / Files:** [`bench/verify/audio_rt/`](../bench/verify/audio_rt/) (`AdspCertificates`, `AdspHelpers`, `AdspWave345`, `AdspPhase2`, `AdspPhase3`, `NativePlanProofs`)
   - **Files:** 6
@@ -4488,9 +4488,9 @@ the approved recovery process.
     check, `rt_w1s_chk_cap`, is AIR code and is not covered
 - **Total:**
   - **Directory / Files:** `bench/verify/**/*.lean`
-  - **Files:** **466**
-  - **Public Theorems:** **17,496**
-  - **Total Theorems:** **25,136**
+  - **Files:** **467**
+  - **Public Theorems:** **17,513**
+  - **Total Theorems:** **25,163**
   - **Make Target / Notes:** **`0 sorry`, `0 axiom`**
 
 **Additional AlienWeb safety proofs:**

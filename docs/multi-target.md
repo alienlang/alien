@@ -1268,21 +1268,24 @@ symbols, hostile 64-bit boundary fuzzing, and hard heap-cap OOM enforcement.
     `-Oz` `209-726 B`; ABI-v1 `-Os` `840-1,347 B`); remaining `-Oz` gap on `crc8_frame` and full-kit modules
     remains **Active WIP**.
 - **Zero-drift Lean 4 proofs across all 4 modules** (`make verify-interlock`):
-  `build/alien-lean --import-prelude` extracts
+  `build/alien-lean --typed --import-prelude` extracts 3 of the 4 modules directly from
+  `examples/wasm_embedded/*.aln` --
   [`DspSignalExtracted.lean`](../bench/verify/interlock/DspSignalExtracted.lean) (`dsp-ema-step`,
   `dsp-clamp`), [`InterlockExtracted.lean`](../bench/verify/interlock/InterlockExtracted.lean)
-  (`interlock-pack`, `interlock-step`, `interlock-is-safe`),
+  (`interlock-pack`, `interlock-step`, `interlock-is-safe`), and
   [`Crc8FrameExtracted.lean`](../bench/verify/interlock/Crc8FrameExtracted.lean) (`crc8-byte`, `crc8-hdr24`,
-  `frame-pack-hdr`, `frame-verify-hdr`, `replay-window-accept`), and
+  `frame-pack-hdr`, `frame-verify-hdr`, `replay-window-accept`) -- with 6 generated `AlienNative` AVal bridges
+  and 11 kernel-checked native `Int64`-to-`Int` bridge theorems in
+  [`bench/verify/interlock/EmbeddedKitNativeBridges.lean`](../bench/verify/interlock/EmbeddedKitNativeBridges.lean).
   [`PowerBudgetExtracted.lean`](../bench/verify/interlock/PowerBudgetExtracted.lean) (`power-clamp`,
-  `power-ewma-step`, `power-duty-limit`, `power-budget-admit`) directly from the
-  `examples/wasm_embedded/*.aln` example sources.
-  [`bench/verify/interlock/EmbeddedKitProofs.lean`](../bench/verify/interlock/EmbeddedKitProofs.lean) +
-  [`bench/verify/interlock/InterlockFsm.lean`](../bench/verify/interlock/InterlockFsm.lean) verify 24 public
-  safety theorems (including universal 32-bit frame single-bit flip detection and in-window anti-replay iff
-  soundness/completeness for 32-bit masks; `-DwarningAsError=true` on every module, audited via
-  `bench/verify/run_verify.aln --verify-acr-file`, `0 sorry`, strict standard kernel axioms only) alongside
-  a SHA-256 fail-closed ELF tamper check.
+  `power-ewma-step`, `power-duty-limit`, `power-budget-admit`) remains on legacy `build/alien-lean --import-prelude`
+  extraction pending an emitter fix for the generated `power_duty_limit` bridge.
+  Together with [`bench/verify/interlock/EmbeddedKitProofs.lean`](../bench/verify/interlock/EmbeddedKitProofs.lean)
+  and [`bench/verify/interlock/InterlockFsm.lean`](../bench/verify/interlock/InterlockFsm.lean), the interlock
+  suite proves 41 public safety and bridge theorems (including universal 32-bit frame single-bit flip detection and
+  in-window anti-replay iff soundness/completeness for 32-bit masks; `-DwarningAsError=true` on every module,
+  audited via `bench/verify/run_verify.aln --verify-acr-file`, `0 sorry`, strict standard kernel axioms only)
+  alongside a SHA-256 fail-closed ELF tamper check and 54/54 killed source-mutation tests.
 
 ### WebAssembly SIMD128 Auto-Vectorization
 

@@ -36,15 +36,15 @@
 ;; The CRC and replay module, which the interlock attacks edit.
 (def- frames ((rows (list lx/Row)) (controls (list lx/Row))) -> lx/Extract
   (lx/make-Extract "crc" "examples/wasm_embedded/crc8_frame.aln" "Crc8FrameExtracted" "bench/verify/interlock/Crc8FrameExtracted.lean"
-    "crc8-byte,crc8-hdr24,frame-pack-hdr,frame-verify-hdr,replay-window-accept" nil rows controls))
+    "crc8-byte,crc8-hdr24,frame-pack-hdr,frame-verify-hdr,replay-window-accept" (list "--typed") rows controls))
 
 ;; The other modules that the interlock proofs import; no attack edits them.
 (def- other-modules () -> (list lx/Extract)
-  (let ((kit (lambda ((name str) (file str) (ext str) (roots str)) -> lx/Extract
-               (lx/make-Extract name (cat "examples/wasm_embedded/" file ".aln") ext (cat "bench/verify/interlock/" ext ".lean") roots nil nil nil))))
-    (list (funcall kit "dsp" "dsp_signal" "DspSignalExtracted" "dsp-ema-step,dsp-clamp")
-          (funcall kit "fsm" "interlock_fsm" "InterlockExtracted" "interlock-pack,interlock-step,interlock-is-safe")
-          (funcall kit "power" "power_budget" "PowerBudgetExtracted" "power-clamp,power-ewma-step,power-duty-limit,power-budget-admit"))))
+  (let ((kit (lambda ((name str) (file str) (ext str) (roots str) (flags (list str))) -> lx/Extract
+               (lx/make-Extract name (cat "examples/wasm_embedded/" file ".aln") ext (cat "bench/verify/interlock/" ext ".lean") roots flags nil nil))))
+    (list (funcall kit "dsp" "dsp_signal" "DspSignalExtracted" "dsp-ema-step,dsp-clamp" (list "--typed"))
+          (funcall kit "fsm" "interlock_fsm" "InterlockExtracted" "interlock-pack,interlock-step,interlock-is-safe" (list "--typed"))
+          (funcall kit "power" "power_budget" "PowerBudgetExtracted" "power-clamp,power-ewma-step,power-duty-limit,power-budget-admit" nil))))
 
 ;; The browser proof file with extra helpers.
 (def- browser ((thm str) (helpers str)) -> lx/Proof (!fs-ro !try)
