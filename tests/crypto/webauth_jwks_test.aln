@@ -263,6 +263,49 @@
                 (cat "bad header: " (car hs)))
            (check-bad-hdrs ks want sig opts (cdr hs)))))
 
+;; Sign an EdDSA compact JWT with an arbitrary JOSE header for asymmetric regression tests.
+(def- sign-eddsa-jwt ((seed str) (hdr str) (payload str)) -> str
+  (let ((input (cat (c/base64url-nopad-encode hdr) "." (c/base64url-nopad-encode payload))))
+    (match (c/ed25519-sign seed input)
+      ((r/Err e) (error e))
+      ((r/Ok sig) (cat input "." (c/base64url-nopad-encode sig))))))
+
+;; Verify signed asymmetric EdDSA regressions: opaque ARN/slash kids, MIME typ spaces, nested cty, unsupported EC curve skip.
+(def- t-signed-asym-wave4 () -> bool
+  (let* ((seed (rep-str (bytes-byte 7) 32 ""))
+         (pub (match (c/ed25519-public-key seed) ((r/Ok p) p) ((r/Err e) (error e))))
+         (pub-b64 (c/base64url-nopad-encode pub))
+         (arn-kid "arn:aws:kms:us-east-1:111122223333:key/abcd")
+         (doc (cat "{\"keys\":["
+                   "{\"kty\":\"OKP\",\"kid\":\"" arn-kid "\",\"use\":\"sig\",\"alg\":\"EdDSA\",\"crv\":\"Ed25519\",\"x\":\"" pub-b64 "\"},"
+                   "{\"kty\":\"OKP\",\"kid\":\"a/b\",\"use\":\"sig\",\"alg\":\"EdDSA\",\"crv\":\"Ed25519\",\"x\":\"" pub-b64 "\"},"
+                   "{\"kty\":\"EC\",\"kid\":\"secp-skip\",\"crv\":\"secp256k1\",\"n\":\"" (rsa1-n) "\",\"x\":\"" (p256-x) "\",\"y\":\"" (p256-y) "\"}"
+                   "]}"))
+         (opts (good-opts))
+         (want (expected-payload)))
+    (match (w/jwks-parse doc)
+      ((r/Err e) (chk nil (cat "opaque kid / secp256k1 skip jwks parse: " e)))
+      ((r/Ok ks)
+       (and
+         (chk (fx= (jw/jwks-key-count ks) 2) "opaque kid jwks parses 2 keys and skips secp256k1")
+         (chk (equal (ok-str (w/jwt-verify-jwks ks (list "EdDSA")
+                               (sign-eddsa-jwt seed (cat "{\"alg\":\"EdDSA\",\"kid\":\"" arn-kid "\",\"typ\":\"application/json; charset=utf-8\",\"cty\":\"application/json\"}") want) opts))
+                     want)
+              "signed EdDSA with AWS KMS ARN kid and MIME typ space accepted")
+         (chk (equal (ok-str (w/jwt-verify-jwks ks (list "EdDSA")
+                               (sign-eddsa-jwt seed "{\"alg\":\"EdDSA\",\"kid\":\"a/b\"}" want) opts))
+                     want)
+              "signed EdDSA with sibling slash kid accepted")
+         (chk (bad-p (w/jwt-verify-jwks ks (list "EdDSA")
+                       (sign-eddsa-jwt seed (cat "{\"alg\":\"EdDSA\",\"kid\":\"" arn-kid "\",\"cty\":\"application/jwt\"}") want) opts))
+              "signed EdDSA cty=application/jwt rejected")
+         (chk (bad-p (w/jwt-verify-jwks ks (list "EdDSA")
+                       (sign-eddsa-jwt seed (cat "{\"alg\":\"EdDSA\",\"kid\":\"" arn-kid "\",\"cty\":\"application/JWT\"}") want) opts))
+              "signed EdDSA cty=application/JWT rejected")
+         (chk (bad-p (w/jwt-verify-jwks ks (list "EdDSA")
+                       (sign-eddsa-jwt seed (cat "{\"alg\":\"EdDSA\",\"kid\":\"" arn-kid "\",\"cty\":\"application/jwt; charset=utf-8\"}") want) opts))
+              "signed EdDSA cty=application/jwt;param rejected"))))))
+
 ;; 4. Hostile JOSE headers (jku/jwk/x5u/x5c/crit/b64) and JwtVerifyOpts enforcement.
 (def- t-headers-and-policy () -> bool
   (match (w/jwks-parse (full-jwks-json))
@@ -282,9 +325,27 @@
                     "{\"alg\":\"RS256\",\"kid\":\"\"}"
                     "{\"alg\":\"RS256\",\"kid\":123}"
                     "{\"alg\":\"RS256\",\"kid\":\"rsa-1\",\"typ\":99}"
+                    "{\"alg\":\"RS256\",\"kid\":\"rsa-1\",\"typ\":\"\"}"
+                    "{\"alg\":\"RS256\",\"kid\":\"rsa-1\",\"typ\":\"JWT\\u0000\"}"
+                    "{\"alg\":\"RS256\",\"kid\":\"rsa-1\",\"typ\":\" JWT\"}"
+                    "{\"alg\":\"RS256\",\"kid\":\"rsa-1\",\"typ\":\"JWT \"}"
+                    "{\"alg\":\"RS256\",\"kid\":\"rsa-1\",\"typ\":\"   \"}"
+                    "{\"alg\":\"RS256\",\"kid\":\"rsa-1\",\"typ\":\"J\\tWT\"}"
+                    "{\"alg\":\"RS256\",\"kid\":\"rsa-1\",\"cty\":123}"
+                    "{\"alg\":\"RS256\",\"kid\":\"rsa-1\",\"cty\":null}"
+                    "{\"alg\":\"RS256\",\"kid\":\"rsa-1\",\"cty\":\"\"}"
+                    "{\"alg\":\"RS256\",\"kid\":\"rsa-1\",\"cty\":\"JWT\"}"
+                    "{\"alg\":\"RS256\",\"kid\":\"rsa-1\",\"cty\":\"jwt\"}"
+                    "{\"alg\":\"RS256\",\"kid\":\"rsa-1\",\"cty\":\"application/jwt\"}"
+                    "{\"alg\":\"RS256\",\"kid\":\"rsa-1\",\"cty\":\"application/JWT\"}"
+                    "{\"alg\":\"RS256\",\"kid\":\"rsa-1\",\"cty\":\"application/jwt; charset=utf-8\"}"
+                    "{\"alg\":\"RS256\",\"kid\":\"k\\u0000x\"}"
+                    "{\"alg\":\"RS256\",\"kid\":\"k\\r\\n\"}"
+                    "{\"alg\":\"RS256\",\"kid\":\"a b\"}"
                     "{\"alg\":\"RS256\",\"a\\u006cg\":\"RS256\",\"kid\":\"rsa-1\"}")))
        (and
          (check-bad-hdrs ks want sig opts bad-hdrs)
+         (t-signed-asym-wave4)
          ;; Valid signature rejected when claims policy fails
          (chk (bad-p (w/jwt-verify-jwks ks (list "RS256") (tok-rs256) (w/make-jwtverifyopts 2500 30 "https://idp.example" "alice" "app-1" 1000 65536)))
               "expired token rejected")
@@ -310,6 +371,9 @@
          (short-x (c/base64url-nopad-encode (rep-str (bytes-byte 1) 31 "")))
          (ed-noncanon (c/base64url-nopad-encode (rep-str (bytes-byte 255) 32 "")))
          (ed-torsion-id (c/base64url-nopad-encode (cat (bytes-byte 1) (rep-str (bytes-byte 0) 31 ""))))
+         (even-n-b64 (c/base64url-nopad-encode (cat (bytes-byte 128) (rep-str (bytes-byte 0) 255 ""))))
+         (oversized-n-b64 (cat "B" (rep-str "A" 2739 "")))
+         (oversized-n-doc (cat "{\"keys\":[{\"kty\":\"RSA\",\"n\":\"" oversized-n-b64 "\",\"e\":\"" (rsa1-e) "\"}]}"))
          (bad-docs
            (list
              ""
@@ -320,26 +384,42 @@
              "{\"keys\":[{\"kty\":\"oct\",\"k\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"}]}"
              (cat "{\"keys\":[{\"kty\":\"RSA\",\"n\":\"" (rsa1-n) "\",\"e\":\"" (rsa1-e) "\",\"d\":\"AQAB\"}]}")
              (cat "{\"keys\":[{\"kty\":\"RSA\",\"n\":\"" (rsaw-n) "\",\"e\":\"" (rsaw-e) "\"}]}")
+             (cat "{\"keys\":[{\"kty\":\"RSA\",\"n\":\"" even-n-b64 "\",\"e\":\"" (rsa1-e) "\"}]}")
+             (cat "{\"keys\":[{\"kty\":\"RSA\",\"n\":\"" oversized-n-b64 "\",\"e\":\"" (rsa1-e) "\"}]}")
              (cat "{\"keys\":[{\"kty\":\"RSA\",\"n\":\"" (rsa1-n) "\",\"e\":\"" lead0-e "\"}]}")
              (cat "{\"keys\":[{\"kty\":\"RSA\",\"n\":\"" (rsa1-n) "\",\"e\":\"" even-e "\"}]}")
              (cat "{\"keys\":[{\"kty\":\"RSA\",\"n\":\"" (rsa1-n) "\",\"e\":\"" huge-e "\"}]}")
              (cat "{\"keys\":[{\"kty\":\"RSA\",\"alg\":\"ES256\",\"n\":\"" (rsa1-n) "\",\"e\":\"" (rsa1-e) "\"}]}")
              (cat "{\"keys\":[{\"kty\":\"RSA\",\"alg\":\"HS256\",\"n\":\"" (rsa1-n) "\",\"e\":\"" (rsa1-e) "\"}]}")
+             (cat "{\"keys\":[{\"kty\":\"RSA\",\"crv\":\"P-256\",\"n\":\"" (rsa1-n) "\",\"e\":\"" (rsa1-e) "\"}]}")
+             (cat "{\"keys\":[{\"kty\":\"RSA\",\"x\":\"" (p256-x) "\",\"n\":\"" (rsa1-n) "\",\"e\":\"" (rsa1-e) "\"}]}")
              (cat "{\"keys\":[{\"kty\":\"RSA\",\"use\":\"bogus\",\"n\":\"" (rsa1-n) "\",\"e\":\"" (rsa1-e) "\"}]}")
              (cat "{\"keys\":[{\"kty\":\"RSA\",\"use\":\"sig\",\"key_ops\":[\"encrypt\"],\"n\":\"" (rsa1-n) "\",\"e\":\"" (rsa1-e) "\"}]}")
              (cat "{\"keys\":[{\"kty\":\"RSA\",\"use\":\"enc\",\"key_ops\":[\"verify\"],\"n\":\"" (rsa1-n) "\",\"e\":\"" (rsa1-e) "\"}]}")
              (cat "{\"keys\":[{\"kty\":\"RSA\",\"key_ops\":[\"verify\",\"encrypt\"],\"n\":\"" (rsa1-n) "\",\"e\":\"" (rsa1-e) "\"}]}")
              (cat "{\"keys\":[{\"kty\":\"RSA\",\"key_ops\":[\"verify\",\"verify\"],\"n\":\"" (rsa1-n) "\",\"e\":\"" (rsa1-e) "\"}]}")
              (cat "{\"keys\":[{\"kty\":\"EC\",\"crv\":\"P-256\",\"alg\":\"ES384\",\"x\":\"" (p256-x) "\",\"y\":\"" (p256-y) "\"}]}")
+             (cat "{\"keys\":[{\"kty\":\"EC\",\"crv\":\"P-256\",\"n\":\"" (rsa1-n) "\",\"x\":\"" (p256-x) "\",\"y\":\"" (p256-y) "\"}]}")
              (cat "{\"keys\":[{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"" (p256-x) "\",\"y\":\"" off-curve-y "\"}]}")
              (cat "{\"keys\":[{\"kty\":\"EC\",\"crv\":\"P-256\",\"x\":\"" short-x "\",\"y\":\"" (p256-y) "\"}]}")
              (cat "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"alg\":\"RS256\",\"x\":\"" (ed-x) "\"}]}")
+             (cat "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"y\":\"" (p256-y) "\",\"x\":\"" (ed-x) "\"}]}")
+             (cat "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"n\":\"" (rsa1-n) "\",\"x\":\"" (ed-x) "\"}]}")
              (cat "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"" short-x "\"}]}")
              (cat "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"" ed-noncanon "\"}]}")
              (cat "{\"keys\":[{\"kty\":\"OKP\",\"crv\":\"Ed25519\",\"x\":\"" ed-torsion-id "\"}]}")
              (cat "{\"keys\":[{\"kty\":\"RSA\",\"kid\":\"\",\"n\":\"" (rsa1-n) "\",\"e\":\"" (rsa1-e) "\"}]}")
+             (cat "{\"keys\":[{\"kty\":\"RSA\",\"kid\":\"k\\u0000x\",\"n\":\"" (rsa1-n) "\",\"e\":\"" (rsa1-e) "\"}]}")
+             (cat "{\"keys\":[{\"kty\":\"RSA\",\"kid\":\"k\\r\\n\",\"n\":\"" (rsa1-n) "\",\"e\":\"" (rsa1-e) "\"}]}")
+             (cat "{\"keys\":[{\"kty\":\"RSA\",\"kid\":\"a b\",\"n\":\"" (rsa1-n) "\",\"e\":\"" (rsa1-e) "\"}]}")
              "{\"keys\":[{\"kty\":\"RSA\"}],\"keys\":[{\"kty\":\"RSA\"}]}")))
-    (check-bad-jwks bad-docs 0)))
+    (and (check-bad-jwks bad-docs 0)
+         (chk (match (w/jwks-parse oversized-n-doc)
+                ((r/Ok _) nil)
+                ((r/Err e) (equal e "webauth: JWK n exceeds size limit")))
+              "oversized RSA n rejected with exact webauth: JWK n exceeds size limit error")
+         (chk (not (jw/jwks-rsa-key-valid-p (- (rsa1-n-int) 1) 65537)) "jwks-rsa-key-valid-p rejects even modulus")
+         (chk (bad-p (w/jwt-verify-rs256 (- (rsa1-n-int) 1) 65537 (tok-rs256) 1500)) "jwt-verify-rs256 rejects even modulus"))))
 
 (def main () -> str
   (if (and (t-all-algs-positive)

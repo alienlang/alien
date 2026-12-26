@@ -328,7 +328,51 @@
                                "{\"iat\":99999999999999999999999999}" "{\"iat\":true}"))
          (check (and (bad-p (w/jwt-sign-hs256 "short" body)) (bad-p (w/jwt-sign-hs512 key body))
                      (bad-p (w/jwt-sign-ed25519 42 body)) (bad-p (w/jwt-sign-hs256 key "{\"x\":0,\"x\":1}"))) "signing input validation")
-         (t-policy key) (t-jwt-boundaries key))))
+         (t-policy key) (t-jwt-boundaries key) (t-jwt-header-hardening key))))
+
+;; Verify Wave-4 hostile JOSE header hardening on symmetric JWTs (kid control/whitespace, typ/cty confusion).
+(def- t-jwt-header-hardening ((key str)) -> bool
+  (let ((long-kid (cat "{\"alg\":\"HS256\",\"kid\":\"" (repeat "k" 9) "\"}")))
+    (and (bad-headers key
+           (list "{\"alg\":\"HS256\",\"kid\":\"\"}"
+                 "{\"alg\":\"HS256\",\"kid\":\"k\\u0000evil\"}"
+                 "{\"alg\":\"HS256\",\"kid\":\"k\\r\\n\"}"
+                 "{\"alg\":\"HS256\",\"kid\":\"a b\"}"
+                 "{\"alg\":\"HS256\",\"kid\":\"k\\tx\"}"
+                 "{\"alg\":\"HS256\",\"kid\":\"k\\u007fx\"}"
+                 long-kid
+                 "{\"alg\":\"HS256\",\"typ\":\"\"}"
+                 "{\"alg\":\"HS256\",\"typ\":\"JWT\\u0000\"}"
+                 "{\"alg\":\"HS256\",\"typ\":\" JWT\"}"
+                 "{\"alg\":\"HS256\",\"typ\":\"JWT \"}"
+                 "{\"alg\":\"HS256\",\"typ\":\"   \"}"
+                 "{\"alg\":\"HS256\",\"typ\":\"J\\tWT\"}"
+                 "{\"alg\":\"HS256\",\"typ\":\"J\\r\\nWT\"}"
+                 "{\"alg\":\"HS256\",\"cty\":123}"
+                 "{\"alg\":\"HS256\",\"cty\":null}"
+                 "{\"alg\":\"HS256\",\"cty\":[]}"
+                 "{\"alg\":\"HS256\",\"cty\":\"\"}"
+                 "{\"alg\":\"HS256\",\"cty\":\"JWT\"}"
+                 "{\"alg\":\"HS256\",\"cty\":\"jwt\"}"
+                 "{\"alg\":\"HS256\",\"cty\":\"JwT\"}"
+                 "{\"alg\":\"HS256\",\"cty\":\"application/jwt\"}"
+                 "{\"alg\":\"HS256\",\"cty\":\"application/JWT\"}"
+                 "{\"alg\":\"HS256\",\"cty\":\"Application/Jwt; charset=utf-8\"}"
+                 "{\"alg\":\"HS256\",\"cty\":\" application/json\"}"
+                 "{\"alg\":\"HS256\",\"cty\":\"application/json \"}"
+                 "{\"alg\":\"HS256\",\"cty\":\"a\\u0000b\"}"))
+         (check (equal (ok-str (w/jwt-verify-hs256 key
+                                 (fixture key "{\"alg\":\"HS256\",\"kid\":\"arn:aws:kms:us-east-1:111122223333:key/abcd\",\"typ\":\"at+jwt\",\"cty\":\"application/json\"}" "{}") 0))
+                       "{}")
+                "AWS KMS ARN kid and valid typ/cty accepted")
+         (check (equal (ok-str (w/jwt-verify-hs256 key
+                                 (fixture key "{\"alg\":\"HS256\",\"kid\":\"a/b\",\"typ\":\"application/json; charset=utf-8\",\"cty\":\"application/json; charset=utf-8\"}" "{}") 0))
+                       "{}")
+                "slash kid and MIME typ/cty with interior space accepted")
+         (check (equal (ok-str (w/jwt-verify-hs256 key
+                                 (fixture key "{\"alg\":\"HS256\",\"kid\":\"k-1.v2\",\"typ\":\"application/jwt; charset=utf-8\",\"cty\":\"application/json\"}" "{}") 0))
+                       "{}")
+                "application/jwt typ with parameter accepted"))))
 
 ;; The same pure suite is runnable in every compilation/GC mode and architecture.
 (def main () -> str
