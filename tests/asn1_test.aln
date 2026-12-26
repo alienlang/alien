@@ -231,6 +231,23 @@
       (check "depth cap decode and encode" (and (r/none-p (a/der-decode-opts s shallow)) (r/none-p (a/der-encode-opts v shallow))))
       (check "node cap decode and encode" (and (r/none-p (a/der-decode-opts s few)) (r/none-p (a/der-encode-opts v few)))))))
 
+;; A PRIVATE KEY block and a PUBLIC KEY block with the same body decode to the same bytes, or are both rejected.
+(def- key-body-parity? ((body str)) -> bool
+  (let ((dec (lambda ((l str)) -> (r/Option str)
+               (match (a/pem-decode (cat "-----BEGIN " l "-----\n" body "\n-----END " l "-----\n")) ((r/Some b) (a/pem-bytes b)) ((r/None) (r/None))))))
+    (equal (funcall dec "PRIVATE KEY") (funcall dec "PUBLIC KEY"))))
+
+;; key-body-parity? on body with each byte value i..255 at every position p...
+(def- key-byte-sweep ((i i64) (p i64) (body str)) -> bool
+  (cond ((fx>= p (len body)) t)
+        ((fx>= i 256) (key-byte-sweep 0 (fx+ p 1) body))
+        (t (and (key-body-parity? (cat (sub body 0 p) (bytes-byte i) (sub body (fx+ p 1) (len body))))
+                (key-byte-sweep (fx+ i 1) p body)))))
+
+;; True when a PRIVATE KEY block with this body is rejected.
+(def- key-body-rejected? ((body str)) -> bool
+  (r/none-p (a/pem-decode (cat "-----BEGIN PRIVATE KEY-----\n" body "\n-----END PRIVATE KEY-----\n"))))
+
 ;; Validate PEM line wrapping, pad bits, labels, and exact bundle boundaries.
 (def- pem-cases ((errors (list str))) -> (list str)
   (let* ((one "-----BEGIN TEST LABEL-----\nZg==\n-----END TEST LABEL-----\n")
@@ -239,6 +256,11 @@
          (want "-----BEGIN TEST-----\nMDEyMzQ1Njc4OWFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6QUJDREVGR0hJSktM\nTQ==\n-----END TEST-----\n"))
     (->> errors
       (check "canonical wrapping" (equal (a/pem-encode "TEST" body) (r/Some want)))
+      (check "private key wrapping" (equal (a/pem-encode "PRIVATE KEY" body)
+                                           (r/Some (cat "-----BEGIN PRIVATE KEY" (sub want 15 91) "-----END PRIVATE KEY-----\n"))))
+      (check "invalid private key bodies" (and (key-body-rejected? "Zh==") (key-body-rejected? "Zm9=") (key-body-rejected? "Zm9")
+                                               (key-body-rejected? "Zm9.") (key-body-rejected? "Zg==Zm9v") (key-body-rejected? "Zm9vZ")))
+      (check "private key body parity" (and (key-byte-sweep 0 0 "Zm9vYmFy") (key-byte-sweep 0 0 "Zm9vYmE=") (key-byte-sweep 0 0 "Zm9vYg==")))
       (check "single block" (match (a/pem-decode one)
                               ((r/Some b) (and (equal (a/pem-label b) (r/Some "TEST LABEL")) (equal (a/pem-bytes b) (r/Some "f"))))
                               ((r/None) nil)))

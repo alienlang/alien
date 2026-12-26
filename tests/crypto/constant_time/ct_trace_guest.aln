@@ -2,7 +2,7 @@
 ;;;
 ;;; `--call main --args "(op)" -- v` runs one library operation on secrets derived from the one-digit variant v.
 ;;; Everything public (peer keys, nonces, lengths, moduli, the ML-KEM encapsulation key) is the same for every v, so two
-;;; runs of one op may only differ where the operation lets a secret steer control flow, a memory address or a divide. Ops 10..31 return the output length
+;;; runs of one op may only differ where the operation lets a secret steer control flow, a memory address or a divide. Ops 10..33 return the output length
 ;;; (or a negative number on failure); ops 90..93 are leaky controls; op 80 is a functional check of the inputs.
 
 (import result :as r)
@@ -19,6 +19,8 @@
 (import crypto_stream :as cs)
 (import argon2 :as a2)
 (import acr_tls_crypto :as tc)
+(import pem :as pem)
+(import x509 :as x509)
 
 ;; n bytes derived from a 4-byte label and the variant (no variant-dependent branch, index or string length).
 (def- bytes-of ((label str) (v i64) (n i64)) -> str
@@ -78,6 +80,12 @@
   (let* ((good (ok-of (kem-dec 3 (kem-dk0 3) (kem-ct 4)))) (bad (ok-of (kem-dec 3 (kem-dk0 3) (kem-ct 5)))))
     (if (and (fx= (len good) 32) (fx= (len bad) 32) (equal good (cdr (kem-enc 2))) (not (equal good bad))) 1 0)))
 
+;; Length of the seed recovered from a PEM-encoded PKCS #8 Ed25519 key that was itself encoded here, or -1.
+(def- pem-key ((seed str)) -> i64
+  (match (pem/pem-encode "PRIVATE KEY" (cat (ok-of (c/hex-decode "302e020100300506032b657004220420")) seed))
+    ((r/Err _) -1)
+    ((r/Ok text) (match (x509/pkcs8-parse-pem text) ((r/Ok (x509/PrivEd25519 s _pub)) (len s)) (_ -2)))))
+
 ;; Symmetric, hash and KDF operations.
 (def- symmetric ((op i64) (v i64) (k32 str) (m str)) -> i64
   (let ((n12 "0123456789ab"))
@@ -119,6 +127,10 @@
       ((and (fx>= op 20) (fx< op 30)) (symmetric op v k32 m))
       ((fx= op 30) (n-of (dsa/mldsa-sign 44 (bytes-of "dsak" 0 32) (bytes-of "mesg" v 32) "" (bytes-of "rand" v 32))))
       ((fx= op 31) (n-of (c/hex-decode (c/hex-encode (bytes-of "seed" v 45)))))
+      ((fx= op 32) (match (pem/pem-encode "PRIVATE KEY" (bytes-of "derk" v 121))
+                     ((r/Ok text) (match (pem/pem-decode-one text "PRIVATE KEY") ((r/Ok b) (len (pem/pemblock-bytes b))) ((r/Err _) -2)))
+                     ((r/Err _) -1)))
+      ((fx= op 33) (pem-key k32))
       ((fx= op 80) (kem-sanity))
       ((fx= op 90) (fx+ 32 (fxand 0 (early-eq k32 (bytes-of "keyk" 0 32) 0))))
       ((fx= op 91) (fx+ 256 (byte (modulus) (fxand (byte k32 0) 31))))

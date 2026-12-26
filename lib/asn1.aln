@@ -1424,9 +1424,12 @@
       (let* ((end (find-eol s i n 64)) (next (after-line s end n)))
         (cond
           ((and (fx= (fx- end i) (len ending)) (string-eq-at s i ending))
-           (match (b64/base64-decode (strbuf-to-str acc))
-             ((r/Ok bytes) (values (vec 'pem-block label bytes) next))
-             ((r/Err _) (values nil i))))
+           (if (b64/pem-secret-label? label)
+             (let ((bytes (b64/base64-decode-ct (strbuf-to-str acc))))
+               (if (null bytes) (values nil i) (values (vec 'pem-block label bytes) next)))
+             (match (b64/base64-decode (strbuf-to-str acc))
+               ((r/Ok bytes) (values (vec 'pem-block label bytes) next))
+               ((r/Err _) (values nil i)))))
           ((or (fx= i end) (fx= (byte s i) 45)) (values nil i))
           (else (pem-body s next n label ending (strbuf-push-slice! acc s i end)))))))
   ;; True when s[i..i+25) equals "-----END CERTIFICATE-----" followed by EOF, LF, or CR.
@@ -1442,7 +1445,7 @@
       (fx+ start (fx+ (fx* full 65) (if (fx= rem 0) 0 (fx+ (fxshl (fx/ (fx+ rem 2) 3) 2) 1))))))
   ;; Decode a matched BEGIN header directly via zero-copy PEM Base64 streaming; non-canonical inputs fall back to pem-body.
   (def- pem-start-body ((s str) (start i64) (n i64) (label str) (ending str)) -> (values (? Pem) i64)
-    (let* ((bytes (b64/base64-decode-pem-into! s start (strbuf-new 768)))
+    (let* ((bytes (if (b64/pem-secret-label? label) nil (b64/base64-decode-pem-into! s start (strbuf-new 768))))
            (ep (if (null bytes) -1 (pem-end-pos start (len bytes))))
            (ep2 (if (fx>= ep 0) (fx+ ep (len ending)) -1)))
       (cond
@@ -1515,7 +1518,7 @@
             (let* (((sb !strbuf) (strbuf-new total))
                    ((head !strbuf) (if cert? (strbuf-push-str! sb "-----BEGIN CERTIFICATE-----\n")
                                      (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb "-----BEGIN ") ls) "-----\n")))
-                   ((body !strbuf) (b64/base64-encode-pem-into! rs head))
+                   ((body !strbuf) (if (b64/pem-secret-label? ls) (b64/base64-encode-pem-ct-into! rs head) (b64/base64-encode-pem-into! rs head)))
                    ((fin !strbuf) (if cert? (strbuf-push-str! body "-----END CERTIFICATE-----\n")
                                     (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! body "-----END ") ls) "-----\n"))))
               (r/Some (strbuf-to-str fin)))))
