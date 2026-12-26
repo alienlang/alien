@@ -1012,6 +1012,82 @@
     (chk "superseded TOTP confirm leaves TOTP enabled and dirty-gen cleared" (and (mf/userrow-ton u) (fx= (mf/userrow-dirty u) 0)))
     (chk (cat "returned recovery code verifies in a fresh login: " (bd v2)) (and (fx= (st v2) 200) (has-p (bd v2) "\"rotated\":true")))))
 
+;; The pk-stepup row of uid among rs.
+(def- stepup-row ((rs (list dbt/DbRow)) (uid i64)) -> dbt/DbRow
+  (cond ((null rs) (error "FAIL: no pk-stepup row"))
+        ((and (equal (mf/dv-str (car rs) (mf/HC-PURPOSE)) "pk-stepup") (fx= (mf/dv-int (car rs) (mf/HC-UID)) uid)) (car rs))
+        (t (stepup-row (cdr rs) uid))))
+
+;; Rewrite only the sealed flow of uid's open step-up row to an anonymous login flow (uid 0, so any owner matches).
+(def- unbind-stepup-flow ((e Env) (uid i64)) -> bool (!io !actors)
+  (let* ((repo (app/mvc-app-repo (env-h e)))
+         (rows (must "challenges" (mdl/repo-index-range-asc repo 902 "auth_challenge_expires-at" (dbt/DbInt 0) (dbt/DbInt (dbt/DB-I61-MAX)) 500)))
+         (c (mf/chal-obs-of (stepup-row rows uid)))
+         (fl (or (ac/wa-flow-decode (mf/chalobs-sealed c)) (error "FAIL: stored flow")))
+         (anon (ac/wa-flow-encode (ac/make-waflow (ac/waflow-rp-id fl) (ac/waflow-origin fl) nil (list -7 -8) "pk-auth" 0 0))))
+    (must "rewrite flow" (mdl/repo-write-batch-sync repo nil
+                           (list (mdl/OpPutRow 902
+                                   (mf/chal-row (mf/make-chalobs (mf/chalobs-pk c) (mf/chalobs-rv c) (mf/chalobs-owner c) (mf/chalobs-bind c) (mf/chalobs-nonce c)
+                                                  (mf/chalobs-purpose c) (mf/chalobs-uid c) (mf/chalobs-epoch c) (mf/chalobs-hash c) anon (mf/chalobs-exp c))) 0))))
+    t))
+
+;; A passkey login of a new account uid holding key: (browser . user handle).
+(def- passkey-user ((e Env) (uid i64) (key str)) -> (pair Br str) (!io !actors !try !fs-ro !fs)
+  (let* ((l (post e (browser e) "/login" (cat "{\"uid\":\"" (str uid) "\"}")))
+         (rb (post e (car l) "/auth/passkey/register/begin" "{}"))
+         (rf (post e (car rb) "/auth/passkey/register/finish" (reg-response e (authn key) (bd rb)))))
+    (chk (cat "passkey registered for uid " (str uid) ": " (bd rf)) (fx= (st rf) 200))
+    (cons (car rf) (user-handle (bd rb)))))
+
+;; Another account's valid passkey never steps up this session, even when the stored flow lost its uid.
+(def- test-stepup-foreign-passkey ((e Env)) -> bool (!io !actors !try !fs-ro !fs)
+  (let* ((a (passkey-user e 201 "step-a")) (b (passkey-user e 202 "step-b")) (kind ",\"kind\":\"passkey\"")
+         (g1 (post e (car a) "/auth/stepup/begin" "{}"))
+         (f1 (post e (car g1) "/auth/stepup/finish" (get-response e (authn "step-b") (bd g1) 1 (cdr b) kind)))
+         (g2 (post e (car f1) "/auth/stepup/begin" "{}"))
+         (_t (unbind-stepup-flow e 201))
+         (f2 (post e (car g2) "/auth/stepup/finish" (get-response e (authn "step-b") (bd g2) 2 (cdr b) kind)))
+         (g3 (post e (car f2) "/auth/stepup/begin" "{}"))
+         (f3 (post e (car g3) "/auth/stepup/finish" (get-response e (authn "step-a") (bd g3) 1 nil kind))))
+    (chk (cat "a foreign passkey is no step-up factor: " (bd f1)) (fx= (st f1) 401))
+    (chk (cat "a foreign passkey is no step-up factor under a rewritten flow: " (bd f2)) (and (fx= (st f2) 401) (not (has-p (bd f2) "rotated"))))
+    (chk (cat "the account's own passkey still steps up: " (bd f3)) (and (fx= (st f3) 200) (has-p (bd f3) "\"assurance\":2")))))
+
+;; Under the 'suspend policy a refused request never writes another account's credential, while a regressed assertion
+;; of the caller's own credential still suspends it. b's stored counter is 10 and it always presents 5.
+(def- test-foreign-suspend ((e0 Env)) -> bool (!io !actors !try !fs-ro !fs)
+  (let* ((e (make-env (env-h e0) (af/auth-cfg-with-policy (env-acfg e0) 'preferred t nil 'suspend t nil 0) (env-keys e0) (env-svc e0)))
+         (repo (app/mvc-app-repo (env-h e))) (raw-a (authn-raw (authn "susp-a"))) (raw-b (authn-raw (authn "susp-b"))) (kind ",\"kind\":\"passkey\"")
+         (a (passkey-user e 203 "susp-a")) (b (passkey-user e 204 "susp-b"))
+         (g0 (post e (browser e) "/auth/passkey/login/begin" "{}"))
+         (f0 (post e (car g0) "/auth/passkey/login/finish" (get-response e (authn "susp-b") (bd g0) 10 (cdr b) "")))
+         (row0 (cred-of-raw repo 204 raw-b))
+         (g1 (post e (car a) "/auth/stepup/begin" "{}")) (_t (unbind-stepup-flow e 203))
+         (f1 (post e (car g1) "/auth/stepup/finish" (get-response e (authn "susp-b") (bd g1) 5 (cdr b) kind)))
+         (row1 (cred-of-raw repo 204 raw-b))
+         (p (post e (browser e) "/login" "{\"uid\":\"203\"}")) (g2 (post e (car p) "/auth/passkey/login/begin" "{}"))
+         (f2 (post e (car g2) "/auth/passkey/login/finish" (get-response e (authn "susp-b") (bd g2) 5 (cdr b) "")))
+         (row2 (cred-of-raw repo 204 raw-b))
+         (g3 (post e (car f1) "/auth/passkey/login/begin" "{}"))
+         (f3 (post e (car g3) "/auth/passkey/login/finish" (get-response e (authn "susp-b") (bd g3) 5 (cdr b) "")))
+         (row3 (cred-of-raw repo 204 raw-b)))
+    (chk (cat "b logs in at counter 10: " (bd f0)) (and (fx= (st f0) 200) (not (null row0)) (fx= (mf/dv-int row0 (mf/CC-COUNT)) 10)))
+    (chk (cat "a foreign step-up is refused: " (bd f1)) (fx= (st f1) 401))
+    (chk "a refused step-up leaves the foreign credential row unchanged" (equal row1 row0))
+    (chk (cat "a foreign passkey cannot complete a pending login: " (bd f2)) (and (has-p (bd p) "\"pending\":true") (fx= (st f2) 401)))
+    (chk "a refused pending completion leaves the foreign credential row unchanged" (equal row2 row0))
+    (chk (cat "a passkey login on an authenticated session is refused: " (bd f3)) (and (member (st f3) '(401 409)) (fx= (uid-of e (car f3)) 203)))
+    (chk "a refused login on an authenticated session leaves the foreign credential row unchanged" (equal row3 row0))
+    (let* ((g4 (post e (browser e) "/auth/passkey/login/begin" "{}"))
+           (f4 (post e (car g4) "/auth/passkey/login/finish" (get-response e (authn "susp-b") (bd g4) 5 (cdr b) "")))
+           (g5 (post e (car f3) "/auth/stepup/begin" "{}"))
+           (f5 (post e (car g5) "/auth/stepup/finish" (get-response e (authn "susp-a") (bd g5) 10 nil kind)))
+           (g6 (post e (car f5) "/auth/stepup/begin" "{}"))
+           (f6 (post e (car g6) "/auth/stepup/finish" (get-response e (authn "susp-a") (bd g6) 3 nil kind))))
+      (chk "b's own regressed login still suspends its credential" (and (fx= (st f4) 401) (cred-susp-p repo 204 raw-b)))
+      (chk (cat "a's own step-up at counter 10: " (bd f5)) (fx= (st f5) 200))
+      (chk "a's own regressed step-up still suspends its credential" (and (fx= (st f6) 401) (cred-susp-p repo 203 raw-a))))))
+
 ;; Pure sealer helper for st-new-chal hostile-input tests.
 (def- w18-ok-sealer ((_p i64) (_r i64)) -> (res/Result str str) (res/Ok "x"))
 
@@ -1092,6 +1168,8 @@
     (test-passkey-authority e rt 80 'credential)
     (test-privilege-epoch e rt)
     (test-totp-superseded e rt)
+    (test-stepup-foreign-passkey e)
+    (test-foreign-suspend e)
     (let ((tt (test-totp e (car pk))))
       (test-lockout e)
       (test-logout-races e rt)

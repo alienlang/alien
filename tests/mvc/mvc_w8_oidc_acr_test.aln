@@ -554,6 +554,40 @@
     (chk (cat "verified authoritative email: account created: " (http/httpreply-body (cdr ver))) (fx= (st ver) 303))
     (chk (cat "a verified authoritative email reaches AppCreateAccount: " (str s3)) (and (not (null s3)) (equal (car s3) "fresh@example.com")))))
 
+;; Tenant and email of one account creation.
+(data TenantSeen (CreatedIn (tenant str) (email str)))
+
+;; Account actor for the tenant test: no email owner; creates accounts from next and reports each tenant to me.
+(def- tenant-accounts ((repo mdl/MvcRepo) (me (pid TenantSeen)) (next i64)) -> bool (!io !actors !try)
+  (recv-match
+    ((as/AppEmailOwner ref _ _ _ reply) (xa-try (lambda () (send reply (as/HookUid ref nil)))) (tenant-accounts repo me next))
+    ((as/AppCreateAccount ref tenant _ email pre _ reply)
+     (send me (CreatedIn tenant email))
+     (must "tenant account" (mdl/repo-write-batch-sync repo pre (list (mdl/OpSetUserRole next "user"))))
+     (xa-try (lambda () (send reply (as/HookUid ref next))))
+     (tenant-accounts repo me (fx+ next 1)))))
+
+;; Login-tenant hook trusting the request: the X-Tenant header, else t1.
+(def- tenant-of-header ((c mvc/MvcCtx)) -> (? str) (or (wt/req-header-get (mvc/mvcctx-req c) "x-tenant") "t1"))
+
+;; Log in as a new subject with X-Tenant: tenant; "<created tenant>|<email>|<status>".
+(def- create-in ((e Env) (sub str) (tenant str)) -> str (!io !actors !try !fs-ro !fs)
+  (let* ((f (start e (browser e) "idp" "login"))
+         (code (cat (flow-nonce f) "~" (flow-chal f) "~" sub "~" sub "@example.com~1~aw8-client"))
+         (qs (must "query" (uri/uri-query-encode (list (cons "code" code) (cons "state" (flow-state f))) 'form)))
+         (r (call e (br-c (flow-b f)) "GET" (cat "/auth/oidc/idp/callback?" qs) (list (cons "X-Tenant" tenant)) "")))
+    (recv-match ((CreatedIn seen email) (cat seen "|" email "|" (str (http/httpreply-status r)))) ((:after 2000) "no account"))))
+
+;; A login tenant that contradicts the tenant pinned to the host never reaches AppCreateAccount.
+(def- test-create-tenant ((e0 Env)) -> bool (!io !actors !try !fs-ro !fs)
+  (let* ((repo (app/mvc-app-repo (env-h e0))) ((me (pid TenantSeen)) (self))
+         ((accts (pid as/AuthAppMsg)) (spawn (lambda () (tenant-accounts repo me 500)) nil))
+         (cfg (af/auth-cfg-with-hooks (env-acfg e0) (list (cons "127.0.0.1" "t1")) (af/make-authtenanthook tenant-of-header) accts))
+         (e (make-env (env-h e0) cfg (env-keys e0) (env-svc e0) (env-idp e0) (env-counter e0) (env-base e0)))
+         (same (create-in e "tenant-1" "t1")) (forged (create-in e "tenant-2" "t2")))
+    (chk (cat "an account is created in the host's tenant: " same) (equal same "t1|tenant-1@example.com|303"))
+    (chk (cat "a forged tenant never reaches AppCreateAccount: " forged) (equal forged "||303"))))
+
 ;; B-M4: a 200 body that is not a JWKS is never cached as the document (the old cache answered it to kid-less
 ;; lookups for an hour) and the slot stays throttled without a document.
 (def- test-jwks-invalid ((e Env)) -> bool (!io !actors !try !fs-ro !fs)
@@ -688,6 +722,7 @@
     (test-hook-revocation e "sub-revoked-hook-link" "gated-owner@example.com")
     (test-hook-revocation e "sub-revoked-hook-create" "gated-create@example.com")
     (test-create-email e)
+    (test-create-tenant e)
     (test-jwks-invalid e)
     (test-jwks-hostile e)
     (test-jwks-refresh-expiry)

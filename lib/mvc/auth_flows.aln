@@ -94,7 +94,9 @@
       (rlc/make-ratepolicy "aw8-auth" 200 1000 400 1 1) 81920 262144 131072 base "member" nil (cc/client-cfg-default) "" 10000
       nil (make-authtenanthook no-tenant) nil nil))
 
-  ;; Copy of c with the tenant host allowlist, the pure login-tenant hook and the app account actor.
+  ;; Copy of c with the tenant host allowlist, the pure login-tenant hook and the app account actor. AppCreateAccount
+  ;; gets tenant "" when the host is not allowlisted or the login tenant is nil or differs from the host's: "" means no
+  ;; authorized tenant for this host, so an app that needs a tenant must refuse it (answer a nil uid) and never default it.
   (def auth-cfg-with-hooks ((c AuthCfg) (hosts (list (pair str str))) (lt AuthTenantHook) (app (? (pid as/AuthAppMsg))))
       -> AuthCfg
     (make-authcfg (authcfg-master-key c) (authcfg-key-id c) (authcfg-prev-master-key c) (authcfg-prev-key-id c) (authcfg-rp-id c)
@@ -938,20 +940,23 @@
   ;; Assertion authority that must travel unchanged to the batch that uses the factor.
   (struct VerifiedPasskey (uid i64) (epoch i64) (factor ac/Factor) (plan mf/Plan))
 
-  ;; Capture the user epoch before checking the signature; never acquire fresher authority for that assertion.
-  (def- assertion-proof ((a AuthRt) (ctx mvc/MvcCtx) (fl ac/WaFlow) (m ac/WaMsg) (need-uh bool)) -> (res/Result VerifiedPasskey i64)
-      (!io !actors)
+  ;; Capture the user epoch before checking the signature; never acquire fresher authority for that assertion. A
+  ;; credential of anyone but owner (the session's uid, 0 when anonymous) is refused before any write, whatever uid the
+  ;; stored flow names.
+  (def- assertion-proof ((a AuthRt) (ctx mvc/MvcCtx) (fl ac/WaFlow) (m ac/WaMsg) (need-uh bool) (owner i64))
+      -> (res/Result VerifiedPasskey i64) (!io !actors)
     (match (assertion-row a m)
       ((res/Err e) (res/Err e))
       ((res/Ok r)
        (let ((uid (mf/dv-int r (mf/CC-UID))))
-         (match (as/st-epoch-ensure (st a) uid)
-           ((res/Err _) (res/Err 503))
-           ((res/Ok ep)
-            (if (or (fx<= ep 0) (and (fx> (ac/waflow-uid fl) 0) (not (fx= ep (ac/waflow-epoch fl))))) (res/Err 401)
-              (match (assert-verify a r fl m nil need-uh)
-                ((res/Err e) (res/Err e))
-                ((res/Ok assn) (assertion-write a ctx r assn uid ep))))))))))
+         (if (and (fx> owner 0) (not (fx= uid owner))) (res/Err 401)
+           (match (as/st-epoch-ensure (st a) uid)
+             ((res/Err _) (res/Err 503))
+             ((res/Ok ep)
+              (if (or (fx<= ep 0) (and (fx> (ac/waflow-uid fl) 0) (not (fx= ep (ac/waflow-epoch fl))))) (res/Err 401)
+                (match (assert-verify a r fl m nil need-uh)
+                  ((res/Err e) (res/Err e))
+                  ((res/Ok assn) (assertion-write a ctx r assn uid ep)))))))))))
 
   ;; Suspend a regressed credential without granting authority; otherwise carry the counter CAS into the final batch.
   (def- assertion-write ((a AuthRt) (ctx mvc/MvcCtx) (r dbt/DbRow) (assn ac/WaAssert) (uid i64) (epoch i64))
@@ -972,7 +977,7 @@
       (match (wa-finish-msg a ctx "pk-auth" t)
         ((res/Err e) (res/Err e))
         ((res/Ok fm)
-         (match (assertion-proof a ctx (car fm) (cdr fm) (null pend))
+         (match (assertion-proof a ctx (car fm) (cdr fm) (null pend) (uid-of ctx))
            ((res/Err e) (res/Err e))
            ((res/Ok v) (res/Ok (make-passkeylogin sid v pend (ac/wamsg-user-handle (cdr fm))))))))))
 
@@ -1243,15 +1248,15 @@
               (jout 200 (ac/wa-request-options-json chal (authcfg-rp-id (authrt-cfg a)) (str (authcfg-uv-policy (authrt-cfg a)))
                           (cred-ids creds nil nil)) nil))))))))
 
-  ;; POST /auth/stepup/finish: kind=passkey (an assertion of the user's credential), totp or recovery (charged
-  ;; first); row 4 decides the marker's assurance and the rotation writes it for the new sid.
+  ;; POST /auth/stepup/finish: kind=passkey (a credential of this session's user, whatever uid the stored flow
+  ;; names), totp or recovery (charged first); row 4 decides the marker's assurance and the rotation writes it for the new sid.
   (def auth-act-stepup-finish ((a AuthRt) (s app/MvcServices) (ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try !fs-ro)
     (let ((uid (uid-of ctx)))
       (if (fx= uid 0) (serr 401)
         (let ((r (if (equal (param ctx "kind") "passkey")
                    (match (wa-finish-msg a ctx "pk-stepup" t)
                      ((res/Err e) (res/Err e))
-                     ((res/Ok fm) (match (assertion-proof a ctx (car fm) (cdr fm) nil)
+                     ((res/Ok fm) (match (assertion-proof a ctx (car fm) (cdr fm) nil uid)
                                     ((res/Err e) (res/Err e))
                                     ((res/Ok v) (res/Ok (make-attempt (verifiedpasskey-factor v) (verifiedpasskey-plan v) (as/LkNone)))))))
                    (second-attempt a ctx uid))))
@@ -1445,8 +1450,8 @@
                 (if (eq (ao/oidcflow-intent fl) 'link) (see-other rt nil) (oidc-login a ctx uid 0 rt fence)))
                ((ao/LnLinkSession uid) (oidc-link-session a ctx fl uid h iss rt fence))
                ((ao/LnTryEmail) (oidc-anon-account a ctx (or tenant "") iss (or email "") h rt t fence))
-               ;; Only a verified email of an authoritative issuer reaches AppCreateAccount; any other claim is "".
-               ((ao/LnCreate) (oidc-anon-account a ctx (or tenant "") iss (if (and auth (cdr em)) (or email "") "") h rt nil fence))
+               ;; Only the host's own tenant and a verified authoritative email reach AppCreateAccount; anything else is "".
+               ((ao/LnCreate) (oidc-anon-account a ctx (if tenant-ok (or tenant "") "") iss (if (and auth (cdr em)) (or email "") "") h rt nil fence))
                ((ao/LnRefuse st) (serr st)))))))))
 
   ;; Recheck immediately before each app hook. Account publication and identity linking both carry SID pins.
