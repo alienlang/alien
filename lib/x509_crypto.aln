@@ -13,7 +13,7 @@
   (export sha384 sha384-hex hash-digest hash-len
           bytes->uint uint->bytes-be int-bit-len mod-pow mod-inv
           rsa-max-public-exponent rsa-max-modulus-bits rsa-public-exponent-ok? rsa-verify-work-units
-          rsa-verify-pkcs1v15 rsa-verify-pss rsa-verify-pss-min
+          rsa-public-op rsa-verify-pkcs1v15 rsa-verify-pss rsa-verify-pss-min
           p256-public-key p256-scalar-ok? p256-sign-digest p256-sign p256-verify-digest p256-verify
           ecdsa-verify-curve ecdsa-verify-digest ecdsa-validate-public-key
           ecdsa-sig-encode-der ecdsa-sig-decode-der
@@ -214,6 +214,105 @@
   (def mod-inv ((a int) (m int)) -> int
     (if (<= m 1) 0 (mod-inv-loop (mod (+ (mod a m) m) m) m 1 0 m)))
 
+  ;; 2b. Public-Key Montgomery Exponentiation
+  ;;
+  ;; Every input is public, so branches may depend on values. Numbers are k little-endian 64-bit limbs in an i64-vec, and
+  ;; R = 2^(64 k). Loop state stays in raw registers, which makes one product about twice as fast as BigInt `*` and `mod`.
+
+  ;; Powers (h . 2^(64 h)) for h = 1, 2, 4, ... below k, largest first.
+  (def- limb-powers ((k i64) (h i64) (d int) (acc (list (pair i64 int)))) -> (list (pair i64 int))
+    (if (fx>= h k) acc (limb-powers k (fxshl h 1) (* d d) (cons (cons h d) acc))))
+
+  ;; Store x < 2^(64 k) into limbs v[i..i+k), halving x at the powers ps so that no long division repeats per limb.
+  (def- put-limbs64 ((v !i64-vec) (i i64) (k i64) (x int) (ps (list (pair i64 int)))) -> !i64-vec
+    (cond
+      ((or (fx= k 1) (null ps)) (i64-vec-set v i (u64->i64 x)))
+      ((fx>= (car (car ps)) k) (put-limbs64 v i k x (cdr ps)))
+      (t
+       (let* ((h (car (car ps))) (d (cdr (car ps))) (q (/ x d))
+              ((v1 !i64-vec) (put-limbs64 v i h (- x (* q d)) (cdr ps))))
+         (put-limbs64 v1 (fx+ i h) (fx- k h) q (cdr ps))))))
+
+  ;; The k limbs of x < 2^(64 k).
+  (def- limbs64 ((k i64) (x int) (ps (list (pair i64 int)))) -> i64-vec
+    (put-limbs64 (i64-vec-make k 0) 0 k x ps))
+
+  ;; Load big-endian bytes s, whose length is 8 k, into limbs v[i..k).
+  (def- load-be64 ((v !i64-vec) (s str) (i i64) (k i64)) -> !i64-vec
+    (if (fx>= i k)
+      v
+      (load-be64 (i64-vec-set v i (u64->i64 (u64-bswap (bytes-u64-at s (fx* 8 (fx- (fx- k 1) i)))))) s (fx+ i 1) k)))
+
+  ;; Append limbs v[0..i] to sb as big-endian bytes.
+  (def- push-be64 ((sb !strbuf) (v i64-vec) (i i64)) -> str
+    (if (fx< i 0) (strbuf-to-str sb) (push-be64 (strbuf-push-u64! sb (u64-bswap (at v i))) v (fx- i 1))))
+
+  ;; Limbs j.. of one Montgomery row, z = (z + a b + m n) / 2^64, for a = am[0], m = am[1] and one carry per product.
+  (def- mont-row ((z !i64-vec) (b i64-vec) (n i64-vec) (am i64-vec) (j i64) (k i64) (c int) (d int)) -> !i64-vec
+    (if (fx>= j k)
+      (let* ((x (at z k)) (s (u64+ x c)) (o1 (u64-add-carry x c)) (o2 (u64-add-carry s d)))
+        (put (i64-vec-set z (fx- k 1) (u64->i64 (u64+ s d))) k (fx+ o1 o2)))
+      (let* ((x (at z j)) (bj (at b j)) (nj (at n j)) (a (at am 0)) (m (at am 1))
+             (pl (u64* a bj)) (ph (u64-mulhi a bj))
+             (s1 (u64+ x pl)) (o1 (u64-add-carry x pl)) (s2 (u64+ s1 c)) (o2 (u64-add-carry s1 c))
+             (ql (u64* m nj)) (qh (u64-mulhi m nj))
+             (s3 (u64+ s2 ql)) (o3 (u64-add-carry s2 ql)) (o4 (u64-add-carry s3 d)))
+        (mont-row (i64-vec-set z (fx- j 1) (u64->i64 (u64+ s3 d))) b n am (fx+ j 1) k
+          (u64+ (u64+ ph o1) o2) (u64+ (u64+ qh o3) o4)))))
+
+  ;; Rows i..k of z = a b / R modulo n, where ni[0] = -1/n modulo 2^64.
+  (def- mont-rows ((z !i64-vec) (a i64-vec) (b i64-vec) (n i64-vec) (ni i64-vec) (i i64) (k i64)) -> !i64-vec
+    (if (fx>= i k)
+      z
+      (let* ((ai (at a i)) (x (at z 0)) (pl (u64* ai (at b 0))) (ph (u64-mulhi ai (at b 0)))
+             (s (u64+ x pl)) (o1 (u64-add-carry x pl))
+             (m (u64* s (at ni 0))) (ql (u64* m (at n 0))) (qh (u64-mulhi m (at n 0))) (o2 (u64-add-carry s ql))
+             ((am !i64-vec) (i64-vec-set (i64-vec-set (i64-vec-make 2 0) 0 (u64->i64 ai)) 1 (u64->i64 m))))
+        (mont-rows (mont-row z b n am 1 k (u64+ ph o1) (u64+ qh o2)) a b n ni (fx+ i 1) k))))
+
+  ;; Store limbs [i..k) of x - n in z and the final borrow in z[k].
+  (def- sub-limbs ((z !i64-vec) (x i64-vec) (n i64-vec) (i i64) (k i64) (bw i64)) -> !i64-vec
+    (if (fx>= i k)
+      (put z k bw)
+      (let* ((xi (at x i)) (ni (at n i)) (d (u64- xi ni)) (b1 (u64-sub-borrow xi ni)) (b2 (u64-sub-borrow d bw)))
+        (sub-limbs (i64-vec-set z i (u64->i64 (u64- d bw))) x n (fx+ i 1) k (fx+ b1 b2)))))
+
+  ;; a b / R modulo n for a, b < R, below R but not always below n. If a or b is below n, the value is below 2 n.
+  (def- mont-mul ((a i64-vec) (b i64-vec) (n i64-vec) (ni i64-vec) (k i64)) -> i64-vec
+    (let ((z (mont-rows (i64-vec-make (fx+ k 1) 0) a b n ni 0 k)))
+      (if (fx= (at z k) 0) z (sub-limbs (i64-vec-make (fx+ k 1) 0) z n 0 k 0))))
+
+  ;; x^e for bits b.. of e below the top one, down to bit 1, given acc = xm = x R mod n.
+  (def- mont-pow ((acc i64-vec) (xm i64-vec) (e i64) (b i64) (n i64-vec) (ni i64-vec) (k i64)) -> i64-vec
+    (if (fx<= b 0)
+      acc
+      (let ((sq (mont-mul acc acc n ni k)))
+        (mont-pow (if (fx= (fxand (fxshr e b) 1) 1) (mont-mul sq xm n ni k) sq) xm e (fx- b 1) n ni k))))
+
+  ;; -1/n modulo 2^64 for odd n0 = n mod 2^64, by i Newton steps from x, each doubling the number of correct bits.
+  (def- mont-neg-inv ((n0 int) (x int) (i i64)) -> int
+    (if (fx<= i 0) (u64- 0 x) (mont-neg-inv n0 (u64* x (u64- 2 (u64* n0 x))) (fx- i 1))))
+
+  ;; n zero bytes.
+  (def- zero-bytes ((n i64)) -> str
+    (strbuf-to-str (push-repeat (strbuf-new n) 0 n)))
+
+  ;; Raw RSA public operation s^e mod n as len(sig) big-endian bytes, where s < n is the value of sig, n is odd and
+  ;; e >= 3 is odd. The last product takes s itself instead of s R, which also leaves the Montgomery domain.
+  (def rsa-public-op ((sig str) (e i64) (n int)) -> str
+    (let* ((k (fx/ (fx+ (len sig) 7) 8))
+           (len8 (fx* 8 k))
+           (ps (limb-powers k 1 18446744073709551616 nil))
+           (nv (limbs64 k n ps))
+           (ni (limbs64 1 (mont-neg-inv (u64 n) (u64 n) 5) nil))
+           (xm (limbs64 k (mod (bytes->uint (cat sig (zero-bytes len8))) n) ps))
+           (acc (mont-pow xm xm e (fx- 62 (i64-clz e)) nv ni k))
+           (sv (load-be64 (i64-vec-make k 0) (cat (zero-bytes (fx- len8 (len sig))) sig) 0 k))
+           (y (mont-mul (mont-mul acc acc nv ni k) sv nv ni k))
+           (d (sub-limbs (i64-vec-make (fx+ k 1) 0) y nv 0 k 0))
+           (em (push-be64 (strbuf-new len8) (if (fx= (at d k) 0) d y) (fx- k 1))))
+      (if (fx= len8 (len sig)) em (sub em (fx- len8 (len sig)) len8))))
+
   ;; 3. RSA PKCS#1 v1.5 (Bleichenbacher-Safe) & RSA-PSS Verification
 
   ;; Return the exact RFC 8017 Section 9.2 DER DigestInfo prefix (with explicit NULL) for alg.
@@ -276,18 +375,14 @@
                   ((>= s n) (r/Ok nil))
                   ((fx< ps-len 8) (r/Err "x509_crypto: RSA modulus too short for DigestInfo"))
                   (t
-                   (let* ((m (mod-pow s e n)))
-                     (match (uint->bytes-be m k)
-                       ((r/Err err) (r/Err err))
-                       ((r/Ok em)
-                        (let* (((sb !strbuf) (strbuf-new k))
-                               ((sb !strbuf) (strbuf-push-byte! sb 0))
-                               ((sb !strbuf) (strbuf-push-byte! sb 1))
-                               ((sb !strbuf) (push-repeat sb 255 ps-len))
-                               ((sb !strbuf) (strbuf-push-byte! sb 0))
-                               ((sb !strbuf) (strbuf-push-str! sb pfx))
-                               ((sb !strbuf) (strbuf-push-str! sb digest)))
-                          (r/Ok (crypto/ct-eq em (strbuf-to-str sb)))))))))))))))))
+                   (let* (((sb !strbuf) (strbuf-new k))
+                          ((sb !strbuf) (strbuf-push-byte! sb 0))
+                          ((sb !strbuf) (strbuf-push-byte! sb 1))
+                          ((sb !strbuf) (push-repeat sb 255 ps-len))
+                          ((sb !strbuf) (strbuf-push-byte! sb 0))
+                          ((sb !strbuf) (strbuf-push-str! sb pfx))
+                          ((sb !strbuf) (strbuf-push-str! sb digest)))
+                     (r/Ok (crypto/ct-eq (rsa-public-op sig (narrow-i64 e) n) (strbuf-to-str sb))))))))))))))
 
   ;; Generate a mask of mask-len bytes via RFC 8017 MGF1 with mgf-hash.
   (def- mgf1-loop ((alg sym) (seed str) (ctr i64) (need i64) (sb !strbuf)) -> (r/Result str str)
@@ -332,37 +427,35 @@
             (match (hash-digest hash-alg msg)
               ((r/Err err) (r/Err err))
               ((r/Ok mhash)
-               (match (uint->bytes-be (mod-pow s e n) k)
-                 ((r/Err err) (r/Err err))
-                 ((r/Ok raw-em)
-                  (let* ((drop-lead (fx- k em-len))
-                         (lead-ok (or (fx= drop-lead 0) (fx= (byte raw-em 0) 0)))
-                         (em (if (fx= drop-lead 0) raw-em (sub raw-em drop-lead k)))
-                         (top-bits (fx- (fx* 8 em-len) em-bits))
-                         (top-mask (fxand (fxshl 255 (fx- 8 top-bits)) 255))
-                         (db-len (fx- (fx- em-len hlen) 1)))
-                    (if (or (not lead-ok)
-                            (not (fx= (byte em (fx- em-len 1)) 188))
-                            (not (fx= (fxand (byte em 0) top-mask) 0)))
-                      (r/Ok nil)
-                      (let ((masked-db (sub em 0 db-len))
-                            (h (sub em db-len (fx- em-len 1))))
-                        (match (mgf1-loop mgf-hash h 0 db-len (strbuf-new db-len))
-                          ((r/Err err) (r/Err err))
-                          ((r/Ok db-mask)
-                           (let* ((db0 (xor-bytes-loop masked-db db-mask 0 db-len (strbuf-new db-len)))
-                                  (clear-mask (fxshr 255 top-bits))
-                                  (db (cat (bytes-byte (fxand (byte db0 0) clear-mask)) (sub db0 1 db-len)))
-                                  (one-idx (pss-find-one db 0 db-len))
-                                  (actual-salt (fx- (fx- db-len one-idx) 1)))
-                             (if (or (fx>= one-idx db-len)
-                                     (not (fx= (byte db one-idx) 1))
-                                     (if exact? (not (fx= actual-salt salt-len)) (fx< actual-salt salt-len)))
-                               (r/Ok nil)
-                               (let ((m-prime (cat (bytes-u64 0) mhash (sub db (fx+ one-idx 1) db-len))))
-                                 (match (hash-digest hash-alg m-prime)
-                                   ((r/Err err) (r/Err err))
-                                   ((r/Ok h-prime) (r/Ok (crypto/ct-eq h h-prime))))))))))))))))))))))
+               (let* ((raw-em (rsa-public-op sig (narrow-i64 e) n))
+                      (drop-lead (fx- k em-len))
+                      (lead-ok (or (fx= drop-lead 0) (fx= (byte raw-em 0) 0)))
+                      (em (if (fx= drop-lead 0) raw-em (sub raw-em drop-lead k)))
+                      (top-bits (fx- (fx* 8 em-len) em-bits))
+                      (top-mask (fxand (fxshl 255 (fx- 8 top-bits)) 255))
+                      (db-len (fx- (fx- em-len hlen) 1)))
+                 (if (or (not lead-ok)
+                         (not (fx= (byte em (fx- em-len 1)) 188))
+                         (not (fx= (fxand (byte em 0) top-mask) 0)))
+                   (r/Ok nil)
+                   (let ((masked-db (sub em 0 db-len))
+                         (h (sub em db-len (fx- em-len 1))))
+                     (match (mgf1-loop mgf-hash h 0 db-len (strbuf-new db-len))
+                       ((r/Err err) (r/Err err))
+                       ((r/Ok db-mask)
+                        (let* ((db0 (xor-bytes-loop masked-db db-mask 0 db-len (strbuf-new db-len)))
+                               (clear-mask (fxshr 255 top-bits))
+                               (db (cat (bytes-byte (fxand (byte db0 0) clear-mask)) (sub db0 1 db-len)))
+                               (one-idx (pss-find-one db 0 db-len))
+                               (actual-salt (fx- (fx- db-len one-idx) 1)))
+                          (if (or (fx>= one-idx db-len)
+                                  (not (fx= (byte db one-idx) 1))
+                                  (if exact? (not (fx= actual-salt salt-len)) (fx< actual-salt salt-len)))
+                            (r/Ok nil)
+                            (let ((m-prime (cat (bytes-u64 0) mhash (sub db (fx+ one-idx 1) db-len))))
+                              (match (hash-digest hash-alg m-prime)
+                                ((r/Err err) (r/Err err))
+                                ((r/Ok h-prime) (r/Ok (crypto/ct-eq h h-prime))))))))))))))))))))
 
   ;; Verify an RSA-PSS signature requiring exact salt length (RFC 8017 Section 8.1.2).
   (def rsa-verify-pss ((n int) (e int) (hash-alg sym) (mgf-hash sym) (salt-len i64)

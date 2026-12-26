@@ -208,6 +208,38 @@
 (def- err-has? ((res (r/Result bool str)) (needle str)) -> bool
   (match res ((r/Err e) (has-sub? e needle)) ((r/Ok _) nil)))
 
+;; Compare the Montgomery RSA public operation with BigInt mod-pow for one modulus, base and exponent.
+(def- rsa-op-ok? ((n int) (s int) (e i64)) -> bool
+  (let ((k (fx/ (fx+ (xc/int-bit-len n) 7) 8)))
+    (match (xc/uint->bytes-be s k)
+      ((r/Err _) nil)
+      ((r/Ok sb)
+       (match (xc/uint->bytes-be (xc/mod-pow s e n) k)
+         ((r/Err _) nil)
+         ((r/Ok want) (equal (xc/rsa-public-op sb e n) want)))))))
+
+;; Check one modulus with bases 0, 1, n - 1, n / 2 and a pattern, under e = 3, 65537 and 2^32 - 1.
+(def- check-rsa-modulus ((label str) (n int) (es (list i64)) (fails (list str))) -> (list str)
+  (if (null es)
+    fails
+    (let* ((e (car es)) (pat (mod (xc/bytes->uint (rep-byte 183 600)) n)))
+      (check-rsa-modulus label n (cdr es)
+        (chk (and (rsa-op-ok? n 0 e) (rsa-op-ok? n 1 e) (rsa-op-ok? n (- n 1) e) (rsa-op-ok? n (/ n 2) e) (rsa-op-ok? n pat e))
+          (cat "rsa-op: " label " e=" (str e)) fails)))))
+
+;; The RSA public operation keeps exact results at limb boundaries: odd limb counts, a partial top limb, a modulus just above
+;; a power of 2^64 (every product overflows or needs the last subtraction), and one just below.
+(def- test-rsa-public-op ((fails (list str))) -> (list str)
+  (let ((es (list 3 65537 4294967295))
+        (ones (xc/bytes->uint (rep-byte 255 256)))
+        (top (xc/bytes->uint (cat (bytes-byte 128) (rep-byte 0 255)))))
+    (->> fails
+      (check-rsa-modulus "2^2048 - 1" ones es)
+      (check-rsa-modulus "2^2047 + 1" (+ top 1) es)
+      (check-rsa-modulus "2^2048 + 1 (partial top limb)" (+ ones 2) es)
+      (check-rsa-modulus "1032 bits" (xc/bytes->uint (cat (rep-byte 201 128) (bytes-byte 5))) es)
+      (check-rsa-modulus "3072 bits" (xc/bytes->uint (cat (rep-byte 151 383) (bytes-byte 1))) es))))
+
 ;; H2: directoryName subtrees in permitted or excluded NameConstraints fail closed for every leaf.
 (def- test-h2-unsupported-nc ((fails (list str))) -> (list str)
   (let ((perm (nc-retag-chain t "zzdir.regress" 164 (list "api.example.com") nil "api.example.com"))
@@ -1198,6 +1230,7 @@
                  (test-h1-chain-budget slack)
                  (test-h2-unsupported-nc)
                  (test-m1-pss-sha1)
+                 (test-rsa-public-op)
                  (test-m2-p256-ct check-timing)
                  (test-m3-email-last-at)
                  (test-m4-single-label-cn)
