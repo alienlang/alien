@@ -2,7 +2,7 @@
 (module stats.regression
   (import result :as res)
   (import stats.num :as n)
-  (export LinearModel linearmodel-intercept linearmodel-coefficients ols ridge)
+  (export LinearModel linearmodel-intercept linearmodel-coefficients ols ridge ols-par ridge-par)
 
   ;; Stores the unpenalized intercept and coefficients in input column order.
   (struct LinearModel (intercept f64) (coefficients f64-vec))
@@ -314,4 +314,253 @@
 
   ;; Fits ordinary least squares with an intercept, rejecting a rank-deficient design.
   (def ols ((x f64-vec) (y f64-vec) (rows i64) (p i64)) -> (res/Result LinearModel str)
-    (ridge x y rows p 0.0)))
+    (ridge x y rows p 0.0))
+
+  ;; Copies cols[k0..k0+m) into a wave task vector of length m (<= 120) so cols stays uniquely owned.
+  (def- copy-col-wave ((cols (&vec f64-vec)) (k0 i64) (i i64) (m i64) (out (!vec f64-vec))) -> (vec f64-vec)
+    (if (fx>= i m) out (copy-col-wave cols k0 (fx+ i 1) m (put out i (at cols (fx+ k0 i))))))
+
+  ;; Writes updated wave columns back into cols[k0..k0+m) in place.
+  (def- store-col-wave ((cols (!vec f64-vec)) (res (vec f64-vec)) (k0 i64) (i i64) (m i64)) -> (!vec f64-vec)
+    (if (fx>= i m) cols (store-col-wave (put cols (fx+ k0 i) (vec-ref res i)) res k0 (fx+ i 1) m)))
+
+  ;; In-place FBIP tail loop applying reflectors [r..nb) to uniquely owned column ck (zero per-step alloc!).
+  (def- apply-panel-mut ((ck !f64-vec) (vs (vec f64-vec)) (taus f64-vec) (r i64) (nb i64)) -> f64-vec
+    (if (fx>= r nb) ck
+      (let* ((v (vec-ref vs r)) (tau (f64-vec-ref taus r))
+             (diff (f64* tau (f64-vec-dot v ck))))
+        (apply-panel-mut (f64-vec-axpy (f64- 0.0 diff) v ck) vs taus (fx+ r 1) nb))))
+
+  ;; Applies a panel of nb reflectors (vs[0..nb), taus[0..nb)) in exact sequential order to one column ck.
+  (def- apply-panel-col ((ck f64-vec) (vs (vec f64-vec)) (taus f64-vec) (nb i64)) -> f64-vec
+    (if (fx<= nb 0) ck
+      (let* ((v0 (vec-ref vs 0)) (tau0 (f64-vec-ref taus 0))
+             (diff0 (f64* tau0 (f64-vec-dot v0 ck)))
+             ((ck1 !f64-vec) (f64-vec-axpy (f64- 0.0 diff0) v0 ck)))
+        (apply-panel-mut ck1 vs taus 1 nb))))
+
+  ;; Applies a panel of nb reflectors to trailing columns [k0..width) in waves of <= 120 via flat f64-vec leaves.
+  (def- reflect-panel-par ((cols (!vec f64-vec)) (vs (vec f64-vec)) (taus f64-vec) (nb i64)
+                           (k0 i64) (width i64)) -> (!vec f64-vec)
+    (let ((rem (fx- width k0)))
+      (cond
+        ((or (fx<= rem 0) (fx<= nb 0)) cols)
+        ((or (fx< rem 4) (fx< (fx* (fx* rem nb) (f64-vec-len (vec-ref vs 0))) 65536))
+         (let* ((ck (at cols k0)) (nk (apply-panel-col ck vs taus nb)))
+           (reflect-panel-par (put cols k0 nk) vs taus nb (fx+ k0 1) width)))
+        (t (let* ((m (if (fx> rem 120) 120 rem))
+                  (wave (copy-col-wave cols k0 0 m (vec-make m (vec-ref vs 0))))
+                  (upd (pmap-vec (lambda ((ck f64-vec)) -> f64-vec (apply-panel-col ck vs taus nb)) wave)))
+             (reflect-panel-par (store-col-wave cols upd k0 0 m) vs taus nb (fx+ k0 m) width))))))
+
+  ;; Factors panel [j..jend) sequentially and updates trailing columns [jend..p] in parallel via reflect-panel-par.
+  (def- factor-panel-fast ((cols (!vec f64-vec)) (rows i64) (p i64) (j i64) (j0 i64) (jend i64) (rtol f64)
+                           (mu f64-vec) (vs (!vec f64-vec)) (taus !f64-vec)) -> (res/Result LinearModel str)
+    (if (fx>= j jend)
+      (qr-fast-par (reflect-panel-par cols vs taus (fx- jend j0) jend (fx+ p 1)) rows p jend rtol mu)
+      (let ((cj (at cols j)))
+        (bind ((norm f64) (full f64) (ok bool)) (col-norm-info cj j rows)
+          (cond
+            ((or (not ok) (f64> full 1e100) (and (f64> full 0.0) (f64< full 1e-100)))
+             (res/Err ""))
+            ((not (f64> norm (f64* full rtol))) (res/Err "least squares: singular design"))
+            ((not (f64= (f64- norm norm) 0.0)) (res/Err ""))
+            (t (let* ((head (f64-vec-ref cj j))
+                      (diag (if (f64< head 0.0) norm (f64- 0.0 norm)))
+                      (den (f64- head diag)) (tau (f64- 1.0 (f64/ head diag)))
+                      ((v0 !f64-vec) (f64-vec-set (n/fresh-f64 rows) j 1.0))
+                      (v (if (f64= (f64- den den) 0.0)
+                           (build-reflector cj (fx+ j 1) rows den v0)
+                           (let ((dnorm (f64- (f64/ head norm) (if (f64< head 0.0) 1.0 -1.0))))
+                             (build-reflector-scaled cj (fx+ j 1) rows norm dnorm v0))))
+                      ((cols1 (!vec f64-vec)) (put cols j (f64-vec-set cj j diag)))
+                      ((cols2 (!vec f64-vec)) (reflect-cols cols1 v tau (fx+ j 1) jend))
+                      (slot (fx- j j0)))
+                 (factor-panel-fast cols2 rows p (fx+ j 1) j0 jend rtol mu
+                   (put vs slot v) (f64-vec-set taus slot tau)))))))))
+
+  ;; Normal-scale panel-batched parallel Householder QR (100% bit-exact with qr-fast).
+  (def- qr-fast-par ((cols (!vec f64-vec)) (rows i64) (p i64) (j i64) (rtol f64) (mu f64-vec)) -> (res/Result LinearModel str)
+    (if (fx>= j p)
+      (let* ((yc (at cols p))
+             ((v !f64-vec) (n/fresh-f64 p))
+             (coef (backsolve cols yc p (fx- p 1) v))
+             (b (f64- (f64-vec-ref mu p) (upper-dot mu coef 0 p 0.0))))
+        (if (and (f64= (f64- b b) 0.0) (coef-fast-ok? coef 0 p))
+          (res/Ok (make-linearmodel b coef))
+          (res/Err "")))
+      (let* ((rem-p (fx- p j))
+             (b0
+               (cond
+                 ((fx>= rem-p 16) 8)
+                 ((fx>= rem-p 8) 4)
+                 (t rem-p)))
+             (nb (if (fx< b0 rem-p) b0 rem-p))
+             (jend (fx+ j nb)))
+        (factor-panel-fast cols rows p j j jend rtol mu (vec-make nb (f64-vec-make 0 0.0)) (n/fresh-f64 nb)))))
+
+  ;; Factors prescaled panel [j..jend) sequentially and updates trailing columns [jend..p] in parallel.
+  (def- factor-panel-scaled ((cols (!vec f64-vec)) (rows i64) (p i64) (j i64) (j0 i64) (jend i64) (rtol f64)
+                             (mu f64-vec) (exps i64-vec) (emux i64-vec)
+                             (vs (!vec f64-vec)) (taus !f64-vec)) -> (res/Result LinearModel str)
+    (if (fx>= j jend)
+      (qr-scaled-par (reflect-panel-par cols vs taus (fx- jend j0) jend (fx+ p 1)) rows p jend rtol mu exps emux)
+      (let ((cj (at cols j)))
+        (bind ((norm f64) (full f64) (ok bool)) (col-norm-info cj j rows)
+          (cond
+            ((not ok) (res/Err "least squares: numerical overflow"))
+            ((not (f64> norm (f64* full rtol))) (res/Err "least squares: singular design"))
+            ((not (n/finite? norm)) (res/Err "least squares: numerical overflow"))
+            (t (let* ((head (f64-vec-ref cj j))
+                      (diag (if (f64< head 0.0) norm (f64- 0.0 norm)))
+                      (den (f64- head diag)) (tau (f64- 1.0 (f64/ head diag)))
+                      ((v0 !f64-vec) (f64-vec-set (n/fresh-f64 rows) j 1.0))
+                      (v (if (f64= (f64- den den) 0.0)
+                           (build-reflector cj (fx+ j 1) rows den v0)
+                           (let ((dnorm (f64- (f64/ head norm) (if (f64< head 0.0) 1.0 -1.0))))
+                             (build-reflector-scaled cj (fx+ j 1) rows norm dnorm v0))))
+                      ((cols1 (!vec f64-vec)) (put cols j (f64-vec-set cj j diag)))
+                      ((cols2 (!vec f64-vec)) (reflect-cols cols1 v tau (fx+ j 1) jend))
+                      (slot (fx- j j0)))
+                 (factor-panel-scaled cols2 rows p (fx+ j 1) j0 jend rtol mu exps emux
+                   (put vs slot v) (f64-vec-set taus slot tau)))))))))
+
+  ;; Prescaled panel-batched parallel Householder QR (100% bit-exact with qr-scaled).
+  (def- qr-scaled-par ((cols (!vec f64-vec)) (rows i64) (p i64) (j i64) (rtol f64)
+                       (mu f64-vec) (exps i64-vec) (emux i64-vec)) -> (res/Result LinearModel str)
+    (if (fx>= j p)
+      (let* ((yc (at cols p))
+             ((v !f64-vec) (n/fresh-f64 p))
+             (coef-s (backsolve cols yc p (fx- p 1) v))
+             (ey (i64-vec-ref exps p))
+             (bs (f64- (f64-vec-ref mu p) (upper-dot-scaled mu coef-s exps emux 0 p 0.0)))
+             (b (if (fx= ey 0) bs (n/scale2 bs (fx- 0 ey))))
+             (coef (unscale-coef coef-s exps ey 0 p (n/fresh-f64 p))))
+        (if (and (n/finite? b) (n/finite-vector? coef)) (res/Ok (make-linearmodel b coef))
+          (res/Err "least squares: non-finite solution")))
+      (let* ((rem-p (fx- p j))
+             (b0
+               (cond
+                 ((fx>= rem-p 16) 8)
+                 ((fx>= rem-p 8) 4)
+                 (t rem-p)))
+             (nb (if (fx< b0 rem-p) b0 rem-p))
+             (jend (fx+ j nb)))
+        (factor-panel-scaled cols rows p j j jend rtol mu exps emux
+          (vec-make nb (f64-vec-make 0 0.0)) (n/fresh-f64 nb)))))
+
+  ;; Builds boxed integer vector #(j0 j0+1 ... j0+m-1) for parallel column extraction waves.
+  (def- col-idx-wave ((j0 i64) (i i64) (m i64) (out (!vec i64))) -> (vec i64)
+    (if (fx>= i m) out (col-idx-wave j0 (fx+ i 1) m (put out i (fx+ j0 i)))))
+
+  ;; Extracts and centers one column j for the normal-scale fast path, returning (col . (mx . ok?)).
+  (def- build-one-col-fast ((x f64-vec) (rows i64) (p i64) (end i64) (penalty f64) (j i64))
+      -> (pair f64-vec (pair f64 bool))
+    (let* (((c0 !f64-vec) (extract-col x j p 0 rows (n/fresh-f64 end)))
+           (v0 (f64-vec-ref c0 0)))
+      (if (col-const-fast? c0 v0 rows)
+        (if (and (f64< v0 1e100) (f64> v0 -1e100))
+          (let (((cz !f64-vec) (n/fresh-f64 end)))
+            (cons (if (fx> end rows) (f64-vec-set cz (fx+ rows j) penalty) cz) (cons v0 t)))
+          (cons c0 (cons 0.0 nil)))
+        (let ((sx (f64-vec-sum c0)))
+          (if (and (f64< sx 1e100) (f64> sx -1e100))
+            (let* ((mx (f64/ sx (f64 rows)))
+                   ((c1 !f64-vec) (center-col c0 mx 0 rows)))
+              (cons (if (fx> end rows) (f64-vec-set c1 (fx+ rows j) penalty) c1) (cons mx t)))
+            (cons c0 (cons 0.0 nil)))))))
+
+  ;; Unpacks one wave of (col . (mx . ok?)) into cols and mu, continuing directly to build-cols-fast-par.
+  (def- unpack-col-wave ((x f64-vec) (rows i64) (p i64) (end i64) (penalty f64) (j0 i64) (i i64) (m i64)
+                         (wave (vec (pair f64-vec (pair f64 bool))))
+                         (cols (!vec f64-vec)) (mu !f64-vec)) -> (res/Result LinearModel str)
+    (if (fx>= i m)
+      (build-cols-fast-par x rows p end penalty (fx+ j0 m) cols mu)
+      (let* ((e (vec-ref wave i)) (info (cdr e)))
+        (if (not (cdr info))
+          (res/Err "")
+          (unpack-col-wave x rows p end penalty j0 (fx+ i 1) m wave
+            (put cols (fx+ j0 i) (car e)) (f64-vec-set mu (fx+ j0 i) (car info)))))))
+
+  ;; Extracts and centers columns [j0..p) in parallel waves of <= 120, then launches panel-batched qr-fast-par.
+  (def- build-cols-fast-par ((x f64-vec) (rows i64) (p i64) (end i64) (penalty f64) (j0 i64)
+                             (cols (!vec f64-vec)) (mu !f64-vec)) -> (res/Result LinearModel str)
+    (let ((rem (fx- p j0)))
+      (if (fx<= rem 0)
+        (qr-fast-par cols end p 0 (f64* 2.220446049250313e-16 (f64 end)) mu)
+        (let* ((m (if (fx> rem 120) 120 rem))
+               (js (col-idx-wave j0 0 m (vec-make m 0)))
+               (wave (pmap-vec
+                       (lambda ((j i64)) -> (pair f64-vec (pair f64 bool))
+                         (build-one-col-fast x rows p end penalty j))
+                       js)))
+          (unpack-col-wave x rows p end penalty j0 0 m wave cols mu)))))
+
+  ;; Prescaled column builder + parallel QR fallback for extreme-scale designs.
+  (def- build-cols-scaled-par ((x f64-vec) (rows i64) (p i64) (end i64) (penalty f64)
+                               (j i64) (cols (!vec f64-vec)) (mu !f64-vec) (exps !i64-vec) (emux !i64-vec))
+      -> (res/Result LinearModel str)
+    (if (fx= j p)
+      (qr-scaled-par cols end p 0 (f64* 2.220446049250313e-16 (f64 end)) mu exps emux)
+      (let* (((c0 !f64-vec) (extract-col x j p 0 rows (n/fresh-f64 end)))
+             (v0 (f64-vec-ref c0 0)) (ridge? (fx> end rows)))
+        (bind ((col f64-vec) (ms f64) (ej i64) (er i64))
+          (if (col-const? c0 v0 1 rows)
+            (let* ((sr (n/unit-scale (n/abs v0))) (er (n/pow2-exp sr))
+                   (ms (if (fx= er 0) v0 (f64* v0 sr)))
+                   (ej (joint-col-exp 0.0 0 penalty ridge?))
+                   (ps (if (fx= ej 0) penalty (n/scale2 penalty ej)))
+                   ((cz !f64-vec) (n/fresh-f64 end)))
+              (values (if ridge? (f64-vec-set cz (fx+ rows j) ps) cz) ms ej er))
+            (let* ((rm (col-max-range c0 0 rows 0.0)) (sr (n/unit-scale rm)) (er (n/pow2-exp sr))
+                   ((cr !f64-vec) (if (fx= er 0) c0 (scale-col c0 sr 0 rows)))
+                   (ms (compensated-mean cr rows))
+                   ((cc !f64-vec) (center-col cr ms 0 rows))
+                   (ccm (col-max-range cc 0 rows 0.0))
+                   (ej (joint-col-exp ccm er penalty ridge?))
+                   ((cs !f64-vec) (shift-col cc (fx- ej er) rows))
+                   (ps (if (fx= ej 0) penalty (n/scale2 penalty ej))))
+              (values (if ridge? (f64-vec-set cs (fx+ rows j) ps) cs) ms ej er)))
+          (build-cols-scaled-par x rows p end penalty (fx+ j 1) (put cols j col)
+            (f64-vec-set mu j ms) (i64-vec-set exps j ej) (i64-vec-set emux j er))))))
+
+  ;; Entry point for overflow/underflow-safe prescaled parallel QR.
+  (def- ridge-scaled-par ((x f64-vec) (y f64-vec) (rows i64) (p i64) (end i64) (penalty f64))
+      -> (res/Result LinearModel str)
+    (let* ((ym (col-max-range y 0 rows 0.0)) (sy (n/unit-scale ym)) (ey (n/pow2-exp sy))
+           (ys (if (fx= ey 0) y (scale-col (extract-col y 0 1 0 rows (n/fresh-f64 rows)) sy 0 rows)))
+           (y0 (f64-vec-ref ys 0)) (yconst (col-const? ys y0 1 rows))
+           (my (if yconst y0 (compensated-mean ys rows)))
+           (yc (if yconst (n/fresh-f64 end) (build-y-col ys my 0 rows (n/fresh-f64 end))))
+           (p1 (fx+ p 1)) ((cols (!vec f64-vec)) (vec-make p1 yc))
+           ((mu !f64-vec) (f64-vec-set (n/fresh-f64 p1) p my))
+           ((exps !i64-vec) (i64-vec-set (i64-vec-make p1 0) p ey)))
+      (build-cols-scaled-par x rows p end penalty 0 cols mu exps (i64-vec-make p1 0))))
+
+  ;; Parallel pmap-vec ridge regression via Householder QR (100% bit-exact with ridge across T=1/4/8/16).
+  (def ridge-par ((x f64-vec) (y f64-vec) (rows i64) (p i64) (lambda2 f64)) -> (res/Result LinearModel str)
+    (cond
+      ((not (and (n/matrix-shape? x rows p) (fx= rows (f64-vec-len y)) (n/finite-vector? x) (n/finite-vector? y)
+                 (n/finite? lambda2) (not (f64< lambda2 0.0)))) (res/Err "least squares: invalid shape, data or penalty"))
+      ((and (f64= lambda2 0.0) (fx<= rows p)) (res/Err "OLS: not enough rows for coefficients and intercept"))
+      ((or (fx> p 1024) (fx> (f64-vec-len x) 16000000)) (res/Err "least squares: dense design exceeds workspace limit"))
+      ((or (fx< p 8) (fx< (fx* rows p) 65536)) (ridge x y rows p lambda2))
+      (t (let* ((end (if (f64= lambda2 0.0) rows (fx+ rows p)))
+                (pen (f64sqrt lambda2)) (sy (f64-vec-sum y)) (y0 (f64-vec-ref y 0)))
+           (if (and (not (and (f64> pen 0.0) (or (f64< pen 1e-100) (f64> pen 1e100))))
+                    (f64< sy 1e100) (f64> sy -1e100) (f64< y0 1e100) (f64> y0 -1e100)
+                    (or (f64= y0 0.0) (f64> y0 1e-100) (f64< y0 -1e-100)))
+             (let* ((yconst (col-const-fast? y y0 rows))
+                    (my (if yconst y0 (f64/ sy (f64 rows))))
+                    (yc (if yconst (n/fresh-f64 end) (build-y-col y my 0 rows (n/fresh-f64 end))))
+                    (p1 (fx+ p 1))
+                    ((cols0 (!vec f64-vec)) (vec-make p1 yc))
+                    ((mu !f64-vec) (f64-vec-set (n/fresh-f64 p1) p my)))
+               (match (build-cols-fast-par x rows p end pen 0 cols0 mu)
+                 ((res/Err e) (if (fx= (len e) 0) (ridge-scaled-par x y rows p end pen) (res/Err e)))
+                 (ok ok)))
+             (ridge-scaled-par x y rows p end pen))))))
+
+  ;; Parallel pmap-vec OLS regression via Householder QR (100% bit-exact with ols across T=1/4/8/16).
+  (def ols-par ((x f64-vec) (y f64-vec) (rows i64) (p i64)) -> (res/Result LinearModel str)
+    (ridge-par x y rows p 0.0)))

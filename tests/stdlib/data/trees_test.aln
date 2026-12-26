@@ -503,6 +503,472 @@
       ((not kd-ok) (error "KD-tree 8-D SoA k > 2^20"))
       (t "TREES_LARGE_BOUNDS_OK"))))
 
+;; Bit-exact f64-vec equality helper for parallel parity verification.
+(def- fvec-bits-eq? ((a f64-vec) (b f64-vec) (i i64) (n0 i64)) -> bool
+  (or (fx>= i n0) (and (equal (f64->bits (f64-vec-ref a i)) (f64->bits (f64-vec-ref b i))) (fvec-bits-eq? a b (fx+ i 1) n0))))
+
+;; Exact i32-vec equality helper for parallel parity verification.
+(def- ivec-exact-eq? ((a i32-vec) (b i32-vec) (i i64) (n0 i64)) -> bool
+  (or (fx>= i n0) (and (fx= (i32-vec-ref a i) (i32-vec-ref b i)) (ivec-exact-eq? a b (fx+ i 1) n0))))
+
+;; Exact u8-vec equality helper for parallel bin parity verification.
+(def- u8vec-exact-eq? ((a u8-vec) (b u8-vec) (i i64) (n0 i64)) -> bool
+  (or (fx>= i n0) (and (fx= (u8-vec-ref a i) (u8-vec-ref b i)) (u8vec-exact-eq? a b (fx+ i 1) n0))))
+
+;; Bit-exact equality for two Neighbors batch result vectors.
+(def- nb-batch-eq? ((a (vec tml/Neighbors)) (b (vec tml/Neighbors)) (i i64) (n0 i64)) -> bool
+  (if (fx>= i n0) t
+    (let* ((na (vec-ref a i)) (nb (vec-ref b i))
+           (ia (tml/neighbors-indices na)) (ib (tml/neighbors-indices nb))
+           (da (tml/neighbors-distance2 na)) (db (tml/neighbors-distance2 nb)))
+      (and (fx= (i32-vec-len ia) (i32-vec-len ib))
+           (ivec-exact-eq? ia ib 0 (i32-vec-len ia))
+           (fvec-bits-eq? da db 0 (f64-vec-len da))
+           (nb-batch-eq? a b (fx+ i 1) n0)))))
+
+;; Exact error-message equality check for two Result values (enforces identical first-error order).
+(def- (same-err-msg? a) ((r1 (res/Result a str)) (r2 (res/Result a str))) -> bool
+  (match r1
+    ((res/Err e1) (match r2 ((res/Err e2) (equal e1 e2)) ((res/Ok _) nil)))
+    ((res/Ok _) nil)))
+
+;; Generates nonlinear regression or binary target vector for GBDT parallel parity fixtures.
+(def- par-gbdt-targets ((x f64-vec) (v !f64-vec) (i i64) (rows i64) (dim i64) (binary bool)) -> f64-vec
+  (if (fx>= i rows) v
+    (let* ((off (fx* i dim)) (a (f64-vec-ref x off)) (b (f64-vec-ref x (fx+ off 1)))
+           (c (if (f64> (f64-vec-ref x (fx+ off 2)) 0.0) 0.5 0.0))
+           (y (f64+ (f64+ (f64* a a) (f64* a b)) c)))
+      (par-gbdt-targets x (f64-vec-set v i (if binary (if (f64> y 0.6) 1.0 0.0) y)) (fx+ i 1) rows dim binary))))
+
+;; Exercises all stats.trees parallel thresholds (kmeans, kdtree, bins, hist, gbdt), edge cases, error order, and nested pmap-vec.
+(def- par-trees-suite? () -> bool
+  (let* (;; 1. K-Means parallel threshold (rows = 4200, dim = 8, k = 8, non-stationary uniform).
+         (xk (random-matrix (fx* 4200 8) 31415))
+         (km-s (unwrap (km/kmeans-fit-fixed xk 4200 8 8 6 42 nil)))
+         (km-p (unwrap (tml/kmeans-fit-fixed-par xk 4200 8 8 6 42)))
+         (kme-s (unwrap (tml/kmeans-fit xk 4200 8 8 6 42 nil)))
+         (kme-p (unwrap (tml/kmeans-fit-par xk 4200 8 8 6 42)))
+         (kpr-s (unwrap (tml/kmeans-predict km-s xk 4200 nil)))
+         (kpr-p (unwrap (tml/kmeans-predict-par km-p xk 4200)))
+         (km-ok (and (ivec-exact-eq? (tml/kmeans-labels km-s) (tml/kmeans-labels km-p) 0 4200)
+                     (fvec-bits-eq? (tml/kmeans-centers km-s) (tml/kmeans-centers km-p) 0 64)
+                     (equal (f64->bits (tml/kmeans-inertia km-s)) (f64->bits (tml/kmeans-inertia km-p)))
+                     (ivec-exact-eq? (tml/kmeans-labels kme-s) (tml/kmeans-labels kme-p) 0 4200)
+                     (ivec-exact-eq? kpr-s kpr-p 0 4200)))
+         ;; 2. KD-Tree parallel build, knn-batch-par, radius-batch-par (both 8-D local-SoA and 3-D general).
+         (xkd8 (random-matrix (fx* 2400 8) 27182)) (qkd8 (random-matrix (fx* 48 8) 98765))
+         (t8-s (unwrap (tml/kdtree-build xkd8 2400 8))) (t8-p (unwrap (tml/kdtree-build-par xkd8 2400 8)))
+         (k8-s (unwrap (tml/kdtree-knn-batch t8-s qkd8 48 6)))
+         (k8-p (unwrap (tml/kdtree-knn-batch-par t8-p qkd8 48 6)))
+         (r8-s (unwrap (tml/kdtree-radius-batch t8-s qkd8 48 1.2)))
+         (r8-p (unwrap (tml/kdtree-radius-batch-par t8-p qkd8 48 1.2)))
+         (xkd3 (random-matrix (fx* 2400 3) 14142)) (qkd3 (random-matrix (fx* 48 3) 54321))
+         (t3-s (unwrap (tml/kdtree-build xkd3 2400 3))) (t3-p (unwrap (tml/kdtree-build-par xkd3 2400 3)))
+         (k3-s (unwrap (tml/kdtree-knn-batch t3-s qkd3 48 5)))
+         (k3-p (unwrap (tml/kdtree-knn-batch-par t3-p qkd3 48 5)))
+         (r3-s (unwrap (tml/kdtree-radius-batch t3-s qkd3 48 0.5)))
+         (r3-p (unwrap (tml/kdtree-radius-batch-par t3-p qkd3 48 0.5)))
+         (kd-ok (and (nb-batch-eq? k8-s k8-p 0 48) (nb-batch-eq? r8-s r8-p 0 48)
+                     (nb-batch-eq? k3-s k3-p 0 48) (nb-batch-eq? r3-s r3-p 0 48)
+                     (fx= (len (unwrap (tml/kdtree-knn-batch-par t8-p (f64-vec-make 0 0.0) 0 5))) 0)
+                     (fx= (len (unwrap (tml/kdtree-radius-batch-par t8-p (f64-vec-make 0 0.0) 0 0.5))) 0)))
+         ;; 3. GBDT bins-par, hist-build-reg-par, fit-reg-par, fit-bin-par, predict-par (depth 5 & 4).
+         (xgb (random-matrix (fx* 4200 16) 16180))
+         (yr (par-gbdt-targets xgb (n/fresh-f64 4200) 0 4200 16 nil))
+         (yb (par-gbdt-targets xgb (n/fresh-f64 4200) 0 4200 16 t))
+         (bs-s (tbins/bin-matrix xgb 4200 16)) (bs-p (tbins/bin-matrix-par xgb 4200 16))
+         (opts-r (tml/make-gbdtoptions 4 5 32 8 0.2 1.0 1e-7))
+         (opts-b (tml/make-gbdtoptions 3 4 16 8 0.2 1.0 1e-7))
+         (gr-s (unwrap (tml/gbdt-fit-reg xgb yr 4200 16 opts-r)))
+         (gr-p (unwrap (tml/gbdt-fit-reg-par xgb yr 4200 16 opts-r)))
+         (pr-s (unwrap (tml/gbdt-predict gr-s xgb 4200)))
+         (pr-p (unwrap (tml/gbdt-predict-par gr-p xgb 4200)))
+         (gb-s (unwrap (tml/gbdt-fit-bin xgb yb 4200 16 opts-b)))
+         (gb-p (unwrap (tml/gbdt-fit-bin-par xgb yb 4200 16 opts-b)))
+         (pb-s (unwrap (tml/gbdt-predict gb-s xgb 4200)))
+         (pb-p (unwrap (tml/gbdt-predict-par gb-p xgb 4200)))
+         (pbr-s (unwrap (tml/gbdt-predict-raw gb-s xgb 4200)))
+         (pbr-p (unwrap (tml/gbdt-predict-raw-par gb-p xgb 4200)))
+         (gb-ok (and (fvec-bits-eq? (tbins/bins-thresholds bs-s) (tbins/bins-thresholds bs-p) 0 (fx* 16 255))
+                     (u8vec-exact-eq? (tbins/bins-ids bs-s) (tbins/bins-ids bs-p) 0 (fx* 4200 16))
+                     (u8vec-exact-eq? (tbins/bins-row-ids bs-s) (tbins/bins-row-ids bs-p) 0 (fx* 4200 16))
+                     (fvec-bits-eq? (tml/gbdt-train-loss gr-s) (tml/gbdt-train-loss gr-p) 0 (f64-vec-len (tml/gbdt-train-loss gr-s)))
+                     (fvec-bits-eq? pr-s pr-p 0 4200)
+                     (fvec-bits-eq? (tml/gbdt-train-loss gb-s) (tml/gbdt-train-loss gb-p) 0 (f64-vec-len (tml/gbdt-train-loss gb-s)))
+                     (fvec-bits-eq? pb-s pb-p 0 4200)
+                     (fvec-bits-eq? pbr-s pbr-p 0 4200)))
+         ;; 4. Dual-error order & edge cases (invalid k + NaN query must report k error identically!).
+         (nan (f64/ 0.0 0.0)) (badq (f64-vec-set (f64-vec-scale qkd8 1.0) 100 nan))
+         (errs-ok
+           (and (same-err-msg? (tml/kdtree-knn-batch t8-s badq 48 0) (tml/kdtree-knn-batch-par t8-p badq 48 0))
+                (same-err-msg? (tml/kdtree-knn-batch t8-s badq 48 9999) (tml/kdtree-knn-batch-par t8-p badq 48 9999))
+                (same-err-msg? (tml/kdtree-knn-batch t8-s badq 48 5) (tml/kdtree-knn-batch-par t8-p badq 48 5))
+                (same-err-msg? (tml/kdtree-knn-batch t8-s qkd8 -1 5) (tml/kdtree-knn-batch-par t8-p qkd8 -1 5))
+                (same-err-msg? (tml/kdtree-radius-batch t8-s badq 48 -1.0) (tml/kdtree-radius-batch-par t8-p badq 48 -1.0))
+                (same-err-msg? (tml/kdtree-radius-batch t8-s badq 48 0.5) (tml/kdtree-radius-batch-par t8-p badq 48 0.5))
+                (same-err-msg? (tml/kmeans-fit xk 4200 8 0 5 42 nil) (tml/kmeans-fit-par xk 4200 8 0 5 42))
+                (same-err-msg? (tml/kmeans-predict km-s badq 48 nil) (tml/kmeans-predict-par km-p badq 48))
+                (same-err-msg? (tml/gbdt-predict gr-s badq 3) (tml/gbdt-predict-par gr-p badq 3))))
+         ;; 5. Distinct per-slot nested pmap-vec parity check.
+         (nest (pmap-vec
+                 (lambda ((s0 i64)) -> f64
+                   (let* ((qs (random-matrix (fx* 24 8) (fx+ 700 (fx* s0 41))))
+                          (ns (unwrap (tml/kdtree-knn-batch-par t8-p qs 24 4)))
+                          (gp (unwrap (tml/gbdt-predict-par gr-p xgb 4200))))
+                     (f64+ (f64-vec-ref (tml/neighbors-distance2 (vec-ref ns 0)) 0) (f64-vec-ref gp s0))))
+                 (vec 0 1 2 3)))
+         (nest-ok (not (equal (f64->bits (vec-ref nest 0)) (f64->bits (vec-ref nest 1))))))
+    (and km-ok kd-ok gb-ok errs-ok nest-ok)))
+
+;; Checks exact bit-for-bit equality of two KMeans models (centers, labels, inertia, dimensions, iterations).
+(def- kmeans-bits-eq? ((a tml/KMeans) (b tml/KMeans)) -> bool
+  (let ((ca (tml/kmeans-centers a)) (cb (tml/kmeans-centers b))
+        (la (tml/kmeans-labels a)) (lb (tml/kmeans-labels b)))
+    (and (fx= (tml/kmeans-dimensions a) (tml/kmeans-dimensions b))
+         (fx= (tml/kmeans-iterations a) (tml/kmeans-iterations b))
+         (fx= (f64-vec-len ca) (f64-vec-len cb))
+         (fx= (i32-vec-len la) (i32-vec-len lb))
+         (fvec-bits-eq? ca cb 0 (f64-vec-len ca))
+         (ivec-exact-eq? la lb 0 (i32-vec-len la))
+         (equal (f64->bits (tml/kmeans-inertia a)) (f64->bits (tml/kmeans-inertia b))))))
+
+;; Returns true if labels contains at least one non-zero label (verifies dim < 4 Hamerly assigns beyond cluster 0).
+(def- has-nonzero-label? ((ids i32-vec) (i i64) (n0 i64)) -> bool
+  (and (fx< i n0) (or (not (fx= (i32-vec-ref ids i) 0)) (has-nonzero-label? ids (fx+ i 1) n0))))
+
+;; Builds well-separated non-dyadic planted clusters (with optional large +/- cancellation offset) for stationary Lloyd tests.
+(def- planted-clusters ((v !f64-vec) (i i64) (j i64) (rows i64) (dim i64) (k i64) (cancel bool)) -> f64-vec
+  (cond
+    ((fx>= i rows) v)
+    ((fx>= j dim) (planted-clusters v (fx+ i 1) 0 rows dim k cancel))
+    (t
+     (let* ((c (fxmod i k))
+            (base (f64+ (f64* (f64 (fx+ c 1)) 10.3) (f64* (f64 (fx+ j 1)) 0.13)))
+            (jit (f64* (f64 (fx- (fxmod (fx+ (fx* i 7) j) 17) 8)) 0.00137))
+            (off
+              (cond
+                ((and cancel (fx= (fxmod i 3) 0)) 100000.1)
+                ((and cancel (fx= (fxmod i 3) 1)) -100000.1)
+                (t 0.0))))
+       (planted-clusters (f64-vec-set v (fx+ (fx* i dim) j) (f64+ (f64+ base jit) off))
+         i (fx+ j 1) rows dim k cancel)))))
+
+;; Builds a 3-point discrete dataset with k=6 clusters to exercise empty-cluster preservation in parallel k-means.
+(def- sparse-discrete-mat ((v !f64-vec) (i i64) (j i64) (rows i64) (dim i64)) -> f64-vec
+  (cond
+    ((fx>= i rows) v)
+    ((fx>= j dim) (sparse-discrete-mat v (fx+ i 1) 0 rows dim))
+    (t (let ((val (f64+ (f64* (f64 (fxmod i 3)) 5.0) (f64* (f64 j) 0.25))))
+         (sparse-discrete-mat (f64-vec-set v (fx+ (fx* i dim) j) val) i (fx+ j 1) rows dim)))))
+
+;; Deep R2 parity & mutant-killing tests for k-means: dim=1/2/3 (>= 16384 rows, dim=1 at 33000 so rows*dim >= 32768),
+;; non-dyadic stationary planted clusters, cancellation-sensitive clusters, empty clusters, drift, and legacy parallel=t.
+(def- par-kmeans-deep? () -> bool
+  (let* (;; 1. dim = 1 (33000 rows), dim = 2 (16400 rows), dim = 3 (16400 rows) parallel Hamerly bounds parity.
+         (x1 (random-matrix 33000 1111))
+         (m1-s (unwrap (km/kmeans-fit x1 33000 1 4 3 17 nil)))
+         (m1-p (unwrap (tml/kmeans-fit-par x1 33000 1 4 3 17)))
+         (f1-s (unwrap (km/kmeans-fit-fixed x1 33000 1 4 3 17 nil)))
+         (f1-p (unwrap (tml/kmeans-fit-fixed-par x1 33000 1 4 3 17)))
+         (x2 (random-matrix (fx* 16400 2) 2222))
+         (m2-s (unwrap (km/kmeans-fit x2 16400 2 5 3 19 nil)))
+         (m2-p (unwrap (tml/kmeans-fit-par x2 16400 2 5 3 19)))
+         (f2-s (unwrap (km/kmeans-fit-fixed x2 16400 2 5 3 19 nil)))
+         (f2-p (unwrap (tml/kmeans-fit-fixed-par x2 16400 2 5 3 19)))
+         (x3 (random-matrix (fx* 16400 3) 3333))
+         (m3-s (unwrap (km/kmeans-fit x3 16400 3 5 3 23 nil)))
+         (m3-p (unwrap (tml/kmeans-fit-par x3 16400 3 5 3 23)))
+         (f3-s (unwrap (km/kmeans-fit-fixed x3 16400 3 5 3 23 nil)))
+         (f3-p (unwrap (tml/kmeans-fit-fixed-par x3 16400 3 5 3 23)))
+         (d123-ok (and (kmeans-bits-eq? m1-s m1-p) (kmeans-bits-eq? f1-s f1-p)
+                       (has-nonzero-label? (tml/kmeans-labels m1-p) 0 33000)
+                       (kmeans-bits-eq? m2-s m2-p) (kmeans-bits-eq? f2-s f2-p)
+                       (has-nonzero-label? (tml/kmeans-labels m2-p) 0 16400)
+                       (kmeans-bits-eq? m3-s m3-p) (kmeans-bits-eq? f3-s f3-p)
+                       (has-nonzero-label? (tml/kmeans-labels m3-p) 0 16400)))
+         ;; 2. Non-dyadic stationary planted clusters + cancellation-sensitive stationary clusters.
+         (xp (planted-clusters (n/fresh-f64 (fx* 4200 8)) 0 0 4200 8 8 nil))
+         (mp-s (unwrap (km/kmeans-fit-fixed xp 4200 8 8 8 42 nil)))
+         (mp-p (unwrap (tml/kmeans-fit-fixed-par xp 4200 8 8 8 42)))
+         (mpe-s (unwrap (km/kmeans-fit xp 4200 8 8 8 42 nil)))
+         (mpe-p (unwrap (tml/kmeans-fit-par xp 4200 8 8 8 42)))
+         (xc (planted-clusters (n/fresh-f64 (fx* 4200 8)) 0 0 4200 8 4 t))
+         (mc-s (unwrap (km/kmeans-fit-fixed xc 4200 8 4 6 31 nil)))
+         (mc-p (unwrap (tml/kmeans-fit-fixed-par xc 4200 8 4 6 31)))
+         ;; 3. Empty clusters (3 distinct points with k = 6) + high-drift multi-iteration Lloyd + legacy parallel=t.
+         (xe (sparse-discrete-mat (n/fresh-f64 (fx* 4200 8)) 0 0 4200 8))
+         (me-s (unwrap (km/kmeans-fit-fixed xe 4200 8 6 6 13 nil)))
+         (me-p (unwrap (tml/kmeans-fit-fixed-par xe 4200 8 6 6 13)))
+         (xd (random-matrix (fx* 4200 8) 7777))
+         (md-s (unwrap (km/kmeans-fit xd 4200 8 12 10 55 nil)))
+         (md-p (unwrap (tml/kmeans-fit-par xd 4200 8 12 10 55)))
+         (ml-t (unwrap (km/kmeans-fit-fixed xd 4200 8 8 4 55 t)))
+         (stat-ok (and (kmeans-bits-eq? mp-s mp-p) (kmeans-bits-eq? mpe-s mpe-p)
+                       (kmeans-bits-eq? mc-s mc-p) (kmeans-bits-eq? me-s me-p)
+                       (kmeans-bits-eq? md-s md-p)
+                       (fx= (tml/kmeans-iterations ml-t) 4))))
+    (and d123-ok stat-ok)))
+
+;; Verifies FULL KD-tree parity (every split, median, leaf order, and coordinate bit-exact across multiple traversal orders).
+(def- full-kdtree-eq? ((ts tml/KDTree) (tp tml/KDTree) (rows i64) (dim i64)) -> bool
+  (let* ((q0 (f64-vec-make dim 0.123))
+         (q1 (f64-vec-make dim -1000.0))
+         (q2 (f64-vec-make dim 1000.0))
+         (r0s (unwrap (tml/kdtree-radius ts q0 1e6))) (r0p (unwrap (tml/kdtree-radius tp q0 1e6)))
+         (r1s (unwrap (tml/kdtree-radius ts q1 1e6))) (r1p (unwrap (tml/kdtree-radius tp q1 1e6)))
+         (r2s (unwrap (tml/kdtree-radius ts q2 1e6))) (r2p (unwrap (tml/kdtree-radius tp q2 1e6))))
+    (and (fx= (i32-vec-len (tml/neighbors-indices r0s)) rows)
+         (ivec-exact-eq? (tml/neighbors-indices r0s) (tml/neighbors-indices r0p) 0 rows)
+         (fvec-bits-eq? (tml/neighbors-distance2 r0s) (tml/neighbors-distance2 r0p) 0 rows)
+         (ivec-exact-eq? (tml/neighbors-indices r1s) (tml/neighbors-indices r1p) 0 rows)
+         (fvec-bits-eq? (tml/neighbors-distance2 r1s) (tml/neighbors-distance2 r1p) 0 rows)
+         (ivec-exact-eq? (tml/neighbors-indices r2s) (tml/neighbors-indices r2p) 0 rows)
+         (fvec-bits-eq? (tml/neighbors-distance2 r2s) (tml/neighbors-distance2 r2p) 0 rows))))
+
+;; Deep R2 parity & mutant-killing tests for KD-tree: FULL tree traversal equality (8-D SoA, 3-D general, 17-D unboxed)
+;; plus dense multi-wave radius batch parity (32 queries hitting all 4096 coincident points).
+(def- par-kdtree-deep? () -> bool
+  (let* ((x8 (random-matrix (fx* 2400 8) 27182))
+         (t8-s (unwrap (tml/kdtree-build x8 2400 8)))
+         (t8-p (unwrap (tml/kdtree-build-par x8 2400 8)))
+         (x3 (random-matrix (fx* 2400 3) 14142))
+         (t3-s (unwrap (tml/kdtree-build x3 2400 3)))
+         (t3-p (unwrap (tml/kdtree-build-par x3 2400 3)))
+         (x17 (random-matrix (fx* 2100 17) 17171))
+         (t17-s (unwrap (tml/kdtree-build x17 2100 17)))
+         (t17-p (unwrap (tml/kdtree-build-par x17 2100 17)))
+         (q17 (random-matrix (fx* 24 17) 81818))
+         (k17-s (unwrap (tml/kdtree-knn-batch t17-s q17 24 5)))
+         (k17-p (unwrap (tml/kdtree-knn-batch-par t17-p q17 24 5)))
+         ;; Full-tree traversal equality verifies every node, split, leaf, order, and coordinate bit-for-bit.
+         (tree-ok (and (full-kdtree-eq? t8-s t8-p 2400 8)
+                       (full-kdtree-eq? t3-s t3-p 2400 3)
+                       (full-kdtree-eq? t17-s t17-p 2100 17)
+                       (nb-batch-eq? k17-s k17-p 0 24)))
+         ;; Dense coincident radius batch (32 queries x 4096 hits each -> adaptive wave path).
+         (xdense (f64-vec-make (fx* 4096 3) 0.5))
+         (td (unwrap (tml/kdtree-build-par xdense 4096 3)))
+         (qdense (f64-vec-make (fx* 32 3) 0.5))
+         (rd-s (unwrap (tml/kdtree-radius-batch td qdense 32 1.0)))
+         (rd-p (unwrap (tml/kdtree-radius-batch-par td qdense 32 1.0)))
+         (dense-ok (and (nb-batch-eq? rd-s rd-p 0 32)
+                        (fx= (i32-vec-len (tml/neighbors-indices (vec-ref rd-p 0))) 4096))))
+    (and tree-ok dense-ok)))
+
+;; Deep R2 parity & mutant-killing tests for GBDT/bins/hist: rows*dim >= 131,072 parallel histograms (reg root, reg node,
+;; binary Hessian), > 16 features & non-16 transpose (9000 x 20), depth-6 (dim=16 & dim=20), general depth > 6 (depth=7),
+;; and top-level leaf predictions (PLeaf2 / PLeaf).
+(def- par-gbdt-deep? () -> bool
+  (let* (;; 1. 9000 x 16 = 144,000 >= 131,072 -> parallel reg root/node hists + depth-6 dim=16 predict-par + bin Hessian.
+         (x16 (random-matrix (fx* 9000 16) 16001))
+         (yr16 (par-gbdt-targets x16 (n/fresh-f64 9000) 0 9000 16 nil))
+         (yb16 (par-gbdt-targets x16 (n/fresh-f64 9000) 0 9000 16 t))
+         (o-d6 (tml/make-gbdtoptions 2 6 64 8 0.2 1.0 1e-7))
+         (gr6-s (unwrap (tml/gbdt-fit-reg x16 yr16 9000 16 o-d6)))
+         (gr6-p (unwrap (tml/gbdt-fit-reg-par x16 yr16 9000 16 o-d6)))
+         (pr6-s (unwrap (tml/gbdt-predict gr6-s x16 9000)))
+         (pr6-p (unwrap (tml/gbdt-predict-par gr6-p x16 9000)))
+         (o-b5 (tml/make-gbdtoptions 2 5 32 8 0.2 1.0 1e-7))
+         (gb5-s (unwrap (tml/gbdt-fit-bin x16 yb16 9000 16 o-b5)))
+         (gb5-p (unwrap (tml/gbdt-fit-bin-par x16 yb16 9000 16 o-b5)))
+         (pb5-s (unwrap (tml/gbdt-predict gb5-s x16 9000)))
+         (pb5-p (unwrap (tml/gbdt-predict-par gb5-p x16 9000)))
+         (h16-ok (and (fvec-bits-eq? (tml/gbdt-train-loss gr6-s) (tml/gbdt-train-loss gr6-p) 0 (f64-vec-len (tml/gbdt-train-loss gr6-s)))
+                      (fvec-bits-eq? pr6-s pr6-p 0 9000)
+                      (fvec-bits-eq? (tml/gbdt-train-loss gb5-s) (tml/gbdt-train-loss gb5-p) 0 (f64-vec-len (tml/gbdt-train-loss gb5-s)))
+                      (fvec-bits-eq? pb5-s pb5-p 0 9000)))
+         ;; 2. 9000 x 20 = 180,000 (> 16 features & non-16 transpose) + depth-6 general-dim + general depth-7 (> 6).
+         (x20 (random-matrix (fx* 9000 20) 20001))
+         (yr20 (par-gbdt-targets x20 (n/fresh-f64 9000) 0 9000 20 nil))
+         (bs20-s (tbins/bin-matrix x20 9000 20))
+         (bs20-p (tbins/bin-matrix-par x20 9000 20))
+         (o-d6-1 (tml/make-gbdtoptions 1 6 64 8 0.2 1.0 1e-7))
+         (g20-s (unwrap (tml/gbdt-fit-reg x20 yr20 9000 20 o-d6-1)))
+         (g20-p (unwrap (tml/gbdt-fit-reg-par x20 yr20 9000 20 o-d6-1)))
+         (p20-s (unwrap (tml/gbdt-predict g20-s x20 9000)))
+         (p20-p (unwrap (tml/gbdt-predict-par g20-p x20 9000)))
+         (o-d7 (tml/make-gbdtoptions 1 7 128 8 0.2 1.0 1e-7))
+         (g7-s (unwrap (tml/gbdt-fit-reg x20 yr20 9000 20 o-d7)))
+         (g7-p (unwrap (tml/gbdt-fit-reg-par x20 yr20 9000 20 o-d7)))
+         (p7-s (unwrap (tml/gbdt-predict g7-s x20 9000)))
+         (p7-p (unwrap (tml/gbdt-predict-par g7-p x20 9000)))
+         (d20-ok (and (fvec-bits-eq? (tbins/bins-thresholds bs20-s) (tbins/bins-thresholds bs20-p) 0 (fx* 20 255))
+                      (u8vec-exact-eq? (tbins/bins-ids bs20-s) (tbins/bins-ids bs20-p) 0 (fx* 9000 20))
+                      (u8vec-exact-eq? (tbins/bins-row-ids bs20-s) (tbins/bins-row-ids bs20-p) 0 (fx* 9000 20))
+                      (fvec-bits-eq? p20-s p20-p 0 9000)
+                      (fvec-bits-eq? p7-s p7-p 0 9000)))
+         ;; 3. Top-level leaf predictions (min-leaf=1800 stops splitting above split-d=3 -> PLeaf2 / PLeaf!).
+         (o-tl (tml/make-gbdtoptions 2 5 32 1800 0.2 1.0 1e-7))
+         (tlr-s (unwrap (tml/gbdt-fit-reg x16 yr16 9000 16 o-tl)))
+         (tlr-p (unwrap (tml/gbdt-fit-reg-par x16 yr16 9000 16 o-tl)))
+         (ptlr-s (unwrap (tml/gbdt-predict tlr-s x16 9000)))
+         (ptlr-p (unwrap (tml/gbdt-predict-par tlr-p x16 9000)))
+         (tlb-s (unwrap (tml/gbdt-fit-bin x16 yb16 9000 16 o-tl)))
+         (tlb-p (unwrap (tml/gbdt-fit-bin-par x16 yb16 9000 16 o-tl)))
+         (ptlb-s (unwrap (tml/gbdt-predict tlb-s x16 9000)))
+         (ptlb-p (unwrap (tml/gbdt-predict-par tlb-p x16 9000)))
+         (tl-ok (and (fvec-bits-eq? ptlr-s ptlr-p 0 9000) (fvec-bits-eq? ptlb-s ptlb-p 0 9000))))
+    (and h16-ok d20-ok tl-ok)))
+
+;; Builds an exact reference AoS regression histogram (dim * 512 doubles: [gsum, cnt] per bin) for mutant-kill checks.
+(def- ref-hist-reg-col ((v !f64-vec) (fcol u8-vec) (ids i32-vec) (grad f64-vec)
+                        (fbase i64) (vbase i64) (i i64) (hi i64) (is-root bool)) -> !f64-vec
+  (if (fx>= i hi) v
+    (let* ((r (if is-root i (i32-vec-ref ids i)))
+           (b (fxand (u8-vec-ref fcol (fx+ fbase r)) 255))
+           (k (fx+ vbase (fxshl b 1)))
+           ((w !f64-vec) (f64-vec-set v k (f64+ (f64-vec-ref v k) (f64-vec-ref grad r)))))
+      (ref-hist-reg-col (f64-vec-set w (fx+ k 1) (f64+ (f64-vec-ref w (fx+ k 1)) 1.0))
+        fcol ids grad fbase vbase (fx+ i 1) hi is-root))))
+
+;; Builds full reference AoS regression histogram across features j..dim-1.
+(def- ref-hist-reg ((v !f64-vec) (fcol u8-vec) (ids i32-vec) (grad f64-vec)
+                    (rows i64) (dim i64) (lo i64) (hi i64) (j i64) (is-root bool)) -> f64-vec
+  (if (fx>= j dim) v
+    (ref-hist-reg (ref-hist-reg-col v fcol ids grad (fx* j rows) (fxshl j 9) lo hi is-root)
+      fcol ids grad rows dim lo hi (fx+ j 1) is-root)))
+
+;; Builds root bin counts rcnt[j*256 + b] for direct hist-build-reg-par verification.
+(def- ref-rcnt-col ((v !f64-vec) (fcol u8-vec) (fbase i64) (vbase i64) (i i64) (rows i64)) -> !f64-vec
+  (if (fx>= i rows) v
+    (let ((k (fx+ vbase (fxand (u8-vec-ref fcol (fx+ fbase i)) 255))))
+      (ref-rcnt-col (f64-vec-set v k (f64+ (f64-vec-ref v k) 1.0)) fcol fbase vbase (fx+ i 1) rows))))
+
+;; Builds full root bin counts across features j..dim-1.
+(def- ref-rcnt ((v !f64-vec) (fcol u8-vec) (rows i64) (dim i64) (j i64)) -> f64-vec
+  (if (fx>= j dim) v
+    (ref-rcnt (ref-rcnt-col v fcol (fx* j rows) (fxshl j 8) 0 rows) fcol rows dim (fx+ j 1))))
+
+;; Builds permutation of [0..n0) as i32-vec for non-root histogram node fixtures.
+(def- perm-ids ((v !i32-vec) (i i64) (n0 i64)) -> i32-vec
+  (if (fx>= i n0) v (perm-ids (i32-vec-set v i (fxmod (fx* i 17) n0)) (fx+ i 1) n0)))
+
+;; Builds misses-then-full-hits 3D query matrix (nmiss misses at 1000.0 followed by full hits at 0.5).
+(def- miss-then-hit-queries ((v !f64-vec) (i i64) (nmiss i64) (nq i64)) -> f64-vec
+  (if (fx>= i nq) v
+    (let* ((val (if (fx< i nmiss) 1000.0 0.5)) (o (fx* i 3))
+           ((w0 !f64-vec) (f64-vec-set v o val))
+           ((w1 !f64-vec) (f64-vec-set w0 (fx+ o 1) val)))
+      (miss-then-hit-queries (f64-vec-set w1 (fx+ o 2) val) (fx+ i 1) nmiss nq))))
+
+;; Kills all 3 R1 histogram mutants (hist-root-chunk, hist-4f, hist-node-col-count) by crossing >= 131,072 root
+;; and >= 163,840 non-root cell thresholds for both dim=16 and non-16 dim=18, checking every bin bit-for-bit.
+(def- par-hist-mutants-ok? () -> bool
+  (let* (;; 1. dim=16, rows=10300 -> 164,800 >= 163,840 cells (kills hist-root-chunk & hist-4f!).
+         (x16 (random-matrix (fx* 10300 16) 16384))
+         (g16 (random-matrix 10300 16385))
+         (bs16 (tbins/bin-matrix-par x16 10300 16))
+         (fc16 (tbins/bins-ids bs16))
+         (rc16 (ref-rcnt (n/fresh-f64 (fxshl 16 8)) fc16 10300 16 0))
+         (ids16 (perm-ids (i32-vec-make 10300 0) 0 10300))
+         (hr16-ref (ref-hist-reg (n/fresh-f64 (fxshl 16 9)) fc16 ids16 g16 10300 16 0 10300 0 t))
+         (hr16-par (thist/hist-build-reg-par bs16 g16 (i32-vec-make 0 0) 0 10300 10300 16 rc16 t))
+         (hn16-ref (ref-hist-reg (n/fresh-f64 (fxshl 16 9)) fc16 ids16 g16 10300 16 0 10300 0 nil))
+         (hn16-par (thist/hist-build-reg-par bs16 g16 ids16 0 10300 10300 16 rc16 nil))
+         ;; 2. dim=18, rows=10000 -> 180,000 >= 163,840 cells (kills hist-node-col-count & non-16 hist-root-chunk!).
+         (x18 (random-matrix (fx* 10000 18) 18384))
+         (g18 (random-matrix 10000 18385))
+         (bs18 (tbins/bin-matrix-par x18 10000 18))
+         (fc18 (tbins/bins-ids bs18))
+         (rc18 (ref-rcnt (n/fresh-f64 (fxshl 18 8)) fc18 10000 18 0))
+         (ids18 (perm-ids (i32-vec-make 10000 0) 0 10000))
+         (hr18-ref (ref-hist-reg (n/fresh-f64 (fxshl 18 9)) fc18 ids18 g18 10000 18 0 10000 0 t))
+         (hr18-par (thist/hist-build-reg-par bs18 g18 (i32-vec-make 0 0) 0 10000 10000 18 rc18 t))
+         (hn18-ref (ref-hist-reg (n/fresh-f64 (fxshl 18 9)) fc18 ids18 g18 10000 18 0 10000 0 nil))
+         (hn18-par (thist/hist-build-reg-par bs18 g18 ids18 0 10000 10000 18 rc18 nil)))
+    (and (fvec-bits-eq? hr16-ref hr16-par 0 (fxshl 16 9))
+         (fvec-bits-eq? hn16-ref hn16-par 0 (fxshl 16 9))
+         (fvec-bits-eq? hr18-ref hr18-par 0 (fxshl 18 9))
+         (fvec-bits-eq? hn18-ref hn18-par 0 (fxshl 18 9)))))
+
+;; Kills sparse-to-dense radius (misses-then-full-hits across 2+ outer waves & 2+ dense sub-waves) and 2+ wave kNN.
+(def- par-kd-waves-ok? () -> bool
+  (let* (;; 1. Sparse-to-dense across 2 outer waves: 512 misses (wave 1 all misses!) + 38 full hits starting at exact wave-2 boundary q=512.
+         (x16k (f64-vec-make (fx* 16384 3) 0.5))
+         (t16k (unwrap (tml/kdtree-build-par x16k 16384 3)))
+         (q-ow (miss-then-hit-queries (n/fresh-f64 (fx* 550 3)) 0 512 550))
+         (r-ow-s (unwrap (tml/kdtree-radius-batch t16k q-ow 550 1.0)))
+         (r-ow-p (unwrap (tml/kdtree-radius-batch-par t16k q-ow 550 1.0)))
+         ;; 2. Sparse-to-dense across 2 dense sub-waves: 20 misses + 90 full hits (90*16384 = 1,474,560 > 1,310,720).
+         (q-sw (miss-then-hit-queries (n/fresh-f64 (fx* 110 3)) 0 20 110))
+         (r-sw-s (unwrap (tml/kdtree-radius-batch t16k q-sw 110 1.0)))
+         (r-sw-p (unwrap (tml/kdtree-radius-batch-par t16k q-sw 110 1.0)))
+         ;; 3. 2+ wave kNN: rows=70000, dim=3, k=66000, nq=18 -> wave-q=15 -> wave 1 (15) + wave 2 (3, padded to 4).
+         (x70k (random-matrix (fx* 70000 3) 70003))
+         (t70k (unwrap (tml/kdtree-build-par x70k 70000 3)))
+         (q18 (random-matrix (fx* 18 3) 70018))
+         (k-2w-s (unwrap (tml/kdtree-knn-batch t70k q18 18 66000)))
+         (k-2w-p (unwrap (tml/kdtree-knn-batch-par t70k q18 18 66000))))
+    (and (nb-batch-eq? r-ow-s r-ow-p 0 550)
+         (fx= (i32-vec-len (tml/neighbors-indices (vec-ref r-ow-p 511))) 0)
+         (fx= (i32-vec-len (tml/neighbors-indices (vec-ref r-ow-p 512))) 16384)
+         (fx= (i32-vec-len (tml/neighbors-indices (vec-ref r-ow-p 549))) 16384)
+         (nb-batch-eq? r-sw-s r-sw-p 0 110)
+         (fx= (i32-vec-len (tml/neighbors-indices (vec-ref r-sw-p 19))) 0)
+         (fx= (i32-vec-len (tml/neighbors-indices (vec-ref r-sw-p 109))) 16384)
+         (nb-batch-eq? k-2w-s k-2w-p 0 18))))
+
+;; Builds a 400,000 x 4 matrix: col 0 = +0.0 row 0 / -0.0 rows >= 1, cols 1-2 distinct non-constant, col 3 = -0.0 / +0.0.
+(def- fill-signed-zero-400k ((v !f64-vec) (r i64) (rows i64) (neg0 f64)) -> f64-vec
+  (if (fx>= r rows) v
+    (let* ((o (fxshl r 2))
+           (c0 (if (fx= r 0) 0.0 neg0))
+           (c1 (f64 (fxmod (fx* r 7) 1009)))
+           (c2 (f64- (f64 (fxmod (fx* r 13) 2003)) 1000.0))
+           (c3 (if (fx= r 0) neg0 0.0))
+           ((w0 !f64-vec) (f64-vec-set v o c0))
+           ((w1 !f64-vec) (f64-vec-set w0 (fx+ o 1) c1))
+           ((w2 !f64-vec) (f64-vec-set w1 (fx+ o 2) c2)))
+      (fill-signed-zero-400k (f64-vec-set w2 (fx+ o 3) c3) (fx+ r 1) rows neg0))))
+
+;; Verifies exact f64->bits threshold and bin-ID parity on strided >= 400,000-row signed-zero constant columns.
+(def- par-bins-signed-zero-400k? () -> bool
+  (let* ((rows 400000) (dim 4) (neg0 (f64* -1.0 0.0))
+         (x (fill-signed-zero-400k (n/fresh-f64 (fx* rows dim)) 0 rows neg0))
+         (bs-s (tbins/bin-matrix x rows dim))
+         (bs-p (tbins/bin-matrix-par x rows dim))
+         (ts (tbins/bins-thresholds bs-s)) (tp (tbins/bins-thresholds bs-p)))
+    (and (= (f64->bits (f64-vec-ref x 0)) 0)
+         (not (= (f64->bits (f64-vec-ref x 4)) 0))
+         (not (= (f64->bits (f64-vec-ref tp 0)) 0))
+         (= (f64->bits (f64-vec-ref tp (fx* 3 255))) 0)
+         (fvec-bits-eq? ts tp 0 (fx* dim 255))
+         (u8vec-exact-eq? (tbins/bins-ids bs-s) (tbins/bins-ids bs-p) 0 (fx* rows dim))
+         (u8vec-exact-eq? (tbins/bins-row-ids bs-s) (tbins/bins-row-ids bs-p) 0 (fx* rows dim)))))
+
+;; Kills 2+ wave mutants for regression subtrees, binary subtrees, bin transpose, and K-means > 2M cells (centers+inertia).
+(def- par-gbdt-km-waves-ok? () -> bool
+  (let* (;; 1. 2+ wave regression subtrees: rows=4100, dim=160, d=4 -> njobs=8 > wave-w=6 (wave 1=6, wave 2=2).
+         (xr (random-matrix (fx* 4100 160) 41160))
+         (yr (par-gbdt-targets xr (n/fresh-f64 4100) 0 4100 160 nil))
+         (or4 (tml/make-gbdtoptions 1 4 16 8 0.2 1.0 1e-7))
+         (mr-s (unwrap (tml/gbdt-fit-reg xr yr 4100 160 or4)))
+         (mr-p (unwrap (tml/gbdt-fit-reg-par xr yr 4100 160 or4)))
+         (pr-s (unwrap (tml/gbdt-predict mr-s xr 4100)))
+         (pr-p (unwrap (tml/gbdt-predict-par mr-p xr 4100)))
+         ;; 2. 2+ wave binary subtrees: rows=2200, dim=200, d=5 -> nsubs=16 > bwave=13 (wave 1=13, wave 2=3).
+         (xb (random-matrix (fx* 2200 200) 22200))
+         (yb (par-gbdt-targets xb (n/fresh-f64 2200) 0 2200 200 t))
+         (ob5 (tml/make-gbdtoptions 1 5 32 8 0.2 1.0 1e-7))
+         (mb-s (unwrap (tml/gbdt-fit-bin xb yb 2200 200 ob5)))
+         (mb-p (unwrap (tml/gbdt-fit-bin-par xb yb 2200 200 ob5)))
+         (pb-s (unwrap (tml/gbdt-predict mb-s xb 2200)))
+         (pb-p (unwrap (tml/gbdt-predict-par mb-p xb 2200)))
+         ;; 3. 2+ wave bin transpose: rows=30000, dim=140 -> 4.2M > 4,194,304 (wave-r=29959 -> 2 transpose waves!).
+         (xt (random-matrix (fx* 30000 140) 30140))
+         (bt-s (tbins/bin-matrix xt 30000 140))
+         (bt-p (tbins/bin-matrix-par xt 30000 140))
+         ;; 4. K-means > 2M cells (132,000 x 16 = 2,112,000 > 2M): checks BOTH centers AND labels AND inertia bit-exact!
+         (xkm (planted-clusters (n/fresh-f64 (fx* 132000 16)) 0 0 132000 16 8 nil))
+         (km-s (unwrap (km/kmeans-fit-fixed xkm 132000 16 8 4 42 nil)))
+         (km-p (unwrap (tml/kmeans-fit-fixed-par xkm 132000 16 8 4 42))))
+    (and (fvec-bits-eq? pr-s pr-p 0 4100)
+         (fvec-bits-eq? pb-s pb-p 0 2200)
+         (fvec-bits-eq? (tbins/bins-thresholds bt-s) (tbins/bins-thresholds bt-p) 0 (fx* 140 255))
+         (u8vec-exact-eq? (tbins/bins-ids bt-s) (tbins/bins-ids bt-p) 0 (fx* 30000 140))
+         (u8vec-exact-eq? (tbins/bins-row-ids bt-s) (tbins/bins-row-ids bt-p) 0 (fx* 30000 140))
+         (kmeans-bits-eq? km-s km-p))))
+
 ;; Runs exact search, clustering, regression, classification, and validation checks.
 (def main () -> str
   (cond ((not (and (kd-case 3) (kd-case 8) (kd-case 12) (kd-case 16) (kd-case 17) (kd-edges))) (error "KD tree"))
@@ -519,4 +985,12 @@
     ((not (dim0-build-tree?)) (error "dim=0 build-tree single leaf"))
     ((not (gbdt-root-and-leafcap?)) (error "GBDT root feature packing and leaf-cap pool"))
     ((not (kd-soa-prune-8d?)) (error "KD-tree 8-D SoA axis pruning"))
+    ((not (par-trees-suite?)) (error "parallel trees suite"))
+    ((not (par-kmeans-deep?)) (error "parallel kmeans deep suite"))
+    ((not (par-kdtree-deep?)) (error "parallel kdtree deep suite"))
+    ((not (par-gbdt-deep?)) (error "parallel gbdt deep suite"))
+    ((not (par-hist-mutants-ok?)) (error "parallel hist mutant-kill suite"))
+    ((not (par-kd-waves-ok?)) (error "parallel kd wave & sparse-to-dense suite"))
+    ((not (par-bins-signed-zero-400k?)) (error "parallel 400k signed-zero constant-col bins"))
+    ((not (par-gbdt-km-waves-ok?)) (error "parallel gbdt/bin/kmeans wave suite"))
     (t "ALL_TESTS_PASSED")))

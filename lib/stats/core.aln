@@ -6,11 +6,12 @@
   (import stats.regression :as r)
   (import stats.hypothesis :as h)
   (export Moments moments-count moments-mean moments-m2 moments-m3 moments-m4 summarize merge-moments mean variance stddev skewness kurtosis
-    median quantile percentile pearson spearman LinearModel linearmodel-intercept linearmodel-coefficients ols ridge
+    median quantile percentile pearson spearman spearman-par bootstrap-mean bootstrap-mean-par pearson-matrix pearson-matrix-par
+    LinearModel linearmodel-intercept linearmodel-coefficients ols ridge ols-par ridge-par
     erf erfc lgamma beta-inc gamma-inc normal-pdf normal-cdf normal-ppf student-t-cdf student-t-ppf
     chi2-cdf chi2-ppf gamma-cdf gamma-ppf beta-cdf beta-ppf poisson-pmf poisson-cdf binomial-pmf binomial-cdf
     Test test-statistic test-pvalue test-df welch-t-test student-t-test paired-t-test chi-square-gof
-    chi-square-independence mann-whitney-u ks-2sample)
+    chi-square-independence mann-whitney-u ks-2sample mann-whitney-u-par ks-2sample-par)
 
   (type Moments s/Moments)
   (type LinearModel r/LinearModel)
@@ -50,6 +51,20 @@
   (def pearson ((x f64-vec) (y f64-vec)) -> (res/Result f64 str) (s/pearson x y))
   ;; Computes Pearson correlation of tie-aware average ranks.
   (def spearman ((x f64-vec) (y f64-vec)) -> (res/Result f64 str) (s/spearman x y))
+  ;; Parallel pmap-vec Spearman correlation via 16-way stable merge sort (bit-exact with spearman).
+  (def spearman-par ((x f64-vec) (y f64-vec)) -> (res/Result f64 str) (s/spearman-par x y))
+  ;; Deterministic SplitMix64 bootstrap sample means.
+  (def bootstrap-mean ((x f64-vec) (replicates i64) (seed i64)) -> (res/Result f64-vec str)
+    (s/bootstrap-mean x replicates seed))
+  ;; Parallel pmap-vec bootstrap sample means (bit-exact with bootstrap-mean).
+  (def bootstrap-mean-par ((x f64-vec) (replicates i64) (seed i64)) -> (res/Result f64-vec str)
+    (s/bootstrap-mean-par x replicates seed))
+  ;; Computes exact symmetric Pearson correlation matrix for a row-major [rows x cols] matrix.
+  (def pearson-matrix ((x f64-vec) (rows i64) (cols i64)) -> (res/Result f64-vec str)
+    (s/pearson-matrix x rows cols))
+  ;; Parallel pmap-vec Pearson correlation matrix (bit-exact with pearson-matrix).
+  (def pearson-matrix-par ((x f64-vec) (rows i64) (cols i64)) -> (res/Result f64-vec str)
+    (s/pearson-matrix-par x rows cols))
 
   ;; Gives the fitted intercept, which is never penalized.
   (def linearmodel-intercept ((x LinearModel)) -> f64 (r/linearmodel-intercept x))
@@ -60,6 +75,12 @@
   ;; Fits with an L2 penalty on coefficients, not the intercept.
   (def ridge ((x f64-vec) (y f64-vec) (rows i64) (cols i64) (penalty f64)) -> (res/Result LinearModel str)
     (r/ridge x y rows cols penalty))
+  ;; Parallel pmap-vec OLS via Householder QR (bit-exact with ols).
+  (def ols-par ((x f64-vec) (y f64-vec) (rows i64) (cols i64)) -> (res/Result LinearModel str)
+    (r/ols-par x y rows cols))
+  ;; Parallel pmap-vec ridge regression via Householder QR (bit-exact with ridge).
+  (def ridge-par ((x f64-vec) (y f64-vec) (rows i64) (cols i64) (penalty f64)) -> (res/Result LinearModel str)
+    (r/ridge-par x y rows cols penalty))
 
   ;; Evaluates the Gaussian error function.
   (def erf ((x f64)) -> (res/Result f64 str) (d/erf x))
@@ -122,4 +143,8 @@
   ;; Compares ranks with an exact small-sample or tie-corrected asymptotic null.
   (def mann-whitney-u ((x f64-vec) (y f64-vec)) -> (res/Result Test str) (h/mann-whitney-u x y))
   ;; Compares empirical CDFs with an exact small-sample or asymptotic continuous null.
-  (def ks-2sample ((x f64-vec) (y f64-vec)) -> (res/Result Test str) (h/ks-2sample x y)))
+  (def ks-2sample ((x f64-vec) (y f64-vec)) -> (res/Result Test str) (h/ks-2sample x y))
+  ;; Parallel Mann-Whitney U test (bit-exact with mann-whitney-u).
+  (def mann-whitney-u-par ((x f64-vec) (y f64-vec)) -> (res/Result Test str) (h/mann-whitney-u-par x y))
+  ;; Parallel two-sample KS test (bit-exact with ks-2sample).
+  (def ks-2sample-par ((x f64-vec) (y f64-vec)) -> (res/Result Test str) (h/ks-2sample-par x y)))

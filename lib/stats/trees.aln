@@ -6,8 +6,11 @@
   (import stats.trees_hist :as h)
   (import stats.trees_gbdt :as g)
   (export KMeans kmeans-centers kmeans-labels kmeans-inertia kmeans-dimensions kmeans-iterations kmeans-fit kmeans-predict
+    kmeans-fit-par kmeans-fit-fixed-par kmeans-predict-par
     KDTree Neighbors neighbors-indices neighbors-distance2 kdtree-build kdtree-knn kdtree-radius
-    GBDTOptions make-gbdtoptions GBDT gbdt-train-loss gbdt-tree-count gbdt-fit-reg gbdt-fit-bin gbdt-predict gbdt-predict-raw)
+    kdtree-build-par kdtree-knn-batch kdtree-knn-batch-par kdtree-radius-batch kdtree-radius-batch-par
+    GBDTOptions make-gbdtoptions GBDT gbdt-train-loss gbdt-tree-count gbdt-fit-reg gbdt-fit-bin gbdt-predict gbdt-predict-raw
+    gbdt-fit-reg-par gbdt-fit-bin-par gbdt-predict-par gbdt-predict-raw-par)
 
   (type KMeans km/KMeans)
   (type KDTree kd/KDTree)
@@ -31,6 +34,15 @@
   ;; Assigns new rows to the nearest fitted center, breaking ties by center index.
   (def kmeans-predict ((x KMeans) (data f64-vec) (rows i64) (parallel bool)) -> (res/Result i32-vec str)
     (km/kmeans-predict x data rows parallel))
+  ;; Parallel pmap-vec k-means++ fit with early stopping (bit-exact across T=1/4/8/16).
+  (def kmeans-fit-par ((x f64-vec) (rows i64) (dim i64) (k i64) (iters i64) (seed i64)) -> (res/Result KMeans str)
+    (km/kmeans-fit-par x rows dim k iters seed))
+  ;; Parallel pmap-vec fixed-iteration k-means++ fit (bit-exact across T=1/4/8/16).
+  (def kmeans-fit-fixed-par ((x f64-vec) (rows i64) (dim i64) (k i64) (iters i64) (seed i64)) -> (res/Result KMeans str)
+    (km/kmeans-fit-fixed-par x rows dim k iters seed))
+  ;; Parallel flat-leaf pmap-vec k-means prediction (bit-exact with kmeans-predict).
+  (def kmeans-predict-par ((x KMeans) (data f64-vec) (rows i64)) -> (res/Result i32-vec str)
+    (km/kmeans-predict-par x data rows))
 
   ;; Gives the original row IDs of the neighbors.
   (def neighbors-indices ((x Neighbors)) -> i32-vec (kd/neighbors-indices x))
@@ -42,6 +54,20 @@
   (def kdtree-knn ((x KDTree) (q f64-vec) (k i64)) -> (res/Result Neighbors str) (kd/kdtree-knn x q k))
   ;; Returns all points in the closed radius, in a deterministic traversal order.
   (def kdtree-radius ((x KDTree) (q f64-vec) (r f64)) -> (res/Result Neighbors str) (kd/kdtree-radius x q r))
+  ;; Parallel pmap-vec KD-tree builder (bit-exact with kdtree-build).
+  (def kdtree-build-par ((x f64-vec) (rows i64) (dim i64)) -> (res/Result KDTree str) (kd/kdtree-build-par x rows dim))
+  ;; Sequential exact batch k-NN over nq row-major queries.
+  (def kdtree-knn-batch ((x KDTree) (qs f64-vec) (nq i64) (k i64)) -> (res/Result (vec Neighbors) str)
+    (kd/kdtree-knn-batch x qs nq k))
+  ;; Parallel pmap-vec exact batch k-NN (bit-exact with kdtree-knn-batch).
+  (def kdtree-knn-batch-par ((x KDTree) (qs f64-vec) (nq i64) (k i64)) -> (res/Result (vec Neighbors) str)
+    (kd/kdtree-knn-batch-par x qs nq k))
+  ;; Sequential exact batch radius search over nq row-major queries.
+  (def kdtree-radius-batch ((x KDTree) (qs f64-vec) (nq i64) (r f64)) -> (res/Result (vec Neighbors) str)
+    (kd/kdtree-radius-batch x qs nq r))
+  ;; Parallel pmap-vec exact batch radius search (bit-exact with kdtree-radius-batch).
+  (def kdtree-radius-batch-par ((x KDTree) (qs f64-vec) (nq i64) (r f64)) -> (res/Result (vec Neighbors) str)
+    (kd/kdtree-radius-batch-par x qs nq r))
 
   ;; Creates fit options; fitting validates ranges and cardinality against the data.
   (def make-gbdtoptions ((trees i64) (depth i64) (leaves i64) (min-leaf i64) (rate f64) (l2 f64) (gamma f64)) -> GBDTOptions
@@ -59,4 +85,15 @@
   ;; Scores dense rows as regression values or positive-label probabilities.
   (def gbdt-predict ((x GBDT) (data f64-vec) (rows i64)) -> (res/Result f64-vec str) (g/gbdt-predict x data rows))
   ;; Scores dense rows as regression values or raw binary log odds.
-  (def gbdt-predict-raw ((x GBDT) (data f64-vec) (rows i64)) -> (res/Result f64-vec str) (g/gbdt-predict-raw x data rows)))
+  (def gbdt-predict-raw ((x GBDT) (data f64-vec) (rows i64)) -> (res/Result f64-vec str) (g/gbdt-predict-raw x data rows))
+  ;; Parallel pmap-vec squared-error regression GBDT fit (bit-exact with gbdt-fit-reg).
+  (def gbdt-fit-reg-par ((x f64-vec) (y f64-vec) (rows i64) (dim i64) (o GBDTOptions)) -> (res/Result GBDT str)
+    (g/gbdt-fit-reg-par x y rows dim o))
+  ;; Parallel pmap-vec binary log-loss GBDT fit (bit-exact with gbdt-fit-bin).
+  (def gbdt-fit-bin-par ((x f64-vec) (y f64-vec) (rows i64) (dim i64) (o GBDTOptions)) -> (res/Result GBDT str)
+    (g/gbdt-fit-bin-par x y rows dim o))
+  ;; Parallel pmap-vec GBDT prediction (bit-exact with gbdt-predict).
+  (def gbdt-predict-par ((x GBDT) (data f64-vec) (rows i64)) -> (res/Result f64-vec str) (g/gbdt-predict-par x data rows))
+  ;; Parallel pmap-vec raw GBDT prediction (bit-exact with gbdt-predict-raw).
+  (def gbdt-predict-raw-par ((x GBDT) (data f64-vec) (rows i64)) -> (res/Result f64-vec str)
+    (g/gbdt-predict-raw-par x data rows)))

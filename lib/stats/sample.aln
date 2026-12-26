@@ -4,7 +4,8 @@
   (import stats.num :as n)
   (import ml.num :as ieee)
   (export Moments moments-count moments-mean moments-m2 moments-m3 moments-m4 summarize merge-moments mean mean-m2
-    variance stddev skewness kurtosis quantile percentile median pearson spearman sorted-sample rank-pairs sort-indices)
+    variance stddev skewness kurtosis quantile percentile median pearson spearman sorted-sample rank-pairs sort-indices
+    sort-indices-par spearman-par bootstrap-mean bootstrap-mean-par pearson-matrix pearson-matrix-par)
 
   ;; Stores a count, mean, and unnormalized second through fourth central moments.
   (struct Moments (count i64) (mean f64) (m2 f64) (m3 f64) (m4 f64))
@@ -520,4 +521,301 @@
     (let ((size (f64-vec-len xs)))
       (if (and (fx>= size 2) (fx= size (f64-vec-len ys)) (n/finite-vector? xs) (n/finite-vector? ys))
         (rank-both xs ys size)
-        (res/Err "spearman: need equally sized finite samples of length at least two")))))
+        (res/Err "spearman: need equally sized finite samples of length at least two"))))
+
+  ;; Initializes packed index slice [lo, lo + m) into v[0..m) (single-latch #505 BCE).
+  (def- init-idx-range ((v !i32-vec) (lo i64) (i i64) (m i64)) -> !i32-vec
+    (if (fx>= i m) v (init-idx-range (i32-vec-set v i (fx+ lo i)) lo (fx+ i 1) m)))
+
+  ;; Sorts original indices [lo, hi) stably by xs[idx], returning a flat i32-vec leaf.
+  (def- sort-idx-slice ((xs &f64-vec) (lo i64) (hi i64)) -> i32-vec
+    (let ((m (fx- hi lo)))
+      (if (fx<= m 1)
+        (init-idx-range (i32-vec-make m 0) lo 0 m)
+        (let (((v0 !i32-vec) (ins-sort-blocks xs (init-idx-range (i32-vec-make m 0) lo 0 m) 0 m)))
+          (if (fx<= m 16) v0 (sort-idx-pass xs v0 (i32-vec-make m 0) m 16))))))
+
+  ;; Stable binary-search co-rank inside a single flat buffer buf[alo..amid) and buf[amid..ahi) for output rank k.
+  (def- co-rank-go ((xs &f64-vec) (buf &i32-vec) (alo i64) (na i64) (blo i64) (nb i64) (k i64)
+                    (lo i64) (hi i64)) -> i64
+    (if (fx>= lo hi) lo
+      (let* ((i (fx+ lo (fxshr (fx- hi lo) 1))) (j (fx- k i)))
+        (cond
+          ((and (fx> i 0) (fx< j nb)
+                (f64> (f64-vec-ref xs (i32-vec-ref buf (fx+ alo (fx- i 1))))
+                      (f64-vec-ref xs (i32-vec-ref buf (fx+ blo j)))))
+           (co-rank-go xs buf alo na blo nb k lo i))
+          ((and (fx> j 0) (fx< i na)
+                (not (f64< (f64-vec-ref xs (i32-vec-ref buf (fx+ blo (fx- j 1))))
+                           (f64-vec-ref xs (i32-vec-ref buf (fx+ alo i))))))
+           (co-rank-go xs buf alo na blo nb k (fx+ i 1) hi))
+          (t i)))))
+
+  ;; Returns offset i in [0..na] so merging buf[alo..alo+i) and buf[blo..blo+k-i) yields the exact first k items.
+  (def- co-rank ((xs &f64-vec) (buf &i32-vec) (alo i64) (na i64) (blo i64) (nb i64) (k i64)) -> i64
+    (let ((lo (if (fx> k nb) (fx- k nb) 0))
+          (hi (if (fx< k na) k na)))
+      (co-rank-go xs buf alo na blo nb k lo hi)))
+
+  ;; Merges sub-slices buf[a0..a1) and buf[b0..b1) into a fresh flat i32-vec leaf reusing merge-two.
+  (def- merge-buf-slice ((xs &f64-vec) (buf &i32-vec) (a0 i64) (a1 i64) (b0 i64) (b1 i64)) -> i32-vec
+    (let* ((na (fx- a1 a0)) (nb (fx- b1 b0)) ((dst !i32-vec) (i32-vec-make (fx+ na nb) 0)))
+      (cond
+        ((fx<= na 0) (copy-idx-tail buf dst b0 b1 0))
+        ((fx<= nb 0) (copy-idx-tail buf dst a0 a1 0))
+        (t (let ((ia (i32-vec-ref buf a0)) (ib (i32-vec-ref buf b0)))
+             (merge-two xs buf dst a0 a1 b0 b1 0 ia (f64-vec-ref xs ia) ib (f64-vec-ref xs ib)))))))
+
+  ;; Concatenates 16 flat i32-vec slices into one contiguous i32-vec of length size.
+  (def- concat-i32-16 ((slices (vec i32-vec)) (k i64) (off i64) (dst !i32-vec)) -> i32-vec
+    (if (fx>= k 16) dst
+      (let* ((sl (vec-ref slices k)) (m (i32-vec-len sl)))
+        (concat-i32-16 slices (fx+ k 1) (fx+ off m) (copy-idx-tail sl dst 0 m off)))))
+
+  ;; Builds boxed integer vector #(0 1 ... n-1) for fixed-width pmap-vec task dispatch.
+  (def- iota-vec-loop ((out (!vec i64)) (i i64) (n0 i64)) -> (vec i64)
+    (if (fx>= i n0) out (iota-vec-loop (put out i i) (fx+ i 1) n0)))
+
+  ;; Runs parallel co-rank merge rounds (width w = 1, 2, 4, 8 in 1/16th chunks) across 16 flat i32-vec tasks.
+  (def- merge-runs-round ((xs f64-vec) (buf i32-vec) (size i64) (w i64) (tids (vec i64))) -> i32-vec
+    (if (fx>= w 16) buf
+      (let* ((w2 (fxshl w 1)) (splits w2)
+             (slices (pmap-vec
+                       (lambda ((tid i64)) -> i32-vec
+                         (let* ((p (fx/ tid splits)) (s (fxmod tid splits))
+                                (alo (fx/ (fx* (fx* p w2) size) 16))
+                                (blo (fx/ (fx* (fx+ (fx* p w2) w) size) 16))
+                                (bhi (fx/ (fx* (fx* (fx+ p 1) w2) size) 16))
+                                (na (fx- blo alo)) (nb (fx- bhi blo)) (tot (fx+ na nb))
+                                (k0 (fx/ (fx* s tot) splits)) (k1 (fx/ (fx* (fx+ s 1) tot) splits))
+                                (i0 (co-rank xs buf alo na blo nb k0)) (i1 (co-rank xs buf alo na blo nb k1)))
+                           (merge-buf-slice xs buf (fx+ alo i0) (fx+ alo i1)
+                             (fx+ blo (fx- k0 i0)) (fx+ blo (fx- k1 i1)))))
+                       tids))
+             (next (concat-i32-16 slices 0 0 (i32-vec-make size 0))))
+        (merge-runs-round xs next size w2 tids))))
+
+  ;; Parallel stable index merge sort across 16 fixed chunks + co-rank merge (100% bit-exact with sort-indices).
+  (def sort-indices-par ((xs f64-vec)) -> i32-vec
+    (let ((size (f64-vec-len xs)))
+      (if (or (fx< size 8192) (not (n/finite-vector? xs)))
+        (sort-indices xs)
+        (let* ((tids (iota-vec-loop (vec-make 16 0) 0 16))
+               (runs (pmap-vec
+                       (lambda ((c i64)) -> i32-vec
+                         (sort-idx-slice xs (fx/ (fx* c size) 16) (fx/ (fx* (fx+ c 1) size) 16)))
+                       tids))
+               (buf (concat-i32-16 runs 0 0 (i32-vec-make size 0))))
+          (merge-runs-round xs buf size 1 tids)))))
+
+  ;; Parallel tie-aware Spearman correlation via 16-way sort-indices-par (bit-exact with spearman; par-let from 512).
+  (def spearman-par ((xs f64-vec) (ys f64-vec)) -> (res/Result f64 str)
+    (let ((size (f64-vec-len xs)))
+      (if (and (fx>= size 2) (fx= size (f64-vec-len ys)) (n/finite-vector? xs) (n/finite-vector? ys))
+        (if (fx< size 8192)
+          (rank-both xs ys size)
+          (let* ((rx (midranks xs (sort-indices-par xs) 0 size (n/fresh-f64 size)))
+                 (ry (midranks ys (sort-indices-par ys) 0 size (n/fresh-f64 size))))
+            (pearson rx ry)))
+        (res/Err "spearman: need equally sized finite samples of length at least two"))))
+
+  ;; Narrows an already-bounded <=60-bit unsigned u64 (< 2^60) to i64 without BigInt boxing.
+  (defmacro u64-fx-boot (x)
+    `(let ((u# (u64->i64 ,x))) (if (fixnump u#) u# 0)))
+
+  ;; Full 64-bit SplitMix64 Stafford Mix13 output finalizer (bijection on 2^64).
+  (defmacro splitmix64-mix (z)
+    `(let* ((z0# ,z)
+            (z1# (u64* (u64-xor z0# (u64-shr z0# 30)) 13787848793156543929))
+            (z2# (u64* (u64-xor z1# (u64-shr z1# 27)) 10723151780598845931)))
+       (u64-xor z2# (u64-shr z2# 31))))
+
+  ;; Advances SplitMix64 state (lo, hi) by golden gamma 0x9E3779B97F4A7C15 and maps 60-bit output uniformly into [0, n0).
+  (defmacro splitmix64-step-let (lo hi n0 nlo nhi idx body)
+    `(let* ((s0# (u64-or (u64-shl (u64 ,hi) 32) (u64 ,lo)))
+            (s1# (u64+ s0# 11400714819323198485))
+            (out# (splitmix64-mix s1#))
+            (h60# (u64-fx-boot (u64-and out# 1152921504606846975)))
+            (,idx (fxmulhi h60# ,n0))
+            (,nlo (u64-fx-boot (u64-and s1# 4294967295)))
+            (,nhi (u64-fx-boot (u64-shr s1# 32))))
+       ,body))
+
+  ;; Computes one fast-path resampled mean over normal-range xs using disjoint SplitMix64 stream (lo, hi).
+  (def- boot-one-direct ((xs &f64-vec) (n0 i64) (i i64) (lo i64) (hi i64) (acc f64)) -> f64
+    (if (fx>= i n0) (f64/ acc (f64 n0))
+      (splitmix64-step-let lo hi n0 nlo nhi draw
+        (boot-one-direct xs n0 (fx+ i 1) nlo nhi (f64+ acc (f64-vec-ref xs draw))))))
+
+  ;; Pass 1 for extreme-range xs: finds max |xs[draw]| across only this replicate's draws (never erases finite values).
+  (def- boot-rep-max ((xs &f64-vec) (n0 i64) (i i64) (lo i64) (hi i64) (mx f64)) -> f64
+    (if (fx>= i n0) mx
+      (splitmix64-step-let lo hi n0 nlo nhi draw
+        (let ((a (n/abs (f64-vec-ref xs draw))))
+          (boot-rep-max xs n0 (fx+ i 1) nlo nhi (if (f64> a mx) a mx))))))
+
+  ;; Pass 2 for extreme-range xs: sums this replicate scaled by its own exact power-of-two factor rsc.
+  (def- boot-rep-scaled ((xs &f64-vec) (n0 i64) (i i64) (lo i64) (hi i64) (rsc f64) (acc f64)) -> f64
+    (if (fx>= i n0) (f64/ acc (f64 n0))
+      (splitmix64-step-let lo hi n0 nlo nhi draw
+        (boot-rep-scaled xs n0 (fx+ i 1) nlo nhi rsc (f64+ acc (f64* (f64-vec-ref xs draw) rsc))))))
+
+  ;; Computes one extreme-range replicate mean scaled strictly by its own max magnitude (preserves tiny & huge draws).
+  (def- boot-one-safe ((xs &f64-vec) (n0 i64) (lo i64) (hi i64)) -> f64
+    (let ((rmax (boot-rep-max xs n0 0 lo hi 0.0)))
+      (if (f64= rmax 0.0) 0.0
+        (let* ((rsc (n/unit-scale rmax))
+               (e (n/pow2-exp rsc))
+               (avg (boot-rep-scaled xs n0 0 lo hi rsc 0.0)))
+          (if (fx= e 0) avg (n/scale2 avg (fx- 0 e)))))))
+
+  ;; Computes bootstrap means for replicates [lo, hi) using disjoint 2^40-step SplitMix64 Weyl blocks per replicate.
+  (def- boot-chunk ((xs &f64-vec) (n0 i64) (base-lo i64) (base-hi i64) (fast? bool)
+                    (lo i64) (i i64) (hi i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i hi) out
+      (let* ((b0 (u64-or (u64-shl (u64 base-hi) 32) (u64 base-lo)))
+             ;; Step replicate i to offset i * 2^40 * gamma (mod 2^64): proven 100% disjoint for 2^20 reps x 2^40 draws.
+             (st (u64+ b0 (u64* (u64 i) 5367187945662971904)))
+             (slo (u64-fx-boot (u64-and st 4294967295)))
+             (shi (u64-fx-boot (u64-shr st 32)))
+             (m (if fast? (boot-one-direct xs n0 0 slo shi 0.0) (boot-one-safe xs n0 slo shi))))
+        (boot-chunk xs n0 base-lo base-hi fast? lo (fx+ i 1) hi (f64-vec-set out (fx- i lo) m)))))
+
+  ;; Copies f64 slice src[0..m) into dst[off..off+m) (single-latch #505 BCE).
+  (def- copy-f64-slice ((src &f64-vec) (dst !f64-vec) (i i64) (m i64) (off i64)) -> !f64-vec
+    (if (fx>= i m) dst
+      (copy-f64-slice src (f64-vec-set dst (fx+ off i) (f64-vec-ref src i)) (fx+ i 1) m off)))
+
+  ;; Concatenates flat f64-vec worker chunks into one contiguous output vector.
+  (def- concat-f64-chunks ((parts (vec f64-vec)) (w i64) (nw i64) (off i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= w nw) out
+      (let* ((ch (vec-ref parts w)) (m (f64-vec-len ch)))
+        (concat-f64-chunks parts (fx+ w 1) nw (fx+ off m) (copy-f64-slice ch out 0 m off)))))
+
+  ;; Returns true when direct unscaled replicate sums cannot overflow or underflow to subnormals.
+  (def- boot-fast-range? ((xs f64-vec) (n0 i64)) -> bool
+    (let ((gmax (n/max-abs xs)))
+      (or (f64= gmax 0.0)
+          (and (f64< (f64* gmax (f64 n0)) 1e300) (not (f64< gmax 1e-290))))))
+
+  ;; Computes deterministic bootstrap sample means for `replicates` independent SplitMix64 resamples.
+  (def bootstrap-mean ((xs f64-vec) (replicates i64) (seed i64)) -> (res/Result f64-vec str)
+    (let ((n0 (f64-vec-len xs)))
+      (cond
+        ((or (fx= n0 0) (not (n/finite-vector? xs))) (res/Err "bootstrap: need nonempty finite sample"))
+        ((or (fx<= replicates 0) (fx> replicates 1048576)) (res/Err "bootstrap: replicates must be in [1, 1048576]"))
+        ((not (fixnump seed)) (res/Err "bootstrap: seed must fit fixnum range"))
+        (t (let* ((x0 (splitmix64-mix (u64 seed)))
+                  (blo (u64-fx-boot (u64-and x0 4294967295)))
+                  (bhi (u64-fx-boot (u64-shr x0 32)))
+                  (fast? (boot-fast-range? xs n0)))
+             (res/Ok (boot-chunk xs n0 blo bhi fast? 0 0 replicates (n/fresh-f64 replicates))))))))
+
+  ;; Parallel pmap-vec bootstrap sample means (100% bit-exact with bootstrap-mean across T=1/4/8/16).
+  (def bootstrap-mean-par ((xs f64-vec) (replicates i64) (seed i64)) -> (res/Result f64-vec str)
+    (let ((n0 (f64-vec-len xs)))
+      (cond
+        ((or (fx= n0 0) (not (n/finite-vector? xs))) (res/Err "bootstrap: need nonempty finite sample"))
+        ((or (fx<= replicates 0) (fx> replicates 1048576)) (res/Err "bootstrap: replicates must be in [1, 1048576]"))
+        ((not (fixnump seed)) (res/Err "bootstrap: seed must fit fixnum range"))
+        ((or (fx< replicates 16) (fx< (fx* replicates n0) 32768))
+         (bootstrap-mean xs replicates seed))
+        (t (let* ((x0 (splitmix64-mix (u64 seed)))
+                  (blo (u64-fx-boot (u64-and x0 4294967295)))
+                  (bhi (u64-fx-boot (u64-shr x0 32)))
+                  (fast? (boot-fast-range? xs n0))
+                  (tids (iota-vec-loop (vec-make 16 0) 0 16))
+                  (parts (pmap-vec
+                           (lambda ((c i64)) -> f64-vec
+                             (let ((lo (fx/ (fx* c replicates) 16))
+                                   (hi (fx/ (fx* (fx+ c 1) replicates) 16)))
+                               (boot-chunk xs n0 blo bhi fast? lo lo hi (n/fresh-f64 (fx- hi lo)))))
+                           tids)))
+             (res/Ok (concat-f64-chunks parts 0 16 0 (n/fresh-f64 replicates))))))))
+
+  ;; Extracts column j from row-major x[rows x cols] into a contiguous f64-vec.
+  (def- pmat-extract-col ((x f64-vec) (rows i64) (cols i64) (src i64) (i i64) (out !f64-vec)) -> f64-vec
+    (if (fx>= i rows) out
+      (pmat-extract-col x rows cols (fx+ src cols) (fx+ i 1) (f64-vec-set out i (f64-vec-ref x src)))))
+
+  ;; Extracts all cols columns serially into a vector of contiguous f64-vecs.
+  (def- pmat-build-cols ((x f64-vec) (rows i64) (cols i64) (j i64) (out (!vec f64-vec))) -> (vec f64-vec)
+    (if (fx>= j cols) out
+      (pmat-build-cols x rows cols (fx+ j 1) (put out j (pmat-extract-col x rows cols j 0 (n/fresh-f64 rows))))))
+
+  ;; Validates in column order 0..cols-1 that every column has nonzero variance (preserving exact first-error order).
+  (def- pmat-check-cols ((cv (vec f64-vec)) (j i64) (cols i64)) -> (res/Result bool str)
+    (if (fx>= j cols) (res/Ok t)
+      (let ((cj (vec-ref cv j)))
+        (match (pearson cj cj)
+          ((res/Err e) (res/Err e))
+          ((res/Ok _) (pmat-check-cols cv (fx+ j 1) cols))))))
+
+  ;; Computes upper-triangle correlations for column rows i in [ilo, ihi) into a flat f64-vec leaf.
+  (def- pmat-pairs-list ((cv (vec f64-vec)) (cols i64) (i i64) (j i64) (ihi i64) (acc (list f64))) -> f64-vec
+    (cond
+      ((fx>= i ihi) (f64-vec-from-list (reverse acc)))
+      ((fx>= j cols) (pmat-pairs-list cv cols (fx+ i 1) (fx+ i 2) ihi acc))
+      (t (let ((r (match (pearson (vec-ref cv i) (vec-ref cv j)) ((res/Ok v) v) ((res/Err _) 0.0))))
+           (pmat-pairs-list cv cols i (fx+ j 1) ihi (cons r acc))))))
+
+  ;; Counts upper-triangle pairs (i, j) with ilo <= i < ihi and i < j < cols.
+  (def- pmat-pair-count ((cols i64) (i i64) (ihi i64) (acc i64)) -> i64
+    (if (fx>= i ihi) acc (pmat-pair-count cols (fx+ i 1) ihi (fx+ acc (fx- (fx- cols 1) i)))))
+
+  ;; Scatters upper-triangle pair correlations into symmetric cols x cols matrix with 1.0 diagonal.
+  (def- pmat-fill-sym ((pairs &f64-vec) (cols i64) (i i64) (j i64) (k i64) (out !f64-vec)) -> f64-vec
+    (cond
+      ((fx>= i cols) out)
+      ((fx>= j cols) (pmat-fill-sym pairs cols (fx+ i 1) (fx+ i 1) k out))
+      ((fx= i j) (pmat-fill-sym pairs cols i (fx+ j 1) k (f64-vec-set out (fx+ (fx* i cols) i) 1.0)))
+      (t (let* ((r (f64-vec-ref pairs k))
+                ((w0 !f64-vec) (f64-vec-set out (fx+ (fx* i cols) j) r)))
+           (pmat-fill-sym pairs cols i (fx+ j 1) (fx+ k 1) (f64-vec-set w0 (fx+ (fx* j cols) i) r))))))
+
+  ;; Finds row index split for balanced upper-triangle work partitioning (chunk c of nc).
+  (def- pmat-split-row ((cols i64) (target i64) (i i64) (acc i64)) -> i64
+    (if (or (fx>= i cols) (fx>= acc target)) i
+      (pmat-split-row cols target (fx+ i 1) (fx+ acc (fx- (fx- cols 1) i)))))
+
+  ;; Computes exact symmetric Pearson correlation matrix for a finite row-major [rows x cols] matrix.
+  (def pearson-matrix ((x f64-vec) (rows i64) (cols i64)) -> (res/Result f64-vec str)
+    (if (not (and (n/matrix-shape? x rows cols) (fx>= rows 2) (fx<= cols 1024)
+                  (fx<= (f64-vec-len x) 16000000) (n/finite-vector? x)))
+      (res/Err "pearson-matrix: need finite matrix with rows >= 2 and 1 <= cols <= 1024")
+      (let ((cv (pmat-build-cols x rows cols 0 (vec-make cols (f64-vec-make 0 0.0)))))
+        (match (pmat-check-cols cv 0 cols)
+          ((res/Err e) (res/Err e))
+          ((res/Ok _)
+           (let ((pairs (pmat-pairs-list cv cols 0 1 cols nil)))
+             (res/Ok (pmat-fill-sym pairs cols 0 0 0 (n/fresh-f64 (fx* cols cols))))))))))
+
+  ;; Parallel pmap-vec Pearson correlation matrix (100% bit-exact with pearson-matrix across T=1/4/8/16).
+  (def pearson-matrix-par ((x f64-vec) (rows i64) (cols i64)) -> (res/Result f64-vec str)
+    (if (not (and (n/matrix-shape? x rows cols) (fx>= rows 2) (fx<= cols 1024)
+                  (fx<= (f64-vec-len x) 16000000) (n/finite-vector? x)))
+      (res/Err "pearson-matrix: need finite matrix with rows >= 2 and 1 <= cols <= 1024")
+      (let ((np (fx/ (fx* cols (fx- cols 1)) 2)))
+        (if (or (fx< cols 8) (fx< (fx* np rows) 65536))
+          (pearson-matrix x rows cols)
+          (let* ((cv (if (fx<= cols 126)
+                       (pmap-vec (lambda ((j i64)) -> f64-vec
+                                   (pmat-extract-col x rows cols j 0 (n/fresh-f64 rows)))
+                         (iota-vec-loop (vec-make cols 0) 0 cols))
+                       (pmat-build-cols x rows cols 0 (vec-make cols (f64-vec-make 0 0.0))))))
+            (match (pmat-check-cols cv 0 cols)
+              ((res/Err e) (res/Err e))
+              ((res/Ok _)
+               (let* ((nc (if (fx< cols 16) cols 16))
+                      (tids (iota-vec-loop (vec-make nc 0) 0 nc))
+                      (parts (pmap-vec
+                               (lambda ((c i64)) -> f64-vec
+                                 (let* ((ilo (pmat-split-row cols (fx/ (fx* c np) nc) 0 0))
+                                        (ihi (if (fx= (fx+ c 1) nc) cols
+                                               (pmat-split-row cols (fx/ (fx* (fx+ c 1) np) nc) 0 0)))
+                                        (cnt (pmat-pair-count cols ilo ihi 0)))
+                                   (if (fx<= cnt 0) (f64-vec-make 0 0.0)
+                                     (pmat-pairs-list cv cols ilo (fx+ ilo 1) ihi nil))))
+                               tids))
+                      (pairs (concat-f64-chunks parts 0 nc 0 (n/fresh-f64 np))))
+                 (res/Ok (pmat-fill-sym pairs cols 0 0 0 (n/fresh-f64 (fx* cols cols)))))))))))))

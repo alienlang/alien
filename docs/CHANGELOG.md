@@ -6,6 +6,62 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Scaled pure `lib/stats/` multi-core `pmap-vec` workloads across T=1, T=4, T=8, and T=16 (`sample.aln`,
+  `hypothesis.aln`, `regression.aln`, `core.aln`, `trees_kmeans.aln`, `trees_kdtree.aln`, `trees_bins.aln`,
+  `trees_hist.aln`, `trees_gbdt.aln`, `trees.aln`) with strict bit-exact determinism across `-O1`, `-O2`, `GC64K`,
+  AArch64 (`qemu-aarch64`), and `T1 == T4 == T8 == T16`, zero `src/` or `budgets.json` edits, zero `-Os` bloat on
+  scalar-only callers (x86-64: `stats.core` `+0 B`, `stats.trees` `+0 B`, `app_dw_x64` `+0 B`; AArch64: `stats.core`
+  `+0 B`, `stats.trees` `+88 B` / `+0.027%`), and `0` `@opt-hot` fallbacks on both x86-64 and AArch64:
+  - `stats.sample` / `stats.hypothesis` / `stats.regression`: added bit-exact 16-way stable co-rank merge sort
+    (`sort-indices-par`), `spearman-par` (retaining `par-let` ranking from 512 lanes), `mann-whitney-u-par`,
+    `ks-2sample-par`, independent disjoint-Weyl SplitMix64 `bootstrap-mean` / `bootstrap-mean-par` with per-replicate
+    overflow/underflow scaling, `pearson-matrix` / `pearson-matrix-par`, and panel-batched in-place FBIP Householder
+    QR (`ols-par`, `ridge-par`).
+  - `stats.trees_kmeans` / `stats.trees_kdtree` / `stats.trees_bins` / `stats.trees_hist` / `stats.trees_gbdt`:
+    kept legacy `tiles` untouched and added `kmeans-fit-par`, `kmeans-fit-fixed-par` (wave-bounded parallel SoA
+    transpose and `cxt` build padded to `>= 4` tasks, ZMM k-means++ seeding, 64-chunk work-stealing Hamerly-Lloyd with
+    `(u=+Inf, l=-Inf)` init for `dim < 4`, and genuine per-iteration feature-parallel centroid updates matching both
+    row-order and cluster-ordered ZMM stationary reduction orders bit-for-bit without per-iteration regathering), and
+    flat-leaf `kmeans-predict-par`; added `kdtree-build-par`, wave-bounded flat-leaf `kdtree-knn-batch` /
+    `kdtree-knn-batch-par` (reusing one heap per worker, padded to `>= 4` tasks), and cap-guarded single-pass +
+    zero-alloc exact count-only sub-wave `kdtree-radius-batch` / `kdtree-radius-batch-par` (writing exact final
+    `Neighbors` buffers directly in reverse order so sparse-to-dense waves never trust earlier misses); and added
+    strided/wave-bounded `bin-matrix-par` (`>= 4` padded tasks/wave, reading exact quantile-rank values directly on
+    `rows >= 400,000` constant columns to preserve `+0.0` vs `-0.0` `f64->bits` parity), `hist-build-reg-par`,
+    `gbdt-fit-reg-par` (per-round `with-arena` reclamation of gradient/partition/histogram LOS slabs with in-place
+    reusable `raw`/`delta` and branchless bin-cut delta scoring), `gbdt-fit-bin-par` (compact 5 B/row
+    `(row_id, leaf_id)` subtree waves), and zero-copy offset-scoring `gbdt-predict-par` / `gbdt-predict-raw-par`.
+  - Interleaved 3-round warm medians vs sequential baseline (`taskset -c 48-63`, `ALIEN_POOL_MAX_WORKERS` 1/4/8/16,
+    `unique_chks=1`): large-input scaling stays parallel across every wave (`bin-matrix-par` `200k x 16` 10.30x at T16
+    `130.61 -> 12.68 ms`, `500k x 16` 5.74x `319.80 -> 55.70 ms`, `1M x 16` 3.34x `627.78 -> 187.76 ms`;
+    `gbdt-fit-reg-par` `500k x 16` d6 10t 2.67x-2.85x end-to-end and 2.23x-2.28x boosting-only; `gbdt-fit-bin-par`
+    `500k x 16` d5 6t 2.79x `938.12 -> 335.78 ms`; `kdtree-radius-batch-par` sparse `50k x 8, 2k q` 9.70x
+    `788.17 -> 81.24 ms`, sparse-to-dense `2 misses + 62 x 160k` 8.84x `387.37 -> 43.81 ms`, and
+    `100 misses + 400 x 25k` 4.20x `225.96 -> 53.85 ms`, with a candid T1 dense-radius tradeoff of ~0.43x from the
+    two-pass count-then-fill sub-wave path; planted stationary `kmeans-fit-fixed-par` `32k x 16` 10t 1.13x-1.55x at
+    T16 `6.06 -> 3.91 ms` and `200k x 16` 10t 1.73x-1.77x at T16 `39.34 -> 22.18 ms`, with candid T1 tradeoffs of
+    `0.56x` on `32k x 16` and `0.75x` on `200k x 16` from parallel chunk handoff; prefer scalar entry points when
+    pinned to 1 thread), alongside medium-input T16 speedups (`bootstrap-mean-par` 4k x 2k 13.76x, `bin-matrix-par`
+    32k x 16 12.20x, `kdtree-knn-batch-par` 50k x 8 2k q 10.74x, `kmeans-predict-par` 32k x 16 8.33x,
+    `gbdt-predict-par` 200k x 16 7.88x, `kmeans-fit-fixed-par` uniform 32k x 16 6.28x, `ks-2sample-par` 50k x 2 4.40x,
+    `ols-par` 20k x 128 2.92x, `mann-whitney-u-par` 50k x 2 2.64x, `pearson-matrix-par` 2k x 32 2.50x,
+    `kdtree-build-par` 50k x 8 2.39x, `spearman-par` 100k 2.25x, nested 16-way `pmap-vec` 12.53x).
+  - Memory model (T=16 fresh-process peak RSS vs sequential): on the measured fixtures, wave-bounded kernels stay
+    `<= +64 MiB` extra RSS (sparse-to-dense KD radius `2 misses + 62 x 160k` `-88.8 MiB` at `139.9 MiB`,
+    `100 misses + 400 x 25k` `+19.6 MiB` at `245.8 MiB`, sparse `50k x 8` `-27.6 MiB` at `18.4 MiB`, `bin-matrix-par`
+    `200k x 16` `+39.9 MiB`, `500k x 16` `+5.4 MiB` at `139.8 MiB`, `1M x 16` `+43.0 MiB` at `230.4 MiB`,
+    `gbdt-fit-reg-par` `500k x 16` d6 end-to-end `+17.2 MiB` at 10t / `+21.2 MiB` at 20t / `+24.1 MiB` at 36t and
+    `boost-reg-all-par` boosting-only `+12.9 MiB` at 10t / `+14.4 MiB` at 20t / `+25.5 MiB` at 36t,
+    `gbdt-fit-bin-par` `500k x 16` d5 6t `+61.4 MiB` at `252.7 MiB`, `spearman-par` `4M` `+26.1 MiB` at `274.9 MiB`);
+    note that GBDT per-round working buffers (`gvec`, `part`, `delta`) still scale proportionally with row count
+    (`O(N)`) on huge shapes such as `4M x 4` or `1M x 16`, and full-tree/full-dataset handoff kernels scale with
+    `O(N * dim)` / `O(N)` on multi-million-row inputs (`kdtree-build-par` `2M x 8` `+178.2 MiB` at `568.3 MiB`;
+    `kmeans-fit-fixed-par` `5M x 3` `+425.4 MiB` at `737.7 MiB`). Added deep parity and empirically verified
+    mutant-killing coverage (`hist-node-col-count`, `hist-4f`, `hist-root-chunk` crossing `>= 163,840` non-root cells,
+    sparse-to-dense 2+ outer-wave boundary at `q=512` and 2+ dense-subwave radius, 2+ wave k-NN, `400,000 x 4`
+    strided constant-column signed-zero `+0.0`/`-0.0` `f64->bits` parity, 2+ wave regression/binary GBDT subtrees,
+    2+ wave bin transpose, and `> 2M`-cell K-means centers + inertia parity) in `tests/stdlib/stats/stats_test.aln`
+    and `tests/stdlib/data/trees_test.aln`.
 - Scaled pure-stdlib Arrow IPC (`lib/data/arrow_ipc{,_read,_write,_lz4}.aln`) across T=1, 4, 8, and 16 cores with
   100% bit-exact parity (`+0 B` byte-identical on `app_dw_x64` at `1,116,256 B` vs `418576b01d`, `-Os` reader-only
   `read-stream` + `int-at` 4-row int64 binary `553,416 -> 559,024 B` / `+5,608 B` / `+1.01%` ELF and
