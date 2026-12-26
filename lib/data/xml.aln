@@ -9,22 +9,17 @@
   (import result :as res)
   (import json_scan :as utf8)
 
-  ;; Generates a 256-byte RO-data lookup table for XML ASCII name classification:
-  ;; 0 = NameChar (- . 0-9), 1 = NCNameStart (A-Z a-z _), 2 = ':' (58), 3 = invalid ASCII, 4 = non-ASCII (>=128).
+  ;; Generates static 256-byte XML name classification LUT at macro-expansion time (0=NameChar, 1=NCNameStart, 2=':', 3=bad, 4=non-ASCII).
   (defmacro make-name-lut ()
     (let ((go (lambda (self i acc)
                 (if (= i 256) (bytes-concat (reverse acc))
-                  (let ((v (cond ((>= i 128) 4) ((= i 58) 2)
-                                 ((or (= i 95) (and (>= i 65) (<= i 90)) (and (>= i 97) (<= i 122))) 1)
-                                 ((or (= i 45) (= i 46) (and (>= i 48) (<= i 57))) 0) (t 3))))
-                    (self self (+ i 1) (cons (bytes-byte v) acc)))))))
+                  (self self (+ i 1) (cons (bytes-byte (cond ((>= i 128) 4) ((= i 58) 2) ((or (= i 95) (and (>= i 65) (<= i 90)) (and (>= i 97) (<= i 122))) 1) ((or (= i 45) (= i 46) (and (>= i 48) (<= i 57))) 0) (t 3))) acc))))))
       (go go 0 nil)))
-  ;; Generates a 256-byte RO-data table for XML output escaping: 0 = plain, 1 = attr-only (9, 10), 2 = always (& < > " ' \r).
+  ;; Generates static 256-byte XML escape LUT at macro-expansion time (0=plain, 1=attr-only, 2=always).
   (defmacro make-esc-lut ()
     (let ((go (lambda (self i acc)
                 (if (= i 256) (bytes-concat (reverse acc))
-                  (let ((v (cond ((or (= i 38) (= i 60) (= i 62) (= i 34) (= i 39) (= i 13)) 2) ((or (= i 9) (= i 10)) 1) (t 0))))
-                    (self self (+ i 1) (cons (bytes-byte v) acc)))))))
+                  (self self (+ i 1) (cons (bytes-byte (cond ((or (= i 38) (= i 60) (= i 62) (= i 34) (= i 39) (= i 13)) 2) ((or (= i 9) (= i 10)) 1) (t 0))) acc))))))
       (go go 0 nil)))
   ;; Returns the static 256-byte XML name classification table.
   (def- name-lut () -> str (make-name-lut))
@@ -94,45 +89,33 @@
   (def- name-tail ((s str) (i i64) (n i64) (lut str)) -> i64
     (if (fx>= i n) i
       (let* ((b (byte s i)) (c (byte lut b)))
-        (cond
-          ((fx<= c 2) (name-tail s (fx+ i 1) n lut))
-          ((fx= c 3) i)
-          (t (bind (cp size) (scalar s i n b) (if (name-char-non-ascii? cp) (name-tail s (fx+ i size) n lut) i)))))))
+        (cond ((fx<= c 2) (name-tail s (fx+ i 1) n lut)) ((fx= c 3) i)
+              (t (bind (cp size) (scalar s i n b) (if (name-char-non-ascii? cp) (name-tail s (fx+ i size) n lut) i)))))))
   ;; Require a NameStartChar before scanning the rest of a name using preloaded LUT.
   (def- name-end-lut ((s str) (i i64) (n i64) (lut str)) -> i64
     (if (fx>= i n) i
       (let* ((b (byte s i)) (c (byte lut b)))
-        (cond
-          ((or (fx= c 1) (fx= c 2)) (name-tail s (fx+ i 1) n lut))
-          ((fx= c 4) (bind (cp size) (scalar s i n b) (if (name-start? cp) (name-tail s (fx+ i size) n lut) i)))
-          (t i)))))
+        (cond ((or (fx= c 1) (fx= c 2)) (name-tail s (fx+ i 1) n lut))
+              ((fx= c 4) (bind (cp size) (scalar s i n b) (if (name-start? cp) (name-tail s (fx+ i size) n lut) i))) (t i)))))
   ;; Require a NameStartChar before scanning the rest of a name.
-  (def- name-end ((s str) (i i64) (n i64)) -> i64
-    (name-end-lut s i n (name-lut)))
+  (def- name-end ((s str) (i i64) (n i64)) -> i64 (name-end-lut s i n (name-lut)))
   ;; Fold ASCII only, for reserved PI targets and the UTF-8 encoding name.
-  (def- lower ((b i64)) -> i64
-    (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
+  (def- lower ((b i64)) -> i64 (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
   ;; Compare a checked-length slice to a lowercase ASCII literal with hoisted length.
   (def- ci-at-loop ((s str) (i i64) (word str) (k i64) (wn i64)) -> bool
-    (or (fx= k wn)
-      (and (fx= (lower (byte s (fx+ i k))) (byte word k)) (ci-at-loop s i word (fx+ k 1) wn))))
+    (or (fx= k wn) (and (fx= (lower (byte s (fx+ i k))) (byte word k)) (ci-at-loop s i word (fx+ k 1) wn))))
   ;; Compare a checked-length slice to a lowercase ASCII literal.
-  (def- ci-at? ((s str) (i i64) (word str) (k i64)) -> bool
-    (ci-at-loop s i word k (len word)))
+  (def- ci-at? ((s str) (i i64) (word str) (k i64)) -> bool (ci-at-loop s i word k (len word)))
   ;; Read ASCII digits without letting arbitrary reference lengths grow an integer.
   (def- digit ((b i64) (radix i64)) -> i64
-    (cond
-      ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
-      ((and (fx= radix 16) (fx>= (lower b) 97) (fx<= (lower b) 102)) (fx- (lower b) 87))
-      (t -1)))
+    (cond ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+          ((and (fx= radix 16) (fx>= (lower b) 97) (fx<= (lower b) 102)) (fx- (lower b) 87)) (t -1)))
   ;; Fast decimal character reference scanner (zero digit/lower calls), returning (values cp-or-neg1 next-pos).
   (def- char-ref-dec ((s str) (i i64) (start i64) (n i64) (cp i64)) -> (values i64 i64)
     (if (or (fx>= i n) (fx> cp 1114111)) (values -1 0)
       (let ((b (byte s i)))
-        (cond
-          ((and (fx>= b 48) (fx<= b 57)) (char-ref-dec s (fx+ i 1) start n (fx+ (fx* cp 10) (fx- b 48))))
-          ((and (fx= b 59) (fx> i start) (char? cp)) (values cp (fx+ i 1)))
-          (t (values -1 0))))))
+        (cond ((and (fx>= b 48) (fx<= b 57)) (char-ref-dec s (fx+ i 1) start n (fx+ (fx* cp 10) (fx- b 48))))
+              ((and (fx= b 59) (fx> i start) (char? cp)) (values cp (fx+ i 1))) (t (values -1 0))))))
   ;; Generates a 256-byte RO-data hex nibble table (0..15 for ASCII hex digits, 255 otherwise).
   (defmacro make-hex-lut ()
     (let ((go (lambda (self i acc)
@@ -390,7 +373,7 @@
                   (h (fx+ i k))
                   (bh (u64-and (u64-shr w0 sh) 255)))
              (cond
-               ((u64= bh 60) (values t (strbuf-to-str (cond ((fx= k 0) out) ((fx= k 1) (strbuf-push-byte! out (byte s i))) (t (strbuf-push-slice! out s i h)))) h))
+               ((u64= bh 60) (values t (strbuf-to-str (if (fx= k 0) out (push-u64-k-xml! out w0 k))) h))
                ((u64= bh 38)
                 (let ((p (fx+ h 1)))
                   (cond
@@ -426,7 +409,7 @@
                                  (cp (fxor (fxshl h0 12) (fxor (fxshl h1 8) (fxor (fxshl h2 4) h3)))))
                             (if (and (fx< (fxor h0 (fxor h1 (fxor h2 h3))) 16)
                                      (fx>= cp 2048) (or (fx<= cp 55295) (and (fx>= cp 57344) (fx<= cp 65533))))
-                              (let (((o1 !strbuf) (cond ((fx= k 0) out) ((fx= k 1) (strbuf-push-byte! out (byte s i))) (t (strbuf-push-slice! out s i h)))))
+                              (let (((o1 !strbuf) (if (fx= k 0) out (push-u64-k-xml! out w0 k))))
                                 (read-text-rewritten
                                   (strbuf-push-byte! (strbuf-push-u16! o1 (fxor (fxor 224 (fxshr cp 12)) (fxshl (fxor 128 (fxand (fxshr cp 6) 63)) 8))) (fxor 128 (fxand cp 63)))
                                   s (fx+ p 7) n))
@@ -1000,17 +983,12 @@
       (scan-esc-short s i n lut min-cls)))
   ;; Finds the next byte in s[i..n) requiring XML escaping using SIMD bytes-find-html-special for spans >= 24 B.
   (def- scan-esc-next ((s str) (i i64) (n i64) (attr bool)) -> i64
-    (if (fx< (fx- n i) 24)
-      (scan-esc-swar7 s i n (esc-lut) (if attr 1 2))
-      (let* ((h0 (bytes-find-html-special s i))
-             (h (if (or (fx< h0 0) (fx> h0 n)) n h0)))
-        (cond
-          ((fx= h i) i)
-          (attr (scan-ctrl-swar7 s i h))
-          (t (let ((r (bytes-find-byte-in s i h 13))) (if (fx>= r 0) r h)))))))
+    (if (fx< (fx- n i) 24) (scan-esc-swar7 s i n (esc-lut) (if attr 1 2))
+      (let* ((h0 (bytes-find-html-special s i)) (h (if (or (fx< h0 0) (fx> h0 n)) n h0)))
+        (cond ((fx= h i) i) (attr (scan-ctrl-swar7 s i h))
+              (t (let ((r (bytes-find-byte-in s i h 13))) (if (fx>= r 0) r h)))))))
   ;; Exact extra bytes added when escaping one XML special byte found by scan-esc-next.
-  (def- esc-extra ((b i64)) -> i64
-    (cond ((or (fx= b 34) (fx= b 39)) 5) ((or (fx= b 60) (fx= b 62)) 3) (t 4)))
+  (def- esc-extra ((b i64)) -> i64 (cond ((or (fx= b 34) (fx= b 39)) 5) ((or (fx= b 60) (fx= b 62)) 3) (t 4)))
   ;; Charges exact escaped byte length of s[i..n) against remaining budget left, using SIMD/SWAR7 scan-esc-next.
   (def- esc-size-loop ((s str) (i i64) (n i64) (attr bool) (left i64)) -> i64
     (if (or (fx< left 0) (fx>= i n)) left
@@ -1092,8 +1070,7 @@
       (if (fx< l2 0) (res/Err "xml: output exceeds max-bytes")
         (res/Ok (strbuf-to-str (emit-loop (list (ENodes bef) (ENodes (list (xmldoc-root doc))) (ENodes aft)) (strbuf-new (fx- cap l2))))))))
   ;; Produce canonical library spelling, not W3C Canonical XML, under the 64 MiB cap.
-  (def xml-format ((doc XmlDoc)) -> (res/Result str str)
-    (xml-format-opts doc (xml-default-opts)))
+  (def xml-format ((doc XmlDoc)) -> (res/Result str str) (xml-format-opts doc (xml-default-opts)))
   ;; Pair namespace URI and local name; an empty URI denotes no namespace.
   (struct XmlName (uri str) (local str))
   ;; Retain the value beside the expanded name, excluding namespace declarations.
@@ -1509,9 +1486,14 @@
             (values t (strbuf-to-str sb) ve2))
           (read-rewritten (strbuf-new 64) s vs n q0 ve)))
       (read-rewritten (strbuf-new 64) s vs n q0 ve)))
+  ;; Inline 8-bit prefix hash macro (0..255) over offsets +0, +12, +22 (eliminates 17K calls to xml-hash-pfx).
+  (defmacro xml-hash-pfx-in (s pos n)
+    `(if (fx<= (fx+ ,pos 26) ,n)
+       (fxand (fxshr (fx* (fxxor (fxxor (bytes-u32-at ,s ,pos) (fx* (bytes-u32-at ,s (fx+ ,pos 12)) 31)) (fx* (bytes-u32-at ,s (fx+ ,pos 22)) 131)) 16777619) 24) 255)
+       (xml-hash-pfx ,s ,pos ,n)))
   ;; Probes ca.ev for a cached sibling-tail (rdep < 0) at s[nx..n); 4 GPR args (0 stack spills), keeps parse-ns-sub compact in L1-I.
   (def- st-hit ((ca NsFast) (nx i64) (rname str) (l1 i64)) -> (? ECVal)
-    (let* ((env (nsfast-env ca)) (s (nsenv-s env)) (n (nsenv-n env)) (ev1 (vec-ref (nsfast-ev ca) (xml-hash-pfx s nx n))))
+    (let* ((env (nsfast-env ca)) (s (nsenv-s env)) (n (nsenv-n env)) (ev1 (vec-ref (nsfast-ev ca) (xml-hash-pfx-in s nx n))))
       (if (and (not (null ev1)) (fx< (ecval-rdep ev1) 0) (eq (ecval-scope ev1) (nsfast-rscope ca))
                (fx<= (ecval-cost ev1) l1) (string-eq-at s nx (ecval-src ev1)))
         (match (ecval-raw ev1) ((XElem trn _ _) (if (or (eq trn rname) (equal trn rname)) ev1 nil)) (_ nil))
@@ -1551,7 +1533,8 @@
     (let* ((s (nsenv-s env)) (n (nsenv-n env)) (b0 (if (fx< i n) (byte s i) -1)))
       (if (or (fx= b0 62) (fx= b0 47))
         (values i nil nil left)
-        (let* ((nlut (nsenv-nlut env)) (rem (fxand rcp 4294967295)) (cnt (fxand (fxshr rcp 32) 15)) (hpfx? (not (fx= (fxshr rcp 36) 0)))
+        (let* ((nlut (nsenv-nlut env)) (rem (fxand rcp 4294967295)) (cnt (fxand (fxshr rcp 32) 15))
+               (hpfx? (not (fx= (fxand rcp 68719476736) 0))) (tavt? (not (fx= (fxand rcp 137438953472) 0)))
                (j (if (fx= b0 32) (let ((j0 (fx+ i 1))) (if (and (fx< j0 n) (fx> (byte s j0) 32)) j0 (skip-s s j0 n))) (skip-s s i n)))
                (b (if (fx< j n) (byte s j) -1)))
           (cond
@@ -1610,7 +1593,7 @@
                            ((and (fx< nx1 n) (let ((nb (byte s nx1))) (or (fx= nb 62) (fx= nb 47))))
                             (values nx1 (list ra) (list xa) (fx- left 1)))
                            (t
-                            (let ((avt (if (and (fx= cnt 0) (not (null ca)) (fx< orig 0) (not hpfx?) (fx< (fx+ nx1 12) n) (ws? (byte s nx1)))
+                            (let ((avt (if (and tavt? (fx= cnt 0) (not (null ca)) (fx< orig 0) (not hpfx?) (fx< (fx+ nx1 12) n) (ws? (byte s nx1)))
                                          (avt-hit ca s n nx1 scope (let ((l0 (fx- left 1)) (r0 (fx- rem 1))) (if (fx< l0 r0) l0 r0))) nil)))
                               (if (not (null avt))
                                 (let ((rk (xmlattr-name ra)))
@@ -1721,21 +1704,31 @@
                (if (fx< cl 0) (values -1 nil nil 0)
                  (let ((rw (XElem cn nil (if (fx= nx0 pj) nil (list (XText (sub s nx0 pj))))))) (values cl rw (make-xmlnselem cxnm nil nil rw) (fx- rest 1))))))
             ((and (fx< pj n) (or (fx= (byte s pj) 38) (fx= (byte s pj) 13)))
-             (bind (rok rbody rnx) (read-text-rewritten (if (fx= (fx- pj nx0) 8) (strbuf-push-u64! (strbuf-new 96) (bytes-u64-at s nx0)) (strbuf-push-slice! (strbuf-new 96) s nx0 pj)) s pj n)
+             (bind (rok rbody rnx) (read-text-rewritten (if (fx= (fx- pj nx0) 8) (strbuf-push-u64! (strbuf-new 80) (bytes-u64-at s nx0)) (strbuf-push-slice! (strbuf-new 80) s nx0 pj)) s pj n)
                (if (and rok (fx< (fx+ rnx 1) n) (fx= (byte s rnx) 60) (fx= (byte s (fx+ rnx 1)) 47))
                  (let ((cl (close-end-str s (fx+ rnx 2) n cn tlen)))
                    (if (fx< cl 0) (values -1 nil nil 0)
                      (let ((rw (XElem cn nil (if (fx= (string-length rbody) 0) nil (list (XText rbody)))))) (values cl rw (make-xmlnselem cxnm nil nil rw) (fx- rest 1)))))
                  (values -2 nil nil 0))))
             (t (values -2 nil nil 0)))))))
-  ;; Forward-order 5-GPR-param / 4-GPR-return bounded sibling parser (total call depth <= 16 on ALL inputs; zero TLS spills, zero rev-acc!).
+  ;; Inline 1-load u64 fast-indent macro (0 calls on 17K pretty-print indents; delegates short EOF tail to peek-indent).
+  (defmacro peek-indent-inline (s i n left ind)
+    `(if (and (fx> ,left 0) (fx= (byte ,s ,i) 10) (fx<= (fx+ ,i 9) ,n))
+       (let* ((__ip (fx+ ,i 1)) (__iw (bytes-u64-at ,s __ip)) (__id (u64-xor __iw 2314885530818453536)))
+         (if (u64= __id 0)
+           (if (and (fx< (fx+ __ip 8) ,n) (fx= (byte ,s (fx+ __ip 8)) 60)) (values (fx+ __ip 8) (indent-at ,ind 8)) (values ,i nil))
+           (let ((__sp (fxshr (i64-ctz __id) 3)))
+             (if (and (fx= (fxand __sp 1) 0) (u64= (u64-and (u64-shr __iw (fxshl __sp 3)) 255) 60))
+               (values (fx+ __ip __sp) (indent-at ,ind __sp)) (values ,i nil)))))
+       (peek-indent ,s ,i ,n ,left ,ind)))
+  ;; Forward-order 5-GPR-param / 4-GPR-return bounded sibling parser (total call depth <= 16; inline indent + 8-bit prefix hash, zero rev-acc!).
   (def- parse-ns-sub ((ca NsFast) (i0 i64) (left0 i64) (rname str) (dr i64)) -> (values i64 (list XmlNode) (list XmlNsElem) i64)
     (let* ((env (nsfast-env ca)) (s (nsenv-s env)) (n (nsenv-n env)) (remf (fxand dr 255)) (depth (fxand (fxshr dr 8) 255)))
       (cond
         ((fx<= remf 0) (values -2 nil nil 0))
         ((fx>= i0 n) (values -1 nil nil 0))
         (t
-         (bind (i inod) (peek-indent s i0 n left0 (nsenv-ind env))
+         (bind (i inod) (peek-indent-inline s i0 n left0 (nsenv-ind env))
            (let ((left (if (null inod) left0 (fx- left0 1))) (b (byte s i)) (nlut (nsenv-nlut env)) (o (nsenv-o env)) (scope (nsfast-rscope ca)))
              (cond
                ((and (fx= b 60) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 47))
@@ -1747,7 +1740,7 @@
                   (if (not (fx= b 60)) (values -2 nil nil 0)
                     (let ((nb (if (fx< (fx+ i 1) n) (byte s (fx+ i 1)) -1)) (rest (fx- left 1)))
                       (if (or (fx= nb 63) (fx= nb 33)) (values -2 nil nil 0)
-                        (let ((ev0 (vec-ref (nsfast-ev ca) (xml-hash-pfx s i n))))
+                        (let ((ev0 (vec-ref (nsfast-ev ca) (xml-hash-pfx-in s i n))))
                           (if (and (not (null ev0)) (fx>= (ecval-rdep ev0) 0) (eq (ecval-scope ev0) scope) (fx<= (ecval-cost ev0) left)
                                    (fx<= (fx+ depth (ecval-rdep ev0)) (xmlopts-depth o)) (string-eq-at s i (ecval-src ev0)))
                             (values (fx+ i (string-length (ecval-src ev0))) (ecval-raw ev0) (ecval-nsel ev0) (fx- left (ecval-cost ev0)))
@@ -1760,17 +1753,19 @@
                                 (read-ns-leaf-fast env (fx+ cend0 1) (qnval-raw qv) (qnval-xnm qv) (fx- cend0 cstart) rest)
                                 (bind (knd cn cattrs cxnm cxattrs cloc nx0 rem0)
                                   (if (and (not (null qv)) (ws? eb))
-                                    (let ((av (let ((v (vec-ref (nsfast-av ca) (xml-hash-pfx s cend0 n))))
+                                    (let ((av (let ((v (vec-ref (nsfast-av ca) (xml-hash-pfx-in s cend0 n))))
                                                 (if (and (not (null v)) (eq (alval-scope v) scope) (fx<= (alval-acost v) rest) (string-eq-at s cend0 (alval-src v))) v nil))))
                                       (if (not (null av))
                                         (values (alval-kind av) (qnval-raw qv) (alval-rattrs av) (qnval-xnm qv) (alval-xattrs av) scope
                                           (fx+ cend0 (string-length (alval-src av))) (fx- rest (alval-acost av)))
-                                        (bind (j ra xa l0) (read-ns-attrs-fast env cend0 rest (xmlopts-attrs o) scope ca)
-                                          (if (fx< j 0) (if (fx= j -1) (open-ns-err "" scope) (open-ns-tag env i cend0 col0 (fx+ depth 1) rest scope ca))
-                                            (let* ((jb (if (fx< j n) (byte s j) -1))
-                                                   (k1 (cond ((fx= jb 62) 2) ((and (fx= jb 47) (fx< (fx+ j 1) n) (fx= (byte s (fx+ j 1)) 62)) 1) (t 0))))
-                                              (if (fx= k1 0) (open-ns-err "" scope)
-                                                (values k1 (qnval-raw qv) ra (qnval-xnm qv) xa scope (if (fx= k1 2) (fx+ j 1) (fx+ j 2)) l0)))))))
+                                        (let ((rcp0 (if (not (fx= (fxand (nsfast-rcnt ca) (fxshl 1 (fx+ 32 (if (fx< depth 16) depth 15)))) 0))
+                                                      (fxor (xmlopts-attrs o) 137438953472) (xmlopts-attrs o))))
+                                          (bind (j ra xa l0) (read-ns-attrs-fast env cend0 rest rcp0 scope ca)
+                                            (if (fx< j 0) (if (fx= j -1) (open-ns-err "" scope) (open-ns-tag env i cend0 col0 (fx+ depth 1) rest scope ca))
+                                              (let* ((jb (if (fx< j n) (byte s j) -1))
+                                                     (k1 (cond ((fx= jb 62) 2) ((and (fx= jb 47) (fx< (fx+ j 1) n) (fx= (byte s (fx+ j 1)) 62)) 1) (t 0))))
+                                                (if (fx= k1 0) (open-ns-err "" scope)
+                                                  (values k1 (qnval-raw qv) ra (qnval-xnm qv) xa scope (if (fx= k1 2) (fx+ j 1) (fx+ j 2)) l0))))))))
                                     (open-ns-tag env i cend0 col0 (fx+ depth 1) rest scope ca))
                                   (cond
                                     ((fx= knd 0) (values -1 nil nil 0))
@@ -1800,7 +1795,7 @@
           (n (nsenv-n env)))
       (if (fx>= i0 n)
         (values nil "xml: missing closing tag" 0 0)
-        (bind (i inod) (peek-indent s i0 n left0 (nsenv-ind env))
+        (bind (i inod) (peek-indent-inline s i0 n left0 (nsenv-ind env))
           (let* ((left (if (null inod) left0 (fx- left0 1)))
                  (rrev (if (null inod) rrev0 (cons inod rrev0)))
                  (b (byte s i))
@@ -1831,7 +1826,7 @@
                            (qv (if (and (fx> cend0 cstart) (ws? eb) (fx< 1 (xmlopts-depth o))) (qv-hit-fast (nsfast-eqv ca) s cstart cend0 scope) nil)))
                       (if (not (null qv))
                         (bind (j ra xa l0)
-                          (read-ns-attrs-fast env cend0 rest (xmlopts-attrs o) scope ca)
+                          (read-ns-attrs-fast env cend0 rest (fxor (xmlopts-attrs o) 137438953472) scope ca)
                           (cond
                             ((fx>= j 0)
                              (let* ((jb (if (fx< j n) (byte s j) -1)) (k1 (cond ((fx= jb 62) 2) ((and (fx= jb 47) (fx< (fx+ j 1) n) (fx= (byte s (fx+ j 1)) 62)) 1) (t 0))))
@@ -1938,7 +1933,11 @@
                                   nil nil nil (push-ns-cur cur r0 nrev st) nil)))))
                        (bind (knd cn cattrs cxnm cxattrs cloc nx rem) (open-ns-tag env i0 cend0 col0 (fx+ depth 1) rest scope ca)
                          (if (fx= knd 0) (values nil cn 0 0)
-                           (let ((ca2 (train-tag ca s n cstart cend0 nx knd (fx- rest rem) cn cattrs cxnm cxattrs scope cloc)))
+                           (let* ((ca2a (train-tag ca s n cstart cend0 nx knd (fx- rest rem) cn cattrs cxnm cxattrs scope cloc))
+                                  (ca2 (if (and (not (null ca2a)) (not (null ca)) (not (eq (nsfast-av ca2a) (nsfast-av ca)))
+                                                (not (null cattrs)) (not (null (cdr cattrs))) (not (null (cdr (cdr cattrs)))))
+                                         (nf-upd ca2a (nsfast-seen ca2a) (fxor (nsfast-rcnt ca2a) (fxshl 1 (fx+ 32 (if (fx< depth 16) depth 15)))) (nsfast-ins ca2a))
+                                         ca2a)))
                              (if (fx= knd 1)
                                (let* ((raw (XElem cn cattrs nil)) (nsel (make-xmlnselem cxnm cxattrs nil raw))
                                       (ca3 (ca-offer-ev ca2 s n i0 (fx- nx i0) (fx- left0 rem) 1 raw nsel scope (fx= depth 1)))
