@@ -1,0 +1,1272 @@
+;;; lib/browser/layout_mods/float_bfc.aln -- Pure-Alien CSS2.1 Floats, BFC Avoidance, Clear & CSS Shapes Level 1 engine.
+;;; Deterministic Q4 (1/16 px) coordinates, --caps none --strict-types, and bounded work.
+;;; Basic shapes resolve against the supplied margin box only. Binary64 conic and polygon-margin
+;;; projections round the computed edges outward, not bounds on the true edges. Near a Q4 grid
+;;; boundary this can narrow or widen the span by one Q4 unit. There is no certified error bound.
+;;; Shaped search stops on the first matching Q4 band within budget. If metering exhausts,
+;;; the remaining search uses margin boxes; over-cap floats use a full-width vertical barrier.
+
+(module browser.float_bfc
+  (export
+    Q4-ONE COORD-MIN COORD-MAX SHAPE-COORD-MIN SHAPE-COORD-MAX DEFAULT-MAX-FLOATS MAX-SHAPE-VERTICES
+    FLOAT-NONE FLOAT-LEFT FLOAT-RIGHT FLOAT-INLINE-START FLOAT-INLINE-END
+    DIR-LTR DIR-RTL
+    CLEAR-NONE CLEAR-LEFT CLEAR-RIGHT CLEAR-BOTH CLEAR-INLINE-START CLEAR-INLINE-END
+    DISP-BLOCK DISP-FLOW-ROOT DISP-FLEX DISP-GRID DISP-TABLE DISP-INLINE-BLOCK
+    OVF-VISIBLE OVF-HIDDEN OVF-SCROLL OVF-AUTO OVF-CLIP
+    SHAPE-NONE SHAPE-CIRCLE SHAPE-ELLIPSE SHAPE-INSET SHAPE-POLYGON
+    px->q4 q4->px coord-clamp isqrt-u60
+    resolve-float-side resolve-clear-mode establishes-bfc?
+    CssShape make-cssshape cssshape-kind cssshape-p0 cssshape-p1 cssshape-p2 cssshape-p3
+    cssshape-r-tl cssshape-r-tr cssshape-r-br cssshape-r-bl
+    cssshape-rv-tl cssshape-rv-tr cssshape-rv-br cssshape-rv-bl
+    cssshape-margin cssshape-verts cssshape-vcount cssshape-fill-rule
+    ShapeSpan make-shapespan shapespan-hit shapespan-x0 shapespan-x1
+    FloatItem make-floatitem floatitem-id floatitem-side
+    floatitem-mx0 floatitem-my0 floatitem-mx1 floatitem-my1
+    floatitem-bx0 floatitem-by0 floatitem-bx1 floatitem-by1 floatitem-shape
+    FloatCtx float-ctx-new float-ctx-new-full
+    floatctx-cb-x floatctx-cb-top floatctx-cb-w floatctx-dir floatctx-max-floats
+    floatctx-lefts floatctx-rights floatctx-count floatctx-dropped
+    floatctx-last-top floatctx-has-float floatctx-max-left-bottom floatctx-max-right-bottom
+    FloatPlacement floatplacement-ctx floatplacement-item floatplacement-placed
+    LineBand lineband-x-left lineband-x-right lineband-avail-w lineband-left-active lineband-right-active
+    FitResult fitresult-y fitresult-band fitresult-dropped fitresult-conservative
+    ClearResult clearresult-y clearresult-clearance clearresult-cleared
+    BfcPlacement bfcplacement-x bfcplacement-y bfcplacement-w bfcplacement-h
+    bfcplacement-dropped bfcplacement-narrowed bfcplacement-clearance
+    DropCapResult dropcapresult-ctx dropcapresult-item dropcapresult-placed dropcapresult-indented-lines
+    dropcapresult-first-line-x dropcapresult-first-line-w dropcapresult-clear-line-y
+    WrappedLine wrappedline-x wrappedline-y wrappedline-w wrappedline-h wrappedline-chars
+    WrapBatch wrapbatch-lines wrapbatch-next-y wrapbatch-remaining wrapbatch-work-left float-wrap-resume
+    float-clear-y float-compute-clearance float-compute-clearance-signed
+    float-margin-band float-line-band float-find-fit-y float-find-fit-y-budgeted
+    float-place float-place-shaped
+    float-max-bottom float-margin-collapse-top float-sibling-gap flow-root-enclose-height
+    place-bfc-beside-floats place-bfc-beside-floats-signed place-floated-table place-first-letter-float float-wrap-lines
+    parse-shape-outside parse-shape-margin shape-with-margin shape-exclusion-span)
+
+  (import browser.limits :as lim)
+  (import common_util :as cu)
+  (import binfmt_wire :as bwire)
+
+  ;; ---- Coordinate and Budget Constants ----
+
+  ;; Fixed-point Q4 scale (16 units = 1 CSS px) and safe coordinate clamp bounds.
+  (def Q4-ONE () -> i64 16)
+  (def COORD-MIN () -> i64 -536870912)
+  (def COORD-MAX () -> i64 536870911)
+  (def SHAPE-COORD-MIN () -> i64 -134217728)
+  (def SHAPE-COORD-MAX () -> i64 134217727)
+  (def DEFAULT-MAX-FLOATS () -> i64 256)
+  (def MAX-SHAPE-VERTICES () -> i64 256)
+  (def- MAX-BATCH-LINES () -> i64 2048)
+  (def- RECT-SEARCH-CAP () -> i64 1028)
+  (def- SINGLE-FIT-WORK-BUDGET () -> i64 262144)
+  (def- WRAP-WORK-BUDGET () -> i64 262144)
+
+  ;; Float side identifiers (physical and logical).
+  (def FLOAT-NONE () -> i64 0)
+  (def FLOAT-LEFT () -> i64 1)
+  (def FLOAT-RIGHT () -> i64 2)
+  (def FLOAT-INLINE-START () -> i64 3)
+  (def FLOAT-INLINE-END () -> i64 4)
+
+  ;; Writing direction identifiers.
+  (def DIR-LTR () -> i64 0)
+  (def DIR-RTL () -> i64 1)
+
+  ;; CSS2.1 Section 9.5.2 and logical clear property identifiers.
+  (def CLEAR-NONE () -> i64 0)
+  (def CLEAR-LEFT () -> i64 1)
+  (def CLEAR-RIGHT () -> i64 2)
+  (def CLEAR-BOTH () -> i64 3)
+  (def CLEAR-INLINE-START () -> i64 4)
+  (def CLEAR-INLINE-END () -> i64 5)
+
+  ;; Display and overflow identifiers for BFC establishment detection.
+  (def DISP-BLOCK () -> i64 0)
+  (def DISP-FLOW-ROOT () -> i64 1)
+  (def DISP-FLEX () -> i64 2)
+  (def DISP-GRID () -> i64 3)
+  (def DISP-TABLE () -> i64 4)
+  (def DISP-INLINE-BLOCK () -> i64 5)
+  (def OVF-VISIBLE () -> i64 0)
+  (def OVF-HIDDEN () -> i64 1)
+  (def OVF-SCROLL () -> i64 2)
+  (def OVF-AUTO () -> i64 3)
+  (def OVF-CLIP () -> i64 4)
+
+  ;; CSS Shapes Level 1 basic-shape discriminants.
+  (def SHAPE-NONE () -> i64 0)
+  (def SHAPE-CIRCLE () -> i64 1)
+  (def SHAPE-ELLIPSE () -> i64 2)
+  (def SHAPE-INSET () -> i64 3)
+  (def SHAPE-POLYGON () -> i64 4)
+
+  ;; ---- Safe Saturating Arithmetic ----
+
+  ;; Clamp any i64 coordinate to [-2^29, 2^29 - 1] so sums/diffs never overflow 61-bit fixnums.
+  (def coord-clamp ((v i64)) -> i64
+    (ensures (and (fx>= result -536870912) (fx<= result 536870911)))
+    (cond ((fx< v -536870912) -536870912) ((fx> v 536870911) 536870911) (t v)))
+
+  ;; Clamp shape-local coordinates to [-2^27, 2^27 - 1] so products fit strictly under 2^56.
+  (def- sclamp ((v i64)) -> i64
+    (cond ((fx< v -134217728) -134217728) ((fx> v 134217727) 134217727) (t v)))
+
+  ;; Saturating Q4 addition and subtraction.
+  (def- qadd ((a i64) (b i64)) -> i64 (coord-clamp (fx+ (coord-clamp a) (coord-clamp b))))
+  (def- qsub ((a i64) (b i64)) -> i64 (coord-clamp (fx- (coord-clamp a) (coord-clamp b))))
+
+  ;; Convert integer CSS pixels to clamped Q4 units, and Q4 units back to truncated CSS pixels.
+  (def px->q4 ((px i64)) -> i64
+    (cond ((fx<= px -33554432) -536870912) ((fx>= px 33554432) 536870911) (t (fxshl px 4))))
+  (def q4->px ((q4 i64)) -> i64 (lim/lim-fxd (coord-clamp q4) 16))
+
+  ;; Exact floor and ceil integer division for positive denominator `den > 0`.
+  (def- div-floor ((num i64) (den i64)) -> i64
+    (let* ((q (lim/lim-fxd num den)) (r (fx- num (fx* q den))))
+      (if (fx< r 0) (fx- q 1) q)))
+  (def- div-ceil ((num i64) (den i64)) -> i64
+    (let* ((q (lim/lim-fxd num den)) (r (fx- num (fx* q den))))
+      (if (fx> r 0) (fx+ q 1) q)))
+
+  ;; Exact integer floor(sqrt(n)) for non-negative 61-bit fixnums using bounded Newton iteration.
+  (def- isqrt-loop ((n i64) (x i64) (steps i64)) -> i64
+    (if (or (fx<= steps 0) (fx<= x 0)) x
+      (let ((nx (fxshr (fx+ x (lim/lim-fxd n x)) 1)))
+        (if (fx>= nx x) x (isqrt-loop n nx (fx- steps 1))))))
+  ;; Initial upper power-of-2 seed for Newton integer square root.
+  (def- isqrt-seed ((n i64) (b i64)) -> i64
+    (if (or (fx<= b 0) (fx>= b 536870912) (fx>= (fx* b b) n)) b
+      (isqrt-seed n (fxshl b 1))))
+  ;; Exact floor(sqrt(n)) for 0 <= n <= 2^60 - 1; returns 0 for n <= 0.
+  (def isqrt-u60 ((n i64)) -> i64
+    (ensures (and (fx>= result 0) (fx<= result 1073741823)))
+    (cond ((fx<= n 0) 0)
+          ((fx< n 4) 1)
+          ((fx>= n 1152921504606846975) 1073741823)
+          (t (let ((x0 (if (fx>= n 288230376151711744) 1073741824 (isqrt-seed n 2))))
+               (isqrt-loop n x0 64)))))
+  ;; Exact ceil(sqrt(n)) for 0 <= n <= 2^60 - 1; returns 0 for n <= 0.
+  (def- isqrt-ceil-u60 ((n i64)) -> i64
+    (if (fx<= n 0) 0
+      (let ((r (isqrt-u60 n)))
+        (if (and (fx< r 1073741823) (fx< (fx* r r) n)) (fx+ r 1) r))))
+
+  ;; Safe positive integer multiply-divide floor((a * b) / d) with bounded scaling against overflow.
+  (def- mul-div-pos ((a i64) (b i64) (d i64)) -> i64
+    (cond ((or (fx<= a 0) (fx<= b 0) (fx<= d 0)) 0)
+          ((fx<= b (lim/lim-fxd 1152921504606846975 a)) (lim/lim-fxd (fx* a b) d))
+          ((fx<= d 1) 1152921504606846975)
+          ((fx> b a) (mul-div-pos a (fxshr b 1) (cu/imax 1 (fxshr d 1))))
+          (t (mul-div-pos (fxshr a 1) b (cu/imax 1 (fxshr d 1))))))
+
+  ;; Outward projection to the Q4 grid; inputs here are finite and less than 2^30 in magnitude.
+  (def- floor-q4 ((x f64)) -> i64
+    (let ((i (lim/lim-f2i x))) (if (f64< x (f64 i)) (fx- i 1) i)))
+  (def- ceil-q4 ((x f64)) -> i64 (fx- 0 (floor-q4 (f64- 0.0 x))))
+
+  ;; ---- Core Data Structures ----
+
+  ;; Parsed CSS Shapes Level 1 geometry plus horizontal/vertical inset radii and shape-margin in Q4.
+  (struct CssShape
+    (kind i64) (p0 i64) (p1 i64) (p2 i64) (p3 i64)
+    (r-tl i64) (r-tr i64) (r-br i64) (r-bl i64)
+    (rv-tl i64) (rv-tr i64) (rv-br i64) (rv-bl i64)
+    (margin i64) (verts i64-vec) (vcount i64) (fill-rule i64))
+
+  ;; Horizontal exclusion span [x0, x1] of a shape across a vertical scan band.
+  (struct ShapeSpan (hit bool) (x0 i64) (x1 i64))
+
+  ;; One placed float box carrying both margin-box and border-box Q4 edges and optional CSS shape.
+  (struct FloatItem
+    (id i64) (side i64)
+    (mx0 i64) (my0 i64) (mx1 i64) (my1 i64)
+    (bx0 i64) (by0 i64) (bx1 i64) (by1 i64)
+    (shape (? CssShape)))
+
+  ;; BFC float exclusion manager tracking left/right float stacks and O(1) clearance/enclosure bounds.
+  (struct FloatCtx
+    (cb-x i64) (cb-top i64) (cb-w i64) (dir i64) (max-floats i64)
+    (lefts (list FloatItem)) (rights (list FloatItem))
+    (count i64) (dropped i64) (last-top i64) (has-float bool)
+    (max-left-bottom i64) (max-right-bottom i64) (has-left bool) (has-right bool)
+    (fallback-top i64) (fallback-bottom i64))
+
+  ;; For ordinary floats, false means the item was not individually tracked. Nonzero side then
+  ;; identifies a stacked fallback item whose exclusion is represented by a conservative barrier.
+  (struct FloatPlacement (ctx FloatCtx) (item FloatItem) (placed bool))
+
+  ;; Available horizontal line-box span [x-left, x-right] beside active floats over a vertical band.
+  (struct LineBand (x-left i64) (x-right i64) (avail-w i64) (left-active bool) (right-active bool))
+
+  ;; Fit at the first matching Q4 band, or a conservative fit after shaped work runs out.
+  (struct FitResult (y i64) (band LineBand) (dropped bool) (conservative bool))
+
+  ;; Result of CSS2.1 Section 9.5.2 clearance computation (supports signed clearance).
+  (struct ClearResult (y i64) (clearance i64) (cleared bool))
+
+  ;; Computed placement of a BFC box (overflow hidden/scroll/auto, flow-root, flex, grid, table) beside floats.
+  (struct BfcPlacement (x i64) (y i64) (w i64) (h i64) (dropped bool) (narrowed bool) (clearance i64))
+
+  ;; Result of placing a ::first-letter drop-cap float and measuring its multi-line indentation.
+  (struct DropCapResult
+    (ctx FloatCtx) (item FloatItem) (placed bool) (indented-lines i64)
+    (first-line-x i64) (first-line-w i64) (clear-line-y i64))
+
+  ;; One wrapped sibling line box positioned beside active floats.
+  (struct WrappedLine (x i64) (y i64) (w i64) (h i64) (chars i64))
+
+  ;; Bounded line output and continuation. A next-y above COORD-MAX means no more lines fit in Q4.
+  (struct WrapBatch (lines (list WrappedLine)) (next-y i64) (remaining i64) (work-left i64))
+
+  ;; ---- Logical Direction & BFC Helpers ----
+
+  ;; Resolve logical float side (inline-start / inline-end) to physical left/right using writing direction.
+  (def resolve-float-side ((side i64) (dir i64)) -> i64
+    (let ((rtl? (fx= dir 1)))
+      (cond ((fx= side 1) 1)
+            ((fx= side 2) 2)
+            ((fx= side 3) (if rtl? 2 1))
+            ((fx= side 4) (if rtl? 1 2))
+            (t 0))))
+
+  ;; Resolve logical clear value (inline-start / inline-end) to physical left/right/both using writing direction.
+  (def resolve-clear-mode ((clr i64) (dir i64)) -> i64
+    (let ((rtl? (fx= dir 1)))
+      (cond ((fx= clr 1) 1)
+            ((fx= clr 2) 2)
+            ((fx= clr 3) 3)
+            ((fx= clr 4) (if rtl? 2 1))
+            ((fx= clr 5) (if rtl? 1 2))
+            (t 0))))
+
+  ;; True when an overflow value establishes a BFC (hidden, scroll, auto; visible and clip do not).
+  (def- ovf-bfc? ((ovf i64)) -> bool (or (fx= ovf 1) (fx= ovf 2) (fx= ovf 3)))
+
+  ;; True when a box establishes a new Block Formatting Context per CSS2.1 9.4.1 / CSS Overflow 3.
+  (def establishes-bfc? ((disp i64) (ovf-x i64) (ovf-y i64) (flt-side i64)) -> bool
+    (or (not (fx= flt-side 0))
+        (fx= disp 1) (fx= disp 2) (fx= disp 3) (fx= disp 4) (fx= disp 5)
+        (ovf-bfc? ovf-x) (ovf-bfc? ovf-y)))
+
+  ;; Construct an empty FloatCtx for a containing block starting at (cb-x, cb-top) with width cb-w.
+  (def float-ctx-new-full ((cb-x i64) (cb-top i64) (cb-w i64) (dir i64) (max-floats i64)) -> FloatCtx
+    (let ((cx (coord-clamp cb-x))
+          (ct (coord-clamp cb-top))
+          (cw (cu/imax 0 (coord-clamp cb-w)))
+          (d (if (fx= dir 1) 1 0))
+          (mf (cu/clampi max-floats 1 1024)))
+      (make-floatctx cx ct cw d mf nil nil 0 0 ct nil ct ct nil nil (COORD-MAX) ct)))
+
+  ;; Convenience constructor for an LTR FloatCtx at cb-top = 0 with DEFAULT-MAX-FLOATS budget.
+  (def float-ctx-new ((cb-x i64) (cb-w i64)) -> FloatCtx
+    (float-ctx-new-full cb-x 0 cb-w 0 256))
+
+  ;; ---- CSS Shapes Level 1 Parsing Helpers ----
+
+  ;; Shared empty i64-vec sentinel for non-polygon shapes.
+  (def- empty-iv () -> i64-vec (i64-vec-make 0 0))
+
+  ;; Construct a SHAPE-NONE CssShape value.
+  (def- mk-shape-none () -> CssShape
+    (make-cssshape 0 0 0 0 0 0 0 0 0 0 0 0 0 0 (empty-iv) 0 0))
+
+  ;; Lowercase one ASCII byte.
+  (def- lo-byte ((b i64)) -> i64 (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b))
+
+  ;; Skip ASCII whitespace starting at i in s[0..n).
+  (def- shp-ws ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (cu/ws? (lim/lim-b-at s i))) (shp-ws s (fx+ i 1) n) i))
+
+  ;; True when offset p is end-of-string or a valid CSS token delimiter (ws, ',', ')', '/').
+  (def- at-tok-delim? ((s str) (p i64) (n i64)) -> bool
+    (or (fx>= p n)
+        (let ((b (lim/lim-b-at s p)))
+          (or (cu/ws? b) (fx= b 44) (fx= b 41) (fx= b 47)))))
+
+  ;; Case-insensitive ASCII prefix match of lowercase literal kw at s[i..n).
+  (def- ci-at-go ((s str) (i i64) (n i64) (kw str) (j i64) (kn i64)) -> bool
+    (cond ((fx>= j kn) t)
+          ((fx>= (fx+ i j) n) nil)
+          ((fx= (lo-byte (lim/lim-b-at s (fx+ i j))) (lim/lim-b-at kw j))
+           (ci-at-go s i n kw (fx+ j 1) kn))
+          (t nil)))
+
+  ;; True when lowercase keyword kw matches s at offset i and is followed by a non-ident byte or end.
+  (def- ci-kw-at? ((s str) (i i64) (n i64) (kw str)) -> bool
+    (let ((kn (len kw)))
+      (and (fx<= (fx+ i kn) n)
+           (ci-at-go s i n kw 0 kn)
+           (or (fx= (fx+ i kn) n)
+               (let ((nb (lim/lim-b-at s (fx+ i kn))))
+                 (not (or (and (fx>= nb 97) (fx<= nb 122))
+                          (and (fx>= nb 65) (fx<= nb 90))
+                          (and (fx>= nb 48) (fx<= nb 57))
+                          (fx= nb 45))))))))
+
+  ;; Only margin-box is supported. A suffix is allowed only if no box preceded the basic shape.
+  (def- check-shape-tail? ((s str) (i i64) (n i64) (allow-box? bool)) -> bool
+    (let ((p0 (shp-ws s i n)))
+      (and (fx< p0 n) (fx= (lim/lim-b-at s p0) 41)
+           (let ((p1 (shp-ws s (fx+ p0 1) n)))
+             (or (fx= p1 n)
+                 (and allow-box? (ci-kw-at? s p1 n "margin-box")
+                      (fx= (shp-ws s (fx+ p1 10) n) n)))))))
+
+  ;; Parse unsigned decimal digits in s[i..n), saturating at 8388607 to prevent overflow.
+  (def- parse-digs ((s str) (i i64) (n i64) (acc i64) (cnt i64)) -> (values i64 i64 i64)
+    (if (fx>= i n) (values acc i cnt)
+      (let ((b (lim/lim-b-at s i)))
+        (if (and (fx>= b 48) (fx<= b 57))
+          (let ((na (if (fx>= acc 8388607) 8388607 (fx+ (fx* acc 10) (fx- b 48)))))
+            (parse-digs s (fx+ i 1) n (cu/imin na 8388607) (fx+ cnt 1)))
+          (values acc i cnt)))))
+
+  ;; Parse four fractional digits for quantization and track any nonzero digit, even beyond that precision.
+  (def- parse-frac ((s str) (i i64) (n i64) (acc i64) (scale i64) (cnt i64) (nz? bool)) -> (values i64 i64 i64 bool)
+    (if (fx>= i n) (values acc i cnt nz?)
+      (let ((b (lim/lim-b-at s i)))
+        (if (cu/digit? b)
+          (parse-frac s (fx+ i 1) n (fx+ acc (fx* (fx- b 48) scale))
+            (lim/lim-fxd scale 10) (fx+ cnt 1) (or nz? (not (fx= b 48))))
+          (values acc i cnt nz?)))))
+
+  ;; Parse raw <length-percentage>, checking constraints on the number before Q4 rounding.
+  (def- parse-lp-raw ((s str) (i i64) (n i64) (nonneg? bool)) -> (values bool bool i64 i64)
+    (let ((p0 (shp-ws s i n)))
+      (if (fx>= p0 n)
+        (values nil nil 0 p0)
+        (let* ((b0 (lim/lim-b-at s p0))
+               (neg? (fx= b0 45))
+               (p1 (if (or neg? (fx= b0 43)) (fx+ p0 1) p0)))
+          (bind (iv p2 ic) (parse-digs s p1 n 0 0)
+            (let ((dot? (and (fx< p2 n) (fx= (lim/lim-b-at s p2) 46))))
+              (bind (fv p3 fc fnz?)
+                (if dot? (parse-frac s (fx+ p2 1) n 0 1000 0 nil) (values 0 p2 0 nil))
+                (if (or (and dot? (fx= fc 0)) (and (fx= ic 0) (fx= fc 0)))
+                  (values nil nil 0 p0)
+                  (let* ((milli (fx+ (fx* iv 10000) fv))
+                         (u-pct? (and (fx< p3 n) (fx= (lim/lim-b-at s p3) 37)))
+                         (u-px? (and (not u-pct?) (ci-kw-at? s p3 n "px")))
+                         (u-em? (and (not u-pct?) (not u-px?) (ci-kw-at? s p3 n "em")))
+                         (u-rem? (and (not u-pct?) (not u-px?) (not u-em?) (ci-kw-at? s p3 n "rem")))
+                         (p4 (cond (u-pct? (fx+ p3 1))
+                                   (u-px? (fx+ p3 2))
+                                   (u-em? (fx+ p3 2))
+                                   (u-rem? (fx+ p3 3))
+                                   (t p3)))
+                         (nz? (or fnz? (fx> iv 0)))
+                         (unit-ok? (and (or u-pct? u-px? u-em? u-rem? (not nz?))
+                                        (at-tok-delim? s p4 n))))
+                    (cond
+                      ((or (not unit-ok?) (and nonneg? neg? nz?)) (values nil nil 0 p0))
+                      (u-pct? (values t t (if neg? (fx- 0 milli) milli) p4))
+                      (t
+                       (let* ((mag (if (or u-em? u-rem?)
+                                     (lim/lim-fxd (fx+ (fx* milli 256) 5000) 10000)
+                                     (lim/lim-fxd (fx+ (fx* milli 16) 5000) 10000)))
+                              (sv (sclamp (if neg? (fx- 0 mag) mag))))
+                         (values t nil sv p4)))))))))))))
+
+  ;; Resolve a parsed raw <length-percentage> against reference dimension `ref-q4`.
+  (def- resolve-lp ((pct? bool) (raw i64) (ref-q4 i64)) -> i64
+    (if (not pct?) (sclamp raw)
+      (let* ((neg? (fx< raw 0))
+             (mag (mul-div-pos (cu/imax 0 ref-q4) (cu/iabs raw) 1000000)))
+        (sclamp (if neg? (fx- 0 mag) mag)))))
+
+  ;; Parse CSS <length-percentage> at s[i..n) into Q4 units against ref-q4; returns (values ok? val-q4 next-i).
+  (def- parse-len-pct ((s str) (i i64) (n i64) (ref-q4 i64)) -> (values bool i64 i64)
+    (bind (ok pct? raw p1) (parse-lp-raw s i n nil)
+      (if ok (values t (resolve-lp pct? raw ref-q4) p1) (values nil 0 i))))
+
+  ;; Parse one <position> token: kind 0=end, -1=bad, 1=left, 2=right, 3=top, 4=bottom, 5=center, 6=lp.
+  (def- parse-pos-item ((s str) (i i64) (n i64)) -> (values i64 bool i64 i64)
+    (let ((p (shp-ws s i n)))
+      (cond ((or (fx>= p n) (fx= (lim/lim-b-at s p) 41)) (values 0 nil 0 p))
+            ((ci-kw-at? s p n "left") (values 1 nil 0 (fx+ p 4)))
+            ((ci-kw-at? s p n "right") (values 2 nil 0 (fx+ p 5)))
+            ((ci-kw-at? s p n "top") (values 3 nil 0 (fx+ p 3)))
+            ((ci-kw-at? s p n "bottom") (values 4 nil 0 (fx+ p 6)))
+            ((ci-kw-at? s p n "center") (values 5 nil 0 (fx+ p 6)))
+            (t (bind (ok pct? raw p1) (parse-lp-raw s p n nil)
+                 (if ok (values 6 pct? raw p1) (values -1 nil 0 p)))))))
+
+  ;; Evaluate one horizontal or vertical position token against axis size `ref`.
+  (def- eval-axis-tok ((k i64) (pct? bool) (raw i64) (ref i64)) -> i64
+    (cond ((or (fx= k 1) (fx= k 3)) 0)
+          ((or (fx= k 2) (fx= k 4)) ref)
+          ((fx= k 5) (fxshr ref 1))
+          (t (resolve-lp pct? raw ref))))
+
+  ;; Evaluate an edge-keyword + length-percentage offset pair along axis `ref`.
+  (def- eval-edge-off ((k i64) (pct? bool) (raw i64) (ref i64)) -> i64
+    (let ((off (resolve-lp pct? raw ref)))
+      (if (or (fx= k 2) (fx= k 4)) (sclamp (fx- ref off)) off)))
+
+  ;; Axis predicate helpers for CSS <position> grammar.
+  (def- h-edge? ((k i64)) -> bool (or (fx= k 1) (fx= k 2)))
+  (def- v-edge? ((k i64)) -> bool (or (fx= k 3) (fx= k 4)))
+  (def- h-ok? ((k i64)) -> bool (or (fx= k 1) (fx= k 2) (fx= k 5) (fx= k 6)))
+  (def- v-ok? ((k i64)) -> bool (or (fx= k 3) (fx= k 4) (fx= k 5) (fx= k 6)))
+
+  ;; CSS Values 4 section 7.5: <position> allows 1, 2 or 4 values; the 3-value form is <bg-position>.
+  (def- resolve-pos-4 ((k0 i64) (k1 i64) (q1 bool) (r1 i64) (k2 i64) (k3 i64) (q3 bool) (r3 i64)
+                      (rw i64) (rh i64) (pend i64)) -> (values bool i64 i64 i64)
+    (cond ((and (h-edge? k0) (fx= k1 6) (v-edge? k2) (fx= k3 6))
+           (values t (eval-edge-off k0 q1 r1 rw) (eval-edge-off k2 q3 r3 rh) pend))
+          ((and (v-edge? k0) (fx= k1 6) (h-edge? k2) (fx= k3 6))
+           (values t (eval-edge-off k2 q3 r3 rw) (eval-edge-off k0 q1 r1 rh) pend))
+          (t (values nil 0 0 pend))))
+
+  ;; Parse optional `at <position>`: one, two, or four values, never empty.
+  (def- parse-at-pos ((s str) (i i64) (n i64) (rw i64) (rh i64)) -> (values bool i64 i64 i64)
+    (let ((p (shp-ws s i n)))
+      (if (not (ci-kw-at? s p n "at"))
+        (values t (fxshr rw 1) (fxshr rh 1) p)
+        (bind (k0 q0 r0 p1) (parse-pos-item s (fx+ p 2) n)
+          (if (fx<= k0 0) (values nil 0 0 p1)
+            (bind (k1 q1 r1 p2) (parse-pos-item s p1 n)
+              (cond
+                ((fx< k1 0) (values nil 0 0 p2))
+                ((fx= k1 0)
+                 (if (v-edge? k0)
+                   (values t (fxshr rw 1) (eval-axis-tok k0 nil 0 rh) p2)
+                   (values t (eval-axis-tok k0 q0 r0 rw) (fxshr rh 1) p2)))
+                (t
+                 (bind (k2 _q2 _r2 p3) (parse-pos-item s p2 n)
+                   (cond
+                     ((fx< k2 0) (values nil 0 0 p3))
+                     ((fx= k2 0)
+                      (cond ((and (h-ok? k0) (v-ok? k1))
+                             (values t (eval-axis-tok k0 q0 r0 rw) (eval-axis-tok k1 q1 r1 rh) p3))
+                            ((and (or (v-edge? k0) (fx= k0 5)) (or (h-edge? k1) (fx= k1 5)))
+                             (values t (eval-axis-tok k1 nil 0 rw) (eval-axis-tok k0 nil 0 rh) p3))
+                            (t (values nil 0 0 p3))))
+                     (t
+                      (bind (k3 q3 r3 p4) (parse-pos-item s p3 n)
+                        (resolve-pos-4 k0 k1 q1 r1 k2 k3 q3 r3 rw rh p4)))))))))))))
+
+  ;; Parse one <shape-radius> token: kind 0=absent, 1=closest, 2=farthest, 3=len, -1=invalid.
+  (def- parse-radius-tok ((s str) (i i64) (n i64) (ref-q4 i64)) -> (values i64 i64 i64)
+    (let ((p (shp-ws s i n)))
+      (cond
+        ((fx>= p n) (values 0 0 p))
+        ((ci-kw-at? s p n "closest-side") (values 1 0 (fx+ p 12)))
+        ((ci-kw-at? s p n "farthest-side") (values 2 0 (fx+ p 13)))
+        ((or (ci-kw-at? s p n "at") (fx= (lim/lim-b-at s p) 41)) (values 0 0 p))
+        (t
+         (bind (ok pct? raw p1) (parse-lp-raw s p n t)
+           (if ok (values 3 (resolve-lp pct? raw ref-q4) p1) (values -1 0 p)))))))
+
+  ;; Resolve a circle radius token against center (cx, cy) and reference box (ref-w, ref-h).
+  (def- resolve-circle-r ((rk i64) (rv i64) (cx i64) (cy i64) (ref-w i64) (ref-h i64)) -> i64
+    (let ((dx0 (cu/iabs cx)) (dx1 (cu/iabs (fx- ref-w cx)))
+          (dy0 (cu/iabs cy)) (dy1 (cu/iabs (fx- ref-h cy))))
+      (cond ((fx= rk 3) rv)
+            ((fx= rk 2) (sclamp (cu/imax (cu/imax dx0 dx1) (cu/imax dy0 dy1))))
+            (t (sclamp (cu/imin (cu/imin dx0 dx1) (cu/imin dy0 dy1)))))))
+
+  ;; Resolve one ellipse axis radius token against center coordinate c and reference axis size ref.
+  (def- resolve-axis-r ((rk i64) (rv i64) (c i64) (ref i64)) -> i64
+    (let ((d0 (cu/iabs c)) (d1 (cu/iabs (fx- ref c))))
+      (cond ((fx= rk 3) rv)
+            ((fx= rk 2) (sclamp (cu/imax d0 d1)))
+            (t (sclamp (cu/imin d0 d1))))))
+
+  ;; Parse `circle( [<radius>] [at <pos>] )` body starting after `circle(`.
+  (def- parse-circle-body ((s str) (i i64) (n i64) (ref-w i64) (ref-h i64) (margin i64) (allow-box? bool)) -> CssShape
+    (let* ((rw (cu/imax 0 (sclamp ref-w))) (rh (cu/imax 0 (sclamp ref-h)))
+           (rref (isqrt-u60 (fxshr (fx+ (fx* rw rw) (fx* rh rh)) 1))))
+      (bind (rk rv p1) (parse-radius-tok s i n rref)
+        (if (fx< rk 0) (mk-shape-none)
+          (bind (okp cx cy p2) (parse-at-pos s p1 n rw rh)
+            (if (or (not okp) (not (check-shape-tail? s p2 n allow-box?))) (mk-shape-none)
+              (let ((r (resolve-circle-r (if (fx= rk 0) 1 rk) rv cx cy rw rh)))
+                (make-cssshape 1 (sclamp cx) (sclamp cy) (cu/imax 0 (sclamp r)) 0
+                               0 0 0 0 0 0 0 0 (cu/imax 0 (sclamp margin)) (empty-iv) 0 0))))))))
+
+  ;; Parse `ellipse( [<rx> <ry>] [at <pos>] )` body starting after `ellipse(`.
+  (def- parse-ellipse-body ((s str) (i i64) (n i64) (ref-w i64) (ref-h i64) (margin i64) (allow-box? bool)) -> CssShape
+    (let ((rw (cu/imax 0 (sclamp ref-w))) (rh (cu/imax 0 (sclamp ref-h))))
+      (bind (rkx rvx p1) (parse-radius-tok s i n rw)
+        (if (fx< rkx 0) (mk-shape-none)
+          (bind (rky rvy p2) (if (fx= rkx 0) (values 0 0 p1) (parse-radius-tok s p1 n rh))
+            (if (or (fx< rky 0) (and (fx> rkx 0) (fx= rky 0))) (mk-shape-none)
+              (bind (okp cx cy p3) (parse-at-pos s p2 n rw rh)
+                (if (or (not okp) (not (check-shape-tail? s p3 n allow-box?))) (mk-shape-none)
+                  (let ((rx (resolve-axis-r (if (fx= rkx 0) 1 rkx) rvx cx rw))
+                        (ry (resolve-axis-r (if (fx= rky 0) 1 rky) rvy cy rh)))
+                    (make-cssshape 2 (sclamp cx) (sclamp cy) (cu/imax 0 (sclamp rx)) (cu/imax 0 (sclamp ry))
+                                   0 0 0 0 0 0 0 0 (cu/imax 0 (sclamp margin)) (empty-iv) 0 0))))))))))
+
+  ;; Internal 8-radius bundle for horizontal and vertical inset() corner radii.
+  (struct InsetRadii (htl i64) (htr i64) (hbr i64) (hbl i64) (vtl i64) (vtr i64) (vbr i64) (vbl i64))
+
+  ;; Parse 1..4 raw <length-percentage> values into CSS shorthand slots + 4-bit pct mask (bits 0..3).
+  (def- parse-1to4-raw ((s str) (i i64) (n i64) (nonneg? bool)) -> (values i64 i64 i64 i64 i64 i64 i64)
+    (bind (ok0 q0 v0 p0) (parse-lp-raw s i n nonneg?)
+      (if (not ok0) (values 0 0 0 0 0 0 i)
+        (let ((b0 (if q0 1 0)))
+          (bind (ok1 q1 v1 p1) (parse-lp-raw s p0 n nonneg?)
+            (if (not ok1)
+              (values 1 (if q0 15 0) v0 v0 v0 v0 p0)
+              (let ((b1 (if q1 1 0)))
+                (bind (ok2 q2 v2 p2) (parse-lp-raw s p1 n nonneg?)
+                  (if (not ok2)
+                    (values 2 (fx+ b0 (fx+ (fxshl b1 1) (fx+ (fxshl b0 2) (fxshl b1 3)))) v0 v1 v0 v1 p1)
+                    (let ((b2 (if q2 1 0)))
+                      (bind (ok3 q3 v3 p3) (parse-lp-raw s p2 n nonneg?)
+                        (if (not ok3)
+                          (values 3 (fx+ b0 (fx+ (fxshl b1 1) (fx+ (fxshl b2 2) (fxshl b1 3)))) v0 v1 v2 v1 p2)
+                          (let ((b3 (if q3 1 0)))
+                            (values 4 (fx+ b0 (fx+ (fxshl b1 1) (fx+ (fxshl b2 2) (fxshl b3 3)))) v0 v1 v2 v3 p3))))))))))))))
+
+  ;; Resolve one slot `bit` of a raw 4-tuple against `ref-q4`.
+  (def- resolve-mask-lp ((pmask i64) (bit i64) (raw i64) (ref-q4 i64)) -> i64
+    (resolve-lp (not (fx= (fxand pmask (fxshl 1 bit)) 0)) raw ref-q4))
+
+  ;; CSS Backgrounds 3 Section 5.1: either zero axis makes the entire corner square.
+  (def- rounded-axis ((a i64) (other i64)) -> i64
+    (if (fx> other 0) (cu/imax 0 a) 0))
+
+  ;; Q4 truncation during overlap scaling can turn an initially rounded corner square.
+  (def- scale-inset-corner ((rx i64) (ry i64) (f i64)) -> (values i64 i64)
+    (let ((x (mul-div-pos rx f 65536)) (y (mul-div-pos ry f 65536)))
+      (values (rounded-axis x y) (rounded-axis y x))))
+
+  ;; Square zero-axis corners before computing the overlap scale (CSS Backgrounds 3 Section 5.5).
+  (def- clamp-inset-radii ((w i64) (h i64) (r InsetRadii)) -> InsetRadii
+    (let* ((htl (insetradii-htl r)) (htr (insetradii-htr r)) (hbr (insetradii-hbr r)) (hbl (insetradii-hbl r))
+           (vtl (insetradii-vtl r)) (vtr (insetradii-vtr r)) (vbr (insetradii-vbr r)) (vbl (insetradii-vbl r))
+           (a (rounded-axis htl vtl)) (b (rounded-axis htr vtr))
+           (c (rounded-axis hbr vbr)) (d (rounded-axis hbl vbl))
+           (va (rounded-axis vtl htl)) (vb (rounded-axis vtr htr))
+           (vc (rounded-axis vbr hbr)) (vd (rounded-axis vbl hbl))
+           (s-top (fx+ a b)) (s-bot (fx+ d c)) (s-lft (fx+ va vd)) (s-rgt (fx+ vb vc))
+           (f0 65536)
+           (f1 (if (fx> s-top w) (cu/imin f0 (mul-div-pos w 65536 s-top)) f0))
+           (f2 (if (fx> s-bot w) (cu/imin f1 (mul-div-pos w 65536 s-bot)) f1))
+           (f3 (if (fx> s-lft h) (cu/imin f2 (mul-div-pos h 65536 s-lft)) f2))
+           (f4 (if (fx> s-rgt h) (cu/imin f3 (mul-div-pos h 65536 s-rgt)) f3)))
+      (if (fx>= f4 65536) (make-insetradii a b c d va vb vc vd)
+        (bind (a1 va1) (scale-inset-corner a va f4)
+          (bind (b1 vb1) (scale-inset-corner b vb f4)
+            (bind (c1 vc1) (scale-inset-corner c vc f4)
+              (bind (d1 vd1) (scale-inset-corner d vd f4)
+                (make-insetradii a1 b1 c1 d1 va1 vb1 vc1 vd1))))))))
+
+  ;; Parse optional `round <h-radii> [/ <v-radii>]` clause for `inset(...)`.
+  (def- parse-inset-round ((s str) (i i64) (n i64) (rw i64) (rh i64)) -> (values bool InsetRadii i64)
+    (let ((p0 (shp-ws s i n))
+          (z (make-insetradii 0 0 0 0 0 0 0 0)))
+      (if (not (ci-kw-at? s p0 n "round"))
+        (values t z p0)
+        (bind (hc hm hv0 hv1 hv2 hv3 p1) (parse-1to4-raw s (fx+ p0 5) n t)
+          (if (fx= hc 0) (values nil z p1)
+            (let* ((htl (resolve-mask-lp hm 0 hv0 rw)) (htr (resolve-mask-lp hm 1 hv1 rw))
+                   (hbr (resolve-mask-lp hm 2 hv2 rw)) (hbl (resolve-mask-lp hm 3 hv3 rw))
+                   (p2 (shp-ws s p1 n))
+                   (slash? (and (fx< p2 n) (fx= (lim/lim-b-at s p2) 47))))
+              (if (not slash?)
+                (values t (make-insetradii htl htr hbr hbl
+                            (resolve-mask-lp hm 0 hv0 rh) (resolve-mask-lp hm 1 hv1 rh)
+                            (resolve-mask-lp hm 2 hv2 rh) (resolve-mask-lp hm 3 hv3 rh)) p2)
+                (bind (vc vm vv0 vv1 vv2 vv3 p3) (parse-1to4-raw s (fx+ p2 1) n t)
+                  (if (fx= vc 0) (values nil z p3)
+                    (values t (make-insetradii htl htr hbr hbl
+                                (resolve-mask-lp vm 0 vv0 rh) (resolve-mask-lp vm 1 vv1 rh)
+                                (resolve-mask-lp vm 2 vv2 rh) (resolve-mask-lp vm 3 vv3 rh)) p3))))))))))
+
+  ;; Parse `inset( <t> [<r> [<b> [<l>]]] [round <h> [/ <v>]] )` resolving side percentages after assignment.
+  (def- parse-inset-body ((s str) (i i64) (n i64) (ref-w i64) (ref-h i64) (margin i64) (allow-box? bool)) -> CssShape
+    (let ((rw (cu/imax 0 (sclamp ref-w))) (rh (cu/imax 0 (sclamp ref-h))))
+      (bind (cnt pm vt vr vb vl p1) (parse-1to4-raw s i n nil)
+        (if (fx= cnt 0) (mk-shape-none)
+          (let ((it (resolve-mask-lp pm 0 vt rh)) (ir (resolve-mask-lp pm 1 vr rw))
+                (ib (resolve-mask-lp pm 2 vb rh)) (il (resolve-mask-lp pm 3 vl rw)))
+            (bind (rok rads p2) (parse-inset-round s p1 n rw rh)
+              (if (or (not rok) (not (check-shape-tail? s p2 n allow-box?))) (mk-shape-none)
+                (let* ((iw (cu/imax 0 (fx- rw (fx+ il ir))))
+                       (ih (cu/imax 0 (fx- rh (fx+ it ib))))
+                       (cr (clamp-inset-radii iw ih rads)))
+                  (make-cssshape 3 (sclamp it) (sclamp ir) (sclamp ib) (sclamp il)
+                                 (insetradii-htl cr) (insetradii-htr cr) (insetradii-hbr cr) (insetradii-hbl cr)
+                                 (insetradii-vtl cr) (insetradii-vtr cr) (insetradii-vbr cr) (insetradii-vbl cr)
+                                 (cu/imax 0 (sclamp margin)) (empty-iv) 0 0)))))))))
+
+  ;; Tail-recursively parse strictly comma-separated polygon (x, y) pairs; rejects >256 vertices or bad commas.
+  (def- parse-poly-verts ((s str) (i i64) (n i64) (rw i64) (rh i64) (v !i64-vec) (cnt i64))
+    -> (values bool i64-vec i64 i64)
+    (let ((p (shp-ws s i n)))
+      (if (fx>= cnt 256)
+        (values nil v cnt p)
+        (bind (okx vx p1) (parse-len-pct s p n rw)
+          (if (not okx) (values nil v cnt p)
+            (bind (oky vy p2) (parse-len-pct s p1 n rh)
+              (if (not oky) (values nil v cnt p)
+                (let* ((o (fxshl cnt 1))
+                       ((v1 !i64-vec) (lim/lim-iv-s! (lim/lim-iv-s! v o (sclamp vx)) (fx+ o 1) (sclamp vy)))
+                       (ncnt (fx+ cnt 1))
+                       (p3 (shp-ws s p2 n)))
+                  (cond ((and (fx< p3 n) (fx= (lim/lim-b-at s p3) 41))
+                         (values t v1 ncnt p3))
+                        ((and (fx< p3 n) (fx= (lim/lim-b-at s p3) 44))
+                         (parse-poly-verts s (fx+ p3 1) n rw rh v1 ncnt))
+                        (t (values nil v1 ncnt p3)))))))))))
+
+  ;; Parse `polygon( [nonzero|evenodd,] <x0> <y0>, ... )` requiring strict commas, <=256 vertices, and valid tail.
+  (def- parse-poly-body ((s str) (i i64) (n i64) (ref-w i64) (ref-h i64) (margin i64) (allow-box? bool)) -> CssShape
+    (let* ((rw (cu/imax 0 (sclamp ref-w))) (rh (cu/imax 0 (sclamp ref-h)))
+           (p0 (shp-ws s i n))
+           (fr-eo? (ci-kw-at? s p0 n "evenodd"))
+           (fr-nz? (and (not fr-eo?) (ci-kw-at? s p0 n "nonzero")))
+           (has-fr? (or fr-eo? fr-nz?))
+           (pf (if has-fr? (shp-ws s (fx+ p0 7) n) p0))
+           (fr-ok? (or (not has-fr?) (and (fx< pf n) (fx= (lim/lim-b-at s pf) 44))))
+           (p1 (if has-fr? (fx+ pf 1) p0)))
+      (if (not fr-ok?) (mk-shape-none)
+        (bind (ok vs cnt end-p) (parse-poly-verts s p1 n rw rh (i64-vec-make 512 0) 0)
+          (if (or (not ok) (fx< cnt 3) (not (check-shape-tail? s end-p n allow-box?))) (mk-shape-none)
+            (make-cssshape 4 0 0 0 0 0 0 0 0 0 0 0 0 (cu/imax 0 (sclamp margin)) vs cnt (if fr-eo? 1 0)))))))
+
+  ;; Parse CSS `shape-margin` length/percentage into non-negative clamped Q4 units; rejects trailing garbage.
+  (def parse-shape-margin ((s str) (ref-w-q4 i64)) -> i64
+    (let ((n (len s)))
+      (bind (ok pct? raw p) (parse-lp-raw s 0 n t)
+        (if (and ok (fx= (shp-ws s p n) n)) (resolve-lp pct? raw (sclamp ref-w-q4)) 0))))
+
+  ;; Return a copy of `shp` with its `shape-margin` updated to `max(0, margin-q4)`.
+  (def shape-with-margin ((shp CssShape) (margin-q4 i64)) -> CssShape
+    (make-cssshape (cssshape-kind shp) (sclamp (cssshape-p0 shp)) (sclamp (cssshape-p1 shp))
+                   (sclamp (cssshape-p2 shp)) (sclamp (cssshape-p3 shp))
+                   (cu/imax 0 (sclamp (cssshape-r-tl shp))) (cu/imax 0 (sclamp (cssshape-r-tr shp)))
+                   (cu/imax 0 (sclamp (cssshape-r-br shp))) (cu/imax 0 (sclamp (cssshape-r-bl shp)))
+                   (cu/imax 0 (sclamp (cssshape-rv-tl shp))) (cu/imax 0 (sclamp (cssshape-rv-tr shp)))
+                   (cu/imax 0 (sclamp (cssshape-rv-br shp))) (cu/imax 0 (sclamp (cssshape-rv-bl shp)))
+                   (cu/imax 0 (sclamp margin-q4)) (cssshape-verts shp) (cssshape-vcount shp)
+                   (cssshape-fill-rule shp)))
+
+  ;; Parse a basic shape against the supplied margin box, with at most one explicit margin-box token.
+  (def parse-shape-outside ((s str) (ref-w-q4 i64) (ref-h-q4 i64) (margin-q4 i64)) -> CssShape
+    (let* ((n (len s)) (start (shp-ws s 0 n))
+           (prefixed? (ci-kw-at? s start n "margin-box"))
+           (p (if prefixed? (shp-ws s (fx+ start 10) n) start))
+           (m (cu/imax 0 (sclamp margin-q4))) (suffix? (not prefixed?)))
+      (cond ((ci-at-go s p n "circle(" 0 7)
+             (parse-circle-body s (fx+ p 7) n ref-w-q4 ref-h-q4 m suffix?))
+            ((ci-at-go s p n "ellipse(" 0 8)
+             (parse-ellipse-body s (fx+ p 8) n ref-w-q4 ref-h-q4 m suffix?))
+            ((ci-at-go s p n "inset(" 0 6)
+             (parse-inset-body s (fx+ p 6) n ref-w-q4 ref-h-q4 m suffix?))
+            ((ci-at-go s p n "polygon(" 0 8)
+             (parse-poly-body s (fx+ p 8) n ref-w-q4 ref-h-q4 m suffix?))
+            (t (mk-shape-none)))))
+
+  ;; ---- CSS Shapes Level 1 Per-Scanline / Per-Band Exclusion ----
+
+  ;; Vertical distance from center coordinate c to closed interval [y0, y1] (0 when inside).
+  (def- dist-to-band ((c i64) (y0 i64) (y1 i64)) -> i64
+    (cond ((fx< c y0) (fx- y0 c)) ((fx> c y1) (fx- c y1)) (t 0)))
+
+  ;; Outward-rounded circle chord half-width ceil(sqrt(r^2 - dy^2)) for 0 <= dy < r <= 2^27.
+  (def- circle-half-w-ceil ((r i64) (dy i64)) -> i64
+    (if (or (fx<= r 0) (fx>= dy r)) 0
+      (isqrt-ceil-u60 (fx* (fx- r dy) (fx+ r dy)))))
+
+  ;; Real chord before final Q4 rounding. The factored radicand avoids near-tangent cancellation.
+  (def- conic-chord ((r f64) (d f64)) -> f64
+    (if (f64< d r) (f64sqrt (f64* (f64- r d) (f64+ r d))) 0.0))
+
+  ;; Bisect the derivative of the ellipse + disk chord sum. The bracket upper bound uses
+  ;; the largest ellipse chord at lo and largest disk chord at hi, not integer sample maxima.
+  (def- ellipse-m-search ((sx f64) (ry f64) (m f64) (dy f64) (lo f64) (hi f64) (steps i64)) -> f64
+    (let ((mid (f64* 0.5 (f64+ lo hi))))
+      (if (or (fx= steps 0) (f64= mid lo) (f64= mid hi))
+        (f64+ (f64* sx (conic-chord ry lo)) (conic-chord m (f64- dy hi)))
+        (let* ((d (f64- dy mid))
+               (a (f64* d (conic-chord ry mid)))
+               (b (f64* (f64* sx mid) (conic-chord m d))))
+          (if (f64> a b) (ellipse-m-search sx ry m dy mid hi (fx- steps 1))
+            (ellipse-m-search sx ry m dy lo mid (fx- steps 1)))))))
+
+  ;; Q4 half-width of the Euclidean ellipse + disk at vertical distance dy.
+  (def- ellipse-margin-half-w ((rx i64) (ry i64) (m i64) (dy i64)) -> i64
+    (cond ((fx= dy 0) (fx+ rx m))
+          ((fx>= dy (fx+ ry m)) 0)
+          ((fx= rx ry) (circle-half-w-ceil (fx+ rx m) dy))
+          ((fx<= rx 0) (circle-half-w-ceil m (cu/imax 0 (fx- dy ry))))
+          ((fx<= ry 0) (fx+ rx (circle-half-w-ceil m dy)))
+          ((fx<= m 0) (ceil-q4 (f64/ (f64* (f64 rx) (conic-chord (f64 ry) (f64 dy))) (f64 ry))))
+          (t (cu/imin (fx+ rx m) (ceil-q4 (ellipse-m-search (f64/ (f64 rx) (f64 ry)) (f64 ry) (f64 m)
+                 (f64 dy) (f64 (cu/imax 0 (fx- dy m))) (f64 (cu/imin ry dy)) 64))))))
+
+  ;; Clip the local span to the reference box and shift before saturating either world edge.
+  (def- finalize-span ((ref-x i64) (ref-w i64) (lx0 i64) (lx1 i64)) -> ShapeSpan
+    (let* ((x (coord-clamp ref-x))
+           (c0 (coord-clamp (fx+ x (cu/imax 0 lx0)))) (c1 (coord-clamp (fx+ x (cu/imin ref-w lx1)))))
+      (if (fx<= c1 c0) (make-shapespan nil x x) (make-shapespan t c0 c1))))
+
+  ;; Exclusion span of circle() or ellipse() across clipped local vertical band [ly0, ly1].
+  (def- span-conic ((shp CssShape) (ref-x i64) (ref-w i64) (ly0 i64) (ly1 i64)) -> ShapeSpan
+    (let* ((cx (sclamp (cssshape-p0 shp)))
+           (cy (sclamp (cssshape-p1 shp)))
+           (m (cu/imax 0 (sclamp (cssshape-margin shp))))
+           (circle? (fx= (cssshape-kind shp) 1))
+           (rx0 (cu/imax 0 (sclamp (cssshape-p2 shp))))
+           (ry0 (cu/imax 0 (sclamp (if circle? (cssshape-p2 shp) (cssshape-p3 shp)))))
+           (dy (dist-to-band cy ly0 ly1))
+           (tot-ry (fx+ ry0 m)))
+      (if (or (fx<= (fx+ rx0 m) 0) (fx>= dy tot-ry) (and (fx= m 0) (or (fx= rx0 0) (fx= ry0 0))))
+        (make-shapespan nil ref-x ref-x)
+        (let ((dx (ellipse-margin-half-w rx0 ry0 m dy)))
+          (if (fx<= dx 0) (make-shapespan nil ref-x ref-x)
+            (finalize-span ref-x ref-w (fx- cx dx) (fx+ cx dx)))))))
+
+  ;; Corner inset delta for one vertical edge over [ly0, ly1]. Squared pairs are (0, 0),
+  ;; so their margin arcs are centered on the original rectangle corners.
+  (def- inset-corner-dx ((y0 i64) (y1 i64) (ly0 i64) (ly1 i64) (m i64)
+                         (rxt i64) (ryt i64) (rxb i64) (ryb i64)) -> i64
+    (let* ((top-flat (fx+ y0 (fx+ ryt m)))
+           (bot-flat (fx- y1 (fx+ ryb m))))
+      (cond ((and (fx<= ly0 bot-flat) (fx>= ly1 top-flat)) 0)
+            ((fx<= ly1 top-flat)
+             (let ((eff-rx (fx+ rxt m)))
+               (if (or (fx= rxt 0) (fx= ryt 0)) (fx- m (circle-half-w-ceil m (fx- top-flat ly1)))
+                 (cu/imax 0 (fx- eff-rx (ellipse-margin-half-w rxt ryt m (fx- top-flat ly1)))))))
+            (t
+             (let ((eff-rx (fx+ rxb m)))
+               (if (or (fx= rxb 0) (fx= ryb 0)) (fx- m (circle-half-w-ceil m (fx- ly0 bot-flat)))
+                 (cu/imax 0 (fx- eff-rx (ellipse-margin-half-w rxb ryb m (fx- ly0 bot-flat))))))))))
+
+  ;; Exclusion span of inset(... [round ...]) expanded by shape-margin across clipped local band [ly0, ly1].
+  (def- span-inset ((shp CssShape) (ref-x i64) (ref-w i64) (ref-h i64) (ly0 i64) (ly1 i64)) -> ShapeSpan
+    (let* ((m (cu/imax 0 (sclamp (cssshape-margin shp))))
+           (it (sclamp (cssshape-p0 shp))) (ir (sclamp (cssshape-p1 shp)))
+           (ib (sclamp (cssshape-p2 shp))) (il (sclamp (cssshape-p3 shp)))
+           (hx (fx+ il ir)) (hy (fx+ it ib))
+           (ix0 (if (and (fx> hx ref-w) (fx> hx 0)) (mul-div-pos (cu/imax 0 il) ref-w hx) il))
+           (ix1 (if (and (fx> hx ref-w) (fx> hx 0)) ix0 (fx- ref-w ir)))
+           (iy0 (if (and (fx> hy ref-h) (fx> hy 0)) (mul-div-pos (cu/imax 0 it) ref-h hy) it))
+           (iy1 (if (and (fx> hy ref-h) (fx> hy 0)) iy0 (fx- ref-h ib)))
+           (x0 (fx- ix0 m)) (x1 (fx+ ix1 m))
+           (y0 (fx- iy0 m)) (y1 (fx+ iy1 m)))
+      (if (or (fx<= x1 x0) (fx<= y1 y0) (fx<= ly1 y0) (fx>= ly0 y1))
+        (make-shapespan nil ref-x ref-x)
+        (let* ((iw (cu/imax 0 (fx- ix1 ix0))) (ih (cu/imax 0 (fx- iy1 iy0)))
+               (cr (clamp-inset-radii iw ih
+                     (make-insetradii
+                       (cu/imax 0 (sclamp (cssshape-r-tl shp))) (cu/imax 0 (sclamp (cssshape-r-tr shp)))
+                       (cu/imax 0 (sclamp (cssshape-r-br shp))) (cu/imax 0 (sclamp (cssshape-r-bl shp)))
+                       (cu/imax 0 (sclamp (cssshape-rv-tl shp))) (cu/imax 0 (sclamp (cssshape-rv-tr shp)))
+                       (cu/imax 0 (sclamp (cssshape-rv-br shp))) (cu/imax 0 (sclamp (cssshape-rv-bl shp))))))
+               (dl (inset-corner-dx y0 y1 ly0 ly1 m
+                     (insetradii-htl cr) (insetradii-vtl cr) (insetradii-hbl cr) (insetradii-vbl cr)))
+               (dr (inset-corner-dx y0 y1 ly0 ly1 m
+                     (insetradii-htr cr) (insetradii-vtr cr) (insetradii-hbr cr) (insetradii-vbr cr))))
+          (finalize-span ref-x ref-w (fx+ x0 dl) (fx- x1 dr))))))
+
+  ;; For each open slab between vertex Y values, coincident crossings have identical X and slope.
+  ;; Swapping order at a proper intersection does not cancel either crossing. Summing identical
+  ;; lines by winding/parity leaves precisely the edges incident to filled intervals, including
+  ;; interior edges (which are also in the fill). Horizontal boundaries cannot widen a projection
+  ;; beyond their endpoints, including after Euclidean dilation.
+  (struct Crossing (x i64) (r i64) (dy i64) (dx i64) (wind i64))
+
+  ;; Compare exact rational X and slope without division or subtracting two signed products.
+  (def- cross-cmp ((a Crossing) (b Crossing)) -> i64
+    (let* ((dx (fx- (crossing-x a) (crossing-x b))) (da (crossing-dy a)) (db (crossing-dy b))
+           (dr (fx- (fx* (crossing-r a) db) (fx* (crossing-r b) da))))
+      (cond ((not (fx= dx 0)) dx) ((not (fx= dr 0)) dr)
+            (t (let ((m (fx* (crossing-dx a) db)) (n (fx* (crossing-dx b) da)))
+                 (cond ((fx< m n) -1) ((fx> m n) 1) (t 0)))))))
+
+  ;; Stable sort key for grouping collinear crossings.
+  (def- cross-le? ((a Crossing) (b Crossing)) -> bool (fx<= (cross-cmp a b) 0))
+
+  ;; Read each edge once, gathering crossings just below y and locating the next slab boundary.
+  (def- collect-cross ((vs i64-vec) (vc i64) (i i64) (y i64) (next i64)
+                        (ax i64) (ay i64) (cs (list Crossing)) (k i64)) -> (values (list Crossing) i64 i64)
+    (if (fx>= i vc) (values cs k next)
+      (let* ((j (fxshl i 1)) (bx (sclamp (lim/lim-iv-r vs j))) (by (sclamp (lim/lim-iv-r vs (fx+ j 1))))
+             (ny (if (fx> by y) (cu/imin by next) next))
+             (down? (fx< ay by)) (y0 (cu/imin ay by)) (y1 (cu/imax ay by)))
+        (if (and (fx<= y0 y) (fx< y y1))
+          (let* ((a (if down? ax bx)) (dx (if down? (fx- bx ax) (fx- ax bx))) (dy (fx- y1 y0))
+                 (num (fx* dx (fx- y y0))) (q (div-floor num dy))
+                 (c (make-crossing (fx+ a q) (fx- num (fx* q dy)) dy dx (if down? 1 -1))))
+            (collect-cross vs vc (fx+ i 1) y ny bx by (cons c cs) (fx+ k 1)))
+          (collect-cross vs vc (fx+ i 1) y ny bx by cs k)))))
+
+  ;; Extremum of one parallel offset segment after clipping to the actual translated Y endpoints.
+  (def- offset-x ((ax f64) (bx f64) (ay f64) (by f64) (ox f64) (oy f64)
+                   (ly0 f64) (ly1 f64) (right? bool)) -> f64
+    (let* ((d (f64- by ay)) (l (f64- (f64- ly0 ay) oy)) (h (f64- (f64- ly1 ay) oy)))
+      (if (or (f64< h 0.0) (f64> l d))
+        (if right? -1073741824.0 1073741824.0)
+        (let* ((rising? (not (f64< bx ax)))
+               (u (f64/ (if (eq rising? right?) (if (f64< h d) h d) (if (f64> l 0.0) l 0.0)) d)))
+          (f64+ (f64+ ax (f64* u (f64- bx ax))) ox)))))
+
+  ;; Fold a radius-m disk chord centered on one slab endpoint into the projected span.
+  (def- fold-cap ((sp ShapeSpan) (x f64) (y i64) (lo i64) (hi i64) (m i64)) -> ShapeSpan
+    (let ((d (dist-to-band y lo hi)))
+      (if (fx>= d m) sp
+        (let ((r (conic-chord (f64 m) (f64 d))))
+          (extend-span sp (floor-q4 (f64- x r)) (ceil-q4 (f64+ x r)))))))
+
+  ;; Fold the cross-section of a segment capsule. Keep the side offset in normal form
+  ;; and use relative Y coordinates to avoid subtracting rounded translated endpoints.
+  (def- project-cross ((c Crossing) (y i64) (next i64) (lo i64) (hi i64) (m i64) (sp ShapeSpan)) -> ShapeSpan
+    (let* ((dx (crossing-dx c))
+           (dy (crossing-dy c))
+           (q (crossing-x c))
+           (r (crossing-r c))
+           (num (fx+ r (fx* dx (fx- next y))))
+           (a0 q)
+           (a1 (fx+ q (if (fx= r 0) 0 1)))
+           (b0 (fx+ q (div-floor num dy)))
+           (b1 (fx+ q (div-ceil num dy))))
+      (if (fx= m 0)
+        (extend-span sp (cu/imin a0 b0) (cu/imax a1 b1))
+        (let* ((ax (f64+ (f64 q) (f64/ (f64 r) (f64 dy))))
+               (bx (f64+ (f64 q) (f64/ (f64 num) (f64 dy))))
+               (d (f64 (fx- next y)))
+               (s (f64/ (f64 dx) (f64 dy)))
+               (norm (f64/ (f64 m) (f64sqrt (f64+ 1.0 (f64* s s)))))
+               (oy (f64* s norm))
+               (l (f64 lo))
+               (h (f64 hi))
+               (xl (offset-x ax bx (f64 y) (f64+ (f64 y) d) (f64- 0.0 norm) oy l h nil))
+               (xr (offset-x ax bx (f64 y) (f64+ (f64 y) d) norm (f64- 0.0 oy) l h t))
+               ;; Both capsule sides and caps stay inside the segment bbox expanded by m.
+               (cap (fold-cap (fold-cap sp ax y lo hi m) bx next lo hi m))
+               (l? (f64< xl 1073741824.0))
+               (r? (f64> xr -1073741824.0))
+               (a (if (and l? (or (not r?) (f64< xl xr))) xl xr))
+               (b (if (and r? (or (not l?) (f64> xr xl))) xr xl)))
+          (if (or l? r?)
+            (extend-span cap (cu/imax (fx- (cu/imin a0 b0) m) (floor-q4 a))
+              (cu/imin (fx+ (cu/imax a1 b1) m) (ceil-q4 b)))
+            cap)))))
+
+  ;; Project a group only if its signed winding sum or evenodd crossing count survives cancellation.
+  (def- project-group ((c Crossing) (sum i64) (fr i64) (y i64) (next i64)
+                       (lo i64) (hi i64) (m i64) (sp ShapeSpan)) -> ShapeSpan
+    (if (if (fx= fr 1) (fx= (fxand sum 1) 0) (fx= sum 0)) sp (project-cross c y next lo hi m sp)))
+
+  ;; Group exact ties in order, then project only edges bounding nonempty fill.
+  (def- project-slab ((cs (list Crossing)) (c Crossing) (sum i64) (fr i64)
+                      (y i64) (next i64) (lo i64) (hi i64) (m i64) (sp ShapeSpan)) -> ShapeSpan
+    (if (null cs) (project-group c sum fr y next lo hi m sp)
+      (let ((a (car cs)))
+        (if (fx= (cross-cmp a c) 0)
+          (project-slab (cdr cs) c (fx+ sum (crossing-wind a)) fr y next lo hi m sp)
+          (project-slab (cdr cs) a (crossing-wind a) fr y next lo hi m (project-group c sum fr y next lo hi m sp))))))
+
+  ;; Prepay vertex reads, then reserve sort and projection work using the actual crossing count.
+  ;; Natural merge sort takes at most ceil(log2(k)) merge passes; the factor covers run setup,
+  ;; comparisons, copying, grouping and projection. Unaffordable slabs are never run or trusted.
+  (def- polygon-slabs ((vs i64-vec) (vc i64) (fr i64) (y i64) (end i64)
+                        (lo i64) (hi i64) (m i64) (sp ShapeSpan) (work i64)) -> (values (? ShapeSpan) i64)
+    (cond ((fx>= y end) (values sp work))
+          ((fx<= work vc) (values nil 0))
+          (t (let* ((j (fxshl (fx- vc 1) 1)) (ax (sclamp (lim/lim-iv-r vs j)))
+                    (ay (sclamp (lim/lim-iv-r vs (fx+ j 1)))) (spent (fx+ vc 1)))
+               (bind (cs k next) (collect-cross vs vc 0 y end ax ay nil 0)
+                 (let ((cost (if (fx= k 0) 0 (fx* k (fx+ 6 (fx* 4 (cu/ilog2-i64 (fx- (fxshl k 1) 1) 0)))))))
+                   (cond ((fx< (fx- work spent) cost) (values nil 0))
+                         ((null cs) (polygon-slabs vs vc fr next end lo hi m sp (fx- work spent)))
+                         (t (let* ((sorted (bwire/sort-list cs cross-le?)) (c (car sorted))
+                                   (out (project-slab (cdr sorted) c (crossing-wind c) fr y next lo hi m sp)))
+                              (polygon-slabs vs vc fr next end lo hi m out (fx- (fx- work spent) cost)))))))))))
+
+  ;; Clamp all manual polygons before indexing. Clip slab work to the band's margin-expanded Y range.
+  (def- span-polygon ((shp CssShape) (ly0 i64) (ly1 i64) (work i64)) -> (values (? ShapeSpan) i64)
+    (let* ((vs (cssshape-verts shp)) (vc (cssshape-vcount shp)) (m (cu/imax 0 (sclamp (cssshape-margin shp))))
+           (sp (make-shapespan nil 0 0)))
+      (if (or (fx< vc 3) (fx> vc (MAX-SHAPE-VERTICES)) (fx> vc (fxshr (i64-vec-len vs) 1)))
+        (values sp work)
+        (polygon-slabs vs vc (cssshape-fill-rule shp) (fx- ly0 m) (fx+ ly1 m) ly0 ly1 m sp work))))
+
+  ;; Fold extrema, retaining single-X contributions until final horizontal clipping.
+  (def- extend-span ((sp ShapeSpan) (x0 i64) (x1 i64)) -> ShapeSpan
+    (if (shapespan-hit sp) (make-shapespan t (cu/imin x0 (shapespan-x0 sp)) (cu/imax x1 (shapespan-x1 sp)))
+      (make-shapespan t x0 x1)))
+
+  ;; Meter geometry before execution, after clipping the line to the supplied margin box.
+  (def- exclusion-budgeted ((shp CssShape) (rx i64) (ry i64) (w i64) (h i64)
+                             (y i64) (lh i64) (work i64)) -> (values (? ShapeSpan) i64)
+    (if (fx<= work 0) (values nil 0)
+      (let* ((k (cssshape-kind shp)) (max-span (fx- (COORD-MAX) (COORD-MIN)))
+             (rw (cu/clampi w 0 max-span)) (rh (cu/clampi h 0 max-span))
+             (dy (fx- (coord-clamp y) (coord-clamp ry)))
+             (lo (cu/imax 0 dy)) (hi (cu/imin rh (fx+ dy (cu/imax 1 (coord-clamp lh)))))
+             (n (fx- work 1)) (miss (make-shapespan nil rx rx))
+             (cost (cond ((fx= k 1) 2)
+                         ((fx= k 2) (if (fx> (cssshape-margin shp) 0) 132 2))
+                         (t (if (fx> (cssshape-margin shp) 0) 264 6)))))
+        (cond ((or (fx<= rw 0) (fx<= hi lo) (fx< k 1) (fx> k 4)) (values miss n))
+              ((fx= k 4)
+               (bind (sp left) (span-polygon shp lo hi n)
+                 (cond ((null sp) (values nil left))
+                       ((shapespan-hit sp) (values (finalize-span rx rw (shapespan-x0 sp) (shapespan-x1 sp)) left))
+                       (t (values miss left)))))
+              ((fx< n cost) (values nil 0))
+              ((fx= k 3) (values (span-inset shp rx rw rh lo hi) (fx- n cost)))
+              (t (values (span-conic shp rx rw lo hi) (fx- n cost)))))))
+
+  ;; A standalone probe gets a fresh budget. If exhausted, use the full margin-box width.
+  (def shape-exclusion-span ((shp CssShape) (ref-x i64) (ref-y i64) (ref-w i64) (ref-h i64)
+                             (y i64) (h i64)) -> ShapeSpan
+    (bind (sp _left) (exclusion-budgeted shp ref-x ref-y ref-w ref-h y h (SINGLE-FIT-WORK-BUDGET))
+      (if (null sp)
+        (let ((w (cu/clampi ref-w 0 (fx- (COORD-MAX) (COORD-MIN))))) (finalize-span ref-x w 0 w))
+        sp)))
+
+  ;; ---- Float Clearance & Margin Enclosure ----
+
+  ;; Compute minimum Y >= cur-y clearing all relevant active floats for `clear-mode` (CSS2.1 Section 9.5.2).
+  (def float-clear-y ((ctx FloatCtx) (clear-mode i64) (cur-y i64)) -> i64
+    (ensures (fx>= result (coord-clamp cur-y)))
+    (let ((cy (coord-clamp cur-y))
+          (clr (resolve-clear-mode clear-mode (floatctx-dir ctx))))
+      (cond ((fx= clr 1) (if (floatctx-has-left ctx) (cu/imax cy (floatctx-max-left-bottom ctx)) cy))
+            ((fx= clr 2) (if (floatctx-has-right ctx) (cu/imax cy (floatctx-max-right-bottom ctx)) cy))
+            ((fx= clr 3)
+             (let ((y1 (if (floatctx-has-left ctx) (cu/imax cy (floatctx-max-left-bottom ctx)) cy)))
+               (if (floatctx-has-right ctx) (cu/imax y1 (floatctx-max-right-bottom ctx)) y1)))
+            (t cy))))
+
+  ;; Compute CSS2.1 Section 9.5.2 signed clearance distinguishing collapsed `hyp-y` from `uncollapsed-y`.
+  ;; Clearance is negative when `hyp-y < clear-y < uncollapsed-y`.
+  (def float-compute-clearance-signed ((ctx FloatCtx) (clear-mode i64) (hyp-y i64) (uncollapsed-y i64)) -> ClearResult
+    (let* ((hy (coord-clamp hyp-y))
+           (uy (coord-clamp uncollapsed-y))
+           (target-y (float-clear-y ctx clear-mode hy)))
+      (if (fx> target-y hy)
+        (make-clearresult target-y (fx- target-y uy) t)
+        (make-clearresult hy 0 nil))))
+
+  ;; Compute CSS2.1 Section 9.5.2 clearance amount given hypothetical border top (cur-y + margin-top).
+  (def float-compute-clearance ((ctx FloatCtx) (clear-mode i64) (cur-y i64) (margin-top i64)) -> ClearResult
+    (let ((hy (qadd cur-y margin-top)))
+      (float-compute-clearance-signed ctx clear-mode hy hy)))
+
+  ;; Return the deepest margin-box bottom across all floats in `ctx` (or cb-top if none exist).
+  (def float-max-bottom ((ctx FloatCtx)) -> i64
+    (let* ((b0 (floatctx-cb-top ctx))
+           (b1 (if (floatctx-has-left ctx) (cu/imax b0 (floatctx-max-left-bottom ctx)) b0)))
+      (if (floatctx-has-right ctx) (cu/imax b1 (floatctx-max-right-bottom ctx)) b1)))
+
+  ;; CSS2.1 Section 8.3.1 margin collapse between two vertical margins (floats never collapse).
+  (def- collapse-two-margins ((a i64) (b i64)) -> i64
+    (let ((ca (coord-clamp a)) (cb (coord-clamp b)))
+      (cond ((and (fx>= ca 0) (fx>= cb 0)) (cu/imax ca cb))
+            ((and (fx< ca 0) (fx< cb 0)) (cu/imin ca cb))
+            (t (qadd ca cb)))))
+
+  ;; Compute effective parent-child top margin: floats never collapse with parent (CSS2.1 Section 8.3.1).
+  (def float-margin-collapse-top ((parent-mt i64) (child-mt i64) (child-is-float? bool)) -> i64
+    (if child-is-float? (qadd parent-mt child-mt) (collapse-two-margins parent-mt child-mt)))
+
+  ;; Compute vertical margin gap between adjacent siblings: floats never collapse margins with siblings.
+  (def float-sibling-gap ((prev-mb i64) (next-mt i64) (prev-is-float? bool) (next-is-float? bool)) -> i64
+    (if (or prev-is-float? next-is-float?) (qadd prev-mb next-mt) (collapse-two-margins prev-mb next-mt)))
+
+  ;; Compute container height enclosing descendant floats when `establishes-bfc?` (e.g., flow-root).
+  (def flow-root-enclose-height ((ctx FloatCtx) (normal-bottom i64) (content-top i64) (establishes-bfc? bool)) -> i64
+    (ensures (fx>= result 0))
+    (let* ((nb (coord-clamp normal-bottom))
+           (ct (coord-clamp content-top))
+           (eff-bot (if (and establishes-bfc? (floatctx-has-float ctx))
+                      (cu/imax nb (float-max-bottom ctx)) nb)))
+      (cu/imax 0 (qsub eff-bot ct))))
+
+  ;; ---- Float Band Queries (Margin Box & Shape-Aware with Work Accounting) ----
+
+  ;; True when float item f has positive margin-box width/height and vertically overlaps [y0, y1).
+  (def- item-overlaps-y? ((f FloatItem) (y0 i64) (y1 i64)) -> bool
+    (and (fx< y0 y1) (fx> (floatitem-mx1 f) (floatitem-mx0 f))
+         (fx> (floatitem-my1 f) (floatitem-my0 f))
+         (fx< (floatitem-my0 f) y1)
+         (fx> (floatitem-my1 f) y0)))
+
+  ;; Track the effective side edge and earliest overlapping bottom for rectangular clearance.
+  (struct SideBand (edge i64) (bottom i64) (active bool) (shaped bool) (work i64))
+
+  ;; A left edge moves right; a right edge moves left.
+  (def- inward ((left? bool) (a i64) (b i64)) -> i64 (if left? (cu/imax a b) (cu/imin a b)))
+
+  ;; Only shaped scans debit this budget. Even disjoint/empty visits cost one unit, and an
+  ;; incomplete side is discarded, never mistaken for an open band at the current Y.
+  (def- scan-side ((ls (list FloatItem)) (y0 i64) (y1 i64) (left? bool) (shape? bool)
+                    (edge i64) (bottom i64) (active? bool) (shaped? bool) (work i64)) -> SideBand
+    (cond ((null ls) (make-sideband edge bottom active? shaped? work))
+          ((and shape? (fx<= work 0)) (make-sideband edge bottom active? shaped? -1))
+          (t
+           (let* ((f (car ls)) (tail (cdr ls)) (shp (floatitem-shape f)) (n (if shape? (fx- work 1) work)))
+             (if (not (item-overlaps-y? f y0 y1))
+               (scan-side tail y0 y1 left? shape? edge bottom active? shaped? n)
+               (let* ((mb (cu/imin bottom (floatitem-my1 f)))
+                      (mx0 (floatitem-mx0 f)) (mx1 (floatitem-mx1 f)))
+                 (if (or (not shape?) (null shp) (fx= (cssshape-kind shp) 0))
+                   (scan-side tail y0 y1 left? shape? (inward left? edge (if left? mx1 mx0)) mb t shaped? n)
+                   (bind (sp rest) (exclusion-budgeted shp mx0 (floatitem-my0 f) (fx- mx1 mx0)
+                                      (fx- (floatitem-my1 f) (floatitem-my0 f)) y0 (fx- y1 y0) n)
+                     (cond ((null sp) (make-sideband edge mb active? t -1))
+                           ((not (shapespan-hit sp)) (scan-side tail y0 y1 left? shape? edge mb active? t rest))
+                           (t (let ((x (if left? (shapespan-x1 sp) (shapespan-x0 sp))))
+                                (scan-side tail y0 y1 left? shape? (inward left? edge x) mb t t rest))))))))))))
+
+  ;; Rectangular sweeps fit under their own bound: each failed band retires one of at most
+  ;; 1024 tracked rectangles or the one summarized fallback barrier. Never scan shapes in that phase.
+  (def- query-band-raw ((ctx FloatCtx) (y0 i64) (h i64) (shape? bool) (work i64))
+    -> (values i64 i64 bool bool i64 bool i64)
+    (let* ((y1 (fx+ y0 h)) (cbl (floatctx-cb-x ctx)) (cbr (qadd cbl (floatctx-cb-w ctx)))
+           (end (fx+ (COORD-MAX) 1)) (fb (floatctx-fallback-bottom ctx)) (ft (floatctx-fallback-top ctx))
+           (n (if shape? (fx- work 1) work)))
+      (cond ((fx< n 0) (values cbl cbr nil nil end nil -1))
+            ((fx>= y0 (float-max-bottom ctx)) (values cbl cbr nil nil end nil n))
+            ((and (fx< ft fb) (fx< ft y1) (fx> fb y0))
+             (values cbr cbl t t fb nil n))
+            (t
+             (let* ((l (scan-side (floatctx-lefts ctx) y0 y1 t shape? cbl end nil nil n))
+                    (nl (sideband-work l)))
+               (if (fx< nl 0) (values cbl cbr nil nil end nil -1)
+                 (let ((r (scan-side (floatctx-rights ctx) y0 y1 nil shape? cbr end nil nil nl)))
+                   (values (sideband-edge l) (sideband-edge r) (sideband-active l) (sideband-active r)
+                     (cu/imin (sideband-bottom l) (sideband-bottom r)) (or (sideband-shaped l) (sideband-shaped r))
+                     (sideband-work r)))))))))
+
+  ;; Clamp crossed edges to a zero-width band. Activity is separate from width.
+  (def- band-from-edges ((le i64) (re i64) (la bool) (ra bool)) -> LineBand
+    (let ((r (cu/imax le re))) (make-lineband le r (qsub r le) la ra)))
+
+  ;; Margin-box band, without paying for shapes.
+  (def float-margin-band ((ctx FloatCtx) (y i64) (h i64)) -> LineBand
+    (bind (le re la ra _min-b _sh _n) (query-band-raw ctx (coord-clamp y) (cu/imax 1 (coord-clamp h)) nil 0)
+      (band-from-edges le re la ra)))
+
+  ;; Shape-aware band. Exhaustion returns the conservative rectangular band at the same Y.
+  (def float-line-band ((ctx FloatCtx) (y i64) (h i64)) -> LineBand
+    (bind (le re la ra _min-b _sh n)
+      (query-band-raw ctx (coord-clamp y) (cu/imax 1 (coord-clamp h)) t (SINGLE-FIT-WORK-BUDGET))
+      (if (fx< n 0) (float-margin-band ctx y h) (band-from-edges le re la ra))))
+
+  ;; Do not skip any Q4 candidate while a shape can change the current band. With only active
+  ;; rectangles, existing obstructions cannot narrow less until one ends. On exhaustion,
+  ;; restart at the same Y in rectangular mode; the first rectangular fit is a safe bound.
+  (def- find-fit-loop ((ctx FloatCtx) (y i64) (w i64) (h i64) (y0 i64) (rect? bool) (work i64)) -> (values FitResult i64)
+    (bind (le re la ra min-b shaped? next) (query-band-raw ctx y h (not rect?) work)
+      (if (fx< next 0) (find-fit-loop ctx y w h y0 t 0)
+        (let ((band (band-from-edges le re la ra)))
+          (if (or (fx<= w (lineband-avail-w band)) (not (or la ra)))
+            (values (make-fitresult y band (fx> y y0) rect?) next)
+            (find-fit-loop ctx (if shaped? (fx+ y 1) min-b) w h y0 rect? next))))))
+
+  ;; Inject a shaped-work limit for compositional callers; return unused units with the fit.
+  (def float-find-fit-y-budgeted ((ctx FloatCtx) (y0 i64) (w i64) (h i64) (work i64)) -> (values FitResult i64)
+    (let ((y (coord-clamp y0)))
+      (find-fit-loop ctx y (cu/imax 0 (coord-clamp w)) (cu/imax 1 (coord-clamp h)) y nil
+        (cu/clampi work 0 (SINGLE-FIT-WORK-BUDGET)))))
+
+  ;; Standalone search uses the standard shaped-work limit.
+  (def float-find-fit-y ((ctx FloatCtx) (y0 i64) (w i64) (h i64)) -> FitResult
+    (bind (res _rem) (float-find-fit-y-budgeted ctx y0 w h (SINGLE-FIT-WORK-BUDGET)) res))
+
+  ;; ---- CSS2.1 Section 9.5.1 Rules 1-9 Float Placement ----
+
+  ;; True when a float of physical side (1=left, 2=right) and effective width `eff-mw` fits at band (le, re, la, ra).
+  (def- float-fits-at? ((side i64) (eff-mw i64) (cbl i64) (cbr i64)
+                        (le i64) (re i64) (la bool) (ra bool)) -> bool
+    (if (fx= side 1)
+      (let ((cand-r (fx+ le eff-mw)))
+        (cond ((and (not la) (not ra)) t)
+              ((and ra (fx> cand-r re)) nil)
+              ((and la (fx> cand-r cbr)) nil)
+              (t t)))
+      (let ((cand-l (fx- re eff-mw)))
+        (cond ((and (not ra) (not la)) t)
+              ((and la (fx< cand-l le)) nil)
+              ((and ra (fx< cand-l cbl)) nil)
+              (t t)))))
+
+  ;; Tail-recursively find the highest y >= y-start where a float satisfies CSS2.1 Section 9.5.1 Rules 1-9.
+  (def- place-float-loop ((ctx FloatCtx) (side i64) (eff-mw i64) (probe-h i64)
+                          (y i64) (steps i64)) -> (values i64 i64 i64)
+    (let* ((cbl (floatctx-cb-x ctx)) (cbr (qadd cbl (floatctx-cb-w ctx))))
+      (bind (le re la ra min-b _sh _work) (query-band-raw ctx y probe-h nil 0)
+        (if (or (float-fits-at? side eff-mw cbl cbr le re la ra) (fx<= steps 0))
+          (if (fx= side 1)
+            (values le (coord-clamp (fx+ le eff-mw)) y)
+            (values (coord-clamp (fx- re eff-mw)) re y))
+          (place-float-loop ctx side eff-mw probe-h (cu/imax (qadd y 1) min-b) (fx- steps 1))))))
+
+  ;; Anchor border boxes on their float side. Clamp endpoints only after signed terms cancel.
+  (def- build-float-item ((id i64) (side i64) (mx0 i64) (my0 i64) (mx1 i64) (my1 i64)
+                          (bw i64) (bh i64) (mt i64) (mr i64) (ml i64) (shape (? CssShape))) -> FloatItem
+    (let* ((bx0 (if (fx= side 2) (fx- (fx- mx1 mr) bw) (fx+ mx0 ml)))
+           (bx1 (if (fx= side 2) (fx- mx1 mr) (fx+ bx0 bw)))
+           (by0 (fx+ my0 mt)))
+      (make-floatitem id side mx0 my0 mx1 my1 (coord-clamp bx0) (coord-clamp by0)
+        (coord-clamp bx1) (coord-clamp (fx+ by0 bh)) shape)))
+
+  ;; Keep accepted boxes individually; collapse budget fallback boxes into one full-width vertical barrier.
+  (def- record-float ((ctx FloatCtx) (it FloatItem) (tracked? bool)) -> FloatCtx
+    (let* ((left? (fx= (floatitem-side it) 1))
+           (top (floatitem-my0 it)) (bottom (floatitem-my1 it))
+           (ls (if (and tracked? left?) (cons it (floatctx-lefts ctx)) (floatctx-lefts ctx)))
+           (rs (if (and tracked? (not left?)) (cons it (floatctx-rights ctx)) (floatctx-rights ctx)))
+           (lb (floatctx-max-left-bottom ctx)) (rb (floatctx-max-right-bottom ctx))
+           (blocks? (and (not tracked?) (fx> bottom top) (fx> (floatitem-mx1 it) (floatitem-mx0 it))))
+           (ft (floatctx-fallback-top ctx)) (fb (floatctx-fallback-bottom ctx)))
+      (make-floatctx (floatctx-cb-x ctx) (floatctx-cb-top ctx) (floatctx-cb-w ctx) (floatctx-dir ctx)
+        (floatctx-max-floats ctx) ls rs (fx+ (floatctx-count ctx) (if tracked? 1 0))
+        (if tracked? (floatctx-dropped ctx) (fx+ (floatctx-dropped ctx) 1)) top t
+        (if left? (cu/imax lb bottom) lb) (if left? rb (cu/imax rb bottom))
+        (or left? (floatctx-has-left ctx)) (or (not left?) (floatctx-has-right ctx))
+        (if blocks? (cu/imin ft top) ft) (if blocks? (cu/imax fb bottom) fb))))
+
+  ;; Place a float box with optional CSS Shape per CSS2.1 Section 9.5.1 Rules 1-9 and Section 9.5.2 clearance.
+  (def float-place-shaped ((ctx FloatCtx) (id i64) (side-in i64) (line-top i64)
+                           (border-w i64) (border-h i64)
+                           (mt i64) (mr i64) (mb i64) (ml i64)
+                           (clear-mode i64) (shape (? CssShape))) -> FloatPlacement
+    (let* ((side (resolve-float-side side-in (floatctx-dir ctx)))
+           (bw (cu/imax 0 (coord-clamp border-w)))
+           (bh (cu/imax 0 (coord-clamp border-h)))
+           (cmt (coord-clamp mt)) (cmr (coord-clamp mr)) (cmb (coord-clamp mb)) (cml (coord-clamp ml))
+           (eff-mw (cu/imax 0 (fx+ cml (fx+ bw cmr))))
+           (eff-mh (cu/imax 0 (fx+ cmt (fx+ bh cmb))))
+           (y-r456 (cu/imax (floatctx-cb-top ctx)
+                            (cu/imax (coord-clamp line-top)
+                                     (if (floatctx-has-float ctx) (floatctx-last-top ctx) (floatctx-cb-top ctx)))))
+           (y-start (float-clear-y ctx clear-mode y-r456))
+           (l? (fx= side 1)))
+      (cond
+        ((fx= side 0)
+         (let ((it (make-floatitem id 0 (floatctx-cb-x ctx) y-start (floatctx-cb-x ctx) y-start
+                                   (floatctx-cb-x ctx) y-start (floatctx-cb-x ctx) y-start nil)))
+           (make-floatplacement ctx it nil)))
+        ((fx>= (floatctx-count ctx) (floatctx-max-floats ctx))
+         ;; Budget cap reached: stack below current max-bottom and update bounds so clear/flow-root track it.
+         (let* ((cbl (floatctx-cb-x ctx)) (cbr (qadd cbl (floatctx-cb-w ctx)))
+                (mx0 (if l? cbl (coord-clamp (fx- cbr eff-mw))))
+                (mx1 (if l? (coord-clamp (fx+ cbl eff-mw)) cbr))
+                (my0 (cu/imax y-start (float-max-bottom ctx)))
+                (my1 (coord-clamp (fx+ my0 eff-mh)))
+                (it (build-float-item id side mx0 my0 mx1 my1 bw bh cmt cmr cml nil)))
+           (make-floatplacement (record-float ctx it nil) it nil)))
+        (t
+         (bind (mx0 mx1 my0) (place-float-loop ctx side eff-mw (cu/imax 1 eff-mh) y-start (RECT-SEARCH-CAP))
+           (let ((it (build-float-item id side mx0 my0 mx1 (coord-clamp (fx+ my0 eff-mh)) bw bh cmt cmr cml shape)))
+             (make-floatplacement (record-float ctx it t) it t)))))))
+
+  ;; Place a standard rectangular float box (no shape-outside) per CSS2.1 Section 9.5.1 Rules 1-9.
+  (def float-place ((ctx FloatCtx) (id i64) (side i64) (line-top i64)
+                    (border-w i64) (border-h i64)
+                    (mt i64) (mr i64) (mb i64) (ml i64) (clear-mode i64)) -> FloatPlacement
+    (float-place-shaped ctx id side line-top border-w border-h mt mr mb ml clear-mode nil))
+
+  ;; ---- BFC Avoidance & Floated Table Shrink-to-Fit ----
+
+  ;; Tail-recursively find the highest y >= y-start where a BFC border box fits beside floats without overlap.
+  (def- place-bfc-loop ((ctx FloatCtx) (y i64) (y-start i64) (req-w i64) (min-w i64) (h i64)
+                        (ml i64) (mr i64) (auto-w? bool) (unfloated-w i64) (clearance i64) (steps i64)) -> BfcPlacement
+    (let* ((cbl (floatctx-cb-x ctx)) (cbr (fx+ cbl (floatctx-cb-w ctx)))
+           (left (fx+ cbl ml)) (right (fx- cbr mr)))
+      (bind (le re la ra min-b _sh _work) (query-band-raw ctx y (cu/imax 1 h) nil 0)
+        ;; Keep signed margin edges unbounded until they participate in used-width or placement arithmetic.
+        (let* ((al (if la (cu/imax left le) left)) (ar (if ra (cu/imin right re) right))
+               (aw (cu/imax 0 (coord-clamp (fx- ar al))))
+               (need-w (if auto-w? (cu/imax 0 min-w) (cu/imax 0 req-w))))
+          (if (or (and (fx>= aw need-w) (or (not (and la ra)) (fx<= al ar)))
+                  (not (or la ra)) (fx<= steps 0))
+            (let* ((pw (if auto-w?
+                         (if (and (fx> req-w 0) (fx< req-w aw)) (cu/imax need-w req-w)
+                           (cu/imax need-w aw))
+                         (cu/imax 0 req-w)))
+                   (px (coord-clamp (if (fx= (floatctx-dir ctx) 1) (fx- ar pw) al)))
+                   (target-w (if (fx> req-w 0) (cu/imin unfloated-w (cu/imax need-w req-w)) unfloated-w))
+                   (narrowed? (and auto-w? (or la ra) (fx< pw target-w))))
+              (make-bfcplacement px y pw h (fx> y y-start) narrowed? clearance))
+            (place-bfc-loop ctx min-b y-start req-w min-w h ml mr auto-w? unfloated-w clearance (fx- steps 1)))))))
+
+  ;; BFC placement with separate collapsed and uncollapsed border tops. Avoidance follows clearance.
+  (def place-bfc-beside-floats-signed ((ctx FloatCtx) (hyp-y i64) (uncollapsed-y i64) (req-w i64) (min-w i64)
+                                      (h i64) (mr i64) (ml i64) (clear-mode i64) (auto-w? bool)) -> BfcPlacement
+    (let* ((cmr (coord-clamp mr)) (cml (coord-clamp ml))
+           (clr (float-compute-clearance-signed ctx clear-mode hyp-y uncollapsed-y))
+           (y (clearresult-y clr))
+           (full-w (cu/imax 0 (coord-clamp (fx- (floatctx-cb-w ctx) (fx+ cml cmr))))))
+      (place-bfc-loop ctx y y (cu/imax 0 (coord-clamp req-w)) (cu/imax 0 (coord-clamp min-w))
+        (cu/imax 0 (coord-clamp h)) cml cmr auto-w? full-w (clearresult-clearance clr) (RECT-SEARCH-CAP))))
+
+  ;; Legacy BFC entry point assumes the hypothetical and uncollapsed border tops coincide.
+  (def place-bfc-beside-floats ((ctx FloatCtx) (y0 i64) (req-w i64) (min-w i64) (h i64)
+                                (mt i64) (mr i64) (_mb i64) (ml i64)
+                                (clear-mode i64) (auto-w? bool)) -> BfcPlacement
+    (let ((y (qadd y0 mt)))
+      (place-bfc-beside-floats-signed ctx y y req-w min-w h mr ml clear-mode auto-w?)))
+
+  ;; Place a floated <table> using CSS2.1 Section 10.3.5 / 17.5.2.2 shrink-to-fit sizing.
+  ;; Pass explicit-w < 0 for width:auto; tables never shrink below min-content-w.
+  (def place-floated-table ((ctx FloatCtx) (id i64) (side i64) (y0 i64)
+                            (min-content-w i64) (max-content-w i64) (explicit-w i64) (table-h i64)
+                            (mt i64) (mr i64) (mb i64) (ml i64) (clear-mode i64)) -> FloatPlacement
+    (let* ((minw (cu/imax 0 (coord-clamp min-content-w)))
+           (maxw (cu/imax minw (coord-clamp max-content-w)))
+           (avail (cu/imax 0 (coord-clamp (fx- (floatctx-cb-w ctx) (fx+ (coord-clamp ml) (coord-clamp mr))))))
+           (used-w (if (fx>= explicit-w 0)
+                     (cu/imax minw (coord-clamp explicit-w))
+                     (cu/imin (cu/imax minw avail) maxw))))
+      (float-place ctx id side y0 used-w table-h mt mr mb ml clear-mode)))
+
+  ;; ---- ::first-letter Drop-Cap Float & Sibling Line Wrapping ----
+
+  ;; Count the paragraph grid bands the cap intersects. A rejected cap never changes the float context.
+  (def place-first-letter-float ((ctx FloatCtx) (id i64) (side-in i64) (para-y i64)
+                                 (cap-w i64) (cap-h i64)
+                                 (mt i64) (mr i64) (mb i64) (ml i64) (line-h i64)) -> DropCapResult
+    (let* ((side (cond ((fx>= (floatctx-count ctx) (floatctx-max-floats ctx)) 0) ((fx= side-in 0) 3) (t side-in)))
+           (py (coord-clamp para-y)) (lh (cu/imax 1 (coord-clamp line-h)))
+           (pl (float-place ctx id side py cap-w cap-h mt mr mb ml 0))
+           (nctx (floatplacement-ctx pl)) (it (floatplacement-item pl))
+           (placed? (floatplacement-placed pl))
+           (b0 (float-line-band nctx py lh))
+           (my0 (floatitem-my0 it)) (my1 (floatitem-my1 it))
+           (blocks? (and placed? (item-overlaps-y? it py (fx+ (COORD-MAX) 1))))
+           (first (div-floor (fx- my0 py) lh))
+           (end (if blocks? (div-ceil (fx- my1 py) lh) 0)))
+      (make-dropcapresult nctx it placed? (if blocks? (fx- end first) 0)
+        (lineband-x-left b0) (lineband-avail-w b0) (coord-clamp (fx+ py (fx* end lh))))))
+
+  ;; Bound output per call without exhausting or resetting the paragraph's shared shaped budget.
+  (def- wrap-lines-loop ((ctx FloatCtx) (y i64) (lh i64) (cw i64) (rem i64)
+                         (steps i64) (work i64) (acc (list WrappedLine))) -> WrapBatch
+    (ensures (and (fx>= (wrapbatch-remaining result) 0) (fx<= (wrapbatch-remaining result) rem)
+                  (fx>= (wrapbatch-work-left result) 0) (fx<= (wrapbatch-work-left result) work)))
+    (if (or (fx<= rem 0) (fx<= steps 0) (fx> y (COORD-MAX)))
+      (make-wrapbatch (lim/lim-rv acc) y rem work)
+      (bind (fit nwork) (float-find-fit-y-budgeted ctx y cw lh work)
+        (let* ((ly (fitresult-y fit)) (b (fitresult-band fit)) (aw (lineband-avail-w b))
+               (take (cu/imin rem (cu/imax 1 (lim/lim-fxd aw cw))))
+               ;; A single over-wide glyph can overflow an otherwise unobstructed line.
+               (lw (fx* take cw))
+               (lx (if (fx= (floatctx-dir ctx) 1) (qsub (lineband-x-right b) lw) (lineband-x-left b))))
+          (wrap-lines-loop ctx (fx+ ly lh) lh cw (fx- rem take) (fx- steps 1) nwork
+            (cons (make-wrappedline lx ly lw lh take) acc))))))
+
+  ;; Start a batch for a paragraph. A nonzero remaining count explicitly requests continuation.
+  (def float-wrap-lines ((ctx FloatCtx) (start-y i64) (line-h i64) (char-w i64) (total-chars i64)) -> WrapBatch
+    (wrap-lines-loop ctx (coord-clamp start-y) (cu/imax 1 (coord-clamp line-h)) (cu/imax 1 (coord-clamp char-w))
+      (cu/imax 0 total-chars) (MAX-BATCH-LINES) (WRAP-WORK-BUDGET) nil))
+
+  ;; Resume with the same context and metrics. When next-y exceeds COORD-MAX, the unchanged remainder is terminal.
+  (def float-wrap-resume ((ctx FloatCtx) (line-h i64) (char-w i64) (prev WrapBatch)) -> WrapBatch
+    (wrap-lines-loop ctx (wrapbatch-next-y prev) (cu/imax 1 (coord-clamp line-h)) (cu/imax 1 (coord-clamp char-w))
+      (wrapbatch-remaining prev) (MAX-BATCH-LINES) (wrapbatch-work-left prev) nil)))

@@ -26,6 +26,7 @@
 ;;; Every build artifact goes to a private per-run sh/with-temp-dir directory, so concurrent runs never collide.
 ;;; Without `lean` the two Lean gates print `[SKIP]`; with `--require-lean` a missing `lean` fails closed instead.
 ;;; Run: ./build/alien-run --lib-dir lib tests/browser/run_browser_tests.aln [--require-lean]
+;;; Wave 12A only: ./build/alien-run --lib-dir lib tests/browser/run_browser_tests.aln -- --w12a-only
 
 (import sh :as sh)
 (import str :as s)
@@ -503,7 +504,7 @@
        "})();'"))
 
 ;; Build shell command for Gate 22: AlienBrowser V17 Diet Wave 7 (< 485 KiB gz9 BOTH gzip-9 & node-gz9, < 1.30M raw,
-;; 0/34 exact §12.3.3 banned cold modules parsed from Wasm name section + full non-custom section parity, 0 Wasm imports),
+;; 0/34 exact section 12.3.3 banned cold modules parsed from Wasm name section + full non-custom section parity, 0 Wasm imports),
 ;; authoritative PresentedFrame monotonic frame_id + dev-px scroll/click/hover/close-realm-ingress & host-only JS Canvas 2D E2E.
 (def- gate22-v17-live-e2e-cmd ((tmp str)) -> str
   (cat "./build/alien --target wasm32-web -O1 --wasm-compact --wasm-no-eh --wasm-no-tail-call --lib-dir lib --file examples/alien_browser/browser_wasm_web.aln --out-obj "
@@ -655,6 +656,19 @@
        "./build/alien --lib-dir lib -O1 --check-contracts --strict-types --file tests/browser/test_browser_w9d_sel.aln --bin " tmp "/tw9d_c && "
        (run-bin-zero (cat tmp "/tw9d_c") "--call main") " && printf '%s\\n' \"$out\" | grep -qF 'ALL_TESTS_PASSED'"))
 
+;; Pin the Wave 12A native exit and printed result, then check the pure library separately.
+(def- w12a-native-cmd ((tmp str)) -> str
+  (cat "for o in -O2 '-O1 --check-contracts'; do timeout 30s ./build/alien --lib-dir lib $o --strict-types --file tests/browser/layout/test_browser_w12a_float_bfc.aln --bin "
+       tmp "/tw12a && " (run-bin-zero (cat "timeout 10s " tmp "/tw12a") "--call main")
+       " && printf '%s\\n' \"$out\" | grep -qxF 'W12A_FLOAT_BFC_OK 20/20 groups passed' || exit 1; done && "
+       "timeout 30s ./build/alien --check-only --caps none --strict-types --lib-dir lib --file lib/browser/layout_mods/float_bfc.aln"))
+
+;; Run the compact Wasm32 suite with native tail calls disabled and a 60 KiB Node stack.
+(def- w12a-wasm-cmd ((tmp str)) -> str
+  (cat "timeout 30s ./build/alien --target wasm32-web -O1 --strict-types --wasm-strip --wasm-compact --wasm-no-eh --wasm-no-tail-call --wasm-max-pages 2048 --lib-dir lib "
+       "--file tests/browser/layout/test_browser_w12a_float_bfc.aln --out-obj " tmp "/w12a.wasm"
+       " && timeout 10s node --stack-size=60 -e 'const e=new WebAssembly.Instance(new WebAssembly.Module(require(\"fs\").readFileSync(process.argv[1])),{}).exports;const result=e.main();console.log(result);require(\"assert\").strictEqual(result,0)' " tmp "/w12a.wasm"))
+
 ;; Build the Wave 10 part of Gate 4: security/net, media, AML, HTML5 and shell-logic suites natively, canvas natively and in Wasm32.
 (def- w10-checks-cmd ((tmp str)) -> str
   (cat "./build/alien --lib-dir lib -O2 --strict-types --file tests/browser/test_browser_sec_net_w10.aln --bin " tmp "/tw10c && "
@@ -677,16 +691,18 @@
        tmp "/tw10l && " (run-bin-zero (cat tmp "/tw10l") "--call main") " && ./build/alien --lib-dir lib $o --strict-types --file tests/browser/test_browser_w10o_net_aml.aln --bin "
        tmp "/tw10o && " (run-bin-zero (cat tmp "/tw10o") "--call main") " && ./build/alien --lib-dir lib $o --strict-types --file tests/browser/css/test_browser_w10k_web.aln --bin "
        tmp "/tw10w && " (run-bin-zero (cat tmp "/tw10w") "--call main") " || exit 1; done && "
+       (w12a-native-cmd tmp) " && "
        "for o in -O2 '-O1 --check-contracts'; do ./build/alien --lib-dir lib $o --file tests/browser/test_browser_w10k_full.aln --bin "
        tmp "/tw10k && " (run-bin-zero (cat tmp "/tw10k") "--call main") " || exit 1; done && "
        "for o in -O2 '-O1 --check-contracts'; do ./build/alien --lib-dir lib --lib-dir bench/browser/render_quality $o --strict-types --file tests/browser/render/test_browser_w11a_render_bench.aln --bin "
        tmp "/tw11a && " (run-bin-zero (cat tmp "/tw11a") "--call main") " && printf '%s\\n' \"$out\" | grep -qF 'W11A_RENDER_BENCH_OK' || exit 1; done && "
        "out=$(./build/alien-run --lib-dir lib tests/browser/w10p/test_browser_w10p_aml_css.aln) && printf '%s\\n' \"$out\" && printf '%s\\n' \"$out\" | grep -qF 'W10P_AML_CSS_OK'"))
 
-;; Run the golden differential suites (AML; CSS layout, lists and counters; HTML5; CSS color, math, media, filters and URLs; HTML5/timer diet; CSS parser, cascade and pages; OS DRAIN_SLOT; Wave 10O wire, layout, canvas and audio pins) as compact Wasm32 on a 60 KiB Node stack.
+;; Run the golden differential suites, including Wave 12A, in compact Wasm32 on a 60 KiB Node stack.
 (def- w10-wasm-cmd ((tmp str)) -> str
   (cat "for t in w10a_aml w10h_wpt_size w10i_html5 w10j_color_sec html5/w10l_html5_diet css/w10k_web shell_logic w10k_full w10o_net_aml; do ./build/alien --target wasm32-web -O1 --wasm-strip --wasm-compact --wasm-no-eh --wasm-no-tail-call --wasm-max-pages 2048 --lib-dir lib --lib-dir examples/alien_browser --file $(dirname tests/browser/$t)/test_browser_${t##*/}.aln --out-obj " tmp "/${t##*/}.wasm"
-       " && node --stack-size=60 -e 'const e=new WebAssembly.Instance(new WebAssembly.Module(require(\"fs\").readFileSync(process.argv[1])),{}).exports;process.exit(Number(e.main()))' " tmp "/${t##*/}.wasm || exit 1; done"))
+       " && node --stack-size=60 -e 'const e=new WebAssembly.Instance(new WebAssembly.Module(require(\"fs\").readFileSync(process.argv[1])),{}).exports;process.exit(Number(e.main()))' " tmp "/${t##*/}.wasm || exit 1; done && "
+       (w12a-wasm-cmd tmp)))
 
 ;; Run all 23 V18 gates with build artifacts under the private temp dir tmp; returns (fails . skips).
 (def- run-gates ((tmp str) (require-lean bool)) -> (pair i64 i64) (!io !exec)
@@ -828,17 +844,28 @@
       (add-res r8 (add-res r9 (add-res r10 (add-res r11 (add-res r12 (add-res r13 (add-res r14 (add-res r15
         (add-res r16 (add-res r17 (add-res r18 (add-res r19 (add-res r20 (add-res r21 (add-res r22 (add-res r23 r24))))))))))))))))))))))))))
 
-;; Entry point: run every gate in an isolated temp dir (removed afterwards) and fail on any gate failure.
+;; Focused Wave 12A runner uses the same gate snippets as the full browser matrix.
+(def- run-w12a ((tmp str)) -> (pair i64 i64) (!io !exec)
+  (let* ((native (run-cmd "Wave 12A native and pure type check" (w12a-native-cmd tmp)))
+         (wasm (if (has-bin? "node")
+                 (run-cmd "Wave 12A compact Wasm32" (w12a-wasm-cmd tmp))
+                 (progn (print "[SKIP] Wave 12A compact Wasm32: node not found\n") (cons 0 1)))))
+    (add-res native wasm)))
+
+;; Report the selected suite with all artifacts isolated in a temporary directory.
 (def main () -> i64 (!io !fs !exec !try)
-  (let* ((require-lean (not (null (member "--require-lean" (cdr (sys-argv))))))
-         (res (sh/with-temp-dir "alien-browser-test" (lambda ((tmp str)) -> (pair i64 i64) (run-gates tmp require-lean))))
+  (let* ((args (cdr (sys-argv))) (focused? (not (null (member "--w12a-only" args))))
+         (require-lean (not (null (member "--require-lean" args))))
+         (label (if focused? "WAVE 12A GATES" "ALL 25 ALIENBROWSER GATES"))
+         (res (sh/with-temp-dir "alien-browser-test" (lambda ((tmp str)) -> (pair i64 i64)
+                 (if focused? (run-w12a tmp) (run-gates tmp require-lean)))))
          (fails (car res))
          (skips (cdr res)))
     (cond
       ((and (= fails 0) (= skips 0))
-       (progn (print "[OK] ALL 25 ALIENBROWSER GATES PASSED (0 failures)\n") 0))
+       (progn (print (cat "[OK] " label " PASSED (0 failures)\n")) 0))
       ((= fails 0)
-       (progn (print (cat "[OK] ALL 25 ALIENBROWSER GATES PASSED-WITH-SKIPS (0 failures, " (str skips) " skipped)\n")) 0))
-      (t (error (cat "FAIL: ALIENBROWSER GATES: " (str fails) " failure(s)"))))))
+       (progn (print (cat "[OK] " label " PASSED-WITH-SKIPS (0 failures, " (str skips) " skipped)\n")) 0))
+      (t (error (cat "FAIL: " label ": " (str fails) " failure(s)"))))))
 
 (main)
