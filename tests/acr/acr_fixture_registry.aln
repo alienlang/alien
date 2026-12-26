@@ -50,14 +50,17 @@
           "tests/acr/timers_mailboxes"
           "tests/acr/win64"))
 
-  ;; The .aln files of tests/acr/ that are not registered fixtures: this module, the helpers, the runners, the scheduler
-  ;; model and t_perf_acr_compile (run directly by make test-acr).
+  ;; The .aln files of tests/acr/ that are not registered fixtures: this module, the helpers, the program of t95,
+  ;; the runners, the scheduler model and t_perf_acr_compile (run directly by make test-acr).
   (def support-files () -> StrList
     (list "acr_actor_helpers"
           "acr_fixture_registry"
           "acr_https_helpers"
+          "acr_module_copy"
           "acr_net_helpers"
           "acr_pure_helpers"
+          "acr_raft_actors_program"
+          "acr_raft_checks"
           "acr_runner_helpers"
           "acr_test_helpers"
           "run-acr-a64-tests"
@@ -267,6 +270,7 @@
           "t_quic_fc_waiting_read"
           "t_w11e_raft_wal_membership"
           "t_w12c_raft_perf"
+          "t96_acr_raft_wal"
           "t_r98_acr_jtbl_restore"
           "t_w65_peer_signal"
           "t74_acr_ets_packed"
@@ -291,7 +295,8 @@
           "t08_reject_hook_first_class"
           "t73_acr_scale_500k_256w"
           "t64_acr_dwarf_caps"
-          "t_w13b_tree_shake"))
+          "t_w13b_tree_shake"
+          "t95_acr_raft_sim"))
 
   ;; Fixtures that only run-acr-a64-tests.aln runs. Listing one here states that it has no x86-64 run; a fixture that
   ;; merely drops out of the x64 lists fails the hygiene check, even when the AArch64 runner still runs it.

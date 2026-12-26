@@ -24,9 +24,12 @@
         (sample-refs (fx- n 1) id (cons id acc))
         (error "ACR reference is not positive and increasing")))))
 
+;; References each of the five allocators takes: enough for them to overlap on several cores.
+(def- ref-batch () -> i64 20000)
+
 ;; Report samples from an actor on the shared runtime.
 (def- ref-sampler ((reply (pid RefSample))) -> bool !actors
-  (send reply (Sample (sample-refs 128 0 nil)))
+  (send reply (Sample (sample-refs (ref-batch) 0 nil)))
   t)
 
 ;; Accumulate only unseen ids to check process-wide uniqueness.
@@ -38,8 +41,8 @@
 
 ;; Collect a fixed number of batches from concurrent allocators.
 (def- gather-ref-samples ((n i64) (seen (map i64 bool))) -> bool !actors
-  (if (fx= n 0) (assert-ok "all references observed" (fx= (len seen) 640))
-    (let ((ids (recv-match ((Sample ids) ids) ((:after 3000) (error "missing reference samples")))))
+  (if (fx= n 0) (assert-ok "all references observed" (fx= (len seen) (fx* 5 (ref-batch))))
+    (let ((ids (recv-match ((Sample ids) ids) ((:after 10000) (error "missing reference samples")))))
       (gather-ref-samples (fx- n 1) (add-ref-samples ids seen)))))
 
 ;; Check that native main and four green actors share a reference namespace.
@@ -49,7 +52,7 @@
     (spawn ref-sampler (list me))
     (spawn ref-sampler (list me))
     (spawn ref-sampler (list me))
-    (gather-ref-samples 4 (add-ref-samples (sample-refs 128 0 nil) (make-map)))))
+    (gather-ref-samples 4 (add-ref-samples (sample-refs (ref-batch) 0 nil) (make-map)))))
 
 ;; Return a required node state or fail on an invalid node id.
 (def- required-state ((cluster raft/RaftCluster) (id i64)) -> raft/RaftNodeState !actors

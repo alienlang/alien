@@ -745,6 +745,18 @@
           ((and (fx= (at r 0) 0) (s/contains out "[SKIP]")) (record-skip tly (s/trim out)))
           (t (record-fail tly name (short-diag out (at r 2)))))))))
 
+;; Run a script that builds its program with copies of library modules that export more names.
+(def- run-module-copy-case ((tly Tally) (name str) (runner (? str)) (alien (? str)) (compiler str))
+    -> Tally (!io !fs-ro !exec)
+  (if (or (not runner) (not alien) (not (sh/exec-p alien)))
+    (record-skip tly (cat name ": alien-run or build/alien not found"))
+    (let* ((r (sh/exec-timeout 600 nil
+                (list runner "-O2" "--compiler" compiler "--cli" alien "--lib-dir" "lib" "--lib-dir" "tests/acr"
+                  (fixture-src tly name) "--" alien compiler "lib") "")))
+      (if (and (fx= (at r 0) 0) (s/contains (at r 1) (cat "PASS " name)))
+        (record-pass tly name)
+        (record-fail tly name (short-diag (at r 1) (at r 2)))))))
+
 ;; Extract an integer value from a "KEY=<int>" line inside text, or return -1 if absent.
 (def- parse-kv-line ((lines StrList) (prefix str)) -> i64
   (cond
@@ -876,7 +888,8 @@
              (t6d (if run-meta-p (run-stage-dwarf-caps t6b alien-run acr-comp stock-cli) t6b))
              (t6s (if run-meta-p (run-stage-tree-shake t6d alien-run acr-comp stock-cli) t6d))
              (t6w (if run-meta-p (run-stage-node-wire t6s acr-comp stock-comp stock-cli work-dir) t6s))
-             (t6 (if run-meta-p (test-bench-cleanup t6w alien-run stock-comp stock-cli) t6w))
+             (t6r (if run-meta-p (run-module-copy-case t6w "t95_acr_raft_sim" alien-run stock-cli acr-comp) t6w))
+             (t6 (if run-meta-p (test-bench-cleanup t6r alien-run stock-comp stock-cli) t6r))
              (t7 (if run-core-p (run-stage-scale t6 work-dir scale-n (get opts "skip-scale")) t6)))
         (finish-suite t7 strict-p (get opts "strict-stages"))))))
 

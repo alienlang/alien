@@ -312,6 +312,39 @@
     (assert-ok "corr: stop" (raft/raft-cluster-stop c))
     t))
 
+;; Send n confirmations of request 1 to p, one each millisecond.
+(def- stale-replies ((p (pid (pair 'raft-write-ok i64))) (n i64)) -> bool !actors
+  (or (fx= n 0) (progn (send p (cons 'raft-write-ok 1)) (recv-match ((:after 1) nil)) (stale-replies p (fx- n 1)))))
+
+;; Confirmations of an older request arrive all the time while a request waits for its own answer.
+(def- test-stale-confirmations () -> bool !actors
+  (let* ((c (raft/raft-cluster-start 3)) ((me (pid (pair 'raft-write-ok i64))) (self)))
+    (assert-ok "stale: put k" (raft/raft-kv-put c "k" "v" 2000))
+    (assert-ok "stale: hold peer RPCs" (raft/raft-set-chaos c 1 0 0))
+    (spawn stale-replies (list me 400))
+    (assert-ok "stale: a write that reaches nobody is not confirmed by an older one" (not (raft/raft-kv-put c "k" "w" 200)))
+    (assert-ok "stale: release peer RPCs" (raft/raft-set-chaos c 0 0 0))
+    (assert-ok "stale: stop" (raft/raft-cluster-stop c))
+    t))
+
+;; A voter cannot join twice, nobody leaves who is not there, and the last one stays. The voters are the
+;; same after each.
+(def- test-refused-members () -> bool !actors
+  (let* ((c (raft/raft-cluster-start 3)) (l (raft/raft-await-leader c 5000)) (o (fxmod (fx+ l 1) 3)))
+    (assert-ok "members: put k" (raft/raft-kv-put c "k" "v" 2000))
+    (assert-ok "members: a voter joins again" (not (raft/raft-add-voter-on c l o 1000)))
+    (assert-ok "members: the leader joins again" (not (raft/raft-add-voter-on c l l 1000)))
+    (assert-ok "members: a stranger leaves" (not (raft/raft-remove-voter-on c l 7 1000)))
+    (assert-ok "members: the voters are the same" (fx= (len (raft/raft-node-voters c l)) 3))
+    (assert-ok "members: a real change still works" (raft/raft-remove-voter-on c l o 4000))
+    (assert-ok "members: it is gone" (fx= (len (raft/raft-node-voters c l)) 2))
+    (assert-ok "members: stop" (raft/raft-cluster-stop c))
+    (let* ((one (raft/raft-cluster-start 1)) (n (raft/raft-await-leader one 5000)))
+      (assert-ok "members: the last voter stays"
+        (and (not (raft/raft-remove-voter-on one n n 1000)) (fx= (len (raft/raft-node-voters one n)) 1)))
+      (assert-ok "members: stop the last one" (raft/raft-cluster-stop one)))
+    t))
+
 ;; Exercise a 3-node cluster: election, KV ops, failed CAS, quorum loss, and recovery.
 (def- test-three-node-cluster () -> bool !actors
   (let* ((c3 (raft/raft-cluster-start 3))
@@ -666,6 +699,8 @@
   (test-log-scaling)
   (test-single-node)
   (test-dead-router-fast-fail)
+  (test-stale-confirmations)
+  (test-refused-members)
   (test-stale-reply-correlation)
   (test-three-node-cluster)
   (test-five-node-chaos)

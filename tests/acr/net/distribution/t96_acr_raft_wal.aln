@@ -1,0 +1,551 @@
+;;; tests/acr/net/distribution/t96_acr_raft_wal.aln -- Crash recovery of the Raft log, at every byte and at every step of a snapshot
+;;; Writes one log through the store actor of lib/acr_raft_store.aln and keeps the state after each record. Then:
+;;;   1. The file is cut at every length. Recovery must give the state after the last whole record, and leave a file
+;;;      that ends there, to which the store can append.
+;;;   2. Three bits of every byte are flipped, one at a time. Recovery must refuse the file, or stop before a damaged
+;;;      last record. It must never return an altered or shortened history.
+;;;   3. A record is left out, repeated or moved. Records are chained, so what follows is refused or dropped.
+;;;   4. Saving a snapshot stops before, between and after its three files. Recovery must give the same history each
+;;;      time.
+;;;   5. A replica that wrote entries and a membership change alone is repaired by a new leader. Its voters go back, and
+;;;      every replica's files give the log it had in memory. A voter added later is known to every replica.
+;;;   6. An election writes the term and the vote of every replica to its files, also when nothing is written after it.
+;;;   7. Appends that overlap or leave gaps, truncations and snapshots in random order give what a table of the last
+;;;      entry for each index gives. Raft does not write such logs, but recovery accepts them.
+;;;   8. The disk is full, or a file cannot be written. The store says so, and no client gets a confirmation.
+;;;   9. Entries of every kind with texts of 0 to 2 bytes come back, written alone and three at a time.
+;;;  10. Cutting and copying a range of a log in memory, for every range of every small table.
+
+(import acr_raft :as raft)
+(import acr_raft_store :as rs)
+(import result)
+(import sh :as sh)
+(import acr_actor_helpers :only (sleep-ms))
+
+;; Recovered history in a form that `equal` compares: term, vote, voters and entries.
+(type Hist (tuple i64 (? i64) (list i64) (list str)))
+
+;; The log file and the state after each record, oldest first: end offset and history.
+(type Marks (list (pair i64 Hist)))
+
+;; Abort with label unless ok holds.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "t96_acr_raft_wal FAIL: " label))))
+
+;; One entry as text.
+(def- show ((e rs/WalEntry)) -> str
+  (cat (str (rs/walentry-term e)) "/" (str (rs/walentry-index e)) "/" (str (rs/walentry-tag e)) "/" (rs/walentry-key e) "/"
+    (rs/walentry-v1 e) "/" (rs/walentry-v2 e)))
+
+;; Text of every entry, behind the reversed ones in acc.
+(def- show-all ((es (list rs/WalEntry)) (acc (list str))) -> (list str)
+  (if (null es) (reverse acc) (show-all (cdr es) (cons (show (car es)) acc))))
+
+;; History in a recovered record.
+(def- hist-of ((r rs/RaftRecovered)) -> Hist
+  (vec (rs/raftrecovered-term r) (rs/raftrecovered-voted-for r) (rs/raftrecovered-voters r)
+    (show-all (rs/raftrecovered-entries r) nil)))
+
+;; Replace the file path by data.
+(def- put-file ((path str) (data str)) -> bool !fs
+  (let ((fd (fd-open path 86 420)))
+    (check "open a test file" (fx>= fd 0))
+    (check "write a test file" (fx= (fd-pwrite fd data 0) (len data)))
+    (fx= (fd-close fd) 0)))
+
+;; Recover dir, whose voters default to 0, 1 and 2.
+(def- recover ((dir str)) -> (Result rs/RaftRecovered str) (!fs !try)
+  (rs/raft-store-recover-dir dir (list 0 1 2)))
+
+;; Recover dir and require success.
+(def- recover-ok ((label str) (dir str)) -> rs/RaftRecovered (!fs !try)
+  (match (recover dir)
+    ((Ok r) r)
+    ((Err e) (error (cat "t96_acr_raft_wal FAIL: " label ": " e)))))
+
+;; Wait for the store's answer to the request just sent, which must be want.
+(def- answer ((label str) (want bool)) -> bool !actors
+  (recv-match
+    ((rs/StoreAck ok _) (check label (eq ok want)))
+    ((rs/StoreRecRes _) (check label want))
+    ((:after 20000) (error (cat "t96_acr_raft_wal FAIL: no answer: " label)))))
+
+;; ---------------------------------------------------------------------------
+;; The log and the state after each record
+;; ---------------------------------------------------------------------------
+
+;; Entry of term at index.
+(def- ent ((term i64) (index i64) (tag sym) (k str) (v str) (w str)) -> rs/WalEntry
+  (rs/make-walentry term index tag k v w))
+
+;; Records to write: vote, appends of one and of several entries, a truncation and what replaced the entries.
+(data Rec
+  (Meta (term i64) (vote (? i64)) (voters (list i64)))
+  (App (es (list rs/WalEntry)))
+  (Cut (keep i64)))
+
+;; The records in order.
+(def- script () -> (list Rec)
+  (list (Meta 1 nil (list 0 1 2))
+        (App (list (ent 1 1 'noop "" "" "")))
+        (Meta 2 1 (list 0 1 2))
+        (App (list (ent 2 2 'put "a" "1" "") (ent 2 3 'cas "a" "1" "2") (ent 2 4 'del "b" "" "")))
+        (App (list (ent 2 5 'cfg-add "3" "" "")))
+        (Meta 2 1 (list 0 1 2 3))
+        (Cut 3)
+        (Meta 4 nil (list 0 1 2))
+        (App (list (ent 4 4 'put "key with spaces" "" "") (ent 4 5 'put "" "v" "")))
+        (Cut 9)
+        (App (list (ent 4 6 'put "a" "last" "")))))
+
+;; Texts of the first n entries: indices start at 1 without gaps.
+(def- take ((xs (list str)) (n i64)) -> (list str)
+  (if (or (fx<= n 0) (null xs)) nil (cons (car xs) (take (cdr xs) (fx- n 1)))))
+
+;; History h after record r, by the rules of Raft rather than by the store's code.
+(def- after ((h Hist) (r Rec)) -> Hist
+  (match r
+    ((Meta term vote voters) (vec term vote voters (at h 3)))
+    ((App es) (vec (at h 0) (at h 1) (at h 2) (append (at h 3) (show-all es nil))))
+    ((Cut keep) (vec (at h 0) (at h 1) (at h 2) (take (at h 3) keep)))))
+
+;; Write records rs for node 0 below dir and return the marks, newest first.
+(def- write-all ((st (pid rs/RaftStoreMsg)) (wal str) (recs (list Rec)) (h Hist) (acc Marks)) -> Marks (!fs !actors !try)
+  (if (null recs) acc
+    (let ((h1 (after h (car recs))) (me (self)))
+      (match (car recs)
+        ((Meta term vote voters) (send st (rs/StoreSaveMeta 0 term vote voters (list 0 1 2) me)))
+        ((App es) (send st (rs/StoreAppend 0 es me)))
+        ((Cut keep) (send st (rs/StoreTruncate 0 keep me))))
+      (answer "write a record" t)
+      (write-all st wal (cdr recs) h1 (cons (cons (len (read-file wal)) h1) acc)))))
+
+;; Start a store below dir for node 0.
+(def- open-store ((dir str)) -> (pid rs/RaftStoreMsg) (!fs !actors !try)
+  (let ((st (rs/raft-store-actor-start dir)) (me (self)))
+    (send st (rs/StoreInitNode 0 (list 0 1 2) me))
+      (answer "open node 0" t)
+    st))
+
+;; Stop store st, which closes its files.
+(def- close-store ((st (pid rs/RaftStoreMsg))) -> bool !actors
+  (let ((me (self)))
+    (send st (rs/StoreShutdown me))
+      (answer "stop the store" t)))
+
+;; The newest mark that ends at or before offset c.
+(def- mark-at ((ms Marks) (c i64)) -> (pair i64 Hist)
+  (if (fx<= (car (car ms)) c) (car ms) (mark-at (cdr ms) c)))
+
+;; ---------------------------------------------------------------------------
+;; 1-3. Damage to the log file
+;; ---------------------------------------------------------------------------
+
+;; Cut the log at c, c+1, .. and check what comes back and what stays on disk.
+(def- all-cuts ((dir str) (w str) (ms Marks) (c i64)) -> i64 (!fs !try)
+  (if (fx> c (len w)) c
+    (let* ((path (cat dir "/wal.bin")) (_ (put-file path (sub w 0 c))) (at-c (cat "log cut at " (str c)))
+           (r (recover-ok at-c dir)) (m (mark-at ms c)) (whole (or (fx= c 0) (fx= c (car m)))))
+      (check (cat at-c ": history") (equal (hist-of r) (cdr m)))
+      (check (cat at-c ": torn tail reported") (eq (rs/raftrecovered-truncated-tail r) (not whole)))
+      (check (cat at-c ": torn tail removed") (equal (read-file path) (if (fx= c 0) "" (sub w 0 (if (fx< c 8) 8 (car m))))))
+      (all-cuts dir w ms (fx+ c 1)))))
+
+;; w with the bits of x flipped in byte i.
+(def- flip ((w str) (i i64) (x i64)) -> str
+  (cat (sub w 0 i) (bytes-byte (fxxor (byte w i) x)) (sub w (fx+ i 1) (len w))))
+
+;; True when dir is refused or gives history h with a torn tail.
+(def- refused-or ((dir str) (h Hist)) -> bool (!fs !try)
+  (match (recover dir)
+    ((Err _) t)
+    ((Ok r) (and (rs/raftrecovered-truncated-tail r) (equal (hist-of r) h)))))
+
+;; Flip bits x of byte i, i+1, .. Only damage to the last record, which starts at tail, may be taken for a torn write.
+(def- all-flips ((dir str) (w str) (before (pair i64 Hist)) (x i64) (i i64)) -> i64 (!fs !try)
+  (if (fx= i (len w)) i
+    (progn
+      (put-file (cat dir "/wal.bin") (flip w i x))
+      (check (cat "byte " (str i) " damaged by " (str x))
+        (if (fx< i (car before))
+          (match (recover dir) ((Err _) t) ((Ok _) nil))
+          (refused-or dir (cdr before))))
+      (all-flips dir w before x (fx+ i 1)))))
+
+;; Leave out, repeat and move the record between two neighbouring marks, for every record. ms is newest first.
+(def- all-moves ((dir str) (w str) (ms Marks) (end i64)) -> i64 (!fs !try)
+  (if (or (null ms) (null (cdr ms))) 0
+    (let* ((b (car (car ms))) (a (car (car (cdr ms)))) (h0 (cdr (car (cdr ms)))) (h1 (cdr (car ms)))
+           (path (cat dir "/wal.bin")) (rec (sub w a b)) (n (len w)))
+      (put-file path (cat (sub w 0 a) (sub w b n)))
+      (check "a missing record is not skipped"
+        (if (fx= b n) (equal (hist-of (recover-ok "the last record is missing" dir)) h0) (refused-or dir h0)))
+      (put-file path (cat (sub w 0 b) rec (sub w b n)))
+      (check "a repeated record is not applied twice" (refused-or dir h1))
+      (put-file path (cat (sub w 0 a) (sub w b end) rec (sub w end n)))
+      (check "a record in the wrong place is not applied" (or (fx= b end) (refused-or dir h0)))
+      (fx+ 1 (all-moves dir w (cdr ms) b)))))
+
+;; Reopen a log cut at c, append to it and require the old and the new record. ms is newest first.
+(def- append-after ((base str) (w str) (ms Marks) (c i64)) -> bool (!io !fs !actors !try)
+  (let* ((dir (cat base "/again" (str c))) (nd (rs/raft-store-node-dir dir 0)) (h (cdr (mark-at ms c)))
+         (n (len (at h 3))) (e (ent 9 (fx+ n 1) 'put "new" "x" "")) (me (self)))
+    (sys-mkdir dir)
+    (sys-mkdir nd)
+    (put-file (cat nd "/wal.bin") (sub w 0 c))
+    (let ((st (open-store dir)))
+      (send st (rs/StoreAppend 0 (list e) me))
+      (answer "append after a crash" t)
+      (close-store st))
+    (check (cat "history grows after a crash at " (str c))
+      (equal (hist-of (recover-ok "log appended after a crash" nd)) (after h (App (list e)))))))
+
+;; Reopen after a cut inside and behind every record.
+(def- append-after-all ((base str) (w str) (ms Marks) (rest Marks)) -> i64 (!io !fs !actors !try)
+  (if (null rest) 0
+    (let ((c (car (car rest))))
+      (append-after base w ms c)
+      (if (fx< (fx+ c 11) (len w)) (append-after base w ms (fx+ c 11)) t)
+      (fx+ 1 (append-after-all base w ms (cdr rest))))))
+
+;; Write the script once and damage the file in every way above.
+(def- test-log ((base str)) -> (tuple i64 i64 i64) (!io !fs !actors !try)
+  (let* ((dir (cat base "/log")) (wal (cat (rs/raft-store-node-dir dir 0) "/wal.bin")) (st (open-store dir))
+         (none (cons 0 (vec 0 nil (list 0 1 2) nil))) (start (cons 8 (cdr none)))
+         (ms (append (write-all st wal (script) (cdr none) nil) (list start none)))
+         (_ (close-store st)) (w (read-file wal)) (dd (cat base "/damage")))
+    (sys-mkdir dd)
+    (check "the log ends with its last record" (fx= (len w) (car (car ms))))
+    (let* ((cuts (all-cuts dd w ms 0)) (moves (all-moves dd w ms (len w))))
+      (all-flips dd w (car (cdr ms)) 1 0)
+      (all-flips dd w (car (cdr ms)) 128 0)
+      (all-flips dd w (car (cdr ms)) 255 0)
+      (append-after-all base w ms ms)
+      (vec cuts (fx* 3 (len w)) moves))))
+
+;; ---------------------------------------------------------------------------
+;; 4. Snapshots
+;; ---------------------------------------------------------------------------
+
+;; Stop a snapshot of the first four entries before the file named stop, by a directory in the place of its temporary
+;; file, and compare the recovered history. An empty stop lets it finish. Then drop the obstacle and append.
+(def- snapshot-stops ((base str) (stop str) (snap i64)) -> bool (!io !fs !actors !try)
+  (let* ((dir (cat base "/snap" stop)) (nd (rs/raft-store-node-dir dir 0)) (st (open-store dir)) (me (self))
+         (kv (put (put (make-map) "a" "1") "b" "2")) (more (ent 3 7 'put "z" "9" ""))
+         (es (list (ent 1 1 'noop "" "" "") (ent 1 2 'put "a" "1" "") (ent 2 3 'put "b" "2" "")
+                   (ent 2 4 'cfg-add "3" "" "") (ent 3 5 'put "c" "3" "") (ent 3 6 'del "a" "" ""))))
+    (send st (rs/StoreSaveMeta 0 3 2 (list 0 1 2 3) (list 0 1 2) me))
+      (answer "vote" t)
+    (send st (rs/StoreAppend 0 es me))
+      (answer "entries" t)
+    (if (equal stop "") t (sys-mkdir (cat nd "/" stop ".tmp")))
+    (send st (rs/StoreSaveSnap 0 3 2 (list 0 1 2 3) 4 2 (list 0 1 2 3) kv (cdr (cdr (cdr (cdr es)))) me))
+      (answer (cat "snapshot stopped at " stop) (equal stop ""))
+    (let* ((r (recover-ok (cat "snapshot stopped at " stop) nd)) (all (show-all es nil))
+           (kept (if (fx= snap 0) all (cdr (cdr (cdr (cdr all)))))))
+      (check (cat "term, vote, voters and entries when stopped at " stop)
+        (equal (hist-of r) (vec 3 2 (list 0 1 2 3) kept)))
+      (check (cat "snapshot when stopped at " stop)
+        (and (fx= (rs/raftrecovered-snap-index r) snap) (fx= (rs/raftrecovered-snap-term r) (if (fx= snap 0) 0 2))
+             (equal (rs/raftrecovered-snap-kv r) (if (fx= snap 0) (make-map) kv))
+             (equal (rs/raftrecovered-snap-voters r) (if (fx= snap 0) (list 0 1 2) (list 0 1 2 3)))))
+      (send st (rs/StoreAppend 0 (list more) me))
+      (answer "append after a snapshot" t)
+      (check (cat "an entry after a snapshot stopped at " stop " is kept")
+        (equal (at (hist-of (recover-ok "append after a snapshot" nd)) 3) (append kept (list (show more)))))
+      (close-store st))))
+
+;; ---------------------------------------------------------------------------
+;; 5. A cluster whose old leader has to be repaired
+;; ---------------------------------------------------------------------------
+
+;; Entry of a replica as the text of its record.
+(def- show-live ((es (list raft/RaftLogEntry)) (acc (list str))) -> (list str)
+  (if (null es) (reverse acc)
+    (let* ((e (car es)) (c (raft/raftlogentry-cmd e)))
+      (show-live (cdr es)
+        (cons (show (ent (raft/raftlogentry-term e) (raft/raftlogentry-index e) (at c 0) (at c 1) (at c 2) (at c 3))) acc)))))
+
+;; State of replica i.
+(def- state-of ((c raft/RaftCluster) (i i64)) -> raft/RaftNodeState !actors
+  (let ((st (raft/raft-node-state c i)))
+    (if (null st) (error "t96_acr_raft_wal FAIL: no replica state") st)))
+
+;; Wait up to ms for replica i to hold v under k.
+(def- await-kv ((c raft/RaftCluster) (i i64) (k str) (v str) (ms i64)) -> bool !actors
+  (cond
+    ((equal (get-or (raft/raftnodestate-kv (state-of c i)) k "") v) t)
+    ((fx<= ms 0) nil)
+    (t (sleep-ms 20) (await-kv c i k v (fx- ms 20)))))
+
+;; Wait up to ms until replicas i-1 .. 0 all use the voters vs.
+(def- await-voters ((c raft/RaftCluster) (i i64) (vs (list i64)) (ms i64)) -> bool !actors
+  (cond
+    ((fx= i 0) t)
+    ((equal (raft/raft-node-voters c (fx- i 1)) vs) (await-voters c (fx- i 1) vs ms))
+    ((fx<= ms 0) nil)
+    (t (sleep-ms 20) (await-voters c i vs (fx- ms 20)))))
+
+;; States of replicas i-1 .. 0 once each holds v under k.
+(def- final-states ((c raft/RaftCluster) (i i64) (k str) (v str) (acc (map i64 raft/RaftNodeState)))
+    -> (map i64 raft/RaftNodeState) !actors
+  (if (fx= i 0) acc
+    (progn
+      (check "every replica catches up" (await-kv c (fx- i 1) k v 5000))
+      (final-states c (fx- i 1) k v (put acc (fx- i 1) (state-of c (fx- i 1)))))))
+
+;; Compare the files of replicas i-1 .. 0 with the states they had when the cluster stopped.
+(def- same-on-disk ((dir str) (sts (map i64 raft/RaftNodeState)) (i i64)) -> bool (!fs !try)
+  (or (fx= i 0)
+      (let* ((st (get sts (fx- i 1))) (who (cat "replica " (str (fx- i 1))))
+             (r (recover-ok who (rs/raft-store-node-dir dir (fx- i 1)))))
+        (check (cat who ": files hold its log") (equal (at (hist-of r) 3) (show-live (raft/raft-log-entries st) nil)))
+        (check (cat who ": files hold its term") (fx= (rs/raftrecovered-term r) (raft/raftnodestate-term st)))
+        (check (cat who ": files hold its vote") (equal (rs/raftrecovered-voted-for r) (raft/raftnodestate-voted-for st)))
+        (check (cat who ": files hold its voters") (equal (rs/raftrecovered-voters r) (list 0 1 2 3)))
+        (same-on-disk dir sts (fx- i 1)))))
+
+;; Wait until every replica i-1 .. 0 is in one term, and return the states.
+(def- one-term ((c raft/RaftCluster) (n i64) (ms i64)) -> (list raft/RaftNodeState) !actors
+  (let ((sts (nodes c n nil)))
+    (cond ((all-in-term sts (raft/raftnodestate-term (car sts))) sts)
+          ((fx<= ms 0) (error "t96_acr_raft_wal FAIL: every replica votes in one term"))
+          (t (sleep-ms 10) (one-term c n (fx- ms 10))))))
+(def- nodes ((c raft/RaftCluster) (i i64) (acc (list raft/RaftNodeState))) -> (list raft/RaftNodeState) !actors
+  (if (fx= i 0) acc (nodes c (fx- i 1) (cons (state-of c (fx- i 1)) acc))))
+(def- all-in-term ((sts (list raft/RaftNodeState)) (term i64)) -> bool
+  (or (null sts)
+      (and (fx> term 0) (fx= (raft/raftnodestate-term (car sts)) term) (all-in-term (cdr sts) term))))
+
+;; The files of replica i and the following ones hold the terms and votes in sts.
+(def- votes-on-disk ((dir str) (sts (list raft/RaftNodeState)) (i i64)) -> bool (!fs !try)
+  (or (null sts)
+      (let ((r (recover-ok "an election" (rs/raft-store-node-dir dir i))) (st (car sts)))
+        (check (cat "replica " (str i) ": files hold the term of the election") (fx= (rs/raftrecovered-term r) (raft/raftnodestate-term st)))
+        (check (cat "replica " (str i) ": files hold the vote") (equal (rs/raftrecovered-voted-for r) (raft/raftnodestate-voted-for st)))
+        (votes-on-disk dir (cdr sts) (fx+ i 1)))))
+
+;; Elect a leader and stop. A vote that is lost by a restart could be given twice.
+(def- test-votes ((base str)) -> bool (!io !fs !actors !try)
+  (let* ((dir (cat base "/votes")) (c (raft/raft-start-persistent 3 dir)))
+    (check "elect a leader" (fx>= (raft/raft-await-leader c 5000) 0))
+    (let ((sts (one-term c 3 5000)))
+      (check "stop after the election" (raft/raft-cluster-stop c))
+      (votes-on-disk dir sts 0))))
+
+;; Cut the leader off, let it take a membership change and writes that cannot commit, and reconnect it. A second leader
+;; and then a third write in between, so the repair starts in the middle of the old leader's log.
+(def- test-repair ((base str)) -> bool (!io !fs !actors !try)
+  (let* ((dir (cat base "/cluster"))
+         (c (raft/raft-start-persistent 3 dir))
+         (l (raft/raft-await-leader c 5000))
+         (others
+           (cond
+             ((fx= l 0) (list 1 2))
+             ((fx= l 1) (list 0 2))
+             (t (list 0 1)))))
+    (check "write with three replicas" (raft/raft-kv-put c "a" "1" 5000))
+    (check "cut off the leader" (raft/raft-partition c (list l) others))
+    (check "no membership change commits alone" (not (raft/raft-add-voter-on c l 3 200)))
+    (check "no write commits alone" (not (or (raft/raft-kv-put-on c l "g1" "x" 60) (raft/raft-kv-put-on c l "g2" "x" 60))))
+    (check "the cut-off leader uses the voters it proposed" (equal (raft/raft-node-voters c l) (list 0 1 2 3)))
+    (check "the others write" (and (raft/raft-kv-put c "b" "2" 8000) (raft/raft-kv-put c "c" "3" 8000)))
+    (check "reconnect" (raft/raft-heal c))
+    (check "the old leader is repaired" (await-kv c l "c" "3" 8000))
+    (check "its voters are the committed ones again" (equal (raft/raft-node-voters c l) (list 0 1 2)))
+    (check "add a voter" (raft/raft-add-voter c 3 8000))
+    (check "every replica uses the new voters" (await-voters c 4 (list 0 1 2 3) 5000))
+    (check "write after the change" (raft/raft-kv-put c "d" "4" 5000))
+    (let ((sts (final-states c 4 "d" "4" (make-map))))
+      (check "stop the cluster" (raft/raft-cluster-stop c))
+      (same-on-disk dir sts 4))))
+
+;; ---------------------------------------------------------------------------
+;; 6. Writes that fail
+;; ---------------------------------------------------------------------------
+
+;; Open /dev/full until descriptor fd is taken, at most n times. Lower free ones come first and stay open.
+(def- open-as ((fd i64) (n i64)) -> bool !fs
+  (and (fx> n 0) (let ((got (fd-open "/dev/full" 2 0))) (and (fx>= got 0) (or (fx= got fd) (open-as fd (fx- n 1)))))))
+
+;; Put /dev/full in place of the open log file of this process, one of ks, so that every later write to it fails.
+(def- fill-disk ((ks (list str)) (wal str)) -> bool (!fs !fs-ro !try)
+  (if (null ks) (check "find the open log" nil)
+    (let* ((r (xa-try (lambda () -> str (sys-readlink (cat "/proc/self/fd/" (car ks)))))) (fd (rs/parse-node-id (car ks))))
+      (if (not (and (vecp r) (eq (at r 0) 'ok) (equal (at r 1) wal))) (fill-disk (cdr ks) wal)
+        (progn (check "close the log" (fx>= (fd-close fd) 0)) (check "open a full disk in its place" (open-as fd 64)))))))
+
+;; Open files of this process.
+(def- open-fds () -> (list str) !fs-ro (sys-readdir "/proc/self/fd"))
+
+;; Ask st to save a snapshot of two entries.
+(def- save-snapshot ((st (pid rs/RaftStoreMsg)) (label str) (want bool)) -> bool !actors
+  (let ((me (self)))
+    (send st (rs/StoreSaveSnap 0 2 1 (list 0 1 2) 2 1 (list 0 1 2) (put (make-map) "a" "1") nil me))
+    (answer label want)))
+
+;; Save a snapshot while a directory is in the way of the new form of each of files, and once more without it.
+(def- blocked-files ((st (pid rs/RaftStoreMsg)) (dir str) (files (list str))) -> bool (!fs !actors)
+  (or (null files)
+      (let ((tmp (cat dir "/" (car files) ".tmp")))
+        (check "block a file" (sys-mkdir tmp))
+        (save-snapshot st (cat "a snapshot without " (car files) " is refused") nil)
+        (check "unblock a file" (sys-rename tmp (cat dir "/was-" (car files))))
+        (save-snapshot st "a snapshot" t)
+        (blocked-files st dir (cdr files)))))
+
+;; The store reports every write that failed, and an entry that reached no disk is neither confirmed nor visible.
+(def- test-failures ((base str)) -> bool (!io !fs !fs-ro !actors !try)
+  (let* ((dir (cat base "/full")) (node (rs/raft-store-node-dir dir 0)) (st (open-store dir)) (me (self))
+         (tmp (cat node "/meta.bin.tmp")))
+    (blocked-files st node (list "snap.bin" "meta.bin" "wal.bin"))
+    (check "block the vote" (sys-mkdir tmp))
+    (send st (rs/StoreSaveMeta 0 3 1 (list 0 1 2) (list 0 1 2) me))
+    (answer "a vote that is not on disk is refused" nil)
+    (check "unblock the vote" (sys-rename tmp (cat node "/was-vote")))
+    (fill-disk (open-fds) (cat node "/wal.bin"))
+    (send st (rs/StoreAppend 0 (list (ent 3 3 'put "a" "2" "")) me))
+    (answer "an entry on a full disk is refused" nil)
+    (send st (rs/StoreTruncate 0 1 me))
+    (answer "a truncation on a full disk is refused" nil)
+    (send st (rs/StoreSaveMeta 0 4 1 (list 0 1 2) (list 0 1 2) me))
+    (answer "a vote on a full disk is refused" nil)
+    (close-store st))
+  (let* ((dir (cat base "/full1")) (c (raft/raft-start-persistent 1 dir)) (wal (cat (rs/raft-store-node-dir dir 0) "/wal.bin")))
+    (check "write with room" (raft/raft-kv-put c "a" "1" 5000))
+    (fill-disk (open-fds) wal)
+    (check "a write on a full disk is not confirmed" (not (raft/raft-kv-put c "a" "2" 500)))
+    (check "nor a compare-and-swap" (not (raft/raft-kv-cas c "a" "1" "3" 500)))
+    (check "the old value stays" (equal (get-or (raft/raftnodestate-kv (state-of c 0)) "a" "") "1"))
+    (raft/raft-cluster-stop c)
+    (check "the files hold the confirmed write only"
+      (let ((es (rs/raftrecovered-entries (recover-ok "full disk" (rs/raft-store-node-dir dir 0)))))
+        (equal (rs/walentry-v1 (nth (fx- (len es) 1) es)) "1")))))
+
+;; ---------------------------------------------------------------------------
+;; Logs in any order
+;; ---------------------------------------------------------------------------
+
+;; Entries below the last index of a log: the last text written for each index, and that last index.
+(struct Table (m (map i64 str)) (last i64))
+
+;; Next number after x.
+(def- rnd ((x i64)) -> i64 (fxmod (fx+ (fx* x 1103515245) 12345) 2147483648))
+
+;; n entries from index i on, tagged with number x, and the table after them.
+(def- batch ((i i64) (n i64) (x i64)) -> (list rs/WalEntry)
+  (if (fx= n 0) nil (cons (ent 1 i 'put (str x) "" "") (batch (fx+ i 1) (fx- n 1) (fx+ x 1)))))
+(def- table-put ((tb Table) (es (list rs/WalEntry))) -> Table
+  (if (null es) tb
+    (let ((i (rs/walentry-index (car es))))
+      (table-put (make-table (put (table-m tb) i (show (car es))) (if (fx> i (table-last tb)) i (table-last tb))) (cdr es)))))
+
+;; Texts of tb for the indices from i on.
+(def- table-from ((tb Table) (i i64)) -> (list str)
+  (cond ((fx> i (table-last tb)) nil)
+        ((has (table-m tb) i) (cons (get-or (table-m tb) i "") (table-from tb (fx+ i 1))))
+        (t (table-from tb (fx+ i 1)))))
+
+;; tb without the indices above keep.
+(def- table-cut ((tb Table) (keep i64) (i i64)) -> Table
+  (if (fx> i (table-last tb)) (make-table (table-m tb) (if (fx< keep (table-last tb)) keep (table-last tb)))
+    (table-cut (make-table (del (table-m tb) i) (table-last tb)) keep (fx+ i 1))))
+
+;; Write n random records behind snapshot snap and return the table.
+(def- any-records ((st (pid rs/RaftStoreMsg)) (n i64) (x i64) (tb Table)) -> Table !actors
+  (if (fx= n 0) tb
+    (let* ((a (rnd x)) (b (rnd a)) (kind (fxmod (fxshr a 8) 8)) (r (fxmod (fxshr b 8) 7)) (me (self)))
+      (cond
+        ((fx= kind 0)
+         (send st (rs/StoreTruncate 0 r me))
+         (answer "truncate" t)
+         (any-records st (fx- n 1) b (table-cut tb r (fx+ r 1))))
+        (t
+         ;; Most batches follow the last index, the others start at a random one.
+         (let ((es (batch (if (fx< kind 5) (fx+ (table-last tb) 1) (fx+ r 1)) (fx+ 1 (fxmod (fxshr b 16) 3)) b)))
+           (send st (rs/StoreAppend 0 es me))
+           (answer "append" t)
+           (any-records st (fx- n 1) b (table-put tb es))))))))
+
+;; Seeds k down to 1, every other one behind a snapshot of two entries.
+(def- any-logs ((base str) (k i64)) -> bool (!io !fs !actors !try)
+  (or (fx= k 0)
+      (let* ((root (cat base "/any" (str k))) (_d (sys-mkdir root)) (st (open-store root)) (snap (if (fx= (fxand k 1) 0) 2 0)))
+        (if (fx= snap 2) (save-snapshot st "a snapshot first" t) t)
+        (let* ((tb (any-records st (fx+ 1 (fxmod k 9)) (fx* k 7919) (make-table (map) snap)))
+               (_c (close-store st)) (r (recover-ok "a log in any order" (rs/raft-store-node-dir root 0))))
+          (check (cat "records in any order, seed " (str k))
+            (equal (show-all (rs/raftrecovered-entries r) nil) (table-from tb (fx+ snap 1)))))
+        (any-logs base (fx- k 1)))))
+
+;; Entry i of 162 from term 1: each of the six kinds with each mix of three texts of 0 to 2 bytes, all different.
+(def- small-entry ((i i64)) -> rs/WalEntry
+  (let ((k (fx- i 1)) (text (lambda ((d i64) (s str)) -> str (sub s 0 (fxmod (fx/ (fx- i 1) d) 3)))))
+    (ent 1 i (case (fx/ k 27) (0 'put) (1 'del) (2 'cas) (3 'noop) (4 'cfg-add) (t 'cfg-rem))
+         (text 1 "kK") (text 3 "vV") (text 9 "wW"))))
+
+;; Entries i to 162, newest last.
+(def- small-entries ((i i64) (end i64)) -> (list rs/WalEntry)
+  (if (fx> i end) nil (cons (small-entry i) (small-entries (fx+ i 1) end))))
+
+;; Append entries i to 162, n at a time.
+(def- append-small ((st (pid rs/RaftStoreMsg)) (i i64) (n i64)) -> bool !actors
+  (or (fx> i 162)
+      (let ((me (self)))
+        (send st (rs/StoreAppend 0 (small-entries i (fx+ i (fx- n 1))) me))
+        (answer "append small entries" t)
+        (append-small st (fx+ i n) n))))
+
+;; Write them n at a time and read them back.
+(def- all-small ((base str) (n i64)) -> bool (!io !fs !actors !try)
+  (let* ((root (cat base "/small" (str n))) (_d (sys-mkdir root)) (st (open-store root)))
+    (append-small st 1 n)
+    (close-store st)
+    (check (cat "entries of every kind, " (str n) " at a time")
+      (equal (show-all (rs/raftrecovered-entries (recover-ok "small entries" (rs/raft-store-node-dir root 0))) nil)
+             (show-all (small-entries 1 162) nil)))))
+
+;; Keys 0 to 5 that are bits of set, with their values, before m.
+(def- table-of ((set i64) (k i64) (m (map i64 str))) -> (map i64 str)
+  (if (fx= k 6) m (table-of set (fx+ k 1) (if (fx= (fxmod (fxshr set k) 2) 1) (put m k (cat "v" (str k))) m))))
+
+;; True when m holds, of keys k to 9, what want says for each: a value, or nil for none.
+(def- holds ((m (map i64 str)) (k i64) (want (fn (i64) (? str)))) -> bool
+  (or (fx= k 10)
+      (let ((w (funcall want k)))
+        (and (eq (has m k) (not (null w))) (equal (get m k) w) (holds m (fx+ k 1) want)))))
+
+;; Every table of keys 0 to 5 and every range from f to e, both from -1 to 6: what is left after the range is dropped,
+;; and what a copy of the range adds to an empty table and to one that holds keys 2 and 9.
+(def- all-ranges ((x i64)) -> i64
+  (if (fx= x 4096) x
+    (let* ((src (table-of (fxmod x 64) 0 (map))) (f (fx- (fxmod (fx/ x 64) 8) 1)) (e (fx- (fx/ x 512) 1))
+           (in (lambda ((k i64)) -> bool (and (fx>= k f) (fx<= k e))))
+           (old (put (put (map) 2 "old") 9 "z"))
+           (dropped (rs/map-drop-range src f e)) (c0 (rs/map-copy-range src f e (map)))
+           (c1 (rs/map-copy-range src f e old)))
+      (check (cat "range " (str f) " to " (str e) " of table " (str (fxmod x 64)))
+        (and (holds dropped 0 (lambda ((k i64)) -> (? str) (if (and (fx>= k f) (fx<= k e)) nil (get src k))))
+             (holds c0 0 (lambda ((k i64)) -> (? str) (if (in k) (get src k) nil)))
+             (holds c1 0 (lambda ((k i64)) -> (? str) (if (and (in k) (has src k)) (get src k) (get old k))))))
+      (all-ranges (fx+ x 1)))))
+
+;; Entry point.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (sh/with-temp-dir "acr-raft-wal"
+    (lambda ((base str)) -> i64
+      (let ((n (test-log base)))
+        (snapshot-stops base "snap.bin" 0)
+        (snapshot-stops base "meta.bin" 4)
+        (snapshot-stops base "wal.bin" 4)
+        (snapshot-stops base "" 4)
+        (test-votes base)
+        (test-repair base)
+        (test-failures base)
+        (any-logs base 300)
+        (all-small base 1)
+        (all-small base 3)
+        (all-ranges 0)
+        (print (cat "PASS t96_acr_raft_wal: cuts=" (str (at n 0)) " flips=" (str (at n 1)) " moves=" (str (at n 2))
+                 " snapshots=4 repair=ok failures=ok seeds=300 small=162 ranges=4096"))
+        0))))

@@ -6,6 +6,11 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- Added tests that check the shipped [Raft](acr.md) code itself where Lean models could only check a copy. One runs the
+  replica actors on 2,100 seeded schedules, playing the network and the clocks, and checks the safety properties after
+  every step. The other cuts and damages the write-ahead log at every byte, stops a snapshot between its files, fills
+  the disk, and compares random logs with a table.
+
 - **Multi-target regression audits:** Keep Wave-4U WASI writes off Node's fast native callback, compare Mach-O branch targets using emitted DWARF spans without external tools, and verify AArch64 MV epilogue and NEON byte equality codegen.
 - Scaled pure `lib/flac*.aln` (RFC 9639 lossless audio) and `lib/webp*.aln` (VP8/VP8L still + animation) codecs
   across T=1, 2, 3, 4, 8, and 16 via statically separated `pmap-vec` `-par` APIs with 100% bit-exact parity

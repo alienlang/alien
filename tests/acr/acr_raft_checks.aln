@@ -1,0 +1,192 @@
+;;; tests/acr/acr_raft_checks.aln -- What Raft promises, checked after every step of a schedule
+;;; settle takes the new state of one replica and compares it with the replica's old state, with the other replicas and
+;;; with the record of all votes, leaders and commits so far:
+;;;   1. Election safety: one leader per term, elected by a majority, and one vote per replica and term.
+;;;   2. Log matching: two logs with the same term at an index agree on everything before it.
+;;;   3. Leader completeness: a new leader holds every committed entry.
+;;;   4. State machine safety: no replica commits a different entry at an index, and a leader commits only what a
+;;;      majority holds and only through an entry of its own term.
+;;;   5. Durability: a replica that holds a committed entry, in its log or behind its snapshot, holds it for ever, also
+;;;      after a restart. So the majority that held it when it was committed never shrinks.
+;;;   6. Snapshots cover committed entries only, never move back, and hold the state that those entries produce.
+;;; Used by acr_raft_actors_program.aln, which t95_acr_raft_sim.aln builds.
+
+(module acr_raft_checks
+  (export Sim sim-n sim-nodes sim-leaders sim-done sim-top sim-kvs sim-cuts sim-installs
+    check next-seed pick node settle sim-new fresh)
+  (import acr_raft :as raft)
+
+  ;; The replicas and the history: leader of each term, who voted for whom in it, committed entry and state per index.
+  (struct Sim
+    (n i64) (nodes (map i64 raft/RaftNodeState)) (votes (map i64 (map i64 i64)))
+    (leaders (map i64 i64)) (done (map i64 raft/RaftLogEntry)) (top i64) (kvs (map i64 (map str str)))
+    (cuts i64) (installs i64))
+
+  ;; Abort with label unless ok holds.
+  (def check ((label str) (ok bool)) -> bool
+    (if ok t (error (cat "raft FAIL: " label))))
+
+  ;; Next state of the generator, 31 bits.
+  (def next-seed ((s i64)) -> i64
+    (fxand (fx+ (fx* s 1103515245) 12345) 2147483647))
+
+  ;; A number in [0, n) from generator state s.
+  (def pick ((s i64) (n i64)) -> i64
+    (fxmod (fxshr s 9) n))
+
+  ;; Replica i.
+  (def node ((s Sim) (i i64)) -> raft/RaftNodeState
+    (get (sim-nodes s) i))
+
+  ;; Entry k of a replica, or nil when it is absent or behind the snapshot.
+  (def- entry-at ((st raft/RaftNodeState) (k i64)) -> (? raft/RaftLogEntry)
+    (get-or (raft/raftnodestate-log st) k nil))
+
+  ;; True when two entries carry the same term and command.
+  (def- same-entry ((a (? raft/RaftLogEntry)) (b (? raft/RaftLogEntry))) -> bool
+    (and (not (null a)) (not (null b))
+         (fx= (raft/raftlogentry-term a) (raft/raftlogentry-term b))
+         (equal (raft/raftlogentry-cmd a) (raft/raftlogentry-cmd b))))
+
+  ;; True when st holds the committed entry e of index k in its log or behind its snapshot.
+  (def- holds ((st raft/RaftNodeState) (k i64) (e raft/RaftLogEntry)) -> bool
+    (or (fx>= (raft/raftnodestate-snapshot-index st) k) (same-entry (entry-at st k) e)))
+
+  ;; Number of replicas below i that hold entry e of index k.
+  (def- holders ((s Sim) (k i64) (e raft/RaftLogEntry) (i i64) (acc i64)) -> i64
+    (if (fx= i 0) acc
+      (holders s k e (fx- i 1) (if (holds (node s (fx- i 1)) k e) (fx+ acc 1) acc))))
+
+  ;; The test's own key/value machine.
+  (def- apply-cmd ((kv (map str str)) (e raft/RaftLogEntry)) -> (map str str)
+    (let* ((c (raft/raftlogentry-cmd e)) (tag (at c 0)) (k (at c 1)))
+      (cond
+        ((eq tag 'put) (put kv k (at c 2)))
+        ((and (eq tag 'del) (has kv k)) (del kv k))
+        ((and (eq tag 'cas) (has kv k) (equal (get kv k) (at c 2))) (put kv k (at c 3)))
+        (t kv))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Checks
+  ;; ---------------------------------------------------------------------------
+
+  ;; Every entry of (snapshot, last] is present at its own index, with terms that never go down.
+  (def- well-formed ((st raft/RaftNodeState) (k i64) (prev-term i64)) -> bool
+    (if (fx> k (raft/raftnodestate-last-index st))
+      (check "the cached last term is the term of the last entry" (fx= prev-term (raft/raftnodestate-last-term st)))
+      (let ((e (entry-at st k)))
+        (if (null e) (error "raft FAIL: a gap in the log")
+          (progn
+            (check "an entry sits at its own index" (fx= (raft/raftlogentry-index e) k))
+            (check "terms never go down along a log" (fx>= (raft/raftlogentry-term e) prev-term))
+            (well-formed st (fx+ k 1) (raft/raftlogentry-term e)))))))
+
+  ;; Log matching below index k. met is true once the two logs agreed on the term of a higher index.
+  (def- matching ((a raft/RaftNodeState) (b raft/RaftNodeState) (k i64) (met bool)) -> bool
+    (let ((x (entry-at a k)) (y (entry-at b k)))
+      (if (or (null x) (null y)) t
+        (let ((met1 (or met (fx= (raft/raftlogentry-term x) (raft/raftlogentry-term y)))))
+          (if met1 (check "log matching" (same-entry x y)) t)
+          (matching a b (fx- k 1) met1)))))
+
+  ;; Log matching of replica i against every replica below j.
+  (def- matching-all ((s Sim) (i i64) (j i64)) -> bool
+    (if (fx= j 0) t
+      (let* ((a (node s i)) (b (node s (fx- j 1)))
+             (la (raft/raftnodestate-last-index a)) (lb (raft/raftnodestate-last-index b)))
+        (if (fx= i (fx- j 1)) t (matching a b (if (fx< la lb) la lb) nil))
+        (matching-all s i (fx- j 1)))))
+
+  ;; A new leader holds every entry committed so far.
+  (def- complete ((s Sim) (st raft/RaftNodeState) (k i64)) -> bool
+    (or (fx= k 0)
+        (progn (check "leader completeness" (holds st k (get (sim-done s) k)))
+               (complete s st (fx- k 1)))))
+
+  ;; Record or compare the entries that replica i just committed, from index k to its commit index.
+  (def- commits ((s Sim) (i i64) (k i64)) -> Sim
+    (let* ((st (node s i)) (c (raft/raftnodestate-commit-index st)))
+      (cond
+        ((fx> k c) s)
+        ((fx<= k (sim-top s))
+         (check "state machine safety" (holds st k (get (sim-done s) k)))
+         (commits s i (fx+ k 1)))
+        (t
+         (let ((e (entry-at st k)))
+           (if (null e) (error "raft FAIL: committed an absent entry")
+             (progn
+               (check "only a leader commits first" (eq (raft/raftnodestate-role st) 'leader))
+               (check "a leader commits through an entry of its own term"
+                 (fx= (raft/raft-term-at st c) (raft/raftnodestate-term st)))
+               (check "a majority holds what is committed"
+                 (fx> (fx* 2 (holders s k e (sim-n s) 0)) (sim-n s)))
+               (commits
+                 (sim-with-kvs (sim-with-top (sim-with-done s (put (sim-done s) k e)) k)
+                   (put (sim-kvs s) k (apply-cmd (get (sim-kvs s) (fx- k 1)) e)))
+                 i (fx+ k 1)))))))))
+
+  ;; Snapshot and applied state of st against the committed history.
+  (def- check-state ((s Sim) (old raft/RaftNodeState) (st raft/RaftNodeState)) -> bool
+    (let ((snap (raft/raftnodestate-snapshot-index st)) (la (raft/raftnodestate-last-applied st)))
+      (check "a snapshot never moves back" (fx>= snap (raft/raftnodestate-snapshot-index old)))
+      (check "a snapshot covers committed entries only"
+        (and (fx<= snap (raft/raftnodestate-commit-index st)) (fx<= snap (sim-top s))))
+      (check "the snapshot term is that of the committed entry"
+        (or (fx= snap 0) (fx= (raft/raftnodestate-snapshot-term st) (raft/raftlogentry-term (get (sim-done s) snap)))))
+      (check "a snapshot holds the committed state" (equal (raft/raftnodestate-snapshot-kv st) (get (sim-kvs s) snap)))
+      (check "everything committed is applied" (fx= la (raft/raftnodestate-commit-index st)))
+      (check "the applied state is the committed state" (equal (raft/raftnodestate-kv st) (get (sim-kvs s) la)))))
+
+  ;; What a replica held of the entries committed so far, it still holds.
+  (def- retained ((s Sim) (old raft/RaftNodeState) (st raft/RaftNodeState) (k i64)) -> bool
+    (or (fx= k 0)
+        (let ((e (get (sim-done s) k)))
+          (check "a committed entry stays where it is" (or (not (holds old k e)) (holds st k e)))
+          (retained s old st (fx- k 1)))))
+
+  ;; Record the vote of replica i in the term of st.
+  (def- note-vote ((s Sim) (i i64) (st raft/RaftNodeState)) -> Sim
+    (let ((v (raft/raftnodestate-voted-for st)) (t0 (raft/raftnodestate-term st)))
+      (if (null v) s (sim-with-votes s (put (sim-votes s) t0 (put (get-or (sim-votes s) t0 (make-map)) i v))))))
+
+  ;; Replicas below j that voted for i.
+  (def- voters-for ((vs (map i64 i64)) (i i64) (j i64) (acc i64)) -> i64
+    (if (fx= j 0) acc (voters-for vs i (fx- j 1) (if (fx= (get-or vs (fx- j 1) -1) i) (fx+ acc 1) acc))))
+
+  ;; Put st in place of replica i and check every property that the change can break.
+  (def settle ((s0 Sim) (i i64) (st raft/RaftNodeState) (restarted bool)) -> Sim
+    (let* ((old (node s0 i)) (term (raft/raftnodestate-term st)) (vote (raft/raftnodestate-voted-for old))
+           (s1 (sim-with-nodes s0 (put (sim-nodes s0) i st)))
+           (s2 (if (fx< (raft/raftnodestate-last-index st) (raft/raftnodestate-last-index old))
+                 (sim-with-cuts s1 (fx+ (sim-cuts s1) 1)) s1))
+           (s3 (if (fx> (raft/raftnodestate-snapshot-index st) (raft/raftnodestate-commit-index old))
+                 (sim-with-installs s2 (fx+ (sim-installs s2) 1)) s2))
+           (s (note-vote s3 i st)))
+      (check "a candidate and a leader gave their vote to themselves"
+        (or (eq (raft/raftnodestate-role st) 'follower) (equal (raft/raftnodestate-voted-for st) i)))
+      (check "a term never goes down" (fx>= term (raft/raftnodestate-term old)))
+      (check "one vote per term"
+        (or (null vote) (fx> term (raft/raftnodestate-term old)) (equal vote (raft/raftnodestate-voted-for st))))
+      (check "a commit index never goes down"
+        (or restarted (fx>= (raft/raftnodestate-commit-index st) (raft/raftnodestate-commit-index old))))
+      (retained s old st (sim-top s))
+      (well-formed st (fx+ (raft/raftnodestate-snapshot-index st) 1) (raft/raftnodestate-snapshot-term st))
+      (matching-all s i (sim-n s))
+      (let ((s1 (commits s i (fx+ (if restarted 0 (raft/raftnodestate-commit-index old)) 1))))
+        (check-state s1 old st)
+        (if (or (not (eq (raft/raftnodestate-role st) 'leader)) (eq (raft/raftnodestate-role old) 'leader)) s1
+          (progn
+            (check "election safety" (not (has (sim-leaders s1) term)))
+            (check "a majority elects"
+              (fx> (fx* 2 (voters-for (get-or (sim-votes s1) term (make-map)) i (sim-n s1) 0)) (sim-n s1)))
+            (complete s1 st (sim-top s1))
+            (sim-with-leaders s1 (put (sim-leaders s1) term i)))))))
+
+  ;; An empty history of n replicas in the states nodes.
+  (def sim-new ((n i64) (nodes (map i64 raft/RaftNodeState))) -> Sim
+    (make-sim n nodes (make-map) (make-map) (make-map) 0 (put (make-map) 0 (make-map)) 0 0))
+
+  ;; Replicas i..n-1 as empty followers of term 0.
+  (def fresh ((i i64) (n i64) (acc (map i64 raft/RaftNodeState))) -> (map i64 raft/RaftNodeState)
+    (if (fx= i n) acc
+      (fresh (fx+ i 1) n (put acc i (raft/raft-make-node i 0 'follower nil nil 0 0 0))))))
