@@ -36,7 +36,7 @@ VERIFIER_DEP := $(if $(findstring /,$(ALIEN_IR_VERIFY)),$(ALIEN_IR_VERIFY),$(or 
 LEAF_TOOL_KEY := $(ALIEN_DEP)|$(or $(ALIEN_RUN_DEP),$(ALIEN_RUN))|$(VERIFIER_DEP)
 LEAF_TOOL_STAMP := .at_arena_leaves.tools
 
-.PHONY: all c11-check host-whitebox smoke-compile test-pure-aln arena-layout test-host spill-gate smoke sanitize aln clean force-leaf-tools
+.PHONY: all c11-check host-whitebox smoke-compile test-pure-aln arena-layout test-host spill-gate smoke sanitize gate-a aln clean force-leaf-tools
 
 all: c11-check spill-gate libalien_train_cuda.a libalien_train_cuda.so test_at_smoke
 
@@ -141,6 +141,18 @@ test_at_smoke: test_at_smoke.o libalien_train_cuda.so
 smoke: test_at_smoke
 	LD_LIBRARY_PATH="$(CUDA_LIB)$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH}" ./test_at_smoke
 
+GATE_A := ../../../bench/ml/train
+GATE_A_CORE := ../../../bench/ml/diffusion/bench_h100_synthetic_core.aln
+# The gate imports the synthetic core, sh, sjson and str; the core and sjson pull in the rest.
+GATE_A_DEPS := $(GATE_A)/gate_a_parity.aln $(GATE_A_CORE) $(addprefix $(ALIEN_LIB_DIR)/,sh.aln sjson.aln str.aln result.aln json_scan.aln internal_util.aln)
+gate_a_parity: $(GATE_A_DEPS) $(ALIEN_DEP)
+	$(ALIEN) -O2 --lib-dir $(ALIEN_LIB_DIR) --lib-dir ../../../bench/ml/diffusion --out-obj gate_a_parity.o --file $(GATE_A)/gate_a_parity.aln
+	$(CC) -O2 gate_a_parity.o -ldl -lpthread -lm -o $@
+
+# Needs a CUDA device and a python3 with PyTorch, which holds the reference model.
+gate-a: gate_a_parity libalien_train_cuda.so
+	cd ../../.. && LD_LIBRARY_PATH="$(if $(filter /%,$(CUDA_LIB)),,$(CURDIR)/)$(CUDA_LIB)$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH}" exec ./ext/ml/train/gate_a_parity --lib ext/ml/train/libalien_train_cuda.so
+
 sanitize: test_at_smoke
 	LD_LIBRARY_PATH="$(CUDA_LIB)$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH}" $(SANITIZER) --tool memcheck --error-exitcode=1 ./test_at_smoke
 	LD_LIBRARY_PATH="$(CUDA_LIB)$${LD_LIBRARY_PATH:+:$$LD_LIBRARY_PATH}" $(SANITIZER) --tool racecheck --error-exitcode=1 ./test_at_smoke
@@ -157,4 +169,4 @@ aln: libalien_train_cuda.a
 
 clean:
 	rm -f at_engine.o at_cu_drv.o at_arena_leaves.o alien_train.o libalien_train_cuda.a libalien_train_cuda.so test_at_smoke test_at_smoke.o \
-	      alien-train alien-train-stripped .ptxas.log .c11_check_bin .host_whitebox_bin .host_whitebox.o .at_arena_leaves.mir $(LEAF_TOOL_STAMP)
+	      alien-train alien-train-stripped gate_a_parity gate_a_parity.o .ptxas.log .c11_check_bin .host_whitebox_bin .host_whitebox.o .at_arena_leaves.mir $(LEAF_TOOL_STAMP)

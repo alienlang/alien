@@ -1,0 +1,282 @@
+#!/usr/bin/env -S alien-run --lib-dir lib --lib-dir bench/ml/diffusion --lib-dir tests/ml/train
+;;; tests/ml/train/gate_a_parity_test.aln -- Regression suite of bench/ml/train/gate_a_parity.aln without a
+;;; GPU or PyTorch. gate_a_parity_mock.aln stands in for libalien_train_cuda.so, with arena plans from the
+;;; real planner, and gate_a_parity_mock_worker.aln for python3 with gate_a_parity.py:
+;;;   - a Hopper run and a non-Hopper run print exactly what the Python program that this one replaced
+;;;     printed on the same stand-ins, and their call logs (454 and 264 calls, with a checksum of every
+;;;     configuration, plan, window and dump) and JSON reports hash to the recorded ones
+;;;   - the NumPy streams hash to bytes that NumPy itself produced, buffered uint32 and all
+;;;   - every injected fault ends the run with status 1 and names the failed check, NaN references, unwritten
+;;;     rollback dumps, incomplete torchao records and a cosine at its limit included
+;;;   - the worker gets the environment, and no command line shows it; the capability and KL references run
+;;;     in one worker before the first library call, and each later section needs only one more
+;;; Usage, from the root of the checkout:
+;;;   build/alien-run --lib-dir lib --lib-dir bench/ml/diffusion --lib-dir tests/ml/train \
+;;;     tests/ml/train/gate_a_parity_test.aln
+
+(import bench_h100_synthetic_core :as np)
+(import sh :as sh)
+(import str :as s)
+
+(type StrList (list str))
+(type Result (tuple i64 str str))
+
+(def- require ((ok bool) (label str)) -> bool (if ok t (error (cat "gate_a_parity: " label))))
+(def- holds-p ((text str) (part str)) -> bool (fx>= (string-find text part 0) 0))
+(def- hash ((b str)) -> str (s/bytes-to-hex (sha256 b)))
+
+(def- build! ((args StrList)) -> bool !exec
+  (let ((r (sh/exec-cmd (append (list "build/alien" "-O2" "--lib-dir" "lib" "--lib-dir" "bench/ml/diffusion"
+                                      "--lib-dir" "ext/ml/train" "--lib-dir" "tests/ml/train") args) "")))
+    (require (fx= (at r 0) 0) (cat (string-join args " ") ": " (at r 2)))))
+
+;; ---- NumPy streams, against NumPy ----
+
+(def- check-rng () -> bool
+  (let* ((a (np/np-rng-ints (np/np-rng-init 77) 1003 130))
+         (b (np/np-rng-ints (cdr a) 1003 130))
+         (c (np/np-rng-ints (np/np-rng-init 77) 1003 5))
+         (d (np/np-rng-normals (cdr c) 37 0.04))
+         (e (np/np-rng-ints (cdr d) 256 19))
+         (f (np/np-rng-normals (np/np-rng-init 888) 5000 0.04))
+         (g (np/np-rng-ints (cdr f) 256 256))
+         (h (np/np-rng-ints (cdr g) 256 256))
+         (i (np/np-rng-normals (cdr h) 3000 0.012)))
+    (require (equal (hash (cat (car a) (car b))) "29ab345c78472e64cbc3988435debdbef8719f74272233223e9caac07cf73939") "bounded integers")
+    (require (equal (hash (cat (car c) (car d) (car e))) "e9dd433eedbe47ae8c5a0dbd0c4ae7bffcfee70c8622071f0efae8c6a63f94d3")
+             "a buffered uint32 across standard_normal")
+    (require (equal (hash (cat (car f) (car g) (car h) (car i)))
+                    "28ecfe1c57e6de49aa27899fd06696646f0eff9d1b92050d73d3e940926b0fb2") "normals and integers")
+    ;; A bound of one draws zeros without consuming the stream, so the next draw is NumPy's first.
+    (let* ((z (np/np-rng-ints (np/np-rng-init 77) 1 37)) (after (np/np-rng-ints (cdr z) 1003 130)))
+      (require (equal (hash (cat (car z) (car after)))
+                      "f022fd14ed654ef96c3cdebcf61e6768bd59d9f3a968c923c55901bee054552e") "a bound of one"))
+    (require (equal (hash (car (np/np-rng-normals (np/np-rng-init 555) 512 1.0)))
+                    "8adac9764e157cef75ce583f5ae8b198048de7f5f364874ce64e056c75c27241") "unscaled normals")))
+
+;; ---- The whole gate ----
+
+;; What the Python program printed on these stand-ins. Only the FP8 lines differ between the cards.
+(def- report-head () -> StrList
+  (list
+    "[PASS] Negative ABI & split-step state machine: ['aligned_overlap_rejected(rc=-3)', 'grpo_g1_rejected(rc=-1)', 'oob_and_probe_fsm_passed']"
+    "[PASS] adamw_validate_nonfinite_rollback: lr=1e38 wd=0 rejected atomically, weights bit-exact"
+    "[PASS] pretrain_d64_untied: cos=0.999999 rel_l2=0.00141 loss_rel=0.000384"
+    "[PASS] pretrain_d128_tied_qknorm_llama3: cos=0.999999 rel_l2=0.00141 loss_rel=0.000384"
+    "[PASS] pretrain_d64_gradaccum2_unequal: cos=0.999999 rel_l2=0.00141 loss_rel=0.000385"
+    "[PASS] pretrain_long_t512_d64_det1: cos=0.999999 rel_l2=0.00141 loss_rel=0.000386"
+    "[PASS] pretrain_long_t512_d64_det0: cos=0.999999 rel_l2=0.00141 loss_rel=0.000386"
+    "[PASS] pretrain_long_t512_d128_det1: cos=0.999999 rel_l2=0.00141 loss_rel=0.000386"
+    "[PASS] pretrain_long_t512_d128_det0: cos=0.999999 rel_l2=0.00141 loss_rel=0.000386"
+    "[PASS] 100-step trajectory + deterministic replay: max_loss_diff=0.001000"
+    "[PASS] LoRA full_layer vs none bit-exact (0.0) + empty-window zero-drift skip"
+    "[PASS] Step-1 CUDA Graph vs Eager bit-exact parity"
+    "[PASS] GRPO full (incl. A=0, beta_kl=0, delta=+100 clip commit & atomic skip): loss=2.59734 kl=0.00146"))
+(def- report-tail () -> StrList
+  (list
+    "[PASS] grpo_kl_fp64_inside_taylor_small: alien=1.584046e-03 fp64=1.584046e-03 rel=0.00000 g_cos=0.999999 in/out=256/0 +/-=125/128"
+    "[PASS] grpo_kl_fp64_straddle_cutoff_0p25: alien=1.348880e-02 fp64=1.348880e-02 rel=0.00000 g_cos=0.999999 in/out=225/31 +/-=125/128"
+    "[PASS] grpo_kl_fp64_outside_expm1_large: alien=3.960199e-02 fp64=3.960199e-02 rel=0.00000 g_cos=0.999999 in/out=134/122 +/-=125/128"
+    "[GATE A SUMMARY] ALL CHECKS PASSED"
+    ""))
+(def- report-9 () -> str
+  (string-join (append (report-head)
+                       (append (list "[SKIP] fp8_torchao_trajectory: torchao not installed"
+                                     "[PASS] Hopper FP8 parity: grad_cos={'fp8_pretrain_d64_none': {'cos': 0.999999, 'rel_l2': 0.00141}, 'fp8_pretrain_d128_full_k2_qkn': {'cos': 0.999999, 'rel_l2': 0.00141}} 100step 2.5968->-0.3732 max_diff_bf16=0.001000 max_diff_torchao=skipped(no_torchao) det=exact graph=exact")
+                               (report-tail))) "\n"))
+(def- report-8 () -> str
+  (string-join (append (report-head) (cons "[PASS] FP8 non-Hopper fail-closed guard: rc=-6" (report-tail))) "\n"))
+
+;; Run the gate with an environment, and return its result, its call log and its JSON report.
+(def- run ((dir str) (env (list (pair str str)))) -> any (!fs !exec !try)
+  (let ((log (cat dir "/log")))
+    (write-file log "")
+    (write-file (cat log ".workers") "")
+    (let ((r (sh/exec-env (append (list (cons "AT_GATE_LOG" log) (cons "TMPDIR" dir)
+                                        (cons "PATH" (cat dir "/bin:/usr/bin:/bin"))) env)
+                          (list "timeout" "-k" "2" "300" (cat dir "/gate") "--lib" (cat dir "/libalien_train_cuda.so")
+                                "--out" (cat dir "/report.json")) "")))
+      (require (s/starts-with (read-file (cat log ".dir")) (cat dir "/")) "TMPDIR wasn't honoured")
+      (require (null (sys-lstat (read-file (cat log ".dir")))) "the work directory was left behind")
+      (vec r (read-file log) (sh/read-file-or (cat dir "/report.json") "") (read-file (cat log ".workers"))))))
+
+(def- check-run ((dir str) (sm str) (want str) (log-hash str) (report-hash str) (calls i64) (workers i64)) -> bool (!fs !exec !try)
+  (let* ((done (run dir (list (cons "AT_GATE_SM" sm)))) (r (at done 0)))
+    (require (fx= (at r 0) 0) (cat "sm_" sm " status " (str (at r 0)) "\n" (at r 1) (at r 2)))
+    (require (equal (at r 1) want) (cat "sm_" sm " output:\n" (at r 1) "\ninstead of:\n" want))
+    (require (equal (at r 2) "") (cat "sm_" sm " standard error: " (at r 2)))
+    (require (fx= (len (s/split-lines (at done 1))) calls) (cat "sm_" sm " call count"))
+    (require (equal (hash (at done 1)) log-hash) (cat "sm_" sm " call log hashes to " (hash (at done 1))))
+    (require (equal (hash (at done 2)) report-hash) (cat "sm_" sm " report hashes to " (hash (at done 2))))
+    ;; The capability and KL references ran in one worker before the first library call, and each later
+    ;; section needed only one more, because its references start from dumped weights.
+    (require (and (fx= (len (s/split-lines (at done 3))) workers)
+                  (s/starts-with (at done 3) "0 capability capability;kl inside_taylor_small;"))
+             (cat "sm_" sm " workers:\n" (at done 3)))))
+
+;; Faults of the stand-ins, and the message that each must cause. The third word is the capability.
+(def- faults () -> (list any)
+  (list
+    (vec "plan" "FP8 slab mismatch" "9")
+    (vec "overlap" "Expected failure on off_grad==off_w_base, got 0" "9")
+    (vec "g1" "Expected GRPO G=1 rejection, got 0" "9")
+    (vec "oob" "Expected OOB token rejection, got 0" "9")
+    (vec "probe" "Expected rejection of step_pretrain while pending_probe==1" "9")
+    (vec "grads-nan" "at_engine_dump_grads_f32 returned a value that is not finite" "9")
+    (vec "grads-wrong" "pretrain_d64_untied FAILED: cos=-0.000003" "9")
+    (vec "rollback" "the overflowing AdamW step was not rejected" "9")
+    (vec "traj-drift" "100-step loss drift too high" "9")
+    (vec "lora-drift" "LoRA full_layer vs none mismatch" "9")
+    (vec "empty" "an all-ignored probe was not skipped" "9")
+    (vec "graph" "Step-1 Graph vs Eager mismatch!" "9")
+    (vec "grpo-clip" "the clipped step" "9")
+    (vec "skip-grads" "grad_slab must be strictly zeroed" "9")
+    (vec "fp8-guard" "Expected AT_ERR_UNSUPPORTED (-6) on sm_8x, got 0" "8")
+    (vec "fp8-sticky" "Sticky found_nonfinite flag did not survive" "9")
+    (vec "kl" "inside_taylor_small KL parity failed" "9")
+    (vec "worker" "reference worker returned 3, expected 0" "9")
+    (vec "short" "bytes of pretrain_d64_untied/grads.bin, expected" "9")
+    (vec "ref-nan" "pretrain_d64_untied: a value is not finite" "9")
+    (vec "loss-nan" "pretrain_d64_untied: a loss is not finite" "9")
+    (vec "traj-nan" "a reference loss is not finite" "9")
+    (vec "rollback-nowrite" "at_engine_dump_grads_f32 returned a value that is not finite" "9")
+    (vec "rollback-partial" "at_engine_dump_grads_f32 returned a value that is not finite" "9")
+    (vec "torchao-flag" "the torchao record is incomplete" "9")
+    (vec "torchao-seven" "the torchao record is incomplete" "9")
+    (vec "torchao-truncated" "the torchao record is incomplete" "9")
+    (vec "boundary" "pretrain_d64_untied FAILED: cos=0.999900" "9")
+    (vec "fp8-scalar-inf" "fp8_pretrain_d64_none: a loss is not finite" "9")
+    (vec "plan13" "13-region mismatch" "9")
+    (vec "rollback-weights" "the rollback changed the weights" "9")
+    (vec "near-zero" "the reference is near zero" "9")
+    (vec "replay" "Deterministic replay mismatch" "9")
+    (vec "clip-nan" "bad GRPO metrics" "9")
+    (vec "grpo-skip" "the atomic skip" "9")
+    (vec "fp8-grads" "FP8 gradient cosine too low" "9")
+    (vec "fp8-lora-grads" "FP8 LoRA full vs none grad bit mismatch" "9")
+    (vec "fp8-lora-commit" "the FP8 LoRA commits" "9")
+    (vec "fp8-lora-weights" "FP8 LoRA full vs none committed weight bit mismatch" "9")
+    (vec "fp8-grpo-clean" "the clean FP8 GRPO window" "9")
+    (vec "fp8-grpo-control" "the control" "9")
+    (vec "fp8-grpo-rollback" "the FP8 GRPO rollback" "9")
+    (vec "fp8-grpo-recovery" "the recovery steps" "9")
+    (vec "fp8-grpo-drift" "FP8 GRPO recovery drifted" "9")
+    (vec "fp8-converge" "FP8 did not converge" "9")
+    (vec "fp8-bf16" "max_loss_diff vs BF16 too high" "9")
+    (vec "fp8-torchao" "max_loss_diff vs torchao Float8 too high" "9")
+    (vec "det-replay" "FP8 deterministic replay mismatch" "9")
+    (vec "fp8-graph" "FP8 graph vs eager mismatch" "9")
+    (vec "kl-branch" "does not sit where its name says" "9")
+    (vec "boundary2" "pretrain_d64_untied FAILED: cos=0.999900" "9")
+    (vec "norm-boundary" "pretrain_d64_untied FAILED: cos=0.000000" "9")
+    (vec "lora-nowrite" "at_engine_dump_lora_f32 returned a value that is not finite" "9")
+    (vec "init-probe" "init_weights during a probe" "9")
+    (vec "dup-apply" "a duplicate apply" "9")
+    (vec "ignored-apply" "an all-ignored probe armed the apply" "9")
+    (vec "rel-l2" "pretrain_d64_untied FAILED" "9")
+    (vec "loss-limit" "pretrain_d64_untied FAILED" "9")
+    (vec "gnorm-nan" "a step loss is not finite" "9")
+    (vec "empty-drift" "the empty window drifted" "9")
+    (vec "a0-delta" "A=0 with a huge delta" "9")
+    (vec "fp8-skip-grads" "the FP8 GRPO rollback" "9")
+    (vec "ref-gnorm-nan" "a reference loss or gradient norm is not finite" "9")
+    (vec "kl-cos" "KL parity failed" "9")))
+
+(def- check-faults ((dir str) (cases (list any))) -> bool (!fs !exec !try)
+  (if (null cases)
+    t
+    (let* ((c (car cases))
+           (r (at (run dir (list (cons "AT_GATE_FAULT" (at c 0)) (cons "AT_GATE_SM" (at c 2)))) 0)))
+      (require (and (fx= (at r 0) 1) (holds-p (at r 2) (at c 1)) (not (holds-p (at r 1) "ALL CHECKS PASSED")))
+               (cat "fault " (at c 0) ": status " (str (at r 0)) "\n" (at r 1) (at r 2)))
+      (check-faults dir (cdr cases)))))
+
+;; ---- The worker process ----
+
+(def- script! ((dir str) (fault str) (body str)) -> bool (!io !fs !exec !try)
+  (write-file (cat dir "/log") "")
+  (let ((r (sh/exec-env (list (cons "AT_GATE_FAULT" fault) (cons "AT_GATE_LOG" (cat dir "/log")) (cons "TMPDIR" dir))
+                        (list "timeout" "-k" "2" "900" "sh" "-c" body "sh" dir) "")))
+    (require (fx= (at r 0) 0) (cat "worker process: status " (str (at r 0)) "\n" (at r 1) (at r 2)))
+    (if (holds-p (at r 1) "[SKIP]") (print (s/trim (at r 1))))))
+
+;; Entries of PATH without a python3 keep the gate busy while it starts the worker, so a command line that
+;; carried the environment would be seen. Only the children this test started are inspected, under a marker
+;; unique to this run, and a child that couldn't be read at all is a skip rather than a silent pass.
+(def- check-secret ((dir str)) -> bool (!io !fs !exec !try)
+  (script! dir ""
+    (cat "mv $1/bin/python3 $1/bin/python3.real\n"
+         "printf '#!/bin/sh\\nsleep 0.3\\nexec %s/bin/python3.real \"$@\"\\n' $1 > $1/bin/python3; chmod +x $1/bin/python3\n"
+         "m=secret-$$-$(basename $1); export AT_GATE_SECRET=$m "
+         "PATH=\"$(printf '%060000d' 0 | sed 's/0/x:/g')$1/bin:/usr/bin:/bin\"\n"
+         "\"$1/gate\" --lib \"$1/libalien_train_cuda.so\" > /dev/null & g=$!; PATH=/usr/bin:/bin; seen=0\n"
+         "while kill -0 $g 2> /dev/null; do\n"
+         "  for c in $(ps --ppid $g -o pid= 2> /dev/null); do\n"
+         "    cmd=$(tr '\\0' ' ' < /proc/$c/cmdline 2> /dev/null); [ -n \"$cmd\" ] || continue; seen=1\n"
+         "    case \"$cmd\" in *\"$m\"*) echo 'a command line shows the environment'; kill $g; exit 1;; esac\n"
+         "  done\ndone\nwait $g || exit 1\n"
+         "[ $seen = 1 ] || echo '[SKIP] gate_a_parity environment test: no child cmdline could be read'")))
+
+;; The real gate-a recipe, in a mirror of the checkout whose library needs a CUDA library that only a relative
+;; CUDA_LIB can find, exactly as a CUDA install outside the loader cache behaves.
+(def- check-make ((dir str)) -> bool (!io !fs !exec !try)
+  (script! dir ""
+    (cat "command -v make > /dev/null || { echo '[SKIP] gate_a_parity make recipe: make not found'; exit 0; }\n"
+         "set -e; m=$1/mirror; mkdir -p $m/ext/ml/train $m/build $m/lib $m/bench/ml/train $m/bench/ml/diffusion $1/cuda\n"
+         "cp lib/*.aln $m/lib/; cp bench/ml/train/gate_a_parity.aln bench/ml/train/gate_a_parity.py $m/bench/ml/train/\n"
+         "cp bench/ml/diffusion/bench_h100_synthetic_core.aln $m/bench/ml/diffusion/; ln -s \"$PWD/build/alien\" $m/build/alien\n"
+         "cp ext/ml/train/Makefile $m/ext/ml/train/\n"
+         "cc -shared -x c /dev/null -Wl,-soname,libat_fake_cuda.so -o $1/cuda/libat_fake_cuda.so\n"
+         "build/alien -O2 --lib-dir lib --lib-dir bench/ml/diffusion --lib-dir ext/ml/train "
+         "--lib-dir tests/ml/train --lib --file tests/ml/train/gate_a_parity_mock.aln "
+         "--link-dir $1/cuda --link-lib at_fake_cuda --link-shared $m/ext/ml/train/libalien_train_cuda.so > /dev/null\n"
+         "PATH=$1/bin:/usr/bin:/bin timeout -k 2 600 make -C $m/ext/ml/train -o libalien_train_cuda.so gate-a "
+         "CUDA_LIB=../../../../cuda > $1/make.log 2>&1 || { cat $1/make.log; exit 1; }\n"
+         "grep -q 'ALL CHECKS PASSED' $1/make.log")))
+
+(def- cli ((dir str) (args StrList)) -> Result !exec
+  (sh/exec-cmd (append (list "timeout" "-k" "2" "60" (cat dir "/gate")) args) ""))
+
+(def- check-cli ((dir str)) -> bool !exec
+  (let ((help (cli dir (list "--help"))) (none (cli dir nil)) (bad (cli dir (list "--nope")))
+        (missing (cli dir (list "--lib" (cat dir "/nope.so")))))
+    (require (and (fx= (at help 0) 0) (holds-p (at help 1) "--lib LIB")) "--help")
+    (require (and (fx= (at none 0) 2) (holds-p (at none 2) "--lib is required")) "no --lib")
+    (require (fx= (at bad 0) 2) "an unknown option")
+    (require (and (fx= (at missing 0) 1) (holds-p (at missing 2) "cannot load")) "a missing library")))
+
+(def- check-program ((dir str)) -> bool (!io !fs !exec !try)
+  (sh/exec-cmd (list "mkdir" (cat dir "/bin")) "")
+  (build! (list "--lib" "--file" "tests/ml/train/gate_a_parity_mock.aln" "--link-shared" (cat dir "/libalien_train_cuda.so")))
+  (build! (list "--file" "tests/ml/train/gate_a_parity_mock_worker.aln" "--bin" (cat dir "/bin/python3")))
+  (build! (list "--file" "bench/ml/train/gate_a_parity.aln" "--out-obj" (cat dir "/gate.o")))
+  (let ((r (sh/exec-cmd (list "cc" "-O2" (cat dir "/gate.o") "-ldl" "-lpthread" "-lm" "-o" (cat dir "/gate")) "")))
+    (require (fx= (at r 0) 0) (cat "linking the gate: " (at r 2))))
+  (check-run dir "9" (report-9) "adcd0f9bec10594396a2b3f6340f6a5c1a1e0e1cd4ef7bd627f3fb70bcda5012"
+             "25d456ebd70abe9bdaf600f2b955739a37f199fa6ea124d0c31caaa4e319fd7f" 454 4)
+  (check-run dir "8" (report-8) "9d84acae512efd1fa5511c641cac12f7687b3a3357188a028ed57aa658934c47"
+             "3757982f0de8adee5ccd202793230b6ca71948059aa11d5a6cd6d8749da5d93e" 264 3)
+  ;; A torchao trajectory, which the recorded runs had no torchao for, still goes through the checks.
+  (let* ((done (run dir (list (cons "AT_GATE_TORCHAO" "1")))) (r (at done 0)))
+    (require (and (fx= (at r 0) 0) (holds-p (at r 1) "max_diff_torchao=0.002000")
+                  (holds-p (at done 2) "\"torchao_float8_checked\": true")
+                  (holds-p (at done 2) "\"torchao_converted_linears\": 8"))
+             (cat "torchao:\n" (at r 1) (at r 2))))
+  ;; Inputs the driver owns stay in memory, so the worker truncating their files changes no native call.
+  (let* ((done (run dir (list (cons "AT_GATE_FAULT" "kl-truncated")))) (r (at done 0)))
+    (require (and (fx= (at r 0) 0)
+                  (equal (hash (at done 1)) "adcd0f9bec10594396a2b3f6340f6a5c1a1e0e1cd4ef7bd627f3fb70bcda5012"))
+             (cat "truncated KL inputs:\n" (at r 1) (at r 2))))
+  (check-faults dir (faults))
+  (check-cli dir)
+  (check-secret dir)
+  (check-make dir))
+
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (check-rng)
+  ;; The gate links with the C library, so a host without a C compiler cannot build it at all.
+  (if (null (sh/which "cc"))
+    (print "[SKIP] gate_a_parity: cc not found")
+    (sh/with-temp-dir "gate_a_parity_test" check-program))
+  (print "ML_TRAIN_GATE_A_PARITY_ALL_PASSED")
+  0)

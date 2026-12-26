@@ -1,0 +1,107 @@
+;;; tests/ml/train/gate_a_parity_mock_core.aln -- The stand-in training math that gate_a_parity_mock.aln (the
+;;; CUDA library) and gate_a_parity_mock_worker.aln (PyTorch) share, so that the reference lands near the engine
+;;; without either one seeing the other. A loss comes from the window alone, gradients are one pattern with a
+;;; little noise on the reference side, and the KL differences grow with the adapter that produced them.
+
+(module gate_a_parity_mock_core
+  (import bench_h100_synthetic_core :as np)
+  (export loss-of grads-of ref-grads-of boundary-of boundary2-of norm-boundary-of zeros f64s kl-diff kl-mean i32-at f32-at)
+
+  (def i32-at ((b str) (i i64)) -> i64
+    (let ((v (bytes-u32-at b (fx* i 4)))) (if (fx>= v 2147483648) (fx- v 4294967296) v)))
+
+  (def f32-at ((b str) (i i64)) -> f64 (f32-bits->f64 (bytes-u32-at b (fx* i 4))))
+
+  ;; A loss that adds up over valid tokens, so that a reference summing microbatches lands on it too.
+  (def- loss-sum ((ids str) (tgts str) (i i64) (n i64) (valid i64) (acc f64)) -> f64
+    (cond ((fx>= i n) (if (fx= valid 0) 2.5 (f64/ acc (f64 valid))))
+          ((fx= (i32-at tgts i) -100) (loss-sum ids tgts (fx+ i 1) n valid acc))
+          (t (loss-sum ids tgts (fx+ i 1) n (fx+ valid 1)
+                       (f64+ acc (f64+ 2.5 (f64+ (f64/ (f64 (fxmod (i32-at tgts i) 97)) 500.0)
+                                                 (f64/ (f64 (fxmod (i32-at ids i) 13)) 1000.0))))))))
+
+  (def loss-of ((ids str) (tgts str)) -> f64 (loss-sum ids tgts 0 (fx/ (len ids) 4) 0 0.0))
+
+  (def- grad-at ((i i64)) -> f64
+    (f64+ (f64* (f64 (fx- (fxmod i 13) 6)) 0.001) (f64* (f64 (fx- (fxmod i 7) 3)) 0.0001)))
+
+  (def- build ((i i64) (n i64) (ref bool) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (build (fx+ i 1) n ref
+             (strbuf-push-u32! sb (f64->f32-bits (f64* (grad-at i)
+                                                       (if ref (f64+ 1.0 (f64* (f64 (fx- (fxmod i 5) 2)) 0.001)) 1.0)))))))
+
+  (def grads-of ((n i64)) -> str (build 0 n nil (strbuf-new (fx* n 4))))
+  (def ref-grads-of ((n i64)) -> str (build 0 n t (strbuf-new (fx* n 4))))
+
+  ;; The pinned cosine boundary: ones against 6,439 lanes each way at 1 +/- 0.162747 and ones elsewhere,
+  ;; whose true cosine over the 1,705,216 lanes of the first pre-training case is 0.999900000000537.
+  ;; That clears the bare 0.9999 limit, and only the margin at the limit rejects it.
+  (def- boundary-loop ((i i64) (n i64) (ref bool) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (boundary-loop (fx+ i 1) n ref
+                     (strbuf-push-u32! sb (f64->f32-bits (cond ((or (not ref) (fx>= i 12878)) 1.0)
+                                                               ((fx< i 6439) 1.162747)
+                                                               (t 0.837253)))))))
+
+  (def boundary-of ((n i64) (ref bool)) -> str (boundary-loop 0 n ref (strbuf-new (fx* n 4))))
+
+  ;; A second boundary the reviewer found: the old NumPy formula puts its cosine below 0.9999 while a
+  ;; compensated sum puts it 2.5e-12 above, so only a margin wider than NumPy's rounding error rejects it.
+  (def- boundary2-loop ((i i64) (n i64) (ref bool) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (boundary2-loop (fx+ i 1) n ref
+                      (strbuf-push-u32! sb (cond ((and ref (fx= i 0)) 1065827699)
+                                                 ((and ref (fx= i 1)) 1064404250)
+                                                 ((fx< i 32) 1065353216)
+                                                 ((fx= i 32) (if ref 986001965 0))
+                                                 (ref 839661452)
+                                                 (t 843998416))))))
+
+  (def boundary2-of ((n i64) (ref bool)) -> str (boundary2-loop 0 n ref (strbuf-new (fx* n 4))))
+
+  ;; A reference whose norm the old NumPy formula puts just above 1e-6, where it rejects a zero gradient, while a
+  ;; compensated sum puts it just below, so only the margin at that limit rejects it too.
+  (def- norm-loop ((i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (norm-loop (fx+ i 1) n
+                 (strbuf-push-u32! sb (cond ((fx< i 32) 876466178) ((fx= i 32) 784376264) (t 663875909))))))
+
+  (def norm-boundary-of ((n i64)) -> str (norm-loop 0 n (strbuf-new (fx* n 4))))
+
+  (def zeros ((n i64)) -> str (bytes-from-tvec (u8-vec-make n 0) 0 n))
+
+  (def- build-f64 ((xs (list f64)) (sb !strbuf)) -> str
+    (if (null xs) (strbuf-to-str sb) (build-f64 (cdr xs) (strbuf-push-u64! sb (f64->bits (car xs))))))
+
+  (def f64s ((xs (list f64))) -> str (build-f64 xs (strbuf-new (fx* (len xs) 8))))
+
+  (def- squares ((b str) (i i64) (n i64) (acc f64)) -> f64
+    (if (fx>= i n)
+      acc
+      (let ((v (f32-at b i))) (squares b (fx+ i 1) n (f64+ acc (f64* v v))))))
+
+  ;; Root mean square of an adapter.
+  (def- rms ((b str)) -> f64 (f64sqrt (f64/ (squares b 0 (fx/ (len b) 4) 0.0) (f64 (fx/ (len b) 4)))))
+
+  ;; The signed log-probability difference of token i, wide enough at the largest scale to leave the Taylor
+  ;; branch for more than a hundred tokens and narrow enough at the smallest to stay inside it.
+  (def- diff-at ((scale f64) (i i64)) -> f64
+    (f64* (f64* scale 8.0) (f64/ (f64 (fx- (fxmod (fx* i 37) 101) 50)) 50.0)))
+
+  (def- diffs ((scale f64) (i i64) (acc (list f64))) -> (list f64)
+    (if (fx>= i 256) (reverse acc) (diffs scale (fx+ i 1) (cons (diff-at scale i) acc))))
+
+  (def kl-diff ((lora str)) -> str (f64s (diffs (rms lora) 0 nil)))
+
+  (def- kl-sum ((scale f64) (i i64) (acc f64)) -> f64
+    (if (fx>= i 256)
+      acc
+      (let ((d (diff-at scale i)))
+        (kl-sum scale (fx+ i 1) (f64+ acc (f64- (f64- (np/pure-exp d) 1.0) d))))))
+
+  (def kl-mean ((lora str)) -> f64 (f64/ (kl-sum (rms lora) 0 0.0) 256.0)))

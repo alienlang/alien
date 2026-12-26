@@ -37,6 +37,7 @@
           bf16-safetensors-header cond-dit-header cond-flux-header u64-le-bytes
           pure-exp pure-log to-f32-bits f32-bits->bf16-u16
           pcg-init-state gen-bf16-tile-zig gen-bf16-tile gen-f32-chunk-state gen-f32-stream gen-i32-repeat gen-u8-stream
+          np-rng-init np-rng-ints np-rng-normals
           all-workloads workload-by-id
           utf8-valid? has-ctrl-byte? validate-out-json-path
           split-clean-segs segs-has-dotdot? path-basename path-dirname
@@ -657,8 +658,14 @@
   (defmacro pcg-last-double (st)
     `(f64* (f64 (fxor (fxshr (i64-vec-ref ,st 11) 11) (fxshl (i64-vec-ref ,st 10) 21))) 1.1102230246251565e-16))
 
+  ;; Float32 bits of a sample times its scale. exact keeps both in binary64 until the cast, which is what
+  ;; (standard_normal(count) * scale).astype(float32) does; otherwise the sample rounds to float32 first,
+  ;; matching the tiles this core already generated.
+  (def- zig-bits ((x f64) (scale f64) (exact bool)) -> i64
+    (f64->f32-bits (f64* (if exact x (f32-round x)) scale)))
+
   ;; Tail rejection loop for NumPy random_standard_normal when idx == 0; stores scaled f32 bits into st[12].
-  (def- zig-tail-f32! ((st !i64-vec) (rabs i64) (scale-f32 f64)) -> !i64-vec
+  (def- zig-tail-f32! ((st !i64-vec) (rabs i64) (scale-f32 f64) (exact bool)) -> !i64-vec
     (let* (((s1 !i64-vec) (pcg-next! st))
            (u1 (pcg-last-double s1))
            ((s2 !i64-vec) (pcg-next! s1))
@@ -668,12 +675,12 @@
       (if (f64> (f64+ yy yy) (f64* xx xx))
         (let* ((val (f64+ 3.6541528853610088 xx))
                (sv (if (fx= (fxand (fxshr rabs 8) 1) 1) (f64- 0.0 val) val))
-               (u32 (f64->f32-bits (f64* (f32-round sv) scale-f32))))
+               (u32 (zig-bits sv scale-f32 exact)))
           (i64-vec-set s2 12 u32))
-        (zig-tail-f32! s2 rabs scale-f32))))
+        (zig-tail-f32! s2 rabs scale-f32 exact))))
 
   ;; Draw one exact NumPy standard_normal sample, cast to f32, multiply by scale-f32, and store u32 bits in st[12].
-  (def- zig-draw-f32! ((zig ZigTable) (st !i64-vec) (scale-f32 f64)) -> !i64-vec
+  (def- zig-draw-f32! ((zig ZigTable) (st !i64-vec) (scale-f32 f64) (exact bool)) -> !i64-vec
     (let* (((s1 !i64-vec) (pcg-next! st))
            (hi (i64-vec-ref s1 10))
            (lo (i64-vec-ref s1 11))
@@ -684,8 +691,8 @@
            (x (if (fx= sign 1) (f64- 0.0 x0) x0)))
       (cond
         ((fx< rabs (i64-vec-ref (zigtable-ki zig) idx))
-         (i64-vec-set s1 12 (f64->f32-bits (f64* (f32-round x) scale-f32))))
-        ((fx= idx 0) (zig-tail-f32! s1 rabs scale-f32))
+         (i64-vec-set s1 12 (zig-bits x scale-f32 exact)))
+        ((fx= idx 0) (zig-tail-f32! s1 rabs scale-f32 exact))
         (t
          (let* (((s2 !i64-vec) (pcg-next! s1))
                 (u (pcg-last-double s2))
@@ -693,8 +700,8 @@
                 (f-cur (f64-vec-ref fi idx))
                 (f-prev (f64-vec-ref fi (fx- idx 1))))
            (if (f64< (f64+ (f64* (f64- f-prev f-cur) u) f-cur) (pure-exp (f64* -0.5 (f64* x x))))
-             (i64-vec-set s2 12 (f64->f32-bits (f64* (f32-round x) scale-f32)))
-             (zig-draw-f32! zig s2 scale-f32)))))))
+             (i64-vec-set s2 12 (zig-bits x scale-f32 exact))
+             (zig-draw-f32! zig s2 scale-f32 exact)))))))
 
   ;; Exact IEEE-754 binary64 -> binary32 bits via hardware builtin.
   (def to-f32-bits ((x f64)) -> i64
@@ -709,7 +716,7 @@
   (def- fill-bf16-zig-loop ((out !u8-vec) (zig ZigTable) (st !i64-vec) (i i64) (n i64) (scale-f32 f64)) -> !u8-vec
     (if (fx>= i n)
       out
-      (let* (((st1 !i64-vec) (zig-draw-f32! zig st scale-f32))
+      (let* (((st1 !i64-vec) (zig-draw-f32! zig st scale-f32 nil))
              (bf (f32-bits->bf16-u16 (i64-vec-ref st1 12)))
              (off (fxshl i 1))
              ((o1 !u8-vec) (u8-vec-set out off (fxand bf 255)))
@@ -729,21 +736,21 @@
     (gen-bf16-tile-zig (make-zig-table) seed n-elems scale))
 
   ;; Fill count F32 little-endian words from stateful PCG64 + Ziggurat, returning (cons bytes next-state).
-  (def- fill-f32-zig-loop ((out !u8-vec) (zig ZigTable) (st !i64-vec) (i i64) (count i64) (nb i64) (scale-f32 f64)) -> (pair str i64-vec)
+  (def- fill-f32-zig-loop ((out !u8-vec) (zig ZigTable) (st !i64-vec) (i i64) (count i64) (nb i64) (scale-f32 f64) (exact bool)) -> (pair str i64-vec)
     (if (fx>= i count)
       (cons (bytes-from-tvec out 0 nb) (pcg-freeze st))
-      (let* (((st1 !i64-vec) (zig-draw-f32! zig st scale-f32))
+      (let* (((st1 !i64-vec) (zig-draw-f32! zig st scale-f32 exact))
              (u32 (i64-vec-ref st1 12))
              (off (fxshl i 2))
              ((o1 !u8-vec) (u8-vec-set-u32 out off u32)))
-        (fill-f32-zig-loop o1 zig st1 (fx+ i 1) count nb scale-f32))))
+        (fill-f32-zig-loop o1 zig st1 (fx+ i 1) count nb scale-f32 exact))))
 
   ;; Generate count exact NumPy F32 bytes continuing from 10-element PCG64 state, returning (cons bytes next-state).
   (def gen-f32-chunk-state ((zig ZigTable) (state i64-vec) (count i64) (scale f64)) -> (pair str i64-vec)
     (let* ((nb (fxshl count 2))
            (scale-f32 (f32-round scale))
            ((st !i64-vec) (pcg-thaw state (i64-vec-make 13 0) 0)))
-      (fill-f32-zig-loop (u8-vec-make nb 0) zig st 0 count nb scale-f32)))
+      (fill-f32-zig-loop (u8-vec-make nb 0) zig st 0 count nb scale-f32 nil)))
 
   ;; Generate count exact NumPy F32 bytes from fresh seed (convenience wrapper for unit checks).
   (def gen-f32-stream ((zig ZigTable) (seed i64) (count i64) (scale f64)) -> str
@@ -763,6 +770,68 @@
     (let* ((cap (fxand (fx+ n 7) -8))
            ((st !i64-vec) (pcg-thaw (pcg-init-state seed) (i64-vec-make 12 0) 0)))
       (bytes-from-tvec (fill-u8-loop (u8-vec-make cap 0) st 0 cap) 0 n)))
+
+  ;; A whole np.random.default_rng(seed) stream lives in 12 slots: the PCG64 state of pcg-init-state, then the
+  ;; has_uint32 flag and buffered high word that NumPy keeps between draws, also across standard_normal calls.
+  (def np-rng-init ((seed i64)) -> i64-vec
+    (let ((st (pcg-init-state seed)))
+      (i64-vec-from-list (list (i64-vec-ref st 0) (i64-vec-ref st 1) (i64-vec-ref st 2) (i64-vec-ref st 3)
+                               (i64-vec-ref st 4) (i64-vec-ref st 5) (i64-vec-ref st 6) (i64-vec-ref st 7)
+                               (i64-vec-ref st 8) (i64-vec-ref st 9) 0 0))))
+
+  ;; Thaw a stream into mutable slots: PCG64, its output at 10/11, a draw at 12, has_uint32 at 13, the word at 14.
+  (def- np-thaw ((state i64-vec)) -> !i64-vec
+    (i64-vec-set (i64-vec-set (pcg-thaw state (i64-vec-make 15 0) 0) 13 (i64-vec-ref state 10))
+                 14 (i64-vec-ref state 11)))
+
+  (def- np-freeze ((st i64-vec)) -> i64-vec
+    (i64-vec-from-list (list (i64-vec-ref st 0) (i64-vec-ref st 1) (i64-vec-ref st 2) (i64-vec-ref st 3)
+                             (i64-vec-ref st 4) (i64-vec-ref st 5) (i64-vec-ref st 6) (i64-vec-ref st 7)
+                             (i64-vec-ref st 8) (i64-vec-ref st 9) (i64-vec-ref st 13) (i64-vec-ref st 14))))
+
+  ;; Next uint32 into slot 12: the buffered word, or the low word of a fresh PCG64 output whose high word stays buffered.
+  (def- np-next-u32! ((st !i64-vec)) -> !i64-vec
+    (if (fx= (i64-vec-ref st 13) 1)
+      (i64-vec-set (i64-vec-set st 12 (i64-vec-ref st 14)) 13 0)
+      (let* (((s1 !i64-vec) (pcg-next! st)) (lo (i64-vec-ref s1 11)) (hi (i64-vec-ref s1 10)))
+        (i64-vec-set (i64-vec-set (i64-vec-set s1 12 lo) 13 1) 14 hi))))
+
+  ;; One bounded draw into slot 12 by Lemire's method, as NumPy draws integers(0, hi, dtype=int32).
+  (def- np-bounded! ((st !i64-vec) (hi i64)) -> !i64-vec
+    (let* (((s1 !i64-vec) (np-next-u32! st))
+           (m (u64* (i64-vec-ref s1 12) hi))
+           (lo (u64->fx (u64-and m 4294967295))))
+      (if (and (fx< lo hi) (fx< lo (fxmod (fx- 4294967296 hi) hi)))
+        (np-bounded! s1 hi)
+        (i64-vec-set s1 12 (u64->fx (u64-shr m 32))))))
+
+  (def- np-ints-loop ((out !u8-vec) (st !i64-vec) (i i64) (count i64) (hi i64)) -> (pair str i64-vec)
+    (if (fx>= i count)
+      (cons (bytes-from-tvec out 0 (fxshl count 2)) (np-freeze st))
+      (let (((s1 !i64-vec) (np-bounded! st hi)))
+        (np-ints-loop (u8-vec-set-u32 out (fxshl i 2) (i64-vec-ref s1 12)) s1 (fx+ i 1) count hi))))
+
+  ;; The int32 bytes of integers(0, hi, count, dtype=int32) on a stream, with the stream after the draw.
+  ;; A bound of one draws zeros without consuming the stream, as NumPy does.
+  (def np-rng-ints ((state i64-vec) (hi i64) (count i64)) -> (pair str i64-vec)
+    (cond ((or (fx<= hi 0) (fx> hi 2147483648) (fx< count 0)) (error "np-rng-ints: bad bound or count"))
+          ((fx= hi 1) (cons (bytes-from-tvec (u8-vec-make (fxshl count 2) 0) 0 (fxshl count 2)) state))
+          (t (np-ints-loop (u8-vec-make (fxshl count 2) 0) (np-thaw state) 0 count hi))))
+
+  ;; The float32 bytes of (standard_normal(count) * scale).astype(float32), where the sample and the product stay
+  ;; binary64 until the cast. The buffered uint32 of the stream survives, as it does in NumPy.
+  (def np-rng-normals ((state i64-vec) (count i64) (scale f64)) -> (pair str i64-vec)
+    (if (fx< count 0)
+      (error "np-rng-normals: bad count")
+      (let* ((nb (fxshl count 2))
+             ((st !i64-vec) (np-thaw state))
+             (done (fill-f32-zig-loop (u8-vec-make nb 0) (make-zig-table) st 0 count nb scale t))
+             (pcg (cdr done)))
+        (cons (car done)
+              (i64-vec-from-list (list (i64-vec-ref pcg 0) (i64-vec-ref pcg 1) (i64-vec-ref pcg 2) (i64-vec-ref pcg 3)
+                                       (i64-vec-ref pcg 4) (i64-vec-ref pcg 5) (i64-vec-ref pcg 6) (i64-vec-ref pcg 7)
+                                       (i64-vec-ref pcg 8) (i64-vec-ref pcg 9)
+                                       (i64-vec-ref state 10) (i64-vec-ref state 11)))))))
 
   ;; Fill repeated I32 little-endian words into !u8-vec out.
   (def- fill-i32-loop ((out !u8-vec) (i i64) (count i64) (val i64)) -> !u8-vec

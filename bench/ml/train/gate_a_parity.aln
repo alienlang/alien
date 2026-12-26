@@ -1,0 +1,1015 @@
+;;; bench/ml/train/gate_a_parity.aln -- Gate A numerical parity and ABI suite for libalien_train_cuda.so.
+;;;
+;;; This program calls the library through its C ABI and makes every decision. gate_a_parity.py, run with the
+;;; python3 of PATH, holds only the independent PyTorch reference: the model, its forward and backward passes,
+;;; and its optimiser. The checks run against that reference across:
+;;;   1. Pre-training (Dh=64 and 128, GQA, QK-Norm, Llama-3 RoPE smooth scaling, tied and untied embeddings,
+;;;      ckpt_mode=none vs full_layer, grad_accum=2 with unequal valid counts, T=512 multi-block KV), with an
+;;;      AdamW nonfinite rollback.
+;;;   2. LoRA SFT, GRPO (including A=0, beta_kl=0 and delta=+100 commit and atomic skip), a 100-step trajectory,
+;;;      deterministic replay, graph vs eager, and an empty all-ignored window.
+;;;   3. Hopper FP8 parity, or the fail-closed guard of a non-Hopper card, and signed GRPO KL against a binary64
+;;;      PyTorch oracle on both sides of |diff| < 0.25.
+;;;   4. Three-way arena plan parity and the negative ABI and split-step state machine.
+;;; Build and run it from the root of the checkout, which needs a CUDA device and a python3 with PyTorch:
+;;;   make -C ext/ml/train gate_a_parity
+;;;   ./ext/ml/train/gate_a_parity --lib ext/ml/train/libalien_train_cuda.so [--out report.json]
+;;; Exit status: 0 when every check passes, 1 at the first failure, 2 for a bad command line. When only this
+;;; program is killed, a running worker finishes its fixed amount of work and then exits, unless it hangs.
+;;; The CUDA capability and the signed-KL references need nothing from the engine, so one worker computes them
+;;; before any engine opens. Every other reference starts from weights that an engine dumps, so those run in
+;;; one worker per section, once that section's engines have produced them.
+(import bench_h100_synthetic_core :as np)
+(import sh :as sh)
+(import sjson :as j)
+(import str :as s)
+(type StrList (list str))
+(type Ints (list i64))
+(type F64s (list f64))
+(type Fields (list (pair str str)))
+(type Check (pair str str))
+(extern-c c-dlopen "dlopen" ((path c-str) (mode i32)) -> c-ptr)
+(extern-c c-dlsym "dlsym" ((h c-ptr) (sym c-str)) -> c-ptr)
+(extern-c c-dlerror "dlerror" () -> c-ptr)
+(extern-c c-calloc "calloc" ((n u64) (sz u64)) -> c-ptr)
+(extern-c c-free "free" ((p c-ptr)) -> void)
+(extern-c c-spawnp "posix_spawnp" ((pid c-ptr) (file c-str) (actions c-ptr) (attr c-ptr) (argv c-ptr) (envp c-ptr)) -> i32)
+(extern-c c-waitpid "waitpid" ((pid i32) (st c-ptr) (opts i32)) -> i32)
+(extern-c c-getenv "getenv" ((k c-str)) -> c-ptr)
+(extern-c c-errno "__errno_location" () -> c-ptr)
+;; A test configuration. The names are those of the table in mk-cfg.
+(struct Cfg (ints (map str i64)) (floats (map str f64)))
+;; The library, by symbol order of api-names, and the work directory of the reference worker.
+(struct Ctx (fns (vec int)) (dir str))
+;; A live engine with its arena plan, which destroy! frees.
+(struct Eng (h int) (plan int))
+;; The metrics of a step that the checks read.
+(struct Met (loss f64) (kl f64) (clip f64) (gnorm f64) (step int) (nonfinite i64) (skipped i64))
+(def- check! ((ok bool) (msg str)) -> bool (if ok t (error msg)))
+(def- ok! ((rc i64) (what str)) -> bool
+  (check! (fx= rc 0) (cat what " returned " (str rc) ", expected 0")))
+(def- finite-p ((x f64)) -> bool (u64< (u64-and (f64->bits x) 9223372036854775807) 9218868437227405312))
+
+;; f over a list, in order.
+(def- (each-loop a b !e) ((f (fn (a) b !e)) (xs (list a)) (acc (list b))) -> (list b) !e
+  (if (null xs) (reverse acc) (each-loop f (cdr xs) (cons (funcall f (car xs)) acc))))
+(def- (each a b !e) ((f (fn (a) b !e)) (xs (list a))) -> (list b) !e (each-loop f xs nil))
+
+;; ---- Configurations ----
+(def- int-keys () -> StrList
+  (list "mode" "L" "H" "I" "nh" "nkv" "Dh" "V" "qk" "tie" "B" "T" "K" "chunk" "P" "G" "r" "ckpt" "graph" "det" "fp8" "rope"))
+(def- float-keys () -> StrList (list "alpha" "theta" "factor"))
+(def- cfg-defaults () -> Cfg
+  (make-cfg
+    (map "mode" 0 "L" 2 "H" 256 "I" 512 "nh" 4 "nkv" 2 "Dh" 64 "V" 1024 "qk" 0 "tie" 0 "B" 2 "T" 64 "K" 1
+         "chunk" 64 "P" 0 "G" 0 "r" 0 "ckpt" 0 "graph" 0 "det" 1 "fp8" 0 "rope" 0)
+    (map "alpha" 32.0 "theta" 500000.0 "factor" 8.0 "z" 0.0 "clip" 0.2 "beta" 0.04 "wd" 0.1 "maxgn" 1.0)))
+(def- cfg-with ((c Cfg) (words StrList)) -> Cfg
+  (if (null words)
+    c
+    (let* ((kv (s/split-char (car words) "=")) (k (car kv)) (v (cadr kv))
+           (_ (check! (or (has (cfg-ints c) k) (has (cfg-floats c) k)) (cat "unknown configuration key " k))))
+      (cfg-with (if (has (cfg-floats c) k)
+                  (make-cfg (cfg-ints c) (put (cfg-floats c) k (f64 v)))
+                  (make-cfg (put (cfg-ints c) k (s/parse-int-strict v)) (cfg-floats c)))
+                (cdr words)))))
+;; A configuration from the defaults and words like "mode=1 L=2 r=16 beta=0.0".
+(def- mk-cfg ((spec str)) -> Cfg (cfg-with (cfg-defaults) (s/split-ws spec)))
+(def- ci ((c Cfg) (k str)) -> i64 (map-get-or (cfg-ints c) k 0))
+(def- cf ((c Cfg) (k str)) -> f64 (map-get-or (cfg-floats c) k 0.0))
+(def- tokens ((c Cfg)) -> i64 (fx* (fx* (ci c "K") (ci c "B")) (ci c "T")))
+;; Logical unpadded base elements: the embeddings, each layer, and the final norm.
+(def- n-base ((c Cfg)) -> i64
+  (let* ((h (ci c "H")) (i (ci c "I")) (dh (ci c "Dh")) (q (fx* (ci c "nh") dh)) (kv (fx* (ci c "nkv") dh)))
+    (fx+ (fx* (fx* (ci c "V") h) (fx- 2 (ci c "tie")))
+         (fx+ (fx* (ci c "L")
+                   (fx+ (fx* (fx+ q (fx* 2 kv)) h) (fx+ (fx* h q) (fx+ (fx* (fx* 2 i) h)
+                     (fx+ (fx* h i) (fx+ (fx* 2 h) (fx* (ci c "qk") (fx* 2 dh))))))))
+              h))))
+;; Logical LoRA elements of all seven projections of each layer.
+(def- n-lora ((c Cfg)) -> i64
+  (let* ((h (ci c "H")) (i (ci c "I")) (r (ci c "r")) (q (fx* (ci c "nh") (ci c "Dh"))) (kv (fx* (ci c "nkv") (ci c "Dh"))))
+    (fx* (ci c "L") (fx* r (fx+ (fx* 7 h) (fx+ (fx* 2 q) (fx+ (fx* 2 kv) (fx* 3 i))))))))
+;; AtConfig of alien_train_cuda.h: 176 bytes, 27 int32 fields, 14 floats, then vram_budget_bytes, which is 0.
+(def- pack-ints! ((p int) (i i64) (xs Ints)) -> i64 !ffi
+  (if (null xs) 0 (progn (ffi-write-i32 p (fx* i 4) (car xs)) (pack-ints! p (fx+ i 1) (cdr xs)))))
+(def- pack-floats! ((p int) (i i64) (xs F64s)) -> i64 !ffi
+  (if (null xs) 0 (progn (ffi-write-f32 p (fx* i 4) (car xs)) (pack-floats! p (fx+ i 1) (cdr xs)))))
+(def- cfg-ptr ((c Cfg)) -> int !ffi
+  (let ((p (c-calloc 1 176)))
+    (check! (not (= p 0)) "calloc failed")
+    (pack-ints! p 0 (list 2 176 (ci c "mode") 0 (ci c "L") (ci c "H") (ci c "I") (ci c "nh") (ci c "nkv") (ci c "Dh")
+                          (ci c "V") (ci c "qk") (ci c "tie") -100 (ci c "B") (ci c "T") (ci c "K") (ci c "chunk")
+                          (ci c "P") (ci c "G") (ci c "r") (ci c "ckpt") (ci c "graph") (ci c "det") (ci c "fp8")
+                          (ci c "rope") 8192))
+    (pack-floats! p 27 (list (cf c "alpha") 1.0e-5 (cf c "theta") (cf c "factor") 1.0 4.0 (cf c "z") (cf c "clip")
+                             (cf c "beta") (cf c "wd") 0.9 0.95 1.0e-8 (cf c "maxgn")))
+    p))
+;; The configuration for the reference worker: the integers in int-keys order, then the float32 bits of each
+;; float the worker reads, because the fields of AtConfig are float32 and the reference must use the values that the engine got.
+(def- cfg-words ((c Cfg) (keys StrList) (ints bool)) -> StrList
+  (each (lambda ((k str)) -> str (str (if ints (ci c k) (f64->f32-bits (cf c k))))) keys))
+(def- cfg-text ((c Cfg)) -> str
+  (cat (string-join (cfg-words c (int-keys) t) " ") "\n" (string-join (cfg-words c (float-keys) nil) " ") "\n"))
+
+;; ---- The library ----
+(def- api-names () -> StrList
+  (list "at_compute_plan" "at_engine_create" "at_engine_destroy" "at_engine_discard_grads"
+        "at_engine_init_weights" "at_engine_load_base_bf16" "at_engine_load_weights_f32" "at_engine_dump_weights_f32"
+        "at_engine_load_lora_f32" "at_engine_dump_lora_f32" "at_engine_dump_grads_f32" "at_engine_apply_optim_only"
+        "at_engine_step_pretrain" "at_engine_step_lora_sft" "at_engine_step_grpo" "at_engine_step_fwd_bwd_only"))
+(def- resolve ((dl int) (names StrList)) -> (vec int) !ffi
+  (apply vec (each (lambda ((name str)) -> int
+                     (let ((fp (c-dlsym dl name)))
+                       (check! (not (= fp 0)) (cat "the library has no " name)) fp))
+                   names)))
+(def- load-api ((path str)) -> (vec int) !ffi
+  (let ((dl (c-dlopen path 2)))
+    (if (= dl 0)
+      (let ((e (c-dlerror)))
+        (error (cat "cannot load " path ": " (if (= e 0) "unknown error" (or (ffi-read-cstr e 1024) "unknown error")))))
+      (resolve dl (api-names)))))
+(def- fn ((x Ctx) (i i64)) -> int (at (ctx-fns x) i))
+(def- alloc ((n i64)) -> int !ffi (let ((p (c-calloc 1 (if (fx< n 1) 1 n)))) (check! (not (= p 0)) "calloc failed") p))
+;; A C buffer holding bytes, or NULL for no buffer at all.
+(def- buf-of ((b str)) -> int !ffi
+  (if (equal b "") 0 (let ((p (alloc (len b)))) (ffi-write-bytes p (len b) b) p)))
+(def- plan-call ((x Ctx) (c Cfg)) -> (pair i64 int) !ffi
+  (let* ((cp (cfg-ptr c)) (plan (alloc 1136)) (rc (call-c-fn (c-fn (c-ptr c-ptr) -> i32) (fn x 0) cp plan)))
+    (c-free cp)
+    (cons rc plan)))
+(def- plan! ((x Ctx) (c Cfg)) -> int !ffi
+  (let ((r (plan-call x c))) (ok! (car r) "at_compute_plan") (cdr r)))
+(def- plan-rc ((x Ctx) (c Cfg)) -> i64 !ffi (let ((r (plan-call x c))) (c-free (cdr r)) (car r)))
+;; An engine for a configuration and a plan, with the status of the creation.
+(def- create ((x Ctx) (c Cfg) (plan int)) -> (pair i64 Eng) !ffi
+  (let* ((cp (cfg-ptr c)) (cell (alloc 8))
+         (rc (call-c-fn (c-fn (c-ptr c-ptr c-ptr) -> i32) (fn x 1) cp plan cell))
+         (h (ffi-read-ptr cell 0)))
+    (c-free cp)
+    (c-free cell)
+    (cons rc (make-eng h plan))))
+(def- engine-on! ((x Ctx) (c Cfg) (plan int)) -> Eng !ffi
+  (let ((made (create x c plan))) (ok! (car made) "at_engine_create") (cdr made)))
+(def- engine! ((x Ctx) (c Cfg)) -> Eng !ffi (engine-on! x c (plan! x c)))
+(def- destroy-h! ((x Ctx) (e Eng)) -> bool !ffi
+  (ok! (call-c-fn (c-fn (c-ptr) -> i32) (fn x 2) (eng-h e)) "at_engine_destroy"))
+(def- destroy! ((x Ctx) (e Eng)) -> bool !ffi (destroy-h! x e) (c-free (eng-plan e)) t)
+(def- init! ((x Ctx) (e Eng) (seed i64)) -> bool !ffi
+  (ok! (call-c-fn (c-fn (c-ptr u64) -> i32) (fn x 4) (eng-h e) seed) "at_engine_init_weights"))
+(def- discard! ((x Ctx) (e Eng)) -> bool !ffi
+  (ok! (call-c-fn (c-fn (c-ptr) -> i32) (fn x 3) (eng-h e)) "at_engine_discard_grads"))
+;; Load bytes through symbol i, which takes a pointer and an element count.
+(def- load! ((x Ctx) (e Eng) (i i64) (b str) (n i64) (what str)) -> bool !ffi
+  (let* ((p (buf-of b)) (rc (call-c-fn (c-fn (c-ptr c-ptr u64) -> i32) (fn x i) (eng-h e) p n)))
+    (c-free p)
+    (ok! rc what)))
+;; The destination starts full of NaNs, and the result must be finite, so an engine that reports success
+;; without writing a dump, or writing only part of one, can't satisfy a zero check or an equality check
+;; between two unwritten buffers.
+(def- fill-nan! ((p int) (i i64) (n i64)) -> i64 !ffi
+  (if (fx>= i n) 0 (progn (ffi-write-f32 p (fx* i 4) (f64/ 0.0 0.0)) (fill-nan! p (fx+ i 1) n))))
+(def- dump! ((x Ctx) (e Eng) (i i64) (n i64) (what str)) -> str !ffi
+  (let ((p (alloc (fx* n 4))))
+    (fill-nan! p 0 n)
+    (ok! (call-c-fn (c-fn (c-ptr c-ptr u64) -> i32) (fn x i) (eng-h e) p n) what)
+    (let ((b (ffi-read-str p (fx* n 4))))
+      (c-free p)
+      (check! (finite32-p b) (cat what " returned a value that is not finite"))
+      b)))
+(def- load-weights! ((x Ctx) (e Eng) (b str)) -> bool !ffi
+  (load! x e 6 b (fx/ (len b) 4) "at_engine_load_weights_f32"))
+(def- load-lora! ((x Ctx) (e Eng) (b str)) -> bool !ffi
+  (load! x e 8 b (fx/ (len b) 4) "at_engine_load_lora_f32"))
+(def- dump-weights ((x Ctx) (e Eng) (n i64)) -> str !ffi (dump! x e 7 n "at_engine_dump_weights_f32"))
+(def- dump-lora ((x Ctx) (e Eng) (n i64)) -> str !ffi (dump! x e 9 n "at_engine_dump_lora_f32"))
+(def- dump-grads ((x Ctx) (e Eng) (n i64)) -> str !ffi (dump! x e 10 n "at_engine_dump_grads_f32"))
+;; AtStepMetrics: eight doubles, three uint64 counters, then found_nonfinite and step_skipped.
+(def- metrics ((m int)) -> Met !ffi
+  (make-met (ffi-read-f64 m 0) (ffi-read-f64 m 16) (ffi-read-f64 m 24) (ffi-read-f64 m 32)
+            (ffi-read-u64 m 72) (ffi-read-u32 m 88) (ffi-read-u32 m 92)))
+(def- apply-call ((x Ctx) (e Eng) (lr f64)) -> (pair i64 Met) !ffi
+  (let* ((m (alloc 104)) (rc (call-c-fn (c-fn (c-ptr f32 c-ptr) -> i32) (fn x 11) (eng-h e) lr m)) (v (metrics m)))
+    (c-free m)
+    (cons rc v)))
+(def- apply! ((x Ctx) (e Eng) (lr f64)) -> Met !ffi
+  (let ((r (apply-call x e lr))) (ok! (car r) "at_engine_apply_optim_only") (cdr r)))
+(def- apply-rc ((x Ctx) (e Eng) (lr f64)) -> i64 !ffi (car (apply-call x e lr)))
+;; One window. kind is "pretrain", "lora", "grpo" or "probe" (forward and backward only, no optimiser);
+;; lpo and adv are "" when the window has none.
+(def- step ((x Ctx) (e Eng) (kind str) (ids str) (tgts str) (lpo str) (adv str) (lr f64)) -> (pair i64 Met) !ffi
+  (check! (and (fx> (len ids) 0) (fx= (len tgts) (len ids))
+               (or (equal lpo "") (fx= (len lpo) (len ids)))
+               (or (equal adv "") (fx= (len adv) (len ids))))
+          "a window's buffers differ in size")
+  (let* ((n (fx/ (len ids) 4)) (a (buf-of ids)) (b (buf-of tgts)) (c (buf-of lpo)) (d (buf-of adv)) (m (alloc 104))
+         (h (eng-h e))
+         (rc (cond
+               ((equal kind "pretrain") (call-c-fn (c-fn (c-ptr c-ptr c-ptr u64 f32 i32 c-ptr) -> i32) (fn x 12) h a b n lr 1 m))
+               ((equal kind "lora") (call-c-fn (c-fn (c-ptr c-ptr c-ptr u64 f32 i32 c-ptr) -> i32) (fn x 13) h a b n lr 1 m))
+               ((equal kind "grpo") (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr c-ptr u64 f32 i32 c-ptr) -> i32) (fn x 14) h a b c d n lr 1 m))
+               (t (call-c-fn (c-fn (c-ptr c-ptr c-ptr c-ptr c-ptr u64 c-ptr) -> i32) (fn x 15) h a b c d n m))))
+         (v (metrics m)))
+    (c-free a) (c-free b) (c-free c) (c-free d) (c-free m)
+    (cons rc v)))
+(def- step! ((x Ctx) (e Eng) (kind str) (ids str) (tgts str) (lpo str) (adv str) (lr f64)) -> Met !ffi
+  (let ((r (step x e kind ids tgts lpo adv lr)))
+    (ok! (car r) (cat "at_engine_step_" (if (equal kind "probe") "fwd_bwd_only" kind)))
+    (cdr r)))
+
+;; ---- The reference worker ----
+;; Write a NULL-terminated argv into buf: the pointer to word i and those after it, and their text from offset off on.
+(def- fill-argv! ((buf int) (i i64) (off i64) (words StrList)) -> i64 !ffi
+  (if (null words)
+    (progn (ffi-write-ptr buf (fx* i 8) 0) 0)
+    (let ((w (cat (car words) (bytes-byte 0))) (p (ffi-ptr-add buf off)))
+      (ffi-write-bytes p (len w) w)
+      (ffi-write-ptr buf (fx* i 8) p)
+      (fill-argv! buf (fx+ i 1) (fx+ off (len w)) (cdr words)))))
+;; Wait for the end of a child, retrying on EINTR and failing on any other error without signalling, since
+;; ECHILD doesn't prove the numeric PID still belongs to this worker. Returns the exit status, or 128 plus
+;; the signal.
+(def- wait-child! ((pid i64) (st int)) -> i64 !ffi
+  (cond ((fx= (c-waitpid pid st 0) pid)
+         (let* ((w (ffi-read-i32 st 0)) (sig (fxand w 127)))
+           (if (fx= sig 0) (fxand (fxshr w 8) 255) (fx+ 128 sig))))
+        ((fx= (ffi-read-i32 (c-errno) 0) 4) (wait-child! pid st))
+        (t (error "waitpid failed"))))
+(def- put! ((x Ctx) (name str) (b str)) -> bool !fs (write-file (cat (ctx-dir x) "/" name) b))
+;; The inputs of one reference job, in a fresh directory of its own. A stale, short or missing output of an
+;; earlier job therefore cannot pass, and the driver checks the exact size of every output it reads back.
+(def- job! ((x Ctx) (name str) (files Fields)) -> bool !fs
+  (check! (sh/mkdir-p (cat (ctx-dir x) "/" name)) "cannot make a work directory")
+  (each (lambda ((f Check)) -> bool (put! x (cat name "/" (car f)) (cdr f))) files)
+  t)
+;; Run one worker over jobs, each "mode name": posix_spawnp passes this environment through environ, while
+;; sys-exec passes an empty one in a program linked with cc. Unlike fork, it runs no fork handlers of the CUDA
+;; libraries, which NVIDIA does not support after cuInit.
+(def- worker! ((x Ctx) (jobs StrList)) -> bool (!fs !ffi)
+  (put! x "jobs.txt" (cat (string-join jobs "\n") "\n"))
+  (let* ((words (list "python3" "bench/ml/train/gate_a_parity.py" (ctx-dir x)))
+         (size (fx+ 35 (len (string-join words ""))))
+         (argv (alloc size))
+         (st (alloc 8))
+         (envp (c-dlsym 0 "environ")))
+    (check! (not (= envp 0)) "the C library has no environ")
+    (fill-argv! argv 0 32 words)
+    (let ((rc (c-spawnp st "python3" 0 0 argv (ffi-read-ptr envp 0))))
+      (c-free argv)
+      (ok! rc "posix_spawnp of python3"))
+    (let ((status (wait-child! (ffi-read-i32 st 0) st)))
+      (c-free st)
+      (check! (fx= status 0) (cat "reference worker returned " (str status) ", expected 0")))))
+(def- slurp ((x Ctx) (name str)) -> str !fs-ro (read-file (cat (ctx-dir x) "/" name)))
+(def- get-exact ((x Ctx) (name str) (n i64)) -> str !fs-ro
+  (let ((b (slurp x name)))
+    (check! (fx= (len b) n) (cat "the reference worker wrote " (str (len b)) " bytes of " name ", expected " (str n)))
+    b))
+
+;; ---- Binary buffers ----
+(def- i32-at ((b str) (i i64)) -> i64
+  (let ((v (bytes-u32-at b (fx* i 4)))) (if (fx>= v 2147483648) (fx- v 4294967296) v)))
+(def- f32-at ((b str) (i i64)) -> f64 (f32-bits->f64 (bytes-u32-at b (fx* i 4))))
+(def- f64-at ((b str) (i i64)) -> f64 (bits->f64 (bytes-u64-at b (fx* i 8))))
+(def- n32 ((b str)) -> i64 (fx/ (len b) 4))
+(def- build32 ((i i64) (n i64) (f (fn (i64) i64)) (sb !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str sb) (build32 (fx+ i 1) n f (strbuf-push-u32! sb (fxand (f i) 4294967295)))))
+(def- i32s ((n i64) (f (fn (i64) i64))) -> str (build32 0 n f (strbuf-new (fx* n 4))))
+(def- f32s ((n i64) (f (fn (i64) f64))) -> str
+  (i32s n (lambda ((i i64)) -> i64 (f64->f32-bits (f i)))))
+(def- i32-repeat ((n i64) (v i64)) -> str (i32s n (lambda ((i i64)) -> i64 v)))
+(def- f32-repeat ((n i64) (v f64)) -> str (f32s n (lambda ((i i64)) -> f64 v)))
+(def- roll-1 ((b str)) -> str
+  (i32s (n32 b) (lambda ((i i64)) -> i64 (i32-at b (fxmod (fx+ i 1) (n32 b))))))
+(def- ignore-first ((b str) (k i64)) -> str
+  (i32s (n32 b) (lambda ((i i64)) -> i64 (if (fx< i k) -100 (i32-at b i)))))
+(def- all32 ((b str) (i i64) (f (fn (i64) bool))) -> bool
+  (or (fx>= i (n32 b)) (and (f i) (all32 b (fx+ i 1) f))))
+(def- finite32-p ((b str)) -> bool
+  (all32 b 0 (lambda ((i i64)) -> bool (not (fx= (fxand (bytes-u32-at b (fx* i 4)) 2139095040) 2139095040)))))
+(def- magnitude ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+;; Cosine and relative L2 of two float32 buffers, in binary64, as the Python program computed them with
+;; astype(float64). The sums are compensated (Neumaier) and every limit carries a 1e-9 margin, which is
+;; wider than the roughly 2e-10 worst-case rounding error of a plain sum over 1.7 million doubles, so
+;; nothing NumPy rejects can pass here even though the two reductions round differently. A NaN or an
+;; infinity on either side fails, and so does a reference too small to divide by (a norm below 1e-6, with the
+;; same margin) unless the two buffers agree to 1e-5.
+(struct Cos (cos f64) (rel f64))
+(def- correction ((sum f64) (c f64) (x f64) (t f64)) -> f64
+  (f64+ c (if (not (f64< (magnitude sum) (magnitude x))) (f64+ (f64- sum t) x) (f64+ (f64- x t) sum))))
+(def- cos-loop ((a str) (b str) (i i64) (aa f64) (ca f64) (bb f64) (cb f64) (ab f64) (cc f64) (dd f64)
+                (cd f64) (mx f64)) -> Cos
+  (if (fx>= i (n32 a))
+    (let* ((na (f64sqrt (f64+ aa ca))) (nb (f64sqrt (f64+ bb cb))))
+      (cond ((f64< nb 9.99999999e-7)
+             (check! (f64< mx 1.0e-5) "the reference is near zero and the engine is not")
+             (make-cos 1.0 0.0))
+            (t (make-cos (f64/ (f64+ ab cc) (f64* (if (f64> na 1.0e-30) na 1.0e-30) nb))
+                         (f64/ (f64sqrt (f64+ dd cd)) nb)))))
+    (let* ((x (f32-at a i)) (y (f32-at b i)) (d (f64- x y))
+           (ta (f64+ aa (f64* x x))) (tb (f64+ bb (f64* y y)))
+           (tc (f64+ ab (f64* x y))) (td (f64+ dd (f64* d d))))
+      (cos-loop a b (fx+ i 1) ta (correction aa ca (f64* x x) ta) tb (correction bb cb (f64* y y) tb)
+                tc (correction ab cc (f64* x y) tc) td (correction dd cd (f64* d d) td)
+                (if (f64> (magnitude d) mx) (magnitude d) mx)))))
+(def- parity-of ((a str) (b str) (what str)) -> Cos
+  (check! (and (fx= (len a) (len b)) (fx> (len a) 0)) (cat what ": the buffers differ in size"))
+  (check! (and (finite32-p a) (finite32-p b)) (cat what ": a value is not finite"))
+  (cos-loop a b 0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0))
+;; A value clears its limit only by the margin above.
+(def- above ((x f64) (limit f64)) -> bool (f64> x (f64+ limit 1.0e-9)))
+(def- below ((x f64) (limit f64)) -> bool (f64< x (f64- limit 1.0e-9)))
+(def- diff-loop ((a str) (b str) (i i64) (mx f64)) -> f64
+  (if (fx>= i (n32 a))
+    mx
+    (let ((d (magnitude (f64- (f32-at a i) (f32-at b i)))))
+      (diff-loop a b (fx+ i 1) (if (or (f64> d mx) (not (f64= d d))) d mx)))))
+;; Largest absolute difference, or NaN when a value is NaN, so that a NaN can never pass a check.
+(def- max-abs-diff ((a str) (b str)) -> f64 (diff-loop a b 0 0.0))
+;; numpy.array_equal over float32: -0.0 equals 0.0, and a NaN equals nothing.
+(def- f32-equal-p ((a str) (b str)) -> bool
+  (and (fx= (len a) (len b)) (all32 a 0 (lambda ((i i64)) -> bool (f64= (f32-at a i) (f32-at b i))))))
+(def- all-zero32-p ((b str)) -> bool
+  (and (fx> (len b) 0) (all32 b 0 (lambda ((i i64)) -> bool (f64= (f32-at b i) 0.0)))))
+
+;; ---- Numbers and the JSON report ----
+;; Fixed-point text like Python's "%.<places>f", from the exact binary value with ties to even.
+(def- fixed ((x f64) (places i64)) -> str
+  (cond ((not (f64= x x)) "nan")
+        ((f64= x (f64/ 1.0 0.0)) "inf")
+        ((f64= x (f64/ -1.0 0.0)) "-inf")
+        (t (let* ((sq (np/round-scaled-int x places)) (q (cdr sq)) (scale (np/pow10-big places))
+                  (frac (str (mod q scale))))
+             (cat (if (car sq) "-" "") (str (/ q scale)) "." (s/repeat "0" (fx- places (len frac))) frac)))))
+(def- sci-exp ((x f64)) -> i64
+  (let ((e (f64->int (f64-floor (f64/ (np/pure-log (magnitude x)) 2.302585092994046)))))
+    (if (fixnump e) e 0)))
+;; round-scaled-int for negative places too, which scientific text needs from 1e7 on. Scaling such a double by
+;; 1e60 is exact, so it is rounded only once, with ties to even.
+(def- scaled ((x f64) (places i64)) -> (pair bool int)
+  (if (fx>= places 0)
+    (np/round-scaled-int x places)
+    (let* ((sq (np/round-scaled-int x 60)) (d (np/pow10-big (fx- 60 places))) (q0 (/ (cdr sq) d))
+           (twice (* 2 (mod (cdr sq) d))))
+      (cons (car sq) (if (or (> twice d) (and (= twice d) (= (mod q0 2) 1))) (+ q0 1) q0)))))
+;; Scientific text like Python's "%.6e".
+(def- sci ((x f64)) -> str
+  (if (f64= x 0.0)
+    "0.000000e+00"
+    (let* ((e0 (sci-exp x))
+           (q0 (cdr (scaled x (fx- 6 e0))))
+           (e (cond ((>= q0 10000000) (fx+ e0 1)) ((< q0 1000000) (fx- e0 1)) (t e0)))
+           (sq (scaled x (fx- 6 e)))
+           (ds (str (cdr sq))))
+      (cat (if (car sq) "-" "") (sub ds 0 1) "." (sub ds 1 7) "e" (if (fx>= e 0) "+" "-")
+           (s/pad-left (str (if (fx>= e 0) e (fx- 0 e))) 2 "0")))))
+(def- rounded ((x f64) (places i64)) -> str
+  (check! (finite-p x) "a reported value is not finite")
+  (np/format-rounded-f64 x places))
+(def- jstr ((v str)) -> str (j/encode v))
+;; A JSON object or array in json.dump(indent=2) layout, closed at column n, in the order given.
+(def- jblock ((n i64) (open str) (close str) (items StrList)) -> str
+  (cat open "\n" (string-join (each (lambda ((v str)) -> str (cat (s/repeat " " (fx+ n 2)) v)) items) ",\n")
+       "\n" (s/repeat " " n) close))
+(def- jlist ((n i64) (items StrList)) -> str (jblock n "[" "]" items))
+(def- jobj ((n i64) (fields Fields)) -> str
+  (jblock n "{" "}" (each (lambda ((f Check)) -> str (cat (jstr (car f)) ": " (cdr f))) fields)))
+
+;; ---- Reference runs ----
+;; Queue the gradients and loss of the PyTorch reference for one window, from weights an engine dumped, and
+;; read them back once the section's worker has run.
+(def- grad-job! ((x Ctx) (name str) (c Cfg) (w str) (ids str) (tgts str)) -> bool !fs
+  (job! x name (list (cons "cfg.txt" (cfg-text c)) (cons "weights.bin" w) (cons "ids.bin" ids) (cons "tgts.bin" tgts))))
+(def- grad-ref ((x Ctx) (name str) (n i64)) -> (pair str f64) !fs-ro
+  (let ((scalar (f64-at (get-exact x (cat name "/scalars.bin") 8) 0)))
+    (check! (finite-p scalar) (cat name ": a loss is not finite"))
+    (cons (get-exact x (cat name "/grads.bin") n) scalar)))
+;; Ids and targets from one NumPy stream, as the Python program drew them.
+(def- draw1 ((seed i64) (hi i64) (n i64)) -> str (car (np/np-rng-ints (np/np-rng-init seed) hi n)))
+;; Windows of count tokens for steps steps, ids then targets of each step, from one stream.
+(def- draw-steps ((state i64-vec) (hi i64) (n i64) (steps i64) (ids StrList) (tgts StrList)) -> (pair str str)
+  (if (fx<= steps 0)
+    (cons (string-join (reverse ids) "") (string-join (reverse tgts) ""))
+    (let* ((a (np/np-rng-ints state hi n)) (b (np/np-rng-ints (cdr a) hi n)))
+      (draw-steps (cdr b) hi n (fx- steps 1) (cons (car a) ids) (cons (car b) tgts)))))
+(def- draw2 ((seed i64) (hi i64) (n i64)) -> (pair str str)
+  (draw-steps (np/np-rng-init seed) hi n 1 nil nil))
+;; One window of a run of windows, or the window itself when every step reuses it.
+(def- window ((b str) (i i64) (n i64)) -> str
+  (if (fx= (len b) (fx* n 4)) b (sub b (fx* (fx* i n) 4) (fx* (fx* (fx+ i 1) n) 4))))
+
+;; ---- Arena plan parity ----
+;; The 13 (offset, size) pairs of a plan, and its uint64 field at a byte offset.
+(def- plan-u64 ((plan int) (off i64)) -> int !ffi (ffi-read-u64 plan off))
+(def- regions ((plan int) (i i64) (acc (list int))) -> (list int) !ffi
+  (if (fx>= i 13)
+    (reverse acc)
+    (regions plan (fx+ i 1) (cons (plan-u64 plan (fx+ 48 (fx* i 16))) (cons (plan-u64 plan (fx+ 40 (fx* i 16))) acc)))))
+(def- check-region ((x Ctx) (tag str) (spec str) (want (list int))) -> bool !ffi
+  (let* ((plan (plan! x (mk-cfg spec))) (got (regions plan 0 nil)))
+    (c-free plan)
+    (check! (equal got want) (cat "13-region mismatch for " tag))))
+(def- check-fp8-plan ((x Ctx) (case any)) -> bool !ffi
+  (let* ((plan (plan! x (mk-cfg (at case 1))))
+         (tail (list (plan-u64 plan 1072) (plan-u64 plan 1088) (plan-u64 plan 1104) (plan-u64 plan 1120)))
+         (chain (and (= (plan-u64 plan 1064) (+ (plan-u64 plan 232) (plan-u64 plan 240)))
+                     (= (plan-u64 plan 1080) (+ (plan-u64 plan 1064) (plan-u64 plan 1072)))
+                     (= (plan-u64 plan 1096) (+ (plan-u64 plan 1080) (plan-u64 plan 1088)))
+                     (= (plan-u64 plan 1112) (+ (plan-u64 plan 1096) (plan-u64 plan 1104)))
+                     (= (+ (plan-u64 plan 1112) (plan-u64 plan 1120)) (plan-u64 plan 1128))))
+         (ok (and (= (plan-u64 plan 1128) (at case 2)) (equal tail (at case 3)) chain)))
+    (c-free plan)
+    (check! ok (cat (at case 0) " FP8 slab mismatch"))))
+;; Live three-way parity: the library against the Lean and pure-Alien planners, whose regions these are.
+(def- plan-parity! ((x Ctx)) -> Fields !ffi
+  (check-region x "W1_1B_none"
+    "L=16 H=2048 I=8192 nh=32 nkv=8 Dh=64 V=128256 B=4 T=2048 chunk=1024 tie=1 det=0 graph=1"
+    (list 0 0 0 2471628800 2471628800 4943257600 7414886400 4943257600 12358144000 4943257600 17301401600 4943257600
+          22244659200 6745489408 28990148608 168465152 29158613760 164352 29158778112 164352 29158942464 256
+          29158942720 256 29158942976 1279164416))
+  (check-region x "W4_8B_grpo"
+    "mode=2 L=32 H=4096 I=14336 nh=32 nkv=8 Dh=128 V=128256 B=32 T=512 chunk=512 P=4 G=8 r=16 ckpt=1 det=0 graph=1"
+    (list 0 16060522496 16060522496 83886080 16144408576 167772160 16312180736 167772160 16479952896 167772160
+          16647725056 167772160 16815497216 4294967296 21110464512 671748864 21782213376 459264 21782672640 459264
+          21783131904 256 21783132160 256 21783132416 4711055360))
+  (each (lambda ((case any)) -> bool (check-fp8-plan x case)) (list
+    (vec "W1_1B_none_fp8" "L=16 H=2048 I=8192 nh=32 nkv=8 Dh=64 V=128256 B=4 T=2048 chunk=1024 tie=1 det=0 graph=1 fp8=1" 32786918400 (list 973078528 973078528 768 402653184))
+    (vec "W1_1B_full_fp8" "L=16 H=2048 I=8192 nh=32 nkv=8 Dh=64 V=128256 B=4 T=2048 chunk=1024 tie=1 ckpt=1 det=0 graph=1 fp8=1" 26578299904 (list 973078528 973078528 768 402653184))
+    (vec "W2_3B_full_fp8" "L=28 H=3072 I=8192 nh=24 nkv=8 Dh=128 V=128256 B=2 T=2048 chunk=1024 tie=1 ckpt=1 det=0 graph=1 fp8=1" 65274033664 (list 2818572288 2818572288 1280 201326592))
+    (vec "W3_8B_lora_fp8" "mode=1 L=32 H=4096 I=14336 nh=32 nkv=8 Dh=128 V=128256 B=4 T=2048 chunk=1024 r=16 ckpt=1 det=0 graph=1 fp8=1" 35850010112 (list 6979321856 6979321856 1280 234881024))
+    (vec "W4_8B_grpo_fp8" "mode=2 L=32 H=4096 I=14336 nh=32 nkv=8 Dh=128 V=128256 B=32 T=512 chunk=512 P=4 G=8 r=16 ckpt=1 det=0 graph=1 fp8=1" 40922594816 (list 6979321856 6979321856 1280 469762048))))
+  (list (cons "three_way_13_region_parity" (jlist 4 (each jstr (list "W1_1B_none" "W4_8B_grpo"))))
+        (cons "three_way_17_region_fp8_parity"
+              (jlist 4 (each jstr (list "W1_1B_none_fp8" "W1_1B_full_fp8" "W2_3B_full_fp8" "W3_8B_lora_fp8" "W4_8B_grpo_fp8"))))))
+
+;; ---- Negative ABI and the split-step state machine ----
+(def- negative! ((x Ctx)) -> Check (!io !ffi)
+  (let* ((c (mk-cfg "mode=1 r=8 L=1 H=64 I=128 nh=1 nkv=1 Dh=64 V=128 B=1 T=32"))
+         (plan (plan! x c))
+         ;; An aligned in-bounds overlap: the gradient slab over the base weights.
+         (_ (ffi-write-u64 plan 88 (plan-u64 plan 40)))
+         (bad (create x c plan))
+         (rc (car bad)))
+    (c-free plan)
+    (check! (not (fx= rc 0)) (cat "Expected failure on off_grad==off_w_base, got " (str rc)))
+    (let* ((rc-g1 (plan-rc x (mk-cfg "mode=2 r=8 L=1 H=64 I=128 nh=1 nkv=1 Dh=64 V=128 B=2 T=32 P=2 G=1")))
+           (_ (check! (not (fx= rc-g1 0)) (cat "Expected GRPO G=1 rejection, got " (str rc-g1))))
+           (e (engine! x (mk-cfg "L=1 H=64 I=128 nh=1 nkv=1 Dh=64 V=128 B=1 T=32")))
+           (_ (init! x e 7))
+           (ids-ok (i32-repeat 32 1))
+           (rc-oob (car (step x e "pretrain" (i32s 32 (lambda ((i i64)) -> i64 (if (fx= i 0) 128 1))) ids-ok "" "" 1.0e-4))))
+      (check! (not (fx= rc-oob 0)) (cat "Expected OOB token rejection, got " (str rc-oob)))
+      ;; The engine is not poisoned by a host validation failure, and a probe then owns it until the apply.
+      (step! x e "probe" ids-ok ids-ok "" "" 0.0)
+      (check! (not (fx= (car (step x e "pretrain" ids-ok ids-ok "" "" 1.0e-4)) 0))
+              "Expected rejection of step_pretrain while pending_probe==1")
+      (check! (not (fx= (call-c-fn (c-fn (c-ptr u64) -> i32) (fn x 4) (eng-h e) 9) 0)) "init_weights during a probe")
+      (apply! x e 1.0e-4)
+      (check! (not (fx= (apply-rc x e 1.0e-4) 0)) "a duplicate apply")
+      (let ((m (step! x e "probe" ids-ok (i32-repeat 32 -100) "" "" 0.0)))
+        (check! (fx= (met-skipped m) 1) "an all-ignored probe was not skipped")
+        (check! (not (fx= (apply-rc x e 1.0e-4) 0)) "an all-ignored probe armed the apply")
+        (destroy! x e)
+        (let ((notes (list (cat "aligned_overlap_rejected(rc=" (str rc) ")") (cat "grpo_g1_rejected(rc=" (str rc-g1) ")")
+                           "oob_and_probe_fsm_passed")))
+          (print (cat "[PASS] Negative ABI & split-step state machine: ['" (string-join notes "', '") "']"))
+          (cons "negative_abi" (jlist 4 (each jstr notes))))))))
+
+;; ---- Pre-training ----
+;; An AdamW step whose candidate overflows rolls back atomically, weights bit for bit.
+(def- rollback! ((x Ctx) (ids str) (tgts str)) -> bool (!io !ffi)
+  (let* ((c (mk-cfg "L=1 H=64 I=128 nh=1 nkv=1 Dh=64 V=128 tie=1 B=1 T=16 chunk=16 wd=0.0"))
+         (e (engine! x c))
+         (_ (init! x e 17))
+         (n (n-base c))
+         (before (dump-weights x e n))
+         (small (lambda ((b str)) -> str (i32s 16 (lambda ((i i64)) -> i64 (fxmod (i32-at b i) 128))))))
+    (step! x e "probe" (small ids) (small tgts) "" "" 0.0)
+    (let ((m (apply! x e 1.0e38)))
+      (check! (and (fx= (met-nonfinite m) 1) (fx= (met-skipped m) 1)) "the overflowing AdamW step was not rejected")
+      (check! (equal before (dump-weights x e n)) "the rollback changed the weights")
+      (destroy! x e)
+      (print "[PASS] adamw_validate_nonfinite_rollback: lr=1e38 wd=0 rejected atomically, weights bit-exact"))))
+;; One case on the engine, in the original order, with its reference queued from the weights the engine
+;; dumped. The checks below run once the section's worker has computed every reference.
+(def- pretrain-run! ((x Ctx) (case Check)) -> any (!io !fs !ffi)
+  (let* ((tag (car case)) (c (mk-cfg (cdr case))) (e (engine! x c)) (_ (init! x e 12345)) (n (n-base c))
+         (w (dump-weights x e n)) (drawn (draw2 77 (ci c "V") (tokens c))) (ids (car drawn))
+         ;; Grad accumulation takes unequal valid counts: half of the first microbatch is ignored.
+         (tgts (if (fx= (ci c "K") 2) (ignore-first (cdr drawn) (fx/ (fx* (ci c "B") (ci c "T")) 2)) (cdr drawn)))
+         (m (step! x e "probe" ids tgts "" "" 0.0)) (g (dump-grads x e n)))
+    (grad-job! x tag c w ids tgts)
+    (apply! x e 1.0e-3)
+    (destroy! x e)
+    (if (equal tag "pretrain_d64_untied") (rollback! x ids tgts))
+    (vec tag (met-loss m) g)))
+(def- pretrain-check! ((x Ctx) (run any)) -> Check (!io !fs-ro)
+  (let* ((tag (at run 0)) (loss (at run 1)) (ref (grad-ref x tag (len (at run 2))))
+         (v (parity-of (at run 2) (car ref) tag))
+         (loss-rel (f64/ (magnitude (f64- loss (cdr ref)))
+                         (if (f64> (magnitude (cdr ref)) 1.0e-6) (magnitude (cdr ref)) 1.0e-6))))
+    (check! (and (finite-p loss) (finite-p (cdr ref))) (cat tag ": a loss is not finite"))
+    (check! (and (above (cos-cos v) 0.9999) (below (cos-rel v) 0.02) (f64< loss-rel 1.0e-3))
+      (cat tag " FAILED: cos=" (fixed (cos-cos v) 6) " rel=" (fixed (cos-rel v) 5)
+           " loss_alien=" (fixed loss 6) " loss_ref=" (fixed (cdr ref) 6)))
+    (print (cat "[PASS] " tag ": cos=" (fixed (cos-cos v) 6) " rel_l2=" (fixed (cos-rel v) 5)
+                " loss_rel=" (fixed loss-rel 6)))
+    (cons tag (jobj 4 (list (cons "cos" (rounded (cos-cos v) 6)) (cons "rel_l2" (rounded (cos-rel v) 5))
+                            (cons "loss_rel" (rounded loss-rel 6)))))))
+(def- pretrain! ((x Ctx)) -> Fields (!io !fs !ffi)
+  (let ((runs (each (lambda ((case Check)) -> any (pretrain-run! x case)) (list
+    (cons "pretrain_d64_untied" "L=2 H=256 I=512 nh=4 nkv=2 Dh=64 V=1024 B=2 T=64")
+    (cons "pretrain_d128_tied_qknorm_llama3" "L=2 H=256 I=512 nh=2 nkv=1 Dh=128 V=1003 tie=1 qk=1 rope=1 B=2 T=65 ckpt=1")
+    (cons "pretrain_d64_gradaccum2_unequal" "L=2 H=256 I=512 nh=4 nkv=2 Dh=64 V=512 B=2 T=64 K=2")
+    (cons "pretrain_long_t512_d64_det1" "L=2 H=128 I=256 nh=2 nkv=1 Dh=64 V=256 B=1 T=512 chunk=256 tie=1 det=1")
+    (cons "pretrain_long_t512_d64_det0" "L=2 H=128 I=256 nh=2 nkv=1 Dh=64 V=256 B=1 T=512 chunk=256 tie=1 det=0")
+    (cons "pretrain_long_t512_d128_det1" "L=2 H=256 I=512 nh=2 nkv=1 Dh=128 V=256 B=1 T=512 chunk=256 tie=1 qk=1 ckpt=1 det=1")
+    (cons "pretrain_long_t512_d128_det0" "L=2 H=256 I=512 nh=2 nkv=1 Dh=128 V=256 B=1 T=512 chunk=256 tie=1 qk=1 ckpt=1 det=0")))))
+    (worker! x (each (lambda ((run any)) -> str (cat "grads " (at run 0))) runs))
+    (each (lambda ((run any)) -> Check (pretrain-check! x run)) runs)))
+
+;; ---- Trajectory, replay, LoRA, graph and GRPO ----
+;; Losses of count steps of an engine, replaying the first ten on a twin when one is given.
+(def- run-steps! ((x Ctx) (e Eng) (twin any) (kind str) (ids str) (tgts str) (n i64) (i i64) (count i64) (lr f64) (acc F64s)) -> F64s (!io !ffi)
+  (if (fx>= i count)
+    (reverse acc)
+    (let* ((m (step! x e kind (window ids i n) (window tgts i n) "" "" lr))
+           (_
+             (check!
+               (and (finite-p (met-loss m))
+                 (finite-p (met-gnorm m))
+                 (fx= (met-nonfinite m) 0))
+               "a step loss is not finite")))
+      (if (and (not (null twin)) (fx< i 10))
+        (let ((twin-m (step! x twin kind (window ids i n) (window tgts i n) "" "" lr)))
+          (check! (f64= (met-loss m) (met-loss twin-m))
+                  (cat "Deterministic replay mismatch at step " (str i) ": " (str (met-loss m)) " vs " (str (met-loss twin-m))))))
+      (run-steps! x e twin kind ids tgts n (fx+ i 1) count lr (cons (met-loss m) acc)))))
+;; Largest |a - b| over two loss sequences, with every reference loss finite; the reference holds one loss
+;; every stride binary64 values. The Python program folded max() over the differences, which dropped a NaN
+;; reference loss and passed.
+(def- max-loss-diff ((a F64s) (b str) (i i64) (stride i64) (mx f64)) -> f64
+  (if (null a)
+    mx
+    (let ((ref (f64-at b (fx* i stride))))
+      (check! (finite-p ref) "a reference loss is not finite")
+      (max-loss-diff (cdr a) b (fx+ i 1) stride
+                     (if (f64> (magnitude (f64- (car a) ref)) mx) (magnitude (f64- (car a) ref)) mx)))))
+(def- trajectory! ((x Ctx)) -> Check (!io !fs !ffi)
+  (let* ((c (mk-cfg "L=2 H=128 I=256 nh=2 nkv=1 Dh=64 V=256 B=2 T=64 graph=1"))
+         (plan (plan! x c))
+         (a (engine-on! x c plan))
+         (b (engine-on! x c plan))
+         (_ (init! x a 999))
+         (_ (init! x b 999))
+         (w (dump-weights x a (n-base c)))
+         (drawn (draw-steps (np/np-rng-init 2026) 256 128 100 nil nil))
+         (losses (run-steps! x a b "pretrain" (car drawn) (cdr drawn) 128 0 100 1.0e-3 nil)))
+    (grad-job! x "trajectory" c w (car drawn) (cdr drawn))
+    (worker! x (list "trajectory trajectory"))
+    (let ((mx (max-loss-diff losses (get-exact x "trajectory/losses.bin" 800) 0 1 0.0)))
+      (check! (f64< mx 5.0e-2) (cat "100-step loss drift too high: " (str mx)))
+      (destroy-h! x a)
+      (destroy! x b)
+      (print (cat "[PASS] 100-step trajectory + deterministic replay: max_loss_diff=" (fixed mx 6)))
+      (cons "trajectory_100step" (jobj 4 (list (cons "max_loss_diff" (rounded mx 6)) (cons "det_replay_exact" "true")))))))
+(def- lora! ((x Ctx)) -> Check (!io !ffi)
+  (let* ((base "mode=1 L=2 H=256 I=512 nh=4 nkv=2 Dh=64 V=512 B=2 T=64 r=16")
+         (cn (mk-cfg base))
+         (cf (mk-cfg (cat base " ckpt=1")))
+         (pn (plan! x cn))
+         (pf (plan! x cf))
+         (en (engine-on! x cn pn))
+         (ef (engine-on! x cf pf))
+         (_ (init! x en 321))
+         (_ (init! x ef 321))
+         (n (n-lora cn))
+         (drawn (draw2 321 512 128))
+         (mn (step! x en "lora" (car drawn) (cdr drawn) "" "" 1.0e-3))
+         (mf (step! x ef "lora" (car drawn) (cdr drawn) "" "" 1.0e-3))
+         (wn (dump-lora x en n))
+         (wf (dump-lora x ef n))
+         (diff (max-abs-diff wn wf)))
+    (check! (and (f64= diff 0.0) (f64= (magnitude (f64- (met-loss mn) (met-loss mf))) 0.0))
+            (cat "LoRA full_layer vs none mismatch: " (str diff)))
+    ;; An empty window after nonzero optimiser history preserves the weights and the step bit for bit.
+    (let ((m (step! x en "lora" (car drawn) (i32-repeat 128 -100) "" "" 1.0e-3)))
+      (check!
+        (and (fx= (met-skipped m) 1)
+          (= (met-step m) 1)
+          (f64= (max-abs-diff (dump-lora x en n) wn) 0.0))
+        "the empty window drifted")
+      (destroy! x en)
+      (destroy! x ef)
+      (print (cat "[PASS] LoRA full_layer vs none bit-exact (" (str diff) ") + empty-window zero-drift skip"))
+      (cons "lora_ckpt_and_empty_skip"
+            (jobj 4 (list (cons "full_vs_none_max_diff" (rounded diff 10)) (cons "empty_window_bit_exact" "true")))))))
+(def- graph! ((x Ctx)) -> Check (!io !ffi)
+  (let* ((base "L=2 H=128 I=256 nh=2 nkv=1 Dh=64 V=256 B=2 T=64")
+         (c (mk-cfg base))
+         (cg (mk-cfg (cat base " graph=1")))
+         (p0 (plan! x c))
+         (p1 (plan! x cg))
+         (e0 (engine-on! x c p0))
+         (e1 (engine-on! x cg p1))
+         (_ (init! x e0 888))
+         (_ (init! x e1 888))
+         (ids (i32s 128 (lambda ((i i64)) -> i64 (fxmod i 256))))
+         (tgts (i32s 128 (lambda ((i i64)) -> i64 (fxmod (fx+ (i32-at ids i) 1) 256))))
+         (m0 (step! x e0 "pretrain" ids tgts "" "" 1.0e-3))
+         (m1 (step! x e1 "pretrain" ids tgts "" "" 1.0e-3))
+         (n (n-base c)))
+    (check! (and (f64= (met-loss m0) (met-loss m1)) (f32-equal-p (dump-weights x e0 n) (dump-weights x e1 n)))
+            "Step-1 Graph vs Eager mismatch!")
+    (destroy! x e0)
+    (destroy! x e1)
+    (print "[PASS] Step-1 CUDA Graph vs Eager bit-exact parity")
+    (cons "graph_vs_eager_step1" (jobj 4 (list (cons "bit_exact" "true"))))))
+(def- grpo! ((x Ctx)) -> Check (!io !ffi)
+  (let* ((base "mode=2 L=2 H=256 I=512 nh=4 nkv=2 Dh=64 V=512 B=8 T=64 P=2 G=4 r=16 ckpt=1")
+         (c (mk-cfg base))
+         (e (engine! x c))
+         (_ (init! x e 555))
+         (s0 (np/np-rng-init 555))
+         (a (np/np-rng-ints s0 512 512))
+         (b (np/np-rng-ints (cdr a) 512 512))
+         (adv (car (np/np-rng-normals (cdr b) 512 1.0)))
+         (ids (car a))
+         (tgts (car b))
+         (m (step! x e "grpo" ids tgts (f32-repeat 512 -6.2) adv 1.0e-4))
+         (huge (f32-repeat 512 -106.0)))
+    (check!
+      (and (finite-p (met-loss m))
+        (finite-p (met-kl m))
+        (finite-p (met-clip m))
+        (not (f64< (met-clip m) 0.0))
+        (not (f64> (met-clip m) 1.0)))
+      "bad GRPO metrics")
+    ;; A=0 with a huge delta commits cleanly: 0 * Inf stays guarded.
+    (let ((m0 (step! x e "grpo" ids tgts huge (f32-repeat 512 0.0) 1.0e-4)))
+      (check! (and (fx= (met-nonfinite m0) 0) (finite-p (met-loss m0))) "A=0 with a huge delta")
+      (destroy! x e)
+      ;; KL-free delta=+100: A>0 clips and commits, A<0 overflows into an atomic skip.
+      (let* ((cg (mk-cfg (cat base " beta=0.0")))
+             (g (engine! x cg))
+             (_ (init! x g 555))
+             (clip (step! x g "grpo" ids tgts huge (f32-repeat 512 1.0) 1.0e-4))
+             (n (n-lora cg)))
+        (check!
+          (and (fx= (met-nonfinite clip) 0)
+            (= (met-step clip) 1)
+            (f64= (met-clip clip) 1.0))
+          "the clipped step")
+        (let* ((before (dump-lora x g n))
+               (skip (step! x g "grpo" ids tgts huge (f32-repeat 512 -1.0) 1.0e-4))
+               (after (dump-lora x g n))
+               (grads (dump-grads x g n)))
+          (check!
+            (and (fx= (met-nonfinite skip) 1)
+              (= (met-step skip) 1)
+              (f32-equal-p before after))
+            "the atomic skip")
+          (check! (all-zero32-p grads) "grad_slab must be strictly zeroed after nonfinite rejection")
+          (destroy! x g)
+          (print (cat "[PASS] GRPO full (incl. A=0, beta_kl=0, delta=+100 clip commit & atomic skip): loss="
+                      (fixed (met-loss m) 5) " kl=" (fixed (met-kl m) 5)))
+          (cons "grpo_full" (jobj 4 (list (cons "loss" (rounded (met-loss m) 5)) (cons "kl_mean" (rounded (met-kl m) 5))
+                                          (cons "clip_frac" (rounded (met-clip m) 4)) (cons "a0_huge_delta_ok" "true")
+                                          (cons "pos_delta100_clip_commit" "true") (cons "neg_delta100_atomic_skip" "true")))))))))
+
+;; ---- Hopper FP8 ----
+;; The capability the first worker reported, before any engine opened.
+(def- capability ((x Ctx)) -> i64 !fs-ro
+  (let ((v (s/parse-int-strict (s/trim (slurp x "capability/capability.txt")))))
+    (check! (not (null v)) "the reference worker reported no CUDA capability")
+    v))
+(def- fp8-grad-run! ((x Ctx) (case Check)) -> any (!fs !ffi)
+  (let* ((c (mk-cfg (cdr case)))
+         (e (engine! x c))
+         (_ (init! x e 2025))
+         (n (n-base c))
+         (w (dump-weights x e n))
+         (ids (draw1 2025 (ci c "V") (tokens c)))
+         (tgts (if (fx= (ci c "K") 2) (ignore-first (roll-1 ids) (fx/ (fx* (ci c "B") (ci c "T")) 2)) (roll-1 ids))))
+    (step! x e "probe" ids tgts "" "" 0.0)
+    (let ((g (dump-grads x e n)))
+      (grad-job! x (car case) c w ids tgts)
+      (destroy! x e)
+      (vec (car case) g))))
+(def- fp8-grad-check ((x Ctx) (run any)) -> (pair str Cos) !fs-ro
+  (let ((v (parity-of (at run 1) (car (grad-ref x (at run 0) (len (at run 1)))) (at run 0))))
+    (check! (above (cos-cos v) 0.99) (cat (at run 0) " FP8 gradient cosine too low: " (fixed (cos-cos v) 6)))
+    (cons (at run 0) v)))
+;; Full-layer recompute and no checkpointing agree bit for bit, gradients and committed adapter alike.
+(def- fp8-lora! ((x Ctx)) -> bool !ffi
+  (let* ((base "mode=1 L=2 H=256 I=512 nh=4 nkv=2 Dh=64 V=512 B=2 T=64 r=16 fp8=1")
+         (cf (mk-cfg (cat base " ckpt=1")))
+         (cn (mk-cfg base))
+         (pf (plan! x cf))
+         (pn (plan! x cn))
+         (ef (engine-on! x cf pf))
+         (en (engine-on! x cn pn))
+         (_ (init! x ef 303))
+         (_ (init! x en 303))
+         (ids (draw1 303 512 128))
+         (tgts (roll-1 ids))
+         (n (n-lora cf)))
+    (step! x ef "probe" ids tgts "" "" 0.0)
+    (step! x en "probe" ids tgts "" "" 0.0)
+    (check! (equal (dump-grads x ef n) (dump-grads x en n)) "FP8 LoRA full vs none grad bit mismatch")
+    (let ((mf (apply! x ef 1.0e-3))
+          (mn (apply! x en 1.0e-3)))
+      (check!
+        (and (= (met-step mf) 1)
+          (= (met-step mn) 1)
+          (fx= (met-nonfinite mf) 0)
+          (fx= (met-nonfinite mn) 0))
+        "the FP8 LoRA commits")
+      (check! (and (f64= (met-loss mf) (met-loss mn)) (equal (dump-lora x ef n) (dump-lora x en n)))
+              "FP8 LoRA full vs none committed weight bit mismatch")
+      (destroy! x ef)
+      (destroy! x en))))
+;; A fault in microbatch 0 of two sticks through the clean one, rolls back, and recovers like the control.
+(def- fp8-grpo! ((x Ctx)) -> bool !ffi
+  (let* ((c (mk-cfg "mode=2 L=2 H=256 I=512 nh=4 nkv=2 Dh=64 V=512 B=8 T=64 K=2 P=2 G=4 r=16 beta=0.0 ckpt=1 graph=1 fp8=1"))
+         (plan (plan! x c))
+         (e (engine-on! x c plan))
+         (ctrl (engine-on! x c plan))
+         (_ (init! x e 404))
+         (_ (init! x ctrl 404))
+         (ids (draw1 404 512 1024))
+         (tgts (roll-1 ids))
+         (lpo (f32-repeat 1024 -6.2))
+         (adv (f32-repeat 1024 0.5))
+         (n (n-lora c))
+         (m1 (step! x e "grpo" ids tgts lpo adv 1.0e-4))
+         (m1c (step! x ctrl "grpo" ids tgts lpo adv 1.0e-4)))
+    (check!
+      (and (= (met-step m1) 1)
+        (fx= (met-nonfinite m1) 0)
+        (finite-p (met-loss m1)))
+      "the clean FP8 GRPO window")
+    (check!
+      (and (= (met-step m1c) 1)
+        (fx= (met-nonfinite m1c) 0)
+        (f64= (met-loss m1) (met-loss m1c)))
+      "the control")
+    (let* ((before (dump-lora x e n))
+           (bad-lpo (f32s 1024 (lambda ((i i64)) -> f64 (if (fx< i 512) -106.0 -6.2))))
+           (bad-adv (f32s 1024 (lambda ((i i64)) -> f64 (if (fx< i 512) -1.0 0.5))))
+           (probe (step! x e "probe" ids tgts bad-lpo bad-adv 0.0)))
+      (check! (fx= (met-nonfinite probe) 1) "Sticky found_nonfinite flag did not survive clean microbatch 1 before optimizer")
+      (let ((bad (apply! x e 1.0e-4)))
+        (check!
+          (and (fx= (met-nonfinite bad) 1)
+            (= (met-step bad) 1)
+            (equal before (dump-lora x e n))
+            (all-zero32-p (dump-grads x e n)))
+          "the FP8 GRPO rollback")
+        (let ((rec (step! x e "grpo" ids tgts lpo adv 1.0e-4))
+              (rc (step! x ctrl "grpo" ids tgts lpo adv 1.0e-4)))
+          (check!
+            (and (fx= (met-nonfinite rec) 0)
+              (= (met-step rec) 2)
+              (fx= (met-nonfinite rc) 0)
+              (= (met-step rc) 2))
+            "the recovery steps")
+          (check! (and (f64= (met-loss rec) (met-loss rc)) (equal (dump-lora x e n) (dump-lora x ctrl n)))
+                  "FP8 GRPO recovery drifted from clean control!")
+          (destroy-h! x e)
+          (destroy! x ctrl))))))
+;; Every loss and gradient norm of a reference trajectory is finite.
+(def- finite-scalars ((b str) (i i64) (n i64)) -> bool
+  (if (fx>= i n) t (progn (check! (finite-p (f64-at b i)) "a reference loss or gradient norm is not finite")
+                          (finite-scalars b (fx+ i 1) n))))
+(def- last-loss ((xs F64s)) -> f64 (if (null (cdr xs)) (car xs) (last-loss (cdr xs))))
+;; A hundred steps on one window, with the BF16 and torchao references queued from the initial weights.
+(def- fp8-trajectory-run! ((x Ctx) (e Eng) (c Cfg) (init str)) -> F64s (!io !fs !ffi)
+  (let* ((pat (i32s 64 (lambda ((i i64)) -> i64 (fxmod (fx* i 7) 512))))
+         (ids (cat pat (i32s 64 (lambda ((i i64)) -> i64 (fxmod (fx+ (i32-at pat i) 3) 512)))))
+         (tgts (roll-1 ids))
+         (losses (run-steps! x e nil "pretrain" ids tgts 128 0 100 1.0e-3 nil)))
+    (grad-job! x "fp8_trajectory" c init ids tgts)
+    losses))
+;; Losses sit at even slots of a reference trajectory, gradient norms at odd ones.
+(def- fp8-trajectory-check ((x Ctx) (losses F64s)) -> any !fs-ro
+  (let* ((info (s/split-ws (slurp x "fp8_trajectory/info.txt")))
+         ;; The whole record, decided here: torchao is absent with no conversions, or present with all
+         ;; eight layers of the two-layer reference converted. The Python assert can't carry this, because
+         ;; PYTHONOPTIMIZE removes it.
+         (_ (check! (and (fx= (len info) 2)
+                         (or (equal info (list "0" "0")) (equal info (list "1" "8"))))
+                    "the torchao record is incomplete or doesn't convert eight layers"))
+         (has-ao (equal (car info) "1"))
+         (n-ao (if has-ao 8 0))
+         (bf (get-exact x "fp8_trajectory/bf16.bin" 1600))
+         (_ (finite-scalars bf 0 200))
+         (mx-bf (max-loss-diff losses bf 0 2 0.0))
+         (ao (get-exact x "fp8_trajectory/torchao.bin" (if has-ao 1600 0)))
+         (_ (if has-ao (finite-scalars ao 0 200) t))
+         (mx-ao (if has-ao (max-loss-diff losses ao 0 2 0.0) 0.0)))
+    (check! (f64< (last-loss losses) (f64- (car losses) 2.0))
+            (cat "FP8 did not converge on structured task: " (str (car losses)) " -> " (str (last-loss losses))))
+    (check! (f64< mx-bf 0.15) (cat "FP8 100-step max_loss_diff vs BF16 too high: " (str mx-bf)))
+    (check! (or (not has-ao) (f64< mx-ao 0.15)) (cat "FP8 100-step max_loss_diff vs torchao Float8 too high: " (str mx-ao)))
+    (vec losses mx-bf has-ao n-ao mx-ao)))
+;; Ten steps and the SHA-256 of the weights they leave.
+(def- fp8-det-run! ((x Ctx) (c Cfg) (plan int) (init str) (ids str) (tgts str)) -> (pair F64s str) (!io !ffi)
+  (let ((e (engine-on! x c plan)))
+    (load-weights! x e init)
+    (let* ((losses (run-steps! x e nil "pretrain" ids tgts 128 0 10 3.0e-4 nil))
+           (w (dump-weights x e (n-base c))))
+      ;; The plan belongs to the FP8 engine, so only the handle goes.
+      (destroy-h! x e)
+      (cons losses (sha256 w)))))
+(def- grad-cos-json ((cases (list (pair str Cos)))) -> str
+  (jobj 6 (each (lambda ((c (pair str Cos))) -> Check
+                  (cons (car c) (jobj 8 (list (cons "cos" (rounded (cos-cos (cdr c)) 6))
+                                              (cons "rel_l2" (rounded (cos-rel (cdr c)) 5))))))
+                cases)))
+(def- grad-cos-repr ((c (pair str Cos))) -> str
+  (cat "'" (car c) "': {'cos': " (rounded (cos-cos (cdr c)) 6) ", 'rel_l2': " (rounded (cos-rel (cdr c)) 5) "}"))
+(def- fp8! ((x Ctx)) -> Check (!io !fs !ffi)
+  (let* ((major (capability x))
+         (c (mk-cfg "L=2 H=256 I=512 nh=4 nkv=2 Dh=64 V=512 B=2 T=64 tie=1 fp8=1"))
+         (made (create x c (plan! x c)))
+         (rc (car made))
+         (e (cdr made)))
+    (if (not (fx= major 9))
+      (progn
+        (check! (fx= rc -6) (cat "Expected AT_ERR_UNSUPPORTED (-6) on sm_" (str major) "x, got " (str rc)))
+        (c-free (eng-plan e))
+        (print (cat "[PASS] FP8 non-Hopper fail-closed guard: rc=" (str rc)))
+        (cons "fp8_hopper_parity" (jobj 4 (list (cons "non_hopper_fail_closed" "true") (cons "rc" (str rc))))))
+      (progn
+        (ok! rc "FP8 at_engine_create")
+        (let* ((runs (each (lambda ((case Check)) -> any (fp8-grad-run! x case))
+                           (list (cons "fp8_pretrain_d64_none" "L=2 H=256 I=512 nh=4 nkv=2 Dh=64 V=512 tie=1 B=2 T=64 fp8=1")
+                                 (cons "fp8_pretrain_d128_full_k2_qkn" "L=2 H=256 I=512 nh=2 nkv=1 Dh=128 V=512 qk=1 B=2 T=64 K=2 ckpt=1 fp8=1"))))
+               (_ (fp8-lora! x))
+               (_ (fp8-grpo! x))
+               (_ (init! x e 909))
+               (init (dump-weights x e (n-base c)))
+               (step-losses (fp8-trajectory-run! x e c init))
+               (_ (worker! x (append (each (lambda ((run any)) -> str (cat "grads " (at run 0))) runs)
+                                     (list "fp8-trajectory fp8_trajectory"))))
+               (cases (each (lambda ((run any)) -> (pair str Cos) (fp8-grad-check x run)) runs))
+               (traj (fp8-trajectory-check x step-losses))
+               (losses (at traj 0)))
+          ;; The plan of this engine also serves the replay and the eager engine below.
+          (destroy-h! x e)
+          (let* ((plan (eng-plan e))
+                 (drawn (draw-steps (np/np-rng-init 1010) 512 128 10 nil nil))
+                 (r0 (fp8-det-run! x c plan init (car drawn) (cdr drawn)))
+                 (r1 (fp8-det-run! x c plan init (car drawn) (cdr drawn))))
+            (check! (equal r0 r1) "FP8 deterministic replay mismatch")
+            (let* ((eg (engine! x (mk-cfg "L=2 H=256 I=512 nh=4 nkv=2 Dh=64 V=512 B=2 T=64 tie=1 graph=1 fp8=1")))
+                   (ee (engine-on! x c plan))
+                   (_ (load-weights! x eg init))
+                   (_ (load-weights! x ee init))
+                   (ids (draw1 77 512 128))
+                   (tgts (draw1 78 512 128))
+                   (mg (step! x eg "pretrain" ids tgts "" "" 3.0e-4))
+                   (me (step! x ee "pretrain" ids tgts "" "" 3.0e-4))
+                   (n (n-base c)))
+              (check! (and (f64= (met-loss mg) (met-loss me)) (f32-equal-p (dump-weights x eg n) (dump-weights x ee n)))
+                      "FP8 graph vs eager mismatch!")
+              (destroy! x eg)
+              (destroy! x ee)
+              (if (not (at traj 2)) (print "[SKIP] fp8_torchao_trajectory: torchao not installed"))
+              (print (cat "[PASS] Hopper FP8 parity: grad_cos={" (grad-cos-repr (car cases)) ", " (grad-cos-repr (cadr cases))
+                          "} 100step " (fixed (car losses) 4) "->" (fixed (last-loss losses) 4)
+                          " max_diff_bf16=" (fixed (at traj 1) 6) " max_diff_torchao="
+                          (if (at traj 2) (fixed (at traj 4) 6) "skipped(no_torchao)") " det=exact graph=exact"))
+              (cons "fp8_hopper_parity"
+                    (jobj 4 (list (cons "grad_cosine" (grad-cos-json cases))
+                                  (cons "lora_full_vs_none_exact" "true")
+                                  (cons "grpo_k2_nonfinite_rollback_and_recovery" "true")
+                                  (cons "steps" "100")
+                                  (cons "start_loss" (rounded (car losses) 5))
+                                  (cons "end_loss" (rounded (last-loss losses) 5))
+                                  (cons "max_loss_diff_vs_bf16" (rounded (at traj 1) 6))
+                                  (cons "torchao_float8_checked" (if (at traj 2) "true" "false"))
+                                  (cons "torchao_converted_linears" (str (at traj 3)))
+                                  (cons "max_loss_diff_vs_torchao_fp8" (if (at traj 2) (rounded (at traj 4) 6) "null"))
+                                  (cons "det_replay_exact" "true")
+                                  (cons "graph_vs_eager_exact" "true")))))))))))
+
+;; ---- Signed GRPO KL ----
+;; BF16 bytes of float32 bytes, round to nearest even, as torch's cast makes them.
+(def- bf16-loop ((b str) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i (n32 b))
+    (strbuf-to-str sb)
+    (bf16-loop b (fx+ i 1) (strbuf-push-u16! sb (np/f32-bits->bf16-u16 (bytes-u32-at b (fx* i 4)))))))
+(def- kl-counts ((b str) (i i64) (in i64) (pos i64) (neg i64)) -> any
+  (if (fx>= i 256)
+    (vec in (fx- 256 in) pos neg)
+    (let ((d (f64-at b i)))
+      (check! (finite-p d) "a reference KL difference is not finite")
+      (kl-counts b (fx+ i 1) (fx+ in (if (f64< (magnitude d) 0.25) 1 0))
+                 (fx+ pos (if (f64> d 0.0) 1 0)) (fx+ neg (if (f64< d 0.0) 1 0))))))
+;; The driver draws every KL input itself, so the binary64 oracle needs nothing from the engine. One worker
+;; runs it and reports the CUDA capability before the gate makes its first library call.
+(def- kl-cases () -> (list (pair str f64))
+  (list (cons "inside_taylor_small" 0.012) (cons "straddle_cutoff_0p25" 0.035) (cons "outside_expm1_large" 0.06)))
+(def- kl-cfg () -> Cfg (mk-cfg "mode=2 L=2 H=128 I=256 nh=2 nkv=1 Dh=64 V=256 B=4 T=64 P=2 G=2 r=8 tie=1 beta=0.25"))
+;; One adapter per case, kept in memory along with the shared inputs. The worker gets the configuration,
+;; base and window once, in the root, rather than a copy per job.
+(def- kl-jobs! ((x Ctx) (c Cfg) (state i64-vec) (cases (list (pair str f64))) (acc Fields)) -> Fields !fs
+  (if (null cases)
+    (reverse acc)
+    (let ((drawn (np/np-rng-normals state (n-lora c) (cdr (car cases)))))
+      (job! x (car (car cases)) (list (cons "lora.bin" (car drawn))))
+      (kl-jobs! x c (cdr drawn) (cdr cases) (cons (cons (car (car cases)) (car drawn)) acc)))))
+(def- references-first! ((x Ctx)) -> any (!fs !ffi)
+  (let* ((c (kl-cfg))
+         (n (n-base c))
+         (drawn (np/np-rng-normals (np/np-rng-init 888) n 0.04))
+         ;; The norms start at one: the last 2*256 + 128 elements of the canonical order.
+         (w (f32s n (lambda ((i i64)) -> f64 (if (fx>= i (fx- n 640)) 1.0 (f32-at (car drawn) i)))))
+         (base (bf16-loop w 0 (strbuf-new (fx* n 2))))
+         (a (np/np-rng-ints (cdr drawn) 256 256))
+         (b (np/np-rng-ints (cdr a) 256 256)))
+    (job! x "capability" nil)
+    (put! x "kl-cfg.txt" (cfg-text c))
+    (put! x "kl-base.bin" base)
+    (put! x "kl-ids.bin" (car a))
+    (put! x "kl-tgts.bin" (car b))
+    (let ((loras (kl-jobs! x c (cdr b) (kl-cases) nil)))
+      (worker! x (cons "capability capability"
+                       (each (lambda ((case (pair str f64))) -> str (cat "kl " (car case))) (kl-cases))))
+      (vec base (car a) (car b) loras))))
+(def- kl-case! ((x Ctx) (e Eng) (c Cfg) (inputs any) (case Check)) -> Check (!io !fs-ro !ffi)
+  (load-lora! x e (cdr case))
+  (let* ((tag (car case))
+         (m (step! x e "probe" (at inputs 1) (at inputs 2)
+                   (f32-repeat 256 -5.5) (f32-repeat 256 0.0) 0.0))
+         (g (dump-grads x e (n-lora c))))
+    (discard! x e)
+    (let* ((v (parity-of g (get-exact x (cat tag "/grads.bin") (fx* (n-lora c) 4)) tag))
+           (kl (f64-at (get-exact x (cat tag "/scalars.bin") 8) 0))
+           (n (kl-counts (get-exact x (cat tag "/diff.bin") 2048) 0 0 0 0))
+           (rel (f64/ (magnitude (f64- (met-kl m) kl)) (if (f64> kl 1.0e-9) kl 1.0e-9))))
+      (check! (and (finite-p (met-kl m)) (finite-p kl)) (cat tag ": a KL is not finite"))
+      (check! (and (fx> (at n 2) 0) (fx> (at n 3) 0) (f64< rel 0.01) (above (cos-cos v) 0.995))
+              (cat tag " KL parity failed"))
+      (check! (cond ((equal tag "inside_taylor_small") (fx= (at n 0) 256))
+                    ((equal tag "straddle_cutoff_0p25") (and (fx> (at n 0) 0) (fx> (at n 1) 0)))
+                    (t (fx> (at n 1) 100)))
+              (cat tag " does not sit where its name says"))
+      (print (cat "[PASS] grpo_kl_fp64_" tag ": alien=" (sci (met-kl m)) " fp64=" (sci kl) " rel=" (fixed rel 5)
+                  " g_cos=" (fixed (cos-cos v) 6) " in/out=" (str (at n 0)) "/" (str (at n 1))
+                  " +/-=" (str (at n 2)) "/" (str (at n 3))))
+      (cons tag (jobj 6 (list (cons "kl_alien" (rounded (met-kl m) 8)) (cons "kl_fp64" (rounded kl 8))
+                              (cons "kl_rel" (rounded rel 6)) (cons "grad_cos" (rounded (cos-cos v) 6))
+                              (cons "in_out" (jlist 8 (list (str (at n 0)) (str (at n 1)))))
+                              (cons "pos_neg" (jlist 8 (list (str (at n 2)) (str (at n 3)))))))))))
+;; The base, window and adapters come from memory, where the driver drew them, so no file the worker could
+;; truncate reaches native code with a larger declared length.
+(def- kl! ((x Ctx) (inputs any)) -> Check (!io !fs-ro !ffi)
+  (let* ((c (kl-cfg)) (e (engine! x c)) (_ (init! x e 888)))
+    (load! x e 5 (at inputs 0) (n-base c) "at_engine_load_base_bf16")
+    (let ((fields (each (lambda ((case Check)) -> Check (kl-case! x e c inputs case)) (at inputs 3))))
+      (destroy! x e)
+      (cons "grpo_kl_fp64_branch_parity" (jobj 4 fields)))))
+
+;; ---- Command line ----
+(def- usage () -> str
+  (cat "usage: gate_a_parity [-h] --lib LIB [--out OUT]\n\n"
+       "options:\n  -h, --help  show this help message and exit\n"
+       "  --lib LIB   Path to libalien_train_cuda.so\n  --out OUT   Optional JSON report path\n"))
+(def- args-of ((args StrList) (lib str) (out str)) -> any
+  (cond ((null args) (vec lib out t))
+        ((or (equal (car args) "-h") (equal (car args) "--help")) (vec lib out nil))
+        ((and (or (equal (car args) "--lib") (equal (car args) "--out")) (not (null (cdr args))))
+         (if (equal (car args) "--lib") (args-of (cdr (cdr args)) (cadr args) out)
+           (args-of (cdr (cdr args)) lib (cadr args))))
+        ((s/starts-with (car args) "--lib=") (args-of (cdr args) (sub (car args) 6 (len (car args))) out))
+        ((s/starts-with (car args) "--out=") (args-of (cdr args) lib (sub (car args) 6 (len (car args)))))
+        (t (vec "" "" t))))
+(def- gate! ((lib str) (out str) (dir str)) -> i64 (!io !fs !ffi)
+  (let* ((x (make-ctx (load-api lib) dir))
+         (inputs (references-first! x))
+         (a (plan-parity! x))
+         (b (negative! x))
+         (c (pretrain! x))
+         (d (trajectory! x))
+         (e (lora! x))
+         (f (graph! x))
+         (g (grpo! x))
+         (h (fp8! x))
+         (i (kl! x inputs))
+         (checks (append a (append (list b) (append c (list d e f g h i))))))
+    (if (not (equal out ""))
+      (write-file out (jobj 0 (list (cons "status" (jstr "PASS")) (cons "checks" (jobj 2 checks))))))
+    (print "[GATE A SUMMARY] ALL CHECKS PASSED")
+    0))
+;; sys-exec gives its children an empty environment in a program linked with cc, so sh can't see TMPDIR
+;; itself. The C library can.
+(def- tmp-parent () -> str !ffi
+  (let ((p (c-getenv "TMPDIR"))) (if (= p 0) "" (or (ffi-read-cstr p 4096) ""))))
+(def xa-cli-main () -> i64 (!io !fs !exec !ffi !try)
+  (let* ((a (args-of (cdr (sys-argv)) "" "")) (lib (at a 0)))
+    (cond ((not (at a 2)) (print (usage)) 0)
+          ((equal lib "") (print-err (cat (usage) "\ngate_a_parity: error: --lib is required")) 2)
+          (t (sh/with-temp-dir-in (tmp-parent) "alien_gate_a_" (lambda ((dir str)) (gate! lib (at a 1) dir)))))))

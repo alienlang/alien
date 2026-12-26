@@ -1,0 +1,110 @@
+;;; tests/ml/train/gate_a_parity_mock_worker.aln -- python3 of gate_a_parity_test.aln: takes the arguments of
+;;; bench/ml/train/gate_a_parity.py and writes the same reference files without PyTorch, from the stand-in math
+;;; of gate_a_parity_mock_core.aln. AT_GATE_SM is the CUDA capability it reports (9 unless a test says
+;;; otherwise), AT_GATE_TORCHAO=1 gives it a torchao trajectory, and AT_GATE_FAULT makes it misbehave: worker
+;;; exits with status 3, and the other faults corrupt one reference each: see the uses of fault.
+;;; Like the real worker, it runs every "mode name" job of jobs.txt in this one process.
+
+(import gate_a_parity_mock_core :as mock)
+(import sh :as sh)
+(import str :as s)
+
+(def- read ((dir str) (name str)) -> str !fs-ro (read-file (cat dir "/" name)))
+(def- write ((dir str) (name str) (b str)) -> bool !fs (write-file (cat dir "/" name) b))
+(def- scale-f64 ((b str) (i i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i 256) (reverse acc) (scale-f64 b (fx+ i 1) (cons (f64* (bits->f64 (bytes-u64-at b (fx* i 8))) 10.0) acc))))
+(def- scale-f32 ((b str) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i (fx/ (len b) 4)) (strbuf-to-str sb)
+    (scale-f32 b (fx+ i 1) (strbuf-push-u32! sb (f64->f32-bits (f64* (mock/f32-at b i) 1.1))))))
+(def- nan32 () -> str (strbuf-to-str (strbuf-push-u32! (strbuf-new 4) 2143289344)))
+
+;; One loss per window: the engine's loss for that step, a thousandth away.
+(def- losses ((ids str) (tgts str) (n i64) (i i64) (count i64) (fault str) (acc (list f64))) -> (list f64)
+  (if (fx>= i count)
+    (reverse acc)
+    (let ((v (f64+ (f64- (mock/loss-of (sub ids (fx* (fx* i n) 4) (fx* (fx* (fx+ i 1) n) 4))
+                                        (sub tgts (fx* (fx* i n) 4) (fx* (fx* (fx+ i 1) n) 4)))
+                         (f64* 0.03 (f64 i))) 0.001)))
+      (losses ids tgts n (fx+ i 1) count fault
+              (cons (if (and (equal fault "traj-nan") (fx= i 50)) (f64/ 0.0 0.0) v) acc)))))
+
+;; A loss and a gradient norm for each of a hundred steps on one window.
+(def- trajectory ((ids str) (tgts str) (off f64) (fault str) (i i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i 100)
+    (reverse acc)
+    (trajectory ids tgts off fault (fx+ i 1)
+                (cons (if (equal fault "ref-gnorm-nan") (f64/ 0.0 0.0) 0.5) (cons (f64+ (f64- (mock/loss-of ids tgts) (f64* 0.03 (f64 i))) off) acc)))))
+
+;; One job, on the files of its own subdirectory.
+(def- run-job ((mode str) (dir str) (fault str)) -> i64 (!io !fs !exec)
+  (cond
+    ((equal mode "capability") (write dir "capability.txt" (cat (sh/getenv-or "AT_GATE_SM" "9") "\n")) 0)
+    ((equal mode "grads")
+     (let* ((w (read dir "weights.bin"))
+            (g (cond ((and (equal fault "boundary") (fx= (len w) 6820864)) (mock/boundary-of (fx/ (len w) 4) t))
+                      ((and (equal fault "boundary2") (fx= (len w) 6820864)) (mock/boundary2-of (fx/ (len w) 4) t))
+                      ((and (equal fault "norm-boundary") (fx= (len w) 6820864)) (mock/norm-boundary-of (fx/ (len w) 4)))
+                      (t (mock/ref-grads-of (fx/ (len w) 4))))))
+       (write dir "grads.bin" (cond ((equal fault "short") (sub g 0 (fx- (len g) 4)))
+                                    ((equal fault "ref-nan") (cat (nan32) (sub g 4 (len g))))
+                                    ((and (equal fault "fp8-grads") (fx>= (string-find dir "fp8_pretrain" 0) 0))
+                                     (mock/boundary-of (fx/ (len w) 4) nil))
+                                    ((equal fault "near-zero") (s/repeat (bytes-byte 0) (len g)))
+                                    ((equal fault "rel-l2") (scale-f32 (mock/grads-of (fx/ (len w) 4)) 0 (strbuf-new (len g))))
+                                    (t g)))
+       (write dir "scalars.bin"
+              (mock/f64s (list (cond ((equal fault "loss-nan") (f64/ 0.0 0.0))
+                                     ((and (equal fault "fp8-scalar-inf") (fx>= (string-find dir "fp8_pretrain" 0) 0)) (f64/ 1.0 0.0))
+                                     (t (f64+ (mock/loss-of (read dir "ids.bin") (read dir "tgts.bin")) (if (equal fault "loss-limit") 0.5 0.001)))))))
+       0))
+    ((equal mode "trajectory")
+     (let ((ids (read dir "ids.bin")))
+       (write dir "losses.bin" (mock/f64s (losses ids (read dir "tgts.bin") (fx/ (len ids) 400) 0 100 fault nil)))
+       0))
+    ((equal mode "fp8-trajectory")
+     (let* ((ids (read dir "ids.bin"))
+            (tgts (read dir "tgts.bin"))
+            (ao
+              (or (equal (sh/getenv-or "AT_GATE_TORCHAO" "") "1")
+                (equal fault "torchao-seven")
+                (equal fault "torchao-truncated") (equal fault "fp8-torchao"))))
+       (write dir "bf16.bin" (mock/f64s (trajectory ids tgts (if (equal fault "fp8-bf16") 0.2 0.001) fault 0 nil)))
+       (write dir "torchao.bin" (if ao (mock/f64s (trajectory ids tgts (if (equal fault "fp8-torchao") 0.2 0.002) fault 0 nil)) ""))
+       (write dir "info.txt" (cond ((equal fault "torchao-flag") "X 0\n")
+                                   ((equal fault "torchao-seven") "1 7\n")
+                                   ((equal fault "torchao-truncated") "1\n")
+                                   (ao "1 8\n")
+                                   (t "0 0\n")))
+       0))
+    ((equal mode "kl")
+     (let ((lora (read dir "lora.bin")))
+       (write dir "grads.bin" (if (equal fault "kl-cos") (mock/boundary-of (fx/ (len lora) 4) nil) (mock/ref-grads-of (fx/ (len lora) 4))))
+        (write dir "diff.bin" (if (and (equal fault "kl-branch") (fx>= (string-find dir "inside" 0) 0))
+                                 (mock/f64s (scale-f64 (mock/kl-diff lora) 0 nil)) (mock/kl-diff lora)))
+       (write dir "scalars.bin" (mock/f64s (list (mock/kl-mean lora))))
+       ;; The driver owns these inputs, so truncating their files must change nothing it sends natively.
+       (if (equal fault "kl-truncated")
+         (progn (write dir "base.bin" "xx") (write dir "../kl-base.bin" "xx")
+                (write dir "tgts.bin" "xx") (write dir "../kl-tgts.bin" "xx")))
+       0))
+    (t (print-err (cat "unknown mode " mode)) 2)))
+
+(def- run-jobs ((root str) (fault str) (lines (list str))) -> i64 (!io !fs !exec)
+  (if (null lines)
+    0
+    (let* ((words (s/split-ws (car lines))) (rc (run-job (car words) (cat root "/" (cadr words)) fault)))
+      (if (fx= rc 0) (run-jobs root fault (cdr lines)) rc))))
+
+(def xa-cli-main () -> i64 (!io !fs !exec !try)
+  (let* ((args (apply vec (cdr (sys-argv))))
+         (dir (at args 1))
+         (log (sh/getenv-or "AT_GATE_LOG" ""))
+         (fault (sh/getenv-or "AT_GATE_FAULT" "")))
+    (write-file (cat log ".dir") dir)
+    ;; One line per worker process: the bytes of library calls made so far, then its jobs.
+    (write-file (cat log ".workers")
+                (cat (sh/read-file-or (cat log ".workers") "") (str (len (sh/read-file-or log ""))) " "
+                     (string-join (s/split-lines (read dir "jobs.txt")) ";") "\n"))
+    (if (equal fault "worker")
+      (progn (print-err "no torch") 3)
+      (run-jobs dir fault (s/split-lines (read dir "jobs.txt"))))))
