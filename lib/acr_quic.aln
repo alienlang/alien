@@ -384,7 +384,7 @@
   (struct QConn
     (client bool) (fd i64) (ip str) (port i64) (dcid str) (scid str) (odcid str) (cfg QuicConfig)
     (state i64) (sp0 QSpace) (sp1 QSpace) (sp2 QSpace)
-    (streams (map i64 QStream)) (sendq SidQ) (new-streams (list i64))
+    (streams (map i64 QStream)) (tx-sendable-n i64) (sendq SidQ) (new-streams (list i64))
     (flow QFlow) (cc QCong) (cnt QCnt) (hs QHs)
     (reads (list QPend)) (accepts (list QPend)) (readys (list QPend))
     (endpoint (? (pid QMsg))) (early (list str)) (last-rx i64)
@@ -417,7 +417,7 @@
       (make-qconn client fd ip port dcid scid odcid cfg 0
                   (if client (new-space ck sk) (new-space sk ck)) (new-space (no-keys) (no-keys))
                   (new-space (no-keys) (no-keys))
-                  (map) (sidq-empty) nil flow (qcc/cubic-new-cong)
+                  (map) 0 (sidq-empty) nil flow (qcc/cubic-new-cong)
                   (make-qcnt 0 0 0 0 0 0) hs nil nil nil endpoint nil now -1 "" -1 -1 nil 0 "" "" 0 nil 0 0
                   nil now 0 0 client 0 (qcc/empty-path (seed-bytes seed "path-secret")) (qcc/cids-init scid) rd
                   (qtx/sku-empty) -1 (qtx/make-qgso t nil 0 0) -1)))
@@ -672,9 +672,12 @@
   ;; True when sid was initiated by this endpoint.
   (def- local-sid ((c QConn) (sid i64)) -> bool (fx= (fxand sid 1) (if (qconn-client c) 0 1)))
 
-  ;; Replace stream sid.
+  ;; Replace stream sid and keep tx-sendable-n exact in O(1).
   (def- put-stream ((c QConn) (st QStream)) -> QConn
-    (qconn-with-streams c (put (qconn-streams c) (qstream-id st) st)))
+    (let* ((sm (qconn-streams c))
+           (d (qcc/stream-sendable-delta sm st))
+           (c1 (qconn-with-streams c (put sm (qstream-id st) st))))
+      (if (fx= d 0) c1 (qconn-with-tx-sendable-n c1 (fx+ (qconn-tx-sendable-n c1) d)))))
 
   ;; Append sid to the round-robin send queue in O(1) amortized unless already present.
   (def- enqueue-send ((c QConn) (sid i64)) -> QConn
@@ -696,14 +699,18 @@
         (t (qconn-with-flow (qconn-with-new-streams (qconn-with-streams c (qtx/streampartres-streams r))
                               (qtx/streampartres-new r)) (qtx/streampartres-flow r))))))
 
-  ;; Garbage collect a stream once both directions are finished; peer streams return MAX_STREAMS credit.
+  ;; Garbage collect a finished stream; peer streams return MAX_STREAMS credit.
   (def- maybe-gc ((c QConn) (sid i64)) -> QConn
-    (if (not (has (qconn-streams c) sid)) c
-      (let ((local (local-sid c sid)) (uni (uni-sid sid)))
-        (if (not (qtx/stream-gc-ready (get (qconn-streams c) sid) local uni)) c
-          (let ((c1 (qconn-with-new-streams (qconn-with-streams c (del (qconn-streams c) sid))
-                      (drop-sid (qconn-new-streams c) sid nil))))
-            (if local c1 (credit-streams c1 uni)))))))
+    (let ((sm (qconn-streams c)))
+      (if (not (has sm sid)) c
+        (let ((local (local-sid c sid)) (uni (uni-sid sid)))
+          (if (not (qtx/stream-gc-ready (get sm sid) local uni)) c
+            (let* ((d (qcc/stream-del-delta sm sid))
+                   (c0 (qconn-with-new-streams (qconn-with-streams c (del sm sid))
+                         (drop-sid (qconn-new-streams c) sid nil)))
+                   (c1 (if (fx= d 0) c0
+                         (qconn-with-tx-sendable-n c0 (fx+ (qconn-tx-sendable-n c0) d)))))
+              (if local c1 (credit-streams c1 uni))))))))
 
   ;; Count a closed peer stream and raise MAX_STREAMS when half the window has been used.
   (def- credit-streams ((c QConn) (uni bool)) -> QConn
@@ -1428,13 +1435,14 @@
   ;; Apply fatal errors and graceful close requests, notify the endpoint and set the linger deadline
   ;; (1 s for server connections sharing the listener socket, 3 s for clients owning their socket).
   (def- check-close ((c QConn) (now i64)) -> QConn (!io !actors)
-    (let* ((cr (qconn-close-req c))
-           (done-all (and (sidq-empty-p (qconn-sendq c)) (null (qspace-pending (qconn-sp2 c))) (fx= (sn-count (qspace-sent (qconn-sp2 c))) 0)))
+    (let* ((cr (qconn-close-req c)) (sp2 (qconn-sp2 c))
            (c1 (cond
                  ((and (fx>= (qconn-err-code c) 0) (fx< (qconn-state c) 2))
                   (local-close c nil (qconn-err-code c) (qconn-err-reason c) now))
                  ((and (not (null cr)) (fx< (qconn-state c) 2)
-                       (or (fx= (qconn-state c) 0) done-all (fx<= (qpend-deadline cr) now)))
+                       (or (fx= (qconn-state c) 0) (fx<= (qpend-deadline cr) now)
+                           (qcc/close-tx-drained (qconn-sendq c) (qspace-pending sp2)
+                             (qspace-sent sp2) (qconn-tx-sendable-n c))))
                   (local-close c t (qconn-close-code c) (qconn-close-reason c) now))
                  (t c)))
            (done (fx>= (qconn-state c1) 2))
@@ -1800,7 +1808,8 @@
              (progn (send reply (QRBool tag nil)) (ep-loop ep rd))
              (progn
                (qtx/close-all-generic (map-keys (qep-live ep)) nil (QClose (self) 0 0 "listener closed"))
-               (ep-loop (qep-with-stopping ep (make-qpend reply tag -1 (deadline-after (sys-time-ns) 3000) nil)) rd))))
+               (let ((dl (deadline-after (sys-time-ns) 4000)))
+                 (ep-loop (qep-with-stopping ep (make-qpend reply tag -1 dl nil)) rd)))))
           (_ (ep-loop ep rd))
           ((:after ms) (ep-loop (ep-service ep (qep-waiters ep) nil (sys-time-ns)) rd)))))))
 
@@ -1944,22 +1953,17 @@
   ;; Record an application-level GOAWAY id on the QUIC connection so quic-stream-rpc fails fast without an extra RPC.
   (def quic-set-goaway ((c QuicConn) (id i64)) -> bool (!io !actors)
     (let ((tag (call-tag))) (call-bool c (QSetGoaway (self) tag id) tag 5000)))
-
   ;; Initiate an RFC 9001 Section 6.2 self-initiated 1-RTT Key Update; returns nil if not yet permitted.
   (def quic-key-update ((c QuicConn)) -> bool (!io !actors) (let ((tag (call-tag))) (call-bool c (QKeyUpdate (self) tag) tag 10000)))
-
   ;; Send a request and wait for its QRPair reply, returning defval on timeout or dead connection.
   (def- call-pair ((c QuicConn) (msg QMsg) (tag i64) (defval (pair i64 i64))) -> (pair i64 i64) (!io !actors)
     (let ((p (quicconn-pid c))) (if (not (qtx/pid-alive-p p)) defval (progn (send p msg) (quic-await p tag 5000 (QRPair tg a b) (cons a b) defval)))))
-
   ;; Return (tx-key-phase . completed-key-updates) for a connection, or (-1 . -1) if closed.
   (def quic-key-phase ((c QuicConn)) -> (pair i64 i64) (!io !actors)
     (let ((tag (call-tag))) (call-pair c (QKuInfo (self) tag) tag (cons -1 -1))))
-
   ;; Return (gso-bursts . gso-packets) transmitted on this connection, or (0 . 0) if closed.
   (def quic-gso-stats ((c QuicConn)) -> (pair i64 i64) (!io !actors)
     (let ((tag (call-tag))) (call-pair c (QGsoInfo (self) tag) tag (cons 0 0))))
-
   ;; Receive available stream data: (data . fin), ("" . nil) on timeout, nil on reset/close/error.
   (def quic-stream-recv ((c QuicConn) (sid i64) (tmo i64)) -> (? (pair str bool)) (!io !actors)
     (let ((p (quicconn-pid c)))
@@ -1967,23 +1971,18 @@
         (let ((tag (call-tag)))
           (send p (QRecv (self) tag sid tmo))
           (quic-await p tag (fx-sat-add (imax 0 tmo) 5000) (QRData tg d fin ok) (if ok (cons d fin) nil) nil)))))
-
   ;; Abort sending on a stream with RESET_STREAM and an application error code.
   (def quic-stream-reset ((c QuicConn) (sid i64) (code i64)) -> bool (!io !actors)
     (let ((tag (call-tag))) (call-bool c (QReset (self) tag sid code) tag 10000)))
-
   ;; Fire-and-forget cancel of both directions of a stream with one application error code: STOP_SENDING unless
   ;; the peer finished or the stream is our unidirectional one, RESET_STREAM unless it is the peer's; other streams go on.
   (def quic-stream-abort ((c QuicConn) (sid i64) (code i64)) -> bool !actors (send (quicconn-pid c) (QAbort sid code)))
-
   ;; Ask for the next peer-initiated stream; the reply is (QRInt tag sid-or--1).
   (def quic-accept-stream-async ((c QuicConn) (tag i64) (tmo i64)) -> bool !actors
     (send (quicconn-pid c) (QAcceptStream (self) tag tmo)))
-
   ;; Ask for the next peer-initiated stream plus any already-buffered bidi data; reply is (QRRpc tag sid data fin ok).
   (def quic-accept-stream-data-async ((c QuicConn) (tag i64) (tmo i64)) -> bool !actors
     (send (quicconn-pid c) (QAcceptStreamData (self) tag tmo)))
-
   ;; Wait up to tmo ms for the next peer-initiated stream id, or -1.
   (def quic-accept-stream ((c QuicConn) (tmo i64)) -> i64 (!io !actors)
     (let ((tag (call-tag))) (call-int c (QAcceptStream (self) tag tmo) tag (fx-sat-add (imax 0 tmo) 5000))))
