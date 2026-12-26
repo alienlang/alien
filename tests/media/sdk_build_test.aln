@@ -36,10 +36,6 @@
 (def- must ((argv (list str))) -> i64 !exec
   (let ((r (sh/exec-cmd argv ""))) (if (fx= (at r 0) 0) 0 (error (cat "sdk_build_test setup: " (at r 2))))))
 
-;; Paths of the .aln files among the names in dir.
-(def- modules ((dir str) (names (list str)) (acc (list str))) -> (list str)
-  (if (null names) acc (modules dir (cdr names) (if (s/ends-with (car names) ".aln") (cons (cat dir (car names)) acc) acc))))
-
 ;; Copies the stand-in to dir under each name.
 (def- install-tools ((tool str) (dir str) (names (list str))) -> i64 !exec
   (if (null names) 0 (progn (must (list "cp" tool (cat dir (car names)))) (install-tools tool dir (cdr names)))))
@@ -49,12 +45,12 @@
   (list (cons "PATH" (cat d "/bin:" (or (sh/getenv "PATH") "/usr/bin:/bin"))) (cons "FAKE_CC" cc) (cons "FAKE_INC" d)))
 
 ;; Makes a tree with the repository layout whose outputs stay private, and returns its path. The compiler refuses a
-;; symlinked --lib-dir, so its top-level modules are copied. bin holds one stand-in per name in tools.
+;; symlinked --lib-dir, so lib is copied with its topic folders. bin holds one stand-in per name in tools.
 (def- make-tree ((root str) (tmp str) (name str) (tools (list str))) -> str (!fs !fs-ro !exec)
   (let* ((d (sh/path-join tmp name)) (mm (cat root "/ext/media_mobile/")) (dm (cat d "/ext/media_mobile/")))
-    (must (list "mkdir" "-p" (cat d "/build") (cat d "/lib") (cat d "/bin") (cat dm "android") (cat dm "ios")))
+    (must (list "mkdir" "-p" (cat d "/build") (cat d "/bin") (cat dm "android") (cat dm "ios")))
     (must (list "ln" "-s" (cat root "/build/alien") (cat d "/build/alien")))
-    (must (append (cons "cp" (modules (cat root "/lib/") (sys-readdir (cat root "/lib")) nil)) (list (cat d "/lib"))))
+    (must (list "cp" "-R" (cat root "/lib") (cat d "/lib")))
     (must (list "ln" "-s" (cat mm "core") (cat dm "core")))
     (must (list "ln" "-s" (cat mm "android/jni") (cat dm "android/jni")))
     (install-tools (cat tmp "/fake_sdk_tool") (cat d "/bin/") tools)
