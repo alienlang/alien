@@ -197,9 +197,10 @@
            (psid (run-sid lc (ast/amlnode-children (car cs))))
            (pst (if (fx< psid 0) cst (vec-ref (lctx-styles lc) psid)))
            (icw (qmax 0 (qsub col-w (qadd pl (ast/computedstyle-pad-r-q4 cst)))))
-           (pk (pack-pk icw (ast/computedstyle-gap-q4 cst) psid (run-char-w lc pst) (line-h-q4 (style-fs pst)))))
-      (grid-cards-go cs (make-gridcfg lc ck sid cst col-w pk (line-h-q4 (style-fs cst)) pst x0 step ncols gap pl pt pb (ast/computedstyle-h-q4 cst))
-        cx cy (fxor (fxshl col 32) (fxor (fxshl rc 1) (if rm 1 0))) rh acc cnid nil)))
+           (pk (pack-pk icw (ast/computedstyle-gap-q4 cst) psid (run-char-w lc pst) (line-h-q4 (style-fs pst))
+                        (fx= (ast/computedstyle-font-size-q4 pst) 256))))
+      (grid-cards-go cs (make-gridcfg lc col-w (line-h-q4 (style-fs cst)) x0 step ncols gap pl pt pb (ast/computedstyle-h-q4 cst))
+        pk (fxor (fxshl ck 16) sid) cst pst cx cy (fxor (fxshl col 32) (fxor (fxshl rc 1) (if rm 1 0))) rh acc cnid nil)))
   ;; Prepare next uniform-grid child step from `(cs, x0, cx, y0, col, ...)`: inline-loops over consecutive
   ;; plain/zmask leaf items (zero `LFGrid` / `LayPush` / stack allocations), falling back to `LayPush` on any complex item.
   ;; Runs of same-style cards go through `grid-cards`. An item without props never wraps here: `col < ncols` holds on entry.
@@ -347,26 +348,19 @@
         ((and (fx>= k (ast/NK-H1)) (fx<= k (ast/NK-P))) (text-parent-box nd (vec-ref (lctx-styles lc) sid) lc x0 y0 avail-w nid))
         ((fx= k (ast/NK-TEXT)) (text-leaf-box nd (vec-ref (lctx-styles lc) sid) (lctx-font lc) x0 y0 avail-w nid))
         (t (values nil nid 0)))))
-  ;; Typed 1-entry MRU wrap memo + 6-param single plain-child box builder (single fallback site -> ~2x smaller code, zero idiv!).
+  ;; Typed 1-entry MRU wrap memo + 6-param single plain-child box builder (bit 57 of pk hoists `fs==256` -> ZERO cross-module style reads!).
   (struct WrapMemo (s str) (ls (list str)) (nl i64))
   (def- plain-one ((c ast/AmlNode) (lc LCtx) (pst ast/ComputedStyle) (xyn i64) (pk i64) (wm (? WrapMemo))) -> (values (? LayoutBox) i64 i64 (? WrapMemo))
-    (let* ((x (fxshr xyn 36))
-           (y (fx- (fxand (fxshr xyn 16) 1048575) 65536))
-           (nid (fxand xyn 65535))
-           (psid (fxand pk 63))
-           (pcw (fxand (fxshr pk 6) 1023))
-           (plh (fxand (fxshr pk 16) 2047))
-           (w (fxshr pk 39))
-           (k (ast/amlnode-kind c))
-           (cs1 (ast/amlnode-children c))
+    (let* ((x (fxshr xyn 36)) (y (fx- (fxand (fxshr xyn 16) 1048575) 65536)) (nid (fxand xyn 65535))
+           (psid (fxand pk 63)) (pcw (fxand (fxshr pk 6) 1023)) (plh (fxand (fxshr pk 16) 2047))
+           (w (fxand (fxshr pk 39) 262143)) (k (ast/amlnode-kind c)) (cs1 (ast/amlnode-children c))
            (tx (if (and (fx< psid 60) (fx= (ast/amlnode-style-id c) psid) (fx>= k (ast/NK-H1)) (fx<= k (ast/NK-P))
                         (not (null cs1)) (null (cdr cs1)) (fx= (fxand (ast/amlnode-flags c) (ast/NFLAG-MEDIA-COND)) 0))
                  (car cs1) nil)))
       (if (or (null tx) (not (fx= (ast/amlnode-kind tx) (ast/NK-TEXT))) (not (fx= (ast/amlnode-style-id tx) psid))
               (not (fx= (fxand (ast/amlnode-flags tx) (ast/NFLAG-MEDIA-COND)) 0)))
         (bind (b0 n0 h0) (try-plain-leaf c lc x y w nid) (values b0 n0 h0 wm))
-        (let* ((disp (ast/amlnode-text tx))
-               (dn (len disp)))
+        (let* ((disp (ast/amlnode-text tx)) (dn (len disp)))
           (bind (lines nl wm2)
             (cond
               ((and (fx> dn 0) (fx> pcw 0) (fx<= (fx* dn pcw) w)) (values (list disp) 1 wm))
@@ -374,17 +368,10 @@
                                       (or (eq disp ws) (and (fx= dn (len ws)) (fx> dn 0) (fx= (byte disp 0) (byte ws 0)) (equal disp ws)))))
                (values (wrapmemo-ls wm) (wrapmemo-nl wm) wm))
               (t (bind (ls0 nl0) (wrap-text-lines-n disp w (style-fs pst) (lctx-font lc)) (values ls0 nl0 (if (fx> dn 0) (make-wrapmemo disp ls0 nl0) wm)))))
-            (let* ((th (if (fx<= nl 1) plh (fx* nl plh)))
-                   (rc (make-rectq4 x y w th))
+            (let* ((th (if (fx<= nl 1) plh (fx* nl plh))) (rc (make-rectq4 x y w th))
                    (tb (make-layoutbox (fx+ nid 1) (ast/NK-TEXT) rc pst disp lines (ast/amlnode-action-id tx) "" nil th))
-                   (lh-k
-                     (cond
-                       ((or (fx> k (ast/NK-H4)) (not (fx= (ast/computedstyle-font-size-q4 pst) 256)))
-                        plh)
-                       ((fx= k (ast/NK-H1)) 682)
-                       ((fx= k (ast/NK-H2)) 512)
-                       ((fx= k (ast/NK-H3)) 426)
-                       (t 384)))
+                   (lh-k (cond ((or (fx> k (ast/NK-H4)) (fx= (fxshr pk 57) 0)) plh)
+                               ((fx= k (ast/NK-H1)) 682) ((fx= k (ast/NK-H2)) 512) ((fx= k (ast/NK-H3)) 426) (t 384)))
                    (h (if (fx> lh-k th) lh-k th)))
               (values (make-layoutbox nid k (if (fx= h th) rc (make-rectq4 x y w h)) pst (ast/amlnode-text c) nil (ast/amlnode-action-id c) "" (list tb) h) (fx+ nid 2) h wm2)))))))
   ;; Zero-TLS 6-param frame-free layout of 1- and 2-child plain cards (`>=3` children hand off cleanly to LFFlow).
@@ -401,10 +388,10 @@
                       (let (((c1 ast/AmlNode) (car r1)))
                         (bind (b1 nid2 h1 wm2) (plain-one c1 lc pst (fxor (fxand xyn -68719476736) (fxor (fxshl (fx+ y2 65536) 16) nid1)) pk wm1)
                           (if (null b1) (values nil y2 nid1 wm2) (values (list b0 b1) (qadd y2 h1) nid2 wm2))))))))))))))
-  ;; Pack `(w, gap, plh, pcw, psid)` into 57-bit key for compact `plain-kids`, or `-1` when out of fast-path range.
-  (def- pack-pk ((w i64) (gap i64) (psid i64) (pcw i64) (plh i64)) -> i64
+  ;; Pack `(fs256, w, gap, plh, pcw, psid)` into 58-bit key for compact `plain-kids`, or `-1` when out of fast-path range.
+  (def- pack-pk ((w i64) (gap i64) (psid i64) (pcw i64) (plh i64) (fs256? bool)) -> i64
     (if (and (fx>= w 0) (fx< w 262144) (fx>= gap 0) (fx< gap 4096) (fx>= pcw 0) (fx< pcw 1024) (fx>= plh 0) (fx< plh 2048))
-      (fxor (fxshl w 39) (fxor (fxshl gap 27) (fxor (fxshl plh 16) (fxor (fxshl pcw 6) (if (fx< psid 0) 60 psid))))) -1))
+      (fxor (if fs256? (fxshl 1 57) 0) (fxor (fxshl w 39) (fxor (fxshl gap 27) (fxor (fxshl plh 16) (fxor (fxshl pcw 6) (if (fx< psid 0) 60 psid)))))) -1))
   ;; Pack `(x, y, nid)` for compact `plain-kids`, or `-1` when out of range.
   (def- pack-xyn ((x i64) (y i64) (nid i64)) -> i64 (if (and (fx>= x 0) (fx< x 65536) (fx>= y -65536) (fx< y 983040) (fx>= nid 0) (fx< nid 65500)) (fxor (fxshl x 36) (fxor (fxshl (fx+ y 65536) 16) nid)) -1))
   ;; Style id of the first child when it is a plain style, else -1 (no inline run).
@@ -415,31 +402,32 @@
   (struct GridRun (cs (list ast/AmlNode)) (acc (list LayoutBox)) (x i64) (y i64) (col i64) (rh i64) (rc i64) (rm bool) (nid i64) (stuck? bool))
   ;; Monospace character width of a style in Q4, or 0 when a TrueType font is loaded.
   (def- run-char-w ((lc LCtx) (st ast/ComputedStyle)) -> i64 (let ((fs (style-fs st))) (cond ((not (null (lctx-font lc))) 0) ((fx= fs 256) 153) (t (fx/ (fx* fs 6) 10)))))
-  ;; Loop-invariant uniform-grid configuration & lean 9-param card run worker (hoists pl/pt/pb/h0; packs col|rc|rm in crm!).
-  (struct GridCfg (lc LCtx) (k i64) (sid i64) (st ast/ComputedStyle) (w i64) (pk i64) (lh i64) (pst ast/ComputedStyle) (x0 i64) (step i64) (ncols i64) (gap i64) (pl i64) (pt i64) (pb i64) (h0 i64))
-  (def- grid-cards-go ((cs (list ast/AmlNode)) (cfg GridCfg) (x i64) (y i64) (crm i64) (rh i64) (acc (list LayoutBox)) (nid i64) (wm (? WrapMemo))) -> GridRun
-    (let* (((nd ast/AmlNode) (car cs)) (rst (cdr cs)) (kids (ast/amlnode-children nd)) (pk (gridcfg-pk cfg))
+  ;; Loop-invariant uniform-grid configuration (hoisted pk, k|sid, st, pst passed in regs to `grid-cards-go`!).
+  (struct GridCfg (lc LCtx) (w i64) (lh i64) (x0 i64) (step i64) (ncols i64) (gap i64) (pl i64) (pt i64) (pb i64) (h0 i64))
+  (def- grid-cards-go ((cs (list ast/AmlNode)) (cfg GridCfg) (pk i64) (ksid i64) (st ast/ComputedStyle) (pst ast/ComputedStyle)
+                       (x i64) (y i64) (crm i64) (rh i64) (acc (list LayoutBox)) (nid i64) (wm (? WrapMemo))) -> GridRun
+    (let* (((nd ast/AmlNode) (car cs)) (rst (cdr cs)) (kids (ast/amlnode-children nd))
            (col (fxshr crm 32)) (rc (fxand (fxshr crm 1) 2147483647)) (rm (fx= (fxand crm 1) 1))
            (ix (fx+ x (gridcfg-pl cfg))) (iy (fx+ y (gridcfg-pt cfg))) (n1 (fx+ nid 1))
            (xyn (if (and (fx>= ix 0) (fx< ix 65536) (fx>= iy -65536) (fx< iy 983040) (fx>= n1 0) (fx< n1 65500))
                   (fxor (fxshl ix 36) (fxor (fxshl (fx+ iy 65536) 16) n1)) -1)))
       (cond
-        ((or (not (fx= (ast/amlnode-style-id nd) (gridcfg-sid cfg))) (not (fx= (ast/amlnode-kind nd) (gridcfg-k cfg)))
+        ((or (not (fx= (ast/amlnode-style-id nd) (fxand ksid 65535))) (not (fx= (ast/amlnode-kind nd) (fxshr ksid 16)))
              (null kids) (not (null (ast/amlnode-props nd))) (not (fx= (fxand (ast/amlnode-flags nd) (ast/NFLAG-MEDIA-COND)) 0)))
          (make-gridrun cs acc x y col rh rc rm nid nil))
         ((or (fx< pk 0) (fx< xyn 0)) (make-gridrun cs acc x y col rh rc rm nid t))
         (t
-         (bind (bs yend nid1 wm1) (plain-kids kids (gridcfg-lc cfg) (gridcfg-pst cfg) xyn pk wm)
+         (bind (bs yend nid1 wm1) (plain-kids kids (gridcfg-lc cfg) pst xyn pk wm)
           (if (null bs) (make-gridrun cs acc x y col rh rc rm nid t)
             (let* ((h0 (gridcfg-h0 cfg)) (h (if (fx>= h0 0) h0 (qmax (gridcfg-lh cfg) (qadd (qsub yend y) (gridcfg-pb cfg)))))
-                   (bx (make-layoutbox nid (gridcfg-k cfg) (make-rectq4 x y (gridcfg-w cfg) h) (gridcfg-st cfg) (ast/amlnode-text nd) nil (ast/amlnode-action-id nd) "" bs h))
+                   (bx (make-layoutbox nid (fxshr ksid 16) (make-rectq4 x y (gridcfg-w cfg) h) st (ast/amlnode-text nd) nil (ast/amlnode-action-id nd) "" bs h))
                    (rm1 (or rm (and (fx> rc 0) (not (fx= h rh))))) (rh1 (if (fx> h rh) h rh)) (rc1 (fx+ rc 1)) (nc (fx+ col 1)) (acc1 (cons bx acc)))
               (if (and (fx< nc (gridcfg-ncols cfg)) (not (null rst)))
-                (grid-cards-go rst cfg (qadd x (gridcfg-step cfg)) y (fxor (fxshl nc 32) (fxor (fxshl rc1 1) (if rm1 1 0))) rh1 acc1 nid1 wm1)
+                (grid-cards-go rst cfg pk ksid st pst (qadd x (gridcfg-step cfg)) y (fxor (fxshl nc 32) (fxor (fxshl rc1 1) (if rm1 1 0))) rh1 acc1 nid1 wm1)
                 (let* ((full? (fx>= nc (gridcfg-ncols cfg))) (acc2 (if (and full? rm1) (stretch-top-k acc1 rc1 rh1 nil) acc1))
                        (ny (if full? (qadd (qadd y rh1) (gridcfg-gap cfg)) y)))
                   (if (null rst) (make-gridrun nil acc2 (gridcfg-x0 cfg) ny (if full? 0 nc) (if full? 0 rh1) (if full? 0 rc1) (if full? nil rm1) nid1 nil)
-                    (grid-cards-go rst cfg (gridcfg-x0 cfg) ny 0 0 acc2 nid1 wm1)))))))))))
+                    (grid-cards-go rst cfg pk ksid st pst (gridcfg-x0 cfg) ny 0 0 acc2 nid1 wm1)))))))))))
   ;; Try laying out `nd` completely without allocating any `LayFrame` (plain leaf or zero-margin box of plain children).
   ;; Returns `(values (? LayoutBox) next-nid height)`.
   (def- try-fast-grid-item ((nd ast/AmlNode) (lc LCtx) (x0 i64) (y0 i64) (avail-w i64) (nid i64)) -> (values (? LayoutBox) i64 i64)
@@ -449,7 +437,8 @@
         (let* ((st (vec-ref (lctx-styles lc) sid)) (pl (ast/computedstyle-pad-l-q4 st)) (pt (ast/computedstyle-pad-t-q4 st))
                (psid (if (null cs) -1 (run-sid lc cs))) (pst (if (fx< psid 0) st (vec-ref (lctx-styles lc) psid)))
                (icw (qmax 0 (qsub avail-w (qadd pl (ast/computedstyle-pad-r-q4 st)))))
-               (pk (pack-pk icw (ast/computedstyle-gap-q4 st) psid (run-char-w lc pst) (line-h-q4 (style-fs pst))))
+               (pk (pack-pk icw (ast/computedstyle-gap-q4 st) psid (run-char-w lc pst) (line-h-q4 (style-fs pst))
+                            (fx= (ast/computedstyle-font-size-q4 pst) 256)))
                (xyn (pack-xyn (qadd x0 pl) (qadd y0 pt) (fx+ nid 1))))
           (bind (bs yend nid1 _wm)
                 (cond ((null cs) (values nil 0 (fx+ nid 1) nil))

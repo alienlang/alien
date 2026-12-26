@@ -151,68 +151,39 @@
                         (t (fp-css-simple-only? css (fx+ i 1) n t (if (or (fx= b 34) (fx= b 39)) b 0) sel-st))))
           ((fx= b 123) (if (fp-css-atom-ok? css sel-st i) (fp-css-simple-only? css (fx+ i 1) n t 0 (fx+ i 1)) nil))
           (t (fp-css-simple-only? css (fx+ i 1) n nil 0 sel-st))))))
-  ;; Zero-alloc tag interning returning unboxed `(values tag flags)` where flags packs:
-  ;; bit0=safe-fast-tag?, bit1=void?, bit2=style?, bit3=title?, bit4=html|head|body?, bits5..8=anc-bit(a=1,p=2,li=4,h1..6=8).
+  ;; Zero-alloc tag interning returning unboxed `(values tag flags)` (bit0=safe, bit1=void, bit2=style, bit3=title, bit4=html|head|body, bits5..8=anc).
   (def- fp-intern-tag-flags ((s str) (a i64) (b i64)) -> (values str i64)
     (let ((ln (fx- b a)))
       (cond
-        ((fx= ln 1)
-         (let ((c0 (byte s a)))
-           (cond ((fx= c0 112) (values "p" 65)) ((fx= c0 97) (values "a" 33)) (t (values (sub s a b) 0)))))
+        ((fx= ln 1) (let ((c0 (byte s a))) (cond ((fx= c0 112) (values "p" 65)) ((fx= c0 97) (values "a" 33)) (t (values (sub s a b) 0)))))
         ((fx= ln 2)
          (let ((c0 (byte s a)) (c1 (byte s (fx+ a 1))))
-           (cond
-             ((and (fx= c0 104) (fx= c1 51)) (values "h3" 257))
-             ((and (fx= c0 104) (fx= c1 49)) (values "h1" 257))
-             ((and (fx= c0 104) (fx= c1 50)) (values "h2" 257))
-             ((and (fx= c0 108) (fx= c1 105)) (values "li" 129))
-             ((and (fx= c0 117) (fx= c1 108)) (values "ul" 1))
-             ((and (fx= c0 101) (fx= c1 109)) (values "em" 1))
-             ((and (fx= c0 98) (fx= c1 114)) (values "br" 3))
-             ((and (fx= c0 104) (fx= c1 114)) (values "hr" 3))
-             ((and (fx= c0 104) (fx>= c1 52) (fx<= c1 54)) (values (sub s a b) 257))
-             ((and (fx= c0 111) (fx= c1 108)) (values "ol" 1))
-             (t (values (sub s a b) 0)))))
+           (cond ((and (fx= c0 104) (fx= c1 51)) (values "h3" 257)) ((and (fx= c0 104) (fx= c1 49)) (values "h1" 257))
+                 ((and (fx= c0 104) (fx= c1 50)) (values "h2" 257)) ((and (fx= c0 108) (fx= c1 105)) (values "li" 129))
+                 ((and (fx= c0 117) (fx= c1 108)) (values "ul" 1)) ((and (fx= c0 101) (fx= c1 109)) (values "em" 1))
+                 ((and (fx= c0 98) (fx= c1 114)) (values "br" 3)) ((and (fx= c0 104) (fx= c1 114)) (values "hr" 3))
+                 ((and (fx= c0 104) (fx>= c1 52) (fx<= c1 54)) (values (sub s a b) 257)) ((and (fx= c0 111) (fx= c1 108)) (values "ol" 1))
+                 (t (values (sub s a b) 0)))))
         ((fx= ln 3)
          (let ((c0 (byte s a)) (c1 (byte s (fx+ a 1))) (c2 (byte s (fx+ a 2))))
-           (cond
-             ((and (fx= c0 100) (fx= c1 105) (fx= c2 118)) (values "div" 1))
-             ((and (fx= c0 105) (fx= c1 109) (fx= c2 103)) (values "img" 3))
-             ((and (fx= c0 110) (fx= c1 97) (fx= c2 118)) (values "nav" 1))
-             (t (values (sub s a b) 0)))))
+           (cond ((and (fx= c0 100) (fx= c1 105) (fx= c2 118)) (values "div" 1))
+                 ((and (fx= c0 105) (fx= c1 109) (fx= c2 103)) (values "img" 3))
+                 ((and (fx= c0 110) (fx= c1 97) (fx= c2 118)) (values "nav" 1)) (t (values (sub s a b) 0)))))
         ((fx= ln 4)
-         (cond
-           ((string-eq-at s a "span") (values "span" 1))
-           ((string-eq-at s a "body") (values "body" 17))
-           ((string-eq-at s a "head") (values "head" 17))
-           ((string-eq-at s a "html") (values "html" 17))
-           ((string-eq-at s a "main") (values "main" 1))
-           ((string-eq-at s a "code") (values "code" 1))
-           (t (values (sub s a b) 0))))
+         (cond ((string-eq-at s a "span") (values "span" 1)) ((string-eq-at s a "body") (values "body" 17))
+               ((string-eq-at s a "head") (values "head" 17)) ((string-eq-at s a "html") (values "html" 17))
+               ((string-eq-at s a "main") (values "main" 1)) ((string-eq-at s a "code") (values "code" 1)) (t (values (sub s a b) 0))))
         ((fx= ln 5)
-         (cond
-           ((string-eq-at s a "style") (values "style" 5))
-           ((string-eq-at s a "title") (values "title" 9))
-           ((string-eq-at s a "aside") (values "aside" 1))
-           ((string-eq-at s a "small") (values "small" 1))
-           (t (values (sub s a b) 0))))
+         (cond ((string-eq-at s a "style") (values "style" 5)) ((string-eq-at s a "title") (values "title" 9))
+               ((string-eq-at s a "aside") (values "aside" 1)) ((string-eq-at s a "small") (values "small" 1)) (t (values (sub s a b) 0))))
         ((fx> ln 7) (values (sub s a b) 0))
-        (t (let ((tg (sub s a b)))
-             (values tg (if (lim/tbl-has? ";section;article;header;footer;strong;" tg) 1 0)))))))
-  ;; SIMD chunked single-byte search in `s[i, n)` (4096-byte windows: O(n) CPU; sandbox mode-2 charges 1+win/64 fuel per chunk).
+        (t (let ((tg (sub s a b))) (values tg (if (lim/tbl-has? ";section;article;header;footer;strong;" tg) 1 0)))))))
+  ;; SIMD chunked single-byte search in `s[i, n)` (4096-byte windows: O(n) CPU; sandbox mode-2 fuel-safe).
   (def- fp-find-char ((s str) (i i64) (n i64) (ch i64)) -> i64
-    (if (fx>= i n) -1
-      (let* ((e0 (fx+ i 4096)) (e (if (fx< e0 n) e0 n))
-             (p (bytes-find-byte-in s i e ch)))
-        (if (fx>= p 0) p (fp-find-char s e n ch)))))
+    (if (fx>= i n) -1 (let* ((e0 (fx+ i 4096)) (e (if (fx< e0 n) e0 n)) (p (bytes-find-byte-in s i e ch))) (if (fx>= p 0) p (fp-find-char s e n ch)))))
   ;; Single-pass short scanner for clean single-class value `s[i..lim)` (rejects `&` and `:`, returns closing `"` pos or -1).
   (def- fp-scan-clean-q ((s str) (i i64) (lim i64)) -> i64
-    (if (fx>= i lim) -1
-      (let ((b (byte s i)))
-        (cond
-          ((fx= b 34) i)
-          ((or (fx= b 38) (fx= b 58)) -1)
-          (t (fp-scan-clean-q s (fx+ i 1) lim))))))
+    (if (fx>= i lim) -1 (let ((b (byte s i))) (cond ((fx= b 34) i) ((or (fx= b 38) (fx= b 58)) -1) (t (fp-scan-clean-q s (fx+ i 1) lim))))))
   ;; Fast-path attribute scanner: requires clean lowercase double-quoted attrs, no `&`, no `on*`, no `ping`, no `:` in non-style values,
   ;; and records url-attr? values in document order via unboxed multi-value return (zero heap tuple alloc per tag).
   (def- fp-attrs-go ((s str) (i0 i64) (n i64) (no-amp? bool) (acc (map str str)) (ext (list str))) -> (values (? (map str str)) i64 (list str))
@@ -556,29 +527,16 @@
     (let ((idx (lim/tbl-u8 ";amp=00;apos=01;bull=02;copy=03;deg=04;gt=05;hellip=06;lt=07;lsquo=08;ldquo=09;larr=10;laquo=11;mdash=12;middot=13;nbsp=14;ndash=15;quot=16;rsquo=17;rdquo=18;reg=19;rarr=20;raquo=21;trade=22;times=23;" nm)))
       (if (fx< idx 0) -1
         (let* ((g (fxshr idx 2))
-               (w (cond
-                    ((fx= g 0) 745478011076646)
-                    ((fx= g 1) 266092015485104)
-                    ((fx= g 2) 754372485521432)
-                    ((fx= g 3) 36112402855354388)
-                    ((fx= g 4) 767467035443234)
-                    (t 947856872497554))))
+               (w (cond ((fx= g 0) 745478011076646) ((fx= g 1) 266092015485104) ((fx= g 2) 754372485521432)
+                        ((fx= g 3) 36112402855354388) ((fx= g 4) 767467035443234) (t 947856872497554))))
           (fxand (fxshr w (fx* (fxand idx 3) 14)) 16383)))))
   ;; Appends code point cp to sb as UTF-8 (invalid and surrogate code points become U+FFFD).
   (def- push-cp ((sb !strbuf) (cp0 i64)) -> !strbuf
     (let ((cp (if (or (fx<= cp0 0) (fx> cp0 1114111) (and (fx>= cp0 55296) (fx<= cp0 57343))) 65533 cp0)))
-      (cond
-        ((fx< cp 128) (strbuf-push-byte! sb cp))
-        ((fx< cp 2048) (strbuf-push-byte! (strbuf-push-byte! sb (fxor 192 (fxshr cp 6))) (fxor 128 (fxand cp 63))))
-        ((fx< cp 65536)
-         (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb (fxor 224 (fxshr cp 12)))
-                                               (fxor 128 (fxand (fxshr cp 6) 63)))
-                            (fxor 128 (fxand cp 63))))
-        (t
-         (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb (fxor 240 (fxshr cp 18)))
-                                                                  (fxor 128 (fxand (fxshr cp 12) 63)))
-                                               (fxor 128 (fxand (fxshr cp 6) 63)))
-                            (fxor 128 (fxand cp 63)))))))
+      (cond ((fx< cp 128) (strbuf-push-byte! sb cp))
+            ((fx< cp 2048) (strbuf-push-byte! (strbuf-push-byte! sb (fxor 192 (fxshr cp 6))) (fxor 128 (fxand cp 63))))
+            ((fx< cp 65536) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb (fxor 224 (fxshr cp 12))) (fxor 128 (fxand (fxshr cp 6) 63))) (fxor 128 (fxand cp 63))))
+            (t (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb (fxor 240 (fxshr cp 18))) (fxor 128 (fxand (fxshr cp 12) 63))) (fxor 128 (fxand (fxshr cp 6) 63))) (fxor 128 (fxand cp 63)))))))
   ;; Value of the decimal (base 10) or hex (base 16) digits s[i, e), saturating at 1114112 (decoded as U+FFFD by
   ;; `push-cp` per WHATWG HTML5), or -1 when a non-digit byte appears.
   (def- num-ref-val ((s str) (i i64) (e i64) (base i64) (acc i64)) -> i64
