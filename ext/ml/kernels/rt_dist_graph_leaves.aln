@@ -323,9 +323,9 @@
               (!= (call-leaf dg_as_needs_commit (load-u32 dg 0) (load-u32 dg 56)) 0)) (return 0))
       (return (call-leaf dg_as_can_batch_os (load-u32 dg 20) os_count 163 dg)))
 
-    ;; Update the launch/collective clocks from a driver snapshot, preserving error priority.
+    ;; Internal helper: update the launch/collective clocks from a driver snapshot, preserving error priority.
     ;; Return 0 for a finished span, 1 for a collective, 2 for an outstanding sparse tail.
-    (def dg_as_watch_clock ((ws (slice u8 mut)) (at_end i64) (phase i64) (lw i64) (done i64)) -> i64
+    (def- dg_as_watch_clock ((ws (slice u8 mut)) (at_end i64) (phase i64) (lw i64) (done i64)) -> i64
       (if (< (len ws) (sizeof DgWaitState)) (return 0))
       (field-put! DgWaitState tail_live ws 0 0)
       (if (or (!= (field-get DgWaitState oe ws 0) 0) (>= (field-get DgWaitState os_exp ws 0) 0)) (return 1))
@@ -424,8 +424,11 @@
       (return 2))
 
     ;; O(1) replay-wait watch_mask, tightest positive watch_tmo/watch_pg, cpg, timeout, expired, and err_mask.
+    ;; Called internally by dg_as_wait_step; kept exported because m18_w2h_common_dist_fs_test pins its C-ABI directly.
     (def dg_as_wait_select_watch ((st (slice u8 mut)) (tmo_of (slice u8))) -> i64
-      (if (or (< (len st) (sizeof DgWaitState)) (< (len tmo_of) 128)) (return -1))
+      (if (or (slice-null? st) (slice-null? tmo_of)
+              (< (len st) (sizeof DgWaitState)) (< (len tmo_of) 128))
+        (return -1))
       (let* ((ci_pg i64 (bit-and (field-get DgWaitState ci_pg st 0) 15))
              (smask i64 (bit-and (field-get DgWaitState span_mask st 0) 65535))
              (pre_done i64 (field-get DgWaitState pre_done st 0))
@@ -480,4 +483,67 @@
           (field-put! DgWaitState out_timeout st 0 tmo)
           (field-put! DgWaitState out_expired st 0 exp3)
           (field-put! DgWaitState out_err_mask st 0 emask)
-          (return 0))))))
+          (return 0))))
+
+    ;; Updates DgWaitState ws in place from RtDistGraph dg, 6-word step args, and tmo_of[16]:
+    ;; caller maintains span_start, span_mask, pre_done, oe, oe_pg, os_exp, now, clk, nowatch,
+    ;; nowatch_ms directly inside ws across wait-loop iterations.
+    ;; args[0..5]: [cur, phase0, lw, done, ci_mark_nonnull, ci_pg_byte] (48 bytes).
+    ;; Runs dg_as_watch_clock (returning -1 when span is done so caller continues spinning),
+    ;; then resolves watch_mask/cpg/timeout/expired/err_mask via dg_as_wait_select_watch.
+    ;; Returns ci (>= 0) when watch evaluation ran, or -1 if span finished / invalid slice.
+    (def dg_as_wait_step ((dg (slice u8)) (args (slice u8)) (tmo_of (slice u8))
+                          (ws (slice u8 mut))) -> i64
+      (if (or (slice-null? dg) (slice-null? args) (slice-null? tmo_of) (slice-null? ws)
+              (< (len dg) 256) (< (len args) 48) (< (len tmo_of) 128) (< (len ws) (sizeof DgWaitState)))
+        (return -1))
+      (let* ((n i64 (load-u32 dg 20))
+             (cur i64 (load-u64 args 0))
+             (phase0 i64 (load-u64 args 8))
+             (lw i64 (load-u64 args 16))
+             (done i64 (load-u64 args 24))
+             (ci_mk i64 (load-u64 args 32))
+             (cpg_b i64 (load-u64 args 40))
+             (at_end i64 (if (>= cur n) 1 0))
+             (ci i64 (if (and (> n 0) (>= cur n)) (- n 1) cur))
+             (sp_t i64 (at dg 228))
+             (sp_a i64 (at dg 229))
+             (sp_pg i64 (sar (shl (load-u32 dg 232) 32) 32))
+             (sp_mk i64 (load-u32 dg 236)))
+        (field-put! DgWaitState ci_pg ws 0 (if (> n 0) (bit-and cpg_b 127) 0))
+        (field-put! DgWaitState sparse_any ws 0 sp_a)
+        (field-put! DgWaitState sparse_tail ws 0 sp_t)
+        (field-put! DgWaitState sparse_tail_pg ws 0 sp_pg)
+        (field-put! DgWaitState sparse_tail_mask ws 0 sp_mk)
+        (field-put! DgWaitState tail_live ws 0 0)
+        (field-put! DgWaitState ci_mark_nonnull ws 0 ci_mk)
+        (field-put! DgWaitState out_watch_mask ws 0 0)
+        (field-put! DgWaitState out_watch_tmo ws 0 0)
+        (field-put! DgWaitState out_watch_pg ws 0 0)
+        (field-put! DgWaitState out_cpg ws 0 0)
+        (field-put! DgWaitState out_timeout ws 0 0)
+        (field-put! DgWaitState out_expired ws 0 0)
+        (field-put! DgWaitState out_err_mask ws 0 0)
+        (if (= (call-leaf dg_as_watch_clock ws at_end phase0 lw done) 0) (return -1))
+        (call-leaf dg_as_wait_select_watch ws tmo_of)
+        (return ci)))
+
+    ;; Wait-loop policy helper:
+    ;; mode 0: effective launch wait (a=sparse_any, b=lw_env, c=sparse_lw).
+    ;; mode 1: poll triage (a=r_ok, b=r_not_ready, c=os_oe_nz, d=it) -> 0 done, 1 fault, 2 spin, 3 sleep, 4 poll.
+    ;; mode 2: one-shot channel timeout limit (a=tmo_g, b=nowatch, c=nowatch_ms).
+    ;; mode 3: done-probe selector (a=at_end, b=no_err, c=tail_watch, d=pre_done) -> 0 none, 1 tail, 2 pre.
+    (def dg_as_wait_poll_plan ((mode i64) (a i64) (b i64) (c i64) (d i64)) -> i64
+      (cond
+        ((= mode 0) (return (if (and (!= a 0) (<= b 0)) c b)))
+        ((= mode 1)
+         (if (and (!= a 0) (= c 0)) (return 0))
+         (if (and (= a 0) (= b 0)) (return 1))
+         (if (or (!= c 0) (= (bit-and d 31) 31)) (return 4))
+         (return (if (u> d 4096) 3 2)))
+        ((= mode 2) (return (if (> a 0) (if (!= b 0) c a) 0)))
+        ((= mode 3)
+         (if (= b 0) (return 0))
+         (if (!= a 0) (return (if (!= c 0) 1 0)))
+         (return (if (= d 0) 2 0)))
+        (else (return -1))))))

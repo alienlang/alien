@@ -2,14 +2,14 @@
 ;;; tests/ml/ffi/cuda_leaves/m18_w11_cuda_dist_graph_fs_test.aln
 ;;; Comprehensive 4-gate freestanding leaf certification test for Wave 11-Hopper-CUDA-Dist-Graph:
 ;;;   - ext/ml/kernels/rt_w11_optim_etbe_leaves.aln    (20 GLOBAL HIDDEN w11_oe_* exports)
-;;;   - ext/ml/kernels/rt_w11_dist_graph_leaves.aln    (19 GLOBAL HIDDEN w11_dg_* exports)
+;;;   - ext/ml/kernels/rt_w11_dist_graph_leaves.aln    (27 GLOBAL HIDDEN w11_dg_* exports)
 ;;;   - ext/ml/kernels/rt_w11_fp8_kv_graph_leaves.aln  (19 GLOBAL HIDDEN w11_fk_* exports)
-;;; Total: 58 live exported leaves across 7 consumer headers (0 dead exports, 0 .so leaks).
+;;; Total: 66 live exported leaves across 7 consumer headers (0 dead exports, 0 .so leaks).
 ;;;   Gate 1: Fail-closed #error guards on all 7 headers without W11 macro + prior-wave precedence.
 ;;;   Gate 2: Dual-target (x86-64-none ELF64 + aarch64-none Mach-O 64) Pure-Alien binary
-;;;           object audit (exact 58 symset, 0 UND, 0 relocs, 0 B .data/.bss, STV_HIDDEN /
+;;;           object audit (exact 66 symset, 0 UND, 0 relocs, 0 B .data/.bss, STV_HIDDEN /
 ;;;           N_PEXT), zero dead exports across all 7 headers, zero .so dynamic symbol leaks.
-;;;   Gate 3: Direct 58-leaf C-ABI independent oracles + hostile INT64_MAX/overlap/atomicity/
+;;;   Gate 3: Direct 66-leaf C-ABI independent oracles + hostile INT64_MAX/overlap/atomicity/
 ;;;           malformed-input regressions + 256-iter canary-guarded fuzz under UBSan + Valgrind.
 ;;;   Gate 4: runtime_build w11-cuda-dist-graph selector + live CPU OPTIM_STATE round-trip +
 ;;;           real-header integration probe compiling against ext/ml/alien_ml_rt.c.
@@ -37,14 +37,16 @@
         "w11_oe_etbe_apply_args_check" "w11_oe_etbe_shard_args_check"
         "w11_oe_etbe_shard_slots_check" "w11_oe_etbe_devbuf_plan" "w11_oe_etbe_ln_args_check"))
 
-;; Exact list of the 19 exported w11_dg_* symbols in rt_w11_dist_graph_leaves.aln.
+;; Exact list of the 27 exported w11_dg_* symbols in rt_w11_dist_graph_leaves.aln.
 (def- w11-dg-syms () -> (list str)
   (list "w11_dg_graph_flags" "w11_dg_group_check" "w11_dg_note_abort_pick" "w11_dg_os_mask"
         "w11_dg_capture_ptr_check" "w11_dg_wait_step_cur" "w11_dg_replay_chunk"
         "w11_dg_anchor_ok" "w11_dg_anchor_end_ok" "w11_dg_os_chan_ready" "w11_dg_os_ready_count"
         "w11_dg_os_errname_id" "w11_dg_os_mm_gran" "w11_dg_os_mm_sockaddr_fill"
         "w11_dg_os_free_flags" "w11_dg_os_try_verb_bounds" "w11_dg_os_shm_name_basic_ok"
-        "w11_dg_os_p2p_pref_cache" "w11_dg_os_open_host_ok"))
+        "w11_dg_os_p2p_pref_cache" "w11_dg_os_open_host_ok"
+        "w11_dg_lifecycle_gate" "w11_dg_state_mut" "w11_dg_cap_plan" "w11_dg_abort_plan"
+        "w11_dg_run_plan" "w11_dg_fail_action" "w11_dg_dispatch_plan" "w11_dg_os_abort_poll"))
 
 ;; Exact list of the 19 exported w11_fk_* symbols in rt_w11_fp8_kv_graph_leaves.aln.
 (def- w11-fk-syms () -> (list str)
@@ -426,11 +428,11 @@
     (audit-macho64-obj! m-oe (w11-oe-syms))
     (audit-macho64-obj! m-dg (w11-dg-syms))
     (audit-macho64-obj! m-fk (w11-fk-syms))
-    (print "[OK] Gate 2a: All 3 leaves verified on ELF64 (STV_HIDDEN) & Mach-O64 (N_PEXT): 58 exports, 0 UND, 0 relocs, 0 B .data/.bss")
+    (print "[OK] Gate 2a: All 3 leaves verified on ELF64 (STV_HIDDEN) & Mach-O64 (N_PEXT): 66 exports, 0 UND, 0 relocs, 0 B .data/.bss")
     (let ((all-hdr (concat-files (w11-headers)))
           (all-syms (append (w11-oe-syms) (append (w11-dg-syms) (w11-fk-syms)))))
       (check-no-dead-loop! all-hdr all-syms))
-    (print "[OK] Gate 2b: All 58 Wave 11 exports have live declarations and callers across the 7 headers (57 runtime-TU + 1 header-ABI)")
+    (print "[OK] Gate 2b: All 66 Wave 11 exports have live declarations and callers across the 7 headers (65 runtime-TU + 1 header-ABI)")
     (let* ((un (sh/exec-cmd (list "uname" "-m") ""))
            (is-arm (or (s/contains (at un 1) "arm64") (s/contains (at un 1) "aarch64")))
            (os (sh/exec-cmd (list "uname" "-s") ""))
@@ -461,7 +463,7 @@
             (list a-oe a-dg a-fk)))
         (t (list o-oe o-dg o-fk))))))
 
-;; Returns C11 declarations for all 58 Wave 11 leaves (Gate 3 harness part 1).
+;; Returns C11 declarations for all 66 Wave 11 leaves (Gate 3 harness part 1).
 (def- g3-c-decls () -> str
   (string-join
     (list
@@ -510,6 +512,14 @@
       "extern int64_t w11_dg_os_shm_name_basic_ok(const uint8_t *, int64_t);"
       "extern int64_t w11_dg_os_p2p_pref_cache(int64_t, int64_t, int64_t, int64_t);"
       "extern int64_t w11_dg_os_open_host_ok(int64_t, int64_t, int64_t);"
+      "extern int64_t w11_dg_lifecycle_gate(int64_t, int64_t, int64_t, int64_t, int64_t);"
+      "extern int64_t w11_dg_state_mut(int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
+      "extern int64_t w11_dg_cap_plan(int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
+      "extern int64_t w11_dg_abort_plan(int64_t, int64_t, int64_t);"
+      "extern int64_t w11_dg_run_plan(int64_t, int64_t, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
+      "extern int64_t w11_dg_fail_action(int64_t, int64_t, int64_t, int64_t, int64_t);"
+      "extern int64_t w11_dg_dispatch_plan(int64_t, int64_t, int64_t, int64_t, int64_t);"
+      "extern int64_t w11_dg_os_abort_poll(int64_t, int64_t, int64_t);"
       "extern int64_t w11_fk_fp8_tune_gate(int64_t, const uint8_t *, int64_t);"
       "extern int64_t w11_fk_fp8_tune_select(const uint8_t *, int64_t, const uint8_t *, int64_t, int64_t, int64_t, uint8_t *, int64_t);"
       "extern int64_t w11_fk_fp8_err_code_id(int64_t);"
@@ -620,7 +630,7 @@
       "}")
     "\n"))
 
-;; Returns C11 test_dg() covering all 19 w11_dg_* exports (Gate 3 harness part 3).
+;; Returns C11 test_dg() covering all 27 w11_dg_* exports (Gate 3 harness part 3).
 (def- g3-c-test-dg () -> str
   (string-join
     (list
@@ -659,6 +669,57 @@
       "  assert(w11_dg_os_shm_name_basic_ok((const uint8_t *)\"/alien-os-1\", 11) == 1 && w11_dg_os_shm_name_basic_ok((const uint8_t *)\"/a/b\", 4) == 0);"
       "  assert(w11_dg_os_p2p_pref_cache(1, 2, 0, 0) == 1 && w11_dg_os_p2p_pref_cache(1, 2, 0, 1) == 2 && w11_dg_os_p2p_pref_cache(0, 2, 0, 0) == 0);"
       "  assert(w11_dg_os_open_host_ok(0, 0, 0) == 1 && w11_dg_os_open_host_ok(1, 42, 42) == 1 && w11_dg_os_open_host_ok(1, 0, 0) == 0);"
+      "  /* BD7: Differential oracles & boundary checks for all 8 new w11_dg_* leaves */"
+      "  for (int f = 0; f < 32; ++f) {"
+      "    assert(w11_dg_lifecycle_gate(0, f, 0, 0, 0) == ((f & 31) == 31 ? 1 : 0));"
+      "    assert(w11_dg_lifecycle_gate(1, f, 3, 7, 7) == ((f & 7) == 5 ? 1 : 0));"
+      "    assert(w11_dg_lifecycle_gate(1, f, 3, 7, 8) == 0);"
+      "    int64_t want2 = (((f & 6) == 6) ? 1 : 0) | (((f & 1) != 0) ? 2 : 0);"
+      "    assert(w11_dg_lifecycle_gate(2, f, 2, 9, 9) == want2 && w11_dg_lifecycle_gate(2, f, -1, 9, 9) == 0);"
+      "    int64_t want3 = ((f & 1) ? 1 : 0) | (((f & 7) == 7) ? 2 : 0);"
+      "    assert(w11_dg_lifecycle_gate(3, f, 0, 0, 0) == want3);"
+      "    assert(w11_dg_lifecycle_gate(4, f, 5, 11, 11) == ((f & 31) == 23 ? 1 : 0));"
+      "  }"
+      "  assert(w11_dg_lifecycle_gate(9, 31, 0, 0, 0) == 0);"
+      "  uint8_t dg2[256]; memset(dg2, 0, sizeof(dg2)); int32_t neg1 = -1; memcpy(dg2, &neg1, 4);"
+      "  assert(w11_dg_state_mut(2, 1, 6, 77, 0, dg2, 256) == 1);"
+      "  int32_t tpg = 0; uint64_t tgen = 0; memcpy(&tpg, dg2 + 192, 4); memcpy(&tgen, dg2 + 200, 8);"
+      "  assert(tpg == 6 && tgen == 77);"
+      "  assert(w11_dg_state_mut(0, 1, 4, 88, 0, dg2, 256) == 1 && dg2[16] == 1);"
+      "  assert(w11_dg_state_mut(2, 1, 7, 99, 0, dg2, 256) == 0);"
+      "  dg2[228] = 1; uint32_t smk = 0x55; memcpy(dg2 + 236, &smk, 4);"
+      "  assert(w11_dg_state_mut(1, 0, 0, 0, 1, dg2, 256) == 0 && dg2[230] == 1 && dg2[228] == 0);"
+      "  uint32_t nm = 0; memcpy(&nm, dg2 + 48, 4); memcpy(&smk, dg2 + 236, 4); assert(nm == 2 && smk == 0);"
+      "  assert(w11_dg_state_mut(1, 0, 0, 0, 0, dg2, 256) == 2);"
+      "  assert(w11_dg_state_mut(0, 0, 4, 88, 0, dg2, 256) == 0 && w11_dg_state_mut(0, 1, 16, 88, 0, dg2, 256) == 0);"
+      "  assert(w11_dg_state_mut(0, 1, 4, 88, 0, dg2, 100) == -1);"
+      "  assert(w11_dg_cap_plan(0, 1, 3, 0, 0, NULL, 0) == 0 && w11_dg_cap_plan(0, 1, 0, 16, 0, NULL, 0) == 1);"
+      "  assert(w11_dg_cap_plan(0, 1, 1, 16, 0, NULL, 0) == 2 && w11_dg_cap_plan(0, 1, 3, 16, 0, NULL, 0) == 3);"
+      "  assert(w11_dg_cap_plan(1, 1, 0, 0, 0, NULL, 0) == -1 && w11_dg_cap_plan(1, 1, 3, 0, 0, NULL, 0) == -2 && w11_dg_cap_plan(1, 1, 7, 0, 0, NULL, 0) == 0);"
+      "  int64_t co[2] = {0, 0};"
+      "  assert(w11_dg_cap_plan(2, 1, 3, 0, 1, (uint8_t *)co, 16) == 0 && co[0] == 1 && co[1] == 0);"
+      "  assert(w11_dg_cap_plan(2, 1, 3, 2, 0, (uint8_t *)co, 16) == 0 && co[0] == 0 && co[1] == 1);"
+      "  assert(w11_dg_cap_plan(2, 1, 7, 0, 0, (uint8_t *)co, 16) == -1 && w11_dg_cap_plan(2, 1, 2, -1, 2, (uint8_t *)co, 16) == -2);"
+      "  assert(w11_dg_cap_plan(2, 2, 1, 0, 2, (uint8_t *)co, 16) == -3);"
+      "  assert(w11_dg_abort_plan(2, (1 << 2), 2) == 0 && w11_dg_abort_plan(2, (1 << 3), 3) == ((1 << 2) | (1 << 3)));"
+      "  assert(w11_dg_abort_plan(2, (1 << 2) | (1 << 3), 2) == ((1 << 2) | (1 << 3)));"
+      "  int64_t rp[3] = {0, 0, 0};"
+      "  assert(w11_dg_run_plan(2, 1, (1 << 2), 2, 0, (uint8_t *)rp, 24) == 0 && rp[0] == 1 && rp[1] == 0 && rp[2] == 0);"
+      "  assert(w11_dg_run_plan(2, 0, (1 << 2), 2, 1, (uint8_t *)rp, 24) == 0 && rp[0] == 1 && rp[1] == 0 && rp[2] == 1);"
+      "  assert(w11_dg_run_plan(2, 5, (1 << 2) | (1 << 3), 2, 0, (uint8_t *)rp, 24) == 4 && rp[0] == 5 && rp[1] == 1 && rp[2] == 1);"
+      "  assert(w11_dg_run_plan(3, 5000, (1 << 2), 2, 0, (uint8_t *)rp, 24) == 1);"
+      "  assert(w11_dg_run_plan(2, 4097, (1 << 2), 2, 0, (uint8_t *)rp, 24) == 2);"
+      "  assert(w11_dg_run_plan(0, 10, (1 << 2), 2, 0, (uint8_t *)rp, 24) == 3);"
+      "  assert(w11_dg_fail_action(0, 2, 3, 0x18, 0) == ((1LL << 16) | 8) && w11_dg_fail_action(0, 3, 3, 0x18, 0) == ((1LL << 16) | 0x18));"
+      "  assert(w11_dg_fail_action(1, 1, 0, 0, 1) == 0 && w11_dg_fail_action(1, 1, 0, 0, 0) == 2 && w11_dg_fail_action(1, 1, 0, 0, -1) == 3);"
+      "  assert(w11_dg_fail_action(1, 4, 0, 0, 0) == 0 && w11_dg_fail_action(1, 0, 0, 0, 0) == 5 && w11_dg_fail_action(1, 6, 0, 0, 0) == 5);"
+      "  assert(w11_dg_dispatch_plan(1, -1, 0, 0, 0) == -1 && w11_dg_dispatch_plan(1, 1, 1, 0, 0) == -1);"
+      "  assert(w11_dg_dispatch_plan(1, 1, 0, 0, 0) == 0 && w11_dg_dispatch_plan(1, 0, 0, 0, 0) == 1);"
+      "  assert(w11_dg_dispatch_plan(3, 1, 0, -1, 0) == 1 && w11_dg_dispatch_plan(3, 0, 0, -1, 0) == -1);"
+      "  assert(w11_dg_dispatch_plan(3, 0, 1, 1, 0) == 1 && w11_dg_dispatch_plan(3, 0, 4, 1, 0) == 0 && w11_dg_dispatch_plan(3, 0, 4, 1, 1) == 1);"
+      "  assert(w11_dg_os_abort_poll(1, 0, 49999999) == -2 && w11_dg_os_abort_poll(1, 0, 50000000) == -1);"
+      "  assert(w11_dg_os_abort_poll(0, 1, 123456) == 123 && w11_dg_os_abort_poll(0, 1, -50) == 0);"
+      "  assert(w11_dg_os_abort_poll(0, 1, 2000000000000000LL) == 1000000000 && w11_dg_os_abort_poll(0, 0, 100) == -1);"
       "}")
     "\n"))
 
@@ -732,12 +793,25 @@
       "    int32_t fbuf[3] = {0x12345678, 0, 0x5A5A5A5A};"
       "    assert(w11_fk_kvx_parse_int_batch((const uint8_t *)fb, fn, (const uint8_t *)fsp, 8, (const uint8_t *)fbd, 16, 1, (uint8_t *)&fbuf[1], 4) == 1);"
       "    assert(fbuf[0] == 0x12345678 && fbuf[1] == (int32_t)(a - b) && fbuf[2] == 0x5A5A5A5A);"
+      "    /* BD7 R2: canary-guarded fuzz across all 8 new w11_dg_* leaves */"
+      "    uint8_t fdg[264]; memset(fdg, 0, 256); memcpy(fdg + 256, \"CANARY66\", 8);"
+      "    int64_t fco[4] = {0, 0, 0x5A5A5A5ALL, 0x12345678LL};"
+      "    int64_t frp[5] = {0, 0, 0, 0x5A5A5A5ALL, 0x12345678LL};"
+      "    (void)w11_dg_lifecycle_gate(it % 6, a & 63, (b % 20) - 2, a, (it & 1) ? a : b);"
+      "    (void)w11_dg_state_mut(it % 4, (a % 260) - 1, (b % 20) - 2, a, b & 1, fdg, 256);"
+      "    (void)w11_dg_cap_plan(it % 4, (a % 5), b & 7, (int64_t)(a % 4) - 1, b % 3, (uint8_t *)fco, 16);"
+      "    (void)w11_dg_abort_plan((a % 18) - 1, b & 0xffff, (it % 18) - 1);"
+      "    (void)w11_dg_run_plan(a & 3, (b % 4200) - 1, a & 0xffff, (b % 18) - 1, it & 1, (uint8_t *)frp, 24);"
+      "    (void)w11_dg_fail_action(it % 3, a & 7, b % 16, a & 0xffff, (int64_t)(b % 3) - 1);"
+      "    (void)w11_dg_dispatch_plan((it & 1) ? 1 : 3, (int64_t)(a % 3) - 1, b % 5, (int64_t)(a % 3) - 1, b & 1);"
+      "    (void)w11_dg_os_abort_poll(a & 1, b & 1, (a - b) * 10000);"
+      "    assert(memcmp(fdg + 256, \"CANARY66\", 8) == 0 && fco[2] == 0x5A5A5A5ALL && fco[3] == 0x12345678LL && frp[3] == 0x5A5A5A5ALL && frp[4] == 0x12345678LL);"
       "  }"
-      "  puts(\"W11_GATE3_ALL58_OK\"); return 0;"
+      "  puts(\"W11_GATE3_ALL66_OK\"); return 0;"
       "}")
     "\n"))
 
-;; Gate 3: compiles and executes the 58-leaf UBSan + Valgrind + canary fuzz harness.
+;; Gate 3: compiles and executes the 66-leaf UBSan + Valgrind + canary fuzz harness.
 (def- gate3-parity-fuzz-valgrind! ((cc str) (tmp str) (objs (list str))) -> bool (!io !fs !fs-ro !exec)
   (let* ((csrc (sh/path-join tmp "w11_g3_ubsan.c"))
          (exe (sh/path-join tmp "w11_g3_ubsan"))
@@ -750,8 +824,8 @@
     (chk! (cat "Gate 3 UBSan compile failed: " (at cr1 2)) (fx= (at cr1 0) 0))
     (let ((rr (sh/exec-cmd (list exe) "")))
       (chk! (cat "Gate 3 run failed: " (at rr 1) (at rr 2))
-            (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W11_GATE3_ALL58_OK"))))
-    (print "[OK] Gate 3a: All 58 Wave 11 leaves passed oracle + boundary + 256-iter canary fuzz (trapping UBSan)")
+            (and (fx= (at rr 0) 0) (s/contains (at rr 1) "W11_GATE3_ALL66_OK"))))
+    (print "[OK] Gate 3a: All 66 Wave 11 leaves passed oracle + boundary + 256-iter canary fuzz (trapping UBSan)")
     (let ((vg (sh/which "valgrind")))
       (if (stringp vg)
         (let* ((vexe (sh/path-join tmp "w11_g3_vg"))
@@ -760,8 +834,8 @@
                (_vck (chk! (cat "Gate 3 Valgrind compile failed: " (at vcr 2)) (fx= (at vcr 0) 0)))
                (vr (sh/exec-cmd (list (str vg) "--error-exitcode=99" "--leak-check=full" "--quiet" vexe) "")))
           (chk! (cat "Gate 3 Valgrind failed: " (at vr 2))
-                (and (fx= (at vr 0) 0) (s/contains (at vr 1) "W11_GATE3_ALL58_OK")))
-          (print "[OK] Gate 3b: Valgrind clean (0 memory errors, 0 leaks across all 58 leaves)"))
+                (and (fx= (at vr 0) 0) (s/contains (at vr 1) "W11_GATE3_ALL66_OK")))
+          (print "[OK] Gate 3b: Valgrind clean (0 memory errors, 0 leaks across all 66 leaves)"))
         (print "[SKIP] Gate 3b: valgrind not installed; skipped")))
     t))
 
@@ -778,6 +852,137 @@
                    "#include \"ext/ml/alien_ml_rt.c\""
                    "#undef main"
                    "#include <assert.h>"
+                   "static uintptr_t g_m_ev_seq = 0x5000;"
+                   "static int g_m_ev_rec_cnt = 0, g_m_ev_rec_fail_at = 0, g_m_ev_dest_cnt = 0;"
+                   "static int g_m_ar_cnt = 0, g_m_ar_fail = 0, g_m_abort_cnt = 0, g_m_exch_cnt = 0;"
+                   "static int g_m_launch_cnt = 0, g_m_launch_fail = 0, g_m_sq_mode = 0;"
+                   "static int g_m_log[16], g_m_log_n = 0; static CUevent g_m_rec_evs[16];"
+                   "static uint64_t g_m_hctl[16];"
+                   "static CUresult m_ev_create(CUevent *e, unsigned fl) { (void)fl; *e = (CUevent)(uintptr_t)(g_m_ev_seq += 16); return CUDA_SUCCESS; }"
+                   "static CUresult m_ev_destroy(CUevent e) { (void)e; g_m_ev_dest_cnt++; return CUDA_SUCCESS; }"
+                   "static CUresult m_exch_mode(CUstreamCaptureMode *m) { (void)m; g_m_exch_cnt++; return CUDA_SUCCESS; }"
+                   "static CUresult m_ev_rec_flags(CUevent e, CUstream s, unsigned fl) {"
+                   "  (void)s; (void)fl; g_m_ev_rec_cnt++;"
+                   "  if (g_m_ev_rec_cnt <= 16) g_m_rec_evs[g_m_ev_rec_cnt - 1] = e;"
+                   "  if (g_m_log_n < 16) g_m_log[g_m_log_n++] = 1;"
+                   "  return (g_m_ev_rec_fail_at && g_m_ev_rec_cnt == g_m_ev_rec_fail_at) ? (CUresult)1 : CUDA_SUCCESS;"
+                   "}"
+                   "static ncclResult_t m_allreduce(const void *in, void *out, size_t n, ncclDataType_t dt, ncclRedOp_t op, ncclComm_t c, CUstream s) {"
+                   "  (void)in; (void)out; (void)n; (void)dt; (void)op; (void)c; (void)s; g_m_ar_cnt++;"
+                   "  if (g_m_log_n < 16) g_m_log[g_m_log_n++] = 2;"
+                   "  return g_m_ar_fail ? (ncclResult_t)3 : ncclSuccess;"
+                   "}"
+                   "static ncclResult_t m_comm_abort(ncclComm_t c) { (void)c; g_m_abort_cnt++; return ncclSuccess; }"
+                   "static CUresult m_ev_query(CUevent e) { (void)e; return (CUresult)RT_CUDA_ERROR_NOT_READY; }"
+                   "static CUresult m_stream_query(CUstream s) {"
+                   "  (void)s;"
+                   "  if (g_m_sq_mode == 0) return CUDA_SUCCESS;"
+                   "  if (g_m_sq_mode == 1) return g_m_abort_cnt > 0 ? CUDA_SUCCESS : (CUresult)RT_CUDA_ERROR_NOT_READY;"
+                   "  if (g_m_sq_mode == 2) return g_m_abort_cnt > 0 ? (CUresult)700 : (CUresult)RT_CUDA_ERROR_NOT_READY;"
+                   "  return (CUresult)700;"
+                   "}"
+                   "static CUresult m_graph_launch(CUgraphExec e, CUstream s) { (void)e; (void)s; g_m_launch_cnt++; return g_m_launch_fail ? (CUresult)1 : CUDA_SUCCESS; }"
+                   "static CUresult m_stream_sync(CUstream s) { (void)s; return CUDA_SUCCESS; }"
+                   "static void test_bd7_dist_graph_callers(RtState *st) {"
+                   "  char dgp[128] = {0}, dgec[64] = {0}, dgeb[256] = {0};"
+                   "  st->is_cuda = true; st->cu.loaded = true; st->cu.is_mock = false; st->cu.stream = (CUstream)(uintptr_t)0x9;"
+                   "  st->cu.cuEventCreate = m_ev_create; st->cu.cuEventDestroy_v2 = m_ev_destroy;"
+                   "  st->cu.cuThreadExchangeStreamCaptureMode = m_exch_mode;"
+                   "  st->cu.cuGraphLaunch = m_graph_launch; st->cu.cuStreamSynchronize = m_stream_sync;"
+                   "  g_dg.tried = true; g_dg.env = false; g_dg.cuEventRecordWithFlags = m_ev_rec_flags;"
+                   "  g_nccl.loaded = true; g_nccl.ncclAllReduce = m_allreduce; g_nccl.ncclCommAbort = m_comm_abort;"
+                   "  g_nccl_p2p.tried = true; g_nccl_p2p.cuStreamQuery = m_stream_query; g_nccl_p2p.cuEventQuery = m_ev_query;"
+                   "  g_nccl_p2p.ncclCommAbort = m_comm_abort;"
+                   "  setenv(\"ALIEN_ML_DIST_GRAPH_DRAIN_ASYNC\", \"0\", 1);"
+                   "  setenv(\"ALIEN_ML_DIST_FAST_EXCHANGE\", \"0\", 1);"
+                   "  setenv(\"ALIEN_ML_NCCL_LAUNCH_WAIT_MS\", \"1\", 1);"
+                   "  /* 1. Non-vacuous DIST_GRAPH_ENABLE (is_nccl=true + cuEventRecordWithFlags) & DIST_GRAPH_DRAIN */"
+                   "  RtDistGroup *pg0 = &g_dist_groups[0]; memset(pg0, 0, sizeof(*pg0));"
+                   "  pg0->active = true; pg0->owner = g_rt_reg_owner; pg0->pg_id = 0; pg0->is_nccl = true;"
+                   "  pg0->world_size = 1; pg0->rank = 0; pg0->nccl_comm = (ncclComm_t)(uintptr_t)0x11; pg0->send_fd = pg0->recv_fd = -1;"
+                   "  char *dt_bad[] = {\"V1\",\"1\",\"DIST_GRAPH_MARKS\",\"0\",\"0\"};"
+                   "  assert(rt_dist_graph_try_dispatch(st, \"DIST_GRAPH_MARKS\", dt_bad, 5, dgp, sizeof(dgp), dgec, dgeb, sizeof(dgeb)) == -1 && strcmp(dgec, \"ERR_PARSE\") == 0);"
+                   "  char *dt_en1[] = {\"V1\",\"2\",\"DIST_GRAPH_ENABLE\",\"0\",\"1\"};"
+                   "  assert(rt_dist_graph_try_dispatch(st, \"DIST_GRAPH_ENABLE\", dt_en1, 5, dgp, sizeof(dgp), dgec, dgeb, sizeof(dgeb)) == 1);"
+                   "  assert(pg0->graph_req == 1 && strcmp(dgp, \"graph_req=1 graph_ok=1\") == 0);"
+                   "  char *dt_en0[] = {\"V1\",\"3\",\"DIST_GRAPH_ENABLE\",\"0\",\"0\"};"
+                   "  assert(rt_dist_graph_try_dispatch(st, \"DIST_GRAPH_ENABLE\", dt_en0, 5, dgp, sizeof(dgp), dgec, dgeb, sizeof(dgeb)) == 1);"
+                   "  assert(pg0->graph_req == -1 && strcmp(dgp, \"graph_req=0 graph_ok=0\") == 0);"
+                   "  pg0->world_size = 4; pg0->fx_graph_ok = 0;"
+                   "  assert(rt_dist_graph_try_dispatch(st, \"DIST_GRAPH_ENABLE\", dt_en1, 5, dgp, sizeof(dgp), dgec, dgeb, sizeof(dgeb)) == 1 && strcmp(dgp, \"graph_req=1 graph_ok=0\") == 0);"
+                   "  pg0->fx_graph_ok = 1;"
+                   "  assert(rt_dist_graph_try_dispatch(st, \"DIST_GRAPH_ENABLE\", dt_en1, 5, dgp, sizeof(dgp), dgec, dgeb, sizeof(dgeb)) == 1 && strcmp(dgp, \"graph_req=1 graph_ok=1\") == 0);"
+                   "  pg0->world_size = 1;"
+                   "  char *dt_dr[] = {\"V1\",\"4\",\"DIST_GRAPH_DRAIN\",\"0\"};"
+                   "  assert(rt_dist_graph_try_dispatch(st, \"DIST_GRAPH_DRAIN\", dt_dr, 4, dgp, sizeof(dgp), dgec, dgeb, sizeof(dgeb)) == 1 && strcmp(dgp, \"draining=0\") == 0);"
+                   "  st->poisoned = true;"
+                   "  assert(rt_dist_graph_try_dispatch(st, \"DIST_GRAPH_DRAIN\", dt_dr, 4, dgp, sizeof(dgp), dgec, dgeb, sizeof(dgeb)) == -1 && strcmp(dgec, \"ERR_SESSION_POISONED\") == 0);"
+                   "  st->poisoned = false;"
+                   "  /* 2. rt_dg_capture_buffers: pre/ALLREDUCE/post order + Neon M1 (no post mark on failed AllReduce) */"
+                   "  rt_dist_graph_reset(3); rt_dist_graph_declare(3, 0);"
+                   "  g_m_ev_rec_cnt = g_m_ar_cnt = g_m_log_n = g_m_ar_fail = g_m_ev_rec_fail_at = 0;"
+                   "  RtDgRec rec = { 0, 1, 1, 16, DT_F32, 0, 0, 0, 0 };"
+                   "  assert(rt_dg_capture_buffers(st, &g_dgraph[3], pg0, rec, 16, 0x1000, 0x2000, ncclFloat32, \"DIST_ALLREDUCE\", dgec, dgeb, sizeof(dgeb)));"
+                   "  assert(g_m_ev_rec_cnt == 2 && g_m_ar_cnt == 1 && g_m_log_n == 3 && g_m_log[0] == 1 && g_m_log[1] == 2 && g_m_log[2] == 1);"
+                   "  assert(g_dgraph[3].n == 1 && g_dgraph[3].has_replay_marks && g_dgraph[3].marks[0] == g_m_rec_evs[0] && g_dgraph[3].marks[1] == g_m_rec_evs[1] && g_m_rec_evs[0] != g_m_rec_evs[1]);"
+                   "  g_m_ev_rec_cnt = g_m_ar_cnt = g_m_log_n = 0; g_m_ar_fail = 1;"
+                   "  assert(!rt_dg_capture_buffers(st, &g_dgraph[3], pg0, rec, 16, 0x1000, 0x2000, ncclFloat32, \"DIST_ALLREDUCE\", dgec, dgeb, sizeof(dgeb)));"
+                   "  assert(strcmp(dgec, \"ERR_DIST_NCCL\") == 0 && g_m_ev_rec_cnt == 1 && g_m_ar_cnt == 1);"
+                   "  g_m_ar_fail = 0;"
+                   "  /* 3. rt_dist_graph_release: relaxes capture mode when capturing, skips destroy when poisoned */"
+                   "  g_m_ev_dest_cnt = g_m_exch_cnt = 0; st->cu.is_capturing = true;"
+                   "  rt_dist_graph_release(st, 3); assert(g_m_exch_cnt == 2 && g_m_ev_dest_cnt == 4);"
+                   "  st->cu.is_capturing = false; rt_dist_graph_reset(3);"
+                   "  assert(rt_dg_push_marks(st, &g_dgraph[3], &g_m_rec_evs[0], &g_m_rec_evs[1]));"
+                   "  g_m_ev_dest_cnt = 0; st->poisoned = true; rt_dist_graph_release(st, 3); assert(g_m_ev_dest_cnt == 0); st->poisoned = false;"
+                   "  /* 4. rt_dist_graph_wait: one-shot error on completed stream -> ERR_DIST_TIMEOUT + comm abort */"
+                   "  rt_dist_graph_reset(4); rt_dist_graph_declare(4, 0);"
+                   "  assert(rt_dg_push_marks(st, &g_dgraph[4], NULL, NULL));"
+                   "  g_dgraph[4].n = 1; g_dgraph[4].used = 1u; g_dgraph[4].coll_pg[0] = 0; g_os_gcolls[4] = 1;"
+                   "  memset(&g_os[0], 0, sizeof(g_os[0])); memset(g_m_hctl, 0, sizeof(g_m_hctl));"
+                   "  g_os[0].state = RT_OS_READY; g_os[0].gen = g_dist_close_gen[0]; g_os[0].hctl = g_m_hctl;"
+                   "  ((uint32_t *)g_m_hctl)[1] = 2u; g_m_sq_mode = 0; g_m_abort_cnt = 0;"
+                   "  assert(!rt_dist_graph_wait(st, 4, 0, dgec, dgeb, sizeof(dgeb)));"
+                   "  assert(strcmp(dgec, \"ERR_DIST_TIMEOUT\") == 0 && strstr(dgeb, \"one-shot\") != NULL && g_m_abort_cnt >= 1 && ((uint32_t *)g_m_hctl)[0] == 1u);"
+                   "  g_os[0].state = 0; g_os_gcolls[4] = 0; pg0->aborted = false; pg0->nccl_comm = (ncclComm_t)(uintptr_t)0x11;"
+                   "  rt_dist_graph_release(st, 4);"
+                   "  /* 5. rt_dist_graph_wait: span_start vs span_mask + comm abort on timeout + poisoned vs timeout */"
+                   "  RtDistGroup *pg1 = &g_dist_groups[1], *pg2 = &g_dist_groups[2];"
+                   "  memset(pg1, 0, sizeof(*pg1)); memset(pg2, 0, sizeof(*pg2));"
+                   "  pg1->active = pg2->active = true; pg1->owner = pg2->owner = g_rt_reg_owner; pg1->is_nccl = pg2->is_nccl = true;"
+                   "  pg1->pg_id = 1; pg2->pg_id = 2; pg1->world_size = pg2->world_size = 2; pg1->timeout_ms = 50; pg2->timeout_ms = 1;"
+                   "  pg1->nccl_comm = (ncclComm_t)(uintptr_t)0x21; pg2->nccl_comm = (ncclComm_t)(uintptr_t)0x22;"
+                   "  rt_dist_graph_reset(5); rt_dist_graph_declare(5, 1);"
+                   "  CUevent ep = NULL, eq = NULL;"
+                   "  assert(rt_dg_push_marks(st, &g_dgraph[5], NULL, NULL) && rt_dg_push_marks(st, &g_dgraph[5], &ep, &eq));"
+                   "  g_dgraph[5].n = 2; g_dgraph[5].used = (1u << 1) | (1u << 2); g_dgraph[5].sparse_any = true; g_dgraph[5].sparse_lw = 1;"
+                   "  g_dgraph[5].coll_pg[0] = (uint8_t)(2u | RT_DG_COLL_SPARSE); g_dgraph[5].coll_pg[1] = 1u;"
+                   "  g_m_sq_mode = 1; g_m_abort_cnt = 0;"
+                   "  assert(!rt_dist_graph_wait(st, 5, 0, dgec, dgeb, sizeof(dgeb)));"
+                   "  assert(strcmp(dgec, \"ERR_DIST_TIMEOUT\") == 0 && strstr(dgeb, \"on pg 2\") != NULL && strstr(dgeb, \"before 1/2\") != NULL && g_m_abort_cnt >= 1 && !st->poisoned);"
+                   "  pg1->aborted = pg2->aborted = false; pg1->nccl_comm = (ncclComm_t)(uintptr_t)0x21; pg2->nccl_comm = (ncclComm_t)(uintptr_t)0x22;"
+                   "  g_m_sq_mode = 2; g_m_abort_cnt = 0;"
+                   "  assert(!rt_dist_graph_wait(st, 5, 0, dgec, dgeb, sizeof(dgeb)));"
+                   "  assert(strcmp(dgec, \"ERR_SESSION_POISONED\") == 0 && st->poisoned && strstr(dgeb, \"session poisoned\") != NULL && g_m_abort_cnt >= 1);"
+                   "  st->poisoned = false; pg1->aborted = pg2->aborted = false; pg1->nccl_comm = (ncclComm_t)(uintptr_t)0x21; pg2->nccl_comm = (ncclComm_t)(uintptr_t)0x22;"
+                   "  g_m_sq_mode = 3; assert(!rt_dist_graph_wait(st, 5, 0, dgec, dgeb, sizeof(dgeb)) && strcmp(dgec, \"ERR_SESSION_POISONED\") == 0 && st->poisoned && pg1->aborted && pg2->aborted);"
+                   "  st->poisoned = false; pg1->active = pg2->active = false; rt_dist_graph_release(st, 5);"
+                   "  /* 6. rt_dist_graph_run: pins rp[2] / fin_commit post-replay commit (+1 vs +2 graph_seq) & launch abort */"
+                   "  pg0->active = true; pg0->aborted = false; pg0->world_size = 1; pg0->graph_seq = 10; pg0->nccl_comm = (ncclComm_t)(uintptr_t)0x11;"
+                   "  rt_dist_graph_reset(6); rt_dist_graph_declare(6, 0);"
+                   "  assert(rt_dg_push_marks(st, &g_dgraph[6], NULL, NULL));"
+                   "  g_dgraph[6].n = 1; g_dgraph[6].used = 1u; g_dgraph[6].used_gen[0] = g_dist_close_gen[0]; g_dgraph[6].coll_pg[0] = 0;"
+                   "  st->cgraphs[6].in_use = true; st->cgraphs[6].exec = (CUgraphExec)(uintptr_t)0x99;"
+                   "  g_m_sq_mode = 0; g_m_launch_cnt = 0; g_m_launch_fail = 0;"
+                   "  g_dgraph[6].fin_commit = false;"
+                   "  assert(rt_dist_graph_run(st, 6, 1, false, NULL, NULL, dgec, dgeb, sizeof(dgeb)) && pg0->graph_seq == 11 && g_m_launch_cnt == 1);"
+                   "  g_dgraph[6].fin_commit = true;"
+                   "  assert(rt_dist_graph_run(st, 6, 1, false, NULL, NULL, dgec, dgeb, sizeof(dgeb)) && pg0->graph_seq == 13 && g_m_launch_cnt == 2);"
+                   "  g_m_launch_fail = 1; g_m_abort_cnt = 0;"
+                   "  assert(!rt_dist_graph_run(st, 6, 1, false, NULL, NULL, dgec, dgeb, sizeof(dgeb)) && strcmp(dgec, \"ERR_CUDA\") == 0 && g_m_abort_cnt >= 1);"
+                   "  g_m_launch_fail = 0; st->cgraphs[6].in_use = false; st->cgraphs[6].exec = NULL; pg0->active = false;"
+                   "  rt_dist_graph_release(st, 6); st->is_cuda = false;"
+                   "}"
                    "int main(void) {"
                    "  RtState *st = (RtState *)calloc(1, sizeof(RtState)); assert(st != NULL);"
                    "  st->cgraphs[2].in_use = true;"
@@ -786,6 +991,15 @@
                    "  es.dslots[1].pinned_buf = (uint8_t *)1; es.dslots[1].pinned_cap = 1024;"
                    "  assert(rt_etbe_pinned_cap(&es) == 1024);"
                    "  assert(!rt_dist_graph_has(0) && !rt_dg_needs_verify(0));"
+                   "  /* BD7: Real-header C-caller probes for rt_dist_graph.h */"
+                   "  rt_dist_graph_reset(3); rt_dist_graph_declare(3, 2);"
+                   "  assert(!rt_dist_graph_has(3) && rt_dg_needs_verify(3) && g_dgraph[3].pg == 2 && g_dgraph[3].declared);"
+                   "  assert(rt_dg_push_marks(st, &g_dgraph[3], NULL, NULL) && g_dgraph[3].n_marks == 2 && !g_dgraph[3].has_replay_marks);"
+                   "  rt_dist_graph_note_decl_fail();"
+                   "  assert(g_dg_pending.on && g_dg_pending.pg == -1);"
+                   "  st->is_cuda = true; assert(rt_dist_graph_pending_refuses(st, \"DIST_ALLREDUCE\") && !rt_dist_graph_pending_refuses(st, \"DIST_INIT\"));"
+                   "  st->is_cuda = false; rt_dist_graph_clear_pending(); rt_dist_graph_release(st, 3);"
+                   "  test_bd7_dist_graph_callers(st);"
                    "  assert(strcmp(rt_os_errname(1), \"host abort\") == 0 && strcmp(rt_os_errname(3), \"channel poisoned\") == 0);"
                    "  assert(rt_dist_shm_name_basic_ok(\"/alien-os-0\") && !rt_dist_shm_name_basic_ok(\"/bad/name\"));"
                    "  assert(rt_kvx_bounded_len(\"hello\", 16) == 5);"

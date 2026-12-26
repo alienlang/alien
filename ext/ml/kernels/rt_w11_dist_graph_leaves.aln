@@ -5,10 +5,10 @@
 ;;; stepping, branch-anchor preconditions, one-shot channel readiness/override checks, ready-group
 ;;; counting, error-name classification, multicast granularity selection, abstract AF_UNIX
 ;;; sockaddr packing, teardown safety flags, and verb bound planning out of
-;;; ext/ml/rt_dist_graph.h and ext/ml/rt_dist_oneshot.h (19 hidden w11_dg_* exports).
+;;; ext/ml/rt_dist_graph.h and ext/ml/rt_dist_oneshot.h (27 hidden w11_dg_* exports).
 ;;; Compiled via ext/ml/kernels/build_fs_leaf_obj.aln (--quoted-def auto --strict-unpriv
 ;;; --verify-ir --visibility hidden; strictly integer-only, zero UND, zero relocs).
-;; @fs-prelude: bytes read64 read32
+;; @fs-prelude: bytes read64 read32 write32
 
 ;; Distributed CUDA Graph state/verification/abort/wait/replay leaves for ext/ml/rt_dist_graph.h.
 (def xa-w11-dg-graph-src ()
@@ -196,3 +196,160 @@
     (def w11_dg_anchor_end_ok ((mode i64) (a i64) (b i64)) -> i64
       (if (= mode 0) (return (if (and (!= a 0) (= b 1)) 1 0)))
       (return (if (and (!= a 0) (= b 0)) 1 0)))))
+
+;; Extended pure lifecycle, capture, abort, run, drain, and dispatch leaves for ext/ml/rt_dist_graph.h.
+(def xa-w11-dg-bd7-src ()
+  '(
+    ;; Lifecycle & guard predicates for ext/ml/rt_dist_graph.h:
+    ;; mode 0 (req_capable): flags=pg_ok|is_nccl|has_comm|has_ev_fn|graph_req_nonneg -> 1/0.
+    ;; mode 1 (set_pending): pg_id in [0,16), flags=active|aborted|is_nccl, close_gen==gen -> 1/0.
+    ;; mode 2 (abort_pg_stuck): pg_id in [0,16), flags=active|pend_on|pend_eq_pg -> bit0=clr_pend, bit1=do_abort.
+    ;; mode 3 (release): flags=st_cu_ok|is_capturing|has_exch_mode -> bit0=destroy_cu, bit1=relax_mode.
+    ;; mode 4 (join_pending): pg_id in [0,16), flags=st_ok|rej_tog_ok|active|aborted|has_comm -> 1/0.
+    (def w11_dg_lifecycle_gate ((mode i64) (flags i64) (pg_id i64) (gen i64) (close_gen i64)) -> i64
+      (cond
+        ((= mode 0) (return (if (= (bit-and flags 31) 31) 1 0)))
+        ((= mode 1)
+         (return (if (and (>= pg_id 0) (< pg_id 16) (= (bit-and flags 7) 5) (= close_gen gen)) 1 0)))
+        ((= mode 2)
+         (if (or (< pg_id 0) (>= pg_id 16)) (return 0))
+         (let ((b0 i64 (if (= (bit-and flags 6) 6) 1 0))
+               (b1 i64 (if (and (!= (bit-and flags 1) 0) (= close_gen gen)) 2 0)))
+           (return (bit-or b0 b1))))
+        ((= mode 3)
+         (let ((b0 i64 (if (!= (bit-and flags 1) 0) 1 0))
+               (b1 i64 (if (= (bit-and flags 7) 7) 2 0)))
+           (return (bit-or b0 b1))))
+        ((= mode 4)
+         (return (if (and (>= pg_id 0) (< pg_id 16) (= (bit-and flags 31) 23) (= close_gen gen)) 1 0)))
+        (else (return 0))))
+
+    ;; Pure RtDistGraph state transitions (offsets pinned in rt_dist_graph.h):
+    ;; mode 0 (declare): sets pg@0, gen@8, declared@16=1 -> 1 ok / 0 skip.
+    ;; mode 1 (marks_push): bumps n_marks@48 += 2; if flags!=0 sets has_replay_marks@230=1, sparse_tail@228=0,
+    ;;                      sparse_tail_mask@236=0; returns old n_marks or -1.
+    ;; mode 2 (try_pg): if pg@0 < 0 sets try_pg@192=pg_id, try_gen@200=close_gen -> 1/0.
+    (def w11_dg_state_mut ((mode i64) (gid i64) (pg_id i64) (close_gen i64) (flags i64)
+                           (dg (slice u8 mut))) -> i64
+      (if (or (slice-null? dg) (< (len dg) 256)) (return -1))
+      (cond
+        ((= mode 0)
+         (if (or (<= gid 0) (>= gid 258) (< pg_id 0) (>= pg_id 16)) (return 0))
+         (call-leaf ml_st_u32 dg 0 pg_id)
+         (call-leaf ml_st_u64 dg 8 close_gen)
+         (put-u8! dg 16 1)
+         (return 1))
+        ((= mode 1)
+         (let ((nm i64 (call-leaf ml_ld_u32 dg 48)))
+           (if (u> nm 4294967293) (return -1))
+           (call-leaf ml_st_u32 dg 48 (+ nm 2))
+           (if (!= flags 0)
+             (progn
+               (put-u8! dg 230 1)
+               (put-u8! dg 228 0)
+               (call-leaf ml_st_u32 dg 236 0)))
+           (return nm)))
+        ((= mode 2)
+         (if (>= (call-leaf ml_ld_i32 dg 0) 0) (return 0))
+         (call-leaf ml_st_u32 dg 192 pg_id)
+         (call-leaf ml_st_u64 dg 200 close_gen)
+         (return 1))
+        (else (return -1))))
+
+    ;; Capture & reduce planning:
+    ;; mode 0 (rt_dg_reduce): a=n, flags=has_chan|is_twoshot -> 0 empty, 1 nccl, 2 oneshot, 3 twoshot.
+    ;; mode 1 (capture_slot_op in-slot check): flags=in_present|in_cuda|has_ndt -> 0 ok, -1 stale, -2 invalid.
+    ;; mode 2 (capture_buffers post-enqueue): op 1..4, flags=ok_enq|post_ok|nomark, a=kind, b=cap_mode,
+    ;;        out[0]=sparse, out[8]=use_ts_cap -> 0 ok, -1 os_ar_fail, -2 nccl_ar_fail, -3 other_fail.
+    (def w11_dg_cap_plan ((mode i64) (op i64) (flags i64) (a i64) (b i64)
+                          (out (slice u8 mut))) -> i64
+      (cond
+        ((= mode 0)
+         (if (= a 0) (return 0))
+         (if (= (bit-and flags 1) 0) (return 1))
+         (return (if (= (bit-and flags 2) 0) 2 3)))
+        ((= mode 1)
+         (if (= (bit-and flags 1) 0) (return -1))
+         (return (if (= (bit-and flags 6) 6) 0 -2)))
+        ((= mode 2)
+         (if (or (slice-null? out) (< (len out) 16)) (return -3))
+         (let* ((ok0 i64 (if (and (!= (bit-and flags 1) 0) (!= (bit-and flags 2) 0)) 1 0))
+                (ok1 i64 (if (= op 1) (if (and (>= a 0) (or (!= b 0) (!= a 0))) ok0 0) ok0)))
+           (if (= ok1 0)
+             (return (if (= op 1) (if (!= (bit-and flags 4) 0) -1 -2) -3)))
+           (call-leaf ml_st_u64 out 0 (if (and (= b 1) (= a 0)) 1 0))
+           (call-leaf ml_st_u64 out 8 (if (= a 2) 1 0))
+           (return 0)))
+        (else (return -1))))
+
+    ;; Plans rt_dg_abort_replay: returns 0 if stuck is the only group to abort, else full abort bitmask.
+    (def w11_dg_abort_plan ((pg i64) (used_mask i64) (stuck_id i64)) -> i64
+      (let* ((um i64 (bit-and used_mask 65535))
+             (pg_bit i64 (if (and (>= pg 0) (< pg 16)) (shl 1 pg) 0))
+             (needs_c i64 (if (and (!= pg_bit 0) (!= (bit-and um (bit-not pg_bit)) 0)) 1 0))
+             (all i64 (if (!= needs_c 0) (bit-or um pg_bit) um))
+             (sbit i64 (if (and (>= stuck_id 0) (< stuck_id 16)) (shl 1 stuck_id) 0))
+             (others i64 (bit-and all (bit-not sbit))))
+        (return (if (= others 0) 0 all))))
+
+    ;; Plans rt_dist_graph_run prefix checks, repeat clamping, and post-replay commit policy.
+    ;; flags: bit0=has_local_code, bit1=used_live_ok.
+    ;; Writes out[0]=clamped_repeat, out[1]=needs_commit, out[2]=do_commit.
+    ;; Returns: 1=local_code, 2=repeat_gt_max, 3=used_dead, 4=multi_group_needs_streams, 0=single_group_ok.
+    (def w11_dg_run_plan ((flags i64) (repeat i64) (used_mask i64) (dg_pg i64) (fin_commit i64)
+                          (out (slice u8 mut))) -> i64
+      (if (or (slice-null? out) (< (len out) 24)) (return -1))
+      (let* ((um i64 (bit-and used_mask 65535))
+             (pg_bit i64 (if (and (>= dg_pg 0) (< dg_pg 16)) (shl 1 dg_pg) 0))
+             (nc i64 (if (and (!= pg_bit 0) (!= (bit-and um (bit-not pg_bit)) 0)) 1 0))
+             (dc i64 (if (or (!= nc 0) (!= fin_commit 0)) 1 0))
+             (cr i64 (if (< repeat 1) 1 repeat))
+             (mg i64 (if (and (!= um 0) (!= (bit-and um (- um 1)) 0)) 1 0)))
+        (call-leaf ml_st_u64 out 0 cr)
+        (call-leaf ml_st_u64 out 8 nc)
+        (call-leaf ml_st_u64 out 16 dc)
+        (if (!= (bit-and flags 1) 0) (return 1))
+        (if (> repeat 4096) (return 2))
+        (if (= (bit-and flags 2) 0) (return 3))
+        (return (if (!= mg 0) 4 0))))
+
+    ;; Plans abort mask & post-drain verdict for rt_dg_wait_report_fail:
+    ;; mode 0: flags=multi|async_env_on -> returns target_mask | (try_async << 16).
+    ;; mode 1: flags=async_started|st_poisoned|sync_dr_ok -> returns poisoned | (tail_msg_id << 1).
+    (def w11_dg_fail_action ((mode i64) (flags i64) (cpg i64) (abort_mask i64) (drain_dw i64)) -> i64
+      (if (= mode 0)
+        (let* ((cbit i64 (if (and (>= cpg 0) (< cpg 16)) (shl 1 cpg) 0))
+               (tmask i64 (if (!= (bit-and flags 1) 0) (bit-and abort_mask 65535) cbit))
+               (tasy i64 (if (!= (bit-and flags 2) 0) 1 0)))
+          (return (bit-or tmask (shl tasy 16)))))
+      (if (= mode 1)
+        (if (!= (bit-and flags 1) 0)
+          (let ((pois i64 (if (< drain_dw 0) 1 0))
+                (tid i64 (if (> drain_dw 0) 0 1)))
+            (return (bit-or pois (shl tid 1))))
+          (let* ((pois i64 (if (or (!= (bit-and flags 2) 0) (= (bit-and flags 4) 0)) 1 0))
+                 (tid i64 (if (!= pois 0) 2 0)))
+            (return (bit-or pois (shl tid 1))))))
+      (return -1))
+
+    ;; Plans DIST_GRAPH_DRAIN / DIST_GRAPH_ENABLE outcomes in rt_dist_graph_try_dispatch:
+    ;; vid 1 (DRAIN): a0=dw, world_size=poisoned -> -1 poisoned, else draining_flag (0/1).
+    ;; vid 3 (ENABLE): req<0 -> graph_req (1 or -1); req>=0 -> effective graph_ok.
+    (def w11_dg_dispatch_plan ((vid i64) (a0 i64) (world_size i64) (req i64) (fx_graph_ok i64)) -> i64
+      (if (= vid 1)
+        (return (if (or (< a0 0) (!= world_size 0)) -1 (if (> a0 0) 0 1))))
+      (if (= vid 3)
+        (if (< req 0)
+          (return (if (!= a0 0) 1 -1))
+          (return (if (<= world_size 1) req fx_graph_ok))))
+      (return -1))
+
+    ;; One-shot abort drain poll helper (rt_dg_os_abort):
+    ;; Returns -2 (keep sleeping < 50 ms), >= 0 (drained cleanly: microseconds clamped to 1e9),
+    ;; or -1 (timed out / faulted).
+    (def w11_dg_os_abort_poll ((r_not_ready i64) (r_ok i64) (elapsed_ns i64)) -> i64
+      (if (and (!= r_not_ready 0) (< elapsed_ns 50000000)) (return -2))
+      (if (= r_ok 0) (return -1))
+      (let* ((ns i64 (if (< elapsed_ns 0) 0 elapsed_ns))
+             (us i64 (if (u> ns 1000000000000000) 1000000000 (udiv ns 1000))))
+        (return (if (> us 1000000000) 1000000000 us))))))
