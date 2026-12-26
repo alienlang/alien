@@ -549,7 +549,10 @@
                          (acc (list (pair str str)))) -> h2/HpackDecodeRes
     (cond
       ((or (fx< pos 0) (fx> pos (len block))) (h2/HpackErr "HPACK decode offset out of range"))
-      ((fx= pos (len block)) (h2/HpackOk (reverse acc) ctx))
+      ((fx= pos (len block))
+       (if (and (fx= count 0) (fx= upds 0))
+         (h2/acr-h2-hpack-decode ctx "")
+         (h2/HpackOk (reverse acc) ctx)))
       (t
        (let* ((b (byte block pos))
               (prefix (cond ((fx>= b 128) 7) ((fx>= b 64) 6) ((fx>= b 32) 5) (t 4)))

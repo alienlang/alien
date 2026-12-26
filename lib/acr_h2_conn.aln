@@ -8,7 +8,8 @@
     H2PendingData make-h2pendingdata h2pendingdata-sid h2pendingdata-data h2pendingdata-off
     h2pendingdata-end-stream H2WriterCmd H2WSendRaw H2WSendCtl H2WOpenStream H2WSendReq H2WSendResp
     H2WWindowUpdate H2WPeerSettings H2WCancelStream H2WCancelAndReset H2WResetIfOpen H2WGoAway
-    H2WGoAwayAndClose H2WStop H2SrvStream make-h2srvstream h2srvstream-method h2srvstream-path
+    H2WGoAwayAndClose H2WHalfClose H2WStop H2SrvStream make-h2srvstream h2srvstream-method
+    h2srvstream-path
     h2srvstream-scheme h2srvstream-authority h2srvstream-headers h2srvstream-body-chunks
     h2srvstream-recv-bytes h2srvstream-clen h2srvstream-recv-win h2srvstream-recv-consumed H2SrvCoordMsg
     H2SrvInFrame H2SrvInErr H2SrvInEof H2SrvWriterEv H2SrvWriterEvs H2SrvCtlAck H2SrvWorkerDone H2SrvWorkerIdleExit H2SrvStopConn
@@ -20,7 +21,8 @@
     h2srvstate-with-hpack h2srvstate-with-streams h2srvstate-with-active h2srvstate-with-cont-sid
     h2srvstate-with-cont-chunks h2srvstate-with-cont-es h2srvstate-with-conn-win
     h2srvstate-with-conn-consumed h2srvstate-with-last-sid h2srvstate-with-buffered
-    h2srvstate-with-ctl-pending h2srvstate-workers h2srvstate-idle h2srvstate-wsid H2WorkerMsg H2WkRun H2WkPooled
+    h2srvstate-with-ctl-pending h2srvstate-goaway-in h2srvstate-with-goaway-in
+    h2srvstate-workers h2srvstate-idle h2srvstate-wsid H2WorkerMsg H2WkRun H2WkPooled
     H2WkStop H2SrvMgrMsg H2MgrAccept H2MgrAccepterDone H2MgrConnDone
     H2MgrStop H2MgrStopped H2AcceptMsg H2AcceptStop H2ExactRes H2ExactOk H2ExactEof H2ParsedHeaders
     h2parsedheaders-err h2parsedheaders-method h2parsedheaders-path h2parsedheaders-scheme
@@ -28,7 +30,8 @@
     ReadFrameRes make-readframeres readframeres-tag readframeres-frame readframeres-err-code
     readframeres-err-detail readframeres-rest readframeres-off reader-refill parse-header-block map-to-header-pairs
     drop-pending-stream adjust-stream-wins stream-wins-overflow-p writer-ack writer-ack-close reader-await-credit
-    header-block-too-big active-set active-clear srv-idle-p srv-wake-reader srv-goaway srv-drop-stream
+    header-block-too-big active-set active-clear srv-idle-p srv-wake-reader srv-goaway
+    tcp-shutdown-wr srv-on-goaway srv-drain-step srv-drop-stream
     srv-send-ctl srv-grant-credit srv-reset-stream srv-reset-stream-checked srv-check-writer-flood srv-apply-writer-ev srv-apply-writer-evs srv-await-slot srv-clear-cont
     srv-on-settings stop-all-srv-conns h2-srv-mgr-drain h2-accept-loop H2WriterAck H2WDone H2WCloseResult srv-pool-cap srv-worker-take
     srv-worker-assign srv-worker-cancel srv-worker-done srv-worker-down srv-worker-idle-exit srv-stop-workers
@@ -82,6 +85,7 @@
     (H2WResetIfOpen (sid i64) (err-code i64))
     (H2WGoAway (last-sid i64) (err-code i64) (debug str))
     (H2WGoAwayAndClose (last-sid i64) (err-code i64) (debug str) (reply-to (? (pid H2WriterAck))))
+    (H2WHalfClose (reply-to (pid H2WriterAck)))
     (H2WStop (reply-to (? (pid H2WriterAck)))))
 
   ;; Synchronous completion acknowledgement from the writer actor on shutdown.
@@ -165,7 +169,8 @@
     (idle (list (pid H2WorkerMsg)))
     (wsid (map i64 (pid H2WorkerMsg)))
     (streams-opened i64)
-    (rst-recv i64))
+    (rst-recv i64)
+    (goaway-in bool))
 
   ;; Messages handled by the server manager / connection tracker actor.
   (data H2SrvMgrMsg
@@ -642,6 +647,71 @@
     (srv-wake-reader ss)
     nil)
 
+  ;; Non-inlinable hook stub rewritten by acr-pass to rt_acr_tcp_write(fd, spec, timeout-ms).
+  (def- __acr_rt_tcp_write ((fd i64) (spec (tuple i64 str i64 i64 str)) (timeout-ms i64))
+      -> (? i64) !io
+    (let ((_t (sys-time-ns)))
+      (if (or (fx= _t 0) (fx< fd 0) (fx< timeout-ms -1) (not (fx= (at spec 0) 6))) nil 0)))
+
+  ;; Half-close TCP socket fd for writing (SHUT_WR via rt_acr_tcp_xfer op 6).
+  (def tcp-shutdown-wr ((fd i64)) -> bool !io
+    (not (null (__acr_rt_tcp_write fd (vec 6 "" 0 0 "") 0))))
+
+  ;; Handle a client GOAWAY frame per RFC 9113 Section 6.8: short payloads or non-zero
+  ;; error codes close at once; graceful GOAWAY(NO_ERROR) arms goaway-in for srv-drain-step.
+  (def srv-on-goaway ((ss H2SrvState) (payload str)) -> (? H2SrvState) !actors
+    (if (or (fx< (len payload) 8) (not (fx= (read-u32-be payload 4) 0)))
+      (progn
+        (send (h2srvstate-writer ss) (H2WStop nil))
+        (srv-wake-reader ss)
+        nil)
+      (h2srvstate-with-goaway-in ss t)))
+
+  ;; Discard incoming frames, keeping the reader credited, until EOF, stop, lull-ms, or dl-ns.
+  ;; Closing a socket while peer frames (e.g. WINDOW_UPDATEs or a flood) are in flight causes
+  ;; TCP RST that drops queued response bytes, so drain briefly before closing.
+  (def- srv-linger-drain ((ss H2SrvState) (dl-ns i64) (lull-ms i64)) -> bool (!io !actors)
+    (let* ((rem (fx/ (fx- dl-ns (net/acr-monotonic-ns)) 1000000))
+           (w (if (and (fx> lull-ms 0) (fx< lull-ms rem)) lull-ms rem)))
+      (if (fx<= rem 0)
+        t
+        (recv-match
+          ((H2SrvInFrame _f)
+           (send (h2srvstate-reader ss) (H2RdCredit 1))
+           (srv-linger-drain ss dl-ns (if (fx> lull-ms 0) 100 0)))
+          ((H2SrvInEof) t)
+          ((H2SrvInErr _code _detail) t)
+          ((H2SrvStopConn) t)
+          ((:after w) t)))))
+
+  ;; Close a draining server connection once active streams finish: flush & half-close the
+  ;; write side (SHUT_WR on TCP for immediate client FIN), linger-drain incoming frames
+  ;; (e.g. trailing WINDOW_UPDATEs) to avoid TCP RST, then close cleanly.
+  (def srv-drain-step ((ss H2SrvState)) -> (? H2SrvState) (!io !actors)
+    (if (and (h2srvstate-goaway-in ss) (fx= (len (h2srvstate-active ss)) 0))
+      (let* ((w (h2srvstate-writer ss))
+             ((rep (pid H2WriterAck)) (self)))
+        (if (fx> (h2srvstate-rd-consumed ss) 0)
+          (send (h2srvstate-reader ss) (H2RdCredit (h2srvstate-rd-consumed ss)))
+          nil)
+        (monitor w)
+        (send w (H2WHalfClose rep))
+        (let ((half (recv-match
+                      ((H2WCloseResult from ok) :when (equal from w) (if ok 1 0))
+                      ((H2WDone from) :when (equal from w) -1)
+                      ((list 'down p _) :when (equal p w) -1)
+                      ((:after 3000) -1))))
+          (cond
+            ((fx= half 1)
+             (srv-linger-drain ss (fx+ (net/acr-monotonic-ns) 1500000000) 0))
+            ((fx= half 0)
+             (srv-linger-drain ss (fx+ (net/acr-monotonic-ns) 1500000000) 25))
+            (t nil)))
+        (send w (H2WStop nil))
+        (srv-wake-reader ss)
+        nil)
+      ss))
+
   ;; Drop stream sid's receive state, returning its buffered request-body bytes to the connection budget.
   (def srv-drop-stream ((ss H2SrvState) (sid i64)) -> H2SrvState
     (let ((streams (h2srvstate-streams ss)))
@@ -652,26 +722,11 @@
             (fx-max 0 (fx- (h2srvstate-buffered ss) (h2srvstream-recv-bytes (get streams sid)))))
           (del streams sid)))))
 
-  ;; Discard incoming frames, keeping the reader credited, until deadline-ns. A socket closed while the
-  ;; peer still has frames in flight is reset, which would discard the GOAWAY the peer must read, so a
-  ;; flooding peer is drained briefly (and its frames thrown away) before the connection goes down.
-  (def- srv-linger-drain ((ss H2SrvState) (deadline-ns i64)) -> bool (!io !actors)
-    (let ((rem (fx/ (fx- deadline-ns (sys-time-ns)) 1000000)))
-      (if (fx<= rem 0)
-        t
-        (recv-match
-          ((H2SrvInFrame _f)
-           (send (h2srvstate-reader ss) (H2RdCredit 1))
-           (srv-linger-drain ss deadline-ns))
-          ((H2SrvInEof) t)
-          ((H2SrvInErr _code _detail) t)
-          ((:after rem) t)))))
-
   ;; Answer an excessive-load peer with GOAWAY ENHANCE_YOUR_CALM, let it drain for a grace period so it
   ;; actually receives that frame, then close. Ends the coordinator (nil result).
   (def- srv-goaway-calm ((ss H2SrvState) (detail str)) -> (? H2SrvState) (!io !actors)
     (send (h2srvstate-writer ss) (H2WGoAway (h2srvstate-last-sid ss) 11 detail))
-    (srv-linger-drain ss (fx+ (sys-time-ns) 300000000))
+    (srv-linger-drain ss (fx+ (net/acr-monotonic-ns) 300000000) 0)
     (send (h2srvstate-writer ss) (H2WStop nil))
     (srv-wake-reader ss)
     nil)

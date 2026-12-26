@@ -67,6 +67,7 @@
     grpc-connect grpc-connect-tls grpc-call grpc-call-stream grpc-call-raw grpc-rekey grpc-close)
   (import acr_net :as net)
   (import acr_h2 :as h2)
+  (import acr_h2_conn :as h2c)
   (import acr_tls :as tls)
   (import acr_proto :as pb)
   (import acr_supervisor :as sup)
@@ -1595,32 +1596,46 @@
   ;; Stop every idle pooled watcher.
   (def- gs-stop-idle ((ws (list (pid GsWatchMsg)))) -> bool !actors
     (if (null ws) t (progn (send (car ws) (GsWatchCancel 0)) (gs-stop-idle (cdr ws)))))
-
-  ;; Connection error: queue GOAWAY with code and detail, write it (1 s budget: the peer may be the
-  ;; reason the connection is going away), and tear down (always nil).
-  (def- (gs-fatal !e) ((st (GsConn !e)) (code i64) (detail str)) -> (? (GsConn !e)) (!io !actors !try !e)
+  ;; Discard trailing peer frames (e.g. WINDOW_UPDATE) until EOF, stop, lull, or dl-ns.
+  (def- gs-linger-drain ((rd (pid GsReadAck)) (dl i64) (lull i64)) -> bool (!io !actors !try)
+    (let* ((rem (gc/ms-until dl (net/acr-monotonic-ns)))
+           (w (if (and (fx> lull 0) (fx< lull rem)) lull rem)))
+      (if (fx<= rem 0) t
+        (recv-match
+          ((GsInFrame _ _) (gt/grpc-send rd (GsReadNext))
+           (gs-linger-drain rd dl (if (fx> lull 0) 100 0)))
+          ((GsInEnd _ _) t) ((GsStop) t)
+          ((list 'down p _) :when (equal p rd) t) ((:after w) t)))))
+  ;; Half-close TCP write side (SHUT_WR) and linger-drain after graceful GOAWAY flush.
+  (def- (gs-goaway-close !e) ((st (GsConn !e)) (rd (pid GsReadAck)) (ok bool)) -> sym
+      (!io !actors !try !e)
+    (if ok
+      (let ((dl (fx+ (net/acr-monotonic-ns) 1500000000)))
+        (match (gsconn-tr st)
+          ((h2/H2TcpTransport fd)
+           (if (h2c/tcp-shutdown-wr fd) (gs-linger-drain rd dl 0) nil))
+          (_ (gs-linger-drain rd dl 25))))
+      nil)
+    (gs-shutdown st) 'goaway)
+  ;; Connection error: queue GOAWAY with code and detail, write it (1 s budget: the peer may be
+  ;; the reason the connection is going away), and tear down (always nil).
+  (def- (gs-fatal !e) ((st (GsConn !e)) (code i64) (detail str)) -> (? (GsConn !e))
+      (!io !actors !try !e)
     (let ((st1 (gs-push st (h2/acr-h2-frame-goaway (gsconn-last-sid st) code detail))))
-      (gs-write-out-ms st1 1000)
-      (gs-shutdown st1)
-      nil))
-
+      (gs-write-out-ms st1 1000) (gs-shutdown st1) nil))
   ;; Idle budget of a connection in nanoseconds.
   (def- (gs-idle-ns !e) ((st (GsConn !e))) -> i64 !e
     (fx* (grpcserveropts-idle-ms (gsconn-opts st)) 1000000))
-
   ;; True for a stream still waiting for its request (no END_STREAM yet, so no handler).
   (def- gs-awaiting-p ((s GsStream)) -> bool
     (and (not (gsstream-remote-closed s)) (null (gsstream-watcher s))))
-
   ;; True for an incomplete request that received no bytes for the idle budget.
   (def- gs-stalled-p ((s GsStream) (now i64) (idle-ns i64)) -> bool
     (and (gs-awaiting-p s) (fx<= (fx+ (gsstream-rx-at s) idle-ns) now)))
-
   ;; True when deadline heap entry (at, sid) still matches stream s's live deadline or stall cutoff.
   (def- gs-dl-live-p ((s GsStream) (at i64) (idle-ns i64)) -> bool
     (or (and (fx> (gsstream-deadline s) 0) (fx= at (gsstream-deadline s)))
         (and (gs-awaiting-p s) (fx= at (fx+ (gsstream-rx-at s) idle-ns)))))
-
   ;; Expire all due RPCs and cancel stalled requests via the deadline min-heap (O(1) when none are due).
   (def- (gs-expire-due !e) ((st (GsConn !e)) (now i64)) -> (GsConn !e) (!actors !e)
     (let* ((ix (gsconn-idx st)) (h (gc/gsstreamidx-dl ix)))
@@ -1636,10 +1651,8 @@
                (if (gsstream-resp-started s) (gs-reset st1 sid 8) (gs-reject st1 sid nil 1 "request idle timeout")))
               (t st1))
             now)))))
-
   ;; Recheck expiry after a blocking receive, before accepting new work for any stream.
   (def- (gs-check-deadlines !e) ((st (GsConn !e))) -> (GsConn !e) (!io !actors !e) (gs-expire-due st (net/acr-monotonic-ns)))
-
   ;; Bound the next blocking operation by the earliest live deadline or stall cutoff in O(1) peek (pruning stale tops).
   (def- (gs-next-deadline !e) ((st (GsConn !e)) (until i64) (idle-ns i64)) -> (pair i64 (GsConn !e)) !e
     (let* ((ix (gsconn-idx st)) (h (gc/gsstreamidx-dl ix)))
@@ -1647,17 +1660,14 @@
         (let* ((at (gc/dl-top-at h)) (sid (gc/dl-top-sid h)) (s (get-or (gsconn-streams st) sid nil)))
           (if (and (not (null s)) (gs-dl-live-p s at idle-ns)) (cons at st)
             (gs-next-deadline (gsconn-with-idx st (gc/gs-idx-pop ix)) until idle-ns))))))
-
   ;; True when some stream's handler is still running (O(1) cached counter).
   (def- (gs-busy-p !e) ((st (GsConn !e))) -> bool !e (fx> (gc/gsstreamidx-busy (gsconn-idx st)) 0))
-
   ;; Retract a timed-out emit, leaving a later emit's waiter untouched.
   (def- (gs-cancel-emit !e) ((st (GsConn !e)) (sid i64) (token i64)) -> (GsConn !e) (!actors !e)
     (let ((s (get-or (gsconn-streams st) sid nil)))
       (if (null s) st
         (let ((w (gsstream-waiter s)))
           (if (and (not (null w)) (fx= (cdr w) token)) (gs-reset st sid 8) st)))))
-
   ;; Forget a watcher that exited, freeing its in-flight slot. A stream it was still running fails with UNKNOWN,
   ;; so a stream handed to a watcher that died first never waits for its deadline.
   (def- (gs-watcher-down !e) ((st (GsConn !e)) (w (pid GsWatchMsg))) -> (GsConn !e) (!actors !e)
@@ -1668,7 +1678,6 @@
              (s (get-or (gsconn-streams st1) sid nil)))
         (if (or (null s) (not (equal (gsstream-watcher s) w))) st1
           (gs-on-finish (gs-detach st1 sid w) sid 2 "handler crashed" "" nil (map))))))
-
   ;; ws without w.
   (def- gs-without ((ws (list (pid GsWatchMsg))) (w (pid GsWatchMsg)) (acc (list (pid GsWatchMsg))))
       -> (list (pid GsWatchMsg))
@@ -1703,6 +1712,8 @@
         ((and in-cont (fx>= now cont-until)) (gs-fatal s 1 "header block timeout") 'header-timeout)
         ((and (not init) (not busy) (fx>= now idle-at)) (gs-fatal s 0 "idle timeout") 'idle-timeout)
         ((and (not batch) (not (gs-write-out s))) (gs-shutdown s) 'write-failed)
+        ((and (gsconn-goaway-in s) (fx= (len (gsconn-streams s)) 0))
+         (gs-goaway-close s reader (if batch (gs-write-out-ms s 1000) t)))
         (t
          (let* (((s2 (GsConn !e)) (if batch s (gs-clear-out s)))
                 ((r (? (GsConn !e))) (recv-match
@@ -1732,7 +1743,7 @@
            (cond
              ((null r) 'closed)
              ((and (gsconn-goaway-in r) (fx= (len (gsconn-streams r)) 0))
-              (gs-write-out-ms r 1000) (gs-shutdown r) 'goaway)
+              (gs-goaway-close r reader (gs-write-out-ms r 1000)))
              (t (gs-loop r reader (gsconn-activity s) (if batch (fx- turn 1) 8)))))))))
 
   ;; Run one server connection: spawn its frame reader, send SETTINGS and the connection window
