@@ -11,7 +11,7 @@
 ;;;      rivals (H1 lb liveness, M1 direct loops, M2 fail-closed ctypes/rivals & sys.executable forwarding, L6 V2/V3)
 ;;;   2. Strict CLI validation before --help (exit 2) including odd --rounds & >262144 vocab, and --help (exit 0)
 ;;;   3. Effective X_OK enforcement (mode 0600 refused even under unshare -r) + symlink/FIFO --so & --rival-worker
-;;;   4. Unsearchable locked cwd ancestors (000 / 600 / 444 with setpriv cap drop; zero sh/cwd calls)
+;;;   4. Unsearchable locked cwd ancestors (000 / 600 / 444 with setpriv cap drop when root; zero sh/cwd calls)
 ;;;   5. 0555 output dir preflight BEFORE running benchmarks (0 C-ABI calls) + atomic 0644 publication (umask 0,
 ;;;      symlinks, strace pwrite64:retval=0, pread64:EIO, renameat2:EACCES, pre/post-commit fsync:EIO, 0 leaked tmps)
 ;;;   6. Closed-stdio FD safety (0<&-, 2>&-, 0<&- 2>&- succeed; 1>&- and 0<&- 1>&- fail cleanly exit 1)
@@ -41,6 +41,7 @@
   (has-cc bool)
   (has-py bool)
   (py-bin str)
+  (is-root bool)
   (has-setpriv bool)
   (has-strace bool)
   (strace-ok bool)
@@ -93,12 +94,19 @@
         (env-set "PYTHONPYCACHEPREFIX" (cat (ctx-tmp c) "/pycache")
           (env-set "TMPDIR" (ctx-tmp c) nil))))))
 
-(def- drop-dac-prefix () -> StrList
-  (list "setpriv"
-        "--bounding-set" "-dac_override,-dac_read_search"
-        "--inh-caps" "-dac_override,-dac_read_search"
-        "--ambient-caps" "-dac_override,-dac_read_search"
-        "--"))
+;; True when effective uid is 0 (root / unshare -r), where DAC bypass capabilities must be dropped via setpriv.
+(def- root-user-p () -> bool !exec
+  (equal (tool! (list "id" "-u")) "0\n"))
+
+;; Prefix dropping DAC bypass caps when uid is 0; non-root enforces POSIX permissions directly without CAP_SETPCAP.
+(def- drop-dac-prefix ((is-root bool)) -> StrList
+  (if is-root
+    (list "setpriv"
+          "--bounding-set" "-dac_override,-dac_read_search"
+          "--inh-caps" "-dac_override,-dac_read_search"
+          "--ambient-caps" "-dac_override,-dac_read_search"
+          "--")
+    nil))
 
 (def- find-repo () -> str (!fs-ro !exec)
   (let ((ev (sh/getenv "ALIEN_ROOT")))
@@ -144,6 +152,7 @@
                           (pn (len p0)))
                      (if (and (fx> pn 0) (fx= (byte p0 (fx- pn 1)) 10)) (sub p0 0 (fx- pn 1)) p0))
                    ""))
+         (is-root (root-user-p))
          (has-sp (has-tool-p "setpriv"))
          (has-st (has-tool-p "strace"))
          (st-ok (if (and has-to has-st)
@@ -161,7 +170,7 @@
                              0)
                          0))
                   nil)))
-    (make-toolcaps has-to has-cc has-py py-bin has-sp has-st st-ok has-pr has-un un-ok)))
+    (make-toolcaps has-to has-cc has-py py-bin is-root has-sp has-st st-ok has-pr has-un un-ok)))
 
 ;; ---- Tiny C Stub libcpp_ref_bench.so (Compiled in Test Private Temp Dir) ----
 
@@ -843,31 +852,45 @@
     (print "[PASS] Group 3: effective X_OK (0600) & symlink/FIFO refusals on --so and --rival-worker")
     t))
 
-;; ---- Group 4: Locked CWD Ancestors (000 / 600 / 444 with setpriv) ----
+;; ---- Group 4: Locked CWD Ancestors (000 / 600 / 444 with setpriv cap drop when root) ----
 
-(def- test-locked-cwd-mode ((c Ctx) (parent-dir str) (leaf-dir str) (mode str)) -> bool (!fs !fs-ro !exec)
-  (let ((out-p (cat (ctx-tmp c) "/locked_" mode ".json")))
+(def- test-locked-cwd-mode ((c Ctx) (parent-dir str) (leaf-dir str) (mode str)) -> bool (!fs !fs-ro !exec !try)
+  (let* ((out-p (cat (ctx-tmp c) "/locked_" mode ".json"))
+         (probe-sh "if ( : < ../probe ) 2>/dev/null; then echo \"FAIL: locked parent still searchable\" >&2; exit 97; fi; exec \"$@\"")
+         (run-line (if (toolcaps-is-root (ctx-tools c))
+                     (cat "exec setpriv --bounding-set -dac_override,-dac_read_search"
+                          " --inh-caps -dac_override,-dac_read_search"
+                          " --ambient-caps -dac_override,-dac_read_search -- /bin/sh -eu -c '"
+                          probe-sh "' sh \"$@\"")
+                     probe-sh))
+         (script (cat "set -eu; d=\"$1\"; m=\"$2\"; p=\"$3\"; shift 3; cd \"$d\"; chmod \"$m\" \"$p\"; " run-line)))
     (tool! (list "chmod" "755" parent-dir))
-    (let ((r (run-cmd (ctx-repo c) (env-base c)
-                      (list "/bin/sh" "-c"
-                            "set -eu; cd \"$1\"; chmod \"$2\" \"$3\"; exec setpriv --bounding-set -dac_override,-dac_read_search --inh-caps -dac_override,-dac_read_search --ambient-caps -dac_override,-dac_read_search -- \"$4\" --so \"$5\" --out \"$6\" --vocab-sizes 512 --rounds 2 --skip-python-rivals"
-                            "_" leaf-dir mode parent-dir (ctx-elf-bin c) (ctx-so-path c) out-p))))
+    (let ((r (unwind-protect
+               (run-cmd (ctx-repo c) (env-base c)
+                        (list "/bin/sh" "-c" script "sh" leaf-dir mode parent-dir
+                              (ctx-elf-bin c) "--so" (ctx-so-path c) "--out" out-p
+                              "--vocab-sizes" "512" "--rounds" "2" "--skip-python-rivals"))
+               (sh/exec-cmd (list "chmod" "755" parent-dir) ""))))
       (tool! (list "chmod" "755" parent-dir))
       (chk (fx= (at r 0) 0)
            (cat "locked cwd mode " mode " succeeded, got rc=" (str (at r 0)) " err=" (at r 2)))
       (chk (eq (car (j/decode (read-file out-p))) 'ok) (cat "locked cwd mode " mode " valid JSON"))
       t)))
 
-(def- test-locked-cwd ((c Ctx)) -> i64 (!io !fs !fs-ro !exec)
-  (if (not (toolcaps-has-setpriv (ctx-tools c)))
+(def- test-locked-cwd ((c Ctx)) -> i64 (!io !fs !fs-ro !exec !try)
+  (if (and (toolcaps-is-root (ctx-tools c))
+           (not (toolcaps-has-setpriv (ctx-tools c))))
     (progn (print "[SKIP] Group 4: locked cwd (000/600/444): setpriv not found") 1)
     (let* ((pdir (cat (ctx-tmp c) "/locked_parent"))
            (ldir (cat pdir "/child")))
       (tool! (list "mkdir" "-p" ldir))
+      (write-file (cat pdir "/probe") "x\n")
       (test-locked-cwd-mode c pdir ldir "000")
       (test-locked-cwd-mode c pdir ldir "600")
       (test-locked-cwd-mode c pdir ldir "444")
-      (print "[PASS] Group 4: locked cwd ancestors (000 / 600 / 444 with setpriv cap drop)")
+      (print (if (toolcaps-is-root (ctx-tools c))
+               "[PASS] Group 4: locked cwd ancestors (000 / 600 / 444 with setpriv cap drop)"
+               "[PASS] Group 4: locked cwd ancestors (000 / 600 / 444; non-root kernel DAC)"))
       0)))
 
 ;; ---- Group 5: 0555 Output Dir Preflight + Atomic 0644 Publication + strace Faults ----
@@ -902,16 +925,26 @@
         (chk (and (fx= (at rs 0) 1) (fx= (at rd 0) 1) (fx= (at rf 0) 1)) "5b symlink/dir/FIFO --out refused")
         (chk (equal (fd-fstatat -100 ro-log 1) -2) "5b preflight stopped BEFORE any C-ABI call")))
     ;; 5c. 0555 read-only output dir preflight BEFORE running benchmarks (0 C-ABI calls!)
-    (let* ((s1 (if (not (toolcaps-has-setpriv (ctx-tools c)))
+    (let* ((s1 (if (and (toolcaps-is-root (ctx-tools c))
+                        (not (toolcaps-has-setpriv (ctx-tools c))))
                  (progn (print "[SKIP] Group 5c: 0555 output dir preflight: setpriv not found") 1)
                  (progn
                    (tool! (list "chmod" "555" ro-dir))
-                   (let ((r555 (run-cmd (ctx-repo c) (env-set "ALIEN_FSM_STUB_LOG" ro-log (env-base c))
-                                        (append (drop-dac-prefix)
-                                                (list (ctx-elf-bin c) "--so" (ctx-so-path c) "--out" (cat ro-dir "/out.json")
-                                                      "--vocab-sizes" "512" "--rounds" "2" "--skip-python-rivals")))))
+                   (let* ((ro-argv
+                            (append (drop-dac-prefix (toolcaps-is-root (ctx-tools c)))
+                                    (list "/bin/sh" "-eu" "-c"
+                                          "if ( : > \"$1/.probe\" ) 2>/dev/null; then echo \"FAIL: 0555 dir still writable\" >&2; exit 97; fi; shift; exec \"$@\""
+                                          "sh" ro-dir
+                                          (ctx-elf-bin c) "--so" (ctx-so-path c) "--out" (cat ro-dir "/out.json")
+                                          "--vocab-sizes" "512" "--rounds" "2" "--skip-python-rivals")))
+                          (r555 (unwind-protect
+                                  (run-cmd (ctx-repo c) (env-set "ALIEN_FSM_STUB_LOG" ro-log (env-base c)) ro-argv)
+                                  (sh/exec-cmd (list "chmod" "755" ro-dir) ""))))
                      (tool! (list "chmod" "755" ro-dir))
-                     (chk (fx= (at r555 0) 1) (cat "5c 0555 dir refused, got rc=" (str (at r555 0))))
+                     (chk (equal (fd-fstatat -100 (cat ro-dir "/.probe") 1) -2) "5c 0555 probe file not created")
+                     (chk (and (fx= (at r555 0) 1)
+                               (fx>= (string-find (at r555 2) "ERROR: output directory is not writable for " 0) 0))
+                          (cat "5c 0555 dir refused, got rc=" (str (at r555 0)) " err=" (at r555 2)))
                      (chk (equal (fd-fstatat -100 ro-log 1) -2) "5c 0555 preflight stopped BEFORE running benchmarks (0 C-ABI calls)"))
                    0)))
            ;; 5d. strace fault probes: pwrite64:retval=0, pread64:EIO (R02), renameat2:EACCES, pre- & parent-dir fsync:EIO
