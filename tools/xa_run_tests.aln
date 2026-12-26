@@ -1775,6 +1775,7 @@
       (xrt-cmd-job "a64-neon-runtime" "" (xrt-aln-script repo "tests/multi_target/aarch64/a64_neon_runtime_test.aln" nil) env wd 300)
       (xrt-cmd-job "a64-rt-core-hamt" "" (xrt-aln-script repo "tests/multi_target/aarch64/a64_rt_core_hamt_test.aln" nil) env wd 300)
       (xrt-cmd-job "a64-rt-num-vec" "" (xrt-aln-script repo "tests/multi_target/aarch64/a64_rt_num_vec_test.aln" nil) env wd 300)
+      (xrt-cmd-job "a64-rt-num-big-bytes" "" (xrt-aln-script repo "tests/multi_target/aarch64/a64_rt_num_big_bytes_test.aln" nil) env wd 300)
       (xrt-cmd-job "a64-rt-gc-hash" "" (xrt-aln-script repo "tests/multi_target/aarch64/a64_rt_gc_hash_test.aln" nil) env wd 300)
       (xrt-cmd-job "a64-rt-sys-gc" "" (xrt-aln-script repo "tests/multi_target/aarch64/a64_rt_sys_gc_test.aln" nil) env wd 300)
       (xrt-cmd-job "a64-rt-poly-io" "" (xrt-aln-script repo "tests/multi_target/aarch64/a64_rt_poly_io_test.aln" nil) env wd 300)

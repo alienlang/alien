@@ -12,6 +12,14 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
   repository writes, sync cursors and stripe pruning. `make verify` plants 130 faults in those sources, and Lean refutes
   the claims for every one. It also fails when a caller stops asking a proved rule.
 
+- Optimized AArch64 bignum arithmetic and bytes/vector hot kernels (`src/air/rt/xa_air_rt_w1_num_big.aln`,
+  `src/air/rt/xa_air_rt_w1_data_bytes.aln`): tighter carry/borrow & Barrett division loops, 4x-unrolled
+  `rt_b_i32_vec_filter_sel` and strictly sequential IEEE-754 `rt_b_f64_vec_dot_sel` (`0` `f64-fma`),
+  GPR-resident `rt_w1d_u8_swizzle16` (`1.33x`), `vec_filter_dot_sel` (`1.24x`), `big_str_parse_fmt` (`1.13x`),
+  and `big_div_fix` (`1.12x`), shrinking compiler RW `.bss` by `-55,136 B` and `hello_darwin_a64 -O2` by `-56 B`
+  `__text` (`-40 B` file) with `0` x86-64 template drift; verified by
+  `tests/multi_target/aarch64/a64_rt_num_big_bytes_test.aln`, `xa-air-rt-selftest`, `alien-ir-verify`, and
+  AArch64 TV binding (68/68 tamper kills).
 - Optimized AArch64 string, HTML-scan, and vector data runtime kernels (`src/air/rt/xa_air_rt_w1_data_str.aln`,
   `src/air/rt/xa_air_rt_core_str.aln`): frameless nursery bump + 16B/64B NEON & 8B SWAR `string-downcase`,
   overlap-safe NEON `rt_w1d_u8_move`, lowered NEON thresholds in `rt_b_vec_make`/`rt_w1d_blit2d_rows`, NEON

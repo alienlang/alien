@@ -150,6 +150,7 @@
       "tests/multi_target/aarch64/a64_neon_runtime_test.aln"
       "tests/multi_target/aarch64/a64_rt_core_hamt_test.aln"
       "tests/multi_target/aarch64/a64_rt_num_vec_test.aln"
+      "tests/multi_target/aarch64/a64_rt_num_big_bytes_test.aln"
       "tests/multi_target/aarch64/a64_rt_gc_hash_test.aln"
       "tests/multi_target/aarch64/a64_rt_sys_gc_test.aln"
       "tests/multi_target/aarch64/a64_rt_poly_io_test.aln"

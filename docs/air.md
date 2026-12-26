@@ -527,7 +527,7 @@ Ops marked privileged are accepted only in modules carrying the `privileged` att
   - `h.fx.div` is floored 61-bit fixnum division and wraps at 61 bits (`-2^60 / -1` wraps to `-2^60`);
   - `l.sdiv` (raw `i64`) gives `MIN / -1 -> MIN` (`srem 0`). x86-64 must guard `MIN/-1` (`idiv` faults); AArch64 must guard `0` (`sdiv` returns 0). `nonzero` and range facts remove the guards.
 - f64->i64 `MIN` matches x86-64 `cvttsd2si`, which returns `INT64_MIN` for `NaN`, `+/-Inf`, `>= 2^63` and
-  `< -2^63`. The runtime's [`rt_b_int`](../src/air/rt/xa_air_rt_w1_num_big.aln#L858) relies on `INT64_MIN`
+  `< -2^63`. The runtime's [`rt_b_int`](../src/air/rt/xa_air_rt_w1_num_big.aln#L573) relies on `INT64_MIN`
   as the overflow sentinel to promote large floats to BigInt, so AArch64 (`fcvtzs` gives `0` on `NaN` and
   `INT64_MAX` on `>= 2^63`) remaps both cases to `INT64_MIN`. `clz/ctz 0 = 64` matches AArch64 `clz` and
   x86-64 `lzcnt`/`tzcnt`; x86-64 without them (`bsr`/`bsf`) gets a zero fixup. `l.fma` and `l.fmsub` without
