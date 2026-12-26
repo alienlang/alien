@@ -110,7 +110,7 @@
            (obj (cat dir "/" (sh/basename src) ".o"))
            (rc (run (cat "Compile ml_mobile wasm32 " (sh/basename src))
                  (list clang "--target=wasm32-unknown-unknown" "-ffreestanding" opt "-msimd128"
-                       "-std=c11" "-Iext/ml_mobile" "-c" src "-o" obj))))
+                       "-std=c11" "-Iext/ml_mobile" "-Iext/ml_mobile/include" "-c" src "-o" obj))))
       (if (not (= rc 0))
         (cons rc nil)
         (compile-ml-wasm-objs clang opt (cdr srcs) dir (cons obj acc))))))
@@ -540,7 +540,7 @@
                                          aud-c lim-c bq-c dfb-c agc2-c
                                          (cat dir "/studio_ml_abi_shim.c") (cat dir "/studio_ml_host.o")))))
              (cpp (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
-                        "-Iext/touch/core" "-Iext/touch/ios" "-Iext/ml_mobile" "-Iext/audio_rt"))
+                        "-Iext/touch/core" "-Iext/touch/ios" "-Iext/ml_mobile" "-Iext/ml_mobile/include" "-Iext/audio_rt"))
              (cmp (if (= op-rc 0)
                     (run "Compile AlienPic Studio v9 + ext/ml_mobile 3-family BPE + audio_rt W2/W3 C11 host"
                       (append cpp (append srcs (list "-lpthread" "-lm" "-o" bin))))

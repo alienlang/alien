@@ -23,7 +23,7 @@
 
 ;; Base C11 production flags.
 (def- base-flags () -> (list str)
-  (list "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math" "-fno-lto" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile"))
+  (list "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math" "-fno-lto" "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile" "-Iext/ml_mobile/include"))
 
 ;; Freestanding AArch64 component specs (ampk_open/pool/ffi hosted paths are measured separately via hosted -Os).
 (def- a64-components () -> (list (pair str (list (list str))))
@@ -746,7 +746,7 @@
                        (gdef (list str)) (liba str) (with-mtl bool) (m0 (pair i64 i64)) (exe str))
   -> i64 (!io !fs-ro !exec)
   (let* ((fw (if with-mtl (list "-framework" "Foundation" "-framework" "Metal") (list "-framework" "Foundation")))
-         (l1 (sh/exec-cmd (cons cl (append sdk-flags (append (list "-Os" "-Iext/ml_mobile" "-Wl,-dead_strip")
+         (l1 (sh/exec-cmd (cons cl (append sdk-flags (append (list "-Os" "-Iext/ml_mobile" "-Iext/ml_mobile/include" "-Wl,-dead_strip")
                                   (append gdef (append (list "bench/ml_mobile/apple_footprint_gate.c" liba)
                                                                                   (append fw (list "-o" exe))))))) ""))
          (s1 (if (fx= (at l1 0) 0) (sh/exec-cmd (list st-bin "-x" exe) "") l1))
@@ -789,7 +789,7 @@
          (cm (if (fx= (at ca 0) 0)
                (sh/exec-cmd (cons cl (append sdk-flags
                                              (list "-Oz" "-ffp-contract=off" "-fno-fast-math" "-fno-objc-arc"
-                                                   "-fobjc-abi-version=2" "-Iext/ml_mobile"
+                                                   "-fobjc-abi-version=2" "-Iext/ml_mobile" "-Iext/ml_mobile/include"
                                   "-Wall" "-Wextra" "-Werror" "-c" "ext/ml_mobile/ampk_metal.m" "-o" mtl-obj))) "")
                ca))
          (lib-t (cat dir (cat "/libampk_text_" (cat tag ".a"))))
@@ -835,7 +835,7 @@
                     (_ (write-file psrc
                         (cat "#include \"ampk.h\"\nint main(void){ampk_model *m=0;ampk_err"
                              " e={0,0};return ampk_open_path(\"x\",0,&m,&e);}\n")))
-                    (lp (sh/exec-cmd (cons cl (append sdk-flags (list "-Os" "-Iext/ml_mobile" "-Wl,-dead_strip"
+                    (lp (sh/exec-cmd (cons cl (append sdk-flags (list "-Os" "-Iext/ml_mobile" "-Iext/ml_mobile/include" "-Wl,-dead_strip"
                                   psrc lib-f "-framework" "Foundation" "-framework" "Metal" "-o" pbin))) ""))
                     (nm (sh/sys-which "nm"))
                     (nr (if (and (fx= (at lp 0) 0) (not (null nm))) (sh/exec-cmd (list nm pbin) "") (vec 1 "" ""))))

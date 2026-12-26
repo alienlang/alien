@@ -77,14 +77,27 @@
       ((and (equal (car (car as)) cnd) (equal (car (cdr (car as))) name)) (s/split-ws (car (cdr (cdr (car as))))))
       (t (mk-find (cdr as) cnd name))))
 
-  ;; The production flags from Makefile's MLM_CFLAGS (including -O2) plus the ext/ml_mobile include path.
-  (def prod-flags () -> (list str) !fs-ro
-    (append (mk-flags "" "MLM_CFLAGS") (list "-Iext/ml_mobile")))
+  ;; Include flags for ext/ml_mobile plus any header subfolder listed in tools/ml/ml_mobile_header_dirs.txt.
+  (def- mlm-inc-dirs-loop ((xs (list str)) (acc (list str))) -> (list str) !fs-ro
+    (if (null xs) (reverse acc)
+      (let ((d (s/trim (car xs))))
+        (if (and (fx> (len d) 0) (not (s/starts-with d "#")) (sh/dir-p (cat "ext/ml_mobile/" d)))
+          (mlm-inc-dirs-loop (cdr xs) (cons (cat "-Iext/ml_mobile/" d) acc))
+          (mlm-inc-dirs-loop (cdr xs) acc)))))
+  (def- mlm-inc-flags () -> (list str) !fs-ro
+    (cons "-Iext/ml_mobile"
+          (if (sh/file-p "tools/ml/ml_mobile_header_dirs.txt")
+            (mlm-inc-dirs-loop (s/split-lines (read-file "tools/ml/ml_mobile_header_dirs.txt")) nil)
+            nil)))
 
-  ;; The warning and floating-point flags from Makefile's MLM_CFLAGS without any -O* level, plus -Iext/ml_mobile,
+  ;; The production flags from Makefile's MLM_CFLAGS (including -O2) plus the ext/ml_mobile include paths.
+  (def prod-flags () -> (list str) !fs-ro
+    (append (mk-flags "" "MLM_CFLAGS") (mlm-inc-flags)))
+
+  ;; The warning and floating-point flags from Makefile's MLM_CFLAGS without any -O* level, plus ext/ml_mobile includes,
   ;; for suites that pass an explicit optimization level per build.
   (def base-flags () -> (list str) !fs-ro
-    (append (drop-opt-flags (mk-flags "" "MLM_CFLAGS")) (list "-Iext/ml_mobile")))
+    (append (drop-opt-flags (mk-flags "" "MLM_CFLAGS")) (mlm-inc-flags)))
 
   ;; Drop -O* flags from a compiler flag list.
   (def- drop-opt-flags ((fs (list str))) -> (list str)

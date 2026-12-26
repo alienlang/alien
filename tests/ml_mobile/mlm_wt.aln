@@ -140,7 +140,7 @@
 
   ;; Compile all three adapters with warnings as errors. Only the first two need the SIMD link probe.
   (def- wrappers ((cc str) (flags (list str)) (prefix str)) -> (list str) (!io !exec)
-    (let* ((cmd (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-ffp-contract=off" "-c") flags))
+    (let* ((cmd (append (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-ffp-contract=off" "-Iext/ml_mobile" "-Iext/ml_mobile/include" "-c") flags))
            (tok (cat prefix "-tok.o")) (wh (cat prefix "-whisper.o")))
       (checked (append cmd (list "ext/ml_mobile/ampk_run.c" "-o" (cat prefix "-run.o"))))
       (checked (append cmd (list "ext/ml_mobile/ampk_tok.c" "-o" tok)))
@@ -284,7 +284,7 @@
           (write-file src (cat "#include \"ampk.h\"\nint tok_emit(int x) { return x + 1; }\n"
                                "int main(void) { return tok_emit(41)!=42 || "
                                "ampk_token_bytes(NULL,0,NULL,NULL)!=AMPK_ERR_ARG; }\n"))
-          (checked (list cc "-std=c11" "-Iext/ml_mobile" src lib "-o" exe))
+          (checked (list cc "-std=c11" "-Iext/ml_mobile" "-Iext/ml_mobile/include" src lib "-o" exe))
           (checked (list exe))
           (if (and (pairp lines) (archive-lines lines (archive-sym-prefix os))
                    (check-names nm (cat dir "/xxh64_native.o") "xxh64" apple)
@@ -420,7 +420,7 @@
   ;; Compare every framed result, including masks and partial writes on failures, in Alien.
   (def- replay ((cc str) (ld str) (node str) (dir str) (mode str) (flags (list str))
                 (shared (list str)) (leaves (list str)) (ps (list wc/Probe))) -> i64 (!io !exec !fs-ro)
-    (let* ((cmd (append (list cc "-std=c11" "-Iext/ml_mobile" "-ffp-contract=off" "-ffunction-sections") flags))
+    (let* ((cmd (append (list cc "-std=c11" "-Iext/ml_mobile" "-Iext/ml_mobile/include" "-ffp-contract=off" "-ffunction-sections") flags))
            (a (arm cmd ld node dir mode t shared leaves)) (b (arm cmd ld node dir mode nil shared leaves))
            (n (wc/compare-replies ps a b 0 0)))
       (if (fx= n (len ps)) (pass (cat "Whisper + tokenizer " mode " DIFF_OK frames=" (str n)))

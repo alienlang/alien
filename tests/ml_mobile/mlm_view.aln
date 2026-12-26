@@ -71,7 +71,7 @@
   (def- caller ((cc str) (triple str) (obj str) (unit str)) -> str !exec
     (let ((out (cat obj "." unit ".o")))
       (checked (list cc (cat "--target=" triple) "-std=c11" "-ffreestanding" "-fPIC" "-O2"
-                     "-Wall" "-Wextra" "-Werror" "-c" (cat "ext/ml_mobile/ampk_" unit ".c") "-o" out))
+                     "-Wall" "-Wextra" "-Werror" "-Iext/ml_mobile" "-Iext/ml_mobile/include" "-c" (cat "ext/ml_mobile/ampk_" unit ".c") "-o" out))
       out))
 
   ;; Check the linked ELF image; unrelated runtime imports are allowed.

@@ -1861,9 +1861,9 @@
             (cat "COLD_F=\"$(MLM_COLD_FLAGS)\"; echo 'int x;' | $(CC) -x c $$COLD_F -c - -o"
                  " /dev/null 2>/dev/null || COLD_F=-Os; for u in $(MLM_COLD_UNITS); do"
                  " $(CC) $(MLM_CFLAGS) $$COLD_F $(MLM_ISA) -DAMPK_SPEECH_STRONG=1"
-                 " -DAMPK_VISION_STRONG=1 -I$(MLM_DIR) -c $(MLM_DIR)/$$u.c"))
-        (dp-rule "$(CC) $(MLM_CFLAGS) $(MLM_ISA_DOTPROD) -I$(MLM_DIR) -c $(MLM_DIR)/ampk_tier_dotprod.c")
-        (i8-rule "$(CC) $(MLM_CFLAGS) $(MLM_ISA_I8MM) -I$(MLM_DIR) -c $(MLM_DIR)/ampk_tier_i8mm.c"))
+                 " -DAMPK_VISION_STRONG=1 $(MLM_INC_FLAGS) -c $(MLM_DIR)/$$u.c"))
+        (dp-rule "$(CC) $(MLM_CFLAGS) $(MLM_ISA_DOTPROD) $(MLM_INC_FLAGS) -c $(MLM_DIR)/ampk_tier_dotprod.c")
+        (i8-rule "$(CC) $(MLM_CFLAGS) $(MLM_ISA_I8MM) $(MLM_INC_FLAGS) -c $(MLM_DIR)/ampk_tier_i8mm.c"))
     (cond
       ((not (equal cold want))
        (print-err (cat "[FAIL] unit lists: MLM_COLD_UNITS is '" (cat (string-join cold " ") (cat "', want '" (cat
