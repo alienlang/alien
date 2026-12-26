@@ -1,23 +1,23 @@
 #!/usr/bin/env python3
 """
-Faithful step-by-step empirical logit-trace probe for AlienServe Wave 3 cold greedy speculative decoding.
-1. Runs all 9 cold greedy bench_spec_decode.py cases against live AlienServe `--spec-ngram-k 0` and `--spec-ngram-k 5`
+Faithful step-by-step logit-trace probe for AlienServe Wave 3 cold greedy speculative decoding.
+1. Runs 9 cold greedy bench_spec_decode.aln cases against live AlienServe `--spec-ngram-k 0` and `--spec-ngram-k 5`
    using `return_token_ids=true`.
-2. Replays EVERY step faithfully through production `libalien_serve_cuda.so`:
+2. Replays every step through production `libalien_serve_cuda.so`:
    - Target path: prompt prefill + step-by-step M=1 decode loop (`as_ffi_add_decode_row`)
    - Spec path: prompt prefill + step-by-step M=1 decode & exact port of `.aln` `propose-ngram-draft`
      + `as_ffi_spec_add_draft` verify steps
-3. Asserts the faithful step-by-step replay reproduces the live server emissions on ALL 9/9 cases
-   (6/9 exact matches + exact same 3 diverging steps and emitted token IDs), checks that 0 verify
-   rows ever emit a non-argmax token, and records the EXACT live target vs spec-verify logits at
+3. Asserts the replay reproduces the live server emissions on ALL 9/9 cases
+   (6/9 exact matches + the same 3 diverging steps and emitted token IDs), checks that 0 verify
+   rows ever emit a non-argmax token, and records the live target vs spec-verify logits at
    every diverging step into results/w3_spec_tiebreak_trace.json.
 """
 import ctypes
-import hashlib
 import json
 import os
 import signal
 import subprocess
+import time
 import urllib.request
 import numpy as np
 from transformers import AutoTokenizer
@@ -28,15 +28,26 @@ SO = f"{ROOT}/build/libalien_serve_cuda.so"
 MDIR = f"{ROOT}/models/Llama-3.1-8B-Instruct"
 OUT = f"{ROOT}/results/w3_spec_tiebreak_trace.json"
 
-from bench_spec_decode import PROMPTS, wait_ready
+HERE = os.path.dirname(__file__) or "."
+PROMPTS = json.loads(subprocess.check_output([f"{HERE}/../../../build/alien-run", f"{HERE}/bench_spec_decode_prompts.aln"]))
+
+
+def wait_ready(port, proc, timeout_s=180):
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            raise RuntimeError(f"Server exited early rc={proc.returncode}")
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/v1/models", timeout=2) as r:
+                if r.status == 200:
+                    return json.loads(r.read().decode())["data"][0]["id"]
+        except Exception:
+            time.sleep(0.25)
+    raise TimeoutError("Server did not become ready")
 
 
 def sha256(path):
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for ch in iter(lambda: f.read(1 << 20), b""):
-            h.update(ch)
-    return h.hexdigest()
+    return subprocess.check_output(["sha256sum", path], text=True).split()[0]
 
 
 def mix59(x):
@@ -136,36 +147,19 @@ def collect_server_runs(spec_k, port):
 
 def load_cuda_lib():
     lib = ctypes.CDLL(SO)
-    lib.as_ffi_create.argtypes = [ctypes.c_char_p, ctypes.c_int64, ctypes.c_int64, ctypes.c_int64]
-    lib.as_ffi_create.restype = ctypes.c_int64
-    lib.as_ffi_destroy.argtypes = [ctypes.c_int64]
-    lib.as_ffi_destroy.restype = None
-    lib.as_ffi_get_info.argtypes = [ctypes.c_int64, ctypes.c_int64]
-    lib.as_ffi_get_info.restype = ctypes.c_int64
-    lib.as_ffi_reset_step.argtypes = [ctypes.c_int64, ctypes.c_int64, ctypes.c_int64]
-    lib.as_ffi_reset_step.restype = None
-    lib.as_ffi_add_block_delta.argtypes = [ctypes.c_int64] * 5
-    lib.as_ffi_add_block_delta.restype = ctypes.c_int64
-    lib.as_ffi_add_token.argtypes = [ctypes.c_int64] * 6
-    lib.as_ffi_add_token.restype = ctypes.c_int64
-    lib.as_ffi_add_decode_row.argtypes = [ctypes.c_int64] * 4
-    lib.as_ffi_add_decode_row.restype = ctypes.c_int64
-    lib.as_ffi_add_prefill_seq.argtypes = [ctypes.c_int64] * 6
-    lib.as_ffi_add_prefill_seq.restype = ctypes.c_int64
-    lib.as_ffi_add_logits_row.argtypes = [ctypes.c_int64] * 8
-    lib.as_ffi_add_logits_row.restype = ctypes.c_int64
-    lib.as_ffi_spec_add_draft.argtypes = [ctypes.c_int64] * 4
-    lib.as_ffi_spec_add_draft.restype = ctypes.c_int64
-    lib.as_ffi_launch.argtypes = [ctypes.c_int64, ctypes.c_int64]
-    lib.as_ffi_launch.restype = ctypes.c_int64
-    lib.as_ffi_wait.argtypes = [ctypes.c_int64, ctypes.c_int64]
-    lib.as_ffi_wait.restype = ctypes.c_int64
-    lib.as_ffi_get_sampled.argtypes = [ctypes.c_int64, ctypes.c_int64, ctypes.c_int64]
-    lib.as_ffi_get_sampled.restype = ctypes.c_int64
-    lib.as_ffi_spec_get_accepted_cnt.argtypes = [ctypes.c_int64, ctypes.c_int64]
-    lib.as_ffi_spec_get_accepted_cnt.restype = ctypes.c_int64
-    lib.as_ffi_spec_get_accepted_tok.argtypes = [ctypes.c_int64, ctypes.c_int64, ctypes.c_int64]
-    lib.as_ffi_spec_get_accepted_tok.restype = ctypes.c_int64
+    i64 = ctypes.c_int64
+    for name, n, rt in (
+        ("as_ffi_destroy", 1, None), ("as_ffi_get_info", 2, i64), ("as_ffi_reset_step", 3, None),
+        ("as_ffi_add_block_delta", 5, i64), ("as_ffi_add_token", 6, i64), ("as_ffi_add_decode_row", 4, i64),
+        ("as_ffi_add_prefill_seq", 6, i64), ("as_ffi_add_logits_row", 8, i64), ("as_ffi_spec_add_draft", 4, i64),
+        ("as_ffi_launch", 2, i64), ("as_ffi_wait", 2, i64), ("as_ffi_get_sampled", 3, i64),
+        ("as_ffi_spec_get_accepted_cnt", 2, i64), ("as_ffi_spec_get_accepted_tok", 3, i64),
+    ):
+        fn = getattr(lib, name)
+        fn.argtypes = [i64] * n
+        fn.restype = rt
+    lib.as_ffi_create.argtypes = [ctypes.c_char_p, i64, i64, i64]
+    lib.as_ffi_create.restype = i64
     lib.as_engine_copy_logits_fp32.argtypes = [ctypes.c_void_p, ctypes.c_int32, ctypes.POINTER(ctypes.c_float), ctypes.c_int32]
     lib.as_engine_copy_logits_fp32.restype = ctypes.c_int32
     return lib
@@ -173,11 +167,11 @@ def load_cuda_lib():
 
 def replay_faithful(lib, h, V, prompt_ids, eos_ids, spec_k, max_tokens=128, capture_gen_idx=None, seq_slot=0, base_blk=0):
     """
-    Faithful step-by-step replay matching src/alien_serve.aln:
+    Step-by-step replay matching src/alien_serve.aln:
     - Prefills `prompt_ids` once
     - Runs M=1 decode steps (`spec_k == 0`) OR exact `.aln` n-gram drafter + `as_ffi_spec_add_draft` verify (`spec_k > 0`)
     - Checks every verify row's emitted token equals exact argmax of its logit row
-    - Captures the exact FP32-promoted BF16 logit vector at `capture_gen_idx` (if requested)
+    - Captures the FP32-promoted BF16 logit vector at `capture_gen_idx` (if requested)
     """
     plen = len(prompt_ids)
     max_blks = (plen + max_tokens + 16 + 15) // 16
@@ -418,9 +412,10 @@ def main():
         "total_non_argmax_verify_rows": total_non_argmax,
         "cases": cases_out,
     }
+    text = json.dumps(res, indent=2)
     with open(OUT, "w") as f:
-        json.dump(res, f, indent=2)
-    print(json.dumps(res, indent=2))
+        f.write(text)
+    print(text)
 
 
 if __name__ == "__main__":

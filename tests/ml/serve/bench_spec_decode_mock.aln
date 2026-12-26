@@ -1,0 +1,99 @@
+;;; tests/ml/serve/bench_spec_decode_mock.aln -- Mock of an OpenAI-compatible server for bench_spec_decode_test.aln, on
+;;; loopback TCP sockets. Its answers and durations depend only on the prompt. Usage, after a build with --acr:
+;;;   bench_spec_decode_mock PORT DIR [MODE...]   (without arguments it prints a free port and exits)
+;;; It appends every request to DIR/requests. The file DIR/models or DIR/completion, if it exists, is sent as it is instead
+;;; of the response to GET, or to POST except for the warmup. Modes:
+;;;   loading    refuse connections for 300 ms, then answer twice with status 503 (the body has no length)
+;;;   exit       exit with status 7 at once               exit-post  exit with status 9 at the first POST
+;;;   wrong      change the last byte of one answer       chunked    use the chunked coding, one byte per write
+;;;   stubborn   ignore SIGTERM                           chatty     first write 1 MiB to standard output
+;;;   stray      start "sleep 300.PORT" in another session and with an empty environment
+(import acr_net :as net)
+(import sjson :as j)
+(import bench_spec_decode_core_checks :as checks)
+
+(type StrList (list str))
+
+;; Port, directory and modes.
+(struct Mock (port i64) (dir str) (modes StrList))
+
+;; True in a mode.
+(def- mode-p ((m Mock) (mode str)) -> bool
+  (not (null (member mode (mock-modes m)))))
+
+;; Sleep.
+(def- nap ((ms i64)) -> bool !actors
+  (progn (recv-timeout ms) t))
+
+;; Read a request up to the end of its body.
+(def- read-request ((fd i64) (text str)) -> str !io
+  (let* ((end (string-find text "\r\n\r\n" 0)) (at-size (string-find text "Content-Length: " 0))
+         (size (if (or (fx< end 0) (fx< at-size 0)) 0 (string-to-number (sub text (fx+ at-size 16) (string-find text "\r" at-size))))))
+    (if (and (fx>= end 0) (>= (len text) (+ (+ end 4) size)))
+      text
+      (let ((data (net/acr-tcp-read-opt fd 65536 5000)))
+        (if (or (null data) (equal data "")) text (read-request fd (cat text data)))))))
+
+;; Response with a JSON body.
+(def- response ((m Mock) (body str)) -> str
+  (cat "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+       (if (mode-p m "chunked")
+         (cat "Transfer-Encoding: chunked\r\n\r\n" (checks/chunked body 7))
+         (cat "Content-Length: " (str (len body)) "\r\n\r\n" body))))
+
+;; Send a text in one write, or with one write per byte.
+(def- send-text ((fd i64) (text str) (i i64) (step i64)) -> bool !io
+  (if (fx>= i (len text)) t
+    (progn (net/acr-tcp-write-opt fd (sub text i (if (fx< (fx+ i step) (len text)) (fx+ i step) (len text))) 5000)
+           (send-text fd text (fx+ i step) step))))
+
+;; Response to a completion request, after the time that belongs to its case.
+(def- completion ((m Mock) (request str)) -> str (!fs-ro !actors)
+  (let* ((body (sub request (fx+ (string-find request "\r\n\r\n" 0) 4) (len request)))
+         ((prompt str) (j/jget-str (cdr (j/decode body)) "prompt" ""))
+         (raw (cat (mock-dir m) "/completion")) (case-no (checks/case-of prompt))
+         (answer (checks/answer prompt)))
+    (nap (checks/duration case-no))
+    (if (and (fx> case-no 0) (not (null (sys-stat raw))))
+      (read-file raw)
+      (response m (checks/completion-json
+                    (if (and (mode-p m "wrong") (fx= case-no 2) (fx>= (string-find prompt "Document" 0) 0))
+                      (checks/spoil answer) answer)
+                    (checks/tokens case-no))))))
+
+;; Response to a request. n counts the requests.
+(def- reply ((m Mock) (request str) (n i64)) -> str (!fs-ro !actors)
+  (let ((raw (cat (mock-dir m) "/models")))
+    (cond ((and (mode-p m "loading") (fx< n 2)) "HTTP/1.0 503 Loading\r\n\r\nloading")
+          ((string-eq-at request 0 "POST /v1/completions ") (completion m request))
+          ((not (string-eq-at request 0 "GET /v1/models ")) "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+          ((not (null (sys-stat raw))) (read-file raw))
+          (t (response m (checks/models-json))))))
+
+;; Serve one connection after the other.
+(def- serve ((m Mock) (listener i64) (n i64)) -> i64 (!io !fs !actors)
+  (let* ((fd (or (net/acr-tcp-accept-opt listener -1) (error "accept failed"))) (request (read-request fd "")))
+    (append-file (cat (mock-dir m) "/requests") request)
+    (if (and (mode-p m "exit-post") (string-eq-at request 0 "POST")) 9
+      (progn (send-text fd (reply m request n) 0 (if (mode-p m "chunked") 1 1000000))
+             (net/acr-tcp-close fd)
+             (serve m listener (if (equal request "") n (fx+ n 1)))))))
+
+;; Listen, and act out the modes that concern the start.
+(def- start ((m Mock)) -> i64 (!io !fs !exec !actors)
+  (if (mode-p m "exit") 7
+    (progn
+      (if (mode-p m "stubborn") (net/acr-signal-arm))
+      (if (mode-p m "stray") (proc-spawn (list "env" "-i" "setsid" "sleep" (cat "300." (str (mock-port m))))))
+      (if (mode-p m "chatty") (write-stdout (checks/fill "noise\n" 1048576)))
+      (if (mode-p m "loading") (nap 300))
+      (let ((listener (car (or (net/acr-tcp-listen-opt (mock-port m)) (error "cannot listen")))))
+        (write-stdout "listening\n")
+        (serve m listener 0)))))
+
+;; Entry.
+(def xa-cli-main () -> i64 (!io !fs !exec !actors)
+  (let ((args (cdr (sys-argv))))
+    (if (null args)
+      (progn (print (cdr (or (net/acr-tcp-listen-opt 0) (error "cannot listen")))) 0)
+      (start (make-mock (int (string-to-number (car args))) (cadr args) (cddr args))))))

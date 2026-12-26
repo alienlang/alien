@@ -166,13 +166,25 @@ Llama-3.1-8B-Instruct BF16:
 - `P8K_c16`: AlienServe `825.6 tok/s` (`96.6%` KV cache hit, TTFT p50 `475.8 ms`, p99 `912.7 ms`) vs vLLM `732.2` (TTFT p50 `497.5 ms`), SGLang `662.4` (TTFT p50 `869.7 ms`) (`+12.8%`)
 - `MultiTurn_4t_c16`: AlienServe `1,064.4 tok/s` (`94.1%` KV cache hit, TTFT p50 `196.5 ms`, turn2+ p50 `195.0 ms`) vs vLLM `1,065.8` (TTFT p50 `138.2 ms`), SGLang `958.1` (TTFT p50 `238.8 ms`) (`-0.1%` throughput within the 1% reporting band; MultiTurn TTFT p50 vs vLLM `138.2 ms` is Active WIP)
 
-## Pillar 4: In-Graph Lossless Speculative Decoding (`bench/ml/serve/bench_spec_decode.py`)
+## Pillar 4: In-Graph Lossless Speculative Decoding (`bench/ml/serve/bench_spec_decode.aln`)
 
 Llama-3.1-8B-Instruct BF16 (`--spec-ngram-k 5`):
 
 - `code_edit`: AlienServe target `93.8 tok/s` -> spec `K=5` `224.7 tok/s` (`2.40x` speedup, `2/3` exact cold case matches) vs vLLM `151.9`, SGLang `235.6` (`-4.6%` vs SGLang, Active WIP)
 - `rag_extract`: AlienServe target `94.7 tok/s` -> spec `K=5` `440.8 tok/s` (`4.65x` speedup, `3/3` exact cold case matches) vs vLLM `413.0`, SGLang `339.0` (`+6.7%`)
 - `summary`: AlienServe target `95.5 tok/s` -> spec `K=5` `224.4 tok/s` (`2.35x` speedup, `1/3` exact cold case matches) vs vLLM `132.0`, SGLang `143.0` (`+56.9%`)
+
+[`bench/ml/serve/bench_spec_decode.aln`](../bench/ml/serve/bench_spec_decode.aln) launches one server, measures three cold
+cases of each workload, stops the server and writes a JSON report. Run the target first, then pass its report to compare
+every completion byte for byte. The exit status is `1` if any case differs, and the report is still written:
+
+```bash
+run="build/alien-run --lib-dir lib --lib-dir bench/ml/serve bench/ml/serve/bench_spec_decode.aln"
+$run --engine target --port 18141 --out target.json --launch-cmd "$SERVER --port 18141 --spec-ngram-k 0"
+$run --engine spec --port 18142 --out spec.json --ref-json target.json --launch-cmd "$SERVER --port 18142 --spec-ngram-k 5"
+```
+
+`--launch-cmd` takes quotes, backslashes and leading `NAME=value` words, but runs no shell. The runner needs Linux.
 
 Empirical replay proof of cold-greedy BF16 tie-breaks
 ([`bench/ml/serve/probe_spec_tiebreak.py`](../bench/ml/serve/probe_spec_tiebreak.py)): Across all 9 unique

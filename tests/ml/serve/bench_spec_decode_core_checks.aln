@@ -1,0 +1,706 @@
+;;; tests/ml/serve/bench_spec_decode_core_checks.aln -- Pure checks of bench_spec_decode_core.aln (compiles with --caps
+;;; none), and the answers of bench_spec_decode_mock.aln. The two frozen digests and the progress lines come from the
+;;; Python program that the Alien one replaced.
+
+(module bench_spec_decode_core_checks
+  (import bench_spec_decode_core :as core)
+  (import sjson :as j)
+  (import crypto :as crypto)
+  (import result :as res)
+  (export checks fill chunked case-of answer duration tokens completion-json models-json prompts bodies report-of mock-rows spoil)
+
+  (type StrList (list str))
+
+  ;; Raise with a label at the first failed check.
+  (def- require ((ok bool) (label str)) -> bool
+    (if ok t (error (cat "bench_spec_decode_core: " label))))
+
+  ;; Raise unless two texts are equal, and show both.
+  (def- same ((got str) (want str) (label str)) -> bool
+    (require (equal got want) (cat label ": got " got ", expected " want)))
+
+  ;; ---- Mock server ----
+
+  ;; First n bytes of a text that is repeated without end.
+  (def fill ((text str) (n i64)) -> str
+    (if (fx>= (len text) n) (sub text 0 n) (fill (cat text text) n)))
+
+  ;; Lowercase hex number.
+  (def- hex ((n i64)) -> str
+    (let ((d (fxand n 15))) (cat (if (fx< n 16) "" (hex (fxshr n 4))) (sub "0123456789abcdef" d (fx+ d 1)))))
+
+  ;; Text in the chunked coding with chunks of n bytes. Every size has an extension.
+  (def chunked ((text str) (n i64)) -> str
+    (if (equal text "") "0\r\n\r\n"
+      (let ((k (if (fx< (len text) n) (len text) n)))
+        (cat (hex k) " ; name=\"value\"\r\n" (sub text 0 k) "\r\n" (chunked (sub text k (len text)) n)))))
+
+  ;; Number of a case from its prompt, or 0 for the warmup.
+  (def case-of ((prompt str)) -> i64
+    (if (string-eq-at prompt 0 "[Case #") (fx- (byte prompt 7) 48) 0))
+
+  ;; Characters of 2, 3 and 4 bytes in UTF-8.
+  (def- wide () -> str
+    (string-join (list (bytes-byte 195) (bytes-byte 169) (bytes-byte 226) (bytes-byte 130) (bytes-byte 172)
+                       (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128)) ""))
+
+  ;; Answer of the mock server to a prompt.
+  (def answer ((prompt str)) -> str
+    (cat "\"" (crypto/hex-encode (sha256 prompt)) "\"\n\t\\" (bytes-byte 127) (wide) "."))
+
+  ;; Milliseconds that the mock server takes. Tests compare reports order-independently across the 3 mock cases so CPU
+  ;; contention cannot flake on median ordering.
+  (def duration ((case-no i64)) -> i64
+    (case case-no (1 10) (2 20) (else 0)))
+
+  ;; Number of tokens in the answer of the mock server.
+  (def tokens ((case-no i64)) -> i64
+    (fx+ 40 case-no))
+
+  ;; Body of a completion response.
+  (def completion-json ((text str) (n i64)) -> str
+    (cat "{\"id\":\"c\",\"choices\":[{\"index\":0,\"text\":" (j/encode text) ",\"finish_reason\":null}],\"usage\":{\"completion_tokens\":" (str n) "}}"))
+
+  ;; Body of the list of models.
+  (def models-json () -> str
+    "{\"object\":\"list\",\"data\":[{\"id\":\"mock/model\",\"created\":1798215880000000000}]}")
+
+  ;; ---- Prompts and requests ----
+
+  ;; Lowercase hex digest of a text.
+  (def- digest ((text str)) -> str
+    (crypto/hex-encode (sha256 text)))
+
+  ;; Prompts of all cases, in order.
+  (def prompts () -> StrList
+    (prompts-from (core/workloads) 0 nil))
+
+  ;; The same from case i of the first workload on.
+  (def- prompts-from ((ws (list core/Workload)) (i i64) (acc StrList)) -> StrList
+    (cond ((null ws) (reverse acc))
+          ((fx= i (core/case-count)) (prompts-from (cdr ws) 0 acc))
+          (t (prompts-from ws (fx+ i 1) (cons (core/case-prompt (core/workload-prompt (car ws)) i) acc)))))
+
+  ;; Completion requests that one run must send for the model of the mock server.
+  (def bodies () -> StrList
+    (cons (core/completion-body "mock/model" (core/warmup-prompt) 16) (case-bodies (prompts) nil)))
+
+  ;; Requests of the measured cases.
+  (def- case-bodies ((ps StrList) (acc StrList)) -> StrList
+    (if (null ps) (reverse acc) (case-bodies (cdr ps) (cons (core/completion-body "mock/model" (car ps) 128) acc))))
+
+  ;; The digest is that of the bodies that the replaced Python program sent.
+  (def- request-checks () -> bool
+    (progn
+      (same (digest (string-join (bodies) "\n")) "bee4e1ef1c6507fb96bce9a7cc8fbb089fbb1aeb562bc97c6d38a9bd0e6b38dc" "request bodies")
+      (same (core/get-request 80 "/v1/models")
+            "GET /v1/models HTTP/1.1\r\nHost: 127.0.0.1:80\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n" "GET request")
+      (same (core/post-request 65535 "/p" "{}")
+            (cat "POST /p HTTP/1.1\r\nHost: 127.0.0.1:65535\r\nAccept-Encoding: identity\r\nConnection: close\r\n"
+                 "Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{}") "POST request")))
+
+  ;; ---- Command line ----
+
+  ;; Outcome of a command line as text.
+  (def- outcome ((args StrList)) -> str
+    (match (core/parse-args args)
+      ((core/Help) "help")
+      ((core/Bad msg) msg)
+      ((core/Run a)
+       (string-join (list (core/args-engine a) (str (core/args-port a)) (core/args-command a) (core/args-binary a)
+                          (core/args-out a) (core/args-ref a)) "|"))))
+
+  ;; Check pairs of a command line and its outcome.
+  (def- check-args ((cases (list (pair StrList str)))) -> bool
+    (or (null cases)
+        (let ((c (car cases)))
+          (same (outcome (car c)) (cdr c) (cat "arguments " (string-join (car c) " ")))
+          (check-args (cdr cases)))))
+
+  ;; A complete command line with more arguments.
+  (def- complete ((more StrList)) -> StrList
+    (append (list "--engine" "e" "--port" "80" "--launch-cmd" "c" "--out" "o") more))
+
+  ;; Complete, incomplete, unknown, repeated, shortened and malformed options.
+  (def- args-checks () -> bool
+    (let ((port (lambda ((value str)) -> (pair StrList str)
+                  (cons (list "--engine" "e" "--launch-cmd" "c" "--out" "o" (cat "--port=" value))
+                        (cat "argument --port: invalid port number: '" value "'")))))
+      (check-args
+        (list (cons (complete nil) "e|80|c||o|")
+              (cons (complete (list "--binary-path" "b" "--ref-json=r=s")) "e|80|c|b|o|r=s")
+              (cons (list "--e=-x" "--p" "065535" "--l" "a 'b c'" "--o=-" "--b=" "--r" "") "-x|65535|a 'b c'||-|")
+              (cons (list "--engine" "" "--port" "1" "--launch-cmd" "c" "--out" "-") "|1|c||-|")
+              (cons (list "--help") "help")
+              (cons (complete (list "-h")) "help")
+              (cons (list "--port" "x" "--help") "help")
+              (cons nil "the following arguments are required: --engine, --port, --launch-cmd, --out")
+              (cons (list "--port" "1" "--engine" "e" "x") "the following arguments are required: --launch-cmd, --out")
+              (cons (complete (list "x" "--bogus=1")) "unrecognized arguments: x --bogus=1")
+              (cons (complete (list "--" "--help")) "unrecognized arguments: -- --help")
+              (cons (list "--help" "--ports" "1") "unrecognized arguments: --ports 1")
+              (cons (list "--help" "--internal-guard") "unrecognized arguments: --internal-guard")
+              (cons (list "--=x" "-e" "--help") "unrecognized arguments: --=x -e")
+              (cons (list "--help=x") "argument -h/--help: ignored explicit argument 'x'")
+              (cons (list "-h" "--help") "argument -h/--help: given more than once")
+              (cons (complete (list "--port" "80")) "argument --port: given more than once")
+              (cons (complete (list "--e=")) "argument --engine: given more than once")
+              (cons (list "--out") "argument --out: expected one argument")
+              (cons (list "--ref-json" "--help") "argument --ref-json: expected one argument")
+              (cons (list "--port" "-1") "argument --port: expected one argument")
+              (port "") (port "0") (port "-1") (port "+1") (port " 1") (port "1.0") (port "0x50") (port "65536")
+              (port "18446744073709551617") (port (fill "9" 400))
+              (cons (list "--engine" "e" "--port" "1" "--launch-cmd" "c" "--out" "") "argument --out: must not be empty")
+              (cons (list (cat "--engine=" (bytes-byte 255)) "--port" "1" "--launch-cmd" "c" "--out" "o") "argument --engine: not valid UTF-8")
+              (cons (list "--engine" "e" "--port" "1" "--launch-cmd" (cat "c" (bytes-byte 195)) "--out" "o") "argument --launch-cmd: not valid UTF-8")
+              (cons (list "--engine" "e" "--port" "1" "--launch-cmd" "a | b" "--out" "o")
+                    "argument --launch-cmd: shell syntax \"|\" at byte 2 is not supported: quote it, or launch a script")
+              (cons (list "--engine" "e" "--port" "1" "--launch-cmd" "MD=~/models ./s" "--out" "o")
+                    "argument --launch-cmd: shell syntax \"~\" at byte 3 is not supported: quote it, or launch a script")
+              (cons (list "--engine" "e" "--port" "1" "--launch-cmd" "PATH=~/bin:/usr/bin s" "--out" "o")
+                    "argument --launch-cmd: shell syntax \"~\" at byte 5 is not supported: quote it, or launch a script")))))
+
+  ;; Words of a launch command as text, with "/" behind the assignments.
+  (def- words ((command str)) -> str
+    (match (core/split-command command)
+      ((res/Err e) e)
+      ((res/Ok l) (cat (string-join (core/launch-env l) ",") "/" (string-join (core/launch-argv l) ",")))))
+
+  ;; Check pairs of a launch command and its words.
+  (def- check-words ((cases (list (pair str str)))) -> bool
+    (or (null cases) (progn (same (words (car (car cases))) (cdr (car cases)) (cat "command " (car (car cases)))) (check-words (cdr cases)))))
+
+  ;; Each byte that a shell would interpret is an error outside of quotes.
+  (def- check-shell-bytes ((bytes str) (i i64)) -> bool
+    (or (fx= i (len bytes))
+        (let ((b (sub bytes i (fx+ i 1))))
+          (same (words (cat "a b" b)) (cat "shell syntax " (j/encode b) " at byte 3 is not supported: quote it, or launch a script") "shell byte")
+          (same (words (cat "a 'b" b "'")) (cat "/a,b" b) "single quotes")
+          (same (words (cat "a b\\" b)) (cat "/a,b" (if (equal b "\n") "" b)) "backslash")
+          (check-shell-bytes bytes (fx+ i 1)))))
+
+  ;; Quotes, backslashes, line continuations and assignments.
+  (def- command-checks () -> bool
+    (progn
+      (check-shell-bytes "\n$`|&;<>()*?[" 0)
+      (check-words
+        (list (cons " a\tb  c " "/a,b,c")
+              (cons "'a b'\"c d\"e\\ f" "/a bc de f")
+              (cons "a '' \"\"" "/a,,")
+              (cons "a 'b\"\\$' \"c'\\$\\`\\\"\\\\\\x\"" "/a,b\"\\$,c'$`\"\\\\x")
+              (cons "a \\\n b\\\nc \"d\\\ne\"" "/a,bc,de")
+              (cons "A=1 _b2='x y' ./s C=3" "A=1,_b2=x y/./s,C=3")
+              (cons "2A=1 =b a=1" "/2A=1,=b,a=1")
+              (cons "a b~ c#d {e} ! %f ]" "/a,b~,c#d,{e},!,%f,]")
+              (cons "a ~b" "shell syntax \"~\" at byte 2 is not supported: quote it, or launch a script")
+              (cons "MD=~/models ./s" "shell syntax \"~\" at byte 3 is not supported: quote it, or launch a script")
+              (cons "PATH=~/bin:/usr/bin s" "shell syntax \"~\" at byte 5 is not supported: quote it, or launch a script")
+              (cons "PATH=/usr/bin:~/bin s" "shell syntax \"~\" at byte 14 is not supported: quote it, or launch a script")
+              (cons "A=1:2:~ ./s" "shell syntax \"~\" at byte 6 is not supported: quote it, or launch a script")
+              (cons "A=\\\n~ ./s" "shell syntax \"~\" at byte 4 is not supported: quote it, or launch a script")
+              (cons "MD='~/models' ./s" "MD=~/models/./s")
+              (cons "MD=\"~/models\" ./s" "MD=~/models/./s")
+              (cons "MD=\\~/models ./s" "MD=~/models/./s")
+              (cons "PATH=/usr/bin:'~/bin' s" "PATH=/usr/bin:~/bin/s")
+              (cons "A=foo~bar ./s" "A=foo~bar/./s")
+              (cons "'A'=1 ./s" "/A=1,./s")
+              (cons "#a" "shell syntax \"#\" at byte 0 is not supported: quote it, or launch a script")
+              (cons "a \"$b\"" "shell syntax \"$\" at byte 3 is not supported: quote it, or launch a script")
+              (cons "a \"`b\"" "shell syntax \"`\" at byte 3 is not supported: quote it, or launch a script")
+              (cons "a 'b" "unclosed quote")
+              (cons "a \"b\\\"" "unclosed quote")
+              (cons "a \\" "nothing follows the last backslash")
+              (cons "" "no command")
+              (cons " A=1 " "no command")))
+      (same (or (core/launch-env-value (list "PATH=/a" "X=1" "PATH=/b") "PATH=" nil) "<nil>") "/b" "last PATH override")
+      (same (or (core/launch-env-value (list "PATH=") "PATH=" nil) "<nil>") "" "empty PATH override")
+      (require (null (core/launch-env-value (list "X=1" "MYPATH=/a") "PATH=" nil)) "absent PATH override")
+      (require (fx>= (string-find (core/help-text) "regular file (not a symbolic link)" 0) 0) "help documents binary-path")))
+
+  ;; ---- Responses ----
+
+  ;; Outcome of a response as text.
+  (def- step-text ((s core/Step)) -> str
+    (match s
+      ((core/More _r) "more")
+      ((core/Done r) (cat (str (core/reply-status r)) " " (core/reply-body r)))
+      ((core/Fail e) e)))
+
+  ;; Outcome of a response that arrives in pieces of n bytes, from byte i on, before the connection ends.
+  (def- receive ((r core/Reader) (text str) (i i64) (n i64)) -> str
+    (if (fx>= i (len text))
+      (step-text (core/finish r))
+      (match (core/feed r (sub text i (if (fx< (fx+ i n) (len text)) (fx+ i n) (len text))))
+        ((core/More next) (receive next text (fx+ i n) n))
+        ((core/Done d) (step-text (core/Done d)))
+        ((core/Fail e) e))))
+
+  ;; Check pairs of a response and its outcome. How the response is cut must not matter.
+  (def- check-responses ((cases (list (pair str str)))) -> bool
+    (or (null cases)
+        (let* ((c (car cases))
+               (check (lambda ((n i64)) -> bool (same (receive (core/reader-new) (car c) 0 n) (cdr c) (cat "response " (j/encode (sub (car c) 0 (if (fx< (len (car c)) 90) (len (car c)) 90))))))))
+          (check 1) (check 2) (check 3) (check 7) (check 100000)
+          (check-responses (cdr cases)))))
+
+  ;; Response with header lines and a body.
+  (def- ok-with ((headers str) (body str)) -> str
+    (cat "HTTP/1.1 200 OK\r\n" headers "\r\n" body))
+
+  ;; Response in the chunked coding.
+  (def- chunks ((body str)) -> str
+    (ok-with "Transfer-Encoding: chunked\r\n" body))
+
+  ;; Framing by length, chunks and end of the connection, and malformed responses.
+  (def- response-checks () -> bool
+    (let ((field "http1_checked: malformed header/trailer field-name, whitespace before colon, or illegal field-value")
+          (length "http1_checked: invalid, overflowing, or forbidden (1xx/204) Content-Length header")
+          (start "http1_checked: malformed start-line (method, target, status code, or reason-phrase)")
+          (cut "connection closed inside a response") (size "malformed chunk size"))
+      (check-responses
+        (list (cons (ok-with "Content-Length: 3\r\n" "abc") "200 abc")
+              (cons (ok-with "content-length:\t 3 \t\r\nX: a\tb\r\n" "abcd") "200 abc")
+              (cons (ok-with "Content-Length: 0\r\n" "") "200 ")
+              (cons (ok-with "Content-Length: 4\r\n" "abc") cut)
+              (cons (ok-with "" "a\r\n\r\nb") "200 a\r\n\r\nb")
+              (cons "HTTP/1.0 200 OK\r\nServer: x\r\n\r\nab" "200 ab")
+              (cons (chunks "3\r\nabc\r\nA;x=\"y\"\r\n0123456789\r\n000\r\n\r\n") "200 abc0123456789")
+              (cons (chunks (chunked (fill "0123456789abcdef\r\n" 700) 33)) (cat "200 " (fill "0123456789abcdef\r\n" 700)))
+              (cons (chunks "0\r\n\r\n") "200 ")
+              (cons (chunks "3\r\nabc\r\n") cut)
+              (cons (chunks "3\r\nabc\r\n0\r\n") cut)
+              (cons (chunks "3\r\nabcd\r\n0\r\n\r\n") "chunk without its line end")
+              (cons (chunks "0\r\nX: y\r\n\r\n") "trailer fields are not supported")
+              (cons (chunks "\r\n") size) (cons (chunks "g\r\n") size) (cons (chunks "-1\r\n") size) (cons (chunks "3 \r\nabc\r\n") size)
+              (cons (chunks "3 x\r\nabc\r\n") size) (cons (chunks (cat "3;" (bytes-byte 0) "\r\nabc\r\n")) size)
+              (cons (chunks "10000000000000003\r\nabc\r\n") size) (cons (chunks (cat (fill "0" 300) "\r\n\r\n")) size)
+              (cons (chunks "1000001\r\n") "body is larger than 16 MiB")
+              (cons (ok-with "Content-Length: 16777217\r\n" "") length)
+              (cons (ok-with "Content-Length: 18446744073709551619\r\n" "abc") length)
+              (cons (ok-with "Content-Length: +3\r\n" "abc") length)
+              (cons (ok-with "Content-Length: 3\r\nContent-Length: 3\r\n" "abc") "http1_checked: duplicate Content-Length header")
+              (cons (ok-with "Content-Length: 3\r\nTransfer-Encoding: chunked\r\n" "0\r\n\r\n")
+                    "http1_checked: forbidden Content-Length and Transfer-Encoding combination (request smuggling)")
+              (cons (ok-with "Content-Length : 3\r\n" "abc") field)
+              (cons (ok-with (cat "X: a" (bytes-byte 0) "b\r\n") "abc") field)
+              (cons (ok-with (cat "X: a" (bytes-byte 1) "b\r\n") "abc") field)
+              (cons (ok-with (cat "X: a" (bytes-byte 127) "b\r\n") "abc") field)
+              (cons (ok-with "X: a\r\n b\r\n" "abc") "http1_checked: forbidden obs-fold header continuation")
+              (cons "HTTP/1.1 200 OK\nX: a\r\n\r\n" "http1_checked: invalid line ending (bare CR or bare LF; strict CRLF required)")
+              (cons "HTTP/2 200 OK\r\n\r\n" "http1_checked: unsupported or malformed HTTP version")
+              (cons "HTTP/1.1 2000 OK\r\n\r\n" start)
+              (cons "HTTP/1.1 503 Busy\r\nContent-Length: 4\r\n\r\nbusy" "503 ")
+              (cons "HTTP/1.1 204 No Content\r\n\r\n" "204 ")
+              (cons "" "connection closed without a response")
+              (cons "HTTP/1.1 200 OK\r\n" cut)
+              (cons (ok-with (cat "X: " (fill "a" 17000) "\r\n") "") "header section is larger than 16 KiB")))
+      ;; 16 MiB close-delimited and chunked body caps across multiple chunks (each chunk < 16 MiB so checking n
+      ;; instead of total fails immediately): exact 16 MiB succeeds, 16 MiB + 1 byte and 5 x 4 MiB = 20 MiB fail.
+      (let* ((block (fill "x" 65536))
+             (chunk4 (fill "a" 4194304))
+             (r0 (match (core/feed (core/reader-new) "HTTP/1.1 200 OK\r\n\r\n")
+                   ((core/More next) next)
+                   ((core/Done _d) (error "close-cap: unexpected done"))
+                   ((core/Fail e) (error (cat "close-cap: " e)))))
+             (r16 (feed-blocks r0 block 256))
+             (r4x4 (feed-blocks r0 chunk4 4))
+             (c0 (match (core/feed (core/reader-new) "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n")
+                   ((core/More next) next)
+                   ((core/Done _d) (error "chunked-cap: unexpected done"))
+                   ((core/Fail e) (error (cat "chunked-cap: " e)))))
+             (c16 (feed-blocks c0 (cat "400000\r\n" chunk4 "\r\n") 4)))
+        (match (core/finish r16)
+          ((core/Done rep) (require (fx= (len (core/reply-body rep)) 16777216) "close-delimited 16 MiB exact"))
+          ((core/More _m) (require nil "close-delimited 16 MiB incomplete"))
+          ((core/Fail e) (require nil (cat "close-delimited 16 MiB failed: " e))))
+        (same (step-text (core/feed r16 "z")) "body is larger than 16 MiB" "close-delimited over 16 MiB")
+        (match (core/finish r4x4)
+          ((core/Done rep) (require (fx= (len (core/reply-body rep)) 16777216) "close-delimited 4x4 MiB exact"))
+          ((core/More _m) (require nil "close-delimited 4x4 MiB incomplete"))
+          ((core/Fail e) (require nil (cat "close-delimited 4x4 MiB failed: " e))))
+        (same (step-text (core/feed r4x4 chunk4)) "body is larger than 16 MiB" "close-delimited 5x4 MiB over 16 MiB")
+        (match (core/feed c16 "0\r\n\r\n")
+          ((core/Done rep) (require (fx= (len (core/reply-body rep)) 16777216) "chunked 4x4 MiB exact"))
+          ((core/More _m) (require nil "chunked 4x4 MiB incomplete"))
+          ((core/Fail e) (require nil (cat "chunked 4x4 MiB failed: " e))))
+        (same (step-text (core/feed c16 "1\r\n")) "body is larger than 16 MiB" "chunked 16 MiB + 1 byte")
+        (same (step-text (core/feed c16 "400000\r\n")) "body is larger than 16 MiB" "chunked 5x4 MiB over 16 MiB"))))
+
+  ;; Feed n identical blocks to a close-delimited reader.
+  (def- feed-blocks ((r core/Reader) (block str) (n i64)) -> core/Reader
+    (if (fx<= n 0) r
+      (match (core/feed r block)
+        ((core/More next) (feed-blocks next block (fx- n 1)))
+        ((core/Done _d) (error "feed-blocks: unexpected done"))
+        ((core/Fail e) (error (cat "feed-blocks: " e))))))
+
+  ;; ---- JSON ----
+
+  ;; Name of a model, or an error.
+  (def- model-of ((body str)) -> str
+    (match (core/parse-models body) ((res/Ok id) (cat "ok " id)) ((res/Err e) e)))
+
+  ;; Completion as text, or an error.
+  (def- completion-of ((body str)) -> str
+    (match (core/parse-completion body) ((res/Ok c) (cat "ok " (str (core/completion-tokens c)) " " (core/completion-text c))) ((res/Err e) e)))
+
+  ;; Texts of a reference by workload, or an error.
+  (def- reference-of ((text str)) -> str
+    (match (core/parse-reference text)
+      ((res/Err e) e)
+      ((res/Ok ref) (string-join (append (get-or ref "code_edit" nil) (append (get-or ref "rag_extract" nil) (get-or ref "summary" nil))) ","))))
+
+  ;; Report with the given texts of the last workload.
+  (def- reference-with ((texts str)) -> str
+    (cat "{\"workloads\":{\"code_edit\":{\"texts\":[\"a\",\"b\",\"c\"]},\"summary\":{\"texts\":" texts "},\"rag_extract\":{\"tok_s\":1.5,\"texts\":[\"d\",\"\",\"f\"]}}}"))
+
+  ;; Members of the wrong type or range, duplicate keys, and text that is not JSON.
+  (def- json-checks () -> bool
+    (let* ((no-id "no \"id\" in \"data\"[0]") (no-text "no \"text\" in \"choices\"[0]") (wide-int "JSON has an integer beyond 64 bits")
+           (few "workload summary needs \"texts\" with 3 strings")
+           (count (lambda ((n str)) -> str (completion-of (cat "{\"choices\":[{\"text\":\"x\"}],\"usage\":{\"completion_tokens\":" n "}}"))))
+           (bad-count "\"completion_tokens\" is not an integer from 0 to 1000000")
+           (invalid (lambda ((text str) (label str)) -> bool
+                      (progn (require (string-eq-at (model-of text) 0 "not valid JSON: ") label)
+                             (require (string-eq-at (completion-of text) 0 "not valid JSON: ") label)
+                             (require (string-eq-at (reference-of text) 0 "not valid JSON: ") label)))))
+      (same (model-of (models-json)) "ok mock/model" "models")
+      (same (model-of "{\"data\":[{\"id\":\"a\"},{\"id\":\"b\"}],\"n\":18446744073709551615,\"m\":-9223372036854775808}") "ok a" "first model")
+      (same (model-of "{\"data\":[]}") no-id "no model")
+      (same (model-of "{\"data\":{\"id\":\"a\"}}") no-id "models as an object")
+      (same (model-of "{\"data\":[\"a\"]}") no-id "model as a string")
+      (same (model-of "{\"data\":[{\"id\":1}]}") no-id "number as a model")
+      (same (model-of "{\"data\":[{\"id\":\"\"}]}") no-id "empty model")
+      (same (model-of "[]") no-id "models as an array")
+      (same (model-of "{\"data\":[{\"id\":\"a\"}],\"n\":[[{\"o\":18446744073709551616}]]}") wide-int "integer above 64 bits")
+      (same (model-of "{\"data\":[{\"id\":\"a\",\"n\":-9223372036854775809}]}") wide-int "integer below 64 bits")
+      (same (completion-of (completion-json (answer "p") 41)) (cat "ok 41 " (answer "p")) "completion")
+      (same (completion-of "{\"choices\":[{\"text\":\"\\u00e9\\ud83d\\ude00\\u0000\"}],\"usage\":{\"completion_tokens\":0}}")
+            (cat "ok 0 " (bytes-byte 195) (bytes-byte 169) (bytes-byte 240) (bytes-byte 159) (bytes-byte 152) (bytes-byte 128) (bytes-byte 0)) "escapes")
+      (same (completion-of "{\"choices\":[],\"usage\":{\"completion_tokens\":1}}") no-text "no choice")
+      (same (completion-of "{\"choices\":[{\"text\":null}],\"usage\":{\"completion_tokens\":1}}") no-text "null as a text")
+      (same (count "1000000") "ok 1000000 x" "largest count")
+      (same (count "1000001") bad-count "count above the limit")
+      (same (count "-1") bad-count "negative count")
+      (same (count "1.0") bad-count "fraction as a count")
+      (same (count "\"1\"") bad-count "string as a count")
+      (same (count "9223372036854775808") bad-count "count beyond i64")
+      (same (count "18446744073709551616") wide-int "count beyond u64")
+      (same (count (cat "1" (fill "0" 400))) wide-int "count beyond binary64")
+      (same (completion-of "{\"choices\":[{\"text\":\"x\"}]}") bad-count "no usage")
+      (same (reference-of (reference-with "[\"g\",\"h\",\"i\"]")) "a,b,c,d,,f,g,h,i" "reference")
+      (same (reference-of (reference-with "[]")) few "no texts")
+      (same (reference-of (reference-with "[\"g\",\"h\"]")) few "too few texts")
+      (same (reference-of (reference-with "[\"g\",\"h\",\"i\",\"j\"]")) few "too many texts")
+      (same (reference-of (reference-with "[\"g\",\"h\",3]")) few "number as a text")
+      (same (reference-of (reference-with "\"ghi\"")) few "string as texts")
+      (same (reference-of "{}") "workload code_edit needs \"texts\" with 3 strings" "no workloads")
+      (invalid "" "empty text")
+      (invalid "{\"data\":[{\"id\":\"a\",\"id\":\"a\"}]}" "duplicate key")
+      (invalid "{\"data\":[],\"d\\u0061ta\":[]}" "duplicate key with an escape")
+      (invalid "{\"data\":[{\"id\":\"a\"}]} x" "text behind a value")
+      (invalid "{\"data\":[{\"id\":\"a\"}],\"n\":NaN}" "NaN")
+      (invalid "{\"data\":[{\"id\":\"a\"}],\"n\":1e999}" "infinite number")
+      (invalid "{\"data\":[{\"id\":\"a\"}],\"n\":01}" "leading zero")
+      (invalid (cat "{\"data\":[{\"id\":\"" (bytes-byte 255) "\"}]}") "invalid UTF-8")
+      (invalid "{\"data\":[{\"id\":\"\\ud800\"}]}" "lone surrogate")
+      (invalid (fill "[" 100000) "deep nesting")))
+
+  ;; ---- Selection ----
+
+  ;; Number of values that a stable sort puts before value i, which is x.
+  (def- rank ((xs (list i64)) (x i64) (i i64) (j i64) (n i64)) -> i64
+    (if (null xs) n
+      (rank (cdr xs) x i (fx+ j 1) (if (or (fx< (car xs) x) (and (fx= (car xs) x) (fx< j i))) (fx+ n 1) n))))
+
+  ;; Selection at every position from k on agrees with the ranks.
+  (def- check-ranks ((xs (list i64)) (k i64)) -> bool
+    (or (fx= k (len xs))
+        (let ((i (core/select-index xs k)))
+          (require (fx= (rank xs (nth i xs) i 0 0) k) (cat "selection of position " (str k) " of " (str (len xs))))
+          (check-ranks xs (fx+ k 1)))))
+
+  ;; n values of a kind: scattered, ascending, descending, equal, or few different ones.
+  (def- values-of ((kind i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx= n 0) acc
+      (let ((v (case kind (0 (fxmod (fx* n 7919) 10007)) (1 n) (2 (fx- 0 n)) (3 5) (else (fxmod (fx* n n) 7)))))
+        (values-of kind (fx- n 1) (cons v acc)))))
+
+  ;; All positions of short lists.
+  (def- check-lists ((n i64)) -> bool
+    (or (fx= n 0)
+        (progn (check-ranks (values-of 0 n nil) 0) (check-ranks (values-of 1 n nil) 0) (check-ranks (values-of 2 n nil) 0)
+               (check-ranks (values-of 3 n nil) 0) (check-ranks (values-of 4 n nil) 0) (check-lists (fx- n 1)))))
+
+  ;; One position of a long list, which a quadratic selection could not find in time.
+  (def- check-long ((kind i64) (n i64) (k i64)) -> bool
+    (let* ((xs (values-of kind n nil)) (i (core/select-index xs k)))
+      (require (fx= (rank xs (nth i xs) i 0 0) k) (cat "selection of kind " (str kind)))))
+
+  ;; Selection, and the median sample.
+  (def- selection-checks () -> bool
+    (let ((median (lambda ((ns (list i64))) -> i64 (core/median-index (samples-of ns nil)))))
+      (check-lists 40)
+      (check-long 0 100000 50000) (check-long 1 100000 99999) (check-long 2 100000 0) (check-long 3 100000 70000) (check-long 4 100000 12345)
+      (require (and (fx= (median (list 3 1 2)) 2) (fx= (median (list 5 5 5)) 1) (fx= (median (list 2 1 1)) 2) (fx= (median (list 1 2 3 4)) 1)
+                    (fx= (median (list 9)) 0)) "median")))
+
+  ;; Samples with the given durations.
+  (def- samples-of ((ns (list i64)) (acc (list core/Sample))) -> (list core/Sample)
+    (if (null ns) (reverse acc) (samples-of (cdr ns) (cons (core/make-sample "" 1 (car ns)) acc))))
+
+  ;; ---- Report ----
+
+  ;; First 3 of the remaining prompts as samples with tokens and durations.
+  (def- take-samples ((ps StrList) (ms (list (pair i64 i64))) (acc (list core/Sample))) -> (list core/Sample)
+    (if (null ms) (reverse acc)
+      (take-samples (cdr ps) (cdr ms) (cons (core/make-sample (answer (car ps)) (car (car ms)) (cdr (car ms))) acc))))
+
+  ;; Rows of a run with the mock server. bad is the workload whose second text differs from the target, or "", and with
+  ;; "none" there is no target.
+  (def mock-rows ((bad str)) -> (list core/Row)
+    (mock-rows-from (core/workloads) (prompts) bad nil))
+
+  ;; The same for the remaining workloads and prompts.
+  (def- mock-rows-from ((ws (list core/Workload)) (ps StrList) (bad str) (acc (list core/Row))) -> (list core/Row)
+    (if (null ws) (reverse acc)
+      (let* ((name (core/workload-name (car ws))) (wrong (equal name bad))
+             (ms (list (cons (tokens 1) 10000000) (cons (tokens 2) 20000000) (cons (tokens 3) 0)))
+             (ss (take-samples ps ms nil)) (second (nth 1 ss)) (text (core/sample-text second))
+             (row (list (car ss) (if wrong (core/make-sample (spoil text) (tokens 2) 20000000) second) (nth 2 ss))))
+        (mock-rows-from (cdr ws) (cdr (cdr (cdr ps))) bad
+          (cons (core/make-row name row (if (equal bad "none") nil (list t (not wrong) t))) acc)))))
+
+  ;; Text with another last byte.
+  (def spoil ((text str)) -> str
+    (cat (sub text 0 (fx- (len text) 1)) "?"))
+
+  ;; Rows with durations around rounding limits. One text of the second row differs from the target.
+  (def- sample-rows ((with-target bool)) -> (list core/Row)
+    (let* ((ps (prompts)) (qs (cdr (cdr (cdr ps)))) (yes (if with-target (list t t t) nil)))
+      (list (core/make-row "code_edit" (take-samples ps (list (cons 41 25712345) (cons 42 60000000) (cons 43 1)) nil) yes)
+            (core/make-row "rag_extract" (take-samples qs (list (cons 128 1370000000) (cons 128 1370000000) (cons 127 1360005000)) nil)
+              (if with-target (list t nil t) nil))
+            (core/make-row "summary" (take-samples (cdr (cdr (cdr qs))) (list (cons 0 40) (cons 1000000 59999999999) (cons 7 12345678901)) nil) yes))))
+
+  ;; Report that a run writes for rows.
+  (def report-of ((engine str) (command str) (sha str) (time str) (rows (list core/Row))) -> str
+    (match (core/parse-args (list (cat "--engine=" engine) "--port=1" (cat "--launch-cmd=" command) "--out=o"))
+      ((core/Run a) (core/report a "mock/model" sha time rows))
+      ((core/Help) "help")
+      ((core/Bad msg) msg)))
+
+  ;; Progress lines of rows.
+  (def- progress ((rows (list core/Row)) (acc StrList)) -> str
+    (if (null rows) (string-join (reverse acc) "\n") (progress (cdr rows) (cons (core/progress-line (engine) (car rows)) acc))))
+
+  ;; Name of an engine with a wide character and a quote.
+  (def- engine () -> str
+    (cat "e" (bytes-byte 195) (bytes-byte 169) "\""))
+
+  ;; The report and the lines are those of the replaced Python program for the same samples.
+  (def- report-checks () -> bool
+    (let ((alone (report-of "e" "c" "" "t" (sample-rows nil))) (name (cat "  [" (engine) "                      ")))
+      (same (digest (report-of (engine) (cat "run 'x y'\t" (bytes-byte 1)) "ab" "2026-12-25T08:00:00Z" (sample-rows t)))
+            "33c2ecc449bcebef25c87aa5aec500f7213bdd506a88245fa09df898d6f9ee23" "report")
+      (same (progress (sample-rows t) nil)
+            (cat name "code_edit   ] 1594.6 tok/s (41 toks in 25.7ms) | exact_vs_target=True\n"
+                 name "rag_extract ]   93.4 tok/s (128 toks in 1370.0ms) | exact_vs_target=False\n"
+                 name "summary     ]    0.6 tok/s (7 toks in 12345.7ms) | exact_vs_target=True") "progress")
+      (require (fx>= (string-find alone "\"exact_match_target\":null,\"per_case_exact_matches\":null," 0) 0) "row without a target")
+      (require (fx>= (string-find alone "  \"exact_greedy_total\": 0,\n  \"exact_case_matches\": 0,\n  \"exact_case_total\": 0\n}\n" 0) 0) "totals without a target")
+      (same (core/iso-time 1798215880) "2026-12-25T16:24:40Z" "time")
+      (same (core/iso-time 951782400) "2000-02-29T00:00:00Z" "leap day")
+      ;; Ties-to-even rounding: both even-quotient ties (round down) and odd-quotient ties (round up).
+      (let* ((even-row (core/make-row "even" (list (core/make-sample "a" 1 4000000000) (core/make-sample "b" 1 4000000000) (core/make-sample "c" 1 4000000000)) nil))
+             (odd-row (core/make-row "odd" (list (core/make-sample "a" 7 20000000000) (core/make-sample "b" 7 20000000000) (core/make-sample "c" 7 20000000000)) nil))
+             (ms-even (core/make-row "mse" (list (core/make-sample "a" 1 250000) (core/make-sample "b" 1 250000) (core/make-sample "c" 1 250000)) nil))
+             (ms-odd (core/make-row "mso" (list (core/make-sample "a" 1 350000) (core/make-sample "b" 1 350000) (core/make-sample "c" 1 350000)) nil))
+             (w-even (core/make-row "we" (list (core/make-sample "a" 1 25000) (core/make-sample "b" 1 25000) (core/make-sample "c" 1 25000)) nil))
+             (w-odd (core/make-row "wo" (list (core/make-sample "a" 1 35000) (core/make-sample "b" 1 35000) (core/make-sample "c" 1 35000)) nil))
+             (rep-tie (report-of "e" "c" "" "t" (list even-row odd-row w-even w-odd))))
+        (require (fx>= (string-find (core/progress-line "e" even-row) " 0.2 tok/s " 0) 0) "tie-even tok/s rounds down")
+        (require (fx>= (string-find (core/progress-line "e" odd-row) " 0.4 tok/s " 0) 0) "tie-odd tok/s rounds up")
+        (require (fx>= (string-find (core/progress-line "e" ms-even) "in 0.2ms)" 0) 0) "tie-even progress ms rounds down")
+        (require (fx>= (string-find (core/progress-line "e" ms-odd) "in 0.4ms)" 0) 0) "tie-odd progress ms rounds up")
+        (require (fx>= (string-find rep-tie "\"we\": {\"tok_s\":40000.0,\"comp_tokens\":1,\"wall_ms\":0.02," 0) 0) "tie-even wall_ms rounds down")
+        (require (fx>= (string-find rep-tie "\"wo\": {\"tok_s\":28571.4,\"comp_tokens\":1,\"wall_ms\":0.04," 0) 0) "tie-odd wall_ms rounds up"))))
+
+  ;; Comparison as text, with the lines for differences.
+  (def- comparison ((got StrList) (want StrList)) -> str
+    (cat (format-sexp (core/compare got want nil)) (string-join (core/mismatch-lines "w" got want 0 nil) ";")))
+
+  ;; Every byte counts, and nothing is skipped.
+  (def- compare-checks () -> bool
+    (progn
+      (same (comparison (list "a" "" "b\n") (list "a" "" "b\n")) "(t t t)" "equal texts")
+      (same (comparison (list "ab" "" "b") (list "ac" "x" "b\n"))
+            (cat "(nil nil nil)ERROR: w case 1 differs from the target at byte 1;ERROR: w case 2 differs from the target at byte 0;"
+                 "ERROR: w case 3 differs from the target at byte 1") "different texts")
+      (same (comparison (list "a" "b") (list "a")) "(t nil)" "missing target")))
+
+  ;; ---- Processes ----
+
+  ;; Row of /proc/<pid>/stat.
+  (def- stat-row ((pid str) (state str) (parent str) (session str) (start str)) -> str
+    (cat pid " (a) b) S 9 (x)) " state " " parent " 7 " session " 0 -1 4194304 1 0 0 0 1 1 0 0 20 0 1 0 " start " 1000 10 18446744073709551615\n"))
+
+  ;; Processes from rows; those with a pid in tags are tagged.
+  (def- procs ((rows StrList) (tags StrList) (acc (list core/Proc))) -> (list core/Proc)
+    (if (null rows) acc
+      (match (core/parse-proc (car rows))
+        (nil (error "bench_spec_decode_core: row not parsed"))
+        (p (procs (cdr rows) tags (cons (if (null (member (core/proc-pid p) tags)) p (core/tag p)) acc))))))
+
+  ;; Pids of processes, each with its start time.
+  (def- pids ((ps (list core/Proc)) (acc StrList)) -> str
+    (if (null ps) (string-join acc " ") (pids (cdr ps) (cons (cat (core/proc-pid (car ps)) ":" (core/proc-start (car ps))) acc))))
+
+  ;; True when pids holds exactly n of them, among them all wanted ones.
+  (def- found ((got str) (n i64) (wanted StrList)) -> bool
+    (and (fx= (count-blanks got 0 1) n) (all-found (cat " " got " ") wanted)))
+
+  ;; Number of blanks from i on, added to n.
+  (def- count-blanks ((s str) (i i64) (n i64)) -> i64
+    (if (fx= i (len s)) n (count-blanks s (fx+ i 1) (if (fx= (byte s i) 32) (fx+ n 1) n))))
+
+  ;; True when a text holds all words.
+  (def- all-found ((text str) (wanted StrList)) -> bool
+    (or (null wanted) (and (fx>= (string-find text (cat " " (car wanted) " ") 0) 0) (all-found text (cdr wanted)))))
+
+  ;; Rows with odd names, ended and cut ones, and the processes that belong to a server.
+  (def- process-checks () -> bool
+    (let* ((rows (list (stat-row "10" "S" "1" "10" "100") (stat-row "11" "R" "10" "10" "110") (stat-row "12" "Z" "11" "12" "120")
+                       (stat-row "13" "S" "12" "13" "130") (stat-row "20" "S" "1" "20" "200") (stat-row "21" "S" "20" "21" "210")
+                       (stat-row "30" "S" "1" "30" "300") (stat-row "100" "S" "30" "30" "1000")))
+           (entry "TAG=1.2") (nul (bytes-byte 0)))
+      (same (core/alive-start (stat-row "5" "S" "1" "5" "77")) "77" "start time")
+      (same (core/alive-start (stat-row "5" "Z" "1" "5" "77")) "" "zombie")
+      (same (core/alive-start (stat-row "5" "X" "1" "5" "77")) "" "dead process")
+      (same (core/alive-start "") "" "no row")
+      (same (core/alive-start "5 (a) S 1 2 3") "" "cut row")
+      (same (core/alive-start ") S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19") "" "row without a pid")
+      (same (pids (core/family (procs rows nil nil) "") nil) "" "no server")
+      (require (found (pids (core/family (procs rows nil nil) "10") nil) 3 (list "10:100" "11:110" "13:130")) "session and descendants")
+      (require (found (pids (core/family (procs rows (list "20") nil) "10") nil) 5 (list "10:100" "11:110" "13:130" "20:200" "21:210")) "session and tag")
+      (require (found (pids (core/family (procs rows (list "21" "20") nil) "") nil) 2 (list "20:200" "21:210")) "each process once")
+      (require (and (core/tagged-p (cat entry nul) entry) (core/tagged-p (cat "A=1" nul entry nul "B=2" nul) entry)) "tag")
+      (require (not (or (core/tagged-p "" entry) (core/tagged-p (cat "X" entry nul) entry) (core/tagged-p (cat entry "3" nul) entry))) "other tag")))
+
+  ;; The same row of /proc/self/limits with a soft limit.
+  (def- limits ((soft str)) -> str
+    (cat "Limit                     Soft Limit           Hard Limit           Units     \n"
+         "Max cpu time              1                    unlimited            seconds   \n"
+         "Max file size             " soft "           unlimited            bytes     \n"
+         "Max data size             unlimited            unlimited            bytes     \n"))
+
+  ;; The limit must admit the whole file. Linux compares it as a signed number. Also check strict full-row /proc/self/limits
+  ;; parsing (soft <= hard, u64_max-1 bound, exact units, no CRLF/unterminated/duplicate/indented rows) and single-pass fdinfo.
+  (def- limit-checks () -> bool
+    (let ((admits (lambda ((soft str) (size int)) -> bool (core/limit-admits (limits soft) size))))
+      (require (and (admits "unlimited" 4611686018427) (admits "100" 100) (admits "100" 99) (admits "0" 0)
+                    (admits "9223372036854775807" 9223372036854775807)
+                    (core/limit-admits "Max file size\t100\tunlimited\tbytes\n" 100)
+                    (core/limit-admits "Max file size 4096 18446744073709551614 bytes\n" 4096)
+                    (core/limit-admits "Max file size\t4096\t4096\tbytes \t\n" 4096)
+                    (core/limit-admits "Max file size 9223372036854775807 18446744073709551614 bytes\n" 9223372036854775807)
+                    (core/limit-admits "Max file size 0 0 bytes\n" 0)
+                    (core/limit-unlimited-p (limits "unlimited"))
+                    (core/limit-unlimited-p "Max file size unlimited unlimited bytes   \n")) "admitted size")
+      (require (not (or (admits "0" 1) (admits "16" 100) (admits "99" 100) (admits "100" 101)
+                        (admits "9223372036854775808" 1) (admits "9223372036854775808" 0)
+                        (admits "18446744073709551614" 1) (admits "18446744073709551615" 1)
+                        (admits (fill "9" 400) 1) (admits "x" 1) (admits "100abc" 1) (admits "+100" 1)
+                        (admits "-1" 0) (admits "100.0" 1) (admits "unlimitedx" 1)
+                        (core/limit-admits (limits "100") -1)
+                        (core/limit-admits "Max file size 9223372036854775808 18446744073709551614 bytes\n" 0)
+                        (core/limit-unlimited-p (limits "100"))
+                        (core/limit-unlimited-p (limits "unlimitedx"))
+                        (core/limit-unlimited-p "Max file size unlimited 10 bytes\n")
+                        (core/limit-unlimited-p "Max file size unlimited 18446744073709551614 bytes\n"))) "refused size")
+      (require (not (or (core/limit-admits "" 1)
+                        (core/limit-admits "Max file size" 1)
+                        (core/limit-admits "Max file size     5" 1)
+                        (core/limit-admits "Max file size     unlimited" 1)
+                        (core/limit-admits "Max file size5    unlimited   bytes\n" 1)
+                        (core/limit-admits "Foo Max file size             unlimited   unlimited   bytes\n" 1)
+                        (core/limit-admits "Max file size             \n" 0)
+                        (core/limit-admits "Max file size 4096 10 bytes\n" 10)
+                        (core/limit-admits "Max file size unlimited 10 bytes\n" 10)
+                        (core/limit-admits "Max file size unlimited 18446744073709551614 bytes\n" 10)
+                        (core/limit-admits "Max file size 4096 18446744073709551615 bytes\n" 10)
+                        (core/limit-admits "Max file size 4096 18446744073709551616 bytes\n" 10)
+                        (core/limit-admits "Max file size 100 unlimited\n" 10)
+                        (core/limit-admits "Max file size 100 unlimited files\n" 10)
+                        (core/limit-admits "Max file size 100 unlimited bytes extra\n" 10)
+                        (core/limit-admits "Max file size 100 unlimited bytes\r\n" 10)
+                        (core/limit-admits "Limit\r\nMax file size 100 unlimited bytes\n" 10)
+                        (core/limit-admits "Max file size 100 unlimited bytes\nMax data size unlimited" 10)
+                        (core/limit-admits "Max file size 100 unlimited bytes\nMax file size 100 unlimited bytes\n" 10)
+                        (core/limit-admits "Max file size 100 unlimited bytes\nMax file size 200 unlimited bytes\n" 10)
+                        (core/limit-admits " Max file size 100 unlimited bytes\n" 10)
+                        (core/limit-admits "\tMax file size 100 unlimited bytes\n" 10)
+                        (core/limit-admits "Max file size 100 unlimited bytes\n  Max file size 200 unlimited bytes\n" 10)
+                        (core/limit-admits "Max file size 100 unlimited bytes\n  Max open files 16 16 files\n" 10)
+                        (core/limit-admits "Max file size 100 unlimited bytes\nMax open files 16 16 files\nMax open files 32 32 files\n" 10)
+                        (core/limit-admits "Max file size5 unlimited bytes\nMax file size 100 unlimited bytes\n" 10))) "cut or malformed limits")
+      (require (and (= (core/open-files-limit "Max open files            16                   16                   files     \n") 16)
+                    (= (core/open-files-limit "Max open files 16 18446744073709551614 files\n") 16)
+                    (= (core/open-files-limit "Max open files            unlimited            unlimited            files     \n") -2)
+                    (= (core/open-files-limit "Max open files 16 10 files\n") -1)
+                    (= (core/open-files-limit "Max open files unlimited 16 files\n") -1)
+                    (= (core/open-files-limit "Max open files 16 18446744073709551615 files\n") -1)
+                    (= (core/open-files-limit "Max open files 9223372036854775808 18446744073709551614 files\n") -1)
+                    (= (core/open-files-limit "Max open files 16 16 bytes\n") -1)
+                    (= (core/open-files-limit "Max open files 16 16\n") -1)
+                    (= (core/open-files-limit "Max open files 16 16 files extra\n") -1)
+                    (= (core/open-files-limit "Max open files 16 16 files\r\n") -1)
+                    (= (core/open-files-limit "Max open files 16 16 files\nMax open files 32 32 files\n") -1)
+                    (= (core/open-files-limit "  Max open files 16 16 files\n") -1)
+                    (= (core/open-files-limit "Max open files 16 16 files\n  Max file size 100 unlimited bytes\n") -1)
+                    (= (core/open-files-limit "Max open files 16 16 files\ntrailing") -1)
+                    (= (core/open-files-limit "Max open files            16") -1)
+                    (= (core/open-files-limit "") -1)) "open-files-limit")
+      (require (and (= (core/fd-write-end "pos:\t12\nflags:\t0100001\nmnt_id:\t23\n" 100 5) 17)
+                    (= (core/fd-write-end "pos:\t0\nflags:\t0102001\nmnt_id:\t23\n" 100 5) 105)
+                    (= (core/fd-write-end "pos:\t0\nflags:\t0106001\n" 100 5) 105)
+                    (= (core/fd-write-end "pos:\t12\nflags:\t0104001\n" 100 5) 17)
+                    (= (core/fd-write-end "pos:\t12\nflags:\t1\n" 100 5) 17)
+                    (= (core/fd-write-end "pos:\t12\nflags:\t0\n" 100 5) 17)
+                    (= (core/fd-write-end "pos:\t12\nflags:\t037777777777\n" 100 5) 105)
+                    (= (core/fd-write-end "pos:\t12\nflags:\t037777775777\n" 100 5) 17)
+                    (= (core/fd-write-end "notflags:\t0\nscm_fds: 0\nino:\t42\npos:\t12\nflags:\t0100001\n" 100 5) 17)
+                    (= (core/fd-write-end "flags:\t0102001\nnotflags: 0\nscm_fds: 0\npos:\t12\n" 100 5) 105)
+                    (= (core/fd-write-end "pos:\t9223372036854775807\nflags:\t0100001\n" 0 0) 9223372036854775807)) "fd-write-end valid")
+      (require (and (= (core/fd-write-end "" 100 5) -1)
+                    (= (core/fd-write-end "pos:\t0\nflags:\t0100001" 100 5) -1)
+                    (= (core/fd-write-end "pos:\t0\nflags:\t0100001\nmnt_id:\t23" 100 5) -1)
+                    (= (core/fd-write-end "pos:\t0" 100 5) -1)
+                    (= (core/fd-write-end "pos:\t0\n" 100 5) -1)
+                    (= (core/fd-write-end "flags:\t0100001\n" 100 5) -1)
+                    (= (core/fd-write-end "x pos:\t0\nflags:\t0100001\n" 100 5) -1)
+                    (= (core/fd-write-end "pos:\t0\nx flags:\t0100001\n" 100 5) -1)
+                    (= (core/fd-write-end "pos:\t0\nflags: 0\nflags:\t0\n" 100 5) -1)
+                    (= (core/fd-write-end "pos: 0\npos:\t0\nflags:\t0\n" 100 5) -1)
+                    (= (core/fd-write-end "pos:\nflags:\t0\n" 100 5) -1)
+                    (= (core/fd-write-end "pos:\t0\nflags:\n" 100 5) -1)
+                    (= (core/fd-write-end "pos:\t0\npos:\t0\nflags:\t0\n" 100 5) -1)
+                    (= (core/fd-write-end "pos:\t0\nflags:\t0\nflags:\t0\n" 100 5) -1)
+                    (= (core/fd-write-end "pos:\t0\nflags:\t040000000000\n" 100 5) -1)
+                    (= (core/fd-write-end "pos:\t0\nflags:\t0100000000000\n" 100 5) -1)
+                    (= (core/fd-write-end "pos:\t0\r\nflags:\t0100001\r\n" 100 5) -1)
+                    (= (core/fd-write-end "pos:\t0\nflags:\t0100001\nmnt_id:\t23\r\n" 100 5) -1)
+                    (= (core/fd-write-end "pos:\t12x\nflags:\t0100001\n" 100 5) -1)
+                    (= (core/fd-write-end "pos:\t9223372036854775808\nflags:\t0100001\n" 100 5) -1)
+                    (= (core/fd-write-end "pos:\t0\nflags:\t0102008\n" 100 5) -1)
+                    (= (core/fd-write-end "pos:\t0\nflags:\t\n" 100 5) -1)
+                    (= (core/fd-write-end "pos:\t12 \nflags:\t0\n" 100 5) -1)
+                    (= (core/fd-write-end "pos:\t12\nflags:\t0 \n" 100 5) -1)
+                    (= (core/fd-write-end "pos:\t0\nflags:\t\t0\n" 100 5) -1)
+                    (= (core/fd-write-end "pos:\t0\nflags:\t0102001\n" -1 5) -1)
+                    (= (core/fd-write-end "pos:\t0\nflags:\t0102001\n" 100 -1) -1)) "fd-write-end invalid")))
+
+  ;; All pure checks. The first failure raises.
+  (def checks () -> bool
+    (progn (request-checks) (args-checks) (command-checks) (response-checks) (json-checks) (selection-checks) (report-checks)
+           (compare-checks) (process-checks) (limit-checks))))
