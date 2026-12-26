@@ -6,6 +6,10 @@ Daily engineering summaries of `main` since Alien's initial public snapshot (`9e
 
 ## Unreleased
 
+- **Context-parallel training:** Reduce modeled peak VRAM with phase-scoped BF16/F32 ring
+  buffers, O(L) backward/optimizer wiring, and fail-closed session invalidation when an SHM CP
+  phase or lean-step rollback cannot confirm quiescence. The CPU certificate exercises static and
+  lean SHM ring parity, DMA ordering, multi-chunk CE, CP/DP gradient routing, and fault rollback.
 - The x86-64 compiler binary needs 15% less `.bss` and starts with a 34% smaller
   [init prefix](internals.md#init-prefix-and-static-quote-images). Lazy quote shards now store shared cells once when at
   least 256 cells are shared across shards, small quotes unpack from a packed image instead of 12,000 startup `cons`

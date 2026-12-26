@@ -33,7 +33,7 @@
           cp-engine-new! cp-engine-free!
           cp-set-batch! cp-step! cp-run-steps!
           cp-read-loss! cp-grad-norm! cp-dump-params-raw!
-          cp-peak-bytes cp-engine-info)
+          cp-peak-bytes cp-engine-info cp-vram-accounting)
 
   ;; Low-Level Helpers & Dimensions
 
@@ -240,7 +240,7 @@
   (def- init-layer! ((sess rt/RtSession) (dm any) (opts pt/PtOpts) (l i64) (tpr i64) (p i64))
     -> any (!io !net !try)
     (let* ((d (get dm "d")) (dh (get dm "dh")) (h (get dm "h")) (ff (get dm "ff"))
-           (hl (get dm "hl")) (kvl (get dm "kvl")) (ffl (get dm "ffl")) (hdl (get dm "hdl"))
+           (kvl (get dm "kvl")) (ffl (get dm "ffl")) (hdl (get dm "hdl"))
            (base (fx+ 100 (fx* l 16))) (ws (wscale))
            (oq (get dm "o-qkv")) (oo (get dm "o-o")) (o1 (get dm "o-w1")) (o2 (get dm "o-w2")))
       (init-rows! sess (at p 0) 1 d 0 (tseed opts base) 0.1 1.0)
@@ -257,8 +257,8 @@
       (must (pt/pt-init! sess (at p o2) d ffl ffl 0 (fx* tpr ffl) ff
                          (tseed opts (fx+ base 8)) ws 0.0) "cp init w2")))
 
-  ;; Allocates and initializes one parameter buffer.
-  (def- make-buf! ((sess rt/RtSession) (dm any) (opts pt/PtOpts) (tpr i64) (kind sym) (l i64))
+  ;; Allocates and initializes one parameter buffer (when lean is t, skips permanent bf16 w and g slots).
+  (def- make-buf! ((sess rt/RtSession) (dm any) (opts pt/PtOpts) (tpr i64) (kind sym) (l i64) (lean bool))
     -> CpBuf (!io !net !try)
     (let* ((n (cond ((eq kind 'emb) (get dm "n-emb")) ((eq kind 'head) (get dm "n-head")) (t (get dm "n-layer"))))
            (bf (pt/ptopts-bf16 opts)) (adt (if bf "bf16" "f32"))
@@ -270,51 +270,69 @@
            (init-rows! sess (at p 0) 1 (get dm "d") 0 (tseed opts 9000) 0.1 1.0)
            (init-rows! sess (at p (get dm "o-lm")) (get dm "v") (get dm "d") 0 (tseed opts 9001) (wscale) 0.0)))
         (t (init-layer! sess dm opts l tpr p)))
-      (let* ((w (if bf (alloc! sess "bf16" n "cp buf w") p))
-             (_w (if bf (must (xf/xf-cast! sess p w n) "cp cast w") nil)))
-        (make-cpbuf kind l n p w (zeros! sess adt n "cp buf g")
-                    (zeros! sess "f32" n "cp buf m") (zeros! sess "f32" n "cp buf v")))))
+      (if lean
+        (make-cpbuf kind l n p 0 0 (zeros! sess "f32" n "cp buf m") (zeros! sess "f32" n "cp buf v"))
+        (let* ((w (if bf (alloc! sess "bf16" n "cp buf w") p))
+               (_w (if bf (must (xf/xf-cast! sess p w n) "cp cast w") nil)))
+          (make-cpbuf kind l n p w (zeros! sess adt n "cp buf g")
+                      (zeros! sess "f32" n "cp buf m") (zeros! sess "f32" n "cp buf v"))))))
 
   ;; Allocates [emb, layer 0..L-1, head] parameter buffers.
-  (def- make-bufs! ((sess rt/RtSession) (dm any) (opts pt/PtOpts) (tpr i64)) -> (list CpBuf) (!io !net !try)
-    (append (list (make-buf! sess dm opts tpr 'emb 0))
-            (append (map-go! (range 0 (get dm "L")) (lambda (l) (make-buf! sess dm opts tpr 'layer l)) nil)
-                    (list (make-buf! sess dm opts tpr 'head 0)))))
+  (def- make-bufs! ((sess rt/RtSession) (dm any) (opts pt/PtOpts) (tpr i64) (lean bool)) -> (list CpBuf) (!io !net !try)
+    (append (list (make-buf! sess dm opts tpr 'emb 0 lean))
+            (append (map-go! (range 0 (get dm "L")) (lambda (l) (make-buf! sess dm opts tpr 'layer l lean)) nil)
+                    (list (make-buf! sess dm opts tpr 'head 0 lean)))))
 
   ;; Allocates n-cnt f32 [m-loc, d] checkpoint input tensors (one per layer).
   (def- alloc-xs! ((sess rt/RtSession) (n-cnt i64) (numel i64) (acc (list i64))) -> (list i64) (!io !net !try)
     (if (fx<= n-cnt 0) (reverse acc) (alloc-xs! sess (fx- n-cnt 1) numel (cons (alloc! sess "f32" numel "cp x") acc))))
 
-  ;; Allocates shared single-layer recompute scratch with lifetime-disjoint aliasing (mo/hf->ao, h2->h1, inv2->inv1, dqkv->qkv, dom->om, da->a2, f32tmp->dx).
+  ;; Allocates minimal permanent scalar/token scratch for lean phase-scoped CP mode.
+  (def- alloc-lean-scratch! ((sess rt/RtSession) (dm any) (m-loc i64) (nm i64)) -> any (!io !net !try)
+    (let ((d (get dm "d")))
+      (map "loss" (zeros! sess "f32" 1 "cp loss")
+           "loss1" (zeros! sess "f32" 1 "cp loss1")
+           "one" (must (rt/rt-fill sess 'f32 1 1.0) "cp one")
+           "ng" (zeros! sess "f32" (fx* (fx+ (fx* 2 (get dm "L")) 1) d) "cp ng")
+           "ids" (zeros! sess "i64" (fx* nm m-loc) "cp ids")
+           "tgt" (zeros! sess "i64" (fx* nm m-loc) "cp tgt")
+           "ids-mb" (zeros! sess "i64" m-loc "cp ids-mb")
+           "tgt-mb" (zeros! sess "i64" m-loc "cp tgt-mb"))))
+
+  ;; Allocates shared single-layer recompute scratch with lifetime-disjoint aliasing (mo->ao,
+  ;; h2->h1, inv2->inv1, dqkv->qkv, dom->om, da->a2, xL->x1, dgu->a1 in-place, hf->om & dh->ao
+  ;; when tp==1, f32tmp->dx).
   (def- alloc-scratch! ((sess rt/RtSession) (dm any) (opts pt/PtOpts) (adt str)
                         (m-loc i64) (bm i64) (c i64) (nm i64)) -> any (!io !net !try)
     (let* ((d (get dm "d")) (dh (get dm "dh")) (hl (get dm "hl")) (kvl (get dm "kvl")) (ffl (get dm "ffl"))
+           (tp (get dm "tp"))
            (nq-c (fx* bm (fx* hl (fx* c dh)))) (nkv-c (fx* bm (fx* kvl (fx* c dh))))
            (bf (pt/ptopts-bf16 opts)) (dx (alloc! sess "f32" (fx* m-loc d) "cp dx"))
            (h1 (alloc! sess adt (fx* m-loc d) "cp h1")) (inv1 (alloc! sess "f32" m-loc "cp inv1"))
            (qkv (alloc! sess adt (fx* m-loc (get dm "qkvl")) "cp qkv"))
            (om (alloc! sess adt (fx* m-loc (get dm "hdl")) "cp om"))
            (ao (alloc! sess adt (fx* m-loc d) "cp ao"))
-           (a2 (alloc! sess adt (fx* m-loc ffl) "cp a2")))
+           (x1 (alloc! sess "f32" (fx* m-loc d) "cp x1"))
+           (a1 (alloc! sess adt (fx* m-loc (get dm "w1rows")) "cp a1"))
+           (a2 (alloc! sess adt (fx* m-loc ffl) "cp a2"))
+           (hf (if (fx= tp 1) om ao))
+           (dh-slot (if (fx= tp 1) ao (alloc! sess adt (fx* m-loc d) "cp dh"))))
       (map "h1" h1 "inv1" inv1 "h2" h1 "inv2" inv1
            "qkv" qkv "dqkv" qkv
            "q0" (alloc! sess adt nq-c "cp q0") "q1" (alloc! sess adt nq-c "cp q1")
            "k0" (alloc! sess adt nkv-c "cp k0") "k1" (alloc! sess adt nkv-c "cp k1")
            "v0" (alloc! sess adt nkv-c "cp v0") "v1" (alloc! sess adt nkv-c "cp v1")
            "do0" (alloc! sess adt nq-c "cp do0") "do1" (alloc! sess adt nq-c "cp do1")
-           "om" om "dom" om "ao" ao "mo" ao "hf" ao
-           "x1" (alloc! sess "f32" (fx* m-loc d) "cp x1")
-           "a1" (alloc! sess adt (fx* m-loc (get dm "w1rows")) "cp a1")
-           "a2" a2 "da" a2
-           "xL" (alloc! sess "f32" (fx* m-loc d) "cp xL")
+           "om" om "dom" om "ao" ao "mo" ao "hf" hf
+           "x1" x1 "xL" x1
+           "a1" a1 "a2" a2 "da" a2
            "invf" (alloc! sess "f32" m-loc "cp invf")
            "loss" (zeros! sess "f32" 1 "cp loss")
            "loss1" (zeros! sess "f32" 1 "cp loss1")
            "one" (must (rt/rt-fill sess 'f32 1 1.0) "cp one")
            "dx" dx "dxl" (if bf (alloc! sess "bf16" (fx* m-loc d) "cp dxl") dx)
            "f32tmp" (if bf dx 0)
-           "dh" (alloc! sess adt (fx* m-loc d) "cp dh")
-           "dgu" (alloc! sess adt (fx* m-loc (get dm "w1rows")) "cp dgu")
+           "dh" dh-slot
            "ng" (if bf (zeros! sess "f32" (fx* (fx+ (fx* 2 (get dm "L")) 1) d) "cp ng") 0)
            "dE" (if bf (zeros! sess "f32" (get dm "n-emb") "cp dE") 0)
            "ids" (zeros! sess "i64" (fx* nm m-loc) "cp ids")
@@ -352,19 +370,26 @@
       ((fx= l (dv e "L")) (at (cpbuf-g (buf-head e)) off))
       (t (at (cpbuf-g (buf-layer e l)) off))))
 
-  ;; RMSNorm backward (fast D<=2048 kernel or general xf-rmsnorm-bwd!).
-  (def- norm-bwd! ((e CpEngine) (dy any) (x any) (w any) (inv any) (dres any) (dw any)) -> any (!io !net !try)
-    (let* ((sess (es e)) (m (eg e "m-loc")) (d (dv e "d")) (bf (pt/ptopts-bf16 (cpengine-opts e)))
-           (dx (sc e "dx")) (dx2 (if bf (sc e "dxl") nil)))
+  ;; RMSNorm backward writing to explicit (dx, dx2) outputs.
+  (def- norm-bwd-to! ((e CpEngine) (dy any) (x any) (w any) (inv any) (dres any)
+                      (dx any) (dx2 any) (dw any)) -> any (!io !net !try)
+    (let ((sess (es e)) (m (eg e "m-loc")) (d (dv e "d")))
       (if (fx<= d 2048)
         (must (pt/pt-norm-bwd! sess "rms" dy x w inv dres dx dx2 dw m d
                                (pt/ptmodel-eps (cpengine-model e)) t) "cp norm bwd")
         (must (xf/xf-rmsnorm-bwd! sess dy x w inv dres dx dx2 dw m d t) "cp rms bwd"))))
 
-  ;; Computes f32 dst = x1 (f32) + mo (bf16 or f32).
+  ;; RMSNorm backward (fast D<=2048 kernel or general xf-rmsnorm-bwd!).
+  (def- norm-bwd! ((e CpEngine) (dy any) (x any) (w any) (inv any) (dres any) (dw any)) -> any (!io !net !try)
+    (let ((bf (pt/ptopts-bf16 (cpengine-opts e))))
+      (norm-bwd-to! e dy x w inv dres (sc e "dx") (if bf (sc e "dxl") nil) dw)))
+
+  ;; Computes f32 dst = x1 (f32) + mo (bf16 or f32); skips copy when dst aliases x1.
   (def- add-resid-f32! ((e CpEngine) (x1 i64) (mo i64) (dst i64)) -> any (!io !net !try)
     (let ((sess (es e)) (md (fx* (eg e "m-loc") (dv e "d"))))
-      (must (xf/xf-call! sess "PT_COPY" (list (str dst) (str x1) (str md))) "cp copy resid")
+      (if (not (fx= dst x1))
+        (must (xf/xf-call! sess "PT_COPY" (list (str dst) (str x1) (str md))) "cp copy resid")
+        nil)
       (if (pt/ptopts-bf16 (cpengine-opts e))
         (progn
           (must (xf/xf-cast! sess mo (sc e "f32tmp") md) "cp cast mo")
@@ -408,18 +433,20 @@
   (def- a1-layer-bytes ((dm any) (bf bool) (m-loc i64)) -> i64
     (fx* (fx* m-loc (get dm "w1rows")) (if bf 2 4)))
 
-  ;; Decides local (retain? . k-a1) from ALIEN_ML_CP_AC (INFO cp_ac, default -1) and post-alloc vram_free.
-  ;; Auto mode retains compact zero-GEMM activations when <= 50% vram_free, then caps retained a1 layers by
-  ;; min(free-a1, soft-cap): retains all L layers when total a1 <= 4 GiB (e.g. DP4), else sheds a 3.5 GiB slab
-  ;; floored at 3.5 GiB (soft-cap = max(a1-tot - 3.5 GiB, 3.5 GiB)) and bounded by remaining half-VRAM headroom
-  ;; (free-a1 = vram_free/2 - need-base) so long-context CP stays below PyTorch peak VRAM with minimal recompute.
-  (def- local-retain-plan! ((sess rt/RtSession) (nlay i64) (need-base i64) (a1-lb i64))
+  ;; Decides local (retain? . k-a1) from ALIEN_ML_CP_AC (INFO cp_ac, default -1) and post-alloc
+  ;; vram_free/vram_total. On <= 80 GiB GPUs (vram_total < 96 GiB) running CP > 1 in auto mode,
+  ;; chooses activation checkpointing (nil . 0) to minimize long-context peak VRAM; on >= 96 GiB
+  ;; GPUs (B200/B300) or CP=1, retains compact activations when <= 50% vram_free with budgeted a1.
+  (def- local-retain-plan! ((sess rt/RtSession) (cp i64) (nlay i64) (need-base i64) (a1-lb i64))
     -> (pair bool i64) (!io !net !try)
     (let ((mode (info-int-or sess "cp_ac" -1))
-          (vfree (info-int-or sess "vram_free" 0)))
+          (vfree (info-int-or sess "vram_free" 0))
+          (vtot (info-int-or sess "vram_total" 0))
+          (hi-vram-thr (fx* 96 1073741824)))
       (cond
         ((fx= mode 1) (cons nil 0))
         ((fx= mode 0) (cons t nlay))
+        ((and (fx> cp 1) (fx> vtot 0) (fx< vtot hi-vram-thr)) (cons nil 0))
         ((or (fx<= vfree 0) (fx> need-base (fx/ vfree 2))) (cons nil 0))
         (t
           (let* ((free-a1 (fx- (fx/ vfree 2) need-base))
@@ -594,12 +621,12 @@
             nil)
           (must (cs/cs-swiglu-fwd! sess a1-h (sc e "a2") m-loc ffl 0) "cp bwd swiglu"))
         (emit-layer-fwd! e l nil))
-      ;; Run W2 lin-dw! before lin-dx! so da can safely alias a2 with zero data hazard.
+      ;; Run W2 lin-dw! before lin-dx! so da safely aliases a2, and SWIGLU_SPLIT_BWD runs in-place on a1-h.
       (lin-dw! e dxl (sc e "a2") (at gr (dv e "o-w2")) m-loc d ffl)
       (lin-dx! e dxl (at w (dv e "o-w2")) (sc e "da") m-loc d ffl)
-      (must (cs/cs-swiglu-bwd! sess a1-h (sc e "da") (sc e "dgu") m-loc ffl 0) "cp swiglu bwd")
-      (lin-dx! e (sc e "dgu") (at w (dv e "o-w1")) (sc e "dh") m-loc (fx* 2 ffl) d)
-      (lin-dw! e (sc e "dgu") (sc e "h2") (at gr (dv e "o-w1")) m-loc (fx* 2 ffl) d)
+      (must (cs/cs-swiglu-bwd! sess a1-h (sc e "da") a1-h m-loc ffl 0) "cp swiglu bwd")
+      (lin-dx! e a1-h (at w (dv e "o-w1")) (sc e "dh") m-loc (fx* 2 ffl) d)
+      (lin-dw! e a1-h (sc e "h2") (at gr (dv e "o-w1")) m-loc (fx* 2 ffl) d)
       (comm-tp-ar! e (sc e "dh"))
       (norm-bwd! e (sc e "dh") (get act "x1") (at w d) (sc e "inv2") (sc e "dx") (ng-tok e l d))
       (if (eg e "retain")
@@ -811,23 +838,30 @@
     (must (cst/nccl-comm-sync! sess) (cat tag " comm sync"))
     (must (rt/rt-sync sess) (cat tag " sync")))
 
-  ;; Allocates logits/nll and optional compact retained activations (with k-a1 layers keeping a1) inside a dedicated tail epoch tracked in immutable rollback map rb.
+  ;; Allocates logits/nll and optional compact retained activations (with k-a1 layers keeping a1)
+  ;; inside a dedicated tail epoch tracked in rb. In lean mode, pushes an empty tail epoch so
+  ;; logits/nll are allocated only during the LM-head phase.
   (def- alloc-tail-epoch! ((sess rt/RtSession) (base any) (dm any) (adt str) (ce-chunk i64)
-                           (retain bool) (k-a1 i64) (m-loc i64) (nq-c i64) (nkv-c i64) (rb any)) -> any (!io !net !try)
+                           (retain bool) (k-a1 i64) (m-loc i64) (nq-c i64) (nkv-c i64) (lean bool) (rb any))
+    -> any (!io !net !try)
     (let ((rp (xa-try (lambda () (must (rt/rt-epoch-push sess) "cp tail epoch push")))))
       (if (not (eq (vec-ref rp 0) 'ok))
         (vec 'err (str (vec-ref rp 1)) rb)
         (let* ((rb1 (put rb "tail-ep" t))
                (r (xa-try
                     (lambda ()
-                      (let* ((scr0 (get base "scr0"))
-                             (scr (put (put scr0 "logits" (alloc! sess adt (fx* ce-chunk (get dm "v")) "cp logits"))
-                                       "nll" (alloc! sess "f32" ce-chunk "cp nll")))
-                             (acts (if retain
-                                     (map-go! (range 0 (get dm "L"))
-                                              (lambda (li) (alloc-layer-act! sess dm adt m-loc nq-c nkv-c (fx< li k-a1))) nil)
-                                     nil)))
-                        (cons scr acts))))))
+                      (if lean
+                        (cons (get base "scr0") nil)
+                        (let* ((scr0 (get base "scr0"))
+                               (scr (put (put scr0 "logits" (alloc! sess adt (fx* ce-chunk (get dm "v")) "cp logits"))
+                                         "nll" (alloc! sess "f32" ce-chunk "cp nll")))
+                               (acts (if retain
+                                       (map-go! (range 0 (get dm "L"))
+                                                (lambda (li)
+                                                  (alloc-layer-act! sess dm adt m-loc nq-c nkv-c (fx< li k-a1)))
+                                                nil)
+                                       nil)))
+                          (cons scr acts)))))))
           (if (eq (vec-ref r 0) 'ok)
             (vec 'ok (vec-ref r 1) rb1)
             (vec 'err (str (vec-ref r 1)) rb1))))))
@@ -842,6 +876,7 @@
            (nlay (get dm "L"))
            (bf (pt/ptopts-bf16 opts))
            (adt (if bf "bf16" "f32"))
+           (lean (get base "lean"))
            (m-loc (get base "m-loc"))
            (nq-c (get base "nq-c"))
            (nkv-c (get base "nkv-c"))
@@ -854,17 +889,19 @@
                     (lambda ()
                       (let* ((ov-ar-loc (and (fx>= cand-ov-pg 0) (pg-is-nccl? sess cand-ov-pg)))
                              (cres (alloc-commit-res! sess (get mesh "world")))
-                             (plan (local-retain-plan! sess nlay need-base a1-lb))
+                             (plan (if lean
+                                     (cons nil 0)
+                                     (local-retain-plan! sess (get mesh "cp") nlay need-base a1-lb)))
                              (sched (consensus-schedule! sess mesh nlay (car plan) (cdr plan) ov-ar-loc)))
                         (cons cres sched))))))
       (if (not (eq (vec-ref r-pre 0) 'ok))
         (vec 'err (str (vec-ref r-pre 1)) rb)
         (let* ((cres (car (vec-ref r-pre 1)))
                (sched (cdr (vec-ref r-pre 1)))
-               (retain (nth 0 sched))
+               (retain (if lean nil (nth 0 sched)))
                (ov-ar-pg (if (nth 1 sched) cand-ov-pg -1))
-               (k-a1 (nth 2 sched))
-               (loc-res (alloc-tail-epoch! sess base dm adt ce-chunk retain k-a1 m-loc nq-c nkv-c rb))
+               (k-a1 (if lean 0 (nth 2 sched)))
+               (loc-res (alloc-tail-epoch! sess base dm adt ce-chunk retain k-a1 m-loc nq-c nkv-c lean rb))
                (rb-t (vec-ref loc-res 2)))
           (if (not (eq (vec-ref loc-res 0) 'ok))
             (let* ((cm (xa-try (lambda () (consensus-commit! sess mesh cres nil))))
@@ -879,11 +916,13 @@
                  (let* ((pair (vec-ref loc-res 1))
                         (st (map "dm" dm "mesh" mesh "bufs" (get base "bufs") "xs" (get base "xs")
                                  "sa" (get base "sa") "sc" (car pair) "acts" (cdr pair)
-                                 "retain" retain "a1-layers" k-a1
+                                 "retain" retain "a1-layers" k-a1 "lean" lean
                                  "ov-ar-pg" ov-ar-pg "ring" (get base "ring")
                                  "c" (get base "c") "m-c" (get base "m-c") "m-loc" m-loc
                                  "bm" (get base "bm") "b-local" (get base "b-local")
-                                 "off0" (get base "off0") "off1" (get base "off1") "ce-chunk" ce-chunk
+                                 "off0" (get base "off0") "off1" (get base "off1")
+                                 "rope-off0" (get base "rope-off0") "rope-off1" (get base "rope-off1")
+                                 "ce-chunk" ce-chunk "mlp-chunk" (pick-ce-chunk m-loc 2048)
                                  "cos" (get base "cos") "sin" (get base "sin")
                                  "state" (get base "state") "olist" (get base "olist")
                                  "z" (get base "z") "zlist" (get base "zlist")
@@ -903,7 +942,9 @@
            (rcfg (ra/make-ringattncfg (get base "bm") (get dm "hl") (get dm "kvl")
                                       (pt/ptopts-seq opts) (get dm "dh") (pt/ptopts-bf16 opts)
                                       (f64/ 1.0 (f64sqrt (f64 (get dm "dh"))))))
-           (rr (ra/ring-attn-new-tracked! sess (get mesh "cp-pg") (get mesh "cpr") (get mesh "cp") rcfg t)))
+           (rr (if (get base "lean")
+                 (ra/ring-attn-new-lean-tracked! sess (get mesh "cp-pg") (get mesh "cpr") (get mesh "cp") rcfg t)
+                 (ra/ring-attn-new-tracked! sess (get mesh "cp-pg") (get mesh "cpr") (get mesh "cp") rcfg t))))
       (if (not (eq (vec-ref rr 0) 'ok))
         (vec 'err (vec-ref rr 1) (put (put rb "ring-ep" (vec-ref rr 2)) "ring-evs" (vec-ref rr 3)))
         (let ((ring (vec-ref rr 1)))
@@ -926,6 +967,51 @@
                                      (put (put base "ev-ready" ev-ready) "ev-done" ev-done)
                                      (put rb1 "ev-done" ev-done))))))))
 
+  ;; Reaches unanimous cross-rank consensus on lean phase-scoped mode (seq=4997) BEFORE allocating parameter slabs.
+  (def- decide-lean-mode! ((sess rt/RtSession) (mesh any) (opts pt/PtOpts)) -> bool (!io !fs !net !try)
+    (let* ((cp (get mesh "cp")) (tp (get mesh "tp")) (world (get mesh "world"))
+           (bf (pt/ptopts-bf16 opts)) (nm (pt/ptopts-n-micro opts))
+           (cand (and bf (fx> cp 1) (fx= tp 1) (fx= nm 1))))
+      (if (not cand)
+        nil
+        (let* ((mode (info-int-or sess "cp_ac" -1))
+               (vtot (info-int-or sess "vram_total" 0))
+               (hi-vram-thr (fx* 96 1073741824))
+               (loc (or (fx= mode 1)
+                        (and (fx= mode -1)
+                             (or (fx<= vtot 0) (fx< vtot hi-vram-thr))))))
+          (if (fx<= world 1)
+            loc
+            (let* (((v0 !f32-vec) (f32-vec-make 1 (if loc 1.0 0.0)))
+                   (vote (must (rt/rt-upload-f32 sess v0) "cp lean vote alloc")))
+              (must (rt/rt-dist-allreduce-into sess (get mesh "world-pg") 4997 "sum" vote vote) "cp lean vote ar")
+              (must (rt/rt-sync sess) "cp lean vote sync")
+              (let* ((vvec (must (rt/rt-download-f32 sess vote) "cp lean vote dl"))
+                     (sv (f32-vec-ref vvec 0))
+                     (thr (f64- (f64 world) 0.5))
+                     (ok (and (f64= sv sv) (not (f64< sv thr)))))
+                (must (rt/rt-free sess vote) "cp lean vote free")
+                ok)))))))
+
+  ;; Builds compact rank-local [2*c, half] cos/sin RoPE tables from [s-tot, half] BEFORE parameter
+  ;; allocation so peak_bytes is unaffected.
+  (def- alloc-compact-rope! ((sess rt/RtSession) (s-tot i64) (c i64) (off0 i64) (off1 i64)
+                             (half i64) (theta f64)) -> (pair i64 i64) (!io !net !try)
+    (let* ((n-full (fx* s-tot half)) (n-c (fx* c half)) (n-loc (fx* 2 n-c))
+           (cf (alloc! sess "f32" n-full "cp rope cf"))
+           (sf (alloc! sess "f32" n-full "cp rope sf"))
+           (_r (must (xf/xf-call! sess "PT_ROPE_TABLE"
+                                  (list (str cf) (str sf) (str s-tot) (str half) (str theta))) "cp rope full"))
+           (cos (alloc! sess "f32" n-loc "cp cos"))
+           (sin (alloc! sess "f32" n-loc "cp sin")))
+      (must (xf/xf-call! sess "PT_COPY" (list (at cos 0) (at cf (fx* off0 half)) (str n-c))) "cp rope c0")
+      (must (xf/xf-call! sess "PT_COPY" (list (at cos n-c) (at cf (fx* off1 half)) (str n-c))) "cp rope c1")
+      (must (xf/xf-call! sess "PT_COPY" (list (at sin 0) (at sf (fx* off0 half)) (str n-c))) "cp rope s0")
+      (must (xf/xf-call! sess "PT_COPY" (list (at sin n-c) (at sf (fx* off1 half)) (str n-c))) "cp rope s1")
+      (must (rt/rt-free sess cf) "cp rope free cf")
+      (must (rt/rt-free sess sf) "cp rope free sf")
+      (cons cos sin)))
+
   ;; Allocates mandatory buffers, optimizer lists (tracked in rb), events, ring, and tail.
   (def- cp-engine-build-base! ((sess rt/RtSession) (mesh any) (md pt/PtModel) (opts pt/PtOpts)
                                (b-local i64) (bm i64) (rb any)) -> any (!io !fs !net !try)
@@ -934,6 +1020,7 @@
                   (let* ((cp (get mesh "cp")) (cpr (get mesh "cpr")) (tp (get mesh "tp")) (tpr (get mesh "tpr"))
                          (dp (get mesh "dp")) (s-tot (pt/ptopts-seq opts)) (nm (pt/ptopts-n-micro opts))
                          (two-cp (fx* 2 cp)) (bf (pt/ptopts-bf16 opts)) (adt (if bf "bf16" "f32"))
+                         (lean (decide-lean-mode! sess mesh opts))
                          (dm (dims md tp)) (c (fx/ s-tot two-cp))
                          (m-c (fx* bm c)) (m-loc (fx* 2 m-c))
                          (off0 (fx* cpr c)) (off1 (fx* (fx- (fx- two-cp 1) cpr) c))
@@ -944,22 +1031,41 @@
                                        ((and (fx> cp 1) (fx= dp 1)) (get mesh "cp-pg"))
                                        ((and (fx> dp 1) (fx= cp 1)) (get mesh "dp-pg"))
                                        (t -1)))
-                         (bufs (make-bufs! sess dm opts tpr))
-                         (xs (alloc-xs! sess (get dm "L") (fx* m-loc (get dm "d")) nil))
-                         (sa (alloc-saved-attn! sess (get dm "L") adt nq-c (fx* bm (fx* (get dm "hl") c))))
-                         (scr0 (alloc-scratch! sess dm opts adt m-loc bm c nm))
                          (half (fx/ (get dm "dh") 2))
-                         (p-rope (if (fx> s-tot (get dm "smax")) s-tot (get dm "smax")))
-                         (cos (alloc! sess "f32" (fx* p-rope half) "cp cos"))
-                         (sin (alloc! sess "f32" (fx* p-rope half) "cp sin"))
-                         (_r (must (xf/xf-call! sess "PT_ROPE_TABLE"
-                                                (list (str cos) (str sin) (str p-rope)
-                                                      (str half) (str (pt/ptmodel-theta md)))) "cp rope"))
+                         (rope-pair (if lean
+                                      (alloc-compact-rope! sess s-tot c off0 off1 half (pt/ptmodel-theta md))
+                                      nil))
+                         (bufs (make-bufs! sess dm opts tpr lean))
+                         (xs (if lean nil (alloc-xs! sess (get dm "L") (fx* m-loc (get dm "d")) nil)))
+                         (sa (if lean
+                               nil
+                               (alloc-saved-attn! sess (get dm "L") adt nq-c (fx* bm (fx* (get dm "hl") c)))))
+                         (scr0 (if lean
+                                 (alloc-lean-scratch! sess dm m-loc nm)
+                                 (alloc-scratch! sess dm opts adt m-loc bm c nm)))
+                         (cos (if lean
+                                (car rope-pair)
+                                (let ((p-rope (if (fx> s-tot (get dm "smax")) s-tot (get dm "smax"))))
+                                  (alloc! sess "f32" (fx* p-rope half) "cp cos"))))
+                         (sin (if lean
+                                (cdr rope-pair)
+                                (let ((p-rope (if (fx> s-tot (get dm "smax")) s-tot (get dm "smax"))))
+                                  (alloc! sess "f32" (fx* p-rope half) "cp sin"))))
+                         (_r (if lean
+                               nil
+                               (let ((p-rope (if (fx> s-tot (get dm "smax")) s-tot (get dm "smax"))))
+                                 (must (xf/xf-call! sess "PT_ROPE_TABLE"
+                                                    (list (str cos) (str sin) (str p-rope)
+                                                          (str half) (str (pt/ptmodel-theta md)))) "cp rope"))))
                          (state (must (co/optim-state-new! sess 65536.0 2.0 0.5 2000) "cp optim state"))
-                         (tuples (map-go! bufs (lambda (b) (buf-tuple b bf)) nil))
-                         (olist (must (co/optim-pack-list! sess (if bf "AMP" "ADAM") tuples nil 0) "cp olist")))
-                    (map "dm" dm "c" c "m-c" m-c "m-loc" m-loc "bm" bm "b-local" b-local
-                         "off0" off0 "off1" off1 "nq-c" nq-c "nkv-c" nkv-c
+                         (olist (if lean
+                                  nil
+                                  (let ((tuples (map-go! bufs (lambda (b) (buf-tuple b bf)) nil)))
+                                    (must (co/optim-pack-list! sess (if bf "AMP" "ADAM") tuples nil 0) "cp olist")))))
+                    (map "dm" dm "c" c "m-c" m-c "m-loc" m-loc "bm" bm "b-local" b-local "lean" lean
+                         "off0" off0 "off1" off1
+                         "rope-off0" (if lean 0 off0) "rope-off1" (if lean c off1)
+                         "nq-c" nq-c "nkv-c" nkv-c
                          "cand-ov-pg" cand-ov-pg "bufs" bufs "xs" xs "sa" sa "scr0" scr0
                          "cos" cos "sin" sin "state" state "olist" olist))))))
       (if (not (eq (vec-ref r0 0) 'ok))
@@ -1047,8 +1153,24 @@
   ;; keeping the mesh reusable; any world > 1 operational failure before or during schedule/commit
   ;; consensus (including pre-epoch prepare/push) unwinds local GPU state and surfaces
   ;; cp-mesh-invalidated: so callers know the distributed mesh must be recreated.
+  ;; Returns true when sess was invalidated in process memory by an incomplete rollback or abort.
+  (def- cp-session-invalidated? ((sess rt/RtSession)) -> bool
+    (rt/rt-session-invalidated? sess))
+
+  ;; Atomically marks sess invalidated in process memory so all subsequent CP ops fail closed.
+  (def- cp-invalidate-session! ((sess rt/RtSession)) -> any
+    (rt/rt-session-invalidate! sess))
+
+  ;; Strips a leading cp-rollback-incomplete prefix to avoid nesting it on re-wrap.
+  (def- strip-inc-prefix ((msg str)) -> str
+    (let ((pfx "cp-rollback-incomplete: recreate session | "))
+      (if (s/starts-with msg pfx) (sub msg (len pfx) (len msg)) msg)))
+
   (def cp-engine-new! ((sess rt/RtSession) (mesh any) (md pt/PtModel) (opts pt/PtOpts))
     -> CpEngine (!io !fs !net !try)
+    (if (cp-session-invalidated? sess)
+      (error "cp-rollback-incomplete: recreate session | session invalidated")
+      nil)
     (let* ((cp (get mesh "cp")) (tp (get mesh "tp")) (dp (get mesh "dp")) (world (get mesh "world"))
            (s-tot (pt/ptopts-seq opts)) (nm (pt/ptopts-n-micro opts)) (bg (pt/ptopts-b-global opts))
            (two-cp (fx* 2 cp)))
@@ -1122,11 +1244,469 @@
                                         (if zlist
                                           (must (co/optim-list-free! sess zlist) "cp free zlist")
                                           nil)))))
-             (e8 (keep-err e7 (xa-try (lambda () (must (co/optim-list-free! sess (eg e "olist")) "cp free olist")))))
+             (e8 (keep-err e7 (xa-try (lambda ()
+                                        (if (eg e "olist")
+                                          (must (co/optim-list-free! sess (eg e "olist")) "cp free olist")
+                                          nil)))))
              (e9 (if (and tail-ok ring-ok)
                    (keep-err e8 (xa-try (lambda () (must (rt/rt-epoch-pop sess nil) "cp epoch pop"))))
                    e8)))
         (if e9 (error (str e9)) t))))
+
+  ;; Lean Phase-Scoped CP Step (Zero Permanent BF16 Weight/Grad/Activation Overlap)
+
+  ;; Frees a list of optional CUDA slot handles (> 0).
+  (def- free-slots! ((sess rt/RtSession) (hs (list i64))) -> any (!io !net !try)
+    (if (null hs)
+      nil
+      (let ((h (car hs)))
+        (if (fx> h 0) (must (rt/rt-free sess h) "cp lean free") nil)
+        (free-slots! sess (cdr hs)))))
+
+  ;; Launches async gradient AllReduce for an explicit gradient slot handle when overlap is active.
+  (def- maybe-ov-ar-slot! ((e CpEngine) (g-slot i64)) -> any (!io !net !try)
+    (let ((pg (eg e "ov-ar-pg")))
+      (if (fx>= pg 0) (comm-ar! e pg g-slot "mean") nil)))
+
+  ;; Reduces a list of explicit gradient slot handles across pg via stream-ordered DIST_ALLREDUCE.
+  (def- ar-slots-go! ((sess rt/RtSession) (pg i64) (gs (list i64)) (seq i64)) -> any (!io !net !try)
+    (if (null gs)
+      nil
+      (let ((g (car gs)))
+        (must (rt/rt-dist-allreduce-into sess pg seq "mean" g g) "cp lean hr ar mean")
+        (ar-slots-go! sess pg (cdr gs) (fx+ seq 1)))))
+
+  ;; Chunked SwiGLU MLP forward over rows [ci*mc, (ci+1)*mc) into ao[r0..].
+  (def- lean-mlp-fwd-chunks! ((e CpEngine) (w-lay i64) (h1 i64) (ao i64) (a1 i64) (a2 i64)
+                              (ci i64) (n-ch i64) (mc i64)) -> any (!io !net !try)
+    (if (fx>= ci n-ch)
+      nil
+      (let ((sess (es e)) (d (dv e "d")) (ffl (dv e "ffl")) (r0 (fx* ci mc)))
+        (lin-fwd! e (at h1 (fx* r0 d)) (at w-lay (dv e "o-w1")) a1 mc (fx* 2 ffl) d)
+        (must (cs/cs-swiglu-fwd! sess a1 a2 mc ffl 0) "cp lean swiglu fwd")
+        (lin-fwd! e a2 (at w-lay (dv e "o-w2")) (at ao (fx* r0 d)) mc d ffl)
+        (lean-mlp-fwd-chunks! e w-lay h1 ao a1 a2 (fx+ ci 1) n-ch mc))))
+
+  ;; Chunked SwiGLU MLP recompute + backward over rows [ci*mc, (ci+1)*mc) using in-place a1/a2.
+  (def- lean-mlp-bwd-chunks! ((e CpEngine) (w-lay i64) (g-lay i64) (h1 i64) (dxl i64) (ao i64)
+                              (a1 i64) (a2 i64) (ci i64) (n-ch i64) (mc i64)) -> any (!io !net !try)
+    (if (fx>= ci n-ch)
+      nil
+      (let ((sess (es e)) (d (dv e "d")) (ffl (dv e "ffl")) (r0 (fx* ci mc)))
+        (lin-fwd! e (at h1 (fx* r0 d)) (at w-lay (dv e "o-w1")) a1 mc (fx* 2 ffl) d)
+        (must (cs/cs-swiglu-fwd! sess a1 a2 mc ffl 0) "cp lean bwd swiglu fwd")
+        (lin-dw! e (at dxl (fx* r0 d)) a2 (at g-lay (dv e "o-w2")) mc d ffl)
+        (lin-dx! e (at dxl (fx* r0 d)) (at w-lay (dv e "o-w2")) a2 mc d ffl)
+        (must (cs/cs-swiglu-bwd! sess a1 a2 a1 mc ffl 0) "cp lean swiglu bwd")
+        (lin-dx! e a1 (at w-lay (dv e "o-w1")) (at ao (fx* r0 d)) mc (fx* 2 ffl) d)
+        (lin-dw! e a1 (at h1 (fx* r0 d)) (at g-lay (dv e "o-w1")) mc (fx* 2 ffl) d)
+        (lean-mlp-bwd-chunks! e w-lay g-lay h1 dxl ao a1 a2 (fx+ ci 1) n-ch mc))))
+
+  ;; Runs one lean forward layer l with explicit buffer b, returning (x-next . (so0 so1 sl0 sl1))
+  ;; with ring-fwd & scratch scoped strictly to their sub-phases.
+  (def- lean-fwd-layer! ((e CpEngine) (b CpBuf) (x-in i64) (w-lay i64) (h1 i64) (inv1 i64))
+    -> (pair i64 (list i64)) (!io !net !try)
+    (let* ((sess (es e)) (m-loc (eg e "m-loc")) (m-c (eg e "m-c"))
+           (bm (eg e "bm")) (c (eg e "c")) (roff0 (eg e "rope-off0")) (roff1 (eg e "rope-off1"))
+           (d (dv e "d")) (dh (dv e "dh")) (hl (dv e "hl")) (kvl (dv e "kvl"))
+           (qkvl (dv e "qkvl")) (hdl (dv e "hdl")) (ffl (dv e "ffl"))
+           (eps (pt/ptmodel-eps (cpengine-model e))) (ov (pt/ptopts-overlap (cpengine-opts e)))
+           (nq-c (fx* bm (fx* hl (fx* c dh)))) (nkv-c (fx* bm (fx* kvl (fx* c dh))))
+           (q-rows (fx* bm (fx* hl c))) (mc (eg e "mlp-chunk")) (n-ch (fx/ m-loc mc)))
+      (must (xf/xf-cast! sess (cpbuf-p b) w-lay (cpbuf-n b)) "cp lean cast w fwd")
+      (must (xf/xf-rmsnorm-fwd! sess x-in (at w-lay 0) h1 inv1 m-loc d eps) "cp lean rms1")
+      (let* ((qkv (alloc! sess "bf16" (fx* m-loc qkvl) "cp lean qkv"))
+             (qkv1 (at qkv (fx* m-c qkvl)))
+             (_q (lin-fwd! e h1 (at w-lay (dv e "o-qkv")) qkv m-loc qkvl d))
+             (q0 (alloc! sess "bf16" nq-c "cp lean q0")) (q1 (alloc! sess "bf16" nq-c "cp lean q1"))
+             (k0 (alloc! sess "bf16" nkv-c "cp lean k0")) (k1 (alloc! sess "bf16" nkv-c "cp lean k1"))
+             (v0 (alloc! sess "bf16" nkv-c "cp lean v0")) (v1 (alloc! sess "bf16" nkv-c "cp lean v1")))
+        (must (xf/xf-rope-fwd! sess (list qkv nil nil) (list q0 nil nil)
+                               (eg e "cos") (eg e "sin") bm c hl dh 1 0 qkvl 1 0 nil roff0) "cp lean rope q0")
+        (must (xf/xf-rope-fwd! sess (list (at qkv hdl) (at qkv (fx+ hdl (fx* kvl dh))) nil)
+                               (list k0 v0 nil) (eg e "cos") (eg e "sin")
+                               bm c kvl dh 1 0 qkvl 1 0 nil roff0) "cp lean rope kv0")
+        (must (xf/xf-rope-fwd! sess (list qkv1 nil nil) (list q1 nil nil)
+                               (eg e "cos") (eg e "sin") bm c hl dh 1 0 qkvl 1 0 nil roff1) "cp lean rope q1")
+        (must (xf/xf-rope-fwd! sess (list (at qkv (fx+ (fx* m-c qkvl) hdl))
+                                          (at qkv (fx+ (fx* m-c qkvl) (fx+ hdl (fx* kvl dh)))) nil)
+                               (list k1 v1 nil) (eg e "cos") (eg e "sin")
+                               bm c kvl dh 1 0 qkvl 1 0 nil roff1) "cp lean rope kv1")
+        (must (rt/rt-free sess qkv) "cp lean free qkv")
+        (let* ((so0 (alloc! sess "bf16" nq-c "cp lean so0")) (so1 (alloc! sess "bf16" nq-c "cp lean so1"))
+               (sl0 (alloc! sess "f32" q-rows "cp lean sl0")) (sl1 (alloc! sess "f32" q-rows "cp lean sl1"))
+               (rf (ra/ring-attn-alloc-fwd! (eg e "ring"))))
+          (ra/ring-attn-fwd-save! (ra/ring-attn-with-io rf so0 so1 sl0 sl1) q0 q1 k0 k1 v0 v1 ov)
+          (ra/ring-attn-free-fwd! rf)
+          (free-slots! sess (list q0 q1 k0 k1 v0 v1))
+          (let* ((om (alloc! sess "bf16" (fx* m-loc hdl) "cp lean om"))
+                 (ao (alloc! sess "bf16" (fx* m-loc d) "cp lean ao"))
+                 (x1 (alloc! sess "f32" (fx* m-loc d) "cp lean x1")))
+            (must (xf/xf-rope-fwd! sess (list so0 nil nil) (list om nil nil)
+                                   nil nil bm c hl dh 0 1 0 0 hdl nil 0) "cp lean merge o0")
+            (must (xf/xf-rope-fwd! sess (list so1 nil nil) (list (at om (fx* m-c hdl)) nil nil)
+                                   nil nil bm c hl dh 0 1 0 0 hdl nil 0) "cp lean merge o1")
+            (lin-fwd! e om (at w-lay (dv e "o-o")) ao m-loc d hdl)
+            (must (rt/rt-free sess om) "cp lean free om")
+            (must (xf/xf-residual-rmsnorm-fwd! sess x-in ao nil (at w-lay d) x1 h1 inv1 m-loc d eps) "cp lean rms2")
+            (let ((a1 (alloc! sess "bf16" (fx* mc (dv e "w1rows")) "cp lean a1"))
+                  (a2 (alloc! sess "bf16" (fx* mc ffl) "cp lean a2")))
+              (lean-mlp-fwd-chunks! e w-lay h1 ao a1 a2 0 n-ch mc)
+              (free-slots! sess (list a1 a2)))
+            (let ((f32tmp (alloc! sess "f32" (fx* m-loc d) "cp lean f32tmp"))
+                  (md (fx* m-loc d)))
+              (must (xf/xf-cast! sess ao f32tmp md) "cp lean cast mo")
+              (must (ra/scale8-add-inplace! sess x1 f32tmp md) "cp lean add resid")
+              (free-slots! sess (list f32tmp ao)))
+            (cons x1 (list so0 so1 sl0 sl1)))))))
+
+  ;; Forward loop over lean layers [l, nlay) in O(L), returning (list xL xs-rev sa-rev bufs-rev).
+  (def- lean-fwd-layers! ((e CpEngine) (l i64) (nlay i64) (lay-bs (list CpBuf)) (x-cur i64)
+                          (w-lay i64) (h1 i64) (inv1 i64) (xs-rev (list i64))
+                          (sa-rev (list (list i64))) (bs-rev (list CpBuf)))
+    -> (list any) (!io !net !try)
+    (if (fx>= l nlay)
+      (list x-cur xs-rev sa-rev bs-rev)
+      (let* ((b (car lay-bs))
+             (res (lean-fwd-layer! e b x-cur w-lay h1 inv1)))
+        (lean-fwd-layers! e (fx+ l 1) nlay (cdr lay-bs) (car res) w-lay h1 inv1
+                          (cons x-cur xs-rev) (cons (cdr res) sa-rev) (cons b bs-rev)))))
+
+  ;; Chunked Cross-Entropy loop for lean head phase with explicit handles.
+  (def- lean-head-chunks-go! ((e CpEngine) (w-head i64) (g-head i64) (hf i64) (dh i64)
+                              (logits i64) (nll i64) (ci i64) (n-ce i64) (ce-chunk i64) (ce-scale f64))
+    -> any (!io !net !try)
+    (if (fx>= ci n-ce)
+      nil
+      (let* ((sess (es e)) (d (dv e "d")) (v (dv e "v"))
+             (row0 (fx* ci ce-chunk)) (hf-c (at hf (fx* row0 d)))
+             (dh-c (at dh (fx* row0 d))) (tgt-c (at (sc e "tgt-mb") row0)))
+        (lin-fwd! e hf-c (at w-head (dv e "o-lm")) logits ce-chunk v d)
+        (must (pt/pt-xent! sess logits tgt-c logits nll (sc e "loss1") ce-chunk v ce-scale) "cp lean xent")
+        (must (xf/xf-gemm! sess (sc e "loss1") (sc e "one") (sc e "loss")
+                           1 1 1 1 nil nil -1 -1 -1 -1 -1 -1 ce-scale 1.0)
+              "cp lean loss acc")
+        (lin-dx! e logits (at w-head (dv e "o-lm")) dh-c ce-chunk v d)
+        (lin-dw! e logits hf-c (at g-head (dv e "o-lm")) ce-chunk v d)
+        (lean-head-chunks-go! e w-head g-head hf dh logits nll (fx+ ci 1) n-ce ce-chunk ce-scale))))
+
+  ;; Lean chunked LM head forward + backward: frees xL, logits, nll, w-head immediately and returns
+  ;; (list g-head dx dxl).
+  (def- lean-head! ((e CpEngine) (xL i64)) -> (list i64) (!io !net !try)
+    (let* ((sess (es e)) (m-loc (eg e "m-loc")) (d (dv e "d")) (v (dv e "v"))
+           (hb (buf-head e)) (nh (cpbuf-n hb))
+           (ce-chunk (eg e "ce-chunk")) (n-ce (fx/ m-loc ce-chunk))
+           (ce-scale (f64/ 1.0 (f64 n-ce)))
+           (w-head (alloc! sess "bf16" nh "cp lean w-head"))
+           (_cw (must (xf/xf-cast! sess (cpbuf-p hb) w-head nh) "cp lean cast w-head"))
+           (g-head (alloc! sess "bf16" nh "cp lean g-head"))
+           (_zg (must (xf/xf-zero! sess g-head nh) "cp lean zero g-head"))
+           (hf (alloc! sess "bf16" (fx* m-loc d) "cp lean hf"))
+           (dh (alloc! sess "bf16" (fx* m-loc d) "cp lean dh"))
+           (invf (alloc! sess "f32" m-loc "cp lean invf"))
+           (logits (alloc! sess "bf16" (fx* ce-chunk v) "cp lean logits"))
+           (nll (alloc! sess "f32" ce-chunk "cp lean nll")))
+      (must (xf/xf-rmsnorm-fwd! sess xL (at w-head 0) hf invf m-loc d
+                                (pt/ptmodel-eps (cpengine-model e))) "cp lean rmsf")
+      (lean-head-chunks-go! e w-head g-head hf dh logits nll 0 n-ce ce-chunk ce-scale)
+      (free-slots! sess (list logits nll hf))
+      (let ((dx (alloc! sess "f32" (fx* m-loc d) "cp lean dx"))
+            (dxl (alloc! sess "bf16" (fx* m-loc d) "cp lean dxl")))
+        (norm-bwd-to! e dh xL (at w-head 0) invf nil dx dxl (ng-tok e (dv e "L") 0))
+        (must (xf/xf-cast! sess (ng-tok e (dv e "L") 0) (at g-head 0) d) "cp lean cast ngf")
+        (free-slots! sess (list xL dh invf w-head))
+        (maybe-ov-ar-slot! e g-head)
+        (list g-head dx dxl))))
+
+  ;; Runs one lean backward layer l with explicit buffer b and phase-split MLP/Attn recompute,
+  ;; releasing sa[l] and xs[l] immediately; returns (g-lay . dxl-next).
+  (def- lean-bwd-layer! ((e CpEngine) (l i64) (b CpBuf) (x-in i64) (sa-l (list i64)) (w-lay i64)
+                          (h1 i64) (inv1 i64) (dx i64) (dxl i64)) -> (pair i64 i64) (!io !net !try)
+    (let* ((sess (es e)) (nl (cpbuf-n b))
+           (m-loc (eg e "m-loc")) (m-c (eg e "m-c")) (bm (eg e "bm")) (c (eg e "c"))
+           (roff0 (eg e "rope-off0")) (roff1 (eg e "rope-off1"))
+           (d (dv e "d")) (dh (dv e "dh")) (hl (dv e "hl")) (kvl (dv e "kvl"))
+           (qkvl (dv e "qkvl")) (hdl (dv e "hdl")) (ffl (dv e "ffl"))
+           (eps (pt/ptmodel-eps (cpengine-model e)))
+           (nq-c (fx* bm (fx* hl (fx* c dh)))) (nkv-c (fx* bm (fx* kvl (fx* c dh))))
+           (q-rows (fx* bm (fx* hl c))) (mc (eg e "mlp-chunk")) (n-ch (fx/ m-loc mc))
+           (so0 (nth 0 sa-l)) (so1 (nth 1 sa-l)) (sl0 (nth 2 sa-l)) (sl1 (nth 3 sa-l))
+           (g-lay (alloc! sess "bf16" nl "cp lean g-lay")))
+      (must (xf/xf-zero! sess g-lay nl) "cp lean zero g-lay")
+      (must (xf/xf-cast! sess (cpbuf-p b) w-lay nl) "cp lean cast w bwd")
+      ;; Phase 4A: MLP recompute + backward (ring-b NOT live!)
+      (let* ((om (alloc! sess "bf16" (fx* m-loc hdl) "cp lean om"))
+             (ao (alloc! sess "bf16" (fx* m-loc d) "cp lean ao"))
+             (x1 (alloc! sess "f32" (fx* m-loc d) "cp lean x1")))
+        (must (xf/xf-rope-fwd! sess (list so0 nil nil) (list om nil nil)
+                               nil nil bm c hl dh 0 1 0 0 hdl nil 0) "cp lean bwd merge o0")
+        (must (xf/xf-rope-fwd! sess (list so1 nil nil) (list (at om (fx* m-c hdl)) nil nil)
+                               nil nil bm c hl dh 0 1 0 0 hdl nil 0) "cp lean bwd merge o1")
+        (lin-fwd! e om (at w-lay (dv e "o-o")) ao m-loc d hdl)
+        (must (xf/xf-residual-rmsnorm-fwd! sess x-in ao nil (at w-lay d) x1 h1 inv1 m-loc d eps) "cp lean bwd rms2")
+        (let ((a1 (alloc! sess "bf16" (fx* mc (dv e "w1rows")) "cp lean bwd a1"))
+              (a2 (alloc! sess "bf16" (fx* mc ffl) "cp lean bwd a2")))
+          (lean-mlp-bwd-chunks! e w-lay g-lay h1 dxl ao a1 a2 0 n-ch mc)
+          (free-slots! sess (list a1 a2)))
+        (norm-bwd-to! e ao x1 (at w-lay d) inv1 dx dx dxl (ng-tok e l d))
+        (free-slots! sess (list x1 ao))
+        ;; Phase 4B: W_o backward -> free dxl & om before QKV + Ring backward!
+        (lin-dw! e dxl om (at g-lay (dv e "o-o")) m-loc d hdl)
+        (lin-dx! e dxl (at w-lay (dv e "o-o")) om m-loc d hdl)
+        (must (rt/rt-free sess dxl) "cp lean free dxl")
+        (let ((do0 (alloc! sess "bf16" nq-c "cp lean do0"))
+              (do1 (alloc! sess "bf16" nq-c "cp lean do1")))
+          (must (xf/xf-rope-fwd! sess (list om nil nil) (list do0 nil nil)
+                                 nil nil bm c hl dh 0 0 hdl 1 0 nil 0) "cp lean split do0")
+          (must (xf/xf-rope-fwd! sess (list (at om (fx* m-c hdl)) nil nil) (list do1 nil nil)
+                                 nil nil bm c hl dh 0 0 hdl 1 0 nil 0) "cp lean split do1")
+          (must (rt/rt-free sess om) "cp lean free om")
+          ;; Recompute QKV + RoPE, free qkv before allocating ring-b!
+          (must (xf/xf-rmsnorm-fwd! sess x-in (at w-lay 0) h1 inv1 m-loc d eps) "cp lean bwd rms1")
+          (let* ((qkv (alloc! sess "bf16" (fx* m-loc qkvl) "cp lean bwd qkv"))
+                 (qkv1 (at qkv (fx* m-c qkvl)))
+                 (_q (lin-fwd! e h1 (at w-lay (dv e "o-qkv")) qkv m-loc qkvl d))
+                 (q0 (alloc! sess "bf16" nq-c "cp lean bq0")) (q1 (alloc! sess "bf16" nq-c "cp lean bq1"))
+                 (k0 (alloc! sess "bf16" nkv-c "cp lean bk0")) (k1 (alloc! sess "bf16" nkv-c "cp lean bk1"))
+                 (v0 (alloc! sess "bf16" nkv-c "cp lean bv0")) (v1 (alloc! sess "bf16" nkv-c "cp lean bv1")))
+            (must (xf/xf-rope-fwd! sess (list qkv nil nil) (list q0 nil nil)
+                                   (eg e "cos") (eg e "sin") bm c hl dh 1 0 qkvl 1 0 nil roff0) "cp lean brope q0")
+            (must (xf/xf-rope-fwd! sess (list (at qkv hdl) (at qkv (fx+ hdl (fx* kvl dh))) nil)
+                                   (list k0 v0 nil) (eg e "cos") (eg e "sin")
+                                   bm c kvl dh 1 0 qkvl 1 0 nil roff0) "cp lean brope kv0")
+            (must (xf/xf-rope-fwd! sess (list qkv1 nil nil) (list q1 nil nil)
+                                   (eg e "cos") (eg e "sin") bm c hl dh 1 0 qkvl 1 0 nil roff1) "cp lean brope q1")
+            (must (xf/xf-rope-fwd! sess (list (at qkv (fx+ (fx* m-c qkvl) hdl))
+                                              (at qkv (fx+ (fx* m-c qkvl) (fx+ hdl (fx* kvl dh)))) nil)
+                                   (list k1 v1 nil) (eg e "cos") (eg e "sin")
+                                   bm c kvl dh 1 0 qkvl 1 0 nil roff1) "cp lean brope kv1")
+            (must (rt/rt-free sess qkv) "cp lean free bwd qkv")
+            (let* ((rb (ra/ring-attn-alloc-bwd! (eg e "ring")))
+                   (_n0 (must (ra/ring-attn-lse-to-norm! sess sl0 (ra/ring-attn-norm0 rb) q-rows t) "cp lean norm0"))
+                   (_n1 (must (ra/ring-attn-lse-to-norm! sess sl1 (ra/ring-attn-norm1 rb) q-rows t) "cp lean norm1"))
+                   (rs2 (ra/ring-attn-bwd! (ra/ring-attn-with-io rb so0 so1 sl0 sl1)
+                                           q0 q1 k0 k1 v0 v1 do0 do1)))
+              (free-slots! sess (list q0 q1 k0 k1 v0 v1 do0 do1 so0 so1 sl0 sl1))
+              (let* ((dqkv (alloc! sess "bf16" (fx* m-loc qkvl) "cp lean dqkv"))
+                     (dqkv1 (at dqkv (fx* m-c qkvl))))
+                (must (xf/xf-rope-bwd! sess (list (ra/ring-attn-dq0 rs2) nil nil) (list dqkv nil nil)
+                                       (eg e "cos") (eg e "sin") bm c hl dh 1 1 0 0 qkvl nil roff0) "cp lean rbwd q0")
+                (must (xf/xf-rope-bwd! sess (list (ra/ring-attn-dk0 rs2) (ra/ring-attn-dv0 rs2) nil)
+                                       (list (at dqkv hdl) (at dqkv (fx+ hdl (fx* kvl dh))) nil)
+                                       (eg e "cos") (eg e "sin") bm c kvl dh 1 1 0 0 qkvl nil roff0) "cp lean rbwd kv0")
+                (must (xf/xf-rope-bwd! sess (list (ra/ring-attn-dq1 rs2) nil nil) (list dqkv1 nil nil)
+                                       (eg e "cos") (eg e "sin") bm c hl dh 1 1 0 0 qkvl nil roff1) "cp lean rbwd q1")
+                (must (xf/xf-rope-bwd! sess (list (ra/ring-attn-dk1 rs2) (ra/ring-attn-dv1 rs2) nil)
+                                       (list (at dqkv (fx+ (fx* m-c qkvl) hdl))
+                                             (at dqkv (fx+ (fx* m-c qkvl) (fx+ hdl (fx* kvl dh)))) nil)
+                                       (eg e "cos") (eg e "sin") bm c kvl dh 1 1 0 0 qkvl nil roff1) "cp lean rbwd kv1")
+                (ra/ring-attn-free-bwd! rb)
+                (let ((dh-s (alloc! sess "bf16" (fx* m-loc d) "cp lean dh")))
+                  (lin-dx! e dqkv (at w-lay (dv e "o-qkv")) dh-s m-loc qkvl d)
+                  (lin-dw! e dqkv h1 (at g-lay (dv e "o-qkv")) m-loc qkvl d)
+                  (must (rt/rt-free sess dqkv) "cp lean free dqkv")
+                  (let ((dxl-next (if (fx> l 0) (alloc! sess "bf16" (fx* m-loc d) "cp lean dxl-nxt") 0)))
+                    (norm-bwd-to! e dh-s x-in (at w-lay 0) inv1 dx dx (if (fx> l 0) dxl-next nil) (ng-tok e l 0))
+                    (free-slots! sess (list dh-s x-in))
+                    (must (xf/xf-cast! sess (ng-tok e l 0) (at g-lay 0) (fx* 2 d)) "cp lean cast ng")
+                    (maybe-ov-ar-slot! e g-lay)
+                    (cons g-lay dxl-next))))))))))
+
+  ;; Backward loop over lean layers l down to 0 in O(L) by walking reversed checkpoints/buffers,
+  ;; returning ordered list [g-L0 .. g-L(L-1)].
+  (def- lean-bwd-layers! ((e CpEngine) (l i64) (xs-rev (list i64)) (sas-rev (list (list i64)))
+                          (bs-rev (list CpBuf)) (w-lay i64) (h1 i64) (inv1 i64)
+                          (dx i64) (dxl i64) (g-acc (list i64)))
+    -> (list i64) (!io !net !try)
+    (if (fx< l 0)
+      g-acc
+      (let ((res (lean-bwd-layer! e l (car bs-rev) (car xs-rev) (car sas-rev)
+                                  w-lay h1 inv1 dx dxl)))
+        (lean-bwd-layers! e (fx- l 1) (cdr xs-rev) (cdr sas-rev) (cdr bs-rev)
+                          w-lay h1 inv1 dx (cdr res) (cons (car res) g-acc)))))
+
+  ;; Zips layer parameter buffers [L0..L(L-1)] with matching gradient handles in O(L).
+  (def- zip-lay-items ((bs (list CpBuf)) (gs (list i64)) (acc (list any))) -> (list any)
+    (if (null gs)
+      (reverse acc)
+      (zip-lay-items (cdr bs) (cdr gs) (cons (cons (car bs) (car gs)) acc))))
+
+  ;; Splits (buf . g-slot) list into a prefix whose bf16 w bytes fit within budget (always >= 1 item).
+  (def- take-adamw-batch ((items (list any)) (budget i64) (used i64) (acc (list any)))
+    -> (pair (list any) (list any))
+    (if (null items)
+      (cons (reverse acc) nil)
+      (let* ((it (car items))
+             (wb (fx* (cpbuf-n (car it)) 2)))
+        (if (and (not (null acc)) (fx> (fx+ used wb) budget))
+          (cons (reverse acc) items)
+          (take-adamw-batch (cdr items) budget (fx+ used wb) (cons it acc))))))
+
+  ;; Sums bf16 gradient bytes for a batch of (buf . g-slot) items.
+  (def- batch-g-bytes ((items (list any)) (acc i64)) -> i64
+    (if (null items) acc (batch-g-bytes (cdr items) (fx+ acc (fx* (cpbuf-n (car (car items))) 2)))))
+
+  ;; Returns nil on success or (vec body-error live-list-id cleanup-error). A failed setup or
+  ;; launch hands the id back to rollback before any free. An unconfirmed free is not retried.
+  (def- lean-use-optim-list! ((sess rt/RtSession) (kind str) (n i64) (arity i64) (hs (list i64))
+                             (run (fn (co/OptimList) any (!io !net !try)))) -> any (!io !net !try)
+    (let ((new (xa-try (lambda () (must (co/optim-list-new! sess kind n) "cp lean new optim list")))))
+      (if (not (eq (vec-ref new 0) 'ok))
+        ;; If the reply was lost, the daemon may own a live list id we cannot name.
+        (vec nil nil (str (vec-ref new 1)))
+        (let* ((lid (vec-ref new 1))
+               (r (xa-try (lambda ()
+                            (must (co/optim-list-add! sess lid arity hs) "cp lean add optim list")
+                            (run (must (co/optim-pack! sess lid kind 0) "cp lean pack optim list"))))))
+          (if (not (eq (vec-ref r 0) 'ok))
+            (vec (str (vec-ref r 1)) lid nil)
+            (let ((f (xa-try (lambda () (must (co/optim-list-free-id! sess lid) "cp lean free optim list")))))
+              (if (eq (vec-ref f 0) 'ok) nil (vec nil nil (str (vec-ref f 1))))))))))
+
+  ;; Flattens (p g m v w) records by walking optimizer items and staged weights together.
+  (def- lean-amp-handles ((batch (list any)) (ws (list i64)) (acc (list i64))) -> (list i64)
+    (if (null batch)
+      (reverse acc)
+      (let* ((it (car batch)) (b (car it))
+             (acc1 (cons (cpbuf-m b) (cons (cdr it) (cons (cpbuf-p b) acc)))))
+        (lean-amp-handles (cdr batch) (cdr ws) (cons (car ws) (cons (cpbuf-v b) acc1))))))
+
+  ;; Executes telescoping S9 AMP AdamW batches, retiring weights and grads after each batch.
+  (def- telescoping-adamw-go! ((e CpEngine) (items (list any)) (budget i64)) -> any (!io !net !try)
+    (if (null items)
+      nil
+      (let* ((sess (es e)) (o (cpengine-opts e)) (st (eg e "state"))
+             (sp (take-adamw-batch items budget 0 nil))
+             (batch (car sp)) (rest (cdr sp))
+             (ws (map-go! batch (lambda (it) (alloc! sess "bf16" (cpbuf-n (car it)) "cp lean opt w")) nil))
+             (hs (lean-amp-handles batch ws nil))
+             (fl (co/optim-flags (if (null rest)
+                                   (list 'use-norm 'decoupled 'zero-grad)
+                                   (list 'use-norm 'decoupled 'zero-grad 'no-advance))))
+             (r (lean-use-optim-list! sess "AMP" (length batch) 5 hs
+                  (lambda (ol)
+                    (must (co/optim-adamw! sess ol st (pt/ptopts-lr o) (pt/ptopts-beta1 o) (pt/ptopts-beta2 o)
+                                           (pt/ptopts-eps o) (pt/ptopts-wd o) fl) "cp lean adamw")))))
+        (if r
+          r
+          (progn
+            (free-slots! sess ws)
+            (free-slots! sess (map-go! batch (lambda (it) (cdr it)) nil))
+            (telescoping-adamw-go! e rest (fx+ budget (batch-g-bytes batch 0))))))))
+
+  ;; Runs one complete lean phase-scoped CP training step inside a guarded step epoch.
+  (def- run-lean-step-body! ((e CpEngine)) -> any (!io !net !try)
+    (let* ((sess (es e)) (m-loc (eg e "m-loc")) (d (dv e "d")) (nlay (dv e "L"))
+           (eb (buf-emb e)) (hb (buf-head e)) (ne (cpbuf-n eb))
+           (mesh (eg e "mesh")) (cp (get mesh "cp")) (dp (get mesh "dp")))
+      ;; Phase 0: zero scalar loss & norm grads, load local tokens
+      (must (xf/xf-zero! sess (sc e "loss") 1) "cp lean zero loss")
+      (must (xf/xf-zero! sess (sc e "ng") (fx* (fx+ (fx* 2 nlay) 1) d)) "cp lean zero ng")
+      (must (xf/xf-call! sess "PT_COPY" (list (str (sc e "ids-mb")) (str (sc e "ids")) (str m-loc))) "cp lean ids")
+      (must (xf/xf-call! sess "PT_COPY" (list (str (sc e "tgt-mb")) (str (sc e "tgt")) (str m-loc))) "cp lean tgt")
+      ;; Phase 1: Embedding forward -> free w-emb immediately
+      (let* ((w-emb (alloc! sess "bf16" ne "cp lean w-emb"))
+             (_ce (must (xf/xf-cast! sess (cpbuf-p eb) w-emb ne) "cp lean cast w-emb"))
+             (x0 (alloc! sess "f32" (fx* m-loc d) "cp lean x0")))
+        (must (xf/xf-embed-fwd-v! sess w-emb (sc e "ids-mb") nil x0 m-loc d m-loc m-loc nil
+                                  (dv e "v") 0) "cp lean emb fwd")
+        (must (rt/rt-free sess w-emb) "cp lean free w-emb")
+        ;; Phase 2: Forward layers 0..L-1 (O(L) walk over layer buffers)
+        (let* ((w-lay (alloc! sess "bf16" (dv e "n-layer") "cp lean w-lay"))
+               (h1 (alloc! sess "bf16" (fx* m-loc d) "cp lean h1"))
+               (inv1 (alloc! sess "f32" m-loc "cp lean inv1"))
+               (lay-bs (cdr (eg e "bufs")))
+               (fres (lean-fwd-layers! e 0 nlay lay-bs x0 w-lay h1 inv1 nil nil nil))
+               (xL (nth 0 fres)) (xs-rev (nth 1 fres)) (sas-rev (nth 2 fres)) (bs-rev (nth 3 fres)))
+          (free-slots! sess (list w-lay h1 inv1))
+          ;; Phase 3: Chunked LM head -> frees xL, logits, nll, w-head
+          (let* ((hres (lean-head! e xL))
+                 (g-head (nth 0 hres)) (dx (nth 1 hres)) (dxl (nth 2 hres))
+                 ;; Phase 4: Backward layers L-1..0 -> frees sa[l] & xs[l] per layer in O(L)
+                 (w-lay-b (alloc! sess "bf16" (dv e "n-layer") "cp lean w-lay-b"))
+                 (h1-b (alloc! sess "bf16" (fx* m-loc d) "cp lean h1-b"))
+                 (inv1-b (alloc! sess "f32" m-loc "cp lean inv1-b"))
+                 (g-lays (lean-bwd-layers! e (fx- nlay 1) xs-rev sas-rev bs-rev
+                                           w-lay-b h1-b inv1-b dx dxl nil)))
+            (free-slots! sess (list w-lay-b h1-b inv1-b))
+            ;; Phase 5: Embedding backward (after all xs, sa, ring, scratch freed!)
+            (let ((g-emb (alloc! sess "bf16" ne "cp lean g-emb"))
+                  (dE (alloc! sess "f32" ne "cp lean dE")))
+              (must (xf/xf-zero! sess dE ne) "cp lean zero dE")
+              (must (xf/xf-embed-bwd-v! sess dx (sc e "ids-mb") dE m-loc d m-loc m-loc t (dv e "v")) "cp lean emb bwd")
+              (must (xf/xf-cast! sess dE g-emb ne) "cp lean cast dE")
+              (free-slots! sess (list dE dx))
+              (maybe-ov-ar-slot! e g-emb)
+              ;; Phase 6: Grad sync + S9 global L2 grad-norm + telescoping S9 AMP AdamW
+              (let ((g-all (append (list g-emb) (append g-lays (list g-head)))))
+                (if (fx>= (eg e "ov-ar-pg") 0)
+                  (comm-join! e)
+                  (progn
+                    (if (fx> cp 1) (ar-slots-go! sess (get mesh "cp-pg") g-all 5000) nil)
+                    (if (fx> dp 1) (ar-slots-go! sess (get mesh "dp-pg") g-all 6000) nil)))
+                (let ((r (lean-use-optim-list! sess "G" (length g-all) 1 g-all
+                           (lambda (gl)
+                             (must (co/optim-grad-norm! sess gl (eg e "state") (pt/ptopts-clip (cpengine-opts e))
+                                                       (co/optim-norm-flags nil nil)) "cp lean gn")))))
+                  (if r
+                    r
+                    ;; Order emb+head first (total w == dE bytes), then layers in O(L) forward order.
+                    (let* ((lay-items (zip-lay-items lay-bs g-lays nil))
+                           (items (cons (cons eb g-emb) (cons (cons hb g-head) lay-items)))
+                           (init-budget (fx* ne 4)))
+                      (telescoping-adamw-go! e items init-budget)))))))))))
+
+  ;; Closes the step epoch only after streams, SHM CP peer state, and optimizer list are safe.
+  ;; On incomplete cleanup marks sess invalidated and requires the caller to recreate the session.
+  (def- finish-lean-step! ((e CpEngine) (fault any)) -> any (!io !net !try)
+    (let* ((sess (es e)) (ring (eg e "ring"))
+           (orig-raw (if fault (vec-ref fault 0) nil))
+           (orig (if orig-raw (strip-inc-prefix (str orig-raw)) nil))
+           (lid (if fault (vec-ref fault 1) nil))
+           (cleanup (if fault (vec-ref fault 2) nil))
+           (shm-abort (and (not (null orig)) (s/contains orig "cp-shm-phase-aborted:")))
+           (q (xa-try (lambda () (cp-quiesce! sess (if fault "cp lean step abort" "cp lean step finish")))))
+           (err0 (keep-err cleanup q))
+           (err-shm (cond
+                      (shm-abort
+                       (join-rb-err err0 "shm-cp phase interrupted: peer generation unconfirmed"))
+                      ((and (not (null fault)) (ra/ring-attn-shm-cp-p ring))
+                       (keep-err err0
+                                 (xa-try (lambda ()
+                                           (must (ra/shm-dma-sync! sess (ra/ringattnstate-pg ring))
+                                                 "cp lean shm dma sync")))))
+                      (t err0)))
+           (err1 (if (and (null err-shm) (not (null lid)))
+                   (try-rb-err (xa-try (lambda ()
+                                         (must (co/optim-list-free-id! sess lid)
+                                               "cp lean rollback optim list"))))
+                   err-shm))
+           (p (if (null err1)
+                (xa-try (lambda () (must (rt/rt-epoch-pop sess nil) "cp lean step epoch pop")))
+                nil))
+           (err2 (if p (try-rb-err p) err1)))
+      (cond
+        (err2
+         (let ((detail (str (join-rb-err orig err2))))
+           (cp-invalidate-session! sess)
+           (error (cat "cp-rollback-incomplete: recreate session | " detail))))
+        (orig (error orig))
+        (t (vec-ref p 1)))))
+
+  ;; A successful push has one owner: fail-closed step completion, even if the body throws.
+  (def- run-lean-step! ((e CpEngine)) -> any (!io !net !try)
+    (let* ((sess (es e))
+           (p (xa-try (lambda () (must (rt/rt-epoch-push sess) "cp lean step epoch push")))))
+      (if (not (eq (vec-ref p 0) 'ok))
+        ;; An unconfirmed push can have changed the epoch stack. Do not guess which epoch to pop.
+        (let ((detail (str (vec-ref p 1))))
+          (cp-invalidate-session! sess)
+          (error (cat "cp-rollback-incomplete: recreate session | " detail)))
+        (let ((r (xa-try (lambda () (run-lean-step-body! e)))))
+          (finish-lean-step! e
+                             (if (eq (vec-ref r 0) 'ok)
+                               (vec-ref r 1)
+                               (vec (str (vec-ref r 1)) nil nil)))))))
 
   ;; Uploads this rank's Zig-Zag sequence-sharded token batch for step.
   (def cp-set-batch! ((e CpEngine) (step i64)) -> any (!io !fs !net !try)
@@ -1152,11 +1732,45 @@
           (must (xf/xf-zero! sess (sc e "dE") (dv e "n-emb")) "cp zero dE"))
         nil)))
 
-  ;; Executes one full Context-Parallel training step (all microbatches + CP/DP/TP sync + AdamW).
+  ;; Runs a static-mode step, invalidating the session if an SHM CP ring phase aborts mid-step.
+  (def- run-static-step! ((e CpEngine)) -> any (!io !net !try)
+    (let* ((sess (es e)) (ring (eg e "ring"))
+           (r (xa-try (lambda ()
+                        (zero-step-state! e)
+                        (each! (range 0 (pt/ptopts-n-micro (cpengine-opts e)))
+                               (lambda (mb) (run-micro! e mb)))
+                        (run-optim! e)))))
+      (if (eq (vec-ref r 0) 'ok)
+        (vec-ref r 1)
+        (let* ((raw (str (vec-ref r 1)))
+               (orig (strip-inc-prefix raw))
+               (shm-abort (s/contains orig "cp-shm-phase-aborted:"))
+               (shm-active (ra/ring-attn-shm-cp-p ring)))
+          (if (or shm-abort shm-active)
+            (let* ((q (xa-try (lambda () (cp-quiesce! sess "cp static step abort"))))
+                   (err0 (keep-err nil q))
+                   (err1 (if shm-abort
+                           (join-rb-err err0 "shm-cp phase interrupted: peer generation unconfirmed")
+                           (keep-err err0
+                                     (xa-try (lambda ()
+                                               (must (ra/shm-dma-sync! sess (ra/ringattnstate-pg ring))
+                                                     "cp static shm dma sync")))))))
+              (if err1
+                (let ((detail (str (join-rb-err orig err1))))
+                  (cp-invalidate-session! sess)
+                  (error (cat "cp-rollback-incomplete: recreate session | " detail)))
+                (error orig)))
+            (error raw))))))
+
+  ;; Executes one CP training step. On cp-rollback-incomplete, the session is marked invalidated
+  ;; and subsequent steps are rejected until the caller recreates the runtime session. Resource
+  ;; rollback does not undo weight or optimizer-state updates already submitted by a failed step.
   (def cp-step! ((e CpEngine)) -> any (!io !net !try)
-    (zero-step-state! e)
-    (each! (range 0 (pt/ptopts-n-micro (cpengine-opts e))) (lambda (mb) (run-micro! e mb)))
-    (run-optim! e))
+    (cond
+      ((cp-session-invalidated? (es e))
+       (error "cp-rollback-incomplete: recreate session | session invalidated"))
+      ((eg e "lean") (run-lean-step! e))
+      (t (run-static-step! e))))
 
   ;; Runs n training steps and synchronizes the device.
   (def cp-run-steps! ((e CpEngine) (n i64)) -> any (!io !net !try)
@@ -1202,5 +1816,101 @@
     (let ((mesh (eg e "mesh")))
       (map "m-loc" (eg e "m-loc") "c" (eg e "c") "ce-chunk" (eg e "ce-chunk")
            "cp" (get mesh "cp") "tp" (get mesh "tp") "dp" (get mesh "dp")
-           "retain" (eg e "retain") "a1-layers" (eg e "a1-layers") "ov-ar-pg" (eg e "ov-ar-pg")
-           "b-local" (eg e "b-local")))))
+           "retain" (eg e "retain") "a1-layers" (eg e "a1-layers") "lean" (eg e "lean")
+           "ov-ar-pg" (eg e "ov-ar-pg") "b-local" (eg e "b-local"))))
+
+  ;; Maximum of two i64 values.
+  (def- i64-max ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+  ;; Simulates lean backward phase peak over layers l down to 0, returning peak byte count.
+  (def- sim-lean-bwd-peak ((l i64) (nlay i64) (base i64) (g-head i64) (g-lay i64)
+                           (x-lay i64) (sa-lay i64) (mlp-ws i64) (attn-ws i64) (mx i64)) -> i64
+    (if (fx< l 0)
+      mx
+      (let* ((n-g (fx- nlay l))
+             (n-x (fx+ l 1))
+             (live0 (fx+ base (fx+ g-head (fx+ (fx* n-g g-lay) (fx* n-x (fx+ x-lay sa-lay))))))
+             (pk-l (i64-max (fx+ live0 mlp-ws) (fx+ live0 attn-ws))))
+        (sim-lean-bwd-peak (fx- l 1) nlay base g-head g-lay x-lay sa-lay mlp-ws attn-ws
+                           (i64-max mx pk-l)))))
+
+  ;; Analytical peak VRAM model for BF16 CP Ring Attention (legacy static vs lean phase-scoped).
+  (def cp-vram-accounting ((md pt/PtModel) (cp i64) (dp i64) (b-global i64) (seq i64) (shm-p bool)) -> any
+    (let* ((dm (dims md 1)) (nlay (get dm "L")) (d (get dm "d")) (dh (get dm "dh"))
+           (hl (get dm "hl")) (kvl (get dm "kvl")) (ffl (get dm "ffl"))
+           (qkvl (get dm "qkvl")) (hdl (get dm "hdl")) (w1rows (get dm "w1rows")) (v (get dm "v"))
+           (n-emb (get dm "n-emb")) (n-layer (get dm "n-layer")) (n-head (get dm "n-head"))
+           (tot-p (fx+ n-emb (fx+ (fx* nlay n-layer) n-head)))
+           (bm (fx/ b-global dp)) (c (fx/ seq (fx* 2 cp))) (m-loc (fx* 2 (fx* bm c)))
+           (nq-c (fx* bm (fx* hl (fx* c dh)))) (nkv-c (fx* bm (fx* kvl (fx* c dh))))
+           (q-rows (fx* bm (fx* hl c)))
+           (ce-chunk (pick-ce-chunk m-loc 2048)) (mc (pick-ce-chunk m-loc 2048))
+           (rcfg (ra/make-ringattncfg bm hl kvl seq dh t (f64/ 1.0 (f64sqrt (f64 dh)))))
+           (rv (ra/ring-attn-vram-bytes rcfg cp shm-p))
+           (x-lay (fx* m-loc (fx* d 4)))
+           (sa-lay (fx+ (fx* 2 (fx* nq-c 2)) (fx* 2 (fx* q-rows 4))))
+           (pmv (fx* tot-p 12))
+           (g-all (fx* tot-p 2))
+           (w-lay (fx* n-layer 2)) (w-head (fx* n-head 2))
+           (ng-b (fx* (fx+ (fx* 2 nlay) 1) (fx* d 4)))
+           (rope-leg (fx* 2 (fx* (if (fx> seq (get dm "smax")) seq (get dm "smax")) (fx* (fx/ dh 2) 4))))
+           (rope-lean (fx* 2 (fx* (fx* 2 c) (fx* (fx/ dh 2) 4))))
+           (commit-b (if (fx> (fx* cp dp) 1) 8 0))
+           (tiny-lean (fx+ ng-b (fx+ rope-lean (fx+ (fx* 4 (fx* m-loc 8))
+                                                    (fx+ (fx+ 268 commit-b) (get rv "ninf"))))))
+           ;; Legacy static peak (permanent w/g/dE/logits/rope/xs/sa/scr/ring all live together)
+           (leg-scr (fx+ (fx* 3 (fx* m-loc (fx* d 4)))
+                         (fx+ (fx* 4 (fx* m-loc (fx* d 2)))
+                              (fx+ (fx* m-loc (fx* qkvl 2))
+                                   (fx+ (fx* m-loc (fx* hdl 2))
+                                        (fx+ (fx* 2 (fx* m-loc (fx* w1rows 2)))
+                                             (fx+ (fx* m-loc (fx* ffl 2))
+                                                  (fx+ (fx* 4 (fx* nq-c 2))
+                                                       (fx+ (fx* 4 (fx* nkv-c 2))
+                                                            (fx+ (fx* 2 (fx* m-loc 4))
+                                                                 (fx* 4 (fx* m-loc 8))))))))))))
+           (leg-peak (fx+ (fx* tot-p 16)
+                          (fx+ (fx* n-emb 4)
+                               (fx+ ng-b
+                                    (fx+ rope-leg
+                                         (fx+ (fx* ce-chunk (fx* v 2))
+                                              (fx+ (fx* ce-chunk 4)
+                                                   (fx+ (fx* nlay (fx+ x-lay sa-lay))
+                                                        (fx+ leg-scr (get rv "legacy"))))))))))
+           ;; Lean phase-by-phase exact peaks
+           (base-lean (fx+ pmv tiny-lean))
+           (fwd-attn-ws (fx+ w-lay (fx+ (fx* m-loc (fx* d 2))
+                                        (fx+ (fx* m-loc 4)
+                                             (fx+ (fx* (fx+ (fx* 2 nq-c) (fx* 4 nkv-c)) 2)
+                                                  (get rv "lean-fwd"))))))
+           (fwd-mlp-ws (fx+ w-lay (fx+ (fx* m-loc (fx* d 2))
+                                       (fx+ (fx* m-loc 4)
+                                            (fx+ (fx* m-loc (fx* d 2))
+                                                 (fx+ x-lay
+                                                      (fx+ (fx* mc (fx* w1rows 2))
+                                                           (fx* mc (fx* ffl 2)))))))))
+           (pk-fwd (fx+ base-lean (fx+ (fx* nlay (fx+ x-lay sa-lay)) (i64-max fwd-attn-ws fwd-mlp-ws))))
+           (pk-head (fx+ base-lean
+                         (fx+ (fx* nlay (fx+ x-lay sa-lay))
+                              (fx+ x-lay
+                                   (fx+ (fx* 2 w-head)
+                                        (fx+ (fx* 2 (fx* m-loc (fx* d 2)))
+                                             (fx+ (fx* m-loc 4)
+                                                  (fx+ (fx* ce-chunk (fx* v 2)) (fx* ce-chunk 4)))))))))
+           (bwd-common (fx+ w-lay (fx+ (fx* m-loc (fx* d 2)) (fx+ (fx* m-loc 4) x-lay))))
+           (bwd-mlp-ws (fx+ bwd-common
+                            (fx+ (fx* m-loc (fx* d 2))
+                                 (fx+ (fx* m-loc (fx* hdl 2))
+                                      (fx+ (fx* m-loc (fx* d 2))
+                                           (fx+ x-lay
+                                                (fx+ (fx* mc (fx* w1rows 2)) (fx* mc (fx* ffl 2)))))))))
+           (bwd-attn-ws (fx+ bwd-common
+                             (fx+ (fx* (fx+ (fx* 4 nq-c) (fx* 4 nkv-c)) 2)
+                                  (get rv "lean-bwd"))))
+           (pk-bwd (sim-lean-bwd-peak (fx- nlay 1) nlay base-lean w-head w-lay x-lay sa-lay bwd-mlp-ws bwd-attn-ws 0))
+           (pk-emb (fx+ base-lean (fx+ g-all (fx+ (fx* n-emb 4) x-lay))))
+           (lean-peak (i64-max (i64-max pk-fwd pk-head) (i64-max pk-bwd pk-emb))))
+      (map "legacy-bytes" leg-peak
+           "lean-bytes" lean-peak
+           "pk-fwd" pk-fwd "pk-head" pk-head "pk-bwd" pk-bwd "pk-emb" pk-emb
+           "ring-legacy" (get rv "legacy") "ring-lean-fwd" (get rv "lean-fwd") "ring-lean-bwd" (get rv "lean-bwd")))))

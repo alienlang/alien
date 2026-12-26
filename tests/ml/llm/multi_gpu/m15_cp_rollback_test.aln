@@ -156,11 +156,13 @@
        "static int g_fail_ev_free_all = 0;\n"
        "static int g_fail_opt_free_nth = 0;\n"
        "static int g_fail_pt_prep_nth = 0;\n"
-       "static int g_fail_free_nth = 0, g_fail_free_cnt = 1, g_fail_free_after_4998 = 0, g_fail_sync_after_4998 = 0, g_fail_dl_after_4998 = 0;\n"
+       "static int g_fail_free_nth = 0, g_fail_free_cnt = 1, g_fail_free_after_4998 = 0,\n"
+       "           g_fail_sync_after_4998 = 0, g_fail_dl_after_4998 = 0, g_fail_shm_kvd_nth = 0;\n"
        "static int load_env(const char *p) {\n"
-       "    int shm = 0; g_fail_sync_nth = 0; g_fail_pop_nth = 0; g_fail_ev_free_nth = 0; g_fail_ev_free_all = 0;\n"
-       "    g_fail_opt_free_nth = 0; g_fail_pt_prep_nth = 0; g_fail_free_nth = 0; g_fail_free_cnt = 1;\n"
-       "    g_fail_free_after_4998 = 0; g_fail_sync_after_4998 = 0; g_fail_dl_after_4998 = 0;\n"
+       "    int shm = 0; g_fail_sync_nth = 0; g_fail_pop_nth = 0; g_fail_ev_free_nth = 0;\n"
+       "    g_fail_ev_free_all = 0; g_fail_opt_free_nth = 0; g_fail_pt_prep_nth = 0;\n"
+       "    g_fail_free_nth = 0; g_fail_free_cnt = 1; g_fail_free_after_4998 = 0;\n"
+       "    g_fail_sync_after_4998 = 0; g_fail_dl_after_4998 = 0; g_fail_shm_kvd_nth = 0;\n"
        "    FILE *f = fopen(p, \"r\"); if (!f) return 0;\n"
        "    char ln[1024];\n"
        "    while (fgets(ln, sizeof(ln), f)) {\n"
@@ -169,15 +171,24 @@
        "        if (strcmp(ln, \"MOCK_SHM_CP_READY\") == 0 && strcmp(eq+1, \"1\") == 0) shm = 1;\n"
        "        else if (strcmp(ln, \"MOCK_FAIL_SYNC_NTH\") == 0) g_fail_sync_nth = (int)strtol(eq+1, NULL, 10);\n"
        "        else if (strcmp(ln, \"MOCK_FAIL_EPOCH_POP_NTH\") == 0) g_fail_pop_nth = (int)strtol(eq+1, NULL, 10);\n"
-       "        else if (strcmp(ln, \"MOCK_FAIL_EVENT_DESTROY_NTH\") == 0) g_fail_ev_free_nth = (int)strtol(eq+1, NULL, 10);\n"
-       "        else if (strcmp(ln, \"MOCK_FAIL_EVENT_DESTROY_ALL\") == 0) g_fail_ev_free_all = (int)strtol(eq+1, NULL, 10);\n"
-       "        else if (strcmp(ln, \"MOCK_FAIL_OPTIM_LIST_FREE_NTH\") == 0) g_fail_opt_free_nth = (int)strtol(eq+1, NULL, 10);\n"
-       "        else if (strcmp(ln, \"MOCK_FAIL_PT_PREPARE_NTH\") == 0) g_fail_pt_prep_nth = (int)strtol(eq+1, NULL, 10);\n"
+       "        else if (strcmp(ln, \"MOCK_FAIL_EVENT_DESTROY_NTH\") == 0)\n"
+       "            g_fail_ev_free_nth = (int)strtol(eq+1, NULL, 10);\n"
+       "        else if (strcmp(ln, \"MOCK_FAIL_EVENT_DESTROY_ALL\") == 0)\n"
+       "            g_fail_ev_free_all = (int)strtol(eq+1, NULL, 10);\n"
+       "        else if (strcmp(ln, \"MOCK_FAIL_OPTIM_LIST_FREE_NTH\") == 0)\n"
+       "            g_fail_opt_free_nth = (int)strtol(eq+1, NULL, 10);\n"
+       "        else if (strcmp(ln, \"MOCK_FAIL_PT_PREPARE_NTH\") == 0)\n"
+       "            g_fail_pt_prep_nth = (int)strtol(eq+1, NULL, 10);\n"
        "        else if (strcmp(ln, \"MOCK_FAIL_FREE_NTH\") == 0) g_fail_free_nth = (int)strtol(eq+1, NULL, 10);\n"
        "        else if (strcmp(ln, \"MOCK_FAIL_FREE_COUNT\") == 0) g_fail_free_cnt = (int)strtol(eq+1, NULL, 10);\n"
-       "        else if (strcmp(ln, \"MOCK_FAIL_FREE_AFTER_4998\") == 0) g_fail_free_after_4998 = (int)strtol(eq+1, NULL, 10);\n"
-       "        else if (strcmp(ln, \"MOCK_FAIL_SYNC_AFTER_4998\") == 0) g_fail_sync_after_4998 = (int)strtol(eq+1, NULL, 10);\n"
-       "        else if (strcmp(ln, \"MOCK_FAIL_DL_AFTER_4998\") == 0) g_fail_dl_after_4998 = (int)strtol(eq+1, NULL, 10);\n"
+       "        else if (strcmp(ln, \"MOCK_FAIL_FREE_AFTER_4998\") == 0)\n"
+       "            g_fail_free_after_4998 = (int)strtol(eq+1, NULL, 10);\n"
+       "        else if (strcmp(ln, \"MOCK_FAIL_SYNC_AFTER_4998\") == 0)\n"
+       "            g_fail_sync_after_4998 = (int)strtol(eq+1, NULL, 10);\n"
+       "        else if (strcmp(ln, \"MOCK_FAIL_DL_AFTER_4998\") == 0)\n"
+       "            g_fail_dl_after_4998 = (int)strtol(eq+1, NULL, 10);\n"
+       "        else if (strcmp(ln, \"MOCK_FAIL_SHM_KV_DONE_NTH\") == 0)\n"
+       "            g_fail_shm_kvd_nth = (int)strtol(eq+1, NULL, 10);\n"
        "        else setenv(ln, eq+1, 1);\n"
        "    }\n"
        "    fclose(f); return shm;\n}\n"
@@ -215,8 +226,10 @@
        "    int lfd = mk_un(psock, 1); if (lfd < 0) return 125;\n"
        "    fprintf(stdout, \"READY %s %s %s\\n\", psock, sdir, be); fflush(stdout);\n"
        "    int cfd = accept(lfd, NULL, NULL); close(lfd);\n"
+       "    unlink(psock);\n"
        "    int bfd = (cfd >= 0) ? mk_un(rsock, 0) : -1;\n"
-       "    int got_sd = 0, sync_seen = 0, pop_seen = 0, evf_seen = 0, optf_seen = 0, ptp_seen = 0, free_seen = 0, seen_4998 = 0, dl_4998 = 0;\n"
+       "    int got_sd = 0, sync_seen = 0, pop_seen = 0, evf_seen = 0, optf_seen = 0, ptp_seen = 0,\n"
+       "        free_seen = 0, seen_4998 = 0, dl_4998 = 0, kv_put_seen = 0, kv_done_seen = 0;\n"
        "    if (cfd >= 0 && bfd >= 0) {\n"
        "        FILE *cr = fdopen(cfd, \"r\"), *cw = fdopen(dup(cfd), \"w\");\n"
        "        FILE *br = fdopen(bfd, \"r\"), *bw = fdopen(dup(bfd), \"w\");\n"
@@ -225,9 +238,33 @@
        "            unsigned long id = 0; char verb[64];\n"
        "            if (sscanf(buf, \"V1 %lu %63s\", &id, verb) == 2) {\n"
        "                if (strcmp(verb, \"SHUTDOWN\") == 0) got_sd = 1;\n"
-       "                if (strcmp(verb, \"SHM_INIT\") == 0) { fprintf(cw, \"ERR %lu 0 ERR_UNSUPPORTED proxy\\n\", id); fflush(cw); continue; }\n"
-       "                if (strncmp(verb, \"FLASH_ATTN_\", 11) == 0 || strcmp(verb, \"PT_LT_GEMM\") == 0) { fprintf(cw, \"OK %lu\\n\", id); fflush(cw); continue; }\n"
-       "                if (strcmp(verb, \"SHM_CP_PREPARE\") == 0) { fprintf(cw, \"OK %lu %d\\n\", id, shm); fflush(cw); continue; }\n"
+       "                if (strcmp(verb, \"SHM_INIT\") == 0) {\n"
+       "                    fprintf(cw, \"ERR %lu 0 ERR_UNSUPPORTED proxy\\n\", id); fflush(cw); continue;\n"
+       "                }\n"
+       "                if (strncmp(verb, \"FLASH_ATTN_\", 11) == 0 || strcmp(verb, \"PT_LT_GEMM\") == 0) {\n"
+       "                    fprintf(cw, \"OK %lu\\n\", id); fflush(cw); continue;\n"
+       "                }\n"
+       "                if (strcmp(verb, \"SHM_CP_PREPARE\") == 0) {\n"
+       "                    fprintf(cw, \"OK %lu %d\\n\", id, shm); fflush(cw); continue;\n"
+       "                }\n"
+       "                if (shm && strcmp(verb, \"SHM_CP_KV_PUT\") == 0) {\n"
+       "                    ++kv_put_seen; fprintf(cw, \"OK %lu\\n\", id); fflush(cw); continue;\n"
+       "                }\n"
+       "                if (shm && strcmp(verb, \"SHM_CP_KV_DONE\") == 0) {\n"
+       "                    if (g_fail_shm_kvd_nth > 0 && kv_put_seen > 0 &&\n"
+       "                        ++kv_done_seen == g_fail_shm_kvd_nth) {\n"
+       "                        fprintf(cw, \"ERR %lu 0 ERR_DIST_TIMEOUT mock shm kv done err\\n\", id);\n"
+       "                        fflush(cw); continue;\n"
+       "                    }\n"
+       "                    fprintf(cw, \"OK %lu\\n\", id); fflush(cw); continue;\n"
+       "                }\n"
+       "                if (shm && (strcmp(verb, \"SHM_CP_KV_GET\") == 0 ||\n"
+       "                            strcmp(verb, \"SHM_CP_DKV_START\") == 0 ||\n"
+       "                            strcmp(verb, \"SHM_CP_DKV_PUT\") == 0 ||\n"
+       "                            strcmp(verb, \"SHM_CP_DKV_GET\") == 0 ||\n"
+       "                            strcmp(verb, \"SHM_DMA_SYNC\") == 0)) {\n"
+       "                    fprintf(cw, \"OK %lu\\n\", id); fflush(cw); continue;\n"
+       "                }\n"
        "                if (strcmp(verb, \"DIST_ALLREDUCE\") == 0 && strstr(buf, \" 4998 \")) seen_4998 = 1;\n"
        "                if (strcmp(verb, \"NCCL_COMM_SYNC\") == 0) seen_4998 = 0;\n"
        "                if (strcmp(verb, \"SYNC\") == 0) {\n"
@@ -316,6 +353,10 @@
        "    if (sa && sa[0] != 0) g_fail_sync_after_4998 = (int)strtol(sa, NULL, 10);\n"
        "    const char *da = getenv(\"MOCK_FAIL_DL_AFTER_4998\");\n"
        "    if (da && da[0] != 0) g_fail_dl_after_4998 = (int)strtol(da, NULL, 10);\n"
+       "    const char *ms = getenv(\"MOCK_SHM_CP_READY\");\n"
+       "    if (ms && strcmp(ms, \"1\") == 0) shm = 1;\n"
+       "    const char *sk = getenv(\"MOCK_FAIL_SHM_KV_DONE_NTH\");\n"
+       "    if (sk && sk[0] != 0) g_fail_shm_kvd_nth = (int)strtol(sk, NULL, 10);\n"
        "    return run_proxy(\"" rt-bin "\", argv, shm);\n}\n"))
 
 ;; Allocates an ephemeral free loopback TCP port via bind(127.0.0.1:0) + getsockname.
@@ -2072,6 +2113,66 @@
     (if (fx= rk 0) (sh/write-atomic (sh/path-join pdir "g4_part_a1.ok") "ok\n" 384) nil)
     0))
 
+;; Worker for 2-rank SHM_CP_KV_DONE abort after KV put: asserts both ranks report
+;; cp-rollback-incomplete: recreate session, reject subsequent steps and engine creation even when
+;; the session directory is read-only (chmod 0555) during the failure, and clean up on rt-stop.
+(def- run-g4-shm-kv-done-worker! ((launcher str) (rk i64) (pt-num i64) (pdir str) (ro-dir bool))
+  -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((sess (must (cat "g4kvd r" (str rk)) (rt/rt-start-device launcher "cuda" 0)))
+         (sdir (rt/rtsession-dir sess))
+         (tag (if ro-dir "G4-shm-kvd-ro" "G4-shm-kvd"))
+         (mesh (cp/cp-init-mesh! sess rk 2 2 1 1 pt-num (if ro-dir "m15_g4_shm_kvd_ro" "m15_g4_shm_kvd")))
+         (md (pt/make-ptmodel 'llama 64 128 2 2 2 128 64 10000.0 0.00001))
+         (opts (pt/make-ptopts 'single t 1 64 1 1 t t t t nil
+                               0.001 0.9 0.95 0.00000001 0.1 1.0 4242))
+         (eng (cp/cp-engine-new! sess mesh md opts))
+         (info (cp/cp-engine-info eng)))
+    (check (cat tag " r" (str rk) " lean==t") (eq (get info "lean") t))
+    (check (cat tag " r" (str rk) " sdir exists") (sh/dir-p sdir))
+    (cp/cp-set-batch! eng 0)
+    (let* ((r1 (if ro-dir
+                 (progn
+                   (check (cat tag " r" (str rk) " chmod 0555 sdir") (sh/chmod "0555" sdir))
+                   (unwind-protect
+                     (xa-try (lambda () (cp/cp-step! eng)))
+                     (sh/chmod "0700" sdir)))
+                 (xa-try (lambda () (cp/cp-step! eng)))))
+           (m1 (if (eq (vec-ref r1 0) 'err) (str (vec-ref r1 1)) "")))
+      (check (cat tag " r" (str rk) " step 1 fails") (eq (vec-ref r1 0) 'err))
+      (check (cat tag " r" (str rk) " signals recreate session: " m1)
+             (s/contains m1 "cp-rollback-incomplete: recreate session"))
+      (check (cat tag " r" (str rk) " preserves SHM_CP_KV_DONE err: " m1)
+             (s/contains m1 "mock shm kv done err"))
+      (check (cat tag " r" (str rk) " preserves cleanup status: " m1)
+             (s/contains m1 "shm-cp phase interrupted"))
+      (check (cat tag " r" (str rk) " in-memory session invalidated")
+             (rt/rt-session-invalidated? sess))
+      (check (cat tag " r" (str rk) " step epoch stays unpopped")
+             (equal (get (pt/pt-resources sess) "epoch") "4")))
+    ;; Subsequent step on the invalidated session must be rejected immediately.
+    (let* ((r2 (xa-try (lambda () (cp/cp-step! eng))))
+           (m2 (if (eq (vec-ref r2 0) 'err) (str (vec-ref r2 1)) "")))
+      (check (cat tag " r" (str rk) " step 2 rejected") (eq (vec-ref r2 0) 'err))
+      (check (cat tag " r" (str rk) " step 2 signals recreate session: " m2)
+             (and (s/contains m2 "cp-rollback-incomplete: recreate session")
+                  (s/contains m2 "session invalidated"))))
+    ;; Re-creating an engine on the same invalidated session must also be rejected.
+    (let* ((r3 (xa-try (lambda () (cp/cp-engine-new! sess mesh md opts))))
+           (m3 (if (eq (vec-ref r3 0) 'err) (str (vec-ref r3 1)) "")))
+      (check (cat tag " r" (str rk) " new engine rejected") (eq (vec-ref r3 0) 'err))
+      (check (cat tag " r" (str rk) " new engine signals recreate: " m3)
+             (and (s/contains m3 "cp-rollback-incomplete: recreate session")
+                  (s/contains m3 "session invalidated"))))
+    (stop-mock-sess! sess (cat tag " r" (str rk)))
+    (check (cat tag " r" (str rk) " no disk marker survives rt-stop")
+           (not (sh/exists-p (sh/path-join sdir ".cp_session_invalidated"))))
+    (check (cat tag " r" (str rk) " session dir cleaned up on rt-stop")
+           (not (sh/exists-p sdir)))
+    (check (cat tag " r" (str rk) " session stays invalidated after rt-stop")
+           (rt/rt-session-invalidated? sess))
+    (sh/write-atomic (sh/path-join pdir (cat (if ro-dir "shm_kvd_ro_r" "shm_kvd_r") (str rk) ".ok")) "ok\n" 384)
+    0))
+
 ;; Spawns Group 2d (world=2 TP=2 mock-NCCL cp-engine-free!), Group 2e (pending-collective), and Group 4.
 (def- run-group4-nccl-suites! ((self-bin str) (launcher str) (env-file str) (tmpdir str))
   -> bool (!io !fs !fs-ro !net !exec !try)
@@ -2111,7 +2212,20 @@
                       (list "ALIEN_ML_MOCK_CUDA_VRAM_FREE=30720")
                       (list "--dir" pdir))
     (check "G4-part-a1 result marker written" (sh/file-p (sh/path-join pdir "g4_part_a1.ok")))
-    (print "  [PASS] Group 4: Legacy NCCL dist_nccl_preflight last-slot + world=2 partial k-a1 consensus OK")
+    ;; 2-rank SHM_CP_KV_DONE failure after KV put: both ranks invalidate session & reject retry
+    ;; (tested both with normal writable session dir and read-only chmod 0555 session dir).
+    (let ((ekvd (list "ALIEN_ML_CP_AC=1" "ALIEN_ML_MOCK_NCCL_SUM_F32=1"
+                      "ALIEN_ML_MOCK_CC_MAJOR=8" "ALIEN_ML_MOCK_CC_MINOR=0"
+                      "MOCK_SHM_CP_READY=1" "MOCK_FAIL_SHM_KV_DONE_NTH=1")))
+      (run-worker-pair! "G4-shm-kv-done" self-bin launcher "g4-shm-kvd" ekvd ekvd
+                        (list "--dir" pdir "--mode" "rw"))
+      (check "G4-shm-kvd r0 marker" (sh/file-p (sh/path-join pdir "shm_kvd_r0.ok")))
+      (check "G4-shm-kvd r1 marker" (sh/file-p (sh/path-join pdir "shm_kvd_r1.ok")))
+      (run-worker-pair! "G4-shm-kv-done-ro" self-bin launcher "g4-shm-kvd" ekvd ekvd
+                        (list "--dir" pdir "--mode" "ro"))
+      (check "G4-shm-kvd-ro r0 marker" (sh/file-p (sh/path-join pdir "shm_kvd_ro_r0.ok")))
+      (check "G4-shm-kvd-ro r1 marker" (sh/file-p (sh/path-join pdir "shm_kvd_ro_r1.ok"))))
+    (print "  [PASS] Group 4: Legacy NCCL preflight, partial k-a1 & 2-rank SHM_CP_KV_DONE invalidation OK")
     t))
 
 ;; ---------------------------------------------------------------------------
@@ -2162,6 +2276,8 @@
        (run-g4-pad-free-worker! launcher rk pt-num (arg-get args "--nccl-log" "") pdir (arg-get args "--mode" "pad")))
       ((equal wmode "g4-part-a1")
        (run-g4-part-a1-worker! launcher rk pt-num pdir))
+      ((equal wmode "g4-shm-kvd")
+       (run-g4-shm-kv-done-worker! launcher rk pt-num pdir (equal (arg-get args "--mode" "rw") "ro")))
       ((null (sh/which "cc"))
        (progn
          (tk/skip-suite! "m15_cp_rollback_test" "cc not found (needed for mock CUDA/cuBLAS/NCCL drivers)")

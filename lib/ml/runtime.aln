@@ -18,6 +18,7 @@
           rt-build-daemon rt-start rt-start-device rt-stop rt-raw-rpc rt-rpc rt-rpc-i64
           rt-enable-fast-ipc! rt-fast-raw-rpc! rt-rpc-pair-i64
           rt-ping rt-info rt-session-arch rt-session-has-cublas rt-session-has-cublas-gemm-ex
+          rt-session-invalidate! rt-session-invalidated?
           rt-reset-peak rt-sync rt-set-tf32 rt-set-plan-cgraph rt-set-deterministic rt-epoch-push rt-epoch-pop rt-free
           rt-dist-init rt-dist-allreduce rt-dist-allreduce-into rt-dist-allgather rt-dist-allgather-into
           rt-dist-reducescatter rt-dist-broadcast rt-dist-broadcast-into
@@ -35,10 +36,11 @@
           rt-hstu-attn-fwd rt-hstu-attn-bwd)
   (import internal_util :as _iu)
   ;; Active daemon session holding process handle, AF_UNIX socket, cached device capabilities,
-  ;; and optional POSIX shared-memory SPSC ring handle/capacity (0 when using AF_UNIX).
+  ;; optional POSIX shared-memory SPSC ring handle/capacity (0 when using AF_UNIX), and a
+  ;; generation-checked in-memory validity slot (wiped on invalidation or rt-stop).
   (struct RtSession
     (proc i64) (sock i64) (backend str) (dir str) (arch sym) (has-cublas bool) (has-cublas-gemm-ex bool)
-    (has-cpu-fused bool) (shm-handle i64) (shm-cap i64))
+    (has-cpu-fused bool) (shm-handle i64) (shm-cap i64) (valid-slot i64))
   ;; Generates a positive per-RPC request ID from the monotonic nanosecond clock.
   (def- next-req-id () -> i64 !io (fx+ 1 (fxmod (fxand (sys-time-ns) 1073741823) 999999999)))
   ;; Converts a symbol or string value to its string representation.
@@ -290,10 +292,18 @@
                                       (if (eq (at conn 0) 'ok) "nil" (str (at conn 1))))))
                     (let* ((fd (at conn 1))
                            (caps (probe-session-caps fd sess-dir)) (shm-env (sh/getenv "ALIEN_ML_SHM"))
-                           (shm-info (if (equal shm-env "0") (cons 0 0) (try-enable-shm fd))))
-                      (cons 'ok (make-rtsession ph fd actual-be sess-dir
-                                                (nth 0 caps) (nth 1 caps) (nth 2 caps) (nth 3 caps)
-                                                (car shm-info) (cdr shm-info)))))))))))))
+                           (shm-info (if (equal shm-env "0") (cons 0 0) (try-enable-shm fd)))
+                           (vs (xa-try (lambda () (secret-slot-from-bytes "1")))))
+                      (if (not (eq (at vs 0) 'ok))
+                        (let* ((_sh (if (fx> (car shm-info) 0)
+                                      (xa-try (lambda () (shm-ring-close (car shm-info))))
+                                      nil))
+                               (_cl (xa-try (lambda () (unix-close fd))))
+                               (_reap (cleanup-failed-proc ph)))
+                          (cons 'err (cat "rt-start: session state slot alloc failed: " (str (at vs 1)))))
+                        (cons 'ok (make-rtsession ph fd actual-be sess-dir
+                                                  (nth 0 caps) (nth 1 caps) (nth 2 caps) (nth 3 caps)
+                                                  (car shm-info) (cdr shm-info) (at vs 1))))))))))))))
   ;; Spawns alien-ml-rt for backend and explicit CUDA device-id, returning (ok . RtSession).
   (def rt-start-device ((rt-bin str) (backend str) (device-id i64)) -> (pair sym any) (!net !exec !try)
     (if (or (fx< device-id 0) (fx> device-id 2147483647))
@@ -362,15 +372,25 @@
   ;; Sends an RPC command and parses the single integer handle/value payload.
   (def rt-rpc-i64 ((sess RtSession) (cmd str) (ctx str)) -> (pair sym any) (!io !net !try)
     (let ((r (rt-rpc sess cmd))) (if (eq (car r) 'err) r (parse-i64-res (cdr r) ctx))))
-  ;; Sends SHUTDOWN with a bounded timeout (so SIGKILLed daemons reap promptly), closes SHM/socket, and waits.
+  ;; Sends SHUTDOWN with a bounded timeout (so SIGKILLed daemons reap promptly), wipes the
+  ;; in-memory validity slot, closes SHM/socket, and waits.
   (def rt-stop ((sess RtSession)) -> (pair sym any) (!io !net !exec !try)
     (let* ((req-id (next-req-id))
            (_sd (rt-raw-rpc-timeout sess (cat "V1 " (str req-id) " SHUTDOWN") 500))
+           (_iv (let ((h (rtsession-valid-slot sess))) (if (fx> h 0) (secret-slot-wipe! h) nil)))
            (shm-h (rtsession-shm-handle sess))
            (_sh (if (fx> shm-h 0) (xa-try (lambda () (shm-ring-close shm-h))) nil))
            (_cl (xa-try (lambda () (unix-close (rtsession-sock sess)))))
            (wt (xa-try (lambda () (proc-wait (rtsession-proc sess))))))
       (if (eq (at wt 0) 'ok) (cons 'ok (at wt 1)) (cons 'err (cat "rt-stop: proc-wait failed: " (str (at wt 1)))))))
+  ;; Atomically invalidates sess in process memory (generation-checked slab latch; never fails open).
+  (def rt-session-invalidate! ((sess RtSession)) -> bool
+    (let ((h (rtsession-valid-slot sess)))
+      (if (fx> h 0) (not (null (secret-slot-wipe! h))) nil)))
+  ;; Returns t iff sess was invalidated via rt-session-invalidate! or stopped via rt-stop.
+  (def rt-session-invalidated? ((sess RtSession)) -> bool
+    (let ((h (rtsession-valid-slot sess)))
+      (and (fx> h 0) (not (secret-slot-live-p h)))))
   ;; Sends PING and verifies the daemon responds with PONG.
   (def rt-ping ((sess RtSession)) -> (pair sym any) (!io !net !try)
     (let ((r (rt-rpc sess "PING")))
