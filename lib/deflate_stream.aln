@@ -8,7 +8,8 @@
     ZlibStep make-zlibstep zlibstep-bytes zlibstep-produced zlibstep-consumed zlibstep-status zlibstep-err-msg
     Hist8 ZlibSt ZlibStream
     zlib-stream-init-slices zlib-stream-init-slices-with-cap zlib-stream-init
-    zlib-stream-step! zlib-stream-out zlib-stream-inflate-chunks)
+    zlib-stream-step! zlib-stream-out zlib-stream-inflate-chunks
+    zlib-stream-inflate-batch-par zs-ov-halve?)
 
   (import result :as res)
   (import common_util :as _cu)
@@ -1032,4 +1033,154 @@
            (out0 (zlib-stream-out s0)))
       (if (fx= (zlibstep-status out0) -1)
         (res/Err (zlibstep-err-msg out0))
-        (inflate-chunks-loop s0 (empty-hist) nil 0 0)))))
+        (inflate-chunks-loop s0 (empty-hist) nil 0 0))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Parallel wave-bounded batch resumable zlib stream inflation (pmap-vec)
+  ;; Zero new structs/data, zero new imports -> +0 B scalar -Os on x64 & AArch64.
+  ;; ---------------------------------------------------------------------------
+
+  ;; Pads 2..3 active ranges to length 4 with empty (0 . 0) sentinels so pmap-vec forks cleanly on T=2..3.
+  (def- zs-pad-ranges ((ranges (vec (pair i64 i64)))) -> (vec (pair i64 i64))
+    (let ((n (vec-len ranges)) (z (cons 0 0)))
+      (cond
+        ((fx= n 2) (vec (vec-ref ranges 0) (vec-ref ranges 1) z z))
+        ((fx= n 3) (vec (vec-ref ranges 0) (vec-ref ranges 1) (vec-ref ranges 2) z))
+        (t ranges))))
+
+  ;; Drives one ZlibStream to completion into an affine !strbuf under cap bytes.
+  (def- zs-drain-str ((s ZlibStream) (acc !strbuf)) -> (res/Result str str)
+    (let* (((s1 ZlibStream) (zlib-stream-step! s 65536 16384))
+           (step (zlib-stream-out s1))
+           (sc (zlibstep-status step))
+           (pr (zlibstep-produced step)))
+      (cond
+        ((fx= sc -1) (res/Err (zlibstep-err-msg step)))
+        ((fx= sc 1)
+         (res/Ok (strbuf-to-str (if (fx> pr 0) (strbuf-push-str! acc (zlibstep-bytes step)) acc))))
+        (t (zs-drain-str s1 (if (fx> pr 0) (strbuf-push-str! acc (zlibstep-bytes step)) acc))))))
+
+  ;; Inflates one zlib stream string under cap bytes via ZlibStream.
+  (def- zs-inflate-one ((src str) (cap i64)) -> (res/Result str str)
+    (let* (((s0 ZlibStream) (zlib-stream-init src 0 (len src) cap))
+           (out0 (zlib-stream-out s0)))
+      (if (fx= (zlibstep-status out0) -1)
+        (res/Err (zlibstep-err-msg out0))
+        (zs-drain-str s0 (strbuf-new (imin cap (len src)))))))
+
+  ;; Sequential batch zlib stream inflation over inputs[i..hi) into out.
+  (def- zs-batch-seq ((inputs (vec str)) (i i64) (hi i64) (cap i64) (out (!vec str))) -> (res/Result (vec str) str)
+    (if (fx>= i hi) (res/Ok out)
+      (match (zs-inflate-one (vec-ref inputs i) cap)
+        ((res/Err e) (res/Err e))
+        ((res/Ok s) (zs-batch-seq inputs (fx+ i 1) hi cap (vec-set out i s))))))
+
+  ;; Worker inflating inputs[lo..hi) under per-item cap and soft output budget; returns (cons done-cnt dst).
+  (def- zs-batch-worker ((inputs (vec str)) (lo i64) (hi i64) (cap i64) (soft-rem i64) (k i64) (dst (!vec str)))
+      -> (pair i64 (vec str))
+    (if (fx>= lo hi) (cons k dst)
+      (match (with-arena (zs-inflate-one (vec-ref inputs lo) (imin cap soft-rem)))
+        ((res/Err _) (cons k dst))
+        ((res/Ok s) (zs-batch-worker inputs (fx+ lo 1) hi cap (fx- soft-rem (len s)) (fx+ k 1) (vec-set dst k s))))))
+
+  ;; Copies worker results chunk[0..m) into out[qi..qi+m).
+  (def- zs-batch-unpack ((chunk (vec str)) (i i64) (m i64) (qi i64) (out (!vec str))) -> (!vec str)
+    (if (fx>= i m) out (zs-batch-unpack chunk (fx+ i 1) m (fx+ qi 1) (vec-set out qi (vec-ref chunk i)))))
+
+  ;; Packs consecutive items starting at idx into one worker range (<= per-in bytes, <= 256 items).
+  (def- zs-pack-range ((xs (vec str)) (n i64) (idx i64) (in-rem i64) (cnt i64)) -> (pair i64 i64)
+    (if (or (fx>= idx n) (fx>= cnt 256)) (cons idx cnt)
+      (let ((sz (len (vec-ref xs idx))))
+        (if (and (fx> cnt 0) (fx> sz in-rem)) (cons idx cnt)
+          (zs-pack-range xs n (fx+ idx 1) (fx- in-rem (if (fx> sz 0) sz 1)) (fx+ cnt 1))))))
+
+  ;; Sums weighted byte lengths (empty counts as 1) of xs[i..hi), early-exiting at lim in O(hi - i).
+  (def- zs-sum-cap ((xs (vec str)) (i i64) (hi i64) (lim i64) (acc i64)) -> i64
+    (if (or (fx>= i hi) (fx>= acc lim)) (imin acc lim)
+      (let ((sz (len (vec-ref xs i))))
+        (zs-sum-cap xs (fx+ i 1) hi lim (fx+ acc (if (fx> sz 0) sz 1))))))
+
+  ;; Builds up to rem-tasks balanced wave ranges over inputs in O(wave items) (8 KiB multi-item pack cap).
+  (def- zs-wave-ranges ((xs (vec str)) (n i64) (idx i64) (rem-tasks i64) (in-rem i64) (rem-tot i64)
+                        (acc (list (pair i64 i64)))) -> (pair i64 (vec (pair i64 i64)))
+    (if (or (fx>= idx n) (fx<= rem-tasks 0) (fx<= in-rem 0))
+      (cons idx (apply vec (reverse acc)))
+      (let* ((eff (imin in-rem (if (fx< rem-tot 1) 1 rem-tot)))
+             (p0 (fx/ (fx+ eff (fx- rem-tasks 1)) rem-tasks))
+             (per-in (imin 8192 (if (fx< p0 1) 1 p0)))
+             (pr (zs-pack-range xs n idx per-in 0)) (hi (car pr)) (cnt (cdr pr)))
+        (if (fx= cnt 0) (cons idx (apply vec (reverse acc)))
+          (let ((step (zs-sum-cap xs idx hi in-rem 0)))
+            (zs-wave-ranges xs n hi (fx- rem-tasks 1) (fx- in-rem step) (if (fx> rem-tot step) (fx- rem-tot step) 0)
+                            (cons (cons idx hi) acc)))))))
+
+  ;; Plans one balanced ZlibStream wave of up to nc ranges capped at in-cap bytes in O(wave items).
+  (def- zs-plan-wave ((xs (vec str)) (n i64) (idx i64) (nc i64) (in-cap i64)) -> (pair i64 (vec (pair i64 i64)))
+    (let* ((scan-hi (imin n (fx+ idx (fx* nc 256))))
+           (tot (zs-sum-cap xs idx scan-hi in-cap 0)))
+      (zs-wave-ranges xs n idx nc in-cap tot nil)))
+
+  ;; Retries soft-capped items inputs[i..hi) sequentially with full cap, then resumes zs-batch-collect & parallel waves.
+  (def- zs-batch-retry ((inputs (vec str)) (n i64) (next-idx i64) (cap i64) (nc i64)
+                        (ranges (vec (pair i64 i64))) (parts (vec (pair i64 (vec str))))
+                        (k i64) (active i64) (i i64) (hi i64) (out (!vec str))) -> (res/Result (vec str) str)
+    (if (fx>= i hi) (zs-batch-collect inputs n next-idx cap nc ranges parts (fx+ k 1) active out)
+      (match (zs-inflate-one (vec-ref inputs i) cap)
+        ((res/Err e) (res/Err e))
+        ((res/Ok s) (zs-batch-retry inputs n next-idx cap nc ranges parts k active (fx+ i 1) hi (vec-set out i s))))))
+
+  ;; Counts workers in [j..active) whose parallel inflate stopped short of their assigned range [lo..hi).
+  (def- zs-ov-count ((ranges (vec (pair i64 i64))) (parts (vec (pair i64 (vec str))))
+                     (j i64) (active i64) (acc i64)) -> i64
+    (if (fx>= j active) acc
+      (let* ((rg (vec-ref ranges j)) (pr (vec-ref parts j))
+             (hit (if (fx< (fx+ (car rg) (car pr)) (cdr rg)) 1 0)))
+        (zs-ov-count ranges parts (fx+ j 1) active (fx+ acc hit)))))
+
+  ;; Returns true iff a parallel ZlibStream batch wave should halve active workers (>= 3 remaining workers overflowed).
+  (def zs-ov-halve? ((ranges (vec (pair i64 i64))) (parts (vec (pair i64 (vec str))))
+                     (k i64) (active i64)) -> bool
+    (and (fx>= active 4) (fx>= (zs-ov-count ranges parts k active 0) 3)))
+
+  ;; Collects one wave of parallel ZlibStream batch results; halves active only when >= 3 remaining workers overflowed.
+  (def- zs-batch-collect ((inputs (vec str)) (n i64) (next-idx i64) (cap i64) (nc i64)
+                          (ranges (vec (pair i64 i64))) (parts (vec (pair i64 (vec str))))
+                          (k i64) (active i64) (out (!vec str))) -> (res/Result (vec str) str)
+    (if (fx>= k active) (zs-batch-waves inputs n next-idx cap nc out)
+      (let* ((rg (vec-ref ranges k)) (lo (car rg)) (hi (cdr rg))
+             (pr (vec-ref parts k)) (done (car pr)) (chunk (cdr pr))
+             ((o1 (!vec str)) (zs-batch-unpack chunk 0 done lo out))
+             (ov (fx+ lo done)))
+        (cond
+          ((fx>= ov hi) (zs-batch-collect inputs n next-idx cap nc ranges parts (fx+ k 1) active o1))
+          ((zs-ov-halve? ranges parts k active)
+           (zs-batch-waves inputs n ov cap (fxshr active 1) o1))
+          (t (zs-batch-retry inputs n next-idx cap nc ranges parts k active ov hi o1))))))
+
+  ;; Wave loop for parallel batch resumable zlib inflation (<= 17 MiB/wave, >= 1 MiB+64 KiB/worker, 8 KiB multi-pack).
+  (def- zs-batch-waves ((inputs (vec str)) (n i64) (idx i64) (cap i64) (nc i64) (out (!vec str)))
+      -> (res/Result (vec str) str)
+    (if (fx>= idx n) (res/Ok out)
+      (let* ((wp (zs-plan-wave inputs n idx nc 6291456))
+             (next-idx (car wp)) (ranges (cdr wp)) (active (vec-len ranges)))
+        (if (fx< active 2)
+          (zs-batch-seq inputs idx n cap out)
+          (let* ((wcap (let ((c (fx/ 17825792 active))) (if (fx< c 1114112) 1114112 c)))
+                 (parts (pmap-vec
+                          (lambda ((rg (pair i64 i64))) -> (pair i64 (vec str))
+                            (let ((lo (car rg)) (hi (cdr rg)))
+                              (if (fx>= lo hi) (cons 0 (vec))
+                                (zs-batch-worker inputs lo hi cap wcap 0 (vec-make (fx- hi lo) "")))))
+                          (zs-pad-ranges ranges))))
+            (zs-batch-collect inputs n next-idx cap nc ranges parts 0 active out))))))
+
+  ;; Parallel wave-bounded batch RFC 1950 zlib stream decompression via ZlibStream (exact first-error order).
+  (def zlib-stream-inflate-batch-par ((inputs (vec str)) (max-out i64) (threads i64)) -> (res/Result (vec str) str)
+    (cond
+      ((or (fx< threads 1) (fx> threads 256)) (res/Err "deflate-stream: threads out of allowed range"))
+      (t
+       (let ((n (vec-len inputs)) (cap (cond ((fx< max-out 0) 0) ((fx> max-out 67108864) 67108864) (t max-out))))
+         (cond
+           ((fx= n 0) (res/Ok (vec)))
+           ((or (fx= threads 1) (fx< n 2)) (zs-batch-seq inputs 0 n cap (vec-make n "")))
+           (t (zs-batch-waves inputs n 0 cap (if (fx> threads 16) 16 threads) (vec-make n "")))))))))

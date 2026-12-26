@@ -1,7 +1,8 @@
 ;;; Pure LZ4 block and frame decoding with a zero-call, pwf-hoisted !u8-vec inner loop,
 ;;; plus a fast greedy block encoder.
 (module lz4
-  (export block-decompress block-decompress-limit block-compress frame-decompress frame-decompress-limit xxh32)
+  (export block-decompress block-decompress-limit block-compress frame-decompress frame-decompress-limit xxh32
+          lz4-compress-par lz4-compress-opts-par lz4-decompress-par lz4-decompress-opts-par)
   (import result :as res)
   (import compress_bytes :as b)
   (import compress_xxh :as xx)
@@ -435,4 +436,691 @@
       (if (fx= (len s) 0) (res/Err "lz4: missing frame") (frames s 0 cap (b/limit-message cap) "" 0 (strbuf-new 0)))))
 
   ;; Decodes all standard frames up to the 64 MiB aggregate string limit.
-  (def frame-decompress ((s str)) -> (res/Result str str) (frame-decompress-limit s 67108864)))
+  (def frame-decompress ((s str)) -> (res/Result str str) (frame-decompress-limit s 67108864))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Parallel multi-block / multi-frame LZ4 frame encoder & decoder (pmap-vec)
+  ;; Zero new structs/data -> +0 B scalar -Os on both x86-64 and AArch64.
+  ;; ---------------------------------------------------------------------------
+
+  ;; Pads 2..3 active ranges to length 4 with empty (0 . 0) sentinels so pmap-vec forks cleanly on T=2..3.
+  (def- par-pad-ranges ((ranges (vec (pair i64 i64)))) -> (vec (pair i64 i64))
+    (let ((n (vec-len ranges)) (z (cons 0 0)))
+      (cond
+        ((fx= n 2) (vec (vec-ref ranges 0) (vec-ref ranges 1) z z))
+        ((fx= n 3) (vec (vec-ref ranges 0) (vec-ref ranges 1) (vec-ref ranges 2) z))
+        (t ranges))))
+
+  ;; Encodes one independent LZ4 frame block data[lo..hi) with 4B size header and optional 4B XXH32 checksum.
+  (def- lz4-enc-one-block ((data str) (lo i64) (hi i64) (bchk bool)) -> str
+    (let* ((chunk (sub data lo hi))
+           (blen (fx- hi lo))
+           (comp (match (enc/encode chunk)
+                   ((res/Ok c) (if (fx< (len c) blen) c ""))
+                   ((res/Err _) "")))
+           (use-comp (fx> (len comp) 0))
+           (body (if use-comp comp chunk))
+           (w (if use-comp (len comp) (fxor 2147483648 blen)))
+           (tot (fx+ 4 (fx+ (len body) (if bchk 4 0))))
+           (bh (if bchk (xx/xxh32 body) 0))
+           ((sb0 !strbuf) (strbuf-push-str! (strbuf-push-u32! (strbuf-new tot) w) body)))
+      (strbuf-to-str (if bchk (strbuf-push-u32! sb0 bh) sb0))))
+
+  ;; Sequential independent-block frame loop for T=1 or single-block inputs (bit-exact with parallel waves).
+  (def- lz4-enc-seq ((data str) (pos i64) (n i64) (bmax i64) (bchk bool) (tail-sz i64) (out-len i64)
+                     (acc !strbuf) (cchk bool)) -> (res/Result str str)
+    (if (fx>= pos n)
+      (let* ((ch (if cchk (xx/xxh32 data) 0))
+             ((a1 !strbuf) (strbuf-push-u32! acc 0))
+             ((a2 !strbuf) (if cchk (strbuf-push-u32! a1 ch) a1)))
+        (res/Ok (strbuf-to-str a2)))
+      (let* ((hi (b/min-size n (fx+ pos bmax)))
+             (blk (lz4-enc-one-block data pos hi bchk))
+             (nlen (fx+ out-len (len blk))))
+        (if (fx> (fx+ nlen tail-sz) 67108864)
+          (res/Err (b/limit-message 67108864))
+          (lz4-enc-seq data hi n bmax bchk tail-sz nlen (strbuf-push-str! acc blk) cchk)))))
+
+  ;; Appends one parallel wave's encoded blocks into acc while enforcing the 64 MiB string ceiling, then runs next wave.
+  (def- lz4-enc-collect ((data str) (next-pos i64) (n i64) (bmax i64) (bchk bool) (nc i64) (tail-sz i64)
+                         (parts (vec str)) (k i64) (active i64) (out-len i64) (acc !strbuf) (cchk bool))
+      -> (res/Result str str)
+    (if (fx>= k active)
+      (lz4-enc-waves data next-pos n bmax bchk nc tail-sz out-len acc cchk)
+      (let* ((blk (vec-ref parts k))
+             (nlen (fx+ out-len (len blk))))
+        (if (fx> (fx+ nlen tail-sz) 67108864)
+          (res/Err (b/limit-message 67108864))
+          (lz4-enc-collect data next-pos n bmax bchk nc tail-sz parts (fx+ k 1) active nlen
+                           (strbuf-push-str! acc blk) cchk)))))
+
+  ;; Encodes one or more consecutive bmax-sized LZ4 blocks in data[lo..hi) with per-block with-arena reclamation.
+  (def- lz4-enc-span ((data str) (p i64) (hi i64) (bmax i64) (bchk bool) (acc !strbuf)) -> str
+    (if (fx>= p hi)
+      (strbuf-to-str acc)
+      (let* ((nx (b/min-size hi (fx+ p bmax)))
+             (blk (with-arena (lz4-enc-one-block data p nx bchk))))
+        (lz4-enc-span data nx hi bmax bchk (strbuf-push-str! acc blk)))))
+
+  ;; Splits wave-chunks blocks starting at pos into active balanced worker ranges (each aligned to bmax boundaries).
+  (def- lz4-enc-split-wave ((pos i64) (n i64) (bmax i64) (q i64) (r i64) (k i64) (active i64)
+                            (acc (list (pair i64 i64)))) -> (pair i64 (vec (pair i64 i64)))
+    (if (or (fx>= k active) (fx>= pos n))
+      (cons pos (apply vec (reverse acc)))
+      (let* ((cnt (if (fx< k r) (fx+ q 1) q))
+             (hi (b/min-size n (fx+ pos (fx* cnt bmax)))))
+        (lz4-enc-split-wave hi n bmax q r (fx+ k 1) active (cons (cons pos hi) acc)))))
+
+  ;; Sums byte lengths of parts[k..active) to pre-size wave output buffer without doubling reallocs.
+  (def- lz4-sum-strs ((parts (vec str)) (k i64) (active i64) (acc i64)) -> i64
+    (if (fx>= k active) acc (lz4-sum-strs parts (fx+ k 1) active (fx+ acc (len (vec-ref parts k))))))
+
+  ;; Wave-bounded pmap-vec independent-block LZ4 frame encoder (<= 512 KiB/worker, <= 8 MiB/wave non-LOS direct-leaf).
+  (def- lz4-enc-waves ((data str) (pos i64) (n i64) (bmax i64) (bchk bool) (nc i64) (tail-sz i64)
+                       (out-len i64) (acc !strbuf) (cchk bool)) -> (res/Result str str)
+    (if (fx>= pos n)
+      (let* ((ch (if cchk (xx/xxh32 data) 0))
+             ((a1 !strbuf) (strbuf-push-u32! acc 0))
+             ((a2 !strbuf) (if cchk (strbuf-push-u32! a1 ch) a1)))
+        (res/Ok (strbuf-to-str a2)))
+      (let* ((rem-b (fx- n pos))
+             (per-w (if (fx> bmax 524288) bmax 524288))
+             (wlim (let ((w0 (b/min-size 8388608 (fx* nc per-w)))) (if (fx> bmax w0) bmax w0)))
+             (wave-b (b/min-size rem-b wlim))
+             (nblks (fx/ (fx+ wave-b (fx- bmax 1)) bmax))
+             (active (b/min-size nc nblks))
+             (wp (lz4-enc-split-wave pos n bmax (fx/ nblks active) (fxmod nblks active) 0 active nil))
+             (next-pos (car wp)) (ranges (cdr wp)) (nw (vec-len ranges)))
+        (if (fx< nw 2)
+          (lz4-enc-seq data pos n bmax bchk tail-sz out-len acc cchk)
+          (let ((parts (pmap-vec
+                         (lambda ((rg (pair i64 i64))) -> str
+                           (let ((lo (car rg)) (hi (cdr rg)))
+                             (if (fx>= lo hi) ""
+                               (if (fx<= (fx- hi lo) bmax)
+                                 (with-arena (lz4-enc-one-block data lo hi bchk))
+                                 (lz4-enc-span data lo hi bmax bchk (strbuf-new (fx+ 32 (fxshr (fx- hi lo) 1))))))))
+                         (par-pad-ranges ranges))))
+            (lz4-enc-collect data next-pos n bmax bchk nc tail-sz parts 0 nw out-len acc cchk))))))
+
+  ;; Encodes an RFC LZ4 frame with independent blocks in parallel waves via pmap-vec (100% lz4 -dc compatible).
+  ;; block-id: 4=64 KiB, 5=256 KiB, 6=1 MiB, 7=4 MiB; bit-exact across threads 1..256.
+  (def lz4-compress-opts-par ((data str) (block-id i64) (block-checksum bool) (content-checksum bool)
+                              (threads i64)) -> (res/Result str str)
+    (cond
+      ((or (fx< threads 1) (fx> threads 256)) (res/Err "lz4: threads out of allowed range"))
+      ((or (fx< block-id 4) (fx> block-id 7)) (res/Err "lz4: invalid block size ID"))
+      (t
+       (let* ((n (len data))
+              (bmax (fxshl 1 (fx+ 16 (fx* (fx- block-id 4) 2))))
+              (flg (fxor 104 (fxor (if block-checksum 16 0) (if content-checksum 4 0))))
+              (bd (fxshl block-id 4))
+              (desc (strbuf-to-str
+                      (strbuf-push-u32!
+                        (strbuf-push-u32!
+                          (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 10) flg) bd)
+                          (fxand n 4294967295))
+                        (fxshr n 32))))
+              (hc (fxand (fxshr (xx/xxh32 desc) 8) 255))
+              (tail-sz (if content-checksum 8 4))
+              (init-cap (b/min-size 67108864 (fx+ 32 (if (fx<= n 4096) n (fxshr n 1)))))
+              ((sb0 !strbuf) (strbuf-push-byte! (strbuf-push-str! (strbuf-push-u32! (strbuf-new init-cap) 407708164) desc) hc)))
+         (cond
+           ((fx= n 0)
+            (let* ((eh (if content-checksum (xx/xxh32 "") 0))
+                   ((s1 !strbuf) (strbuf-push-u32! sb0 0))
+                   ((s2 !strbuf) (if content-checksum (strbuf-push-u32! s1 eh) s1)))
+              (res/Ok (strbuf-to-str s2))))
+           ((or (fx= threads 1) (fx<= n bmax))
+            (lz4-enc-seq data 0 n bmax block-checksum tail-sz 15 sb0 content-checksum))
+           (t
+            (let* ((nc (if (fx> threads 16) 16 threads))
+                   (wcap (fx/ 16777216 bmax))
+                   (wtasks (b/min-size nc (if (fx< wcap 1) 1 wcap))))
+              (if (fx< wtasks 2)
+                (lz4-enc-seq data 0 n bmax block-checksum tail-sz 15 sb0 content-checksum)
+                (lz4-enc-waves data 0 n bmax block-checksum wtasks tail-sz 15 sb0 content-checksum)))))))))
+
+  ;; Parallel independent-block LZ4 frame compression (256 KiB blocks, per-block XXH32 checksums, C.Size header).
+  (def lz4-compress-par ((data str) (threads i64)) -> (res/Result str str)
+    (lz4-compress-opts-par data 5 t nil threads))
+
+  ;; Packs consecutive valid independent blocks (no block checksum, hdr=4) in s[p..in-end) under out-rem (5 params -> 0 LICM spills).
+  (def- lz4-pack-indep-4 ((s str) (in-end i64) (bmax i64) (p i64) (out-rem i64)) -> i64
+    (if (or (fx> (fx+ p 4) in-end) (fx<= out-rem 0)) p
+      (let* ((w (bytes-u32-at s p)) (n (fxand w 2147483647)) (next (fx+ p (fx+ 4 n))))
+        (if (or (fx= w 0) (fx> n bmax) (fx> next in-end)) p
+          (let ((est (cond ((fx>= w 2147483648) n) ((fx= n 0) 0) (t bmax))))
+            (if (fx> est out-rem) p (lz4-pack-indep-4 s in-end bmax next (fx- out-rem est))))))))
+
+  ;; Packs consecutive valid independent blocks (with 4B block checksum, hdr=8) in s[p..in-end) under out-rem (5 params -> 0 LICM spills).
+  (def- lz4-pack-indep-8 ((s str) (in-end i64) (bmax i64) (p i64) (out-rem i64)) -> i64
+    (if (or (fx> (fx+ p 4) in-end) (fx<= out-rem 0)) p
+      (let* ((w (bytes-u32-at s p)) (n (fxand w 2147483647)) (next (fx+ p (fx+ 8 n))))
+        (if (or (fx= w 0) (fx> n bmax) (fx> next in-end)) p
+          (let ((est (cond ((fx>= w 2147483648) n) ((fx= n 0) 0) (t bmax))))
+            (if (fx> est out-rem) p (lz4-pack-indep-8 s in-end bmax next (fx- out-rem est))))))))
+
+  ;; Builds one wave of independent-block ranges for pmap-vec (balanced across rem-tasks).
+  (def- lz4-indep-wave-ranges ((s str) (sn i64) (p i64) (bmax i64) (chk-sz i64) (rem-tasks i64)
+                               (in-rem i64) (out-rem i64) (acc (list (pair i64 i64)))) -> (pair i64 (vec (pair i64 i64)))
+    (if (or (fx<= rem-tasks 0) (fx<= in-rem 0) (fx<= out-rem 0))
+      (cons p (apply vec (reverse acc)))
+      (let* ((rem-in (b/min-size in-rem (fx- sn p)))
+             (per-in (let ((t0 (fx/ (fx+ rem-in (fx- rem-tasks 1)) rem-tasks))) (if (fx< t0 1) 1 t0)))
+             (per-out (let ((t0 (fx/ out-rem rem-tasks))) (if (fx< t0 bmax) bmax t0)))
+             (end0 (b/min-size sn (fx+ p per-in)))
+             (h0 (if (fx= chk-sz 0) (lz4-pack-indep-4 s end0 bmax p per-out) (lz4-pack-indep-8 s end0 bmax p per-out)))
+             (hi
+               (cond
+                 ((fx> h0 p) h0)
+                 ((fx= chk-sz 0) (lz4-pack-indep-4 s sn bmax p bmax))
+                 (t (lz4-pack-indep-8 s sn bmax p bmax)))))
+        (if (fx<= hi p)
+          (cons p (apply vec (reverse acc)))
+          (let ((step (fx- hi p)))
+            (lz4-indep-wave-ranges s sn hi bmax chk-sz (fx- rem-tasks 1) (fx- in-rem step)
+                                   (fx- out-rem (b/min-size out-rem per-out)) (cons (cons p hi) acc)))))))
+
+  ;; Decodes all independent LZ4 blocks in s[p..hi) into acc under per-worker output cap wcap.
+  (def- lz4-dec-indep-span ((s str) (p i64) (hi i64) (bmax i64) (bchk bool) (wcap i64) (fmsg str)
+                            (o i64) (acc !strbuf)) -> (res/Result str str)
+    (if (fx>= p hi)
+      (res/Ok (strbuf-to-str acc))
+      (let* ((w (bytes-u32-at s p))
+             (q (fx+ p 4))
+             (n (fxand w 2147483647))
+             (r (fx+ q n))
+             (next (if bchk (fx+ r 4) r))
+             (bound (fx+ o bmax))
+             (bcap (b/min-size bound wcap))
+             (msg (if (fx< bound wcap) "lz4: block exceeds maximum size" fmsg)))
+        (cond
+          ((and bchk (not (fx= (xx/xxh32-range s q r) (bytes-u32-at s r)))) (res/Err "lz4: block checksum mismatch"))
+          ((fx>= w 2147483648)
+           (if (fx> (fx+ o n) bcap)
+             (res/Err msg)
+             (lz4-dec-indep-span s next hi bmax bchk wcap fmsg (fx+ o n)
+                                 (if (fx= n 0) acc (strbuf-push-slice! acc s q r)))))
+          (t
+           (let ((blim (fx- bcap o)))
+             (match (block-decompress-core (sub s q r) n blim msg)
+               ((res/Err e) (res/Err e))
+               ((res/Ok out)
+                (lz4-dec-indep-span s next hi bmax bchk wcap fmsg (fx+ o (len out))
+                                    (if (fx= (len out) 0) acc (strbuf-push-str! acc out)))))))))))
+
+  ;; Zero-copy seed-0 XXH32 over borrowed !u8-vec slice v[lo..hi) for in-place frame content checksum verification.
+  (def- lz4-xxh32-u8 ((v &u8-vec) (lo i64) (hi i64)) -> i64 (bytes-xxh32 v lo hi 0))
+
+  ;; Splits decoded string s into <= 245,760 B (< 256 KiB non-LOS) chunks so worker outputs never accumulate in parent LOS.
+  (def- lz4-chunk-loop ((s str) (pos i64) (n i64) (k i64) (dst (!vec str))) -> (vec str)
+    (if (fx>= pos n) dst
+      (let ((hi (b/min-size n (fx+ pos 245760))))
+        (lz4-chunk-loop s hi n (fx+ k 1) (vec-set dst k (sub s pos hi))))))
+
+  ;; Wraps decoded string s into a non-LOS (vec str) (zero-copy when <= 512 KiB, <= 240 KiB chunks when > 512 KiB).
+  (def- lz4-chunk-str ((s str)) -> (vec str)
+    (let ((n (len s)))
+      (cond
+        ((fx= n 0) (vec))
+        ((fx<= n 524288) (vec s))
+        (t (let ((nc (fx/ (fx+ n 245759) 245760)))
+             (lz4-chunk-loop s 0 n 0 (vec-make nc "")))))))
+
+  ;; Sums byte lengths of all chunks in cv[i..m).
+  (def- lz4-chunks-len ((cv (vec str)) (i i64) (m i64) (acc i64)) -> i64
+    (if (fx>= i m) acc (lz4-chunks-len cv (fx+ i 1) m (fx+ acc (len (vec-ref cv i))))))
+
+  ;; Appends all non-LOS chunks cv[i..m) into shared !u8-vec dst starting at offset o.
+  (def- lz4-push-chunks! ((dst !u8-vec) (o i64) (cv (vec str)) (i i64) (m i64) (tot-lim i64)) -> !u8-vec
+    (if (fx>= i m) dst
+      (let ((c (vec-ref cv i)))
+        (lz4-push-chunks! (lz4-u8-push! dst o c tot-lim) (fx+ o (len c)) cv (fx+ i 1) m tot-lim))))
+
+  ;; Sums decoded byte lengths of non-nil entries in parts[k..active) for Wave-0 empirical !u8-vec pre-sizing.
+  (def- lz4-sum-ok ((parts (vec (? (vec str)))) (k i64) (active i64) (acc i64)) -> i64
+    (if (fx>= k active) acc
+      (let ((el (vec-ref parts k)))
+        (if (null el) acc (lz4-sum-ok parts (fx+ k 1) active (fx+ acc (lz4-chunks-len el 0 (vec-len el) 0)))))))
+
+  ;; Appends chunk str into affine !u8-vec dst at offset o, jumping directly to lim+16 once doubled cap reaches 2/3 lim.
+  (def- lz4-u8-push! ((dst !u8-vec) (o i64) (chunk str) (lim i64)) -> !u8-vec
+    (let ((cl (len chunk)))
+      (if (fx= cl 0) dst
+        (let* ((need (fx+ o cl)) (cap (u8-vec-len dst)))
+          (if (fx<= (fx+ need 16) cap) (u8-vec-copy-str dst o chunk)
+            (let* ((g0 (let ((x (fxshl (if (fx< cap 4096) 4096 cap) 1))) (if (fx> x (fx+ need 16)) x (fx+ need 16))))
+                   (g1 (if (fx>= (fx* g0 3) (fxshl lim 1)) (fx+ lim 16) g0))
+                   (nc (b/min-size (fx+ lim 16) g1))
+                   ((d1 !u8-vec) (u8-vec-make nc 0))
+                   ((d2 !u8-vec) (if (fx> o 0) (u8-vec-copy d1 0 dst 0 o) d1)))
+              (u8-vec-copy-str d2 o chunk)))))))
+
+  ;; Pre-sizes wave-0 LOS !u8-vec dst using frame prescan or Wave-0 empirical ratio (keeping s16 bomb guard when w0 == 0).
+  (def- lz4-init-dst ((s str) (sn i64) (fpos i64) (p i64) (next-p i64) (rem-cap i64)
+                      (parts (vec (? (vec str)))) (active i64) (dst !u8-vec) (alen i64)) -> !u8-vec
+    (if (or (not (fx= alen 0)) (not (fx= (u8-vec-len dst) 0))) dst
+      (let* ((w0 (lz4-sum-ok parts 0 active 0))
+             (w0-in (fx- next-p p))
+             (rem-in (fx- sn p))
+             (ptot (lz4-prescan-total s sn fpos rem-cap 4096 0 t))
+             (s16 (let ((x (fxshl rem-in 4))) (if (fx> x 1048576) x 1048576)))
+             (emp (if (and (fx> w0 0) (fx> w0-in 0)) (fx/ (fx* w0 rem-in) w0-in) 0))
+             (init-c
+               (cond
+                 ((fx= w0 0)
+                  (if (or (null (vec-ref parts 0)) (fx<= ptot 0)) 0 (b/min-size rem-cap (b/min-size ptot s16))))
+                 ((and (fx> ptot 0) (fx>= w0 262144)) (b/min-size rem-cap ptot))
+                 ((fx> ptot 0)
+                  (let ((e9 (fx+ emp (fxshr emp 3))))
+                    (b/min-size rem-cap (b/min-size ptot (if (fx> e9 s16) e9 s16)))))
+                 ((fx< ptot 0)
+                  (let* ((ub (fx- 0 ptot)) (e54 (fx+ emp (fxshr emp 2)))
+                         (cand (if (fx> ub e54) ub e54)))
+                    (b/min-size rem-cap (if (fx> cand w0) cand w0))))
+                 (t (let ((e54 (fx+ emp (fxshr emp 2)))) (b/min-size rem-cap (if (fx> e54 w0) e54 w0)))))))
+        (if (fx> init-c 0) (u8-vec-make (fx+ init-c 16) 0) dst))))
+
+  ;; Finishes an independent-block LZ4 frame inside shared dst[fstart..fstart+fo) with zero-copy XXH32, then resumes loop.
+  (def- lz4-finish-indep ((s str) (sn i64) (ep i64) (fstart i64) (fo i64) (declared i64) (cchk bool)
+                          (rem-cap i64) (msg str) (nc i64) (dst !u8-vec)) -> (res/Result str str)
+    (cond
+      ((and (fx>= declared 0) (not (fx= fo declared))) (res/Err "lz4: content size mismatch"))
+      ((and cchk (fx> (fx+ ep 4) sn)) (res/Err "lz4: truncated content checksum"))
+      ((and cchk (not (fx= (lz4-xxh32-u8 dst fstart (fx+ fstart fo)) (bytes-u32-at s ep))))
+       (res/Err "lz4: content checksum mismatch"))
+      (t (lz4-dec-par-loop s sn (if cchk (fx+ ep 4) ep) (fx- rem-cap fo) msg nc dst (fx+ fstart fo)))))
+
+  ;; Exact sequential independent-block tail/error decoder directly into shared dst[fstart+fo..).
+  (def- lz4-dec-indep-seq-err ((s str) (sn i64) (p i64) (bmax i64) (bchk bool) (cchk bool) (declared i64)
+                               (fcap i64) (fmsg str) (rem-cap i64) (gmsg str) (nc i64)
+                               (fstart i64) (fo i64) (dst !u8-vec)) -> (res/Result str str)
+    (if (fx> (fx+ p 4) sn)
+      (res/Err "lz4: truncated block header")
+      (let* ((w (bytes-u32-at s p))
+             (q (fx+ p 4))
+             (n (fxand w 2147483647))
+             (r (fx+ q n))
+             (next (if bchk (fx+ r 4) r))
+             (bound (fx+ fo bmax))
+             (bcap (b/min-size bound fcap))
+             (msg (if (fx< bound fcap) "lz4: block exceeds maximum size" fmsg))
+             (tot-lim (fx+ fstart rem-cap)))
+        (cond
+          ((fx= w 0) (lz4-finish-indep s sn q fstart fo declared cchk rem-cap gmsg nc dst))
+          ((or (fx> n bmax) (fx> next sn)) (res/Err "lz4: invalid block size"))
+          ((and bchk (not (fx= (xx/xxh32-range s q r) (bytes-u32-at s r)))) (res/Err "lz4: block checksum mismatch"))
+          ((fx>= w 2147483648)
+           (if (fx> (fx+ fo n) bcap)
+             (res/Err msg)
+             (lz4-dec-indep-seq-err s sn next bmax bchk cchk declared fcap fmsg rem-cap gmsg nc fstart (fx+ fo n)
+                                    (if (fx= n 0) dst (lz4-u8-push! dst (fx+ fstart fo) (sub s q r) tot-lim)))))
+          (t
+           (match (block-decompress-core (sub s q r) n (fx- bcap fo) msg)
+             ((res/Err e) (res/Err e))
+             ((res/Ok out)
+              (lz4-dec-indep-seq-err s sn next bmax bchk cchk declared fcap fmsg rem-cap gmsg nc fstart (fx+ fo (len out))
+                                     (lz4-u8-push! dst (fx+ fstart fo) out tot-lim)))))))))
+
+  ;; Collects one wave of parallel non-LOS (? (vec str)) independent-block results directly into shared LOS !u8-vec dst.
+  (def- lz4-dec-indep-collect ((s str) (sn i64) (fpos i64) (next-p i64) (ranges (vec (pair i64 i64)))
+                               (parts (vec (? (vec str)))) (k i64) (active i64) (bmax i64) (bchk bool) (cchk bool)
+                               (declared i64) (fcap i64) (fmsg str) (rem-cap i64) (gmsg str) (nc i64) (wtasks i64)
+                               (fstart i64) (fo i64) (dst !u8-vec)) -> (res/Result str str)
+    (if (fx>= k active)
+      (lz4-dec-indep-waves s sn fpos next-p bmax bchk cchk declared fcap fmsg rem-cap gmsg nc wtasks fstart fo dst)
+      (let* ((lo (car (vec-ref ranges k)))
+             (cv (vec-ref parts k))
+             (tot-lim (fx+ fstart rem-cap)))
+        (if (null cv)
+          (lz4-dec-indep-seq-err s sn lo bmax bchk cchk declared fcap fmsg rem-cap gmsg nc fstart fo dst)
+          (let* ((m (vec-len cv))
+                 (cl (lz4-chunks-len cv 0 m 0))
+                 (nfo (fx+ fo cl)))
+            (if (fx> nfo fcap)
+              (lz4-dec-indep-seq-err s sn lo bmax bchk cchk declared fcap fmsg rem-cap gmsg nc fstart fo dst)
+              (lz4-dec-indep-collect s sn fpos next-p ranges parts (fx+ k 1) active bmax bchk cchk declared fcap fmsg
+                                     rem-cap gmsg nc wtasks fstart nfo
+                                     (lz4-push-chunks! dst (fx+ fstart fo) cv 0 m tot-lim))))))))
+
+  ;; Wave loop for one B.Indep=1 LZ4 frame decoding directly into shared LOS !u8-vec dst[fstart..).
+  (def- lz4-dec-indep-waves ((s str) (sn i64) (fpos i64) (p i64) (bmax i64) (bchk bool) (cchk bool) (declared i64)
+                             (fcap i64) (fmsg str) (rem-cap i64) (gmsg str) (nc i64) (wtasks i64)
+                             (fstart i64) (fo i64) (dst !u8-vec)) -> (res/Result str str)
+    (let* ((per-w (if (fx> bmax 524288) bmax 524288))
+           (wlim (if (fx>= bmax 1048576) 4194304 8388608))
+           (wout (if (fx>= bmax 4194304) 0 (let ((w0 (b/min-size wlim (fx* wtasks per-w)))) (if (fx> bmax w0) bmax w0))))
+           (wp (if (fx<= wout 0) (cons p (vec)) (lz4-indep-wave-ranges s sn p bmax (if bchk 4 0) wtasks wout wout nil)))
+           (next-p (car wp))
+           (ranges (cdr wp))
+           (active (vec-len ranges)))
+      (if (fx< active 2)
+        (if (and (fx= fstart 0) (fx= fo 0))
+          (frames s fpos rem-cap gmsg "" 0 (strbuf-new 0))
+          (lz4-dec-indep-seq-err s sn p bmax bchk cchk declared fcap fmsg rem-cap gmsg nc fstart fo dst))
+        (let* ((rem-f (fx- fcap fo))
+               (per0 (fx/ wout active))
+               (wcap (b/min-size rem-f (if (fx> bmax per0) bmax per0)))
+               (parts (pmap-vec
+                        (lambda ((rg (pair i64 i64))) -> (? (vec str))
+                          (let ((lo (car rg)) (hi (cdr rg)))
+                            (if (fx>= lo hi) (vec)
+                              (with-arena
+                                (match (lz4-dec-indep-span s lo hi bmax bchk wcap fmsg 0 (strbuf-new 0))
+                                  ((res/Ok c) (lz4-chunk-str c))
+                                  ((res/Err _) nil))))))
+                        (par-pad-ranges ranges)))
+               ((d0 !u8-vec) (lz4-init-dst s sn fpos p next-p rem-cap parts active dst (fx+ fstart fo))))
+          (lz4-dec-indep-collect s sn fpos next-p ranges parts 0 active bmax bchk cchk declared fcap fmsg
+                                 rem-cap gmsg nc wtasks fstart fo d0)))))
+
+  ;; Skips past all block headers of one standard LZ4 frame from p, accumulating max output (5 params -> 0 LICM spills).
+  (def- lz4-skip-frame-blks ((s str) (p i64) (bmax i64) (chk-sz i64) (out-acc i64)) -> (pair i64 i64)
+    (let ((sn (len s)))
+      (if (fx> (fx+ p 4) sn) (cons -1 0)
+        (let* ((w (bytes-u32-at s p))
+               (q (fx+ p 4)))
+          (if (fx= w 0)
+            (cons q out-acc)
+            (let* ((n (fxand w 2147483647))
+                   (nx (fx+ q (fx+ n chk-sz)))
+                   (step-out (if (fx>= w 2147483648) n bmax)))
+              (if (or (fx> n bmax) (fx> nx sn)) (cons -1 0)
+                (lz4-skip-frame-blks s nx bmax chk-sz (fx+ out-acc step-out)))))))))
+
+  ;; Fast O(blocks) boundary scan of one LZ4 standard or skippable frame at p; returns (cons next-pos est) or (-1 . 0).
+  ;; Negative est encodes -(estimated output) when C.Size is absent so prescan distinguishes exact vs estimated totals.
+  (def- lz4-scan-one-frame ((s str) (sn i64) (p i64) (rem-cap i64)) -> (pair i64 i64)
+    (if (fx> (fx+ p 4) sn) (cons -1 0)
+      (let ((magic (bytes-u32-at s p)))
+        (cond
+          ((fx= (fxand magic 4294967280) 407710288)
+           (let ((q (b/skip-frame s p))) (if (fx< q 0) (cons -1 0) (cons q 0))))
+          ((fx= magic 407708164)
+           (let ((h (fx+ p 4)))
+             (if (fx> (fx+ h 3) sn) (cons -1 0)
+               (let* ((flags (byte s h)) (bd (byte s (fx+ h 1))) (kind (fxand (fxshr bd 4) 7))
+                      (size? (fx> (fxand flags 8) 0)) (dict? (fx> (fxand flags 1) 0))
+                      (q (fx+ h 2)) (r (fx+ (if size? (fx+ q 8) q) (if dict? 4 0))))
+                 (if (or (not (fx= (fxand flags 194) 64)) (not (fx= (fxand bd 143) 0)) (fx< kind 4)
+                         (fx>= r sn) dict?
+                         (not (fx= (fxand (fxshr (xx/xxh32-range s h r) 8) 255) (byte s r))))
+                   (cons -1 0)
+                   (let ((decl (if size? (b/fcs64 s q) -1)))
+                     (if (fx> decl rem-cap) (cons -1 0)
+                       (let* ((bmax (fxshl 1 (fx+ 16 (fx* (fx- kind 4) 2))))
+                              (cchk-sz (if (fx> (fxand flags 4) 0) 4 0))
+                              (br (lz4-skip-frame-blks s (fx+ r 1) bmax (if (fx> (fxand flags 16) 0) 4 0) 0))
+                              (ep0 (car br)) (bcap-sum (cdr br))
+                              (ep (if (or (fx< ep0 0) (fx> (fx+ ep0 cchk-sz) sn)) -1 (fx+ ep0 cchk-sz))))
+                         (if (fx< ep 0) (cons -1 0)
+                           (cons ep
+                                 (if (fx>= decl 0) decl
+                                   (let* ((e4 (fxshl (fx- ep p) 2))
+                                          (e0 (if (fx> e4 65536) e4 65536)))
+                                     (fx- 0 (b/min-size rem-cap (b/min-size bcap-sum e0)))))))))))))))
+          (t (cons -1 0))))))
+
+  ;; Pre-scans up to left valid LZ4 frames to sum output size (>0 exact C.Size sum, <0 negated estimate, 0 unknown/bomb).
+  (def- lz4-prescan-total ((s str) (sn i64) (p i64) (cap i64) (left i64) (tot i64) (exact? bool)) -> i64
+    (cond
+      ((fx= p sn) (if exact? tot (fx- 0 tot)))
+      ((fx<= left 0) 0)
+      (t (let* ((fr (lz4-scan-one-frame s sn p (fx- cap tot)))
+                (nx (car fr)) (raw (cdr fr))
+                (ex1 (and exact? (fx>= raw 0)))
+                (est (if (fx< raw 0) (fx- 0 raw) raw)))
+           (if (or (fx< nx 0) (fx> (fx+ tot est) cap)) 0
+             (lz4-prescan-total s sn nx cap (fx- left 1) (fx+ tot est) ex1))))))
+
+  ;; Packs consecutive frames starting at p into one worker range; returns (cons hi est-sum).
+  (def- lz4-pack-frame-range ((s str) (sn i64) (p i64) (rem-cap i64) (in-rem i64) (out-rem i64) (cnt i64) (est-sum i64))
+      -> (pair i64 i64)
+    (if (or (fx>= p sn) (fx<= in-rem 0) (fx<= out-rem 0) (fx>= cnt 4096))
+      (cons p est-sum)
+      (let* ((fr (lz4-scan-one-frame s sn p rem-cap))
+             (nx (car fr)) (raw (cdr fr)) (est (if (fx< raw 0) (fx- 0 raw) raw)))
+        (if (fx< nx 0) (cons p est-sum)
+          (let ((step (fx- nx p)))
+            (if (and (fx> cnt 0) (or (fx> step in-rem) (fx> est out-rem)))
+              (cons p est-sum)
+              (lz4-pack-frame-range s sn nx rem-cap (fx- in-rem step) (fx- out-rem (b/min-size est out-rem))
+                                    (fx+ cnt 1) (fx+ est-sum est))))))))
+
+  ;; Builds one multi-frame wave of up to rem-tasks ranges (scales across 256 KiB, 1 MiB, and 4 MiB stock lz4 CLI frames).
+  (def- lz4-frame-wave-ranges ((s str) (sn i64) (p i64) (rem-cap i64) (rem-tasks i64) (in-rem i64) (out-rem i64)
+                               (acc (list (pair i64 i64)))) -> (pair i64 (vec (pair i64 i64)))
+    (if (or (fx>= p sn) (fx<= rem-tasks 0) (fx<= in-rem 0) (fx<= out-rem 0))
+      (cons p (apply vec (reverse acc)))
+      (let* ((per-out (let ((t0 (fx/ out-rem rem-tasks))) (if (fx< t0 262144) 262144 t0)))
+             (per-in (let ((t0 (fx/ (fx+ in-rem (fx- rem-tasks 1)) rem-tasks))) (if (fx< t0 262144) 262144 t0)))
+             (pr (lz4-pack-frame-range s sn p rem-cap (b/min-size per-in in-rem) per-out 0 0))
+             (hi (car pr))
+             (est-sum (cdr pr)))
+        (if (fx<= hi p)
+          (cons p (apply vec (reverse acc)))
+          (let* ((step (fx- hi p))
+                 (ded
+                   (cond
+                     ((fx> est-sum 0) est-sum)
+                     ((fx> step 262144) step)
+                     (t 262144))))
+            (lz4-frame-wave-ranges s sn hi rem-cap (fx- rem-tasks 1) (fx- in-rem step)
+                                   (fx- out-rem (b/min-size out-rem ded))
+                                   (cons (cons p hi) acc)))))))
+
+  ;; Stamps (next-p, fo, status) into trailer slots [u-16..u-4) of unique !u8-vec dst (status 0=ok, 1=err).
+  (def- lz4-stamp-dst! ((dst !u8-vec) (nx i64) (fo i64) (st i64)) -> !u8-vec
+    (let* (((d0 !u8-vec) (if (fx>= (u8-vec-len dst) 16) dst (u8-vec-make 16 0)))
+           (u (u8-vec-len d0)))
+      (u8-vec-set-u32 (u8-vec-set-u32 (u8-vec-set-u32 d0 (fx- u 16) nx) (fx- u 12) fo) (fx- u 8) st)))
+
+  ;; Decodes blocks of one scalar/linked LZ4 frame directly into shared !u8-vec dst[fstart..), returning top-level !u8-vec.
+  (def- lz4-dec-scalar-blocks! ((s str) (end i64) (p i64) (bmax i64) (indep? bool) (bchk bool) (cchk bool)
+                                (declared i64) (fcap i64) (tot-lim i64) (fstart i64) (fo i64) (dst !u8-vec)) -> !u8-vec
+    (if (fx> (fx+ p 4) end)
+      (lz4-stamp-dst! dst p fo 1)
+      (let* ((w (bytes-u32-at s p))
+             (q (fx+ p 4))
+             (n (fxand w 2147483647))
+             (r (fx+ q n))
+             (next (if bchk (fx+ r 4) r))
+             (bound (fx+ fo bmax))
+             (bcap (b/min-size bound fcap)))
+        (cond
+          ((fx= w 0)
+           (if (or (and (fx>= declared 0) (not (fx= fo declared)))
+                   (and cchk (fx> (fx+ q 4) end))
+                   (and cchk (not (fx= (lz4-xxh32-u8 dst fstart (fx+ fstart fo)) (bytes-u32-at s q)))))
+             (lz4-stamp-dst! dst p fo 1)
+             (lz4-stamp-dst! dst (if cchk (fx+ q 4) q) fo 0)))
+          ((or (fx> n bmax) (fx> next end)) (lz4-stamp-dst! dst p fo 1))
+          ((and bchk (not (fx= (xx/xxh32-range s q r) (bytes-u32-at s r)))) (lz4-stamp-dst! dst p fo 1))
+          ((fx>= w 2147483648)
+           (if (fx> (fx+ fo n) bcap)
+             (lz4-stamp-dst! dst p fo 1)
+             (lz4-dec-scalar-blocks! s end next bmax indep? bchk cchk declared fcap tot-lim fstart (fx+ fo n)
+                                     (if (fx= n 0) dst (lz4-u8-push! dst (fx+ fstart fo) (sub s q r) tot-lim)))))
+          (indep?
+           (match (block-decompress-core (sub s q r) n (fx- bcap fo) "")
+             ((res/Err _) (lz4-stamp-dst! dst p fo 1))
+             ((res/Ok out)
+              (lz4-dec-scalar-blocks! s end next bmax indep? bchk cchk declared fcap tot-lim fstart (fx+ fo (len out))
+                                      (lz4-u8-push! dst (fx+ fstart fo) out tot-lim)))))
+          (t
+           (let* ((o-abs (fx+ fstart fo))
+                  ((d0 !u8-vec) (if (fx<= (fx+ o-abs 384) (u8-vec-len dst)) dst
+                                  (let* ((need (fx+ o-abs (b/min-size bmax (fx- fcap fo))))
+                                         (nc (b/min-size (fx+ tot-lim 384) (fx+ need 384)))
+                                         ((nb !u8-vec) (u8-vec-make nc 0)))
+                                    (if (fx> o-abs 0) (u8-vec-copy nb 0 dst 0 o-abs) nb))))
+                  ((rb !u8-vec) (decode-u8-block s -1 q r o-abs fstart (fx+ fstart bcap) tot-lim -1 d0))
+                  (st (u8-vec-u32-at rb (fx- (u8-vec-len rb) 4))))
+             (if (fx>= st 2147483648)
+               (lz4-stamp-dst! rb p fo 1)
+               (lz4-dec-scalar-blocks! s end next bmax indep? bchk cchk declared fcap tot-lim fstart (fx- st fstart) rb))))))))
+
+  ;; Decodes all frames in s[p..end) directly into shared !u8-vec dst[alen..); stamps (end, nalen, 0) or (err-p, alen, 1).
+  (def- lz4-dec-range-into! ((s str) (p i64) (end i64) (rem-cap i64) (alen i64) (dst !u8-vec)) -> !u8-vec
+    (cond
+      ((fx= p end) (lz4-stamp-dst! dst end alen 0))
+      ((fx> (fx+ p 4) end) (lz4-stamp-dst! dst p alen 1))
+      (t
+       (let ((magic (bytes-u32-at s p)))
+         (cond
+           ((fx= (fxand magic 4294967280) 407710288)
+            (let ((q (b/skip-frame s p)))
+              (if (or (fx< q 0) (fx> q end)) (lz4-stamp-dst! dst p alen 1)
+                (lz4-dec-range-into! s q end rem-cap alen dst))))
+           ((not (fx= magic 407708164)) (lz4-stamp-dst! dst p alen 1))
+           (t
+            (let ((h (fx+ p 4)))
+              (if (fx> (fx+ h 3) end) (lz4-stamp-dst! dst p alen 1)
+                (let* ((flags (byte s h)) (bd (byte s (fx+ h 1))) (kind (fxand (fxshr bd 4) 7))
+                       (size? (fx> (fxand flags 8) 0)) (dict? (fx> (fxand flags 1) 0))
+                       (q (fx+ h 2)) (r (fx+ (if size? (fx+ q 8) q) (if dict? 4 0))))
+                  (if (or (not (fx= (fxand flags 194) 64)) (not (fx= (fxand bd 143) 0)) (fx< kind 4)
+                          (fx>= r end) dict?
+                          (not (fx= (fxand (fxshr (xx/xxh32-range s h r) 8) 255) (byte s r))))
+                    (lz4-stamp-dst! dst p alen 1)
+                    (let ((decl (if size? (b/fcs64 s q) -1)))
+                      (if (fx> decl rem-cap)
+                        (lz4-stamp-dst! dst p alen 1)
+                        (let* ((bmax (fxshl 1 (fx+ 16 (fx* (fx- kind 4) 2))))
+                               (fcap (if size? decl rem-cap))
+                               ((d1 !u8-vec) (lz4-dec-scalar-blocks! s end (fx+ r 1) bmax (fx> (fxand flags 32) 0)
+                                                                     (fx> (fxand flags 16) 0) (fx> (fxand flags 4) 0)
+                                                                     decl fcap (fx+ alen rem-cap) alen 0 dst))
+                               (u1 (u8-vec-len d1))
+                               (st (u8-vec-u32-at d1 (fx- u1 8))))
+                          (if (not (fx= st 0))
+                            (lz4-stamp-dst! d1 p alen 1)
+                            (let ((nx (u8-vec-u32-at d1 (fx- u1 16))) (fo (u8-vec-u32-at d1 (fx- u1 12))))
+                              (lz4-dec-range-into! s nx end (fx- rem-cap fo) (fx+ alen fo) d1))))))))))))))))
+
+  ;; Collects one multi-frame wave of non-LOS (? (vec str)) results into shared LOS !u8-vec dst; retries oversized frames directly into dst.
+  (def- lz4-mframe-collect ((s str) (sn i64) (next-p i64) (ranges (vec (pair i64 i64))) (parts (vec (? (vec str))))
+                            (k i64) (active i64) (wcap i64) (rem-cap i64) (msg str) (nc i64) (dst !u8-vec) (alen i64))
+      -> (res/Result str str)
+    (if (fx>= k active)
+      (lz4-dec-par-loop s sn next-p rem-cap msg nc dst alen)
+      (let* ((rg (vec-ref ranges k))
+             (lo (car rg))
+             (hi (cdr rg))
+             (cv (vec-ref parts k))
+             (tot-lim (fx+ alen rem-cap)))
+        (if (null cv)
+          (if (fx< wcap rem-cap)
+            (let* (((d1 !u8-vec) (lz4-dec-range-into! s lo hi rem-cap alen dst))
+                   (u1 (u8-vec-len d1))
+                   (st (u8-vec-u32-at d1 (fx- u1 8))))
+              (if (fx= st 0)
+                (let ((nalen (u8-vec-u32-at d1 (fx- u1 12))))
+                  (lz4-mframe-collect s sn next-p ranges parts (fx+ k 1) active wcap
+                                      (fx- rem-cap (fx- nalen alen)) msg nc d1 nalen))
+                (frames s (u8-vec-u32-at d1 (fx- u1 16)) (fx- tot-lim (u8-vec-u32-at d1 (fx- u1 12))) msg "" 0 (strbuf-new 0))))
+            (frames s lo rem-cap msg "" 0 (strbuf-new 0)))
+          (let* ((m (vec-len cv))
+                 (cl (lz4-chunks-len cv 0 m 0)))
+            (if (fx> cl rem-cap)
+              (frames s lo rem-cap msg "" 0 (strbuf-new 0))
+              (lz4-mframe-collect s sn next-p ranges parts (fx+ k 1) active wcap (fx- rem-cap cl) msg nc
+                                  (lz4-push-chunks! dst alen cv 0 m tot-lim) (fx+ alen cl))))))))
+
+  ;; Skips consecutive LZ4 skippable frames starting at p; returns next offset or -1 on truncated skippable frame.
+  (def- lz4-skip-skippables ((s str) (sn i64) (p i64)) -> i64
+    (cond
+      ((or (fx>= p sn) (fx> (fx+ p 4) sn)) p)
+      ((fx= (fxand (bytes-u32-at s p) 4294967280) 407710288)
+       (let ((q (b/skip-frame s p))) (if (fx< q 0) -1 (lz4-skip-skippables s sn q))))
+      (t p)))
+
+  ;; Top-level parallel LZ4 frame loop over shared LOS !u8-vec dst handling multi-block B.Indep=1, multi-frame, and mixed streams.
+  (def- lz4-dec-par-loop ((s str) (sn i64) (p0 i64) (rem-cap i64) (msg str) (nc i64) (dst !u8-vec) (alen i64))
+      -> (res/Result str str)
+    (let ((p (if (and (fx<= (fx+ p0 4) sn) (fx= (fxand (bytes-u32-at s p0) 4294967280) 407710288))
+               (lz4-skip-skippables s sn p0) p0)))
+      (cond
+        ((fx< p 0) (res/Err "lz4: truncated skippable frame"))
+        ((fx= p sn) (res/Ok (if (fx= alen 0) "" (bytes-from-tvec dst 0 alen))))
+        ((fx> (fx+ p 4) sn) (res/Err "lz4: truncated frame magic"))
+        ((not (fx= (bytes-u32-at s p) 407708164)) (res/Err "lz4: invalid frame magic"))
+        (t
+         (let* ((h (fx+ p 4))
+                (can-indep
+                  (if (fx> (fx+ h 3) sn) nil
+                    (let* ((flags (byte s h)) (bd (byte s (fx+ h 1))) (kind (fxand (fxshr bd 4) 7))
+                           (size? (fx> (fxand flags 8) 0)) (dict? (fx> (fxand flags 1) 0))
+                           (q (fx+ h 2)) (r (fx+ (if size? (fx+ q 8) q) (if dict? 4 0))))
+                      (and (fx= (fxand flags 194) 64) (fx> (fxand flags 32) 0)
+                           (fx= (fxand bd 143) 0) (fx>= kind 4) (fx< r sn) (not dict?)
+                           (fx= (fxand (fxshr (xx/xxh32-range s h r) 8) 255) (byte s r))
+                           (let* ((bmax (fxshl 1 (fx+ 16 (fx* (fx- kind 4) 2))))
+                                  (chk-sz (if (fx> (fxand flags 16) 0) 4 0))
+                                  (b0 (fx+ r 1)))
+                             (if (fx> (fx+ b0 4) sn) nil
+                               (let* ((w0 (bytes-u32-at s b0)) (n0 (fxand w0 2147483647))
+                                      (b1 (fx+ (fx+ b0 4) (fx+ n0 chk-sz))))
+                                 (and (not (fx= w0 0)) (fx<= n0 bmax) (fx<= (fx+ b1 4) sn)
+                                      (not (fx= (bytes-u32-at s b1) 0)))))))))))
+           (if can-indep
+             (let* ((flags (byte s h)) (bd (byte s (fx+ h 1))) (kind (fxand (fxshr bd 4) 7))
+                    (size? (fx> (fxand flags 8) 0)) (q (fx+ h 2)) (r (if size? (fx+ q 8) q))
+                    (decl (if size? (b/fcs64 s q) -1)))
+               (if (fx> decl rem-cap)
+                 (res/Err msg)
+                 (let* ((bmax (fxshl 1 (fx+ 16 (fx* (fx- kind 4) 2))))
+                        (fcap (if size? decl rem-cap))
+                        (fmsg (if (and size? (fx< decl rem-cap)) "lz4: content size mismatch" msg))
+                        (wcap0 (fx/ 16777216 bmax))
+                        (wtasks (b/min-size nc (if (fx< wcap0 1) 1 wcap0))))
+                   (lz4-dec-indep-waves s sn p (fx+ r 1) bmax (fx> (fxand flags 16) 0)
+                                        (fx> (fxand flags 4) 0) decl fcap fmsg rem-cap msg nc wtasks alen 0 dst))))
+             (let* ((f0 (lz4-scan-one-frame s sn p rem-cap))
+                    (raw0 (cdr f0))
+                    (est0 (if (fx< raw0 0) (fx- 0 raw0) raw0))
+                    (wout (cond
+                            ((fx> est0 2097152) 0)
+                            ((fx> est0 524288) (b/min-size 4194304 (fx* nc 1048576)))
+                            (t (b/min-size 8388608 (fx* nc 524288)))))
+                    (wp (if (fx<= wout 0) (cons p (vec)) (lz4-frame-wave-ranges s sn p rem-cap nc wout wout nil)))
+                    (next-p (car wp)) (ranges (cdr wp)) (active (vec-len ranges)))
+               (if (fx< active 2)
+                 (if (fx= alen 0)
+                   (frames s p rem-cap msg "" 0 (strbuf-new 0))
+                   (let* (((d1 !u8-vec) (lz4-dec-range-into! s p sn rem-cap alen dst))
+                          (u1 (u8-vec-len d1))
+                          (st (u8-vec-u32-at d1 (fx- u1 8))))
+                     (if (fx= st 0)
+                       (let ((nalen (u8-vec-u32-at d1 (fx- u1 12))))
+                         (res/Ok (if (fx= nalen 0) "" (bytes-from-tvec d1 0 nalen))))
+                       (frames s (u8-vec-u32-at d1 (fx- u1 16)) (fx- (fx+ alen rem-cap) (u8-vec-u32-at d1 (fx- u1 12))) msg "" 0 (strbuf-new 0)))))
+                 (let* ((per0 (fx/ 8388608 active))
+                        (wcap (b/min-size rem-cap (if (fx< per0 524288) 524288 per0)))
+                        (parts (pmap-vec
+                                 (lambda ((rg (pair i64 i64))) -> (? (vec str))
+                                   (let ((lo (car rg)) (hi (cdr rg)))
+                                     (if (fx>= lo hi) (vec)
+                                       (with-arena
+                                         (match (frame-decompress-limit (sub s lo hi) wcap)
+                                           ((res/Ok c) (lz4-chunk-str c))
+                                           ((res/Err _) nil))))))
+                                 (par-pad-ranges ranges)))
+                        ((d0 !u8-vec) (lz4-init-dst s sn p p next-p rem-cap parts active dst alen)))
+                   (lz4-mframe-collect s sn next-p ranges parts 0 active wcap rem-cap msg nc d0 alen))))))))))
+
+  ;; Parallel wave-bounded LZ4 frame decompression with explicit output limit and exact sequential error order.
+  (def lz4-decompress-opts-par ((s str) (limit i64) (threads i64)) -> (res/Result str str)
+    (cond
+      ((or (fx< threads 1) (fx> threads 256)) (res/Err "lz4: threads out of allowed range"))
+      ((fx= (len s) 0) (res/Err "lz4: missing frame"))
+      ((or (fx= threads 1) (fx< (len s) 64)) (frame-decompress-limit s limit))
+      (t
+       (let ((cap (b/clamp-output limit))
+             (nc (if (fx> threads 16) 16 threads)))
+         (lz4-dec-par-loop s (len s) 0 cap (b/limit-message cap) nc (u8-vec-make 0 0) 0)))))
+
+  ;; Parallel wave-bounded LZ4 frame decompression under the default 64 MiB aggregate output cap.
+  (def lz4-decompress-par ((s str) (threads i64)) -> (res/Result str str)
+    (lz4-decompress-opts-par s 67108864 threads)))

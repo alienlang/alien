@@ -210,9 +210,164 @@
        (fx= (lb/extend-length (bytes-byte 1) 0 1 268435455 300000000) -2)
        (fx= (fxshr (lb/extend-length (bytes-byte 1) 0 1 268435454 300000000) 32) 268435455)))
 
+;; Verifies parallel LZ4 frame compress/decompress parity across T=1/2/3/4/8/16, multi-wave (>256 blocks),
+;; hostile bombs, empty-frame floods, dual-error precedence, and nested pmap-vec.
+(def- lz4-par-parity-loop ((data str) (want-c str) (ts (list i64))) -> bool
+  (if (null ts) t
+    (let ((tc (car ts)))
+      (and (match (l/lz4-compress-par data tc)
+             ((res/Ok c) (and (equal c want-c)
+                              (expect (cat "lz4-dec-par T=" (str tc)) (l/lz4-decompress-par c tc) data)))
+             ((res/Err e) (error (cat "lz4-comp-par T=" (str tc) ": " e))))
+           (lz4-par-parity-loop data want-c (cdr ts))))))
+
+;; Builds a multi-frame LZ4 stream of n concatenated frames plus skippable frames.
+(def- lz4-mk-mframes ((i i64) (n i64) (frame str) (skip str) (acc !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str acc)
+    (lz4-mk-mframes (fx+ i 1) n frame skip
+                    (strbuf-push-str! (if (fx= (fxand i 7) 0) (strbuf-push-str! acc skip) acc) frame))))
+
+;; Runs comprehensive W3F-4 parallel LZ4 unit, boundary, multi-wave, bomb, flood, error-order, and nested pmap-vec checks.
+(def- lz4-par-suite () -> bool
+  (let* ((p0 (repeat-bytes "LZ4 parallel wave test 0123456789! abcdefghij " 20000))
+         (p-65535 (sub p0 0 65535)) (p-65536 (sub p0 0 65536)) (p-65537 (sub p0 0 65537))
+         (p-262143 (sub p0 0 262143)) (p-262144 (sub p0 0 262144)) (p-262145 (sub p0 0 262145))
+         (p-big (sub p0 0 600000))
+         (c-big (match (l/lz4-compress-par p-big 1) ((res/Ok c) c) ((res/Err e) (error e))))
+         (c-cchk (match (l/lz4-compress-opts-par p-big 4 t t 4) ((res/Ok c) c) ((res/Err e) (error e))))
+         (c-nochk (match (l/lz4-compress-opts-par p-big 4 nil nil 3) ((res/Ok c) c) ((res/Err e) (error e))))
+         ;; 264 independent 64 KiB-budget small frames + skippable frames (> 256 frames multi-wave).
+         (small-f (match (l/lz4-compress-par "hello-par-frame!" 2) ((res/Ok c) c) ((res/Err e) (error e))))
+         (skip (hex "502a4d18020000005859"))
+         (mf-264 (lz4-mk-mframes 0 264 small-f skip (strbuf-new 8192)))
+         (want-264 (repeat-bytes "hello-par-frame!" 264))
+         ;; Empty-frame flood (1024 empty frames with limit = 0).
+         (emp-f (match (l/lz4-compress-par "" 2) ((res/Ok c) c) ((res/Err e) (error e))))
+         (emp-flood (repeat-bytes emp-f 1024))
+         ;; Dual-error ordering: bad block checksum vs invalid match offset inside a multi-frame stream.
+         (bad-bchk (cat (header 116 "") (bytes-u32 2147483651) "abc" (bytes-u32 0) (bytes-u32 0) (bytes-u32 0)))
+         (bad-off (cat (header 96 "") (bytes-u32 9) (hex "146100005062636465") (bytes-u32 0)))
+         (dual-ab (cat small-f small-f bad-bchk small-f small-f bad-off small-f))
+         (dual-ba (cat small-f small-f bad-off small-f small-f bad-bchk small-f))
+         (e-ab (match (l/frame-decompress dual-ab) ((res/Err e) e) ((res/Ok _) (error "expected err ab"))))
+         (e-ba (match (l/frame-decompress dual-ba) ((res/Err e) e) ((res/Ok _) (error "expected err ba"))))
+         ;; Multi-wave (> 2 MiB LOS !u8-vec + 2+ T=4 waves) and 1 MiB block-id 6 single-block wave parity.
+         (p-mw (cat p-big p-big p-big p-big (sub p-big 0 221440)))
+         (c-mw (match (l/lz4-compress-par p-mw 4) ((res/Ok c) c) ((res/Err e) (error e))))
+         (c-1m (match (l/lz4-compress-opts-par p-mw 6 t nil 4) ((res/Ok c) c) ((res/Err e) (error e))))
+         ;; Hostile multi-block zero-bomb rejected cleanly at tight cap.
+         (zeros (repeat-bytes (bytes-byte 0) 524288))
+         (bomb (match (l/lz4-compress-opts-par zeros 4 t nil 4) ((res/Ok c) c) ((res/Err e) (error e))))
+         ;; Nested pmap-vec safety check.
+         (nested (pmap-vec (lambda ((k i64)) -> bool
+                             (let ((sub-p (sub p0 (fx* k 1024) (fx+ (fx* k 1024) 140000))))
+                               (match (l/lz4-compress-opts-par sub-p 4 t nil 2)
+                                 ((res/Err _) nil)
+                                 ((res/Ok cw) (match (l/lz4-decompress-par cw 2)
+                                                ((res/Ok dw) (equal dw sub-p))
+                                                ((res/Err _) nil))))))
+                           #(0 1 2 3))))
+    (and (reject "lz4 par threads 0" (l/lz4-compress-par "x" 0) "lz4: threads out of allowed range")
+         (reject "lz4 par threads 257" (l/lz4-compress-par "x" 257) "lz4: threads out of allowed range")
+         (reject "lz4 par block-id 3" (l/lz4-compress-opts-par "x" 3 t nil 2) "lz4: invalid block size ID")
+         (reject "lz4 par block-id 8" (l/lz4-compress-opts-par "x" 8 t nil 2) "lz4: invalid block size ID")
+         (reject "lz4 dec-par threads 0" (l/lz4-decompress-par c-big 0) "lz4: threads out of allowed range")
+         (reject "lz4 dec-par empty" (l/lz4-decompress-par "" 4) "lz4: missing frame")
+         (expect "lz4 par empty" (l/lz4-decompress-par emp-f 4) "")
+         (lz4-par-parity-loop p-65535 (match (l/lz4-compress-par p-65535 1) ((res/Ok c) c) ((res/Err e) (error e))) (list 1 2 3 4))
+         (lz4-par-parity-loop p-65536 (match (l/lz4-compress-par p-65536 1) ((res/Ok c) c) ((res/Err e) (error e))) (list 1 2 3 4))
+         (lz4-par-parity-loop p-65537 (match (l/lz4-compress-par p-65537 1) ((res/Ok c) c) ((res/Err e) (error e))) (list 1 2 3 4))
+         (lz4-par-parity-loop p-262143 (match (l/lz4-compress-par p-262143 1) ((res/Ok c) c) ((res/Err e) (error e))) (list 1 2 3 4))
+         (lz4-par-parity-loop p-262144 (match (l/lz4-compress-par p-262144 1) ((res/Ok c) c) ((res/Err e) (error e))) (list 1 2 3 4))
+         (lz4-par-parity-loop p-262145 (match (l/lz4-compress-par p-262145 1) ((res/Ok c) c) ((res/Err e) (error e))) (list 1 2 3 4))
+         (lz4-par-parity-loop p-big c-big (list 1 2 3 4 8 16))
+         (expect "lz4 par scalar parity" (l/frame-decompress c-big) p-big)
+         (expect "lz4 par cchk" (l/lz4-decompress-par c-cchk 8) p-big)
+         (expect "lz4 par nochk" (l/lz4-decompress-par c-nochk 8) p-big)
+         (expect "lz4 par 264 multi-wave frames" (l/lz4-decompress-par mf-264 8) want-264)
+         (expect "lz4 par multi-wave 2.5MiB T4" (l/lz4-decompress-par c-mw 4) p-mw)
+         (expect "lz4 par multi-wave 2.5MiB T16" (l/lz4-decompress-par c-mw 16) p-mw)
+         (expect "lz4 par 1MiB block-id 6 T4" (l/lz4-decompress-par c-1m 4) p-mw)
+         (expect "lz4 par 1MiB block-id 6 T16" (l/lz4-decompress-par c-1m 16) p-mw)
+         (expect "lz4 par 1024 empty flood cap=0" (l/lz4-decompress-opts-par emp-flood 0 8) "")
+         (reject "lz4 par bomb tight cap" (l/lz4-decompress-opts-par bomb 65536 8) "compression: output exceeds limit")
+         (reject "lz4 par dual-err ab T2" (l/lz4-decompress-par dual-ab 2) e-ab)
+         (reject "lz4 par dual-err ab T8" (l/lz4-decompress-par dual-ab 8) e-ab)
+         (reject "lz4 par dual-err ba T3" (l/lz4-decompress-par dual-ba 3) e-ba)
+         (reject "lz4 par dual-err ba T16" (l/lz4-decompress-par dual-ba 16) e-ba)
+         (vec-ref nested 0) (vec-ref nested 1) (vec-ref nested 2) (vec-ref nested 3))))
+
+;; Replaces byte at index idx in s with byte ^ 1.
+(def- flip-byte-at ((s str) (idx i64)) -> str
+  (cat (sub s 0 idx) (bytes-byte (fxxor (byte s idx) 1)) (sub s (fx+ idx 1) (len s))))
+
+;; Rewrites the 8-byte C.Size field (bytes 6..14) and recomputes header checksum (byte 14) of an LZ4 C.Size frame.
+(def- lz4-patch-csize ((s str) (new-sz i64)) -> str
+  (let* ((desc (cat (sub s 4 6) (bytes-u64 new-sz)))
+         (hc (fxand (fxshr (l/xxh32 desc) 8) 255)))
+    (cat (sub s 0 4) desc (bytes-byte hc) (sub s 15 (len s)))))
+
+;; R3 mutant-killing LZ4 parallel checks: block checksum, content size (+/-), content checksum, and mixed/linked tail frames.
+(def- lz4-r3-mutant-suite () -> bool
+  (let* ((p0 (repeat-bytes "LZ4 R3 mutant check 0123456789ABCDEF! " 16000))
+         (p-400k (sub p0 0 400000))
+         (c-bchk (match (l/lz4-compress-opts-par p-400k 4 t t 4) ((res/Ok c) c) ((res/Err e) (error e))))
+         ;; Locate block 0 end (header is 15 B: 4B magic + 2B FLG/BD + 8B C.Size + 1B HC) and corrupt block 1's checksum.
+         (b0-sz (fxand (bytes-u32-at c-bchk 15) 2147483647))
+         (b1-pos (fx+ 23 b0-sz))
+         (b1-sz (fxand (bytes-u32-at c-bchk b1-pos) 2147483647))
+         (bad-blk-chk (flip-byte-at c-bchk (fx+ (fx+ b1-pos 4) b1-sz)))
+         (bad-cchk (flip-byte-at c-bchk (fx- (len c-bchk) 1)))
+         (bad-csize-hi (lz4-patch-csize c-bchk (fx+ 400000 1)))
+         (bad-csize-lo (lz4-patch-csize c-bchk (fx- 400000 1)))
+         ;; Mixed multi-frame: 16 x 32 KiB small frames + 1 x 400 KiB multi-block frame (both B.Indep=1 and linked B.Indep=0).
+         (p-32k (sub p0 0 32768))
+         (f-32k (match (l/lz4-compress-opts-par p-32k 4 t t 1) ((res/Ok c) c) ((res/Err e) (error e))))
+         (pref16 (repeat-bytes f-32k 16))
+         (want-mix (cat (repeat-bytes p-32k 16) p-400k))
+         (mix-indep (cat pref16 c-bchk))
+         ;; Linked-block (B.Indep=0, FLG=0x44 -> cchk=1) 2-block frame appended after 16 small frames (hits lz4-dec-scalar-blocks!).
+         (lnk-hdr (let* ((d (cat (bytes-byte 68) (bytes-byte 64)))
+                         (hc (fxand (fxshr (l/xxh32 d) 8) 255)))
+                    (cat (bytes-u32 407708164) d (bytes-byte hc))))
+         (p-lnk (sub p0 0 90000))
+         (b-lnk0 (sub p-lnk 0 45000))
+         (b-lnk1 (sub p-lnk 45000 90000))
+         (lnk-body (cat (bytes-u32 (fxor 2147483648 45000)) b-lnk0
+                        (bytes-u32 (fxor 2147483648 45000)) b-lnk1 (bytes-u32 0) (bytes-u32 (l/xxh32 p-lnk))))
+         (f-lnk (cat lnk-hdr lnk-body))
+         (mix-lnk (cat pref16 f-lnk))
+         (want-lnk (cat (repeat-bytes p-32k 16) p-lnk))
+         ;; Linked-block with C.Size (FLG=0x4C = 76) for lz4-dec-scalar-blocks! content size & content checksum mismatch coverage.
+         (lnk-sz-hdr (let* ((d (cat (bytes-byte 76) (bytes-byte 64) (bytes-u64 90000)))
+                            (hc (fxand (fxshr (l/xxh32 d) 8) 255)))
+                       (cat (bytes-u32 407708164) d (bytes-byte hc))))
+         (f-lnk-sz (cat lnk-sz-hdr lnk-body))
+         (mix-lnk-bad-cchk (cat pref16 (flip-byte-at f-lnk (fx- (len f-lnk) 1))))
+         (mix-lnk-bad-sz-hi (cat pref16 (lz4-patch-csize f-lnk-sz 90001)))
+         (mix-lnk-bad-sz-lo (cat pref16 (lz4-patch-csize f-lnk-sz 89999))))
+    (and (reject "lz4 R3 par block checksum T4" (l/lz4-decompress-par bad-blk-chk 4) "lz4: block checksum mismatch")
+         (reject "lz4 R3 par block checksum T16" (l/lz4-decompress-par bad-blk-chk 16) "lz4: block checksum mismatch")
+         (reject "lz4 R3 par content checksum T4" (l/lz4-decompress-par bad-cchk 4) "lz4: content checksum mismatch")
+         (reject "lz4 R3 par content checksum T16" (l/lz4-decompress-par bad-cchk 16) "lz4: content checksum mismatch")
+         (reject "lz4 R3 par content size hi T4" (l/lz4-decompress-par bad-csize-hi 4) "lz4: content size mismatch")
+         (reject "lz4 R3 par content size lo T16" (l/lz4-decompress-par bad-csize-lo 16) "lz4: content size mismatch")
+         (expect "lz4 R3 mixed 16x32K+400K indep T4" (l/lz4-decompress-par mix-indep 4) want-mix)
+         (expect "lz4 R3 mixed 16x32K+400K indep T16" (l/lz4-decompress-par mix-indep 16) want-mix)
+         (expect "lz4 R3 mixed 16x32K+90K linked T4" (l/lz4-decompress-par mix-lnk 4) want-lnk)
+         (expect "lz4 R3 mixed 16x32K+90K linked T16" (l/lz4-decompress-par mix-lnk 16) want-lnk)
+         (expect "lz4 R4 scalar-blocks exact cap T4" (l/lz4-decompress-opts-par mix-lnk (len want-lnk) 4) want-lnk)
+         (expect "lz4 R4 scalar-blocks exact cap T16" (l/lz4-decompress-opts-par mix-lnk (len want-lnk) 16) want-lnk)
+         (reject "lz4 R4 scalar-blocks cap-1 T4" (l/lz4-decompress-opts-par mix-lnk (fx- (len want-lnk) 1) 4) "compression: output exceeds limit")
+         (reject "lz4 R4 scalar-blocks cap-1 T16" (l/lz4-decompress-opts-par mix-lnk (fx- (len want-lnk) 1) 16) "compression: output exceeds limit")
+         (reject "lz4 R4 scalar-blocks cchk T4" (l/lz4-decompress-par mix-lnk-bad-cchk 4) "lz4: content checksum mismatch")
+         (reject "lz4 R4 scalar-blocks cchk T16" (l/lz4-decompress-par mix-lnk-bad-cchk 16) "lz4: content checksum mismatch")
+         (reject "lz4 R4 scalar-blocks csize hi T4" (l/lz4-decompress-par mix-lnk-bad-sz-hi 4) "lz4: content size mismatch")
+         (reject "lz4 R4 scalar-blocks csize lo T16" (l/lz4-decompress-par mix-lnk-bad-sz-lo 16) "lz4: content size mismatch"))))
+
 ;; Tests independent XXH32 vectors, raw and framed decode, error paths, and the greedy encoder.
 (def main () -> str
-  (if (and (frames) (blocks) (short-token-bounds) (stored-margins) (literal-word-margins) (match-extension-margins) (block-independence-bounds) (o1-stack-regressions) (bulk-copy-growth) (xxh32-margins) (extend-length-guards) (round-trip "") (round-trip (hex "00"))
+  (if (and (frames) (blocks) (short-token-bounds) (stored-margins) (literal-word-margins) (match-extension-margins) (block-independence-bounds) (o1-stack-regressions) (bulk-copy-growth) (xxh32-margins) (extend-length-guards) (lz4-par-suite) (lz4-r3-mutant-suite) (round-trip "") (round-trip (hex "00"))
            (round-trip (hex "00ffaa30313233343500ffaa30313233343500ffaa30313233343500ffaa30313233343521"))
            (fx= (l/xxh32 "") 46947589) (fx= (l/xxh32 "hello") 4211111929))
     "ALL_TESTS_PASSED lz4" "FAIL lz4"))

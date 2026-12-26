@@ -3401,27 +3401,27 @@ Pure RFC 7932 Brotli decoder (`--caps none --strict-types`, `wasm32`-clean; depe
 - **Budgets:** Output `<= 64 MiB`, window `1 KiB..16 MiB` (`WBITS 10..24`), auxiliary table + scratch `<= 1,048,576` entries (`8 MiB`), empty/metadata blocks `0..64`, work `8 * len(s) + 4 * max-out + 65536`.
 - **Errors:** Large-window streams (`0x11` + bit 0 + 6-bit `10..30`) return `BrotliUnsupported "large-window"`; malformed headers return `BrotliCorrupt`.
 
-- **[`BrotliDict`](../lib/brotli.aln#L19) / [`BrotliOutcome`](../lib/brotli.aln#L22):**
+- **[`BrotliDict`](../lib/brotli.aln#L21) / [`BrotliOutcome`](../lib/brotli.aln#L24):**
   - **Signature:** Types
   - **Cap:** `pure`
   - **Description:** Opaque validated RFC 7932 static dictionary and typed decode outcome (`BrotliOk`, `BrotliOutputLimit`, `BrotliWindowLimit`, `BrotliWorkBudget`, `BrotliUnsupported`, `BrotliCorrupt`, `BrotliTrailing`).
-- **[`BROTLI-MAX-AUX-ENTRIES`](../lib/brotli.aln#L32):**
+- **[`BROTLI-MAX-AUX-ENTRIES`](../lib/brotli.aln#L34):**
   - **Signature:** `(BROTLI-MAX-AUX-ENTRIES)`
   - **Cap:** `pure`
   - **Description:** Peak per-meta-block auxiliary-table + construction scratch entry ceiling (`1,048,576` entries, 8 MiB).
-- **[`brotli-dict-load`](../lib/brotli.aln#L35):**
+- **[`brotli-dict-load`](../lib/brotli.aln#L37):**
   - **Signature:** `(brotli-dict-load)`
   - **Cap:** `pure`
   - **Description:** Decode the embedded 122,784-byte static dictionary and verify both dictionary and 121-transform canonical SHA-256 digests, returning `(res/Result BrotliDict str)`.
-- **[`brotli-decompress-limits`](../lib/brotli.aln#L1341):**
+- **[`brotli-decompress-limits`](../lib/brotli.aln#L1343):**
   - **Signature:** `(brotli-decompress-limits d s max-out max-window)`
   - **Cap:** `pure`
   - **Description:** Decompress RFC 7932 stream `s` using dictionary `d` with explicit output and window limits (`max-empty = 8`).
-- **[`brotli-decompress-budget`](../lib/brotli.aln#L1336):**
+- **[`brotli-decompress-budget`](../lib/brotli.aln#L1338):**
   - **Signature:** `(brotli-decompress-budget d s max-out max-window max-empty)`
   - **Cap:** `pure`
   - **Description:** Decompress RFC 7932 stream `s` with explicit output, window, and empty/metadata meta-block budgets.
-- **[`brotli-decompress-aux-cap`](../lib/brotli.aln#L1311):**
+- **[`brotli-decompress-aux-cap`](../lib/brotli.aln#L1313):**
   - **Signature:** `(brotli-decompress-aux-cap d s max-out max-window max-empty max-aux)`
   - **Cap:** `pure`
   - **Description:** Decompress with an explicit lowered peak auxiliary-table + scratch cap (`0 <= max-aux <= BROTLI-MAX-AUX-ENTRIES`).
@@ -3581,7 +3581,7 @@ accumulate into a `!strbuf` seeded `<= max(32, lim)` (32 B runtime `strbuf-new` 
 power-of-two doubling (or bounded ratio-guided projection `<= lim` on exact-end streams) up to
 `max(32, < 2 * lim)` capacity during streaming.
 
-- **[`zlib-compress-filtered-level`](../lib/deflate.aln#L1814):**
+- **[`zlib-compress-filtered-level`](../lib/deflate.aln#L1817):**
   - **Signature:** `(zlib-compress-filtered-level data level)` (`str i64 -> str`)
   - **Cap:** `pure`
   - **Description:** Compress filtered residual data (such as PNG scanlines) to an RFC 1950 zlib stream at level `0..9` using the `Z_FILTERED` strategy (level `0` emits stored blocks; levels `1..9` match 6+ byte spans with bounded dynamic Huffman trees).

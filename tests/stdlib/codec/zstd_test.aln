@@ -1784,9 +1784,170 @@
 (def- wave20-regressions () -> bool
   (and (w20-zctx-lifecycle-ok?) (w20-zctx-dict-and-longmatch-ok?) (w20-wksp-suite-ok?) (w21-lane3-regressions) (fse-huff-fastpath-regressions)))
 
+;; Verifies parallel ZSTD multi-frame compress/decompress parity across T=1/2/3/4/8/16.
+(def- w3f4-zstd-parity ((data str) (lv i64) (fsz i64) (want-c str) (ts (list i64))) -> bool
+  (if (null ts) t
+    (let ((tc (car ts)))
+      (and (match (z/zstd-compress-opts-par data lv fsz tc)
+             ((res/Ok c) (and (equal c want-c)
+                              (expect (cat "zstd-dec-par T=" (str tc)) (z/zstd-decompress-par c tc) data)))
+             ((res/Err e) (error (cat "zstd-comp-par T=" (str tc) ": " e))))
+           (w3f4-zstd-parity data lv fsz want-c (cdr ts))))))
+
+;; Builds a multi-frame ZSTD stream with interleaved skippable frames.
+(def- w3f4-zstd-mframes ((i i64) (n i64) (fr str) (skip str) (acc !strbuf)) -> str
+  (if (fx>= i n) (strbuf-to-str acc)
+    (w3f4-zstd-mframes (fx+ i 1) n fr skip
+                       (strbuf-push-str! (if (fx= (fxand i 7) 0) (strbuf-push-str! acc skip) acc) fr))))
+
+;; Comprehensive W3F-4 parallel ZSTD tests: T=1..16 parity, +/-1 boundaries, RLE/raw/compressed blocks,
+;; >256 frames multi-wave, skippable frames, hostile bombs, empty-frame flood, dual-error order, nested pmap-vec.
+(def- w3f4-zstd-par-regressions () -> bool
+  (let* ((p0 (b/repeat-pattern "Zstd parallel wave test 0123456789! abcdefghij KLMNOP " 1100000))
+         (p-4095 (sub p0 0 4095)) (p-4096 (sub p0 0 4096)) (p-4097 (sub p0 0 4097))
+         (p-131073 (sub p0 0 131073)) (p-262145 (sub p0 0 262145)) (p-big (sub p0 0 600000))
+         (p-260f (sub p0 0 1064960))
+         (p-rle (b/repeat-byte 90 300000))
+         (c-big (match (z/zstd-compress-par p-big 1) ((res/Ok c) c) ((res/Err e) (error e))))
+         (c-260 (match (z/zstd-compress-opts-par p-260f 1 4096 1) ((res/Ok c) c) ((res/Err e) (error e))))
+         (c-rle (match (z/zstd-compress-par p-rle 4) ((res/Ok c) c) ((res/Err e) (error e))))
+         (c-l0 (match (z/zstd-compress-level-par p-big 0 4) ((res/Ok c) c) ((res/Err e) (error e))))
+         (c-l9 (match (z/zstd-compress-level-par p-big 9 4) ((res/Ok c) c) ((res/Err e) (error e))))
+         (c-emp (match (z/zstd-compress-par "" 2) ((res/Ok c) c) ((res/Err e) (error e))))
+         (emp-flood (b/repeat-pattern c-emp (fx* (len c-emp) 1024)))
+         (skip (hex "5f2a4d180300000058595a"))
+         (fr-ok (match (z/zstd-compress-par "good-zstd-frame!" 1) ((res/Ok c) c) ((res/Err e) (error e))))
+         (mf-skip (w3f4-zstd-mframes 0 64 fr-ok skip (strbuf-new 4096)))
+         (want-skip (b/repeat-pattern "good-zstd-frame!" (fx* 16 64)))
+         ;; Dual-error ordering: checksum mismatch vs reserved frame descriptor bit.
+         (fl (len fr-ok))
+         (fr-chk (cat (sub fr-ok 0 (fx- fl 1)) (bytes-byte (fxxor (byte fr-ok (fx- fl 1)) 1))))
+         (fr-res (hex "28b52ffd0800010000"))
+         (dual-ab (cat fr-ok fr-ok fr-chk fr-ok fr-ok fr-res fr-ok))
+         (dual-ba (cat fr-ok fr-ok fr-res fr-ok fr-ok fr-chk fr-ok))
+         (e-ab (match (z/decompress dual-ab) ((res/Err e) e) ((res/Ok _) (error "expected ab"))))
+         (e-ba (match (z/decompress dual-ba) ((res/Err e) e) ((res/Ok _) (error "expected ba"))))
+         ;; Multi-wave (> 2 MiB LOS !u8-vec + 2+ T=4 waves) and large > 512 KiB frame (2 x 768 KiB) parity.
+         (p-mw (cat p0 p0 (sub p0 0 421440)))
+         (c-mw (match (z/zstd-compress-par p-mw 4) ((res/Ok c) c) ((res/Err e) (error e))))
+         (p-lf (sub p-mw 0 1572864))
+         (c-lf (match (z/zstd-compress-opts-par p-lf 3 786432 4) ((res/Ok c) c) ((res/Err e) (error e))))
+         ;; Hostile multi-frame RLE zero-bomb rejected up front under tight output limit.
+         (bomb (match (z/zstd-compress-opts-par (b/repeat-byte 0 524288) 3 65536 4) ((res/Ok c) c) ((res/Err e) (error e))))
+         ;; Nested pmap-vec safety.
+         (nested (pmap-vec (lambda ((k i64)) -> bool
+                             (let ((sp (sub p0 (fx* k 1024) (fx+ (fx* k 1024) 20000))))
+                               (match (z/zstd-compress-opts-par sp 3 4096 2)
+                                 ((res/Err _) nil)
+                                 ((res/Ok cw) (match (z/zstd-decompress-par cw 2)
+                                                ((res/Ok dw) (equal dw sp))
+                                                ((res/Err _) nil))))))
+                           #(0 1 2 3))))
+    (and (reject "zstd par threads 0" (z/zstd-compress-par "x" 0) "zstd: threads out of allowed range")
+         (reject "zstd par threads 257" (z/zstd-compress-par "x" 257) "zstd: threads out of allowed range")
+         (reject "zstd par frame-size 4095" (z/zstd-compress-opts-par "x" 3 4095 2) "zstd: frame-size out of allowed range")
+         (reject "zstd dec-par threads 0" (z/zstd-decompress-par c-big 0) "zstd: threads out of allowed range")
+         (reject "zstd dec-par empty" (z/zstd-decompress-par "" 4) "zstd: missing frame")
+         (expect "zstd par empty" (z/zstd-decompress-par c-emp 4) "")
+         (fx< (len c-rle) 128)
+         (expect "zstd par rle" (z/zstd-decompress-par c-rle 8) p-rle)
+         (expect "zstd par l0" (z/zstd-decompress-par c-l0 4) p-big)
+         (expect "zstd par l9" (z/zstd-decompress-par c-l9 4) p-big)
+         (w3f4-zstd-parity p-4095 3 4096 (match (z/zstd-compress-opts-par p-4095 3 4096 1) ((res/Ok c) c) ((res/Err e) (error e))) (list 1 2 3 4))
+         (w3f4-zstd-parity p-4096 3 4096 (match (z/zstd-compress-opts-par p-4096 3 4096 1) ((res/Ok c) c) ((res/Err e) (error e))) (list 1 2 3 4))
+         (w3f4-zstd-parity p-4097 3 4096 (match (z/zstd-compress-opts-par p-4097 3 4096 1) ((res/Ok c) c) ((res/Err e) (error e))) (list 1 2 3 4))
+         (w3f4-zstd-parity p-131073 3 262144 (match (z/zstd-compress-opts-par p-131073 3 262144 1) ((res/Ok c) c) ((res/Err e) (error e))) (list 1 2 3 4))
+         (w3f4-zstd-parity p-262145 3 262144 (match (z/zstd-compress-opts-par p-262145 3 262144 1) ((res/Ok c) c) ((res/Err e) (error e))) (list 1 2 3 4))
+         (w3f4-zstd-parity p-big 3 262144 c-big (list 1 2 3 4 8 16))
+         (expect "zstd par scalar parity" (z/decompress c-big) p-big)
+         (w3f4-zstd-parity p-260f 1 4096 c-260 (list 2 8))
+         (expect "zstd par multi-wave 2.5MiB T4" (z/zstd-decompress-par c-mw 4) p-mw)
+         (expect "zstd par multi-wave 2.5MiB T16" (z/zstd-decompress-par c-mw 16) p-mw)
+         (expect "zstd par large 768KiB frames T4" (z/zstd-decompress-par c-lf 4) p-lf)
+         (expect "zstd par large 768KiB frames T16" (z/zstd-decompress-par c-lf 16) p-lf)
+         (expect "zstd par skippable multi-frame" (z/zstd-decompress-par mf-skip 8) want-skip)
+         (expect "zstd par 1024 empty flood cap=0" (z/zstd-decompress-opts-par emp-flood 0 8388608 8) "")
+         (reject "zstd par bomb tight cap" (z/zstd-decompress-opts-par bomb 65536 8388608 8) "compression: output exceeds limit")
+         (reject "zstd par dual-err ab T2" (z/zstd-decompress-par dual-ab 2) e-ab)
+         (reject "zstd par dual-err ab T8" (z/zstd-decompress-par dual-ab 8) e-ab)
+         (reject "zstd par dual-err ba T3" (z/zstd-decompress-par dual-ba 3) e-ba)
+         (reject "zstd par dual-err ba T16" (z/zstd-decompress-par dual-ba 16) e-ba)
+         (vec-ref nested 0) (vec-ref nested 1) (vec-ref nested 2) (vec-ref nested 3))))
+
+;; Builds a 131,072-byte block with >= 32,512 4-byte LZ77 matches (zero hash collisions -> verified seq0=255, nseq=32548).
+(def- mk-zstd-3byte-nseq-block ((i i64) (sb !strbuf)) -> str
+  (if (fx>= i 32768) (strbuf-to-str sb)
+    (let* ((blk (fx/ i 199))
+           (pos (fxmod i 199))
+           (step (fx+ 1 (fxmod blk 198)))
+           (sym (fxmod (fx* pos step) 199))
+           (w (fxor (fx+ 1 (fxand sym 63)) (fxshl (fx+ sym 1) 20))))
+      (mk-zstd-3byte-nseq-block (fx+ i 1) (strbuf-push-u32! sb w)))))
+
+;; Builds a >131,072 B payload exercising all 6 repeat-offset branches (ll>0 r1/r2/r3, ll==0 r2/r3/r1-1) across 2 blocks.
+(def- mk-zstd-repoff-payload () -> str
+  (let* ((a "REP1_AAAA") (b "REP2_BBBB") (c "REP3_CCCC")
+         (u (cat a "x" b "y" c "z" a "1" b "2" c "3" a b c b c a a "q" c b "r" a b c)))
+    (b/repeat-pattern u 150000)))
+
+;; Appends one 4-byte RLE ZSTD block (3B header + 1B byte-val) into affine !strbuf sb.
+(def- push-zstd-rle-blk! ((sb !strbuf) (h i64) (byte-val i64)) -> !strbuf
+  (strbuf-push-byte!
+    (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! sb (fxand h 255)) (fxand (fxshr h 8) 255))
+                       (fxand (fxshr h 16) 255))
+    byte-val))
+
+;; Builds a valid no-FCS 512 KiB RLE ZSTD frame (4 x 128 KiB blocks, win=1 MiB, FHD=0x00).
+(def- mk-zstd-nofcs-512k ((byte-val i64)) -> str
+  (let* ((rle-mid (fxor 0 (fxor 2 (fxshl 131072 3))))
+         (rle-end (fxor 1 (fxor 2 (fxshl 131072 3))))
+         ;; Magic 0xFD2FB528, FHD=0x00 (no FCS, no single-seg, no checksum), WD=0x50 (win=1 MiB).
+         ((sb0 !strbuf) (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-u32! (strbuf-new 32) 4247762216) 0) 80))
+         ((sb1 !strbuf) (push-zstd-rle-blk!
+                          (push-zstd-rle-blk!
+                            (push-zstd-rle-blk! (push-zstd-rle-blk! sb0 rle-mid byte-val) rle-mid byte-val)
+                            rle-mid byte-val)
+                          rle-end byte-val)))
+    (strbuf-to-str sb1)))
+
+;; R3 mutant-killing ZSTD checks: 3-byte nseq (>=32512), repeat-offset order across blocks, 64 MiB error message, no-FCS waves.
+(def- w3f4-zstd-r3-mutants () -> bool
+  (let* ((blk-3b (mk-zstd-3byte-nseq-block 0 (strbuf-new 131072)))
+         (c-3b (match (z/zstd-compress-opts-par blk-3b 9 131072 1) ((res/Ok c) c) ((res/Err e) (error e))))
+         ;; Verify c-3b genuinely emitted a compressed block (kind=2) with 3-byte nseq header (seq0 == 255).
+         (c3b-kind (fxand (fxshr (byte c-3b 9) 1) 3))
+         (c3b-lh0 (byte c-3b 12))
+         (c3b-szf (fxand (fxshr c3b-lh0 2) 3))
+         (c3b-lits (cond ((fx= c3b-szf 0) (fxshr c3b-lh0 3))
+                         ((fx= c3b-szf 1) (fxor (fxshr c3b-lh0 4) (fxshl (byte c-3b 13) 4)))
+                         (t (fxor (fxshr c3b-lh0 4) (fxor (fxshl (byte c-3b 13) 4) (fxshl (byte c-3b 14) 12))))))
+         (c3b-seq0 (byte c-3b (fx+ (fx+ 12 (cond ((fx= c3b-szf 0) 1) ((fx= c3b-szf 1) 2) (t 3))) c3b-lits)))
+         (rep-p (mk-zstd-repoff-payload))
+         (c-rep (match (z/zstd-compress-opts-par rep-p 6 262144 4) ((res/Ok c) c) ((res/Err e) (error e))))
+         ;; 129 x 512 KiB no-FCS RLE frames = 64.5 MiB (> 64 MiB default cap) -> exact 64 MiB limit message.
+         (nf-a (mk-zstd-nofcs-512k 65))
+         (nf-b (mk-zstd-nofcs-512k 66))
+         (nf-4 (cat nf-a nf-b nf-a nf-b))
+         (want-nf4 (cat (b/repeat-byte 65 524288) (b/repeat-byte 66 524288)
+                        (b/repeat-byte 65 524288) (b/repeat-byte 66 524288)))
+         ;; 129 x 512 KiB = 64.5 MiB no-FCS bomb -> triggers orig64 message in zstd-dec-par-tail!
+         (bomb65m (b/repeat-pattern nf-a (fx* (len nf-a) 129)))
+         (want-64m-err (b/limit-message 67108864)))
+    (and (fx= c3b-kind 2)
+         (fx= c3b-seq0 255)
+         (expect "zstd R3 3-byte nseq scalar" (z/decompress c-3b) blk-3b)
+         (expect "zstd R3 3-byte nseq par T4" (z/zstd-decompress-par c-3b 4) blk-3b)
+         (expect "zstd R3 repeat-offset cross-block scalar" (z/decompress c-rep) rep-p)
+         (expect "zstd R3 repeat-offset cross-block par T8" (z/zstd-decompress-par c-rep 8) rep-p)
+         (expect "zstd R3 no-FCS 512K waves T4" (z/zstd-decompress-par nf-4 4) want-nf4)
+         (expect "zstd R3 no-FCS 512K waves T16" (z/zstd-decompress-par nf-4 16) want-nf4)
+         (reject "zstd R3 64MiB err scalar" (z/decompress bomb65m) want-64m-err)
+         (reject "zstd R3 64MiB err par T4" (z/zstd-decompress-par bomb65m 4) want-64m-err)
+         (reject "zstd R3 64MiB err par T16" (z/zstd-decompress-par bomb65m 16) want-64m-err))))
+
 ;; Tests unsigned XXH64 values as well as parsing and history semantics.
 (def main () -> str
-  (if (and (frames) (entropy) (limits) (sequence-budget) (stream-budget) (paired-literals) (grouped-literals) (empty-fourth-stream) (hostile-offsets-and-d11-streams) (o1-stack-regressions) (seq-hint-bounds) (fse-huff-direct-guards) (single-seg-and-singleton-fse) (decompress-range-bounds) (prepared-dictionary-api) (fse-bits-at-bounds) (wave13-regressions) (dctx-and-fse1280-regressions) (wave3-huff-fse-dctx-regressions) (wave15-regressions) (wave16-regressions) (wave20-regressions)
+  (if (and (frames) (entropy) (limits) (sequence-budget) (stream-budget) (paired-literals) (grouped-literals) (empty-fourth-stream) (hostile-offsets-and-d11-streams) (o1-stack-regressions) (seq-hint-bounds) (fse-huff-direct-guards) (single-seg-and-singleton-fse) (decompress-range-bounds) (prepared-dictionary-api) (fse-bits-at-bounds) (wave13-regressions) (dctx-and-fse1280-regressions) (wave3-huff-fse-dctx-regressions) (wave15-regressions) (wave16-regressions) (wave20-regressions) (w3f4-zstd-par-regressions) (w3f4-zstd-r3-mutants)
            (= (z/xxh64 "") 17241709254077376921) (= (z/xxh64 "hello") 2794345569481354659)
            (= (z/xxh64 "123456789") 10139926970967174787)
            (= (z/xxh64 "0123456789abcdef0123456789abcdef:xxxxx") 12564517234210189167)

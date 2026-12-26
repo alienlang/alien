@@ -4,6 +4,7 @@
 ;;; and exact error codes/messages across string, -into!, and -into-ctx! APIs.
 
 (import deflate :as z)
+(import deflate_inf :as inf)
 (import deflate_enc_ext :as ext)
 (import deflate_huff :as dh)
 (import result :as res)
@@ -394,6 +395,173 @@
          (raw-err3-is bad-stored 1024 -6 "deflate: invalid stored block lengths" cx)
          (zlib-err3-is bad-adler 1024 -23 "zlib: adler-32 mismatch" cx))))
 
+;; Verifies parallel gzip compress/decompress and batch deflate across T=1/2/3/4/8/16.
+(def- w3f4-gz-parity ((data str) (lv i64) (csz i64) (want-c str) (ts (list i64))) -> bool
+  (if (null ts) t
+    (let ((tc (car ts)))
+      (and (match (z/gzip-compress-opts-par data lv csz tc)
+             ((res/Ok c) (and (equal c want-c)
+                              (match (z/gzip-decompress-opts-par c 4194304 tc)
+                                ((res/Ok d) (equal d data))
+                                ((res/Err _) nil))))
+             ((res/Err _) nil))
+           (w3f4-gz-parity data lv csz want-c (cdr ts))))))
+
+;; Repeats string s k times into a flat string.
+(def- w3f4-rep ((s str) (k i64) (acc !strbuf)) -> str
+  (if (fx<= k 0) (strbuf-to-str acc) (w3f4-rep s (fx- k 1) (strbuf-push-str! acc s))))
+
+;; Builds a batch of n distinct strings for parallel raw-DEFLATE batch tests.
+(def- w3f4-mk-batch ((i i64) (n i64) (v (!vec str))) -> (vec str)
+  (if (fx>= i n) v
+    (w3f4-mk-batch (fx+ i 1) n (vec-set v i (w3f4-rep (cat "deflate-par-row-" (str i) " abcdef0123456789 ") 16 (strbuf-new 600))))))
+
+;; Comprehensive W3F-4 parallel gzip/DEFLATE tests: T=1..16 parity, +/-1 boundaries, >256 members,
+;; spoofed FEXTRA hint resilience, BGZF 'B','C', hostile bomb, empty flood, dual-error order, nested pmap-vec.
+(def- w3f4-par-ok? () -> bool
+  (let* ((p0 (w3f4-rep "Gzip parallel wave test 0123456789! abcdefghij " 25000 (strbuf-new 1200000)))
+         (p-4095 (sub p0 0 4095)) (p-4096 (sub p0 0 4096)) (p-4097 (sub p0 0 4097))
+         (p-262145 (sub p0 0 262145)) (p-big (sub p0 0 600000))
+         (p-260m (sub p0 0 1064960))
+         (c-big (match (z/gzip-compress-par p-big 1) ((res/Ok c) c) ((res/Err e) (error e))))
+         (c-260 (match (z/gzip-compress-opts-par p-260m 1 4096 1) ((res/Ok c) c) ((res/Err e) (error e))))
+         (c-emp (match (z/gzip-compress-par "" 2) ((res/Ok c) c) ((res/Err e) (error e))))
+         (emp-flood (w3f4-rep c-emp 512 (strbuf-new 16384)))
+         (spoof-mid (cat (sub c-big 0 16) (bytes-u32 30) (sub c-big 20 (len c-big))))
+         (spoof-eof (cat (sub c-big 0 16) (bytes-u32 (len c-big)) (sub c-big 20 (len c-big))))
+         (bgzf-body (z/deflate-compress-level "bgzf-member-payload-0123456789" 6))
+         (bgzf-sz (fx+ 26 (len bgzf-body)))
+         (bgzf-one (cat (bytes-byte 31) (bytes-byte 139) (bytes-byte 8) (bytes-byte 4) (bytes-u32 0)
+                        (bytes-byte 0) (bytes-byte 255) (bytes-byte 6) (bytes-byte 0)
+                        (bytes-byte 66) (bytes-byte 67) (bytes-byte 2) (bytes-byte 0)
+                        (bytes-byte (fxand (fx- bgzf-sz 1) 255)) (bytes-byte (fxshr (fx- bgzf-sz 1) 8))
+                        bgzf-body (bytes-u32 (z/crc32 "bgzf-member-payload-0123456789")) (bytes-u32 30)))
+         (bgzf-8 (w3f4-rep bgzf-one 8 (strbuf-new 1024)))
+         (m-ok (match (z/gzip-compress-par "good-member-data" 1) ((res/Ok c) c) ((res/Err e) (error e))))
+         (ml (len m-ok))
+         (m-crc (cat (sub m-ok 0 (fx- ml 8)) (bytes-byte (fxxor (byte m-ok (fx- ml 8)) 1)) (sub m-ok (fx- ml 7) ml)))
+         (m-bad (cat (sub m-ok 0 20) (bytes-byte 6) (sub m-ok 21 ml)))
+         (dual-ab (cat m-ok m-ok m-crc m-ok m-ok m-bad m-ok))
+         (dual-ba (cat m-ok m-ok m-bad m-ok m-ok m-crc m-ok))
+         (e-ab (match (z/gzip-decompress dual-ab) ((res/Err e) e) ((res/Ok _) (error "expected ab"))))
+         (e-ba (match (z/gzip-decompress dual-ba) ((res/Err e) e) ((res/Ok _) (error "expected ba"))))
+         (zeros (w3f4-rep (bytes-byte 0) 524288 (strbuf-new 524288)))
+         (gz-bomb (match (z/gzip-compress-opts-par zeros 6 65536 4) ((res/Ok c) c) ((res/Err e) (error e))))
+         (b-in (w3f4-mk-batch 0 40 (vec-make 40 "")))
+         (b-c1 (match (z/deflate-compress-batch-par b-in 6 1048576 1) ((res/Ok v) v) ((res/Err e) (error e))))
+         (b-c8 (match (z/deflate-compress-batch-par b-in 6 1048576 8) ((res/Ok v) v) ((res/Err e) (error e))))
+         (b-d8 (match (z/deflate-decompress-batch-par b-c8 65536 8) ((res/Ok v) v) ((res/Err e) (error e))))
+         (b-err-in (vec-set (vec-set (vec-make 6 (vec-ref b-c8 0)) 2 (bytes-byte 6)) 4 ""))
+         (b-err-seq (match (z/deflate-decompress-batch-par b-err-in 65536 1) ((res/Err e) e) ((res/Ok _) "")))
+         (b-err-par (match (z/deflate-decompress-batch-par b-err-in 65536 4) ((res/Err e) e) ((res/Ok _) "")))
+         (nested (pmap-vec (lambda ((k i64)) -> bool
+                             (let ((sp (sub p0 (fx* k 1024) (fx+ (fx* k 1024) 20000))))
+                               (match (z/gzip-compress-opts-par sp 1 4096 2)
+                                 ((res/Err _) nil)
+                                 ((res/Ok cw) (match (z/gzip-decompress-par cw 2)
+                                                ((res/Ok dw) (equal dw sp))
+                                                ((res/Err _) nil))))))
+                           #(0 1 2 3))))
+    (and (match (z/gzip-compress-par "x" 0) ((res/Err e) (equal e "gzip: threads out of allowed range")) (_ nil))
+         (match (z/gzip-compress-par "x" 257) ((res/Err e) (equal e "gzip: threads out of allowed range")) (_ nil))
+         (match (z/gzip-compress-opts-par "x" 6 4095 2) ((res/Err e) (equal e "gzip: chunk-size out of allowed range")) (_ nil))
+         (match (z/gzip-decompress-par c-big 0) ((res/Err e) (equal e "gzip: threads out of allowed range")) (_ nil))
+         (match (z/gzip-decompress-par c-emp 4) ((res/Ok s) (equal s "")) (_ nil))
+         (w3f4-gz-parity p-4095 1 4096 (match (z/gzip-compress-opts-par p-4095 1 4096 1) ((res/Ok c) c) ((res/Err e) (error e))) (list 1 2 3 4))
+         (w3f4-gz-parity p-4096 1 4096 (match (z/gzip-compress-opts-par p-4096 1 4096 1) ((res/Ok c) c) ((res/Err e) (error e))) (list 1 2 3 4))
+         (w3f4-gz-parity p-4097 1 4096 (match (z/gzip-compress-opts-par p-4097 1 4096 1) ((res/Ok c) c) ((res/Err e) (error e))) (list 1 2 3 4))
+         (w3f4-gz-parity p-262145 0 262144 (match (z/gzip-compress-opts-par p-262145 0 262144 1) ((res/Ok c) c) ((res/Err e) (error e))) (list 1 2 3 4))
+         (w3f4-gz-parity p-big 6 262144 c-big (list 1 2 3 4 8 16))
+         (match (z/gzip-decompress c-big) ((res/Ok d) (equal d p-big)) (_ nil))
+         (w3f4-gz-parity p-260m 1 4096 c-260 (list 2 8))
+         (match (z/gzip-decompress-opts-par emp-flood 0 8) ((res/Ok s) (equal s "")) (_ nil))
+         (match (z/gzip-decompress-par spoof-mid 8) ((res/Ok d) (equal d p-big)) (_ nil))
+         (match (z/gzip-decompress-par spoof-eof 8) ((res/Ok d) (equal d p-big)) (_ nil))
+         (match (z/gzip-decompress-par bgzf-8 4) ((res/Ok d) (equal d (w3f4-rep "bgzf-member-payload-0123456789" 8 (strbuf-new 256)))) (_ nil))
+         (match (z/gzip-decompress-opts-par gz-bomb 65536 8) ((res/Err e) (equal e "deflate: output exceeds limit")) (_ nil))
+         (match (z/gzip-decompress-par dual-ab 2) ((res/Err e) (equal e e-ab)) (_ nil))
+         (match (z/gzip-decompress-par dual-ab 8) ((res/Err e) (equal e e-ab)) (_ nil))
+         (match (z/gzip-decompress-par dual-ba 3) ((res/Err e) (equal e e-ba)) (_ nil))
+         (match (z/gzip-decompress-par dual-ba 16) ((res/Err e) (equal e e-ba)) (_ nil))
+         (equal b-c1 b-c8)
+         (equal b-d8 b-in)
+         (match (z/deflate-compress-batch-par b-in 6 10 4) ((res/Err e) (equal e "deflate: output exceeds limit")) (_ nil))
+         (fx> (len b-err-seq) 0)
+         (equal b-err-seq b-err-par)
+         (vec-ref nested 0) (vec-ref nested 1) (vec-ref nested 2) (vec-ref nested 3))))
+
+;; Sums byte lengths of all strings in v[i..n).
+(def- w3f4-sum-v ((v (vec str)) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (w3f4-sum-v v (fx+ i 1) n (fx+ acc (len (vec-ref v i))))))
+
+;; Builds alternating (a, b) batch of length n for multi-item partial-worker soft-cap tests.
+(def- w3f4-mk-alt ((i i64) (n i64) (a str) (b str) (v (!vec str))) -> (vec str)
+  (if (fx>= i n) v (w3f4-mk-alt (fx+ i 1) n a b (vec-set v i (if (fx= (fxand i 1) 0) a b)))))
+
+;; R3 mutant-killing checks: genuine T=16 soft-cap retry (>1.06 MiB items + partial-worker keep) and exact cumulative budget +/-1.
+(def- w3f4-r3-mutant-ok? () -> bool
+  (let* ((big (w3f4-rep "SoftCapDeflate125MiB!0123456789 " 40960 (strbuf-new 1310720)))
+         (p500 (sub big 0 512000))
+         (p700 (sub big 0 716800))
+         (c-big (z/deflate-compress-level big 6))
+         (c-500 (z/deflate-compress-level p500 6))
+         (c-700 (z/deflate-compress-level p700 6))
+         ;; 16 x 1.25 MiB (> 1,114,112 B T16 wcap) -> every worker genuinely hits soft-cap & retries cleanly.
+         (cv-16 (vec-make 16 c-big))
+         (want-16 (vec-make 16 big))
+         ;; 32 alternating (500 KiB, 700 KiB) -> 16 workers x 2 items = 1.2 MiB > wcap (keeps item 0, retries item 1).
+         (cv-32 (w3f4-mk-alt 0 32 c-500 c-700 (vec-make 32 "")))
+         (want-32 (w3f4-mk-alt 0 32 p500 p700 (vec-make 32 "")))
+         ;; Exact cumulative encode budget boundary: budget == total (Ok) vs budget == total - 1 (Err).
+         (b-in (w3f4-mk-batch 0 32 (vec-make 32 "")))
+         (b-c1 (match (z/deflate-compress-batch-par b-in 6 67108864 1) ((res/Ok v) v) ((res/Err e) (error e))))
+         (tot (w3f4-sum-v b-c1 0 32 0))
+         ;; Full-wave 18 x 1,118,000 B stored-level items: 15*1,118,000 < 16 MiB => active=16, wcap=1,114,112 B,
+         ;; every worker encodes 1,118,090 B > wcap and genuinely hits enc-batch-retry, then resumes wave 2 (items 16..17).
+         (inc (w3f4-rep "0123456789abcdef" 69875 (strbuf-new 1118000)))
+         (inc-v (vec-make 18 inc))
+         (inc-one (z/deflate-compress-level inc 0))
+         (inc-c1 (vec-make 18 inc-one))
+         (inc-tot (fx* 18 (len inc-one)))
+         ;; Multi-step adaptive halving (8 -> 4) check: 8 x 2.5 MiB items overflow active=8 wcap=2.125 MiB, halve to active=4.
+         (big25 (cat big big))
+         (c-big25 (z/deflate-compress-level big25 6))
+         (cv-8x25 (vec-make 8 c-big25))
+         (want-8x25 (vec-make 8 big25))
+         ;; Single-outlier mixed batch (slot 0 and slot 15): 1 x 1.25 MiB + 15 x 500 KiB -> minority retry keeps active=16.
+         (cv-out0 (vec-set (vec-make 16 c-500) 0 c-big))
+         (want-out0 (vec-set (vec-make 16 p500) 0 big))
+         (cv-out15 (vec-set (vec-make 16 c-500) 15 c-big))
+         (want-out15 (vec-set (vec-make 16 p500) 15 big))
+         ;; Synthetic 16-worker wave pinning >= 3 halving threshold (kills old 2*ov >= active guard on 3/5/7 overflows).
+         (rg16 (vec-make 16 (cons 0 1)))
+         (p-ok (cons 1 (vec)))
+         (p-ov (cons 0 (vec)))
+         (pt2 (vec-set (vec-set (vec-make 16 p-ok) 0 p-ov) 1 p-ov))
+         (pt3 (vec-set pt2 2 p-ov))
+         (pt5 (vec-set (vec-set pt3 3 p-ov) 4 p-ov))
+         ;; 5-of-16 oversized batch (slots 1, 4, 7, 10, 13 @ 1.25 MiB): pins >= 3 halving threshold (< active/2 = 8).
+         (cv-5of16 (vec-set (vec-set (vec-set (vec-set (vec-set (vec-make 16 c-500) 1 c-big) 4 c-big) 7 c-big) 10 c-big) 13 c-big))
+         (want-5of16 (vec-set (vec-set (vec-set (vec-set (vec-set (vec-make 16 p500) 1 big) 4 big) 7 big) 10 big) 13 big)))
+    (and (not (inf/batch-ov-halve? rg16 pt2 0 16))
+         (inf/batch-ov-halve? rg16 pt3 0 16)
+         (inf/batch-ov-halve? rg16 pt5 0 16)
+         (not (inf/batch-ov-halve? rg16 pt5 0 2))
+         (match (z/deflate-decompress-batch-par cv-16 2097152 16) ((res/Ok v) (equal v want-16)) (_ nil))
+         (match (z/deflate-decompress-batch-par cv-32 2097152 16) ((res/Ok v) (equal v want-32)) (_ nil))
+         (match (z/deflate-decompress-batch-par cv-8x25 4194304 16) ((res/Ok v) (equal v want-8x25)) (_ nil))
+         (match (z/deflate-decompress-batch-par cv-out0 2097152 16) ((res/Ok v) (equal v want-out0)) (_ nil))
+         (match (z/deflate-decompress-batch-par cv-out15 2097152 16) ((res/Ok v) (equal v want-out15)) (_ nil))
+         (match (z/deflate-decompress-batch-par cv-5of16 2097152 16) ((res/Ok v) (equal v want-5of16)) (_ nil))
+         (match (z/deflate-compress-batch-par b-in 6 tot 1) ((res/Ok v) (equal v b-c1)) (_ nil))
+         (match (z/deflate-compress-batch-par b-in 6 tot 4) ((res/Ok v) (equal v b-c1)) (_ nil))
+         (match (z/deflate-compress-batch-par b-in 6 tot 16) ((res/Ok v) (equal v b-c1)) (_ nil))
+         (match (z/deflate-compress-batch-par b-in 6 (fx- tot 1) 1) ((res/Err e) (equal e "deflate: output exceeds limit")) (_ nil))
+         (match (z/deflate-compress-batch-par b-in 6 (fx- tot 1) 4) ((res/Err e) (equal e "deflate: output exceeds limit")) (_ nil))
+         (match (z/deflate-compress-batch-par b-in 6 (fx- tot 1) 16) ((res/Err e) (equal e "deflate: output exceeds limit")) (_ nil))
+         (match (z/deflate-compress-batch-par inc-v 0 inc-tot 16) ((res/Ok v) (equal v inc-c1)) (_ nil))
+         (match (z/deflate-compress-batch-par inc-v 0 (fx- inc-tot 1) 16) ((res/Err e) (equal e "deflate: output exceeds limit")) (_ nil)))))
+
 ;; Runs all Wave-7U regression & adversarial checks.
 (def- run-all () -> Tally
   (let* ((cx (z/deflate-fixed-ctx))
@@ -471,8 +639,12 @@
          (t12 (check "w7u-tiny-0..64-sweep"
                      (tiny-sweep-ok? rnd80k 0 cx) t11))
          (t13 (check "w7u-exact-errors-all-3-apis"
-                     (exact-errors-ok? cx) t12)))
-    t13))
+                     (exact-errors-ok? cx) t12))
+         (t14 (check "w3f4-gzip-deflate-par-suite"
+                     (w3f4-par-ok?) t13))
+         (t15 (check "w3f4-r3-softcap-and-budget-mutants"
+                     (w3f4-r3-mutant-ok?) t14)))
+    t15))
 
 ;; Formats failed check labels into a single space-separated string.
 (def- fmt-fails ((xs (list str)) (acc str)) -> str

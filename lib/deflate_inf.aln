@@ -13,7 +13,9 @@
 ;;;   (s1|s2<<8)<<16|2<<11|l1<<7|64|tot (s2 < 128) for two-literal entries (bit 6 marks literals, placing wildcopy at olen+64).
 
 (module deflate_inf
-  (export has-long-match? has-short-dist? fused-build-tab! fuse-lit-pairs! fused-run-block! adler32-slice adler32-u8)
+  (export has-long-match? has-short-dist? fused-build-tab! fuse-lit-pairs! fused-run-block! adler32-slice adler32-u8
+          par-pad-ranges gz-prescan-total gz-wave-ranges gz-u8-push! gz-init-dst batch-plan-wave batch-unpack
+          batch-ov-count batch-ov-halve?)
 
   ;; Continue an RFC 1950 Adler-32 checksum over s[off .. off + n) via the R3 adler32-update builtin.
   (def adler32-slice ((adler i64) (s str) (off i64) (n i64)) -> i64
@@ -1070,4 +1072,177 @@
                     (fused-run-block! src end np nb nc o1 nol lim tab flg)))
                  ((fx= st 99) (u8-vec-set-u32 o1 (fx+ oc1 20) hw-keep))
                  ((fx= st 32) (u8-vec-set-u32 o1 (fx+ oc1 20) (fxor 32 hw-keep)))
-                 (t o1))))))))))
+                 (t o1)))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Shared parallel wave-planning & RFC 1952 FEXTRA ('A','L' / BGZF 'B','C') scanners
+  ;; ---------------------------------------------------------------------------
+
+  ;; Pads 2..3 active ranges to length 4 with empty (0 . 0) sentinels so pmap-vec forks cleanly on T=2..3.
+  (def par-pad-ranges ((ranges (vec (pair i64 i64)))) -> (vec (pair i64 i64))
+    (let ((n (vec-len ranges)) (z (cons 0 0)))
+      (cond
+        ((fx= n 2) (vec (vec-ref ranges 0) (vec-ref ranges 1) z z))
+        ((fx= n 3) (vec (vec-ref ranges 0) (vec-ref ranges 1) (vec-ref ranges 2) z))
+        (t ranges))))
+
+  ;; Scans FEXTRA subfields in src[sp..end) for 'A','L' (u32 mlen) or BGZF 'B','C' (u16 bsize+1); returns mlen or -1.
+  (def- gz-fextra-mlen ((src str) (sp i64) (end i64)) -> i64
+    (if (fx> (fx+ sp 4) end) -1
+      (let* ((si1 (byte src sp)) (si2 (byte src (fx+ sp 1)))
+             (slen (bytes-u16-at src (fx+ sp 2)))
+             (nx (fx+ (fx+ sp 4) slen)))
+        (cond
+          ((fx> nx end) -1)
+          ((and (fx= si1 65) (fx= si2 76) (fx= slen 4)) (bytes-u32-at src (fx+ sp 4)))
+          ((and (fx= si1 66) (fx= si2 67) (fx= slen 2)) (fx+ (bytes-u16-at src (fx+ sp 4)) 1))
+          (t (gz-fextra-mlen src nx end))))))
+
+  ;; Reads one hinted RFC 1952 gzip member at h; returns (cons next-pos isize-est) or (-1 . 0) when unhinted/malformed.
+  (def- gz-scan-hinted ((src str) (ns i64) (h i64)) -> (pair i64 i64)
+    (if (or (fx> (fx+ h 20) ns)
+            (not (fx= (byte src h) 31)) (not (fx= (byte src (fx+ h 1)) 139)) (not (fx= (byte src (fx+ h 2)) 8))
+            (not (fx= (fxand (byte src (fx+ h 3)) 224) 0)) (fx= (fxand (byte src (fx+ h 3)) 4) 0))
+      (cons -1 0)
+      (let* ((xlen (bytes-u16-at src (fx+ h 10)))
+             (xend (fx+ (fx+ h 12) xlen)))
+        (if (fx> xend ns) (cons -1 0)
+          (let ((mlen (gz-fextra-mlen src (fx+ h 12) xend)))
+            (if (or (fx< mlen 20) (fx> mlen (fx- ns h)))
+              (cons -1 0)
+              (let ((nx (fx+ h mlen)))
+                (if (or (fx= nx ns)
+                        (and (fx<= (fx+ nx 3) ns) (fx= (byte src nx) 31)
+                             (fx= (byte src (fx+ nx 1)) 139) (fx= (byte src (fx+ nx 2)) 8)))
+                  (cons nx (bytes-u32-at src (fx- nx 4)))
+                  (cons -1 0)))))))))
+
+  ;; Pre-scans up to left valid hinted RFC 1952 gzip members to sum ISIZE for zero-doubling strbuf pre-sizing (0 if unknown/huge).
+  (def gz-prescan-total ((src str) (ns i64) (p i64) (cap i64) (left i64) (tot i64)) -> i64
+    (cond
+      ((fx= p ns) tot)
+      ((fx<= left 0) 0)
+      (t (let* ((hm (gz-scan-hinted src ns p)) (nx (car hm)) (est (cdr hm)))
+           (if (or (fx< nx 0) (fx> (fx+ tot est) cap)) 0
+             (gz-prescan-total src ns nx cap (fx- left 1) (fx+ tot est)))))))
+
+  ;; Packs consecutive hinted gzip members into one worker range; returns (cons hi est-sum).
+  (def- gz-pack-range ((src str) (ns i64) (p i64) (in-rem i64) (out-rem i64) (cnt i64) (est-sum i64)) -> (pair i64 i64)
+    (if (or (fx>= p ns) (fx<= in-rem 0) (fx<= out-rem 0) (fx>= cnt 4096))
+      (cons p est-sum)
+      (let* ((hm (gz-scan-hinted src ns p)) (nx (car hm)) (est (cdr hm)))
+        (if (fx< nx 0) (cons p est-sum)
+          (let ((step (fx- nx p)))
+            (if (and (fx> cnt 0) (or (fx> step in-rem) (fx> est out-rem)))
+              (cons p est-sum)
+              (gz-pack-range src ns nx (fx- in-rem step) (fx- out-rem (imin est out-rem))
+                             (fx+ cnt 1) (fx+ est-sum est))))))))
+
+  ;; Builds one wave of up to rem-tasks hinted gzip member ranges (O(1) metadata, balanced across rem-tasks, <= 8 MiB est out).
+  (def gz-wave-ranges ((src str) (ns i64) (p i64) (rem-tasks i64) (in-rem i64) (out-rem i64)
+                       (acc (list (pair i64 i64)))) -> (pair i64 (vec (pair i64 i64)))
+    (if (or (fx>= p ns) (fx<= rem-tasks 0) (fx<= in-rem 0) (fx<= out-rem 0))
+      (cons p (apply vec (reverse acc)))
+      (let* ((rem-in (imin in-rem (fx- ns p)))
+             (per-in (imax 1 (fx/ (fx+ rem-in (fx- rem-tasks 1)) rem-tasks)))
+             (per-out (imax 262144 (fx/ out-rem rem-tasks)))
+             (pr (gz-pack-range src ns p per-in per-out 0 0))
+             (hi (car pr)) (est-sum (cdr pr)))
+        (if (fx<= hi p)
+          (cons p (apply vec (reverse acc)))
+          (let* ((step (fx- hi p))
+                 (ded (if (fx> est-sum 0) (imin 16777216 est-sum) (imax step 262144))))
+            (gz-wave-ranges src ns hi (fx- rem-tasks 1) (fx- in-rem step)
+                            (fx- out-rem (imin out-rem ded)) (cons (cons p hi) acc)))))))
+
+  ;; Packs consecutive batch items starting at idx into one worker range (<= per-in bytes, <= 256 items).
+  (def- batch-pack ((xs (vec str)) (n i64) (idx i64) (in-rem i64) (cnt i64)) -> (pair i64 i64)
+    (if (or (fx>= idx n) (fx>= cnt 256))
+      (cons idx cnt)
+      (let ((sz (len (vec-ref xs idx))))
+        (if (and (fx> cnt 0) (fx> sz in-rem))
+          (cons idx cnt)
+          (batch-pack xs n (fx+ idx 1) (fx- in-rem (if (fx> sz 0) sz 1)) (fx+ cnt 1))))))
+
+  ;; Sums weighted byte lengths (empty counts as 1) of xs[i..hi), early-exiting at lim in O(hi - i).
+  (def- batch-sum-cap ((xs (vec str)) (i i64) (hi i64) (lim i64) (acc i64)) -> i64
+    (if (or (fx>= i hi) (fx>= acc lim)) (imin acc lim)
+      (let ((sz (len (vec-ref xs i))))
+        (batch-sum-cap xs (fx+ i 1) hi lim (fx+ acc (if (fx> sz 0) sz 1))))))
+
+  ;; Builds up to rem-tasks balanced wave ranges in O(wave items); pack-cap bounds multi-item compressed packing.
+  (def- batch-wave-loop ((xs (vec str)) (n i64) (idx i64) (rem-tasks i64) (in-rem i64) (rem-tot i64) (pack-cap i64)
+                         (acc (list (pair i64 i64)))) -> (pair i64 (vec (pair i64 i64)))
+    (if (or (fx>= idx n) (fx<= rem-tasks 0) (fx<= in-rem 0))
+      (cons idx (apply vec (reverse acc)))
+      (let* ((eff (imin in-rem (imax 1 rem-tot)))
+             (per-in (imin pack-cap (imax 1 (fx/ (fx+ eff (fx- rem-tasks 1)) rem-tasks))))
+             (pr (batch-pack xs n idx per-in 0))
+             (hi (car pr)) (cnt (cdr pr)))
+        (if (fx= cnt 0)
+          (cons idx (apply vec (reverse acc)))
+          (let ((step (batch-sum-cap xs idx hi in-rem 0)))
+            (batch-wave-loop xs n hi (fx- rem-tasks 1) (fx- in-rem step) (imax 0 (fx- rem-tot step)) pack-cap
+                             (cons (cons idx hi) acc)))))))
+
+  ;; Plans one balanced wave of up to nc ranges capped at in-cap bytes and pack-cap multi-item worker bytes.
+  (def batch-plan-wave ((xs (vec str)) (n i64) (idx i64) (nc i64) (in-cap i64) (pack-cap i64))
+      -> (pair i64 (vec (pair i64 i64)))
+    (let* ((scan-hi (imin n (fx+ idx (fx* nc 256))))
+           (tot (batch-sum-cap xs idx scan-hi in-cap 0)))
+      (batch-wave-loop xs n idx nc in-cap tot pack-cap nil)))
+
+  ;; Appends chunk str into affine !u8-vec dst at offset alen, jumping directly to lim+8 once doubled cap reaches 2/3 lim.
+  (def gz-u8-push! ((dst !u8-vec) (alen i64) (chunk str) (lim i64)) -> !u8-vec
+    (let ((cl (len chunk)))
+      (if (fx= cl 0) dst
+        (let* ((need (fx+ alen cl)) (cap (u8-vec-len dst)))
+          (if (fx<= (fx+ need 8) cap) (u8-vec-copy-str dst alen chunk)
+            (let* ((g0 (imax (fx+ need 8) (fxshl (imax cap 4096) 1)))
+                   (g1 (if (fx>= (fx* g0 3) (fxshl lim 1)) (fx+ lim 8) g0))
+                   (nc (imin (fx+ lim 8) g1))
+                   ((d1 !u8-vec) (u8-vec-make nc 0))
+                   ((d2 !u8-vec) (if (fx> alen 0) (u8-vec-copy d1 0 dst 0 alen) d1)))
+              (u8-vec-copy-str d2 alen chunk)))))))
+
+  ;; Sums decoded byte lengths of non-nil entries in parts[k..active) to pre-size wave 0 !u8-vec when total was unknown.
+  (def- gz-sum-ok ((parts (vec (? str))) (k i64) (active i64) (acc i64)) -> i64
+    (if (fx>= k active) acc
+      (let ((el (vec-ref parts k)))
+        (if (null el) acc (gz-sum-ok parts (fx+ k 1) active (fx+ acc (len el)))))))
+
+  ;; Pre-sizes wave-0 LOS !u8-vec dst using ISIZE prescan or Wave-0 empirical ratio (keeping s16 bomb guard when w0 == 0).
+  (def gz-init-dst ((src str) (ns i64) (pos i64) (next-p i64) (rem-lim i64) (parts (vec (? str)))
+                    (active i64) (dst !u8-vec) (alen i64)) -> !u8-vec
+    (if (or (not (fx= alen 0)) (not (fx= (u8-vec-len dst) 0))) dst
+      (let* ((w0 (gz-sum-ok parts 0 active 0))
+             (w0-in (fx- next-p pos))
+             (rem-in (fx- ns pos))
+             (ptot (gz-prescan-total src ns pos rem-lim 4096 0))
+             (s16 (imax 1048576 (fxshl rem-in 4)))
+             (emp (if (and (fx> w0 0) (fx> w0-in 0)) (fx/ (fx* w0 rem-in) w0-in) 0))
+             (init-c
+               (cond
+                 ((fx= w0 0)
+                  (if (or (null (vec-ref parts 0)) (fx<= ptot 0)) 0 (imin rem-lim (imin ptot s16))))
+                 ((and (fx> ptot 0) (fx>= w0 262144)) (imin rem-lim ptot))
+                 ((fx> ptot 0) (imin rem-lim (imin ptot (imax s16 (fx+ emp (fxshr emp 3))))))
+                 (t (imin rem-lim (imax w0 (fx+ emp (fxshr emp 3))))))))
+        (if (fx> init-c 0) (u8-vec-make (fx+ init-c 8) 0) dst))))
+
+  ;; Copies worker results chunk[0..m) into out[qi..qi+m).
+  (def batch-unpack ((chunk (vec str)) (i i64) (m i64) (qi i64) (out (!vec str))) -> (!vec str)
+    (if (fx>= i m) out (batch-unpack chunk (fx+ i 1) m (fx+ qi 1) (vec-set out qi (vec-ref chunk i)))))
+
+  ;; Counts workers in [j..active) whose parallel decode stopped short of their assigned range [lo..hi).
+  (def batch-ov-count ((ranges (vec (pair i64 i64))) (parts (vec (pair i64 (vec str))))
+                       (j i64) (active i64) (acc i64)) -> i64
+    (if (fx>= j active) acc
+      (let* ((rg (vec-ref ranges j)) (pr (vec-ref parts j))
+             (hit (if (fx< (fx+ (car rg) (car pr)) (cdr rg)) 1 0)))
+        (batch-ov-count ranges parts (fx+ j 1) active (fx+ acc hit)))))
+
+  ;; Returns true iff the parallel batch wave should halve active workers (>= 3 remaining workers overflowed).
+  (def batch-ov-halve? ((ranges (vec (pair i64 i64))) (parts (vec (pair i64 (vec str))))
+                        (k i64) (active i64)) -> bool
+    (and (fx>= active 4) (fx>= (batch-ov-count ranges parts k active 0) 3))))
